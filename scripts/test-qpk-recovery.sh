@@ -1178,6 +1178,49 @@ def t20e_build_lives_on(root):
     print("PASS t20e-build-lives-on", flush=True)
 
 
+def t21_temporary_folder_of_publish(root):
+    # The large files of `qpk publish` are where `qpk store gc` finds them after a kill.
+    import time
+
+    seed(root, "t21-publish")  # Its install makes the shared store.
+    staging, tmp = Path("qpk-home/store/.staging").resolve(), Path("tmp").resolve()
+    env = {"HOME": str(Path("home").resolve()), "QUICKPACK_HOME": str(Path("qpk-home").resolve()), "TMPDIR": str(tmp)}
+    repo = Path("repo").resolve()
+    repo.mkdir()
+    os.chdir(repo)
+    manifest_file.write_text("package:\n  name: pub\n  version: 1.0.0\n  kind: lib\n  license: MIT\n")
+    Path("LICENSE").write_text("MIT License\nPermission is hereby granted, free of charge, without restriction.\n")
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+    for args in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "one"]):
+        subprocess.run([*git, *args], check=True)
+
+    def folders():
+        return sorted(p.name for p in staging.iterdir()) + sorted(p.name for p in tmp.iterdir())
+
+    before = folders()
+    proc = start(("publish", "--check"), "crash:publish-staged", env)
+    log, _ = proc.communicate(timeout=HANG_LIMIT_S)
+    left = [name for name in folders() if name not in before]
+    require(proc.returncode == 86 and len(left) == 1 and left[0].startswith("t-"), f"publish (exit {proc.returncode}) left {left}:\n{log}")
+    finish(start(("store", "gc"), extra_env=env))
+    require(not list(staging.iterdir()), f"store gc left {list(staging.iterdir())}")
+
+    # While `qpk publish` runs, `qpk store gc` waits for it.
+    first = start(("publish", "--check"), "pause:publish-staged", env)
+    _, status = os.waitpid(first.pid, os.WUNTRACED)
+    require(os.WIFSTOPPED(status), "publish did not reach the pause")
+    second = start(("store", "gc"), extra_env=env)
+    time.sleep(0.5)
+    used = list(staging.iterdir())
+    waits = second.poll() is None
+    os.kill(first.pid, signal.SIGCONT)
+    first.communicate(timeout=HANG_LIMIT_S)
+    finish(second)
+    require(waits and len(used) == 1, f"store gc did not wait for publish: {used}")
+    require(not list(staging.iterdir()), f"publish left {list(staging.iterdir())}")
+    print("PASS t21-publish-temporary-folder", flush=True)
+
+
 original = Path.cwd()
 with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
     root = Path(tmp).resolve()
@@ -1208,6 +1251,7 @@ with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
         t20c_killed_recovery(root)
         t20d_unfinished_link(root)
         t20e_build_lives_on(root)
+        t21_temporary_folder_of_publish(root)
     finally:
         os.chdir(original)
         for cur, dirs, files in os.walk(root):

@@ -10,6 +10,7 @@ const fsopen = @import("fsopen");
 const pb = @import("plugin_boundary");
 const qe = @import("quickengine");
 const qd = @import("quickdevice");
+const qsyaml = @import("qsyaml");
 const engine_host = @import("engine_host.zig");
 const recipes = @import("recipes.zig");
 
@@ -100,7 +101,7 @@ pub fn run(io: std.Io, arena: Allocator, self_exe: []const u8, library: []const 
     var lines = std.mem.splitScalar(u8, out, '\n');
     while (checks.items.len < ids.len) {
         const text = lines.next() orelse break;
-        const line = std.json.parseFromSliceLeaky(WorkerLine, arena, text, .{}) catch |err| switch (err) {
+        const line = qsyaml.json.parseFromSliceLeaky(WorkerLine, arena, text, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => break,
         };
@@ -356,11 +357,21 @@ const Worker = struct {
     }
 };
 
+/// Runs every check and writes one line for each to `out`.
+fn runChecks(io: std.Io, arena: Allocator, args: WorkerArgs, out: *std.Io.Writer) !void {
+    var worker: Worker = .{ .arena = arena, .io = io, .args = args, .out = out };
+    const schema = try worker.checkLibrary();
+    try worker.checkRecipes(if (schema) |*s| s else null);
+}
+
 /// The child's program. It does not return to code that a plugin's exit handlers could disturb.
-pub fn runWorker(io: std.Io, arena: Allocator, args: WorkerArgs) !noreturn {
+pub fn runWorker(io: std.Io, arena: Allocator, args: WorkerArgs) noreturn {
     // What the plugin prints to stdout goes to stderr. Only the report uses the pipe.
     const report_fd = std.c.dup(std.posix.STDOUT_FILENO);
-    if (report_fd < 0 or std.c.dup2(std.posix.STDERR_FILENO, std.posix.STDOUT_FILENO) < 0) return error.DupFailed;
+    if (report_fd < 0 or std.c.dup2(std.posix.STDERR_FILENO, std.posix.STDOUT_FILENO) < 0) {
+        std.debug.print("qsrv check-abi: cannot redirect the plugin's output\n", .{});
+        std.c._exit(1);
+    }
 
     // The limit of each check: SIGALRM ends the process. A parent can have left it ignored.
     std.posix.sigaction(.ALRM, &.{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
@@ -368,8 +379,106 @@ pub fn runWorker(io: std.Io, arena: Allocator, args: WorkerArgs) !noreturn {
 
     var buf: [4096]u8 = undefined;
     var out = fsopen.asInheritFile(report_fd).writerStreaming(io, &buf);
-    var worker: Worker = .{ .arena = arena, .io = io, .args = args, .out = &out.interface };
-    const schema = try worker.checkLibrary();
-    try worker.checkRecipes(if (schema) |*s| s else null);
+    runChecks(io, arena, args, &out.interface) catch |err| {
+        std.debug.print("qsrv check-abi: the checks stopped ({s})\n", .{@errorName(err)});
+        std.c._exit(1);
+    };
     std.c._exit(0);
+}
+
+test "error-path: runChecks, writeReport" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "empty");
+    try tmp.dir.createDirPath(io, "recipes/metal");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "recipes/metal/default.yaml",
+        .data = "recipe:\n  schema: 2\ntarget:\n  arch: arm64\nserve:\n  engine_options:\n    warm: true\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "engine.c", .data =
+        \\#include <stddef.h>
+        \\#include <stdint.h>
+        \\#include <string.h>
+        \\size_t qs_engine_options_schema_v1(uint8_t* out, size_t cap) {
+        \\    static const char list[] = "{\"schema\":1,\"options\":[{\"name\":\"warm\",\"type\":\"boolean\",\"default\":true,\"help\":\"Warm up.\"}]}";
+        \\    if (out && cap >= sizeof(list) - 1) memcpy(out, list, sizeof(list) - 1);
+        \\    return sizeof(list) - 1;
+        \\}
+        \\typedef struct { uint8_t code; uint8_t pad0[3]; uint8_t why[4097]; uint8_t pad1[3]; } Verdict;
+        \\static void* refuse_open(const void* open, void* info, Verdict* out) {
+        \\    (void)open; (void)info;
+        \\    memset(out, 0, sizeof(*out));
+        \\    out->code = 4;
+        \\    strcpy((char*)out->why, "no model");
+        \\    return NULL;
+        \\}
+        \\static void unused(void) {}
+        \\typedef struct { uint32_t size; uint32_t version; void* slots[19]; } Engine;
+        \\int qs_engine_plugin_init_v2(Engine* out, uint32_t cap, uint32_t* written) {
+        \\    if (cap < sizeof(*out)) return -1;
+        \\    memset(out, 0, sizeof(*out));
+        \\    out->size = sizeof(*out);
+        \\    out->version = 2;
+        \\    for (int i = 0; i < 9; i++) out->slots[i] = i == 6 ? NULL : (void*)unused;
+        \\    out->slots[2] = (void*)refuse_open;
+        \\    *written = sizeof(*out);
+        \\    return 0;
+        \\}
+        \\
+    });
+    const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(dir);
+    const source = try std.fs.path.join(gpa, &.{ dir, "engine.c" });
+    defer gpa.free(source);
+    const library = try std.fs.path.join(gpa, &.{ dir, "libengine.so" });
+    defer gpa.free(library);
+    const empty = try std.fs.path.join(gpa, &.{ dir, "empty" });
+    defer gpa.free(empty);
+    const cc = try std.process.run(gpa, io, .{ .argv = &.{ "cc", "-shared", "-fPIC", source, "-o", library } });
+    defer gpa.free(cc.stdout);
+    defer gpa.free(cc.stderr);
+    errdefer std.debug.print("{s}\n", .{cc.stderr});
+    try std.testing.expect(cc.term == .exited and cc.term.exited == 0);
+
+    // With 0 as the limit, `alarm` never fires in this process.
+    const args: WorkerArgs = .{ .library = library, .package_dir = dir, .backend = "metal", .empty_dir = empty, .timeout_s = 0 };
+    _ = try qsgate.run(struct {
+        fn go(a: Allocator, worker_args: WorkerArgs) !void {
+            var arena_state = std.heap.ArenaAllocator.init(a);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            var buf: [16 * 1024]u8 = undefined;
+            var out = std.Io.Writer.fixed(&buf);
+            try runChecks(std.testing.io, arena, worker_args, &out);
+            // Memory that ran out is an error of the run, never a failed check of the plugin.
+            try std.testing.expectEqual(std.enums.values(Id).len, std.mem.count(u8, out.buffered(), "\n"));
+            try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "\"fail\"") == null);
+
+            const report: Report = .{ .library = "lib\n.so", .abi = "v2", .ok = false, .checks = &.{
+                .{ .id = .load, .status = .fail, .detail = "bad\x1b text" },
+            } };
+            for ([_]bool{ false, true }) |json| {
+                out = .fixed(&buf);
+                try writeReport(&out, arena, &report, json);
+                try std.testing.expect(std.mem.indexOfScalar(u8, out.buffered(), 0x1b) == null);
+            }
+        }
+    }.go, .{args});
+}
+
+test "error-path: run" {
+    _ = try @import("qsgate").run(struct {
+        fn go(a: Allocator) !void {
+            var arena_state = std.heap.ArenaAllocator.init(a);
+            defer arena_state.deinit();
+            _ = run(std.testing.io, arena_state.allocator(), "/nonexistent/qsrv", "lib.so", null, null, 1) catch |err| switch (err) {
+                error.FileNotFound => return,
+                else => return err,
+            };
+            return error.TestUnexpectedResult;
+        }
+    }.go, .{});
 }

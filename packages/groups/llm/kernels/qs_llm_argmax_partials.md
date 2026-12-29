@@ -60,7 +60,7 @@ None. `ARGMAX_PARTIALS_ENTRIES` in `packages/groups/llm/root.zig` lists the kern
 
 Math mode: `precise`. Values are compared as integers made from their bits, in this order:
 
-1. A number beats every NaN. This differs from `qs_llm_greedy_argmax_f32`, where a NaN wins.
+1. A number beats every NaN. This differs from `qs_fus__llm_greedy_argmax_f32`, where a NaN wins.
 2. The higher value wins. Subnormal numbers count. `-0.0` and `+0.0` are equal.
 3. For equal values, and between two NaNs, the lowest id wins.
 4. For equal ids too, the lowest bit pattern wins, so `+0.0` beats `-0.0`.

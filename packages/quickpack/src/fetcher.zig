@@ -2423,22 +2423,11 @@ fn readNoticesFileOptional(allocator: Allocator, path: []const u8) fsopen.Error!
     });
 }
 
-/// Writes `data` to `path` via `writeNoticesFile` only when the existing regular file is
-/// missing or differs byte-for-byte (preserving mtime on no-op refreshes). Symlinks and
-/// non-regular files fail closed without touching the target.
-pub fn writeFileIfChanged(allocator: Allocator, path: []const u8, data: []const u8) fsopen.Error!bool {
-    const existing = try readNoticesFileOptional(allocator, path);
-    defer if (existing) |e| allocator.free(e);
-    if (existing) |cur| {
-        if (std.mem.eql(u8, cur, data)) return false;
-    }
-    try writeNoticesFile(allocator, path, data);
-    return true;
-}
-
 pub const AttributionSyncResult = struct {
     notices_written: bool = false,
     citations_written: bool = false,
+    /// The file that the sync works on, so the one that a returned error is about.
+    file: []const u8 = license.NOTICES_FILE,
 };
 
 fn joinProjectRootFileAlloc(allocator: Allocator, project_root: []const u8, fname: []const u8) Allocator.Error![]u8 {
@@ -2452,6 +2441,7 @@ fn joinProjectRootFileAlloc(allocator: Allocator, project_root: []const u8, fnam
 /// - When `entries.len > 0`, generates both files deterministically and writes each only when changed.
 /// - When `entries.len == 0`, updates an existing regular file to the canonical empty form
 ///   (and leaves absent files absent unless `create_if_empty` is true).
+/// Both texts are made and both files are read before the first write. After an error, `res` tells what was written.
 pub fn syncProjectAttributionFiles(
     allocator: Allocator,
     io: std.Io,
@@ -2462,63 +2452,45 @@ pub fn syncProjectAttributionFiles(
     st_opt: ?*const store.Store,
     entries: []const manifest.LockEntry,
     create_if_empty: bool,
-) !AttributionSyncResult {
+    res: *AttributionSyncResult,
+) !void {
+    res.* = .{};
     const notices_path = try joinProjectRootFileAlloc(allocator, project_root, license.NOTICES_FILE);
     defer allocator.free(notices_path);
     const citations_path = try joinProjectRootFileAlloc(allocator, project_root, license.CITATIONS_FILE);
     defer allocator.free(citations_path);
 
-    var res: AttributionSyncResult = .{};
+    const old_notices = try readNoticesFileOptional(allocator, notices_path);
+    defer if (old_notices) |old| allocator.free(old);
+    const new_notices: ?[]u8 = if (entries.len > 0)
+        try manifest.generateNoticesForEntries(allocator, io, st_opt orelse return error.NotInstalled, project_name, project_version, entries)
+    else if (old_notices != null or create_if_empty)
+        try license.generateNoticesEmpty(allocator, project_name, project_version)
+    else
+        null;
+    defer if (new_notices) |new| allocator.free(new);
 
-    if (entries.len == 0) {
-        const existing_notices = try readNoticesFileOptional(allocator, notices_path);
-        defer if (existing_notices) |e| allocator.free(e);
-        if (existing_notices != null or create_if_empty) {
-            const expected = try license.generateNoticesEmpty(allocator, project_name, project_version);
-            defer allocator.free(expected);
-            if (existing_notices == null or !std.mem.eql(u8, existing_notices.?, expected)) {
-                try writeNoticesFile(allocator, notices_path, expected);
-                res.notices_written = true;
-            }
-        }
+    res.file = license.CITATIONS_FILE;
+    const old_citations = try readNoticesFileOptional(allocator, citations_path);
+    defer if (old_citations) |old| allocator.free(old);
+    const new_citations: ?[]u8 = if (entries.len > 0)
+        try manifest.generateCitationsForEntries(allocator, io, st_opt.?, project_name, project_version, manifest_opt, entries)
+    else if (old_citations != null or create_if_empty)
+        try license.generateCitationsEmpty(allocator, project_name, project_version)
+    else
+        null;
+    defer if (new_citations) |new| allocator.free(new);
 
-        const existing_citations = try readNoticesFileOptional(allocator, citations_path);
-        defer if (existing_citations) |e| allocator.free(e);
-        if (existing_citations != null or create_if_empty) {
-            const expected = try license.generateCitationsEmpty(allocator, project_name, project_version);
-            defer allocator.free(expected);
-            if (existing_citations == null or !std.mem.eql(u8, existing_citations.?, expected)) {
-                try writeNoticesFile(allocator, citations_path, expected);
-                res.citations_written = true;
-            }
-        }
-        return res;
-    }
-
-    const st = st_opt orelse return error.NotInstalled;
-    const notices_md = try manifest.generateNoticesForEntries(
-        allocator,
-        io,
-        st,
-        project_name,
-        project_version,
-        entries,
-    );
-    defer allocator.free(notices_md);
-    const citations_md = try manifest.generateCitationsForEntries(
-        allocator,
-        io,
-        st,
-        project_name,
-        project_version,
-        manifest_opt,
-        entries,
-    );
-    defer allocator.free(citations_md);
-
-    res.notices_written = try writeFileIfChanged(allocator, notices_path, notices_md);
-    res.citations_written = try writeFileIfChanged(allocator, citations_path, citations_md);
-    return res;
+    if (new_notices) |new| if (old_notices == null or !std.mem.eql(u8, old_notices.?, new)) {
+        res.file = license.NOTICES_FILE;
+        try writeNoticesFile(allocator, notices_path, new);
+        res.notices_written = true;
+    };
+    if (new_citations) |new| if (old_citations == null or !std.mem.eql(u8, old_citations.?, new)) {
+        res.file = license.CITATIONS_FILE;
+        try writeNoticesFile(allocator, citations_path, new);
+        res.citations_written = true;
+    };
 }
 
 pub fn makeUniqueStagingDirIn(
@@ -3135,6 +3107,7 @@ fn readyBuiltSourceIdentity(
         );
         return FetchError.InvalidTransitiveManifest;
     }
+    try noteFilesNotInRelease(allocator, dep, src_tree);
 
     const sub = layout.closure_subdir orelse
         return LockIdentity.ofSourceTree(allocator, src_tree, src_digest, false, null);
@@ -5435,12 +5408,10 @@ pub fn installDepWithOptions(
                                         options.tool_env,
                                         null,
                                     );
-                                    try noteFilesNotInRelease(allocator, dep, src_extract);
                                     identity_opt = try readyBuiltSourceIdentity(allocator, io, src_extract, src_digest, install_rel, dep, sel);
                                 }
                                 computed_pre_digest = identity_opt.?.source();
                             } else {
-                                try noteFilesNotInRelease(allocator, dep, install_rel);
                                 var src_layout_res = try verifyExtractedReleaseSourceLayout(allocator, io, install_rel, dep, sel);
                                 errdefer src_layout_res.deinit(allocator);
                                 release_fetch.verifySourceReleaseTreeHasNoBinaries(allocator, install_rel, dep.name) catch |err| return switch (err) {
@@ -5448,6 +5419,7 @@ pub fn installDepWithOptions(
                                     release_fetch.Error.IoFailed => FetchError.IoFailed,
                                     else => FetchError.SecurityScanFailed,
                                 };
+                                try noteFilesNotInRelease(allocator, dep, install_rel);
                                 computed_pre_digest = extracted_digest;
                                 if (src_layout_res.closure_subdir) |cs| {
                                     if (dep.effectiveAdapter() != .none) {
@@ -5832,13 +5804,7 @@ pub fn installDepWithOptions(
         .recipe_path => |overlay_path| blk_rec: {
             // `dep_manifest.checkDeclaredByPackage` has refused a missing file with a message.
             if (options.declared_by_package) return FetchError.InvalidTransitiveManifest;
-            loaded_recipe_overlay = adapter.AdapterOverlay.loadOverlayFile(allocator, io, overlay_path) catch |err| switch (err) {
-                error.OutOfMemory => return FetchError.OutOfMemory,
-                error.GitMetadataPath => return FetchError.GitMetadataPath,
-                error.PathEscape => return FetchError.PathEscape,
-                error.ReservedOutputKey => return FetchError.ReservedOutputKey,
-                else => return FetchError.InvalidAdapter,
-            };
+            loaded_recipe_overlay = try loadProjectAdapter(allocator, io, overlay_path);
             break :blk_rec &loaded_recipe_overlay.?;
         },
     };
@@ -5848,6 +5814,11 @@ pub fn installDepWithOptions(
     var resolved_adapter: ?[]const u8 = null;
 
     if (cloned_prepared_tree) {
+        if (!options.declared_by_package) {
+            var package_dir = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
+            defer package_dir.close();
+            try refuseChangedShim(allocator, io, "qpk: ", dep, package_dir.fd);
+        }
         resolved_adapter = options.lockedAdapter();
     } else if (closure_subdir) |sub| {
         adapted_opt = try writeClosureManifest(allocator, io, install_rel, sub, release_package_name, dep);
@@ -5884,9 +5855,9 @@ pub fn installDepWithOptions(
             };
             defer shim_res.deinit(allocator);
 
-            const shim_base = if (std.mem.lastIndexOfScalar(u8, shim_src, '/')) |i| shim_src[i + 1 ..] else shim_src;
+            const shim_base = std.fs.path.basename(shim_src);
             if (!manifest.isSafeName(shim_base)) return FetchError.InvalidAdapter;
-            const shim_dir = try std.fmt.allocPrint(allocator, "{s}/.quickpack-shim", .{install_rel});
+            const shim_dir = try std.fmt.allocPrint(allocator, "{s}/" ++ SHIM_DIR, .{install_rel});
             defer allocator.free(shim_dir);
             cwd.createDirPath(io, shim_dir) catch return FetchError.IoFailed;
             var shim_dir_h = fsopen.openDir(allocator, fsopen.CWD, shim_dir, .{ .source = .typed, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
@@ -5983,6 +5954,20 @@ pub fn installDepWithOptions(
             );
     }
     const prepared = identity_opt.?.prepared();
+    if (options.expected_fingerprint != null and !options.declared_by_package) {
+        // The same source with the locked settings and patches: only the shim can make other files.
+        // Say it before the build, which would ask for an approval of these files.
+        const other_files = if (options.locked_prepared_sha256) |*locked| !std.mem.eql(u8, locked, &prepared) else false;
+        const same_source = if (options.locked_source_sha256) |*locked| std.mem.eql(u8, locked, &pre_digest) else false;
+        if (other_files and same_source) if (adapted_opt) |*ad| if (ad.shim) |shim| {
+            // Another qpk can also write other files for the same adapter, so this does not blame the shim alone.
+            std.debug.print(
+                "qpk: the adapter of '{s}', or its shim '{s}', does not give the files that {s} has; if you changed one of them, run `qpk install`\n",
+                .{ dep.name, shim, manifest.LOCK_FILE },
+            );
+            return FetchError.HashMismatch;
+        };
+    }
 
     // Shared-store source publish/reuse (#1272): ensure `store/src/<prepared>` holds the
     // verified prepared tree. On hit for a non-built package, swap in a CoW clone from
@@ -9662,6 +9647,7 @@ pub const SectionCheck = struct {
 /// A package that `verifySection` accepted.
 pub const VerifiedPackage = struct {
     entry: *const manifest.LockEntry,
+    dir: *const store.Dir,
     receipt: *const receipt_mod.Receipt,
     /// The files are the checked source, and the build that the lock wants did not run yet.
     not_built: bool,
@@ -9760,6 +9746,7 @@ pub fn verifySection(
         }
         if (@TypeOf(visitor) != void) try visitor.package(.{
             .entry = e,
+            .dir = pkg,
             .receipt = &rec,
             .not_built = digest_out == .not_built,
         });
@@ -10704,6 +10691,59 @@ pub fn findRequiredWeightOwnerInModels(
     return null;
 }
 
+/// Where an install puts the file `shim:` of an adapter, in the folder of the package.
+const SHIM_DIR = ".quickpack-shim";
+
+/// Reads the adapter file `path` of the project.
+fn loadProjectAdapter(a: Allocator, io: std.Io, path: []const u8) FetchError!adapter.AdapterOverlay {
+    return adapter.AdapterOverlay.loadOverlayFile(a, io, path) catch |err| switch (err) {
+        error.OutOfMemory => FetchError.OutOfMemory,
+        error.GitMetadataPath => FetchError.GitMetadataPath,
+        error.PathEscape => FetchError.PathEscape,
+        error.ReservedOutputKey => FetchError.ReservedOutputKey,
+        else => FetchError.InvalidAdapter,
+    };
+}
+
+/// The path of the shim that the project gives its own dependency `dep`, or null.
+fn projectShim(a: Allocator, io: std.Io, dep: *const manifest.DepSpec) FetchError!?[]u8 {
+    var loaded: ?adapter.AdapterOverlay = null;
+    defer if (loaded) |*ov| ov.deinit(a);
+    const overlay: *const adapter.AdapterOverlay = switch (dep.effectiveAdapter()) {
+        .none => return null,
+        .overlay => |ov| ov,
+        .recipe_path => |path| blk: {
+            loaded = try loadProjectAdapter(a, io, path);
+            break :blk &loaded.?;
+        },
+    };
+    return if (overlay.shim) |shim| try a.dupe(u8, shim) else null;
+}
+
+/// Refuses the package in `package_fd` if it was made with another shim than the project has now.
+/// The lock has one digest for all files of a package, so this compares with the copy in the
+/// package. `dep` is a dependency of the project itself; the shim of a package is part of its files.
+pub fn refuseChangedShim(a: Allocator, io: std.Io, prefix: []const u8, dep: *const manifest.DepSpec, package_fd: fsopen.Fd) FetchError!void {
+    const shim = try projectShim(a, io, dep) orelse return;
+    defer a.free(shim);
+    const copy = try std.fmt.allocPrint(a, SHIM_DIR ++ "/{s}", .{std.fs.path.basename(shim)});
+    defer a.free(copy);
+    const found = patchsrc.readOptional(a, package_fd, copy, patchsrc.MAX_SHIM_BYTES) catch |err| return switch (err) {
+        patchsrc.Error.OutOfMemory => FetchError.OutOfMemory,
+        patchsrc.Error.InvalidPatchPath => FetchError.InvalidAdapter,
+        patchsrc.Error.PathEscape, patchsrc.Error.NotRegular => FetchError.PathEscape,
+        else => FetchError.IoFailed,
+    };
+    var used = found orelse return;
+    defer used.deinit(a);
+    if (try patchsrc.verifyLockedPatch(a, fsopen.CWD, shim, &used.sha256) == .ok) return;
+    std.debug.print(
+        "{s}the adapter shim '{s}' of '{s}' changed after {s} was written; run `qpk install` to use the new file\n",
+        .{ prefix, shim, dep.name, manifest.LOCK_FILE },
+    );
+    return FetchError.HashMismatch;
+}
+
 /// Resolves `--weight <weight_name>` from root `quickpack.yaml` first, else from installed
 /// model packages under `.quickpack/models/`. Fails closed on non-weight kinds, conflicting
 /// model declarations, unknown weight names, or unlocked parent models.
@@ -10749,10 +10789,6 @@ pub fn resolveDeclaredWeightForInstall(
     errdefer if (matched_dep) |*d| d.deinit(a);
     var matched_model: ?[]u8 = null;
     errdefer if (matched_model) |s| a.free(s);
-    var matched_base_id: ?[]u8 = null;
-    defer if (matched_base_id) |s| a.free(s);
-    var matched_want: ?[]u8 = null;
-    defer if (matched_want) |s| a.free(s);
 
     var opened_st = try store.Store.openOptional(a, ".", .live);
     defer opened_st.deinit(a);
@@ -10792,20 +10828,19 @@ pub fn resolveDeclaredWeightForInstall(
                 }
                 if (mm.findDepConst(weight_name)) |cd| {
                     if (cd.kind != .weight) continue;
-                    const base_id = try manifest.baseIdentitySha256(a, cd);
-                    errdefer a.free(base_id);
-                    const want = try manifest.formatEdgeWantAlloc(a, cd);
-                    errdefer a.free(want);
-                    if (matched_dep == null) {
-                        matched_dep = try cd.clone(a);
-                        matched_model = try a.dupe(u8, slot_name);
-                        matched_base_id = base_id;
-                        matched_want = want;
-                    } else {
-                        const same = std.mem.eql(u8, matched_base_id.?, base_id) and std.mem.eql(u8, matched_want.?, want);
-                        a.free(base_id);
-                        a.free(want);
-                        if (!same) {
+                    if (matched_dep) |*kept| {
+                        // A declaration for another endpoint counts only if no other one fits.
+                        if (!cd.matchesEndpoint(triple.backend)) continue;
+                        if (kept.matchesEndpoint(triple.backend)) {
+                            const kept_id = try manifest.baseIdentitySha256(a, kept);
+                            defer a.free(kept_id);
+                            const id = try manifest.baseIdentitySha256(a, cd);
+                            defer a.free(id);
+                            const kept_want = try manifest.formatEdgeWantAlloc(a, kept);
+                            defer a.free(kept_want);
+                            const want = try manifest.formatEdgeWantAlloc(a, cd);
+                            defer a.free(want);
+                            if (std.mem.eql(u8, kept_id, id) and std.mem.eql(u8, kept_want, want)) continue;
                             std.debug.print(
                                 "qpk install --weight: weight '{s}' is declared with conflicting specs by installed models '{s}' and '{s}'\n",
                                 .{ weight_name, matched_model.?, slot_name },
@@ -10813,6 +10848,13 @@ pub fn resolveDeclaredWeightForInstall(
                             return error.DuplicateDependency;
                         }
                     }
+                    var found = try cd.clone(a);
+                    errdefer found.deinit(a);
+                    const model = try a.dupe(u8, slot_name);
+                    if (matched_dep) |*kept| kept.deinit(a);
+                    if (matched_model) |old| a.free(old);
+                    matched_dep = found;
+                    matched_model = model;
                 }
             }
         }
@@ -14002,6 +14044,51 @@ test "error-path: hasPermit, completeGenerationDigest, reportOtherSections, deta
     try std.testing.expect(runs >= 2);
 }
 
+test "error-path: loadProjectAdapter, projectShim, refuseChangedShim" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, "pkg/" ++ SHIM_DIR);
+    try tmp.dir.createDirPath(io, "other");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/" ++ SHIM_DIR ++ "/s.c", .data = "one\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "s.c", .data = "one\n" });
+    const file_text = try std.fmt.allocPrint(gpa, "adapter:\n  kind: overlay\n  shim: {s}/s.c\n", .{root});
+    defer gpa.free(file_text);
+    try tmp.dir.writeFile(io, .{ .sub_path = "adapter.yaml", .data = file_text });
+    const text = try std.fmt.allocPrint(gpa, "package:\n  name: app\nlibs:\n  dep:\n    source: path\n    path: ../dep\n    adapter: {s}/adapter.yaml\n", .{root});
+    defer gpa.free(text);
+    var m = try manifest.Manifest.parseFromYaml(gpa, text);
+    defer m.deinit();
+    const dep = &m.deps.items[0];
+    var pkg = try tmp.dir.openDir(io, "pkg", .{});
+    defer pkg.close(io);
+    var other = try tmp.dir.openDir(io, "other", .{});
+    defer other.close(io);
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, io_in: std.Io, d: *const manifest.DepSpec, fd: fsopen.Fd) !void {
+            var overlay = try loadProjectAdapter(a, io_in, d.adapter_recipe.?);
+            defer overlay.deinit(a);
+            const shim = (try projectShim(a, io_in, d)).?;
+            defer a.free(shim);
+            try std.testing.expectEqualStrings(overlay.shim.?, shim);
+            try refuseChangedShim(a, io_in, "qpk: ", d, fd);
+        }
+    }.body, .{ io, dep, pkg.handle });
+    try std.testing.expect(runs >= 2);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "s.c", .data = "two\n" });
+    try std.testing.expectError(FetchError.HashMismatch, refuseChangedShim(gpa, io, "qpk: ", dep, pkg.handle));
+    // A deleted shim is a changed one. A package that has no copy did not use it.
+    try tmp.dir.deleteFile(io, "s.c");
+    try std.testing.expectError(FetchError.HashMismatch, refuseChangedShim(gpa, io, "qpk: ", dep, pkg.handle));
+    try refuseChangedShim(gpa, io, "qpk: ", dep, other.handle);
+}
+
 test "error-path: computeHfPartialKey, regularFileSizeAt, unlinkFileIfExistsAt, sweepStaleHfPartialsForRepo, renameRelAt, downloadHfFileResumable, movePartialTreeToInstall" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
@@ -14612,7 +14699,7 @@ test "error-path: openGenerationWriteLinksLater, openGenerationWrite, openGenera
     try std.testing.expect(runs >= 2);
 }
 
-test "error-path: readNoticesFileOptional, writeFileIfChanged, joinProjectRootFileAlloc, syncProjectAttributionFiles" {
+test "error-path: readNoticesFileOptional, joinProjectRootFileAlloc, syncProjectAttributionFiles" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -14624,9 +14711,7 @@ test "error-path: readNoticesFileOptional, writeFileIfChanged, joinProjectRootFi
     const out_file = try std.fmt.allocPrint(gpa, "{s}/sample.md", .{root_abs});
     defer gpa.free(out_file);
 
-    try std.testing.expect(try writeFileIfChanged(gpa, out_file, "hello\n"));
-    try std.testing.expect(!(try writeFileIfChanged(gpa, out_file, "hello\n")));
-    try std.testing.expect(try writeFileIfChanged(gpa, out_file, "updated\n"));
+    try writeNoticesFile(gpa, out_file, "updated\n");
     const read_back = (try readNoticesFileOptional(gpa, out_file)).?;
     defer gpa.free(read_back);
     try std.testing.expectEqualStrings("updated\n", read_back);
@@ -14654,16 +14739,34 @@ test "error-path: readNoticesFileOptional, writeFileIfChanged, joinProjectRootFi
             a.free(joined);
             const cur = try readNoticesFileOptional(a, file_p);
             if (cur) |c| a.free(c);
-            _ = try writeFileIfChanged(a, file_p, "updated\n");
-            _ = try syncProjectAttributionFiles(a, io_h, proj_root, "demo", "0.1.0", null, null, &.{}, true);
+            var res: AttributionSyncResult = .{};
+            try syncProjectAttributionFiles(a, io_h, proj_root, "demo", "0.1.0", null, null, &.{}, true, &res);
             var ost = try store.Store.openRoot(a, st_abs);
             defer ost.deinit(a);
             const st = switch (ost) {
                 .ok => |*s| s,
                 else => return error.IoFailed,
             };
-            _ = try syncProjectAttributionFiles(a, io_h, proj_root, "demo", "0.1.0", null, st, ents, false);
+            try syncProjectAttributionFiles(a, io_h, proj_root, "demo", "0.1.0", null, st, ents, false, &res);
         }
     }.body, .{ io, root_abs, out_file, store_abs, lf.entries.items });
     try std.testing.expect(runs >= 2);
+
+    // Files that are right already are not written again.
+    var opened_store = try store.Store.openRoot(gpa, store_abs);
+    defer opened_store.deinit(gpa);
+    var res: AttributionSyncResult = .{};
+    try syncProjectAttributionFiles(gpa, io, root_abs, "demo", "0.1.0", null, &opened_store.ok, lf.entries.items, false, &res);
+    try std.testing.expect(!res.notices_written and !res.citations_written);
+
+    // A file that cannot be read stops the sync before the other one is written, and is named.
+    try tmp.dir.writeFile(io, .{ .sub_path = license.NOTICES_FILE, .data = "old\n" });
+    try tmp.dir.deleteFile(io, license.CITATIONS_FILE);
+    try tmp.dir.symLink(io, "sample.md", license.CITATIONS_FILE, .{});
+    try std.testing.expectError(fsopen.Error.IsSymlink, syncProjectAttributionFiles(gpa, io, root_abs, "demo", "0.1.0", null, &opened_store.ok, lf.entries.items, false, &res));
+    try std.testing.expectEqualStrings(license.CITATIONS_FILE, res.file);
+    try std.testing.expect(!res.notices_written);
+    const kept = try tmp.dir.readFileAlloc(io, license.NOTICES_FILE, gpa, .limited(1024));
+    defer gpa.free(kept);
+    try std.testing.expectEqualStrings("old\n", kept);
 }

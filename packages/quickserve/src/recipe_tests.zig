@@ -669,7 +669,7 @@ test "S4 T10: resolveProjectBackend falls back to builtin backends outside qpk p
     try tmp.dir.createDirPath(io, "home");
     const proj_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/proj", .{&tmp.sub_path});
     defer gpa.free(proj_dir);
-    const home_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/home", .{&tmp.sub_path});
+    const home_dir = try tmp.dir.realPathFileAlloc(io, "home", gpa);
     defer gpa.free(home_dir);
 
     var gpu0 = try makeCudaSm90Profile(gpa);
@@ -2630,6 +2630,22 @@ test "qpk model engine lookup (#1455): 0, 1, >1 models on and off a terminal, ro
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "Installed model engines:") != null);
         try std.testing.expectEqualStrings(case.message, diag.message());
     }
+    // A terminal that cannot show the choices is not a terminal that cannot be read.
+    {
+        var r: std.Io.Reader = .fixed("1\n");
+        var w: std.Io.Writer = .fixed(&.{});
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.WriteFailed, qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = proj_dir,
+            .engine_arg = "builtin",
+            .engine_explicit = false,
+            .builtin_backends = &.{"metal"},
+            .synthetic_host = &host,
+            .picker = .{ .reader = &r, .writer = &w, .is_tty = true },
+            .diag = &diag,
+        }));
+        try std.testing.expectEqualStrings("could not show the choices on the terminal (WriteFailed)", diag.message());
+    }
     {
         var r1 = std.Io.Reader.fixed("2\n");
         var aw1: std.Io.Writer.Allocating = .init(gpa);
@@ -3980,4 +3996,380 @@ test "quickserve: warns in one line when an engine package brings no recipes" {
         try std.testing.expectEqual(qd.RecipeSource.project, rset.recipes[0].source);
         try std.testing.expectEqual(@as(usize, 0), log_buf.written().len);
     }
+}
+
+test "recipes.resolveProjectBackend (#2168): user-global fallback outside a local project and strict local precedence" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "empty_cwd");
+    try tmp.dir.createDirPath(io, "local_proj");
+    try tmp.dir.createDirPath(io, "qpk_home/global/.quickpack/models/qwen4/zig-out/lib");
+    try tmp.dir.createDirPath(io, "qpk_home/global/.quickpack/weights/qwen4-pack");
+    try tmp.dir.createDirPath(io, "user_home/.quickpack/global/.quickpack/models/home_eng/zig-out/lib");
+    try tmp.dir.createDirPath(io, "explicit_model_dir");
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "qpk_home/global/quickpack.yaml",
+        .data = "package:\n  name: global\n  version: 0.1.0\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "qpk_home/global/.quickpack/models/qwen4/quickpack.yaml",
+        .data = "package:\n  name: qwen4\n  version: 0.1.0\n  kind: model\nentrypoints:\n  cuda:\n    library: zig-out/lib/libqwen4.so\n    symbol: qs_engine_plugin_init_v2\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "qpk_home/global/.quickpack/models/qwen4/zig-out/lib/libqwen4.so",
+        .data = "elf",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "qpk_home/global/.quickpack/weights/qwen4-pack/config.json",
+        .data = "{}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "user_home/.quickpack/global/quickpack.yaml",
+        .data = "package:\n  name: global\n  version: 0.1.0\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "user_home/.quickpack/global/.quickpack/models/home_eng/quickpack.yaml",
+        .data = "package:\n  name: home_eng\n  version: 0.1.0\n  kind: model\nentrypoints:\n  cuda:\n    library: zig-out/lib/libhome.so\n    symbol: qs_engine_plugin_init_v2\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "user_home/.quickpack/global/.quickpack/models/home_eng/zig-out/lib/libhome.so",
+        .data = "elf",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "local_proj/quickpack.yaml",
+        .data = "package:\n  name: local\n  version: 0.1.0\n",
+    });
+
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_abs);
+    const empty_cwd = try std.fs.path.join(gpa, &.{ root_abs, "empty_cwd" });
+    defer gpa.free(empty_cwd);
+    const local_proj = try std.fs.path.join(gpa, &.{ root_abs, "local_proj" });
+    defer gpa.free(local_proj);
+    const qpk_home = try std.fs.path.join(gpa, &.{ root_abs, "qpk_home" });
+    defer gpa.free(qpk_home);
+    const global_proj = try std.fs.path.join(gpa, &.{ qpk_home, "global" });
+    defer gpa.free(global_proj);
+    const user_home = try std.fs.path.join(gpa, &.{ root_abs, "user_home" });
+    defer gpa.free(user_home);
+    const explicit_model = try std.fs.path.join(gpa, &.{ root_abs, "explicit_model_dir" });
+    defer gpa.free(explicit_model);
+
+    var gpu_cuda = try qd.testProfile(gpa, .{
+        .name = "nvidia-rtx-5090",
+        .vendor = qd.Vendor.nvidia,
+        .arch = qd.Arch.x86_64,
+        .os = qd.Os.linux,
+        .gpu_family = "sm_120",
+        .endpoints = @as([]const []const u8, &.{"cuda"}),
+    }, .host);
+    defer gpu_cuda.deinit(gpa);
+    var gpus = [_]qd.ProbedGpu{
+        .{ .id = "0000:65:00.0", .profile = gpu_cuda, .endpoints = &.{"cuda"} },
+    };
+    const host: qd.HostProbe = .{
+        .host_profile = gpu_cuda,
+        .gpus = &gpus,
+    };
+
+    // 1. Outside a local project with QUICKPACK_HOME set: omitted --engine auto-selects global qwen4.
+    {
+        var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = empty_cwd,
+            .quickpack_home = qpk_home,
+            .home_dir = user_home,
+            .engine_arg = "builtin",
+            .engine_explicit = false,
+            .builtin_backends = &.{"cuda"},
+            .synthetic_host = &host,
+        });
+        defer res.deinit(gpa);
+        try std.testing.expect(res.using_global_store);
+        try std.testing.expectEqualStrings(global_proj, res.effective_project_dir);
+        try std.testing.expect(!res.is_builtin_engine);
+        try std.testing.expectEqualStrings("qwen4", res.selected_engine_name.?);
+        try std.testing.expect(std.mem.endsWith(u8, res.engine_library_path.?, "/qpk_home/global/.quickpack/models/qwen4/zig-out/lib/libqwen4.so"));
+
+        // Global weight resolution via effective_project_dir: bare name, auto-select, and explicit path.
+        var m_bare = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = res.effective_project_dir,
+            .model_arg = "qwen4-pack",
+        }, null);
+        defer m_bare.deinit(gpa);
+        try std.testing.expect(m_bare.from_qpk);
+        try std.testing.expect(std.mem.endsWith(u8, m_bare.model_dir, "/qpk_home/global/.quickpack/weights/qwen4-pack"));
+
+        var m_auto = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = res.effective_project_dir,
+            .model_arg = null,
+        }, null);
+        defer m_auto.deinit(gpa);
+        try std.testing.expect(m_auto.from_qpk);
+        try std.testing.expectEqualStrings("qwen4-pack", m_auto.package_name.?);
+
+        var m_path = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = res.effective_project_dir,
+            .model_arg = explicit_model,
+        }, null);
+        defer m_path.deinit(gpa);
+        try std.testing.expect(!m_path.from_qpk);
+        try std.testing.expectEqualStrings(explicit_model, m_path.model_dir);
+    }
+
+    // 2. Explicit --engine qwen4 outside a local project resolves from QUICKPACK_HOME/global.
+    {
+        var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = empty_cwd,
+            .quickpack_home = qpk_home,
+            .engine_arg = "qwen4",
+            .engine_explicit = true,
+            .builtin_backends = &.{"cuda"},
+            .synthetic_host = &host,
+        });
+        defer res.deinit(gpa);
+        try std.testing.expect(res.using_global_store);
+        try std.testing.expect(!res.is_builtin_engine);
+        try std.testing.expectEqualStrings("qwen4", res.selected_engine_name.?);
+    }
+
+    // 3. Explicit --engine builtin outside a local project skips global fallback.
+    {
+        var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = empty_cwd,
+            .quickpack_home = qpk_home,
+            .engine_arg = "builtin",
+            .engine_explicit = true,
+            .builtin_backends = &.{"cuda"},
+            .synthetic_host = &host,
+        });
+        defer res.deinit(gpa);
+        try std.testing.expect(!res.using_global_store);
+        try std.testing.expect(res.is_builtin_engine);
+        try std.testing.expectEqualStrings(empty_cwd, res.effective_project_dir);
+    }
+
+    // 4. When QUICKPACK_HOME is unset, falls back to $HOME/.quickpack/global.
+    {
+        var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = empty_cwd,
+            .quickpack_home = null,
+            .home_dir = user_home,
+            .engine_arg = "builtin",
+            .engine_explicit = false,
+            .builtin_backends = &.{"cuda"},
+            .synthetic_host = &host,
+        });
+        defer res.deinit(gpa);
+        try std.testing.expect(res.using_global_store);
+        try std.testing.expect(!res.is_builtin_engine);
+        try std.testing.expectEqualStrings("home_eng", res.selected_engine_name.?);
+    }
+
+    // 5. A relative QUICKPACK_HOME, and one with `..`, are refused, as `qpk` does.
+    for ([_][]const u8{ "relative/qpk_home", "/a/../b" }) |bad_home| {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.InvalidHome, qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = empty_cwd,
+            .quickpack_home = bad_home,
+            .home_dir = user_home,
+            .engine_arg = "builtin",
+            .engine_explicit = false,
+            .builtin_backends = &.{"cuda"},
+            .synthetic_host = &host,
+            .diag = &diag,
+        }));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "cannot find your own packages") != null);
+    }
+
+    // 5b. The home folder itself, and a folder with only a lock, are no projects. The line names the folder.
+    try tmp.dir.createDirPath(io, "lock_only");
+    try tmp.dir.writeFile(io, .{ .sub_path = "lock_only/quickpack.lock", .data = "version: 4\nsections: {}\n" });
+    const lock_only = try std.fs.path.join(gpa, &.{ root_abs, "lock_only" });
+    defer gpa.free(lock_only);
+    for ([_][]const u8{ user_home, lock_only }) |dir| {
+        var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = dir,
+            .home_dir = user_home,
+            .builtin_backends = &.{"cuda"},
+            .synthetic_host = &host,
+        });
+        defer res.deinit(gpa);
+        try std.testing.expectEqualStrings("home_eng", res.selected_engine_name.?);
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try qs.recipes.writeUserPackagesLine(&out.writer, &res);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), res.effective_project_dir) != null);
+        try std.testing.expect(std.mem.endsWith(u8, res.effective_project_dir, "/user_home/.quickpack/global"));
+    }
+
+    // 6. Local project ALWAYS wins: never silently falls back to global store.
+    {
+        var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = local_proj,
+            .quickpack_home = qpk_home,
+            .home_dir = user_home,
+            .engine_arg = "builtin",
+            .engine_explicit = false,
+            .builtin_backends = &.{"cuda"},
+            .synthetic_host = &host,
+        });
+        defer res.deinit(gpa);
+        try std.testing.expect(!res.using_global_store);
+        try std.testing.expect(res.is_builtin_engine);
+        try std.testing.expectEqualStrings(local_proj, res.effective_project_dir);
+
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.StoreMissing, qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = local_proj,
+            .quickpack_home = qpk_home,
+            .engine_arg = "qwen4",
+            .engine_explicit = true,
+            .builtin_backends = &.{"cuda"},
+            .synthetic_host = &host,
+            .diag = &diag,
+        }));
+    }
+
+    // 7. Symlinked $QUICKPACK_HOME/global is refused (O_NOFOLLOW).
+    {
+        try tmp.dir.createDirPath(io, "sym_home");
+        try tmp.dir.symLink(io, global_proj, "sym_home/global", .{ .is_directory = true });
+        const sym_home = try std.fs.path.join(gpa, &.{ root_abs, "sym_home" });
+        defer gpa.free(sym_home);
+
+        try std.testing.expectError(error.IsSymlink, qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = empty_cwd,
+            .quickpack_home = sym_home,
+            .engine_arg = "builtin",
+            .engine_explicit = false,
+            .builtin_backends = &.{"cuda"},
+            .synthetic_host = &host,
+        }));
+    }
+
+    // 7b. The command that qsrv names for a missing weight reaches the user's own packages.
+    {
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "user_home/.quickpack/global/quickpack.yaml",
+            .data = "package:\n  name: global\n  version: 0.1.0\nweights:\n  pack:\n    source: path\n    path: ../pack\n    optional: true\n",
+        });
+        const user = try std.fs.path.join(gpa, &.{ user_home, ".quickpack/global" });
+        defer gpa.free(user);
+        for ([_]struct { user_packages: bool, command: []const u8 }{
+            .{ .user_packages = true, .command = "`qpk install -g --weight pack`" },
+            .{ .user_packages = false, .command = "`qpk install --weight pack`" },
+        }) |row| {
+            var diag: qs.recipes.Diagnostic = .{};
+            try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+                .project_dir = user,
+                .model_arg = "pack",
+                .user_packages = row.user_packages,
+            }, &diag));
+            try std.testing.expect(std.mem.indexOf(u8, diag.message(), row.command) != null);
+        }
+    }
+
+    // 8. Corrupt/legacy quickpack.lock in global store fails closed.
+    {
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "qpk_home/global/quickpack.lock",
+            .data = "version: 4\nsections: {}\n",
+        });
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.LegacyLockfile, qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = empty_cwd,
+            .quickpack_home = qpk_home,
+            .engine_arg = "builtin",
+            .engine_explicit = false,
+            .builtin_backends = &.{"cuda"},
+            .synthetic_host = &host,
+            .diag = &diag,
+        }));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "quickpack.lock") != null);
+    }
+}
+
+test "every qpk command that qsrv names reaches the packages it is about (#2090)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "empty");
+    try tmp.dir.createDirPath(io, "home/.quickpack/global/.quickpack/models");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.quickpack/global/quickpack.yaml", .data = "package:\n  name: global\n  version: 0.1.0\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const empty = try std.fs.path.join(gpa, &.{ root, "empty" });
+    defer gpa.free(empty);
+    const home = try std.fs.path.join(gpa, &.{ root, "home" });
+    defer gpa.free(home);
+    const user = try std.fs.path.join(gpa, &.{ home, ".quickpack/global" });
+    defer gpa.free(user);
+
+    var bad: usize = 0;
+    const Check = struct {
+        /// Whether each command of the message has `-g` if it must, and has none otherwise.
+        fn wrong(name: []const u8, message: []const u8, user_packages: bool) usize {
+            var commands: usize = 0;
+            var with_flag: usize = 0;
+            for ([_][]const u8{ "qpk install", "qpk lock", "qpk add" }) |command| {
+                var at: usize = 0;
+                while (std.mem.indexOfPos(u8, message, at, command)) |i| {
+                    at = i + command.len;
+                    commands += 1;
+                    if (std.mem.startsWith(u8, message[at..], " -g")) with_flag += 1;
+                }
+            }
+            if (commands > 0 and with_flag == if (user_packages) commands else 0) return 0;
+            std.debug.print("{s}, user_packages={}: {s}\n", .{ name, user_packages, message });
+            return 1;
+        }
+    };
+
+    for ([_]struct { name: []const u8, dir: []const u8, model: ?[]const u8 = null, recipe_weight: ?[]const u8 = null }{
+        .{ .name = "a weight without a store", .dir = empty, .model = "nope" },
+        .{ .name = "a weight that is not installed", .dir = user, .model = "nope" },
+        .{ .name = "a weight of a recipe", .dir = user, .recipe_weight = "nope" },
+        .{ .name = "no weight and no store", .dir = empty },
+        .{ .name = "no weight", .dir = user },
+    }) |row| {
+        for ([_]bool{ true, false }) |user_packages| {
+            var diag: qs.recipes.Diagnostic = .{};
+            if (qs.recipes.resolveProjectModel(gpa, io, .{
+                .project_dir = row.dir,
+                .model_arg = row.model,
+                .recipe_weight = row.recipe_weight,
+                .user_packages = user_packages,
+            }, &diag)) |_| return error.TestUnexpectedResult else |_| {}
+            bad += Check.wrong(row.name, diag.message(), user_packages);
+        }
+    }
+
+    var gpu = try makeCudaSm90Profile(gpa);
+    defer gpu.deinit(gpa);
+    var gpus = [_]qd.ProbedGpu{.{ .id = "0000:01:00.0", .profile = gpu, .endpoints = &.{"cuda"} }};
+    const host: qd.HostProbe = .{ .host_profile = gpu, .gpus = &gpus };
+    for ([_][]const u8{ "an engine that is not installed", "an old lock" }, 0..) |name, i| {
+        if (i == 1) try tmp.dir.writeFile(io, .{ .sub_path = "home/.quickpack/global/quickpack.lock", .data = "version: 4\nsections: {}\n" });
+        for ([_][]const u8{ empty, user }) |dir| {
+            var diag: qs.recipes.Diagnostic = .{};
+            if (qs.recipes.resolveProjectBackend(gpa, io, .{
+                .project_dir = dir,
+                .home_dir = home,
+                .engine_arg = "nope",
+                .engine_explicit = true,
+                .builtin_backends = &.{"cuda"},
+                .synthetic_host = &host,
+                .diag = &diag,
+            })) |_| return error.TestUnexpectedResult else |_| {}
+            // In the folder of the user's packages itself, it is the project of the current folder.
+            bad += Check.wrong(name, diag.message(), dir.ptr == empty.ptr);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
 }

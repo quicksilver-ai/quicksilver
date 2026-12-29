@@ -54,6 +54,8 @@ COMPAT_SUITES_SCRIPT = REPO_ROOT / "scripts" / "ci" / "compat-suites.sh"
 COMPAT_REQS = REPO_ROOT / "scripts" / "ci" / "compat-suites.requirements.txt"
 RELEASE_LIB = REPO_ROOT / "scripts" / "release-lib.sh"
 BUILD_SH = REPO_ROOT / "bindings" / "mlx" / "build.sh"
+FETCH_TAG_SCRIPT = REPO_ROOT / "scripts" / "ci" / "fetch-release-tag.sh"
+FETCH_TAG_CALL = 'scripts/ci/fetch-release-tag.sh "$GITHUB_REF_NAME" "$GITHUB_SHA"'
 
 
 def _render_mlx_init_from_build_sh(qs_version: str, macos_min: str = "27.2") -> bytes:
@@ -368,8 +370,8 @@ class TestMlxWheelRelease(unittest.TestCase):
         self.assertIn("environment: qpk-release", pub)
         self.assertIn("quicksilver-ai/quicksilver", pub)
         self.assertIn("refs/tags/mlx-v", pub)
-        self.assertIn('git cat-file -t "refs/tags/$GITHUB_REF_NAME"', pub)
-        self.assertIn("--extract-tag-receipt", pub)
+        self.assertIn(FETCH_TAG_CALL, pub)
+        self.assertLess(pub.index(FETCH_TAG_CALL), pub.index("--extract-tag-receipt"))
         self.assertIn("run-id:", pub)
         self.assertIn("zig build qpk-release-sums", pub)
         self.assertIn("--verify-only", pub)
@@ -435,6 +437,95 @@ class TestMlxWheelRelease(unittest.TestCase):
                 cur_hashes = 0
         if cur_req is not None:
             self.assertGreater(cur_hashes, 0, f"requirement missing --hash: {cur_req}")
+
+    def test_fetch_release_tag_after_a_checkout_of_the_tag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+
+            def git(cwd: pathlib.Path, *args: str) -> str:
+                return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True).stdout.strip()
+
+            key = root / "key"
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+            origin = root / "origin.git"
+            work = root / "work"
+            git(root, "init", "-q", "--bare", "-b", "main", str(origin))
+            git(root, "init", "-q", "-b", "main", str(work))
+            for name, value in (
+                ("user.name", "CI"),
+                ("user.email", "ci@test.local"),
+                ("gpg.format", "ssh"),
+                ("user.signingkey", str(key)),
+            ):
+                git(work, "config", name, value)
+            git(work, "commit", "-q", "--allow-empty", "-m", "old")
+            git(work, "tag", "-s", "-m", "old", "signed-old")
+            old = git(work, "rev-parse", "HEAD")
+            git(work, "commit", "-q", "--allow-empty", "-m", "release")
+            commit = git(work, "rev-parse", "HEAD")
+            git(work, "tag", "-s", "-m", "release", "signed")
+            git(work, "tag", "-a", "-m", "release", "unsigned")
+            git(work, "tag", "light")
+            git(work, "push", "-q", str(origin), "main", "--tags")
+
+            stub = root / "bin"
+            stub.mkdir()
+            gh = stub / "gh"
+            gh.write_text('#!/bin/sh\necho "$*" >> "$STUB_LOG"\necho "$STUB_VERIFIED"\nexit "$STUB_EXIT"\n', encoding="utf-8")
+            gh.chmod(0o755)
+            log = root / "gh.log"
+
+            def fetch(tag: str, *, sha: str = commit, verified: str = "true", gh_exit: int = 0):
+                # The git commands of actions/checkout for a pushed tag with fetch-depth 0.
+                checkout = root / "checkout"
+                shutil.rmtree(checkout, ignore_errors=True)
+                git(root, "init", "-q", str(checkout))
+                git(checkout, "remote", "add", "origin", str(origin))
+                git(checkout, "fetch", "-q", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*")
+                git(checkout, "fetch", "-q", "--no-tags", "--prune", "origin", f"+{commit}:refs/tags/{tag}")
+                git(checkout, "checkout", "-q", "--force", f"refs/tags/{tag}")
+                self.assertEqual(git(checkout, "cat-file", "-t", f"refs/tags/{tag}"), "commit")
+                log.write_text("", encoding="utf-8")
+                res = subprocess.run(
+                    [str(FETCH_TAG_SCRIPT), tag, sha],
+                    cwd=checkout,
+                    env={
+                        **env,
+                        "PATH": f"{stub}{os.pathsep}{env['PATH']}",
+                        "GITHUB_REPOSITORY": "quicksilver-ai/quicksilver",
+                        "STUB_LOG": str(log),
+                        "STUB_VERIFIED": verified,
+                        "STUB_EXIT": str(gh_exit),
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+                return res, checkout
+
+            tag_object = git(work, "rev-parse", "refs/tags/signed")
+            res, checkout = fetch("signed")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(git(checkout, "rev-parse", "refs/tags/signed"), tag_object)
+            self.assertEqual(
+                log.read_text(encoding="utf-8"),
+                f"api repos/quicksilver-ai/quicksilver/git/tags/{tag_object} --jq .verification.verified\n",
+            )
+
+            for tag, kwargs, want in (
+                ("light", {}, "is not an annotated tag"),
+                ("unsigned", {}, "has no SSH signature"),
+                ("signed-old", {}, f"does not name commit {commit}"),
+                ("signed", {"sha": old}, f"does not name commit {old}"),
+                ("signed", {"verified": "false"}, "GitHub does not accept the signature"),
+                ("signed", {"gh_exit": 1}, ""),
+                ("missing", {}, "refs/tags/missing"),
+            ):
+                with self.subTest(tag=tag, **kwargs):
+                    res, _ = fetch(tag, **kwargs)
+                    self.assertNotEqual(res.returncode, 0, res.stdout)
+                    self.assertIn(want, res.stderr)
+                    self.assertEqual(res.stdout, "")
 
     def test_pip_accepts_macosx_27_0_and_refuses_27_2_plus_subprocess_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:

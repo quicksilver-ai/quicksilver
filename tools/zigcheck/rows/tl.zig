@@ -111,6 +111,20 @@ pub const rows = [_]Row{
                 .remover = "none: benchmark harness port outside quickpack",
             },
             .{
+                .site = .{ .path = "packages/quickserve/src/check_abi.zig", .decl = "run" },
+                .name = "argv",
+                .count = 1,
+                .reason = "qsrv check-abi runs its checks in a child of this same executable, so a plugin that crashes or hangs is a failed check (#2146)",
+                .remover = "none: child process lifecycle",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/check_abi.zig", .decl = "run" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "qsrv check-abi runs its checks in a child of this same executable, so a plugin that crashes or hangs is a failed check (#2146)",
+                .remover = "none: child process lifecycle",
+            },
+            .{
                 .site = .{ .path = "packages/quickserve/src/bench_tests.zig", .decl = "stubRun" },
                 .name = "spawn",
                 .count = 2,
@@ -181,14 +195,14 @@ pub const rows = [_]Row{
                 .remover = "none: dev/build checker tool outside quickpack",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion_zero_overhead_check.zig", .decl = "runCmd" },
+                .site = .{ .path = "tools/fusion_zero_overhead_check.zig", .decl = "runCmd" },
                 .name = "argv",
                 .count = 4,
                 .reason = "zero-overhead IR verification harness runs compiler commands",
                 .remover = "none: test harness tool outside quickpack",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion_zero_overhead_check.zig", .decl = "verifyPinnedMetalToolchain" },
+                .site = .{ .path = "tools/fusion_zero_overhead_check.zig", .decl = "verifyPinnedMetalToolchain" },
                 .name = "argv",
                 .count = 1,
                 .reason = "zero-overhead harness invokes scripts/fetch-pinned.sh --verify",

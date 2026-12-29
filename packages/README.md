@@ -62,7 +62,7 @@ The packages are now in `.quickpack/libs/`. Keep `--kind lib`: it puts all of th
 .qsyaml = .{ .path = ".quickpack/libs/qsyaml" },
 ```
 
-Without a version, `qpk` takes the newest commit of the branch `main`. To choose one, add `@` and the full commit at the end, as in `…//packages/qsyaml@<commit>`. On another computer, run `qpk install --no-build`. `zig build` compiles the packages as part of your program, so `qpk` must not build them.
+Without a version, `qpk` takes the commit that it was built from (`qpk --version` prints it). To choose another, add `@` and the full commit at the end, as in `…//packages/qsyaml@<commit>`. On another computer, run `qpk install --no-build`. `zig build` compiles the packages as part of your program, so `qpk` must not build them.
 
 | Package | With `qpk` today |
 | --- | --- |

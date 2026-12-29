@@ -2792,18 +2792,9 @@ fn addZigCheckHandles(
                     } else |_| {}
                 }
                 if (std.fs.path.dirname(zig_dir)) |zig_parent| {
+                    // zigcheck refuses to skip a folder of `tools/zigcheck/roots.tsv` (ZC-ROOT).
                     if (std.mem.eql(u8, zig_parent, real_root)) {
-                        const base = std.fs.path.basename(zig_dir);
-                        const is_source_dir = std.mem.eql(u8, base, "src") or
-                            std.mem.eql(u8, base, "packages") or
-                            std.mem.eql(u8, base, "scripts") or
-                            std.mem.eql(u8, base, "bindings") or
-                            std.mem.eql(u8, base, "include") or
-                            std.mem.eql(u8, base, "docs") or
-                            std.mem.eql(u8, base, "tests");
-                        if (!is_source_dir) {
-                            detected_skip_root_dir = base;
-                        }
+                        detected_skip_root_dir = std.fs.path.basename(zig_dir);
                     }
                 }
             }
@@ -2858,7 +2849,7 @@ fn addZigCheckHandles(
     test_step.dependOn(&run_check.step);
 
     const zc_step = b.step("zigcheck", "Run std.zig.Ast source owner-rule checker and unit tests, and the package and kernel-group checks");
-    const zc_sources_step = b.step("zigcheck-sources", "Only the std.zig.Ast source owner-rule checker and its unit tests; also works on a part of the tree");
+    const zc_sources_step = b.step("zigcheck-sources", "Only the std.zig.Ast source owner-rule checker and its unit tests, over the whole repository");
     zc_sources_step.dependOn(&run_unit.step);
     zc_sources_step.dependOn(&run_check.step);
     zc_step.dependOn(zc_sources_step);
@@ -2884,6 +2875,8 @@ const quicktok_build = @import("packages/quicktok/build.zig");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    // The repository's top-level folders (`roots.tsv`); each importer gives it its own target.
+    const repo_roots_mod = b.createModule(.{ .root_source_file = b.path("tools/zigcheck/roots.zig") });
     const precompile_metal = b.option(
         bool,
         "precompile-metal",
@@ -3646,6 +3639,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .imports = &.{
                 .{ .name = "fsopen", .module = core_host.fsopen },
+                .{ .name = "repo_roots", .module = repo_roots_mod },
             },
         });
         const grep_tests = addQsTest(b, "objc-observe-grep-check", grep_mod, filters);
@@ -4087,6 +4081,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickhip_version", .module = quickhip_ver_mod },
             .{ .name = "quickmetal_version", .module = quickmetal_ver_mod },
             .{ .name = "quickrdna4_version", .module = quickrdna4_ver_mod },
+            .{ .name = "repo_roots", .module = repo_roots_mod },
         },
     });
     // Imports `quicksilver`/`c_abi` only for comptime enum/layout/version metadata and parses
@@ -4483,6 +4478,21 @@ pub fn build(b: *std.Build) void {
 
             const run_qsrv_kl_eval = b.addSystemCommand(&.{ "scripts/ci/run-test", "scripts/test-qsrv-kl-eval.py" });
             run_qsrv_kl_eval.addArtifactArg(qsrv_exe);
+            // Only the test loads this engine. It is not installed and not part of a package.
+            run_qsrv_kl_eval.addArtifactArg(b.addLibrary(.{
+                .name = "qsrv_test_table_engine",
+                .linkage = .dynamic,
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("packages/quickserve/test/table_engine.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                    .link_libc = true,
+                    .imports = &.{
+                        .{ .name = "fsopen", .module = fsopen_mod },
+                        .{ .name = "quickengine", .module = qe_mod },
+                    },
+                }),
+            }));
             run_qsrv_kl_eval.has_side_effects = true;
             qs_serve_test_step.dependOn(&run_qsrv_kl_eval.step);
         }
@@ -5007,6 +5017,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quickgroup_common_header", .module = core.quickgroup_common_header_host.? },
                 .{ .name = "qs_nonfinite_lint", .module = core_host.qs_nonfinite_lint },
                 .{ .name = "metal_units", .module = core.test_metal_units_host.? },
+                .{ .name = "repo_roots", .module = repo_roots_mod },
             },
         };
         const kg_check_mod = b.createModule(kg_check_opts);
@@ -5127,7 +5138,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const kg_fusion_zo_mod = b.createModule(.{
-        .root_source_file = b.path("packages/groups/fusion_zero_overhead_check.zig"),
+        .root_source_file = b.path("tools/fusion_zero_overhead_check.zig"),
         .target = b.graph.host,
         .optimize = optimize,
         .imports = &.{
@@ -5181,7 +5192,7 @@ pub fn build(b: *std.Build) void {
     }
     kg_fusion_cpp_mod.addIncludePath(kg_umbrellas_wf.getDirectory());
     kg_fusion_cpp_mod.addCSourceFile(.{
-        .file = b.path("packages/groups/fusion_gen_verify.cpp"),
+        .file = b.path("tools/fusion_gen_verify.cpp"),
         .flags = &.{ "-std=c++14", "-Wall", "-Wextra", "-Werror" },
     });
     const run_kg_fusion_cpp = b.addRunArtifact(b.addExecutable(.{
@@ -5274,7 +5285,8 @@ pub fn build(b: *std.Build) void {
     run_kg_fusion_neg.addDirectoryArg(b.path("packages/groups/common/include"));
     run_kg_fusion_neg.addDirectoryArg(gen_hdr_dir);
     run_kg_fusion_neg.addFileArg(b.path("packages/groups/fusion/test/neg_sig_mismatch.cpp"));
-    run_kg_fusion_neg.addFileArg(b.path("packages/groups/fusion_neg_matrix_hook_mismatch.cpp"));
+    run_kg_fusion_neg.addFileArg(b.path("tools/fusion_neg_matrix_hook_mismatch.cpp"));
+    run_kg_fusion_neg.addDirectoryArg(b.path("packages/groups"));
     _ = run_kg_fusion_neg.addOutputFileArg("neg_check.ok");
 
     const kg_fusion_step = b.step("quickgroup-fusion-test", "Run quickgroup-fusion comptime tree, generated C++14 ABI, and zero-overhead IR tests");
@@ -5547,7 +5559,7 @@ pub fn build(b: *std.Build) void {
 
     // Standalone direct-ROCr HSA parity harness for AMD RDNA kernel groups (#207, #310).
     const rdna_hsa_parity_mod = b.createModule(.{
-        .root_source_file = b.path("packages/groups/rdna_hsa_parity_main.zig"),
+        .root_source_file = b.path("tools/rdna_hsa_parity_main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -5577,7 +5589,7 @@ pub fn build(b: *std.Build) void {
 
     // Standalone direct-ROCr HSA unary transcendental sweep tool for RDNA (#207, #310).
     const rdna_sweep_mod = b.createModule(.{
-        .root_source_file = b.path("packages/groups/rdna_transcendental_sweep_main.zig"),
+        .root_source_file = b.path("tools/rdna_transcendental_sweep_main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,

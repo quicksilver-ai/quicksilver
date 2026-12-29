@@ -3571,6 +3571,7 @@ test "quicktok (#2079): a tiktoken.model that cannot be used exactly is refused 
         .{ .replace = .{ "\"lstrip\":false", "\"lstrip\":true" }, .err = error.LoadFailed, .want = "unsupported added_tokens flag: lstrip" },
         .{ .ranks = "YQ== 0\nYg== 2\n", .err = error.LoadFailed, .want = "tiktoken.model is malformed" },
         .{ .ranks = "not base64\n", .err = error.LoadFailed, .want = "tiktoken.model is malformed" },
+        .{ .ranks = "YQ== 0\n\nYg==\n", .err = error.LoadFailed, .want = "tiktoken.model is malformed" },
     }) |c| {
         errdefer std.debug.print("{s}\n", .{c.want});
         var tmp = std.testing.tmpDir(.{});
@@ -3586,6 +3587,16 @@ test "quicktok (#2079): a tiktoken.model that cannot be used exactly is refused 
         try std.testing.expectError(c.err, qt.Tokenizer.openModelDir(io, gpa, path));
         try expectLastError(c.want);
     }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var large = try tmp.dir.createFile(io, "tiktoken.model", .{});
+    defer large.close(io);
+    try large.setLength(io, 32 * 1024 * 1024 + 1);
+    const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    try std.testing.expectError(error.TooLarge, qt.Tokenizer.openModelDir(io, gpa, path));
+    try expectLastError("tiktoken.model is larger than the limit of 32 MiB");
 }
 
 test "quicktok (#1799): a directory with its own template ignores the GGUF files beside it" {

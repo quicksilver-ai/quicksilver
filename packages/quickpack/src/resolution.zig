@@ -436,6 +436,10 @@ pub fn preflight(
         const inputs = try checkEntryBuiltMatches(a, io, st, sec, m, e, pkg, triple);
         var digest_out = try fetcher.verifyLockedDigest(a, pkg, e, sec.key, if (rec_opt) |*r| r else null);
         defer digest_out.deinit(a);
+        if (digest_out == .match or digest_out == .not_built) {
+            if (!e.isTransitive()) if (m.findDepConst(e.name)) |dep|
+                try fetcher.refuseChangedShim(a, io, "qpk: ", dep, pkg.fd);
+        }
         switch (digest_out) {
             .match => if (!isBuiltFrom(if (rec_opt) |*r| r else null, e, inputs)) {
                 if (first_missing_idx == null) first_missing_idx = entry_idx;

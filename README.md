@@ -101,6 +101,6 @@ Pass positive tensors. A step records on one command buffer. It does not synchro
 
 For each row, supply a scratch slice of at least `plan.width` floats. Call `try plan.bf16(row, bits, scratch)` or `try plan.int8(row, codes, group_size, scales, scratch)`. Both destinations contain one element per column. INT8 uses one positive scale per group, including a partial final group. Decode a value as `code * scale`. Conversion runs on the CPU during loading. Native Metal linear dispatch accepts dense BF16 or packed affine Q4 group 64 weights directly.
 
-Run `zig build quickquant-test -Dqs-filter="native decoder"` for conversion checks.
+Run `zig build quickquant-test -Dprecompile-metal=false` for conversion checks.
 
 Run `zig build qs-test -Dqs-filter="native llm"` for contract tests and `zig build gpu-test -Dqs-filter="native llm"` on a supported Metal host for live comparisons. The comment at the top of `packages/quickllm/src/llm.zig` gives the full contract: strides, ownership, dtype conversion, streams, cache lifetime, cancellation and errors. [LLM-INTERFACE-EPIC.md](docs/LLM-INTERFACE-EPIC.md) gives the status of the interface.

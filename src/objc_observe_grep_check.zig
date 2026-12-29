@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const fsopen = @import("fsopen");
+const repo_roots = @import("repo_roots");
 
 const ALLOWED_OBSERVER_PATH = "packages/quickdevice/src/c/qd_observe.m";
 
@@ -260,7 +261,7 @@ test "objc-observe-grep-check: all repo .m files outside qd_observe.m are clean"
     defer root_dir.close();
 
     var summary: WalkSummary = .{};
-    for ([_][]const u8{ "src", "packages" }) |sub_name| {
+    for (repo_roots.source_roots) |sub_name| {
         var sub = try fsopen.openDirBeneath(a, root_dir.fd, sub_name);
         defer sub.close();
         try walkDirForObjc(a, sub.fd, sub_name, &summary);

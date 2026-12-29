@@ -207,7 +207,7 @@ pub const rows = [_]Row{
                 .remover = "none: lookup lock check error mapping",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/lookup.zig", .decl = "errorHint" },
+                .site = .{ .path = "packages/quickpack/src/lookup.zig", .decl = "errorHintFor" },
                 .name = "NotInstalled",
                 .count = 1,
                 .reason = "formats CLI hint for error.NotInstalled",
@@ -1199,6 +1199,13 @@ pub const rows = [_]Row{
                 .name = "catch",
                 .count = 1,
                 .reason = "#1628: a read-only or full disk is a note after the committed install; every other error propagates",
+                .remover = "none: edge of the optional store",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/global_store.zig", .decl = "TempFolder.open" },
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "the store only helps to clean up a temporary folder: without it the folder is in the temporary folder of the system; OutOfMemory propagates",
                 .remover = "none: edge of the optional store",
             },
             .{
