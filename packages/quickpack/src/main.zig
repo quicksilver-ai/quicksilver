@@ -3419,15 +3419,8 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         if (sign_key) |sk| {
             const check_slug = try publish_release.resolveRemoteRepoSlugAlloc(allocator, io, wt.top, remote, ctx.cli_env.toolEnv());
             defer if (check_slug) |s| allocator.free(s);
-            var has_release_pem = false;
-            for (extra_assets) |spec| {
-                const raw_path = if (std.mem.indexOfScalar(u8, spec, '=')) |eq| spec[0..eq] else spec;
-                if (std.mem.eql(u8, std.fs.path.basename(raw_path), "release.pem")) {
-                    has_release_pem = true;
-                    break;
-                }
-            }
-            _ = try publish_release.validatePublishSigningKeyForRepo(allocator, sk, check_slug, has_release_pem);
+            var signing_key = try publish_release.resolveSigningKey(allocator, io, sk, check_slug, extra_assets, ctx.cli_env.toolEnv());
+            signing_key.deinit(allocator);
         }
     }
 
