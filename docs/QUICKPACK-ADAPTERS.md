@@ -6,7 +6,7 @@ An adapter lets `qpk` install a repository that has no `quickpack.yaml`. The ins
 
 ## Choose an overlay
 
-An overlay is a small YAML file that tells `qpk` how to treat such a repository: its adapter kind, language and include path. By convention, put the overlay under the consumer's `adapters/` directory. Set the dependency's `adapter` field to the overlay's relative path. Run previews from the consumer directory without `--write`, so the upstream tree stays unchanged.
+An overlay is a small YAML file that tells `qpk` how to treat such a repository: its adapter kind, language and include path. By convention, put the overlay under the consumer's `adapters/` directory. Set the dependency's `adapter` field to the overlay's relative path. Run previews from the consumer directory without `--write`, so the upstream tree stays unchanged. With `--write`, `qpk` creates `quickpack.yaml` there, but never replaces one.
 
 ```sh
 qpk adapt upstream --name mlx_serve_primitives --overlay adapters/mlx-serve-primitives.yaml > preview.yaml
