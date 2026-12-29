@@ -166,6 +166,9 @@ pub const VarId = enum(usize) {
     // ── libquicksilver AMD RDNA direct KFD PM4 vs ROCr HSA AQL transport ────
     rdna_backend = 40,
     rocr_visible_devices = 41,
+
+    // ── qpk package registry (#1997) ─────────────────────────────────────────
+    qpk_registry_url = 42,
 };
 
 pub const VarSpec = struct {
@@ -643,6 +646,16 @@ pub const TABLE = [_]VarSpec{
         .consumer = "src/device.zig (backendConfigForKind -> BackendConfig.flags)",
         .doc = "Select AMD ROCm GPU ordinal for direct /dev/kfd PM4 node matching (mirrors ROCr HSA ROCR_VISIBLE_DEVICES).",
     },
+    .{
+        .id = .qpk_registry_url,
+        .name = "QPK_REGISTRY_URL",
+        .kind = .path,
+        .images = .{ .qpk = true },
+        .default_path = null,
+        .grammar_hint = "https:// or http://127.0.0.1 URL with only a host and a port",
+        .consumer = "packages/quickpack/src/registry.zig",
+        .doc = "Address of the package registry that `qpk` asks; unset defaults to `https://qsrv.ai` (#1997).",
+    },
 };
 
 comptime {
@@ -882,6 +895,7 @@ pub const Config = struct {
     qpk_release_key_sha256: ?[]const u8 = defaultValue(.qpk_release_key_sha256),
     rdna_backend: ?[]const u8 = defaultValue(.rdna_backend),
     rocr_visible_devices: ?[]const u8 = defaultValue(.rocr_visible_devices),
+    qpk_registry_url: ?[]const u8 = defaultValue(.qpk_registry_url),
 
     /// Compile-time default config (equivalent to every variable unset or empty).
     pub const defaults: Config = .{};
@@ -1011,6 +1025,7 @@ pub const Config = struct {
             .github_token => cfg.github_token = parsed,
             .qpk_release_key => cfg.qpk_release_key = parsed,
             .qpk_release_key_sha256 => cfg.qpk_release_key_sha256 = parsed,
+            .qpk_registry_url => cfg.qpk_registry_url = parsed,
             .rdna_backend => {
                 if (!std.mem.eql(u8, parsed, "auto") and !std.mem.eql(u8, parsed, "pm4") and !std.mem.eql(u8, parsed, "aql")) {
                     if (diag) |d| d.* = .{ .var_name = row.name, .raw_value = raw, .expected = grammarExpected(row.id) };
@@ -1084,6 +1099,7 @@ pub const Config = struct {
             .qpk_release_key_sha256 => self.qpk_release_key_sha256,
             .rdna_backend => self.rdna_backend,
             .rocr_visible_devices => self.rocr_visible_devices,
+            .qpk_registry_url => self.qpk_registry_url,
         };
     }
 
@@ -1134,6 +1150,7 @@ pub const Config = struct {
             .qpk_release_key_sha256 => next.qpk_release_key_sha256 = val,
             .rdna_backend => next.rdna_backend = val,
             .rocr_visible_devices => next.rocr_visible_devices = val,
+            .qpk_registry_url => next.qpk_registry_url = val,
         }
         return next;
     }

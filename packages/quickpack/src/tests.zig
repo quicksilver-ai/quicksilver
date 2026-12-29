@@ -43,6 +43,7 @@ const config_mod = @import("config.zig");
 const trust_mod = @import("trust.zig");
 const user_file_mod = @import("user_file.zig");
 const project_init_mod = @import("project_init.zig");
+const registry_mod = @import("registry.zig");
 
 comptime {
     _ = store_mod;
@@ -63,6 +64,7 @@ comptime {
     _ = trust_mod;
     _ = user_file_mod;
     _ = project_init_mod;
+    _ = registry_mod;
 }
 
 test "one path rule for the files that a manifest names" {
