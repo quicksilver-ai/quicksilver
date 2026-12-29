@@ -2311,6 +2311,28 @@ test "#1028: qsrv memory budget precedence, narrow-only device alloc_ceiling cla
         try qs.recipes.formatStartupLine(gpa, &aw.writer, &res_clamp);
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "clamped from 500000 MiB to device alloc_ceiling") != null);
     }
+
+    // 4. The hint for a model that does not fit names what set the limit, and an option only if raising it helps.
+    const machine = "This is the most that this machine can give a model. Use a smaller model or a smaller --context.";
+    for ([_]struct { set: *const qd.RecipeSet, env_mb: ?u64 = null, flag_mb: ?u64 = null, hint: []const u8 }{
+        .{ .set = &empty_set, .hint = machine },
+        .{ .set = &rset, .flag_mb = 500000, .hint = machine },
+        .{ .set = &rset, .env_mb = 32768, .flag_mb = 16384, .hint = "--memory-budget-mb set this limit. Raise it, or use a smaller model or a smaller --context." },
+        .{ .set = &rset, .env_mb = 32768, .hint = "QSRV_MEMORY_BUDGET_MB set this limit. Raise it, or use a smaller model or a smaller --context." },
+        .{ .set = &rset, .hint = "The recipe 'metal/apple10' set this limit. Use a smaller model or a smaller --context." },
+    }) |case| {
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &mac512,
+            .backend = "metal",
+            .set = case.set,
+            .env_memory_budget_mb = case.env_mb,
+            .flags = .{ .memory_budget_mb = case.flag_mb },
+        }, null);
+        defer res.deinit(gpa);
+        const hint = try res.memoryBudgetHintAlloc(gpa);
+        defer gpa.free(hint);
+        try std.testing.expectEqualStrings(case.hint, hint);
+    }
 }
 
 test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a terminal, explicit name/path, and no persistence" {

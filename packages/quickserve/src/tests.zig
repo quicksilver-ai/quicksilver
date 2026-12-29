@@ -4639,10 +4639,11 @@ test "#1028: EngineHost.open refuses over-budget model via load_bytes BEFORE cal
         qs.EngineHost.open(gpa, &Spy.table, .{
             .model_dir = "/models/oversized",
             .memory_budget = 8 * 1024 * 1024, // 8 MiB < 16 MiB load_bytes
+            .memory_budget_hint = "Use a smaller model.",
         }, 0, &v),
     );
     try std.testing.expectEqual(@as(usize, 0), Spy.open_calls);
-    try std.testing.expect(std.mem.indexOf(u8, v.whySlice(), "load_bytes") != null);
+    try std.testing.expectEqualStrings("the model needs 0.02 GiB of memory, but the limit is 0.00 GiB. Use a smaller model.", v.whySlice());
 }
 
 test "#1869: EngineHost.open closes an engine that reserved more than the budget, its cache included" {

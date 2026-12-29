@@ -74,15 +74,18 @@ pub fn fits(bytes: u64, budget: ?u64) bool {
     return bytes <= (budget orelse return true);
 }
 
-/// `fits` with a message: returns null if the model fits, or the reason for the refusal.
+/// `fits` with a message: returns null if the model fits, or the reason for the refusal. The size is rounded up and the limit down, so
+/// the two numbers differ even if the model needs only one byte too much.
 pub fn overBudget(check: BudgetCheck, bytes: u64, budget: ?u64, buffer: *MessageBuffer) ?[]const u8 {
     if (fits(bytes, budget)) return null;
-    const limit = budget.?;
     const what = switch (check) {
-        .before_open => "model load_bytes",
-        .after_open => "model memory after open",
+        .before_open => "the model needs",
+        .after_open => "the loaded model holds",
     };
-    return format(buffer, "{s} ({d} bytes) exceeds memory_budget ({d} bytes)", .{ what, bytes, limit });
+    const gib = 1 << 30;
+    const size: u64 = @intCast((@as(u128, bytes) * 100 + gib - 1) / gib);
+    const limit: u64 = @intCast(@as(u128, budget.?) * 100 / gib);
+    return format(buffer, "{s} {d}.{d:0>2} GiB of memory, but the limit is {d}.{d:0>2} GiB", .{ what, size / 100, size % 100, limit / 100, limit % 100 });
 }
 
 fn format(buffer: *MessageBuffer, comptime fmt: []const u8, args: anytype) []const u8 {

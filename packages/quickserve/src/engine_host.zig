@@ -49,6 +49,8 @@ pub const OpenConfig = struct {
     context: u32 = 0,
     max_concurrent: u32 = 0,
     memory_budget: u64 = 0,
+    /// Sentences for the user after the sizes, if the model needs more than `memory_budget`.
+    memory_budget_hint: []const u8 = "",
     settings_json: []const u8 = "",
     options_json: []const u8 = "",
     served_model_name: ?[]const u8 = null,
@@ -465,6 +467,24 @@ pub const EngineLibrary = struct {
     }
 };
 
+test "error-path: EngineHost.refuseOverBudget" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator) !void {
+            var state: HostCallbackState = .{ .host_cb = undefined };
+            var v: qe.Verdict = .{};
+            try EngineHost.refuseOverBudget(a, .before_open, 1, 1, "hint", &state, &v);
+            try std.testing.expect(v.isOk());
+            EngineHost.refuseOverBudget(a, .before_open, 2, 1, "hint", &state, &v) catch |err| switch (err) {
+                error.EngineOpenFailed => return std.testing.expect(std.mem.endsWith(u8, v.whySlice(), " GiB. hint")),
+                else => return err,
+            };
+            return error.TestUnexpectedResult;
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
+}
+
 pub const EngineHost = struct {
     allocator: Allocator,
     dispatch: BackendDispatch,
@@ -533,7 +553,7 @@ pub const EngineHost = struct {
         if (quickplan.budgetFromOpen(cfg.memory_budget)) |budget| {
             var est_bytes: u64 = 0;
             const lbv = qe.Verdict.accept(table.load_bytes.?(&open_args, &est_bytes));
-            if (lbv.isOk()) try refuseOverBudget(.before_open, est_bytes,budget, host_state, out_verdict);
+            if (lbv.isOk()) try refuseOverBudget(allocator, .before_open, est_bytes, budget, cfg.memory_budget_hint, host_state, out_verdict);
         }
 
         const handle = table.open.?(&open_args, &raw_info, &verdict) orelse {
@@ -570,7 +590,7 @@ pub const EngineHost = struct {
         if (quickplan.budgetFromOpen(cfg.memory_budget)) |budget| {
             var mem: qe.Memory = .{};
             table.memory.?(handle, &mem);
-            try refuseOverBudget(.after_open, mem.active +| mem.cache, budget, host_state, out_verdict);
+            try refuseOverBudget(allocator, .after_open, mem.active +| mem.cache, budget, cfg.memory_budget_hint, host_state, out_verdict);
         }
 
         const chosen_name: []const u8 = blk: {
@@ -604,11 +624,15 @@ pub const EngineHost = struct {
     }
 
     /// Refuses the open if the engine needs more memory than the budget. After open, the caller's `errdefer` closes the engine.
-    fn refuseOverBudget(check: quickplan.BudgetCheck, bytes: u64, budget: u64, host_state: *HostCallbackState, out_verdict: ?*qe.Verdict) OpenError!void {
+    fn refuseOverBudget(allocator: Allocator, check: quickplan.BudgetCheck, bytes: u64, budget: u64, hint: []const u8, host_state: *HostCallbackState, out_verdict: ?*qe.Verdict) OpenError!void {
         var msg: quickplan.MessageBuffer = undefined;
-        const why = quickplan.overBudget(check, bytes, budget, &msg) orelse return;
+        const sizes = quickplan.overBudget(check, bytes, budget, &msg) orelse return;
         host_state.opening.store(false, .release);
-        if (out_verdict) |ov| ov.* = qe.Verdict.named(.failed, why);
+        if (out_verdict) |ov| {
+            const why = try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ sizes, if (hint.len > 0) ". " else "", hint });
+            defer allocator.free(why);
+            ov.* = qe.Verdict.named(.failed, why);
+        }
         return error.EngineOpenFailed;
     }
 
@@ -644,7 +668,7 @@ pub const EngineHost = struct {
         if (quickplan.budgetFromOpen(cfg.memory_budget)) |budget| {
             var est_bytes: u64 = 0;
             const lbv = V1CompatAdapter.copyVerdict(v1_tbl.load_bytes.?(&v1_open, &est_bytes));
-            if (lbv.isOk()) try refuseOverBudget(.before_open, est_bytes,budget, host_state, out_verdict);
+            if (lbv.isOk()) try refuseOverBudget(allocator, .before_open, est_bytes, budget, cfg.memory_budget_hint, host_state, out_verdict);
         }
 
         var raw_v1_info: qe.v1.Info = .{};
