@@ -81,4 +81,5 @@ Install the development skill pack anywhere with `qpk skill install --dev` (or `
 - **CLI & Packaging**: `qpk-simple`, `quickpack`, `quickpack-authoring`, `quickserve`, `quicksilver-dev`
 - **Engines, Backends & LLM Stack**: `quickengine-authoring`, `quickbackend-authoring`, `quickllm-and-quant`, `cuda-backend-porting`
 - **KGDAG & Kernel Porting**: `kgdag-architecture`, `kgdag-hook-design`, `kgdag-op-contract-dispatch`, `kgdag-row-fold-and-tile-reuse`, `kgdag-air-zero-overhead`, `kgdag-verification-parity`, `kernel-port-numerics`, `kernel-port-speed`
+- **Benchmarking & Reporting**: `benchmark-standard`
 - **GPU Performance Diagnostic Lenses**: `perf-lens-platform-state`, `perf-lens-algorithmic-work`, `perf-lens-determinism-parity`, `perf-lens-bubbles`, `perf-lens-drains`, `perf-lens-stalls`, `perf-lens-starvation`, `perf-lens-threadgroup-scheduling`, `perf-lens-occupancy`, `perf-lens-memory-hierarchy`, `perf-lens-slc-residency`, `perf-lens-compute-unit`

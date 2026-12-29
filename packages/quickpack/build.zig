@@ -96,6 +96,7 @@ fn createQpkModule(
         mod.addAnonymousImport("skill_kernel-port-numerics", .{ .root_source_file = b.path("skills/kernel-port-numerics/SKILL.md") });
         mod.addAnonymousImport("skill_kernel-port-speed", .{ .root_source_file = b.path("skills/kernel-port-speed/SKILL.md") });
         mod.addAnonymousImport("skill_cuda-backend-porting", .{ .root_source_file = b.path("skills/cuda-backend-porting/SKILL.md") });
+        mod.addAnonymousImport("skill_benchmark-standard", .{ .root_source_file = b.path("skills/benchmark-standard/SKILL.md") });
         mod.addAnonymousImport("skill_perf-lens-platform-state", .{ .root_source_file = b.path("skills/perf-lens-platform-state/SKILL.md") });
         mod.addAnonymousImport("skill_perf-lens-algorithmic-work", .{ .root_source_file = b.path("skills/perf-lens-algorithmic-work/SKILL.md") });
         mod.addAnonymousImport("skill_perf-lens-determinism-parity", .{ .root_source_file = b.path("skills/perf-lens-determinism-parity/SKILL.md") });
@@ -259,6 +260,7 @@ pub fn build(b: *std.Build) void {
     qpk_test_mod.addAnonymousImport("skill_kernel-port-numerics", .{ .root_source_file = b.path("skills/kernel-port-numerics/SKILL.md") });
     qpk_test_mod.addAnonymousImport("skill_kernel-port-speed", .{ .root_source_file = b.path("skills/kernel-port-speed/SKILL.md") });
     qpk_test_mod.addAnonymousImport("skill_cuda-backend-porting", .{ .root_source_file = b.path("skills/cuda-backend-porting/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_benchmark-standard", .{ .root_source_file = b.path("skills/benchmark-standard/SKILL.md") });
     qpk_test_mod.addAnonymousImport("skill_perf-lens-platform-state", .{ .root_source_file = b.path("skills/perf-lens-platform-state/SKILL.md") });
     qpk_test_mod.addAnonymousImport("skill_perf-lens-algorithmic-work", .{ .root_source_file = b.path("skills/perf-lens-algorithmic-work/SKILL.md") });
     qpk_test_mod.addAnonymousImport("skill_perf-lens-determinism-parity", .{ .root_source_file = b.path("skills/perf-lens-determinism-parity/SKILL.md") });

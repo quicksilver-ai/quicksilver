@@ -156,7 +156,14 @@ pub const ALL = [_]Skill{
         .content = @embedFile("skill_cuda-backend-porting"),
     },
 
-    // --- GPU performance diagnostic lenses ---
+    // --- Benchmarking & GPU performance diagnostic lenses ---
+    .{
+        .name = "benchmark-standard",
+        .category = .perf,
+        .is_dev = true,
+        .summary = "Mandatory LLM benchmark columns, greedy+card sweeps, concurrency/recovery, and chart spec",
+        .content = @embedFile("skill_benchmark-standard"),
+    },
     .{
         .name = "perf-lens-platform-state",
         .category = .perf,
@@ -374,7 +381,7 @@ pub fn formatListAlloc(gpa: std.mem.Allocator) ![]u8 {
 }
 
 test "skills: catalog integrity and lookup" {
-    try std.testing.expectEqual(@as(usize, 29), ALL.len);
+    try std.testing.expectEqual(@as(usize, 30), ALL.len);
     const qp = lookup("quickpack").?;
     try std.testing.expect(!qp.is_dev);
     try std.testing.expectEqual(Category.core, qp.category);
@@ -389,6 +396,7 @@ test "skills: catalog integrity and lookup" {
     try std.testing.expect(lookup("quickllm-and-quant") != null);
     try std.testing.expect(lookup("cuda-backend-porting") != null);
     try std.testing.expect(lookup("kgdag-architecture") != null);
+    try std.testing.expect(lookup("benchmark-standard") != null);
     try std.testing.expect(lookup("perf-lens-occupancy") != null);
     try std.testing.expect(lookup("does-not-exist") == null);
     try std.testing.expect(!isSafeSkillName("../escape"));
@@ -407,7 +415,7 @@ test "skills: selectForInstall default, --dev, --all, named, dedup, errors" {
         try std.testing.expectEqualStrings("quickpack", sel.items.items[0].name);
     }
 
-    // --dev -> all 23 dev skills (excludes paranoid quickpack doc with scanner fixtures).
+    // --dev -> all dev skills (excludes paranoid quickpack doc with scanner fixtures).
     {
         var sel = try selectForInstall(gpa, false, true, &.{});
         defer sel.deinit(gpa);
@@ -415,7 +423,7 @@ test "skills: selectForInstall default, --dev, --all, named, dedup, errors" {
         for (sel.items.items) |s| try std.testing.expect(s.is_dev);
     }
 
-    // --all -> all 24 bundled skills.
+    // --all -> all bundled skills.
     {
         var sel = try selectForInstall(gpa, true, false, &.{});
         defer sel.deinit(gpa);

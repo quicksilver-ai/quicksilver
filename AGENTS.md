@@ -90,7 +90,11 @@ Quicksilver pins **Zig 0.17.1** (in `build.zig.zon`). Pass `-Dprecompile-metal=f
 6. **Kernel porting, determinism, and performance discipline**:
    - Lift the fastest proven implementation verbatim and parameterize only genuine variations (weight loader, epilogue, quant format) — do not rewrite tuned cores from scratch.
    - Never swap or delete a served kernel without proving **both** bit-exact parity (`0-ULP` for lossless paths, zero nondeterministic float atomics, explicit `MathMode`) and full-range hardware timing across decode (`M=1`), speculative verify (`M=2..8`), prompt tails (`M=9..16`), and prefill (`M=64..4096+`).
-7. **Hygiene & zero-secret discipline**:
+7. **Benchmarking & reporting discipline (`benchmark-standard`)**:
+   - Report **both** greedy (`temperature: 0`) and explicit model-card sampling (`temperature`, `top_p`, `top_k`) with speculative decoding enabled as served in both modes; never report greedy-only sweeps as complete.
+   - Sweep context by doubling from `1K` to native `max_position_embeddings` (documenting any physical memory ceiling explicitly) and concurrency `B = 1, 2, 4, 8, 16` with cross-slot greedy parity and a post-max-batch solo `B = 1` speculative recovery check.
+   - Every benchmark table must report all six mandatory columns (`Prefill tok/s`, `Decode tok/s`, `TTFT (s)`, `Wall time (s)`, `Spec-decode hit rate (%)`, `Peak memory (GiB)`) across every measured row, with no composite score and always `tok/s` (never `s/tok`). Charts follow the light-theme `3840x2160` 2-panel spec in `benchmark-standard`.
+8. **Hygiene & zero-secret discipline**:
    - Never commit API keys, tokens, private hostnames, personal filesystem paths, or internal codenames in source, docs, recipes, tests, or skills.
    - Do not add new `security.waive:` entries in `packages/quickpack/quickpack.yaml` for docs or skills; write scanner-clean text instead.
 
@@ -114,4 +118,5 @@ qpk skill print <name>              # print a specific skill to stdout
 | **CLI, Packaging & Serving** | `qpk-simple`, `quickpack`, `quickpack-authoring`, `quickserve`, `quicksilver-dev` |
 | **Engines, Backends & LLM Stack** | `quickengine-authoring`, `quickbackend-authoring`, `quickllm-and-quant`, `cuda-backend-porting` |
 | **KGDAG & Kernel Porting** | `kgdag-architecture`, `kgdag-hook-design`, `kgdag-op-contract-dispatch`, `kgdag-row-fold-and-tile-reuse`, `kgdag-air-zero-overhead`, `kgdag-verification-parity`, `kernel-port-numerics`, `kernel-port-speed` |
+| **Benchmarking & Reporting** | `benchmark-standard` |
 | **GPU Performance Diagnostic Lenses** | `perf-lens-platform-state`, `perf-lens-algorithmic-work`, `perf-lens-determinism-parity`, `perf-lens-bubbles`, `perf-lens-drains`, `perf-lens-stalls`, `perf-lens-starvation`, `perf-lens-threadgroup-scheduling`, `perf-lens-occupancy`, `perf-lens-memory-hierarchy`, `perf-lens-slc-residency`, `perf-lens-compute-unit` |
