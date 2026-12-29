@@ -29,11 +29,11 @@ pub fn baseUrlAlloc(a: Allocator, configured: ?[]const u8) Error![]u8 {
     const raw = configured orelse DEFAULT_URL;
     const base = try std.ascii.allocLowerString(a, std.mem.trimEnd(u8, raw, "/"));
     errdefer a.free(base);
-    const proto = tools.classifyCurlUrl(base) catch |err| {
+    _ = tools.classifyCurlUrl(base) catch |err| {
         std.debug.print("qpk: QPK_REGISTRY_URL '{s}' is refused ({s}): use https://, or http://127.0.0.1\n", .{ raw, @errorName(err) });
         return error.InvalidRegistryUrl;
     };
-    const authority = base[(if (proto == .https) "https://" else "http://").len..];
+    const authority = base[std.mem.indexOf(u8, base, "://").? + "://".len ..];
     for (authority) |c| {
         if (std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, ".-:", c) != null) continue;
         std.debug.print("qpk: QPK_REGISTRY_URL '{s}' is refused: use only a scheme, a host and a port\n", .{raw});
