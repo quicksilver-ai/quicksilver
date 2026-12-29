@@ -466,6 +466,13 @@ pub const rows = [_]Row{
                 .remover = "none: process-created staging/store lifecycle",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "copyWholeCheckout" },
+                .name = "createDirPath",
+                .count = 1,
+                .reason = "process-created staging, extraction, and store pruning directory operations",
+                .remover = "none: process-created staging/store lifecycle",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "extractSubdirClean" },
                 .name = "createDirPath",
                 .count = 1,
@@ -490,13 +497,6 @@ pub const rows = [_]Row{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "makeUniqueStagingDirIn" },
                 .name = "createDirPath",
                 .count = 2,
-                .reason = "process-created staging, extraction, and store pruning directory operations",
-                .remover = "none: process-created staging/store lifecycle",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "moveCheckoutInto" },
-                .name = "createDirPath",
-                .count = 1,
                 .reason = "process-created staging, extraction, and store pruning directory operations",
                 .remover = "none: process-created staging/store lifecycle",
             },
@@ -2252,6 +2252,13 @@ pub const rows = [_]Row{
                 .remover = "none: process-created staging/store lifecycle",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "copyWholeCheckout" },
+                .name = "std.Io.Dir.cwd",
+                .count = 1,
+                .reason = "process-created staging, extraction, and store pruning directory operations",
+                .remover = "none: process-created staging/store lifecycle",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "extractSubdirClean" },
                 .name = "std.Io.Dir.cwd",
                 .count = 1,
@@ -2267,13 +2274,6 @@ pub const rows = [_]Row{
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "makeUniqueStagingDirIn" },
-                .name = "std.Io.Dir.cwd",
-                .count = 1,
-                .reason = "process-created staging, extraction, and store pruning directory operations",
-                .remover = "none: process-created staging/store lifecycle",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "moveCheckoutInto" },
                 .name = "std.Io.Dir.cwd",
                 .count = 1,
                 .reason = "process-created staging, extraction, and store pruning directory operations",
