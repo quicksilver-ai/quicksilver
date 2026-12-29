@@ -1905,7 +1905,7 @@ test "quicktok (#1619): normalizeChatRequestAlloc validates tool_choice and stri
         ;
         const norm_two = try qt.normalizeChatRequestAlloc(gpa, req_two);
         defer gpa.free(norm_two);
-        try std.testing.expect(std.mem.indexOf(u8, norm_two, "Be brief.\\nYou MUST call one of the available functions.") != null);
+        try std.testing.expect(std.mem.indexOf(u8, norm_two, "Be brief.\\n\\nYou MUST call one of the available functions.") != null);
 
         const req_named =
             \\{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"a"}},{"type":"function","function":{"name":"b"}}],"tool_choice":{"type":"function","function":{"name":"b"}}}
@@ -1913,6 +1913,56 @@ test "quicktok (#1619): normalizeChatRequestAlloc validates tool_choice and stri
         const norm_named = try qt.normalizeChatRequestAlloc(gpa, req_named);
         defer gpa.free(norm_named);
         try std.testing.expect(std.mem.indexOf(u8, norm_named, "You MUST call the function \\\"b\\\"") != null);
+    }
+}
+
+test "quicktok: a tool call with blank arguments has none" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "", " \\n\\t" }) |arguments| {
+        const request = try std.fmt.allocPrint(gpa,
+            \\{{"messages":[{{"role":"assistant","content":null,"tool_calls":[{{"type":"function","function":{{"name":"ping","arguments":"{s}"}}}}]}}]}}
+        , .{arguments});
+        defer gpa.free(request);
+        const norm = try qt.normalizeChatRequestAlloc(gpa, request);
+        defer gpa.free(norm);
+        try std.testing.expect(std.mem.indexOf(u8, norm, "\"arguments\":{}") != null);
+    }
+}
+
+test "quicktok: a message without content or reasoning renders where the template needs the field" {
+    const gpa = std.testing.allocator;
+    const messages =
+        \\{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"type":"function","function":{"name":"ping","arguments":"{}"}}]},{"role":"tool"},{"role":"assistant","content":"done","reasoning_content":"why"}]}
+    ;
+    // Each template has the lines of its public model family that read the field.
+    const cases = [_]struct { template: []const u8, want: []const u8 }{
+        // gpt-oss
+        .{
+            .template = "{%- for m in messages %}{%- if \"content\" in m %}{%- if \"<|channel|>final\" in m.content %}{{ raise_exception('markup') }}{%- endif %}{%- endif %}[{{ m.content }}]{%- endfor %}",
+            .want = "[hi][][][done]",
+        },
+        // LFM2
+        .{
+            .template = "{%- for m in messages %}{%- set content = m.content %}{%- if content is not string %}{%- set content = content | tojson %}{%- endif %}[{{ content }}]{%- endfor %}",
+            .want = "[hi][][][done]",
+        },
+        // K2-Horizon
+        .{
+            .template = "{%- for m in messages %}{%- if m.role == 'assistant' %}{%- if 'reasoning_content' not in m %}{{ raise_exception('missing a thinking field') }}{%- endif %}{{ '<' + 'ifm|think' + '>' + m.reasoning_content }}{%- endif %}{%- endfor %}",
+            .want = "<ifm|think><ifm|think>why",
+        },
+        // Every other template sees the message as the client sent it.
+        .{
+            .template = "{%- for m in messages %}[{{ m.content is defined }},{{ m.content is none }},{{ 'reasoning_content' in m }}]{%- endfor %}",
+            .want = "[True,False,False][True,True,False][False,False,False][True,False,True]",
+        },
+    };
+    for (cases) |case| {
+        var template = try qt.Template.open(gpa, case.template, null);
+        defer template.deinit();
+        const rendered = try template.renderAlloc(gpa, messages, null);
+        defer gpa.free(rendered);
+        try std.testing.expectEqualStrings(case.want, rendered);
     }
 }
 
