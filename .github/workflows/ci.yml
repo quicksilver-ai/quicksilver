@@ -539,9 +539,10 @@ jobs:
             --no-skips \
             --summary-out "$RUNNER_TEMP/gpu-test-summary.txt" \
             --log-out "$RUNNER_TEMP/gpu-test.log" || failed=1
-          export OBJC_DISABLE_AUTORELEASE_COALESCING=YES OBJC_DISABLE_AUTORELEASE_COALESCING_LRU=YES
-          python3 -I scripts/ci/run-gpu-tests.py --binary ./zig-out/bin/objc-pool-gpu-test --no-skips || failed=1
-          MTL_DEBUG_LAYER=1 python3 -I scripts/ci/run-gpu-tests.py --binary ./zig-out/bin/objc-pool-gpu-test-dbg --no-skips || failed=1
+          OBJC_DISABLE_AUTORELEASE_COALESCING=YES OBJC_DISABLE_AUTORELEASE_COALESCING_LRU=YES \
+            python3 -I scripts/ci/run-gpu-tests.py --binary ./zig-out/bin/objc-pool-gpu-test --no-skips || failed=1
+          OBJC_DISABLE_AUTORELEASE_COALESCING=YES OBJC_DISABLE_AUTORELEASE_COALESCING_LRU=YES MTL_DEBUG_LAYER=1 \
+            python3 -I scripts/ci/run-gpu-tests.py --binary ./zig-out/bin/objc-pool-gpu-test-dbg --no-skips || failed=1
           ./zig-out/bin/qs-quant-admit-rows || failed=1
           [ -z "${failed:-}" ]
 

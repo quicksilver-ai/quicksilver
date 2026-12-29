@@ -584,7 +584,9 @@ class RunGpuTestsUnit(unittest.TestCase):
                 ("quicksilver-gpu-test", False, True),
             ],
         )
-        self.assertEqual(runs[2][0], "MTL_DEBUG_LAYER=1")
+        coalescing_off = ["OBJC_DISABLE_AUTORELEASE_COALESCING=YES", "OBJC_DISABLE_AUTORELEASE_COALESCING_LRU=YES"]
+        self.assertEqual(runs[1][:3], [*coalescing_off, "python3"])
+        self.assertEqual(runs[2][:4], [*coalescing_off, "MTL_DEBUG_LAYER=1", "python3"])
         gpu_step = mac_body[mac_body.index("- name: Run Metal GPU test binary with skip allow-list") :].split("- name:", 2)[1]
         self.assertIn("          ./zig-out/bin/qs-quant-admit-rows || failed=1\n", gpu_step)
         self.assertEqual(gpu_step.count("|| failed=1\n"), 4)
