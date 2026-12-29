@@ -223,6 +223,10 @@ args = sys.argv[1:]
 if args == ["--version"]:
     print("gh version 2.60.0-rehearsal")
     sys.exit(0)
+if args[:1] == ["api"] and args[2:] == ["--jq", ".verification.verified"]:
+    with urllib.request.urlopen(f"{{BASE}}/{{args[1]}}") as r:
+        print(json.dumps(json.load(r)["verification"]["verified"]))
+    sys.exit(0)
 if len(args) < 2 or args[0] != "release":
     sys.stderr.write("mock gh: unsupported args: " + repr(args) + "\\n")
     sys.exit(2)
@@ -441,6 +445,17 @@ def main():
         pub_env["PATH"] = mock_bin + ":" + pub_env.get("PATH", "/usr/bin:/bin")
         pub_env["QPK_GITHUB_API_URL"] = f"http://127.0.0.1:{port}"
         pub_env["GH_TOKEN"] = "ghs_rehearsal_ephemeral_token"
+        pub_env["GITHUB_REPOSITORY"] = state.repo_slug
+
+        # The state in which the job `publish` starts: the signed tag is on origin, main has moved on, and
+        # actions/checkout left a detached HEAD and the commit in refs/tags/<tag>.
+        tag_ref = f"refs/tags/{tag}"
+        run_cmd(["git", "tag", "-s", "-m", tag, tag], cwd=clone_dir)
+        later = run_cmd(["git", "commit-tree", "-p", "HEAD", "-m", "later", "HEAD^{tree}"], cwd=clone_dir).stdout.strip()
+        run_cmd(["git", "push", "--no-verify", "origin", tag_ref, f"{later}:refs/heads/main"], cwd=clone_dir)
+        run_cmd(["git", "checkout", "--detach"], cwd=clone_dir)
+        run_cmd(["git", "update-ref", tag_ref, head_sha], cwd=clone_dir)
+        run_cmd([os.path.join(repo, "scripts/ci/fetch-release-tag.sh"), tag, head_sha], cwd=clone_dir, env=pub_env)
 
         r_pub = run_cmd(
             [qpk, "publish", "--apply", "--yes", *publish_args, "--sign-key", sign_priv, "--asset", rel_pem],
@@ -458,7 +473,7 @@ def main():
                 )
             sys.exit(r_pub.returncode)
         assert f"published {tag}" in r_pub.stdout, r_pub.stdout
-        assert state.tag_verify_hits == 1, f"expected 1 tag verify call, got {state.tag_verify_hits}"
+        assert state.tag_verify_hits == 2, f"expected 2 tag verify calls (script and qpk), got {state.tag_verify_hits}"
 
         rel = state.releases.get(tag)
         assert rel is not None and rel["isDraft"] is False, rel
