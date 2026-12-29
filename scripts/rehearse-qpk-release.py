@@ -455,7 +455,9 @@ def main():
         run_cmd(["git", "push", "--no-verify", "origin", tag_ref, f"{later}:refs/heads/main"], cwd=clone_dir)
         run_cmd(["git", "checkout", "--detach"], cwd=clone_dir)
         run_cmd(["git", "update-ref", tag_ref, head_sha], cwd=clone_dir)
-        run_cmd([os.path.join(repo, "scripts/ci/fetch-release-tag.sh"), tag, head_sha], cwd=clone_dir, env=pub_env)
+        # From the checkout of this file, as in the workflow: --repo can be a test's small repository.
+        fetch_tag = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci/fetch-release-tag.sh")
+        run_cmd([fetch_tag, tag, head_sha], cwd=clone_dir, env=pub_env)
 
         r_pub = run_cmd(
             [qpk, "publish", "--apply", "--yes", *publish_args, "--sign-key", sign_priv, "--asset", rel_pem],
