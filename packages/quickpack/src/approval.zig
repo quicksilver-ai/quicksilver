@@ -8,6 +8,8 @@ const Sha = std.crypto.hash.sha2.Sha256;
 const Allocator = std.mem.Allocator;
 const manifest = @import("manifest.zig");
 const home_env_mod = @import("home_env.zig");
+const tools = @import("tools.zig");
+const zig_preflight = @import("zig_preflight.zig");
 
 pub const Request = struct {
     name: []const u8,
@@ -45,6 +47,105 @@ pub const Request = struct {
 };
 
 const field = manifest.hashField;
+
+/// What this machine gives a build besides PATH: the compilers and the settings of the user's shell.
+/// The build key covers it and the receipt keeps it. It never holds the value of a git setting, only a
+/// hash of the value without its credentials.
+pub const Machine = struct {
+    /// Sorted by name.
+    values: std.StringArrayHashMapUnmanaged([]u8) = .empty,
+
+    pub const XCODE = "Xcode";
+    pub const ZIG = "Zig";
+
+    pub fn of(a: Allocator, user: *const tools.BuildShell, chain: *const zig_preflight.Toolchain) Allocator.Error!Machine {
+        var out: Machine = .{};
+        errdefer out.deinit(a);
+        if (chain.zig_sha256) |sha| try out.putFmt(a, ZIG, "{s} {s}", .{ zig_preflight.PINNED_ZIG, &sha });
+        if (chain.xcode) |x| try out.putFmt(a, XCODE, "{s} {s}", .{ x.version, x.dir });
+        for (tools.BuildShell.VARS, user.vars) |name, value| {
+            // With an Xcode, its folder already stands for DEVELOPER_DIR.
+            if (chain.xcode != null and std.mem.eql(u8, name, "DEVELOPER_DIR")) continue;
+            if (value) |v| try out.putFmt(a, name, "{s}", .{v});
+        }
+        for (user.git.items) |setting| {
+            const clean = try tools.cleanGitSettingAlloc(a, setting);
+            defer clean.deinit(a);
+            const name = try std.fmt.allocPrint(a, "git {s}", .{clean.name});
+            defer a.free(name);
+            // A setting can occur more than once, and then the order counts.
+            var hash = Sha.init(.{});
+            field(&hash, out.values.get(name) orelse "");
+            field(&hash, clean.value orelse "");
+            var raw: [32]u8 = undefined;
+            hash.final(&raw);
+            try out.putFmt(a, name, "{s}", .{&std.fmt.bytesToHex(raw, .lower)});
+        }
+        out.sort();
+        return out;
+    }
+
+    pub fn deinit(self: *Machine, a: Allocator) void {
+        for (self.values.keys(), self.values.values()) |name, value| {
+            a.free(name);
+            a.free(value);
+        }
+        self.values.deinit(a);
+    }
+
+    fn putFmt(self: *Machine, a: Allocator, name: []const u8, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
+        const value = try std.fmt.allocPrint(a, fmt, args);
+        errdefer a.free(value);
+        if (self.values.getPtr(name)) |old| {
+            a.free(old.*);
+            old.* = value;
+            return;
+        }
+        const own_name = try a.dupe(u8, name);
+        errdefer a.free(own_name);
+        try self.values.put(a, own_name, value);
+    }
+
+    fn sort(self: *Machine) void {
+        const Order = struct {
+            names: []const []const u8,
+            pub fn lessThan(ctx: @This(), x: usize, y: usize) bool {
+                return std.mem.lessThan(u8, ctx.names[x], ctx.names[y]);
+            }
+        };
+        self.values.sort(Order{ .names = self.values.keys() });
+    }
+
+    /// A compiler that is gone does not change an install: it keeps the value of the receipt.
+    pub fn keepGoneTools(self: *Machine, a: Allocator, recorded: *const Machine) Allocator.Error!void {
+        for ([_][]const u8{ XCODE, ZIG }) |tool| {
+            if (self.values.contains(tool)) continue;
+            if (recorded.values.get(tool)) |old| try self.putFmt(a, tool, "{s}", .{old});
+        }
+        self.sort();
+    }
+
+    pub const Change = struct { name: []const u8, old: ?[]const u8, new: ?[]const u8 };
+
+    /// The first value that is not as recorded, or null.
+    pub fn changeSince(self: *const Machine, recorded: *const Machine) ?Change {
+        for (self.values.keys(), self.values.values()) |name, new| {
+            const old = recorded.values.get(name);
+            if (old == null or !std.mem.eql(u8, old.?, new)) return .{ .name = name, .old = old, .new = new };
+        }
+        for (recorded.values.keys(), recorded.values.values()) |name, old| {
+            if (!self.values.contains(name)) return .{ .name = name, .old = old, .new = null };
+        }
+        return null;
+    }
+
+    fn hashInto(self: *const Machine, hash: *Sha) void {
+        for (self.values.keys(), self.values.values()) |name, value| {
+            field(hash, name);
+            field(hash, value);
+        }
+    }
+};
 
 pub fn digest(
     build_path: []const u8,
@@ -371,6 +472,64 @@ test "approval: qpk-build-v4 digest is stable across projects and revokes on any
     for ([_][64]u8{ diff_path, diff_name, diff_cmd, diff_src, diff_prep, diff_id, diff_ep, diff_sec }) |other| {
         try std.testing.expect(!std.mem.eql(u8, &base, &other));
     }
+}
+
+test "error-path: Machine.of, Machine.putFmt, Machine.keepGoneTools" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        const Setting = tools.ExtraEnvPair;
+
+        fn machine(a: Allocator, chain: zig_preflight.Toolchain, git: []const Setting) !Machine {
+            var user: tools.BuildShell = .{ .path = "/bin", .vars = @splat(null) };
+            defer user.deinit(a);
+            try user.git.appendSlice(a, git);
+            return Machine.of(a, &user, &chain);
+        }
+
+        fn expectChange(a: Allocator, now: *const Machine, chain: zig_preflight.Toolchain, git: []const Setting, want: ?[]const u8) !void {
+            var other = try machine(a, chain, git);
+            defer other.deinit(a);
+            const change = other.changeSince(now) orelse return std.testing.expect(want == null);
+            try std.testing.expectEqualStrings(want orelse return error.UnexpectedChange, change.name);
+        }
+
+        fn body(a: Allocator) !void {
+            const xcode: zig_preflight.Toolchain.Xcode = .{ .dir = @constCast("/X"), .version = @constCast("17A1") };
+            const newer: zig_preflight.Toolchain.Xcode = .{ .dir = @constCast("/X"), .version = @constCast("17B2") };
+            const chain: zig_preflight.Toolchain = .{ .xcode = xcode, .zig_sha256 = @splat('a') };
+            const git = [_]Setting{
+                .{ .key = "url.https://me:SECRET@host/.insteadOf", .value = "https://github.com/" },
+                .{ .key = "http.extraHeader", .value = "SECRET" },
+            };
+            var now = try machine(a, chain, &git);
+            defer now.deinit(a);
+            for (now.values.keys(), now.values.values()) |name, value| {
+                try std.testing.expect(std.mem.indexOf(u8, name, "SECRET") == null);
+                try std.testing.expect(std.mem.indexOf(u8, value, "SECRET") == null);
+            }
+
+            try expectChange(a, &now, chain, &git, null);
+            try expectChange(a, &now, chain, &.{ git[1], git[0] }, null);
+            try expectChange(a, &now, chain, &.{ .{ .key = "url.https://me:OTHER@host/.insteadOf", .value = git[0].value }, .{ .key = git[1].key, .value = "OTHER" } }, null);
+            try expectChange(a, &now, chain, &.{ .{ .key = git[0].key, .value = "https://gitlab.com/" }, git[1] }, "git url.https://host/.insteadOf");
+            try expectChange(a, &now, chain, git[0..1], "git http.extraHeader");
+            try expectChange(a, &now, .{ .xcode = newer, .zig_sha256 = chain.zig_sha256 }, &git, Machine.XCODE);
+            try expectChange(a, &now, .{ .xcode = xcode, .zig_sha256 = @splat('b') }, &git, Machine.ZIG);
+
+            var gone = try machine(a, .{}, &git);
+            defer gone.deinit(a);
+            try std.testing.expect(gone.changeSince(&now) != null);
+            try gone.keepGoneTools(a, &now);
+            try std.testing.expect(gone.changeSince(&now) == null);
+
+            var one: Machine = .{};
+            defer one.deinit(a);
+            try one.putFmt(a, "b", "{d}", .{1});
+            try one.putFmt(a, "b", "{d}", .{2});
+            try std.testing.expectEqualStrings("2", one.values.get("b").?);
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
 }
 
 test "approval: the order of an adapter's variables changes neither the build key nor the build inputs" {
