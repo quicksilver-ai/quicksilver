@@ -6,7 +6,7 @@ Quickpack installs a project's dependencies into a flat store under `.quickpack/
 
 ## Lock, then install
 
-Run `qpk lock` to resolve pinned revisions and SemVer ranges into `quickpack.lock`. Then run `qpk install` to install from the lock. `qpk add` and `qpk update` also resolve, but `qpk install` never does (`allow_resolution` in [main.zig](../packages/quickpack/src/main.zig)).
+Run `qpk lock` to resolve pinned revisions and SemVer ranges into `quickpack.lock`. Then run `qpk install` to install from the lock. `qpk add` and `qpk update` also resolve. `qpk install` resolves only a short name with a version range, and an online `--weight` install (`allow_resolution` in [main.zig](../packages/quickpack/src/main.zig)).
 
 Without a lock entry, `qpk install` binds only self-pinned sources: local paths, URLs with a SHA-256, and full commit SHAs. An unlocked branch, tag or range fails with `UnboundEdge` (`bindEdge` in [fetcher.zig](../packages/quickpack/src/fetcher.zig)). [Support and layout](QUICKPACK-SUPPORT.md#why-keep-a-flat-project-store) says which files go into source control.
 
