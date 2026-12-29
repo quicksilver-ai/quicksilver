@@ -270,7 +270,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
     if (!no_install) {
         const gh_api_off = if (ctx.cli_env.cfg.get(.qpk_github_api_url)) |u| std.mem.eql(u8, u, "off") else false;
-        const is_github_candidate = (spec.short != null or spec.isBackend() or std.mem.startsWith(u8, spec.text, "github:")) and !gh_api_off;
+        const is_github_candidate = (spec.isGithub() or spec.isBackend()) and !gh_api_off;
         const needs_zig = (spec.requiresZig() or
             (explicit_build != null and (manifest.BuildCommandView{ .shell = explicit_build.? }).usesZig())) and !is_github_candidate;
         if (needs_zig) {
@@ -391,8 +391,7 @@ fn applyDeclaredKind(ctx: *Ctx, gen: *const activation.Generation, m: *manifest.
     defer rc.deinit(ctx.gpa);
     const triple = rc.triple();
     try package_arg.applyDeclaredKind(ctx.gpa, ctx.io, gen, dep, .{
-        // `qpk install` refuses a branch, tag or range without a lock, so it must not fetch one here.
-        .allow_resolution = opts.mode != .install,
+        .allow_resolution = true,
         .target_triple = triple,
         .tool_env = ctx.cli_env.toolEnv(),
         .home_env = ctx.cli_env.homeEnv(),
@@ -948,7 +947,6 @@ fn runInstallWithGen(
     }
 
     // Resolve inline specs in memory and write `quickpack.yaml` only after commit.
-    var short_name_resolves = false;
     var inline_proposed: ?[]u8 = null;
     defer if (inline_proposed) |p| allocator.free(p);
     var approved_spec_dep_name: ?[]u8 = null;
@@ -965,10 +963,8 @@ fn runInstallWithGen(
                 return err;
             };
             errdefer dep.deinit(allocator);
-            if (spec.short) |entry| {
-                // The table knows its kind. A version range needs a look at the releases, as in `qpk add`.
-                if (entry.release_range != null) short_name_resolves = true;
-            } else {
+            // The kind of a short name is in its table.
+            if (spec.short == null) {
                 _ = manifest_edit.startFromDeclaredKind(m, &dep);
                 try applyDeclaredKind(ctx, gen, m, &dep, opts);
             }
@@ -1188,7 +1184,8 @@ fn runInstallWithGen(
         triple.backend,
         .{
             .allow_update = allow_update,
-            .allow_resolution = allow_resolution or short_name_resolves or (resolved_weight != null and !offline),
+            // A package that the command names for the first time is looked up, as in `qpk add`.
+            .allow_resolution = allow_resolution or inline_specs.items.len > 0 or (resolved_weight != null and !offline),
             .run_builds = effective_run_builds and resolved_weight == null,
             .lock_only = mode == .lock,
             .report_skipped_builds = no_build and mode != .lock,

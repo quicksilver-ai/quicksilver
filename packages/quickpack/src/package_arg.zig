@@ -21,6 +21,11 @@ pub const Spec = struct {
     /// Set when `text` is a first-party short name such as `qsrv`.
     short: ?short_names.Entry = null,
 
+    /// True for a package on GitHub: a short name, `github:owner/name` or `owner/name`.
+    pub fn isGithub(self: Spec) bool {
+        return self.short != null or std.mem.startsWith(u8, self.text, "github:") or isOwnerAndName(self.text);
+    }
+
     pub fn isBackend(self: Spec) bool {
         return std.mem.startsWith(u8, self.text, "backend:");
     }
@@ -44,6 +49,16 @@ fn lookup(name: []const u8) ?short_names.Entry {
     return null;
 }
 
+/// `owner/name`, with an optional `//folder` and `@version`, stands for the same text after `github:`.
+/// A local folder needs `./`, so the two cannot be mixed up.
+fn isOwnerAndName(arg: []const u8) bool {
+    if (manifest.looksLikeShorthandSpec(arg)) return false;
+    const address = arg[0 .. std.mem.indexOfScalar(u8, arg, '@') orelse arg.len];
+    const repo = address[0 .. std.mem.indexOf(u8, address, "//") orelse address.len];
+    const slash = std.mem.indexOfScalar(u8, repo, '/') orelse return false;
+    return manifest.isSafeName(repo[0..slash]) and manifest.isSafeName(repo[slash + 1 ..]);
+}
+
 /// Expands a first-party short name to a `github:` shorthand spec: with its `release_range`, or else
 /// with the host commit compiled into this `qpk` binary (`qpk_build_opts.host_metal_backend_rev`).
 fn expandSpecAlloc(allocator: Allocator, entry: short_names.Entry) Allocator.Error![]u8 {
@@ -64,7 +79,7 @@ pub fn resolve(m: ?*const manifest.Manifest, arg: []const u8) PackageArg {
             if (man.findDepConst(entry.package_name) != null) return .{ .declared = entry.package_name };
         }
     }
-    if (short != null or manifest.looksLikeShorthandSpec(arg)) return .{ .spec = .{ .text = arg, .short = short } };
+    if (short != null or manifest.looksLikeShorthandSpec(arg) or isOwnerAndName(arg)) return .{ .spec = .{ .text = arg, .short = short } };
     return .unknown;
 }
 
@@ -91,6 +106,10 @@ pub fn parseSpec(
         const text = try expandSpecAlloc(a, entry);
         defer a.free(text);
         break :blk try manifest.parseShorthandSpec(a, text, explicit_name, explicit_kind orelse entry.kind);
+    } else if (isOwnerAndName(spec.text)) blk: {
+        const text = try std.mem.concat(a, u8, &.{ "github:", spec.text });
+        defer a.free(text);
+        break :blk try manifest.parseShorthandSpec(a, text, explicit_name, explicit_kind);
     } else try manifest.parseShorthandSpec(a, spec.text, explicit_name, explicit_kind);
     errdefer dep.deinit(a);
 
@@ -204,6 +223,33 @@ test "package_arg (#1891): a short name stands for the releases of its package, 
     }
 }
 
+test "package_arg: owner/name is a package on GitHub" {
+    const a = std.testing.allocator;
+    const Case = struct { arg: []const u8, repo: []const u8, subdir: ?[]const u8 = null, rev: ?[]const u8 = "main", version: ?[]const u8 = null };
+    for ([_]Case{
+        .{ .arg = "acme/tool", .repo = "acme/tool" },
+        .{ .arg = "acme/tool@v1", .repo = "acme/tool", .rev = "v1" },
+        .{ .arg = "acme/tool@feature/x", .repo = "acme/tool", .rev = "feature/x" },
+        .{ .arg = "acme/tool//packages/one@^1.2.0", .repo = "acme/tool", .subdir = "packages/one", .rev = null, .version = "^1.2.0" },
+    }) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.arg});
+        const spec = resolve(null, case.arg).spec;
+        try std.testing.expect(spec.isGithub());
+        var dep = try parseSpec(a, spec, null, null, null);
+        defer dep.deinit(a);
+        try std.testing.expectEqual(manifest.SourceKind.github, dep.source);
+        try std.testing.expectEqualStrings(case.repo, dep.repo.?);
+        try std.testing.expectEqualDeep(case.subdir, @as(?[]const u8, dep.subdir));
+        try std.testing.expectEqualDeep(case.rev, @as(?[]const u8, dep.rev));
+        try std.testing.expectEqualDeep(case.version, @as(?[]const u8, dep.version));
+    }
+    for ([_][]const u8{ "tool", "a/b/c", "/tool", "acme/", "acme/..", "../tool", "-x/tool", "acme//tool", "acme/tool name", "tool@a/b" }) |arg| {
+        errdefer std.debug.print("case: {s}\n", .{arg});
+        try std.testing.expect(!isOwnerAndName(arg));
+    }
+    try std.testing.expect(!resolve(null, "./acme/tool").spec.isGithub());
+}
+
 test "package_arg (#1784): every way to name a first-party package takes its neighbours too" {
     const a = std.testing.allocator;
     const repo = "github:quicksilver-ai/quicksilver";
@@ -245,6 +291,8 @@ test "error-path: parseSpec, applyDeclaredKind" {
             var short = try parseSpec(alloc, resolve(null, "qsrv").spec, null, null, null);
             defer short.deinit(alloc);
             if (short.kind != .lib or !kindNeedsFetch(&short)) return error.TestUnexpectedResult;
+            var hub = try parseSpec(alloc, resolve(null, "acme/tool").spec, null, null, null);
+            hub.deinit(alloc);
             var local = try parseSpec(alloc, .{ .text = path_spec }, "demo", null, null);
             defer local.deinit(alloc);
             // A path package needs no folder of the generation.

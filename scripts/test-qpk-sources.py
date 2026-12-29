@@ -895,15 +895,50 @@ class PackageArguments(unittest.TestCase):
         self.call("install", "github:fixture/hublib@"+spec.rpartition("@")[2])
         self.assert_installed("libs", "hublib")
 
-    def test_install_refuses_moving_ref_before_download(self):
+    def test_install_of_a_named_package_locks_its_moving_ref(self):
+        """`install` finds the commit of a new package, as `add` does, and keeps it from then on."""
+        pinned = self.git_package("moving", self.declared("  kind: lib\n", "moving"), "https://github.com/fixture/moving.git")
+        commit = pinned.rpartition("@")[2]
+        repo = self.root/"moving"
+        ident = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
+        subprocess.run(["git", "branch", "-M", "main"], cwd=repo, check=True)
+        subprocess.run(["git", "tag", "v1.0.0"], cwd=repo, check=True)
+        base = self.manifest.read_bytes()
+        for spec in ("github:fixture/moving", "github:fixture/moving@v1.0.0", "github:fixture/moving@^1.0.0",
+                     "fixture/moving@main", "fixture/moving"):
+            with self.subTest(spec=spec):
+                self.manifest.write_bytes(base)
+                shutil.rmtree(self.project/".quickpack")
+                (self.project/"quickpack.lock").unlink(missing_ok=True)
+                self.call("install", spec)
+                self.assert_installed("libs", "moving")
+                self.assertIn("repo: fixture/moving\n", self.manifest.read_text())
+                lock = (self.project/"quickpack.lock").read_bytes()
+                self.assertIn(f"commit: {commit}", lock.decode())
+                self.call("install", "--frozen")
+
+        subprocess.run(["git", *ident, "commit", "-q", "--allow-empty", "-m", "later"], cwd=repo, check=True)
+        self.call("install")
+        self.call("install", "moving")
+        self.assertEqual((self.project/"quickpack.lock").read_bytes(), lock)
+
+    def test_install_without_a_name_resolves_nothing(self):
+        """Only a package named on the command line is looked up; a new entry in the manifest needs `qpk lock`."""
         spec = self.git_package("moving", self.declared("  kind: lib\n", "moving")).rpartition("@")[0]
+        self.manifest.write_text(self.manifest.read_text()+f"libs:\n  moving:\n    source: git\n    url: {spec[4:]}\n    rev: main\n")
         shutil.rmtree(self.root/"moving")
+        r = self.call("install", reject=True)
+        self.assertIn("UnboundEdge", r.stderr)
+        self.assertFalse((self.project/"quickpack.lock").exists())
+
+    def test_install_of_a_missing_ref_changes_nothing(self):
+        self.git_package("moving", self.declared("  kind: lib\n", "moving"), "https://github.com/fixture/moving.git")
         before = self.manifest.read_bytes()
-        for ref in ("main", "v1.0.0", "^1.0.0"):
-            with self.subTest(ref=ref):
-                r = self.call("install", f"{spec}@{ref}", reject=True)
-                self.assertIn("UnboundEdge", r.stderr)
+        for spec in ("fixture/moving@no-such-branch", "fixture/moving@^9.0.0", "fixture/moving@", "fixture/../x", "fixture/"):
+            with self.subTest(spec=spec):
+                self.call("install", spec, reject=True)
                 self.assertEqual(self.manifest.read_bytes(), before)
+                self.assertFalse((self.project/"quickpack.lock").exists())
 
     def test_install_keeps_kernel_without_declared_kind(self):
         self.call("install", self.git_package("nokind", self.declared("", "nokind")))
