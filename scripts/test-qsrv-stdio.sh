@@ -23,6 +23,7 @@ esac
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
+export QUICKPACK_HOME="$tmp/qpk-home"
 
 # Deterministic declared device profile so the test works on both macOS and
 # CPU-only Linux without depending on host GPU hardware.

@@ -2004,8 +2004,99 @@ fn writeRecipeHelpJson(
     try w.writeByte('\n');
 }
 
+pub const EffectiveProjectDir = struct {
+    path: []u8,
+    using_global: bool,
+
+    pub fn deinit(self: *EffectiveProjectDir, allocator: Allocator) void {
+        allocator.free(self.path);
+        self.* = undefined;
+    }
+};
+
+fn hasQpkProjectMarkers(allocator: Allocator, dir_path: []const u8) Allocator.Error!bool {
+    const markers = [_][]const u8{
+        "quickpack.yaml",
+        "quickpack.lock",
+        ".quickpack",
+    };
+    for (markers) |name| {
+        const full = try std.fs.path.join(allocator, &.{ dir_path, name });
+        defer allocator.free(full);
+        if (fsopen.statNoFollow(allocator, fsopen.CWD, full)) |_| {
+            return true;
+        } else |err| switch (err) {
+            fsopen.Error.NotFound => {},
+            // Any non-NotFound error (permission, loop, IO) conservatively treats the
+            // directory as present so local projects fail closed instead of falling back.
+            else => return true,
+        }
+    }
+    return false;
+}
+
+/// Resolves the effective Quickpack project directory for `qsrv` (#2168):
+/// - If `project_dir` has any local project marker (`quickpack.yaml`, `quickpack.lock`, or
+///   `.quickpack/`), returns `project_dir` (`using_global = false`) — local projects NEVER
+///   silently fall back to or mix with the user-global store.
+/// - Otherwise, checks `$QUICKPACK_HOME/global` (when `quickpack_home` is non-empty and
+///   absolute) or `$HOME/.quickpack/global` (when `home_dir` is non-empty and absolute)
+///   with `O_NOFOLLOW` (refusing symlinked `global` dirs). When that directory exists and
+///   contains a Quickpack project marker, returns it with `using_global = true`.
+/// - Otherwise returns `project_dir` (`using_global = false`).
+pub fn resolveEffectiveProjectDir(
+    allocator: Allocator,
+    project_dir: []const u8,
+    quickpack_home: ?[]const u8,
+    home_dir: ?[]const u8,
+) Allocator.Error!EffectiveProjectDir {
+    if (try hasQpkProjectMarkers(allocator, project_dir)) {
+        return .{
+            .path = try allocator.dupe(u8, project_dir),
+            .using_global = false,
+        };
+    }
+
+    const global_dir: ?[]u8 = blk: {
+        if (quickpack_home) |qh| {
+            const t = std.mem.trimEnd(u8, qh, "/");
+            if (t.len > 0 and std.fs.path.isAbsolute(t)) {
+                break :blk try std.fmt.allocPrint(allocator, "{s}/global", .{t});
+            }
+            // Explicit non-empty QUICKPACK_HOME that is relative/invalid fails closed (no HOME fallback).
+            if (qh.len > 0) break :blk null;
+        }
+        if (home_dir) |hd| {
+            const t = std.mem.trimEnd(u8, hd, "/");
+            if (t.len > 0 and std.fs.path.isAbsolute(t)) {
+                break :blk try std.fmt.allocPrint(allocator, "{s}/.quickpack/global", .{t});
+            }
+        }
+        break :blk null;
+    };
+    if (global_dir) |gdir| {
+        const st_opt: ?fsopen.Stat = fsopen.statNoFollow(allocator, fsopen.CWD, gdir) catch null;
+        if (st_opt) |st| {
+            if (st.kind == .directory and try hasQpkProjectMarkers(allocator, gdir)) {
+                return .{
+                    .path = gdir,
+                    .using_global = true,
+                };
+            }
+        }
+        allocator.free(gdir);
+    }
+
+    return .{
+        .path = try allocator.dupe(u8, project_dir),
+        .using_global = false,
+    };
+}
+
 pub const ProjectBackendResolution = struct {
     resolution: qd.DeviceResolution,
+    effective_project_dir: []u8,
+    using_global_store: bool = false,
     in_qpk_project: bool = false,
     is_builtin_engine: bool = true,
     selected_engine_name: ?[]u8 = null,
@@ -2014,6 +2105,7 @@ pub const ProjectBackendResolution = struct {
 
     pub fn deinit(self: *ProjectBackendResolution, allocator: Allocator) void {
         self.resolution.deinit(allocator);
+        allocator.free(self.effective_project_dir);
         if (self.selected_engine_name) |n| allocator.free(n);
         if (self.engine_package_dir) |p| allocator.free(p);
         if (self.engine_library_path) |p| allocator.free(p);
@@ -2024,6 +2116,7 @@ pub const ProjectBackendResolution = struct {
 pub const ResolveProjectBackendOptions = struct {
     project_dir: []const u8 = ".",
     home_dir: ?[]const u8 = null,
+    quickpack_home: ?[]const u8 = null,
     engine_arg: []const u8 = "builtin",
     engine_explicit: bool = false,
     builtin_backends: []const []const u8 = &qd.backend_catalog.ALL_BACKEND_SHORTHANDS,
@@ -2411,12 +2504,20 @@ pub fn resolveProjectBackend(
     io: std.Io,
     opts: ResolveProjectBackendOptions,
 ) !ProjectBackendResolution {
+    const explicit_builtin = opts.engine_explicit and std.mem.eql(u8, opts.engine_arg, "builtin");
+    var eff_proj: EffectiveProjectDir = if (explicit_builtin)
+        .{ .path = try allocator.dupe(u8, opts.project_dir), .using_global = false }
+    else
+        try resolveEffectiveProjectDir(allocator, opts.project_dir, opts.quickpack_home, opts.home_dir);
+    errdefer eff_proj.deinit(allocator);
+    const active_project_dir = eff_proj.path;
+
     var in_qpk_project = false;
     var project_backends_owned: ?[][]u8 = null;
     defer if (project_backends_owned) |pb| qpl.freeStringSlice(allocator, pb);
 
     const provided: []const []const u8 = blk: {
-        if (qpl.projectBackends(allocator, io, opts.project_dir)) |pb| {
+        if (qpl.projectBackends(allocator, io, active_project_dir)) |pb| {
             in_qpk_project = true;
             project_backends_owned = pb;
             // Per #826/#822: an empty list means the project is backend-agnostic (e.g.
@@ -2426,7 +2527,7 @@ pub fn resolveProjectBackend(
         } else |err| switch (err) {
             error.LockfileMissing => break :blk opts.builtin_backends,
             else => {
-                setLockDiag(opts.diag, opts.project_dir, err, null);
+                setLockDiag(opts.diag, active_project_dir, err, null);
                 return err;
             },
         }
@@ -2436,7 +2537,7 @@ pub fn resolveProjectBackend(
     defer prompt_out.deinit(allocator);
 
     const base_resolve_opts: qd.ResolveOptions = .{
-        .project_dir = opts.project_dir,
+        .project_dir = active_project_dir,
         .home_dir = opts.home_dir,
         .explicit_endpoint = opts.explicit_endpoint,
         .env_endpoint = opts.env_endpoint,
@@ -2491,7 +2592,7 @@ pub fn resolveProjectBackend(
             const chosen = pairs.items[picked.item_index];
             if (opts.home_dir) |hd| {
                 if (hd.len > 0) {
-                    qd.saveBackendChoice(allocator, io, hd, opts.project_dir, chosen.device_id, chosen.backend) catch |save_err| {
+                    qd.saveBackendChoice(allocator, io, hd, active_project_dir, chosen.device_id, chosen.backend) catch |save_err| {
                         pk.writer.print("qsrv: warning: could not save backend choice ({s})\n", .{@errorName(save_err)}) catch {};
                         pk.writer.flush() catch {};
                     };
@@ -2519,10 +2620,10 @@ pub fn resolveProjectBackend(
         var check = qpl.checkLock(
             allocator,
             io,
-            opts.project_dir,
+            active_project_dir,
             lock_triple,
         ) catch |err| {
-            setLockDiag(opts.diag, opts.project_dir, err, lock_triple);
+            setLockDiag(opts.diag, active_project_dir, err, lock_triple);
             return err;
         };
         check.deinit(allocator);
@@ -2547,7 +2648,7 @@ pub fn resolveProjectBackend(
             const ep = try resolveInstalledEnginePackage(
                 allocator,
                 io,
-                opts.project_dir,
+                active_project_dir,
                 opts.engine_arg,
                 res.backend,
                 opts.require_built_engine,
@@ -2562,7 +2663,7 @@ pub fn resolveProjectBackend(
     } else {
         // Omitted `--engine`: first check root `quickpack.yaml` (`kind: model`), then `.quickpack/models/`.
         var unbuilt_root_model = false;
-        const root_ep_opt = qpl.resolveRootEntrypoint(allocator, io, opts.project_dir, .model, null, res.backend) catch |err| switch (err) {
+        const root_ep_opt = qpl.resolveRootEntrypoint(allocator, io, active_project_dir, .model, null, res.backend) catch |err| switch (err) {
             error.NotInstalled => blk_root_missing: {
                 if (!opts.require_built_engine) {
                     unbuilt_root_model = true;
@@ -2584,9 +2685,9 @@ pub fn resolveProjectBackend(
             lib_path = try allocator.dupe(u8, root_ep.library_path);
         } else if (unbuilt_root_model) {
             is_builtin_engine = false;
-            pkg_dir = try allocator.dupe(u8, opts.project_dir);
+            pkg_dir = try allocator.dupe(u8, active_project_dir);
         } else {
-            const candidates_opt: ?[][]u8 = qpl.listEntrypointPackages(allocator, io, opts.project_dir, .model, res.backend) catch |err| switch (err) {
+            const candidates_opt: ?[][]u8 = qpl.listEntrypointPackages(allocator, io, active_project_dir, .model, res.backend) catch |err| switch (err) {
                 error.StoreMissing => null,
                 else => {
                     setDiag(opts.diag, "failed to scan .quickpack/models/ ({s}): {s}", .{ @errorName(err), qpl.errorHint(err) });
@@ -2595,17 +2696,18 @@ pub fn resolveProjectBackend(
             };
             if (candidates_opt) |candidates| {
                 defer qpl.freeStringSlice(allocator, candidates);
+                const store_label: []const u8 = if (eff_proj.using_global) "user-global store" else ".quickpack/models/";
                 const chosen_opt: ?[]const u8 = if (candidates.len == 1)
                     candidates[0]
                 else if (candidates.len > 1) blk_pick: {
                     var list_buf: [256]u8 = undefined;
                     const found_list = formatPackageList(&list_buf, candidates);
                     const pk = opts.picker orelse {
-                        setDiag(opts.diag, "multiple model engines installed in .quickpack/models/ ({s}); pass --engine <name> (or --engine builtin)", .{found_list});
+                        setDiag(opts.diag, "multiple model engines installed in {s} ({s}); pass --engine <name> (or --engine builtin)", .{ store_label, found_list });
                         return error.EngineChoiceNeeded;
                     };
                     if (!pk.is_tty) {
-                        setDiag(opts.diag, "multiple model engines installed in .quickpack/models/ ({s}); pass --engine <name> (or --engine builtin)", .{found_list});
+                        setDiag(opts.diag, "multiple model engines installed in {s} ({s}); pass --engine <name> (or --engine builtin)", .{ store_label, found_list });
                         return error.EngineChoiceNeeded;
                     }
                     const items = try allocator.alloc(qterm.ChoiceItem, candidates.len);
@@ -2613,7 +2715,7 @@ pub fn resolveProjectBackend(
                     for (candidates, 0..) |name, idx| {
                         items[idx] = .{
                             .label = name,
-                            .detail = ".quickpack/models",
+                            .detail = store_label,
                             .selectable = true,
                         };
                     }
@@ -2629,7 +2731,7 @@ pub fn resolveProjectBackend(
                     const ep = try resolveInstalledEnginePackage(
                         allocator,
                         io,
-                        opts.project_dir,
+                        active_project_dir,
                         chosen,
                         res.backend,
                         opts.require_built_engine,
@@ -2647,6 +2749,8 @@ pub fn resolveProjectBackend(
 
     return .{
         .resolution = res,
+        .effective_project_dir = eff_proj.path,
+        .using_global_store = eff_proj.using_global,
         .in_qpk_project = in_qpk_project,
         .is_builtin_engine = is_builtin_engine,
         .selected_engine_name = selected_engine_name,
