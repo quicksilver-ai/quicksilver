@@ -111,7 +111,7 @@ In a project, `qpk add` only downloads. If a package has a build command, run `q
 | `qpk install` | Installs and builds what the lock names, without optional weights. A Git branch, tag or range that the lock does not name stops it with `UnboundEdge`. Run `qpk lock` first. |
 | `qpk install --weight <name>` | Installs weights that the project marks as optional. `qpk uninstall --weight <name>` removes them again. |
 | `qpk update` | Moves to the newest versions that the list allows. It keeps the builds of unchanged packages and names the others. Run `qpk install` afterwards to build them. |
-| `qpk verify` | Compares the installed files with the lock, for this kind of computer. |
+| `qpk verify` | Compares the installed files with the lock, for this kind of computer. For a package that qpk built, it compares them with the record that qpk wrote into `.quickpack/` after the build. |
 | `qpk approve <name>` | Allows the build command of one package. |
 | `qpk --version` | Prints the version, and the commit that `qpk` was built from. |
 | `qpk run <script>` | Runs a command from the `scripts` part of `quickpack.yaml`. |
@@ -209,7 +209,7 @@ In CI, pass the fingerprint from the publisher's own channel on every `qpk` comm
 qpk install --frozen --trust-publisher <publisher>=SHA256:<base64>
 ```
 
-`qpk add`, `lock`, `update`, `install` and `approve` accept this flag. `qpk` does not save it. You can give the flag more than once for one publisher, for example while it changes its key. `qpk` then accepts a release signed with any of these keys. `qpk` ignores the flag for a publisher that is already in your trusted keys file. With the flag, `qpk` stops if the release has no signature or another key, or if `ssh-keygen` is missing.
+`qpk add`, `lock`, `update`, `install`, `approve` and `remove` accept this flag. `qpk` does not save it. You can give the flag more than once for one publisher, for example while it changes its key. `qpk` then accepts a release signed with any of these keys. `qpk` ignores the flag for a publisher that is already in your trusted keys file. With the flag, `qpk` stops if the release has no signature or another key, or if `ssh-keygen` is missing.
 
 The other way is to save the key once on each computer. A CI job that starts with an empty home folder must do this at the start of each job. Get the key line from the publisher's own channel:
 
@@ -235,7 +235,7 @@ The checks need `ssh-keygen` from OpenSSH 8.2 or later. `qpk` builds from source
 - The release of an unknown publisher has no signature, or a signature that does not match `release.pub`.
 - `ssh-keygen` is missing, and the publisher is unknown.
 
-For a trusted publisher, `qpk` checks the signature when it downloads a release, before it uses any archive. This includes the source archive, also with `--from-source`. This check needs a release: for a version with no release, or a release without `release.json` or `SHA256SUMS`, `qpk` still clones the git repository and checks no signature. `qpk install --frozen` downloads and checks every locked release again. A plain `qpk install` does not check packages that are already on your computer, and `--offline` checks nothing.
+For a trusted publisher, `qpk` checks the signature when it downloads a release, before it uses any archive. This includes the source archive, also with `--from-source`. From a trusted publisher, and from `quicksilver-ai`, `qpk` takes files only from a signed release or from a full commit hash that you, a manifest or the lock names. It refuses a branch, a tag without a signed release, and `files:` without a commit, and it prints the `rev:` line that pins the commit. Existing locks keep installing. For a package of `quicksilver-ai/quicksilver` without a ref, `qpk` uses the commit that it was built from. `qpk install --frozen` downloads and checks every locked release again. A plain `qpk install` does not check packages that are already on your computer, and `--offline` checks nothing.
 
 #### When a signature check fails
 
