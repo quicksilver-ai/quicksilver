@@ -225,6 +225,7 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             };
             defer backend_res.deinit(gpa);
+            try qs.recipes.writeUserPackagesLine(&stderr_writer.interface, &backend_res);
 
             var conflict: qd.devmatch.SealConflict = undefined;
             var load_detail: ?[]u8 = null;
@@ -277,6 +278,7 @@ pub fn main(init: std.process.Init) !void {
                 var model_diag: qs.recipes.Diagnostic = .{};
                 var model_res = qs.recipes.resolveProjectModel(gpa, io, .{
                     .project_dir = backend_res.effective_project_dir,
+                    .user_packages = backend_res.using_global_store,
                     .model_arg = if (show_args.model_set) show_args.model_dir else null,
                     .recipe_weight = resolved.weight,
                     .recipe_label = leafRecipeLabel(&resolved),
@@ -473,6 +475,7 @@ pub fn main(init: std.process.Init) !void {
             };
             defer backend_res.deinit(gpa);
             const t_after_device = diag_clock.nowNs(io);
+            try qs.recipes.writeUserPackagesLine(&stderr_writer.interface, &backend_res);
 
             var conflict: qd.devmatch.SealConflict = undefined;
             var load_detail: ?[]u8 = null;
@@ -561,6 +564,7 @@ pub fn main(init: std.process.Init) !void {
             var model_diag: qs.recipes.Diagnostic = .{};
             var model_res = qs.recipes.resolveProjectModel(gpa, io, .{
                 .project_dir = backend_res.effective_project_dir,
+                .user_packages = backend_res.using_global_store,
                 .model_arg = if (parsed.model_set) parsed.model_dir else null,
                 .recipe_weight = resolved.weight,
                 .recipe_label = leafRecipeLabel(&resolved),

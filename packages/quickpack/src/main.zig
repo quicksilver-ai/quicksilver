@@ -4859,13 +4859,9 @@ fn enterGlobalProjectIfRequested(
             else => false,
         };
         if (eligible) {
-            const local_manifest = try fsopen.statOptional(gpa, fsopen.CWD, manifest.MANIFEST_FILE, .{
-                .source = .project,
-                .max_bytes = 0,
-            }, .file);
-            if (local_manifest == null) {
-                auto_global = true;
-            }
+            var applies = try home_env_mod.projectFolder(gpa, ctx.cli_env.homeEnv(), ".");
+            defer applies.deinit(gpa);
+            auto_global = applies == .user;
         }
     }
 

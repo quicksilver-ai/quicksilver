@@ -555,3 +555,50 @@ if grep -Fq "check project manifest" "$t8_qd_err"; then
   exit 1
 fi
 echo "PASS test 8: bad QUICKSILVER_ENDPOINT and QUICKDEVICE_FILE name variable, value, and valid backends"
+
+# Test 9 (#2168): outside a project, qsrv uses the user's own packages and names their folder on
+# stderr. The home folder, whose .quickpack is the one of qpk, and a folder with only a lock are no
+# projects. In a project, the user's packages do not count.
+t9_home="$tmp/t9-home"
+t9_user="$t9_home/.quickpack/global"
+mkdir -p "$t9_user/.quickpack/models" "$tmp/t9-lock" "$tmp/t9-project"
+cp -R "$pkg_eng" "$t9_user/.quickpack/models/demo"
+printf 'package:\n  name: global\n  version: 0.0.0\n' > "$t9_user/quickpack.yaml"
+printf 'version: 4\nsections: {}\n' > "$tmp/t9-lock/quickpack.lock"
+printf 'package:\n  name: app\n  version: 0.1.0\n' > "$tmp/t9-project/quickpack.yaml"
+
+t9_run() {
+  local dir="$1"
+  shift
+  (
+    cd "$dir"
+    env -u QPK_DEVICE -u QSRV_RECIPE -u QSRV_MEMORY_BUDGET_MB -u QUICKPACK_HOME \
+      HOME="$t9_home" \
+      QUICKDEVICE_FILE="$tmp/device.yaml" \
+      QUICKSILVER_ENDPOINT=metal \
+      "$qsrv_bin" "$@"
+  ) >"$tmp/t9.out" 2>"$tmp/t9.err"
+}
+
+t9_fail() {
+  echo "FAIL test 9: $1:" >&2
+  cat "$tmp/t9.out" "$tmp/t9.err" >&2
+  exit 1
+}
+
+t9_line="using your packages in $t9_user"
+for dir in "$t9_home" "$tmp/t9-lock" "$tmp/empty"; do
+  t9_run "$dir" recipe show --json || t9_fail "recipe show fails in $dir"
+  grep -Fq "$t9_line" "$tmp/t9.err" || t9_fail "recipe show in $dir does not name the folder"
+  python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); assert {v["key"]: v["value"] for v in d["values"]}["context"] == "4096", d' "$tmp/t9.out" ||
+    t9_fail "recipe show in $dir does not use the recipe of the user's engine"
+  if t9_run "$dir" --model "$tmp/nonexistent-model" --host 127.0.0.1 --port 0; then
+    t9_fail "qsrv started in $dir without a model"
+  fi
+  grep -Fq "$t9_line" "$tmp/t9.err" || t9_fail "the start in $dir does not name the folder"
+done
+t9_run "$tmp/t9-project" recipe show --json || t9_fail "recipe show fails in a project"
+if grep -Fq "using your packages" "$tmp/t9.err"; then
+  t9_fail "the user's packages are used in a project"
+fi
+echo "PASS test 9: outside a project, qsrv uses the user's packages and names their folder"

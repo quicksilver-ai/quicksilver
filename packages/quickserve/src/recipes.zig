@@ -2014,83 +2014,58 @@ pub const EffectiveProjectDir = struct {
     }
 };
 
-fn hasQpkProjectMarkers(allocator: Allocator, dir_path: []const u8) Allocator.Error!bool {
-    const markers = [_][]const u8{
-        "quickpack.yaml",
-        "quickpack.lock",
-        ".quickpack",
-    };
-    for (markers) |name| {
-        const full = try std.fs.path.join(allocator, &.{ dir_path, name });
-        defer allocator.free(full);
-        if (fsopen.statNoFollow(allocator, fsopen.CWD, full)) |_| {
-            return true;
-        } else |err| switch (err) {
-            fsopen.Error.NotFound => {},
-            // Any non-NotFound error (permission, loop, IO) conservatively treats the
-            // directory as present so local projects fail closed instead of falling back.
-            else => return true,
-        }
-    }
-    return false;
-}
-
-/// Resolves the effective Quickpack project directory for `qsrv` (#2168):
-/// - If `project_dir` has any local project marker (`quickpack.yaml`, `quickpack.lock`, or
-///   `.quickpack/`), returns `project_dir` (`using_global = false`) — local projects NEVER
-///   silently fall back to or mix with the user-global store.
-/// - Otherwise, checks `$QUICKPACK_HOME/global` (when `quickpack_home` is non-empty and
-///   absolute) or `$HOME/.quickpack/global` (when `home_dir` is non-empty and absolute)
-///   with `O_NOFOLLOW` (refusing symlinked `global` dirs). When that directory exists and
-///   contains a Quickpack project marker, returns it with `using_global = true`.
-/// - Otherwise returns `project_dir` (`using_global = false`).
+/// The folder whose packages `qsrv` uses in `project_dir` (#2168). `qpl.projectFolder` decides, as for
+/// `qpk`. If the user has no packages of their own either, it is `project_dir`.
 pub fn resolveEffectiveProjectDir(
     allocator: Allocator,
     project_dir: []const u8,
     quickpack_home: ?[]const u8,
     home_dir: ?[]const u8,
-) Allocator.Error!EffectiveProjectDir {
-    if (try hasQpkProjectMarkers(allocator, project_dir)) {
-        return .{
-            .path = try allocator.dupe(u8, project_dir),
-            .using_global = false,
-        };
-    }
-
-    const global_dir: ?[]u8 = blk: {
-        if (quickpack_home) |qh| {
-            const t = std.mem.trimEnd(u8, qh, "/");
-            if (t.len > 0 and std.fs.path.isAbsolute(t)) {
-                break :blk try std.fmt.allocPrint(allocator, "{s}/global", .{t});
-            }
-            // Explicit non-empty QUICKPACK_HOME that is relative/invalid fails closed (no HOME fallback).
-            if (qh.len > 0) break :blk null;
-        }
-        if (home_dir) |hd| {
-            const t = std.mem.trimEnd(u8, hd, "/");
-            if (t.len > 0 and std.fs.path.isAbsolute(t)) {
-                break :blk try std.fmt.allocPrint(allocator, "{s}/.quickpack/global", .{t});
-            }
-        }
-        break :blk null;
+) !EffectiveProjectDir {
+    var applies = try qpl.projectFolder(allocator, .{ .quickpack_home = quickpack_home, .home = home_dir }, project_dir);
+    defer applies.deinit(allocator);
+    const user: ?[]const u8 = switch (applies) {
+        .here => null,
+        .user => |path| path,
     };
-    if (global_dir) |gdir| {
-        const st_opt: ?fsopen.Stat = fsopen.statNoFollow(allocator, fsopen.CWD, gdir) catch null;
-        if (st_opt) |st| {
-            if (st.kind == .directory and try hasQpkProjectMarkers(allocator, gdir)) {
-                return .{
-                    .path = gdir,
-                    .using_global = true,
-                };
-            }
-        }
-        allocator.free(gdir);
+    if (user) |dir| {
+        // A link in place of the folder is refused, as `qpk` does.
+        if (try fsopen.statOptional(allocator, fsopen.CWD, dir, .{ .source = .typed, .max_bytes = 0 }, .directory) != null and
+            try qpl.hasManifest(allocator, dir))
+            return .{ .path = try allocator.dupe(u8, dir), .using_global = true };
     }
+    return .{ .path = try allocator.dupe(u8, project_dir), .using_global = false };
+}
 
-    return .{
-        .path = try allocator.dupe(u8, project_dir),
-        .using_global = false,
-    };
+test "error-path: resolveEffectiveProjectDir" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".quickpack/global");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/global/quickpack.yaml", .data = "package:\n  name: global\n" });
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, dir: []const u8) !void {
+            var found = try resolveEffectiveProjectDir(a, dir, null, dir);
+            defer found.deinit(a);
+            try std.testing.expect(found.using_global);
+            var own = try resolveEffectiveProjectDir(a, found.path, null, dir);
+            defer own.deinit(a);
+            try std.testing.expect(!own.using_global);
+        }
+    }.body, .{home});
+    try std.testing.expect(runs >= 2);
+}
+
+/// Says that the user's own packages are used, and where they are. `qsrv` prints it before anything
+/// that depends on them.
+pub fn writeUserPackagesLine(w: *std.Io.Writer, res: *const ProjectBackendResolution) std.Io.Writer.Error!void {
+    if (!res.using_global_store) return;
+    try w.print("qsrv: no quickpack.yaml in this folder; using your packages in {s}\n", .{res.effective_project_dir});
+    try w.flush();
 }
 
 pub const ProjectBackendResolution = struct {
@@ -2167,6 +2142,13 @@ pub const ResolveProjectModelOptions = struct {
     picker: ?PickerIo = null,
     /// Callback invoked ONLY after explicit interactive `y`/`yes` confirmation on a TTY (#1456).
     install_weight_fn: ?WeightInstallFn = null,
+    /// True if `project_dir` is the folder of the user's own packages.
+    user_packages: bool = false,
+
+    /// What a `qpk install --weight` that `qsrv` names needs, to reach the user's own packages.
+    fn globalFlag(self: *const ResolveProjectModelOptions) []const u8 {
+        return if (self.user_packages) " -g" else "";
+    }
 };
 
 fn isSafeWeightName(name: []const u8) bool {
@@ -2246,28 +2228,31 @@ fn promptAndInstallDeclaredWeight(
     }
 
     const pk = opts.picker orelse {
-        setDiag(diag, "{s}weight pack '{s}' ({s}) is not installed; run `qpk install --weight {s}`", .{
+        setDiag(diag, "{s}weight pack '{s}' ({s}) is not installed; run `qpk install{s} --weight {s}`", .{
             context_prefix,
             w.name,
             meta,
+            opts.globalFlag(),
             w.name,
         });
         return error.ModelPackMissing;
     };
     const install_fn = opts.install_weight_fn orelse {
-        setDiag(diag, "{s}weight pack '{s}' ({s}) is not installed; run `qpk install --weight {s}`", .{
+        setDiag(diag, "{s}weight pack '{s}' ({s}) is not installed; run `qpk install{s} --weight {s}`", .{
             context_prefix,
             w.name,
             meta,
+            opts.globalFlag(),
             w.name,
         });
         return error.ModelPackMissing;
     };
     if (!pk.is_tty) {
-        setDiag(diag, "{s}weight pack '{s}' ({s}) is not installed; run `qpk install --weight {s}`", .{
+        setDiag(diag, "{s}weight pack '{s}' ({s}) is not installed; run `qpk install{s} --weight {s}`", .{
             context_prefix,
             w.name,
             meta,
+            opts.globalFlag(),
             w.name,
         });
         return error.ModelPackMissing;
@@ -2276,24 +2261,25 @@ fn promptAndInstallDeclaredWeight(
     var prompt_buf: [1024]u8 = undefined;
     const prompt = std.fmt.bufPrint(
         &prompt_buf,
-        "{s}weight pack '{s}' ({s}) is not installed.\nInstall via `qpk install --weight {s}` now? [y/N] ",
-        .{ context_prefix, w.name, meta, w.name },
+        "{s}weight pack '{s}' ({s}) is not installed.\nInstall via `qpk install{s} --weight {s}` now? [y/N] ",
+        .{ context_prefix, w.name, meta, opts.globalFlag(), w.name },
     ) catch "Install weight pack via qpk now? [y/N] ";
 
     const accepted = try confirmYesNo(pk.reader, pk.writer, prompt);
     if (!accepted) {
-        setDiag(diag, "declined installing weight pack '{s}'; run `qpk install --weight {s}` or pass --model <dir>", .{
+        setDiag(diag, "declined installing weight pack '{s}'; run `qpk install{s} --weight {s}` or pass --model <dir>", .{
             w.name,
+            opts.globalFlag(),
             w.name,
         });
         return error.WeightInstallDeclined;
     }
 
     install_fn(allocator, io, opts.project_dir, w.name, opts.endpoint) catch |err| {
-        setDiag(diag, "`qpk install --weight {s}` failed ({s}); run `qpk install --weight {s}` manually", .{
+        setDiag(diag, "`qpk install{s} --weight {s}` failed ({s}); run it again yourself", .{
+            opts.globalFlag(),
             w.name,
             @errorName(err),
-            w.name,
         });
         return err;
     };
@@ -2508,7 +2494,13 @@ pub fn resolveProjectBackend(
     var eff_proj: EffectiveProjectDir = if (explicit_builtin)
         .{ .path = try allocator.dupe(u8, opts.project_dir), .using_global = false }
     else
-        try resolveEffectiveProjectDir(allocator, opts.project_dir, opts.quickpack_home, opts.home_dir);
+        resolveEffectiveProjectDir(allocator, opts.project_dir, opts.quickpack_home, opts.home_dir) catch |err| {
+            switch (err) {
+                error.InvalidHome => setDiag(opts.diag, "cannot find your own packages: QUICKPACK_HOME (or HOME) must be a full path without '..' (InvalidHome)", .{}),
+                else => setDiag(opts.diag, "cannot tell which quickpack.yaml applies here ({s}): the file and the folder 'global' of qpk must not be links, and must be readable", .{@errorName(err)}),
+            }
+            return err;
+        };
     errdefer eff_proj.deinit(allocator);
     const active_project_dir = eff_proj.path;
 
@@ -2917,11 +2909,11 @@ pub fn resolveProjectModel(
             var list_buf: [1024]u8 = undefined;
             const avail = formatOptionalWeightList(&list_buf, declared);
             const pk = opts.picker orelse {
-                setDiag(diag, "no weight packs installed (available optional weights: {s}); run `qpk install --weight <name>` or pass --model <dir>", .{avail});
+                setDiag(diag, "no weight packs installed (available optional weights: {s}); run `qpk install{s} --weight <name>` or pass --model <dir>", .{ avail, opts.globalFlag() });
                 return error.ModelPackMissing;
             };
             if (!pk.is_tty or opts.install_weight_fn == null) {
-                setDiag(diag, "no weight packs installed (available optional weights: {s}); run `qpk install --weight <name>` or pass --model <dir>", .{avail});
+                setDiag(diag, "no weight packs installed (available optional weights: {s}); run `qpk install{s} --weight <name>` or pass --model <dir>", .{ avail, opts.globalFlag() });
                 return error.ModelPackMissing;
             }
             if (declared.len == 1) {

@@ -669,7 +669,7 @@ test "S4 T10: resolveProjectBackend falls back to builtin backends outside qpk p
     try tmp.dir.createDirPath(io, "home");
     const proj_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/proj", .{&tmp.sub_path});
     defer gpa.free(proj_dir);
-    const home_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/home", .{&tmp.sub_path});
+    const home_dir = try tmp.dir.realPathFileAlloc(io, "home", gpa);
     defer gpa.free(home_dir);
 
     var gpu0 = try makeCudaSm90Profile(gpa);
@@ -4154,20 +4154,41 @@ test "recipes.resolveProjectBackend (#2168): user-global fallback outside a loca
         try std.testing.expectEqualStrings("home_eng", res.selected_engine_name.?);
     }
 
-    // 5. Explicit relative QUICKPACK_HOME fails closed (never falls back to HOME or relative path).
-    {
-        var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+    // 5. A relative QUICKPACK_HOME, and one with `..`, are refused, as `qpk` does.
+    for ([_][]const u8{ "relative/qpk_home", "/a/../b" }) |bad_home| {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.InvalidHome, qs.recipes.resolveProjectBackend(gpa, io, .{
             .project_dir = empty_cwd,
-            .quickpack_home = "relative/qpk_home",
+            .quickpack_home = bad_home,
             .home_dir = user_home,
             .engine_arg = "builtin",
             .engine_explicit = false,
             .builtin_backends = &.{"cuda"},
             .synthetic_host = &host,
+            .diag = &diag,
+        }));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "QUICKPACK_HOME") != null);
+    }
+
+    // 5b. The home folder itself, and a folder with only a lock, are no projects. The line names the folder.
+    try tmp.dir.createDirPath(io, "lock_only");
+    try tmp.dir.writeFile(io, .{ .sub_path = "lock_only/quickpack.lock", .data = "version: 4\nsections: {}\n" });
+    const lock_only = try std.fs.path.join(gpa, &.{ root_abs, "lock_only" });
+    defer gpa.free(lock_only);
+    for ([_][]const u8{ user_home, lock_only }) |dir| {
+        var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = dir,
+            .home_dir = user_home,
+            .builtin_backends = &.{"cuda"},
+            .synthetic_host = &host,
         });
         defer res.deinit(gpa);
-        try std.testing.expect(!res.using_global_store);
-        try std.testing.expect(res.is_builtin_engine);
+        try std.testing.expectEqualStrings("home_eng", res.selected_engine_name.?);
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try qs.recipes.writeUserPackagesLine(&out.writer, &res);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), res.effective_project_dir) != null);
+        try std.testing.expect(std.mem.endsWith(u8, res.effective_project_dir, "/user_home/.quickpack/global"));
     }
 
     // 6. Local project ALWAYS wins: never silently falls back to global store.
@@ -4205,17 +4226,36 @@ test "recipes.resolveProjectBackend (#2168): user-global fallback outside a loca
         const sym_home = try std.fs.path.join(gpa, &.{ root_abs, "sym_home" });
         defer gpa.free(sym_home);
 
-        var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+        try std.testing.expectError(error.IsSymlink, qs.recipes.resolveProjectBackend(gpa, io, .{
             .project_dir = empty_cwd,
             .quickpack_home = sym_home,
             .engine_arg = "builtin",
             .engine_explicit = false,
             .builtin_backends = &.{"cuda"},
             .synthetic_host = &host,
+        }));
+    }
+
+    // 7b. The command that qsrv names for a missing weight reaches the user's own packages.
+    {
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "user_home/.quickpack/global/quickpack.yaml",
+            .data = "package:\n  name: global\n  version: 0.1.0\nweights:\n  pack:\n    source: path\n    path: ../pack\n    optional: true\n",
         });
-        defer res.deinit(gpa);
-        try std.testing.expect(!res.using_global_store);
-        try std.testing.expect(res.is_builtin_engine);
+        const user = try std.fs.path.join(gpa, &.{ user_home, ".quickpack/global" });
+        defer gpa.free(user);
+        for ([_]struct { user_packages: bool, command: []const u8 }{
+            .{ .user_packages = true, .command = "`qpk install -g --weight pack`" },
+            .{ .user_packages = false, .command = "`qpk install --weight pack`" },
+        }) |row| {
+            var diag: qs.recipes.Diagnostic = .{};
+            try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+                .project_dir = user,
+                .model_arg = "pack",
+                .user_packages = row.user_packages,
+            }, &diag));
+            try std.testing.expect(std.mem.indexOf(u8, diag.message(), row.command) != null);
+        }
     }
 
     // 8. Corrupt/legacy quickpack.lock in global store fails closed.
