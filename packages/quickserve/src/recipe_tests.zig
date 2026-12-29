@@ -1762,7 +1762,7 @@ test "S5 (#825): every shipped recipe in recipes/<backend>/ loads in qsrv with p
     var conflict: qd.devmatch.SealConflict = undefined;
     var rset = try qs.recipes.loadServeRecipeSet(gpa, io, null, repo_root, &conflict);
     defer rset.deinit(gpa);
-    try std.testing.expectEqual(@as(usize, 6), rset.recipes.len);
+    try std.testing.expectEqual(@as(usize, 8), rset.recipes.len);
     // All legacy top-level schema-1 files and recipes/adapters/ are moved away -> 0 skipped entries.
     try std.testing.expectEqual(@as(usize, 0), rset.skipped.len);
 
@@ -1902,6 +1902,66 @@ test "S5 (#825): every shipped recipe in recipes/<backend>/ loads in qsrv with p
         try std.testing.expectEqual(@as(usize, 1), res.chain.len);
         try std.testing.expectEqualStrings("cuda/sm86-rtx-3090", res.chain[0].name);
         try std.testing.expectEqualStrings("", res.options_json);
+
+        // 4b. NVIDIA RTX 5090 (sm_120, x86_64 discrete) -> [cuda/sm120-rtx-5090].
+        {
+            var rtx5090 = try qd.testProfile(gpa, .{
+                .name = "nvidia-rtx-5090",
+                .device_id = "nvidia-rtx-5090",
+                .chip = "NVIDIA RTX 5090",
+                .vendor = qd.Vendor.nvidia,
+                .arch = qd.Arch.x86_64,
+                .os = qd.Os.linux,
+                .gpu_family = "sm_120",
+                .vram_gb = @as(u32, 32),
+                .unified_memory = false,
+                .endpoints = @as([]const []const u8, &.{"cuda"}),
+                .features = @as([]const []const u8, &.{ "fp4", "fp8", "bf16", "int8", "tma", "tensor_cores", "flash_attn" }),
+            }, .host);
+            defer rtx5090.deinit(gpa);
+
+            var r5090_diag: qs.recipes.Diagnostic = .{};
+            var r5090 = try qs.recipes.resolveServeConfig(gpa, .{
+                .device = &rtx5090,
+                .backend = "cuda",
+                .backend_rule = "single_device",
+                .set = &rset,
+            }, &r5090_diag);
+            defer r5090.deinit(gpa);
+            try std.testing.expectEqual(qd.ChainRule.matched, r5090.chain_rule);
+            try std.testing.expectEqual(@as(usize, 1), r5090.chain.len);
+            try std.testing.expectEqualStrings("cuda/sm120-rtx-5090", r5090.chain[0].name);
+        }
+
+        // 4c. NVIDIA GB10 DGX Spark (sm_121, arm64 unified) -> [cuda/sm121-gb10].
+        {
+            var gb10 = try qd.testProfile(gpa, .{
+                .name = "nvidia-gb10",
+                .device_id = "nvidia-gb10",
+                .chip = "NVIDIA GB10",
+                .vendor = qd.Vendor.nvidia,
+                .arch = qd.Arch.arm64,
+                .os = qd.Os.linux,
+                .gpu_family = "sm_121",
+                .vram_gb = @as(u32, 128),
+                .unified_memory = true,
+                .endpoints = @as([]const []const u8, &.{"cuda"}),
+                .features = @as([]const []const u8, &.{ "fp4", "fp8", "bf16", "int8", "tma", "tensor_cores", "flash_attn" }),
+            }, .host);
+            defer gb10.deinit(gpa);
+
+            var gb10_diag: qs.recipes.Diagnostic = .{};
+            var rgb10 = try qs.recipes.resolveServeConfig(gpa, .{
+                .device = &gb10,
+                .backend = "cuda",
+                .backend_rule = "single_device",
+                .set = &rset,
+            }, &gb10_diag);
+            defer rgb10.deinit(gpa);
+            try std.testing.expectEqual(qd.ChainRule.matched, rgb10.chain_rule);
+            try std.testing.expectEqual(@as(usize, 1), rgb10.chain.len);
+            try std.testing.expectEqualStrings("cuda/sm121-gb10", rgb10.chain[0].name);
+        }
 
         // Recipe parser refuses serve.engine_options.cuda_rms_threads naming the option.
         var rdiag: qs.recipes.Diagnostic = .{};
