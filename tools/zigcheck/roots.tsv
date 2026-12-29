@@ -2,6 +2,7 @@
 # that is not listed here. Each check that looks for code or packages reads this table, so a new root is one row.
 # package: holds one package per child folder, and is a source root. source: holds code. other: holds no code.
 # root	kind
+.agents	other
 .github	other
 adapters	other
 bindings	source

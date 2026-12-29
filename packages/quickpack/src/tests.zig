@@ -43,6 +43,7 @@ const config_mod = @import("config.zig");
 const trust_mod = @import("trust.zig");
 const user_file_mod = @import("user_file.zig");
 const project_init_mod = @import("project_init.zig");
+const skills_mod = @import("skills.zig");
 const registry_mod = @import("registry.zig");
 
 comptime {
@@ -64,6 +65,7 @@ comptime {
     _ = trust_mod;
     _ = user_file_mod;
     _ = project_init_mod;
+    _ = skills_mod;
     _ = registry_mod;
 }
 
