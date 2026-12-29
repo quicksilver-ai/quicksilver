@@ -43,7 +43,7 @@ k_gemv_q8_b4_fast:
   global_load_b128 v[36:39], v10, s[18:19] offset:8
   global_load_b128 v[40:43], v10, s[18:19] offset:24
   s_waitcnt vmcnt(0)
-  v_cvt_f32_f16_e32 v14, v14.l
+  v_cvt_f32_f16_e32 v14, v14
   v_dot4_i32_iu8 v44, v16, v26, 0 neg_lo:[1,1,0]
   v_dot4_i32_iu8 v44, v17, v27, v44 neg_lo:[1,1,0]
   v_dot4_i32_iu8 v44, v18, v28, v44 neg_lo:[1,1,0]

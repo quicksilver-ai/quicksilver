@@ -57,7 +57,7 @@ k_lmhead_q4_0_b4_r128:
   s_mov_b32 s29, 0
 .LK_00015c:
   s_waitcnt vmcnt(0)
-  v_cvt_f32_f16_e32 v3, v3.l
+  v_cvt_f32_f16_e32 v3, v3
   v_lshrrev_b32_e32 v8, 4, v4
   v_lshrrev_b32_e32 v9, 4, v5
   v_lshrrev_b32_e32 v10, 4, v6

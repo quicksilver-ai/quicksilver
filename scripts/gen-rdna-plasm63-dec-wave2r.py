@@ -75,7 +75,11 @@ def normalize_gfx1151(asm_text: str) -> str:
 
 
 def extract_insn_body(asm_text: str, entry_label: str) -> list[str]:
-    """Extract instruction lines from entry label through s_endpgm for translator parity check."""
+    """Extract instruction lines from entry label through s_endpgm for translator parity check.
+
+    Normalizes LLVM 20 True16 `.l` suffix on `v_cvt_f32_f16_e32` (identical 4-byte gfx1151 encoding
+    as the LLVM 19-compatible form without `.l`).
+    """
     lines = asm_text.splitlines()
     start = None
     for i, line in enumerate(lines):
@@ -86,7 +90,8 @@ def extract_insn_body(asm_text: str, entry_label: str) -> list[str]:
         raise RuntimeError(f"Missing entry label {entry_label}:")
     body: list[str] = []
     for line in lines[start:]:
-        body.append(line.rstrip())
+        s = re.sub(r"(\bv_cvt_f32_f16_e32\s+v\d+,\s*v\d+)\.l\b", r"\1", line.rstrip())
+        body.append(s)
         if line.strip() == "s_endpgm":
             return body
     raise RuntimeError(f"Missing s_endpgm after {entry_label}:")
