@@ -197,6 +197,17 @@ pub const ResolvedServe = struct {
     pub fn memoryBudgetBytes(self: *const ResolvedServe) u64 {
         return std.math.mul(u64, self.memory_budget_mb, 1024 * 1024) catch std.math.maxInt(u64);
     }
+
+    /// For a model that does not fit: what set the budget, and what helps. `formatStartupLine` names the recipe.
+    pub fn memoryBudgetHint(self: *const ResolvedServe) []const u8 {
+        const smaller = "a smaller model or a smaller --context.";
+        const src = self.memory_budget_source;
+        if (self.memory_budget_clamped_from_mb != null or std.mem.eql(u8, src, "device-alloc-ceiling"))
+            return "This is the most that this machine can give a model. Use " ++ smaller;
+        if (std.mem.eql(u8, src, "flag")) return "--memory-budget-mb set this limit. Raise it, or use " ++ smaller;
+        if (std.mem.eql(u8, src, "env")) return "QSRV_MEMORY_BUDGET_MB set this limit. Raise it, or use " ++ smaller;
+        return "The recipe set this limit. Use " ++ smaller;
+    }
 };
 
 pub const Diagnostic = struct {

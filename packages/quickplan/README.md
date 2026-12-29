@@ -64,7 +64,7 @@ It prints:
 
 ```text
 load_bytes: 1114112
-model load_bytes (1114112 bytes) exceeds memory_budget (1000000 bytes)
+the model needs 0.01 GiB of memory, but the limit is 0.00 GiB
 scratch: reserved 49152 bytes, but the memory plan has 32768 bytes
 active 1048576, cache 0, peak 1114112
 ```

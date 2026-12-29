@@ -2305,6 +2305,21 @@ test "http: /v1/chat/completions host-owned ChatTemplate (sampling, SSE, non-str
         try std.testing.expectEqual(@as(u16, 400), r1.status);
         try std.testing.expect(std.mem.indexOf(u8, r1.body, "unsupported_content_part") != null);
 
+        // An entry of `tools` that is not an object -> 400 with its index, also if the request turns the tools off
+        for ([_]struct { fields: []const u8, message: []const u8 }{
+            .{ .fields = "\"tools\":[\"x\"]", .message = "'tools[0]' must be an object" },
+            .{ .fields = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"ping\"}},null]", .message = "'tools[1]' must be an object" },
+            .{ .fields = "\"tools\":[[]],\"tool_choice\":\"none\"", .message = "'tools[0]' must be an object" },
+        }) |case| {
+            const req = try std.fmt.allocPrint(gpa, "{{\"model\":\"chat-model\",\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}],{s}}}", .{case.fields});
+            defer gpa.free(req);
+            var r = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", req, null);
+            defer r.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 400), r.status);
+            try std.testing.expect(std.mem.indexOf(u8, r.body, case.message) != null);
+            try std.testing.expect(std.mem.indexOf(u8, r.body, "\"param\":\"tools\"") != null);
+        }
+
         // top_logprobs without logprobs:true -> 400
         var r2 = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"top_logprobs\":2}", null);
         defer r2.deinit(gpa);
@@ -4624,10 +4639,11 @@ test "#1028: EngineHost.open refuses over-budget model via load_bytes BEFORE cal
         qs.EngineHost.open(gpa, &Spy.table, .{
             .model_dir = "/models/oversized",
             .memory_budget = 8 * 1024 * 1024, // 8 MiB < 16 MiB load_bytes
+            .memory_budget_hint = "Use a smaller model.",
         }, 0, &v),
     );
     try std.testing.expectEqual(@as(usize, 0), Spy.open_calls);
-    try std.testing.expect(std.mem.indexOf(u8, v.whySlice(), "load_bytes") != null);
+    try std.testing.expectEqualStrings("the model needs 0.02 GiB of memory, but the limit is 0.00 GiB. Use a smaller model.", v.whySlice());
 }
 
 test "#1869: EngineHost.open closes an engine that reserved more than the budget, its cache included" {

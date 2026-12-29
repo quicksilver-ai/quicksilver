@@ -690,6 +690,7 @@ pub fn main(init: std.process.Init) !void {
                 .context = resolved.context,
                 .max_concurrent = effective_max_concurrent,
                 .memory_budget = resolved.memoryBudgetBytes(),
+                .memory_budget_hint = resolved.memoryBudgetHint(),
                 .settings_json = "", // Reserved per #827; engine options go strictly via options_json.
                 .options_json = effective_options_json,
                 .served_model_name = parsed.served_model_name,
