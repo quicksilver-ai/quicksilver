@@ -43,6 +43,7 @@ const config_mod = @import("config.zig");
 const trust_mod = @import("trust.zig");
 const user_file_mod = @import("user_file.zig");
 const project_init_mod = @import("project_init.zig");
+const skills_mod = @import("skills.zig");
 const registry_mod = @import("registry.zig");
 
 comptime {
@@ -64,6 +65,7 @@ comptime {
     _ = trust_mod;
     _ = user_file_mod;
     _ = project_init_mod;
+    _ = skills_mod;
     _ = registry_mod;
 }
 
@@ -16033,4 +16035,247 @@ test {
     _ = short_names_scan;
     _ = @import("manifest_edit.zig");
     _ = @import("package_arg.zig");
+}
+
+/// Gives each field of a dependency, of its adapter and of an entrypoint a value of its own. The
+/// switches have no `else`, so a new field does not compile until it has a value here (#2090).
+const FieldValues = struct {
+    const sha = "abababababababababababababababababababababababababababababababab";
+
+    fn base(a: std.mem.Allocator) !manifest.DepSpec {
+        return .{ .name = try a.dupe(u8, "one"), .repo = try a.dupe(u8, "acme/one"), .size = try a.dupe(u8, "1.2 MiB") };
+    }
+
+    fn setDep(a: std.mem.Allocator, dep: *manifest.DepSpec, f: manifest.DepField) !void {
+        switch (f) {
+            .name => dep.name = try a.dupe(u8, "other"),
+            .kind => dep.kind = .kernel,
+            .source => dep.source = .git,
+            .repo => dep.repo = try a.dupe(u8, "acme/other"),
+            .url => dep.url = try a.dupe(u8, "https://example.org/other.git"),
+            .path => dep.path = try a.dupe(u8, "../other"),
+            .subdir => dep.subdir = try a.dupe(u8, "sub"),
+            .version => dep.version = try a.dupe(u8, "^1.2.0"),
+            .rev => dep.rev = try a.dupe(u8, "v1"),
+            .ref_from_default => dep.ref_from_default = true,
+            .sha256 => dep.sha256 = try a.dupe(u8, sha),
+            .build_cmd => dep.build_cmd = try .fromShellAlloc(a, "make"),
+            .archive_limits => dep.archive_limits = .{ .entries = 10, .bytes = 20 },
+            .optional => dep.optional = true,
+            .source_only => dep.source_only = true,
+            .path_anchored => dep.path_anchored = true,
+            .local_files => try dep.local_files.append(a, try .init(a, "fix.patch", "one\n")),
+            .files_from => dep.files_from = try a.dupe(u8, "folder"),
+            .unusable_file => dep.unusable_file = try .init(a, "x.patch", error.IoFailed),
+            .size => dep.size = try a.dupe(u8, "24 GiB"),
+            .size_bytes => dep.size_bytes = 1234567,
+            .citation => dep.citation = try a.dupe(u8, "Authors (2026): One."),
+            .bibtex => dep.bibtex = try a.dupe(u8, "@misc{one}"),
+            .endpoints => try dep.endpoints.append(a, try a.dupe(u8, "cpu")),
+            .adapter_recipe => dep.adapter_recipe = try a.dupe(u8, "one.yaml"),
+            .adapter_overlay => {
+                dep.adapter_overlay = .{};
+                for (std.enums.values(AdapterField)) |field| try setAdapter(a, &dep.adapter_overlay.?, field);
+            },
+            .patches => try dep.patches.append(a, .{ .path = try a.dupe(u8, "fix.patch") }),
+            .files => try dep.files.append(a, try a.dupe(u8, "a.txt")),
+            .pinned_files => try dep.pinned_files.append(a, .{ .dest = try a.dupe(u8, "a.json"), .sha256 = sha.* }),
+            .entrypoints => try setEntrypoints(a, &dep.entrypoints),
+        }
+    }
+
+    const AdapterField = std.meta.FieldEnum(adapter.AdapterOverlay);
+
+    fn setAdapter(a: std.mem.Allocator, ov: *adapter.AdapterOverlay, f: AdapterField) !void {
+        switch (f) {
+            .kind => ov.kind = try a.dupe(u8, "cmake"),
+            .language => ov.language = try a.dupe(u8, "cpp"),
+            .build => ov.build = try a.dupe(u8, "make"),
+            .library => ov.library = try a.dupe(u8, "l.so"),
+            .symbol => ov.symbol = try a.dupe(u8, "l_init"),
+            .shutdown_symbol => ov.shutdown_symbol = try a.dupe(u8, "l_end"),
+            .include => ov.include = try a.dupe(u8, "include"),
+            .header => ov.header = try a.dupe(u8, "l.h"),
+            .shim => ov.shim = try a.dupe(u8, "shim.c"),
+            .env => try ov.env.put(a, try a.dupe(u8, "CFLAGS"), try a.dupe(u8, "-O2")),
+            .entrypoints => try setEntrypoints(a, &ov.entrypoints),
+            .extra_deps => try ov.extra_deps.append(a, try base(a)),
+        }
+    }
+
+    const EntrypointField = std.meta.FieldEnum(manifest.EntrypointSpec);
+
+    fn setEntrypoint(a: std.mem.Allocator, spec: *manifest.EntrypointSpec, f: EntrypointField) !void {
+        switch (f) {
+            .library => spec.library = try a.dupe(u8, "other.so"),
+            .symbol => spec.symbol = try a.dupe(u8, "e_init"),
+            .shutdown_symbol => spec.shutdown_symbol = try a.dupe(u8, "e_end"),
+            .build => spec.build = try .fromShellAlloc(a, "make e"),
+            .target => spec.target = try a.dupe(u8, "linux"),
+            .arch => spec.arch = try a.dupe(u8, "arm64"),
+        }
+    }
+
+    fn setEntrypoints(a: std.mem.Allocator, map: *manifest.EntrypointMap) !void {
+        var spec: manifest.EntrypointSpec = .{ .library = try a.dupe(u8, "l.so") };
+        for (std.enums.values(EntrypointField)) |field| try setEntrypoint(a, &spec, field);
+        try map.put(a, try a.dupe(u8, "cpu"), spec);
+    }
+
+    /// A dependency with a value in every field, except `without`: an adapter is a map or a file, and
+    /// `files:` is a list or a map with checksums.
+    fn full(a: std.mem.Allocator, without: []const manifest.DepField) !manifest.DepSpec {
+        var dep = try base(a);
+        for (std.enums.values(manifest.DepField)) |f| {
+            if (std.mem.indexOfScalar(manifest.DepField, without, f) == null) try setDep(a, &dep, f);
+        }
+        return dep;
+    }
+
+    const LIST_AND_MAP: []const manifest.DepField = &.{ .adapter_recipe, .pinned_files };
+    const MAP_AND_FILE: []const manifest.DepField = &.{ .adapter_overlay, .files };
+
+    fn hasExtraDepKey(f: manifest.DepField) bool {
+        for (manifest.DEP_FIELDS.get(f).keys) |key| {
+            for (adapter.EXTRA_DEP_KEYS) |known| if (std.mem.eql(u8, key, known)) return true;
+        }
+        return false;
+    }
+
+    /// Whether the identity and the project text of the two dependencies differ as said.
+    fn expectDiffer(a: std.mem.Allocator, x: manifest.DepSpec, y: manifest.DepSpec, identity: bool, text: bool) !void {
+        try std.testing.expectEqual(identity, !std.mem.eql(u8, &try manifest.baseIdentityDigest(a, &x), &try manifest.baseIdentityDigest(a, &y)));
+        try std.testing.expectEqual(text, !std.mem.eql(u8, try lockText(a, x), try lockText(a, y)));
+    }
+
+    /// The part of the project text that a lock covers, for a project with this dependency.
+    fn lockText(a: std.mem.Allocator, dep: manifest.DepSpec) ![]const u8 {
+        var m: manifest.Manifest = .{ .allocator = a, .name = try a.dupe(u8, "app") };
+        try m.deps.append(a, dep);
+        return m.serializeForFingerprint(a, true);
+    }
+};
+
+test "a dependency with every field keeps the identity and the text that locks of today have (#2090)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A changed value here makes every existing lock with such a dependency invalid.
+    for ([_]struct { without: []const manifest.DepField, identity: []const u8, text: []const u8 }{
+        .{
+            .without = FieldValues.LIST_AND_MAP,
+            .identity = "qpk-base-inputs-v1:c508fda603a71b76b7d8dd0744c43742d4b6f662e5f39ca6f7f88ea68153364b",
+            .text = "4b66906326bb8980f4dbd7e28e2fba3f3ee923cea87b1efc0cfc051717263236",
+        },
+        .{
+            .without = FieldValues.MAP_AND_FILE,
+            .identity = "qpk-base-inputs-v1:9679ec2e85678e7e3afa3e8ff8336c0820babf571ed1c3190b4fef1f3ccf12f8",
+            .text = "514292a6c448e1edd1ea558a913db69f249538282d373321d2a3429feff10d41",
+        },
+    }) |row| {
+        const dep = try FieldValues.full(a, row.without);
+        const text = try FieldValues.lockText(a, dep);
+        const identity = try manifest.baseIdentitySha256(a, &dep);
+        errdefer std.debug.print("{s}\n", .{text});
+        try std.testing.expectEqualStrings(row.identity, identity);
+        try std.testing.expectEqualStrings(row.text, &fsopen.sha256BytesHex(text));
+    }
+}
+
+test "the lock sees each field of a dependency as DEP_FIELDS says (#2090)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (std.enums.values(manifest.DepField)) |f| {
+        errdefer std.debug.print("dependency field {s}\n", .{@tagName(f)});
+        const before = try FieldValues.base(a);
+        var after = try FieldValues.base(a);
+        try FieldValues.setDep(a, &after, f);
+        const lock = manifest.DEP_FIELDS.get(f).lock;
+        try FieldValues.expectDiffer(a, before, after, lock == .identity or lock == .bound_files, switch (lock) {
+            .identity, .selector, .project => true,
+            .bound_files, .none => false,
+        });
+        const same_edge = std.mem.eql(u8, try manifest.formatEdgeWantAlloc(a, &before), try manifest.formatEdgeWantAlloc(a, &after));
+        try std.testing.expectEqual(lock != .selector, same_edge);
+    }
+}
+
+test "the lock sees each field of an adapter, of extra_deps and of an entrypoint (#2090)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var before = try FieldValues.base(a);
+    before.adapter_overlay = .{};
+    for (std.enums.values(FieldValues.AdapterField)) |f| {
+        errdefer std.debug.print("adapter field {s}\n", .{@tagName(f)});
+        var after = try FieldValues.base(a);
+        after.adapter_overlay = .{};
+        try FieldValues.setAdapter(a, &after.adapter_overlay.?, f);
+        try FieldValues.expectDiffer(a, before, after, true, true);
+    }
+
+    try before.adapter_overlay.?.extra_deps.append(a, try FieldValues.base(a));
+    for (std.enums.values(manifest.DepField)) |f| {
+        errdefer std.debug.print("extra_deps field {s}\n", .{@tagName(f)});
+        var extra = try FieldValues.base(a);
+        try FieldValues.setDep(a, &extra, f);
+        var after = try FieldValues.base(a);
+        after.adapter_overlay = .{};
+        try after.adapter_overlay.?.extra_deps.append(a, extra);
+        // `files:` with checksums is not allowed there, only the list.
+        const allowed = f != .pinned_files and (f == .name or FieldValues.hasExtraDepKey(f));
+        try FieldValues.expectDiffer(a, before, after, allowed, allowed);
+    }
+
+    const plain: manifest.EntrypointSpec = .{ .library = try a.dupe(u8, "l.so") };
+    for (std.enums.values(FieldValues.EntrypointField)) |f| {
+        errdefer std.debug.print("entrypoint field {s}\n", .{@tagName(f)});
+        var x = try FieldValues.base(a);
+        var y = try FieldValues.base(a);
+        var changed = plain;
+        try FieldValues.setEntrypoint(a, &changed, f);
+        try x.entrypoints.put(a, "cpu", plain);
+        try y.entrypoints.put(a, "cpu", changed);
+        // The person's own notes.
+        const seen = f != .target and f != .arch;
+        try FieldValues.expectDiffer(a, x, y, seen, seen);
+    }
+}
+
+test "a package in the closure does not stand in for a dependency that changes it (#2090)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (std.enums.values(manifest.DepField)) |f| {
+        errdefer std.debug.print("dependency field {s}\n", .{@tagName(f)});
+        var dep = try FieldValues.base(a);
+        try std.testing.expect(!adapter.asksForChange(&dep, f));
+        try FieldValues.setDep(a, &dep, f);
+        const changes = manifest.DEP_FIELDS.get(f).lock == .identity and switch (f) {
+            .name, .kind, .source, .repo, .url, .path, .subdir, .archive_limits => false,
+            else => true,
+        };
+        try std.testing.expectEqual(changes, adapter.asksForChange(&dep, f));
+    }
+}
+
+test "a copy of a dependency has every field, also those that qpk sets (#2090)" {
+    const manifest_edit = @import("manifest_edit.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const none: manifest.DepSpec = .{ .name = &.{} };
+    var set: std.EnumSet(manifest.DepField) = .empty;
+    for ([_][]const manifest.DepField{ FieldValues.LIST_AND_MAP, FieldValues.MAP_AND_FILE }) |without| {
+        const dep = try FieldValues.full(a, without);
+        const copy = try dep.clone(a);
+        inline for (comptime std.enums.values(manifest.DepField)) |f| {
+            errdefer std.debug.print("dependency field {s}\n", .{@tagName(f)});
+            const value = manifest_edit.fieldPtr(&dep, @tagName(f)).*;
+            if (!manifest_edit.same(value, manifest_edit.fieldPtr(&none, @tagName(f)).*)) set.insert(f);
+            try std.testing.expect(manifest_edit.same(value, manifest_edit.fieldPtr(&copy, @tagName(f)).*));
+        }
+    }
+    try std.testing.expectEqual(std.enums.values(manifest.DepField).len, set.count());
 }

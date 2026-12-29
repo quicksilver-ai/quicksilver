@@ -4293,3 +4293,83 @@ test "recipes.resolveProjectBackend (#2168): user-global fallback outside a loca
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "quickpack.lock") != null);
     }
 }
+
+test "every qpk command that qsrv names reaches the packages it is about (#2090)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "empty");
+    try tmp.dir.createDirPath(io, "home/.quickpack/global/.quickpack/models");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.quickpack/global/quickpack.yaml", .data = "package:\n  name: global\n  version: 0.1.0\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const empty = try std.fs.path.join(gpa, &.{ root, "empty" });
+    defer gpa.free(empty);
+    const home = try std.fs.path.join(gpa, &.{ root, "home" });
+    defer gpa.free(home);
+    const user = try std.fs.path.join(gpa, &.{ home, ".quickpack/global" });
+    defer gpa.free(user);
+
+    var bad: usize = 0;
+    const Check = struct {
+        /// Whether each command of the message has `-g` if it must, and has none otherwise.
+        fn wrong(name: []const u8, message: []const u8, user_packages: bool) usize {
+            var commands: usize = 0;
+            var with_flag: usize = 0;
+            for ([_][]const u8{ "qpk install", "qpk lock", "qpk add" }) |command| {
+                var at: usize = 0;
+                while (std.mem.indexOfPos(u8, message, at, command)) |i| {
+                    at = i + command.len;
+                    commands += 1;
+                    if (std.mem.startsWith(u8, message[at..], " -g")) with_flag += 1;
+                }
+            }
+            if (commands > 0 and with_flag == if (user_packages) commands else 0) return 0;
+            std.debug.print("{s}, user_packages={}: {s}\n", .{ name, user_packages, message });
+            return 1;
+        }
+    };
+
+    for ([_]struct { name: []const u8, dir: []const u8, model: ?[]const u8 = null, recipe_weight: ?[]const u8 = null }{
+        .{ .name = "a weight without a store", .dir = empty, .model = "nope" },
+        .{ .name = "a weight that is not installed", .dir = user, .model = "nope" },
+        .{ .name = "a weight of a recipe", .dir = user, .recipe_weight = "nope" },
+        .{ .name = "no weight and no store", .dir = empty },
+        .{ .name = "no weight", .dir = user },
+    }) |row| {
+        for ([_]bool{ true, false }) |user_packages| {
+            var diag: qs.recipes.Diagnostic = .{};
+            if (qs.recipes.resolveProjectModel(gpa, io, .{
+                .project_dir = row.dir,
+                .model_arg = row.model,
+                .recipe_weight = row.recipe_weight,
+                .user_packages = user_packages,
+            }, &diag)) |_| return error.TestUnexpectedResult else |_| {}
+            bad += Check.wrong(row.name, diag.message(), user_packages);
+        }
+    }
+
+    var gpu = try makeCudaSm90Profile(gpa);
+    defer gpu.deinit(gpa);
+    var gpus = [_]qd.ProbedGpu{.{ .id = "0000:01:00.0", .profile = gpu, .endpoints = &.{"cuda"} }};
+    const host: qd.HostProbe = .{ .host_profile = gpu, .gpus = &gpus };
+    for ([_][]const u8{ "an engine that is not installed", "an old lock" }, 0..) |name, i| {
+        if (i == 1) try tmp.dir.writeFile(io, .{ .sub_path = "home/.quickpack/global/quickpack.lock", .data = "version: 4\nsections: {}\n" });
+        for ([_][]const u8{ empty, user }) |dir| {
+            var diag: qs.recipes.Diagnostic = .{};
+            if (qs.recipes.resolveProjectBackend(gpa, io, .{
+                .project_dir = dir,
+                .home_dir = home,
+                .engine_arg = "nope",
+                .engine_explicit = true,
+                .builtin_backends = &.{"cuda"},
+                .synthetic_host = &host,
+                .diag = &diag,
+            })) |_| return error.TestUnexpectedResult else |_| {}
+            // In the folder of the user's packages itself, it is the project of the current folder.
+            bad += Check.wrong(name, diag.message(), dir.ptr == empty.ptr);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
+}

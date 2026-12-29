@@ -143,17 +143,23 @@ pub fn freeOptionalWeights(a: Allocator, items: []OptionalWeight) void {
 
 /// Returns the canonical remediation hint for a `LookupError`.
 pub fn errorHint(err: anyerror) []const u8 {
+    return errorHintFor(err, false);
+}
+
+/// `errorHint` for packages of the project, or for the user's own packages. A command without `-g`
+/// does not reach those from another folder.
+pub fn errorHintFor(err: anyerror, user_packages: bool) []const u8 {
     return switch (err) {
         error.StoreMissing,
         error.NotInstalled,
         error.EntrypointNotFound,
-        => "run `qpk install`",
-        error.LockFromEarlierQpk => "run `qpk lock`",
+        => if (user_packages) "run `qpk install -g`" else "run `qpk install`",
+        error.LockFromEarlierQpk => if (user_packages) "run `qpk lock -g`" else "run `qpk lock`",
         error.LockfileMissing,
         error.LegacyLockfile,
         error.LockSectionMissing,
         error.ResolutionDrift,
-        => "run `qpk lock && qpk install`",
+        => if (user_packages) "run `qpk lock -g && qpk install -g`" else "run `qpk lock && qpk install`",
         error.RecoveryRequired => "run `qpk recover`",
         else => "check project manifest and `.quickpack/` integrity",
     };
@@ -1244,6 +1250,8 @@ test "quickpack_lookup: backendSearchDir normalizes project_dir and delegates to
 }
 
 test "quickpack_lookup: errorHint maps install vs lock+install vs earlier-v4 errors" {
+    try std.testing.expectEqualStrings("run `qpk lock -g`", errorHintFor(error.LockFromEarlierQpk, true));
+    try std.testing.expectEqualStrings(errorHint(error.PathEscape), errorHintFor(error.PathEscape, true));
     try std.testing.expectEqualStrings("run `qpk install`", errorHint(error.StoreMissing));
     try std.testing.expectEqualStrings("run `qpk install`", errorHint(error.NotInstalled));
     try std.testing.expectEqualStrings("run `qpk install`", errorHint(error.EntrypointNotFound));

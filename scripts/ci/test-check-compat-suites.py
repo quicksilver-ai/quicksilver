@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import pathlib
 import random
 import subprocess
@@ -24,7 +25,7 @@ spec.loader.exec_module(mod)
 
 class CheckCompatSuitesTests(unittest.TestCase):
     def test_01_exact_match_passes_and_skips_ignored(self) -> None:
-        skips = {"test_export.py::TestExport::test_a": "graph export disabled (#1484)"}
+        skips = {"test_export.py::TestExport::test_a": mod.Skip("E", "graph export disabled (#1484)")}
         expected = {"test_ops.py::TestOps::test_b": mod.Expected("#1468", "*", "why")}
         ok, lines = mod.compare_suite_results(
             {t: {"E"} for t in ("test_export.py::TestExport::test_a", "test_ops.py::TestOps::test_b",)},
@@ -32,7 +33,7 @@ class CheckCompatSuitesTests(unittest.TestCase):
             skips,
         )
         self.assertTrue(ok, lines)
-        self.assertIn("1 expected failures matched; 0 unexpected failures; 0 other errors; 0 now passing; 1 skipped", lines[0])
+        self.assertIn("1 expected failures matched; 0 unexpected failures; 0 other errors; 0 now passing; 1 of 1 tests on the skip list failed", lines[0])
 
     def test_02_new_failure_fails_closed(self) -> None:
         skips = {}
@@ -118,10 +119,10 @@ class CheckCompatSuitesTests(unittest.TestCase):
     def test_06_tsv_parser_guards(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = pathlib.Path(td)
-            (d / "mlx-skip.tsv").write_text("# comment\ntest_id\treason\ntest_a.py::test_1\ta reason\n", encoding="utf-8")
+            (d / "mlx-skip.tsv").write_text("# comment\ntest_id\tfailure\treason\ntest_a.py::test_1\tan error\ta reason\n", encoding="utf-8")
             (d / "mlx-expected-failures.tsv").write_text("test_id\tissue\tfailure\treason\ntest_b.py::test_2\t#1484\t*\twhy\n", encoding="utf-8")
             sk, ex = mod.load_suite_lists("mlx", d)
-            self.assertEqual(sk, {"test_a.py::test_1": "a reason"})
+            self.assertEqual(sk, {"test_a.py::test_1": mod.Skip("an error", "a reason")})
             self.assertEqual(ex, {"test_b.py::test_2": mod.Expected("#1484", "*", "why")})
 
             # Overlap between skip and expected must fail.
@@ -157,7 +158,7 @@ class CheckCompatSuitesTests(unittest.TestCase):
 
             # CRLF must fail.
             link.unlink()
-            (d / "omlx-skip.tsv").write_bytes(b"test_id\treason\r\ntest_a.py::t\tx\r\n")
+            (d / "omlx-skip.tsv").write_bytes(b"test_id\tfailure\treason\r\ntest_a.py::t\te\tx\r\n")
             with self.assertRaisesRegex(ValueError, "LF line endings"):
                 mod.load_suite_lists("omlx", d)
 
@@ -213,6 +214,39 @@ class CheckCompatSuitesTests(unittest.TestCase):
             ok, report = mod.compare_suite_results(fails, expected, {})
             self.assertEqual(ok, want, report)
             self.assertEqual(any("ANOTHER ERROR" in ln for ln in report), not want, report)
+
+    def test_12_a_skipped_test_with_another_error_is_red(self) -> None:
+        tid = "test_autograd.py::TestAutograd::test_grad"
+        skips = {tid: mod.Skip("Function transformations", "gradients are not supported")}
+        grad = "SUBFAILED(op=\"'sin'\") " + tid + " - RuntimeError: [vjp] Function transformations (grad) is not available"
+        value = "FAILED " + tid + " - AssertionError: array(3) != array(4)"
+        crash = "worker 'gw0' crashed while running '" + tid + "'"
+        for lines, want in (([], True), ([grad], True), ([value], False), ([grad, value], False), (["FAILED " + tid], False), ([crash], False)):
+            fails, _, _ = mod.parse_pytest_failures("\n".join(lines), "mlx")
+            ok, report = mod.compare_suite_results(fails, {}, skips)
+            self.assertEqual(ok, want, report)
+            self.assertEqual(any("ANOTHER ERROR" in ln and tid in ln for ln in report), not want, report)
+
+    def test_13_a_skip_row_names_its_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            (d / "mlx-expected-failures.tsv").write_text("test_id\tissue\tfailure\treason\n", encoding="utf-8")
+            (d / "mlx-skip.tsv").write_text("test_id\tfailure\treason\ntest_a.py::t\t*\twhy\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "must name its error"):
+                mod.load_suite_lists("mlx", d)
+
+    def test_14_the_errors_of_skipped_tests_are_kept(self) -> None:
+        tid = "test_a.py::T::test_grad"
+        line = "FAILED " + tid + " - RuntimeError: [vjp] Function transformations\n1 failed in 0.10s\n"
+        with tempfile.TemporaryDirectory() as td:
+            tests, out = pathlib.Path(td, "tests"), pathlib.Path(td, "out")
+            tests.mkdir()
+            (tests / "test_a.py").touch()
+            done = subprocess.CompletedProcess([], 1, line, "")
+            with mock.patch.object(mod.subprocess, "run", lambda *a, **kw: done), mock.patch.object(mod, "_verify_quicksilver_mlx", lambda *a: "ok"):
+                self.assertEqual(mod.run_mlx_suite(pathlib.Path("python"), tests, out, {tid: mod.Skip("Function", "why")}, {}), 0)
+            kept = json.loads((out / "skip-failures.json").read_text(encoding="utf-8"))
+        self.assertEqual(kept, {tid: ["RuntimeError: [vjp] Function transformations"]})
 
     def test_10_each_mlx_test_starts_from_the_fixed_seed(self) -> None:
         calls: list[tuple[str, int]] = []
