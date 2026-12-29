@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Row family `qpk` (QPK-1, QPK-4, QPK-TARGET-1, QPK-LOCK-1, QPK-LOCK-2, QPK-LOCK-3, QPK-STORE-1, QPK-STORE-2, QPK-STORE-3, QPK-STORE-4, QPK-ARGV-1, QPK-CMD-1, QPK-MANIFEST-1, QPK-PKG-MANIFEST-1, QPK-PKG-MANIFEST-2) and its tests.
+//! Row family `qpk` (QPK-1, QPK-4, QPK-TARGET-1, QPK-LOCK-1, QPK-LOCK-2, QPK-LOCK-3, QPK-STORE-1, QPK-STORE-2, QPK-STORE-3, QPK-STORE-4, QPK-REUSE-1, QPK-ARGV-1, QPK-CMD-1, QPK-MANIFEST-1, QPK-PKG-MANIFEST-1, QPK-PKG-MANIFEST-2) and its tests.
 
 const root = @import("../root.zig");
 const Row = root.Row;
@@ -440,6 +440,36 @@ pub const rows = [_]Row{
             },
         },
     },
+    // #1550: `mayServe` alone decides whether files that are already there serve a dependency.
+    // The fetch sets their origin; the resolver's cache is read only beside that question.
+    .{
+        .id = "QPK-REUSE-1",
+        .added_by = "known-publisher-1550",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/global_store.zig" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "SlotFacts" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "InstallOptions" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "ResolvedNode" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "CachedSlot" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "mayServe" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installDepWithOptions" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GraphResolver" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GraphResolver.deinit" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GraphResolver.visitDep" },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "facts" },
+                    .{ .exact = "verified_release" },
+                    .{ .exact = "staged_cache" },
+                    .{ .exact = "cloneOrDropDamaged" },
+                },
+            },
+        },
+    },
     .{
         .id = "QPK-ARGV-1",
         .added_by = "qpk-argv",
@@ -672,6 +702,31 @@ pub const rows = [_]Row{
         },
     },
 };
+
+test "QPK-REUSE-1: only mayServe compares the origin of reused files" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const NO_ALLOW = @import("../tests.zig").NO_ALLOW;
+    const a = std.testing.allocator;
+    const row = for (zc.table.rows) |r| {
+        if (std.mem.eql(u8, r.id, "QPK-REUSE-1")) break r;
+    } else return error.MissingRow;
+    const only = [_]zc.Row{row};
+    for ([_][]const u8{
+        "fn mayServe(facts: anytype) bool { return facts.verified_release; }\n",
+        "fn other(x: anytype) bool { return x.verified_release; }\n",
+        "fn other(node: anytype) bool { return node.facts.internal; }\n",
+        "fn other(self: anytype) usize { return self.staged_cache.count(); }\n",
+        "fn other(gs: anytype) void { gs.cloneOrDropDamaged(.src); }\n",
+    }, [_]usize{ 0, 1, 1, 1, 1 }) |src, want| {
+        var st = try zc.rules.RunState.init(a, &only, NO_ALLOW);
+        defer st.deinit(a);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        try zc.rules.checkBytes(a, "packages/quickpack/src/fetcher.zig", src, &only, NO_ALLOW, &st, &rep);
+        try std.testing.expectEqual(want, rep.findings.items.len);
+    }
+}
 
 test "QPK-1: untrusted-git subcommand allowlist enforces single commit reader, listing owner, and staging clone" {
     const std = @import("std");

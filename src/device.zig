@@ -59,6 +59,22 @@ pub const Device = struct {
         return initWithVTable(try hal.getVTableChecked(kind));
     }
 
+    /// Single-owner host builder for `hal.BackendConfig` passed to `VTable.deviceInitDefault`.
+    /// Non-RDNA backends always receive `flags = 0`; `.rdna4_hsa` receives the encoded
+    /// `QUICKSILVER_RDNA_BACKEND` + `ROCR_VISIBLE_DEVICES` flags so `libquickrdna4` never
+    /// reads process environment variables directly.
+    fn backendConfigForKind(kind: BackendKind) Error!hal.BackendConfig {
+        return switch (kind) {
+            .rdna4_hsa => .{
+                .flags = try hal.encodeRdnaBackendConfigFlags(
+                    try config.rdnaBackend(),
+                    try config.rocrVisibleDevices(),
+                ),
+            },
+            else => .{ .flags = 0 },
+        };
+    }
+
     /// Initializes a `Device` on `vt`, captures its immutable `config.Snapshot`, joins the opened
     /// hardware device to its probed `quickdevice` profile (`DeviceFacts`), and fills
     /// `info.max_buffer_bytes` and `info.recommended_working_set_bytes` from that profile.
@@ -66,9 +82,7 @@ pub const Device = struct {
         device_facts.clearJoinDiag();
         const env = try config.snapshot();
         var info: DeviceInfo = .{};
-        const backend_cfg: hal.BackendConfig = .{
-            .flags = 0,
-        };
+        const backend_cfg = try backendConfigForKind(vt.kind);
         const raw = try vt.deviceInitDefault(backend_cfg, &info);
         errdefer vt.deviceRelease(raw);
         // Single host registration point (#1644): register embedded AOT metallibs at device
@@ -97,9 +111,7 @@ pub const Device = struct {
         device_facts.clearJoinDiag();
         const env = try config.snapshot();
         var info: DeviceInfo = .{};
-        const backend_cfg: hal.BackendConfig = .{
-            .flags = 0,
-        };
+        const backend_cfg = try backendConfigForKind(vt.kind);
         const raw = try vt.deviceInitDefault(backend_cfg, &info);
         errdefer vt.deviceRelease(raw);
         facts.applyToDeviceInfo(&info);
@@ -558,7 +570,7 @@ pub const PipelineCache = struct {
         fc: *const FnConstants,
     ) u64 {
         var h = std.hash.Wyhash.init(0x5153_5053_4f32_0001); // "QSPSO2"
-        h.update(&.{ @intFromEnum(kind), @intFromEnum(lang), @intCast(@intFromEnum(math_mode)) });
+        h.update(&.{ @backingInt(kind), @backingInt(lang), @intCast(@backingInt(math_mode)) });
         const src_len: u64 = source.len;
         h.update(std.mem.asBytes(&src_len));
         h.update(source);
@@ -592,7 +604,7 @@ pub const PipelineCache = struct {
         fc: *const FnConstants,
     ) u64 {
         var h = std.hash.Wyhash.init(0x5153_5053_4f53_0001); // "QSPSOS" (disjoint from "QSPSO2")
-        const meta: [3]u8 = .{ @intFromEnum(kind), @intFromEnum(lang), @intCast(@intFromEnum(math_mode)) };
+        const meta: [3]u8 = .{ @backingInt(kind), @backingInt(lang), @intCast(@backingInt(math_mode)) };
         h.update(&meta);
         const src_id: [2]u64 = .{
             @as(u64, @intFromPtr(source.ptr)),

@@ -162,6 +162,10 @@ pub const VarId = enum(usize) {
     // ── qpk ready-built release publisher key verification (#1641) ───────────
     qpk_release_key = 38,
     qpk_release_key_sha256 = 39,
+
+    // ── libquicksilver AMD RDNA direct KFD PM4 vs ROCr HSA AQL transport ────
+    rdna_backend = 40,
+    rocr_visible_devices = 41,
 };
 
 pub const VarSpec = struct {
@@ -577,7 +581,7 @@ pub const TABLE = [_]VarSpec{
         .default_path = null,
         .grammar_hint = "https:// or loopback http:// URL, or `off`",
         .consumer = "packages/quickpack/src/fetcher.zig + publish_release.zig",
-        .doc = "Override the GitHub Releases API base URL for `qpk` release resolution and stand-in testing; `off` disables release pins and the release-first tag filter (falling back to plain git tags for offline local-mirror tests); unset defaults to `https://api.github.com` (#1549).",
+        .doc = "Override the GitHub Releases API base URL for `qpk` release resolution and stand-in testing; `off` disables release pins and the release-first tag filter (plain git tags for unknown publishers; a known publisher then needs a full commit); unset defaults to `https://api.github.com` (#1549).",
     },
     .{
         .id = .gh_token,
@@ -618,6 +622,26 @@ pub const TABLE = [_]VarSpec{
         .grammar_hint = "64-hex lowercase SHA-256 of publisher public key SPKI DER (test builds of qpk only)",
         .consumer = "packages/quickpack/src/release_fetch.zig",
         .doc = "Override the pinned publisher public key SPKI DER SHA-256 fingerprint for ready-built signature verification; rejected in all release builds of `qpk` and in `scripts/install-qpk.sh`, and honored only in `-Dallow-test-release-key=true` test builds of `qpk` (#1641).",
+    },
+    .{
+        .id = .rdna_backend,
+        .name = "QUICKSILVER_RDNA_BACKEND",
+        .kind = .path,
+        .images = .{ .libquicksilver = true },
+        .default_path = null,
+        .grammar_hint = "`auto` \\| `pm4` \\| `aql`",
+        .consumer = "src/device.zig (backendConfigForKind -> BackendConfig.flags)",
+        .doc = "Select AMD RDNA submission transport on Linux: `auto` (default: direct `/dev/kfd` PM4 on `gfx1151` and `gfx1201`, falling back to ROCr HSA AQL on pre-`ACQUIRE_VM` rejection such as unsupported GPU, missing Large-BAR, non-numeric `ROCR_VISIBLE_DEVICES`, or inaccessible `/dev/kfd`; post-`ACQUIRE_VM` init failures fail closed and require `QUICKSILVER_RDNA_BACKEND=aql`), `pm4` (require direct `/dev/kfd` PM4, fail closed if unavailable), or `aql` (force ROCr HSA AQL).",
+    },
+    .{
+        .id = .rocr_visible_devices,
+        .name = "ROCR_VISIBLE_DEVICES",
+        .kind = .path,
+        .images = .{ .libquicksilver = true },
+        .default_path = null,
+        .grammar_hint = "comma-separated non-negative GPU ordinal list (e.g. 0 or 1)",
+        .consumer = "src/device.zig (backendConfigForKind -> BackendConfig.flags)",
+        .doc = "Select AMD ROCm GPU ordinal for direct /dev/kfd PM4 node matching (mirrors ROCr HSA ROCR_VISIBLE_DEVICES).",
     },
 };
 
@@ -856,6 +880,8 @@ pub const Config = struct {
     github_token: ?[]const u8 = defaultValue(.github_token),
     qpk_release_key: ?[]const u8 = defaultValue(.qpk_release_key),
     qpk_release_key_sha256: ?[]const u8 = defaultValue(.qpk_release_key_sha256),
+    rdna_backend: ?[]const u8 = defaultValue(.rdna_backend),
+    rocr_visible_devices: ?[]const u8 = defaultValue(.rocr_visible_devices),
 
     /// Compile-time default config (equivalent to every variable unset or empty).
     pub const defaults: Config = .{};
@@ -985,6 +1011,14 @@ pub const Config = struct {
             .github_token => cfg.github_token = parsed,
             .qpk_release_key => cfg.qpk_release_key = parsed,
             .qpk_release_key_sha256 => cfg.qpk_release_key_sha256 = parsed,
+            .rdna_backend => {
+                if (!std.mem.eql(u8, parsed, "auto") and !std.mem.eql(u8, parsed, "pm4") and !std.mem.eql(u8, parsed, "aql")) {
+                    if (diag) |d| d.* = .{ .var_name = row.name, .raw_value = raw, .expected = grammarExpected(row.id) };
+                    return Error.InvalidEnvValue;
+                }
+                cfg.rdna_backend = parsed;
+            },
+            .rocr_visible_devices => cfg.rocr_visible_devices = parsed,
         }
     }
 
@@ -1048,6 +1082,8 @@ pub const Config = struct {
             .github_token => self.github_token,
             .qpk_release_key => self.qpk_release_key,
             .qpk_release_key_sha256 => self.qpk_release_key_sha256,
+            .rdna_backend => self.rdna_backend,
+            .rocr_visible_devices => self.rocr_visible_devices,
         };
     }
 
@@ -1096,6 +1132,8 @@ pub const Config = struct {
             .github_token => next.github_token = val,
             .qpk_release_key => next.qpk_release_key = val,
             .qpk_release_key_sha256 => next.qpk_release_key_sha256 = val,
+            .rdna_backend => next.rdna_backend = val,
+            .rocr_visible_devices => next.rocr_visible_devices = val,
         }
         return next;
     }
