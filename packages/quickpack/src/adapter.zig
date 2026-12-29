@@ -2022,6 +2022,76 @@ test "error-path: buildNeighbour, dropBuildNeighbours" {
     }
 }
 
+test "a backend under extra_deps keeps the files and the entrypoint of its short form (#2090)" {
+    const gpa = std.testing.allocator;
+    var ov = try AdapterOverlay.parseFromYaml(gpa, "extra_deps:\n  metal:\n    kind: backend\n    source: backend:metal\n");
+    defer ov.deinit(gpa);
+    var got = try ov.extra_deps.items[0].toDepSpec(gpa);
+    defer got.deinit(gpa);
+    var want = try manifest.parseShorthandSpec(gpa, "backend:metal", "metal", .backend);
+    defer want.deinit(gpa);
+    try std.testing.expect(want.files.items.len > 0);
+    try std.testing.expectEqualDeep(want.files.items, got.files.items);
+    const spec = got.entrypoints.get("metal") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(want.entrypoints.get("metal").?.library, spec.library);
+}
+
+/// The dependencies of `packages/demo` in a closure of `demo`, `near` and `far`, which are all of `acme/mono`.
+fn closureDeps(gpa: Allocator, demo_libs: []const u8, near_libs: []const u8, far_libs: []const u8) !AdaptedPackage {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][2][]const u8{ .{ "demo", demo_libs }, .{ "near", near_libs }, .{ "far", far_libs } }) |pkg| {
+        const folder = try std.fmt.allocPrint(gpa, "packages/{s}", .{pkg[0]});
+        defer gpa.free(folder);
+        try tmp.dir.createDirPath(io, folder);
+        const path = try std.fmt.allocPrint(gpa, "{s}/quickpack.yaml", .{folder});
+        defer gpa.free(path);
+        const text = try std.fmt.allocPrint(gpa, "package:\n  name: {s}\n  version: 1.0.0\nlibs:\n{s}", .{ pkg[0], pkg[1] });
+        defer gpa.free(text);
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = text });
+    }
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(root);
+    const origin: manifest.DepSpec = .{ .name = @constCast("demo"), .kind = .lib, .source = .github, .repo = @constCast("acme/mono") };
+    return synthesizeFromMonorepoClosure(gpa, io, root, "packages/demo", "demo", &origin);
+}
+
+const NEAR = "  near:\n    source: github\n    repo: acme/mono\n    subdir: packages/near\n    source_only: true\n";
+const FAR = "  far:\n    source: github\n    repo: acme/mono\n    subdir: packages/far\n    source_only: true\n";
+const EXT = "  ext:\n    source: github\n    repo: acme/ext\n    rev: 0123456789abcdef0123456789abcdef01234567\n";
+
+test "a source_only dependency with its own endpoints or entrypoints is not dropped for the copy in the closure (#2090)" {
+    const gpa = std.testing.allocator;
+    var endpoints = try closureDeps(gpa, NEAR ++ "    endpoints: [metal]\n", EXT, EXT);
+    defer endpoints.deinit(gpa);
+    const near = endpoints.manifest.?.findDepConst("near") orelse return error.EndpointsIgnored;
+    try std.testing.expectEqualStrings("metal", near.endpoints.items[0]);
+    // What `near` needs would have no endpoints, so it would be installed for every backend.
+    try std.testing.expectEqual(null, endpoints.manifest.?.findDepConst("ext"));
+
+    var entrypoints = try closureDeps(gpa, NEAR ++ "    entrypoints:\n      default:\n        library: lib/libnear{ext}\n        symbol: near_init\n", EXT, EXT);
+    defer entrypoints.deinit(gpa);
+    const own = entrypoints.manifest.?.findDepConst("near") orelse return error.EntrypointsIgnored;
+    try std.testing.expectEqual(1, own.entrypoints.count());
+}
+
+test "a dependency that packages of a closure need for different endpoints is there for all of them (#2090)" {
+    const gpa = std.testing.allocator;
+    var both = try closureDeps(gpa, NEAR ++ FAR, EXT ++ "    endpoints: [metal]\n", EXT ++ "    endpoints: [cuda]\n");
+    defer both.deinit(gpa);
+    const ext = both.manifest.?.findDepConst("ext").?;
+    try std.testing.expectEqual(2, ext.endpoints.items.len);
+
+    // No endpoints means all of them.
+    var all = try closureDeps(gpa, NEAR ++ FAR, EXT ++ "    endpoints: [metal]\n", EXT);
+    defer all.deinit(gpa);
+    try std.testing.expectEqual(0, all.manifest.?.findDepConst("ext").?.endpoints.items.len);
+
+    // The package's own dependency is in the lock of a machine with the ready-built archive too, so it can not grow.
+    try std.testing.expectError(error.InvalidAdapter, closureDeps(gpa, NEAR ++ EXT ++ "    endpoints: [metal]\n", EXT ++ "    endpoints: [cuda]\n", EXT));
+}
+
 test "error-path: setFilesFolder" {
     // One machine reads the generated manifest of a closure, another the package's own manifest from
     // a ready-built archive. Both must find the same files and give the dependency one identity.
