@@ -231,6 +231,10 @@ def start_standin_server(state: StandInState):
             if path.startswith("/_gh/view/"):
                 tag = urllib.parse.unquote(path[len("/_gh/view/"):])
                 with state.lock:
+                    err = state.fail_on.pop(("view", tag), None)
+                    if err:
+                        self._send_json(500, {"error": err})
+                        return
                     rel = state.releases.get(tag)
                     if not rel:
                         self._send_json(404, {"error": "not found"})
@@ -348,7 +352,7 @@ if sub == "view":
             sys.stdout.write(r.read().decode("utf-8"))
             sys.exit(0)
     except urllib.error.HTTPError as e:
-        sys.stderr.write(f"release not found: {{tag}} ({{e.code}})\\n")
+        sys.stderr.write("release not found\\n" if e.code == 404 else e.read().decode("utf-8", "replace") + "\\n")
         sys.exit(1)
 
 if sub == "create":
@@ -538,6 +542,10 @@ def test_run_dies_after_a_step(qpk: str, work: str, ssh_key: str, allowed_signer
     state.fail_after.add(("create", tag))
     publish(*one, message="connection lost after create")
     assert state.releases[tag]["isDraft"] is True and not state.releases[tag]["assets"]
+    # An unanswered question is not "there is no release": the draft is still there.
+    state.fail_on[("view", tag)] = "no connection"
+    publish(*one, message=f"cannot tell whether release '{tag}' exists")
+    assert not state.releases[tag]["assets"]
     state.fail_after.add(("upload", tag))
     publish(*one, message="connection lost after upload")
     assert state.releases[tag]["isDraft"] is True and len(state.releases[tag]["assets"]) == 1
