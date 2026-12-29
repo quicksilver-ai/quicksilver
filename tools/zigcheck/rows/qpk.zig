@@ -689,9 +689,9 @@ pub const rows = [_]Row{
                 .remover = "none: writes a manifest",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/adapter.zig", .decl = "ExtraDep.fromDepSpec" },
-                .name = "legacyShell",
-                .reason = "copies the command into an adapter",
+                .site = .{ .path = "packages/quickpack/src/adapter.zig", .decl = "AdapterOverlay.serializeInto" },
+                .name = "writeYamlField",
+                .reason = "writes the `build:` of an extra dependency",
                 .remover = "none: writes a manifest",
             },
             .{

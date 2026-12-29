@@ -32,12 +32,50 @@ pub fn checkpoint(point: []const u8) !void {
     if (@hasDecl(root, "inject")) try root.inject(point);
 }
 
+// The name of a folder in `.qpk-history` says who owns it:
+// - `.tmp-XXXXXX`: unfinished. Every install and every lookup starts here (`Generation.makeTemp`).
+// - `.trash-XXXXXX`: being removed (`trashSlot`).
+// - `qpk-XXXXXX`: a finished generation (`Generation.finishTemp`). Only `history.zig` removes it.
+// - `kept-XXXXXX`: nothing deletes it. A store has this name until qpk has looked at it a second
+//   time, because it can be a qpk home.
+// The next command that takes the exclusive project lock removes the first two (`sweepTrash`).
+const TMP_PREFIX = ".tmp-";
+const TRASH_PREFIX = ".trash-";
+const SLOT_PREFIX = "qpk-";
+const KEPT_PREFIX = "kept-";
+
+/// The files of `.qpk-history` that a publish or a recovery writes, in the order in which
+/// `qpk clean` removes them: without `pending` there is nothing left to recover.
+const JOURNAL_FILES = [_][:0]const u8{ "pending", "journal", "draft", "journal.tmp", RESTORE_FILE };
+/// The earlier `quickpack.lock` while a recovery puts it back.
+const RESTORE_FILE = "restore.tmp";
+
+/// A temporary folder outside `.qpk-history`; there, use `Generation.makeTemp`.
 pub fn temporary(a: Allocator, parent: []const u8) ![:0]u8 {
-    return fsopen.makeTempDir(a, parent, "qpk-") catch |err| switch (err) {
+    return makeTempDir(a, parent, "qpk-");
+}
+
+fn makeTempDir(a: Allocator, parent: []const u8, prefix: []const u8) ![:0]u8 {
+    return fsopen.makeTempDir(a, parent, prefix) catch |err| switch (err) {
         fsopen.Error.OutOfMemory => return error.OutOfMemory,
         fsopen.Error.NoSpace => return error.NoSpace,
         else => return error.StagingFailed,
     };
+}
+
+/// The name that the unfinished folder `tmp` gets when it is finished: `qpk-` with the same six
+/// characters. The new store names its slot in `.qpk-previous` before that.
+pub fn finishedName(a: Allocator, tmp: []const u8) ![]u8 {
+    const base = std.fs.path.basename(tmp);
+    if (!std.mem.startsWith(u8, base, TMP_PREFIX)) return error.InvalidSlot;
+    return std.fmt.allocPrint(a, SLOT_PREFIX ++ "{s}", .{base[TMP_PREFIX.len..]});
+}
+
+/// Whether `sweepTrash` removes the entry `name` of `.qpk-history`.
+pub fn isLeftover(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, TMP_PREFIX) or
+        std.mem.startsWith(u8, name, TRASH_PREFIX) or
+        std.mem.eql(u8, name, RESTORE_FILE) or fsopen.isStaleTempOf(name, RESTORE_FILE);
 }
 
 fn move(from: [:0]const u8, to: [:0]const u8) !void {
@@ -314,11 +352,6 @@ fn deleteInPlace(a: Allocator, parent_fd: fsopen.Fd, name: []const u8, what: Tra
     _ = try fsopen.removeTreeAt(a, parent_fd, name);
 }
 
-/// Entries of the history folder with this name are deleted by the next `sweepTrash`.
-const TRASH_PREFIX = ".trash-";
-/// Nothing deletes an entry with this name. A store has it until qpk has looked at it a second time.
-const KEPT_PREFIX = "kept-";
-
 fn moveIntoHistory(a: Allocator, src_dir_fd: fsopen.Fd, name: [:0]const u8, history_fd: fsopen.Fd, prefix: []const u8) ![:0]u8 {
     checkpoint("enospc:trash-move") catch return fsopen.Error.NoSpace;
     return fsopen.moveAsideAt(a, src_dir_fd, name, history_fd, prefix);
@@ -465,8 +498,9 @@ fn removeEntryRecursiveNoFollow(allocator: Allocator, parent_fd: fsopen.Fd, name
     _ = try fsopen.unlinkOptionalAtZ(parent_fd, name_z, true);
 }
 
-/// Deletes ONLY `.trash-*` entries relative to `history_fd` (opened without following
-/// symlinks by the caller). Before deleting a trashed directory, runs recursive no-follow
+/// Deletes ONLY the entries of `history_fd` that `isLeftover` names (opened without following
+/// symlinks by the caller, who holds the exclusive project lock: another command may be using a
+/// `.tmp-*` folder otherwise). Before deleting a directory, runs recursive no-follow
 /// `chmod u+rwx` on directories inside it so mode-0500/000 subtrees are cleanly removed
 /// without ever following or modifying symlink targets.
 pub fn sweepTrash(allocator: Allocator, history_fd: fsopen.Fd) !usize {
@@ -479,7 +513,7 @@ pub fn sweepTrash(allocator: Allocator, history_fd: fsopen.Fd) !usize {
         var it = try fsopen.iterate(allocator, history_fd);
         defer it.deinit();
         while (try it.next()) |ent| {
-            if (std.mem.startsWith(u8, ent.name, TRASH_PREFIX)) {
+            if (isLeftover(ent.name)) {
                 try trash_names.ensureUnusedCapacity(allocator, 1);
                 trash_names.appendAssumeCapacity(try allocator.dupe(u8, ent.name));
             }
@@ -814,8 +848,7 @@ fn commitExternal(a: Allocator, io: std.Io, pending_z: [:0]const u8, external_ta
     }
 }
 
-/// Safely discards pending crash-recovery journal files (`pending`, `journal`, `draft`, `journal.tmp`)
-/// below `cfg.history_rel` without following symlinks and without restoring any prior snapshot.
+/// Safely discards pending crash-recovery journal files (`JOURNAL_FILES`) below `cfg.history_rel` without following symlinks and without restoring any prior snapshot.
 /// Validates both `cfg.history_rel` and `cfg.live_rel` safety (matching `openCommon`) BEFORE
 /// deleting any journal files so a refused/symlinked live store fails closed without touching the journal.
 /// Used by `qpk clean` as an escape hatch when an interrupted publish cannot recover.
@@ -867,7 +900,7 @@ fn discardPendingJournal(allocator: Allocator, io: std.Io, cfg: JournalConfig) !
     });
     defer hdir.close();
 
-    for ([_][]const u8{ "pending", "journal", "draft", "journal.tmp" }) |name| {
+    for (JOURNAL_FILES) |name| {
         const st_opt = try fsopen.statOptional(a, hdir.fd, name, .{
             .source = .walk,
             .max_bytes = 0,
@@ -1034,8 +1067,17 @@ fn recoverTransaction(
         };
         const commit_target: ?[]const u8 = if (meta.keep_external) null else if (external_path) |ep| ep else null;
 
-        // Exchange did not occur (crash:pending): stage still owns the staged inode.
+        // Exchange did not occur (crash:pending): stage still owns the staged inode. The same is
+        // true if an earlier recovery swapped the stores back and was stopped before it put the
+        // earlier lock back; then that lock still waits in `restore.tmp`.
         if (stage_ino != null and stage_ino.? == meta.stage_inode and (live_ino == null or live_ino.? != meta.stage_inode)) {
+            if (commit_target) |ext_path| if (nm.prior_rel) |prior_rel| {
+                const waiting = try fsopen.readOptional(a, hdir.fd, RESTORE_FILE, .{ .source = .walk, .max_bytes = 4 * 1024 * 1024 });
+                const prior = if (waiting != null) try fsopen.readOptional(a, hdir.fd, prior_rel, .{ .source = .field, .max_bytes = 4 * 1024 * 1024 }) else null;
+                if (prior) |p| if (std.mem.eql(u8, waiting.?, p)) {
+                    try moveDurable(a, try joinPathZ(a, history_path, RESTORE_FILE), try a.dupeSentinel(u8, ext_path, 0));
+                };
+            };
             try deleteFileDurable(a, io, pending);
             deleteFileDurable(a, io, journal) catch {};
             deleteFileDurable(a, io, draft) catch {};
@@ -1088,8 +1130,10 @@ fn recoverTransaction(
             } else null;
 
             try refuseHomeFolder(a, cfg, live_path);
-            try exchangeDurable(a, stage_z, live_path);
-            try swapBackIfHome(a, hdir.fd, nm.stage_rel, stage_z, live_path);
+            // The earlier lock is on disk before the stores are swapped back: if there is no space
+            // for it, nothing has changed yet, and after a kill the next recovery finds it.
+            var restore_to: ?[:0]u8 = null;
+            const restore_tmp = try joinPathZ(a, history_path, RESTORE_FILE);
             if (commit_target) |ext_path| {
                 if (prior_bytes) |pb| {
                     const ext_rel = cfg.external_target.?;
@@ -1098,13 +1142,17 @@ fn recoverTransaction(
                         .max_bytes = 4 * 1024 * 1024,
                     }) catch null;
                     if (cur_ext == null or !std.mem.eql(u8, cur_ext.?, pb)) {
-                        const restore_tmp = try joinPathZ(a, history_path, "restore.tmp");
-                        const ext_z = try a.dupeSentinel(u8, ext_path, 0);
                         try writeFileDurable(a, io, restore_tmp, pb);
-                        try moveDurable(a, restore_tmp, ext_z);
+                        restore_to = try a.dupeSentinel(u8, ext_path, 0);
                     }
                 }
             }
+            try checkpoint("crash:restore-written");
+            try exchangeDurable(a, stage_z, live_path);
+            // If this refuses, the stores are as before the recovery, and so is the lock.
+            try swapBackIfHome(a, hdir.fd, nm.stage_rel, stage_z, live_path);
+            try checkpoint("crash:restore-exchanged");
+            if (restore_to) |ext_z| try moveDurable(a, restore_tmp, ext_z);
             try deleteFileDurable(a, io, pending);
             deleteFileDurable(a, io, journal) catch {};
             deleteFileDurable(a, io, draft) catch {};
@@ -1139,6 +1187,7 @@ const OpenedState = struct {
     lock_read: FileRead = .absent,
     project_lock: ?fsopen.FileLock = null,
     recovered: bool = false,
+    swept: usize = 0,
 
     fn deinit(self: *OpenedState, allocator: Allocator) void {
         self.manifest_read.deinit(allocator);
@@ -1270,6 +1319,13 @@ fn openCommon(
         try recoverTransaction(allocator, io, cfg);
         did_recover = true;
     }
+    // What a killed command left. An entry that cannot be removed, for example because a child of
+    // that command still writes there, stays for the next command and does not stop this one.
+    const swept = blk: {
+        var hdir = try fsopen.openDirOptional(allocator, cfg.anchor_fd, cfg.history_rel, .{ .source = .project, .max_bytes = 0 }) orelse break :blk 0;
+        defer hdir.close();
+        break :blk sweepTrashBestEffort(allocator, hdir.fd);
+    };
 
     if (cfg.open_checkpoint) |cp| {
         try checkpoint(cp);
@@ -1278,6 +1334,7 @@ fn openCommon(
     var state = try Body.readManifestAndLock(allocator, cfg, live_path, allow_refused_live);
     state.project_lock = lock_h;
     state.recovered = did_recover;
+    state.swept = swept;
     return state;
 }
 
@@ -1341,6 +1398,8 @@ pub const Generation = struct {
     project_lock: ?fsopen.FileLock = null,
     lock_mode: LockMode = .read,
     recovered: bool = false,
+    /// How many leftovers of killed commands `openWrite` removed.
+    swept: usize = 0,
     publish_state: enum { idle, committed, failed } = .idle,
 
     /// Acquires exclusive `LOCK_EX` on `<history_rel>/.lock`, runs crash recovery if a
@@ -1356,6 +1415,7 @@ pub const Generation = struct {
             .project_lock = opened.project_lock,
             .lock_mode = .write,
             .recovered = opened.recovered,
+            .swept = opened.swept,
         };
     }
 
@@ -1420,6 +1480,43 @@ pub const Generation = struct {
 
     pub fn holdsWriteLock(self: *const Generation) bool {
         return self.lock_mode == .write and self.project_lock != null;
+    }
+
+    /// Creates `<history_rel>/.tmp-XXXXXX` for work that is not finished yet. It is in use only as
+    /// long as this generation holds the exclusive lock; without it another command may sweep it.
+    pub fn makeTemp(self: *const Generation, a: Allocator) ![:0]u8 {
+        if (!self.holdsWriteLock()) return error.LockRequired;
+        const hist = try self.cfg.historyPathAlloc(a);
+        defer a.free(hist);
+        return makeTempDir(a, hist, TMP_PREFIX);
+    }
+
+    /// Renames the folder `tmp` of `makeTemp` to its slot name `qpk-XXXXXX` and returns the new
+    /// path. Call it when `store/`, `lock` and `digest` are written, just before the publish.
+    pub fn finishTemp(self: *const Generation, a: Allocator, tmp: [:0]const u8) ![:0]u8 {
+        if (!self.holdsWriteLock()) return error.LockRequired;
+        const name = try finishedName(a, tmp);
+        defer a.free(name);
+        const slot = try joinPathZ(a, parentDir(tmp), name);
+        errdefer a.free(slot);
+        // A rename would replace an empty folder. The lock is held, so nobody makes one after this look.
+        if (try fsopen.existsNoFollowAt(a, fsopen.CWD, slot)) return error.StagingFailed;
+        try fsopen.renameAtZ(fsopen.CWD, tmp, fsopen.CWD, slot);
+        // The caller knows only the old name if this fails.
+        errdefer self.discardTemp(a, slot);
+        try syncParent(a, slot);
+        return slot;
+    }
+
+    /// Removes a folder of `makeTemp` or `finishTemp` that nothing uses. A kill on the way leaves
+    /// a `.tmp-` or `.trash-` folder, never half a slot. What cannot be removed stays for the next
+    /// command.
+    pub fn discardTemp(self: *const Generation, allocator: Allocator, path: []const u8) void {
+        const cfg = self.cfg;
+        var hdir = fsopen.openDir(allocator, cfg.anchor_fd, cfg.history_rel, .{ .source = .project, .max_bytes = 0 }) catch return;
+        defer hdir.close();
+        trashSlot(allocator, hdir.fd, std.fs.path.basename(path), hdir.fd, .slot) catch {};
+        _ = sweepTrashBestEffort(allocator, hdir.fd);
     }
 
     pub fn lockFd(self: *const Generation) ?fsopen.Fd {
@@ -1772,13 +1869,13 @@ pub const Generation = struct {
         }) catch |err| return .{ .outcome = .not_started, .err = mapDirOpenErr(err) };
         defer hdir.close();
 
-        sweepTrashBestEffort(a, hdir.fd);
+        _ = sweepTrashBestEffort(a, hdir.fd);
 
         return replaceSymlinkDurable(
             a,
             hdir.fd,
             history_path,
-            ".trash-",
+            TRASH_PREFIX,
             live_dir.fd,
             live_path,
             store.RUNTIME_LINK,
@@ -1822,18 +1919,19 @@ pub const Generation = struct {
         defer hdir.close();
 
         if (live_st == null) {
-            sweepTrashBestEffort(a, hdir.fd);
+            _ = sweepTrashBestEffort(a, hdir.fd);
             return;
         }
 
         try refuseHomeFolder(a, cfg, live_path);
         try trashSlot(a, cfg.anchor_fd, cfg.live_rel, hdir.fd, .store);
-        sweepTrashBestEffort(a, hdir.fd);
+        _ = sweepTrashBestEffort(a, hdir.fd);
     }
 };
 
-fn sweepTrashBestEffort(allocator: Allocator, history_fd: fsopen.Fd) void {
-    _ = sweepTrash(allocator, history_fd) catch {};
+/// Returns how many entries it removed, or 0 if one of them could not be removed.
+fn sweepTrashBestEffort(allocator: Allocator, history_fd: fsopen.Fd) usize {
+    return sweepTrash(allocator, history_fd) catch 0;
 }
 
 test "activation: durability barrier ordering for private moveDurable and exchangeDurable" {
@@ -1941,6 +2039,98 @@ test "error-path: moveIntoHistory, emptyStore, deleteInPlace" {
             try std.testing.expectEqual(@as(usize, 1), try sweepTrash(a, hist_fd));
         }
     }.runAll, .{ io, tmp.dir, root_dir.fd, hist_dir.fd });
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: temporary, makeTempDir, finishedName, Generation.makeTemp, Generation.finishTemp" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(root);
+    var root_dir = try fsopen.openDir(gpa, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+    const Dummy = struct {
+        fn verify(_: Allocator, _: std.Io, _: []const u8, _: []const u8) !void {}
+    };
+    const cfg: JournalConfig = .{
+        .anchor_fd = root_dir.fd,
+        .anchor_path = root,
+        .history_rel = "hist",
+        .live_rel = "live",
+        .marker_name = ".qpk-lock",
+        .verify_fn = Dummy.verify,
+    };
+
+    // A kill leaves all of this. The next command removes it, and nothing else.
+    try tmp.dir.createDirPath(io, "hist/.tmp-aaaaaa/store/libs");
+    try tmp.dir.createDirPath(io, "hist/.trash-bbbbbb");
+    try tmp.dir.createDirPath(io, "hist/qpk-cccccc");
+    try tmp.dir.createDirPath(io, "hist/mine");
+    try tmp.dir.writeFile(io, .{ .sub_path = "hist/restore.tmp", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hist/.restore.tmp.fsopen-00000a", .data = "x" });
+    {
+        var gen = try Generation.openWrite(gpa, io, cfg);
+        defer gen.deinit();
+        try std.testing.expectEqual(@as(usize, 4), gen.swept);
+        var left: usize = 0;
+        var hist = try fsopen.openDir(gpa, root_dir.fd, "hist", .{ .source = .project, .max_bytes = 0 });
+        defer hist.close();
+        var it = try fsopen.iterate(gpa, hist.fd);
+        defer it.deinit();
+        while (try it.next()) |_| left += 1;
+        try std.testing.expectEqual(@as(usize, 3), left); // .lock, qpk-cccccc, mine
+        try std.testing.expectError(error.InvalidSlot, finishedName(gpa, "hist/qpk-cccccc"));
+
+        // The slot has its name already, also if it is empty: nothing is replaced.
+        const again = try gen.makeTemp(gpa);
+        defer gpa.free(again);
+        defer gen.discardTemp(gpa, again);
+        const taken = try std.fmt.allocPrint(gpa, "hist/qpk-{s}", .{std.fs.path.basename(again)[".tmp-".len..]});
+        defer gpa.free(taken);
+        try tmp.dir.createDirPath(io, taken);
+        try std.testing.expectError(error.StagingFailed, gen.finishTemp(gpa, again));
+        try tmp.dir.deleteDir(io, taken);
+    }
+
+    // Without the exclusive lock another command may sweep the folder.
+    {
+        var gen = try Generation.openRead(gpa, io, cfg);
+        defer gen.deinit();
+        try std.testing.expectError(error.LockRequired, gen.makeTemp(gpa));
+        try std.testing.expectError(error.LockRequired, gen.finishTemp(gpa, "hist/.tmp-aaaaaa"));
+    }
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, io_h: std.Io, jcfg: JournalConfig, outside: []const u8, dir: std.Io.Dir) !void {
+            const plain = try temporary(a, outside);
+            defer a.free(plain);
+            defer fsopen.deleteRelTreeBestEffort(std.testing.allocator, plain);
+
+            var gen = try Generation.openWrite(a, io_h, jcfg);
+            defer gen.deinit();
+            const unfinished = try gen.makeTemp(a);
+            defer a.free(unfinished);
+            const want = try finishedName(a, unfinished);
+            defer a.free(want);
+            const slot = try gen.finishTemp(a, unfinished);
+            defer a.free(slot);
+            defer gen.discardTemp(std.testing.allocator, slot);
+            const name = std.fs.path.basename(slot);
+            try std.testing.expectEqualStrings(want, name);
+            try std.testing.expectEqualStrings(std.fs.path.basename(unfinished)[".tmp-".len..], name["qpk-".len..]);
+
+            const lookup = try makeTempDir(a, outside, "lookup-");
+            defer a.free(lookup);
+            defer fsopen.deleteRelTreeBestEffort(std.testing.allocator, lookup);
+            const rel = try std.fmt.allocPrint(a, "hist/{s}", .{name});
+            defer a.free(rel);
+            _ = try dir.statFile(io_h, rel, .{});
+        }
+    }.body, .{ io, cfg, root, tmp.dir });
     try std.testing.expect(runs >= 2);
 }
 

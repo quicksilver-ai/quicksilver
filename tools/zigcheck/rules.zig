@@ -99,6 +99,19 @@ fn ruleTargetDecls(rule: root.Rule) []const []const u8 {
     };
 }
 
+/// The row's path prefixes: its scope entries, then the `exempt_prefixes` of an extern gate. Each must match a file.
+fn rowPathEntryCount(row: root.Row) usize {
+    return row.scope.len + switch (row.rule) {
+        .extern_gate => |spec| spec.exempt_prefixes.len,
+        else => 0,
+    };
+}
+
+fn rowPathEntryAt(row: root.Row, idx: usize) []const u8 {
+    if (idx < row.scope.len) return row.scope[idx];
+    return row.rule.extern_gate.exempt_prefixes[idx - row.scope.len];
+}
+
 fn rowExtraOwnerCount(row: root.Row) usize {
     return switch (row.rule) {
         .untrusted_git_subcommands => |spec| spec.verify_owners.len + spec.listing_owners.len + spec.clone_owners.len + spec.excluded_sites.len,
@@ -127,7 +140,11 @@ fn rowExtraOwnerAt(row: root.Row, idx: usize) root.Site {
 /// Mutable cross-file state tracking matched scopes, seen owners, seen rule target decls,
 /// and allowlist hit counts.
 pub const RunState = struct {
-    row_file_hits: []usize,
+    /// Per row: one flag per path entry (`rowPathEntryAt`).
+    path_entry_seen: [][]bool,
+    /// Each path entry must match a file, not only one entry of the row. Tree runs set it; a check of a few
+    /// in-memory sources cannot match every entry.
+    each_path_entry: bool = false,
     owner_seen: [][]bool,
     rule_decl_seen: [][]bool,
     extra_owner_seen: [][]bool,
@@ -143,9 +160,15 @@ pub const RunState = struct {
         rows: []const root.Row,
         computed_allow: []const root.Allow,
     ) !RunState {
-        const row_file_hits = try allocator.alloc(usize, rows.len);
-        errdefer allocator.free(row_file_hits);
-        @memset(row_file_hits, 0);
+        const path_entry_seen = try allocator.alloc([]bool, rows.len);
+        errdefer allocator.free(path_entry_seen);
+        var init_path_entries: usize = 0;
+        errdefer for (path_entry_seen[0..init_path_entries]) |s| allocator.free(s);
+        for (rows, 0..) |row, i| {
+            path_entry_seen[i] = try allocator.alloc(bool, rowPathEntryCount(row));
+            @memset(path_entry_seen[i], false);
+            init_path_entries += 1;
+        }
 
         const owner_seen = try allocator.alloc([]bool, rows.len);
         errdefer allocator.free(owner_seen);
@@ -222,7 +245,7 @@ pub const RunState = struct {
         errdefer ep1_state.deinit(allocator);
 
         return .{
-            .row_file_hits = row_file_hits,
+            .path_entry_seen = path_entry_seen,
             .owner_seen = owner_seen,
             .rule_decl_seen = rule_decl_seen,
             .extra_owner_seen = extra_owner_seen,
@@ -235,7 +258,8 @@ pub const RunState = struct {
     }
 
     pub fn deinit(self: *RunState, allocator: std.mem.Allocator) void {
-        allocator.free(self.row_file_hits);
+        for (self.path_entry_seen) |s| allocator.free(s);
+        allocator.free(self.path_entry_seen);
         for (self.owner_seen) |s| allocator.free(s);
         allocator.free(self.owner_seen);
         for (self.rule_decl_seen) |s| allocator.free(s);
@@ -252,8 +276,8 @@ pub const RunState = struct {
         self.ep1_state.deinit(allocator);
     }
 
-    /// Emits `ZC-SCOPE` for empty scopes, unseen owners, or unseen rule target decls
-    /// (preventing `forbid_names_in_decls` and `no_self_after_rmw` from failing open on
+    /// Emits `ZC-SCOPE` for an empty scope, a path entry that matched no file, unseen owners, or unseen rule
+    /// target decls (preventing `forbid_names_in_decls` and `no_self_after_rmw` from failing open on
     /// renames), and `ZC-STALE` for allowlist entries whose hit count fell below `count`.
     pub fn finalize(
         self: *RunState,
@@ -264,10 +288,24 @@ pub const RunState = struct {
     ) !void {
         for (rows, 0..) |row, ri| {
             const scope_path = if (row.scope.len > 0 and row.scope[0].len > 0) row.scope[0] else ".";
-            if (self.row_file_hits[ri] == 0) {
-                const msg = try std.fmt.allocPrint(allocator, "row '{s}' scope matched zero files", .{row.id});
+            if (row.scope.len == 0) {
+                const msg = try std.fmt.allocPrint(allocator, "row '{s}' has no scope entry", .{row.id});
                 defer allocator.free(msg);
                 try report.addFinding(allocator, scope_path, 1, 1, "ZC-SCOPE", msg, "");
+            }
+            if (!self.each_path_entry) {
+                if (row.scope.len > 0 and std.mem.indexOfScalar(bool, self.path_entry_seen[ri][0..row.scope.len], true) == null) {
+                    const msg = try std.fmt.allocPrint(allocator, "row '{s}' scope matched zero files", .{row.id});
+                    defer allocator.free(msg);
+                    try report.addFinding(allocator, scope_path, 1, 1, "ZC-SCOPE", msg, "");
+                }
+            } else for (self.path_entry_seen[ri], 0..) |seen, ei| {
+                if (seen) continue;
+                const entry = rowPathEntryAt(row, ei);
+                const field = if (ei < row.scope.len) "scope" else "exempt_prefixes";
+                const msg = try std.fmt.allocPrint(allocator, "row '{s}' {s} entry '{s}' matched zero files", .{ row.id, field, entry });
+                defer allocator.free(msg);
+                try report.addFinding(allocator, if (entry.len > 0) entry else ".", 1, 1, "ZC-SCOPE", msg, "");
             }
             for (row.owners, 0..) |owner, oi| {
                 if (!self.owner_seen[ri][oi]) {
@@ -393,18 +431,7 @@ pub const RunState = struct {
     }
 };
 
-fn pathInScope(rel_path: []const u8, scope: []const []const u8) bool {
-    for (scope) |prefix| {
-        if (prefix.len == 0) return true;
-        if (std.mem.eql(u8, rel_path, prefix)) return true;
-        if (std.mem.endsWith(u8, prefix, "/")) {
-            if (std.mem.startsWith(u8, rel_path, prefix)) return true;
-        } else if (std.mem.startsWith(u8, rel_path, prefix) and rel_path.len > prefix.len and rel_path[prefix.len] == '/') {
-            return true;
-        }
-    }
-    return false;
-}
+const pathInScope = root.pathInScope;
 
 /// Exact single-file match (F7): a `Site.path` always names one file, never a folder prefix.
 fn sitePathMatches(rel_path: []const u8, site_path: []const u8) bool {
@@ -5409,8 +5436,8 @@ pub fn checkBytes(
 
     // Record scope hits and file-level owners for this path before parsing.
     for (rows, 0..) |row, ri| {
-        if (pathInScope(rel_path, row.scope)) {
-            state.row_file_hits[ri] += 1;
+        for (state.path_entry_seen[ri], 0..) |*seen, ei| {
+            if (pathInScope(rel_path, &.{rowPathEntryAt(row, ei)})) seen.* = true;
         }
         for (row.owners, 0..) |owner, oi| {
             if (owner.decl == null and sitePathMatches(rel_path, owner.path)) {

@@ -262,6 +262,14 @@ EOF
     exit 1
   fi
 
+  # The model directory of this test has no chat template, and qsrv says so at the start (#2079).
+  if ! grep -Fq "qsrv: the model has no chat template" "$sig_err" || ! grep -Fq -- "--chat-template <file>" "$sig_err"; then
+    kill -KILL "$qsrv_pid" 2>/dev/null || true
+    echo "FAIL test 4: the start does not name the missing chat template and the option for one:" >&2
+    cat "$sig_err" >&2
+    exit 1
+  fi
+
   python3 - "$sig_port" <<'PY' &
 import socket, sys, time
 port = int(sys.argv[1])
