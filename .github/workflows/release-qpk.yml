@@ -55,6 +55,7 @@ jobs:
     with:
       lanes: |
         darwin-arm64 macos_arm64 xcode-27
+        quickstart macos_arm64 xcode-27
 
   stage:
     needs: [route, route-mac]
@@ -168,9 +169,52 @@ jobs:
       - name: Verify gate-runner receipts
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:release-qpk.yml:stage --event "${{ github.event_name }}"
 
+  # A Mac job of its own: it runs beside `stage`, which needs more than an hour there.
+  quickstart:
+    needs: [route-mac]
+    if: ${{ !cancelled() && needs.route-mac.result == 'success' && (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag') }}
+    timeout-minutes: 60
+    runs-on: ${{ fromJSON(needs.route-mac.outputs.routes || '{}')['quickstart'] || 'xcode-27' }}
+    env:
+      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-quickstart.tsv
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Resolve pinned Zig cache key (darwin-arm64)
+        id: zig-pin
+        run: |
+          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
+          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
+          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
+          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
+      - name: Cache pinned Zig download (darwin-arm64)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
+          key: qs-darwin-arm64-zig-${{ steps.zig-pin.outputs.zig_sha }}
+      - name: Install pinned Zig 0.17.1
+        timeout-minutes: 10
+        env:
+          CONFIGURED_PIN: ${{ vars.QPK_ZIG_MAC_ARM64_SHA256 }}
+        run: |
+          SHA256=$(bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" --sha256 zig)
+          if [[ -n "$CONFIGURED_PIN" && "$CONFIGURED_PIN" != "$SHA256" ]]; then
+            echo "::error::Repository Zig pin disagrees with reviewed distribution checksum"
+            exit 1
+          fi
+          cd "$(mktemp -d "$RUNNER_TEMP/qpk-zig.XXXXXX")"
+          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" zig zig.tar.xz
+          tar -xf zig.tar.xz
+          echo "$PWD/zig-aarch64-macos-0.17.1" >> "$GITHUB_PATH"
+      - name: Follow the quickstart of README.md as a new user
+        run: scripts/ci/run-test scripts/test-readme-quickstart.sh "$GITHUB_SHA"
+      - name: Verify gate-runner receipts
+        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:release-qpk.yml:quickstart --event "${{ github.event_name }}"
+
   qualify:
-    needs: [stage]
-    if: ${{ !cancelled() && needs.stage.result == 'success' && (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag') }}
+    needs: [stage, quickstart]
+    if: ${{ !cancelled() && needs.stage.result == 'success' && needs.quickstart.result == 'success' && (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
