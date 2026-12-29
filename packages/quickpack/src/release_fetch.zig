@@ -1574,7 +1574,7 @@ pub fn collectReleaseTagPrefixesForPackageAlloc(
                 matches_pkg = false;
                 break;
             }
-            const expected_src = try std.fmt.allocPrint(a, "{s}-{s}-source.tar.gz", .{ scope, ver_str });
+            const expected_src = try manifest.sourceArchiveNameAlloc(a, scope, ver_str);
             defer a.free(expected_src);
             if (rel.findAsset(expected_src) != null) {
                 matches_pkg = true;
@@ -3096,6 +3096,57 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
     try std.testing.expectEqual(@as(usize, 1), extra_prefixes.len);
     try std.testing.expectEqualStrings("qpk", extra_prefixes[0]);
 
+    // #2023: the published qpk-v0.6.0 names its source archive after the tag prefix and has no release.json,
+    // so nothing in it says that it is a release of quickpack.
+    {
+        const published =
+            \\[{"tag_name": "qpk-v0.6.0", "draft": false, "prerelease": false, "assets": [
+            \\  {"name": "install-qpk.sh", "browser_download_url": "http://127.0.0.1:1/a"},
+            \\  {"name": "provenance.json", "browser_download_url": "http://127.0.0.1:1/b"},
+            \\  {"name": "qpk-0.6.0-darwin-arm64.tar.gz", "browser_download_url": "http://127.0.0.1:1/c"},
+            \\  {"name": "qpk-0.6.0-linux-arm64.tar.gz", "browser_download_url": "http://127.0.0.1:1/d"},
+            \\  {"name": "qpk-0.6.0-linux-x86_64.tar.gz", "browser_download_url": "http://127.0.0.1:1/e"},
+            \\  {"name": "qpk-0.6.0-source.tar.gz", "browser_download_url": "http://127.0.0.1:1/f"},
+            \\  {"name": "release.pem", "browser_download_url": "http://127.0.0.1:1/g"},
+            \\  {"name": "SHA256SUMS", "browser_download_url": "http://127.0.0.1:1/h"},
+            \\  {"name": "SHA256SUMS.sig", "browser_download_url": "http://127.0.0.1:1/i"}
+            \\]}]
+        ;
+        const old = try parsePublicReleasesJsonAlloc(a, published);
+        defer freePublicReleases(a, old);
+        const none = try collectReleaseTagPrefixesForPackageAlloc(a, old, &.{"quickpack"});
+        defer a.free(none);
+        try std.testing.expectEqual(@as(usize, 0), none.len);
+    }
+    // The files of a 0.7.0 release, as scripts/rehearse-qpk-release.py checks them. "quickserve" is another package.
+    {
+        const published =
+            \\[{"tag_name": "qpk-v0.7.0", "draft": false, "prerelease": false, "assets": [
+            \\  {"name": "install-qpk.sh", "browser_download_url": "http://127.0.0.1:1/a"},
+            \\  {"name": "provenance.json", "browser_download_url": "http://127.0.0.1:1/b"},
+            \\  {"name": "qpk-0.7.0-darwin-arm64.tar.gz", "browser_download_url": "http://127.0.0.1:1/c"},
+            \\  {"name": "qpk-0.7.0-linux-arm64.tar.gz", "browser_download_url": "http://127.0.0.1:1/d"},
+            \\  {"name": "qpk-0.7.0-linux-x86_64.tar.gz", "browser_download_url": "http://127.0.0.1:1/e"},
+            \\  {"name": "quickpack-0.7.0-source.tar.gz", "browser_download_url": "http://127.0.0.1:1/f"},
+            \\  {"name": "release.json", "browser_download_url": "http://127.0.0.1:1/g"},
+            \\  {"name": "release.pem", "browser_download_url": "http://127.0.0.1:1/h"},
+            \\  {"name": "SHA256SUMS", "browser_download_url": "http://127.0.0.1:1/i"},
+            \\  {"name": "SHA256SUMS.sig", "browser_download_url": "http://127.0.0.1:1/j"}
+            \\]}]
+        ;
+        const new = try parsePublicReleasesJsonAlloc(a, published);
+        defer freePublicReleases(a, new);
+        for ([_]struct { []const u8, usize }{ .{ "quickpack", 1 }, .{ "quickserve", 0 } }) |row| {
+            const found = try collectReleaseTagPrefixesForPackageAlloc(a, new, &.{row[0]});
+            defer {
+                for (found) |p| a.free(p);
+                a.free(found);
+            }
+            try std.testing.expectEqual(row[1], found.len);
+            for (found) |p| try std.testing.expectEqualStrings("qpk", p);
+        }
+    }
+
     const filtered = (try filterListingByPublicReleasesAlloc(a, sample_ls, rels, &.{"demo"}, false)).?;
     defer a.free(filtered);
     try std.testing.expect(std.mem.indexOf(u8, filtered, "demo-v0.2.0") == null);
@@ -3114,7 +3165,7 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
         const multi_rels = try parsePublicReleasesJsonAlloc(a,
             \\[
             \\  {"tag_name":"pkgA-v1.0.0","draft":false,"prerelease":false,"assets":[]},
-            \\  {"tag_name":"qpk-v0.7.0","draft":false,"prerelease":false,"assets":[{"name":"qpk-0.7.0-source.tar.gz","browser_download_url":"https://github.com/o/r/releases/download/qpk-v0.7.0/qpk-0.7.0-source.tar.gz"}]}
+            \\  {"tag_name":"qpk-v0.7.0","draft":false,"prerelease":false,"assets":[{"name":"quickpack-0.7.0-source.tar.gz","browser_download_url":"https://github.com/o/r/releases/download/qpk-v0.7.0/quickpack-0.7.0-source.tar.gz"}]}
             \\]
         );
         defer freePublicReleases(a, multi_rels);

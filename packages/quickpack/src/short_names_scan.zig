@@ -4,11 +4,17 @@
 //!
 //! Single owner: reads the package list directly from `short_names.TABLE` (no second list)
 //! and invokes the same `.package`-mode scan that `qpk add` / `qpk install` enforces.
+//! It also compares each `release_range` of the table with the version of the package, and the licence of
+//! CPython that `license.zig` knows with the file in quickserve. This runs at the root of the repository,
+//! because quickpack on its own has no other package beside it.
 
 const std = @import("std");
 const qsgate = @import("qsgate");
+const dep_manifest = @import("dep_manifest.zig");
+const license = @import("license.zig");
 const short_names = @import("short_names.zig");
 const scanner = @import("scanner.zig");
+const store = @import("store.zig");
 const Allocator = std.mem.Allocator;
 
 pub const ScanSummary = struct {
@@ -99,12 +105,96 @@ pub fn scanEntries(allocator: Allocator, repo_root: []const u8, entries: []const
     return summary;
 }
 
+/// Each `release_range` in `entries` is `^` and the version of that package under `repo_root`.
+fn checkReleaseRanges(a: Allocator, repo_root: []const u8, entries: []const short_names.Entry) !void {
+    for (entries) |entry| {
+        const range = entry.release_range orelse continue;
+        const path = try std.fs.path.join(a, &.{ repo_root, entry.subdir });
+        defer a.free(path);
+        var dir = try store.Dir.openPath(a, path);
+        defer dir.close();
+        var m = (try dep_manifest.loadDepManifestNoIo(a, &dir)) orelse return error.ReleaseRangeMismatch;
+        defer m.deinit();
+        const version = m.version orelse "";
+        if (std.mem.startsWith(u8, range, "^") and std.mem.eql(u8, range[1..], version)) continue;
+        std.debug.print(
+            "qpk-short-names-scan: '{s}' stands for the range '{s}', but {s}/quickpack.yaml has the version '{s}'; change the range in short_names.zig\n",
+            .{ entry.short_name, range, entry.subdir, version },
+        );
+        return error.ReleaseRangeMismatch;
+    }
+}
+
+fn readRepoText(a: Allocator, repo_root: []const u8, folder: []const u8, name: []const u8) ![]u8 {
+    const path = try std.fs.path.join(a, &.{ repo_root, folder });
+    defer a.free(path);
+    var dir = try store.Dir.openPath(a, path);
+    defer dir.close();
+    return dir.readRegular(name, 64 * 1024);
+}
+
 pub fn main(init: std.process.Init) !void {
+    const python = try readRepoText(init.gpa, ".", "packages/quickserve/src/bench_prompts", "LICENSE-PSF.txt");
+    defer init.gpa.free(python);
+    // The second test goes the way of `qpk licenses`.
+    if (!license.isCpythonLicense(python) or !std.mem.eql(u8, license.fingerprintLicenseText(python) orelse "", "PSF-2.0")) {
+        std.debug.print("qpk-short-names-scan: packages/quickserve/src/bench_prompts/LICENSE-PSF.txt is not the text of CPYTHON_LICENSE in license.zig\n", .{});
+        return error.PythonLicenseMismatch;
+    }
+    try checkReleaseRanges(init.gpa, ".", &short_names.TABLE);
     const summary = try scanEntries(init.gpa, ".", &short_names.TABLE);
     std.debug.print(
         "qpk-short-names-scan: PASS ({d} packages from {d} short names, {d} files scanned, 0 HIGH findings)\n",
         .{ summary.unique_packages_scanned, summary.short_names_checked, summary.files_scanned },
     );
+}
+
+test "error-path: readRepoText" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer std.testing.allocator.free(root);
+    try tmp.dir.createDirPath(std.testing.io, "docs");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "docs/a.txt", .data = "one\n" });
+    try std.testing.expectError(error.NotInstalled, readRepoText(std.testing.allocator, root, "docs", "b.txt"));
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, repo_root: []const u8) !void {
+            const text = try readRepoText(a, repo_root, "docs", "a.txt");
+            defer a.free(text);
+            try std.testing.expectEqualStrings("one\n", text);
+        }
+    }.body, .{root});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: checkReleaseRanges" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(root);
+    try tmp.dir.createDirPath(std.testing.io, "packages/tool");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "packages/tool/quickpack.yaml", .data = "package:\n  name: tool\n  version: 1.2.0\n" });
+    var entry: short_names.Entry = .{
+        .short_name = "t",
+        .package_name = "tool",
+        .subdir = "packages/tool",
+        .kind = .lib,
+        .requires_zig = false,
+        .description = "t",
+    };
+    try checkReleaseRanges(a, root, &.{entry});
+    for ([_][]const u8{ "^1.1.0", "1.2.0", "" }) |range| {
+        entry.release_range = range;
+        try std.testing.expectError(error.ReleaseRangeMismatch, checkReleaseRanges(a, root, &.{entry}));
+    }
+    entry.release_range = "^1.2.0";
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, repo_root: []const u8, one: short_names.Entry) !void {
+            try checkReleaseRanges(alloc, repo_root, &.{one});
+        }
+    }.body, .{ root, entry });
+    try std.testing.expect(runs >= 2);
 }
 
 test "error-path: scanEntries" {

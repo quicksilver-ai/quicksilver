@@ -81,6 +81,8 @@ In user scope (detected from `-g`, `$QUICKPACK_HOME/global`, or `.qpk-bin-links.
 
 A build runs in an isolated disposable scratch directory as the calling user, in its own process group, without an operating-system sandbox. qpk kills the group before post-build scanning. It then copies the admitted files into a fresh directory that the build process and any detached child never saw. It scans, hashes and publishes from there. The post-build scan catches leftovers and mistakes; it is not a sandbox, because the user approved the command and it runs with the user's permissions. Its environment holds `PATH`, a few allowlisted variables, the declared adapter variables, and a disposable `HOME` and `TMPDIR` ([tools.zig](../packages/quickpack/src/tools.zig)). [QUICKPACK-SUPPORT.md](QUICKPACK-SUPPORT.md#upgrade-and-recover) gives the approval procedure.
 
+A build starts at the root of the package. A shell command in exactly the form `cd '<folder>' && <command>` starts in that folder instead, and qpk runs only `<command>`. qpk writes this form for a package in a subfolder of its repository, and treats it the same when an author writes it. The folder must be a relative path inside the package without `..`, and no part of it can be a link; if not, the build stops with an error. A leading `./` and a trailing `/` make no difference. The approval and the lock keep the whole text.
+
 **Proposed.**
 
 - Mark a required build that was skipped as incomplete, so that `qpk run` cannot load it. Today `qpk run` checks only the section fingerprint and that each locked package is present ([runner.zig](../packages/quickpack/src/runner.zig)).
@@ -92,11 +94,12 @@ A build runs in an isolated disposable scratch directory as the calling user, in
 - `--local` opts out of the shared store for an install. On `add` and `install` it also turns off the user install described in [User installs and commands](#user-installs-and-commands).
 - `--rebuild` forces a fresh build and updates the project receipt. When the store is in use and no other install holds its lock, it also refreshes the shared store entry.
 - `-g`/`--global` operates on the user-global project under `$QUICKPACK_HOME/global/`.
-- `qpk store gc [--dry-run] [--all]` removes unused store entries, and `qpk store path` prints the store path.
+- `qpk store gc [--dry-run] [--all]` keeps only the store entries that the project in the current folder and the user packages use. It removes all other entries, also those that only other projects use. `--all` removes every entry. `qpk store path` prints the store path.
 
 An install builds the new [generation](#terms) in a new [stage](#terms) and writes `.quickpack/.qpk-receipt` when at least one package was built. It then swaps the stage with the [live store](#terms) and leaves the earlier store in a [slot](#terms). The install writes no `THIRD_PARTY_NOTICES.md`, and it removes an old copy from the stage (`installTransactional` in [fetcher.zig](../packages/quickpack/src/fetcher.zig)). Earlier generations stay in slots under `.qpk-history/` for rollback until `qpk gc` removes them. An interrupted Hugging Face download stays in `.qpk-history/.partial/`, outside the slots. Downloads follow these rules ([fetcher.zig](../packages/quickpack/src/fetcher.zig)):
 
 - qpk tries each download up to 3 times in one run. It retries only network errors, cut transfers, HTTP 429 and HTTP 5xx.
+- A `git` transfer over HTTP that stays below 16 KB per second for 60 seconds starts again once, on a new connection. The second try goes on down to 1 KB per second. When `git` gets no data at all for 120 seconds, qpk ends it and tries once more. If the second try fails for one of these reasons too, the command fails and names the repository.
 - qpk accepts only HTTP 200, or 206 on a resume, even when curl exits 0.
 - A new download keeps its partial file only when the server answered 200 or 206 before the transfer failed. The error then says `partial kept; rerun to resume`.
 - The next install skips the files it already verified and resumes kept partial files (`curl -C -`). A file without a SHA-256 pin is never resumed.
@@ -134,7 +137,12 @@ qpk creates the user-global manifest for `add`, and for `install` when an argume
 
 ### Short names
 
-**Ships.** A short name replaces the full spec of a first-party package ([short_names.zig](../packages/quickpack/src/short_names.zig)). `qsrv`, `qslv` and `quickserve` stand for `packages/quickserve`, and `quickdevice` stands for `packages/quickdevice`. qpk expands a short name to `github:quicksilver-ai/quicksilver//<subdir>@<commit>`. The commit is the one that the running `qpk` was built from, or `main` when qpk was built outside a Git checkout. `qpk --version` prints this commit.
+**Ships.** A short name replaces the full spec of a first-party package ([short_names.zig](../packages/quickpack/src/short_names.zig)). `qsrv`, `qslv` and `quickserve` stand for `packages/quickserve`, and `quickdevice` stands for `packages/quickdevice`. qpk expands a short name to `github:quicksilver-ai/quicksilver//<subdir>@<reference>`:
+
+- For `qsrv`, `qslv` and `quickserve`, the reference is a version range, `^0.1.0`. qpk takes the newest signed release in that range, and from it the archive for your computer. Before the first release, qpk stops and names the page for a build from source. When a newer release exists outside the range, qpk prints one line about it; a newer qpk installs that release.
+- For `quickdevice`, which has no release of its own, the reference is the commit that the running `qpk` was built from, or `main` when qpk was built outside a Git checkout. `qpk --version` prints this commit.
+
+To get quickserve from one commit, write the full spec with that commit.
 
 One rule holds for every command that takes a package argument ([package_arg.zig](../packages/quickpack/src/package_arg.zig)). A dependency in the manifest wins: first one with exactly that name, then the one that the short name stands for. So with a declared `quickserve`, `qsrv` means that dependency, unless another one is named `qsrv`. Only `add`, `install` and `approve` expand a short name that the manifest does not declare.
 

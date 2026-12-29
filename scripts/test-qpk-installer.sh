@@ -33,9 +33,10 @@ run_from_source_rehearsal() {
   local pub_key="$7"
   local pub_sha="$8"
   local rev_commit="$9"
+  local source_prefix="${10}" # quickpack, or qpk as in the releases before 0.7.0 (#2023)
 
   scripts/qpk-source-archive.sh --check-workflow
-  scripts/qpk-source-archive.sh "$rel_dir/qpk-$ver-source.tar.gz"
+  scripts/qpk-source-archive.sh "$rel_dir/$source_prefix-$ver-source.tar.gz"
   printf '{"repository":"quicksilver-ai/quicksilver","tag":"qpk-v%s","commit":"%s","zig":"0.17.1","quickdevice":"%s"}\n' "$ver" "$rev_commit" "$dev_ver" > "$rel_dir/provenance.json"
   cp scripts/install-qpk.sh "$rel_dir/install-qpk.sh"
   cp "$pub_key" "$rel_dir/release.pem"
@@ -96,7 +97,7 @@ if [[ "${1:-}" == "--from-source-only" ]]; then
   openssl rsa -in "$work/private.pem" -pubout -out "$work/raw-public.pem" 2>/dev/null
   openssl pkey -pubin -in "$work/raw-public.pem" -outform PEM -out "$work/public.pem"
   pub_sha=$(openssl pkey -pubin -in "$work/public.pem" -outform DER | shasum -a 256 | awk '{print $1}')
-  run_from_source_rehearsal "$work" "$release" "$version" "$device" "$install_dir" "$work/private.pem" "$work/public.pem" "$pub_sha" "$commit"
+  run_from_source_rehearsal "$work" "$release" "$version" "$device" "$install_dir" "$work/private.pem" "$work/public.pem" "$pub_sha" "$commit" qpk
 else
 version=${1:?version}
 target=${2:?target}
@@ -115,7 +116,7 @@ mkdir -p "$release" "$QPK_INSTALL_DIR"
 name="qpk-$version-$target.tar.gz"
 cp "zig-out/packages/$name" "$release/"
 scripts/qpk-source-archive.sh --check-workflow
-scripts/qpk-source-archive.sh "$release/qpk-$version-source.tar.gz"
+scripts/qpk-source-archive.sh "$release/quickpack-$version-source.tar.gz"
 device=$(awk '/^  version: / {print $2; exit}' packages/quickdevice/quickpack.yaml)
 commit=$(git rev-parse HEAD)
 printf '{"repository":"quicksilver-ai/quicksilver","tag":"qpk-v%s","commit":"%s","zig":"0.17.1","quickdevice":"%s"}\n' "$version" "$commit" "$device" > "$release/provenance.json"
@@ -234,11 +235,25 @@ expect_failure
 cp "$QPK_RELEASE_KEY" "$release/release.pem"
 sign_release
 case_name=tampered-source
-source_archive="$release/qpk-$version-source.tar.gz"
+source_archive="$release/quickpack-$version-source.tar.gz"
 mv "$source_archive" "$work/original.tar.gz"
 head -c 40 "$work/original.tar.gz" > "$source_archive"
 expect_failure --from-source
 mv "$work/original.tar.gz" "$source_archive"
+case_name=two-source-archives
+cp "$source_archive" "$release/qpk-$version-source.tar.gz"
+sign_release
+expect_failure --from-source
+expect_message 'expected one source archive in the release, found 2'
+case_name=no-source-archive
+# An archive of another package does not count.
+rm "$release/qpk-$version-source.tar.gz"
+mv "$source_archive" "$release/quickserve-$version-source.tar.gz"
+sign_release
+expect_failure --from-source
+expect_message 'expected one source archive in the release, found 0'
+mv "$release/quickserve-$version-source.tar.gz" "$source_archive"
+sign_release
 case_name=partial
 head -c 40 "zig-out/packages/$name" > "$release/$name"
 expect_failure
@@ -287,7 +302,7 @@ case_name=malformed-provenance-commit
 printf '{"repository":"quicksilver-ai/quicksilver","tag":"qpk-v%s","commit":"main","zig":"0.17.1","quickdevice":"%s"}\n' "$version" "$device" > "$release/provenance.json"
 sign_release
 expect_failure --from-source
-run_from_source_rehearsal "$work" "$release" "$version" "$device" "$QPK_INSTALL_DIR" "$work/private.pem" "$QPK_RELEASE_KEY" "$TEST_KEY_SHA256" "$commit"
+run_from_source_rehearsal "$work" "$release" "$version" "$device" "$QPK_INSTALL_DIR" "$work/private.pem" "$QPK_RELEASE_KEY" "$TEST_KEY_SHA256" "$commit" quickpack
 
 # Restore the valid binary archive (unsafe-archive test above replaced it) before crash tests.
 cp "zig-out/packages/$name" "$release/$name"
@@ -947,7 +962,12 @@ case "$mode" in
         exit 0
         ;;
       *)
-        printf '[{"tag_name":"qpk-v%s","draft":false,"prerelease":false}]' "$DL_VERSION" > "$out_file"
+        # Behind an HTTPS proxy, curl prints the answer of the proxy first, unless it gets the flag (#2109).
+        {
+          case " $* " in *" --suppress-connect-headers "*) ;; *) printf 'HTTP/1.1 200 Connection established\r\n\r\n' ;; esac
+          printf 'HTTP/1.1 200 OK\r\n\r\n'
+          printf '[{"tag_name":"qpk-v%s","draft":false,"prerelease":false}]' "$DL_VERSION"
+        } > "$out_file"
         printf '200'
         exit 0
         ;;
@@ -1008,7 +1028,8 @@ if [[ $refusal_status -ne 130 ]]; then wrong_messages+=" $case_name(status $refu
 
 # 7c. Transient HTTP 503 retries in Python and succeeds (without passing --retry to curl);
 #     stops cleanly at key fingerprint check after downloading release.pem (proving both API
-#     resolution and asset fetch retried and succeeded without --retry).
+#     resolution and asset fetch retried and succeeded without --retry). The release list also
+#     arrives behind an HTTPS proxy.
 printf '503_then_200' > "$dl_state/mode"
 rm -f "$dl_state/count"
 case_name=download-503-once

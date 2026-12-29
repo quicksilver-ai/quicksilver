@@ -48,6 +48,8 @@ For decoding, with up to 8 tokens at a time:
 | `k_moe_gu_iq4xs_b8_sr`, `k_moe_gu_q4k_b8_sr`, `k_moe_gu_q5k_b8_sr` | Multiply by the gate and up weights, and join the two results (SwiGLU). The output is in 32-bit floats. |
 | `k_moe_gu_iq4xs_b8_sr_q8`, `k_moe_gu_q4k_b8_sr_q8`, `k_moe_gu_q5k_b8_sr_q8` | The same, with the output in the format `q8_1_f32`. |
 | `k_moe_dn_q5k_b8_pipe`, `k_moe_dn_q6k_b8_pipe` | Multiply by the down weights, and add the 8 weighted results of each token. |
+| `k_dec_router_dedup` (`gfx1151`, `63fd4bb`) | Wave 2A fused single-WG (`B * 32` threads, `1 <= B <= 4`) softmax + top-8 + renormalization + first-appearance expert dedup (`uniq_*[48]`, `4.2-4.9x` faster than `qs_fusion_moe_router_f32 + qs_fusion_moe_dedup_u32`, verified bit-exact + 0-ULP `B=1==B=4` on live Strix Halo via `scripts/run-rdna-plasm63-dec-wave2a-hsa-parity.sh`). |
+| `k_router_dedup_b8` (`gfx1151`, `gfx1201`, `63fd4bb`) | Fused single-WG (`256` threads, `1 <= B <= 8`) softmax + top-8 + renormalization + unique-expert dedup (`uniq_*[64]`, verified bit-exact + 0-ULP `B=1..8` on live Strix Halo via `scripts/run-rdna-wave2r-hsa-parity.sh` and on live R9700 `gfx1201` via `scripts/run-rdna-plasm63-gfx1201-parity.sh`). |
 
 The decode kernels read the weights of each expert once, also when several tokens use it. They need a list of these experts, which `qs_fusion_moe_dedup_u32` in the group [fusion](../fusion/README.md) makes.
 

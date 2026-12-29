@@ -116,10 +116,10 @@ pub const rows = [_]Row{
                 .remover = "none: fetcher store error mapper",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "verifyGenerationKinds" },
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "verifySection" },
                 .name = "NotInstalled",
-                .count = 1,
-                .reason = "returns NotInstalled when a locked package is absent during generation kind verification",
+                .count = 2,
+                .reason = "returns NotInstalled when a locked package is absent from the store",
                 .remover = "none: generation verification error mapping",
             },
             .{
@@ -277,13 +277,6 @@ pub const rows = [_]Row{
                 .remover = "none: CLI error message formatting",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdVerify" },
-                .name = "NotInstalled",
-                .count = 2,
-                .reason = "reports uninstalled locked package and returns error.NotInstalled in qpk verify",
-                .remover = "none: verify command store lookup",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "parseManifestFromGen" },
                 .name = "ManifestNotFound",
                 .count = 1,
@@ -331,13 +324,6 @@ pub const rows = [_]Row{
                 .count = 2,
                 .reason = "maps fsopen.Error.NotDir on patch target/output path to InvalidPath",
                 .remover = "none: patch capture error mapping",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/patcher.zig", .decl = "applyPatchRefWithHook" },
-                .name = "NotFound",
-                .count = 1,
-                .reason = "maps patchsrc.Error.NotFound to PatchError.InvalidPatchPath",
-                .remover = "none: patcher error mapping",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/patcher.zig", .decl = "mapFsTargetErr" },
@@ -699,10 +685,10 @@ pub const rows = [_]Row{
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "trashSlot" },
-                .name = "catch",
+                .name = "switch_arm",
                 .count = 1,
-                .reason = "best-effort cleanup of unused empty .trash-* directory if rename fails",
-                .remover = "none: rename failure cleanup",
+                .reason = "if the rename finds no space, the directory is deleted where it is",
+                .remover = "none: removal on a full volume",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/adapter.zig", .decl = "AdapterOverlay.validateOverlayFieldDir" },
@@ -808,20 +794,6 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "continues/returns null only on store.OpenError.NotInstalled; all other errors propagate",
                 .remover = "none: SAFE optional dep manifest owner",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GraphResolver.commitSatisfiesAllLiveEdges" },
-                .name = "catch",
-                .count = 1,
-                .reason = "returns false from predicate when SemVer tag check fails for candidate commit",
-                .remover = "none: resolver predicate helper",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GraphResolver.computeSingletonRestartCommitAlloc" },
-                .name = "switch_arm",
-                .count = 1,
-                .reason = "returns null when no singleton restart commit candidate can be selected",
-                .remover = "none: resolver restart heuristic",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GraphResolver.isKeptEdge" },
@@ -1041,6 +1013,27 @@ pub const rows = [_]Row{
                 .remover = "none: repair by a new install",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/history.zig", .decl = "collect" },
+                .name = "else_err",
+                .count = 1,
+                .reason = "hands the error of the link repair to fetcher.afterCommit, which returns or prints it",
+                .remover = "none: step after a finished removal",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/history.zig", .decl = "drop" },
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "a pointer that does not fit on a full volume is written after the removal",
+                .remover = "none: removal on a full volume",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdClean" },
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "a marker that does not fit on a full volume is written after the removal",
+                .remover = "none: removal on a full volume",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/history.zig", .decl = "sweepTrashNonFatal" },
                 .name = "catch",
                 .count = 1,
@@ -1137,6 +1130,34 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "#1877: only StoreCorrupted becomes a miss, after the damaged entry is named and moved away; --offline and all other errors propagate",
                 .remover = "none: single owner of damaged store entries",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/global_store.zig", .decl = "GlobalStore.openOptionalOnStorageBlock" },
+                .name = "catch",
+                .count = 1,
+                .reason = "#1628: storageBlockOf names a read-only or full disk as .blocked; every other error propagates",
+                .remover = "none: edge of the optional store",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/global_store.zig", .decl = "GlobalStore.tryPublishSrc" },
+                .name = "catch",
+                .count = 1,
+                .reason = "#1628: storageBlockOf names a read-only or full disk as .blocked; every other error propagates",
+                .remover = "none: edge of the optional store",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/global_store.zig", .decl = "GlobalStore.tryPublishBuilt" },
+                .name = "catch",
+                .count = 1,
+                .reason = "#1628: storageBlockOf names a read-only or full disk as .blocked; every other error propagates",
+                .remover = "none: edge of the optional store",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/global_store.zig", .decl = "GlobalStore.tryRefreshBuiltOnRebuild" },
+                .name = "catch",
+                .count = 1,
+                .reason = "#1628: a read-only or full disk is a note after the committed install; every other error propagates",
+                .remover = "none: edge of the optional store",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/lock_reader.zig", .decl = "mapReadError" },
@@ -1314,6 +1335,20 @@ pub const rows = [_]Row{
                 .remover = "none: test helper in *_test.zig",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/dep_manifest.zig", .decl = "inlineAdapterFile" },
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "records the error in DepSpec.unusable_file; checkDeclaredByPackage refuses the dependency if it is installed",
+                .remover = "none: an unusable file is an error of one dependency, not of its package",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/dep_manifest.zig", .decl = "readOwn" },
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "records the error in DepSpec.unusable_file; checkDeclaredByPackage refuses the dependency if it is installed",
+                .remover = "none: an unusable file is an error of one dependency, not of its package",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/patchsrc.zig", .decl = "verifyLockedPatch" },
                 .name = "switch_arm",
                 .count = 2,
@@ -1482,6 +1517,20 @@ pub const rows = [_]Row{
                 .remover = "none: saturating arithmetic guard",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "run" },
+                .name = "else_err",
+                .count = 1,
+                .reason = "tries a git command that got no data once more, and returns the error of the second try",
+                .remover = "none: second try",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "Stall.packBytes" },
+                .name = "catch",
+                .count = 1,
+                .reason = "git can remove a file while qpk reads the sizes; that is no sign of life, and never an error of the fetch",
+                .remover = "none: a reading of a folder that another program changes",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "spawnAndRun" },
                 .name = "catch",
                 .count = 1,
@@ -1509,7 +1558,54 @@ pub const rows = [_]Row{
             },
         },
     },
+    .{
+        // `dep.unusable_file = .{ .path = try a.dupe(...) }` freed a path that was never written when memory ran
+        // out. Tests with a failing allocator passed on arm64 and crashed on x86_64.
+        .id = "QP-LIT-1",
+        .added_by = "#2011",
+        .scope = &.{ "packages/quickpack/src/", "packages/quickserve/src/", "packages/quickdevice/src/" },
+        .rule = .no_try_in_assigned_literal,
+    },
 };
+
+test "QP-LIT-1: refuses a try inside a literal that is assigned to a field" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const a = std.testing.allocator;
+    const single = [_]zc.Row{th.findLiveRow("QP-LIT-1") orelse return error.MissingQpLit1Row};
+    const path = "packages/quickpack/src/fixture.zig";
+    for ([_][]const u8{
+        "fn f(d: anytype, a: anytype) !void { d.x = .{ .p = try a.dupe() }; }\n",
+        "fn f(d: anytype, a: anytype) !void { d.x = .{\n    .n = 1,\n    .p = try a.dupe(),\n}; }\n",
+        "fn f(d: anytype, a: anytype) !void { d.x = .{ .y = .{ .p = try a.dupe() } }; }\n",
+        "fn f(d: anytype, a: anytype) !void { d.x = T{ .p = try a.dupe() }; }\n",
+        "fn f(d: anytype, a: anytype) !void { d.* = .{ .p = try a.dupe() }; }\n",
+        "fn f(d: anytype, a: anytype) !void { d.x = .{ .p = a.dupe() catch return error.OutOfMemory }; }\n",
+    }) |bad| {
+        try th.expectCleanParse(a, bad);
+        var r = try zc.checkSource(a, path, bad, &single, th.NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("QP-LIT-1", r.findings.items[0].row_id);
+        try std.testing.expectEqualStrings("f", r.findings.items[0].decl);
+    }
+    const good =
+        \\fn f(d: anytype, a: anytype) !void {
+        \\    const p = try a.dupe();
+        \\    d.x = .{ .p = p };
+        \\    d.y = try .init(a);
+        \\    d.z = try a.dupe();
+        \\    const own: T = .{ .p = try a.dupe() };
+        \\    try d.list.append(a, .{ .p = own.p });
+        \\}
+        \\
+    ;
+    try th.expectCleanParse(a, good);
+    var r = try zc.checkSource(a, path, good, &single, th.NO_ALLOW);
+    defer r.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
+}
 
 test "QP-OR-1: catches every errno-level and domain absent marker in packages/quickpack/src/ and passes fsopen optional reads" {
     const std = @import("std");

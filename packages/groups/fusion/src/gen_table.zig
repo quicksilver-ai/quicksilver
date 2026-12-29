@@ -296,51 +296,24 @@ pub fn makeHorizontalSpec(
     };
 }
 
-fn flattenedLen(comptime entries: []const graphs.AotMatrixEntry) usize {
-    var n: usize = 0;
-    for (entries) |entry| {
-        n += switch (entry.graph) {
-            .single => 1,
-            .two_stage => 2,
-            .horizontal => 1,
-        };
-    }
-    return n;
-}
-
-/// Lower a comptime slice of `AotMatrixEntry` rows into a flat static `[]const EntrySpec`
+/// Lower a comptime slice of `AotMatrixEntry` rows into a static `[]const EntrySpec`
 /// table with precomputed ABI layouts and backend masks. Callers iterate the returned slice
 /// at runtime with a single non-monomorphized emitter function.
 pub fn buildEntryTable(comptime entries: []const graphs.AotMatrixEntry) []const EntrySpec {
     @setEvalBranchQuota(50_000_000);
-    const total = flattenedLen(entries);
-    var out: [total]EntrySpec = undefined;
-    var idx: usize = 0;
-    for (entries) |entry| {
+    var out: [entries.len]EntrySpec = undefined;
+    for (entries, &out) |entry, *spec| {
         const avail = graphBackendMask(entry.graph);
-        switch (entry.graph) {
-            .single => |root| {
-                out[idx] = .{ .root = makeRootSpec(root, avail, entry.math_order, entry.backend, entry.group, entry.modes) };
-                idx += 1;
-            },
-            .two_stage => |ts| {
-                out[idx] = .{ .root = makeRootSpec(ts.stage1, avail, entry.math_order, entry.backend, entry.group, entry.modes) };
-                idx += 1;
-                out[idx] = .{ .root = makeRootSpec(ts.stage2, avail, entry.math_order, entry.backend, entry.group, entry.modes) };
-                idx += 1;
-            },
-            .horizontal => |h| {
-                out[idx] = .{ .horizontal = makeHorizontalSpec(h, avail, entry.math_order, entry.backend, entry.group, entry.modes) };
-                idx += 1;
-            },
-        }
+        spec.* = switch (entry.graph) {
+            .single => |root| .{ .root = makeRootSpec(root, avail, entry.math_order, entry.backend, entry.group, entry.modes) },
+            .horizontal => |h| .{ .horizontal = makeHorizontalSpec(h, avail, entry.math_order, entry.backend, entry.group, entry.modes) },
+        };
     }
-    if (idx != total) @compileError("gen_table.buildEntryTable length mismatch");
     const final = out;
     return &final;
 }
 
-test "gen_table: buildEntryTable flattens single, two_stage, and horizontal graphs with exact ABI metadata and row order" {
+test "gen_table: buildEntryTable lowers single and horizontal graphs with exact ABI metadata and row order" {
     const sample = [_]graphs.AotMatrixEntry{
         .{ .graph = graphs.graph_smoke_map_identity, .math_order = .fast_lossless, .backend = .metal, .group = .smoke, .modes = null },
         .{ .graph = graphs.graph_x3_horizontal_sibling, .math_order = .fast_lossless, .backend = .metal, .group = .smoke, .modes = null },

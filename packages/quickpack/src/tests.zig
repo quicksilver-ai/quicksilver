@@ -42,6 +42,7 @@ const release_fetch_mod = @import("release_fetch.zig");
 const config_mod = @import("config.zig");
 const trust_mod = @import("trust.zig");
 const user_file_mod = @import("user_file.zig");
+const project_init_mod = @import("project_init.zig");
 
 comptime {
     _ = store_mod;
@@ -61,6 +62,7 @@ comptime {
     _ = config_mod;
     _ = trust_mod;
     _ = user_file_mod;
+    _ = project_init_mod;
 }
 
 test "one path rule for the files that a manifest names" {
@@ -277,7 +279,7 @@ test "quickpack.yaml: parse sections, nested maps, sequences, JSON flow, comment
     try std.testing.expectEqualStrings("qwen4-serve", m.name);
     try std.testing.expectEqualStrings("0.3.0", m.version.?);
     try std.testing.expectEqualStrings("Qwen4 serving stack", m.description.?);
-    try std.testing.expectEqualStrings("mlx-serve --model $QPK_WEIGHT_QWEN4_HINT4L", m.findScript("serve").?);
+    try std.testing.expectEqualStrings("mlx-serve --model $QPK_WEIGHT_QWEN4_HINT4L", m.findScript("serve").?.shell);
     try std.testing.expectEqual(@as(usize, 4), m.entrypoints.count());
     try std.testing.expectEqual(@as(usize, 3), m.deps.items.len);
 
@@ -306,7 +308,7 @@ test "quickpack.yaml: parse sections, nested maps, sequences, JSON flow, comment
     defer m2.deinit();
     try std.testing.expectEqual(m.deps.items.len, m2.deps.items.len);
     try std.testing.expectEqual(m.entrypoints.count(), m2.entrypoints.count());
-    try std.testing.expectEqualStrings(m.findScript("bench").?, m2.findScript("bench").?);
+    try std.testing.expectEqualStrings(m.findScript("bench").?.shell, m2.findScript("bench").?.shell);
     try std.testing.expectEqualStrings("qs_entry_init_rdna4", m2.resolveEntrypoint("rdna4").?.symbol.?);
 
     // Re-serializing `m2` must produce byte-for-byte identical YAML!
@@ -10740,6 +10742,7 @@ test {
     _ = @import("approval.zig");
     _ = @import("runner.zig");
     _ = @import("tree_walk.zig");
+    _ = @import("one_tree.zig");
     _ = @import("publish_gate.zig");
     _ = @import("security_policy.zig");
 }
@@ -15346,6 +15349,7 @@ test "hf file list: every page is read, and a file name with URL characters fetc
             \\    "paged": {n: n.encode() * 3 for n in ["a.json", "b.json", "c.json", "sub/d.json", "z.bin"]},
             \\    "foreign": {"a.json": b"a", "b.json": b"b"},
             \\    "endless": {"a.json": b"a"},
+            \\    "joined": {"Data.json": b"1", "data.json": b"2", "Sub/a.json": b"3", "sub/b.json": b"4"},
             \\    # "a" and "aA.json" are what an unescaped name asks for.
             \\    "odd": {**{n: b"right bytes of " + n.encode() for n in ODD}, "a": b"WRONG", "aA.json": b"WRONG"},
             \\}
@@ -15453,6 +15457,11 @@ test "hf file list: every page is read, and a file name with URL characters fetc
     try std.testing.expectError(fetcher.FetchError.InsecureUrl, hf.install(a, io, "foreign", "list", "      - \"*.json\"\n"));
     // The list never ends.
     try std.testing.expectError(fetcher.FetchError.CommandFailed, hf.install(a, io, "endless", "list", "      - \"*.json\"\n"));
+
+    // Two names that are one on many disks (#2033).
+    try std.testing.expectError(fetcher.FetchError.PathEscape, hf.install(a, io, "joined", "list", "      - Data.json\n      - data.json\n"));
+    const joined_pins = try std.mem.concat(a, u8, &.{ try HfPages.pinLine(a, "Sub/a.json", "3"), try HfPages.pinLine(a, "sub/b.json", "4") });
+    try std.testing.expectError(fetcher.FetchError.PathEscape, hf.install(a, io, "joined", "pin", joined_pins));
 
     const odd_names = [_][]const u8{ "a#b.json", "a?b.json", "a b.json", "a%41.json", "a+b.json", "\u{fc}.json" };
     var failed: usize = 0;

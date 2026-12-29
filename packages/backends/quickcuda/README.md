@@ -1,10 +1,10 @@
 # quickcuda
 
-quickcuda is the backend for NVIDIA GPUs, on 64-bit Linux. It can open the GPU, use its memory and compile kernels, but it cannot run them yet. So it cannot run a model.
+quickcuda is the backend for NVIDIA GPUs, on 64-bit Linux. It can open the GPU, use its memory, and compile and run kernels. Only two operations have a CUDA kernel, so it cannot run a model yet.
 
 ## When to use it
 
-Use it only to work on the backend itself. The project does not plan new work on CUDA at the moment ([scope](../../../docs/EPIC.md#scope)).
+Use it only to work on the backend itself.
 
 ## Install with qpk
 
@@ -44,9 +44,9 @@ cuda (plugin): UnsupportedOperation
 | Open the GPU, read its name and memory | Works |
 | Reserve GPU memory, copy data to and from it | Works |
 | Compile CUDA source with NVRTC | Works |
-| Run a kernel through the runtime | Fails when you submit it: `UnsupportedOperation` with the built-in backend, `CommandBufferCommitFailed` with the plugin |
+| Run a kernel through the runtime | Submits it and completes it on a separate thread. Tested on an RTX 5090 |
 
-Two operations already have a CUDA kernel: `rmsNorm` in [packages/groups/ops/src/ops.zig](../../groups/ops/src/ops.zig), and `fusedGateUp` in [packages/groups/llm/src/llm.zig](../../groups/llm/src/llm.zig). They fail when you submit them. All other operations return `UnsupportedOperation` at once.
+Two operations already have a CUDA kernel: `rmsNorm` in [packages/groups/ops/src/ops.zig](../../groups/ops/src/ops.zig), and `fusedGateUp` in [packages/groups/llm/src/llm.zig](../../groups/llm/src/llm.zig). All other operations return `UnsupportedOperation` at once.
 
 ## Main files
 
@@ -66,6 +66,6 @@ Two operations already have a CUDA kernel: `rmsNorm` in [packages/groups/ops/src
 
 ## Test and dependents
 
-`zig build cuda-driver-test` checks memory, copies and compilation. It needs an NVIDIA GPU and the CUDA Toolkit on Linux. CI builds and loads the plugin and compiles kernels, but it has no NVIDIA GPU.
+`zig build cuda-driver-test` checks memory, copies, compilation and kernel runs. It needs an NVIDIA GPU and the CUDA Toolkit on Linux. CI builds and loads the plugin and compiles kernels, but it has no NVIDIA GPU.
 
 It needs the Quicksilver runtime. The recipe [sm86-rtx-3090.yaml](../../../recipes/cuda/sm86-rtx-3090.yaml) matches the RTX 3090.

@@ -2,8 +2,8 @@
 //! Single owner for reading, hashing, verifying, and resolving project-relative patch
 //! and adapter source files (`lockpath` PR 2, #336, #346, #416, #682, #823).
 //!
-//! All callers — install (`patcher.applyPatchRef`, `adapter.loadOverlayFile`,
-//! `fetcher` adapter `shim:` read), verify (`main.cmdVerify`), frozen/offline preflight
+//! All callers — install (`readDeclared` for patches and the adapter `shim:`,
+//! `adapter.loadOverlayFile`, `dep_manifest.bindToPackage`), verify (`main.cmdVerify`), frozen/offline preflight
 //! (`resolution.preflight`, `resolution.prepare`), and `patch_command.zig` (`qpk patch add`)
 //! — go through this module.
 //!
@@ -24,6 +24,7 @@ const manifest = @import("manifest.zig");
 const Allocator = std.mem.Allocator;
 
 pub const MAX_PATCH_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_SHIM_BYTES: usize = 4 * 1024 * 1024;
 
 pub const Error = error{
     InvalidPatchPath,
@@ -152,6 +153,16 @@ pub fn readWithMax(
     return readWithMaxAndHook(allocator, project_fd, path, max_bytes, null);
 }
 
+/// `readWithMax`, but null if the folder `dir_fd` has no such file.
+pub fn readOptional(allocator: Allocator, dir_fd: fsopen.Fd, path: []const u8, max_bytes: usize) Error!?Result {
+    if (!manifest.isSafeSubdir(path)) return Error.InvalidPatchPath;
+    const bytes = fsopen.readOptional(allocator, dir_fd, path, .{
+        .source = .field,
+        .max_bytes = max_bytes,
+    }) catch |err| return mapFsErr(err);
+    return .{ .bytes = bytes orelse return null, .sha256 = fsopen.sha256BytesHex(bytes.?) };
+}
+
 /// Reads and hashes a project-relative patch source file once through `fsopen`.
 pub fn read(
     allocator: Allocator,
@@ -159,6 +170,22 @@ pub fn read(
     path: []const u8,
 ) Error!Result {
     return readWithMaxAndHook(allocator, project_fd, path, MAX_PATCH_BYTES, null);
+}
+
+/// The one reader of an install for a file that `dep` names. The content of a file that a package
+/// names was read from the tree of that package before; it is never looked up in the project.
+pub fn readDeclared(
+    allocator: Allocator,
+    dep: *const manifest.DepSpec,
+    path: []const u8,
+    max_bytes: usize,
+    declared_by_package: bool,
+) Error!Result {
+    if (!declared_by_package) return readWithMax(allocator, fsopen.CWD, path, max_bytes);
+    // `dep_manifest.checkDeclaredByPackage` has refused a missing file with a message.
+    const file = dep.findLocalFile(path) orelse return Error.InvalidPatchPath;
+    if (file.bytes.len > max_bytes) return Error.TooLarge;
+    return .{ .bytes = try allocator.dupe(u8, file.bytes), .sha256 = file.sha256 };
 }
 
 /// Single verification entry point for locked patches (shared by `qpk verify` and
@@ -213,6 +240,42 @@ test "patchsrc: lexical L3 refuses absolute and traversal paths with zero filesy
         readWithHook(a, fsopen.CWD, "../escape.patch", &fs_calls),
     );
     try std.testing.expectEqual(@as(usize, 0), fs_calls);
+}
+
+test "error-path: readDeclared, readOptional" {
+    const qsgate = @import("qsgate");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "fix.patch", .data = "one\n" });
+    const own_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/fix.patch", .{&tmp.sub_path});
+    defer std.testing.allocator.free(own_path);
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, dir_fd: fsopen.Fd, own: []const u8) !void {
+            var found = (try readOptional(a, dir_fd, "fix.patch", 100)).?;
+            defer found.deinit(a);
+            try std.testing.expectEqual(@as(?Result, null), try readOptional(a, dir_fd, "none.patch", 100));
+
+            var dep: manifest.DepSpec = .{ .name = try a.dupe(u8, "dep") };
+            defer dep.deinit(a);
+            var file = try manifest.LocalFile.init(a, "fix.patch", found.bytes);
+            dep.local_files.append(a, file) catch |err| {
+                file.deinit(a);
+                return err;
+            };
+            // Of the project itself, a file is read from the current folder.
+            var mine = try readDeclared(a, &dep, own, 100, false);
+            defer mine.deinit(a);
+            try std.testing.expectEqualStrings("one\n", mine.bytes);
+            var src = try readDeclared(a, &dep, "fix.patch", 100, true);
+            defer src.deinit(a);
+            try std.testing.expectEqualStrings("one\n", src.bytes);
+            try std.testing.expectEqualStrings(&found.sha256, &src.sha256);
+            try std.testing.expectError(Error.TooLarge, readDeclared(a, &dep, "fix.patch", 2, true));
+            // A file that is only in the current folder is not the package's.
+            try std.testing.expectError(Error.InvalidPatchPath, readDeclared(a, &dep, "build.zig", 1 << 20, true));
+        }
+    }.body, .{ tmp.dir.handle, own_path });
+    try std.testing.expect(runs >= 2);
 }
 
 test "patchsrc: refuses FIFO, oversize > 16 MiB, and symlinks at leaf or subdir" {

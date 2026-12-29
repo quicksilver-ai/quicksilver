@@ -632,12 +632,15 @@ const ActiveLane = struct {
         return tok;
     }
 
+    /// The token that starts the forced opener, or `abi.no_token` if the lane does not wait for one.
+    fn awaitedThinkEnd(self: *const ActiveLane) u32 {
+        if (self.tool_gate_armed or self.tool_gate_pos >= self.req.tool_gate_opener.len) return abi.no_token;
+        return self.req.tool_gate_think_end;
+    }
+
     fn observeToolGateToken(self: *ActiveLane, tok: u32) void {
-        const opener = self.req.tool_gate_opener;
-        if (opener.len == 0 or self.tool_gate_armed or self.tool_gate_pos >= opener.len) return;
-        if (self.req.tool_gate_think_end != abi.no_token and tok == self.req.tool_gate_think_end) {
-            self.tool_gate_armed = true;
-        }
+        const think_end = self.awaitedThinkEnd();
+        if (think_end != abi.no_token and tok == think_end) self.tool_gate_armed = true;
     }
 
     fn deinit(self: *ActiveLane, gpa: Allocator) void {
@@ -872,15 +875,13 @@ pub const EngineRuntime = struct {
         return rt;
     }
 
-    fn onWorker(self: *const EngineRuntime) bool {
+    pub fn onWorker(self: *const EngineRuntime) bool {
         return std.Thread.getCurrentId() == self.worker_tid;
     }
 
     fn workerEntry(self: *EngineRuntime, handshake: *OpenHandshake) void {
         self.workerRun(handshake);
-        if (!self.worker_finishes_close) return;
-        self.worker.detach();
-        if (self.handle != null) EngineHandles.finishClose(self) else self.finishClose();
+        EngineHandles.workerEnded(self);
     }
 
     fn workerRun(self: *EngineRuntime, handshake: *OpenHandshake) void {
@@ -1038,22 +1039,14 @@ pub const EngineRuntime = struct {
     /// engine's own thread it returns at once, and the engine closes after the callback. Do not call it inside the
     /// callback of a `cancel`. The engine table (`builtin_engine`) has none of these limits.
     pub fn close(self: *EngineRuntime) void {
-        if (!self.gate.beginClose()) return;
+        EngineHandles.closeUnregistered(self);
+    }
+
+    pub fn refuseNewWork(self: *EngineRuntime) void {
         self.inbox.markClosing();
-        if (self.onWorker()) {
-            self.worker_finishes_close = true;
-            return;
-        }
-        self.worker.join();
-        self.finishClose();
     }
 
-    fn finishClose(self: *EngineRuntime) void {
-        self.destroyOwned();
-        g_model_slot.release();
-    }
-
-    fn destroyOwned(self: *EngineRuntime) void {
+    pub fn destroy(self: *EngineRuntime) void {
         self.inbox.deinit();
         if (self.eos_owned.len > 0) self.gpa.free(self.eos_owned);
         if (self.prompt_logits_dump_path) |p| self.gpa.free(p);
@@ -1879,30 +1872,17 @@ pub const EngineRuntime = struct {
             &lane.rng,
             scratch,
             &out_toks,
+            lane.awaitedThinkEnd(),
         ) catch {
             self.finishLane(lanes, idx, .failed, abi.Verdict.refuse(.failed, "speculative verify failed"));
             return true;
         };
+        // An awaited `think_end` ends the round, so it can only be the last token.
+        lane.observeToolGateToken(out_toks[outcome.emitted - 1]);
 
-        // If waiting for `tool_gate_think_end` during a speculative round and the verified
-        // batch emits `think_end`, commit up through `think_end`, rewind any trailing accepted
-        // tokens, and arm the forced opener for the very next step.
-        var emit_count: usize = outcome.emitted;
-        var accepted_count: usize = outcome.accepted;
-        if (req.tool_gate_opener.len > 0 and !lane.tool_gate_armed and lane.tool_gate_pos == 0 and req.tool_gate_think_end != abi.no_token) {
-            for (out_toks[0..emit_count], 0..) |t, ti| {
-                if (t == req.tool_gate_think_end) {
-                    emit_count = ti + 1;
-                    accepted_count = @min(accepted_count, ti + 1);
-                    lane.tool_gate_armed = true;
-                    break;
-                }
-            }
-        }
-
-        // Rewind KV cache if any draft token was rejected or truncated at `think_end`.
-        const new_kv_len: u32 = lane.kv_len + @as(u32, @intCast(emit_count));
-        if (emit_count < k + 1) {
+        // Rewind KV cache if any draft token was rejected or the round ended at `think_end`.
+        const new_kv_len: u32 = lane.kv_len + @as(u32, @intCast(outcome.emitted));
+        if (outcome.emitted < k + 1) {
             const rw_v = abi.Verdict.accept(self.vtable.rewind_slot.?(self.model_handle, lane.slot, new_kv_len));
             if (!rw_v.isOk()) {
                 self.finishLane(lanes, idx, .failed, rw_v);
@@ -1914,10 +1894,10 @@ pub const EngineRuntime = struct {
 
         req.stats.rounds += 1;
         req.stats.drafted += k;
-        req.stats.accepted += accepted_count;
+        req.stats.accepted += outcome.accepted;
         req.stats.spec_mode = abi.encodeStrTrunc(abi.MAX_SPEC_MODE_BYTES, "speculative");
 
-        const maybe_reason = self.commitTokens(lane, out_toks[0..emit_count], &.{}) catch {
+        const maybe_reason = self.commitTokens(lane, out_toks[0..outcome.emitted], &.{}) catch {
             self.finishLane(lanes, idx, .failed, abi.Verdict.refuse(.failed, "out of memory"));
             return true;
         };
@@ -1930,114 +1910,7 @@ pub const EngineRuntime = struct {
 
 // ── C-ABI `qs_engine_plugin_init_v2` Dispatch Table ──────────────────────────
 
-/// Single owner of live C-ABI engine handles (`#409 E01`):
-/// maps opaque `?*anyopaque` handles through `qslifecycle.SlotTable` (generation-checked)
-/// and gates every concurrent entry on `EngineRuntime.gate` (`qslifecycle.KillableRef`).
-const EngineHandles = struct {
-    var table: lifecycle.SlotTable(*EngineRuntime) = .{};
-
-    /// The engine that is closing now. A process runs one model at a time, so there is at most one.
-    var close_mu: std.Io.Mutex = .init;
-    var close_cond: std.Io.Condition = .init;
-    var closing: ?lifecycle.Handle = null;
-
-    /// `cancel` calls of this thread that are running, and the engine that a callback in one of them closed.
-    threadlocal var cancel_depth: u32 = 0;
-    threadlocal var closed_in_cancel: ?*EngineRuntime = null;
-
-    fn register(rt: *EngineRuntime) error{OutOfMemory}!*anyopaque {
-        const h = try table.acquire(std.heap.smp_allocator, rt);
-        std.debug.assert(h.toU64() != 0);
-        rt.handle = h;
-        return @ptrFromInt(h.toU64());
-    }
-
-    fn decode(e: *anyopaque) lifecycle.Handle {
-        return lifecycle.Handle.fromU64(@intFromPtr(e));
-    }
-
-    fn acquireCb(slot_rt: **EngineRuntime, _: void) ?*EngineRuntime {
-        const rt = slot_rt.*;
-        return if (rt.gate.tryAcquire()) rt else null;
-    }
-
-    fn acquireLive(e: *anyopaque) ?*EngineRuntime {
-        return (table.withLocked(decode(e), {}, acquireCb) orelse return null);
-    }
-
-    fn releaseLive(rt: *EngineRuntime) void {
-        rt.gate.release(io);
-    }
-
-    const Closer = struct { rt: *EngineRuntime, first: bool, on_worker: bool };
-
-    fn beginCloseCb(slot_rt: **EngineRuntime, h: lifecycle.Handle) Closer {
-        const rt = slot_rt.*;
-        const first = rt.gate.beginClose();
-        if (first) {
-            close_mu.lockUncancelable(io);
-            closing = h;
-            close_mu.unlock(io);
-        }
-        return .{ .rt = rt, .first = first, .on_worker = rt.onWorker() };
-    }
-
-    /// The first close refuses new work at once. The rest waits for the worker and for all running calls, so inside a
-    /// callback it must wait until the callback has returned: `cancel` or the worker then does it.
-    /// Every other close waits until the first one has finished, but not inside a callback.
-    fn closeHandle(e: *anyopaque) void {
-        const h = decode(e);
-        const found: ?Closer = table.withLocked(h, h, beginCloseCb);
-        if (found) |c| {
-            if (c.first) {
-                c.rt.inbox.markClosing();
-                if (c.on_worker) {
-                    c.rt.worker_finishes_close = true;
-                } else if (cancel_depth > 0) {
-                    closed_in_cancel = c.rt;
-                } else {
-                    c.rt.worker.join();
-                    finishClose(c.rt);
-                }
-                return;
-            }
-            if (c.on_worker) return;
-        }
-        if (cancel_depth > 0) return;
-        close_mu.lockUncancelable(io);
-        defer close_mu.unlock(io);
-        while (closing) |now| {
-            if (!lifecycle.Handle.eql(now, h)) return;
-            close_cond.waitUncancelable(io, &close_mu);
-        }
-    }
-
-    /// The worker has ended or is the caller. Retires the handle generation before `rt` is freed, so that a stale handle
-    /// never finds it, and frees the model slot last.
-    fn finishClose(rt: *EngineRuntime) void {
-        rt.gate.waitDrained(io);
-        _ = table.retire(rt.handle.?);
-        rt.destroyOwned();
-        close_mu.lockUncancelable(io);
-        defer close_mu.unlock(io);
-        g_model_slot.release();
-        closing = null;
-        close_cond.broadcast(io);
-    }
-
-    fn cancel(e: *anyopaque, id: u64) void {
-        const rt = acquireLive(e) orelse return;
-        cancel_depth += 1;
-        rt.cancel(id);
-        cancel_depth -= 1;
-        releaseLive(rt);
-        if (cancel_depth > 0) return;
-        const closed = closed_in_cancel orelse return;
-        closed_in_cancel = null;
-        closed.worker.join();
-        finishClose(closed);
-    }
-};
+const EngineHandles = @import("engine_handles.zig").EngineHandles(EngineRuntime, &g_model_slot, io);
 
 fn cProbe(model_dir: abi.Str, config_json: abi.Str, out: *abi.Verdict) callconv(.c) bool {
     return mv.global_registry.findForProbe(model_dir, config_json, out) != null;

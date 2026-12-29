@@ -571,7 +571,8 @@ pub fn sampleShaped(
 pub const SpecVerifyOutcome = struct {
     /// Number of draft tokens accepted in `0..draft_tokens.len`.
     accepted: usize,
-    /// Total tokens emitted in this round (`accepted + 1`: accepted drafts + corrected/bonus token).
+    /// Total tokens emitted in this round: accepted drafts + corrected/bonus token (`accepted + 1`),
+    /// or only the accepted drafts if the last one is `stop_after`.
     emitted: usize,
 };
 
@@ -583,6 +584,8 @@ pub const SpecVerifyOutcome = struct {
 /// and stochastic (`temperature > 0`) decoding: draws `x` from the served target distribution at
 /// position `i`, emits `x`, accepts and records `x` in the intra-round history if `x == draft_tokens[i]`,
 /// or stops immediately on mismatch. After `k` accepts, samples one bonus token from row `k`.
+/// The round also ends right after it emits `stop_after` (`abi.no_token` = none). So `rng` advances
+/// only for emitted tokens, and a seed gives the same text with and without drafts.
 /// Reads no draft probabilities, so emitted tokens follow the exact target distribution `p` for
 /// any drafter (deterministic or stochastic) independent of the verifier RNG.
 pub fn verifySpeculative(
@@ -594,6 +597,7 @@ pub fn verifySpeculative(
     rng: *Philox4x32,
     scratch: *SamplerScratch,
     out_tokens: []u32,
+    stop_after: u32,
 ) !SpecVerifyOutcome {
     if (!abi.validateSampling(s).isOk()) return error.InvalidSampling;
     const k = draft_tokens.len;
@@ -621,6 +625,7 @@ pub fn verifySpeculative(
         out_tokens[i] = x;
         if (x == draft_tokens[i]) {
             accepted += 1;
+            if (x == stop_after) return .{ .accepted = accepted, .emitted = accepted };
             if (shaped) try round_hist.record(gpa, x);
         } else {
             return .{ .accepted = accepted, .emitted = accepted + 1 };
@@ -750,6 +755,7 @@ test "sampler: speculative verification (greedy exact accept/reject, bonus, shap
         &rng,
         &scratch,
         &out,
+        abi.no_token,
     );
     try std.testing.expectEqual(@as(usize, 3), all_ok.accepted);
     try std.testing.expectEqual(@as(usize, 4), all_ok.emitted);
@@ -765,6 +771,7 @@ test "sampler: speculative verification (greedy exact accept/reject, bonus, shap
         &rng,
         &scratch,
         &out,
+        abi.no_token,
     );
     try std.testing.expectEqual(@as(usize, 1), partial.accepted);
     try std.testing.expectEqual(@as(usize, 2), partial.emitted);
@@ -788,6 +795,7 @@ test "sampler: speculative verification (greedy exact accept/reject, bonus, shap
             &rng,
             &scratch,
             &hout,
+            abi.no_token,
         );
         try std.testing.expectEqual(@as(usize, 2), hres.accepted);
         try std.testing.expectEqual(@as(usize, 3), hres.emitted);
@@ -812,6 +820,7 @@ test "sampler: speculative verification (greedy exact accept/reject, bonus, shap
             &rng,
             &scratch,
             &sout,
+            abi.no_token,
         );
         try std.testing.expectEqual(@as(usize, 1), sres.accepted);
         try std.testing.expectEqual(@as(usize, 2), sres.emitted);
@@ -858,6 +867,7 @@ test "sampler (#465): sample-and-compare speculative verify matches exact target
                 &verify_rng,
                 &scratch,
                 &out,
+                abi.no_token,
             );
             counts[out[0]] += 1;
             accepted_total += res.accepted;
@@ -898,6 +908,7 @@ test "sampler (#465): sample-and-compare speculative verify matches exact target
                 &verify_rng,
                 &scratch,
                 &out,
+                abi.no_token,
             );
             counts0[out[0]] += 1;
             if (res.emitted >= 2) {
@@ -934,6 +945,7 @@ test "sampler (#465): sample-and-compare speculative verify matches exact target
             &rng,
             &scratch,
             &out,
+            abi.no_token,
         ));
         const empty_bonus_rows = [_][]f32{ &r0, &empty_row };
         try std.testing.expectError(error.EmptyLogits, verifySpeculative(
@@ -945,7 +957,40 @@ test "sampler (#465): sample-and-compare speculative verify matches exact target
             &rng,
             &scratch,
             &out,
+            abi.no_token,
         ));
+    }
+}
+
+test "sampler: speculative verify draws once for each emitted token, also when stop_after ends the round" {
+    const a = std.testing.allocator;
+    const row = [_]f32{ 0.3, 0.1, 0.2, 0.0 };
+    const cfg: abi.Sampling = .{ .temperature = 1.0 };
+    const hist: TokenHistory = .{};
+    var scratch: SamplerScratch = .{};
+    defer scratch.deinit(a);
+
+    for (0..64) |seed| {
+        // The drafts are the tokens that plain sampling gives, so all of them are accepted.
+        var plain_rng = Philox4x32.init(seed);
+        var plain: [4]u32 = undefined;
+        for (&plain) |*t| t.* = try sample(a, &row, cfg, &plain_rng, &scratch);
+
+        for ([_]u32{ 0, 1, 2, 3, abi.no_token }) |stop_after| {
+            const stop = std.mem.indexOfScalar(u32, plain[0..3], stop_after);
+            var flat: [4][4]f32 = @splat(row);
+            const rows = [_][]f32{ &flat[0], &flat[1], &flat[2], &flat[3] };
+            var out: [4]u32 = undefined;
+            var rng = Philox4x32.init(seed);
+            const res = try verifySpeculative(a, plain[0..3], &rows, cfg, &hist, &rng, &scratch, &out, stop_after);
+            try std.testing.expectEqual(if (stop) |i| i + 1 else 3, res.accepted);
+            try std.testing.expectEqual(if (stop) |i| i + 1 else 4, res.emitted);
+            try std.testing.expectEqualSlices(u32, plain[0..res.emitted], out[0..res.emitted]);
+
+            var want_rng = Philox4x32.init(seed);
+            for (0..res.emitted) |_| _ = want_rng.nextUniformF64();
+            try std.testing.expectEqual(want_rng.nextUniformF64(), rng.nextUniformF64());
+        }
     }
 }
 
@@ -995,12 +1040,12 @@ test "sampler (#471): tiny positive temperatures converge to argmax across fast,
             const rows = [_][]f32{ &r0, &r1, &r2 };
             var out: [3]u32 = undefined;
             var rng_ok = Philox4x32.init(0x471_0002);
-            const res_ok = try verifySpeculative(std.testing.allocator, &.{ 0, 0 }, &rows, .{ .temperature = 1e-30 }, &hist, &rng_ok, &scratch, &out);
+            const res_ok = try verifySpeculative(std.testing.allocator, &.{ 0, 0 }, &rows, .{ .temperature = 1e-30 }, &hist, &rng_ok, &scratch, &out, abi.no_token);
             try std.testing.expectEqual(@as(usize, 2), res_ok.accepted);
             try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0 }, out[0..res_ok.emitted]);
 
             var rng_bad = Philox4x32.init(0x471_0002);
-            const res_bad = try verifySpeculative(std.testing.allocator, &.{ 2, 2 }, &rows, .{ .temperature = 1e-30 }, &hist, &rng_bad, &scratch, &out);
+            const res_bad = try verifySpeculative(std.testing.allocator, &.{ 2, 2 }, &rows, .{ .temperature = 1e-30 }, &hist, &rng_bad, &scratch, &out, abi.no_token);
             try std.testing.expectEqual(@as(usize, 0), res_bad.accepted);
             try std.testing.expectEqualSlices(u32, &.{0}, out[0..res_bad.emitted]);
         }
@@ -1028,12 +1073,12 @@ test "sampler (#471): tiny positive temperatures converge to argmax across fast,
             const rows = [_][]f32{ &r0, &r1, &r2 };
             var out: [3]u32 = undefined;
             var rng_ok = Philox4x32.init(0x471_0004);
-            const res_ok = try verifySpeculative(std.testing.allocator, &.{ 2, 2 }, &rows, .{ .temperature = 1e-45 }, &hist, &rng_ok, &scratch, &out);
+            const res_ok = try verifySpeculative(std.testing.allocator, &.{ 2, 2 }, &rows, .{ .temperature = 1e-45 }, &hist, &rng_ok, &scratch, &out, abi.no_token);
             try std.testing.expectEqual(@as(usize, 2), res_ok.accepted);
             try std.testing.expectEqualSlices(u32, &.{ 2, 2, 2 }, out[0..res_ok.emitted]);
 
             var rng_bad = Philox4x32.init(0x471_0004);
-            const res_bad = try verifySpeculative(std.testing.allocator, &.{ 0, 0 }, &rows, .{ .temperature = 1e-45 }, &hist, &rng_bad, &scratch, &out);
+            const res_bad = try verifySpeculative(std.testing.allocator, &.{ 0, 0 }, &rows, .{ .temperature = 1e-45 }, &hist, &rng_bad, &scratch, &out, abi.no_token);
             try std.testing.expectEqual(@as(usize, 0), res_bad.accepted);
             try std.testing.expectEqualSlices(u32, &.{2}, out[0..res_bad.emitted]);
         }
@@ -1107,7 +1152,7 @@ test "sampler (#471): tiny positive temperatures converge to argmax across fast,
             var r1 = row;
             const rows = [_][]f32{ &r0, &r1 };
             var out: [2]u32 = undefined;
-            const res = try verifySpeculative(std.testing.allocator, &.{expected_tok}, &rows, cfg, &hist, &rng_spec, &scratch, &out);
+            const res = try verifySpeculative(std.testing.allocator, &.{expected_tok}, &rows, cfg, &hist, &rng_spec, &scratch, &out, abi.no_token);
             try std.testing.expectEqual(@as(usize, 1), res.accepted);
             try std.testing.expectEqual(expected_tok, out[0]);
         }
@@ -1159,7 +1204,7 @@ test "sampler (#471): direct sample, sampleShaped, and verifySpeculative refuse 
         try std.testing.expectError(error.InvalidSampling, sampleShaped(std.testing.allocator, &shaped_row, cfg, &hist, &rng, &scratch));
         // sampleShaped must fail closed before mutating logits in place.
         try std.testing.expectEqualSlices(f32, &orig, &shaped_row);
-        try std.testing.expectError(error.InvalidSampling, verifySpeculative(std.testing.allocator, &.{2}, &rows, cfg, &hist, &rng, &scratch, &out));
+        try std.testing.expectError(error.InvalidSampling, verifySpeculative(std.testing.allocator, &.{2}, &rows, cfg, &hist, &rng, &scratch, &out, abi.no_token));
     }
 
     // verifySpeculative validates Sampling upfront before checking row lengths.
@@ -1168,6 +1213,6 @@ test "sampler (#471): direct sample, sampleShaped, and verifySpeculative refuse 
     var empty_out: [1]u32 = undefined;
     try std.testing.expectError(
         error.InvalidSampling,
-        verifySpeculative(std.testing.allocator, &.{}, &empty_rows, .{ .temperature = nan }, &hist, &rng, &scratch, &empty_out),
+        verifySpeculative(std.testing.allocator, &.{}, &empty_rows, .{ .temperature = nan }, &hist, &rng, &scratch, &empty_out, abi.no_token),
     );
 }

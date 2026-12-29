@@ -363,7 +363,7 @@ pub const COMMANDS = [_]Spec{
             .{ .name = "--force", .short = "-f", .value = .none },
         },
         .positionals = .{ .names = &.{"[name]"}, .min = 0, .max = 1 },
-        .summary = "Create quickpack.yaml + .quickpack/",
+        .summary = "Create quickpack.yaml, .gitignore, and .quickpack/ (--force overwrites quickpack.yaml and updates .gitignore)",
     },
     .{
         .id = .add,

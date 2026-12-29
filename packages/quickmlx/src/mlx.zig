@@ -6,8 +6,9 @@
 //! Architecture:
 //! - Auto-pipelined single-queue `ActiveStream`: keeps an open `CommandBuffer` + `Encoder` on
 //!   `ctx.queue`, auto-committing asynchronously (`signalSharedEvent` + `commitAsync`, ZERO wait)
-//!   every `N` dispatches (adaptive: default 48 for decode; early-kick 64 then 4096 when CB
-//!   contains a heavy prefill op >= 4M elems)
+//!   by stock MLX's per-chip commit rule (`streamFlushPolicy`, `FlushPolicy.forChip`; graph
+//!   replays use `FlushPolicy.limitFor`), or by the dispatch count that
+//!   `qs_mlx_set_stream_cb_dispatches` sets,
 //!   and on `mlx_eval` / `mlx_async_eval` so GPU executes Layer `k` while CPU encodes Layer `k+1`.
 //! - Host readback (`mlx_array_data_*`, `mlx_array_item_*`) checks the owning box's `write_epoch`
 //!   against the stream's completed/handled epoch: static weights (`write_epoch == 0`) and completed
@@ -8212,9 +8213,8 @@ pub fn mlx_eval(vec: mlx_vector_array) callconv(.c) c_int {
     return 0;
 }
 
-/// Stock MLX `async_eval`: commits ONLY the stream(s) whose open command buffer wrote an array in
-/// `vec`, with no host wait (e.g. flushing Stream 1 after `kickAttentionSplit2` without disturbing
-/// Stream 0's concurrent `attn`/`gdn` encoding, and preserving `draft_overlap.dispatch` CB boundaries).
+/// Stock MLX `async_eval`: commits the open command buffer of the stream if it wrote an array in
+/// `vec`, with no host wait.
 pub fn mlx_async_eval(vec: mlx_vector_array) callconv(.c) c_int {
     if (tls_session != null) return 0;
     if (vec.ctx) |ctx_ptr| {

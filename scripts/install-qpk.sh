@@ -122,14 +122,17 @@ def select_latest_qpk_version(pages):
         raise SystemExit(f'no published qpk-v* release found in {repo}')
     return best[1]
 
+# The flags of qpk itself: CURL_FLAGS and CURL_HEADER_FLAGS in packages/quickpack/src/tools.zig, which say
+# what they are for. scripts/check-installer-curl-flags.py refuses a difference.
+curl_flags = ['-q', '-fsS', '-g', '-L', '--connect-timeout', '30', '--speed-limit', '1024', '--speed-time', '60']
+curl_header_flags = ['-i', '--suppress-connect-headers']
+
 def curl_download(url, out_path, label, headers=(), include_headers=False):
     # Do NOT pass `--retry` to curl: curl 8.14.1 (macOS 27.3) swallows non-retryable
     # transfer errors (18 truncated body, 22 HTTP 404/4xx, 33, 63) and exits 0.
-    # The time limits are those of qpk (CURL_FLAGS in tools.zig): without them a stalled server hangs the run.
-    cmd = ['curl', '-q', '-fsSL', '--proto', '=https', '-w', '%{http_code}',
-           '--connect-timeout', '30', '--speed-limit', '1024', '--speed-time', '60']
+    cmd = ['curl', *curl_flags, '--proto', '=https', '-w', '%{http_code}']
     if include_headers:
-        cmd.append('-i')
+        cmd.extend(curl_header_flags)
     for h in headers:
         cmd.extend(['-H', h])
     cmd.extend(['-o', str(out_path), url])
@@ -1034,8 +1037,14 @@ with stage_dir() as tmp:
     proof = json.loads(verified('provenance.json').read_text())
     if (proof['repository'], proof['tag'], proof['zig']) != (repo, tag, zig_version):
         raise SystemExit('release provenance mismatch')
-    flavor = 'source' if args.from_source else target
-    archive = verified(f'qpk-{version}-{flavor}.tar.gz')
+    name = f'qpk-{version}-{target}.tar.gz'
+    if args.from_source:
+        # The signed list names the source archive: quickpack-<version>-... from 0.7.0 on, qpk-<version>-... before.
+        sources = [n for n in (f'quickpack-{version}-source.tar.gz', f'qpk-{version}-source.tar.gz') if n in hashes]
+        if len(sources) != 1:
+            raise SystemExit(f'expected one source archive in the release, found {len(sources)}')
+        name = sources[0]
+    archive = verified(name)
     if args.from_source:
         commit = proof.get('commit')
         if not isinstance(commit, str) or not re.fullmatch(r'[0-9a-fA-F]{40}|[0-9a-fA-F]{64}', commit):

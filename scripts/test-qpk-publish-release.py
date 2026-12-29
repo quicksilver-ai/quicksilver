@@ -575,6 +575,24 @@ def main():
         assert r_br.returncode != 0 and "default branch is 'main'" in r_br.stderr
         print("PASS T1d: non-default branch fails closed")
 
+        # ── T1d2: main moved after the checkout: HEAD is still on it, so the next check (gh) is reached (#2023) ──
+        mover = os.path.join(work, "mover")
+        run_cmd(["git", "clone", "-q", remote_dir, mover])
+        run_cmd(["git", "-c", "user.name=Mover", "-c", "user.email=mover@example.invalid", "-c", "commit.gpgsign=false",
+                 "commit", "-q", "--allow-empty", "-m", "main moves on"], cwd=mover)
+        run_cmd(["git", "push", "-q", "origin", "main"], cwd=mover)
+        no_gh_bin = os.path.join(work, "no-gh-bin")
+        os.makedirs(no_gh_bin)
+        with open(os.path.join(no_gh_bin, "gh"), "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        os.chmod(os.path.join(no_gh_bin, "gh"), 0o755)
+        r_moved = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-a"], cwd=repo_dir,
+                          env={**base_env, "PATH": no_gh_bin + ":" + base_env["PATH"]}, check=False)
+        run_cmd(["git", "push", "-q", "--force", "origin", "main"], cwd=repo_dir)
+        assert r_moved.returncode != 0 and "`gh` CLI is required" in r_moved.stderr, r_moved.stderr
+        assert "is not on" not in r_moved.stderr, r_moved.stderr
+        print("PASS T1d2: a main that moved after the checkout is fetched before the comparison")
+
         # ── T1e: OpenSSL PEM key refused on third-party repo (#1867), OpenSSH key publishes pkg-a ──
         r_pem_chk = run_cmd(
             [qpk, "publish", "--check", "--package", "pkg-a", "--sign-key", sign_priv],
@@ -661,6 +679,7 @@ def main():
             f.write(orig_bytes + b"TAMPERED")
         r_tamper = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-qpk"], cwd=repo_dir, env=base_env, check=False)
         assert r_tamper.returncode != 0 and "digest differs" in r_tamper.stderr
+        assert "delete the draft release 'qpk-v0.3.0', then publish again" in r_tamper.stderr, r_tamper.stderr
         assert state.releases["qpk-v0.3.0"]["isDraft"] is True
         # Restore original bytes
         with open(rel_qpk_src, "wb") as f:
@@ -2938,20 +2957,23 @@ def main():
         run_cmd(["git", "commit", "-m", "add pkg-so-pb and pkg-so-missing for #1784 PR B"], cwd=repo_dir)
         run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
 
-        def make_so_prebuilt(pkg_name: str, bin_rel: str, manifest_text: str):
+        def make_so_prebuilt(pkg_name: str, bin_rel: str, manifest_text: str, files={}):
             st_dir = os.path.join(work, f"so-pb-stage-{pkg_name}-{hashlib.sha256(manifest_text.encode()).hexdigest()[:8]}")
             os.makedirs(os.path.join(st_dir, os.path.dirname(bin_rel)), exist_ok=True)
             with open(os.path.join(st_dir, "quickpack.yaml"), "w") as f:
                 f.write(manifest_text)
             with open(os.path.join(st_dir, "LICENSE"), "w") as f:
                 f.write(APACHE_TEXT)
+            for rel, text in files.items():
+                with open(os.path.join(st_dir, rel), "w") as f:
+                    f.write(text)
             bpath = os.path.join(st_dir, bin_rel)
             shutil.copyfile(os.path.join(pb_stage, "zig-out/bin/pkg-prebuilt-cli"), bpath)
             os.chmod(bpath, 0o755)
             bsha = hashlib.sha256(open(bpath, "rb").read()).hexdigest()
             aname = f"{pkg_name}-0.1.0-{host_plat}.tar.gz"
             atar = os.path.join(st_dir, aname)
-            run_cmd(["tar", "-C", st_dir, "-czf", atar, "LICENSE", "quickpack.yaml", bin_rel])
+            run_cmd(["tar", "-C", st_dir, "-czf", atar, "LICENSE", "quickpack.yaml", bin_rel, *files])
             asha = hashlib.sha256(open(atar, "rb").read()).hexdigest()
             mobj = {
                 "schema": 1,
@@ -2982,6 +3004,18 @@ def main():
         )
         assert r_bad_pub.returncode != 0 and "source_only: true" in r_bad_pub.stderr and "untagged-build-lib" in r_bad_pub.stderr, (
             f"B2 publish --check must refuse non-source_only publish:false sibling: rc={r_bad_pub.returncode}\n{r_bad_pub.stderr}"
+        )
+
+        # An archive must hold each file that its manifest names for a dependency that users install.
+        no_file_tar, no_file_meta = make_so_prebuilt("pkg-so-pb", "bin/so-tool", so_manifest + "    patches: [gone.patch]\n")
+        r_no_file = run_cmd(
+            [qpk, "publish", "--check", "--package", "pkg-so-pb", "--asset", f"{no_file_tar}={no_file_meta}"],
+            cwd=repo_dir,
+            env=base_env,
+            check=False,
+        )
+        assert r_no_file.returncode != 0 and "names the file 'gone.patch'" in r_no_file.stderr, (
+            f"publish --check must refuse an archive without a named file: rc={r_no_file.returncode}\n{r_no_file.stderr}"
         )
 
         # Publish pkg-so-rt (runtime dep signed with ssh_sign_priv so demo trust verifies both).
@@ -3663,11 +3697,17 @@ def main():
         both_yaml = (
             "package:\n  name: pkg-layout-both\n  version: 0.1.0\n  kind: lib\n  license: Apache-2.0\n"
             "bin:\n  both-tool: bin/both-tool\n"
+            # The files that it names for its dependency are its own on both machines.
+            "libs:\n  pkg-layout-pr:\n    source: github\n    repo: demo/monorepo\n    subdir: packages/pkg-layout-pr\n"
+            "    version: \"^0.1.0\"\n    endpoints: [cpu]\n    patches: [fix.patch]\n"
         )
+        both_files = {"fix.patch": "--- a/origin.txt\n+++ b/origin.txt\n@@ -1 +1 @@\n-real-package-root\n+patched-by-both\n"}
         pdir_both = os.path.join(repo_dir, "packages/pkg-layout-both")
         os.makedirs(pdir_both)
         with open(os.path.join(pdir_both, "quickpack.yaml"), "w") as f:
             f.write(both_yaml)
+        with open(os.path.join(pdir_both, "fix.patch"), "w") as f:
+            f.write(both_files["fix.patch"])
         run_cmd(["git", "add", "-A"], cwd=repo_dir)
         run_cmd(["git", "commit", "-m", "add pkg-layout-both"], cwd=repo_dir)
         run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
@@ -3675,7 +3715,7 @@ def main():
         run_cmd(["tar", "-C", repo_dir, "-czf", both_src, "LICENSE", "quickpack.yaml", "packages/pkg-layout-both", "packages/pkg-layout-helper"])
 
         # A ready-built archive with another quickpack.yaml is refused.
-        bad_tar, bad_meta = make_so_prebuilt("pkg-layout-both", "bin/both-tool", both_yaml + "scripts:\n  extra: echo extra\n")
+        bad_tar, bad_meta = make_so_prebuilt("pkg-layout-both", "bin/both-tool", both_yaml + "scripts:\n  extra: echo extra\n", both_files)
         r_bad_both = run_cmd(
             [
                 qpk, "publish", "--check", "--package", "pkg-layout-both",
@@ -3687,7 +3727,7 @@ def main():
         )
         assert r_bad_both.returncode != 0 and "differs from the package's quickpack.yaml" in r_bad_both.stderr, r_bad_both.stderr
 
-        both_tar, both_meta = make_so_prebuilt("pkg-layout-both", "bin/both-tool", both_yaml)
+        both_tar, both_meta = make_so_prebuilt("pkg-layout-both", "bin/both-tool", both_yaml, both_files)
         run_cmd(
             [
                 qpk, "publish", "--apply", "--yes", "--package", "pkg-layout-both",
@@ -3728,10 +3768,13 @@ def main():
             assert locked == lock_text("c"), f"{case}: the lock depends on the machine:\n--- A ---\n{locked}\n--- C ---\n{lock_text('c')}"
             assert "adapter: monorepo_closure" in locked, locked
             # The scan accepts the declared program of a ready-built package, as the install did (#1958).
-            for step in (["install", "--frozen"], ["verify"], ["install", "--frozen"], ["install"], ["verify"], ["scan", ".quickpack"]):
+            for step in (["install", "--frozen"], ["verify"], ["install", "--frozen"], ["install"], ["verify"], ["lock"], ["scan", ".quickpack"]):
                 for host, (project, env) in hosts.items():
                     run_cmd([qpk, *step, "--endpoint", "cpu"], cwd=project, env=env)
                     assert lock_text(host) == locked, f"{case}: qpk {' '.join(step)} on {host} changed the lock:\n{lock_text(host)}"
+            for host, (project, env) in hosts.items():
+                with open(os.path.join(project, ".quickpack/libs/pkg-layout-pr/origin.txt")) as f:
+                    assert f.read() == "patched-by-both\n", f"{case}: {host} has not applied the patch of the package"
             slot = ".quickpack/libs/pkg-layout-both"
             assert os.path.isfile(os.path.join(hosts["a"][0], slot, "bin/both-tool")), "A did not take the ready-built archive"
             assert os.path.isdir(os.path.join(hosts["c"][0], slot, "packages/pkg-layout-helper")), "C did not take the source archive"
@@ -3763,7 +3806,8 @@ def main():
         os.makedirs(os.path.join(empty_stage, "packages/pkg-layout-cl/extra-empty-dir"), exist_ok=True)
         shutil.copyfile(os.path.join(repo_dir, "LICENSE"), os.path.join(empty_stage, "LICENSE"))
         shutil.copyfile(os.path.join(pdir_cl, "quickpack.yaml"), os.path.join(empty_stage, "packages/pkg-layout-cl/quickpack.yaml"))
-        empty_tar = os.path.join(work, "pkg-layout-cl-empty-source.tar.gz")
+        empty_tar = os.path.join(empty_stage + "-out", "pkg-layout-cl-0.1.0-source.tar.gz")
+        os.makedirs(empty_stage + "-out")
         run_cmd(["tar", "-C", empty_stage, "-czf", empty_tar, "."])
         r_empty_chk = run_cmd(
             [qpk, "publish", "--check", "--package", "pkg-layout-cl", "--source-archive", empty_tar],

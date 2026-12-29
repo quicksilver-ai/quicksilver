@@ -14,8 +14,12 @@ ROCm/plasm (https://github.com/ROCm/plasm)
 Commit: 63fd4bb1407148209e4ceb8939e872fa95b6218f
 Source: arch/gfx1151/engines/qwen4ctx/gen_pf.py
         arch/gfx1151/engines/qwen4ctx/gen_pf_hc.py
-Files:  kernels/gfx1151/{pf_gdn_scan_h,pf_conv_c,pf_hc_cn,pf_hc_silu,pf_misc_ple_gate,pf_misc_ple_conv,pf_misc_rowdot,pf_misc_rowcopy}.s
-        kernels/gfx1201/{pf_conv_c,pf_misc_ple_gate,pf_misc_ple_conv,pf_misc_rowdot,pf_misc_rowcopy}.s
+        arch/gfx1151/engines/qwen4ctx/gen_dec.py
+        arch/gfx1201/engines/qwen4/kernels/k_{delta128_b4_fast,hc_comb_norm,hc_norm}.asm
+Files:  kernels/gfx1151/{pf_gdn_scan_h,pf_conv_c,pf_hc_cn,pf_hc_silu,pf_misc_ple_gate,pf_misc_ple_conv,pf_misc_rowdot,pf_misc_rowcopy,pf_misc_mtp_pack,k_dec_hc_comb_norm,k_dec_hc_norm,k_delta128_b4_fast}.s
+        kernels/gfx1201/{pf_conv_c,pf_misc_ple_gate,pf_misc_ple_conv,pf_misc_rowdot,pf_misc_rowcopy,pf_misc_mtp_pack}.s
+        kernels/gfx1201/{k_hc_comb_norm,k_hc_norm}.s (byte-exact lifted for gfx1201)
+        kernels/gfx1201/k_delta128_b4_fast.s (ported from gfx1201 upstream; 134 same-bank VOPD pairs expanded 1:1 for ROCm LLVM assembler)
 Copyright (C) 2026 Advanced Micro Devices, Inc.
 Licensed under the MIT License (same terms below).
 

@@ -2312,6 +2312,53 @@ test "quickdraft.rounds (#1100 PR2): chooseRows 2% tie, Timing/Ladder/parseFixed
     try std.testing.expectError(qd.DepthBoundsError.NotADepth, qd.DepthBounds.parseDepth("0", 8));
 }
 
+test "quickdraft.session: draft_tie sets the draft choice only, default 2 %" {
+    // At 0.9 acceptance 4 drafts have 1 % more tokens per ms than 3: 4.0951 / 11.79 against 3.439 / 10.
+    const lad = try qd.RoundLadder.parseFixed("6;6/7/8/9/10.1/11/12/13/14/15/16/17/18/19/20/21;7/8/9/10/11.79");
+    const cases = [_]struct { tie: ?f32, drafts: u32 }{
+        .{ .tie = null, .drafts = 3 },
+        .{ .tie = qd.rounds.ROW_TIE, .drafts = 3 },
+        .{ .tie = 0.005, .drafts = 4 },
+        .{ .tie = 0, .drafts = 4 },
+    };
+    for ([_]qd.CopyRule{ .copy_stats, .mtp_lookup }) |rule| {
+        for (cases) |case| {
+            var cfg: qd.RoundSessionConfig = .{
+                .prompt_len = 4,
+                .max_tokens = 64,
+                .context_window = 256,
+                .raw_block = 5,
+                .first_token = 7,
+                .ladder = lad,
+                .copy_rule = rule,
+            };
+            if (case.tie) |t| cfg.draft_tie = t;
+            var sess = try qd.RoundSession.init(std.testing.allocator, cfg);
+            defer sess.deinit();
+            const plan = try sess.planRound();
+            try std.testing.expectEqual(case.drafts, plan.draft.cap);
+        }
+    }
+
+    // The copy choice keeps 2 %: 4 copied tokens at 0.9 have 1.8 % more tokens per ms than 3.
+    var copy_lad = lad;
+    copy_lad.copies[3] = 9;
+    copy_lad.copies[4] = 10.53;
+    const strict: qd.RoundController = .{ .ladder = copy_lad, .acc = .{ .prior = 0.9 }, .draft_tie = 0 };
+    try std.testing.expectEqual(@as(u32, 4), strict.copied(qd.CopyStats.STRONG, 4).rows);
+    try std.testing.expectEqual(@as(u32, 5), strict.drafted(4).rows);
+
+    for ([_]f32{ -0.01, 1, std.math.nan(f32), std.math.inf(f32) }) |bad| {
+        try std.testing.expectError(qd.SessionError.InvalidConfig, qd.RoundSession.init(std.testing.allocator, .{
+            .prompt_len = 4,
+            .max_tokens = 64,
+            .context_window = 256,
+            .ladder = lad,
+            .draft_tie = bad,
+        }));
+    }
+}
+
 // ── 9. #1100 PR 3: Acceptance Modes, Lazy Stochastic Verify & RoundSession ──
 
 test "quickdraft.verify (#1100 PR3): AcceptanceMode (exact default, opt-in typical/tokenv3, copy stays exact) and verifyTreeStochasticLazy parity" {
@@ -3129,4 +3176,725 @@ test "quickdraft.c_abi (PR 5): additive ABI v3 layout pins, controllers, pool re
     try std.testing.expectEqual(@as(i32, 301), commit2.emitted_tokens[0]);
     try std.testing.expectEqual(c.QD_FINISH_LENGTH, commit2.finish_reason);
     try std.testing.expect(!c.qd_round_session_is_active(sess));
+}
+
+// ── 11. mlx-serve mtp_lookup.zig Passage + copyAfter + RoundSession copy-gate tests ──
+
+fn expectCopy4(idx: *qd.SuffixIndex, t1: u32, want: []const u32) !void {
+    const m = idx.copyAfter(t1, 4, qd.lookup.MIN_SUFFIX);
+    try std.testing.expectEqualSlices(u32, want, if (m) |x| x.draft else &.{});
+}
+
+fn quotingIndex(passage: []const u32) !qd.SuffixIndex {
+    var idx = qd.SuffixIndex.init(std.testing.allocator);
+    errdefer idx.deinit();
+    const quote = [qd.lookup.MIN_SUFFIX]u32{ 10, 11, 12, 13, 14, 15, 16, 17 };
+    try idx.extend(&quote);
+    try idx.extend(passage);
+    try idx.extend(quote[0 .. quote.len - 1]);
+    return idx;
+}
+
+test "quickdraft.lookup copy: a replaced token is learned from two that agree, used from then on, dropped when the old one returns" {
+    var idx = try quotingIndex(&.{ 1, 7, 2, 3, 7, 4, 7, 5, 7, 6, 8, 9 });
+    defer idx.deinit();
+    try expectCopy4(&idx, 17, &.{ 1, 7, 2, 3 });
+    try idx.extend(&.{ 17, 1 });
+    try expectCopy4(&idx, 70, &.{});
+    try idx.extend(&.{70});
+    try expectCopy4(&idx, 2, &.{});
+    try std.testing.expect(!idx.copying());
+    try idx.extend(&.{2});
+    try expectCopy4(&idx, 3, &.{ 70, 4, 70, 5 });
+    // A round may ask twice.
+    try expectCopy4(&idx, 3, &.{ 70, 4, 70, 5 });
+    try idx.extend(&.{ 3, 70, 4 });
+    try std.testing.expect(idx.copying());
+    try expectCopy4(&idx, 7, &.{ 5, 7, 6, 8 });
+    try idx.extend(&.{ 7, 5 });
+    try expectCopy4(&idx, 7, &.{ 6, 8, 9, 10 });
+}
+
+test "quickdraft.lookup copy: the new token next to its second use counts as agreement" {
+    var idx = try quotingIndex(&.{ 7, 2, 7, 3, 7, 4 });
+    defer idx.deinit();
+    try expectCopy4(&idx, 17, &.{ 7, 2, 7, 3 });
+    try idx.extend(&.{ 17, 70, 2 });
+    try expectCopy4(&idx, 70, &.{ 3, 70, 4, 10 });
+}
+
+test "quickdraft.lookup copy: a deletion before a run of one token teaches no replacement" {
+    var idx = try quotingIndex(&.{ 7, 2, 2, 2, 3, 4 });
+    defer idx.deinit();
+    try expectCopy4(&idx, 17, &.{ 7, 2, 2, 2 });
+    try idx.extend(&.{ 17, 2, 2, 2, 3 });
+    try std.testing.expectEqual(@as(usize, 0), idx.replaced.count());
+}
+
+test "quickdraft.lookup copy: a passage found again drops a replacement its own token takes back" {
+    var idx = try quotingIndex(&.{ 7, 7, 1, 2 });
+    defer idx.deinit();
+    try idx.replaced.put(std.testing.allocator, 7, 70);
+    try idx.extend(&.{17});
+    try std.testing.expectEqualSlices(u32, &.{ 7, 1, 2, 10 }, idx.copyAfter(7, 4, qd.lookup.MIN_SUFFIX).?.draft);
+}
+
+test "quickdraft.lookup copy: an insertion, a deletion and two changes in a row end the copy and teach nothing" {
+    for ([_][3]u32{ .{ 99, 1, 2 }, .{ 2, 3, 4 }, .{ 98, 99, 3 } }) |reply| {
+        var idx = try quotingIndex(&.{ 1, 2, 3, 4, 5, 6 });
+        defer idx.deinit();
+        try expectCopy4(&idx, 17, &.{ 1, 2, 3, 4 });
+        try idx.extend(&.{17});
+        try idx.extend(reply[0..2]);
+        try expectCopy4(&idx, reply[2], &.{});
+        try std.testing.expect(idx.passage.at == null and idx.replaced.count() == 0);
+    }
+}
+
+test "quickdraft.lookup copy: a followed passage agrees further back with each token" {
+    var idx = try quotingIndex(&.{ 1, 2, 3, 4, 5, 6, 7, 8, 9 });
+    defer idx.deinit();
+    try std.testing.expectEqual(qd.lookup.MIN_SUFFIX, idx.copyAfter(17, 4, qd.lookup.MIN_SUFFIX).?.suffix);
+    try std.testing.expectEqual(@as(?qd.SuffixMatch, null), idx.copyAfter(17, 4, qd.lookup.MIN_SUFFIX + 1));
+    // The replaced 1 is in the count, so no exact occurrence goes back that far.
+    try idx.extend(&.{ 17, 91, 2, 3, 4, 5, 6 });
+    try std.testing.expectEqual(@as(?qd.SuffixMatch, null), idx.copyAfter(7, 4, qd.lookup.STRONG_SUFFIX));
+    try idx.extend(&.{7});
+    try std.testing.expectEqual(qd.lookup.STRONG_SUFFIX, idx.copyAfter(8, 4, qd.lookup.STRONG_SUFFIX).?.suffix);
+}
+
+test "quickdraft.session: MIN_SUFFIX=8, decoupled copy_max_drafts > native_block, Passage replay parity, and EMA gate pruning" {
+    // 1. MIN_SUFFIX=8 match with raw_block=5 (4 MTP drafts) can copy up to copy_max_drafts=7 (and 14 on strong).
+    {
+        var lad = try qd.RoundLadder.parseFixed(
+            "10.0;10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25;12,13,14,15,16",
+        );
+        // Leave slots 8..14 untimed (+inf) to verify suffix=8 caps at MAX_DRAFT=7 and uses timed copies[7].
+        for (8..qd.rounds.MAX_ROWS) |k| lad.copies[k] = std.math.inf(f32);
+
+        // Prompt has 8-token match [100..107] followed by [200..215], ending with [100..106]; anchor=107 completes suffix=8.
+        var prompt: [31]u32 = undefined;
+        for (0..8) |i| prompt[i] = @intCast(100 + i);
+        for (0..16) |i| prompt[8 + i] = @intCast(200 + i);
+        for (0..7) |i| prompt[24 + i] = @intCast(100 + i);
+
+        var sess = try qd.RoundSession.init(std.testing.allocator, .{
+            .prompt_len = 31,
+            .max_tokens = 64,
+            .context_window = 1024,
+            .raw_block = 5, // native_block = 4 MTP drafts
+            .copy_rule = .mtp_lookup,
+            .copy_max_drafts = 14, // asks up to 14, but ladder only timed up to 7
+            .first_token = 107,
+            .ladder = lad,
+            .prompt_tokens = &prompt,
+            .defer_prompt_index = false,
+        });
+        defer sess.deinit();
+
+        const p1 = try sess.planRound();
+        try std.testing.expect(p1 == .copy);
+        try std.testing.expectEqual(@as(u32, 8), p1.copy.suffix);
+        // Ordinary match (suffix=8 < 16) caps at MAX_DRAFT=7 (> native_block=4!).
+        try std.testing.expectEqual(@as(u32, 7), p1.copy.drafts);
+
+        // Default `.copy_stats` keeps the exact pre-PR behavior (requires STRONG_SUFFIX=16, stateless matchBest):
+        // the exact same suffix=8 prompt must NOT copy and must NOT engage Passage!
+        var default_sess = try qd.RoundSession.init(std.testing.allocator, .{
+            .prompt_len = 31,
+            .max_tokens = 64,
+            .context_window = 1024,
+            .raw_block = 5,
+            .first_token = 107,
+            .ladder = lad,
+            .prompt_tokens = &prompt,
+            .defer_prompt_index = false,
+        });
+        defer default_sess.deinit();
+        const dp1 = try default_sess.planRound();
+        try std.testing.expect(dp1 == .draft);
+        try std.testing.expect(default_sess.lookup.passage.at == null);
+    }
+
+    // 2. Weak copy rounds are pruned when lookup_ema drops below mtp_ema rate; driftStep recovers later.
+    {
+        const lad = try qd.RoundLadder.parseFixed(
+            "10.0;10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25;12,13,14,15,16",
+        );
+        var prompt: [31]u32 = undefined;
+        for (0..8) |i| prompt[i] = @intCast(100 + i);
+        for (0..16) |i| prompt[8 + i] = @intCast(200 + i);
+        for (0..7) |i| prompt[24 + i] = @intCast(100 + i);
+
+        var sess = try qd.RoundSession.init(std.testing.allocator, .{
+            .prompt_len = 31,
+            .max_tokens = 64,
+            .context_window = 1024,
+            .raw_block = 5,
+            .copy_rule = .mtp_lookup,
+            .copy_max_drafts = 7,
+            .first_token = 107,
+            .ladder = lad,
+            .prompt_tokens = &prompt,
+            .defer_prompt_index = false,
+        });
+        defer sess.deinit();
+
+        // Simulate strong MTP EMA (3.8 accepted / 16ms = 0.30 tok/ms) vs weak lookup EMA (1.0 accepted / 13ms = 0.15 tok/ms).
+        sess.mtp_ema = 3.8;
+        sess.lookup_ema = 1.0;
+        sess.lookup_streak = false;
+        const p = try sess.planRound();
+        try std.testing.expect(p == .draft);
+        try std.testing.expectEqual(@as(u32, 4), p.draft.cap);
+    }
+
+    // 3. Exact greedy token parity with plain decode across a copied passage containing a renamed token.
+    {
+        const lad = try qd.RoundLadder.parseFixed(
+            "10.0;10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25;12,13,14,15,16",
+        );
+        // Prompt: [10..17] + [1, 7, 2, 3, 7, 4, 7, 5, 7, 6, 8, 9] + [10..16]
+        const prompt = [_]u32{
+            10, 11, 12, 13, 14, 15, 16, 17,
+            1,  7,  2,  3,  7,  4,  7,  5,
+            7,  6,  8,  9,  10, 11, 12, 13,
+            14, 15, 16,
+        };
+        // Ground-truth reply renames 7 -> 70 throughout the copied span:
+        const target = [_]i32{ 17, 1, 70, 2, 3, 70, 4, 70, 5, 70, 6, 8, 9, 999 };
+
+        var sess = try qd.RoundSession.init(std.testing.allocator, .{
+            .prompt_len = prompt.len,
+            .max_tokens = 32,
+            .context_window = 1024,
+            .raw_block = 5,
+            .copy_rule = .mtp_lookup,
+            .copy_max_drafts = 7,
+            .first_token = target[0],
+            .eos_tokens = &.{999},
+            .ladder = lad,
+            .prompt_tokens = &prompt,
+            .defer_prompt_index = false,
+        });
+        defer sess.deinit();
+
+        var emitted: std.ArrayList(i32) = .empty;
+        defer emitted.deinit(std.testing.allocator);
+        try emitted.append(std.testing.allocator, target[0]);
+        var idx: usize = 0; // index of current anchor in `target`
+        while (sess.isActive()) {
+            const plan = try sess.planRound();
+            switch (plan) {
+                .plain => {
+                    idx += 1;
+                    const cp = try sess.commitPlain(target[idx], &.{999});
+                    try emitted.appendSlice(std.testing.allocator, cp.emittedTokens());
+                },
+                .copy => |cp| {
+                    var argmax: [qd.rounds.MAX_ROWS]i32 = undefined;
+                    const rows: usize = cp.tree.len;
+                    for (0..rows) |r| {
+                        argmax[r] = if (idx + 1 + r < target.len) target[idx + 1 + r] else 999;
+                    }
+                    const vr = try qd.verifyGreedy(&cp.tree, argmax[0..rows]);
+                    const commit_p = try sess.commitVerifyResult(&plan, &vr, cp.drafts, &.{999});
+                    try emitted.appendSlice(std.testing.allocator, commit_p.emittedTokens());
+                    idx += 1 + commit_p.accepted_drafts;
+                },
+                .draft => |dr| {
+                    // Simulate MTP guessing wrong token (0) so only anchor commits + bonus token advances by 1.
+                    var d_toks: [qd.rounds.MAX_DRAFTS]i32 = @splat(0);
+                    const tree = try qd.TreeDraft.fromLinearDraft(sess.anchor, d_toks[0..dr.cap]);
+                    var argmax: [qd.rounds.MAX_ROWS]i32 = @splat(0);
+                    argmax[0] = target[idx + 1];
+                    const vr = try qd.verifyGreedy(&tree, argmax[0..tree.len]);
+                    const commit_p = try sess.commitVerifyResult(&plan, &vr, dr.cap, &.{999});
+                    try emitted.appendSlice(std.testing.allocator, commit_p.emittedTokens());
+                    idx += 1 + commit_p.accepted_drafts;
+                },
+            }
+        }
+        // All 13 non-EOS tokens match plain decode exactly, and EOS (999) terminates with `.stop`.
+        try std.testing.expectEqualSlices(i32, target[0 .. target.len - 1], emitted.items);
+        try std.testing.expectEqual(qd.FinishReason.stop, sess.finish_reason);
+        // Passage rename tracking must fire >= 2 copy rounds (initial copy + renamed continuation)!
+        try std.testing.expect(sess.copy_rounds >= 2);
+        try std.testing.expect(sess.spec_rounds < target.len - 1);
+    }
+
+    // 4. Strong suffix (>= 16) + full-accept streak escalates copy width to MAX_DRAFT_STRONG = 14 even when raw_block = 5.
+    {
+        const lad = try qd.RoundLadder.parseFixed(
+            "10.0;10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25;12,13,14,15,16",
+        );
+        // Prompt: [100..115] (16 tokens) + [200..223] (24 tokens) + [100..114] (15 tokens)
+        var prompt: [55]u32 = undefined;
+        for (0..16) |i| prompt[i] = @intCast(100 + i);
+        for (0..24) |i| prompt[16 + i] = @intCast(200 + i);
+        for (0..15) |i| prompt[40 + i] = @intCast(100 + i);
+
+        var sess = try qd.RoundSession.init(std.testing.allocator, .{
+            .prompt_len = 55,
+            .max_tokens = 64,
+            .context_window = 1024,
+            .raw_block = 5, // 4 MTP drafts
+            .copy_rule = .mtp_lookup,
+            .copy_max_drafts = 14,
+            .first_token = 115,
+            .ladder = lad,
+            .prompt_tokens = &prompt,
+            .defer_prompt_index = false,
+        });
+        defer sess.deinit();
+
+        // First copy round (not on streak): sized = ceil(7.0) + 2 = 9.
+        const p1 = try sess.planRound();
+        try std.testing.expect(p1 == .copy);
+        try std.testing.expectEqual(@as(u32, 16), p1.copy.suffix);
+        try std.testing.expectEqual(@as(u32, 9), p1.copy.drafts);
+
+        // Full accept of all 9 drafts sets lookup_streak = true -> next round escalates to MAX_DRAFT_STRONG = 14!
+        const acc9 = [_]i32{ 200, 201, 202, 203, 204, 205, 206, 207, 208 };
+        _ = try sess.commitSpec(&p1, &acc9, 209, 9, &.{});
+        try std.testing.expect(sess.lookup_streak);
+
+        const p2 = try sess.planRound();
+        try std.testing.expect(p2 == .copy);
+        try std.testing.expectEqual(@as(u32, 26), p2.copy.suffix);
+        try std.testing.expectEqual(qd.lookup.MAX_DRAFT_STRONG, p2.copy.drafts);
+    }
+
+    // 5. Upstream `mlx-serve` `mtp/chain.zig:341-354` replay parity:
+    //    `RoundSession(.mtp_lookup)` produces the exact same `k` at every round as calling
+    //    `lookup.gate()` directly with upstream's EMAs (`lookup_ema=7.0`, `mtp_ema=0.0`,
+    //    `streak=false`), `remaining = budget`, and untimed `+inf` slots falling back to
+    //    `verifyCost(k+1) * unit`.
+    {
+        var lad = try qd.RoundLadder.parseFixed(
+            "10.0;10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25;12,13,14,15,16",
+        );
+        // Leave copy widths 8..14 untimed (+inf) so gate uses its built-in `verifyCost * unit` fit.
+        for (8..qd.rounds.MAX_ROWS) |k| lad.copies[k] = std.math.inf(f32);
+
+        // Prompt: [100..115] (16 tokens) + [200..239] (40 tokens) + [100..114] (15 tokens)
+        var prompt: [71]u32 = undefined;
+        for (0..16) |i| prompt[i] = @intCast(100 + i);
+        for (0..40) |i| prompt[16 + i] = @intCast(200 + i);
+        for (0..15) |i| prompt[56 + i] = @intCast(100 + i);
+
+        var sess = try qd.RoundSession.init(std.testing.allocator, .{
+            .prompt_len = 71,
+            .max_tokens = 64,
+            .context_window = 1024,
+            .raw_block = 5, // native_block = 4
+            .copy_rule = .mtp_lookup,
+            .copy_max_drafts = qd.lookup.MAX_DRAFT_STRONG, // verify can run up to 14
+            .first_token = 115,
+            .ladder = lad,
+            .prompt_tokens = &prompt,
+            .defer_prompt_index = false,
+        });
+        defer sess.deinit();
+
+        // Independent shadow of upstream `mlx-serve` `mtp/chain.zig` state:
+        var ref_idx = qd.SuffixIndex.init(std.testing.allocator);
+        defer ref_idx.deinit();
+        try ref_idx.extend(&prompt);
+        var ref_lookup_ema: f32 = @floatFromInt(qd.lookup.MAX_DRAFT);
+        var ref_mtp_ema: f32 = 0.0;
+        var ref_streak: bool = false;
+        var ref_costs: qd.LookupCosts = .{ .mtp_ms = lad.drafts[4] };
+        for (1..8) |k| ref_costs.lookup_ms[k] = lad.copies[k]; // 8..14 stay null -> verifyCost fit
+
+        // Round 1 (cold mtp_ema=0, suffix=16, untimed k=9 -> verifyCost fit):
+        const m1 = ref_idx.copyAfter(115, qd.lookup.MAX_DRAFT_STRONG, qd.lookup.MIN_SUFFIX);
+        const want_k1 = qd.lookup.gate(m1, sess.roundBudget(), ref_lookup_ema, ref_mtp_ema, 4, ref_streak, ref_costs);
+        const p1 = try sess.planRound();
+        try std.testing.expectEqual(@as(u32, 9), want_k1);
+        try std.testing.expect(p1 == .copy);
+        try std.testing.expectEqual(want_k1, p1.copy.drafts);
+
+        // Full accept of all 9 drafts -> streak=true, commit [115, 200..208], next anchor=209:
+        const acc1 = [_]i32{ 200, 201, 202, 203, 204, 205, 206, 207, 208 };
+        _ = try sess.commitSpec(&p1, &acc1, 209, 9, &.{});
+        try ref_idx.extend(&.{ 115, 200, 201, 202, 203, 204, 205, 206, 207, 208 });
+        ref_streak = true;
+        ref_lookup_ema = qd.lookup.emaStep(ref_lookup_ema, 9);
+
+        // Round 2 (streak=true, untimed k=14 -> verifyCost fit escalates to MAX_DRAFT_STRONG=14):
+        const m2 = ref_idx.copyAfter(209, qd.lookup.MAX_DRAFT_STRONG, qd.lookup.MIN_SUFFIX);
+        const want_k2 = qd.lookup.gate(m2, sess.roundBudget(), ref_lookup_ema, ref_mtp_ema, 4, ref_streak, ref_costs);
+        const p2 = try sess.planRound();
+        try std.testing.expectEqual(qd.lookup.MAX_DRAFT_STRONG, want_k2);
+        try std.testing.expect(p2 == .copy);
+        try std.testing.expectEqual(want_k2, p2.copy.drafts);
+
+        // Partial accept (1 draft accepted: 210, bonus 900 breaks match) -> streak=false:
+        _ = try sess.commitSpec(&p2, &.{210}, 900, 14, &.{});
+        try ref_idx.extend(&.{ 209, 210 });
+        ref_streak = false;
+        ref_lookup_ema = qd.lookup.emaStep(ref_lookup_ema, 1);
+
+        // Round 3 (anchor=900 has no match -> .draft, accept 4 -> mtp_ema rises & lookup_ema drifts):
+        const m3 = ref_idx.copyAfter(900, qd.lookup.MAX_DRAFT_STRONG, qd.lookup.MIN_SUFFIX);
+        const want_k3 = qd.lookup.gate(m3, sess.roundBudget(), ref_lookup_ema, ref_mtp_ema, 4, ref_streak, ref_costs);
+        const p3 = try sess.planRound();
+        try std.testing.expectEqual(@as(u32, 0), want_k3);
+        try std.testing.expect(p3 == .draft);
+        _ = try sess.commitSpec(&p3, &.{ 100, 101, 102, 103 }, 104, 4, &.{});
+        try ref_idx.extend(&.{ 900, 100, 101, 102, 103 });
+        ref_mtp_ema = qd.lookup.emaStep(ref_mtp_ema, 4);
+        ref_lookup_ema = qd.lookup.driftStep(ref_lookup_ema);
+
+        // Confirm exact float parity of EMAs and streak between RoundSession and upstream shadow:
+        try std.testing.expectEqual(ref_lookup_ema, sess.lookup_ema);
+        try std.testing.expectEqual(ref_mtp_ema, sess.mtp_ema);
+        try std.testing.expectEqual(ref_streak, sess.lookup_streak);
+    }
+}
+
+test "quickdraft.lookup copy: extend is atomic on OOM (FailingAllocator at every allocation index)" {
+    // Exercise an extend() that grows toks/prev/next AND learns a replacement (replaced.put) while
+    // failing every possible allocation index 0..N. On every OutOfMemory, toks.len, next.count(),
+    // prev.items.len, passage, and replaced.count() must remain completely unchanged.
+    const commit_seq = [_]u32{ 17, 1, 70, 2, 3, 70, 4, 70, 5, 70, 6, 8, 9 };
+    var saw_oom = false;
+    var fail_idx: usize = 0;
+    while (fail_idx < 64) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = std.math.maxInt(usize) });
+        var idx = qd.SuffixIndex.init(fa.allocator());
+        defer idx.deinit();
+
+        const quote = [qd.lookup.MIN_SUFFIX]u32{ 10, 11, 12, 13, 14, 15, 16, 17 };
+        const passage = [_]u32{ 1, 7, 2, 3, 7, 4, 7, 5, 7, 6, 8, 9 };
+        try idx.extend(&quote);
+        try idx.extend(&passage);
+        try idx.extend(quote[0 .. quote.len - 1]);
+        // Engage passage cursor via copyAfter(17) so extend(&commit_seq) will follow() and learn 7->70.
+        try std.testing.expect(idx.copyAfter(17, 4, qd.lookup.MIN_SUFFIX) != null);
+
+        const toks_before = idx.toks.items.len;
+        const next_before = idx.next.count();
+        const prev_before = idx.prev.items.len;
+        const passage_before = idx.passage;
+        const replaced_before = idx.replaced.count();
+
+        const base_allocs = fa.alloc_index;
+        fa.fail_index = base_allocs + fail_idx;
+        if (idx.extend(&commit_seq)) |_| {
+            // Reached past the last allocation needed by extend(&commit_seq): verify success and stop.
+            try std.testing.expectEqual(toks_before + commit_seq.len, idx.toks.items.len);
+            try std.testing.expectEqual(@as(usize, 1), idx.replaced.count());
+            break;
+        } else |err| {
+            try std.testing.expectEqual(qd.LookupError.OutOfMemory, err);
+            saw_oom = true;
+            try std.testing.expectEqual(toks_before, idx.toks.items.len);
+            try std.testing.expectEqual(next_before, idx.next.count());
+            try std.testing.expectEqual(prev_before, idx.prev.items.len);
+            try std.testing.expectEqual(passage_before, idx.passage);
+            try std.testing.expectEqual(replaced_before, idx.replaced.count());
+        }
+    }
+    try std.testing.expect(saw_oom);
+}
+
+test "quickdraft.lookup: copyAheadTree stays stateless (does not engage passage or cap at MAX_COPY)" {
+    var idx = qd.SuffixIndex.init(std.testing.allocator);
+    defer idx.deinit();
+    var prompt: [50]u32 = undefined;
+    for (0..8) |i| prompt[i] = @intCast(100 + i);
+    for (0..24) |i| prompt[8 + i] = @intCast(200 + i);
+    for (0..7) |i| prompt[32 + i] = @intCast(100 + i);
+    try idx.extend(prompt[0..39]);
+
+    var tree: qd.TreeDraft = .{};
+    const m = (try idx.copyAheadTree(107, 20, qd.lookup.MIN_SUFFIX, &tree)).?;
+    try std.testing.expectEqual(@as(usize, 20), m.draft.len);
+    try std.testing.expectEqual(@as(u16, 21), tree.len);
+    try std.testing.expect(idx.passage.at == null);
+    try std.testing.expectEqual(@as(usize, 0), idx.replaced.count());
+}
+
+fn makeTreeTestLadder(plain: f32, copy_ms: [7]f32, draft_ms: [7]f32) qd.RoundLadder {
+    var copies: [qd.rounds.MAX_ROWS]f32 = @splat(std.math.inf(f32));
+    copies[0] = plain;
+    for (copy_ms, 0..) |ms, i| copies[1 + i] = ms;
+    var drafts: [qd.rounds.MAX_ROWS]f32 = @splat(std.math.inf(f32));
+    drafts[0] = plain + 1.0;
+    for (draft_ms, 0..) |ms, i| drafts[1 + i] = ms;
+    return .{
+        .plain = plain,
+        .copies = copies,
+        .drafts = drafts,
+        .block = 7,
+    };
+}
+
+test "quickdraft.session (DraftShape.tree): refused by name with copy_stats" {
+    const ladder = makeTreeTestLadder(
+        6.0,
+        .{ 7.0, 7.5, 8.0, 8.5, 9.0, 9.5, 10.0 },
+        .{ 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0 },
+    );
+    try std.testing.expectError(
+        qd.SessionError.UnsupportedDraftShape,
+        qd.RoundSession.init(std.testing.allocator, .{
+            .prompt_len = 16,
+            .max_tokens = 64,
+            .context_window = 256,
+            .raw_block = 8,
+            .first_token = 10,
+            .ladder = ladder,
+            .copy_rule = .copy_stats,
+            .draft_shape = .tree,
+        }),
+    );
+}
+
+test "quickdraft.session (DraftShape.tree): single width owner for lookup.gate and .draft, allows k=1..6 copies, stays active" {
+    // Build a prompt with a 16-token suffix followed by 5 tokens (`500..504`) so copyAfter returns k=5 (< 7).
+    var prompt: [36]u32 = undefined;
+    for (0..16) |i| prompt[i] = @intCast(100 + i);
+    for (0..5) |i| prompt[16 + i] = @intCast(500 + i);
+    for (0..15) |i| prompt[21 + i] = @intCast(100 + i);
+
+    // 1) Expensive width-7 tree (`drafts[7] = 28.0 ms`, where linear RoundAcceptance would choose plain rows==1)
+    //    vs fast copy (`copies[5] = 8.0 ms`): with `lookup_ema = 3.0` (so `lookup.gate` sizes `k = ceil(3)+2 = 5 < 7`),
+    //    staysPlain must be false, k=5 copy (< tree width 7) must fire (proving floorFor does not block k=1..6),
+    //    and on a non-matching anchor `.draft` must return full tree width `cap = 7` (never shrunk or turned plain).
+    {
+        const ladder = makeTreeTestLadder(
+            6.0,
+            .{ 6.5, 6.8, 7.2, 7.6, 8.0, 8.5, 9.0 },
+            .{ 22.0, 23.0, 24.0, 25.0, 26.0, 27.0, 28.0 },
+        );
+        var sess = try qd.RoundSession.init(std.testing.allocator, .{
+            .prompt_len = @intCast(prompt.len),
+            .max_tokens = 64,
+            .context_window = 256,
+            .raw_block = 8,
+            .first_token = 115, // completes the 16-token suffix 100..115
+            .ladder = ladder,
+            .copy_rule = .mtp_lookup,
+            .draft_shape = .tree,
+            .copy_min_suffix = qd.lookup.STRONG_SUFFIX,
+            .copy_max_drafts = 7,
+            .prompt_tokens = &prompt,
+            .defer_prompt_index = false,
+        });
+        defer sess.deinit();
+        sess.lookup_ema = 3.0; // sizes lookup.gate to k = ceil(3.0) + 2 = 5 (< tree width 7)
+
+        try std.testing.expect(!sess.staysPlain());
+        const p1 = try sess.planRound();
+        try std.testing.expect(p1 == .copy);
+        try std.testing.expectEqual(@as(u32, 5), p1.copy.drafts);
+        try std.testing.expectEqual(@as(u32, 16), p1.copy.suffix);
+
+        // Partial accept breaks the copy match (next anchor = 999 has no match -> must return `.draft` cap = 7).
+        _ = try sess.commitSpec(&p1, &.{ 500, 501 }, 999, 5, &.{});
+        try std.testing.expect(!sess.staysPlain());
+        const p2 = try sess.planRound();
+        try std.testing.expect(p2 == .draft);
+        try std.testing.expectEqual(@as(u32, 7), p2.draft.cap);
+        _ = try sess.commitSpec(&p2, &.{ 901, 902, 903 }, 904, 7, &.{});
+        try std.testing.expect(sess.mtp_ema > 0.0);
+    }
+
+    // 2) Fast width-7 tree (`drafts[7] = 8.0 ms`) vs slow copy (`copies[7] = 26.0 ms`):
+    //    warm `mtp_ema` via real high-accept `.draft(7)` commits that land on anchor `115`
+    //    (matching the 16-token suffix `100..115` in `prompt`), then assert unconditionally that
+    //    `lookup.gate` compares against `ladder.drafts[7]` and rejects the slow copy in favor of `.draft(7)`.
+    {
+        const ladder = makeTreeTestLadder(
+            6.0,
+            .{ 20.0, 21.0, 22.0, 23.0, 24.0, 25.0, 26.0 },
+            .{ 7.0, 7.2, 7.4, 7.6, 7.8, 7.9, 8.0 },
+        );
+        var sess = try qd.RoundSession.init(std.testing.allocator, .{
+            .prompt_len = @intCast(prompt.len),
+            .max_tokens = 64,
+            .context_window = 256,
+            .raw_block = 8,
+            .first_token = 999,
+            .ladder = ladder,
+            .copy_rule = .mtp_lookup,
+            .draft_shape = .tree,
+            .copy_min_suffix = qd.lookup.STRONG_SUFFIX,
+            .copy_max_drafts = 7,
+            .prompt_tokens = &prompt,
+            .defer_prompt_index = false,
+        });
+        defer sess.deinit();
+
+        // Three high-accept tree rounds ending on anchor 115 with committed suffix 100..114.
+        const r0 = try sess.planRound();
+        try std.testing.expect(r0 == .draft);
+        try std.testing.expectEqual(@as(u32, 7), r0.draft.cap);
+        _ = try sess.commitSpec(&r0, &.{ 801, 802, 803, 100, 101, 102 }, 103, 7, &.{});
+
+        const r1 = try sess.planRound();
+        try std.testing.expect(r1 == .draft);
+        try std.testing.expectEqual(@as(u32, 7), r1.draft.cap);
+        _ = try sess.commitSpec(&r1, &.{ 104, 105, 106, 107, 108, 109 }, 110, 7, &.{});
+
+        const r2 = try sess.planRound();
+        try std.testing.expect(r2 == .draft);
+        try std.testing.expectEqual(@as(u32, 7), r2.draft.cap);
+        _ = try sess.commitSpec(&r2, &.{ 111, 112, 113, 114 }, 115, 7, &.{});
+
+        // Anchor 115 matches the 16-token suffix 100..115, yet `copies[7]=26 ms` loses to
+        // `drafts[7]=8 ms` at the warmed `mtp_ema`: `planRound` must strictly choose `.draft(7)`.
+        try std.testing.expect(sess.lookup.copyAfter(115, 7, qd.lookup.STRONG_SUFFIX) != null);
+        const p_fast_tree = try sess.planRound();
+        try std.testing.expect(p_fast_tree == .draft);
+        try std.testing.expectEqual(@as(u32, 7), p_fast_tree.draft.cap);
+    }
+}
+
+test "quickdraft.session (DraftShape.tree): cap shrinks with max_tokens and context_window, commitSpec enforces bounds" {
+    const ladder = makeTreeTestLadder(
+        6.0,
+        .{ 7.0, 7.5, 8.0, 8.5, 9.0, 9.5, 10.0 },
+        .{ 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0 },
+    );
+
+    // 1) Shrink via max_tokens: max_tokens=4, streamed=1 -> budget = 4 - 1 - 1 = 2 (< tree width 7).
+    {
+        var sess = try qd.RoundSession.init(std.testing.allocator, .{
+            .prompt_len = 16,
+            .max_tokens = 4,
+            .context_window = 256,
+            .raw_block = 8,
+            .first_token = 10,
+            .ladder = ladder,
+            .copy_rule = .mtp_lookup,
+            .draft_shape = .tree,
+            .copy_min_suffix = qd.lookup.STRONG_SUFFIX,
+            .copy_max_drafts = 7,
+        });
+        defer sess.deinit();
+
+        const p = try sess.planRound();
+        try std.testing.expect(p == .draft);
+        try std.testing.expectEqual(@as(u32, 2), p.draft.cap);
+
+        // Over-limit draft count or accepted tokens refused fail-closed:
+        try std.testing.expectError(qd.SessionError.InvalidShape, sess.commitSpec(&p, &.{ 11, 12, 13 }, 14, 3, &.{999}));
+        try std.testing.expectError(qd.SessionError.InvalidShape, sess.commitSpec(&p, &.{ 11, 12 }, 13, 3, &.{999}));
+
+        // Valid shrunk round accepted (2 drafts + 1 bonus = 3 tokens -> streamed 1 + 3 == max_tokens 4, .length):
+        const sc = try sess.commitSpec(&p, &.{ 11, 12 }, 13, 2, &.{999});
+        try std.testing.expectEqual(@as(usize, 3), sc.emitted_len);
+        try std.testing.expectEqual(qd.FinishReason.length, sc.finish_reason);
+        try std.testing.expectEqual(@as(u32, 4), sess.streamed);
+        try std.testing.expect(!sess.isActive());
+
+        // No further token accepted after max_tokens:
+        try std.testing.expectError(qd.SessionError.InvalidState, sess.commitSpec(&p, &.{}, 14, 0, &.{999}));
+    }
+
+    // 2) Shrink via context_window: prompt_len=97, context_window=100 -> ctx_cap = 100 - 97 - 1 = 2 (< 7).
+    {
+        var sess = try qd.RoundSession.init(std.testing.allocator, .{
+            .prompt_len = 97,
+            .max_tokens = 64,
+            .context_window = 100,
+            .raw_block = 8,
+            .first_token = 10,
+            .ladder = ladder,
+            .copy_rule = .mtp_lookup,
+            .draft_shape = .tree,
+            .copy_min_suffix = qd.lookup.STRONG_SUFFIX,
+            .copy_max_drafts = 7,
+        });
+        defer sess.deinit();
+
+        const p = try sess.planRound();
+        try std.testing.expect(p == .draft);
+        try std.testing.expectEqual(@as(u32, 2), p.draft.cap);
+
+        // Any round exceeding context_window refused:
+        try std.testing.expectError(qd.SessionError.InvalidShape, sess.commitSpec(&p, &.{ 11, 12, 13 }, 14, 2, &.{999}));
+
+        // Valid shrunk round fills context_window exactly (pos = 97 + 3 = 100 -> .context_limit):
+        const sc = try sess.commitSpec(&p, &.{ 11, 12 }, 13, 2, &.{999});
+        try std.testing.expectEqual(@as(u32, 100), sess.pos);
+        try std.testing.expectEqual(qd.FinishReason.context_limit, sc.finish_reason);
+        try std.testing.expect(!sess.isActive());
+
+        // No further commit accepted past context_window:
+        try std.testing.expectError(qd.SessionError.InvalidState, sess.commitPlain(14, &.{999}));
+    }
+}
+
+test "quickdraft.session (DraftShape.chain): matches recorded base 1e9d43978 MTP sequence bit-for-bit" {
+    // Recorded on base 1e9d43978 (before DraftShape was added):
+    //   p0=copy(7,suf=16) p1=copy(7,suf=24) p2=draft(4) p3=draft(3) p4=plain fin=length
+    //   lookup_ema=0x40b1e69b (5.5594) mtp_ema=0x3fb851ec (1.44) streak=false
+    var prompt: [46]u32 = undefined;
+    for (0..16) |i| prompt[i] = @intCast(100 + i);
+    for (0..15) |i| prompt[16 + i] = @intCast(300 + i);
+    for (0..15) |i| prompt[31 + i] = @intCast(100 + i);
+
+    var mtp_ladder = makeTreeTestLadder(
+        5.5,
+        .{ 6.8, 7.6, 8.1, 8.4, 9.1, 9.8, 10.5 },
+        .{ 7.0, 8.3, 9.2, 9.9, std.math.inf(f32), std.math.inf(f32), std.math.inf(f32) },
+    );
+    mtp_ladder.block = 4;
+
+    var sess = try qd.RoundSession.init(std.testing.allocator, .{
+        .prompt_len = @intCast(prompt.len),
+        .max_tokens = 21,
+        .context_window = 256,
+        .raw_block = 5,
+        .first_token = 115,
+        .ladder = mtp_ladder,
+        .copy_rule = .mtp_lookup,
+        .copy_min_suffix = qd.lookup.STRONG_SUFFIX,
+        .copy_max_drafts = 7,
+        .prompt_tokens = &prompt,
+        .defer_prompt_index = false,
+    });
+    defer sess.deinit();
+
+    // Round 0: full copy(7, suf=16) accepting 300..306, bonus 307
+    const p0 = try sess.planRound();
+    try std.testing.expect(p0 == .copy);
+    try std.testing.expectEqual(@as(u32, 7), p0.copy.drafts);
+    try std.testing.expectEqual(@as(u32, 16), p0.copy.suffix);
+    _ = try sess.commitSpec(&p0, &.{ 300, 301, 302, 303, 304, 305, 306 }, 307, 7, &.{});
+
+    // Round 1: streak copy(7, suf=24) partial accept (2 accepted: 308, 309; bonus 900 breaks match)
+    const p1 = try sess.planRound();
+    try std.testing.expect(p1 == .copy);
+    try std.testing.expectEqual(@as(u32, 7), p1.copy.drafts);
+    try std.testing.expectEqual(@as(u32, 24), p1.copy.suffix);
+    _ = try sess.commitSpec(&p1, &.{ 308, 309 }, 900, 7, &.{});
+
+    // Round 2: miss -> .draft(4), accept 4 (901..904, bonus 905)
+    const p2 = try sess.planRound();
+    try std.testing.expect(p2 == .draft);
+    try std.testing.expectEqual(@as(u32, 4), p2.draft.cap);
+    _ = try sess.commitSpec(&p2, &.{ 901, 902, 903, 904 }, 905, 4, &.{});
+
+    // Round 3: miss -> .draft(3) shrunk by remaining budget
+    const p3 = try sess.planRound();
+    try std.testing.expect(p3 == .draft);
+    try std.testing.expectEqual(@as(u32, 3), p3.draft.cap);
+    _ = try sess.commitSpec(&p3, &.{ 906, 907 }, 908, 3, &.{});
+
+    // Round 4: remaining budget = 0 -> .plain ending .length
+    const p4 = try sess.planRound();
+    try std.testing.expect(p4 == .plain);
+    const sc4 = try sess.commitPlain(909, &.{});
+    try std.testing.expectEqual(qd.FinishReason.length, sc4.finish_reason);
+
+    // Exact IEEE-754 float bit parity against base 1e9d43978:
+    try std.testing.expectEqual(@as(u32, 0x40b1e69b), @as(u32, @bitCast(sess.lookup_ema)));
+    try std.testing.expectEqual(@as(u32, 0x3fb851ec), @as(u32, @bitCast(sess.mtp_ema)));
+    try std.testing.expectEqual(false, sess.lookup_streak);
 }

@@ -38,6 +38,8 @@ pub const DEP_KEYS = [_][]const u8{
     "endpoints",   "target",             "adapter",  "patches",     "files",
     "entrypoints", "endpoint_overrides",
 };
+/// `files_from` is a key that only qpk writes, into the manifest that it generates for a closure.
+const GENERATED_DEP_KEYS = DEP_KEYS ++ [_][]const u8{"files_from"};
 pub const PATCH_MAP_KEYS = [_][]const u8{ "path", "src", "replace" };
 pub const LIMITS_KEYS = [_][]const u8{ "entries", "bytes" };
 
@@ -94,6 +96,7 @@ pub const MANIFEST_FILE = "quickpack.yaml";
 pub const ADAPTED_MANIFEST_FILE = ".quickpack-adapted.yaml";
 pub const LOCK_FILE = "quickpack.lock";
 pub const STORE_DIR = ".quickpack";
+pub const STORE_DIR_GITIGNORE = STORE_DIR ++ "/";
 pub const DEFAULT_QS_REPO = manifest_schema.DEFAULT_QS_REPO;
 pub const DepKind = manifest_schema.DepKind;
 pub const DEP_SECTION_KEYS = manifest_schema.DEP_SECTION_KEYS;
@@ -221,26 +224,35 @@ pub fn validatePublishReleaseNames(
         }
         return error.InvalidVersion;
     }
-    const src_name = if (supplied_source_archive) |supplied|
-        try a.dupe(u8, std.fs.path.basename(supplied))
-    else
-        try std.fmt.allocPrint(a, "{s}-{s}-source.tar.gz", .{ pkg_name, canonical_ver });
+    const src_name = try sourceArchiveNameAlloc(a, pkg_name, canonical_ver);
     defer a.free(src_name);
-    if (!isSafeReleaseAssetName(src_name) or !std.mem.endsWith(u8, src_name, ".tar.gz")) {
-        const src_label = if (supplied_source_archive != null) "source archive name" else "derived source archive name";
+    if (!isSafeReleaseAssetName(src_name)) {
         if (src_name.len > MAX_SAFE_NAME_LEN) {
             std.debug.print(
-                "qpk publish: {s} '{s}' for '{s}' is too long ({d} bytes; max {d} bytes)\n",
-                .{ src_label, src_name, pkg_name, src_name.len, MAX_SAFE_NAME_LEN },
+                "qpk publish: source archive name '{s}' for '{s}' is too long ({d} bytes; max {d} bytes)\n",
+                .{ src_name, pkg_name, src_name.len, MAX_SAFE_NAME_LEN },
             );
         } else {
             std.debug.print(
-                "qpk publish: {s} '{s}' for '{s}' is not a safe release asset name ({s})\n",
-                .{ src_label, src_name, pkg_name, PACKAGE_NAME_RULES },
+                "qpk publish: source archive name '{s}' for '{s}' is not a safe release asset name ({s})\n",
+                .{ src_name, pkg_name, PACKAGE_NAME_RULES },
             );
         }
         return error.InvalidAsset;
     }
+    if (supplied_source_archive) |supplied| {
+        const got = std.fs.path.basename(supplied);
+        if (!std.mem.eql(u8, got, src_name)) {
+            std.debug.print("qpk publish: --source-archive '{s}' must be named '{s}', because qpk finds the releases of a package by that name\n", .{ got, src_name });
+            return error.InvalidAsset;
+        }
+    }
+}
+
+/// The one name of the source archive in a release of `pkg_name`. A version range finds the tags of a
+/// package with a `tag_prefix` by this name, so a release under another name cannot be found (#2023).
+pub fn sourceArchiveNameAlloc(a: Allocator, pkg_name: []const u8, version: []const u8) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(a, "{s}-{s}-source.tar.gz", .{ pkg_name, version });
 }
 
 /// Validates safe lowercase endpoint identifiers (`default`, `metal`, `rdna4`, `rdna4-gfx1201`, `cuda`, `hip`, `cpu`):
@@ -468,6 +480,26 @@ pub fn resolveLibraryPathAlloc(
 
 // ── Build Commands & Per-OS Build Specs (#1274) ──────────────────────────────
 
+/// Text from a manifest, for the screen: print it with `{f}`. Everything except printable ASCII is
+/// written as a visible escape, and a backslash is doubled, so two texts never look the same.
+pub const ScreenText = struct {
+    text: []const u8,
+
+    pub fn format(self: ScreenText, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        for (self.text) |b| {
+            switch (b) {
+                '\r' => try w.writeAll("\\r"),
+                '\n' => try w.writeAll("\\n"),
+                '\t' => try w.writeAll("\\t"),
+                0x08 => try w.writeAll("\\b"),
+                '\\' => try w.writeAll("\\\\"),
+                0x20...'\\' - 1, '\\' + 1...0x7e => try w.writeByte(b),
+                else => try w.print("\\x{x:0>2}", .{b}),
+            }
+        }
+    }
+};
+
 /// Borrowed view of a single resolved build command: either a direct argument vector
 /// (`.exec`, preferred; executed without a shell) or a legacy `/bin/sh -c` scalar string.
 pub const BuildCommandView = union(enum) {
@@ -576,20 +608,34 @@ pub const BuildCommandView = union(enum) {
         }
     }
 
-    pub fn writeDisplay(self: BuildCommandView, w: *std.Io.Writer) !void {
+    /// The one form of a command on the screen (#2041): print the view with `{f}`.
+    pub fn format(self: BuildCommandView, w: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self) {
-            .shell => |cmd| try w.writeAll(cmd),
+            .shell => |cmd| try w.print("{f}", .{ScreenText{ .text = cmd }}),
             .exec => |args| {
                 try w.writeByte('[');
                 for (args, 0..) |arg, i| {
                     if (i > 0) try w.writeAll(", ");
-                    try qsyaml.writeScalar(w, arg);
+                    if (!qsyaml.needsQuoting(arg)) {
+                        try w.print("{f}", .{ScreenText{ .text = arg }});
+                        continue;
+                    }
+                    try w.writeByte('"');
+                    for (arg) |*c| {
+                        if (c.* == '"') try w.writeByte('\\');
+                        try w.print("{f}", .{ScreenText{ .text = c[0..1] }});
+                    }
+                    try w.writeByte('"');
                 }
                 try w.writeByte(']');
             },
         }
     }
 };
+
+/// What a manifest text is for. The fingerprint text is part of every lock: it never changes, also
+/// where the parser would refuse it.
+pub const TextUse = enum { file, fingerprint };
 
 /// Owned single build command: either a legacy shell string or an explicit argument vector.
 pub const BuildCommand = union(enum) {
@@ -660,14 +706,17 @@ pub const BuildCommand = union(enum) {
         }
     }
 
-    pub fn writeYamlInline(self: *const BuildCommand, w: *std.Io.Writer) !void {
+    pub fn writeYamlInline(self: *const BuildCommand, w: *std.Io.Writer, use: TextUse) !void {
         switch (self.*) {
             .shell => |s| try qsyaml.writeScalar(w, s),
             .exec => |args| {
                 try w.writeByte('[');
                 for (args, 0..) |arg, i| {
                     if (i > 0) try w.writeAll(", ");
-                    try qsyaml.writeScalar(w, arg);
+                    switch (use) {
+                        .file => try qsyaml.writeFlowScalar(w, arg),
+                        .fingerprint => try qsyaml.writeScalar(w, arg),
+                    }
                 }
                 try w.writeByte(']');
             },
@@ -792,13 +841,13 @@ pub const BuildSpec = union(enum) {
         };
     }
 
-    pub fn writeYamlField(self: *const BuildSpec, w: *std.Io.Writer, indent: []const u8, key: []const u8) !void {
+    pub fn writeYamlField(self: *const BuildSpec, w: *std.Io.Writer, indent: []const u8, key: []const u8, use: TextUse) !void {
         switch (self.*) {
             .direct => |*c| {
                 try w.writeAll(indent);
                 try qsyaml.writeScalar(w, key);
                 try w.writeAll(": ");
-                try c.writeYamlInline(w);
+                try c.writeYamlInline(w, use);
                 try w.writeByte('\n');
             },
             .by_os => |*m| {
@@ -807,19 +856,31 @@ pub const BuildSpec = union(enum) {
                 try w.writeAll(":\n");
                 if (m.default) |*c| {
                     try w.print("{s}  default: ", .{indent});
-                    try c.writeYamlInline(w);
+                    try c.writeYamlInline(w, use);
                     try w.writeByte('\n');
                 }
                 if (m.linux) |*c| {
                     try w.print("{s}  linux: ", .{indent});
-                    try c.writeYamlInline(w);
+                    try c.writeYamlInline(w, use);
                     try w.writeByte('\n');
                 }
                 if (m.macos) |*c| {
                     try w.print("{s}  macos: ", .{indent});
-                    try c.writeYamlInline(w);
+                    try c.writeYamlInline(w, use);
                     try w.writeByte('\n');
                 }
+            },
+        }
+    }
+
+    /// For the screen, with `{f}` right after `build:`: the command, or one line for each system.
+    pub fn format(self: *const BuildSpec, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (self.*) {
+            .direct => |*c| try w.print(" {f}", .{c.view()}),
+            .by_os => |*m| {
+                if (m.default) |*c| try w.print("\n    default: {f}", .{c.view()});
+                if (m.linux) |*c| try w.print("\n    linux: {f}", .{c.view()});
+                if (m.macos) |*c| try w.print("\n    macos: {f}", .{c.view()});
             },
         }
     }
@@ -1144,6 +1205,7 @@ pub fn writeSortedEntrypoints(
     allocator: Allocator,
     map: *const EntrypointMap,
     base_indent: []const u8,
+    use: TextUse,
 ) !void {
     const n = map.count();
     if (n == 0) return;
@@ -1184,7 +1246,7 @@ pub fn writeSortedEntrypoints(
         if (spec.build) |*bc| {
             const sub_indent = try std.fmt.allocPrint(allocator, "{s}    ", .{base_indent});
             defer allocator.free(sub_indent);
-            try bc.writeYamlField(w, sub_indent, "build");
+            try bc.writeYamlField(w, sub_indent, "build", use);
         }
     }
 }
@@ -1350,6 +1412,40 @@ pub const PinnedFile = struct {
     }
 };
 
+/// A file that a package names for one of its dependencies, with the content that it has in the
+/// tree of that package. `dep_manifest.bindToPackage` makes them.
+pub const LocalFile = struct {
+    path: []u8,
+    bytes: []u8,
+    sha256: [64]u8,
+
+    pub fn init(a: Allocator, path: []const u8, bytes: []const u8) Allocator.Error!LocalFile {
+        const own_path = try a.dupe(u8, path);
+        errdefer a.free(own_path);
+        return .{ .path = own_path, .bytes = try a.dupe(u8, bytes), .sha256 = fsopen.sha256BytesHex(bytes) };
+    }
+
+    pub fn deinit(self: *LocalFile, a: Allocator) void {
+        a.free(self.path);
+        a.free(self.bytes);
+    }
+};
+
+pub const UnusableFile = struct {
+    path: []u8,
+    why: anyerror,
+
+    /// Not a literal with a `try` in it: an optional field that gets one can be non-null after the `try` fails,
+    /// and `deinit` then frees a path that was never written.
+    pub fn init(a: Allocator, path: []const u8, why: anyerror) Allocator.Error!UnusableFile {
+        return .{ .path = try a.dupe(u8, path), .why = why };
+    }
+
+    fn deinit(self: *UnusableFile, a: Allocator) void {
+        a.free(self.path);
+    }
+};
+
 pub const DepSpec = struct {
     name: []u8,
     kind: DepKind = .asset,
@@ -1368,9 +1464,19 @@ pub const DepSpec = struct {
     /// Build-time dependency needed only when building the declaring package from source (#1784).
     /// Skipped (not fetched, built, or locked) when the parent package is satisfied by a ready-built archive.
     source_only: bool = false,
-    /// Set by `dep_manifest.anchorPaths`: `path` and the local folders of the adapter are ones that
+    /// Set by `dep_manifest.bindToPackage`: `path` and the local folders of the adapter are ones that
     /// the declaring package may name, relative to the project. The installer refuses others.
     path_anchored: bool = false,
+    /// The patches and the adapter shim, as the declaring package has them. Empty for a dependency
+    /// of the project itself, whose files are read from the project.
+    local_files: std.ArrayListUnmanaged(LocalFile) = .empty,
+    /// Only in a manifest that qpk generates for a closure: the folder of the closure where the
+    /// patches and the adapter shim of this dependency are. It is not part of the identity, because
+    /// a machine with the ready-built package reads the package's own manifest, without it.
+    files_from: ?[]u8 = null,
+    /// Set by `dep_manifest.bindToPackage`: a file that the package names and has, but that qpk
+    /// cannot use. It is an error only if this dependency is installed.
+    unusable_file: ?UnusableFile = null,
     size: ?[]u8 = null,
     endpoints: std.ArrayListUnmanaged([]u8) = .empty,
     adapter_recipe: ?[]u8 = null,
@@ -1401,6 +1507,10 @@ pub const DepSpec = struct {
         self.files.deinit(a);
         for (self.pinned_files.items) |*pf| pf.deinit(a);
         self.pinned_files.deinit(a);
+        for (self.local_files.items) |*file| file.deinit(a);
+        self.local_files.deinit(a);
+        if (self.files_from) |s| a.free(s);
+        if (self.unusable_file) |*file| file.deinit(a);
         deinitEntrypointMap(&self.entrypoints, a);
     }
 
@@ -1447,6 +1557,13 @@ pub const DepSpec = struct {
             errdefer pfc.deinit(a);
             try out.pinned_files.append(a, pfc);
         }
+        for (self.local_files.items) |*file| {
+            var own = try LocalFile.init(a, file.path, file.bytes);
+            errdefer own.deinit(a);
+            try out.local_files.append(a, own);
+        }
+        if (self.files_from) |s| out.files_from = try a.dupe(u8, s);
+        if (self.unusable_file) |file| out.unusable_file = try .init(a, file.path, file.why);
         var ep_it = self.entrypoints.iterator();
         while (ep_it.next()) |kv| {
             const k = try a.dupe(u8, kv.key_ptr.*);
@@ -1460,6 +1577,36 @@ pub const DepSpec = struct {
 
     pub fn resolveEntrypoint(self: *const DepSpec, endpoint: []const u8) ?EntrypointSpec {
         return resolveEntrypointFromMap(&self.entrypoints, endpoint);
+    }
+
+    /// Whether the declaration names a patch, an adapter file or a shim.
+    pub fn namesLocalFiles(self: *const DepSpec) bool {
+        if (self.patches.items.len > 0) return true;
+        return switch (self.effectiveAdapter()) {
+            .none => false,
+            .overlay => |ov| ov.shim != null,
+            .recipe_path => true,
+        };
+    }
+
+    pub fn findLocalFile(self: *const DepSpec, path: []const u8) ?*const LocalFile {
+        for (self.local_files.items) |*file| if (std.mem.eql(u8, file.path, path)) return file;
+        return null;
+    }
+
+    /// The first file that the declaring package names for this dependency but does not have, or
+    /// null. Only for a dependency that went through `dep_manifest.bindToPackage`.
+    pub fn missingLocalFile(self: *const DepSpec) ?[]const u8 {
+        for (self.patches.items) |*p| if (self.findLocalFile(p.path) == null) return p.path;
+        switch (self.effectiveAdapter()) {
+            .none => return null,
+            .overlay => |ov| {
+                const shim = ov.shim orelse return null;
+                return if (self.findLocalFile(shim) == null) shim else null;
+            },
+            // `bindToPackage` puts the content of an adapter file that exists in `adapter_overlay`.
+            .recipe_path => |path| return path,
+        }
     }
 
     /// Returns true when this dependency applies to `active_endpoint`.
@@ -1591,11 +1738,15 @@ fn isPlainAsciiDigits(s: []const u8) bool {
 
 pub const ScriptEntry = struct {
     name: []u8,
-    cmd: []u8,
+    script_text: []u8,
 
     pub fn deinit(self: *ScriptEntry, a: Allocator) void {
         a.free(self.name);
-        a.free(self.cmd);
+        a.free(self.script_text);
+    }
+
+    pub fn command(self: *const ScriptEntry) BuildCommandView {
+        return .{ .shell = self.script_text };
     }
 };
 
@@ -1726,9 +1877,9 @@ pub const Manifest = struct {
         return list.toOwnedSlice(a);
     }
 
-    pub fn findScript(self: *const Manifest, name: []const u8) ?[]const u8 {
-        for (self.scripts.items) |s| {
-            if (std.mem.eql(u8, s.name, name)) return s.cmd;
+    pub fn findScript(self: *const Manifest, name: []const u8) ?BuildCommandView {
+        for (self.scripts.items) |*s| {
+            if (std.mem.eql(u8, s.name, name)) return s.command();
         }
         return null;
     }
@@ -1774,6 +1925,15 @@ pub const Manifest = struct {
     }
 
     pub fn parseFromYaml(allocator: Allocator, text: []const u8) !Manifest {
+        return parse(allocator, text, &DEP_KEYS);
+    }
+
+    /// For the content of `ADAPTED_MANIFEST_FILE`, which qpk writes.
+    pub fn parseGenerated(allocator: Allocator, text: []const u8) !Manifest {
+        return parse(allocator, text, &GENERATED_DEP_KEYS);
+    }
+
+    fn parse(allocator: Allocator, text: []const u8, dep_keys: []const []const u8) !Manifest {
         var doc = qsyaml.parse(allocator, text, .{ .max_bytes = manifest_max_bytes }) catch |err| {
             return if (err == error.EmptyDocument) error.InvalidManifest else err;
         };
@@ -1920,19 +2080,19 @@ pub const Manifest = struct {
                 errdefer allocator.free(sn);
                 const sc_cmd = try allocator.dupe(u8, cmd);
                 errdefer allocator.free(sc_cmd);
-                try m.scripts.append(allocator, .{ .name = sn, .cmd = sc_cmd });
+                try m.scripts.append(allocator, .{ .name = sn, .script_text = sc_cmd });
             }
         }
 
         for (DepKind.ALL) |kind| {
-            try m.parseDepSection(allocator, root_map, kind.sectionPrefix(), kind);
+            try m.parseDepSection(allocator, root_map, kind.sectionPrefix(), kind, dep_keys);
         }
-        try m.parseDepSection(allocator, root_map, "dependencies", .asset);
+        try m.parseDepSection(allocator, root_map, "dependencies", .asset, dep_keys);
 
         return m;
     }
 
-    fn parseDepSection(self: *Manifest, allocator: Allocator, root_map: *const qsyaml.Map, key: []const u8, kind: DepKind) !void {
+    fn parseDepSection(self: *Manifest, allocator: Allocator, root_map: *const qsyaml.Map, key: []const u8, kind: DepKind, dep_keys: []const []const u8) !void {
         const tbl = (root_map.getOptionalMap(key, null) catch return error.InvalidManifest) orelse return;
         var ent_it = tbl.entries.iterator();
         while (ent_it.next()) |ekv| {
@@ -1944,7 +2104,7 @@ pub const Manifest = struct {
                     try self.addDep(allocator, dep);
                 },
                 .map => |*dmap| {
-                    var dep = try parseDepFromMap(allocator, ekv.key_ptr.*, kind, dmap);
+                    var dep = try parseDepFromMap(allocator, ekv.key_ptr.*, kind, dmap, dep_keys);
                     errdefer dep.deinit(allocator);
                     try self.addDep(allocator, dep);
                 },
@@ -1972,6 +2132,29 @@ pub const Manifest = struct {
         return self.serializeFor(allocator, .file, true);
     }
 
+    /// The text that a command writes into a project's `quickpack.yaml`. A command gets it before it
+    /// changes anything. It is an error if qpk cannot read this text back as the same manifest.
+    pub fn fileTextAlloc(self: *const Manifest, allocator: Allocator) ![]u8 {
+        const text = try self.serializeFor(allocator, .file, true);
+        errdefer allocator.free(text);
+        var back = parseFromYaml(allocator, text) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            std.debug.print("qpk: nothing changed: the new {s} would not be readable ({s})\n", .{ MANIFEST_FILE, @errorName(err) });
+            return error.ManifestNotReadBack;
+        };
+        defer back.deinit();
+        const again = try back.serializeFor(allocator, .file, true);
+        defer allocator.free(again);
+        if (std.mem.eql(u8, text, again)) return text;
+        var want = std.mem.splitScalar(u8, text, '\n');
+        var got = std.mem.splitScalar(u8, again, '\n');
+        const line = while (want.next()) |line| {
+            if (!std.mem.eql(u8, line, got.next() orelse "")) break line;
+        } else "";
+        std.debug.print("qpk: nothing changed: the new {s} would not mean the same (at '{f}')\n", .{ MANIFEST_FILE, ScreenText{ .text = std.mem.trim(u8, line, " ") } });
+        return error.ManifestNotReadBack;
+    }
+
     /// The project text that a lock's resolution digest covers. A package field that does not
     /// change the resolution is left out, so that adding it keeps existing locks valid.
     /// `sort_lists` false reproduces the declaration-order serialization used
@@ -1980,7 +2163,7 @@ pub const Manifest = struct {
         return self.serializeFor(allocator, .fingerprint, sort_lists);
     }
 
-    fn serializeFor(self: *const Manifest, allocator: Allocator, purpose: enum { file, fingerprint }, sort_lists: bool) ![]u8 {
+    fn serializeFor(self: *const Manifest, allocator: Allocator, purpose: TextUse, sort_lists: bool) ![]u8 {
         var aw: std.Io.Writer.Allocating = .init(allocator);
         errdefer aw.deinit();
         const w = &aw.writer;
@@ -2033,16 +2216,20 @@ pub const Manifest = struct {
         }
 
         if (self.license_policy) |*lp| {
+            const start = aw.written().len;
             try lp.serializeInto(w, allocator);
+            try closeBlock(&aw, start + "\nlicenses:\n".len, purpose);
         }
 
         if (self.security_policy) |*sp| {
+            const start = aw.written().len;
             try sp.serializeInto(w, allocator);
+            try closeBlock(&aw, start + "\nsecurity:\n".len, purpose);
         }
 
         if (self.entrypoints.count() > 0) {
             try w.writeAll("\nentrypoints:\n");
-            try writeSortedEntrypoints(w, allocator, &self.entrypoints, "");
+            try writeSortedEntrypoints(w, allocator, &self.entrypoints, "", purpose);
         }
 
         if (self.bin.count() > 0) {
@@ -2084,17 +2271,17 @@ pub const Manifest = struct {
             for (order) |si| {
                 const s = self.scripts.items[si];
                 if (!emitted_build and std.mem.lessThan(u8, "build", s.name)) {
-                    try self.build_script.?.writeYamlField(w, "  ", "build");
+                    try self.build_script.?.writeYamlField(w, "  ", "build", purpose);
                     emitted_build = true;
                 }
                 try w.writeAll("  ");
                 try qsyaml.writeScalar(w, s.name);
                 try w.writeAll(": ");
-                try qsyaml.writeScalar(w, s.cmd);
+                try qsyaml.writeScalar(w, s.script_text);
                 try w.writeByte('\n');
             }
             if (!emitted_build) {
-                try self.build_script.?.writeYamlField(w, "  ", "build");
+                try self.build_script.?.writeYamlField(w, "  ", "build", purpose);
             }
         }
 
@@ -2157,7 +2344,7 @@ pub const Manifest = struct {
                     try w.writeByte('\n');
                 }
                 if (d.build_cmd) |*bc| {
-                    try bc.writeYamlField(w, "    ", "build");
+                    try bc.writeYamlField(w, "    ", "build", purpose);
                 }
                 if (d.archive_limits) |limits| {
                     try w.writeAll("    limits:\n");
@@ -2169,6 +2356,11 @@ pub const Manifest = struct {
                 }
                 if (d.source_only) {
                     try w.writeAll("    source_only: true\n");
+                }
+                if (d.files_from) |folder| {
+                    try w.writeAll("    files_from: ");
+                    try qsyaml.writeScalar(w, folder);
+                    try w.writeByte('\n');
                 }
                 if (d.size) |sz| {
                     try w.writeAll("    size: ");
@@ -2186,13 +2378,8 @@ pub const Manifest = struct {
                 } else if (d.adapter_overlay) |*ov| {
                     try w.writeAll("    adapter:\n");
                     const body_start = aw.written().len;
-                    try ov.serializeInto(w, allocator, "    ");
-                    // Without a body, `adapter:` reads back as null, which the parser refuses. The
-                    // fingerprint keeps that text, so that existing locks stay valid.
-                    if (purpose == .file and aw.written().len == body_start) {
-                        w.undo(1);
-                        try w.writeAll(" {}\n");
-                    }
+                    try ov.serializeInto(w, allocator, "    ", purpose);
+                    try closeBlock(&aw, body_start, purpose);
                 }
                 if (d.patches.items.len > 0) {
                     try w.writeAll("    patches:\n");
@@ -2251,7 +2438,7 @@ pub const Manifest = struct {
                 }
                 if (d.entrypoints.count() > 0) {
                     try w.writeAll("    entrypoints:\n");
-                    try writeSortedEntrypoints(w, allocator, &d.entrypoints, "    ");
+                    try writeSortedEntrypoints(w, allocator, &d.entrypoints, "    ", purpose);
                 }
             }
         }
@@ -2259,6 +2446,14 @@ pub const Manifest = struct {
         return aw.toOwnedSlice();
     }
 };
+
+/// Ends a block whose body starts at `body_start`. Without a body, `key:` reads back as null, which
+/// the parser refuses, so a file gets `key: {}`.
+fn closeBlock(aw: *std.Io.Writer.Allocating, body_start: usize, use: TextUse) !void {
+    if (use == .fingerprint or aw.written().len != body_start) return;
+    aw.writer.undo(1);
+    try aw.writer.writeAll(" {}\n");
+}
 
 fn setOptDup(a: Allocator, slot: *?[]u8, value: []const u8) !void {
     const dup = try a.dupe(u8, value);
@@ -2271,13 +2466,14 @@ fn parseDepFromMap(
     name: []const u8,
     default_kind: DepKind,
     entries: *const qsyaml.Map,
+    allowed_keys: []const []const u8,
 ) !DepSpec {
     if (isGitMetadataSegment(name)) {
         std.debug.print("qpk: refusing dependency '{s}': git metadata name is not allowed\n", .{name});
         return error.GitMetadataPath;
     }
     if (!isSafeName(name)) return error.InvalidName;
-    entries.expectOnly(&DEP_KEYS, null) catch return error.InvalidManifest;
+    entries.expectOnly(allowed_keys, null) catch return error.InvalidManifest;
     if (entries.get("target") != null) {
         std.debug.print(
             "qpk: dependency '{s}': `target:` on a dependency is not supported: qpk installs every dependency for the backend; put device-specific choices in a recipe (`recipes/<backend>/<device>.yaml`)\n",
@@ -2383,6 +2579,10 @@ fn parseDepFromMap(
             return error.InvalidManifest;
         }
         dep.source_only = so_v;
+    }
+    if (entries.getOptionalString("files_from", null) catch return error.InvalidManifest) |folder| {
+        if (!isSafeSubdir(folder)) return error.InvalidManifest;
+        try setOptDup(a, &dep.files_from, folder);
     }
     if (entries.get("size")) |sz_node| {
         if (!sz_node.isNull()) {
@@ -2885,7 +3085,8 @@ pub fn parseShorthandSpec(
             errdefer a.free(symbol);
             try dep.entrypoints.put(a, ep, .{ .library = lib, .symbol = symbol });
         }
-        dep.build_cmd = .{ .direct = .{ .shell = try std.fmt.allocPrint(a, "zig build {s} -Doptimize=ReleaseFast", .{entry.lib_name}) } };
+        const build = try std.fmt.allocPrint(a, "zig build {s} -Doptimize=ReleaseFast", .{entry.lib_name});
+        dep.build_cmd = .{ .direct = .{ .shell = build } };
         dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
         return dep;
     }
@@ -3252,6 +3453,12 @@ pub const LockEntry = struct {
         return true;
     }
 
+    /// The patches whose files are in the project. A patch that a package declares is in the tree of
+    /// that package, which the lock pins, and its content is part of the entry's identity.
+    pub fn projectPatches(self: *const LockEntry) []const LockedPatch {
+        return if (self.isTransitive()) &.{} else self.patches.items;
+    }
+
     pub fn rootEdge(self: *const LockEntry) ?*const LockEdge {
         for (self.edges.items) |*edge| {
             if (edge.isRoot()) return edge;
@@ -3571,8 +3778,9 @@ fn hashEntrypointMap(
 /// - Adapter `extra_deps[].version` and `rev` are included because they are the
 ///   synthetic dependencies' inputs written into `.quickpack-adapted.yaml` (not the
 ///   parent edge's selectors), ordered with `AdapterOverlay.sortedExtraDepIndices`.
-/// - `ref_from_default`, `applied_recipe`, and patch file *content* digests are
-///   intentionally excluded: neither `ref_from_default` nor `applied_recipe` changes
+/// - The content of `local_files` is included: two packages can name different files by one path.
+/// - `ref_from_default`, `applied_recipe`, and the content digests of the project's own patch files
+///   are intentionally excluded: neither `ref_from_default` nor `applied_recipe` changes
 ///   installed bytes, patch content SHA-256 digests are locked per entry in
 ///   `LockEntry.patches` (verified bit-for-bit by `preflight`/`verify`), and active
 ///   recipe file digests are pinned in `Lockfile.resolution` and `approval.digest`
@@ -3712,6 +3920,14 @@ pub fn baseIdentityDigest(a: Allocator, dep: *const DepSpec) Allocator.Error![32
     }
 
     try hashEntrypointMap(&h, a, "entrypoints", &dep.entrypoints);
+
+    if (dep.local_files.items.len > 0) {
+        hashTaggedU64(&h, "local_files", dep.local_files.items.len);
+        for (dep.local_files.items) |*file| {
+            hashField(&h, file.path);
+            hashField(&h, &file.sha256);
+        }
+    }
 
     var digest: [32]u8 = undefined;
     h.final(&digest);
@@ -5380,6 +5596,99 @@ test "error-path: Manifest.providedBackendsAlloc" {
     try std.testing.expect(runs >= 2);
 }
 
+test "error-path: Manifest.parseFromYaml, Manifest.parseGenerated, Manifest.parse" {
+    const qsgate = @import("qsgate");
+    const text = "package:\n  name: app\nlibs:\n  dep:\n    source: github\n    repo: acme/dep\n    files_from: packages/demo\n    patches: [fix.patch]\n";
+    try std.testing.expectError(error.InvalidManifest, Manifest.parse(std.testing.allocator, text, &DEP_KEYS));
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, yaml: []const u8) !void {
+            var m = try Manifest.parseGenerated(a, yaml);
+            defer m.deinit();
+            try std.testing.expectEqualStrings("packages/demo", m.deps.items[0].files_from.?);
+            var again = try Manifest.parse(a, yaml, &GENERATED_DEP_KEYS);
+            defer again.deinit();
+
+            // One dependency for each way to name a source.
+            var all = try Manifest.parseFromYaml(a,
+                \\package:
+                \\  name: app
+                \\libs:
+                \\  range:
+                \\    repo: acme/range//sub
+                \\    version: "^1.2.0"
+                \\    patches: [one.patch, {path: two.txt, replace: src/two.txt}]
+                \\    entrypoints:
+                \\      cpu: {library: "lib/r{ext}", symbol: r_init, build: make}
+                \\  tagged: {source: github, repo: acme/tagged, tag: v1.0.0}
+                \\  short: github:acme/short@^2.0.0
+                \\  literal: github:acme/literal//sub@v3
+                \\  folder: file:///work/a%20b
+                \\  archive: {url: "https://example.org/a.tar.gz//sub"}
+                \\
+            );
+            defer all.deinit();
+            try std.testing.expectEqualStrings("refs/tags/v1.0.0", all.findDepConst("tagged").?.rev.?);
+            try std.testing.expectEqualStrings("^2.0.0", all.findDepConst("short").?.version.?);
+            try std.testing.expectEqualStrings("/work/a b", all.findDepConst("folder").?.path.?);
+            try std.testing.expectEqual(@as(usize, 2), all.findDepConst("range").?.patches.items.len);
+            var unnamed = try parseShorthandSpec(a, "github:acme/Some.Name", null, null);
+            defer unnamed.deinit(a);
+            try std.testing.expectEqualStrings("some_name", unnamed.name);
+        }
+    }.body, .{text});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: Manifest.fileTextAlloc, closeBlock" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    // A manifest that no file can hold, for each of the two checks.
+    for ([_][]const u8{ "../a", "a/b//c" }) |repo| {
+        var m = try Manifest.parseFromYaml(gpa, "package:\n  name: app\nlibs:\n  dep:\n    source: github\n    repo: a/b\n");
+        defer m.deinit();
+        const dep = &m.deps.items[0];
+        if (repo[0] == '.') {
+            dep.subdir = try gpa.dupe(u8, repo);
+        } else try setOptDup(gpa, &dep.repo, repo);
+        try std.testing.expectError(error.ManifestNotReadBack, m.fileTextAlloc(gpa));
+    }
+    const text = "package:\n  name: app\nlicenses: {}\nsecurity:\n  waive: []\nscripts:\n  build: [cc, \"-DURL=a:b\", \"x, y\"]\n" ++
+        "entrypoints:\n  cpu:\n    library: l.so\n    build:\n      linux: [cc, \"a:b\"]\n" ++
+        "libs:\n  dep:\n    source: github\n    repo: a/b\n    build: [\"https://example.org/x\"]\n    adapter: {}\n";
+    var m = try Manifest.parseFromYaml(gpa, text);
+    defer m.deinit();
+    const file = try m.fileTextAlloc(gpa);
+    defer gpa.free(file);
+    var back = try Manifest.parseFromYaml(gpa, file);
+    defer back.deinit();
+    try std.testing.expect(back.license_policy != null and back.security_policy != null);
+    try std.testing.expectEqualStrings("-DURL=a:b", back.build_script.?.direct.exec[1]);
+    try std.testing.expectEqualStrings("a:b", back.entrypoints.get("cpu").?.build.?.by_os.linux.?.exec[1]);
+    try std.testing.expectEqualStrings("https://example.org/x", back.deps.items[0].build_cmd.?.direct.exec[0]);
+
+    // Existing locks cover these texts.
+    const covered = try m.serializeForFingerprint(gpa, true);
+    defer gpa.free(covered);
+    for ([_][]const u8{ "\nlicenses:\n\nsecurity:\n\n", "    build: [https://example.org/x]\n    adapter:\n", "      linux: [cc, a:b]\n", "  build: [cc, -DURL=a:b, \"x, y\"]\n" }) |part| {
+        std.testing.expect(std.mem.indexOf(u8, covered, part) != null) catch |err| {
+            std.debug.print("not in the text for the lock: {s}\n{s}\n", .{ part, covered });
+            return err;
+        };
+    }
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, one: *const Manifest) !void {
+            a.free(try Manifest.fileTextAlloc(one, a));
+            var aw: std.Io.Writer.Allocating = .init(a);
+            defer aw.deinit();
+            try aw.writer.writeAll("key:\n");
+            try closeBlock(&aw, aw.written().len, .file);
+            try std.testing.expectEqualStrings("key: {}\n", aw.written());
+        }
+    }.body, .{&m});
+    try std.testing.expect(runs >= 2);
+}
+
 test "error-path: Manifest.serialize, Manifest.serializeForFingerprint, Manifest.serializeFor" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
@@ -5489,6 +5798,26 @@ test "error-path: validatePackageName" {
         }
     }.runCheck, .{});
     try std.testing.expect(runs >= 2);
+}
+
+test "a command has one form on the screen" {
+    var text: [256]u8 = undefined;
+    for (&text, 0..) |*b, i| b.* = @intCast(i);
+    for ([_]BuildCommandView{ .{ .shell = &text }, .{ .exec = &.{ "make", &text } } }) |command| {
+        const shown = try std.fmt.allocPrint(std.testing.allocator, "{f}", .{command});
+        defer std.testing.allocator.free(shown);
+        for (shown) |b| try std.testing.expect(b >= 0x20 and b < 0x7f);
+    }
+    try std.testing.expectFmt("a\\nb", "{f}", .{BuildCommandView{ .shell = "a\nb" }});
+    try std.testing.expectFmt("a\\\\nb", "{f}", .{BuildCommandView{ .shell = "a\\nb" }});
+    try std.testing.expectFmt("[\"a\\nb\", \"a\\\\nb\"]", "{f}", .{BuildCommandView{ .exec = &.{ "a\nb", "a\\nb" } }});
+    var spec: BuildSpec = .{ .by_os = .{} };
+    defer spec.deinit(std.testing.allocator);
+    spec.by_os.macos = .{ .shell = try std.testing.allocator.dupe(u8, "make a\nmake b") };
+    spec.by_os.default = .{ .shell = try std.testing.allocator.dupe(u8, "make") };
+    try std.testing.expectFmt("build:\n    default: make\n    macos: make a\\nmake b", "build:{f}", .{&spec});
+    const args: BuildCommandView = .{ .exec = &.{ "sh", "-c", "echo \"a\\b\"\tc", "" } };
+    try std.testing.expectFmt("[sh, -c, \"echo \\\"a\\\\b\\\"\\tc\", \"\"]", "{f}", .{args});
 }
 
 test "a build command that runs zig in any form gets the Zig version check" {
@@ -5702,7 +6031,7 @@ test "error-path: parsePinnedFilesMap, PinnedFile.clone" {
     try std.testing.expect(runs >= 2);
 }
 
-test "error-path: validatePublishReleaseNames" {
+test "error-path: validatePublishReleaseNames, sourceArchiveNameAlloc" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     try validatePublishReleaseNames(gpa, "demo", "0.1.0", null);
@@ -5718,10 +6047,16 @@ test "error-path: validatePublishReleaseNames" {
         error.InvalidAsset,
         validatePublishReleaseNames(gpa, long_name, "0.1.0", null),
     );
+    // Only the one name that the reader looks for (#2023).
+    for ([_][]const u8{ "/tmp/tag-0.1.0-source.tar.gz", "demo-0.2.0-source.tar.gz", "demo-source.tar.gz", "demo-0.1.0-source.tgz" }) |other| {
+        try std.testing.expectError(error.InvalidAsset, validatePublishReleaseNames(gpa, "demo", "0.1.0", other));
+    }
     const runs = try qsgate.run(struct {
         fn body(a: Allocator) !void {
             try validatePublishReleaseNames(a, "demo", "0.1.0", null);
-            try validatePublishReleaseNames(a, "demo", "0.1.0", "/tmp/demo-0.1.0-source.tar.gz");
+            const name = try sourceArchiveNameAlloc(a, "demo", "0.1.0");
+            defer a.free(name);
+            try validatePublishReleaseNames(a, "demo", "0.1.0", name);
         }
     }.body, .{});
     try std.testing.expect(runs >= 2);

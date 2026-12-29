@@ -97,6 +97,8 @@ Install an engine and a weight pack into a project folder with [`qpk`](../quickp
 | `POST /v1/chat/completions` | Answers a chat. It needs a chat template, from the weight pack or from `--chat-template <file>`. |
 | `POST /v1/completions` | Continues a text. |
 | `GET /v1/models` | Names the loaded model. |
+| `GET /v1/models/{id}` | Describes the loaded model, if `{id}` is its name. Another name gets status 404. |
+| `POST /tokenize` | Returns the token ids of the text in `content` as `{"tokens":[…]}`. `add_special` (default `true`) adds the special tokens of the tokenizer. |
 | `GET /health` | Returns `{"status":"ok"}`, or status 503 while the server stops. It never asks for the API key. |
 
 ## How it works
@@ -110,7 +112,7 @@ flowchart LR
     recipe[Recipe for this device] -->|settings| server
 ```
 
-**Engine.** `qsrv` uses the library or package in `--engine`. Without this option, it uses the engine that the project itself builds, and then the one in `.quickpack/models/`. The library must export `qs_engine_plugin_init_v2`, as every library built with quickengine does. `qsrv` also accepts a library that exports only `mlx_serve_engine_v1`.
+**Engine.** `qsrv` uses the library or package in `--engine`. A value that contains `/` or ends in `.dylib` or `.so` is a library file. A file name without `/` goes to the system's library search, so write a file in the current folder as `./libengine.dylib`. Any other value is the name of a package in `.quickpack/models/`. Without this option, it uses the engine that the project itself builds, and then the one in `.quickpack/models/`. The library must export `qs_engine_plugin_init_v2`, as every library built with quickengine does. `qsrv` also accepts a library that exports only `mlx_serve_engine_v1`.
 
 **Weight pack.** `qsrv` uses the folder or package in `--model`. Without this option, it uses the one that the recipe names, and then the one in `.quickpack/weights/`.
 
@@ -141,7 +143,7 @@ When the server does not start:
 | `weight directory '…' is missing tokenizer.json` | Add the file `tokenizer.json` of the model to the weight pack. |
 | `unknown engine option "…"; the engine accepts: …`, `engine option "…" must be …` | Correct the option. The end of the message says which recipe or option set it. |
 | `engine '…' has an invalid option list …` | The engine library is faulty. Report it to its author. |
-| `no Open.options_json keys are supported` | The engine has no options. Remove `--engine-options`, or `engine_options` from the recipe. |
+| `qs_engine_v2: unsupported Open.options_json key` | The engine has no option of that name. Remove it from `--engine-options`, or from `engine_options` in the recipe. |
 
 When a request fails, the body contains an `error` object with a message:
 

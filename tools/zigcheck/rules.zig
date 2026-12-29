@@ -515,6 +515,7 @@ const Walker = struct {
     has_no_literal_launch_size_rule: bool = false,
     has_no_unrecorded_neg_one_return_rule: bool = false,
     has_no_offset_to_unsigned_index_rule: bool = false,
+    has_no_try_in_assigned_literal_rule: bool = false,
     has_decl_owners: bool = false,
     decl_stack: std.ArrayListUnmanaged([]const u8) = .empty,
     frame_stack: std.ArrayListUnmanaged(FrameAction) = .empty,
@@ -527,7 +528,7 @@ const Walker = struct {
     all_fns: std.ArrayListUnmanaged(PubFnDecl) = .empty,
 
     fn needsTokenTables(self: *const Walker) bool {
-        return self.has_name_rule or self.has_untrusted_git_rule or self.has_receiver_calls_rule or self.has_literal_arg_rule or self.has_std_path_gate_rule or self.has_extern_gate_rule or self.has_import_member_gate_rule or self.has_no_inline_asm_rule or self.has_no_error_dropping_handlers_rule or self.has_no_method_on_call_result_rule or self.has_no_ptr_field_access_on_abi_types_rule or self.has_no_raw_mul_in_len_guard_rule or self.has_no_literal_launch_size_rule or self.has_no_unrecorded_neg_one_return_rule or self.has_no_offset_to_unsigned_index_rule;
+        return self.has_name_rule or self.has_untrusted_git_rule or self.has_receiver_calls_rule or self.has_literal_arg_rule or self.has_std_path_gate_rule or self.has_extern_gate_rule or self.has_import_member_gate_rule or self.has_no_inline_asm_rule or self.has_no_error_dropping_handlers_rule or self.has_no_method_on_call_result_rule or self.has_no_ptr_field_access_on_abi_types_rule or self.has_no_raw_mul_in_len_guard_rule or self.has_no_literal_launch_size_rule or self.has_no_unrecorded_neg_one_return_rule or self.has_no_offset_to_unsigned_index_rule or self.has_no_try_in_assigned_literal_rule;
     }
 
     fn tokInTest(self: *const Walker, tok: Ast.TokenIndex) bool {
@@ -2356,6 +2357,51 @@ const Walker = struct {
                 .row_i = ri,
                 .include_tests = row.include_tests,
             };
+            try ast.walk(self.scratch, self.tree, &cctx, Hooks);
+        }
+    }
+
+    fn evalNoTryInAssignedLiteralRules(self: *Walker) !void {
+        if (!self.has_no_try_in_assigned_literal_rule) return;
+
+        for (self.rows, 0..) |row, ri| {
+            if (row.rule != .no_try_in_assigned_literal or !pathInScope(self.rel_path, row.scope)) continue;
+
+            const Ctx = struct { walker: *Walker, row_i: usize, include_tests: bool };
+            const Hooks = struct {
+                pub fn enter(ctx: *Ctx, node: Ast.Node.Index) !bool {
+                    const tree = ctx.walker.tree;
+                    if (tree.nodeTag(node) != .assign) return true;
+                    const lhs, const rhs_raw = tree.nodeData(node).node_and_node;
+                    switch (tree.nodeTag(lhs)) {
+                        .field_access, .deref => {},
+                        else => return true,
+                    }
+                    const rhs = ast.unwrapParens(tree, rhs_raw);
+                    var buf: [2]Ast.Node.Index = undefined;
+                    if (tree.fullStructInit(&buf, rhs) == null) return true;
+                    const end = tree.lastToken(rhs);
+                    var tok = tree.firstToken(rhs);
+                    while (tok <= end) : (tok += 1) {
+                        // `catch return` and `orelse return` leave the literal half-written as well.
+                        switch (tree.tokenTag(tok)) {
+                            .keyword_try, .keyword_return => {},
+                            else => continue,
+                        }
+                        if (!ctx.include_tests and ctx.walker.tokInTest(tok)) return true;
+                        try ctx.walker.emitRowHitAtDecl(
+                            ctx.row_i,
+                            tok,
+                            ctx.walker.tokDecl(tok),
+                            "try",
+                            "`try` or `return` inside a literal that is assigned to a field: if it fails, an optional or a union can already be set, and cleanup frees garbage; make the value first",
+                        );
+                        return true;
+                    }
+                    return true;
+                }
+            };
+            var cctx: Ctx = .{ .walker = self, .row_i = ri, .include_tests = row.include_tests };
             try ast.walk(self.scratch, self.tree, &cctx, Hooks);
         }
     }
@@ -5402,6 +5448,7 @@ pub fn checkBytes(
     var has_no_literal_launch_size_rule = false;
     var has_no_unrecorded_neg_one_return_rule = false;
     var has_no_offset_to_unsigned_index_rule = false;
+    var has_no_try_in_assigned_literal_rule = false;
     var has_ep1_rule = false;
     var has_decl_owners = false;
     for (rows) |row| {
@@ -5446,6 +5493,7 @@ pub fn checkBytes(
             .no_literal_launch_size => has_no_literal_launch_size_rule = true,
             .no_unrecorded_neg_one_return => has_no_unrecorded_neg_one_return_rule = true,
             .no_offset_to_unsigned_index => has_no_offset_to_unsigned_index_rule = true,
+            .no_try_in_assigned_literal => has_no_try_in_assigned_literal_rule = true,
             .require_twin_namespace => {},
             .error_path_coverage => has_ep1_rule = true,
         }
@@ -5480,6 +5528,7 @@ pub fn checkBytes(
         .has_no_literal_launch_size_rule = has_no_literal_launch_size_rule,
         .has_no_unrecorded_neg_one_return_rule = has_no_unrecorded_neg_one_return_rule,
         .has_no_offset_to_unsigned_index_rule = has_no_offset_to_unsigned_index_rule,
+        .has_no_try_in_assigned_literal_rule = has_no_try_in_assigned_literal_rule,
         .has_decl_owners = has_decl_owners,
     };
     defer walker.deinit();
@@ -5503,6 +5552,7 @@ pub fn checkBytes(
         try walker.evalNoErrorDroppingHandlersRules(pm);
     }
     try walker.evalNoInlineAsmRules();
+    try walker.evalNoTryInAssignedLiteralRules();
     try walker.evalNoUnrecordedNegOneReturnRules();
     try walker.evalNoLiteralLaunchSizeRules();
     try walker.evalNoRawMulInLenGuardRules();
@@ -6436,6 +6486,45 @@ test "error-path: Walker.evalNoLiteralLaunchSizeRules" {
             defer walker.deinit();
             try walker.evalNoLiteralLaunchSizeRules();
             try std.testing.expect(rep.findings.items.len >= 2);
+        }
+    }.runCheck, .{ &tree, &rows, &st });
+    try std.testing.expect(runs >= 3);
+}
+
+test "error-path: Walker.evalNoTryInAssignedLiteralRules" {
+    const qsgate = @import("qsgate");
+    const src_z: [:0]const u8 = "fn bad(x: anytype, a: anytype) !void {\n    x.f = .{ .p = try a.dupe() };\n    x.g.* = .{ .p = a.get() orelse return };\n}\n";
+    const rows = [_]root.Row{.{
+        .id = "QP-LIT-1",
+        .added_by = "#2011",
+        .scope = &.{"packages/quickpack/src/"},
+        .rule = .no_try_in_assigned_literal,
+    }};
+    var tree = try Ast.parse(std.testing.allocator, src_z, .{ .mode = .zig });
+    defer tree.deinit(std.testing.allocator);
+    var st = try RunState.init(std.testing.allocator, &rows, &.{});
+    defer st.deinit(std.testing.allocator);
+
+    const runs = try qsgate.run(struct {
+        fn runCheck(a: std.mem.Allocator, t: *const Ast, rs: []const root.Row, s: *RunState) !void {
+            var scratch_arena = std.heap.ArenaAllocator.init(a);
+            defer scratch_arena.deinit();
+            var rep: root.Report = .{};
+            defer rep.deinit(a);
+            var walker: Walker = .{
+                .allocator = a,
+                .scratch = scratch_arena.allocator(),
+                .rel_path = "packages/quickpack/src/fixture.zig",
+                .tree = t,
+                .rows = rs,
+                .computed_allow = &.{},
+                .state = s,
+                .report = &rep,
+                .has_no_try_in_assigned_literal_rule = true,
+            };
+            defer walker.deinit();
+            try walker.evalNoTryInAssignedLiteralRules();
+            try std.testing.expectEqual(@as(usize, 2), rep.findings.items.len);
         }
     }.runCheck, .{ &tree, &rows, &st });
     try std.testing.expect(runs >= 3);

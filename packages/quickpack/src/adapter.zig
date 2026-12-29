@@ -652,7 +652,7 @@ pub const AdapterOverlay = struct {
         return parseFromYamlAt(a, opened.bytes, overlay_path);
     }
 
-    pub fn serializeInto(self: *const AdapterOverlay, w: *std.Io.Writer, a: Allocator, base_indent: []const u8) !void {
+    pub fn serializeInto(self: *const AdapterOverlay, w: *std.Io.Writer, a: Allocator, base_indent: []const u8, use: manifest.TextUse) !void {
         if (self.kind) |s| {
             try w.print("{s}  kind: ", .{base_indent});
             try qsyaml.writeScalar(w, s);
@@ -725,7 +725,7 @@ pub const AdapterOverlay = struct {
             try w.print("{s}  entrypoints:\n", .{base_indent});
             const ep_indent = try std.fmt.allocPrint(a, "{s}  ", .{base_indent});
             defer a.free(ep_indent);
-            try manifest.writeSortedEntrypoints(w, a, &self.entrypoints, ep_indent);
+            try manifest.writeSortedEntrypoints(w, a, &self.entrypoints, ep_indent, use);
         }
         if (self.extra_deps.items.len > 0) {
             const order = try self.sortedExtraDepIndices(a);
@@ -1196,7 +1196,6 @@ pub fn detectAndSynthesize(
             }
         }
         if (ov.shim) |sh| {
-            if (!manifest.isSafeRelPath(sh)) return error.InvalidAdapter;
             const d = try allocator.dupe(u8, sh);
             if (shim_owned) |old| allocator.free(old);
             shim_owned = d;
@@ -1317,10 +1316,83 @@ pub fn detectAndSynthesize(
     };
 }
 
+/// The only writer of the text that says in which folder of a closure a command runs.
+/// `splitSubdirCmdAlloc` is the only reader. The text is part of locks and build approvals, so it
+/// must not change; a manifest field can replace it the next time the lock format changes.
 fn wrapShellCmdForSubdirAlloc(a: Allocator, subdir: []const u8, cmd: []const u8) Allocator.Error![]u8 {
     const quoted = try bin_links.shSingleQuoteAlloc(a, subdir);
     defer a.free(quoted);
     return std.fmt.allocPrint(a, "cd {s} && {s}", .{ quoted, cmd });
+}
+
+pub const SubdirCmd = struct {
+    /// Owned.
+    subdir: []u8,
+    /// Points into the text that was split.
+    cmd: []const u8,
+};
+
+/// Reads back what `wrapShellCmdForSubdirAlloc` wrote. Null for text that does not have this form.
+/// The subfolder is as written: the caller refuses one that is not a folder of the package.
+pub fn splitSubdirCmdAlloc(a: Allocator, text: []const u8) Allocator.Error!?SubdirCmd {
+    const start = "cd '";
+    const quote_in_name = "'\\''";
+    const end = "' && ";
+    if (!std.mem.startsWith(u8, text, start)) return null;
+    var subdir: std.ArrayListUnmanaged(u8) = .empty;
+    defer subdir.deinit(a);
+    var i: usize = start.len;
+    while (i < text.len) {
+        if (text[i] != '\'') {
+            try subdir.append(a, text[i]);
+            i += 1;
+        } else if (std.mem.startsWith(u8, text[i..], quote_in_name)) {
+            try subdir.append(a, '\'');
+            i += quote_in_name.len;
+        } else break;
+    }
+    if (!std.mem.startsWith(u8, text[i..], end)) return null;
+    return .{ .subdir = try subdir.toOwnedSlice(a), .cmd = text[i + end.len ..] };
+}
+
+// The reader takes back exactly what the writer wrote.
+test "error-path: splitSubdirCmdAlloc" {
+    const gpa = std.testing.allocator;
+    for ([_][2][]const u8{
+        .{ "packages/subpkg", "zig 'build' '-Dname=it'\\''s'" },
+        .{ "packages/it's a 'lib'", "make a && cd 'b' && make c || true" },
+        .{ "a && b' && c", "make 'x y' &&\nmake z\n" },
+        .{ "line\nbreak", "\n" },
+        .{ "../x", "cd 'y' && make" },
+        .{ "'", "" },
+        .{ "", "make" },
+    }) |case| {
+        const text = try wrapShellCmdForSubdirAlloc(gpa, case[0], case[1]);
+        defer gpa.free(text);
+        const got = (try splitSubdirCmdAlloc(gpa, text)) orelse return error.TestUnexpectedResult;
+        defer gpa.free(got.subdir);
+        try std.testing.expectEqualStrings(case[0], got.subdir);
+        try std.testing.expectEqualStrings(case[1], got.cmd);
+    }
+    for ([_][]const u8{
+        "",
+        "zig build",
+        "cd packages/x && make",
+        "cd 'packages/x'",
+        "cd 'packages/x",
+        "cd 'packages/x'; make",
+        "cd 'packages/x'/y && make",
+        "cd 'packages/x'  && make",
+        " cd 'packages/x' && make",
+    }) |text| try std.testing.expect((try splitSubdirCmdAlloc(gpa, text)) == null);
+
+    const runs = try @import("qsgate").run(struct {
+        fn body(a: Allocator) !void {
+            const got = (try splitSubdirCmdAlloc(a, "cd 'packages/it'\\''s' && make")) orelse return error.TestUnexpectedResult;
+            a.free(got.subdir);
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
 }
 
 fn wrapBuildCommandForSubdirAlloc(a: Allocator, subdir: []const u8, bc: *const manifest.BuildCommand) Allocator.Error!manifest.BuildCommand {
@@ -1459,6 +1531,7 @@ fn dropBuildNeighbours(
             var copy = try need.clone(a);
             errdefer copy.deinit(a);
             copy.source_only = true;
+            try setFilesFolder(a, &copy, closure_dir, subdir);
             try m.deps.append(a, copy);
         }
     }
@@ -1490,6 +1563,16 @@ fn dropBuildNeighbours(
         var twice = m.deps.orderedRemove(k);
         twice.deinit(a);
     }
+}
+
+/// `dep_manifest.bindToClosureFolder`, for a dependency from the manifest of the package in `folder`.
+fn setFilesFolder(a: Allocator, dep: *manifest.DepSpec, closure_dir: []const u8, folder: []const u8) !void {
+    // A repository may hold its own file with the name of the generated manifest.
+    if (dep.files_from != null) return error.InvalidAdapter;
+    if (!dep.namesLocalFiles()) return;
+    var closure = try @import("store.zig").Dir.openPath(a, closure_dir);
+    defer closure.close();
+    try @import("dep_manifest.zig").bindToClosureFolder(a, dep, folder, closure.fd);
 }
 
 fn optionalEql(x: ?[]const u8, y: ?[]const u8) bool {
@@ -1536,6 +1619,7 @@ pub fn synthesizeFromMonorepoClosure(
             return error.InvalidAdapter;
         }
     }
+    for (sub_m.deps.items) |*dep| try setFilesFolder(allocator, dep, clean_dir, norm_sub);
     if (origin) |o| try dropBuildNeighbours(allocator, io, clean_dir, norm_sub, &sub_m, o);
 
     if (sub_m.package_header) |ph| {
@@ -1565,9 +1649,9 @@ pub fn synthesizeFromMonorepoClosure(
         }
     }
     for (sub_m.scripts.items) |*sc| {
-        const wrapped = try wrapShellCmdForSubdirAlloc(allocator, norm_sub, sc.cmd);
-        allocator.free(sc.cmd);
-        sc.cmd = wrapped;
+        const wrapped = try wrapShellCmdForSubdirAlloc(allocator, norm_sub, sc.script_text);
+        allocator.free(sc.script_text);
+        sc.script_text = wrapped;
     }
     if (sub_m.build_script) |*bs| {
         const wrapped = try wrapBuildSpecForSubdirAlloc(allocator, norm_sub, bs);
@@ -1936,6 +2020,82 @@ test "error-path: buildNeighbour, dropBuildNeighbours" {
             try std.testing.expectEqualStrings("acme/far", closure.manifest.?.findDepConst("far").?.repo.?);
         }
     }
+}
+
+test "error-path: setFilesFolder" {
+    // One machine reads the generated manifest of a closure, another the package's own manifest from
+    // a ready-built archive. Both must find the same files and give the dependency one identity.
+    const qsgate = @import("qsgate");
+    const dep_manifest = @import("dep_manifest.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const inside = "    source: github\n    repo: acme/mono\n";
+    const uses = "    source: github\n    repo: acme/ext\n    rev: 0123456789abcdef0123456789abcdef01234567\n    patches: [fix.patch]\n    adapter: ext.yaml\n";
+    const demo = "package:\n  name: demo\n  version: 1.0.0\nlibs:\n  mine:\n" ++ uses ++
+        "  near:\n" ++ inside ++ "    subdir: packages/near\n    source_only: true\n";
+    const near = "package:\n  name: near\n  version: 1.0.0\nlibs:\n  theirs:\n" ++ uses;
+    for ([_][2][]const u8{ .{ "demo", demo }, .{ "near", near } }) |pkg| {
+        const folder = try std.fmt.allocPrint(gpa, "packages/{s}", .{pkg[0]});
+        defer gpa.free(folder);
+        try tmp.dir.createDirPath(io, folder);
+        var dir = try tmp.dir.openDir(io, folder, .{});
+        defer dir.close(io);
+        try dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = pkg[1] });
+        try dir.writeFile(io, .{ .sub_path = "fix.patch", .data = pkg[0] });
+        try dir.writeFile(io, .{ .sub_path = "shim.c", .data = "int shim;\n" });
+        try dir.writeFile(io, .{ .sub_path = "ext.yaml", .data = "kind: make\nshim: shim.c\n" });
+    }
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(root);
+    var origin_m = try manifest.Manifest.parseFromYaml(gpa, "package:\n  name: app\nlibs:\n  demo:\n" ++ inside ++ "    subdir: packages/demo\n");
+    defer origin_m.deinit();
+    var synth = try synthesizeFromMonorepoClosure(gpa, io, root, "packages/demo", "demo", &origin_m.deps.items[0]);
+    defer synth.deinit(gpa);
+
+    try std.testing.expectError(error.InvalidManifest, manifest.Manifest.parseFromYaml(gpa, synth.synthesized_yaml.?));
+    var generated = try manifest.Manifest.parseGenerated(gpa, synth.synthesized_yaml.?);
+    defer generated.deinit();
+    try dep_manifest.bindToPackage(gpa, &generated, .{ .source = .github, .adapter_kind = "monorepo_closure" }, tmp.dir.handle);
+    const mine = generated.findDep("mine").?;
+    const theirs = generated.findDep("theirs").?;
+    for ([_]*const manifest.DepSpec{ mine, theirs }) |dep| try dep_manifest.checkDeclaredByPackage(dep, "demo");
+    try std.testing.expectEqualStrings("demo", mine.findLocalFile("fix.patch").?.bytes);
+    try std.testing.expectEqualStrings("near", theirs.findLocalFile("fix.patch").?.bytes);
+
+    var own = try manifest.Manifest.parseFromYaml(gpa, demo);
+    defer own.deinit();
+    var own_dir = try tmp.dir.openDir(io, "packages/demo", .{});
+    defer own_dir.close(io);
+    try dep_manifest.bindToPackage(gpa, &own, .{ .source = .github }, own_dir.handle);
+    try std.testing.expectEqual(
+        try manifest.baseIdentityDigest(gpa, own.findDep("mine").?),
+        try manifest.baseIdentityDigest(gpa, mine),
+    );
+
+    // Two packages of the closure may give one dependency files with the same content, not others.
+    const one_name = try std.mem.replaceOwned(u8, gpa, near, "theirs:", "mine:");
+    defer gpa.free(one_name);
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/near/quickpack.yaml", .data = one_name });
+    try std.testing.expectError(error.InvalidAdapter, synthesizeFromMonorepoClosure(gpa, io, root, "packages/demo", "demo", &origin_m.deps.items[0]));
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/near/fix.patch", .data = "demo" });
+    var merged = try synthesizeFromMonorepoClosure(gpa, io, root, "packages/demo", "demo", &origin_m.deps.items[0]);
+    defer merged.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), merged.manifest.?.deps.items.len);
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, dir: []const u8, text: []const u8) !void {
+            var m = try manifest.Manifest.parseFromYaml(a, text);
+            defer m.deinit();
+            const dep = m.findDep("mine").?;
+            try setFilesFolder(a, dep, dir, "packages/demo");
+            var copy = try dep.clone(a);
+            defer copy.deinit(a);
+            try std.testing.expectEqualStrings("packages/demo", copy.files_from.?);
+        }
+    }.body, .{ root, demo });
+    try std.testing.expect(runs >= 2);
 }
 
 test "error-path: synthesizeFromMonorepoClosure" {

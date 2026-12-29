@@ -39,11 +39,19 @@ pub const HeadPickTop4x64Params = extern struct {
     n_chunks: u32,
 };
 
+pub const EmbedQ5kIdxParams = extern struct {
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
+
+    vocab: u32,
+    dim: u32,
+};
+
 pub const PARAMS_TYPES = .{
     MoeGroupParams,
     MoeDedupParams,
     HeadPickTopHParams,
     HeadPickTop4x64Params,
+    EmbedQ5kIdxParams,
 };
 
 pub const HEADER_PATH: []const u8 = "packages/groups/fusion/kernels/qs_routing_abi.h";
@@ -56,5 +64,6 @@ pub const PORTABLE_HEADER: []const u8 =
     kernel_abi.portableStructNamed(MoeGroupParams, "QsMoeGroupParams") ++ "\n" ++
     kernel_abi.portableStructNamed(MoeDedupParams, "QsMoeDedupParams") ++ "\n" ++
     kernel_abi.portableStructNamed(HeadPickTopHParams, "QsHeadPickTopHParams") ++ "\n" ++
-    kernel_abi.portableStructNamed(HeadPickTop4x64Params, "QsHeadPickTop4x64Params") ++
+    kernel_abi.portableStructNamed(HeadPickTop4x64Params, "QsHeadPickTop4x64Params") ++ "\n" ++
+    kernel_abi.portableStructNamed(EmbedQ5kIdxParams, "QsEmbedQ5kIdxParams") ++
     "\n#endif\n";

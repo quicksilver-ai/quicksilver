@@ -9,6 +9,8 @@ const builtin = @import("builtin");
 
 const Allocator = std.mem.Allocator;
 
+/// Version of the device file format. A new key needs a higher version: an older quickdevice then
+/// refuses the file because of its version, and not because of a key that it does not know (#2021).
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
 /// Validates safe lowercase endpoint identifiers (`default`, `metal`, `rdna4`, `rdna4-gfx1201`,

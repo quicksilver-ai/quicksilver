@@ -6,7 +6,7 @@ The kernels are built with [fusion](../fusion/README.md).
 
 ## When to use it
 
-Most programs do not need it: the operations of the runtime already multiply by quantized weights. Use it when you want to calculate with 8-bit integers. Your weights must be in one of its formats. The runtime does not call this group yet.
+Most programs do not need it: the operations of the runtime already multiply by quantized weights. Use it when you want to calculate with 8-bit integers. Your weights must be in one of its formats. Outside tests, only `quickllm.llm.Step.linear` uses this group: its options select 7 of the generated kernels (`packages/quickllm/src/llm_linear.zig`).
 
 To calculate in BF16, see [nax_bf16](../nax_bf16/README.md).
 

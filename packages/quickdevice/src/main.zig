@@ -59,7 +59,7 @@ fn emitProfile(allocator: std.mem.Allocator, io: std.Io, p: *const qd.DeviceProf
     try writeStdout(io, out);
 }
 
-fn printProbeErrorAndExit(allocator: std.mem.Allocator, subcmd: []const u8, err: anyerror) noreturn {
+fn printProbeErrorAndExit(allocator: std.mem.Allocator, subcmd: []const u8, err: anyerror, failed: ?*const qd.probe.FailedOverlay) noreturn {
     if (err == error.UntrustedOverlayElevation) {
         std.debug.print("quickdevice {s}: UntrustedOverlayElevation\n", .{subcmd});
         if (qd.probe.projectOverlayRepairHint(allocator)) |hint| {
@@ -71,6 +71,12 @@ fn printProbeErrorAndExit(allocator: std.mem.Allocator, subcmd: []const u8, err:
     if (err == error.ProjectOverlayNotCompleteProfile) {
         std.debug.print("quickdevice {s}: {s}\n", .{ subcmd, qd.probe.project_overlay_not_complete_profile_msg });
         std.process.exit(1);
+    }
+    if (failed) |fo| {
+        if (fo.err != null) {
+            std.debug.print("quickdevice {s}: {f}\n", .{ subcmd, fo });
+            std.process.exit(1);
+        }
     }
     std.debug.print("quickdevice {s}: {s}\n", .{ subcmd, @errorName(err) });
     std.process.exit(1);
@@ -97,9 +103,12 @@ fn loadProfileFromFile(allocator: std.mem.Allocator, io: std.Io, path: []const u
 
 fn cmdProbe(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, args: []const []const u8) !void {
     var fmt: Format = .yaml;
+    var failed: qd.probe.FailedOverlay = .{};
+    defer failed.deinit(allocator);
     var opts: qd.ProbeOptions = .{
         .home = env_cfg.get(.home),
         .overlay_path = env_cfg.get(.quickdevice_file),
+        .failed_overlay = &failed,
     };
 
     for (args) |arg| {
@@ -117,7 +126,7 @@ fn cmdProbe(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, arg
         }
     }
 
-    var prof = qd.probeHost(allocator, opts) catch |err| printProbeErrorAndExit(allocator, "probe", err);
+    var prof = qd.probeHost(allocator, opts) catch |err| printProbeErrorAndExit(allocator, "probe", err, &failed);
     defer prof.deinit(allocator);
     try emitProfile(allocator, io, &prof, fmt);
 }
@@ -226,6 +235,8 @@ fn cmdShow(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, args
         }
     }
 
+    var failed: qd.probe.FailedOverlay = .{};
+    defer failed.deinit(allocator);
     var prof = if (file_path) |fp|
         try loadProfileFromFile(allocator, io, fp)
     else
@@ -234,7 +245,8 @@ fn cmdShow(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, args
             .load_overlays = true,
             .home = env_cfg.get(.home),
             .overlay_path = env_cfg.get(.quickdevice_file),
-        }) catch |err| printProbeErrorAndExit(allocator, "show", err);
+            .failed_overlay = &failed,
+        }) catch |err| printProbeErrorAndExit(allocator, "show", err, &failed);
     defer prof.deinit(allocator);
 
     try emitProfile(allocator, io, &prof, fmt);
@@ -393,8 +405,12 @@ fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, arg
             }
             std.process.exit(1);
         },
-        error.UntrustedOverlayElevation, error.ProjectOverlayNotCompleteProfile, error.OverlayPageSizeMismatch, error.OverlayCapacityElevation => printProbeErrorAndExit(allocator, "check", err),
-        else => return err,
+        error.UntrustedOverlayElevation, error.ProjectOverlayNotCompleteProfile, error.OverlayPageSizeMismatch, error.OverlayCapacityElevation => printProbeErrorAndExit(allocator, "check", err, null),
+        else => {
+            if (choice.message.len == 0) return err;
+            std.debug.print("quickdevice check: {s}\n", .{choice.message});
+            std.process.exit(1);
+        },
     };
     defer if (resolved_opt) |*r| r.deinit(allocator);
     var fallback_prof: ?qd.DeviceProfile = null;
@@ -410,7 +426,7 @@ fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, arg
                 .load_overlays = true,
                 .home = env_cfg.get(.home),
                 .overlay_path = env_cfg.get(.quickdevice_file),
-            }) catch |err| printProbeErrorAndExit(allocator, "check", err);
+            }) catch |err| printProbeErrorAndExit(allocator, "check", err, null);
         break :blk_fp &fallback_prof.?;
     };
     const active_endpoint: ?[]const u8 = if (resolved_opt) |r| blk_ae: {

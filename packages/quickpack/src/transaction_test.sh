@@ -220,22 +220,35 @@ mkdir -p "$init_dir"
     grep -q '^error: InvalidArgs$' init.log
     test ! -e quickpack.yaml
     test ! -e .quickpack
+    test ! -e .gitignore
     if "$qpk" init one two >init.log 2>&1; then exit 1; fi
     grep -q '^error: InvalidArgs$' init.log
     test ! -e quickpack.yaml
     test ! -e .quickpack
+    test ! -e .gitignore
     if "$qpk" init --force --bogus >init.log 2>&1; then exit 1; fi
     grep -q '^error: InvalidArgs$' init.log
     test ! -e quickpack.yaml
     test ! -e .quickpack
+    test ! -e .gitignore
     if "$qpk" init --force one two >init.log 2>&1; then exit 1; fi
     grep -q '^error: InvalidArgs$' init.log
     test ! -e quickpack.yaml
     test ! -e .quickpack
+    test ! -e .gitignore
 
     "$qpk" init myapp
     grep -q '^  name: myapp$' quickpack.yaml
+    grep -q '^  version: 0\.1\.0$' quickpack.yaml
     test -d .quickpack/backends
+    test -f .gitignore
+    grep -Fxq '.quickpack/' .gitignore
+    grep -Fxq '.qpk-history/' .gitignore
+    grep -Fxq '.quickpack-adapted.yaml' .gitignore
+    grep -Fxq '.zig-cache/' .gitignore
+    grep -Fxq 'zig-out/' .gitignore
+    grep -Fxq '.DS_Store' .gitignore
+    if grep -q 'device\.yaml' .gitignore; then exit 1; fi
     printf 'libs:\n  keep:\n    source: path\n    path: ../upstream\n' >> quickpack.yaml
     cp quickpack.yaml saved.yaml
 
@@ -268,6 +281,40 @@ mkdir -p "$init_dir"
     test "$(cat external.yaml)" = keep-target
 )
 
+# Bare `qpk init` defaults package.name to the current folder name (like `npm init`),
+# preserves pre-existing `.gitignore` bytes, CRLF/LF line endings, and fails closed on
+# oversized `.gitignore` before writing `quickpack.yaml` or `.quickpack/`.
+init_default_dir="$work/my-starter-folder"
+mkdir -p "$init_default_dir"
+(
+    cd "$init_default_dir"
+    printf 'my-custom-output/\r\n.quickpack/\r\n' > .gitignore
+    "$qpk" init
+    grep -q '^  name: my-starter-folder$' quickpack.yaml
+    grep -q '^  version: 0\.1\.0$' quickpack.yaml
+    python3 -c '
+data = open(".gitignore", "rb").read()
+prefix = b"my-custom-output/\r\n.quickpack/\r\n"
+assert data.startswith(prefix), repr(data)
+suffix = data[len(prefix):]
+assert suffix == b"\r\n# Quickpack (added by qpk init)\r\n.qpk-history/\r\n.quickpack-adapted.yaml\r\n", repr(suffix)
+'
+    cp .gitignore gi-before.txt
+    "$qpk" init --force
+    cmp gi-before.txt .gitignore
+)
+
+init_big_gi_dir="$work/init-oversized-gitignore"
+mkdir -p "$init_big_gi_dir"
+(
+    cd "$init_big_gi_dir"
+    python3 -c 'open(".gitignore", "wb").write(b"a" * (512 * 1024 + 16))'
+    if "$qpk" init biggi >init.log 2>&1; then exit 1; fi
+    grep -q 'TooLarge' init.log
+    test ! -e quickpack.yaml
+    test ! -e .quickpack
+)
+
 # `qpk add` refuses a dependency whose variables in `qpk run` have the names of another one's.
 env_dir="$work/env-name-conflict"
 mkdir -p "$env_dir"
@@ -298,11 +345,13 @@ mkdir -p "$name_dir/r1" "$name_dir/r2" "$name_dir/r3" "$name_dir/r4"
         grep -Fq '[A-Za-z0-9._-]' init.log
         test ! -e quickpack.yaml
         test ! -e .quickpack
+        test ! -e .gitignore
     done
     if "$qpk" init --force "" >init.log 2>&1; then exit 1; fi
     grep -q '^error: InvalidName$' init.log
     test ! -e quickpack.yaml
     test ! -e .quickpack
+    test ! -e .gitignore
 
     # Row 2: hand-written name: "" makes qpk lock fail with InvalidName (not InvalidLockfile)
     # and stage nothing.
@@ -444,3 +493,122 @@ fresh_global_home="$work/fresh-global-home"
     grep -Fq 'Global packages: none' "$work/fresh-status-g.log"
     test -z "$(ls -A "$fresh_global_home/global" 2>/dev/null || true)"
 )
+
+# A package or a build may hold a read-only folder. Every command that replaces or removes it must
+# still work, and nothing of a build may stay in the live store.
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/upstream-license"
+mkdir "$work/read-only"
+cd "$work/read-only"
+for p in locked other; do
+  mkdir -p "pkgs/$p/inside"
+  cp ../upstream-license "pkgs/$p/LICENSE"
+  echo one > "pkgs/$p/inside/data"
+  printf 'package:\n  name: %s\n  version: 0.1.0\n  kind: lib\n  license: MIT\n' "$p" > "pkgs/$p/quickpack.yaml"
+done
+chmod 555 pkgs/locked/inside
+"$qpk" init read-only
+"$qpk" add path:pkgs/locked
+"$qpk" add path:pkgs/other
+test "$(cat .quickpack/libs/locked/inside/data)" = one
+read_only_bad=''
+chmod 755 pkgs/locked/inside
+echo two > pkgs/locked/inside/data
+chmod 555 pkgs/locked/inside
+"$qpk" update locked || read_only_bad+=' update'
+test "$(cat .quickpack/libs/locked/inside/data)" = two || read_only_bad+=' update-content'
+"$qpk" remove locked || read_only_bad+=' remove'
+test ! -e .quickpack/libs/locked || read_only_bad+=' remove-content'
+test -e .quickpack/libs/other/inside/data || read_only_bad+=' other-package'
+
+mkdir "$work/read-only-build"
+cd "$work/read-only-build"
+mkdir upstream
+cp ../upstream-license upstream/LICENSE
+cat > quickpack.yaml <<'YAML'
+package:
+  name: read-only-build
+  version: 0.1.0
+kernels:
+  fixture:
+    source: path
+    path: upstream
+    build: "mkdir -p $HOME/left && echo x > $HOME/left/file && chmod 555 $HOME/left && echo built > marker"
+YAML
+"$qpk" install --no-build
+"$qpk" approve fixture
+"$qpk" install --allow-builds
+test "$(cat .quickpack/kernels/fixture/marker)" = built
+if test -e .quickpack/.staging; then
+  find .quickpack/.staging
+  read_only_bad+=' build-home'
+fi
+if [[ -n "$read_only_bad" ]]; then
+  echo "read-only folders:$read_only_bad" >&2
+  exit 1
+fi
+
+# `qpk verify` finds everything that install, rollback and recovery refuse: a package that the lock
+# does not name, a file between the packages, and a link that leads out of its package.
+mkdir "$work/verify-extra"
+cd "$work/verify-extra"
+mkdir -p pkgs/kept
+cp ../upstream-license pkgs/kept/LICENSE
+echo kept > pkgs/kept/data
+printf 'package:\n  name: kept\n  version: 0.1.0\n  kind: lib\n  license: MIT\n' > pkgs/kept/quickpack.yaml
+"$qpk" init verify-extra
+"$qpk" add path:pkgs/kept
+"$qpk" verify
+verify_bad=''
+refused_by_verify() {
+  local out status=0
+  out=$("$qpk" verify 2>&1) || status=$?
+  printf '%s\n' "$out"
+  if [[ $status -eq 0 ]] || ! grep -Fq "$2" <<< "$out"; then verify_bad+=" $1"; fi
+}
+mkdir -p .quickpack/libs/extra
+echo x > .quickpack/libs/extra/data
+refused_by_verify extra-package "libs/extra"
+rm -r .quickpack/libs/extra
+mkdir -p .quickpack/kernels
+echo x > .quickpack/kernels/stray
+refused_by_verify stray-file "kernels/stray"
+rm .quickpack/kernels/stray
+"$qpk" verify
+
+# qpk 0.6.0 can have published a work folder. Every command that makes a new store drops it, a
+# rollback to that store still works, and a file of the Finder is no error.
+leave_work_folder() {
+  mkdir -p .quickpack/.staging/build-old-1/left
+  echo x > .quickpack/.staging/build-old-1/left/file
+  chmod 555 .quickpack/.staging/build-old-1/left
+}
+leave_work_folder
+refused_by_verify work-folder "unexpected entry '.staging'"
+"$qpk" install || verify_bad+=' install-with-work-folder'
+"$qpk" verify || verify_bad+=' verify-after-install'
+mkdir -p pkgs/second
+cp ../upstream-license pkgs/second/LICENSE
+printf 'package:\n  name: second\n  version: 0.1.0\n  kind: lib\n  license: MIT\n' > pkgs/second/quickpack.yaml
+leave_work_folder
+"$qpk" add path:pkgs/second || verify_bad+=' add-with-work-folder'
+"$qpk" verify || verify_bad+=' verify-after-add'
+"$qpk" rollback || verify_bad+=' rollback-to-work-folder'
+test -e .quickpack/.staging || verify_bad+=' rollback-did-not-test-anything'
+"$qpk" install || verify_bad+=' install-after-rollback'
+"$qpk" verify || verify_bad+=' verify-after-rollback'
+"$qpk" add path:pkgs/second || verify_bad+=' add-again'
+leave_work_folder
+"$qpk" remove second || verify_bad+=' remove-with-work-folder'
+"$qpk" verify || verify_bad+=' verify-after-remove'
+echo x > .quickpack/.DS_Store
+echo x > .quickpack/libs/.DS_Store
+"$qpk" verify || verify_bad+=' finder-file'
+rm .quickpack/.DS_Store .quickpack/libs/.DS_Store
+
+# The digest would refuse this too. The check for links comes first and names the reason.
+ln -s ../../../pkgs/kept/data .quickpack/libs/kept/outside
+refused_by_verify link-out-of-package "a link leads out of the package"
+if [[ -n "$verify_bad" ]]; then
+  echo "qpk verify accepts:$verify_bad" >&2
+  exit 1
+fi

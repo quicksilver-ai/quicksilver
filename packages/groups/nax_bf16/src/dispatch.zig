@@ -169,6 +169,7 @@ pub const DEFAULT_OCCUPANCY_CONTRACT: OccupancyContract = .{
 
 fn tileFromGraph(comptime g: fusion.tree.Graph, comptime k_quantum: u32) TileSpec {
     const tc = g.single.matmul.tile_config;
+    if (tc.swz != 0) @compileError("planDispatch launches a 2D grid, so an nax_bf16 graph must have swz = 0");
     return .{
         .bm = @as(u32, tc.bm),
         .bn = @as(u32, tc.bn),
