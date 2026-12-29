@@ -1645,7 +1645,37 @@ test "quickpack_lookup: lockProvidedBackends and checkLock multi-section v4, dri
     }
 }
 
-test "quickpack_lookup: checkLock and lockProvidedBackends refuse earlier-v4 per-device locks with LockFromEarlierQpk" {
+test "quickpack_lookup: the backends of a project come from quickpack.yaml, not from the lock (#2077)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const proj = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(proj);
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = "package:\n  name: app\n  version: 0.1.0\nentrypoints:\n  metal:\n    library: libapp.dylib\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "quickpack.lock",
+        .data =
+        \\version: 5
+        \\sections:
+        \\  cpu/macos/arm64:
+        \\    backend: cpu
+        \\    os: macos
+        \\    arch: arm64
+        \\    provided_backends: [cpu]
+        \\    build_mode: no-build
+        \\    resolution: null
+        \\    packages: {}
+        \\
+        ,
+    });
+    const backends = try lockProvidedBackends(a, io, proj);
+    defer freeStringSlice(a, backends);
+    try std.testing.expectEqual(@as(usize, 1), backends.len);
+    try std.testing.expectEqualStrings("metal", backends[0]);
+}
+
+test "quickpack_lookup: checkLock and lockProvidedBackends refuse earlier-v4per-device locks with LockFromEarlierQpk" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});

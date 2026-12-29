@@ -5272,6 +5272,98 @@ test "Q1 rejects unsupported schemas and incomplete locks" {
     try std.testing.expectError(error.InvalidManifest, Manifest.parseFromYaml(a, "schema: 9\n"));
 }
 
+/// A version 5 lock with one package, whose location, own fields and edge fields the caller writes.
+fn testOneEntryLock(a: Allocator, source: []const u8, resolved: []const u8, fields: []const u8, edge: []const u8) ![]u8 {
+    const sha = "a" ** 64;
+    return std.fmt.allocPrint(a,
+        \\version: 5
+        \\sections:
+        \\  cpu/linux/x86_64:
+        \\    backend: cpu
+        \\    os: linux
+        \\    arch: x86_64
+        \\    build_mode: no-build
+        \\    resolution: null
+        \\    packages:
+        \\      demo:
+        \\        kind: libs
+        \\        install_path: .quickpack/libs/demo
+        \\        base_identity_sha256: "qpk-base-inputs-v1:{s}"
+        \\        prepared_sha256: "sha256-tree-v2:{s}"
+        \\        source: {s}
+        \\        resolved: "{s}"
+        \\        {s}
+        \\        edges:
+        \\          - from: "root:app"
+        \\            {s}
+        \\
+    , .{ sha, sha, source, resolved, fields, edge });
+}
+
+test "a lock entry whose fields do not belong together is refused (#2077)" {
+    const a = std.testing.allocator;
+    const git = "git+https://github.com/acme/demo.git";
+    const commit = "commit: \"" ++ "ab" ** 20 ++ "\"";
+    const nl = "\n        ";
+    const digest = nl ++ "archive_sha256: \"" ++ "c" ** 64 ++ "\"";
+    const name = nl ++ "archive_name: demo-1.0.0-source.tar.gz";
+    const tag = nl ++ "tag: v1.0.0";
+    const range = "want: \"^1.0\"";
+    const range_tag = range ++ "\n            tag: v1.0.0";
+    const Row = struct {
+        source: []const u8,
+        resolved: []const u8,
+        fields: []const u8 = "built: false",
+        edge: []const u8 = "want: head",
+        /// The field that is refused, or null for a combination that qpk writes, now or before.
+        bad: ?[]const u8 = null,
+    };
+    for ([_]Row{
+        .{ .source = "github", .resolved = git, .fields = commit },
+        .{ .source = "github", .resolved = git, .fields = commit ++ tag ++ digest, .edge = range_tag },
+        .{ .source = "github", .resolved = git, .fields = commit ++ tag ++ digest ++ nl ++ "archive_kind: prebuilt", .edge = range_tag },
+        .{ .source = "github", .resolved = git, .fields = commit ++ tag ++ digest ++ nl ++ "archive_kind: prebuilt" ++ nl ++ "archive_name: demo-1.0.0-macos-arm64.tar.gz", .edge = range_tag },
+        .{ .source = "github", .resolved = git, .fields = commit ++ tag ++ digest ++ nl ++ "archive_kind: source" ++ name, .edge = range_tag },
+        .{ .source = "github", .resolved = git, .fields = commit, .edge = "want: \"rev:" ++ "ab" ** 20 ++ "\"" },
+        .{ .source = "github", .resolved = git, .fields = commit, .edge = "want: \"rev:" ++ "AB" ** 20 ++ "\"" },
+        .{ .source = "github", .resolved = git, .fields = commit, .edge = "want: \"rev:main\"" },
+        .{ .source = "git", .resolved = "git+ssh://git@example.org/demo.git", .fields = commit, .edge = range_tag },
+        .{ .source = "hf", .resolved = "hf://acme/demo", .fields = commit },
+        .{ .source = "url", .resolved = "https://example.org/demo.tar.gz" },
+        .{ .source = "path", .resolved = "path:../demo", .edge = range },
+        // Only a tag on GitHub names a release, and only a release has an archive.
+        .{ .source = "github", .resolved = git, .fields = commit ++ digest, .bad = "archive_sha256" },
+        .{ .source = "github", .resolved = git, .fields = commit ++ name, .bad = "archive_name" },
+        .{ .source = "github", .resolved = git, .fields = commit ++ nl ++ "archive_kind: prebuilt", .bad = "archive_kind" },
+        .{ .source = "github", .resolved = git, .fields = commit ++ tag ++ digest ++ nl ++ "archive_kind: source", .bad = "archive_name" },
+        .{ .source = "git", .resolved = git, .fields = commit ++ tag, .bad = "tag" },
+        .{ .source = "git", .resolved = git, .fields = commit ++ digest, .bad = "archive_sha256" },
+        .{ .source = "path", .resolved = "path:../demo", .fields = "archive_kind: prebuilt", .bad = "archive_kind" },
+        // An edge tag is a Git tag.
+        .{ .source = "path", .resolved = "path:../demo", .edge = range_tag, .bad = "edges.tag" },
+        .{ .source = "url", .resolved = "https://example.org/demo.tar.gz", .edge = range_tag, .bad = "edges.tag" },
+        .{ .source = "hf", .resolved = "hf://acme/demo", .fields = commit, .edge = range_tag, .bad = "edges.tag" },
+        // The location has the form of its source.
+        .{ .source = "github", .resolved = "hf://acme/demo", .fields = commit, .bad = "resolved" },
+        .{ .source = "git", .resolved = "path:../demo", .fields = commit, .bad = "resolved" },
+        .{ .source = "hf", .resolved = git, .fields = commit, .bad = "resolved" },
+        .{ .source = "url", .resolved = "path:../demo", .bad = "resolved" },
+        .{ .source = "url", .resolved = git, .bad = "resolved" },
+        .{ .source = "path", .resolved = "https://example.org/demo.tar.gz", .bad = "resolved" },
+        // A request for one commit is locked to that commit.
+        .{ .source = "github", .resolved = git, .fields = commit, .edge = "want: \"rev:" ++ "cd" ** 20 ++ "\"", .bad = "commit" },
+        .{ .source = "hf", .resolved = "hf://acme/demo", .fields = commit, .edge = "want: \"rev:" ++ "cd" ** 20 ++ "\"", .bad = "commit" },
+    }) |row| {
+        const text = try testOneEntryLock(a, row.source, row.resolved, row.fields, row.edge);
+        defer a.free(text);
+        errdefer std.debug.print("lock:\n{s}", .{text});
+        if (row.bad == null) {
+            var lf = try Lockfile.decodeForReader(a, text);
+            lf.deinit();
+        } else try std.testing.expectError(error.InvalidLockfile, Lockfile.decodeForReader(a, text));
+    }
+}
+
 test "Q1 distinguishes v4 locks from legacy v1, v2, and v3" {
     const a = std.testing.allocator;
     var v1 = try Lockfile.decodeForReader(a, "version: 1\npackages: {}\n");
