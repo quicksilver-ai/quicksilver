@@ -17,7 +17,7 @@ libs:
   mlx_serve_text:
     source: github
     repo: davidtai/mlx-serve
-    rev: "7ccc619333f4962356de669edf7d13526c1c7c16"
+    rev: "e45223b83778aacd67d76ff76902c55cf9a2e864"
     files:
       - src/sdk/tokenizer
       - src/sdk/grammar
@@ -38,6 +38,8 @@ libs:
       - src/host/chat/reasoning/split.zig
       - src/host/chat/reasoning/stream_gate.zig
       - src/host/chat/reasoning/think_tags.zig
+      - src/host/chat/tools/arg_type.zig
+      - src/host/chat/tools/call_end.zig
       - src/host/chat/tools/ctrl_tags.zig
       - src/host/chat/tools/dsml.zig
       - src/host/chat/tools/gemma4.zig

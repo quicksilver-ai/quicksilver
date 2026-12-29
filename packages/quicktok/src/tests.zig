@@ -1831,7 +1831,7 @@ test "quicktok (#1796): a reply cut at any byte gives the full call or no call" 
 test "quicktok (#2057): a value keeps its text and its declared type, and no call is lost" {
     const gpa = std.testing.allocator;
     const tools_json =
-        \\[{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"note":{"type":["string","null"]}}}}},
+        \\[{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"note":{"type":["string","null"]},"lines":{"type":"array"},"mode":{"type":"integer"},"force":{"type":"boolean"},"size":{"type":["string","integer"]}}}}},
         \\{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]
     ;
     const paris = "\n<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>";
@@ -1839,6 +1839,8 @@ test "quicktok (#2057): a value keeps its text and its declared type, and no cal
     const xml_end = "\n</parameter>\n</function>\n</tool_call>";
     const dsml = "<｜DSML｜function_calls><｜DSML｜invoke name=\"write_file\"><｜DSML｜parameter name=\"content\" string=\"true\">";
     const dsml_end = "</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>";
+    const atem = "<|start|>assistant to=write_file<|message|><atem:function_calls><atem:invoke name=\"write_file\"><atem:parameter name=\"";
+    const atem_end = "</atem:parameter></atem:invoke></atem:function_calls><|eot|>";
     const cases = [_]struct { label: []const u8, reply: []const u8, args: ?[]const u8 = null, weather: bool = false, content: []const u8 = "" }{
         .{
             .label = "JSON, close tag in a string",
@@ -1877,6 +1879,15 @@ test "quicktok (#2057): a value keeps its text and its declared type, and no cal
             .label = "a quoted null where the schema allows null",
             .reply = "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"note\":\"null\"}}</tool_call>",
             .args = "{\"note\":\"null\"}",
+        },
+        .{ .label = "Muse, a quoted list", .reply = atem ++ "lines\">\"[1]\"" ++ atem_end, .args = "{\"lines\":[1]}" },
+        .{ .label = "Muse, a quoted integer", .reply = atem ++ "mode\">\"3\"" ++ atem_end, .args = "{\"mode\":3}" },
+        .{ .label = "Muse, a quoted boolean", .reply = atem ++ "force\">\"true\"" ++ atem_end, .args = "{\"force\":true}" },
+        .{ .label = "Muse, 3 where text is allowed", .reply = atem ++ "size\">3" ++ atem_end, .args = "{\"size\":\"3\"}" },
+        .{
+            .label = "Qwen XML, 3 where text is allowed",
+            .reply = "<tool_call>\n<function=write_file>\n<parameter=size>\n3" ++ xml_end,
+            .args = "{\"size\":\"3\"}",
         },
     };
     var failed: usize = 0;
