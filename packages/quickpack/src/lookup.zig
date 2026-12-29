@@ -8,8 +8,8 @@
 //! - Uses `store.Store` and `store.Dir` (`fsopen` containment) so symlink escapes out of
 //!   `.quickpack/` or the project directory fail closed, and never reads process CWD.
 //! - Delegates entrypoint selection to the single canonical selector in `manifest.zig` (#786/#839).
-//! - Delegates Lock v4 section-key, `provided_backends` union, section selection, and
-//!   `qpk-resolution-v4` fingerprint checks to the single owner in `manifest.zig` (#822).
+//! - Delegates Lock v4 section-key, section selection, and `qpk-resolution-v4` fingerprint
+//!   checks to the single owner in `manifest.zig` (#822).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -103,12 +103,10 @@ pub const ResolvedEntrypoint = struct {
 pub const LockCheckResult = struct {
     section_key: []u8,
     backend: []u8,
-    provided_backends: [][]u8,
 
     pub fn deinit(self: *LockCheckResult, a: Allocator) void {
         a.free(self.section_key);
         a.free(self.backend);
-        freeStringSlice(a, self.provided_backends);
         self.* = undefined;
     }
 };
@@ -156,7 +154,7 @@ pub fn errorHint(err: anyerror) []const u8 {
     };
 }
 
-/// Frees a slice of owned strings returned by lookup helpers such as `lockProvidedBackends`.
+/// Frees a slice of owned strings returned by lookup helpers such as `projectBackends`.
 pub fn freeStringSlice(a: Allocator, items: [][]u8) void {
     for (items) |s| a.free(s);
     a.free(items);
@@ -830,10 +828,10 @@ pub fn resolveEntrypoint(
     );
 }
 
-/// Reads `<project_dir>/quickpack.lock` (v4) and returns the deduplicated, sorted union of
-/// `provided_backends` across all sections via `manifest.Lockfile.providedBackendsUnionAlloc`.
+/// The backends that `<project_dir>/quickpack.yaml` names, for a project that has a readable lock.
+/// The lock lists them too, but no fingerprint covers that list (#2077).
 /// Caller frees with `freeStringSlice`.
-pub fn lockProvidedBackends(
+pub fn projectBackends(
     a: Allocator,
     io: std.Io,
     project_dir: []const u8,
@@ -848,8 +846,10 @@ pub fn lockProvidedBackends(
         struct {
             fn read(_: void, alloc: Allocator, proj_dir: *const store.Dir) LookupError![][]u8 {
                 var lf = try readLockfileV5(alloc, proj_dir);
-                defer lf.deinit();
-                return lf.providedBackendsUnionAlloc(alloc);
+                lf.deinit();
+                var m = (try readOptionalProjectManifest(alloc, proj_dir)) orelse return error.ManifestMalformed;
+                defer m.deinit();
+                return m.providedBackendsAlloc(alloc);
             }
         }.read,
         deinitStringSlicePtr,
@@ -907,24 +907,7 @@ pub fn checkLock(
 
                 const section_key = try alloc.dupe(u8, sec.key);
                 errdefer alloc.free(section_key);
-                const out_backend = try alloc.dupe(u8, sec.backend);
-                errdefer alloc.free(out_backend);
-                const prov = try alloc.alloc([]u8, sec.provided_backends.items.len);
-                var filled: usize = 0;
-                errdefer {
-                    for (prov[0..filled]) |s| alloc.free(s);
-                    alloc.free(prov);
-                }
-                for (sec.provided_backends.items, 0..) |b, i| {
-                    prov[i] = try alloc.dupe(u8, b);
-                    filled += 1;
-                }
-
-                return .{
-                    .section_key = section_key,
-                    .backend = out_backend,
-                    .provided_backends = prov,
-                };
+                return .{ .section_key = section_key, .backend = try alloc.dupe(u8, sec.backend) };
             }
         }.read,
         LockCheckResult.deinit,
@@ -1434,7 +1417,7 @@ test "quickpack_lookup: resolveEntrypoint #839 precedence, missing library, dire
     try std.testing.expectError(error.StoreMissing, resolveEntrypoint(a, io, proj_empty, "metal_only", "metal"));
 }
 
-test "quickpack_lookup: lockProvidedBackends and checkLock multi-section v4, drift, legacy, earlier-v4, and CWD isolation" {
+test "quickpack_lookup: projectBackends and checkLock multi-section v4, drift, legacy, earlier-v4, and CWD isolation" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1455,7 +1438,7 @@ test "quickpack_lookup: lockProvidedBackends and checkLock multi-section v4, dri
     try std.testing.expectError(error.UnknownTargetTriple, tripleFor("", "linux", "x86_64"));
 
     // 1) Missing lockfile -> LockfileMissing.
-    try std.testing.expectError(error.LockfileMissing, lockProvidedBackends(a, io, proj));
+    try std.testing.expectError(error.LockfileMissing, projectBackends(a, io, proj));
     try std.testing.expectError(error.LockfileMissing, checkLock(a, io, proj, metal_triple));
 
     // 2) Legacy v3 lockfile -> LegacyLockfile.
@@ -1463,7 +1446,7 @@ test "quickpack_lookup: lockProvidedBackends and checkLock multi-section v4, dri
         .sub_path = "proj_v4/quickpack.lock",
         .data = "version: 3\nresolution: null\npackages: {}\n",
     });
-    try std.testing.expectError(error.LegacyLockfile, lockProvidedBackends(a, io, proj));
+    try std.testing.expectError(error.LegacyLockfile, projectBackends(a, io, proj));
     try std.testing.expectError(error.LegacyLockfile, checkLock(a, io, proj, metal_triple));
 
     // 3) Malformed Lock v4 (including forbidden legacy `license:` field per D2(a)) -> LockfileMalformed.
@@ -1490,7 +1473,7 @@ test "quickpack_lookup: lockProvidedBackends and checkLock multi-section v4, dri
         \\
         ,
     });
-    try std.testing.expectError(error.LockfileMalformed, lockProvidedBackends(a, io, proj));
+    try std.testing.expectError(error.LockfileMalformed, projectBackends(a, io, proj));
     try std.testing.expectError(error.LockfileMalformed, checkLock(a, io, proj, metal_triple));
 
     // 4) Build a real multi-section Lock v4 with an adapter_recipe relative to `proj_v4` (NOT process CWD),
@@ -1534,9 +1517,9 @@ test "quickpack_lookup: lockProvidedBackends and checkLock multi-section v4, dri
     const nax_id = try manifest.baseIdentitySha256(a, nax_dep);
     defer a.free(nax_id);
 
-    var e_base = try testMakePathEntry(a, .lib, "base_lib", "./vendor/base_lib", "root:app_v4", base_id);
+    var e_base = try testMakePathEntry(a, .lib, "base_lib", "path:./vendor/base_lib", "root:app_v4", base_id);
     defer e_base.deinit(a);
-    var e_nax = try testMakePathEntry(a, .lib, "nax_kern", "./vendor/nax_kern", "root:app_v4", nax_id);
+    var e_nax = try testMakePathEntry(a, .lib, "nax_kern", "path:./vendor/nax_kern", "root:app_v4", nax_id);
     defer e_nax.deinit(a);
 
     var proj_dir = try store.Dir.openPath(a, proj);
@@ -1573,20 +1556,16 @@ test "quickpack_lookup: lockProvidedBackends and checkLock multi-section v4, dri
     defer a.free(lock_yaml);
     try tmp.dir.writeFile(io, .{ .sub_path = "proj_v4/quickpack.lock", .data = lock_yaml });
 
-    // 4a) lockProvidedBackends returns sorted deduplicated union across all v4 sections.
-    const prov = try lockProvidedBackends(a, io, proj);
+    // 4a) A manifest that names no backend gives an empty list, whatever the lock lists.
+    const prov = try projectBackends(a, io, proj);
     defer freeStringSlice(a, prov);
-    try std.testing.expectEqual(@as(usize, 3), prov.len);
-    try std.testing.expectEqualStrings("cpu", prov[0]);
-    try std.testing.expectEqualStrings("cuda", prov[1]);
-    try std.testing.expectEqualStrings("metal", prov[2]);
+    try std.testing.expectEqual(@as(usize, 0), prov.len);
 
     // 4b) Metal triple selects metal/macos/arm64 without .quickpack/ and passes fingerprint check.
     var res_metal = try checkLock(a, io, proj, metal_triple);
     defer res_metal.deinit(a);
     try std.testing.expectEqualStrings("metal/macos/arm64", res_metal.section_key);
     try std.testing.expectEqualStrings("metal", res_metal.backend);
-    try std.testing.expectEqual(@as(usize, 2), res_metal.provided_backends.len);
 
     // 4c) CUDA triple selects cuda/linux/x86_64 without .quickpack/.
     var res_cuda = try checkLock(a, io, proj, cuda_triple);
@@ -1669,13 +1648,13 @@ test "quickpack_lookup: the backends of a project come from quickpack.yaml, not 
         \\
         ,
     });
-    const backends = try lockProvidedBackends(a, io, proj);
+    const backends = try projectBackends(a, io, proj);
     defer freeStringSlice(a, backends);
     try std.testing.expectEqual(@as(usize, 1), backends.len);
     try std.testing.expectEqualStrings("metal", backends[0]);
 }
 
-test "quickpack_lookup: checkLock and lockProvidedBackends refuse earlier-v4per-device locks with LockFromEarlierQpk" {
+test "quickpack_lookup: checkLock and projectBackends refuse earlier-v4 per-device locks with LockFromEarlierQpk" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1745,7 +1724,7 @@ test "quickpack_lookup: checkLock and lockProvidedBackends refuse earlier-v4per-
     const metal_triple = try tripleFor("metal", "macos", "arm64");
     for (cases) |lock_text| {
         try tmp.dir.writeFile(io, .{ .sub_path = "proj_earlier/quickpack.lock", .data = lock_text });
-        try std.testing.expectError(error.LockFromEarlierQpk, lockProvidedBackends(a, io, proj));
+        try std.testing.expectError(error.LockFromEarlierQpk, projectBackends(a, io, proj));
         try std.testing.expectError(error.LockFromEarlierQpk, checkLock(a, io, proj, metal_triple));
     }
 }
@@ -2011,6 +1990,26 @@ test "quickpack_lookup: listOptionalWeights and findDeclaredWeight (#1456)" {
     // Symlinked weight directory fails closed with PathEscape.
     try tmp.dir.symLink(io, "/tmp", "proj_optw/.quickpack/weights/qwen4-oq4e", .{});
     try std.testing.expectError(error.PathEscape, listOptionalWeights(a, io, proj, null, "metal"));
+}
+
+test "error-path: projectBackends" {
+    const qsgate = @import("qsgate");
+    const a0 = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const proj = try std.fmt.allocPrint(a0, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a0.free(proj);
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.lock", .data = "version: 5\nsections: {}\n" });
+    try std.testing.expectError(error.ManifestMalformed, projectBackends(a0, io, proj));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = "package:\n  name: app\nentrypoints:\n  cuda: {library: l.so}\n  metal: {library: l.dylib}\n" });
+    const runs = try qsgate.run(struct {
+        fn runBackends(a: Allocator, io_in: std.Io, p: []const u8) !void {
+            freeStringSlice(a, try projectBackends(a, io_in, p));
+        }
+    }.runBackends, .{ io, proj });
+    try std.testing.expect(runs >= 2);
 }
 
 test "error-path: listOptionalWeights, findDeclaredWeight" {

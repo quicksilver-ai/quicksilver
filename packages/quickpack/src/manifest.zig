@@ -4143,6 +4143,41 @@ pub fn validateLockEntries(a: Allocator, entries: []const LockEntry, strict: boo
     }
 }
 
+const LockFieldFault = struct { field: []const u8, rule: []const u8 };
+
+/// The one table of which fields of a lock entry belong together (#2077). Returns the first field
+/// that no version of qpk writes next to the others.
+fn lockFieldFault(e: *const LockEntry) ?LockFieldFault {
+    if (e.tag != null and e.source != .github) return .{ .field = "tag", .rule = "needs the source github" };
+    if (e.tag == null) {
+        const rule = "needs a release `tag`";
+        if (e.archive_kind != null) return .{ .field = "archive_kind", .rule = rule };
+        if (e.archive_name != null) return .{ .field = "archive_name", .rule = rule };
+        if (e.archive_sha256 != null) return .{ .field = "archive_sha256", .rule = rule };
+    }
+    if (e.archive_kind == .source and e.archive_name == null) {
+        return .{ .field = "archive_name", .rule = "is missing, but `archive_kind` is source" };
+    }
+    const location_fits = switch (e.source) {
+        .github, .git => std.mem.startsWith(u8, e.resolved, "git+"),
+        .hf => std.mem.startsWith(u8, e.resolved, "hf://"),
+        .path => std.mem.startsWith(u8, e.resolved, "path:"),
+        .url => isSafeGitUrl(e.resolved),
+    };
+    if (!location_fits) return .{ .field = "resolved", .rule = "is not a location of its `source`" };
+    for (e.edges.items) |*edge| {
+        if (edge.tag != null and e.source != .github and e.source != .git) {
+            return .{ .field = "edges.tag", .rule = "needs the source github or git" };
+        }
+        const rev = edge.revRef() orelse continue;
+        const commit = e.commit orelse continue;
+        if (isFullCommitSha(rev) and !std.ascii.eqlIgnoreCase(rev, commit)) {
+            return .{ .field = "commit", .rule = "is not the commit that `want` names" };
+        }
+    }
+    return null;
+}
+
 const LockEntrySchema = enum { v1_v2, v3, v4, v5 };
 
 fn parsePackagesMap(
@@ -4814,6 +4849,14 @@ pub const LockSection = struct {
         defer a.free(expected_key);
         if (!std.mem.eql(u8, self.key, expected_key)) return error.InvalidLockfile;
         try validateLockEntries(a, self.entries.items, true);
+        for (self.entries.items) |*e| {
+            const fault = lockFieldFault(e) orelse continue;
+            std.debug.print(
+                "qpk: invalid lock section '{s}': '{s}' of '{s}' {s}; restore {s} from version control, or delete it and run `qpk lock`, which chooses the versions again\n",
+                .{ self.key, fault.field, e.name, fault.rule, LOCK_FILE },
+            );
+            return error.InvalidLockfile;
+        }
         if (self.build_mode == .no_build) {
             for (self.entries.items) |*e| {
                 if (!e.built) continue;
@@ -4929,22 +4972,6 @@ pub const Lockfile = struct {
             }
         }
         try self.sections.append(self.allocator, section);
-    }
-
-    /// Returns the deduplicated, sorted union of `provided_backends` across all v4 sections.
-    pub fn providedBackendsUnionAlloc(self: *const Lockfile, a: Allocator) Allocator.Error![][]u8 {
-        var list: std.ArrayListUnmanaged([]u8) = .empty;
-        errdefer {
-            for (list.items) |s| a.free(s);
-            list.deinit(a);
-        }
-        for (self.sections.items) |*s| {
-            for (s.provided_backends.items) |b| {
-                try appendUniqueOwnedStr(a, &list, b);
-            }
-        }
-        sortOwnedStrings(list.items);
-        return list.toOwnedSlice(a);
     }
 
     /// Single selector for Lock v4 sections: exact `(backend, os, arch)` triple match (#953).
@@ -5357,10 +5384,24 @@ test "a lock entry whose fields do not belong together is refused (#2077)" {
         const text = try testOneEntryLock(a, row.source, row.resolved, row.fields, row.edge);
         defer a.free(text);
         errdefer std.debug.print("lock:\n{s}", .{text});
-        if (row.bad == null) {
+        const bad = row.bad orelse {
             var lf = try Lockfile.decodeForReader(a, text);
             lf.deinit();
-        } else try std.testing.expectError(error.InvalidLockfile, Lockfile.decodeForReader(a, text));
+            continue;
+        };
+        try std.testing.expectError(error.InvalidLockfile, Lockfile.decodeForReader(a, text));
+
+        var doc = try qsyaml.parse(a, text, .{ .max_bytes = lock_max_bytes });
+        defer doc.deinit();
+        const sections = try (try doc.asMap(null)).getMap("sections", null);
+        const packages = try (try sections.getMap("cpu/linux/x86_64", null)).getMap("packages", null);
+        var entries: std.ArrayListUnmanaged(LockEntry) = .empty;
+        defer {
+            for (entries.items) |*e| e.deinit(a);
+            entries.deinit(a);
+        }
+        try parsePackagesMap(a, packages, .v5, &entries);
+        try std.testing.expectEqualStrings(bad, lockFieldFault(&entries.items[0]).?.field);
     }
 }
 

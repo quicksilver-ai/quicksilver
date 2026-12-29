@@ -13,7 +13,7 @@
 //!   `openai.parseSamplingDefaultsFields`). Every other key is refused.
 //! - Terminal UI: delegates interactive choice menus and startup status-line formatting to
 //!   `packages/quickterm` so `qsrv` and `qpk` share one layout.
-//! - Backend/lock integration: consumes `quickpack_lookup` (`lockProvidedBackends`, `checkLock`,
+//! - Backend/lock integration: consumes `quickpack_lookup` (`projectBackends`, `checkLock`,
 //!   `resolveEntrypoint`) and `quickdevice` (`resolveDevice`, `saveBackendChoice`, `selectChain`).
 
 const std = @import("std");
@@ -2387,17 +2387,17 @@ pub fn resolveProjectBackend(
     opts: ResolveProjectBackendOptions,
 ) !ProjectBackendResolution {
     var in_qpk_project = false;
-    var lock_backends_owned: ?[][]u8 = null;
-    defer if (lock_backends_owned) |lb| qpl.freeStringSlice(allocator, lb);
+    var project_backends_owned: ?[][]u8 = null;
+    defer if (project_backends_owned) |pb| qpl.freeStringSlice(allocator, pb);
 
     const provided: []const []const u8 = blk: {
-        if (qpl.lockProvidedBackends(allocator, io, opts.project_dir)) |lb| {
+        if (qpl.projectBackends(allocator, io, opts.project_dir)) |pb| {
             in_qpk_project = true;
-            lock_backends_owned = lb;
-            // Per #826/#822: an empty `provided_backends` union means the project is
-            // backend-agnostic (e.g. declares `models:` + `weights:` without `backends:`);
-            // resolve with no package constraint and still validate the lock section below.
-            break :blk if (lb.len > 0) lb else opts.builtin_backends;
+            project_backends_owned = pb;
+            // Per #826/#822: an empty list means the project is backend-agnostic (e.g.
+            // declares `models:` + `weights:` without `backends:`); resolve with no package
+            // constraint and still validate the lock section below.
+            break :blk if (pb.len > 0) pb else opts.builtin_backends;
         } else |err| switch (err) {
             error.LockfileMissing => break :blk opts.builtin_backends,
             else => {
