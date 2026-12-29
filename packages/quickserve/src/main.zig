@@ -73,9 +73,29 @@ fn readOptionsSchemaOrExit(gpa: std.mem.Allocator, library: *qs.EngineLibrary, l
     };
 }
 
+/// Time from the first stop signal until qsrv ends itself when a request or a thread still hangs. Later than
+/// `DEFAULT_SHUTDOWN_DRAIN_MS`, in which every connection to a client ends (#1969).
+const STOP_LIMIT_S: c_uint = 15;
+
+/// Lives until the process ends: its thread may still wait for a reader of stderr then.
+var g_log_queue: qs.diag.LogQueue = undefined;
+
+/// SIGALRM, `STOP_LIMIT_S` after the first stop signal. A signal needs no thread or lock that could hang too.
+fn handleStopLimit(_: std.posix.SIG) callconv(.c) void {
+    const line = std.fmt.comptimePrint("qsrv: stop took longer than {d} s; ending with unfinished requests\n", .{STOP_LIMIT_S});
+    // Only if stderr takes the line at once.
+    var pfd = [_]std.posix.pollfd{.{ .fd = std.posix.STDERR_FILENO, .events = std.posix.POLL.OUT, .revents = 0 }};
+    const ready = std.posix.poll(&pfd, 0) catch 0;
+    if (ready > 0 and (pfd[0].revents & std.posix.POLL.OUT) != 0) {
+        _ = std.c.write(std.posix.STDERR_FILENO, line, line.len);
+    }
+    std.c._exit(1);
+}
+
 fn handleSignal(sig: std.posix.SIG) callconv(.c) void {
     const prev = g_sig_count.fetchAdd(1, .acq_rel);
     if (prev == 0) {
+        _ = std.c.alarm(STOP_LIMIT_S);
         const fd = g_sig_write_fd.load(.acquire);
         if (fd >= 0) {
             const byte = [_]u8{1};
@@ -770,6 +790,12 @@ pub fn main(init: std.process.Init) !void {
                 g_sig_write_fd.store(pipe_fds[1], .release);
                 watcher_thread = std.Thread.spawn(.{}, signalWatcherMain, .{ pipe_fds[0], &server }) catch null;
                 if (watcher_thread != null) {
+                    const stop_limit: std.posix.Sigaction = .{
+                        .handler = .{ .handler = handleStopLimit },
+                        .mask = std.posix.sigemptyset(),
+                        .flags = 0,
+                    };
+                    std.posix.sigaction(std.posix.SIG.ALRM, &stop_limit, null);
                     const sa: std.posix.Sigaction = .{
                         .handler = .{ .handler = handleSignal },
                         .mask = std.posix.sigemptyset(),
@@ -801,7 +827,15 @@ pub fn main(init: std.process.Init) !void {
                 .bind_ms = qs.diag.elapsedMsNs(t_after_sha, t_ready),
                 .ready_ms = qs.diag.elapsedMsNs(t_proc_start, t_ready),
             });
+            g_log_queue = .{ .io = io };
+            g_log_queue.start(&diag_sink) catch |err| {
+                std.debug.print("qsrv: cannot start the log thread ({s})\n", .{@errorName(err)});
+                std.process.exit(1);
+            };
             server.serve();
+            // No request is left, so nothing can hang any more.
+            _ = std.c.alarm(0);
+            g_log_queue.close(1_000);
         },
     }
 }

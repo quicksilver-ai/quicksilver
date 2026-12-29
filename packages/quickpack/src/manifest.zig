@@ -28,7 +28,9 @@ pub const MANIFEST_ROOT_KEYS = [_][]const u8{
     "endpoints", "entrypoints", "bin",      "scripts",
 } ++ DepKind.SECTION_KEYS ++ [_][]const u8{"dependencies"};
 pub const PACKAGE_KEYS = [_][]const u8{
-    "name", "version", "description", "license", "publish", "standalone", "kind", "header", "language", "cli", "tag_prefix",
+    "name",     "version", "description", "license", "publish",    "standalone",
+    "kind",     "header",  "language",    "cli",     "tag_prefix", "citation",
+    "bibtex",
 };
 pub const ENTRYPOINT_KEYS = [_][]const u8{ "library", "symbol", "shutdown_symbol", "build", "target", "arch" };
 pub const DEP_KEYS = [_][]const u8{
@@ -36,7 +38,7 @@ pub const DEP_KEYS = [_][]const u8{
     "subdir",      "version",            "tag",      "rev",         "sha256",
     "build",       "limits",             "optional", "source_only", "size",
     "endpoints",   "target",             "adapter",  "patches",     "files",
-    "entrypoints", "endpoint_overrides",
+    "entrypoints", "endpoint_overrides", "citation", "bibtex",
 };
 /// `files_from` is a key that only qpk writes, into the manifest that it generates for a closure.
 const GENERATED_DEP_KEYS = DEP_KEYS ++ [_][]const u8{"files_from"};
@@ -1478,6 +1480,8 @@ pub const DepSpec = struct {
     /// cannot use. It is an error only if this dependency is installed.
     unusable_file: ?UnusableFile = null,
     size: ?[]u8 = null,
+    citation: ?[]u8 = null,
+    bibtex: ?[]u8 = null,
     endpoints: std.ArrayListUnmanaged([]u8) = .empty,
     adapter_recipe: ?[]u8 = null,
     adapter_overlay: ?adapter.AdapterOverlay = null,
@@ -1497,6 +1501,8 @@ pub const DepSpec = struct {
         if (self.sha256) |s| a.free(s);
         if (self.build_cmd) |*b| b.deinit(a);
         if (self.size) |s| a.free(s);
+        if (self.citation) |s| a.free(s);
+        if (self.bibtex) |s| a.free(s);
         for (self.endpoints.items) |ep| a.free(ep);
         self.endpoints.deinit(a);
         if (self.adapter_recipe) |r| a.free(r);
@@ -1527,6 +1533,8 @@ pub const DepSpec = struct {
         };
         errdefer out.deinit(a);
         if (self.size) |s| out.size = try a.dupe(u8, s);
+        if (self.citation) |s| out.citation = try a.dupe(u8, s);
+        if (self.bibtex) |s| out.bibtex = try a.dupe(u8, s);
         if (self.repo) |s| out.repo = try a.dupe(u8, s);
         if (self.url) |s| out.url = try a.dupe(u8, s);
         if (self.path) |s| out.path = try a.dupe(u8, s);
@@ -1770,6 +1778,8 @@ pub const Manifest = struct {
     standalone: bool = true,
     description: ?[]u8 = null,
     license: ?[]u8 = null,
+    citation: ?[]u8 = null,
+    bibtex: ?[]u8 = null,
     license_policy: ?license.LicensePolicy = null,
     security_policy: ?SecurityPolicy = null,
     endpoints: std.ArrayListUnmanaged([]u8) = .empty,
@@ -1800,6 +1810,8 @@ pub const Manifest = struct {
         if (self.tag_prefix) |tp| a.free(tp);
         if (self.description) |d| a.free(d);
         if (self.license) |l| a.free(l);
+        if (self.citation) |c| a.free(c);
+        if (self.bibtex) |b| a.free(b);
         if (self.license_policy) |*lp| lp.deinit(a);
         if (self.security_policy) |*sp| sp.deinit(a);
         for (self.endpoints.items) |ep| a.free(ep);
@@ -2023,6 +2035,12 @@ pub const Manifest = struct {
         if (pkg_map.getOptionalString("license", null) catch return error.InvalidManifest) |l| {
             m.license = try allocator.dupe(u8, l);
         }
+        if (pkg_map.getOptionalString("citation", null) catch return error.InvalidManifest) |c| {
+            m.citation = try allocator.dupe(u8, c);
+        }
+        if (pkg_map.getOptionalString("bibtex", null) catch return error.InvalidManifest) |b| {
+            m.bibtex = try allocator.dupe(u8, b);
+        }
 
         const lic_a = root_map.get("licenses");
         const lic_b = root_map.get("license_policy");
@@ -2197,6 +2215,8 @@ pub const Manifest = struct {
                 .{ "header", self.package_header },
                 .{ "language", self.package_language },
                 .{ "cli", self.package_cli },
+                .{ "citation", self.citation },
+                .{ "bibtex", self.bibtex },
             }) |field| {
                 const value = field[1] orelse continue;
                 try w.print("  {s}: ", .{field[0]});
@@ -2366,6 +2386,18 @@ pub const Manifest = struct {
                     try w.writeAll("    size: ");
                     try qsyaml.writeScalar(w, sz);
                     try w.writeByte('\n');
+                }
+                if (purpose == .file) {
+                    if (d.citation) |cit| {
+                        try w.writeAll("    citation: ");
+                        try qsyaml.writeScalar(w, cit);
+                        try w.writeByte('\n');
+                    }
+                    if (d.bibtex) |bib| {
+                        try w.writeAll("    bibtex: ");
+                        try qsyaml.writeScalar(w, bib);
+                        try w.writeByte('\n');
+                    }
                 }
                 if (d.endpoints.items.len > 0) {
                     try w.writeAll("    endpoints:\n");
@@ -2604,6 +2636,12 @@ fn parseDepFromMap(
                 else => return error.InvalidManifest,
             }
         }
+    }
+    if (entries.getOptionalString("citation", null) catch return error.InvalidManifest) |s| {
+        try setOptDup(a, &dep.citation, s);
+    }
+    if (entries.getOptionalString("bibtex", null) catch return error.InvalidManifest) |s| {
+        try setOptDup(a, &dep.bibtex, s);
     }
     if (entries.getOptionalList("endpoints", null) catch return error.InvalidEndpoint) |arr| {
         for (arr) |item| {
@@ -3550,7 +3588,7 @@ pub const LockEntry = struct {
                 .ok => |*d| d,
                 .missing, .wrong_type, .unreadable => return null,
             };
-            var pm = (@import("dep_manifest.zig").effectiveManifestNoIo(a, pkg, self.adapter) catch |err| switch (err) {
+            var pm = (@import("dep_manifest.zig").installedManifest(a, pkg, self) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return null,
             }) orelse return null;
@@ -4512,6 +4550,44 @@ pub fn generateNoticesForEntries(
     return license.generateNotices(allocator, io, st, project_name, project_version, inputs);
 }
 
+pub fn generateCitationsForEntries(
+    allocator: Allocator,
+    io: std.Io,
+    st: *const store.Store,
+    project_name: []const u8,
+    project_version: ?[]const u8,
+    manifest_opt: ?*const Manifest,
+    entries: []const LockEntry,
+) ![]u8 {
+    const inputs = try allocator.alloc(license.NoticeEntryInput, entries.len);
+    defer allocator.free(inputs);
+    const versions = try allocator.alloc(?[]u8, entries.len);
+    defer {
+        for (versions) |v| if (v) |s| allocator.free(s);
+        allocator.free(versions);
+    }
+    @memset(versions, null);
+    for (entries, 0..) |*e, i| {
+        versions[i] = try e.displayVersionAlloc(allocator, st);
+        const dep_opt: ?*const DepSpec = if (manifest_opt) |m| m.findDepConst(e.name) else null;
+        inputs[i] = .{
+            .name = e.name,
+            .kind = e.kind.sectionPrefix(),
+            .source = e.source.asString(),
+            .resolved = e.resolved,
+            .subdir = e.subdir,
+            .version = versions[i],
+            .commit = e.commit,
+            .license = null,
+            .sha256 = e.sha256,
+            .transitive = e.isTransitive(),
+            .citation = if (dep_opt) |d| d.citation else null,
+            .bibtex = if (dep_opt) |d| d.bibtex else null,
+        };
+    }
+    return license.generateCitations(allocator, io, st, project_name, project_version, inputs);
+}
+
 pub const BuildMode = enum {
     no_build,
     build,
@@ -5148,6 +5224,18 @@ pub const Lockfile = struct {
         if (has_entries) return error.NotInstalled;
         return license.generateNoticesEmpty(allocator, project_name, project_version);
     }
+
+    pub fn generateCitations(
+        self: *const Lockfile,
+        allocator: Allocator,
+        io: std.Io,
+        st: *const store.Store,
+        project_name: []const u8,
+        project_version: ?[]const u8,
+        manifest_opt: ?*const Manifest,
+    ) ![]u8 {
+        return generateCitationsForEntries(allocator, io, st, project_name, project_version, manifest_opt, self.defaultEntries());
+    }
 };
 
 test "Q1 rejects unsupported schemas and incomplete locks" {
@@ -5698,6 +5786,8 @@ test "error-path: Manifest.serialize, Manifest.serializeForFingerprint, Manifest
         \\  header: include/oom.h
         \\  language: zig
         \\  cli: oom
+        \\  citation: "OOM Authors (2026). OOM App."
+        \\  bibtex: "@software{oom_app, title={OOM App}}"
         \\  publish: false
         \\  standalone: false
         \\endpoints: [metal, cuda]
@@ -5705,6 +5795,8 @@ test "error-path: Manifest.serialize, Manifest.serializeForFingerprint, Manifest
         \\  dep:
         \\    source: path
         \\    path: ../dep
+        \\    citation: "Dep Authors (2026). Dep Lib."
+        \\    bibtex: "@misc{dep2026, title={Dep Lib}}"
         \\
     );
     defer m.deinit();
@@ -5724,6 +5816,8 @@ test "error-path: Manifest.serialize, Manifest.serializeForFingerprint, Manifest
     defer back.deinit();
     try std.testing.expect(!back.publishable and !back.standalone and back.package_kind.? == .lib);
     try std.testing.expectEqual(@as(usize, 2), back.endpoints.items.len);
+    try std.testing.expectEqualStrings("Dep Authors (2026). Dep Lib.", back.deps.items[0].citation.?);
+    try std.testing.expectEqualStrings("@misc{dep2026, title={Dep Lib}}", back.deps.items[0].bibtex.?);
     const again = try back.serialize(gpa);
     defer gpa.free(again);
     try std.testing.expectEqualStrings(file, again);
@@ -6054,5 +6148,54 @@ test "error-path: validatePublishReleaseNames, sourceArchiveNameAlloc" {
             try validatePublishReleaseNames(a, "demo", "0.1.0", name);
         }
     }.body, .{});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: generateCitationsForEntries, Lockfile.generateCitations" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "store/libs/dep");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "store/libs/dep/CITATION.cff",
+        .data = "cff-version: 1.2.0\ntitle: Dep\n",
+    });
+    const store_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/store", .{&tmp.sub_path});
+    defer gpa.free(store_path);
+
+    const d0 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    var lf = Lockfile.init(gpa);
+    defer lf.deinit();
+    try lf.entries.append(gpa, .{
+        .name = try gpa.dupe(u8, "dep"),
+        .kind = .lib,
+        .source = .path,
+        .resolved = try gpa.dupe(u8, "path:../dep"),
+        .base_identity_sha256 = try gpa.dupe(u8, BASE_INPUTS_PREFIX ++ d0),
+        .sha256 = try gpa.dupe(u8, d0),
+    });
+
+    const runs = try qsgate.run(struct {
+        fn body(
+            a: Allocator,
+            io_h: std.Io,
+            sp: []const u8,
+            full_lf: *const Lockfile,
+        ) !void {
+            var ost = try store.Store.openRoot(a, sp);
+            defer ost.deinit(a);
+            const st = switch (ost) {
+                .ok => |*s| s,
+                else => return error.IoFailed,
+            };
+            const c1 = try generateCitationsForEntries(a, io_h, st, "app", "0.1.0", null, full_lf.entries.items);
+            a.free(c1);
+            const c2 = try Lockfile.generateCitations(full_lf, a, io_h, st, "app", "0.1.0", null);
+            a.free(c2);
+        }
+    }.body, .{ io, store_path, &lf });
     try std.testing.expect(runs >= 2);
 }

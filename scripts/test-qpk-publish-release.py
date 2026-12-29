@@ -522,6 +522,8 @@ def main():
             f.write(APACHE_TEXT)
         with open(os.path.join(repo_dir, "NOTICE"), "w") as f:
             f.write("Demo Notice\n")
+        with open(os.path.join(repo_dir, "CITATIONS.md"), "w") as f:
+            f.write("# Citations\n\nDemo Citations\n")
         with open(os.path.join(repo_dir, "quickpack.yaml"), "w") as f:
             f.write("package:\n  name: demo-root\n  version: 0.1.0\n  license: Apache-2.0\n  publish: false\n")
 
@@ -607,6 +609,33 @@ def main():
         assert r_pem_app.returncode != 0 and "OpenSSL PEM" in r_pem_app.stderr and "ssh-keygen -t ed25519" in r_pem_app.stderr, r_pem_app.stderr
         assert len(state.releases) == 0, "refused OpenSSL PEM publish must not create a release"
 
+        # ── T1f (#2084): --check refuses the flags that --apply refuses, with the same message ──
+        flags_dir = os.path.join(work, "t1f")
+        os.makedirs(flags_dir)
+        own_pub = os.path.join(flags_dir, "release.pub")
+        shutil.copyfile(ssh_key + ".pub", own_pub)
+        same_name = os.path.join(flags_dir, "pkg-a-0.1.0-source.tar.gz")
+        with tarfile.open(same_name, "w:gz"):
+            pass
+        bad_key = os.path.join(flags_dir, "bad.key")
+        with open(bad_key, "w", encoding="utf-8") as f:
+            f.write("-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n")
+        for flags, message in [
+            (["--sign-key", ssh_key, "--asset", own_pub], "do not pass --asset release.pub"),
+            (["--no-sign", "--asset", own_pub, "--asset", own_pub], "already has a file 'release.pub'"),
+            (["--no-sign", "--asset", same_name], "already has a file 'pkg-a-0.1.0-source.tar.gz'"),
+            (["--sign-key", bad_key], "failed to derive SSH public key"),
+            (["--sign-key", sign_priv], "OpenSSL PEM"),
+        ]:
+            for mode in (["--check"], ["--apply", "--yes"]):
+                r_flags = run_cmd([qpk, "publish", *mode, "--package", "pkg-a", *flags], cwd=repo_dir, env=base_env, check=False)
+                assert r_flags.returncode != 0 and message in r_flags.stderr, f"{mode} {flags}: rc {r_flags.returncode}\n{r_flags.stderr}"
+        run_cmd([qpk, "publish", "--check", "--package", "pkg-a", "--sign-key", ssh_key], cwd=repo_dir, env=base_env)
+        r_both = run_cmd([qpk, "publish", "--check", "--apply", "--package", "pkg-a"], cwd=repo_dir, env=base_env, check=False)
+        assert r_both.returncode != 0 and "'--check' and '--apply' cannot be used together" in r_both.stderr, r_both.stderr
+        assert len(state.releases) == 0, "a refused publish must not create a release"
+        print("PASS T1f (#2084): publish --check refuses the flags that --apply refuses")
+
         r_pub = run_cmd(
             [qpk, "publish", "--apply", "--yes", "--package", "pkg-a", "--sign-key", ssh_key],
             cwd=repo_dir,
@@ -638,11 +667,11 @@ def main():
                 text=True,
             )
         assert r_ssh_v.returncode == 0, f"ssh-keygen verify failed: {r_ssh_v.stdout}\n{r_ssh_v.stderr}"
-        # Verify LICENSE & NOTICE included inside source tarball
+        # Verify LICENSE, NOTICE, and CITATIONS.md included inside source tarball
         with tarfile.open(rel_a["assets"]["pkg-a-0.1.0-source.tar.gz"], "r:gz") as tf:
             names = [m.name.lstrip("./") for m in tf.getmembers()]
-            assert "LICENSE" in names and "NOTICE" in names and "quickpack.yaml" in names, names
-        print("PASS T1e: OpenSSL PEM refused on third-party repo; OpenSSH publish with SSH-signed tag, LICENSE/NOTICE, release.json, release.pub, SHA256SUMS.sig")
+            assert "LICENSE" in names and "NOTICE" in names and "CITATIONS.md" in names and "quickpack.yaml" in names, names
+        print("PASS T1e: OpenSSL PEM refused on third-party repo; OpenSSH publish with SSH-signed tag, LICENSE/NOTICE/CITATIONS.md, release.json, release.pub, SHA256SUMS.sig")
 
         # ── T3a: already-public version refused ──
         r_dup = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-a"], cwd=repo_dir, env=base_env, check=False)

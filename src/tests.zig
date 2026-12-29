@@ -191,6 +191,15 @@ test "replay: command recording, inline bytes pool, and patch slot bounds" {
     try std.testing.expectError(qs.Error.BufferSlotOverflow, b.bindPatchSlot(31, 0));
 }
 
+test "backend: only CUDA takes a cubin" {
+    const cubin_b: qs.KernelBundle = .{ .fn_name_z = "k", .cubin_binary = "\x7fELF", .cuda_source = "x" };
+    try std.testing.expectEqual(qs.KernelLanguage.cubin, cubin_b.sourceFor(.cuda).?.lang);
+    for ([_]*const qs.backend.VTable{ &qs.backend.metal.vtable, &qs.backend.hip.vtable, &qs.backend.rdna4_hsa.vtable }) |vt| {
+        try std.testing.expectError(qs.Error.UnsupportedOperation, vt.kernelCompile(@ptrFromInt(0x1000), .cubin, "\x7fELF", "k", .fast));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, cubin_b.preflight(vt.kind));
+    }
+}
+
 test "backend: HAL VTable selection and KernelBundle multi-target routing" {
     const bundle: qs.KernelBundle = .{
         .fn_name_z = "qs_rms_norm_bf16",

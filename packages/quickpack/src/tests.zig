@@ -411,7 +411,7 @@ test "quickpack.entrypoints: dep manifest loading, consumer overrides, and build
     defer alloc.free(dep_dir);
 
     // Resolve directly from installed dependency's `quickpack.yaml` (`rdna4-gfx1201` -> `rdna4`).
-    var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, null, dep_dir, "rdna4-gfx1201", "linux", null)).?;
+    var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, null, dep_dir, "rdna4-gfx1201", "linux", .source)).?;
     defer loaded.deinit(alloc);
     try std.testing.expectEqualStrings("zig-out/lib/libsample_rdna4.so", loaded.library);
     try std.testing.expectEqualStrings("qs_entry_init_rdna4", loaded.symbol.?);
@@ -439,12 +439,12 @@ test "quickpack.entrypoints: dep manifest loading, consumer overrides, and build
     const dep = consumer_m.findDepConst("sample_kernel").?;
 
     // Consumer override wins on `metal`.
-    var ep_metal = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, dep, dep_dir, "metal", "macos", null)).?;
+    var ep_metal = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, dep, dep_dir, "metal", "macos", .source)).?;
     defer ep_metal.deinit(alloc);
     try std.testing.expectEqualStrings("qs_custom_metal", ep_metal.symbol.?);
 
     // Installed package manifest still resolves on `rdna4`.
-    var ep_rdna4 = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, dep, dep_dir, "rdna4", "linux", null)).?;
+    var ep_rdna4 = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, dep, dep_dir, "rdna4", "linux", .source)).?;
     defer ep_rdna4.deinit(alloc);
     try std.testing.expectEqualStrings("qs_entry_init_rdna4", ep_rdna4.symbol.?);
 
@@ -453,7 +453,7 @@ test "quickpack.entrypoints: dep manifest loading, consumer overrides, and build
     // 2. Package endpoint-specific build (`rdna4-gfx1201` -> `zig build rdna4-target`)
     // 3. `dep.build_cmd` (`cpu` -> `zig build dep-fallback`)
     // 4. Package `default.build` when `dep.build_cmd == null`
-    var pkg_m = (try dep_manifest.loadDepManifestAt(alloc, std.testing.io, dep_dir)).?;
+    var pkg_m = (try dep_manifest.sourceManifestAt(alloc, dep_dir)).?;
     defer pkg_m.deinit();
     try std.testing.expectEqualStrings("zig build override-metal", manifest.resolveBuildCommand(.{ .mode = .install, .dep = dep, .pkg = &pkg_m, .endpoint = "metal", .target_os = "macos" }).?.shell);
     try std.testing.expectEqualStrings("zig build rdna4-target", manifest.resolveBuildCommand(.{ .mode = .install, .dep = dep, .pkg = &pkg_m, .endpoint = "rdna4-gfx1201", .target_os = "linux" }).?.shell);
@@ -813,12 +813,12 @@ test "quickpack.manifest: strict field types, cross-section duplicate deps, and 
     const dep = consumer.findDepConst("pkg2").?;
 
     // Package's exact `rdna4` must beat consumer's `default`.
-    var ep_r = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, dep, dep_dir, "rdna4", "linux", null)).?;
+    var ep_r = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, dep, dep_dir, "rdna4", "linux", .source)).?;
     defer ep_r.deinit(alloc);
     try std.testing.expectEqualStrings("qs_pkg_rdna4", ep_r.symbol.?);
 
     // Consumer's `default` beats package's `default` when neither has a specific match.
-    var ep_c = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, dep, dep_dir, "cpu", "linux", null)).?;
+    var ep_c = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, dep, dep_dir, "cpu", "linux", .source)).?;
     defer ep_c.deinit(alloc);
     try std.testing.expectEqualStrings("qs_consumer_def", ep_c.symbol.?);
 }
@@ -2050,12 +2050,12 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     var opened_pkg_rust = try st.openPackage(.lib, "rust_tok");
     defer opened_pkg_rust.deinit(alloc);
     const pkg_rust = &opened_pkg_rust.ok;
-    var ep_rust = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("rust_tok"), pkg_rust, "metal", "macos", null)).?;
+    var ep_rust = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("rust_tok"), pkg_rust, "metal", "macos", .source)).?;
     defer ep_rust.deinit(alloc);
     try std.testing.expectEqualStrings("target/release/libfast_tok.dylib", ep_rust.library);
     try std.testing.expectEqual(@as(?[]u8, null), ep_rust.symbol);
     try std.testing.expectEqualStrings("cargo build --release", ep_rust.build.?.legacyShell().?);
-    var ep_rust_linux = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("rust_tok"), pkg_rust, "metal", "linux", null)).?;
+    var ep_rust_linux = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("rust_tok"), pkg_rust, "metal", "linux", .source)).?;
     defer ep_rust_linux.deinit(alloc);
     try std.testing.expectEqualStrings("target/release/libfast_tok.so", ep_rust_linux.library);
 
@@ -2068,7 +2068,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     var opened_pkg_zig = try st.openPackage(.lib, "zig_ops");
     defer opened_pkg_zig.deinit(alloc);
     const pkg_zig = &opened_pkg_zig.ok;
-    var ep_zig = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("zig_ops"), pkg_zig, "metal", "macos", null)).?;
+    var ep_zig = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("zig_ops"), pkg_zig, "metal", "macos", .source)).?;
     defer ep_zig.deinit(alloc);
     try std.testing.expectEqualStrings("zig build -Doptimize=ReleaseFast", ep_zig.build.?.legacyShell().?);
 
@@ -2078,7 +2078,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     var opened_pkg_hf = try st.openPackage(.weight, "hf_weights");
     defer opened_pkg_hf.deinit(alloc);
     const pkg_hf = &opened_pkg_hf.ok;
-    try std.testing.expect((try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("hf_weights"), pkg_hf, "metal", "macos", null)) == null);
+    try std.testing.expect((try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("hf_weights"), pkg_hf, "metal", "macos", .source)) == null);
 
     // Explicit overlay override (`rust_custom`), shim copy, and synthetic transitive `extra_helper`.
     const le_custom = lf.sections.items[0].findEntry("rust_custom").?;
@@ -2086,7 +2086,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     var opened_pkg_custom = try st.openPackage(.lib, "rust_custom");
     defer opened_pkg_custom.deinit(alloc);
     const pkg_custom = &opened_pkg_custom.ok;
-    var ep_custom = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("rust_custom"), pkg_custom, "metal", "macos", null)).?;
+    var ep_custom = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("rust_custom"), pkg_custom, "metal", "macos", .source)).?;
     defer ep_custom.deinit(alloc);
     try std.testing.expectEqualStrings("target/release/libcustom_tok.so", ep_custom.library);
     try std.testing.expectEqualStrings("qs_tok_init", ep_custom.symbol.?);
@@ -8010,7 +8010,7 @@ test "#1784: files: with subdir: installs a package and its neighbours from one 
         // The package's own manifest is in effect, not the one at the root of the repository.
         const pkg_path = try std.fmt.allocPrint(alloc, "{s}/libs/alias", .{store_dir});
         defer alloc.free(pkg_path);
-        var pm = (try dep_manifest.effectiveManifestAt(alloc, io, pkg_path, entry.adapter)).?;
+        var pm = (try dep_manifest.installedManifestAt(alloc, pkg_path, &entry)).?;
         defer pm.deinit();
         try std.testing.expectEqualStrings("demo", pm.name);
         try std.testing.expectEqualStrings("packages/demo/demo.h", pm.package_header.?);
@@ -8716,7 +8716,7 @@ test "quickpack.entrypoints (#786): selectBuildCommand follows canonical entrypo
         defer consumer_m.deinit();
         const dep = consumer_m.findDepConst("ep786_pkg").?;
 
-        var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, io, dep, dep_dir, "metal", "macos", null)).?;
+        var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, io, dep, dep_dir, "metal", "macos", .source)).?;
         defer loaded.deinit(alloc);
         try std.testing.expectEqualStrings("zig-out/lib/libconsumer_metal.dylib", loaded.library);
         try std.testing.expectEqualStrings(
@@ -8764,7 +8764,7 @@ test "quickpack.entrypoints (#786): selectBuildCommand follows canonical entrypo
         defer consumer_m.deinit();
         const dep = consumer_m.findDepConst("ep786_pkg").?;
 
-        var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, io, dep, dep_dir, "cpu", "macos", null)).?;
+        var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, io, dep, dep_dir, "cpu", "macos", .source)).?;
         defer loaded.deinit(alloc);
         try std.testing.expectEqualStrings("zig-out/lib/libconsumer_default.dylib", loaded.library);
         try std.testing.expectEqualStrings("zig build consumer-default", loaded.build.?.legacyShell().?);
@@ -8898,7 +8898,7 @@ test "quickpack.entrypoints (#786): install scan, build command, and qpk run agr
     defer le.deinit(alloc);
 
     // 3. `loadDepEntrypointAt` and `qpk run` must export the exact same `libquickmetal.<ext>` entrypoint.
-    var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, io, dep, ".quickpack/backends/ep786_be", "metal", host_os, null)).?;
+    var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, io, dep, ".quickpack/backends/ep786_be", "metal", host_os, .source)).?;
     defer loaded.deinit(alloc);
     const expected_rel = try std.fmt.allocPrint(alloc, "zig-out/lib/libquickmetal{s}", .{suffix});
     defer alloc.free(expected_rel);
@@ -10674,10 +10674,10 @@ test "#787: manifest {ext} library path resolves to host dynamicLibSuffix for cp
     defer alloc.free(qd_dir);
 
     for ([_][]const u8{ "cpu", "metal", "cuda", "vulkan", "default" }) |ep_name| {
-        var ep_mac = (try dep_manifest.loadDepEntrypointAt(alloc, io, null, qd_dir, ep_name, "macos", null)) orelse return error.TestUnexpectedResult;
+        var ep_mac = (try dep_manifest.loadDepEntrypointAt(alloc, io, null, qd_dir, ep_name, "macos", .source)) orelse return error.TestUnexpectedResult;
         defer ep_mac.deinit(alloc);
         try std.testing.expectEqualStrings("zig-out/lib/libquickdevice.dylib", ep_mac.library);
-        var ep_lin = (try dep_manifest.loadDepEntrypointAt(alloc, io, null, qd_dir, ep_name, "linux", null)) orelse return error.TestUnexpectedResult;
+        var ep_lin = (try dep_manifest.loadDepEntrypointAt(alloc, io, null, qd_dir, ep_name, "linux", .source)) orelse return error.TestUnexpectedResult;
         defer ep_lin.deinit(alloc);
         try std.testing.expectEqualStrings("zig-out/lib/libquickdevice.so", ep_lin.library);
     }
@@ -11279,7 +11279,7 @@ test "#466 F-P26: missing Manifest.version is null and consumer SemVer range aga
     );
 }
 
-test "#466 P20: LockEntry.displayVersionAlloc routes through effectiveManifestNoIo and does not fall back on symlinked adapted manifest" {
+test "#466 P20: LockEntry.displayVersionAlloc routes through installedManifest and does not fall back on symlinked adapted manifest" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 

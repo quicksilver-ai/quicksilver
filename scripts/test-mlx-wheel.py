@@ -358,6 +358,12 @@ class TestMlxWheelRelease(unittest.TestCase):
         rel_lib_text = RELEASE_LIB.read_text(encoding="utf-8")
         self.assertNotIn("dgst -sha256 -sign", rel_lib_text)
 
+        # package-mlx-wheel.sh installs hash-pinned numpy before running smoke_test.py selfcheck.
+        pkg_text = PACKAGE_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("compat-suites.requirements.txt", pkg_text)
+        self.assertIn("--require-hashes -r \"$numpy_req\"", pkg_text)
+        self.assertLess(pkg_text.index("--require-hashes -r \"$numpy_req\""), pkg_text.index("smoke_test.py\" selfcheck"))
+
         # All scripts have valid bash syntax.
         for script in (RELEASE_LIB, PACKAGE_SCRIPT, VERIFY_SUITE_SCRIPT, COMPAT_SUITES_SCRIPT, PREPARE_SCRIPT, BUILD_SH):
             res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)

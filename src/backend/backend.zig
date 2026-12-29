@@ -82,10 +82,12 @@ pub const KernelLanguage = enum(u8) {
     hip_c = 3,
     hsaco = 4,
     metallib = 5,
+    /// CUDA ELF for one GPU architecture, as `nvcc -cubin` writes it.
+    cubin = 6,
 
     pub fn isPrebuilt(self: KernelLanguage) bool {
         return switch (self) {
-            .ptx, .hsaco, .metallib => true,
+            .ptx, .hsaco, .metallib, .cubin => true,
             .msl, .cuda_c, .hip_c => false,
         };
     }
@@ -99,6 +101,7 @@ pub const KernelBundle = struct {
     metallib_binary: ?[]const u8 = null,
     cuda_source: ?[]const u8 = null,
     ptx_source: ?[]const u8 = null,
+    cubin_binary: ?[]const u8 = null,
     hip_source: ?[]const u8 = null,
     hsaco_binary: ?[]const u8 = null,
     math_mode: MathMode = .fast,
@@ -106,7 +109,7 @@ pub const KernelBundle = struct {
     pub fn sourceFor(self: KernelBundle, kind: BackendKind) ?struct { lang: KernelLanguage, src: []const u8 } {
         return switch (kind) {
             .metal => if (self.metallib_binary) |b| .{ .lang = .metallib, .src = b } else if (self.msl_source) |s| .{ .lang = .msl, .src = s } else null,
-            .cuda => if (self.ptx_source) |p| .{ .lang = .ptx, .src = p } else if (self.cuda_source) |s| .{ .lang = .cuda_c, .src = s } else null,
+            .cuda => if (self.cubin_binary) |b| .{ .lang = .cubin, .src = b } else if (self.ptx_source) |p| .{ .lang = .ptx, .src = p } else if (self.cuda_source) |s| .{ .lang = .cuda_c, .src = s } else null,
             .hip => if (self.hip_source) |s| .{ .lang = .hip_c, .src = s } else null,
             .rdna4_hsa => if (self.hsaco_binary) |b| .{ .lang = .hsaco, .src = b } else if (self.hip_source) |s| .{ .lang = .hip_c, .src = s } else null,
         };
