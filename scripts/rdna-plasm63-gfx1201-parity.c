@@ -714,24 +714,16 @@ static void test_lmhead_pair(kfd_ctx_t *c) {
     uint32_t ref_i[4 * 16];
     for (int t = 0; t < 4; t++) {
         for (uint32_t ch = 0; ch < n_chunks; ch++) {
-            // Exact 64-lane halving-tree tie-break matching k_lmhead_q4_0_b{4,8}_r128:
-            // lane l in 0..63 reduces (ch*128 + l) vs (ch*128 + l + 64) with strict `>`,
-            // then halves stride s = 32, 16, 8, 4, 2, 1 taking peer iff `val[l + s] > val[l]`.
-            float lv[64];
-            uint32_t li[64];
-            for (uint32_t l = 0; l < 64; l++) {
-                uint32_t r0 = ch * 128U + l, r1 = ch * 128U + l + 64U;
-                float v0 = dot_q4_0_q8_1(w + (size_t)r0 * w_row_b, xq + (size_t)t * x_row_b, K);
-                float v1 = dot_q4_0_q8_1(w + (size_t)r1 * w_row_b, xq + (size_t)t * x_row_b, K);
-                if (v1 > v0) { lv[l] = v1; li[l] = r1; } else { lv[l] = v0; li[l] = r0; }
+            // Strict lowest-index-wins tie-break matching k_lmhead_q4_0_b{1,4,8}_r128 and decodeLmheadR128Ref:
+            float best_v = -INFINITY;
+            uint32_t best_i = ch * 128U;
+            for (uint32_t l = 0; l < 128; l++) {
+                uint32_t r = ch * 128U + l;
+                float v = dot_q4_0_q8_1(w + (size_t)r * w_row_b, xq + (size_t)t * x_row_b, K);
+                if (v > best_v) { best_v = v; best_i = r; }
             }
-            for (uint32_t s = 32; s > 0; s >>= 1) {
-                for (uint32_t l = 0; l < s; l++) {
-                    if (lv[l + s] > lv[l]) { lv[l] = lv[l + s]; li[l] = li[l + s]; }
-                }
-            }
-            ref_v[t * n_chunks + ch] = lv[0];
-            ref_i[t * n_chunks + ch] = li[0];
+            ref_v[t * n_chunks + ch] = best_v;
+            ref_i[t * n_chunks + ch] = best_i;
         }
     }
     check_f32_close("k_lmhead_q4_0_b4_r128 val vs CPU ref", pv4, ref_v, 4U * n_chunks, 1e-4f, 1e-4f);

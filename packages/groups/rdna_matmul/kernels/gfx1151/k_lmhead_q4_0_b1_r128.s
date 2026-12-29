@@ -123,6 +123,10 @@ k_lmhead_q4_0_b1_r128:
   ds_load_b32 v7, v8 offset:256
   s_waitcnt lgkmcnt(0)
   v_cmp_gt_f32_e32 vcc_lo, v6, v4
+  v_cmp_eq_f32_e64 s29, v6, v4
+  v_cmp_lt_u32_e64 s30, v7, v5
+  s_and_b32 s29, s29, s30
+  s_or_b32 vcc_lo, vcc_lo, s29
   v_cndmask_b32_e32 v4, v4, v6, vcc_lo
   v_cndmask_b32_e32 v5, v5, v7, vcc_lo
   ds_store_b32 v3, v4

@@ -504,8 +504,8 @@ static void test_rdna_matmul_wave2(HsaCtx *ctx) {
             check_guard("k_lmhead_q4_0_b4_r128 pi", pi4, (size_t)4 * n_ch * 4, grd);
             check_bit_exact("k_lmhead_q4_0_b4_r128[M=517,ties] pv == b8", pv4, pv8, (size_t)4 * n_ch * 4);
             check_bit_exact("k_lmhead_q4_0_b4_r128[M=517,ties] pi == b8", pi4, pi8, (size_t)4 * n_ch * 4);
-            if ((pi4[0] != 7u && pi4[0] != 42u && pi4[0] != 113u) || (pi4[4] != 513u && pi4[4] != 515u)) {
-                fprintf(stderr, "FAIL k_lmhead_q4_0_b4_r128 planted tie did not win: got (%u,%u)\n", pi4[0], pi4[4]);
+            if (pi4[0] != 7u || pi4[4] != 513u) {
+                fprintf(stderr, "FAIL k_lmhead_q4_0_b4_r128 planted tie did not pick lowest index: got (%u,%u), want (7,513)\n", pi4[0], pi4[4]);
                 exit(1);
             }
             // CPU f64 reference (verify pv matches CPU max and chosen pi achieves that exact max value)
