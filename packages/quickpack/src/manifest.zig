@@ -5986,6 +5986,25 @@ test "error-path: Manifest.serialize, Manifest.serializeForFingerprint, Manifest
     try std.testing.expect(runs >= 2);
 }
 
+test "the texts that a lock covers have no target, no arch and no exact size" {
+    const a = std.testing.allocator;
+    var texts: [2][2][]u8 = undefined;
+    var n: usize = 0;
+    defer for (texts[0..n]) |pair| for (pair) |text| a.free(text);
+    for ([_][]const u8{
+        "libs:\n  one: {repo: acme/one, size: 1234567, entrypoints: {cpu: {library: l.so, target: apple-silicon, arch: arm64}}}\n",
+        "libs:\n  one: {repo: acme/one, size: 1.2 MiB, entrypoints: {cpu: {library: l.so}}}\n",
+    }) |yaml| {
+        var m = try Manifest.parseFromYaml(a, yaml);
+        defer m.deinit();
+        const generated = try m.serialize(a);
+        errdefer a.free(generated);
+        texts[n] = .{ generated, try m.serializeForFingerprint(a, true) };
+        n += 1;
+    }
+    for (texts[0], texts[1]) |with, without| try std.testing.expectEqualStrings(without, with);
+}
+
 test "error-path: validatePackageName" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;

@@ -666,7 +666,9 @@ test "forms of quickpack.yaml that need more than a new line" {
         .{ "libs: {}   # mine\n", c.addLib, "libs:   # mine\n  two:\n    source: path\n    path: ../two\n" },
         // An entry on one line gets a new form, but keeps what it means.
         .{ "libs:\n  one: {repo: acme/one, rev: v1, endpoints: [cpu]}\n", c.newVersion, "libs:\n  one:\n    source: github\n    repo: acme/one\n    version: ^2.0.0\n    endpoints:\n      - cpu\n" },
-        .{ "libs:\n  one: github:acme/one@v1\n", c.newVersion, "libs:\n  one:\n    source: github\n    repo: acme/one\n    version: ^2.0.0\n" },
+        .{ "libs:\n  one: {repo: acme/one, rev: v1, entrypoints: {cpu: {library: l.so, target: apple-silicon, arch: arm64}}}\n", c.newVersion, "libs:\n  one:\n    source: github\n    repo: acme/one\n    version: ^2.0.0\n    entrypoints:\n      cpu:\n        library: l.so\n        target: apple-silicon\n        arch: arm64\n" },
+        .{ "libs:\n  one: {repo: acme/one, rev: v1, size: 1234567}\n", c.newVersion, "libs:\n  one:\n    source: github\n    repo: acme/one\n    version: ^2.0.0\n    size: 1234567\n" },
+        .{ "libs:\n  one: github:acme/one@v1\n", c.newVersion,"libs:\n  one:\n    source: github\n    repo: acme/one\n    version: ^2.0.0\n" },
     };
     for (cases, 0..) |case, i| {
         errdefer std.debug.print("case {d}\n", .{i});
