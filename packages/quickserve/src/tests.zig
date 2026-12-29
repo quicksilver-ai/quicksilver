@@ -6579,6 +6579,48 @@ test "http (#1618 point 5): client TCP disconnect during blocked prefill cancels
     }
 }
 
+test "cli: the help and the parsers agree on every option of qsrv, bench and recipe show (#2090)" {
+    const gpa = std.testing.allocator;
+    // The sentences of the help that list options.
+    const recipe_part = blk: {
+        const start = std.mem.indexOf(u8, qs.cli.USAGE, "The recipe options are").?;
+        break :blk qs.cli.USAGE[start..std.mem.indexOfPos(u8, qs.cli.USAGE, start, "\n\n").?];
+    };
+    const bench_part = blk: {
+        const start = std.mem.indexOf(u8, qs.cli.USAGE, "bench takes every option below but these: ").?;
+        break :blk qs.cli.USAGE[start..std.mem.indexOfPos(u8, qs.cli.USAGE, start, "\n").?];
+    };
+    for (qs.cli.OPTIONS) |o| {
+        errdefer std.debug.print("option {s}\n", .{o.flag});
+        const number = if (o.value) |v| std.mem.startsWith(u8, v, "<u") else false;
+        const with_value = [_][]const u8{ o.flag, if (number) "1" else "x" };
+        const args: []const []const u8 = if (o.value == null) with_value[0..1] else &with_value;
+        for ([_]struct { prefix: []const []const u8, taken: bool }{
+            .{ .prefix = &.{}, .taken = true },
+            .{ .prefix = &.{"bench"}, .taken = o.bench },
+            .{ .prefix = &.{ "recipe", "show" }, .taken = o.recipe },
+            .{ .prefix = &.{ "recipe", "help" }, .taken = o.recipe },
+        }) |command| {
+            const all = try std.mem.concat(gpa, []const u8, &.{ command.prefix, args });
+            defer gpa.free(all);
+            if (command.taken) _ = try qs.cli.parseCommand(all) else try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(all));
+        }
+
+        const line = try std.fmt.allocPrint(gpa, "\n  {s} ", .{o.flag});
+        defer gpa.free(line);
+        try std.testing.expect(std.mem.indexOf(u8, qs.cli.USAGE, line) != null);
+        try std.testing.expectEqual(o.recipe, listsFlag(recipe_part, o.flag));
+        try std.testing.expectEqual(!o.bench, listsFlag(bench_part, o.flag));
+    }
+    try std.testing.expect(std.mem.indexOf(u8, qs.cli.USAGE, "every route except /health") != null);
+}
+
+fn listsFlag(text: []const u8, flag: []const u8) bool {
+    var words = std.mem.tokenizeAny(u8, text, " ,.\n");
+    while (words.next()) |word| if (std.mem.eql(u8, word, flag)) return true;
+    return false;
+}
+
 test "cli: --prompt-logits-dump flag, help text, and option merge" {
     const gpa = std.testing.allocator;
 

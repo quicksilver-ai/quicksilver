@@ -710,6 +710,53 @@ test "bench run: an HTTP error stops the cell; an error event marks the run not 
     try std.testing.expectEqualStrings("error: StreamedCallTooWide", err_ev.invalid.?);
 }
 
+test "bench cell: a run that stops the cell is not valid in the JSON record (#2090)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const json_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/bench.json", .{&tmp.sub_path});
+    defer gpa.free(json_path);
+    var workloads = try qs.bench.loadBuiltinWorkloads(gpa, null);
+    defer workloads.deinit(gpa);
+
+    for ([_]struct { settings: ?[]const u8, why: []const u8 }{
+        // The server ends at once.
+        .{ .settings = null, .why = "server died" },
+        // No server is started.
+        .{ .settings = "{\"other\":1}", .why = "--settings takes only" },
+    }) |row| {
+        errdefer std.debug.print("row {s}\n", .{row.why});
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var progress: std.Io.Writer.Allocating = .init(gpa);
+        defer progress.deinit();
+        try std.testing.expectError(error.CellStopped, qs.bench.runCell(io, gpa, &workloads, .{
+            .server_argv = &.{ "/bin/sh", "-c", "exit 3" },
+            .settings_json = row.settings,
+            .json_path = json_path,
+            .cool_gate = false,
+            .box_wait = false,
+            .timing = STUB_TIMING,
+        }, &out.writer, &progress.writer));
+
+        const bytes = try tmp.dir.readFileAlloc(io, "bench.json", gpa, .limited(1 << 20));
+        defer gpa.free(bytes);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bytes, .{});
+        defer parsed.deinit();
+        const record = parsed.value.object;
+        const runs = record.get("runs").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), runs.len);
+        try std.testing.expect(std.mem.startsWith(u8, runs[0].object.get("valid").?.string, row.why));
+        // The reason of the run is not given twice.
+        const whys = record.get("why").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), whys.len);
+        try std.testing.expect(std.mem.startsWith(u8, whys[0].string, "the cell stopped: "));
+        try std.testing.expect(std.mem.endsWith(u8, whys[1].string, " measured runs ran"));
+        try std.testing.expectEqualStrings("incomplete", record.get("verdict").?.string);
+    }
+}
+
 test "bench run: a server that dies, no request line, no drafted count, and a forbidden log line" {
     const gpa = std.testing.allocator;
     var died = try stubRun(.ok, "echo 'loading {d} {s}' >&2; exit 3", "", .{});
