@@ -153,7 +153,7 @@ pub export fn qs_engine_options_schema_v1(out_buf: ?[*]u8, cap: usize) callconv(
 Contract rules:
 - **Supported option kinds:** `integer`, `number`, `boolean`, `string`, `path`, and `choice` (with optional `min`/`max` bounds on numeric kinds and optional `applies_to` route tags shown in help text). Reuse canonical cross-engine names (`prefill_chunk`, `draft_model`, `route`, `kv_cache` / `kv_quant`) where applicable.
 - **Zero-drift validation:** call `qe.validateOptionsJsonSpecs` against the same `ENGINE_OPTIONS` table inside `open()`, and call `qe.checkOptionSpecs` in your engine's unit tests.
-- **Host behavior:** `qsrv recipe help` queries `qs_engine_options_schema_v1` without loading weights and prints each option's effective value, provenance (`from <recipe|flag>` vs `default`), choices, bounds, `applies_to`, and help text. `qsrv serve` and `qsrv bench` validate merged `serve.engine_options` + `--engine-options` pre-load on the same loaded library handle before loading the tokenizer or weights (unknown schema versions or unknown option kinds skip the early check with a note and defer to `open()`).
+- **Host behavior:** `qsrv recipe help` queries `qs_engine_options_schema_v1` without loading weights and prints each option's effective value, provenance (`from <recipe|flag>` vs `default`), choices, bounds, `applies_to`, and help text. `qsrv` (the server) and `qsrv bench` validate merged `serve.engine_options` + `--engine-options` pre-load on the same loaded library handle before loading the tokenizer or weights (unknown schema versions or unknown option kinds skip the early check with a note and defer to `open()`).
 - **Discovery:** `qpk inspect` recognizes `qs_engine_options_schema_v1` as a built-in Quicksilver contract without requiring a custom header and surfaces it in `entrypoint.options_schema_symbol`. See [packages/quickengine/README.md](../packages/quickengine/README.md#engine-options) and [packages/quickserve/README.md](../packages/quickserve/README.md#commands) for usage examples.
 
 ### GPU Backend Plugin (`kind: backend`)
@@ -301,7 +301,9 @@ qpk licenses
 #    manifest, version, pinned dependencies, lock, security scan, --asset archives,
 #    and whether Git can make the version tags. Reads the committed files, and
 #    the installed packages in .quickpack/ for the license check.
-#    Makes no tag, uploads nothing, does not sign and does not test the release key.
+#    A package with a build.zig is built in a temporary copy.
+#    Git stores the tag objects (git mktag), but no tag name points to them.
+#    Uploads nothing and does not sign. With signing on, it checks the format of the release key.
 #    It stops if publish.sign is true and publish.signing_key is not set.
 #    It checks only the --asset archives that you pass, so pass the same ones as for --apply.
 qpk publish --check
@@ -310,6 +312,8 @@ qpk publish --check
 qpk config list
 qpk publish --apply
 ```
+
+`qpk publish --apply --tag-only` does the same checks, then makes only the local version tags. It makes no GitHub release and prints the `git push` command for the new tags. `--remote <name>` names the Git remote of the GitHub repository. The default is `origin`.
 
 ### Sign your releases
 
@@ -367,7 +371,7 @@ ssh-add ~/.ssh/qpk_release_ed25519
 qpk config set publish.signing_key ~/.ssh/qpk_release_ed25519.pub
 ```
 
-Never set a private key file whose first line is not `-----BEGIN OPENSSH PRIVATE KEY-----`. `qpk` then signs with OpenSSL instead of OpenSSH. It gives no error, but users cannot check that signature.
+Never set a private key file whose first line is not `-----BEGIN OPENSSH PRIVATE KEY-----`. Outside `quicksilver-ai`, `qpk publish --check` and `qpk publish --apply` refuse such a key, because only official releases can use an OpenSSL key.
 
 In both cases, turn signing on:
 
@@ -487,7 +491,7 @@ If you stop signing, users who trust your key cannot install your new releases. 
 
 ### Add a package to an app
 
-For consumer apps adding a local or remote package:
+For consumer apps adding a local or remote package (`qpk init` creates a starter `quickpack.yaml`, `.gitignore` with Quickpack and Zig/OS/editor ignores, and `.quickpack/`, defaulting `package.name` to the current folder name if omitted; `--force` overwrites `quickpack.yaml` and ensures `.gitignore` has the Quickpack entries while preserving existing rules, line endings, and file mode):
 
 ```sh
 qpk init my-app

@@ -215,3 +215,109 @@ QS_KERNEL qs_fusion_head_pick_top4x64_f32(
     out_r[tid + 128u] = vld[2] ? top_row[2] : 0u;
     out_r[tid + 192u] = vld[3] ? top_row[3] : 0u;
 }
+
+// ---------------------------------------------------------------------------
+// Freestanding helpers for Stage-3 exact LM-head verification and Q8_0->2-bit pack
+// ---------------------------------------------------------------------------
+
+QS_FUNC QS_FORCEINLINE qs_u16 qs_head_f32_to_f16_bits(float v) {
+    const qs_u32 x = qs_f32_to_bits(v);
+    const qs_u32 sign = (x >> 16u) & 0x8000u;
+    const qs_u32 mag = x & 0x7FFFFFFFu;
+    if (mag >= 0x7F800000u) {
+        return (qs_u16)(sign | 0x7C00u | ((mag > 0x7F800000u) ? 0x0200u : 0u));
+    }
+    if (mag > 0x477FEFFFu) {
+        return (qs_u16)(sign | 0x7C00u);
+    }
+    if (mag < 0x38800000u) {
+        if (mag < 0x33000000u) return (qs_u16)sign;
+        const qs_u32 exp = (mag >> 23u);
+        const qs_u32 mant = (mag & 0x007FFFFFu) | 0x00800000u;
+        const qs_u32 shift = 113u - exp;
+        const qs_u32 round_bit = 1u << (shift + 12u);
+        const qs_u32 sticky = ((mant & ((1u << (shift + 12u)) - 1u)) != 0u) ? 1u : 0u;
+        const qs_u32 q = mant >> (shift + 13u);
+        const qs_u32 inc = ((mant & round_bit) != 0u && (sticky != 0u || (q & 1u) != 0u)) ? 1u : 0u;
+        return (qs_u16)(sign | (q + inc));
+    }
+    const qs_u32 bias = mag - 0x38000000u;
+    const qs_u32 lsb = (bias >> 13u) & 1u;
+    const qs_u32 rounded = bias + 0x00000FFFu + lsb;
+    return (qs_u16)(sign | (rounded >> 13u));
+}
+
+QS_FUNC QS_FORCEINLINE qs_u16 qs_head_load_u16_le(QS_GLOBAL_CONST_PTR(qs_u8) p) {
+    return (qs_u16)((qs_u32)p[0] | ((qs_u32)p[1] << 8u));
+}
+
+QS_FUNC QS_FORCEINLINE qs_u32 qs_head_load_u32_le(QS_GLOBAL_CONST_PTR(qs_u8) p) {
+    return (qs_u32)p[0] | ((qs_u32)p[1] << 8u) | ((qs_u32)p[2] << 16u) | ((qs_u32)p[3] << 24u);
+}
+
+QS_FUNC QS_FORCEINLINE void qs_head_store_u16_le(QS_GLOBAL_PTR(qs_u8) p, qs_u16 v) {
+    p[0] = (qs_u8)(v & 0xFFu);
+    p[1] = (qs_u8)((v >> 8u) & 0xFFu);
+}
+
+QS_FUNC QS_FORCEINLINE void qs_head_store_u32_le(QS_GLOBAL_PTR(qs_u8) p, qs_u32 v) {
+    p[0] = (qs_u8)(v & 0xFFu);
+    p[1] = (qs_u8)((v >> 8u) & 0xFFu);
+    p[2] = (qs_u8)((v >> 16u) & 0xFFu);
+    p[3] = (qs_u8)((v >> 24u) & 0xFFu);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Single-token GPU Q5_K Embedding Lookup (`qs_fusion_embed_q5k_idx_f32`)
+//    Reads `tok = idx_ptr[0]` on GPU and decodes row `tok` of `token_embd.weight`
+//    (`Q5_K`, `176 B / 256 elems`) directly into `out_f32[0..dim]` so multi-step
+//    MTP=3 drafting chains all 3 draft steps in ONE HSA command buffer (0 host bounces).
+//    Launch: grid = dim / 256, wg = 32.
+// ---------------------------------------------------------------------------
+
+QS_KERNEL qs_fusion_embed_q5k_idx_f32(
+    QS_BUF_OUT(float, out_f32, 0),
+    QS_BUF_IN(qs_u8, w_q5k, 1),
+    QS_BUF_IN(qs_i32, idx_ptr, 2),
+    QS_PARAM(QsEmbedQ5kIdxParams, p, 3)
+    QS_METAL_TG1_TID_ATTRS
+) {
+    const qs_u32 bi = QS_TG1_IDX();
+    const qs_u32 l = QS_THREAD_IDX_FLAT();
+    const qs_u32 n_blocks = p.dim >> 8u;
+    if (bi >= n_blocks || l >= 32u || (p.dim & 255u) != 0u || p.vocab == 0u) return;
+
+    const qs_i32 raw_tid = idx_ptr[0];
+    const qs_u32 tid = (raw_tid >= 0 && (qs_u32)raw_tid < p.vocab) ? (qs_u32)raw_tid : 0u;
+    const qs_u64 row_bytes = (qs_u64)n_blocks * 176u;
+    QS_GLOBAL_CONST_PTR(qs_u8) b = w_q5k + (qs_u64)tid * row_bytes + (qs_u64)bi * 176u;
+
+    const float d = qs_f16_bits_to_f32_sw(qs_head_load_u16_le(b));
+    const float dmin = qs_f16_bits_to_f32_sw(qs_head_load_u16_le(b + 2u));
+    QS_GLOBAL_CONST_PTR(qs_u8) sc = b + 4u;
+    const qs_u8 qh_l = b[16u + l];
+    QS_GLOBAL_CONST_PTR(qs_u8) qs = b + 48u;
+
+    qs_u32 is = 0u;
+    qs_u8 hb1 = 1u;
+    qs_u8 hb2 = 2u;
+    for (qs_u32 j = 0u; j < 4u; ++j) {
+        const qs_u8 sc0 = (is < 4u) ? (qs_u8)(sc[is] & 63u) : (qs_u8)((sc[is + 4u] & 0x0Fu) | ((sc[is - 4u] >> 6u) << 4u));
+        const qs_u8 mn0 = (is < 4u) ? (qs_u8)(sc[is + 4u] & 63u) : (qs_u8)((sc[is + 4u] >> 4u) | ((sc[is] >> 6u) << 4u));
+        const qs_u8 sc1 = (is + 1u < 4u) ? (qs_u8)(sc[is + 1u] & 63u) : (qs_u8)((sc[is + 5u] & 0x0Fu) | ((sc[is - 3u] >> 6u) << 4u));
+        const qs_u8 mn1 = (is + 1u < 4u) ? (qs_u8)(sc[is + 5u] & 63u) : (qs_u8)((sc[is + 5u] >> 4u) | ((sc[is + 1u] >> 6u) << 4u));
+        const float d1 = d * (float)sc0;
+        const float m1 = dmin * (float)mn0;
+        const float d2 = d * (float)sc1;
+        const float m2 = dmin * (float)mn1;
+        const qs_u8 qbyte = qs[j * 32u + l];
+        const qs_u32 lo_q = (qs_u32)(qbyte & 0x0Fu) + ((qh_l & hb1) != 0u ? 16u : 0u);
+        const qs_u32 hi_q = (qs_u32)(qbyte >> 4u) + ((qh_l & hb2) != 0u ? 16u : 0u);
+        const qs_u64 dst_off = (qs_u64)bi * 256u + (qs_u64)j * 64u + (qs_u64)l;
+        out_f32[dst_off] = d1 * (float)lo_q - m1;
+        out_f32[dst_off + 32u] = d2 * (float)hi_q - m2;
+        is += 2u;
+        hb1 = (qs_u8)(hb1 << 2u);
+        hb2 = (qs_u8)(hb2 << 2u);
+    }
+}

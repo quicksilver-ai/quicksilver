@@ -41,6 +41,7 @@ pub const QSA_ATTN_KV16_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/qs
 pub const QSA_QK_ROPE_KV16_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/qsa_qk_rope_kv16.s");
 pub const QSA_ATTN_KV16_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/qsa_attn_kv16.s");
 pub const QSA_ATTN_PF_KV16_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/qsa_attn_pf_kv16.s");
+pub const K_QSA_ATTN_PF_I8_KV16_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_qsa_attn_pf_i8_kv16.s");
 
 pub const PIN_PLASM_PR104: []const u8 = "03a86340fd07f29eeaeb0d4f21139b60143998b2";
 pub const PIN_PLASM_63FD4BB: []const u8 = "63fd4bb1407148209e4ceb8939e872fa95b6218f";
@@ -53,6 +54,24 @@ pub const ATTN_KV16_MAX_ROWS: u32 = 64;
 pub const ATTN_PF_KV16_MAX_ROWS: u32 = 2048;
 pub const QK_ROPE_KV16_MAX_ROWS: u32 = 261_111;
 pub const FATTN_KV16_MAX_ROWS: u32 = 2048;
+/// Maximum rows supported by the `gfx1151` batched `k_qsa_score` prologue (`64` sub-groups x `8` rows).
+pub const QSA_SCORE_BATCHED_MAX_ROWS: u32 = 512;
+
+/// Single-owner launch grid rule for `k_qsa_score` (`wg_x = 128`):
+/// - `gfx1151` (`qsa_score.s`, `ROCm/plasm 63fd4bb`, without `QSA_SCORE_FLAT`):
+///   * `1 <= nrows <= 8`: flat grid `ceil(nv_max / 128)` WGs.
+///   * `9 <= nrows <= 512`: batched grid `ceil(nv_max / 128) * 64` WGs (`wg >> 6` = column WG,
+///     `wg & 63` = 8-row sub-group; `nrows > 512` fails closed with `error.RowsOverflow`).
+/// - `gfx1201` (`QSA_SCORE_FLAT`): flat grid `ceil(nv_max / 128)` WGs for any `nrows >= 1`.
+pub fn qsaScoreGridX(is_gfx1151: bool, nrows: u32, nv_max: u32) Kv16DispatchError!u32 {
+    if (nrows == 0 or nv_max == 0) return Kv16DispatchError.ZeroRows;
+    const col_wgs: u32 = (nv_max + 127) / 128;
+    if (is_gfx1151 and nrows > 8) {
+        if (nrows > QSA_SCORE_BATCHED_MAX_ROWS) return Kv16DispatchError.RowsOverflow;
+        return col_wgs * 64;
+    }
+    return col_wgs;
+}
 
 /// 64-byte kernarg ABI for `pf_qsa_fattn_kv16` mode 0 (3-WMMA hi/lo split flash attention).
 pub const PfQsaFattnKv16Kernarg = extern struct {
@@ -115,6 +134,8 @@ pub const QSA_ATTN_KV16_GFX1201_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/qsa_attn_kv16.s");
 pub const QSA_ATTN_PF_KV16_GFX1201_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/qsa_attn_pf_kv16.s");
+pub const K_QSA_ATTN_PF_I8_KV16_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/k_qsa_attn_pf_i8_kv16.s");
 
 pub const Kv16DispatchError = error{
     ZeroRows,
@@ -1310,6 +1331,7 @@ test "quickgroup-rdna-attn: manifests, dual-chip contracts (gfx1151 + gfx1201), 
         "kernels/gfx1201/qsa_qk_rope_kv16.s",
         "kernels/gfx1201/qsa_attn_kv16.s",
         "kernels/gfx1201/qsa_attn_pf_kv16.s",
+        "kernels/gfx1151/k_qsa_attn_pf_i8_kv16.s",
     }) |rel| {
         try std.testing.expectEqual(
             common_header.backends_tsv.UnitMathMode.precise,
@@ -1340,6 +1362,7 @@ test "quickgroup-rdna-attn: manifests, dual-chip contracts (gfx1151 + gfx1201), 
         .{ .local_path = "kernels/gfx1201/qsa_qk_rope_kv16.s", .bytes = QSA_QK_ROPE_KV16_GFX1201_ASM },
         .{ .local_path = "kernels/gfx1201/qsa_attn_kv16.s", .bytes = QSA_ATTN_KV16_GFX1201_ASM },
         .{ .local_path = "kernels/gfx1201/qsa_attn_pf_kv16.s", .bytes = QSA_ATTN_PF_KV16_GFX1201_ASM },
+        .{ .local_path = "kernels/gfx1151/k_qsa_attn_pf_i8_kv16.s", .bytes = K_QSA_ATTN_PF_I8_KV16_GFX1151_ASM },
     };
     const pins = [_]hsaco.ProvenancePin{
         .{ .source_repo = "ROCm/plasm", .commit_sha = PIN_PLASM_PR104 },
@@ -2030,4 +2053,16 @@ test "quickgroup-rdna-attn: Wave 1B KV16 launch validators enforce 64-row k_qsa_
     // k_qsa_attn_pf_kv16 (gfx1201): nrows == ATTN_PF_KV16_MAX_ROWS (2048) accepted, +1 refused!
     try validateQsaAttnPfKv16Dispatch(0, ATTN_PF_KV16_MAX_ROWS, big, big, big, big, big, big);
     try std.testing.expectError(Kv16DispatchError.RowsOverflow, validateQsaAttnPfKv16Dispatch(0, ATTN_PF_KV16_MAX_ROWS + 1, big, big, big, big, big, big));
+
+    // B3: k_qsa_score single-owner grid rule (flat for nrows<=8 or gfx1201; 64x batched for gfx1151 nrows=9..512).
+    try std.testing.expectEqual(@as(u32, 5), try qsaScoreGridX(true, 1, 600));
+    try std.testing.expectEqual(@as(u32, 5), try qsaScoreGridX(true, 8, 600));
+    try std.testing.expectEqual(@as(u32, 5 * 64), try qsaScoreGridX(true, 9, 600));
+    try std.testing.expectEqual(@as(u32, 5 * 64), try qsaScoreGridX(true, 512, 600));
+    try std.testing.expectError(Kv16DispatchError.RowsOverflow, qsaScoreGridX(true, 513, 600));
+    try std.testing.expectError(Kv16DispatchError.ZeroRows, qsaScoreGridX(true, 0, 600));
+    try std.testing.expectError(Kv16DispatchError.ZeroRows, qsaScoreGridX(true, 1, 0));
+    // gfx1201 (QSA_SCORE_FLAT) always uses flat grid even for nrows > 8.
+    try std.testing.expectEqual(@as(u32, 5), try qsaScoreGridX(false, 9, 600));
+    try std.testing.expectEqual(@as(u32, 5), try qsaScoreGridX(false, 512, 600));
 }

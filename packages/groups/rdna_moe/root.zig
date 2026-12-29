@@ -94,6 +94,20 @@ pub const PfMoeTopkKernarg = extern struct {
     pad: u32 = 0,
 };
 
+/// 56-byte kernarg ABI for `k_dec_router_dedup` (`ROCm/plasm` `63fd4bb`, `gfx1151`, `1 <= n_tok <= 4`).
+/// Computes wave32 softmax + top-8 + renormalization + optional first-appearance dedup into `uniq_*[48]`
+/// (when `uniq_ids_ptr != 0`, unused slots `n_uniq..47` are filled with `(0xFFFFFFFF, 0, 0)`).
+pub const DecRouterDedupKernarg = extern struct {
+    topk_ids_ptr: u64,
+    topk_w_ptr: u64,
+    logits_ptr: u64,
+    uniq_ids_ptr: u64,
+    uniq_mask_ptr: u64,
+    uniq_slots_ptr: u64,
+    n_tok: u32,
+    pad: u32 = 0,
+};
+
 comptime {
     if (@sizeOf(PfMoeGroupKernarg) != 56) @compileError("PfMoeGroupKernarg must be 56 bytes");
     if (@offsetOf(PfMoeGroupKernarg, "c") != 0x10) @compileError("c offset mismatch");
@@ -116,6 +130,10 @@ comptime {
     if (@offsetOf(PfMoeTopkKernarg, "topk_w_ptr") != 0x08) @compileError("topk_w_ptr offset mismatch");
     if (@offsetOf(PfMoeTopkKernarg, "logits_ptr") != 0x10) @compileError("logits_ptr offset mismatch");
     if (@offsetOf(PfMoeTopkKernarg, "c") != 0x18) @compileError("topk c offset mismatch");
+
+    if (@sizeOf(DecRouterDedupKernarg) != 56) @compileError("DecRouterDedupKernarg must be 56 bytes");
+    if (@offsetOf(DecRouterDedupKernarg, "uniq_ids_ptr") != 0x18) @compileError("uniq_ids_ptr offset mismatch");
+    if (@offsetOf(DecRouterDedupKernarg, "n_tok") != 0x30) @compileError("n_tok offset mismatch");
 }
 
 pub const MoeKernelSpec = struct {
@@ -243,6 +261,9 @@ pub const MoeRouteSingleChipSpec = struct {
 pub const PREFILL_MOE_ROUTE_SPECS = [_]MoeRouteSingleChipSpec{
     .{ .entry = "pf_moe_group", .kernarg_bytes = 56, .lds_bytes = 53248, .workgroup_size = 1024, .fixed_grid_wg = 1, .max_chunk = MAX_PREFILL_MOE_ROUTE_CHUNK, .rel_path = "kernels/gfx1151/pf_moe_group.s", .asm_src = @embedFile("kernels/gfx1151/pf_moe_group.s") },
     .{ .entry = "pf_moe_topk", .kernarg_bytes = 32, .lds_bytes = 0, .workgroup_size = 256, .fixed_grid_wg = 0, .max_chunk = MAX_PREFILL_MOE_ROUTE_CHUNK, .rel_path = "kernels/gfx1151/pf_moe_topk.s", .asm_src = @embedFile("kernels/gfx1151/pf_moe_topk.s") },
+    .{ .entry = "k_dec_router_dedup", .kernarg_bytes = 56, .lds_bytes = 128, .workgroup_size = 128, .fixed_grid_wg = 1, .max_chunk = 4, .rel_path = "kernels/gfx1151/k_dec_router_dedup.s", .asm_src = @embedFile("kernels/gfx1151/k_dec_router_dedup.s") },
+    .{ .entry = "k_router_dedup_b8", .kernarg_bytes = 56, .lds_bytes = 256, .workgroup_size = 256, .fixed_grid_wg = 1, .max_chunk = 8, .rel_path = "kernels/gfx1151/k_router_dedup_b8.s", .asm_src = @embedFile("kernels/gfx1151/k_router_dedup_b8.s") },
+    .{ .entry = "k_router_dedup_b8", .kernarg_bytes = 56, .lds_bytes = 256, .workgroup_size = 256, .fixed_grid_wg = 1, .max_chunk = 8, .rel_path = "kernels/gfx1201/k_router_dedup_b8.s", .asm_src = @embedFile("kernels/gfx1201/k_router_dedup_b8.s") },
 };
 
 /// Maximum unique experts across a B=8, K=8 decode step (`8 * 8 = 64`).
@@ -676,6 +697,50 @@ pub fn pfMoeTopkRef(
     }
 }
 
+/// Single-owner CPU reference for `k_dec_router_dedup` (`ROCm/plasm` `63fd4bb`, `gfx1151`, `1 <= n_tok <= 4`):
+/// runs `pfMoeTopkRef` and (when `uniq_ids` is non-null) deduplicates picked experts in exact
+/// first-appearance order over `i = tok * 8 + slot`, filling `n_uniq..47` with `(0xFFFFFFFF, 0, 0)`.
+pub fn decRouterDedupRef(
+    logits: []const f32,
+    n_tok: usize,
+    topk_ids: []u32,
+    topk_w: []f32,
+    uniq_ids: ?*[48]u32,
+    uniq_mask: ?*[48]u32,
+    uniq_slots: ?*[48]u32,
+) MoeRefError!usize {
+    if (n_tok == 0 or n_tok > 4) return MoeRefError.InvalidChunkSize;
+    try pfMoeTopkRef(logits, n_tok, topk_ids, topk_w);
+    const uids = uniq_ids orelse return 0;
+    const umask = uniq_mask orelse return MoeRefError.BufferTooSmall;
+    const uslots = uniq_slots orelse return MoeRefError.BufferTooSmall;
+    @memset(uids, DECODE_UNIQ_SENTINEL);
+    @memset(umask, 0);
+    @memset(uslots, 0);
+    var n_uniq: usize = 0;
+    for (0..n_tok) |t| {
+        for (0..TOP_K_EXPERTS) |j| {
+            const e = topk_ids[t * TOP_K_EXPERTS + j];
+            var found: ?usize = null;
+            for (0..n_uniq) |u| {
+                if (uids[u] == e) {
+                    found = u;
+                    break;
+                }
+            }
+            const u = found orelse blk: {
+                const idx = n_uniq;
+                uids[idx] = e;
+                n_uniq += 1;
+                break :blk idx;
+            };
+            umask[u] |= @as(u32, 1) << @intCast(t);
+            uslots[u] |= @as(u32, @intCast(j)) << @intCast(t * 4);
+        }
+    }
+    return n_uniq;
+}
+
 /// Exact CPU reference for `pf_gemm_moe_group_c512`:
 /// delegates count/prefix/scatter to `pfMoeGroupCore` and appends both dynamic M-tile worklists
 /// (`tiles_16` at `+0x1000`, `tiles_32` at `+0x3000`, counts at `+0x0800/+0x0804`).
@@ -885,12 +950,12 @@ pub fn pfMoeCombineRef(
 
 // ── Tests: Manifest, Provenance (all 30 .s blobs + mutants), Group + End-to-End MoE Oracle ──
 
-test "quickgroup-rdna-moe: manifests, 38 contracts (30 dual-chip + 6 plasm63 h16 + 2 route), and provenance + tampered mutants" {
+test "quickgroup-rdna-moe: manifests, 41 contracts (30 dual-chip + 6 plasm63 h16 + 5 route/dec), and provenance + tampered mutants" {
     const a = std.testing.allocator;
     try std.testing.expectEqual(@as(usize, 7), PREFILL_MOE_SPECS.len);
     try std.testing.expectEqual(@as(usize, 8), DECODE_MOE_SPECS.len);
     try std.testing.expectEqual(@as(usize, 6), PREFILL_MOE_H16_SPECS.len);
-    try std.testing.expectEqual(@as(usize, 2), PREFILL_MOE_ROUTE_SPECS.len);
+    try std.testing.expectEqual(@as(usize, 5), PREFILL_MOE_ROUTE_SPECS.len);
 
     var blobs: [(PREFILL_MOE_SPECS.len + DECODE_MOE_SPECS.len) * 2 + PREFILL_MOE_H16_SPECS.len + PREFILL_MOE_ROUTE_SPECS.len]hsaco.ProvenanceBlob = undefined;
     var idx: usize = 0;

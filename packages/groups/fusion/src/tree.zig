@@ -5,7 +5,7 @@
 //!
 //! Phase 1 scope:
 //! - Unary binary `KernelNode` (`prologue` / `epilogue`) + named core slots (`GemvCore`,
-//!   `MapCore`, `RopeCore`). `Horizontal` and `TwoStage` composites live in FUS-4.
+//!   `MapCore`, `RopeCore`). `Horizontal` composites live in FUS-4.
 //! - Rules 1-5 + Rule 6 (`load_schedule` & `.mlx` structural refusal). Cross-lane and
 //!   tail-safety rules return once G-AIR computes those facts from compiled AIR.
 
@@ -1100,20 +1100,6 @@ pub fn walk(root: Root, visitor: anytype) WalkReturnType(@TypeOf(visitor)) {
     }
 }
 
-/// Single owner of X7 split-K / two-stage partials layout and reduction split count (zero defaults).
-pub const PartialsLayout = struct {
-    dtype: c.DType,
-    split_k: u16,
-};
-
-/// X7 TwoStage composite: two ordered dispatches sharing an explicit `PartialsLayout` scratch buffer.
-pub const TwoStage = struct {
-    id: []const u8,
-    stage1: Root,
-    stage2: Root,
-    partials: PartialsLayout,
-};
-
 pub const MAX_HORIZONTAL_BRANCHES: usize = 8;
 
 /// Single sibling branch inside an X3 `Horizontal` composite (zero defaults).
@@ -1131,32 +1117,22 @@ pub const Horizontal = struct {
     branches: []const HorizontalBranch,
 };
 
-/// KernelGroup graph wrapper (`single` root, `two_stage` X7 composite, or `horizontal` X3 sibling composite).
+/// KernelGroup graph wrapper (`single` root, or `horizontal` X3 sibling composite).
 pub const Graph = union(enum) {
     single: Root,
-    two_stage: TwoStage,
     horizontal: Horizontal,
 
     pub fn id(self: Graph) []const u8 {
         return switch (self) {
             .single => |r| r.id(),
-            .two_stage => |ts| ts.id,
             .horizontal => |h| h.id,
-        };
-    }
-
-    pub fn stageCount(self: Graph) u8 {
-        return switch (self) {
-            .single => 1,
-            .two_stage => 2,
-            .horizontal => 1,
         };
     }
 
     pub fn withFnConstParams(self: Graph, fields: []const []const u8) Graph {
         return switch (self) {
             .single => |r| .{ .single = r.withFnConstParams(fields) },
-            .two_stage, .horizontal => @compileError("withFnConstParams is only supported on single-root graphs"),
+            .horizontal => @compileError("withFnConstParams is only supported on single-root graphs"),
         };
     }
 };
@@ -1191,7 +1167,6 @@ pub const ValidatedSummary = struct {
     node_count: usize,
     buffer_count: usize,
     available_backends: c.BackendMask,
-    stage_count: u8,
 };
 
 pub const AvailabilityFailure = struct {
@@ -2453,7 +2428,6 @@ fn validateRoot(
         .node_count = v.node_count,
         .buffer_count = total_bindings,
         .available_backends = v.avail_mask,
-        .stage_count = 1,
     } };
 }
 
@@ -2465,58 +2439,6 @@ pub fn validateGraph(
 ) ValidationOutcome {
     return switch (graph) {
         .single => |r| validateRoot(r, order, backend_limit),
-        .two_stage => |ts| blk: {
-            if (!c.isValidCppIdent(ts.id)) {
-                break :blk .{ .err = .{
-                    .parent = ts.id,
-                    .child = ts.id,
-                    .slot = .root_core,
-                    .rule = .rule1_role_and_arity,
-                    .reason = "two_stage id must be a valid unreserved C++ identifier",
-                } };
-            }
-            if (std.mem.eql(u8, ts.stage1.id(), ts.stage2.id())) {
-                break :blk .{ .err = .{
-                    .parent = ts.id,
-                    .child = ts.stage2.id(),
-                    .slot = .root_core,
-                    .rule = .rule1_role_and_arity,
-                    .reason = "two_stage stage1 and stage2 ids must be distinct",
-                } };
-            }
-            if (ts.partials.split_k < 2) {
-                break :blk .{ .err = .{
-                    .parent = ts.id,
-                    .child = ts.stage1.id(),
-                    .slot = .root_core,
-                    .rule = .rule2_granularity_and_tile,
-                    .reason = "TwoStage partials.split_k must be >= 2",
-                } };
-            }
-            if (ts.stage1 == .matmul and ts.stage1.matmul.tile_config.split_k != ts.partials.split_k) {
-                break :blk .{ .err = .{
-                    .parent = ts.id,
-                    .child = ts.stage1.id(),
-                    .slot = .root_core,
-                    .rule = .rule2_granularity_and_tile,
-                    .reason = "TwoStage stage1 tile_config.split_k disagrees with partials.split_k",
-                } };
-            }
-            const s1 = switch (validateRoot(ts.stage1, order, backend_limit)) {
-                .ok => |v| v,
-                .err => |e| break :blk .{ .err = e },
-            };
-            const s2 = switch (validateRoot(ts.stage2, order, backend_limit)) {
-                .ok => |v| v,
-                .err => |e| break :blk .{ .err = e },
-            };
-            break :blk .{ .ok = .{
-                .node_count = s1.node_count + s2.node_count,
-                .buffer_count = @max(s1.buffer_count, s2.buffer_count),
-                .available_backends = s1.available_backends.intersect(s2.available_backends),
-                .stage_count = 2,
-            } };
-        },
         .horizontal => |h| blk: {
             if (!c.isValidCppIdent(h.id)) {
                 break :blk .{ .err = .{
@@ -2680,7 +2602,6 @@ pub fn validateGraph(
                 .node_count = total_nodes,
                 .buffer_count = total_bindings,
                 .available_backends = avail,
-                .stage_count = 1,
             } };
         },
     };
@@ -2762,14 +2683,6 @@ pub fn checkBackendAvailability(graph: Graph, backend: c.BackendKind) Availabili
             walk(r, &v);
             break :blk if (v.missing) |m| .{ .missing = m } else .ok;
         },
-        .two_stage => |ts| blk: {
-            var v1: AvailabilityVisitor = .{ .graph_id = ts.id, .backend = backend, .missing = null };
-            walk(ts.stage1, &v1);
-            if (v1.missing) |m| break :blk .{ .missing = m };
-            var v2: AvailabilityVisitor = .{ .graph_id = ts.id, .backend = backend, .missing = null };
-            walk(ts.stage2, &v2);
-            break :blk if (v2.missing) |m| .{ .missing = m } else .ok;
-        },
         .horizontal => |h| blk: {
             for (h.branches) |br| {
                 var v: AvailabilityVisitor = .{ .graph_id = h.id, .backend = backend, .missing = null };
@@ -2803,12 +2716,6 @@ pub fn runComposedCpuRef(graph: Graph, ctx: *CpuRefContext) anyerror!void {
         .single => |r| {
             var v: CpuRefVisitor = .{ .ctx = ctx };
             try walk(r, &v);
-        },
-        .two_stage => |ts| {
-            var v1: CpuRefVisitor = .{ .ctx = ctx };
-            try walk(ts.stage1, &v1);
-            var v2: CpuRefVisitor = .{ .ctx = ctx };
-            try walk(ts.stage2, &v2);
         },
         .horizontal => |h| {
             for (h.branches) |br| {

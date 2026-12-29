@@ -202,6 +202,7 @@ jobs:
           scripts/ci/run-test --isolated scripts/ci/test-compat-suites.py -v
           scripts/ci/run-test scripts/test-check-gate-runners.py
           scripts/ci/run-test scripts/check-gate-runners.py --check-static
+          scripts/ci/run-test --isolated scripts/test-mlx-wheel.py -v
           python3 scripts/abi/gen_layout_cases.py --check
           python3 scripts/abi/parity.py --check
           python3 scripts/abi/parity.py --selftest
@@ -765,6 +766,7 @@ jobs:
           scripts/ci/run-test --isolated scripts/ci/test-compat-suites.py -v
           scripts/ci/run-test scripts/test-check-gate-runners.py
           scripts/ci/run-test scripts/check-gate-runners.py --check-static
+          scripts/ci/run-test --isolated scripts/test-mlx-wheel.py -v
           python3 scripts/abi/gen_layout_cases.py --check
           python3 scripts/abi/parity.py --check
           python3 scripts/abi/parity.py --selftest
@@ -1004,7 +1006,7 @@ jobs:
     name: Quickpack release dry run (Linux)
     needs: [ci-plan]
     if: ${{ needs.ci-plan.outputs.run_builds == 'true' && needs.ci-plan.outputs.run_linux_release == 'true' }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     runs-on: ubuntu-24.04-arm
     env:
       QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-quickpack-release-linux.tsv
@@ -1043,6 +1045,7 @@ jobs:
           test "$(zig version)" = 0.17.1
           zig build qpk quickdevice -Doptimize=ReleaseFast
           scripts/ci/run-test scripts/test-qpk-release-dry-run.sh "$PWD/zig-out/bin/qpk" "$PWD/zig-out/bin/quickdevice"
+          scripts/ci/run-test scripts/test-qpk-own-archives.sh
 
       - name: Verify gate-runner receipts
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:quickpack-release-linux --event "${{ github.event_name }}"

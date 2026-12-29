@@ -48,4 +48,4 @@ Errors report 1-based line number (counting LF) and 1-based byte column (counted
   - ISO timestamps (`YYYY-MM-DD...`);
   - Psych symbols such as `:foo` or `:1`;
   - `<<` and `=`.
-- **Quoting (`writeScalar`):** quotes every key and value that the rules above would type as non-string or refuse in plain form.
+- **Quoting (`writeScalar`):** quotes every key and value that the rules above would type as non-string or refuse in plain form. `writeFlowScalar` does the same for an item inside `[...]` or `{...}`, where the parser refuses more.

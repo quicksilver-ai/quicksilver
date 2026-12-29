@@ -120,11 +120,16 @@ run_standalone_pkg() {
   local out_dir="$TMP/out-$slug"
   local cache_dir="$TMP/cache-$slug"
   mkdir -p "$out_dir" "$cache_dir"
+  # In a checkout the tokenizer code lies where fetch-adapter.sh puts it, not where `qpk install` does.
+  local adapter=()
+  if grep -qF '"quicktok-mlx-serve-dir"' "$pkg_dir/build.zig"; then
+    adapter=("-Dquicktok-mlx-serve-dir=../../.quickpack/quicktok/.quickpack/libs/mlx_serve_text")
+  fi
   local rc=0
   (
     cd "$pkg_dir"
-    ZIG_LOCAL_CACHE_DIR="$cache_dir" "$ZIG" build --cache-dir "$cache_dir" --prefix "$out_dir" &&
-    ZIG_LOCAL_CACHE_DIR="$cache_dir" "$ZIG" build test --test-timeout 30m --cache-dir "$cache_dir" --prefix "$out_dir"
+    ZIG_LOCAL_CACHE_DIR="$cache_dir" "$ZIG" build --cache-dir "$cache_dir" --prefix "$out_dir" ${adapter[@]+"${adapter[@]}"} &&
+    ZIG_LOCAL_CACHE_DIR="$cache_dir" "$ZIG" build test --test-timeout 30m --cache-dir "$cache_dir" --prefix "$out_dir" ${adapter[@]+"${adapter[@]}"}
   ) || rc=$?
   return "$rc"
 }

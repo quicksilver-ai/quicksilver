@@ -188,6 +188,20 @@ cp "$work/app.yaml" "$linked/quickpack.yaml"
 ln -s "$linked/.quickpack" "$work/home-link"
 home_survives "Cl09" "$linked" "$HOME" "$work/home-link" "$linked/.quickpack" clean
 
+# Cl09b: the other way round, .quickpack of the project is a link to the home. qpk refuses a linked store.
+mkdir -p "$work/link-store"
+make_qpk_home "$work/link-store-home"
+cp "$work/app.yaml" "$work/link-store/quickpack.yaml"
+ln -s "$work/link-store-home" "$work/link-store/.quickpack"
+cd "$work/link-store"
+for cmd in clean "install --endpoint cpu" gc; do
+    # shellcheck disable=SC2086 # the words of the command
+    expect_refused "Cl09b" "" env QUICKPACK_HOME="$work/link-store-home" "$qpk" $cmd || true
+    if [ ! -L .quickpack ] || [ ! -f "$work/link-store-home/store/src/entry" ] || [ ! -f "$work/link-store-home/approvals/token" ]; then
+        note_fail "Cl09b" "qpk $cmd changed the linked qpk home"
+    fi
+done
+
 # Cl10: the home is deeper in .quickpack, by its own name and through a link into it.
 deep="$work/deep-home"
 make_qpk_home "$deep/.quickpack/a/home"

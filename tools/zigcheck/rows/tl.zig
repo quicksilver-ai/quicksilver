@@ -203,6 +203,13 @@ pub const rows = [_]Row{
                 .remover = "none: std.Thread.spawn worker thread",
             },
             .{
+                .site = .{ .path = "packages/quickengine/src/close_contract.zig", .decl = "CloseContract.Call.start" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "test: a close or a cancel on a thread of its own, via std.Thread.spawn (not a child process)",
+                .remover = "none: std.Thread.spawn test thread",
+            },
+            .{
                 .site = .{ .path = "packages/quickserve/src/http_server.zig", .decl = "HttpServer.serve" },
                 .name = "spawn",
                 .count = 1,
@@ -306,6 +313,13 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "std.Thread.spawn for parallel pread file-load worker pool (#1422), not a child process",
                 .remover = "none: in-process OS worker threads",
+            },
+            .{
+                .site = .{ .path = "src/backend/cuda.zig", .decl = "Completer.start" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "std.Thread.spawn for the completion thread of one CUDA stream (#309), not a child process",
+                .remover = "none: in-process OS worker thread",
             },
         },
         .include_tests = false,

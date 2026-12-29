@@ -33,17 +33,18 @@ This page covers qpk 0.6.0 (`packages/quickpack/quickpack.yaml`) and Quickdevice
 | linux-x86_64 | 16965952114 | `5122928bee5dc076479df568d9d040bd775da584b7bc94b854b687f5ea902ded` |
 | linux-arm64 | 16965439011 | `4645ac39dfcd05f8ccd271a710a3beab5af483540d4dd2c062f10bbe27c95b37` |
 
-The release workflow, [release-qpk.yml](../.github/workflows/release-qpk.yml), applies these rules:
+The release workflow, [release-qpk.yml](../.github/workflows/release-qpk.yml), releases two packages. A tag `qpk-v<version>` releases `qpk`, and a tag `qsrv-v<version>` releases `qsrv`. Every run builds and tests both, so an error in one also stops a release of the other. `scripts/prepare-qpk-release.sh` alone decides which package a tag means and which files its release holds. The workflow applies these rules:
 
 - A release needs passing receipts from the same run, attempt and commit (`scripts/verify-qpk-receipts.py`). Rerun all jobs together when you repeat qualification.
-- The `qualify` job and the `publish` job both run `scripts/verify-qpk-receipts.py`. The `publish` job records that output in `provenance.json`.
+- The `qualify` job and the `publish` job both run `scripts/verify-qpk-receipts.py`. In a release of `qpk`, the `publish` job records that output in `provenance.json`. In a release of `qsrv`, `provenance.json` holds the digests of the `qsrv` archives.
 - `scripts/ci/pins.tsv` pins the Zig distribution hashes. If you set the repository variables `QPK_ZIG_MAC_ARM64_SHA256`, `QPK_ZIG_LINUX_X64_SHA256` and `QPK_ZIG_LINUX_ARM64_SHA256`, each must match its pin.
 - Set the secret `QPK_SIGNING_KEY_PEM` and the variable `QPK_RELEASE_PUBLIC_PEM` on the protected `qpk-release` environment.
 - In the `publish` job, `scripts/prepare-qpk-release.sh` writes `dist/release.pem` from `QPK_RELEASE_PUBLIC_PEM`. It checks the key's SPKI SHA-256 against the pin in `scripts/install-qpk.sh`.
-- The job then runs `qpk publish --apply --package quickpack` with `--source-archive`, `--sign-key` and one `--asset` for each other file. `qpk publish` writes `release.json` and `SHA256SUMS`, and signs `SHA256SUMS`. `SHA256SUMS` covers each native archive, the source archive, `provenance.json`, `install-qpk.sh`, `release.pem` and `release.json`. Before any upload, `qpk publish` checks `SHA256SUMS.sig` against `release.pem` with `openssl dgst -verify`.
-- A manual start of the workflow has the input `dry_run`, which is on by default. A dry run assembles the release files and rehearses `qpk publish` and the installer against a local stand-in for GitHub (`scripts/rehearse-qpk-release.py`). It tags and publishes nothing. Only a pushed `qpk-v*` tag runs the `publish` job.
+- The job then runs `qpk publish --apply` with the package of the tag, `--source-archive`, `--sign-key` and one `--asset` for each other file. The `qpk` that publishes comes from the same run. `qpk publish` writes `release.json` and `SHA256SUMS`, and signs `SHA256SUMS`. `SHA256SUMS` covers each native archive, the source archive, `provenance.json`, `release.pem`, `release.json` and, for `qpk`, `install-qpk.sh`. Before any upload, `qpk publish` checks `SHA256SUMS.sig` against `release.pem` with `openssl dgst -verify`.
+- A manual start of the workflow has the input `dry_run`, which is on by default. A dry run assembles the release files of both packages and rehearses `qpk publish` for both against a local stand-in for GitHub (`scripts/rehearse-qpk-release.py`). For `qpk` it also runs `install-qpk.sh` on the result. `scripts/test-qsrv-install.py` tests `qpk install qsrv` on each host. A dry run tags and publishes nothing. Only a pushed `qpk-v*` or `qsrv-v*` tag runs the `publish` job.
 - The release holds `SHA256SUMS`, `SHA256SUMS.sig` and every file that `SHA256SUMS` lists.
-- Before you cut the next release tag, change the deployment tag policy of the `qpk-release` environment from the single tag `qpk-v0.6.0` to the pattern `qpk-v*`. This is a manual repository setting.
+- If the `publish` job stops after it made the draft release, delete the draft, then run all jobs again. The `publish` job cannot run again alone, because it accepts only receipts of its own attempt. A new run builds other archives, so `qpk publish` refuses the old draft.
+- Before you cut the next release tag, change the deployment tag policy of the `qpk-release` environment from the single tag `qpk-v0.6.0` to the patterns `qpk-v*` and `qsrv-v*`, and protect both patterns with the same tag rule. These are manual repository settings.
 - CI artifacts expire under the repository retention settings.
 
 ### Install `qpk`
@@ -73,6 +74,13 @@ grep -E '  (install-qpk\.sh|release\.pem)$' SHA256SUMS | shasum -a 256 -c -
 QPK_RELEASE_KEY=./release.pem bash ./install-qpk.sh --version "$VERSION"
 ```
 
+A `qsrv` release has the same key and no installer script. Its archives are `qsrv-<version>-darwin-arm64.tar.gz`, `qsrv-<version>-linux-arm64.tar.gz`, `qsrv-<version>-linux-x86_64.tar.gz` and `quickserve-<version>-source.tar.gz`. `qpk install qsrv` checks the key, the signature and the archive digest itself. To check a downloaded archive by hand, check `release.pem` as above, then run:
+
+```sh
+openssl dgst -sha256 -verify release.pem -signature SHA256SUMS.sig SHA256SUMS
+shasum -a 256 --ignore-missing -c SHA256SUMS
+```
+
 `scripts/install-qpk.sh` works as follows:
 
 - It checks the SPKI DER SHA-256 of `QPK_RELEASE_KEY` (default `~/.config/qpk/release.pem`) against its pinned fingerprint. Then it verifies `SHA256SUMS.sig`.
@@ -99,7 +107,7 @@ Always use the `install-qpk.sh` from the release tag that you install. The insta
    These approval rules apply:
    - Each direct or transitive package that has a build needs its own permit.
    - A permit is a machine-local file in `approvals/` under the qpk home directory (`$QUICKPACK_HOME`, or `$HOME/.quickpack` when it is not set or is empty). qpk never takes a permit from a downloaded lock, manifest or package (`packages/quickpack/src/approval.zig`).
-   - A `qpk-build-v4` permit covers the build command, the patches, the source, the prepared files, the target (`section_key` and endpoint), `PATH`, and the declared adapter variables (`digest` in `approval.zig`). It is user-global across projects on the same machine, so approving a pinned version once carries across projects; any change to the build inputs requires fresh approval.
+   - A `qpk-build-v4` permit covers the package name, the build command, the patches, the source, the prepared files, the target (`section_key` and endpoint), `PATH`, and the declared adapter variables (`digest` in `approval.zig`). It is user-global across projects on the same machine, so approving a pinned version once carries across projects; any change to the build inputs requires fresh approval.
    - A build runs with the operating-system permissions of the calling user in its own process group (torn down before post-build scanning). [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#fetch-scan-and-build) says where qpk stores permits and describes the build environment.
 3. Run `qpk tree` and `qpk verify`. `qpk install --frozen` reproduces a complete lock and fails if the result changes it. `qpk install --offline` uses only the project store (`.quickpack/`) and the per-user shared store (`$QUICKPACK_HOME/store/`, unless `--local` is passed) and makes no network request. A miss in both fails with `StoreMiss`.
 4. If an upgrade fails, run `qpk verify` and `qpk tree` before you change anything. `qpk rollback` restores the previous complete install and its lock without network access. If a package of that install is not built, it says so; run `qpk install` to build it. Then restore the matching manifest and patch files from version control and run `qpk verify` again. If a shared-store entry fails integrity verification, `qpk install` names the package, gets or builds it again and replaces the entry. With `--offline` it stops with `StoreCorrupted` and changes nothing: run `qpk install` without `--offline`. `qpk store gc` also removes corrupted entries, and every entry that neither the project in the current folder nor your user packages use. Entries that only your other projects use go too: those projects keep their own copies in `.quickpack/`, but their next clean install gets the packages again. `qpk store gc --all` wipes the cache.
@@ -132,6 +140,8 @@ qpk add "https://example.org/LICENSE#sha256=$LICENSE_SHA256" --name terms
 - For that check, qpk keeps the list of the archive's members in memory: once with the names, once with the details. If both together are larger than 512 MiB, qpk stops and fails with `ArchiveTooLarge` (`MAX_ARCHIVE_LISTING_BYTES` in `tools.zig`). `limits:` does not change this limit.
 - These failures come after the download staging directory exists, but before qpk creates any extraction staging directory.
 - When a source needs other bounds, set `limits: {entries: N, bytes: N}` on the dependency in `quickpack.yaml`. qpk validates the values and records them in `quickpack.lock`.
+- An archive, a commit or a Hugging Face repository must not hold two names that differ only in upper and lower case, such as `Data` and `data`. qpk refuses it with `PathEscape` on every machine and names both, because the default disk of a Mac treats them as one (`one_tree.zig`). For letters outside `a` to `z`, qpk refuses such a pair only on a machine whose disk treats the two as one. Of a commit, only these count: the files that the package takes, and names that differ from the selected paths only in upper and lower case.
+- Files named `._*` in a tar archive, which a Mac writes for extra file data, are installed as files on every machine. qpk 0.7.0 and older left them out on a Mac. If `qpk install` then reports another digest for such a package, run `qpk update` once.
 - qpk copies local directories, so edits to the installed copy do not change the source.
 - After `qpk install <name>`, complete the lock as step 1 of [Upgrade and recover](#upgrade-and-recover) says before a frozen replay.
 
@@ -149,3 +159,18 @@ The CI rehearsal uploads one receipt per platform. The installer test, `scripts/
 To test crash and full-disk handling, run `scripts/ci/run-test scripts/check-qpk-recovery.sh`. [QUICKPACK-VERIFICATION.md](QUICKPACK-VERIFICATION.md#ci) says what it builds and runs.
 
 The rehearsal and these acceptance tests do not certify arbitrary upstream builds. They do not cover native AMD or NVIDIA hardware. They do not test isolation between incompatible native libraries in one process.
+
+## Signed MLX Python wheels (`mlx-v*-qs.*`)
+
+Prebuilt Apple Silicon wheels for Quicksilver's drop-in `mlx` Python package (`mlx-0.33.0+quicksilver.<N>-cp3{11,12,13}-cp3{11,12,13}-macosx_27_0_arm64.whl`) are built and published by `.github/workflows/release-mlx-wheel.yml` on annotated `mlx-v<ver>-qs.<N>` tags. Each wheel bundles Zig-stripped `libquicksilver.dylib` (`aarch64-macos.27.2`), enforces macOS 27.2+ in both Mach-O `minos` and `mlx/__init__.py` before native libraries load, and requires a passing multi-ABI `omlx-suite-receipt.json` on the exact release commit and wheel SHA-256s before publish (full oMLX compatibility suite on `cp312`, full MLX Python parity suite plus oMLX model-loading tests on `cp311`/`cp313`, and `bindings/mlx/tests/smoke_test.py selfcheck` on all three).
+
+The `qpk-release` GitHub environment deployment branch/tag policy must allow `mlx-v*-qs.*` alongside `qpk-v*` and `qsrv-v*`.
+
+Verify a downloaded wheel release against the pinned publisher key in `packages/quickpack/release-key.sha256` (the same key used for `qpk` and `qsrv`):
+
+```sh
+openssl pkey -pubin -in release.pem -outform DER | shasum -a 256
+# Must match packages/quickpack/release-key.sha256
+openssl dgst -sha256 -verify release.pem -signature SHA256SUMS.sig SHA256SUMS
+shasum -a 256 -c SHA256SUMS
+```

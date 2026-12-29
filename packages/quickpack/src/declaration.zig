@@ -268,9 +268,11 @@ pub fn classify(
         const trimmed = std.mem.trim(u8, raw_dev, " \t\r\n");
         if (trimmed.len > 0) {
             if (looksLikeDevicePath(trimmed)) {
-                decl.device = .{ .file = try lexicalAbsPath(allocator, cwd, trimmed) };
+                const file = try lexicalAbsPath(allocator, cwd, trimmed);
+                decl.device = .{ .file = file };
             } else {
-                decl.device = .{ .id = try allocator.dupe(u8, trimmed) };
+                const id = try allocator.dupe(u8, trimmed);
+                decl.device = .{ .id = id };
             }
         }
     }

@@ -2996,6 +2996,7 @@ pub fn build(b: *std.Build) void {
         .root_module = kg_fusion_gen_mod,
     });
     const export_mlx_abi = b.option(bool, "export-mlx-abi", "Export drop-in mlx_* C ABI symbols alongside qs_ext_* (default false)") orelse false;
+    const strip_lib = b.option(bool, "strip", "Strip debug symbols from libquicksilver (default unset)");
 
     // Production subset manifest assembled directly from each runtime owner's zero-import
     // `*_kernels.zig` file (zero copied lists in build.zig). Plain builds emit only the 32
@@ -3800,6 +3801,10 @@ pub fn build(b: *std.Build) void {
     const run_registry_tsan = b.addRunArtifact(registry_tsan_tests);
     run_registry_tsan.has_side_effects = true;
     b.step("registry-tsan-test", "Run Registry lifecycle tests under ThreadSanitizer").dependOn(&run_registry_tsan.step);
+
+    const run_core_tsan = b.addRunArtifact(addQsTest(b, "quicksilver-core-tsan-test", qs_tsan_mod, filters));
+    run_core_tsan.has_side_effects = true;
+    b.step("core-tsan-test", "Run core quicksilver unit tests (backends included) under ThreadSanitizer").dependOn(&run_core_tsan.step);
 
     const slice_a_tsan_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickmlx/test/slice_a_epoch_tests.zig"),
@@ -5370,7 +5375,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(kg_rdna_sampling_step);
 
     // Native AMD RDNA assembly attention group (#207).
-    const kg_rdna_attn_mod = b.createModule(.{
+    const kg_rdna_attn_mod = b.addModule("quickgroup_rdna_attn", .{
         .root_source_file = b.path("packages/groups/rdna_attn/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -5847,6 +5852,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/c_abi.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip_lib,
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
@@ -5857,6 +5863,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("packages/quickmlx/src/c_abi.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip_lib,
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
@@ -6456,15 +6463,19 @@ pub fn build(b: *std.Build) void {
     // Quickpack (`qpk`) CLI binary (`zig build qpk` -> `zig-out/bin/qpk`), forwarded from `packages/quickpack`.
     const qpk_step = b.step("qpk", "Build the Quickpack (`qpk`) package manager & script runner CLI");
     const qpk_patch_probe_step = b.step("qpk-patch-probe", "Build the non-shipped patcher differential-test probe");
+    const qpk_release_sums_step = b.step("qpk-release-sums", "Build the non-shipped single-owner SHA256SUMS/sig helper");
     if (qpk_dep_opt) |qpk_dep| {
         const qpk_bin_name = b.fmt("qpk{s}", .{target.result.exeFileExt()});
         qpk_step.dependOn(&b.addInstallBinFile(qpk_dep.namedLazyPath("qpk-cli"), qpk_bin_name).step);
         const probe_bin_name = b.fmt("qpk-patch-probe{s}", .{target.result.exeFileExt()});
         qpk_patch_probe_step.dependOn(&b.addInstallBinFile(qpk_dep.namedLazyPath("qpk-patch-probe"), probe_bin_name).step);
+        const sums_bin_name = b.fmt("qpk-release-sums{s}", .{target.result.exeFileExt()});
+        qpk_release_sums_step.dependOn(&b.addInstallBinFile(qpk_dep.namedLazyPath("qpk-release-sums"), sums_bin_name).step);
     } else {
         const missing_qpk = b.addFail("packages/quickpack is not in this tree");
         qpk_step.dependOn(&missing_qpk.step);
         qpk_patch_probe_step.dependOn(&missing_qpk.step);
+        qpk_release_sums_step.dependOn(&missing_qpk.step);
     }
 
     // Headless Metal backend plugin ABI guard (`zig build metal-plugin-abi-guard` -> `zig-out/bin/metal-plugin-abi-guard`).

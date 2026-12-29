@@ -7,7 +7,7 @@
 //!    `.exempt`, `.walked`) via `coverEntry` (exhaustive switch with no `else` arm). A count mismatch
 //!    returns `error.LicenseAccountingMismatch` (never a debug assert).
 //! 3. Lists add checks, never remove coverage: every byte of every regular file is searched in one
-//!    pass for ASCII, UTF-16LE, and UTF-16BE `SPDX-License-Identifier:` markers. `EXEMPT` has one
+//!    pass for `MARKER_ASCII` in ASCII, UTF-16LE, and UTF-16BE. `EXEMPT` has one
 //!    row (git metadata segments).
 //! 4. `declaredLicense` reads root files only (for `adapter.zig` and `generateNotices`), failing
 //!    closed on unreadable root files without ever blocking.
@@ -28,7 +28,9 @@ pub const README_FRONTMATTER_MAX_BYTES: usize = 64 * 1024;
 pub const STREAM_CHUNK_BYTES: usize = 256 * 1024;
 pub const MAX_SPDX_LINE_BYTES: usize = 4096;
 
-const MARKER_ASCII = "SPDX-License-Identifier:";
+/// In two parts, so that the scan of this repository does not read this line, or a test string that
+/// uses the constant, as the license of the file.
+pub const MARKER_ASCII = "SPDX-License-Identifier" ++ ":";
 const MARKER_UTF16LE = blk: {
     var m: [MARKER_ASCII.len * 2]u8 = undefined;
     for (MARKER_ASCII, 0..) |ch, i| {
@@ -622,6 +624,7 @@ fn classifySingleSpdx(raw: []const u8) LicenseCategory {
         "BlueOak-1.0.0",
         "NCSA",
         "PostgreSQL",
+        "PSF-2.0",
         "JSON",
     };
     for (permissive_ids) |id| {
@@ -746,7 +749,69 @@ const FingerprintFixed = struct {
     }
 };
 
+/// The licence of CPython 3.14, from "A. HISTORY OF THE SOFTWARE" to its end. Its terms for Python 1.6.1 name
+/// the GNU General Public License, and the PSF licence is "version 2", so the phrases below read it as GPL-2.0
+/// (#2030). `zig build qpk-short-names-scan` compares it with the file in packages/quickserve.
+const CPYTHON_LICENSE: KnownText = .{
+    .first = "A. HISTORY OF THE SOFTWARE",
+    .len = 13269,
+    .sha256 = "0c51d5d4bc18f7e75d1e084ee4f0d781f60f1edd3183726c2c3c8452505e12c9".*,
+};
+
+/// Whether `text` is the licence of CPython and nothing else.
+pub fn isCpythonLicense(text: []const u8) bool {
+    const known = CPYTHON_LICENSE.find(text) orelse return false;
+    return known.start == 0 and std.mem.trim(u8, text[known.end..], " \t\r\n").len == 0;
+}
+
+/// A licence that is known by its whole text: the words with one space between them, by length and SHA-256.
+const KnownText = struct {
+    /// How the text begins.
+    first: []const u8,
+    len: usize,
+    sha256: [64]u8,
+
+    /// The bytes of `text` that are this licence, whatever its line breaks and indentation.
+    fn find(self: *const KnownText, text: []const u8) ?struct { start: usize, end: usize } {
+        const at = indexOfIgnoreCase(text, self.first) orelse return null;
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        var n: usize = 0;
+        var words = std.mem.tokenizeAny(u8, text[at..], " \t\r\n");
+        while (words.next()) |word| {
+            if (n > 0) {
+                hash.update(" ");
+                n += 1;
+            }
+            hash.update(word);
+            n += word.len;
+            if (n >= self.len) break;
+        }
+        const digest = std.fmt.bytesToHex(hash.finalResult(), .lower);
+        if (n != self.len or !std.mem.eql(u8, &digest, &self.sha256)) return null;
+        return .{ .start = at, .end = at + words.index };
+    }
+};
+
 fn fingerprintAllLicenseTextsFixed(text: []const u8) FingerprintFixed {
+    return fingerprintAroundPsf(&CPYTHON_LICENSE, text);
+}
+
+fn fingerprintAroundPsf(psf: *const KnownText, text: []const u8) FingerprintFixed {
+    const known = psf.find(text) orelse return fingerprintPhrases(text);
+    // Everything before and after the known text counts as usual. Copyleft first, as in `fingerprintPhrases`.
+    const before = fingerprintPhrases(text[0..known.start]);
+    const after = fingerprintPhrases(text[known.end..]);
+    var out: FingerprintFixed = .{};
+    for ([_]*const FingerprintFixed{ &before, &after }) |part| {
+        for (part.items[0..part.len]) |id| if (classifySpdx(id) != .permissive) out.appendUnique(id);
+    }
+    for (before.items[0..before.len]) |id| out.appendUnique(id);
+    out.appendUnique("PSF-2.0");
+    for (after.items[0..after.len]) |id| out.appendUnique(id);
+    return out;
+}
+
+fn fingerprintPhrases(text: []const u8) FingerprintFixed {
     var out: FingerprintFixed = .{};
 
     if (containsIgnoreCase(text, "Server Side Public License")) {
@@ -945,7 +1010,7 @@ fn cleanSpdxRest(raw: []const u8) []const u8 {
     if (std.mem.indexOf(u8, rest, "-->")) |end| rest = rest[0..end];
     rest = std.mem.trimStart(u8, rest, " \t\r\"'`");
     // Terminate only when the remainder is a closing string-literal tail (e.g.
-    // `writeAll("// SPDX-License-Identifier: Apache-2.0\n");`), preserving any
+    // the quote and the rest of a `writeAll("...\n");` call), preserving any
     // non-tail content (e.g. `MIT "AND GPL-3.0-only"`, `MIT\GPL-3.0-only`) intact
     // so malformed or multi-license headers continue to fail closed.
     if (std.mem.indexOfAny(u8, rest, "\\\"'`")) |end| {
@@ -970,7 +1035,7 @@ pub const StreamScanError = error{
 };
 
 /// Streams every byte from `reader` through `scan_buf` in a single pass, finding EVERY
-/// `SPDX-License-Identifier:` marker in ASCII, UTF-16LE, and UTF-16BE, reading on to
+/// `MARKER_ASCII` in ASCII, UTF-16LE, and UTF-16BE, reading on to
 /// the newline up to `MAX_SPDX_LINE_BYTES` (4 KiB) across chunk boundaries.
 /// Optionally updates `hasher` (when checking a root waiver) and/or captures full file
 /// bytes into `capture_out` (up to `capture_max_bytes`, for LICENSE/manifest files).
@@ -1941,6 +2006,8 @@ pub fn coverRegularFileWithReader(
         if (policy.?.findMatchingWaiver(ctx.package_name, entry.rel_path, &hex)) |w| {
             waived = true;
             try ctx.report.addAppliedWaiver(w);
+        } else {
+            std.debug.print("qpk: the license waiver for '{s}' does not apply, because the file has changed; its sha256 is now {s}\n", .{ entry.rel_path, hex });
         }
     }
 
@@ -3559,7 +3626,7 @@ test "error-path: checkPackageTree, declaredLicenseAt" {
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "src");
     try tmp.dir.createDirPath(io, ".git");
-    const lib_src = "// SPDX-License-Identifier: GPL-3.0-only\npub const x = 1;\n";
+    const lib_src = "// " ++ MARKER_ASCII ++ " GPL-3.0-only\npub const x = 1;\n";
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(lib_src, &digest, .{});
     const lib_hex = std.fmt.bytesToHex(digest, .lower);
@@ -3659,6 +3726,47 @@ test "error-path: checkPackageTree, declaredLicenseAt" {
     try std.testing.expect(runs_decl >= 2);
 }
 
+test "#2030: a licence that is known by its whole text is PSF-2.0, and a GPL text beside it still counts" {
+    const a = std.testing.allocator;
+    // Reads as GPL-2.0 by its phrases, like the licence of CPython. That file is not in this package.
+    const real = "A. SAMPLE TERMS\nThe GNU General Public License,\n\n  version 2, is named here, royalty-free.\n";
+    const words = "A. SAMPLE TERMS The GNU General Public License, version 2, is named here, royalty-free.";
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(words, &digest, .{});
+    const sample: KnownText = .{ .first = "A. SAMPLE", .len = words.len, .sha256 = std.fmt.bytesToHex(digest, .lower) };
+
+    const gpl = "\nGNU GENERAL PUBLIC LICENSE\nVersion 2, June 1991\n";
+    const indented = try std.mem.replaceOwned(u8, a, real, "\n", "\r\n    ");
+    defer a.free(indented);
+    const gpl_after = try std.mem.concat(a, u8, &.{ real, gpl });
+    defer a.free(gpl_after);
+    const gpl_before = try std.mem.concat(a, u8, &.{ gpl, real });
+    defer a.free(gpl_before);
+    const mit_before = try std.mem.concat(a, u8, &.{ "MIT License\n\n", real });
+    defer a.free(mit_before);
+    const changed = try std.mem.replaceOwned(u8, a, real, "royalty-free", "royalty-fine");
+    defer a.free(changed);
+    const one_sentence = "PYTHON SOFTWARE FOUNDATION LICENSE VERSION 2\nmaterial that was previously distributed under the GNU General Public License (GPL), the law\n";
+    for ([_]struct { []const u8, []const []const u8 }{
+        .{ real, &.{"PSF-2.0"} },
+        .{ indented, &.{"PSF-2.0"} },
+        .{ mit_before, &.{ "MIT", "PSF-2.0" } },
+        .{ gpl_after, &.{ "GPL-2.0", "PSF-2.0" } },
+        .{ gpl_before, &.{ "GPL-2.0", "PSF-2.0" } },
+        // One word differs at the same length, or only one sentence is there: the usual phrases decide.
+        .{ changed, &.{"GPL-2.0"} },
+        .{ one_sentence, &.{"GPL-2.0"} },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const got = fingerprintAroundPsf(&sample, case[0]);
+        try std.testing.expectEqual(case[1].len, got.len);
+        for (case[1], got.items[0..got.len]) |want, id| try std.testing.expectEqualStrings(want, id);
+    }
+    try std.testing.expectEqual(LicenseCategory.permissive, classifySpdx("PSF-2.0"));
+    try std.testing.expect(!isCpythonLicense(real));
+    try std.testing.expect(!isCpythonLicense(""));
+}
+
 test "cleanSpdxRest terminates string-literal SPDX headers while failing closed on unknown/nc/multi-license lines" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -3751,19 +3859,19 @@ test "cleanSpdxRest terminates string-literal SPDX headers while failing closed 
 
     // Blocked controls: unknown ID or non-commercial ID followed by quote or backslash still blocks
     const blocked_cases = [_][]const u8{
-        "pub const a = \"// SPDX-License-Identifier: FooBar-1.0\\n\";\n",
-        "pub const b = \"// SPDX-License-Identifier: FooBar-1.0\";\n",
-        "pub const c = \"// SPDX-License-Identifier: CC-BY-NC-4.0\\n\";\n",
-        "pub const d = \"// SPDX-License-Identifier: CC-BY-NC-4.0\";\n",
-        "pub const e = \"// SPDX-License-Identifier: MIT_Evil\\n\";\n",
-        "// SPDX-License-Identifier: MIT; GPL-3.0-only\n",
-        "// SPDX-License-Identifier: MIT, GPL-3.0-only\n",
-        "// SPDX-License-Identifier: MIT \"AND GPL-3.0-only\"\n",
-        "// SPDX-License-Identifier: MIT\\GPL-3.0-only\n",
-        "// SPDX-License-Identifier: MIT 'OR' GPL-3.0-only\n",
-        "// SPDX-License-Identifier: Apache-2.0` GPL-3.0-only\n",
-        "// SPDX-License-Identifier: MIT\" GPL-3.0-only\n",
-        "// SPDX-License-Identifier: \"\"\n",
+        "pub const a = \"// " ++ MARKER_ASCII ++ " FooBar-1.0\\n\";\n",
+        "pub const b = \"// " ++ MARKER_ASCII ++ " FooBar-1.0\";\n",
+        "pub const c = \"// " ++ MARKER_ASCII ++ " CC-BY-NC-4.0\\n\";\n",
+        "pub const d = \"// " ++ MARKER_ASCII ++ " CC-BY-NC-4.0\";\n",
+        "pub const e = \"// " ++ MARKER_ASCII ++ " MIT_Evil\\n\";\n",
+        "// " ++ MARKER_ASCII ++ " MIT; GPL-3.0-only\n",
+        "// " ++ MARKER_ASCII ++ " MIT, GPL-3.0-only\n",
+        "// " ++ MARKER_ASCII ++ " MIT \"AND GPL-3.0-only\"\n",
+        "// " ++ MARKER_ASCII ++ " MIT\\GPL-3.0-only\n",
+        "// " ++ MARKER_ASCII ++ " MIT 'OR' GPL-3.0-only\n",
+        "// " ++ MARKER_ASCII ++ " Apache-2.0` GPL-3.0-only\n",
+        "// " ++ MARKER_ASCII ++ " MIT\" GPL-3.0-only\n",
+        "// " ++ MARKER_ASCII ++ " \"\"\n",
     };
     for (blocked_cases) |src| {
         var tmp = std.testing.tmpDir(.{});

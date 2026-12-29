@@ -201,7 +201,7 @@ fn readOwn(a: Allocator, dep: *manifest.DepSpec, path: []const u8, max_bytes: us
 
 /// Keeps the first one.
 fn setUnusable(a: Allocator, dep: *manifest.DepSpec, path: []const u8, why: anyerror) Allocator.Error!void {
-    if (dep.unusable_file == null) dep.unusable_file = .{ .path = try a.dupe(u8, path), .why = why };
+    if (dep.unusable_file == null) dep.unusable_file = try .init(a, path, why);
 }
 
 /// Variables that decide which programs, libraries and caches a build uses.
@@ -420,6 +420,11 @@ test "error-path: bindToPackage, bindFiles, bindToClosureFolder, inlineAdapterFi
         try bindToPackage(gpa, &copied, .{ .source = .github, .adapter_kind = kind }, tmp.dir.handle);
         try std.testing.expectError(error.InvalidTransitiveManifest, checkDeclaredByPackage(copied.findDep("dep").?, "pkg"));
     }
+
+    // Without memory for the path the field stays null: `deinit` would free a path that was never written.
+    var blank: manifest.DepSpec = .{ .name = &.{} };
+    try std.testing.expectError(error.OutOfMemory, setUnusable(std.testing.failing_allocator, &blank, "link.patch", error.PathEscape));
+    try std.testing.expect(blank.unusable_file == null);
 
     const runs = try qsgate.run(struct {
         fn body(a: Allocator, text: []const u8, fd: fsopen.Fd) !void {

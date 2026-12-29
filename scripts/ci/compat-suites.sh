@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Run the `mlx` binding's self-check, MLX's own Python tests and oMLX's tests on Quicksilver's `mlx` package (#1484 item 1).
 #
-#   scripts/ci/compat-suites.sh prepare
+#   scripts/ci/compat-suites.sh prepare [--python 3.11|3.12|3.13]
 #   scripts/ci/compat-suites.sh run <libquicksilver.dylib> <out dir>
 #
 # prepare  Makes the test inputs once per machine and prints their folder:
@@ -54,20 +54,30 @@ new=""
 drop_new() { if [ -n "$new" ] && [ -d "$new" ]; then rm -rf -- "$new"; fi; }
 
 # Sets `inputs` to the complete input folder and makes it first if it is missing.
+# Optional arg: Python minor version (3.11, 3.12, or 3.13; default 3.12).
+# Non-3.12 inputs are prepared for wheel verification (python, mlx tests, omlx, vocab)
+# and skip building stock libmlxc (oracle.sh).
 prepare() {
-  local home mlx_c_commit python_sha vocab_sha wheel_sha key parts py f hash
+  local py_ver=${1:-3.12}
+  local home mlx_c_commit python_sha vocab_sha wheel_sha key parts py f hash py_site
+  case "$py_ver" in
+    3.11|3.12|3.13) ;;
+    *) die "unsupported --python '$py_ver' (expected 3.11, 3.12, or 3.13)" ;;
+  esac
+  py_site="lib/python${py_ver}/site-packages"
   home=${QS_COMPAT_SUITES_HOME:-${HOME:?}/.cache/quicksilver/compat-suites}
   case $home in /?*) ;; *) die "QS_COMPAT_SUITES_HOME must be an absolute path: '$home'" ;; esac
   # scripts/check-mlx-abi.sh owns the mlx-c pin.
   mlx_c_commit=$(sed -n 's/^pin=\([0-9a-f]\{40\}\)$/\1/p' "$repo/scripts/check-mlx-abi.sh")
   [ "${#mlx_c_commit}" -eq 40 ] || die "no mlx-c pin in scripts/check-mlx-abi.sh"
-  python_sha=$(bash "$ci/fetch-pinned.sh" --sha256 cpython-3.12)
+  python_sha=$(bash "$ci/fetch-pinned.sh" --sha256 "cpython-${py_ver}")
   vocab_sha=$(bash "$ci/fetch-pinned.sh" --sha256 o200k-base-vocab)
   wheel_sha=$(bash "$ci/fetch-pinned.sh" --sha256 mlx-metal)
   # This script is part of the key: it holds the two commits and the way in which the inputs are made.
   parts=$(
     set -e
     uname -sm
+    if [ "$py_ver" != 3.12 ]; then echo "python_version $py_ver"; fi
     echo "python $python_sha"
     echo "vocab $vocab_sha"
     echo "mlx-c $mlx_c_commit"
@@ -83,7 +93,7 @@ prepare() {
   inputs=$home/$key
   if [ -d "$inputs" ]; then return; fi
 
-  say "making the test inputs in $inputs"
+  say "making the test inputs (Python $py_ver) in $inputs"
   mkdir -p "$home"
   # Leftovers of a prepare that was killed.
   find "$home" -mindepth 1 -maxdepth 1 -type d -name '.new-*' -mtime +1 -exec rm -rf -- {} +
@@ -91,20 +101,22 @@ prepare() {
   trap 'exit 130' INT
   trap 'exit 143' TERM
   new=$(mktemp -d "$home/.new-$key.XXXXXX")
-  bash "$ci/fetch-pinned.sh" cpython-3.12 "$new/python.tar.gz" >&2
+  bash "$ci/fetch-pinned.sh" "cpython-${py_ver}" "$new/python.tar.gz" >&2
   tar -xzf "$new/python.tar.gz" -C "$new"
   rm -f -- "$new/python.tar.gz"
-  py=$new/python/bin/python3.12
+  py=$new/python/bin/python${py_ver}
   "$py" -I -m pip install -q --no-deps --only-binary=:all: --require-hashes -r "$ci/compat-suites.requirements.txt" >&2
   # The build tools for these are in the first list, and a newer pip: the one in the archive cannot read mlx-audio's metadata.
   "$py" -I -m pip install -q --no-deps --no-build-isolation -r "$ci/compat-suites.git-requirements.txt" >&2
-  [ -d "$new/python/$site" ] || die "the Python archive has no $site"
+  [ -d "$new/python/$py_site" ] || die "the Python archive has no $py_site"
   # Without this, a run could test stock MLX, or a mix.
-  [ ! -e "$new/python/$site/mlx" ] || die "a package in the requirements installs mlx"
+  [ ! -e "$new/python/$py_site/mlx" ] || die "a package in the requirements installs mlx"
   checkout "$mlx_url" "$mlx_commit" "$new/mlx"
   checkout "$omlx_url" "$omlx_commit" "$new/omlx"
-  checkout "$mlx_c_url" "$mlx_c_commit" "$new/mlx-c"
-  bash "$repo/scripts/abi/oracle.sh" "$new/mlx-c" "$new/stock" >&2
+  if [ "$py_ver" = 3.12 ]; then
+    checkout "$mlx_c_url" "$mlx_c_commit" "$new/mlx-c"
+    bash "$repo/scripts/abi/oracle.sh" "$new/mlx-c" "$new/stock" >&2
+  fi
   # openai-harmony otherwise downloads this file in each test process, and they can read each other's half-written copy.
   mkdir "$new/vocab"
   bash "$ci/fetch-pinned.sh" o200k-base-vocab "$new/vocab/o200k_base.tiktoken" >&2
@@ -172,7 +184,18 @@ run() {
 
 inputs=""
 case "${1:-}" in
-  prepare) [ $# -eq 1 ] || usage; prepare; echo "$inputs" ;;
+  prepare)
+    shift
+    prep_py=3.12
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --python) [ $# -ge 2 ] || usage; prep_py=$2; shift 2 ;;
+        *) usage ;;
+      esac
+    done
+    prepare "$prep_py"
+    echo "$inputs"
+    ;;
   run) [ $# -eq 3 ] || usage; run "$2" "$3" ;;
   *) usage ;;
 esac

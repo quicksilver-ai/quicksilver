@@ -1,5 +1,5 @@
 # Status:
-#   - Legacy `c512` and decode kernels (`03a86340`): NOT VERIFIED ON HARDWARE in this standalone group (gfx1201 is build-and-inspect except `k_gemv_q8_b8_exact`).
+#   - Legacy `c512` and decode kernels (`03a86340`): NOT VERIFIED ON HARDWARE in this standalone group (modern 63fd4bb gfx1201 decode kernels + 8-row counterparts are verified on live R9700 via `scripts/run-rdna-plasm63-gfx1201-parity.sh`).
 #   - Wave 1A `c2048` `gfx1151` kernels (16 files, `63fd4bb`): verified on live Strix Halo (`gfx1151`) via `scripts/run-rdna-plasm63-hsa-parity.sh`.
 # Generated deterministically from pinned ROCm/plasm `arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py`:
 #   - Legacy `c512` and decode kernels: commit `03a86340fd07f29eeaeb0d4f21139b60143998b2` (`python3 pfgen.py --arch <chip> <out> 512`).
@@ -69,7 +69,7 @@ kernels/gfx1151/k_gemv_q8_b8_k256.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b601
 kernels/gfx1151/k_gemv_q8_b8_k8192.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_gemv_q8_b8_k8192.asm	MIT	ca7a63308c5fb862b87db766b0aa112ea33a0c9596d8e2216ea19326174866a4
 kernels/gfx1151/k_gemv_q8.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_gemv_q8.asm	MIT	495582c5d5e2c5aed32cd4f555d445fcb620c7060188a7e2f5472b4ebdf556f8
 kernels/gfx1151/k_gemv_q5k.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_gemv_q5k.asm	MIT	b837f64a67ce2d42406c4da446a6a72a68559f61dc4f3ab462074d5ac7aa1b0e
-kernels/gfx1151/k_gemv_bf16_b8_fast.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_gemv_bf16_b8_fast.asm	MIT	cf56e6ce5cfa17b9a418ba1e8c29fc5faddc719c69ce6583a3889c768bc38437
+kernels/gfx1151/k_gemv_bf16_b8_fast.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_gemv_bf16_b8_fast.asm	MIT	833716a02b83c0c37cb4198732d1f2b70454f92f512e08abebb6732f3555cb49
 kernels/gfx1151/k_shexp_gu_q4_0_b8.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_shexp_gu_q4_0_b8.asm	MIT	b354063a765c590ebe408ea015b41c416b27d1707d2dad3354a53532be79a905
 kernels/gfx1151/k_hc_up_mix_b8.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_hc_up_mix_b8.asm	MIT	5766d7f8717ab8548a3bfecb5938cdc5393d71847e34e08e5ceb9db2b7f1f809
 kernels/gfx1151/k_lmhead_q4_0_b8_r128.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_lmhead_q4_0_b8_r128.asm	MIT	ff9b2a20d3136fddf93141359828d09011edf74ae6f8a2010dd23978353cea25
@@ -114,3 +114,20 @@ kernels/gfx1151/pf_gemm_h16o_gdn_in_c2048.s	ROCm/plasm	63fd4bb1407148209e4ceb893
 kernels/gfx1151/pf_gemm_h16o_gdn_in_q8_c2048.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py	MIT	ce5ce9173956966dc0cbd4053d3040fa424e7bc06a543548a67499d524741d48
 kernels/gfx1151/pf_gemm_hc_dn_c2048.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py	MIT	1fc76865b76a5d1c40d43dc70945d40dd71df3977d3de18568d250c8773e4492
 kernels/gfx1151/pf_gemm_hc_upmix_c2048.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py	MIT	f90a8769b64c0451a5a86b9808de77d7d2b1441e3f027748865b3aea20ab20e3
+kernels/gfx1151/k_gemv_bf16.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/gemv/gen_bf16.py	MIT	2de4879b2ed059bde6cccdad0990859a2510ada083e20ff5f1b8f3706c1ee97a
+kernels/gfx1151/k_gemv_q8_b4_k256.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/gemv/gen_q8_b4_k256.py	MIT	701ea562820f6451e5eb5b68f671eec132c23d74932fd882b59982484206fed3
+kernels/gfx1151/k_dec_q8hc_k8192.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/gen_q8hc.py	MIT	d6d5b1997ad5888aae96b26353cb3a7cd6047b6b530cb87bef6004424bc431ce
+kernels/gfx1151/k_gemv_q4_0_b4_fast.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/gen_q4gemv.py	MIT	ddc215ac8f5d62245224351d253a92bf6419bfd920e47bbd48ac53fa064f7442
+kernels/gfx1151/k_lmh_screen_b1.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/gen_lmh.py	MIT	98c0a610b1d9e64b937c190dac24073c19073106fc4fdad4aa09edc143e0e3c6
+kernels/gfx1151/k_lmh_pick.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/gen_lmh.py	MIT	950c972190076f718a914ab44a901752ae19fb12a16b6cd9ccad055e23f5f086
+kernels/gfx1151/pf_gemm_mtp_eh_c2048.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py	MIT	7470f4f12a949255537b6d767c0d0f939be78b805db0273c651cc5a1feaa247f
+kernels/gfx1151/pf_gemm_mtp_hc_dn_c2048.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py	MIT	2c4510aac8b6333694685313529fbffdb6f32452fbe3a00543ecf05b8ebde9f8
+kernels/gfx1151/pf_gemm_mtp_hc_up_c2048.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py	MIT	735b06ec903891730e7325f11dcd32ab139b21e0157e7d702fb661951738d077
+kernels/gfx1151/pf_gemm_mtp_kv_c2048.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py	MIT	b6f33fd6a2fbe62a5bace0685e09411849a517062129df5d1ffdbed0422fa119
+kernels/gfx1151/k_gemv_bf16_b4_fast.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1201/engines/qwen4/kernels/k_gemv_bf16_b8_fast.asm	MIT	db253ebdf0dd87effdf00d7e69c75e9d5afc14d6dddd713df2daefc3c431947d
+kernels/gfx1151/k_gemv_q5k_b4.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1201/engines/qwen4/kernels/k_gemv_q5k.asm	MIT	6ffa6fc63bce65a76cf0f69edffb6fdb7e99ce10c6b307289a9c877f0b37fc2c
+kernels/gfx1151/k_head_pick_toph.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1201/engines/qwen4/kernels/k_head_pick_toph.asm	MIT	276b9dc1481de612ddc89111ea34b027b61b17a9c2a9d83281a12cee445ae8bc
+kernels/gfx1201/k_gemv_q4_0_b4_fast.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1201/engines/qwen4/kernels/k_gemv_q4_0_b4_fast.asm	MIT	a9074578ed42f3c6a7a58bca6d4b7a884c1078b69d7d9d35bcd896b96d0395ab
+kernels/gfx1201/k_gemv_q8_b4_fast.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1201/engines/qwen4/kernels/k_gemv_q8_b4_fast.asm	MIT	497db68bfb3b1ae9a6bc849a0e6fdf4e361c5c2d5cb86bb33aaf463fdf2f6284
+kernels/gfx1201/k_gemv_q8_b4_k8192.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1201/engines/qwen4/kernels/k_gemv_q8_b4_k8192.asm	MIT	49f85c1362f3146e2bb0138c8593934887f1eb203cc2c62d88a5e401bd29a6aa
+kernels/gfx1201/k_lmhead_q4_0_b4_r128.s	ROCm/plasm	63fd4bb1407148209e4ceb8939e872fa95b6218f	arch/gfx1201/engines/qwen4/kernels/k_lmhead_q4_0_b4_r128.asm	MIT	1ddf1a01970129b6a0e85d855b35adec8c4a6bd2140cf52fcf5b53119af2419c

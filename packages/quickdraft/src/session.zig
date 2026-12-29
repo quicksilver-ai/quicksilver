@@ -27,6 +27,7 @@ pub const SessionError = error{
     InvalidConfig,
     InvalidState,
     InvalidShape,
+    UnsupportedDraftShape,
 };
 
 pub const SpecArm = enum {
@@ -90,6 +91,18 @@ pub const CopyRule = enum {
     mtp_lookup,
 };
 
+/// Shape of `.draft` rounds planned under `CopyRule.mtp_lookup`.
+pub const DraftShape = enum {
+    /// Default: variable-length linear chain (e.g. MTP), whose draft width is chosen by
+    /// `RoundController.drafted(block_cap)` (`RoundAcceptance`).
+    chain,
+    /// Whole-block tree drafter (e.g. DFlash2): `.draft` keeps the full tree width allowed by
+    /// `ladder.block`, `block_cap`, and `depth_bounds` without linear `RoundAcceptance` shrinking
+    /// or disabling drafting, while `.copy` gating compares against `ladder.drafts[width]`.
+    /// Valid only with `CopyRule.mtp_lookup`; refused by name (`UnsupportedDraftShape`) otherwise.
+    tree,
+};
+
 /// Authoritative per-round execution plan emitted by `RoundSession.planRound()`.
 pub const RoundPlan = union(enum) {
     plain,
@@ -151,6 +164,8 @@ pub const RoundSessionConfig = struct {
     lookup_cfg: lookup_mod.SuffixIndexConfig = .{},
     /// Prompt-copy rule (default `.copy_stats` keeps existing C ABI and whole-block drafters unchanged).
     copy_rule: CopyRule = .copy_stats,
+    /// Shape of `.draft` rounds under `.mtp_lookup` (default `.chain`; `.tree` requires `.mtp_lookup`).
+    draft_shape: DraftShape = .chain,
     /// Minimum suffix agreement for `.mtp_lookup` `.copy` rounds (`MIN_SUFFIX = 8`).
     /// Ignored under `.copy_stats`, which always requires `STRONG_SUFFIX = 16`.
     copy_min_suffix: u32 = lookup_mod.MIN_SUFFIX,
@@ -177,6 +192,7 @@ pub const RoundSession = struct {
     context_window: u32,
     native_block: u32,
     copy_rule: CopyRule,
+    draft_shape: DraftShape,
     copy_min_suffix: u32,
     copy_max_drafts: u32,
     /// Online EMA of accepted drafts per `.copy` round (prior = `MAX_DRAFT`, matches `mlx-serve`).
@@ -200,6 +216,9 @@ pub const RoundSession = struct {
 
     pub fn init(allocator: std.mem.Allocator, cfg: RoundSessionConfig) SessionError!RoundSession {
         cfg.depth_bounds.validate() catch return SessionError.InvalidConfig;
+        if (cfg.draft_shape == .tree and cfg.copy_rule != .mtp_lookup) {
+            return SessionError.UnsupportedDraftShape;
+        }
         if (cfg.prompt_len > cfg.context_window) return SessionError.InvalidConfig;
         if (!(cfg.draft_tie >= 0 and cfg.draft_tie < 1)) return SessionError.InvalidConfig; // refuses NaN
 
@@ -240,6 +259,7 @@ pub const RoundSession = struct {
             .context_window = cfg.context_window,
             .native_block = native_block,
             .copy_rule = cfg.copy_rule,
+            .draft_shape = cfg.draft_shape,
             .copy_min_suffix = @max(cfg.copy_min_suffix, lookup_mod.NGRAM),
             .copy_max_drafts = copy_max_drafts,
             .anchor = cfg.first_token,
@@ -303,12 +323,23 @@ pub const RoundSession = struct {
         return @min(tok_budget, ctx_cap);
     }
 
+    /// Single owner of the next `.draft` width in `.tree` mode (bounded by `ladder_block`,
+    /// `block_cap`, and `depth_bounds`). Shared identically by `staysPlain`, `lookup.gate`,
+    /// and the returned `.draft` plan.
+    fn treeDraftWidth(self: *const RoundSession, ladder_block: u32, block_cap: u32) u32 {
+        const cap = @min(ladder_block, block_cap);
+        if (cap == 0) return 0;
+        return self.depth_bounds.plannerWidth(cap, cap);
+    }
+
     /// True when the next step should stay on the plain serial path without querying the index.
     /// Under `.copy_stats`, checks `lookup.tailAgreement() >= STRONG_SUFFIX`; under `.mtp_lookup`,
-    /// checks `lookup.copying() or lookup.tailAgreement() >= copy_min_suffix`.
+    /// checks `lookup.copying() or lookup.tailAgreement() >= copy_min_suffix` (and in `.tree`
+    /// mode stays active whenever `treeDraftWidth > 0`).
     pub fn staysPlain(self: *const RoundSession) bool {
         if (self.arm == .off or !self.isActive()) return true;
-        if (self.roundBudget() == 0) return true;
+        const budget = self.roundBudget();
+        if (budget == 0) return true;
         return switch (self.policy) {
             .plain_only => true,
             .unconditional_draft => self.native_block == 0,
@@ -319,6 +350,9 @@ pub const RoundSession = struct {
                     },
                     .mtp_lookup => {
                         if (self.copy_max_drafts > 0 and (self.lookup.copying() or self.lookup.tailAgreement() >= self.copy_min_suffix)) {
+                            break :blk false;
+                        }
+                        if (self.draft_shape == .tree and self.treeDraftWidth(ctl.ladder.block, @min(self.native_block, budget)) > 0) {
                             break :blk false;
                         }
                     },
@@ -430,8 +464,13 @@ pub const RoundSession = struct {
                         else
                             null;
 
-                        const drafted_choice = ctl.drafted(block_cap);
-                        const mtp_width: u32 = if (drafted_choice.rows > 1) drafted_choice.rows - 1 else 0;
+                        const mtp_width: u32 = switch (self.draft_shape) {
+                            .chain => width_blk: {
+                                const drafted_choice = ctl.drafted(block_cap);
+                                break :width_blk if (drafted_choice.rows > 1) drafted_choice.rows - 1 else 0;
+                            },
+                            .tree => self.treeDraftWidth(ctl.ladder.block, block_cap),
+                        };
                         const mtp_ms: ?f32 = if (mtp_width > 0 and std.math.isFinite(ctl.ladder.drafts[mtp_width]) and ctl.ladder.drafts[mtp_width] > 0)
                             ctl.ladder.drafts[mtp_width]
                         else if (std.math.isFinite(ctl.ladder.plain) and ctl.ladder.plain > 0)
@@ -468,21 +507,32 @@ pub const RoundSession = struct {
                                 } };
                             }
                         }
-                        if (drafted_choice.rows > 1) {
-                            const w = self.depth_bounds.plannerWidth(drafted_choice.rows - 1, block_cap);
-                            if (w > 0) break :blk .{ .draft = .{
-                                .cap = w,
-                                .round_ms = ctl.ladder.roundMs(),
-                            } };
+                        switch (self.draft_shape) {
+                            .tree => {
+                                if (mtp_width > 0) break :blk .{ .draft = .{
+                                    .cap = mtp_width,
+                                    .round_ms = ctl.ladder.roundMs(),
+                                } };
+                                break :blk .plain;
+                            },
+                            .chain => {
+                                if (mtp_width > 0) {
+                                    const w = self.depth_bounds.plannerWidth(mtp_width, block_cap);
+                                    if (w > 0) break :blk .{ .draft = .{
+                                        .cap = w,
+                                        .round_ms = ctl.ladder.roundMs(),
+                                    } };
+                                }
+                                if (self.depth_bounds.pinned()) |pin| {
+                                    const w = @min(pin, block_cap);
+                                    if (w > 0) break :blk .{ .draft = .{
+                                        .cap = w,
+                                        .round_ms = ctl.ladder.roundMs(),
+                                    } };
+                                }
+                                break :blk .plain;
+                            },
                         }
-                        if (self.depth_bounds.pinned()) |pin| {
-                            const w = @min(pin, block_cap);
-                            if (w > 0) break :blk .{ .draft = .{
-                                .cap = w,
-                                .round_ms = ctl.ladder.roundMs(),
-                            } };
-                        }
-                        break :blk .plain;
                     },
                 }
             },
@@ -598,7 +648,11 @@ pub const RoundSession = struct {
                 self.mtp_ema = lookup_mod.emaStep(self.mtp_ema, acc);
                 self.lookup_ema = lookup_mod.driftStep(self.lookup_ema);
                 switch (self.policy) {
-                    .controlled => |*ctl| ctl.acc.observe(@max(verified_drafts, 1), acc),
+                    .controlled => |*ctl| {
+                        if (self.draft_shape == .chain) {
+                            ctl.acc.observe(@max(verified_drafts, 1), acc);
+                        }
+                    },
                     else => {},
                 }
             },

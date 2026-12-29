@@ -1334,7 +1334,7 @@ pub fn declareProjectOverlayRefusalMsg(allocator: Allocator) Allocator.Error![]u
 
 // ── Overlay Discovery & Unified `probeHost` Entry Point ──────────────────────
 
-fn loadOverlayWithSource(allocator: Allocator, path: []const u8, origin: prof.Origin) !?yaml.ProfileOverlay {
+fn loadOverlayWithSource(allocator: Allocator, path: []const u8, origin: prof.Origin, diag: ?*yaml.ProfileDiagnostic) !?yaml.ProfileOverlay {
     const raw = (switch (origin) {
         .user => fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .home_config, .max_bytes = 1024 * 1024 }),
         .project => fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .project, .max_bytes = 1024 * 1024 }),
@@ -1344,12 +1344,12 @@ fn loadOverlayWithSource(allocator: Allocator, path: []const u8, origin: prof.Or
         else => return err,
     };
     defer allocator.free(raw);
-    const ov = try yaml.parseOverlayYaml(allocator, raw);
+    const ov = try yaml.parseOverlayYamlWithMode(allocator, raw, .overlay, diag);
     return ov;
 }
 
 pub fn loadOverlayFileIfExists(allocator: Allocator, path: []const u8) !?yaml.ProfileOverlay {
-    return loadOverlayWithSource(allocator, path, .explicit);
+    return loadOverlayWithSource(allocator, path, .explicit, null);
 }
 
 fn summarizeOverlayDelta(
@@ -1454,8 +1454,9 @@ fn applyOverlayPathIfExists(
     path: []const u8,
     source: prof.Origin,
     note_out: ?*std.ArrayListUnmanaged(u8),
+    diag: ?*yaml.ProfileDiagnostic,
 ) !void {
-    const ov_opt = try loadOverlayWithSource(allocator, path, source);
+    const ov_opt = try loadOverlayWithSource(allocator, path, source, diag);
     if (ov_opt == null and (source == .environment or source == .explicit)) return error.FileNotFound;
     if (ov_opt) |ov_val| {
         var ov = ov_val;
@@ -2105,19 +2106,43 @@ pub fn buildMacOsHostProbeWithTotal(
     };
 }
 
+/// The overlay that stopped a probe, and why. Every caller prints it with `{f}`, so quickdevice,
+/// qpk, qsrv, the runtime and the C interface name the same file and key (#2021).
 pub const FailedOverlay = struct {
     source: prof.Origin = .host,
     path: []const u8 = "",
+    err: ?anyerror = null,
+    /// The key and the reason, when the file itself is wrong.
+    diag: yaml.ProfileDiagnostic = .{},
 
     pub fn deinit(self: *FailedOverlay, allocator: Allocator) void {
         prof.freeStr(allocator, self.path);
         self.* = .{};
     }
 
-    fn record(self: *FailedOverlay, allocator: Allocator, source: prof.Origin, path: []const u8) void {
+    fn record(self: *FailedOverlay, allocator: Allocator, source: prof.Origin, path: []const u8, err: anyerror) void {
+        const shown = if (source == .project) "./" ++ project_overlay_name else path;
         prof.freeStr(allocator, self.path);
         self.source = source;
-        self.path = prof.dupStr(allocator, path) catch "";
+        self.path = prof.dupStr(allocator, shown) catch "";
+        self.err = err;
+    }
+
+    pub fn format(self: *const FailedOverlay, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const err = self.err orelse return w.writeAll("no device overlay failed");
+        if (self.source == .environment) {
+            try w.print("{s}='{s}' ", .{ devmatch.quickdevice_file_env_name, self.path });
+        } else {
+            try w.print("device overlay '{s}' ", .{self.path});
+        }
+        if (err == error.FileNotFound) return w.writeAll("not found");
+        if (err == error.ProjectOverlayNotCompleteProfile) {
+            return w.writeAll("cannot point to a project overlay named '" ++ project_overlay_name ++ "'");
+        }
+        if (self.diag.hasMessage()) {
+            return w.print("is refused (key '{s}'): {s} ({s})", .{ self.diag.key(), self.diag.reason(), @errorName(err) });
+        }
+        try w.print("failed to load ({s})", .{@errorName(err)});
     }
 };
 
@@ -2128,42 +2153,32 @@ fn applyOverlaysToProfile(
     note_out: ?*std.ArrayListUnmanaged(u8),
     failed_out: ?*FailedOverlay,
 ) !void {
+    const Slot = struct { source: prof.Origin, path: ?[]const u8 = null };
+    // In merge order: a later file wins.
+    var slots = [_]Slot{ .{ .source = .user }, .{ .source = .project }, .{ .source = .environment }, .{ .source = .explicit } };
+
+    const user_path: ?[]u8 = if (options.load_overlays) try userOverlayPath(allocator, options.home) else null;
+    defer if (user_path) |p| allocator.free(p);
     if (options.load_overlays) {
-        // Check `QUICKDEVICE_FILE` leaf name BEFORE loading any overlay (#366/#687 Nit 3) so
-        // `QUICKDEVICE_FILE=quickdevice.yaml` gets the overlay refusal rather than UntrustedOverlayElevation.
+        slots[0].path = user_path;
+        slots[1].path = project_overlay_name;
         if (options.overlay_path) |env_path| {
             const trimmed = std.mem.trim(u8, env_path, " \t\r\n");
+            if (trimmed.len > 0) slots[2].path = trimmed;
+            // Check `QUICKDEVICE_FILE` leaf name BEFORE loading any overlay (#366/#687 Nit 3) so
+            // `QUICKDEVICE_FILE=quickdevice.yaml` gets the overlay refusal rather than UntrustedOverlayElevation.
             if (trimmed.len > 0 and isProjectOverlayName(trimmed)) {
-                if (failed_out) |fo| fo.record(allocator, .environment, trimmed);
+                if (failed_out) |fo| fo.record(allocator, .environment, trimmed, error.ProjectOverlayNotCompleteProfile);
                 return error.ProjectOverlayNotCompleteProfile;
             }
         }
-        if (try userOverlayPath(allocator, options.home)) |user_path| {
-            defer allocator.free(user_path);
-            applyOverlayPathIfExists(allocator, profile, user_path, .user, note_out) catch |err| {
-                if (failed_out) |fo| fo.record(allocator, .user, user_path);
-                return err;
-            };
-        }
-        applyOverlayPathIfExists(allocator, profile, project_overlay_name, .project, note_out) catch |err| {
-            if (failed_out) |fo| fo.record(allocator, .project, "./" ++ project_overlay_name);
-            return err;
-        };
-
-        if (options.overlay_path) |env_path| {
-            const trimmed = std.mem.trim(u8, env_path, " \t\r\n");
-            if (trimmed.len > 0) {
-                applyOverlayPathIfExists(allocator, profile, trimmed, .environment, note_out) catch |err| {
-                    if (failed_out) |fo| fo.record(allocator, .environment, trimmed);
-                    return err;
-                };
-            }
-        }
     }
+    slots[3].path = options.explicit_overlay_path;
 
-    if (options.explicit_overlay_path) |exp_path| {
-        applyOverlayPathIfExists(allocator, profile, exp_path, .explicit, note_out) catch |err| {
-            if (failed_out) |fo| fo.record(allocator, .explicit, exp_path);
+    for (slots) |slot| {
+        const path = slot.path orelse continue;
+        applyOverlayPathIfExists(allocator, profile, path, slot.source, note_out, if (failed_out) |fo| &fo.diag else null) catch |err| {
+            if (failed_out) |fo| fo.record(allocator, slot.source, path, err);
             return err;
         };
     }

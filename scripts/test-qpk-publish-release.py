@@ -574,6 +574,24 @@ def main():
         assert r_br.returncode != 0 and "default branch is 'main'" in r_br.stderr
         print("PASS T1d: non-default branch fails closed")
 
+        # ── T1d2: main moved after the checkout: HEAD is still on it, so the next check (gh) is reached (#2023) ──
+        mover = os.path.join(work, "mover")
+        run_cmd(["git", "clone", "-q", remote_dir, mover])
+        run_cmd(["git", "-c", "user.name=Mover", "-c", "user.email=mover@example.invalid", "-c", "commit.gpgsign=false",
+                 "commit", "-q", "--allow-empty", "-m", "main moves on"], cwd=mover)
+        run_cmd(["git", "push", "-q", "origin", "main"], cwd=mover)
+        no_gh_bin = os.path.join(work, "no-gh-bin")
+        os.makedirs(no_gh_bin)
+        with open(os.path.join(no_gh_bin, "gh"), "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        os.chmod(os.path.join(no_gh_bin, "gh"), 0o755)
+        r_moved = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-a"], cwd=repo_dir,
+                          env={**base_env, "PATH": no_gh_bin + ":" + base_env["PATH"]}, check=False)
+        run_cmd(["git", "push", "-q", "--force", "origin", "main"], cwd=repo_dir)
+        assert r_moved.returncode != 0 and "`gh` CLI is required" in r_moved.stderr, r_moved.stderr
+        assert "is not on" not in r_moved.stderr, r_moved.stderr
+        print("PASS T1d2: a main that moved after the checkout is fetched before the comparison")
+
         # ── T1e: OpenSSL PEM key refused on third-party repo (#1867), OpenSSH key publishes pkg-a ──
         r_pem_chk = run_cmd(
             [qpk, "publish", "--check", "--package", "pkg-a", "--sign-key", sign_priv],
@@ -660,6 +678,7 @@ def main():
             f.write(orig_bytes + b"TAMPERED")
         r_tamper = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-qpk"], cwd=repo_dir, env=base_env, check=False)
         assert r_tamper.returncode != 0 and "digest differs" in r_tamper.stderr
+        assert "delete the draft release 'qpk-v0.3.0', then publish again" in r_tamper.stderr, r_tamper.stderr
         assert state.releases["qpk-v0.3.0"]["isDraft"] is True
         # Restore original bytes
         with open(rel_qpk_src, "wb") as f:
@@ -3360,7 +3379,8 @@ def main():
         os.makedirs(os.path.join(empty_stage, "packages/pkg-layout-cl/extra-empty-dir"), exist_ok=True)
         shutil.copyfile(os.path.join(repo_dir, "LICENSE"), os.path.join(empty_stage, "LICENSE"))
         shutil.copyfile(os.path.join(pdir_cl, "quickpack.yaml"), os.path.join(empty_stage, "packages/pkg-layout-cl/quickpack.yaml"))
-        empty_tar = os.path.join(work, "pkg-layout-cl-empty-source.tar.gz")
+        empty_tar = os.path.join(empty_stage + "-out", "pkg-layout-cl-0.1.0-source.tar.gz")
+        os.makedirs(empty_stage + "-out")
         run_cmd(["tar", "-C", empty_stage, "-czf", empty_tar, "."])
         r_empty_chk = run_cmd(
             [qpk, "publish", "--check", "--package", "pkg-layout-cl", "--source-archive", empty_tar],

@@ -62,12 +62,12 @@ package:
   license: MIT
 ```
 
-Then make a project next to it and add the package. `qpk init` writes into the current folder.
+Then make a project next to it and add the package. `qpk init` sets up the current folder with a starter `quickpack.yaml`, `.gitignore` (ignoring `.quickpack/`, `.qpk-history/`, `.quickpack-adapted.yaml`, and common Zig/OS/editor files; existing `.gitignore` entries, line endings, and file mode are preserved), and `.quickpack/`. Omit `[name]` to default to the current folder name. Pass `--force` to overwrite an existing `quickpack.yaml` and ensure `.gitignore` has the Quickpack entries.
 
 ```sh
 $ mkdir my-app && cd my-app
-$ qpk init my-app
-qpk: initialized 'quickpack.yaml' and '.quickpack/'
+$ qpk init
+qpk: initialized 'quickpack.yaml', '.quickpack/' and '.gitignore'
 
 $ qpk add path:../hello
 qpk: device apple10 "Apple M5 Max" (probed), backend metal; target metal/macos/arm64
@@ -99,16 +99,16 @@ The line about the device names your own computer. Later outputs on this page le
 
 Add `//folder` for a package inside a larger repository. Add `@version` for one version or a range of versions. `hf://` accepts only one revision. `https:` and `path:` accept neither. `qpk --help` shows every form.
 
-`qpk add` only downloads. If a package has a build command, run `qpk install` afterwards to build it. Every `backend:` package has one.
+In a project, `qpk add` only downloads. If a package has a build command, run `qpk install` afterwards to build it. Every `backend:` package has one. For [your user](#install-for-your-user), `qpk add` also builds, and asks for the approval as `qpk install` does.
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `qpk init <name>` | Makes a project in the current folder. |
+| `qpk init [name]` | Sets up a project in the current folder (`quickpack.yaml`, `.gitignore`, `.quickpack/`); defaults `name` to the folder name. |
 | `qpk add <what>`, `qpk remove <name>` | Changes the list in `quickpack.yaml`. In a folder without this file, it changes [the packages of your user](#install-for-your-user). |
 | `qpk lock` | Writes a new lock and downloads the packages. Run it after you edit `quickpack.yaml` by hand. Run `qpk install` afterwards to build them. |
-| `qpk install` | Installs and builds what the lock names, without optional weights. |
+| `qpk install` | Installs and builds what the lock names, without optional weights. A Git branch, tag or range that the lock does not name stops it with `UnboundEdge`. Run `qpk lock` first. |
 | `qpk install --weight <name>` | Installs weights that the project marks as optional. `qpk uninstall --weight <name>` removes them again. |
 | `qpk update` | Moves to the newest versions that the list allows. It keeps the builds of unchanged packages and names the others. Run `qpk install` afterwards to build them. |
 | `qpk verify` | Compares the installed files with the lock, for this kind of computer. |
@@ -156,7 +156,7 @@ qpk: done (2 package(s) installed, wrote quickpack.lock)
 
 `qpk approve` shows the command but does not ask. Read the `build:` line first. It is in the package's `quickpack.yaml`. For a `backend:` package, it is in your own `quickpack.yaml`. If an [adapter](../../docs/QUICKPACK-ADAPTERS.md) sets variables for the build, the question of `qpk install` and the output of `qpk approve` also show each variable, on its own `env:` line.
 
-An approval covers these files, this command, the patches, the variables of the adapter, the kind of computer and the variable `PATH`. If one of them changes, `qpk` needs a new approval. An approval is valid for all projects that use the same `~/.quickpack` folder, or the same `QUICKPACK_HOME`.
+An approval covers the name of the package, its source and commit, these files, this command, the patches, the variables of the adapter, the backend, the kind of computer and the variable `PATH`. If one of them changes, `qpk` needs a new approval. An approval is valid for all projects that use the same `~/.quickpack` folder, or the same `QUICKPACK_HOME`.
 
 ### Share a project
 

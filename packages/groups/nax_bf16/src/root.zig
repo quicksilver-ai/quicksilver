@@ -38,57 +38,6 @@ pub const graph_narrow_q4_g64_silu_bf16 = graphs.graph_nax_bf16_narrow_q4_g64_si
 pub const NaxBf16GemmParams = graphs.NaxBf16GemmParams;
 pub const dispatch = @import("dispatch.zig");
 
-/// Single-owner Metal dispatch geometry for `NaxBf16MatmulCore` (zero defaults).
-pub const LaunchGeometry = struct {
-    grid_x: u32,
-    grid_y: u32,
-    grid_z: u32,
-    tg_x: u32,
-    tg_y: u32,
-    tg_z: u32,
-};
-
-fn ceilDiv(a: u32, b: u32) u32 {
-    return (a + b - 1) / b;
-}
-
-/// Compute exact Metal threadgroup grid and threadgroup dimensions for any `NaxBf16MatmulCore` tile.
-pub fn launchGeometry(tile: fusion.contract.MatmulTileConfig, m: u32, n: u32) LaunchGeometry {
-    const tm = ceilDiv(m, @as(u32, tile.bm));
-    const tn = ceilDiv(n, @as(u32, tile.bn));
-    const tg_x: u32 = @as(u32, tile.nsg) * 32;
-    if (tile.swz > 0) {
-        return .{
-            .grid_x = tm * tn * @as(u32, tile.split_k),
-            .grid_y = 1,
-            .grid_z = 1,
-            .tg_x = tg_x,
-            .tg_y = 1,
-            .tg_z = 1,
-        };
-    }
-    return .{
-        .grid_x = tn,
-        .grid_y = tm,
-        .grid_z = @as(u32, tile.split_k),
-        .tg_x = tg_x,
-        .tg_y = 1,
-        .tg_z = 1,
-    };
-}
-
-/// Compute exact Metal threadgroup grid for `NaxBf16NarrowDecodeCore` (in-TG Split-K => `grid_z = 1`).
-pub fn narrowLaunchGeometry(tile: fusion.contract.MatmulTileConfig, m: u32, n: u32) LaunchGeometry {
-    return .{
-        .grid_x = ceilDiv(n, @as(u32, tile.bn)),
-        .grid_y = ceilDiv(m, @as(u32, tile.bm)),
-        .grid_z = 1,
-        .tg_x = @as(u32, tile.nsg) * 32,
-        .tg_y = 1,
-        .tg_z = 1,
-    };
-}
-
 comptime {
     if (@sizeOf(NaxBf16GemmParams) != 12) @compileError("NaxBf16GemmParams ABI size mismatch");
     if (@offsetOf(NaxBf16GemmParams, "m_dim") != 0) @compileError("NaxBf16GemmParams.m_dim offset mismatch");
@@ -97,7 +46,7 @@ comptime {
 }
 
 test "quickgroup-nax-bf16: zero defaults on exported contract and ABI structs" {
-    inline for (.{ LaunchGeometry, NaxBf16GemmParams, fusion.contract.Bf16TileLayout }) |T| {
+    inline for (.{ NaxBf16GemmParams, fusion.contract.Bf16TileLayout }) |T| {
         const si = @typeInfo(T).@"struct";
         inline for (si.field_attrs) |fa| {
             try std.testing.expect(fa.default_value_ptr == null);
@@ -153,26 +102,7 @@ test "quickgroup-nax-bf16: ABI layout, codegen Binding::Tile traits, and identit
     try std.testing.expect(std.mem.indexOf(u8, nt_hdr, "::QsIdentityHook") != null);
 }
 
-test "quickgroup-nax-bf16: launchGeometry and embedded kernel hygiene" {
-    const nt_tile = graph_gemm_nt_residual_bf16.single.matmul.tile_config;
-
-    const g_aligned = launchGeometry(nt_tile, 64, 128);
-    try std.testing.expectEqual(@as(u32, 2), g_aligned.grid_x);
-    try std.testing.expectEqual(@as(u32, 1), g_aligned.grid_y);
-    try std.testing.expectEqual(@as(u32, 1), g_aligned.grid_z);
-    try std.testing.expectEqual(@as(u32, 128), g_aligned.tg_x);
-
-    const g_odd = launchGeometry(nt_tile, 37, 71);
-    try std.testing.expectEqual(@as(u32, 2), g_odd.grid_x);
-    try std.testing.expectEqual(@as(u32, 1), g_odd.grid_y);
-    try std.testing.expectEqual(@as(u32, 128), g_odd.tg_x);
-
-    var swz_tile = nt_tile;
-    swz_tile.swz = 2;
-    const g_swz = launchGeometry(swz_tile, 129, 193);
-    try std.testing.expectEqual(@as(u32, 3 * 4), g_swz.grid_x);
-    try std.testing.expectEqual(@as(u32, 1), g_swz.grid_y);
-
+test "quickgroup-nax-bf16: embedded kernel hygiene" {
     for (KERNEL_SOURCES) |src| {
         try std.testing.expect(std.mem.startsWith(u8, src, "// SPDX-License-Identifier: Apache-2.0\n"));
         try std.testing.expect(std.mem.indexOf(u8, src, "QS_FP_CONTRACT_ON") == null);
@@ -285,13 +215,6 @@ test "quickgroup-nax-bf16: all 6 Step.linear graphs validate Metal-only, derive 
         try std.testing.expect(std.mem.indexOf(u8, hdr, entry.weight_sym) != null);
         try std.testing.expect(std.mem.indexOf(u8, hdr, entry.store_sym) != null);
     }
-
-    const narrow_tile = graph_narrow_nt_residual_bf16.single.matmul.tile_config;
-    const ng = narrowLaunchGeometry(narrow_tile, 17, 135);
-    try std.testing.expectEqual(@as(u32, 3), ng.grid_x);
-    try std.testing.expectEqual(@as(u32, 2), ng.grid_y);
-    try std.testing.expectEqual(@as(u32, 1), ng.grid_z);
-    try std.testing.expectEqual(@as(u32, 128), ng.tg_x);
 }
 
 test {

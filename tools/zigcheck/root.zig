@@ -321,6 +321,9 @@ pub const Rule = union(enum) {
     /// Forbids `@intCast` / `@bitCast` of an offset- or stride-named operand into a slice index,
     /// `@as(usize, ...)`, a `usize` local or a `usize` call argument outside owners (HV-1, #1457).
     no_offset_to_unsigned_index: void,
+    /// Forbids `x.field = .{ ... try ... }` and `x.* = .{ ... try ... }`. The literal is written in place, so an
+    /// optional or a union can already be set when the `try` fails, and a cleanup then frees garbage (QP-LIT-1).
+    no_try_in_assigned_literal: void,
     require_twin_namespace: RequireTwinNamespace,
     error_path_coverage: ErrorPathCoverage,
 };

@@ -875,15 +875,13 @@ pub const EngineRuntime = struct {
         return rt;
     }
 
-    fn onWorker(self: *const EngineRuntime) bool {
+    pub fn onWorker(self: *const EngineRuntime) bool {
         return std.Thread.getCurrentId() == self.worker_tid;
     }
 
     fn workerEntry(self: *EngineRuntime, handshake: *OpenHandshake) void {
         self.workerRun(handshake);
-        if (!self.worker_finishes_close) return;
-        self.worker.detach();
-        if (self.handle != null) EngineHandles.finishClose(self) else self.finishClose();
+        EngineHandles.workerEnded(self);
     }
 
     fn workerRun(self: *EngineRuntime, handshake: *OpenHandshake) void {
@@ -1041,22 +1039,14 @@ pub const EngineRuntime = struct {
     /// engine's own thread it returns at once, and the engine closes after the callback. Do not call it inside the
     /// callback of a `cancel`. The engine table (`builtin_engine`) has none of these limits.
     pub fn close(self: *EngineRuntime) void {
-        if (!self.gate.beginClose()) return;
+        EngineHandles.closeUnregistered(self);
+    }
+
+    pub fn refuseNewWork(self: *EngineRuntime) void {
         self.inbox.markClosing();
-        if (self.onWorker()) {
-            self.worker_finishes_close = true;
-            return;
-        }
-        self.worker.join();
-        self.finishClose();
     }
 
-    fn finishClose(self: *EngineRuntime) void {
-        self.destroyOwned();
-        g_model_slot.release();
-    }
-
-    fn destroyOwned(self: *EngineRuntime) void {
+    pub fn destroy(self: *EngineRuntime) void {
         self.inbox.deinit();
         if (self.eos_owned.len > 0) self.gpa.free(self.eos_owned);
         if (self.prompt_logits_dump_path) |p| self.gpa.free(p);
@@ -1920,114 +1910,7 @@ pub const EngineRuntime = struct {
 
 // ── C-ABI `qs_engine_plugin_init_v2` Dispatch Table ──────────────────────────
 
-/// Single owner of live C-ABI engine handles (`#409 E01`):
-/// maps opaque `?*anyopaque` handles through `qslifecycle.SlotTable` (generation-checked)
-/// and gates every concurrent entry on `EngineRuntime.gate` (`qslifecycle.KillableRef`).
-const EngineHandles = struct {
-    var table: lifecycle.SlotTable(*EngineRuntime) = .{};
-
-    /// The engine that is closing now. A process runs one model at a time, so there is at most one.
-    var close_mu: std.Io.Mutex = .init;
-    var close_cond: std.Io.Condition = .init;
-    var closing: ?lifecycle.Handle = null;
-
-    /// `cancel` calls of this thread that are running, and the engine that a callback in one of them closed.
-    threadlocal var cancel_depth: u32 = 0;
-    threadlocal var closed_in_cancel: ?*EngineRuntime = null;
-
-    fn register(rt: *EngineRuntime) error{OutOfMemory}!*anyopaque {
-        const h = try table.acquire(std.heap.smp_allocator, rt);
-        std.debug.assert(h.toU64() != 0);
-        rt.handle = h;
-        return @ptrFromInt(h.toU64());
-    }
-
-    fn decode(e: *anyopaque) lifecycle.Handle {
-        return lifecycle.Handle.fromU64(@intFromPtr(e));
-    }
-
-    fn acquireCb(slot_rt: **EngineRuntime, _: void) ?*EngineRuntime {
-        const rt = slot_rt.*;
-        return if (rt.gate.tryAcquire()) rt else null;
-    }
-
-    fn acquireLive(e: *anyopaque) ?*EngineRuntime {
-        return (table.withLocked(decode(e), {}, acquireCb) orelse return null);
-    }
-
-    fn releaseLive(rt: *EngineRuntime) void {
-        rt.gate.release(io);
-    }
-
-    const Closer = struct { rt: *EngineRuntime, first: bool, on_worker: bool };
-
-    fn beginCloseCb(slot_rt: **EngineRuntime, h: lifecycle.Handle) Closer {
-        const rt = slot_rt.*;
-        const first = rt.gate.beginClose();
-        if (first) {
-            close_mu.lockUncancelable(io);
-            closing = h;
-            close_mu.unlock(io);
-        }
-        return .{ .rt = rt, .first = first, .on_worker = rt.onWorker() };
-    }
-
-    /// The first close refuses new work at once. The rest waits for the worker and for all running calls, so inside a
-    /// callback it must wait until the callback has returned: `cancel` or the worker then does it.
-    /// Every other close waits until the first one has finished, but not inside a callback.
-    fn closeHandle(e: *anyopaque) void {
-        const h = decode(e);
-        const found: ?Closer = table.withLocked(h, h, beginCloseCb);
-        if (found) |c| {
-            if (c.first) {
-                c.rt.inbox.markClosing();
-                if (c.on_worker) {
-                    c.rt.worker_finishes_close = true;
-                } else if (cancel_depth > 0) {
-                    closed_in_cancel = c.rt;
-                } else {
-                    c.rt.worker.join();
-                    finishClose(c.rt);
-                }
-                return;
-            }
-            if (c.on_worker) return;
-        }
-        if (cancel_depth > 0) return;
-        close_mu.lockUncancelable(io);
-        defer close_mu.unlock(io);
-        while (closing) |now| {
-            if (!lifecycle.Handle.eql(now, h)) return;
-            close_cond.waitUncancelable(io, &close_mu);
-        }
-    }
-
-    /// The worker has ended or is the caller. Retires the handle generation before `rt` is freed, so that a stale handle
-    /// never finds it, and frees the model slot last.
-    fn finishClose(rt: *EngineRuntime) void {
-        rt.gate.waitDrained(io);
-        _ = table.retire(rt.handle.?);
-        rt.destroyOwned();
-        close_mu.lockUncancelable(io);
-        defer close_mu.unlock(io);
-        g_model_slot.release();
-        closing = null;
-        close_cond.broadcast(io);
-    }
-
-    fn cancel(e: *anyopaque, id: u64) void {
-        const rt = acquireLive(e) orelse return;
-        cancel_depth += 1;
-        rt.cancel(id);
-        cancel_depth -= 1;
-        releaseLive(rt);
-        if (cancel_depth > 0) return;
-        const closed = closed_in_cancel orelse return;
-        closed_in_cancel = null;
-        closed.worker.join();
-        finishClose(closed);
-    }
-};
+const EngineHandles = @import("engine_handles.zig").EngineHandles(EngineRuntime, &g_model_slot, io);
 
 fn cProbe(model_dir: abi.Str, config_json: abi.Str, out: *abi.Verdict) callconv(.c) bool {
     return mv.global_registry.findForProbe(model_dir, config_json, out) != null;
