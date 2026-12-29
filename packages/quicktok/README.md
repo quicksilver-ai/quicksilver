@@ -73,7 +73,7 @@ All of them are in [src/root.zig](src/root.zig).
 | --- | --- |
 | `Tokenizer` | Opens `tokenizer.json`. `encodeSpansAlloc` encodes chat prompts with origin isolation, `encodeAlloc` encodes raw text, `decodeAlloc` makes text. |
 | `EncodeOptions` | Two switches that you must always set. They have no default. |
-| `Tokenizer.newDecodeStream` | Decodes one token at a time. It waits until a character is complete. |
+| `Tokenizer.newDecodeStream` | Decodes one token at a time. It waits until a character is complete. Text that it returned never changes. For broken byte tokens the text can therefore differ from `decodeAlloc`. |
 | `Template` | Opens a chat template and fills it in with `renderSpansAlloc` (or `renderAlloc` for text inspection only). |
 | `RenderedSpans` | Rendered chat prompt text plus per-byte `Origin` runs (`.template`, `.assistant`, `.input`). |
 | `normalizeChatRequestAlloc` | Turns the body of an OpenAI chat request into the input for a template. |
@@ -106,7 +106,7 @@ quicktok refuses a `tokenizer.json` of more than 64 MiB and a template of more t
 `parseToolCallsFromContentAlloc` returns a tool call only when its name and arguments were read to completion (`whole` or `repaired`, or `open` for an unclosed parameter-list format when the model ended generation naturally rather than via `max_tokens` or a client `stop` string). Cut or unreadable calls — including arguments nested deeper than 128 container levels — are never handed out as tool calls; their text stays in `content` in source order with the true `finish_reason`.
 
 - **Difference from upstream `mlx-serve`:** `mlx-serve` salvages cut tool calls as `name` with `{}` (or completed parameters before the cut) so clients can nudge the model. `quicktok` intentionally returns cut and unreadable calls as plain text instead, so tools with optional parameters cannot execute with invented arguments.
-- **Known limit for unquoted parameter-list formats:** Qwen XML (`<parameter=k>v</parameter>`), DSML, Muse ATEM (`<atem:parameter>`), bare `<invoke>`, and MiniCPM5 (`<param>`) do not quote parameter values. A value that literally contains its own closing tag cannot be distinguished from the real closing tag (MiniCPM5 CDATA payloads are an exception and preserve literal closing tags). Formats with quoted strings (Hermes JSON, Mistral, Inkling, Harmony, `<ctrl3>`, Gemma 4, Pythonic) scan closing markers outside quoted strings.
+- **Known limit for unquoted parameter-list formats:** Qwen XML (`<parameter=k>v</parameter>`), DSML, Muse ATEM (`<atem:parameter>`), bare `<invoke>`, and MiniCPM5 (`<param>`) do not quote parameter values. A closing tag inside a value belongs to the value if no other parameter and no end of the call follows it. A value that contains a complete example call with all its closing tags cannot be told apart from the real end (MiniCPM5 CDATA payloads are an exception and preserve literal closing tags). Formats with quoted strings (Hermes JSON, Mistral, Inkling, Harmony, `<ctrl3>`, Gemma 4, Pythonic) scan closing markers outside quoted strings.
 
 ### GGUF metadata loading
 

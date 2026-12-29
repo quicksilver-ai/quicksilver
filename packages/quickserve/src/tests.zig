@@ -8316,9 +8316,16 @@ test "sse (#1826): rows 11, 13, 14 tool holdback, post-drain tool parse, and flu
         });
 
         const body = "{\"model\":\"tool-oom-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"parameters\":{\"type\":\"object\"}}}],\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":4}";
-        var saw_row11 = false;
-        var saw_parser_fallback = false;
-        var saw_row13 = false;
+        // The parse after the drain needs `parse_allocs` allocations, so the last failures of the loop are row 13.
+        var parse_arena = std.heap.ArenaAllocator.init(gpa);
+        defer parse_arena.deinit();
+        var parse_count: OomAllocator = .{ .child = parse_arena.allocator() };
+        const reply = "<tool_call>{\"name\":\"ping\",\"arguments\":{}}</tool_call>";
+        const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"parameters\":{\"type\":\"object\"}}}]";
+        try std.testing.expect((try qs.tokenizer.parseToolCallsFromContentAlloc(parse_count.allocator(), reply, tools, true, .model_stop)) != null);
+        const parse_allocs = parse_count.count;
+        var first_failed: ?usize = null;
+        var last_failed: usize = 0;
         var saw_success = false;
         var fi: usize = 0;
         while (fi < 200) : (fi += 1) {
@@ -8345,28 +8352,17 @@ test "sse (#1826): rows 11, 13, 14 tool holdback, post-drain tool parse, and flu
                     saw_success = true;
                     break;
                 }
-                if (std.mem.indexOf(u8, raw, "\"finish_reason\":\"stop\"") != null and
-                    std.mem.indexOf(u8, raw, "data: [DONE]") != null)
-                {
-                    // Inner JSON repair in `mlx_serve_text` treats its own allocation failure as
-                    // non-tool text and falls back cleanly to plain content + `[DONE]`.
-                    try std.testing.expect(std.mem.endsWith(u8, raw, "0\r\n\r\n"));
-                    saw_parser_fallback = true;
-                    continue;
-                }
+                // Also inside the parser: a call must not go out as plain text because memory ran out.
                 try Verify.assertFailedSse(gpa, raw, req.head.keep_alive, log_buf.buf.items);
-                if (saw_parser_fallback) {
-                    saw_row13 = true;
-                } else {
-                    saw_row11 = true;
-                }
+                if (first_failed == null) first_failed = fi;
+                last_failed = fi;
             }
         }
-        // Must hit both drain/holdback OOM (row 11) and post-drain parseToolCallsFromContentAlloc OOM (row 13)
-        // before reaching full tool_calls success.
+        // `fi` is now the number of allocations of the whole request. Must hit both drain/holdback OOM (row 11)
+        // and post-drain parseToolCallsFromContentAlloc OOM (row 13) before reaching full tool_calls success.
         try std.testing.expect(saw_success);
-        try std.testing.expect(saw_row11);
-        try std.testing.expect(saw_row13);
+        try std.testing.expect(first_failed.? < fi - parse_allocs);
+        try std.testing.expect(last_failed >= fi - parse_allocs);
     }
 
     // Case B (Row 14): Muse channel-framed non-tool text held until EOF, then cleaned in flushHeldAtEof.
