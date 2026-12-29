@@ -8,7 +8,7 @@ pub const rows = [_]Row{
     .{
         .id = "RT-1",
         .added_by = "runtime-lifetime-777",
-        .scope = &.{"packages/quickmlx/src/mlx.zig"},
+        .scope = &.{"packages/quickmlx/"},
         .owners = &.{
             .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "RuntimeOwner" },
         },

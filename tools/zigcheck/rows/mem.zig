@@ -102,6 +102,7 @@ pub const rows = [_]Row{
     .{
         // Retired Phase 1 teardown verb on weight loaders (#1121 D4): forbids re-declaring
         // `fn close` (`SafetensorsFile.close`, `ShardedSafetensors.close`) in `packages/quickweights/src/weights.zig`.
+        // Only that file: `close` is a normal name elsewhere.
         .id = "MEM-P1b",
         .added_by = "gpu-memory-class-1121-p1",
         .scope = &.{"packages/quickweights/src/weights.zig"},
@@ -164,6 +165,7 @@ pub const rows = [_]Row{
         // Phase 2 bare fallback-binding constructor ban (#1121 P2): forbids re-declaring
         // `Buffer.alloc`, `Buffer.allocDomain`, `WrapCache.init`, `WrapCache.initWithVTable`,
         // `Arena.init`, `AlignedWeightArena.init`, and `DoubleBufferedScheduler.init`.
+        // Only the files of these types: `init` and `alloc` are normal names elsewhere.
         .id = "MEM-P2b",
         .added_by = "gpu-memory-class-1121-p2",
         .scope = &.{

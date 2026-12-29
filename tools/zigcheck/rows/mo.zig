@@ -5,6 +5,7 @@ const root = @import("../root.zig");
 const Row = root.Row;
 
 const graph_order = "a fixed field of a fusion graph, not the process default";
+const qmv_fast = "a local flag that selects the stock kernel `qmv_fast`, not a compile mode";
 
 pub const rows = [_]Row{
     // #562: ops take the math order as a parameter. Only the native entry points read the process
@@ -75,12 +76,16 @@ pub const rows = [_]Row{
             },
         } },
     },
-    // #562: the `mlx_*` ABI runs one order, `abi_order = .mlx`; mlx.zig cannot name another one or
+    // #562: the `mlx_*` ABI runs one order, `abi_order = .mlx`; quickmlx cannot name another one or
     // pick the fast compile mode.
     .{
         .id = "MO-2",
         .added_by = "mlx-order-pin",
-        .scope = &.{"packages/quickmlx/src/mlx.zig"},
+        .scope = &.{"packages/quickmlx/"},
+        .except = &.{
+            .{ .path = "packages/quickmlx/src/stock_gather_qmm.zig", .names = &.{"fast"}, .reason = qmv_fast },
+            .{ .path = "packages/quickmlx/src/stock_qqmm.zig", .names = &.{"fast"}, .reason = qmv_fast },
+        },
         .include_tests = false,
         .rule = .{ .names_only_in_owners = .{
             .names = &.{

@@ -6,6 +6,7 @@ const root = @import("../root.zig");
 const Row = root.Row;
 
 pub const rows = [_]Row{
+    // Only the GPU tests: other code allocates buffers and uses random numbers as part of its work.
     .{
         .id = "TO-1",
         .added_by = "#856",

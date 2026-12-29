@@ -64,7 +64,7 @@ pub const rows = [_]Row{
     .{
         .id = "QPK-PKG-MANIFEST-1",
         .added_by = "installed-manifest-reader-2061",
-        .scope = &.{"packages/quickpack/src/"},
+        .scope = &.{"packages/quickpack/"},
         .owners = &.{
             .{ .path = "packages/quickpack/src/dep_manifest.zig" },
         },
@@ -83,7 +83,7 @@ pub const rows = [_]Row{
     .{
         .id = "QPK-PKG-MANIFEST-2",
         .added_by = "installed-manifest-reader-2061",
-        .scope = &.{"packages/quickpack/src/"},
+        .scope = &.{"packages/quickpack/"},
         .owners = &.{
             .{ .path = "packages/quickpack/src/dep_manifest.zig" },
             .{ .path = "packages/quickpack/src/adapter.zig" },
@@ -415,7 +415,7 @@ pub const rows = [_]Row{
     .{
         .id = "QPK-REUSE-1",
         .added_by = "known-publisher-1550",
-        .scope = &.{"packages/quickpack/src/"},
+        .scope = &.{"packages/quickpack/"},
         .owners = &.{
             .{ .path = "packages/quickpack/src/global_store.zig" },
             .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "SlotFacts" },

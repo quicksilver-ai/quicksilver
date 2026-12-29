@@ -2270,22 +2270,26 @@ test "an exception covers its names in its file, and nothing else" {
     }
 }
 
-test "MO-1 covers a folder that no list names, and the process default in a file that only may use the field" {
+test "live rows still check a file that moved, and an excepted file for its other names" {
     const a = std.testing.allocator;
-    const live = for (zc.table.rows) |row| {
-        if (std.mem.eql(u8, row.id, "MO-1")) break row;
-    } else return error.MissingRow;
-
-    const cases = [_]struct { path: []const u8, src: []const u8 }{
-        .{ .path = "new_folder/a.zig", .src = "const x = q.defaultOrder();\n" },
-        .{ .path = "packages/groups/fusion/src/gen_table.zig", .src = "const f = q.math_order;\nconst x = q.defaultOrder();\n" },
+    const cases = [_]struct { id: []const u8, path: []const u8, src: []const u8 }{
+        .{ .id = "MO-1", .path = "new_folder/a.zig", .src = "const x = q.defaultOrder();\n" },
+        .{
+            .id = "MO-1",
+            .path = "packages/groups/fusion/src/gen_table.zig",
+            .src = "const f = q.math_order;\nconst x = q.defaultOrder();\n",
+        },
+        .{ .id = "LG-1", .path = "packages/quickpack/test/a.zig", .src = "const x = q.publishLicenseGate();\n" },
     };
     for (cases) |case| {
+        const live = for (zc.table.rows) |row| {
+            if (std.mem.eql(u8, row.id, case.id)) break row;
+        } else return error.MissingRow;
         var r = try zc.checkSource(a, case.path, case.src, &.{live}, NO_ALLOW);
         defer r.deinit(a);
         var hits: usize = 0;
         for (r.findings.items) |f| {
-            if (std.mem.eql(u8, f.row_id, "MO-1")) hits += 1;
+            if (std.mem.eql(u8, f.row_id, case.id)) hits += 1;
         }
         try std.testing.expectEqual(@as(usize, 1), hits);
     }

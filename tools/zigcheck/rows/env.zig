@@ -332,7 +332,14 @@ pub const rows = [_]Row{
         .except = &.{
             .{
                 .path = "build.zig",
-                .names = &.{ "QS_" ++ "TRACE_CUDA", "QUICKSILVER_" ++ "BACKEND_PATH", "QUICKSILVER_" ++ "MATH_ORDER" },
+                .names = &.{
+                    "QS_" ++ "TRACE_CUDA",
+                    "QUICKSILVER_" ++ "BACKEND_PATH",
+                    "QUICKSILVER_" ++ "ENDPOINT",
+                    "QUICKSILVER_" ++ "MATH_ORDER",
+                    "QUICKSILVER_" ++ "RDNA_BACKEND",
+                    "ROCR_" ++ "VISIBLE_DEVICES",
+                },
                 .reason = "it sets these variables for the test programs that it runs",
             },
         },

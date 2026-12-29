@@ -23,6 +23,7 @@ pub const rows = [_]Row{
             },
         } },
     },
+    // One file: the rule names a function of it, and fails if that function is gone.
     .{
         .id = "LI-2",
         .added_by = "lock-identity",
