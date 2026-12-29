@@ -8,17 +8,17 @@
 //   - For each 256-column K-block `g = 0 .. K/256 - 1`:
 //       * Zero exact int32 WMMA fragment accumulators `C_g[2][2]` (`|C_g| <= 256 * 127^2 < 2^24`).
 //       * Loop 4 sub-tiles of `BK = 64` (16 WMMA `16x16x16` steps across K=256):
-//           - Load `A[64, 64]` `int8` activations (`x_q`) into LDS (`lds_A[64][68]`).
-//           - Load `B[64, 64]` `int8` weights directly (Bits==8) OR decode inline via
-//             `qs_hint_v2::unpack16_i8<Bits>` (Bits in {4,5,6}, ZERO unpack scratch VRAM!)
-//             into LDS (`lds_B[64][68]`).
-//           - Execute 4 `v_wmma_i32_16x16x16_iu8` steps per wave (4 waves = 128 threads,
-//             each wave computes a `32x32` output tile = `2x2` of `16x16` WMMA tiles).
+//           - Load `A[BM, 64]` `int8` activations (`x_q`) into LDS.
+//           - Load `B[BN, 64]` `int8` weights directly (Bits==8) OR decode inline via
+//             `qs_hint_v2::unpack16_i8<Bits>` (Bits in {4,5,6}, no unpack buffer) into LDS.
+//           - Each wave computes a `32x32` part of the output tile = `2x2` of `16x16` WMMA tiles.
 //       * Fold ONCE per 256-block:
 //           `p_g = xs[m, g] * ws[g, n]` (rounded to f32)
 //           `acc[m, n] = fma(float(C_g[m, n]), p_g, acc[m, n])` from `+0.0f` in ascending `g`.
 //
-// Launch geometry: `tg_x = 128` (4 wave32s), `grid_x = ceil(N / 64) * ceil(M / 64)`.
+// Launch geometry of a `BM x BN` tile: `tg_x = BM * BN / 32`, `grid_x = ceil(N / BN) * ceil(M / BM)`.
+//   - `*_i8`:      64x64, 128 threads, 8.5 KiB LDS.
+//   - `*_i8_t128`: 128x128, 512 threads, 17 KiB LDS; reads each weight and activation half as often.
 // AMDGPU compile requirement: `-fdenormal-fp-math=ieee` (`float_denorm_mode_16_64 == 3`).
 
 #include "qs_kernel.h"
@@ -160,10 +160,10 @@ struct LoadB16<8u> {
     }
 };
 
-// Loads 64x64 `int8` weight tile `B[tile_n..tile_n+63, g*256 + sub64*64 .. +63]` into `lds_b`.
-// 128 threads x 2 iters = 256 sub-groups of 16 weights = 64 rows x 4 sub-groups/row.
-template <qs_u32 Bits>
-QS_FUNC QS_FORCEINLINE void load_b_tile_64x64(
+// Loads the `int8` weight tile `B[tile_n .. tile_n + BN - 1, g*256 + sub64*64 .. +63]` into `lds_b`:
+// `BN * 4` groups of 16 weights, spread over the `Threads` threads of the workgroup.
+template <qs_u32 Bits, qs_u32 BN, qs_u32 Threads>
+QS_FUNC QS_FORCEINLINE void load_b_tile(
     qs_u32* lds_b,
     QS_GLOBAL_CONST_PTR(qs_u8) w_q,
     QS_GLOBAL_CONST_PTR(qs_u8) w_ms,
@@ -178,13 +178,15 @@ QS_FUNC QS_FORCEINLINE void load_b_tile_64x64(
     const qs_u64 m_stride = row_bytes_mscales<Bits>(K);
     const qs_u32 sub_in_64 = tid & 3u;       // 0..3 (4 x 16 = 64 cols)
     const qs_u32 sub_in_256 = sub64 * 4u + sub_in_64;
-    const qs_u32 r0 = tid >> 2u;             // 0..31
+    const qs_u32 r0 = tid >> 2u;
+    constexpr qs_u32 kPasses = BN * 4u / Threads;
+    QS_STATIC_ASSERT(kPasses * Threads == BN * 4u, "every thread loads the same number of weight groups");
 
 #if defined(__clang__)
 #pragma clang loop unroll(full)
 #endif
-    for (qs_u32 pass = 0u; pass < 2u; ++pass) {
-        const qs_u32 lr = r0 + pass * 32u;
+    for (qs_u32 pass = 0u; pass < kPasses; ++pass) {
+        const qs_u32 lr = r0 + pass * (Threads / 4u);
         const qs_u32 gn = tile_n + lr;
         const qs_u32 dst = lr * kLdsRowU32 + sub_in_64 * 4u;
         if (gn < N) {
@@ -198,7 +200,8 @@ QS_FUNC QS_FORCEINLINE void load_b_tile_64x64(
     }
 }
 
-template <qs_u32 Bits>
+// One workgroup computes a `BM x BN` output tile with one wave per `32x32` part.
+template <qs_u32 Bits, qs_u32 BM, qs_u32 BN>
 QS_FUNC QS_FORCEINLINE void gemm_wmma_i8_body(
     QS_GLOBAL_CONST_PTR(qs_i8) x_q,
     QS_GLOBAL_CONST_PTR(float) x_s,
@@ -210,25 +213,32 @@ QS_FUNC QS_FORCEINLINE void gemm_wmma_i8_body(
     qs_u32 tgid,
     qs_u32 tid
 ) {
+    constexpr qs_u32 kWavesN = BN / 32u;
+    constexpr qs_u32 kThreads = (BM / 32u) * kWavesN * 32u;
+    constexpr qs_u32 kPassesA = BM * 4u / kThreads;
+    QS_STATIC_ASSERT(kPassesA * kThreads == BM * 4u, "every thread loads the same number of activation groups");
+
     if (p.M == 0u || p.N == 0u || p.K == 0u) return;
-    const qs_u32 n_tiles = (p.N + 63u) >> 6u;
-    const qs_u32 m_tiles = (p.M + 63u) >> 6u;
+    const qs_u32 n_tiles = (p.N + BN - 1u) / BN;
+    const qs_u32 m_tiles = (p.M + BM - 1u) / BM;
     if (tgid >= n_tiles * m_tiles) return;
 
     const qs_u32 tm = tgid / n_tiles;
     const qs_u32 tn = tgid - tm * n_tiles;
-    const qs_u32 tile_m = tm * 64u;
-    const qs_u32 tile_n = tn * 64u;
+    const qs_u32 tile_m = tm * BM;
+    const qs_u32 tile_n = tn * BN;
 
-    const qs_u32 wave = tid >> 5u; // 0..3
+    const qs_u32 wave = tid >> 5u;
     const qs_u32 lane = tid & 31u;
     const qs_u32 l16 = lane & 15u;
     const qs_u32 hi = lane >> 4u;
-    const qs_u32 wm = (wave >> 1u) * 32u; // 0 or 32
-    const qs_u32 wn = (wave & 1u) * 32u;  // 0 or 32
+    const qs_u32 wm = (wave / kWavesN) * 32u;
+    const qs_u32 wn = (wave % kWavesN) * 32u;
+    // A wave whose whole part lies outside the matrix only loads and waits.
+    const bool live = tile_m + wm < p.M && tile_n + wn < p.N;
 
-    QS_SHARED(qs_u32, lds_a, 64u * kLdsRowU32);
-    QS_SHARED(qs_u32, lds_b, 64u * kLdsRowU32);
+    QS_SHARED(qs_u32, lds_a, BM * kLdsRowU32);
+    QS_SHARED(qs_u32, lds_b, BN * kLdsRowU32);
 
     // 4 tiles (2x2 of 16x16) x 8 elems per lane = 32 f32 running accumulators.
     float acc00[8], acc01[8], acc10[8], acc11[8];
@@ -253,13 +263,13 @@ QS_FUNC QS_FORCEINLINE void gemm_wmma_i8_body(
         qs_v8i c11 = {0, 0, 0, 0, 0, 0, 0, 0};
 
         for (qs_u32 sub64 = 0u; sub64 < 4u; ++sub64) {
-            // Load A[64, 64] int8 into lds_a (2 passes x 128 threads x 16 B).
+            // Load A[BM, 64] int8 into lds_a, 16 B per thread and pass.
             const qs_u32 k_byte = g * 256u + sub64 * 64u + a_sub_in_64 * 16u;
 #if defined(__clang__)
 #pragma clang loop unroll(full)
 #endif
-            for (qs_u32 pass = 0u; pass < 2u; ++pass) {
-                const qs_u32 lr = a_r0 + pass * 32u;
+            for (qs_u32 pass = 0u; pass < kPassesA; ++pass) {
+                const qs_u32 lr = a_r0 + pass * (kThreads / 4u);
                 const qs_u32 gm = tile_m + lr;
                 const qs_u32 dst = lr * kLdsRowU32 + a_sub_in_64 * 4u;
                 if (gm < p.M) {
@@ -278,20 +288,22 @@ QS_FUNC QS_FORCEINLINE void gemm_wmma_i8_body(
                 }
             }
 
-            // Load/decode B[64, 64] int8 into lds_b.
-            load_b_tile_64x64<Bits>(lds_b, w_q, w_ms, tile_n, p.N, p.K, g, sub64, tid);
+            // Load/decode B[BN, 64] int8 into lds_b.
+            load_b_tile<Bits, BN, kThreads>(lds_b, w_q, w_ms, tile_n, p.N, p.K, g, sub64, tid);
             QS_BARRIER_TG();
 
             // 4 x K=16 WMMA steps per BK=64 sub-tile.
+            if (live) {
 #if defined(__clang__)
 #pragma clang loop unroll(full)
 #endif
-            for (qs_u32 ks = 0u; ks < 4u; ++ks) {
-                const qs_u32 k0_u32 = ks * 4u;
-                c00 = wmma_step_16x16x16(lds_a, lds_b, wm + 0u,  wn + 0u,  k0_u32, lane, c00);
-                c01 = wmma_step_16x16x16(lds_a, lds_b, wm + 0u,  wn + 16u, k0_u32, lane, c01);
-                c10 = wmma_step_16x16x16(lds_a, lds_b, wm + 16u, wn + 0u,  k0_u32, lane, c10);
-                c11 = wmma_step_16x16x16(lds_a, lds_b, wm + 16u, wn + 16u, k0_u32, lane, c11);
+                for (qs_u32 ks = 0u; ks < 4u; ++ks) {
+                    const qs_u32 k0_u32 = ks * 4u;
+                    c00 = wmma_step_16x16x16(lds_a, lds_b, wm + 0u,  wn + 0u,  k0_u32, lane, c00);
+                    c01 = wmma_step_16x16x16(lds_a, lds_b, wm + 0u,  wn + 16u, k0_u32, lane, c01);
+                    c10 = wmma_step_16x16x16(lds_a, lds_b, wm + 16u, wn + 0u,  k0_u32, lane, c10);
+                    c11 = wmma_step_16x16x16(lds_a, lds_b, wm + 16u, wn + 16u, k0_u32, lane, c11);
+                }
             }
             QS_BARRIER_TG();
         }
@@ -346,8 +358,8 @@ QS_FUNC QS_FORCEINLINE void gemm_wmma_i8_body(
 
 } // namespace qs_rdna_wmma
 
-#define QS_DEFINE_WMMA_GEMM_KERNEL(BITS) \
-QS_KERNEL qs_rdna_hint_gemm_wmma_b##BITS##_i8( \
+#define QS_DEFINE_WMMA_GEMM_KERNEL(NAME, BITS, BM, BN) \
+QS_KERNEL NAME( \
     QS_BUF_IN(qs_i8, x_q, 0), \
     QS_BUF_IN(float, x_s, 1), \
     QS_BUF_IN(qs_u8, w_q, 2), \
@@ -357,13 +369,17 @@ QS_KERNEL qs_rdna_hint_gemm_wmma_b##BITS##_i8( \
     QS_PARAM(QsRdnaHintWmmaParams, p, 6) \
     QS_METAL_TG1_TID_ATTRS \
 ) { \
-    qs_rdna_wmma::gemm_wmma_i8_body<BITS##u>(x_q, x_s, w_q, w_ms, w_s, y_out, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
+    qs_rdna_wmma::gemm_wmma_i8_body<BITS##u, BM##u, BN##u>(x_q, x_s, w_q, w_ms, w_s, y_out, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
 }
 
-QS_DEFINE_WMMA_GEMM_KERNEL(4)
-QS_DEFINE_WMMA_GEMM_KERNEL(5)
-QS_DEFINE_WMMA_GEMM_KERNEL(6)
-QS_DEFINE_WMMA_GEMM_KERNEL(8)
+QS_DEFINE_WMMA_GEMM_KERNEL(qs_rdna_hint_gemm_wmma_b4_i8, 4, 64, 64)
+QS_DEFINE_WMMA_GEMM_KERNEL(qs_rdna_hint_gemm_wmma_b5_i8, 5, 64, 64)
+QS_DEFINE_WMMA_GEMM_KERNEL(qs_rdna_hint_gemm_wmma_b6_i8, 6, 64, 64)
+QS_DEFINE_WMMA_GEMM_KERNEL(qs_rdna_hint_gemm_wmma_b8_i8, 8, 64, 64)
+QS_DEFINE_WMMA_GEMM_KERNEL(qs_rdna_hint_gemm_wmma_b4_i8_t128, 4, 128, 128)
+QS_DEFINE_WMMA_GEMM_KERNEL(qs_rdna_hint_gemm_wmma_b5_i8_t128, 5, 128, 128)
+QS_DEFINE_WMMA_GEMM_KERNEL(qs_rdna_hint_gemm_wmma_b6_i8_t128, 6, 128, 128)
+QS_DEFINE_WMMA_GEMM_KERNEL(qs_rdna_hint_gemm_wmma_b8_i8_t128, 8, 128, 128)
 #undef QS_DEFINE_WMMA_GEMM_KERNEL
 
 #endif // __HIP__ && __AMDGCN__

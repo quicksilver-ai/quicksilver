@@ -2,15 +2,20 @@
 // Universal AMD RDNA INT8 WMMA (`v_wmma_i32_16x16x16_iu8`) Grouped MoE Prefill for ALL HINT2–8!
 //
 // Targets BOTH RDNA 3.5 (`gfx1151`, `v4i`) AND RDNA 4 (`gfx1201`, `v2i`) with ZERO unpacked-expert
-// scratch VRAM (`0 B` — inline-LDS decode of `64x64` int8 weight tiles via `qs_hint_v2::unpack16_i8<Bits>`).
+// scratch VRAM (`0 B` — inline-LDS decode of int8 weight tiles via `qs_hint_v2::unpack16_i8<Bits>`).
 //
-// Walks the exact existing `einfo` `tiles_16` worklist (`+0x800` u32 `n_tiles_16`, `+0x1000`
-// `{ u32 exp_id, u32 row0, u32 R, u32 pad }[n_tiles_16]`) emitted by lifted `pf_moe_group`
-// (`gfx1151`) and `qs_fusion_pf_gemm_moe_group_u32` (`gfx1201`).
+// The GEMM kernels walk a worklist `{ u32 exp_id, u32 row0, u32 R, u32 0 }[tile_count[0]]` with
+// `1 <= R <= BM` rows per tile. Two kernels write such a list:
+//   - `pf_gemm_moe_group_c512` / `qs_fusion_pf_gemm_moe_group_u32` for chunks of at most 512 tokens
+//     (`einfo` +0x800/+0x1000 for `BM = 16`, +0x804/+0x3000 for `BM = 32`).
+//   - `qs_rdna_hint_moe_tiles` below, for any chunk. `pf_moe_group` (`gfx1151`, chunks above 512)
+//     writes only `{ off, cnt }[256]`, so its output needs this kernel.
 //
-// Tile geometry: `BM = 16, BN = 64, BK = 64` (4 waves = 128 threads; each wave owns one `16x16`
-// WMMA tile across N -> 64 output cols/WG; total LDS = 5.4 KiB -> high occupancy).
-// Launch geometry: `tg_x = 128`, `grid_x = max_tiles_16 * (N / 64)` (early-exits when `tile_idx >= n_tiles_16`).
+// Tile geometry (4 waves = 128 threads, `BK = 64`):
+//   - `*_i8`:     `BM = 16, BN = 64`,  one  `16x16` WMMA tile per wave,  5.4 KiB LDS.
+//   - `*_i8_t32`: `BM = 32, BN = 128`, 2x2 `16x16` WMMA tiles per wave, 10.9 KiB LDS; decodes the
+//     weights of an expert half as often when it has more than 16 rows.
+// Launch geometry: `tg_x = 128`, `grid_x = max_tiles * ceil(N / BN)` (exits when `tile_idx >= tile_count[0]`).
 //
 // AMDGPU compile requirement: `-fdenormal-fp-math=ieee` (`float_denorm_mode_16_64 == 3`).
 
@@ -25,6 +30,14 @@ struct QsRdnaHintMoeWmmaParams {
 };
 QS_STATIC_ASSERT(sizeof(QsRdnaHintMoeWmmaParams) == 16, "");
 
+struct QsRdnaHintMoeTilesParams {
+    qs_u32 n_experts; // 1..256
+    qs_u32 bm;        // rows per tile of the GEMM kernel: 16 or 32
+    qs_u32 max_tiles; // room in `tiles`; n_experts + n_slots / bm always suffices
+    qs_u32 _pad;
+};
+QS_STATIC_ASSERT(sizeof(QsRdnaHintMoeTilesParams) == 16, "");
+
 #if defined(__HIP__) && defined(__AMDGCN__)
 
 namespace qs_rdna_moe_wmma {
@@ -34,12 +47,11 @@ typedef int qs_v4i __attribute__((ext_vector_type(4)));
 typedef int qs_v8i __attribute__((ext_vector_type(8)));
 
 static constexpr qs_u32 kLdsRowU32 = 17u;
-static constexpr qs_u32 kEinfoNTiles16U32 = 0x0800u / 4u;
-static constexpr qs_u32 kEinfoTiles16U32 = 0x1000u / 4u;
 
 QS_FUNC QS_FORCEINLINE qs_v8i wmma_step_16x16x16(
     const qs_u32* lds_a,
     const qs_u32* lds_b,
+    qs_u32 m0,
     qs_u32 n0,
     qs_u32 k0_u32,
     qs_u32 lane,
@@ -48,14 +60,14 @@ QS_FUNC QS_FORCEINLINE qs_v8i wmma_step_16x16x16(
     const qs_u32 l16 = lane & 15u;
     const qs_u32 hi = lane >> 4u;
 #if defined(__gfx1201__)
-    const qs_u32 a_base = l16 * kLdsRowU32 + k0_u32 + hi * 2u;
+    const qs_u32 a_base = (m0 + l16) * kLdsRowU32 + k0_u32 + hi * 2u;
     const qs_u32 b_base = (n0 + l16) * kLdsRowU32 + k0_u32 + hi * 2u;
     qs_v2i va = { (int)lds_a[a_base + 0u], (int)lds_a[a_base + 1u] };
     qs_v2i vb = { (int)lds_b[b_base + 0u], (int)lds_b[b_base + 1u] };
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, va, true, vb, acc, false);
 #else
     (void)hi;
-    const qs_u32 a_base = l16 * kLdsRowU32 + k0_u32;
+    const qs_u32 a_base = (m0 + l16) * kLdsRowU32 + k0_u32;
     const qs_u32 b_base = (n0 + l16) * kLdsRowU32 + k0_u32;
     qs_v4i va = {
         (int)lds_a[a_base + 0u], (int)lds_a[a_base + 1u],
@@ -136,8 +148,8 @@ struct LoadExpB16<8u> {
     }
 };
 
-template <qs_u32 Bits>
-QS_FUNC QS_FORCEINLINE void load_expert_b_tile_64x64(
+template <qs_u32 Bits, qs_u32 BN>
+QS_FUNC QS_FORCEINLINE void load_expert_b_tile(
     qs_u32* lds_b,
     QS_GLOBAL_CONST_PTR(qs_u8) w_q_exp,
     QS_GLOBAL_CONST_PTR(qs_u8) w_ms_exp,
@@ -157,7 +169,7 @@ QS_FUNC QS_FORCEINLINE void load_expert_b_tile_64x64(
 #if defined(__clang__)
 #pragma clang loop unroll(full)
 #endif
-    for (qs_u32 pass = 0u; pass < 2u; ++pass) {
+    for (qs_u32 pass = 0u; pass < BN / 32u; ++pass) {
         const qs_u32 lr = r0 + pass * 32u;
         const qs_u32 gn = tile_n + lr;
         const qs_u32 dst = lr * kLdsRowU32 + sub_in_64 * 4u;
@@ -175,14 +187,16 @@ QS_FUNC QS_FORCEINLINE void load_expert_b_tile_64x64(
 // `GatherBySlotTok == true`  -> Stage 1 (`gate_up_proj`): reads `x_q[slot_tok[row0 + r]]`, writes `y_out[row0 + r, n]`.
 // `GatherBySlotTok == false` -> Stage 2 (`down_proj`): reads contiguous `x_q[row0 + r]`, scales by `slot_w[row0 + r]`,
 //                               writes `y_out[row0 + r, n]`.
-template <qs_u32 Bits, bool GatherBySlotTok>
+// Each of the 4 waves computes `BM x BM` outputs (`T x T` WMMA tiles), so `BN = 4 * BM`.
+template <qs_u32 Bits, bool GatherBySlotTok, qs_u32 BM>
 QS_FUNC QS_FORCEINLINE void moe_wmma_i8_body(
     QS_GLOBAL_CONST_PTR(qs_i8) x_q,
     QS_GLOBAL_CONST_PTR(float) x_s,
     QS_GLOBAL_CONST_PTR(qs_u8) w_q,
     QS_GLOBAL_CONST_PTR(qs_u8) w_ms,
     QS_GLOBAL_CONST_PTR(float) w_s,
-    QS_GLOBAL_CONST_PTR(qs_u32) einfo,
+    QS_GLOBAL_CONST_PTR(qs_u32) tile_count,
+    QS_GLOBAL_CONST_PTR(qs_u32) tiles,
     QS_GLOBAL_CONST_PTR(qs_u32) slot_tok,
     QS_GLOBAL_CONST_PTR(float) slot_w,
     QS_GLOBAL_PTR(float) y_out,
@@ -190,32 +204,34 @@ QS_FUNC QS_FORCEINLINE void moe_wmma_i8_body(
     qs_u32 tgid,
     qs_u32 tid
 ) {
-    const qs_u32 n_tiles = (p.N + 63u) >> 6u;
+    constexpr qs_u32 BN = 4u * BM;
+    constexpr qs_u32 T = BM / 16u;
+    QS_STATIC_ASSERT(BM == 16u || BM == 32u, "a wave holds 1x1 or 2x2 WMMA tiles");
+
+    const qs_u32 n_tiles = (p.N + BN - 1u) / BN;
     if (n_tiles == 0u || p.K == 0u) return;
 
     const qs_u32 tile_idx = tgid / n_tiles;
     const qs_u32 tn = tgid - tile_idx * n_tiles;
-    const qs_u32 n_active_tiles = einfo[kEinfoNTiles16U32];
-    if (tile_idx >= n_active_tiles || tile_idx >= p.max_tiles) return;
+    if (tile_idx >= tile_count[0] || tile_idx >= p.max_tiles) return;
 
-    const qs_u32 desc_off = kEinfoTiles16U32 + tile_idx * 4u;
-    const qs_u32 exp_id = einfo[desc_off + 0u];
-    const qs_u32 row0 = einfo[desc_off + 1u];
-    const qs_u32 R = einfo[desc_off + 2u]; // 1..16
+    const qs_u32 exp_id = tiles[tile_idx * 4u + 0u];
+    const qs_u32 row0 = tiles[tile_idx * 4u + 1u];
+    const qs_u32 R = tiles[tile_idx * 4u + 2u]; // 1..BM
     if (R == 0u) return;
 
-    const qs_u32 tile_n = tn * 64u;
-    const qs_u32 wave = tid >> 5u; // 0..3 -> N sub-tile wave*16
+    const qs_u32 tile_n = tn * BN;
+    const qs_u32 wave = tid >> 5u;
     const qs_u32 lane = tid & 31u;
     const qs_u32 l16 = lane & 15u;
     const qs_u32 hi = lane >> 4u;
-    const qs_u32 wn = wave * 16u;
+    const qs_u32 wn = wave * BM;
 
-    QS_SHARED(qs_u32, lds_a, 16u * kLdsRowU32);
-    QS_SHARED(qs_u32, lds_b, 64u * kLdsRowU32);
-    QS_SHARED(qs_u32, lds_src_row, 16u);
+    QS_SHARED(qs_u32, lds_a, BM * kLdsRowU32);
+    QS_SHARED(qs_u32, lds_b, BN * kLdsRowU32);
+    QS_SHARED(qs_u32, lds_src_row, BM);
 
-    if (tid < 16u) {
+    if (tid < BM) {
         if (tid < R) {
             lds_src_row[tid] = GatherBySlotTok ? slot_tok[row0 + tid] : (row0 + tid);
         } else {
@@ -233,21 +249,23 @@ QS_FUNC QS_FORCEINLINE void moe_wmma_i8_body(
     QS_GLOBAL_CONST_PTR(qs_u8) w_ms_exp = (Bits == 8u) ? (QS_GLOBAL_CONST_PTR(qs_u8))0 : (w_ms + exp_m_off);
     QS_GLOBAL_CONST_PTR(float) w_s_exp = w_s + exp_s_off;
 
-    float acc[8];
+    float acc[T][T][8];
 #if defined(__clang__)
 #pragma clang loop unroll(full)
 #endif
-    for (qs_u32 e = 0u; e < 8u; ++e) acc[e] = 0.0f;
-
-    const qs_u32 gn = tile_n + wn + l16;
+    for (qs_u32 i = 0u; i < T * T * 8u; ++i) acc[i / (T * 8u)][(i / 8u) % T][i % 8u] = 0.0f;
 
     for (qs_u32 g = 0u; g < n_blk; ++g) {
-        qs_v8i c = {0, 0, 0, 0, 0, 0, 0, 0};
+        qs_v8i c[T][T];
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+        for (qs_u32 i = 0u; i < T * T; ++i) c[i / T][i % T] = qs_v8i{0, 0, 0, 0, 0, 0, 0, 0};
 
         for (qs_u32 sub64 = 0u; sub64 < 4u; ++sub64) {
-            // Load A[16, 64] int8 into lds_a: first 64 threads load 16 rows x 4 chunks of 16 B.
-            if (tid < 64u) {
-                const qs_u32 lr = tid >> 2u;     // 0..15
+            // Load A[BM, 64] int8 into lds_a: the first BM * 4 threads load 16 B each.
+            if (tid < BM * 4u) {
+                const qs_u32 lr = tid >> 2u;
                 const qs_u32 sub_in_64 = tid & 3u;
                 const qs_u32 dst = lr * kLdsRowU32 + sub_in_64 * 4u;
                 if (lr < R) {
@@ -268,87 +286,158 @@ QS_FUNC QS_FORCEINLINE void moe_wmma_i8_body(
                 }
             }
 
-            load_expert_b_tile_64x64<Bits>(lds_b, w_q_exp, w_ms_exp, tile_n, p.N, p.K, g, sub64, tid);
+            load_expert_b_tile<Bits, BN>(lds_b, w_q_exp, w_ms_exp, tile_n, p.N, p.K, g, sub64, tid);
             QS_BARRIER_TG();
 
 #if defined(__clang__)
 #pragma clang loop unroll(full)
 #endif
-            for (qs_u32 ks = 0u; ks < 4u; ++ks) {
-                c = wmma_step_16x16x16(lds_a, lds_b, wn, ks * 4u, lane, c);
+            for (qs_u32 mt = 0u; mt < T; ++mt) {
+                if (mt * 16u >= R) continue;
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+                for (qs_u32 i = 0u; i < 4u * T; ++i) {
+                    const qs_u32 nt = i % T;
+                    c[mt][nt] = wmma_step_16x16x16(lds_a, lds_b, mt * 16u, wn + nt * 16u, (i / T) * 4u, lane, c[mt][nt]);
+                }
             }
             QS_BARRIER_TG();
         }
 
         // Expert scales layout: `[E, N, K/256]` (row-major per expert, verified from live HF headers).
-        const float ws = (gn < p.N) ? w_s_exp[(qs_u64)gn * (qs_u64)n_blk + (qs_u64)g] : 0.0f;
+        float ws[T];
 #if defined(__clang__)
 #pragma clang loop unroll(full)
 #endif
-        for (qs_u32 e = 0u; e < 8u; ++e) {
-            const qs_u32 lr = wmma_row_of(hi, e);
+        for (qs_u32 nt = 0u; nt < T; ++nt) {
+            const qs_u32 gn = tile_n + wn + nt * 16u + l16;
+            ws[nt] = (gn < p.N) ? w_s_exp[(qs_u64)gn * (qs_u64)n_blk + (qs_u64)g] : 0.0f;
+        }
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+        for (qs_u32 i = 0u; i < T * 8u; ++i) {
+            const qs_u32 mt = i / 8u;
+            const qs_u32 e = i % 8u;
+            const qs_u32 lr = mt * 16u + wmma_row_of(hi, e);
             const float xs = (lr < R) ? x_s[(qs_u64)lds_src_row[lr] * (qs_u64)n_blk + (qs_u64)g] : 0.0f;
-            const float pg = xs * ws;
-            acc[e] = qs_fma((float)c[e], pg, acc[e]);
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+            for (qs_u32 nt = 0u; nt < T; ++nt) {
+                const float pg = xs * ws[nt];
+                acc[mt][nt][e] = qs_fma((float)c[mt][nt][e], pg, acc[mt][nt][e]);
+            }
         }
     }
 
-    if (gn < p.N) {
 #if defined(__clang__)
 #pragma clang loop unroll(full)
 #endif
-        for (qs_u32 e = 0u; e < 8u; ++e) {
-            const qs_u32 lr = wmma_row_of(hi, e);
-            if (lr < R) {
-                const qs_u32 slot = row0 + lr;
-                float val = acc[e];
-                if (!GatherBySlotTok) {
-                    val = val * slot_w[slot];
-                }
-                y_out[(qs_u64)slot * (qs_u64)p.N + (qs_u64)gn] = val;
+    for (qs_u32 i = 0u; i < T * T * 8u; ++i) {
+        const qs_u32 mt = i / (T * 8u);
+        const qs_u32 nt = (i / 8u) % T;
+        const qs_u32 e = i % 8u;
+        const qs_u32 gn = tile_n + wn + nt * 16u + l16;
+        const qs_u32 lr = mt * 16u + wmma_row_of(hi, e);
+        if (gn < p.N && lr < R) {
+            const qs_u32 slot = row0 + lr;
+            float val = acc[mt][nt][e];
+            if (!GatherBySlotTok) {
+                val = val * slot_w[slot];
             }
+            y_out[(qs_u64)slot * (qs_u64)p.N + (qs_u64)gn] = val;
         }
     }
 }
 
 } // namespace qs_rdna_moe_wmma
 
-#define QS_DEFINE_MOE_WMMA_KERNELS(BITS) \
-QS_KERNEL qs_rdna_hint_moe_gu_wmma_b##BITS##_i8( \
-    QS_BUF_IN(qs_i8, x_q, 0), \
-    QS_BUF_IN(float, x_s, 1), \
-    QS_BUF_IN(qs_u8, w_q, 2), \
-    QS_BUF_IN(qs_u8, w_ms, 3), \
-    QS_BUF_IN(float, w_s, 4), \
-    QS_BUF_IN(qs_u32, einfo, 5), \
-    QS_BUF_IN(qs_u32, slot_tok, 6), \
-    QS_BUF_OUT(float, y_out, 7), \
-    QS_PARAM(QsRdnaHintMoeWmmaParams, p, 8) \
-    QS_METAL_TG1_TID_ATTRS \
-) { \
-    qs_rdna_moe_wmma::moe_wmma_i8_body<BITS##u, true>(x_q, x_s, w_q, w_ms, w_s, einfo, slot_tok, (QS_GLOBAL_CONST_PTR(float))0, y_out, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
-} \
-QS_KERNEL qs_rdna_hint_moe_dn_wmma_b##BITS##_i8( \
-    QS_BUF_IN(qs_i8, x_q, 0), \
-    QS_BUF_IN(float, x_s, 1), \
-    QS_BUF_IN(qs_u8, w_q, 2), \
-    QS_BUF_IN(qs_u8, w_ms, 3), \
-    QS_BUF_IN(float, w_s, 4), \
-    QS_BUF_IN(qs_u32, einfo, 5), \
-    QS_BUF_IN(float, slot_w, 6), \
-    QS_BUF_OUT(float, y_out, 7), \
-    QS_PARAM(QsRdnaHintMoeWmmaParams, p, 8) \
-    QS_METAL_TG1_TID_ATTRS \
-) { \
-    qs_rdna_moe_wmma::moe_wmma_i8_body<BITS##u, false>(x_q, x_s, w_q, w_ms, w_s, einfo, (QS_GLOBAL_CONST_PTR(qs_u32))0, slot_w, y_out, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
+// Turns `{ off, cnt }` per expert into the worklist, in ascending expert and row order.
+// One workgroup of 256 threads, one thread per expert.
+QS_KERNEL qs_rdna_hint_moe_tiles(
+    QS_BUF_IN(qs_u32, einfo, 0),
+    QS_BUF_OUT(qs_u32, tile_count, 1),
+    QS_BUF_OUT(qs_u32, tiles, 2),
+    QS_PARAM(QsRdnaHintMoeTilesParams, p, 3)
+    QS_METAL_TG1_TID_ATTRS
+) {
+    const qs_u32 e = QS_THREAD_IDX_FLAT();
+    const qs_u32 off = (e < p.n_experts) ? einfo[e * 2u + 0u] : 0u;
+    const qs_u32 cnt = (e < p.n_experts) ? einfo[e * 2u + 1u] : 0u;
+    const qs_u32 n = (cnt + p.bm - 1u) / p.bm;
+
+    // First tile of each expert: the sum over whole blocks of 16 experts, then within the block.
+    QS_SHARED(qs_u32, lds_n, 256u);
+    QS_SHARED(qs_u32, lds_block, 16u);
+    lds_n[e] = n;
+    QS_BARRIER_TG();
+    if (e < 16u) {
+        qs_u32 sum = 0u;
+        for (qs_u32 i = 0u; i < 16u; ++i) sum += lds_n[e * 16u + i];
+        lds_block[e] = sum;
+    }
+    QS_BARRIER_TG();
+    qs_u32 first = 0u;
+    for (qs_u32 b = 0u; b < (e >> 4u); ++b) first += lds_block[b];
+    for (qs_u32 i = e & ~15u; i < e; ++i) first += lds_n[i];
+
+    for (qs_u32 i = 0u; i < n && first + i < p.max_tiles; ++i) {
+        const qs_u32 done = i * p.bm;
+        const qs_u32 left = cnt - done;
+        tiles[(first + i) * 4u + 0u] = e;
+        tiles[(first + i) * 4u + 1u] = off + done;
+        tiles[(first + i) * 4u + 2u] = (left < p.bm) ? left : p.bm;
+        tiles[(first + i) * 4u + 3u] = 0u;
+    }
+    if (e == 255u) tile_count[0] = first + n;
 }
 
-QS_DEFINE_MOE_WMMA_KERNELS(2)
-QS_DEFINE_MOE_WMMA_KERNELS(3)
-QS_DEFINE_MOE_WMMA_KERNELS(4)
-QS_DEFINE_MOE_WMMA_KERNELS(5)
-QS_DEFINE_MOE_WMMA_KERNELS(6)
-QS_DEFINE_MOE_WMMA_KERNELS(8)
+#define QS_DEFINE_MOE_WMMA_KERNELS(BITS, SUFFIX, BM) \
+QS_KERNEL qs_rdna_hint_moe_gu_wmma_b##BITS##SUFFIX( \
+    QS_BUF_IN(qs_i8, x_q, 0), \
+    QS_BUF_IN(float, x_s, 1), \
+    QS_BUF_IN(qs_u8, w_q, 2), \
+    QS_BUF_IN(qs_u8, w_ms, 3), \
+    QS_BUF_IN(float, w_s, 4), \
+    QS_BUF_IN(qs_u32, tile_count, 5), \
+    QS_BUF_IN(qs_u32, tiles, 6), \
+    QS_BUF_IN(qs_u32, slot_tok, 7), \
+    QS_BUF_OUT(float, y_out, 8), \
+    QS_PARAM(QsRdnaHintMoeWmmaParams, p, 9) \
+    QS_METAL_TG1_TID_ATTRS \
+) { \
+    qs_rdna_moe_wmma::moe_wmma_i8_body<BITS##u, true, BM##u>(x_q, x_s, w_q, w_ms, w_s, tile_count, tiles, slot_tok, (QS_GLOBAL_CONST_PTR(float))0, y_out, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
+} \
+QS_KERNEL qs_rdna_hint_moe_dn_wmma_b##BITS##SUFFIX( \
+    QS_BUF_IN(qs_i8, x_q, 0), \
+    QS_BUF_IN(float, x_s, 1), \
+    QS_BUF_IN(qs_u8, w_q, 2), \
+    QS_BUF_IN(qs_u8, w_ms, 3), \
+    QS_BUF_IN(float, w_s, 4), \
+    QS_BUF_IN(qs_u32, tile_count, 5), \
+    QS_BUF_IN(qs_u32, tiles, 6), \
+    QS_BUF_IN(float, slot_w, 7), \
+    QS_BUF_OUT(float, y_out, 8), \
+    QS_PARAM(QsRdnaHintMoeWmmaParams, p, 9) \
+    QS_METAL_TG1_TID_ATTRS \
+) { \
+    qs_rdna_moe_wmma::moe_wmma_i8_body<BITS##u, false, BM##u>(x_q, x_s, w_q, w_ms, w_s, tile_count, tiles, (QS_GLOBAL_CONST_PTR(qs_u32))0, slot_w, y_out, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
+}
+
+QS_DEFINE_MOE_WMMA_KERNELS(2, _i8, 16)
+QS_DEFINE_MOE_WMMA_KERNELS(3, _i8, 16)
+QS_DEFINE_MOE_WMMA_KERNELS(4, _i8, 16)
+QS_DEFINE_MOE_WMMA_KERNELS(5, _i8, 16)
+QS_DEFINE_MOE_WMMA_KERNELS(6, _i8, 16)
+QS_DEFINE_MOE_WMMA_KERNELS(8, _i8, 16)
+QS_DEFINE_MOE_WMMA_KERNELS(2, _i8_t32, 32)
+QS_DEFINE_MOE_WMMA_KERNELS(3, _i8_t32, 32)
+QS_DEFINE_MOE_WMMA_KERNELS(4, _i8_t32, 32)
+QS_DEFINE_MOE_WMMA_KERNELS(5, _i8_t32, 32)
+QS_DEFINE_MOE_WMMA_KERNELS(6, _i8_t32, 32)
+QS_DEFINE_MOE_WMMA_KERNELS(8, _i8_t32, 32)
 #undef QS_DEFINE_MOE_WMMA_KERNELS
 
 #endif // __HIP__ && __AMDGCN__
