@@ -2003,6 +2003,10 @@ test "quicktok: top-level enable_thinking and reasoning_effort reach the templat
         .{ .template = qwen38_always, .fields = ",\"enable_thinking\":false", .want = "True,low" },
         .{ .template = qwen38, .fields = ",\"reasoning_effort\":\"high\"", .want = "True,xhigh" },
         .{ .template = qwen38, .fields = ",\"reasoning_effort\":\"none\"", .want = "False,low" },
+        // A value of the wrong type counts as absent.
+        .{ .template = qwen38, .fields = ",\"enable_thinking\":\"yes\",\"reasoning_effort\":3", .want = "-,-" },
+        .{ .template = qwen38, .fields = ",\"enable_thinking\":\"yes\",\"reasoning_effort\":\"medium\"", .want = "True,medium" },
+        .{ .template = qwen38, .fields = ",\"enable_thinking\":0,\"chat_template_kwargs\":{\"enable_thinking\":false}", .want = "False,-" },
         // Each field wins over the same one in chat_template_kwargs, in both orders.
         .{ .template = qwen38, .fields = ",\"enable_thinking\":true,\"chat_template_kwargs\":{\"enable_thinking\":false}", .want = "True,-" },
         .{ .template = qwen38, .fields = ",\"chat_template_kwargs\":{\"enable_thinking\":true},\"enable_thinking\":false", .want = "False,low" },
@@ -2024,11 +2028,6 @@ test "quicktok: top-level enable_thinking and reasoning_effort reach the templat
             defer gpa.free(rendered);
             try std.testing.expectEqualStrings(case.want, rendered);
         }
-    }
-    for ([_][]const u8{ "\"enable_thinking\":\"yes\"", "\"reasoning_effort\":3" }) |field| {
-        const request = try std.fmt.allocPrint(gpa, "{{\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}],{s}}}", .{field});
-        defer gpa.free(request);
-        try std.testing.expectError(error.InvalidArg, qt.normalizeChatRequestAlloc(gpa, request));
     }
 }
 

@@ -461,22 +461,9 @@ pub fn normalizeChatRequestAlloc(allocator: Allocator, raw_json: []const u8) Nor
         }
     }
 
-    if (root.get("enable_thinking")) |v| switch (v) {
-        .null => {},
-        .bool => try out.put(aa, "enable_thinking", v),
-        else => {
-            diag.set("'enable_thinking' must be a boolean");
-            return error.InvalidArg;
-        },
-    };
-    if (root.get("reasoning_effort")) |v| switch (v) {
-        .null => {},
-        .string => try out.put(aa, "reasoning_effort", v),
-        else => {
-            diag.set("'reasoning_effort' must be a string");
-            return error.InvalidArg;
-        },
-    };
+    // A value of another type counts as absent, as in mlx-serve.
+    if (root.get("enable_thinking")) |v| if (v == .bool) try out.put(aa, "enable_thinking", v);
+    if (root.get("reasoning_effort")) |v| if (v == .string) try out.put(aa, "reasoning_effort", v);
 
     if (root.get("chat_template_kwargs")) |kwargs| {
         try validateTemplateKwargs(kwargs);
