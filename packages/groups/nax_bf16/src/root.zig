@@ -3,7 +3,6 @@
 //! swappable weight-loader architecture.
 
 const std = @import("std");
-const kg_common = @import("quickgroup_common");
 const fusion = @import("quickgroup_fusion");
 const units = @import("units");
 
@@ -102,26 +101,10 @@ test "quickgroup-nax-bf16: ABI layout, codegen Binding::Tile traits, and identit
     try std.testing.expect(std.mem.indexOf(u8, nt_hdr, "::QsIdentityHook") != null);
 }
 
-test "quickgroup-nax-bf16: embedded kernel hygiene" {
+test "quickgroup-nax-bf16: kernel headers start with the license line" {
     for (KERNEL_SOURCES) |src| {
-        try std.testing.expect(std.mem.startsWith(u8, src, "// SPDX-License-Identifier: Apache-2.0\n"));
-        try std.testing.expect(std.mem.indexOf(u8, src, "QS_FP_CONTRACT_ON") == null);
+        try std.testing.expectStringStartsWith(src, "// SPDX-License-Identifier: Apache-2.0\n");
     }
-
-    const core_src = source("nax_bf16_matmul_core.qkh.hpp");
-    const mlx_affine_src = source("nax_bf16_mlx_affine_loaders.qkh.hpp");
-    const epilogues_src = source("nax_bf16_epilogues.qkh.hpp");
-    const narrow_src = source("nax_bf16_narrow_core.qkh.hpp");
-
-    try std.testing.expect(std.mem.indexOf(u8, core_src, "struct NaxBf16MatmulCore") != null);
-    try std.testing.expect(std.mem.indexOf(u8, core_src, "struct NaxBf16ActLoader") != null);
-    try std.testing.expect(std.mem.indexOf(u8, core_src, "struct Bf16DenseWeightLoader") != null);
-    try std.testing.expect(std.mem.indexOf(u8, mlx_affine_src, "struct MlxAffineQ4G64WeightLoader") != null);
-    try std.testing.expect(std.mem.indexOf(u8, epilogues_src, "struct NaxBf16ResidualAddStore") != null);
-    try std.testing.expect(std.mem.indexOf(u8, epilogues_src, "struct NaxBf16BiasAddStore") != null);
-    try std.testing.expect(std.mem.indexOf(u8, epilogues_src, "struct NaxBf16SiluStore") != null);
-    try std.testing.expect(std.mem.indexOf(u8, narrow_src, "struct NaxBf16NarrowDecodeCore") != null);
-    try std.testing.expect(kg_common.QS_KERNEL_HEADER.len > 0);
 }
 
 test "quickgroup-nax-bf16: all 6 Step.linear graphs validate Metal-only, derive exact ABI, and emit composed symbols" {

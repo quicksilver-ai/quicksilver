@@ -493,21 +493,6 @@ pub fn probeLocalPackageKindAt(a: Allocator, io: std.Io, dep_dir: []const u8) !?
     return null;
 }
 
-/// Single owner for inferring `dep.kind` from a local `path` dependency's `quickpack.yaml`
-/// (combining optional `dep.subdir`). No-op for non-path sources or when `package.kind` is absent.
-pub fn applyDeclaredPathKind(a: Allocator, io: std.Io, dep: *manifest.DepSpec) !void {
-    if (dep.source != .path) return;
-    const raw_path = dep.path orelse return;
-    const probe_dir = if (dep.subdir) |sd|
-        try std.fmt.allocPrint(a, "{s}/{s}", .{ raw_path, sd })
-    else
-        try a.dupe(u8, raw_path);
-    defer a.free(probe_dir);
-    if (try probeLocalPackageKindAt(a, io, probe_dir)) |declared_kind| {
-        dep.kind = declared_kind;
-    }
-}
-
 /// Resolves an entrypoint for a dependency on `endpoint` using the canonical
 /// `manifest.resolveDepEntrypoint` precedence:
 /// 1. Consumer-side specific match (exact or prefix, excluding fallback `default`)
@@ -589,7 +574,7 @@ test "dep_manifest: findPackageRef takes the entry of the caller's section (#206
     try std.testing.expect(findPackageRef(null, null, &dep, "other") == .declared);
 }
 
-test "error-path: sourceManifest, sourceManifestAt, installedManifest, installedManifestAt, packageManifest, readByAdapterKind, loadDepEntrypoint, loadDepEntrypointAt, probeLocalPackageKindAt, applyDeclaredPathKind" {
+test "error-path: sourceManifest, sourceManifestAt, installedManifest, installedManifestAt, packageManifest, readByAdapterKind, loadDepEntrypoint, loadDepEntrypointAt, probeLocalPackageKindAt" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -700,14 +685,6 @@ test "error-path: sourceManifest, sourceManifestAt, installedManifest, installed
     const runs_probe = try qsgate.run(struct {
         fn runProbe(a: Allocator, io_h: std.Io, path: []const u8) !void {
             _ = try probeLocalPackageKindAt(a, io_h, path);
-            var dep: manifest.DepSpec = .{
-                .name = try a.dupe(u8, "dual"),
-                .kind = .lib,
-                .source = .path,
-            };
-            defer dep.deinit(a);
-            dep.path = try a.dupe(u8, path);
-            try applyDeclaredPathKind(a, io_h, &dep);
         }
     }.runProbe, .{ io, root });
     try std.testing.expect(runs_probe >= 1);
