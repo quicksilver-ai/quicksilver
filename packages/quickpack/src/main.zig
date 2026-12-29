@@ -2039,7 +2039,7 @@ const VerifyCommand = struct {
         }
         if (self.inputs != null) {
             if (self.machine == null) {
-                self.machine = try resolution.machineNow(allocator, self.ctx.io, self.ctx.cli_env.toolEnv(), self.ctx.cli_env.homeEnv(), found.receipt);
+                self.machine = try resolution.machineNow(allocator, self.ctx.io, self.ctx.cli_env.toolEnv(), self.ctx.cli_env.homeEnv());
             }
             switch (resolution.machineState(found.receipt, e, &self.machine.?)) {
                 .same, .unknown => {},

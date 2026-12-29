@@ -348,7 +348,7 @@ def set_xcode(p: Project, build: str) -> None:
 def set_git(p: Project, password: str, host: str) -> None:
     p.env.update({
         "GIT_CONFIG_COUNT": "2",
-        "GIT_CONFIG_KEY_0": f"url.https://me:{password}@{host}/.insteadOf",
+        "GIT_CONFIG_KEY_0": f"url.https://me:{password}@{host}/?token={password}.insteadOf",
         "GIT_CONFIG_VALUE_0": "https://unused.invalid/",
         "GIT_CONFIG_KEY_1": "http.extraHeader",
         "GIT_CONFIG_VALUE_1": f"Authorization: {password}",
@@ -358,7 +358,7 @@ def set_git(p: Project, password: str, host: str) -> None:
 def built_with_known_tools(p: Project) -> None:
     (p.root / "bin").mkdir()
     (p.root / "X.app/Contents/Developer").mkdir(parents=True)
-    p.env["PATH"] = f"{p.root}/bin:{p.env['PATH']}"
+    p.env["PATH"] = f"{p.root}/bin:/usr/bin:/bin"
     p.env["DEVELOPER_DIR"] = str(p.root / "X.app/Contents/Developer")
     set_zig(p, "one")
     set_xcode(p, "17A1")
@@ -406,22 +406,56 @@ def another_xcode_builds_again(p: Project) -> None:
     expect_new_build(p, f"another Xcode (then: 17A1 {p.env['DEVELOPER_DIR']}, now: 17B2 ")
 
 
+def another_xcode_folder_builds_again(p: Project) -> None:
+    built_with_known_tools(p)
+    if sys.platform != "darwin":
+        return
+    (p.root / "X.app").rename(p.root / "Y.app")
+    p.env["DEVELOPER_DIR"] = str(p.root / "Y.app/Contents/Developer")
+    expect_new_build(p, f"now: 17A1 {p.env['DEVELOPER_DIR']})")
+
+
 def another_git_setting_builds_again(p: Project) -> None:
     built_with_known_tools(p)
     set_git(p, "SECRET2", "one.invalid")
     expect_note(p, None)
     p.ok("install", "--frozen")
     set_git(p, "SECRET2", "two.invalid")
-    expect_new_build(p, "another setting 'git url.https://two.invalid/.insteadOf'")
+    expect_new_build(p, "another setting 'git url.https://two.invalid/.insteadof'")
+
+
+def without_tools(p: Project) -> None:
+    built_with_known_tools(p)
+    (p.root / "bin/zig").unlink()
+    (p.root / "X.app").rename(p.root / "gone")
 
 
 def missing_tools_keep_the_build(p: Project) -> None:
-    built_with_known_tools(p)
-    (p.root / "bin/zig").unlink()
-    p.env["PATH"] = "/usr/bin:/bin"
-    (p.root / "X.app").rename(p.root / "gone")
+    without_tools(p)
     expect_note(p, None)
     p.ok("install", "--frozen")
+    p.ok("install")
+    assert p.file("a", "marker").exists(), "an install without the tools lost the build"
+    expect_note(p, None)
+
+
+def new_build_without_the_xcode(p: Project) -> None:
+    """A new package must not be built under the key of an Xcode that is gone."""
+    without_tools(p)
+    if sys.platform != "darwin":
+        return
+    p.depend("b", BUILD)
+    p.ok("approve", "b")
+    r = p.run("install")
+    assert r.returncode != 0 and "Xcode" in r.stderr and "17A1" in r.stderr, f"install says: {r.stderr.strip()[-300:]}"
+    assert p.file("a", "marker").exists() and not p.file("b", "marker").exists(), "the refused install changed the packages"
+    (p.root / "gone").rename(p.root / "X.app")
+    set_zig(p, "one")
+    r = p.run("install")
+    assert r.returncode != 0 and "unapproved build for b" in r.stderr, f"the key of b does not say its Xcode: {r.stderr.strip()[-300:]}"
+    p.ok("approve", "b")
+    p.ok("install")
+    assert p.file("b", "marker").exists(), "b was not built"
 
 
 def receipt_of_an_older_qpk(p: Project) -> None:
@@ -1102,8 +1136,10 @@ CASES = (
     path_change_keeps_builds_valid,
     another_zig_builds_again,
     another_xcode_builds_again,
+    another_xcode_folder_builds_again,
     another_git_setting_builds_again,
     missing_tools_keep_the_build,
+    new_build_without_the_xcode,
     receipt_of_an_older_qpk,
     local_folder_of_a_package,
     local_folder_of_a_fetched_package,

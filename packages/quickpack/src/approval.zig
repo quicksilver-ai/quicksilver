@@ -61,7 +61,7 @@ pub const Machine = struct {
     pub fn of(a: Allocator, user: *const tools.BuildShell, chain: *const zig_preflight.Toolchain) Allocator.Error!Machine {
         var out: Machine = .{};
         errdefer out.deinit(a);
-        if (chain.zig_sha256) |sha| try out.putFmt(a, ZIG, "{s} {s}", .{ zig_preflight.PINNED_ZIG, &sha });
+        if (chain.zig_sha256) |sha| try out.putFmt(a, ZIG, "sha256 {s}", .{&sha});
         if (chain.xcode) |x| try out.putFmt(a, XCODE, "{s} {s}", .{ x.version, x.dir });
         for (tools.BuildShell.VARS, user.vars) |name, value| {
             // With an Xcode, its folder already stands for DEVELOPER_DIR.
@@ -123,33 +123,34 @@ pub const Machine = struct {
         self.values.sort(Order{ .names = self.values.keys() });
     }
 
-    /// A compiler that is gone does not change an install: it keeps the value of the receipt.
-    pub fn keepGoneTools(self: *Machine, a: Allocator, recorded: *const Machine) Allocator.Error!void {
-        for ([_][]const u8{ XCODE, ZIG }) |tool| {
-            if (self.values.contains(tool)) continue;
-            const old = recorded.values.get(tool) orelse continue;
-            try self.putFmt(a, tool, "{s}", .{old});
-            // DEVELOPER_DIR can still name the folder of the Xcode that is gone.
-            if (std.mem.eql(u8, tool, XCODE)) if (self.values.fetchOrderedRemove("DEVELOPER_DIR")) |dir| {
-                a.free(dir.key);
-                a.free(dir.value);
-            };
-        }
-        self.sort();
-    }
-
     pub const Change = struct { name: []const u8, old: ?[]const u8, new: ?[]const u8 };
 
-    /// The first value that is not as recorded, or null.
+    /// The first value that is not as recorded, or null. A compiler that is gone is no change: the files that
+    /// it made stay as they are.
     pub fn changeSince(self: *const Machine, recorded: *const Machine) ?Change {
+        const xcode_is_gone = self.lacksXcodeOf(recorded);
         for (self.values.keys(), self.values.values()) |name, new| {
+            // DEVELOPER_DIR can still name the folder of the Xcode that is gone.
+            if (xcode_is_gone and std.mem.eql(u8, name, "DEVELOPER_DIR")) continue;
             const old = recorded.values.get(name);
             if (old == null or !std.mem.eql(u8, old.?, new)) return .{ .name = name, .old = old, .new = new };
         }
         for (recorded.values.keys(), recorded.values.values()) |name, old| {
+            if (std.mem.eql(u8, name, XCODE) or std.mem.eql(u8, name, ZIG)) continue;
             if (!self.values.contains(name)) return .{ .name = name, .old = old, .new = null };
         }
         return null;
+    }
+
+    pub fn lacksXcodeOf(self: *const Machine, recorded: *const Machine) bool {
+        return recorded.values.contains(XCODE) and !self.values.contains(XCODE);
+    }
+
+    /// What goes into the key of a package. `recorded` is what its installed build had: without a change it
+    /// counts, so a build is found again after its compiler is gone. Every other key says what is here now.
+    pub fn forPackage(self: *const Machine, a: Allocator, recorded: ?*const Machine) Allocator.Error!Machine {
+        if (recorded) |old| if (self.changeSince(old) == null) return old.clone(a);
+        return self.clone(a);
     }
 
     fn hashInto(self: *const Machine, hash: *Sha) void {
@@ -509,7 +510,7 @@ test "approval: the build key is stable across projects and revokes on any input
     }
 }
 
-test "error-path: Machine.of, Machine.putFmt, Machine.keepGoneTools, Machine.clone" {
+test "error-path: Machine.of, Machine.putFmt, Machine.forPackage, Machine.clone" {
     const qsgate = @import("qsgate");
     const runs = try qsgate.run(struct {
         const Setting = tools.ExtraEnvPair;
@@ -546,17 +547,25 @@ test "error-path: Machine.of, Machine.putFmt, Machine.keepGoneTools, Machine.clo
             try expectChange(a, &now, chain, &git, null);
             try expectChange(a, &now, chain, &.{ git[1], git[0] }, null);
             try expectChange(a, &now, chain, &.{ .{ .key = "url.https://me:OTHER@host/.insteadOf", .value = git[0].value }, .{ .key = git[1].key, .value = "OTHER" } }, null);
-            try expectChange(a, &now, chain, &.{ .{ .key = git[0].key, .value = "https://gitlab.com/" }, git[1] }, "git url.https://host/.insteadOf");
-            try expectChange(a, &now, chain, git[0..1], "git http.extraHeader");
+            try expectChange(a, &now, chain, &.{ .{ .key = git[0].key, .value = "https://gitlab.com/" }, git[1] }, "git url.https://host/.insteadof");
+            try expectChange(a, &now, chain, git[0..1], "git http.extraheader");
             try expectChange(a, &now, .{ .xcode = newer, .zig_sha256 = chain.zig_sha256 }, &git, Machine.XCODE);
             try expectChange(a, &now, .{ .xcode = xcode, .zig_sha256 = @splat('b') }, &git, Machine.ZIG);
 
             var gone = try machine(a, .{}, &git);
             defer gone.deinit(a);
             try gone.putFmt(a, "DEVELOPER_DIR", "/X", .{});
-            try std.testing.expect(gone.changeSince(&now) != null);
-            try gone.keepGoneTools(a, &now);
             try std.testing.expect(gone.changeSince(&now) == null);
+            try std.testing.expect(gone.lacksXcodeOf(&now) and !now.lacksXcodeOf(&gone));
+
+            // An installed build keeps its key without its compilers. A new build never gets them.
+            var installed = try gone.forPackage(a, &now);
+            defer installed.deinit(a);
+            try std.testing.expectEqualStrings(now.values.get(Machine.XCODE).?, installed.values.get(Machine.XCODE).?);
+            var new = try gone.forPackage(a, null);
+            defer new.deinit(a);
+            try std.testing.expect(!new.values.contains(Machine.XCODE) and !new.values.contains(Machine.ZIG));
+            try std.testing.expectEqualStrings("/X", new.values.get("DEVELOPER_DIR").?);
 
             var copy = try now.clone(a);
             defer copy.deinit(a);

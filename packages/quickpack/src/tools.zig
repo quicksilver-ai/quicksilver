@@ -867,11 +867,18 @@ pub const CleanGitSetting = struct {
 };
 
 pub fn cleanGitSettingAlloc(a: Allocator, setting: ExtraEnvPair) Allocator.Error!CleanGitSetting {
-    const name = try withoutUserinfoAlloc(a, setting.key, false);
-    errdefer a.free(name);
-    if (isCredentialSetting(setting.key)) return .{ .name = name, .value = null };
+    // Git ignores the case of the first and the last part of a name. The part between them can be a URL.
     const last = lastPartOf(setting.key);
-    return .{ .name = name, .value = try withoutUserinfoAlloc(a, setting.value, std.ascii.eqlIgnoreCase(last, "proxy")) };
+    const first = setting.key[0 .. std.mem.indexOfScalar(u8, setting.key, '.') orelse 0];
+    const between = setting.key[first.len .. setting.key.len - last.len];
+    const url = try withoutCredentialsAlloc(a, std.mem.trimEnd(u8, between, "."), false);
+    defer a.free(url);
+    const name = try std.mem.concat(a, u8, &.{ first, url, if (between.len > 0) "." else "", last });
+    errdefer a.free(name);
+    _ = std.ascii.lowerString(name[0..first.len], first);
+    _ = std.ascii.lowerString(name[name.len - last.len ..], last);
+    if (isCredentialSetting(setting.key)) return .{ .name = name, .value = null };
+    return .{ .name = name, .value = try withoutCredentialsAlloc(a, setting.value, std.ascii.eqlIgnoreCase(last, "proxy")) };
 }
 
 fn lastPartOf(name: []const u8) []const u8 {
@@ -879,7 +886,6 @@ fn lastPartOf(name: []const u8) []const u8 {
     return name[dot + 1 ..];
 }
 
-/// Git ignores the case of the first and the last part of a setting's name.
 fn isCredentialSetting(name: []const u8) bool {
     const first = name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
     if (std.ascii.eqlIgnoreCase(first, "credential")) return true;
@@ -890,25 +896,40 @@ fn isCredentialSetting(name: []const u8) bool {
     return false;
 }
 
-/// Copies `text` without the user and the password of each URL in it. A proxy may have no `scheme://`:
-/// with `bare_host`, such a text counts as a URL from its start.
-fn withoutUserinfoAlloc(a: Allocator, text: []const u8, bare_host: bool) Allocator.Error![]u8 {
+/// Copies `text` without the user, the password and the part after `?` or `#` of each URL in it. A proxy may
+/// have no `scheme://`: with `bare_host`, each word counts as a URL.
+fn withoutCredentialsAlloc(a: Allocator, text: []const u8, bare_host: bool) Allocator.Error![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(a);
-    var rest = text;
-    var at_host = bare_host and std.mem.indexOf(u8, text, "://") == null;
+    var words = std.mem.splitAny(u8, text, " \t\r\n");
+    while (words.next()) |word| {
+        if (words.index) |next| {
+            try appendWithoutCredentials(a, &out, word, bare_host);
+            try out.append(a, text[next - 1]);
+        } else try appendWithoutCredentials(a, &out, word, bare_host);
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn appendWithoutCredentials(a: Allocator, out: *std.ArrayListUnmanaged(u8), word: []const u8, bare_host: bool) Allocator.Error!void {
+    const has_scheme = std.mem.indexOf(u8, word, "://") != null;
+    if (!has_scheme and !bare_host) return out.appendSlice(a, word);
+    // Users and passwords may hold any character here, so they go first.
+    var rest = word;
+    var at_host = !has_scheme;
     while (true) {
         if (!at_host) {
             const scheme = std.mem.indexOf(u8, rest, "://") orelse break;
-            try out.appendSlice(a, rest[0 .. scheme + 3]);
+            const before = rest[0 .. scheme + 3];
+            if (std.mem.indexOfAny(u8, before, "?#")) |cut| return out.appendSlice(a, before[0..cut]);
+            try out.appendSlice(a, before);
             rest = rest[scheme + 3 ..];
         }
         at_host = false;
-        const end = std.mem.indexOfAny(u8, rest, "/?# \t\r\n") orelse rest.len;
+        const end = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
         if (std.mem.lastIndexOfScalar(u8, rest[0..end], '@')) |at| rest = rest[at + 1 ..];
     }
-    try out.appendSlice(a, rest);
-    return out.toOwnedSlice(a);
+    try out.appendSlice(a, rest[0 .. std.mem.indexOfAny(u8, rest, "?#") orelse rest.len]);
 }
 
 test "error-path: BuildShell.read" {
@@ -941,21 +962,23 @@ test "error-path: BuildShell.read" {
     try std.testing.expect(runs >= 2);
 }
 
-test "error-path: cleanGitSettingAlloc, withoutUserinfoAlloc" {
+test "error-path: cleanGitSettingAlloc, withoutCredentialsAlloc, appendWithoutCredentials" {
     const qsgate = @import("qsgate");
     const runs = try qsgate.run(struct {
         fn body(a: Allocator) !void {
             for ([_]struct { key: []const u8, value: []const u8, name: []const u8, clean: ?[]const u8 }{
-                .{ .key = "url.https://me:SECRET@host/.insteadOf", .value = "https://github.com/", .name = "url.https://host/.insteadOf", .clean = "https://github.com/" },
-                .{ .key = "url.https://me:SECRET@.insteadOf", .value = "https://", .name = "url.https://.insteadOf", .clean = "https://" },
-                .{ .key = "url.https://host/.insteadOf", .value = "https://SECRET@github.com/a@b", .name = "url.https://host/.insteadOf", .clean = "https://github.com/a@b" },
+                .{ .key = "url.https://me:SECRET@host/.insteadOf", .value = "https://github.com/", .name = "url.https://host/.insteadof", .clean = "https://github.com/" },
+                .{ .key = "url.https://me:SECRET@.insteadOf", .value = "https://", .name = "url.https://.insteadof", .clean = "https://" },
+                .{ .key = "url.https://host/?private_token=SECRET.insteadOf", .value = "https://github.com/#SECRET", .name = "url.https://host/.insteadof", .clean = "https://github.com/" },
+                .{ .key = "URL.https://Host/.insteadOf", .value = "https://SECRET@github.com/a@b", .name = "url.https://Host/.insteadof", .clean = "https://github.com/a@b" },
                 .{ .key = "http.proxy", .value = "http://me:SE@CRET@proxy:3128", .name = "http.proxy", .clean = "http://proxy:3128" },
-                .{ .key = "http.Proxy", .value = "me:SECRET@proxy:3128", .name = "http.Proxy", .clean = "proxy:3128" },
-                .{ .key = "remote.origin.url", .value = "https://me:SECRET@host", .name = "remote.origin.url", .clean = "https://host" },
-                .{ .key = "http.extraHeader", .value = "Authorization: SECRET", .name = "http.extraHeader", .clean = null },
+                .{ .key = "HTTP.Proxy", .value = "me:SECRET@proxy:3128", .name = "http.proxy", .clean = "proxy:3128" },
+                .{ .key = "remote.origin.url", .value = "https://me:SECRET@host/x?token=SECRET&redirect=https://SECRET@two", .name = "remote.origin.url", .clean = "https://host/x" },
+                .{ .key = "http.extraHeader", .value = "Authorization: SECRET", .name = "http.extraheader", .clean = null },
                 .{ .key = "http.https://me:SECRET@host/.extraheader", .value = "Authorization: SECRET", .name = "http.https://host/.extraheader", .clean = null },
-                .{ .key = "Credential.https://host.helper", .value = "!echo SECRET", .name = "Credential.https://host.helper", .clean = null },
-                .{ .key = "url.file:///tmp/a@b.insteadOf", .value = "git@github.com:org/", .name = "url.file:///tmp/a@b.insteadOf", .clean = "git@github.com:org/" },
+                .{ .key = "Credential.https://host.helper", .value = "!echo SECRET", .name = "credential.https://host.helper", .clean = null },
+                .{ .key = "url.file:///tmp/a@b.insteadOf", .value = "git@github.com:org/", .name = "url.file:///tmp/a@b.insteadof", .clean = "git@github.com:org/" },
+                .{ .key = "alias.x", .value = "!f() { a?b; }", .name = "alias.x", .clean = "!f() { a?b; }" },
                 .{ .key = "core.autocrlf", .value = "false", .name = "core.autocrlf", .clean = "false" },
             }) |row| {
                 const got = try cleanGitSettingAlloc(a, .{ .key = row.key, .value = row.value });
@@ -965,9 +988,13 @@ test "error-path: cleanGitSettingAlloc, withoutUserinfoAlloc" {
                     try std.testing.expectEqualStrings(want, got.value orelse return error.ValueDropped);
                 } else try std.testing.expect(got.value == null);
             }
-            const two = try withoutUserinfoAlloc(a, "https://me:SECRET@one http://SECRET@two/x", false);
+            const two = try withoutCredentialsAlloc(a, "https://me:SECRET@one http://SECRET@two/x", false);
             defer a.free(two);
             try std.testing.expectEqualStrings("https://one http://two/x", two);
+            var out: std.ArrayListUnmanaged(u8) = .empty;
+            defer out.deinit(a);
+            try appendWithoutCredentials(a, &out, "me:SECRET@proxy", true);
+            try std.testing.expectEqualStrings("proxy", out.items);
         }
     }.body, .{});
     try std.testing.expect(runs >= 2);

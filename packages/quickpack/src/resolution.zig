@@ -273,14 +273,50 @@ pub fn recordBuildInputs(
     }
 }
 
-/// What this machine gives a build now. A compiler that is gone keeps the value that a build of
-/// `recorded` had.
+/// What this machine gives the builds of one run. It is read for the first build key, so a run without a
+/// build never looks for a compiler.
+pub const MachineSource = struct {
+    a: Allocator,
+    io: std.Io,
+    tool_env: tools.EnvLookup,
+    home_env: home_env_mod.HomeEnv,
+    /// The receipt of the store that is installed now.
+    installed: receipt_mod.Receipt,
+    now: ?approval.Machine = null,
+
+    pub fn deinit(self: *MachineSource) void {
+        if (self.now) |*m| m.deinit(self.a);
+        self.installed.deinit();
+    }
+
+    fn get(self: *MachineSource) !*const approval.Machine {
+        if (self.now == null) self.now = try machineNow(self.a, self.io, self.tool_env, self.home_env);
+        return &self.now.?;
+    }
+
+    /// What goes into the key of the package `name`.
+    pub fn forPackage(self: *MachineSource, a: Allocator, kind: manifest.DepKind, name: []const u8) !approval.Machine {
+        const recorded = if (self.installed.find(kind, name)) |e| (if (e.machine) |*m| m else null) else null;
+        return (try self.get()).forPackage(a, recorded);
+    }
+
+    /// The Xcode of the builds of this project, if there is none now. No build may run then: it would
+    /// silently use something else, or nothing.
+    pub fn goneXcode(self: *MachineSource) !?[]const u8 {
+        const now = try self.get();
+        for (self.installed.entries.items) |*e| if (e.machine) |*m| {
+            if (now.lacksXcodeOf(m)) return m.values.get(approval.Machine.XCODE).?;
+        };
+        return null;
+    }
+};
+
+/// What this machine gives a build now, and nothing else.
 pub fn machineNow(
     a: Allocator,
     io: std.Io,
     tool_env: tools.EnvLookup,
     home_env: home_env_mod.HomeEnv,
-    recorded: *const receipt_mod.Receipt,
 ) !approval.Machine {
     var user = try tools.BuildShell.read(a, tool_env);
     defer user.deinit(a);
@@ -294,10 +330,7 @@ pub fn machineNow(
         },
     };
     defer chain.deinit(a);
-    var machine = try approval.Machine.of(a, &user, &chain);
-    errdefer machine.deinit(a);
-    for (recorded.entries.items) |*e| if (e.machine) |*old| try machine.keepGoneTools(a, old);
-    return machine;
+    return approval.Machine.of(a, &user, &chain);
 }
 
 /// False if the files of `e` come from another build command than `inputs`.
@@ -325,11 +358,10 @@ pub fn machineState(receipt: *const receipt_mod.Receipt, e: *const manifest.Lock
     return if (now.changeSince(recorded)) |change| .{ .changed = change } else .same;
 }
 
-/// Says that `name` was built with something else. It shows versions, never the value of a setting.
+/// Says that `name` was built with something else. It never shows the value of a git setting.
 pub fn printMachineNote(cmd: []const u8, name: []const u8, change: approval.Machine.Change) void {
     std.debug.print("{s}: note: '{s}' was built with another ", .{ cmd, name });
-    const Machine = approval.Machine;
-    if (std.mem.eql(u8, change.name, Machine.XCODE) or std.mem.eql(u8, change.name, Machine.ZIG)) {
+    if (!std.mem.startsWith(u8, change.name, "git ")) {
         std.debug.print("{s} (then: {f}, now: {f})", .{
             change.name,
             manifest.ScreenText{ .text = change.old orelse "none" },
@@ -357,7 +389,7 @@ pub fn replayOnThisMachine(
     for (receipt.entries.items) |*re| {
         if (re.build_mode == .built) break;
     } else return .warm;
-    var now = try machineNow(a, io, tool_env, home_env, &receipt);
+    var now = try machineNow(a, io, tool_env, home_env);
     defer now.deinit(a);
     for (sec.entries.items) |*e| switch (machineState(&receipt, e, &now)) {
         .same => {},
@@ -370,7 +402,7 @@ pub fn replayOnThisMachine(
     return .warm;
 }
 
-test "error-path: machineNow, replayOnThisMachine" {
+test "error-path: machineNow, replayOnThisMachine, MachineSource.get, MachineSource.forPackage, MachineSource.goneXcode" {
     const qsgate = @import("qsgate");
     const runs = try qsgate.run(struct {
         fn body(a: Allocator, io: std.Io) !void {
@@ -381,9 +413,10 @@ test "error-path: machineNow, replayOnThisMachine" {
             }) |kv| try env.put(a, kv[0], kv[1]);
             var receipt = receipt_mod.Receipt.init(a);
             defer receipt.deinit();
-            var then = try machineNow(a, io, .fromMap(&env), .{}, &receipt);
+            var then = try machineNow(a, io, .fromMap(&env), .{});
             defer then.deinit(a);
-            try then.putFmt(a, approval.Machine.ZIG, "0.1 abc", .{});
+            try then.putFmt(a, approval.Machine.ZIG, "sha256 abc", .{});
+            try then.putFmt(a, approval.Machine.XCODE, "17A1 /X", .{});
             try receipt.upsert(.lib, "new", @splat('a'), @splat('b'), @splat('c'), &then);
             try receipt.upsert(.lib, "old", @splat('a'), @splat('b'), @splat('c'), null);
             var entry: manifest.LockEntry = .{
@@ -395,13 +428,25 @@ test "error-path: machineNow, replayOnThisMachine" {
                 .built = true,
             };
 
-            // The zig of the receipt is gone here, which changes nothing.
-            var gone = try machineNow(a, io, .fromMap(&env), .{}, &receipt);
+            // The compilers of the receipt are gone here, which changes nothing for the installed build.
+            var gone = try machineNow(a, io, .fromMap(&env), .{});
             defer gone.deinit(a);
             try std.testing.expect(machineState(&receipt, &entry, &gone) == .same);
 
+            var source: MachineSource = .{ .a = a, .io = io, .tool_env = .fromMap(&env), .home_env = .{}, .installed = receipt_mod.Receipt.init(a) };
+            defer source.deinit();
+            try source.installed.upsert(.lib, "new", @splat('a'), @splat('b'), @splat('c'), &then);
+            try std.testing.expect(!(try source.get()).values.contains(approval.Machine.XCODE));
+            var installed = try source.forPackage(a, .lib, "new");
+            defer installed.deinit(a);
+            try std.testing.expect(installed.values.contains(approval.Machine.XCODE));
+            var never_built = try source.forPackage(a, .lib, "other");
+            defer never_built.deinit(a);
+            try std.testing.expect(!never_built.values.contains(approval.Machine.XCODE));
+            try std.testing.expectEqualStrings("17A1 /X", (try source.goneXcode()).?);
+
             try env.put(a, "GIT_ALLOW_PROTOCOL", "file");
-            var other = try machineNow(a, io, .fromMap(&env), .{}, &receipt);
+            var other = try machineNow(a, io, .fromMap(&env), .{});
             defer other.deinit(a);
             try std.testing.expectEqualStrings("GIT_ALLOW_PROTOCOL", machineState(&receipt, &entry, &other).changed.name);
             entry.name = @constCast("old");

@@ -337,6 +337,7 @@ Some packages of Quicksilver have a short name, for example `qsrv` in `qpk insta
 | `RecoveryRequired` | An earlier command was interrupted. Run `qpk recover`. |
 | `LegacyLockfile` | An older version of `qpk` wrote the lock. Run `qpk lock`, then `qpk install`. |
 | `ZigToolchainMissing`, `ZigVersionMismatch` | The package needs Zig 0.17.1 to build. Install exactly this version, as the message shows. |
+| `XcodeMissing` | A package must be built, but the Xcode that built the installed packages is gone. Install Xcode or the Command Line Tools, or let `DEVELOPER_DIR` name its folder. |
 | `ForeignCommandExists` | `~/.local/bin` already has a command with this name that belongs to something else. The message names it. Remove or rename it. |
 | `GitHub API rate limit reached` | GitHub accepts no more requests from you for now. Set `GH_TOKEN` to a GitHub token, or try again later. |
 | `InvalidReleaseSignature` | A signature check failed. The line before the error names the cause. See [When a signature check fails](#when-a-signature-check-fails). |
