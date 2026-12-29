@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Row family `qpk` (QPK-1, QPK-4, QPK-TARGET-1, QPK-LOCK-1, QPK-LOCK-2, QPK-LOCK-3, QPK-STORE-1, QPK-STORE-2, QPK-STORE-3, QPK-REUSE-1, QPK-ARGV-1, QPK-CMD-1, QPK-MANIFEST-1) and its tests.
+//! Row family `qpk` (QPK-1, QPK-4, QPK-TARGET-1, QPK-LOCK-1, QPK-LOCK-2, QPK-LOCK-3, QPK-STORE-1, QPK-STORE-2, QPK-STORE-3, QPK-REUSE-1, QPK-ARGV-1, QPK-CMD-1, QPK-MANIFEST-1, QPK-PKG-MANIFEST-1, QPK-PKG-MANIFEST-2) and its tests.
 
 const root = @import("../root.zig");
 const Row = root.Row;
@@ -55,6 +55,50 @@ pub const rows = [_]Row{
                 .names = &.{
                     .{ .exact = "decodeForReader" },
                     .{ .exact = "decodeForReaderPolicy" },
+                },
+            },
+        },
+    },
+    // #2061: which of the two manifests in a package folder counts is decided in dep_manifest.zig,
+    // from the lock entry. Every other file gets the manifest from there.
+    .{
+        .id = "QPK-PKG-MANIFEST-1",
+        .added_by = "installed-manifest-reader-2061",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/dep_manifest.zig" },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "readByAdapterKind" },
+                    .{ .exact = "prefersAdapted" },
+                },
+            },
+        },
+    },
+    // #2061: the reader for folders that are not installed packages. A file that also handles
+    // installed packages belongs here only if it reads the project itself or a source.
+    .{
+        .id = "QPK-PKG-MANIFEST-2",
+        .added_by = "installed-manifest-reader-2061",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/dep_manifest.zig" },
+            .{ .path = "packages/quickpack/src/adapter.zig" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "loadReleaseCandidateManifest" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installDepWithOptions" },
+            .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdResolve" },
+            .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdInspect" },
+            .{ .path = "packages/quickpack/src/short_names_scan.zig" },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "sourceManifest" },
+                    .{ .exact = "sourceManifestAt" },
                 },
             },
         },
@@ -964,6 +1008,37 @@ test "QPK-4: Lockfile.decodeForReader is restricted to lock_reader.zig and its m
         var r_on = try runWithOwners(a, clean_manifest, "packages/quickpack/src/graph.zig", planted, &single);
         defer r_on.deinit(a);
         try expectSingleFinding(&r_on, "QPK-4", 1, 76, "mutant");
+    }
+}
+
+test "QPK-PKG-MANIFEST-1/2: another file cannot choose which manifest of a package counts" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const a = std.testing.allocator;
+    const path = "packages/quickpack/src/bin_links.zig";
+    for ([_][2][]const u8{
+        .{ "QPK-PKG-MANIFEST-1", "fn f(a: anytype, d: anytype) !void { _ = try dep_manifest.readByAdapterKind(a, d, null); }\n" },
+        .{ "QPK-PKG-MANIFEST-1", "fn f(k: ?[]const u8) bool { return dep_manifest.prefersAdapted(k); }\n" },
+        .{ "QPK-PKG-MANIFEST-2", "fn f(a: anytype, p: []const u8) !void { _ = try dep_manifest.sourceManifestAt(a, p); }\n" },
+        .{ "QPK-PKG-MANIFEST-2", "fn f(a: anytype, d: anytype) !void { _ = try dep_manifest.sourceManifest(a, d); }\n" },
+    }) |planted| {
+        var row = th.findLiveRow(planted[0]) orelse return error.MissingRow;
+        for (row.owners) |owner| try std.testing.expect(!std.mem.eql(u8, owner.path, path));
+        // Owners that this test does not read count as stale.
+        row.owners = &.{};
+        const single = [_]zc.Row{row};
+        try th.expectCleanParse(a, planted[1]);
+        var r = try zc.checkSource(a, path, planted[1], &single, th.NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings(planted[0], r.findings.items[0].row_id);
+
+        const good = "fn f(a: anytype, d: anytype, e: anytype) !void { _ = try dep_manifest.installedManifest(a, d, e); }\n";
+        try th.expectCleanParse(a, good);
+        var ok = try zc.checkSource(a, path, good, &single, th.NO_ALLOW);
+        defer ok.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), ok.findings.items.len);
     }
 }
 

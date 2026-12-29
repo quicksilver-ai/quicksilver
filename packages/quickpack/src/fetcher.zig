@@ -1269,8 +1269,9 @@ pub const InstallOptions = struct {
     locked_prepared_sha256: ?[64]u8 = null,
     /// Internal: locked `source_sha256` from snapshot paired with `locked_prepared_sha256`.
     locked_source_sha256: ?[64]u8 = null,
-    /// Internal: locked adapter string from snapshot paired with `locked_prepared_sha256`.
-    locked_adapter: ?[]const u8 = null,
+    /// Internal: the snapshot entry that `locked_prepared_sha256` is from. Its adapter says which
+    /// manifest of the package counts.
+    locked_entry: ?*const manifest.LockEntry = null,
     /// Optional GitHub Releases API base URL override (`QPK_GITHUB_API_URL`, #1549).
     github_api_url: ?[]const u8 = null,
     /// When true (`--from-source`), skip ready-built release archives and build from source (#1549).
@@ -1296,6 +1297,10 @@ pub const InstallOptions = struct {
     facts: ?*SlotFacts = null,
     /// What the user can do if a dependency needs the signed release of a kept package with other files.
     take_signed_files: []const u8 = "To take the signed files, run `qpk update` without a name",
+
+    fn lockedAdapter(self: *const InstallOptions) ?[]const u8 {
+        return if (self.locked_entry) |e| e.adapter else null;
+    }
 };
 
 fn parentDirOf(path: []const u8) []const u8 {
@@ -2393,6 +2398,129 @@ pub fn writeNoticesFile(allocator: Allocator, path: []const u8, data: []const u8
     return fsopen.replaceFile(allocator, pdir.fd, leaf, data, .{ .source = .project, .max_bytes = 0 });
 }
 
+fn readNoticesFileOptional(allocator: Allocator, path: []const u8) fsopen.Error!?[]u8 {
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return fsopen.Error.PathEscape;
+    if (path[0] != '/') {
+        return fsopen.readOptional(allocator, fsopen.CWD, path, .{
+            .source = .project,
+            .max_bytes = license.LICENSE_FILE_MAX_BYTES,
+        });
+    }
+    var segs = std.mem.splitScalar(u8, path[1..], '/');
+    while (segs.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return fsopen.Error.PathEscape;
+    }
+    if (path[path.len - 1] == '/') return fsopen.Error.NotRegular;
+    const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return fsopen.Error.PathEscape;
+    const parent = if (slash == 0) "/" else path[0..slash];
+    const leaf = path[slash + 1 ..];
+    if (!fsopen.isSafePathComponent(leaf)) return fsopen.Error.PathEscape;
+    var pdir = try fsopen.openDir(allocator, fsopen.CWD, parent, .{ .source = .typed, .max_bytes = 0 });
+    defer pdir.close();
+    return fsopen.readOptional(allocator, pdir.fd, leaf, .{
+        .source = .project,
+        .max_bytes = license.LICENSE_FILE_MAX_BYTES,
+    });
+}
+
+/// Writes `data` to `path` via `writeNoticesFile` only when the existing regular file is
+/// missing or differs byte-for-byte (preserving mtime on no-op refreshes). Symlinks and
+/// non-regular files fail closed without touching the target.
+pub fn writeFileIfChanged(allocator: Allocator, path: []const u8, data: []const u8) fsopen.Error!bool {
+    const existing = try readNoticesFileOptional(allocator, path);
+    defer if (existing) |e| allocator.free(e);
+    if (existing) |cur| {
+        if (std.mem.eql(u8, cur, data)) return false;
+    }
+    try writeNoticesFile(allocator, path, data);
+    return true;
+}
+
+pub const AttributionSyncResult = struct {
+    notices_written: bool = false,
+    citations_written: bool = false,
+};
+
+fn joinProjectRootFileAlloc(allocator: Allocator, project_root: []const u8, fname: []const u8) Allocator.Error![]u8 {
+    const clean = std.mem.trimEnd(u8, project_root, "/");
+    if (clean.len == 0 or std.mem.eql(u8, clean, ".")) return allocator.dupe(u8, fname);
+    return std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean, fname });
+}
+
+/// Single owner for refreshing `THIRD_PARTY_NOTICES.md` and `CITATIONS.md` in a project
+/// directory (`project_root` = `"."` or absolute worktree package path).
+/// - When `entries.len > 0`, generates both files deterministically and writes each only when changed.
+/// - When `entries.len == 0`, updates an existing regular file to the canonical empty form
+///   (and leaves absent files absent unless `create_if_empty` is true).
+pub fn syncProjectAttributionFiles(
+    allocator: Allocator,
+    io: std.Io,
+    project_root: []const u8,
+    project_name: []const u8,
+    project_version: ?[]const u8,
+    manifest_opt: ?*const manifest.Manifest,
+    st_opt: ?*const store.Store,
+    entries: []const manifest.LockEntry,
+    create_if_empty: bool,
+) !AttributionSyncResult {
+    const notices_path = try joinProjectRootFileAlloc(allocator, project_root, license.NOTICES_FILE);
+    defer allocator.free(notices_path);
+    const citations_path = try joinProjectRootFileAlloc(allocator, project_root, license.CITATIONS_FILE);
+    defer allocator.free(citations_path);
+
+    var res: AttributionSyncResult = .{};
+
+    if (entries.len == 0) {
+        const existing_notices = try readNoticesFileOptional(allocator, notices_path);
+        defer if (existing_notices) |e| allocator.free(e);
+        if (existing_notices != null or create_if_empty) {
+            const expected = try license.generateNoticesEmpty(allocator, project_name, project_version);
+            defer allocator.free(expected);
+            if (existing_notices == null or !std.mem.eql(u8, existing_notices.?, expected)) {
+                try writeNoticesFile(allocator, notices_path, expected);
+                res.notices_written = true;
+            }
+        }
+
+        const existing_citations = try readNoticesFileOptional(allocator, citations_path);
+        defer if (existing_citations) |e| allocator.free(e);
+        if (existing_citations != null or create_if_empty) {
+            const expected = try license.generateCitationsEmpty(allocator, project_name, project_version);
+            defer allocator.free(expected);
+            if (existing_citations == null or !std.mem.eql(u8, existing_citations.?, expected)) {
+                try writeNoticesFile(allocator, citations_path, expected);
+                res.citations_written = true;
+            }
+        }
+        return res;
+    }
+
+    const st = st_opt orelse return error.NotInstalled;
+    const notices_md = try manifest.generateNoticesForEntries(
+        allocator,
+        io,
+        st,
+        project_name,
+        project_version,
+        entries,
+    );
+    defer allocator.free(notices_md);
+    const citations_md = try manifest.generateCitationsForEntries(
+        allocator,
+        io,
+        st,
+        project_name,
+        project_version,
+        manifest_opt,
+        entries,
+    );
+    defer allocator.free(citations_md);
+
+    res.notices_written = try writeFileIfChanged(allocator, notices_path, notices_md);
+    res.citations_written = try writeFileIfChanged(allocator, citations_path, citations_md);
+    return res;
+}
+
 pub fn makeUniqueStagingDirIn(
     allocator: Allocator,
     io: std.Io,
@@ -2553,7 +2681,7 @@ const VerifiedSourceLayout = struct {
 
 fn loadReleaseCandidateManifest(
     allocator: Allocator,
-    io: std.Io,
+    _: std.Io,
     dir_path: []const u8,
 ) FetchError!?manifest.Manifest {
     const st_opt = fsopen.statAnyOptional(allocator, fsopen.CWD, dir_path, .{
@@ -2562,7 +2690,7 @@ fn loadReleaseCandidateManifest(
     }) catch |err| return hashMapFsErr(err);
     const st = st_opt orelse return null;
     if (st.kind != .directory) return null;
-    return dep_manifest.loadDepManifestAt(allocator, io, dir_path) catch |err| switch (err) {
+    return dep_manifest.sourceManifestAt(allocator, dir_path) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
         error.PathEscape => return FetchError.PathEscape,
         error.IoFailed => return FetchError.IoFailed,
@@ -2733,7 +2861,7 @@ const LockIdentity = struct {
         return .{
             .id_source = options.locked_source_sha256 orelse return null,
             .id_prepared = options.locked_prepared_sha256 orelse return null,
-            .id_adapter = if (options.locked_adapter) |k| try a.dupe(u8, k) else null,
+            .id_adapter = if (options.lockedAdapter()) |k| try a.dupe(u8, k) else null,
         };
     }
 
@@ -3294,7 +3422,7 @@ fn acceptedBuiltLibraryAlloc(
 /// `openPackage` follows no link below it.
 pub fn trustAcceptedNativeFiles(
     a: Allocator,
-    io: std.Io,
+    _: std.Io,
     root: []const u8,
     section: *const manifest.LockSection,
     project: ?*const manifest.Manifest,
@@ -3331,7 +3459,7 @@ pub fn trustAcceptedNativeFiles(
             .unreadable => return error.IoFailed,
         }
 
-        var pm = (try dep_manifest.effectiveManifest(a, io, pkg, e.adapter)) orelse continue;
+        var pm = (try dep_manifest.installedManifest(a, pkg, e)) orelse continue;
         defer pm.deinit();
         const fs_path = try store.packagePath(a, root, e.kind, e.name);
         defer a.free(fs_path);
@@ -3539,9 +3667,15 @@ fn refuseInternal(name: []const u8) FetchError {
 
 /// The `owner/repo` on GitHub that a git dependency names, for `github:` and git URLs alike.
 fn publisherSlug(dep: *const manifest.DepSpec) ?[]const u8 {
-    return switch (dep.source) {
-        .github => if (dep.repo) |r| manifest.extractGithubSlug(r) orelse r else null,
-        .git => if (dep.url) |u| manifest.extractGithubSlug(u) else null,
+    return slugOf(dep.source, dep.repo, dep.url);
+}
+
+/// The one owner of that name: the choice of a tag and the check of the publisher must mean the same
+/// repository. `url` may be written as in the manifest, or as it is cloned.
+fn slugOf(source: manifest.SourceKind, repo: ?[]const u8, url: ?[]const u8) ?[]const u8 {
+    return switch (source) {
+        .github => if (repo) |r| manifest.extractGithubSlug(r) orelse r else null,
+        .git => if (url) |u| manifest.extractGithubSlug(std.mem.trimEnd(u8, u, "/")) else null,
         else => null,
     };
 }
@@ -3715,15 +3849,8 @@ fn candidateTagsAlloc(
     var scope_buf: [2][]const u8 = undefined;
     const scope_names = depScopeNames(src.name, src.subdir, &scope_buf);
     try out.scopes.appendSlice(a, scope_names);
-    const slug = switch (src.source) {
-        .github => src.repo orelse return out,
-        .git => blk: {
-            const named = manifest.extractGithubSlug(src.git_url) orelse return out;
-            if (!(publishers.contains(named) catch |err| return mapReleaseFetchErr(err))) return out;
-            break :blk named;
-        },
-        else => return out,
-    };
+    const slug = slugOf(src.source, src.repo, src.git_url) orelse return out;
+    if (src.source == .git and !(publishers.contains(slug) catch |err| return mapReleaseFetchErr(err))) return out;
 
     var owned_rels: ?[]release_fetch.PublicRelease = null;
     defer if (owned_rels) |rels| release_fetch.freePublicReleases(a, rels);
@@ -4900,7 +5027,7 @@ pub fn installDepWithOptions(
                     (mayServe(facts, need) != .not_signed and
                         !may_use_prebuilt and
                         std.mem.eql(u8, &locked_src, &locked_prep) and
-                        options.locked_adapter == null and
+                        options.lockedAdapter() == null and
                         dep.source != .path and
                         !options.allow_update and
                         !archive_mode_changed and
@@ -5159,7 +5286,7 @@ pub fn installDepWithOptions(
                                 // and `package.kind` enforcement + per-binary SHA-256 + Mach-O/ELF header checks +
                                 // full qpk scan with NativeTrust restricted strictly to the declared set.
                                 // Any failure refuses (never falls back to source).
-                                var pb_m = (dep_manifest.loadDepManifestAt(allocator, io, install_rel) catch |err| switch (err) {
+                                var pb_m = (dep_manifest.sourceManifestAt(allocator, install_rel) catch |err| switch (err) {
                                     error.OutOfMemory => return FetchError.OutOfMemory,
                                     else => {
                                         std.debug.print("qpk: ready-built archive for '{s}' has invalid quickpack.yaml\n", .{dep.name});
@@ -5646,7 +5773,7 @@ pub fn installDepWithOptions(
     var resolved_adapter: ?[]const u8 = null;
 
     if (cloned_prepared_tree) {
-        resolved_adapter = options.locked_adapter;
+        resolved_adapter = options.lockedAdapter();
     } else if (closure_subdir) |sub| {
         adapted_opt = try writeClosureManifest(allocator, io, install_rel, sub, release_package_name, dep);
         wrote_adapter_files = true;
@@ -5707,16 +5834,15 @@ pub fn installDepWithOptions(
         if (adapted_opt) |*ad| {
             if (ad.manifest != null) break :blk_pm null;
         }
-        if (cloned_prepared_tree) {
-            var pkg_d = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
-            defer pkg_d.close();
-            break :blk_pm dep_manifest.effectiveManifest(allocator, io, &pkg_d, resolved_adapter) catch |err| return switch (err) {
-                error.OutOfMemory => FetchError.OutOfMemory,
-                error.PathEscape => FetchError.PathEscape,
-                else => FetchError.InvalidTransitiveManifest,
-            };
-        }
-        break :blk_pm dep_manifest.loadDepManifestAt(allocator, io, install_rel) catch null;
+        const loaded = if (cloned_prepared_tree and options.locked_entry != null)
+            dep_manifest.installedManifestAt(allocator, install_rel, options.locked_entry.?)
+        else
+            dep_manifest.sourceManifestAt(allocator, install_rel);
+        break :blk_pm loaded catch |err| {
+            if (err == error.OutOfMemory) return FetchError.OutOfMemory;
+            std.debug.print("qpk: cannot read {s} of '{s}' ({s})\n", .{ manifest.MANIFEST_FILE, options.build_name orelse dep.name, @errorName(err) });
+            return if (err == error.PathEscape) FetchError.PathEscape else FetchError.InvalidTransitiveManifest;
+        };
     };
     defer if (native_pkg_manifest) |*pm| pm.deinit();
     const effective_pkg_manifest: ?*const manifest.Manifest = if (adapted_opt != null and adapted_opt.?.manifest != null)
@@ -6850,7 +6976,7 @@ const GraphResolver = struct {
         list.appendAssumeCapacity(try lowerHexAlloc(a, commit));
     }
 
-    fn readNonGitDeclaredVersionAlloc(self: *const GraphResolver, store_root: []const u8, kind: manifest.DepKind, slot_name: []const u8, adapter_kind: ?[]const u8) ?[]u8 {
+    fn readNonGitDeclaredVersionAlloc(self: *const GraphResolver, store_root: []const u8, kind: manifest.DepKind, slot_name: []const u8, entry: *const manifest.LockEntry) ?[]u8 {
         const a = self.allocator;
         var opened_st = store.Store.openRoot(a, store_root) catch return null;
         defer opened_st.deinit(a);
@@ -6864,7 +6990,7 @@ const GraphResolver = struct {
             .ok => |*d| d,
             .missing, .wrong_type, .unreadable => return null,
         };
-        var pm_opt = dep_manifest.effectiveManifest(a, self.io, pkg, adapter_kind) catch return null;
+        var pm_opt = dep_manifest.installedManifest(a, pkg, entry) catch return null;
         defer if (pm_opt) |*pm| pm.deinit();
         if (pm_opt) |*pm| {
             if (pm.version) |ver| {
@@ -6995,7 +7121,7 @@ const GraphResolver = struct {
                 const com_d = if (e.commit) |c| try lowerHexAlloc(a, c) else null;
                 errdefer if (com_d) |c| a.free(c);
                 const non_git_ver = if (e.source != .git and e.source != .github)
-                    self.readNonGitDeclaredVersionAlloc(self.options.store_root, e.kind, e.name, e.adapter)
+                    self.readNonGitDeclaredVersionAlloc(self.options.store_root, e.kind, e.name, e)
                 else
                     null;
                 break :blk_node .{
@@ -7258,8 +7384,9 @@ const GraphResolver = struct {
         self.start_over = true;
     }
 
-    /// The manifest of a package in `store_root`, as its adapter shows it, with the files that it names.
-    fn slotManifest(self: *const GraphResolver, store_root: []const u8, kind: manifest.DepKind, slot_name: []const u8, origin: dep_manifest.PackageOrigin) FetchError!?manifest.Manifest {
+    /// The manifest that counts, by its lock entry, for the package `slot_name` in `store_root` that
+    /// `dep` asked for, with the files that it names.
+    fn slotManifest(self: *const GraphResolver, store_root: []const u8, slot_name: []const u8, entry: *const manifest.LockEntry, dep: *const manifest.DepSpec) FetchError!?manifest.Manifest {
         const a = self.allocator;
         var opened_stage = try store.Store.openRoot(a, store_root);
         defer opened_stage.deinit(a);
@@ -7268,21 +7395,26 @@ const GraphResolver = struct {
             .wrong_type => return FetchError.PathEscape,
             .missing, .unreadable => return FetchError.IoFailed,
         };
-        var opened_pkg = try stage_store.openPackage(kind, slot_name);
+        var opened_pkg = try stage_store.openPackage(dep.kind, slot_name);
         defer opened_pkg.deinit(a);
         const pkg_dir = switch (opened_pkg) {
             .ok => |*d| d,
             .wrong_type => return FetchError.PathEscape,
             .missing, .unreadable => return FetchError.IoFailed,
         };
-        var m = (dep_manifest.effectiveManifest(a, self.io, pkg_dir, origin.adapter_kind) catch |err| return switch (err) {
+        var m = (dep_manifest.installedManifest(a, pkg_dir, entry) catch |err| return switch (err) {
             error.OutOfMemory => FetchError.OutOfMemory,
             error.InvalidSubdir => FetchError.InvalidSubdir,
             error.InvalidVersion => FetchError.InvalidVersion,
             else => FetchError.InvalidTransitiveManifest,
         }) orelse return null;
         errdefer m.deinit();
-        try dep_manifest.bindToPackage(a, &m, origin, pkg_dir.fd);
+        try dep_manifest.bindToPackage(a, &m, .{
+            .source = dep.source,
+            .path = dep.path,
+            .subdir = dep.subdir,
+            .adapter_kind = entry.adapter,
+        }, pkg_dir.fd);
         return m;
     }
 
@@ -7490,12 +7622,8 @@ const GraphResolver = struct {
             if (allow_res) {
                 if (existing.kept) {
                     // A kept package was there before this run, so find out what is asked about it.
-                    var kept_m = try self.slotManifest(self.options.store_root, dep.kind, key, .{
-                        .source = dep.source,
-                        .path = dep.path,
-                        .subdir = dep.subdir,
-                        .adapter_kind = dep_manifest.adapterKindForEntry(&self.walk_lock, null, dep, key),
-                    });
+                    const kept_entry = self.walk_lock.findEntry(key) orelse return FetchError.IoFailed;
+                    var kept_m = try self.slotManifest(self.options.store_root, key, kept_entry, dep);
                     if (kept_m) |*m| {
                         defer m.deinit();
                         existing.facts.internal = !m.standalone;
@@ -7503,7 +7631,6 @@ const GraphResolver = struct {
                     if (mayServe(existing.facts, need) == .not_signed) {
                         // The signed release must hold the same files: a partial run never changes the
                         // lock entry of a package that the user did not name.
-                        const kept_entry = self.walk_lock.findEntry(key) orelse return FetchError.IoFailed;
                         var options = self.cacheFetchOptions(&bound, try self.ensureStagedCacheRoot(), slot_key_hex, key, is_transitive);
                         options.facts = &existing.facts;
                         var signed = try installDepWithOptions(a, self.io, dep, self.active_endpoint, options);
@@ -7570,7 +7697,7 @@ const GraphResolver = struct {
         // without re-fetching over the network (#1272).
         var locked_prep: ?[64]u8 = null;
         var locked_src: ?[64]u8 = null;
-        var locked_adapter: ?[]const u8 = null;
+        var locked_entry: ?*const manifest.LockEntry = null;
         var locked_tag: ?[]const u8 = null;
         var locked_archive_name: ?[]const u8 = null;
         var locked_archive_kind: ?manifest.ArchiveKind = null;
@@ -7595,7 +7722,7 @@ const GraphResolver = struct {
                 } else if (locked_prep != null and se.patches.items.len == 0 and se.adapter == null) {
                     locked_src = locked_prep;
                 }
-                locked_adapter = se.adapter;
+                locked_entry = se;
                 locked_tag = se.tag;
                 locked_archive_name = se.archive_name;
                 locked_archive_kind = se.archive_kind;
@@ -7657,7 +7784,7 @@ const GraphResolver = struct {
                 options.stage_receipt = &self.walk_cache_receipt.?;
                 options.locked_prepared_sha256 = locked_prep;
                 options.locked_source_sha256 = locked_src;
-                options.locked_adapter = locked_adapter;
+                options.locked_entry = locked_entry;
                 options.locked_tag = locked_tag;
                 options.locked_archive_name = locked_archive_name;
                 options.locked_archive_kind = locked_archive_kind;
@@ -7675,7 +7802,7 @@ const GraphResolver = struct {
                         cache_root,
                         dep.kind,
                         slot_key_hex,
-                        staged.adapter orelse dep_manifest.adapterKindForEntry(null, null, dep, dep.name),
+                        &staged,
                     )
                 else
                     null;
@@ -7773,7 +7900,7 @@ const GraphResolver = struct {
                     .rebuilt_refreshes = self.options.rebuilt_refreshes,
                     .locked_prepared_sha256 = locked_prep,
                     .locked_source_sha256 = locked_src,
-                    .locked_adapter = locked_adapter,
+                    .locked_entry = locked_entry,
                     .github_api_url = self.options.github_api_url,
                     .from_source = self.options.from_source,
                     .prebuilt_host = self.options.prebuilt_host,
@@ -7795,7 +7922,7 @@ const GraphResolver = struct {
                         self.options.store_root,
                         dep.kind,
                         key,
-                        lock_ent.adapter orelse dep_manifest.adapterKindForEntry(null, null, dep, dep.name),
+                        &lock_ent,
                     );
                 }
                 if (direct_cache_key) |dk| {
@@ -7896,13 +8023,8 @@ const GraphResolver = struct {
         self.installed_count += 1;
 
         // Inspect staged package's manifest for transitive deps.
-        const child_adapter_kind = dep_manifest.adapterKindForEntry(&self.walk_lock, null, dep, key);
-        var child_manifest_opt = try self.slotManifest(manifest_store_root, dep.kind, manifest_pkg_name, .{
-            .source = dep.source,
-            .path = dep.path,
-            .subdir = dep.subdir,
-            .adapter_kind = child_adapter_kind,
-        });
+        const child_entry = self.walk_lock.findEntry(key) orelse return FetchError.InvalidTransitiveManifest;
+        var child_manifest_opt = try self.slotManifest(manifest_store_root, manifest_pkg_name, child_entry, dep);
         if (child_manifest_opt) |*child_m| {
             errdefer child_m.deinit();
             try self.frames.append(a, .{
@@ -10410,8 +10532,8 @@ fn collectInstalledModelSlotNames(a: Allocator, st: *const store.Store) ![][]u8 
 /// or `null` if no installed model requires it.
 pub fn findRequiredWeightOwnerInModels(
     a: Allocator,
-    io: std.Io,
     lf: *const manifest.Lockfile,
+    section_key: []const u8,
     weight_name: []const u8,
 ) !?[]u8 {
     var opened_st = try store.Store.openOptional(a, ".", .live);
@@ -10436,8 +10558,7 @@ pub fn findRequiredWeightOwnerInModels(
             .wrong_type => return error.PathEscape,
             .unreadable => return error.IoFailed,
         };
-        const adapter_kind = dep_manifest.adapterKindForEntry(lf, null, null, slot_name);
-        var model_m_opt = try dep_manifest.effectiveManifest(a, io, pkg_dir, adapter_kind);
+        var model_m_opt = try dep_manifest.packageManifest(a, pkg_dir, dep_manifest.findPackageRef(lf, section_key, null, slot_name));
         defer if (model_m_opt) |*mm| mm.deinit();
         if (model_m_opt) |*mm| {
             if (mm.findDepConst(weight_name)) |wd| {
@@ -10455,7 +10576,7 @@ pub fn findRequiredWeightOwnerInModels(
 /// model declarations, unknown weight names, or unlocked parent models.
 pub fn resolveDeclaredWeightForInstall(
     a: Allocator,
-    io: std.Io,
+    _: std.Io,
     m: *const manifest.Manifest,
     lf: *const manifest.Lockfile,
     triple: manifest.TargetTriple,
@@ -10524,8 +10645,8 @@ pub fn resolveDeclaredWeightForInstall(
                 .wrong_type => return error.PathEscape,
                 .unreadable => return error.IoFailed,
             };
-            const adapter_kind = dep_manifest.adapterKindForEntry(lf, null, null, slot_name);
-            var model_m_opt = try dep_manifest.effectiveManifest(a, io, pkg_dir, adapter_kind);
+            const section_key: ?[]const u8 = if (lf.sectionFor(triple)) |sec| sec.key else null;
+            var model_m_opt = try dep_manifest.packageManifest(a, pkg_dir, dep_manifest.findPackageRef(lf, section_key, null, slot_name));
             defer if (model_m_opt) |*mm| mm.deinit();
             if (model_m_opt) |*mm| {
                 if (lf.sectionFor(triple)) |sec| {
@@ -11029,8 +11150,8 @@ pub fn installTransactional(
     try verifySection(allocator, stage, working_lock.entries.items, triple.os, .{ .top_level = .refuse }, {});
     if (!options.lock_only and !options.report_skipped_builds) _ = printNotBuilt("qpk", working_lock.entries.items, &stage_receipt);
 
-    // Remove any stale `.quickpack/THIRD_PARTY_NOTICES.md` carried over from an older store
-    // (notices are generated at `qpk notices` / `qpk publish`, never written during install).
+    // Remove any stale `.quickpack/THIRD_PARTY_NOTICES.md` or `.quickpack/CITATIONS.md`
+    // carried over from an older store (attribution files live at the project root, never inside `.quickpack/`).
     {
         var opened_stage = try store.Store.openRoot(a, stage);
         defer opened_stage.deinit(a);
@@ -11040,11 +11161,13 @@ pub fn installTransactional(
             .wrong_type => return FetchError.PathEscape,
             .unreadable => return FetchError.IoFailed,
         };
-        const stale_notices = fsopen.statOptional(a, stage_store.fd, "THIRD_PARTY_NOTICES.md", .{ .source = .project, .max_bytes = 0 }, .file) catch {
-            return storeErr(store.OpenError.IoFailed);
-        };
-        if (stale_notices != null) {
-            try unlinkatWithWritableParent(stage_store.fd, "THIRD_PARTY_NOTICES.md", false);
+        for ([_][:0]const u8{ license.NOTICES_FILE, license.CITATIONS_FILE }) |stale_name| {
+            const stale_attr = fsopen.statOptional(a, stage_store.fd, stale_name, .{ .source = .project, .max_bytes = 0 }, .file) catch {
+                return storeErr(store.OpenError.IoFailed);
+            };
+            if (stale_attr != null) {
+                try unlinkatWithWritableParent(stage_store.fd, stale_name, false);
+            }
         }
     }
 
@@ -11873,11 +11996,19 @@ test "error-path: LockIdentity.ofSourceTree, LockIdentity.ofLockEntry, LockIdent
 
     // A replay keeps the lock's values; a lock without digests has none.
     const triple: manifest.TargetTriple = .{ .backend = "cpu", .os = "linux", .arch = "x86_64" };
+    const locked_entry: manifest.LockEntry = .{
+        .name = @constCast("demo"),
+        .kind = .lib,
+        .source = .github,
+        .resolved = @constCast(""),
+        .sha256 = @constCast(""),
+        .adapter = @constCast("monorepo_closure"),
+    };
     const locked: InstallOptions = .{
         .target_triple = triple,
         .locked_source_sha256 = @splat('a'),
         .locked_prepared_sha256 = @splat('b'),
-        .locked_adapter = "monorepo_closure",
+        .locked_entry = &locked_entry,
     };
     var id_lock = (try LockIdentity.ofLockEntry(gpa, &locked)).?;
     defer id_lock.deinit(gpa);
@@ -13516,7 +13647,7 @@ test "error-path: acceptedBuiltLibraryAlloc, trustAcceptedNativeFiles" {
     const runs = try qsgate.run(struct {
         fn body(a: Allocator, io_h: std.Io, dir: []const u8, tree: []const u8, sec: *const manifest.LockSection) !void {
             const bare: manifest.DepSpec = .{ .name = @constCast("made"), .kind = .lib };
-            var pm = (try dep_manifest.effectiveManifestAt(a, io_h, tree, null)).?;
+            var pm = (try dep_manifest.sourceManifestAt(a, tree)).?;
             defer pm.deinit();
             const rel = (try acceptedBuiltLibraryAlloc(a, tree, &bare, &pm, "cpu", "macos", false, null)).?;
             defer a.free(rel);
@@ -13704,7 +13835,7 @@ test "error-path: hasPermit, completeGenerationDigest, reportOtherSections, deta
                 for (slots) |s| a.free(s);
                 a.free(slots);
             }
-            if (try findRequiredWeightOwnerInModels(a, io_in, lock, "w1")) |owner| a.free(owner);
+            if (try findRequiredWeightOwnerInModels(a, lock, "", "w1")) |owner| a.free(owner);
             var rw = try resolveDeclaredWeightForInstall(a, io_in, man, lock, tr, "w1");
             rw.deinit(a);
         }
@@ -14080,8 +14211,8 @@ test "error-path: GraphResolver.requireSignedSlot, GraphResolver.slotManifest" {
 
     try tmp.dir.createDirPath(io, "store/libs/inner");
     try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/inner/quickpack.yaml", .data = "package:\n  name: inner\n  version: 0.1.0\n  standalone: false\n" });
-    var empty_m = try manifest.Manifest.parseFromYaml(a, "package:\n  name: app\n  version: 0.1.0\n");
-    defer empty_m.deinit();
+    var inner_m = try manifest.Manifest.parseFromYaml(a, "package:\n  name: app\n  version: 0.1.0\nlibs:\n  inner:\n    source: path\n    path: inner\n");
+    defer inner_m.deinit();
     const runs = try qsgate.run(struct {
         fn body(alloc: Allocator, m: *const manifest.Manifest, sroot: []const u8) !void {
             var resolver = Resolve.init(alloc, m, sroot);
@@ -14091,11 +14222,18 @@ test "error-path: GraphResolver.requireSignedSlot, GraphResolver.slotManifest" {
             try std.testing.expectEqualStrings("v2", resolver.signed_slots.get("slot").?);
             try std.testing.expect(resolver.walkStopped());
 
-            var inner = (try GraphResolver.slotManifest(&resolver, sroot, .lib, "inner", .{ .source = .github })).?;
+            const entry: manifest.LockEntry = .{
+                .name = @constCast("inner"),
+                .kind = .lib,
+                .source = .path,
+                .resolved = @constCast("path:inner"),
+                .sha256 = @constCast(""),
+            };
+            var inner = (try GraphResolver.slotManifest(&resolver, sroot, "inner", &entry, &m.deps.items[0])).?;
             defer inner.deinit();
             try std.testing.expect(!inner.standalone);
         }
-    }.body, .{ &empty_m, store_root });
+    }.body, .{ &inner_m, store_root });
     try std.testing.expect(runs >= 2);
 }
 
@@ -14312,5 +14450,61 @@ test "error-path: openGenerationWriteLinksLater, openGenerationWrite, openGenera
             try verifyFrozenSectionReleasePins(a, io_h, &empty_sec, .{ .os = "macos", .arch = "arm64", .backend = "cpu" }, false, null, .{});
         }
     }.runAll, .{io});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: readNoticesFileOptional, writeFileIfChanged, joinProjectRootFileAlloc, syncProjectAttributionFiles" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_abs);
+    const out_file = try std.fmt.allocPrint(gpa, "{s}/sample.md", .{root_abs});
+    defer gpa.free(out_file);
+
+    try std.testing.expect(try writeFileIfChanged(gpa, out_file, "hello\n"));
+    try std.testing.expect(!(try writeFileIfChanged(gpa, out_file, "hello\n")));
+    try std.testing.expect(try writeFileIfChanged(gpa, out_file, "updated\n"));
+    const read_back = (try readNoticesFileOptional(gpa, out_file)).?;
+    defer gpa.free(read_back);
+    try std.testing.expectEqualStrings("updated\n", read_back);
+
+    try tmp.dir.createDirPath(io, "store/libs/dep");
+    try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/dep/LICENSE", .data = "MIT License\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/dep/CITATION.cff", .data = "cff-version: 1.2.0\ntitle: Dep\n" });
+    const store_abs = try std.fmt.allocPrint(gpa, "{s}/store", .{root_abs});
+    defer gpa.free(store_abs);
+    const d0 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    var lf = manifest.Lockfile.init(gpa);
+    defer lf.deinit();
+    try lf.entries.append(gpa, .{
+        .name = try gpa.dupe(u8, "dep"),
+        .kind = .lib,
+        .source = .path,
+        .resolved = try gpa.dupe(u8, "path:../dep"),
+        .base_identity_sha256 = try gpa.dupe(u8, manifest.BASE_INPUTS_PREFIX ++ d0),
+        .sha256 = try gpa.dupe(u8, d0),
+    });
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, io_h: std.Io, proj_root: []const u8, file_p: []const u8, st_abs: []const u8, ents: []const manifest.LockEntry) !void {
+            const joined = try joinProjectRootFileAlloc(a, proj_root, license.CITATIONS_FILE);
+            a.free(joined);
+            const cur = try readNoticesFileOptional(a, file_p);
+            if (cur) |c| a.free(c);
+            _ = try writeFileIfChanged(a, file_p, "updated\n");
+            _ = try syncProjectAttributionFiles(a, io_h, proj_root, "demo", "0.1.0", null, null, &.{}, true);
+            var ost = try store.Store.openRoot(a, st_abs);
+            defer ost.deinit(a);
+            const st = switch (ost) {
+                .ok => |*s| s,
+                else => return error.IoFailed,
+            };
+            _ = try syncProjectAttributionFiles(a, io_h, proj_root, "demo", "0.1.0", null, st, ents, false);
+        }
+    }.body, .{ io, root_abs, out_file, store_abs, lf.entries.items });
     try std.testing.expect(runs >= 2);
 }

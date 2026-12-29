@@ -323,7 +323,7 @@ fn runScriptImpl(
                 return error.IoFailed;
             },
         } else null;
-        const adapter_kind = dep_manifest.adapterKindForEntry(&lf, triple_key, d, d.name);
+        const ref = dep_manifest.findPackageRef(&lf, triple_key, d, d.name);
         const ep_opt = dep_manifest.loadDepEntrypoint(
             allocator,
             io,
@@ -331,7 +331,7 @@ fn runScriptImpl(
             pkg_opt,
             active_endpoint,
             triple.os,
-            adapter_kind,
+            ref,
         ) catch |err| {
             if (pkg_opt) |pkg| {
                 if (err == error.IoFailed) {
