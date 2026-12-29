@@ -524,8 +524,8 @@ jobs:
           fi
           zig build gpu-test-build -Doptimize=ReleaseFast -Dprecompile-metal=true "${filter_args[@]+"${filter_args[@]}"}"
 
-      # Every program that `zig build gpu-test` starts. Each one runs, also after a failure of another. Our Macs are all M5, where no test
-      # has a reason to skip.
+      # Every program that `zig build gpu-test-build` builds or `zig build gpu-test` starts; zigcheck (GPU-RUN) compares this step with the
+      # build. Each one runs, also after a failure of another. Our Macs are all M5, where no test has a reason to skip.
       - name: Run Metal GPU test binary with skip allow-list (Lane A)
         timeout-minutes: 15
         if: ${{ !cancelled() && steps.build-gpu-tests.outcome == 'success' }}
