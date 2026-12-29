@@ -6,9 +6,9 @@ Quickpack installs a project's dependencies into a flat store under `.quickpack/
 
 ## Lock, then install
 
-Run `qpk lock` to resolve pinned revisions and SemVer ranges into `quickpack.lock`. Then run `qpk install` to install from the lock. `qpk add` and `qpk update` also resolve, but `qpk install` never does (`allow_resolution` in [main.zig](../packages/quickpack/src/main.zig)).
+Run `qpk lock` to resolve pinned revisions and SemVer ranges into `quickpack.lock`. Then run `qpk install` to install from the lock. `qpk add` and `qpk update` also resolve, and so does `qpk install <package>` for a package that is not declared yet. `qpk install` without a name never does (`allow_resolution` in [main.zig](../packages/quickpack/src/main.zig)).
 
-Without a lock entry, `qpk install` binds only self-pinned sources: local paths, URLs with a SHA-256, and full commit SHAs. An unlocked branch, tag or range fails with `UnboundEdge` (`bindEdge` in [fetcher.zig](../packages/quickpack/src/fetcher.zig)). [Support and layout](QUICKPACK-SUPPORT.md#why-keep-a-flat-project-store) says which files go into source control.
+Without a lock entry, it binds only self-pinned sources: local paths, URLs with a SHA-256, and full commit SHAs. An unlocked branch, tag or range fails with `UnboundEdge` (`bindEdge` in [fetcher.zig](../packages/quickpack/src/fetcher.zig)). [Support and layout](QUICKPACK-SUPPORT.md#why-keep-a-flat-project-store) says which files go into source control.
 
 ## Inspect the graph
 
@@ -43,7 +43,7 @@ The graph walk keeps its own stack, so graph depth has no fixed limit. A lock fi
 
 ## Partial installs and updates
 
-Run `qpk install ../math ../codec` to add both local sources in one [generation](QUICKPACK-DESIGN.md#terms). A missing source stops the batch. [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#fetch-scan-and-build) says which commands apply the license policy. A Git branch, tag or range inside these sources must already be in the lock. Otherwise `qpk install` fails with `UnboundEdge`. Use `qpk add ../codec --name codec_v2` for a second source with the same inferred name.
+Run `qpk install ../math ../codec` to add both local sources in one [generation](QUICKPACK-DESIGN.md#terms). A missing source stops the batch. [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#fetch-scan-and-build) says which commands apply the license policy. qpk also resolves a Git branch, tag or range inside these sources. Use `qpk add ../codec --name codec_v2` for a second source with the same inferred name.
 
 A named install keeps the slots that untouched project roots reach. Reinstalling a parent reuses compatible shared children, even when only a suffixed slot remains. Each root edge in the lock stores `request_sha256`, the digest of that root's request in the manifest. The digest also covers the project's license policy (`Manifest.requestViewForDep` in [manifest.zig](../packages/quickpack/src/manifest.zig)). A policy change therefore makes the `request_sha256` of every root edge differ from the manifest.
 
