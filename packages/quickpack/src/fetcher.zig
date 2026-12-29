@@ -10850,12 +10850,14 @@ pub fn installTransactional(
     const old = old_read.bytes;
     const was_v4_rewrite = lf.v4_lock or old_read.lock.v4_lock;
     try checkpoint("enospc:stage");
-    const slot = try activation.temporary(a, history);
-    const stage = try childPath(a, slot, "store");
+    // Unfinished until `finishTemp` gives it the name of a slot, just before the publish.
+    var slot = try gen.makeTemp(a);
+    var stage = try childPath(a, slot, "store");
     var retain = false;
     defer {
-        if (!retain) fsopen.deleteRelTreeBestEffort(a, slot);
+        if (!retain) gen.discardTemp(a, slot);
     }
+    try checkpoint("crash:slot-made");
 
     const triple = options.target_triple;
     const section_key = try manifest.formatSectionKeyAlloc(
@@ -10997,7 +10999,7 @@ pub fn installTransactional(
     opts.store_root = stage;
     opts.hf_partial_dir = HF_PARTIAL_ROOT;
     // The name makes a later run remove what a child of a build leaves here (`sweepTrash`).
-    opts.build_dir = try std.fmt.allocPrint(a, "{s}/.trash-build-{s}", .{ HISTORY_DIR, std.fs.path.basename(slot) });
+    opts.build_dir = try std.fmt.allocPrint(a, "{s}/.trash-build-{s}", .{ HISTORY_DIR, try activation.finishedName(a, slot) });
     opts.lock_fd = gen.lockFd();
     opts.enforce_approval = true;
     opts.target_triple = triple;
@@ -11347,13 +11349,12 @@ pub fn installTransactional(
 
     try activation.writeFileDurable(a, io, try childPath(a, stage, store.LOCK_NAME), lock);
     // Recovery puts these bytes back if the new generation turns out to be broken.
-    var prior_lock_path: ?[]const u8 = null;
-    if (old) |bytes| {
-        const slot_lock = try childPath(a, slot, "lock");
-        try activation.writeFileDurable(a, io, slot_lock, bytes);
-        prior_lock_path = slot_lock;
-    }
+    if (old) |bytes| try activation.writeFileDurable(a, io, try childPath(a, slot, "lock"), bytes);
     try history_mod.displaced(allocator, io, stage, slot);
+    try checkpoint("crash:slot-written");
+    slot = try gen.finishTemp(a, slot);
+    stage = try childPath(a, slot, "store");
+    const prior_lock_path: ?[]const u8 = if (old != null) try childPath(a, slot, "lock") else null;
 
     const bin_links = @import("bin_links.zig");
     const active_entries: []const manifest.LockEntry = if (lf.sectionFor(triple)) |sec|
