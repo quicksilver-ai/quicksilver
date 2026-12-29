@@ -2047,6 +2047,8 @@ const VerifyCommand = struct {
                 },
             }
         }
+        if (self.project) |m| if (!e.isTransitive()) if (m.findDepConst(e.name)) |dep|
+            try fetcher.refuseChangedShim(allocator, self.ctx.io, "qpk verify: FAIL ", dep, found.dir.fd);
         std.debug.print("qpk verify: OK   {s}{s} ({s}", .{
             e.name,
             if (e.isTransitive()) " [transitive]" else "",
