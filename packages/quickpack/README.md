@@ -122,7 +122,7 @@ In a project, `qpk add` only downloads. If a package has a build command, run `q
 | `qpk scan`, `qpk licenses` | Look for suspicious code, and check the licenses. |
 | `qpk inspect <library>` | Lists the functions of a shared library, with their documentation. |
 | `qpk publish --check`, `qpk publish --apply` | Checks your own package, or publishes it as a [GitHub release](#packages-with-a-github-release). |
-| `qpk config get\|set\|unset\|list` | Sets the SSH key that signs your releases (`publish.signing_key`) and whether to sign by default (`publish.sign`). [Signing](../../docs/QUICKPACK-AUTHORING.md#signing-third-party-releases-git-style-ssh-signing) has the steps. |
+| `qpk config get\|set\|unset\|list` | Sets the SSH key that signs your releases (`publish.signing_key`) and whether to sign by default (`publish.sign`). [Signing](../../docs/QUICKPACK-AUTHORING.md#sign-your-releases) has the steps. |
 | `qpk trust add\|list\|remove` | Manages the SSH keys of other publishers that you trust. Compare a key's `SHA256:` fingerprint with one from another source before you add it. |
 | `qpk rollback` | Goes back to the previous install, without a network. |
 
@@ -245,7 +245,7 @@ If a check fails, `qpk` stops with `InvalidReleaseSignature`. The line before th
 
 - `missing SHA256SUMS.sig`, `SHA256SUMS.sig is not an SSH signature`, `SHA256SUMS.sig verification failed for trusted publisher`, or `signed release.pub digest mismatch`: ask the publisher through its own channel. Do not change your trusted keys, unless the publisher announced on its own channel that it stopped signing. Then run `qpk trust remove <publisher>`.
 - `signed with unrecognized key`: see [When a publisher's key changes](#when-a-publishers-key-changes).
-- `release has no release.pub`, `invalid release.pub`, `release.pub digest mismatch`, or `SHA256SUMS.sig does not match release.pub`: ask the publisher through its own channel.
+- `invalid release.pub`, `release.pub digest mismatch`, or `SHA256SUMS.sig does not match release.pub`: ask the publisher through its own channel.
 - `does not match --trust-publisher`: get the fingerprint again from the publisher's channel.
 - `--trust-publisher specified for '<publisher>' but release has no SHA256SUMS.sig` (or `no release.pub`): the release is not signed. Ask the publisher through its own channel.
 - `ssh-keygen` is missing: install OpenSSH 8.2 or later.

@@ -2538,14 +2538,13 @@ pub fn verifyFrozenEntryReleasePin(
         }
 
         // Re-download the hosted asset and stream-hash it so tampered asset bytes are caught even if metadata stayed stale.
-        const tmp_dir_z = fsopen.makeTempDir(a, "/tmp", "qpk-frozen-verify-") catch |err| switch (err) {
-            fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        var tmp = @import("global_store.zig").TempFolder.open(a, host.home_env, "/tmp") catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
             else => return error.IoFailed,
         };
-        defer a.free(tmp_dir_z);
-        defer fsopen.deleteRelTreeBestEffort(a, tmp_dir_z);
+        defer tmp.close();
 
-        const dl_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ tmp_dir_z, sel.asset_name });
+        const dl_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ tmp.path, sel.asset_name });
         defer a.free(dl_path);
         tools.runVoid(a, io, .url_download, .{
             .url = sel.download_url,
@@ -2561,7 +2560,7 @@ pub fn verifyFrozenEntryReleasePin(
                 return error.CommandFailed;
             },
         };
-        var vdir = fsopen.openDir(a, fsopen.CWD, tmp_dir_z, .{ .source = .typed, .max_bytes = 0 }) catch |err| switch (err) {
+        var vdir = fsopen.openDir(a, fsopen.CWD, tmp.path, .{ .source = .typed, .max_bytes = 0 }) catch |err| switch (err) {
             fsopen.Error.OutOfMemory => return error.OutOfMemory,
             else => return error.IoFailed,
         };

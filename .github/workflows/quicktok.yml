@@ -233,11 +233,11 @@ jobs:
           fi
           grep -Fq -- "-Dquicktok-golden-manifest=<path> is required for quicktok-golden-test" "$RUNNER_TEMP/golden-fc.err"
 
-          zig build quicktok-test --test-timeout 30m
-          zig build quicktok-tsan-test --test-timeout 30m
-          zig build quicktok-golden-test -Dquicktok-golden-manifest="$GOLDEN_DIR/golden_manifest.json" --test-timeout 30m
-          zig build quickserve quickserve-quicktok-test quickserve-quicktok-tsan-test --test-timeout 30m
-          (cd packages/quicktok && zig build test tsan-test golden-test --cache-dir "$RUNNER_TEMP/quicktok-pkg-cache" --test-timeout 30m -Dquicktok-mlx-serve-dir=../../.quickpack/quicktok/.quickpack/libs/mlx_serve_text -Dquicktok-golden-manifest="$GOLDEN_DIR/golden_manifest.json")
+          zig build quicktok-test --test-timeout 30m --summary all
+          zig build quicktok-tsan-test --test-timeout 30m --summary all
+          zig build quicktok-golden-test -Dquicktok-golden-manifest="$GOLDEN_DIR/golden_manifest.json" --test-timeout 30m --summary all
+          zig build quickserve quickserve-quicktok-test quickserve-quicktok-tsan-test --test-timeout 30m --summary all
+          (cd packages/quicktok && zig build test tsan-test golden-test --cache-dir "$RUNNER_TEMP/quicktok-pkg-cache" --test-timeout 30m --summary all -Dquicktok-mlx-serve-dir=../../.quickpack/quicktok/.quickpack/libs/mlx_serve_text -Dquicktok-golden-manifest="$GOLDEN_DIR/golden_manifest.json")
 
       - name: Verify gate-runner receipts
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:quicktok.yml:verify --event "${{ github.event_name }}"

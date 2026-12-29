@@ -1209,6 +1209,13 @@ pub const rows = [_]Row{
                 .remover = "none: edge of the optional store",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/global_store.zig", .decl = "TempFolder.open" },
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "the store only helps to clean up a temporary folder: without it the folder is in the temporary folder of the system; OutOfMemory propagates",
+                .remover = "none: edge of the optional store",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/lock_reader.zig", .decl = "mapReadError" },
                 .name = "catch",
                 .count = 1,

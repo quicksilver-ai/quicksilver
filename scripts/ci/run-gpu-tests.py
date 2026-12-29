@@ -398,6 +398,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional path to shared parity-host-dependent.tsv (adds kind=gpu_test rows to allowed skips)",
     )
     parser.add_argument(
+        "--no-skips",
+        action="store_true",
+        help="Fail on every skipped test (instead of --allowlist)",
+    )
+    parser.add_argument(
         "--zig-version-zon",
         type=pathlib.Path,
         default=DEFAULT_ZIG_ZON,
@@ -427,8 +432,12 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write("run-gpu-tests: --require-test must be non-empty\n")
         return 2
 
-    if not args.probe_mode and args.allowlist is None:
-        sys.stderr.write("run-gpu-tests: --allowlist is required unless --probe-mode is set\n")
+    if args.no_skips and (args.probe_mode or args.allowlist is not None or args.host_dependent_tsv is not None):
+        sys.stderr.write("run-gpu-tests: --no-skips excludes --allowlist, --host-dependent-tsv and --probe-mode\n")
+        return 2
+
+    if not args.probe_mode and not args.no_skips and args.allowlist is None:
+        sys.stderr.write("run-gpu-tests: --allowlist or --no-skips is required unless --probe-mode is set\n")
         return 2
 
     try:
