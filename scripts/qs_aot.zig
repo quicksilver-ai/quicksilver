@@ -2455,11 +2455,7 @@ fn runMain(init: std.process.Init) !void {
         };
         defer pr.deinit(gpa);
         const digest_hex = computeIdentityProbeSha256Hex(id_bytes, pr_bytes);
-        var stdout_buf: [128]u8 = undefined;
-        var stdout_w = std.Io.File.stdout().writer(io, &stdout_buf);
-        try stdout_w.interface.print("{s}\n", .{digest_hex});
-        try stdout_w.interface.flush();
-        return;
+        return writeIdentityHashLine(io, std.Io.File.stdout(), &digest_hex);
     }
 
     // Step 1: --identity <base_record_out> <fetch_pinned_sh> [--hash-cache <cache_file>]
@@ -2861,6 +2857,33 @@ fn computeIdentityProbeSha256Hex(id_bytes: []const u8, pr_bytes: []const u8) [64
     h.update("\n---\n");
     h.update(pr_bytes);
     return std.fmt.bytesToHex(h.finalResult(), .lower);
+}
+
+fn writeIdentityHashLine(io: std.Io, out: std.Io.File, digest_hex: *const [64]u8) !void {
+    var buf: [128]u8 = undefined;
+    var w = out.writerStreaming(io, &buf);
+    try w.interface.print("{s}\n", .{digest_hex});
+    try w.interface.flush();
+}
+
+test "qs_aot: --identity-hash appends its line after earlier output on the same file" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const digest = computeIdentityProbeSha256Hex("id", "probe");
+    {
+        var f = try tmp.dir.createFile(io, "out.txt", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "earlier output\n");
+        try writeIdentityHashLine(io, f, &digest);
+    }
+    const got = try tmp.dir.readFileAlloc(io, "out.txt", allocator, .limited(1024));
+    defer allocator.free(got);
+    const want = try std.fmt.allocPrint(allocator, "earlier output\n{s}\n", .{&digest});
+    defer allocator.free(want);
+    try std.testing.expectEqualStrings(want, got);
 }
 
 test "qs_aot: parseVerifyStdout conforms to metal_verify_record single-owner rules" {
