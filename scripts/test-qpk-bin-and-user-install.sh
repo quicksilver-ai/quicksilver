@@ -2382,5 +2382,75 @@ if [ "$(id -u)" -ne 0 ]; then
     chmod 0755 "$move_old"
 fi
 
+# A package from a subfolder of its repository that also installs the quickpack.yaml of the
+# repository (#2061): the commands are those of the package, and a second install keeps them.
+sub_home="$work/sub-home"
+sub_qh="$work/sub-qh"
+sub_bin="$work/sub-bin"
+sub_repo="$work/sub-repo"
+mkdir -p "$sub_home" "$sub_qh/global" "$sub_bin" "$sub_repo/packages/subtool/bin"
+echo 'Apache License, Version 2.0' >"$sub_repo/LICENSE"
+printf 'package:\n  name: whole-repo\n  version: 9.0.0\n  license: Apache-2.0\n' >"$sub_repo/quickpack.yaml"
+printf 'package:\n  name: subtool\n  version: 0.1.0\n  kind: lib\n  license: Apache-2.0\nbin:\n  subtool: bin/subtool\n' \
+    >"$sub_repo/packages/subtool/quickpack.yaml"
+printf '#!/bin/sh\necho subtool-runs\n' >"$sub_repo/packages/subtool/bin/subtool"
+chmod 0755 "$sub_repo/packages/subtool/bin/subtool"
+git -C "$sub_repo" init -q -b main
+git -C "$sub_repo" add -A
+git -C "$sub_repo" -c user.email=test@example.invalid -c user.name=fixture commit -q --no-gpg-sign -m subtool
+cat >"$sub_qh/global/quickpack.yaml" <<YAML
+package:
+  name: global
+  version: 0.1.0
+libs:
+  subtool:
+    source: git
+    url: https://example.invalid/subtool.git
+    rev: "$(git -C "$sub_repo" rev-parse HEAD)"
+    subdir: packages/subtool
+    files:
+      - LICENSE
+      - quickpack.yaml
+      - packages/subtool
+YAML
+sub_qpk() {
+    (cd "$empty_cwd" && HOME="$sub_home" QUICKPACK_HOME="$sub_qh" QPK_INSTALL_DIR="$sub_bin" \
+        GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$sub_repo.insteadOf" \
+        GIT_CONFIG_VALUE_0=https://example.invalid/subtool.git "$qpk" "$@" >"$work/out.log" 2>&1)
+}
+if sub_qpk lock -g && sub_qpk install -g && [ "$("$sub_bin/subtool" 2>&1)" = "subtool-runs" ]; then
+    note_pass
+else
+    note_fail "subfolder-package-command" "the command of a package in a subfolder was not linked"
+fi
+if sub_qpk install -g && [ "$("$sub_bin/subtool" 2>&1)" = "subtool-runs" ]; then
+    note_pass
+else
+    note_fail "subfolder-package-command-kept" "a second install did not keep the command"
+fi
+
+# A package whose own quickpack.yaml cannot be read is refused by name, before anything is installed.
+mkdir -p "$sub_repo/packages/broken"
+echo 'Apache License, Version 2.0' >"$sub_repo/packages/broken/LICENSE"
+printf 'package:\n  name: "broken\n' >"$sub_repo/packages/broken/quickpack.yaml"
+git -C "$sub_repo" add -A
+git -C "$sub_repo" -c user.email=test@example.invalid -c user.name=fixture commit -q --no-gpg-sign -m broken
+cat >"$sub_qh/global/quickpack.yaml" <<YAML
+package:
+  name: global
+  version: 0.1.0
+libs:
+  broken:
+    source: git
+    url: https://example.invalid/subtool.git
+    rev: "$(git -C "$sub_repo" rev-parse HEAD)"
+    subdir: packages/broken
+YAML
+if sub_qpk lock -g; then
+    note_fail "broken-package-manifest" "a package with an unreadable quickpack.yaml was accepted"
+elif assert_contains "broken-package-manifest" "cannot read quickpack.yaml of 'broken'"; then
+    note_pass
+fi
+
 echo "test-qpk-bin-and-user-install: $pass_count passed, $fail_count failed"
 [ "$fail_count" -eq 0 ]

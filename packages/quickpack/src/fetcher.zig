@@ -1268,8 +1268,9 @@ pub const InstallOptions = struct {
     locked_prepared_sha256: ?[64]u8 = null,
     /// Internal: locked `source_sha256` from snapshot paired with `locked_prepared_sha256`.
     locked_source_sha256: ?[64]u8 = null,
-    /// Internal: locked adapter string from snapshot paired with `locked_prepared_sha256`.
-    locked_adapter: ?[]const u8 = null,
+    /// Internal: the snapshot entry that `locked_prepared_sha256` is from. Its adapter says which
+    /// manifest of the package counts.
+    locked_entry: ?*const manifest.LockEntry = null,
     /// Optional GitHub Releases API base URL override (`QPK_GITHUB_API_URL`, #1549).
     github_api_url: ?[]const u8 = null,
     /// When true (`--from-source`), skip ready-built release archives and build from source (#1549).
@@ -1293,6 +1294,10 @@ pub const InstallOptions = struct {
     /// Internal: optional out-slot populated with the missing 64-hex digest on offline `StoreMiss`
     /// so `GraphResolver` can emit the full forward dependency chain without truncation.
     offline_miss_digest: ?*[64]u8 = null,
+
+    fn lockedAdapter(self: *const InstallOptions) ?[]const u8 {
+        return if (self.locked_entry) |e| e.adapter else null;
+    }
 };
 
 fn parentDirOf(path: []const u8) []const u8 {
@@ -2550,7 +2555,7 @@ const VerifiedSourceLayout = struct {
 
 fn loadReleaseCandidateManifest(
     allocator: Allocator,
-    io: std.Io,
+    _: std.Io,
     dir_path: []const u8,
 ) FetchError!?manifest.Manifest {
     const st_opt = fsopen.statAnyOptional(allocator, fsopen.CWD, dir_path, .{
@@ -2559,7 +2564,7 @@ fn loadReleaseCandidateManifest(
     }) catch |err| return hashMapFsErr(err);
     const st = st_opt orelse return null;
     if (st.kind != .directory) return null;
-    return dep_manifest.loadDepManifestAt(allocator, io, dir_path) catch |err| switch (err) {
+    return dep_manifest.sourceManifestAt(allocator, dir_path) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
         error.PathEscape => return FetchError.PathEscape,
         error.IoFailed => return FetchError.IoFailed,
@@ -2730,7 +2735,7 @@ const LockIdentity = struct {
         return .{
             .id_source = options.locked_source_sha256 orelse return null,
             .id_prepared = options.locked_prepared_sha256 orelse return null,
-            .id_adapter = if (options.locked_adapter) |k| try a.dupe(u8, k) else null,
+            .id_adapter = if (options.lockedAdapter()) |k| try a.dupe(u8, k) else null,
         };
     }
 
@@ -3286,7 +3291,7 @@ fn acceptedBuiltLibraryAlloc(
 /// `openPackage` follows no link below it.
 pub fn trustAcceptedNativeFiles(
     a: Allocator,
-    io: std.Io,
+    _: std.Io,
     root: []const u8,
     section: *const manifest.LockSection,
     project: ?*const manifest.Manifest,
@@ -3323,7 +3328,7 @@ pub fn trustAcceptedNativeFiles(
             .unreadable => return error.IoFailed,
         }
 
-        var pm = (try dep_manifest.effectiveManifest(a, io, pkg, e.adapter)) orelse continue;
+        var pm = (try dep_manifest.installedManifest(a, pkg, e)) orelse continue;
         defer pm.deinit();
         const fs_path = try store.packagePath(a, root, e.kind, e.name);
         defer a.free(fs_path);
@@ -4743,7 +4748,7 @@ pub fn installDepWithOptions(
                 else
                     (!may_use_prebuilt and
                         std.mem.eql(u8, &locked_src, &locked_prep) and
-                        options.locked_adapter == null and
+                        options.lockedAdapter() == null and
                         dep.source != .path and
                         !options.allow_update and
                         !archive_mode_changed and
@@ -4993,7 +4998,7 @@ pub fn installDepWithOptions(
                                 // and `package.kind` enforcement + per-binary SHA-256 + Mach-O/ELF header checks +
                                 // full qpk scan with NativeTrust restricted strictly to the declared set.
                                 // Any failure refuses (never falls back to source).
-                                var pb_m = (dep_manifest.loadDepManifestAt(allocator, io, install_rel) catch |err| switch (err) {
+                                var pb_m = (dep_manifest.sourceManifestAt(allocator, install_rel) catch |err| switch (err) {
                                     error.OutOfMemory => return FetchError.OutOfMemory,
                                     else => {
                                         std.debug.print("qpk: ready-built archive for '{s}' has invalid quickpack.yaml\n", .{dep.name});
@@ -5478,7 +5483,7 @@ pub fn installDepWithOptions(
     var resolved_adapter: ?[]const u8 = null;
 
     if (cloned_prepared_tree) {
-        resolved_adapter = options.locked_adapter;
+        resolved_adapter = options.lockedAdapter();
     } else if (closure_subdir) |sub| {
         adapted_opt = try writeClosureManifest(allocator, io, install_rel, sub, release_package_name, dep);
         wrote_adapter_files = true;
@@ -5539,16 +5544,15 @@ pub fn installDepWithOptions(
         if (adapted_opt) |*ad| {
             if (ad.manifest != null) break :blk_pm null;
         }
-        if (cloned_prepared_tree) {
-            var pkg_d = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
-            defer pkg_d.close();
-            break :blk_pm dep_manifest.effectiveManifest(allocator, io, &pkg_d, resolved_adapter) catch |err| return switch (err) {
-                error.OutOfMemory => FetchError.OutOfMemory,
-                error.PathEscape => FetchError.PathEscape,
-                else => FetchError.InvalidTransitiveManifest,
-            };
-        }
-        break :blk_pm dep_manifest.loadDepManifestAt(allocator, io, install_rel) catch null;
+        const loaded = if (cloned_prepared_tree and options.locked_entry != null)
+            dep_manifest.installedManifestAt(allocator, install_rel, options.locked_entry.?)
+        else
+            dep_manifest.sourceManifestAt(allocator, install_rel);
+        break :blk_pm loaded catch |err| {
+            if (err == error.OutOfMemory) return FetchError.OutOfMemory;
+            std.debug.print("qpk: cannot read {s} of '{s}' ({s})\n", .{ manifest.MANIFEST_FILE, options.build_name orelse dep.name, @errorName(err) });
+            return if (err == error.PathEscape) FetchError.PathEscape else FetchError.InvalidTransitiveManifest;
+        };
     };
     defer if (native_pkg_manifest) |*pm| pm.deinit();
     const effective_pkg_manifest: ?*const manifest.Manifest = if (adapted_opt != null and adapted_opt.?.manifest != null)
@@ -6658,7 +6662,7 @@ const GraphResolver = struct {
         list.appendAssumeCapacity(try lowerHexAlloc(a, commit));
     }
 
-    fn readNonGitDeclaredVersionAlloc(self: *const GraphResolver, store_root: []const u8, kind: manifest.DepKind, slot_name: []const u8, adapter_kind: ?[]const u8) ?[]u8 {
+    fn readNonGitDeclaredVersionAlloc(self: *const GraphResolver, store_root: []const u8, kind: manifest.DepKind, slot_name: []const u8, entry: *const manifest.LockEntry) ?[]u8 {
         const a = self.allocator;
         var opened_st = store.Store.openRoot(a, store_root) catch return null;
         defer opened_st.deinit(a);
@@ -6672,7 +6676,7 @@ const GraphResolver = struct {
             .ok => |*d| d,
             .missing, .wrong_type, .unreadable => return null,
         };
-        var pm_opt = dep_manifest.effectiveManifest(a, self.io, pkg, adapter_kind) catch return null;
+        var pm_opt = dep_manifest.installedManifest(a, pkg, entry) catch return null;
         defer if (pm_opt) |*pm| pm.deinit();
         if (pm_opt) |*pm| {
             if (pm.version) |ver| {
@@ -6803,7 +6807,7 @@ const GraphResolver = struct {
                 const com_d = if (e.commit) |c| try lowerHexAlloc(a, c) else null;
                 errdefer if (com_d) |c| a.free(c);
                 const non_git_ver = if (e.source != .git and e.source != .github)
-                    self.readNonGitDeclaredVersionAlloc(self.options.store_root, e.kind, e.name, e.adapter)
+                    self.readNonGitDeclaredVersionAlloc(self.options.store_root, e.kind, e.name, e)
                 else
                     null;
                 break :blk_node .{
@@ -7247,7 +7251,7 @@ const GraphResolver = struct {
         // without re-fetching over the network (#1272).
         var locked_prep: ?[64]u8 = null;
         var locked_src: ?[64]u8 = null;
-        var locked_adapter: ?[]const u8 = null;
+        var locked_entry: ?*const manifest.LockEntry = null;
         var locked_tag: ?[]const u8 = null;
         var locked_archive_name: ?[]const u8 = null;
         var locked_archive_kind: ?manifest.ArchiveKind = null;
@@ -7272,7 +7276,7 @@ const GraphResolver = struct {
                 } else if (locked_prep != null and se.patches.items.len == 0 and se.adapter == null) {
                     locked_src = locked_prep;
                 }
-                locked_adapter = se.adapter;
+                locked_entry = se;
                 locked_tag = se.tag;
                 locked_archive_name = se.archive_name;
                 locked_archive_kind = se.archive_kind;
@@ -7363,7 +7367,7 @@ const GraphResolver = struct {
                     .clone_mode_reported = self.options.clone_mode_reported,
                     .locked_prepared_sha256 = locked_prep,
                     .locked_source_sha256 = locked_src,
-                    .locked_adapter = locked_adapter,
+                    .locked_entry = locked_entry,
                     .github_api_url = self.options.github_api_url,
                     .from_source = self.options.from_source,
                     .prebuilt_host = self.options.prebuilt_host,
@@ -7385,7 +7389,7 @@ const GraphResolver = struct {
                         cache_root,
                         dep.kind,
                         slot_key_hex,
-                        staged.adapter orelse dep_manifest.adapterKindForEntry(null, null, dep, dep.name),
+                        &staged,
                     )
                 else
                     null;
@@ -7476,7 +7480,7 @@ const GraphResolver = struct {
                     .rebuilt_refreshes = self.options.rebuilt_refreshes,
                     .locked_prepared_sha256 = locked_prep,
                     .locked_source_sha256 = locked_src,
-                    .locked_adapter = locked_adapter,
+                    .locked_entry = locked_entry,
                     .github_api_url = self.options.github_api_url,
                     .from_source = self.options.from_source,
                     .prebuilt_host = self.options.prebuilt_host,
@@ -7498,7 +7502,7 @@ const GraphResolver = struct {
                         self.options.store_root,
                         dep.kind,
                         key,
-                        lock_ent.adapter orelse dep_manifest.adapterKindForEntry(null, null, dep, dep.name),
+                        &lock_ent,
                     );
                 }
                 if (direct_cache_key) |dk| {
@@ -7597,7 +7601,7 @@ const GraphResolver = struct {
         self.installed_count += 1;
 
         // Inspect staged package's manifest for transitive deps.
-        const child_adapter_kind = dep_manifest.adapterKindForEntry(&self.walk_lock, null, dep, key);
+        const child_entry = self.walk_lock.findEntry(key) orelse return FetchError.InvalidTransitiveManifest;
         var child_manifest_opt: ?manifest.Manifest = blk_cm: {
             var opened_stage = try store.Store.openRoot(a, manifest_store_root);
             defer opened_stage.deinit(a);
@@ -7613,7 +7617,7 @@ const GraphResolver = struct {
                 .wrong_type => return FetchError.PathEscape,
                 .missing, .unreadable => return FetchError.IoFailed,
             };
-            var loaded = dep_manifest.effectiveManifest(a, self.io, pkg_dir, child_adapter_kind) catch |err| switch (err) {
+            var loaded = dep_manifest.installedManifest(a, pkg_dir, child_entry) catch |err| switch (err) {
                 error.OutOfMemory => return FetchError.OutOfMemory,
                 error.InvalidSubdir => return FetchError.InvalidSubdir,
                 error.InvalidVersion => return FetchError.InvalidVersion,
@@ -7625,7 +7629,7 @@ const GraphResolver = struct {
                     .source = dep.source,
                     .path = dep.path,
                     .subdir = dep.subdir,
-                    .adapter_kind = child_adapter_kind,
+                    .adapter_kind = child_entry.adapter,
                 }, pkg_dir.fd);
             }
             break :blk_cm loaded;
@@ -10131,8 +10135,8 @@ fn collectInstalledModelSlotNames(a: Allocator, st: *const store.Store) ![][]u8 
 /// or `null` if no installed model requires it.
 pub fn findRequiredWeightOwnerInModels(
     a: Allocator,
-    io: std.Io,
     lf: *const manifest.Lockfile,
+    section_key: []const u8,
     weight_name: []const u8,
 ) !?[]u8 {
     var opened_st = try store.Store.openOptional(a, ".", .live);
@@ -10157,8 +10161,7 @@ pub fn findRequiredWeightOwnerInModels(
             .wrong_type => return error.PathEscape,
             .unreadable => return error.IoFailed,
         };
-        const adapter_kind = dep_manifest.adapterKindForEntry(lf, null, null, slot_name);
-        var model_m_opt = try dep_manifest.effectiveManifest(a, io, pkg_dir, adapter_kind);
+        var model_m_opt = try dep_manifest.packageManifest(a, pkg_dir, dep_manifest.findPackageRef(lf, section_key, null, slot_name));
         defer if (model_m_opt) |*mm| mm.deinit();
         if (model_m_opt) |*mm| {
             if (mm.findDepConst(weight_name)) |wd| {
@@ -10176,7 +10179,7 @@ pub fn findRequiredWeightOwnerInModels(
 /// model declarations, unknown weight names, or unlocked parent models.
 pub fn resolveDeclaredWeightForInstall(
     a: Allocator,
-    io: std.Io,
+    _: std.Io,
     m: *const manifest.Manifest,
     lf: *const manifest.Lockfile,
     triple: manifest.TargetTriple,
@@ -10245,8 +10248,8 @@ pub fn resolveDeclaredWeightForInstall(
                 .wrong_type => return error.PathEscape,
                 .unreadable => return error.IoFailed,
             };
-            const adapter_kind = dep_manifest.adapterKindForEntry(lf, null, null, slot_name);
-            var model_m_opt = try dep_manifest.effectiveManifest(a, io, pkg_dir, adapter_kind);
+            const section_key: ?[]const u8 = if (lf.sectionFor(triple)) |sec| sec.key else null;
+            var model_m_opt = try dep_manifest.packageManifest(a, pkg_dir, dep_manifest.findPackageRef(lf, section_key, null, slot_name));
             defer if (model_m_opt) |*mm| mm.deinit();
             if (model_m_opt) |*mm| {
                 if (lf.sectionFor(triple)) |sec| {
@@ -11591,11 +11594,19 @@ test "error-path: LockIdentity.ofSourceTree, LockIdentity.ofLockEntry, LockIdent
 
     // A replay keeps the lock's values; a lock without digests has none.
     const triple: manifest.TargetTriple = .{ .backend = "cpu", .os = "linux", .arch = "x86_64" };
+    const locked_entry: manifest.LockEntry = .{
+        .name = @constCast("demo"),
+        .kind = .lib,
+        .source = .github,
+        .resolved = @constCast(""),
+        .sha256 = @constCast(""),
+        .adapter = @constCast("monorepo_closure"),
+    };
     const locked: InstallOptions = .{
         .target_triple = triple,
         .locked_source_sha256 = @splat('a'),
         .locked_prepared_sha256 = @splat('b'),
-        .locked_adapter = "monorepo_closure",
+        .locked_entry = &locked_entry,
     };
     var id_lock = (try LockIdentity.ofLockEntry(gpa, &locked)).?;
     defer id_lock.deinit(gpa);
@@ -13221,7 +13232,7 @@ test "error-path: acceptedBuiltLibraryAlloc, trustAcceptedNativeFiles" {
     const runs = try qsgate.run(struct {
         fn body(a: Allocator, io_h: std.Io, dir: []const u8, tree: []const u8, sec: *const manifest.LockSection) !void {
             const bare: manifest.DepSpec = .{ .name = @constCast("made"), .kind = .lib };
-            var pm = (try dep_manifest.effectiveManifestAt(a, io_h, tree, null)).?;
+            var pm = (try dep_manifest.sourceManifestAt(a, tree)).?;
             defer pm.deinit();
             const rel = (try acceptedBuiltLibraryAlloc(a, tree, &bare, &pm, "cpu", "macos", false, null)).?;
             defer a.free(rel);
@@ -13409,7 +13420,7 @@ test "error-path: hasPermit, completeGenerationDigest, reportOtherSections, deta
                 for (slots) |s| a.free(s);
                 a.free(slots);
             }
-            if (try findRequiredWeightOwnerInModels(a, io_in, lock, "w1")) |owner| a.free(owner);
+            if (try findRequiredWeightOwnerInModels(a, lock, "", "w1")) |owner| a.free(owner);
             var rw = try resolveDeclaredWeightForInstall(a, io_in, man, lock, tr, "w1");
             rw.deinit(a);
         }

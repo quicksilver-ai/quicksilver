@@ -67,7 +67,7 @@ pub const rows = [_]Row{
                 .remover = "optional-read follow-up: migrate to fsopen.statOptional",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/dep_manifest.zig", .decl = "effectiveManifestNoIo" },
+                .site = .{ .path = "packages/quickpack/src/dep_manifest.zig", .decl = "readByAdapterKind" },
                 .name = "NotInstalled",
                 .count = 1,
                 .reason = "dep_manifest optional loader continues/returns null only on store.OpenError.NotInstalled",
@@ -803,7 +803,7 @@ pub const rows = [_]Row{
                 .remover = "none: void CLI help printer",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/dep_manifest.zig", .decl = "effectiveManifestNoIo" },
+                .site = .{ .path = "packages/quickpack/src/dep_manifest.zig", .decl = "readByAdapterKind" },
                 .name = "switch_arm",
                 .count = 1,
                 .reason = "continues/returns null only on store.OpenError.NotInstalled; all other errors propagate",
@@ -885,13 +885,6 @@ pub const rows = [_]Row{
                 .count = 4,
                 .reason = "fixed-size octal mode bufPrint cannot overflow (2), plus getCpuCount/Thread.spawn fall back to single-threaded hashing (2) without dropping hash errors",
                 .remover = "none: infallible bufPrint and serial fallback on thread spawn failure",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installDepWithOptions" },
-                .name = "catch",
-                .count = 1,
-                .reason = "best-effort post-install dep manifest load for display/version metadata",
-                .remover = "optional-read follow-up: audit post-install manifest load",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installDepWithOptions" },
