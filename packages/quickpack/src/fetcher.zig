@@ -9338,6 +9338,13 @@ pub const pkg_journal_cfg: activation.JournalConfig = .{
     .open_checkpoint = "crash:locked",
 };
 
+/// The config for a command that replaces or removes the project store.
+pub fn writeJournalCfg(home_env: home_env_mod.HomeEnv) activation.JournalConfig {
+    var cfg = pkg_journal_cfg;
+    cfg.home_env = home_env;
+    return cfg;
+}
+
 fn childPath(a: Allocator, root: []const u8, name: []const u8) ![:0]u8 {
     return std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ root, name }, 0);
 }
@@ -9857,7 +9864,7 @@ pub fn reconcileUserScopeFromLiveStore(
 /// that, every other command uses `openGenerationWrite`.
 pub fn openGenerationWriteLinksLater(a: Allocator, io: std.Io, home_env: home_env_mod.HomeEnv) !activation.Generation {
     try home_env_mod.refuseQpkHomeAsProject(a, home_env);
-    return activation.Generation.openWrite(a, io, pkg_journal_cfg);
+    return activation.Generation.openWrite(a, io, writeJournalCfg(home_env));
 }
 
 /// Opens the project generation for writing, and reconciles user-scope command links when recovery
