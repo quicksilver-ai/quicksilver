@@ -221,22 +221,20 @@ else
     note_fail "inside-project-global" "install -g failed inside project"
 fi
 
-# 8. Unknown short name outside a project lists all available short names
+# 8. A plain name outside a project, without a registry that answers, changes nothing
 fresh_home="$work/fresh-home"
 fresh_qpk_home="$work/fresh-qpk-home"
 mkdir -p "$fresh_home" "$fresh_qpk_home"
 rc=0
-(cd "$empty_cwd" && HOME="$fresh_home" QUICKPACK_HOME="$fresh_qpk_home" \
+(cd "$empty_cwd" && HOME="$fresh_home" QUICKPACK_HOME="$fresh_qpk_home" QPK_REGISTRY_URL=http://127.0.0.1:1 \
     "$qpk" install nonexistent-pkg >"$work/out.log" 2>&1) || rc=$?
 if [ "$rc" -ne 0 ] \
-    && assert_contains "unknown-short-name" "unknown package short name" \
-    && assert_contains "unknown-short-name" "qsrv" \
-    && assert_contains "unknown-short-name" "qslv" \
-    && assert_contains "unknown-short-name" "quickserve" \
-    && assert_contains "unknown-short-name" "quickdevice"; then
+    && [ ! -e "$fresh_qpk_home/global/quickpack.yaml" ] \
+    && assert_contains "no-registry" "no answer from the registry" \
+    && assert_contains "no-registry" "qpk install -g <owner>/<repo>"; then
     note_pass
 else
-    note_fail "unknown-short-name" "expected unknown short name listing (rc=$rc)"
+    note_fail "no-registry" "expected the reason and the form with an address (rc=$rc)"
 fi
 
 # 9. Pre-download Zig check: missing zig fails before any network/git call (git stub never invoked)

@@ -3725,6 +3725,10 @@ fn refuseUnsignedSource(dep: *const manifest.DepSpec, slug: []const u8, ref: []c
         "qpk: refusing '{s}' from '{s}': '{s}' {s}\n  Pin the commit it points to now:  rev: {s}\n",
         .{ dep.name, slug, ref, reason, commit },
     );
+    if (dep.source == .github and dep.files.items.len == 0) {
+        const folder = dep.subdir orelse "";
+        std.debug.print("  On the command line, name it as:  {s}{s}{s}@{s}\n", .{ slug, if (folder.len > 0) "//" else "", folder, commit });
+    }
     return FetchError.UnsignedPublisherSource;
 }
 

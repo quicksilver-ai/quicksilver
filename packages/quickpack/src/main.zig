@@ -1008,11 +1008,7 @@ fn runInstallWithGen(
     }
     for (filter_names.items) |name| {
         const dep = m.findDepConst(name) orelse {
-            if (ctx.global_dir != null) {
-                short_names.printUnknownShortName(name);
-            } else {
-                std.debug.print("qpk: unknown dependency '{s}'\n", .{name});
-            }
+            std.debug.print("qpk: unknown dependency '{s}'\n", .{name});
             return error.UnknownDependency;
         };
         if (!dep.matchesEndpoint(triple.backend)) {
@@ -4902,22 +4898,66 @@ fn enterGlobalProjectIfRequested(
 
     try fsopen.changeDirPath(gpa, gdir);
 
-    // If `qpk install <unknown>` ran outside a project (or with `-g`) before any global
-    // manifest exists, list available short names instead of failing with a cryptic ManifestNotFound.
-    if (parsed.spec.id == .install and !auto_init and parsed.positionals.items.len > 0) {
-        const has_global_manifest = try fsopen.statOptional(gpa, fsopen.CWD, manifest.MANIFEST_FILE, .{
-            .source = .project,
-            .max_bytes = 0,
-        }, .file);
-        if (has_global_manifest == null) {
-            short_names.printUnknownShortName(parsed.positionals.items[0]);
-            return error.UnknownDependency;
-        }
-    }
-
     ctx.global_dir = gdir;
     ctx.auto_global = auto_global;
     return gdir;
+}
+
+/// Replaces each plain name that is neither declared nor built in by what the registry says: the name
+/// of the dependency with that address, or else the address. A command then never sees the plain name.
+fn findPlainNames(ctx: *Ctx, parsed: *cli_args.Parsed, rewritten_specs: *std.ArrayListUnmanaged([]u8)) !void {
+    const takes_new = switch (parsed.spec.id) {
+        .add, .install => true,
+        .approve => !parsed.has("--update"),
+        .remove, .uninstall, .update => false,
+        else => return,
+    };
+    if (parsed.has("--frozen") or parsed.has("--offline") or parsed.get("--weight") != null) return;
+
+    const gpa = ctx.gpa;
+    for (parsed.positionals.items) |arg| {
+        if (package_arg.resolve(null, arg) == .unknown and manifest.isSafeName(arg)) break;
+    } else return;
+
+    // With `--name`, the user asks for a new entry, whatever is declared already.
+    var m_opt = if (parsed.spec.id == .add and parsed.get("--name") != null) null else blk: {
+        var gen = try fetcher.openGenerationRead(gpa, ctx.io);
+        defer gen.deinit();
+        break :blk try parseOptionalManifest(gpa, &gen);
+    };
+    defer if (m_opt) |*m| m.deinit();
+    if (m_opt == null and !takes_new) return;
+
+    for (parsed.positionals.items) |*arg| {
+        if (package_arg.resolve(if (m_opt) |*m| m else null, arg.*) != .unknown or !manifest.isSafeName(arg.*)) continue;
+        var answer = try package_arg.askRegistry(gpa, ctx.io, ctx.cli_env.cfg.get(.qpk_registry_url), arg.*, ctx.cli_env.toolEnv());
+        defer answer.deinit();
+        if (answer.failure) |err| {
+            // The command itself says that the name is not declared. Without an answer, nothing more is asked.
+            if (!takes_new) return;
+            std.debug.print(
+                "qpk: '{s}' is not declared, and its address was not found; give the address:\n  qpk {s}{s} <owner>/<repo>\n",
+                .{ arg.*, parsed.spec.name, if (ctx.global_dir != null) " -g" else "" },
+            );
+            return err;
+        }
+        const address = answer.found orelse {
+            if (!takes_new) continue;
+            short_names.printUnknownPackage(arg.*, answer.names);
+            if (answer.matches.len > 0) std.debug.print("Packages with this name from others. To take one, give its address:\n", .{});
+            for (answer.matches) |match| std.debug.print("  {f}\n", .{match});
+            return error.UnknownDependency;
+        };
+        const text = if (m_opt) |*m| if (package_arg.declaredAt(m, address)) |name| try gpa.dupe(u8, name) else null else null;
+        const replacement = text orelse if (takes_new) try std.fmt.allocPrint(gpa, "github:{f}", .{address}) else continue;
+        errdefer gpa.free(replacement);
+        try rewritten_specs.append(gpa, replacement);
+        arg.* = replacement;
+    }
+
+    if (m_opt == null and takes_new and ctx.global_dir != null) {
+        gpa.free(try global_store.ensureGlobalProjectDir(gpa, ctx.cli_env.homeEnv(), true));
+    }
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -4987,6 +5027,7 @@ pub fn main(init: std.process.Init) !void {
         }
         const gdir_owned = try enterGlobalProjectIfRequested(&ctx, &parsed, &rewritten_specs);
         defer if (gdir_owned) |g| gpa.free(g);
+        try findPlainNames(&ctx, &parsed, &rewritten_specs);
         const handler: Handler = handlerFor(parsed.spec.id);
         handler(&ctx, &parsed) catch |err| {
             if (err == error.UnknownTargetTriple) std.process.exit(2);

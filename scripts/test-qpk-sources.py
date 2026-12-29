@@ -2,6 +2,7 @@
 import hashlib
 import http.server
 import io
+import json
 import os
 import random
 import re
@@ -11,6 +12,7 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 import zipfile
 
@@ -921,6 +923,155 @@ class PackageArguments(unittest.TestCase):
         self.call("install")
         self.call("install", "moving")
         self.assertEqual((self.project/"quickpack.lock").read_bytes(), lock)
+
+    def registry(self, answers):
+        """A stand-in for qsrv.ai. `answers` maps a plain name to (status, headers, body). Returns the names it was asked for."""
+        asked = []
+
+        class Serve(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                name = self.path.removeprefix("/api/packages/")
+                asked.append(name)
+                status, headers, body = answers.get(name, (500, {}, "no such row"))
+                if status is None:  # silent until the client leaves
+                    self.connection.settimeout(60)
+                    self.connection.recv(1)
+                    return
+                self.send_response(status)
+                for key, value in headers.items():
+                    self.send_header(key, value)
+                self.end_headers()
+                self.wfile.write(body.encode())
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Serve)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        # The real curl. Only this address is asked, because git reads local repositories only.
+        self.env |= {"QPK_REGISTRY_URL": f"http://127.0.0.1:{server.server_port}", "PATH": os.environ["PATH"]}
+        return asked
+
+    def found(self, *names, repo, subdir=""):
+        return 200, {}, json.dumps({"names": names, "repo": repo, "subdir": subdir, "kind": "lib", "description": "x"})
+
+    def test_plain_name_from_the_registry(self):
+        repo = self.git_package("hub", self.declared("  kind: lib\n", "hub"), "https://github.com/fixture/hub.git")
+        folder = self.root/"hub/packages/tool"
+        folder.mkdir(parents=True)
+        (folder/"LICENSE").write_text(self.MIT)
+        (folder/"quickpack.yaml").write_text(self.declared("  kind: lib\n", "tool"))
+        (folder/"src.txt").write_text("tool\n")
+        ident = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
+        for args in (["add", "-A"], ["commit", "-qm", "tool"], ["branch", "-M", "main"]):
+            subprocess.run(["git", *ident, *args], cwd=self.root/"hub", check=True)
+        self.assertTrue(repo)
+        row = self.found("0tool", "tool", repo="fixture/hub", subdir="packages/tool")
+        asked = self.registry({"0tool": row, "tool": row})
+        base = self.manifest.read_bytes()
+        for command in ("add", "install"):
+            with self.subTest(command=command):
+                self.manifest.write_bytes(base)
+                shutil.rmtree(self.project/".quickpack")
+                (self.project/"quickpack.lock").unlink(missing_ok=True)
+                asked.clear()
+                r = self.call(command, "0tool")
+                self.assertIn("0tool is fixture/hub//packages/tool", r.stderr)
+                self.assertEqual(asked, ["0tool"])
+                if command == "add":
+                    self.call("install")
+                self.assert_installed("libs", "tool")
+                text = self.manifest.read_text()
+                self.assertIn("repo: fixture/hub\n", text)
+                self.assertNotIn("0tool", text+(self.project/"quickpack.lock").read_text())
+        # The declared name needs no registry; the other name finds the same package.
+        asked.clear()
+        before = self.manifest.read_bytes()
+        self.call("install", "tool")
+        self.call("install", "--frozen")
+        self.assertEqual(asked, [])
+        for command in ("install", "add", "update"):
+            with self.subTest(command=command):
+                self.call(command, "0tool")
+                self.assertEqual(self.manifest.read_bytes(), before)
+        self.call("remove", "0tool")
+        self.assertNotIn("fixture/hub", self.manifest.read_text())
+
+    def test_approve_by_plain_name(self):
+        """`approve` finds a package that is not declared yet, and one that is declared under another name."""
+        self.git_package("built", self.declared("  kind: lib\n", "built", self.BUILD), "https://github.com/fixture/built.git")
+        subprocess.run(["git", "branch", "-M", "main"], cwd=self.root/"built", check=True)
+        self.registry({"0built": self.found("0built", "built", repo="fixture/built")})
+        r = self.call("install", "0built", reject=True)
+        self.assertIn("BuildApprovalRequired", r.stderr)
+        self.call("approve", "0built")
+        self.call("install", "0built")
+        self.assert_installed("libs", "built", "built", "out.txt")
+        self.assertIn("approved built", self.call("approve", "0built").stderr)
+
+    def test_plain_name_in_an_empty_home(self):
+        self.git_package("hublib", self.declared("  kind: lib\n", "hublib"), "https://github.com/fixture/hublib.git")
+        subprocess.run(["git", "branch", "-M", "main"], cwd=self.root/"hublib", check=True)
+        self.registry({"hublib": self.found("hublib", repo="fixture/hublib")})
+        self.manifest.unlink()
+        self.call("i", "hublib")
+        self.assertFalse(self.manifest.exists())
+        self.assertIn("repo: fixture/hublib\n", (self.root/"qpk-home/global/quickpack.yaml").read_text())
+        self.assertTrue((self.root/"qpk-home/global/.quickpack/libs/hublib/src.txt").is_file())
+        self.call("remove", "hublib")
+
+    def test_registry_without_a_usable_answer(self):
+        """One request, no second try, and nothing changes."""
+        unknown = {"code": "unknown_package", "error": "x", "names": ["qwen4", "0mlx"]}
+        others = [{"repo": "alice/tool", "subdir": ""}, {"repo": "bob/kit", "subdir": "packages/tool"}]
+        answers = {
+            "redirect": (302, {"Location": "/api/packages/other"}, ""),
+            "other": self.found("other", "redirect", repo="fixture/other"),
+            "wrong": self.found("else", repo="fixture/else"),
+            "bad-repo": self.found("bad-repo", repo="../../x"),
+            "html": (200, {}, "<html>"),
+            "no-route": (404, {}, '{"error":"Not found"}'),
+            "busy": (429, {}, "Too many requests"),
+            "slow": (None, {}, ""),
+            "quen4": (404, {}, json.dumps(unknown | {"matches": []})),
+            "tool": (404, {}, json.dumps(unknown | {"matches": others})),
+        }
+        asked = self.registry(answers)
+        before = self.manifest.read_bytes()
+        for name in answers:
+            for command in ("install", "add") if name == "tool" else ("install",):
+                with self.subTest(name=name, command=command):
+                    asked.clear()
+                    start = time.monotonic()
+                    r = self.call(command, name, reject=True)
+                    self.assertLess(time.monotonic()-start, 60)
+                    self.assertEqual(asked, [name])
+                    self.assertEqual(self.manifest.read_bytes(), before)
+                    self.assertFalse((self.project/"quickpack.lock").exists())
+                    if name in ("quen4", "tool"):
+                        self.assertIn(f"unknown package '{name}'", r.stderr)
+                        for known in ("qwen4", "0mlx", "qsrv", "quickdevice"):
+                            self.assertRegex(r.stderr, rf"Known names:.* {known}\b")
+                    elif name != "other":
+                        self.assertIn(f"qpk {command} <owner>/<repo>", r.stderr)
+                    if name == "tool":
+                        self.assertIn("  alice/tool\n  bob/kit//packages/tool\n", r.stderr)
+
+    def test_registry_is_not_asked(self):
+        asked = self.registry({})
+        self.call("add", "quickdevice", "--no-install")
+        self.call("install", "--frozen", "typo", reject=True)
+        for name in ("a$b", "a/b/c", "-", "../../../x", "caf\u00e9"):
+            with self.subTest(name=name):
+                self.call("install", name, reject=True)
+        self.assertEqual(asked, [])
+        # A name that is not declared is not removed or updated, whatever the registry says.
+        for command in ("remove", "update"):
+            with self.subTest(command=command):
+                self.call(command, "typo", reject=True)
+        self.assertEqual(asked, ["typo", "typo"])
 
     def test_install_without_a_name_resolves_nothing(self):
         """Only a package named on the command line is looked up; a new entry in the manifest needs `qpk lock`."""

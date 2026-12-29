@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Single owner of first-party Quicksilver package short names (e.g. `qpk install qsrv`).
 //!
-//! Only first-party packages hosted in `quicksilver-ai/quicksilver` belong here.
-//! Any unknown short name lists every entry in `TABLE`.
+//! Only packages of `quicksilver-ai/quicksilver` that must fit this qpk belong here. The registry has
+//! all other plain names (`package_arg.askRegistry`), and is never asked for a name in `TABLE`.
 
 const std = @import("std");
 const backend_catalog = @import("backend_catalog");
@@ -197,14 +197,10 @@ test "isFirstPartyFolder" {
     try std.testing.expect(!isFirstPartyFolder(&dep, "packages/quickpack"));
 }
 
-pub fn printUnknownShortName(name: []const u8) void {
-    std.debug.print("qpk: unknown package short name '{s}'\n", .{name});
-    std.debug.print("Available Quicksilver package short names:\n", .{});
-    for (TABLE) |entry| {
-        std.debug.print("  {s:<12} {s}\n", .{ entry.short_name, entry.description });
-    }
-    std.debug.print(
-        "Or pass a full package spec (e.g. github:<owner>/<repo>, path:<dir>, hf://<org>/<repo>).\n",
-        .{},
-    );
+/// `registry_names` are the plain names that the registry gives out beside `TABLE`.
+pub fn printUnknownPackage(name: []const u8, registry_names: []const []const u8) void {
+    std.debug.print("qpk: unknown package '{s}'\nKnown names:", .{name});
+    for (registry_names) |known| std.debug.print(" {s}", .{known});
+    for (TABLE) |entry| std.debug.print(" {s}", .{entry.short_name});
+    std.debug.print("\nEvery other package needs its address: <owner>/<repo>, path:<dir> or hf://<org>/<repo>.\n", .{});
 }

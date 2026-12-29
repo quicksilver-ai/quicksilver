@@ -2,18 +2,22 @@
 //! Single owner of what a package argument on the command line means (#1891).
 //!
 //! `resolve` says whether an argument names a declared dependency, is a package spec, or is
-//! neither. `parseSpec` and `applyDeclaredKind` turn a spec into a dependency. Commands use the
-//! answer and never look at short names or shorthand specs themselves.
+//! neither. `askRegistry` finds the address behind a plain name that is neither. `parseSpec` and
+//! `applyDeclaredKind` turn a spec into a dependency. Commands use the answer and never look at
+//! short names or shorthand specs themselves.
 
 const std = @import("std");
 const qsgate = @import("qsgate");
+const qsyaml = @import("qsyaml");
 const activation = @import("activation.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const fetcher = @import("fetcher.zig");
 const manifest = @import("manifest.zig");
 const manifest_schema = @import("manifest_schema.zig");
+const registry = @import("registry.zig");
 const short_names = @import("short_names.zig");
 const store = @import("store.zig");
+const tools = @import("tools.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Spec = struct {
@@ -81,6 +85,131 @@ pub fn resolve(m: ?*const manifest.Manifest, arg: []const u8) PackageArg {
     }
     if (short != null or manifest.looksLikeShorthandSpec(arg) or isOwnerAndName(arg)) return .{ .spec = .{ .text = arg, .short = short } };
     return .unknown;
+}
+
+/// The name of the one dependency that takes the package at `address`, or null. An address of the
+/// registry is always on GitHub.
+pub fn declaredAt(m: *const manifest.Manifest, address: Address) ?[]const u8 {
+    var name: ?[]const u8 = null;
+    for (m.deps.items) |*dep| {
+        if (dep.source != .github) continue;
+        const repo = dep.repo orelse continue;
+        if (!std.ascii.eqlIgnoreCase(manifest.extractGithubSlug(repo) orelse repo, address.repo)) continue;
+        if (!std.mem.eql(u8, dep.subdir orelse "", address.subdir)) continue;
+        if (name != null) return null;
+        name = dep.name;
+    }
+    return name;
+}
+
+/// Where the registry says that a package is. It never says that the package can be trusted.
+pub const Address = struct {
+    repo: []const u8,
+    /// Empty for the whole repository.
+    subdir: []const u8,
+
+    /// As a user writes it, after `github:`.
+    pub fn format(self: Address, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.writeAll(self.repo);
+        if (self.subdir.len > 0) try w.print("//{s}", .{self.subdir});
+    }
+
+    /// Null for an address that does not mean the same when qpk reads it back.
+    fn fromJson(value: std.json.Value) ?Address {
+        if (value != .object) return null;
+        const repo = value.object.get("repo") orelse return null;
+        const subdir = value.object.get("subdir") orelse return null;
+        if (repo != .string or subdir != .string) return null;
+        const slash = std.mem.indexOfScalar(u8, repo.string, '/') orelse return null;
+        if (!manifest.isSafeName(repo.string[0..slash]) or !manifest.isSafeName(repo.string[slash + 1 ..])) return null;
+        if (subdir.string.len > 0) {
+            var parts = std.mem.splitScalar(u8, subdir.string, '/');
+            while (parts.next()) |part| if (!manifest.isSafeName(part)) return null;
+        }
+        return .{ .repo = repo.string, .subdir = subdir.string };
+    }
+};
+
+/// The answer of the registry about one plain name.
+pub const Answer = struct {
+    arena: std.heap.ArenaAllocator,
+    found: ?Address = null,
+    /// Why there is no usable answer. It is printed already.
+    failure: ?registry.Error = null,
+    /// Without `found`: every plain name that the registry has.
+    names: []const []const u8 = &.{},
+    /// Without `found`: packages with this name that others list. They are only shown.
+    matches: []const Address = &.{},
+
+    pub fn deinit(self: *Answer) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+/// Asks the registry for the plain name `name`, for which `isSafeName` is true.
+pub fn askRegistry(a: Allocator, io: std.Io, configured_url: ?[]const u8, name: []const u8, tool_env: tools.EnvLookup) Allocator.Error!Answer {
+    return requestAnswer(a, io, configured_url, name, tool_env) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |failure| .{ .arena = .init(a), .failure = failure },
+    };
+}
+
+fn requestAnswer(a: Allocator, io: std.Io, configured_url: ?[]const u8, name: []const u8, tool_env: tools.EnvLookup) registry.Error!Answer {
+    const base = try registry.baseUrlAlloc(a, configured_url);
+    defer a.free(base);
+    const path = try std.mem.concat(a, u8, &.{ "/api/packages/", name });
+    defer a.free(path);
+    var response = try registry.get(a, io, base, path, tool_env);
+    defer response.deinit(a);
+    var answer = parseAnswer(a, response.status, name, response.body) catch |err| {
+        if (err == error.MalformedResponse) {
+            std.debug.print("qpk: the registry ({s}{s}) gives no usable answer (HTTP {d})\n", .{ base, path, response.status });
+        }
+        return err;
+    };
+    errdefer answer.deinit();
+    if (answer.found) |address| {
+        std.debug.print("qpk: {s} is {f} ({s})\n", .{ name, address, base[std.mem.indexOf(u8, base, "://").? + 3 ..] });
+    }
+    return answer;
+}
+
+fn parseAnswer(a: Allocator, status: u16, name: []const u8, body: []const u8) error{ OutOfMemory, MalformedResponse }!Answer {
+    if (status != 200 and status != 404) return error.MalformedResponse;
+    var answer: Answer = .{ .arena = .init(a) };
+    errdefer answer.arena.deinit();
+    const aa = answer.arena.allocator();
+    const root = qsyaml.json.parseFromSliceLeaky(std.json.Value, aa, body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.MalformedResponse,
+    };
+    if (root != .object) return error.MalformedResponse;
+    const listed = root.object.get("names") orelse return error.MalformedResponse;
+    if (listed != .array) return error.MalformedResponse;
+    var names: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (listed.array.items) |item| {
+        if (item == .string and manifest.isSafeName(item.string)) try names.append(aa, item.string);
+    }
+    if (status == 200) {
+        for (names.items) |own| {
+            if (std.ascii.eqlIgnoreCase(own, name)) break;
+        } else return error.MalformedResponse;
+        answer.found = Address.fromJson(root) orelse return error.MalformedResponse;
+        return answer;
+    }
+    // Another 404 comes from a server that has no lookup.
+    const code = root.object.get("code") orelse return error.MalformedResponse;
+    if (code != .string or !std.mem.eql(u8, code.string, "unknown_package")) return error.MalformedResponse;
+    var matches: std.ArrayListUnmanaged(Address) = .empty;
+    if (root.object.get("matches")) |list| if (list == .array) {
+        for (list.array.items) |item| {
+            if (Address.fromJson(item)) |address| try matches.append(aa, address);
+        }
+    };
+    answer.names = names.items;
+    answer.matches = matches.items;
+    return answer;
 }
 
 /// For commands that take only names: the declared name behind `arg`, or `arg` itself.
@@ -273,6 +402,99 @@ test "package_arg (#1784): every way to name a first-party package takes its nei
         for (case.want, dep.files.items) |w, got| try std.testing.expectEqualStrings(w, got);
     }
     try std.testing.expectError(error.InvalidSubdir, parseSpec(a, resolve(null, "quickdevice").spec, null, null, "../x"));
+}
+
+test "package_arg: only a usable answer of the registry names a package" {
+    const a = std.testing.allocator;
+    const Case = struct { name: []const u8 = "0mlx", status: u16 = 200, body: []const u8, address: ?[]const u8 = null };
+    const head = "{\"names\":[\"0mlx\",\"omlx\"],\"repo\":\"quicksilver-ai/omlx\",\"subdir\":";
+    for ([_]Case{
+        .{ .body = head ++ "\"packages/omlx\",\"kind\":\"lib\"}", .address = "quicksilver-ai/omlx//packages/omlx" },
+        .{ .name = "OMLX", .body = head ++ "\"\"}", .address = "quicksilver-ai/omlx" },
+        // The answer is about another name.
+        .{ .name = "qwen4", .body = head ++ "\"\"}" },
+        .{ .status = 500, .body = head ++ "\"\"}" },
+        .{ .status = 429, .body = "Too many requests" },
+        .{ .status = 404, .body = "{\"error\":\"Not found\",\"names\":[]}" },
+        .{ .status = 404, .body = "<html>" },
+        .{ .body = "[]" },
+        .{ .body = "{}" },
+        .{ .body = head ++ "null}" },
+        .{ .body = head ++ "\"../x\"}" },
+        .{ .body = head ++ "\"a//b\"}" },
+        .{ .body = head ++ "\"a@main\"}" },
+        .{ .body = "{\"names\":[\"0mlx\"],\"repo\":\"omlx\",\"subdir\":\"\"}" },
+        .{ .body = "{\"names\":[\"0mlx\"],\"repo\":\"a/b/c\",\"subdir\":\"\"}" },
+        .{ .body = "{\"names\":[\"0mlx\"],\"repo\":\"a/b@main\",\"subdir\":\"\"}" },
+        .{ .body = "{\"names\":[\"0mlx\"],\"repo\":\"-x/b\",\"subdir\":\"\"}" },
+    }) |case| {
+        errdefer std.debug.print("case: {s} {d} {s}\n", .{ case.name, case.status, case.body });
+        const want = case.address orelse {
+            try std.testing.expectError(error.MalformedResponse, parseAnswer(a, case.status, case.name, case.body));
+            continue;
+        };
+        var answer = try parseAnswer(a, case.status, case.name, case.body);
+        defer answer.deinit();
+        const got = try std.fmt.allocPrint(a, "{f}", .{answer.found.?});
+        defer a.free(got);
+        try std.testing.expectEqualStrings(want, got);
+    }
+
+    var unknown = try parseAnswer(a, 404, "tool",
+        \\{"code":"unknown_package","names":["qwen4","\u001b[31m"],
+        \\ "matches":[{"repo":"alice/tool","subdir":""},{"repo":"bob/x","subdir":"\u001b"},{"repo":"bob/x","subdir":"tool"}]}
+    );
+    defer unknown.deinit();
+    try std.testing.expect(unknown.found == null);
+    try std.testing.expectEqual(1, unknown.names.len);
+    try std.testing.expectEqual(2, unknown.matches.len);
+    try std.testing.expectEqualStrings("tool", unknown.matches[1].subdir);
+}
+
+test "package_arg: declaredAt finds a package by its address" {
+    const a = std.testing.allocator;
+    var m = try manifest.Manifest.parseFromYaml(a, "package:\n  name: app\nlibs:\n  omlx:\n    source: github\n    repo: Quicksilver-AI/omlx\n    subdir: packages/omlx\n    rev: main\n" ++
+        "  other:\n    source: path\n    path: ../qwen4\n  whole:\n    source: github\n    repo: quicksilver-ai/qwen4\n    rev: main\n" ++
+        "  twin1:\n    source: github\n    repo: a/twin\n    rev: main\n  twin2:\n    source: github\n    repo: a/twin\n    rev: old\n");
+    defer m.deinit();
+    try std.testing.expectEqualStrings("omlx", declaredAt(&m, .{ .repo = "quicksilver-ai/omlx", .subdir = "packages/omlx" }).?);
+    try std.testing.expectEqualStrings("whole", declaredAt(&m, .{ .repo = "quicksilver-ai/qwen4", .subdir = "" }).?);
+    try std.testing.expect(declaredAt(&m, .{ .repo = "quicksilver-ai/omlx", .subdir = "" }) == null);
+    try std.testing.expect(declaredAt(&m, .{ .repo = "someone/qwen4", .subdir = "" }) == null);
+    // Two entries have this address, so it names neither.
+    try std.testing.expect(declaredAt(&m, .{ .repo = "a/twin", .subdir = "" }) == null);
+}
+
+test "error-path: askRegistry, requestAnswer, parseAnswer" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "curl",
+        .data = "#!/bin/sh\ncase \"$*\" in\n" ++
+            "*/tool*) printf 'HTTP/1.1 404 Not Found\\r\\n\\r\\n{\"code\":\"unknown_package\",\"names\":[\"x\"],\"matches\":[{\"repo\":\"a/tool\",\"subdir\":\"\"}]}' ;;\n" ++
+            "*) printf 'HTTP/1.1 200 OK\\r\\n\\r\\n{\"names\":[\"x\"],\"repo\":\"o/x\",\"subdir\":\"\"}' ;;\nesac\n",
+        .flags = .{ .permissions = .executable_file },
+    });
+    const bin = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(bin);
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, io_h: std.Io, path: []const u8) !void {
+            var found = try askRegistry(alloc, io_h, null, "x", .{ .path_override = path });
+            defer found.deinit();
+            try std.testing.expectEqualStrings("o/x", found.found.?.repo);
+            var unknown = try requestAnswer(alloc, io_h, null, "tool", .{ .path_override = path });
+            defer unknown.deinit();
+            try std.testing.expectEqual(1, unknown.matches.len);
+            var parsed = try parseAnswer(alloc, 200, "x", "{\"names\":[\"x\"],\"repo\":\"o/x\",\"subdir\":\"\"}");
+            defer parsed.deinit();
+            var other = try askRegistry(alloc, io_h, null, "y", .{ .path_override = path });
+            defer other.deinit();
+            try std.testing.expectEqual(error.MalformedResponse, other.failure.?);
+        }
+    }.body, .{ io, bin });
+    try std.testing.expect(runs >= 4);
 }
 
 test "error-path: parseSpec, applyDeclaredKind" {
