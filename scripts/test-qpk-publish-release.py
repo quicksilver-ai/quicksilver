@@ -2016,6 +2016,19 @@ def main():
                     refused_release(f"missing-{lock}", lock, f"{release_of} is incomplete: '{name}' is not uploaded")
                 finally:
                     pb_assets[name] = kept_asset
+
+            # A new lock does not use a release without SHA256SUMS, and says so.
+            project = os.path.join(work, "consumer-incomplete-no-sums")
+            os.makedirs(project)
+            shutil.copyfile(os.path.join(consumer_t14, "quickpack.yaml"), os.path.join(project, "quickpack.yaml"))
+            kept_asset = pb_assets.pop("SHA256SUMS")
+            try:
+                r_no_sums = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=project,
+                                    env=t14_env | {"QUICKPACK_HOME": os.path.join(work, "incomplete-no-sums-home")}, check=False)
+            finally:
+                pb_assets["SHA256SUMS"] = kept_asset
+            want = f"{release_of} is incomplete: 'SHA256SUMS' is not uploaded, so qpk does not use this release"
+            assert want in r_no_sums.stderr, r_no_sums.stderr
             print("PASS T15 (#2090): an incomplete release names its tag, repository and file")
 
             dup_entry = dict(pb_entries[0])

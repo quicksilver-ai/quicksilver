@@ -2630,6 +2630,22 @@ test "qpk model engine lookup (#1455): 0, 1, >1 models on and off a terminal, ro
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "Installed model engines:") != null);
         try std.testing.expectEqualStrings(case.message, diag.message());
     }
+    // A terminal that cannot show the choices is not a terminal that cannot be read.
+    {
+        var r: std.Io.Reader = .fixed("1\n");
+        var w: std.Io.Writer = .fixed(&.{});
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.WriteFailed, qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = proj_dir,
+            .engine_arg = "builtin",
+            .engine_explicit = false,
+            .builtin_backends = &.{"metal"},
+            .synthetic_host = &host,
+            .picker = .{ .reader = &r, .writer = &w, .is_tty = true },
+            .diag = &diag,
+        }));
+        try std.testing.expectEqualStrings("could not show the choices on the terminal (WriteFailed)", diag.message());
+    }
     {
         var r1 = std.Io.Reader.fixed("2\n");
         var aw1: std.Io.Writer.Allocating = .init(gpa);
