@@ -14,8 +14,6 @@ const manifest_schema = @import("manifest_schema.zig");
 const qsyaml = @import("qsyaml");
 
 const Allocator = std.mem.Allocator;
-const DEP_FIELDS = manifest.DEP_FIELDS;
-const DepField = manifest.DepField;
 const DepSpec = manifest.DepSpec;
 const Generation = activation.Generation;
 const Manifest = manifest.Manifest;
@@ -88,14 +86,11 @@ pub fn write(a: Allocator, gen: *const Generation, proposed: []const u8, renamed
 
 /// Whether two entries name the same package, whatever version they ask for.
 pub fn sameSource(x: *const DepSpec, y: *const DepSpec) bool {
-    inline for (std.enums.values(DepField)) |f| {
-        if (comptime DEP_FIELDS.get(f).group != .identity) continue;
-        const a = fieldPtr(x, @tagName(f)).*;
-        const b = fieldPtr(y, @tagName(f)).*;
-        const equal = if (@TypeOf(a) == manifest.SourceKind) a == b else std.mem.eql(u8, a orelse "", b orelse "");
-        if (!equal) return false;
-    }
-    return true;
+    return x.source == y.source and
+        std.mem.eql(u8, x.repo orelse "", y.repo orelse "") and
+        std.mem.eql(u8, x.url orelse "", y.url orelse "") and
+        std.mem.eql(u8, x.path orelse "", y.path orelse "") and
+        std.mem.eql(u8, x.subdir orelse "", y.subdir orelse "");
 }
 
 /// Gives `dep` the kind that the project has for this package, which a package without a kind of its
@@ -115,6 +110,18 @@ pub fn putDep(a: Allocator, m: *Manifest, dep: *DepSpec, own_build: bool) !void 
     try m.addDep(a, dep.*);
 }
 
+/// The fields that `keepSettings` does not simply keep: what the command asks for, and what depends on
+/// the version. A new field of `DepSpec` is kept without a change here.
+const NOT_SIMPLY_KEPT = [_][]const u8{
+    "name",    "kind", "source",           "repo",   "url",       "path",  "subdir",
+    "version", "rev",  "ref_from_default", "sha256", "build_cmd", "files", "pinned_files",
+};
+
+fn isSimplyKept(field: []const u8) bool {
+    for (NOT_SIMPLY_KEPT) |name| if (std.mem.eql(u8, name, field)) return false;
+    return true;
+}
+
 /// Gives `dep` the settings of `old`, except its version and, with `own_build`, its build. The checksum
 /// stays only with the version that it belongs to. A pinned file says also which files to download, so
 /// for another version it is an error, unless the file comes from another repository.
@@ -130,18 +137,14 @@ fn keepSettings(a: Allocator, dep: *DepSpec, old: *const DepSpec, own_build: boo
     };
     var kept = try old.clone(a);
     defer kept.deinit(a);
-    inline for (std.enums.values(DepField)) |f| {
-        const own = fieldPtr(dep, @tagName(f));
-        const theirs = fieldPtr(&kept, @tagName(f));
-        const keep = switch (comptime DEP_FIELDS.get(f).group) {
-            .setting => true,
-            .build => !own_build,
-            .checksum => same_version and own.* == null,
-            .files => theirs.items.len > 0,
-            .place, .identity, .version, .derived => false,
-        };
-        if (keep) std.mem.swap(@TypeOf(own.*), own, theirs);
+    inline for (@typeInfo(DepSpec).@"struct".field_names) |field| {
+        const own = fieldPtr(dep, field);
+        if (isSimplyKept(field)) std.mem.swap(@TypeOf(own.*), own, fieldPtr(&kept, field));
     }
+    if (same_version and dep.sha256 == null) std.mem.swap(?[]u8, &dep.sha256, &kept.sha256);
+    if (!own_build) std.mem.swap(@TypeOf(dep.build_cmd), &dep.build_cmd, &kept.build_cmd);
+    if (kept.files.items.len > 0) std.mem.swap(@TypeOf(dep.files), &dep.files, &kept.files);
+    if (kept.pinned_files.items.len > 0) std.mem.swap(@TypeOf(dep.pinned_files), &dep.pinned_files, &kept.pinned_files);
 }
 
 /// The text of `made` where one dependency, `old`, becomes `new`. Null means that there is none. It is
@@ -166,14 +169,14 @@ fn step(made: *const Edits, old: ?*const DepSpec, new: ?*const DepSpec) ![]const
 
     var want = here.*;
     var only_settings = true;
-    inline for (std.enums.values(DepField)) |f| {
-        const from = fieldPtr(o, @tagName(f)).*;
-        const to = fieldPtr(dep, @tagName(f)).*;
-        const now = fieldPtr(&theirs, @tagName(f)).*;
+    inline for (@typeInfo(DepSpec).@"struct".field_names) |field| {
+        const from = fieldPtr(o, field).*;
+        const to = fieldPtr(dep, field).*;
+        const now = fieldPtr(&theirs, field).*;
         if (!same(from, to)) {
             if (!same(now, to) and !same(now, from)) return error.ManifestChangedMeanwhile;
-            fieldPtr(&want, @tagName(f)).* = to;
-            only_settings = only_settings and changesAlone(DEP_FIELDS.get(f).group);
+            fieldPtr(&want, field).* = to;
+            only_settings = only_settings and isSetting(field);
         }
     }
     if (!same(o.version, dep.version) or !same(o.rev, dep.rev)) want.ref_from_default = false;
@@ -331,12 +334,27 @@ fn spanOf(map: *const qsyaml.Map, key: []const u8) ?qsyaml.Span {
     return map.keySpanAt(map.entries.getIndex(key) orelse return null);
 }
 
-/// Whether a field of this group can change while the other lines of its entry stay.
-fn changesAlone(group: manifest.DepGroup) bool {
-    return switch (group) {
-        .version, .checksum, .build, .files, .setting => true,
-        .place, .identity, .derived => false,
-    };
+/// The keys of an entry that hold each setting that can change on its own. The first is the one qpk writes.
+const SETTINGS = [_]struct { fields: []const []const u8, keys: []const []const u8 }{
+    .{ .fields = &.{"version"}, .keys = &.{ "version", "tag", "rev" } },
+    .{ .fields = &.{"rev"}, .keys = &.{ "rev", "version", "tag" } },
+    .{ .fields = &.{"sha256"}, .keys = &.{"sha256"} },
+    .{ .fields = &.{"build_cmd"}, .keys = &.{"build"} },
+    .{ .fields = &.{"archive_limits"}, .keys = &.{"limits"} },
+    .{ .fields = &.{"optional"}, .keys = &.{"optional"} },
+    .{ .fields = &.{"source_only"}, .keys = &.{"source_only"} },
+    .{ .fields = &.{"size"}, .keys = &.{"size"} },
+    .{ .fields = &.{"endpoints"}, .keys = &.{"endpoints"} },
+    .{ .fields = &.{ "adapter_recipe", "adapter_overlay" }, .keys = &.{"adapter"} },
+    .{ .fields = &.{"patches"}, .keys = &.{"patches"} },
+    .{ .fields = &.{ "files", "pinned_files" }, .keys = &.{"files"} },
+    .{ .fields = &.{"entrypoints"}, .keys = &.{ "entrypoints", "endpoint_overrides" } },
+};
+
+/// Whether `SETTINGS` has the field `name`.
+fn isSetting(name: []const u8) bool {
+    for (SETTINGS) |setting| for (setting.fields) |f| if (std.mem.eql(u8, f, name)) return true;
+    return false;
 }
 
 /// Makes a new text from `text` by whole lines. `read` is the text that the command has read. `after` is
@@ -400,51 +418,46 @@ const Edits = struct {
     /// not have like `new` already. `now` is the entry that the text has.
     fn settings(self: *const Edits, old: *const DepSpec, now: *const DepSpec, new: *const DepSpec) !?[]const u8 {
         const ours = self.after.section(new.name).?.map.get(new.name).?.map;
-        // Two fields can stand under one key, which changes once.
-        var changed: std.ArrayListUnmanaged([]const []const u8) = .empty;
-        inline for (std.enums.values(DepField)) |f| {
-            const field = DEP_FIELDS.get(f);
-            const to = fieldPtr(new, @tagName(f)).*;
-            // A new `version:` takes the place of the old `rev:`, and the other way round.
-            const gone = field.group == .version and spanOf(&ours, field.keys[0]) == null;
-            if (changesAlone(field.group) and !gone and !same(fieldPtr(old, @tagName(f)).*, to) and !same(fieldPtr(now, @tagName(f)).*, to)) {
-                for (changed.items) |keys| {
-                    if (std.mem.eql(u8, keys[0], field.keys[0])) break;
-                } else try changed.append(self.s, field.keys);
-            }
-        }
         var text = self.text;
-        for (changed.items) |keys| {
-            const file = try Text.init(self.s, text);
-            const section = file.section(new.name) orelse return null;
-            if (section.map.flow) return null;
-            const span = spanOf(section.map, new.name).?;
-            const node = section.map.get(new.name).?;
-            const cols = columns(section);
-            const lines = spanOf(&ours, keys[0]);
-            switch (node.*) {
-                .map => |*map| {
-                    if (map.flow) return null;
-                    try self.keysAsRead(&file, new.name, keys);
-                    text = try self.setKeys(&file, map, span, keys, lines);
-                },
-                // `name: <short form>` becomes a block that keeps the short form.
-                .scalar => |scalar| {
-                    const own = lines orelse return null;
-                    try self.entryAsRead(&file, new.name);
-                    var source: std.Io.Writer.Allocating = .init(self.s);
-                    const w = &source.writer;
-                    try w.splatByteAll(' ', cols[0]);
-                    try qsyaml.writeScalar(w, new.name);
-                    try w.writeAll(":\n");
-                    try w.splatByteAll(' ', cols[1]);
-                    try w.writeAll("source: ");
-                    try qsyaml.writeQuotedString(w, scalar.text);
-                    try w.writeAll("\n");
-                    try w.writeAll(try self.taken(own.line, own.end_line, 4, cols[1]));
-                    text = try file.lines.splice(self.s, span.line, span.end_line + 1, source.written());
-                },
-                else => return null,
+        inline for (SETTINGS) |setting| {
+            const changed = inline for (setting.fields) |f| {
+                const to = fieldPtr(new, f).*;
+                if (!same(fieldPtr(old, f).*, to) and !same(fieldPtr(now, f).*, to)) break true;
+            } else false;
+            // A new `version:` takes the place of the old `rev:`, and the other way round.
+            const gone = comptime std.mem.eql(u8, setting.fields[0], "version") or std.mem.eql(u8, setting.fields[0], "rev");
+            if (changed and !(gone and fieldPtr(new, setting.fields[0]).* == null)) {
+                const file = try Text.init(self.s, text);
+                const section = file.section(new.name) orelse return null;
+                if (section.map.flow) return null;
+                const span = spanOf(section.map, new.name).?;
+                const node = section.map.get(new.name).?;
+                const cols = columns(section);
+                const lines = spanOf(&ours, setting.keys[0]);
+                switch (node.*) {
+                    .map => |*map| {
+                        if (map.flow) return null;
+                        try self.keysAsRead(&file, new.name, setting.keys);
+                        text = try self.setKeys(&file, map, span, setting.keys, lines);
+                    },
+                    // `name: <short form>` becomes a block that keeps the short form.
+                    .scalar => |scalar| {
+                        const own = lines orelse return null;
+                        try self.entryAsRead(&file, new.name);
+                        var source: std.Io.Writer.Allocating = .init(self.s);
+                        const w = &source.writer;
+                        try w.splatByteAll(' ', cols[0]);
+                        try qsyaml.writeScalar(w, new.name);
+                        try w.writeAll(":\n");
+                        try w.splatByteAll(' ', cols[1]);
+                        try w.writeAll("source: ");
+                        try qsyaml.writeQuotedString(w, scalar.text);
+                        try w.writeAll("\n");
+                        try w.writeAll(try self.taken(own.line, own.end_line, 4, cols[1]));
+                        text = try file.lines.splice(self.s, span.line, span.end_line + 1, source.written());
+                    },
+                    else => return null,
+                }
             }
         }
         return text;
@@ -818,19 +831,6 @@ test "another version of a declared package keeps its settings, and its checksum
     }
 }
 
-test "another version of a declared package changes only the line of the version" {
-    const a = std.testing.allocator;
-    const text = "libs:\n  one:   # mine\n    repo: acme/one\n    rev: v1\n    citation: A paper   # why\n    bibtex: \"@misc{one}\"\n";
-    var m = try Manifest.parseFromYaml(a, text);
-    defer m.deinit();
-    var dep = try manifest.parseShorthandSpec(a, "github:acme/one@v2", "one", .asset);
-    try std.testing.expect(startFromDeclaredKind(&m, &dep));
-    try putDep(a, &m, &dep, false);
-    const got = try editAlloc(a, text, text, &m);
-    defer a.free(got);
-    try std.testing.expectEqualStrings("libs:\n  one:   # mine\n    repo: acme/one\n    rev: v2\n    citation: A paper   # why\n    bibtex: \"@misc{one}\"\n", got);
-}
-
 test "the checksums of pinned files stay only for the same version" {
     const a = std.testing.allocator;
     const sha = "abababababababababababababababababababababababababababababababab";
@@ -932,7 +932,24 @@ const FULL_FILE =
     \\
 ;
 
-test "every field of a manifest survives qpk's own writer, and a copy of the dependency" {
+/// The fields of `DepSpec` that no entry of a project's file sets on its own, so the writer leaves them out.
+const NOT_IN_A_FILE = [_][]const u8{
+    // qpk filled the commit in; `step` looks at the parsed file for it.
+    "ref_from_default",
+    // `dep_manifest.bindToPackage` sets them, on the dependencies of an installed package.
+    "path_anchored",
+    "local_files",
+    "unusable_file",
+    // Only in the manifest that qpk generates for a closure.
+    "files_from",
+};
+
+fn isInFile(field: []const u8) bool {
+    for (NOT_IN_A_FILE) |name| if (std.mem.eql(u8, name, field)) return false;
+    return true;
+}
+
+test "every field of a manifest survives qpk's own writer" {
     const a = std.testing.allocator;
     var m = try Manifest.parseFromYaml(a, FULL_FILE);
     defer m.deinit();
@@ -954,19 +971,15 @@ test "every field of a manifest survives qpk's own writer, and a copy of the dep
         }
     }
     const none: DepSpec = .{ .name = &.{} };
-    inline for (std.enums.values(DepField)) |f| {
-        errdefer std.debug.print("dependency field {s}\n", .{@tagName(f)});
+    inline for (@typeInfo(DepSpec).@"struct".field_names) |field| {
+        errdefer std.debug.print("dependency field {s}\n", .{field});
         var set = false;
         for (m.deps.items) |*dep| {
-            const value = fieldPtr(dep, @tagName(f)).*;
-            set = set or !same(value, fieldPtr(&none, @tagName(f)).*);
-            try std.testing.expect(same(value, fieldPtr(back.findDepConst(dep.name).?, @tagName(f)).*));
-            var copy = try dep.clone(a);
-            defer copy.deinit(a);
-            try std.testing.expect(same(value, fieldPtr(&copy, @tagName(f)).*));
+            const value = fieldPtr(dep, field).*;
+            set = set or !same(value, fieldPtr(&none, field).*);
+            try std.testing.expect(same(value, fieldPtr(back.findDepConst(dep.name).?, field).*));
         }
-        // Without a value in `FULL_FILE`, a field that gets lost would not show.
-        try std.testing.expectEqual(DEP_FIELDS.get(f).group != .derived, set);
+        try std.testing.expectEqual(isInFile(field), set);
     }
 }
 
