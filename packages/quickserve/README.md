@@ -7,7 +7,7 @@ quickserve is a server for language models, and `qsrv` is its command. It loads 
 Use it to serve a model on your own machine. You need two things:
 
 - An **engine**: the shared library that runs the model on your GPU.
-- A **weight pack**: a folder with the weights of the model, its `tokenizer.json` and usually a chat template.
+- A **weight pack**: a folder with the weights of the model, its `tokenizer.json` and usually a chat template. Instead of `tokenizer.json` it can have `tiktoken.model`, if `tokenizer_config.json` beside it has `pretokenize_regex` and `added_tokens_decoder`.
 
 Do not use it in these cases:
 
@@ -94,7 +94,7 @@ Install an engine and a weight pack into a project folder with [`qpk`](../quickp
 
 | Route | What it does |
 | --- | --- |
-| `POST /v1/chat/completions` | Answers a chat. It needs a chat template, from the weight pack or from `--chat-template <file>`. |
+| `POST /v1/chat/completions` | Answers a chat. It needs a [chat template](#how-it-works). |
 | `POST /v1/completions` | Continues a text. |
 | `GET /v1/models` | Names the loaded model. |
 | `GET /v1/models/{id}` | Describes the loaded model, if `{id}` is its name. Another name gets status 404. |
@@ -117,6 +117,8 @@ flowchart LR
 **Weight pack.** `qsrv` uses the folder or package in `--model`. Without this option, it uses the one that the recipe names, and then the one in `.quickpack/weights/`.
 
 If several of them fit, `qsrv` asks you on a terminal. In a script it stops and lists them.
+
+**Chat template.** It turns the messages of a chat into the text that the model reads. `qsrv` uses the file in `--chat-template`. Without this option, it uses the template of the weight pack, and if the pack has none, the file `chat_template.jinja` of the engine package. The start line `chat template: …` says which one it uses. `qsrv` has no template of its own.
 
 **Recipe.** A recipe is a YAML file with settings for one kind of device, for example the context length. `qsrv` picks the recipe that fits the computer. Recipes come from the engine package and from the folder `recipes/` of your project. A command option replaces the value from a recipe. [RECIPES.md](RECIPES.md) shows how to write one and lists every setting.
 
@@ -141,6 +143,9 @@ When the server does not start:
 | `port 8080 is already in use …` | Stop the other server, or pass `--port <port>`. If you have just stopped a `qsrv`, try again after about 30 seconds. |
 | `no --model specified and no '.quickpack/' store found` | Pass `--model <dir>`, or start `qsrv` in a `qpk` project. |
 | `weight directory '…' is missing tokenizer.json` | Add the file `tokenizer.json` of the model to the weight pack. |
+| `tiktoken.model needs …` | `tokenizer_config.json` does not say how to use `tiktoken.model`. Add the `tokenizer.json` of the model to the weight pack. |
+| `the model has no chat template …` | `qsrv` runs, but chat requests get the status 501. Start it with `--chat-template <file>`, or use `/v1/completions`. |
+| `failed to open the chat template 'chat_template.jinja' of the engine package '…'` | The file is there, but `qsrv` cannot use it. Report it to the author of the engine. Until then, pass `--chat-template <file>`. |
 | `unknown engine option "…"; the engine accepts: …`, `engine option "…" must be …` | Correct the option. The end of the message says which recipe or option set it. |
 | `engine '…' has an invalid option list …` | The engine library is faulty. Report it to its author. |
 | `qs_engine_v2: unsupported Open.options_json key` | The engine has no option of that name. Remove it from `--engine-options`, or from `engine_options` in the recipe. |
@@ -159,7 +164,7 @@ When a request fails, the body contains an `error` object with a message:
 | 429 | The queue of the engine is full. Send the request again later. |
 | 431 | The request line and headers do not fit in 16 KiB. `qsrv` closes the connection. |
 | 500 | The engine failed, the server ran out of memory, or a forced `tool_choice` was not fulfilled (`tool_choice_unfulfilled`). |
-| 501 | The weight pack has no chat template. Pass `--chat-template <file>` or use `/v1/completions`. |
+| 501 | Neither the weight pack nor the engine package has a chat template. Pass `--chat-template <file>` or use `/v1/completions`. |
 | 503 | The server is stopping, or more than `--max-connections` clients are connected, by default 32. |
 
 If `qsrv` cannot read the whole body of a request, it sends the error and closes the connection.

@@ -873,7 +873,7 @@ pub const HttpServer = struct {
                 .unavailable => {
                     openai.respondError(req, arena, .{
                         .status = .not_implemented,
-                        .message = "no chat template is available for this model; use /v1/completions",
+                        .message = tokenizer.NO_CHAT_TEMPLATE,
                         .err_type = "invalid_request_error",
                         .code = "template_engine_unavailable",
                     });
