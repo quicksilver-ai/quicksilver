@@ -244,6 +244,22 @@ static void f_sdpa_masked_vec(const row *r) {
     if(use_sinks) release(sinks);
 }
 
+// One query token per row of a left-padded batch: k, v are (B,H,SK,D) (seeds[0], seeds[2]), q is (B,H,1,D) (seeds[1]).
+// The bool mask (B,1,1,SK) broadcasts over the heads; row b masks its first b*param columns.
+// FORM: sdpa_left_padded seeds=3 rank=4..4 param=int
+static void f_sdpa_left_padded(const row *r) {
+    const int *d=r->dims;
+    int sk=d[2], mdims[4]={d[0],1,1,sk};
+    mlx_array k=signed_in(r,0), v=signed_in(r,2);
+    mlx_array q=make_with(r->dt,(int[]){d[0],d[1],1,d[3]},4,r->seeds[1],signed_value);
+    unsigned char *bdata=malloc((size_t)d[0]*(size_t)sk);
+    for(int b=0;b<d[0];b++) for(int c=0;c<sk;c++) bdata[b*sk+c]=c>=b*r->param;
+    mlx_array mask=mlx_array_new_data(bdata,mdims,4,MLX_BOOL);
+    free(bdata);
+    RUN(sdpa_call(q,k,v,.125f,"array",mask,none,false));
+    release(q); release(k); release(v); release(mask);
+}
+
 // Sliding-window causal vector/2-pass SDPA: k, v are (B,HKV,SK,D) (seeds[0], seeds[2]);
 // gqa=2, sq=2, window_size=param, causal="causal". Compared bit-for-bit against stock's window call.
 // FORM: sdpa_window_vec seeds=3 rank=4..4 param=int
