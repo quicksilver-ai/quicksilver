@@ -39,7 +39,7 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
 | `qpk resolve [dep] [--endpoint <metal\|cuda\|cpu>]` | Resolve per-endpoint module entrypoint (`endpoint`, `library`, `symbol`, `shutdown_symbol`, `build`) via hierarchical fallback |
 | `qpk inspect [target] [--format json\|md] [--header <path>] [--endpoint <ep>]` | Inspect a project, installed package, or standalone `.dylib`/`.so` for exported C ABI binding points (including built-in Quicksilver contracts such as `qs_engine_plugin_init_v2`, `qs_engine_options_schema_v1`, and `qs_backend_plugin_init_v3`) + C header signatures & doc comments (pure-Zig Mach-O 64/Fat + ELF 64 parser; zero `dlopen`/`nm`; pipe-safe JSON `quickpack.inspect.v1` on stdout by default, or `--format md`) |
 | `qpk scan [path]` | **MANDATORY**: Run the built-in paranoid static supply-chain scanner over `.quickpack/` or a target path |
-| `qpk verify` | Verify every file in `.quickpack/` against `quickpack.lock` SHA-256 digests |
+| `qpk verify` | Verify every file in `.quickpack/` against `quickpack.lock` SHA-256 digests. The lock has no digest of what a build made: files of a package that qpk built are compared with the unsigned receipt in `.quickpack/`, which shows later changes but does not prove where the files come from |
 | `qpk run <script> [-- args...]` | Run a `scripts:` entry with `pre<script>`/`post<script>` hooks and `.quickpack` + endpoint env injected |
 | `qpk skill [print\|install [--global\|--local]]` | Print or install this `quickpack` agent skill |
 | `qpk config get\|list`, `qpk config set\|unset [--local]` | Publisher signing settings `publish.signing_key` (an SSH key) and `publish.sign`; `set`/`unset` write user-global settings, or repo-local ones with `--local` |

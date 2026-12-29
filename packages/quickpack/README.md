@@ -111,7 +111,7 @@ In a project, `qpk add` only downloads. If a package has a build command, run `q
 | `qpk install` | Installs and builds what the lock names, without optional weights. A Git branch, tag or range that the lock does not name stops it with `UnboundEdge`. Run `qpk lock` first. |
 | `qpk install --weight <name>` | Installs weights that the project marks as optional. `qpk uninstall --weight <name>` removes them again. |
 | `qpk update` | Moves to the newest versions that the list allows. It keeps the builds of unchanged packages and names the others. Run `qpk install` afterwards to build them. |
-| `qpk verify` | Compares the installed files with the lock, for this kind of computer. |
+| `qpk verify` | Compares the installed files with the lock, for this kind of computer. For a package that qpk built, it compares them with the record that qpk wrote into `.quickpack/` after the build. |
 | `qpk approve <name>` | Allows the build command of one package. |
 | `qpk --version` | Prints the version, and the commit that `qpk` was built from. |
 | `qpk run <script>` | Runs a command from the `scripts` part of `quickpack.yaml`. |

@@ -4408,21 +4408,21 @@ fn checkCheckout(
     var set: one_tree.PathSet = .init(a);
     defer set.deinit();
     var found = paths.len == 0;
-    var other_case: ?[]const u8 = null;
+    var other_case: ?struct { name: []const u8, path: []const u8 } = null;
     var it = std.mem.tokenizeScalar(u8, names_res.stdout, 0);
     while (it.next()) |name| {
         var touched = paths.len == 0;
         for (paths) |path| {
             if (!one_tree.touches(name, path)) continue;
             touched = true;
-            if (isSameOrInside(name, path)) found = true else other_case = name;
+            if (isSameOrInside(name, path)) found = true else other_case = .{ .name = name, .path = path };
         }
         if (touched) try set.add(name);
     }
     if (!found) {
         // The copy of the package reports a folder that the commit does not have.
-        const name = other_case orelse return;
-        std.debug.print("qpk: the commit has '{f}', but not '{f}'\n", .{ manifest.ScreenText{ .text = name }, manifest.ScreenText{ .text = subdir } });
+        const twin = other_case orelse return;
+        std.debug.print("qpk: the commit has '{f}', but not '{f}'\n", .{ manifest.ScreenText{ .text = twin.name }, manifest.ScreenText{ .text = twin.path } });
         return FetchError.SubdirNotFound;
     }
     if (set.count() == 0) return;
@@ -9421,6 +9421,22 @@ fn storeHasExtraPackages(
     return false;
 }
 
+/// For an install that finds everything in place: refuses packages in the store `root` that `sec` does
+/// not name, as `verifySection` does.
+pub fn refuseExtraPackages(a: Allocator, root: []const u8, sec: *const manifest.LockSection, cmd: []const u8) !void {
+    var opened_st = try store.Store.openRoot(a, root);
+    defer opened_st.deinit(a);
+    const st = switch (opened_st) {
+        .ok => |*s| s,
+        .missing => return,
+        .wrong_type => return error.PathEscape,
+        .unreadable => return error.IoFailed,
+    };
+    if (!try storeHasExtraPackages(a, st, sec.entries.items, sec.os, true)) return;
+    std.debug.print("{s}: {s} holds files that the lock does not name; run `qpk install`\n", .{ cmd, root });
+    return error.HashMismatch;
+}
+
 /// Returns true iff the live `.quickpack` store matches `entries` (no packages outside
 /// `entries`, and every entry in `entries` is present with matching tree digest). Used by
 /// `installTransactional` so a filtered write (`add`/`update`/`remove`) targeting another
@@ -9477,6 +9493,28 @@ fn dropLeftoversAtTop(a: Allocator, stage: []const u8) FetchError!void {
         defer a.free(name);
         _ = fsopen.removeTreeAt(a, dir.fd, name) catch |err| return hashMapFsErr(err);
     }
+}
+
+test "error-path: refuseExtraPackages" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/store", .{&tmp.sub_path});
+    defer gpa.free(root);
+    var sec = try manifest.LockSection.initCopy(gpa, "cpu/linux/x86_64", "cpu", "linux", "x86_64");
+    defer sec.deinit(gpa);
+    try refuseExtraPackages(gpa, root, &sec, "qpk install");
+    try tmp.dir.createDirPath(io, "store/libs");
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, dir: []const u8, s: *const manifest.LockSection) !void {
+            try refuseExtraPackages(a, dir, s, "qpk install");
+        }
+    }.body, .{ root, &sec });
+    try std.testing.expect(runs >= 2);
+    try tmp.dir.createDirPath(io, "store/libs/stray");
+    try std.testing.expectError(error.HashMismatch, refuseExtraPackages(gpa, root, &sec, "qpk install"));
 }
 
 test "error-path: leftoverAtTop, dropLeftoversAtTop" {

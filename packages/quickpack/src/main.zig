@@ -907,7 +907,10 @@ fn runInstallWithGen(
         }
     }
     const locked_mode = (frozen or offline) and opts.weight_name == null;
-    if (locked_mode and (allow_update or has_args)) return error.InvalidArgs;
+    if (locked_mode and (allow_update or has_args)) {
+        std.debug.print("qpk install: {s} installs exactly what {s} has and takes no package names\n", .{ if (frozen) "--frozen" else "--offline", manifest.LOCK_FILE });
+        return error.InvalidArgs;
+    }
     const reader_cmd: lock_reader.Command = switch (mode) {
         .install => if (request != null) .approve else if (locked_mode) .install_locked else .install,
         .lock => .lock,
@@ -1071,7 +1074,9 @@ fn runInstallWithGen(
         switch (replay) {
             .warm => {
                 if (!opts.rebuild) {
-                    try fetcher.runtimeLibrariesForSectionCmd(allocator, manifest.STORE_DIR, fm.section, "qpk install");
+                    const live = manifest.STORE_DIR;
+                    try fetcher.refuseExtraPackages(allocator, live, fm.section, "qpk install");
+                    try fetcher.runtimeLibrariesForSectionCmd(allocator, live, fm.section, "qpk install");
                     std.debug.print("qpk: verified {d} locked packages from local store\n", .{fm.section.entries.items.len});
                     return;
                 }
