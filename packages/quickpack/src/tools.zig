@@ -816,6 +816,152 @@ fn appendParentGitConfig(
     }
 }
 
+/// Every value of the user's shell that reaches a build. The environment of the build is made from it,
+/// so a value that is not in here does not reach a build.
+pub const BuildShell = struct {
+    path: []const u8,
+    vars: [VARS.len]?[]const u8,
+    git: std.ArrayListUnmanaged(ExtraEnvPair) = .empty,
+
+    pub const VARS = [_][:0]const u8{ "GIT_ALLOW_PROTOCOL", "DEVELOPER_DIR" };
+
+    pub fn read(a: Allocator, lookup: EnvLookup) Error!BuildShell {
+        // `main.zig` always gives a PATH. The fallback is for unit tests.
+        var out: BuildShell = .{ .path = lookup.get("PATH") orelse "/usr/bin:/bin", .vars = undefined };
+        errdefer out.deinit(a);
+        for (VARS, &out.vars) |name, *value| value.* = lookup.get(name);
+        // An empty GIT_ALLOW_PROTOCOL allows no protocol. An empty DEVELOPER_DIR says nothing.
+        if (out.vars[1]) |dir| if (dir.len == 0) {
+            out.vars[1] = null;
+        };
+        try appendParentGitConfig(a, lookup, &out.git);
+        return out;
+    }
+
+    pub fn deinit(self: *BuildShell, a: Allocator) void {
+        self.git.deinit(a);
+    }
+};
+
+/// A git setting without its credentials. Only this form goes into a build key, a receipt or a message.
+pub const CleanGitSetting = struct {
+    name: []u8,
+    /// Null if the value itself is a credential.
+    value: ?[]u8,
+
+    pub fn deinit(self: CleanGitSetting, a: Allocator) void {
+        a.free(self.name);
+        if (self.value) |v| a.free(v);
+    }
+};
+
+pub fn cleanGitSettingAlloc(a: Allocator, setting: ExtraEnvPair) Allocator.Error!CleanGitSetting {
+    const name = try withoutUserinfoAlloc(a, setting.key, false);
+    errdefer a.free(name);
+    if (isCredentialSetting(setting.key)) return .{ .name = name, .value = null };
+    const last = lastPartOf(setting.key);
+    return .{ .name = name, .value = try withoutUserinfoAlloc(a, setting.value, std.ascii.eqlIgnoreCase(last, "proxy")) };
+}
+
+fn lastPartOf(name: []const u8) []const u8 {
+    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return name;
+    return name[dot + 1 ..];
+}
+
+/// Git ignores the case of the first and the last part of a setting's name.
+fn isCredentialSetting(name: []const u8) bool {
+    const first = name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
+    if (std.ascii.eqlIgnoreCase(first, "credential")) return true;
+    const last = lastPartOf(name);
+    for ([_][]const u8{ "extraHeader", "smtpPass", "pass" }) |secret| {
+        if (std.ascii.eqlIgnoreCase(last, secret)) return true;
+    }
+    return false;
+}
+
+/// Copies `text` without the user and the password of each URL in it. A proxy may have no `scheme://`:
+/// with `bare_host`, such a text counts as a URL from its start.
+fn withoutUserinfoAlloc(a: Allocator, text: []const u8, bare_host: bool) Allocator.Error![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(a);
+    var rest = text;
+    var at_host = bare_host and std.mem.indexOf(u8, text, "://") == null;
+    while (true) {
+        if (!at_host) {
+            const scheme = std.mem.indexOf(u8, rest, "://") orelse break;
+            try out.appendSlice(a, rest[0 .. scheme + 3]);
+            rest = rest[scheme + 3 ..];
+        }
+        at_host = false;
+        const end = std.mem.indexOfAny(u8, rest, "/?# \t\r\n") orelse rest.len;
+        if (std.mem.lastIndexOfScalar(u8, rest[0..end], '@')) |at| rest = rest[at + 1 ..];
+    }
+    try out.appendSlice(a, rest);
+    return out.toOwnedSlice(a);
+}
+
+test "error-path: BuildShell.read" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator) !void {
+            var map: std.StringHashMapUnmanaged([]const u8) = .empty;
+            defer map.deinit(a);
+            for ([_][2][]const u8{
+                .{ "PATH", "/opt/bin" },          .{ "DEVELOPER_DIR", "/Xcode" },
+                .{ "GIT_ALLOW_PROTOCOL", "" },    .{ "GIT_CONFIG_COUNT", "1" },
+                .{ "GIT_CONFIG_KEY_0", "a.b" },   .{ "GIT_CONFIG_VALUE_0", "c" },
+                .{ "ZIG_LOCAL_CACHE_DIR", "/z" }, .{ "HOME", "/home/me" },
+            }) |kv| try map.put(a, kv[0], kv[1]);
+            var shell = try BuildShell.read(a, .fromMap(&map));
+            defer shell.deinit(a);
+            try std.testing.expectEqualStrings("/opt/bin", shell.path);
+            try std.testing.expectEqualStrings("", shell.vars[0].?);
+            try std.testing.expectEqualStrings("/Xcode", shell.vars[1].?);
+            try std.testing.expectEqual(@as(usize, 1), shell.git.items.len);
+            try std.testing.expectEqualStrings("a.b", shell.git.items[0].key);
+            try std.testing.expectEqualStrings("c", shell.git.items[0].value);
+
+            try map.put(a, "DEVELOPER_DIR", "");
+            var none = try BuildShell.read(a, .fromMap(&map));
+            defer none.deinit(a);
+            try std.testing.expect(none.vars[1] == null);
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: cleanGitSettingAlloc, withoutUserinfoAlloc" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator) !void {
+            for ([_]struct { key: []const u8, value: []const u8, name: []const u8, clean: ?[]const u8 }{
+                .{ .key = "url.https://me:SECRET@host/.insteadOf", .value = "https://github.com/", .name = "url.https://host/.insteadOf", .clean = "https://github.com/" },
+                .{ .key = "url.https://me:SECRET@.insteadOf", .value = "https://", .name = "url.https://.insteadOf", .clean = "https://" },
+                .{ .key = "url.https://host/.insteadOf", .value = "https://SECRET@github.com/a@b", .name = "url.https://host/.insteadOf", .clean = "https://github.com/a@b" },
+                .{ .key = "http.proxy", .value = "http://me:SE@CRET@proxy:3128", .name = "http.proxy", .clean = "http://proxy:3128" },
+                .{ .key = "http.Proxy", .value = "me:SECRET@proxy:3128", .name = "http.Proxy", .clean = "proxy:3128" },
+                .{ .key = "remote.origin.url", .value = "https://me:SECRET@host", .name = "remote.origin.url", .clean = "https://host" },
+                .{ .key = "http.extraHeader", .value = "Authorization: SECRET", .name = "http.extraHeader", .clean = null },
+                .{ .key = "http.https://me:SECRET@host/.extraheader", .value = "Authorization: SECRET", .name = "http.https://host/.extraheader", .clean = null },
+                .{ .key = "Credential.https://host.helper", .value = "!echo SECRET", .name = "Credential.https://host.helper", .clean = null },
+                .{ .key = "url.file:///tmp/a@b.insteadOf", .value = "git@github.com:org/", .name = "url.file:///tmp/a@b.insteadOf", .clean = "git@github.com:org/" },
+                .{ .key = "core.autocrlf", .value = "false", .name = "core.autocrlf", .clean = "false" },
+            }) |row| {
+                const got = try cleanGitSettingAlloc(a, .{ .key = row.key, .value = row.value });
+                defer got.deinit(a);
+                try std.testing.expectEqualStrings(row.name, got.name);
+                if (row.clean) |want| {
+                    try std.testing.expectEqualStrings(want, got.value orelse return error.ValueDropped);
+                } else try std.testing.expect(got.value == null);
+            }
+            const two = try withoutUserinfoAlloc(a, "https://me:SECRET@one http://SECRET@two/x", false);
+            defer a.free(two);
+            try std.testing.expectEqualStrings("https://one http://two/x", two);
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
+}
+
 fn writeGitConfigEntries(env: *std.process.Environ.Map, entries: []const ExtraEnvPair) Error!void {
     if (entries.len == 0) return;
     var cbuf: [32]u8 = undefined;
@@ -928,22 +1074,13 @@ fn buildChildEnv(
             try copyAllowlistedKeys(&env, args.env_lookup, &.{ "SSH_AUTH_SOCK", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE", "DISPLAY" });
         },
         .build => {
-            // Unreachable fallback in production (`main.zig` always binds `path_override = env_cfg.get(.path)`).
-            const path_val = args.env_lookup.get("PATH") orelse "/usr/bin:/bin";
-            try env.put("PATH", path_val);
-            if (args.env_lookup.get("GIT_ALLOW_PROTOCOL")) |proto| {
-                try env.put("GIT_ALLOW_PROTOCOL", proto);
-            }
-            if (args.env_lookup.get("DEVELOPER_DIR")) |dev_dir| {
-                if (dev_dir.len > 0) try env.put("DEVELOPER_DIR", dev_dir);
-            }
+            var user = try BuildShell.read(allocator, args.env_lookup);
+            defer user.deinit(allocator);
+            try env.put("PATH", user.path);
+            for (BuildShell.VARS, user.vars) |name, value| if (value) |v| try env.put(name, v);
 
-            // Collect allowlisted parent GIT_CONFIG_* entries first, refuse any GIT_CONFIG_*
-            // key from extra_env (recipe/overlay), and append qpk's 4 hardening keys LAST.
-            var git_cfg: std.ArrayListUnmanaged(ExtraEnvPair) = .empty;
-            defer git_cfg.deinit(allocator);
-            try appendParentGitConfig(allocator, args.env_lookup, &git_cfg);
-
+            // The user's GIT_CONFIG_* entries come first, any GIT_CONFIG_* key from extra_env
+            // (recipe/overlay) is refused, and qpk's 4 hardening keys come LAST.
             for (args.extra_env) |pair| {
                 if (std.mem.eql(u8, pair.key, declaration.HF_TOKEN_VAR)) continue;
                 if (std.mem.eql(u8, pair.key, "GIT_CEILING_DIRECTORIES")) continue;
@@ -954,8 +1091,8 @@ fn buildChildEnv(
                 try env.put(pair.key, pair.value);
             }
 
-            try git_cfg.appendSlice(allocator, &GIT_HARDENING_KV);
-            try writeGitConfigEntries(&env, git_cfg.items);
+            try user.git.appendSlice(allocator, &GIT_HARDENING_KV);
+            try writeGitConfigEntries(&env, user.git.items);
             try env.put("GIT_TERMINAL_PROMPT", "0");
 
             if (args.ceiling_dir) |cdir| {
