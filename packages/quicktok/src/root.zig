@@ -23,6 +23,7 @@ const quickformats = @import("quickformats");
 const mlx_serve_text = @import("mlx_serve_text");
 
 pub const normalize = @import("normalize.zig");
+pub const template_family = @import("template_family.zig");
 pub const diag = @import("diag.zig");
 pub const tools = @import("tools.zig");
 const decode_stream = @import("decode_stream.zig");
@@ -2776,7 +2777,8 @@ pub const Template = struct {
             diag.set("render input must be a JSON object");
             return error.InvalidArg;
         }
-        const req_obj = req_val.object;
+        var req_obj = req_val.object;
+        try normalize.fitTemplate(aa, &req_obj, self.source_bytes);
 
         const messages_val = req_obj.get("messages") orelse {
             diag.set("normalized request missing 'messages'");
@@ -2904,6 +2906,7 @@ pub const Template = struct {
 test {
     _ = tools;
     _ = decode_stream;
+    _ = normalize;
 }
 
 test "error-path: Tokenizer.appendTokenText, appendUtf8Lossy" {

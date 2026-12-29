@@ -101,6 +101,8 @@ Install an engine and a weight pack into a project folder with [`qpk`](../quickp
 | `POST /tokenize` | Returns the token ids of the text in `content` as `{"tokens":[…]}`. `add_special` (default `true`) adds the special tokens of the tokenizer. |
 | `GET /health` | Returns `{"status":"ok"}`, or status 503 while the server stops. It never asks for the API key. |
 
+A chat request can name how much the model thinks: `"reasoning_effort"` (for example `"low"`, `"high"` or `"none"`) and `"enable_thinking"` (`true` or `false`). `qsrv` gives them to the chat template in the words that it knows. They win over the same names in `chat_template_kwargs`, which go to the template as they are. Without any of them, the template decides.
+
 ## How it works
 
 ```mermaid

@@ -1966,6 +1966,109 @@ test "quicktok: a message without content or reasoning renders where the templat
     }
 }
 
+test "quicktok: only a template that raises without them gets the missing keys of a tool" {
+    const gpa = std.testing.allocator;
+    const request =
+        \\{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}]}
+    ;
+    const cases = [_][2][]const u8{
+        // Muse 1.0
+        .{
+            "{%- for tool in tools %}{%- set fn = tool.function %}{{ (fn.name | tojson) + (fn.description | tojson) + (fn.parameters | tojson) }}{%- endfor %}",
+            "\"f\"\"\"{\"type\": \"object\", \"properties\": {}}",
+        },
+        .{ "{{ tools | tojson }}", "[{\"type\": \"function\", \"function\": {\"name\": \"f\"}}]" },
+    };
+    for (cases) |case| {
+        var template = try qt.Template.open(gpa, case[0], null);
+        defer template.deinit();
+        const rendered = try template.renderAlloc(gpa, request, null);
+        defer gpa.free(rendered);
+        try std.testing.expectEqualStrings(case[1], rendered);
+    }
+}
+
+test "quicktok: top-level enable_thinking and reasoning_effort reach the template" {
+    const gpa = std.testing.allocator;
+    const print = "{{ enable_thinking | default('-') }},{{ reasoning_effort | default('-') }}";
+    const qwen38 = print ++ "{# 'xhigh' #}";
+    const qwen38_always = qwen38 ++ "{# Disabling thinking is not supported #}";
+    const cases = [_]struct { template: []const u8, fields: []const u8, want: []const u8 }{
+        // The template's defaults stay when the request names nothing, and kwargs stay as they are.
+        .{ .template = qwen38, .fields = "", .want = "-,-" },
+        .{ .template = qwen38, .fields = ",\"enable_thinking\":null,\"reasoning_effort\":null", .want = "-,-" },
+        .{ .template = qwen38, .fields = ",\"chat_template_kwargs\":{\"reasoning_effort\":\"high\"}", .want = "-,high" },
+        .{ .template = qwen38, .fields = ",\"enable_thinking\":true", .want = "True,-" },
+        .{ .template = qwen38, .fields = ",\"enable_thinking\":false", .want = "False,low" },
+        .{ .template = qwen38_always, .fields = ",\"enable_thinking\":false", .want = "True,low" },
+        .{ .template = qwen38, .fields = ",\"reasoning_effort\":\"high\"", .want = "True,xhigh" },
+        .{ .template = qwen38, .fields = ",\"reasoning_effort\":\"none\"", .want = "False,low" },
+        // Each field wins over the same one in chat_template_kwargs, in both orders.
+        .{ .template = qwen38, .fields = ",\"enable_thinking\":true,\"chat_template_kwargs\":{\"enable_thinking\":false}", .want = "True,-" },
+        .{ .template = qwen38, .fields = ",\"chat_template_kwargs\":{\"enable_thinking\":true},\"enable_thinking\":false", .want = "False,low" },
+        .{ .template = qwen38, .fields = ",\"reasoning_effort\":\"low\",\"chat_template_kwargs\":{\"reasoning_effort\":\"medium\"}", .want = "True,low" },
+        .{ .template = qwen38, .fields = ",\"chat_template_kwargs\":{\"reasoning_effort\":\"low\"},\"reasoning_effort\":\"medium\"", .want = "True,medium" },
+        .{ .template = "{{ thinking_mode }}", .fields = ",\"enable_thinking\":true", .want = "thinking" },
+        .{ .template = "{{ reasoning_strength }}", .fields = ",\"reasoning_effort\":\"minimal\"", .want = "low" },
+    };
+    for (cases) |case| {
+        const request = try std.fmt.allocPrint(gpa, "{{\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]{s}}}", .{case.fields});
+        defer gpa.free(request);
+        // A request may be normalized before it is rendered.
+        const norm = try qt.normalizeChatRequestAlloc(gpa, request);
+        defer gpa.free(norm);
+        var template = try qt.Template.open(gpa, case.template, null);
+        defer template.deinit();
+        for ([_][]const u8{ request, norm }) |body| {
+            const rendered = try template.renderAlloc(gpa, body, null);
+            defer gpa.free(rendered);
+            try std.testing.expectEqualStrings(case.want, rendered);
+        }
+    }
+    for ([_][]const u8{ "\"enable_thinking\":\"yes\"", "\"reasoning_effort\":3" }) |field| {
+        const request = try std.fmt.allocPrint(gpa, "{{\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}],{s}}}", .{field});
+        defer gpa.free(request);
+        try std.testing.expectError(error.InvalidArg, qt.normalizeChatRequestAlloc(gpa, request));
+    }
+}
+
+test "quicktok: the effort words of each family of templates" {
+    const words = [_]?[]const u8{ null, "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "other" };
+    const cases = [_]struct { template: []const u8, on: [words.len][]const u8, off: []const u8 }{
+        .{ .template = "'ifm|think'", .on = .{ "high", "low", "low", "low", "medium", "high", "high", "high", "high", "high" }, .off = "high" },
+        .{ .template = "thinking_mode", .on = .{ "low", "low", "low", "low", "low", "high", "max", "max", "max", "low" }, .off = "low" },
+        .{ .template = "thinking_mode (range 1-100", .on = .{ "high", "low", "low", "low", "medium", "high", "max", "max", "max", "high" }, .off = "high" },
+        .{ .template = "'xhigh' 'off'", .on = .{ "high", "low", "low", "low", "high", "high", "xhigh", "xhigh", "xhigh", "high" }, .off = "off" },
+        .{ .template = "reasoning_strength reasoning_effort_map 'xhigh'", .on = .{ "high", "low", "low", "low", "medium", "high", "xhigh", "xhigh", "xhigh", "high" }, .off = "low" },
+        .{ .template = "'xhigh'", .on = .{ "low", "low", "low", "low", "medium", "xhigh", "xhigh", "xhigh", "xhigh", "xhigh" }, .off = "low" },
+        .{ .template = "[MODEL_SETTINGS]", .on = .{ "high", "none", "low", "low", "high", "high", "max", "max", "max", "high" }, .off = "none" },
+        .{ .template = "reasoning_effort in ['low', 'high']", .on = .{ "max", "low", "low", "low", "high", "high", "max", "max", "max", "max" }, .off = "max" },
+        .{ .template = "_sv_reasoning_effort 'xhigh'", .on = .{ "high", "high", "minimal", "low", "medium", "high", "xhigh", "max", "high", "high" }, .off = "none" },
+        .{ .template = "Thinking effort level \"low\": \"medium\": \"max\":", .on = .{ "high", "high", "high", "low", "medium", "high", "max", "max", "high", "high" }, .off = "none" },
+        .{ .template = "\"Reasoning: \" + reasoning_effort", .on = .{ "high", "low", "low", "low", "medium", "high", "high", "high", "high", "high" }, .off = "low" },
+        .{ .template = "", .on = .{ "high", "high", "high", "high", "high", "high", "high", "high", "high", "high" }, .off = "no_think" },
+    };
+    for (cases) |case| {
+        for (words, case.on) |word, want| {
+            try std.testing.expectEqualStrings(want, qt.template_family.effortWord(case.template, word, true));
+        }
+        try std.testing.expectEqualStrings(case.off, qt.template_family.effortWord(case.template, null, false));
+    }
+}
+
+test "quicktok: template_family.zig was compared with the mlx-serve that quickpack.yaml pins" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    // The tests run in the repository, or in the package.
+    const manifest = cwd.readFileAlloc(io, "packages/quicktok/quickpack.yaml", gpa, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => try cwd.readFileAlloc(io, "quickpack.yaml", gpa, .limited(1 << 20)),
+        else => return err,
+    };
+    defer gpa.free(manifest);
+    try std.testing.expect(std.mem.indexOf(u8, manifest, "rev: \"" ++ qt.template_family.SOURCE_COMMIT ++ "\"") != null);
+}
+
 test "quicktok (#1668): vendored mlx-serve tool parsing, schema coercion, parallel clamp, stream gate, and forced opener" {
     const gpa = std.testing.allocator;
     const tools_json =
