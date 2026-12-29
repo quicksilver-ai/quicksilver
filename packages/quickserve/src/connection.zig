@@ -3,6 +3,10 @@
 //! Invariant: a connection thread never waits on its client without a limit, and the socket is closed only after the
 //! client had a bounded chance to take the whole answer.
 //!
+//! Once the client is gone, nothing waits for it again. Only `Connection` knows this (`client_gone`): a write that
+//! failed or reached its limit says so, and so does `isClientGone()`. It is never taken back, and `poll()`, the only wait
+//! on the socket, refuses then. `keep_alive = false` says less: no further request, but the answer may still be on its way.
+//!
 //! All reads and writes of the socket go through `reader` and `writer`, and only `close()` closes it. A caller says
 //! which part of the exchange starts (`beginRequestHead`, `beginRequestBody`, `beginAnswer`) and, after the last
 //! answer, calls `finish()`:
@@ -12,8 +16,12 @@
 //! | wait for a request | `head_ms` if new, `keep_alive_idle_ms` if kept alive | read fails, `timeout_kind = .idle` |
 //! | request head | `head_ms` in total | read fails, `timeout_kind = .head` |
 //! | request body | `body_idle_ms` without a byte, `body_total_ms` in total | read fails, `timeout_kind = .body` |
-//! | answer | `write_stall_ms` in which a waiting write makes no progress | this and every later write fails |
+//! | answer | `write_stall_ms` in which a waiting write makes no progress | the client counts as gone |
 //! | finish | `finish_idle_ms` without a byte, `finish_total_ms` and `finish_max_bytes` in total | return |
+//!
+//! One wait has no limit here, because it is not for the client: the end of a request in the engine
+//! (`RequestBridge.waitFinished`, after a cancel, a matched stop sequence, and before the request is freed). The engine
+//! holds a pointer to the request until then, so the connection stays open that long too.
 
 const std = @import("std");
 
@@ -52,8 +60,8 @@ pub const Connection = struct {
     hook: ?WaitHook,
     phase: Phase = .answer,
     timeout_kind: TimeoutKind = .none,
-    /// The client is gone or did not take the answer. Kept, so that no later write waits again.
-    write_failed: bool = false,
+    /// The client left, or did not take the answer in time. Set only in this file, and never taken back.
+    client_gone: bool = false,
     reader: std.Io.Reader,
     writer: std.Io.Writer,
 
@@ -92,7 +100,9 @@ pub const Connection = struct {
 
     /// Call after the last answer. Sends the end of the stream, then reads and discards what the client still sends:
     /// a close with unread bytes makes the kernel reset the connection, and the client then loses the answer.
+    /// Does nothing if the client is gone.
     pub fn finish(self: *Connection) void {
+        if (self.client_gone) return;
         self.writer.flush() catch return;
         _ = std.c.shutdown(self.fd, std.posix.SHUT.WR);
         const deadline_ns = self.deadlineNs(self.limits.finish_total_ms);
@@ -112,6 +122,30 @@ pub const Connection = struct {
                 else => return,
             }
         }
+    }
+
+    /// Looks, without a wait, if the client has closed or reset the connection, or has closed its sending half. Bytes that
+    /// wait to be read, for example the next request, do not count. For the time between a request and its answer, in
+    /// which nothing else touches the socket. Only the thread of the connection may call it.
+    pub fn isClientGone(self: *Connection) bool {
+        if (!self.client_gone) self.client_gone = self.socketIsClosed();
+        return self.client_gone;
+    }
+
+    fn socketIsClosed(self: *const Connection) bool {
+        const rdhup: i16 = if (@hasDecl(std.posix.POLL, "RDHUP")) std.posix.POLL.RDHUP else 0;
+        var pfd = [_]std.posix.pollfd{.{ .fd = self.fd, .events = std.posix.POLL.IN | rdhup, .revents = 0 }};
+        if ((std.posix.poll(&pfd, 0) catch return false) == 0) return false;
+        const revents = pfd[0].revents;
+        if (revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL | rdhup) != 0) return true;
+        if (revents & (std.posix.POLL.IN | std.posix.POLL.HUP) == 0) return false;
+        var peek_byte: [1]u8 = undefined;
+        const rc = std.c.recv(self.fd, &peek_byte, 1, @as(c_int, std.posix.MSG.PEEK | std.posix.MSG.DONTWAIT));
+        if (rc >= 0) return rc == 0;
+        return switch (std.posix.errno(rc)) {
+            .AGAIN, .INTR => revents & std.posix.POLL.HUP != 0,
+            else => true,
+        };
     }
 
     /// The only close of the socket. The caller first removes `fd` from every list that another thread uses.
@@ -143,8 +177,10 @@ pub const Connection = struct {
         return std.math.lossyCast(i32, @divFloor(left_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms));
     }
 
-    /// False when `timeout_ms` has passed first.
-    fn poll(self: *const Connection, events: i16, timeout_ms: i32) error{PollFailed}!bool {
+    /// The only wait on the socket. False when `timeout_ms` has passed first. A client that is gone is an error and not
+    /// a timeout, so that no caller answers it with a 408.
+    fn poll(self: *const Connection, events: i16, timeout_ms: i32) error{ PollFailed, ClientGone }!bool {
+        if (self.client_gone) return error.ClientGone;
         var pfd = [_]std.posix.pollfd{.{ .fd = self.fd, .events = events, .revents = 0 }};
         return (std.posix.poll(&pfd, timeout_ms) catch return error.PollFailed) > 0;
     }
@@ -162,7 +198,9 @@ pub const Connection = struct {
                 // `std.http.Server` reads only a head or a body, and the server names both before it starts to read.
                 .answer => return error.ReadFailed,
             };
-            if (!(self.poll(std.posix.POLL.IN, wait_ms) catch return error.ReadFailed)) {
+            // At 0 the limit has passed. `poll` would still say yes to a client that never stops sending.
+            const is_ready = self.poll(std.posix.POLL.IN, wait_ms) catch return error.ReadFailed;
+            if (wait_ms == 0 or !is_ready) {
                 self.timeout_kind = at_limit;
                 return error.ReadFailed;
             }
@@ -202,8 +240,8 @@ pub const Connection = struct {
     /// slow client has read only in large steps (up to about 440 KB measured on macOS), so a much shorter limit than the
     /// default would also cut clients that do read.
     fn send(self: *Connection, iov: []const std.posix.iovec_const) error{WriteFailed}!usize {
-        if (self.write_failed) return error.WriteFailed;
-        errdefer self.write_failed = true;
+        if (self.client_gone) return error.WriteFailed;
+        errdefer self.client_gone = true;
         const msg: std.posix.msghdr_const = .{
             .name = null,
             .namelen = 0,

@@ -208,6 +208,16 @@ const FakeEngineState = struct {
         return self.order.active_mode;
     }
 
+    /// Waits until the worker runs a request. One that is only in the queue ends in another way when it is cancelled.
+    fn waitRunning(self: *FakeEngineState) !void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const deadline = self.makeDeadline();
+        while (self.running_job_id == null) {
+            if (!self.waitCondLocked(deadline, "waitRunning: wait for the worker")) return error.FakeEngineWaitTimeout;
+        }
+    }
+
     fn waitFinishedCount(self: *FakeEngineState, target: u32) !void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -6168,8 +6178,10 @@ test "http (#1618 point 2): unauthenticated GET /health with huge Content-Length
         try std.testing.expect(std.mem.startsWith(u8, r3, "HTTP/1.1 400"));
         try std.testing.expect(containsIgnoreCase(r3, "connection: close"));
     }
+    // s3 gives its slot back too. Below, a request that has its answer can still hold one slot for a moment.
+    try waitForConnectionCount(&srv, 0);
 
-    // With s1 and s2 still open locally, an authenticated client succeeds.
+    // With s1, s2 and s3 still open locally, an authenticated client succeeds.
     {
         var r_auth = try sendRawHttp(gpa, io, port, "GET", "/v1/models", null, "secret-key");
         defer r_auth.deinit(gpa);
@@ -8692,24 +8704,6 @@ const ConnClient = struct {
             testSleepMs(pause_ms);
         }
     }
-
-    /// Sends requests and never reads, until the server takes no more or closes.
-    fn sendUntilBlocked(self: ConnClient) !void {
-        const one = "GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n";
-        var sent: usize = 0;
-        while (sent < 256 * 1024 * 1024) {
-            var pfd = [_]std.posix.pollfd{.{ .fd = self.fd, .events = std.posix.POLL.OUT, .revents = 0 }};
-            if (try std.posix.poll(&pfd, 100) == 0) return;
-            const at = sent % one.len;
-            const rc = std.c.send(self.fd, one[at..].ptr, one.len - at, std.posix.MSG.DONTWAIT | std.posix.MSG.NOSIGNAL);
-            if (rc < 0) {
-                if (std.posix.errno(rc) == .AGAIN) continue;
-                return;
-            }
-            sent += @intCast(rc);
-        }
-        return error.TestUnexpectedResult;
-    }
 };
 
 test "connection (#1969): a client that sends its whole body first gets every refusal" {
@@ -8796,19 +8790,160 @@ test "connection (#1969): a slow HTTP/1.0 client gets its whole stream" {
     try std.testing.expect(std.mem.endsWith(u8, raw, "data: [DONE]\n\n"));
 }
 
-test "connection (#1969): clients that never read lose their slots after the write limit" {
-    var server: ConnServer = undefined;
-    try server.start(.normal, .{ .max_connections = 2, .write_stall_timeout_ms = 200, .shutdown_drain_ms = 200 });
-    defer server.stop();
+test "connection (#1969): a client that does not read loses its slot at the write limit, also if it keeps sending" {
+    const gpa = std.testing.allocator;
+    // One answer is larger than the socket buffers, so its write waits for the client.
+    const model_name = try gpa.alloc(u8, 8 * 1024 * 1024);
+    defer gpa.free(model_name);
+    @memset(model_name, 'm');
+    for ([_]bool{ false, true }) |keeps_sending| {
+        errdefer std.debug.print("the slot is still held, keeps_sending={}\n", .{keeps_sending});
+        var server: ConnServer = undefined;
+        // Only the write limit is short. Any other wait for this client is far longer than the test waits.
+        try server.startNamed(model_name, .normal, .{
+            .max_connections = 1,
+            .write_stall_timeout_ms = 200,
+            .finish_idle_timeout_ms = 60_000,
+            .finish_total_timeout_ms = 60_000,
+            .shutdown_drain_ms = 200,
+        });
+        defer server.stop();
 
-    const first = try ConnClient.open(server.port());
-    defer first.close();
-    const second = try ConnClient.open(server.port());
-    defer second.close();
-    try server.waitForConnections(2);
-    try first.sendUntilBlocked();
-    try second.sendUntilBlocked();
-    try server.waitHealthy(5_000);
+        const client = try ConnClient.open(server.port());
+        defer client.close();
+        try server.waitForConnections(1);
+        try client.sendAll("GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n");
+        const deadline_ms = testNowMs() + 10_000;
+        while (server.liveConnections() != 0) : (testSleepMs(10)) {
+            if (testNowMs() >= deadline_ms) return error.TestUnexpectedResult;
+            // The server may close the socket at any moment, so a failed send is fine.
+            if (keeps_sending) _ = std.c.send(client.fd, "x", 1, std.posix.MSG.DONTWAIT | std.posix.MSG.NOSIGNAL);
+        }
+        try server.waitHealthy(5_000);
+    }
+}
+
+test "connection (#1969): the next request in the buffer does not run when its client is gone" {
+    inline for (.{ "true", "false" }) |stream| {
+        errdefer std.debug.print("stream={s}\n", .{stream});
+        var server: ConnServer = undefined;
+        try server.start(.hold_prefill_until_cancel, .{ .shutdown_drain_ms = 200 });
+        defer server.stop();
+        const client = try ConnClient.open(server.port());
+        defer client.close();
+        try server.waitForConnections(1);
+        const body = "{\"model\":\"conn-model\",\"prompt\":\"go\",\"stream\":" ++ stream ++ "}";
+        const one = std.fmt.comptimePrint("POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+        // One send, so that the server reads the second request together with the first one.
+        try client.sendAll(one ++ one);
+        try server.fake.waitRunning();
+        try std.testing.expectEqual(@as(c_int, 0), std.c.shutdown(client.fd, std.posix.SHUT.WR));
+        try server.waitForConnections(0);
+        try std.testing.expectEqual(@as(u32, 1), server.fake.submit_count.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), server.fake.running_cancel_observed.load(.acquire));
+        try server.fake.expectNoWaitTimeout();
+    }
+}
+
+/// A `Connection` without a server. Every limit is far longer than a test may take, except the one that it names.
+const ConnPair = struct {
+    const LONG_MS = 30_000;
+    const long_limits: qs.connection.Limits = .{
+        .head_ms = LONG_MS,
+        .keep_alive_idle_ms = LONG_MS,
+        .body_idle_ms = LONG_MS,
+        .body_total_ms = LONG_MS,
+        .write_stall_ms = LONG_MS,
+        .finish_idle_ms = LONG_MS,
+        .finish_total_ms = LONG_MS,
+        .finish_max_bytes = 1024 * 1024,
+    };
+
+    server_fd: std.c.fd_t,
+    client_fd: std.c.fd_t,
+    read_buf: [256]u8 = undefined,
+    write_buf: [256]u8 = undefined,
+
+    fn open() !ConnPair {
+        var fds: [2]std.c.fd_t = undefined;
+        if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.TestUnexpectedResult;
+        // As `Connection` needs it.
+        try qs.HttpServer.setFdNonBlocking(fds[0], true);
+        return .{ .server_fd = fds[0], .client_fd = fds[1] };
+    }
+
+    fn connection(self: *ConnPair, limits: qs.connection.Limits) qs.connection.Connection {
+        return .init(self.server_fd, std.testing.io, limits, null, &self.read_buf, &self.write_buf);
+    }
+
+    /// Sends to the client until its socket takes no more.
+    fn fill(self: *const ConnPair) !void {
+        const chunk: [4096]u8 = @splat('x');
+        var len: usize = chunk.len;
+        while (true) {
+            const rc = std.c.send(self.server_fd, &chunk, len, std.posix.MSG.NOSIGNAL);
+            if (rc > 0) continue;
+            switch (std.posix.errno(rc)) {
+                .INTR => continue,
+                .AGAIN, .NOBUFS => {},
+                else => return error.TestUnexpectedResult,
+            }
+            // A little room can be left that is too small for a whole chunk.
+            if (len == 1) return;
+            len = 1;
+        }
+    }
+};
+
+test "connection (#1969): nothing waits for a client that is gone, however the connection learned of it" {
+    const Trigger = enum { write_at_its_limit, look_of_the_request };
+    for ([_]Trigger{ .write_at_its_limit, .look_of_the_request }) |trigger| {
+        errdefer std.debug.print("trigger: {s}\n", .{@tagName(trigger)});
+        var pair = try ConnPair.open();
+        defer _ = std.c.close(pair.client_fd);
+        var limits = ConnPair.long_limits;
+        if (trigger == .write_at_its_limit) limits.write_stall_ms = 50;
+        var conn = pair.connection(limits);
+        defer conn.close();
+        try pair.fill();
+        // As in a stream: the header waits in the buffer for the first token.
+        try conn.writer.writeAll("HTTP/1.1 200 OK\r\n\r\n");
+        const t0_ms = testNowMs();
+        switch (trigger) {
+            .write_at_its_limit => try std.testing.expectError(error.WriteFailed, conn.writer.flush()),
+            .look_of_the_request => {
+                try std.testing.expect(!conn.isClientGone());
+                try std.testing.expectEqual(@as(c_int, 0), std.c.shutdown(pair.client_fd, std.posix.SHUT.WR));
+                var bridge: qs.stream_bridge.RequestBridge = .init(std.testing.io, null);
+                bridge.client = &conn;
+                try std.testing.expect(bridge.next() == .client_disconnected);
+            },
+        }
+        try std.testing.expect(conn.client_gone);
+        try std.testing.expectError(error.WriteFailed, conn.writer.flush());
+        conn.beginRequestHead(true);
+        try std.testing.expectError(error.ReadFailed, conn.reader.takeByte());
+        // Not a timeout, which would get a 408.
+        try std.testing.expectEqual(qs.connection.Connection.TimeoutKind.none, conn.timeout_kind);
+        conn.beginAnswer();
+        conn.finish();
+        try std.testing.expect(testNowMs() - t0_ms < ConnPair.LONG_MS / 2);
+    }
+}
+
+test "connection (#1969): a client that never stops sending does not outlast the limit of a request body" {
+    var pair = try ConnPair.open();
+    defer _ = std.c.close(pair.client_fd);
+    var limits = ConnPair.long_limits;
+    limits.body_total_ms = 1;
+    var conn = pair.connection(limits);
+    defer conn.close();
+    const more: [64]u8 = @splat('x');
+    try std.testing.expectEqual(@as(isize, more.len), std.c.write(pair.client_fd, &more, more.len));
+    conn.beginRequestBody();
+    testSleepMs(20);
+    try std.testing.expectError(error.ReadFailed, conn.reader.takeByte());
+    try std.testing.expectEqual(qs.connection.Connection.TimeoutKind.body, conn.timeout_kind);
 }
 
 test "connection (#1969): a stream that its client does not read is cancelled after the write limit" {
