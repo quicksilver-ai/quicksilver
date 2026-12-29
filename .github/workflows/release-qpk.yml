@@ -207,6 +207,7 @@ jobs:
           bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" zig zig.tar.xz
           tar -xf zig.tar.xz
           echo "$PWD/zig-aarch64-macos-0.17.1" >> "$GITHUB_PATH"
+          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" --verify metal-toolchain
       - name: Follow the quickstart of README.md as a new user
         run: scripts/ci/run-test scripts/test-readme-quickstart.sh "$GITHUB_SHA"
       - name: Verify gate-runner receipts
