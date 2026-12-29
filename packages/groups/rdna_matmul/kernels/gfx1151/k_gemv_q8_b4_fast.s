@@ -182,19 +182,13 @@ k_gemv_q8_b4_fast:
 .rodata
 .p2align 6
 .amdhsa_kernel k_gemv_q8_b4_fast
-    .amdhsa_group_segment_fixed_size 32
-    .amdhsa_private_segment_fixed_size 0
-    .amdhsa_kernarg_size 48
-    .amdhsa_user_sgpr_count 2
     .amdhsa_user_sgpr_kernarg_segment_ptr 1
     .amdhsa_system_sgpr_workgroup_id_x 1
-    .amdhsa_system_vgpr_workitem_id 0
+    .amdhsa_kernarg_size 48
+    .amdhsa_group_segment_fixed_size 32
+    .amdhsa_wavefront_size32 1
     .amdhsa_next_free_vgpr 48
     .amdhsa_next_free_sgpr 32
-    .amdhsa_wavefront_size32 1
-    .amdhsa_workgroup_processor_mode 1
-    .amdhsa_memory_ordered 1
-    .amdhsa_forward_progress 1
     .amdhsa_float_denorm_mode_32 3
     .amdhsa_float_denorm_mode_16_64 3
     .amdhsa_ieee_mode 0
