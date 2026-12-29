@@ -42,9 +42,32 @@ static void set_err(const char* msg) {
     snprintf(g_qs_err, sizeof(g_qs_err), "%s", msg);
 }
 
+/* The line of the first compile error in `text`, or `text` itself if it has none. */
+static const char* first_error_line(const char* text) {
+    const char* a = strstr(text, ": error: ");
+    const char* b = strstr(text, ": fatal error: ");
+    const char* at = (a == NULL || (b != NULL && b < a)) ? b : a;
+    if (at == NULL) return text;
+    while (at > text && at[-1] != '\n') at--;
+    return at;
+}
+
+/* Prints an error text that does not fit in the error buffer. The same text in a row is printed once. */
+static void print_full_err(const char* prefix, const char* text) {
+    static _Atomic uint64_t last_hash;
+    uint64_t hash = 14695981039346656037ull;
+    for (const char* p = text; *p != '\0'; p++) hash = (hash ^ (uint8_t)*p) * 1099511628211ull;
+    if (atomic_exchange(&last_hash, hash) != hash) fprintf(stderr, "[quicksilver] %s: %s\n", prefix, text);
+}
+
+/* The compiler prints warnings before the first error. The buffer, and each smaller buffer after it, keeps only
+ * the start of the message, so the message starts at the first error (#1060). */
 static void set_err_ns(const char* prefix, NSError* err) {
-    if (err != nil && err.localizedDescription != nil) {
-        snprintf(g_qs_err, sizeof(g_qs_err), "%s: %s", prefix, err.localizedDescription.UTF8String);
+    const char* text = err.localizedDescription.UTF8String;
+    if (text != NULL) {
+        const char* from = first_error_line(text);
+        int n = snprintf(g_qs_err, sizeof(g_qs_err), "%s: %s", prefix, from);
+        if (from != text || n >= (int)sizeof(g_qs_err)) print_full_err(prefix, text);
     } else {
         snprintf(g_qs_err, sizeof(g_qs_err), "%s", prefix);
     }

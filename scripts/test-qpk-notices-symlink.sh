@@ -55,10 +55,14 @@ expect_unchanged() {
     fi
 }
 
-# 1. notices --write through a symlink at the target path.
+# 1. notices --write and citations --write through a symlink at the target path.
 ln -s "$work/outside/outside1.md" THIRD_PARTY_NOTICES.md
 expect_refused "notices --write (symlink target)" "$qpk" notices --write
 expect_unchanged "$work/outside/outside1.md" 'EXTERNAL-SECRET-1'
+ln -s "$work/outside/outside1.md" CITATIONS.md
+expect_refused "citations --write (symlink target)" "$qpk" citations --write
+expect_unchanged "$work/outside/outside1.md" 'EXTERNAL-SECRET-1'
+rm -f CITATIONS.md
 
 # 2. notices --write=<symlink> explicit path.
 ln -s "$work/outside/outside3.md" link3.md
@@ -98,10 +102,11 @@ YAML
     git commit -q -m init
     printf 'EXTERNAL-SECRET-4\n' > "$work/outside/outside4.md"
     ln -s "$work/outside/outside4.md" THIRD_PARTY_NOTICES.md
+    ln -s "$work/outside/outside4.md" CITATIONS.md
     "$qpk" publish --apply --tag-only >/dev/null 2>&1
     expect_unchanged "$work/outside/outside4.md" 'EXTERNAL-SECRET-4'
-    if [ ! -L THIRD_PARTY_NOTICES.md ]; then
-        echo "FAIL: publish replaced working-tree symlink THIRD_PARTY_NOTICES.md" >&2
+    if [ ! -L THIRD_PARTY_NOTICES.md ] || [ ! -L CITATIONS.md ]; then
+        echo "FAIL: publish replaced working-tree symlink THIRD_PARTY_NOTICES.md or CITATIONS.md" >&2
         exit 1
     fi
     if [ "$(git tag -l)" != "v1.0.0" ]; then

@@ -173,7 +173,7 @@ fn buildInputs(
     pkg: *const store.Dir,
     triple: manifest.TargetTriple,
 ) !?[64]u8 {
-    var pkg_m_opt = dep_manifest.effectiveManifest(a, io, pkg, e.adapter) catch |err| switch (err) {
+    var pkg_m_opt = dep_manifest.installedManifest(a, pkg, e) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidTransitiveManifest,
     };
@@ -194,7 +194,7 @@ fn buildInputs(
                 .wrong_type => return error.PathEscape,
                 .unreadable => return error.IoFailed,
             };
-            var parent_m_opt = dep_manifest.effectiveManifest(a, io, parent_pkg, parent_entry.adapter) catch |err| switch (err) {
+            var parent_m_opt = dep_manifest.installedManifest(a, parent_pkg, parent_entry) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.InvalidTransitiveManifest,
             };
@@ -515,7 +515,7 @@ pub fn preflight(
                         return error.IoFailed;
                     },
                 };
-                var child_m_opt = dep_manifest.effectiveManifest(a, io, pkg, e.adapter) catch |err| switch (err) {
+                var child_m_opt = dep_manifest.installedManifest(a, pkg, e) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => return error.InvalidTransitiveManifest,
                 };

@@ -104,6 +104,7 @@ typedef enum QsKernelLang {
     QS_LANG_HIP_C = 3,
     QS_LANG_HSACO = 4,
     QS_LANG_METALLIB = 5,
+    QS_LANG_CUBIN = 6,
 } QsKernelLang;
 
 // Kernel compilation math policy passed to `kernel_compile` / `kernel_compile_fc`.

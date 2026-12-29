@@ -377,7 +377,7 @@ test "store: dep_manifest refuses oversize quickpack.yaml and .quickpack-adapted
     {
         var dir = try store.Dir.openPath(a, root);
         defer dir.close();
-        try std.testing.expectError(error.FileTooBig, dep_manifest.loadDepManifest(a, io, &dir));
+        try std.testing.expectError(error.FileTooBig, dep_manifest.sourceManifest(a, &dir));
     }
 
     try tmp.dir.deleteFile(io, manifest.MANIFEST_FILE);
@@ -385,8 +385,16 @@ test "store: dep_manifest refuses oversize quickpack.yaml and .quickpack-adapted
     {
         var dir = try store.Dir.openPath(a, root);
         defer dir.close();
-        try std.testing.expectError(error.FileTooBig, dep_manifest.loadDepManifest(a, io, &dir));
-        try std.testing.expectError(error.FileTooBig, dep_manifest.effectiveManifest(a, io, &dir, "raw_asset"));
+        try std.testing.expectError(error.FileTooBig, dep_manifest.sourceManifest(a, &dir));
+        const entry: manifest.LockEntry = .{
+            .name = @constCast("big"),
+            .kind = .lib,
+            .source = .path,
+            .resolved = @constCast(""),
+            .sha256 = @constCast(""),
+            .adapter = @constCast("raw_asset"),
+        };
+        try std.testing.expectError(error.FileTooBig, dep_manifest.installedManifest(a, &dir, &entry));
     }
 }
 

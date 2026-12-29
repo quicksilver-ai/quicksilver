@@ -542,6 +542,42 @@ else
     note_fail "D5-not-eq" "--write=custom2.md failed"
 fi
 
+# Ci01: citations --bogus
+expect_refused "Ci01" "--bogus" "$qpk" citations --bogus || true
+# Ci02: citations --help / -h
+expect_help "Ci02" "$qpk" citations --help || true
+expect_help "Ci02-h" "$qpk" citations -h || true
+# Ci03: citations out.md
+expect_refused "Ci03" "out.md" "$qpk" citations out.md || true
+# Ci05: citations --write --help must NOT write file
+expect_help "Ci05" "$qpk" citations --write --help || true
+test ! -e CITATIONS.md || note_fail "Ci05" "CITATIONS.md written on --help"
+# Ci06: citations --write a.md extra
+expect_refused "Ci06" "a.md" "$qpk" citations --write a.md extra || true
+test ! -e a.md && test ! -e CITATIONS.md || note_fail "Ci06" "citations file written"
+# D5 space form hint on citations
+expect_refused "D5-cit" "--write=custom3.md" "$qpk" citations --write custom3.md || true
+test ! -e custom3.md && test ! -e CITATIONS.md || note_fail "D5-cit" "citations file written on space form"
+# Ci07: repeated --write
+expect_refused "Ci07" "--write" "$qpk" citations --write=a.md --write=b.md || true
+test ! -e a.md && test ! -e b.md || note_fail "Ci07" "citations file written on repeat"
+# Ci08: citations -- --write
+expect_refused "Ci08" "--" "$qpk" citations -- --write || true
+test ! -e CITATIONS.md || note_fail "Ci08" "CITATIONS.md written"
+# Ci04 positive control & D5 --write=custom3.md
+if run_expect_code "Ci04" 0 "$qpk" citations --endpoint cpu --write && [ -f CITATIONS.md ]; then
+    note_pass
+    rm -f CITATIONS.md
+else
+    note_fail "Ci04" "bare --write failed"
+fi
+if run_expect_code "D5-cit-eq" 0 "$qpk" citations --endpoint cpu --write=custom3.md && [ -f custom3.md ]; then
+    note_pass
+    rm -f custom3.md
+else
+    note_fail "D5-cit-eq" "--write=custom3.md failed"
+fi
+
 # --- Sk05: skill install --local --global conflict ---
 skill_proj="$work/skill-proj"
 mkdir -p "$skill_proj"
