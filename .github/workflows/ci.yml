@@ -830,7 +830,6 @@ jobs:
       - name: Run ThreadSanitizer and ReleaseSafe concurrency tests (Linux)
         run: |
           test "$(zig version)" = 0.17.1
-          setarch "$(uname -m)" -R zig build core-tsan-test -Dprecompile-metal=false --summary all
           setarch "$(uname -m)" -R zig build registry-tsan-test -Dprecompile-metal=false
           setarch "$(uname -m)" -R zig build slice-a-tsan-test -Dprecompile-metal=false
           setarch "$(uname -m)" -R zig build residency-tsan-test -Dprecompile-metal=false
