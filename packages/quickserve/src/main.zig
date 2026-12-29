@@ -566,7 +566,13 @@ pub fn main(init: std.process.Init) !void {
             defer qt_tok.deinit();
             const t_after_tok = diag_clock.nowNs(io);
 
-            var templates = switch (qs.tokenizer.ChatTemplates.open(gpa, resolved_model_dir, parsed.chat_template_path, parsed.chat_template_variant)) {
+            const template_places: qs.tokenizer.ChatTemplates.Places = .{
+                .model_dir = resolved_model_dir,
+                .engine_dir = backend_res.engine_package_dir,
+                .file = parsed.chat_template_path,
+                .variant = parsed.chat_template_variant,
+            };
+            var templates = switch (qs.tokenizer.ChatTemplates.open(gpa, template_places)) {
                 .ok => |t| t,
                 .failed => |failure| {
                     std.debug.print("qsrv: {s}\n", .{failure.message()});
@@ -577,7 +583,8 @@ pub fn main(init: std.process.Init) !void {
             const chat_tpl_holder = templates.chatTemplate();
             const template_status: qs.TemplateStatus = if (chat_tpl_holder) |*tpl| .{ .available = tpl } else .unavailable;
 
-            if (template_status == .unavailable) std.debug.print("qsrv: {s}\n", .{qs.tokenizer.NO_CHAT_TEMPLATE});
+            var start_line_buf: [2048]u8 = undefined;
+            std.debug.print("qsrv: {s}\n", .{templates.startLine(&start_line_buf, template_places)});
             if (templates.default) |t| if (t.notice.len > 0) std.debug.print("qsrv: {s}\n", .{t.notice});
             if (templates.tool_use) |t| if (t.notice.len > 0) std.debug.print("qsrv: tool_use template: {s}\n", .{t.notice});
 

@@ -503,11 +503,25 @@ pub const TemplateStatus = union(enum) {
 };
 
 /// The start line and the answer to a chat request when there is no template.
-pub const NO_CHAT_TEMPLATE = "the model has no chat template (looked for chat_template.jinja, 'chat_template' in tokenizer_config.json and the metadata of a GGUF); pass --chat-template <file>, or use /v1/completions";
+pub const NO_CHAT_TEMPLATE = "the model has no chat template (looked in the model folder for chat_template.jinja, 'chat_template' in tokenizer_config.json and the metadata of a GGUF, and in the engine package for chat_template.jinja); pass --chat-template <file>, or use /v1/completions";
 
 /// The one place that decides which chat templates qsrv uses (#2079): the file or the variant that the user names, else
-/// those of the model directory, else none. There is no built-in template.
+/// those of the model directory, else `ENGINE_FILE` of the engine package, else none. There is no built-in template.
 pub const ChatTemplates = struct {
+    /// Found by its name in the top folder of an engine package, like the folder `recipes`.
+    pub const ENGINE_FILE = "chat_template.jinja";
+
+    pub const Source = enum { none, option, model_dir, engine_package };
+
+    pub const Places = struct {
+        model_dir: []const u8,
+        /// Null if the engine is not a package.
+        engine_dir: ?[]const u8 = null,
+        file: ?[]const u8 = null,
+        variant: ?[]const u8 = null,
+    };
+
+    source: Source = .none,
     default: ?qt.Template = null,
     /// For requests with tools, if the model directory has one of its own for them.
     tool_use: ?qt.Template = null,
@@ -527,22 +541,34 @@ pub const ChatTemplates = struct {
         }
     };
 
-    /// qsrv must not start with another template than the one that the user means, so every error is a failure and only
-    /// a model directory without a template gives none.
-    pub fn open(allocator: Allocator, model_dir: []const u8, file: ?[]const u8, variant: ?[]const u8) OpenResult {
-        if (file) |path| {
+    /// qsrv must not start with another template than the one that the user means, so every error is a failure. Only a
+    /// place without a template makes it look in the next one.
+    pub fn open(allocator: Allocator, places: Places) OpenResult {
+        const model_dir = places.model_dir;
+        if (places.file) |path| {
             const tpl = qt.Template.openFileForModelDir(allocator, path, model_dir) catch |err|
                 return failure(err, "failed to open --chat-template '{s}'", .{path});
-            return .{ .ok = .{ .default = tpl } };
+            return .{ .ok = .{ .source = .option, .default = tpl } };
         }
-        if (variant) |name| {
+        if (places.variant) |name| {
             const tpl = qt.Template.openModelDir(allocator, model_dir, name) catch |err|
                 return failure(err, "failed to open chat template variant '{s}' from '{s}'", .{ name, model_dir });
-            return .{ .ok = .{ .default = tpl } };
+            return .{ .ok = .{ .source = .option, .default = tpl } };
         }
-        var self: ChatTemplates = .{};
+        var self: ChatTemplates = .{ .source = .model_dir };
         self.default = qt.Template.openModelDir(allocator, model_dir, null) catch |err| switch (err) {
-            error.TemplateNotFound => return .{ .ok = self },
+            error.TemplateNotFound => {
+                const engine_dir = places.engine_dir orelse return .{ .ok = .{} };
+                const what = "failed to open the chat template '" ++ ENGINE_FILE ++ "' of the engine package '{s}'";
+                const path = std.fs.path.join(allocator, &.{ engine_dir, ENGINE_FILE }) catch |join_err| return failure(join_err, what, .{engine_dir});
+                defer allocator.free(path);
+                const tpl = qt.Template.openFileForModelDir(allocator, path, model_dir) catch |engine_err| switch (engine_err) {
+                    // The model directory was read just before, so this is the file of the package.
+                    error.NotFound => return .{ .ok = .{} },
+                    else => return failure(engine_err, what, .{engine_dir}),
+                };
+                return .{ .ok = .{ .source = .engine_package, .default = tpl } };
+            },
             else => return failure(err, "failed to open chat template from '{s}'", .{model_dir}),
         };
         self.tool_use = qt.Template.openModelDir(allocator, model_dir, "tool_use") catch |err| switch (err) {
@@ -553,6 +579,22 @@ pub const ChatTemplates = struct {
             },
         };
         return .{ .ok = self };
+    }
+
+    /// Which template chat requests get, or that there is none. A text that is longer than `buf` is cut.
+    pub fn startLine(self: *const ChatTemplates, buf: []u8, places: Places) []const u8 {
+        var w = std.Io.Writer.fixed(buf);
+        // `buf` keeps what fits.
+        switch (self.source) {
+            .none => return NO_CHAT_TEMPLATE,
+            .option => if (places.file) |path|
+                w.print("chat template: '{s}' (--chat-template)", .{path}) catch {}
+            else
+                w.print("chat template: variant '{s}' of the model folder (--chat-template-variant)", .{places.variant.?}) catch {},
+            .model_dir => return "chat template: from the model folder",
+            .engine_package => w.print("chat template: " ++ ENGINE_FILE ++ " of the engine package '{s}', because the model folder has none", .{places.engine_dir.?}) catch {},
+        }
+        return w.buffered();
     }
 
     pub fn deinit(self: *ChatTemplates) void {
