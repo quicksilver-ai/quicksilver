@@ -95,6 +95,7 @@ A build starts at the root of the package. A shell command in exactly the form `
 - `--rebuild` forces a fresh build and updates the project receipt. When the store is in use and no other install holds its lock, it also refreshes the shared store entry.
 - `-g`/`--global` operates on the user-global project under `$QUICKPACK_HOME/global/`.
 - `qpk store gc [--dry-run] [--all]` keeps only the store entries that the project in the current folder and the user packages use. It removes all other entries, also those that only other projects use. `--all` removes every entry. `qpk store path` prints the store path.
+- `qpk publish` and the release check of `qpk install --frozen` keep their large temporary files in `store/.staging/` too (`TempFolder` in [global_store.zig](../packages/quickpack/src/global_store.zig)). If such a command is killed, the next `qpk store gc`, or the next install that finds the store unused, removes them. If there is no store yet, or it cannot be written, they are in the temporary folder of the system. `qpk store gc` waits while such a command runs.
 
 qpk ends only after the program that it started has ended, and it passes every stop on (Ctrl-C, `kill`, a closed terminal, Ctrl-Z). [program.zig](../packages/quickpack/src/program.zig) does this for every program, and `qsrv` uses it too. There are two kinds:
 
