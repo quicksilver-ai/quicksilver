@@ -23,6 +23,7 @@ const root = @import("root.zig");
 const walk = @import("walk.zig");
 
 pub const COVERAGE_TSV_PATH = "tools/zigcheck/kernel_gpu_coverage.tsv";
+pub const METAL_UNITS_PATH = "packages/quickgroup-catalog/src/metal_units.zig";
 pub const COVERAGE_TSV: []const u8 = @embedFile("kernel_gpu_coverage.tsv");
 
 pub const UnitView = struct {
@@ -527,26 +528,24 @@ pub fn checkUnitsAndTsv(
                 .{ entry.key_ptr.*, entry.value_ptr.*, COVERAGE_TSV_PATH, entry.key_ptr.*, entry.value_ptr.* },
             );
             defer allocator.free(msg);
-            try report.addFinding(allocator, "packages/quickgroup-catalog/src/metal_units.zig", 1, 1, "MU-2", msg, entry.key_ptr.*);
+            try report.addFinding(allocator, METAL_UNITS_PATH, 1, 1, "MU-2", msg, entry.key_ptr.*);
         }
     }
 }
 
-/// Runs `MU-2` against live `metal_units.units` and `COVERAGE_TSV` when checking the full repo.
+/// Runs `MU-2` against live `metal_units.units` and `COVERAGE_TSV`. Only a run over the whole repository calls it,
+/// so a tree without `METAL_UNITS_PATH` means the file moved and the path here is stale.
 pub fn checkRepoFiles(
     allocator: std.mem.Allocator,
     walked: []const walk.WalkedFile,
     report: *root.Report,
 ) !void {
-    // Only run whole-repo metal_units bijection when checking the actual Quicksilver tree.
-    var has_metal_units = false;
     for (walked) |f| {
-        if (std.mem.eql(u8, f.rel_path, "packages/quickgroup-catalog/src/metal_units.zig")) {
-            has_metal_units = true;
-            break;
-        }
+        if (std.mem.eql(u8, f.rel_path, METAL_UNITS_PATH)) break;
+    } else {
+        try report.addFinding(allocator, METAL_UNITS_PATH, 1, 1, "MU-2", "the whole-repository run has no " ++ METAL_UNITS_PATH ++ "; if it moved, update METAL_UNITS_PATH in tools/zigcheck/kernel_coverage.zig", "");
+        return;
     }
-    if (!has_metal_units) return;
 
     var unit_views = try allocator.alloc(UnitView, metal_units.units.len);
     defer allocator.free(unit_views);
@@ -651,6 +650,19 @@ test "MU-2: catches uncovered kernel (with row format hint), stale row, and inva
         try checkUnitsAndTsv(a, &units, bad_tsv, &rep);
         try std.testing.expectEqual(@as(usize, 4), rep.findings.items.len);
     }
+}
+
+test "MU-2: a whole-repository run without metal_units.zig is a finding, not a skip" {
+    const a = std.testing.allocator;
+    const moved = [_]walk.WalkedFile{
+        .{ .rel_path = @constCast("packages/quickgroup-catalog/metal_units.zig"), .bytes = @constCast("") },
+    };
+    var rep: root.Report = .{};
+    defer rep.deinit(a);
+    try checkRepoFiles(a, &moved, &rep);
+    try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
+    try std.testing.expectEqualStrings("MU-2", rep.findings.items[0].row_id);
+    try std.testing.expectEqualStrings(METAL_UNITS_PATH, rep.findings.items[0].path);
 }
 
 test "error-path: extractKernelsFromSource, checkUnitsAndTsv, checkRepoFiles" {

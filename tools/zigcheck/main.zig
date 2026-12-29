@@ -125,7 +125,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    var report = try zigcheck.checkTreeWithOptions(gpa, io, dir, walk_opts, &zigcheck.table.rows, &zigcheck.table.computed_allow);
+    var report = try zigcheck.checkTreeWithOptions(gpa, io, dir, .{ .walk = walk_opts }, &zigcheck.table.rows, &zigcheck.table.computed_allow);
     defer report.deinit(gpa);
 
     if (report.findings.items.len > 0) {
