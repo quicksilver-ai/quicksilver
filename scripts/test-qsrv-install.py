@@ -183,7 +183,7 @@ def main():
         with open(f"{cwd}/quickpack.yaml", "w", encoding="utf-8") as f:
             f.write(pinned)
         r = h.run_cmd([qpk, "add", "--no-install", "qsrv"], cwd=cwd, env=env)
-        assert "'quickserve' is already declared as" in r.stderr and "`qpk remove quickserve` first" in r.stderr, r.stderr
+        assert "keeping 'quickserve', already declared as" in r.stderr and "`qpk remove quickserve` first" in r.stderr, r.stderr
         with open(f"{cwd}/quickpack.yaml", encoding="utf-8") as f:
             assert f.read() == pinned
         print("PASS 4: a pinned commit stays, with the way to change it")

@@ -23,6 +23,11 @@ const hal = @import("backend.zig");
 const raw_enc = @import("raw_encoder_vtable");
 const RawEncVt = raw_enc.Table(Error, hal.ReplayCmd, hal.ReplayBind, hal.ReplayPatchTensor);
 const hsa = @import("hsa_api.zig");
+const kfd_pm4 = @import("rdna_kfd_pm4.zig");
+
+comptime {
+    _ = kfd_pm4;
+}
 
 const Error = types.Error;
 const MathMode = types.MathMode;
@@ -144,15 +149,20 @@ fn formatPciBdf(out: *[32]u8, domain: u32, bdfid: u32) usize {
 const LoadedArchive = struct {
     refs: Ref = .init(1),
     d: *Device,
-    reader: hsa.CodeObjectReader,
-    executable: hsa.Executable,
+    reader: hsa.CodeObjectReader = .{},
+    executable: hsa.Executable = .{},
+    kfd_mod: ?*kfd_pm4.HsacoModule = null,
     owned_by_device: bool = false,
     source_ptr: ?[*]const u8 = null,
     source_len: usize = 0,
 
     fn destroy(a: *LoadedArchive) void {
-        _ = a.d.rt.hsa_executable_destroy(a.executable);
-        _ = a.d.rt.hsa_code_object_reader_destroy(a.reader);
+        if (a.kfd_mod) |mod| {
+            a.d.kfd.?.destroyHsaco(mod);
+        } else {
+            _ = a.d.rt.hsa_executable_destroy(a.executable);
+            _ = a.d.rt.hsa_code_object_reader_destroy(a.reader);
+        }
         if (!a.owned_by_device) {
             release(a.d);
         }
@@ -168,11 +178,12 @@ const RegisteredEntry = struct {
 const Device = struct {
     refs: Ref = .init(1),
     lib_image: ?plugin_boundary.Image = null,
-    rt: hsa.HsaRuntime,
-    gpu: hsa.Agent,
-    cpu: hsa.Agent,
-    kernarg_region: hsa.Region,
-    coarse_pool: hsa.AmdMemoryPool,
+    rt: hsa.HsaRuntime = undefined,
+    kfd: ?*kfd_pm4.Context = null,
+    gpu: hsa.Agent = .{},
+    cpu: hsa.Agent = .{},
+    kernarg_region: hsa.Region = .{},
+    coarse_pool: hsa.AmdMemoryPool = .{},
     host_fine_pool: ?hsa.AmdMemoryPool = null,
     has_unified_memory: bool = false,
     dispatch_timeout_ns: u64 = DEFAULT_DISPATCH_TIMEOUT_NS,
@@ -190,7 +201,12 @@ const Device = struct {
             release(a);
         }
         d.archives.deinit(alloc);
-        _ = d.rt.hsa_shut_down();
+        if (d.kfd) |kfd| {
+            kfd.deinit();
+            d.kfd = null;
+        } else {
+            _ = d.rt.hsa_shut_down();
+        }
         if (d.lib_image) |img| {
             // Keep libhsa-runtime64 resident once hsa_init has run (process-lifetime shared lib).
             _ = img;
@@ -246,7 +262,7 @@ pub fn initWithRuntime(
     out_info: *hal.DeviceInfo,
 ) Error!H {
     hsa.clearError();
-    try hal.validateBackendConfig(cfg);
+    _ = try decodeAndValidateRdnaConfig(cfg);
     if (rt.hsa_init() != .success) {
         return hsa.fail(Error.BackendUnavailable, "hsa_init failed", .{});
     }
@@ -440,8 +456,86 @@ pub fn initWithRuntime(
     return d;
 }
 
+fn decodeAndValidateRdnaConfig(cfg: hal.BackendConfig) Error!hal.DecodedRdnaConfig {
+    if ((cfg.flags & hal.BACKEND_CONFIG_RDNA_RESERVED_MASK) != 0) {
+        return hsa.fail(
+            Error.InvalidEnvValue,
+            "invalid quickrdna4 BackendConfig flags=0x{x}: reserved bits set",
+            .{cfg.flags},
+        );
+    }
+    if ((cfg.flags & hal.BACKEND_CONFIG_RDNA_TRANSPORT_MASK) == hal.BACKEND_CONFIG_RDNA_TRANSPORT_UNSPECIFIED) {
+        return hsa.fail(
+            Error.InvalidEnvValue,
+            "quickrdna4 requires host BackendConfig transport flags (flags=0x{x}); update host Quicksilver runtime",
+            .{cfg.flags},
+        );
+    }
+    return hal.decodeRdnaBackendConfig(cfg) catch {
+        return hsa.fail(
+            Error.InvalidEnvValue,
+            "invalid quickrdna4 BackendConfig ordinal flags=0x{x}",
+            .{cfg.flags},
+        );
+    };
+}
+
 fn deviceInitDefault(cfg: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!H {
-    try hal.validateBackendConfig(cfg);
+    hsa.clearError();
+    const decoded = try decodeAndValidateRdnaConfig(cfg);
+    const transport = decoded.transport;
+    if (transport != .aql) {
+        const dev_ord_opt: ?c_int = switch (decoded.visible) {
+            .any => -1,
+            .ordinal => |ord| @intCast(ord),
+            .non_numeric => blk_nonnum: {
+                if (transport == .pm4) {
+                    return hsa.fail(Error.InvalidEnvValue, "QUICKSILVER_RDNA_BACKEND=pm4 requires numeric ROCR_VISIBLE_DEVICES ordinal", .{});
+                }
+                break :blk_nonnum null;
+            },
+        };
+        if (dev_ord_opt) |dev_ord| {
+            var acquired_vm = false;
+            const kfd_opt = kfd_pm4.Context.tryInitOrdinal(dev_ord, out_info, &acquired_vm) catch |err| {
+                std.log.warn("rdna4_hsa: direct KFD PM4 init failed (acquired_vm={}, err={s}): {s}", .{ acquired_vm, @errorName(err), hsa.lastError() });
+                // Once AMDKFD_IOC_ACQUIRE_VM has bound the process mm_struct, ROCr hsa_init() cannot
+                // acquire the VM (returns HSA_STATUS_ERROR_OUT_OF_RESOURCES); fail closed with the clear PM4 error.
+                if (acquired_vm and transport == .auto) {
+                    var detail_buf: [512]u8 = undefined;
+                    const prev = hsa.lastError();
+                    const n = @min(prev.len, detail_buf.len);
+                    @memcpy(detail_buf[0..n], prev[0..n]);
+                    return hsa.fail(err, "direct KFD PM4 init failed after AMDKFD_IOC_ACQUIRE_VM (ROCr fallback unavailable in this process; set QUICKSILVER_RDNA_BACKEND=aql to use ROCr HSA): {s}", .{detail_buf[0..n]});
+                }
+                if (transport == .pm4 or acquired_vm) return err;
+                return initWithLiveHsa(cfg, out_info);
+            };
+            if (kfd_opt) |kfd| {
+                errdefer kfd.deinit();
+                const d = alloc.create(Device) catch return Error.OutOfMemory;
+                var arch_buf: [64]u8 = @splat(0);
+                const arch_len = @min(out_info.arch_name_len, arch_buf.len);
+                @memcpy(arch_buf[0..arch_len], out_info.arch_name_buf[0..arch_len]);
+                d.* = .{
+                    .kfd = kfd,
+                    .has_unified_memory = out_info.has_unified_memory,
+                    .max_threads_per_block = out_info.max_threads_per_block,
+                    .warp_size = out_info.warp_size,
+                    .arch_buf = arch_buf,
+                    .arch_len = arch_len,
+                };
+                return d;
+            }
+            if (transport == .pm4) {
+                return hsa.fail(Error.BackendUnavailable, "QUICKSILVER_RDNA_BACKEND=pm4 requested but direct /dev/kfd PM4 is unavailable on this host/GPU", .{});
+            }
+        }
+    }
+    return initWithLiveHsa(cfg, out_info);
+}
+
+fn initWithLiveHsa(cfg: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!H {
     const opened = try hsa.openLiveRuntime();
     return initWithRuntime(opened.rt, opened.image, cfg, out_info) catch |err| {
         plugin_boundary.closeUnused(opened.image);
@@ -468,6 +562,7 @@ fn deviceArchName(p: H, out: []u8) []const u8 {
 const KernargSlab = struct {
     ptr: *anyopaque,
     cap: usize,
+    kfd_alloc: kfd_pm4.GpuAlloc = .{ .va = 0, .size = 0, .handle = 0, .cpu_mapped = false },
 };
 
 const Stream = struct {
@@ -476,7 +571,7 @@ const Stream = struct {
 
     refs: Ref = .init(1),
     d: *Device,
-    queue: *hsa.Queue,
+    queue: ?*hsa.Queue = null,
     /// Guards AQL ring publication (held across a streaming command buffer from begin to commit/dispose).
     submit_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     /// Non-zero thread tag of the thread currently holding `submit_mu` for an open streaming CB (0 = none).
@@ -511,6 +606,10 @@ const Stream = struct {
             return s.free_slabs.swapRemove(idx);
         }
         const cap = std.mem.alignForward(usize, @max(min_bytes, KERNARG_SLAB_MIN_BYTES), KERNARG_SLAB_MIN_BYTES);
+        if (s.d.kfd) |kfd| {
+            const mem = try kfd.allocGpuMem(cap, kfd_pm4.KFD_ALLOC_GTT_COHERENT);
+            return .{ .ptr = @ptrFromInt(mem.va), .cap = mem.size, .kfd_alloc = mem };
+        }
         var ptr: ?*anyopaque = null;
         if (s.d.rt.hsa_memory_allocate(s.d.kernarg_region, cap, &ptr) != .success or ptr == null) {
             return hsa.fail(Error.CommandBufferCommitFailed, "hsa_memory_allocate(kernarg slab {d} B) failed", .{cap});
@@ -523,10 +622,10 @@ const Stream = struct {
         defer _ = std.c.pthread_mutex_unlock(&s.pool_mu);
         if (s.free_slabs.items.len < STREAM_MAX_POOLED_SLABS) {
             s.free_slabs.append(alloc, slab) catch {
-                _ = s.d.rt.hsa_memory_free(slab.ptr);
+                if (s.d.kfd) |kfd| kfd.freeGpuMem(slab.kfd_alloc) else _ = s.d.rt.hsa_memory_free(slab.ptr);
             };
         } else {
-            _ = s.d.rt.hsa_memory_free(slab.ptr);
+            if (s.d.kfd) |kfd| kfd.freeGpuMem(slab.kfd_alloc) else _ = s.d.rt.hsa_memory_free(slab.ptr);
         }
     }
 
@@ -618,14 +717,16 @@ const Stream = struct {
             _ = s.d.rt.hsa_signal_destroy(sig);
         }
         for (s.free_slabs.items) |slab| {
-            _ = s.d.rt.hsa_memory_free(slab.ptr);
+            if (s.d.kfd) |kfd| kfd.freeGpuMem(slab.kfd_alloc) else _ = s.d.rt.hsa_memory_free(slab.ptr);
         }
         s.free_slabs.deinit(alloc);
         for (s.free_signals.items) |sig| {
             _ = s.d.rt.hsa_signal_destroy(sig);
         }
         s.free_signals.deinit(alloc);
-        _ = s.d.rt.hsa_queue_destroy(s.queue);
+        if (s.queue) |q| {
+            _ = s.d.rt.hsa_queue_destroy(q);
+        }
         release(s.d);
     }
 };
@@ -639,6 +740,12 @@ fn clampedQueueSize(desired: u32, agent_max: u32) u32 {
 
 fn streamCreate(p: H) Error!H {
     const d = as(Device, p);
+    if (d.kfd != null) {
+        const s = alloc.create(Stream) catch return Error.OutOfMemory;
+        retain(d);
+        s.* = .{ .d = d, .queue = null };
+        return s;
+    }
     var agent_max_q: u32 = 0;
     _ = d.rt.hsa_agent_get_info(d.gpu, .queue_max_size, &agent_max_q);
     const req_q_size = clampedQueueSize(DEFAULT_QUEUE_SIZE, agent_max_q);
@@ -680,6 +787,7 @@ fn streamRelease(p: H) void {
 const BackingKind = enum(u8) {
     pool_alloc,
     locked_host,
+    kfd_mem,
 };
 
 const Buffer = struct {
@@ -691,11 +799,13 @@ const Buffer = struct {
     host_ptr: ?[*]u8,
     len: usize,
     domain: hal.MemoryDomain,
+    kfd_alloc: kfd_pm4.GpuAlloc = .{ .va = 0, .size = 0, .handle = 0, .cpu_mapped = false },
 
     fn destroy(b: *Buffer) void {
         switch (b.kind) {
             .pool_alloc => _ = b.d.rt.hsa_amd_memory_pool_free(b.raw_ptr),
             .locked_host => _ = b.d.rt.hsa_amd_memory_unlock(b.raw_ptr),
+            .kfd_mem => b.d.kfd.?.freeGpuMem(b.kfd_alloc),
         }
         release(b.d);
     }
@@ -709,6 +819,33 @@ const Buffer = struct {
 fn bufferAlloc(p: H, len: usize, domain: hal.MemoryDomain) Error!hal.RawBuffer {
     if (len == 0) return Error.InvalidShape;
     const d = as(Device, p);
+    if (d.kfd) |kfd| {
+        const flags: u32 = switch (domain) {
+            .host_pinned => kfd_pm4.KFD_ALLOC_GTT_COHERENT,
+            .unified_shared, .device_local => kfd_pm4.KFD_ALLOC_VRAM_PUBLIC,
+        };
+        const mem = try kfd.allocGpuMem(len, flags);
+        errdefer kfd.freeGpuMem(mem);
+        const host_ptr: [*]u8 = @ptrFromInt(mem.va);
+        const b = alloc.create(Buffer) catch return Error.OutOfMemory;
+        retain(d);
+        b.* = .{
+            .d = d,
+            .kind = .kfd_mem,
+            .raw_ptr = @ptrFromInt(mem.va),
+            .dev_addr = mem.va,
+            .host_ptr = host_ptr,
+            .len = len,
+            .domain = domain,
+            .kfd_alloc = mem,
+        };
+        return .{
+            .raw = b,
+            .host_ptr = host_ptr,
+            .len = len,
+            .domain = domain,
+        };
+    }
     const alloc_len = std.mem.alignForward(usize, @max(len, 64), 64);
 
     const pool: hsa.AmdMemoryPool = switch (domain) {
@@ -771,6 +908,7 @@ fn bufferAlloc(p: H, len: usize, domain: hal.MemoryDomain) Error!hal.RawBuffer {
 fn bufferWrapHostNoCopy(p: H, aligned_ptr: H, aligned_len: usize) Error!H {
     if (aligned_len == 0) return Error.InvalidShape;
     const d = as(Device, p);
+    if (d.kfd != null) return Error.UnsupportedOperation;
     var gpu_agents = [_]hsa.Agent{d.gpu};
     var agent_ptr_opt: ?*anyopaque = null;
     if (d.rt.hsa_amd_memory_lock(aligned_ptr, aligned_len, &gpu_agents, 1, &agent_ptr_opt) != .success or agent_ptr_opt == null) {
@@ -878,6 +1016,15 @@ const Kernel = struct {
     private_segment_size: u32,
     kernarg_segment_size: u32,
     kernarg_segment_alignment: u32,
+    kfd_desc: kfd_pm4.KernelDesc = .{
+        .desc_va = 0,
+        .entry_va_shr8 = 0,
+        .rsrc1 = 0,
+        .rsrc2_base = 0,
+        .static_lds = 0,
+        .private_seg = 0,
+        .kernarg_size = 0,
+    },
 
     fn destroy(k: *Kernel) void {
         release(k.archive);
@@ -892,21 +1039,35 @@ fn kernelRegisterPrecompiled(p: H, bytes: []const u8, entries: []const hal.Preco
         if (ent.lang_ver == 0) return Error.PipelineCompileFailed;
         if (MathMode.fromInt(ent.math_mode) == null) return Error.PipelineCompileFailed;
     }
-    const loaded = try d.loadExecutable(bytes);
-    errdefer {
-        _ = d.rt.hsa_executable_destroy(loaded.exe);
-        _ = d.rt.hsa_code_object_reader_destroy(loaded.reader);
-    }
+    var archive: *LoadedArchive = undefined;
+    if (d.kfd) |kfd| {
+        const mod = try kfd.loadHsaco(bytes);
+        errdefer kfd.destroyHsaco(mod);
+        archive = alloc.create(LoadedArchive) catch return Error.OutOfMemory;
+        archive.* = .{
+            .d = d,
+            .kfd_mod = mod,
+            .owned_by_device = true,
+            .source_ptr = bytes.ptr,
+            .source_len = bytes.len,
+        };
+    } else {
+        const loaded = try d.loadExecutable(bytes);
+        errdefer {
+            _ = d.rt.hsa_executable_destroy(loaded.exe);
+            _ = d.rt.hsa_code_object_reader_destroy(loaded.reader);
+        }
 
-    const archive = alloc.create(LoadedArchive) catch return Error.OutOfMemory;
-    archive.* = .{
-        .d = d,
-        .reader = loaded.reader,
-        .executable = loaded.exe,
-        .owned_by_device = true,
-        .source_ptr = bytes.ptr,
-        .source_len = bytes.len,
-    };
+        archive = alloc.create(LoadedArchive) catch return Error.OutOfMemory;
+        archive.* = .{
+            .d = d,
+            .reader = loaded.reader,
+            .executable = loaded.exe,
+            .owned_by_device = true,
+            .source_ptr = bytes.ptr,
+            .source_len = bytes.len,
+        };
+    }
 
     _ = std.c.pthread_mutex_lock(&d.mu);
     defer _ = std.c.pthread_mutex_unlock(&d.mu);
@@ -947,20 +1108,53 @@ fn kernelCompile(
         archive = cached;
     } else {
         if (source.len == 0) return Error.PipelineCompileFailed;
-        const loaded = try d.loadExecutable(source);
-        errdefer {
-            _ = d.rt.hsa_executable_destroy(loaded.exe);
-            _ = d.rt.hsa_code_object_reader_destroy(loaded.reader);
+        if (d.kfd) |kfd| {
+            const mod = try kfd.loadHsaco(source);
+            errdefer kfd.destroyHsaco(mod);
+            archive = alloc.create(LoadedArchive) catch return Error.OutOfMemory;
+            retain(d);
+            archive.* = .{
+                .d = d,
+                .kfd_mod = mod,
+            };
+        } else {
+            const loaded = try d.loadExecutable(source);
+            errdefer {
+                _ = d.rt.hsa_executable_destroy(loaded.exe);
+                _ = d.rt.hsa_code_object_reader_destroy(loaded.reader);
+            }
+            archive = alloc.create(LoadedArchive) catch return Error.OutOfMemory;
+            retain(d);
+            archive.* = .{
+                .d = d,
+                .reader = loaded.reader,
+                .executable = loaded.exe,
+            };
         }
-        archive = alloc.create(LoadedArchive) catch return Error.OutOfMemory;
-        retain(d);
-        archive.* = .{
-            .d = d,
-            .reader = loaded.reader,
-            .executable = loaded.exe,
-        };
     }
     errdefer release(archive);
+
+    if (d.kfd != null) {
+        const kd = try archive.kfd_mod.?.lookup(fn_name);
+        const k = alloc.create(Kernel) catch return Error.OutOfMemory;
+        retain(d);
+        k.* = .{
+            .d = d,
+            .archive = archive,
+            .kernel_object = kd.desc_va,
+            .group_segment_size = kd.static_lds,
+            .private_segment_size = kd.private_seg,
+            .kernarg_segment_size = kd.kernarg_size,
+            .kernarg_segment_alignment = 16,
+            .kfd_desc = kd,
+        };
+        return .{
+            .raw = k,
+            .max_threads_per_block = d.max_threads_per_block,
+            .warp_size = d.warp_size,
+            .static_tg_memory_bytes = kd.static_lds,
+        };
+    }
 
     var sym_buf: [256]u8 = undefined;
     const sym_z = std.fmt.bufPrintSentinel(&sym_buf, "{s}.kd", .{fn_name}, 0) catch return Error.FunctionNotFound;
@@ -1118,6 +1312,7 @@ const Bindings = struct {
 
 const Launch = struct {
     kernel: *Kernel,
+    grid_blocks: [3]u32,
     grid_threads: [3]u32,
     block: [3]u16,
     dynamic_lds: u32,
@@ -1136,6 +1331,7 @@ const Command = struct {
     extra_slabs: std.ArrayList(KernargSlab) = .empty,
     bindings: Bindings = .{},
     completion_signal: hsa.Signal = .{},
+    kfd_fence_pos: u64 = 0,
     completed_fn: ?hal.CmdCompletedFn = null,
     completed_ctx: ?*anyopaque = null,
     completed_fired: bool = false,
@@ -1222,7 +1418,21 @@ const Command = struct {
         if (c.streamed_count == 0 or c.submitted or c.timed_out) return;
         const s = c.stream;
         const d = s.d;
-        const queue = s.queue;
+        if (d.kfd) |kfd| {
+            const pos = kfd.fence(d.dispatch_timeout_ns) catch {
+                kfd.markAbandonedUnfenced();
+                c.timed_out = true;
+                return;
+            };
+            if (!kfd.wait(pos, d.dispatch_timeout_ns, 256 * std.time.ns_per_us, false)) {
+                kfd.markAbandonedUnfenced();
+                c.timed_out = true;
+                return;
+            }
+            c.streamed_count = 0;
+            return;
+        }
+        const queue = s.queue.?;
         const sig = s.acquireSignal() catch {
             d.rt.hsa_signal_store_screlease(queue.doorbell_signal, @intCast(c.stream_last_idx));
             c.timed_out = true;
@@ -1273,6 +1483,24 @@ const Command = struct {
             if (c.failure) |err| return err;
             return;
         }
+        if (c.kfd_fence_pos != 0) {
+            const d = c.stream.d;
+            const kfd = d.kfd.?;
+            const done = kfd.wait(c.kfd_fence_pos, d.dispatch_timeout_ns, spin_ns, false);
+            c.end_ns = monotonicNs();
+            c.completed = true;
+            if (!done) {
+                c.timed_out = true;
+                c.failure = hsa.fail(Error.CommandBufferExecutionFailed, "KFD PM4 dispatch completion timeout (fault=0x{x})", .{kfd.lastFaultVa()});
+                // N3/A3: timeout reports -2 ("not proven that the GPU stopped") so holds stay reserved.
+                c.fireCompletedOnce(-2);
+                return c.failure.?;
+            }
+            c.releasePooledResources();
+            for (c.signals.items) |sig| eventSignalCpu(sig.event, sig.value);
+            c.fireCompletedOnce(0);
+            return;
+        }
         if (c.completion_signal.handle != 0) {
             const wait_state: hsa.WaitState = if (spin_ns > 0) .active else .blocked;
             const done = waitSignalWithDeadline(c.stream.d, c.completion_signal, wait_state);
@@ -1280,9 +1508,10 @@ const Command = struct {
             c.completed = true;
             if (!done) {
                 // Real timeout: GPU may still be executing; leak kernargs, signal, kernels, and buffers safely.
+                // N3/A3: timeout reports -2 ("not proven that the GPU stopped") so holds stay reserved.
                 c.timed_out = true;
                 c.failure = hsa.fail(Error.CommandBufferExecutionFailed, "HSA dispatch completion timeout", .{});
-                c.fireCompletedOnce(-1);
+                c.fireCompletedOnce(-2);
                 return c.failure.?;
             }
             c.releasePooledResources();
@@ -1548,7 +1777,22 @@ fn stageLaunch(c: *Command, grid_blocks: [3]u32, block: [3]u32, barrier_override
 
         const s = c.stream;
         const d = s.d;
-        const queue = s.queue;
+        if (d.kfd) |kfd| {
+            const is_first = (c.streamed_count == 0);
+            const bar: kfd_pm4.BarrierKind = if (is_first) .sys else if (barrier_before) .bar else .none;
+            const ka_va: u64 = if (ka_ptr) |kp| @intFromPtr(kp) else 0;
+            kfd.append(k.kfd_desc, ka_va, grid_blocks, block, c.bindings.shared, bar, true, d.dispatch_timeout_ns) catch |err| {
+                if (c.streamed_count > 0) {
+                    kfd.markAbandonedUnfenced();
+                    c.timed_out = true;
+                }
+                c.failure = err;
+                return;
+            };
+            c.streamed_count += 1;
+            return;
+        }
+        const queue = s.queue.?;
         const ring_mask: u64 = @as(u64, queue.size) - 1;
         const idx = acquireQueueSlot(d, queue, c.streamed_count > 0, c.stream_last_idx) catch |err| {
             if (c.streamed_count > 0) {
@@ -1600,6 +1844,7 @@ fn stageLaunch(c: *Command, grid_blocks: [3]u32, block: [3]u32, barrier_override
 
     c.launches.append(c.arena.allocator(), .{
         .kernel = k,
+        .grid_blocks = grid_blocks,
         .grid_threads = grid_threads,
         .block = block16,
         .dynamic_lds = c.bindings.shared,
@@ -1739,8 +1984,8 @@ fn acquireQueueSlot(
 fn cmdCommitAsync(p: H) Error!void {
     const c = as(Command, p);
     if (c.streaming) {
-        defer c.unlockStreamIfHeld();
         if (c.failure) |err| {
+            defer c.unlockStreamIfHeld();
             // Drain any packets already published to the ring BEFORE releasing slabs or submit_mu.
             c.drainUncommittedStreamLocked();
             if (!c.timed_out) c.releasePooledResources();
@@ -1751,13 +1996,26 @@ fn cmdCommitAsync(p: H) Error!void {
             c.end_ns = c.start_ns;
             c.completed = true;
             c.releasePooledResources();
+            // Release stream lock BEFORE firing completion handlers (fixes D4 / T14).
+            c.unlockStreamIfHeld();
             for (c.signals.items) |sig| eventSignalCpu(sig.event, sig.value);
             c.fireCompletedOnce(0);
             return;
         }
+        defer c.unlockStreamIfHeld();
         const s = c.stream;
         const d = s.d;
-        const queue = s.queue;
+        if (d.kfd) |kfd| {
+            const pos = kfd.fence(d.dispatch_timeout_ns) catch |err| {
+                kfd.markAbandonedUnfenced();
+                c.timed_out = true;
+                c.failure = err;
+                return err;
+            };
+            c.kfd_fence_pos = pos;
+            return;
+        }
+        const queue = s.queue.?;
         const ring_mask: u64 = @as(u64, queue.size) - 1;
         const sig = s.acquireSignal() catch |err| {
             d.rt.hsa_signal_store_screlease(queue.doorbell_signal, @intCast(c.stream_last_idx));
@@ -1785,7 +2043,8 @@ fn cmdCommitAsync(p: H) Error!void {
     }
     if (c.failure) |err| return err;
     const s = c.stream;
-    if (s.stream_owner_tid.load(.acquire) == Stream.currentThreadTag()) {
+    const tid = Stream.currentThreadTag();
+    if (s.stream_owner_tid.load(.acquire) == tid) {
         c.failure = hsa.fail(Error.CommandBufferCommitFailed, "cannot commit normal command buffer on thread with open streaming command buffer", .{});
         return c.failure.?;
     }
@@ -1813,6 +2072,60 @@ fn cmdCommitAsync(p: H) Error!void {
         }
     }
 
+    if (d.kfd) |kfd| {
+        _ = std.c.pthread_mutex_lock(&s.submit_mu);
+        defer _ = std.c.pthread_mutex_unlock(&s.submit_mu);
+
+        kfd.failIfStalledOrFaulted() catch |err| {
+            c.failure = err;
+            return err;
+        };
+
+        var slab_bytes: ?[*]u8 = null;
+        if (total_ka_bytes > 0) {
+            const slab = s.acquireKernargSlab(total_ka_bytes) catch |err| {
+                c.releasePooledResources();
+                c.failure = err;
+                return err;
+            };
+            c.kernarg_slab = slab;
+            slab_bytes = @ptrCast(slab.ptr);
+        }
+
+        var slab_off: usize = 0;
+        for (c.launches.items, 0..) |*launch, li| {
+            var ka_va: u64 = 0;
+            if (launch.kernarg_bytes.len > 0) {
+                const alloc_sz = std.mem.alignForward(usize, @max(launch.kernarg_bytes.len, KERNARG_SLAB_ALIGN), KERNARG_SLAB_ALIGN);
+                const ka_dst: [*]u8 = slab_bytes.? + slab_off;
+                slab_off += alloc_sz;
+                @memset(ka_dst[0..alloc_sz], 0);
+                @memcpy(ka_dst[0..launch.kernarg_bytes.len], launch.kernarg_bytes);
+                ka_va = @intFromPtr(ka_dst);
+            }
+            const bar: kfd_pm4.BarrierKind = if (li == 0) .sys else if (launch.barrier_before) .bar else .none;
+            const blk = [3]u32{ launch.block[0], launch.block[1], launch.block[2] };
+            kfd.append(launch.kernel.kfd_desc, ka_va, launch.grid_blocks, blk, launch.dynamic_lds, bar, true, d.dispatch_timeout_ns) catch |err| {
+                if (li > 0) {
+                    kfd.markAbandonedUnfenced();
+                    c.timed_out = true;
+                } else {
+                    c.releasePooledResources();
+                }
+                c.failure = err;
+                return err;
+            };
+        }
+        const pos = kfd.fence(d.dispatch_timeout_ns) catch |err| {
+            kfd.markAbandonedUnfenced();
+            c.timed_out = true;
+            c.failure = err;
+            return err;
+        };
+        c.kfd_fence_pos = pos;
+        return;
+    }
+
     _ = std.c.pthread_mutex_lock(&s.submit_mu);
     defer _ = std.c.pthread_mutex_unlock(&s.submit_mu);
 
@@ -1833,7 +2146,7 @@ fn cmdCommitAsync(p: H) Error!void {
         slab_bytes = @ptrCast(slab.ptr);
     }
 
-    const queue = s.queue;
+    const queue = s.queue.?;
     const ring_mask: u64 = @as(u64, queue.size) - 1;
     const pkt_base: [*]hsa.KernelDispatchPacket = @ptrCast(@alignCast(queue.base_address.?));
     const barrier_base: [*]hsa.BarrierAndPacket = @ptrCast(@alignCast(queue.base_address.?));
@@ -2447,7 +2760,7 @@ test "rdna4_hsa: MockHSA Strix Halo device init, PCI BDF, buffers, precompiled H
 
     {
         var info: hal.DeviceInfo = .{};
-        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
         defer deviceRelease(dev);
 
         try std.testing.expectEqual(hal.BackendKind.rdna4_hsa, info.backend);
@@ -2593,7 +2906,7 @@ test "rdna4_hsa: MockHSA discrete RDNA 4 DMA copy, non-zero private_segment refu
     mock.reset();
 
     var info: hal.DeviceInfo = .{};
-    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
     defer deviceRelease(dev);
 
     try std.testing.expect(!info.has_unified_memory);
@@ -2620,7 +2933,7 @@ test "rdna4_hsa: MockHSA discrete RDNA 4 DMA copy, non-zero private_segment refu
     try std.testing.expectError(Error.PipelineCompileFailed, kernelCompile(dev, .hsaco, fake_elf, "spiller", .fast));
     mock.private_seg = 0;
 
-    // Dispatch timeout loops until deadline, fires completion handler with -1, and leaks GPU-visible kernargs + signal safely (B4).
+    // Dispatch timeout loops until deadline, fires completion handler with -2 (N3/A3), and leaks GPU-visible kernargs + signal safely (B4).
     const ck = try kernelCompile(dev, .hsaco, fake_elf, "ok_kernel", .fast);
     defer kernelRelease(ck.raw);
 
@@ -2649,7 +2962,7 @@ test "rdna4_hsa: MockHSA discrete RDNA 4 DMA copy, non-zero private_segment refu
     try cmdCommitAsync(cmd);
     try std.testing.expectError(Error.CommandBufferExecutionFailed, cmdWait(cmd, 0));
     try std.testing.expectEqual(@as(u32, 1), hctx.calls);
-    try std.testing.expectEqual(@as(c_int, -1), hctx.last_status);
+    try std.testing.expectEqual(@as(c_int, -2), hctx.last_status);
     try std.testing.expectEqual(ka_frees_before, mock.ka_frees);
     try std.testing.expectEqual(sig_destroys_before, mock.sig_destroys);
     try std.testing.expect(mock.wait_calls >= 1);
@@ -2660,7 +2973,7 @@ test "rdna4_hsa: MockHSA encReplayBatch patches buffer addresses and honors barr
     mock.reset();
 
     var info: hal.DeviceInfo = .{};
-    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
     defer deviceRelease(dev);
 
     const stream = try streamCreate(dev);
@@ -2738,7 +3051,7 @@ test "rdna4_hsa: B1 ring backpressure handles 6 launches on a 4-slot ring withou
     mock.reset();
 
     var info: hal.DeviceInfo = .{};
-    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
     defer deviceRelease(dev);
 
     const stream = try streamCreate(dev);
@@ -2774,7 +3087,7 @@ test "rdna4_hsa: B2 concurrent 2-launch CB appends barrier-AND packet carrying c
     mock.reset();
 
     var info: hal.DeviceInfo = .{};
-    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
     defer deviceRelease(dev);
 
     const stream = try streamCreate(dev);
@@ -2814,7 +3127,7 @@ test "rdna4_hsa: B3 two commits set barrier=1 on first packet and allow pipeline
     mock.reset();
 
     var info: hal.DeviceInfo = .{};
-    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
     defer deviceRelease(dev);
 
     const stream = try streamCreate(dev);
@@ -2866,7 +3179,7 @@ test "rdna4_hsa: B4 spurious early signal wait returns loop until signal reaches
     mock.reset();
 
     var info: hal.DeviceInfo = .{};
-    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
     defer deviceRelease(dev);
 
     {
@@ -2903,7 +3216,7 @@ test "rdna4_hsa: stream requests 4096-entry queue and clamps to agent power-of-t
     var mock: MockHsaState = .{ .queue_max_size = 16384 };
     mock.reset();
     var info: hal.DeviceInfo = .{};
-    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
     defer deviceRelease(dev);
 
     const s1 = try streamCreate(dev);
@@ -2921,7 +3234,7 @@ test "rdna4_hsa: stream kernarg slab + signal pool yields 1 alloc on first CB an
     mock.reset();
 
     var info: hal.DeviceInfo = .{};
-    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
     defer deviceRelease(dev);
 
     const fake_elf = "\x7fELF\x02\x01\x01\x40slab-reuse";
@@ -3005,7 +3318,7 @@ test "rdna4_hsa: two async in-flight CBs use distinct slabs and signals without 
     mock.reset();
 
     var info: hal.DeviceInfo = .{};
-    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
     defer deviceRelease(dev);
 
     const fake_elf = "\x7fELF\x02\x01\x01\x40slab-async";
@@ -3076,7 +3389,7 @@ test "rdna4_hsa: discrete VRAM copy reuses stream DMA stage + signal across stea
 
     {
         var info: hal.DeviceInfo = undefined;
-        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
         defer deviceRelease(dev);
         const stream = try streamCreate(dev);
         defer streamRelease(stream);
@@ -3132,7 +3445,7 @@ test "rdna4_hsa: discrete VRAM copy timeout abandons stage + signal without reus
 
     {
         var info: hal.DeviceInfo = undefined;
-        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
         defer deviceRelease(dev);
         const stream = try streamCreate(dev);
         defer streamRelease(stream);
@@ -3174,7 +3487,7 @@ test "rdna4_hsa: streaming submit B1a drains published packets on mid-encode fai
 
     {
         var info: hal.DeviceInfo = .{};
-        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
         defer deviceRelease(dev);
         const stream = try streamCreate(dev);
         defer streamRelease(stream);
@@ -3235,7 +3548,7 @@ test "rdna4_hsa: streaming submit B1b slab-growth alloc failure never double-poo
 
     {
         var info: hal.DeviceInfo = .{};
-        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
         defer deviceRelease(dev);
         const stream = try streamCreate(dev);
         defer streamRelease(stream);
@@ -3270,7 +3583,7 @@ test "rdna4_hsa: streaming submit B1c avoids deadlock on older CB wait/release a
     mock.reset();
 
     var info: hal.DeviceInfo = .{};
-    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
     defer deviceRelease(dev);
     const stream = try streamCreate(dev);
     defer streamRelease(stream);
@@ -3325,7 +3638,7 @@ test "rdna4_hsa: streaming submit handles ring wrap and multi-slab growth cleanl
 
     {
         var info: hal.DeviceInfo = .{};
-        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
         defer deviceRelease(dev);
         const stream = try streamCreate(dev);
         defer streamRelease(stream);
@@ -3365,4 +3678,1314 @@ test "rdna4_hsa: streaming submit handles ring wrap and multi-slab growth cleanl
     try std.testing.expectEqual(@as(u32, 2), mock.ka_allocs);
     try std.testing.expectEqual(@as(u32, 2), mock.ka_frees);
     try std.testing.expectEqual(mock.sig_creates, mock.sig_destroys);
+}
+
+test "rdna4_hsa: BackendConfig transport & ordinal flags encode/decode and refuse legacy flags=0 or reserved bits" {
+    const f_auto = try hal.encodeRdnaBackendConfigFlags(null, null);
+    try std.testing.expectEqual(hal.BACKEND_CONFIG_RDNA_TRANSPORT_AUTO, f_auto);
+    const d_auto = try decodeAndValidateRdnaConfig(.{ .flags = f_auto });
+    try std.testing.expectEqual(hal.RdnaTransport.auto, d_auto.transport);
+    try std.testing.expectEqual(hal.RdnaVisibleOrdinal.any, d_auto.visible);
+
+    const f_auto2 = try hal.encodeRdnaBackendConfigFlags("", "");
+    try std.testing.expectEqual(f_auto, f_auto2);
+    const f_auto3 = try hal.encodeRdnaBackendConfigFlags("auto", "   ");
+    try std.testing.expectEqual(f_auto, f_auto3);
+
+    const f_pm4 = try hal.encodeRdnaBackendConfigFlags("pm4", "1");
+    const d_pm4 = try decodeAndValidateRdnaConfig(.{ .flags = f_pm4 });
+    try std.testing.expectEqual(hal.RdnaTransport.pm4, d_pm4.transport);
+    try std.testing.expectEqual(hal.RdnaVisibleOrdinal{ .ordinal = 1 }, d_pm4.visible);
+
+    const f_aql = try hal.encodeRdnaBackendConfigFlags("aql", "2,0");
+    const d_aql = try decodeAndValidateRdnaConfig(.{ .flags = f_aql });
+    try std.testing.expectEqual(hal.RdnaTransport.aql, d_aql.transport);
+    try std.testing.expectEqual(hal.RdnaVisibleOrdinal{ .ordinal = 2 }, d_aql.visible);
+
+    const f_nonnum = try hal.encodeRdnaBackendConfigFlags("auto", "GPU-deadbeef");
+    const d_nonnum = try decodeAndValidateRdnaConfig(.{ .flags = f_nonnum });
+    try std.testing.expectEqual(hal.RdnaTransport.auto, d_nonnum.transport);
+    try std.testing.expectEqual(hal.RdnaVisibleOrdinal.non_numeric, d_nonnum.visible);
+
+    const f_neg = try hal.encodeRdnaBackendConfigFlags("pm4", "-1");
+    const d_neg = try decodeAndValidateRdnaConfig(.{ .flags = f_neg });
+    try std.testing.expectEqual(hal.RdnaTransport.pm4, d_neg.transport);
+    try std.testing.expectEqual(hal.RdnaVisibleOrdinal.non_numeric, d_neg.visible);
+
+    try std.testing.expectError(Error.InvalidEnvValue, hal.encodeRdnaBackendConfigFlags("bogus", null));
+    try std.testing.expectError(Error.InvalidEnvValue, hal.encodeRdnaBackendConfigFlags("PM4", null));
+
+    // Legacy host (flags == 0) must be refused with an update-host message.
+    try std.testing.expectError(Error.InvalidEnvValue, decodeAndValidateRdnaConfig(.{ .flags = 0 }));
+    try std.testing.expect(std.mem.indexOf(u8, lastError(), "update host") != null);
+
+    // Reserved bit and mutually exclusive/stray ordinal bits must be refused.
+    try std.testing.expectError(Error.InvalidEnvValue, decodeAndValidateRdnaConfig(.{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AUTO | (1 << 5) }));
+    try std.testing.expect(std.mem.indexOf(u8, lastError(), "reserved") != null);
+    try std.testing.expectError(Error.InvalidEnvValue, decodeAndValidateRdnaConfig(.{
+        .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AUTO | hal.BACKEND_CONFIG_FLAG_RDNA_ORDINAL_SET | hal.BACKEND_CONFIG_FLAG_RDNA_ORDINAL_NON_NUMERIC,
+    }));
+    try std.testing.expectError(Error.InvalidEnvValue, decodeAndValidateRdnaConfig(.{
+        .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AUTO | (@as(u32, 3) << hal.BACKEND_CONFIG_RDNA_ORDINAL_SHIFT),
+    }));
+
+    // Mock AQL initWithRuntime accepts valid auto/aql + ordinal flags and refuses flags=0.
+    var mock: MockHsaState = .{};
+    mock.reset();
+    var info: hal.DeviceInfo = .{};
+    try std.testing.expectError(Error.InvalidEnvValue, initWithRuntime(MockHsaState.runtime(), null, .{ .flags = 0 }, &info));
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = f_aql }, &info);
+    deviceRelease(dev);
+}
+
+// ============================================================================
+// PM4 Queue Locking & Wait Test Suite (T1-T20, work/rdna-pm4-locking/map-and-design.md)
+// Runs through real Command/Stream/Device entry points with a host-memory fake Context
+// and fake GPU packet-parser thread (zero /dev/kfd ioctls, zero production hooks).
+// ============================================================================
+
+const FakePm4Harness = struct {
+    ring: []u32,
+    wptr_mem: u64 = 0,
+    rptr_mem: u64 = 0,
+    db_mem: u64 = 0,
+    sig_mem: u64 = 0,
+    hdp_mem: u32 = 0,
+
+    ctx: *kfd_pm4.Context,
+    dev: H,
+    kern: H,
+
+    slabs_to_free: std.ArrayList([]align(4096) u8) = .empty,
+
+    // Fake GPU controls & observations (atomic for thread safety).
+    stop_gpu: std.atomic.Value(bool) = .init(false),
+    paused: std.atomic.Value(bool) = .init(false),
+    drop_doorbells: std.atomic.Value(u32) = .init(0),
+    fences_executed: std.atomic.Value(u32) = .init(0),
+    dispatches_executed: std.atomic.Value(u32) = .init(0),
+    max_db_seen: std.atomic.Value(u64) = .init(0),
+    db_violation: std.atomic.Value(bool) = .init(false),
+    gpu_thread: ?std.c.pthread_t = null,
+
+    const Opts = struct {
+        ring_dwords: usize = 512,
+        timeout_ns: u64 = 120 * std.time.ns_per_ms,
+        is_gfx12: bool = false,
+        paused: bool = false,
+        drop_doorbells: u32 = 0,
+    };
+
+    fn init(opts: Opts) !*FakePm4Harness {
+        const self = try alloc.create(FakePm4Harness);
+        errdefer alloc.destroy(self);
+
+        const ring = try alloc.alloc(u32, opts.ring_dwords);
+        errdefer alloc.free(ring);
+        @memset(ring, 0);
+
+        const ctx = try alloc.create(kfd_pm4.Context);
+        errdefer alloc.destroy(ctx);
+        ctx.* = .{};
+
+        const d = try alloc.create(Device);
+        errdefer alloc.destroy(d);
+        d.* = .{
+            .kfd = ctx,
+            .has_unified_memory = true,
+            .dispatch_timeout_ns = opts.timeout_ns,
+            .max_threads_per_block = 1024,
+            .warp_size = 32,
+        };
+
+        const k = try makeKernelForDev(d);
+        errdefer kernelRelease(k);
+
+        self.* = .{
+            .ring = ring,
+            .ctx = ctx,
+            .dev = d,
+            .kern = k,
+            .paused = .init(opts.paused),
+            .drop_doorbells = .init(opts.drop_doorbells),
+        };
+        ctx.pm4 = .{
+            .ring = @ptrCast(ring.ptr),
+            .ring_dwords = ring.len,
+            .ring_mask = ring.len - 1,
+            .wptr_ptr = @ptrCast(&self.wptr_mem),
+            .rptr_ptr = @ptrCast(&self.rptr_mem),
+            .doorbell_ptr = @ptrCast(&self.db_mem),
+            .sig_ptr = @ptrCast(&self.sig_mem),
+            .sig_va = @intFromPtr(&self.sig_mem),
+            .is_gfx12 = opts.is_gfx12,
+            .hdp_ptr = if (opts.is_gfx12) @ptrCast(&self.hdp_mem) else null,
+        };
+        ctx.pm4.emitInitPackets();
+        // Publish init packets cleanly so FakeGpuWorker starts from init end.
+        ctx.pm4.kick();
+        var tid: std.c.pthread_t = undefined;
+        if (std.c.pthread_create(&tid, null, &gpuWorkerEntry, self) != .SUCCESS) {
+            return error.OutOfMemory;
+        }
+        self.gpu_thread = tid;
+        return self;
+    }
+
+    fn gpuWorkerEntry(raw: ?*anyopaque) callconv(.c) ?*anyopaque {
+        const self: *FakePm4Harness = @ptrCast(@alignCast(raw.?));
+        self.gpuWorkerMain();
+        return null;
+    }
+
+    fn deinit(self: *FakePm4Harness, release_dev_and_kern: bool) void {
+        self.stop_gpu.store(true, .release);
+        if (self.gpu_thread) |th| {
+            _ = std.c.pthread_join(th, null);
+            self.gpu_thread = null;
+        }
+        if (release_dev_and_kern) {
+            kernelRelease(self.kern);
+            deviceRelease(self.dev);
+        }
+        for (self.slabs_to_free.items) |buf| {
+            alloc.free(buf);
+        }
+        self.slabs_to_free.deinit(alloc);
+        // Note: `self.ctx` is destroyed by `Device.destroy()` -> `kfd.deinit()` -> `destroyInternal()`.
+        alloc.free(self.ring);
+        alloc.destroy(self);
+    }
+
+    fn makeStream(self: *FakePm4Harness, n_slabs: usize) !H {
+        const s = try streamCreate(self.dev);
+        errdefer streamRelease(s);
+        const s_ptr = as(Stream, s);
+        for (0..n_slabs) |_| {
+            const buf = try alloc.alignedAlloc(u8, comptime std.mem.Alignment.fromByteUnits(4096), 512 * 1024);
+            try self.slabs_to_free.append(alloc, buf);
+            try s_ptr.free_slabs.append(alloc, .{
+                .ptr = @ptrCast(buf.ptr),
+                .cap = buf.len,
+                .kfd_alloc = .{ .va = @intFromPtr(buf.ptr), .size = buf.len, .handle = 0, .cpu_mapped = false },
+            });
+        }
+        return s;
+    }
+
+    fn mockHsaShutDown() callconv(.c) hsa.Status {
+        return .success;
+    }
+
+    fn makeExtraDevice(self: *FakePm4Harness, timeout_ns: u64) !H {
+        const d = try alloc.create(Device);
+        d.* = .{
+            .kfd = self.ctx,
+            .has_unified_memory = true,
+            .dispatch_timeout_ns = timeout_ns,
+            .max_threads_per_block = 1024,
+            .warp_size = 32,
+        };
+        d.rt.hsa_shut_down = &mockHsaShutDown;
+        return d;
+    }
+
+    fn makeKernelForDev(dev: H) !H {
+        const d = as(Device, dev);
+        const mod = try alloc.create(kfd_pm4.HsacoModule);
+        errdefer alloc.destroy(mod);
+        mod.* = .{
+            .mem = .{ .va = 0, .size = 0, .handle = 0, .cpu_mapped = false },
+            .parsed = .{
+                .image_span = 0,
+                .segments = .empty,
+                .symbols = .empty,
+                .strtab_copy = &.{},
+            },
+        };
+        const arch = try alloc.create(LoadedArchive);
+        errdefer alloc.destroy(arch);
+        retain(d);
+        arch.* = .{
+            .d = d,
+            .kfd_mod = mod,
+            .owned_by_device = false,
+        };
+        const k = try alloc.create(Kernel);
+        retain(d);
+        k.* = .{
+            .d = d,
+            .archive = arch,
+            .kernel_object = 0,
+            .group_segment_size = 0,
+            .private_segment_size = 0,
+            .kernarg_segment_size = 64,
+            .kernarg_segment_alignment = 8,
+            .kfd_desc = .{
+                .desc_va = 0x10_0400_1000,
+                .entry_va_shr8 = 0x1000,
+                .rsrc1 = 0xE00F_001D,
+                .rsrc2_base = 0x84,
+                .rsrc3 = 0x0000_0010,
+                .static_lds = 0,
+                .private_seg = 0,
+                .kernarg_size = 64,
+            },
+        };
+        return k;
+    }
+
+    fn gpuWorkerMain(self: *FakePm4Harness) void {
+        var parsed_wptr: u64 = 0;
+        var last_seen_db: u64 = 0;
+        var dropped_target: u64 = 0;
+        const mask = self.ring.len - 1;
+        while (!self.stop_gpu.load(.acquire)) {
+            if (self.paused.load(.acquire)) {
+                var ts = std.c.timespec{ .sec = 0, .nsec = 200_000 };
+                _ = std.c.nanosleep(&ts, null);
+                continue;
+            }
+            const db_val = @atomicLoad(u64, &self.db_mem, .acquire);
+            const hdp_val = @atomicLoad(u32, &self.hdp_mem, .acquire);
+
+            // Detect dropped doorbell vs fresh/repeated ring:
+            var wake_db: u64 = 0;
+            if (db_val > last_seen_db) {
+                if (db_val < self.max_db_seen.load(.acquire)) {
+                    self.db_violation.store(true, .release);
+                } else {
+                    self.max_db_seen.store(db_val, .release);
+                }
+                const drops = self.drop_doorbells.load(.acquire);
+                if (drops > 0 and parsed_wptr > 0) {
+                    // Drop this non-init doorbell; clear hdp_mem so we can detect a real re-ring!
+                    _ = self.drop_doorbells.fetchSub(1, .acq_rel);
+                    dropped_target = db_val;
+                    last_seen_db = db_val;
+                    @atomicStore(u32, &self.hdp_mem, 0, .release);
+                    continue;
+                }
+                last_seen_db = db_val;
+                wake_db = db_val;
+            } else if (dropped_target > parsed_wptr and db_val == dropped_target and hdp_val == 1) {
+                // Re-ring arrived with gfx12 HDP flush (write 1)!
+                dropped_target = 0;
+                wake_db = db_val;
+            }
+
+            if (wake_db > parsed_wptr) {
+                while (parsed_wptr < wake_db) {
+                    const hdr = @atomicLoad(u32, &self.ring[@intCast(parsed_wptr & mask)], .acquire);
+                    if (hdr == 0xFFFF_1000) { // PM4_NOP_1DW
+                        parsed_wptr += 1;
+                        continue;
+                    }
+                    const count: u64 = ((hdr >> 16) & 0x3FFF) + 2;
+                    const op: u8 = @truncate((hdr >> 8) & 0xFF);
+                    if (op == 0x15) { // DISPATCH_DIRECT
+                        _ = self.dispatches_executed.fetchAdd(1, .acq_rel);
+                    } else if (op == 0x49 and count == 8) { // RELEASE_MEM
+                        const dlo = @atomicLoad(u32, &self.ring[@intCast((parsed_wptr + 5) & mask)], .acquire);
+                        const dhi = @atomicLoad(u32, &self.ring[@intCast((parsed_wptr + 6) & mask)], .acquire);
+                        const val: u64 = (@as(u64, dhi) << 32) | @as(u64, dlo);
+                        @atomicStore(u64, &self.sig_mem, val, .release);
+                        _ = self.fences_executed.fetchAdd(1, .acq_rel);
+                    }
+                    parsed_wptr += count;
+                }
+                @atomicStore(u64, &self.rptr_mem, parsed_wptr, .release);
+            } else {
+                var ts = std.c.timespec{ .sec = 0, .nsec = 100_000 };
+                _ = std.c.nanosleep(&ts, null);
+            }
+        }
+    }
+};
+
+fn pm4EncodeDispatch(cmd: H, kern: H, tag: u32) !void {
+    const e = try cmdBeginCompute(cmd);
+    encSetKernel(e, kern);
+    encSetBytes(e, &tag, @sizeOf(u32), 0);
+    encLaunchBlocks(e, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+    encEnd(e);
+}
+
+fn pm4SubmitNormal(stream: H, kern: H, tag: u32) !H {
+    const c = try cmdBegin(stream, false);
+    errdefer cmdRelease(c);
+    try pm4EncodeDispatch(c, kern, tag);
+    try cmdCommitAsync(c);
+    return c;
+}
+
+/// Runs `func` on a worker thread with a hard wall-clock bound (`limit_ms`) so red deadlocks fail
+/// immediately with `error.TestTimedOut` instead of hanging the test suite.
+fn runBounded(comptime limit_ms: u64, comptime func: fn () anyerror!void) !void {
+    const Box = struct {
+        done: std.atomic.Value(bool) = .init(false),
+        err_code: ?anyerror = null,
+
+        fn entry(raw: ?*anyopaque) callconv(.c) ?*anyopaque {
+            const b: *@This() = @ptrCast(@alignCast(raw.?));
+            func() catch |e| {
+                b.err_code = e;
+            };
+            b.done.store(true, .release);
+            return null;
+        }
+    };
+    const box = try alloc.create(Box);
+    box.* = .{};
+    var th: std.c.pthread_t = undefined;
+    if (std.c.pthread_create(&th, null, &Box.entry, box) != .SUCCESS) {
+        alloc.destroy(box);
+        return error.OutOfMemory;
+    }
+    const deadline = monotonicNs() + limit_ms * std.time.ns_per_ms;
+    while (!box.done.load(.acquire)) {
+        if (monotonicNs() >= deadline) {
+            _ = std.c.pthread_detach(th);
+            return error.TestTimedOut;
+        }
+        var ts = std.c.timespec{ .sec = 0, .nsec = 2 * std.time.ns_per_ms };
+        _ = std.c.nanosleep(&ts, null);
+    }
+    _ = std.c.pthread_join(th, null);
+    const err_opt = box.err_code;
+    alloc.destroy(box);
+    if (err_opt) |e| return e;
+}
+
+test "rdna4_hsa pm4 locking T1: B1c commit A, open B, wait A, reentrant refusals, commit B" {
+    try runBounded(1500, struct {
+        fn body() !void {
+            const h = try FakePm4Harness.init(.{});
+            defer h.deinit(true);
+            const s = try h.makeStream(4);
+            defer streamRelease(s);
+
+            const c_a = try pm4SubmitNormal(s, h.kern, 1);
+            const c_b = try cmdBegin(s, true);
+
+            // Wait A while streaming B is open on the same thread (O1).
+            _ = try cmdWait(c_a, 0);
+
+            // Second streaming begin on same thread & stream refused (O3).
+            try std.testing.expectError(Error.CommandBufferCommitFailed, cmdBegin(s, true));
+
+            // Normal commit on same thread & stream refused (O4).
+            const c_n = try cmdBegin(s, false);
+            try pm4EncodeDispatch(c_n, h.kern, 2);
+            try std.testing.expectError(Error.CommandBufferCommitFailed, cmdCommitAsync(c_n));
+            cmdRelease(c_n);
+
+            // B still encodes, commits, and completes cleanly (O5).
+            try pm4EncodeDispatch(c_b, h.kern, 3);
+            _ = try cmdCommitAndWait(c_b, 0);
+        }
+    }.body);
+}
+
+test "rdna4_hsa pm4 locking T2: commit A, open B, release A" {
+    try runBounded(1500, struct {
+        fn body() !void {
+            const h = try FakePm4Harness.init(.{});
+            defer h.deinit(true);
+            const s = try h.makeStream(4);
+            defer streamRelease(s);
+
+            const c_a = try pm4SubmitNormal(s, h.kern, 1);
+            const c_b = try cmdBegin(s, true);
+            cmdRelease(c_a);
+            try pm4EncodeDispatch(c_b, h.kern, 2);
+            _ = try cmdCommitAndWait(c_b, 0);
+        }
+    }.body);
+}
+
+test "rdna4_hsa pm4 locking T3: commit A paused, open B, wait A returns timeout in time" {
+    try runBounded(1500, struct {
+        fn body() !void {
+            const h = try FakePm4Harness.init(.{ .timeout_ns = 80 * std.time.ns_per_ms, .paused = true });
+            defer h.deinit(true);
+            const s = try h.makeStream(4);
+            defer streamRelease(s);
+
+            const c_a = try pm4SubmitNormal(s, h.kern, 1);
+            const c_b = try cmdBegin(s, true);
+            try std.testing.expectError(Error.CommandBufferExecutionFailed, cmdWait(c_a, 0));
+            // Unpause and release B cleanly.
+            h.paused.store(false, .release);
+            cmdRelease(c_b);
+        }
+    }.body);
+}
+
+test "rdna4_hsa pm4 locking T4: T1 holds streaming B open while T2 waits for finished A" {
+    try runBounded(1500, struct {
+        fn body() !void {
+            const h = try FakePm4Harness.init(.{});
+            defer h.deinit(true);
+            const s = try h.makeStream(4);
+            defer streamRelease(s);
+
+            const c_a = try pm4SubmitNormal(s, h.kern, 1);
+            const c_b = try cmdBegin(s, true);
+
+            const Waiter = struct {
+                cmd: H,
+                ok: std.atomic.Value(bool) = .init(false),
+                fn run(w: *@This()) void {
+                    _ = cmdWait(w.cmd, 0) catch return;
+                    w.ok.store(true, .release);
+                }
+            };
+            var w: Waiter = .{ .cmd = c_a };
+            const t2 = try std.Thread.spawn(.{}, Waiter.run, .{&w});
+            t2.join();
+            try std.testing.expect(w.ok.load(.acquire));
+
+            try pm4EncodeDispatch(c_b, h.kern, 2);
+            _ = try cmdCommitAndWait(c_b, 0);
+        }
+    }.body);
+}
+
+test "rdna4_hsa pm4 locking T5: streaming B open on stream 1, same thread submits normal and streaming on stream 2" {
+    try runBounded(1500, struct {
+        fn body() !void {
+            const h = try FakePm4Harness.init(.{});
+            defer h.deinit(true);
+            const s1 = try h.makeStream(2);
+            defer streamRelease(s1);
+            const s2 = try h.makeStream(4);
+            defer streamRelease(s2);
+
+            const c1 = try cmdBegin(s1, true);
+            try pm4EncodeDispatch(c1, h.kern, 1);
+
+            const c2_norm = try pm4SubmitNormal(s2, h.kern, 2);
+            _ = try cmdWait(c2_norm, 0);
+
+            const c2_str = try cmdBegin(s2, true);
+            try pm4EncodeDispatch(c2_str, h.kern, 3);
+            _ = try cmdCommitAndWait(c2_str, 0);
+
+            _ = try cmdCommitAndWait(c1, 0);
+        }
+    }.body);
+}
+
+test "rdna4_hsa pm4 locking T6: T1 holds streaming B open on stream 1 while T2 submits on stream 2" {
+    try runBounded(1500, struct {
+        fn body() !void {
+            const h = try FakePm4Harness.init(.{});
+            defer h.deinit(true);
+            const s1 = try h.makeStream(2);
+            defer streamRelease(s1);
+            const s2 = try h.makeStream(4);
+            defer streamRelease(s2);
+
+            const c1 = try cmdBegin(s1, true);
+            try pm4EncodeDispatch(c1, h.kern, 1);
+
+            const Worker = struct {
+                s: H,
+                k: H,
+                ok: std.atomic.Value(bool) = .init(false),
+                fn run(w: *@This()) void {
+                    const c = pm4SubmitNormal(w.s, w.k, 2) catch return;
+                    _ = cmdWait(c, 0) catch return;
+                    w.ok.store(true, .release);
+                }
+            };
+            var w: Worker = .{ .s = s2, .k = h.kern };
+            const t2 = try std.Thread.spawn(.{}, Worker.run, .{&w});
+            t2.join();
+            try std.testing.expect(w.ok.load(.acquire));
+
+            _ = try cmdCommitAndWait(c1, 0);
+        }
+    }.body);
+}
+
+test "rdna4_hsa pm4 locking T7: alternating dispatches on two streams fence after all dispatches of each command" {
+    try runBounded(1500, struct {
+        fn body() !void {
+            const h = try FakePm4Harness.init(.{});
+            defer h.deinit(true);
+            const s1 = try h.makeStream(2);
+            defer streamRelease(s1);
+            const s2 = try h.makeStream(2);
+            defer streamRelease(s2);
+
+            const c1 = try cmdBegin(s1, true);
+            const c2 = try cmdBegin(s2, true);
+            try pm4EncodeDispatch(c1, h.kern, 11);
+            try pm4EncodeDispatch(c2, h.kern, 21);
+            try pm4EncodeDispatch(c1, h.kern, 12);
+            try pm4EncodeDispatch(c2, h.kern, 22);
+            try cmdCommitAsync(c1);
+            try cmdCommitAsync(c2);
+            _ = try cmdWait(c1, 0);
+            _ = try cmdWait(c2, 0);
+            try std.testing.expectEqual(@as(u32, 4), h.dispatches_executed.load(.acquire));
+        }
+    }.body);
+}
+
+test "rdna4_hsa pm4 locking T8: fake GPU drops first doorbell, gfx1201 HDP + re-ring succeeds well before deadline" {
+    try runBounded(1500, struct {
+        fn body() !void {
+            const h = try FakePm4Harness.init(.{
+                .timeout_ns = 400 * std.time.ns_per_ms,
+                .is_gfx12 = true,
+                .drop_doorbells = 1,
+            });
+            defer h.deinit(true);
+            const s = try h.makeStream(2);
+            defer streamRelease(s);
+
+            const t0 = monotonicNs();
+            const c = try pm4SubmitNormal(s, h.kern, 8);
+            _ = try cmdWait(c, 0);
+            const dt_ms = @divTrunc(monotonicNs() - t0, std.time.ns_per_ms);
+            try std.testing.expect(dt_ms < 250);
+        }
+    }.body);
+}
+
+test "rdna4_hsa pm4 locking T9: B times out then older finished A wait succeeds; queue stays stalled and rejects new commit" {
+    try runBounded(1500, struct {
+        fn body() !void {
+            const h = try FakePm4Harness.init(.{ .timeout_ns = 80 * std.time.ns_per_ms });
+            defer h.deinit(true);
+            const s = try h.makeStream(4);
+            defer streamRelease(s);
+
+            const c_a = try pm4SubmitNormal(s, h.kern, 1);
+            // Let A finish in the fake GPU, then pause before B.
+            const wait_start = monotonicNs();
+            while (h.fences_executed.load(.acquire) < 1 and monotonicNs() - wait_start < 500 * std.time.ns_per_ms) {
+                var ts = std.c.timespec{ .sec = 0, .nsec = 1 * std.time.ns_per_ms };
+                _ = std.c.nanosleep(&ts, null);
+            }
+            h.paused.store(true, .release);
+
+            const c_b = try pm4SubmitNormal(s, h.kern, 2);
+            try std.testing.expectError(Error.CommandBufferExecutionFailed, cmdWait(c_b, 0));
+
+            // Older finished A still succeeds, and MUST NOT clear the stalled state for B!
+            _ = try cmdWait(c_a, 0);
+
+            // New commit while B is still stalled must be refused immediately.
+            const c_c = try cmdBegin(s, false);
+            try pm4EncodeDispatch(c_c, h.kern, 3);
+            try std.testing.expectError(Error.CommandBufferExecutionFailed, cmdCommitAsync(c_c));
+            cmdRelease(c_c);
+        }
+    }.body);
+}
+
+test "rdna4_hsa pm4 locking T10: after timeout signal arrives late, fresh context succeeds while old context stays lost" {
+    try runBounded(1500, struct {
+        fn body() !void {
+            const h = try FakePm4Harness.init(.{ .timeout_ns = 80 * std.time.ns_per_ms, .paused = true });
+            defer h.deinit(true);
+            const s1 = try h.makeStream(3);
+            defer streamRelease(s1);
+
+            const c_b = try pm4SubmitNormal(s1, h.kern, 1);
+            try std.testing.expectError(Error.CommandBufferExecutionFailed, cmdWait(c_b, 0));
+
+            // Unpause GPU so the timed-out fence arrives late.
+            h.paused.store(false, .release);
+            const wait_start = monotonicNs();
+            while (h.fences_executed.load(.acquire) < 1 and monotonicNs() - wait_start < 500 * std.time.ns_per_ms) {
+                var ts = std.c.timespec{ .sec = 0, .nsec = 1 * std.time.ns_per_ms };
+                _ = std.c.nanosleep(&ts, null);
+            }
+            try std.testing.expect(h.fences_executed.load(.acquire) >= 1);
+
+            // A fresh device/context sharing the recovered PM4 queue succeeds immediately.
+            const dev2 = try h.makeExtraDevice(120 * std.time.ns_per_ms);
+            defer {
+                as(Device, dev2).kfd = null;
+                deviceRelease(dev2);
+            }
+            const k2 = try FakePm4Harness.makeKernelForDev(dev2);
+            defer kernelRelease(k2);
+            const s2 = try streamCreate(dev2);
+            defer streamRelease(s2);
+            const s2_ptr = as(Stream, s2);
+            const buf = try alloc.alignedAlloc(u8, comptime std.mem.Alignment.fromByteUnits(4096), 512 * 1024);
+            try h.slabs_to_free.append(alloc, buf);
+            try s2_ptr.free_slabs.append(alloc, .{
+                .ptr = @ptrCast(buf.ptr),
+                .cap = buf.len,
+                .kfd_alloc = .{ .va = @intFromPtr(buf.ptr), .size = buf.len, .handle = 0, .cpu_mapped = false },
+            });
+            const c2 = try pm4SubmitNormal(s2, k2, 2);
+            _ = try cmdWait(c2, 0);
+        }
+    }.body);
+}
+
+test "rdna4_hsa pm4 locking T11: B open while another thread wait times out; B next launch and commit refused at once" {
+    try runBounded(1500, struct {
+        fn body() !void {
+            const h = try FakePm4Harness.init(.{ .timeout_ns = 80 * std.time.ns_per_ms, .paused = true });
+            defer h.deinit(true);
+            const s1 = try h.makeStream(3);
+            defer streamRelease(s1);
+            const s2 = try h.makeStream(3);
+            defer streamRelease(s2);
+
+            const c_a = try pm4SubmitNormal(s1, h.kern, 1);
+            const c_b = try cmdBegin(s2, true);
+
+            const Waiter = struct {
+                cmd: H,
+                timed_out: std.atomic.Value(bool) = .init(false),
+                fn run(w: *@This()) void {
+                    _ = cmdWait(w.cmd, 0) catch {
+                        w.timed_out.store(true, .release);
+                    };
+                }
+            };
+            var w: Waiter = .{ .cmd = c_a };
+            const t2 = try std.Thread.spawn(.{}, Waiter.run, .{&w});
+            t2.join();
+            try std.testing.expect(w.timed_out.load(.acquire));
+
+            try pm4EncodeDispatch(c_b, h.kern, 2);
+            try std.testing.expectError(Error.CommandBufferExecutionFailed, cmdCommitAsync(c_b));
+            cmdRelease(c_b);
+        }
+    }.body);
+}
+
+test "rdna4_hsa pm4 locking T12: ring full and submitter waits; another thread wait for finished command returns at once" {
+    try runBounded(1500, struct {
+        fn body() !void {
+            const h = try FakePm4Harness.init(.{ .ring_dwords = 256, .timeout_ns = 250 * std.time.ns_per_ms });
+            defer h.deinit(true);
+            const s1 = try h.makeStream(3);
+            defer streamRelease(s1);
+            const s2 = try h.makeStream(3);
+            defer streamRelease(s2);
+
+            const c_a = try pm4SubmitNormal(s1, h.kern, 1);
+            const wait_start = monotonicNs();
+            while (h.fences_executed.load(.acquire) < 1 and monotonicNs() - wait_start < 500 * std.time.ns_per_ms) {
+                var ts = std.c.timespec{ .sec = 0, .nsec = 1 * std.time.ns_per_ms };
+                _ = std.c.nanosleep(&ts, null);
+            }
+            // Pause GPU and fill the tiny 256-DW ring on a submitter thread so it blocks waiting for space.
+            h.paused.store(true, .release);
+
+            const Submitter = struct {
+                s: H,
+                k: H,
+                started: std.atomic.Value(bool) = .init(false),
+                fn run(sub: *@This()) void {
+                    const c = cmdBegin(sub.s, true) catch return;
+                    sub.started.store(true, .release);
+                    for (0..32) |i| {
+                        pm4EncodeDispatch(c, sub.k, @intCast(i)) catch break;
+                    }
+                    cmdRelease(c);
+                }
+            };
+            var sub: Submitter = .{ .s = s2, .k = h.kern };
+            const t_sub = try std.Thread.spawn(.{}, Submitter.run, .{&sub});
+            while (!sub.started.load(.acquire)) {
+                var ts = std.c.timespec{ .sec = 0, .nsec = 1 * std.time.ns_per_ms };
+                _ = std.c.nanosleep(&ts, null);
+            }
+            var ts20 = std.c.timespec{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+            _ = std.c.nanosleep(&ts20, null);
+
+            // Waiting on finished c_a MUST return immediately (< 50 ms), NOT wait for submitter's 250 ms timeout!
+            const t0 = monotonicNs();
+            _ = try cmdWait(c_a, 0);
+            const dt_ms = @divTrunc(monotonicNs() - t0, std.time.ns_per_ms);
+            h.paused.store(false, .release);
+            t_sub.join();
+            try std.testing.expect(dt_ms < 80);
+        }
+    }.body);
+}
+
+test "rdna4_hsa pm4 locking T13: ring full, all fences done, nobody waited; next append reclaims without a new sync fence" {
+    try runBounded(1500, struct {
+        fn body() !void {
+            const h = try FakePm4Harness.init(.{ .ring_dwords = 256 });
+            defer h.deinit(true);
+            const s = try h.makeStream(8);
+            defer streamRelease(s);
+
+            var cmds: [6]H = undefined;
+            for (0..6) |i| {
+                cmds[i] = try pm4SubmitNormal(s, h.kern, @intCast(i + 1));
+                // Wait for fake GPU to execute the fence WITHOUT calling cmdWait!
+                const target: u32 = @intCast(i + 1);
+                const t0 = monotonicNs();
+                while (h.fences_executed.load(.acquire) < target and monotonicNs() - t0 < 500 * std.time.ns_per_ms) {
+                    var ts = std.c.timespec{ .sec = 0, .nsec = 500_000 };
+                    _ = std.c.nanosleep(&ts, null);
+                }
+            }
+            // Exactly 6 commit fences must have run (zero extra sync fences emitted during append!).
+            try std.testing.expectEqual(@as(u32, 6), h.fences_executed.load(.acquire));
+            for (cmds) |c| _ = try cmdWait(c, 0);
+        }
+    }.body);
+}
+
+test "rdna4_hsa pm4 locking T14: completion handler of empty streaming commit waits for older command" {
+    try runBounded(1500, struct {
+        fn body() !void {
+            const h = try FakePm4Harness.init(.{});
+            defer h.deinit(true);
+            const s = try h.makeStream(4);
+            defer streamRelease(s);
+
+            const c_a = try pm4SubmitNormal(s, h.kern, 1);
+            const c_b = try cmdBegin(s, true);
+
+            const Cb = struct {
+                older: H,
+                ok: std.atomic.Value(bool) = .init(false),
+                fn call(ctx_raw: ?*anyopaque, _: c_int) callconv(.c) void {
+                    const self: *@This() = @ptrCast(@alignCast(ctx_raw.?));
+                    _ = cmdWait(self.older, 0) catch return;
+                    self.ok.store(true, .release);
+                }
+            };
+            var cb: Cb = .{ .older = c_a };
+            try cmdAddCompletedHandler(c_b, Cb.call, &cb);
+            try cmdCommitAsync(c_b);
+            _ = try cmdWait(c_b, 0);
+            try std.testing.expect(cb.ok.load(.acquire));
+        }
+    }.body);
+}
+
+test "rdna4_hsa pm4 locking T15: one streaming buffer fills the ring more than twice" {
+    try runBounded(1500, struct {
+        fn body() !void {
+            const h = try FakePm4Harness.init(.{ .ring_dwords = 256 });
+            defer h.deinit(true);
+            const s = try h.makeStream(4);
+            defer streamRelease(s);
+
+            const c = try cmdBegin(s, true);
+            for (0..40) |i| {
+                try pm4EncodeDispatch(c, h.kern, @intCast(i));
+            }
+            _ = try cmdCommitAndWait(c, 0);
+            try std.testing.expectEqual(@as(u32, 40), h.dispatches_executed.load(.acquire));
+        }
+    }.body);
+}
+
+test "rdna4_hsa pm4 locking T16: mid-encoding failure drains then frees; drain timeout leaks slab" {
+    try runBounded(1500, struct {
+        fn body() !void {
+            // Part A: normal mid-encoding abandon drains and returns slab to free_slabs.
+            {
+                const h = try FakePm4Harness.init(.{});
+                defer h.deinit(true);
+                const s = try h.makeStream(1);
+                defer streamRelease(s);
+                const s_ptr = as(Stream, s);
+
+                const c = try cmdBegin(s, true);
+                try pm4EncodeDispatch(c, h.kern, 1);
+                cmdRelease(c);
+                try std.testing.expectEqual(@as(usize, 1), s_ptr.free_slabs.items.len);
+            }
+            // Part B: paused GPU causes drain timeout -> slab MUST be leaked (not returned to free_slabs).
+            {
+                const h = try FakePm4Harness.init(.{ .timeout_ns = 60 * std.time.ns_per_ms, .paused = true });
+                defer h.deinit(true);
+                const s = try h.makeStream(1);
+                defer streamRelease(s);
+                const s_ptr = as(Stream, s);
+
+                const c = try cmdBegin(s, true);
+                try pm4EncodeDispatch(c, h.kern, 1);
+                cmdRelease(c);
+                try std.testing.expectEqual(@as(usize, 0), s_ptr.free_slabs.items.len);
+            }
+        }
+    }.body);
+}
+
+test "rdna4_hsa pm4 locking T17: two threads submit and wait in a loop with monotonic doorbell" {
+    try runBounded(3000, struct {
+        fn body() !void {
+            const h = try FakePm4Harness.init(.{ .ring_dwords = 512 });
+            defer h.deinit(true);
+            const s1 = try h.makeStream(4);
+            defer streamRelease(s1);
+            const s2 = try h.makeStream(4);
+            defer streamRelease(s2);
+
+            const Loop = struct {
+                s: H,
+                k: H,
+                ok: std.atomic.Value(bool) = .init(false),
+                fn run(l: *@This()) void {
+                    for (0..25) |i| {
+                        const c = pm4SubmitNormal(l.s, l.k, @intCast(i)) catch return;
+                        _ = cmdWait(c, 0) catch return;
+                    }
+                    l.ok.store(true, .release);
+                }
+            };
+            var l1: Loop = .{ .s = s1, .k = h.kern };
+            var l2: Loop = .{ .s = s2, .k = h.kern };
+            const t1 = try std.Thread.spawn(.{}, Loop.run, .{&l1});
+            const t2 = try std.Thread.spawn(.{}, Loop.run, .{&l2});
+            t1.join();
+            t2.join();
+            try std.testing.expect(l1.ok.load(.acquire));
+            try std.testing.expect(l2.ok.load(.acquire));
+            try std.testing.expect(!h.db_violation.load(.acquire));
+        }
+    }.body);
+}
+
+test "rdna4_hsa pm4 locking T18: release stream and device handles before cmdWait" {
+    try runBounded(1500, struct {
+        fn body() !void {
+            const h = try FakePm4Harness.init(.{});
+            defer h.deinit(false);
+            const s = try h.makeStream(2);
+            const c = try pm4SubmitNormal(s, h.kern, 1);
+            kernelRelease(h.kern);
+            streamRelease(s);
+            deviceRelease(h.dev);
+            _ = try cmdWait(c, 0);
+        }
+    }.body);
+}
+
+test "rdna4_hsa pm4 locking T19: eight streams with open buffers and nearly full ring commit back to back" {
+    try runBounded(1500, struct {
+        fn body() !void {
+            const h = try FakePm4Harness.init(.{ .ring_dwords = 256 });
+            defer h.deinit(true);
+            var streams: [8]H = undefined;
+            var cmds: [8]H = undefined;
+            for (0..8) |i| {
+                streams[i] = try h.makeStream(2);
+            }
+            defer for (streams) |s| streamRelease(s);
+
+            for (0..8) |i| {
+                cmds[i] = try cmdBegin(streams[i], true);
+                try pm4EncodeDispatch(cmds[i], h.kern, @intCast(i + 1));
+            }
+            // Commit all 8 back-to-back without any intervening append or wait (A1).
+            for (cmds) |c| {
+                try cmdCommitAsync(c);
+            }
+            for (cmds) |c| {
+                _ = try cmdWait(c, 0);
+            }
+            try std.testing.expectEqual(@as(u32, 8), h.dispatches_executed.load(.acquire));
+        }
+    }.body);
+}
+
+test "rdna4_hsa pm4 locking T20: timeout reports completion status -2 and retains held slab on both PM4 and AQL" {
+    const StatusRec = struct {
+        called: bool = false,
+        status: c_int = 99,
+        fn cb(raw: ?*anyopaque, st: c_int) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.called = true;
+            self.status = st;
+        }
+    };
+
+    // 1. PM4 timeout -> status must be -2 (not proven GPU stopped) and slab must not return to free_slabs.
+    {
+        const h = try FakePm4Harness.init(.{ .timeout_ns = 60 * std.time.ns_per_ms, .paused = true });
+        defer h.deinit(true);
+        const s = try h.makeStream(1);
+        defer streamRelease(s);
+        const s_ptr = as(Stream, s);
+
+        const c = try cmdBegin(s, false);
+        var rec: StatusRec = .{};
+        try cmdAddCompletedHandler(c, StatusRec.cb, &rec);
+        try pm4EncodeDispatch(c, h.kern, 1);
+        try cmdCommitAsync(c);
+        try std.testing.expectError(Error.CommandBufferExecutionFailed, cmdWait(c, 0));
+        try std.testing.expect(rec.called);
+        try std.testing.expectEqual(@as(c_int, -2), rec.status);
+        try std.testing.expectEqual(@as(usize, 0), s_ptr.free_slabs.items.len);
+    }
+
+    // 2. AQL timeout -> status must ALSO be -2 and slab must not return to free_slabs.
+    {
+        var mock: MockHsaState = .{ .kernarg_size = 16, .wait_return_val = 1 };
+        mock.reset();
+        var info: hal.DeviceInfo = .{};
+        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
+        defer deviceRelease(dev);
+        as(Device, dev).dispatch_timeout_ns = 30 * std.time.ns_per_ms;
+        const s = try streamCreate(dev);
+        defer streamRelease(s);
+        const s_ptr = as(Stream, s);
+        const ck = try kernelCompile(dev, .hsaco, "\x7fELF\x02\x01\x01\x40t20-aql", "k_t20", .fast);
+        defer kernelRelease(ck.raw);
+
+        const c = try cmdBegin(s, false);
+        var rec: StatusRec = .{};
+        try cmdAddCompletedHandler(c, StatusRec.cb, &rec);
+        try pm4EncodeDispatch(c, ck.raw, 1);
+        try cmdCommitAsync(c);
+        try std.testing.expectError(Error.CommandBufferExecutionFailed, cmdWait(c, 0));
+        try std.testing.expect(rec.called);
+        try std.testing.expectEqual(@as(c_int, -2), rec.status);
+        try std.testing.expectEqual(@as(usize, 0), s_ptr.free_slabs.items.len);
+    }
+}
+
+test "rdna4_hsa pm4 locking T21: B1 two contexts; unfenced streaming launch abandoned on timeout keeps queue permanently dead after GPU catches up" {
+    try runBounded(2000, struct {
+        fn body() !void {
+            const h = try FakePm4Harness.init(.{ .timeout_ns = 70 * std.time.ns_per_ms, .paused = true });
+            defer h.deinit(true);
+            const s1 = try h.makeStream(2);
+            defer streamRelease(s1);
+
+            // Context 1 submits A while GPU is paused.
+            const c1 = try pm4SubmitNormal(s1, h.kern, 1);
+
+            // Context 2 opens streaming B and puts 1 launch into the PM4 ring.
+            const dev2 = try h.makeExtraDevice(70 * std.time.ns_per_ms);
+            defer {
+                as(Device, dev2).kfd = null;
+                deviceRelease(dev2);
+            }
+            const k2 = try FakePm4Harness.makeKernelForDev(dev2);
+            defer kernelRelease(k2);
+            const s2 = try streamCreate(dev2);
+            defer streamRelease(s2);
+            {
+                const buf = try alloc.alignedAlloc(u8, comptime std.mem.Alignment.fromByteUnits(4096), 512 * 1024);
+                try h.slabs_to_free.append(alloc, buf);
+                try as(Stream, s2).free_slabs.append(alloc, .{
+                    .ptr = @ptrCast(buf.ptr),
+                    .cap = buf.len,
+                    .kfd_alloc = .{ .va = @intFromPtr(buf.ptr), .size = buf.len, .handle = 0, .cpu_mapped = false },
+                });
+            }
+            const c2 = try cmdBegin(s2, true);
+            try pm4EncodeDispatch(c2, k2, 2);
+
+            // Context 1 times out waiting for A.
+            try std.testing.expectError(Error.CommandBufferExecutionFailed, cmdWait(c1, 0));
+
+            // Context 2's next launch sees stalled queue and fails; commit fails (core would free holds).
+            try pm4EncodeDispatch(c2, k2, 3);
+            try std.testing.expectError(Error.CommandBufferExecutionFailed, cmdCommitAsync(c2));
+            cmdRelease(c2);
+
+            // GPU now catches up and completes c1's late fence (sig >= failed_at).
+            h.paused.store(false, .release);
+            const wait_start = monotonicNs();
+            while (h.fences_executed.load(.acquire) < 1 and monotonicNs() - wait_start < 500 * std.time.ns_per_ms) {
+                var ts = std.c.timespec{ .sec = 0, .nsec = 1 * std.time.ns_per_ms };
+                _ = std.c.nanosleep(&ts, null);
+            }
+            try std.testing.expect(h.fences_executed.load(.acquire) >= 1);
+
+            // Fresh Context 3 MUST STILL BE REFUSED because Context 2 left unfenced launches in the ring!
+            const dev3 = try h.makeExtraDevice(100 * std.time.ns_per_ms);
+            defer {
+                as(Device, dev3).kfd = null;
+                deviceRelease(dev3);
+            }
+            const k3 = try FakePm4Harness.makeKernelForDev(dev3);
+            defer kernelRelease(k3);
+            const s3 = try streamCreate(dev3);
+            defer streamRelease(s3);
+            {
+                const buf = try alloc.alignedAlloc(u8, comptime std.mem.Alignment.fromByteUnits(4096), 512 * 1024);
+                try h.slabs_to_free.append(alloc, buf);
+                try as(Stream, s3).free_slabs.append(alloc, .{
+                    .ptr = @ptrCast(buf.ptr),
+                    .cap = buf.len,
+                    .kfd_alloc = .{ .va = @intFromPtr(buf.ptr), .size = buf.len, .handle = 0, .cpu_mapped = false },
+                });
+            }
+            const c3 = try cmdBegin(s3, false);
+            defer cmdRelease(c3);
+            try pm4EncodeDispatch(c3, k3, 4);
+            try std.testing.expectError(Error.CommandBufferExecutionFailed, cmdCommitAsync(c3));
+        }
+    }.body);
+}
+
+test "rdna4_hsa pm4 locking T22: B1 ring-full timeout mid normal commit keeps queue permanently dead after GPU catches up" {
+    try runBounded(2000, struct {
+        fn body() !void {
+            const h = try FakePm4Harness.init(.{ .ring_dwords = 256, .timeout_ns = 70 * std.time.ns_per_ms, .paused = true });
+            defer h.deinit(true);
+            const s1 = try h.makeStream(2);
+            defer streamRelease(s1);
+
+            // Normal CB with enough dispatches to put li>0 into the 256-DW ring then hit ring-full timeout.
+            const c1 = try cmdBegin(s1, false);
+            for (0..12) |i| {
+                try pm4EncodeDispatch(c1, h.kern, @intCast(i + 1));
+            }
+            try std.testing.expectError(Error.CommandBufferExecutionFailed, cmdCommitAsync(c1));
+            cmdRelease(c1);
+
+            // Unpause GPU so the internal mid-ring fence arrives and drains the ring (sig >= failed_at).
+            h.paused.store(false, .release);
+            const wait_start = monotonicNs();
+            while (h.fences_executed.load(.acquire) < 1 and monotonicNs() - wait_start < 500 * std.time.ns_per_ms) {
+                var ts = std.c.timespec{ .sec = 0, .nsec = 1 * std.time.ns_per_ms };
+                _ = std.c.nanosleep(&ts, null);
+            }
+            try std.testing.expect(h.fences_executed.load(.acquire) >= 1);
+
+            // Fresh context MUST STILL BE REFUSED because c1 abandoned unfenced launches in the ring!
+            const dev2 = try h.makeExtraDevice(100 * std.time.ns_per_ms);
+            defer {
+                as(Device, dev2).kfd = null;
+                deviceRelease(dev2);
+            }
+            const k2 = try FakePm4Harness.makeKernelForDev(dev2);
+            defer kernelRelease(k2);
+            const s2 = try streamCreate(dev2);
+            defer streamRelease(s2);
+            {
+                const buf = try alloc.alignedAlloc(u8, comptime std.mem.Alignment.fromByteUnits(4096), 512 * 1024);
+                try h.slabs_to_free.append(alloc, buf);
+                try as(Stream, s2).free_slabs.append(alloc, .{
+                    .ptr = @ptrCast(buf.ptr),
+                    .cap = buf.len,
+                    .kfd_alloc = .{ .va = @intFromPtr(buf.ptr), .size = buf.len, .handle = 0, .cpu_mapped = false },
+                });
+            }
+            const c2 = try cmdBegin(s2, false);
+            defer cmdRelease(c2);
+            try pm4EncodeDispatch(c2, k2, 99);
+            try std.testing.expectError(Error.CommandBufferExecutionFailed, cmdCommitAsync(c2));
+        }
+    }.body);
+}
+
+test "rdna4_hsa pm4 locking T23: B1 drain timeout on uncommitted streaming release keeps queue permanently dead after GPU catches up" {
+    try runBounded(2000, struct {
+        fn body() !void {
+            const h = try FakePm4Harness.init(.{ .timeout_ns = 70 * std.time.ns_per_ms, .paused = true });
+            defer h.deinit(true);
+            const s1 = try h.makeStream(1);
+            defer streamRelease(s1);
+
+            // Streaming CB puts 1 launch in ring, then is released uncommitted while GPU is paused.
+            const c1 = try cmdBegin(s1, true);
+            try pm4EncodeDispatch(c1, h.kern, 1);
+            cmdRelease(c1);
+
+            // Unpause GPU so drain's fence completes late (sig >= failed_at).
+            h.paused.store(false, .release);
+            const wait_start = monotonicNs();
+            while (h.fences_executed.load(.acquire) < 1 and monotonicNs() - wait_start < 500 * std.time.ns_per_ms) {
+                var ts = std.c.timespec{ .sec = 0, .nsec = 1 * std.time.ns_per_ms };
+                _ = std.c.nanosleep(&ts, null);
+            }
+            try std.testing.expect(h.fences_executed.load(.acquire) >= 1);
+
+            // Fresh context MUST STILL BE REFUSED because uncommitted streaming drain timed out!
+            const dev2 = try h.makeExtraDevice(100 * std.time.ns_per_ms);
+            defer {
+                as(Device, dev2).kfd = null;
+                deviceRelease(dev2);
+            }
+            const k2 = try FakePm4Harness.makeKernelForDev(dev2);
+            defer kernelRelease(k2);
+            const s2 = try streamCreate(dev2);
+            defer streamRelease(s2);
+            {
+                const buf = try alloc.alignedAlloc(u8, comptime std.mem.Alignment.fromByteUnits(4096), 512 * 1024);
+                try h.slabs_to_free.append(alloc, buf);
+                try as(Stream, s2).free_slabs.append(alloc, .{
+                    .ptr = @ptrCast(buf.ptr),
+                    .cap = buf.len,
+                    .kfd_alloc = .{ .va = @intFromPtr(buf.ptr), .size = buf.len, .handle = 0, .cpu_mapped = false },
+                });
+            }
+            const c2 = try cmdBegin(s2, false);
+            defer cmdRelease(c2);
+            try pm4EncodeDispatch(c2, k2, 2);
+            try std.testing.expectError(Error.CommandBufferExecutionFailed, cmdCommitAsync(c2));
+        }
+    }.body);
+}
+
+// ============================================================================
+// AQL Mock Locking Parity Tests (T1-T6, work/rdna-pm4-locking/map-and-design.md)
+// ============================================================================
+
+test "rdna4_hsa aql locking T1: commit A, open B, wait A, reentrant refusals, commit B" {
+    var mock: MockHsaState = .{ .kernarg_size = 64 };
+    mock.reset();
+    var info: hal.DeviceInfo = .{};
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
+    defer deviceRelease(dev);
+    const s = try streamCreate(dev);
+    defer streamRelease(s);
+    const ck = try kernelCompile(dev, .hsaco, "\x7fELF\x02\x01\x01\x40aql-t1", "k_t1", .fast);
+    defer kernelRelease(ck.raw);
+
+    const c_a = try pm4SubmitNormal(s, ck.raw, 1);
+    const c_b = try cmdBegin(s, true);
+    _ = try cmdWait(c_a, 0);
+    try std.testing.expectError(Error.CommandBufferCommitFailed, cmdBegin(s, true));
+    const c_n = try cmdBegin(s, false);
+    try pm4EncodeDispatch(c_n, ck.raw, 2);
+    try std.testing.expectError(Error.CommandBufferCommitFailed, cmdCommitAsync(c_n));
+    cmdRelease(c_n);
+    try pm4EncodeDispatch(c_b, ck.raw, 3);
+    _ = try cmdCommitAndWait(c_b, 0);
+}
+
+test "rdna4_hsa aql locking T2: commit A, open B, release A, commit B" {
+    var mock: MockHsaState = .{ .kernarg_size = 64 };
+    mock.reset();
+    var info: hal.DeviceInfo = .{};
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
+    defer deviceRelease(dev);
+    const s = try streamCreate(dev);
+    defer streamRelease(s);
+    const ck = try kernelCompile(dev, .hsaco, "\x7fELF\x02\x01\x01\x40aql-t2", "k_t2", .fast);
+    defer kernelRelease(ck.raw);
+
+    const c_a = try pm4SubmitNormal(s, ck.raw, 1);
+    const c_b = try cmdBegin(s, true);
+    cmdRelease(c_a);
+    try pm4EncodeDispatch(c_b, ck.raw, 2);
+    _ = try cmdCommitAndWait(c_b, 0);
+}
+
+test "rdna4_hsa aql locking T3: commit A times out while B open; wait A returns timeout in time" {
+    var mock: MockHsaState = .{ .kernarg_size = 64, .wait_return_val = 1 };
+    mock.reset();
+    var info: hal.DeviceInfo = .{};
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
+    defer deviceRelease(dev);
+    as(Device, dev).dispatch_timeout_ns = 40 * std.time.ns_per_ms;
+    const s = try streamCreate(dev);
+    defer streamRelease(s);
+    const ck = try kernelCompile(dev, .hsaco, "\x7fELF\x02\x01\x01\x40aql-t3", "k_t3", .fast);
+    defer kernelRelease(ck.raw);
+
+    const c_a = try pm4SubmitNormal(s, ck.raw, 1);
+    const c_b = try cmdBegin(s, true);
+    try std.testing.expectError(Error.CommandBufferExecutionFailed, cmdWait(c_a, 0));
+    cmdRelease(c_b);
+}
+
+test "rdna4_hsa aql locking T4: T1 holds streaming B open while T2 waits for finished A" {
+    var mock: MockHsaState = .{ .kernarg_size = 64 };
+    mock.reset();
+    var info: hal.DeviceInfo = .{};
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
+    defer deviceRelease(dev);
+    const s = try streamCreate(dev);
+    defer streamRelease(s);
+    const ck = try kernelCompile(dev, .hsaco, "\x7fELF\x02\x01\x01\x40aql-t4", "k_t4", .fast);
+    defer kernelRelease(ck.raw);
+
+    const c_a = try pm4SubmitNormal(s, ck.raw, 1);
+    const c_b = try cmdBegin(s, true);
+
+    const Waiter = struct {
+        cmd: H,
+        ok: std.atomic.Value(bool) = .init(false),
+        fn run(w: *@This()) void {
+            _ = cmdWait(w.cmd, 0) catch return;
+            w.ok.store(true, .release);
+        }
+    };
+    var w: Waiter = .{ .cmd = c_a };
+    const t2 = try std.Thread.spawn(.{}, Waiter.run, .{&w});
+    t2.join();
+    try std.testing.expect(w.ok.load(.acquire));
+
+    try pm4EncodeDispatch(c_b, ck.raw, 2);
+    _ = try cmdCommitAndWait(c_b, 0);
+}
+
+test "rdna4_hsa aql locking T5: streaming B open on stream 1, same thread submits normal and streaming on stream 2" {
+    var mock: MockHsaState = .{ .kernarg_size = 64 };
+    mock.reset();
+    var info: hal.DeviceInfo = .{};
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
+    defer deviceRelease(dev);
+    const s1 = try streamCreate(dev);
+    defer streamRelease(s1);
+    const s2 = try streamCreate(dev);
+    defer streamRelease(s2);
+    const ck = try kernelCompile(dev, .hsaco, "\x7fELF\x02\x01\x01\x40aql-t5", "k_t5", .fast);
+    defer kernelRelease(ck.raw);
+
+    const c1 = try cmdBegin(s1, true);
+    try pm4EncodeDispatch(c1, ck.raw, 1);
+
+    const c2_norm = try pm4SubmitNormal(s2, ck.raw, 2);
+    _ = try cmdWait(c2_norm, 0);
+
+    const c2_str = try cmdBegin(s2, true);
+    try pm4EncodeDispatch(c2_str, ck.raw, 3);
+    _ = try cmdCommitAndWait(c2_str, 0);
+
+    _ = try cmdCommitAndWait(c1, 0);
+}
+
+test "rdna4_hsa aql locking T6: T1 holds streaming B open on stream 1 while T2 submits on stream 2" {
+    var mock: MockHsaState = .{ .kernarg_size = 64 };
+    mock.reset();
+    var info: hal.DeviceInfo = .{};
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
+    defer deviceRelease(dev);
+    const s1 = try streamCreate(dev);
+    defer streamRelease(s1);
+    const s2 = try streamCreate(dev);
+    defer streamRelease(s2);
+    const ck = try kernelCompile(dev, .hsaco, "\x7fELF\x02\x01\x01\x40aql-t6", "k_t6", .fast);
+    defer kernelRelease(ck.raw);
+
+    const c1 = try cmdBegin(s1, true);
+    try pm4EncodeDispatch(c1, ck.raw, 1);
+
+    const Worker = struct {
+        s: H,
+        k: H,
+        ok: std.atomic.Value(bool) = .init(false),
+        fn run(w: *@This()) void {
+            const c = pm4SubmitNormal(w.s, w.k, 2) catch return;
+            _ = cmdWait(c, 0) catch return;
+            w.ok.store(true, .release);
+        }
+    };
+    var w: Worker = .{ .s = s2, .k = ck.raw };
+    const t2 = try std.Thread.spawn(.{}, Worker.run, .{&w});
+    t2.join();
+    try std.testing.expect(w.ok.load(.acquire));
+
+    _ = try cmdCommitAndWait(c1, 0);
 }

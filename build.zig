@@ -249,6 +249,8 @@ const CoreModules = struct {
     precompile_probe_record: ?std.Build.LazyPath,
     qs_metal_c: *std.Build.Module,
     qs_metal_tc: *std.Build.Step.TranslateC,
+    qs_rdna_kfd_c: *std.Build.Module,
+    qs_rdna_kfd_tc: *std.Build.Step.TranslateC,
     test_qs_metal_c: ?*std.Build.Module,
     test_qs_metal_tc: ?*std.Build.Step.TranslateC,
     precompiled_metallibs: *std.Build.Module,
@@ -309,6 +311,7 @@ const CoreModules = struct {
             self.qs_nonfinite_lint,
             self.metal_units,
             self.qs_metal_c,
+            self.qs_rdna_kfd_c,
             self.precompiled_metallibs,
             self.aot_hook,
         }) catch @panic("OOM");
@@ -329,6 +332,7 @@ const CoreModules = struct {
         roots.append(allocator, self.root) catch @panic("OOM");
         if (self.test_root != self.root) roots.append(allocator, self.test_root) catch @panic("OOM");
         tcs.append(allocator, self.qs_metal_tc) catch @panic("OOM");
+        tcs.append(allocator, self.qs_rdna_kfd_tc) catch @panic("OOM");
         if (self.test_qs_metal_tc) |tc| tcs.append(allocator, tc) catch @panic("OOM");
     }
 };
@@ -693,6 +697,13 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         tc.defineCMacro("QS_ENABLE_TEST_PROBES", "1");
     }
     const qs_metal_c_mod = tc.createModule();
+
+    const kfd_tc = b.addTranslateC(.{
+        .root_source_file = b.path("src/c/qs_rdna_kfd.h"),
+        .target = opts.target,
+        .optimize = opts.optimize,
+    });
+    const qs_rdna_kfd_c_mod = kfd_tc.createModule();
 
     const want_precompile = opts.shared_precompiled == null and opts.precompile and opts.target.result.os.tag == .macos;
     var qs_aot_modules: []const *std.Build.Module = &.{};
@@ -1072,6 +1083,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "math_mode", .module = math_mode_mod },
             .{ .name = "qs_nonfinite_lint", .module = qs_nonfinite_lint_mod },
             .{ .name = "qs_metal_c", .module = qs_metal_c_mod },
+            .{ .name = "qs_rdna_kfd_c", .module = qs_rdna_kfd_c_mod },
             .{ .name = "aot_hook_impl", .module = aot_hook_mod },
         },
     };
@@ -1086,6 +1098,10 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         quickdevice_build.objcFlagsForDep(b, qdev_dep, opts.test_probes)
     else
         &.{};
+    const qs_rdna_kfd_c_flags: []const []const u8 = if (opts.target.result.os.tag == .linux and opts.target.result.cpu.arch == .x86_64) blk: {
+        const no_env_hdr = qdev_dep.builder.root.joinString(b.allocator, "src/c/qs_no_env.h") catch @panic("OOM");
+        break :blk b.allocator.dupe([]const u8, &.{ "-std=c11", "-D_GNU_SOURCE", "-include", no_env_hdr }) catch @panic("OOM");
+    } else &.{};
     if (opts.target.result.os.tag == .macos) {
         quickdevice_build.attachMacosSdkPaths(b, root_mod, opts.target);
         root_mod.addCSourceFile(.{
@@ -1097,6 +1113,11 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         root_mod.linkFramework("IOKit", .{});
         root_mod.linkFramework("CoreFoundation", .{});
         root_mod.linkFramework("Accelerate", .{});
+    } else if (opts.target.result.os.tag == .linux and opts.target.result.cpu.arch == .x86_64) {
+        root_mod.addCSourceFile(.{
+            .file = b.path("src/c/qs_rdna_kfd.c"),
+            .flags = qs_rdna_kfd_c_flags,
+        });
     }
 
     var test_qs_metal_c_opt: ?*std.Build.Module = null;
@@ -1137,6 +1158,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 .{ .name = "math_mode", .module = math_mode_mod },
                 .{ .name = "qs_nonfinite_lint", .module = qs_nonfinite_lint_mod },
                 .{ .name = "qs_metal_c", .module = qs_metal_c_test },
+                .{ .name = "qs_rdna_kfd_c", .module = qs_rdna_kfd_c_mod },
                 .{ .name = "aot_hook_impl", .module = test_aot_hook_mod },
             },
         });
@@ -1152,6 +1174,11 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             mod.linkFramework("IOKit", .{});
             mod.linkFramework("CoreFoundation", .{});
             mod.linkFramework("Accelerate", .{});
+        } else if (opts.target.result.os.tag == .linux and opts.target.result.cpu.arch == .x86_64) {
+            mod.addCSourceFile(.{
+                .file = b.path("src/c/qs_rdna_kfd.c"),
+                .flags = qs_rdna_kfd_c_flags,
+            });
         }
         break :blk mod;
     } else root_mod;
@@ -1279,6 +1306,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .precompile_probe_record = precompile_probe_record_opt,
         .qs_metal_c = qs_metal_c_mod,
         .qs_metal_tc = tc,
+        .qs_rdna_kfd_c = qs_rdna_kfd_c_mod,
+        .qs_rdna_kfd_tc = kfd_tc,
         .test_qs_metal_c = test_qs_metal_c_opt,
         .test_qs_metal_tc = test_qs_metal_tc_opt,
         .precompiled_metallibs = precompiled_mod,
@@ -6571,6 +6600,7 @@ pub fn build(b: *std.Build) void {
     var quickmetal_lib: ?*std.Build.Step.Compile = null;
     var quickcuda_lib: ?*std.Build.Step.Compile = null;
     var quickhip_lib: ?*std.Build.Step.Compile = null;
+    var quickrdna4_lib: ?*std.Build.Step.Compile = null;
     for (quickdevice_build.backend_catalog.ENTRIES) |spec| {
         const bmod = b.createModule(.{
             .root_source_file = b.path(spec.plugin_src),
@@ -6602,6 +6632,8 @@ pub fn build(b: *std.Build) void {
             quickcuda_lib = blib;
         } else if (spec.kind == .hip) {
             quickhip_lib = blib;
+        } else if (spec.kind == .rdna4_hsa) {
+            quickrdna4_lib = blib;
         }
     }
 
@@ -6617,6 +6649,8 @@ pub fn build(b: *std.Build) void {
             plugin_lib: ?*std.Build.Step.Compile = null,
             env_name: ?[]const u8 = null,
             env_val: ?[]const u8 = null,
+            env2_name: ?[]const u8 = null,
+            env2_val: ?[]const u8 = null,
         };
         const lo_cases = [_]LoadOrderCase{
             .{
@@ -6659,6 +6693,36 @@ pub fn build(b: *std.Build) void {
                 .env_name = "QS_TRACE_CUDA",
                 .env_val = "1",
             },
+            .{
+                .name = "env-load-order-rdna-bogus",
+                .filter = "ENV-O RDNA1: invalid rdna backend env is refused in host with var name and value",
+                .plugin_lib = quickrdna4_lib,
+                .env_name = "QUICKSILVER_RDNA_BACKEND",
+                .env_val = "bogus",
+            },
+            .{
+                .name = "env-load-order-rdna-pm4-nonnum",
+                .filter = "ENV-O RDNA2: quickrdna4 plugin receives pm4 + non-numeric visible ordinal and refuses with diagnostic",
+                .plugin_lib = quickrdna4_lib,
+                .env_name = "QUICKSILVER_RDNA_BACKEND",
+                .env_val = "pm4",
+                .env2_name = "ROCR_VISIBLE_DEVICES",
+                .env2_val = "GPU-deadbeef",
+            },
+            .{
+                .name = "env-load-order-rdna-pm4-dev0",
+                .filter = "ENV-O RDNA3: quickrdna4 plugin receives pm4 + ordinal 0 (never InvalidEnvValue; reports PM4 unavailable without GPU)",
+                .plugin_lib = quickrdna4_lib,
+                .env_name = "QUICKSILVER_RDNA_BACKEND",
+                .env_val = "pm4",
+                .env2_name = "ROCR_VISIBLE_DEVICES",
+                .env2_val = "0",
+            },
+            .{
+                .name = "env-load-order-rdna-direct-flags",
+                .filter = "ENV-O RDNA4: quickrdna4 plugin refuses direct flags=0 (update host) and reserved flag bits",
+                .plugin_lib = quickrdna4_lib,
+            },
         };
         const lo_mod = b.createModule(.{
             .root_source_file = b.path("src/env_load_order_test.zig"),
@@ -6681,6 +6745,12 @@ pub fn build(b: *std.Build) void {
                 "QUICKSILVER_MATH_ORDER",
                 "-u",
                 "QUICKSILVER_BACKEND_PATH",
+                "-u",
+                "QUICKSILVER_RDNA_BACKEND",
+                "-u",
+                "ROCR_VISIBLE_DEVICES",
+                "-u",
+                "QUICKSILVER_ENDPOINT",
             });
             lrun.setName(b.fmt("run test {s}", .{lc.name}));
             lrun.has_side_effects = true;
@@ -6689,6 +6759,9 @@ pub fn build(b: *std.Build) void {
             }
             if (lc.env_name) |k| {
                 lrun.addArg(b.fmt("{s}={s}", .{ k, lc.env_val.? }));
+            }
+            if (lc.env2_name) |k2| {
+                lrun.addArg(b.fmt("{s}={s}", .{ k2, lc.env2_val.? }));
             }
             lrun.addArtifactArg(lo_exe);
             lrun.addArgs(&.{ "--qs-test-filter", lc.filter });

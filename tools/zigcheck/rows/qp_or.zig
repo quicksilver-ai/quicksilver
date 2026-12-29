@@ -1356,6 +1356,13 @@ pub const rows = [_]Row{
                 .remover = "none: patch target containment check",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/release_fetch.zig", .decl = "KnownPublishers.init" },
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "keeps the read error in the set; KnownPublishers.contains reports it and refuses, so a command that never asks still works",
+                .remover = "none: the error is returned at the first question",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/patcher_table_test.zig", .decl = "collectTree" },
                 .name = "catch",
                 .count = 1,

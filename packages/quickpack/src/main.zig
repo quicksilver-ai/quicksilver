@@ -233,8 +233,8 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const explicit_ep = parsed.get("--endpoint");
     const no_install = parsed.has("--no-install");
 
-    const trust_pubs = try parseCliTrustPublishers(ctx, parsed);
-    defer trust.freeTrustOverrides(ctx.gpa, trust_pubs);
+    var publishers = try CliPublishers.init(ctx, parsed);
+    defer publishers.deinit(ctx.gpa);
 
     var gen = try fetcher.openGenerationWrite(allocator, io, ctx.cli_env.homeEnv(), ctx.global_dir);
     defer gen.deinit();
@@ -249,19 +249,18 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .declared => |name| {
             const pin = try m.findDepConst(name).?.formatSourceDisplayAlloc(allocator);
             defer allocator.free(pin);
+            const changes_entry = explicit_kind != null or explicit_subdir != null or explicit_version != null or explicit_sha != null or explicit_build != null;
             std.debug.print(
-                "qpk add: '{s}' is already declared as {s}; to replace it, run `qpk remove {s}` first, or `qpk add` with the full package spec\n",
-                .{ name, pin, name },
+                "qpk add: {s} '{s}', already declared as {s}; to replace it, run `qpk remove {s}` first, or `qpk add` with the full package spec\n",
+                .{ if (changes_entry) "will not change" else "keeping", name, pin, name },
             );
-            if (explicit_kind != null or explicit_subdir != null or explicit_version != null or explicit_sha != null or explicit_build != null) {
-                return error.InvalidArgs;
-            }
+            if (changes_entry) return error.InvalidArgs;
             if (no_install) return;
             return runInstallWithGen(ctx, &gen, &m, null, .{
                 .mode = .install,
                 .explicit_ep = explicit_ep,
                 .no_modify_path = parsed.has("--no-modify-path"),
-                .trust_publishers = trust_pubs,
+                .publishers = &publishers.known,
                 .allow_tty_trust_prompt = true,
                 .local_only = parsed.has("--local"),
                 .positionals = &.{name},
@@ -328,17 +327,19 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         existing_lock.deinit();
     }
 
-    if (explicit_kind == null) {
-        const declared = manifest_edit.startFromDeclaredKind(&m, &dep);
-        if (no_install and !declared and package_arg.kindNeedsFetch(&dep)) {
-            if (spec.short == null) std.debug.print(
+    const declared = explicit_kind == null and manifest_edit.startFromDeclaredKind(&m, &dep);
+    // The kind of a short name is in its table, but not the kind of another folder.
+    const in_table = spec.short != null and explicit_subdir == null;
+    if (explicit_kind == null and !in_table and !(no_install and declared)) {
+        if (no_install and package_arg.kindNeedsFetch(&dep)) {
+            std.debug.print(
                 "qpk add: --no-install does not download '{s}', so its kind is not known; added as '{s}' (pass --kind to change it)\n",
                 .{ dep.name, dep.kind.sectionPrefix() },
             );
-        } else if (spec.short == null and !(no_install and declared)) try applyDeclaredKind(ctx, &m, &dep, .{
+        } else try applyDeclaredKind(ctx, &m, &dep, .{
             .mode = .resolve_add,
             .explicit_ep = explicit_ep,
-            .trust_publishers = trust_pubs,
+            .publishers = &publishers.known,
         });
     }
 
@@ -367,7 +368,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .mode = .resolve_add,
             .explicit_ep = explicit_ep,
             .no_modify_path = parsed.has("--no-modify-path"),
-            .trust_publishers = trust_pubs,
+            .publishers = &publishers.known,
             .allow_tty_trust_prompt = true,
             .local_only = parsed.has("--local"),
             .positionals = &names,
@@ -398,7 +399,8 @@ fn applyDeclaredKind(ctx: *Ctx, m: *manifest.Manifest, dep: *manifest.DepSpec, o
         .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
         .from_source = opts.from_source,
         // The install that follows asks about a new publisher; this download never does.
-        .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, opts.trust_publishers, false),
+        .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, opts.publishers.host.trust_publishers, false),
+        .publishers = opts.publishers,
     });
 }
 
@@ -485,6 +487,8 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         defer if (build_path) |p| allocator.free(p);
         var tool_env = ctx.cli_env.toolEnv();
         if (build_path) |p| tool_env.path_override = p;
+        var publishers = try CliPublishers.init(ctx, parsed);
+        defer publishers.deinit(ctx.gpa);
         _ = fetcher.installTransactionalWithGen(allocator, io, &gen, &m, lock, &.{}, triple.backend, .{
             .remove_root = if (has_current_sec) effective_name else null,
             .preserve_section_build_mode = has_current_sec,
@@ -499,7 +503,8 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .home_env = ctx.cli_env.homeEnv(),
             .build_path = build_path orelse ctx.cli_env.buildPath(),
             .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
-            .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, &.{}, false),
+            .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, publishers.overrides, false),
+            .publishers = &publishers.known,
             .explicit_global_dir = ctx.global_dir,
             .approval_remedy_global = user_scope_gdir != null,
         }) catch |err| {
@@ -635,6 +640,8 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var tool_env = ctx.cli_env.toolEnv();
     if (build_path) |p| tool_env.path_override = p;
 
+    var publishers = try CliPublishers.init(ctx, parsed);
+    defer publishers.deinit(ctx.gpa);
     _ = fetcher.installTransactionalWithGen(allocator, io, &gen, &m, lock, &.{}, triple.backend, .{
         .remove_weight = weight_name,
         .preserve_section_build_mode = true,
@@ -649,7 +656,8 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .home_env = ctx.cli_env.homeEnv(),
         .build_path = build_path orelse ctx.cli_env.buildPath(),
         .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
-        .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, &.{}, false),
+        .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, publishers.overrides, false),
+        .publishers = &publishers.known,
     }) catch |err| {
         if (err == error.NoSpace) sayHowToFreeSpace();
         return err;
@@ -707,7 +715,7 @@ const InstallOptions = struct {
     no_modify_path: bool = false,
     allow_builds: bool = false,
     from_source: bool = false,
-    trust_publishers: []const trust.TrustPublisherOverride = &.{},
+    publishers: *const release_fetch.KnownPublishers,
     allow_tty_trust_prompt: bool = false,
     local_only: bool = false,
     rebuild: bool = false,
@@ -716,18 +724,36 @@ const InstallOptions = struct {
     source_spec: ?[]const u8 = null,
 };
 
-fn parseCliTrustPublishers(ctx: *Ctx, parsed: *const cli_args.Parsed) ![]trust.TrustPublisherOverride {
-    const raw_vals = try parsed.getAllAlloc(ctx.gpa, "--trust-publisher");
-    defer ctx.gpa.free(raw_vals);
-    return trust.parseTrustPublisherOverridesAlloc(ctx.gpa, raw_vals) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidArgs,
-    };
-}
+/// The publishers that a command knows, read once at its start (#1550).
+const CliPublishers = struct {
+    overrides: []trust.TrustPublisherOverride,
+    known: release_fetch.KnownPublishers,
+
+    fn init(ctx: *Ctx, parsed: *const cli_args.Parsed) !CliPublishers {
+        const raw_vals = try parsed.getAllAlloc(ctx.gpa, "--trust-publisher");
+        defer ctx.gpa.free(raw_vals);
+        const overrides = trust.parseTrustPublisherOverridesAlloc(ctx.gpa, raw_vals) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidArgs,
+        };
+        errdefer trust.freeTrustOverrides(ctx.gpa, overrides);
+        return .{ .overrides = overrides, .known = try .init(ctx.gpa, .{
+            .release_key_path = ctx.cli_env.cfg.get(.qpk_release_key),
+            .release_key_sha256 = ctx.cli_env.cfg.get(.qpk_release_key_sha256),
+            .trust_publishers = overrides,
+            .home_env = ctx.cli_env.homeEnv(),
+        }) };
+    }
+
+    fn deinit(self: *CliPublishers, a: std.mem.Allocator) void {
+        self.known.deinit(a);
+        trust.freeTrustOverrides(a, self.overrides);
+    }
+};
 
 fn cmdInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    const trust_pubs = try parseCliTrustPublishers(ctx, parsed);
-    defer trust.freeTrustOverrides(ctx.gpa, trust_pubs);
+    var publishers = try CliPublishers.init(ctx, parsed);
+    defer publishers.deinit(ctx.gpa);
     return runInstall(ctx, .{
         .mode = .install,
         .explicit_ep = parsed.get("--endpoint"),
@@ -739,7 +765,7 @@ fn cmdInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .no_modify_path = parsed.has("--no-modify-path"),
         .allow_builds = parsed.has("--allow-builds"),
         .from_source = parsed.has("--from-source"),
-        .trust_publishers = trust_pubs,
+        .publishers = &publishers.known,
         .allow_tty_trust_prompt = true,
         .local_only = parsed.has("--local"),
         .rebuild = parsed.has("--rebuild"),
@@ -748,14 +774,14 @@ fn cmdInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 }
 
 fn cmdLock(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    const trust_pubs = try parseCliTrustPublishers(ctx, parsed);
-    defer trust.freeTrustOverrides(ctx.gpa, trust_pubs);
+    var publishers = try CliPublishers.init(ctx, parsed);
+    defer publishers.deinit(ctx.gpa);
     return runInstall(ctx, .{
         .mode = .lock,
         .explicit_ep = parsed.get("--endpoint"),
         .explicit_dev = parsed.get("--device"),
         .from_source = parsed.has("--from-source"),
-        .trust_publishers = trust_pubs,
+        .publishers = &publishers.known,
         .allow_tty_trust_prompt = true,
         .local_only = parsed.has("--local"),
         .positionals = parsed.positionals.items,
@@ -763,8 +789,8 @@ fn cmdLock(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 }
 
 fn cmdUpdate(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    const trust_pubs = try parseCliTrustPublishers(ctx, parsed);
-    defer trust.freeTrustOverrides(ctx.gpa, trust_pubs);
+    var publishers = try CliPublishers.init(ctx, parsed);
+    defer publishers.deinit(ctx.gpa);
     return runInstall(ctx, .{
         .mode = .update,
         .explicit_ep = parsed.get("--endpoint"),
@@ -772,7 +798,7 @@ fn cmdUpdate(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .no_build = parsed.has("--no-build"),
         .no_modify_path = parsed.has("--no-modify-path"),
         .from_source = parsed.has("--from-source"),
-        .trust_publishers = trust_pubs,
+        .publishers = &publishers.known,
         .allow_tty_trust_prompt = true,
         .local_only = parsed.has("--local"),
         .positionals = parsed.positionals.items,
@@ -782,8 +808,8 @@ fn cmdUpdate(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const arg = parsed.positional(0).?;
     const is_update = parsed.has("--update");
-    const trust_pubs = try parseCliTrustPublishers(ctx, parsed);
-    defer trust.freeTrustOverrides(ctx.gpa, trust_pubs);
+    var publishers = try CliPublishers.init(ctx, parsed);
+    defer publishers.deinit(ctx.gpa);
     if (is_update) {
         if (!manifest.isSafeName(arg)) {
             std.debug.print("qpk approve: invalid dependency name '{s}'\n", .{arg});
@@ -793,7 +819,7 @@ fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .mode = .update,
             .explicit_ep = parsed.get("--endpoint"),
             .explicit_dev = parsed.get("--device"),
-            .trust_publishers = trust_pubs,
+            .publishers = &publishers.known,
             .allow_tty_trust_prompt = true,
             .request = .{ .name = arg },
         });
@@ -811,7 +837,7 @@ fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .mode = if (is_spec) .resolve_add else .install,
         .explicit_ep = parsed.get("--endpoint"),
         .explicit_dev = parsed.get("--device"),
-        .trust_publishers = trust_pubs,
+        .publishers = &publishers.known,
         .allow_tty_trust_prompt = true,
         .request = if (is_spec) .{ .name = "", .include_transitive = true } else .{ .name = arg },
         .positionals = if (is_spec) &.{arg} else &.{},
@@ -876,7 +902,10 @@ fn runInstallWithGen(
         }
     }
     const locked_mode = (frozen or offline) and opts.weight_name == null;
-    if (locked_mode and (allow_update or has_args)) return error.InvalidArgs;
+    if (locked_mode and (allow_update or has_args)) {
+        std.debug.print("qpk install: {s} installs exactly what {s} has and takes no package names\n", .{ if (frozen) "--frozen" else "--offline", manifest.LOCK_FILE });
+        return error.InvalidArgs;
+    }
     const reader_cmd: lock_reader.Command = switch (mode) {
         .install => if (request != null) .approve else if (locked_mode) .install_locked else .install,
         .lock => .lock,
@@ -959,7 +988,7 @@ fn runInstallWithGen(
     var rc = try target_context.resolveTargetContext(allocator, io, ctx.cli_env.targetEnv(), m, explicit_ep, explicit_dev);
     defer rc.deinit(allocator);
     const triple = rc.triple();
-    const prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, opts.trust_publishers, opts.allow_tty_trust_prompt);
+    const prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, opts.publishers.host.trust_publishers, opts.allow_tty_trust_prompt);
     recipe.printDeviceSummaryLine(triple, &rc.probe);
 
     var resolved_weight: ?fetcher.ResolvedDeclaredWeight = null;
@@ -1042,7 +1071,9 @@ fn runInstallWithGen(
         switch (replay) {
             .warm => {
                 if (!opts.rebuild) {
-                    try fetcher.runtimeLibrariesForSectionCmd(allocator, manifest.STORE_DIR, fm.section, "qpk install");
+                    const live = manifest.STORE_DIR;
+                    try fetcher.refuseExtraPackages(allocator, live, fm.section, "qpk install");
+                    try fetcher.runtimeLibrariesForSectionCmd(allocator, live, fm.section, "qpk install");
                     std.debug.print("qpk: verified {d} locked packages from local store\n", .{fm.section.entries.items.len});
                     return;
                 }
@@ -1134,6 +1165,19 @@ fn runInstallWithGen(
         );
     }
 
+    // A partial run cannot take other files for a package that it keeps, but these steps can.
+    const take_signed_files = if (opts.weight_name) |wname|
+        try std.fmt.allocPrint(allocator, "To keep the installed files, declare '{s}' in {s} with `rev:` set to that commit, then run the same command again", .{ wname, manifest.MANIFEST_FILE })
+    else switch (mode) {
+        .update => try std.fmt.allocPrint(allocator, "To take the signed files, run `qpk update{s}` without a name", .{gflag}),
+        .resolve_add => if (request != null)
+            try std.fmt.allocPrint(allocator, "To take the signed files, run `qpk add{s} --no-install {s}`, then `qpk lock{s}` and `qpk install{s}`", .{ gflag, opts.positionals[0], gflag, gflag })
+        else
+            try std.fmt.allocPrint(allocator, "To take the signed files, run the same `qpk add` again with `--no-install`, then `qpk lock{s}` and `qpk install{s}`", .{ gflag, gflag }),
+        .lock, .install => try std.fmt.allocPrint(allocator, "To take the signed files, run `qpk lock{s}` without a name, then `qpk install{s}`", .{ gflag, gflag }),
+    };
+    defer allocator.free(take_signed_files);
+
     const installed = try fetcher.installTransactionalWithGen(
         allocator,
         io,
@@ -1173,6 +1217,8 @@ fn runInstallWithGen(
             .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
             .from_source = opts.from_source,
             .prebuilt_host = prebuilt_host,
+            .publishers = opts.publishers,
+            .take_signed_files = take_signed_files,
             .legacy_v1 = lock_policy.legacy_v1,
             .explicit_global_dir = ctx.global_dir,
             .no_modify_path = opts.no_modify_path,

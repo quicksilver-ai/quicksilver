@@ -2968,6 +2968,12 @@ pub fn defaultMetalBackendRev() []const u8 {
     return defaultHostRev();
 }
 
+/// The ref of a shorthand without one. For Quicksilver's own repository it is the commit built into
+/// this qpk, because its branches are not signed (#1550).
+fn defaultRefFor(repo: []const u8, other: []const u8) []const u8 {
+    return if (manifest_schema.isQuicksilverRepo(repo)) defaultHostRev() else other;
+}
+
 fn isBackendFilesSection(section: []const u8) bool {
     inline for (backend_catalog.ENTRIES) |e| {
         if (std.mem.eql(u8, section, e.shorthand ++ "_files")) return true;
@@ -3175,12 +3181,11 @@ pub fn parseShorthandSpec(
         if (explicit_kind) |ek| {
             if (ek != .backend) return error.InvalidKind;
         }
-        const metal = entry.kind == .metal;
         const nm = if (explicit_name) |en| try a.dupe(u8, en) else try a.dupe(u8, entry.lib_name);
         var dep: DepSpec = .{ .name = nm, .kind = .backend, .source = .github };
         errdefer dep.deinit(a);
         dep.repo = try a.dupe(u8, manifest_schema.QUICKSILVER_GITHUB_SLUG);
-        try applyShorthandRef(a, &dep, ref_opt, if (metal) defaultMetalBackendRev() else "main");
+        try applyShorthandRef(a, &dep, ref_opt, defaultHostRev());
         for (backendFilesForKind(entry.kind)) |path| {
             const copy = try a.dupe(u8, path);
             errdefer a.free(copy);
@@ -3232,7 +3237,7 @@ pub fn parseShorthandSpec(
         errdefer dep.deinit(a);
         dep.repo = try a.dupe(u8, split.base);
         dep.subdir = if (split.subdir) |sd| try a.dupe(u8, sd) else null;
-        try applyShorthandRef(a, &dep, ref_opt, "main");
+        try applyShorthandRef(a, &dep, ref_opt, defaultRefFor(split.base, "main"));
         dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
         return dep;
     }
@@ -3260,7 +3265,7 @@ pub fn parseShorthandSpec(
         errdefer dep.deinit(a);
         dep.url = try a.dupe(u8, split.base);
         dep.subdir = if (split.subdir) |sd| try a.dupe(u8, sd) else null;
-        try applyShorthandRef(a, &dep, ref_opt, "HEAD");
+        try applyShorthandRef(a, &dep, ref_opt, defaultRefFor(split.base, "HEAD"));
         dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
         return dep;
     }
@@ -3773,15 +3778,51 @@ pub fn requireTreeDigestV2(raw: []const u8, pkg_name: []const u8) error{ LegacyD
     return td.hex;
 }
 
-fn optionalLockDigest(a: Allocator, tbl: *const qsyaml.Map, key: []const u8) !?[]u8 {
-    const digest = (tbl.getOptionalString(key, null) catch return error.InvalidLockfile) orelse return null;
-    if (!validDigest(digest)) return error.InvalidLockfile;
+/// Where reading `quickpack.lock` stopped, for the message of `lock_reader.zig`.
+pub const LockDiagnostic = struct {
+    /// The line and the key. Line 0: only the entry is known, not the line in it.
+    at: qsyaml.Diagnostic = .{},
+    /// The first line of the section or the package that was read last.
+    entry_line: usize = 0,
+    package_buf: [128]u8 = undefined,
+    package_len: usize = 0,
+    /// The file is from a newer qpk, and a message has said so.
+    newer: bool = false,
+
+    /// The package that was read, or null outside of a package.
+    pub fn package(self: *const LockDiagnostic) ?[]const u8 {
+        return if (self.package_len == 0) null else self.package_buf[0..self.package_len];
+    }
+
+    fn enter(self: *LockDiagnostic, line: usize, name: []const u8) void {
+        self.entry_line = line;
+        self.package_len = @min(name.len, self.package_buf.len);
+        @memcpy(self.package_buf[0..self.package_len], name[0..self.package_len]);
+    }
+};
+
+/// Notes that the value of `key` in `tbl` is wrong, for a value that YAML itself accepts.
+fn noteLockValue(diag: *qsyaml.Diagnostic, tbl: *const qsyaml.Map, key: []const u8) void {
+    const span: qsyaml.Span = if (tbl.entries.getIndex(key)) |i| tbl.keySpanAt(i) else .{ .line = tbl.line, .col = tbl.col };
+    diag.* = .{ .line = span.line, .col = span.col, .has_key = true, .detail = "this value is not allowed" };
+    diag.key_len = @min(key.len, diag.key_buf.len);
+    @memcpy(diag.key_buf[0..diag.key_len], key[0..diag.key_len]);
+}
+
+fn badLockValue(diag: *qsyaml.Diagnostic, tbl: *const qsyaml.Map, key: []const u8) error{InvalidLockfile} {
+    noteLockValue(diag, tbl, key);
+    return error.InvalidLockfile;
+}
+
+fn optionalLockDigest(a: Allocator, tbl: *const qsyaml.Map, key: []const u8, diag: *qsyaml.Diagnostic) !?[]u8 {
+    const digest = (tbl.getOptionalString(key, diag) catch return error.InvalidLockfile) orelse return null;
+    if (!validDigest(digest)) return badLockValue(diag, tbl, key);
     return try a.dupe(u8, digest);
 }
 
-fn optionalTreeDigest(a: Allocator, tbl: *const qsyaml.Map, key: []const u8) !?[]u8 {
-    const digest = (tbl.getOptionalString(key, null) catch return error.InvalidLockfile) orelse return null;
-    _ = try parseTreeDigest(digest);
+fn optionalTreeDigest(a: Allocator, tbl: *const qsyaml.Map, key: []const u8, diag: *qsyaml.Diagnostic) !?[]u8 {
+    const digest = (tbl.getOptionalString(key, diag) catch return error.InvalidLockfile) orelse return null;
+    _ = parseTreeDigest(digest) catch |err| return if (err == error.InvalidLockfile) badLockValue(diag, tbl, key) else err;
     return try a.dupe(u8, digest);
 }
 
@@ -4227,34 +4268,41 @@ fn parsePackagesMap(
     pkgs: *const qsyaml.Map,
     schema: LockEntrySchema,
     out_entries: *std.ArrayListUnmanaged(LockEntry),
+    lock_diag: *LockDiagnostic,
 ) !void {
+    const diag = &lock_diag.at;
+    const section_line = lock_diag.entry_line;
     const is_strict = schema != .v1_v2;
     var it = pkgs.entries.iterator();
     while (it.next()) |kv| {
         const name = kv.key_ptr.*;
+        lock_diag.enter(pkgs.keySpanAt(it.index - 1).line, name);
         if (isGitMetadataSegment(name)) return error.GitMetadataPath;
         if (!isSafeName(name)) return error.InvalidName;
-        const tbl = kv.value_ptr.asMap(name, null) catch return error.InvalidLockfile;
+        const tbl = kv.value_ptr.asMap(name, diag) catch return error.InvalidLockfile;
         switch (schema) {
-            .v5 => tbl.expectOnly(&LOCK_V5_ENTRY_KEYS, null) catch return error.InvalidLockfile,
-            .v4 => tbl.expectOnly(&LOCK_V4_ENTRY_KEYS, null) catch return error.InvalidLockfile,
-            .v3 => tbl.expectOnly(&LOCK_V3_ENTRY_KEYS, null) catch return error.InvalidLockfile,
-            .v1_v2 => tbl.expectOnly(&LOCK_V1_V2_ENTRY_KEYS, null) catch return error.InvalidLockfile,
+            .v5 => tbl.expectOnly(&LOCK_V5_ENTRY_KEYS, diag) catch return error.InvalidLockfile,
+            .v4 => tbl.expectOnly(&LOCK_V4_ENTRY_KEYS, diag) catch return error.InvalidLockfile,
+            .v3 => tbl.expectOnly(&LOCK_V3_ENTRY_KEYS, diag) catch return error.InvalidLockfile,
+            .v1_v2 => tbl.expectOnly(&LOCK_V1_V2_ENTRY_KEYS, diag) catch return error.InvalidLockfile,
         }
 
-        const kind_s = tbl.getString("kind", null) catch return error.InvalidLockfile;
-        const kind = DepKind.fromString(kind_s) orelse return error.InvalidLockfile;
-        const src_s = tbl.getString("source", null) catch return error.InvalidLockfile;
-        const source = SourceKind.fromString(src_s) orelse return error.InvalidLockfile;
+        const kind_s = tbl.getString("kind", diag) catch return error.InvalidLockfile;
+        const kind = DepKind.fromString(kind_s) orelse return badLockValue(diag, tbl, "kind");
+        const src_s = tbl.getString("source", diag) catch return error.InvalidLockfile;
+        const source = SourceKind.fromString(src_s) orelse return badLockValue(diag, tbl, "source");
         const n_d = try allocator.dupe(u8, name);
         errdefer allocator.free(n_d);
-        const raw_resolved = tbl.getString("resolved", null) catch return error.InvalidLockfile;
-        if (raw_resolved.len == 0) return error.InvalidLockfile;
+        const raw_resolved = tbl.getString("resolved", diag) catch return error.InvalidLockfile;
+        if (raw_resolved.len == 0) return badLockValue(diag, tbl, "resolved");
 
         var sd_d: ?[]u8 = null;
         errdefer if (sd_d) |s| allocator.free(s);
-        if (tbl.getOptionalString("subdir", null) catch return error.InvalidSubdir) |sd| {
-            if (!isSafeSubdir(sd)) return error.InvalidSubdir;
+        if (tbl.getOptionalString("subdir", diag) catch return error.InvalidSubdir) |sd| {
+            if (!isSafeSubdir(sd)) {
+                noteLockValue(diag, tbl, "subdir");
+                return error.InvalidSubdir;
+            }
             sd_d = try allocator.dupe(u8, sd);
         }
 
@@ -4267,28 +4315,28 @@ fn parsePackagesMap(
         var base_id_d: ?[]u8 = null;
         errdefer if (base_id_d) |s| allocator.free(s);
         if (is_strict) {
-            const bid = tbl.getString("base_identity_sha256", null) catch return error.InvalidLockfile;
-            _ = try parseBaseIdentity(bid);
+            const bid = tbl.getString("base_identity_sha256", diag) catch return error.InvalidLockfile;
+            _ = parseBaseIdentity(bid) catch |err| return if (err == error.InvalidLockfile) badLockValue(diag, tbl, "base_identity_sha256") else err;
             base_id_d = try allocator.dupe(u8, bid);
         }
 
         var com_d: ?[]u8 = null;
         errdefer if (com_d) |s| allocator.free(s);
-        if (tbl.getOptionalString("commit", null) catch return error.InvalidLockfile) |com_s| {
+        if (tbl.getOptionalString("commit", diag) catch return error.InvalidLockfile) |com_s| {
             com_d = try allocator.dupe(u8, com_s);
         }
 
         var ad_d: ?[]u8 = null;
         errdefer if (ad_d) |s| allocator.free(s);
-        if (tbl.getOptionalString("adapter", null) catch return error.InvalidLockfile) |ad_s| {
+        if (tbl.getOptionalString("adapter", diag) catch return error.InvalidLockfile) |ad_s| {
             ad_d = try allocator.dupe(u8, ad_s);
         }
 
         // Legacy v1/v2/v3 locks may still contain `license:` or `recipe:`; validate scalar type and ignore.
         // Lock v4/v5 refuse both via `LOCK_V4_ENTRY_KEYS` / `LOCK_V5_ENTRY_KEYS` above.
         if (schema != .v4 and schema != .v5) {
-            _ = tbl.getOptionalString("license", null) catch return error.InvalidLockfile;
-            _ = tbl.getOptionalString("recipe", null) catch return error.InvalidLockfile;
+            _ = tbl.getOptionalString("license", diag) catch return error.InvalidLockfile;
+            _ = tbl.getOptionalString("recipe", diag) catch return error.InvalidLockfile;
         }
 
         var locked_patches: std.ArrayListUnmanaged(LockedPatch) = .empty;
@@ -4296,18 +4344,18 @@ fn parsePackagesMap(
             for (locked_patches.items) |*lp| lp.deinit(allocator);
             locked_patches.deinit(allocator);
         }
-        if (tbl.getOptionalList("patches", null) catch return error.InvalidLockfile) |arr| {
+        if (tbl.getOptionalList("patches", diag) catch return error.InvalidLockfile) |arr| {
             for (arr) |item| {
-                const pm = item.asMap("patches", null) catch return error.InvalidLockfile;
-                pm.expectOnly(&LOCK_PATCH_KEYS, null) catch return error.InvalidLockfile;
-                const pp = pm.getString("path", null) catch return error.InvalidLockfile;
+                const pm = item.asMap("patches", diag) catch return error.InvalidLockfile;
+                pm.expectOnly(&LOCK_PATCH_KEYS, diag) catch return error.InvalidLockfile;
+                const pp = pm.getString("path", diag) catch return error.InvalidLockfile;
                 const safe = if (schema == .v4 or schema == .v5) isSafeSubdir(pp) else isSafePatchSourcePath(pp);
                 if (!safe) {
                     std.debug.print("qpk: {s}: the path of a patch of '{s}' is not allowed; rename the patch file, write its new path into quickpack.yaml and into quickpack.lock, and run `qpk lock`\n", .{ LOCK_FILE, name });
                     return error.InvalidPatch;
                 }
-                const ps = pm.getString("sha256", null) catch return error.InvalidLockfile;
-                if (!validDigest(ps)) return error.InvalidLockfile;
+                const ps = pm.getString("sha256", diag) catch return error.InvalidLockfile;
+                if (!validDigest(ps)) return badLockValue(diag, pm, "sha256");
                 const pp_d = try allocator.dupe(u8, pp);
                 errdefer allocator.free(pp_d);
                 const ps_d = try allocator.dupe(u8, ps);
@@ -4317,25 +4365,25 @@ fn parsePackagesMap(
         }
 
         var locked_limits: ?DepLimits = null;
-        if (tbl.getOptionalMap("limits", null) catch return error.InvalidLockfile) |lim_map| {
-            locked_limits = parseDepLimitsFromMap(lim_map) catch return error.InvalidLockfile;
+        if (tbl.getOptionalMap("limits", diag) catch return error.InvalidLockfile) |lim_map| {
+            locked_limits = parseDepLimitsFromMap(lim_map) catch return badLockValue(diag, tbl, "limits");
         }
 
-        const ip_given = tbl.getString("install_path", null) catch return error.InvalidLockfile;
+        const ip_given = tbl.getString("install_path", diag) catch return error.InvalidLockfile;
         const ip_want = try store.lockInstallPath(allocator, kind, name);
         defer allocator.free(ip_want);
-        if (!std.mem.eql(u8, ip_want, ip_given)) return error.InvalidLockfile;
+        if (!std.mem.eql(u8, ip_want, ip_given)) return badLockValue(diag, tbl, "install_path");
 
-        const source_digest = try optionalTreeDigest(allocator, tbl, "source_sha256");
+        const source_digest = try optionalTreeDigest(allocator, tbl, "source_sha256", diag);
         errdefer if (source_digest) |digest| allocator.free(digest);
-        var prepared_digest = try optionalTreeDigest(allocator, tbl, "prepared_sha256");
+        var prepared_digest = try optionalTreeDigest(allocator, tbl, "prepared_sha256", diag);
         errdefer if (prepared_digest) |digest| allocator.free(digest);
 
         const s_d: []u8 = if (schema == .v5) blk_v5: {
             const pd = prepared_digest orelse return error.InvalidLockfile;
             break :blk_v5 try allocator.dupe(u8, pd);
         } else blk_old: {
-            const raw_s = tbl.getString("sha256", null) catch return error.InvalidLockfile;
+            const raw_s = tbl.getString("sha256", diag) catch return error.InvalidLockfile;
             _ = try parseTreeDigest(raw_s);
             if (schema == .v4 and prepared_digest == null) {
                 prepared_digest = try allocator.dupe(u8, raw_s);
@@ -4345,12 +4393,12 @@ fn parsePackagesMap(
         errdefer allocator.free(s_d);
 
         const entry_built: bool = if (schema == .v5)
-            (tbl.getOptionalBool("built", null) catch return error.InvalidLockfile) orelse false
+            (tbl.getOptionalBool("built", diag) catch return error.InvalidLockfile) orelse false
         else
             false;
 
         const entry_tag: ?[]u8 = if (schema == .v5) blk_tag: {
-            const raw_t = tbl.getOptionalString("tag", null) catch return error.InvalidLockfile;
+            const raw_t = tbl.getOptionalString("tag", diag) catch return error.InvalidLockfile;
             if (raw_t) |t| {
                 if (t.len == 0 or t.len > 256) return error.InvalidLockfile;
                 for (t) |c| {
@@ -4363,8 +4411,8 @@ fn parsePackagesMap(
         errdefer if (entry_tag) |t| allocator.free(t);
 
         const entry_archive_name: ?[]u8 = if (schema == .v5) blk_an: {
-            if (tbl.getOptionalString("archive_name", null) catch return error.InvalidLockfile) |an| {
-                if (!isSafeName(an)) return error.InvalidLockfile;
+            if (tbl.getOptionalString("archive_name", diag) catch return error.InvalidLockfile) |an| {
+                if (!isSafeName(an)) return badLockValue(diag, tbl, "archive_name");
                 break :blk_an try allocator.dupe(u8, an);
             }
             break :blk_an null;
@@ -4372,14 +4420,14 @@ fn parsePackagesMap(
         errdefer if (entry_archive_name) |an| allocator.free(an);
 
         const entry_archive_kind: ?ArchiveKind = if (schema == .v5) blk_ak: {
-            if (tbl.getOptionalString("archive_kind", null) catch return error.InvalidLockfile) |ak| {
-                break :blk_ak ArchiveKind.parse(ak) orelse return error.InvalidLockfile;
+            if (tbl.getOptionalString("archive_kind", diag) catch return error.InvalidLockfile) |ak| {
+                break :blk_ak ArchiveKind.parse(ak) orelse return badLockValue(diag, tbl, "archive_kind");
             }
             break :blk_ak null;
         } else null;
 
         const entry_archive_sha: ?[]u8 = if (schema == .v5)
-            try optionalLockDigest(allocator, tbl, "archive_sha256")
+            try optionalLockDigest(allocator, tbl, "archive_sha256", diag)
         else
             null;
         errdefer if (entry_archive_sha) |d| allocator.free(d);
@@ -4390,15 +4438,15 @@ fn parsePackagesMap(
             edges.deinit(allocator);
         }
         if (is_strict) {
-            const edge_arr = tbl.getList("edges", null) catch return error.InvalidLockfile;
+            const edge_arr = tbl.getList("edges", diag) catch return error.InvalidLockfile;
             if (edge_arr.len == 0) return error.InvalidLockfile;
             for (edge_arr) |item| {
-                const em = item.asMap("edges", null) catch return error.InvalidLockfile;
-                em.expectOnly(&LOCK_EDGE_KEYS, null) catch return error.InvalidLockfile;
-                const from_s = em.getString("from", null) catch return error.InvalidLockfile;
-                const want_s = em.getString("want", null) catch return error.InvalidLockfile;
-                const tag_opt = em.getOptionalString("tag", null) catch return error.InvalidLockfile;
-                const req_opt = try optionalLockDigest(allocator, em, "request_sha256");
+                const em = item.asMap("edges", diag) catch return error.InvalidLockfile;
+                em.expectOnly(&LOCK_EDGE_KEYS, diag) catch return error.InvalidLockfile;
+                const from_s = em.getString("from", diag) catch return error.InvalidLockfile;
+                const want_s = em.getString("want", diag) catch return error.InvalidLockfile;
+                const tag_opt = em.getOptionalString("tag", diag) catch return error.InvalidLockfile;
+                const req_opt = try optionalLockDigest(allocator, em, "request_sha256", diag);
                 defer if (req_opt) |rd| allocator.free(rd);
 
                 const from_d = try allocator.dupe(u8, from_s);
@@ -4417,16 +4465,16 @@ fn parsePackagesMap(
                 try edges.append(allocator, edge);
             }
         } else {
-            _ = tbl.getOptionalString("version", null) catch return error.InvalidLockfile;
-            const identity = try optionalLockDigest(allocator, tbl, "identity_sha256");
+            _ = tbl.getOptionalString("version", diag) catch return error.InvalidLockfile;
+            const identity = try optionalLockDigest(allocator, tbl, "identity_sha256", diag);
             if (identity) |digest| allocator.free(digest);
-            const request = try optionalLockDigest(allocator, tbl, "request_sha256");
+            const request = try optionalLockDigest(allocator, tbl, "request_sha256", diag);
             if (request) |digest| allocator.free(digest);
-            _ = tbl.getOptionalString("git_ref", null) catch return error.InvalidLockfile;
-            _ = tbl.getOptionalBool("transitive", null) catch return error.InvalidLockfile;
-            if (tbl.getOptionalList("required_by", null) catch return error.InvalidLockfile) |arr| {
+            _ = tbl.getOptionalString("git_ref", diag) catch return error.InvalidLockfile;
+            _ = tbl.getOptionalBool("transitive", diag) catch return error.InvalidLockfile;
+            if (tbl.getOptionalList("required_by", diag) catch return error.InvalidLockfile) |arr| {
                 for (arr) |item| {
-                    const rs = item.asString("required_by", null) catch return error.InvalidLockfile;
+                    const rs = item.asString("required_by", diag) catch return error.InvalidLockfile;
                     const from_d = try allocator.dupe(u8, rs);
                     errdefer allocator.free(from_d);
                     const want_d = try allocator.dupe(u8, "head");
@@ -4458,6 +4506,8 @@ fn parsePackagesMap(
             .edges = edges,
         });
     }
+    // What comes now is about the section again.
+    lock_diag.enter(section_line, "");
 }
 
 fn writePackagesMap(
@@ -5091,11 +5141,14 @@ pub const Lockfile = struct {
     }
 
     pub fn decodeForReader(allocator: Allocator, text: []const u8) !Lockfile {
-        return decodeForReaderPolicy(allocator, text, false);
+        var lock_diag: LockDiagnostic = .{};
+        return decodeForReaderPolicy(allocator, text, false, &lock_diag);
     }
 
-    pub fn decodeForReaderPolicy(allocator: Allocator, text: []const u8, rewrite_earlier_v4: bool) !Lockfile {
-        var doc = qsyaml.parse(allocator, text, .{ .max_bytes = lock_max_bytes }) catch |err| {
+    /// After an error, `lock_diag` says where reading stopped.
+    pub fn decodeForReaderPolicy(allocator: Allocator, text: []const u8, rewrite_earlier_v4: bool, lock_diag: *LockDiagnostic) !Lockfile {
+        const diag = &lock_diag.at;
+        var doc = qsyaml.parseWithDiag(allocator, text, .{ .max_bytes = lock_max_bytes }, diag) catch |err| {
             return if (err == error.EmptyDocument) error.InvalidLockfile else err;
         };
         defer doc.deinit();
@@ -5103,12 +5156,12 @@ pub const Lockfile = struct {
         var lf = Lockfile.init(allocator);
         errdefer lf.deinit();
 
-        const root_map = doc.asMap(null) catch return error.InvalidLockfile;
-        const version = root_map.getInt(i64, "version", null) catch return error.InvalidLockfile;
+        const root_map = doc.asMap(diag) catch return error.InvalidLockfile;
+        const version = root_map.getInt(i64, "version", diag) catch return error.InvalidLockfile;
 
         if (version == 5 or version == 4) {
-            root_map.expectOnly(&LOCK_V4_ROOT_KEYS, null) catch return error.InvalidLockfile;
-            const secs_map = root_map.getMap("sections", null) catch return error.InvalidLockfile;
+            root_map.expectOnly(&LOCK_V4_ROOT_KEYS, diag) catch return error.InvalidLockfile;
+            const secs_map = root_map.getMap("sections", diag) catch return error.InvalidLockfile;
 
             // Detect earlier per-device v4 locks before `expectOnly` so callers receive
             // `LockFromEarlierQpk` instead of `LockfileMalformed` (#953 §2 / R1).
@@ -5121,7 +5174,7 @@ pub const Lockfile = struct {
                         is_earlier_v4 = true;
                         break;
                     }
-                    const stbl = skv.value_ptr.asMap(sec_key, null) catch return error.InvalidLockfile;
+                    const stbl = skv.value_ptr.asMap(sec_key, diag) catch return error.InvalidLockfile;
                     for (EARLIER_V4_SECTION_KEYS) |old_key| {
                         if (stbl.get(old_key) != null) {
                             is_earlier_v4 = true;
@@ -5155,35 +5208,36 @@ pub const Lockfile = struct {
             var sit = secs_map.entries.iterator();
             while (sit.next()) |skv| {
                 const sec_key = skv.key_ptr.*;
+                lock_diag.enter(secs_map.keySpanAt(sit.index - 1).line, "");
                 if (sec_key.len == 0) return error.InvalidLockfile;
-                const stbl = skv.value_ptr.asMap(sec_key, null) catch return error.InvalidLockfile;
-                stbl.expectOnly(section_keys, null) catch return error.InvalidLockfile;
+                const stbl = skv.value_ptr.asMap(sec_key, diag) catch return error.InvalidLockfile;
+                stbl.expectOnly(section_keys, diag) catch return error.InvalidLockfile;
 
-                const backend_s = stbl.getString("backend", null) catch return error.InvalidLockfile;
-                const os_s = stbl.getString("os", null) catch return error.InvalidLockfile;
-                const arch_s = stbl.getString("arch", null) catch return error.InvalidLockfile;
+                const backend_s = stbl.getString("backend", diag) catch return error.InvalidLockfile;
+                const os_s = stbl.getString("os", diag) catch return error.InvalidLockfile;
+                const arch_s = stbl.getString("arch", diag) catch return error.InvalidLockfile;
 
                 var sec = try LockSection.initCopy(allocator, sec_key, backend_s, os_s, arch_s);
                 errdefer sec.deinit(allocator);
 
                 if (version == 5) {
-                    const bm_s = stbl.getString("build_mode", null) catch return error.InvalidLockfile;
-                    sec.build_mode = BuildMode.fromString(bm_s) orelse return error.InvalidLockfile;
+                    const bm_s = stbl.getString("build_mode", diag) catch return error.InvalidLockfile;
+                    sec.build_mode = BuildMode.fromString(bm_s) orelse return badLockValue(diag, stbl, "build_mode");
                 }
 
-                if (stbl.getOptionalList("provided_backends", null) catch return error.InvalidLockfile) |arr| {
+                if (stbl.getOptionalList("provided_backends", diag) catch return error.InvalidLockfile) |arr| {
                     for (arr) |item| {
-                        const bs = item.asString("provided_backends", null) catch return error.InvalidLockfile;
-                        if (backend_catalog.canonicalBackendName(bs) == null) return error.InvalidLockfile;
+                        const bs = item.asString("provided_backends", diag) catch return error.InvalidLockfile;
+                        if (backend_catalog.canonicalBackendName(bs) == null) return badLockValue(diag, stbl, "provided_backends");
                         try appendUniqueOwnedStr(allocator, &sec.provided_backends, bs);
                     }
                 }
-                if (stbl.getNullableString("resolution", null) catch return error.InvalidLockfile) |digest| {
-                    if (!validDigest(digest)) return error.InvalidLockfile;
+                if (stbl.getNullableString("resolution", diag) catch return error.InvalidLockfile) |digest| {
+                    if (!validDigest(digest)) return badLockValue(diag, stbl, "resolution");
                     sec.resolution = digest[0..64].*;
                 }
-                const pkgs = stbl.getMap("packages", null) catch return error.InvalidLockfile;
-                try parsePackagesMap(allocator, pkgs, entry_schema, &sec.entries);
+                const pkgs = stbl.getMap("packages", diag) catch return error.InvalidLockfile;
+                try parsePackagesMap(allocator, pkgs, entry_schema, &sec.entries, lock_diag);
                 try sec.validate(allocator);
                 if (lf.findSection(sec.key) != null) return error.InvalidLockfile;
                 try lf.sections.append(allocator, sec);
@@ -5192,31 +5246,32 @@ pub const Lockfile = struct {
         }
 
         if (version == 3) {
-            root_map.expectOnly(&LOCK_V3_ROOT_KEYS, null) catch return error.InvalidLockfile;
-            if (root_map.getNullableString("resolution", null) catch return error.InvalidLockfile) |digest| {
+            root_map.expectOnly(&LOCK_V3_ROOT_KEYS, diag) catch return error.InvalidLockfile;
+            if (root_map.getNullableString("resolution", diag) catch return error.InvalidLockfile) |digest| {
                 if (!validDigest(digest)) return error.InvalidLockfile;
                 lf.resolution = digest[0..64].*;
             }
             lf.legacy_version = 3;
         } else if (version == 2) {
-            root_map.expectOnly(&LOCK_V2_ROOT_KEYS, null) catch return error.InvalidLockfile;
-            if (root_map.getNullableString("resolution", null) catch return error.InvalidLockfile) |digest| {
+            root_map.expectOnly(&LOCK_V2_ROOT_KEYS, diag) catch return error.InvalidLockfile;
+            if (root_map.getNullableString("resolution", diag) catch return error.InvalidLockfile) |digest| {
                 if (!validDigest(digest)) return error.InvalidLockfile;
                 lf.resolution = digest[0..64].*;
             }
             lf.legacy_version = 2;
         } else if (version == 1) {
-            root_map.expectOnly(&LOCK_V1_ROOT_KEYS, null) catch return error.InvalidLockfile;
+            root_map.expectOnly(&LOCK_V1_ROOT_KEYS, diag) catch return error.InvalidLockfile;
             lf.legacy_version = 1;
         } else {
             if (version > LOCK_MAX_VERSION) {
                 std.debug.print("qpk: lockfile version {d} requires a newer qpk; upgrade qpk\n", .{version});
+                lock_diag.newer = true;
             }
-            return error.InvalidLockfile;
+            return badLockValue(diag, root_map, "version");
         }
         const is_v3 = version == 3;
-        const pkgs = root_map.getMap("packages", null) catch return error.InvalidLockfile;
-        try parsePackagesMap(allocator, pkgs, if (is_v3) .v3 else .v1_v2, &lf.entries);
+        const pkgs = root_map.getMap("packages", diag) catch return error.InvalidLockfile;
+        try parsePackagesMap(allocator, pkgs, if (is_v3) .v3 else .v1_v2, &lf.entries, lock_diag);
         try validateLockEntries(allocator, lf.entries.items, is_v3);
         return lf;
     }

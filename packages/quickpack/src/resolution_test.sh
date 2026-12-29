@@ -125,7 +125,9 @@ YAML
     reject "$qpk" update --offline
     reject "$qpk" update --frozen
     reject "$qpk" install --frozen fixture
+    grep -Fq 'qpk install: --frozen installs exactly what quickpack.lock has and takes no package names' log
     reject "$qpk" install --offline path:upstream
+    grep -Fq 'qpk install: --offline installs exactly what quickpack.lock has and takes no package names' log
     reject "$qpk" install --frozen --no-build --allow-builds
     cp quickpack.yaml project
     sed 's/name: demo/name: changed/' project > quickpack.yaml
@@ -161,6 +163,18 @@ YAML
     cmp upstream/data .quickpack/libs/fixture/data
     cmp original quickpack.lock
     "$qpk" install --offline
+    # A package folder that the lock does not name (#2078). A plain install removes it.
+    mkdir .quickpack/libs/stray
+    for args in 'install --frozen' 'install --offline' verify; do
+        # shellcheck disable=SC2086
+        reject "$qpk" $args
+        grep -Fq "unexpected store entry 'libs/stray' outside locked section" log
+        grep -Fq ".quickpack holds files that the lock does not name; run \`qpk install\`" log
+    done
+    "$qpk" install
+    test ! -e .quickpack/libs/stray
+    "$qpk" install --frozen
+    cmp original quickpack.lock
     echo tampered > .quickpack/libs/fixture/data
     reject "$qpk" install --frozen
     test "$(cat .quickpack/libs/fixture/data)" = tampered
@@ -181,6 +195,26 @@ YAML
     grep -Fx 'resolution: "truncated' quickpack.lock
 done
 cmp "$work/a/original" "$work/b/original"
+
+# A lock that cannot be read: the message names the line, the key and the package, and says what to do (#2076).
+lock_says() {
+    for cmd in install lock verify; do
+        reject "$qpk" "$cmd"
+        grep -Fq "qpk $cmd: malformed quickpack.lock ($1" log || { echo "qpk $cmd does not say: $1" >&2; cat log >&2; exit 1; }
+    done
+}
+remedy="; restore an earlier version of the file, or remove it and run \`qpk lock\`, which selects all versions again"
+line_of() { grep -n "$1" quickpack.lock | head -n 1 | cut -d: -f1; }
+sed 's/^\( *\)resolved:/\1resolvd:/' original > quickpack.lock
+lock_says "InvalidLockfile): line $(line_of resolvd:), key 'resolvd', package 'fixture': unknown key$remedy"
+sed 's/^\( *\)kind: .*/\1kind: nonsense/' original > quickpack.lock
+lock_says "InvalidLockfile): line $(line_of nonsense), key 'kind', package 'fixture': this value is not allowed$remedy"
+{ head -n 2 original; echo '<<<<<<< HEAD'; tail -n +3 original; } > quickpack.lock
+lock_says "InvalidYaml): line 3 is a conflict marker of Git; resolve the conflict and try again"
+printf 'version: 99\npackages: {}\n' > quickpack.lock
+reject "$qpk" lock
+grep -Fxq 'qpk lock: malformed quickpack.lock (InvalidLockfile)' log
+cp original quickpack.lock
 
 # Reordering deps, scripts, entrypoints, endpoints: and files: must produce
 # byte-identical locks, including the resolution fingerprint.
