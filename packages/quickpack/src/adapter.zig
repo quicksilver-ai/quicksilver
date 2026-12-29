@@ -43,7 +43,7 @@ const ADAPTER_KEYS = [_][]const u8{
     "extra_deps",
 };
 
-pub const EXTRA_DEP_KEYS =[_][]const u8{
+pub const EXTRA_DEP_KEYS = [_][]const u8{
     "kind",
     "source",
     "repo",
