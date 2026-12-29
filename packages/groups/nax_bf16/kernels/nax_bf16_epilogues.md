@@ -66,4 +66,4 @@ The input is the fp32 cooperative tensor `cT` in the store slot; the type pair i
 - Each `store_coop_tile` takes the cooperative full-tile path when `ALIGN_M && ALIGN_N` (`if constexpr`, compile time) or when `m_len == (int)BM && n_len == (int)BN` (runtime). Otherwise it writes element by element under `row < m_len && col < n_len`. `M` is unused (`(void)M`).
 - `NaxBf16ResidualAddStore` writes into `y_out` and reads `residual`; it does not write `residual` in place.
 - `NaxBf16SiluStore` has no fused residual or bias input.
-- No `nax_bf16_moe_*` graph uses them, though `NAX_BF16_MOE_SLOT_CONTRACTS.store` accepts `f32 -> bf16`.
+- No `nax_bf16_moe_*` graph uses them.

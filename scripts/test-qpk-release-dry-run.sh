@@ -73,6 +73,8 @@ for name, block in (("rehearse-publish", reh), ("publish", pub)):
 assert "--package" not in pub, pub
 assert "environment: qpk-release" in pub, pub
 assert "scripts/prepare-qpk-release.sh" in pub, "publish must use shared prepare-qpk-release.sh"
+fetch_tag = 'scripts/ci/fetch-release-tag.sh "$GITHUB_REF_NAME" "$GITHUB_SHA"'
+assert -1 < pub.find(fetch_tag) < pub.index("secrets."), "publish must fetch and check the tag before it uses the signing key"
 assert "QPK_ZIG_LINUX_X64_SHA256" in pub, "publish must install pinned Zig 0.17.1 for isolated source-archive build check"
 print("PASS 1: release-qpk.yml dry-run guardrails, Zig 0.17.1 pin, & shared prepare-qpk-release.sh verified")
 PY

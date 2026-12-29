@@ -4,6 +4,7 @@
 //! without calling `setenv`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const declaration = @import("declaration.zig");
 const tools = @import("tools.zig");
 const fetcher = @import("fetcher.zig");
@@ -556,6 +557,8 @@ test "tools (T3, I2): untrusted git rows enforce -c flags, GIT_TERMINAL_PROMPT=0
     try std.testing.expect(containsLine(argv_txt, "filter.lfs.clean="));
     try std.testing.expect(containsLine(argv_txt, "filter.lfs.smudge="));
     try std.testing.expect(containsLine(argv_txt, "filter.lfs.required=false"));
+    try std.testing.expect(containsLine(argv_txt, "maintenance.auto=false"));
+    try std.testing.expect(containsLine(argv_txt, "gc.auto=0"));
 
     // Forced git env vars + allowlisted SSH/config/test vars.
     try std.testing.expect(containsLine(env_txt, "GIT_TERMINAL_PROMPT=0"));
@@ -976,6 +979,45 @@ test "tools (T6): streaming tar_list accepts 1,000,000 entries (>16 MiB) and ref
         res.deinit(alloc);
         return error.TestUnexpectedResult;
     } else |err| try std.testing.expectEqual(tools.Error.ArchiveTooLarge, err);
+}
+
+test "tools (#2090): tar reads an archive in UTF-8, without the language settings of the user" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    defer alloc.free(abs_root);
+
+    try tmp.dir.createDirPath(io, "fakebin");
+    const fakebin_dir = try tmp.dir.openDir(io, "fakebin", .{});
+    defer fakebin_dir.close(io);
+    const tar_script = try std.fmt.allocPrint(alloc, "#!/bin/sh\nenv > '{s}/tar.env'\n", .{abs_root});
+    defer alloc.free(tar_script);
+    try writeExecScript(fakebin_dir, io, "tar", tar_script);
+
+    const fake_path = try std.fmt.allocPrint(alloc, "{s}/fakebin:/usr/bin:/bin", .{abs_root});
+    defer alloc.free(fake_path);
+    var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env_map.deinit(alloc);
+    try env_map.put(alloc, "PATH", fake_path);
+    const user_language = [_][]const u8{ "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "LC_COLLATE", "LC_NUMERIC", "LC_TIME", "LC_MONETARY" };
+    for (user_language) |key| try env_map.put(alloc, key, "de_DE.ISO8859-1");
+    const env_lookup = tools.EnvLookup.fromMap(&env_map);
+
+    const rows = [_]struct { tools.Purpose, tools.Args }{
+        .{ .tar_list, .{ .archive_path = "x.tar", .archive_verbose = true, .env_lookup = env_lookup } },
+        .{ .tar_extract, .{ .archive_path = "x.tar", .extract_dir = abs_root, .tar_extract_kind = .tar, .env_lookup = env_lookup } },
+    };
+    for (rows) |row| {
+        errdefer std.debug.print("row: {s}\n", .{@tagName(row[0])});
+        try tools.runVoid(alloc, io, row[0], row[1]);
+        const env_txt = try tmp.dir.readFileAlloc(io, "tar.env", alloc, .limited(64 * 1024));
+        defer alloc.free(env_txt);
+        try tmp.dir.deleteFile(io, "tar.env");
+        try std.testing.expect(containsLine(env_txt, if (builtin.os.tag == .macos) "LC_CTYPE=en_US.UTF-8" else "LC_CTYPE=C.UTF-8"));
+        try std.testing.expect(std.mem.indexOf(u8, env_txt, "de_DE") == null);
+    }
 }
 
 test "tools (git-meta I2, #516): build_dep appends git hardening after user GIT_CONFIG_*, sets GIT_CEILING_DIRECTORIES, strips HF_TOKEN, and blocks bare-repo fsmonitor" {

@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 # Copyright 2026 Quicksilver AI
 # SPDX-License-Identifier: Apache-2.0
-"""`qsrv kl-eval` with the real qsrv, its tokenizer and a small engine library (#2144).
+"""`qsrv kl-eval` with the real qsrv, its tokenizer and two small engine libraries (#2144).
 
+With the engine in C below:
 - Two equal sides give a KL divergence of exactly 0.
 - A changed logit is found at its row, and a NaN is refused without numbers.
 - SIGTERM to kl-eval alone also ends its server and removes the folder with the logits.
 
-Usage: scripts/test-qsrv-kl-eval.py <path-to-qsrv>
+With packages/quickserve/test/table_engine.zig, a model on quickengine's own runtime that reads its weights from the
+model folder:
+- Equal weights in two folders give a KL divergence of exactly 0.
+- One changed weight gives the KL divergence that this script computes, in the rows that use it and in no other row.
+
+Usage: scripts/test-qsrv-kl-eval.py <path-to-qsrv> <path-to-table-engine>
 """
 
 import json
@@ -15,6 +21,7 @@ import math
 import os
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -22,6 +29,8 @@ import time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 TOKENS = 12
+TOP_K = 4
+PROMPT = "abcacbbca" * 3
 
 DEVICE = """device_id: apple-m4
 name: Apple M4
@@ -140,13 +149,13 @@ int qs_engine_plugin_init_v2(QsEngine* out, uint32_t cap, uint32_t* written) {
 """
 
 
-def start(qsrv, work, *flags):
+def start(qsrv, work, *flags, engine="engine.so", model="model", ref_model="model"):
     env = {k: v for k, v in os.environ.items() if k not in ("QPK_DEVICE", "QSRV_RECIPE", "QSRV_MEMORY_BUDGET_MB")}
     env.update(QUICKDEVICE_FILE=os.path.join(work, "device.yaml"), QUICKSILVER_ENDPOINT="metal", KL_TEST_STATE=os.path.join(work, "state"))
-    model = os.path.join(work, "model")
     return subprocess.Popen(
-        [qsrv, "kl-eval", "--engine", os.path.join(work, "engine.so"), "--model", model, "--ref-model", model,
-         "--prompt-file", os.path.join(work, "prompt.txt"), "--tokens", str(TOKENS), "--top-k", "4", "--json", *flags],
+        [qsrv, "kl-eval", "--engine", os.path.join(work, engine), "--model", os.path.join(work, model),
+         "--ref-model", os.path.join(work, ref_model), "--prompt-file", os.path.join(work, "prompt.txt"),
+         "--tokens", str(TOKENS), "--top-k", str(TOP_K), "--json", *flags],
         cwd=os.path.join(work, "empty"), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
 
@@ -209,8 +218,51 @@ def case_signal(qsrv, work):
     raise AssertionError("the server still runs")
 
 
+def table():
+    """The weights of table_engine.zig: 16 scores for each input token, all different within a row."""
+    return [[((5 * t + token) % 16) / 4 for t in range(16)] for token in range(16)]
+
+
+def write_model(work, name, weights):
+    os.mkdir(os.path.join(work, name))
+    with open(os.path.join(work, name, "tokenizer.json"), "w", encoding="utf-8") as f:
+        json.dump(TOKENIZER, f)
+    with open(os.path.join(work, name, "weights.bin"), "wb") as f:
+        f.write(b"".join(struct.pack("<16f", *row) for row in weights))
+
+
+def expected_kl(ref, cand):
+    """The KL divergence over the reference's top tokens and one cell for all others."""
+    top = sorted(range(16), key=lambda t: -ref[t])[:TOP_K]
+    cells = [[t] for t in top] + [[t for t in range(16) if t not in top]]
+    p, q = ([sum(math.exp(side[t]) for t in cell) / sum(map(math.exp, side)) for cell in cells] for side in (ref, cand))
+    return sum(a * math.log(a / b) for a, b in zip(p, q))
+
+
+def case_runtime_equal_weights(qsrv, work):
+    write_model(work, "reference", table())
+    write_model(work, "copy", table())
+    report = json.loads(finish(start(qsrv, work, engine="table.so", model="copy", ref_model="reference"), 0)[0])
+    assert report["mean_kl"] == 0 and report["peak_kl"] == 0 and report["top1_match_rate"] == 1, report
+    assert report["tokens_compared"] == TOKENS - 1 and report["vocab_size"] == 16, report
+
+
+def case_runtime_changed_weight(qsrv, work):
+    weights = table()
+    best = weights[1].index(max(weights[1]))
+    weights[1][best] -= 2
+    write_model(work, "changed", weights)
+    report = json.loads(finish(start(qsrv, work, engine="table.so", model="changed", ref_model="reference"), 0)[0])
+    want = expected_kl(table()[1], weights[1])
+    rows = [i for i, c in enumerate(PROMPT[: TOKENS - 1]) if c == "b"]  # "b" is token 1
+    found = {w["row"]: w["kl"] for w in report["worst"] if w["kl"] != 0}
+    assert want > 0.1 and sorted(found) == rows and all(abs(kl - want) < 1e-12 for kl in found.values()), (want, rows, report)
+    assert abs(report["mean_kl"] - want * len(rows) / (TOKENS - 1)) < 1e-12, (want, report)
+    assert abs(report["top1_match_rate"] - (1 - len(rows) / (TOKENS - 1))) < 1e-12, report
+
+
 def main():
-    if len(sys.argv) != 2:
+    if len(sys.argv) != 3:
         sys.exit(__doc__)
     qsrv = os.path.abspath(sys.argv[1])
     work = os.path.realpath(tempfile.mkdtemp(prefix="test-qsrv-kl-eval."))
@@ -220,7 +272,7 @@ def main():
         for name, text in {
             "device.yaml": DEVICE,
             "model/tokenizer.json": json.dumps(TOKENIZER),
-            "prompt.txt": "abcacbbca" * 3,
+            "prompt.txt": PROMPT,
             "engine.c": ENGINE,
         }.items():
             with open(os.path.join(work, name), "w", encoding="utf-8") as f:
@@ -230,7 +282,8 @@ def main():
              "-o", os.path.join(work, "engine.so"), os.path.join(work, "engine.c")],
             check=True,
         )
-        for case in (case_equal, case_changed_logit, case_nan, case_signal):
+        os.symlink(os.path.abspath(sys.argv[2]), os.path.join(work, "table.so"))
+        for case in (case_equal, case_changed_logit, case_nan, case_signal, case_runtime_equal_weights, case_runtime_changed_weight):
             case(qsrv, work)
             print(f"PASS {case.__name__}", flush=True)
     finally:

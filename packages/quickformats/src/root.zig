@@ -9,6 +9,7 @@
 //! - `containers/config_json`: `config.json` quantization-block parser (MLX, FP8, GPTQ, AWQ,
 //!   compressed-tensors, bitsandbytes, HINT)
 //! - `containers/manifest`: per-tensor override manifests and `ple_ngram_table.json`
+//! - `containers/tiktoken`: `tiktoken.model` as the text of a `tokenizer.json`
 //! - `codecs`: Canonical scalar BF16/FP8/FP6/FP4 helpers, all 28 CPU reference block/row codecs, and scalar grids
 //! - `decode_cpu`: Borrowed weight row decoder to BF16 and symmetric grouped INT8
 //! - `descriptor`: Single-owner `WeightDescriptor`, `ExpertCollectionDescriptor`, `Encoding`, `StorageRefs`, `Diagnostic`
@@ -21,6 +22,7 @@ pub const gguf = @import("containers/gguf.zig");
 pub const safetensors_meta = @import("containers/safetensors_meta.zig");
 pub const config_json = @import("containers/config_json.zig");
 pub const manifest = @import("containers/manifest.zig");
+pub const tiktoken = @import("containers/tiktoken.zig");
 pub const codecs = @import("codecs/root.zig");
 pub const decode_cpu = @import("decode_cpu.zig");
 pub const descriptor = @import("descriptor.zig");
@@ -34,6 +36,7 @@ pub const containers = struct {
     pub const safetensors_meta = @import("containers/safetensors_meta.zig");
     pub const config_json = @import("containers/config_json.zig");
     pub const manifest = @import("containers/manifest.zig");
+    pub const tiktoken = @import("containers/tiktoken.zig");
 };
 
 pub const DTypeTag = safetensors_meta.DTypeTag;
@@ -205,6 +208,7 @@ test {
     _ = safetensors_meta;
     _ = config_json;
     _ = manifest;
+    _ = tiktoken;
     _ = codecs;
     _ = decode_cpu;
     _ = descriptor;

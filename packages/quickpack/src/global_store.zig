@@ -4,7 +4,8 @@
 //! Layout under `$QUICKPACK_HOME/store/` (default `$HOME/.quickpack/store/`, owner-only `0700`):
 //! - `.lock`: single advisory `flock(2)` lock file (`LOCK_SH` during installs/clones,
 //!   `LOCK_EX` during `qpk store gc` and `.staging/` sweep).
-//! - `.staging/<tmp>/`: ephemeral per-operation staging directories on the same filesystem.
+//! - `.staging/<tmp>/`: ephemeral per-operation staging directories on the same filesystem, and the
+//!   large temporary folders of `TempFolder`.
 //! - `src/<prepared_sha256>/`: immutable read-only source entries (`tree/` + `marker`).
 //! - `built/<build_key>/`: immutable read-only built entries (`tree/` + `marker`), where
 //!   `build_key` is the exact `qpk-build-v4` digest from `approval.zig`.
@@ -299,24 +300,13 @@ pub fn storeRootPath(a: Allocator, home_env: home_env_mod.HomeEnv) Error![]u8 {
     return std.fmt.allocPrint(a, "{s}/store", .{home});
 }
 
-/// Returns `$QUICKPACK_HOME/global` (caller owns returned slice).
-pub fn globalProjectPath(a: Allocator, home_env: home_env_mod.HomeEnv) Error![]u8 {
-    const home = home_env_mod.quickpackHome(a, home_env) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidHome,
-    };
-    defer a.free(home);
-    if (!std.fs.path.isAbsolute(home)) return error.InvalidHome;
-    return std.fmt.allocPrint(a, "{s}/global", .{home});
-}
-
 /// Ensures `$QUICKPACK_HOME` (`0700`) and `$QUICKPACK_HOME/global` (`0700`) exist via `fsopen`
 /// (optionally auto-initializing `quickpack.yaml` if absent) and returns `$QUICKPACK_HOME/global`.
 pub fn ensureGlobalProjectDir(a: Allocator, home_env: home_env_mod.HomeEnv, auto_init_manifest: bool) Error![]u8 {
     var anchor = try openHomeDirStrict(a, home_env);
     defer anchor.deinit(a);
 
-    var global_dir = fsopen.createAndOpenDirAt(a, anchor.dir.fd, "global", 0o700) catch |err| return mapFsErr(err);
+    var global_dir = fsopen.createAndOpenDirAt(a, anchor.dir.fd, home_env_mod.GLOBAL_DIR, 0o700) catch |err| return mapFsErr(err);
     defer global_dir.close();
     fsopen.tryChmodFd(global_dir.fd, 0o700);
 
@@ -330,7 +320,7 @@ pub fn ensureGlobalProjectDir(a: Allocator, home_env: home_env_mod.HomeEnv, auto
         }
     }
 
-    return std.fmt.allocPrint(a, "{s}/global", .{anchor.home_path});
+    return std.fmt.allocPrint(a, "{s}/" ++ home_env_mod.GLOBAL_DIR, .{anchor.home_path});
 }
 
 /// A checked store entry, held open: a copy from `tree` is a copy of what was checked, also if
@@ -931,6 +921,56 @@ fn removeEntryLocked(a: Allocator, bucket_fd: fsopen.Fd, name: []const u8, stagi
     _ = fsopen.removeTreeAt(a, bucket_fd, name) catch |err| return mapFsErr(err);
 }
 
+/// A folder for large temporary files that belong to no project: an archive that is only checked, or
+/// the work of `qpk publish`. It is in `.staging/` of the shared store, so after a kill the next
+/// sweep of the store removes it. It holds the store lock (`LOCK_SH`) while it is in use: a sweep
+/// takes `LOCK_EX`.
+/// Without a store that can be written it is in `fallback_parent`, where only the system cleans up.
+/// This never makes a store.
+pub const TempFolder = struct {
+    allocator: Allocator,
+    path: []u8,
+    gs: ?GlobalStore,
+
+    pub fn open(a: Allocator, home_env: home_env_mod.HomeEnv, fallback_parent: []const u8) Error!TempFolder {
+        if (openInStore(a, home_env)) |in_store| {
+            if (in_store) |folder| return folder;
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // The store only helps to clean up. The command works without it.
+            else => {},
+        }
+        const base = std.mem.trimEnd(u8, fallback_parent, "/");
+        const path_z = fsopen.makeTempDir(a, if (base.len > 0) base else "/tmp", "qpk-") catch |err| return mapFsErr(err);
+        defer a.free(path_z);
+        errdefer fsopen.deleteRelTreeBestEffort(a, path_z);
+        return .{ .allocator = a, .path = try a.dupe(u8, path_z), .gs = null };
+    }
+
+    fn openInStore(a: Allocator, home_env: home_env_mod.HomeEnv) Error!?TempFolder {
+        const root = try storeRootPath(a, home_env);
+        defer a.free(root);
+        const st = fsopen.statAnyOptional(a, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 }) catch |err| return mapFsErr(err);
+        if (st == null or st.?.kind != .directory) return null;
+
+        var gs = try GlobalStore.open(a, home_env, .shared);
+        errdefer gs.close();
+        const staging = gs.staging_dir orelse return error.ReadOnlyStore;
+        // Without the lock another command may sweep the folder.
+        if (gs.lock == null) return error.ReadOnlyStore;
+        const name = fsopen.makeTempDirAt(a, staging.fd, "t-") catch |err| return mapFsErr(err);
+        defer a.free(name);
+        errdefer fsopen.deleteTreeBestEffortAt(a, staging.fd, name);
+        return .{ .allocator = a, .path = try std.fmt.allocPrint(a, "{s}/.staging/{s}", .{ root, name }), .gs = gs };
+    }
+
+    pub fn close(self: *TempFolder) void {
+        fsopen.deleteRelTreeBestEffort(self.allocator, self.path);
+        self.allocator.free(self.path);
+        if (self.gs) |*gs| gs.close();
+    }
+};
+
 fn sweepDirEntries(a: Allocator, dir_fd: fsopen.Fd, dry_run: bool) Error!usize {
     var names: std.ArrayListUnmanaged([]u8) = .empty;
     defer {
@@ -1354,18 +1394,6 @@ test "error-path: storeRootPath" {
     const runs = try qsgate.run(struct {
         fn runFn(a: Allocator) !void {
             const p = try storeRootPath(a, .{ .quickpack_home = "/tmp/qpk-ep-test" });
-            a.free(p);
-        }
-    }.runFn, .{});
-    try std.testing.expect(runs >= 1);
-}
-
-test "error-path: globalProjectPath" {
-    const qsgate = @import("qsgate");
-    try std.testing.expectError(error.InvalidHome, globalProjectPath(std.testing.allocator, .{ .quickpack_home = "relative" }));
-    const runs = try qsgate.run(struct {
-        fn runFn(a: Allocator) !void {
-            const p = try globalProjectPath(a, .{ .quickpack_home = "/tmp/qpk-ep-test" });
             a.free(p);
         }
     }.runFn, .{});
@@ -1883,6 +1911,62 @@ test "error-path: openSubdirForLockMode" {
         try std.testing.expectError(error.AccessDenied, GlobalStore.open(a, home_env, .shared));
         try std.testing.expectError(error.AccessDenied, gcStore(a, home_env, true, false));
     }
+}
+
+test "error-path: TempFolder.open, TempFolder.openInStore" {
+    const qsgate = @import("qsgate");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    try tmp.dir.createDirPath(io, "elsewhere");
+    const elsewhere = try std.fmt.allocPrint(a, "{s}/elsewhere", .{root});
+    defer a.free(elsewhere);
+    const he: home_env_mod.HomeEnv = .{ .quickpack_home = root };
+
+    // No home, or no store yet: the folder is elsewhere, and no store is made.
+    for ([_]home_env_mod.HomeEnv{ .{}, .{ .quickpack_home = "rel" }, he }) |env| {
+        var folder = try TempFolder.open(a, env, elsewhere);
+        defer folder.close();
+        try std.testing.expect(folder.gs == null and std.mem.startsWith(u8, folder.path, elsewhere));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "store", .{}));
+    }
+    {
+        var gs = try GlobalStore.open(a, he, .shared);
+        gs.close();
+    }
+
+    // In the store. No sweep takes it while it is in use, and `close` leaves nothing.
+    {
+        var folder = try TempFolder.open(a, he, elsewhere);
+        defer folder.close();
+        const rel = folder.path[root.len + 1 ..];
+        try std.testing.expect(std.mem.startsWith(u8, rel, "store/.staging/t-"));
+        try std.testing.expectEqual(@as(usize, 0), try GlobalStore.trySweepStaging(a, he));
+        _ = try tmp.dir.statFile(io, rel, .{});
+    }
+    // A killed command: the folder stays and its lock is free, so the next sweep takes it.
+    try tmp.dir.createDirPath(io, "store/.staging/t-killed/tree");
+    try std.testing.expectEqual(@as(usize, 1), try GlobalStore.trySweepStaging(a, he));
+
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, env: home_env_mod.HomeEnv, other: []const u8) !void {
+            var folder = try TempFolder.open(alloc, env, other);
+            defer folder.close();
+            if (try TempFolder.openInStore(alloc, env)) |second| {
+                var opened = second;
+                opened.close();
+            }
+        }
+    }.body, .{ he, elsewhere });
+    try std.testing.expect(runs >= 2);
+    var left = try fsopen.openDir(a, fsopen.CWD, elsewhere, .{ .source = .typed, .max_bytes = 0 });
+    defer left.close();
+    var it = try fsopen.iterate(a, left.fd);
+    defer it.deinit();
+    try std.testing.expect(try it.next() == null);
 }
 
 test "error-path: GlobalStore.openOptionalOnStorageBlock" {

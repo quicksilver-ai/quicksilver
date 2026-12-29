@@ -120,7 +120,7 @@ In a project, `qpk add` only downloads. If a package has a build command, run `q
 | `qpk scan`, `qpk licenses` | Look for suspicious code, and check the licenses. |
 | `qpk inspect <library>` | Lists the functions of a shared library, with their documentation. |
 | `qpk publish --check`, `qpk publish --apply` | Checks your own package, or publishes it as a [GitHub release](#packages-with-a-github-release). |
-| `qpk config get\|set\|unset\|list` | Sets the SSH key that signs your releases (`publish.signing_key`) and whether to sign by default (`publish.sign`). [Signing](../../docs/QUICKPACK-AUTHORING.md#signing-third-party-releases-git-style-ssh-signing) has the steps. |
+| `qpk config get\|set\|unset\|list` | Sets the SSH key that signs your releases (`publish.signing_key`) and whether to sign by default (`publish.sign`). [Signing](../../docs/QUICKPACK-AUTHORING.md#sign-your-releases) has the steps. |
 | `qpk trust add\|list\|remove` | Manages the SSH keys of other publishers that you trust. Compare a key's `SHA256:` fingerprint with one from another source before you add it. |
 | `qpk rollback` | Goes back to the previous install, without a network. |
 
@@ -175,7 +175,7 @@ On another computer, run `qpk install --frozen`. It installs exactly what the lo
 
 The author of a `github:` package can publish a version as a GitHub release, with `qpk publish --apply`. When you add such a package by its version, `qpk` uses the release:
 
-- It downloads the archive of the release instead of a clone, and checks its SHA-256. A dependency with a `files:` list still uses a clone, unless the list holds the folder of the package. Then `qpk` uses the release, and names each path of the list that the release does not hold.
+- It downloads the archive of the release instead of a clone, and checks its SHA-256. A dependency with a `files:` list still uses a clone, unless the list holds the folder of the package. Then `qpk` uses the release, and names each path of the list that the release does not hold. If a ready-built archive is used, only a command that writes the lock names them, such as `qpk lock`.
 - If the release has a ready-built archive for your kind of computer, `qpk` installs it and does not build. A `build:` that you set for this dependency does not run then, and `qpk` says so. For a publisher other than `quicksilver-ai`, a key that you trust must also [sign](#signed-releases) the release.
 - In the lock, the kind `prebuilt` means "use a ready-built archive if one fits". Each computer picks its own archive, or builds from source if none fits.
 - To always build from the source archive, add `--from-source` to `qpk lock` or `qpk update`. The lock then says `source`, and later installs use the source archive without the flag. `qpk install --from-source` with a `prebuilt` lock stops with `LockFlagConflict`. The message names the command that writes a new lock.
@@ -243,7 +243,7 @@ If a check fails, `qpk` stops with `InvalidReleaseSignature`. The line before th
 
 - `missing SHA256SUMS.sig`, `SHA256SUMS.sig is not an SSH signature`, `SHA256SUMS.sig verification failed for trusted publisher`, or `signed release.pub digest mismatch`: ask the publisher through its own channel. Do not change your trusted keys, unless the publisher announced on its own channel that it stopped signing. Then run `qpk trust remove <publisher>`.
 - `signed with unrecognized key`: see [When a publisher's key changes](#when-a-publishers-key-changes).
-- `release has no release.pub`, `invalid release.pub`, `release.pub digest mismatch`, or `SHA256SUMS.sig does not match release.pub`: ask the publisher through its own channel.
+- `invalid release.pub`, `release.pub digest mismatch`, or `SHA256SUMS.sig does not match release.pub`: ask the publisher through its own channel.
 - `does not match --trust-publisher`: get the fingerprint again from the publisher's channel.
 - `--trust-publisher specified for '<publisher>' but release has no SHA256SUMS.sig` (or `no release.pub`): the release is not signed. Ask the publisher through its own channel.
 - `ssh-keygen` is missing: install OpenSSH 8.2 or later.

@@ -75,6 +75,7 @@ pub const Purpose = enum {
     hf_download,
     url_download,
     github_api,
+    registry_api,
     git_untrusted_fetch,
     git_untrusted_meta,
     git_publish,
@@ -208,6 +209,15 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
         .uses_hf_secret = false,
         .return_nonzero_status = true,
         .stdout_mode = .{ .bytes = 16 * 1024 * 1024 },
+        .deadline_ms = NON_DOWNLOAD_DEADLINE_MS,
+    },
+    .registry_api = .{
+        .tool = "curl",
+        .kind = .work,
+        .env_policy = .curl,
+        .uses_hf_secret = false,
+        .return_nonzero_status = true,
+        .stdout_mode = .{ .bytes = 4 * 1024 * 1024 },
         .deadline_ms = NON_DOWNLOAD_DEADLINE_MS,
     },
     .git_untrusted_fetch = .{
@@ -508,7 +518,7 @@ pub const Args = struct {
     env_lookup: EnvLookup = .{},
     /// Optional status out-param so callers/tests can inspect exit code or signal number.
     out_status: ?*Status = null,
-    /// Curl URL (`hf_api`, `hf_download`, `url_download`).
+    /// Curl URL (`hf_api`, `hf_download`, `url_download`, `github_api`, `registry_api`).
     url: ?[]const u8 = null,
     /// Put the response headers before the body in stdout (`hf_api`).
     include_headers: bool = false,
@@ -694,6 +704,9 @@ const GIT_UNTRUSTED_ARGV_FLAGS = [_][]const u8{
     "-c", "filter.lfs.clean=",
     "-c", "filter.lfs.smudge=",
     "-c", "filter.lfs.required=false",
+    // Without these, clone and fetch leave a maintenance process running.
+    "-c", "maintenance.auto=false",
+    "-c", "gc.auto=0",
 };
 
 const GIT_PUBLISH_ARGV_FLAGS = [_][]const u8{
@@ -1674,7 +1687,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
     var effective_max_entries: usize = args.max_entries;
 
     switch (purpose) {
-        .hf_api, .hf_download, .url_download, .github_api => {
+        .hf_api, .hf_download, .url_download, .github_api, .registry_api => {
             const url = args.url orelse return Error.InsecureUrl;
             const proto = classifyCurlUrl(url) catch |err| {
                 std.debug.print("qpk: refusing non-HTTPS URL '{s}' (only https:// and 127.0.0.1 loopback URLs are permitted)\n", .{url});
@@ -1699,6 +1712,17 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
                     "1024",
                     "--speed-time",
                     "60",
+                })
+            else if (purpose == .registry_api)
+                // No `-L`: the registry never redirects. A user waits for the answer, so the whole request is short.
+                &([_][]const u8{ "-q", "-sS" } ++ CURL_HEADER_FLAGS ++ [_][]const u8{
+                    "-g",
+                    "-H",
+                    "Accept: application/json",
+                    "-H",
+                    "User-Agent: qpk",
+                    "--max-time",
+                    "5",
                 })
             else if (args.include_headers)
                 &(CURL_FLAGS ++ CURL_HEADER_FLAGS)

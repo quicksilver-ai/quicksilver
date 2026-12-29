@@ -288,8 +288,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag_type="$(git cat-file -t "refs/tags/$GITHUB_REF_NAME")"
-          test "$tag_type" = "tag"
+          scripts/ci/fetch-release-tag.sh "$GITHUB_REF_NAME" "$GITHUB_SHA"
           scripts/prepare-mlx-wheel-release.sh \
             --extract-tag-receipt "$GITHUB_REF_NAME" \
             --out-receipt "$RUNNER_TEMP/omlx-suite-receipt.json"

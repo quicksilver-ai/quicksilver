@@ -310,10 +310,12 @@ for extra_whl in "${extra_wheels[@]+"${extra_wheels[@]}"}"; do
     "$emlx_ver" \
     "$mlx_skip_tsv" \
     "$mlx_exp_tsv" \
-    "$ml_log" <<'PY'
-import hashlib, json, pathlib, re, sys
+    "$ml_log" \
+    "$ework/mlx-out/skip-failures.json" <<'PY'
+import collections, hashlib, json, pathlib, re, sys
 
-out_path, py_tag, whl_name, whl_sha, mlx_ver, skip_tsv_s, exp_tsv_s, ml_log_s = sys.argv[1:9]
+out_path, py_tag, whl_name, whl_sha, mlx_ver, skip_tsv_s, exp_tsv_s, ml_log_s, skip_failures_s = sys.argv[1:10]
+skip_failures = json.loads(pathlib.Path(skip_failures_s).read_text(encoding="utf-8"))
 
 def tsv_stats(p: pathlib.Path) -> tuple[str, int]:
     raw = p.read_bytes()
@@ -343,6 +345,8 @@ rec = {
         "result": "PASS",
         "skip_tsv_sha256": skip_sha,
         "skip_count": skip_cnt,
+        # {error of a skipped test: number of tests with it}
+        "skip_failures": dict(sorted(collections.Counter(e for errors in skip_failures.values() for e in errors).items())),
         "expected_failures_tsv_sha256": exp_sha,
         "expected_failure_count": exp_cnt,
     },
@@ -374,14 +378,16 @@ mkdir -p "$(dirname "$out_receipt")"
   "$main_log" \
   "$extra_records_dir" \
   "$build_run_id" \
-  "$out_tag_message" <<'PY'
-import hashlib, json, pathlib, re, sys
+  "$out_tag_message" \
+  "$work_dir/omlx-out/skip-failures.json" <<'PY'
+import collections, hashlib, json, pathlib, re, sys
 
 (
     out_path, commit_sha, whl_name, whl_sha, mlx_ver,
     omlx_commit, skip_tsv_s, exp_tsv_s, main_log_s, extra_dir_s,
-    build_run_id_s, out_tag_msg_s,
-) = sys.argv[1:13]
+    build_run_id_s, out_tag_msg_s, skip_failures_s,
+) = sys.argv[1:14]
+skip_failures = json.loads(pathlib.Path(skip_failures_s).read_text(encoding="utf-8"))
 
 def tsv_stats(p: pathlib.Path) -> tuple[str, int]:
     raw = p.read_bytes()
@@ -421,6 +427,8 @@ receipt = {
     "selfcheck": "PASS",
     "skip_tsv_sha256": skip_sha,
     "skip_count": skip_count,
+    # {error of a skipped test: number of tests with it}
+    "skip_failures": dict(sorted(collections.Counter(e for errors in skip_failures.values() for e in errors).items())),
     "expected_failures_tsv_sha256": exp_sha,
     "expected_failure_count": exp_count,
     "pytest_summary": summary_line,

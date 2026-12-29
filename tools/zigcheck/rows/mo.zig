@@ -17,7 +17,7 @@ pub const rows = [_]Row{
         .except = &.{
             .{ .path = "packages/qsenv/src/qsenv.zig", .names = &.{"math_order"}, .reason = "it parses the variable" },
             .{ .path = "packages/groups/fusion_gen_main.zig", .names = &.{"math_order"}, .reason = graph_order },
-            .{ .path = "packages/groups/fusion_zero_overhead_check.zig", .names = &.{"math_order"}, .reason = graph_order },
+            .{ .path = "tools/fusion_zero_overhead_check.zig", .names = &.{"math_order"}, .reason = graph_order },
             .{ .path = "packages/groups/fusion/src/gen_table.zig", .names = &.{"math_order"}, .reason = graph_order },
             .{ .path = "packages/groups/fusion/src/graphs.zig", .names = &.{"math_order"}, .reason = graph_order },
             .{ .path = "packages/groups/fusion/src/mlx_compiled_graphs.zig", .names = &.{"math_order"}, .reason = graph_order },
