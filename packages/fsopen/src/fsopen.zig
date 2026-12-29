@@ -1273,6 +1273,14 @@ fn tempLeafPrefix(leaf: []const u8) []const u8 {
     return leaf[0..@min(leaf.len, MAX_TEMP_LEAF_PREFIX)];
 }
 
+/// Whether `name` is a temp file that a killed `replaceFile` of `leaf` left behind.
+pub fn isStaleTempOf(name: []const u8, leaf: []const u8) bool {
+    const prefix = tempLeafPrefix(leaf);
+    if (name.len < 1 + prefix.len or name[0] != '.') return false;
+    return std.mem.startsWith(u8, name[1..], prefix) and
+        std.mem.startsWith(u8, name[1 + prefix.len ..], ".fsopen-");
+}
+
 fn replaceInParent(
     allocator: Allocator,
     parent_fd: Fd,

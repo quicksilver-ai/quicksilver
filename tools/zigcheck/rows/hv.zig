@@ -13,7 +13,14 @@ pub const rows = [_]Row{
         // reads out of bounds. Non-host values (GPU byte offsets) convert with `std.math.cast`.
         .id = "HV-1",
         .added_by = "host-view-1457",
-        .scope = &.{"packages/quickmlx/src/"},
+        .scope = &.{"packages/quickmlx/"},
+        .except = &.{
+            .{
+                .path = "packages/quickmlx/test/gpu/fusion_mlx.zig",
+                .names = &.{"off"},
+                .reason = "the reference of a strided parity test: it must not use the code under test",
+            },
+        },
         .owners = &.{
             .{ .path = "packages/quickmlx/src/host_view.zig" },
         },

@@ -20,6 +20,7 @@ my-package/
 ├── recipes/                # Optional schema-2 qsrv serving recipes (for model packages)
 │   └── metal/
 │       └── apple10.yaml
+├── chat_template.jinja     # Optional chat template for packs that have none (for model packages)
 └── LICENSE                 # SPDX-recognizable license file
 ```
 
@@ -54,7 +55,7 @@ Key conventions:
 - Declare `package.header` pointing to your umbrella C header (local `#include "..."` files are followed automatically by `qpk inspect`).
 - Document every exported C function or `extern const` symbol with an immediately preceding `//` or `/* ... */` comment (no blank line between the comment and the declaration).
 - Set `package.standalone: false` in a package that only works inside its own repository. `qpk` then refuses to install it and says so. A project can still take its source with `source_only: true` on the dependency.
-- In a project, `files:` on a Git dependency lists the paths of the repository to install. For Quicksilver's own packages, the list in the installed commit (`scripts/qpk-paths.tsv`) replaces it. `qpk` does not install other paths that you add there, and prints a note for each one.
+- In a project, `files:` on a Git dependency lists the paths of the repository to install. For Quicksilver's own packages, also `backend:metal` and `backend:cuda`, the list in the installed commit (`scripts/qpk-paths.tsv`) replaces it. `qpk` does not install other paths that you add there, and prints a note for each one.
 - A dependency with `source: path` works in your own project, and in a package that is itself a local folder. There the path starts at the folder of that package. `qpk` refuses it in every other package.
 - Patches, adapter files and shims that your package names for a dependency are files of your package. Commit them, and put them into each ready-built archive, unless the dependency has `source_only: true`. `qpk` never looks for them in the project of the user.
 - The adapter that your package gives a dependency may set variables for its build, and the user sees them before the approval. It may not set variables that decide which programs, libraries or caches the build uses, for example `PATH`, `HOME`, `DEVELOPER_DIR`, `GIT_*` or `ZIG_*`.
@@ -96,6 +97,7 @@ weights:
 - **Optional weights**: `optional: true` keeps `qpk install` fast by skipping multi-gigabyte downloads until requested via `qpk install --weight <name>` or interactively prompted by `qsrv`. Remove an optional weight pack without touching `quickpack.yaml` via `qpk uninstall --weight <name>`.
 - **Per-file SHA-256 `files:` maps**: pin every weight/config/tokenizer file so `qpk install --weight` and `qpk verify` validate exact digests and resume safely across interrupted downloads.
 - **Endpoint filtering**: set `endpoints: [metal]` or `endpoints: [cuda]` on backend-specific weight packs so incompatible packs are skipped by `qpk` and `qsrv`.
+- **Chat template** (`chat_template.jinja` in the top folder of the package): add it if the model comes in weight packs without a chat template. `qsrv` finds it by its name, so `quickpack.yaml` has no field for it. It uses the file only if the weight pack has no template and the user names none. Put it into each ready-built archive too.
 - **Serving recipes** (`recipes/<backend>/<device>.yaml`): bind variants to weight packs with `serve.weight`. [RECIPES.md](../packages/quickserve/RECIPES.md) is the full guide:
 
 ```yaml

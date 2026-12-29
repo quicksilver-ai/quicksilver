@@ -2913,11 +2913,11 @@ fn fileListHolds(files: []const []u8, subdir: []const u8) bool {
 /// Names the paths under `files:` that the commit's own list `own` leaves out. A path of qpk's
 /// built-in list was not added by the user, so it needs no note.
 fn noteDroppedFiles(dep: *const manifest.DepSpec, own: []const []u8) void {
-    const entry = short_names.closureEntryFor(dep) orelse return;
+    const list = short_names.ownListFor(dep) orelse return;
     next: for (dep.files.items) |rel| {
         const path = manifest.normalizeRelativeSubdir(rel) orelse continue;
         if (fileListHolds(own, path)) continue;
-        for (entry.closure_files) |known| if (std.mem.eql(u8, known, path)) continue :next;
+        for (list.compiled) |known| if (std.mem.eql(u8, known, path)) continue :next;
         std.debug.print(
             "qpk: {s}: '{s}' under files: is not installed; the commit has its own list of paths ({s})\n",
             .{ dep.name, path, manifest.QPK_PATHS_FILE },
@@ -2925,14 +2925,54 @@ fn noteDroppedFiles(dep: *const manifest.DepSpec, own: []const []u8) void {
     }
 }
 
-fn checkFileList(files: []const []u8) FetchError!void {
+/// Names the paths under `files:` that a release does not hold. `tree` is its unpacked source archive.
+fn noteFilesNotInRelease(a: Allocator, dep: *const manifest.DepSpec, tree: []const u8) FetchError!void {
+    const package = closureSubdir(dep) orelse return;
+    const known: []const []const u8 = if (short_names.closureEntryFor(dep)) |entry| entry.closure_files else &.{};
+    var dir = store.Dir.openPath(a, tree) catch |err| return hashMapErr(err);
+    defer dir.close();
+    next: for (dep.files.items) |rel| {
+        const path = manifest.normalizeRelativeSubdir(rel) orelse continue;
+        if (isSameOrInside(package, path)) continue;
+        for (known) |file| if (std.mem.eql(u8, file, path)) continue :next;
+        const held = fsopen.statAnyOptional(a, dir.fd, path, .{ .source = .project, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
+        if (held == null) std.debug.print("qpk: {s}: '{s}' under files: is not installed; the archive of the release does not hold it\n", .{ dep.name, path });
+    }
+}
+
+test "error-path: noteFilesNotInRelease" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "src");
+    const tree = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(tree);
+    var m = try manifest.Manifest.parseFromYaml(gpa, "package:\n  name: app\nlibs:\n  x:\n    repo: acme/mono\n    subdir: packages/x\n    files: [packages/x, src, docs/extra]\n");
+    defer m.deinit();
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, dep: *const manifest.DepSpec, dir: []const u8) !void {
+            try noteFilesNotInRelease(a, dep, dir);
+        }
+    }.body, .{ &m.deps.items[0], tree });
+    try std.testing.expect(runs >= 2);
+}
+
+const BadPath = struct { path: []const u8, err: FetchError };
+
+fn firstBadPath(files: []const []u8) ?BadPath {
     for (files, 0..) |rel, i| {
-        if (!manifest.isSafeSubdir(rel)) return FetchError.PathEscape;
+        if (!manifest.isSafeSubdir(rel)) return .{ .path = rel, .err = FetchError.PathEscape };
         for (files[0..i]) |prev| {
-            if (std.mem.eql(u8, prev, rel) or isStrictlyInside(prev, rel) or isStrictlyInside(rel, prev))
-                return FetchError.InvalidSubdir;
+            if (isSameOrInside(prev, rel) or isStrictlyInside(rel, prev))
+                return .{ .path = rel, .err = FetchError.InvalidSubdir };
         }
     }
+    return null;
+}
+
+fn checkFileList(files: []const []u8) FetchError!void {
+    if (firstBadPath(files)) |bad| return bad.err;
 }
 
 /// Writes the generated root manifest of a closure into `tree`. `package_name` is the name that a
@@ -4208,9 +4248,9 @@ pub const VerifiedCheckout = struct {
 
 const FileSelection = struct {
     files: []const []u8,
-    /// Set for a first-party closure: the list in the fetched commit replaces `files`, which was
-    /// written for the commit that the user asked for first and may be old.
-    own_list: ?struct { section: []const u8, subdir: []const u8 } = null,
+    /// The list in the fetched commit replaces `files`, which was written for the commit that the
+    /// user asked for first and may be old.
+    own_list: ?short_names.OwnList = null,
 };
 
 const FetchShape = union(enum) {
@@ -4374,7 +4414,7 @@ fn stageSelection(
         defer found.deinit(a);
         if (found.stdout.len == 0) break :blk null;
         try tools.runVoid(a, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "--literal-pathspecs", "checkout", "HEAD", "--", manifest.QPK_PATHS_FILE }, .ceiling_dir = ceil, .env_lookup = tool_env });
-        break :blk try commitFileListAlloc(a, stage_dir, own.section, own.subdir);
+        break :blk try commitFileListAlloc(a, stage_dir, own.section, own.required);
     } else null;
     errdefer if (own_files) |list| manifest.freePathList(a, list);
     var args: std.ArrayList([]const u8) = .empty;
@@ -4388,7 +4428,35 @@ fn stageSelection(
     try tools.runVoid(a, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = args.items, .ceiling_dir = ceil, .env_lookup = tool_env });
     if (selection.own_list != null) try args.append(a, manifest.QPK_PATHS_FILE);
     try checkCheckout(a, io, stage_dir, ceil, args.items[4..], "", tool_env);
+    if (own_files) |list| {
+        const own = selection.own_list.?;
+        if (own.package) |name| try requireListedPackage(a, io, stage_dir, list, own.section, name);
+    }
     return .{ .dir = stage_dir, .own_files = own_files };
+}
+
+/// Refuses the list `files` of a commit when none of its folders in `stage_dir` is the package `name`.
+fn requireListedPackage(
+    a: Allocator,
+    io: std.Io,
+    stage_dir: []const u8,
+    files: []const []u8,
+    section: []const u8,
+    name: []const u8,
+) FetchError!void {
+    for (files) |rel| {
+        const path = try childPath(a, stage_dir, rel);
+        defer a.free(path);
+        // A newer commit may have manifests of other packages that this qpk cannot read.
+        var found = (loadReleaseCandidateManifest(a, io, path) catch |err| switch (err) {
+            FetchError.InvalidTransitiveManifest => continue,
+            else => return err,
+        }) orelse continue;
+        defer found.deinit();
+        if (std.mem.eql(u8, found.name, name)) return;
+    }
+    std.debug.print("qpk: {s} in the fetched commit: section '{s}' has no folder whose quickpack.yaml names '{s}'\n", .{ manifest.QPK_PATHS_FILE, section, name });
+    return FetchError.InvalidSubdir;
 }
 
 /// Holds the checkout in `stage_dir` to the names that the commit has for `paths` (all when empty).
@@ -4436,9 +4504,9 @@ fn checkCheckout(
     try one_tree.checkUnpacked(a, dir, .checkout, inside);
 }
 
-/// The paths that the table in the checkout `stage_dir` lists for the package in `subdir`, or null
-/// when it has no such list. A list with an unsafe path, or without the package itself, is refused.
-pub fn commitFileListAlloc(a: Allocator, stage_dir: []const u8, section: []const u8, subdir: []const u8) FetchError!?[][]u8 {
+/// The paths that `section` of the table in the checkout `stage_dir` lists, or null when it has no
+/// such list. A list with an unsafe path, or without one of the `required` paths, is refused.
+pub fn commitFileListAlloc(a: Allocator, stage_dir: []const u8, section: []const u8, required: []const []const u8) FetchError!?[][]u8 {
     var dir = store.Dir.openPath(a, stage_dir) catch |err| return hashMapErr(err);
     defer dir.close();
     const text = (fsopen.readOptional(a, dir.fd, manifest.QPK_PATHS_FILE, .{
@@ -4449,14 +4517,19 @@ pub fn commitFileListAlloc(a: Allocator, stage_dir: []const u8, section: []const
     const list = (manifest.sectionPathsAlloc(a, text, section) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
         error.InvalidQpkPaths => {
-            std.debug.print("qpk: {s} in the fetched commit is not valid\n", .{manifest.QPK_PATHS_FILE});
+            std.debug.print("qpk: {s} in the fetched commit: section '{s}' is not valid\n", .{ manifest.QPK_PATHS_FILE, section });
             return FetchError.InvalidSubdir;
         },
     }) orelse return null;
     errdefer manifest.freePathList(a, list);
-    try checkFileList(list);
-    if (!fileListHolds(list, subdir)) {
-        std.debug.print("qpk: section {s} of {s} in the fetched commit does not list '{s}'\n", .{ section, manifest.QPK_PATHS_FILE, subdir });
+    if (firstBadPath(list)) |bad| {
+        const reason = if (bad.err == FetchError.PathEscape) "has an unsafe path" else "lists a path twice, or inside another one:";
+        std.debug.print("qpk: {s} in the fetched commit: section '{s}' {s} '{f}'\n", .{ manifest.QPK_PATHS_FILE, section, reason, manifest.ScreenText{ .text = bad.path } });
+        return bad.err;
+    }
+    for (required) |path| {
+        if (fileListHolds(list, path)) continue;
+        std.debug.print("qpk: {s} in the fetched commit: section '{s}' does not list '{s}'\n", .{ manifest.QPK_PATHS_FILE, section, path });
         return FetchError.InvalidSubdir;
     }
     return list;
@@ -5362,10 +5435,12 @@ pub fn installDepWithOptions(
                                         options.tool_env,
                                         null,
                                     );
+                                    try noteFilesNotInRelease(allocator, dep, src_extract);
                                     identity_opt = try readyBuiltSourceIdentity(allocator, io, src_extract, src_digest, install_rel, dep, sel);
                                 }
                                 computed_pre_digest = identity_opt.?.source();
                             } else {
+                                try noteFilesNotInRelease(allocator, dep, install_rel);
                                 var src_layout_res = try verifyExtractedReleaseSourceLayout(allocator, io, install_rel, dep, sel);
                                 errdefer src_layout_res.deinit(allocator);
                                 release_fetch.verifySourceReleaseTreeHasNoBinaries(allocator, install_rel, dep.name) catch |err| return switch (err) {
@@ -5446,7 +5521,7 @@ pub fn installDepWithOptions(
                     if (!package_only)
                         .{ .files = .{
                             .files = dep.files.items,
-                            .own_list = if (short_names.closureEntryFor(dep)) |entry| .{ .section = entry.closure_section.?, .subdir = entry.subdir } else null,
+                            .own_list = short_names.ownListFor(dep),
                         } }
                     else if (dep.subdir) |sd|
                         .{ .subdir = sd }
@@ -6031,6 +6106,19 @@ pub fn installDepWithOptions(
     }
     if (effective_build) |bcmd| {
         const slot_name = options.build_name orelse options.store_name orelse dep.name;
+        if (skip_build_prebuilt and options.run_builds and !dep.hasDefaultBackendBuild()) {
+            const package_build = manifest.resolveBuildCommand(.{
+                .mode = .install,
+                .pkg = effective_pkg_manifest,
+                .endpoint = active_endpoint,
+                .target_os = options.target_triple.os,
+            });
+            // Both are views, so they are equal only if the package's own command is the one in use.
+            if (!std.meta.eql(package_build, effective_build)) std.debug.print(
+                "qpk: {s}: its build: does not run, because the release has a ready-built archive; to build it from source, run `qpk lock --from-source`\n",
+                .{dep.name},
+            );
+        }
         if (!effective_run_dep_build and !skip_build_prebuilt and options.report_skipped_builds and options.request == null) {
             std.debug.print("qpk: note: skipped build for '{s}' (--no-build); run `qpk install` to build\n", .{dep.name});
         }
@@ -9338,6 +9426,13 @@ pub const pkg_journal_cfg: activation.JournalConfig = .{
     .open_checkpoint = "crash:locked",
 };
 
+/// The config for a command that replaces or removes the project store.
+pub fn writeJournalCfg(home_env: home_env_mod.HomeEnv) activation.JournalConfig {
+    var cfg = pkg_journal_cfg;
+    cfg.home_env = home_env;
+    return cfg;
+}
+
 fn childPath(a: Allocator, root: []const u8, name: []const u8) ![:0]u8 {
     return std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ root, name }, 0);
 }
@@ -9857,7 +9952,7 @@ pub fn reconcileUserScopeFromLiveStore(
 /// that, every other command uses `openGenerationWrite`.
 pub fn openGenerationWriteLinksLater(a: Allocator, io: std.Io, home_env: home_env_mod.HomeEnv) !activation.Generation {
     try home_env_mod.refuseQpkHomeAsProject(a, home_env);
-    return activation.Generation.openWrite(a, io, pkg_journal_cfg);
+    return activation.Generation.openWrite(a, io, writeJournalCfg(home_env));
 }
 
 /// Opens the project generation for writing, and reconciles user-scope command links when recovery
@@ -10843,12 +10938,14 @@ pub fn installTransactional(
     const old = old_read.bytes;
     const was_v4_rewrite = lf.v4_lock or old_read.lock.v4_lock;
     try checkpoint("enospc:stage");
-    const slot = try activation.temporary(a, history);
-    const stage = try childPath(a, slot, "store");
+    // Unfinished until `finishTemp` gives it the name of a slot, just before the publish.
+    var slot = try gen.makeTemp(a);
+    var stage = try childPath(a, slot, "store");
     var retain = false;
     defer {
-        if (!retain) fsopen.deleteRelTreeBestEffort(a, slot);
+        if (!retain) gen.discardTemp(a, slot);
     }
+    try checkpoint("crash:slot-made");
 
     const triple = options.target_triple;
     const section_key = try manifest.formatSectionKeyAlloc(
@@ -10990,7 +11087,7 @@ pub fn installTransactional(
     opts.store_root = stage;
     opts.hf_partial_dir = HF_PARTIAL_ROOT;
     // The name makes a later run remove what a child of a build leaves here (`sweepTrash`).
-    opts.build_dir = try std.fmt.allocPrint(a, "{s}/.trash-build-{s}", .{ HISTORY_DIR, std.fs.path.basename(slot) });
+    opts.build_dir = try std.fmt.allocPrint(a, "{s}/.trash-build-{s}", .{ HISTORY_DIR, try activation.finishedName(a, slot) });
     opts.lock_fd = gen.lockFd();
     opts.enforce_approval = true;
     opts.target_triple = triple;
@@ -11340,13 +11437,12 @@ pub fn installTransactional(
 
     try activation.writeFileDurable(a, io, try childPath(a, stage, store.LOCK_NAME), lock);
     // Recovery puts these bytes back if the new generation turns out to be broken.
-    var prior_lock_path: ?[]const u8 = null;
-    if (old) |bytes| {
-        const slot_lock = try childPath(a, slot, "lock");
-        try activation.writeFileDurable(a, io, slot_lock, bytes);
-        prior_lock_path = slot_lock;
-    }
+    if (old) |bytes| try activation.writeFileDurable(a, io, try childPath(a, slot, "lock"), bytes);
     try history_mod.displaced(allocator, io, stage, slot);
+    try checkpoint("crash:slot-written");
+    slot = try gen.finishTemp(a, slot);
+    stage = try childPath(a, slot, "store");
+    const prior_lock_path: ?[]const u8 = if (old != null) try childPath(a, slot, "lock") else null;
 
     const bin_links = @import("bin_links.zig");
     const active_entries: []const manifest.LockEntry = if (lf.sectionFor(triple)) |sec|
@@ -11593,7 +11689,7 @@ test "#953 R2: verifyPackagePayload verifies single-section and multi-section v4
             .name = try a.dupe(u8, "pkg_a"),
             .kind = .lib,
             .source = .path,
-            .resolved = try a.dupe(u8, "./pkg_a"),
+            .resolved = try a.dupe(u8, "path:./pkg_a"),
             .base_identity_sha256 = try a.dupe(u8, base_id),
             .sha256 = try manifest.formatTreeDigestV2(a, &sha_good),
             .edges = edges,
@@ -11636,7 +11732,7 @@ test "#953 R2: verifyPackagePayload verifies single-section and multi-section v4
             .name = try a.dupe(u8, "missing_metal_pkg"),
             .kind = .lib,
             .source = .path,
-            .resolved = try a.dupe(u8, "./missing"),
+            .resolved = try a.dupe(u8, "path:./missing"),
             .base_identity_sha256 = try a.dupe(u8, base_id),
             .sha256 = try a.dupe(u8, manifest.TREE_DIGEST_PREFIX ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
             .edges = edges,
@@ -11700,7 +11796,7 @@ test "#953 R1/R2: recovery (openGeneration) and rollback enforce section-exact s
             .name = try a.dupe(u8, "pkg_a"),
             .kind = .lib,
             .source = .path,
-            .resolved = try a.dupe(u8, "./pkg_a"),
+            .resolved = try a.dupe(u8, "path:./pkg_a"),
             .base_identity_sha256 = try a.dupe(u8, base_id),
             .sha256 = try manifest.formatTreeDigestV2(a, &pkg_sha),
             .edges = edges,
@@ -11935,6 +12031,31 @@ test "error-path: checkCheckout" {
     try std.testing.expect(runs >= 2);
 }
 
+test "error-path: requireListedPackage" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const stage = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(stage);
+    try tmp.dir.createDirPath(io, "newer");
+    try tmp.dir.createDirPath(io, "moved/here");
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.zig", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "newer/quickpack.yaml", .data = "package: [\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "moved/here/quickpack.yaml", .data = "package:\n  name: quickcuda\n  version: 0.1.0\n" });
+    var files = [_][]u8{ @constCast("build.zig"), @constCast("newer"), @constCast("moved/here") };
+    const list: []const []u8 = &files;
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, io_h: std.Io, dir: []const u8, paths: []const []u8) !void {
+            try requireListedPackage(a, io_h, dir, paths, "cuda_files", "quickcuda");
+        }
+    }.body, .{ io, stage, list });
+    try std.testing.expect(runs >= 2);
+    try std.testing.expectError(FetchError.InvalidSubdir, requireListedPackage(gpa, io, stage, list, "metal_files", "quickmetal"));
+    try std.testing.expectError(FetchError.InvalidSubdir, requireListedPackage(gpa, io, stage, list[0..2], "cuda_files", "quickcuda"));
+}
+
 test "error-path: commitFileListAlloc, checkFileList" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
@@ -11943,14 +12064,14 @@ test "error-path: commitFileListAlloc, checkFileList" {
     defer tmp.cleanup();
     const stage = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     defer gpa.free(stage);
-    try std.testing.expect((try commitFileListAlloc(gpa, stage, "demo_files", "packages/demo")) == null);
+    try std.testing.expect((try commitFileListAlloc(gpa, stage, "demo_files", &.{"packages/demo"})) == null);
     try tmp.dir.createDirPath(io, "scripts");
     try tmp.dir.writeFile(io, .{ .sub_path = manifest.QPK_PATHS_FILE, .data = "demo_files\tLICENSE\ndemo_files\tpackages/demo\n" ++
         "unsafe_files\t../x\ntwice_files\tpackages\ntwice_files\tpackages/demo\n" });
 
     const runs = try qsgate.run(struct {
         fn body(a: Allocator, dir: []const u8) !void {
-            const list = (try commitFileListAlloc(a, dir, "demo_files", "packages/demo")).?;
+            const list = (try commitFileListAlloc(a, dir, "demo_files", &.{"packages/demo"})).?;
             defer manifest.freePathList(a, list);
             if (list.len != 2) return error.TestUnexpectedResult;
             try checkFileList(list);
@@ -11958,10 +12079,10 @@ test "error-path: commitFileListAlloc, checkFileList" {
     }.body, .{stage});
     try std.testing.expect(runs >= 2);
 
-    try std.testing.expect((try commitFileListAlloc(gpa, stage, "no_files", "packages/demo")) == null);
-    try std.testing.expectError(FetchError.InvalidSubdir, commitFileListAlloc(gpa, stage, "demo_files", "packages/other"));
-    try std.testing.expectError(FetchError.InvalidSubdir, commitFileListAlloc(gpa, stage, "twice_files", "packages/demo"));
-    try std.testing.expectError(FetchError.PathEscape, commitFileListAlloc(gpa, stage, "unsafe_files", "packages/demo"));
+    try std.testing.expect((try commitFileListAlloc(gpa, stage, "no_files", &.{"packages/demo"})) == null);
+    try std.testing.expectError(FetchError.InvalidSubdir, commitFileListAlloc(gpa, stage, "demo_files", &.{ "packages/demo", "packages/other" }));
+    try std.testing.expectError(FetchError.InvalidSubdir, commitFileListAlloc(gpa, stage, "twice_files", &.{"packages/demo"}));
+    try std.testing.expectError(FetchError.PathEscape, commitFileListAlloc(gpa, stage, "unsafe_files", &.{"packages/demo"}));
 }
 
 test "error-path: LockIdentity.ofSourceTree, LockIdentity.ofLockEntry, LockIdentity.pinsAlloc, writeClosureManifest, readPackageManifestBytes, readyBuiltSourceIdentity" {

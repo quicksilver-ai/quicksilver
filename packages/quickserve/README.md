@@ -7,7 +7,7 @@ quickserve is a server for language models, and `qsrv` is its command. It loads 
 Use it to serve a model on your own machine. You need two things:
 
 - An **engine**: the shared library that runs the model on your GPU.
-- A **weight pack**: a folder with the weights of the model, its `tokenizer.json` and usually a chat template.
+- A **weight pack**: a folder with the weights of the model, its `tokenizer.json` and usually a chat template. Instead of `tokenizer.json` it can have `tiktoken.model`, if `tokenizer_config.json` beside it has `pretokenize_regex` and `added_tokens_decoder`.
 
 Do not use it in these cases:
 
@@ -90,16 +90,37 @@ Install an engine and a weight pack into a project folder with [`qpk`](../quickp
 | `qsrv recipe show` | Prints the detected device and every setting with its source. It loads no model. `--json` prints JSON. |
 | `qsrv recipe help` | Lists the engine's own options, with the value that each one has now. It loads the engine library, but no model. `--json` prints JSON. |
 | `qsrv bench [--prompts <dir>] [--json <file>]` | Runs the shared test harness's standard cell on the model, by the harness's method: a fresh server for each run, one unmeasured run per prompt, then each prompt twice after the machine cools to 40 °C. It prints prefill, decode, TTFT, wall time, hit rate and peak memory for each prompt and their average, and writes every run to `bench.json`. The built-in prompts are the harness's three standard prompts (`src/bench_prompts/`). A folder of your own needs `order.txt`, `SHA256SUMS` and one JSON chat request per file. macOS only for now. Compare `qsrv bench` numbers only with each other: on the same build its first token came about 22 ms later than under the shared harness, so prefill reads about 2.4 % lower for a prompt of about 17.7K tokens (#1763); speed decisions use the harness. |
+| `qsrv kl-eval --model <dir> --ref-model <dir>` | Shows how far a changed engine or weight pack moves the next-token probabilities. See [Compare two models](#compare-two-models). |
 | `qsrv --help` | Lists every option. |
 
 | Route | What it does |
 | --- | --- |
-| `POST /v1/chat/completions` | Answers a chat. It needs a chat template, from the weight pack or from `--chat-template <file>`. |
+| `POST /v1/chat/completions` | Answers a chat. It needs a [chat template](#how-it-works). |
 | `POST /v1/completions` | Continues a text. |
 | `GET /v1/models` | Names the loaded model. |
 | `GET /v1/models/{id}` | Describes the loaded model, if `{id}` is its name. Another name gets status 404. |
 | `POST /tokenize` | Returns the token ids of the text in `content` as `{"tokens":[…]}`. `add_special` (default `true`) adds the special tokens of the tokenizer. |
 | `GET /health` | Returns `{"status":"ok"}`, or status 503 while the server stops. It never asks for the API key. |
+
+A chat request can name how much the model thinks: `"reasoning_effort"` (for example `"low"`, `"high"` or `"none"`) and `"enable_thinking"` (`true` or `false`). `qsrv` gives them to the chat template in the words that it knows. They win over the same names in `chat_template_kwargs`, which go to the template as they are. Without any of them, the template decides.
+
+### Compare two models
+
+`qsrv kl-eval` is a quick check for authors of engines, kernels and weight packs. It runs a reference and then a candidate on the same short prompt and compares their next-token probabilities at every position.
+
+```sh
+qsrv kl-eval --engine ./libnew.dylib --model ./model --ref-engine ./libold.dylib --ref-model ./model
+```
+
+**The result is not the KLD that is published for weight packs. Do not quote it next to that number.** The published number covers a whole test text and the full vocabulary. `kl-eval` reads 256 tokens (`--tokens`, at most 1024) and compares the reference's 64 most probable tokens (`--top-k`) one by one and all others as one group. Its KL divergence is therefore a lower bound: the full one can be higher, never lower.
+
+- Without `--ref-engine`, the reference uses the engine of `--engine`. `--variant` and `--engine-options` apply to the candidate, `--ref-variant` and `--ref-engine-options` to the reference.
+- The two servers run one after the other, so only one model is in memory at a time.
+- The prompt is the start of the first built-in `qsrv bench` prompt, or of your `--prompt-file`.
+- `--json` prints JSON. `--out <file>` writes it to a new file.
+- Exit code 0 means that the comparison ran, not that the candidate is good. There is no pass limit. If the two sides cannot be compared, for example because of a NaN or different token ids, `kl-eval` prints the reason and no numbers, and ends with exit code 1.
+- The engine must return the logits of every prompt position. One that returns only the last position is refused.
+- The logits are written to a private folder in `/tmp`, up to about 1 GB for each side with 1024 tokens and a vocabulary of 262,144. The folder is removed at the end, also after an error or Ctrl-C.
 
 ## How it works
 
@@ -117,6 +138,8 @@ flowchart LR
 **Weight pack.** `qsrv` uses the folder or package in `--model`. Without this option, it uses the one that the recipe names, and then the one in `.quickpack/weights/`.
 
 If several of them fit, `qsrv` asks you on a terminal. In a script it stops and lists them.
+
+**Chat template.** It turns the messages of a chat into the text that the model reads. `qsrv` uses the file in `--chat-template`. Without this option, it uses the template of the weight pack, and if the pack has none, the file `chat_template.jinja` of the engine package. The start line `chat template: …` says which one it uses. `qsrv` has no template of its own.
 
 **Recipe.** A recipe is a YAML file with settings for one kind of device, for example the context length. `qsrv` picks the recipe that fits the computer. Recipes come from the engine package and from the folder `recipes/` of your project. A command option replaces the value from a recipe. [RECIPES.md](RECIPES.md) shows how to write one and lists every setting.
 
@@ -141,6 +164,9 @@ When the server does not start:
 | `port 8080 is already in use …` | Stop the other server, or pass `--port <port>`. If you have just stopped a `qsrv`, try again after about 30 seconds. |
 | `no --model specified and no '.quickpack/' store found` | Pass `--model <dir>`, or start `qsrv` in a `qpk` project. |
 | `weight directory '…' is missing tokenizer.json` | Add the file `tokenizer.json` of the model to the weight pack. |
+| `tiktoken.model needs …` | `tokenizer_config.json` does not say how to use `tiktoken.model`. Add the `tokenizer.json` of the model to the weight pack. |
+| `the model has no chat template …` | `qsrv` runs, but chat requests get the status 501. Start it with `--chat-template <file>`, or use `/v1/completions`. |
+| `failed to open the chat template 'chat_template.jinja' of the engine package '…'` | The file is there, but `qsrv` cannot use it. Report it to the author of the engine. Until then, pass `--chat-template <file>`. |
 | `unknown engine option "…"; the engine accepts: …`, `engine option "…" must be …` | Correct the option. The end of the message says which recipe or option set it. |
 | `engine '…' has an invalid option list …` | The engine library is faulty. Report it to its author. |
 | `qs_engine_v2: unsupported Open.options_json key` | The engine has no option of that name. Remove it from `--engine-options`, or from `engine_options` in the recipe. |
@@ -159,7 +185,7 @@ When a request fails, the body contains an `error` object with a message:
 | 429 | The queue of the engine is full. Send the request again later. |
 | 431 | The request line and headers do not fit in 16 KiB. `qsrv` closes the connection. |
 | 500 | The engine failed, the server ran out of memory, or a forced `tool_choice` was not fulfilled (`tool_choice_unfulfilled`). |
-| 501 | The weight pack has no chat template. Pass `--chat-template <file>` or use `/v1/completions`. |
+| 501 | Neither the weight pack nor the engine package has a chat template. Pass `--chat-template <file>` or use `/v1/completions`. |
 | 503 | The server is stopping, or more than `--max-connections` clients are connected, by default 32. |
 
 If `qsrv` cannot read the whole body of a request, it sends the error and closes the connection.

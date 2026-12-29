@@ -11,7 +11,7 @@ pub const rows = [_]Row{
         // `Step.deinit` KV lease completion.
         .id = "KV-1",
         .added_by = "kv-ownership-lane-a",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/quickllm/src/llm.zig" },
         },
@@ -35,7 +35,7 @@ pub const rows = [_]Row{
         // `encodePagedAttention`) are confined to `packages/quickllm/src/llm.zig` and `packages/quickllm/src/kv_pool.zig`.
         .id = "KV-2",
         .added_by = "kv-ownership-lane-a",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/quickllm/src/llm.zig" },
             .{ .path = "packages/quickllm/src/kv_pool.zig" },
@@ -70,7 +70,7 @@ pub const rows = [_]Row{
         // and only `packages/quickllm/src/llm.zig` sets the capture data, through `ReplayGraph.setReservedPatchMeta`.
         .id = "KV-3",
         .added_by = "kv-ownership-lane-b",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "src/replay.zig" },
             .{ .path = "packages/quickllm/src/llm.zig" },

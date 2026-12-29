@@ -8,7 +8,7 @@ pub const rows = [_]Row{
     .{
         .id = "STDIO-1",
         .added_by = "issue-1075",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{},
         .allow = &.{},
         .include_tests = true,

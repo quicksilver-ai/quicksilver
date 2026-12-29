@@ -211,6 +211,7 @@ def main() -> int:
 
     if args.check:
         # Live plasm_isa.py translation check for all 3 translated gfx1151 kernels (fail-closed, zero SKIP).
+        # k_lmhead_q4_0_b4_r128 carries the exact 4-row lowest-index tie-break patch on top of upstream translation.
         for kname, rel in TRANSLATED_FILES:
             dst = repo_root / rel
             if not dst.exists():
@@ -219,8 +220,41 @@ def main() -> int:
                 continue
             ref_asm = translate_via_plasm_isa(plasm_dir, args.llvm_dir, kname)
             ref_body = extract_insn_body(ref_asm, "plasm_kernel")
-            got_body = extract_insn_body(dst.read_text(), kname)
-            if ref_body != got_body:
+            got_text = dst.read_text()
+            got_body = extract_insn_body(got_text, kname)
+            if kname == "k_lmhead_q4_0_b4_r128":
+                head_txt = "\n".join(got_text.splitlines()[:10])
+                if "Modified from ROCm/plasm 63fd4bb" not in head_txt:
+                    print(f"MISSING 'Modified from ROCm/plasm 63fd4bb' header in {rel}", file=sys.stderr)
+                    mismatches += 1
+                # Strip exactly the 4 tie-break insertions (4 lines each) after v_cmp_gt_f32_e32 vcc_lo, vA, vB
+                stripped = []
+                i = 0
+                patches = 0
+                while i < len(got_body):
+                    if (
+                        i + 4 < len(got_body)
+                        and got_body[i].strip().startswith("v_cmp_gt_f32_e32 vcc_lo, ")
+                        and got_body[i + 1].strip().startswith("v_cmp_eq_f32_e64 s29, ")
+                        and got_body[i + 2].strip().startswith("v_cmp_lt_u32_e64 s30, ")
+                        and got_body[i + 3].strip() == "s_and_b32 s29, s29, s30"
+                        and got_body[i + 4].strip() == "s_or_b32 vcc_lo, vcc_lo, s29"
+                        and got_body[i].strip().split("vcc_lo, ", 1)[1] == got_body[i + 1].strip().split("s29, ", 1)[1]
+                    ):
+                        stripped.append(got_body[i])
+                        i += 5
+                        patches += 1
+                        continue
+                    stripped.append(got_body[i])
+                    i += 1
+                if patches != 4 or stripped != ref_body:
+                    print(
+                        f"MISMATCH {rel} vs live plasm_isa.py + 4 tie-break patches "
+                        f"(patches={patches}, {len(stripped)} vs {len(ref_body)} insns)",
+                        file=sys.stderr,
+                    )
+                    mismatches += 1
+            elif ref_body != got_body:
                 print(f"MISMATCH {rel} vs live plasm_isa.py translation ({len(got_body)} vs {len(ref_body)} insns)", file=sys.stderr)
                 mismatches += 1
         # Verify all 4 hand-modified gfx1151 files carry explicit Modified provenance headers.

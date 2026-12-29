@@ -1905,7 +1905,7 @@ test "quicktok (#1619): normalizeChatRequestAlloc validates tool_choice and stri
         ;
         const norm_two = try qt.normalizeChatRequestAlloc(gpa, req_two);
         defer gpa.free(norm_two);
-        try std.testing.expect(std.mem.indexOf(u8, norm_two, "Be brief.\\nYou MUST call one of the available functions.") != null);
+        try std.testing.expect(std.mem.indexOf(u8, norm_two, "Be brief.\\n\\nYou MUST call one of the available functions.") != null);
 
         const req_named =
             \\{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"a"}},{"type":"function","function":{"name":"b"}}],"tool_choice":{"type":"function","function":{"name":"b"}}}
@@ -1914,6 +1914,158 @@ test "quicktok (#1619): normalizeChatRequestAlloc validates tool_choice and stri
         defer gpa.free(norm_named);
         try std.testing.expect(std.mem.indexOf(u8, norm_named, "You MUST call the function \\\"b\\\"") != null);
     }
+}
+
+test "quicktok: a tool call with blank arguments has none" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "", " \\n\\t" }) |arguments| {
+        const request = try std.fmt.allocPrint(gpa,
+            \\{{"messages":[{{"role":"assistant","content":null,"tool_calls":[{{"type":"function","function":{{"name":"ping","arguments":"{s}"}}}}]}}]}}
+        , .{arguments});
+        defer gpa.free(request);
+        const norm = try qt.normalizeChatRequestAlloc(gpa, request);
+        defer gpa.free(norm);
+        try std.testing.expect(std.mem.indexOf(u8, norm, "\"arguments\":{}") != null);
+    }
+}
+
+test "quicktok: a message without content or reasoning renders where the template needs the field" {
+    const gpa = std.testing.allocator;
+    const messages =
+        \\{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"type":"function","function":{"name":"ping","arguments":"{}"}}]},{"role":"tool"},{"role":"assistant","content":"done","reasoning_content":"why"}]}
+    ;
+    // Each template has the lines of its public model family that read the field.
+    const cases = [_]struct { template: []const u8, want: []const u8 }{
+        // gpt-oss
+        .{
+            .template = "{%- for m in messages %}{%- if \"content\" in m %}{%- if \"<|channel|>final\" in m.content %}{{ raise_exception('markup') }}{%- endif %}{%- endif %}[{{ m.content }}]{%- endfor %}",
+            .want = "[hi][][][done]",
+        },
+        // LFM2
+        .{
+            .template = "{%- for m in messages %}{%- set content = m.content %}{%- if content is not string %}{%- set content = content | tojson %}{%- endif %}[{{ content }}]{%- endfor %}",
+            .want = "[hi][][][done]",
+        },
+        // K2-Horizon
+        .{
+            .template = "{%- for m in messages %}{%- if m.role == 'assistant' %}{%- if 'reasoning_content' not in m %}{{ raise_exception('missing a thinking field') }}{%- endif %}{{ '<' + 'ifm|think' + '>' + m.reasoning_content }}{%- endif %}{%- endfor %}",
+            .want = "<ifm|think><ifm|think>why",
+        },
+        // Every other template sees the message as the client sent it.
+        .{
+            .template = "{%- for m in messages %}[{{ m.content is defined }},{{ m.content is none }},{{ 'reasoning_content' in m }}]{%- endfor %}",
+            .want = "[True,False,False][True,True,False][False,False,False][True,False,True]",
+        },
+    };
+    for (cases) |case| {
+        var template = try qt.Template.open(gpa, case.template, null);
+        defer template.deinit();
+        const rendered = try template.renderAlloc(gpa, messages, null);
+        defer gpa.free(rendered);
+        try std.testing.expectEqualStrings(case.want, rendered);
+    }
+}
+
+test "quicktok: only a template that raises without them gets the missing keys of a tool" {
+    const gpa = std.testing.allocator;
+    const request =
+        \\{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}]}
+    ;
+    const cases = [_][2][]const u8{
+        // Muse 1.0
+        .{
+            "{%- for tool in tools %}{%- set fn = tool.function %}{{ (fn.name | tojson) + (fn.description | tojson) + (fn.parameters | tojson) }}{%- endfor %}",
+            "\"f\"\"\"{\"type\": \"object\", \"properties\": {}}",
+        },
+        .{ "{{ tools | tojson }}", "[{\"type\": \"function\", \"function\": {\"name\": \"f\"}}]" },
+    };
+    for (cases) |case| {
+        var template = try qt.Template.open(gpa, case[0], null);
+        defer template.deinit();
+        const rendered = try template.renderAlloc(gpa, request, null);
+        defer gpa.free(rendered);
+        try std.testing.expectEqualStrings(case[1], rendered);
+    }
+}
+
+test "quicktok: top-level enable_thinking and reasoning_effort reach the template" {
+    const gpa = std.testing.allocator;
+    const print = "{{ enable_thinking | default('-') }},{{ reasoning_effort | default('-') }}";
+    const qwen38 = print ++ "{# 'xhigh' #}";
+    const qwen38_always = qwen38 ++ "{# Disabling thinking is not supported #}";
+    const cases = [_]struct { template: []const u8, fields: []const u8, want: []const u8 }{
+        // The template's defaults stay when the request names nothing, and kwargs stay as they are.
+        .{ .template = qwen38, .fields = "", .want = "-,-" },
+        .{ .template = qwen38, .fields = ",\"enable_thinking\":null,\"reasoning_effort\":null", .want = "-,-" },
+        .{ .template = qwen38, .fields = ",\"chat_template_kwargs\":{\"reasoning_effort\":\"high\"}", .want = "-,high" },
+        .{ .template = qwen38, .fields = ",\"enable_thinking\":true", .want = "True,-" },
+        .{ .template = qwen38, .fields = ",\"enable_thinking\":false", .want = "False,low" },
+        .{ .template = qwen38_always, .fields = ",\"enable_thinking\":false", .want = "True,low" },
+        .{ .template = qwen38, .fields = ",\"reasoning_effort\":\"high\"", .want = "True,xhigh" },
+        .{ .template = qwen38, .fields = ",\"reasoning_effort\":\"none\"", .want = "False,low" },
+        // A value of the wrong type counts as absent.
+        .{ .template = qwen38, .fields = ",\"enable_thinking\":\"yes\",\"reasoning_effort\":3", .want = "-,-" },
+        .{ .template = qwen38, .fields = ",\"enable_thinking\":\"yes\",\"reasoning_effort\":\"medium\"", .want = "True,medium" },
+        .{ .template = qwen38, .fields = ",\"enable_thinking\":0,\"chat_template_kwargs\":{\"enable_thinking\":false}", .want = "False,-" },
+        // Each field wins over the same one in chat_template_kwargs, in both orders.
+        .{ .template = qwen38, .fields = ",\"enable_thinking\":true,\"chat_template_kwargs\":{\"enable_thinking\":false}", .want = "True,-" },
+        .{ .template = qwen38, .fields = ",\"chat_template_kwargs\":{\"enable_thinking\":true},\"enable_thinking\":false", .want = "False,low" },
+        .{ .template = qwen38, .fields = ",\"reasoning_effort\":\"low\",\"chat_template_kwargs\":{\"reasoning_effort\":\"medium\"}", .want = "True,low" },
+        .{ .template = qwen38, .fields = ",\"chat_template_kwargs\":{\"reasoning_effort\":\"low\"},\"reasoning_effort\":\"medium\"", .want = "True,medium" },
+        .{ .template = "{{ thinking_mode }}", .fields = ",\"enable_thinking\":true", .want = "thinking" },
+        .{ .template = "{{ reasoning_strength }}", .fields = ",\"reasoning_effort\":\"minimal\"", .want = "low" },
+    };
+    for (cases) |case| {
+        const request = try std.fmt.allocPrint(gpa, "{{\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]{s}}}", .{case.fields});
+        defer gpa.free(request);
+        // A request may be normalized before it is rendered.
+        const norm = try qt.normalizeChatRequestAlloc(gpa, request);
+        defer gpa.free(norm);
+        var template = try qt.Template.open(gpa, case.template, null);
+        defer template.deinit();
+        for ([_][]const u8{ request, norm }) |body| {
+            const rendered = try template.renderAlloc(gpa, body, null);
+            defer gpa.free(rendered);
+            try std.testing.expectEqualStrings(case.want, rendered);
+        }
+    }
+}
+
+test "quicktok: the effort words of each family of templates" {
+    const words = [_]?[]const u8{ null, "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "other" };
+    const cases = [_]struct { template: []const u8, on: [words.len][]const u8, off: []const u8 }{
+        .{ .template = "'ifm|think'", .on = .{ "high", "low", "low", "low", "medium", "high", "high", "high", "high", "high" }, .off = "high" },
+        .{ .template = "thinking_mode", .on = .{ "low", "low", "low", "low", "low", "high", "max", "max", "max", "low" }, .off = "low" },
+        .{ .template = "thinking_mode (range 1-100", .on = .{ "high", "low", "low", "low", "medium", "high", "max", "max", "max", "high" }, .off = "high" },
+        .{ .template = "'xhigh' 'off'", .on = .{ "high", "low", "low", "low", "high", "high", "xhigh", "xhigh", "xhigh", "high" }, .off = "off" },
+        .{ .template = "reasoning_strength reasoning_effort_map 'xhigh'", .on = .{ "high", "low", "low", "low", "medium", "high", "xhigh", "xhigh", "xhigh", "high" }, .off = "low" },
+        .{ .template = "'xhigh'", .on = .{ "low", "low", "low", "low", "medium", "xhigh", "xhigh", "xhigh", "xhigh", "xhigh" }, .off = "low" },
+        .{ .template = "[MODEL_SETTINGS]", .on = .{ "high", "none", "low", "low", "high", "high", "max", "max", "max", "high" }, .off = "none" },
+        .{ .template = "reasoning_effort in ['low', 'high']", .on = .{ "max", "low", "low", "low", "high", "high", "max", "max", "max", "max" }, .off = "max" },
+        .{ .template = "_sv_reasoning_effort 'xhigh'", .on = .{ "high", "high", "minimal", "low", "medium", "high", "xhigh", "max", "high", "high" }, .off = "none" },
+        .{ .template = "Thinking effort level \"low\": \"medium\": \"max\":", .on = .{ "high", "high", "high", "low", "medium", "high", "max", "max", "high", "high" }, .off = "none" },
+        .{ .template = "\"Reasoning: \" + reasoning_effort", .on = .{ "high", "low", "low", "low", "medium", "high", "high", "high", "high", "high" }, .off = "low" },
+        .{ .template = "", .on = .{ "high", "high", "high", "high", "high", "high", "high", "high", "high", "high" }, .off = "no_think" },
+    };
+    for (cases) |case| {
+        for (words, case.on) |word, want| {
+            try std.testing.expectEqualStrings(want, qt.template_family.effortWord(case.template, word, true));
+        }
+        try std.testing.expectEqualStrings(case.off, qt.template_family.effortWord(case.template, null, false));
+    }
+}
+
+test "quicktok: template_family.zig was compared with the mlx-serve that quickpack.yaml pins" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    // The tests run in the repository, or in the package.
+    const manifest = cwd.readFileAlloc(io, "packages/quicktok/quickpack.yaml", gpa, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => try cwd.readFileAlloc(io, "quickpack.yaml", gpa, .limited(1 << 20)),
+        else => return err,
+    };
+    defer gpa.free(manifest);
+    try std.testing.expect(std.mem.indexOf(u8, manifest, "rev: \"" ++ qt.template_family.SOURCE_COMMIT ++ "\"") != null);
 }
 
 test "quicktok (#1668): vendored mlx-serve tool parsing, schema coercion, parallel clamp, stream gate, and forced opener" {
@@ -2959,15 +3111,21 @@ test "quicktok (#1661): GGUF ByteLevel (qwen2/qwen35/smollm/gpt-2) matches token
     try w.addMetadataString("tokenizer.ggml.model", "gpt2");
     try w.addMetadataString("tokenizer.ggml.pre", "qwen2");
     try w.addMetadataStringArray("tokenizer.ggml.tokens", &.{
-        "h", "i", "hi", "Ġ", "Ġh", "Ġhi",
-        "<", "|", "m", "_", "e", "n", "d", ">",
-        "t", "k", "1", "2",
-        "<|im_start|>", "<|im_end|>", "<think>", "[PAD_UNUSED]",
+        "h",            "i",          "hi",
+        "Ġ",
+        "Ġh",
+        "Ġhi",
+        "<",            "|",          "m",
+        "_",            "e",          "n",
+        "d",            ">",          "t",
+        "k",            "1",          "2",
+        "<|im_start|>", "<|im_end|>", "<think>",
+        "[PAD_UNUSED]",
     });
     try w.addMetadataI32Array("tokenizer.ggml.token_type", &.{
         1, 1, 1, 1, 1, 1,
-        1, 1, 1, 1, 1, 1, 1, 1,
-        1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1,
         3, 3, 4, 5,
     });
     try w.addMetadataStringArray("tokenizer.ggml.merges", &.{ "h i", "Ġ h", "Ġh i" });
@@ -3163,22 +3321,25 @@ test "quicktok (#1661): SentencePiece (llama) scores-only GGUF matches tokenizer
     defer w.deinit();
     try w.addMetadataString("tokenizer.ggml.model", "llama");
     try w.addMetadataStringArray("tokenizer.ggml.tokens", &.{
-        "<unk>", "<s>", "</s>",
+        "<unk>",  "<s>", "</s>",
         "<0x7A>",
-        "▁", "a", "b", "c",
-        "ab", "bc", "▁a", "▁ab",
+        "▁",
+        "a",      "b",   "c",
+        "ab",     "bc",
+        "▁a",
+        "▁ab",
     });
     try w.addMetadataI32Array("tokenizer.ggml.token_type", &.{
         2, 3, 3,
-        6,
-        1, 1, 1, 1,
-        1, 1, 1, 1,
+        6, 1, 1,
+        1, 1, 1,
+        1, 1, 1,
     });
     try w.addMetadataF32Array("tokenizer.ggml.scores", &.{
-        0.0, 0.0, 0.0,
-        0.0,
-        -10.0, -10.0, -10.0, -10.0,
-        -1.0, -2.0, -3.0, -4.0,
+        0.0,   0.0,   0.0,
+        0.0,   -10.0, -10.0,
+        -10.0, -10.0, -1.0,
+        -2.0,  -3.0,  -4.0,
     });
     try w.addMetadataU32("tokenizer.ggml.unknown_token_id", 0);
     try w.addMetadataU32("tokenizer.ggml.bos_token_id", 1);
@@ -3329,6 +3490,100 @@ test "quicktok (#1880): a model file that cannot be used is named with the reaso
         try expectLastError(c.want);
         try std.testing.expectError(c.err, qt.Template.openFileForModelDir(gpa, custom, path));
         try expectLastError(c.name);
+        try expectLastError(c.want);
+    }
+}
+
+const TIKTOKEN_CONFIG =
+    \\{"pretokenize_regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+    \\"added_tokens_decoder":{
+    \\"261":{"content":"<|im_end|>","lstrip":false,"normalized":false,"rstrip":false,"single_word":false,"special":true},
+    \\"262":{"content":"<note>","lstrip":false,"normalized":false,"rstrip":false,"single_word":false,"special":false}}}
+;
+
+/// An Arabic vowel sign and a letter: one word for the split regex.
+const MARK_AND_LETTER = "\u{064E}\u{0628}";
+
+/// A rank file with every byte (id = byte), then "ab", "abc", "bca", "])" and `MARK_AND_LETTER`.
+fn tiktokenRanksAlloc(gpa: std.mem.Allocator) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    for (0..256) |b| try out.print(gpa, "{b64} {d}\n", .{ &[_]u8{@intCast(b)}, b });
+    for ([_][]const u8{ "ab", "abc", "bca", "])", MARK_AND_LETTER }, 256..) |t, rank| try out.print(gpa, "{b64} {d}\n", .{ t, rank });
+    return out.toOwnedSlice(gpa);
+}
+
+test "quicktok (#2079): a directory with tiktoken.model gives the ids of tiktoken" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const ranks = try tiktokenRanksAlloc(gpa);
+    defer gpa.free(ranks);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "tiktoken.model", .data = ranks });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = TIKTOKEN_CONFIG });
+    const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+
+    var tok = try qt.Tokenizer.openModelDir(io, gpa, path);
+    defer tok.deinit();
+    try std.testing.expectEqual(@as(u32, 261), tok.vocabSize(false));
+    try std.testing.expectEqual(@as(u32, 263), tok.vocabSize(true));
+    for ([_]struct { text: []const u8, ids: []const u32, plain: bool = false }{
+        .{ .text = "abcab", .ids = &.{ 257, 256 } },
+        // No merge leads to "bca", but tiktoken takes a piece that is a token as it is.
+        .{ .text = "bca", .ids = &.{258} },
+        // "e" and a combining accent stay two characters: tiktoken does not normalize the text.
+        .{ .text = "e\xcc\x81", .ids = &.{ 'e', 0xcc, 0x81 } },
+        .{ .text = "\xc3\xa9", .ids = &.{ 0xc3, 0xa9 } },
+        // Punctuation ends before a combining mark, also after its first character.
+        .{ .text = "])" ++ MARK_AND_LETTER, .ids = &.{ 259, 260 } },
+        .{ .text = "a<|im_end|><note>", .ids = &.{ 'a', 261, 262 } },
+        .{ .text = "<|im_end|>", .ids = &.{ '<', '|', 'i', 'm', '_', 'e', 'n', 'd', '|', '>' }, .plain = true },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c.text});
+        const ids = try tok.encodeAlloc(gpa, c.text, .{ .add_special_tokens = false, .encode_special_tokens = c.plain });
+        defer gpa.free(ids);
+        try std.testing.expectEqualSlices(u32, c.ids, ids);
+        const text = try tok.decodeAlloc(gpa, ids, false);
+        defer gpa.free(text);
+        try std.testing.expectEqualStrings(c.text, text);
+    }
+
+    // `tokenizer.json` wins if both are there.
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = SYNTHETIC_BPE_SPECIAL_JSON });
+    var hf = try qt.Tokenizer.openModelDir(io, gpa, path);
+    defer hf.deinit();
+    try std.testing.expect(hf.vocabSize(true) != 263);
+}
+
+test "quicktok (#2079): a tiktoken.model that cannot be used exactly is refused with the reason" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const ranks = try tiktokenRanksAlloc(gpa);
+    defer gpa.free(ranks);
+    for ([_]struct { config: ?[]const u8 = TIKTOKEN_CONFIG, replace: [2][]const u8 = .{ "", "" }, ranks: ?[]const u8 = null, err: anyerror, want: []const u8 }{
+        .{ .config = null, .err = error.UnsupportedFeature, .want = "'pretokenize_regex' in tokenizer_config.json" },
+        .{ .replace = .{ "pretokenize_regex", "other_key" }, .err = error.UnsupportedFeature, .want = "'pretokenize_regex' in tokenizer_config.json" },
+        .{ .replace = .{ "(?i:'s", "(?i:'z" }, .err = error.UnsupportedFeature, .want = "unsupported Split pre_tokenizer regex" },
+        .{ .replace = .{ "added_tokens_decoder", "other_key" }, .err = error.UnsupportedFeature, .want = "'added_tokens_decoder' in tokenizer_config.json" },
+        .{ .replace = .{ "\"262\"", "\"x\"" }, .err = error.LoadFailed, .want = "entry 'x'" },
+        .{ .replace = .{ "\"lstrip\":false", "\"lstrip\":true" }, .err = error.LoadFailed, .want = "unsupported added_tokens flag: lstrip" },
+        .{ .ranks = "YQ== 0\nYg== 2\n", .err = error.LoadFailed, .want = "tiktoken.model is malformed" },
+        .{ .ranks = "not base64\n", .err = error.LoadFailed, .want = "tiktoken.model is malformed" },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c.want});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "tiktoken.model", .data = c.ranks orelse ranks });
+        if (c.config) |config| {
+            const text = if (c.replace[0].len == 0) try gpa.dupe(u8, config) else try std.mem.replaceOwned(u8, gpa, config, c.replace[0], c.replace[1]);
+            defer gpa.free(text);
+            try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = text });
+        }
+        const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(path);
+        try std.testing.expectError(c.err, qt.Tokenizer.openModelDir(io, gpa, path));
         try expectLastError(c.want);
     }
 }
@@ -3743,7 +3998,7 @@ test "quicktok (#1661): openModelDir GGUF discovery, HF precedence, and fail-clo
                 std.mem.writeInt(u64, &u64b, pair[0].len, .little);
                 try huge_toks.appendSlice(gpa, &u64b);
                 try huge_toks.appendSlice(gpa, pair[0]);
-                std.mem.writeInt(u32, &u32b, @intFromEnum(quickformats.GgufType.string), .little);
+                std.mem.writeInt(u32, &u32b, @backingInt(quickformats.GgufType.string), .little);
                 try huge_toks.appendSlice(gpa, &u32b);
                 std.mem.writeInt(u64, &u64b, pair[1].len, .little);
                 try huge_toks.appendSlice(gpa, &u64b);
@@ -3753,9 +4008,9 @@ test "quicktok (#1661): openModelDir GGUF discovery, HF precedence, and fail-clo
             std.mem.writeInt(u64, &u64b, tkey.len, .little);
             try huge_toks.appendSlice(gpa, &u64b);
             try huge_toks.appendSlice(gpa, tkey);
-            std.mem.writeInt(u32, &u32b, @intFromEnum(quickformats.GgufType.array), .little);
+            std.mem.writeInt(u32, &u32b, @backingInt(quickformats.GgufType.array), .little);
             try huge_toks.appendSlice(gpa, &u32b);
-            std.mem.writeInt(u32, &u32b, @intFromEnum(quickformats.GgufType.string), .little);
+            std.mem.writeInt(u32, &u32b, @backingInt(quickformats.GgufType.string), .little);
             try huge_toks.appendSlice(gpa, &u32b);
             std.mem.writeInt(u64, &u64b, @as(u64, over_vocab), .little);
             try huge_toks.appendSlice(gpa, &u64b);
@@ -3786,15 +4041,14 @@ test "quicktok (#1661): openModelDir GGUF discovery, HF precedence, and fail-clo
         //    changes NFC encoding of NFD "e\u{0301}" vs NFC "\u{00E9}" in both directions.
         {
             const nfc_tokens = [_][]const u8{
-                "<", "|", "f", "i", "m", ">", "h", "e",
+                "<",              "|",       "f",        "i",        "m",        ">",        "h", "e",
                 "<|fim_prefix|>", "<think>",
                 // ByteLevel single-byte tokens for UTF-8 of U+00E9 (0xC3 0xA9) and U+0301 (0xCC 0x81).
                 "\u{00C3}", "\u{00A9}", "\u{00CC}", "\u{0123}",
             };
             const nfc_types = [_]i32{
                 1, 1, 1, 1, 1, 1, 1, 1,
-                3, 4,
-                1, 1, 1, 1,
+                3, 4, 1, 1, 1, 1,
             };
             const buildNfcGguf = struct {
                 fn run(a: std.mem.Allocator, pre: []const u8, nfc_opt: ?bool) ![]u8 {

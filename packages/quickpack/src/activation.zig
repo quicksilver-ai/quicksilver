@@ -9,6 +9,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
+const home_env_mod = @import("home_env.zig");
 const project_lock = @import("project_lock.zig");
 const store = @import("store.zig");
 
@@ -31,21 +32,50 @@ pub fn checkpoint(point: []const u8) !void {
     if (@hasDecl(root, "inject")) try root.inject(point);
 }
 
+// The name of a folder in `.qpk-history` says who owns it:
+// - `.tmp-XXXXXX`: unfinished. Every install and every lookup starts here (`Generation.makeTemp`).
+// - `.trash-XXXXXX`: being removed (`trashSlot`).
+// - `qpk-XXXXXX`: a finished generation (`Generation.finishTemp`). Only `history.zig` removes it.
+// - `kept-XXXXXX`: nothing deletes it. A store has this name until `StorePlace.remove` has looked at it a
+//   second time, because it can be a qpk home. A home that cannot go back keeps it.
+// The next command that takes the exclusive project lock removes the first two (`sweepTrash`).
+const TMP_PREFIX = ".tmp-";
+const TRASH_PREFIX = ".trash-";
+const SLOT_PREFIX = "qpk-";
+const KEPT_PREFIX = "kept-";
+
+/// The files of `.qpk-history` that a publish or a recovery writes, in the order in which
+/// `qpk clean` removes them: without `pending` there is nothing left to recover.
+const JOURNAL_FILES = [_][:0]const u8{ "pending", "journal", "draft", "journal.tmp", RESTORE_FILE };
+/// The earlier `quickpack.lock` while a recovery puts it back.
+const RESTORE_FILE = "restore.tmp";
+
+/// A temporary folder outside `.qpk-history`; there, use `Generation.makeTemp`.
 pub fn temporary(a: Allocator, parent: []const u8) ![:0]u8 {
-    return fsopen.makeTempDir(a, parent, "qpk-") catch |err| switch (err) {
+    return makeTempDir(a, parent, "qpk-");
+}
+
+fn makeTempDir(a: Allocator, parent: []const u8, prefix: []const u8) ![:0]u8 {
+    return fsopen.makeTempDir(a, parent, prefix) catch |err| switch (err) {
         fsopen.Error.OutOfMemory => return error.OutOfMemory,
         fsopen.Error.NoSpace => return error.NoSpace,
         else => return error.StagingFailed,
     };
 }
 
-fn move(from: [:0]const u8, to: [:0]const u8) !void {
-    fsopen.renameAtZ(fsopen.CWD, from, fsopen.CWD, to) catch return error.PublishFailed;
+/// The name that the unfinished folder `tmp` gets when it is finished: `qpk-` with the same six
+/// characters. The new store names its slot in `.qpk-previous` before that.
+pub fn finishedName(a: Allocator, tmp: []const u8) ![]u8 {
+    const base = std.fs.path.basename(tmp);
+    if (!std.mem.startsWith(u8, base, TMP_PREFIX)) return error.InvalidSlot;
+    return std.fmt.allocPrint(a, SLOT_PREFIX ++ "{s}", .{base[TMP_PREFIX.len..]});
 }
 
-fn exchange(from: [:0]const u8, to: [:0]const u8) !void {
-    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.UnsupportedPlatform;
-    fsopen.exchangeZ(from, to) catch return error.SwapFailed;
+/// Whether `sweepTrash` removes the entry `name` of `.qpk-history`.
+pub fn isLeftover(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, TMP_PREFIX) or
+        std.mem.startsWith(u8, name, TRASH_PREFIX) or
+        std.mem.eql(u8, name, RESTORE_FILE) or fsopen.isStaleTempOf(name, RESTORE_FILE);
 }
 
 pub fn parentDir(path: []const u8) []const u8 {
@@ -100,30 +130,18 @@ pub fn writeFileDurable(a: Allocator, io: std.Io, path: []const u8, data: []cons
     }
 }
 
-fn moveDurable(a: Allocator, from: [:0]const u8, to: [:0]const u8) !void {
-    try move(from, to);
+/// Moves a file of the journal, or a lock file. Refuses a folder: only `StorePlace` moves a store.
+fn moveFileDurable(a: Allocator, from: [:0]const u8, to: [:0]const u8) !void {
+    if (try fsopen.statOptional(a, fsopen.CWD, from, .{ .source = .typed, .max_bytes = 0 }, .file) == null) return error.PublishFailed;
+    fsopen.renameAtZ(fsopen.CWD, from, fsopen.CWD, to) catch return error.PublishFailed;
     if (test_post_move_hook) |f| try f(from, to);
     if (std.mem.endsWith(u8, from, "/pending")) try checkpoint("fail:after-commit");
-    const to_parent = parentDir(to);
-    try syncParent(a, to);
-    const from_parent = parentDir(from);
-    if (!std.mem.eql(u8, from_parent, to_parent)) {
-        try syncParent(a, from);
-    }
+    try syncParents(a, from, to);
 }
 
-fn exchangeDurable(a: Allocator, from: [:0]const u8, to: [:0]const u8) !void {
-    try syncDir(from);
-    try syncDir(to);
-    try exchange(from, to);
-    if (test_post_exchange_hook) |f| try f(from, to);
-    try checkpoint("fail:after-exchange");
-    const to_parent = parentDir(to);
+fn syncParents(a: Allocator, from: []const u8, to: []const u8) !void {
     try syncParent(a, to);
-    const from_parent = parentDir(from);
-    if (!std.mem.eql(u8, from_parent, to_parent)) {
-        try syncParent(a, from);
-    }
+    if (!std.mem.eql(u8, parentDir(from), parentDir(to))) try syncParent(a, from);
 }
 
 fn deleteFileDurable(a: Allocator, io: std.Io, path: []const u8) !void {
@@ -288,6 +306,8 @@ fn emptyStore(a: Allocator, parent_fd: fsopen.Fd, name: []const u8) !void {
 /// a slot is then unfinished (`store/` without a lock file) or empty.
 fn deleteInPlace(a: Allocator, parent_fd: fsopen.Fd, name: []const u8, what: TrashKind) !void {
     if (what == .store) {
+        // There is no second look here, because nothing moves. So look right before the first deletion.
+        try refuseHomeContents(a, parent_fd, name, name);
         try emptyStore(a, parent_fd, name);
     } else {
         var slot = try fsopen.openDirModeTolerantAt(a, parent_fd, name, true);
@@ -311,15 +331,160 @@ fn deleteInPlace(a: Allocator, parent_fd: fsopen.Fd, name: []const u8, what: Tra
     _ = try fsopen.removeTreeAt(a, parent_fd, name);
 }
 
-fn moveToTrash(a: Allocator, src_dir_fd: fsopen.Fd, name: [:0]const u8, history_fd: fsopen.Fd) !void {
+fn moveIntoHistory(a: Allocator, src_dir_fd: fsopen.Fd, name: [:0]const u8, history_fd: fsopen.Fd, prefix: []const u8) ![:0]u8 {
     checkpoint("enospc:trash-move") catch return fsopen.Error.NoSpace;
-    _ = try fsopen.moveAsideAt(a, src_dir_fd, name, history_fd, ".trash-");
+    return fsopen.moveAsideAt(a, src_dir_fd, name, history_fd, prefix);
 }
+
+/// Refuses the folder `rel` of a project if it holds a folder that only a qpk home has.
+fn refuseHomeContents(a: Allocator, dir_fd: fsopen.Fd, rel: []const u8, shown: []const u8) !void {
+    var dir = try fsopen.openDir(a, dir_fd, rel, .{ .source = .project, .max_bytes = 0 });
+    defer dir.close();
+    for (store.HOME_NAMES) |name| {
+        if (!try fsopen.existsNoFollowAt(a, dir.fd, name)) continue;
+        std.debug.print(
+            "qpk: '{s}' holds '{s}', which only the folder of qpk itself has, so qpk does not replace or remove it; go to your project's folder, or move '{s}' out of '{s}' if you put it there\n",
+            .{ shown, name, name, shown },
+        );
+        return error.QpkHomeInProject;
+    }
+}
+
+/// Decides whether the store of a project may be replaced or removed: a folder that is a qpk home, or
+/// holds the home of this command, stays (#2036). The caller holds the exclusive project lock.
+fn refuseHomeFolder(a: Allocator, cfg: JournalConfig, shown: []const u8) !void {
+    try refuseHomeContents(a, cfg.anchor_fd, cfg.live_rel, shown);
+    const st = try fsopen.statNoFollow(a, cfg.anchor_fd, cfg.live_rel);
+    if (!try home_env_mod.homeIsIn(a, cfg.home_env, .{ .existing = st })) return;
+    std.debug.print("qpk: '{s}' is the folder of qpk itself, or holds it, so qpk does not replace or remove it; go to your project's folder\n", .{shown});
+    return error.QpkHomeInProject;
+}
+
+/// The second look at a store that was just moved to `kept` in the history: another qpk may have made its
+/// home there after the first look. Such a folder goes back. If it cannot, it stays where nothing deletes it.
+fn putBackIfHome(a: Allocator, dir_fd: fsopen.Fd, name: [:0]const u8, history_fd: fsopen.Fd, kept: [:0]const u8) !void {
+    refuseHomeContents(a, history_fd, kept, name) catch |refusal| {
+        const why: []const u8 = if (fsopen.renameExclusiveAtZ(history_fd, kept, dir_fd, name)) |outcome| switch (outcome) {
+            .renamed => return refusal,
+            .already_exists => "a new folder has that name",
+        } else |err| @errorName(err);
+        std.debug.print("qpk: the folder cannot go back to '{s}' ({s}), so it is now '{s}' in the history folder of this project; nothing in it was deleted\n", .{ name, why, kept });
+        return refusal;
+    };
+}
+
+/// Swaps two store folders on disk. Only `StorePlace` calls it.
+fn swapStoreFolders(a: Allocator, stage: [:0]const u8, live: [:0]const u8) !void {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.UnsupportedPlatform;
+    try syncDir(stage);
+    try syncDir(live);
+    fsopen.exchangeZ(stage, live) catch return error.SwapFailed;
+    if (test_post_exchange_hook) |f| try f(stage, live);
+    try checkpoint("fail:after-exchange");
+    try syncParents(a, stage, live);
+}
+
+/// Moves a store folder on disk. Only `StorePlace` calls it.
+fn moveStoreFolder(a: Allocator, from: [:0]const u8, to: [:0]const u8) !void {
+    try syncDir(from);
+    fsopen.renameAtZ(fsopen.CWD, from, fsopen.CWD, to) catch return error.PublishFailed;
+    if (test_post_move_hook) |f| try f(from, to);
+    try syncParents(a, from, to);
+}
+
+/// The place of a project's store, and the folder `stage` in the history that a publish or a recovery trades it
+/// for. The one owner of every way in which a store leaves its place (#2036): it looks before the move, moves, and
+/// looks again, because another qpk may have made its home there in between. Such a store goes back.
+/// The caller holds the exclusive project lock.
+const StorePlace = struct {
+    a: Allocator,
+    cfg: JournalConfig,
+    history_fd: fsopen.Fd,
+    /// `stage` below `history_fd`.
+    stage_rel: []const u8,
+    stage: [:0]const u8,
+    live: [:0]const u8,
+
+    const Trade = enum {
+        /// The store and `stage` change places.
+        swap,
+        /// `stage` becomes the store of a project that has none. No store leaves its place.
+        put,
+        /// The store becomes `stage`, and the project has none.
+        take,
+    };
+
+    const Result = union(enum) {
+        done,
+        /// Done, but a sync failed, so a power cut can undo it.
+        not_durable: anyerror,
+        /// Both folders are where they were before.
+        not_done: anyerror,
+        /// It is not known where the folders are, so the journal has to stay.
+        unknown: anyerror,
+    };
+
+    fn trade(self: StorePlace, how: Trade) Result {
+        if (how != .put) refuseHomeFolder(self.a, self.cfg, self.live) catch |refusal| return .{ .not_done = refusal };
+        const before = self.storeNow();
+        var after_move: ?anyerror = null;
+        (if (how == .swap)
+            swapStoreFolders(self.a, self.stage, self.live)
+        else if (how == .put)
+            moveStoreFolder(self.a, self.stage, self.live)
+        else
+            moveStoreFolder(self.a, self.live, self.stage)) catch |err| {
+            const now = self.storeNow();
+            if (now == .unknown) return .{ .unknown = err };
+            if (std.meta.eql(now, before)) return .{ .not_done = err };
+            after_move = err;
+        };
+        if (how != .put) self.look() catch |err| {
+            return if (err == error.RecoveryRequired) .{ .unknown = err } else .{ .not_done = err };
+        };
+        return if (after_move) |err| .{ .not_durable = err } else .done;
+    }
+
+    /// The second look at a store that is now `stage`. Recovery calls it too: qpk may have been stopped after a
+    /// trade and before its look. A home goes back into its place. `RecoveryRequired`: it could not go back.
+    fn look(self: StorePlace) !void {
+        const stage_now = dirInodeState(self.a, self.history_fd, self.stage_rel, .{ .source = .field, .max_bytes = 0 }, self.stage);
+        if (stage_now == .absent) return;
+        refuseHomeContents(self.a, self.history_fd, self.stage_rel, self.live) catch |refusal| {
+            const back = switch (self.storeNow()) {
+                .present => swapStoreFolders(self.a, self.stage, self.live),
+                .absent => moveStoreFolder(self.a, self.stage, self.live),
+                .unknown => error.RecoveryRequired,
+            };
+            back catch return error.RecoveryRequired;
+            return refusal;
+        };
+    }
+
+    /// Removes the store. It goes aside first, and becomes trash only after the second look, so a kill at any
+    /// step never leaves a home as trash.
+    fn remove(a: Allocator, cfg: JournalConfig, history_fd: fsopen.Fd, shown: []const u8) !void {
+        try refuseHomeFolder(a, cfg, shown);
+        const live_z = try a.dupeSentinel(u8, cfg.live_rel, 0);
+        if (moveIntoHistory(a, cfg.anchor_fd, live_z, history_fd, KEPT_PREFIX)) |kept| {
+            try putBackIfHome(a, cfg.anchor_fd, live_z, history_fd, kept);
+            try trashSlot(a, history_fd, kept, history_fd, .store);
+        } else |err| switch (err) {
+            error.NoSpace => try deleteInPlace(a, cfg.anchor_fd, cfg.live_rel, .store),
+            else => return err,
+        }
+        _ = if (cfg.anchor_fd == fsopen.CWD) try fsopen.syncDirZ(".") else try fsopen.syncFd(cfg.anchor_fd);
+    }
+
+    fn storeNow(self: StorePlace) DirInodeState {
+        return dirInodeState(self.a, self.cfg.anchor_fd, self.cfg.live_rel, .{ .source = .project, .max_bytes = 0 }, self.live);
+    }
+};
 
 /// Moves the directory `src_name` (one name below `src_dir_fd`) into `history_fd` under a free
 /// `.trash-XXXXXX` name and fsyncs both parents. It creates nothing, and if the volume is so full
 /// that the rename fails too, it deletes the directory where it is.
-/// Single owner of trashing live stores (`Generation.clearProject`) and history slots (`history.zig`).
+/// It removes history slots, and a store that `StorePlace.remove` already moved aside.
 pub fn trashSlot(
     allocator: Allocator,
     src_dir_fd: fsopen.Fd,
@@ -336,10 +501,10 @@ pub fn trashSlot(
     if (st.kind == .symlink) return error.PathEscape;
     if (st.kind != .directory) return error.InvalidSlot;
 
-    moveToTrash(a, src_dir_fd, src_z, history_fd) catch |err| switch (err) {
+    if (moveIntoHistory(a, src_dir_fd, src_z, history_fd, TRASH_PREFIX)) |_| {} else |err| switch (err) {
         error.NoSpace => try deleteInPlace(a, src_dir_fd, src_name, what),
         else => return err,
-    };
+    }
 
     _ = try fsopen.syncFd(history_fd);
     if (src_dir_fd != history_fd) {
@@ -401,8 +566,9 @@ fn removeEntryRecursiveNoFollow(allocator: Allocator, parent_fd: fsopen.Fd, name
     _ = try fsopen.unlinkOptionalAtZ(parent_fd, name_z, true);
 }
 
-/// Deletes ONLY `.trash-*` entries relative to `history_fd` (opened without following
-/// symlinks by the caller). Before deleting a trashed directory, runs recursive no-follow
+/// Deletes ONLY the entries of `history_fd` that `isLeftover` names (opened without following
+/// symlinks by the caller, who holds the exclusive project lock: another command may be using a
+/// `.tmp-*` folder otherwise). Before deleting a directory, runs recursive no-follow
 /// `chmod u+rwx` on directories inside it so mode-0500/000 subtrees are cleanly removed
 /// without ever following or modifying symlink targets.
 pub fn sweepTrash(allocator: Allocator, history_fd: fsopen.Fd) !usize {
@@ -415,7 +581,7 @@ pub fn sweepTrash(allocator: Allocator, history_fd: fsopen.Fd) !usize {
         var it = try fsopen.iterate(allocator, history_fd);
         defer it.deinit();
         while (try it.next()) |ent| {
-            if (std.mem.startsWith(u8, ent.name, ".trash-")) {
+            if (isLeftover(ent.name)) {
                 try trash_names.ensureUnusedCapacity(allocator, 1);
                 trash_names.appendAssumeCapacity(try allocator.dupe(u8, ent.name));
             }
@@ -522,6 +688,8 @@ pub const JournalConfig = struct {
     verify_fn: VerifyFn,
     /// Optional fault-injection checkpoint fired after crash recovery in `Generation.open`.
     open_checkpoint: ?[]const u8 = null,
+    /// Names the qpk home of this command, which a swap or `clean` never takes.
+    home_env: home_env_mod.HomeEnv = .{},
 
     pub fn historyPathAlloc(self: JournalConfig, a: Allocator) ![:0]u8 {
         return joinAnchorPathZ(a, self.anchor_path, self.history_rel);
@@ -729,7 +897,7 @@ fn commitExternal(a: Allocator, io: std.Io, pending_z: [:0]const u8, external_ta
     if (external_target_path) |ext| {
         const ext_z = try a.dupeSentinel(u8, ext, 0);
         defer a.free(ext_z);
-        moveDurable(a, pending_z, ext_z) catch |err| {
+        moveFileDurable(a, pending_z, ext_z) catch |err| {
             if (err == error.PublishFailed) {
                 const is_dir = if (fsopen.statNoFollow(a, fsopen.CWD, ext)) |st|
                     st.kind == .directory
@@ -748,8 +916,7 @@ fn commitExternal(a: Allocator, io: std.Io, pending_z: [:0]const u8, external_ta
     }
 }
 
-/// Safely discards pending crash-recovery journal files (`pending`, `journal`, `draft`, `journal.tmp`)
-/// below `cfg.history_rel` without following symlinks and without restoring any prior snapshot.
+/// Safely discards pending crash-recovery journal files (`JOURNAL_FILES`) below `cfg.history_rel` without following symlinks and without restoring any prior snapshot.
 /// Validates both `cfg.history_rel` and `cfg.live_rel` safety (matching `openCommon`) BEFORE
 /// deleting any journal files so a refused/symlinked live store fails closed without touching the journal.
 /// Used by `qpk clean` as an escape hatch when an interrupted publish cannot recover.
@@ -789,6 +956,9 @@ fn discardPendingJournal(allocator: Allocator, io: std.Io, cfg: JournalConfig) !
             return error.IoFailed;
         },
     }
+    // A refused clean changes nothing, so the first look comes before the journal goes.
+    const live_st = try fsopen.statOptional(a, cfg.anchor_fd, cfg.live_rel, .{ .source = .project, .max_bytes = 0 }, .directory);
+    if (live_st != null) try refuseHomeFolder(a, cfg, live_path);
 
     if (!history_present) return;
 
@@ -798,7 +968,7 @@ fn discardPendingJournal(allocator: Allocator, io: std.Io, cfg: JournalConfig) !
     });
     defer hdir.close();
 
-    for ([_][]const u8{ "pending", "journal", "draft", "journal.tmp" }) |name| {
+    for (JOURNAL_FILES) |name| {
         const st_opt = try fsopen.statOptional(a, hdir.fd, name, .{
             .source = .walk,
             .max_bytes = 0,
@@ -964,9 +1134,21 @@ fn recoverTransaction(
             .unknown => unreachable,
         };
         const commit_target: ?[]const u8 = if (meta.keep_external) null else if (external_path) |ep| ep else null;
+        const place: StorePlace = .{ .a = a, .cfg = cfg, .history_fd = hdir.fd, .stage_rel = nm.stage_rel, .stage = stage_z, .live = live_path };
 
-        // Exchange did not occur (crash:pending): stage still owns the staged inode.
+        // Exchange did not occur (crash:pending): stage still owns the staged inode. The same is
+        // true if an earlier recovery swapped the stores back and was stopped before it put the
+        // earlier lock back; then that lock still waits in `restore.tmp`.
         if (stage_ino != null and stage_ino.? == meta.stage_inode and (live_ino == null or live_ino.? != meta.stage_inode)) {
+            // That recovery, or the rollback of a publish, may also have been stopped before its second look.
+            try place.look();
+            if (commit_target) |ext_path| if (nm.prior_rel) |prior_rel| {
+                const waiting = try fsopen.readOptional(a, hdir.fd, RESTORE_FILE, .{ .source = .walk, .max_bytes = 4 * 1024 * 1024 });
+                const prior = if (waiting != null) try fsopen.readOptional(a, hdir.fd, prior_rel, .{ .source = .field, .max_bytes = 4 * 1024 * 1024 }) else null;
+                if (prior) |p| if (std.mem.eql(u8, waiting.?, p)) {
+                    try moveFileDurable(a, try joinPathZ(a, history_path, RESTORE_FILE), try a.dupeSentinel(u8, ext_path, 0));
+                };
+            };
             try deleteFileDurable(a, io, pending);
             deleteFileDurable(a, io, journal) catch {};
             deleteFileDurable(a, io, draft) catch {};
@@ -980,6 +1162,13 @@ fn recoverTransaction(
             break :blk_v true;
         };
         if (exchanged and live_valid) {
+            // qpk may have been killed between the swap and its second look.
+            place.look() catch |err| {
+                if (err == error.RecoveryRequired) return err;
+                try deleteFileDurable(a, io, pending);
+                try deleteFileDurable(a, io, journal);
+                return err;
+            };
             try commitExternal(a, io, pending, commit_target);
             deleteFileDurable(a, io, journal) catch {};
             deleteFileDurable(a, io, draft) catch {};
@@ -1011,7 +1200,11 @@ fn recoverTransaction(
                 };
             } else null;
 
-            try exchangeDurable(a, stage_z, live_path);
+            try refuseHomeFolder(a, cfg, live_path);
+            // The earlier lock is on disk before the stores are swapped back: if there is no space
+            // for it, nothing has changed yet, and after a kill the next recovery finds it.
+            var restore_to: ?[:0]u8 = null;
+            const restore_tmp = try joinPathZ(a, history_path, RESTORE_FILE);
             if (commit_target) |ext_path| {
                 if (prior_bytes) |pb| {
                     const ext_rel = cfg.external_target.?;
@@ -1020,13 +1213,19 @@ fn recoverTransaction(
                         .max_bytes = 4 * 1024 * 1024,
                     }) catch null;
                     if (cur_ext == null or !std.mem.eql(u8, cur_ext.?, pb)) {
-                        const restore_tmp = try joinPathZ(a, history_path, "restore.tmp");
-                        const ext_z = try a.dupeSentinel(u8, ext_path, 0);
                         try writeFileDurable(a, io, restore_tmp, pb);
-                        try moveDurable(a, restore_tmp, ext_z);
+                        restore_to = try a.dupeSentinel(u8, ext_path, 0);
                     }
                 }
             }
+            try checkpoint("crash:restore-written");
+            // If the store does not go back, the lock stays as it is, like the store.
+            switch (place.trade(.swap)) {
+                .done => {},
+                .not_durable, .not_done, .unknown => |err| return err,
+            }
+            try checkpoint("crash:restore-exchanged");
+            if (restore_to) |ext_z| try moveFileDurable(a, restore_tmp, ext_z);
             try deleteFileDurable(a, io, pending);
             deleteFileDurable(a, io, journal) catch {};
             deleteFileDurable(a, io, draft) catch {};
@@ -1061,6 +1260,7 @@ const OpenedState = struct {
     lock_read: FileRead = .absent,
     project_lock: ?fsopen.FileLock = null,
     recovered: bool = false,
+    swept: usize = 0,
 
     fn deinit(self: *OpenedState, allocator: Allocator) void {
         self.manifest_read.deinit(allocator);
@@ -1192,6 +1392,13 @@ fn openCommon(
         try recoverTransaction(allocator, io, cfg);
         did_recover = true;
     }
+    // What a killed command left. An entry that cannot be removed, for example because a child of
+    // that command still writes there, stays for the next command and does not stop this one.
+    const swept = blk: {
+        var hdir = try fsopen.openDirOptional(allocator, cfg.anchor_fd, cfg.history_rel, .{ .source = .project, .max_bytes = 0 }) orelse break :blk 0;
+        defer hdir.close();
+        break :blk sweepTrashBestEffort(allocator, hdir.fd);
+    };
 
     if (cfg.open_checkpoint) |cp| {
         try checkpoint(cp);
@@ -1200,6 +1407,7 @@ fn openCommon(
     var state = try Body.readManifestAndLock(allocator, cfg, live_path, allow_refused_live);
     state.project_lock = lock_h;
     state.recovered = did_recover;
+    state.swept = swept;
     return state;
 }
 
@@ -1263,6 +1471,8 @@ pub const Generation = struct {
     project_lock: ?fsopen.FileLock = null,
     lock_mode: LockMode = .read,
     recovered: bool = false,
+    /// How many leftovers of killed commands `openWrite` removed.
+    swept: usize = 0,
     publish_state: enum { idle, committed, failed } = .idle,
 
     /// Acquires exclusive `LOCK_EX` on `<history_rel>/.lock`, runs crash recovery if a
@@ -1278,6 +1488,7 @@ pub const Generation = struct {
             .project_lock = opened.project_lock,
             .lock_mode = .write,
             .recovered = opened.recovered,
+            .swept = opened.swept,
         };
     }
 
@@ -1342,6 +1553,43 @@ pub const Generation = struct {
 
     pub fn holdsWriteLock(self: *const Generation) bool {
         return self.lock_mode == .write and self.project_lock != null;
+    }
+
+    /// Creates `<history_rel>/.tmp-XXXXXX` for work that is not finished yet. It is in use only as
+    /// long as this generation holds the exclusive lock; without it another command may sweep it.
+    pub fn makeTemp(self: *const Generation, a: Allocator) ![:0]u8 {
+        if (!self.holdsWriteLock()) return error.LockRequired;
+        const hist = try self.cfg.historyPathAlloc(a);
+        defer a.free(hist);
+        return makeTempDir(a, hist, TMP_PREFIX);
+    }
+
+    /// Renames the folder `tmp` of `makeTemp` to its slot name `qpk-XXXXXX` and returns the new
+    /// path. Call it when `store/`, `lock` and `digest` are written, just before the publish.
+    pub fn finishTemp(self: *const Generation, a: Allocator, tmp: [:0]const u8) ![:0]u8 {
+        if (!self.holdsWriteLock()) return error.LockRequired;
+        const name = try finishedName(a, tmp);
+        defer a.free(name);
+        const slot = try joinPathZ(a, parentDir(tmp), name);
+        errdefer a.free(slot);
+        // A rename would replace an empty folder. The lock is held, so nobody makes one after this look.
+        if (try fsopen.existsNoFollowAt(a, fsopen.CWD, slot)) return error.StagingFailed;
+        try fsopen.renameAtZ(fsopen.CWD, tmp, fsopen.CWD, slot);
+        // The caller knows only the old name if this fails.
+        errdefer self.discardTemp(a, slot);
+        try syncParent(a, slot);
+        return slot;
+    }
+
+    /// Removes a folder of `makeTemp` or `finishTemp` that nothing uses. A kill on the way leaves
+    /// a `.tmp-` or `.trash-` folder, never half a slot. What cannot be removed stays for the next
+    /// command.
+    pub fn discardTemp(self: *const Generation, allocator: Allocator, path: []const u8) void {
+        const cfg = self.cfg;
+        var hdir = fsopen.openDir(allocator, cfg.anchor_fd, cfg.history_rel, .{ .source = .project, .max_bytes = 0 }) catch return;
+        defer hdir.close();
+        trashSlot(allocator, hdir.fd, std.fs.path.basename(path), hdir.fd, .slot) catch {};
+        _ = sweepTrashBestEffort(allocator, hdir.fd);
     }
 
     pub fn lockFd(self: *const Generation) ?fsopen.Fd {
@@ -1450,41 +1698,16 @@ pub const Generation = struct {
             st_opt != null
         else |err|
             return .{ .outcome = .not_started, .err = mapDirOpenErr(err) };
+        if (live_exists) refuseHomeFolder(a, cfg, live_z) catch |err| return .{ .outcome = .not_started, .err = err };
 
         // Payload-less publish (legacy runtime rollback without `.qpk-runtime`).
-        if (payload == null) {
-            if (live_exists) {
-                exchangeDurable(a, stage_dir, live_z) catch |err| {
-                    return switch (dirInodeState(a, cfg.anchor_fd, cfg.live_rel, .{
-                        .source = .project,
-                        .max_bytes = 0,
-                    }, live_z)) {
-                        .present => |ino| if (ino == stage_inode)
-                            .{ .outcome = .committed, .err = err }
-                        else
-                            .{ .outcome = .not_started, .err = err },
-                        .absent => .{ .outcome = .not_started, .err = err },
-                        .unknown => .{ .outcome = .recovery_required, .err = err },
-                    };
-                };
-            } else {
-                syncDir(stage_dir) catch |err| return .{ .outcome = .not_started, .err = err };
-                moveDurable(a, stage_dir, live_z) catch |err| {
-                    return switch (dirInodeState(a, cfg.anchor_fd, cfg.live_rel, .{
-                        .source = .project,
-                        .max_bytes = 0,
-                    }, live_z)) {
-                        .present => |ino| if (ino == stage_inode)
-                            .{ .outcome = .committed, .err = err }
-                        else
-                            .{ .outcome = .not_started, .err = err },
-                        .absent => .{ .outcome = .not_started, .err = err },
-                        .unknown => .{ .outcome = .recovery_required, .err = err },
-                    };
-                };
-            }
-            return .{ .outcome = .committed, .err = null };
-        }
+        const place: StorePlace = .{ .a = a, .cfg = cfg, .history_fd = hdir.fd, .stage_rel = stage_rel, .stage = stage_dir, .live = live_z };
+        if (payload == null) return switch (place.trade(if (live_exists) .swap else .put)) {
+            .done => .{ .outcome = .committed, .err = null },
+            .not_durable => |err| .{ .outcome = .committed, .err = err },
+            .not_done => |err| .{ .outcome = .not_started, .err = err },
+            .unknown => |err| .{ .outcome = .recovery_required, .err = err },
+        };
 
         const draft = joinPathZ(a, history_path, "draft") catch |err|
             return .{ .outcome = .not_started, .err = err };
@@ -1510,10 +1733,10 @@ pub const Generation = struct {
             return .{ .outcome = .not_started, .err = err };
         writeFileDurable(a, io, journal_tmp, meta_bytes) catch |err|
             return .{ .outcome = .not_started, .err = err };
-        moveDurable(a, journal_tmp, journal) catch |err|
+        moveFileDurable(a, journal_tmp, journal) catch |err|
             return .{ .outcome = .not_started, .err = err };
 
-        moveDurable(a, draft, pending) catch |err| {
+        moveFileDurable(a, draft, pending) catch |err| {
             if (checkFilePresence(a, hdir.fd, "pending") == .absent) {
                 deleteFileDurable(a, io, journal) catch {};
             }
@@ -1522,46 +1745,16 @@ pub const Generation = struct {
         if (hooks.on_crash_pending) |f| f() catch |err|
             return .{ .outcome = .not_started, .err = err };
 
-        // P02: after an exchange/move error, inspect the live inode before deciding
-        // whether the swap happened. If live already holds stage_inode OR stat fails
-        // (.unknown), fail closed as `.recovery_required` and keep journal/pending/slot.
-        if (live_exists) {
-            exchangeDurable(a, stage_dir, live_z) catch |err| {
-                switch (dirInodeState(a, cfg.anchor_fd, cfg.live_rel, .{
-                    .source = .project,
-                    .max_bytes = 0,
-                }, live_z)) {
-                    .present => |ino| if (ino == stage_inode) {
-                        return .{ .outcome = .recovery_required, .err = err };
-                    },
-                    .unknown => return .{ .outcome = .recovery_required, .err = err },
-                    .absent => {},
-                }
+        // P02: if the new store is in its place but not durable, or nobody knows (`unknown`), fail closed
+        // as `.recovery_required` and keep journal/pending/slot.
+        switch (place.trade(if (live_exists) .swap else .put)) {
+            .done => {},
+            .not_durable, .unknown => |err| return .{ .outcome = .recovery_required, .err = err },
+            .not_done => |err| {
                 deleteFileDurable(a, io, pending) catch {};
                 deleteFileDurable(a, io, journal) catch {};
                 return .{ .outcome = .not_started, .err = err };
-            };
-        } else {
-            syncDir(stage_dir) catch |err| {
-                deleteFileDurable(a, io, pending) catch {};
-                deleteFileDurable(a, io, journal) catch {};
-                return .{ .outcome = .not_started, .err = err };
-            };
-            moveDurable(a, stage_dir, live_z) catch |err| {
-                switch (dirInodeState(a, cfg.anchor_fd, cfg.live_rel, .{
-                    .source = .project,
-                    .max_bytes = 0,
-                }, live_z)) {
-                    .present => |ino| if (ino == stage_inode) {
-                        return .{ .outcome = .recovery_required, .err = err };
-                    },
-                    .unknown => return .{ .outcome = .recovery_required, .err = err },
-                    .absent => {},
-                }
-                deleteFileDurable(a, io, pending) catch {};
-                deleteFileDurable(a, io, journal) catch {};
-                return .{ .outcome = .not_started, .err = err };
-            };
+            },
         }
         if (hooks.on_crash_exchanged) |f| f() catch |err|
             return .{ .outcome = .recovery_required, .err = err };
@@ -1586,14 +1779,13 @@ pub const Generation = struct {
                 },
                 .present => {},
             }
-            if (live_exists) {
-                exchangeDurable(a, stage_dir, live_z) catch {
-                    return .{ .outcome = .recovery_required, .err = error.RecoveryRequired };
-                };
-            } else {
-                moveDurable(a, live_z, stage_dir) catch {
-                    return .{ .outcome = .recovery_required, .err = error.RecoveryRequired };
-                };
+            // Also the new store can have become a home. It then stays, and the next command decides.
+            switch (place.trade(if (live_exists) .swap else .take)) {
+                .done => {},
+                .not_durable, .not_done, .unknown => |back_err| return .{
+                    .outcome = .recovery_required,
+                    .err = if (back_err == error.QpkHomeInProject) back_err else error.RecoveryRequired,
+                },
             }
             deleteFileDurable(a, io, pending) catch {};
             deleteFileDurable(a, io, journal) catch {};
@@ -1675,13 +1867,13 @@ pub const Generation = struct {
         }) catch |err| return .{ .outcome = .not_started, .err = mapDirOpenErr(err) };
         defer hdir.close();
 
-        sweepTrashBestEffort(a, hdir.fd);
+        _ = sweepTrashBestEffort(a, hdir.fd);
 
         return replaceSymlinkDurable(
             a,
             hdir.fd,
             history_path,
-            ".trash-",
+            TRASH_PREFIX,
             live_dir.fd,
             live_path,
             store.RUNTIME_LINK,
@@ -1725,20 +1917,21 @@ pub const Generation = struct {
         defer hdir.close();
 
         if (live_st == null) {
-            sweepTrashBestEffort(a, hdir.fd);
+            _ = sweepTrashBestEffort(a, hdir.fd);
             return;
         }
 
-        try trashSlot(a, cfg.anchor_fd, cfg.live_rel, hdir.fd, .store);
-        sweepTrashBestEffort(a, hdir.fd);
+        try StorePlace.remove(a, cfg, hdir.fd, live_path);
+        _ = sweepTrashBestEffort(a, hdir.fd);
     }
 };
 
-fn sweepTrashBestEffort(allocator: Allocator, history_fd: fsopen.Fd) void {
-    _ = sweepTrash(allocator, history_fd) catch {};
+/// Returns how many entries it removed, or 0 if one of them could not be removed.
+fn sweepTrashBestEffort(allocator: Allocator, history_fd: fsopen.Fd) usize {
+    return sweepTrash(allocator, history_fd) catch 0;
 }
 
-test "activation: durability barrier ordering for private moveDurable and exchangeDurable" {
+test "activation: durability barrier ordering for private moveFileDurable, moveStoreFolder and swapStoreFolders" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     const cwd = std.Io.Dir.cwd();
@@ -1777,7 +1970,7 @@ test "activation: durability barrier ordering for private moveDurable and exchan
     try writeFileDurable(alloc, io, file_a, "alpha");
 
     Observer.reset();
-    try moveDurable(alloc, file_a, file_b);
+    try moveFileDurable(alloc, file_a, file_b);
     try std.testing.expectEqual(@as(usize, 1), Observer.count);
     try std.testing.expectEqual(SyncKind.dir, Observer.kinds[0]);
     try std.testing.expectEqual(expected_method, Observer.methods[0]);
@@ -1788,8 +1981,18 @@ test "activation: durability barrier ordering for private moveDurable and exchan
     defer alloc.free(dir_b);
     try cwd.createDirPath(io, dir_a);
     try cwd.createDirPath(io, dir_b);
+    // A store is not a file of the journal.
+    const dir_c = try std.fmt.allocPrintSentinel(alloc, "{s}/dir_c", .{root}, 0);
+    defer alloc.free(dir_c);
+    try std.testing.expectError(fsopen.Error.NotRegular, moveFileDurable(alloc, dir_a, dir_c));
     Observer.reset();
-    try exchangeDurable(alloc, dir_a, dir_b);
+    try moveStoreFolder(alloc, dir_a, dir_c);
+    try moveStoreFolder(alloc, dir_c, dir_a);
+    // The folder, then the parent that both names share.
+    try std.testing.expectEqual(@as(usize, 4), Observer.count);
+
+    Observer.reset();
+    try swapStoreFolders(alloc, dir_a, dir_b);
     try std.testing.expectEqual(@as(usize, 3), Observer.count);
     try std.testing.expectEqual(SyncKind.dir, Observer.kinds[0]);
     try std.testing.expectEqual(SyncKind.dir, Observer.kinds[1]);
@@ -1799,7 +2002,7 @@ test "activation: durability barrier ordering for private moveDurable and exchan
     try std.testing.expectEqual(expected_method, Observer.methods[2]);
 }
 
-test "error-path: moveToTrash, emptyStore, deleteInPlace" {
+test "error-path: moveIntoHistory, emptyStore, deleteInPlace" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -1825,20 +2028,472 @@ test "error-path: moveToTrash, emptyStore, deleteInPlace" {
             var arena = std.heap.ArenaAllocator.init(gate);
             defer arena.deinit();
             const a = arena.allocator();
+            // A run before this one can have stopped with something in the trash.
+            _ = try sweepTrash(std.testing.allocator, hist_fd);
             try make(io_h, dir);
             try emptyStore(a, dir_fd, "slot");
             try std.testing.expect(!try fsopen.existsNoFollowAt(a, dir_fd, "slot/store"));
-            for ([_]TrashKind{ .slot, .store }) |what| {
-                try make(io_h, dir);
-                try deleteInPlace(a, dir_fd, "slot", what);
-                try std.testing.expect(!try fsopen.existsNoFollowAt(a, dir_fd, "slot"));
-            }
             try make(io_h, dir);
-            try moveToTrash(a, dir_fd, "slot", hist_fd);
+            try deleteInPlace(a, dir_fd, "slot", .slot);
+            try std.testing.expect(!try fsopen.existsNoFollowAt(a, dir_fd, "slot"));
+            try dir.createDirPath(io_h, "live/libs");
+            try dir.writeFile(io_h, .{ .sub_path = "live/.qpk-lock", .data = "x" });
+            try deleteInPlace(a, dir_fd, "live", .store);
+            try std.testing.expect(!try fsopen.existsNoFollowAt(a, dir_fd, "live"));
+            try make(io_h, dir);
+            _ = try moveIntoHistory(a, dir_fd, "slot", hist_fd, TRASH_PREFIX);
             try std.testing.expect(!try fsopen.existsNoFollowAt(a, dir_fd, "slot"));
             try std.testing.expectEqual(@as(usize, 1), try sweepTrash(a, hist_fd));
         }
     }.runAll, .{ io, tmp.dir, root_dir.fd, hist_dir.fd });
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: temporary, makeTempDir, finishedName, Generation.makeTemp, Generation.finishTemp" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(root);
+    var root_dir = try fsopen.openDir(gpa, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+    const Dummy = struct {
+        fn verify(_: Allocator, _: std.Io, _: []const u8, _: []const u8) !void {}
+    };
+    const cfg: JournalConfig = .{
+        .anchor_fd = root_dir.fd,
+        .anchor_path = root,
+        .history_rel = "hist",
+        .live_rel = "live",
+        .marker_name = ".qpk-lock",
+        .verify_fn = Dummy.verify,
+    };
+
+    // A kill leaves all of this. The next command removes it, and nothing else.
+    try tmp.dir.createDirPath(io, "hist/.tmp-aaaaaa/store/libs");
+    try tmp.dir.createDirPath(io, "hist/.trash-bbbbbb");
+    try tmp.dir.createDirPath(io, "hist/qpk-cccccc");
+    try tmp.dir.createDirPath(io, "hist/mine");
+    try tmp.dir.writeFile(io, .{ .sub_path = "hist/restore.tmp", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hist/.restore.tmp.fsopen-00000a", .data = "x" });
+    {
+        var gen = try Generation.openWrite(gpa, io, cfg);
+        defer gen.deinit();
+        try std.testing.expectEqual(@as(usize, 4), gen.swept);
+        var left: usize = 0;
+        var hist = try fsopen.openDir(gpa, root_dir.fd, "hist", .{ .source = .project, .max_bytes = 0 });
+        defer hist.close();
+        var it = try fsopen.iterate(gpa, hist.fd);
+        defer it.deinit();
+        while (try it.next()) |_| left += 1;
+        try std.testing.expectEqual(@as(usize, 3), left); // .lock, qpk-cccccc, mine
+        try std.testing.expectError(error.InvalidSlot, finishedName(gpa, "hist/qpk-cccccc"));
+
+        // The slot has its name already, also if it is empty: nothing is replaced.
+        const again = try gen.makeTemp(gpa);
+        defer gpa.free(again);
+        defer gen.discardTemp(gpa, again);
+        const taken = try std.fmt.allocPrint(gpa, "hist/qpk-{s}", .{std.fs.path.basename(again)[".tmp-".len..]});
+        defer gpa.free(taken);
+        try tmp.dir.createDirPath(io, taken);
+        try std.testing.expectError(error.StagingFailed, gen.finishTemp(gpa, again));
+        try tmp.dir.deleteDir(io, taken);
+    }
+
+    // Without the exclusive lock another command may sweep the folder.
+    {
+        var gen = try Generation.openRead(gpa, io, cfg);
+        defer gen.deinit();
+        try std.testing.expectError(error.LockRequired, gen.makeTemp(gpa));
+        try std.testing.expectError(error.LockRequired, gen.finishTemp(gpa, "hist/.tmp-aaaaaa"));
+    }
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, io_h: std.Io, jcfg: JournalConfig, outside: []const u8, dir: std.Io.Dir) !void {
+            const plain = try temporary(a, outside);
+            defer a.free(plain);
+            defer fsopen.deleteRelTreeBestEffort(std.testing.allocator, plain);
+
+            var gen = try Generation.openWrite(a, io_h, jcfg);
+            defer gen.deinit();
+            const unfinished = try gen.makeTemp(a);
+            defer a.free(unfinished);
+            const want = try finishedName(a, unfinished);
+            defer a.free(want);
+            const slot = try gen.finishTemp(a, unfinished);
+            defer a.free(slot);
+            defer gen.discardTemp(std.testing.allocator, slot);
+            const name = std.fs.path.basename(slot);
+            try std.testing.expectEqualStrings(want, name);
+            try std.testing.expectEqualStrings(std.fs.path.basename(unfinished)[".tmp-".len..], name["qpk-".len..]);
+
+            const lookup = try makeTempDir(a, outside, "lookup-");
+            defer a.free(lookup);
+            defer fsopen.deleteRelTreeBestEffort(std.testing.allocator, lookup);
+            const rel = try std.fmt.allocPrint(a, "hist/{s}", .{name});
+            defer a.free(rel);
+            _ = try dir.statFile(io_h, rel, .{});
+        }
+    }.body, .{ io, cfg, root, tmp.dir });
+    try std.testing.expect(runs >= 2);
+}
+
+// #2036: a swap, crash recovery and `clean` never take a folder that is a qpk home.
+test "error-path: refuseHomeContents, refuseHomeFolder, putBackIfHome, StorePlace.look" {
+    const HomeGuardProject = struct {
+        const Self = @This();
+        tmp: std.testing.TmpDir,
+        root: []const u8,
+        root_dir: fsopen.Dir,
+
+        fn init(a: Allocator) !Self {
+            var tmp = std.testing.tmpDir(.{});
+            errdefer tmp.cleanup();
+            const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+            try tmp.dir.createDirPath(std.testing.io, ".qpk-history");
+            return .{
+                .tmp = tmp,
+                .root = root,
+                .root_dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 }),
+            };
+        }
+
+        fn deinit(self: *Self) void {
+            self.root_dir.close();
+            self.tmp.cleanup();
+        }
+
+        fn verify(_: Allocator, _: std.Io, _: []const u8, _: []const u8) !void {}
+        fn verifyFails(_: Allocator, _: std.Io, _: []const u8, _: []const u8) !void {
+            return error.HashMismatch;
+        }
+
+        fn config(self: *const Self) JournalConfig {
+            return .{
+                .anchor_fd = self.root_dir.fd,
+                .anchor_path = self.root,
+                .history_rel = ".qpk-history",
+                .live_rel = ".quickpack",
+                .marker_name = ".marker",
+                .verify_fn = verify,
+            };
+        }
+
+        fn write(self: *Self, a: Allocator, dir: []const u8, name: []const u8) !void {
+            const io = std.testing.io;
+            try self.tmp.dir.createDirPath(io, dir);
+            try self.tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, name }), .data = "keep" });
+        }
+
+        fn has(self: *const Self, a: Allocator, path: []const u8) !bool {
+            return (try fsopen.statAnyOptional(a, self.root_dir.fd, path, .{ .source = .project, .max_bytes = 0 })) != null;
+        }
+
+        fn stage(self: *Self, a: Allocator) ![:0]u8 {
+            const dir = try temporary(a, try std.fmt.allocPrint(a, "{s}/.qpk-history", .{self.root}));
+            try self.write(a, dir[self.root.len + 1 ..], ".marker");
+            return dir;
+        }
+
+        fn publish(self: *Self, a: Allocator, hooks: PublishHooks) !Generation.PublishResult {
+            var gen = try Generation.openWrite(a, std.testing.io, self.config());
+            defer gen.deinit();
+            return gen.publishWithHooks(try self.stage(a), .{ .replace = .{ .bytes = "keep" } }, hooks);
+        }
+
+        fn abort() anyerror!void {
+            return error.Crash;
+        }
+
+        /// Another qpk makes its home in the old store, right after the swap moved it to `old`.
+        fn makeHomeAfterSwap(old: []const u8, _: []const u8) anyerror!void {
+            test_post_exchange_hook = null;
+            var buf: [512]u8 = undefined;
+            try std.Io.Dir.cwd().createDirPath(std.testing.io, try std.fmt.bufPrint(&buf, "{s}/store", .{old}));
+        }
+
+        fn makeHomeAfterSwapAndFail(old: []const u8, new: []const u8) anyerror!void {
+            try makeHomeAfterSwap(old, new);
+            return error.SyncFailed;
+        }
+
+        /// The one entry of the history folder that starts with `prefix`.
+        fn inHistory(self: *const Self, a: Allocator, prefix: []const u8) ![]const u8 {
+            var history = try fsopen.openDir(a, self.root_dir.fd, ".qpk-history", .{ .source = .project, .max_bytes = 0 });
+            defer history.close();
+            var it = try fsopen.iterate(a, history.fd);
+            defer it.deinit();
+            while (try it.next()) |ent| {
+                if (std.mem.startsWith(u8, ent.name, prefix)) return std.fmt.allocPrint(a, ".qpk-history/{s}", .{ent.name});
+            }
+            return error.TestUnexpectedResult;
+        }
+
+        /// A project whose swap was killed right after the exchange: the old store is still in the history.
+        fn crashAfterSwap(self: *Self, a: Allocator) !void {
+            try self.write(a, ".quickpack", "old");
+            const crashed = try self.publish(a, .{ .on_crash_exchanged = abort });
+            try std.testing.expectEqual(Generation.Outcome.recovery_required, crashed.outcome);
+        }
+
+        fn recoveryOfGoodStore(self: *Self, a: Allocator) !void {
+            try self.crashAfterSwap(a);
+            try self.write(a, try std.fmt.allocPrint(a, "{s}/approvals", .{try self.inHistory(a, "qpk-")}), "token");
+            try std.testing.expectError(error.QpkHomeInProject, Generation.recover(a, std.testing.io, self.config()));
+            try std.testing.expect(try self.has(a, ".quickpack/approvals/token"));
+            try std.testing.expect(try self.has(a, ".quickpack/old"));
+            try std.testing.expect(!try self.has(a, ".qpk-history/pending"));
+        }
+
+        fn recoveryOfBadStore(self: *Self, a: Allocator) !void {
+            try self.crashAfterSwap(a);
+            var cfg = self.config();
+            cfg.verify_fn = verifyFails;
+            test_post_exchange_hook = makeHomeAfterSwap;
+            defer test_post_exchange_hook = null;
+            try std.testing.expectError(error.QpkHomeInProject, Generation.recover(a, std.testing.io, cfg));
+            try std.testing.expect(try self.has(a, ".quickpack/store"));
+        }
+
+        fn recoveryStoppedBeforeItsLook(self: *Self, a: Allocator) !void {
+            try self.crashAfterSwap(a);
+            var cfg = self.config();
+            cfg.verify_fn = verifyFails;
+            // The swap back of a recovery that is killed right after it.
+            const stage_dir = try self.inHistory(a, "qpk-");
+            try fsopen.exchangeZ(
+                try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ self.root, stage_dir }, 0),
+                try std.fmt.allocPrintSentinel(a, "{s}/.quickpack", .{self.root}, 0),
+            );
+            try self.write(a, try std.fmt.allocPrint(a, "{s}/store", .{stage_dir}), "token");
+            for (0..2) |_| try std.testing.expectError(error.QpkHomeInProject, Generation.recover(a, std.testing.io, cfg));
+            try std.testing.expect(try self.has(a, ".quickpack/store"));
+        }
+
+        /// The rollback of a first install was killed after it moved the new store into the history.
+        fn recoveryAfterAStoppedMoveBack(self: *Self, a: Allocator) !void {
+            const stage_dir = try self.stage(a);
+            {
+                var gen = try Generation.openWrite(a, std.testing.io, self.config());
+                defer gen.deinit();
+                const crashed = gen.publishWithHooks(stage_dir, .{ .replace = .{ .bytes = "keep" } }, .{ .on_crash_exchanged = abort });
+                try std.testing.expectEqual(Generation.Outcome.recovery_required, crashed.outcome);
+            }
+            try fsopen.renameAtZ(self.root_dir.fd, ".quickpack", fsopen.CWD, stage_dir);
+            try self.write(a, try std.fmt.allocPrint(a, "{s}/approvals", .{stage_dir[self.root.len + 1 ..]}), "token");
+            try std.testing.expectError(error.QpkHomeInProject, Generation.recover(a, std.testing.io, self.config()));
+            try std.testing.expect(try self.has(a, ".quickpack/approvals/token"));
+        }
+
+        /// The home goes back at once, not only when the next command recovers.
+        fn swapThatFailsLate(self: *Self, a: Allocator) !void {
+            try self.write(a, ".quickpack", "old");
+            test_post_exchange_hook = makeHomeAfterSwapAndFail;
+            defer test_post_exchange_hook = null;
+            const swap = try self.publish(a, .{});
+            try std.testing.expectEqual(@as(?anyerror, error.QpkHomeInProject), swap.err);
+            try std.testing.expectEqual(Generation.Outcome.not_started, swap.outcome);
+            try std.testing.expect(try self.has(a, ".quickpack/store"));
+            try std.testing.expect(!try self.has(a, ".qpk-history/pending"));
+        }
+
+        fn swapWithoutLockThatFailsLate(self: *Self, a: Allocator) !void {
+            try self.write(a, ".quickpack", "old");
+            var gen = try Generation.openWrite(a, std.testing.io, self.config());
+            defer gen.deinit();
+            test_post_exchange_hook = makeHomeAfterSwapAndFail;
+            defer test_post_exchange_hook = null;
+            const swap = gen.publishWithHooks(try self.stage(a), .{ .keep = null }, .{});
+            try std.testing.expectEqual(@as(?anyerror, error.QpkHomeInProject), swap.err);
+            try std.testing.expectEqual(Generation.Outcome.not_started, swap.outcome);
+            try std.testing.expect(try self.has(a, ".quickpack/store"));
+        }
+
+        fn cleanLooksBeforeItChangesAnything(self: *Self, a: Allocator) !void {
+            try self.crashAfterSwap(a);
+            try self.write(a, ".quickpack/store", "token");
+            try std.testing.expectError(error.QpkHomeInProject, Generation.clearProject(a, std.testing.io, self.config()));
+            try std.testing.expect(try self.has(a, ".quickpack/store/token"));
+            try std.testing.expect(try self.has(a, ".qpk-history/pending"));
+            try std.testing.expect(try self.has(a, ".qpk-history/journal"));
+        }
+
+        fn deleteOnFullDisk(self: *Self, a: Allocator) !void {
+            try self.write(a, ".quickpack/global", "token");
+            try std.testing.expectError(error.QpkHomeInProject, deleteInPlace(a, self.root_dir.fd, ".quickpack", .store));
+            try std.testing.expect(try self.has(a, ".quickpack/global/token"));
+        }
+
+        /// The folder cannot go back, here because its parent folder is gone. The next sweep must not delete it.
+        fn moveBackFails(self: *Self, a: Allocator) !void {
+            const io = std.testing.io;
+            try self.write(a, ".quickpack/global", "token");
+            var history = try fsopen.openDir(a, self.root_dir.fd, ".qpk-history", .{ .source = .project, .max_bytes = 0 });
+            defer history.close();
+            try self.tmp.dir.createDirPath(io, "gone");
+            var gone = try fsopen.openDir(a, self.root_dir.fd, "gone", .{ .source = .project, .max_bytes = 0 });
+            defer gone.close();
+            try self.tmp.dir.deleteDir(io, "gone");
+
+            const aside = try moveIntoHistory(a, self.root_dir.fd, ".quickpack", history.fd, KEPT_PREFIX);
+            try std.testing.expectError(error.QpkHomeInProject, putBackIfHome(a, gone.fd, ".quickpack", history.fd, aside));
+            _ = try sweepTrash(a, history.fd);
+            try std.testing.expect(try self.has(a, try std.fmt.allocPrint(a, "{s}/global/token", .{try self.inHistory(a, "kept-")})));
+        }
+    };
+
+    // Each way in which a home could still be lost after the first look, in a project of its own.
+    {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var wrong: usize = 0;
+        for ([_]struct { name: []const u8, run: *const fn (*HomeGuardProject, Allocator) anyerror!void }{
+            .{ .name = "recovery of a good store", .run = HomeGuardProject.recoveryOfGoodStore },
+            .{ .name = "recovery of a bad store", .run = HomeGuardProject.recoveryOfBadStore },
+            .{ .name = "recovery stopped before its look", .run = HomeGuardProject.recoveryStoppedBeforeItsLook },
+            .{ .name = "recovery after a stopped move back", .run = HomeGuardProject.recoveryAfterAStoppedMoveBack },
+            .{ .name = "swap that fails late", .run = HomeGuardProject.swapThatFailsLate },
+            .{ .name = "swap without a lock that fails late", .run = HomeGuardProject.swapWithoutLockThatFailsLate },
+            .{ .name = "clean looks before it changes anything", .run = HomeGuardProject.cleanLooksBeforeItChangesAnything },
+            .{ .name = "delete on a full disk", .run = HomeGuardProject.deleteOnFullDisk },
+            .{ .name = "the move back fails", .run = HomeGuardProject.moveBackFails },
+        }) |case| {
+            var project = try HomeGuardProject.init(a);
+            defer project.deinit();
+            case.run(&project, a) catch |err| {
+                std.debug.print("{s}: {s}\n", .{ case.name, @errorName(err) });
+                wrong += 1;
+            };
+        }
+        try std.testing.expectEqual(@as(usize, 0), wrong);
+    }
+
+    // A swap and clean refuse a folder that holds what only a qpk home has.
+    {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        for ([_][]const u8{ "store", "global", "approvals" }) |name| {
+            var project = try HomeGuardProject.init(a);
+            defer project.deinit();
+            const dir = try std.fmt.allocPrint(a, ".quickpack/{s}", .{name});
+            const file = try std.fmt.allocPrint(a, "{s}/token", .{dir});
+            try project.write(a, dir, "token");
+
+            const swap = try project.publish(a, .{});
+            try std.testing.expectEqual(@as(?anyerror, error.QpkHomeInProject), swap.err);
+            try std.testing.expectEqual(Generation.Outcome.not_started, swap.outcome);
+            try std.testing.expect(try project.has(a, file));
+
+            try std.testing.expectError(error.QpkHomeInProject, Generation.clearProject(a, std.testing.io, project.config()));
+            try std.testing.expect(try project.has(a, file));
+        }
+    }
+
+    // A home that appears while the store is swapped comes back.
+    {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var project = try HomeGuardProject.init(a);
+        defer project.deinit();
+        try project.write(a, ".quickpack", "old");
+
+        test_post_exchange_hook = HomeGuardProject.makeHomeAfterSwap;
+        defer test_post_exchange_hook = null;
+        const swap = try project.publish(a, .{});
+        try std.testing.expectEqual(@as(?anyerror, error.QpkHomeInProject), swap.err);
+        try std.testing.expectEqual(Generation.Outcome.not_started, swap.outcome);
+        try std.testing.expect(try project.has(a, ".quickpack/store"));
+        try std.testing.expect(try project.has(a, ".quickpack/old"));
+        try std.testing.expect(!try project.has(a, ".qpk-history/pending"));
+    }
+
+    // Crash recovery does not put a home into the history.
+    {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var project = try HomeGuardProject.init(a);
+        defer project.deinit();
+        try project.write(a, ".quickpack", "old");
+        const crashed = try project.publish(a, .{ .on_crash_exchanged = HomeGuardProject.abort });
+        try std.testing.expectEqual(Generation.Outcome.recovery_required, crashed.outcome);
+
+        try project.write(a, ".quickpack/approvals", "token");
+        var cfg = project.config();
+        cfg.verify_fn = HomeGuardProject.verifyFails;
+        try std.testing.expectError(error.QpkHomeInProject, Generation.recover(a, std.testing.io, cfg));
+        try std.testing.expect(try project.has(a, ".quickpack/approvals/token"));
+    }
+
+    // Clean puts a home back that appeared after the first look, and never over a new folder.
+    {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var project = try HomeGuardProject.init(a);
+        defer project.deinit();
+        var history = try fsopen.openDir(a, project.root_dir.fd, ".qpk-history", .{ .source = .project, .max_bytes = 0 });
+        defer history.close();
+
+        try project.write(a, ".quickpack/global", "token");
+        const aside = try moveIntoHistory(a, project.root_dir.fd, ".quickpack", history.fd, KEPT_PREFIX);
+        try std.testing.expectError(error.QpkHomeInProject, putBackIfHome(a, project.root_dir.fd, ".quickpack", history.fd, aside));
+        try std.testing.expect(try project.has(a, ".quickpack/global/token"));
+
+        // The old name is taken again before the folder can go back.
+        const trashed = try moveIntoHistory(a, project.root_dir.fd, ".quickpack", history.fd, KEPT_PREFIX);
+        try project.write(a, ".quickpack", "new");
+        try std.testing.expectError(error.QpkHomeInProject, putBackIfHome(a, project.root_dir.fd, ".quickpack", history.fd, trashed));
+        try std.testing.expect(try project.has(a, ".quickpack/new"));
+        _ = try sweepTrash(a, history.fd);
+        var kept: usize = 0;
+        var it = try fsopen.iterate(a, history.fd);
+        defer it.deinit();
+        while (try it.next()) |ent| {
+            if (!std.mem.startsWith(u8, ent.name, "kept-")) continue;
+            try std.testing.expect(try project.has(a, try std.fmt.allocPrint(a, ".qpk-history/{s}/global/token", .{ent.name})));
+            kept += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), kept);
+
+        // A history slot holds a folder `store` and may go.
+        try project.write(a, "slot/store", ".qpk-lock");
+        try trashSlot(a, project.root_dir.fd, "slot", history.fd, .slot);
+        try std.testing.expect(!try project.has(a, "slot"));
+    }
+
+    // The home of this command, still empty: known by the folder itself, also from below.
+    const qsgate = @import("qsgate");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var project = try HomeGuardProject.init(a);
+    defer project.deinit();
+    try project.write(a, ".quickpack/libs", "file");
+    const cwd = (try fsopen.canonicalPathBestEffort(a, ".")).?;
+    for ([_][]const u8{ "", "/libs", "/not/made/yet" }) |below| {
+        var cfg = project.config();
+        cfg.home_env.quickpack_home = try std.fmt.allocPrint(a, "{s}/{s}/.quickpack{s}", .{ cwd, project.root, below });
+        try std.testing.expectError(error.QpkHomeInProject, refuseHomeFolder(a, cfg, ".quickpack"));
+    }
+    const runs = try qsgate.run(struct {
+        fn body(gate: Allocator, p: *HomeGuardProject) !void {
+            var scratch = std.heap.ArenaAllocator.init(gate);
+            defer scratch.deinit();
+            const s = scratch.allocator();
+            try refuseHomeFolder(s, p.config(), ".quickpack");
+            try refuseHomeContents(s, p.root_dir.fd, ".quickpack", ".quickpack");
+            try putBackIfHome(s, p.root_dir.fd, "unused", p.root_dir.fd, ".quickpack");
+            const place: StorePlace = .{ .a = s, .cfg = p.config(), .history_fd = p.root_dir.fd, .stage_rel = ".quickpack", .stage = "unused", .live = "unused" };
+            try place.look();
+        }
+    }.body, .{&project});
     try std.testing.expect(runs >= 2);
 }
 

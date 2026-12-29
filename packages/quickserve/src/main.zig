@@ -108,6 +108,13 @@ fn handleSignal(sig: std.posix.SIG) callconv(.c) void {
     }
 }
 
+/// Set by SIGINT and SIGTERM during `qsrv kl-eval`, which then stops its server and removes its temporary folder.
+var g_kl_cancel: std.atomic.Value(bool) = .init(false);
+
+fn handleKlCancel(_: std.posix.SIG) callconv(.c) void {
+    g_kl_cancel.store(true, .release);
+}
+
 fn signalWatcherMain(read_fd: std.posix.fd_t, srv: *qs.HttpServer) void {
     var buf: [16]u8 = undefined;
     while (true) {
@@ -392,6 +399,42 @@ pub fn main(init: std.process.Init) !void {
             };
             return;
         },
+        .kl_eval => |k| {
+            if (k.help) {
+                std.debug.print("{s}", .{qs.cli.USAGE});
+                return;
+            }
+            const self_exe = self_exe_res catch |err| {
+                std.debug.print("qsrv kl-eval: cannot find the qsrv executable ({s})\n", .{@errorName(err)});
+                std.process.exit(1);
+            };
+            const ref_argv = try k.ref.serverArgv(gpa, self_exe);
+            defer gpa.free(ref_argv);
+            const cand_argv = try k.cand.serverArgv(gpa, self_exe);
+            defer gpa.free(cand_argv);
+            const sa: std.posix.Sigaction = .{
+                .handler = .{ .handler = handleKlCancel },
+                .mask = std.posix.sigemptyset(),
+                .flags = 0,
+            };
+            std.posix.sigaction(std.posix.SIG.INT, &sa, null);
+            std.posix.sigaction(std.posix.SIG.TERM, &sa, null);
+            var why: qs.kl_eval.Refusal = .{};
+            qs.kl_eval.run(io, gpa, .{
+                .ref_argv = ref_argv,
+                .cand_argv = cand_argv,
+                .prompt_file = k.prompt_file,
+                .tokens = k.tokens orelse qs.kl_eval.DEFAULT_TOKENS,
+                .top_k = k.top_k orelse qs.kl_eval.DEFAULT_TOP_K,
+                .json = k.json,
+                .out_path = k.out_path,
+            }, &g_kl_cancel, &stdout_writer.interface, &stderr_writer.interface, &why) catch |err| {
+                const message = if (err == error.Refused) why.message() else @errorName(err);
+                std.debug.print("qsrv kl-eval: no result: {s}\n", .{message});
+                std.process.exit(1);
+            };
+            return;
+        },
         .serve => |parsed| {
             if (parsed.help) {
                 std.debug.print("{s}", .{qs.cli.USAGE});
@@ -591,67 +634,27 @@ pub fn main(init: std.process.Init) !void {
             defer qt_tok.deinit();
             const t_after_tok = diag_clock.nowNs(io);
 
-            var default_tpl: ?qt.Template = null;
-            defer if (default_tpl) |*t| t.deinit();
-            var tool_use_tpl: ?qt.Template = null;
-            defer if (tool_use_tpl) |*t| t.deinit();
-            var chat_tpl_holder: qs.ChatTemplate = undefined;
-            var template_status: qs.TemplateStatus = .unavailable;
-
-            if (parsed.chat_template_path) |tpl_path| {
-                // Explicit `--chat-template` fails closed at startup if unreadable or invalid.
-                default_tpl = qt.Template.openFileForModelDir(gpa, tpl_path, resolved_model_dir) catch |err| {
-                    const detail = qt.lastErrorAlloc(gpa) catch "";
-                    defer if (detail.len > 0) gpa.free(detail);
-                    std.debug.print("qsrv: failed to open --chat-template '{s}' ({s}): {s}\n", .{ tpl_path, @errorName(err), detail });
+            const template_places: qs.tokenizer.ChatTemplates.Places = .{
+                .model_dir = resolved_model_dir,
+                .engine_dir = backend_res.engine_package_dir,
+                .file = parsed.chat_template_path,
+                .variant = parsed.chat_template_variant,
+            };
+            var templates = switch (qs.tokenizer.ChatTemplates.open(gpa, template_places)) {
+                .ok => |t| t,
+                .failed => |failure| {
+                    std.debug.print("qsrv: {s}\n", .{failure.message()});
                     std.process.exit(1);
-                };
-                chat_tpl_holder = qs.ChatTemplate.initQuicktok(&default_tpl.?, null);
-                template_status = .{ .available = &chat_tpl_holder };
-            } else if (parsed.chat_template_variant) |variant| {
-                // Explicit `--chat-template-variant` fails closed at startup if missing or invalid.
-                default_tpl = qt.Template.openModelDir(gpa, resolved_model_dir, variant) catch |err| {
-                    const detail = qt.lastErrorAlloc(gpa) catch "";
-                    defer if (detail.len > 0) gpa.free(detail);
-                    std.debug.print("qsrv: failed to open chat template variant '{s}' from '{s}' ({s}): {s}\n", .{ variant, resolved_model_dir, @errorName(err), detail });
-                    std.process.exit(1);
-                };
-                chat_tpl_holder = qs.ChatTemplate.initQuicktok(&default_tpl.?, null);
-                template_status = .{ .available = &chat_tpl_holder };
-            } else {
-                if (qt.Template.openModelDir(gpa, resolved_model_dir, null)) |tpl| {
-                    default_tpl = tpl;
-                    if (qt.Template.openModelDir(gpa, resolved_model_dir, "tool_use")) |tu_tpl| {
-                        tool_use_tpl = tu_tpl;
-                    } else |tu_err| switch (tu_err) {
-                        error.TemplateNotFound => {},
-                        else => {
-                            const detail = qt.lastErrorAlloc(gpa) catch "";
-                            defer if (detail.len > 0) gpa.free(detail);
-                            std.debug.print("qsrv: failed to load tool_use chat template from '{s}' ({s}): {s}\n", .{ resolved_model_dir, @errorName(tu_err), detail });
-                            std.process.exit(1);
-                        },
-                    }
-                    chat_tpl_holder = qs.ChatTemplate.initQuicktok(
-                        &default_tpl.?,
-                        if (tool_use_tpl != null) &tool_use_tpl.? else null,
-                    );
-                    template_status = .{ .available = &chat_tpl_holder };
-                } else |err| switch (err) {
-                    error.TemplateNotFound => {
-                        template_status = .unavailable;
-                    },
-                    else => {
-                        const detail = qt.lastErrorAlloc(gpa) catch "";
-                        defer if (detail.len > 0) gpa.free(detail);
-                        std.debug.print("qsrv: failed to open chat template from '{s}' ({s}): {s}\n", .{ resolved_model_dir, @errorName(err), detail });
-                        std.process.exit(1);
-                    },
-                }
-            }
+                },
+            };
+            defer templates.deinit();
+            const chat_tpl_holder = templates.chatTemplate();
+            const template_status: qs.TemplateStatus = if (chat_tpl_holder) |*tpl| .{ .available = tpl } else .unavailable;
 
-            if (default_tpl) |t| if (t.notice.len > 0) std.debug.print("qsrv: {s}\n", .{t.notice});
-            if (tool_use_tpl) |t| if (t.notice.len > 0) std.debug.print("qsrv: tool_use template: {s}\n", .{t.notice});
+            var start_line_buf: [2048]u8 = undefined;
+            std.debug.print("qsrv: {s}\n", .{templates.startLine(&start_line_buf, template_places)});
+            if (templates.default) |t| if (t.notice.len > 0) std.debug.print("qsrv: {s}\n", .{t.notice});
+            if (templates.tool_use) |t| if (t.notice.len > 0) std.debug.print("qsrv: tool_use template: {s}\n", .{t.notice});
 
             const t_after_tpl = diag_clock.nowNs(io);
 

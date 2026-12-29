@@ -1286,7 +1286,7 @@ fn writeStringList(w: *std.Io.Writer, allocator: Allocator, items: []const []u8,
     }
 }
 
-fn writeConstStringListSorted(w: *std.Io.Writer, allocator: Allocator, items: []const []const u8, indent: []const u8) !void {
+pub fn writeConstStringListSorted(w: *std.Io.Writer, allocator: Allocator, items: []const []const u8, indent: []const u8) !void {
     const order = try allocator.alloc(usize, items.len);
     defer allocator.free(order);
     for (order, 0..) |*slot, i| slot.* = i;
@@ -1297,7 +1297,7 @@ fn writeConstStringListSorted(w: *std.Io.Writer, allocator: Allocator, items: []
     }.lessThan);
     for (order) |idx| {
         try w.writeAll(indent);
-        try w.writeAll("- ");
+        try w.writeAll("  - ");
         try qsyaml.writeScalar(w, items[idx]);
         try w.writeByte('\n');
     }
@@ -1455,6 +1455,19 @@ pub const UnusableFile = struct {
     }
 };
 
+const BACKEND_BUILD_HEAD = "zig build ";
+const BACKEND_BUILD_TAIL = " -Doptimize=ReleaseFast";
+
+test "DepSpec.hasDefaultBackendBuild" {
+    const gpa = std.testing.allocator;
+    var dep = try parseShorthandSpec(gpa, "backend:metal", null, null);
+    defer dep.deinit(gpa);
+    try std.testing.expect(dep.hasDefaultBackendBuild());
+    dep.build_cmd.?.deinit(gpa);
+    dep.build_cmd = try .fromShellAlloc(gpa, "zig build quickmetal");
+    try std.testing.expect(!dep.hasDefaultBackendBuild());
+}
+
 pub const DepSpec = struct {
     name: []u8,
     kind: DepKind = .asset,
@@ -1598,6 +1611,19 @@ pub const DepSpec = struct {
         return resolveEntrypointFromMap(&self.entrypoints, endpoint);
     }
 
+    /// Whether the build is the one that the short form `backend:<name>` fills in.
+    pub fn hasDefaultBackendBuild(self: *const DepSpec) bool {
+        if (self.kind != .backend) return false;
+        const command = (self.build_cmd orelse return false).legacyShell() orelse return false;
+        for (backend_catalog.ENTRIES) |entry| {
+            if (command.len == BACKEND_BUILD_HEAD.len + entry.lib_name.len + BACKEND_BUILD_TAIL.len and
+                std.mem.startsWith(u8, command, BACKEND_BUILD_HEAD) and
+                std.mem.startsWith(u8, command[BACKEND_BUILD_HEAD.len..], entry.lib_name) and
+                std.mem.endsWith(u8, command, BACKEND_BUILD_TAIL)) return true;
+        }
+        return false;
+    }
+
     /// Whether the declaration names a patch, an adapter file or a shim.
     pub fn namesLocalFiles(self: *const DepSpec) bool {
         if (self.patches.items.len > 0) return true;
@@ -1651,6 +1677,13 @@ pub const DepSpec = struct {
         for (self.endpoints.items) |ep| if (std.mem.eql(u8, ep, "default") or other.matchesEndpoint(ep)) return true;
         for (other.endpoints.items) |ep| if (std.mem.eql(u8, ep, "default") or self.matchesEndpoint(ep)) return true;
         return false;
+    }
+
+    /// Whether every endpoint that installs `other` installs this dependency too.
+    pub fn coversEndpoints(self: *const DepSpec, other: *const DepSpec) bool {
+        if (other.endpoints.items.len == 0) return self.matchesEndpoint("default");
+        for (other.endpoints.items) |ep| if (!self.matchesEndpoint(ep)) return false;
+        return true;
     }
 
     /// The single effective adapter view applied by both the installer and
@@ -2765,16 +2798,7 @@ fn parseDepFromMap(
         switch (files_node.*) {
             .list => {
                 const arr = files_node.asList("files", null) catch return error.InvalidManifest;
-                if (from_shorthand) {
-                    for (dep.files.items) |f| a.free(f);
-                    dep.files.clearRetainingCapacity();
-                }
-                for (arr) |*item| {
-                    const fs = item.asString("files", null) catch return error.InvalidManifest;
-                    const f_dup = try a.dupe(u8, fs);
-                    errdefer a.free(f_dup);
-                    try dep.files.append(a, f_dup);
-                }
+                try replaceFiles(a, arr, &dep.files);
             },
             .map => |*fmap| {
                 if (dep.source != .hf) return error.InvalidManifest;
@@ -2792,17 +2816,7 @@ fn parseDepFromMap(
     }
     const ep_map_opt = entries.getOptionalMap("entrypoints", null) catch return error.InvalidEntrypoint;
     if (ep_map_opt) |ep_m| {
-        if (from_shorthand) {
-            var it = ep_m.entries.iterator();
-            while (it.next()) |kv| {
-                if (dep.entrypoints.fetchSwapRemove(kv.key_ptr.*)) |old| {
-                    var old_val = old.value;
-                    a.free(old.key);
-                    old_val.deinit(a);
-                }
-            }
-        }
-        try parseEntrypointsMap(a, ep_m, &dep.entrypoints);
+        try replaceEntrypoints(a, ep_m, &dep.entrypoints);
     }
     if (entries.getOptionalMap("endpoint_overrides", null) catch return error.InvalidEntrypoint) |ov_m| {
         if (from_shorthand) {
@@ -2820,6 +2834,27 @@ fn parseDepFromMap(
         try parseEntrypointsMap(a, ov_m, &dep.entrypoints);
     }
     return dep;
+}
+
+/// The `files:` list of an entry, in place of the one of its short form.
+pub fn replaceFiles(a: Allocator, list: []const qsyaml.Node, files: *std.ArrayListUnmanaged([]u8)) !void {
+    for (files.items) |f| a.free(f);
+    files.clearRetainingCapacity();
+    for (list) |*item| {
+        const file = try a.dupe(u8, item.asString("files", null) catch return error.InvalidManifest);
+        errdefer a.free(file);
+        try files.append(a, file);
+    }
+}
+
+/// The `entrypoints:` of an entry. Those of its short form for other endpoints stay.
+pub fn replaceEntrypoints(a: Allocator, map: *const qsyaml.Map, entrypoints: *EntrypointMap) !void {
+    for (map.entries.keys()) |key| {
+        var old = entrypoints.fetchSwapRemove(key) orelse continue;
+        a.free(old.key);
+        old.value.deinit(a);
+    }
+    try parseEntrypointsMap(a, map, entrypoints);
 }
 
 fn isSafePinnedFilePath(p: []const u8) bool {
@@ -2992,7 +3027,7 @@ fn defaultRefFor(repo: []const u8, other: []const u8) []const u8 {
 
 fn isBackendFilesSection(section: []const u8) bool {
     inline for (backend_catalog.ENTRIES) |e| {
-        if (std.mem.eql(u8, section, e.shorthand ++ "_files")) return true;
+        if (std.mem.eql(u8, section, e.paths_section)) return true;
     }
     return false;
 }
@@ -3113,6 +3148,31 @@ pub fn sectionPathsAlloc(a: Allocator, raw: []const u8, section: []const u8) err
     return try out.toOwnedSlice(a);
 }
 
+test "error-path: replaceFiles, replaceEntrypoints, hashSortedList" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    var doc = try qsyaml.parse(gpa, "files: [b.zig, a.zig]\nentrypoints:\n  metal:\n    library: own.dylib\n", .{});
+    defer doc.deinit();
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, map: *const qsyaml.Map) !void {
+            var dep = try parseShorthandSpec(a, "backend:metal", "metal", .backend);
+            defer dep.deinit(a);
+            try replaceFiles(a, try map.getList("files", null), &dep.files);
+            try replaceEntrypoints(a, try map.getMap("entrypoints", null), &dep.entrypoints);
+            try std.testing.expectEqual(1, dep.entrypoints.count());
+            try std.testing.expectEqualStrings("own.dylib", dep.entrypoints.get("metal").?.library);
+
+            var listed = std.crypto.hash.sha2.Sha256.init(.{});
+            try hashSortedList(&listed, a, "files", dep.files.items);
+            std.mem.reverse([]u8, dep.files.items);
+            var reversed = std.crypto.hash.sha2.Sha256.init(.{});
+            try hashSortedList(&reversed, a, "files", dep.files.items);
+            try std.testing.expectEqual(listed.finalResult(), reversed.finalResult());
+        }
+    }.body, .{try doc.asMap(null)});
+    try std.testing.expect(runs >= 2);
+}
+
 test "error-path: sectionPathsAlloc" {
     const qsgate = @import("qsgate");
     const raw = "# table\nnew_files\tpackages/x\n[another form]\nnew_files packages/y\ndemo_files\tLICENSE\ndemo_files\tpackages/demo\r\n";
@@ -3210,13 +3270,13 @@ pub fn parseShorthandSpec(
         {
             const ep = try a.dupe(u8, entry.shorthand);
             errdefer a.free(ep);
-            const lib = try std.fmt.allocPrint(a, "zig-out/lib/{s}{s}", .{ entry.lib_stem, backend_catalog.LIB_EXT_PLACEHOLDER });
+            const lib = try a.dupe(u8, entry.built_library);
             errdefer a.free(lib);
             const symbol = try a.dupe(u8, backend_catalog.PLUGIN_INIT_SYMBOL);
             errdefer a.free(symbol);
             try dep.entrypoints.put(a, ep, .{ .library = lib, .symbol = symbol });
         }
-        const build = try std.fmt.allocPrint(a, "zig build {s} -Doptimize=ReleaseFast", .{entry.lib_name});
+        const build = try std.mem.concat(a, u8, &.{ BACKEND_BUILD_HEAD, entry.lib_name, BACKEND_BUILD_TAIL });
         dep.build_cmd = .{ .direct = .{ .shell = build } };
         dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
         return dep;
@@ -3898,6 +3958,19 @@ fn hashTaggedU64(h: *std.crypto.hash.sha2.Sha256, tag: []const u8, value: u64) v
     hashTaggedBytes(h, tag, &buf);
 }
 
+fn hashSortedList(h: *std.crypto.hash.sha2.Sha256, a: Allocator, tag: []const u8, items: []const []u8) Allocator.Error!void {
+    if (items.len == 0) return;
+    const sorted = try a.dupe([]u8, items);
+    defer a.free(sorted);
+    std.mem.sort([]u8, sorted, {}, struct {
+        fn lessThan(_: void, x: []u8, y: []u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lessThan);
+    hashTaggedU64(h, tag, sorted.len);
+    for (sorted) |item| hashField(h, item);
+}
+
 fn hashEntrypointMap(
     h: *std.crypto.hash.sha2.Sha256,
     a: Allocator,
@@ -4031,7 +4104,9 @@ pub fn baseIdentityDigest(a: Allocator, dep: *const DepSpec) Allocator.Error![32
                     if (ed.version) |v| hashTaggedBytes(&h, "version", v);
                     if (ed.rev) |v| hashTaggedBytes(&h, "rev", v);
                     if (ed.sha256) |v| hashTaggedBytes(&h, "sha256", v);
-                    if (ed.build_cmd) |v| hashTaggedBytes(&h, "build", v);
+                    if (ed.build_cmd) |*v| v.hashTagged(&h, "build");
+                    try hashSortedList(&h, a, "files", ed.files.items);
+                    try hashEntrypointMap(&h, a, "entrypoints", &ed.entrypoints);
                     hashField(&h, "end");
                 }
             }
@@ -4051,20 +4126,7 @@ pub fn baseIdentityDigest(a: Allocator, dep: *const DepSpec) Allocator.Error![32
         }
     }
 
-    if (dep.files.items.len > 0) {
-        const order = try a.alloc(usize, dep.files.items.len);
-        defer a.free(order);
-        for (order, 0..) |*slot, i| slot.* = i;
-        std.mem.sort(usize, order, dep.files.items, struct {
-            fn lessThan(items: []const []u8, x: usize, y: usize) bool {
-                return std.mem.lessThan(u8, items[x], items[y]);
-            }
-        }.lessThan);
-        hashTaggedU64(&h, "files", order.len);
-        for (order) |idx| {
-            hashField(&h, dep.files.items[idx]);
-        }
-    }
+    try hashSortedList(&h, a, "files", dep.files.items);
 
     if (dep.pinned_files.items.len > 0) {
         const order = try a.alloc(usize, dep.pinned_files.items.len);
@@ -4275,6 +4337,42 @@ pub fn validateLockEntries(a: Allocator, entries: []const LockEntry, strict: boo
             }
         }
     }
+}
+
+const LockFieldFault = struct { field: []const u8, rule: []const u8 };
+
+/// The one table of which fields of a lock entry belong together (#2077). Returns the first field
+/// that no version of qpk writes next to the others.
+fn lockFieldFault(e: *const LockEntry) ?LockFieldFault {
+    const on_github = e.source == .github or (e.source == .git and extractGithubSlug(e.resolved) != null);
+    if (e.tag != null and !on_github) return .{ .field = "tag", .rule = "needs a repository on GitHub" };
+    if (e.tag == null) {
+        const rule = "needs a release `tag`";
+        if (e.archive_kind != null) return .{ .field = "archive_kind", .rule = rule };
+        if (e.archive_name != null) return .{ .field = "archive_name", .rule = rule };
+        if (e.archive_sha256 != null) return .{ .field = "archive_sha256", .rule = rule };
+    }
+    if (e.archive_kind == .source and e.archive_name == null) {
+        return .{ .field = "archive_name", .rule = "is missing, but `archive_kind` is source" };
+    }
+    const location_fits = switch (e.source) {
+        .github, .git => std.mem.startsWith(u8, e.resolved, "git+"),
+        .hf => std.mem.startsWith(u8, e.resolved, "hf://"),
+        .path => std.mem.startsWith(u8, e.resolved, "path:"),
+        .url => isSafeGitUrl(e.resolved),
+    };
+    if (!location_fits) return .{ .field = "resolved", .rule = "is not a location of its `source`" };
+    for (e.edges.items) |*edge| {
+        if (edge.tag != null and e.source != .github and e.source != .git) {
+            return .{ .field = "edges.tag", .rule = "needs the source github or git" };
+        }
+        const rev = edge.revRef() orelse continue;
+        const commit = e.commit orelse continue;
+        if (isFullCommitSha(rev) and !std.ascii.eqlIgnoreCase(rev, commit)) {
+            return .{ .field = "commit", .rule = "is not the commit that `want` names" };
+        }
+    }
+    return null;
 }
 
 const LockEntrySchema = enum { v1_v2, v3, v4, v5 };
@@ -4500,7 +4598,7 @@ fn parsePackagesMap(
             }
         }
 
-        try out_entries.append(allocator, .{
+        const entry: LockEntry = .{
             .name = n_d,
             .kind = kind,
             .source = source,
@@ -4520,7 +4618,13 @@ fn parsePackagesMap(
             .prepared_sha256 = prepared_digest,
             .built = entry_built,
             .edges = edges,
-        });
+        };
+        if (schema == .v4 or schema == .v5) if (lockFieldFault(&entry)) |fault| {
+            noteLockValue(diag, tbl, fault.field);
+            diag.detail = fault.rule;
+            return error.InvalidLockfile;
+        };
+        try out_entries.append(allocator, entry);
     }
     // What comes now is about the section again.
     lock_diag.enter(section_line, "");
@@ -5074,22 +5178,6 @@ pub const Lockfile = struct {
         try self.sections.append(self.allocator, section);
     }
 
-    /// Returns the deduplicated, sorted union of `provided_backends` across all v4 sections.
-    pub fn providedBackendsUnionAlloc(self: *const Lockfile, a: Allocator) Allocator.Error![][]u8 {
-        var list: std.ArrayListUnmanaged([]u8) = .empty;
-        errdefer {
-            for (list.items) |s| a.free(s);
-            list.deinit(a);
-        }
-        for (self.sections.items) |*s| {
-            for (s.provided_backends.items) |b| {
-                try appendUniqueOwnedStr(a, &list, b);
-            }
-        }
-        sortOwnedStrings(list.items);
-        return list.toOwnedSlice(a);
-    }
-
     /// Single selector for Lock v4 sections: exact `(backend, os, arch)` triple match (#953).
     pub fn sectionFor(self: *const Lockfile, triple: TargetTriple) ?*const LockSection {
         for (self.sections.items) |*sec| {
@@ -5317,6 +5405,10 @@ pub const Lockfile = struct {
         for (order) |si| {
             const sec = &self.sections.items[si];
             try sec.validate(allocator);
+            for (sec.entries.items) |*e| if (lockFieldFault(e)) |fault| {
+                std.debug.print("qpk: cannot write {s}: '{s}' of '{s}' {s}\n", .{ LOCK_FILE, fault.field, e.name, fault.rule });
+                return error.InvalidLockfile;
+            };
             try w.writeAll("  ");
             try qsyaml.writeScalar(w, sec.key);
             try w.writeAll(":\n    backend: ");
@@ -5418,6 +5510,103 @@ test "Q1 rejects unsupported schemas and incomplete locks" {
         "version: 3\nresolution: null\npackages:\n  demo:\n    kind: libs\n    source: path\n    resolved: path:upstream\n    base_identity_sha256: \"qpk-base-inputs-v9:" ++ sha ++ "\"\n    install_path: .quickpack/libs/demo\n    sha256: \"sha256-tree-v2:" ++ sha ++ "\"\n    edges:\n      - from: \"root:app\"\n        want: head\n";
     try std.testing.expectError(error.LegacyLockfile, Lockfile.decodeForReader(a, unknown_tag_v3));
     try std.testing.expectError(error.InvalidManifest, Manifest.parseFromYaml(a, "schema: 9\n"));
+}
+
+test "a lock entry whose fields do not belong together is refused (#2077)" {
+    const a = std.testing.allocator;
+    const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const git = "git+https://github.com/acme/demo.git";
+    const other_host = "git+ssh://git@example.org/demo.git";
+    const commit = "commit: \"abababababababababababababababababababab\"";
+    const other_rev = "want: \"rev:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"";
+    const nl = "\n        ";
+    const digest = nl ++ "archive_sha256: \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"";
+    const name = nl ++ "archive_name: demo-1.0.0-source.tar.gz";
+    const tag = nl ++ "tag: v1.0.0";
+    const range = "want: \"^1.0\"";
+    const range_tag = range ++ "\n            tag: v1.0.0";
+    const Row = struct {
+        source: []const u8,
+        resolved: []const u8,
+        fields: []const u8 = "built: false",
+        edge: []const u8 = "want: head",
+        /// The field that is refused, or null for a combination that qpk writes, now or before.
+        bad: ?[]const u8 = null,
+    };
+    for ([_]Row{
+        .{ .source = "github", .resolved = git, .fields = commit },
+        .{ .source = "github", .resolved = git, .fields = commit ++ tag ++ digest, .edge = range_tag },
+        .{ .source = "github", .resolved = git, .fields = commit ++ tag ++ digest ++ nl ++ "archive_kind: prebuilt", .edge = range_tag },
+        .{ .source = "github", .resolved = git, .fields = commit ++ tag ++ digest ++ nl ++ "archive_kind: prebuilt" ++ nl ++ "archive_name: demo-1.0.0-macos-arm64.tar.gz", .edge = range_tag },
+        .{ .source = "github", .resolved = git, .fields = commit ++ tag ++ digest ++ nl ++ "archive_kind: source" ++ name, .edge = range_tag },
+        .{ .source = "github", .resolved = git, .fields = commit, .edge = "want: \"rev:abababababababababababababababababababab\"" },
+        .{ .source = "github", .resolved = git, .fields = commit, .edge = "want: \"rev:ABABABABABABABABABABABABABABABABABABABAB\"" },
+        .{ .source = "github", .resolved = git, .fields = commit, .edge = "want: \"rev:main\"" },
+        .{ .source = "git", .resolved = git, .fields = commit ++ tag ++ digest ++ nl ++ "archive_kind: prebuilt", .edge = range_tag },
+        .{ .source = "git", .resolved = "git+git@github.com:acme/demo.git", .fields = commit ++ tag ++ digest, .edge = range_tag },
+        .{ .source = "git", .resolved = other_host, .fields = commit, .edge = range_tag },
+        .{ .source = "hf", .resolved = "hf://acme/demo", .fields = commit },
+        .{ .source = "url", .resolved = "https://example.org/demo.tar.gz" },
+        .{ .source = "path", .resolved = "path:../demo", .edge = range },
+        // Only a tag on GitHub names a release, and only a release has an archive.
+        .{ .source = "github", .resolved = git, .fields = commit ++ digest, .bad = "archive_sha256" },
+        .{ .source = "github", .resolved = git, .fields = commit ++ name, .bad = "archive_name" },
+        .{ .source = "github", .resolved = git, .fields = commit ++ nl ++ "archive_kind: prebuilt", .bad = "archive_kind" },
+        .{ .source = "github", .resolved = git, .fields = commit ++ tag ++ digest ++ nl ++ "archive_kind: source", .bad = "archive_name" },
+        .{ .source = "git", .resolved = other_host, .fields = commit ++ tag ++ digest, .bad = "tag" },
+        .{ .source = "git", .resolved = other_host, .fields = commit ++ digest, .bad = "archive_sha256" },
+        .{ .source = "path", .resolved = "path:../demo", .fields = "archive_kind: prebuilt", .bad = "archive_kind" },
+        // An edge tag is a Git tag.
+        .{ .source = "path", .resolved = "path:../demo", .edge = range_tag, .bad = "edges.tag" },
+        .{ .source = "url", .resolved = "https://example.org/demo.tar.gz", .edge = range_tag, .bad = "edges.tag" },
+        .{ .source = "hf", .resolved = "hf://acme/demo", .fields = commit, .edge = range_tag, .bad = "edges.tag" },
+        // The location has the form of its source.
+        .{ .source = "github", .resolved = "hf://acme/demo", .fields = commit, .bad = "resolved" },
+        .{ .source = "git", .resolved = "path:../demo", .fields = commit, .bad = "resolved" },
+        .{ .source = "hf", .resolved = git, .fields = commit, .bad = "resolved" },
+        .{ .source = "url", .resolved = "path:../demo", .bad = "resolved" },
+        .{ .source = "url", .resolved = git, .bad = "resolved" },
+        .{ .source = "path", .resolved = "https://example.org/demo.tar.gz", .bad = "resolved" },
+        // A request for one commit is locked to that commit.
+        .{ .source = "github", .resolved = git, .fields = commit, .edge = other_rev, .bad = "commit" },
+        .{ .source = "hf", .resolved = "hf://acme/demo", .fields = commit, .edge = other_rev, .bad = "commit" },
+    }) |row| {
+        const text = try std.fmt.allocPrint(a,
+            \\version: 5
+            \\sections:
+            \\  cpu/linux/x86_64:
+            \\    backend: cpu
+            \\    os: linux
+            \\    arch: x86_64
+            \\    build_mode: no-build
+            \\    resolution: null
+            \\    packages:
+            \\      demo:
+            \\        kind: libs
+            \\        install_path: .quickpack/libs/demo
+            \\        base_identity_sha256: "qpk-base-inputs-v1:{s}"
+            \\        prepared_sha256: "sha256-tree-v2:{s}"
+            \\        source: {s}
+            \\        resolved: "{s}"
+            \\        {s}
+            \\        edges:
+            \\          - from: "root:app"
+            \\            {s}
+            \\
+        , .{ sha, sha, row.source, row.resolved, row.fields, row.edge });
+        defer a.free(text);
+        errdefer std.debug.print("lock:\n{s}", .{text});
+        const bad = row.bad orelse {
+            var lf = try Lockfile.decodeForReader(a, text);
+            lf.deinit();
+            continue;
+        };
+        var where: LockDiagnostic = .{};
+        try std.testing.expectError(error.InvalidLockfile, Lockfile.decodeForReaderPolicy(a, text, false, &where));
+        try std.testing.expectEqualStrings(bad, where.at.keyName().?);
+        try std.testing.expectEqualStrings("demo", where.package().?);
+        try std.testing.expect(where.at.line > 0);
+    }
 }
 
 test "Q1 distinguishes v4 locks from legacy v1, v2, and v3" {

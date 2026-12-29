@@ -12,7 +12,7 @@ pub const rows = [_]Row{
         // (`assign_lhs`, `assign_compound_lhs`, `struct_init_field_name`, `unary_address_of`).
         .id = "REP-LOC-1",
         .added_by = "binding-metadata-owner",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "src/replay.zig" },
         },

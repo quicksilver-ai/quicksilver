@@ -8,7 +8,12 @@ pub const rows = [_]Row{
     .{
         .id = "TL-1",
         .added_by = "TL-Z",
-        .scope = &.{ "packages/", "src/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
+        .except = &.{
+            .{ .path = "build.zig", .names = &.{"argv"}, .reason = root.Except.build_program },
+            .{ .path = "scripts/build_graph_audit.zig", .names = &.{"argv"}, .reason = root.Except.build_program },
+            .{ .path = "scripts/qs_aot.zig", .names = &.{ "argv", "spawn" }, .reason = root.Except.build_program },
+        },
         .owners = &.{
             .{ .path = "packages/quickpack/src/tools.zig" },
             .{ .path = "packages/quickpack/src/program.zig" },
@@ -17,16 +22,58 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "runOne" },
                 .name = "argv",
-                .count = 7,
+                .count = 6,
                 .reason = "qsrv bench starts a fresh qsrv server child per run (env HOME=<run folder>, this executable and the user's server flags), as the shared harness does",
                 .remover = "none: benchmark harness port outside quickpack",
             },
             .{
                 .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "runOne" },
                 .name = "spawn",
-                .count = 4,
-                .reason = "qsrv bench starts the server child, the threads that drain its two log pipes, the memory timeline thread, and the memory guard thread",
+                .count = 2,
+                .reason = "qsrv bench starts the memory timeline thread and the memory guard thread",
                 .remover = "none: benchmark harness port outside quickpack",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "startChild" },
+                .name = "argv",
+                .count = 3,
+                .reason = "qsrv bench and qsrv kl-eval start this same executable as their server child",
+                .remover = "none: benchmark harness port outside quickpack",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "startChild" },
+                .name = "spawn",
+                .count = 2,
+                .reason = "starts the server child and the threads that drain its two log pipes",
+                .remover = "none: benchmark harness port outside quickpack",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "Server.start" },
+                .name = "argv",
+                .count = 2,
+                .reason = "qsrv kl-eval starts this same executable as its server child",
+                .remover = "none: child process lifecycle",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/kl_eval.zig", .decl = "dumpSide" },
+                .name = "argv",
+                .count = 3,
+                .reason = "qsrv kl-eval adds --prompt-logits-dump to the flags of its server child",
+                .remover = "none: child process lifecycle",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/kl_eval_tests.zig", .decl = "runWith" },
+                .name = "argv",
+                .count = 2,
+                .reason = "test: the /bin/sh child that stands in for each qsrv",
+                .remover = "none: test-only helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/kl_eval_tests.zig", .decl = "runWith" },
+                .name = "spawn",
+                .count = 2,
+                .reason = "test: the thread of the loopback stub server, and the thread that interrupts the run",
+                .remover = "none: test-only helper",
             },
             .{
                 .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "Running" },
@@ -36,10 +83,10 @@ pub const rows = [_]Row{
                 .remover = "none: benchmark harness port outside quickpack",
             },
             .{
-                .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "healthOk" },
+                .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "exchange" },
                 .name = "spawn",
                 .count = 1,
-                .reason = "qsrv bench limits each /health poll with a watchdog thread (the harness's curl -m 2)",
+                .reason = "a watchdog thread limits each /health poll (the harness's curl -m 2) and each request of qsrv kl-eval",
                 .remover = "none: benchmark harness port outside quickpack",
             },
             .{
@@ -375,7 +422,7 @@ pub const rows = [_]Row{
     .{
         .id = "TL-2",
         .added_by = "#2028",
-        .scope = &.{ "packages/quickpack/src/", "packages/quickserve/src/" },
+        .scope = &.{ "packages/quickpack/", "packages/quickserve/" },
         .owners = &.{
             .{ .path = "packages/quickpack/src/program.zig" },
         },
@@ -446,11 +493,7 @@ test "live row TL-1: kill unauthorized process-spawn entry points" {
         try std.testing.expectEqualStrings("packages/quickpack/src/tools.zig", tl.owners[0].path);
         try std.testing.expectEqualStrings("packages/quickpack/src/program.zig", tl.owners[1].path);
         for (tl.owners) |owner| try std.testing.expect(owner.decl == null);
-        try std.testing.expectEqual(@as(usize, 4), tl.scope.len);
-        try std.testing.expectEqualStrings("packages/", tl.scope[0]);
-        try std.testing.expectEqualStrings("src/", tl.scope[1]);
-        try std.testing.expectEqualStrings("tools/zigcheck/", tl.scope[2]);
-        try std.testing.expectEqualStrings("tests/abi_facts_tests.zig", tl.scope[3]);
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{""}), tl.scope);
         const tl_rows = [_]zc.Row{tl};
 
         const bad_spawns = [_][]const u8{

@@ -37,6 +37,17 @@ pub const Allow = struct {
     remover: []const u8,
 };
 
+/// Names that a rule does not check in one file, however often they occur there. `std.Build` also covers
+/// `std.Build.Step`. Every other name in the file is still checked. A name that no longer occurs is `ZC-STALE`.
+pub const Except = struct {
+    path: []const u8,
+    names: []const []const u8,
+    reason: []const u8,
+
+    pub const build_program = "a build or CI program: it runs on the build host, and no package ships it";
+    pub const consumer_test = "a test program that uses the packages as a consumer does";
+};
+
 /// Declaration-name matcher for `names_only_in_owners`.
 pub const NameMatcher = union(enum) {
     exact: []const u8,
@@ -325,16 +336,34 @@ pub const Rule = union(enum) {
 pub const Row = struct {
     id: []const u8,
     added_by: []const u8,
-    /// Path prefixes (e.g. `"src/"`, `"packages/quickdevice/"`, `""` for entire repo).
+    /// Path prefixes. A general rule has `""`, the entire repo, and names its exceptions in `except`: a list of
+    /// folders loses a file that moves to another folder (#1644).
     scope: []const []const u8,
     owners: []const Site = &.{},
     allow: []const Allow = &.{},
+    except: []const Except = &.{},
     /// `test` blocks are skipped by default; filenames (such as `*_test.zig`) are never exempted.
     include_tests: bool = false,
     /// Advisory lint marker when the primary guarantee is a compile-time form.
     lint: bool = false,
     rule: Rule,
 };
+
+/// The one scope matcher for rows and their entries. `""` matches every path. An entry that ends in `/` matches every
+/// path below it. Any other entry matches that exact path or a path below it, never a longer name: `src/foo` does not
+/// match `src/foobar.zig`.
+pub fn pathInScope(rel_path: []const u8, scope: []const []const u8) bool {
+    for (scope) |prefix| {
+        if (prefix.len == 0) return true;
+        if (std.mem.eql(u8, rel_path, prefix)) return true;
+        if (std.mem.endsWith(u8, prefix, "/")) {
+            if (std.mem.startsWith(u8, rel_path, prefix)) return true;
+        } else if (std.mem.startsWith(u8, rel_path, prefix) and rel_path.len > prefix.len and rel_path[prefix.len] == '/') {
+            return true;
+        }
+    }
+    return false;
+}
 
 /// Single diagnostic reported as `path:line:col: ROW-ID: message [decl Foo.bar]`.
 pub const Finding = struct {
@@ -431,43 +460,40 @@ pub fn checkSource(
     return report;
 }
 
+pub const TreeOptions = struct {
+    walk: walk.WalkOptions = .{},
+    /// `root_dir` is the whole Quicksilver repository, so `MU-2` and `MLX-ATTR` run and report a missing input file.
+    /// A fixture tree passes false. It is never derived from the files found: a moved file must not turn a check off.
+    whole_repo: bool = true,
+};
+
 /// Walks `root_dir`, checks every `.zig` file against `rows` and `computed_allow`, and enforces
 /// `ZC-SCOPE` / `ZC-STALE` across the whole tree.
-pub fn checkTree(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    root_dir: []const u8,
-    rows: []const Row,
-    computed_allow: []const Allow,
-) !Report {
-    return checkTreeWithOptions(allocator, io, root_dir, .{}, rows, computed_allow);
-}
-
-/// Walks `root_dir` with explicit `walk.WalkOptions`.
 pub fn checkTreeWithOptions(
     allocator: std.mem.Allocator,
     io: std.Io,
     root_dir: []const u8,
-    opts: walk.WalkOptions,
+    opts: TreeOptions,
     rows: []const Row,
     computed_allow: []const Allow,
 ) !Report {
     var report: Report = .{};
     errdefer report.deinit(allocator);
 
-    var tree = try walk.collectTree(allocator, io, root_dir, opts, &report);
+    var tree = try walk.collectTree(allocator, io, root_dir, opts.walk, &report);
     defer tree.deinit(allocator);
 
     var state = try rules.RunState.init(allocator, rows, computed_allow);
     defer state.deinit(allocator);
+    state.each_path_entry = true;
 
     for (tree.files.items) |f| {
         try rules.checkBytes(allocator, f.rel_path, f.bytes, rows, computed_allow, &state, &report);
     }
     try state.finalize(allocator, rows, computed_allow, &report);
-    try kernel_coverage.checkRepoFiles(allocator, tree.files.items, &report);
+    if (opts.whole_repo) try kernel_coverage.checkRepoFiles(allocator, tree.files.items, &report);
     try zon_paths.checkTreeMetadata(allocator, &tree, &report);
-    try mlx_attribution.checkRepoTree(allocator, tree.files.items, tree.attr_files.items, tree.mlx_kernel_names.items, tree.all_dirs.items, &report);
+    if (opts.whole_repo) try mlx_attribution.checkRepoTree(allocator, tree.attr_files.items, tree.mlx_kernel_names.items, tree.all_dirs.items, &report);
     try vendored_json.checkMaterializedMlxServe(allocator, io, root_dir, &report);
     return report;
 }

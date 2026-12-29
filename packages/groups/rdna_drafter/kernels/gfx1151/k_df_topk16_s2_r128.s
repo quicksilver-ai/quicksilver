@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Lifted from ROCm/plasm 03a86340 (arch/gfx1201/engines/qwen4-dflash2/kernels/k_df_topk16_s2_r128.asm) for gfx1151
-// Verified: byte-exact gfx1201 roundtrip + plasm_isa.py gfx1151 verify (LLVM 19.1.1)
+// Modified from ROCm/plasm 03a86340 (gfx1151 k_df_topk16_s2_r128): strict lowest-index-wins tie-break in reduction
 .amdgcn_target "amdgcn-amd-amdhsa--gfx1151"
 .text
 .globl k_df_topk16_s2_r128
@@ -348,6 +347,10 @@ k_df_topk16_s2_r128:
   ds_bpermute_b32 v12, v10, v2
   s_waitcnt lgkmcnt(0)
   v_cmp_gt_f32_e32 vcc_lo, v11, v1
+  v_cmp_eq_f32_e64 s25, v11, v1
+  v_cmp_lt_u32_e64 s26, v12, v2
+  s_and_b32 s25, s25, s26
+  s_or_b32 vcc_lo, vcc_lo, s25
   v_cndmask_b32_e32 v1, v1, v11, vcc_lo
   v_cndmask_b32_e32 v2, v2, v12, vcc_lo
   v_xor_b32_e32 v10, 32, v22
@@ -355,6 +358,10 @@ k_df_topk16_s2_r128:
   ds_bpermute_b32 v12, v10, v2
   s_waitcnt lgkmcnt(0)
   v_cmp_gt_f32_e32 vcc_lo, v11, v1
+  v_cmp_eq_f32_e64 s25, v11, v1
+  v_cmp_lt_u32_e64 s26, v12, v2
+  s_and_b32 s25, s25, s26
+  s_or_b32 vcc_lo, vcc_lo, s25
   v_cndmask_b32_e32 v1, v1, v11, vcc_lo
   v_cndmask_b32_e32 v2, v2, v12, vcc_lo
   v_xor_b32_e32 v10, 16, v22
@@ -362,6 +369,10 @@ k_df_topk16_s2_r128:
   ds_bpermute_b32 v12, v10, v2
   s_waitcnt lgkmcnt(0)
   v_cmp_gt_f32_e32 vcc_lo, v11, v1
+  v_cmp_eq_f32_e64 s25, v11, v1
+  v_cmp_lt_u32_e64 s26, v12, v2
+  s_and_b32 s25, s25, s26
+  s_or_b32 vcc_lo, vcc_lo, s25
   v_cndmask_b32_e32 v1, v1, v11, vcc_lo
   v_cndmask_b32_e32 v2, v2, v12, vcc_lo
   v_xor_b32_e32 v10, 8, v22
@@ -369,6 +380,10 @@ k_df_topk16_s2_r128:
   ds_bpermute_b32 v12, v10, v2
   s_waitcnt lgkmcnt(0)
   v_cmp_gt_f32_e32 vcc_lo, v11, v1
+  v_cmp_eq_f32_e64 s25, v11, v1
+  v_cmp_lt_u32_e64 s26, v12, v2
+  s_and_b32 s25, s25, s26
+  s_or_b32 vcc_lo, vcc_lo, s25
   v_cndmask_b32_e32 v1, v1, v11, vcc_lo
   v_cndmask_b32_e32 v2, v2, v12, vcc_lo
   v_xor_b32_e32 v10, 4, v22
@@ -376,6 +391,10 @@ k_df_topk16_s2_r128:
   ds_bpermute_b32 v12, v10, v2
   s_waitcnt lgkmcnt(0)
   v_cmp_gt_f32_e32 vcc_lo, v11, v1
+  v_cmp_eq_f32_e64 s25, v11, v1
+  v_cmp_lt_u32_e64 s26, v12, v2
+  s_and_b32 s25, s25, s26
+  s_or_b32 vcc_lo, vcc_lo, s25
   v_cndmask_b32_e32 v1, v1, v11, vcc_lo
   v_cndmask_b32_e32 v2, v2, v12, vcc_lo
   v_cmp_eq_u32_e32 vcc_lo, 0, v21
@@ -404,24 +423,52 @@ k_df_topk16_s2_r128:
   s_waitcnt lgkmcnt(0)
   s_barrier
   v_cmp_gt_f32_e32 vcc_lo, v3, v1
+  v_cmp_eq_f32_e64 s25, v3, v1
+  v_cmp_lt_u32_e64 s26, v4, v2
+  s_and_b32 s25, s25, s26
+  s_or_b32 vcc_lo, vcc_lo, s25
   v_cndmask_b32_e32 v1, v1, v3, vcc_lo
   v_cndmask_b32_e32 v2, v2, v4, vcc_lo
   v_cmp_gt_f32_e32 vcc_lo, v5, v1
+  v_cmp_eq_f32_e64 s25, v5, v1
+  v_cmp_lt_u32_e64 s26, v6, v2
+  s_and_b32 s25, s25, s26
+  s_or_b32 vcc_lo, vcc_lo, s25
   v_cndmask_b32_e32 v1, v1, v5, vcc_lo
   v_cndmask_b32_e32 v2, v2, v6, vcc_lo
   v_cmp_gt_f32_e32 vcc_lo, v7, v1
+  v_cmp_eq_f32_e64 s25, v7, v1
+  v_cmp_lt_u32_e64 s26, v8, v2
+  s_and_b32 s25, s25, s26
+  s_or_b32 vcc_lo, vcc_lo, s25
   v_cndmask_b32_e32 v1, v1, v7, vcc_lo
   v_cndmask_b32_e32 v2, v2, v8, vcc_lo
   v_cmp_gt_f32_e32 vcc_lo, v9, v1
+  v_cmp_eq_f32_e64 s25, v9, v1
+  v_cmp_lt_u32_e64 s26, v10, v2
+  s_and_b32 s25, s25, s26
+  s_or_b32 vcc_lo, vcc_lo, s25
   v_cndmask_b32_e32 v1, v1, v9, vcc_lo
   v_cndmask_b32_e32 v2, v2, v10, vcc_lo
   v_cmp_gt_f32_e32 vcc_lo, v11, v1
+  v_cmp_eq_f32_e64 s25, v11, v1
+  v_cmp_lt_u32_e64 s26, v12, v2
+  s_and_b32 s25, s25, s26
+  s_or_b32 vcc_lo, vcc_lo, s25
   v_cndmask_b32_e32 v1, v1, v11, vcc_lo
   v_cndmask_b32_e32 v2, v2, v12, vcc_lo
   v_cmp_gt_f32_e32 vcc_lo, v13, v1
+  v_cmp_eq_f32_e64 s25, v13, v1
+  v_cmp_lt_u32_e64 s26, v14, v2
+  s_and_b32 s25, s25, s26
+  s_or_b32 vcc_lo, vcc_lo, s25
   v_cndmask_b32_e32 v1, v1, v13, vcc_lo
   v_cndmask_b32_e32 v2, v2, v14, vcc_lo
   v_cmp_gt_f32_e32 vcc_lo, v15, v1
+  v_cmp_eq_f32_e64 s25, v15, v1
+  v_cmp_lt_u32_e64 s26, v25, v2
+  s_and_b32 s25, s25, s26
+  s_or_b32 vcc_lo, vcc_lo, s25
   v_cndmask_b32_e32 v1, v1, v15, vcc_lo
   v_cndmask_b32_e32 v2, v2, v25, vcc_lo
   s_mov_b32 s21, 0xff

@@ -4,13 +4,26 @@
 const root = @import("../root.zig");
 const Row = root.Row;
 
+const graph_order = "a fixed field of a fusion graph, not the process default";
+const qmv_fast = "a local flag that selects the stock kernel `qmv_fast`, not a compile mode";
+
 pub const rows = [_]Row{
     // #562: ops take the math order as a parameter. Only the native entry points read the process
     // default, so no op and nothing the `mlx_*` ABI reaches can read it.
     .{
         .id = "MO-1",
         .added_by = "mlx-order-pin",
-        .scope = &.{ "src/", "packages/quickgroup-catalog/", "packages/quickllm/", "packages/quickmlx/", "packages/groups/llm/src/", "packages/groups/ops/src/", "packages/qs_test_support/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
+        .except = &.{
+            .{ .path = "packages/qsenv/src/qsenv.zig", .names = &.{"math_order"}, .reason = "it parses the variable" },
+            .{ .path = "packages/groups/fusion_gen_main.zig", .names = &.{"math_order"}, .reason = graph_order },
+            .{ .path = "packages/groups/fusion_zero_overhead_check.zig", .names = &.{"math_order"}, .reason = graph_order },
+            .{ .path = "packages/groups/fusion/src/gen_table.zig", .names = &.{"math_order"}, .reason = graph_order },
+            .{ .path = "packages/groups/fusion/src/graphs.zig", .names = &.{"math_order"}, .reason = graph_order },
+            .{ .path = "packages/groups/fusion/src/mlx_compiled_graphs.zig", .names = &.{"math_order"}, .reason = graph_order },
+            .{ .path = "packages/groups/fusion/src/mlx_graphs.zig", .names = &.{"math_order"}, .reason = graph_order },
+            .{ .path = "packages/groups/fusion/src/tree.zig", .names = &.{"math_order"}, .reason = graph_order },
+        },
         .owners = &.{
             .{ .path = "src/types.zig" },
             .{ .path = "src/config.zig" },
@@ -63,12 +76,16 @@ pub const rows = [_]Row{
             },
         } },
     },
-    // #562: the `mlx_*` ABI runs one order, `abi_order = .mlx`; mlx.zig cannot name another one or
+    // #562: the `mlx_*` ABI runs one order, `abi_order = .mlx`; quickmlx cannot name another one or
     // pick the fast compile mode.
     .{
         .id = "MO-2",
         .added_by = "mlx-order-pin",
-        .scope = &.{"packages/quickmlx/src/mlx.zig"},
+        .scope = &.{"packages/quickmlx/"},
+        .except = &.{
+            .{ .path = "packages/quickmlx/src/stock_gather_qmm.zig", .names = &.{"fast"}, .reason = qmv_fast },
+            .{ .path = "packages/quickmlx/src/stock_qqmm.zig", .names = &.{"fast"}, .reason = qmv_fast },
+        },
         .include_tests = false,
         .rule = .{ .names_only_in_owners = .{
             .names = &.{
@@ -82,7 +99,7 @@ pub const rows = [_]Row{
     .{
         .id = "TG-1",
         .added_by = "mlx-tg-owner",
-        .scope = &.{ "src/", "packages/quickgroup-catalog/", "packages/quickllm/", "packages/quickmlx/", "packages/groups/", "packages/qs_test_support/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/groups/ops/src/ops.zig", .decl = "mlxThreadgroupThreads" },
             .{ .path = "packages/groups/ops/src/ops.zig", .decl = "mlxThreadgroupThreadsWithMax" },
@@ -98,7 +115,7 @@ pub const rows = [_]Row{
     .{
         .id = "MM-3",
         .added_by = "math-mode-mm3",
-        .scope = &.{ "src/", "packages/", "scripts/", "build.zig", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "src/backend/math_mode.zig" },
             .{ .path = "tools/zigcheck/rows/mo.zig", .decl = "rows" },

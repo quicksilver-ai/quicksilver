@@ -163,7 +163,7 @@ pub const HttpServer = struct {
         _ = std.c.fcntl(fd, std.posix.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC));
     }
 
-    fn setFdNonBlocking(fd: std.posix.fd_t, enable: bool) error{Unexpected}!void {
+    pub fn setFdNonBlocking(fd: std.posix.fd_t, enable: bool) error{Unexpected}!void {
         const cur = std.c.fcntl(fd, std.posix.F.GETFL, @as(c_int, 0));
         if (cur < 0) return error.Unexpected;
         const mask: c_int = @intCast(@as(usize, 1) << @bitOffsetOf(std.posix.O, "NONBLOCK"));
@@ -603,13 +603,13 @@ pub const HttpServer = struct {
         self.mu.unlock(self.io);
     }
 
-    fn tracker(self: *HttpServer, client_fd: std.posix.fd_t) openai.InflightTracker {
+    fn tracker(self: *HttpServer, client: *Connection) openai.InflightTracker {
         return .{
             .ctx = @ptrCast(self),
             .register_fn = registerInflight,
             .confirm_submitted_fn = confirmSubmitted,
             .unregister_fn = unregisterInflight,
-            .client_fd = client_fd,
+            .client = client,
         };
     }
 
@@ -659,6 +659,8 @@ pub const HttpServer = struct {
             };
 
             self.handleRequest(&req, conn);
+            // The next request may already be in the read buffer, where no wait would refuse it.
+            if (conn.client_gone) return .without_answer;
             if (!req.head.keep_alive) return .after_last_answer;
             is_keep_alive = true;
         }
@@ -852,7 +854,7 @@ pub const HttpServer = struct {
             const body = readBodyOrRespond(req, conn, arena, request_body, self.config.max_body_bytes) orelse return;
             var comp_diag = diag_ctx;
             comp_diag.t_after_body_wall_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
-            openai.handleCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.config.sampling_defaults, self.tracker(conn.fd), comp_diag, self.config.prompt_logits_dump_enabled);
+            openai.handleCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.config.sampling_defaults, self.tracker(conn), comp_diag, self.config.prompt_logits_dump_enabled);
             return;
         }
 
@@ -871,7 +873,7 @@ pub const HttpServer = struct {
                 .unavailable => {
                     openai.respondError(req, arena, .{
                         .status = .not_implemented,
-                        .message = "no chat template is available for this model; use /v1/completions",
+                        .message = tokenizer.NO_CHAT_TEMPLATE,
                         .err_type = "invalid_request_error",
                         .code = "template_engine_unavailable",
                     });
@@ -881,7 +883,7 @@ pub const HttpServer = struct {
             const body = readBodyOrRespond(req, conn, arena, request_body, self.config.max_body_bytes) orelse return;
             var chat_diag = diag_ctx;
             chat_diag.t_after_body_wall_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
-            chat_completions.handleChatCompletions(req, self.io, arena, self.allocator, self.host, self.tok, chat_tpl, body, self.config.sampling_defaults, self.tracker(conn.fd), chat_diag);
+            chat_completions.handleChatCompletions(req, self.io, arena, self.allocator, self.host, self.tok, chat_tpl, body, self.config.sampling_defaults, self.tracker(conn), chat_diag);
             return;
         }
 
@@ -924,7 +926,7 @@ const BodyReadError = error{
 };
 
 /// Writes an error answer for a connection that has no parsed request. `code_json` is a JSON value.
-/// A client that does not take it is the business of `Connection`, which remembers the failed write.
+/// A client that does not take it is the business of `Connection`, which remembers that the client is gone.
 fn writeErrorAnswer(w: *std.Io.Writer, status_line: []const u8, message: []const u8, err_type: []const u8, code_json: []const u8) void {
     const body_fmt = "{{\"error\":{{\"message\":\"{s}\",\"type\":\"{s}\",\"param\":null,\"code\":{s}}}}}\n";
     const body_args = .{ message, err_type, code_json };

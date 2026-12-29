@@ -336,7 +336,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                 "qpk add: --no-install does not download '{s}', so its kind is not known; added as '{s}' (pass --kind to change it)\n",
                 .{ dep.name, dep.kind.sectionPrefix() },
             );
-        } else try applyDeclaredKind(ctx, &m, &dep, .{
+        } else try applyDeclaredKind(ctx, &gen, &m, &dep, .{
             .mode = .resolve_add,
             .explicit_ep = explicit_ep,
             .publishers = &publishers.known,
@@ -385,12 +385,12 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
 /// Reads the kind of a new dependency from its package, with the host and trusted publishers
 /// of the install that follows.
-fn applyDeclaredKind(ctx: *Ctx, m: *manifest.Manifest, dep: *manifest.DepSpec, opts: InstallOptions) !void {
-    if (!package_arg.kindNeedsFetch(dep)) return package_arg.applyDeclaredKind(ctx.gpa, ctx.io, dep, null);
+fn applyDeclaredKind(ctx: *Ctx, gen: *const activation.Generation, m: *manifest.Manifest, dep: *manifest.DepSpec, opts: InstallOptions) !void {
+    if (!package_arg.kindNeedsFetch(dep)) return package_arg.applyDeclaredKind(ctx.gpa, ctx.io, gen, dep, null);
     var rc = try target_context.resolveTargetContext(ctx.gpa, ctx.io, ctx.cli_env.targetEnv(), m, opts.explicit_ep, opts.explicit_dev);
     defer rc.deinit(ctx.gpa);
     const triple = rc.triple();
-    try package_arg.applyDeclaredKind(ctx.gpa, ctx.io, dep, .{
+    try package_arg.applyDeclaredKind(ctx.gpa, ctx.io, gen, dep, .{
         // `qpk install` refuses a branch, tag or range without a lock, so it must not fetch one here.
         .allow_resolution = opts.mode != .install,
         .target_triple = triple,
@@ -970,7 +970,7 @@ fn runInstallWithGen(
                 if (entry.release_range != null) short_name_resolves = true;
             } else {
                 _ = manifest_edit.startFromDeclaredKind(m, &dep);
-                try applyDeclaredKind(ctx, m, &dep, opts);
+                try applyDeclaredKind(ctx, gen, m, &dep, opts);
             }
             if ((try names.getOrPut(allocator, dep.name)).found_existing) return error.DuplicateDependency;
             try filter_names.append(allocator, dep.name);
@@ -1302,7 +1302,9 @@ fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     if (adapted.language) |l| std.debug.print(", language={s}", .{l});
     std.debug.print("\n", .{});
 
-    if (adapted.synthesized_yaml) |yaml_text| {
+    if (adapted.manifest) |*m| {
+        const yaml_text = try m.fileTextAlloc(allocator);
+        defer allocator.free(yaml_text);
         if (write_manifest) {
             const clean_dir = std.mem.trimEnd(u8, dir, "/");
             try activation.checkpoint("pause:before-manifest-create");
@@ -1321,10 +1323,16 @@ fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                     adapt_lock = try project_lock.acquireWrite(allocator, target_d.fd, fetcher.HISTORY_DIR, hist_disp);
                 }
             }
-            // Only an overlay replaces an existing manifest.
-            if (!try adapter.writeStandaloneManifest(allocator, dir, yaml_text, loaded_ov != null)) {
-                printNativeManifest(dir);
-                return;
+            if (!try adapter.writeStandaloneManifest(allocator, dir, yaml_text)) {
+                if (loaded_ov == null) {
+                    printNativeManifest(dir);
+                    return;
+                }
+                std.debug.print(
+                    "qpk adapt: '{s}' already has a '{s}', and it is not replaced; run the command without --write to see the new one, or remove the file first\n",
+                    .{ dir, manifest.MANIFEST_FILE },
+                );
+                return error.AlreadyExists;
             }
             std.debug.print("qpk adapt: wrote '{s}/{s}' (adapter={s})\n", .{
                 clean_dir,
@@ -4370,6 +4378,9 @@ fn cmdVersion(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 fn cmdGc(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const dry = parsed.has("--dry-run");
     const report = try history.collect(ctx.gpa, ctx.io, dry, ctx.cli_env.homeEnv(), ctx.global_dir);
+    if (report.leftovers > 0) {
+        std.debug.print("qpk gc: {s} {d} leftover(s) of stopped commands\n", .{ if (dry) "would remove" else "removed", report.leftovers });
+    }
     std.debug.print("qpk gc: eligible={d} removed={d} kept={d}\n", .{ report.eligible, report.removed, report.kept });
 }
 
@@ -4521,7 +4532,7 @@ fn cmdClean(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             else => return err,
         };
     }
-    try activation.Generation.clearProject(ctx.gpa, ctx.io, fetcher.pkg_journal_cfg);
+    try activation.Generation.clearProject(ctx.gpa, ctx.io, fetcher.writeJournalCfg(ctx.cli_env.homeEnv()));
     if (user_scope_gdir) |gdir| {
         if (!marked) try fetcher.afterCommit(bin_links.markBinsDirty(ctx.gpa, gdir), "could not mark the command links for repair", "qpk clean -g");
         try activation.checkpoint("pause:clean-before-links");

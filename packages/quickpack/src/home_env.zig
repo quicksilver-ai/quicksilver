@@ -32,60 +32,129 @@ pub fn shouldSkipPathModify(env: HomeEnv, cli_no_modify_path: bool) bool {
     }
     return true;
 }
-pub fn quickpackHomeOptional(allocator: Allocator, env: HomeEnv) Allocator.Error!?[]u8 {
+/// The one spelling of the home that every reader and writer uses. `..` is refused: behind a link or a
+/// missing folder it can mean another place later than now.
+pub fn quickpackHomeOptional(allocator: Allocator, env: HomeEnv) error{ InvalidHome, OutOfMemory }!?[]u8 {
     if (env.quickpack_home) |h| {
-        if (h.len > 0) return try allocator.dupe(u8, h);
+        if (h.len > 0) return try cleanHomePath(allocator, h);
     }
     const home = env.home orelse return null;
     if (home.len == 0) return null;
     return try store.storeRootPath(allocator, home);
 }
 
-pub fn quickpackHome(allocator: Allocator, env: HomeEnv) error{ HomeNotSet, OutOfMemory }![]u8 {
+/// `path` without `//`, `.` and a slash at the end.
+fn cleanHomePath(allocator: Allocator, path: []const u8) error{ InvalidHome, OutOfMemory }![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    if (path[0] == '/') try out.append(allocator, '/');
+    var parts = std.mem.tokenizeScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, ".")) continue;
+        if (std.mem.eql(u8, part, "..")) {
+            std.debug.print("qpk: QUICKPACK_HOME is '{s}'; write this path without '..'\n", .{path});
+            return error.InvalidHome;
+        }
+        if (out.items.len > 0 and out.items[out.items.len - 1] != '/') try out.append(allocator, '/');
+        try out.appendSlice(allocator, part);
+    }
+    if (out.items.len == 0) try out.append(allocator, '.');
+    return out.toOwnedSlice(allocator);
+}
+
+pub fn quickpackHome(allocator: Allocator, env: HomeEnv) error{ HomeNotSet, InvalidHome, OutOfMemory }![]u8 {
     return (try quickpackHomeOptional(allocator, env)) orelse return error.HomeNotSet;
 }
 
-/// `path` without links. The part that does not exist yet stays as it is.
-fn realPathOfMaybeNew(a: Allocator, path: []const u8) Allocator.Error![]const u8 {
-    const whole = std.mem.trimEnd(u8, path, "/");
+const MAX_LINKS = 32;
+
+/// `path` without links, also without a link to a folder that does not exist yet. The part that does
+/// not exist yet stays as it is.
+fn realPathOfMaybeNew(a: Allocator, path: []const u8) ![]const u8 {
+    var whole = std.mem.trimEnd(u8, path, "/");
     var head = whole;
-    while (head.len > 0) : (head = std.fs.path.dirname(head) orelse "") {
-        const real = (try fsopen.canonicalPathBestEffort(a, head)) orelse continue;
-        return std.fmt.allocPrint(a, "{s}{s}", .{ std.mem.trimEnd(u8, real, "/"), whole[head.len..] });
+    var links: usize = 0;
+    while (head.len > 0) {
+        const parent = std.fs.path.dirname(head) orelse "";
+        if (try fsopen.canonicalPathBestEffort(a, head)) |real| {
+            const rest = std.mem.trimStart(u8, whole[head.len..], "/");
+            if (rest.len == 0) return real;
+            return std.fmt.allocPrint(a, "{s}/{s}", .{ std.mem.trimEnd(u8, real, "/"), rest });
+        }
+        const st = try fsopen.statAnyOptional(a, fsopen.CWD, head, .{ .source = .typed, .max_bytes = 0 });
+        if (st == null or st.?.kind != .symlink) {
+            head = parent;
+            continue;
+        }
+        links += 1;
+        if (links > MAX_LINKS) return error.InvalidHome;
+        const target = try fsopen.readLinkAt(a, fsopen.CWD, head);
+        const from = if (std.fs.path.isAbsolute(target)) "" else try std.fmt.allocPrint(a, "{s}/", .{parent});
+        whole = try std.fmt.allocPrint(a, "{s}{s}{s}", .{ from, std.mem.trimEnd(u8, target, "/"), whole[head.len..] });
+        head = whole;
     }
     return whole;
 }
 
-/// Every command that changes a project replaces or removes `.quickpack` of the current folder. This
-/// refuses the folder if its `.quickpack` is the qpk home or holds it: the shared store, the user's
-/// packages and the approvals would be lost (#1992). It compares the folders, so a link does not help.
-pub fn refuseQpkHomeAsProject(allocator: Allocator, env: HomeEnv) !void {
+pub const ProjectStore = union(enum) {
+    existing: fsopen.Stat,
+    /// The absolute path of a store that does not exist yet.
+    missing: []const u8,
+};
+
+/// True if the home of `env` is the folder `project_store`, or lies in it. It compares the folders
+/// themselves. For a store that does not exist yet it compares the parent folder, and the name without
+/// regard to letter case, because the disk may do the same.
+pub fn homeIsIn(allocator: Allocator, env: HomeEnv, project_store: ProjectStore) !bool {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const home = (try quickpackHomeOptional(a, env)) orelse return;
-    if (!std.fs.path.isAbsolute(home)) return;
-
-    const policy: fsopen.Policy = .{ .source = .typed, .max_bytes = 0 };
-    const cwd = (try fsopen.canonicalPathBestEffort(a, ".")) orelse return error.IoFailed;
-    const live = try store.storeRootPath(a, cwd);
-    const live_st = try fsopen.statAnyOptional(a, fsopen.CWD, live, policy);
+    const home = (try quickpackHomeOptional(a, env)) orelse return false;
+    if (!std.fs.path.isAbsolute(home)) return false;
 
     var at: ?[]const u8 = try realPathOfMaybeNew(a, home);
     while (at) |dir| : (at = std.fs.path.dirname(dir)) {
         if (dir.len <= 1) break;
-        const same = std.mem.eql(u8, dir, live) or blk: {
-            const want = live_st orelse break :blk false;
-            const st = (try fsopen.statAnyOptional(a, fsopen.CWD, dir, policy)) orelse break :blk false;
-            break :blk st.dev == want.dev and st.ino == want.ino;
-        };
-        if (!same) continue;
-        std.debug.print(
-            "qpk: '{s}' is the folder of qpk itself, or holds it (QUICKPACK_HOME is '{s}'), so this folder cannot be a project; go to your project's folder\n",
-            .{ live, home },
-        );
-        return error.QpkHomeInProject;
+        const st = try statFolder(a, dir);
+        switch (project_store) {
+            .existing => |want| if (st) |have| {
+                if (sameFolder(have, want)) return true;
+            },
+            .missing => |path| if (st == null and std.ascii.eqlIgnoreCase(std.fs.path.basename(dir), std.fs.path.basename(path))) {
+                const have = try statFolder(a, std.fs.path.dirname(dir) orelse "/") orelse continue;
+                const want = try statFolder(a, std.fs.path.dirname(path) orelse "/") orelse continue;
+                if (sameFolder(have, want)) return true;
+            },
+        }
     }
+    return false;
+}
+
+fn statFolder(a: Allocator, path: []const u8) !?fsopen.Stat {
+    // The root has no parent to look it up in.
+    if (std.mem.eql(u8, path, "/")) return try fsopen.statNoFollow(a, fsopen.CWD, path);
+    return fsopen.statAnyOptional(a, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 0 });
+}
+
+fn sameFolder(x: fsopen.Stat, y: fsopen.Stat) bool {
+    return x.dev == y.dev and x.ino == y.ino;
+}
+
+/// Refuses the current folder as a project if its `.quickpack` is the qpk home or holds it, before any
+/// work (#1992). `activation.refuseHomeFolder` looks again when `.quickpack` is replaced or removed.
+pub fn refuseQpkHomeAsProject(allocator: Allocator, env: HomeEnv) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = (try fsopen.canonicalPathBestEffort(a, ".")) orelse return error.IoFailed;
+    const live = try store.storeRootPath(a, cwd);
+    const project_store: ProjectStore = if (try statFolder(a, live)) |st| .{ .existing = st } else .{ .missing = live };
+    if (!try homeIsIn(a, env, project_store)) return;
+    std.debug.print(
+        "qpk: '{s}' is the folder of qpk itself, or holds it (QUICKPACK_HOME is '{s}'), so this folder cannot be a project; go to your project's folder\n",
+        .{ live, (try quickpackHomeOptional(a, env)) orelse "" },
+    );
+    return error.QpkHomeInProject;
 }
 
 /// Single owner for "where user commands go" (shared rule with `scripts/install-qpk.sh`):
@@ -125,7 +194,7 @@ pub fn qpkConfigDir(allocator: Allocator, env: HomeEnv) error{ HomeNotSet, OutOf
     return (try qpkConfigDirOptional(allocator, env)) orelse return error.HomeNotSet;
 }
 
-test "error-path: realPathOfMaybeNew, refuseQpkHomeAsProject" {
+test "error-path: cleanHomePath, realPathOfMaybeNew, homeIsIn, statFolder, refuseQpkHomeAsProject" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -141,16 +210,45 @@ test "error-path: realPathOfMaybeNew, refuseQpkHomeAsProject" {
     try std.testing.expectError(error.QpkHomeInProject, refuseQpkHomeAsProject(a, .{ .home = cwd }));
     try std.testing.expectError(error.QpkHomeInProject, refuseQpkHomeAsProject(a, .{ .quickpack_home = inside }));
     try refuseQpkHomeAsProject(a, .{});
+    for ([_][2][]const u8{ .{ "//a/./b//", "/a/b" }, .{ "a/b", "a/b" }, .{ "./", "." }, .{ "/", "/" }, .{ "/a..b/...", "/a..b/..." } }) |row| {
+        const clean = try cleanHomePath(a, row[0]);
+        defer a.free(clean);
+        try std.testing.expectEqualStrings(row[1], clean);
+    }
+    try std.testing.expectError(error.InvalidHome, cleanHomePath(a, "/a/../b"));
+
+    // Links that never end.
+    try fsopen.createSymlinkAtZ(tmp.dir.handle, "loop", "loop");
+    const loop = try std.fmt.allocPrint(a, "{s}/.zig-cache/tmp/{s}/loop", .{ cwd, &tmp.sub_path });
+    defer a.free(loop);
+    try std.testing.expectError(error.InvalidHome, homeIsIn(a, .{ .quickpack_home = loop }, .{ .missing = live }));
+    // A project in the root folder.
+    try std.testing.expect(try homeIsIn(a, .{ .quickpack_home = "/.Quickpack-of-a-test/sub" }, .{ .missing = "/.quickpack-of-a-test" }));
     const runs = try qsgate.run(struct {
         fn body(gate: Allocator, home: []const u8) !void {
             var arena = std.heap.ArenaAllocator.init(gate);
             defer arena.deinit();
             const real = try realPathOfMaybeNew(arena.allocator(), home);
             try std.testing.expectEqualStrings(std.mem.trimEnd(u8, home, "/"), real);
+            try std.testing.expectEqualStrings(real, try cleanHomePath(arena.allocator(), home));
+            const root = (try statFolder(arena.allocator(), "/")).?;
+            try std.testing.expect(!try homeIsIn(gate, .{ .quickpack_home = home }, .{ .existing = root }));
+            try std.testing.expect(!try homeIsIn(gate, .{ .quickpack_home = home }, .{ .missing = "/.quickpack" }));
             try refuseQpkHomeAsProject(gate, .{ .quickpack_home = home });
         }
     }.body, .{outside});
     try std.testing.expect(runs >= 2);
+}
+
+test "home: a missing folder in the root folder is not looked up in the current folder (#2036)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The current folder has a `.zig-cache`, the root folder has none.
+    const here = (try statFolder(a, ".zig-cache")).?;
+    try std.testing.expect(try statFolder(a, "/.zig-cache") == null);
+    try std.testing.expect(!try homeIsIn(a, .{ .quickpack_home = "/.zig-cache" }, .{ .existing = here }));
+    try std.testing.expect(!try homeIsIn(a, .{ .quickpack_home = "/.zig-cache/sub" }, .{ .existing = here }));
 }
 
 test "error-path: quickpackHomeOptional, quickpackHome, commandBinDirOptional, commandBinDir, qpkConfigDirOptional, qpkConfigDir" {

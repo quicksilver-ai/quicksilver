@@ -241,7 +241,22 @@ pub const rows = [_]Row{
     .{
         .id = "FS-1",
         .added_by = "fsopen",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
+        .except = &.{
+            .{ .path = "build.zig", .names = &.{ "openDirAbsolute", "realPathFileAlloc", "statFile" }, .reason = root.Except.build_program },
+            .{ .path = "scripts/build_graph_audit.zig", .names = &.{ "readFileAlloc", "realPathFileAlloc" }, .reason = root.Except.build_program },
+            .{ .path = "scripts/emit_audit_scope.zig", .names = &.{ "openDirAbsolute", "writeFile" }, .reason = root.Except.build_program },
+            .{
+                .path = "scripts/metal_flatten.zig",
+                .names = &.{ "access", "createDirPath", "createFile", "readFileAlloc", "writeFile" },
+                .reason = root.Except.build_program,
+            },
+            .{
+                .path = "scripts/qs_aot.zig",
+                .names = &.{ "createDir", "createDirPath", "createFile", "deleteFile", "deleteTree", "readFileAlloc", "realPathFileAlloc", "rename" },
+                .reason = root.Except.build_program,
+            },
+        },
         .owners = &.{
             .{ .path = "packages/fsopen/src/fsopen.zig" },
         },
@@ -653,6 +668,27 @@ pub const rows = [_]Row{
                 .remover = "none: test-only helper",
             },
             .{
+                .site = .{ .path = "packages/quickserve/src/kl_eval_tests.zig", .decl = "Dir.write" },
+                .name = "writeFile",
+                .count = 1,
+                .reason = "test helper outside test block in test suite file",
+                .remover = "none: test-only helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/kl_eval_tests.zig", .decl = "runWith" },
+                .name = "createDirPath",
+                .count = 2,
+                .reason = "test helper outside test block in test suite file",
+                .remover = "none: test-only helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/kl_eval_tests.zig", .decl = "runWith" },
+                .name = "readFileAlloc",
+                .count = 1,
+                .reason = "test helper outside test block in test suite file",
+                .remover = "none: test-only helper",
+            },
+            .{
                 .site = .{ .path = "tests/abi_facts_tests.zig", .decl = "readManifestVersion" },
                 .name = "readFileAlloc",
                 .count = 1,
@@ -839,7 +875,12 @@ pub const rows = [_]Row{
     .{
         .id = "FS-2",
         .added_by = "fsopen",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
+        .except = &.{
+            .{ .path = "scripts/emit_audit_scope.zig", .names = &.{"openDir"}, .reason = root.Except.build_program },
+            .{ .path = "scripts/metal_flatten.zig", .names = &.{"openDir"}, .reason = root.Except.build_program },
+            .{ .path = "scripts/qs_aot.zig", .names = &.{ "openDir", "openFile" }, .reason = root.Except.build_program },
+        },
         .owners = &.{
             .{ .path = "packages/fsopen/src/fsopen.zig" },
         },
@@ -868,6 +909,13 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/tools_tests.zig", .decl = "SteppedGit.follow" },
                 .name = "openFile",
+                .count = 1,
+                .reason = "test helper outside test block in test suite file",
+                .remover = "none: test-only helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/kl_eval_tests.zig", .decl = "runWith" },
+                .name = "openDir",
                 .count = 1,
                 .reason = "test helper outside test block in test suite file",
                 .remover = "none: test-only helper",
@@ -912,7 +960,7 @@ pub const rows = [_]Row{
     .{
         .id = "FS-D",
         .added_by = "fsopen",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/fsopen/src/fsopen.zig" },
         },
@@ -1247,6 +1295,20 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
+                .site = .{ .path = "packages/quickserve/src/kl_eval.zig", .decl = "loadText" },
+                .name = "typed",
+                .count = 1,
+                .reason = "CLI --prompt-file of qsrv kl-eval",
+                .remover = "none: audited typed source",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/kl_eval.zig", .decl = "writeNewFile" },
+                .name = "output",
+                .count = 1,
+                .reason = "the folder of the explicit --out file of qsrv kl-eval",
+                .remover = "none: audited output source",
+            },
+            .{
                 .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "ModelDir.open" },
                 .name = "typed",
                 .count = 1,
@@ -1450,7 +1512,7 @@ pub const rows = [_]Row{
                 .remover = "none: audited output source",
             },
             .{
-                .site = .{ .path = "packages/quickengine/src/logits_dump.zig", .decl = "readAllAlloc" },
+                .site = .{ .path = "packages/quickengine/src/logits_dump.zig", .decl = "RowReader.open" },
                 .name = "output",
                 .count = 1,
                 .reason = "single-owner KLD diagnostic prompt-logits dump reader (refuses symlink leaf)",
@@ -1488,7 +1550,41 @@ pub const rows = [_]Row{
     .{
         .id = "FS-N",
         .added_by = "fsopen-755",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
+        .except = &.{
+            .{
+                .path = "build.zig",
+                .names = &.{ "std.Build", "std.Io.Dir.cwd", "std.Io.Dir.openDirAbsolute" },
+                .reason = root.Except.build_program,
+            },
+            .{
+                .path = "scripts/build_graph_audit.zig",
+                .names = &.{ "std.Build", "std.HashMapUnmanaged", "std.Io.Dir.cwd" },
+                .reason = root.Except.build_program,
+            },
+            .{
+                .path = "scripts/ci/filtered_test_runner.zig",
+                .names = &.{ "std.debug.dumpErrorReturnTrace", "std.process.Init.Minimal", "std.testing" },
+                .reason = "a test runner: it takes the place of the one in std",
+            },
+            .{
+                .path = "scripts/ci/gpu_test_runner.zig",
+                .names = &.{
+                    "std.Io.File",                    "std.Io.Threaded",          "std.Options",
+                    "std.debug.dumpErrorReturnTrace", "std.process.Init.Minimal", "std.testing",
+                    "std.zig.Server",
+                },
+                .reason = "a test runner: it takes the place of the one in std",
+            },
+            .{ .path = "scripts/emit_audit_scope.zig", .names = &.{"std.Io.Dir"}, .reason = root.Except.build_program },
+            .{ .path = "scripts/metal_flatten.zig", .names = &.{"std.Io.Dir"}, .reason = root.Except.build_program },
+            .{
+                .path = "scripts/qs_aot.zig",
+                .names = &.{ "std.Io.Dir", "std.Io.File", "std.c.getpid", "std.posix.Stat", "std.posix.system.fstat", "std.process.RunResult" },
+                .reason = root.Except.build_program,
+            },
+            .{ .path = "tests/consumer/build.zig", .names = &.{"std.Build"}, .reason = root.Except.consumer_test },
+        },
         .owners = &.{
             .{ .path = "packages/fsopen/src/fsopen.zig" },
         },
@@ -2405,11 +2501,11 @@ pub const rows = [_]Row{
                 .remover = "none: child process lifecycle",
             },
             .{
-                .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "healthOk" },
+                .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "exchange" },
                 .name = "std.Io.net.IpAddress",
                 .count = 1,
                 .allow_type = true,
-                .reason = "qsrv bench polls its own server child's /health on loopback (the harness's ready rule)",
+                .reason = "polls the own server child's /health (the harness's ready rule) and sends the requests of qsrv kl-eval, on loopback",
                 .remover = "none: network socket transport",
             },
             .{
@@ -2436,10 +2532,10 @@ pub const rows = [_]Row{
                 .remover = "none: test-only process control",
             },
             .{
-                .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "finishRun" },
+                .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "Running.stop" },
                 .name = "std.posix.kill",
                 .count = 2,
-                .reason = "qsrv bench stops its own server child with SIGTERM so the server drains and logs its request line, and SIGKILL after 60 s as run1 does",
+                .reason = "qsrv bench and qsrv kl-eval stop their own server child with SIGTERM so the server drains and logs its request line, and SIGKILL after 60 s as run1 does",
                 .remover = "none: child process lifecycle",
             },
             .{
@@ -2458,11 +2554,11 @@ pub const rows = [_]Row{
                 .remover = "none: network socket transport",
             },
             .{
-                .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "runOne" },
+                .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "startChild" },
                 .name = "std.Io.File",
                 .count = 1,
                 .allow_type = true,
-                .reason = "qsrv bench hands its server child's two log pipes to the drain threads (no file path)",
+                .reason = "hands the server child's two log pipes to the drain threads (no file path)",
                 .remover = "none: child process pipe",
             },
             .{
@@ -2501,6 +2597,52 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "test: one loopback connection that ends the stub server's wait",
                 .remover = "none: network socket transport",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/kl_eval_tests.zig", .decl = "Dir" },
+                .name = "std.testing.TmpDir",
+                .count = 1,
+                .allow_type = true,
+                .reason = "test helper outside test block in test suite file",
+                .remover = "none: test-only helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/kl_eval_tests.zig", .decl = "Dir.init" },
+                .name = "std.testing.tmpDir",
+                .count = 1,
+                .reason = "test helper outside test block in test suite file",
+                .remover = "none: test-only helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/kl_eval_tests.zig", .decl = "Http" },
+                .name = "std.Io.net.Server",
+                .count = 1,
+                .allow_type = true,
+                .reason = "test: the loopback stub server that stands in for the HTTP side of both qsrv children",
+                .remover = "none: test-only helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/kl_eval_tests.zig", .decl = "Http.answer" },
+                .name = "std.Io.net.Stream",
+                .count = 1,
+                .allow_type = true,
+                .reason = "test: the loopback stub server that stands in for the HTTP side of both qsrv children",
+                .remover = "none: test-only helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/kl_eval_tests.zig", .decl = "runWith" },
+                .name = "std.Io.net.IpAddress",
+                .count = 2,
+                .allow_type = true,
+                .reason = "test: the address of the loopback stub server, and one connection that ends its wait",
+                .remover = "none: test-only helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/kl_eval_tests.zig", .decl = "runWith" },
+                .name = "std.posix.kill",
+                .count = 1,
+                .reason = "test: asks whether the child still runs after qsrv kl-eval has ended",
+                .remover = "none: test-only helper",
             },
             .{
                 .site = .{ .path = "packages/quickserve/src/http_server.zig", .decl = "HttpServer.bind" },
@@ -2640,14 +2782,21 @@ pub const rows = [_]Row{
                 .remover = "none: test-only helper",
             },
             .{
-                .site = .{ .path = "packages/quickserve/src/tests.zig", .decl = "ConnClient.sendUntilBlocked" },
-                .name = "std.c.send",
+                .site = .{ .path = "packages/quickserve/src/tests.zig", .decl = "ConnPair.open" },
+                .name = "std.c.socketpair",
                 .count = 1,
-                .reason = "test: loopback client socket",
+                .reason = "test: a connection without a server",
                 .remover = "none: test-only helper",
             },
             .{
-                .site = .{ .path = "packages/quickserve/src/stream_bridge.zig", .decl = "RequestBridge.isClientDisconnected" },
+                .site = .{ .path = "packages/quickserve/src/tests.zig", .decl = "ConnPair.fill" },
+                .name = "std.c.send",
+                .count = 1,
+                .reason = "test: a connection without a server",
+                .remover = "none: test-only helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/connection.zig", .decl = "Connection.socketIsClosed" },
                 .name = "std.c.recv",
                 .count = 1,
                 .reason = "non-blocking MSG_PEEK disconnect probe on active client socket (#1618)",
@@ -3265,11 +3414,7 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
         try std.testing.expectEqualStrings("packages/fsopen/src/fsopen.zig", row.owners[0].path);
         try std.testing.expect(row.owners[0].decl == null);
         try std.testing.expect(!row.include_tests);
-        try std.testing.expectEqual(@as(usize, 4), row.scope.len);
-        try std.testing.expectEqualStrings("src/", row.scope[0]);
-        try std.testing.expectEqualStrings("packages/", row.scope[1]);
-        try std.testing.expectEqualStrings("tools/zigcheck/", row.scope[2]);
-        try std.testing.expectEqualStrings("tests/abi_facts_tests.zig", row.scope[3]);
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{""}), row.scope);
         for (row.allow) |al| {
             try std.testing.expect(al.name != null and al.name.?.len > 0);
             try std.testing.expect(al.count >= 1);

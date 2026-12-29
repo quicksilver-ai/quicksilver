@@ -58,8 +58,18 @@ const ModelManifest = struct {
     unicode_chunk_sha256s: []const []const u8,
 };
 
+/// A pack with `tiktoken.model` and without a chat template (#2079).
+const TiktokenManifest = struct {
+    name: []const u8,
+    model_dir: []const u8,
+    encode_cases: []const EncodeCase,
+    decode_stream_cases: []const DecodeStreamCase,
+    unicode_chunk_sha256s: []const []const u8,
+};
+
 const GoldenManifest = struct {
     models: []const ModelManifest,
+    tiktoken_model: TiktokenManifest,
     refusal_cases: []const RefusalCase,
 };
 
@@ -155,6 +165,54 @@ test "quicktok golden: full Unicode sweep, D10 refusals, and real HF model repla
         defer gpa.free(resolved_gguf_dir);
         try verifyModelDir(io, gpa, m, resolved_gguf_dir);
     }
+
+    const tm = parsed.value.tiktoken_model;
+    errdefer std.debug.print("{s}\n", .{tm.name});
+    try std.testing.expect(tm.encode_cases.len > 0 and tm.decode_stream_cases.len > 0);
+    try std.testing.expectEqual(@as(usize, 543), tm.unicode_chunk_sha256s.len);
+    const tiktoken_dir = try resolveModelDirAlloc(gpa, opts.golden_manifest_path, tm.model_dir);
+    defer gpa.free(tiktoken_dir);
+    var tiktoken_tok = try qt.Tokenizer.openModelDir(io, gpa, tiktoken_dir);
+    defer tiktoken_tok.deinit();
+    try verifyTokenizer(gpa, &tiktoken_tok, tm);
+}
+
+/// `m` is a `ModelManifest` or a `TiktokenManifest`.
+fn verifyTokenizer(gpa: std.mem.Allocator, tok: *const qt.Tokenizer, m: anytype) !void {
+    // 1. Replay all 4-mode encode goldens.
+    for (m.encode_cases) |ec| {
+        const got_ids = try tok.encodeAlloc(gpa, ec.text, .{
+            .add_special_tokens = ec.add_special_tokens,
+            .encode_special_tokens = ec.encode_special_tokens,
+        });
+        defer gpa.free(got_ids);
+        try std.testing.expectEqualSlices(u32, ec.ids, got_ids);
+    }
+
+    // 2. Replay full 1,112,064 Unicode scalar sweep natively (543 chunks x 2048).
+    for (m.unicode_chunk_sha256s, 0..) |expected_hex, chunk_idx| {
+        const chunk = (try buildUnicodeChunkText(gpa, chunk_idx)) orelse return error.TestUnexpectedResult;
+        defer gpa.free(chunk);
+        const got_ids = try tok.encodeAlloc(gpa, chunk, .{
+            .add_special_tokens = false,
+            .encode_special_tokens = false,
+        });
+        defer gpa.free(got_ids);
+        const got_hex = hashU32SliceLeHex(got_ids);
+        try std.testing.expectEqualStrings(expected_hex, &got_hex);
+    }
+
+    // 3. Replay all DecodeStream step-by-step goldens.
+    for (m.decode_stream_cases) |dc| {
+        try std.testing.expectEqual(dc.ids.len, dc.deltas.len);
+        var stream = try tok.newDecodeStream(dc.skip_special_tokens);
+        defer stream.deinit();
+        for (dc.ids, dc.deltas) |tid, expected_delta| {
+            const got_opt = try stream.step(tid);
+            const got = got_opt orelse "";
+            try std.testing.expectEqualStrings(expected_delta, got);
+        }
+    }
 }
 
 fn verifyModelDir(io: std.Io, gpa: std.mem.Allocator, m: ModelManifest, resolved_dir: []const u8) !void {
@@ -165,40 +223,7 @@ fn verifyModelDir(io: std.Io, gpa: std.mem.Allocator, m: ModelManifest, resolved
         var tpl = try qt.Template.openModelDir(gpa, resolved_dir, null);
         defer tpl.deinit();
 
-        // 1. Replay all 4-mode encode goldens.
-        for (m.encode_cases) |ec| {
-            const got_ids = try tok.encodeAlloc(gpa, ec.text, .{
-                .add_special_tokens = ec.add_special_tokens,
-                .encode_special_tokens = ec.encode_special_tokens,
-            });
-            defer gpa.free(got_ids);
-            try std.testing.expectEqualSlices(u32, ec.ids, got_ids);
-        }
-
-        // 2. Replay full 1,112,064 Unicode scalar sweep natively (543 chunks x 2048).
-        for (m.unicode_chunk_sha256s, 0..) |expected_hex, chunk_idx| {
-            const chunk = (try buildUnicodeChunkText(gpa, chunk_idx)) orelse return error.TestUnexpectedResult;
-            defer gpa.free(chunk);
-            const got_ids = try tok.encodeAlloc(gpa, chunk, .{
-                .add_special_tokens = false,
-                .encode_special_tokens = false,
-            });
-            defer gpa.free(got_ids);
-            const got_hex = hashU32SliceLeHex(got_ids);
-            try std.testing.expectEqualStrings(expected_hex, &got_hex);
-        }
-
-        // 3. Replay all DecodeStream step-by-step goldens.
-        for (m.decode_stream_cases) |dc| {
-            try std.testing.expectEqual(dc.ids.len, dc.deltas.len);
-            var stream = try tok.newDecodeStream(dc.skip_special_tokens);
-            defer stream.deinit();
-            for (dc.ids, dc.deltas) |tid, expected_delta| {
-                const got_opt = try stream.step(tid);
-                const got = got_opt orelse "";
-                try std.testing.expectEqualStrings(expected_delta, got);
-            }
-        }
+        try verifyTokenizer(gpa, &tok, m);
 
         // 4. Replay all chat template cases (D10 normalize -> renderSpansAlloc -> encodeSpansAlloc)
         //    proving token-for-token parity with HF goldens across every real golden model (#1617).
@@ -238,10 +263,10 @@ fn verifyModelDir(io: std.Io, gpa: std.mem.Allocator, m: ModelManifest, resolved
                         .case_name = "user_tool_response_wrapped",
                         .reason = "user message carries literal <tool_response>\\nres\\n</tool_response>; .input origin blocks non-whitespace special:false added tokens 151665/151666 (#1617)",
                         .expected_ids = &.{
-                            151644, 872,   198,   26172, 151645, 198,    151644, 77091, 198,    48853,
-                            151645, 198,   151644, 872,   198,   27,     14172,  9655,  397,    416,
-                            198,    522,   14172, 9655,  29,     151645, 198,    151644, 77091, 198,
-                            151667, 271,   151668, 271,  19357,  151645, 198,
+                            151644, 872, 198,    26172, 151645, 198,    151644, 77091,  198,   48853,
+                            151645, 198, 151644, 872,   198,    27,     14172,  9655,   397,   416,
+                            198,    522, 14172,  9655,  29,     151645, 198,    151644, 77091, 198,
+                            151667, 271, 151668, 271,   19357,  151645, 198,
                         },
                     },
                     .{
@@ -249,10 +274,10 @@ fn verifyModelDir(io: std.Io, gpa: std.mem.Allocator, m: ModelManifest, resolved
                         .case_name = "user_tool_response_wrapped",
                         .reason = "user message carries literal <tool_response>\\nres\\n</tool_response>; .input origin blocks non-whitespace special:false added tokens 248066/248067 (#1617)",
                         .expected_ids = &.{
-                            248045, 846,   198,    25337,  248046, 198,    248045, 74455, 198,    248068,
-                            271,    248069, 271,   47218,  248046, 198,    248045, 846,   198,    27,
-                            13766,  9367,  29,     198,    408,    198,    510,    13766, 9367,   29,
-                            248046, 198,   248045, 74455,  198,    248068, 271,    248069, 271,   18770,
+                            248045, 846,    198,    25337, 248046, 198,    248045, 74455,  198,  248068,
+                            271,    248069, 271,    47218, 248046, 198,    248045, 846,    198,  27,
+                            13766,  9367,   29,     198,   408,    198,    510,    13766,  9367, 29,
+                            248046, 198,    248045, 74455, 198,    248068, 271,    248069, 271,  18770,
                             248046, 198,
                         },
                     },
