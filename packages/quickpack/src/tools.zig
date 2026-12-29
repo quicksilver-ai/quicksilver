@@ -95,6 +95,7 @@ pub const Purpose = enum {
     build_dep_argv,
     zig_build_runtime,
     zig_version,
+    xcode_select,
     runner_script,
     runner_argv,
 };
@@ -382,6 +383,16 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
         .env_policy = .minimal,
         .uses_hf_secret = false,
         .stdout_mode = .{ .bytes = 256 },
+        .deadline_ms = 10_000,
+    },
+    // Prints the folder of the chosen Xcode. It exits with an error if there is none.
+    .xcode_select = .{
+        .tool = "/usr/bin/xcode-select",
+        .kind = .work,
+        .env_policy = .minimal,
+        .uses_hf_secret = false,
+        .return_nonzero_status = true,
+        .stdout_mode = .{ .bytes = 4096 },
         .deadline_ms = 10_000,
     },
     // The rows that take a caller-built env map (`Args.script_env`), because `qpk run` / `qpk build`
@@ -1968,6 +1979,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
             try argv.appendSlice(allocator, &.{ "-c", cmd });
         },
         .zig_version => try argv.append(allocator, "version"),
+        .xcode_select => try argv.append(allocator, "-p"),
         .zig_build_runtime, .build_dep_argv, .runner_argv => {
             const tail = if (purpose == .zig_build_runtime) args.zig_args else args.build_argv[1..];
             if (purpose == .zig_build_runtime and tail.len == 0) return Error.IoFailed;
