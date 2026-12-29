@@ -68,10 +68,17 @@ pub const rows = [_]Row{
     },
     .{
         .id = "PLG-METAL-C",
-        // Scope expanded to scripts/, plugin.zig owner dropped, and full qs_metal.h symbol prefixes
+        // plugin.zig owner dropped, and full qs_metal.h symbol prefixes
         // + exact qs_device_* Metal C entry points added in #776.
         .added_by = "PG-V3",
-        .scope = &.{ "src/", "packages/", "scripts/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
+        .except = &.{
+            .{
+                .path = "build.zig",
+                .names = &.{ "qs_metal_c", "qs_metal_c_mod", "qs_metal_c_test", "qs_metal_objc_flags", "qs_metal_tc" },
+                .reason = "it builds the Metal C files and their module",
+            },
+        },
         .owners = &.{
             .{ .path = "src/backend/backend.zig" },
             .{ .path = "src/backend/metal.zig" },
@@ -109,7 +116,7 @@ pub const rows = [_]Row{
     .{
         .id = "PLG-COPYIN",
         .added_by = "#896",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/fsopen/src/plugin_boundary.zig" },
             .{ .path = "packages/quickengine/src/engine_abi.zig" },
@@ -213,12 +220,7 @@ test "PG-V3 T7 (#531/#776): PLG-DLOPEN and PLG-METAL-C refuse non-owner loader a
     try std.testing.expectEqualStrings("packages/fsopen/src/plugin_boundary.zig", dl_row.owners[0].path);
     try std.testing.expectEqualStrings("src/backend/cuda_api.zig", dl_row.owners[1].path);
 
-    try std.testing.expectEqual(@as(usize, 5), mc_row.scope.len);
-    try std.testing.expectEqualStrings("src/", mc_row.scope[0]);
-    try std.testing.expectEqualStrings("packages/", mc_row.scope[1]);
-    try std.testing.expectEqualStrings("scripts/", mc_row.scope[2]);
-    try std.testing.expectEqualStrings("tools/zigcheck/", mc_row.scope[3]);
-    try std.testing.expectEqualStrings("tests/abi_facts_tests.zig", mc_row.scope[4]);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{""}), mc_row.scope);
     try std.testing.expectEqual(@as(usize, 2), mc_row.owners.len);
     try std.testing.expectEqualStrings("src/backend/backend.zig", mc_row.owners[0].path);
     try std.testing.expectEqualStrings("src/backend/metal.zig", mc_row.owners[1].path);
@@ -282,6 +284,7 @@ test "PG-V3 T7 (#531/#776): PLG-DLOPEN and PLG-METAL-C refuse non-owner loader a
     {
         var row_no_allow = mc_row;
         row_no_allow.allow = &.{};
+        row_no_allow.except = &.{};
         const single = [_]zc.Row{row_no_allow};
 
         const bad_c = "const c = @import(\"qs_metal_c\");\npub fn f() usize { return @sizeOf(@TypeOf(c)); }\n";

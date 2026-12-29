@@ -8,7 +8,7 @@ pub const rows = [_]Row{
     .{
         .id = "MEM-2",
         .added_by = "memory-budget-owner-1056",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/quickdevice/src/probe.zig" },
             .{ .path = "packages/quickdevice/src/profile.zig" },
@@ -57,7 +57,7 @@ pub const rows = [_]Row{
         // `GpuHold`, `BufferCharge` unified into `Lease`, un-gated `markResident` deleted.
         .id = "MEM-P1",
         .added_by = "gpu-memory-class-1121-p1",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{},
         .allow = &.{},
         .include_tests = false,
@@ -83,10 +83,10 @@ pub const rows = [_]Row{
             "packages/quickweights/src/weights.zig",
             "src/root.zig",
             "src/ext/",
-            "packages/groups/llm/src/",
+            "packages/groups/llm/",
             "src/pool.zig",
             "src/arena.zig",
-            "packages/quickmlx/src/",
+            "packages/quickmlx/",
         },
         .owners = &.{},
         .allow = &.{},
@@ -124,7 +124,7 @@ pub const rows = [_]Row{
         // renamed to `wire`/`wireAll`, `wrapExternalResident` replaced by `wrapAndWire`.
         .id = "MEM-P2",
         .added_by = "gpu-memory-class-1121-p2",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{},
         .allow = &.{},
         .include_tests = false,
@@ -146,7 +146,7 @@ pub const rows = [_]Row{
         // in `src/lifecycle/hold.zig` may name `fallbackContext` outside test blocks.
         .id = "MEM-P2a",
         .added_by = "gpu-memory-class-1121-p2",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "src/lifecycle/hold.zig", .decl = "fallbackContext" },
         },
@@ -194,7 +194,7 @@ pub const rows = [_]Row{
         // `wire()`, `evict()`, `evictAtOwnerTeardown()`, `wireSlot()`, and `deinit()`.
         .id = "MEM-P3",
         .added_by = "gpu-memory-class-1121-p3",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{},
         .allow = &.{},
         .include_tests = false,
@@ -217,7 +217,7 @@ pub const rows = [_]Row{
         // definition in `src/lifecycle/hold.zig` may name `initFallback` outside test blocks.
         .id = "MEM-P3a",
         .added_by = "gpu-memory-class-1121-p3",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "src/lifecycle/hold.zig", .decl = "Hold.initFallback" },
         },

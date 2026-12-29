@@ -4,6 +4,9 @@
 const root = @import("../root.zig");
 const Row = root.Row;
 
+const import_mlx: []const []const u8 = &.{"@import(mlx.zig)"};
+const export_bodies = "it holds bodies that mlx.zig forwards to; callers still enter through api.zig";
+
 pub const rows = [_]Row{
     .{
         // One-owner error frame enforcement (#1231):
@@ -15,7 +18,19 @@ pub const rows = [_]Row{
         //    function declared in `mlx.zig` (excluding `*_free` destructors and `fail*` helpers).
         .id = "ME-1",
         .added_by = "mlx-error-context-1231",
-        .scope = &.{ "src/", "packages/quickgroup-catalog/", "packages/quickllm/", "packages/quickmlx/", "packages/groups/", "packages/qs_test_support/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
+        .except = &.{
+            .{ .path = "packages/quickmlx/src/api.zig", .names = import_mlx, .reason = "the facade itself" },
+            .{ .path = "packages/quickmlx/src/array_format.zig", .names = import_mlx, .reason = export_bodies },
+            .{ .path = "packages/quickmlx/src/compile_kernel.zig", .names = import_mlx, .reason = export_bodies },
+            .{ .path = "packages/quickmlx/src/compile_recipes.zig", .names = import_mlx, .reason = export_bodies },
+            .{ .path = "packages/quickmlx/src/compile_trace.zig", .names = import_mlx, .reason = export_bodies },
+            .{ .path = "packages/quickmlx/src/dtype_rules.zig", .names = import_mlx, .reason = export_bodies },
+            .{ .path = "packages/quickmlx/src/linalg.zig", .names = import_mlx, .reason = export_bodies },
+            .{ .path = "packages/quickmlx/src/ops_compositions.zig", .names = import_mlx, .reason = export_bodies },
+            .{ .path = "packages/quickmlx/src/random_ext.zig", .names = import_mlx, .reason = export_bodies },
+            .{ .path = "packages/quickmlx/src/stock_fft.zig", .names = import_mlx, .reason = export_bodies },
+        },
         .owners = &.{
             .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "failErr" },
         },
@@ -72,14 +87,17 @@ test "live row ME-1: enforces one-owner ErrFrame facade, commitGlobalError, no u
         try expectCleanParse(a, ok_mlx);
         try expectCleanParse(a, ok_api);
         try expectCleanParse(a, ok_root);
-        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        var with_facade = row;
+        with_facade.except = rows[0].except[0..1];
+        const facade_rows = [_]zc.Row{with_facade};
+        var st = try zc.rules.RunState.init(a, &facade_rows, NO_ALLOW);
         defer st.deinit(a);
         var r: zc.Report = .{};
         defer r.deinit(a);
-        try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", ok_mlx, &single, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "packages/quickmlx/src/api.zig", ok_api, &single, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "packages/quickmlx/src/root.zig", ok_root, &single, NO_ALLOW, &st, &r);
-        try st.finalize(a, &single, NO_ALLOW, &r);
+        try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", ok_mlx, &facade_rows, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quickmlx/src/api.zig", ok_api, &facade_rows, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quickmlx/src/root.zig", ok_root, &facade_rows, NO_ALLOW, &st, &r);
+        try st.finalize(a, &facade_rows, NO_ALLOW, &r);
         try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
     }
 

@@ -7,7 +7,6 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
-const Io = std.Io;
 const panic = std.debug.panic;
 const testing = std.testing;
 
@@ -16,7 +15,7 @@ extern fn qs_gpu_test_before_each() void;
 pub const std_options: std.Options = .{ .logFn = log };
 
 var log_err_count: usize = 0;
-const runner_io: Io = Io.Threaded.global_single_threaded.io();
+const runner_io: std.Io = std.Io.Threaded.global_single_threaded.io();
 
 pub fn main(init: std.process.Init.Minimal) void {
     @disableInstrumentation();
@@ -65,8 +64,8 @@ fn mainServer(init: std.process.Init.Minimal) !void {
     @disableInstrumentation();
     var stdin_buffer: [4096]u8 = undefined;
     var stdout_buffer: [4096]u8 = undefined;
-    var stdin_reader: Io.File.Reader = .initStreaming(.stdin(), runner_io, &stdin_buffer);
-    var stdout_writer: Io.File.Writer = .initStreaming(.stdout(), runner_io, &stdout_buffer);
+    var stdin_reader: std.Io.File.Reader = .initStreaming(.stdin(), runner_io, &stdin_buffer);
+    var stdout_writer: std.Io.File.Writer = .initStreaming(.stdout(), runner_io, &stdout_buffer);
     var server: std.zig.Server = .{ .in = &stdin_reader.interface, .out = &stdout_writer.interface };
     try server.serveStringMessage(.zig_version, builtin.zig_version_string);
 

@@ -1976,8 +1976,11 @@ pub fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
+/// The row without its exceptions: a fixture has none of the files that they name.
 pub fn findLiveRow(id: []const u8) ?zc.Row {
-    for (zc.table.rows) |row| {
+    for (zc.table.rows) |live| {
+        var row = live;
+        row.except = &.{};
         if (std.mem.eql(u8, row.id, id)) return row;
     }
     return null;
@@ -2190,6 +2193,14 @@ test "live table invariants: unique row ids, sorted families, non-empty allow .n
         try std.testing.expect(al.name != null and al.name.?.len > 0);
     }
 
+    // An exception names one Zig file, at least one name, and a reason.
+    for (zc.table.rows) |row| {
+        for (row.except) |e| {
+            try std.testing.expect(std.mem.endsWith(u8, e.path, ".zig"));
+            try std.testing.expect(e.names.len > 0 and e.reason.len > 0);
+        }
+    }
+
     // 3. Every `tools/zigcheck/rows/<family>.zig` file on disk is registered in `table.families`.
     if (zc_test_opts.repo_root) |repo_root| {
         const rows_dir_path = try std.fs.path.join(a, &.{ repo_root, "tools/zigcheck/rows" });
@@ -2212,6 +2223,71 @@ test "live table invariants: unique row ids, sorted families, non-empty allow .n
             try std.testing.expect(found);
         }
         try std.testing.expectEqual(zc.table.families.len, disk_count);
+    }
+}
+
+test "an exception covers its names in its file, and nothing else" {
+    const a = std.testing.allocator;
+    const row: zc.Row = .{
+        .id = "R-EXCEPT",
+        .added_by = "test",
+        .scope = &.{""},
+        .except = &.{.{ .path = "tools/gen.zig", .names = &.{"alpha"}, .reason = "test" }},
+        .rule = .{ .names_only_in_owners = .{ .names = &.{ .{ .exact = "alpha" }, .{ .exact = "beta" } } } },
+    };
+
+    // However often the name occurs.
+    {
+        var r = try zc.checkSource(a, "tools/gen.zig", "const x = q.alpha;\nconst y = q.alpha;\n", &.{row}, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
+    }
+    // Another name in the same file.
+    {
+        var r = try zc.checkSource(a, "tools/gen.zig", "const x = q.alpha;\nconst y = q.beta;\n", &.{row}, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("R-EXCEPT", r.findings.items[0].row_id);
+        try std.testing.expectEqual(@as(u32, 2), r.findings.items[0].line);
+    }
+    // The same file name in another folder. The exception itself has no hit then.
+    {
+        var r = try zc.checkSource(a, "tools/moved/gen.zig", "const x = q.alpha;\n", &.{row}, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 2), r.findings.items.len);
+        try std.testing.expect(hasFindingId(&r, "R-EXCEPT"));
+        try std.testing.expect(hasFindingId(&r, "ZC-STALE"));
+    }
+    // One name that is needed does not hide one that is not.
+    {
+        var two = row;
+        two.except = &.{.{ .path = "tools/gen.zig", .names = &.{ "alpha", "beta" }, .reason = "test" }};
+        var r = try zc.checkSource(a, "tools/gen.zig", "const x = q.alpha;\n", &.{two}, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("ZC-STALE", r.findings.items[0].row_id);
+        try std.testing.expect(std.mem.indexOf(u8, r.findings.items[0].message, "'beta'") != null);
+    }
+}
+
+test "MO-1 covers a folder that no list names, and the process default in a file that only may use the field" {
+    const a = std.testing.allocator;
+    const live = for (zc.table.rows) |row| {
+        if (std.mem.eql(u8, row.id, "MO-1")) break row;
+    } else return error.MissingRow;
+
+    const cases = [_]struct { path: []const u8, src: []const u8 }{
+        .{ .path = "new_folder/a.zig", .src = "const x = q.defaultOrder();\n" },
+        .{ .path = "packages/groups/fusion/src/gen_table.zig", .src = "const f = q.math_order;\nconst x = q.defaultOrder();\n" },
+    };
+    for (cases) |case| {
+        var r = try zc.checkSource(a, case.path, case.src, &.{live}, NO_ALLOW);
+        defer r.deinit(a);
+        var hits: usize = 0;
+        for (r.findings.items) |f| {
+            if (std.mem.eql(u8, f.row_id, "MO-1")) hits += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), hits);
     }
 }
 

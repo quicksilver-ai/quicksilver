@@ -12,7 +12,7 @@ pub const rows = [_]Row{
     .{
         .id = "LI-1",
         .added_by = "lock-identity",
-        .scope = &.{"packages/quickpack/src/"},
+        .scope = &.{"packages/quickpack/"},
         .owners = &.{.{ .path = FETCHER, .decl = "LockIdentity" }},
         .include_tests = false,
         .rule = .{ .names_only_in_owners = .{
