@@ -362,31 +362,6 @@ pub const DECODE_MOE_SPECS = [_]DecodeMoeSpec{
     .{ .entry = "k_moe_dn_q6k_b8_pipe", .kernarg_kind = .dn_b8_pipe, .kernarg_bytes = 64, .lds_bytes = 0, .wg_size = 32, .oracle = "decodeMoeDnB8PipeRef(.gguf_q6_k)", .gfx1151_rel = "kernels/gfx1151/k_moe_dn_q6k_b8_pipe.s", .gfx1201_rel = "kernels/gfx1201/k_moe_dn_q6k_b8_pipe.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_moe_dn_q6k_b8_pipe.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_moe_dn_q6k_b8_pipe.s") },
 };
 
-pub const DecodeMoeSingleChipSpec = struct {
-    entry: []const u8,
-    kernarg_kind: DecodeMoeKernargKind,
-    kernarg_bytes: u32,
-    lds_bytes: u32,
-    wg_size: u16,
-    oracle: []const u8,
-    rel_path: []const u8,
-    asm_src: []const u8,
-};
-
-/// Modern `ROCm/plasm` `63fd4bb` native `gfx1151` 4-token (`B <= 4`) double-buffered MoE down-reduce
-/// kernels (`gen_moedn.py`). Share the exact 64-byte `DecodeMoeDnB8PipeKernarg` ABI and `grid = h, wg = 32`
-/// launch geometry of `k_moe_dn_*_b8_pipe`.
-/// IMPORTANT (4-row / 32-entry input+output contract): even when active `B < 4` (including `B = 1`),
-/// these kernels unconditionally read 4 rows of `x_q8_base` (`4 * 8 * 640 = 20480` B), 32 FP32 values
-/// of `topk_w` (`4 * 8 * 4 = 128` B), and up to 32 `u32` entries of each dedup list (`uniq_ids`,
-/// `uniq_mask`, `uniq_slots`, `32 * 4 = 128` B each, sentinel-terminated with `DECODE_UNIQ_SENTINEL`),
-/// and unconditionally write 4 FP32 output rows (`4 * M * 4` B) to `out_base`. Callers MUST size all
-/// of those input and output buffers for at least 4 tokens / 32 unique entries to prevent GPU page faults.
-pub const DECODE_MOE_PLASM63_SPECS = [_]DecodeMoeSingleChipSpec{
-    .{ .entry = "k_dec_moe_dn_q5k_b128", .kernarg_kind = .dn_b8_pipe, .kernarg_bytes = 64, .lds_bytes = 0, .wg_size = 32, .oracle = "decodeMoeDnB8PipeRef(.gguf_q5_k)", .rel_path = "kernels/gfx1151/k_dec_moe_dn_q5k_b128.s", .asm_src = @embedFile("kernels/gfx1151/k_dec_moe_dn_q5k_b128.s") },
-    .{ .entry = "k_dec_moe_dn_q6k_b128", .kernarg_kind = .dn_b8_pipe, .kernarg_bytes = 64, .lds_bytes = 0, .wg_size = 32, .oracle = "decodeMoeDnB8PipeRef(.gguf_q6_k)", .rel_path = "kernels/gfx1151/k_dec_moe_dn_q6k_b128.s", .asm_src = @embedFile("kernels/gfx1151/k_dec_moe_dn_q6k_b128.s") },
-};
-
 comptime {
     @setEvalBranchQuota(10_000_000);
     if (@sizeOf(DecodeMoeGuB8SrKernarg) != 64) @compileError("DecodeMoeGuB8SrKernarg must be 64 bytes");
@@ -428,15 +403,6 @@ comptime {
         if (c.kernarg_bytes != spec.kernarg_bytes) @compileError("route moe asm_contracts.tsv kernarg_bytes mismatch");
         if (c.lds_bytes != spec.lds_bytes) @compileError("route moe asm_contracts.tsv lds_bytes mismatch");
         if (!c.fp_mode.isPreciseCompatible()) @compileError("route moe asm_contracts.tsv fp_mode is not precise-compatible");
-    }
-    for (DECODE_MOE_PLASM63_SPECS) |spec| {
-        if (spec.kernarg_kind.byteSize() != spec.kernarg_bytes) @compileError("plasm63 decode moe kernarg_kind size mismatch");
-        if (spec.oracle.len == 0) @compileError("plasm63 decode moe spec missing oracle");
-        const c = hsaco.findAsmContractComptime(all_contracts, spec.rel_path);
-        if (!std.mem.eql(u8, c.entry, spec.entry)) @compileError("plasm63 decode moe asm_contracts.tsv entry mismatch");
-        if (c.kernarg_bytes != spec.kernarg_bytes) @compileError("plasm63 decode moe asm_contracts.tsv kernarg_bytes mismatch");
-        if (c.lds_bytes != spec.lds_bytes) @compileError("plasm63 decode moe asm_contracts.tsv lds_bytes mismatch");
-        if (!c.fp_mode.isPreciseCompatible()) @compileError("plasm63 decode moe asm_contracts.tsv fp_mode is not precise-compatible");
     }
 }
 
@@ -984,15 +950,14 @@ pub fn pfMoeCombineRef(
 
 // ── Tests: Manifest, Provenance (all 30 .s blobs + mutants), Group + End-to-End MoE Oracle ──
 
-test "quickgroup-rdna-moe: manifests, 43 contracts (30 dual-chip + 6 plasm63 h16 + 5 route/dec + 2 plasm63 dec dn), and provenance + tampered mutants" {
+test "quickgroup-rdna-moe: manifests, 41 contracts (30 dual-chip + 6 plasm63 h16 + 5 route/dec), and provenance + tampered mutants" {
     const a = std.testing.allocator;
     try std.testing.expectEqual(@as(usize, 7), PREFILL_MOE_SPECS.len);
     try std.testing.expectEqual(@as(usize, 8), DECODE_MOE_SPECS.len);
     try std.testing.expectEqual(@as(usize, 6), PREFILL_MOE_H16_SPECS.len);
     try std.testing.expectEqual(@as(usize, 5), PREFILL_MOE_ROUTE_SPECS.len);
-    try std.testing.expectEqual(@as(usize, 2), DECODE_MOE_PLASM63_SPECS.len);
 
-    var blobs: [(PREFILL_MOE_SPECS.len + DECODE_MOE_SPECS.len) * 2 + PREFILL_MOE_H16_SPECS.len + PREFILL_MOE_ROUTE_SPECS.len + DECODE_MOE_PLASM63_SPECS.len]hsaco.ProvenanceBlob = undefined;
+    var blobs: [(PREFILL_MOE_SPECS.len + DECODE_MOE_SPECS.len) * 2 + PREFILL_MOE_H16_SPECS.len + PREFILL_MOE_ROUTE_SPECS.len]hsaco.ProvenanceBlob = undefined;
     var idx: usize = 0;
     for (PREFILL_MOE_SPECS) |spec| {
         try std.testing.expectEqual(
@@ -1031,14 +996,6 @@ test "quickgroup-rdna-moe: manifests, 43 contracts (30 dual-chip + 6 plasm63 h16
         idx += 1;
     }
     for (PREFILL_MOE_ROUTE_SPECS) |spec| {
-        try std.testing.expectEqual(
-            common_header.backends_tsv.UnitMathMode.precise,
-            try common_header.backends_tsv.lookupMathMode(BACKENDS_MANIFEST, spec.rel_path),
-        );
-        blobs[idx] = .{ .local_path = spec.rel_path, .bytes = spec.asm_src };
-        idx += 1;
-    }
-    for (DECODE_MOE_PLASM63_SPECS) |spec| {
         try std.testing.expectEqual(
             common_header.backends_tsv.UnitMathMode.precise,
             try common_header.backends_tsv.lookupMathMode(BACKENDS_MANIFEST, spec.rel_path),

@@ -5,13 +5,10 @@
 # (Copyright (C) 2026 Advanced Micro Devices, Inc., MIT License).
 """Reproducibly generate or verify Wave 2D-2S gfx1151 `.s` files from ROCm/plasm 63fd4bb.
 
-Upstream-generated / verbatim files (5, regenerated or byte-checked against pinned 63fd4bb):
+Upstream-generated / verbatim files (3, regenerated & byte-checked against pinned 63fd4bb):
   - `packages/groups/rdna_attn/kernels/gfx1151/`:
     - `qsa_score.s`              (`qsa_score.s`, batched nrows>8 + flat nrows<=8 QSA indexer scorer)
     - `k_qsa_attn_pf_i8_kv16.s`  (`gen_qsa_attn_pf_i8.py --kv16`, FP16-WMMA QSA prefill attention)
-  - `packages/groups/rdna_moe/kernels/gfx1151/`:
-    - `k_dec_moe_dn_q5k_b128.s`  (`dec_moe_dn_q5k_b128.s`, byte-exact native B<=4 double-buffered Q5_K MoE down)
-    - `k_dec_moe_dn_q6k_b128.s`  (`dec_moe_dn_q6k_b128.s`, byte-exact native B<=4 double-buffered Q6_K MoE down)
   - `packages/groups/rdna_recurrent/kernels/gfx1151/`:
     - `k_dec_hc_norm.s`          (`gen_dec.py`, native HC RMSNorm + optional Q8_1)
 
@@ -121,13 +118,6 @@ def generate_all(plasm_dir: Path) -> dict[str, str]:
             i8_out.read_text().replace("k_qsa_attn_pf_i8", "k_qsa_attn_pf_i8_kv16")
         )
 
-        outputs["packages/groups/rdna_moe/kernels/gfx1151/k_dec_moe_dn_q5k_b128.s"] = (
-            qwen4ctx / "dec_moe_dn_q5k_b128.s"
-        ).read_text()
-        outputs["packages/groups/rdna_moe/kernels/gfx1151/k_dec_moe_dn_q6k_b128.s"] = (
-            qwen4ctx / "dec_moe_dn_q6k_b128.s"
-        ).read_text()
-
         subprocess.check_call(
             [sys.executable, "-I", str(qwen4ctx / "gen_dec.py"), str(dec_dir)],
             stdout=subprocess.DEVNULL,
@@ -196,7 +186,7 @@ def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     plasm_dir = args.plasm_dir.resolve()
     outputs = generate_all(plasm_dir)
-    assert len(outputs) == 5, f"Expected 5 Wave 2D-2S upstream .s files, got {len(outputs)}"
+    assert len(outputs) == 3, f"Expected 3 Wave 2D-2S upstream .s files, got {len(outputs)}"
 
     mismatches = 0
     for rel, content in sorted(outputs.items()):
