@@ -8675,24 +8675,6 @@ const ConnClient = struct {
             testSleepMs(pause_ms);
         }
     }
-
-    /// Sends requests and never reads, until the server takes no more or closes.
-    fn sendUntilBlocked(self: ConnClient) !void {
-        const one = "GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n";
-        var sent: usize = 0;
-        while (sent < 256 * 1024 * 1024) {
-            var pfd = [_]std.posix.pollfd{.{ .fd = self.fd, .events = std.posix.POLL.OUT, .revents = 0 }};
-            if (try std.posix.poll(&pfd, 100) == 0) return;
-            const at = sent % one.len;
-            const rc = std.c.send(self.fd, one[at..].ptr, one.len - at, std.posix.MSG.DONTWAIT | std.posix.MSG.NOSIGNAL);
-            if (rc < 0) {
-                if (std.posix.errno(rc) == .AGAIN) continue;
-                return;
-            }
-            sent += @intCast(rc);
-        }
-        return error.TestUnexpectedResult;
-    }
 };
 
 test "connection (#1969): a client that sends its whole body first gets every refusal" {
@@ -8779,19 +8761,37 @@ test "connection (#1969): a slow HTTP/1.0 client gets its whole stream" {
     try std.testing.expect(std.mem.endsWith(u8, raw, "data: [DONE]\n\n"));
 }
 
-test "connection (#1969): clients that never read lose their slots after the write limit" {
-    var server: ConnServer = undefined;
-    try server.start(.normal, .{ .max_connections = 2, .write_stall_timeout_ms = 200, .shutdown_drain_ms = 200 });
-    defer server.stop();
+test "connection (#1969): a client that does not read loses its slot at the write limit, also if it keeps sending" {
+    const gpa = std.testing.allocator;
+    // One answer is larger than the socket buffers, so its write waits for the client.
+    const model_name = try gpa.alloc(u8, 8 * 1024 * 1024);
+    defer gpa.free(model_name);
+    @memset(model_name, 'm');
+    for ([_]bool{ false, true }) |keeps_sending| {
+        errdefer std.debug.print("the slot is still held, keeps_sending={}\n", .{keeps_sending});
+        var server: ConnServer = undefined;
+        // Only the write limit is short. Any other wait for this client is far longer than the test waits.
+        try server.startNamed(model_name, .normal, .{
+            .max_connections = 1,
+            .write_stall_timeout_ms = 200,
+            .finish_idle_timeout_ms = 60_000,
+            .finish_total_timeout_ms = 60_000,
+            .shutdown_drain_ms = 200,
+        });
+        defer server.stop();
 
-    const first = try ConnClient.open(server.port());
-    defer first.close();
-    const second = try ConnClient.open(server.port());
-    defer second.close();
-    try server.waitForConnections(2);
-    try first.sendUntilBlocked();
-    try second.sendUntilBlocked();
-    try server.waitHealthy(5_000);
+        const client = try ConnClient.open(server.port());
+        defer client.close();
+        try server.waitForConnections(1);
+        try client.sendAll("GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n");
+        const deadline_ms = testNowMs() + 10_000;
+        while (server.liveConnections() != 0) : (testSleepMs(10)) {
+            if (testNowMs() >= deadline_ms) return error.TestUnexpectedResult;
+            // The server may close the socket at any moment, so a failed send is fine.
+            if (keeps_sending) _ = std.c.send(client.fd, "x", 1, std.posix.MSG.DONTWAIT | std.posix.MSG.NOSIGNAL);
+        }
+        try server.waitHealthy(5_000);
+    }
 }
 
 test "connection (#1969): a stream that its client does not read is cancelled after the write limit" {
