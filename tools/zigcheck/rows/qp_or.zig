@@ -123,11 +123,25 @@ pub const rows = [_]Row{
                 .remover = "none: generation verification error mapping",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "syncProjectAttributionFiles" },
+                .name = "NotInstalled",
+                .count = 1,
+                .reason = "returns NotInstalled when non-empty locked dependencies lack an installed store during attribution sync",
+                .remover = "none: attribution sync store preflight",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/graph.zig", .decl = "run" },
                 .name = "NotInstalled",
                 .count = 2,
                 .reason = "returns NotInstalled when locked package or store is missing for qpk path",
                 .remover = "none: graph command store lookup",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/license.zig", .decl = "generateCitations" },
+                .name = "PackageNotInstalled",
+                .count = 1,
+                .reason = "emits domain PackageNotInstalled when one or more locked packages are missing during citation generation",
+                .remover = "none: domain absent error producer",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/license.zig", .decl = "generateNotices" },
@@ -247,6 +261,13 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "allows qpk init to create quickpack.yaml when stat returns fsopen.Error.NotFound",
                 .remover = "optional-read follow-up: migrate to fsopen.statOptional",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdCitations" },
+                .name = "NotInstalled",
+                .count = 2,
+                .reason = "reports uninstalled store or package and returns error.NotInstalled in qpk citations",
+                .remover = "none: citations error reporting",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdNotices" },
@@ -1358,8 +1379,8 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/publish_gate.zig", .decl = "publishLicenseGate" },
                 .name = "switch_arm",
-                .count = 2,
-                .reason = "tracks missing/stale store in report mode (exits 2) and records fail-closed notices mismatch on unreadable THIRD_PARTY_NOTICES.md",
+                .count = 3,
+                .reason = "tracks missing/stale store in report mode (exits 2) and records fail-closed mismatch on unreadable THIRD_PARTY_NOTICES.md or CITATIONS.md",
                 .remover = "none: publish/report license gate owner",
             },
             .{

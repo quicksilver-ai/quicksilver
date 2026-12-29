@@ -522,6 +522,8 @@ def main():
             f.write(APACHE_TEXT)
         with open(os.path.join(repo_dir, "NOTICE"), "w") as f:
             f.write("Demo Notice\n")
+        with open(os.path.join(repo_dir, "CITATIONS.md"), "w") as f:
+            f.write("# Citations\n\nDemo Citations\n")
         with open(os.path.join(repo_dir, "quickpack.yaml"), "w") as f:
             f.write("package:\n  name: demo-root\n  version: 0.1.0\n  license: Apache-2.0\n  publish: false\n")
 
@@ -665,11 +667,11 @@ def main():
                 text=True,
             )
         assert r_ssh_v.returncode == 0, f"ssh-keygen verify failed: {r_ssh_v.stdout}\n{r_ssh_v.stderr}"
-        # Verify LICENSE & NOTICE included inside source tarball
+        # Verify LICENSE, NOTICE, and CITATIONS.md included inside source tarball
         with tarfile.open(rel_a["assets"]["pkg-a-0.1.0-source.tar.gz"], "r:gz") as tf:
             names = [m.name.lstrip("./") for m in tf.getmembers()]
-            assert "LICENSE" in names and "NOTICE" in names and "quickpack.yaml" in names, names
-        print("PASS T1e: OpenSSL PEM refused on third-party repo; OpenSSH publish with SSH-signed tag, LICENSE/NOTICE, release.json, release.pub, SHA256SUMS.sig")
+            assert "LICENSE" in names and "NOTICE" in names and "CITATIONS.md" in names and "quickpack.yaml" in names, names
+        print("PASS T1e: OpenSSL PEM refused on third-party repo; OpenSSH publish with SSH-signed tag, LICENSE/NOTICE/CITATIONS.md, release.json, release.pub, SHA256SUMS.sig")
 
         # ── T3a: already-public version refused ──
         r_dup = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-a"], cwd=repo_dir, env=base_env, check=False)

@@ -1110,6 +1110,13 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "readNoticesFileOptional" },
+                .name = "typed",
+                .count = 1,
+                .reason = "caller-supplied package output directory anchor",
+                .remover = "none: audited typed source",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "sha256File" },
                 .name = "typed",
                 .count = 1,

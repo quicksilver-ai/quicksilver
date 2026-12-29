@@ -387,6 +387,7 @@ make_v3_github_lock subapp subdep quicksilver-ai/quicksilver 5576a7e4a1b0c6f0d9e
 python3 "$repo_root/scripts/ci/seal-fixture-lock.py" packages/sub
 cp packages/sub/quickpack.lock packages/sub/.quickpack/.qpk-lock
 (cd packages/sub && "$qpk" notices --write --endpoint metal --device apple-m4 >/dev/null 2>&1)
+(cd packages/sub && "$qpk" citations --write --endpoint metal --device apple-m4 >/dev/null 2>&1)
 git init -q -b main
 git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture add -A
 git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture commit -qm init

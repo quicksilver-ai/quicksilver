@@ -953,11 +953,12 @@ YAML
   python3 "$repo_root/scripts/ci/seal-fixture-lock.py" .
   # Mirror installed store digest in `.quickpack/.qpk-lock` (both sections match on-disk
   # `common_lib` while `quickpack.lock` pins `OTHER_TREE_SHA` under cuda) and commit
-  # generated `THIRD_PARTY_NOTICES.md` for metal so publish's notices parity check passes.
+  # generated `THIRD_PARTY_NOTICES.md` and `CITATIONS.md` for metal so publish's parity check passes.
   sed "s|${OTHER_TREE_SHA}|${COMMON_TREE_SHA}|g" quickpack.lock > .quickpack/.qpk-lock
   "$qpk" notices --device "$work/profiles/apple9.yaml" --write=THIRD_PARTY_NOTICES.md >/dev/null 2>&1
+  "$qpk" citations --device "$work/profiles/apple9.yaml" --write=CITATIONS.md >/dev/null 2>&1
   git init -q .
-  git -c user.name=fixture -c user.email=fixture@example.invalid add quickpack.yaml quickpack.lock LICENSE THIRD_PARTY_NOTICES.md .quickpack/.qpk-lock .quickpack/libs/common_lib/LICENSE .quickpack/kernels/metal_kernel/LICENSE
+  git -c user.name=fixture -c user.email=fixture@example.invalid add quickpack.yaml quickpack.lock LICENSE THIRD_PARTY_NOTICES.md CITATIONS.md .quickpack/.qpk-lock .quickpack/libs/common_lib/LICENSE .quickpack/kernels/metal_kernel/LICENSE
   git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm init
 
   run_qpk_quiet "$qpk" publish --check --device "$work/profiles/apple9.yaml"
