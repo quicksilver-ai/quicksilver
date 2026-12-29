@@ -119,7 +119,8 @@ typedef struct { uint32_t size, version; void* slots[20]; } Engine;
 const Engine mlx_serve_engine_v1 = { sizeof(Engine), 1, { unused, unused, open_model, SLOT, unused, unused, 0, unused, unused } };
 """
 
-RECIPE = "recipe:\n  schema: 2\nserve:\n  engine_options:\n    {}: true\n"
+RECIPE_HEAD = "recipe:\n  schema: 2\ntarget:\n  arch: arm64\n"
+RECIPE = RECIPE_HEAD + "serve:\n  engine_options:\n    {}: true\n"
 
 DEVICE = """device_id: apple-m4
 name: Apple M4
@@ -286,7 +287,7 @@ class CheckAbi(unittest.TestCase):
 
         for files, detail in (
             ({"metal/default.yaml": RECIPE.format("unknown")}, 'unknown engine option "unknown"'),
-            ({"cuda/default.yaml": "recipe:\n  schema: 2\nserve:\n  port: 1\n"}, "disallowed key 'port'"),
+            ({"cuda/default.yaml": RECIPE_HEAD + "serve:\n  port: 1\n"}, "disallowed key 'port'"),
             ({"metal/default.yaml": "recipe: [\n"}, "default.yaml"),
         ):
             with self.subTest(detail):
