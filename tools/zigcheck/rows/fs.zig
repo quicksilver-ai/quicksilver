@@ -1316,6 +1316,13 @@ pub const rows = [_]Row{
                 .remover = "none: audited output source",
             },
             .{
+                .site = .{ .path = "packages/quickserve/test/table_engine.zig", .decl = "readTable" },
+                .name = "typed",
+                .count = 1,
+                .reason = "test engine: the weights in the model folder that qsrv passes in Open.model_dir (a C ABI argument)",
+                .remover = "none: audited typed source",
+            },
+            .{
                 .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "ModelDir.open" },
                 .name = "typed",
                 .count = 1,
