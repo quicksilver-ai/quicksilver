@@ -992,6 +992,75 @@ fn isReservedGitConfigEnvKey(key: []const u8) bool {
     return std.mem.startsWith(u8, key, "GIT_CONFIG_");
 }
 
+/// The environment of a build. Every value of the user's shell comes from `BuildShell`, which the build
+/// key covers. The rest is from qpk itself or from the adapter, which the key covers too.
+fn buildEnv(allocator: Allocator, io: std.Io, args: Args) Error!std.process.Environ.Map {
+    var env = std.process.Environ.Map.init(allocator);
+    errdefer env.deinit();
+    var user = try BuildShell.read(allocator, args.env_lookup);
+    defer user.deinit(allocator);
+    try env.put("PATH", user.path);
+    for (BuildShell.VARS, user.vars) |name, value| if (value) |v| try env.put(name, v);
+
+    // The user's GIT_CONFIG_* entries come first, any GIT_CONFIG_* key from extra_env
+    // (recipe/overlay) is refused, and qpk's 4 hardening keys come LAST.
+    for (args.extra_env) |pair| {
+        if (std.mem.eql(u8, pair.key, declaration.HF_TOKEN_VAR)) continue;
+        if (std.mem.eql(u8, pair.key, "GIT_CEILING_DIRECTORIES")) continue;
+        if (isReservedGitConfigEnvKey(pair.key)) {
+            std.debug.print("qpk: build environment refuses reserved git config key '{s}'\n", .{pair.key});
+            return Error.ReservedEnvKey;
+        }
+        try env.put(pair.key, pair.value);
+    }
+
+    try user.git.appendSlice(allocator, &GIT_HARDENING_KV);
+    try writeGitConfigEntries(&env, user.git.items);
+    try env.put("GIT_TERMINAL_PROMPT", "0");
+
+    if (args.ceiling_dir) |cdir| {
+        const resolved = try resolveCeilingDirAlloc(allocator, cdir);
+        defer allocator.free(resolved);
+        try env.put("GIT_CEILING_DIRECTORIES", resolved);
+    }
+    if (args.build_home) |h| {
+        try env.put("HOME", h);
+        try env.put("TMPDIR", h);
+        const local_cache = try std.fmt.allocPrint(allocator, "{s}/zig-local-cache", .{h});
+        defer allocator.free(local_cache);
+        try env.put("ZIG_LOCAL_CACHE_DIR", local_cache);
+        const local_pkg = try resolveRelativeBuildPathAlloc(allocator, io, args.cwd, h, "zig-local-pkg");
+        defer allocator.free(local_pkg);
+        try env.put("ZIG_LOCAL_PKG_DIR", local_pkg);
+    }
+    if (args.zig_global_cache_dir) |zcache| {
+        try env.put("ZIG_GLOBAL_CACHE_DIR", zcache);
+    }
+    return env;
+}
+
+test "error-path: buildEnv" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, io: std.Io) !void {
+            var map: std.StringHashMapUnmanaged([]const u8) = .empty;
+            defer map.deinit(a);
+            for ([_][2][]const u8{ .{ "PATH", "/opt/bin" }, .{ "HOME", "/home/me" }, .{ "CC", "evil" } }) |kv| try map.put(a, kv[0], kv[1]);
+            var env = try buildEnv(a, io, .{
+                .env_lookup = .fromMap(&map),
+                .build_home = "/scratch",
+                .extra_env = &.{.{ .key = "MODE", .value = "fast" }},
+            });
+            defer env.deinit();
+            try std.testing.expectEqualStrings("/opt/bin", env.get("PATH").?);
+            try std.testing.expectEqualStrings("/scratch", env.get("HOME").?);
+            try std.testing.expectEqualStrings("fast", env.get("MODE").?);
+            try std.testing.expect(env.get("CC") == null);
+        }
+    }.body, .{std.testing.io});
+    try std.testing.expect(runs >= 2);
+}
+
 fn buildChildEnv(
     allocator: Allocator,
     io: std.Io,
@@ -1005,6 +1074,7 @@ fn buildChildEnv(
         const senv = args.script_env orelse return Error.IoFailed;
         return try senv.clone(allocator);
     }
+    if (spec.env_policy == .build) return buildEnv(allocator, io, args);
 
     var env = std.process.Environ.Map.init(allocator);
     errdefer env.deinit();
@@ -1084,48 +1154,7 @@ fn buildChildEnv(
             try copyAllowlistedKeys(&env, args.env_lookup, &MINIMAL_ALLOW_KEYS);
             try copyAllowlistedKeys(&env, args.env_lookup, &.{ "SSH_AUTH_SOCK", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE", "DISPLAY" });
         },
-        .build => {
-            var user = try BuildShell.read(allocator, args.env_lookup);
-            defer user.deinit(allocator);
-            try env.put("PATH", user.path);
-            for (BuildShell.VARS, user.vars) |name, value| if (value) |v| try env.put(name, v);
-
-            // The user's GIT_CONFIG_* entries come first, any GIT_CONFIG_* key from extra_env
-            // (recipe/overlay) is refused, and qpk's 4 hardening keys come LAST.
-            for (args.extra_env) |pair| {
-                if (std.mem.eql(u8, pair.key, declaration.HF_TOKEN_VAR)) continue;
-                if (std.mem.eql(u8, pair.key, "GIT_CEILING_DIRECTORIES")) continue;
-                if (isReservedGitConfigEnvKey(pair.key)) {
-                    std.debug.print("qpk: build environment refuses reserved git config key '{s}'\n", .{pair.key});
-                    return Error.ReservedEnvKey;
-                }
-                try env.put(pair.key, pair.value);
-            }
-
-            try user.git.appendSlice(allocator, &GIT_HARDENING_KV);
-            try writeGitConfigEntries(&env, user.git.items);
-            try env.put("GIT_TERMINAL_PROMPT", "0");
-
-            if (args.ceiling_dir) |cdir| {
-                const resolved = try resolveCeilingDirAlloc(allocator, cdir);
-                defer allocator.free(resolved);
-                try env.put("GIT_CEILING_DIRECTORIES", resolved);
-            }
-            if (args.build_home) |h| {
-                try env.put("HOME", h);
-                try env.put("TMPDIR", h);
-                const local_cache = try std.fmt.allocPrint(allocator, "{s}/zig-local-cache", .{h});
-                defer allocator.free(local_cache);
-                try env.put("ZIG_LOCAL_CACHE_DIR", local_cache);
-                const local_pkg = try resolveRelativeBuildPathAlloc(allocator, io, args.cwd, h, "zig-local-pkg");
-                defer allocator.free(local_pkg);
-                try env.put("ZIG_LOCAL_PKG_DIR", local_pkg);
-            }
-            if (args.zig_global_cache_dir) |zcache| {
-                try env.put("ZIG_GLOBAL_CACHE_DIR", zcache);
-            }
-        },
-        .script => unreachable,
+        .build, .script => unreachable,
     }
 
     // Ensure PATH always exists when not explicitly stripped to empty in tests
