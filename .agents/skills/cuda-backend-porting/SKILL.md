@@ -1,75 +1,74 @@
 ---
 name: cuda-backend-porting
 description: >-
-  Port, wire, and optimize NVIDIA CUDA kernels and CUDA Graphs in Quicksilver
-  and downstream engines: zero-link-dep `dlopen("libcuda.so.1")` / NVRTC
-  loading, CUDA Graph capture and steady-state decode replay, stream/event
-  discipline, `ptxas`/`nvdisasm`/`ncu` forensics, and cross-backend bit-exact
-  parity across Metal, CUDA, and CPU.
+  Work on the NVIDIA CUDA backend of Quicksilver (`src/backend/cuda.zig`,
+  `packages/backends/quickcuda`): run-time `dlopen` of `libcuda.so.1` and
+  NVRTC, error reporting through `lastError`, kernel compilation and math
+  modes, determinism and CPU-reference checks, and the build, driver-test and
+  smoke commands.
 ---
 
-# CUDA Backend, Kernel & Graph Porting Guide
+# CUDA Backend Guide
 
-Use this skill when implementing or optimizing CUDA kernels, executors, or KGDAG CUDA lowering in `quicksilver` (`src/backend/cuda.zig`, `packages/backends/quickcuda`) or downstream model engines on Linux NVIDIA GPUs (`sm_86` through `sm_120+`).
+Use this skill when you change the CUDA backend (`src/backend/cuda.zig`, `src/backend/cuda_api.zig`), the plugin `packages/backends/quickcuda`, or a CUDA kernel of an operation.
 
----
-
-## 1. Driver, NVRTC & Probing Discipline
-
-1. **Zero compile-time link dependency on `libcuda` / `libnvrtc`**:
-   - Dynamically resolve `libcuda.so.1` (driver API: `cuInit`, `cuDeviceGet`, `cuDeviceGetAttribute`, `cuDeviceTotalMem_v2`, `cuCtxCreate`, `cuModuleLoadDataEx`, `cuLaunchKernel`, `cuStreamBeginCapture`, `cuGraphInstantiate`, `cuGraphLaunch`) and `libnvrtc.so` (runtime compile) at runtime via `dlopen` + `dlsym`.
-   - Always check `CUresult != CUDA_SUCCESS` and surface `cuGetErrorName` / `cuGetErrorString` through `lastError` — never ignore driver return codes.
-2. **Prebuilt PTX / CUBIN vs NVRTC**:
-   - Compile kernels for the active device's `sm_<major><minor>` (or ship PTX + CUBIN with matching `-arch=sm_XX`) and cache compiled `CUmodule` / `CUfunction` handles at model open time (`rt_jit == 0` during serving).
-   - Never trigger NVRTC compilation on the first decode token or inside a captured CUDA Graph.
-3. **VRAM & pinned-memory budgeting**:
-   - Allocate persistent activation/KV/scratch arenas once at load time (using a phase-overlay `BufferPlan` so non-overlapping layers reuse the same VRAM addresses).
-   - Never read host-pinned/GTT memory repeatedly across workgroups in a GEMM/GEMV; stage once into device VRAM (`perf-lens-memory-hierarchy`).
+The backend runs on 64-bit Linux. Only two operations have a CUDA kernel: `rmsNorm` (`packages/groups/ops/src/rmsnorm.cu`) and `fusedGateUp` (`packages/groups/llm/src/fused_gate_up.cu`). All other operations return `UnsupportedOperation`. The backend cannot run a model yet. See `packages/backends/quickcuda/README.md`.
 
 ---
 
-## 2. CUDA Graph Capture & Replay Rules
+## 1. Driver and NVRTC Loading
 
-CUDA Graphs eliminate per-kernel host launch overhead in latency-sensitive decode (`M=1`) and speculative verify (`M=2..8`):
-
-1. **Capture boundary**:
-   - Capture the full steady-state step (every layer + norm + attention + MoE + LM head + argmax) on a dedicated non-default `CUstream` (`cuStreamBeginCapture(..., CU_STREAM_CAPTURE_MODE_RELAXED)` -> `cuStreamEndCapture` -> `cuGraphInstantiate`).
-   - **Zero host syncs, zero dynamic `cuMemAlloc`/`cuMemFree`, and zero host-dependent branching** inside the captured region.
-2. **Dynamic step parameters without re-capture**:
-   - Pass mutable per-step scalars (`token_id`, `kv_pos`, `seq_len`, `kv_len`) through a small device-resident parameter struct updated via a single `cuMemcpyHtoDAsync` into fixed device memory BEFORE `cuGraphLaunch`, so the graph topology and kernel argument pointers stay constant across every token!
-   - When sequence length crosses a bucket boundary or grid geometry must change (e.g., split-KV partitions), cache one graph per bucket/regime rather than re-capturing per token.
-3. **Multi-token & speculative verify alignment**:
-   - Capture separate graphs per regime (`M=1` decode, `M=K` speculative verify, draft step) and verify that KV positions, recurrent state pointers, and catch-up tokens stay strictly aligned when switching between chunked prefill, verify, and decode.
-   - Always test `cuGraphDestroy` / `cuGraphExecDestroy` cleanly on engine `close()` and slot reset.
-
----
-
-## 3. Numerics, Parity & Forensics
-
-1. **Numerics (`kernel-port-numerics`)**:
-   - Watch `--use_fast_math` vs default IEEE FMA (`__fmaf_rn`), `expf`/`rsqrtf` precision, `__bfloat16` rounding points, warp shuffle reduction order (`__shfl_xor_sync(0xffffffff, ...)`), and NaN propagation in `fmaxf`/`fminf`.
-   - Never use nondeterministic float `atomicAdd` in served inference paths; use deterministic reductions or sorted/direct stores (`perf-lens-determinism-parity`).
-2. **Compiler & hardware forensics**:
-   - Compile with `-Xptxas=-v` (or NVRTC `--ptxas-options=-v` / `cuModuleLoadDataEx` JIT info log) to verify **0 bytes spill stores/loads**, register count per thread, and shared memory usage (`perf-lens-occupancy`).
-   - Disassemble hot loops with `nvdisasm` / `cuobjdump -sass` to verify vectorized `LDG.E.128` / `STG.E.128`, tensor-core `HMMA`/`IMMA`/`MMA` density, and zero unexpected local-memory (`LDL`/`STL`) traffic.
-   - Profile end-to-end timelines with `nsys` (launch bubbles, host syncs, graph replay gaps) and kernel rooflines with `ncu` (SOL SM %, SOL DRAM %, L2 hit rate, warp stall reasons).
-3. **Full-range verification**:
-   - Check bit-exact / tolerance-pinned parity against the reference engine on single-token, multi-chunk prefill, speculative verify, and multi-request repeat runs (`qsrv kl-eval` + repeated greedy SHA).
-   - Measure all regimes (`M=1`, `M=2..8`, `M=9..16`, `M=64..16384+`) under verified full GPU clocks (`perf-lens-platform-state`).
+1. **No link-time dependency on `libcuda` or `libnvrtc`.**
+   - `cuda_api.open` loads the library with `dlopen`, and `cuda_api.bind` resolves every field of a function table with `dlsym`.
+   - The driver library is `libcuda.so.1`. NVRTC is `libnvrtc.so.12`, `libnvrtc.so.13` or `libnvrtc.so`, in that order.
+   - The bound driver functions are the fields of `cuda_api.Driver`. The NVRTC functions are the fields of `cuda_api.Compiler` and `cuda_api.CubinCompiler`.
+   - If the library lacks one field, `bind` fails with `UnsupportedOperation` ("Missing CUDA symbol"). A new field therefore makes the whole table fail on a driver without that function.
+2. **Check every `CUresult`.**
+   - Wrap each driver and NVRTC call in `check(status, "<name>", err)`. It returns `err` and stores `<name> failed (<status>)` in a thread-local message.
+   - `cuda_api.lastError` returns that message. Callers read it with `quicksilver.device.lastErrorFor(device.vt)` (`src/device.zig`).
+   - A failed command buffer also reports the name from `cuGetErrorName`.
+   - An NVRTC compile error returns `PipelineCompileFailed` with the NVRTC log in the message.
 
 ---
 
-## 4. Quicksilver CUDA Build & Smoke Commands
+## 2. Compiling Kernels
+
+1. **Languages.** `dev.compileKernel(lang, source, name, mode)` accepts:
+   - `.cuda_c`: NVRTC compiles the source to PTX for `compute_<major><minor>` of the device, then the driver loads it.
+   - `.ptx` and `.cubin`: prebuilt images. A cubin must be a 64-bit CUDA ELF file (`checkCubin`). Loaded cubins are shared by SHA-256 digest.
+   - Any other language returns `UnsupportedOperation`.
+2. **Math modes** (`src/backend/math_mode.zig`, target `.nvrtc`):
+   - `.precise`: `--fmad=false --prec-div=true --prec-sqrt=true --ftz=false -DQS_REQUIRE_PRECISE=1`.
+   - `.fast`: `--use_fast_math -DQS_FAST_MATH=1`.
+   - `.mlx_safe` and `.mlx_stock` are Metal-only. CUDA refuses them with `UnsupportedOperation`.
+   - Prebuilt PTX and cubins load only in `.fast` (`MathMode.forbidsPrebuilt`). In any other mode they fail with `PipelineCompileFailed`.
+3. **Kernel arguments.** On load, the backend reads each parameter size with `cuFuncGetParamInfo`. It refuses missing or undersized bindings before a launch.
+
+---
+
+## 3. Numerics and Checks
+
+1. **Numerics** (`kernel-port-numerics`):
+   - Only `.precise` passes `--fmad=false`. In `.fast`, expect FMA contraction.
+   - Watch `__bfloat16` rounding points, warp-shuffle reduction order and NaN handling in `fmaxf` / `fminf`.
+2. **Determinism.** A served kernel uses no nondeterministic float atomics (`AGENTS.md`, section 3, item 6). Use fixed-order reductions or direct stores (`perf-lens-determinism-parity`).
+3. **CPU reference.** Compare each CUDA kernel with a CPU result, as `smoke.py` and `zig build cuda-driver-test` do.
+4. **Speed.** Before you swap or delete a served kernel, time every served range: decode (`M=1`), speculative verify (`M=2..8`), prompt tails (`M=9..16`) and prefill (`M=64..4096+`) (`AGENTS.md`, section 3, item 6). Check the GPU clocks first (`perf-lens-platform-state`).
+
+---
+
+## 4. Build and Smoke Commands
 
 ```sh
-# Cross-platform compile of quickcuda plugin (does not require GPU to build)
+# Build the quickcuda plugin into zig-out/lib (no GPU needed)
 zig build quickcuda -Doptimize=ReleaseFast -Dprecompile-metal=false
 
-# Live CUDA driver + NVRTC + kernel execution suite (Linux + NVIDIA GPU + CUDA Toolkit)
+# Live driver test: memory, copies, compilation and kernel runs (Linux, NVIDIA GPU, CUDA Toolkit)
 zig build cuda-driver-test -Dprecompile-metal=false
 
-# Standalone NVRTC kernel smoke test
+# Compile rmsnorm.cu with NVRTC and compare it with the CPU (GPU with compute capability 8.6 or newer)
 python3 packages/backends/quickcuda/smoke.py
+# Compile only, no GPU: --compile-only. Name the NVRTC library: --nvrtc <file>
 ```
 
-Related: `quickbackend-authoring`, `kgdag-architecture`, `kernel-port-numerics`, `kernel-port-speed`, `perf-lens-platform-state`, `perf-lens-occupancy`.
+Related: `quickbackend-authoring`, `kernel-port-numerics`, `kernel-port-speed`, `perf-lens-platform-state`, `perf-lens-determinism-parity`.

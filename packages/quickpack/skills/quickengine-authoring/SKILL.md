@@ -58,14 +58,13 @@ Never duplicate option parsing logic between recipes, `qsrv`, and `open()`:
 
 ## 4. Recipes & `quickpack.yaml` Packaging
 
-- Keep device-specific tuning in `recipes/<backend>/<device>.yaml` (`recipe.schema: 2`), NEVER hardcoded as hidden engine defaults:
+- Keep device-specific tuning in `recipes/<backend>/<device>.yaml` (`recipe.schema: 2`), never as hidden engine defaults. The folder sets the backend; `target:` has no `backend` key. For example, `recipes/cuda/linux-x86_64.yaml`:
   ```yaml
   recipe:
     schema: 2
   target:
     os: linux
     arch: x86_64
-    backend: cuda
   serve:
     weight: MyModel-Q4
     engine_options:

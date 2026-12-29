@@ -1,90 +1,90 @@
 ---
 name: kgdag-air-zero-overhead
 description: >-
-  Metal 4.0 LLVM AIR zero-overhead proofs, spill/alloca budgets, outlining
-  checks, fast-math integrity, and occupancy gates for Quicksilver/TurboNAX
-  KGDAG shaders (`turbonax-air-check`, `metal -S -emit-llvm`). Load after
+  Metal LLVM AIR zero-overhead checks for Quicksilver KGDAG shaders: outlined
+  helpers, private stack allocas, warnings, math-mode integrity, `dag == direct`
+  proofs with a mutant, and pipeline occupancy fields
+  (`zig build quickgroup-fusion-test`, `metal -S -emit-llvm`). Load after
   writing or editing any `.qkh.hpp` kernel or KGDAG graph before benchmarking.
 ---
 
-# KGDAG Metal 4.0 AIR Zero-Overhead & Spill Verification
+# KGDAG AIR zero-overhead checks
 
-Never assume a C++ template hook or KGDAG abstraction compiled to zero overhead. Always inspect the compiled **Metal 4.0 LLVM AIR** and enforce fail-closed gates before trusting any benchmark.
+Never assume a C++ template hook or KGDAG abstraction compiled to zero overhead. Inspect the compiled LLVM AIR before you trust a benchmark.
 
-## 1. The 5 Non-Negotiable AIR Invariants
+The checker is `tools/fusion_zero_overhead_check.zig`. `zig build quickgroup-fusion-test` runs it (with the generator `qs-fusion-gen` and the fusion ABI tests). Outside CI, it skips the Metal AIR part when the pinned Metal toolchain is absent; in CI that is a failure.
 
-Every generated Metal 4.0 shader (`metal -std=metal4.0 -O2`) MUST pass all 5 invariants enforced by `turbonax-air-check`:
+## 1. The invariants the checker enforces
 
-| # | Invariant | What Fails It | How to Fix |
+The hygiene loop covers the registered `DEVICE_SMOKE_GRAPHS` of the `nax`, `ops`, `elem` and `llm` groups. A new graph is checked only once it is registered there.
+
+| # | Invariant | What fails it | How to fix |
 |---|---|---|---|
-| 1 | **Zero compiler warnings** | Any `warning:` in stderr (unused local, `-Wunneeded-internal-declaration`, implicit sign conversion) | Move hook-only helpers inside their hook struct; explicit casts; remove dead vars |
-| 2 | **Exact entry symbol present** | Missing `define ... @qs_fus__<id>(` | Verify graph `id` and `turbonax-fusion-gen` registration |
-| 3 | **Zero unintended outlined functions** | Any non-entry `define` outside Metal/MPP stdlib stubs | Add `QS_FORCEINLINE` (`__attribute__((always_inline))`) to every helper and lambda; never take function pointers on device |
-| 4 | **Allowlisted private stack `alloca` budget** | Any unexpected `alloca` in LLVM AIR (default budget is **`0`** for all new shaders!) | Eliminate dynamic array indexing (`arr[runtime_i]`), add `#pragma clang loop unroll(full)`, keep small arrays in registers or threadgroup SRAM |
-| 5 | **Fast-math mode integrity** | `fast` FP ops in `.precise`/`.mlx_safe` shaders, OR `.fast` shader emitting `fp_fast == 0 && fp_nonfast > 2` | Match `math_mode` in `graphs.zig` (`fast` -> `-fmetal-math-mode=fast`, `mlx_safe` -> `-fmetal-math-mode=safe -DQS_REQUIRE_PRECISE=1 -DQS_FP_CONTRACT_ON=1`, `precise` -> `-fmetal-math-mode=safe -DQS_REQUIRE_PRECISE=1`) |
+| 1 | **No warnings** (`elem` and `llm` units compile with `-Werror`) | Any compiler warning: unused local, unneeded internal declaration, implicit sign conversion | Move hook-only helpers inside their hook struct; use explicit casts; remove dead variables |
+| 2 | **Entry symbol present** | No `define ... @qs_fus__<id>(` in the AIR (`MissingFunctionInIr`) | Check the graph `id` and its registration |
+| 3 | **No outlined helpers** | Any `define` other than the entry and, in Metal 4.0, the `metal::` / `mpp::` tensor wrappers (`OutlinedHelperCallDetected`). `elem` and `llm` units must have exactly 1 `define`. | Mark every helper and lambda `QS_FORCEINLINE` (`__attribute__((always_inline))`, `packages/groups/common/include/qs_kernel.h`); no function pointers on the device |
+| 4 | **0 user-array allocas; Metal 4 tensor scaffolding is allowed** | Any `alloca` except `simdgroup_matrix` and, in Metal 4.0, `matmul2d_descriptor`, `metal::array`, `[2 x i32]` and `alloca i8, i64 %` (`UnexpectedAllocaInMetalAir`). `elem` and `llm` units have a per-graph cap in `maxAllowedAllocasForLlm` (0 unless listed). | Remove dynamic indexing (`arr[runtime_i]`); keep small arrays in registers or threadgroup memory |
+| 5 | **Math-mode integrity** | `.mlx_safe` that does not contract `a*b+c` to FMA or loses strict `fdiv`; `.precise` that contracts to FMA; `src/metal/qs_nonfinite.h` folded to `air.fast_fmax`, `air.fmax`, `air.fast_fmin` or `air.fmin`, or losing its bit guards, under `.precise`, `.mlx_safe` or `.fast` | Use the mode that `pipelineMathMode(math_order, group)` gives the graph (`src/backend/math_mode.zig`). There are four modes: `.fast`, `.precise`, `.mlx_safe`, `.mlx_stock`. Their flags are in `spec()` in the same file. |
 
-### Distinguishing Legitimate MPP Accumulators from Register Spills
+### Allocas from the MMA core
 
-- A `cooperative_tensor` MMA core (`BM=64, BN=64, NSG=8`, `CAP=16`) may legitimately emit **`alloca [16 x float]`** (e.g., `2` allocas for `acc_g[16]` + `acc_u[16]`) when MPP's `cooperative_tensor` indexing prevents SROA — **ONLY** allowlist the exact count in `turbonax_air_check.zig` with a comment proving why, and verify that adding a new hook adds **`0` extra allocas** over the base core.
-- **Any** unexpected `alloca` (e.g., an array indexed by a non-unrolled runtime loop variable) causes private stack traffic to device DRAM and kills throughput by 2×–10×.
+A `cooperative_tensor` MMA core can need an alloca because the tensor indexing prevents SROA. Raise a cap only in `maxAllowedAllocasForLlm` (or the allow list in `checkAirHygiene`), with a comment that says why. A new hook must add 0 allocas over the base core.
 
-## 2. Exact Command to Inspect AIR Directly
+An unexpected `alloca` (for example an array indexed by a loop variable that was not unrolled) means private stack traffic. Measure its cost; do not assume a number.
 
-Compile any generated `.metal` shader straight to readable LLVM AIR on stdout (macOS / Xcode Metal 4.0 toolchain):
+## 2. Inspect the AIR directly
+
+Compile a generated `.metal` shader to readable LLVM AIR. Use the flags of the graph's math mode (see the table in `kernel-port-speed`, section 1). The `.fast` form:
 
 ```bash
 SDK=$(xcrun --show-sdk-path --sdk macosx)
-xcrun -sdk macosx metal -isysroot "$SDK" -std=metal4.0 -O2 \
-  -fmetal-math-mode=fast -S -emit-llvm -o - \
-  path/to/shader_metal.metal > /tmp/shader.ll
+xcrun -sdk macosx metal -isysroot "$SDK" -std=metal4.0 -mmacosx-version-min=26.0 -O2 \
+  -fmetal-math-mode=fast -fmetal-math-fp32-functions=fast -DQS_FAST_MATH=1 \
+  -S -emit-llvm -o /tmp/shader.ll path/to/shader_metal.metal
 ```
 
-Quick forensics on `/tmp/shader.ll`:
+Quick checks on `/tmp/shader.ll`:
 
 ```bash
-# 1. Check all function definitions (should ONLY be @qs_fus__<id> + stdlib stubs)
-grep "^define " /tmp/shader.ll
-
-# 2. Check all stack allocas (spills / local memory)
-grep -n " alloca " /tmp/shader.ll
-
-# 3. Count threadgroup barriers (watch for barriers_in_loop >= 2!)
-grep -c "air.wg.barrier" /tmp/shader.ll
+grep "^define " /tmp/shader.ll     # only @qs_fus__<id> and allowed wrappers
+grep -n " alloca " /tmp/shader.ll  # compare with invariant 4
+grep -c "barrier" /tmp/shader.ll   # compare with the original kernel
 ```
 
-## 3. Mandatory Zero-Overhead Proofs
+Unroll pragmas: check in the AIR whether a `#pragma clang loop unroll(...)` took effect, and decide by a timed A/B (`kernel-port-speed`, S18 and section 4). Do not add one only to remove an alloca.
 
-### A. Before/After Sibling AIR Diff (Required When Touching Shared Cores)
+## 3. Zero-overhead proofs
 
-Whenever you add a new hook (e.g., `Stage1Hint4lWeightHook`) to an existing core, prove that **every untouched sibling shader** compiles to **100% byte-for-byte identical LLVM AIR**:
+### A. Sibling AIR diff (when you touch a shared core)
+
+When you add a hook to an existing core, prove that every untouched sibling shader compiles to identical AIR:
 
 ```bash
-# Before edit: dump AIR for every existing sibling graph to scratch/air-before/<name>.ll
-# After edit:  dump AIR for the same sibling graphs to scratch/air-after/<name>.ll
-diff -u scratch/air-before/<name>.ll scratch/air-after/<name>.ll
-# MUST exit 0 with ZERO diff lines!
+# Before the edit: dump the AIR of every sibling graph to scratch/air-before/<name>.ll
+# After the edit:  dump the same graphs to scratch/air-after/<name>.ll
+diff -u scratch/air-before/<name>.ll scratch/air-after/<name>.ll   # must show no difference
 ```
 
-### B. `dag == direct` Proof + Mutant Catch
+### B. `dag == direct` proof and a mutant
 
-For new core families, verify `quickgroup_fusion` adds zero overhead over a hand-written direct core:
-1. Compile the KGDAG-generated shader and a hand-written direct instantiation to LLVM AIR.
-2. Normalize only symbol names / metadata IDs and diff the function body + referenced attribute groups -> **byte-for-byte identical**.
-3. Inject a `+1.0f` mutant into the direct shader and confirm the AIR diff **catches it loudly** (proves the comparator is not vacuous).
+The checker compiles the generated shader and a hand-written direct binding, normalizes symbol names and attribute group IDs, and requires identical function bodies and attributes (`checkPairAndMutant`, `EmptyHookOverheadDetected` on a difference). It then applies a mutant (for example `+1.0f`) and requires that the AIR differs, so the comparison is not vacuous.
 
-## 4. Pipeline Occupancy & Dynamic Caching Check (Apple9/10)
+To add a proof for a new core family, add a `fusion.contract.Metal4AirProofSpec` entry with a direct tail and a mutant needle to the group's `air_proofs.zig` (see `packages/groups/nax_int8/air_proofs.zig`).
 
-After AIR is clean, inspect live `MTLComputePipelineState` metrics at runtime (and enforce floors in `op_contract` dispatch):
+## 4. Pipeline occupancy fields
 
-- **`max_total_threads_per_threadgroup` (`max_tg_threads`)**: Watch for silent drops from **`1024` -> `512`** (or `512` -> `256`). A 2× occupancy drop on M5 Ultra (Apple10) often wipes out the gain of a fusion.
-- **`thread_execution_width` (`simd_width`)**: Must be `32` on Apple Silicon.
-- **`static_tg_memory_bytes`**: Keep `<= 16,384 B` for `>= 2 TG/core` occupancy when register count allows; never exceed `32,768 B`.
-- Check live occupancy alongside `perf-lens-occupancy` whenever register pressure or SMEM grows.
+After the AIR is clean, read the fields of `Pipeline` (`src/device.zig`):
 
-## 5. Run the Full Automated Gate
+- `maxTotalThreadsPerThreadgroup()` (`max_tg_threads`): compare with the original kernel. A silent drop (for example 1024 to 512) can cancel the gain of a fusion.
+- `threadExecutionWidth()` (`simd_width`).
+- `staticThreadgroupMemoryLength()` (`static_tg_memory_bytes`, `?u32`): `null` means unknown, not zero. Plugin pipelines always report `null`, so check the size at build time. A run-time gate on this field refuses every plugin launch. Add one only on purpose, and name the fix in its error, as the NAX BF16 dispatch does with `StaticTgMemoryUnknown` (`packages/groups/nax_bf16/README.md`).
 
-In TurboNAX:
+Check threadgroup memory at build time: the graph contract refuses more than `MAX_SMEM_BYTES` (32,768 bytes, `packages/groups/fusion/src/contract.zig`). Do not assume an occupancy cliff at a fixed size. Read the pipeline's threadgroup memory and measure occupancy on the box (`perf-lens-occupancy`).
+
+## 5. Run the gate
+
 ```bash
-zig build v2-test
+zig build quickgroup-fusion-test
 ```
-This runs `turbonax-fusion-gen`, `turbonax-air-check` across **all** generated shaders in parallel (checking warnings, outlines, `alloca` budgets, math modes, and `dag == direct` proofs), plus all comptime ABI & contract tests. Never submit or benchmark a shader that fails `v2-test`.
+
+Never submit or benchmark a shader that fails it.

@@ -2,85 +2,85 @@
 name: kgdag-architecture
 description: >-
   Decomposing GPU kernels into composable Quicksilver KGDAG cores, loaders,
-  hooks, and stores (`quickgroup_fusion`, TurboNAX v2). Load before designing
-  any new fuseable kernel, refactoring a monolithic shader into a kernel group,
-  or adding a quant/epilogue variant to an existing core.
+  hooks, and stores (`quickgroup_fusion`). Load before designing any new
+  fuseable kernel, refactoring a monolithic shader into a kernel group, or
+  adding a quant/epilogue variant to an existing core.
 ---
 
 # KGDAG Architecture: Composable Fuseable Kernels
 
-Use this skill to decompose monolithic GPU shaders into zero-overhead, compile-time-verified **Kernel Group DAGs (KGDAGs)** via Quicksilver's `quickgroup_fusion` compiler (`packages/groups/fusion`).
+Use this skill to split monolithic GPU shaders into compile-time-checked **Kernel Group DAGs (KGDAGs)** with Quicksilver's `quickgroup_fusion` package (`packages/groups/fusion`).
 
-## 1. Core Architectural Invariants (Non-Negotiable)
+## 1. Core Architectural Invariants
 
-1. **One canonical block KGDAG structure across quant families; swap ONLY the quant decoder & epilogue hooks.**
-   Across a model's quant family (e.g., `HINT8`, `HINT4L`/`HINT4*`, `Affine Q2/Q4/Q6/Q8`, `EXL3`, `NVFP4`), every architectural block (`HC`, `PLE`, `GDN`, `Full-Attn/QSA`, `MoE`, `LM-Head`) MUST share **ONE canonical KGDAG structure, tiling schedule, and fusion boundary**, differing only in its comptime-swapped quant hooks:
-   - **Per-quant hook groups** (`quant_hint8`, `quant_hint4`, `quant_affine`, ...) own **only** format metadata, `WeightDecoder` / `WeightTileLoader` hooks, and format-specific `ActPrep` / `OutEpilogue` hooks (`Bf16Identity`, `Fwht256Rot`, `Fwht256QuantI8`, `Bf16RoundedF32`).
-   - **Shared op core groups** (`hc`, `gdn`, `qsa`, `moe`, `lm_head`) own the schedule, barriers, multi-row weight reuse, verify-width expert dedup, and epilogue fusion **once**, parameterized by `(WeightDecoder, ActPrep, OutEpilogue)`.
-   - Only genuinely distinct hardware MMA pipes (e.g., Apple Silicon **INT8 NAX** shared by `HINT8`/`HINT4L`/`W8A8` vs **BF16 NAX** for `Affine`/FP) keep separate prefill GEMM cores, while still sharing the same loader and epilogue hook contracts.
-   - **Never copy-paste a block core per quant format** — duplicating cores per quant causes fusion drift (one quant gets inline shared expert or verify dedup while another stays unfused).
-   - **Extract the fastest existing kernel verbatim — NEVER rewrite a winning schedule from scratch.** When unifying 2+ quant packs (`HINT8`, `HINT4L`, `oQ4e`, ...) or porting an existing kernel, FIRST compare all existing pack/reference implementations on `main` (grid TG count, TG size, SMEM, barriers, software prefetch, row reuse, branchless NaN-safe helpers) and lift **the fastest winning kernel verbatim** as the shared core body, parameterizing ONLY the weight-decoder and epilogue hooks. If `main` already has a fast composable KGDAG core for a served call (e.g. `encodeAttnGateMulQuantPrefill`), keep it as the single owner — NEVER write a second KGDAG kernel from scratch beside it. Never drop tuned software prefetch (`pw_nxt`/`m64_nxt`/`ws_nxt`), SMEM preloads, or high-TG grids during unification.
-   - **Single owner for serving dispatch, load-time prewarm, and scratch sizing:** One serving-policy module must drive runtime dispatch, load-time FC prewarm (`rt_jit == 0`, `prewarm_late_fc == 0`), and scratch allocation so the launched kernel set and prewarmed set can never drift apart, and missing preconditions fail closed with a named error instead of silently falling back to a retired or wrong-regime kernel.
-   - **Never fuse a wide block reduction/transform (like 256-col FWHT) into a weight-matrix GEMV if it collapses the threadgroup grid below GPU core count.** On an 80-core GPU, forcing `N_TILE=256` on `INTER=512` (18 TGs vs 2,304 TGs in MoE S1) or `H=2048` (8 TGs vs 128 TGs in HC L2) leaves 75–90% of cores idle to avoid a ~1 us SLC-resident epilogue. Keep the GEMV at full chip saturation and run FWHT-256 as a tiny SLC-resident epilogue (or only fuse it into vector/elementwise kernels with no weight matrix).
-   - **Replace, never accumulate a 3rd kernel set:** unifying a block replaces its legacy per-pack cores in the same PR or the immediate follow-up PR.
-   - **Strict verify row invariance & reachable widths:** multi-row verify/dedup kernels (`M = 2..max_verify`) may share weight reads across rows, NEVER change per-row reduction order (`M = 2..N` == `M = 1` at 0-ULP); never generate dead row-width variants beyond what a served request actually reaches.
-2. **All KGDAG variants are static, build-time AOT-compiled, and `qsrv` + recipes must run every variation.**
-   Recipes (`recipes/*.yaml`) are purely declarative route/option selectors (never overwriting or dynamically assembling KGDAGs at runtime). Every served quant variation (`HINT4L`, `HINT8`, `oQ4e`, plain + drafted) compiles at build time into the ONE `.metallib` (`rt_jit == 0`) and MUST be verified runnable through `qsrv` with its updated recipes.
-3. **Zero-default comptime contracts & single-site `quickfusion` imports.**
-   Every `KernelNode`, `NodeContract`, `SlotContract`, `MatmulTileConfig`, and `SmemArrayDecl` has **zero default field values**. Omitting any field is a Zig compile error; unknown enum integers fail closed (`fromInt`). Group `quickgroup_fusion` / `quickfusion` (`contract`, `tree`, `params`, `codegen`) imports in ONE place per file so module moves are a 1-line edit.
-4. **Single-owner vocabulary (no copied enums).**
-   Reuse `quicksilver`'s `DType`, `MathOrder`, `MathMode`, `BackendKind`, `op_contract.OperandRole`, and `quickformats`'s `QuantFormat` / `TransformKind`. Never define local duplicate enums.
-5. **Narrowed visibility (`Node__Ctx`).**
-   Each hook declares ONLY the coordinates (`needs_context: ContextMask`) and buffers/scalars (`operands`) it reads or writes. The generator emits `struct qs_hooks::<Node>__Ctx` with strictly those fields so hooks cannot silently reach across unrelated kernel state.
+1. **One KGDAG structure per block across quant formats. Swap only the decoder and epilogue hooks.**
+   Across the quant formats that a model serves (for example `mlx_q4_g64`, `hint8_h256` and `nvfp4` in `quickformats.QuantFormat`), each block of the model uses one KGDAG structure, one tiling schedule and one fusion boundary. Only its comptime hooks change.
+   - **Per-format hooks** own only format metadata, the weight decoder or tile loader, and format-specific activation-prep and output-epilogue hooks.
+   - **Shared op cores** own the schedule, barriers, multi-row weight reuse, verify-width dedup and epilogue fusion once, parameterized by those hooks.
+   - Only a different hardware MMA pipe keeps a separate core. Example: `packages/groups/nax_int8` and `packages/groups/nax_bf16` are separate cores that use the same slot and hook contracts.
+   - **Never copy a block core per quant format.** Copies drift: one format gets a fusion and another stays unfused.
+   - **Lift the fastest existing kernel verbatim. Never rewrite a winning schedule from scratch.** Before you unify two or more formats or port a kernel, compare all existing implementations on `main`: threadgroup count, threadgroup size, SMEM, barriers, software prefetch, row reuse and branchless helpers. Lift the fastest one as the shared core body and parameterize only the decoder and epilogue hooks. If `main` already has a KGDAG core for a served call, keep it as the only owner. Never drop tuned prefetch, SMEM preloads or grid shape during unification.
+   - **One owner for serving dispatch, load-time prewarm and scratch sizing** (`AGENTS.md`, section 3, item 1). The launched kernel set and the prewarmed set must not drift: `rt_jit == 0` and no function-constant pipeline compiled after load. A missing precondition fails closed with a named error. See `kgdag-op-contract-dispatch`, section 4.
+   - **Do not fuse a wide block transform into a weight GEMV if it cuts the grid below the GPU core count.** Example: forcing the output tile to the 256-column width of a Hadamard transform leaves only `N / 256` threadgroups. Keep the GEMV grid full and run the transform as a small separate epilogue kernel, or fuse it only into kernels with no weight matrix. Decide with a timed A/B (`kernel-port-speed`, section 4).
+   - **Replace, never add a third kernel set.** A PR that unifies a block removes the old per-format cores in the same PR or the next one.
+   - **Verify rows keep the single-row reduction order.** Multi-row verify kernels (`M = 2..max_verify`) may share weight reads across rows. They must not change the per-row reduction order: each row of `M = 2..N` equals `M = 1` at 0 ULP. Do not generate row widths that no served request reaches.
+2. **All KGDAG variants are static and compiled ahead of time. `qsrv` with its recipes must run every variant.**
+   Recipes (`recipes/<backend>/<device>.yaml`) only select routes and options (`serve.weight`, `serve.engine_options`). They never build or change KGDAGs at run time. Every served variant is in the prebuilt metallibs, and function-constant specializations compile at model load. Check that `qsrv` with each changed recipe runs each variant, plain and drafted.
+3. **Zero-default comptime contracts.**
+   `KernelNode`, `NodeContract`, `SlotContract`, `MatmulTileConfig` and `SmemArrayDecl` have no default field values. Omitting a field is a compile error, and an unknown enum integer fails closed through `fromInt` (`packages/groups/fusion/src/contract.zig:11-12`). Import `quickgroup_fusion` once per file and reach `contract`, `tree`, `params` and `codegen` through it, so a module move is a one-line edit.
+4. **One owner per vocabulary. No copied enums.**
+   Reuse `quicksilver`'s `DType`, `MathOrder`, `MathMode`, `BackendKind` and `op_contract.OperandRole`, and `quickformats`'s `QuantFormat` and `TransformKind`. `contract.zig` re-exports them (`contract.zig:23-35`).
+5. **Narrowed visibility (`<Node>__Ctx`).**
+   Each node declares only the coordinates (`needs_context: ContextMask`) and the buffers and scalars (`operands`) that it reads or writes. The generator emits `struct qs_hooks::<Node>__Ctx` with only those fields, so a hook cannot reach unrelated kernel state.
 
-## 2. Choose the Right Core Family & Named Slots
+## 2. Choose the Core Family and Named Slots
 
-Use named core slots (never positional swapping) so the 6-rule edge validator catches mismatches at comptime:
+Use named core slots, never positional ones. `validateGraph` (`packages/groups/fusion/src/tree.zig`, Rules 1-6) then catches mismatches at comptime.
 
-| Core Family | When to Use | Canonical Named Slots |
+| Core family | When to use | Named slots |
 |---|---|---|
-| `GemvCore` | Small-M / decode GEMVs (`M = 1..8`, register-blocked rows) | `.act_prepass`, `.act`, `.weight`, `.k_fold`, `.store` |
-| `MatmulCore` | 2D tiled NAX / tensor-core GEMMs (`BM x BN x BK` with `MatmulTileConfig`) | `.act_prepass`, `.act`, `.weight`, `.k_fold`, `.store` |
-| `MapCore` | Elementwise, reductions, fused norms/rotations, GDN, QSA, MoE coop tiles (`smem_bytes` or typed `smem_decls`, `MetalAttrProfile`) | `.in` (chainable via `QsChain`), `.store` |
-| `RopeCore` | Rotary embeddings with fused KV-cache append or norm epilogues | `.epilogue` |
+| `GemvCore` | Small-M and decode GEMVs | `.act_prepass`, `.act`, `.weight`, `.k_fold`, `.store` |
+| `MatmulCore` | 2D tiled MMA GEMMs (`MatmulTileConfig`) | `.act_prepass`, `.act`, `.weight`, `.k_fold`, `.store` |
+| `MapCore` | Elementwise ops, reductions, fused norms and rotations, cooperative tiles (`smem_bytes` or typed `smem_decls`, `MetalAttrProfile`) | `.in`, `.store` |
+| `RopeCore` | Rotary embeddings with a fused epilogue | `.epilogue` |
 
-### `NodeRole` & `Granularity`
+### `NodeRole` and `Granularity`
 
-Match every node's `role` (`core_gemv`, `core_matmul`, `core_map`, `source_loader`, `hook_prologue`, `hook_epilogue`, `prepass_reduce`, `k_fold`, `tee_store`, `indexed_gather`, `indexed_scatter`, `fixed_point_scatter`, `stencil_conv`, `dual_loader`, `row_select_epilogue`, `bounded_topk`, `int8_attn_quant`, etc.) and `granularity`:
+Give every node a `role` from `NodeRole` (`contract.zig:262`), for example `core_gemv`, `core_matmul`, `core_map`, `source_loader`, `hook_prologue`, `hook_epilogue`, `prepass_reduce`, `k_fold`, `tee_store`, `indexed_gather`, `indexed_scatter`, `fixed_point_scatter`, `stencil_conv`, `dual_loader`, `row_select_epilogue`, `bounded_topk` or `int8_attn_quant`. Give it a `granularity`:
 
-- `element` — per-scalar/vector element (activation, scale, cast).
-- `block_1d` — 1D quant/norm/FWHT block (e.g., 256-wide Hadamard / B256 group).
-- `tile_2d` — 2D MMA / cooperative weight or activation tile (`BM x BK`, `BN x BK`).
-- `row_segment` — full or segmented token row (RMSNorm, softmax, router top-k, GDN step).
+- `element`: one scalar or vector element (activation, scale, cast).
+- `block_1d`: a 1D quant, norm or transform block (for example a 256-wide Hadamard block).
+- `tile_2d`: a 2D MMA or cooperative weight or activation tile.
+- `row_segment`: a full or segmented token row (RMSNorm, softmax, router top-k).
 
 ## 3. Decomposition Decision Rules
 
-Before writing any code, answer these 4 questions:
+Answer these four questions before you write code:
 
 1. **Does an existing core already own this schedule?**
-   Check `groups/<family>/src/graphs.zig` and `groups/<family>/kernels/*.qkh.hpp`. If yes, add a new hook node + graph entry wiring it into the existing core (example: `Stage1Hint4lWeightHook` on `MoeCoopStage1DirectB256Core`).
-2. **What is the fusion boundary (what stays inside registers/SRAM vs DRAM)?**
-   Never split out a standalone dequant, requant, cast, or transpose pass that writes an intermediate tensor to DRAM and immediately reads it back. Fold dequant into the `.weight` hook, and fold activation/quantization/rotation into `.act_prepass` or `.store` epilogue.
-3. **Does the fusion preserve hardware tile floors across ALL prompt/batch regimes?**
-   Check both short (`M=1..16`, `M=1024`) and long (`M=4096..18432`) shapes! Inline weight unpack inside a `BM=64` tile wins at `M=1024` (`1.93x`), but without **row-folding** (reusing one unpacked tile across `F=4..8` row blocks) it re-unpacks the same weight tile ~8.7× at `M=17724`. Always check tile reuse factor `M_per_expert / BM` before committing to a schedule.
-4. **Is the backend intersection non-empty and portable?**
-   Declare `BackendMask` honestly (`metal`, `cuda`, `hip`, `rdna4_hsa`). Use `qs_kernel.h` portable macros so elementwise/loader/epilogue hooks compile cleanly across backends without `#ifdef` spaghetti.
+   Look in `packages/groups/<family>/src/graphs.zig` and `packages/groups/<family>/kernels/*.qkh.hpp`. If one does, add a hook node and a graph entry that wires it into that core. Example: `Hint4lG16TgpWeightLoader` (`packages/groups/nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp`) is a weight loader on the shared NAX INT8 matmul core.
+2. **What is the fusion boundary?**
+   Never add a separate dequant, requant, cast or transpose pass that writes a tensor to DRAM and reads it back at once. Fold dequant into the `.weight` hook. Fold activation quantization or rotation into `.act_prepass` or the `.store` epilogue.
+3. **Does the fusion keep tile reuse at every served prompt length?**
+   Inline weight unpack can win at short prompts and lose at long ones, where several row blocks unpack the same weight tile again. Compute the reuse factor (`rows_per_expert / BM`) at short and long lengths before you choose a schedule. See `kgdag-row-fold-and-tile-reuse`.
+4. **Is the backend set non-empty and honest?**
+   Declare `BackendMask` (`metal`, `cuda`, `hip`, `rdna4_hsa`) honestly. Use the `qs_kernel.h` macros (`packages/groups/common/include/qs_kernel.h`) so hooks compile on each backend without `#ifdef` branches.
 
-## 4. Workflow to Add or Decompose a Kernel
+## 4. Workflow to Add or Split a Kernel
 
-1. **Map the reference math & exact reduction order** (record which ops are `.precise`/`.mlx_safe` vs `.fast` and exact rounding points).
-2. **Define the nodes & graph in `groups/<family>/src/graphs.zig`** with zero-default contracts, `cpu_ref` trace hooks, `ValueType` pairs, and `smem_bytes` / `smem_decls`.
-3. **Implement the `.qkh.hpp` core/hooks** (see `kgdag-hook-design`).
-4. **Run the fusion codegen (`turbonax-fusion-gen` / `qs-fusion-gen`)** to emit self-contained `.metal` / `.cu` shaders + Zig `KernelBundle` manifest.
-5. **Verify AIR zero-overhead & lint** (see `kgdag-air-zero-overhead`) — **0 warnings, 0 unintended outlines, exact `alloca` budget, byte-identical AIR on untouched sibling hooks**.
-6. **Add fail-closed `op_contract` dispatch & AOT capture** (see `kgdag-op-contract-dispatch`).
-7. **Prove 0-ULP parity & sweep real-hardware A/B across shapes** (see `kgdag-verification-parity`).
+1. **Map the reference math and its exact reduction order.** Record the `MathMode` that the reference uses: `.fast`, `.precise`, `.mlx_safe` or `.mlx_stock` (`src/backend/math_mode.zig:24-33`). Record its exact rounding points (see `kernel-port-numerics`).
+2. **Define the nodes and the graph in `packages/groups/<family>/src/graphs.zig`** with zero-default contracts, `cpu_ref` functions, `ValueType` pairs, and `smem_bytes` or `smem_decls`.
+3. **Write the `.qkh.hpp` core and hooks** (see `kgdag-hook-design`).
+4. **Generate the sources with `qs-fusion-gen`.** The build runs it (`zig build qs-fusion-gen` builds the tool alone). It emits self-contained device sources plus `fusion_metal_units.zig`, `fusion_kernels.zig` and `manifest.tsv`.
+5. **Check AIR and warnings** with `zig build quickgroup-fusion-test` (see `kgdag-air-zero-overhead`): no unexpected outlined helpers, no unexpected allocas, and unchanged AIR on untouched sibling hooks.
+6. **Add fail-closed `op_contract` dispatch and load-time prewarm** (see `kgdag-op-contract-dispatch`).
+7. **Prove 0-ULP parity across shapes** (see `kgdag-verification-parity`). **Time it** with our paired speed test (see `kernel-port-speed`, section 4).
 
 ## 5. Anti-Patterns to Reject in Code Review
 
-- Rewriting a unified core from scratch instead of lifting the fastest existing pack kernel verbatim (silently dropping software prefetch, SMEM preloads, or 2-row reuse).
-- Fusing a 256-wide FWHT rotation into a weight-matrix GEMV when `N / 256` starves GPU cores (e.g., 18 TGs or 8 TGs on an 80-core chip) instead of running a ~1 us SLC-resident FWHT epilogue.
-- Duplicating a 400-line `.qkh.hpp` core just to swap weight storage or output dtype.
-- Passing the entire `Bindings`/`Params` struct into a simple unary hook instead of declaring narrowed `Node__Ctx` operands.
-- Leaving runtime `if (mode == ...)` branches inside an inner K-loop instead of compile-time `if constexpr` on hook tags.
-- Creating a kernel that only passes synthetic tiny shapes without checking `turbonax-air-check` and real model dimensions.
+- Rewriting a unified core from scratch instead of lifting the fastest existing kernel verbatim, and so dropping software prefetch, SMEM preloads or row reuse.
+- Fusing a wide block transform into a weight GEMV when it starves the GPU cores.
+- Copying a whole `.qkh.hpp` core only to change weight storage or output dtype.
+- Passing a whole `Bindings` or `Params` struct into a simple hook instead of declaring narrowed `<Node>__Ctx` operands.
+- A run-time `if (mode == ...)` branch in an inner K-loop instead of `if constexpr` on a hook trait.
+- A kernel that passes only small synthetic shapes and was never checked at the model's real dimensions or with `zig build quickgroup-fusion-test`.

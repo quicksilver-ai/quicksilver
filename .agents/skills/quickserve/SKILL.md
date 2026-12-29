@@ -23,7 +23,7 @@ description: >-
 | `qsrv recipe show [--json]` | Print detected device profile and every resolved serving setting with its source (loads no model) |
 | `qsrv recipe help [--json]` | Load the engine library (no weights) and list all engine-declared options with current values |
 | `qsrv kl-eval --model <dir> --ref-model <dir> [--engine <path>] [--ref-engine <path>]` | Compare next-token probabilities between candidate and reference engines/weights on a prompt |
-| `qsrv bench [--prompts <dir>] [--json <file>]` | Run standardized prefill/decode/TTFT/wall/hit-rate/memory benchmark runs (where supported) |
+| `qsrv bench [--prompts <dir>] [--json <file>]` | Run the standard benchmark cell on macOS and print prefill, decode, TTFT, wall time, hit rate and memory |
 | `qsrv --help` | Print all CLI flags and defaults |
 
 ---
@@ -33,9 +33,9 @@ description: >-
 When flags are omitted, `qsrv` resolves components in deterministic order:
 
 1. **Store selection**:
-   - Uses `./.quickpack/` (and `./quickpack.yaml`) when inside a local `qpk` project.
-   - Outside a local project (no `./quickpack.yaml` or `./.quickpack/`), falls back automatically to the user-global store at `$QUICKPACK_HOME/global` (default `~/.quickpack/global`).
-   - Passing explicit `--engine` and `--model` paths works anywhere without any `qpk` store.
+   - A folder with a `quickpack.yaml` is a project: `qsrv` uses only its `.quickpack/`. A `.quickpack/` folder or a lock alone does not make a project.
+   - In a folder without a `quickpack.yaml`, `qsrv` uses the packages of your user in `$QUICKPACK_HOME/global` (default `~/.quickpack/global`), if that folder has a `quickpack.yaml`. The folders above do not count.
+   - `--engine builtin` does not use the packages of your user. Explicit `--engine` and `--model` paths work anywhere without any `qpk` store.
 2. **Engine (`--engine`)**:
    - A value containing `/` or ending in `.dylib` or `.so` is loaded as a shared library path (`./libengine.dylib` on macOS, `./libengine.so` on Linux).
    - Any other value selects an installed model package from `.quickpack/models/<name>`.

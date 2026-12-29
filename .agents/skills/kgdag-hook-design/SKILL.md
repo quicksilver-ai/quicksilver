@@ -3,105 +3,89 @@ name: kgdag-hook-design
 description: >-
   Writing zero-overhead C++14/Metal/CUDA `.qkh.hpp` hooks, weight tiles,
   inline dequant loaders, and epilogues for Quicksilver KGDAGs. Load when
-  implementing or modifying any `.qkh.hpp` core, `WeightHook`, `Loader`,
+  implementing or modifying any `.qkh.hpp` core, weight loader, `Loader`,
   `KFold`, or `Store` struct.
 ---
 
-# KGDAG Hook Design: `.qkh.hpp` Cores, Weight Tiles & Epilogues
+# KGDAG Hook Design: `.qkh.hpp` Cores, Weight Tiles and Epilogues
 
-Use this skill when writing or modifying C++14/Metal/CUDA `.qkh.hpp` units so hooks compile away to **zero runtime abstraction overhead** while remaining clean, composable, and safe under `-Werror` / Metal 4.0 AIR checks.
+Use this skill when you write or change `.qkh.hpp` units, so that hooks compile away to no run-time abstraction cost and stay composable.
 
-## 1. Zero-Size Tag Structs, Quant Family Hooks & `if constexpr` Specialization
+## 1. Stateless Tag Structs and `if constexpr` Specialization
 
-Every hook (`WeightDecoder`, `WeightHook`, `ActPrepHook`, `OutEpilogueHook`, `GateHook`, `Loader`, `KFold`, `Store`) MUST be a **stateless, zero-size tag struct** exposing only `QS_STATIC_CONSTEXPR` traits and `static QS_DEVICE QS_FORCEINLINE` methods.
+Every hook (weight loader, activation loader, `KFold`, epilogue, `Store`) is a **stateless tag struct**. It exposes only `QS_STATIC_CONSTEXPR` traits and `static QS_DEVICE QS_FORCEINLINE` methods.
 
-### Canonical Quant-Family Hook Surface
-Keep quant decoding and activation transforms strictly inside per-quant hook structs so every model block core (`HC`, `GDN`, `QSA`, `MoE`, `LM-Head`) stays quant-agnostic:
-- **`WeightRowDecoder` / `WeightTileLoader`** (one per quant family):
-  - `Hint8RowDecoder` (int8 + per-group F32 scale)
-  - `Hint4lRowDecoder` (4-bit packed + LUT/scale)
-  - `AffineRowDecoder<kBits, kGroupSize>` (MLX affine `Q2/Q4/Q6/Q8` `w_q u32` + `scales bf16` + `biases bf16`, vectorized `uint2`/`uint4` loads)
-- **`ActPrepHook` / `OutEpilogueHook`** (swapped at block boundaries so `rot` / `quant` / `cast` are never standalone DRAM passes):
-  - `Bf16IdentityEpilogue` (direct `bfloat` store — Affine/oQ4e)
-  - `Fwht256RotEpilogue` (SplitMix64 sign-flip + 256-pt FWHT -> `bfloat` — HINT8/HINT4L decode & verify)
-  - `Fwht256QuantI8Epilogue` (SplitMix64 + 256-pt FWHT + symmetric B256F INT8 quant — HINT8/HINT4L prefill)
-  - `Bf16RoundedF32Epilogue` (`float(bfloat(acc))` direct F32 store — eliminates `f32 -> bf16 -> f32` full-vocab casts)
-- **`GateHook`** (e.g., `F32MlxServe` vs `Bf16Hint` in GDN recurrence when quant families have distinct reference gate precision).
+Keep quant decoding and activation transforms inside per-format hook structs, so the shared core stays format-agnostic. An in-tree example is `Hint4lG16TgpWeightLoader` in `packages/groups/nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp`. It declares traits that the core branches on:
 
 ```cpp
 namespace qs_hooks {
 
-struct Stage1Hint4lWeightHook {
-    QS_STATIC_CONSTEXPR bool is_split_w = false;
-    QS_STATIC_CONSTEXPR bool uses_tgp_b = true;
+struct Hint4lG16TgpWeightLoader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = false;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = true;
+    QS_STATIC_CONSTEXPR bool has_inline_w_scales = false;
+    QS_STATIC_CONSTEXPR qs_u32 k_quantum = 256u;
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    // Keep helper functions INSIDE the struct so unused sibling hooks never trigger
-    // `-Wunneeded-internal-declaration` when compiled into other graphs!
-    static QS_DEVICE QS_FORCEINLINE uint4 unpack_chunk16(uint2 pw, uint m4) { ... }
-
-    template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE void unpack_tile(
-        QS_CONST_REF(Bindings) b,
-        threadgroup int8_t* wb,
-        ...
-    ) { ... }
+    template <qs_u32 BN, qs_u32 BK, qs_u32 BK_PAD, qs_u32 NT, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void stage_tgp(
+        QS_CONST_REF(Bindings) b, QS_PARAM_REF(Params) p,
+        threadgroup int8_t* w_tg, int tid, int n0, size_t k_offset, int N, int K) { ... }
 #endif
 };
 
 } // namespace qs_hooks
 ```
 
-### Critical Rules for Sibling-Hook AIR Preservation
+The core selects the path at compile time, for example `if constexpr (WeightLoader::uses_tgp_staging)` in `packages/groups/nax_int8/kernels/nax_int8_matmul_core.qkh.hpp`.
 
-When adding a new hook to an existing core (e.g., `Stage1Hint4lWeightHook` alongside `Stage1SingleWeightHook` and `Stage1SplitWeightHook`):
+### Rules That Keep Sibling Hooks Unchanged
 
-1. **Gate all new behavior behind `if constexpr (WeightHook::uses_tgp_b)`** (or similar static trait), keeping the existing `if constexpr (!WeightHook::uses_tgp_b)` branch **structurally identical** (same variable declaration order, same types, same barriers).
-2. **Never put file-scope `static` helper functions outside hook structs** if only one hook calls them — Clang/Metal will emit `-Wunneeded-internal-declaration` when compiling sibling graphs, failing `turbonax-air-check`.
-3. **Verify byte-for-byte identical LLVM AIR** on untouched sibling graphs before and after your edit (see `kgdag-air-zero-overhead`).
+When you add a hook to an existing core:
 
-## 2. Weight Tile & Inline-Dequant Hook Rules
+1. **Put new behavior behind a static trait** (`if constexpr (Hook::trait)`). Keep the existing branch structurally identical: the same declaration order, types and barriers.
+2. **Keep helper functions inside the hook struct.** A file-scope `static` helper that only one hook calls can raise `-Wunneeded-internal-declaration` in graphs that do not call it. Some rows of the zero-overhead check compile with `-Werror` (`tools/fusion_zero_overhead_check.zig`, around 1198-1206).
+3. **Check that the AIR of untouched sibling graphs did not change** (see `kgdag-air-zero-overhead`).
 
-A `WeightHook`'s tile dimensions (`BN`, `BK`) and SRAM footprint are **compile-time constants** derived from the enclosing core's tile config (`Loader::kBN`, `Loader::kBK`), while matrix dimensions (`E`, runtime row count `M`) stay runtime parameters:
+## 2. Weight Tile and Inline-Dequant Hook Rules
 
-1. **Compute exact SRAM at compile time (`smem_bytes()`)** and enforce hard `static_assert` bounds:
-   - Keep `BASE_SMEM <= 16,384 B` whenever possible (allows `>= 2` concurrent threadgroups/core on Apple Silicon).
-   - Hard ceiling: `TOTAL_SMEM <= 32,768 B` (`MAX_SMEM_BYTES`), 16-byte aligned between typed sub-regions.
-   - Mirror the exact byte count in `graphs.zig` (`MapCore.smem_bytes` or `smem_decls`).
-2. **Cooperative tile unpack into `threadgroup` memory**:
-   - Have all `NT = 32 * NSG` threads cooperatively load packed bytes (128-bit `uint4` or 64-bit `uint2` coalesced loads), decode via `constant` LUT / bit-unpack in registers, and write 128-bit `threadgroup uint4` stores with zero bank conflicts.
-   - Wrap the `threadgroup int8_t*` tile directly in `metal::tensor<threadgroup int8_t, metal::extents<int, BK, BN>, metal::tensor_inline>` and pass it straight into `mpp::tensor_ops::matmul2d` (`op_m.run(sXa, sWb, c0)`).
-3. **Check tile-reuse amortization (Row-Folding) for large `M`!**
-   - **Real hardware lesson:** Unpacking a `64x128` 4-bit tile per threadgroup beat standalone unpack + GEMM by **1.93× at `M=1024`** (`0.810 ms` vs `1.566 ms`), **but lost at `M=17724`** (`6.400 ms` vs `4.799 ms`) because each expert had ~8.7 `BM=64` row blocks that each re-unpacked the same weight tile!
-   - **Fix (Row Fold):** When `M_per_expert / BM > 1`, have one threadgroup unpack the `BN x BK` weight tile **ONCE** into threadgroup SRAM and loop over `F` (`2, 4, 8`) row blocks of the same expert before advancing `k`, keeping the same `8 KiB` weight tile live while cutting unpack work by `F×`.
-   - Always check whether the register/accumulator budget (`F` accumulators vs re-accumulating per `k` vs spilling) preserves occupancy (`max_tg_threads == 1024`).
-4. **Never interleave heavy LUT unpacks between dependent `matmul2d` calls without checking registers.**
-   Keeping LUT intermediates live across `cooperative_tensor` accumulators can trigger Apple9/10 Dynamic Caching register cliffs (`perf-lens-stalls`).
+A weight hook's tile sizes (`BN`, `BK`) and threadgroup memory are compile-time constants from the core's tile config. Matrix sizes and the row count `M` stay run-time parameters.
 
-## 3. Portable `qs_kernel.h` & Identifier Hygiene
+1. **Compute threadgroup memory at compile time and bound it with `static_assert`.**
+   - The generator caps typed `smem_decls` at `MAX_SMEM_BYTES = 32768` with 16-byte alignment between arrays (`packages/groups/fusion/src/contract.zig:120-122`, `validateSmemDecls` at `:206`).
+   - Declare the same byte count in `graphs.zig` (`MapCore.smem_bytes` or `smem_decls`).
+   - Do not assume a size below which more threadgroups fit per core. Read the pipeline's threadgroup memory and measure occupancy on the box.
+2. **Unpack tiles cooperatively into threadgroup memory.**
+   - Let all `NT = 32 * NSG` threads load packed bytes with wide coalesced loads (`uint4` or `uint2`), decode in registers, and write wide `threadgroup` stores.
+   - On Metal 4, wrap the `threadgroup int8_t*` tile as `metal::tensor<threadgroup int8_t, metal::extents<int, BK, BN>, metal::tensor_inline>` and pass it to `mpp::tensor_ops::matmul2d` (`op.run(sA, sB, c0)`), as `nax_int8_matmul_core.qkh.hpp` does.
+3. **Check tile reuse at large `M`.** When several `BM`-row blocks of the same expert each unpack the same weight tile, inline unpack can lose to a separate unpack pass. Fold row blocks so that one threadgroup unpacks a tile once and reuses it. See `kgdag-row-fold-and-tile-reuse`.
+4. **Check registers before you keep LUT intermediates live across `matmul2d` calls.** Live LUT values beside cooperative-tensor accumulators raise register pressure. Check the AIR for allocas and time it (see `perf-lens-occupancy`).
 
-1. **Always use `qs_kernel.h` portability macros:**
+## 3. Portable `qs_kernel.h` and Identifier Hygiene
+
+1. **Use the `qs_kernel.h` macros** (`packages/groups/common/include/qs_kernel.h`):
    - Pointers: `QS_GLOBAL_CONST_PTR(T)`, `QS_GLOBAL_PTR(T)`, `QS_CONST_PTR(T)`, `QS_SHARED_PTR(T)`.
    - Attributes: `QS_DEVICE`, `QS_FORCEINLINE`, `QS_STATIC_CONSTEXPR`, `QS_CONST_REF(T)`, `QS_PARAM_REF(T)`.
-   - System attributes: match `MetalAttrProfile` (`QS_METAL_ATTRS` full, `QS_METAL_MIN_ATTRS` minimal, `QS_METAL_MIN_TIDX_ATTRS` minimal + flat tidx). Using `.minimal` avoids burning registers on unused thread-ID attributes.
-2. **User identifier rules (enforced fail-closed by `contract.isValidCppIdent`):**
-   - Never start operand/array names with `qs_`, `Qs`, or `QS_`.
-   - Never include double underscores (`__`) in user names (reserved for generated `<Node>__Ctx` / `qs__op_<name>`).
-   - Never use C++14 or Metal/CUDA/HIP keywords (`device`, `constant`, `threadgroup`, `kernel`, `half`, `bfloat`, `uint`).
-3. **No local `#include "..."` dependencies that break standalone emission.**
-   `turbonax-fusion-gen` strips `#include "..."` lines and concatenates `qs_kernel.h` + `mpp.metal` + generated ABI header + unique `.qkh.hpp` units in topological walk order. Guard every unit with `#ifndef QS_<UNIT>_QKH_HPP` / `#define ...`.
-4. **Compile-time dimension macros & store-path template sizes:**
-   Accept compile-time shape constants (`TNX_*`) injected by the generator from `graphs.zig` and assert every divisibility/alignment invariant with `static_assert(...)` at the top of the `.qkh.hpp` file. Any row/column size needed by an MPP/tensor store path MUST be a compile-time template constant, never a `[[function_constant]]`. Inside hot loops, use `metal::min`/`metal::max` on integers (never hand-written ternary `a < b ? a : b`, which can defeat Metal's hardware integer min/max selection; only floating-point min/max uses `qs_nonfinite.h`).
+   - System attributes: match the node's `MetalAttrProfile` (`contract.zig:125`), for example `QS_METAL_ATTRS` (full), `QS_METAL_MIN_ATTRS` (minimal) or `QS_METAL_MIN_TIDX_ATTRS` (minimal plus flat thread index). A minimal profile does not pass thread-ID attributes that the kernel does not use.
+2. **User identifiers** (refused fail-closed by `contract.isValidCppIdent`, `contract.zig:94-118`):
+   - Do not start operand or array names with `qs_`, `Qs` or `QS_`.
+   - Do not use a double underscore (`__`). It is reserved for generated names such as `<Node>__Ctx` and `qs__op_<name>`.
+   - Do not use C++14 keywords or the Metal/CUDA/HIP words `device`, `constant`, `threadgroup`, `kernel`, `half`, `bfloat` or `uint`.
+3. **No `#include "..."` and no `#pragma once` in a unit.** `qs-fusion-gen` concatenates `qs_kernel.h`, the generated ABI header and each required unit through `assemblePortableUnits`, which refuses both (`packages/groups/common/header.zig:239-273`). An `#ifndef` include guard is allowed.
+4. **Compile-time sizes.** Assert every divisibility and alignment invariant with `static_assert` (or `QS_STATIC_ASSERT`) at the top of the unit. A size that a template needs, such as the extents of a `metal::tensor` on a store path, must be a compile-time constant (for example `MatmulTileConfig.comptime_n` / `comptime_k`, emitted into `Binding::Tile`), never a `[[function_constant]]`. For floating-point min and max, use the helpers from `src/metal/qs_nonfinite.h` (for example `qs_fmax_mlx_gt`), which the build splices into `qs_kernel.h` (`packages/groups/common/nonfinite_splice.zig`).
 
-## 4. Narrowed `Node__Ctx` vs `QsChain` Unwrapping
+## 4. Narrowed `<Node>__Ctx` and `QsChain` Unwrapping
 
-- **Preferred (for elementwise, loader, k_fold, epilogue, store hooks):** Implement `static QS_DEVICE QS_FORCEINLINE OutType apply(InType x, const <Node>__Ctx& ctx)` (or `load`/`store`) so the hook only touches its narrowed `Node__Ctx`.
-- **When writing a multi-operand `MapCore` with `QsChain<Pro, Mid, Epi>`:** Explicitly unwrap `loader_t` and `weight_t` via a small trait struct (`qs_<core>_unwrap_in`), keep every operand declared in `graphs.zig`, and never read any buffer not listed in the graph's node contracts.
+- **Elementwise, loader, `k_fold`, epilogue and store hooks:** implement `static QS_DEVICE QS_FORCEINLINE OutType apply(InType x, const <Node>__Ctx& ctx)` (or `load` / `store`), so the hook touches only its narrowed context.
+- **A core whose slot holds a `QsChain<Pro, Mid, Epi>`:** unwrap the slot type (`Binding::<slot>_t`, for example `weight_t` or `store_t`) with a small trait struct, as `qs_i8_gemv_unwrap_store` does in `packages/groups/nax_int8/kernels/nax_int8_gemv_core.qkh.hpp`. Declare every operand in `graphs.zig`. Never read a buffer that the graph's node contracts do not list.
 
-## 5. Exactness & Math-Mode Discipline Inside Hooks
+## 5. Exactness and Math-Mode Discipline in Hooks
 
-- **Never use floating-point atomics.** Use deterministic integer accumulators (`DET_I32`), fixed-order tiled writes, or split-K + deterministic merge.
-- **Avoid `-fmetal-math-mode=fast` traps on NaN/Inf/clamp/exp:**
-  - Use `.mlx_safe` or `.precise` whenever `exp`/`rsqrt`/`tanh`/`silu` or `max`/`min` clamping must match reference bits cleanly.
-  - Inside `if (b_i == 0 && hk == 0)` vs `else`, prefer explicit `metal::fma(float(c0[i]), scale, acc[i])` to keep exact FMA rounding identical to the reference.
-  - When splitting an `FG=256` group into two `BK=128` halves (`hk = 0, 1`) on `int8 x int8 -> int32` MMA, `mode::multiply` + `mode::multiply_accumulate` across the two halves is **integer-exact (0-ULP)** because `int32` addition is associative and cannot overflow `256 * 127 * 127 = 4.13M << 2^31`.
+- **Never use floating-point atomics.** Use integer or fixed-point accumulators, fixed-order tiled writes, or split-K with a deterministic merge.
+- **Compile with the reference's math mode.** The four modes and their flags are in `src/backend/math_mode.zig` (modes at lines 24-33, Metal flags at 159-173):
+  - `.fast`: `-fmetal-math-mode=fast` with fast fp32 functions. NaN, Inf and clamp behavior can differ from the reference.
+  - `.precise`: `-fmetal-math-mode=safe` with precise fp32 functions.
+  - `.mlx_safe`: `-fmetal-math-mode=safe` with fast fp32 functions and FP contraction on.
+  - `.mlx_stock`: `-fmetal-math-mode=safe` with precise fp32 functions and FP contraction on.
+- **Write an FMA that the reference has as an explicit `metal::fma`**, so the rounding does not depend on contraction. See `kernel-port-numerics`.
+- **Integer MMA split across K is exact.** `int8 x int8 -> int32` sums are exact in any order while no partial sum overflows. For one 256-wide group split into two halves (`mode::multiply` then `mode::multiply_accumulate`), the bound is `256 * 128 * 128 = 4,194,304`, far below `2^31`.

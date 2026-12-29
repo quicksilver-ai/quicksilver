@@ -35,7 +35,7 @@ Quicksilver pins **Zig 0.17.1** (in `build.zig.zon`). Pass `-Dprecompile-metal=f
   ```sh
   zig build zigcheck cabi-audit -Dprecompile-metal=false
   ```
-- **Build CLIs & materialize `quicktok` adapter** (required once per checkout before `qsrv` or `quickserve-quicktok-test`):
+- **Build CLIs & materialize `quicktok` adapter** (required once per checkout before `qsrv`, `quickserve-test` or `quickserve-quicktok-test`; without it these steps stop with a message that names the script):
   ```sh
   zig build qpk quickdevice -Doptimize=ReleaseSafe -Dprecompile-metal=false
   ./scripts/quicktok/fetch-adapter.sh zig-out/bin/qpk
@@ -58,7 +58,7 @@ Quicksilver pins **Zig 0.17.1** (in `build.zig.zon`). Pass `-Dprecompile-metal=f
 - **GPU & plugin hardware tests (run on matching target hardware)**:
   ```sh
   zig build gpu-test                                                  # Apple Silicon Metal host
-  zig build metal-plugin-abi-guard && zig-out/bin/metal-plugin-abi-guard zig-out/lib/libquickmetal.dylib
+  zig build metal-plugin-abi-guard quickmetal && zig-out/bin/metal-plugin-abi-guard zig-out/lib/libquickmetal.dylib
   zig build cuda-driver-test -Dprecompile-metal=false                 # Linux + NVIDIA GPU + CUDA Toolkit
   ```
 
@@ -80,9 +80,12 @@ Quicksilver pins **Zig 0.17.1** (in `build.zig.zon`). Pass `-Dprecompile-metal=f
    - Model engines export `qs_engine_plugin_init_v2` (and optional `qs_engine_options_schema_v1` via `quickengine.copyOutOptionsSchemaJson` over one `[]const quickengine.OptionSpec` table).
    - GPU backend plugins export `qs_backend_plugin_init_v3` (`QS_BACKEND_ABI_VERSION` in `include/quicksilver_backend.h`) and must not require hard link-time dependencies on vendor GPU drivers in cross-platform CLIs.
    - Every fallible `qs_*` export clears its thread-local error on entry and sets a non-empty message on failure; `*_last_error()` never clears it.
-   - Verify exported symbols and header docs without `dlopen` using `qpk inspect [target] [--format json|md] [--header <path>]` and `zig build cabi-audit`.
+   - Verify exported symbols and header docs without `dlopen` using `qpk inspect [target] [--format json|md] [--header <path>]`. JSON on stdout is pure data (schema `quickpack.inspect.v1`), for example `qpk inspect zig-out/lib/libquicksilver.dylib > quicksilver-abi.json` or `qpk inspect quickengine --header packages/quickengine/include/quickengine.h --format md`.
+   - Packages with a strict last-error contract also have an audit: `zig build cabi-audit` for `libquicksilver` and `libquickengine`, `zig build quickdevice-test` for `libquickdevice`.
 5. **Canonical Quickpack (`qpk`) authoring**:
-   - Declare `package.{name,version,kind,license}` (and `header` for C-ABI packages), per-endpoint `entrypoints:` using `{ext}`, optional pinned `weights:`, and schema-2 serving recipes in `recipes/<backend>/<device>.yaml` (keep device tuning in recipes, not hard-coded engine defaults).
+   - Declare `package.{name,version,kind,license}` (and `header` for C-ABI packages), per-endpoint `entrypoints:` using `{ext}`, and schema-2 serving recipes in `recipes/<backend>/<device>.yaml` (keep device tuning in recipes, not hard-coded engine defaults; check them with `qsrv recipe show --json`).
+   - Optional weights (`weights:`): mark large packs `optional: true`, give `size:` and per-file SHA-256 `files:` pins, and set `endpoints:` if a pack is backend-specific. Users install and remove them with `qpk install --weight <name>` and `qpk uninstall --weight <name>`, or accept the `qsrv` prompt.
+   - Commands (`bin:`, optional): give each command name a path relative to the package, to an executable regular file. A user install (`qpk install` or `qpk add` outside a project, or with `-g`) links these commands into `~/.local/bin` (or `$QPK_INSTALL_DIR`); a `qpk add` in a project does not. qpk refuses the names `qpk-env`, `qpk-env.fish`, `env` and `env.fish` ([Commands (`bin:`)](docs/QUICKPACK-AUTHORING.md#commands-bin)).
    - Run `qpk lock` after any `quickpack.yaml` edit, and run `qpk scan`, `qpk verify`, `qpk licenses`, and `qpk publish --check` before publishing. See [docs/QUICKPACK-AUTHORING.md](docs/QUICKPACK-AUTHORING.md).
 6. **Kernel porting, determinism, and performance discipline**:
    - Lift the fastest proven implementation verbatim and parameterize only genuine variations (weight loader, epilogue, quant format) — do not rewrite tuned cores from scratch.

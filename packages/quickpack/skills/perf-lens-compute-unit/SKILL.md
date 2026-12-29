@@ -3,54 +3,55 @@ name: perf-lens-compute-unit
 description: >-
   GPU compute-unit and tensor-core (NAX) utilization diagnostic lens. Load when
   compute-bound kernels (prefill GEMMs, attention, MoE, routers) fall short of
-  hardware TFLOP/s or TOPS peaks due to wrong precision/pipe selection, tile
+  the measured TFLOP/s or TOPS peak due to wrong precision/pipe selection, tile
   padding waste, dequant ALU bottlenecks, or scalar/special-function limits.
 ---
 
-# Performance Lens: Compute Unit & Tensor-Core (NAX) Utilization
+# Performance Lens: Compute Unit and Tensor-Core (NAX) Utilization
 
-Use this lens when a kernel is **arithmetic-bound** (`FLOPs / bytes > ridge_point`) yet achieves a fraction of the GPU's tensor-core peak — e.g., **M5 Ultra** (`~220 TOPS` INT8 NAX, `~110 TFLOP/s` BF16/FP16 NAX, `~25 TFLOP/s` F32 VALU), **R9700 `gfx1201`** (`191.4 TOPS` INT8 WMMA @ `16 clk/SIMD`, `95.7 TFLOP/s` BF16/FP16 WMMA @ `32 clk/SIMD`, `640 GB/s`), or **Strix Halo `gfx1151`** (`118.8 TOPS` INT8 WMMA, `59.4 TFLOP/s` BF16/FP16 WMMA, `256 GB/s`).
+Use this lens when a kernel is **arithmetic-bound** (`FLOPs / bytes > ridge_point`) and reaches only a fraction of the GPU's tensor-core peak.
 
-## 1. Compute-Unit Failure Modes to Audit
+Do not take peaks or ridge points from a spec sheet. Measure them on the box: the peak with a compute-bound GEMM of the same precision and pipe, and the bandwidth floor as `perf-lens-memory-hierarchy` describes. Then `ridge_point = measured_peak_ops_per_s / measured_floor_bytes_per_s`.
 
-| Failure Mode | Signature | Hardware Mechanism |
+## 1. Failure modes to audit
+
+| Failure mode | Signature | Mechanism |
 |---|---|---|
-| **Wrong pipe / wrong precision / dual-pass BF16 split** | Compute-bound GEMM/attention/score kernel running on BF16 NAX, F32 SIMT, or splitting F32 inputs into `hi+lo` BF16 dual-pass WMMAs when single-pass BF16 or INT8 WMMA/NAX is lossless/approved | `2×–8×` of peak tensor throughput left on the table (e.g., `hi+lo` BF16 halves R9700 peak `95.7 → 47.85 TFLOP/s` and bloats LDS past 32 KiB) |
-| **Tile padding waste & ragged MoE tail tax** | Dense `M/N/K` vs `BM/BN/BK` (`> 10%` waste), or ragged MoE `tile_eff_moe ≈ P / ((P/BM + 0.5 * E_active) * BM)` | Tensor cores execute full tiles on zero-padded lanes (e.g., MoE `BM=32` with Poisson mean `16` wastes `50%` of all MoE GU compute; `BM=32→16` lifts `tile_eff` to `70%` and cuts VGPR/LDS pressure); on ragged MoE tail tiles, skipping MMA via `if (live)` still pays **100% weight-load + LUT unpack cost** across all SGs |
-| **Dequant / LUT unpack serialized with MMA** | Inner K-loop runs weight LUT/unpack, `v_cndmask` lane selects, or per-32 scale-fold after MMA (`OVERLAP_LUT=0`) instead of interleaving per MMA step | Vector ALU serializes behind tensor pipe — especially acute on RDNA4 (`16-clk` INT8 WMMA), where `640/850` VALU ops in `k_q4k_wmma_pf` or `20.7%–46.6%` WMMA efficiency in `pf_gemm_*` caps achieved TOPS at ~50% of peak |
-| **Lane-level duplicate compute (`>= 2×`)** | Adjacent lanes compute identical work and discard half (`ENG_H4XL` decoding 16 vals/lane to keep 8; `rope_tail` computing `cos/sin` twice per pair) | Doubles ALU/SFU and L1 traffic for zero benefit — decode 1× and `simd_shuffle_xor` or hoist across pairs |
-| **Group-fold overhead vs native accumulate** | INT8 MMA + per-K-group `i32→f32` scale fold slower than native FP16/BF16 `accumulate=true` when `K_group` is small (e.g., `group=32`) | Law 5: frequent accumulator drains into vector ALU serialize the NAX pipeline |
-| **Special-function / vector epilogue bottleneck** | Heavy `exp`, `rsqrt`, `sin`/`cos` (RoPE), `div`, or `Sinkhorn` loops dominating kernel time | SFU throughput is much lower than FMA throughput; redundant recomputation inside inner loops (e.g., recomputing `1.0f / periods[...]` or scaling every element before `max`) |
-| **SALU / SGPR bottlenecks & EXEC-mask branch divergence** | Long scalar repeated-subtraction division loops (`312` iters), binary-tree SALU chains, or heavily masked `s_and_saveexec` wave branches (`active_lane_frac < 50%`) | Scalar ALU serializes address/control generation; divergent wave masks waste vector lanes and double branch latency |
+| **Wrong pipe or precision, or a dual-pass split** | A compute-bound GEMM, attention or score kernel runs on F32 SIMT, or splits F32 inputs into `hi + lo` BF16 passes, when one BF16 pass or INT8 NAX is exact or approved | Tensor throughput is left unused. A `hi + lo` split also doubles the matrix work and the staging memory. |
+| **Tile padding and ragged MoE tails** | `M/N/K` far from multiples of `BM/BN/BK`, or ragged MoE tiles | The tensor cores run full tiles on zero-padded lanes. With few rows per expert, a large `BM` wastes much of the MoE compute. Skipping the MMA with `if (live)` on a ragged tail still pays the full weight load and unpack for all simdgroups. |
+| **Dequant or table unpack serialized with MMA** | The inner K loop runs the weight unpack, lane selects or per-group scale folds after the MMAs instead of between them | The vector ALU runs behind the tensor pipe and caps the achieved TOPS. See the interleaving illusion in `perf-lens-stalls` before you interleave. |
+| **Duplicate work across lanes** | Adjacent lanes compute the same values and drop half | ALU and L1 traffic double for nothing. Decode once and share with `simd_shuffle_xor`, or hoist the shared work. |
+| **Group-fold cost against native accumulation** | INT8 MMA with a per-K-group `i32 -> f32` scale fold is slower than BF16/FP16 accumulating in the MMA (`matmul2d_descriptor::mode::multiply_accumulate`) when the group is small | Frequent accumulator drains into the vector ALU serialize the NAX pipe. Measure both. |
+| **Special-function or vector epilogue limit** | `exp`, `rsqrt`, `sin`/`cos`, division or iterative loops dominate the kernel | Special-function throughput is much lower than FMA throughput. Recomputing invariants inside inner loops makes it worse. |
+| **Scalar ALU limits and divergence** | Long scalar division loops, scalar reduction chains, or masked wave branches with few active lanes | Scalar ALU work serializes address and control math. Divergent masks waste vector lanes. |
 
-## 2. How to Measure
+## 2. How to measure
 
-1. **Compute arithmetic intensity & roofline**:
-   - `AI = FLOPs / bytes_moved`. Compare against hardware ridge points: M5 Ultra (`~103 FLOP/B` BF16, `~206 OP/B` INT8), R9700 `gfx1201` (`149.5 FLOP/B` FP16/BF16, `299.1 OP/B` INT8), Strix Halo `gfx1151` (`232.0 FLOP/B` FP16/BF16, `464.1 OP/B` INT8).
-   - Report `achieved_TFLOPS` and `% of peak` (`%NAX`/`%WMMA`) alongside `%DRAM_BW`.
-2. **Audit tile utilization**:
-   - Compute `tile_eff = (M * N * K) / (ceil(M/BM)*BM * ceil(N/BN)*BN * ceil(K/BK)*BK)` for every GEMM/attention/MoE shape. Flag `< 90%`.
-3. **Check MMA / WMMA issue density (LLVM AIR / shader analyzer or ISA instruction mix)**:
-   - Inspect `MMA / Metal4 Tensor Ops` count (Metal) or compute `WMMA_eff = (WMMA * clk_per_wmma) / (WMMA * clk_per_wmma + VALU)` from macro-expanded / disassembled RDNA ISA; verify the inner K-loop is not dominated by scalar unpacks, per-32 `v_cvt_f32_i32` folds, `v_cndmask` selects, or `div`/`exp` calls.
+1. **Arithmetic intensity and roofline:**
+   - `AI = FLOPs / bytes_moved`. Compare it with the ridge point derived above.
+   - Report the achieved TFLOP/s or TOPS and the % of the measured peak beside the % of the measured bandwidth floor.
+2. **Tile utilization:** `tile_eff = (M * N * K) / (ceil(M/BM)*BM * ceil(N/BN)*BN * ceil(K/BK)*BK)` for every GEMM, attention or MoE shape. Flag a low value.
+3. **Matrix-instruction density:** count the MMA (Metal 4 tensor ops) or WMMA instructions in the AIR or ISA. Check that the inner K loop is not dominated by scalar unpacks, per-group `i32 -> f32` folds, lane selects, division or `exp` calls.
 
-## 3. High-ROI Fixes (Ordered)
+## 3. Fixes, in order
 
-1. **Match the op to the highest-throughput valid pipe**:
-   - Move eligible wide GEMMs/MoE/attention from SIMT → BF16 NAX → INT8 NAX (`2×` peak TOPS) while strictly honoring the model's exact/lossless vs. opt-in precision policy (`perf-lens-determinism-parity`).
-   - Prefer native `accumulate=true` over frequent `i32→f32` group-folds when group size is tiny (Law 5); batch larger K-blocks (`FB=256`) when using INT8 NAX so the fold amortizes over 8+ MMAs.
-2. **Eliminate tile padding waste (shape-matched tiles)**:
-   - Pick `BM`/`BN` matched to the real model dims (`N=384 → BN=384` or `192`, `N=1024 → BN=512`, `B=4..16 → BM=16/32`).
-   - Concatenate sibling projections sharing an input (`Q+K+V`, `gate+up`) along `N` to amortize input reads and eliminate skinny tiles.
-3. **Keep the NAX pipe fed during unpack/epilogue**:
-   - Use vectorized 4-bit/8-bit unpacks (`uint4` loads, shift/mask LUT or bitwise unpack) amortized across `BM` rows.
-   - Pull invariant math out of inner loops (`max(s) * scale` instead of `max(s * scale)` when `scale > 0`; precompute `inv_period` instead of `1.0f / periods[...]`; use `precise::rsqrt` once per row).
+1. **Use the fastest valid pipe:**
+   - Move eligible wide GEMMs, MoE and attention from SIMT to BF16 NAX, or to INT8 NAX, while you keep the model's exact or opt-in precision policy (`perf-lens-determinism-parity`).
+   - For small quantization groups, measure native accumulation in the MMA against INT8 with group folds. With INT8, larger K blocks let one fold cover more MMAs.
+2. **Remove tile padding (shape-matched tiles):**
+   - Pick `BM`/`BN` to match the real model dimensions and the batch sizes of each regime.
+   - Join sibling projections that share an input (Q+K+V, gate+up) along `N`, to share the input reads and avoid skinny tiles.
+3. **Keep the NAX pipe fed during unpack and epilogue:**
+   - Use vectorized 4-bit and 8-bit unpacks (`uint4` loads, shift and mask) shared across the `BM` rows.
+   - Move invariant math out of inner loops: compute `max(s) * scale` instead of `max(s * scale)` when `scale > 0`, precompute reciprocals instead of dividing per element, and compute `rsqrt` once per row.
 
-## 4. Verification Checklist
+## 4. Verification checklist
 
-- Report `FLOPs`, `achieved TFLOP/s` (`%` of NAX peak), `tile_eff`, and `achieved GB/s` before and after.
-- Prove parity (`0-ULP` for lossless, or approved KLD/PPL gate for quantized paths) and live end-to-end gain.
+- Report the FLOPs, the achieved TFLOP/s (% of the measured peak), `tile_eff` and the achieved GB/s before and after.
+- Prove parity (0-ULP for lossless changes, or the KLD/PPL gate for quantized paths).
+- Time the change with the paired speed method in the `kernel-port-speed` skill, section 4, and then end to end.
 
-## 5. Known Illusions (False-Positive Traps)
+## 5. Known illusions
 
-- **Masked-MMA `if (live)` Illusion**: Guarding MMA issue on empty tail rows inside a ragged MoE tile (`if (live) mma(...)`) makes compute look skipped, while every simdgroup still pays **100% of weight loads, LUT/dequant unpack, and threadgroup barriers** (e.g., `BM=128` at `L=128` CED replay wastes `87.5%` of work). *Rule*: Route small-`M` / replay shapes to a smaller `BM` tile instead of masking inside a wide tile.
-- **Nominal INT8 Peak-TOPS Illusion**: Switching a kernel from BF16 NAX to INT8 NAX (`2×` nominal TOPS) can regress when `K_group` is small (e.g., `group=32`) because frequent `i32→f32` accumulator drains into the vector ALU serialize the NAX pipe (Law 5). *Rule*: Amortize group-folds across large K-blocks (`FB >= 256`) and verify achieved TOPS vs native `accumulate=true`.
+- **Masked MMA with `if (live)`:** guarding the MMA on empty tail rows of a ragged MoE tile makes the compute look skipped, but every simdgroup still pays the weight loads, the unpack and the barriers. Route small-`M` shapes to a smaller `BM` tile instead of masking inside a wide one.
+- **Nominal INT8 peak:** moving a kernel from BF16 NAX to INT8 NAX can make it slower when the quantization group is small, because the frequent `i32 -> f32` folds serialize the NAX pipe. Measure the achieved TOPS against native accumulation in the MMA.

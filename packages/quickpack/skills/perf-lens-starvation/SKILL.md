@@ -9,54 +9,53 @@ description: >-
 
 # Performance Lens: Starvation
 
-Use this lens whenever a kernel or model phase runs **far below both compute and memory rooflines** because GPU cores are sitting idle — either from too few threadgroups, uneven work per threadgroup, or an empty command queue.
+Use this lens when a kernel or phase runs **far below both the compute and the memory roofline** because GPU cores sit idle: too few threadgroups, uneven work per threadgroup, or an empty command queue.
 
-## 1. Starvation Classes to Audit
+`N_cores` below is the GPU core count of the target device (`gpu_cores` in the output of `quickdevice probe`; compute units on AMD).
 
-| Starvation Class | Signature | Hardware Math |
+## 1. Starvation classes to audit
+
+| Starvation class | Signature | Math |
 |---|---|---|
-| **Underfilled grid / single-lane aux kernel** | `TGs < N_cores` (e.g., `< 80` on M5 Ultra, `< 64` on R9700, `< 40` on Strix Halo), or 1-WG / 1-lane helper kernels (`k_qsa_iprep` `1 WG` × `704`/chunk, `k_qsa_topk` `8 WGs = 12.5%` CUs, `pf_gdn_scan` `32 WGs = 50%` R9700 CUs idle, `k_moe_dedup_b6` `1/4,096` lanes!) | `utilization <= TGs / N_cores` — cores sit completely idle |
-| **Wave-tail quantization** | `TGs` slightly above a multiple of `N_cores` with `waves <= 6` (e.g., `81` on 80 cores; `80` `hc_dn` WGs on 64-CU R9700 = `62.5%` `wave_eff`; `416` `attn_o` WGs = `92.9%` vs `PF_C=512` `832` WGs = `100.0%`) | Last wave runs `TGs % N_cores` cores while the rest idle (`11+5` split vs `8+8`). *(Above ~8 waves, `wave_eff > 88%`; shift focus to work-skew / LPT ordering.)* |
-| **Intra-TG simdgroup starvation (`active_sg_frac`)** | High grid `wave_eff`, yet most SGs inside every TG hit `live = false` | e.g., `gather_i8_mxfp4` (`BM=128`) at `L=128` CED replay: `wave_eff ≈ 100%` hides **7/8 SGs idle (`active_sg_frac = 12.5%`)** paying full weight decode + barriers |
-| **Dead / early-exit TG fraction (`dead_tg_frac`)** | Upper-bound MoE grids launch `(launched - active) / launched` (~15–20%) empty TGs | Early-exit TGs distort nominal `wave_eff` and burn dispatch overhead |
-| **Work-skew / straggler TGs** | Sparse/MoE/causal-attention dispatch duration dictated by the single heaviest expert (`4–8×` serial M-tile `lmg` loop on 1 CU) or longest causal row (`2.0×` skew with only `2 WGs/CU`) | Other cores finish and idle while 1 core grinds a hot expert or final causal chunk |
-| **Skinny-shape tile starvation** | Narrow `M` or `N` padded into wide `BM`/`BN` NAX tiles (e.g., `N=32` in `BN=128`, or `M=1..16` in `BM=64`) | Most lanes/tiles execute masked no-ops or produce too few output tiles to fill cores |
-| **Host submission starvation** | GPU finishes work faster than CPU encodes/submits next work | GPU timeline shows idle gaps between command buffers/dispatches despite ready work |
+| **Underfilled grid or single-lane helper kernel** | `TGs < N_cores`, or helper kernels with one threadgroup or one active lane | `utilization <= TGs / N_cores`: the other cores are idle. |
+| **Wave-tail quantization** | `TGs` slightly above a multiple of `N_cores` with few waves | The last wave runs on `TGs % N_cores` cores while the rest are idle. With `W` waves, `wave_eff` is at least `(W - 1) / W`, so above about 8 waves look at work skew instead. |
+| **Idle simdgroups inside a threadgroup** | High `wave_eff`, yet most simdgroups in each threadgroup have no rows | A wide row tile (large `BM`) at a small `M`: the idle simdgroups still pay for the weight decode and the barriers. |
+| **Early-exit threadgroups** | An upper-bound grid launches threadgroups that exit at once | Empty threadgroups distort `wave_eff` and cost launch time. Prefer a dense tile list built on the GPU (`perf-lens-drains`). |
+| **Work skew or straggler threadgroups** | A sparse, MoE or causal-attention dispatch takes as long as its heaviest expert or its longest row | The other cores finish and wait while one core loops over a hot expert or the last causal chunk. |
+| **Skinny-shape tile starvation** | A narrow `M` or `N` padded into a wide `BM`/`BN` tile | Most lanes do masked work, or too few output tiles exist to fill the cores. |
+| **Host submission starvation** | The GPU finishes faster than the CPU encodes and submits | The GPU timeline shows gaps between command buffers while work is ready. |
 
-## 2. How to Measure
+## 2. How to measure
 
-1. **Compute exact grid & wave efficiency for every hot kernel**:
-   - `TGs = grid.x * grid.y * grid.z` (remember: convert MLX `dispatchThreads` by dividing by `threads_per_tg`).
-   - `waves = ceil(TGs / N_cores)` and `wave_eff = TGs / (waves * N_cores)` (use real CU/core counts: `80` M5 Ultra, `64` R9700 `gfx1201`, `40` Strix Halo `gfx1151`).
-   - Flag any kernel with `TGs < 2 * N_cores` (or `< 4 * N_cores` when latency-bound like long-context attention!) or `wave_eff < 0.85`.
-2. **Check bucket / expert skew**:
-   - Log min / median / p95 / max tokens per expert (MoE) and active KV length per query (sparse attention). If `max / mean > 2.5`, tail stragglers dominate kernel wall time.
-3. **Check tile padding waste**:
-   - Compute `waste = 1 - (M * N) / (ceil(M/BM)*BM * ceil(N/BN)*BN)`. Flag any site with `> 10%` padding waste (shape-matched tiles).
+1. **Grid and wave efficiency for every hot kernel:**
+   - `TGs = grid.x * grid.y * grid.z`. For a grid given in threads, divide by the threads per threadgroup.
+   - `waves = ceil(TGs / N_cores)` and `wave_eff = TGs / (waves * N_cores)`.
+   - Flag a kernel with `TGs < 2 * N_cores` (more for latency-bound kernels such as long-context attention), or with a low `wave_eff`.
+2. **Bucket or expert skew:** log the min, median, p95 and max tokens per expert (MoE) and the active KV length per query (sparse attention). A max far above the mean means stragglers set the kernel time.
+3. **Tile padding:** `waste = 1 - (M * N) / (ceil(M/BM)*BM * ceil(N/BN)*BN)`.
 
-## 3. High-ROI Fixes (Ordered)
+## 3. Fixes, in order
 
-1. **Split-N or Split-K *inside* tensor cores (NAX)** — never abandon NAX for 1-TG-per-token scalar SIMT just to raise TG count:
-   - Narrow `BN` (e.g., `BN=64 → BN=32`) or add `Split-K` so `TGs >= 2 * N_cores` while keeping weight reuse across `BM` rows intact.
-   - Balance multi-wave splits evenly (`11+5 → 8+8`).
-2. **Eliminate MoE / sparse / causal-attention stragglers**:
-   - Tile large experts along `M` (multiple `BM` tiles per hot expert) via a flat `(expert, m_tile)` work table so hot experts spread across all cores instead of looping serially (`lmg`) on one CU.
-   - Use **Split-KV** for long-context attention (both prefill when `TGs <= 2 * N_cores` and `B=1` decode when `n_heads < N_cores`) and **split output/value dims** on underfilled state-space scans (e.g., `pf_gdn_scan` `32 → 64` WGs on 64-CU R9700).
-   - Sort or schedule heaviest tiles first (Longest Processing Time first) so short tiles fill the tail wave cleanly.
-3. **Right-size skinny shapes or fuse sibling projections**:
-   - Concatenate GEMMs sharing the same input activation along `N` (e.g., `Q+K+V`, `gate+up`) to multiply `N` tiles and cut launches.
-   - Give small-`M` (`B=2..16`) batched decode its own dedicated small-`M` NAX tile (`BM=16/32`) instead of running `B` serial `R=1` GEMVs or padding into `BM=64`.
-4. **Feed the GPU faster from the host**:
-   - Keep `asyncEval` / double-buffered command encoding ahead of GPU completion so the command queue never runs dry (`perf-lens-bubbles`, `perf-lens-drains`).
+1. **Split N or K inside the tensor-core path.** Do not move a NAX kernel to one-threadgroup-per-token scalar code only to raise the threadgroup count.
+   - Narrow `BN` or add split-K so that `TGs >= 2 * N_cores`, and keep the weight reuse across the `BM` rows.
+   - Balance multi-wave splits evenly (for example `8 + 8` instead of `11 + 5`).
+2. **Remove MoE, sparse and causal stragglers:**
+   - Tile large experts along `M` with a flat `(expert, m_tile)` work table, so a hot expert spreads over many cores instead of looping on one.
+   - Use split-KV for long-context attention when the grid is small, and split the output or value dimension of an underfilled state scan.
+   - Schedule the heaviest tiles first (longest processing time first), so short tiles fill the last wave.
+3. **Right-size skinny shapes, or fuse sibling projections:**
+   - Join GEMMs that share an input along `N` (Q+K+V, gate+up) to get more `N` tiles and fewer launches.
+   - Give small-`M` batched decode its own small-`M` tile instead of `B` serial one-row GEMVs or a pad to a wide `BM`.
+4. **Feed the GPU faster from the host:** keep command encoding ahead of the GPU so the queue never runs dry (`perf-lens-bubbles`, `perf-lens-drains`).
 
-## 4. Verification Checklist
+## 4. Verification checklist
 
-- State `TGs`, `N_cores`, `waves`, and `wave_eff` before and after for every changed dispatch.
-- Confirm both microbench (paired kernel microbenchmark) AND live end-to-end throughput improve without hurting `B=1` or long-context regimes.
+- State `TGs`, `N_cores`, `waves` and `wave_eff` before and after for every changed dispatch.
+- Time the change with the paired speed method in the `kernel-port-speed` skill, section 4, and then end to end. Check that single-stream and long-context regimes did not get slower.
 
-## 5. Known Illusions (False-Positive Traps)
+## 5. Known illusions
 
-- **Nominal `wave_eff ≈ 100%` Illusion**: High grid-level `wave_eff` hides both **intra-TG simdgroup starvation** (`active_sg_frac = 12.5%` when `7/8` SGs sit dead in `BM=128` at `L=128` CED replay while paying full weight decode + barriers) and **early-exit TG waste** (`dead_tg_frac ≈ 16%` in upper-bound MoE grids). *Rule*: Always report `active_sg_frac` and `dead_tg_frac` alongside `wave_eff`.
-- **Off-Critical-Path Starvation Illusion**: Splitting a low-occupancy grid that executes concurrently with a heavier sibling branch (`pf_route` beside `shared_down`) yields `~0 ms` live and can steal cores from the critical path. *Rule*: Verify the underfilled kernel sits on the critical path before splitting its grid.
+- **`wave_eff` near 100 %:** a high grid-level `wave_eff` can hide idle simdgroups inside each threadgroup and early-exit threadgroups. Report the active-simdgroup fraction and the early-exit fraction beside `wave_eff`.
+- **Off-critical-path starvation:** splitting a small grid that runs in parallel with a heavier sibling saves nothing live and can take cores from the critical path. Check that the kernel is on the critical path before you split its grid.
 
 Related: `perf-lens-threadgroup-scheduling`, `perf-lens-occupancy`, `perf-lens-slc-residency`, `perf-lens-bubbles`, `perf-lens-drains`.

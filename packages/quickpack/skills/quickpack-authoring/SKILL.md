@@ -44,7 +44,7 @@ my-package/
 - **Optional large weights (`weights:`)**:
   - Mark `optional: true`, declare `size:` and per-file SHA-256 `files:` maps, and add `endpoints: [...]` when backend-specific.
   - Users fetch on demand with `qpk i --weight <name>` and remove with `qpk uninstall --weight <name>`.
-- **Always commit `quickpack.lock`**: run `qpk lock` after every `quickpack.yaml` change (including version bumps). `qpk publish` verifies lock parity like `qpk install --frozen`.
+- **Always commit `quickpack.lock`**: run `qpk lock` after every `quickpack.yaml` change (including version bumps). `qpk publish --check` checks the lock.
 
 ---
 
@@ -75,14 +75,16 @@ qpk licenses
 qpk notices --write
 qpk citations --write
 
-# 3. Pre-release ODB validation (checks clean git HEAD, scan, licenses, lock, notices)
+# 3. Check that the last commit can be published. Uploads nothing and makes no tag.
 qpk publish --check
 
-# 4. Tag and build release artifacts locally (never auto-pushes)
-qpk publish --apply
+# 4. Make only the local version tags; prints the `git push` command
+qpk publish --apply --tag-only
 ```
 
+`qpk publish --apply` without `--tag-only` publishes: it makes the signed tag and the GitHub release, and uploads the files with `gh`. Run it only when you mean to release ([QUICKPACK-AUTHORING.md](https://github.com/quicksilver-ai/quicksilver/blob/main/docs/QUICKPACK-AUTHORING.md#publish)).
+
 - **Security waivers (`security.waive:` in `quickpack.yaml`)**: root-only, content-pinned by exact `path` + `sha256` + `reason`, applies only to text-heuristic rules during `qpk publish` (never waives symlinks, unexpected binaries, spoofed weights, or bidi control characters). Avoid adding new waivers; write clean docs and fixtures instead.
-- **Signing & publisher trust**: configure publisher signing with `qpk config set publish.signing_key <ssh-key>` and verify third-party publisher fingerprints out-of-band before `qpk trust add`.
+- **Signing & publisher trust**: configure publisher signing with `qpk config set publish.signing_key <private key file>` and verify third-party publisher fingerprints out-of-band before `qpk trust add`.
 
 Related: `qpk-simple`, `quickpack`, `quickengine-authoring`, `quickbackend-authoring`, `quicksilver-dev`.

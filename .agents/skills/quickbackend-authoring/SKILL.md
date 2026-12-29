@@ -47,7 +47,7 @@ Use this skill when working on `packages/backends/*`, `src/backend/*`, or `packa
 ## 3. Packaging & Verification
 
 In `packages/backends/<name>/quickpack.yaml`:
-- Set `package.kind: backend`, `package.header: include/quicksilver_backend.h`.
+- Set `package.kind: backend`. Do not set `package.header`: it is a path inside the package, and the backend header is `include/quicksilver_backend.h` at the repository root. Pass it to `qpk inspect` with `--header`.
 - Declare `entrypoints:` using `{ext}` and `symbol: qs_backend_plugin_init_v3`.
 - Update `scripts/qpk-paths.tsv` via `zig build qpk-paths-gen -Dtarget=aarch64-macos -Dprecompile-metal=true -Doptimize=ReleaseFast` whenever adding files to a backend's build closure.
 
@@ -59,7 +59,7 @@ qpk inspect zig-out/lib/libquickcuda.so --header include/quicksilver_backend.h
 
 # Backend-specific live hardware checks (on target host)
 zig build cuda-driver-test -Dprecompile-metal=false   # Linux + NVIDIA GPU + CUDA Toolkit
-zig build metal-plugin-abi-guard && zig-out/bin/metal-plugin-abi-guard zig-out/lib/libquickmetal.dylib
+zig build metal-plugin-abi-guard quickmetal && zig-out/bin/metal-plugin-abi-guard zig-out/lib/libquickmetal.dylib
 zig build gpu-test                                   # Metal host
 ```
 

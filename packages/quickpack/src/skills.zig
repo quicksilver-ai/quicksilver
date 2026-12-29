@@ -152,7 +152,7 @@ pub const ALL = [_]Skill{
         .name = "cuda-backend-porting",
         .category = .kgdag,
         .is_dev = true,
-        .summary = "Port and optimize NVIDIA CUDA kernels, dynamic driver/NVRTC loading, and CUDA Graphs",
+        .summary = "Port NVIDIA CUDA kernels: dynamic driver/NVRTC loading, math modes, and fail-closed errors",
         .content = @embedFile("skill_cuda-backend-porting"),
     },
 
