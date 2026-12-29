@@ -147,9 +147,9 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(allocator);
     defer allocator.free(args);
 
-    if (args.len != 8) {
+    if (args.len != 9) {
         std.debug.print(
-            "usage: qs-fusion-neg-check <zig_exe> <flat_qs_kernel_inc> <raw_common_inc> <gen_dir> <neg_cpp> <neg_matrix_cpp> <stamp_out>\n",
+            "usage: qs-fusion-neg-check <zig_exe> <flat_qs_kernel_inc> <raw_common_inc> <gen_dir> <neg_cpp> <neg_matrix_cpp> <groups_dir> <stamp_out>\n",
             .{},
         );
         std.process.exit(2);
@@ -161,7 +161,8 @@ pub fn main(init: std.process.Init) !void {
     const gen_dir = args[4];
     const neg_cpp = args[5];
     const neg_matrix_cpp = args[6];
-    const stamp_out = args[7];
+    const groups_dir = args[7];
+    const stamp_out = args[8];
 
     const work_dir = try std.fmt.allocPrint(allocator, "{s}.work", .{stamp_out});
     defer allocator.free(work_dir);
@@ -220,6 +221,8 @@ pub fn main(init: std.process.Init) !void {
             common_inc[1],
             "-I",
             gen_dir,
+            "-I",
+            groups_dir,
             neg_matrix_cpp,
         },
         &.{ "fwht_block_16x16", "HookT::apply signature mismatch" },
