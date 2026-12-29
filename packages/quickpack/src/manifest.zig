@@ -2297,7 +2297,7 @@ pub const Manifest = struct {
             try w.writeByte('\n');
         }
 
-        if (purpose != .fingerprint) {
+        if (purpose == .file) {
             for ([_]struct { []const u8, ?[]const u8 }{
                 .{ "kind", self.package_kind_text },
                 .{ "header", self.package_header },
