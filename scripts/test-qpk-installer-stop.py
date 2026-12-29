@@ -7,6 +7,8 @@ runs in scripts/test-qpk-installer.sh, which only the release workflow starts.
 Usage: test-qpk-installer-stop.py [path-to-install-qpk.sh]
 """
 
+from __future__ import annotations
+
 import ast
 import os
 from pathlib import Path
@@ -22,9 +24,12 @@ INSTALLER = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).with_name(
 
 
 class Install:
-    """An installer that waits in its first download, in an install folder of its own or a given one."""
+    """An installer that waits in its first download, in an install folder of its own or a given one.
 
-    def __init__(self, work: Path, dest: Path):
+    `started`: a file that `script` writes earlier than that, when the test wants to act earlier.
+    """
+
+    def __init__(self, work: Path, dest: Path, script: Path = INSTALLER, started: Path | None = None):
         self.dest = dest
         self.pid_file = work / f"curl-{time.monotonic_ns()}"
         env = {**os.environ, "HOME": str(work / "home"), "QPK_INSTALL_DIR": str(dest),
@@ -32,13 +37,16 @@ class Install:
         env.pop("QPK_RELEASE_KEY", None)
         before = stages(dest)
         # In a process group of its own, as a job of a shell.
-        self.run = subprocess.Popen(["sh", str(INSTALLER), "--version", "0.7.0", "--no-modify-path"], env=env,
+        self.run = subprocess.Popen(["sh", str(script), "--version", "0.7.0", "--no-modify-path"], env=env,
                                     stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, preexec_fn=os.setpgrp)
-        wait_for(self.pid_file.exists, "the installer did not start a download")
-        self.curl = int(self.pid_file.read_text())
+        wait_for((started or self.pid_file).exists, "the installer did not start a download")
         new = stages(dest) - before
         assert len(new) == 1, f"expected one new staging folder, found {new}"
         self.stage = new.pop()
+
+    @property
+    def curl(self) -> int | None:
+        return int(self.pid_file.read_text()) if self.pid_file.exists() else None
 
     def signal(self, number: int) -> None:
         # As the terminal does it: to the whole group.
@@ -46,6 +54,9 @@ class Install:
 
     def stop(self, number: int) -> tuple[int, str]:
         self.signal(number)
+        return self.end(number)
+
+    def end(self, number: int) -> tuple[int, str]:
         err = self.run.communicate(timeout=30)[1]
         curl_ran_on = state(self.curl) not in ("", "Z")
         # Nothing else ends the stand-in for curl after SIGKILL.
@@ -55,8 +66,10 @@ class Install:
         return self.run.returncode, err
 
 
-def state(pid: int) -> str:
+def state(pid: int | None) -> str:
     """The first letter that ps shows, for example T for a stopped process, or nothing when there is none."""
+    if pid is None:
+        return ""
     if sys.platform != "linux":
         return subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout[:1]
     try:
@@ -113,6 +126,40 @@ def ctrl_z_also_stops_the_download(work: Path) -> None:
         for pid in both:
             if state(pid) not in ("", "Z"):
                 os.kill(pid, signal.SIGKILL)
+
+
+def a_signal_reaches_a_program_that_is_being_started(work: Path) -> None:
+    # A copy of the installer whose new process waits just before, or just after, it gets its own group.
+    source, step, delay = INSTALLER.read_text(), "    os.setpgrp()\n", 0.6
+    assert source.count(step) == 1, "the installer has no single place where a program gets its group"
+    installs = []
+    try:
+        for place in ("before", "after"):
+            for number in (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGTSTP):
+                name = f"{number.name} {place} setpgrp"
+                script, started = work / f"{name}.sh", work / f"{name}.started"
+                wait = f"    open({str(started)!r}, 'w').close(); time.sleep({delay})\n"
+                script.write_text(source.replace(step, wait + step if place == "before" else step + wait))
+                install = Install(work, work / f"dest {name}", script, started)
+                installs.append((name, number, install))
+                install.signal(number)
+        # By now a program that the signal missed runs.
+        time.sleep(delay + 1)
+        for name, number, install in installs:
+            if number == signal.SIGTSTP:
+                wait_for(lambda: state(install.run.pid) == "T", f"{name}: the installer does not stop", 5)
+                assert state(install.curl) in ("", "T"), f"{name}: the download runs while the installer is stopped"
+                install.signal(signal.SIGCONT)
+                wait_for(lambda: state(install.curl) not in ("", "T"), f"{name}: the download does not go on", 5)
+                number = signal.SIGTERM
+                install.signal(number)
+            status, err = install.end(number)
+            assert status == 128 + number and not stages(install.dest), f"{name}: status {status}, {stages(install.dest)}: {err}"
+    finally:
+        for _, _, install in installs:
+            for pid in (install.run.pid, install.curl):
+                if state(pid) not in ("", "Z"):
+                    os.kill(pid, signal.SIGKILL)
 
 
 def the_next_run_cleans_up(work: Path) -> None:
@@ -177,7 +224,8 @@ def main() -> int:
     signal.signal(signal.SIGINT, signal.default_int_handler)
     signal.signal(signal.SIGQUIT, signal.SIG_DFL)
     red = 0
-    for case in (a_stop_signal_cleans_up, ctrl_z_also_stops_the_download, the_next_run_cleans_up, only_macos_programs):
+    for case in (a_stop_signal_cleans_up, ctrl_z_also_stops_the_download,
+                 a_signal_reaches_a_program_that_is_being_started, the_next_run_cleans_up, only_macos_programs):
         work = Path(tempfile.mkdtemp(prefix="qpk-installer-stop."))
         try:
             (work / "bin").mkdir()
