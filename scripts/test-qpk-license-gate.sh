@@ -775,6 +775,70 @@ git_fixture "$notices_dir" add CITATIONS.md
 git_fixture "$notices_dir" commit -qm "commit refreshed citations"
 expect_pass "SCOPE-citations-after-refresh-publish" "$notices_dir" "$qpk" publish --check
 
+# #2090: a refused publish leaves the attribution files alone, and says which file it could not refresh.
+expect_file() {
+    local id="$1"
+    if cmp -s "$2" "$3"; then
+        echo "PASS [$id]"
+        pass_count=$((pass_count + 1))
+    else
+        echo "FAIL [$id]: $3 changed" >&2
+        fail_count=$((fail_count + 1))
+    fi
+}
+printf ' ' >> "$notices_dir/THIRD_PARTY_NOTICES.md"
+git_fixture "$notices_dir" commit -qam "drift 1 byte in notices again"
+cp "$notices_dir/THIRD_PARTY_NOTICES.md" "$work/committed-notices.md"
+expect_blocked "SCOPE-refresh-after-preflight" "$notices_dir" "requires --yes" "$qpk" publish --apply </dev/null
+expect_file "SCOPE-refresh-after-preflight-bytes" "$work/committed-notices.md" "$notices_dir/THIRD_PARTY_NOTICES.md"
+
+# CITATIONS.md is right at HEAD, but the refresh would write it as well.
+cp "$work/committed-notices.md" "$notices_dir/THIRD_PARTY_NOTICES.md"
+printf 'my own edit\n' >> "$notices_dir/CITATIONS.md"
+cp "$notices_dir/CITATIONS.md" "$work/edited-citations.md"
+expect_blocked "SCOPE-refresh-keeps-edit" "$notices_dir" "'CITATIONS.md' has changes that are not committed" "$qpk" publish --apply --tag-only
+expect_file "SCOPE-refresh-keeps-edit-bytes" "$work/edited-citations.md" "$notices_dir/CITATIONS.md"
+expect_file "SCOPE-refresh-keeps-edit-notices" "$work/committed-notices.md" "$notices_dir/THIRD_PARTY_NOTICES.md"
+
+# The same for a file that git does not have at all: an ignored one, and an untracked one that the settings hide.
+for hidden in ignored untracked; do
+    hidden_dir="$work/scope-refresh-$hidden"
+    make_pub_dep_repo "$hidden_dir" ""
+    git_fixture "$hidden_dir" rm -q --cached THIRD_PARTY_NOTICES.md
+    if [[ "$hidden" == ignored ]]; then
+        printf 'THIRD_PARTY_NOTICES.md\n' >> "$hidden_dir/.gitignore"
+    else
+        git_fixture "$hidden_dir" config status.showUntrackedFiles no
+    fi
+    git_fixture "$hidden_dir" commit -qam "notices are not committed"
+    printf 'my own notices\n' > "$hidden_dir/THIRD_PARTY_NOTICES.md"
+    cp "$hidden_dir/THIRD_PARTY_NOTICES.md" "$work/own-notices.md"
+    expect_blocked "SCOPE-refresh-keeps-$hidden" "$hidden_dir" "'THIRD_PARTY_NOTICES.md' has changes that are not committed" "$qpk" publish --apply --tag-only
+    expect_file "SCOPE-refresh-keeps-$hidden-bytes" "$work/own-notices.md" "$hidden_dir/THIRD_PARTY_NOTICES.md"
+done
+
+# A CITATIONS.md over the limit of 16 MiB cannot be read back, so neither file is written.
+cp "$work/committed-notices.md" "$notices_dir/THIRD_PARTY_NOTICES.md"
+dd if=/dev/zero of="$notices_dir/CITATIONS.md" bs=1048576 count=17 2>/dev/null
+git_fixture "$notices_dir" commit -qam "citations over the limit"
+expect_blocked "SCOPE-refresh-names-file" "$notices_dir" "could not refresh 'CITATIONS.md'" "$qpk" publish --apply --tag-only
+expect_file "SCOPE-refresh-all-or-nothing" "$work/committed-notices.md" "$notices_dir/THIRD_PARTY_NOTICES.md"
+
+# A dependency's file over the limit of 128 KiB is named with its package.
+for big in "CITATION.cff citations" "NOTICE notices" "LICENSE notices"; do
+    big_file=${big% *}
+    big_cmd=${big#* }
+    big_dir="$work/scope-big-$big_file"
+    make_pub_dep_repo "$big_dir" ""
+    { cat "$big_dir/.quickpack/libs/dep/LICENSE"; dd if=/dev/zero bs=1024 count=129 2>/dev/null | tr '\0' 'x'; } > "$work/big-file"
+    cp "$work/big-file" "$big_dir/.quickpack/libs/dep/$big_file"
+    big_sha=$(tree_sha_of "$big_dir/.quickpack/libs/dep")
+    make_v4_github_lock pub-dep-app libs dep quicksilver-ai/quicksilver "$PIN_SHA" "$big_sha" > "$big_dir/quickpack.lock"
+    seal_lock "$big_dir"
+    cp "$big_dir/quickpack.lock" "$big_dir/.quickpack/.qpk-lock"
+    expect_blocked "SCOPE-big-$big_file" "$big_dir" "'$big_file' of 'dep' is larger than 128 KiB" "$qpk" "$big_cmd"
+done
+
 zero_notices="$work/scope-notices-zero-deps"
 make_pub_tree_repo "$zero_notices"
 printf '# Third-Party Software Notices\n\nStale leftover notice from removed dep.\n' > "$zero_notices/THIRD_PARTY_NOTICES.md"

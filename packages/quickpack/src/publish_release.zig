@@ -23,6 +23,7 @@ const quickterm = @import("quickterm");
 const binary_inspect = @import("binary_inspect.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const fetcher = @import("fetcher.zig");
+const license = @import("license.zig");
 const manifest = @import("manifest.zig");
 const manifest_schema = @import("manifest_schema.zig");
 const publish_gate = @import("publish_gate.zig");
@@ -715,6 +716,26 @@ pub fn ensurePublishPreflight(
     if (!runOk(gh_res)) {
         std.debug.print("qpk publish --apply: `gh` CLI is required for publishing GitHub releases\n", .{});
         return error.GhNotAvailable;
+    }
+}
+
+/// The refresh of the attribution files replaces them, so neither may hold a change that git cannot bring back.
+pub fn checkAttributionFilesCommitted(a: Allocator, io: std.Io, pkg_dir: []const u8, tool_env: tools.EnvLookup) Error!void {
+    for ([_][]const u8{ license.NOTICES_FILE, license.CITATIONS_FILE }) |name| {
+        var res = tools.run(a, io, .git_publish, .{
+            .git_dir = pkg_dir,
+            .git_args = &.{ "status", "--porcelain", "--untracked-files=all", "--ignored", "--", name },
+            .env_lookup = tool_env,
+        }) catch |err| return mapToolsErr(err);
+        defer res.deinit(a);
+        if (!runOk(res)) {
+            std.debug.print("qpk publish: git status failed: {s}\n", .{std.mem.trim(u8, res.stderr, " \t\r\n")});
+            return error.CommandFailed;
+        }
+        if (std.mem.trim(u8, res.stdout, " \t\r\n").len != 0) {
+            std.debug.print("qpk publish: '{s}' has changes that are not committed, so no file was refreshed; commit or undo the changes, then run the command again\n", .{name});
+            return error.DirtyWorktree;
+        }
     }
 }
 
@@ -3325,7 +3346,7 @@ pub fn publishPackageRelease(
     };
 }
 
-test "error-path: formatReleaseJsonAlloc, formatSha256SumsAlloc, parseSha256SumsAlloc, parseRemoteReleaseJson, parseRemoteTagObjectSha, openTypedDir, hashFileInDir, resolveRemoteRepoSlugAlloc, verifyLocalSignedAnnotatedTagAlloc, deleteRemoteTag, verifyRemoteTagOnGithub, extractAndVerifySourceArchiveAgainstOdb, verifySuppliedSourceArchive, ensurePublishPreflight, buildDeterministicSourceArchive, appendGhRepoArgs, publishPackageRelease" {
+test "error-path: formatReleaseJsonAlloc, formatSha256SumsAlloc, parseSha256SumsAlloc, parseRemoteReleaseJson, parseRemoteTagObjectSha, openTypedDir, hashFileInDir, resolveRemoteRepoSlugAlloc, verifyLocalSignedAnnotatedTagAlloc, deleteRemoteTag, verifyRemoteTagOnGithub, extractAndVerifySourceArchiveAgainstOdb, verifySuppliedSourceArchive, ensurePublishPreflight, checkAttributionFilesCommitted, buildDeterministicSourceArchive, appendGhRepoArgs, publishPackageRelease" {
     const a = std.testing.allocator;
     const io = std.testing.io;
 
@@ -3478,6 +3499,9 @@ test "error-path: formatReleaseJsonAlloc, formatSha256SumsAlloc, parseSha256Sums
                 if (err == error.OutOfMemory) return error.OutOfMemory;
             }
             if (ensurePublishPreflight(alloc, io_h, ".", p.commit, "origin", true, .{ .path_override = "/nonexistent" })) |_| {} else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+            }
+            if (checkAttributionFilesCommitted(alloc, io_h, ".", .{ .path_override = "/nonexistent" })) |_| {} else |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
             }
             if (publishPackageRelease(alloc, io_h, p, .{

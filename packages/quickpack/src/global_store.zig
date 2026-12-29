@@ -299,24 +299,13 @@ pub fn storeRootPath(a: Allocator, home_env: home_env_mod.HomeEnv) Error![]u8 {
     return std.fmt.allocPrint(a, "{s}/store", .{home});
 }
 
-/// Returns `$QUICKPACK_HOME/global` (caller owns returned slice).
-pub fn globalProjectPath(a: Allocator, home_env: home_env_mod.HomeEnv) Error![]u8 {
-    const home = home_env_mod.quickpackHome(a, home_env) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidHome,
-    };
-    defer a.free(home);
-    if (!std.fs.path.isAbsolute(home)) return error.InvalidHome;
-    return std.fmt.allocPrint(a, "{s}/global", .{home});
-}
-
 /// Ensures `$QUICKPACK_HOME` (`0700`) and `$QUICKPACK_HOME/global` (`0700`) exist via `fsopen`
 /// (optionally auto-initializing `quickpack.yaml` if absent) and returns `$QUICKPACK_HOME/global`.
 pub fn ensureGlobalProjectDir(a: Allocator, home_env: home_env_mod.HomeEnv, auto_init_manifest: bool) Error![]u8 {
     var anchor = try openHomeDirStrict(a, home_env);
     defer anchor.deinit(a);
 
-    var global_dir = fsopen.createAndOpenDirAt(a, anchor.dir.fd, "global", 0o700) catch |err| return mapFsErr(err);
+    var global_dir = fsopen.createAndOpenDirAt(a, anchor.dir.fd, home_env_mod.GLOBAL_DIR, 0o700) catch |err| return mapFsErr(err);
     defer global_dir.close();
     fsopen.tryChmodFd(global_dir.fd, 0o700);
 
@@ -330,7 +319,7 @@ pub fn ensureGlobalProjectDir(a: Allocator, home_env: home_env_mod.HomeEnv, auto
         }
     }
 
-    return std.fmt.allocPrint(a, "{s}/global", .{anchor.home_path});
+    return std.fmt.allocPrint(a, "{s}/" ++ home_env_mod.GLOBAL_DIR, .{anchor.home_path});
 }
 
 /// A checked store entry, held open: a copy from `tree` is a copy of what was checked, also if
@@ -1354,18 +1343,6 @@ test "error-path: storeRootPath" {
     const runs = try qsgate.run(struct {
         fn runFn(a: Allocator) !void {
             const p = try storeRootPath(a, .{ .quickpack_home = "/tmp/qpk-ep-test" });
-            a.free(p);
-        }
-    }.runFn, .{});
-    try std.testing.expect(runs >= 1);
-}
-
-test "error-path: globalProjectPath" {
-    const qsgate = @import("qsgate");
-    try std.testing.expectError(error.InvalidHome, globalProjectPath(std.testing.allocator, .{ .quickpack_home = "relative" }));
-    const runs = try qsgate.run(struct {
-        fn runFn(a: Allocator) !void {
-            const p = try globalProjectPath(a, .{ .quickpack_home = "/tmp/qpk-ep-test" });
             a.free(p);
         }
     }.runFn, .{});

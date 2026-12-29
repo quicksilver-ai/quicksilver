@@ -148,7 +148,7 @@ pub const rows = [_]Row{
                 .remover = "none: dev/build Metal toolchain helper outside quickpack",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion_zero_overhead_check.zig", .decl = "main" },
+                .site = .{ .path = "tools/fusion_zero_overhead_check.zig", .decl = "main" },
                 .name = "environ_map",
                 .count = 1,
                 .reason = "fusion zero-overhead verification binary checks CI flag in test harness",
