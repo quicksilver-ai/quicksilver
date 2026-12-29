@@ -241,7 +241,22 @@ pub const rows = [_]Row{
     .{
         .id = "FS-1",
         .added_by = "fsopen",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
+        .except = &.{
+            .{ .path = "build.zig", .names = &.{ "openDirAbsolute", "realPathFileAlloc", "statFile" }, .reason = root.Except.build_program },
+            .{ .path = "scripts/build_graph_audit.zig", .names = &.{ "readFileAlloc", "realPathFileAlloc" }, .reason = root.Except.build_program },
+            .{ .path = "scripts/emit_audit_scope.zig", .names = &.{ "openDirAbsolute", "writeFile" }, .reason = root.Except.build_program },
+            .{
+                .path = "scripts/metal_flatten.zig",
+                .names = &.{ "access", "createDirPath", "createFile", "readFileAlloc", "writeFile" },
+                .reason = root.Except.build_program,
+            },
+            .{
+                .path = "scripts/qs_aot.zig",
+                .names = &.{ "createDir", "createDirPath", "createFile", "deleteFile", "deleteTree", "readFileAlloc", "realPathFileAlloc", "rename" },
+                .reason = root.Except.build_program,
+            },
+        },
         .owners = &.{
             .{ .path = "packages/fsopen/src/fsopen.zig" },
         },
@@ -839,7 +854,12 @@ pub const rows = [_]Row{
     .{
         .id = "FS-2",
         .added_by = "fsopen",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
+        .except = &.{
+            .{ .path = "scripts/emit_audit_scope.zig", .names = &.{"openDir"}, .reason = root.Except.build_program },
+            .{ .path = "scripts/metal_flatten.zig", .names = &.{"openDir"}, .reason = root.Except.build_program },
+            .{ .path = "scripts/qs_aot.zig", .names = &.{ "openDir", "openFile" }, .reason = root.Except.build_program },
+        },
         .owners = &.{
             .{ .path = "packages/fsopen/src/fsopen.zig" },
         },
@@ -912,7 +932,7 @@ pub const rows = [_]Row{
     .{
         .id = "FS-D",
         .added_by = "fsopen",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/fsopen/src/fsopen.zig" },
         },
@@ -1488,7 +1508,41 @@ pub const rows = [_]Row{
     .{
         .id = "FS-N",
         .added_by = "fsopen-755",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
+        .except = &.{
+            .{
+                .path = "build.zig",
+                .names = &.{ "std.Build", "std.Io.Dir.cwd", "std.Io.Dir.openDirAbsolute" },
+                .reason = root.Except.build_program,
+            },
+            .{
+                .path = "scripts/build_graph_audit.zig",
+                .names = &.{ "std.Build", "std.HashMapUnmanaged", "std.Io.Dir.cwd" },
+                .reason = root.Except.build_program,
+            },
+            .{
+                .path = "scripts/ci/filtered_test_runner.zig",
+                .names = &.{ "std.debug.dumpErrorReturnTrace", "std.process.Init.Minimal", "std.testing" },
+                .reason = "a test runner: it takes the place of the one in std",
+            },
+            .{
+                .path = "scripts/ci/gpu_test_runner.zig",
+                .names = &.{
+                    "std.Io.File",                    "std.Io.Threaded",          "std.Options",
+                    "std.debug.dumpErrorReturnTrace", "std.process.Init.Minimal", "std.testing",
+                    "std.zig.Server",
+                },
+                .reason = "a test runner: it takes the place of the one in std",
+            },
+            .{ .path = "scripts/emit_audit_scope.zig", .names = &.{"std.Io.Dir"}, .reason = root.Except.build_program },
+            .{ .path = "scripts/metal_flatten.zig", .names = &.{"std.Io.Dir"}, .reason = root.Except.build_program },
+            .{
+                .path = "scripts/qs_aot.zig",
+                .names = &.{ "std.Io.Dir", "std.Io.File", "std.c.getpid", "std.posix.Stat", "std.posix.system.fstat", "std.process.RunResult" },
+                .reason = root.Except.build_program,
+            },
+            .{ .path = "tests/consumer/build.zig", .names = &.{"std.Build"}, .reason = root.Except.consumer_test },
+        },
         .owners = &.{
             .{ .path = "packages/fsopen/src/fsopen.zig" },
         },
@@ -2640,14 +2694,21 @@ pub const rows = [_]Row{
                 .remover = "none: test-only helper",
             },
             .{
-                .site = .{ .path = "packages/quickserve/src/tests.zig", .decl = "ConnClient.sendUntilBlocked" },
-                .name = "std.c.send",
+                .site = .{ .path = "packages/quickserve/src/tests.zig", .decl = "ConnPair.open" },
+                .name = "std.c.socketpair",
                 .count = 1,
-                .reason = "test: loopback client socket",
+                .reason = "test: a connection without a server",
                 .remover = "none: test-only helper",
             },
             .{
-                .site = .{ .path = "packages/quickserve/src/stream_bridge.zig", .decl = "RequestBridge.isClientDisconnected" },
+                .site = .{ .path = "packages/quickserve/src/tests.zig", .decl = "ConnPair.fill" },
+                .name = "std.c.send",
+                .count = 1,
+                .reason = "test: a connection without a server",
+                .remover = "none: test-only helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/connection.zig", .decl = "Connection.socketIsClosed" },
                 .name = "std.c.recv",
                 .count = 1,
                 .reason = "non-blocking MSG_PEEK disconnect probe on active client socket (#1618)",
@@ -3265,11 +3326,7 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
         try std.testing.expectEqualStrings("packages/fsopen/src/fsopen.zig", row.owners[0].path);
         try std.testing.expect(row.owners[0].decl == null);
         try std.testing.expect(!row.include_tests);
-        try std.testing.expectEqual(@as(usize, 4), row.scope.len);
-        try std.testing.expectEqualStrings("src/", row.scope[0]);
-        try std.testing.expectEqualStrings("packages/", row.scope[1]);
-        try std.testing.expectEqualStrings("tools/zigcheck/", row.scope[2]);
-        try std.testing.expectEqualStrings("tests/abi_facts_tests.zig", row.scope[3]);
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{""}), row.scope);
         for (row.allow) |al| {
             try std.testing.expect(al.name != null and al.name.?.len > 0);
             try std.testing.expect(al.count >= 1);

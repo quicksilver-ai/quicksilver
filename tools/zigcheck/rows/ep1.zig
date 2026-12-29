@@ -5,6 +5,7 @@ const ep1_uncovered = @import("../ep1_uncovered.zig");
 const root = @import("../root.zig");
 const Row = root.Row;
 
+// Only the folders that `test_roots` compile: this rule asks whether those tests reach each error path.
 pub const rows = [_]Row{
     .{
         .id = "EP-1-quickpack",
@@ -624,7 +625,7 @@ test "EP-1 live rows: shrink-only exact uncovered length pins" {
     // Shrink-only exact pins for the eight EP-1 package uncovered lists (#962).
     // Covering, deleting, or de-triggering a unit triggers ZC-STALE until its entry is removed
     // from `ep1_uncovered.zig` and the pin below is lowered by 1.
-    try std.testing.expectEqual(@as(usize, 307), ep1_uncovered.quickpack.len);
+    try std.testing.expectEqual(@as(usize, 304), ep1_uncovered.quickpack.len);
     try std.testing.expectEqual(@as(usize, 31), ep1_uncovered.qsyaml.len);
     try std.testing.expectEqual(@as(usize, 120), ep1_uncovered.quickdevice.len);
     try std.testing.expectEqual(@as(usize, 52), ep1_uncovered.quickformats.len);

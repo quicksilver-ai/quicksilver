@@ -2156,6 +2156,35 @@ fn fetchOptionalReleaseFileAlloc(
     return try a.dupe(u8, http.body);
 }
 
+/// Refuses a release if `SHA256SUMS` does not list `name` with the digest `want`.
+fn checkListedDigest(
+    sums: *const std.StringArrayHashMapUnmanaged([64]u8),
+    slug: []const u8,
+    tag: []const u8,
+    name: []const u8,
+    want: *const [64]u8,
+) Error!void {
+    const listed = sums.get(name) orelse {
+        std.debug.print("qpk: release '{s}' of '{s}' is incomplete: SHA256SUMS does not list '{s}'\n", .{ tag, slug, name });
+        return error.InvalidReleaseMetadata;
+    };
+    if (!std.mem.eql(u8, &listed, want)) {
+        std.debug.print("qpk: release '{s}' of '{s}' is inconsistent: SHA256SUMS has a different digest for '{s}'\n", .{ tag, slug, name });
+        return error.ArchiveDigestMismatch;
+    }
+}
+
+fn reportNotUploaded(slug: []const u8, tag: []const u8, name: []const u8) void {
+    std.debug.print("qpk: release '{s}' of '{s}' is incomplete: '{s}' is not uploaded\n", .{ tag, slug, name });
+}
+
+fn uploadedAsset(release: *const PublicRelease, slug: []const u8, name: []const u8) Error!*const ReleaseAssetInfo {
+    return release.findAsset(name) orelse {
+        reportNotUploaded(slug, release.tag, name);
+        return error.InvalidReleaseMetadata;
+    };
+}
+
 /// Resolves and validates `release.json` + `SHA256SUMS` (+ `SHA256SUMS.sig` for prebuilt)
 /// for a public release `tag` against `expected_commit`, returning the verified archive
 /// download URL, SHA-256, binaries allowlist, and one-line selection note (#1549 + #1641).
@@ -2211,12 +2240,7 @@ pub fn resolveVerifiedArchiveForRelease(
         sums.deinit(a);
     }
 
-    // Verify release.json itself matches SHA256SUMS.
-    const sums_meta_sha = sums.get("release.json") orelse return error.InvalidReleaseMetadata;
-    const got_meta_sha = fsopen.sha256BytesHex(meta_http.body);
-    if (!std.mem.eql(u8, &sums_meta_sha, &got_meta_sha)) {
-        return error.ArchiveDigestMismatch;
-    }
+    try checkListedDigest(&sums, repo_slug, release.tag, "release.json", &fsopen.sha256BytesHex(meta_http.body));
 
     var choice = (try meta.selectArchiveForHost(a, host, from_source)) orelse return error.InvalidReleaseMetadata;
     defer choice.deinit(a);
@@ -2255,19 +2279,12 @@ pub fn resolveVerifiedArchiveForRelease(
     const chosen = auth.asset;
 
     const src_asset = meta.findSourceArchive() orelse return error.InvalidReleaseMetadata;
-    const sums_src_sha = sums.get(src_asset.name) orelse return error.InvalidReleaseMetadata;
-    if (!std.mem.eql(u8, &sums_src_sha, &src_asset.sha256)) {
-        return error.ArchiveDigestMismatch;
-    }
-    const src_dl_asset = release.findAsset(src_asset.name) orelse return error.InvalidReleaseMetadata;
+    try checkListedDigest(&sums, repo_slug, release.tag, src_asset.name, &src_asset.sha256);
+    const src_dl_asset = try uploadedAsset(release, repo_slug, src_asset.name);
     try validateGithubApiBase(src_dl_asset.download_url);
 
-    const sums_arch_sha = sums.get(chosen.name) orelse return error.InvalidReleaseMetadata;
-    if (!std.mem.eql(u8, &sums_arch_sha, &chosen.sha256)) {
-        return error.ArchiveDigestMismatch;
-    }
-
-    const dl_asset = release.findAsset(chosen.name) orelse return error.InvalidReleaseMetadata;
+    try checkListedDigest(&sums, repo_slug, release.tag, chosen.name, &chosen.sha256);
+    const dl_asset = try uploadedAsset(release, repo_slug, chosen.name);
     try validateGithubApiBase(dl_asset.download_url);
     return try buildSelectedArchiveAlloc(a, &meta, chosen, dl_asset.download_url, src_asset, src_dl_asset.download_url, auth.selection_note, auth.signature_verified);
 }
@@ -2318,6 +2335,10 @@ pub fn resolveVerifiedArchiveDirect(
     var sums_res = try runGithubApiAlloc(a, io, "GitHub SHA256SUMS fetch", sums_url, tool_env);
     defer sums_res.deinit(a);
     const sums_http = try parseHttpResponse(sums_res.stdout);
+    if (sums_http.status_code == 404) {
+        reportNotUploaded(slug, tag, "SHA256SUMS");
+        return error.CommandFailed;
+    }
     if (sums_http.status_code != 200) {
         reportApiHttpFailure(slug, sums_http);
         return error.CommandFailed;
@@ -2344,11 +2365,7 @@ pub fn resolveVerifiedArchiveDirect(
         sums.deinit(a);
     }
 
-    const sums_meta_sha = sums.get("release.json") orelse return error.InvalidReleaseMetadata;
-    const got_meta_sha = fsopen.sha256BytesHex(meta_http.body);
-    if (!std.mem.eql(u8, &sums_meta_sha, &got_meta_sha)) {
-        return error.ArchiveDigestMismatch;
-    }
+    try checkListedDigest(&sums, slug, tag, "release.json", &fsopen.sha256BytesHex(meta_http.body));
 
     var choice = (try meta.selectLockedArchiveForHost(
         a,
@@ -2398,19 +2415,12 @@ pub fn resolveVerifiedArchiveDirect(
     const chosen = auth.asset;
 
     const src_asset = meta.findSourceArchive() orelse return error.InvalidReleaseMetadata;
-    const sums_src_sha = sums.get(src_asset.name) orelse return error.InvalidReleaseMetadata;
-    if (!std.mem.eql(u8, &sums_src_sha, &src_asset.sha256)) {
-        return error.ArchiveDigestMismatch;
-    }
+    try checkListedDigest(&sums, slug, tag, src_asset.name, &src_asset.sha256);
     const src_url = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ dl_base, tag, src_asset.name });
     defer a.free(src_url);
     try validateGithubApiBase(src_url);
 
-    const sums_arch_sha = sums.get(chosen.name) orelse return error.InvalidReleaseMetadata;
-    if (!std.mem.eql(u8, &sums_arch_sha, &chosen.sha256)) {
-        return error.ArchiveDigestMismatch;
-    }
-
+    try checkListedDigest(&sums, slug, tag, chosen.name, &chosen.sha256);
     const arch_url = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ dl_base, tag, chosen.name });
     defer a.free(arch_url);
     try validateGithubApiBase(arch_url);
@@ -3247,6 +3257,19 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
         error.CommandFailed,
         resolveVerifiedArchiveForRelease(a, io, "demo/repo", &rels[0], "0123456789abcdef0123456789abcdef01234567", mac_host, false, .{ .path_override = "/nonexistent" }),
     );
+
+    {
+        const listed_hex = fsopen.sha256BytesHex("listed");
+        const other_hex = fsopen.sha256BytesHex("other");
+        var sums: std.StringArrayHashMapUnmanaged([64]u8) = .empty;
+        defer sums.deinit(a);
+        try sums.put(a, "a.tar.gz", listed_hex);
+        try checkListedDigest(&sums, "demo/repo", "demo-v0.1.0", "a.tar.gz", &listed_hex);
+        try std.testing.expectError(error.ArchiveDigestMismatch, checkListedDigest(&sums, "demo/repo", "demo-v0.1.0", "a.tar.gz", &other_hex));
+        try std.testing.expectError(error.InvalidReleaseMetadata, checkListedDigest(&sums, "demo/repo", "demo-v0.1.0", "b.tar.gz", &listed_hex));
+        try std.testing.expectEqualStrings("SHA256SUMS", (try uploadedAsset(&rels[0], "demo/repo", "SHA256SUMS")).name);
+        try std.testing.expectError(error.InvalidReleaseMetadata, uploadedAsset(&rels[0], "demo/repo", "b.tar.gz"));
+    }
 
     // verifyDownloadedArchive error-path + happy-path
     var tmp = std.testing.tmpDir(.{});

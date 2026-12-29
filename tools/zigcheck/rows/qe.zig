@@ -10,7 +10,7 @@ pub const rows = [_]Row{
         // removal, reset hooks, or library unloading in production code.
         .id = "QE-1a",
         .added_by = "issue-339-test5",
-        .scope = &.{"packages/quickengine/src/"},
+        .scope = &.{"packages/quickengine/"},
         .owners = &.{},
         .allow = &.{},
         .include_tests = false,
@@ -31,7 +31,7 @@ pub const rows = [_]Row{
         // accessed only inside `ModelRegistry` in `packages/quickengine/src/model_vtable.zig`.
         .id = "QE-1b",
         .added_by = "issue-339-test5",
-        .scope = &.{"packages/quickengine/src/"},
+        .scope = &.{"packages/quickengine/"},
         .owners = &.{
             .{ .path = "packages/quickengine/src/model_vtable.zig", .decl = "ModelRegistry" },
         },

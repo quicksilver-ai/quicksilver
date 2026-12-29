@@ -235,8 +235,7 @@ class Inputs(unittest.TestCase):
             thread.start()
             try:
                 for name, members in (refused | accents | accepted).items():
-                    # tar shows a name with an accent in an escaped form, which qpk refuses.
-                    for suffix in ("zip",) if name in accents else ("zip", "tar.gz"):
+                    for suffix in ("zip", "tar.gz"):
                         archive = served/f"{name}.{suffix}"
                         spec = f"http://127.0.0.1:{server.server_port}/{archive.name}//pkg"
                         sha = hashlib.sha256(archive.read_bytes()).hexdigest()
@@ -255,6 +254,37 @@ class Inputs(unittest.TestCase):
                                 installed = self.project/self.call("path", lib)
                                 for m in members:
                                     self.assertEqual((installed/m).read_text(), m)
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_tar_name_with_an_accent(self):
+        """A tar member with a non-ASCII name installs, whatever the language settings of the user are."""
+        served = self.lib.parent
+        members = {"LICENSE": (self.lib/"LICENSE").read_bytes(), "gr\u00fc\u00dfe.txt": b"hello\n", "\u65e5\u672c/\u8a9e.txt": b"text\n"}
+        with tarfile.open(served/"accent.tar.gz", "w:gz") as out:
+            for name, body in members.items():
+                info = tarfile.TarInfo(f"pkg/{name}")
+                info.size = len(body)
+                out.addfile(info, io.BytesIO(body))
+        sha = hashlib.sha256((served/"accent.tar.gz").read_bytes()).hexdigest()
+
+        def serve(*args, **kw):
+            return http.server.SimpleHTTPRequestHandler(*args, directory=served, **kw)
+
+        plain = {k: v for k, v in os.environ.items() if k != "LANG" and not k.startswith("LC_")}
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), serve) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                for lib, language in {"unset": {}, "posix": {"LC_ALL": "C"}}.items():
+                    with self.subTest(language=lib):
+                        r = subprocess.run([qpk, "add", f"http://127.0.0.1:{server.server_port}/accent.tar.gz//pkg", "--name", lib, "--sha256", sha],
+                                           cwd=self.project, env=plain | language, capture_output=True, text=True, timeout=HANG_LIMIT_S)
+                        self.assertEqual(r.returncode, 0, r.stderr[-1500:])
+                        installed = self.project/self.call("path", lib)
+                        for name, body in members.items():
+                            self.assertEqual((installed/name).read_bytes(), body)
             finally:
                 server.shutdown()
                 thread.join()

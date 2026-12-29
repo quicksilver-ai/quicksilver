@@ -2572,9 +2572,16 @@ fn addEnvPluginNegChecks(
 }
 
 /// A name that is no exported `mlx_*` function, or one that `compile_recipes.zig` does not know, must stop the build. No call
-/// can find that out at run time. A native operation must stop it too (#919).
+/// can find that out at run time. A native operation must stop it too, and quickmlx must not import the module that has
+/// the native operations (#919).
 fn addMlxCompileNegChecks(b: *std.Build, qmlx_mod: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step {
     const step = b.step("mlx-compile-neg-check", "Check that quickmlx refuses native operations, and mx.compile unknown C API names, at compile time");
+    const ops_mlx_abi = qmlx_mod.import_table.get("quickgroup_ops_mlx_abi").?;
+    if (ops_mlx_abi.import_table.get("quickgroup_ops_host")) |ops_host| {
+        for (qmlx_mod.import_table.values()) |imported| {
+            if (imported == ops_host) step.dependOn(&b.addFail("quickmlx imports quickgroup_ops_host; it may import only quickgroup_ops_mlx_abi (#919)").step);
+        }
+    } else step.dependOn(&b.addFail("quickgroup_ops_mlx_abi does not import quickgroup_ops_host, so this check cannot find that module").step);
     const wf = b.addWriteFiles();
     for ([_]struct { name: []const u8, use: []const u8, refusal: ?[]const u8 }{
         .{ .name = "known", .use = "@TypeOf(t.declared(quickmlx.mlx, \"mlx_exp\")) == void or t.primitiveOf(\"mlx_arange\") != .Arange", .refusal = null },
@@ -2601,7 +2608,7 @@ fn addMlxCompileNegChecks(b: *std.Build, qmlx_mod: *std.Build.Module, target: st
                 .link_libc = true,
                 .imports = &.{
                     .{ .name = "quickmlx", .module = qmlx_mod },
-                    .{ .name = "quickgroup_ops_mlx_abi", .module = qmlx_mod.import_table.get("quickgroup_ops_mlx_abi").? },
+                    .{ .name = "quickgroup_ops_mlx_abi", .module = ops_mlx_abi },
                 },
             }),
         });
@@ -3759,7 +3766,9 @@ pub fn build(b: *std.Build) void {
     const run_compile_groups = b.addRunArtifact(addQsTest(b, "mlx-compile-groups-test", compile_groups_mod, filters));
     b.step("mlx-compile-groups-test", "Compare the grouping rules of mx.compile with MLX's own passes").dependOn(&run_compile_groups.step);
     qs_test_step.dependOn(&run_compile_groups.step);
-    qs_test_step.dependOn(addMlxCompileNegChecks(b, qmlx_mod, target, optimize));
+    const mlx_compile_neg_step = addMlxCompileNegChecks(b, qmlx_mod, target, optimize);
+    qs_test_step.dependOn(mlx_compile_neg_step);
+    test_step.dependOn(mlx_compile_neg_step);
     test_step.dependOn(&run_compile_groups.step);
     qs_test_step.dependOn(&run_cpu.step);
     qs_test_step.dependOn(&run_core_unit.step);

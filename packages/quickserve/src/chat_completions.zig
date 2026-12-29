@@ -1172,7 +1172,7 @@ pub fn handleChatCompletions(
             return;
         },
         .disconnected => {
-            req.head.keep_alive = false;
+            gen.leaveIncomplete(req);
             return;
         },
     };

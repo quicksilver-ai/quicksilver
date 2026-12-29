@@ -18,6 +18,7 @@ const qe = @import("quickengine");
 const qst = @import("quickstream");
 const diag = @import("diag.zig");
 const chat_completions = @import("chat_completions.zig");
+const Connection = @import("connection.zig").Connection;
 
 pub const RING_CAPACITY: usize = 1024;
 pub const MAX_TOP_LOGPROBS: usize = chat_completions.MAX_CHAT_TOP_LOGPROBS;
@@ -99,7 +100,8 @@ pub const RequestBridge = struct {
     ring: qst.SpscTokenRing(RING_CAPACITY) = .init(),
     logprob_ring: ?*SpscLogprobRing(RING_CAPACITY) = null,
     want_logprobs: bool = false,
-    client_fd: ?std.posix.fd_t = null,
+    /// The client of the request, if it has one. Only the consumer uses it, which is the thread of that connection.
+    client: ?*Connection = null,
 
     overflowed: std.atomic.Value(bool) = .init(false),
     finished_atomic: std.atomic.Value(bool) = .init(false),
@@ -123,41 +125,6 @@ pub const RequestBridge = struct {
             .logprob_ring = logprob_ring,
             .want_logprobs = logprob_ring != null,
         };
-    }
-
-    pub fn setClientFd(self: *RequestBridge, fd: ?std.posix.fd_t) void {
-        self.client_fd = fd;
-    }
-
-    /// Non-blocking check for whether the remote HTTP client has closed or reset its TCP socket.
-    /// Buffered pipelined request bytes (`recv(PEEK) > 0`) do NOT count as a disconnect.
-    pub fn isClientDisconnected(fd: std.posix.fd_t) bool {
-        var events: i16 = std.posix.POLL.IN;
-        if (@hasDecl(std.posix.POLL, "RDHUP")) {
-            events |= std.posix.POLL.RDHUP;
-        }
-        var pfd = [_]std.posix.pollfd{.{
-            .fd = fd,
-            .events = events,
-            .revents = 0,
-        }};
-        const ready = std.posix.poll(&pfd, 0) catch return false;
-        if (ready <= 0) return false;
-        if ((pfd[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) return true;
-        if (@hasDecl(std.posix.POLL, "RDHUP") and (pfd[0].revents & std.posix.POLL.RDHUP) != 0) {
-            return true;
-        }
-        if ((pfd[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP)) != 0) {
-            var peek_byte: [1]u8 = undefined;
-            const rc = std.c.recv(fd, &peek_byte, 1, @as(c_int, std.posix.MSG.PEEK | std.posix.MSG.DONTWAIT));
-            if (rc == 0) return true;
-            if (rc < 0) {
-                const e = std.posix.errno(rc);
-                if (e != .AGAIN and e != .INTR) return true;
-                if ((pfd[0].revents & std.posix.POLL.HUP) != 0) return true;
-            }
-        }
-        return false;
     }
 
     pub fn sink(self: *RequestBridge) qe.Sink {
@@ -320,11 +287,11 @@ pub const RequestBridge = struct {
                 return .{ .finished = self.waitFinished() };
             }
 
-            if (self.client_fd) |fd| {
-                if (isClientDisconnected(fd)) return .client_disconnected;
+            if (self.client) |client| {
+                if (client.isClientGone()) return .client_disconnected;
             }
 
-            var wait_ms: ?i64 = if (self.client_fd != null) CLIENT_DISCONNECT_POLL_MS else null;
+            var wait_ms: ?i64 = if (self.client != null) CLIENT_DISCONNECT_POLL_MS else null;
             if (deadline_ns) |deadline| {
                 const left_ns = deadline - std.Io.Clock.awake.now(self.io).nanoseconds;
                 if (left_ns <= 0) return null;

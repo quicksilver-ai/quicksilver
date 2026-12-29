@@ -8,7 +8,7 @@ pub const rows = [_]Row{
     .{
         .id = "CAP-1",
         .added_by = "nax-eligibility-pr1",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/quickdevice/src/capability.zig" },
             .{ .path = "packages/quickdevice/src/probe.zig" },
@@ -39,7 +39,7 @@ pub const rows = [_]Row{
     .{
         .id = "CAP-3",
         .added_by = "nax-eligibility-pr3",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/quickdevice/src/capability.zig" },
             .{ .path = "packages/quickdevice/src/probe.zig", .decl = "CATALOG" },
@@ -59,7 +59,7 @@ pub const rows = [_]Row{
     .{
         .id = "CAP-4",
         .added_by = "device-detection-304",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/quickdevice/src/probe.zig" },
             .{ .path = "packages/fsopen/src/plugin_boundary.zig", .decl = "hostMacosVersion" },
@@ -78,7 +78,7 @@ pub const rows = [_]Row{
     .{
         .id = "CAP-4b",
         .added_by = "device-detection-304",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/quickdevice/src/probe.zig" },
             .{ .path = "packages/fsopen/src/plugin_boundary.zig", .decl = "hostMacosVersion" },
@@ -98,7 +98,7 @@ pub const rows = [_]Row{
     .{
         .id = "CAP-5a",
         .added_by = "device-detection-304",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/quickdevice/src/probe.zig" },
         },
@@ -191,7 +191,7 @@ pub const rows = [_]Row{
     .{
         .id = "CAP-5b",
         .added_by = "device-detection-304",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/quickdevice/src/probe.zig" },
             .{ .path = "tools/zigcheck/rows/cap.zig", .decl = "rows" },
@@ -211,7 +211,10 @@ pub const rows = [_]Row{
     .{
         .id = "CAP-2",
         .added_by = "nax-eligibility-pr1",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
+        .except = &.{
+            .{ .path = "build.zig", .names = &.{"qd_observe"}, .reason = root.Except.build_program },
+        },
         .owners = &.{
             .{ .path = "packages/quickdevice/src/observe.zig" },
             .{ .path = "packages/quickdevice/src/capability.zig" },

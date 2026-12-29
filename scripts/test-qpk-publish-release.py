@@ -1978,6 +1978,46 @@ def main():
             rel_obj = json.loads(orig_rel_json.decode("utf-8"))
             pb_entries = [a for a in rel_obj["assets"] if a.get("kind") == "prebuilt"]
             assert len(pb_entries) == 1, rel_obj
+
+            # An incomplete release names its tag, repository and file, for a new lock and for a frozen replay (#2090).
+            pb_name = pb_entries[0]["name"]
+            pb_assets = state.releases["pkg-prebuilt-v0.1.0"]["assets"]
+            release_of = f"release 'pkg-prebuilt-v0.1.0' of '{state.repo_slug}'"
+
+            def sign_sums(lines):
+                with open(sums_file, "wb") as f:
+                    f.write(("\n".join(lines) + "\n").encode("utf-8"))
+                if os.path.exists(sig_file):
+                    os.remove(sig_file)
+                run_cmd(["ssh-keygen", "-Y", "sign", "-f", ssh_sign_priv, "-n", "qpk-release", sums_file])
+
+            def refused_release(case, lock, want):
+                project = os.path.join(work, f"consumer-incomplete-{case}")
+                os.makedirs(project)
+                shutil.copyfile(os.path.join(consumer_t14, "quickpack.yaml"), os.path.join(project, "quickpack.yaml"))
+                if lock:
+                    shutil.copyfile(os.path.join(consumer_t14, "quickpack.lock"), os.path.join(project, "quickpack.lock"))
+                env = t14_env | {"QUICKPACK_HOME": os.path.join(work, f"incomplete-{case}-home")}
+                step = ["install", "--frozen"] if lock else ["lock"]
+                r = run_cmd([qpk, *step, "--endpoint", "cpu"], cwd=project, env=env, check=False)
+                assert r.returncode != 0 and want in r.stderr, f"{case}: expected {want!r} in:\n{r.stderr}"
+
+            sums_lines = orig_sums.decode("utf-8").splitlines()
+            sign_sums([ln for ln in sums_lines if not ln.endswith(f"  {pb_name}")])
+            for lock in (False, True):
+                refused_release(f"unlisted-{lock}", lock, f"{release_of} is incomplete: SHA256SUMS does not list '{pb_name}'")
+            sign_sums([f"{'0' * 64}  {pb_name}" if ln.endswith(f"  {pb_name}") else ln for ln in sums_lines])
+            for lock in (False, True):
+                refused_release(f"digest-{lock}", lock, f"{release_of} is inconsistent: SHA256SUMS has a different digest for '{pb_name}'")
+            sign_sums(sums_lines)
+            for name, lock in ((pb_name, False), ("SHA256SUMS", True)):
+                kept_asset = pb_assets.pop(name)
+                try:
+                    refused_release(f"missing-{lock}", lock, f"{release_of} is incomplete: '{name}' is not uploaded")
+                finally:
+                    pb_assets[name] = kept_asset
+            print("PASS T15 (#2090): an incomplete release names its tag, repository and file")
+
             dup_entry = dict(pb_entries[0])
             dup_entry["name"] = "pkg-prebuilt-0.1.0-dup-match.tar.gz"
             rel_obj["assets"].append(dup_entry)

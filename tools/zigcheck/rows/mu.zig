@@ -9,9 +9,21 @@ pub const rows = [_]Row{
     .{
         .id = "MU-1",
         .added_by = "kg-precompile-b2",
-        .scope = &.{ "src/", "packages/quickgroup-catalog/", "packages/quickllm/", "packages/quickmlx/", "packages/groups/llm/src/", "packages/groups/ops/src/", "packages/qs_test_support/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/quickgroup-catalog/src/metal_units.zig" },
+            // Each kernel package embeds its own sources here, and build.zig the two shared headers.
+            .{ .path = "build.zig" },
+            .{ .path = "packages/groups/common/header.zig" },
+            .{ .path = "packages/groups/common/smoke_msl.zig" },
+            .{ .path = "packages/groups/formats/msl.zig" },
+            .{ .path = "packages/groups/fusion/msl.zig" },
+            .{ .path = "packages/groups/llm/root.zig" },
+            .{ .path = "packages/groups/nax/root.zig" },
+            .{ .path = "packages/groups/nax_bf16/src/root.zig" },
+            .{ .path = "packages/groups/nax_int8/src/root.zig" },
+            .{ .path = "packages/groups/ops/root.zig" },
+            .{ .path = "packages/mlx_stock_metal/root.zig" },
         },
         .allow = &.{},
         .rule = .{ .no_embed_suffixes = &metal_units.METAL_SOURCE_SUFFIXES },
@@ -77,7 +89,10 @@ pub const rows = [_]Row{
     .{
         .id = "MU-4",
         .added_by = "1644-pr12",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
+        .except = &.{
+            .{ .path = "build.zig", .names = &.{"aot_hook_impl"}, .reason = "it wires the module" },
+        },
         .owners = &.{
             .{ .path = "src/aot_hook.zig" },
             .{ .path = "tools/zigcheck/rows/mu.zig" },
@@ -98,6 +113,7 @@ pub const rows = [_]Row{
         } },
     },
     .{
+        // Only the backends: the rest of `src/` reaches the catalog through `src/aot_hook.zig` (MU-4).
         .id = "MU-5",
         .added_by = "1644-pr2",
         .scope = &.{"src/backend/"},
@@ -242,6 +258,7 @@ test "live row MU-1: rejects Metal/kernel source embeds in src/ while allowing n
     const a = std.testing.allocator;
     var mu1 = findLiveRow("MU-1") orelse return error.MissingMu1Row;
     mu1.allow = &.{};
+    mu1.owners = &.{.{ .path = "packages/quickgroup-catalog/src/metal_units.zig" }};
     const single = [_]zc.Row{mu1};
 
     var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);

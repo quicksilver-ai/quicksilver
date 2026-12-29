@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Lifted from ROCm/plasm 03a86340 (arch/gfx1201/engines/qwen4-dflash2/kernels/k_df_lmhead_q4_0_b7_topk16_r128.asm) for gfx1151
-// Verified: byte-exact gfx1201 roundtrip + plasm_isa.py gfx1151 verify (LLVM 19.1.1)
+// Modified from ROCm/plasm 03a86340 (gfx1151 k_df_lmhead_q4_0_b7_topk16_r128): strict lowest-index-wins tie-break in reduction
 .amdgcn_target "amdgcn-amd-amdhsa--gfx1151"
 .text
 .globl k_df_lmhead_q4_0_b7_topk16_r128
@@ -282,6 +281,10 @@ k_df_lmhead_q4_0_b7_topk16_r128:
   ds_bpermute_b32 v12, v10, v9
   s_waitcnt lgkmcnt(0)
   v_cmp_gt_f32_e32 vcc_lo, v11, v8
+  v_cmp_eq_f32_e64 s38, v11, v8
+  v_cmp_lt_u32_e64 s39, v12, v9
+  s_and_b32 s38, s38, s39
+  s_or_b32 vcc_lo, vcc_lo, s38
   v_cndmask_b32_e32 v8, v8, v11, vcc_lo
   v_cndmask_b32_e32 v9, v9, v12, vcc_lo
   v_xor_b32_e32 v10, 32, v25
@@ -289,6 +292,10 @@ k_df_lmhead_q4_0_b7_topk16_r128:
   ds_bpermute_b32 v12, v10, v9
   s_waitcnt lgkmcnt(0)
   v_cmp_gt_f32_e32 vcc_lo, v11, v8
+  v_cmp_eq_f32_e64 s38, v11, v8
+  v_cmp_lt_u32_e64 s39, v12, v9
+  s_and_b32 s38, s38, s39
+  s_or_b32 vcc_lo, vcc_lo, s38
   v_cndmask_b32_e32 v8, v8, v11, vcc_lo
   v_cndmask_b32_e32 v9, v9, v12, vcc_lo
   v_xor_b32_e32 v10, 16, v25
@@ -296,6 +303,10 @@ k_df_lmhead_q4_0_b7_topk16_r128:
   ds_bpermute_b32 v12, v10, v9
   s_waitcnt lgkmcnt(0)
   v_cmp_gt_f32_e32 vcc_lo, v11, v8
+  v_cmp_eq_f32_e64 s38, v11, v8
+  v_cmp_lt_u32_e64 s39, v12, v9
+  s_and_b32 s38, s38, s39
+  s_or_b32 vcc_lo, vcc_lo, s38
   v_cndmask_b32_e32 v8, v8, v11, vcc_lo
   v_cndmask_b32_e32 v9, v9, v12, vcc_lo
   v_xor_b32_e32 v10, 8, v25
@@ -303,6 +314,10 @@ k_df_lmhead_q4_0_b7_topk16_r128:
   ds_bpermute_b32 v12, v10, v9
   s_waitcnt lgkmcnt(0)
   v_cmp_gt_f32_e32 vcc_lo, v11, v8
+  v_cmp_eq_f32_e64 s38, v11, v8
+  v_cmp_lt_u32_e64 s39, v12, v9
+  s_and_b32 s38, s38, s39
+  s_or_b32 vcc_lo, vcc_lo, s38
   v_cndmask_b32_e32 v8, v8, v11, vcc_lo
   v_cndmask_b32_e32 v9, v9, v12, vcc_lo
   v_xor_b32_e32 v10, 4, v25
@@ -310,6 +325,10 @@ k_df_lmhead_q4_0_b7_topk16_r128:
   ds_bpermute_b32 v12, v10, v9
   s_waitcnt lgkmcnt(0)
   v_cmp_gt_f32_e32 vcc_lo, v11, v8
+  v_cmp_eq_f32_e64 s38, v11, v8
+  v_cmp_lt_u32_e64 s39, v12, v9
+  s_and_b32 s38, s38, s39
+  s_or_b32 vcc_lo, vcc_lo, s38
   v_cndmask_b32_e32 v8, v8, v11, vcc_lo
   v_cndmask_b32_e32 v9, v9, v12, vcc_lo
   v_cmp_eq_u32_e32 vcc_lo, 0, v24
@@ -326,6 +345,10 @@ k_df_lmhead_q4_0_b7_topk16_r128:
   s_waitcnt lgkmcnt(0)
   s_barrier
   v_cmp_gt_f32_e32 vcc_lo, v12, v10
+  v_cmp_eq_f32_e64 s38, v12, v10
+  v_cmp_lt_u32_e64 s39, v13, v11
+  s_and_b32 s38, s38, s39
+  s_or_b32 vcc_lo, vcc_lo, s38
   v_cndmask_b32_e32 v10, v10, v12, vcc_lo
   v_cndmask_b32_e32 v11, v11, v13, vcc_lo
   v_cmp_eq_u32_e32 vcc_lo, v11, v0

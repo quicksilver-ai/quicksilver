@@ -8,7 +8,7 @@ pub const rows = [_]Row{
     .{
         .id = "PS-1",
         .added_by = "pagesize-306-slice-b",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/quickdevice/src/probe.zig" },
         },
@@ -29,7 +29,7 @@ pub const rows = [_]Row{
     .{
         .id = "PS-2",
         .added_by = "pagesize-306-slice-b",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{},
         .allow = &.{},
         .include_tests = false,
@@ -40,7 +40,7 @@ pub const rows = [_]Row{
     .{
         .id = "PS-3",
         .added_by = "pagesize-306-slice-b",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "src/types.zig" },
         },
@@ -57,7 +57,7 @@ pub const rows = [_]Row{
     .{
         .id = "PS-4",
         .added_by = "pagesize-306-slice-b",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "src/buffer.zig", .decl = "wrapHostRange" },
             .{ .path = "src/backend/backend.zig" },
@@ -116,7 +116,7 @@ pub const rows = [_]Row{
     .{
         .id = "PS-5",
         .added_by = "pagesize-306-slice-b",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "src/buffer.zig", .decl = "Buffer.allocDomainWithHoldContext" },
             .{ .path = "src/backend/backend.zig" },
@@ -182,7 +182,7 @@ pub const rows = [_]Row{
     .{
         .id = "PS-6",
         .added_by = "pagesize-306-slice-b",
-        .scope = &.{ "src/", "packages/", "tools/zigcheck/", "tests/abi_facts_tests.zig" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/quickdevice/src/probe.zig" },
             .{ .path = "tools/zigcheck/rows/ps.zig", .decl = "rows" },
