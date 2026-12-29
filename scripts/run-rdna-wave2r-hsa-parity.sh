@@ -12,18 +12,22 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/qs-wave2r-hsa.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 SOURCES=(
-  # 7 kept Wave 2D-2R kernels under test (2 rdna_attn + 2 rdna_matmul + 1 rdna_moe + 2 rdna_recurrent)
+  # 9 kept Wave 2D-2S kernels under test (2 rdna_attn + 4 rdna_matmul + 1 rdna_moe + 2 rdna_recurrent)
   "packages/groups/rdna_attn/kernels/gfx1151/qsa_score.s"
   "packages/groups/rdna_attn/kernels/gfx1151/k_qsa_attn_pf_i8_kv16.s"
   "packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_bf16_b4_fast.s"
   "packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_q5k_b4.s"
+  "packages/groups/rdna_matmul/kernels/gfx1151/k_lmhead_q4_0_b4_r128.s"
+  "packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_q8_b4_fast.s"
   "packages/groups/rdna_moe/kernels/gfx1151/k_router_dedup_b8.s"
   "packages/groups/rdna_recurrent/kernels/gfx1151/k_dec_hc_norm.s"
   "packages/groups/rdna_recurrent/kernels/gfx1151/k_delta128_b4_fast.s"
-  # Existing baseline asm kernels compared against Wave 2D-2R
+  # Existing baseline asm kernels compared against Wave 2D-2S
   "packages/groups/rdna_attn/kernels/gfx1151/pf_qsa_fattn_kv16.s"
   "packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_bf16_b8_fast.s"
   "packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_q5k.s"
+  "packages/groups/rdna_matmul/kernels/gfx1151/k_lmhead_q4_0_b8_r128.s"
+  "packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_q8_b8_fast.s"
   "packages/groups/rdna_recurrent/kernels/gfx1151/k_delta128_b8_fast.s"
 )
 
