@@ -67,7 +67,7 @@ pub const rows = [_]Row{
                 .remover = "optional-read follow-up: migrate to fsopen.statOptional",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/dep_manifest.zig", .decl = "effectiveManifestNoIo" },
+                .site = .{ .path = "packages/quickpack/src/dep_manifest.zig", .decl = "readByAdapterKind" },
                 .name = "NotInstalled",
                 .count = 1,
                 .reason = "dep_manifest optional loader continues/returns null only on store.OpenError.NotInstalled",
@@ -123,11 +123,25 @@ pub const rows = [_]Row{
                 .remover = "none: generation verification error mapping",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "syncProjectAttributionFiles" },
+                .name = "NotInstalled",
+                .count = 1,
+                .reason = "returns NotInstalled when non-empty locked dependencies lack an installed store during attribution sync",
+                .remover = "none: attribution sync store preflight",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/graph.zig", .decl = "run" },
                 .name = "NotInstalled",
                 .count = 2,
                 .reason = "returns NotInstalled when locked package or store is missing for qpk path",
                 .remover = "none: graph command store lookup",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/license.zig", .decl = "generateCitations" },
+                .name = "PackageNotInstalled",
+                .count = 1,
+                .reason = "emits domain PackageNotInstalled when one or more locked packages are missing during citation generation",
+                .remover = "none: domain absent error producer",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/license.zig", .decl = "generateNotices" },
@@ -247,6 +261,13 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "allows qpk init to create quickpack.yaml when stat returns fsopen.Error.NotFound",
                 .remover = "optional-read follow-up: migrate to fsopen.statOptional",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdCitations" },
+                .name = "NotInstalled",
+                .count = 2,
+                .reason = "reports uninstalled store or package and returns error.NotInstalled in qpk citations",
+                .remover = "none: citations error reporting",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdNotices" },
@@ -754,6 +775,20 @@ pub const rows = [_]Row{
                 .remover = "none: optional start file lookup",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/bin_links.zig", .decl = "openRecordedDir" },
+                .name = "catch",
+                .count = 1,
+                .reason = "an old command folder that cannot be opened is a note, and its records stay for a later command (#2029)",
+                .remover = "none: the folder can come back",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/bin_links.zig", .decl = "unlinkInOtherDirs" },
+                .name = "catch",
+                .count = 1,
+                .reason = "a link in an old command folder that cannot be removed is a note, and its record stays for a later command (#2029)",
+                .remover = "none: the folder can change",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/bin_links.zig", .decl = "linkAfterCommit" },
                 .name = "switch_arm",
                 .count = 1,
@@ -796,7 +831,7 @@ pub const rows = [_]Row{
                 .remover = "none: void CLI help printer",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/dep_manifest.zig", .decl = "effectiveManifestNoIo" },
+                .site = .{ .path = "packages/quickpack/src/dep_manifest.zig", .decl = "readByAdapterKind" },
                 .name = "switch_arm",
                 .count = 1,
                 .reason = "continues/returns null only on store.OpenError.NotInstalled; all other errors propagate",
@@ -878,13 +913,6 @@ pub const rows = [_]Row{
                 .count = 4,
                 .reason = "fixed-size octal mode bufPrint cannot overflow (2), plus getCpuCount/Thread.spawn fall back to single-threaded hashing (2) without dropping hash errors",
                 .remover = "none: infallible bufPrint and serial fallback on thread spawn failure",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installDepWithOptions" },
-                .name = "catch",
-                .count = 1,
-                .reason = "best-effort post-install dep manifest load for display/version metadata",
-                .remover = "optional-read follow-up: audit post-install manifest load",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installDepWithOptions" },
@@ -1365,8 +1393,8 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/publish_gate.zig", .decl = "publishLicenseGate" },
                 .name = "switch_arm",
-                .count = 2,
-                .reason = "tracks missing/stale store in report mode (exits 2) and records fail-closed notices mismatch on unreadable THIRD_PARTY_NOTICES.md",
+                .count = 3,
+                .reason = "tracks missing/stale store in report mode (exits 2) and records fail-closed mismatch on unreadable THIRD_PARTY_NOTICES.md or CITATIONS.md",
                 .remover = "none: publish/report license gate owner",
             },
             .{
@@ -1522,6 +1550,20 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "saturates max_entries + 16 to maxInt(usize) on integer overflow",
                 .remover = "none: saturating arithmetic guard",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "run" },
+                .name = "else_err",
+                .count = 1,
+                .reason = "tries a git command that got no data once more, and returns the error of the second try",
+                .remover = "none: second try",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "Stall.packBytes" },
+                .name = "catch",
+                .count = 1,
+                .reason = "git can remove a file while qpk reads the sizes; that is no sign of life, and never an error of the fetch",
+                .remover = "none: a reading of a folder that another program changes",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "spawnAndRun" },

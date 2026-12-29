@@ -22,43 +22,57 @@ pub fn prefersAdapted(adapter_kind: ?[]const u8) bool {
     return true;
 }
 
-/// Single owner for deciding a dependency's effective `adapter_kind` from the active
-/// lockfile section (falling back to legacy lock entries and manifest adapter declarations).
-pub fn adapterKindForEntry(
+/// What says which manifest of a package folder counts.
+pub const PackageRef = union(enum) {
+    /// The package is installed, and this is its lock entry.
+    locked: *const manifest.LockEntry,
+    /// No lock names the package, but this dependency declares it.
+    declared: *const manifest.DepSpec,
+    /// A folder as its author wrote it, or a package that nothing names.
+    source,
+
+    fn adapterKind(self: PackageRef) ?[]const u8 {
+        return switch (self) {
+            .locked => |e| e.adapter,
+            .declared => |dep| if (dep.effectiveAdapter() != .none) "overlay" else null,
+            .source => null,
+        };
+    }
+};
+
+/// Finds the lock entry of the package `name`: in the section `section_key`, which the caller works
+/// on, else in a lock without sections, else in the first section that names it.
+pub fn findPackageRef(
     lf_opt: ?*const manifest.Lockfile,
     section_key: ?[]const u8,
     dep_opt: ?*const manifest.DepSpec,
     name: []const u8,
-) ?[]const u8 {
+) PackageRef {
     if (lf_opt) |lf| {
-        if (section_key) |sk| {
-            if (lf.findSection(sk)) |sec| {
-                if (sec.findEntry(name)) |le| {
-                    if (le.adapter) |ak| return ak;
-                }
-            }
-        } else {
-            for (lf.sections.items) |*sec| {
-                if (sec.findEntry(name)) |le| {
-                    if (le.adapter) |ak| return ak;
-                }
-            }
-        }
-        if (lf.findEntry(name)) |le| {
-            if (le.adapter) |ak| return ak;
-        }
+        if (section_key) |key| if (lf.findSection(key)) |sec| if (sec.findEntry(name)) |e| return .{ .locked = e };
+        if (lf.findEntry(name)) |e| return .{ .locked = e };
+        for (lf.sections.items) |*sec| if (sec.findEntry(name)) |e| return .{ .locked = e };
     }
-    if (dep_opt) |dep| {
-        if (dep.effectiveAdapter() != .none) return "overlay";
-    }
-    return null;
+    return if (dep_opt) |dep| .{ .declared = dep } else .source;
 }
 
-/// Single owner of the effective manifest rule for an installed package directory (#466 P20).
-/// When `prefersAdapted(adapter_kind)` is true, `.quickpack-adapted.yaml` takes precedence over
-/// any upstream `quickpack.yaml`; otherwise `quickpack.yaml` takes precedence, falling back to
-/// `.quickpack-adapted.yaml`. Both files are opened no-follow regular via `store.Dir`.
-pub fn effectiveManifestNoIo(
+/// The key of the lock section for `backend` on `os_name`, for a caller that knows no architecture:
+/// the installed files are those of one machine.
+pub fn sectionKeyForBackend(lf_opt: ?*const manifest.Lockfile, backend: []const u8, os_name: []const u8) ?[]const u8 {
+    const lf = lf_opt orelse return null;
+    var other_os: ?[]const u8 = null;
+    for (lf.sections.items) |*sec| {
+        if (!std.ascii.eqlIgnoreCase(sec.backend, backend)) continue;
+        if (std.mem.eql(u8, sec.os, os_name)) return sec.key;
+        if (other_os == null) other_os = sec.key;
+    }
+    return other_os;
+}
+
+/// The one reader of the manifest in a package folder (#466 P20, #2061). For an adapted package the
+/// generated file counts, for any other the author's file; the second file is read only if the
+/// first is not there. Both are opened no-follow regular via `store.Dir`.
+fn readByAdapterKind(
     a: Allocator,
     dir: *const store.Dir,
     adapter_kind: ?[]const u8,
@@ -80,26 +94,32 @@ pub fn effectiveManifestNoIo(
     return null;
 }
 
-pub fn effectiveManifest(
-    a: Allocator,
-    io: std.Io,
-    dir: *const store.Dir,
-    adapter_kind: ?[]const u8,
-) !?manifest.Manifest {
-    _ = io;
-    return effectiveManifestNoIo(a, dir, adapter_kind);
+/// The manifest of the installed package that `entry` locks, or null if its folder has none.
+pub fn installedManifest(a: Allocator, dir: *const store.Dir, entry: *const manifest.LockEntry) !?manifest.Manifest {
+    return packageManifest(a, dir, .{ .locked = entry });
 }
 
-/// Path-string form of `effectiveManifest` for caller-named directories (install sources, tests).
-pub fn effectiveManifestAt(
-    a: Allocator,
-    io: std.Io,
-    dep_dir: []const u8,
-    adapter_kind: ?[]const u8,
-) !?manifest.Manifest {
-    var dir = try store.Dir.openPath(a, dep_dir);
+pub fn installedManifestAt(a: Allocator, dir_path: []const u8, entry: *const manifest.LockEntry) !?manifest.Manifest {
+    var dir = try store.Dir.openPath(a, dir_path);
     defer dir.close();
-    return effectiveManifest(a, io, &dir, adapter_kind);
+    return installedManifest(a, &dir, entry);
+}
+
+/// `installedManifest` for a caller that looked for the lock entry with `findPackageRef`.
+pub fn packageManifest(a: Allocator, dir: *const store.Dir, ref: PackageRef) !?manifest.Manifest {
+    return readByAdapterKind(a, dir, ref.adapterKind());
+}
+
+/// The manifest in a folder that is not an installed package: the project itself, or a source
+/// before or during its install.
+pub fn sourceManifest(a: Allocator, dir: *const store.Dir) !?manifest.Manifest {
+    return packageManifest(a, dir, .source);
+}
+
+pub fn sourceManifestAt(a: Allocator, dir_path: []const u8) !?manifest.Manifest {
+    var dir = try store.Dir.openPath(a, dir_path);
+    defer dir.close();
+    return sourceManifest(a, &dir);
 }
 
 /// Where an installed package comes from, as far as its own `path:` dependencies need it.
@@ -454,29 +474,11 @@ test "error-path: bindToPackage, bindFiles, bindToClosureFolder, inlineAdapterFi
     try std.testing.expect(runs >= 2);
 }
 
-/// Loads `<dir>/quickpack.yaml`, falling back to `<dir>/.quickpack-adapted.yaml`,
-/// or `null` if neither exists.
-pub fn loadDepManifestNoIo(a: Allocator, dir: *const store.Dir) !?manifest.Manifest {
-    return effectiveManifestNoIo(a, dir, null);
-}
-
-pub fn loadDepManifest(a: Allocator, io: std.Io, dir: *const store.Dir) !?manifest.Manifest {
-    _ = io;
-    return loadDepManifestNoIo(a, dir);
-}
-
-/// Loads a dependency manifest from a filesystem directory the caller named
-/// (tests, install sources). For lock-named packages use `store.Dir`.
-pub fn loadDepManifestAt(a: Allocator, io: std.Io, dep_dir: []const u8) !?manifest.Manifest {
-    var dir = try store.Dir.openPath(a, dep_dir);
-    defer dir.close();
-    return loadDepManifest(a, io, &dir);
-}
-
 /// Inspects a local `path` dependency's `quickpack.yaml` when `dep_dir` is an existing
 /// directory and returns its declared `package.kind`, or `null` when `dep_dir` is absent,
 /// not a directory (e.g. a single file asset), or declares no `package.kind`.
 pub fn probeLocalPackageKindAt(a: Allocator, io: std.Io, dep_dir: []const u8) !?manifest.DepKind {
+    _ = io;
     const trimmed = std.mem.trimEnd(u8, dep_dir, "/");
     const use_path = if (trimmed.len == 0) "/" else trimmed;
     const st_opt = try fsopen.statAnyOptional(a, fsopen.CWD, use_path, .{
@@ -485,7 +487,7 @@ pub fn probeLocalPackageKindAt(a: Allocator, io: std.Io, dep_dir: []const u8) !?
     });
     const st = st_opt orelse return null;
     if (st.kind != .directory) return null;
-    var pm_opt = try loadDepManifestAt(a, io, use_path);
+    var pm_opt = try sourceManifestAt(a, use_path);
     defer if (pm_opt) |*pm| pm.deinit();
     if (pm_opt) |pm| return pm.package_kind;
     return null;
@@ -521,14 +523,15 @@ pub fn loadDepEntrypoint(
     dir: ?*const store.Dir,
     endpoint: []const u8,
     os_name: []const u8,
-    adapter_kind: ?[]const u8,
+    ref: PackageRef,
 ) !?manifest.EntrypointSpec {
+    _ = io;
     if (manifest.resolveDepEntrypointWithSource(dep_opt, null, endpoint)) |resolved| {
         if (resolved.source == .consumer_specific) {
             return try resolved.spec.cloneResolved(allocator, os_name);
         }
     }
-    var pkg_m_opt = if (dir) |d_h| try effectiveManifest(allocator, io, d_h, adapter_kind) else null;
+    var pkg_m_opt = if (dir) |d_h| try packageManifest(allocator, d_h, ref) else null;
     defer if (pkg_m_opt) |*pm| pm.deinit();
     const pkg_ptr: ?*const manifest.Manifest = if (pkg_m_opt) |*pm| pm else null;
     const resolved = manifest.resolveDepEntrypoint(dep_opt, pkg_ptr, endpoint) orelse return null;
@@ -543,14 +546,50 @@ pub fn loadDepEntrypointAt(
     dep_dir: []const u8,
     endpoint: []const u8,
     os_name: []const u8,
-    adapter_kind: ?[]const u8,
+    ref: PackageRef,
 ) !?manifest.EntrypointSpec {
     var dir = try store.Dir.openPath(allocator, dep_dir);
     defer dir.close();
-    return loadDepEntrypoint(allocator, io, dep_opt, &dir, endpoint, os_name, adapter_kind);
+    return loadDepEntrypoint(allocator, io, dep_opt, &dir, endpoint, os_name, ref);
 }
 
-test "error-path: loadDepManifestAt, effectiveManifestAt, loadDepEntrypointAt, probeLocalPackageKindAt, applyDeclaredPathKind" {
+fn testEntry(adapter_kind: ?[]const u8) manifest.LockEntry {
+    return .{
+        .name = @constCast("dual"),
+        .kind = .lib,
+        .source = .path,
+        .resolved = @constCast("path:dual"),
+        .sha256 = @constCast(""),
+        .adapter = if (adapter_kind) |k| @constCast(k) else null,
+    };
+}
+
+test "dep_manifest: findPackageRef takes the entry of the caller's section (#2061)" {
+    const gpa = std.testing.allocator;
+    var lf = manifest.Lockfile.init(gpa);
+    defer {
+        for (lf.sections.items) |*sec| sec.entries.clearAndFree(gpa);
+        lf.deinit();
+    }
+    for ([_][3][]const u8{ .{ "cpu/linux/x86_64", "cpu", "" }, .{ "cuda/linux/x86_64", "cuda", "overlay" } }) |row| {
+        var sec = try manifest.LockSection.initCopy(gpa, row[0], row[1], "linux", "x86_64");
+        errdefer sec.deinit(gpa);
+        try sec.entries.append(gpa, testEntry(if (row[2].len > 0) row[2] else null));
+        try lf.sections.append(gpa, sec);
+    }
+    try std.testing.expect(findPackageRef(&lf, "cpu/linux/x86_64", null, "dual").locked.adapter == null);
+    try std.testing.expectEqualStrings("overlay", findPackageRef(&lf, "cuda/linux/x86_64", null, "dual").locked.adapter.?);
+    // The lock has no section for this machine: any section that names the package.
+    try std.testing.expect(findPackageRef(&lf, "metal/macos/arm64", null, "dual") == .locked);
+    try std.testing.expectEqualStrings("cuda/linux/x86_64", sectionKeyForBackend(&lf, "cuda", "linux").?);
+    try std.testing.expectEqualStrings("cpu/linux/x86_64", sectionKeyForBackend(&lf, "cpu", "macos").?);
+    try std.testing.expect(sectionKeyForBackend(&lf, "metal", "macos") == null);
+    try std.testing.expect(findPackageRef(&lf, null, null, "other") == .source);
+    const dep: manifest.DepSpec = .{ .name = @constCast("other"), .kind = .lib, .source = .path };
+    try std.testing.expect(findPackageRef(null, null, &dep, "other") == .declared);
+}
+
+test "error-path: sourceManifest, sourceManifestAt, installedManifest, installedManifestAt, packageManifest, readByAdapterKind, loadDepEntrypoint, loadDepEntrypointAt, probeLocalPackageKindAt, applyDeclaredPathKind" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -587,45 +626,71 @@ test "error-path: loadDepManifestAt, effectiveManifestAt, loadDepEntrypointAt, p
     const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     defer gpa.free(root);
 
-    // P20: non-native adapter_kind selects `.quickpack-adapted.yaml` over `quickpack.yaml`;
-    // null / "native_quickpack" selects `quickpack.yaml`.
+    // P20: a lock entry with an adapter selects `.quickpack-adapted.yaml` over `quickpack.yaml`;
+    // one without, or with "native_quickpack", selects `quickpack.yaml`.
+    const adapted_entry = testEntry("raw_asset");
+    const native_entry = testEntry("native_quickpack");
     {
-        var ep_adapted = (try loadDepEntrypointAt(gpa, io, null, root, "cpu", "linux", "raw_asset")).?;
+        var ep_adapted = (try loadDepEntrypointAt(gpa, io, null, root, "cpu", "linux", .{ .locked = &adapted_entry })).?;
         defer ep_adapted.deinit(gpa);
         try std.testing.expectEqualStrings("libadapted.so", ep_adapted.library);
         try std.testing.expectEqualStrings("adapted_init", ep_adapted.symbol.?);
 
-        var ep_native = (try loadDepEntrypointAt(gpa, io, null, root, "cpu", "linux", null)).?;
+        var ep_native = (try loadDepEntrypointAt(gpa, io, null, root, "cpu", "linux", .source)).?;
         defer ep_native.deinit(gpa);
         try std.testing.expectEqualStrings("libnative.so", ep_native.library);
 
-        var ep_native_kind = (try loadDepEntrypointAt(gpa, io, null, root, "cpu", "linux", "native_quickpack")).?;
+        var ep_native_kind = (try loadDepEntrypointAt(gpa, io, null, root, "cpu", "linux", .{ .locked = &native_entry })).?;
         defer ep_native_kind.deinit(gpa);
         try std.testing.expectEqualStrings("libnative.so", ep_native_kind.library);
     }
 
     const runs_m = try qsgate.run(struct {
-        fn runManifest(a: Allocator, io_h: std.Io, path: []const u8) !void {
-            if (try loadDepManifestAt(a, io_h, path)) |m_val| {
+        fn runManifest(a: Allocator, path: []const u8, entry: *const manifest.LockEntry) !void {
+            if (try sourceManifestAt(a, path)) |m_val| {
                 var m = m_val;
                 m.deinit();
             }
-            if (try effectiveManifestAt(a, io_h, path, "raw_asset")) |m_val| {
+            if (try installedManifestAt(a, path, entry)) |m_val| {
+                var m = m_val;
+                m.deinit();
+            }
+            var dir = try store.Dir.openPath(a, path);
+            defer dir.close();
+            if (try sourceManifest(a, &dir)) |m_val| {
+                var m = m_val;
+                m.deinit();
+            }
+            if (try installedManifest(a, &dir, entry)) |m_val| {
+                var m = m_val;
+                m.deinit();
+            }
+            if (try packageManifest(a, &dir, .source)) |m_val| {
+                var m = m_val;
+                m.deinit();
+            }
+            if (try readByAdapterKind(a, &dir, null)) |m_val| {
                 var m = m_val;
                 m.deinit();
             }
         }
-    }.runManifest, .{ io, root });
+    }.runManifest, .{ root, &adapted_entry });
     try std.testing.expect(runs_m >= 2);
 
     const runs_ep = try qsgate.run(struct {
-        fn runEp(a: Allocator, io_h: std.Io, path: []const u8) !void {
-            if (try loadDepEntrypointAt(a, io_h, null, path, "cpu", "linux", "raw_asset")) |ep_val| {
+        fn runEp(a: Allocator, io_h: std.Io, path: []const u8, entry: *const manifest.LockEntry) !void {
+            if (try loadDepEntrypointAt(a, io_h, null, path, "cpu", "linux", .{ .locked = entry })) |ep_val| {
+                var ep = ep_val;
+                ep.deinit(a);
+            }
+            var dir = try store.Dir.openPath(a, path);
+            defer dir.close();
+            if (try loadDepEntrypoint(a, io_h, null, &dir, "cpu", "linux", .source)) |ep_val| {
                 var ep = ep_val;
                 ep.deinit(a);
             }
         }
-    }.runEp, .{ io, root });
+    }.runEp, .{ io, root, &adapted_entry });
     try std.testing.expect(runs_ep >= 2);
 
     const missing_dir = try std.fmt.allocPrint(gpa, "{s}/does-not-exist", .{root});

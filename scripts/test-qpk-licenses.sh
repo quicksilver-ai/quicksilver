@@ -49,6 +49,8 @@ YAML
 grep -Fq '[libs] mit (direct): spdx=MIT' "$logs/licenses.log" || fail "$logs/licenses.log"
 grep -Fq -- '-> OK' "$logs/licenses.log" || fail "$logs/licenses.log"
 test ! -e THIRD_PARTY_NOTICES.md
+test ! -e CITATIONS.md
+test ! -e .quickpack/CITATIONS.md
 "$qpk" licenses --endpoint metal --device apple-m4 --write-notices >"$logs/notices.log" 2>&1 || fail "$logs/notices.log"
 grep -Fq "wrote attribution notices to 'THIRD_PARTY_NOTICES.md'" "$logs/notices.log" || fail "$logs/notices.log"
 grep -Fq '# Third-Party Software Notices' THIRD_PARTY_NOTICES.md || fail THIRD_PARTY_NOTICES.md

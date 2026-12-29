@@ -45,6 +45,7 @@ const publish_release = @import("publish_release.zig");
 const release_fetch = @import("release_fetch.zig");
 const config = @import("config.zig");
 const trust = @import("trust.zig");
+const project_init = @import("project_init.zig");
 
 const version = @import("version.zig");
 const SKILL_MD = @embedFile("quickpack_skill");
@@ -109,20 +110,6 @@ const Ctx = struct {
 
 const Handler = *const fn (*Ctx, *const cli_args.Parsed) anyerror!void;
 
-const INIT_ENTRYPOINTS_COMMENT =
-    \\
-    \\# Optional per-endpoint module entrypoints (`qpk resolve [--endpoint <metal|cuda|cpu>]`):
-    \\# entrypoints:
-    \\#   default:
-    \\#     library: zig-out/lib/libquickmetal.dylib
-    \\#     symbol: qs_backend_plugin_init_v3
-    \\#   metal:
-    \\#     library: zig-out/lib/libquickmetal.dylib
-    \\#     symbol: qs_backend_plugin_init_v3
-    \\#     build: zig build -Doptimize=ReleaseFast
-    \\
-;
-
 fn parseManifestText(allocator: std.mem.Allocator, text: []const u8) !manifest.Manifest {
     return manifest.Manifest.parseFromYaml(allocator, text) catch |err| {
         if (err == error.UnsupportedBackendRdna) {
@@ -174,9 +161,10 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const io = ctx.io;
     const pkg_name_opt = parsed.positional(0);
     const force = parsed.has("--force");
-    const pkg_name = pkg_name_opt orelse "quicksilver-app";
-    var m = try manifest.Manifest.initDefault(allocator, pkg_name);
-    defer m.deinit();
+    const pkg_name = try project_init.resolvePackageNameAlloc(allocator, io, pkg_name_opt);
+    defer allocator.free(pkg_name);
+    const full_yaml = try project_init.renderInitManifestAlloc(allocator, pkg_name);
+    defer allocator.free(full_yaml);
     try home_env_mod.refuseQpkHomeAsProject(allocator, ctx.cli_env.homeEnv());
     if (!force) {
         if (fsopen.statNoFollow(allocator, fsopen.CWD, manifest.MANIFEST_FILE)) |_| {
@@ -189,29 +177,18 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             },
         }
     }
-    {
-        const script_name = try allocator.dupe(u8, "info");
-        errdefer allocator.free(script_name);
-        const script_cmd = try allocator.dupe(
-            u8,
-            "echo \"" ++ declaration.QUICKPACK_ROOT_VAR ++ "=$" ++ declaration.QUICKPACK_ROOT_VAR ++
-                " " ++ declaration.OUTPUT_ENDPOINT_VAR ++ "=$" ++ declaration.OUTPUT_ENDPOINT_VAR ++
-                " " ++ declaration.QUICKSILVER_BACKEND_PATH_VAR ++ "=$" ++ declaration.QUICKSILVER_BACKEND_PATH_VAR ++ "\"",
-        );
-        errdefer allocator.free(script_cmd);
-        try m.scripts.append(allocator, .{
-            .name = script_name,
-            .script_text = script_cmd,
-        });
-    }
-    const base_yaml = try m.fileTextAlloc(allocator);
-    defer allocator.free(base_yaml);
-    const full_yaml = try std.fmt.allocPrint(allocator, "{s}{s}", .{ base_yaml, INIT_ENTRYPOINTS_COMMENT });
-    defer allocator.free(full_yaml);
-    _ = io;
+    project_init.inspectGitignore(allocator, fsopen.CWD) catch |err| {
+        std.debug.print("qpk init: failed to inspect '{s}': {s}\n", .{ project_init.GITIGNORE_FILE, @errorName(err) });
+        return err;
+    };
     try activation.checkpoint("pause:before-manifest-create");
     var proj_lock = try project_lock.acquireWrite(allocator, fsopen.CWD, fetcher.HISTORY_DIR, fetcher.HISTORY_DIR);
     defer proj_lock.release();
+    var gi_plan = project_init.prepareGitignore(allocator, fsopen.CWD) catch |err| {
+        std.debug.print("qpk init: failed to prepare '{s}': {s}\n", .{ project_init.GITIGNORE_FILE, @errorName(err) });
+        return err;
+    };
+    defer gi_plan.deinit(allocator);
     if (force) {
         try fsopen.replaceFile(allocator, fsopen.CWD, manifest.MANIFEST_FILE, full_yaml, .{
             .source = .project,
@@ -231,7 +208,13 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         });
         d.close();
     }
-    std.debug.print("qpk: initialized '{s}' and '{s}/'\n", .{ manifest.MANIFEST_FILE, manifest.STORE_DIR });
+    const gi_action = try project_init.commitGitignore(allocator, fsopen.CWD, &gi_plan);
+    const gi_note: []const u8 = switch (gi_action) {
+        .created => " and '" ++ project_init.GITIGNORE_FILE ++ "'",
+        .updated => " (updated '" ++ project_init.GITIGNORE_FILE ++ "')",
+        .unchanged => " ('" ++ project_init.GITIGNORE_FILE ++ "' already up to date)",
+    };
+    std.debug.print("qpk: initialized '{s}', '{s}/'{s}\n", .{ manifest.MANIFEST_FILE, manifest.STORE_DIR, gi_note });
 }
 
 fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
@@ -622,7 +605,7 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         return error.InvalidKind;
     }
 
-    if (try fetcher.findRequiredWeightOwnerInModels(allocator, io, lock, weight_name)) |owner_model| {
+    if (try fetcher.findRequiredWeightOwnerInModels(allocator, lock, sec.key, weight_name)) |owner_model| {
         defer allocator.free(owner_model);
         std.debug.print(
             "qpk {s} --weight: '{s}' is a required (non-optional) weight of installed model '{s}'\n",
@@ -1362,8 +1345,8 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                                 .ok => |*p| {
                                     const section_key = try triple.formatKeyAlloc(allocator);
                                     defer allocator.free(section_key);
-                                    const adapter_kind = dep_manifest.adapterKindForEntry(&lf, section_key, d, d.name);
-                                    resolved_opt = dep_manifest.loadDepEntrypoint(allocator, io, d, p, triple.backend, triple.os, adapter_kind) catch |err| {
+                                    const ref = dep_manifest.findPackageRef(&lf, section_key, d, d.name);
+                                    resolved_opt = dep_manifest.loadDepEntrypoint(allocator, io, d, p, triple.backend, triple.os, ref) catch |err| {
                                         if (err == error.IoFailed) {
                                             std.debug.print("qpk resolve: package '{s}' ({s}) is not readable\n", .{ d.name, p.path });
                                         } else if (err == error.PathEscape) {
@@ -1418,9 +1401,10 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                                 return error.IoFailed;
                             },
                         };
-                        const dep_adapter_kind = dep_manifest.adapterKindForEntry(&lf, null, null, dep_name);
                         const ep_for_dep: []const u8 = if (active_endpoint_owned) |ae| ae else blk_dep_ep: {
-                            var pkg_m_opt = dep_manifest.effectiveManifest(allocator, io, pkg, dep_adapter_kind) catch |err| {
+                            // The target, and with it the lock section, is not known yet.
+                            const any_ref = dep_manifest.findPackageRef(&lf, null, null, dep_name);
+                            var pkg_m_opt = dep_manifest.packageManifest(allocator, pkg, any_ref) catch |err| {
                                 if (err == error.IoFailed) {
                                     std.debug.print("qpk resolve: package '{s}' ({s}) is not readable\n", .{ dep_name, pkg.path });
                                 } else if (err == error.PathEscape) {
@@ -1444,7 +1428,9 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                             active_os_owned = try allocator.dupe(u8, triple.os);
                             break :blk_dep_ep active_endpoint_owned.?;
                         };
-                        const found_ep_opt = dep_manifest.loadDepEntrypoint(allocator, io, null, pkg, ep_for_dep, active_os_owned.?, dep_adapter_kind) catch |err| {
+                        const section_key = dep_manifest.sectionKeyForBackend(&lf, ep_for_dep, active_os_owned.?);
+                        const ref = dep_manifest.findPackageRef(&lf, section_key, null, dep_name);
+                        const found_ep_opt = dep_manifest.loadDepEntrypoint(allocator, io, null, pkg, ep_for_dep, active_os_owned.?, ref) catch |err| {
                             if (err == error.IoFailed) {
                                 std.debug.print("qpk resolve: package '{s}' ({s}) is not readable\n", .{ dep_name, pkg.path });
                             } else if (err == error.PathEscape) {
@@ -1471,7 +1457,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         }
     } else {
         var m = blk_rm: {
-            if (dep_manifest.loadDepManifestAt(allocator, io, ".")) |maybe_m| {
+            if (dep_manifest.sourceManifestAt(allocator, ".")) |maybe_m| {
                 if (maybe_m) |loaded| break :blk_rm loaded;
             } else |err| return err;
             break :blk_rm parseManifestFromGen(allocator, &gen) catch |err| {
@@ -1707,8 +1693,8 @@ fn cmdInspect(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             };
             defer if (section_key_opt) |sk| allocator.free(sk);
 
-            const adapter_kind = dep_manifest.adapterKindForEntry(&lf, section_key_opt, root_dep, dep_name);
-            var pkg_m_opt = try dep_manifest.effectiveManifest(allocator, io, pkg, adapter_kind);
+            const ref = dep_manifest.findPackageRef(&lf, section_key_opt, root_dep, dep_name);
+            var pkg_m_opt = try dep_manifest.packageManifest(allocator, pkg, ref);
             defer if (pkg_m_opt) |*pm| pm.deinit();
 
             var active_os_owned: []u8 = undefined;
@@ -1753,7 +1739,7 @@ fn cmdInspect(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                 }
             }
 
-            if (try dep_manifest.loadDepEntrypoint(allocator, io, root_dep, pkg, endpoint_owned.?, active_os_owned, adapter_kind)) |ep_val| {
+            if (try dep_manifest.loadDepEntrypoint(allocator, io, root_dep, pkg, endpoint_owned.?, active_os_owned, ref)) |ep_val| {
                 var ep = ep_val;
                 defer ep.deinit(allocator);
                 binary_path_owned = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ pkg.path, ep.library });
@@ -1796,7 +1782,7 @@ fn cmdInspect(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         defer gen.deinit();
 
         var m = blk_rm: {
-            if (try dep_manifest.loadDepManifestAt(allocator, io, ".")) |loaded| break :blk_rm loaded;
+            if (try dep_manifest.sourceManifestAt(allocator, ".")) |loaded| break :blk_rm loaded;
             break :blk_rm try parseManifestFromGen(allocator, &gen);
         };
         defer m.deinit();
@@ -2372,6 +2358,98 @@ fn cmdNotices(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
 }
 
+fn cmdCitations(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const allocator = ctx.gpa;
+    const io = ctx.io;
+    const write_file = parsed.has("--write");
+    const out_path = parsed.get("--write") orelse license.CITATIONS_FILE;
+    const explicit_ep = parsed.get("--endpoint");
+    const explicit_dev = parsed.get("--device");
+
+    var gen = if (write_file)
+        try fetcher.openGenerationWrite(allocator, io, ctx.cli_env.homeEnv(), ctx.global_dir)
+    else
+        try fetcher.openGenerationRead(allocator, io);
+    defer gen.deinit();
+
+    var m_opt: ?manifest.Manifest = try parseOptionalManifest(allocator, &gen);
+    defer if (m_opt) |*m| m.deinit();
+    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.citations));
+    defer lf.deinit();
+
+    const sel = try selectTargetLockSection(
+        allocator,
+        io,
+        ctx.cli_env.targetEnv(),
+        if (m_opt) |*m| m else null,
+        explicit_ep,
+        explicit_dev,
+        &lf,
+        "qpk citations",
+        true,
+    );
+    const entries = sel.entries;
+
+    const proj_name = if (m_opt) |*m| m.name else "quicksilver-app";
+    const proj_ver: ?[]const u8 = if (m_opt) |*m| m.version else null;
+    var opened_st = try store.Store.open(allocator, ".", .live);
+    defer opened_st.deinit(allocator);
+    const st = switch (opened_st) {
+        .ok => |*s| s,
+        .missing => {
+            std.debug.print("qpk citations: package store not installed (run `qpk install` first)\n", .{});
+            return error.NotInstalled;
+        },
+        .wrong_type => |issue| {
+            std.debug.print("qpk citations: store path {s} ({s})\n", .{ issue.reason, issue.path });
+            return error.PathEscape;
+        },
+        .unreadable => |issue| {
+            std.debug.print("qpk citations: store path {s} ({s})\n", .{ issue.reason, issue.path });
+            return error.IoFailed;
+        },
+    };
+    const citations_md = try manifest.generateCitationsForEntries(
+        allocator,
+        io,
+        st,
+        proj_name,
+        proj_ver,
+        if (m_opt) |*m| m else null,
+        entries,
+    );
+    defer allocator.free(citations_md);
+    var rec = try receipt_mod.Receipt.readOptionalFromStoreFd(allocator, st.fd);
+    defer rec.deinit();
+    for (entries) |*e| {
+        var opened_pkg = try st.openPackage(e.kind, e.name);
+        defer opened_pkg.deinit(allocator);
+        const pkg = switch (opened_pkg) {
+            .ok => |*d| d,
+            .missing => {
+                std.debug.print("qpk citations: package '{s}' is not installed\n", .{e.name});
+                return error.NotInstalled;
+            },
+            .wrong_type => |issue| {
+                std.debug.print("qpk citations: package folder for '{s}' is not accessible ({s}) ({s})\n", .{ e.name, issue.reason, issue.path });
+                return error.PathEscape;
+            },
+            .unreadable => |issue| {
+                std.debug.print("qpk citations: package folder for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                return error.IoFailed;
+            },
+        };
+        try verifyEntryDigest(allocator, "qpk citations", sel.section_key, e, pkg, &rec);
+    }
+
+    if (write_file) {
+        try fetcher.writeNoticesFile(allocator, out_path, citations_md);
+        std.debug.print("qpk citations: wrote '{s}' ({d} package(s))\n", .{ out_path, entries.len });
+    } else {
+        try std.Io.File.stdout().writeStreamingAll(io, citations_md);
+    }
+}
+
 fn runPublishGit(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -2647,6 +2725,7 @@ fn validatePublishPackage(
     worktree_pkg_dir: []const u8,
     is_subdir: bool,
     is_monorepo_root: bool,
+    check_only: bool,
 ) !PublishValidation {
     const mpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ validate_dir, manifest.MANIFEST_FILE });
     defer allocator.free(mpath);
@@ -2901,11 +2980,52 @@ fn validatePublishPackage(
         .entries = pub_entries,
         .section_key = pub_section_key,
         .policy = policy_opt,
+        .manifest_opt = &m,
         .mode = .publish,
     });
     defer gate.deinit();
     gate.print(.publish);
     if (gate.isBlocked()) {
+        // On `qpk publish --apply`, when the only gate failure is missing/stale committed
+        // `THIRD_PARTY_NOTICES.md` or `CITATIONS.md`, refresh them safely in the working tree
+        // (via `fsopen.replaceFile`, refusing symlinks) so the user can commit and re-run.
+        if (!check_only and gate.blocked_count == 0 and gate.missing_count == 0 and !gate.store_mismatch and
+            (gate.notices_mismatch or gate.citations_mismatch))
+        {
+            if (fetcher.syncProjectAttributionFiles(
+                allocator,
+                io,
+                worktree_pkg_dir,
+                m.name,
+                m.version,
+                &m,
+                pst,
+                pub_entries,
+                false,
+            )) |sync_res| {
+                if (sync_res.notices_written or sync_res.citations_written) {
+                    const next_step: []const u8 = if (source_archive_path != null)
+                        "commit the updated file(s), rebuild --source-archive, and re-run `qpk publish --apply`"
+                    else
+                        "commit the updated file(s) and re-run `qpk publish --apply`";
+                    std.debug.print(
+                        "qpk publish: refreshed{s}{s} in '{s}'; {s}\n",
+                        .{
+                            if (sync_res.notices_written) " THIRD_PARTY_NOTICES.md" else "",
+                            if (sync_res.citations_written) " CITATIONS.md" else "",
+                            worktree_pkg_dir,
+                            next_step,
+                        },
+                    );
+                }
+            } else |sync_err| {
+                std.debug.print(
+                    "qpk publish: could not auto-refresh attribution files in '{s}' ({s})\n",
+                    .{ worktree_pkg_dir, @errorName(sync_err) },
+                );
+                return error.LicenseCheckFailed;
+            }
+        }
         return error.LicenseCheckFailed;
     }
 
@@ -3355,6 +3475,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             wt_pkg_path,
             is_sub,
             is_mroot,
+            check_only,
         ) catch |err| {
             std.debug.print("error: {s}: qpk publish validation failed ({s})\n", .{ rel, @errorName(err) });
             had_errors = true;
@@ -3433,15 +3554,8 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         if (sign_key) |sk| {
             const check_slug = try publish_release.resolveRemoteRepoSlugAlloc(allocator, io, wt.top, remote, ctx.cli_env.toolEnv());
             defer if (check_slug) |s| allocator.free(s);
-            var has_release_pem = false;
-            for (extra_assets) |spec| {
-                const raw_path = if (std.mem.indexOfScalar(u8, spec, '=')) |eq| spec[0..eq] else spec;
-                if (std.mem.eql(u8, std.fs.path.basename(raw_path), "release.pem")) {
-                    has_release_pem = true;
-                    break;
-                }
-            }
-            _ = try publish_release.validatePublishSigningKeyForRepo(allocator, sk, check_slug, has_release_pem);
+            var signing_key = try publish_release.resolveSigningKey(allocator, io, sk, check_slug, extra_assets, ctx.cli_env.toolEnv());
+            signing_key.deinit(allocator);
         }
     }
 
@@ -4600,6 +4714,7 @@ fn handlerFor(id: cli_args.CommandId) Handler {
         .scan => cmdScan,
         .licenses => cmdLicenses,
         .notices => cmdNotices,
+        .citations => cmdCitations,
         .publish => cmdPublish,
         .skill_print => cmdSkillPrint,
         .skill_install => cmdSkillInstall,

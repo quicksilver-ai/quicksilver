@@ -77,6 +77,7 @@ pub const CommandId = enum {
     scan,
     licenses,
     notices,
+    citations,
     publish,
     skill_group,
     skill_print,
@@ -362,7 +363,7 @@ pub const COMMANDS = [_]Spec{
             .{ .name = "--force", .short = "-f", .value = .none },
         },
         .positionals = .{ .names = &.{"[name]"}, .min = 0, .max = 1 },
-        .summary = "Create quickpack.yaml + .quickpack/",
+        .summary = "Create quickpack.yaml, .gitignore, and .quickpack/ (--force overwrites quickpack.yaml and updates .gitignore)",
     },
     .{
         .id = .add,
@@ -497,6 +498,14 @@ pub const COMMANDS = [_]Spec{
             .{ .name = "--write", .value = .optional_eq_only, .value_hint = "path" },
         }),
         .summary = "Generate deterministic THIRD_PARTY_NOTICES.md attribution bundle for the target section",
+    },
+    .{
+        .id = .citations,
+        .name = "citations",
+        .flags = &(TARGET_AND_GLOBAL_FLAGS ++ [_]Flag{
+            .{ .name = "--write", .value = .optional_eq_only, .value_hint = "path" },
+        }),
+        .summary = "Generate deterministic CITATIONS.md citation bundle for the target section",
     },
     .{
         .id = .publish,

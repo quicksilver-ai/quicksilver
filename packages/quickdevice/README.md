@@ -184,12 +184,16 @@ remove_features:
   - metal4
 ```
 
+quickdevice uses every key in a device file, or refuses the file and names the key. The names under `overrides:` are free: quickdevice passes them on in its JSON output and does not check them. It reads one of them itself, `QUICKSILVER_ENDPOINT`, and only from a file that you pass with `--file` or `--device`.
+
 No file can raise the memory that was detected. A file may only lower `max_buffer_bytes` and `recommended_working_set_bytes`. No file can add the features `metal4`, `nax_int8` and `nax_bf16` either: the computer itself must report them.
 
 ## Errors
 
 | Error | What to do |
 | --- | --- |
+| `unknown key` | A key in the named device file is misspelled or does not exist. Correct its name or remove the line. |
+| `retired alias` | The named device file uses an old key. Use the key that the message gives. |
 | `UntrustedOverlayElevation` | The project's `quickdevice.yaml` adds or changes something. Remove that line, or put it in the user file. |
 | `OverlayCapacityElevation` | A device file raises a memory limit, or its memory size differs from the detected one. Remove that line. |
 | `MissingFallback` | You passed a recipe without the recipe that it extends. Pass both to `check`. |

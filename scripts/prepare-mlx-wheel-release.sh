@@ -336,7 +336,68 @@ for sha_field, cnt_field, tsv_rel in (
 if not isinstance(receipt.get("pytest_summary"), str) or not receipt["pytest_summary"].strip():
     sys.exit("prepare-mlx-wheel-release: omlx suite receipt missing non-empty pytest_summary")
 
-print(f"prepare-mlx-wheel-release: verified {len(wheels)} wheel(s), PEP 427 RECORD digests, and oMLX suite receipt")
+# Verify per-ABI MLX parity + oMLX model-loading coverage for every additional wheel ABI (e.g. cp311, cp313).
+extra_expected_whls = {w: s for w, s in wheel_shas.items() if w != rec_whl}
+if extra_expected_whls:
+    extra_list = receipt.get("extra_wheels")
+    if not isinstance(extra_list, list):
+        sys.exit(
+            "prepare-mlx-wheel-release: omlx suite receipt missing required 'extra_wheels' entries "
+            f"for {sorted(extra_expected_whls)}"
+        )
+    seen_extra: set[str] = set()
+    for entry in extra_list:
+        if not isinstance(entry, dict):
+            sys.exit(f"prepare-mlx-wheel-release: invalid extra_wheels entry: {entry!r}")
+        ewhl = entry.get("wheel_name")
+        esha = entry.get("wheel_sha256")
+        epy = entry.get("python")
+        if ewhl not in extra_expected_whls or extra_expected_whls[ewhl] != esha:
+            sys.exit(
+                f"prepare-mlx-wheel-release: extra_wheels entry ({ewhl}, {esha}) "
+                f"does not match any remaining verified wheel in {dist}"
+            )
+        if ewhl in seen_extra:
+            sys.exit(f"prepare-mlx-wheel-release: duplicate extra_wheels entry for {ewhl}")
+        seen_extra.add(ewhl)
+        if entry.get("mlx_version") != qs_version:
+            sys.exit(
+                f"prepare-mlx-wheel-release: extra_wheels[{epy}] mlx_version "
+                f"{entry.get('mlx_version')!r} != {qs_version!r}"
+            )
+        ms = entry.get("mlx_suite")
+        if not isinstance(ms, dict) or ms.get("result") != "PASS":
+            sys.exit(f"prepare-mlx-wheel-release: extra_wheels[{epy}] mlx_suite did not PASS: {ms!r}")
+        for sha_field, cnt_field, tsv_rel in (
+            ("skip_tsv_sha256", "skip_count", "scripts/abi/compat-suites/mlx-skip.tsv"),
+            ("expected_failures_tsv_sha256", "expected_failure_count", "scripts/abi/compat-suites/mlx-expected-failures.tsv"),
+        ):
+            tsv_sha = ms.get(sha_field, "")
+            tsv_cnt = ms.get(cnt_field)
+            if not isinstance(tsv_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", tsv_sha):
+                sys.exit(f"prepare-mlx-wheel-release: extra_wheels[{epy}] mlx_suite invalid {sha_field}: {tsv_sha!r}")
+            if not isinstance(tsv_cnt, int) or isinstance(tsv_cnt, bool) or tsv_cnt < 0:
+                sys.exit(f"prepare-mlx-wheel-release: extra_wheels[{epy}] mlx_suite invalid {cnt_field}: {tsv_cnt!r}")
+            repo_tsv = repo_root / tsv_rel
+            if repo_tsv.is_file():
+                want_tsv_sha = hashlib.sha256(repo_tsv.read_bytes()).hexdigest()
+                if tsv_sha != want_tsv_sha:
+                    sys.exit(
+                        f"prepare-mlx-wheel-release: extra_wheels[{epy}] {sha_field} ({tsv_sha}) "
+                        f"disagrees with {tsv_rel} ({want_tsv_sha})"
+                    )
+        oml = entry.get("omlx_model_loading")
+        if not isinstance(oml, dict) or oml.get("result") != "PASS":
+            sys.exit(f"prepare-mlx-wheel-release: extra_wheels[{epy}] omlx_model_loading did not PASS: {oml!r}")
+        if not isinstance(oml.get("pytest_summary"), str) or not oml["pytest_summary"].strip():
+            sys.exit(f"prepare-mlx-wheel-release: extra_wheels[{epy}] missing non-empty pytest_summary")
+    missing_extra = sorted(set(extra_expected_whls) - seen_extra)
+    if missing_extra:
+        sys.exit(
+            f"prepare-mlx-wheel-release: omlx suite receipt missing extra_wheels coverage for {missing_extra}"
+        )
+
+print(f"prepare-mlx-wheel-release: verified {len(wheels)} wheel(s), PEP 427 RECORD digests, and multi-ABI suite receipt")
 PY
 
 if [[ -n "$public_pem_file" ]]; then
@@ -388,6 +449,9 @@ prov = {
     "omlx_suite": omlx_rec,
     "verification_scope": {
         "omlx_full_suite_python": omlx_rec["python"],
+        "mlx_parity_and_model_loading_pythons": sorted(
+            e["python"] for e in omlx_rec.get("extra_wheels", [])
+        ),
         "selfcheck_pythons": [m["python"] for m in metas],
     },
     "wheels": [
@@ -469,7 +533,7 @@ PY
   {
     echo "Prebuilt signed \`mlx ${qs_version}\` macOS arm64 (macOS ${macos_min}+, wheel tag \`${plat_tag}\`) wheels built from \`${repo_slug}@${commit_sha}\`."
     echo ""
-    echo "All wheels bundle the same \`libquicksilver.dylib\` (Zig \`-Dstrip=true\`) and passed \`bindings/mlx/tests/smoke_test.py selfcheck\`. The \`cp312\` wheel passed the full oMLX compatibility suite (\`omlx-suite-receipt.json\`). Verify all assets via \`SHA256SUMS\` / \`SHA256SUMS.sig\` against \`release.pem\`."
+    echo "All wheels bundle the same \`libquicksilver.dylib\` (Zig \`-Dstrip=true\`) and passed \`bindings/mlx/tests/smoke_test.py selfcheck\`. The \`cp312\` wheel passed the full oMLX compatibility suite, and \`cp311\`/\`cp313\` passed the full MLX Python parity suite plus oMLX model-loading tests (\`omlx-suite-receipt.json\`). Verify all assets via \`SHA256SUMS\` / \`SHA256SUMS.sig\` against \`release.pem\`."
     echo ""
   } > "$notes_file"
   qs_release_write_summary_table "Assets" "$dist" "$notes_file" "${release_assets[@]}"

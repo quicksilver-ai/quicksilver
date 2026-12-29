@@ -836,6 +836,7 @@ def publish_needs_the_locked_files(p: Project) -> None:
     patch.write_text("--- a/data\n+++ b/data\n@@ -1,1 +1,1 @@\n-v1\n+first\n")
     p.ok("install")
     p.ok("notices", "--write")
+    p.ok("citations", "--write")
     (p.dir / ".gitignore").write_text(".quickpack/\n.qpk-history/\n")
     git(p.dir, "init", "-q", "-b", "main")
 

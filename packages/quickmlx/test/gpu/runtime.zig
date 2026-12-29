@@ -1458,29 +1458,32 @@ test "gpu: #1060 stock utils() prelude (bf16 precise::exp/down_silu, fast::exp, 
         const ovs = m.mlx_vector_string_new_data(&out_names, 1);
         defer _ = m.mlx_vector_string_free(ovs);
 
-        const bad_k = m.mlx_fast_metal_kernel_new(
-            "qs_1060_bad_compile",
-            ivs,
-            ovs,
-            "uint i = thread_position_in_grid.x; dst[i] = definitely_undeclared_ident_1060(src[i]);",
-            "",
-            true,
-            false,
-        );
-        defer _ = m.mlx_fast_metal_kernel_free(bad_k);
         const cfg = m.mlx_fast_metal_kernel_config_new();
         defer _ = m.mlx_fast_metal_kernel_config_free(cfg);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_add_output_arg(cfg, &sh, 1, .float32));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_grid(cfg, 2, 1, 1));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_thread_group(cfg, 2, 1, 1));
 
-        var outputs = m.mlx_vector_array_new();
-        defer _ = m.mlx_vector_array_free(outputs);
-        try std.testing.expectEqual(m.MLX_ERR, m.mlx_fast_metal_kernel_apply(&outputs, bad_k, inputs, cfg, gs));
-        try std.testing.expect(cap.calls >= 1);
-        const msg = cap.buf[0..cap.len];
-        try std.testing.expect(std.mem.indexOf(u8, msg, "PipelineCompileFailed:") != null);
-        try std.testing.expect(std.mem.indexOf(u8, msg, "definitely_undeclared_ident_1060") != null);
+        // The second kernel makes the compiler print a warning that is longer than every buffer for the message.
+        const bad_line = "uint i = thread_position_in_grid.x; dst[i] = definitely_undeclared_ident_1060(src[i]);";
+        const long_warning: [1500]u8 = @splat('w');
+        const bad_kernels = [_]struct { name: [*:0]const u8, body: [*:0]const u8 }{
+            .{ .name = "qs_1060_bad_compile", .body = bad_line },
+            .{ .name = "qs_1060_warning_first", .body = "\n#warning " ++ long_warning ++ "\n" ++ bad_line },
+        };
+        for (bad_kernels) |bad| {
+            cap = .{};
+            const bad_k = m.mlx_fast_metal_kernel_new(bad.name, ivs, ovs, bad.body, "", true, false);
+            defer _ = m.mlx_fast_metal_kernel_free(bad_k);
+            var outputs = m.mlx_vector_array_new();
+            defer _ = m.mlx_vector_array_free(outputs);
+            try std.testing.expectEqual(m.MLX_ERR, m.mlx_fast_metal_kernel_apply(&outputs, bad_k, inputs, cfg, gs));
+            try std.testing.expect(cap.calls >= 1);
+            const msg = cap.buf[0..cap.len];
+            errdefer std.debug.print("{s}: the error handler got: {s}\n", .{ bad.name, msg });
+            try std.testing.expect(std.mem.indexOf(u8, msg, "PipelineCompileFailed:") != null);
+            try std.testing.expect(std.mem.indexOf(u8, msg, "definitely_undeclared_ident_1060") != null);
+        }
     }
     try case.finish();
 }

@@ -20,6 +20,7 @@ const scanner = @import("scanner.zig");
 const semver = @import("semver.zig");
 const adapter = @import("adapter.zig");
 const license = @import("license.zig");
+const one_tree = @import("one_tree.zig");
 const approval = @import("approval.zig");
 const home_env_mod = @import("home_env.zig");
 const patcher = @import("patcher.zig");
@@ -62,6 +63,8 @@ pub const FetchError = error{
     Signaled,
     OutputTooLarge,
     TimedOut,
+    Stalled,
+    WantsTerminal,
     InsecureUrl,
     InvalidSecret,
     ReservedEnvKey,
@@ -1265,8 +1268,9 @@ pub const InstallOptions = struct {
     locked_prepared_sha256: ?[64]u8 = null,
     /// Internal: locked `source_sha256` from snapshot paired with `locked_prepared_sha256`.
     locked_source_sha256: ?[64]u8 = null,
-    /// Internal: locked adapter string from snapshot paired with `locked_prepared_sha256`.
-    locked_adapter: ?[]const u8 = null,
+    /// Internal: the snapshot entry that `locked_prepared_sha256` is from. Its adapter says which
+    /// manifest of the package counts.
+    locked_entry: ?*const manifest.LockEntry = null,
     /// Optional GitHub Releases API base URL override (`QPK_GITHUB_API_URL`, #1549).
     github_api_url: ?[]const u8 = null,
     /// When true (`--from-source`), skip ready-built release archives and build from source (#1549).
@@ -1290,6 +1294,10 @@ pub const InstallOptions = struct {
     /// Internal: optional out-slot populated with the missing 64-hex digest on offline `StoreMiss`
     /// so `GraphResolver` can emit the full forward dependency chain without truncation.
     offline_miss_digest: ?*[64]u8 = null,
+
+    fn lockedAdapter(self: *const InstallOptions) ?[]const u8 {
+        return if (self.locked_entry) |e| e.adapter else null;
+    }
 };
 
 fn parentDirOf(path: []const u8) []const u8 {
@@ -2054,20 +2062,12 @@ pub fn checkNoEscapingSymlinksDir(
     }
 }
 
-/// Strictly validates that `<staging_root>/<subdir>`:
-/// 1. passes `manifest.isSafeSubdir(subdir)`,
-/// 2. has zero symlink components along the path from `staging_root` to `subdir`,
-/// 3. exists as a directory whose `realpath` stays strictly inside `realpath(staging_root)`, and
-/// 4. contains zero symlinks escaping `<staging_root>/<subdir>`.
-/// Returns the owned joined path `<staging_root>/<subdir>`.
-pub fn validateSubdirContained(
-    allocator: Allocator,
-    staging_root: []const u8,
-    subdir: []const u8,
-) FetchError![]u8 {
+/// Returns the owned path `<root>/<subdir>` of a folder that no link leads to: every part of
+/// `subdir` is a real folder.
+fn subdirWithoutLinksAlloc(allocator: Allocator, root: []const u8, subdir: []const u8) FetchError![]u8 {
     if (!manifest.isSafeSubdir(subdir)) return FetchError.InvalidSubdir;
 
-    const clean_root = std.mem.trimEnd(u8, staging_root, "/");
+    const clean_root = std.mem.trimEnd(u8, root, "/");
     if (clean_root.len == 0) return FetchError.IoFailed;
 
     var cur = try allocator.dupe(u8, clean_root);
@@ -2084,7 +2084,24 @@ pub fn validateSubdirContained(
         if (fkind == .symlink) return FetchError.PathEscape;
         if (fkind != .directory) return FetchError.SubdirNotFound;
     }
+    return cur;
+}
 
+/// Strictly validates that `<staging_root>/<subdir>`:
+/// 1. passes `manifest.isSafeSubdir(subdir)`,
+/// 2. has zero symlink components along the path from `staging_root` to `subdir`,
+/// 3. exists as a directory whose `realpath` stays strictly inside `realpath(staging_root)`, and
+/// 4. contains zero symlinks escaping `<staging_root>/<subdir>`.
+/// Returns the owned joined path `<staging_root>/<subdir>`.
+pub fn validateSubdirContained(
+    allocator: Allocator,
+    staging_root: []const u8,
+    subdir: []const u8,
+) FetchError![]u8 {
+    const cur = try subdirWithoutLinksAlloc(allocator, staging_root, subdir);
+    errdefer allocator.free(cur);
+
+    const clean_root = std.mem.trimEnd(u8, staging_root, "/");
     const real_root = try realpathAlloc(allocator, clean_root);
     defer allocator.free(real_root);
     const real_sub = try realpathAlloc(allocator, cur);
@@ -2378,6 +2395,129 @@ pub fn writeNoticesFile(allocator: Allocator, path: []const u8, data: []const u8
     return fsopen.replaceFile(allocator, pdir.fd, leaf, data, .{ .source = .project, .max_bytes = 0 });
 }
 
+fn readNoticesFileOptional(allocator: Allocator, path: []const u8) fsopen.Error!?[]u8 {
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return fsopen.Error.PathEscape;
+    if (path[0] != '/') {
+        return fsopen.readOptional(allocator, fsopen.CWD, path, .{
+            .source = .project,
+            .max_bytes = license.LICENSE_FILE_MAX_BYTES,
+        });
+    }
+    var segs = std.mem.splitScalar(u8, path[1..], '/');
+    while (segs.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return fsopen.Error.PathEscape;
+    }
+    if (path[path.len - 1] == '/') return fsopen.Error.NotRegular;
+    const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return fsopen.Error.PathEscape;
+    const parent = if (slash == 0) "/" else path[0..slash];
+    const leaf = path[slash + 1 ..];
+    if (!fsopen.isSafePathComponent(leaf)) return fsopen.Error.PathEscape;
+    var pdir = try fsopen.openDir(allocator, fsopen.CWD, parent, .{ .source = .typed, .max_bytes = 0 });
+    defer pdir.close();
+    return fsopen.readOptional(allocator, pdir.fd, leaf, .{
+        .source = .project,
+        .max_bytes = license.LICENSE_FILE_MAX_BYTES,
+    });
+}
+
+/// Writes `data` to `path` via `writeNoticesFile` only when the existing regular file is
+/// missing or differs byte-for-byte (preserving mtime on no-op refreshes). Symlinks and
+/// non-regular files fail closed without touching the target.
+pub fn writeFileIfChanged(allocator: Allocator, path: []const u8, data: []const u8) fsopen.Error!bool {
+    const existing = try readNoticesFileOptional(allocator, path);
+    defer if (existing) |e| allocator.free(e);
+    if (existing) |cur| {
+        if (std.mem.eql(u8, cur, data)) return false;
+    }
+    try writeNoticesFile(allocator, path, data);
+    return true;
+}
+
+pub const AttributionSyncResult = struct {
+    notices_written: bool = false,
+    citations_written: bool = false,
+};
+
+fn joinProjectRootFileAlloc(allocator: Allocator, project_root: []const u8, fname: []const u8) Allocator.Error![]u8 {
+    const clean = std.mem.trimEnd(u8, project_root, "/");
+    if (clean.len == 0 or std.mem.eql(u8, clean, ".")) return allocator.dupe(u8, fname);
+    return std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean, fname });
+}
+
+/// Single owner for refreshing `THIRD_PARTY_NOTICES.md` and `CITATIONS.md` in a project
+/// directory (`project_root` = `"."` or absolute worktree package path).
+/// - When `entries.len > 0`, generates both files deterministically and writes each only when changed.
+/// - When `entries.len == 0`, updates an existing regular file to the canonical empty form
+///   (and leaves absent files absent unless `create_if_empty` is true).
+pub fn syncProjectAttributionFiles(
+    allocator: Allocator,
+    io: std.Io,
+    project_root: []const u8,
+    project_name: []const u8,
+    project_version: ?[]const u8,
+    manifest_opt: ?*const manifest.Manifest,
+    st_opt: ?*const store.Store,
+    entries: []const manifest.LockEntry,
+    create_if_empty: bool,
+) !AttributionSyncResult {
+    const notices_path = try joinProjectRootFileAlloc(allocator, project_root, license.NOTICES_FILE);
+    defer allocator.free(notices_path);
+    const citations_path = try joinProjectRootFileAlloc(allocator, project_root, license.CITATIONS_FILE);
+    defer allocator.free(citations_path);
+
+    var res: AttributionSyncResult = .{};
+
+    if (entries.len == 0) {
+        const existing_notices = try readNoticesFileOptional(allocator, notices_path);
+        defer if (existing_notices) |e| allocator.free(e);
+        if (existing_notices != null or create_if_empty) {
+            const expected = try license.generateNoticesEmpty(allocator, project_name, project_version);
+            defer allocator.free(expected);
+            if (existing_notices == null or !std.mem.eql(u8, existing_notices.?, expected)) {
+                try writeNoticesFile(allocator, notices_path, expected);
+                res.notices_written = true;
+            }
+        }
+
+        const existing_citations = try readNoticesFileOptional(allocator, citations_path);
+        defer if (existing_citations) |e| allocator.free(e);
+        if (existing_citations != null or create_if_empty) {
+            const expected = try license.generateCitationsEmpty(allocator, project_name, project_version);
+            defer allocator.free(expected);
+            if (existing_citations == null or !std.mem.eql(u8, existing_citations.?, expected)) {
+                try writeNoticesFile(allocator, citations_path, expected);
+                res.citations_written = true;
+            }
+        }
+        return res;
+    }
+
+    const st = st_opt orelse return error.NotInstalled;
+    const notices_md = try manifest.generateNoticesForEntries(
+        allocator,
+        io,
+        st,
+        project_name,
+        project_version,
+        entries,
+    );
+    defer allocator.free(notices_md);
+    const citations_md = try manifest.generateCitationsForEntries(
+        allocator,
+        io,
+        st,
+        project_name,
+        project_version,
+        manifest_opt,
+        entries,
+    );
+    defer allocator.free(citations_md);
+
+    res.notices_written = try writeFileIfChanged(allocator, notices_path, notices_md);
+    res.citations_written = try writeFileIfChanged(allocator, citations_path, citations_md);
+    return res;
+}
+
 pub fn makeUniqueStagingDirIn(
     allocator: Allocator,
     io: std.Io,
@@ -2510,7 +2650,7 @@ pub fn extractArchiveSubdirInStagingWithLimits(
 
     // Validate the entire archive before any staging or extraction. A link in
     // another package may exist, but no member may write through it.
-    try validateArchiveWithLimits(allocator, io, archive_path, kind == .zip, limits);
+    const listed = try validateArchiveWithLimitsAndPolicy(allocator, io, archive_path, kind == .zip, limits, false, .{}, null);
     defer pruneEmptyDir(allocator, staging_parent);
     const stage_dir = try makeUniqueStagingDirIn(allocator, io, staging_parent, "arc", dep_name);
     defer allocator.free(stage_dir);
@@ -2523,6 +2663,7 @@ pub fn extractArchiveSubdirInStagingWithLimits(
         .tar => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar }),
         .zip => try tools.runVoid(allocator, io, .zip_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir }),
     }
+    try one_tree.checkUnpacked(allocator, stage_dir, .files, listed);
 
     return try extractSubdirClean(allocator, io, stage_dir, subdir, install_rel, dep_name);
 }
@@ -2537,7 +2678,7 @@ const VerifiedSourceLayout = struct {
 
 fn loadReleaseCandidateManifest(
     allocator: Allocator,
-    io: std.Io,
+    _: std.Io,
     dir_path: []const u8,
 ) FetchError!?manifest.Manifest {
     const st_opt = fsopen.statAnyOptional(allocator, fsopen.CWD, dir_path, .{
@@ -2546,7 +2687,7 @@ fn loadReleaseCandidateManifest(
     }) catch |err| return hashMapFsErr(err);
     const st = st_opt orelse return null;
     if (st.kind != .directory) return null;
-    return dep_manifest.loadDepManifestAt(allocator, io, dir_path) catch |err| switch (err) {
+    return dep_manifest.sourceManifestAt(allocator, dir_path) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
         error.PathEscape => return FetchError.PathEscape,
         error.IoFailed => return FetchError.IoFailed,
@@ -2717,7 +2858,7 @@ const LockIdentity = struct {
         return .{
             .id_source = options.locked_source_sha256 orelse return null,
             .id_prepared = options.locked_prepared_sha256 orelse return null,
-            .id_adapter = if (options.locked_adapter) |k| try a.dupe(u8, k) else null,
+            .id_adapter = if (options.lockedAdapter()) |k| try a.dupe(u8, k) else null,
         };
     }
 
@@ -2807,6 +2948,98 @@ pub fn writeClosureManifest(
         else => return FetchError.IoFailed,
     };
     return adapted;
+}
+
+/// Where a shell build runs, and what it runs. A command `cd '<folder>' && <rest>`, as qpk writes it
+/// for a closure, starts in that folder, so that every path that qpk gives to the build is relative
+/// to it. It never runs from another folder: a bad folder stops the build.
+const ShellBuild = struct {
+    /// Owned.
+    dir: []u8,
+    /// Points into the build text.
+    cmd: []const u8,
+
+    fn deinit(self: *const ShellBuild, a: Allocator) void {
+        a.free(self.dir);
+    }
+
+    fn of(a: Allocator, tree: []const u8, text: []const u8, dep_name: []const u8) FetchError!ShellBuild {
+        const split = try adapter.splitSubdirCmdAlloc(a, text) orelse
+            return .{ .dir = try a.dupe(u8, tree), .cmd = text };
+        defer a.free(split.subdir);
+
+        // Only the place of the build uses the normal form. The text of locks and approvals stays.
+        var short: []const u8 = std.mem.trimEnd(u8, split.subdir, "/");
+        while (std.mem.startsWith(u8, short, "./")) short = short[2..];
+        if (std.mem.eql(u8, short, ".")) return .{ .dir = try a.dupe(u8, tree), .cmd = split.cmd };
+        const folder = manifest.normalizeRelativeSubdir(split.subdir) orelse split.subdir;
+        const dir = subdirWithoutLinksAlloc(a, tree, folder) catch |err| {
+            if (err != FetchError.OutOfMemory) std.debug.print(
+                "qpk: cannot build '{s}': '{s}' must be a folder of the package, and no part of its path can be a link\n",
+                .{ dep_name, split.subdir },
+            );
+            return err;
+        };
+        return .{ .dir = dir, .cmd = split.cmd };
+    }
+};
+
+test "error-path: ShellBuild.of, subdirWithoutLinksAlloc" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "tree/packages/real");
+    try tmp.dir.createDirPath(io, "outside/real");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tree/packages/file", .data = "x" });
+    try tmp.dir.symLink(io, "real", "tree/packages/link", .{});
+    try tmp.dir.symLink(io, "../outside", "tree/away", .{});
+    const tree = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/tree", .{&tmp.sub_path});
+    defer gpa.free(tree);
+
+    for ([_][2][]const u8{
+        .{ "cd 'packages/real' && make lib", "/tree/packages/real" },
+        .{ "cd './packages/real' && make lib", "/tree/packages/real" },
+        .{ "cd 'packages/real/' && make lib", "/tree/packages/real" },
+        .{ "cd '.' && make lib", "/tree" },
+        .{ "cd './' && make lib", "/tree" },
+    }) |row| {
+        const run = try ShellBuild.of(gpa, tree, row[0], "p");
+        defer run.deinit(gpa);
+        try std.testing.expect(std.mem.endsWith(u8, run.dir, row[1]));
+        try std.testing.expectEqualStrings("make lib", run.cmd);
+    }
+
+    // Any other text runs as it is written, at the root of the package.
+    for ([_][]const u8{ "make lib", "cd packages/real && make lib" }) |text| {
+        const plain = try ShellBuild.of(gpa, tree, text, "p");
+        defer plain.deinit(gpa);
+        try std.testing.expectEqualStrings(tree, plain.dir);
+        try std.testing.expectEqualStrings(text, plain.cmd);
+    }
+
+    for ([_]struct { []const u8, FetchError }{
+        .{ "cd 'packages/link' && make", FetchError.PathEscape },
+        .{ "cd 'away/real' && make", FetchError.PathEscape },
+        .{ "cd 'packages/file' && make", FetchError.SubdirNotFound },
+        .{ "cd 'packages/none' && make", FetchError.SubdirNotFound },
+        .{ "cd './packages/link/' && make", FetchError.PathEscape },
+        .{ "cd '../outside' && make", FetchError.InvalidSubdir },
+        .{ "cd './packages/../../outside' && make", FetchError.InvalidSubdir },
+        .{ "cd 'packages//real' && make", FetchError.InvalidSubdir },
+        .{ "cd '/tmp' && make", FetchError.InvalidSubdir },
+        .{ "cd '' && make", FetchError.InvalidSubdir },
+    }) |row| try std.testing.expectError(row[1], ShellBuild.of(gpa, tree, row[0], "p"));
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, root: []const u8) !void {
+            const got = try ShellBuild.of(a, root, "cd 'packages/real' && make", "p");
+            got.deinit(a);
+            a.free(try subdirWithoutLinksAlloc(a, root, "packages/real"));
+        }
+    }.body, .{tree});
+    try std.testing.expect(runs >= 2);
 }
 
 fn readPackageManifestBytes(allocator: Allocator, dir_path: []const u8) FetchError![]u8 {
@@ -2966,6 +3199,7 @@ pub const ArchiveRejectKind = enum {
     absolute_member,
     unsafe_member,
     duplicate_member,
+    joined_names,
     git_metadata,
     empty_archive,
     listing_mismatch,
@@ -3040,7 +3274,7 @@ fn extractArchiveRootInStagingWithLimitsAndEnv(
 ) FetchError![64]u8 {
     const kind = detectArchiveKind(archive_path) orelse return FetchError.UnsupportedArchive;
 
-    try validateArchiveWithLimitsAndPolicy(allocator, io, archive_path, kind == .zip, limits, strict_release, tool_env, reject_out);
+    const listed = try validateArchiveWithLimitsAndPolicy(allocator, io, archive_path, kind == .zip, limits, strict_release, tool_env, reject_out);
     defer pruneEmptyDir(allocator, staging_parent);
     const stage_dir = try makeUniqueStagingDirIn(allocator, io, staging_parent, "relarc", dep_name);
     defer allocator.free(stage_dir);
@@ -3053,6 +3287,10 @@ fn extractArchiveRootInStagingWithLimitsAndEnv(
         .tar => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar, .env_lookup = tool_env }),
         .zip => try tools.runVoid(allocator, io, .zip_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .env_lookup = tool_env }),
     }
+    one_tree.checkUnpacked(allocator, stage_dir, .files, listed) catch |err| {
+        if (err == error.PathEscape) setArchiveReject(reject_out, .joined_names);
+        return err;
+    };
 
     try deleteRelTreeFsopen(allocator, install_rel);
     try tools.runVoid(allocator, io, .copy_fs, .{
@@ -3176,7 +3414,7 @@ fn acceptedBuiltLibraryAlloc(
 /// `openPackage` follows no link below it.
 pub fn trustAcceptedNativeFiles(
     a: Allocator,
-    io: std.Io,
+    _: std.Io,
     root: []const u8,
     section: *const manifest.LockSection,
     project: ?*const manifest.Manifest,
@@ -3213,7 +3451,7 @@ pub fn trustAcceptedNativeFiles(
             .unreadable => return error.IoFailed,
         }
 
-        var pm = (try dep_manifest.effectiveManifest(a, io, pkg, e.adapter)) orelse continue;
+        var pm = (try dep_manifest.installedManifest(a, pkg, e)) orelse continue;
         defer pm.deinit();
         const fs_path = try store.packagePath(a, root, e.kind, e.name);
         defer a.free(fs_path);
@@ -3896,6 +4134,11 @@ fn verifyCheckout(
     };
 }
 
+/// Whether another way to fetch would end in the same way.
+fn noOtherWay(err: FetchError) bool {
+    return err == error.Stalled or err == error.WantsTerminal;
+}
+
 fn unshallowAndCheckout(
     allocator: Allocator,
     io: std.Io,
@@ -3917,7 +4160,7 @@ fn unshallowAndCheckout(
             .env_lookup = tool_env,
         });
         return;
-    } else |_| {}
+    } else |err| if (noOtherWay(err)) return err;
     try tools.runVoid(allocator, io, .git_untrusted_fetch, .{
         .git_dir = stage_dir,
         .git_args = &.{ "fetch", "--unshallow", "origin" },
@@ -3961,7 +4204,8 @@ fn fetchAndDetachRef(
             .ceiling_dir = stage_ceil,
             .env_lookup = tool_env,
         });
-    } else |_| {
+    } else |err| {
+        if (noOtherWay(err)) return err;
         try unshallowAndCheckout(allocator, io, stage_dir, stage_ceil, target_ref, tool_env);
     }
 }
@@ -4004,7 +4248,54 @@ fn stageSelection(
         if (license.isLicenseFileName(name) or license.isNoticeFileName(name)) try args.append(a, name);
     }
     try tools.runVoid(a, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = args.items, .ceiling_dir = ceil, .env_lookup = tool_env });
+    if (selection.own_list != null) try args.append(a, manifest.QPK_PATHS_FILE);
+    try checkCheckout(a, io, stage_dir, ceil, args.items[4..], "", tool_env);
     return .{ .dir = stage_dir, .own_files = own_files };
+}
+
+/// Holds the checkout in `stage_dir` to the names that the commit has for `paths` (all when empty).
+/// Names that differ from such a path only in case count too, so every machine refuses them.
+/// With a `subdir` only that folder counts: git may have checked out more beside it.
+fn checkCheckout(
+    a: Allocator,
+    io: std.Io,
+    stage_dir: []const u8,
+    ceil: []const u8,
+    paths: []const []const u8,
+    subdir: []const u8,
+    tool_env: tools.EnvLookup,
+) FetchError!void {
+    var names_res = try tools.run(a, io, .git_untrusted_meta, .{ .git_dir = stage_dir, .git_args = &.{ "ls-tree", "-r", "-z", "--name-only", "HEAD" }, .ceiling_dir = ceil, .env_lookup = tool_env });
+    defer names_res.deinit(a);
+    var set: one_tree.PathSet = .init(a);
+    defer set.deinit();
+    var found = paths.len == 0;
+    var other_case: ?[]const u8 = null;
+    var it = std.mem.tokenizeScalar(u8, names_res.stdout, 0);
+    while (it.next()) |name| {
+        var touched = paths.len == 0;
+        for (paths) |path| {
+            if (!one_tree.touches(name, path)) continue;
+            touched = true;
+            if (isSameOrInside(name, path)) found = true else other_case = name;
+        }
+        if (touched) try set.add(name);
+    }
+    if (!found) {
+        // The copy of the package reports a folder that the commit does not have.
+        const name = other_case orelse return;
+        std.debug.print("qpk: the commit has '{f}', but not '{f}'\n", .{ manifest.ScreenText{ .text = name }, manifest.ScreenText{ .text = subdir } });
+        return FetchError.SubdirNotFound;
+    }
+    if (set.count() == 0) return;
+    if (subdir.len == 0) return one_tree.checkUnpacked(a, stage_dir, .checkout, set.count());
+    // The set also holds `subdir` itself and the folders above it.
+    const inside = set.count() - (std.mem.countScalar(u8, subdir, '/') + 1);
+    // `subdir` is a link or a file, so the commit lists nothing in it. The copy of the package decides.
+    if (inside == 0) return;
+    const dir = try std.fmt.allocPrint(a, "{s}/{s}", .{ stage_dir, subdir });
+    defer a.free(dir);
+    try one_tree.checkUnpacked(a, dir, .checkout, inside);
 }
 
 /// The paths that the table in the checkout `stage_dir` lists for the package in `subdir`, or null
@@ -4031,6 +4322,20 @@ pub fn commitFileListAlloc(a: Allocator, stage_dir: []const u8, section: []const
         return FetchError.InvalidSubdir;
     }
     return list;
+}
+
+/// `url` for a message: the host and the path, without a user name or a password.
+fn urlWithoutUser(url: []const u8) []const u8 {
+    const host = if (std.mem.indexOf(u8, url, "://")) |i| i + 3 else return url;
+    const host_end = std.mem.indexOfScalarPos(u8, url, host, '/') orelse url.len;
+    const user_end = std.mem.lastIndexOfScalar(u8, url[host..host_end], '@') orelse return url[host..];
+    return url[host + user_end + 1 ..];
+}
+
+test "a message names a repository without the user" {
+    try std.testing.expectEqualStrings("example.org/a/b@c.git", urlWithoutUser("https://me:key@example.org/a/b@c.git"));
+    try std.testing.expectEqualStrings("example.org/a.git", urlWithoutUser("https://example.org/a.git"));
+    try std.testing.expectEqualStrings("git@example.org:a.git", urlWithoutUser("git@example.org:a.git"));
 }
 
 /// Single entry and exit for all untrusted git dependency fetches (full, subdir sparse/non-sparse,
@@ -4072,21 +4377,22 @@ fn fetchCheckout(
                         if (std.mem.eql(u8, target_ref, "HEAD")) {
                             if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "checkout", "--detach" }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
                                 sparse_ok = true;
-                            } else |_| {}
+                            } else |err| if (noOtherWay(err)) return err;
                         } else {
                             if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "fetch", "--depth", "1", "--filter=blob:none", "origin", "--", target_ref }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
                                 if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "checkout", "--detach", "FETCH_HEAD" }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
                                     sparse_ok = true;
-                                } else |_| {}
-                            } else |_| {
+                                } else |err| if (noOtherWay(err)) return err;
+                            } else |err| {
+                                if (noOtherWay(err)) return err;
                                 if (unshallowAndCheckout(allocator, io, stage_dir, stage_ceil, target_ref, tool_env)) {
                                     sparse_ok = true;
-                                } else |_| {}
+                                } else |unshallow_err| if (noOtherWay(unshallow_err)) return unshallow_err;
                             }
                         }
                     } else |_| {}
                 } else |_| {}
-            } else |_| {}
+            } else |err| if (noOtherWay(err)) return err;
 
             if (!sparse_ok) {
                 try deleteRelTreeFsopen(allocator, stage_dir);
@@ -4103,6 +4409,11 @@ fn fetchCheckout(
     };
 
     errdefer if (staged.own_files) |list| manifest.freePathList(allocator, list);
+    switch (shape) {
+        .files => {},
+        .subdir => |subdir| try checkCheckout(allocator, io, stage_dir, stage_ceil, &.{subdir}, subdir, tool_env),
+        .full => try checkCheckout(allocator, io, stage_dir, stage_ceil, &.{}, "", tool_env),
+    }
     var verified = try verifyCheckout(allocator, io, staged, expected, target_ref, tool_env);
     verified.own_files = staged.own_files;
     return verified;
@@ -4560,7 +4871,7 @@ pub fn installDepWithOptions(
                 else
                     (!may_use_prebuilt and
                         std.mem.eql(u8, &locked_src, &locked_prep) and
-                        options.locked_adapter == null and
+                        options.lockedAdapter() == null and
                         dep.source != .path and
                         !options.allow_update and
                         !archive_mode_changed and
@@ -4810,7 +5121,7 @@ pub fn installDepWithOptions(
                                 // and `package.kind` enforcement + per-binary SHA-256 + Mach-O/ELF header checks +
                                 // full qpk scan with NativeTrust restricted strictly to the declared set.
                                 // Any failure refuses (never falls back to source).
-                                var pb_m = (dep_manifest.loadDepManifestAt(allocator, io, install_rel) catch |err| switch (err) {
+                                var pb_m = (dep_manifest.sourceManifestAt(allocator, install_rel) catch |err| switch (err) {
                                     error.OutOfMemory => return FetchError.OutOfMemory,
                                     else => {
                                         std.debug.print("qpk: ready-built archive for '{s}' has invalid quickpack.yaml\n", .{dep.name});
@@ -4959,7 +5270,7 @@ pub fn installDepWithOptions(
                 // As for a release closure, the consumer's adapter works on the package folder.
                 const package_only = dep.files.items.len == 0 or
                     (closureSubdir(dep) != null and dep.effectiveAdapter() != .none);
-                var verified = try fetchCheckout(
+                var verified = fetchCheckout(
                     allocator,
                     io,
                     git_url,
@@ -4977,7 +5288,13 @@ pub fn installDepWithOptions(
                     dep.name,
                     staging_parent,
                     options.tool_env,
-                );
+                ) catch |err| {
+                    if (err == error.Stalled) std.debug.print(
+                        "qpk: cannot fetch '{s}': the connection to {s} brings no data, or is too slow. Check the network and run the command again.\n",
+                        .{ dep.name, urlWithoutUser(git_url) },
+                    );
+                    return err;
+                };
                 defer verified.deinit(allocator);
 
                 if (!package_only) {
@@ -5059,6 +5376,8 @@ pub fn installDepWithOptions(
                     }
                 }
 
+                var hf_paths: one_tree.PathSet = .init(allocator);
+                defer hf_paths.deinit();
                 if (dep.pinned_files.items.len > 0) {
                     var list: HfFileList = .{};
                     defer list.deinit(allocator);
@@ -5103,6 +5422,7 @@ pub fn installDepWithOptions(
                     // Pre-validate that every pinned main-repo file exists in the tree and that any LFS
                     // oid matches the manifest SHA-256 BEFORE downloading multi-GiB weights.
                     for (dep.pinned_files.items) |pf| {
+                        try hf_paths.add(pf.dest);
                         if (pf.source_repo != null) continue;
                         const entry = tree_map.get(pf.dest) orelse {
                             std.debug.print("qpk: pinned Hugging Face file '{s}' not found in '{s}@{s}' for '{s}'\n", .{ pf.dest, repo, rev, dep.name });
@@ -5154,6 +5474,7 @@ pub fn installDepWithOptions(
 
                         if (!matchesAnyPattern(dep.files.items, rel_dest)) continue;
                         matched_files += 1;
+                        try hf_paths.add(rel_dest);
 
                         const info = try extractHfTreeItem(dep.name, rel_dest, fpath, item.object);
                         const dl_url = try hfFileUrlAlloc(allocator, hf_base, repo, rev, info.fpath);
@@ -5165,6 +5486,10 @@ pub fn installDepWithOptions(
                         return if (dep.subdir != null) FetchError.SubdirNotFound else FetchError.IoFailed;
                     }
                 }
+
+                const partial_tree = try std.fmt.allocPrint(allocator, "{s}/tree", .{partial_dir});
+                defer allocator.free(partial_tree);
+                try one_tree.checkUnpacked(allocator, partial_tree, .files, hf_paths.count());
 
                 // Atomically move verified `tree/` out of the partial dir into `install_rel`
                 // (O(1) same-filesystem rename via no-follow `partial_dir_handle.fd`),
@@ -5281,7 +5606,7 @@ pub fn installDepWithOptions(
     var resolved_adapter: ?[]const u8 = null;
 
     if (cloned_prepared_tree) {
-        resolved_adapter = options.locked_adapter;
+        resolved_adapter = options.lockedAdapter();
     } else if (closure_subdir) |sub| {
         adapted_opt = try writeClosureManifest(allocator, io, install_rel, sub, release_package_name, dep);
         wrote_adapter_files = true;
@@ -5342,16 +5667,15 @@ pub fn installDepWithOptions(
         if (adapted_opt) |*ad| {
             if (ad.manifest != null) break :blk_pm null;
         }
-        if (cloned_prepared_tree) {
-            var pkg_d = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
-            defer pkg_d.close();
-            break :blk_pm dep_manifest.effectiveManifest(allocator, io, &pkg_d, resolved_adapter) catch |err| return switch (err) {
-                error.OutOfMemory => FetchError.OutOfMemory,
-                error.PathEscape => FetchError.PathEscape,
-                else => FetchError.InvalidTransitiveManifest,
-            };
-        }
-        break :blk_pm dep_manifest.loadDepManifestAt(allocator, io, install_rel) catch null;
+        const loaded = if (cloned_prepared_tree and options.locked_entry != null)
+            dep_manifest.installedManifestAt(allocator, install_rel, options.locked_entry.?)
+        else
+            dep_manifest.sourceManifestAt(allocator, install_rel);
+        break :blk_pm loaded catch |err| {
+            if (err == error.OutOfMemory) return FetchError.OutOfMemory;
+            std.debug.print("qpk: cannot read {s} of '{s}' ({s})\n", .{ manifest.MANIFEST_FILE, options.build_name orelse dep.name, @errorName(err) });
+            return if (err == error.PathEscape) FetchError.PathEscape else FetchError.InvalidTransitiveManifest;
+        };
     };
     defer if (native_pkg_manifest) |*pm| pm.deinit();
     const effective_pkg_manifest: ?*const manifest.Manifest = if (adapted_opt != null and adapted_opt.?.manifest != null)
@@ -5675,14 +5999,18 @@ pub fn installDepWithOptions(
                     while (it.next()) |kv| try extra_env.append(allocator, .{ .key = kv.key_ptr.*, .value = kv.value_ptr.* });
                 }
                 switch (bcmd) {
-                    .shell => |cmd_str| try tools.runVoid(allocator, io, .build_dep, .{
-                        .cwd = .{ .path = build_work },
-                        .build_cmd = cmd_str,
-                        .build_home = home,
-                        .ceiling_dir = parentDirOf(build_work),
-                        .extra_env = extra_env.items,
-                        .env_lookup = options.tool_env,
-                    }),
+                    .shell => |cmd_str| {
+                        const run = try ShellBuild.of(allocator, build_work, cmd_str, dep.name);
+                        defer run.deinit(allocator);
+                        try tools.runVoid(allocator, io, .build_dep, .{
+                            .cwd = .{ .path = run.dir },
+                            .build_cmd = run.cmd,
+                            .build_home = home,
+                            .ceiling_dir = parentDirOf(build_work),
+                            .extra_env = extra_env.items,
+                            .env_lookup = options.tool_env,
+                        });
+                    },
                     .exec => |exec_slice| try tools.runVoid(allocator, io, .build_dep_argv, .{
                         .cwd = .{ .path = build_work },
                         .build_argv = exec_slice,
@@ -6457,7 +6785,7 @@ const GraphResolver = struct {
         list.appendAssumeCapacity(try lowerHexAlloc(a, commit));
     }
 
-    fn readNonGitDeclaredVersionAlloc(self: *const GraphResolver, store_root: []const u8, kind: manifest.DepKind, slot_name: []const u8, adapter_kind: ?[]const u8) ?[]u8 {
+    fn readNonGitDeclaredVersionAlloc(self: *const GraphResolver, store_root: []const u8, kind: manifest.DepKind, slot_name: []const u8, entry: *const manifest.LockEntry) ?[]u8 {
         const a = self.allocator;
         var opened_st = store.Store.openRoot(a, store_root) catch return null;
         defer opened_st.deinit(a);
@@ -6471,7 +6799,7 @@ const GraphResolver = struct {
             .ok => |*d| d,
             .missing, .wrong_type, .unreadable => return null,
         };
-        var pm_opt = dep_manifest.effectiveManifest(a, self.io, pkg, adapter_kind) catch return null;
+        var pm_opt = dep_manifest.installedManifest(a, pkg, entry) catch return null;
         defer if (pm_opt) |*pm| pm.deinit();
         if (pm_opt) |*pm| {
             if (pm.version) |ver| {
@@ -6602,7 +6930,7 @@ const GraphResolver = struct {
                 const com_d = if (e.commit) |c| try lowerHexAlloc(a, c) else null;
                 errdefer if (com_d) |c| a.free(c);
                 const non_git_ver = if (e.source != .git and e.source != .github)
-                    self.readNonGitDeclaredVersionAlloc(self.options.store_root, e.kind, e.name, e.adapter)
+                    self.readNonGitDeclaredVersionAlloc(self.options.store_root, e.kind, e.name, e)
                 else
                     null;
                 break :blk_node .{
@@ -7046,7 +7374,7 @@ const GraphResolver = struct {
         // without re-fetching over the network (#1272).
         var locked_prep: ?[64]u8 = null;
         var locked_src: ?[64]u8 = null;
-        var locked_adapter: ?[]const u8 = null;
+        var locked_entry: ?*const manifest.LockEntry = null;
         var locked_tag: ?[]const u8 = null;
         var locked_archive_name: ?[]const u8 = null;
         var locked_archive_kind: ?manifest.ArchiveKind = null;
@@ -7071,7 +7399,7 @@ const GraphResolver = struct {
                 } else if (locked_prep != null and se.patches.items.len == 0 and se.adapter == null) {
                     locked_src = locked_prep;
                 }
-                locked_adapter = se.adapter;
+                locked_entry = se;
                 locked_tag = se.tag;
                 locked_archive_name = se.archive_name;
                 locked_archive_kind = se.archive_kind;
@@ -7162,7 +7490,7 @@ const GraphResolver = struct {
                     .clone_mode_reported = self.options.clone_mode_reported,
                     .locked_prepared_sha256 = locked_prep,
                     .locked_source_sha256 = locked_src,
-                    .locked_adapter = locked_adapter,
+                    .locked_entry = locked_entry,
                     .github_api_url = self.options.github_api_url,
                     .from_source = self.options.from_source,
                     .prebuilt_host = self.options.prebuilt_host,
@@ -7184,7 +7512,7 @@ const GraphResolver = struct {
                         cache_root,
                         dep.kind,
                         slot_key_hex,
-                        staged.adapter orelse dep_manifest.adapterKindForEntry(null, null, dep, dep.name),
+                        &staged,
                     )
                 else
                     null;
@@ -7275,7 +7603,7 @@ const GraphResolver = struct {
                     .rebuilt_refreshes = self.options.rebuilt_refreshes,
                     .locked_prepared_sha256 = locked_prep,
                     .locked_source_sha256 = locked_src,
-                    .locked_adapter = locked_adapter,
+                    .locked_entry = locked_entry,
                     .github_api_url = self.options.github_api_url,
                     .from_source = self.options.from_source,
                     .prebuilt_host = self.options.prebuilt_host,
@@ -7297,7 +7625,7 @@ const GraphResolver = struct {
                         self.options.store_root,
                         dep.kind,
                         key,
-                        lock_ent.adapter orelse dep_manifest.adapterKindForEntry(null, null, dep, dep.name),
+                        &lock_ent,
                     );
                 }
                 if (direct_cache_key) |dk| {
@@ -7396,7 +7724,7 @@ const GraphResolver = struct {
         self.installed_count += 1;
 
         // Inspect staged package's manifest for transitive deps.
-        const child_adapter_kind = dep_manifest.adapterKindForEntry(&self.walk_lock, null, dep, key);
+        const child_entry = self.walk_lock.findEntry(key) orelse return FetchError.InvalidTransitiveManifest;
         var child_manifest_opt: ?manifest.Manifest = blk_cm: {
             var opened_stage = try store.Store.openRoot(a, manifest_store_root);
             defer opened_stage.deinit(a);
@@ -7412,7 +7740,7 @@ const GraphResolver = struct {
                 .wrong_type => return FetchError.PathEscape,
                 .missing, .unreadable => return FetchError.IoFailed,
             };
-            var loaded = dep_manifest.effectiveManifest(a, self.io, pkg_dir, child_adapter_kind) catch |err| switch (err) {
+            var loaded = dep_manifest.installedManifest(a, pkg_dir, child_entry) catch |err| switch (err) {
                 error.OutOfMemory => return FetchError.OutOfMemory,
                 error.InvalidSubdir => return FetchError.InvalidSubdir,
                 error.InvalidVersion => return FetchError.InvalidVersion,
@@ -7424,7 +7752,7 @@ const GraphResolver = struct {
                     .source = dep.source,
                     .path = dep.path,
                     .subdir = dep.subdir,
-                    .adapter_kind = child_adapter_kind,
+                    .adapter_kind = child_entry.adapter,
                 }, pkg_dir.fd);
             }
             break :blk_cm loaded;
@@ -8073,9 +8401,10 @@ pub fn validateArchiveWithLimits(a: Allocator, io: std.Io, path: []const u8, zip
 }
 
 pub fn validateArchiveWithLimitsAndEnv(a: Allocator, io: std.Io, path: []const u8, zip: bool, limits: ArchiveLimits, tool_env: tools.EnvLookup) FetchError!void {
-    return validateArchiveWithLimitsAndPolicy(a, io, path, zip, limits, false, tool_env, null);
+    _ = try validateArchiveWithLimitsAndPolicy(a, io, path, zip, limits, false, tool_env, null);
 }
 
+/// Returns the number of paths that the archive must give, for `one_tree.checkUnpacked`.
 fn validateArchiveWithLimitsAndPolicy(
     a: Allocator,
     io: std.Io,
@@ -8085,7 +8414,7 @@ fn validateArchiveWithLimitsAndPolicy(
     strict_release: bool,
     tool_env: tools.EnvLookup,
     reject_out: ?*ArchiveRejectKind,
-) FetchError!void {
+) FetchError!usize {
     if (reject_out) |ro| ro.* = .none;
     if (path.len == 0 or path[0] == '-') {
         if (reject_out) |ro| ro.* = .unsafe_member;
@@ -8119,7 +8448,7 @@ fn validateArchiveWithLimitsAndPolicy(
         return err;
     };
     defer listing_res.deinit(a);
-    try validateMembersWithLimitsAndPolicyDiag(a, names_res.stdout, listing_res.stdout, zip, limits, strict_release, reject_out);
+    return validateMembersWithLimitsAndPolicyDiag(a, names_res.stdout, listing_res.stdout, zip, limits, strict_release, reject_out);
 }
 
 fn validateMembers(a: Allocator, names: []const u8, listing: []const u8, zip: bool) FetchError!void {
@@ -8285,7 +8614,7 @@ fn validateMembersWithLimitsAndPolicy(
     limits: ArchiveLimits,
     strict_release: bool,
 ) FetchError!void {
-    return validateMembersWithLimitsAndPolicyDiag(a, names, listing, zip, limits, strict_release, null);
+    _ = try validateMembersWithLimitsAndPolicyDiag(a, names, listing, zip, limits, strict_release, null);
 }
 
 fn setArchiveReject(reject_out: ?*ArchiveRejectKind, kind: ArchiveRejectKind) void {
@@ -8300,10 +8629,12 @@ fn validateMembersWithLimitsAndPolicyDiag(
     limits: ArchiveLimits,
     strict_release: bool,
     reject_out: ?*ArchiveRejectKind,
-) FetchError!void {
+) FetchError!usize {
     setArchiveReject(reject_out, .none);
     var entries: std.StringArrayHashMapUnmanaged(u8) = .empty;
     defer entries.deinit(a);
+    var paths_seen: one_tree.PathSet = .init(a);
+    defer paths_seen.deinit();
     var total_bytes: u64 = 0;
     var entry_count: usize = 0;
     var lines = std.mem.tokenizeScalar(u8, listing, '\n');
@@ -8384,6 +8715,10 @@ fn validateMembersWithLimitsAndPolicyDiag(
             return error.ArchiveTooLarge;
         }
         if (is_root_dir) continue;
+        paths_seen.add(name) catch |err| {
+            if (err == error.PathEscape) setArchiveReject(reject_out, .joined_names);
+            return err;
+        };
         try entries.put(a, name, kind);
     }
     if (paths.next() != null) {
@@ -8404,6 +8739,7 @@ fn validateMembersWithLimitsAndPolicyDiag(
             }
         }
     }
+    return paths_seen.count();
 }
 
 test "Q3 archive rejects traversal, link descendants, duplicate paths and oversized listings" {
@@ -9922,8 +10258,8 @@ fn collectInstalledModelSlotNames(a: Allocator, st: *const store.Store) ![][]u8 
 /// or `null` if no installed model requires it.
 pub fn findRequiredWeightOwnerInModels(
     a: Allocator,
-    io: std.Io,
     lf: *const manifest.Lockfile,
+    section_key: []const u8,
     weight_name: []const u8,
 ) !?[]u8 {
     var opened_st = try store.Store.openOptional(a, ".", .live);
@@ -9948,8 +10284,7 @@ pub fn findRequiredWeightOwnerInModels(
             .wrong_type => return error.PathEscape,
             .unreadable => return error.IoFailed,
         };
-        const adapter_kind = dep_manifest.adapterKindForEntry(lf, null, null, slot_name);
-        var model_m_opt = try dep_manifest.effectiveManifest(a, io, pkg_dir, adapter_kind);
+        var model_m_opt = try dep_manifest.packageManifest(a, pkg_dir, dep_manifest.findPackageRef(lf, section_key, null, slot_name));
         defer if (model_m_opt) |*mm| mm.deinit();
         if (model_m_opt) |*mm| {
             if (mm.findDepConst(weight_name)) |wd| {
@@ -9967,7 +10302,7 @@ pub fn findRequiredWeightOwnerInModels(
 /// model declarations, unknown weight names, or unlocked parent models.
 pub fn resolveDeclaredWeightForInstall(
     a: Allocator,
-    io: std.Io,
+    _: std.Io,
     m: *const manifest.Manifest,
     lf: *const manifest.Lockfile,
     triple: manifest.TargetTriple,
@@ -10036,8 +10371,8 @@ pub fn resolveDeclaredWeightForInstall(
                 .wrong_type => return error.PathEscape,
                 .unreadable => return error.IoFailed,
             };
-            const adapter_kind = dep_manifest.adapterKindForEntry(lf, null, null, slot_name);
-            var model_m_opt = try dep_manifest.effectiveManifest(a, io, pkg_dir, adapter_kind);
+            const section_key: ?[]const u8 = if (lf.sectionFor(triple)) |sec| sec.key else null;
+            var model_m_opt = try dep_manifest.packageManifest(a, pkg_dir, dep_manifest.findPackageRef(lf, section_key, null, slot_name));
             defer if (model_m_opt) |*mm| mm.deinit();
             if (model_m_opt) |*mm| {
                 if (lf.sectionFor(triple)) |sec| {
@@ -10538,8 +10873,8 @@ pub fn installTransactional(
     try verifySection(allocator, stage, working_lock.entries.items, triple.os, .{ .top_level = .refuse }, {});
     if (!options.lock_only and !options.report_skipped_builds) _ = printNotBuilt("qpk", working_lock.entries.items, &stage_receipt);
 
-    // Remove any stale `.quickpack/THIRD_PARTY_NOTICES.md` carried over from an older store
-    // (notices are generated at `qpk notices` / `qpk publish`, never written during install).
+    // Remove any stale `.quickpack/THIRD_PARTY_NOTICES.md` or `.quickpack/CITATIONS.md`
+    // carried over from an older store (attribution files live at the project root, never inside `.quickpack/`).
     {
         var opened_stage = try store.Store.openRoot(a, stage);
         defer opened_stage.deinit(a);
@@ -10549,11 +10884,13 @@ pub fn installTransactional(
             .wrong_type => return FetchError.PathEscape,
             .unreadable => return FetchError.IoFailed,
         };
-        const stale_notices = fsopen.statOptional(a, stage_store.fd, "THIRD_PARTY_NOTICES.md", .{ .source = .project, .max_bytes = 0 }, .file) catch {
-            return storeErr(store.OpenError.IoFailed);
-        };
-        if (stale_notices != null) {
-            try unlinkatWithWritableParent(stage_store.fd, "THIRD_PARTY_NOTICES.md", false);
+        for ([_][:0]const u8{ license.NOTICES_FILE, license.CITATIONS_FILE }) |stale_name| {
+            const stale_attr = fsopen.statOptional(a, stage_store.fd, stale_name, .{ .source = .project, .max_bytes = 0 }, .file) catch {
+                return storeErr(store.OpenError.IoFailed);
+            };
+            if (stale_attr != null) {
+                try unlinkatWithWritableParent(stage_store.fd, stale_name, false);
+            }
         }
     }
 
@@ -11250,6 +11587,39 @@ test "error-path: hfFileUrlAlloc" {
     try std.testing.expect(runs >= 2);
 }
 
+test "error-path: checkCheckout" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/repo", .{&tmp.sub_path});
+    defer gpa.free(repo);
+    const script =
+        \\git init -q "$1"; cd "$1"; mkdir -p sub/a other; echo 1 > sub/a/x; echo 2 > other/y; ln -s sub link; git add .
+        \\git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm x
+        \\echo 3 > other/more
+    ;
+    const made = try std.process.run(gpa, io, .{ .argv = &.{ "/bin/sh", "-ec", script, "sh", repo } });
+    defer gpa.free(made.stdout);
+    defer gpa.free(made.stderr);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, made.term);
+
+    // `other/more` is not in the commit.
+    try std.testing.expectError(FetchError.PathEscape, checkCheckout(gpa, io, repo, parentDirOf(repo), &.{}, "", .{}));
+    try checkCheckout(gpa, io, repo, parentDirOf(repo), &.{"missing"}, "missing", .{});
+    try checkCheckout(gpa, io, repo, parentDirOf(repo), &.{"sub/a"}, "sub/a", .{});
+    try checkCheckout(gpa, io, repo, parentDirOf(repo), &.{"link"}, "link", .{});
+    // A disk that ignores case would open `sub` for it.
+    try std.testing.expectError(FetchError.SubdirNotFound, checkCheckout(gpa, io, repo, parentDirOf(repo), &.{"SUB"}, "SUB", .{}));
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, io_h: std.Io, dir: []const u8) !void {
+            try checkCheckout(a, io_h, dir, parentDirOf(dir), &.{"sub"}, "sub", .{});
+        }
+    }.body, .{ io, repo });
+    try std.testing.expect(runs >= 2);
+}
+
 test "error-path: commitFileListAlloc, checkFileList" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
@@ -11349,11 +11719,19 @@ test "error-path: LockIdentity.ofSourceTree, LockIdentity.ofLockEntry, LockIdent
 
     // A replay keeps the lock's values; a lock without digests has none.
     const triple: manifest.TargetTriple = .{ .backend = "cpu", .os = "linux", .arch = "x86_64" };
+    const locked_entry: manifest.LockEntry = .{
+        .name = @constCast("demo"),
+        .kind = .lib,
+        .source = .github,
+        .resolved = @constCast(""),
+        .sha256 = @constCast(""),
+        .adapter = @constCast("monorepo_closure"),
+    };
     const locked: InstallOptions = .{
         .target_triple = triple,
         .locked_source_sha256 = @splat('a'),
         .locked_prepared_sha256 = @splat('b'),
-        .locked_adapter = "monorepo_closure",
+        .locked_entry = &locked_entry,
     };
     var id_lock = (try LockIdentity.ofLockEntry(gpa, &locked)).?;
     defer id_lock.deinit(gpa);
@@ -12979,7 +13357,7 @@ test "error-path: acceptedBuiltLibraryAlloc, trustAcceptedNativeFiles" {
     const runs = try qsgate.run(struct {
         fn body(a: Allocator, io_h: std.Io, dir: []const u8, tree: []const u8, sec: *const manifest.LockSection) !void {
             const bare: manifest.DepSpec = .{ .name = @constCast("made"), .kind = .lib };
-            var pm = (try dep_manifest.effectiveManifestAt(a, io_h, tree, null)).?;
+            var pm = (try dep_manifest.sourceManifestAt(a, tree)).?;
             defer pm.deinit();
             const rel = (try acceptedBuiltLibraryAlloc(a, tree, &bare, &pm, "cpu", "macos", false, null)).?;
             defer a.free(rel);
@@ -13167,7 +13545,7 @@ test "error-path: hasPermit, completeGenerationDigest, reportOtherSections, deta
                 for (slots) |s| a.free(s);
                 a.free(slots);
             }
-            if (try findRequiredWeightOwnerInModels(a, io_in, lock, "w1")) |owner| a.free(owner);
+            if (try findRequiredWeightOwnerInModels(a, lock, "", "w1")) |owner| a.free(owner);
             var rw = try resolveDeclaredWeightForInstall(a, io_in, man, lock, tr, "w1");
             rw.deinit(a);
         }
@@ -13560,5 +13938,61 @@ test "error-path: openGenerationWriteLinksLater, openGenerationWrite, openGenera
             try verifyFrozenSectionReleasePins(a, io_h, &empty_sec, .{ .os = "macos", .arch = "arm64", .backend = "cpu" }, false, null, .{});
         }
     }.runAll, .{io});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: readNoticesFileOptional, writeFileIfChanged, joinProjectRootFileAlloc, syncProjectAttributionFiles" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_abs);
+    const out_file = try std.fmt.allocPrint(gpa, "{s}/sample.md", .{root_abs});
+    defer gpa.free(out_file);
+
+    try std.testing.expect(try writeFileIfChanged(gpa, out_file, "hello\n"));
+    try std.testing.expect(!(try writeFileIfChanged(gpa, out_file, "hello\n")));
+    try std.testing.expect(try writeFileIfChanged(gpa, out_file, "updated\n"));
+    const read_back = (try readNoticesFileOptional(gpa, out_file)).?;
+    defer gpa.free(read_back);
+    try std.testing.expectEqualStrings("updated\n", read_back);
+
+    try tmp.dir.createDirPath(io, "store/libs/dep");
+    try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/dep/LICENSE", .data = "MIT License\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/dep/CITATION.cff", .data = "cff-version: 1.2.0\ntitle: Dep\n" });
+    const store_abs = try std.fmt.allocPrint(gpa, "{s}/store", .{root_abs});
+    defer gpa.free(store_abs);
+    const d0 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    var lf = manifest.Lockfile.init(gpa);
+    defer lf.deinit();
+    try lf.entries.append(gpa, .{
+        .name = try gpa.dupe(u8, "dep"),
+        .kind = .lib,
+        .source = .path,
+        .resolved = try gpa.dupe(u8, "path:../dep"),
+        .base_identity_sha256 = try gpa.dupe(u8, manifest.BASE_INPUTS_PREFIX ++ d0),
+        .sha256 = try gpa.dupe(u8, d0),
+    });
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, io_h: std.Io, proj_root: []const u8, file_p: []const u8, st_abs: []const u8, ents: []const manifest.LockEntry) !void {
+            const joined = try joinProjectRootFileAlloc(a, proj_root, license.CITATIONS_FILE);
+            a.free(joined);
+            const cur = try readNoticesFileOptional(a, file_p);
+            if (cur) |c| a.free(c);
+            _ = try writeFileIfChanged(a, file_p, "updated\n");
+            _ = try syncProjectAttributionFiles(a, io_h, proj_root, "demo", "0.1.0", null, null, &.{}, true);
+            var ost = try store.Store.openRoot(a, st_abs);
+            defer ost.deinit(a);
+            const st = switch (ost) {
+                .ok => |*s| s,
+                else => return error.IoFailed,
+            };
+            _ = try syncProjectAttributionFiles(a, io_h, proj_root, "demo", "0.1.0", null, st, ents, false);
+        }
+    }.body, .{ io, root_abs, out_file, store_abs, lf.entries.items });
     try std.testing.expect(runs >= 2);
 }

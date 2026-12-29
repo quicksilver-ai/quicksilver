@@ -16,7 +16,7 @@ A process runs one model at a time. While one is open, the next open is refused.
 
 First [install `qpk`](../quickpack/README.md#install).
 
-This package needs [fsopen](../fsopen/README.md), [qslifecycle](../qslifecycle/README.md), [qsgate](../qsgate/README.md), [qsyaml](../qsyaml/README.md) and [quickplan](../quickplan/README.md). Add them first. Run this in a [`qpk` project](../quickpack/README.md#example):
+This package needs [fsopen](../fsopen/README.md), [qslifecycle](../qslifecycle/README.md), [qsgate](../qsgate/README.md), [qsyaml](../qsyaml/README.md), [quickplan](../quickplan/README.md) and [quickcache](../quickcache/README.md). Add them first. Run this in a [`qpk` project](../quickpack/README.md#example):
 
 ```sh
 qpk add --kind lib github:quicksilver-ai/quicksilver//packages/fsopen
@@ -24,6 +24,7 @@ qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qslifecycle
 qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsgate
 qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsyaml
 qpk add --kind lib github:quicksilver-ai/quicksilver//packages/quickplan
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/quickcache
 qpk add --kind lib github:quicksilver-ai/quicksilver//packages/quickengine
 ```
 

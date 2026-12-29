@@ -12,13 +12,27 @@ if ! command -v python3 >/dev/null 2>&1 || { [ "$(uname -s)" = "Darwin" ] && [ "
   exit 1
 fi
 exec python3 -I - "$@" <<'PY'
-import argparse, contextlib, errno, fcntl, hashlib, json, os, platform, re, secrets, shutil, stat, subprocess, sys, tarfile, tempfile, time
+import argparse, contextlib, errno, fcntl, hashlib, json, os, platform, re, secrets, shutil, signal, stat, subprocess, sys, tarfile, tempfile, time
 from pathlib import Path
+
+class Stopped(KeyboardInterrupt):
+    # SIGTERM or SIGHUP. As Ctrl-C, it is no Exception, so only the cleanup handles it.
+    def __init__(self, number):
+        super().__init__()
+        self.number = number
+
+def stop(number, frame):
+    raise Stopped(number)
+
+for number in (signal.SIGTERM, signal.SIGHUP):
+    # Ignored by the caller, for example nohup: that stays so.
+    if signal.getsignal(number) != signal.SIG_IGN:
+        signal.signal(number, stop)
 
 def end_in_one_line(kind, exc, trace):
     # Python calls this for every exception that nothing else handles, except SystemExit.
     if issubclass(kind, KeyboardInterrupt):
-        status, text = 130, 'stopped'
+        status, text = 128 + getattr(exc, 'number', signal.SIGINT), 'stopped'
     else:
         status, text = 1, f'unexpected error: {kind.__name__}: ' + ' '.join(str(exc).split())
     print(f'install-qpk.sh: {text}', file=sys.stderr, flush=True)
@@ -122,14 +136,17 @@ def select_latest_qpk_version(pages):
         raise SystemExit(f'no published qpk-v* release found in {repo}')
     return best[1]
 
+# The flags of qpk itself: CURL_FLAGS and CURL_HEADER_FLAGS in packages/quickpack/src/tools.zig, which say
+# what they are for. scripts/check-installer-curl-flags.py refuses a difference.
+curl_flags = ['-q', '-fsS', '-g', '-L', '--connect-timeout', '30', '--speed-limit', '1024', '--speed-time', '60']
+curl_header_flags = ['-i', '--suppress-connect-headers']
+
 def curl_download(url, out_path, label, headers=(), include_headers=False):
     # Do NOT pass `--retry` to curl: curl 8.14.1 (macOS 27.3) swallows non-retryable
     # transfer errors (18 truncated body, 22 HTTP 404/4xx, 33, 63) and exits 0.
-    # The time limits are those of qpk (CURL_FLAGS in tools.zig): without them a stalled server hangs the run.
-    cmd = ['curl', '-q', '-fsSL', '--proto', '=https', '-w', '%{http_code}',
-           '--connect-timeout', '30', '--speed-limit', '1024', '--speed-time', '60']
+    cmd = ['curl', *curl_flags, '--proto', '=https', '-w', '%{http_code}']
     if include_headers:
-        cmd.append('-i')
+        cmd.extend(curl_header_flags)
     for h in headers:
         cmd.extend(['-H', h])
     cmd.extend(['-o', str(out_path), url])
@@ -355,28 +372,36 @@ def require_native(path):
     if not valid:
         raise SystemExit('wrong architecture for ' + path.name + ', expected ' + target)
 
-def macos_minimum(path):
-    # (major, minor) from LC_BUILD_VERSION of a thin 64-bit Mach-O file; None if it has none.
+def macos_build(path):
+    # (platform, major, minor) of a thin 64-bit Mach-O file; None if it has none. With more than one,
+    # the one that counts is macOS (1) before another platform, then the higher version: qs_macho.zig.
     with path.open('rb') as stream:
         header = stream.read(32)
         if len(header) < 32:
             return None
         commands = stream.read(int.from_bytes(header[20:24], 'little'))
+    word = lambda at: int.from_bytes(commands[at:at+4], 'little')
+    found = []
     at = 0
     while at + 16 <= len(commands):
-        size = int.from_bytes(commands[at+4:at+8], 'little')
-        if int.from_bytes(commands[at:at+4], 'little') == 0x32:
-            minos = int.from_bytes(commands[at+12:at+16], 'little')
-            return minos >> 16, (minos >> 8) & 0xff
-        if size < 8:
-            return None
-        at += size
-    return None
+        if word(at) == 0x32:  # LC_BUILD_VERSION
+            found.append((word(at+8), word(at+12)))
+        elif word(at) == 0x24:  # LC_VERSION_MIN_MACOSX
+            found.append((1, word(at+8)))
+        if word(at+4) < 8:
+            break
+        at += word(at+4)
+    if not found:
+        return None
+    built_for, minos = max(found, key=lambda one: (one[0] == 1, one[1]))
+    return built_for, minos >> 16, (minos >> 8) & 0xff
 
 def require_macos(path):
-    needed = macos_minimum(path)
-    if needed is None:
-        return
+    build = macos_build(path)
+    if build is None or build[0] != 1:
+        what = 'no platform' if build is None else f'platform {build[0]}'
+        raise SystemExit(f'install-qpk.sh: {path.name} is not built for macOS (its header names {what}, macOS is 1)')
+    needed = build[1:]
     # sw_vers, because Python can report a compatibility version such as 10.16.
     current = run_tool('cannot read the macOS version', ['sw_vers', '-productVersion'],
                        stdout=subprocess.PIPE, text=True).stdout.strip()
@@ -599,11 +624,47 @@ def open_install_lock():
         ) from None
 
 late_notes = []
+stage_prefix = '.qpk-staging-'
+stage_lock_name = '.in-use'
+
+def remove_leftovers():
+    # What an installer that did not end by itself left in the install folder. Only with the install
+    # lock held: a staging folder is made and locked under it, so one without a lock has no owner.
+    for path in sorted(dest.iterdir()):
+        try:
+            if path.name.startswith(stage_prefix) and path.is_dir() and not path.is_symlink():
+                with contextlib.ExitStack() as held:
+                    try:
+                        fd = os.open(path/stage_lock_name, os.O_RDWR | os.O_NOFOLLOW)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        held.callback(os.close, fd)
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            continue  # its installer is still running
+                    shutil.rmtree(path)
+            elif path.is_symlink() and re.fullmatch(r'\.(qpk|quickdevice)\.[0-9]+\.[0-9a-f]{8}\.tmp', path.name):
+                path.unlink()
+            else:
+                continue
+        except OSError as exc:
+            print(f'qpk: note: could not remove {path}, left by an earlier install ({exc.strerror or exc})',
+                  file=sys.stderr, flush=True)
+        else:
+            print(f'qpk: removed {path}, left by an earlier install that was stopped', file=sys.stderr, flush=True)
 
 @contextlib.contextmanager
 def stage_dir():
     try:
-        tmp = tempfile.TemporaryDirectory(prefix='.qpk-', dir=dest)
+        with open_install_lock() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            remove_leftovers()
+            tmp = tempfile.TemporaryDirectory(prefix=stage_prefix, dir=dest)
+            # Held until this process ends, however it ends.
+            in_use = open(Path(tmp.name)/stage_lock_name, 'w')
+            fcntl.flock(in_use, fcntl.LOCK_EX)
     except OSError as exc:
         if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
             raise dest_write_error(exc) from None
@@ -613,6 +674,7 @@ def stage_dir():
     try:
         yield tmp.name
     finally:
+        in_use.close()
         try:
             tmp.cleanup()
         except OSError as exc:
@@ -1011,6 +1073,7 @@ if args.recover:
     with open_install_lock() as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         recover_journal()
+        remove_leftovers()
     print(f'Recovered Quickpack installation state in {dest}')
     raise SystemExit(0)
 

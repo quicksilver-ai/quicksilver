@@ -1316,10 +1316,83 @@ pub fn detectAndSynthesize(
     };
 }
 
+/// The only writer of the text that says in which folder of a closure a command runs.
+/// `splitSubdirCmdAlloc` is the only reader. The text is part of locks and build approvals, so it
+/// must not change; a manifest field can replace it the next time the lock format changes.
 fn wrapShellCmdForSubdirAlloc(a: Allocator, subdir: []const u8, cmd: []const u8) Allocator.Error![]u8 {
     const quoted = try bin_links.shSingleQuoteAlloc(a, subdir);
     defer a.free(quoted);
     return std.fmt.allocPrint(a, "cd {s} && {s}", .{ quoted, cmd });
+}
+
+pub const SubdirCmd = struct {
+    /// Owned.
+    subdir: []u8,
+    /// Points into the text that was split.
+    cmd: []const u8,
+};
+
+/// Reads back what `wrapShellCmdForSubdirAlloc` wrote. Null for text that does not have this form.
+/// The subfolder is as written: the caller refuses one that is not a folder of the package.
+pub fn splitSubdirCmdAlloc(a: Allocator, text: []const u8) Allocator.Error!?SubdirCmd {
+    const start = "cd '";
+    const quote_in_name = "'\\''";
+    const end = "' && ";
+    if (!std.mem.startsWith(u8, text, start)) return null;
+    var subdir: std.ArrayListUnmanaged(u8) = .empty;
+    defer subdir.deinit(a);
+    var i: usize = start.len;
+    while (i < text.len) {
+        if (text[i] != '\'') {
+            try subdir.append(a, text[i]);
+            i += 1;
+        } else if (std.mem.startsWith(u8, text[i..], quote_in_name)) {
+            try subdir.append(a, '\'');
+            i += quote_in_name.len;
+        } else break;
+    }
+    if (!std.mem.startsWith(u8, text[i..], end)) return null;
+    return .{ .subdir = try subdir.toOwnedSlice(a), .cmd = text[i + end.len ..] };
+}
+
+// The reader takes back exactly what the writer wrote.
+test "error-path: splitSubdirCmdAlloc" {
+    const gpa = std.testing.allocator;
+    for ([_][2][]const u8{
+        .{ "packages/subpkg", "zig 'build' '-Dname=it'\\''s'" },
+        .{ "packages/it's a 'lib'", "make a && cd 'b' && make c || true" },
+        .{ "a && b' && c", "make 'x y' &&\nmake z\n" },
+        .{ "line\nbreak", "\n" },
+        .{ "../x", "cd 'y' && make" },
+        .{ "'", "" },
+        .{ "", "make" },
+    }) |case| {
+        const text = try wrapShellCmdForSubdirAlloc(gpa, case[0], case[1]);
+        defer gpa.free(text);
+        const got = (try splitSubdirCmdAlloc(gpa, text)) orelse return error.TestUnexpectedResult;
+        defer gpa.free(got.subdir);
+        try std.testing.expectEqualStrings(case[0], got.subdir);
+        try std.testing.expectEqualStrings(case[1], got.cmd);
+    }
+    for ([_][]const u8{
+        "",
+        "zig build",
+        "cd packages/x && make",
+        "cd 'packages/x'",
+        "cd 'packages/x",
+        "cd 'packages/x'; make",
+        "cd 'packages/x'/y && make",
+        "cd 'packages/x'  && make",
+        " cd 'packages/x' && make",
+    }) |text| try std.testing.expect((try splitSubdirCmdAlloc(gpa, text)) == null);
+
+    const runs = try @import("qsgate").run(struct {
+        fn body(a: Allocator) !void {
+            const got = (try splitSubdirCmdAlloc(a, "cd 'packages/it'\\''s' && make")) orelse return error.TestUnexpectedResult;
+            a.free(got.subdir);
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
 }
 
 fn wrapBuildCommandForSubdirAlloc(a: Allocator, subdir: []const u8, bc: *const manifest.BuildCommand) Allocator.Error!manifest.BuildCommand {
@@ -1379,7 +1452,7 @@ fn sameRepository(x: *const manifest.DepSpec, y: *const manifest.DepSpec) bool {
 /// repository of `origin`, for a build only, and for nothing else than a version.
 fn buildNeighbour(
     a: Allocator,
-    io: std.Io,
+    _: std.Io,
     closure_dir: []const u8,
     dep: *const manifest.DepSpec,
     origin: *const manifest.DepSpec,
@@ -1397,7 +1470,7 @@ fn buildNeighbour(
         else => return error.InvalidAdapter,
     };
     if (st == null) return null;
-    var found = (@import("dep_manifest.zig").loadDepManifestAt(a, io, dir) catch |err| switch (err) {
+    var found = (@import("dep_manifest.zig").sourceManifestAt(a, dir) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.PathEscape => return error.PathEscape,
         else => return error.InvalidAdapter,
@@ -1523,7 +1596,7 @@ pub fn synthesizeFromMonorepoClosure(
     const sub_dir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_dir, norm_sub });
     defer allocator.free(sub_dir);
 
-    var sub_m = (dep_manifest.loadDepManifestAt(allocator, io, sub_dir) catch |err| switch (err) {
+    var sub_m = (dep_manifest.sourceManifestAt(allocator, sub_dir) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.PathEscape => return error.PathEscape,
         else => return error.InvalidAdapter,

@@ -998,7 +998,7 @@ fn verifyRemoteTagOnGithub(
     }
 }
 
-const INJECTED_ROOT_NOTICE_FILES = [_][]const u8{ "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md" };
+const INJECTED_ROOT_NOTICE_FILES = [_][]const u8{ "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "CITATIONS.md" };
 
 fn isInjectedRootNoticeFile(name: []const u8) bool {
     for (INJECTED_ROOT_NOTICE_FILES) |fname| {
@@ -1009,7 +1009,7 @@ fn isInjectedRootNoticeFile(name: []const u8) bool {
 
 /// Builds a deterministic `.tar.gz` directly from the committed ODB tree `<commit>[:<rel>]`
 /// under `.git_publish` isolation (`HOME=""`, `GIT_CONFIG_GLOBAL=/dev/null`,
-/// `GIT_CONFIG_NOSYSTEM=1`), injecting root `LICENSE`/`NOTICE`/`THIRD_PARTY_NOTICES.md`
+/// `GIT_CONFIG_NOSYSTEM=1`), injecting root `LICENSE`/`NOTICE`/`THIRD_PARTY_NOTICES.md`/`CITATIONS.md`
 /// blobs from `<commit>` if absent, using a disposable `GIT_OBJECT_DIRECTORY` +
 /// `GIT_INDEX_FILE` so the user's `.git` directory is never modified (#1549).
 fn buildDeterministicSourceArchive(
@@ -1530,6 +1530,7 @@ fn printSourceArchiveReject(archive_label: []const u8, archive_path: []const u8,
         .absolute_member => std.debug.print("qpk publish: {s} '{s}' contains absolute member\n", .{ archive_label, archive_path }),
         .unsafe_member => std.debug.print("qpk publish: {s} '{s}' contains unsafe member\n", .{ archive_label, archive_path }),
         .duplicate_member => std.debug.print("qpk publish: {s} '{s}' contains duplicate member\n", .{ archive_label, archive_path }),
+        .joined_names => std.debug.print("qpk publish: {s} '{s}' contains two names that are one on many disks\n", .{ archive_label, archive_path }),
         .git_metadata => std.debug.print("qpk publish: {s} '{s}' contains forbidden .git metadata member\n", .{ archive_label, archive_path }),
         .empty_archive => std.debug.print("qpk publish: {s} '{s}' is empty\n", .{ archive_label, archive_path }),
         .listing_mismatch => std.debug.print("qpk publish: {s} '{s}' tar listing count mismatch\n", .{ archive_label, archive_path }),
@@ -1917,7 +1918,7 @@ pub fn completeInstallLayout(
         defer entry.deinit(a);
         const dep_path = try store.packagePath(a, store_root, dep.kind, dep.name);
         defer a.free(dep_path);
-        var dep_manifest_opt = dep_manifest.effectiveManifestAt(a, io, dep_path, entry.adapter) catch |err| switch (err) {
+        var dep_manifest_opt = dep_manifest.installedManifestAt(a, dep_path, &entry) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidAsset,
         };
@@ -2356,7 +2357,10 @@ fn stageAndValidateExtraAssets(
         const base = std.fs.path.basename(spec.archive);
         if (!manifest.isSafeReleaseAssetName(base)) return error.InvalidAsset;
         for (assets.items) |prev| {
-            if (std.mem.eql(u8, prev.name, base)) return error.InvalidAsset;
+            if (std.mem.eql(u8, prev.name, base)) {
+                std.debug.print("qpk publish: the release already has a file '{s}'; each file name can be there only once\n", .{base});
+                return error.InvalidAsset;
+            }
         }
 
         const dst_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dist_dir_path, base });
@@ -2699,6 +2703,14 @@ pub fn validatePublishExtraAssets(
         for (assets.items) |*as| as.deinit(a);
         assets.deinit(a);
     }
+    // The publish puts the source archive first, so its name is taken here too.
+    {
+        const name = try manifest.sourceArchiveNameAlloc(a, expected_pkg_name, expected_pkg_version);
+        errdefer a.free(name);
+        const path = try a.dupe(u8, "");
+        errdefer a.free(path);
+        try assets.append(a, .{ .name = name, .path = path, .sha256 = @splat('0'), .kind = .source });
+    }
     try stageAndValidateExtraAssets(
         a,
         io,
@@ -2755,6 +2767,54 @@ pub fn validatePublishSigningKeyForRepo(
         }
     }
     return key_fmt;
+}
+
+/// The key of a release, after every check that needs neither the network nor a write.
+pub const SigningKey = struct {
+    format: trust.SigningKeyFormat,
+    /// Set for an OpenSSH key: qpk attaches it as `release.pub`.
+    ssh_pub: ?trust.SshPublicKeyInfo = null,
+
+    pub fn deinit(self: *SigningKey, a: Allocator) void {
+        if (self.ssh_pub) |*info| info.deinit(a);
+    }
+};
+
+/// Checks `--sign-key` together with the names of the `--asset` files. `qpk publish --check` and
+/// `--apply` both call this, so that a check never accepts flags that the publish refuses (#2084).
+pub fn resolveSigningKey(
+    a: Allocator,
+    io: std.Io,
+    key_path: []const u8,
+    repo_slug_opt: ?[]const u8,
+    extra_assets: []const []const u8,
+    tool_env: tools.EnvLookup,
+) Error!SigningKey {
+    var has_pem = false;
+    var has_pub = false;
+    for (extra_assets) |raw| {
+        const name = std.fs.path.basename(splitAssetArg(raw).archive);
+        if (std.mem.eql(u8, name, "release.pem")) has_pem = true;
+        if (std.mem.eql(u8, name, "release.pub")) has_pub = true;
+    }
+    const format = try validatePublishSigningKeyForRepo(a, key_path, repo_slug_opt, has_pem);
+    if (format != .ssh) return .{ .format = format };
+    if (has_pub) {
+        std.debug.print("qpk publish: do not pass --asset release.pub manually when signing with an SSH key; qpk attaches release.pub automatically\n", .{});
+        return error.InvalidAsset;
+    }
+    const info = trust.deriveSshPublicKeyFromSigningKeyAlloc(a, io, key_path, tool_env) catch |err| switch (err) {
+        trust.Error.OutOfMemory => return error.OutOfMemory,
+        trust.Error.SshKeygenNotFound => {
+            std.debug.print("qpk publish: ssh-keygen (OpenSSH >= 8.2) is required to sign releases with an SSH key; install openssh-client or pass --no-sign\n", .{});
+            return error.CommandFailed;
+        },
+        else => {
+            std.debug.print("qpk publish: failed to derive SSH public key from '{s}' ({s})\n", .{ key_path, @errorName(err) });
+            return error.CommandFailed;
+        },
+    };
+    return .{ .format = format, .ssh_pub = info };
 }
 
 const DELETE_DRAFT_ADVICE = "qpk publish: a draft resumes only with the files it was made with; delete the draft release '{s}', then publish again (in CI: run all jobs again)\n";
@@ -2871,33 +2931,10 @@ pub fn publishPackageRelease(
     var ssh_pub_info_opt: ?trust.SshPublicKeyInfo = null;
     defer if (ssh_pub_info_opt) |*info| info.deinit(a);
     if (opts.sign_key) |key_path| {
-        var has_release_pem = false;
-        for (assets.items) |prev| {
-            if (std.mem.eql(u8, prev.name, "release.pem")) {
-                has_release_pem = true;
-                break;
-            }
-        }
-        const key_fmt = try validatePublishSigningKeyForRepo(a, key_path, remote_repo_slug, has_release_pem);
-        sign_fmt_opt = key_fmt;
-        if (key_fmt == .ssh) {
-            for (assets.items) |prev| {
-                if (std.mem.eql(u8, prev.name, "release.pub")) {
-                    std.debug.print("qpk publish: do not pass --asset release.pub manually when signing with an SSH key; qpk attaches release.pub automatically\n", .{});
-                    return error.InvalidAsset;
-                }
-            }
-            var pub_info = trust.deriveSshPublicKeyFromSigningKeyAlloc(a, io, key_path, opts.tool_env) catch |err| switch (err) {
-                trust.Error.OutOfMemory => return error.OutOfMemory,
-                trust.Error.SshKeygenNotFound => {
-                    std.debug.print("qpk publish: ssh-keygen (OpenSSH >= 8.2) is required to sign releases with an SSH key; install openssh-client or pass --no-sign\n", .{});
-                    return error.CommandFailed;
-                },
-                else => {
-                    std.debug.print("qpk publish: failed to derive SSH public key from '{s}' ({s})\n", .{ key_path, @errorName(err) });
-                    return error.CommandFailed;
-                },
-            };
+        const signing_key = try resolveSigningKey(a, io, key_path, remote_repo_slug, opts.extra_assets, opts.tool_env);
+        sign_fmt_opt = signing_key.format;
+        if (signing_key.ssh_pub) |info| {
+            var pub_info = info;
             errdefer pub_info.deinit(a);
             const pub_contents = try std.fmt.allocPrint(a, "{s}\n", .{pub_info.canonical_line});
             defer a.free(pub_contents);
@@ -4311,6 +4348,37 @@ test "error-path: validatePublishSigningKeyForRepo" {
             _ = try validatePublishSigningKeyForRepo(alloc, path, "quicksilver-ai/quicksilver", true);
         }
     }.call, .{pem_path});
+    try std.testing.expect(runs >= 1);
+}
+
+test "error-path: resolveSigningKey" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const key = try std.fmt.allocPrint(a, "{s}/key", .{root});
+    defer a.free(key);
+    try tmp.dir.writeFile(io, .{ .sub_path = "key", .data = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n" });
+    const pem = try std.fmt.allocPrint(a, "{s}/pem", .{root});
+    defer a.free(pem);
+    try tmp.dir.writeFile(io, .{ .sub_path = "pem", .data = "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n" });
+    const env: tools.EnvLookup = .{ .path_override = "/usr/bin:/bin" };
+    const official = "quicksilver-ai/quicksilver";
+
+    try std.testing.expectError(error.InvalidAsset, resolveSigningKey(a, io, key, "demo/x", &.{"dist/release.pub"}, env));
+    // Not a real key: no public key can be made from it.
+    try std.testing.expectError(error.CommandFailed, resolveSigningKey(a, io, key, "demo/x", &.{}, env));
+    try std.testing.expectError(error.InvalidAsset, resolveSigningKey(a, io, pem, official, &.{"release.pub"}, env));
+
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, io_arg: std.Io, path: []const u8, e: tools.EnvLookup) !void {
+            var found = try resolveSigningKey(alloc, io_arg, path, official, &.{"dist/release.pem"}, e);
+            defer found.deinit(alloc);
+            try std.testing.expectEqual(trust.SigningKeyFormat.openssl_pem, found.format);
+        }
+    }.body, .{ io, pem, env });
     try std.testing.expect(runs >= 1);
 }
 

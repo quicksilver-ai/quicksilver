@@ -709,7 +709,10 @@ pub fn resolveDeclarationWithEnvAlloc(
                 std.debug.print("qpk: OverlayCapacityElevation (overlay cannot widen or fabricate probed memory capacities)\n", .{});
                 return err;
             },
-            else => return err,
+            else => {
+                if (choice.message.len > 0) std.debug.print("qpk: {s}\n", .{choice.message});
+                return err;
+            },
         }
     };
     defer res.deinit(allocator);

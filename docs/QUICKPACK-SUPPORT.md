@@ -90,7 +90,8 @@ shasum -a 256 --ignore-missing -c SHA256SUMS
 - It adds a line that sources `<install directory>/qpk-env` to a shell start file, as `qpk` does for a user install ([PATH and shell start files](QUICKPACK-DESIGN.md#path-and-shell-start-files)). `--no-modify-path` stops this. So does `QPK_NO_MODIFY_PATH` set to any non-empty value except `0`, `false` or `no`.
 - `--from-source` builds from `packages/quickpack` inside the unpacked source archive. It needs the Zig version that the installer names (`zig_version`).
 - It needs Python 3 and OpenSSL, plus curl for remote downloads.
-- On a Mac, the ready-built `qpk` and `quickdevice` need Apple silicon and macOS 15.0 or newer. The installer reads this minimum from the programs, and on an older macOS it stops and names both versions.
+- On a Mac, the ready-built `qpk` and `quickdevice` need Apple silicon and macOS 15.0 or newer. The installer reads this minimum from the programs, and on an older macOS it stops and names both versions. It also refuses a program that is built for another Apple platform, or that names no platform.
+- When Ctrl-C, SIGTERM or SIGHUP stops it, it removes its own staging folder, `.qpk-staging-*` in the install directory. After an end without cleanup, for example SIGKILL, the next install or `--recover` removes the folder. Neither removes the folder of an installer that still runs.
 - A download that gets no connection within 30 seconds, or less than 1 KB per second for 60 seconds, is stopped. The installer tries three times.
 
 For third-party packages, `qpk` verifies ready-built releases with OpenSSH `ssh-keygen -Y` signatures (`release.pub` + `SHA256SUMS.sig`, namespace `qpk-release`) against `${XDG_CONFIG_HOME:-~/.config}/qpk/allowed_signers` (managed with `qpk trust add|list|remove`, or per-invocation repeatable `--trust-publisher <owner>=SHA256:...`). A public key stored in the same repository or release does not prove who the publisher is — compare the `SHA256:...` fingerprint against an independent source before trusting it. On machines without `ssh-keygen` (OpenSSH >= 8.2), unknown third-party releases build from source while trusted publishers fail closed (install `openssh-client` or run `qpk trust remove <publisher>`).
@@ -140,6 +141,8 @@ qpk add "https://example.org/LICENSE#sha256=$LICENSE_SHA256" --name terms
 - For that check, qpk keeps the list of the archive's members in memory: once with the names, once with the details. If both together are larger than 512 MiB, qpk stops and fails with `ArchiveTooLarge` (`MAX_ARCHIVE_LISTING_BYTES` in `tools.zig`). `limits:` does not change this limit.
 - These failures come after the download staging directory exists, but before qpk creates any extraction staging directory.
 - When a source needs other bounds, set `limits: {entries: N, bytes: N}` on the dependency in `quickpack.yaml`. qpk validates the values and records them in `quickpack.lock`.
+- An archive, a commit or a Hugging Face repository must not hold two names that differ only in upper and lower case, such as `Data` and `data`. qpk refuses it with `PathEscape` on every machine and names both, because the default disk of a Mac treats them as one (`one_tree.zig`). For letters outside `a` to `z`, qpk refuses such a pair only on a machine whose disk treats the two as one. Of a commit, only these count: the files that the package takes, and names that differ from the selected paths only in upper and lower case.
+- Files named `._*` in a tar archive, which a Mac writes for extra file data, are installed as files on every machine. qpk 0.7.0 and older left them out on a Mac. If `qpk install` then reports another digest for such a package, run `qpk update` once.
 - qpk copies local directories, so edits to the installed copy do not change the source.
 - After `qpk install <name>`, complete the lock as step 1 of [Upgrade and recover](#upgrade-and-recover) says before a frozen replay.
 
@@ -160,7 +163,7 @@ The rehearsal and these acceptance tests do not certify arbitrary upstream build
 
 ## Signed MLX Python wheels (`mlx-v*-qs.*`)
 
-Prebuilt Apple Silicon wheels for Quicksilver's drop-in `mlx` Python package (`mlx-0.33.0+quicksilver.<N>-cp3{11,12,13}-cp3{11,12,13}-macosx_27_0_arm64.whl`) are built and published by `.github/workflows/release-mlx-wheel.yml` on annotated `mlx-v<ver>-qs.<N>` tags. Each wheel bundles Zig-stripped `libquicksilver.dylib` (`aarch64-macos.27.2`), enforces macOS 27.2+ in both Mach-O `minos` and `mlx/__init__.py` before native libraries load, and requires a passing whole-suite `omlx-suite-receipt.json` on the exact release commit and wheel SHA-256 before publish.
+Prebuilt Apple Silicon wheels for Quicksilver's drop-in `mlx` Python package (`mlx-0.33.0+quicksilver.<N>-cp3{11,12,13}-cp3{11,12,13}-macosx_27_0_arm64.whl`) are built and published by `.github/workflows/release-mlx-wheel.yml` on annotated `mlx-v<ver>-qs.<N>` tags. Each wheel bundles Zig-stripped `libquicksilver.dylib` (`aarch64-macos.27.2`), enforces macOS 27.2+ in both Mach-O `minos` and `mlx/__init__.py` before native libraries load, and passes `bindings/mlx/tests/smoke_test.py selfcheck` at build. Before publish, the workflow also requires a passing multi-ABI `omlx-suite-receipt.json` on the exact release commit and wheel SHA-256s (full oMLX compatibility suite on `cp312`, plus full MLX Python parity suite and oMLX model-loading tests on `cp311`/`cp313`).
 
 The `qpk-release` GitHub environment deployment branch/tag policy must allow `mlx-v*-qs.*` alongside `qpk-v*` and `qsrv-v*`.
 

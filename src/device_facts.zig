@@ -827,6 +827,24 @@ pub fn formatBuiltInJoinKey(buf: []u8, info: *const hal.DeviceInfo) ?[]const u8 
     };
 }
 
+/// Probes the host with its device files. A failure names the file and the key in the join message.
+fn probeWithOverlays(info: *const hal.DeviceInfo, comptime what: []const u8) Error!quickdevice.probe.HostProbe {
+    var failed: quickdevice.probe.FailedOverlay = .{};
+    defer failed.deinit(std.heap.c_allocator);
+    return quickdevice.probeHostDevices(std.heap.c_allocator, .{
+        .query_metal = (builtin.os.tag == .macos and info.backend == .metal),
+        .load_overlays = true,
+        .failed_overlay = &failed,
+    }) catch |err| {
+        if (failed.err != null) {
+            setJoinDiag("quickdevice host probe failed" ++ what ++ ": {f}", .{&failed});
+        } else {
+            setJoinDiag("quickdevice host probe failed" ++ what ++ ": {s}", .{@errorName(err)});
+        }
+        return Error.DeviceProfileMismatch;
+    };
+}
+
 /// Joins an opened `DeviceInfo` (built-in or dynamic plugin) to its cached `DeviceFacts` entry.
 /// Runs `quickdevice.probeHostDevices` OUTSIDE `g_mu` on cache miss; failed probes are never cached.
 pub fn joinForDevice(
@@ -847,13 +865,7 @@ pub fn joinForDevice(
         };
         if (findCached(join_key)) |cached| return cached;
 
-        var host = quickdevice.probeHostDevices(std.heap.c_allocator, .{
-            .query_metal = (builtin.os.tag == .macos and info.backend == .metal),
-            .load_overlays = true,
-        }) catch |err| {
-            setJoinDiag("quickdevice host probe failed: {s}", .{@errorName(err)});
-            return Error.DeviceProfileMismatch;
-        };
+        var host = try probeWithOverlays(info, "");
         defer host.deinit(std.heap.c_allocator);
 
         const matched_profile = try matchBuiltInProfile(std.heap.c_allocator, &host, join_key, report);
@@ -862,13 +874,7 @@ pub fn joinForDevice(
 
     // Dynamic plugin path (P1-1, B-1): probe outside g_mu and join the sole vendor GPU.
     const cuda_cnt = if (info.backend == .cuda) probeCudaDeviceCount() else null;
-    var host = quickdevice.probeHostDevices(std.heap.c_allocator, .{
-        .query_metal = (builtin.os.tag == .macos and info.backend == .metal),
-        .load_overlays = true,
-    }) catch |err| {
-        setJoinDiag("quickdevice host probe failed for plugin: {s}", .{@errorName(err)});
-        return Error.DeviceProfileMismatch;
-    };
+    var host = try probeWithOverlays(info, " for plugin");
     defer host.deinit(std.heap.c_allocator);
 
     const matched = try matchPluginProfile(std.heap.c_allocator, &host, info.backend, report, cuda_cnt);
