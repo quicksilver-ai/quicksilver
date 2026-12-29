@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Lifted from ROCm/plasm 03a86340 (arch/gfx1201/engines/qwen4/kernels/k_lmhead_q4_0_b1_r128.asm) for gfx1201
+// Modified from ROCm/plasm 03a86340 (gfx1201 k_lmhead_q4_0_b1_r128): strict lowest-index-wins tie-break in reduction
 // Verified via plasm_isa.py + LLVM 19.1.1 (vopd_llvm19_splits=0)
 .amdgcn_target "amdgcn-amd-amdhsa--gfx1201"
 .text
@@ -130,7 +130,9 @@ k_lmhead_q4_0_b1_r128:
   v_cmp_eq_f32_e64 s29, v6, v4
   v_cmp_lt_u32_e64 s30, v7, v5
   s_and_b32 s29, s29, s30
+  s_wait_alu depctr_sa_sdst(0)
   s_or_b32 vcc_lo, vcc_lo, s29
+  s_wait_alu depctr_sa_sdst(0)
   v_cndmask_b32_e32 v4, v4, v6, vcc_lo
   v_cndmask_b32_e32 v5, v5, v7, vcc_lo
   ds_store_b32 v3, v4

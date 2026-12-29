@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Lifted from ROCm/plasm 03a86340 (arch/gfx1201/engines/qwen4/kernels/k_lmhead_q4_0_b8_r128.asm) for gfx1151
+// Modified from ROCm/plasm 03a86340 (gfx1151 k_lmhead_q4_0_b8_r128): strict lowest-index-wins tie-break in reduction
 // Verified via plasm_isa.py + LLVM 19.1.1 (vopd_llvm19_splits=0)
 .amdgcn_target "amdgcn-amd-amdhsa--gfx1151"
 .text

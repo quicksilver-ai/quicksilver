@@ -1,6 +1,6 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
-// Lifted verbatim from ROCm/plasm 63fd4bb (arch/gfx1201/engines/qwen4/kernels/k_lmhead_q4_0_b4_r128.asm via arch/gfx1151/translate/plasm_isa.py)
+// Modified from ROCm/plasm 63fd4bb (gfx1151 k_lmhead_q4_0_b4_r128): strict lowest-index-wins tie-break in reduction
 .amdgcn_target "amdgcn-amd-amdhsa--gfx1151"
 .text
 .globl k_lmhead_q4_0_b4_r128

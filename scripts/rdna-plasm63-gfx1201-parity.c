@@ -675,61 +675,190 @@ static void test_gemv_pair(
     free(ref);
 }
 
+static void plant_winning_q4_0_row(uint8_t *dst_row, const uint8_t *x_q8_1_row, uint32_t K) {
+    uint16_t d = f32_to_f16(0.5f);
+    for (uint32_t b = 0; b < K / 32U; b++) {
+        uint8_t *q = dst_row + (size_t)b * 18U;
+        memcpy(q, &d, 2);
+        const int8_t *xq = (const int8_t *)(x_q8_1_row + (size_t)b * 40U + 8U);
+        for (uint32_t j = 0; j < 16U; j++) {
+            uint8_t lo = (xq[j] >= 0) ? 15U : 0U;
+            uint8_t hi = (xq[j + 16U] >= 0) ? 15U : 0U;
+            q[2U + j] = (uint8_t)(lo | (hi << 4));
+        }
+    }
+}
+
 static void test_lmhead_pair(kfd_ctx_t *c) {
-    const uint32_t V = 2048, K = 2048, n_chunks = V / 128;
+    const uint32_t V = 640, K = 2048, n_chunks = V / 128; // 5 chunks (640 rows)
     const size_t w_row_b = (K / 32) * 18U, x_row_b = (K / 32) * 40U;
     uint8_t *w = (uint8_t *)kfd_alloc_gtt(c, (size_t)V * w_row_b);
     uint8_t *xq = (uint8_t *)kfd_alloc_gtt(c, 8U * x_row_b);
+    float *pv1 = (float *)kfd_alloc_gtt(c, 1U * n_chunks * 4U + GUARD_BYTES);
+    uint32_t *pi1 = (uint32_t *)kfd_alloc_gtt(c, 1U * n_chunks * 4U + GUARD_BYTES);
     float *pv4 = (float *)kfd_alloc_gtt(c, 4U * n_chunks * 4U + GUARD_BYTES);
     uint32_t *pi4 = (uint32_t *)kfd_alloc_gtt(c, 4U * n_chunks * 4U + GUARD_BYTES);
     float *pv8 = (float *)kfd_alloc_gtt(c, 8U * n_chunks * 4U + GUARD_BYTES);
     uint32_t *pi8 = (uint32_t *)kfd_alloc_gtt(c, 8U * n_chunks * 4U + GUARD_BYTES);
-
-    rand_q4_0(w, (size_t)V * (K / 32));
-    // Plant an exact tie between row 5 and row 97 inside chunk 0 so tie-break is exercised.
-    memcpy(w + 97U * w_row_b, w + 5U * w_row_b, w_row_b);
 
     float *xf = (float *)malloc(8U * K * sizeof(float));
     for (size_t i = 0; i < 8U * K; i++) xf[i] = rng_f(-0.35f, 0.35f);
     for (int t = 0; t < 8; t++) quant_q8_1_f32(xf + (size_t)t * K, K, xq + (size_t)t * x_row_b);
     free(xf);
 
-    fill_guard(pv4, 4U * n_chunks * 4U); fill_guard(pi4, 4U * n_chunks * 4U);
-    fill_guard(pv8, 8U * n_chunks * 4U); fill_guard(pi8, 8U * n_chunks * 4U);
+    uint8_t *win_row = (uint8_t *)malloc(w_row_b);
+    plant_winning_q4_0_row(win_row, xq, K);
 
-    struct { uint64_t pval, pidx, w, x; uint32_t m, nc; uint64_t xs; } ka = {
-        (uint64_t)(uintptr_t)pv4, (uint64_t)(uintptr_t)pi4,
-        (uint64_t)(uintptr_t)w, (uint64_t)(uintptr_t)xq, V, n_chunks, x_row_b
+    // 5-case winning tie suite across k_lmhead_q4_0_b1_r128, b4, and b8:
+    //   0: random_no_tie
+    //   1: intra_chunk_adj_137_138  (chunk 1: rows 137 & 138 tied -> MUST pick 137, fails old halving tree!)
+    //   2: intra_chunk_edge_128_255 (chunk 1: rows 128 & 255 tied -> MUST pick 128)
+    //   3: intra_chunk_3way_7_42_113 (chunk 0: rows 7, 42, 113 tied -> MUST pick 7)
+    //   4: cross_chunk_winner_5_509 (chunk 0 row 5 & chunk 3 row 509 tied -> chunks pick 5 & 509, global picks 5)
+    static const char *case_names[5] = {
+        "random_no_tie", "intra_chunk_adj_137_138", "intra_chunk_edge_128_255",
+        "intra_chunk_3way_7_42_113", "cross_chunk_winner_5_509"
     };
-    kfd_dispatch_sync(c, "k_lmhead_q4_0_b4_r128", &ka, 48, n_chunks, 64);
-    check_guard("k_lmhead_q4_0_b4_r128 val", pv4, 4U * n_chunks * 4U);
-    check_guard("k_lmhead_q4_0_b4_r128 idx", pi4, 4U * n_chunks * 4U);
-
-    ka.pval = (uint64_t)(uintptr_t)pv8; ka.pidx = (uint64_t)(uintptr_t)pi8;
-    kfd_dispatch_sync(c, "k_lmhead_q4_0_b8_r128", &ka, 48, n_chunks, 64);
-    check_guard("k_lmhead_q4_0_b8_r128 val", pv8, 8U * n_chunks * 4U);
-    check_guard("k_lmhead_q4_0_b8_r128 idx", pi8, 8U * n_chunks * 4U);
-
-    float ref_v[4 * 16];
-    uint32_t ref_i[4 * 16];
-    for (int t = 0; t < 4; t++) {
-        for (uint32_t ch = 0; ch < n_chunks; ch++) {
-            // Strict lowest-index-wins tie-break matching k_lmhead_q4_0_b{1,4,8}_r128 and decodeLmheadR128Ref:
-            float best_v = -INFINITY;
-            uint32_t best_i = ch * 128U;
-            for (uint32_t l = 0; l < 128; l++) {
-                uint32_t r = ch * 128U + l;
-                float v = dot_q4_0_q8_1(w + (size_t)r * w_row_b, xq + (size_t)t * x_row_b, K);
-                if (v > best_v) { best_v = v; best_i = r; }
-            }
-            ref_v[t * n_chunks + ch] = best_v;
-            ref_i[t * n_chunks + ch] = best_i;
+    for (int tc = 0; tc < 5; tc++) {
+        rand_q4_0(w, (size_t)V * (K / 32));
+        if (tc == 1) {
+            memcpy(w + 137U * w_row_b, win_row, w_row_b);
+            memcpy(w + 138U * w_row_b, win_row, w_row_b);
+        } else if (tc == 2) {
+            memcpy(w + 128U * w_row_b, win_row, w_row_b);
+            memcpy(w + 255U * w_row_b, win_row, w_row_b);
+        } else if (tc == 3) {
+            memcpy(w + 7U * w_row_b, win_row, w_row_b);
+            memcpy(w + 42U * w_row_b, win_row, w_row_b);
+            memcpy(w + 113U * w_row_b, win_row, w_row_b);
+        } else if (tc == 4) {
+            memcpy(w + 5U * w_row_b, win_row, w_row_b);
+            memcpy(w + 509U * w_row_b, win_row, w_row_b);
         }
+
+        fill_guard(pv1, 1U * n_chunks * 4U); fill_guard(pi1, 1U * n_chunks * 4U);
+        fill_guard(pv4, 4U * n_chunks * 4U); fill_guard(pi4, 4U * n_chunks * 4U);
+        fill_guard(pv8, 8U * n_chunks * 4U); fill_guard(pi8, 8U * n_chunks * 4U);
+
+        struct { uint64_t pval, pidx, w, x; uint32_t m, nc; uint64_t xs; } ka = {
+            (uint64_t)(uintptr_t)pv1, (uint64_t)(uintptr_t)pi1,
+            (uint64_t)(uintptr_t)w, (uint64_t)(uintptr_t)xq, V, n_chunks, x_row_b
+        };
+        kfd_dispatch_sync(c, "k_lmhead_q4_0_b1_r128", &ka, 48, n_chunks, 64);
+        check_guard("k_lmhead_q4_0_b1_r128 val", pv1, 1U * n_chunks * 4U);
+        check_guard("k_lmhead_q4_0_b1_r128 idx", pi1, 1U * n_chunks * 4U);
+
+        ka.pval = (uint64_t)(uintptr_t)pv4; ka.pidx = (uint64_t)(uintptr_t)pi4;
+        kfd_dispatch_sync(c, "k_lmhead_q4_0_b4_r128", &ka, 48, n_chunks, 64);
+        check_guard("k_lmhead_q4_0_b4_r128 val", pv4, 4U * n_chunks * 4U);
+        check_guard("k_lmhead_q4_0_b4_r128 idx", pi4, 4U * n_chunks * 4U);
+
+        ka.pval = (uint64_t)(uintptr_t)pv8; ka.pidx = (uint64_t)(uintptr_t)pi8;
+        kfd_dispatch_sync(c, "k_lmhead_q4_0_b8_r128", &ka, 48, n_chunks, 64);
+        check_guard("k_lmhead_q4_0_b8_r128 val", pv8, 8U * n_chunks * 4U);
+        check_guard("k_lmhead_q4_0_b8_r128 idx", pi8, 8U * n_chunks * 4U);
+
+        float ref_v[4 * 5];
+        uint32_t ref_i[4 * 5];
+        for (int t = 0; t < 4; t++) {
+            for (uint32_t ch = 0; ch < n_chunks; ch++) {
+                float best_v = -INFINITY;
+                uint32_t best_i = ch * 128U;
+                for (uint32_t l = 0; l < 128; l++) {
+                    uint32_t r = ch * 128U + l;
+                    float v = dot_q4_0_q8_1(w + (size_t)r * w_row_b, xq + (size_t)t * x_row_b, K);
+                    if (v > best_v) { best_v = v; best_i = r; }
+                }
+                ref_v[t * n_chunks + ch] = best_v;
+                ref_i[t * n_chunks + ch] = best_i;
+            }
+        }
+        if (tc == 1 && (pi1[1] != 137U || pi4[1] != 137U || pi8[1] != 137U)) {
+            fprintf(stderr, "FAIL %s: expected 137, got b1=%u b4=%u b8=%u\n", case_names[tc], pi1[1], pi4[1], pi8[1]);
+            exit(1);
+        }
+        if (tc == 2 && (pi1[1] != 128U || pi4[1] != 128U || pi8[1] != 128U)) {
+            fprintf(stderr, "FAIL %s: expected 128, got b1=%u b4=%u b8=%u\n", case_names[tc], pi1[1], pi4[1], pi8[1]);
+            exit(1);
+        }
+        if (tc == 3 && (pi1[0] != 7U || pi4[0] != 7U || pi8[0] != 7U)) {
+            fprintf(stderr, "FAIL %s: expected 7, got b1=%u b4=%u b8=%u\n", case_names[tc], pi1[0], pi4[0], pi8[0]);
+            exit(1);
+        }
+        if (tc == 4 && (pi1[0] != 5U || pi1[3] != 509U || pi4[0] != 5U || pi4[3] != 509U)) {
+            fprintf(stderr, "FAIL %s: expected (5,509), got b1=(%u,%u) b4=(%u,%u)\n", case_names[tc], pi1[0], pi1[3], pi4[0], pi4[3]);
+            exit(1);
+        }
+        char tag[96];
+        snprintf(tag, sizeof(tag), "lmhead[%s] b4 vs CPU ref val", case_names[tc]);
+        check_f32_close(tag, pv4, ref_v, 4U * n_chunks, 1e-4f, 1e-4f);
+        snprintf(tag, sizeof(tag), "lmhead[%s] b4 vs CPU ref idx", case_names[tc]);
+        check_bit_exact(tag, pi4, ref_i, 4U * n_chunks * 4U);
+        snprintf(tag, sizeof(tag), "lmhead[%s] b1==b4 row0 val", case_names[tc]);
+        check_bit_exact(tag, pv1, pv4, n_chunks * 4U);
+        snprintf(tag, sizeof(tag), "lmhead[%s] b1==b4 row0 idx", case_names[tc]);
+        check_bit_exact(tag, pi1, pi4, n_chunks * 4U);
+        snprintf(tag, sizeof(tag), "lmhead[%s] b4==b8 [0..3] val", case_names[tc]);
+        check_bit_exact(tag, pv4, pv8, 4U * n_chunks * 4U);
+        snprintf(tag, sizeof(tag), "lmhead[%s] b4==b8 [0..3] idx", case_names[tc]);
+        check_bit_exact(tag, pi4, pi8, 4U * n_chunks * 4U);
     }
-    check_f32_close("k_lmhead_q4_0_b4_r128 val vs CPU ref", pv4, ref_v, 4U * n_chunks, 1e-4f, 1e-4f);
-    check_bit_exact("k_lmhead_q4_0_b4_r128 idx vs CPU ref", pi4, ref_i, 4U * n_chunks * 4U);
-    check_bit_exact("#204 k_lmhead_q4_0 b4==b8 val [0..3]", pv4, pv8, 4U * n_chunks * 4U);
-    check_bit_exact("#204 k_lmhead_q4_0 b4==b8 idx [0..3]", pi4, pi8, 4U * n_chunks * 4U);
+
+    // Drafter tie-break checks: k_df_lmhead_q4_0_b7_topk16_r128 (rows 1,2,65,66 & 129,130) + k_df_topk16_s2_r128
+    {
+        const uint32_t df_V = 256, df_nc = 2;
+        rand_q4_0(w, (size_t)df_V * (K / 32));
+        memcpy(w + 1U * w_row_b, win_row, w_row_b);
+        memcpy(w + 2U * w_row_b, win_row, w_row_b);
+        memcpy(w + 65U * w_row_b, win_row, w_row_b);
+        memcpy(w + 66U * w_row_b, win_row, w_row_b);
+        memcpy(w + 129U * w_row_b, win_row, w_row_b);
+        memcpy(w + 130U * w_row_b, win_row, w_row_b);
+
+        float *df_pv = (float *)kfd_alloc_gtt(c, 7U * df_nc * 16U * 4U + GUARD_BYTES);
+        uint32_t *df_pi = (uint32_t *)kfd_alloc_gtt(c, 7U * df_nc * 16U * 4U + GUARD_BYTES);
+        fill_guard(df_pv, 7U * df_nc * 16U * 4U); fill_guard(df_pi, 7U * df_nc * 16U * 4U);
+        struct { uint64_t pval, pidx, w, x; uint32_t m, nc, xs, pad; } dka = {
+            (uint64_t)(uintptr_t)df_pv, (uint64_t)(uintptr_t)df_pi,
+            (uint64_t)(uintptr_t)w, (uint64_t)(uintptr_t)xq, df_V, df_nc, (uint32_t)x_row_b, 0
+        };
+        kfd_dispatch_sync(c, "k_df_lmhead_q4_0_b7_topk16_r128", &dka, 48, df_nc, 64);
+        check_guard("k_df_lmhead_q4_0_b7_topk16_r128 pv", df_pv, 7U * df_nc * 16U * 4U);
+        check_guard("k_df_lmhead_q4_0_b7_topk16_r128 pi", df_pi, 7U * df_nc * 16U * 4U);
+        if (df_pi[0] != 1U || df_pi[1] != 2U || df_pi[2] != 65U || df_pi[3] != 66U ||
+            df_pi[16] != 129U || df_pi[17] != 130U) {
+            fprintf(stderr, "FAIL k_df_lmhead_q4_0_b7_topk16_r128 tie order: ch0=[%u,%u,%u,%u] ch1=[%u,%u]\n",
+                    df_pi[0], df_pi[1], df_pi[2], df_pi[3], df_pi[16], df_pi[17]);
+            exit(1);
+        }
+        printf("PASS k_df_lmhead_q4_0_b7_topk16_r128 exact tie order [1,2,65,66] & [129,130]\n");
+
+        // Direct cross-wave tie test for k_df_topk16_s2_r128 (N=256, tied positions 1, 2, 33, 34, 65, 129)
+        const uint32_t s2_N = 256;
+        float *s2_in_v = (float *)kfd_alloc_gtt(c, s2_N * 4U);
+        uint32_t *s2_in_i = (uint32_t *)kfd_alloc_gtt(c, s2_N * 4U);
+        float *s2_out_v = (float *)kfd_alloc_gtt(c, 16U * 4U + GUARD_BYTES);
+        uint32_t *s2_out_i = (uint32_t *)kfd_alloc_gtt(c, 16U * 4U + GUARD_BYTES);
+        for (uint32_t j = 0; j < s2_N; j++) { s2_in_v[j] = -10.0f + 0.01f * (float)j; s2_in_i[j] = 1000U + j; }
+        const uint32_t tied_pos[6] = { 1U, 2U, 33U, 34U, 65U, 129U };
+        for (int k = 0; k < 6; k++) s2_in_v[tied_pos[k]] = 100.0f;
+        fill_guard(s2_out_v, 16U * 4U); fill_guard(s2_out_i, 16U * 4U);
+        struct { uint64_t ov, oi, iv, ii; uint32_t n, pad0, pad1, pad2; } ska = {
+            (uint64_t)(uintptr_t)s2_out_v, (uint64_t)(uintptr_t)s2_out_i,
+            (uint64_t)(uintptr_t)s2_in_v, (uint64_t)(uintptr_t)s2_in_i, s2_N, 0, 0, 0
+        };
+        kfd_dispatch_sync(c, "k_df_topk16_s2_r128", &ska, 48, 1, 256);
+        check_guard("k_df_topk16_s2_r128 ov", s2_out_v, 16U * 4U);
+        check_guard("k_df_topk16_s2_r128 oi", s2_out_i, 16U * 4U);
+        for (int k = 0; k < 6; k++) {
+            if (s2_out_i[k] != 1000U + tied_pos[k]) {
+                fprintf(stderr, "FAIL k_df_topk16_s2_r128 tie pos %d: got %u want %u\n", k, s2_out_i[k], 1000U + tied_pos[k]);
+                exit(1);
+            }
+        }
+        printf("PASS k_df_topk16_s2_r128 exact cross-wave tie order [1001,1002,1033,1034,1065,1129]\n");
+    }
+    free(win_row);
 }
 
 static void test_bf16_b8_fast_q1(kfd_ctx_t *c) {

@@ -554,6 +554,122 @@ static void test_rdna_matmul_wave2(HsaCtx *ctx) {
                 fprintf(stderr, "FAIL lmhead planted value mutant not rejected\n"); exit(1);
             }
             printf("PASS %-48s rejected planted index+value mutant\n", "k_lmhead_q4_0_b4_r128 negative check");
+
+            // 5-case winning tie suite across k_lmhead_q4_0_b1_r128, b4, and b8 (incl. adj_137_138 & edge_128_255)
+            // plus drafter top-16 exact tie checks (k_df_lmhead_q4_0_b7_topk16_r128 & k_df_topk16_s2_r128).
+            {
+                KernInfo k_b1 = get_kern(ctx, "k_lmhead_q4_0_b1_r128");
+                uint8_t *win_row = (uint8_t *)malloc(row_bytes);
+                memcpy(win_row, W + (size_t)7 * row_bytes, row_bytes);
+                float    *pv_b1 = gpu_alloc_guarded(ctx, (size_t)n_ch * 4, grd);
+                uint32_t *pi_b1 = gpu_alloc_guarded(ctx, (size_t)n_ch * 4, grd);
+                static const char *tc_names[5] = {
+                    "random_no_tie", "intra_chunk_adj_137_138", "intra_chunk_edge_128_255",
+                    "intra_chunk_3way_7_42_113", "cross_chunk_winner_5_509"
+                };
+                for (int tc = 0; tc < 5; tc++) {
+                    rand_q4_0(W, (size_t)M * (K / 32));
+                    if (tc == 1) {
+                        memcpy(W + 137U * row_bytes, win_row, row_bytes);
+                        memcpy(W + 138U * row_bytes, win_row, row_bytes);
+                    } else if (tc == 2) {
+                        memcpy(W + 128U * row_bytes, win_row, row_bytes);
+                        memcpy(W + 255U * row_bytes, win_row, row_bytes);
+                    } else if (tc == 3) {
+                        memcpy(W + 7U * row_bytes, win_row, row_bytes);
+                        memcpy(W + 42U * row_bytes, win_row, row_bytes);
+                        memcpy(W + 113U * row_bytes, win_row, row_bytes);
+                    } else if (tc == 4) {
+                        memcpy(W + 5U * row_bytes, win_row, row_bytes);
+                        memcpy(W + 509U * row_bytes, win_row, row_bytes);
+                    }
+                    struct __attribute__((packed)) { uint64_t pv, pi, w, x; uint32_t M, nc, xs, pad; } ka_b1 = {
+                        (uint64_t)pv_b1, (uint64_t)pi_b1, (uint64_t)W, (uint64_t)X, M, n_ch, xs, 0
+                    };
+                    dispatch_sync(ctx, k_b1, n_ch, 64, &ka_b1, k_b1.karg_sz);
+                    dispatch_sync(ctx, k_b4, n_ch, 64, &ka4, k_b4.karg_sz);
+                    dispatch_sync(ctx, k_b8, n_ch, 64, &ka8, k_b8.karg_sz);
+                    check_guard("k_lmhead_q4_0_b1_r128 pv", pv_b1, (size_t)n_ch * 4, grd);
+                    check_guard("k_lmhead_q4_0_b1_r128 pi", pi_b1, (size_t)n_ch * 4, grd);
+                    if (tc == 1 && (pi_b1[1] != 137u || pi4[1] != 137u || pi8[1] != 137u)) {
+                        fprintf(stderr, "FAIL %s: expected 137, got b1=%u b4=%u b8=%u\n", tc_names[tc], pi_b1[1], pi4[1], pi8[1]);
+                        exit(1);
+                    }
+                    if (tc == 2 && (pi_b1[1] != 128u || pi4[1] != 128u || pi8[1] != 128u)) {
+                        fprintf(stderr, "FAIL %s: expected 128, got b1=%u b4=%u b8=%u\n", tc_names[tc], pi_b1[1], pi4[1], pi8[1]);
+                        exit(1);
+                    }
+                    if (tc == 3 && (pi_b1[0] != 7u || pi4[0] != 7u || pi8[0] != 7u)) {
+                        fprintf(stderr, "FAIL %s: expected 7, got b1=%u b4=%u b8=%u\n", tc_names[tc], pi_b1[0], pi4[0], pi8[0]);
+                        exit(1);
+                    }
+                    if (tc == 4 && (pi_b1[0] != 5u || pi_b1[3] != 509u || pi4[0] != 5u || pi4[3] != 509u)) {
+                        fprintf(stderr, "FAIL %s: expected (5,509), got b1=(%u,%u) b4=(%u,%u)\n", tc_names[tc], pi_b1[0], pi_b1[3], pi4[0], pi4[3]);
+                        exit(1);
+                    }
+                    char tag[96];
+                    snprintf(tag, sizeof(tag), "lmhead[%s] b1==b4==b8 row0 pi", tc_names[tc]);
+                    check_bit_exact(tag, pi_b1, pi4, (size_t)n_ch * 4);
+                    check_bit_exact(tag, pi4, pi8, (size_t)4 * n_ch * 4);
+                    snprintf(tag, sizeof(tag), "lmhead[%s] b1==b4==b8 row0 pv", tc_names[tc]);
+                    check_bit_exact(tag, pv_b1, pv4, (size_t)n_ch * 4);
+                    check_bit_exact(tag, pv4, pv8, (size_t)4 * n_ch * 4);
+                }
+
+                // Drafter tie-break checks: k_df_lmhead_q4_0_b7_topk16_r128 + k_df_topk16_s2_r128
+                KernInfo k_df1 = get_kern(ctx, "k_df_lmhead_q4_0_b7_topk16_r128");
+                KernInfo k_df2 = get_kern(ctx, "k_df_topk16_s2_r128");
+                const uint32_t df_V = 256, df_nc = 2;
+                rand_q4_0(W, (size_t)df_V * (K / 32));
+                memcpy(W + 1U * row_bytes, win_row, row_bytes);
+                memcpy(W + 2U * row_bytes, win_row, row_bytes);
+                memcpy(W + 65U * row_bytes, win_row, row_bytes);
+                memcpy(W + 66U * row_bytes, win_row, row_bytes);
+                memcpy(W + 129U * row_bytes, win_row, row_bytes);
+                memcpy(W + 130U * row_bytes, win_row, row_bytes);
+                float *df_pv = gpu_alloc_guarded(ctx, (size_t)7 * df_nc * 16 * 4, grd);
+                uint32_t *df_pi = gpu_alloc_guarded(ctx, (size_t)7 * df_nc * 16 * 4, grd);
+                struct __attribute__((packed)) { uint64_t pv, pi, w, x; uint32_t M, nc, xs, pad; } dka = {
+                    (uint64_t)df_pv, (uint64_t)df_pi, (uint64_t)W, (uint64_t)X, df_V, df_nc, xs, 0
+                };
+                dispatch_sync(ctx, k_df1, df_nc, 64, &dka, k_df1.karg_sz);
+                check_guard("k_df_lmhead_q4_0_b7_topk16_r128 pv", df_pv, (size_t)7 * df_nc * 16 * 4, grd);
+                check_guard("k_df_lmhead_q4_0_b7_topk16_r128 pi", df_pi, (size_t)7 * df_nc * 16 * 4, grd);
+                if (df_pi[0] != 1u || df_pi[1] != 2u || df_pi[2] != 65u || df_pi[3] != 66u ||
+                    df_pi[16] != 129u || df_pi[17] != 130u) {
+                    fprintf(stderr, "FAIL k_df_lmhead_q4_0_b7_topk16_r128 tie order: ch0=[%u,%u,%u,%u] ch1=[%u,%u]\n",
+                            df_pi[0], df_pi[1], df_pi[2], df_pi[3], df_pi[16], df_pi[17]);
+                    exit(1);
+                }
+                printf("PASS %-48s exact tie order [1,2,65,66] & [129,130]\n", "k_df_lmhead_q4_0_b7_topk16_r128");
+
+                const uint32_t s2_N = 256;
+                float *s2_iv = gpu_alloc(ctx, (size_t)s2_N * 4);
+                uint32_t *s2_ii = gpu_alloc(ctx, (size_t)s2_N * 4);
+                float *s2_ov = gpu_alloc_guarded(ctx, 16 * 4, grd);
+                uint32_t *s2_oi = gpu_alloc_guarded(ctx, 16 * 4, grd);
+                for (uint32_t j = 0; j < s2_N; j++) { s2_iv[j] = -10.0f + 0.01f * (float)j; s2_ii[j] = 1000u + j; }
+                const uint32_t tied_pos[6] = { 1u, 2u, 33u, 34u, 65u, 129u };
+                for (int k = 0; k < 6; k++) s2_iv[tied_pos[k]] = 100.0f;
+                struct __attribute__((packed)) { uint64_t ov, oi, iv, ii; uint32_t n, p0, p1, p2; } ska = {
+                    (uint64_t)s2_ov, (uint64_t)s2_oi, (uint64_t)s2_iv, (uint64_t)s2_ii, s2_N, 0, 0, 0
+                };
+                dispatch_sync(ctx, k_df2, 1, 256, &ska, k_df2.karg_sz);
+                check_guard("k_df_topk16_s2_r128 ov", s2_ov, 16 * 4, grd);
+                check_guard("k_df_topk16_s2_r128 oi", s2_oi, 16 * 4, grd);
+                for (int k = 0; k < 6; k++) {
+                    if (s2_oi[k] != 1000u + tied_pos[k]) {
+                        fprintf(stderr, "FAIL k_df_topk16_s2_r128 tie pos %d: got %u want %u\n", k, s2_oi[k], 1000u + tied_pos[k]);
+                        exit(1);
+                    }
+                }
+                printf("PASS %-48s exact cross-wave tie order [1001,1002,1033,1034,1065,1129]\n", "k_df_topk16_s2_r128");
+                hsa_amd_memory_pool_free(pv_b1); hsa_amd_memory_pool_free(pi_b1);
+                hsa_amd_memory_pool_free(df_pv); hsa_amd_memory_pool_free(df_pi);
+                hsa_amd_memory_pool_free(s2_iv); hsa_amd_memory_pool_free(s2_ii);
+                hsa_amd_memory_pool_free(s2_ov); hsa_amd_memory_pool_free(s2_oi);
+                free(win_row);
+            }
             hsa_amd_memory_pool_free(W); hsa_amd_memory_pool_free(X);
             hsa_amd_memory_pool_free(pv4); hsa_amd_memory_pool_free(pi4);
             hsa_amd_memory_pool_free(pv1); hsa_amd_memory_pool_free(pi1);

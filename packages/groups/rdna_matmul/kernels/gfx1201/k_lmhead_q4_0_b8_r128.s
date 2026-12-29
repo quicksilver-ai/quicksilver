@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Lifted from ROCm/plasm 03a86340 (arch/gfx1201/engines/qwen4/kernels/k_lmhead_q4_0_b8_r128.asm) for gfx1201
+// Modified from ROCm/plasm 03a86340 (gfx1201 k_lmhead_q4_0_b8_r128): strict lowest-index-wins tie-break in reduction
 // Verified via plasm_isa.py + LLVM 19.1.1 (vopd_llvm19_splits=0)
 .amdgcn_target "amdgcn-amd-amdhsa--gfx1201"
 .text
@@ -415,56 +415,72 @@ k_lmhead_q4_0_b8_r128:
   v_cmp_eq_f32_e64 s29, v24, v4
   v_cmp_lt_u32_e64 s30, v32, v12
   s_and_b32 s29, s29, s30
+  s_wait_alu depctr_sa_sdst(0)
   s_or_b32 vcc_lo, vcc_lo, s29
+  s_wait_alu depctr_sa_sdst(0)
   v_cndmask_b32_e32 v4, v4, v24, vcc_lo
   v_cndmask_b32_e32 v12, v12, v32, vcc_lo
   v_cmp_gt_f32_e32 vcc_lo, v25, v5
   v_cmp_eq_f32_e64 s29, v25, v5
   v_cmp_lt_u32_e64 s30, v33, v13
   s_and_b32 s29, s29, s30
+  s_wait_alu depctr_sa_sdst(0)
   s_or_b32 vcc_lo, vcc_lo, s29
+  s_wait_alu depctr_sa_sdst(0)
   v_cndmask_b32_e32 v5, v5, v25, vcc_lo
   v_cndmask_b32_e32 v13, v13, v33, vcc_lo
   v_cmp_gt_f32_e32 vcc_lo, v26, v6
   v_cmp_eq_f32_e64 s29, v26, v6
   v_cmp_lt_u32_e64 s30, v34, v14
   s_and_b32 s29, s29, s30
+  s_wait_alu depctr_sa_sdst(0)
   s_or_b32 vcc_lo, vcc_lo, s29
+  s_wait_alu depctr_sa_sdst(0)
   v_cndmask_b32_e32 v6, v6, v26, vcc_lo
   v_cndmask_b32_e32 v14, v14, v34, vcc_lo
   v_cmp_gt_f32_e32 vcc_lo, v27, v7
   v_cmp_eq_f32_e64 s29, v27, v7
   v_cmp_lt_u32_e64 s30, v35, v15
   s_and_b32 s29, s29, s30
+  s_wait_alu depctr_sa_sdst(0)
   s_or_b32 vcc_lo, vcc_lo, s29
+  s_wait_alu depctr_sa_sdst(0)
   v_cndmask_b32_e32 v7, v7, v27, vcc_lo
   v_cndmask_b32_e32 v15, v15, v35, vcc_lo
   v_cmp_gt_f32_e32 vcc_lo, v28, v8
   v_cmp_eq_f32_e64 s29, v28, v8
   v_cmp_lt_u32_e64 s30, v36, v16
   s_and_b32 s29, s29, s30
+  s_wait_alu depctr_sa_sdst(0)
   s_or_b32 vcc_lo, vcc_lo, s29
+  s_wait_alu depctr_sa_sdst(0)
   v_cndmask_b32_e32 v8, v8, v28, vcc_lo
   v_cndmask_b32_e32 v16, v16, v36, vcc_lo
   v_cmp_gt_f32_e32 vcc_lo, v29, v9
   v_cmp_eq_f32_e64 s29, v29, v9
   v_cmp_lt_u32_e64 s30, v37, v17
   s_and_b32 s29, s29, s30
+  s_wait_alu depctr_sa_sdst(0)
   s_or_b32 vcc_lo, vcc_lo, s29
+  s_wait_alu depctr_sa_sdst(0)
   v_cndmask_b32_e32 v9, v9, v29, vcc_lo
   v_cndmask_b32_e32 v17, v17, v37, vcc_lo
   v_cmp_gt_f32_e32 vcc_lo, v30, v10
   v_cmp_eq_f32_e64 s29, v30, v10
   v_cmp_lt_u32_e64 s30, v38, v18
   s_and_b32 s29, s29, s30
+  s_wait_alu depctr_sa_sdst(0)
   s_or_b32 vcc_lo, vcc_lo, s29
+  s_wait_alu depctr_sa_sdst(0)
   v_cndmask_b32_e32 v10, v10, v30, vcc_lo
   v_cndmask_b32_e32 v18, v18, v38, vcc_lo
   v_cmp_gt_f32_e32 vcc_lo, v31, v11
   v_cmp_eq_f32_e64 s29, v31, v11
   v_cmp_lt_u32_e64 s30, v39, v19
   s_and_b32 s29, s29, s30
+  s_wait_alu depctr_sa_sdst(0)
   s_or_b32 vcc_lo, vcc_lo, s29
+  s_wait_alu depctr_sa_sdst(0)
   v_cndmask_b32_e32 v11, v11, v31, vcc_lo
   v_cndmask_b32_e32 v19, v19, v39, vcc_lo
   ds_store_b32 v3, v4
