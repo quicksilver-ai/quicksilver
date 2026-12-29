@@ -1073,6 +1073,29 @@ class PackageArguments(unittest.TestCase):
                 self.call(command, "typo", reject=True)
         self.assertEqual(asked, ["typo", "typo"])
 
+    def test_install_of_a_new_package_moves_no_other(self):
+        """Not even when the new package builds, which installs the whole section again."""
+        spec = self.git_package("kept", self.declared("  kind: lib\n", "kept"))
+        url, _, old = spec[4:].rpartition("@")
+        repo = self.root/"kept"
+        subprocess.run(["git", "branch", "-M", "main"], cwd=repo, check=True)
+        self.manifest.write_text(self.manifest.read_text()+f"libs:\n  kept:\n    source: git\n    url: {url}\n    rev: main\n")
+        self.call("lock")
+        (repo/"src.txt").write_text("moved\n")
+        ident = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
+        subprocess.run(["git", *ident, "commit", "-qam", "moved"], cwd=repo, check=True)
+        for name, extra in (("plain", ""), ("builds", self.BUILD)):
+            with self.subTest(name=name):
+                new = self.git_package(name, self.declared("  kind: lib\n", name, extra))
+                if extra:
+                    self.call("approve", new)
+                r = self.call("install", new)
+                self.assertEqual("switching section" in r.stderr, bool(extra), r.stderr)
+                self.assertTrue((self.project/".quickpack/libs"/name/("built/out.txt" if extra else "src.txt")).is_file())
+                self.assertIn(f"commit: {old}",(self.project/"quickpack.lock").read_text())
+                self.assertEqual((self.project/".quickpack/libs/kept/src.txt").read_text(), "kept\n")
+        self.call("install", "--frozen")
+
     def test_install_without_a_name_resolves_nothing(self):
         """Only a package named on the command line is looked up; a new entry in the manifest needs `qpk lock`."""
         spec = self.git_package("moving", self.declared("  kind: lib\n", "moving")).rpartition("@")[0]
