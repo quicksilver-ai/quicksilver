@@ -6,7 +6,7 @@
 //! - core types (`src/types.zig`) and runtime backends (`src/backend/metal.zig`, `src/backend/cuda.zig`);
 //! - Metal unit catalog and host AOT precompiler (`src/metal_units.zig`, `scripts/qs_aot.zig`);
 //! - fusion contract and zero-overhead verification (`packages/groups/fusion/src/contract.zig`,
-//!   `packages/groups/fusion_zero_overhead_check.zig`).
+//!   `tools/fusion_zero_overhead_check.zig`).
 //!
 //! Invariants:
 //! - `MathMode` has NO `relaxed` variant (deleted under D3). Integer value `2` is permanently

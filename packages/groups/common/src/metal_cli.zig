@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Single owner of Apple Metal SDK resolution (`-isysroot <sdk_path>`) and `metal` compiler
 //! command-line construction across Quicksilver (`scripts/qs_aot.zig`,
-//! `packages/groups/fusion_zero_overhead_check.zig`, `packages/groups/common/src/validators.zig`,
+//! `tools/fusion_zero_overhead_check.zig`, `packages/groups/common/src/validators.zig`,
 //! and `qs-kg-validate` for `scripts/check-kernel-groups-aot.sh`).
 //!
 //! Every `metal` invocation must name the verified macOS SDK via `-isysroot <sdk_path>` so AIR
