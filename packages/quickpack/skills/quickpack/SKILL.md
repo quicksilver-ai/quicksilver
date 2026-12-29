@@ -53,7 +53,7 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
 `qpk` supports first-class monorepo package extraction and npm-style SemVer 2.0 version ranges across `qpk add`, `qpk install`, `qpk update`, `qpk list`/`qpk status`, `quickpack.yaml`, and `quickpack.lock`:
 
 - **Monorepo `//` shorthand & `--subdir` / `subdir:`**:
-  - `qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsyaml@main`
+  - `qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsyaml` (without a ref: the commit that `qpk` was built from; `@main` is refused, because a branch is not signed)
   - `qpk add git:https://host/org/repo.git//sub/pkg@v1.0`
   - `qpk add https://releases.example/monorepo.tar.gz//packages/pkg#sha256=<hex>`
   - Or pass explicit `--subdir <path>` and `--version <range>` flags to `qpk add`.

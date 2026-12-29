@@ -26,7 +26,9 @@ import json
 import os
 from pathlib import Path
 import platform
+import pty
 import re
+import select
 import shutil
 import stat
 import struct
@@ -35,6 +37,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -667,11 +670,12 @@ def main():
                 text=True,
             )
         assert r_ssh_v.returncode == 0, f"ssh-keygen verify failed: {r_ssh_v.stdout}\n{r_ssh_v.stderr}"
-        # Verify LICENSE, NOTICE, and CITATIONS.md included inside source tarball
+        # The source archive has LICENSE and NOTICE of the top folder. It does not have the generated
+        # CITATIONS.md of the top folder, because a git install of the same commit does not copy it.
         with tarfile.open(rel_a["assets"]["pkg-a-0.1.0-source.tar.gz"], "r:gz") as tf:
             names = [m.name.lstrip("./") for m in tf.getmembers()]
-            assert "LICENSE" in names and "NOTICE" in names and "CITATIONS.md" in names and "quickpack.yaml" in names, names
-        print("PASS T1e: OpenSSL PEM refused on third-party repo; OpenSSH publish with SSH-signed tag, LICENSE/NOTICE/CITATIONS.md, release.json, release.pub, SHA256SUMS.sig")
+            assert "LICENSE" in names and "NOTICE" in names and "CITATIONS.md" not in names and "quickpack.yaml" in names, names
+        print("PASS T1e: OpenSSL PEM refused on third-party repo; OpenSSH publish with SSH-signed tag, LICENSE/NOTICE, release.json, release.pub, SHA256SUMS.sig")
 
         # ── T3a: already-public version refused ──
         r_dup = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-a"], cwd=repo_dir, env=base_env, check=False)
@@ -2368,6 +2372,432 @@ def main():
                 f.write(orig_sig)
 
         print("PASS T15i (#1641 item 1 + #1550): official pin immutability, SSH config/trust lifecycle, --trust-publisher, dual-fingerprint mismatch, missing ssh-keygen, --from-source signature enforcement, and source-archive kind/binary refusal")
+
+        # ── T15k (#1550): a known publisher's files come only from a signed release or a named commit ──
+        def t15k_env(who, home=None):
+            env = c_env.copy()
+            for name in ("QPK_RELEASE_KEY_SHA256", "QPK_RELEASE_KEY"):
+                env.pop(name, None)
+            env["HOME"] = os.path.join(work, f"t15k-{who}")
+            env["XDG_CONFIG_HOME"] = os.path.join(work, f"t15k-{who}", "xdg")
+            env["QUICKPACK_HOME"] = os.path.join(work, f"t15k-{home or who}-store")
+            os.makedirs(env["XDG_CONFIG_HOME"], exist_ok=True)
+            return env
+
+        def t15k_project(name, *lines):
+            project = os.path.join(work, f"consumer-t15k-{name}")
+            os.makedirs(project)
+            with open(os.path.join(project, "quickpack.yaml"), "w") as f:
+                f.write("package:\n  name: consumer\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  dep:\n")
+                f.writelines(f"    {line}\n" for line in lines)
+            return project
+
+        def t15k_refused(project, env, *expect, flags=()):
+            r = run_cmd([qpk, "lock", "--endpoint", "cpu", *flags], cwd=project, env=env, check=False)
+            assert r.returncode != 0 and not os.path.exists(os.path.join(project, "quickpack.lock")), r.stderr
+            for text in ("refusing 'dep' from 'demo/monorepo'", *expect):
+                assert text in r.stderr, (project, text, r.stderr)
+
+        known, unknown = t15k_env("known"), t15k_env("unknown")
+        run_cmd([qpk, "trust", "add", "demo", ssh_sign_pub], env=known)
+        branch = run_cmd(["git", "--git-dir", remote_dir, "symbolic-ref", "--short", "HEAD"]).stdout.strip()
+        branch_head = run_cmd(["git", "--git-dir", remote_dir, "rev-parse", "HEAD"]).stdout.strip()
+        by_repo = ("source: github", "repo: demo/monorepo")
+        by_url = ("source: git", "url: https://github.com/demo/monorepo.git")
+        tag = "pkg-tagonly-v0.1.0"
+        subdir = "subdir: packages/pkg-tagonly"
+        no_release = (f"'{tag}' has no public release", f"rev: {tagonly_head}")
+        not_signed = ("is not a signed release", f"rev: {branch_head}")
+        with_files = ("cannot be used with `files:`", f"rev: {tagonly_head}")
+        for name, lines, expect in (
+            ("rev-tag", (*by_repo, subdir, f"rev: {tag}"), no_release),
+            ("tag", (*by_repo, subdir, f"tag: {tag}"), no_release),
+            ("branch", (*by_repo, subdir, f"rev: {branch}"), not_signed),
+            ("no-ref", (*by_repo, subdir), not_signed),
+            ("files", (*by_repo, f"tag: {tag}", "files: [packages/pkg-tagonly, LICENSE]"), with_files),
+            ("url-tag", (*by_url, subdir, f"tag: {tag}"), no_release),
+            ("url-branch", (*by_url, subdir, f"rev: {branch}"), not_signed),
+        ):
+            project = t15k_project(name, *lines)
+            t15k_refused(project, known, *expect)
+            # An unknown publisher works as before, and its lock keeps installing after the key is known.
+            run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=project, env=unknown)
+            before = open(os.path.join(project, "quickpack.lock")).read()
+            run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=project, env=known)
+            run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=project, env=known)
+            assert open(os.path.join(project, "quickpack.lock")).read() == before, name
+
+        # The name of the dependency selects the tags of a range, so this one is called pkg-tagonly.
+        def t15k_range(name):
+            project = t15k_project(name, *by_repo, subdir, 'version: "^0.1.0"')
+            path = os.path.join(project, "quickpack.yaml")
+            text = open(path).read()
+            with open(path, "w") as f:
+                f.write(text.replace("  dep:\n", "  pkg-tagonly:\n"))
+            return project
+
+        def t15k_range_refused(project, env, *expect, flags=()):
+            r = run_cmd([qpk, "lock", "--endpoint", "cpu", *flags], cwd=project, env=env, check=False)
+            assert r.returncode != 0, r.stderr
+            for text in ("refusing 'pkg-tagonly' from 'demo/monorepo'", f"rev: {tagonly_head}", *expect):
+                assert text in r.stderr, (project, text, r.stderr)
+
+        t15k_filled = t15k_range("range-unknown")
+        run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=t15k_filled, env=unknown)
+        t15k_new = t15k_range("range")
+        t15k_range_refused(t15k_new, known, "has no public release")
+        # The same with a store that already holds the files, so the result is the same on every machine.
+        filled = {**t15k_env("known", home="unknown")}
+        t15k_range_refused(t15k_new, filled, "has no public release")
+        t15k_range_refused(t15k_new, {**known, "QPK_GITHUB_API_URL": "off"}, "QPK_GITHUB_API_URL=off")
+        t15k_range_refused(t15k_new, unknown, "has no public release", flags=("--trust-publisher", f"demo={ssh_sign_fp}"))
+        # `qpk update` looks for a new version, so an old lock does not help.
+        r_update = run_cmd([qpk, "update", "--endpoint", "cpu"], cwd=t15k_filled, env=known, check=False)
+        assert r_update.returncode != 0 and "refusing 'pkg-tagonly'" in r_update.stderr, r_update.stderr
+        state.releases[tag] = {"isDraft": False, "prerelease": False, "targetCommitish": tagonly_head, "assets": {}}
+        try:
+            t15k_range_refused(t15k_new, known, "without release.json or SHA256SUMS")
+        finally:
+            state.releases.pop(tag)
+
+        # What stays allowed: a named commit, and the signed release behind a tag, also by its git URL.
+        project = t15k_project("commit", *by_repo, subdir, f"rev: {tagonly_head}")
+        run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=project, env=known)
+        run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=project, env=known)
+        for name, source in (("signed", by_repo), ("url-signed", by_url)):
+            project = t15k_project(name, *source, "subdir: packages/pkg-prebuilt", "tag: pkg-prebuilt-v0.1.0")
+            run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=project, env=known)
+            lock_text = open(os.path.join(project, "quickpack.lock")).read()
+            assert "tag: pkg-prebuilt-v0.1.0" in lock_text and "archive_sha256:" in lock_text, lock_text
+            run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=project, env=known)
+            assert os.path.isfile(os.path.join(project, ".quickpack/libs/dep/origin.txt")), name
+        print("PASS T15k (#1550): a known publisher needs a signed release or a named commit; unknown publishers and existing locks work as before")
+
+        # ── T15l (#1550): files that are already there serve a dependency only if it could fetch them itself ──
+        pdir_two = os.path.join(repo_dir, "packages/pkg-two")
+        os.makedirs(pdir_two)
+        two_heads = {}
+        for ver in ("0.1.0", "0.1.1"):
+            with open(os.path.join(pdir_two, "quickpack.yaml"), "w") as f:
+                f.write(f"package:\n  name: pkg-two\n  version: {ver}\n  license: Apache-2.0\n")
+            run_cmd(["git", "add", "-A"], cwd=repo_dir)
+            run_cmd(["git", "commit", "-m", f"add pkg-two {ver}"], cwd=repo_dir)
+            run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
+            two_heads[ver] = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
+        two_old = "pkg-two-v0.1.0"
+        run_cmd(["git", "tag", two_old, two_heads["0.1.0"]], cwd=repo_dir)
+        run_cmd(["git", "push", "origin", f"refs/tags/{two_old}"], cwd=repo_dir)
+        run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-two", "--sign-key", ssh_sign_priv], cwd=repo_dir, env=base_env)
+        signed_tag = "pkg-prebuilt-v0.1.0"
+        signed_head = run_cmd(["git", "rev-parse", f"{signed_tag}^{{commit}}"], cwd=repo_dir).stdout.strip()
+
+        def t15l_edge(pkg, ref):
+            return f"  {pkg}:\n    source: github\n    repo: demo/monorepo\n    subdir: packages/{pkg}\n    {ref}\n"
+
+        def t15l_write(folder, name, libs):
+            os.makedirs(folder, exist_ok=True)
+            with open(os.path.join(folder, "quickpack.yaml"), "w") as f:
+                f.write(f"package:\n  name: {name}\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n{libs}")
+
+        def t15l_project(case, *edges):
+            """A project with one local package per edge; each package has that edge as its dependency."""
+            project = os.path.join(work, f"consumer-t15l-{case}")
+            libs = ""
+            for i, edge in enumerate(edges):
+                folder = os.path.join(work, f"t15l-{case}-{i}")
+                t15l_write(folder, f"local-{i}", edge)
+                libs += f"  local-{i}:\n    source: path\n    path: {folder}\n"
+            t15l_write(project, "consumer", libs)
+            return project
+
+        def t15l_lock_text(project):
+            with open(os.path.join(project, "quickpack.lock")) as f:
+                return f.read()
+
+        def t15l_run(project, env, *args, refused=None):
+            r = run_cmd([qpk, *args, "--endpoint", "cpu"], cwd=project, env=env, check=False)
+            if refused is None:
+                assert r.returncode == 0, (project, args, r.stderr)
+            else:
+                assert r.returncode != 0 and all(text in r.stderr for text in refused), (project, args, refused, r.returncode, r.stderr)
+            return r
+
+        fails = []
+
+        def t15l_case(name, check):
+            try:
+                check()
+            except AssertionError as err:
+                fails.append(name)
+                print(f"FAIL T15l {name}: {str(err)[-1500:]}")
+
+        named, ranged = t15l_edge("pkg-tagonly", f"rev: {tagonly_head}"), t15l_edge("pkg-tagonly", 'version: "^0.1.0"')
+        no_signed = ("refusing 'pkg-tagonly' from 'demo/monorepo'", f"rev: {tagonly_head}")
+
+        # The same two edges in both orders: neither order may take the git files for the range.
+        def same_pass(order):
+            edges = (named, ranged) if order == "named-first" else (ranged, named)
+            project = t15l_project(f"pass-{order}", *edges)
+            t15l_run(project, known, "lock", refused=no_signed)
+            t15l_run(project, unknown, "lock")
+
+        # With a signed release both orders take it, and the lock says so.
+        def same_pass_signed(order):
+            edges = [t15l_edge("pkg-prebuilt", f"rev: {signed_head}"), t15l_edge("pkg-prebuilt", 'version: "^0.1.0"')]
+            project = t15l_project(f"signed-{order}", *(edges if order == "named-first" else edges[::-1]))
+            t15l_run(project, known, "lock")
+            text = t15l_lock_text(project)
+            assert f"tag: {signed_tag}" in text and text.count("archive_sha256:") == 1, text
+            t15l_run(project, known, "install", "--frozen")
+
+        for order in ("named-first", "range-first"):
+            t15l_case(f"same pass, {order}", lambda o=order: same_pass(o))
+            t15l_case(f"same pass with a signed release, {order}", lambda o=order: same_pass_signed(o))
+
+        # The user's own manifest names the commit for every dependency on that repository.
+        def own_manifest():
+            project = t15l_project("own", ranged)
+            with open(os.path.join(project, "quickpack.yaml"), "a") as f:
+                f.write(named)
+            t15l_run(project, known, "lock")
+
+        t15l_case("commit in the user's manifest", own_manifest)
+
+        # An earlier pass fetched the old version from git for the edge that names it. The next pass moves
+        # the range to that version, whose release is not signed.
+        def earlier_pass():
+            project = t15l_project("restart", t15l_edge("pkg-two", 'version: "^0.1.0"'), t15l_edge("pkg-two", f"rev: {two_heads['0.1.0']}"))
+            state.releases[two_old] = {"isDraft": False, "prerelease": False, "targetCommitish": two_heads["0.1.0"], "assets": {}}
+            try:
+                t15l_run(project, known, "lock", refused=("refusing 'pkg-two' from 'demo/monorepo'", f"rev: {two_heads['0.1.0']}"))
+            finally:
+                state.releases.pop(two_old)
+
+        t15l_case("files of an earlier pass", earlier_pass)
+
+        # A package that a partial run keeps: its files came from git before the publisher was known.
+        def kept_package():
+            project = t15l_project("kept", ranged)
+            t15l_run(project, unknown, "lock")
+            t15l_run(project, unknown, "install")
+            before = t15l_lock_text(project)
+            other = os.path.join(work, "t15l-kept-new")
+            t15l_write(other, "local-new", ranged)
+            t15l_run(project, known, "add", "--name", "local-new", other, refused=no_signed)
+            assert t15l_lock_text(project) == before
+            t15l_run(project, known, "install", "--frozen")
+
+        t15l_case("kept package", kept_package)
+
+        # The signed release holds the same files as the kept package, so it can serve the new edge.
+        def kept_package_signed():
+            project = t15l_project("kept-signed", t15l_edge("pkg-prebuilt", f"rev: {signed_head}"))
+            t15l_run(project, known, "install")
+            before = t15l_lock_text(project)
+            other = os.path.join(work, "t15l-kept-signed-new")
+            t15l_write(other, "local-new", t15l_edge("pkg-prebuilt", 'version: "^0.1.0"'))
+            r = t15l_run(project, known, "add", "--name", "local-new", other)
+            assert "pkg-prebuilt" in before and "local-new" in t15l_lock_text(project), r.stderr
+            t15l_run(project, known, "install", "--frozen")
+
+        t15l_case("kept package with a signed release", kept_package_signed)
+
+        # The same, but the signed release is a closure, so it holds other files than the package folder.
+        pdir_three = os.path.join(repo_dir, "packages/pkg-three")
+        os.makedirs(pdir_three)
+        with open(os.path.join(pdir_three, "quickpack.yaml"), "w") as f:
+            f.write("package:\n  name: pkg-three\n  version: 0.1.0\n  license: Apache-2.0\n")
+        pdir_four = os.path.join(repo_dir, "packages/pkg-four")
+        os.makedirs(pdir_four)
+        with open(os.path.join(pdir_four, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n  name: pkg-four\n  version: 0.1.0\n  license: Apache-2.0\n"
+                "entrypoints:\n  default:\n    library: built/out.txt\n    symbol: demo_init\n"
+                "    build: mkdir -p built && echo built > built/out.txt\n"
+            )
+        run_cmd(["git", "add", "-A"], cwd=repo_dir)
+        run_cmd(["git", "commit", "-m", "add pkg-three and pkg-four"], cwd=repo_dir)
+        run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
+        three_head = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
+        run_cmd(["git", "tag", "pkg-four-v0.1.0", three_head], cwd=repo_dir)
+        run_cmd(["git", "push", "origin", "refs/tags/pkg-four-v0.1.0"], cwd=repo_dir)
+        three_tar = os.path.join(work, "pkg-three-0.1.0-source.tar.gz")
+        run_cmd(["tar", "-C", repo_dir, "-czf", three_tar, "LICENSE", "packages/pkg-three"])
+        run_cmd(
+            [qpk, "publish", "--apply", "--yes", "--package", "pkg-three", "--source-archive", three_tar, "--sign-key", ssh_sign_priv],
+            cwd=repo_dir, env=base_env,
+        )
+
+        def kept_package_other_files():
+            project = t15l_project("kept-other", t15l_edge("pkg-three", f"rev: {three_head}"))
+            t15l_run(project, known, "install")
+            before = t15l_lock_text(project)
+            other = os.path.join(work, "t15l-kept-other-new")
+            t15l_write(other, "local-new", t15l_edge("pkg-three", 'version: "^0.1.0"'))
+            add = ("add", "--name", "local-new", other)
+            r = t15l_run(project, known, *add, refused=("'pkg-three' in 'local-new' needs the signed release", three_head))
+            assert t15l_lock_text(project) == before and "archive_sha256:" not in before
+            t15l_run(project, known, "install", "--frozen")
+            # The printed steps, and nothing else.
+            assert "run the same `qpk add` again with `--no-install`, then `qpk lock` and `qpk install`." in r.stderr, r.stderr
+            t15l_run(project, known, *add, "--no-install")
+            t15l_run(project, known, "lock")
+            t15l_run(project, known, "install")
+            assert "tag: pkg-three-v0.1.0" in t15l_lock_text(project) and "archive_sha256:" in t15l_lock_text(project)
+            t15l_run(project, known, "verify")
+
+        t15l_case("kept package, signed release with other files", kept_package_other_files)
+
+        # The same stop in `qpk update <name>`, whose way out is another one.
+        def kept_package_update():
+            project = t15l_project("kept-update", t15l_edge("pkg-three", f"rev: {three_head}"), t15l_edge("pkg-prebuilt", 'version: "^0.1.0"'))
+            t15l_run(project, known, "lock")
+            t15l_run(project, known, "install")
+            t15l_write(os.path.join(work, "t15l-kept-update-1"), "local-1", t15l_edge("pkg-three", 'version: "^0.1.0"'))
+            before = t15l_lock_text(project)
+            needs = "'pkg-three' in 'local-1' needs the signed release"
+            t15l_run(project, known, "update", "local-1", refused=(needs, "run `qpk update` without a name."))
+            t15l_run(project, known, "lock", "local-1", refused=(needs, "run `qpk lock` without a name, then `qpk install`."))
+            for step in ("update", "lock"):
+                with open(os.path.join(project, "quickpack.lock"), "w") as f:
+                    f.write(before)
+                t15l_run(project, known, step)
+                assert "tag: pkg-three-v0.1.0" in t15l_lock_text(project), step
+                t15l_run(project, known, "install")
+            t15l_run(project, known, "install", "--frozen")
+
+        t15l_case("kept package in an update", kept_package_update)
+
+        def kept_package_approve():
+            project = t15l_project("kept-approve", t15l_edge("pkg-three", f"rev: {three_head}"))
+            t15l_run(project, known, "install")
+            other = os.path.join(work, "t15l-kept-approve-new")
+            t15l_write(other, "local-new", t15l_edge("pkg-three", 'version: "^0.1.0"'))
+            r = t15l_run(project, known, "approve", f"path:{other}", refused=("needs the signed release",))
+            steps = re.findall(r"`(qpk [^`]+)`", r.stderr)
+            assert steps == [f"qpk add --no-install path:{other}", "qpk lock", "qpk install"], r.stderr
+            for step in steps:
+                t15l_run(project, known, *step.split()[1:])
+            assert "tag: pkg-three-v0.1.0" in t15l_lock_text(project)
+
+        t15l_case("kept package in an approval", kept_package_approve)
+
+        # A weight that a model already brought in, at a commit from git.
+        def kept_weight():
+            model = os.path.join(work, "t15l-kept-weight-model")
+            t15l_write(model, "model", t15l_edge("pkg-three", f"rev: {three_head}"))
+            with open(os.path.join(model, "quickpack.yaml")) as f:
+                text = f.read()
+            with open(os.path.join(model, "quickpack.yaml"), "w") as f:
+                f.write(text.replace("libs:\n", "weights:\n"))
+            project = os.path.join(work, "consumer-t15l-kept-weight")
+            os.makedirs(project)
+            path = os.path.join(project, "quickpack.yaml")
+            with open(path, "w") as f:
+                f.write(
+                    "package:\n  name: consumer\n  version: 0.1.0\n  license: Apache-2.0\n"
+                    f"models:\n  model:\n    source: path\n    path: {model}\nweights:\n"
+                    + t15l_edge("pkg-three", 'version: "^0.1.0"') + "    optional: true\n"
+                )
+            t15l_run(project, known, "lock")
+            t15l_run(project, known, "install")
+            weight = ("install", "--weight", "pkg-three")
+            t15l_run(project, known, *weight, refused=(
+                f"needs the signed release, which holds other files than the installed package at commit {three_head}",
+                "declare 'pkg-three' in quickpack.yaml with `rev:` set to that commit, then run the same command again.",
+            ))
+            with open(path) as f:
+                text = f.read()
+            with open(path, "w") as f:
+                f.write(text.replace('version: "^0.1.0"', f"rev: {three_head}"))
+            t15l_run(project, known, *weight)
+
+        t15l_case("kept weight", kept_weight)
+
+        # A yes at the trust prompt counts for other packages from the next command. The first package has
+        # a lock record, so nothing asks about its publisher before the prompt.
+        def on_terminal(project, env, *args):
+            master, slave = pty.openpty()
+            proc = subprocess.Popen([qpk, *args, "--endpoint", "cpu"], cwd=project, env=env, stdin=slave, stdout=slave, stderr=slave)
+            os.close(slave)
+            said, answered, deadline = b"", False, time.monotonic() + 300
+            while time.monotonic() < deadline:
+                if select.select([master], [], [], 0.2)[0]:
+                    try:
+                        chunk = os.read(master, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    said += chunk
+                    if not answered and b"Trust publisher 'demo'" in said and b"[y/N]" in said:
+                        os.write(master, b"y\n")
+                        answered = True
+                elif proc.poll() is not None:
+                    break
+            else:
+                proc.kill()
+            os.close(master)
+            return proc.wait(timeout=60), said.decode("utf-8", "replace"), answered
+
+        def prompt_in_both_orders():
+            results = []
+            for order in ("signed-first", "signed-last"):
+                env = t15k_env(f"prompt-{order}")
+                signed, plain = t15l_edge("pkg-prebuilt", 'version: "^0.1.0"'), ranged
+                project = t15l_project(f"prompt-{order}", signed)
+                t15l_run(project, env, "lock")
+                plain_dir = os.path.join(work, f"t15l-prompt-{order}-plain")
+                t15l_write(plain_dir, "plain", plain)
+                path = os.path.join(project, "quickpack.yaml")
+                with open(path) as f:
+                    head, first = f.read().split("libs:\n")
+                second = f"  plain:\n    source: path\n    path: {plain_dir}\n"
+                with open(path, "w") as f:
+                    f.write(head + "libs:\n" + (second + first if order == "signed-first" else first + second))
+                rc, said, answered = on_terminal(project, env, "lock")
+                assert answered, said
+                assert rc == 0, (order, said)
+                results.append(sorted(re.findall(r"^\s+(?:commit|tag|archive_sha256): .*$", t15l_lock_text(project), re.M)))
+                # The next command knows the publisher.
+                t15l_run(project, env, "update", refused=no_signed)
+            assert results[0] == results[1], results
+
+        t15l_case("a yes at the trust prompt, both orders", prompt_in_both_orders)
+
+        # `qpk approve` gives no permit for files that one of the dependencies may not have.
+        def approve(order):
+            edges = [t15l_edge("pkg-four", f"rev: {three_head}"), t15l_edge("pkg-four", 'version: "^0.1.0"')]
+            inner = ""
+            for i, edge in enumerate(edges if order == "named-first" else edges[::-1]):
+                folder = os.path.join(work, f"t15l-approve-{order}-part-{i}")
+                t15l_write(folder, f"part-{i}", edge)
+                inner += f"  part-{i}:\n    source: path\n    path: {folder}\n"
+            project = t15l_project(f"approve-{order}", inner)
+            t15l_run(project, unknown, "lock")
+            t15l_run(project, known, "approve", "--update", "local-0", refused=("refusing 'pkg-four' from 'demo/monorepo'",))
+            t15l_run(project, unknown, "approve", "--update", "local-0")
+
+        for order in ("named-first", "range-first"):
+            t15l_case(f"approve, {order}", lambda o=order: approve(o))
+
+        # Without the lock's digest the store must not serve the range either.
+        def stored():
+            project = t15k_range("store-pinned")
+            path = os.path.join(project, "quickpack.yaml")
+            with open(path) as f:
+                text = f.read()
+            with open(path, "w") as f:
+                f.write(text.replace('version: "^0.1.0"', f"rev: {tagonly_head}"))
+            t15l_run(project, known, "lock")
+            with open(path, "w") as f:
+                f.write(text)
+            t15l_run(project, known, "lock", refused=no_signed)
+
+        t15l_case("files in the shared store", stored)
+
+        assert not fails, f"T15l failed: {fails}"
+        print("PASS T15l (#1550): reused files meet the rule of each dependency, in every order")
 
         # ── T16 (#1808): Auto-built source archive passes same ODB comparison as --source-archive ──
         # In-tree `.gitattributes` `export-ignore` and `export-subst` must fail closed BEFORE
