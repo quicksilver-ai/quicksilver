@@ -636,8 +636,9 @@ pub const BuildCommandView = union(enum) {
 };
 
 /// What a manifest text is for. The fingerprint text is part of every lock: it never changes, also
-/// where the parser would refuse it.
-pub const TextUse = enum { file, fingerprint };
+/// where the parser would refuse it. `generated` is for a manifest that qpk writes into a package. The
+/// digest of the package covers it, so it never gets a key that it did not have, also where `file` does.
+pub const TextUse = enum { file, generated, fingerprint };
 
 /// Owned single build command: either a legacy shell string or an explicit argument vector.
 pub const BuildCommand = union(enum) {
@@ -716,7 +717,7 @@ pub const BuildCommand = union(enum) {
                 for (args, 0..) |arg, i| {
                     if (i > 0) try w.writeAll(", ");
                     switch (use) {
-                        .file => try qsyaml.writeFlowScalar(w, arg),
+                        .file, .generated => try qsyaml.writeFlowScalar(w, arg),
                         .fingerprint => try qsyaml.writeScalar(w, arg),
                     }
                 }
@@ -925,28 +926,28 @@ pub const EntrypointSpec = struct {
     symbol: ?[]u8 = null,
     shutdown_symbol: ?[]u8 = null,
     build: ?BuildSpec = null,
+    /// `target` and `arch` are the person's own notes: qpk only keeps them.
+    target: ?[]u8 = null,
+    arch: ?[]u8 = null,
 
     pub fn deinit(self: *EntrypointSpec, a: Allocator) void {
         a.free(self.library);
         if (self.symbol) |s| a.free(s);
         if (self.shutdown_symbol) |s| a.free(s);
         if (self.build) |*b| b.deinit(a);
+        if (self.target) |s| a.free(s);
+        if (self.arch) |s| a.free(s);
     }
 
-    pub fn clone(self: *const EntrypointSpec, a: Allocator) !EntrypointSpec {
-        const lib_d = try a.dupe(u8, self.library);
-        errdefer a.free(lib_d);
-        const sym_d = if (self.symbol) |s| try a.dupe(u8, s) else null;
-        errdefer if (sym_d) |s| a.free(s);
-        const shut_d = if (self.shutdown_symbol) |s| try a.dupe(u8, s) else null;
-        errdefer if (shut_d) |s| a.free(s);
-        const build_d = if (self.build) |*b| try b.clone(a) else null;
-        return .{
-            .library = lib_d,
-            .symbol = sym_d,
-            .shutdown_symbol = shut_d,
-            .build = build_d,
-        };
+    pub fn clone(self: *const EntrypointSpec, a: Allocator) Allocator.Error!EntrypointSpec {
+        var out: EntrypointSpec = .{ .library = try a.dupe(u8, self.library) };
+        errdefer out.deinit(a);
+        if (self.symbol) |s| out.symbol = try a.dupe(u8, s);
+        if (self.shutdown_symbol) |s| out.shutdown_symbol = try a.dupe(u8, s);
+        if (self.build) |*b| out.build = try b.clone(a);
+        if (self.target) |s| out.target = try a.dupe(u8, s);
+        if (self.arch) |s| out.arch = try a.dupe(u8, s);
+        return out;
     }
 
     /// Clones the entrypoint and expands `{ext}` in `library` for required target `os_name`.
@@ -955,19 +956,12 @@ pub const EntrypointSpec = struct {
         a: Allocator,
         os_name: []const u8,
     ) (Allocator.Error || error{UnsupportedTargetOs})!EntrypointSpec {
-        const lib_d = try resolveLibraryPathAlloc(a, self.library, os_name);
-        errdefer a.free(lib_d);
-        const sym_d = if (self.symbol) |s| try a.dupe(u8, s) else null;
-        errdefer if (sym_d) |s| a.free(s);
-        const shut_d = if (self.shutdown_symbol) |s| try a.dupe(u8, s) else null;
-        errdefer if (shut_d) |s| a.free(s);
-        const build_d = if (self.build) |*b| try b.clone(a) else null;
-        return .{
-            .library = lib_d,
-            .symbol = sym_d,
-            .shutdown_symbol = shut_d,
-            .build = build_d,
-        };
+        const library = try resolveLibraryPathAlloc(a, self.library, os_name);
+        errdefer a.free(library);
+        var out = try self.clone(a);
+        a.free(out.library);
+        out.library = library;
+        return out;
     }
 };
 
@@ -1181,8 +1175,8 @@ pub fn parseEntrypointsMap(a: Allocator, src_map: *const qsyaml.Map, dst: *Entry
             var tmp_b = b.*;
             tmp_b.deinit(a);
         };
-        _ = ep_tbl.getOptionalString("target", null) catch return error.InvalidEntrypoint;
-        _ = ep_tbl.getOptionalString("arch", null) catch return error.InvalidEntrypoint;
+        const target_opt = ep_tbl.getOptionalString("target", null) catch return error.InvalidEntrypoint;
+        const arch_opt = ep_tbl.getOptionalString("arch", null) catch return error.InvalidEntrypoint;
 
         const ep_key = try a.dupe(u8, ep_name);
         errdefer a.free(ep_key);
@@ -1192,12 +1186,18 @@ pub fn parseEntrypointsMap(a: Allocator, src_map: *const qsyaml.Map, dst: *Entry
         errdefer if (sym_d) |s| a.free(s);
         const shut_d = if (shut_opt) |sh| try a.dupe(u8, sh) else null;
         errdefer if (shut_d) |s| a.free(s);
+        const target_d = if (target_opt) |s| try a.dupe(u8, s) else null;
+        errdefer if (target_d) |s| a.free(s);
+        const arch_d = if (arch_opt) |s| try a.dupe(u8, s) else null;
+        errdefer if (arch_d) |s| a.free(s);
 
         try dst.put(a, ep_key, .{
             .library = lib_d,
             .symbol = sym_d,
             .shutdown_symbol = shut_d,
             .build = build_d,
+            .target = target_d,
+            .arch = arch_d,
         });
     }
 }
@@ -1249,6 +1249,13 @@ pub fn writeSortedEntrypoints(
             const sub_indent = try std.fmt.allocPrint(allocator, "{s}    ", .{base_indent});
             defer allocator.free(sub_indent);
             try bc.writeYamlField(w, sub_indent, "build", use);
+        }
+        if (use != .file) continue;
+        for ([_]struct { []const u8, ?[]const u8 }{ .{ "target", spec.target }, .{ "arch", spec.arch } }) |note| {
+            const value = note[1] orelse continue;
+            try w.print("{s}    {s}: ", .{ base_indent, note[0] });
+            try qsyaml.writeScalar(w, value);
+            try w.writeByte('\n');
         }
     }
 }
@@ -1479,7 +1486,10 @@ pub const DepSpec = struct {
     /// Set by `dep_manifest.bindToPackage`: a file that the package names and has, but that qpk
     /// cannot use. It is an error only if this dependency is installed.
     unusable_file: ?UnusableFile = null,
+    /// For display.
     size: ?[]u8 = null,
+    /// The number, if the entry has one: `size` is rounded then.
+    size_bytes: ?u64 = null,
     citation: ?[]u8 = null,
     bibtex: ?[]u8 = null,
     endpoints: std.ArrayListUnmanaged([]u8) = .empty,
@@ -1530,6 +1540,7 @@ pub const DepSpec = struct {
             .optional = self.optional,
             .source_only = self.source_only,
             .path_anchored = self.path_anchored,
+            .size_bytes = self.size_bytes,
         };
         errdefer out.deinit(a);
         if (self.size) |s| out.size = try a.dupe(u8, s);
@@ -1746,6 +1757,7 @@ pub const DEP_FIELDS: std.enums.EnumArray(DepField, struct { group: DepGroup, ke
     .files_from = .{ .group = .derived, .keys = &.{"files_from"} },
     .unusable_file = .{ .group = .derived },
     .size = .{ .group = .setting, .keys = &.{"size"} },
+    .size_bytes = .{ .group = .setting, .keys = &.{"size"} },
     .citation = .{ .group = .setting, .keys = &.{"citation"} },
     .bibtex = .{ .group = .setting, .keys = &.{"bibtex"} },
     .endpoints = .{ .group = .setting, .keys = &.{"endpoints"} },
@@ -2221,8 +2233,9 @@ pub const Manifest = struct {
         };
     }
 
+    /// The text of a manifest that qpk writes into a package. For a project's own file: `fileTextAlloc`.
     pub fn serialize(self: *const Manifest, allocator: Allocator) ![]u8 {
-        return self.serializeFor(allocator, .file, true);
+        return self.serializeFor(allocator, .generated, true);
     }
 
     /// The text that a command writes into a project's `quickpack.yaml`. A command gets it before it
@@ -2284,7 +2297,7 @@ pub const Manifest = struct {
             try w.writeByte('\n');
         }
 
-        if (purpose == .file) {
+        if (purpose != .fingerprint) {
             for ([_]struct { []const u8, ?[]const u8 }{
                 .{ "kind", self.package_kind_text },
                 .{ "header", self.package_header },
@@ -2461,10 +2474,11 @@ pub const Manifest = struct {
                 }
                 if (d.size) |sz| {
                     try w.writeAll("    size: ");
-                    try qsyaml.writeScalar(w, sz);
+                    const exact = if (purpose == .file) d.size_bytes else null;
+                    if (exact) |bytes| try w.print("{d}", .{bytes}) else try qsyaml.writeScalar(w, sz);
                     try w.writeByte('\n');
                 }
-                if (purpose == .file) {
+                if (purpose != .fingerprint) {
                     if (d.citation) |cit| {
                         try w.writeAll("    citation: ");
                         try qsyaml.writeScalar(w, cit);
@@ -2703,11 +2717,13 @@ fn parseDepFromMap(
                         const formatted = try formatHumanSizeAlloc(a, bytes);
                         if (dep.size) |old| a.free(old);
                         dep.size = formatted;
+                        dep.size_bytes = bytes;
                     } else {
                         const sz_str = sz_node.asString("size", null) catch return error.InvalidManifest;
                         const trimmed = std.mem.trim(u8, sz_str, " ");
                         if (!isValidSizeDisplay(trimmed)) return error.InvalidManifest;
                         try setOptDup(a, &dep.size, trimmed);
+                        dep.size_bytes = null;
                     }
                 },
                 else => return error.InvalidManifest,
