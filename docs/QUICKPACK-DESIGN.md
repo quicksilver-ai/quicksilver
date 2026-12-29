@@ -144,7 +144,7 @@ This section owns the rules for user installs, short names, package commands, sh
 
 With `--frozen`, `--offline` or `--weight`, qpk needs a project. Outside one, `install --frozen` and `install --offline` fail with `LockfileNotFound`, and `install --weight <weight>` fails with `ManifestNotFound`. `install <package>` with any of these three flags fails with `InvalidArgs`. `--local` on `add` or `install` also turns off the user install, so outside a project these commands fail with `ManifestNotFound`. `remove` and `uninstall` have no `--local` flag. Inside a project, `add`, `install` and `remove` change the project. Pass `-g` to change the user-global project instead.
 
-qpk creates the user-global manifest for `add`, and for `install` when an argument is a spec or a short name. Some names are not a spec, a short name or a dependency in the user-global manifest. For such a name, `install` lists the short names and fails with `UnknownDependency`. Without `-g`, a user install prints `qpk: no project here: installed for your user`. `add --no-install` prints `qpk: no project here: added for your user`, and `remove` and `uninstall` print `qpk: no project here: removed for your user`.
+qpk creates the user-global manifest for `add`, and for `install` when an argument is a spec, a short name or a [plain name](#plain-names-from-the-registry) that the registry knows. Without `-g`, a user install prints `qpk: no project here: installed for your user`. `add --no-install` prints `qpk: no project here: added for your user`, and `remove` and `uninstall` print `qpk: no project here: removed for your user`.
 
 ### Short names
 
@@ -160,6 +160,20 @@ One rule holds for every command that takes a package argument ([package_arg.zig
 `qpk add qsrv` keeps a declared `quickserve`: it prints how the package is declared and how to replace it, and then installs it. With a flag that would change the entry, such as `--version`, it fails. With `--name`, it adds a new entry.
 
 `add`, `install` and `approve` read the kind of a new `github:`, `git+` or `path:` package from its `package.kind`. A package without one is a kernel, or a lib for `path:`. `add --kind` sets another kind. `add --no-install` does not download a `github:` or `git+` package, so it says that the kind is not known.
+
+A package that `install` names for the first time is resolved as `add` does it: qpk finds the commit of its branch, tag or range and writes it into the lock. `owner/name[//folder][@ref]` means the same as with `github:` in front. A local folder needs `./` or `path:`.
+
+### Plain names from the registry
+
+**Ships.** Another plain name, such as `qwen4`, is not in qpk. qpk asks the registry at `https://qsrv.ai` where that package is (`askRegistry` in [package_arg.zig](../packages/quickpack/src/package_arg.zig)), and prints the answer:
+
+- The answer is only an address: a GitHub repository and a folder in it. It says nothing about trust. The rules for signatures, scans and build approvals are the same as for an address that you typed.
+- `quickpack.yaml` and `quickpack.lock` hold the address, never the plain name. A later change in the registry does not move an existing project.
+- qpk asks only for a name that is not declared and not a short name, in `add`, `install`, `approve`, `update` and `remove`. The last two look for a dependency with that address. `--frozen` and `--offline` never ask.
+- qpk asks once, for at most 5 seconds, and follows no redirect. Without a usable answer, `add`, `install` and `approve` stop, change nothing and show the form with an address.
+- For an unknown name, qpk lists the known names. If others list packages with that name, qpk shows their addresses and installs none of them, even if there is only one.
+
+`QPK_REGISTRY_URL` sets another registry ([ENVIRONMENT.md](ENVIRONMENT.md)).
 
 ### Package commands (`bin:`)
 
