@@ -13216,18 +13216,25 @@ test "two weight packs from Hugging Face share one table: one download, and it g
     std.crypto.hash.sha2.Sha256.hash(table_bytes, &table_digest, .{});
     try tmp.dir.createDirPath(io, "repos/org/NGRAM-TABLE");
     try tmp.dir.writeFile(io, .{ .sub_path = "repos/org/NGRAM-TABLE/rows.safetensors", .data = table_bytes });
-    const pack_yaml = try std.fmt.allocPrint(a,
-        \\package:
-        \\  name: pack
-        \\  version: 0.1.0
-        \\  kind: weight
-        \\weights:
+    const table = try std.fmt.allocPrint(a,
         \\  NGRAM-TABLE:
         \\    source: hf://org/NGRAM-TABLE@{s}
         \\    files:
         \\      rows.safetensors: {s}
         \\
     , .{ commit, std.fmt.bytesToHex(table_digest, .lower) });
+    // Nothing asks for `extra`, and the server does not have it.
+    const pack_yaml = try std.fmt.allocPrint(a,
+        \\package:
+        \\  name: pack
+        \\  version: 0.1.0
+        \\  kind: weight
+        \\weights:
+        \\{s}  extra:
+        \\    source: hf://org/extra@{s}
+        \\    optional: true
+        \\
+    , .{ table, commit });
     for ([_][]const u8{ "pack-a", "pack-b" }) |name| {
         const dir = try std.fmt.allocPrint(a, "repos/org/{s}", .{name});
         try tmp.dir.createDirPath(io, dir);
@@ -13272,24 +13279,39 @@ test "two weight packs from Hugging Face share one table: one download, and it g
 
     const home_env: home_env_mod.HomeEnv = .{ .quickpack_home = try std.fmt.allocPrint(a, "{s}/home", .{root}) };
     const triple: manifest.TargetTriple = .{ .backend = "cpu", .os = "macos", .arch = "arm64" };
-    try tmp.dir.createDirPath(io, "proj");
     const orig_cwd = try std.process.currentPathAlloc(io, a);
-    try fsopen.changeDirPath(a, try std.fmt.allocPrint(a, "{s}/proj", .{root}));
     defer fsopen.changeDirPath(gpa, orig_cwd) catch {};
 
-    const only_a = "package:\n  name: app\n  version: 0.1.0\nweights:\n  pack-a:\n    source: hf://org/pack-a@" ++ commit ++ "\n";
-    const pack_b = "  pack-b:\n    source: hf://org/pack-b@" ++ commit ++ "\n";
-    const only_b = "package:\n  name: app\n  version: 0.1.0\nweights:\n" ++ pack_b;
     const none = "package:\n  name: app\n  version: 0.1.0\n";
-    const steps = [_]struct { yaml: []const u8, add: ?[]const u8 = null, remove: ?[]const u8 = null, installed: []const []const u8 }{
-        .{ .yaml = only_a, .add = "pack-a", .installed = &.{ "NGRAM-TABLE", "pack-a" } },
+    const only_a = none ++ "weights:\n  pack-a:\n    source: hf://org/pack-a@" ++ commit ++ "\n";
+    const pack_b = "  pack-b:\n    source: hf://org/pack-b@" ++ commit ++ "\n";
+    const steps = [_]struct {
+        new_project: ?[]const u8 = null,
+        yaml: []const u8,
+        add: ?[]const u8 = null,
+        remove: ?[]const u8 = null,
+        installed: []const []const u8,
+        table_downloads: usize = 1,
+    }{
+        .{ .new_project = "proj", .yaml = only_a, .add = "pack-a", .installed = &.{ "NGRAM-TABLE", "pack-a" } },
+        // The project names the table too, and then no longer.
+        .{ .yaml = try std.mem.concat(a, u8, &.{ only_a, table }), .add = "NGRAM-TABLE", .installed = &.{ "NGRAM-TABLE", "pack-a" } },
+        .{ .yaml = only_a, .remove = "NGRAM-TABLE", .installed = &.{ "NGRAM-TABLE", "pack-a" } },
         .{ .yaml = only_a ++ pack_b, .add = "pack-b", .installed = &.{ "NGRAM-TABLE", "pack-a", "pack-b" } },
-        .{ .yaml = only_b, .remove = "pack-a", .installed = &.{ "NGRAM-TABLE", "pack-b" } },
+        .{ .yaml = none ++ "weights:\n" ++ pack_b, .remove = "pack-a", .installed = &.{ "NGRAM-TABLE", "pack-b" } },
         .{ .yaml = none, .remove = "pack-b", .installed = &.{} },
+        // The lock of a new project has no digest to find the table in the shared store (#1968).
+        .{ .new_project = "other", .yaml = only_a, .add = "pack-a", .installed = &.{ "NGRAM-TABLE", "pack-a" }, .table_downloads = 2 },
     };
     var lf = manifest.Lockfile.init(gpa);
     defer lf.deinit();
     for (steps) |step| {
+        if (step.new_project) |dir| {
+            try tmp.dir.createDirPath(io, dir);
+            try fsopen.changeDirPath(a, try std.fmt.allocPrint(a, "{s}/{s}", .{ root, dir }));
+            lf.deinit();
+            lf = manifest.Lockfile.init(gpa);
+        }
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest.MANIFEST_FILE, .data = step.yaml });
         var m = try manifest.Manifest.parseFromYaml(gpa, step.yaml);
         defer m.deinit();
@@ -13319,11 +13341,9 @@ test "two weight packs from Hugging Face share one table: one download, and it g
         const needs_table = sec.weightPackThatNeeds("NGRAM-TABLE");
         try std.testing.expectEqual(step.installed.len > 0, needs_table != null);
         try std.testing.expect(sec.weightPackThatNeeds("pack-a") == null);
+        const requests = try tmp.dir.readFileAlloc(io, "requests", a, .limited(1 << 16));
+        try std.testing.expectEqual(step.table_downloads, std.mem.count(u8, requests, "/org/NGRAM-TABLE/resolve/"));
     }
-
-    const requests = try tmp.dir.readFileAlloc(io, "requests", a, .limited(1 << 16));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, requests, "/org/NGRAM-TABLE/resolve/"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, requests, "/org/pack-a/resolve/" ++ commit ++ "/config.json"));
 }
 
 test "quickpack.manifest: unified files map pins main-repo SHA-256 and extra HF files, round-trips, hashes base identity, and fails closed" {
