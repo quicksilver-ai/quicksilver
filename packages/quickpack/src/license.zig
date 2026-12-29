@@ -2904,6 +2904,20 @@ fn openNoticeDir(st: *const store.Store, e: NoticeEntryInput) !store.Dir {
     };
 }
 
+/// The largest file of a dependency that is copied into `THIRD_PARTY_NOTICES.md` or `CITATIONS.md`.
+const ATTRIBUTION_TEXT_MAX_BYTES: usize = 128 * 1024;
+
+/// Reads a licence, notice or citation file of `package`, and names both if the file is too large.
+fn readAttributionText(dir: *const store.Dir, package: []const u8, fname: []const u8, max_bytes: usize) store.ReadError![]u8 {
+    return dir.readRegular(fname, max_bytes) catch |err| {
+        if (err == error.FileTooBig) std.debug.print(
+            "qpk: '{s}' of '{s}' is larger than {d} KiB, so qpk cannot copy its text. Use another version of '{s}', or ask its author for a shorter file\n",
+            .{ fname, package, max_bytes / 1024, package },
+        );
+        return err;
+    };
+}
+
 /// Deterministically generates `THIRD_PARTY_NOTICES.md` covering every direct and transitive
 /// package in `quickpack.lock` (sorted by name, preserving copyright lines and full `NOTICE` /
 /// `LICENSE` file texts). Uses `declaredLicense` for each package's license column so `qpk notices`
@@ -3056,12 +3070,12 @@ pub fn generateNotices(
         var attribution_seen: std.StringHashMapUnmanaged(void) = .empty;
         defer attribution_seen.deinit(allocator);
         for (license_files.items) |fname| {
-            const txt = try d.readRegular(fname, LICENSE_FILE_MAX_BYTES);
+            const txt = try readAttributionText(&d, e.name, fname, LICENSE_FILE_MAX_BYTES);
             defer allocator.free(txt);
             try collectCopyrightLines(allocator, txt, &attribution_seen, &attribution_lines);
         }
         for (notice_files.items) |fname| {
-            const txt = try d.readRegular(fname, LICENSE_FILE_MAX_BYTES);
+            const txt = try readAttributionText(&d, e.name, fname, LICENSE_FILE_MAX_BYTES);
             defer allocator.free(txt);
             try collectCopyrightLines(allocator, txt, &attribution_seen, &attribution_lines);
         }
@@ -3073,14 +3087,14 @@ pub fn generateNotices(
         }
 
         for (notice_files.items) |fname| {
-            const txt = try d.readRegular(fname, 128 * 1024);
+            const txt = try readAttributionText(&d, e.name, fname, ATTRIBUTION_TEXT_MAX_BYTES);
             defer allocator.free(txt);
             const trimmed = std.mem.trim(u8, txt, "\r\n");
             try w.print("\n### {s}\n\n```text\n{s}\n```\n", .{ fname, trimmed });
         }
 
         for (license_files.items) |fname| {
-            const txt = try d.readRegular(fname, 128 * 1024);
+            const txt = try readAttributionText(&d, e.name, fname, ATTRIBUTION_TEXT_MAX_BYTES);
             defer allocator.free(txt);
             const trimmed = std.mem.trim(u8, txt, "\r\n");
             try w.print("\n### {s}\n\n```text\n{s}\n```\n", .{ fname, trimmed });
@@ -3091,8 +3105,6 @@ pub fn generateNotices(
 }
 
 // ── Automated Citations (`CITATIONS.md`) ─────────────────────────────────────
-
-const CITATION_FILE_MAX_BYTES: usize = 128 * 1024;
 
 /// Citations text for a lock with no entries (no package folder to open).
 pub fn generateCitationsEmpty(allocator: Allocator, project_name: []const u8, project_version: ?[]const u8) ![]u8 {
@@ -3372,7 +3384,7 @@ fn collectPackageCitations(
     std.mem.sort([]u8, readme_names.items, {}, strLess);
 
     for (cite_names.items) |fname| {
-        const txt = try dir.readRegular(fname, CITATION_FILE_MAX_BYTES);
+        const txt = try readAttributionText(dir, e.name, fname, ATTRIBUTION_TEXT_MAX_BYTES);
         defer allocator.free(txt);
         const trimmed = std.mem.trim(u8, txt, "\r\n");
         if (trimmed.len == 0) continue;
@@ -3387,14 +3399,14 @@ fn collectPackageCitations(
     defer readme_sources_with_bib.deinit(allocator);
 
     for (readme_names.items) |rname| {
-        const txt = try readRootRegularPrefix(allocator, dir.fd, rname, CITATION_FILE_MAX_BYTES + 1);
+        const txt = try readRootRegularPrefix(allocator, dir.fd, rname, ATTRIBUTION_TEXT_MAX_BYTES + 1);
         defer allocator.free(txt);
-        const scan_slice = if (txt.len > CITATION_FILE_MAX_BYTES) blk: {
+        const scan_slice = if (txt.len > ATTRIBUTION_TEXT_MAX_BYTES) blk: {
             std.debug.print(
                 "qpk citations: note: '{s}' in '{s}' exceeds {d} KiB; scanning first {d} KiB for BibTeX blocks\n",
-                .{ rname, e.name, CITATION_FILE_MAX_BYTES / 1024, CITATION_FILE_MAX_BYTES / 1024 },
+                .{ rname, e.name, ATTRIBUTION_TEXT_MAX_BYTES / 1024, ATTRIBUTION_TEXT_MAX_BYTES / 1024 },
             );
-            break :blk txt[0..CITATION_FILE_MAX_BYTES];
+            break :blk txt[0..ATTRIBUTION_TEXT_MAX_BYTES];
         } else txt;
         var blocks: std.ArrayListUnmanaged([]u8) = .empty;
         defer {
@@ -3896,7 +3908,7 @@ test "cleanSpdxRest terminates string-literal SPDX headers while failing closed 
     }
 }
 
-test "error-path: generateCitationsEmpty, extractBibtexBlocks, readPackageManifestCitations, appendUniqueTrimmed, collectPackageCitations, generateCitations" {
+test "error-path: generateCitationsEmpty, extractBibtexBlocks, readPackageManifestCitations, appendUniqueTrimmed, readAttributionText, collectPackageCitations, generateCitations" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -4045,6 +4057,7 @@ test "error-path: generateCitationsEmpty, extractBibtexBlocks, readPackageManife
                     tmp_list.deinit(a);
                 }
                 try appendUniqueTrimmed(a, &tmp_list, "cite");
+                a.free(try readAttributionText(sub_d, "sub", "CITATION.cff", 1024));
                 var bundle = try collectPackageCitations(a, sub_d, ents[0]);
                 bundle.deinit(a);
             }

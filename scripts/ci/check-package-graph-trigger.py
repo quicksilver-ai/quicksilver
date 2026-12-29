@@ -17,11 +17,13 @@ Triggers E1-E4 when ANY of the following holds:
      - `scripts/ci/check-package-graph-trigger.py`
      - `packages/quickpack/test/stage_e4_test.zig`
      - `packages/quickpack/src/e4_api.zig`
+     - `tools/zigcheck/roots.tsv`
      - `tests/consumer/**`
-  2. File-lifecycle rule: a `.zig` file under `packages/**` is added, deleted, or renamed.
-  3. Import rule: an added (`+`) or removed (`-`) diff line in any `.zig` file under
-     `packages/**` or `src/**` contains a non-relative `@import("...")` (i.e. target does
-     not end with `.zig`).
+  2. File-lifecycle rule: a `.zig` file under a package root (`packages/**`) is added, deleted, or renamed.
+  3. Import rule: an added (`+`) or removed (`-`) diff line in any `.zig` file under a package
+     root or `src/**` contains a non-relative `@import("...")` (i.e. target does not end with `.zig`).
+
+The package roots come from `tools/zigcheck/roots.tsv`, the table that zigcheck and the Zig checks read.
 """
 
 from __future__ import annotations
@@ -31,6 +33,9 @@ import os
 import re
 import subprocess
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import repo_roots  # noqa: E402
 
 EXACT_FILES = {
     "quickpack.yaml",
@@ -46,7 +51,15 @@ EXACT_FILES = {
     "scripts/ci/check-package-graph-trigger.py",
     "packages/quickpack/test/stage_e4_test.zig",
     "packages/quickpack/src/e4_api.zig",
+    "tools/zigcheck/roots.tsv",
 }
+
+CORE_SOURCE_ROOT = "src"
+PACKAGE_ROOTS = repo_roots.package_roots()
+
+
+def under_any(path: str, roots: tuple[str, ...]) -> bool:
+    return any(path.startswith(r + "/") for r in roots)
 
 BASENAME_FILES = {
     "quickpack.yaml",
@@ -70,7 +83,7 @@ def path_matches_dep_fact(path: str) -> bool:
 
 
 def is_tracked_zig_source(path: str) -> bool:
-    return path.endswith(".zig") and (path.startswith("packages/") or path.startswith("src/"))
+    return path.endswith(".zig") and under_any(path, PACKAGE_ROOTS + (CORE_SOURCE_ROOT,))
 
 
 def line_has_non_relative_import(line: str) -> bool:
@@ -96,7 +109,7 @@ def evaluate_diff(name_status_lines: list[str], unified_diff_text: str) -> tuple
                 reasons.append(f"path:{p}")
         if status.startswith(("A", "D", "R")):
             for p in paths:
-                if p.startswith("packages/") and p.endswith(".zig"):
+                if under_any(p, PACKAGE_ROOTS) and p.endswith(".zig"):
                     reasons.append(f"zig_file_{status}:{p}")
 
     cur_file: str | None = None
@@ -145,7 +158,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     ns_out = git_capture(args.repo, ["diff", "--name-status", f"{args.base}...{args.head}"])
-    diff_out = git_capture(args.repo, ["diff", "-U0", f"{args.base}...{args.head}", "--", "packages", "src"])
+    diff_out = git_capture(args.repo, ["diff", "-U0", f"{args.base}...{args.head}", "--", *PACKAGE_ROOTS, CORE_SOURCE_ROOT])
     should_run, reasons = evaluate_diff(ns_out.splitlines(), diff_out)
 
     val = "true" if should_run else "false"

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Package version and backend C ABI enum parity tests:
-//! 1. Package versions: `quickpack.yaml` owns each package's version. Walks `packages/`
-//!    fail-closed (every `quickpack.yaml` must be classified with a live export, an imported
+//! 1. Package versions: `quickpack.yaml` owns each package's version. Walks every
+//!    package root of `tools/zigcheck/roots.tsv` fail-closed (every `quickpack.yaml` must be classified with a live export, an imported
 //!    `version.zig` constant, or an explicit exemption reason), parses every manifest via
 //!    `qsyaml`, and compares against live library exports and imported package version modules.
 //! 2. Kernel language enum: `backend.KernelLanguage` owns it; translated
@@ -19,6 +19,7 @@ const qe = @import("quickengine");
 const qst = @import("quickstream");
 const kg_llm = @import("quickgroup_llm");
 const qsyaml = @import("qsyaml");
+const repo_roots = @import("repo_roots");
 const c_backend = @import("c_backend_h");
 const c_ext = @import("c_ext_h");
 const c_umbrella = @import("c_umbrella_h");
@@ -277,15 +278,16 @@ test "package versions agree with quickpack.yaml" {
         },
     };
 
-    var pkgs_dir = try std.Io.Dir.cwd().openDir(io, "packages", .{ .iterate = true });
-    defer pkgs_dir.close(io);
-
     var found: std.ArrayListUnmanaged([]u8) = .empty;
     defer {
         for (found.items) |p| a.free(p);
         found.deinit(a);
     }
-    try collectManifests(a, io, pkgs_dir, "packages", &found);
+    for (repo_roots.package_roots) |r| {
+        var pkgs_dir = try std.Io.Dir.cwd().openDir(io, r, .{ .iterate = true });
+        defer pkgs_dir.close(io);
+        try collectManifests(a, io, pkgs_dir, r, &found);
+    }
     try std.testing.expect(found.items.len > 0);
 
     var seen: [PACKAGE_SPECS.len]bool = @splat(false);

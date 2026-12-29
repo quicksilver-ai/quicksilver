@@ -31,6 +31,7 @@ const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
 const semver = @import("semver");
 const manifest_schema = @import("manifest_schema");
+const repo_roots = @import("repo_roots");
 
 pub const OwnedAuxModule = struct {
     mod: []const u8,
@@ -1236,19 +1237,24 @@ fn collectModuleImports(
     }
 }
 
-/// A3 for every `packages/**/build.zig`.
+/// Every folder below a package root of `roots.tsv` that holds a file called `name`.
+fn discoverInPackageRoots(a: std.mem.Allocator, repo_fd: fsopen.Fd, name: []const u8, out: *std.ArrayListUnmanaged([]u8)) !void {
+    for (repo_roots.package_roots) |r| {
+        if (!isDirBeneath(a, repo_fd, r)) continue;
+        var dir = try fsopen.openDirBeneath(a, repo_fd, r);
+        defer dir.close();
+        try discoverFiles(a, dir.fd, r, name, out);
+    }
+}
+
+/// A3 for every `build.zig` below a package root.
 fn checkForeignModules(a: std.mem.Allocator, repo_fd: fsopen.Fd, quiet: bool, first_err: *?anyerror) !void {
-    if (!isDirBeneath(a, repo_fd, "packages")) return;
     var dirs: std.ArrayListUnmanaged([]u8) = .empty;
     defer {
         for (dirs.items) |d| a.free(d);
         dirs.deinit(a);
     }
-    {
-        var packages = try fsopen.openDirBeneath(a, repo_fd, "packages");
-        defer packages.close();
-        try discoverFiles(a, packages.fd, "packages", "build.zig", &dirs);
-    }
+    try discoverInPackageRoots(a, repo_fd, "build.zig", &dirs);
     for (dirs.items) |dir| {
         const build_rel = try std.fmt.allocPrint(a, "{s}/build.zig", .{dir});
         defer a.free(build_rel);
@@ -1292,9 +1298,9 @@ fn checkForeignModules(a: std.mem.Allocator, repo_fd: fsopen.Fd, quiet: bool, fi
 const GPU_TEST_ROOT = "gpu_tests.zig";
 const CORE_GPU_TESTS = "src/gpu_tests";
 
-/// `packages/<package>/test/gpu/...`
+/// `<package root>/<package>/test/gpu/...`
 fn isPackageGpuTest(path: []const u8) bool {
-    return std.mem.startsWith(u8, path, "packages/") and std.mem.indexOf(u8, path, "/test/gpu/") != null;
+    return repo_roots.packageRootOf(path) != null and std.mem.indexOf(u8, path, "/test/gpu/") != null;
 }
 
 /// A4: the folder of the GPU test root is the whole repository, so Zig itself lets it, and every file that it imports, reach any file.
@@ -1331,10 +1337,12 @@ fn checkGpuTestImports(a: std.mem.Allocator, repo_fd: fsopen.Fd, quiet: bool, fi
         defer core.close();
         try checkCoreGpuTests(a, repo_fd, core.fd, CORE_GPU_TESTS, build_bytes, &listed, quiet, first_err);
     }
-    if (!isDirBeneath(a, repo_fd, "packages")) return;
-    var packages = try fsopen.openDirBeneath(a, repo_fd, "packages");
-    defer packages.close();
-    try checkPackageGpuTests(a, repo_fd, packages.fd, "packages", &listed, quiet, first_err);
+    for (repo_roots.package_roots) |r| {
+        if (!isDirBeneath(a, repo_fd, r)) continue;
+        var dir = try fsopen.openDirBeneath(a, repo_fd, r);
+        defer dir.close();
+        try checkPackageGpuTests(a, repo_fd, dir.fd, r, &listed, quiet, first_err);
+    }
 }
 
 /// Adds to `reached` the files under `src/gpu_tests/` that `file` imports by path, and what those import.
@@ -1668,11 +1676,7 @@ pub fn checkRepoPackageDeps(
     if (fileExistsBeneath(a, repo_fd, ".", "quickpack.yaml")) {
         try manifest_dirs.append(a, try a.dupe(u8, "."));
     }
-    if (isDirBeneath(a, repo_fd, "packages")) {
-        var pkg_root = try fsopen.openDirBeneath(a, repo_fd, "packages");
-        defer pkg_root.close();
-        try discoverFiles(a, pkg_root.fd, "packages", "quickpack.yaml", &manifest_dirs);
-    }
+    try discoverInPackageRoots(a, repo_fd, "quickpack.yaml", &manifest_dirs);
 
     std.mem.sort([]u8, manifest_dirs.items, {}, struct {
         fn less(_: void, x: []u8, y: []u8) bool {
@@ -1828,11 +1832,7 @@ pub fn checkRepoPackageDeps(
         if (fileExistsBeneath(a, repo_fd, ".", "build.zig.zon")) {
             try zon_dirs.append(a, try a.dupe(u8, "."));
         }
-        if (isDirBeneath(a, repo_fd, "packages")) {
-            var pkg_root = try fsopen.openDirBeneath(a, repo_fd, "packages");
-            defer pkg_root.close();
-            try discoverFiles(a, pkg_root.fd, "packages", "build.zig.zon", &zon_dirs);
-        }
+        try discoverInPackageRoots(a, repo_fd, "build.zig.zon", &zon_dirs);
         for (zon_dirs.items) |zdir| {
             const zon_rel = if (std.mem.eql(u8, zdir, "."))
                 try a.dupe(u8, "build.zig.zon")

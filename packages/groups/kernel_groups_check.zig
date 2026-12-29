@@ -46,6 +46,7 @@ const kg_common_hdr = @import("quickgroup_common_header");
 const metal_units_mod = @import("metal_units");
 const nonfinite_lint = @import("qs_nonfinite_lint");
 const pkg_deps = @import("package_deps_check.zig");
+const repo_roots = @import("repo_roots");
 const manifest_schema = @import("manifest_schema");
 
 const btsv = kg_common_hdr.backends_tsv;
@@ -271,6 +272,7 @@ pub const AllowlistConfig = struct {
     hw_trig_allowlist: []const HwTrigAllowlistEntry = &HW_TRIG_ALLOWLIST,
     nonfinite_allowlist: []const NonfiniteAllowlistEntry = &NONFINITE_ALLOWLIST,
     import_map: ?*const pkg_deps.ImportMap = null,
+    /// Package folders below a package root that have a `quickpack.yaml`, as `packages/quickformats`.
     top_pkg_manifests: ?*const std.StringHashMapUnmanaged(void) = null,
     backends_dir_fd: ?fsopen.Fd = null,
     check_stale: bool = true,
@@ -751,11 +753,11 @@ pub fn resolveZigImportPackage(
                         const gdir = owner_dir["packages/groups/".len..];
                         if (findPackageByDir(packages, gdir)) |pname| return .{ .package = pname };
                     }
-                    if (std.mem.startsWith(u8, owner_dir, "packages/")) {
-                        const pdir = owner_dir["packages/".len..];
+                    if (repo_roots.packageRootOf(owner_dir)) |r| {
+                        const pdir = owner_dir[r.len + 1 ..];
                         if (std.mem.indexOfScalar(u8, pdir, '/') == null) {
                             if (allowlist.top_pkg_manifests) |tpm| {
-                                if (!tpm.contains(pdir)) return .ignore;
+                                if (!tpm.contains(owner_dir)) return .ignore;
                             }
                             return .{ .package = pdir };
                         }
@@ -2091,13 +2093,16 @@ fn checkNoRawQsKernelHeaderReads(a: std.mem.Allocator, repo_root_fd: fsopen.Fd, 
     }
 
     const r7_v: RawQsKernelHVisitor = .{ .quiet = quiet, .first_err = first_err };
-    // All of `packages/`, so a new package needs no entry here.
-    inline for ([_][]const u8{ "scripts", "packages", "src" }) |sub_path| {
+    // Every source root of `roots.tsv`, so a new package or root needs no entry here.
+    for (repo_roots.source_roots) |sub_path| {
         if (fsopen.openDirBeneath(a, repo_root_fd, sub_path)) |sub_dir_val| {
             var sub_dir = sub_dir_val;
             defer sub_dir.close();
             try walkGroupTree(a, sub_dir.fd, sub_path, &r7_v);
-        } else |_| {}
+        } else |err| switch (err) {
+            error.NotFound => {},
+            else => return err,
+        }
     }
 }
 
@@ -2320,22 +2325,24 @@ pub fn checkTree(
         while (kit.next()) |k| a.free(k.*);
         top_pkg_manifests.deinit(a);
     }
-    if (allowlist.top_pkg_manifests == null) {
-        var pit = try fsopen.iterate(a, pkgs_dir.fd);
+    if (allowlist.top_pkg_manifests == null) for (repo_roots.package_roots) |r| {
+        var root_dir = try fsopen.openDirBeneath(a, repo_root_fd, r);
+        defer root_dir.close();
+        var pit = try fsopen.iterate(a, root_dir.fd);
         defer pit.deinit();
         while (try pit.next()) |pent| {
             if (pent.kind != .directory) continue;
-            var psub = fsopen.openDirBeneath(a, pkgs_dir.fd, pent.name) catch continue;
+            var psub = fsopen.openDirBeneath(a, root_dir.fd, pent.name) catch continue;
             defer psub.close();
             if (fsopen.openFile(a, psub.fd, "quickpack.yaml", .{ .source = .project, .max_bytes = std.math.maxInt(u64) })) |f| {
                 var mf = f;
                 mf.close();
-                const name_dup = try a.dupe(u8, pent.name);
-                errdefer a.free(name_dup);
-                try top_pkg_manifests.put(a, name_dup, {});
+                const dir_rel = try std.fmt.allocPrint(a, "{s}/{s}", .{ r, pent.name });
+                errdefer a.free(dir_rel);
+                try top_pkg_manifests.put(a, dir_rel, {});
             } else |_| {}
         }
-    }
+    };
     var effective_allowlist = allowlist;
     if (effective_allowlist.top_pkg_manifests == null) {
         effective_allowlist.top_pkg_manifests = &top_pkg_manifests;
@@ -4420,7 +4427,7 @@ test "kernel-groups-check (#1708): R4 ignores Zig-only internal packages without
 
     var tpm: std.StringHashMapUnmanaged(void) = .empty;
     defer tpm.deinit(a);
-    try tpm.put(a, "quickformats", {});
+    try tpm.put(a, "packages/quickformats", {});
 
     const cfg: AllowlistConfig = .{
         .import_map = &imap,
