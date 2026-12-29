@@ -17,6 +17,7 @@
 const std = @import("std");
 const root = @import("root.zig");
 const mlx_attribution = @import("mlx_attribution.zig");
+const roots = @import("roots.zig");
 
 pub const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -89,7 +90,9 @@ pub const WalkResult = struct {
     attr_files: std.ArrayListUnmanaged(WalkedFile) = .empty,
     mlx_kernel_names: std.ArrayListUnmanaged([]const u8) = .empty,
     root_zon_read_failed: bool = false,
-    has_packages_dir: bool = false,
+    /// A package root of `roots.tsv` is at the top level.
+    has_package_root: bool = false,
+    /// Folders and regular files directly under a package root, as repo-relative paths (`packages/quickpack`).
     package_dirs: std.ArrayListUnmanaged([]u8) = .empty,
     package_files: std.ArrayListUnmanaged([]u8) = .empty,
 
@@ -268,7 +271,7 @@ fn walkDir(
 
         const is_zon = std.mem.eql(u8, entry.name, "build.zig.zon");
         const is_root_zon = rel_prefix.len == 0 and is_zon;
-        const in_packages_dir = std.mem.eql(u8, rel_prefix, "packages");
+        const in_package_root = roots.kindOf(rel_prefix) == .package;
 
         const kind = resolveEntryKind(dir, io, entry.name, entry.kind) catch |err| {
             if (is_root_zon) out.root_zon_read_failed = true;
@@ -296,10 +299,10 @@ fn walkDir(
                     errdefer allocator.free(dir_rel_owned);
                     try out.all_dirs.append(allocator, dir_rel_owned);
                 }
-                if (rel_prefix.len == 0 and std.mem.eql(u8, entry.name, "packages")) {
-                    out.has_packages_dir = true;
-                } else if (in_packages_dir) {
-                    const dir_owned = try allocator.dupe(u8, entry.name);
+                if (rel_prefix.len == 0 and roots.kindOf(entry.name) == .package) {
+                    out.has_package_root = true;
+                } else if (in_package_root) {
+                    const dir_owned = try allocator.dupe(u8, child_rel);
                     errdefer allocator.free(dir_owned);
                     try out.package_dirs.append(allocator, dir_owned);
                 }
@@ -360,8 +363,8 @@ fn walkDir(
                     }
                     continue;
                 }
-                if (in_packages_dir) {
-                    const file_owned = try allocator.dupe(u8, entry.name);
+                if (in_package_root) {
+                    const file_owned = try allocator.dupe(u8, child_rel);
                     errdefer allocator.free(file_owned);
                     try out.package_files.append(allocator, file_owned);
                 }
