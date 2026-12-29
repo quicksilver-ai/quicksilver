@@ -78,7 +78,6 @@ if rogue:
     sys.exit(f'Public mlx_* ABI types must live in packages/quickmlx/src/abi_types.zig, found in mlx.zig: {rogue}')
 print(f'Public ABI layouts matched: {len(zig_layout)} types')
 PY
-python3 scripts/abi/generate.py
 scripts/ci/run-test scripts/abi/check-coverage-tsv.py
 python3 scripts/abi/parity.py --check
 python3 scripts/abi/parity.py --selftest

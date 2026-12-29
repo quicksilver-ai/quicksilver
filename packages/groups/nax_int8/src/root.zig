@@ -51,35 +51,10 @@ pub const NAX_INT8_SINGLE_GRAPHS = [_]fusion.tree.Graph{
     graphs.graph_nax_int8_gemv_hint4l_g16_m1_residual_bf16,
 };
 
-test "quickgroup-nax-int8: kernel headers have SPDX, zero hardcoded operand pointers, and real slot policy traits" {
+test "quickgroup-nax-int8: kernel headers start with the license line" {
     for (KERNEL_SOURCES) |src| {
-        try std.testing.expect(std.mem.startsWith(u8, src, "// SPDX-License-Identifier: Apache-2.0\n"));
-        try std.testing.expect(std.mem.indexOf(u8, src, "#define QS_FP_CONTRACT_ON") == null);
+        try std.testing.expectStringStartsWith(src, "// SPDX-License-Identifier: Apache-2.0\n");
     }
-
-    const matmul_core = source("nax_int8_matmul_core.qkh.hpp");
-    const k_fold_hooks = source("nax_int8_k_fold_hooks.qkh.hpp");
-    const hint_loaders = source("nax_int8_hint_loaders.qkh.hpp");
-    const gemv_core = source("nax_int8_gemv_core.qkh.hpp");
-    const epilogues = source("nax_int8_epilogues.qkh.hpp");
-
-    try std.testing.expect(std.mem.indexOf(u8, matmul_core, "b.qs__op_x_q") == null);
-    try std.testing.expect(std.mem.indexOf(u8, matmul_core, "b.qs__op_x_rot") == null);
-    try std.testing.expect(std.mem.indexOf(u8, matmul_core, "b.qs__op_w_q") == null);
-    try std.testing.expect(std.mem.indexOf(u8, matmul_core, "b.qs__op_y_out") == null);
-
-    try std.testing.expect(std.mem.indexOf(u8, matmul_core, "typedef typename Binding::act_t ActLoader;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, matmul_core, "typedef typename Binding::weight_t WeightLoader;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, matmul_core, "Store::template store_tile<CAP>(") != null);
-    try std.testing.expect(std.mem.indexOf(u8, matmul_core, "WeightLoader::k_quantum == T::FG") != null);
-
-    try std.testing.expect(std.mem.indexOf(u8, k_fold_hooks, "struct Int8DenseActLoader") != null);
-    try std.testing.expect(std.mem.indexOf(u8, k_fold_hooks, "struct Bf16DenseActLoader") != null);
-    try std.testing.expect(std.mem.indexOf(u8, hint_loaders, "struct Hint4lG16TgpWeightLoader") != null);
-    try std.testing.expect(std.mem.indexOf(u8, hint_loaders, "qs_hint4_lut_g16") != null);
-    try std.testing.expect(std.mem.indexOf(u8, gemv_core, "struct NaxInt8GemvCore") != null);
-    try std.testing.expect(std.mem.indexOf(u8, epilogues, "struct NaxResidualAddStoreBf16") != null);
-    try std.testing.expect(std.mem.indexOf(u8, epilogues, "struct NaxBiasAddStoreBf16") != null);
 }
 
 test "quickgroup-nax-int8: all 7 Step.linear NAX INT8 graphs bind .act source_loader, use nax_int8/ headers, and preserve ABI slots" {

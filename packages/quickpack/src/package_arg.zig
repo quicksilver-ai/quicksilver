@@ -12,6 +12,7 @@ const activation = @import("activation.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const fetcher = @import("fetcher.zig");
 const manifest = @import("manifest.zig");
+const manifest_schema = @import("manifest_schema.zig");
 const short_names = @import("short_names.zig");
 const store = @import("store.zig");
 const Allocator = std.mem.Allocator;
@@ -37,10 +38,27 @@ pub const PackageArg = union(enum) {
     unknown,
 };
 
+fn lookup(name: []const u8) ?short_names.Entry {
+    for (short_names.TABLE) |entry| {
+        if (std.mem.eql(u8, entry.short_name, name)) return entry;
+    }
+    return null;
+}
+
+/// Expands a first-party short name to a `github:` shorthand spec: with its `release_range`, or else
+/// with the host commit compiled into this `qpk` binary (`qpk_build_opts.host_metal_backend_rev`).
+fn expandSpecAlloc(allocator: Allocator, entry: short_names.Entry) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "github:{s}//{s}@{s}",
+        .{ manifest_schema.QUICKSILVER_GITHUB_SLUG, entry.subdir, entry.release_range orelse manifest.defaultHostRev() },
+    );
+}
+
 /// A declared dependency always wins: first by its literal name, then by a short name for it.
 /// `m` is the manifest of the scope in use, or null when there is none.
 pub fn resolve(m: ?*const manifest.Manifest, arg: []const u8) PackageArg {
-    const short = short_names.lookup(arg);
+    const short = lookup(arg);
     if (m) |man| {
         if (man.findDepConst(arg) != null) return .{ .declared = arg };
         if (short) |entry| {
@@ -71,7 +89,7 @@ pub fn parseSpec(
     explicit_subdir: ?[]const u8,
 ) !manifest.DepSpec {
     var dep = if (spec.short) |entry| blk: {
-        const text = try short_names.expandSpecAlloc(a, entry);
+        const text = try expandSpecAlloc(a, entry);
         defer a.free(text);
         break :blk try manifest.parseShorthandSpec(a, text, explicit_name, explicit_kind orelse entry.kind);
     } else try manifest.parseShorthandSpec(a, spec.text, explicit_name, explicit_kind);
@@ -97,12 +115,26 @@ pub fn kindNeedsFetch(dep: *const manifest.DepSpec) bool {
     return (dep.source == .git or dep.source == .github) and dep.kind != .backend;
 }
 
+/// Reads the kind of a local `path` package, with its optional `dep.subdir`. No-op for other sources.
+fn applyDeclaredPathKind(a: Allocator, io: std.Io, dep: *manifest.DepSpec) !void {
+    if (dep.source != .path) return;
+    const raw_path = dep.path orelse return;
+    const probe_dir = if (dep.subdir) |sd|
+        try std.fmt.allocPrint(a, "{s}/{s}", .{ raw_path, sd })
+    else
+        try a.dupe(u8, raw_path);
+    defer a.free(probe_dir);
+    if (try dep_manifest.probeLocalPackageKindAt(a, io, probe_dir)) |declared_kind| {
+        dep.kind = declared_kind;
+    }
+}
+
 /// Sets `dep.kind` to the `package.kind` that the package declares, and keeps it when the package
 /// declares none. A git package is fetched into a temporary folder with `fetch_options`, which are
 /// those of the install that follows; null means no download, so its kind stays as it is.
 /// A package manifest that cannot be read is an error.
 pub fn applyDeclaredKind(a: Allocator, io: std.Io, dep: *manifest.DepSpec, fetch_options: ?fetcher.InstallOptions) !void {
-    if (!kindNeedsFetch(dep)) return dep_manifest.applyDeclaredPathKind(a, io, dep);
+    if (!kindNeedsFetch(dep)) return applyDeclaredPathKind(a, io, dep);
     const options = fetch_options orelse return;
 
     const hist = fetcher.pkg_journal_cfg.history_rel;
@@ -150,13 +182,22 @@ test "package_arg (#1891): a declared package wins, first by its literal name" {
     try std.testing.expectEqualStrings("qsrv", declaredName(null, "qsrv"));
 }
 
-test "package_arg (#1891): the commands leave short names and shorthand specs to this file" {
-    const main_source = @embedFile("main.zig");
-    for ([_][]const u8{ "short_names.lookup(", "short_names.expandSpecAlloc(", "parseShorthandSpec(", "applyDeclaredPathKind(" }) |call| {
-        if (std.mem.indexOf(u8, main_source, call) != null) {
-            std.debug.print("main.zig calls {s}...); use package_arg.zig\n", .{call});
-            return error.TestUnexpectedResult;
-        }
+test "package_arg (#1891): a short name stands for the releases of its package, or for the commit of this qpk" {
+    const a = std.testing.allocator;
+    const repo = "github:quicksilver-ai/quicksilver//packages/";
+    const released = repo ++ "quickserve@" ++ comptime short_names.TABLE[0].release_range.?;
+    const commit = repo ++ "quickdevice@" ++ comptime manifest.defaultHostRev();
+    const rows = [_]struct { []const u8, []const u8 }{
+        .{ "qsrv", released },
+        .{ "qslv", released },
+        .{ "quickserve", released },
+        .{ "quickdevice", commit },
+    };
+    try std.testing.expectEqual(short_names.TABLE.len, rows.len);
+    for (rows) |row| {
+        const spec = try expandSpecAlloc(a, lookup(row[0]).?);
+        defer a.free(spec);
+        try std.testing.expectEqualStrings(row[1], spec);
     }
 }
 

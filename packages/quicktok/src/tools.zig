@@ -333,7 +333,7 @@ fn buildRemainingContentAlloc(
 /// Single extraction and completeness chokepoint for both non-streaming and streaming
 /// `/v1/chat/completions` (#1668, #1742, #1796):
 /// 1. Strips Muse `to=self` reasoning (`withoutMuseReasoning`) and Inkling `<|content_thinking|>`.
-/// 2. Runs dialect dispatch (`parseToolCallsFromContent`), filters inferred raw-JSON calls,
+/// 2. Runs dialect dispatch (`parseToolCallsFor`, which gives tag text its declared type), filters inferred raw-JSON calls,
 ///    and falls back to bare-JSON inference when no structured calls were proposed.
 /// 3. Applies the single `ReadStatus` + `TextEnd` completeness gate BEFORE `parallel_tool_calls`,
 ///    forced `tool_choice`, hoisting, or schema coercion.
@@ -359,7 +359,7 @@ pub fn parseToolCallsFromContentAlloc(
     const src = no_inkling orelse after_muse;
     if (src.len == 0) return null;
 
-    var parsed_calls = try mlx_serve_text.tools_parse.parseToolCallsFromContent(allocator, src);
+    var parsed_calls = try mlx_serve_text.tools_parse.parseToolCallsFor(allocator, src, false, tools_json);
     if (parsed_calls) |c| {
         if (tools_json) |tj| {
             parsed_calls = try mlx_serve_text.tools_schema.filterInferredBySchema(allocator, c, tj);

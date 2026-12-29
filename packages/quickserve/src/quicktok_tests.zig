@@ -168,6 +168,7 @@ const CaptureEngineState = struct {
     emit_tokens: []const u32,
     top_candidates: []const qe.Bias = &.{},
     logprob: f32 = -0.25,
+    reason: qe.Reason = .stop,
     mu: std.Io.Mutex = .init,
     last_prompt: ?[]u32 = null,
 
@@ -238,7 +239,7 @@ fn capSubmit(e: *anyopaque, id: u64, req: *const qe.Request, sink: qe.Sink) call
             if (sink.event(sink.ctx, id, &ev) == .stop) break;
         }
     }
-    const fin: qe.Event = .{ .kind = .finished, .reason = .stop, .prompt_tokens = prompt_len };
+    const fin: qe.Event = .{ .kind = .finished, .reason = st.reason, .prompt_tokens = prompt_len };
     _ = sink.event(sink.ctx, id, &fin);
     return qe.Verdict.ok;
 }
@@ -610,6 +611,94 @@ test "quickserve+quicktok: P6 stateful DecodeStream strips Metaspace leading spa
         try std.testing.expect(std.mem.indexOf(u8, r.body, "\"text\":\"😀\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, r.body, "data: [DONE]\n\n") != null);
     }
+}
+
+/// `METASPACE_TOKENIZER_JSON` with the byte token `<0x0A>` (25), `<think>` (26) and `</think>` (27).
+fn byteTokenThinkJson(gpa: Allocator) ![]u8 {
+    const vocab = try std.mem.replaceOwned(u8, gpa, METASPACE_TOKENIZER_JSON, "\"<0x80>\": 24", "\"<0x80>\": 24, \"<0x0A>\": 25, \"<think>\": 26, \"</think>\": 27");
+    defer gpa.free(vocab);
+    const last = "\"content\": \"<s>\", \"single_word\": false, \"lstrip\": false, \"rstrip\": false, \"normalized\": false, \"special\": true }";
+    return std.mem.replaceOwned(u8, gpa, vocab, last, last ++
+        ", { \"id\": 26, \"content\": \"<think>\", \"single_word\": false, \"lstrip\": false, \"rstrip\": false, \"normalized\": false, \"special\": false }" ++
+        ", { \"id\": 27, \"content\": \"</think>\", \"single_word\": false, \"lstrip\": false, \"rstrip\": false, \"normalized\": false, \"special\": false }");
+}
+
+test "quickserve+quicktok (#2102): an answer with a cut character is not lost, streamed and not streamed" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const tok_json = try byteTokenThinkJson(gpa);
+    defer gpa.free(tok_json);
+    var qt_tok = try qt.Tokenizer.openJsonBytes(io, gpa, tok_json);
+    defer qt_tok.deinit();
+
+    var cap_state: CaptureEngineState = .{ .gpa = gpa, .io = io, .emit_tokens = &.{}, .reason = .length };
+    defer cap_state.deinit();
+    g_cap_state = &cap_state;
+    defer g_cap_state = null;
+    var host = try qs.EngineHost.open(gpa, &capture_engine_table, .{ .model_dir = "m", .served_model_name = "qt-test-model" }, 1700000000, null);
+    defer host.close();
+    var tok = qs.Tokenizer.initQuicktok(&qt_tok);
+    defer tok.deinit();
+    var quiet_sink = qs.diag.LogSink.discard();
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0, .diag_sink = &quiet_sink });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    var wrong: usize = 0;
+    for ([_]struct { name: []const u8, tokens: []const u32, prompt: []const u8 = "\"Hello\"", stream: bool, want: []const []const u8 }{
+        // max_tokens is reached inside an emoji, after a newline.
+        .{ .name = "limit", .tokens = &.{ 15, 25, 21, 22 }, .stream = false, .want = &.{ "\"text\":\"Hello\\n\u{FFFD}\u{FFFD}\"", "\"finish_reason\":\"length\"" } },
+        .{ .name = "limit, streamed", .tokens = &.{ 15, 25, 21, 22 }, .stream = true, .want = &.{ "\"text\":\"\\n\"", "\"text\":\"\u{FFFD}\u{FFFD}\"", "\"finish_reason\":\"length\"", "data: [DONE]\n\n" } },
+        // The model writes a cut character and goes on.
+        .{ .name = "middle", .tokens = &.{ 15, 25, 21, 20 }, .stream = false, .want = &.{"\"text\":\"Hello\\n\u{FFFD} world\""} },
+        .{ .name = "middle, streamed", .tokens = &.{ 15, 25, 21, 20 }, .stream = true, .want = &.{ "\"text\":\"\u{FFFD} world\"", "\"finish_reason\":\"length\"", "data: [DONE]\n\n" } },
+        // An echoed prompt of token ids that ends inside a character.
+        .{ .name = "echo", .tokens = &.{10}, .prompt = "[25,21],\"echo\":true", .stream = false, .want = &.{"\"text\":\"\\n\u{FFFD}!\""} },
+    }) |c| {
+        cap_state.emit_tokens = c.tokens;
+        const body = try std.fmt.allocPrint(gpa, "{{\"model\":\"qt-test-model\",\"prompt\":{s},\"stream\":{}}}", .{ c.prompt, c.stream });
+        defer gpa.free(body);
+        var r = try postJson(gpa, io, port, "/v1/completions", body);
+        defer r.deinit(gpa);
+        var ok = r.status == 200;
+        for (c.want) |w| ok = ok and std.mem.indexOf(u8, r.body, w) != null;
+        if (ok) continue;
+        std.debug.print("{s}: status {d}, body {s}\n", .{ c.name, r.status, r.body });
+        wrong += 1;
+    }
+    try std.testing.expectEqual(0, wrong);
+}
+
+test "quickserve+quicktok (#2102): a cut character before </think> does not fail the answer" {
+    const gpa = std.testing.allocator;
+    const tok_json = try byteTokenThinkJson(gpa);
+    defer gpa.free(tok_json);
+    var qt_tok = try qt.Tokenizer.openJsonBytes(std.testing.io, gpa, tok_json);
+    defer qt_tok.deinit();
+    var tok = qs.tokenizer.Tokenizer.initQuicktok(&qt_tok);
+    defer tok.deinit();
+
+    var arena_impl = std.heap.ArenaAllocator.init(gpa);
+    defer arena_impl.deinit();
+    const a = arena_impl.allocator();
+    const pair = tok.thinkTokens() orelse return error.TestUnexpectedResult;
+    var sp = try qs.reasoning.ChatReasoningSplitter.init(a, &tok, &.{}, .{ .pair = pair, .prompt_opened_think = true });
+    defer sp.deinit();
+    var reasoning: std.ArrayList(u8) = .empty;
+    var content: std.ArrayList(u8) = .empty;
+    for ([_]u32{ 15, 25, 21, 27, 15 }) |id| {
+        const d = try sp.stepToken(id);
+        try reasoning.appendSlice(a, d.reasoning);
+        try content.appendSlice(a, d.content);
+    }
+    try content.appendSlice(a, (try sp.finish()).content);
+    try std.testing.expectEqualStrings("Hello\n\u{FFFD}", reasoning.items);
+    try std.testing.expectEqualStrings("Hello", content.items);
 }
 
 /// Qwen4-style ByteLevel BPE tokenizer with `<think>` (id=3) and `</think>` (id=4)
@@ -3048,6 +3137,27 @@ test "quickserve+quicktok (#1907): a stream does not repeat or mix the text it s
         s.thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&s.srv});
         defer s.stop();
         if (!try sameToolAnswer(&s, tools, "", c.reply, .stop, 1, "tool_calls", c.whole, c.stream)) failed += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), failed);
+}
+
+test "quickserve+quicktok (#2057): a closing tag inside a value loses no call, with and without streaming" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const tools = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}]";
+    const paris = "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>";
+    const unreadable = "<tool_call>{\"town\":\"Rome\"}</tool_call>";
+    var s: HistoryServer = undefined;
+    try s.openWith(gpa, io, QWEN_NOTHINK_TOOL_TEMPLATE, false, TOOL_CALLS_TOKENIZER_JSON, qs.openai.DEFAULT_SSE_KEEP_ALIVE_MS);
+    s.thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&s.srv});
+    defer s.stop();
+
+    var failed: usize = 0;
+    for ([_]struct { reply: []const u8, calls: usize, content: []const u8 }{
+        .{ .reply = "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"see </tool_call> here\"}}</tool_call>\n" ++ paris, .calls = 2, .content = "" },
+        .{ .reply = unreadable ++ "\n" ++ paris, .calls = 1, .content = unreadable },
+    }) |c| {
+        if (!try sameToolAnswer(&s, tools, "", c.reply, .stop, c.calls, "tool_calls", c.content, c.content)) failed += 1;
     }
     try std.testing.expectEqual(@as(usize, 0), failed);
 }

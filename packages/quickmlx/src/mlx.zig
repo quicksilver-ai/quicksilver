@@ -26,7 +26,7 @@ const ext = @import("quicksilver").ext;
 const root = @import("quicksilver");
 const catalog = @import("quickgroup_catalog");
 const op_contract_internal = @import("op_contract_internal");
-const ops_host = @import("quickgroup_ops_host");
+const ops_mlx_abi = @import("quickgroup_ops_mlx_abi");
 const custom_kernel = @import("custom_kernel.zig");
 const mlx_mxfp = @import("mlx_mxfp.zig");
 const qf = @import("quickformats");
@@ -21734,7 +21734,7 @@ fn softmaxLastDimKernel(res: *mlx_array, src_raw: *ArrayBox, precise: bool) c_in
 
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, n: usize, w: i32, prec: bool) ext.Error!void {
-            return ops_host.ops.mlx_abi.softmaxAxisPrecise(ctx.dev, &ctx.pipelines, enc, try denseRowsTensor(st, n, w), try denseRowsTensor(outs[0].outputTensor(), n, w), 1, prec, abi_order);
+            return ops_mlx_abi.ops.softmaxAxisPrecise(ctx.dev, &ctx.pipelines, enc, try denseRowsTensor(st, n, w), try denseRowsTensor(outs[0].outputTensor(), n, w), 1, prec, abi_order);
         }
     };
     const out = encodeOpAlloc1(&.{src}, .{ .dims = src.meta().shapeSlice(), .dt = work_dt, .layout = l }, Runner.run, .{ (src.gpuTensor() catch |err_val| return failOpErr("softmaxLastDimKernel", err_val, &.{})), l.data_size, last, precise }) catch |err_val| return failOpErr("softmaxLastDimKernel", err_val, &.{});
@@ -21871,7 +21871,7 @@ fn runArgReduceAxis(comptime name: []const u8, res: *mlx_array, a: mlx_array, ax
 
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, ax_u: usize) ext.Error!void {
-            const f = if (comptime std.mem.eql(u8, name, "argmax")) ops_host.ops.mlx_abi.argmaxAxis else ops_host.ops.mlx_abi.argminAxis;
+            const f = if (comptime std.mem.eql(u8, name, "argmax")) ops_mlx_abi.ops.argmaxAxis else ops_mlx_abi.ops.argminAxis;
             return f(ctx.dev, &ctx.pipelines, enc, st, outs[0].outputTensor(), ax_u);
         }
     };
@@ -22491,7 +22491,7 @@ pub fn mlx_embed_take_tile(
 
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, tbl: ext.Tensor, id_t: ext.Tensor, tc: u32) ext.Error!void {
-            return ops_host.ops.mlx_abi.embedTakeTile(ctx.dev, &ctx.pipelines, enc, tbl, id_t, outs[0].outputTensor(), tc);
+            return ops_mlx_abi.ops.embedTakeTile(ctx.dev, &ctx.pipelines, enc, tbl, id_t, outs[0].outputTensor(), tc);
         }
     };
     const out = encodeOpAlloc1(&.{ t_raw, id_c }, .{ .dims = dims[0..out_ndim], .dt = t_raw.meta().dtype }, Runner.run, .{ (t_raw.gpuTensor() catch |err_val| return failOpErr("mlx_embed_take_tile", err_val, &.{ table, ids })), (id_c.gpuTensor() catch |err_val| return failOpErr("mlx_embed_take_tile", err_val, &.{ table, ids })), tc_u32 }) catch |err_val| return failOpErr("mlx_embed_take_tile", err_val, &.{ table, ids });
@@ -28044,7 +28044,7 @@ pub fn mlx_gather_mm(
     defer ac.release();
     const dev = ac.ctx.dev;
     const arch_gen = root.capability.archGen(dev.info.observation);
-    const arch_size = ops_host.mlx_sdpa_stock.stockArchChar(dev.info);
+    const arch_size = ops_mlx_abi.mlx_sdpa_stock.stockArchChar(dev.info);
 
     const out_elems: u64 = @as(u64, gi.count) * @as(u64, M) * @as(u64, N);
 
@@ -28426,7 +28426,7 @@ fn gatherQmm(qd: QuantDims, fp_mode: ?mlx_mxfp.Mode, o: GatherQmmOperands, trans
         .supports_nax = info.supportsNax(),
         .enable_tf32 = mlxEnableTf32(),
         .arch_gen = root.capability.archGen(info.observation),
-        .arch_size = ops_host.mlx_sdpa_stock.stockArchChar(info),
+        .arch_size = ops_mlx_abi.mlx_sdpa_stock.stockArchChar(info),
     });
 
     const Runner = struct {
@@ -31244,7 +31244,7 @@ fn runSdpaPad96NaxMlx(
     scale: f32,
     window_size: c_int,
 ) c_int {
-    const stock = ops_host.mlx_sdpa_stock;
+    const stock = ops_mlx_abi.mlx_sdpa_stock;
     const s = mlx_default_gpu_stream_new();
     const pad_to: u32 = 96;
     if (D >= pad_to) return failErr("mlx_fast_sdpa: pad96 requires D < 96");
@@ -31320,7 +31320,7 @@ fn runStockSdpaF16F32(
     force_fused: bool,
     stream: mlx_stream,
 ) c_int {
-    const stock = ops_host.mlx_sdpa_stock;
+    const stock = ops_mlx_abi.mlx_sdpa_stock;
     const has_mask_arr = (mb_raw != null);
     const has_sinks = (sb_raw != null);
     const shape: stock.StockSdpaShape = .{
@@ -35738,7 +35738,7 @@ pub fn mlx_segmented_mm(out: *mlx_array, a: mlx_array, b: mlx_array, segments: m
         .segments_contiguous = seg_contig,
         .supports_nax = dev.info.supportsNax(),
         .enable_tf32 = mlxEnableTf32(),
-        .arch_size = ops_host.mlx_sdpa_stock.stockArchChar(dev.info),
+        .arch_size = ops_mlx_abi.mlx_sdpa_stock.stockArchChar(dev.info),
     });
 
     const Runner = struct {
@@ -37238,7 +37238,7 @@ fn materializeMxfpQuantGroup(
                 r: u32,
                 k: u32,
             ) ext.Error!void {
-                return mlx_mxfp.mlx_abi.quant(ctx.dev, &ctx.pipelines, enc, m, xt, qt, st, gt, r, k, abi_order);
+                return mlx_mxfp.quant(ctx.dev, &ctx.pipelines, enc, m, xt, qt, st, gt, r, k);
             }
         };
         if (gs_c) |gb| {
@@ -37411,7 +37411,7 @@ fn mxfpDequantize(
                 r: u32,
                 k: u32,
             ) ext.Error!void {
-                return mlx_mxfp.mlx_abi.dequant(ctx.dev, &ctx.pipelines, enc, m, wt, st, gt, ot, r, k, abi_order);
+                return mlx_mxfp.dequant(ctx.dev, &ctx.pipelines, enc, m, wt, st, gt, ot, r, k);
             }
         };
         if (gs_c) |gb| {

@@ -525,7 +525,6 @@ pub const quickformats = [_]root.Site{
 };
 
 pub const quicktok = [_]root.Site{
-    .{ .path = "packages/quicktok/src/decode_stream.zig", .decl = "DecodeStreamImpl" },
     .{ .path = "packages/quicktok/src/diag.zig", .decl = "lastErrorAlloc" },
     .{ .path = "packages/quicktok/src/gguf_loader.zig", .decl = "appendJsonString" },
     .{ .path = "packages/quicktok/src/gguf_loader.zig", .decl = "appendPostProcessorJson" },
@@ -565,8 +564,6 @@ pub const quicktok = [_]root.Site{
     .{ .path = "packages/quicktok/src/root.zig", .decl = "Template.renderSpansAlloc" },
     .{ .path = "packages/quicktok/src/root.zig", .decl = "Template.renderSpansOptionsAlloc" },
     .{ .path = "packages/quicktok/src/root.zig", .decl = "Tokenizer.addedTokensAlloc" },
-    .{ .path = "packages/quicktok/src/root.zig", .decl = "Tokenizer.appendByteLevelToken" },
-    .{ .path = "packages/quicktok/src/root.zig", .decl = "Tokenizer.appendReplaceMetaspace" },
     .{ .path = "packages/quicktok/src/root.zig", .decl = "Tokenizer.decodeAlloc" },
     .{ .path = "packages/quicktok/src/root.zig", .decl = "Tokenizer.decodeTokenRawBytesAlloc" },
     .{ .path = "packages/quicktok/src/root.zig", .decl = "Tokenizer.encodeAlloc" },

@@ -184,6 +184,8 @@ def _make_extra_wheel_record(
     whl_name: str,
     whl_sha: str,
     mlx_version: str = "0.33.0+quicksilver.1",
+    empty_home_install: str = "PASS",
+    selfcheck: str = "PASS",
     mlx_result: str = "PASS",
     mlx_skip_sha: str = "3" * 64,
     mlx_skip_count: int = 2,
@@ -197,6 +199,8 @@ def _make_extra_wheel_record(
         "mlx_version": mlx_version,
         "wheel_name": whl_name,
         "wheel_sha256": whl_sha,
+        "empty_home_install": empty_home_install,
+        "selfcheck": selfcheck,
         "mlx_suite": {
             "result": mlx_result,
             "skip_tsv_sha256": mlx_skip_sha,
@@ -220,8 +224,12 @@ def _make_omlx_receipt(
     whl_sha: str,
     mlx_version: str = "0.33.0+quicksilver.1",
     result: str = "PASS",
+    verified: object = True,
     suite: str = "omlx",
     omlx_commit: str = "e5bd856989aec37ab5bd9cf10bd1220f4fbd8ab5",
+    empty_home_install: str = "PASS",
+    selfcheck: str = "PASS",
+    build_run_id: int | None = None,
     skip_tsv_sha256: str = "1" * 64,
     skip_count: int = 3,
     expected_failures_tsv_sha256: str = "2" * 64,
@@ -233,18 +241,23 @@ def _make_omlx_receipt(
     obj: dict = {
         "suite": suite,
         "result": result,
+        "verified": verified,
         "quicksilver_commit": commit_sha,
         "omlx_commit": omlx_commit,
         "python": "cp312",
         "mlx_version": mlx_version,
         "wheel_name": whl_name,
         "wheel_sha256": whl_sha,
+        "empty_home_install": empty_home_install,
+        "selfcheck": selfcheck,
         "skip_tsv_sha256": skip_tsv_sha256,
         "skip_count": skip_count,
         "expected_failures_tsv_sha256": expected_failures_tsv_sha256,
         "expected_failure_count": expected_failure_count,
         "pytest_summary": pytest_summary,
     }
+    if build_run_id is not None:
+        obj["build_run_id"] = build_run_id
     if extra_wheels is not None:
         obj["extra_wheels"] = extra_wheels
     if extra_overrides:
@@ -321,33 +334,46 @@ class TestMlxWheelRelease(unittest.TestCase):
         reh = job_blocks["rehearse-publish"]
         pub = job_blocks["publish"]
 
-        # build-wheels runs oMLX suite (cp312) + MLX parity/model-loading (cp311/cp313)
-        # and uploads receipt, logs, and unstripped dylib.
-        self.assertIn("scripts/verify-mlx-wheel-omlx-suite.sh", bld)
-        self.assertIn("--extra-wheel", bld)
-        self.assertIn("omlx-suite-receipt.json", bld)
-        self.assertIn("omlx-main.log", bld)
-        self.assertIn("suite-logs/**", bld)
+        # build-wheels runs on hosted Mac: builds & statically checks wheels WITHOUT importing
+        # them, marks output "not verified, needs a receipt", and uploads wheels + unstripped dylib.
+        self.assertIn("scripts/package-mlx-wheel.sh", bld)
+        self.assertFalse(
+            any(
+                ln.strip().startswith(("scripts/verify-mlx-wheel-omlx-suite.sh", "bash scripts/verify-mlx-wheel-omlx-suite.sh"))
+                for ln in bld.splitlines()
+            ),
+            "build-wheels must not execute verify-mlx-wheel-omlx-suite.sh on hosted Mac",
+        )
+        self.assertNotIn("--skip-selfcheck", bld)
+        self.assertIn("not verified, needs a receipt", bld)
         self.assertIn("libquicksilver-unstripped.dylib", bld)
 
-        # Rehearsal stays strictly read-only, zero secrets, outside qpk-release.
+        # Rehearsal stays strictly read-only, zero secrets, outside qpk-release, and verifies
+        # build_run_id + GPU receipt before assembling unsigned artifacts.
         self.assertIn("workflow_dispatch", reh)
         self.assertIn("inputs.dry_run", reh)
         self.assertIn("contents: read", reh)
+        self.assertIn("actions: read", reh)
         self.assertNotIn("contents: write", reh)
         self.assertNotIn("environment:", reh)
         self.assertNotIn("secrets.", reh)
         self.assertNotIn("--publish", reh)
         self.assertIn("zig build qpk-release-sums", reh)
+        self.assertIn("--expected-build-run-id", reh)
+        self.assertIn("run-id:", reh)
 
-        # Publish requires annotated tag, qpk-release env, official repo, single-owner sums tool,
-        # and verifies BEFORE writing PRIVATE_PEM to disk.
+        # Publish requires annotated tag, qpk-release env, official repo, extracts GPU receipt
+        # from the annotated tag, validates build_run_id, downloads exact wheels without rebuilding,
+        # verifies BEFORE writing PRIVATE_PEM to disk, and calls single-owner qpk-release-sums.
         self.assertIn("environment: qpk-release", pub)
         self.assertIn("quicksilver-ai/quicksilver", pub)
         self.assertIn("refs/tags/mlx-v", pub)
         self.assertIn('git cat-file -t "refs/tags/$GITHUB_REF_NAME"', pub)
+        self.assertIn("--extract-tag-receipt", pub)
+        self.assertIn("run-id:", pub)
         self.assertIn("zig build qpk-release-sums", pub)
         self.assertIn("--verify-only", pub)
+        self.assertIn("--expected-build-run-id", pub)
         self.assertLess(pub.index("--verify-only"), pub.index('"$PRIVATE_PEM" > "$sign_key"'))
         self.assertIn("--publish", pub)
 
@@ -358,11 +384,29 @@ class TestMlxWheelRelease(unittest.TestCase):
         rel_lib_text = RELEASE_LIB.read_text(encoding="utf-8")
         self.assertNotIn("dgst -sha256 -sign", rel_lib_text)
 
-        # package-mlx-wheel.sh installs hash-pinned numpy before running smoke_test.py selfcheck.
+        # package-mlx-wheel.sh has NO --skip-selfcheck flag, does NOT import mlx, and marks
+        # output "not verified, needs a receipt".
         pkg_text = PACKAGE_SCRIPT.read_text(encoding="utf-8")
-        self.assertIn("compat-suites.requirements.txt", pkg_text)
-        self.assertIn("--require-hashes -r \"$numpy_req\"", pkg_text)
-        self.assertLess(pkg_text.index("--require-hashes -r \"$numpy_req\""), pkg_text.index("smoke_test.py\" selfcheck"))
+        pkg_code = re.sub(r"(?m)^\s*#.*$", "", pkg_text)
+        self.assertNotIn("--skip-selfcheck", pkg_text)
+        self.assertNotIn("import mlx", pkg_code)
+        self.assertIn("not verified, needs a receipt", pkg_text)
+        bad_flag = subprocess.run(
+            ["bash", str(PACKAGE_SCRIPT), "--skip-selfcheck"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(bad_flag.returncode, 2, f"--skip-selfcheck must be rejected: {bad_flag.stderr}")
+
+        # verify-mlx-wheel-omlx-suite.sh owns GPU empty-HOME install + hash-pinned numpy +
+        # smoke_test.py selfcheck across all three ABIs and sets verified=True in receipt.
+        ver_text = VERIFY_SUITE_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("compat-suites.requirements.txt", ver_text)
+        self.assertIn("--require-hashes -r \"$numpy_req\"", ver_text)
+        self.assertLess(ver_text.index("--require-hashes -r \"$numpy_req\""), ver_text.index("smoke_test.py\" selfcheck"))
+        self.assertIn('"verified": True', ver_text)
+        self.assertIn('"empty_home_install": "PASS"', ver_text)
+        self.assertIn('"selfcheck": "PASS"', ver_text)
 
         # All scripts have valid bash syntax.
         for script in (RELEASE_LIB, PACKAGE_SCRIPT, VERIFY_SUITE_SCRIPT, COMPAT_SUITES_SCRIPT, PREPARE_SCRIPT, BUILD_SH):
@@ -658,10 +702,15 @@ class TestMlxWheelRelease(unittest.TestCase):
             self.assertEqual(prov["libquicksilver_stripped_sha256"], hashlib.sha256(stripped).hexdigest())
             self.assertEqual(prov["libquicksilver_unstripped_sha256"], hashlib.sha256(unstripped).hexdigest())
             self.assertEqual(prov["omlx_suite"]["result"], "PASS")
+            self.assertEqual(prov["verification_status"], "verified")
             self.assertEqual(prov["verification_scope"]["omlx_full_suite_python"], "cp312")
             self.assertEqual(
                 prov["verification_scope"]["mlx_parity_and_model_loading_pythons"],
                 ["cp311", "cp313"],
+            )
+            self.assertEqual(
+                prov["verification_scope"]["empty_home_and_selfcheck_pythons"],
+                ["cp311", "cp312", "cp313"],
             )
             self.assertEqual(len(prov["wheels"]), 3)
             self.assertIn("mlx-0.33.0+quicksilver.1-cp312-cp312-macosx_27_0_arm64.whl", summary.read_text())
@@ -815,8 +864,10 @@ class TestMlxWheelRelease(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("disagrees across wheels", r.stderr)
 
-            # Negative 13: missing / failed / wrong-suite / wrong-commit / wrong-version /
-            # wrong-wheel-sha / missing-omlx-commit / missing-or-failed extra_wheels in receipt.
+            # Negative 13: missing / failed / unverified / wrong-suite / wrong-commit /
+            # wrong-version / wrong-wheel-sha / missing-empty-home-or-selfcheck /
+            # wrong-build-run-id / missing-omlx-commit / two-of-three wheels in dist or receipt /
+            # one-byte wheel change (even when .meta.json is updated to match the changed wheel).
             d_rec_bad, _ = build_valid_dist("dist-bad-omlx")
             cp311_whl = next(d_rec_bad.glob("*cp311*.whl"))
             cp312_whl = next(d_rec_bad.glob("*cp312*.whl"))
@@ -831,13 +882,39 @@ class TestMlxWheelRelease(unittest.TestCase):
             self.assertNotEqual(run_prepare(d_rec_bad, receipt=root / "nonexistent.json").returncode, 0)
             for label, r_kw in (
                 ("failed", {"result": "FAIL", "extra_wheels": valid_extras}),
+                ("not-verified", {"verified": False, "extra_wheels": valid_extras}),
+                ("missing-selfcheck-cp312", {"selfcheck": "SKIPPED", "extra_wheels": valid_extras}),
+                ("missing-empty-home-cp312", {"empty_home_install": "FAIL", "extra_wheels": valid_extras}),
                 ("wrong-suite", {"suite": "mlx", "extra_wheels": valid_extras}),
                 ("wrong-commit", {"commit_sha": "c" * 40, "extra_wheels": valid_extras}),
                 ("wrong-mlx-ver", {"mlx_version": "0.33.0+quicksilver.2", "extra_wheels": valid_extras}),
                 ("wrong-wheel-sha", {"whl_sha": "0" * 64, "extra_wheels": valid_extras}),
                 ("bad-omlx-commit", {"omlx_commit": "not-a-sha", "extra_wheels": valid_extras}),
                 ("no-extra-wheels", {"extra_wheels": None}),
-                ("missing-cp311", {"extra_wheels": [valid_extras[1]]}),
+                ("two-of-three-in-receipt-missing-cp311", {"extra_wheels": [valid_extras[1]]}),
+                ("two-of-three-in-receipt-missing-cp313", {"extra_wheels": [valid_extras[0]]}),
+                (
+                    "cp311-selfcheck-fail",
+                    {
+                        "extra_wheels": [
+                            _make_extra_wheel_record(
+                                py_tag="cp311", whl_name=cp311_whl.name, whl_sha=cp311_sha, selfcheck="FAIL"
+                            ),
+                            valid_extras[1],
+                        ]
+                    },
+                ),
+                (
+                    "cp313-empty-home-fail",
+                    {
+                        "extra_wheels": [
+                            valid_extras[0],
+                            _make_extra_wheel_record(
+                                py_tag="cp313", whl_name=cp313_whl.name, whl_sha=cp313_sha, empty_home_install="FAIL"
+                            ),
+                        ]
+                    },
+                ),
                 (
                     "cp311-mlx-fail",
                     {
@@ -877,12 +954,121 @@ class TestMlxWheelRelease(unittest.TestCase):
                     whl_sha=r_kw.get("whl_sha", cp312_sha),
                     mlx_version=r_kw.get("mlx_version", "0.33.0+quicksilver.1"),
                     result=r_kw.get("result", "PASS"),
+                    verified=r_kw.get("verified", True),
                     suite=r_kw.get("suite", "omlx"),
                     omlx_commit=r_kw.get("omlx_commit", "e5bd856989aec37ab5bd9cf10bd1220f4fbd8ab5"),
+                    empty_home_install=r_kw.get("empty_home_install", "PASS"),
+                    selfcheck=r_kw.get("selfcheck", "PASS"),
                     extra_wheels=r_kw.get("extra_wheels"),
                 )
                 r = run_prepare(d_rec_bad, receipt=bad_r)
                 self.assertNotEqual(r.returncode, 0, f"expected failure for omlx receipt case {label}")
+
+            # Negative 13b: two of three wheels present in dist (missing cp311 wheel).
+            d_two, r_two = build_valid_dist("dist-two-of-three")
+            next(d_two.glob("*cp311*.whl")).unlink()
+            r = run_prepare(d_two, receipt=r_two)
+            self.assertNotEqual(r.returncode, 0, "expected failure when only 2 of 3 wheels exist in dist")
+            self.assertIn("missing or empty wheel", r.stderr)
+
+            # Negative 13c: one changed byte in any wheel (cp311, cp312, or cp313), even when
+            # the wheel is validly re-packed with matching RECORD and updated .meta.json, fails
+            # closed against the original GPU receipt.
+            for changed_cp in ("cp311", "cp312", "cp313"):
+                d_1b, r_1b = build_valid_dist(f"dist-1byte-{changed_cp}")
+                # Rebuild ONLY that wheel with a 1-byte change in its extension payload, updating
+                # its .meta.json to match, while keeping r_1b bound to the original wheel sha256.
+                _make_synthetic_wheel(
+                    d_1b,
+                    mlx_ver="0.33.0",
+                    qs_build=1,
+                    cp_tag=changed_cp,
+                    plat_tag="macosx_27_0_arm64",
+                    macos_min="27.2",
+                    commit_sha=commit_sha,
+                    stripped_lib_bytes=stripped,
+                    unstripped_lib_bytes=unstripped,
+                    init_override=(
+                        _render_mlx_init_from_build_sh("0.33.0+quicksilver.1", "27.2") + b"\n"
+                    ),
+                )
+                r = run_prepare(d_1b, receipt=r_1b)
+                self.assertNotEqual(
+                    r.returncode,
+                    0,
+                    f"expected failure for 1-byte changed {changed_cp} wheel against original receipt",
+                )
+                self.assertIn("does not match", r.stderr)
+
+            # Negative 13d: --expected-build-run-id mismatch.
+            d_rid, _ = build_valid_dist("dist-run-id")
+            r_rid = _make_omlx_receipt(
+                root / "rec-run-id.json",
+                commit_sha=commit_sha,
+                whl_name=cp312_whl.name,
+                whl_sha=cp312_sha,
+                build_run_id=123456,
+                extra_wheels=valid_extras,
+            )
+            r_ok_rid = run_prepare(d_rid, receipt=r_rid, extra=["--expected-build-run-id", "123456", "--verify-only"])
+            self.assertEqual(r_ok_rid.returncode, 0, r_ok_rid.stderr)
+            r_bad_rid = run_prepare(d_rid, receipt=r_rid, extra=["--expected-build-run-id", "999999", "--verify-only"])
+            self.assertNotEqual(r_bad_rid.returncode, 0)
+            self.assertIn("build_run_id", r_bad_rid.stderr)
+
+            # Positive & negative tests for --extract-tag-receipt on a real git repo.
+            tag_repo = root / "tag-repo"
+            tag_repo.mkdir()
+            subprocess.run(["git", "-C", str(tag_repo), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(tag_repo), "config", "user.email", "ci@test.local"], check=True)
+            subprocess.run(["git", "-C", str(tag_repo), "config", "user.name", "CI"], check=True)
+            (tag_repo / "README.md").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(tag_repo), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(tag_repo), "commit", "-q", "-m", "init"], check=True)
+            tag_msg = (
+                "Release mlx 0.33.0+quicksilver.1\n\n"
+                "---BEGIN OMLX-SUITE-RECEIPT---\n"
+                + r_rid.read_text(encoding="utf-8")
+                + "---END OMLX-SUITE-RECEIPT---\n"
+            )
+            subprocess.run(
+                ["git", "-C", str(tag_repo), "tag", "-a", "mlx-v0.33.0-qs.1", "-m", tag_msg],
+                check=True,
+            )
+            subprocess.run(["git", "-C", str(tag_repo), "tag", "mlx-v0.33.0-qs.2"], check=True)  # lightweight
+            subprocess.run(
+                ["git", "-C", str(tag_repo), "tag", "-a", "mlx-v0.33.0-qs.3", "-m", "no receipt here"],
+                check=True,
+            )
+            extracted = root / "extracted-receipt.json"
+            ex_ok = subprocess.run(
+                [
+                    "bash", str(PREPARE_SCRIPT),
+                    "--extract-tag-receipt", "mlx-v0.33.0-qs.1",
+                    "--out-receipt", str(extracted),
+                    "--repo-root", str(tag_repo),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(ex_ok.returncode, 0, ex_ok.stderr)
+            self.assertEqual(json.loads(extracted.read_text(encoding="utf-8"))["build_run_id"], 123456)
+            for bad_tag, want_err in (
+                ("mlx-v0.33.0-qs.2", "annotated tag"),
+                ("mlx-v0.33.0-qs.3", "BEGIN OMLX-SUITE-RECEIPT"),
+            ):
+                ex_bad = subprocess.run(
+                    [
+                        "bash", str(PREPARE_SCRIPT),
+                        "--extract-tag-receipt", bad_tag,
+                        "--out-receipt", str(root / f"bad-{bad_tag}.json"),
+                        "--repo-root", str(tag_repo),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(ex_bad.returncode, 0)
+                self.assertIn(want_err, ex_bad.stderr)
 
             # Negative 14: existing release, existing draft in list, and non-404 gh error via stub gh.
             stub_bin = root / "stub-bin"

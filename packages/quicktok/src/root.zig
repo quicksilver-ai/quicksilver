@@ -53,7 +53,7 @@ const SPECIAL_TOKEN_KEYS = [_][]const u8{
 };
 
 const METASPACE_UTF8 = "\xe2\x96\x81";
-const REPLACEMENT_UTF8 = "\xef\xbf\xbd";
+pub const REPLACEMENT_UTF8 = "\xef\xbf\xbd";
 
 pub const Error = error{
     InvalidArg,
@@ -192,7 +192,6 @@ const TokenizerMeta = struct {
     decoder_replace_metaspace: bool = false,
     decoder_byte_fallback: bool = false,
     decoder_strip_leading_space: bool = false,
-    decoder_replace_before_byte_fallback: bool = false,
 
     fn deinit(self: *TokenizerMeta, allocator: Allocator) void {
         if (self.post_bos_ids.len > 0) allocator.free(self.post_bos_ids);
@@ -511,7 +510,6 @@ fn validateDecoder(dec: std.json.Value, meta: *TokenizerMeta) Error!void {
         meta.decoder_replace_metaspace = true;
         meta.decoder_byte_fallback = true;
         meta.decoder_strip_leading_space = true;
-        meta.decoder_replace_before_byte_fallback = true;
         return;
     }
     diag.setFmt("unsupported tokenizer decoder type '{s}'", .{t.string});
@@ -825,86 +823,57 @@ fn parseAndValidateMeta(
     return meta;
 }
 
+/// What the first bytes of a text are: a `complete` character, the start of one that more bytes can complete
+/// (`open`), or bytes that no character starts with (`broken`, the maximal subpart of WHATWG / Rust).
+pub const FirstUtf8 = struct { len: usize, state: enum { complete, open, broken } };
+
+/// Reads the first character of `bytes`, which is not empty.
+pub fn firstUtf8(bytes: []const u8) FirstUtf8 {
+    const b0 = bytes[0];
+    const len: usize = switch (b0) {
+        0x00...0x7F => 1,
+        0xC2...0xDF => 2,
+        0xE0...0xEF => 3,
+        0xF0...0xF4 => 4,
+        else => return .{ .len = 1, .state = .broken },
+    };
+    for (1..len) |i| {
+        if (i == bytes.len) return .{ .len = i, .state = .open };
+        var low: u8 = 0x80;
+        var high: u8 = 0xBF;
+        // The second byte rules out long forms, surrogates and values after U+10FFFF.
+        if (i == 1) switch (b0) {
+            0xE0 => low = 0xA0,
+            0xED => high = 0x9F,
+            0xF0 => low = 0x90,
+            0xF4 => high = 0x8F,
+            else => {},
+        };
+        if (bytes[i] < low or bytes[i] > high) return .{ .len = i, .state = .broken };
+    }
+    return .{ .len = len, .state = .complete };
+}
+
 /// WHATWG / Rust `String::from_utf8_lossy` maximal-subpart U+FFFD replacement.
 /// Preserves valid UTF-8 byte runs verbatim and replaces each maximal invalid
-/// prefix with a single U+FFFD (matching HF `tokenizers-0.22.1` and `DecodeStream`).
+/// prefix with a single U+FFFD (matching HF `tokenizers-0.22.1`).
 pub fn utf8LossyAlloc(allocator: Allocator, bytes: []const u8) Allocator.Error![]u8 {
-    if (std.unicode.utf8ValidateSlice(bytes)) {
-        return allocator.dupe(u8, bytes);
-    }
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.ensureTotalCapacity(allocator, bytes.len);
+    try appendUtf8Lossy(allocator, &out, bytes);
+    return out.toOwnedSlice(allocator);
+}
 
+/// `utf8LossyAlloc` at the end of `out`.
+pub fn appendUtf8Lossy(allocator: Allocator, out: *std.ArrayList(u8), bytes: []const u8) Allocator.Error!void {
+    try out.ensureUnusedCapacity(allocator, bytes.len);
+    if (std.unicode.utf8ValidateSlice(bytes)) return out.appendSliceAssumeCapacity(bytes);
     var i: usize = 0;
     while (i < bytes.len) {
-        const b0 = bytes[i];
-        if (b0 < 0x80) {
-            try out.append(allocator, b0);
-            i += 1;
-            continue;
-        }
-        if (b0 >= 0xC2 and b0 <= 0xDF) {
-            if (i + 1 < bytes.len and (bytes[i + 1] & 0xC0) == 0x80) {
-                try out.appendSlice(allocator, bytes[i .. i + 2]);
-                i += 2;
-            } else {
-                try out.appendSlice(allocator, REPLACEMENT_UTF8);
-                i += 1;
-            }
-            continue;
-        }
-        if (b0 >= 0xE0 and b0 <= 0xEF) {
-            const b1_ok = i + 1 < bytes.len and switch (b0) {
-                0xE0 => bytes[i + 1] >= 0xA0 and bytes[i + 1] <= 0xBF,
-                0xED => bytes[i + 1] >= 0x80 and bytes[i + 1] <= 0x9F,
-                else => (bytes[i + 1] & 0xC0) == 0x80,
-            };
-            if (b1_ok) {
-                if (i + 2 < bytes.len and (bytes[i + 2] & 0xC0) == 0x80) {
-                    try out.appendSlice(allocator, bytes[i .. i + 3]);
-                    i += 3;
-                } else {
-                    try out.appendSlice(allocator, REPLACEMENT_UTF8);
-                    i += 2;
-                }
-            } else {
-                try out.appendSlice(allocator, REPLACEMENT_UTF8);
-                i += 1;
-            }
-            continue;
-        }
-        if (b0 >= 0xF0 and b0 <= 0xF4) {
-            const b1_ok = i + 1 < bytes.len and switch (b0) {
-                0xF0 => bytes[i + 1] >= 0x90 and bytes[i + 1] <= 0xBF,
-                0xF4 => bytes[i + 1] >= 0x80 and bytes[i + 1] <= 0x8F,
-                else => (bytes[i + 1] & 0xC0) == 0x80,
-            };
-            if (b1_ok) {
-                const b2_ok = i + 2 < bytes.len and (bytes[i + 2] & 0xC0) == 0x80;
-                if (b2_ok) {
-                    if (i + 3 < bytes.len and (bytes[i + 3] & 0xC0) == 0x80) {
-                        try out.appendSlice(allocator, bytes[i .. i + 4]);
-                        i += 4;
-                    } else {
-                        try out.appendSlice(allocator, REPLACEMENT_UTF8);
-                        i += 3;
-                    }
-                } else {
-                    try out.appendSlice(allocator, REPLACEMENT_UTF8);
-                    i += 2;
-                }
-            } else {
-                try out.appendSlice(allocator, REPLACEMENT_UTF8);
-                i += 1;
-            }
-            continue;
-        }
-        // Invalid lead byte or stray continuation byte.
-        try out.appendSlice(allocator, REPLACEMENT_UTF8);
-        i += 1;
+        const first = firstUtf8(bytes[i..]);
+        try out.appendSlice(allocator, if (first.state == .complete) bytes[i..][0..first.len] else REPLACEMENT_UTF8);
+        i += first.len;
     }
-    return out.toOwnedSlice(allocator);
 }
 
 fn decodeCodepointAt(text: []const u8, pos: usize) struct { cp: u21, len: usize } {
@@ -2020,6 +1989,50 @@ pub const Tokenizer = struct {
         }
     }
 
+    /// What `appendTokenText` appended.
+    pub const TokenText = enum {
+        /// Nothing: the token is unknown, or special and skipped. It does not end a row of byte tokens.
+        none,
+        /// The byte of a SentencePiece byte token such as `<0x0A>`.
+        byte,
+        /// The text of any other token. For ByteLevel it can end inside a character.
+        text,
+    };
+
+    /// Appends what one token adds to a decoded text. The one place that turns a token into bytes.
+    pub fn appendTokenText(
+        self: *const Tokenizer,
+        allocator: Allocator,
+        out: *std.ArrayList(u8),
+        id: u32,
+        skip_special_tokens: bool,
+    ) Allocator.Error!TokenText {
+        if (skip_special_tokens and self.flagged_special_ids.contains(id)) return .none;
+        const token = self.inner.id_to_token.get(id) orelse return .none;
+        // An added token is literal text.
+        if (self.added_token_ids.contains(id)) {
+            try out.appendSlice(allocator, token);
+            return .text;
+        }
+        switch (self.meta.decoder_kind) {
+            .byte_level => try self.appendByteLevelToken(allocator, out, token),
+            .sentencepiece => {
+                if (self.meta.decoder_byte_fallback) {
+                    if (UpstreamLoad.byteTokenValue(token)) |b| {
+                        try out.append(allocator, b);
+                        return .byte;
+                    }
+                }
+                if (self.meta.decoder_replace_metaspace) {
+                    try appendReplaceMetaspace(allocator, out, token);
+                } else {
+                    try out.appendSlice(allocator, token);
+                }
+            },
+        }
+        return .text;
+    }
+
     pub fn decodeAlloc(
         self: *const Tokenizer,
         allocator: Allocator,
@@ -2036,15 +2049,7 @@ pub const Tokenizer = struct {
                 // stream is decoded with lossy UTF-8 (maximal-subpart U+FFFD).
                 var raw_bytes: std.ArrayList(u8) = .empty;
                 defer raw_bytes.deinit(allocator);
-                for (ids) |id| {
-                    if (skip_special_tokens and self.flagged_special_ids.contains(id)) continue;
-                    const token = self.inner.id_to_token.get(id) orelse continue;
-                    if (self.added_token_ids.contains(id)) {
-                        try raw_bytes.appendSlice(allocator, token);
-                    } else {
-                        try self.appendByteLevelToken(allocator, &raw_bytes, token);
-                    }
-                }
+                for (ids) |id| _ = try self.appendTokenText(allocator, &raw_bytes, id, skip_special_tokens);
                 return utf8LossyAlloc(allocator, raw_bytes.items);
             },
             .sentencepiece => {
@@ -2052,31 +2057,22 @@ pub const Tokenizer = struct {
                 defer fused.deinit(allocator);
                 var pending_bytes: std.ArrayList(u8) = .empty;
                 defer pending_bytes.deinit(allocator);
+                var token_text: std.ArrayList(u8) = .empty;
+                defer token_text.deinit(allocator);
 
                 for (ids) |id| {
-                    if (skip_special_tokens and self.flagged_special_ids.contains(id)) continue;
-                    const token = self.inner.id_to_token.get(id) orelse continue;
-
-                    if (self.meta.decoder_byte_fallback and !self.added_token_ids.contains(id)) {
-                        if (UpstreamLoad.byteTokenValue(token)) |b| {
-                            try pending_bytes.append(allocator, b);
-                            continue;
-                        }
-                    }
-                    // Every other token ends the run of bytes, an added token too.
-                    if (pending_bytes.items.len > 0) {
-                        try flushByteFallbackRun(allocator, &fused, &pending_bytes, self.meta.decoder_replace_metaspace and !self.meta.decoder_replace_before_byte_fallback);
-                    }
-
-                    if (self.meta.decoder_replace_metaspace and !self.added_token_ids.contains(id)) {
-                        try appendReplaceMetaspace(allocator, &fused, token);
-                    } else {
-                        try fused.appendSlice(allocator, token);
+                    token_text.clearRetainingCapacity();
+                    switch (try self.appendTokenText(allocator, &token_text, id, skip_special_tokens)) {
+                        .none => {},
+                        .byte => try pending_bytes.appendSlice(allocator, token_text.items),
+                        .text => {
+                            // Every other token ends the run of bytes, an added token too.
+                            try flushByteFallbackRun(allocator, &fused, &pending_bytes);
+                            try fused.appendSlice(allocator, token_text.items);
+                        },
                     }
                 }
-                if (pending_bytes.items.len > 0) {
-                    try flushByteFallbackRun(allocator, &fused, &pending_bytes, self.meta.decoder_replace_metaspace and !self.meta.decoder_replace_before_byte_fallback);
-                }
+                try flushByteFallbackRun(allocator, &fused, &pending_bytes);
 
                 const start: usize = if (self.meta.decoder_strip_leading_space and fused.items.len > 0 and fused.items[0] == ' ') 1 else 0;
                 return utf8LossyAlloc(allocator, fused.items[start..]);
@@ -2093,30 +2089,9 @@ pub const Tokenizer = struct {
         id: u32,
     ) Allocator.Error!?[]u8 {
         diag.clear();
-        const token = self.inner.id_to_token.get(id) orelse return null;
-        if (self.added_token_ids.contains(id)) {
-            return try allocator.dupe(u8, token);
-        }
         var raw: std.ArrayList(u8) = .empty;
         errdefer raw.deinit(allocator);
-        switch (self.meta.decoder_kind) {
-            .byte_level => {
-                try self.appendByteLevelToken(allocator, &raw, token);
-            },
-            .sentencepiece => {
-                if (self.meta.decoder_byte_fallback) {
-                    if (UpstreamLoad.byteTokenValue(token)) |b| {
-                        try raw.append(allocator, b);
-                        return try raw.toOwnedSlice(allocator);
-                    }
-                }
-                if (self.meta.decoder_replace_metaspace) {
-                    try appendReplaceMetaspace(allocator, &raw, token);
-                } else {
-                    try raw.appendSlice(allocator, token);
-                }
-            },
-        }
+        if (try self.appendTokenText(allocator, &raw, id, false) == .none) return null;
         return try raw.toOwnedSlice(allocator);
     }
 
@@ -2155,14 +2130,9 @@ fn flushByteFallbackRun(
     allocator: Allocator,
     out: *std.ArrayList(u8),
     pending: *std.ArrayList(u8),
-    replace_metaspace: bool,
 ) Allocator.Error!void {
     if (std.unicode.utf8ValidateSlice(pending.items)) {
-        if (replace_metaspace) {
-            try Tokenizer.appendReplaceMetaspace(allocator, out, pending.items);
-        } else {
-            try out.appendSlice(allocator, pending.items);
-        }
+        try out.appendSlice(allocator, pending.items);
     } else {
         // Match HF `ByteFallback` decoder: invalid UTF-8 run emits U+FFFD per byte.
         for (pending.items) |_| try out.appendSlice(allocator, REPLACEMENT_UTF8);
@@ -2170,8 +2140,7 @@ fn flushByteFallbackRun(
     pending.clearRetainingCapacity();
 }
 
-pub const DecodeStreamImpl = decode_stream.DecodeStreamImpl;
-pub const DecodeStream = decode_stream.DecodeStreamImpl(Tokenizer, Error);
+pub const DecodeStream = decode_stream.DecodeStream;
 
 /// Sets the last error for a tokenizer or template file that cannot be read: its name, the reason and the limit (#1880).
 fn noteReadError(name: []const u8, max_bytes: usize, err: fsopen.Error) void {
@@ -2934,4 +2903,31 @@ pub const Template = struct {
 
 test {
     _ = tools;
+    _ = decode_stream;
+}
+
+test "error-path: Tokenizer.appendTokenText, appendUtf8Lossy" {
+    const qsgate = @import("qsgate");
+    var tok = try Tokenizer.openJsonBytes(std.testing.io, std.testing.allocator,
+        \\{"version":"1.0","normalizer":null,"post_processor":null,
+        \\ "added_tokens":[{"id":3,"content":"<s>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],
+        \\ "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
+        \\ "decoder":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true},
+        \\ "model":{"type":"BPE","unk_token":null,"merges":[],"vocab":{"aĊ":0,"ÿ":1,"<s>":3}}}
+    );
+    defer tok.deinit();
+    _ = try qsgate.run(struct {
+        fn go(a: Allocator, t: *const Tokenizer) !void {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(a);
+            try std.testing.expectEqual(.text, try t.appendTokenText(a, &out, 0, true));
+            try std.testing.expectEqual(.text, try t.appendTokenText(a, &out, 1, true));
+            try std.testing.expectEqual(.none, try t.appendTokenText(a, &out, 3, true));
+            try std.testing.expectEqual(.text, try t.appendTokenText(a, &out, 3, false));
+            try std.testing.expectEqual(.none, try t.appendTokenText(a, &out, 99, false));
+            try std.testing.expectEqualStrings("a\n\xFF<s>", out.items);
+            try appendUtf8Lossy(a, &out, "b\xE6\x97c\xF0");
+            try std.testing.expectEqualStrings("a\n\xFF<s>b\u{FFFD}c\u{FFFD}", out.items);
+        }
+    }.go, .{&tok});
 }

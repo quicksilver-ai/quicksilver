@@ -13,8 +13,6 @@ const Error = types.Error;
 const DType = types.DType;
 const Tensor = types.Tensor;
 const Device = device.Device;
-const MathOrder = types.MathOrder;
-const MathCaller = types.MathCaller;
 const Pipeline = device.Pipeline;
 const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
@@ -280,27 +278,7 @@ pub fn dequant(
     out: Tensor,
     rows: u32,
     K: u32,
-    order: MathOrder,
 ) Error!void {
-    return dequantWithCaller(dev, cache, enc, mode, w, scales, global_scale, out, rows, K, order, .native);
-}
-
-fn dequantWithCaller(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    mode: Mode,
-    w: Tensor,
-    scales: Tensor,
-    global_scale: ?Tensor,
-    out: Tensor,
-    rows: u32,
-    K: u32,
-    order: MathOrder,
-    caller: MathCaller,
-) Error!void {
-    _ = order;
-    _ = caller;
     if (K == 0 or (K % mode.groupSize()) != 0) return Error.InvalidShape;
     if (rows == 0) return;
     const facts: op_contract.Facts(DEQUANT_ARG) = .init(.{
@@ -347,27 +325,7 @@ pub fn quant(
     global_scale: ?Tensor,
     rows: u32,
     K: u32,
-    order: MathOrder,
 ) Error!void {
-    return quantWithCaller(dev, cache, enc, mode, x, w_q, scales, global_scale, rows, K, order, .native);
-}
-
-fn quantWithCaller(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    mode: Mode,
-    x: Tensor,
-    w_q: Tensor,
-    scales: Tensor,
-    global_scale: ?Tensor,
-    rows: u32,
-    K: u32,
-    order: MathOrder,
-    caller: MathCaller,
-) Error!void {
-    _ = order;
-    _ = caller;
     if (K == 0 or (K % mode.groupSize()) != 0) return Error.InvalidShape;
     if (rows == 0) return;
     const facts: op_contract.Facts(QUANT_ARG) = .init(.{
@@ -397,13 +355,3 @@ fn quantWithCaller(
         try enc.launchThreads(ticket, .{ dims.gx_2d, rows, 1 }, .{ tg_x, 1, 1 });
     }
 }
-
-/// `mlx_*` C-ABI entrypoints selecting `.mlx_stock` via `MathCaller.mlx_abi` (`#562` D1 / `#919`).
-pub const mlx_abi = struct {
-    pub fn dequant(dev: Device, cache: *PipelineCache, enc: *Encoder, mode: Mode, w: Tensor, scales: Tensor, global_scale: ?Tensor, out: Tensor, rows: u32, K: u32, order: MathOrder) Error!void {
-        return dequantWithCaller(dev, cache, enc, mode, w, scales, global_scale, out, rows, K, order, .mlx_abi);
-    }
-    pub fn quant(dev: Device, cache: *PipelineCache, enc: *Encoder, mode: Mode, x: Tensor, w_q: Tensor, scales: Tensor, global_scale: ?Tensor, rows: u32, K: u32, order: MathOrder) Error!void {
-        return quantWithCaller(dev, cache, enc, mode, x, w_q, scales, global_scale, rows, K, order, .mlx_abi);
-    }
-};
