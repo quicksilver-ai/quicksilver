@@ -6,7 +6,7 @@ This group holds dense matrix-multiply kernels for AMD GPUs (`gfx1151` Strix Hal
 
 - **Legacy `c512` and decode kernels (`03a86340`):** not wired into the standalone Quicksilver runtime and not verified on hardware via this group's standalone runner ([PROVENANCE.tsv](PROVENANCE.tsv)).
 - **Wave 1A `c2048` `gfx1151` kernels (`63fd4bb`, 16 files):** verified on live Strix Halo (`gfx1151`) via `scripts/run-rdna-plasm63-hsa-parity.sh` against float64 CPU references (including small/normal/large input amplitudes, OOB guard canaries, and planted wrong-kernel & late-row negative checks).
-- **Wave 2A–2R decode `gfx1151` kernels (`63fd4bb`, 9 files):** `k_gemv_bf16`, `k_gemv_q8_b4_k256`, `k_dec_q8hc_k8192`, `k_gemv_q4_0_b4_fast`, `k_gemv_bf16_b4_fast`, `k_gemv_q5k_b4`, plus **MTP 64K draft-only** screen kernels (`k_lmh_screen_b1`, `k_lmh_pick`, `k_head_pick_toph` — used exclusively for speculative drafts verified by the full exact target LM head; never used by plain, greedy-verify, or sampled target paths).
+- **Wave 2A–2R decode `gfx1151` kernels (`63fd4bb`, 11 files):** `k_gemv_bf16`, `k_gemv_q8_b4_k256`, `k_dec_q8hc_k8192`, `k_gemv_q4_0_b4_fast`, `k_gemv_q8_b4_fast`, `k_gemv_bf16_b4_fast`, `k_gemv_q5k_b4`, `k_lmhead_q4_0_b4_r128` (exact 4-row target LM head, 4 KiB LDS), plus **MTP 64K draft-only** screen kernels (`k_lmh_screen_b1`, `k_lmh_pick`, `k_head_pick_toph` — used exclusively for speculative drafts verified by the full exact target LM head; never used by plain, greedy-verify, or sampled target paths).
 - **Modern `gfx1201` decode kernels (`63fd4bb`, 4 files):** `k_gemv_q4_0_b4_fast`, `k_gemv_q8_b4_fast`, `k_gemv_q8_b4_k8192`, `k_lmhead_q4_0_b4_r128` (all 4-row kernels always process 4 rows; verified on live R9700 `gfx1201` via `scripts/run-rdna-plasm63-gfx1201-parity.sh` for CPU-ref accuracy, OOB guards, planted-error rejection, and 0-ULP row 0..3 identity against their 8-row counterparts).
 - The `hip` and `rdna4` endpoints in [quickpack.yaml](quickpack.yaml) are labels only.
 
@@ -16,7 +16,7 @@ This group holds dense matrix-multiply kernels for AMD GPUs (`gfx1151` Strix Hal
 
 ## Kernels
 
-Covers 23 dual-chip `c512` prefill GEMMs, 14 dual-chip decode GEMVs, 20 `gfx1151` modern `c2048` prefill kernels (including 4 `blk.40` MTP `Q5_K` kernels), 9 `gfx1151` modern Wave 2A–2R decode & MTP draft-only LM-head screen kernels, and 4 `gfx1201` modern decode GEMV & exact full-vocab LM-head kernels (`Q4_0`, native `Q8_0`, `Q5_K`, `BF16`, 2-bit draft-only screen; 107 assembly units total):
+Covers 23 dual-chip `c512` prefill GEMMs, 14 dual-chip decode GEMVs, 20 `gfx1151` modern `c2048` prefill kernels (including 4 `blk.40` MTP `Q5_K` kernels), 11 `gfx1151` modern Wave 2A–2R decode & MTP draft-only LM-head screen kernels, and 4 `gfx1201` modern decode GEMV & exact full-vocab LM-head kernels (`Q4_0`, native `Q8_0`, `Q5_K`, `BF16`, 2-bit draft-only screen; 109 assembly units total):
 
 - Modern `gfx1201` decode kernels (`63fd4bb`, 4 files; always process 4 rows): `k_gemv_q4_0_b4_fast`, `k_gemv_q8_b4_fast`, `k_gemv_q8_b4_k8192`, `k_lmhead_q4_0_b4_r128` (exact full-vocab target LM head; no 2-bit screen)
 
@@ -30,7 +30,7 @@ Covers 23 dual-chip `c512` prefill GEMMs, 14 dual-chip decode GEMVs, 20 `gfx1151
 
 ## Verification
 
-- `zig build quickgroup-rdna-matmul-test -Dprecompile-metal=false` checks all 107 `asm_contracts.tsv` rows, `PROVENANCE.tsv` SHA-256 digests and mutant checks, and `f64`-accumulated CPU references (`pfGemmQ8Ref`, `pfGemmBf16Ref`, `pfGemmSwigluQ8Ref`, `pfGemmH16SwigluF16SigmaRef`, `pfGemmH16ARef`, `pfGemmHcUpmixRef`) without a GPU.
+- `zig build quickgroup-rdna-matmul-test -Dprecompile-metal=false` checks all 109 `asm_contracts.tsv` rows, `PROVENANCE.tsv` SHA-256 digests and mutant checks, and `f64`-accumulated CPU references (`pfGemmQ8Ref`, `pfGemmBf16Ref`, `pfGemmSwigluQ8Ref`, `pfGemmH16SwigluF16SigmaRef`, `pfGemmH16ARef`, `pfGemmHcUpmixRef`) without a GPU.
 - `python3 scripts/gen-rdna-plasm63-gfx1201-dec.py --plasm-dir <plasm-63fd4bb> --check` verifies assembled `.text` identity against `ROCm/plasm@63fd4bb`, and `scripts/run-rdna-plasm63-gfx1201-parity.sh` runs live R9700 (`gfx1201`) direct-KFD parity, OOB guards, planted-error checks, and `#204` 0-ULP `b4 == b8` row identity.
 - `python3 scripts/gen-rdna-plasm63-dec-wave2a.py --plasm-dir <plasm-63fd4bb> --check` and `python3 scripts/gen-rdna-plasm63-lmh-screen.py --plasm-dir <plasm-63fd4bb> --check` regenerate and byte-compare all Wave 2A/2B `.s` files; `scripts/run-rdna-plasm63-dec-wave2a-hsa-parity.sh` and `scripts/run-rdna-plasm63-lmh-screen-hsa-parity.sh` run live Strix Halo HSA parity and `#204` 0-ULP bit-identity checks.
 - `python3 scripts/gen-rdna-plasm63-pf-wmma.py --plasm-dir <plasm-63fd4bb> --check` regenerates and byte-compares all 22 Wave 1A `.s` files (`rdna_matmul` + `rdna_moe`).

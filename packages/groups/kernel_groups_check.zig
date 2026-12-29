@@ -46,6 +46,7 @@ const kg_common_hdr = @import("quickgroup_common_header");
 const metal_units_mod = @import("metal_units");
 const nonfinite_lint = @import("qs_nonfinite_lint");
 const pkg_deps = @import("package_deps_check.zig");
+const manifest_schema = @import("manifest_schema");
 
 const btsv = kg_common_hdr.backends_tsv;
 
@@ -615,7 +616,8 @@ pub fn parseManifestSummary(
         }
     }
 
-    if (root_map.entries.get("dependencies")) |deps_node| {
+    for (manifest_schema.DEP_SECTION_KEYS) |section| {
+        const deps_node = root_map.entries.get(section) orelse continue;
         if (!deps_node.isNull()) {
             const deps_map = switch (deps_node) {
                 .map => |m| m,

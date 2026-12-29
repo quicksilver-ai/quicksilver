@@ -531,18 +531,128 @@ pub const mlx_infallible_symbols = [_][]const u8{
 comptime {
     if (build_opts.export_mlx_abi) {
         @setEvalBranchQuota(50000);
-        for (@import("exports.zig").names) |name| {
-            const implementation = if (std.mem.eql(u8, name, "mlx_fast_scaled_dot_product_attention"))
-                "mlx_fast_scaled_dot_product_attention_window"
-            else if (std.mem.eql(u8, name, "mlx_fast_metal_kernel_free"))
-                "mlx_fast_metal_kernel_free_c"
-            else if (std.mem.eql(u8, name, "mlx_fast_metal_kernel_config_free"))
-                "mlx_fast_metal_kernel_config_free_c"
-            else
-                name;
-            @export(&@field(mlx, implementation), .{ .name = name });
+        for (mlx_c_names) |name| {
+            @export(&@field(mlx, implementationOf(name)), .{ .name = name });
         }
         @export(&mlx.mlx_slice_update_inplace, .{ .name = "mlx_slice_update_inplace" });
         @export(&mlx.mlx_empty, .{ .name = "mlx_empty" });
     }
+}
+
+const mlx_c_names = @import("exports.zig").names;
+
+/// The function in `mlx` that has the C signature of the `mlx-c` function `name`.
+fn implementationOf(name: []const u8) []const u8 {
+    if (std.mem.eql(u8, name, "mlx_fast_scaled_dot_product_attention")) return "mlx_fast_scaled_dot_product_attention_window";
+    if (std.mem.eql(u8, name, "mlx_fast_metal_kernel_free")) return "mlx_fast_metal_kernel_free_c";
+    if (std.mem.eql(u8, name, "mlx_fast_metal_kernel_config_free")) return "mlx_fast_metal_kernel_config_free_c";
+    return name;
+}
+
+/// Spells a Zig type as C does, without `const` and spaces.
+fn cType(comptime T: type) []const u8 {
+    return switch (T) {
+        void, anyopaque => "void",
+        bool => "bool",
+        c_int => "int",
+        usize => "size_t",
+        isize => "intptr_t",
+        f16 => "float16_t",
+        f32 => "float",
+        f64 => "double",
+        u8 => "uint8_t",
+        u16 => "uint16_t",
+        u32 => "uint32_t",
+        u64 => "uint64_t",
+        i8 => "int8_t",
+        i16 => "int16_t",
+        i32 => "int32_t",
+        i64 => "int64_t",
+        else => switch (@typeInfo(T)) {
+            .optional => |o| cType(o.child),
+            .pointer => |p| if (p.sentinel_ptr != null) "char*" else switch (@typeInfo(p.child)) {
+                .@"fn" => |f| cSignature(f, "(*)"),
+                else => cType(p.child) ++ "*",
+            },
+            .@"struct", .@"enum" => @typeName(T)[std.mem.lastIndexOfScalar(u8, @typeName(T), '.').? + 1 ..],
+            else => @compileError("no C spelling for " ++ @typeName(T)),
+        },
+    };
+}
+
+fn cSignature(comptime f: std.builtin.Type.Fn, comptime declarator: []const u8) []const u8 {
+    var args: []const u8 = "";
+    for (f.param_types, 0..) |P, i| args = args ++ (if (i == 0) "" else ",") ++ cType(P.?);
+    return cType(f.return_type.?) ++ declarator ++ "(" ++ (if (args.len == 0) "void" else args) ++ ")";
+}
+
+const CFunction = struct { name: []const u8, signature: []const u8 };
+
+/// Every `mlx_*` function in `mlx` with the C calling convention.
+fn cFunctions() []const CFunction {
+    @setEvalBranchQuota(5_000_000);
+    const c_convention = std.meta.activeTag(std.builtin.CallingConvention.c);
+    var list: []const CFunction = &.{};
+    for (@typeInfo(mlx).@"struct".decl_names) |name| {
+        if (!std.mem.startsWith(u8, name, "mlx_")) continue;
+        switch (@typeInfo(@TypeOf(@field(mlx, name)))) {
+            .@"fn" => |f| if (std.meta.activeTag(f.attrs.@"callconv") == c_convention) {
+                list = list ++ .{CFunction{ .name = name, .signature = cSignature(f, "") }};
+            },
+            else => {},
+        }
+    }
+    return list;
+}
+
+test "mlx-c exports: every mlx_* function of the pinned headers is exported, with the C signature" {
+    const functions = comptime cFunctions();
+    const a = std.testing.allocator;
+    var exported: usize = 0;
+    var bad: usize = 0;
+    var rows = std.mem.tokenizeScalar(u8, @embedFile("mlx-c.tsv"), '\n');
+    while (rows.next()) |row| {
+        const tab = std.mem.indexOfScalar(u8, row, '\t') orelse return error.InvalidManifestRow;
+        const name = row[0..tab];
+        const listed = for (mlx_c_names) |n| {
+            if (std.mem.eql(u8, n, name)) break true;
+        } else false;
+        if (listed) exported += 1;
+        const function = for (functions) |f| {
+            if (std.mem.eql(u8, f.name, implementationOf(name))) break f;
+        } else {
+            if (listed) {
+                bad += 1;
+                std.debug.print("{s}: listed in exports.zig, but quickmlx has no such function\n", .{name});
+            }
+            continue;
+        };
+        if (!listed) {
+            bad += 1;
+            std.debug.print("{s}: implemented, but not listed in exports.zig\n", .{name});
+        }
+
+        var signature = try a.dupe(u8, row[tab + 1 ..]);
+        defer a.free(signature);
+        for ([_][2][]const u8{
+            .{ "const ", "" },
+            .{ " ", "" },
+            .{ "bfloat16_t", "uint16_t" },
+            .{ "uintptr_t", "size_t" },
+            .{ "mlx_error_handler_func", "void(*)(char*,void*)" },
+        }) |r| {
+            const next = try std.mem.replaceOwned(u8, a, signature, r[0], r[1]);
+            a.free(signature);
+            signature = next;
+        }
+        if (!std.mem.eql(u8, signature, function.signature)) {
+            bad += 1;
+            std.debug.print("{s}: C has {s}, quickmlx has {s}\n", .{ name, signature, function.signature });
+        }
+    }
+    if (exported != mlx_c_names.len) {
+        bad += 1;
+        std.debug.print("exports.zig lists {d} names, but only {d} functions of the headers: it has a duplicate or an unknown name\n", .{ mlx_c_names.len, exported });
+    }
+    try std.testing.expectEqual(0, bad);
 }

@@ -1,182 +1,175 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Stateful rolling-window `DecodeStream` matching HF `tokenizers-0.22.1`
-//! (`src/tokenizer/decode_stream.rs`).
+//! `DecodeStream`: turns tokens into text, one token at a time.
 //!
-//! Buffers incomplete UTF-8 sequences and SentencePiece/ByteFallback runs so
-//! multi-byte codepoints emit clean UTF-8 deltas without premature U+FFFD,
-//! while preserving exact leading-space `Strip` semantics at index 0.
+//! Text that a stream returned never changes when more tokens follow (#2102). So a stream returns only what is
+//! final, and keeps the rest:
+//! - Byte tokens (SentencePiece `ByteFallback`): each complete character is returned at once. The start of a
+//!   character waits, at most 3 bytes. A byte that can not be part of a character is one U+FFFD.
+//! - ByteLevel: the text of a token waits while its last character is not complete.
+//!
+//! The parts together are the text of `Tokenizer.decodeAlloc`, with one exception on purpose: in a row of byte
+//! tokens with a broken byte, `decodeAlloc` replaces every byte of the row, as Hugging Face does. The stream
+//! keeps the complete characters of the row, because it already returned them.
 
 const std = @import("std");
-const diag = @import("diag.zig");
+const root = @import("root.zig");
 
 const Allocator = std.mem.Allocator;
 
-const REPLACEMENT_CHAR = "\u{FFFD}";
+pub const DecodeStream = struct {
+    allocator: Allocator,
+    tok: *const root.Tokenizer,
+    skip_special_tokens: bool,
+    /// Bytes of the last tokens that are not returned yet, because their last character is not complete.
+    held: std.ArrayList(u8) = .empty,
+    /// The text that the last call returned.
+    out: std.ArrayList(u8) = .empty,
+    /// The text has started, so a space is no longer its first one.
+    started: bool = false,
+    /// `held` is not empty. False for a skipped special token, which has no text.
+    holds_text: bool = false,
 
-pub fn DecodeStreamImpl(comptime TokenizerType: type, comptime DecodeError: type) type {
-    return struct {
-        const Self = @This();
+    pub fn init(allocator: Allocator, tok: *const root.Tokenizer, skip_special_tokens: bool) DecodeStream {
+        return .{ .allocator = allocator, .tok = tok, .skip_special_tokens = skip_special_tokens };
+    }
 
-        allocator: Allocator,
-        tok: *const TokenizerType,
-        skip_special_tokens: bool,
-        ids: std.ArrayList(u32) = .empty,
-        prefix_index: usize = 0,
-        read_index: usize = 0,
-        last_emitted_start: usize = 0,
-        has_emitted: bool = false,
-        last_delta: []u8 = &.{},
-        /// The last tokens have text that is not returned yet, because it ends in an incomplete character.
-        /// False for a skipped special token, which has no text.
-        holds_text: bool = false,
+    pub fn deinit(self: *DecodeStream) void {
+        self.held.deinit(self.allocator);
+        self.out.deinit(self.allocator);
+        self.* = undefined;
+    }
 
-        pub fn init(allocator: Allocator, tok: *const TokenizerType, skip_special_tokens: bool) Self {
-            return .{
-                .allocator = allocator,
-                .tok = tok,
-                .skip_special_tokens = skip_special_tokens,
-            };
+    /// Drops what is held and starts a new text (at a control token that ends a channel).
+    pub fn reset(self: *DecodeStream) void {
+        self.held.clearRetainingCapacity();
+        self.out.clearRetainingCapacity();
+        self.started = false;
+        self.holds_text = false;
+    }
+
+    /// Takes one token and returns the text that is final now, or null if there is none. The text belongs to the
+    /// stream and is valid until the next call. A token that is skipped or unknown changes nothing.
+    pub fn step(self: *DecodeStream, token_id: u32) Allocator.Error!?[]const u8 {
+        self.out.clearRetainingCapacity();
+        const before = self.held.items.len;
+        switch (try self.tok.appendTokenText(self.allocator, &self.held, token_id, self.skip_special_tokens)) {
+            .none => return null,
+            .byte => try self.takeCharacters(),
+            .text => switch (self.tok.meta.decoder_kind) {
+                .byte_level => if (!endsInsideCharacter(self.held.items)) {
+                    try root.appendUtf8Lossy(self.allocator, &self.out, self.held.items);
+                    self.held.clearRetainingCapacity();
+                },
+                .sentencepiece => {
+                    // The token ends the row of byte tokens before it.
+                    try self.appendReplacements(before);
+                    try self.out.appendSlice(self.allocator, self.held.items[before..]);
+                    self.held.clearRetainingCapacity();
+                },
+            },
         }
+        self.holds_text = self.held.items.len > 0;
+        return self.finalText();
+    }
 
-        pub fn deinit(self: *Self) void {
-            self.ids.deinit(self.allocator);
-            if (self.last_delta.len > 0) self.allocator.free(self.last_delta);
-            self.* = undefined;
+    /// Returns the text of an incomplete character at the end of the tokens, or null if nothing is held. The next
+    /// token starts a new character.
+    pub fn flush(self: *DecodeStream) Allocator.Error!?[]const u8 {
+        self.out.clearRetainingCapacity();
+        switch (self.tok.meta.decoder_kind) {
+            .byte_level => try root.appendUtf8Lossy(self.allocator, &self.out, self.held.items),
+            .sentencepiece => try self.appendReplacements(self.held.items.len),
         }
+        self.held.clearRetainingCapacity();
+        self.holds_text = false;
+        return self.finalText();
+    }
 
-        /// Reset the rolling decode window and discard any buffered incomplete UTF-8 or
-        /// ByteFallback prefix (used when crossing a control-token channel boundary).
-        pub fn reset(self: *Self) void {
-            self.ids.clearRetainingCapacity();
-            self.prefix_index = 0;
-            self.read_index = 0;
-            self.last_emitted_start = 0;
-            self.has_emitted = false;
-            self.holds_text = false;
-            if (self.last_delta.len > 0) {
-                self.allocator.free(self.last_delta);
-                self.last_delta = &.{};
+    /// Moves the held bytes that are decided to `out`. Only the start of a character stays.
+    fn takeCharacters(self: *DecodeStream) Allocator.Error!void {
+        const bytes = self.held.items;
+        var at: usize = 0;
+        while (at < bytes.len) {
+            const first = root.firstUtf8(bytes[at..]);
+            switch (first.state) {
+                .open => break,
+                .complete => try self.out.appendSlice(self.allocator, bytes[at..][0..first.len]),
+                .broken => try self.appendReplacements(first.len),
+            }
+            at += first.len;
+        }
+        const rest = bytes[at..];
+        std.mem.copyForwards(u8, bytes[0..rest.len], rest);
+        self.held.shrinkRetainingCapacity(rest.len);
+    }
+
+    /// One U+FFFD for each of `n` broken bytes, as Hugging Face `ByteFallback` does.
+    fn appendReplacements(self: *DecodeStream, n: usize) Allocator.Error!void {
+        for (0..n) |_| try self.out.appendSlice(self.allocator, root.REPLACEMENT_UTF8);
+    }
+
+    /// `out` without the space at the start of the whole text, which the SentencePiece `Strip` removes.
+    fn finalText(self: *DecodeStream) ?[]const u8 {
+        var text: []const u8 = self.out.items;
+        if (text.len == 0) return null;
+        if (!self.started and self.tok.meta.decoder_strip_leading_space and text[0] == ' ') text = text[1..];
+        self.started = true;
+        return if (text.len > 0) text else null;
+    }
+};
+
+/// Whether `bytes` ends in the start of a character that the next bytes can complete.
+fn endsInsideCharacter(bytes: []const u8) bool {
+    // A character starts at the last byte that is not a continuation byte. At most 3 bytes of it can wait.
+    var start = bytes.len;
+    while (start > 0 and bytes.len - start < 3) {
+        start -= 1;
+        if (bytes[start] & 0xC0 != 0x80) return root.firstUtf8(bytes[start..]).state == .open;
+    }
+    return false;
+}
+
+test "error-path: DecodeStream.step, DecodeStream.flush, DecodeStream.takeCharacters, DecodeStream.appendReplacements" {
+    const qsgate = @import("qsgate");
+    const sentencepiece =
+        \\{"version":"1.0","added_tokens":[],"normalizer":{"type":"Sequence","normalizers":[
+        \\ {"type":"Prepend","prepend":"▁"},{"type":"Replace","pattern":{"String":" "},"content":"▁"}]},
+        \\ "pre_tokenizer":null,"post_processor":null,
+        \\ "decoder":{"type":"Sequence","decoders":[{"type":"Replace","pattern":{"String":"▁"},"content":" "},
+        \\  {"type":"ByteFallback"},{"type":"Fuse"},{"type":"Strip","content":" ","start":1,"stop":0}]},
+        \\ "model":{"type":"BPE","unk_token":null,"byte_fallback":true,"merges":[],
+        \\  "vocab":{"▁a":0,"<0x0A>":1,"<0xF0>":2,"<0xFF>":3}}}
+    ;
+    const byte_level =
+        \\{"version":"1.0","added_tokens":[],"normalizer":null,
+        \\ "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
+        \\ "post_processor":null,
+        \\ "decoder":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true},
+        \\ "model":{"type":"BPE","unk_token":null,"merges":[],"vocab":{"a":0,"Ċ":1,"ð":2,"ÿ":3}}}
+    ;
+    var toks: [2]root.Tokenizer = undefined;
+    toks[0] = try root.Tokenizer.openJsonBytes(std.testing.io, std.testing.allocator, sentencepiece);
+    defer toks[0].deinit();
+    toks[1] = try root.Tokenizer.openJsonBytes(std.testing.io, std.testing.allocator, byte_level);
+    defer toks[1].deinit();
+    _ = try qsgate.run(struct {
+        fn go(a: Allocator, all: []const root.Tokenizer) !void {
+            for (all) |*tok| {
+                var ds = DecodeStream.init(a, tok, true);
+                defer ds.deinit();
+                var text: std.ArrayList(u8) = .empty;
+                defer text.deinit(a);
+                for ([_]u32{ 0, 1, 2, 3, 2 }) |id| if (try ds.step(id)) |s| try text.appendSlice(a, s);
+                if (try ds.flush()) |s| try text.appendSlice(a, s);
+                try std.testing.expectEqualStrings("a\n\u{FFFD}\u{FFFD}\u{FFFD}", text.items);
+
+                ds.reset();
+                try ds.held.appendSlice(a, "\xF0\xFF");
+                try ds.takeCharacters();
+                try ds.appendReplacements(1);
+                try std.testing.expectEqualStrings("\u{FFFD}\u{FFFD}\u{FFFD}", ds.out.items);
             }
         }
-
-        /// Feed one token ID and return the newly completed UTF-8 text delta (or `null`
-        /// if buffered waiting for continuation bytes). The returned slice is owned by
-        /// this stream and remains valid until the next `step` or `deinit` call.
-        pub fn step(self: *Self, token_id: u32) (DecodeError || Allocator.Error)!?[]const u8 {
-            if (self.last_delta.len > 0) {
-                self.allocator.free(self.last_delta);
-                self.last_delta = &.{};
-            }
-
-            try self.ids.append(self.allocator, token_id);
-
-            const prefix_text = try self.tok.decodeAlloc(
-                self.allocator,
-                self.ids.items[self.prefix_index..self.read_index],
-                self.skip_special_tokens,
-            );
-            defer self.allocator.free(prefix_text);
-
-            const new_text = try self.tok.decodeAlloc(
-                self.allocator,
-                self.ids.items[self.prefix_index..],
-                self.skip_special_tokens,
-            );
-            defer self.allocator.free(new_text);
-
-            // Match `tokenizers-0.22.1/src/tokenizer/mod.rs:1109-1116` (`step_decode_stream`):
-            // - Wait (`null`) while `new_text` is not longer than `prefix_text` (e.g. skipped
-            //   special token) or ends in U+FFFD (incomplete multi-byte UTF-8 / ByteFallback run).
-            // - If `new_text` is longer than `prefix_text` and does not end in U+FFFD, it MUST
-            //   start with `prefix_text`; otherwise fail closed with `error.DecodeFailed`
-            //   (`DecodeStreamError::InvalidPrefix`) instead of stalling on a stale prefix.
-            self.holds_text = new_text.len > prefix_text.len and std.mem.endsWith(u8, new_text, REPLACEMENT_CHAR);
-            if (new_text.len > prefix_text.len) {
-                if (self.holds_text) {
-                    return null;
-                }
-                if (!std.mem.startsWith(u8, new_text, prefix_text)) {
-                    diag.setFmt(
-                        "decode stream prefix mismatch (InvalidPrefix): expected prefix '{s}', got '{s}'",
-                        .{ prefix_text, new_text },
-                    );
-                    return error.DecodeFailed;
-                }
-                const delta = new_text[prefix_text.len..];
-                const out = try self.allocator.dupe(u8, delta);
-                self.last_delta = out;
-
-                // Slide the rolling window while keeping at least one non-empty emitted
-                // prefix token in `ids[0..read_index]` so index-0 decoders (e.g. SentencePiece
-                // `Strip(" ", start=1, stop=0)`) never strip a leading space mid-stream.
-                const prev_read = self.read_index;
-                self.read_index = self.ids.items.len;
-                if (self.has_emitted and self.last_emitted_start < prev_read and self.ids.items.len > 16) {
-                    const keep_from = self.last_emitted_start;
-                    const rem = self.ids.items.len - keep_from;
-                    std.mem.copyForwards(u32, self.ids.items[0..rem], self.ids.items[keep_from..]);
-                    self.ids.items.len = rem;
-                    self.prefix_index = 0;
-                    self.read_index = rem;
-                    self.last_emitted_start = prev_read - keep_from;
-                } else {
-                    self.last_emitted_start = prev_read;
-                }
-                self.has_emitted = true;
-                return out;
-            }
-
-            return null;
-        }
-
-        /// Flush any buffered trailing tokens (e.g. an ASCII prefix followed by an incomplete
-        /// UTF-8 lead byte, a dangling partial multi-byte sequence, or a literal U+FFFD token)
-        /// at end-of-stream or before a channel reset (#1619). Idempotent once drained.
-        /// Returned slice is owned by this stream until the next `step`/`flush`/`reset`/`deinit`.
-        pub fn flush(self: *Self) (DecodeError || Allocator.Error)!?[]const u8 {
-            self.holds_text = false;
-            if (self.last_delta.len > 0) {
-                self.allocator.free(self.last_delta);
-                self.last_delta = &.{};
-            }
-
-            if (self.read_index >= self.ids.items.len) return null;
-
-            const prefix_text = try self.tok.decodeAlloc(
-                self.allocator,
-                self.ids.items[self.prefix_index..self.read_index],
-                self.skip_special_tokens,
-            );
-            defer self.allocator.free(prefix_text);
-
-            const new_text = try self.tok.decodeAlloc(
-                self.allocator,
-                self.ids.items[self.prefix_index..],
-                self.skip_special_tokens,
-            );
-            defer self.allocator.free(new_text);
-
-            const prev_read = self.read_index;
-            if (new_text.len > prefix_text.len) {
-                if (!std.mem.startsWith(u8, new_text, prefix_text)) {
-                    diag.setFmt(
-                        "decode stream prefix mismatch on flush (InvalidPrefix): expected prefix '{s}', got '{s}'",
-                        .{ prefix_text, new_text },
-                    );
-                    return error.DecodeFailed;
-                }
-                const delta = new_text[prefix_text.len..];
-                const out = try self.allocator.dupe(u8, delta);
-                self.last_delta = out;
-                self.read_index = self.ids.items.len;
-                self.last_emitted_start = prev_read;
-                self.has_emitted = true;
-                return out;
-            }
-
-            self.read_index = self.ids.items.len;
-            return null;
-        }
-    };
+    }.go, .{@as([]const root.Tokenizer, &toks)});
 }

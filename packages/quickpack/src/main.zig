@@ -11,6 +11,7 @@ const quickdevice = @import("quickdevice");
 const declaration = @import("declaration.zig");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
+const manifest_edit = @import("manifest_edit.zig");
 const manifest_schema = @import("manifest_schema.zig");
 const home_env_mod = @import("home_env.zig");
 const fetcher = @import("fetcher.zig");
@@ -326,14 +327,16 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         existing_lock.deinit();
     }
 
-    // The kind of a short name is in its table, so it needs no download.
-    if (explicit_kind == null and (spec.short == null or explicit_subdir != null)) {
+    const declared = explicit_kind == null and manifest_edit.startFromDeclaredKind(&m, &dep);
+    // The kind of a short name is in its table, but not the kind of another folder.
+    const in_table = spec.short != null and explicit_subdir == null;
+    if (explicit_kind == null and !in_table and !(no_install and declared)) {
         if (no_install and package_arg.kindNeedsFetch(&dep)) {
             std.debug.print(
                 "qpk add: --no-install does not download '{s}', so its kind is not known; added as '{s}' (pass --kind to change it)\n",
                 .{ dep.name, dep.kind.sectionPrefix() },
             );
-        } else if (spec.short == null) try applyDeclaredKind(ctx, &m, &dep, .{
+        } else try applyDeclaredKind(ctx, &m, &dep, .{
             .mode = .resolve_add,
             .explicit_ep = explicit_ep,
             .publishers = &publishers.known,
@@ -344,18 +347,18 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer allocator.free(dep_name);
 
     const replaced: ?[]u8 = if (m.findDepConst(dep_name)) |old|
-        (if (sameSource(old, &dep)) null else try old.formatSourceDisplayAlloc(allocator))
+        (if (manifest_edit.sameSource(old, &dep)) null else try old.formatSourceDisplayAlloc(allocator))
     else
         null;
     defer if (replaced) |r| allocator.free(r);
 
-    _ = m.removeDep(dep.name);
-    try m.addDep(allocator, dep);
+    try manifest_edit.putDep(allocator, &m, &dep, explicit_build != null);
     dep_owned = false;
-    const proposed = try m.fileTextAlloc(allocator);
+    const proposed = try manifest_edit.proposeAlloc(allocator, &gen, &m);
     defer allocator.free(proposed);
     if (no_install) {
-        try gen.writeManifest(proposed);
+        var renamed = false;
+        try manifest_edit.write(allocator, &gen, proposed, &renamed);
         if (ctx.auto_global) {
             std.debug.print("qpk: no project here: added for your user\n", .{});
         }
@@ -378,15 +381,6 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         std.debug.print("qpk: added '{s}' to {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
     }
     if (replaced) |was| std.debug.print("qpk: replaced '{s}' (was {s}); use --name to keep both\n", .{ dep_name, was });
-}
-
-/// Whether two entries name the same package, whatever version they ask for.
-fn sameSource(a: *const manifest.DepSpec, b: *const manifest.DepSpec) bool {
-    return a.source == b.source and
-        std.mem.eql(u8, a.repo orelse "", b.repo orelse "") and
-        std.mem.eql(u8, a.url orelse "", b.url orelse "") and
-        std.mem.eql(u8, a.path orelse "", b.path orelse "") and
-        std.mem.eql(u8, a.subdir orelse "", b.subdir orelse "");
 }
 
 /// Reads the kind of a new dependency from its package, with the host and trusted publishers
@@ -463,7 +457,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         return error.NotFound;
     };
     _ = m.removeDep(effective_name);
-    const proposed = try m.fileTextAlloc(allocator);
+    const proposed = try manifest_edit.proposeAlloc(allocator, &gen, &m);
     defer allocator.free(proposed);
     const resolution = @import("resolution.zig");
     const lock_policy = lock_reader.policyFor(.remove);
@@ -525,7 +519,8 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             std.debug.print("qpk: unlinked {d} command(s) for '{s}'\n", .{ unlinked, effective_name });
         }
     }
-    try gen.writeManifest(proposed);
+    var renamed = false;
+    try manifest_edit.write(allocator, &gen, proposed, &renamed);
     if (ctx.auto_global) {
         std.debug.print("qpk: no project here: removed for your user\n", .{});
     }
@@ -973,18 +968,20 @@ fn runInstallWithGen(
             if (spec.short) |entry| {
                 // The table knows its kind. A version range needs a look at the releases, as in `qpk add`.
                 if (entry.release_range != null) short_name_resolves = true;
-            } else try applyDeclaredKind(ctx, m, &dep, opts);
+            } else {
+                _ = manifest_edit.startFromDeclaredKind(m, &dep);
+                try applyDeclaredKind(ctx, m, &dep, opts);
+            }
             if ((try names.getOrPut(allocator, dep.name)).found_existing) return error.DuplicateDependency;
             try filter_names.append(allocator, dep.name);
             if (request != null and request.?.name.len == 0) {
                 approved_spec_dep_name = try allocator.dupe(u8, dep.name);
                 request.?.name = approved_spec_dep_name.?;
             }
-            _ = m.removeDep(dep.name);
-            try m.addDep(allocator, dep);
+            try manifest_edit.putDep(allocator, m, &dep, false);
         }
         if (request == null) {
-            inline_proposed = try m.fileTextAlloc(allocator);
+            inline_proposed = try manifest_edit.proposeAlloc(allocator, gen, m);
         }
     }
 
@@ -1232,7 +1229,8 @@ fn runInstallWithGen(
         if (preloaded_proposed orelse inline_proposed) |proposed| {
             try fetcher.checkpoint("crash:before-manifest");
             try fetcher.checkpoint("enospc:manifest-write");
-            try gen.writeManifest(proposed);
+            var renamed = false;
+            try manifest_edit.write(allocator, gen, proposed, &renamed);
         }
     }
 
@@ -4446,10 +4444,10 @@ fn runPatchOp(ctx: *Ctx, op: patch_command.Op, parsed: *const cli_args.Parsed) a
         errdefer if (!manifest_renamed) {
             if (res.created_path) |cp| fsopen.deleteRelTreeBestEffort(ctx.gpa, cp);
         };
-        const proposed = try project.fileTextAlloc(ctx.gpa);
+        const proposed = try manifest_edit.proposeAlloc(ctx.gpa, &gen, &project);
         defer ctx.gpa.free(proposed);
         try fetcher.checkpoint("enospc:manifest-write");
-        try gen.writeManifestTracked(proposed, &manifest_renamed);
+        try manifest_edit.write(ctx.gpa, &gen, proposed, &manifest_renamed);
         try fetcher.checkpoint("fail:manifest-post-rename-sync");
         std.debug.print("Updated quickpack.yaml. Reinstall {s} to refresh quickpack.lock.\n", .{dep});
     }

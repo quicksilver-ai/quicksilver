@@ -2280,6 +2280,10 @@ fn quickmlxOptions(
     sanitize_thread: ?bool,
 ) std.Build.Module.CreateOptions {
     const on_test_root = quicksilver == core.test_root;
+    const ops_mlx_abi = b.createModule(.{
+        .root_source_file = b.path("packages/groups/ops/src/mlx_abi.zig"),
+        .imports = &.{.{ .name = "quickgroup_ops_host", .module = ops_host }},
+    });
     return .{
         .root_source_file = b.path("packages/quickmlx/src/root.zig"),
         .target = target,
@@ -2291,7 +2295,8 @@ fn quickmlxOptions(
             .{ .name = "fsopen", .module = core.fsopen },
             .{ .name = "quickformats", .module = core.quickformats },
             .{ .name = "quickgroup_elem", .module = core.quickgroup_elem },
-            .{ .name = "quickgroup_ops_host", .module = ops_host },
+            // Not `quickgroup_ops_host`: `mlx_*` code must not reach a native operation (#919).
+            .{ .name = "quickgroup_ops_mlx_abi", .module = ops_mlx_abi },
             .{ .name = "mlx_stock_metal", .module = core.mlx_stock_metal },
             .{ .name = "op_contract", .module = core.op_contract },
             .{ .name = "op_contract_internal", .module = core.op_contract_internal },
@@ -2567,17 +2572,20 @@ fn addEnvPluginNegChecks(
 }
 
 /// A name that is no exported `mlx_*` function, or one that `compile_recipes.zig` does not know, must stop the build. No call
-/// can find that out at run time.
+/// can find that out at run time. A native operation must stop it too (#919).
 fn addMlxCompileNegChecks(b: *std.Build, qmlx_mod: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step {
-    const step = b.step("mlx-compile-neg-check", "Check that mx.compile refuses unknown C API names at compile time");
+    const step = b.step("mlx-compile-neg-check", "Check that quickmlx refuses native operations, and mx.compile unknown C API names, at compile time");
     const wf = b.addWriteFiles();
     for ([_]struct { name: []const u8, use: []const u8, refusal: ?[]const u8 }{
         .{ .name = "known", .use = "@TypeOf(t.declared(quickmlx.mlx, \"mlx_exp\")) == void or t.primitiveOf(\"mlx_arange\") != .Arange", .refusal = null },
         .{ .name = "no-function", .use = "@TypeOf(t.declared(quickmlx.mlx, \"mlx_no_such_function\")) == void", .refusal = "has no member named 'mlx_no_such_function'" },
         .{ .name = "no-recipe", .use = "t.primitiveOf(\"mlx_no_such_function\") == .Matmul", .refusal = "compile_recipes.zig does not say what MLX builds for mlx_no_such_function" },
+        .{ .name = "abi-op", .use = "@TypeOf(ops_mlx_abi.ops.matmul) != void", .refusal = null },
+        .{ .name = "native-op", .use = "@TypeOf(ops_mlx_abi.ops.rmsNorm) != void", .refusal = "has no member named 'rmsNorm'" },
     }) |case| {
         const src = wf.add(b.fmt("mlx_compile_{s}.zig", .{case.name}), b.fmt(
             \\const quickmlx = @import("quickmlx");
+            \\const ops_mlx_abi = @import("quickgroup_ops_mlx_abi");
             \\const t = quickmlx.mlx.compile_trace;
             \\pub export fn qs_test_mlx_compile_name() bool {{
             \\    return comptime ({s});
@@ -2591,7 +2599,10 @@ fn addMlxCompileNegChecks(b: *std.Build, qmlx_mod: *std.Build.Module, target: st
                 .target = target,
                 .optimize = optimize,
                 .link_libc = true,
-                .imports = &.{.{ .name = "quickmlx", .module = qmlx_mod }},
+                .imports = &.{
+                    .{ .name = "quickmlx", .module = qmlx_mod },
+                    .{ .name = "quickgroup_ops_mlx_abi", .module = qmlx_mod.import_table.get("quickgroup_ops_mlx_abi").? },
+                },
             }),
         });
         if (case.refusal) |text| obj.expect_errors = .{ .contains = text };
@@ -3346,6 +3357,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quicktok", .module = quicktok_mod },
                 .{ .name = "quickdevice", .module = qdev_mod },
                 .{ .name = "quickpack_lookup", .module = qpl_mod },
+                .{ .name = "quickpack_program", .module = qpk_dep_opt.?.module("quickpack_program") },
                 .{ .name = "quickterm", .module = quickterm_mod },
                 .{ .name = "qsenv", .module = core.qsenv },
                 .{ .name = "qsrv_build_opts", .module = qsrv_build_opts_mod },
@@ -5644,7 +5656,6 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_catalog", .module = core.quickgroup_catalog.? },
-            .{ .name = "quickgroup_common", .module = kg_common_mod },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_pkg_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_pkg_mod },
         },
@@ -5658,7 +5669,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickgroup_catalog", .module = core.test_quickgroup_catalog.? },
             .{ .name = "backend_plugin_export", .module = core.backend_plugin_export_test },
-            .{ .name = "quickgroup_common", .module = kg_common_mod },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
         },
@@ -5929,8 +5939,10 @@ pub fn build(b: *std.Build) void {
             .{ .name = "build_options", .module = opts.createModule() },
         },
     });
+    c_abi_test_mod.addAnonymousImport("mlx-c.tsv", .{ .root_source_file = b.path("scripts/abi/mlx-c.tsv") });
     const c_abi_tests = addQsTest(b, "quicksilver-c-abi-test", c_abi_test_mod, filters);
-    test_step.dependOn(&b.addRunArtifact(c_abi_tests).step);
+    const run_c_abi_tests = b.addRunArtifact(c_abi_tests);
+    test_step.dependOn(&run_c_abi_tests.step);
 
     // Per-export C-ABI last-error tests + build-time artifact symbol audit for `libquicksilver`.
     const ext_cabi_test_opts = b.addOptions();
@@ -6049,6 +6061,7 @@ pub fn build(b: *std.Build) void {
     run_mlx_cabi_audit.addArg("--mlx-abi");
     test_step.dependOn(&run_mlx_cabi_audit.step);
     const cabi_audit_step = b.step("cabi-audit", "Audit libquicksilver (default and -Dexport-mlx-abi=true) and libquickengine exported symbols");
+    cabi_audit_step.dependOn(&run_c_abi_tests.step);
     cabi_audit_step.dependOn(&run_ext_cabi_audit_unit_tests.step);
     cabi_audit_step.dependOn(&run_ext_cabi_audit.step);
     cabi_audit_step.dependOn(&run_mlx_cabi_audit.step);
@@ -6954,6 +6967,9 @@ pub fn build(b: *std.Build) void {
                     },
                 });
                 pg_extra_named.append(b.allocator, .{ .name = "quickserve", .mod = qs_audit_mod }) catch @panic("OOM");
+            }
+            if (qpk_dep_opt) |qpk_dep| {
+                pg_extra_named.append(b.allocator, .{ .name = "quickpack_program", .mod = qpk_dep.module("quickpack_program") }) catch @panic("OOM");
             }
             if (qsrv_build_opts_mod_opt) |qbo| {
                 pg_extra_named.append(b.allocator, .{ .name = "qsrv_build_opts", .mod = qbo }) catch @panic("OOM");

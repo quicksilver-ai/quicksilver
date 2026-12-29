@@ -580,7 +580,7 @@ pub const JournalConfig = struct {
     marker_name: []const u8,
     /// Optional external file relative to `anchor_fd` atomically replaced from `pending` on commit (e.g. `quickpack.lock`).
     external_target: ?[]const u8 = null,
-    /// Optional manifest file relative to `anchor_fd` read on `Generation.open` and written via `Generation.writeManifest`.
+    /// Optional manifest file relative to `anchor_fd` read on `Generation.open` and written via `Generation.writeManifestTracked`.
     manifest_target: ?[]const u8 = null,
     /// Verification callback used during crash recovery.
     verify_fn: VerifyFn,
@@ -1314,7 +1314,7 @@ pub const ScanView = struct {
 /// - `openScanView` runs the same read-only check preserving a refused live dir for `qpk scan`.
 /// - `publish` returns a typed `Outcome` decided strictly from files on disk so
 ///   callers retain or delete history slots with one rule (`outcome == .not_started`).
-/// - `writeManifest` writes `quickpack.yaml` atomically (temp + rename) only
+/// - `writeManifestTracked` writes `quickpack.yaml` atomically (temp + rename) only
 ///   after a committed publish (or directly when no publish was started).
 pub const Generation = struct {
     pub const Outcome = enum { not_started, committed, recovery_required };
@@ -1715,14 +1715,17 @@ pub const Generation = struct {
         });
     }
 
+    /// The manifest as it is on disk now, which can be newer than `manifest`.
+    pub fn currentManifestAlloc(self: *const Generation) !?[]u8 {
+        return fsopen.readOptional(self.allocator, self.cfg.anchor_fd, self.cfg.manifest_target orelse return null, .{
+            .source = .project,
+            .max_bytes = 4 * 1024 * 1024,
+        });
+    }
+
     /// Writes the project manifest atomically by temp file and rename.
     /// Permitted only after a committed publish, or directly when no publish
     /// was attempted (`add --no-install`, `patch`, `remove` of an unlocked dep).
-    pub fn writeManifest(self: *const Generation, bytes: []const u8) !void {
-        var renamed = false;
-        return self.writeManifestTracked(bytes, &renamed);
-    }
-
     pub fn writeManifestTracked(self: *const Generation, bytes: []const u8, renamed_out: *bool) !void {
         renamed_out.* = false;
         if (self.publish_state == .failed) return error.PublishNotCommitted;
@@ -2325,7 +2328,7 @@ test "error-path: checkSymlinkSlot, trashSlot, sweepTrash, Generation.clearProje
     try std.testing.expect(runs >= 2);
 }
 
-test "error-path: Generation.writeManifestTracked, Generation.writeLockOnly, Generation.openWrite, Generation.openRead, Generation.recover" {
+test "error-path: Generation.writeManifestTracked, Generation.currentManifestAlloc, Generation.writeLockOnly, Generation.openWrite, Generation.openRead, Generation.recover" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -2374,6 +2377,7 @@ test "error-path: Generation.writeManifestTracked, Generation.writeLockOnly, Gen
                 defer g.deinit();
                 var did_rename = false;
                 try g.writeManifestTracked("package:\n  name: demo\n  version: 0.3.0\n", &did_rename);
+                if (try g.currentManifestAlloc()) |text| a.free(text);
                 try g.writeLockOnly("version: 5\nsections: {}\n");
             }
             {

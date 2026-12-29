@@ -96,6 +96,13 @@ A build starts at the root of the package. A shell command in exactly the form `
 - `-g`/`--global` operates on the user-global project under `$QUICKPACK_HOME/global/`.
 - `qpk store gc [--dry-run] [--all]` keeps only the store entries that the project in the current folder and the user packages use. It removes all other entries, also those that only other projects use. `--all` removes every entry. `qpk store path` prints the store path.
 
+qpk ends only after the program that it started has ended, and it passes every stop on (Ctrl-C, `kill`, a closed terminal, Ctrl-Z). [program.zig](../packages/quickpack/src/program.zig) does this for every program, and `qsrv` uses it too. There are two kinds:
+
+- Scripts, signing and a push run for the user. They may use the terminal, and after a stop signal they have all the time they want. A server that a script leaves running on purpose (`server &`) is left alone.
+- Builds, downloads, unpacking and git reads work for qpk. They always have their own process group and cannot ask questions. After a stop signal they have 2 seconds.
+
+When qpk runs in front of a terminal, a `kill` to its process number reaches the script, but perhaps not what the script started. Ctrl-C reaches both, and without a terminal every signal reaches both. After `kill -9`, the program goes on without qpk.
+
 An install builds the new [generation](#terms) in a new [stage](#terms) and writes `.quickpack/.qpk-receipt` when at least one package was built. It then swaps the stage with the [live store](#terms) and leaves the earlier store in a [slot](#terms). The install writes no `THIRD_PARTY_NOTICES.md` or `CITATIONS.md`, and it removes any old copy from the stage (`installTransactional` in [fetcher.zig](../packages/quickpack/src/fetcher.zig)). `qpk publish --check` verifies committed `THIRD_PARTY_NOTICES.md` and `CITATIONS.md` parity at `HEAD` without mutating the working tree, while `qpk publish --apply` automatically generates/refreshes stale working-tree `THIRD_PARTY_NOTICES.md` and `CITATIONS.md` before requiring a commit and injects the `LICENSE`, `NOTICE` and `THIRD_PARTY_NOTICES.md` of the repository's top folder into the auto-built release archive of a package in a subfolder (`syncProjectAttributionFiles` in [fetcher.zig](../packages/quickpack/src/fetcher.zig), [publish_gate.zig](../packages/quickpack/src/publish_gate.zig), [publish_release.zig](../packages/quickpack/src/publish_release.zig)). Earlier generations stay in slots under `.qpk-history/` for rollback until `qpk gc` removes them. An interrupted Hugging Face download stays in `.qpk-history/.partial/`, outside the slots. Downloads follow these rules ([fetcher.zig](../packages/quickpack/src/fetcher.zig)):
 
 - qpk tries each download up to 3 times in one run. It retries only network errors, cut transfers, HTTP 429 and HTTP 5xx.
@@ -114,6 +121,10 @@ One `Generation` owner in [activation.zig](../packages/quickpack/src/activation.
 4. Clear the journal.
 
 qpk flushes files and parent directories at each step. It writes `quickpack.yaml` through a temporary file and a rename, and never after a publish that did not commit.
+
+`qpk add`, `remove`, `patch` and `install <spec>` change only the lines of the dependency that they are about ([manifest_edit.zig](../packages/quickpack/src/manifest_edit.zig)). Comments, the order and the quotes of all other lines stay. A comment inside the lines that qpk writes again is lost, for example behind an entry of `patches:` when `qpk patch` adds another patch. If only the version of a package changes, its settings such as `patches:` stay too. qpk reads the new text back before it writes it. If the text does not mean exactly the old manifest with this one change, the command stops and the file stays as it is. If a section or the whole file stands on one line, for example `libs: {a: ../a, b: ../b}`, qpk does not change it and stops. Write the section over several lines, or edit the file by hand. A new version of a package whose `files:` pins its own files by checksum also stops: change the version and the checksums by hand.
+
+If you save the file while the command runs, qpk makes its change in your new text. If you changed another setting of the same dependency, both changes stay. If you changed the same setting, or anything in lines that qpk would take out, also a comment, the command stops with an error and keeps your text.
 
 [QUICKPACK-SUPPORT.md](QUICKPACK-SUPPORT.md#upgrade-and-recover) owns the one-command rule, the rule for when crash recovery runs and the slots that `qpk gc` keeps. If a journal remains, recovery keeps the new generation only when it verifies. Otherwise recovery restores the earlier generation that the journal names.
 

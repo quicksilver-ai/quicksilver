@@ -1,22 +1,43 @@
 name: Release MLX Wheels
 # Builds and publishes signed prebuilt macOS arm64 wheels for `mlx-0.33.0+quicksilver.<N>`
-# (cp311, cp312, cp313, wheel tag `macosx_27_0_arm64`, Mach-O minos & runtime guard 27.2)
-# on annotated `mlx-v*-qs.*` tags.
-# Shares key-pin verification & `release.pem` via `scripts/release-lib.sh` and `SHA256SUMS` /
-# `SHA256SUMS.sig` via the single Zig owner `qpk-release-sums` (`packages/quickpack/src/release_sums.zig`).
+# (cp311, cp312, cp313, wheel tag `macosx_27_0_arm64`, Mach-O minos & runtime guard 27.2).
+#
+# Split hosted-build / GPU-receipt release model:
+# 1. `workflow_dispatch` (with `build_run_id` empty) builds the three wheels on the hosted
+#    `xcode-27` Mac, checks Mach-O / minos / ad-hoc signature / PEP 427 format WITHOUT
+#    importing them, marks them `not verified, needs a receipt`, and uploads artifacts.
+# 2. Bare-metal macOS 27.2+ Apple Silicon GPU hardware downloads those EXACT wheel files and
+#    runs `scripts/verify-mlx-wheel-omlx-suite.sh` (empty-HOME install + self-check on all
+#    three ABIs, full oMLX suite on cp312, MLX parity + oMLX model-loading on cp311/cp313),
+#    emitting `omlx-suite-receipt.json` bound to the commit, `build_run_id`, and all three
+#    wheel SHA-256s.
+# 3. `workflow_dispatch` with `build_run_id` + `receipt_json` rehearses read-only unsigned
+#    assembly (`rehearse-publish`, zero secrets, outside `qpk-release`).
+# 4. Pushing a signed annotated `mlx-v*-qs.*` tag on that exact commit with the receipt block
+#    in the tag annotation triggers `publish` (`environment: qpk-release`), which verifies
+#    the build run and receipt fail-closed BEFORE touching `QPK_SIGNING_KEY_PEM`, downloads
+#    the exact wheel artifact without rebuilding, signs with `qpk-release-sums`, and publishes.
 "on":
   push:
     tags: ['mlx-v*-qs.*']
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Rehearse wheel build, oMLX suite verification, and unsigned release assembly without publishing"
+        description: "Rehearse unsigned wheel release assembly without publishing (when build_run_id is set)"
         type: boolean
         default: true
       tag:
-        description: "Dry-run tag name to validate (e.g. mlx-v0.33.0-qs.1)"
+        description: "Target release tag name (e.g. mlx-v0.33.0-qs.1)"
         type: string
         default: "mlx-v0.33.0-qs.1"
+      build_run_id:
+        description: "Optional completed build-wheels run ID for rehearse-publish (leave empty to build unverified wheels on xcode-27)"
+        type: string
+        default: ""
+      receipt_json:
+        description: "JSON contents of GPU-verified omlx-suite-receipt.json (required when build_run_id is set)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -27,7 +48,7 @@ defaults:
 
 jobs:
   route-mac:
-    if: ${{ github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_run_id == '' }}
     uses: ./.github/workflows/darkbloom-route.yml
     permissions: {}
     with:
@@ -36,7 +57,7 @@ jobs:
 
   build-wheels:
     needs: [route-mac]
-    if: ${{ !cancelled() && needs.route-mac.result == 'success' }}
+    if: ${{ !cancelled() && needs.route-mac.result == 'success' && github.event_name == 'workflow_dispatch' && inputs.build_run_id == '' }}
     timeout-minutes: 120
     runs-on: ${{ fromJSON(needs.route-mac.outputs.routes || '{}')['darwin-arm64'] || 'xcode-27' }}
     env:
@@ -49,14 +70,9 @@ jobs:
       - name: Resolve build number from tag
         id: tag-info
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref_name }}
           DRY_RUN_TAG: ${{ inputs.tag }}
         run: |
-          release_tag="$REF_NAME"
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            release_tag="$DRY_RUN_TAG"
-          fi
+          release_tag="$DRY_RUN_TAG"
           if [[ ! "$release_tag" =~ ^mlx-v([0-9]+\.[0-9]+\.[0-9]+)-qs\.([1-9][0-9]*)$ ]]; then
             echo "::error::invalid release tag '$release_tag' (expected mlx-vX.Y.Z-qs.N)"
             exit 1
@@ -111,34 +127,36 @@ jobs:
           bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" cpython-3.13 "$prefetch_dir/cpython-3.13.tar.gz"
           bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" nanobind-3.1.0 "$prefetch_dir/nanobind-3.1.0.whl"
 
-      - name: Build and self-check mlx-0.33.0+quicksilver wheels (cp311, cp312, cp313)
+      - name: Build and statically check mlx-0.33.0+quicksilver wheels (cp311, cp312, cp313; not verified, needs a receipt)
         timeout-minutes: 60
         env:
           WHEEL_BUILD_NUM: ${{ steps.tag-info.outputs.qs_build }}
+          RELEASE_TAG: ${{ steps.tag-info.outputs.release_tag }}
+          MLX_VER: ${{ steps.tag-info.outputs.mlx_ver }}
         run: |
           test "$(zig version)" = 0.17.1
           scripts/package-mlx-wheel.sh \
             --out-dir "$PWD/zig-out/packages/mlx-wheels" \
             --pythons 3.11,3.12,3.13 \
             --qs-build "$WHEEL_BUILD_NUM"
-
-      - name: Verify oMLX suite (cp312) and MLX parity + oMLX model-loading (cp311, cp313)
-        timeout-minutes: 75
-        env:
-          MLX_VER: ${{ steps.tag-info.outputs.mlx_ver }}
-          WHEEL_BUILD_NUM: ${{ steps.tag-info.outputs.qs_build }}
-        run: |
-          whl_311="$PWD/zig-out/packages/mlx-wheels/mlx-${MLX_VER}+quicksilver.${WHEEL_BUILD_NUM}-cp311-cp311-macosx_27_0_arm64.whl"
-          whl_312="$PWD/zig-out/packages/mlx-wheels/mlx-${MLX_VER}+quicksilver.${WHEEL_BUILD_NUM}-cp312-cp312-macosx_27_0_arm64.whl"
-          whl_313="$PWD/zig-out/packages/mlx-wheels/mlx-${MLX_VER}+quicksilver.${WHEEL_BUILD_NUM}-cp313-cp313-macosx_27_0_arm64.whl"
-          scripts/verify-mlx-wheel-omlx-suite.sh \
-            --wheel "$whl_312" \
-            --extra-wheel "$whl_311" \
-            --extra-wheel "$whl_313" \
-            --commit "$GITHUB_SHA" \
-            --out-receipt "$PWD/zig-out/packages/mlx-wheels/omlx-suite-receipt.json" \
-            --out-log "$PWD/zig-out/packages/mlx-wheels/omlx-main.log" \
-            --out-log-dir "$PWD/zig-out/packages/mlx-wheels/suite-logs"
+          {
+            echo "## MLX Wheels Built (\`$RELEASE_TAG\` @ \`${GITHUB_SHA:0:12}\`)"
+            echo ""
+            echo "**Status:** \`not verified, needs a receipt\` (Mach-O, minos 27.2, signature, and PEP 427 format checked; wheels were not imported on this host)."
+            echo ""
+            echo "Download artifact \`mlx-wheels-darwin-arm64\` from run \`$GITHUB_RUN_ID\` onto bare-metal macOS 27.2+ Apple Silicon GPU hardware and run:"
+            echo ""
+            echo '```sh'
+            echo "scripts/verify-mlx-wheel-omlx-suite.sh \\"
+            echo "  --wheel mlx-${MLX_VER}+quicksilver.${WHEEL_BUILD_NUM}-cp312-cp312-macosx_27_0_arm64.whl \\"
+            echo "  --extra-wheel mlx-${MLX_VER}+quicksilver.${WHEEL_BUILD_NUM}-cp311-cp311-macosx_27_0_arm64.whl \\"
+            echo "  --extra-wheel mlx-${MLX_VER}+quicksilver.${WHEEL_BUILD_NUM}-cp313-cp313-macosx_27_0_arm64.whl \\"
+            echo "  --commit $GITHUB_SHA \\"
+            echo "  --build-run-id $GITHUB_RUN_ID \\"
+            echo "  --out-receipt omlx-suite-receipt.json \\"
+            echo "  --out-tag-message tag-message.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -146,15 +164,7 @@ jobs:
           path: |
             zig-out/packages/mlx-wheels/*.whl
             zig-out/packages/mlx-wheels/*.whl.meta.json
-            zig-out/packages/mlx-wheels/omlx-suite-receipt.json
-          if-no-files-found: error
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: mlx-omlx-suite-log-darwin-arm64
-          path: |
-            zig-out/packages/mlx-wheels/omlx-main.log
-            zig-out/packages/mlx-wheels/suite-logs/**
+            zig-out/packages/mlx-wheels/*.whl.sha256
           if-no-files-found: error
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -164,15 +174,48 @@ jobs:
           if-no-files-found: error
 
   rehearse-publish:
-    needs: [build-wheels]
-    if: ${{ !cancelled() && needs.build-wheels.result == 'success' && github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && inputs.build_run_id != '' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+
+      - name: Validate build_run_id and GPU receipt before downloading wheels
+        id: build-meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          RECEIPT_JSON: ${{ inputs.receipt_json }}
+        run: |
+          if [[ ! "$BUILD_RUN_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::invalid build_run_id '$BUILD_RUN_ID'"
+            exit 1
+          fi
+          if [[ -z "$RECEIPT_JSON" ]]; then
+            echo "::error::receipt_json is required for rehearse-publish (missing receipt is an error)"
+            exit 1
+          fi
+          printf '%s\n' "$RECEIPT_JSON" > "$RUNNER_TEMP/omlx-suite-receipt.json"
+          run_json="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID")"
+          RUN_JSON="$run_json" python3 - "$GITHUB_SHA" "$GITHUB_REPOSITORY" <<'PY'
+          import json, os, sys
+          want_sha, want_repo = sys.argv[1:3]
+          info = json.loads(os.environ["RUN_JSON"])
+          if info.get("path") != ".github/workflows/release-mlx-wheel.yml":
+              sys.exit(f"build_run_id workflow mismatch: {info.get('path')!r}")
+          if info.get("conclusion") != "success":
+              sys.exit(f"build_run_id did not succeed: status={info.get('status')!r} conclusion={info.get('conclusion')!r}")
+          if info.get("head_sha") != want_sha:
+              sys.exit(f"build_run_id head_sha {info.get('head_sha')!r} != {want_sha!r}")
+          if (info.get("repository") or {}).get("full_name") != want_repo:
+              sys.exit("build_run_id repository mismatch")
+          PY
+          echo "build_run_id=$BUILD_RUN_ID" >> "$GITHUB_OUTPUT"
+
       - name: Resolve pinned Zig cache key (linux-x86_64)
         id: zig-pin
         run: |
@@ -180,11 +223,13 @@ jobs:
           zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
           echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
           echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
+
       - name: Cache pinned Zig download (linux-x86_64)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
           key: qs-linux-x86_64-zig-${{ steps.zig-pin.outputs.zig_sha }}
+
       - name: Install pinned Zig 0.17.1 and build single-owner qpk-release-sums
         timeout-minutes: 10
         env:
@@ -199,37 +244,80 @@ jobs:
           bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" zig zig.tar.xz
           tar -xf zig.tar.xz
           echo "$PWD/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+
       - name: Build single-owner qpk-release-sums helper
         timeout-minutes: 10
         run: zig build qpk-release-sums -Doptimize=ReleaseFast -Dprecompile-metal=false
+
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: mlx-wheels-darwin-arm64
+          run-id: ${{ steps.build-meta.outputs.build_run_id }}
+          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/mlx-wheels-dist
-      - name: Rehearse wheel release assembly and PEP 427 verification (read-only, no secrets)
+
+      - name: Rehearse wheel release assembly and PEP 427 + GPU receipt verification (read-only, no secrets)
         env:
           DRY_RUN_TAG: ${{ inputs.tag }}
+          BUILD_RUN_ID: ${{ steps.build-meta.outputs.build_run_id }}
         run: |
           scripts/prepare-mlx-wheel-release.sh \
             --dist "$RUNNER_TEMP/mlx-wheels-dist" \
             --tag "$DRY_RUN_TAG" \
-            --omlx-receipt "$RUNNER_TEMP/mlx-wheels-dist/omlx-suite-receipt.json" \
+            --omlx-receipt "$RUNNER_TEMP/omlx-suite-receipt.json" \
+            --expected-build-run-id "$BUILD_RUN_ID" \
             --sums-tool "$GITHUB_WORKSPACE/zig-out/bin/qpk-release-sums" \
             --summary "$GITHUB_STEP_SUMMARY"
 
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/mlx-v') && github.repository == 'quicksilver-ai/quicksilver'
-    needs: [build-wheels]
     runs-on: ubuntu-24.04
     # Restrict this environment to protected qpk-v*, qsrv-v*, and mlx-v*-qs.* tags and require reviewer approval.
     environment: qpk-release
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
           fetch-depth: 0
+
+      - name: Verify annotated tag, extract GPU receipt, and validate build_run_id
+        id: tag-receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag_type="$(git cat-file -t "refs/tags/$GITHUB_REF_NAME")"
+          test "$tag_type" = "tag"
+          scripts/prepare-mlx-wheel-release.sh \
+            --extract-tag-receipt "$GITHUB_REF_NAME" \
+            --out-receipt "$RUNNER_TEMP/omlx-suite-receipt.json"
+          build_run_id="$(python3 - "$RUNNER_TEMP/omlx-suite-receipt.json" <<'PY'
+          import json, pathlib, sys
+          rec = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          rid = rec.get("build_run_id")
+          if isinstance(rid, bool) or not isinstance(rid, int) or rid <= 0:
+              sys.exit(f"receipt missing positive integer build_run_id: {rid!r}")
+          print(rid)
+          PY
+          )"
+          run_json="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$build_run_id")"
+          RUN_JSON="$run_json" python3 - "$GITHUB_SHA" "$GITHUB_REPOSITORY" <<'PY'
+          import json, os, sys
+          want_sha, want_repo = sys.argv[1:3]
+          info = json.loads(os.environ["RUN_JSON"])
+          if info.get("path") != ".github/workflows/release-mlx-wheel.yml":
+              sys.exit(f"build_run_id workflow mismatch: {info.get('path')!r}")
+          if info.get("conclusion") != "success":
+              sys.exit(f"build_run_id did not succeed: status={info.get('status')!r} conclusion={info.get('conclusion')!r}")
+          if info.get("head_sha") != want_sha:
+              sys.exit(f"build_run_id head_sha {info.get('head_sha')!r} != {want_sha!r}")
+          if (info.get("repository") or {}).get("full_name") != want_repo:
+              sys.exit("build_run_id repository mismatch")
+          PY
+          echo "build_run_id=$build_run_id" >> "$GITHUB_OUTPUT"
+
       - name: Resolve pinned Zig cache key (linux-x86_64)
         id: zig-pin
         run: |
@@ -237,11 +325,13 @@ jobs:
           zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
           echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
           echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
+
       - name: Cache pinned Zig download (linux-x86_64)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
           key: qs-linux-x86_64-zig-${{ steps.zig-pin.outputs.zig_sha }}
+
       - name: Install pinned Zig 0.17.1
         timeout-minutes: 10
         env:
@@ -256,32 +346,35 @@ jobs:
           bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" zig zig.tar.xz
           tar -xf zig.tar.xz
           echo "$PWD/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+
       - name: Build single-owner qpk-release-sums helper
         timeout-minutes: 10
         run: zig build qpk-release-sums -Doptimize=ReleaseFast -Dprecompile-metal=false
+
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: mlx-wheels-darwin-arm64
+          run-id: ${{ steps.tag-receipt.outputs.build_run_id }}
+          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/mlx-wheels-dist
-      - name: Verify checked-out release tag is annotated
-        run: |
-          tag_type="$(git cat-file -t "refs/tags/$GITHUB_REF_NAME")"
-          test "$tag_type" = "tag"
-      - name: Verify wheels, oMLX receipt, and sign + publish mlx wheels to GitHub Releases
+
+      - name: Verify wheels, GPU receipt, and sign + publish mlx wheels to GitHub Releases
         env:
           GH_TOKEN: ${{ github.token }}
           PRIVATE_PEM: ${{ secrets.QPK_SIGNING_KEY_PEM }}
           PUBLIC_PEM: ${{ vars.QPK_RELEASE_PUBLIC_PEM }}
+          BUILD_RUN_ID: ${{ steps.tag-receipt.outputs.build_run_id }}
         run: |
           pub_pem="$RUNNER_TEMP/qpk-public.pem"
           sign_key="$RUNNER_TEMP/qpk-sign.pem"
           trap 'rm -f "$pub_pem" "$sign_key"' EXIT
           printf '%s\n' "$PUBLIC_PEM" > "$pub_pem"
-          # Verify wheels, oMLX suite receipt, and public key pin BEFORE writing private key to disk.
+          # Verify wheels, GPU oMLX suite receipt, and public key pin BEFORE writing private key to disk.
           scripts/prepare-mlx-wheel-release.sh \
             --dist "$RUNNER_TEMP/mlx-wheels-dist" \
             --tag "$GITHUB_REF_NAME" \
-            --omlx-receipt "$RUNNER_TEMP/mlx-wheels-dist/omlx-suite-receipt.json" \
+            --omlx-receipt "$RUNNER_TEMP/omlx-suite-receipt.json" \
+            --expected-build-run-id "$BUILD_RUN_ID" \
             --public-pem-file "$pub_pem" \
             --verify-only
           printf '%s\n' "$PRIVATE_PEM" > "$sign_key"
@@ -289,7 +382,8 @@ jobs:
           scripts/prepare-mlx-wheel-release.sh \
             --dist "$RUNNER_TEMP/mlx-wheels-dist" \
             --tag "$GITHUB_REF_NAME" \
-            --omlx-receipt "$RUNNER_TEMP/mlx-wheels-dist/omlx-suite-receipt.json" \
+            --omlx-receipt "$RUNNER_TEMP/omlx-suite-receipt.json" \
+            --expected-build-run-id "$BUILD_RUN_ID" \
             --sums-tool "$GITHUB_WORKSPACE/zig-out/bin/qpk-release-sums" \
             --public-pem-file "$pub_pem" \
             --sign-key-file "$sign_key" \

@@ -6,7 +6,7 @@ Generated automatically by `quickpack` (`qpk`) for **quicktok@0.1.0**.
 
 | Package | Version | SPDX License | Scope | Source | SHA-256 |
 | --- | --- | --- | --- | --- | --- |
-| `mlx_serve_text` | `-` | `MIT AND Apache-2.0` | direct | `git+https://github.com/davidtai/mlx-serve.git` | `fefe92edbd63a39a` |
+| `mlx_serve_text` | `-` | `MIT AND Apache-2.0` | direct | `git+https://github.com/davidtai/mlx-serve.git` | `2c4ec39d51433233` |
 
 ---
 
@@ -15,8 +15,8 @@ Generated automatically by `quickpack` (`qpk`) for **quicktok@0.1.0**.
 - Kind: `libs` (direct)
 - SPDX License: `MIT AND Apache-2.0`
 - Source: `git+https://github.com/davidtai/mlx-serve.git`
-- Commit: `7ccc619333f4962356de669edf7d13526c1c7c16`
-- Content SHA-256: `sha256-tree-v2:fefe92edbd63a39aa44f2fbf14d1e310f0bcca903a24e1632930da329ff2d5ad`
+- Commit: `e45223b83778aacd67d76ff76902c55cf9a2e864`
+- Content SHA-256: `sha256-tree-v2:2c4ec39d514332331df40829205931e867b0ad69720ec63f50d3a0cb2d54672d`
 - Attribution:
   - Copyright (c) 2026 David Dalcu
   - Copyright (c) 2026 NVIDIA CORPORATION. All rights reserved.

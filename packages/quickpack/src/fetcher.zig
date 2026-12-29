@@ -11399,7 +11399,7 @@ pub fn installTransactional(
         std.debug.print("qpk: materialized from shared store ({s})\n", .{mode_str});
     }
     // Post-commit shared-store maintenance is strictly opportunistic (#1628 point 2):
-    // ENOSPC/EROFS after publish MUST NOT abort or skip `gen.writeManifest` (and command
+    // ENOSPC/EROFS after publish MUST NOT abort or skip `manifest_edit.write` (and command
     // links were already reconciled above inside `publishGeneration`).
     try afterCommit(
         runPostPublishStoreMaintenance(allocator, a, options.home_env, options.use_shared_store, rebuilt_refreshes.items),

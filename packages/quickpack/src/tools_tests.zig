@@ -21,6 +21,50 @@ fn writeExecScript(dir: std.Io.Dir, io: std.Io, name: []const u8, body: []const 
     });
 }
 
+/// A stand-in for git whose speed does not depend on the load. A busy machine can take seconds to start any
+/// program, so the time limit counts only from the line in `runs` that the stand-in writes, and until it
+/// ends the stand-in starts no other program: it waits by reading from the pipe `ticks`.
+const SteppedGit = struct {
+    tmp: *std.testing.TmpDir,
+    io: std.Io,
+    /// Whether to write to `ticks`: every 0.25 s, for 3 s, then `end`.
+    ticks: bool = false,
+    started: std.atomic.Value(u32) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+
+    /// Then follows what the stand-in does. `$try` is 1, or 2 for the second try.
+    const START = "[ -p ticks ] || mkfifo ticks\nread n < tries; try=$((n + 1)); echo $try > tries\necho \"$*\" >> runs\n";
+
+    fn write(self: *SteppedGit, alloc: std.mem.Allocator, root: []const u8, body: []const u8) !void {
+        const script = try std.fmt.allocPrint(alloc, "#!/bin/sh\ncd '{s}'\n{s}{s}\n", .{ root, START, body });
+        defer alloc.free(script);
+        try writeExecScript(self.tmp.dir, self.io, "bin/git", script);
+        try self.tmp.dir.writeFile(self.io, .{ .sub_path = "runs", .data = "" });
+        try self.tmp.dir.writeFile(self.io, .{ .sub_path = "tries", .data = "0\n" });
+    }
+
+    fn follow(self: *SteppedGit) !void {
+        // After an error the limit counts at once, so that the test fails and does not hang.
+        errdefer self.started.store(std.math.maxInt(u32), .release);
+        var sent: u32 = 0;
+        while (!self.stop.load(.acquire)) {
+            var buf: [16384]u8 = undefined;
+            var fba: std.heap.FixedBufferAllocator = .init(&buf);
+            const runs = try self.tmp.dir.readFileAlloc(self.io, "runs", fba.allocator(), .limited(4096));
+            self.started.store(@intCast(std.mem.count(u8, runs, "\n")), .release);
+            if (!self.ticks or runs.len == 0 or sent > 12) {
+                try std.Io.sleep(self.io, .fromMilliseconds(5), .awake);
+                continue;
+            }
+            const pipe = try self.tmp.dir.openFile(self.io, "ticks", .{ .mode = .read_write });
+            defer pipe.close(self.io);
+            try pipe.writeStreamingAll(self.io, if (sent < 12) "tick\n" else "end\n");
+            sent += 1;
+            try std.Io.sleep(self.io, .fromMilliseconds(250), .awake);
+        }
+    }
+};
+
 fn containsLine(haystack: []const u8, needle: []const u8) bool {
     var it = std.mem.splitScalar(u8, haystack, '\n');
     while (it.next()) |line| {
@@ -758,12 +802,9 @@ test "a stop signal while qpk ends a silent git stops qpk, without a second try"
     const root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
     defer alloc.free(root);
     try tmp.dir.createDirPath(io, "bin");
-    const bin = try tmp.dir.openDir(io, "bin", .{});
-    defer bin.close(io);
-    const script = try std.fmt.allocPrint(alloc, "#!/bin/sh\ncd '{s}'\necho run >> runs\n" ++
-        "trap 'echo > asked; sleep 1; exit 143' TERM\nfor i in $(seq 100); do sleep 0.1; done\n", .{root});
-    defer alloc.free(script);
-    try writeExecScript(bin, io, "git", script);
+    // The helper keeps `wait` waiting, which a signal interrupts at once.
+    var git: SteppedGit = .{ .tmp = &tmp, .io = io };
+    try git.write(alloc, root, "trap 'echo > asked; sleep 1; exit 143' TERM\n( read x ) <> ticks &\nwait");
     const path = try std.fmt.allocPrint(alloc, "{s}/bin:/usr/bin:/bin", .{root});
     defer alloc.free(path);
     var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
@@ -772,16 +813,18 @@ test "a stop signal while qpk ends a silent git stops qpk, without a second try"
 
     const pid = std.c.fork();
     if (pid == 0) {
+        _ = std.Thread.spawn(.{}, SteppedGit.follow, .{&git}) catch std.c._exit(9);
         tools.runVoid(alloc, io, .git_untrusted_fetch, .{
             .git_dir = root,
             .git_args = &.{ "fetch", "origin" },
             .env_lookup = tools.EnvLookup.fromMap(&env_map),
             .test_stall_ms = 2000,
+            .test_stall_gate = &git.started,
         }) catch std.c._exit(8);
         std.c._exit(7);
     }
     try std.testing.expect(pid > 0);
-    for (0..1000) |_| {
+    for (0..6000) |_| {
         if (tmp.dir.access(io, "asked", .{})) break else |_| try std.Io.sleep(io, .fromMilliseconds(10), .awake);
     }
     // Not INT: a shell starts background jobs with INT ignored, and qpk then ignores it too.
@@ -793,25 +836,25 @@ test "a stop signal while qpk ends a silent git stops qpk, without a second try"
     try std.testing.expectEqual(std.posix.SIG.TERM, std.posix.W.TERMSIG(status));
     const runs = try tmp.dir.readFileAlloc(io, "runs", alloc, .limited(4096));
     defer alloc.free(runs);
-    try std.testing.expectEqualStrings("run\n", runs);
+    try std.testing.expectEqual(1, std.mem.count(u8, runs, "\n"));
 }
 
 test "git that still moves has no limit, and git that got no data, or got it too slowly, has a second try" {
     // The shell text of a stand-in for git, how often it must run, and whether the command must fail.
-    const cases = [_]struct { body: []const u8, runs: usize, fails: ?tools.Error = null }{
+    const cases = [_]struct { body: []const u8, runs: usize, fails: ?tools.Error = null, ticks: bool = false }{
         // Progress, and a pack that grows without a word.
-        .{ .body = "for i in $(seq 12); do printf 'Receiving %s\\r' $i >&2; sleep 0.25; done", .runs = 1 },
-        .{ .body = "for i in $(seq 12); do echo x >> .git/objects/pack/tmp_pack; sleep 0.25; done", .runs = 1 },
-        .{ .body = "[ $(wc -l < runs) = 2 ] || exec sleep 20", .runs = 2 },
+        .{ .body = "while read i && [ $i != end ]; do printf 'Receiving %s\\r' $i >&2; done <> ticks", .runs = 1, .ticks = true },
+        .{ .body = "while read i && [ $i != end ]; do echo x >> .git/objects/pack/tmp_pack; done <> ticks", .runs = 1, .ticks = true },
+        .{ .body = "[ $try = 2 ] || read x <> ticks", .runs = 2 },
         // The texts of git for a fetch and for a lookup. The second try accepts a slower line.
         .{ .body = "[ $GIT_HTTP_LOW_SPEED_LIMIT = 1024 ] || { echo 'error: RPC failed; curl 28 Operation too slow. Less than 16384 bytes/sec transferred the last 60 seconds' >&2; exit 128; }", .runs = 2 },
         .{ .body = "echo \"fatal: unable to access 'x': Operation too slow. Less than 1024 bytes/sec\" >&2; exit 128", .runs = 2, .fails = error.Stalled },
         // A helper lives on when only git ends. It is gone before the second try starts.
-        .{ .body = "if [ $(wc -l < runs) = 2 ]; then ! kill -0 $(cat helper); exit; fi; trap 'exit 143' TERM; sleep 30 & echo $! > helper; wait", .runs = 2 },
+        .{ .body = "if [ $try = 2 ]; then read h < helper; ! kill -0 $h; exit; fi; trap 'exit 143' TERM; ( read x ) <> ticks & echo $! > helper; wait", .runs = 2 },
         // The terminal stops the group of git when git asks there. That is no fault of the connection.
-        .{ .body = "kill -STOP $$", .runs = 1, .fails = error.WantsTerminal },
+        .{ .body = "kill -TTIN $$", .runs = 1, .fails = error.WantsTerminal },
         // Git that had to be killed can leave a lock file: no second try.
-        .{ .body = "trap '' TERM; for i in $(seq 100); do sleep 0.2; done", .runs = 1, .fails = error.Stalled },
+        .{ .body = "trap '' TERM; read x <> ticks", .runs = 1, .fails = error.Stalled },
     };
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -821,8 +864,6 @@ test "git that still moves has no limit, and git that got no data, or got it too
     defer alloc.free(root);
     try tmp.dir.createDirPath(io, "bin");
     try tmp.dir.createDirPath(io, ".git/objects/pack");
-    const bin = try tmp.dir.openDir(io, "bin", .{});
-    defer bin.close(io);
     const path = try std.fmt.allocPrint(alloc, "{s}/bin:/usr/bin:/bin", .{root});
     defer alloc.free(path);
     var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
@@ -831,16 +872,18 @@ test "git that still moves has no limit, and git that got no data, or got it too
 
     for (cases) |case| {
         errdefer std.debug.print("case: {s}\n", .{case.body});
-        try tmp.dir.writeFile(io, .{ .sub_path = "runs", .data = "" });
-        const script = try std.fmt.allocPrint(alloc, "#!/bin/sh\ncd '{s}'\necho \"$*\" >> runs\n{s}\n", .{ root, case.body });
-        defer alloc.free(script);
-        try writeExecScript(bin, io, "git", script);
+        var git: SteppedGit = .{ .tmp = &tmp, .io = io, .ticks = case.ticks };
+        try git.write(alloc, root, case.body);
+        const thread = try std.Thread.spawn(.{}, SteppedGit.follow, .{&git});
         const result = tools.runVoid(alloc, io, .git_untrusted_fetch, .{
             .git_dir = root,
             .git_args = &.{ "--literal-pathspecs", "fetch", "origin" },
             .env_lookup = tools.EnvLookup.fromMap(&env_map),
             .test_stall_ms = 2000,
+            .test_stall_gate = &git.started,
         });
+        git.stop.store(true, .release);
+        thread.join();
         if (case.fails) |want| try std.testing.expectError(want, result) else try result;
         const runs = try tmp.dir.readFileAlloc(io, "runs", alloc, .limited(4096));
         defer alloc.free(runs);
@@ -1257,6 +1300,177 @@ test "tools (TL-2): deadline timeout kills child process group including backgro
         _ = std.posix.system.kill(gc_pid, .KILL);
     }
     try std.testing.expect(!alive);
+}
+
+test "a stop signal to qpk ends the program of every kind of row, and a time limit does not count Ctrl-Z (#2028)" {
+    // One tool row in a process of its own, as in `qpk`, so that the test can stop it.
+    const Row = struct {
+        extern "c" fn fork() std.posix.pid_t;
+        extern "c" fn _exit(status: c_int) noreturn;
+        extern "c" fn setpgid(pid: std.posix.pid_t, pgrp: std.posix.pid_t) c_int;
+
+        fn start(a: Allocator, io_: std.Io, purpose: tools.Purpose, args: tools.Args) !std.posix.pid_t {
+            const pid = fork();
+            if (pid == 0) {
+                _ = setpgid(0, 0);
+                if (purpose == .git_publish_batch) {
+                    var batch = tools.openBatch(a, io_, .git_publish_batch, args) catch _exit(1);
+                    batch.awaitReply() catch _exit(1);
+                    batch.deinit();
+                    _exit(0);
+                }
+                var result = tools.run(a, io_, purpose, args) catch _exit(1);
+                result.deinit(a);
+                _exit(0);
+            }
+            if (pid < 0) return error.ForkFailed;
+            return pid;
+        }
+
+        /// Waits for a file that a script writes in one step, and takes it away.
+        fn take(a: Allocator, io_: std.Io, dir: std.Io.Dir, name: []const u8) ![]u8 {
+            for (0..1000) |_| {
+                const text = dir.readFileAlloc(io_, name, a, .limited(64)) catch {
+                    try std.Io.sleep(io_, .fromMilliseconds(10), .awake);
+                    continue;
+                };
+                errdefer a.free(text);
+                try dir.deleteFile(io_, name);
+                return text;
+            }
+            return error.ToolNeverStarted;
+        }
+
+        fn expectGone(io_: std.Io, pids: []const u8) !void {
+            var left: usize = 0;
+            var numbers = std.mem.tokenizeAny(u8, pids, " \n");
+            while (numbers.next()) |number| {
+                const pid = try std.fmt.parseInt(std.posix.pid_t, number, 10);
+                for (0..50) |_| {
+                    if (std.posix.errno(std.posix.system.kill(pid, .CONT)) == .SRCH) break;
+                    try std.Io.sleep(io_, .fromMilliseconds(10), .awake);
+                } else {
+                    left += 1;
+                    _ = std.posix.system.kill(pid, .KILL);
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 0), left);
+        }
+
+        fn expectEndedByTerm(status: u32) !void {
+            try std.testing.expect(std.posix.W.IFSIGNALED(status));
+            try std.testing.expectEqual(std.posix.SIG.TERM, std.posix.W.TERMSIG(status));
+        }
+
+        fn wait(pid: std.posix.pid_t, flags: c_int) !u32 {
+            var status: c_int = 0;
+            for (0..1500) |_| {
+                const rc = std.c.waitpid(pid, &status, flags | std.posix.W.NOHANG);
+                if (rc == pid) return @bitCast(status);
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake);
+            }
+            _ = std.posix.system.kill(pid, .KILL);
+            return error.StillRuns;
+        }
+    };
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    defer alloc.free(root);
+    try tmp.dir.createDirPath(io, "bin");
+    const bin = try tmp.dir.openDir(io, "bin", .{});
+    defer bin.close(io);
+    const script = try std.fmt.allocPrint(alloc,
+        \\#!/bin/sh
+        \\sleep 50 </dev/null >/dev/null 2>&1 &
+        \\echo "$$ $!" > '{s}/pids.new'
+        \\mv '{s}/pids.new' '{s}/pids'
+        \\wait
+        \\
+    , .{ root, root, root });
+    defer alloc.free(script);
+    for ([_][]const u8{ "curl", "git", "tar", "unzip", "cp", "zig", "gh" }) |name| try writeExecScript(bin, io, name, script);
+    const path = try std.fmt.allocPrint(alloc, "{s}/bin:/usr/bin:/bin", .{root});
+    defer alloc.free(path);
+    const env: tools.EnvLookup = .{ .path_override = path };
+
+    const rows = [_]struct { tools.Purpose, tools.Args }{
+        .{ .hf_download, .{ .url = "https://example.invalid/x", .out_path = "x", .env_lookup = env } },
+        .{ .url_download, .{ .url = "https://example.invalid/x", .out_path = "x", .env_lookup = env } },
+        .{ .git_untrusted_fetch, .{ .git_dir = root, .git_args = &.{ "fetch", "origin" }, .env_lookup = env } },
+        .{ .git_publish_batch, .{ .git_dir = root, .env_lookup = env } },
+        .{ .tar_extract, .{ .archive_path = "x", .extract_dir = root, .env_lookup = env } },
+        .{ .zip_extract, .{ .archive_path = "x", .extract_dir = root, .env_lookup = env } },
+        .{ .copy_fs, .{ .copy_src = "x", .copy_dst = "y", .env_lookup = env } },
+        .{ .zig_build_runtime, .{ .zig_args = &.{"build"}, .build_home = root, .env_lookup = env } },
+        .{ .gh_release, .{ .tool_args = &.{"release"}, .env_lookup = env } },
+    };
+    for (rows) |row| {
+        errdefer std.debug.print("row: {s}\n", .{@tagName(row[0])});
+        const pid = try Row.start(alloc, io, row[0], row[1]);
+        const pids = try Row.take(alloc, io, tmp.dir, "pids");
+        defer alloc.free(pids);
+        _ = std.posix.system.kill(pid, .TERM);
+        const status = try Row.wait(pid, 0);
+        try Row.expectGone(io, pids);
+        try Row.expectEndedByTerm(status);
+    }
+
+    // A helper that left the group and holds the output pipe open does not keep qpk.
+    const far = try std.fmt.allocPrint(alloc,
+        \\#!/bin/sh
+        \\exec python3 -c 'import os, time
+        \\if os.fork() == 0:
+        \\    os.setsid()
+        \\    open("{s}/far.new", "w").write(str(os.getpid()))
+        \\    os.rename("{s}/far.new", "{s}/far")
+        \\time.sleep(40)'
+        \\
+    , .{ root, root, root });
+    defer alloc.free(far);
+    try writeExecScript(bin, io, "tar", far);
+    const held = try Row.start(alloc, io, .tar_extract, .{ .archive_path = "x", .extract_dir = root, .env_lookup = env });
+    const helper = try Row.take(alloc, io, tmp.dir, "far");
+    defer alloc.free(helper);
+    defer _ = std.posix.system.kill(std.fmt.parseInt(std.posix.pid_t, helper, 10) catch unreachable, .KILL);
+    _ = std.posix.system.kill(held, .TERM);
+    try Row.expectEndedByTerm(try Row.wait(held, 0));
+
+    // A git that gets no data and does not listen is killed with its helper.
+    const deaf = try std.mem.replaceOwned(u8, alloc, script, "#!/bin/sh\n", "#!/bin/sh\ntrap '' TERM\n");
+    defer alloc.free(deaf);
+    try writeExecScript(bin, io, "git", deaf);
+    try std.testing.expectError(tools.Error.Stalled, tools.run(alloc, io, .git_untrusted_fetch, .{
+        .git_dir = root,
+        .git_args = &.{ "fetch", "origin" },
+        .env_lookup = env,
+        .test_stall_ms = 500,
+    }));
+    const deaf_pids = try Row.take(alloc, io, tmp.dir, "pids");
+    defer alloc.free(deaf_pids);
+    try Row.expectGone(io, deaf_pids);
+
+    const short = try std.fmt.allocPrint(alloc, "#!/bin/sh\ntouch '{s}/started'\nsleep 1\n", .{root});
+    defer alloc.free(short);
+    try writeExecScript(bin, io, "git", short);
+    const pid = try Row.start(alloc, io, .git_untrusted_meta, .{
+        .git_args = &.{"status"},
+        .env_lookup = env,
+        .test_deadline_ms = 4000,
+    });
+    for (0..1000) |_| {
+        if (tmp.dir.access(io, "started", .{})) |_| break else |_| try std.Io.sleep(io, .fromMilliseconds(10), .awake);
+    }
+    _ = std.posix.system.kill(pid, .TSTP);
+    const stopped = try Row.wait(pid, std.posix.W.UNTRACED);
+    try std.testing.expect(std.posix.W.IFSTOPPED(stopped));
+    try std.Io.sleep(io, .fromMilliseconds(4500), .awake);
+    _ = std.posix.system.kill(pid, .CONT);
+    const ended = try Row.wait(pid, 0);
+    try std.testing.expect(std.posix.W.IFEXITED(ended));
+    try std.testing.expectEqual(@as(u8, 0), std.posix.W.EXITSTATUS(ended));
 }
 
 test "tools (TL-2): git_publish hardening and openBatch truncated/garbled refusal plus large-blob streaming" {

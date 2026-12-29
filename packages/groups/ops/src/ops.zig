@@ -7768,6 +7768,9 @@ test "ops: every dispatched kernel literal matches quickgroup-ops or quickgroup-
 /// functions above, binding Metal pipelines with `caller = .mlx_abi` (`.mlx_stock` via
 /// `types.resolveMode`). Native `ops.*` callers stay on `.native`.
 pub const mlx_abi = struct {
+    pub fn fillAny(dev: Device, cache: *PipelineCache, enc: *Encoder, out: Tensor, value: f32) Error!void {
+        return fillAnyWithCaller(dev, cache, enc, out, value, .mlx_abi);
+    }
     pub fn embedTakeTile(
         dev: Device,
         cache: *PipelineCache,

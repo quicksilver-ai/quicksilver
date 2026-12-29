@@ -594,8 +594,9 @@ class Inputs(unittest.TestCase):
                 if path.is_file():
                     todo += re.findall(r'"\.\./([a-z0-9_]+)', path.read_text())
         self.assertGreater(len(seen), 10)
-        # Only the files of the module that quickserve uses, so not the scanner with its attack samples.
-        self.assertTrue((packages / "quickpack/src/lookup.zig").is_file())
+        # Only the files of the modules that quickserve uses, so not the scanner with its attack samples.
+        for module in ("lookup", "program"):
+            self.assertTrue((packages / f"quickpack/src/{module}.zig").is_file(), module)
         self.assertFalse((packages / "quickpack/src/scanner.zig").exists())
         self.assertTrue((packages.parent / "recipes").is_dir(), "quickserve embeds ../../recipes")
 
@@ -896,6 +897,19 @@ class PackageArguments(unittest.TestCase):
     def test_add_without_install_says_kind_is_unknown(self):
         r = self.call("add", self.git_package("unread", self.declared("  kind: lib\n", "unread")), "--no-install")
         self.assertIn("--kind", r.stderr)
+
+    def test_short_name_with_another_folder(self):
+        """The table knows the kind of `quickdevice`, not of another folder; a declared kind stays."""
+        base = self.manifest.read_text()
+        add = ("add", "quickdevice", "--subdir", "packages/fsopen", "--name", "part", "--no-install")
+        self.assertIn("its kind is not known", self.call(*add).stderr)
+        self.manifest.write_text(base+"kernels:\n  part:\n    repo: quicksilver-ai/quicksilver\n"
+                                 "    subdir: packages/fsopen\n    rev: old\n    size: 1 KiB   # mine\n")
+        self.assertNotIn("its kind is not known", self.call(*add).stderr)
+        text = self.manifest.read_text()
+        self.assertIn("kernels:\n  part:\n", text)
+        self.assertIn("    size: 1 KiB   # mine\n", text)
+        self.assertNotIn("rev: old", text)
 
     def test_short_name_keeps_declared_pin(self):
         for command in ("install", "add"):

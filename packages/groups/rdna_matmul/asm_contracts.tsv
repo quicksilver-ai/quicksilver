@@ -105,6 +105,8 @@ kernels/gfx1151/pf_gemm_mtp_kv_c2048.s	gfx1151	pf_gemm_mtp_kv_c2048	32256	48	211
 kernels/gfx1151/k_gemv_bf16_b4_fast.s	gfx1151	k_gemv_bf16_b4_fast	64	48	32	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1151/k_gemv_q5k_b4.s	gfx1151	k_gemv_q5k_b4	0	48	56	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1151/k_head_pick_toph.s	gfx1151	k_head_pick_toph	8208	48	56	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/k_lmhead_q4_0_b4_r128.s	gfx1151	k_lmhead_q4_0_b4_r128	4096	48	56	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/k_gemv_q8_b4_fast.s	gfx1151	k_gemv_q8_b4_fast	32	48	48	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1201/k_gemv_q4_0_b4_fast.s	gfx1201	k_gemv_q4_0_b4_fast	32	48	48	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1201/k_gemv_q8_b4_fast.s	gfx1201	k_gemv_q8_b4_fast	32	48	48	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1201/k_gemv_q8_b4_k8192.s	gfx1201	k_gemv_q8_b4_k8192	128	48	48	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
