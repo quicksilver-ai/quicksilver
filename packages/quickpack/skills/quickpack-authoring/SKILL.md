@@ -1,0 +1,88 @@
+---
+name: quickpack-authoring
+description: >-
+  Author, adapt, patch, inspect, and publish `qpk` (Quickpack) packages across
+  macOS and Linux: `quickpack.yaml` schemas (`lib`, `model`, `backend`,
+  `kernel`, `weight`, `asset`, `bin:`), `{ext}` entrypoints, `optional: true`
+  weights, upstream `adapter:` overlays, safe `.patch` files, `qpk inspect`,
+  license/notice/citation gates, and signed `qpk publish --check|--apply`.
+---
+
+# Quickpack (`qpk`) Package Authoring & Publishing Guide
+
+Use this skill when creating or maintaining a `quickpack.yaml` package, vendoring an upstream repository with `adapter:`, applying dependency patches, inspecting C ABI bindings, or publishing releases with `qpk publish`.
+
+---
+
+## 1. Canonical Package Layout
+
+```text
+my-package/
+├── quickpack.yaml          # Package metadata, entrypoints, deps, weights, scripts, bin
+├── quickpack.lock          # Committed lockfile (`qpk lock` after every manifest change)
+├── build.zig               # Build system (Zig, Cargo, CMake, or Make)
+├── include/my_pkg.h        # Public C11 header (when exporting native C symbols)
+├── src/                    # Implementation
+├── recipes/<backend>/      # Optional schema-2 qsrv serving recipes (model packages)
+├── chat_template.jinja     # Optional fallback chat template (model packages)
+└── LICENSE                 # SPDX-recognizable license file
+```
+
+---
+
+## 2. Manifest Rules (`quickpack.yaml`)
+
+- **Strict YAML 1.2 subset (`qsyaml`)**: no tabs, no duplicate keys.
+- **Required `package:` fields**: `name`, `version` (SemVer), `kind` (`lib`, `backend`, `kernel`, `model`, `weight`, or `asset`), `license` (valid SPDX ID), and `header` (relative path to public C header whenever exporting native symbols).
+- **Non-standalone internal packages**: set `package.standalone: false` if a package only builds inside its monorepo (`qpk` refuses standalone install and points callers to `source_only: true`).
+- **Cross-platform `entrypoints:`**:
+  - Always use `{ext}` in `library:` (`zig-out/lib/libfoo{ext}` -> `.dylib` on macOS, `.so` on Linux).
+  - Declare explicit `symbol` (and `shutdown_symbol` when applicable) and `build` per endpoint (`default`, `metal`, `cuda`, etc.):
+    - Model engines: `symbol: qs_engine_plugin_init_v2`
+    - GPU backends: `symbol: qs_backend_plugin_init_v3`
+- **CLI binaries (`bin:`)**: map command name -> relative path to an executable regular file. User-global installs (`qpk i` outside a project or with `-g`) link these into `~/.local/bin` (or `$QPK_INSTALL_DIR`). Never use reserved names (`qpk-env`, `qpk-env.fish`, `env`, `env.fish`).
+- **Optional large weights (`weights:`)**:
+  - Mark `optional: true`, declare `size:` and per-file SHA-256 `files:` maps, and add `endpoints: [...]` when backend-specific.
+  - Users fetch on demand with `qpk i --weight <name>` and remove with `qpk uninstall --weight <name>`.
+- **Always commit `quickpack.lock`**: run `qpk lock` after every `quickpack.yaml` change (including version bumps). `qpk publish` verifies lock parity like `qpk install --frozen`.
+
+---
+
+## 3. Adapting & Patching Upstream Dependencies
+
+- **Upstream adapters (`adapter:` / `qpk adapt`)**:
+  - Run `qpk adapt <dir> [--write]` to synthesize a manifest for a non-Quicksilver repo (Cargo, CMake, Make, Zig, or raw C ABI).
+  - Commit adapter overlay YAML files and shims inside your package (never rely on files in the consumer's project).
+  - Adapter `env:` cannot override toolchain/loader/cache variables (`PATH`, `HOME`, `DEVELOPER_DIR`, `GIT_*`, `ZIG_*`).
+  - Use `endpoints: [cuda]` / `endpoints: [metal]` to skip platform-specific dependencies cleanly on non-matching hosts.
+- **Safe dependency patches (`patches:`)**:
+  - Use pure-Zig unified `.patch` diffs or `{ replace: target/file, path: patches/file }` overlays committed inside your package.
+  - Every patch and post-patch tree is scanned by `qpk scan` and pinned in `quickpack.lock`; path traversal (`..`, leading `/`, `.git/`, symlinks) is refused fail-closed.
+
+---
+
+## 4. ABI Inspection, License Gates & Publishing
+
+```sh
+# 1. Inspect exported C symbols & header docs without dlopen or nm
+qpk inspect > bindings.json
+qpk inspect --format md > BINDINGS.md
+
+# 2. Paranoid security scan, lock hash check, and SPDX license policy
+qpk scan .quickpack
+qpk verify
+qpk licenses
+qpk notices --write
+qpk citations --write
+
+# 3. Pre-release ODB validation (checks clean git HEAD, scan, licenses, lock, notices)
+qpk publish --check
+
+# 4. Tag and build release artifacts locally (never auto-pushes)
+qpk publish --apply
+```
+
+- **Security waivers (`security.waive:` in `quickpack.yaml`)**: root-only, content-pinned by exact `path` + `sha256` + `reason`, applies only to text-heuristic rules during `qpk publish` (never waives symlinks, unexpected binaries, spoofed weights, or bidi control characters). Avoid adding new waivers; write clean docs and fixtures instead.
+- **Signing & publisher trust**: configure publisher signing with `qpk config set publish.signing_key <ssh-key>` and verify third-party publisher fingerprints out-of-band before `qpk trust add`.
+
+Related: `qpk-simple`, `quickpack`, `quickengine-authoring`, `quickbackend-authoring`, `quicksilver-dev`.

@@ -80,6 +80,7 @@ pub const CommandId = enum {
     citations,
     publish,
     skill_group,
+    skill_list,
     skill_print,
     skill_install,
     list,
@@ -287,9 +288,15 @@ const PATCH_SUBS = [_]Spec{
 
 const SKILL_SUBS = [_]Spec{
     .{
+        .id = .skill_list,
+        .name = "list",
+        .summary = "List all bundled Quicksilver, `qpk`, `qsrv`, kernel, and perf agent skills",
+    },
+    .{
         .id = .skill_print,
         .name = "print",
-        .summary = "Print the bundled paranoid `quickpack` agent skill",
+        .positionals = .{ .names = &.{"[name]"}, .min = 0, .max = 1 },
+        .summary = "Print a bundled agent skill (defaults to `quickpack`)",
     },
     .{
         .id = .skill_install,
@@ -297,9 +304,15 @@ const SKILL_SUBS = [_]Spec{
         .flags = &.{
             .{ .name = "--global", .value = .none },
             .{ .name = "--local", .value = .none },
+            .{ .name = "--all", .value = .none },
+            .{ .name = "--dev", .value = .none },
         },
-        .conflicts = &.{.{ "--local", "--global" }},
-        .summary = "Install the bundled paranoid `quickpack` agent skill",
+        .conflicts = &.{
+            .{ "--local", "--global" },
+            .{ "--all", "--dev" },
+        },
+        .positionals = .{ .names = &.{"[name...]"}, .min = 0, .max = null },
+        .summary = "Install bundled agent skill(s) (default: `quickpack`; use `--dev`, `--all`, or names)",
     },
 };
 
@@ -544,7 +557,7 @@ pub const COMMANDS = [_]Spec{
     .{
         .id = .skill_group,
         .name = "skill",
-        .summary = "Print or install the bundled paranoid `quickpack` agent skill",
+        .summary = "List, print, or install bundled Quicksilver & `qpk` agent skills",
         .sub = &SKILL_SUBS,
         .default_sub = "print",
     },
@@ -1457,6 +1470,47 @@ test "cli_args: scan -- allows paths starting with dash" {
     try std.testing.expectEqual(@as(usize, 2), p.positionals.items.len);
     try std.testing.expectEqualStrings("-weird", p.positionals.items[0]);
     try std.testing.expectEqualStrings("--help", p.positionals.items[1]);
+}
+
+test "cli_args: skill subcommands parse list, print, and install options" {
+    const alloc = std.testing.allocator;
+    const skill_spec = lookupCommand("skill").?;
+
+    // `qpk skill list`
+    {
+        var p = try parseDispatch(alloc, skill_spec, &.{"list"}, null);
+        defer p.deinit(alloc);
+        try std.testing.expectEqual(CommandId.skill_list, p.spec.id);
+    }
+
+    // `qpk skill` / `qpk skill print` / `qpk skill print qpk-simple`
+    {
+        var p0 = try parseDispatch(alloc, skill_spec, &.{}, null);
+        defer p0.deinit(alloc);
+        try std.testing.expectEqual(CommandId.skill_print, p0.spec.id);
+        try std.testing.expect(p0.positional(0) == null);
+
+        var p1 = try parseDispatch(alloc, skill_spec, &.{ "print", "qpk-simple" }, null);
+        defer p1.deinit(alloc);
+        try std.testing.expectEqual(CommandId.skill_print, p1.spec.id);
+        try std.testing.expectEqualStrings("qpk-simple", p1.positional(0).?);
+    }
+
+    // `qpk skill install` variants & conflicts
+    {
+        var p_dev = try parseDispatch(alloc, skill_spec, &.{ "install", "--dev", "--local" }, null);
+        defer p_dev.deinit(alloc);
+        try std.testing.expectEqual(CommandId.skill_install, p_dev.spec.id);
+        try std.testing.expect(p_dev.has("--dev"));
+        try std.testing.expect(p_dev.has("--local"));
+
+        var p_names = try parseDispatch(alloc, skill_spec, &.{ "install", "qpk-simple", "quickserve" }, null);
+        defer p_names.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 2), p_names.positionals.items.len);
+
+        try std.testing.expectError(error.InvalidArgs, parseDispatch(alloc, skill_spec, &.{ "install", "--all", "--dev" }, null));
+        try std.testing.expectError(error.InvalidArgs, parseDispatch(alloc, skill_spec, &.{ "install", "--local", "--global" }, null));
+    }
 }
 
 test "cli_args: generated global usage contains every command and --flag=-value note" {

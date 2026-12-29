@@ -1,99 +1,114 @@
 # Working on Quicksilver (`quicksilver-ai/quicksilver`)
 
-This guide covers repository layout, build/test gates, canonical Quickpack (`qpk`) package authoring, C ABI / dylib binding inspection, and core engineering invariants for contributors and coding agents.
+This document is the authoritative development guide for contributors and coding agents working in the Quicksilver monorepo across macOS (Metal) and Linux (CUDA, ROCm/HSA, CPU). It is intentionally machine- and platform-agnostic and contains no secrets, hostnames, or local paths.
+
+---
 
 ## 1. Repository Layout
 
 | Path | Role |
 | --- | --- |
-| `src/` | Core Quicksilver runtime (`quicksilver` module, core C ABI `src/c_abi.zig`) |
-| `packages/quickmlx/` | MLX-compatible layer (`quickmlx` module) and the root of `libquicksilver` (`src/c_abi.zig`) |
+| `src/` | Core Quicksilver runtime (`quicksilver` module, backend implementations `src/backend/`, `MemPool`, core C ABI `src/c_abi.zig`) |
 | `include/` | Public versioned C ABI headers (`quicksilver.h`, `quicksilver_backend.h`, `quicksilver_ext.h`) |
+| `packages/quickmlx/` | Partial `mlx-c` compatible layer (`quickmlx` module) and `libquicksilver` C ABI exports |
 | `packages/backends/` | Modular GPU backend plugins (`quickmetal`, `quickcuda`, `quickhip`, `quickrdna4`), each with its own `quickpack.yaml` |
-| `packages/quickpack/` | `qpk` package manager (`src/`), embedded agent skill (`skills/quickpack/SKILL.md`) |
-| `packages/quickserve/` | `qsrv` OpenAI-compatible serving CLI, recipe selector, and interactive optional-weight installer |
-| `packages/quickdevice/` | `quickdevice` hardware probe, device profiles, and schema-2 recipe matcher (`include/quickdevice.h`) |
-| `packages/quickengine/` | Standalone copy-out `qs_engine_plugin_init_v2` / `QsModelVtable` v3 C ABI (`include/quickengine.h`) |
-| `packages/quickbatch/`, `quickdraft/`, `quickquant/`, `quickstream/`, `quicktok/` | Companion inference packages (headers under `packages/<name>/include/` where C ABI is exported) |
-| `packages/fsopen/`, `qsgate/`, `qsyaml/`, `qsenv/`, `quickterm/` | Internal infrastructure packages (safe file I/O, OOM fault injection, strict YAML, env allowlist, TTY helpers) |
-| `packages/groups/` | Composable GPU kernel groups (`quickgroup-*`) and the operations that dispatch them (`ops/src/ops.zig`, `llm/src/llm.zig`) |
+| `packages/quickpack/` | `qpk` package manager (`src/`), paranoid supply-chain scanner, and canonical bundled agent skills (`skills/<name>/SKILL.md`) |
+| `packages/quickserve/` | `qsrv` OpenAI-compatible serving CLI, recipe selector, `kl-eval`, and interactive optional-weight installer |
+| `packages/quickdevice/` | `quickdevice` hardware prober, backend catalog (`src/backend_catalog.zig`), device profiles, and schema-2 recipe matcher |
+| `packages/quickengine/` | Standalone copy-out `qs_engine_plugin_init_v2` / `QsModelVtable` v3 / `qs_engine_options_schema_v1` C ABI (`include/quickengine.h`) |
+| `packages/quickllm/`, `quickquant/`, `quickformats/`, `quickweights/` | Native fused LLM `Step` API, `KvPool`, weight decoders, `qquant` CLI, and `eval-kld` |
+| `packages/quickbatch/`, `quickcache/`, `quickdraft/`, `quickstream/`, `quicktok/` | Companion inference packages (scheduler, KV page ledger, speculative drafting, streaming, tokenizer bridge) |
+| `packages/fsopen/`, `qsgate/`, `qsyaml/`, `qsenv/`, `qslifecycle/`, `quickplan/`, `quickterm/` | Shared infrastructure (path-safe `O_NOFOLLOW` I/O, OOM fault injection, strict YAML 1.2, env allowlist, handles, memory planning, TTY helpers) |
+| `packages/groups/` | Composable GPU kernel groups (`quickgroup-*`) and dispatchers (`ops/src/ops.zig`, `llm/src/llm.zig`) |
 | `recipes/` | Schema-2 serving recipes (`recipes/<backend>/<device>.yaml`) |
 | `adapters/` | External upstream repository adapter overlays (`qpk adapt`) |
+| `.agents/skills/` | Repo-local byte-exact mirrors of Quicksilver's bundled development skills for automatic agent discovery |
 | `docs/` | Architecture, Quickpack design/authoring/support, backend epics, and environment reference |
 
-## 2. Build & Test Commands
+---
 
-Quicksilver uses Zig 0.17.1 (pinned in `build.zig.zon`).
+## 2. Build, Test & Static Verification Gates
 
-- **Static checks (`zigcheck`)**:
+Quicksilver pins **Zig 0.17.1** (in `build.zig.zon`). Pass `-Dprecompile-metal=false` on non-macOS hosts or when running headless CPU checks.
+
+- **Static checks & C ABI audit (macOS / Linux)**:
   ```sh
-  zig build zigcheck -Dprecompile-metal=false
+  zig build zigcheck cabi-audit -Dprecompile-metal=false
   ```
-- **Headless CPU suite (macOS / Linux)**:
+- **Build CLIs & materialize `quicktok` adapter** (required once per checkout before `qsrv` or `quickserve-quicktok-test`):
   ```sh
+  zig build qpk quickdevice -Doptimize=ReleaseSafe -Dprecompile-metal=false
+  ./scripts/quicktok/fetch-adapter.sh zig-out/bin/qpk
+  zig build qsrv -Doptimize=ReleaseSafe -Dprecompile-metal=false
+  ```
+- **Headless CPU suites**:
+  ```sh
+  zig build quickpack-test quickserve-test quickdevice-test qsenv-test -Dprecompile-metal=false
+  zig build test -Dprecompile-metal=false              # full CPU suite across packages
   zig build zigcheck test-macos -Dprecompile-metal=false
   ```
-- **Targeted package tests & CLIs**:
+- **Build-graph, supply-chain & skill hygiene checks**:
   ```sh
-  zig build quickpack-test quickserve-test qpk qsrv -Doptimize=ReleaseSafe -Dprecompile-metal=false
-  zig build cabi-audit -Dprecompile-metal=false
+  zig build qpk-paths-check -Dtarget=aarch64-macos -Dprecompile-metal=true -Doptimize=ReleaseFast
+  zig build qpk-short-names-scan -Dprecompile-metal=false
+  python3 scripts/check-skill-docs.py
+  ./zig-out/bin/qpk scan src/
+  ./zig-out/bin/qpk scan .agents/skills
   ```
-- **Native `quicktok` adapter materialization** (required once per checkout before `quickserve-quicktok-test` or serving tokenized models):
+- **GPU & plugin hardware tests (run on matching target hardware)**:
   ```sh
-  ./scripts/quicktok/fetch-adapter.sh zig-out/bin/qpk
-  ```
-- **GPU tests** (Metal host required):
-  ```sh
-  zig build gpu-test
-  ```
-- **Backend plugin ABI guard** (verifies a built `libquickmetal.dylib` against the host ABI without GPU calls):
-  ```sh
-  zig build metal-plugin-abi-guard && zig-out/bin/metal-plugin-abi-guard <path/to/libquickmetal.dylib>
+  zig build gpu-test                                                  # Apple Silicon Metal host
+  zig build metal-plugin-abi-guard && zig-out/bin/metal-plugin-abi-guard zig-out/lib/libquickmetal.dylib
+  zig build cuda-driver-test -Dprecompile-metal=false                 # Linux + NVIDIA GPU + CUDA Toolkit
   ```
 
-## 3. Canonical Quickpack (`qpk`) Authoring
+---
 
-See [docs/QUICKPACK-AUTHORING.md](docs/QUICKPACK-AUTHORING.md) for full manifests and walkthroughs, and install the bundled agent skill via `qpk skill install --local` (or print it with `qpk skill print`).
+## 3. Core Engineering Invariants
 
-Minimum rules for every Quicksilver package:
+1. **Single owner for every policy and manifest**:
+   - **Build-graph paths (`scripts/qpk-paths.tsv`)**: never edit by hand; regenerate via `zig build qpk-paths-gen -Dtarget=aarch64-macos -Dprecompile-metal=true -Doptimize=ReleaseFast` whenever build-graph inputs change.
+   - **Environment variables (`packages/qsenv`)**: declare every environment variable once in `packages/qsenv/src/qsenv.zig`, keep [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) in sync, and pass `zig build qsenv-test -Dprecompile-metal=false`.
+   - **Serving dispatch, prewarm, and scratch sizing**: drive runtime dispatch, load-time function-constant/pipeline prewarm (`rt_jit == 0`), and scratch sizing from one shared policy owner with unit tests pinning every regime boundary. Fail closed on missing preconditions — never silently fall back to a retired or wrong-regime kernel.
+2. **Safe file I/O (`fsopen`)**:
+   - Inside `packages/quickpack/`, `packages/quickserve/`, and `packages/quickdevice/`, route filesystem access through `fsopen` with explicit literal `.source` policies (`.project`, `.typed`, `.entry`, `.home_config`, `.output`) instead of raw `std.fs`/`std.Io.Dir`.
+   - Never commit symlinks inside `packages/` or `.agents/skills/` (`qpk scan` strictly refuses symlinks).
+3. **Fail-closed error paths & OOM safety (`qsgate`)**:
+   - Never swallow errors (`zigcheck` `QP-OR-2`).
+   - Every new error-returning helper in `packages/quickpack/` must include an `error-path:` test exercised under `qsgate.run` (`EP-1-quickpack`).
+4. **C ABI contracts & zero-`dlopen` inspection**:
+   - Model engines export `qs_engine_plugin_init_v2` (and optional `qs_engine_options_schema_v1` via `quickengine.copyOutOptionsSchemaJson` over one `[]const quickengine.OptionSpec` table).
+   - GPU backend plugins export `qs_backend_plugin_init_v3` (`QS_BACKEND_ABI_VERSION` in `include/quicksilver_backend.h`) and must not require hard link-time dependencies on vendor GPU drivers in cross-platform CLIs.
+   - Every fallible `qs_*` export clears its thread-local error on entry and sets a non-empty message on failure; `*_last_error()` never clears it.
+   - Verify exported symbols and header docs without `dlopen` using `qpk inspect [target] [--format json|md] [--header <path>]` and `zig build cabi-audit`.
+5. **Canonical Quickpack (`qpk`) authoring**:
+   - Declare `package.{name,version,kind,license}` (and `header` for C-ABI packages), per-endpoint `entrypoints:` using `{ext}`, optional pinned `weights:`, and schema-2 serving recipes in `recipes/<backend>/<device>.yaml` (keep device tuning in recipes, not hard-coded engine defaults).
+   - Run `qpk lock` after any `quickpack.yaml` edit, and run `qpk scan`, `qpk verify`, `qpk licenses`, and `qpk publish --check` before publishing. See [docs/QUICKPACK-AUTHORING.md](docs/QUICKPACK-AUTHORING.md).
+6. **Kernel porting, determinism, and performance discipline**:
+   - Lift the fastest proven implementation verbatim and parameterize only genuine variations (weight loader, epilogue, quant format) — do not rewrite tuned cores from scratch.
+   - Never swap or delete a served kernel without proving **both** bit-exact parity (`0-ULP` for lossless paths, zero nondeterministic float atomics, explicit `MathMode`) and full-range hardware timing across decode (`M=1`), speculative verify (`M=2..8`), prompt tails (`M=9..16`), and prefill (`M=64..4096+`).
+7. **Hygiene & zero-secret discipline**:
+   - Never commit API keys, tokens, private hostnames, personal filesystem paths, or internal codenames in source, docs, recipes, tests, or skills.
+   - Do not add new `security.waive:` entries in `packages/quickpack/quickpack.yaml` for docs or skills; write scanner-clean text instead.
 
-1. **Declare `package:` metadata** in `quickpack.yaml`: `name`, `version`, `kind` (`lib`, `backend`, `kernel`, `model`, `weight`, or `asset`), `license` (valid SPDX), and `header` (relative path to the public C header, e.g. `include/quickdevice.h`, whenever the package exports a C ABI).
-2. **Declare `entrypoints:` per endpoint** (`default`, `metal`, `cuda`, etc.) using `{ext}` for cross-platform library extensions (`.dylib` on macOS, `.so` on Linux), explicit `symbol` (and `shutdown_symbol` when applicable), and `build`.
-   - Model engines export `symbol: qs_engine_plugin_init_v2` (see `packages/quickengine/include/quickengine.h`).
-   - GPU backend plugins export `symbol: qs_backend_plugin_init_v3` (see `include/quicksilver_backend.h`, `QS_BACKEND_ABI_VERSION == 8`).
-3. **Optional model weights** (`weights:` section): mark large packs `optional: true`, include `size:` (bytes or human string) and per-file SHA-256 `files:` pins, and set `endpoints:` if a pack is backend-specific. Users install/uninstall on demand via `qpk install --weight <name>` / `qpk uninstall --weight <name>`, or accept the interactive `qsrv` prompt.
-4. **Commands** (`bin:` map, optional): give each command name a path relative to the package, to an executable regular file. A user install (`qpk install` outside a project, or with `-g`) links these commands into `~/.local/bin` (or `$QPK_INSTALL_DIR`). `qpk add` does not. Do not name a command `qpk-env`, `qpk-env.fish`, `env` or `env.fish`; qpk refuses these names ([Commands (`bin:`)](docs/QUICKPACK-AUTHORING.md#commands-bin)).
-5. **Serving recipes** (`recipes/<backend>/<device>.yaml`): use `recipe.schema: 2`, keep device/weight selection in recipes (`serve.weight`, `serve.engine_options`) rather than hard-coding device defaults in the engine. Verify with `qsrv recipe show --json`.
-6. **Pre-release validation**:
-   ```sh
-   qpk scan .quickpack
-   qpk verify
-   qpk licenses
-   qpk publish --check
-   ```
+---
 
-## 4. Inspecting Dylib Binding Points & Function Docs
+## 4. Bundled Development Skills
 
-Use `qpk inspect` to inspect any project, installed dependency, or standalone `.dylib`/`.so` without `dlopen` or external `nm`:
+Canonical skill definitions live in `packages/quickpack/skills/<name>/SKILL.md` (embedded into `qpk` via `packages/quickpack/src/skills.zig`), and all development skills are mirrored byte-for-byte into `.agents/skills/<name>/SKILL.md` (verified by `scripts/check-skill-docs.py`).
+
+To install them into another repository or globally for any agent harness:
 
 ```sh
-# Machine-usable JSON (default, schema quickpack.inspect.v1) — stdout is pure data, safe to pipe:
-qpk inspect > bindings.json
-qpk inspect zig-out/lib/libquicksilver.dylib > quicksilver-abi.json
-qpk inspect quickengine --header packages/quickengine/include/quickengine.h > quickengine-abi.json
-
-# Markdown API reference for humans or LLM context:
-qpk inspect --format md > BINDINGS.md
-qpk inspect zig-out/lib/libquickdevice.dylib --header packages/quickdevice/include/quickdevice.h --format md > QUICKDEVICE_ABI.md
+qpk skill list                      # list every bundled skill
+qpk skill install --dev             # install all development/kernel/perf skills globally
+qpk skill install --all --local     # install every bundled skill (including `quickpack`) into ./.agents/skills/
+qpk skill print <name>              # print a specific skill to stdout
 ```
 
-- `qpk inspect` parses Mach-O 64-bit (including Universal/Fat) and ELF 64-bit symbol tables directly in pure Zig, pairs every exported symbol with its signature and doc comment from `package.header` / `--header` (recursively following local `#include "..."`), recognizes standard Quicksilver entrypoints (`qs_engine_plugin_init_v2`, `qs_engine_options_schema_v1`, `qs_engine_register_model`, `mlx_serve_engine_v1`, `qs_backend_plugin_init_v3`, `qs_ext_init_backend`, `qs_ext_shutdown`), and reports undocumented exports and header-only declarations.
-- For packages with strict last-error contracts (`libquickdevice`, `libquicksilver`), also run `zig build cabi-audit`.
-
-## 5. Core Engineering Invariants
-
-- **Safe file I/O (`fsopen`)**: Inside `packages/quickpack/`, `packages/quickserve/`, and `packages/quickdevice/`, route filesystem access through `fsopen` with explicit literal `.source` policies (`.project`, `.typed`, `.entry`, `.home_config`, `.output`) instead of raw `std.fs`/`std.Io.Dir`.
-- **Fail-closed error paths & OOM safety**: Never swallow errors (`zigcheck` `QP-OR-2`); every new error-returning helper in `packages/quickpack/` must have an `error-path:` test exercised under `qsgate.run` (`EP-1-quickpack`).
-- **Environment allowlist (`qsenv`)**: Read environment variables through `qsenv` and keep [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) in sync.
-- **C ABI last-error contract**: Every fallible `qs_*` export clears its thread-local error on entry and populates a non-empty message on failure; `*_last_error()` never clears it.
-- **Deterministic GPU inference**: No nondeterministic float atomics or unordered reductions in promoted inference kernels; respect explicit `MathMode` policies.
+| Area | Skills |
+| --- | --- |
+| **CLI, Packaging & Serving** | `qpk-simple`, `quickpack`, `quickpack-authoring`, `quickserve`, `quicksilver-dev` |
+| **Engines, Backends & LLM Stack** | `quickengine-authoring`, `quickbackend-authoring`, `quickllm-and-quant`, `cuda-backend-porting` |
+| **KGDAG & Kernel Porting** | `kgdag-architecture`, `kgdag-hook-design`, `kgdag-op-contract-dispatch`, `kgdag-row-fold-and-tile-reuse`, `kgdag-air-zero-overhead`, `kgdag-verification-parity`, `kernel-port-numerics`, `kernel-port-speed` |
+| **GPU Performance Diagnostic Lenses** | `perf-lens-platform-state`, `perf-lens-algorithmic-work`, `perf-lens-determinism-parity`, `perf-lens-bubbles`, `perf-lens-drains`, `perf-lens-stalls`, `perf-lens-starvation`, `perf-lens-threadgroup-scheduling`, `perf-lens-occupancy`, `perf-lens-memory-hierarchy`, `perf-lens-slc-residency`, `perf-lens-compute-unit` |
