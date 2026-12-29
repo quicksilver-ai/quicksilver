@@ -63,7 +63,7 @@ Key conventions:
 
 ### Model Engine Package with Optional Weights & Recipes (`kind: model`)
 
-To start a new one, run this in an empty folder:
+To start a new one, use a `qpk` that is newer than 0.7.0 and run this in an empty folder:
 
 ```sh
 qpk init --template model-zig my-model
