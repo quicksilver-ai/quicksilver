@@ -1328,6 +1328,13 @@ pub const rows = [_]Row{
                 .remover = "none: non-shipped differential-test probe",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/package_arg.zig", .decl = "askRegistry" },
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "the error is returned in Answer.failure; `remove` and `update` still work without the registry",
+                .remover = "none: Answer of the registry lookup",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/patcher.zig", .decl = "Diagnostic.set" },
                 .name = "catch",
                 .count = 1,

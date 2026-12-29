@@ -483,6 +483,8 @@ test "error-path: askRegistry, requestAnswer, parseAnswer" {
         fn body(alloc: Allocator, io_h: std.Io, path: []const u8) !void {
             var found = try askRegistry(alloc, io_h, null, "x", .{ .path_override = path });
             defer found.deinit();
+            // An injected fault can also end the request itself.
+            if (found.failure) |err| return err;
             try std.testing.expectEqualStrings("o/x", found.found.?.repo);
             var unknown = try requestAnswer(alloc, io_h, null, "tool", .{ .path_override = path });
             defer unknown.deinit();
@@ -491,7 +493,7 @@ test "error-path: askRegistry, requestAnswer, parseAnswer" {
             defer parsed.deinit();
             var other = try askRegistry(alloc, io_h, null, "y", .{ .path_override = path });
             defer other.deinit();
-            try std.testing.expectEqual(error.MalformedResponse, other.failure.?);
+            if (other.failure.? != error.MalformedResponse) return other.failure.?;
         }
     }.body, .{ io, bin });
     try std.testing.expect(runs >= 4);
