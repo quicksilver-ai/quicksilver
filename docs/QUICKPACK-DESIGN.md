@@ -99,7 +99,7 @@ A build starts at the root of the package. A shell command in exactly the form `
 
 qpk ends only after the program that it started has ended, and it passes every stop on (Ctrl-C, `kill`, a closed terminal, Ctrl-Z). [program.zig](../packages/quickpack/src/program.zig) does this for every program, and `qsrv` uses it too. There are two kinds:
 
-- Scripts, signing and a push run for the user. They may use the terminal, and after a stop signal they have all the time they want. A server that a script leaves running on purpose (`server &`) is left alone.
+- Scripts, signing and a push run for the user. They may use the terminal, and after a stop signal they have all the time they want. If such a program ignores the signal, qpk waits until the program ends. This is on purpose: qpk does not hang, and `kill -9` to the program and to what it started ends the wait. A server that a script leaves running on purpose (`server &`) is left alone.
 - Builds, downloads, unpacking and git reads work for qpk. They always have their own process group and cannot ask questions. After a stop signal they have 2 seconds.
 
 When qpk runs in front of a terminal, a `kill` to its process number reaches the script, but perhaps not what the script started. A `kill -INT` or `kill -QUIT` to that number alone does not reach the script, because the terminal normally sends these two to both and qpk cannot see the difference. Ctrl-C reaches both, and without a terminal every signal reaches both. After `kill -9`, the program goes on without qpk.
