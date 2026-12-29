@@ -4521,7 +4521,7 @@ fn cmdClean(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             else => return err,
         };
     }
-    try activation.Generation.clearProject(ctx.gpa, ctx.io, fetcher.pkg_journal_cfg);
+    try activation.Generation.clearProject(ctx.gpa, ctx.io, fetcher.writeJournalCfg(ctx.cli_env.homeEnv()));
     if (user_scope_gdir) |gdir| {
         if (!marked) try fetcher.afterCommit(bin_links.markBinsDirty(ctx.gpa, gdir), "could not mark the command links for repair", "qpk clean -g");
         try activation.checkpoint("pause:clean-before-links");

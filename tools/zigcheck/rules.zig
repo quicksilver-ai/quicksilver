@@ -133,6 +133,8 @@ pub const RunState = struct {
     extra_owner_seen: [][]bool,
     extern_owner_hits: [][]u32,
     allow_hits: [][]u32,
+    /// Per row: one flag per name, over all `except` entries in order.
+    except_seen: [][]bool,
     computed_hits: []u32,
     ep1_state: ep1.State,
 
@@ -200,6 +202,18 @@ pub const RunState = struct {
             init_allows += 1;
         }
 
+        const except_seen = try allocator.alloc([]bool, rows.len);
+        errdefer allocator.free(except_seen);
+        var init_excepts: usize = 0;
+        errdefer for (except_seen[0..init_excepts]) |s| allocator.free(s);
+        for (rows, 0..) |row, i| {
+            var names: usize = 0;
+            for (row.except) |e| names += e.names.len;
+            except_seen[i] = try allocator.alloc(bool, names);
+            @memset(except_seen[i], false);
+            init_excepts += 1;
+        }
+
         const computed_hits = try allocator.alloc(u32, computed_allow.len);
         errdefer allocator.free(computed_hits);
         @memset(computed_hits, 0);
@@ -214,6 +228,7 @@ pub const RunState = struct {
             .extra_owner_seen = extra_owner_seen,
             .extern_owner_hits = extern_owner_hits,
             .allow_hits = allow_hits,
+            .except_seen = except_seen,
             .computed_hits = computed_hits,
             .ep1_state = ep1_state,
         };
@@ -231,6 +246,8 @@ pub const RunState = struct {
         allocator.free(self.extern_owner_hits);
         for (self.allow_hits) |s| allocator.free(s);
         allocator.free(self.allow_hits);
+        for (self.except_seen) |s| allocator.free(s);
+        allocator.free(self.except_seen);
         allocator.free(self.computed_hits);
         self.ep1_state.deinit(allocator);
     }
@@ -352,6 +369,14 @@ pub const RunState = struct {
                     try report.addFinding(allocator, a.site.path, 1, 1, "ZC-STALE", msg, a.site.decl orelse "");
                 }
             }
+            var name_i: usize = 0;
+            for (row.except) |e| for (e.names) |name| {
+                defer name_i += 1;
+                if (self.except_seen[ri][name_i]) continue;
+                const msg = try std.fmt.allocPrint(allocator, "row '{s}' exception for '{s}' has no hit", .{ row.id, name });
+                defer allocator.free(msg);
+                try report.addFinding(allocator, e.path, 1, 1, "ZC-STALE", msg, "");
+            };
         }
         for (computed_allow, 0..) |a, ai| {
             if (self.computed_hits[ai] < a.count) {
@@ -657,6 +682,19 @@ const Walker = struct {
         return false;
     }
 
+    fn isExcepted(self: *Walker, row_i: usize, hit_name: ?[]const u8) bool {
+        const got = hit_name orelse return false;
+        var name_i: usize = 0;
+        for (self.rows[row_i].except) |e| for (e.names) |name| {
+            defer name_i += 1;
+            if (sitePathMatches(self.rel_path, e.path) and declMatches(got, name)) {
+                self.state.except_seen[row_i][name_i] = true;
+                return true;
+            }
+        };
+        return false;
+    }
+
     fn consumeComputedAllow(self: *Walker, cur_decl: []const u8, builtin_name: []const u8) bool {
         for (self.computed_allow, 0..) |a, ai| {
             if (!siteMatches(self.rel_path, cur_decl, a.site)) continue;
@@ -730,7 +768,7 @@ const Walker = struct {
         msg: []const u8,
     ) !void {
         if (self.isOwnedHere(self.rows[row_i], cur_decl)) return;
-        if (self.consumeAllow(row_i, cur_decl, hit_name)) return;
+        if (self.consumeAllow(row_i, cur_decl, hit_name) or self.isExcepted(row_i, hit_name)) return;
         const lc = tokenLineCol(self.tree, tok);
         try self.report.addFinding(self.allocator, self.rel_path, lc.line, lc.col, self.rows[row_i].id, msg, cur_decl);
     }
@@ -1603,6 +1641,7 @@ const Walker = struct {
                                 }
                             }
 
+                            if (ctx.walker.isExcepted(ctx.row_i, full_with_std)) return true;
                             if (pos == .value) {
                                 const msg = try std.fmt.allocPrint(
                                     ctx.walker.allocator,
@@ -2403,17 +2442,6 @@ const Walker = struct {
         if (!self.has_no_unrecorded_neg_one_return_rule) return;
 
         const is_mlx_zig = std.mem.endsWith(u8, self.rel_path, "quickmlx/src/mlx.zig");
-        const is_api_zig = std.mem.endsWith(u8, self.rel_path, "quickmlx/src/api.zig") or
-            std.mem.endsWith(u8, self.rel_path, "quickmlx/src/array_format.zig") or
-            std.mem.endsWith(u8, self.rel_path, "quickmlx/src/dtype_rules.zig") or
-            // Bodies of exports that `mlx.zig` forwards to; callers still enter through api.zig.
-            std.mem.endsWith(u8, self.rel_path, "quickmlx/src/compile_kernel.zig") or
-            std.mem.endsWith(u8, self.rel_path, "quickmlx/src/compile_recipes.zig") or
-            std.mem.endsWith(u8, self.rel_path, "quickmlx/src/compile_trace.zig") or
-            std.mem.endsWith(u8, self.rel_path, "quickmlx/src/linalg.zig") or
-            std.mem.endsWith(u8, self.rel_path, "quickmlx/src/ops_compositions.zig") or
-            std.mem.endsWith(u8, self.rel_path, "quickmlx/src/random_ext.zig") or
-            std.mem.endsWith(u8, self.rel_path, "quickmlx/src/stock_fft.zig");
         const in_quickmlx = std.mem.startsWith(u8, self.rel_path, "packages/quickmlx/src/");
 
         // Collect all `c_int`-returning functions declared in `mlx.zig` by AST return type
@@ -2460,7 +2488,6 @@ const Walker = struct {
             const Ctx = struct {
                 walker: *Walker,
                 is_mlx_zig: bool,
-                is_api_zig: bool,
                 in_quickmlx: bool,
                 cint_fns: *const std.StringHashMapUnmanaged(void),
                 row_i: usize,
@@ -2525,7 +2552,6 @@ const Walker = struct {
                     switch (tree.nodeTag(node)) {
                         // Structural check 1b: direct @import of mlx.zig forbidden outside packages/quickmlx/src/api.zig.
                         .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
-                            if (ctx.is_api_zig) return true;
                             const bname = tree.tokenSlice(main_tok);
                             if (!std.mem.eql(u8, bname, "@import")) return true;
                             var bbuf: [2]Ast.Node.Index = undefined;
@@ -2643,7 +2669,6 @@ const Walker = struct {
             var cctx: Ctx = .{
                 .walker = self,
                 .is_mlx_zig = is_mlx_zig,
-                .is_api_zig = is_api_zig,
                 .in_quickmlx = in_quickmlx,
                 .cint_fns = &cint_fns,
                 .row_i = ri,
@@ -3147,7 +3172,7 @@ const Walker = struct {
                         .{ bname, name, where },
                     );
                     defer ctx.walker.allocator.free(msg);
-                    try ctx.walker.emitRowHitAtDecl(ctx.row_i, btok, ctx.walker.tokDecl(btok), bname, msg);
+                    try ctx.walker.emitRowHitAtDecl(ctx.row_i, btok, ctx.walker.tokDecl(btok), name, msg);
                 }
             };
             const Hooks = struct {

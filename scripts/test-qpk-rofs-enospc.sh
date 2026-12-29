@@ -14,7 +14,8 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "SKIP: real-volume hdiutil DMG harness requires macOS (Linux mount requires CAP_SYS_ADMIN)"
 else
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/qpk-rofs-enospc.XXXXXX")
+tmp_root=${TMPDIR:-/tmp} # ends with a slash on macOS; qpk prints its home without `//`
+work=$(mktemp -d "${tmp_root%/}/qpk-rofs-enospc.XXXXXX")
 mounts=()
 
 cleanup() {

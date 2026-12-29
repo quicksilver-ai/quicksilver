@@ -8,7 +8,7 @@ pub const rows = [_]Row{
     .{
         .id = "QP-OR-1",
         .added_by = "qpk-optional-read",
-        .scope = &.{"packages/quickpack/src/"},
+        .scope = &.{"packages/quickpack/"},
         .allow = &.{
             .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "Generation.publishImpl" },
@@ -552,7 +552,7 @@ pub const rows = [_]Row{
     .{
         .id = "QP-OR-1S",
         .added_by = "qpk-optional-read",
-        .scope = &.{"packages/quickpack/src/"},
+        .scope = &.{"packages/quickpack/"},
         .owners = &.{},
         .allow = &.{},
         .include_tests = false,
@@ -576,12 +576,12 @@ pub const rows = [_]Row{
     .{
         .id = "QP-OR-2",
         .added_by = "qpk-optional-read",
-        .scope = &.{"packages/quickpack/src/"},
+        .scope = &.{"packages/quickpack/"},
         .allow = &.{
             .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "Generation.publishImpl" },
                 .name = "catch",
-                .count = 35,
+                .count = 46,
                 .reason = "publishImpl returns structured PublishResult carrying outcome and err instead of raw error union",
                 .remover = "none: PublishResult state-machine return convention",
             },
@@ -595,7 +595,7 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "Generation.publishImpl" },
                 .name = "switch_arm",
-                .count = 6,
+                .count = 3,
                 .reason = "publishImpl maps post-rename inode states into PublishResult(.not_started/.committed/.recovery_required)",
                 .remover = "none: PublishResult state-machine return convention",
             },
@@ -698,9 +698,16 @@ pub const rows = [_]Row{
                 .remover = "none: PublishResult state-machine return convention",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "putBackIfHome" },
+                .name = "else_err",
+                .count = 1,
+                .reason = "the error of the move back goes into the message; the refusal of the home is returned",
+                .remover = "none: the folder stays in the history, where nothing deletes it",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "trashSlot" },
                 .name = "switch_arm",
-                .count = 1,
+                .count = 2,
                 .reason = "if the rename finds no space, the directory is deleted where it is",
                 .remover = "none: removal on a full volume",
             },
@@ -990,6 +997,13 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "an unreadable old lock has no sections to name after a rollback",
                 .remover = "none: note after rollback",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "requireListedPackage" },
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "a manifest that this qpk cannot read is not the package it looks for; without another match the list is refused",
+                .remover = "none: search that ends in a refusal",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "storeHasExtraPackages" },
@@ -1591,7 +1605,7 @@ pub const rows = [_]Row{
         // out. Tests with a failing allocator passed on arm64 and crashed on x86_64.
         .id = "QP-LIT-1",
         .added_by = "#2011",
-        .scope = &.{ "packages/quickpack/src/", "packages/quickserve/src/", "packages/quickdevice/src/" },
+        .scope = &.{ "packages/quickpack/", "packages/quickserve/", "packages/quickdevice/" },
         .rule = .no_try_in_assigned_literal,
     },
 };
@@ -1646,7 +1660,7 @@ test "QP-OR-1: catches every errno-level and domain absent marker in packages/qu
     const a = std.testing.allocator;
     var qpor1 = findLiveRow("QP-OR-1") orelse return error.MissingQpOr1Row;
     try std.testing.expectEqual(@as(usize, 1), qpor1.scope.len);
-    try std.testing.expectEqualStrings("packages/quickpack/src/", qpor1.scope[0]);
+    try std.testing.expectEqualStrings("packages/quickpack/", qpor1.scope[0]);
     try std.testing.expect(!qpor1.include_tests);
     qpor1.allow = &.{};
     const single = [_]zc.Row{qpor1};
@@ -1700,7 +1714,7 @@ test "QP-OR-1: catches every errno-level and domain absent marker in packages/qu
     {
         const qpor1s = findLiveRow("QP-OR-1S") orelse return error.MissingQpOr1SRow;
         try std.testing.expectEqual(@as(usize, 1), qpor1s.scope.len);
-        try std.testing.expectEqualStrings("packages/quickpack/src/", qpor1s.scope[0]);
+        try std.testing.expectEqualStrings("packages/quickpack/", qpor1s.scope[0]);
         try std.testing.expect(!qpor1s.include_tests);
         try std.testing.expectEqual(@as(usize, 0), qpor1s.allow.len);
         const s_single = [_]zc.Row{qpor1s};
@@ -1808,7 +1822,7 @@ test "QP-OR-2: catches every error-dropping handler form at exact line:col and a
     const a = std.testing.allocator;
     var qpor2 = findLiveRow("QP-OR-2") orelse return error.MissingQpOr2Row;
     try std.testing.expectEqual(@as(usize, 1), qpor2.scope.len);
-    try std.testing.expectEqualStrings("packages/quickpack/src/", qpor2.scope[0]);
+    try std.testing.expectEqualStrings("packages/quickpack/", qpor2.scope[0]);
     try std.testing.expect(!qpor2.include_tests);
     switch (qpor2.rule) {
         .no_error_dropping_handlers => |spec| {

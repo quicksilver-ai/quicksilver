@@ -89,6 +89,10 @@ pub const Entry = struct {
     lib_stem: []const u8,
     /// Legacy shared library filename stem (`"libquicksilver_backend_" ++ shorthand`).
     legacy_stem: []const u8,
+    /// The library that a build of the repository makes, as `backend:<shorthand>` writes it.
+    built_library: []const u8,
+    /// Section of `scripts/qpk-paths.tsv` with the paths that a build of this backend reads.
+    paths_section: []const u8,
     /// Repo-relative plugin entry source file (`"packages/backends/" ++ lib_name ++ "/src/plugin.zig"`).
     plugin_src: []const u8,
     /// Repo-relative `quickpack.yaml` manifest path (`"packages/backends/" ++ lib_name ++ "/quickpack.yaml"`).
@@ -116,6 +120,8 @@ fn makeEntry(
         .lib_name = lib_name,
         .lib_stem = "lib" ++ lib_name,
         .legacy_stem = "libquicksilver_backend_" ++ shorthand,
+        .built_library = "zig-out/lib/lib" ++ lib_name ++ LIB_EXT_PLACEHOLDER,
+        .paths_section = shorthand ++ "_files",
         .plugin_src = "packages/backends/" ++ lib_name ++ "/src/plugin.zig",
         .manifest_rel = "packages/backends/" ++ lib_name ++ "/quickpack.yaml",
         .desc = desc,

@@ -37,6 +37,17 @@ pub const Allow = struct {
     remover: []const u8,
 };
 
+/// Names that a rule does not check in one file, however often they occur there. `std.Build` also covers
+/// `std.Build.Step`. Every other name in the file is still checked. A name that no longer occurs is `ZC-STALE`.
+pub const Except = struct {
+    path: []const u8,
+    names: []const []const u8,
+    reason: []const u8,
+
+    pub const build_program = "a build or CI program: it runs on the build host, and no package ships it";
+    pub const consumer_test = "a test program that uses the packages as a consumer does";
+};
+
 /// Declaration-name matcher for `names_only_in_owners`.
 pub const NameMatcher = union(enum) {
     exact: []const u8,
@@ -325,10 +336,12 @@ pub const Rule = union(enum) {
 pub const Row = struct {
     id: []const u8,
     added_by: []const u8,
-    /// Path prefixes (e.g. `"src/"`, `"packages/quickdevice/"`, `""` for entire repo).
+    /// Path prefixes. A general rule has `""`, the entire repo, and names its exceptions in `except`: a list of
+    /// folders loses a file that moves to another folder (#1644).
     scope: []const []const u8,
     owners: []const Site = &.{},
     allow: []const Allow = &.{},
+    except: []const Except = &.{},
     /// `test` blocks are skipped by default; filenames (such as `*_test.zig`) are never exempted.
     include_tests: bool = false,
     /// Advisory lint marker when the primary guarantee is a compile-time form.
