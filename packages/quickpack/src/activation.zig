@@ -27,6 +27,9 @@ pub var test_post_exchange_hook: ?*const fn (from: []const u8, to: []const u8) a
 pub var test_post_move_hook: ?*const fn (from: []const u8, to: []const u8) anyerror!void = null;
 pub var test_post_delete_hook: ?*const fn (path: []const u8) anyerror!void = null;
 
+/// Makes the next look at a store fail, before it reads anything.
+var test_look_error: ?anyerror = null;
+
 pub fn checkpoint(point: []const u8) !void {
     const root = @import("root");
     if (@hasDecl(root, "inject")) try root.inject(point);
@@ -338,6 +341,10 @@ fn moveIntoHistory(a: Allocator, src_dir_fd: fsopen.Fd, name: [:0]const u8, hist
 
 /// Refuses the folder `rel` of a project if it holds a folder that only a qpk home has.
 fn refuseHomeContents(a: Allocator, dir_fd: fsopen.Fd, rel: []const u8, shown: []const u8) !void {
+    if (builtin.is_test) if (test_look_error) |err| {
+        test_look_error = null;
+        return err;
+    };
     var dir = try fsopen.openDir(a, dir_fd, rel, .{ .source = .project, .max_bytes = 0 });
     defer dir.close();
     for (store.HOME_NAMES) |name| {
@@ -2312,6 +2319,62 @@ test "error-path: refuseHomeContents, refuseHomeFolder, putBackIfHome, StorePlac
             try std.testing.expect(try self.has(a, ".quickpack/store"));
         }
 
+        /// The look of a recovery fails for another reason than a home. Nothing moves, and the next recovery
+        /// looks again. `at_swap`: qpk was killed after the swap, not before it.
+        fn recoveryThatCannotLook(self: *Self, a: Allocator, at_swap: bool) !void {
+            if (at_swap) try self.crashAfterSwap(a) else {
+                try self.write(a, ".quickpack", "old");
+                const crashed = try self.publish(a, .{ .on_crash_pending = abort });
+                try std.testing.expectEqual(Generation.Outcome.not_started, crashed.outcome);
+            }
+            test_look_error = error.OutOfMemory;
+            defer test_look_error = null;
+            try std.testing.expectError(error.OutOfMemory, Generation.recover(a, std.testing.io, self.config()));
+            try std.testing.expectEqual(!at_swap, try self.has(a, ".quickpack/old"));
+            try std.testing.expect(try self.has(a, ".qpk-history/pending"));
+            _ = try Generation.recover(a, std.testing.io, self.config());
+            try std.testing.expectEqual(!at_swap, try self.has(a, ".quickpack/old"));
+            try std.testing.expect(!try self.has(a, ".qpk-history/pending"));
+        }
+
+        fn recoveryBeforeTheSwapCannotLook(self: *Self, a: Allocator) !void {
+            try self.recoveryThatCannotLook(a, false);
+        }
+
+        fn recoveryAfterTheSwapCannotLook(self: *Self, a: Allocator) !void {
+            try self.recoveryThatCannotLook(a, true);
+        }
+
+        /// Somebody replaces the new store right after the swap, and the sync fails.
+        fn replaceStoreAndFail(_: []const u8, live: []const u8) anyerror!void {
+            test_post_exchange_hook = null;
+            var buf: [512]u8 = undefined;
+            const cwd = std.Io.Dir.cwd();
+            const io = std.testing.io;
+            try cwd.rename(live, cwd, try std.fmt.bufPrint(&buf, "{s}-taken", .{live}), io);
+            try cwd.createDirPath(io, live);
+            return error.SyncFailed;
+        }
+
+        fn unknownStoreAfterTheSwap(self: *Self, a: Allocator) !void {
+            try self.write(a, ".quickpack", "old");
+            var gen = try Generation.openWrite(a, std.testing.io, self.config());
+            defer gen.deinit();
+            test_post_exchange_hook = replaceStoreAndFail;
+            defer test_post_exchange_hook = null;
+            const swap = gen.publishWithHooks(try self.stage(a), .{ .keep = null }, .{});
+            try std.testing.expectEqual(Generation.Outcome.recovery_required, swap.outcome);
+        }
+
+        /// `qpk clean` was killed after it moved the store aside and before the store became trash.
+        fn keptStoreGoes(self: *Self, a: Allocator) !void {
+            try self.write(a, ".qpk-history/kept-abcdef/libs/x", "file");
+            try self.write(a, ".qpk-history/kept-fedcba/global", "token");
+            try Generation.clearProject(a, std.testing.io, self.config());
+            try std.testing.expect(try self.has(a, ".qpk-history/kept-fedcba/global/token"));
+            try std.testing.expect(!try self.has(a, ".qpk-history/kept-abcdef"));
+        }
+
         fn cleanLooksBeforeItChangesAnything(self: *Self, a: Allocator) !void {
             try self.crashAfterSwap(a);
             try self.write(a, ".quickpack/store", "token");
@@ -2358,6 +2421,10 @@ test "error-path: refuseHomeContents, refuseHomeFolder, putBackIfHome, StorePlac
             .{ .name = "recovery after a stopped move back", .run = HomeGuardProject.recoveryAfterAStoppedMoveBack },
             .{ .name = "swap that fails late", .run = HomeGuardProject.swapThatFailsLate },
             .{ .name = "swap without a lock that fails late", .run = HomeGuardProject.swapWithoutLockThatFailsLate },
+            .{ .name = "recovery before the swap cannot look", .run = HomeGuardProject.recoveryBeforeTheSwapCannotLook },
+            .{ .name = "recovery after the swap cannot look", .run = HomeGuardProject.recoveryAfterTheSwapCannotLook },
+            .{ .name = "unknown store after the swap", .run = HomeGuardProject.unknownStoreAfterTheSwap },
+            .{ .name = "a kept store without a home goes", .run = HomeGuardProject.keptStoreGoes },
             .{ .name = "clean looks before it changes anything", .run = HomeGuardProject.cleanLooksBeforeItChangesAnything },
             .{ .name = "delete on a full disk", .run = HomeGuardProject.deleteOnFullDisk },
             .{ .name = "the move back fails", .run = HomeGuardProject.moveBackFails },
