@@ -6533,6 +6533,51 @@ test "quickdevice (#1741): RDNA 4 gfx12 catalog and KFD probe report wmma_int8" 
     try std.testing.expect(hp_uncat.gpus[0].profile.hasFeature("wave32"));
 }
 
+fn probeOneAmdCard(a: std.mem.Allocator, pci_device: u16, kfd_text: []const u8) !qd.probe.HostProbe {
+    const cpu: qd.probe.CpuInfoParsed = .{ .cpu_cores = 16, .model_name = "AMD Ryzen 9 9950X" };
+    return qd.probe.buildLinuxHostProbeWithMem(a, cpu, "6.12", "", .x86_64, 64 << 30, &.{.{
+        .card_index = 0,
+        .pci_slot = "0000:03:00.0",
+        .pci_vendor = 0x1002,
+        .pci_device = pci_device,
+        .vram_bytes = 32 << 30,
+        .kfd = qd.probe.parseKfdProperties(kfd_text),
+    }});
+}
+
+test "probe: an AMD card that only its chip family describes is not named after another card" {
+    const a = std.testing.allocator;
+    // Several cards have the chip gfx1201, and none has this PCI ID. gfx1202 is in no entry at all.
+    inline for (.{ .{ "120001", "gfx1201" }, .{ "120002", "gfx1202" } }) |row| {
+        var host = try probeOneAmdCard(a, 0xfffe, "simd_count 128\nsimd_per_cu 2\nwave_front_size 32\nlds_size_in_kb 64\ngfx_target_version " ++ row[0] ++ "\n");
+        defer host.deinit(a);
+        const p = &host.gpus[0].profile;
+        for ([_][]const u8{ p.chip, p.device_id, p.name }) |text| {
+            for ([_][]const u8{ "9070", "R9700", "Ryzen", "ryzen" }) |wrong| {
+                try std.testing.expect(std.mem.indexOf(u8, text, wrong) == null);
+            }
+            try std.testing.expect(std.mem.indexOf(u8, text, row[1]) != null);
+        }
+        // What was measured stays, and the card can still be used.
+        try std.testing.expectEqualStrings(row[1], p.gpu_family);
+        try std.testing.expectEqual(@as(u32, 64), p.gpu_cores);
+        try std.testing.expectEqual(@as(u32, 32), p.vram_gb);
+        try std.testing.expect(p.hasEndpoint("rdna4"));
+        try std.testing.expect(p.hasFeature("wmma_bf16"));
+    }
+}
+
+test "probe: wave32 or wave64 is what the driver reports" {
+    const a = std.testing.allocator;
+    inline for (.{ .{ "wave_front_size 32\n", true }, .{ "wave_front_size 64\n", false }, .{ "", true } }) |row| {
+        var host = try probeOneAmdCard(a, 0x7550, row[0] ++ "simd_count 128\nsimd_per_cu 2\ngfx_target_version 120001\n");
+        defer host.deinit(a);
+        const p = &host.gpus[0].profile;
+        try std.testing.expectEqual(row[1], p.hasFeature("wave32"));
+        try std.testing.expectEqual(!row[1], p.hasFeature("wave64"));
+    }
+}
+
 test "resolveDevice (#1817): bad env endpoint and overlay path populate choice_out.message" {
     const a = std.testing.allocator;
     const io = std.testing.io;
