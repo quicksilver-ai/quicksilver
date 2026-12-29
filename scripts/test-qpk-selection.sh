@@ -1138,6 +1138,46 @@ grep -Fq "commit: $unborn_c1" quickpack.lock
 # ==============================================================================
 cd "$tmp"
 
+# When the connection of a git download is too slow twice, the message names the package and the
+# repository (#2092). The empty store keeps qpk from taking the package from there.
+mkdir -p "$tmp/slow-bin" "$tmp/slow-git"
+cat > "$tmp/slow-bin/git" <<EOF
+#!/bin/sh
+for arg in "\$@"; do
+  case "\$arg" in
+    fetch | clone)
+      echo x >> "$tmp/slow.count"
+      echo 'error: RPC failed; curl 28 Operation too slow. Less than 1024 bytes/sec transferred the last 60 seconds' >&2
+      exit 128
+      ;;
+  esac
+done
+exec "$real_git" "\$@"
+EOF
+chmod +x "$tmp/slow-bin/git"
+cd "$tmp/slow-git"
+cat > quickpack.yaml <<YAML
+package:
+  name: slow-git
+  version: 0.1.0
+libs:
+  slow_pkg:
+    source: github
+    repo: fixture/unborn-head
+    rev: $unborn_c1
+YAML
+rc=0
+QUICKPACK_HOME="$tmp/slow-home" PATH="$tmp/slow-bin:$PATH" "$qpk" lock > slow.log 2>&1 || rc=$?
+if [ "$rc" -eq 0 ] || [ "$(wc -l < "$tmp/slow.count")" -ne 2 ] ||
+  [ "$(grep -Fc "qpk: cannot fetch 'slow_pkg': the connection to github.com/fixture/unborn-head.git brings no data, or is too slow. Check the network and run the command again." slow.log)" -ne 1 ]; then
+  echo "a git download that is too slow did not end with its message after two tries (exit $rc)" >&2
+  cat slow.log "$tmp/slow.count" >&2
+  exit 1
+fi
+test ! -e quickpack.lock
+test ! -e .quickpack/libs/slow_pkg
+cd "$tmp"
+
 # Helper: git shim that counts ls-remote invocations into $tmp/si-ls.count
 mkdir -p "$tmp/si-bin"
 cat > "$tmp/si-bin/git" <<EOF

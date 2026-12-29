@@ -1,0 +1,16 @@
+# Every top-level folder of the repository and its kind (#1644). zigcheck fails on a tracked top-level folder
+# that is not listed here. Each check that looks for code or packages reads this table, so a new root is one row.
+# package: holds one package per child folder, and is a source root. source: holds code. other: holds no code.
+# root	kind
+.agents	other
+.github	other
+adapters	other
+bindings	source
+docs	other
+include	source
+packages	package
+recipes	other
+scripts	source
+src	source
+tests	source
+tools	source

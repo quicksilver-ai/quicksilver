@@ -148,6 +148,29 @@ class PackageGraphTriggerTests(unittest.TestCase):
             with open(gh_out, encoding="utf-8") as fh:
                 self.assertIn("run_e_checks=true\n", fh.read())
 
+    def test_package_roots_come_from_roots_tsv(self) -> None:
+        self.assertEqual(trig.PACKAGE_ROOTS, ("packages",))
+        should_run, _ = trig.evaluate_diff(["M\ttools/zigcheck/roots.tsv"], "")
+        self.assertTrue(should_run)
+        with tempfile.TemporaryDirectory() as tmp:
+            table = os.path.join(tmp, "roots.tsv")
+            with open(table, "w", encoding="utf-8") as fh:
+                fh.write("# root\tkind\npackages\tpackage\ncommon\tpackage\nsrc\tsource\n")
+            self.assertEqual(trig.repo_roots.package_roots(table), ("packages", "common"))
+            for bad in (
+                "packages\tpkg\n",
+                "packages\n",
+                "src\tsource\n",
+                "a\tpackage\textra\n",
+                "packages\tpackage\npackages\tsource\n",
+                "packages/x\tpackage\n",
+                "\tpackage\n",
+            ):
+                with open(table, "w", encoding="utf-8") as fh:
+                    fh.write(bad)
+                with self.assertRaises(ValueError, msg=bad):
+                    trig.repo_roots.load(table)
+
 
 if __name__ == "__main__":
     unittest.main()

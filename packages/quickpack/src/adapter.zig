@@ -43,7 +43,7 @@ const ADAPTER_KEYS = [_][]const u8{
     "extra_deps",
 };
 
-const EXTRA_DEP_KEYS = [_][]const u8{
+pub const EXTRA_DEP_KEYS = [_][]const u8{
     "kind",
     "source",
     "repo",
@@ -1298,6 +1298,27 @@ fn sameRepository(x: *const manifest.DepSpec, y: *const manifest.DepSpec) bool {
     };
 }
 
+/// Whether the field `f` of `dep` asks for other files than its repository has, or for another build.
+/// There is no `else`, so a new field needs a decision here. A test compares it with `DEP_FIELDS`.
+pub fn asksForChange(dep: *const manifest.DepSpec, f: manifest.DepField) bool {
+    return switch (f) {
+        .sha256 => dep.sha256 != null,
+        .build_cmd => dep.build_cmd != null,
+        .adapter_recipe => dep.adapter_recipe != null,
+        .adapter_overlay => dep.adapter_overlay != null,
+        .patches => dep.patches.items.len > 0,
+        .files => dep.files.items.len > 0,
+        .pinned_files => dep.pinned_files.items.len > 0,
+        .entrypoints => dep.entrypoints.count() > 0,
+        // Where the package is.
+        .name, .kind, .source, .repo, .url, .path, .subdir => false,
+        // For a download, and there is none.
+        .archive_limits => false,
+        .version, .rev, .ref_from_default, .optional, .source_only, .path_anchored, .local_files => false,
+        .files_from, .unusable_file, .size, .size_bytes, .citation, .bibtex, .endpoints => false,
+    };
+}
+
 /// The manifest of the package in the closure that satisfies `dep`, or null. `dep` must ask for the
 /// repository of `origin`, for a build only, and for nothing else than a version and endpoints.
 fn buildNeighbour(
@@ -1309,8 +1330,7 @@ fn buildNeighbour(
 ) !?manifest.Manifest {
     if (!dep.source_only or !sameRepository(dep, origin)) return null;
     if (dep.rev != null and !dep.ref_from_default) return null;
-    if (dep.sha256 != null or dep.build_cmd != null or dep.effectiveAdapter() != .none or
-        dep.patches.items.len > 0 or dep.files.items.len > 0 or dep.entrypoints.count() > 0) return null;
+    for (std.enums.values(manifest.DepField)) |f| if (asksForChange(dep, f)) return null;
 
     const subdir = manifest.normalizeRelativeSubdir(dep.subdir orelse return null) orelse return null;
     const dir = try std.fmt.allocPrint(a, "{s}/{s}", .{ closure_dir, subdir });
@@ -1574,18 +1594,13 @@ pub fn writeAdaptedManifest(allocator: Allocator, io: std.Io, pkg_dir: []const u
     });
 }
 
-/// Writes `<pkg_dir>/quickpack.yaml` (used by `qpk adapt <dir> --write`). Without `replace`, it returns
-/// false and changes nothing if the file exists.
-pub fn writeStandaloneManifest(allocator: Allocator, pkg_dir: []const u8, yaml: []const u8, replace: bool) !bool {
+/// Writes `<pkg_dir>/quickpack.yaml` (used by `qpk adapt <dir> --write`). Returns false and changes
+/// nothing if the file exists.
+pub fn writeStandaloneManifest(allocator: Allocator, pkg_dir: []const u8, yaml: []const u8) !bool {
     const clean_dir = std.mem.trimEnd(u8, pkg_dir, "/");
     var d = try fsopen.openDir(allocator, fsopen.CWD, clean_dir, .{ .source = .typed, .max_bytes = 0 });
     defer d.close();
-    if (!replace) return fsopen.createNewFile(allocator, d.fd, manifest.MANIFEST_FILE, yaml);
-    try fsopen.replaceFile(allocator, d.fd, manifest.MANIFEST_FILE, yaml, .{
-        .source = .project,
-        .max_bytes = 0,
-    });
-    return true;
+    return fsopen.createNewFile(allocator, d.fd, manifest.MANIFEST_FILE, yaml);
 }
 
 test "external adapter rejects device recipes and malformed wrappers" {

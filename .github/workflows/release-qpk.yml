@@ -260,6 +260,9 @@ jobs:
               --host-target linux-x86_64 \
               --publish-args "$RUNNER_TEMP/$1-args.txt" \
               --summary "$GITHUB_STEP_SUMMARY"
+            # `qpk publish --apply` refuses a checkout with changes. The rehearsal publishes from a clone.
+            git status --porcelain
+            test -z "$(git status --porcelain)"
             python3 scripts/rehearse-qpk-release.py \
               --repo "$GITHUB_WORKSPACE" \
               --publish-args "$RUNNER_TEMP/$1-args.txt" \
@@ -324,10 +327,10 @@ jobs:
           pattern: qsrv-*
           merge-multiple: true
           path: ${{ runner.temp }}/qsrv-dist
-      - name: Verify checked-out release tag is annotated
-        run: |
-          tag_type="$(git cat-file -t "refs/tags/$GITHUB_REF_NAME")"
-          test "$tag_type" = "tag"
+      - name: Fetch the signed release tag, which the checkout replaced by its commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci/fetch-release-tag.sh "$GITHUB_REF_NAME" "$GITHUB_SHA"
       - name: Prepare the release of the tagged package and publish it via qpk publish --apply
         env:
           GH_TOKEN: ${{ github.token }}

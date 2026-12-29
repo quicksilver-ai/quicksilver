@@ -2016,6 +2016,19 @@ def main():
                     refused_release(f"missing-{lock}", lock, f"{release_of} is incomplete: '{name}' is not uploaded")
                 finally:
                     pb_assets[name] = kept_asset
+
+            # A new lock does not use a release without SHA256SUMS, and says so.
+            project = os.path.join(work, "consumer-incomplete-no-sums")
+            os.makedirs(project)
+            shutil.copyfile(os.path.join(consumer_t14, "quickpack.yaml"), os.path.join(project, "quickpack.yaml"))
+            kept_asset = pb_assets.pop("SHA256SUMS")
+            try:
+                r_no_sums = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=project,
+                                    env=t14_env | {"QUICKPACK_HOME": os.path.join(work, "incomplete-no-sums-home")}, check=False)
+            finally:
+                pb_assets["SHA256SUMS"] = kept_asset
+            want = f"{release_of} is incomplete: 'SHA256SUMS' is not uploaded, so qpk does not use this release"
+            assert want in r_no_sums.stderr, r_no_sums.stderr
             print("PASS T15 (#2090): an incomplete release names its tag, repository and file")
 
             dup_entry = dict(pb_entries[0])
@@ -3974,6 +3987,40 @@ def main():
         run_cmd(["ssh-keygen", "-Y", "sign", "-f", ssh_sign_priv, "-n", "qpk-release", both_paths["SHA256SUMS"]])
         assert both_hosts("legacy") == both_lock
         print("PASS T22 (#1807): a closure release with a ready-built archive gives one lock on every machine, and a different quickpack.yaml is refused")
+
+        # T23 (#2090): a release cannot follow each setting of a dependency, and qpk says which.
+        files_note = "qpk: pkg-layout-both: 'docs/extra' under files: is not installed; the archive of the release does not hold it"
+        build_note = "qpk: pkg-layout-both: its build: does not run, because the release has a ready-built archive"
+        for host in ("a", "c"):
+            env = t14_env.copy()
+            env["HOME"] = os.path.join(work, f"t22-closure-{host}-user")
+            env["QUICKPACK_HOME"] = os.path.join(work, f"t22-closure-{host}-home")
+            env.pop("XDG_CONFIG_HOME", None)
+            project = os.path.join(work, f"consumer-t23-{host}")
+            os.makedirs(project)
+            with open(os.path.join(project, "quickpack.yaml"), "w") as f:
+                f.write(
+                    "package:\n  name: c-t23\n  version: 0.1.0\n  license: Apache-2.0\n"
+                    "libs:\n  pkg-layout-both:\n    source: github\n    repo: demo/monorepo\n"
+                    "    subdir: packages/pkg-layout-both\n    version: \"^0.1.0\"\n    build: touch built-by-project\n"
+                    "    files: [packages/pkg-layout-both, packages/pkg-layout-helper, docs/extra]\n"
+                )
+            locked = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=project, env=env)
+            assert locked.stderr.count(files_note) == 1, locked.stderr
+            assert locked.stderr.count("under files:") == 1, locked.stderr
+            built = os.path.join(project, ".quickpack/libs/pkg-layout-both/built-by-project")
+            if host == "a":
+                installed = run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=project, env=env)
+                assert installed.stderr.count(build_note) == 1, installed.stderr
+                assert "qpk lock --from-source" in installed.stderr, installed.stderr
+                assert not os.path.exists(built), "the build ran on a ready-built archive"
+            else:
+                # No archive fits, so the package comes from its source and the build of the project runs.
+                run_cmd([qpk, "approve", "pkg-layout-both", "--endpoint", "cpu"], cwd=project, env=env)
+                installed = run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=project, env=env)
+                assert build_note not in locked.stderr + installed.stderr, installed.stderr
+                assert os.path.exists(built), "the build did not run on the source"
+        print("PASS T23 (#2090): paths under files: that a release does not hold, and a build: that a ready-built archive does not run, are named")
 
         # ── T21 (#1844): 6-path source-archive exact-set-equality owner in --check and --apply ──
         # 21a (Finding #5): supplied --source-archive with extra empty dir refused on --check.

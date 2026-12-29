@@ -1455,6 +1455,19 @@ pub const UnusableFile = struct {
     }
 };
 
+const BACKEND_BUILD_HEAD = "zig build ";
+const BACKEND_BUILD_TAIL = " -Doptimize=ReleaseFast";
+
+test "DepSpec.hasDefaultBackendBuild" {
+    const gpa = std.testing.allocator;
+    var dep = try parseShorthandSpec(gpa, "backend:metal", null, null);
+    defer dep.deinit(gpa);
+    try std.testing.expect(dep.hasDefaultBackendBuild());
+    dep.build_cmd.?.deinit(gpa);
+    dep.build_cmd = try .fromShellAlloc(gpa, "zig build quickmetal");
+    try std.testing.expect(!dep.hasDefaultBackendBuild());
+}
+
 pub const DepSpec = struct {
     name: []u8,
     kind: DepKind = .asset,
@@ -1596,6 +1609,19 @@ pub const DepSpec = struct {
 
     pub fn resolveEntrypoint(self: *const DepSpec, endpoint: []const u8) ?EntrypointSpec {
         return resolveEntrypointFromMap(&self.entrypoints, endpoint);
+    }
+
+    /// Whether the build is the one that the short form `backend:<name>` fills in.
+    pub fn hasDefaultBackendBuild(self: *const DepSpec) bool {
+        if (self.kind != .backend) return false;
+        const command = (self.build_cmd orelse return false).legacyShell() orelse return false;
+        for (backend_catalog.ENTRIES) |entry| {
+            if (command.len == BACKEND_BUILD_HEAD.len + entry.lib_name.len + BACKEND_BUILD_TAIL.len and
+                std.mem.startsWith(u8, command, BACKEND_BUILD_HEAD) and
+                std.mem.startsWith(u8, command[BACKEND_BUILD_HEAD.len..], entry.lib_name) and
+                std.mem.endsWith(u8, command, BACKEND_BUILD_TAIL)) return true;
+        }
+        return false;
     }
 
     /// Whether the declaration names a patch, an adapter file or a shim.
@@ -1740,40 +1766,61 @@ pub const DepGroup = enum {
     derived,
 };
 
+/// How the lock sees a field. The project text is what `Manifest.serializeForFingerprint` writes, the
+/// identity is `baseIdentityDigest`. A test changes each field alone and compares both with this.
+/// Another value for a field that exists makes locks that people have invalid.
+pub const DepLock = enum {
+    /// In the identity and in the project text.
+    identity,
+    /// In the identity only: the content of files that a package names.
+    bound_files,
+    /// In the project text and in the edge of the lock, which say which version is asked for.
+    selector,
+    /// In the project text only: it does not change what is installed for this dependency.
+    project,
+    /// In neither; the table says why. The text of the project's file can still have it.
+    none,
+};
+
 /// Every field of `DepSpec`, with the keys of the entry that hold it; the first is the one qpk writes.
 /// A field that is missing here does not compile.
-pub const DEP_FIELDS: std.enums.EnumArray(DepField, struct { group: DepGroup, keys: []const []const u8 = &.{} }) = .init(.{
-    .name = .{ .group = .place },
-    .kind = .{ .group = .place, .keys = &.{"kind"} },
-    .source = .{ .group = .identity, .keys = &.{"source"} },
-    .repo = .{ .group = .identity, .keys = &.{"repo"} },
-    .url = .{ .group = .identity, .keys = &.{"url"} },
-    .path = .{ .group = .identity, .keys = &.{"path"} },
-    .subdir = .{ .group = .identity, .keys = &.{"subdir"} },
-    .version = .{ .group = .version, .keys = &.{ "version", "tag", "rev" } },
-    .rev = .{ .group = .version, .keys = &.{ "rev", "version", "tag" } },
-    // qpk filled the commit in.
-    .ref_from_default = .{ .group = .derived },
-    .sha256 = .{ .group = .checksum, .keys = &.{"sha256"} },
-    .build_cmd = .{ .group = .build, .keys = &.{"build"} },
-    .archive_limits = .{ .group = .setting, .keys = &.{"limits"} },
-    .optional = .{ .group = .setting, .keys = &.{"optional"} },
-    .source_only = .{ .group = .setting, .keys = &.{"source_only"} },
-    .path_anchored = .{ .group = .derived },
-    .local_files = .{ .group = .derived },
-    .files_from = .{ .group = .derived, .keys = &.{"files_from"} },
-    .unusable_file = .{ .group = .derived },
-    .size = .{ .group = .setting, .keys = &.{"size"} },
-    .size_bytes = .{ .group = .setting, .keys = &.{"size"} },
-    .citation = .{ .group = .setting, .keys = &.{"citation"} },
-    .bibtex = .{ .group = .setting, .keys = &.{"bibtex"} },
-    .endpoints = .{ .group = .setting, .keys = &.{"endpoints"} },
-    .adapter_recipe = .{ .group = .setting, .keys = &.{"adapter"} },
-    .adapter_overlay = .{ .group = .setting, .keys = &.{"adapter"} },
-    .patches = .{ .group = .setting, .keys = &.{"patches"} },
-    .files = .{ .group = .files, .keys = &.{"files"} },
-    .pinned_files = .{ .group = .files, .keys = &.{"files"} },
-    .entrypoints = .{ .group = .setting, .keys = &.{ "entrypoints", "endpoint_overrides" } },
+pub const DEP_FIELDS: std.enums.EnumArray(DepField, struct { group: DepGroup, lock: DepLock, keys: []const []const u8 = &.{} }) = .init(.{
+    .name = .{ .group = .place, .lock = .identity },
+    .kind = .{ .group = .place, .lock = .identity, .keys = &.{"kind"} },
+    .source = .{ .group = .identity, .lock = .identity, .keys = &.{"source"} },
+    .repo = .{ .group = .identity, .lock = .identity, .keys = &.{"repo"} },
+    .url = .{ .group = .identity, .lock = .identity, .keys = &.{"url"} },
+    .path = .{ .group = .identity, .lock = .identity, .keys = &.{"path"} },
+    .subdir = .{ .group = .identity, .lock = .identity, .keys = &.{"subdir"} },
+    .version = .{ .group = .version, .lock = .selector, .keys = &.{ "version", "tag", "rev" } },
+    .rev = .{ .group = .version, .lock = .selector, .keys = &.{ "rev", "version", "tag" } },
+    // qpk filled the commit in. The lock has that commit.
+    .ref_from_default = .{ .group = .derived, .lock = .none },
+    .sha256 = .{ .group = .checksum, .lock = .identity, .keys = &.{"sha256"} },
+    .build_cmd = .{ .group = .build, .lock = .identity, .keys = &.{"build"} },
+    .archive_limits = .{ .group = .setting, .lock = .identity, .keys = &.{"limits"} },
+    .optional = .{ .group = .setting, .lock = .project, .keys = &.{"optional"} },
+    .source_only = .{ .group = .setting, .lock = .project, .keys = &.{"source_only"} },
+    // Says who may name the folder. The folder itself is `path`.
+    .path_anchored = .{ .group = .derived, .lock = .none },
+    .local_files = .{ .group = .derived, .lock = .bound_files },
+    .files_from = .{ .group = .derived, .lock = .project, .keys = &.{"files_from"} },
+    // Only for the message of an install that stops.
+    .unusable_file = .{ .group = .derived, .lock = .none },
+    .size = .{ .group = .setting, .lock = .project, .keys = &.{"size"} },
+    // The project text has the rounded `size`.
+    .size_bytes = .{ .group = .setting, .lock = .none, .keys = &.{"size"} },
+    // Text for people, which came after the first locks.
+    .citation = .{ .group = .setting, .lock = .none, .keys = &.{"citation"} },
+    .bibtex = .{ .group = .setting, .lock = .none, .keys = &.{"bibtex"} },
+    .endpoints = .{ .group = .setting, .lock = .project, .keys = &.{"endpoints"} },
+    .adapter_recipe = .{ .group = .setting, .lock = .identity, .keys = &.{"adapter"} },
+    .adapter_overlay = .{ .group = .setting, .lock = .identity, .keys = &.{"adapter"} },
+    .patches = .{ .group = .setting, .lock = .identity, .keys = &.{"patches"} },
+    .files = .{ .group = .files, .lock = .identity, .keys = &.{"files"} },
+    .pinned_files = .{ .group = .files, .lock = .identity, .keys = &.{"files"} },
+    // Without `target:` and `arch:` of an entrypoint, which are the person's own notes.
+    .entrypoints = .{ .group = .setting, .lock = .identity, .keys = &.{ "entrypoints", "endpoint_overrides" } },
 });
 
 test "DEP_FIELDS and the parser know the same keys" {
@@ -3250,7 +3297,7 @@ pub fn parseShorthandSpec(
             errdefer a.free(symbol);
             try dep.entrypoints.put(a, ep, .{ .library = lib, .symbol = symbol });
         }
-        const build = try std.fmt.allocPrint(a, "zig build {s} -Doptimize=ReleaseFast", .{entry.lib_name});
+        const build = try std.mem.concat(a, u8, &.{ BACKEND_BUILD_HEAD, entry.lib_name, BACKEND_BUILD_TAIL });
         dep.build_cmd = .{ .direct = .{ .shell = build } };
         dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
         return dep;

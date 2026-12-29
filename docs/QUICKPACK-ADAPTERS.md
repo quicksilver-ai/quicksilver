@@ -6,7 +6,7 @@ An adapter lets `qpk` install a repository that has no `quickpack.yaml`. The ins
 
 ## Choose an overlay
 
-An overlay is a small YAML file that tells `qpk` how to treat such a repository: its adapter kind, language and include path. By convention, put the overlay under the consumer's `adapters/` directory. Set the dependency's `adapter` field to the overlay's relative path. Run previews from the consumer directory without `--write`, so the upstream tree stays unchanged.
+An overlay is a small YAML file that tells `qpk` how to treat such a repository: its adapter kind, language and include path. By convention, put the overlay under the consumer's `adapters/` directory. Set the dependency's `adapter` field to the overlay's relative path. Run previews from the consumer directory without `--write`, so the upstream tree stays unchanged. With `--write`, `qpk` creates `quickpack.yaml` there, but never replaces one.
 
 ```sh
 qpk adapt upstream --name mlx_serve_primitives --overlay adapters/mlx-serve-primitives.yaml > preview.yaml
@@ -92,7 +92,7 @@ For `--offline` or `--frozen` replay, repeat the same `--endpoint`. If you insta
 
 ## QuickMetal installation
 
-`qpk add backend:metal` adds the Metal backend package. Unless you pass `--no-install`, it first checks for Zig 0.17.1, which the build needs. `qpk install --endpoint metal` builds and installs the plugin `libquickmetal.dylib`. The [QuickMetal README](../packages/backends/quickmetal/README.md) gives the commands, how `qpk` selects the revision, which files it stages, and the tests.
+`qpk add backend:metal` adds the Metal backend package. `qpk install --endpoint metal` checks for Zig 0.17.1 just before the build, then builds and installs the plugin `libquickmetal.dylib`. The [QuickMetal README](../packages/backends/quickmetal/README.md) gives the commands, how `qpk` selects the revision, which files it stages, and the tests.
 
 ## Terms
 

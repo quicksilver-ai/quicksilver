@@ -48,7 +48,7 @@ const trust = @import("trust.zig");
 const project_init = @import("project_init.zig");
 
 const version = @import("version.zig");
-const SKILL_MD = @embedFile("quickpack_skill");
+const skills = @import("skills.zig");
 
 const CliEnv = struct {
     cfg: qsenv.Config,
@@ -1302,7 +1302,9 @@ fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     if (adapted.language) |l| std.debug.print(", language={s}", .{l});
     std.debug.print("\n", .{});
 
-    if (adapted.synthesized_yaml) |yaml_text| {
+    if (adapted.manifest) |*m| {
+        const yaml_text = try m.fileTextAlloc(allocator);
+        defer allocator.free(yaml_text);
         if (write_manifest) {
             const clean_dir = std.mem.trimEnd(u8, dir, "/");
             try activation.checkpoint("pause:before-manifest-create");
@@ -1321,10 +1323,16 @@ fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                     adapt_lock = try project_lock.acquireWrite(allocator, target_d.fd, fetcher.HISTORY_DIR, hist_disp);
                 }
             }
-            // Only an overlay replaces an existing manifest.
-            if (!try adapter.writeStandaloneManifest(allocator, dir, yaml_text, loaded_ov != null)) {
-                printNativeManifest(dir);
-                return;
+            if (!try adapter.writeStandaloneManifest(allocator, dir, yaml_text)) {
+                if (loaded_ov == null) {
+                    printNativeManifest(dir);
+                    return;
+                }
+                std.debug.print(
+                    "qpk adapt: '{s}' already has a '{s}', and it is not replaced; run the command without --write to see the new one, or remove the file first\n",
+                    .{ dir, manifest.MANIFEST_FILE },
+                );
+                return error.AlreadyExists;
             }
             std.debug.print("qpk adapt: wrote '{s}/{s}' (adapter={s})\n", .{
                 clean_dir,
@@ -2039,6 +2047,8 @@ const VerifyCommand = struct {
                 },
             }
         }
+        if (self.project) |m| if (!e.isTransitive()) if (m.findDepConst(e.name)) |dep|
+            try fetcher.refuseChangedShim(allocator, self.ctx.io, "qpk verify: FAIL ", dep, found.dir.fd);
         std.debug.print("qpk verify: OK   {s}{s} ({s}", .{
             e.name,
             if (e.isTransitive()) " [transitive]" else "",
@@ -2724,18 +2734,6 @@ fn commitHasMonorepoPackages(
     return false;
 }
 
-fn makeTempPublishDir(
-    allocator: std.mem.Allocator,
-    _: std.Io,
-    env_map: *const std.process.Environ.Map,
-) ![]u8 {
-    const tmp_base = std.mem.trimEnd(u8, env_map.get("TMPDIR") orelse "/tmp", "/");
-    const parent = if (tmp_base.len > 0) tmp_base else "/tmp";
-    const tmp_z = activation.temporary(allocator, parent) catch return error.CommandFailed;
-    defer allocator.free(tmp_z);
-    return allocator.dupe(u8, tmp_z);
-}
-
 const PublishValidation = struct {
     publishable: bool,
     name: []u8,
@@ -3038,7 +3036,9 @@ fn validatePublishPackage(
         if (!check_only and gate.blocked_count == 0 and gate.missing_count == 0 and !gate.store_mismatch and
             (gate.notices_mismatch or gate.citations_mismatch))
         {
-            if (fetcher.syncProjectAttributionFiles(
+            try publish_release.checkAttributionFilesCommitted(allocator, io, worktree_pkg_dir, tool_env);
+            var sync_res: fetcher.AttributionSyncResult = .{};
+            fetcher.syncProjectAttributionFiles(
                 allocator,
                 io,
                 worktree_pkg_dir,
@@ -3048,28 +3048,33 @@ fn validatePublishPackage(
                 pst,
                 pub_entries,
                 false,
-            )) |sync_res| {
-                if (sync_res.notices_written or sync_res.citations_written) {
-                    const next_step: []const u8 = if (source_archive_path != null)
-                        "commit the updated file(s), rebuild --source-archive, and re-run `qpk publish --apply`"
-                    else
-                        "commit the updated file(s) and re-run `qpk publish --apply`";
-                    std.debug.print(
-                        "qpk publish: refreshed{s}{s} in '{s}'; {s}\n",
-                        .{
-                            if (sync_res.notices_written) " THIRD_PARTY_NOTICES.md" else "",
-                            if (sync_res.citations_written) " CITATIONS.md" else "",
-                            worktree_pkg_dir,
-                            next_step,
-                        },
-                    );
-                }
-            } else |sync_err| {
+                &sync_res,
+            ) catch |sync_err| {
                 std.debug.print(
-                    "qpk publish: could not auto-refresh attribution files in '{s}' ({s})\n",
-                    .{ worktree_pkg_dir, @errorName(sync_err) },
+                    "qpk publish: could not refresh '{s}' in '{s}' ({s}){s}\n",
+                    .{
+                        sync_res.file,
+                        worktree_pkg_dir,
+                        @errorName(sync_err),
+                        if (sync_res.notices_written) "; THIRD_PARTY_NOTICES.md is refreshed already" else "",
+                    },
                 );
                 return error.LicenseCheckFailed;
+            };
+            if (sync_res.notices_written or sync_res.citations_written) {
+                const next_step: []const u8 = if (source_archive_path != null)
+                    "commit the updated file(s), rebuild --source-archive, and re-run `qpk publish --apply`"
+                else
+                    "commit the updated file(s) and re-run `qpk publish --apply`";
+                std.debug.print(
+                    "qpk publish: refreshed{s}{s} in '{s}'; {s}\n",
+                    .{
+                        if (sync_res.notices_written) " THIRD_PARTY_NOTICES.md" else "",
+                        if (sync_res.citations_written) " CITATIONS.md" else "",
+                        worktree_pkg_dir,
+                        next_step,
+                    },
+                );
             }
         }
         return error.LicenseCheckFailed;
@@ -3351,6 +3356,19 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
     const sign_key: ?[]const u8 = effective_sign_key_owned;
 
+    // Before the checks of the packages, because those refresh stale attribution files.
+    if (!check_only and !tag_only) {
+        try publish_release.ensurePublishPreflight(
+            allocator,
+            io,
+            wt.top,
+            wt.head,
+            remote,
+            assume_yes,
+            ctx.cli_env.toolEnv(),
+        );
+    }
+
     const is_monorepo = try commitHasMonorepoPackages(allocator, io, env_map, wt.top, wt.head);
 
     var discovered: std.ArrayList([]u8) = .empty;
@@ -3359,11 +3377,11 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         discovered.deinit(allocator);
     }
 
-    const stage_dir = try makeTempPublishDir(allocator, io, env_map);
-    defer {
-        fsopen.deleteRelTreeBestEffort(allocator, stage_dir);
-        allocator.free(stage_dir);
-    }
+    var stage_folder = try global_store.TempFolder.open(allocator, ctx.cli_env.homeEnv(), env_map.get("TMPDIR") orelse "/tmp");
+    defer stage_folder.close();
+    const stage_dir = stage_folder.path;
+    try activation.checkpoint("crash:publish-staged");
+    try activation.checkpoint("pause:publish-staged");
 
     // Copy any caller-supplied `--source-archive` ONCE into our private 0700 stage dir before
     // any validation, then use ONLY that staged copy for both validation and upload (no TOCTOU).
@@ -3606,15 +3624,6 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
 
     if (!check_only and !tag_only) {
-        try publish_release.ensurePublishPreflight(
-            allocator,
-            io,
-            wt.top,
-            wt.head,
-            remote,
-            assume_yes,
-            ctx.cli_env.toolEnv(),
-        );
         for (skipped.items) |s| try writeStdoutFmt(allocator, io, "skip {s} (publish: false)\n", .{s});
         var publish_failed = false;
         for (packages.items) |p| {
@@ -4472,36 +4481,71 @@ fn cmdPatchRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     return runPatchOp(ctx, .remove, parsed);
 }
 
-fn cmdSkillPrint(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdSkillList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     _ = parsed;
-    try std.Io.File.stdout().writeStreamingAll(ctx.io, SKILL_MD);
+    const text = try skills.formatListAlloc(ctx.gpa);
+    defer ctx.gpa.free(text);
+    try std.Io.File.stdout().writeStreamingAll(ctx.io, text);
+}
+
+fn cmdSkillPrint(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const name = parsed.positional(0) orelse skills.DEFAULT_SKILL_NAME;
+    const skill = skills.lookup(name) orelse {
+        std.debug.print("qpk skill: unknown skill '{s}' (run `qpk skill list` to see available skills)\n", .{name});
+        return error.UnknownSkill;
+    };
+    try std.Io.File.stdout().writeStreamingAll(ctx.io, skill.content);
 }
 
 fn cmdSkillInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const gpa = ctx.gpa;
     const local = parsed.has("--local");
-    const dst_dir = if (local)
-        try gpa.dupe(u8, ".agents/skills/quickpack")
+    const install_all = parsed.has("--all");
+    const install_dev = parsed.has("--dev");
+
+    var sel = skills.selectForInstall(gpa, install_all, install_dev, parsed.positionals.items) catch |err| switch (err) {
+        error.ConflictingSelection => {
+            std.debug.print("qpk skill install: cannot combine `--all`/`--dev` with each other or with explicit skill names\n", .{});
+            return error.InvalidArgs;
+        },
+        error.UnknownSkill => {
+            for (parsed.positionals.items) |name| {
+                if (skills.lookup(name) == null) {
+                    std.debug.print("qpk skill: unknown skill '{s}' (run `qpk skill list` to see available skills)\n", .{name});
+                    break;
+                }
+            }
+            return error.UnknownSkill;
+        },
+        else => return err,
+    };
+    defer sel.deinit(gpa);
+
+    const base_dir = if (local)
+        try gpa.dupe(u8, ".agents/skills")
     else blk_h: {
         const home = ctx.cli_env.homeEnv().home orelse return error.MissingHome;
         if (home.len == 0) return error.MissingHome;
-        break :blk_h try std.fmt.allocPrint(gpa, "{s}/.agents/skills/quickpack", .{home});
+        break :blk_h try std.fmt.allocPrint(gpa, "{s}/.agents/skills", .{home});
     };
-    defer gpa.free(dst_dir);
-    const dst_file = try std.fmt.allocPrint(gpa, "{s}/SKILL.md", .{dst_dir});
-    defer gpa.free(dst_file);
-    if (local) {
-        try fsopen.replaceFile(gpa, fsopen.CWD, dst_file, SKILL_MD, .{
-            .source = .project,
-            .max_bytes = 0,
-        });
-    } else {
-        try fsopen.replaceFile(gpa, fsopen.CWD, dst_file, SKILL_MD, .{
-            .source = .typed,
-            .max_bytes = 0,
-        });
+    defer gpa.free(base_dir);
+
+    for (sel.items.items) |skill| {
+        const dst_file = try std.fmt.allocPrint(gpa, "{s}/{s}/SKILL.md", .{ base_dir, skill.name });
+        defer gpa.free(dst_file);
+        if (local) {
+            try fsopen.replaceFile(gpa, fsopen.CWD, dst_file, skill.content, .{
+                .source = .project,
+                .max_bytes = 0,
+            });
+        } else {
+            try fsopen.replaceFile(gpa, fsopen.CWD, dst_file, skill.content, .{
+                .source = .typed,
+                .max_bytes = 0,
+            });
+        }
+        std.debug.print("qpk: installed agent skill to {s}\n", .{dst_file});
     }
-    std.debug.print("qpk: installed agent skill to {s}\n", .{dst_file});
 }
 
 fn cmdClean(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
@@ -4765,6 +4809,7 @@ fn handlerFor(id: cli_args.CommandId) Handler {
         .notices => cmdNotices,
         .citations => cmdCitations,
         .publish => cmdPublish,
+        .skill_list => cmdSkillList,
         .skill_print => cmdSkillPrint,
         .skill_install => cmdSkillInstall,
         .list => cmdList,
@@ -4851,13 +4896,9 @@ fn enterGlobalProjectIfRequested(
             else => false,
         };
         if (eligible) {
-            const local_manifest = try fsopen.statOptional(gpa, fsopen.CWD, manifest.MANIFEST_FILE, .{
-                .source = .project,
-                .max_bytes = 0,
-            }, .file);
-            if (local_manifest == null) {
-                auto_global = true;
-            }
+            var applies = try home_env_mod.projectFolder(gpa, ctx.cli_env.homeEnv(), ".");
+            defer applies.deinit(gpa);
+            auto_global = applies == .user;
         }
     }
 

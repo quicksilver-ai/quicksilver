@@ -79,9 +79,35 @@ fn createQpkModule(
         },
     });
     if (include_skill) {
-        mod.addAnonymousImport("quickpack_skill", .{
-            .root_source_file = b.path("skills/quickpack/SKILL.md"),
-        });
+        mod.addAnonymousImport("skill_quickpack", .{ .root_source_file = b.path("skills/quickpack/SKILL.md") });
+        mod.addAnonymousImport("skill_qpk-simple", .{ .root_source_file = b.path("skills/qpk-simple/SKILL.md") });
+        mod.addAnonymousImport("skill_quickserve", .{ .root_source_file = b.path("skills/quickserve/SKILL.md") });
+        mod.addAnonymousImport("skill_quicksilver-dev", .{ .root_source_file = b.path("skills/quicksilver-dev/SKILL.md") });
+        mod.addAnonymousImport("skill_quickpack-authoring", .{ .root_source_file = b.path("skills/quickpack-authoring/SKILL.md") });
+        mod.addAnonymousImport("skill_quickengine-authoring", .{ .root_source_file = b.path("skills/quickengine-authoring/SKILL.md") });
+        mod.addAnonymousImport("skill_quickbackend-authoring", .{ .root_source_file = b.path("skills/quickbackend-authoring/SKILL.md") });
+        mod.addAnonymousImport("skill_quickllm-and-quant", .{ .root_source_file = b.path("skills/quickllm-and-quant/SKILL.md") });
+        mod.addAnonymousImport("skill_kgdag-architecture", .{ .root_source_file = b.path("skills/kgdag-architecture/SKILL.md") });
+        mod.addAnonymousImport("skill_kgdag-hook-design", .{ .root_source_file = b.path("skills/kgdag-hook-design/SKILL.md") });
+        mod.addAnonymousImport("skill_kgdag-op-contract-dispatch", .{ .root_source_file = b.path("skills/kgdag-op-contract-dispatch/SKILL.md") });
+        mod.addAnonymousImport("skill_kgdag-row-fold-and-tile-reuse", .{ .root_source_file = b.path("skills/kgdag-row-fold-and-tile-reuse/SKILL.md") });
+        mod.addAnonymousImport("skill_kgdag-air-zero-overhead", .{ .root_source_file = b.path("skills/kgdag-air-zero-overhead/SKILL.md") });
+        mod.addAnonymousImport("skill_kgdag-verification-parity", .{ .root_source_file = b.path("skills/kgdag-verification-parity/SKILL.md") });
+        mod.addAnonymousImport("skill_kernel-port-numerics", .{ .root_source_file = b.path("skills/kernel-port-numerics/SKILL.md") });
+        mod.addAnonymousImport("skill_kernel-port-speed", .{ .root_source_file = b.path("skills/kernel-port-speed/SKILL.md") });
+        mod.addAnonymousImport("skill_cuda-backend-porting", .{ .root_source_file = b.path("skills/cuda-backend-porting/SKILL.md") });
+        mod.addAnonymousImport("skill_perf-lens-platform-state", .{ .root_source_file = b.path("skills/perf-lens-platform-state/SKILL.md") });
+        mod.addAnonymousImport("skill_perf-lens-algorithmic-work", .{ .root_source_file = b.path("skills/perf-lens-algorithmic-work/SKILL.md") });
+        mod.addAnonymousImport("skill_perf-lens-determinism-parity", .{ .root_source_file = b.path("skills/perf-lens-determinism-parity/SKILL.md") });
+        mod.addAnonymousImport("skill_perf-lens-bubbles", .{ .root_source_file = b.path("skills/perf-lens-bubbles/SKILL.md") });
+        mod.addAnonymousImport("skill_perf-lens-drains", .{ .root_source_file = b.path("skills/perf-lens-drains/SKILL.md") });
+        mod.addAnonymousImport("skill_perf-lens-stalls", .{ .root_source_file = b.path("skills/perf-lens-stalls/SKILL.md") });
+        mod.addAnonymousImport("skill_perf-lens-starvation", .{ .root_source_file = b.path("skills/perf-lens-starvation/SKILL.md") });
+        mod.addAnonymousImport("skill_perf-lens-threadgroup-scheduling", .{ .root_source_file = b.path("skills/perf-lens-threadgroup-scheduling/SKILL.md") });
+        mod.addAnonymousImport("skill_perf-lens-occupancy", .{ .root_source_file = b.path("skills/perf-lens-occupancy/SKILL.md") });
+        mod.addAnonymousImport("skill_perf-lens-memory-hierarchy", .{ .root_source_file = b.path("skills/perf-lens-memory-hierarchy/SKILL.md") });
+        mod.addAnonymousImport("skill_perf-lens-slc-residency", .{ .root_source_file = b.path("skills/perf-lens-slc-residency/SKILL.md") });
+        mod.addAnonymousImport("skill_perf-lens-compute-unit", .{ .root_source_file = b.path("skills/perf-lens-compute-unit/SKILL.md") });
     }
     mod.addAnonymousImport("qpk_paths_tsv", .{
         .root_source_file = b.path("../../scripts/qpk-paths.tsv"),
@@ -216,6 +242,35 @@ pub fn build(b: *std.Build) void {
     qpk_test_mod.addAnonymousImport("qpk_paths_tsv", .{
         .root_source_file = b.path("../../scripts/qpk-paths.tsv"),
     });
+    qpk_test_mod.addAnonymousImport("skill_quickpack", .{ .root_source_file = b.path("skills/quickpack/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_qpk-simple", .{ .root_source_file = b.path("skills/qpk-simple/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_quickserve", .{ .root_source_file = b.path("skills/quickserve/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_quicksilver-dev", .{ .root_source_file = b.path("skills/quicksilver-dev/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_quickpack-authoring", .{ .root_source_file = b.path("skills/quickpack-authoring/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_quickengine-authoring", .{ .root_source_file = b.path("skills/quickengine-authoring/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_quickbackend-authoring", .{ .root_source_file = b.path("skills/quickbackend-authoring/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_quickllm-and-quant", .{ .root_source_file = b.path("skills/quickllm-and-quant/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_kgdag-architecture", .{ .root_source_file = b.path("skills/kgdag-architecture/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_kgdag-hook-design", .{ .root_source_file = b.path("skills/kgdag-hook-design/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_kgdag-op-contract-dispatch", .{ .root_source_file = b.path("skills/kgdag-op-contract-dispatch/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_kgdag-row-fold-and-tile-reuse", .{ .root_source_file = b.path("skills/kgdag-row-fold-and-tile-reuse/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_kgdag-air-zero-overhead", .{ .root_source_file = b.path("skills/kgdag-air-zero-overhead/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_kgdag-verification-parity", .{ .root_source_file = b.path("skills/kgdag-verification-parity/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_kernel-port-numerics", .{ .root_source_file = b.path("skills/kernel-port-numerics/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_kernel-port-speed", .{ .root_source_file = b.path("skills/kernel-port-speed/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_cuda-backend-porting", .{ .root_source_file = b.path("skills/cuda-backend-porting/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_perf-lens-platform-state", .{ .root_source_file = b.path("skills/perf-lens-platform-state/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_perf-lens-algorithmic-work", .{ .root_source_file = b.path("skills/perf-lens-algorithmic-work/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_perf-lens-determinism-parity", .{ .root_source_file = b.path("skills/perf-lens-determinism-parity/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_perf-lens-bubbles", .{ .root_source_file = b.path("skills/perf-lens-bubbles/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_perf-lens-drains", .{ .root_source_file = b.path("skills/perf-lens-drains/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_perf-lens-stalls", .{ .root_source_file = b.path("skills/perf-lens-stalls/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_perf-lens-starvation", .{ .root_source_file = b.path("skills/perf-lens-starvation/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_perf-lens-threadgroup-scheduling", .{ .root_source_file = b.path("skills/perf-lens-threadgroup-scheduling/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_perf-lens-occupancy", .{ .root_source_file = b.path("skills/perf-lens-occupancy/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_perf-lens-memory-hierarchy", .{ .root_source_file = b.path("skills/perf-lens-memory-hierarchy/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_perf-lens-slc-residency", .{ .root_source_file = b.path("skills/perf-lens-slc-residency/SKILL.md") });
+    qpk_test_mod.addAnonymousImport("skill_perf-lens-compute-unit", .{ .root_source_file = b.path("skills/perf-lens-compute-unit/SKILL.md") });
     const qpk_tests = b.addTest(.{
         .name = "quickpack-test",
         .root_module = qpk_test_mod,

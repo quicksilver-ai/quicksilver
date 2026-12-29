@@ -35,7 +35,7 @@ The plugin is then in `.quickpack/backends/`. A program that runs in the project
 
 ### Which revision qpk installs
 
-`backend:metal` uses the version of Quicksilver that your `qpk` was built from. If `qpk` was built outside a Git checkout, it uses the branch `main`. To choose another one, write `backend:metal@<commit>` with the full commit. `qpk` refuses a shortened one. `qpk` writes the choice into `quickpack.yaml`.
+`backend:metal` uses the version of Quicksilver that your `qpk` was built from. If `qpk` was built outside a Git checkout, it uses the branch `main`, and stops with `UnsignedPublisherSource`: from `quicksilver-ai` it takes only a signed release or a full commit. The message gives the `rev:` line to write. The installer and the releases name the commit, so only a `qpk` that you built by hand meets this. To choose another one, write `backend:metal@<commit>` with the full commit. `qpk` refuses a shortened one. `qpk` writes the choice into `quickpack.yaml`.
 
 ## Build it yourself
 

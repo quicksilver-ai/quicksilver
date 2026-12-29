@@ -5,6 +5,7 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
 const qsgate = @import("qsgate");
+const manifest = @import("manifest.zig");
 const store = @import("store.zig");
 const Allocator = std.mem.Allocator;
 
@@ -64,6 +65,45 @@ fn cleanHomePath(allocator: Allocator, path: []const u8) error{ InvalidHome, Out
 
 pub fn quickpackHome(allocator: Allocator, env: HomeEnv) error{ HomeNotSet, InvalidHome, OutOfMemory }![]u8 {
     return (try quickpackHomeOptional(allocator, env)) orelse return error.HomeNotSet;
+}
+
+/// The folder in the Quickpack home that holds the user's own packages.
+pub const GLOBAL_DIR = "global";
+
+pub const ProjectFolder = union(enum) {
+    /// The folder itself is a project.
+    here,
+    /// The folder of the user's own packages applies. It may not exist yet. Null if no home is set.
+    user: ?[]u8,
+
+    pub fn deinit(self: *ProjectFolder, allocator: Allocator) void {
+        switch (self.*) {
+            .here => {},
+            .user => |path| if (path) |p| allocator.free(p),
+        }
+        self.* = undefined;
+    }
+};
+
+/// The one answer for `qpk` and `qsrv` to the question which packages apply in the folder `dir`: its
+/// own if it has a `quickpack.yaml`, else those of the user (#2168). The folders above do not count.
+/// A `quickpack.lock` or a `.quickpack` alone is no project: in the home folder, `.quickpack` is qpk's.
+pub fn projectFolder(allocator: Allocator, env: HomeEnv, dir: []const u8) !ProjectFolder {
+    if (try hasManifest(allocator, dir)) return .here;
+    const home = (try quickpackHomeOptional(allocator, env)) orelse return .{ .user = null };
+    defer allocator.free(home);
+    if (!std.fs.path.isAbsolute(home)) {
+        std.debug.print("qpk: the folder of qpk is '{s}'; set QUICKPACK_HOME to a full path\n", .{home});
+        return error.InvalidHome;
+    }
+    return .{ .user = try std.fmt.allocPrint(allocator, "{s}/" ++ GLOBAL_DIR, .{home}) };
+}
+
+/// True if the folder `dir` has a `quickpack.yaml`.
+pub fn hasManifest(allocator: Allocator, dir: []const u8) !bool {
+    var folder = try fsopen.openDir(allocator, fsopen.CWD, dir, .{ .source = .typed, .max_bytes = 0 });
+    defer folder.close();
+    return try fsopen.statOptional(allocator, folder.fd, manifest.MANIFEST_FILE, .{ .source = .project, .max_bytes = 0 }, .file) != null;
 }
 
 const MAX_LINKS = 32;
@@ -237,6 +277,57 @@ test "error-path: cleanHomePath, realPathOfMaybeNew, homeIsIn, statFolder, refus
             try refuseQpkHomeAsProject(gate, .{ .quickpack_home = home });
         }
     }.body, .{outside});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: projectFolder, hasManifest" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, "project/below");
+    try tmp.dir.createDirPath(io, "home/.quickpack/global");
+    try tmp.dir.createDirPath(io, "lock_only");
+    try tmp.dir.createDirPath(io, "link");
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/quickpack.yaml", .data = "package:\n  name: app\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "lock_only/quickpack.lock", .data = "version: 5\n" });
+    try tmp.dir.symLink(io, "../project/quickpack.yaml", "link/quickpack.yaml", .{});
+    const home = try std.fmt.allocPrint(gpa, "{s}/home", .{root});
+    defer gpa.free(home);
+    const user = try std.fmt.allocPrint(gpa, "{s}/.quickpack/global", .{home});
+    defer gpa.free(user);
+
+    // The home folder with qpk's own `.quickpack`, a lock alone, and a folder in a project.
+    for ([_][]const u8{ "home", "lock_only", "project/below" }) |name| {
+        const dir = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ root, name });
+        defer gpa.free(dir);
+        var found = try projectFolder(gpa, .{ .home = home }, dir);
+        defer found.deinit(gpa);
+        try std.testing.expectEqualStrings(user, found.user.?);
+        var none = try projectFolder(gpa, .{}, dir);
+        defer none.deinit(gpa);
+        try std.testing.expectEqual(@as(?[]u8, null), none.user);
+        for ([_][]const u8{ "/a/../b", "relative/home" }) |bad|
+            try std.testing.expectError(error.InvalidHome, projectFolder(gpa, .{ .quickpack_home = bad, .home = home }, dir));
+    }
+    const project = try std.fmt.allocPrint(gpa, "{s}/project", .{root});
+    defer gpa.free(project);
+    // In a project, the home does not matter.
+    try std.testing.expect(try projectFolder(gpa, .{ .quickpack_home = "relative/home" }, project) == .here);
+    const link = try std.fmt.allocPrint(gpa, "{s}/link", .{root});
+    defer gpa.free(link);
+    try std.testing.expectError(error.IsSymlink, projectFolder(gpa, .{ .home = home }, link));
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, home_path: []const u8, project_path: []const u8) !void {
+            try std.testing.expect(try hasManifest(a, project_path));
+            var found = try projectFolder(a, .{ .home = home_path }, home_path);
+            defer found.deinit(a);
+            try std.testing.expect(found.user != null);
+        }
+    }.body, .{ home, project });
     try std.testing.expect(runs >= 2);
 }
 

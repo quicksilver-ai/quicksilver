@@ -207,7 +207,7 @@ pub const rows = [_]Row{
                 .remover = "none: lookup lock check error mapping",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/lookup.zig", .decl = "errorHint" },
+                .site = .{ .path = "packages/quickpack/src/lookup.zig", .decl = "errorHintFor" },
                 .name = "NotInstalled",
                 .count = 1,
                 .reason = "formats CLI hint for error.NotInstalled",
@@ -581,7 +581,7 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "Generation.publishImpl" },
                 .name = "catch",
-                .count = 46,
+                .count = 27,
                 .reason = "publishImpl returns structured PublishResult carrying outcome and err instead of raw error union",
                 .remover = "none: PublishResult state-machine return convention",
             },
@@ -593,11 +593,18 @@ pub const rows = [_]Row{
                 .remover = "none: PublishResult state-machine return convention",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "Generation.publishImpl" },
+                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "StorePlace.trade" },
+                .name = "catch",
+                .count = 5,
+                .reason = "each error is returned in the Result, which says where the two folders are now",
+                .remover = "none: Result of the store owner",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "StorePlace.remove" },
                 .name = "switch_arm",
-                .count = 3,
-                .reason = "publishImpl maps post-rename inode states into PublishResult(.not_started/.committed/.recovery_required)",
-                .remover = "none: PublishResult state-machine return convention",
+                .count = 1,
+                .reason = "if the rename finds no space, the store is deleted where it is",
+                .remover = "none: removal on a full volume",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "Generation.setPin" },
@@ -714,7 +721,7 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "trashSlot" },
                 .name = "switch_arm",
-                .count = 2,
+                .count = 1,
                 .reason = "if the rename finds no space, the directory is deleted where it is",
                 .remover = "none: removal on a full volume",
             },
@@ -1199,6 +1206,13 @@ pub const rows = [_]Row{
                 .name = "catch",
                 .count = 1,
                 .reason = "#1628: a read-only or full disk is a note after the committed install; every other error propagates",
+                .remover = "none: edge of the optional store",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/global_store.zig", .decl = "TempFolder.open" },
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "the store only helps to clean up a temporary folder: without it the folder is in the temporary folder of the system; OutOfMemory propagates",
                 .remover = "none: edge of the optional store",
             },
             .{
