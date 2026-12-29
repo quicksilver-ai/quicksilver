@@ -31,22 +31,38 @@ class Install:
                "PATH": f"{work / 'bin'}:{os.environ['PATH']}", "CURL_PID": str(self.pid_file)}
         env.pop("QPK_RELEASE_KEY", None)
         before = stages(dest)
+        # In a process group of its own, as a job of a shell.
         self.run = subprocess.Popen(["sh", str(INSTALLER), "--version", "0.7.0", "--no-modify-path"], env=env,
-                                    stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                                    stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, preexec_fn=os.setpgrp)
         wait_for(self.pid_file.exists, "the installer did not start a download")
+        self.curl = int(self.pid_file.read_text())
         new = stages(dest) - before
         assert len(new) == 1, f"expected one new staging folder, found {new}"
         self.stage = new.pop()
 
+    def signal(self, number: int) -> None:
+        # As the terminal does it: to the whole group.
+        os.killpg(self.run.pid, number)
+
     def stop(self, number: int) -> tuple[int, str]:
-        self.run.send_signal(number)
+        self.signal(number)
         err = self.run.communicate(timeout=30)[1]
-        # After SIGKILL the stand-in for curl has no parent any more.
-        try:
-            os.kill(int(self.pid_file.read_text()), signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        curl_ran_on = state(self.curl) not in ("", "Z")
+        # Nothing else ends the stand-in for curl after SIGKILL.
+        if curl_ran_on:
+            os.kill(self.curl, signal.SIGKILL)
+        assert number == signal.SIGKILL or not curl_ran_on, f"{signal.Signals(number).name} left the download running"
         return self.run.returncode, err
+
+
+def state(pid: int) -> str:
+    """The first letter that ps shows, for example T for a stopped process, or nothing when there is none."""
+    if sys.platform != "linux":
+        return subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout[:1]
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0]
+    except (FileNotFoundError, ProcessLookupError):
+        return ""
 
 
 def stages(dest: Path) -> set[Path]:
@@ -54,8 +70,8 @@ def stages(dest: Path) -> set[Path]:
     return {p for p in dest.glob(".qpk-*") if p.is_dir() and p.name != ".qpk-generations"} if dest.is_dir() else set()
 
 
-def wait_for(done, problem: str) -> None:
-    for _ in range(600):
+def wait_for(done, problem: str, seconds: int = 30) -> None:
+    for _ in range(seconds * 20):
         if done():
             return
         time.sleep(0.05)
@@ -70,11 +86,33 @@ def recover(work: Path, dest: Path) -> str:
 
 
 def a_stop_signal_cleans_up(work: Path) -> None:
-    for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+    for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT):
         install = Install(work, work / f"dest-{number}")
         status, err = install.stop(number)
         assert not stages(install.dest), f"{number.name} left {stages(install.dest)}"
         assert status == 128 + number and "install-qpk.sh: stopped" in err, f"{number.name}: status {status}: {err}"
+
+
+def ctrl_z_also_stops_the_download(work: Path) -> None:
+    install = Install(work, work / "dest")
+    both = (install.run.pid, install.curl)
+    try:
+        for _ in range(2):
+            install.signal(signal.SIGTSTP)
+            wait_for(lambda: state(install.run.pid) == "T", "Ctrl-Z does not stop the installer", 5)
+            wait_for(lambda: state(install.curl) == "T", "Ctrl-Z does not stop the download", 5)
+            install.signal(signal.SIGCONT)
+            wait_for(lambda: "T" not in map(state, both), "the installer or the download does not go on", 5)
+        install.signal(signal.SIGTSTP)
+        wait_for(lambda: all(state(pid) == "T" for pid in both), "a third Ctrl-Z does not stop both", 5)
+        # What a stopped job gets when its terminal closes.
+        install.signal(signal.SIGHUP)
+        status, err = install.stop(signal.SIGCONT)
+        assert status == 128 + signal.SIGHUP and not stages(install.dest), f"status {status}, {stages(install.dest)}: {err}"
+    finally:
+        for pid in both:
+            if state(pid) not in ("", "Z"):
+                os.kill(pid, signal.SIGKILL)
 
 
 def the_next_run_cleans_up(work: Path) -> None:
@@ -134,11 +172,12 @@ def only_macos_programs(work: Path) -> None:
 
 
 def main() -> int:
-    # A shell starts background jobs, as test-qpk-projects.sh does, with SIGINT ignored, and the
-    # installer would inherit that. With a handler here, it starts with the default action.
+    # A shell starts background jobs, as test-qpk-projects.sh does, with SIGINT and SIGQUIT ignored,
+    # and the installer would inherit that.
     signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGQUIT, signal.SIG_DFL)
     red = 0
-    for case in (a_stop_signal_cleans_up, the_next_run_cleans_up, only_macos_programs):
+    for case in (a_stop_signal_cleans_up, ctrl_z_also_stops_the_download, the_next_run_cleans_up, only_macos_programs):
         work = Path(tempfile.mkdtemp(prefix="qpk-installer-stop."))
         try:
             (work / "bin").mkdir()
