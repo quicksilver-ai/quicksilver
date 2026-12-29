@@ -2251,6 +2251,46 @@ test "error-path: refuseHomeContents, refuseHomeFolder, putBackIfHome, swapBackI
             try std.testing.expect(try self.has(a, ".quickpack/store"));
         }
 
+        fn recoveryStoppedBeforeItsLook(self: *Self, a: Allocator) !void {
+            try self.crashAfterSwap(a);
+            var cfg = self.config();
+            cfg.verify_fn = verifyFails;
+            {
+                test_post_exchange_hook = makeHomeAfterSwapAndFail;
+                defer test_post_exchange_hook = null;
+                try std.testing.expectError(error.SyncFailed, Generation.recover(a, std.testing.io, cfg));
+            }
+            for (0..2) |_| try std.testing.expectError(error.QpkHomeInProject, Generation.recover(a, std.testing.io, cfg));
+            try std.testing.expect(try self.has(a, ".quickpack/store"));
+        }
+
+        /// The rollback of a first install was killed after it moved the new store into the history.
+        fn recoveryAfterAStoppedMoveBack(self: *Self, a: Allocator) !void {
+            const stage_dir = try self.stage(a);
+            {
+                var gen = try Generation.openWrite(a, std.testing.io, self.config());
+                defer gen.deinit();
+                const crashed = gen.publishWithHooks(stage_dir, .{ .replace = .{ .bytes = "keep" } }, .{ .on_crash_exchanged = abort });
+                try std.testing.expectEqual(Generation.Outcome.recovery_required, crashed.outcome);
+            }
+            try fsopen.renameAtZ(self.root_dir.fd, ".quickpack", fsopen.CWD, stage_dir);
+            try self.write(a, try std.fmt.allocPrint(a, "{s}/approvals", .{stage_dir[self.root.len + 1 ..]}), "token");
+            try std.testing.expectError(error.QpkHomeInProject, Generation.recover(a, std.testing.io, self.config()));
+            try std.testing.expect(try self.has(a, ".quickpack/approvals/token"));
+        }
+
+        /// The home goes back at once, not only when the next command recovers.
+        fn swapThatFailsLate(self: *Self, a: Allocator) !void {
+            try self.write(a, ".quickpack", "old");
+            test_post_exchange_hook = makeHomeAfterSwapAndFail;
+            defer test_post_exchange_hook = null;
+            const swap = try self.publish(a, .{});
+            try std.testing.expectEqual(@as(?anyerror, error.QpkHomeInProject), swap.err);
+            try std.testing.expectEqual(Generation.Outcome.not_started, swap.outcome);
+            try std.testing.expect(try self.has(a, ".quickpack/store"));
+            try std.testing.expect(!try self.has(a, ".qpk-history/pending"));
+        }
+
         fn swapWithoutLockThatFailsLate(self: *Self, a: Allocator) !void {
             try self.write(a, ".quickpack", "old");
             var gen = try Generation.openWrite(a, std.testing.io, self.config());
@@ -2305,6 +2345,9 @@ test "error-path: refuseHomeContents, refuseHomeFolder, putBackIfHome, swapBackI
         for ([_]struct { name: []const u8, run: *const fn (*HomeGuardProject, Allocator) anyerror!void }{
             .{ .name = "recovery of a good store", .run = HomeGuardProject.recoveryOfGoodStore },
             .{ .name = "recovery of a bad store", .run = HomeGuardProject.recoveryOfBadStore },
+            .{ .name = "recovery stopped before its look", .run = HomeGuardProject.recoveryStoppedBeforeItsLook },
+            .{ .name = "recovery after a stopped move back", .run = HomeGuardProject.recoveryAfterAStoppedMoveBack },
+            .{ .name = "swap that fails late", .run = HomeGuardProject.swapThatFailsLate },
             .{ .name = "swap without a lock that fails late", .run = HomeGuardProject.swapWithoutLockThatFailsLate },
             .{ .name = "clean looks before it changes anything", .run = HomeGuardProject.cleanLooksBeforeItChangesAnything },
             .{ .name = "delete on a full disk", .run = HomeGuardProject.deleteOnFullDisk },
