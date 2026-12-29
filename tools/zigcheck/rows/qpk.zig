@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Row family `qpk` (QPK-1, QPK-4, QPK-TARGET-1, QPK-LOCK-1, QPK-LOCK-2, QPK-LOCK-3, QPK-STORE-1, QPK-STORE-2, QPK-STORE-3, QPK-STORE-4, QPK-REUSE-1, QPK-ARGV-1, QPK-CMD-1, QPK-MANIFEST-1, QPK-MANIFEST-2, QPK-MANIFEST-3, QPK-PKG-MANIFEST-1, QPK-PKG-MANIFEST-2) and its tests.
+//! Row family `qpk` (QPK-1, QPK-4, QPK-TARGET-1, QPK-LOCK-1, QPK-LOCK-2, QPK-LOCK-3, QPK-STORE-1, QPK-STORE-2, QPK-STORE-3, QPK-STORE-4, QPK-STORE-5, QPK-REUSE-1, QPK-ARGV-1, QPK-CMD-1, QPK-MANIFEST-1, QPK-MANIFEST-2, QPK-MANIFEST-3, QPK-PKG-MANIFEST-1, QPK-PKG-MANIFEST-2) and its tests.
 
 const root = @import("../root.zig");
 const Row = root.Row;
@@ -410,17 +410,18 @@ pub const rows = [_]Row{
             },
         },
     },
-    // #2036: only these functions swap folders. Each swap of a project's store asks `refuseHomeFolder` first.
+    // #2036: only `StorePlace` takes the store of a project out of its place, because it looks for a qpk home
+    // before and after. The two folder helpers are its own.
     .{
         .id = "QPK-STORE-4",
         .added_by = "qpk-home-guard-2036",
         .scope = &.{"packages/quickpack/src/"},
         .owners = &.{
-            .{ .path = "packages/quickpack/src/activation.zig", .decl = "exchange" },
-            .{ .path = "packages/quickpack/src/activation.zig", .decl = "exchangeDurable" },
-            .{ .path = "packages/quickpack/src/activation.zig", .decl = "swapBackIfHome" },
-            .{ .path = "packages/quickpack/src/activation.zig", .decl = "recoverTransaction" },
-            .{ .path = "packages/quickpack/src/activation.zig", .decl = "Generation.publishImpl" },
+            .{ .path = "packages/quickpack/src/activation.zig", .decl = "swapStoreFolders" },
+            .{ .path = "packages/quickpack/src/activation.zig", .decl = "moveStoreFolder" },
+            .{ .path = "packages/quickpack/src/activation.zig", .decl = "StorePlace" },
+            .{ .path = "packages/quickpack/src/activation.zig", .decl = "StorePlace.trade" },
+            .{ .path = "packages/quickpack/src/activation.zig", .decl = "StorePlace.look" },
         },
         .allow = &.{
             .{
@@ -436,7 +437,34 @@ pub const rows = [_]Row{
             .names_only_in_owners = .{
                 .names = &.{
                     .{ .exact = "exchangeZ" },
-                    .{ .exact = "exchangeDurable" },
+                    .{ .exact = "swapStoreFolders" },
+                    .{ .exact = "moveStoreFolder" },
+                },
+            },
+        },
+    },
+    // #2036: a plain rename could take the store out of its place too. So in the file that knows where the store
+    // is, each function that renames is listed: what it renames is a file, a link, a history folder, or the store
+    // through `StorePlace`.
+    .{
+        .id = "QPK-STORE-5",
+        .added_by = "qpk-home-guard-2036",
+        .scope = &.{"packages/quickpack/src/activation.zig"},
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/activation.zig", .decl = "moveFileDurable" },
+            .{ .path = "packages/quickpack/src/activation.zig", .decl = "replaceSymlinkDurable" },
+            .{ .path = "packages/quickpack/src/activation.zig", .decl = "moveStoreFolder" },
+            .{ .path = "packages/quickpack/src/activation.zig", .decl = "moveIntoHistory" },
+            .{ .path = "packages/quickpack/src/activation.zig", .decl = "putBackIfHome" },
+            .{ .path = "packages/quickpack/src/activation.zig", .decl = "Generation.finishTemp" },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "renameAtZ" },
+                    .{ .exact = "renameExclusiveAtZ" },
+                    .{ .exact = "moveAsideAt" },
                 },
             },
         },
@@ -581,12 +609,20 @@ pub const rows = [_]Row{
         .added_by = "manifest-reads-back-2054",
         .scope = &.{ "packages/quickpack/src/main.zig", "packages/quickpack/src/project_init.zig" },
         .include_tests = false,
-        .allow = &.{.{
-            .site = .{ .path = "packages/quickpack/src/project_init.zig", .decl = "renderInitManifestAlloc" },
-            .name = "fileTextAlloc",
-            .reason = "writes a new file",
-            .remover = "none: there is no text to keep",
-        }},
+        .allow = &.{
+            .{
+                .site = .{ .path = "packages/quickpack/src/project_init.zig", .decl = "renderInitManifestAlloc" },
+                .name = "fileTextAlloc",
+                .reason = "writes a new file",
+                .remover = "none: there is no text to keep",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdAdapt" },
+                .name = "fileTextAlloc",
+                .reason = "writes a new file",
+                .remover = "none: there is no text to keep",
+            },
+        },
         .rule = .{ .names_only_in_owners = .{ .names = &.{ .{ .exact = "serialize" }, .{ .exact = "fileTextAlloc" } } } },
     },
     // #2054: only `manifest_edit.write` puts a new text into a project's `quickpack.yaml`.
@@ -613,12 +649,6 @@ pub const rows = [_]Row{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdInit" },
                 .name = "replaceFile",
                 .reason = "`qpk init --force`: the person asks for a new file",
-                .remover = "none: there is no text to keep",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/adapter.zig", .decl = "writeStandaloneManifest" },
-                .name = "replaceFile",
-                .reason = "`qpk adapt --write` over an old file: the person asks for a new one",
                 .remover = "none: there is no text to keep",
             },
         },
@@ -1123,25 +1153,31 @@ test "QPK-PKG-MANIFEST-1/2: another file cannot choose which manifest of a packa
     }
 }
 
-test "QPK-STORE-4: a swap of folders is refused outside its owners" {
+test "QPK-STORE-4/5: only StorePlace takes the store out of its place" {
     const std = @import("std");
     const zc = @import("../root.zig");
     const th = @import("../tests.zig");
     const a = std.testing.allocator;
-    var row = th.findLiveRow("QPK-STORE-4") orelse return error.MissingRow;
-    // Entries for files that this test does not read count as stale.
-    row.owners = &.{};
-    row.allow = &.{};
-    const single = [_]zc.Row{row};
-    for ([_][]const u8{
-        "fn f(fs: anytype, x: anytype, y: anytype) !void { try fs.exchangeZ(x, y); }\n",
-        "fn f(act: anytype, a: anytype, x: anytype, y: anytype) !void { try act.exchangeDurable(a, x, y); }\n",
+    const history = "packages/quickpack/src/history.zig";
+    const activation = "packages/quickpack/src/activation.zig";
+    for ([_][3][]const u8{
+        .{ "QPK-STORE-4", history, "fn f(fs: anytype, x: anytype, y: anytype) !void { try fs.exchangeZ(x, y); }\n" },
+        .{ "QPK-STORE-4", activation, "fn f(a: anytype, x: anytype, y: anytype) !void { try swapStoreFolders(a, x, y); }\n" },
+        .{ "QPK-STORE-4", activation, "fn f(a: anytype, x: anytype, y: anytype) !void { try moveStoreFolder(a, x, y); }\n" },
+        .{ "QPK-STORE-5", activation, "fn f(fs: anytype, d: anytype, x: anytype, y: anytype) !void { try fs.renameAtZ(d, x, d, y); }\n" },
+        .{ "QPK-STORE-5", activation, "fn f(fs: anytype, d: anytype, x: anytype, y: anytype) !void { _ = try fs.renameExclusiveAtZ(d, x, d, y); }\n" },
+        .{ "QPK-STORE-5", activation, "fn f(fs: anytype, a: anytype, d: anytype, x: anytype) !void { _ = try fs.moveAsideAt(a, d, x, d, \"x-\"); }\n" },
     }) |planted| {
-        try th.expectCleanParse(a, planted);
-        var r = try zc.checkSource(a, "packages/quickpack/src/history.zig", planted, &single, th.NO_ALLOW);
+        var row = th.findLiveRow(planted[0]) orelse return error.MissingRow;
+        // Entries for files that this test does not read count as stale.
+        row.owners = &.{};
+        row.allow = &.{};
+        const single = [_]zc.Row{row};
+        try th.expectCleanParse(a, planted[2]);
+        var r = try zc.checkSource(a, planted[1], planted[2], &single, th.NO_ALLOW);
         defer r.deinit(a);
         try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
-        try std.testing.expectEqualStrings("QPK-STORE-4", r.findings.items[0].row_id);
+        try std.testing.expectEqualStrings(planted[0], r.findings.items[0].row_id);
     }
 }
 
