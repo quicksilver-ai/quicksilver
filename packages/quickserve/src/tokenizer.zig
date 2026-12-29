@@ -502,6 +502,80 @@ pub const TemplateStatus = union(enum) {
     unavailable,
 };
 
+/// The start line and the answer to a chat request when there is no template.
+pub const NO_CHAT_TEMPLATE = "the model has no chat template (looked for chat_template.jinja, 'chat_template' in tokenizer_config.json and the metadata of a GGUF); pass --chat-template <file>, or use /v1/completions";
+
+/// The one place that decides which chat templates qsrv uses (#2079): the file or the variant that the user names, else
+/// those of the model directory, else none. There is no built-in template.
+pub const ChatTemplates = struct {
+    default: ?qt.Template = null,
+    /// For requests with tools, if the model directory has one of its own for them.
+    tool_use: ?qt.Template = null,
+
+    pub const OpenResult = union(enum) {
+        ok: ChatTemplates,
+        failed: Failure,
+    };
+
+    /// What failed, for the user. A text that is too long is cut.
+    pub const Failure = struct {
+        buf: [2048]u8 = undefined,
+        len: usize = 0,
+
+        pub fn message(self: *const Failure) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
+
+    /// qsrv must not start with another template than the one that the user means, so every error is a failure and only
+    /// a model directory without a template gives none.
+    pub fn open(allocator: Allocator, model_dir: []const u8, file: ?[]const u8, variant: ?[]const u8) OpenResult {
+        if (file) |path| {
+            const tpl = qt.Template.openFileForModelDir(allocator, path, model_dir) catch |err|
+                return failure(err, "failed to open --chat-template '{s}'", .{path});
+            return .{ .ok = .{ .default = tpl } };
+        }
+        if (variant) |name| {
+            const tpl = qt.Template.openModelDir(allocator, model_dir, name) catch |err|
+                return failure(err, "failed to open chat template variant '{s}' from '{s}'", .{ name, model_dir });
+            return .{ .ok = .{ .default = tpl } };
+        }
+        var self: ChatTemplates = .{};
+        self.default = qt.Template.openModelDir(allocator, model_dir, null) catch |err| switch (err) {
+            error.TemplateNotFound => return .{ .ok = self },
+            else => return failure(err, "failed to open chat template from '{s}'", .{model_dir}),
+        };
+        self.tool_use = qt.Template.openModelDir(allocator, model_dir, "tool_use") catch |err| switch (err) {
+            error.TemplateNotFound => null,
+            else => {
+                defer self.deinit();
+                return failure(err, "failed to load tool_use chat template from '{s}'", .{model_dir});
+            },
+        };
+        return .{ .ok = self };
+    }
+
+    pub fn deinit(self: *ChatTemplates) void {
+        if (self.default) |*t| t.deinit();
+        if (self.tool_use) |*t| t.deinit();
+        self.* = .{};
+    }
+
+    /// Points into `self`. Null if there is no template.
+    pub fn chatTemplate(self: *const ChatTemplates) ?ChatTemplate {
+        return .initQuicktok(if (self.default) |*t| t else return null, if (self.tool_use) |*t| t else null);
+    }
+
+    fn failure(err: anyerror, comptime what: []const u8, args: anytype) OpenResult {
+        var out: Failure = .{};
+        var w = std.Io.Writer.fixed(&out.buf);
+        // The buffer keeps what fits.
+        w.print(what ++ " ({s}): {s}", args ++ .{ @errorName(err), qt.diag.slice() }) catch {};
+        out.len = w.end;
+        return .{ .failed = out };
+    }
+};
+
 fn dirHasRegularFile(allocator: Allocator, dir_path: []const u8, name: []const u8) bool {
     var dir = fsopen.openDir(allocator, fsopen.CWD, dir_path, .{
         .source = .typed,
@@ -536,9 +610,7 @@ pub fn formatOpenModelDirErrorAlloc(
         return std.fmt.allocPrint(allocator, "qsrv: model directory '{s}' does not exist.", .{model_dir});
     }
     if ((err == error.NotFound or err == error.FileNotFound) and !dirHasRegularFile(allocator, model_dir, "tokenizer.json")) {
-        const alt_name: ?[]const u8 = if (dirHasRegularFile(allocator, model_dir, "tiktoken.model"))
-            "tiktoken.model"
-        else if (dirHasRegularFile(allocator, model_dir, "tokenizer.model"))
+        const alt_name: ?[]const u8 = if (dirHasRegularFile(allocator, model_dir, "tokenizer.model"))
             "tokenizer.model"
         else
             null;

@@ -7,7 +7,7 @@ quickserve is a server for language models, and `qsrv` is its command. It loads 
 Use it to serve a model on your own machine. You need two things:
 
 - An **engine**: the shared library that runs the model on your GPU.
-- A **weight pack**: a folder with the weights of the model, its `tokenizer.json` and usually a chat template.
+- A **weight pack**: a folder with the weights of the model, its `tokenizer.json` and usually a chat template. Instead of `tokenizer.json` it can have `tiktoken.model`, if `tokenizer_config.json` beside it has `pretokenize_regex` and `added_tokens_decoder`.
 
 Do not use it in these cases:
 
@@ -141,6 +141,8 @@ When the server does not start:
 | `port 8080 is already in use …` | Stop the other server, or pass `--port <port>`. If you have just stopped a `qsrv`, try again after about 30 seconds. |
 | `no --model specified and no '.quickpack/' store found` | Pass `--model <dir>`, or start `qsrv` in a `qpk` project. |
 | `weight directory '…' is missing tokenizer.json` | Add the file `tokenizer.json` of the model to the weight pack. |
+| `tiktoken.model needs …` | `tokenizer_config.json` does not say how to use `tiktoken.model`. Add the `tokenizer.json` of the model to the weight pack. |
+| `the model has no chat template …` | `qsrv` runs, but chat requests get the status 501. Start it with `--chat-template <file>`, or use `/v1/completions`. |
 | `unknown engine option "…"; the engine accepts: …`, `engine option "…" must be …` | Correct the option. The end of the message says which recipe or option set it. |
 | `engine '…' has an invalid option list …` | The engine library is faulty. Report it to its author. |
 | `qs_engine_v2: unsupported Open.options_json key` | The engine has no option of that name. Remove it from `--engine-options`, or from `engine_options` in the recipe. |

@@ -25,15 +25,18 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import importlib.metadata
 import json
 import os
+import random
 import re
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import types
 from datetime import datetime, timezone
 
 import coverage
@@ -345,6 +348,37 @@ SPECIAL_TOKEN_KEYS = (
 
 FIXED_NOW_UNIX = 1700000000  # 2023-11-14T22:13:20Z
 
+# A pack whose tokenizer is tiktoken.model, with the reference tokenizer as Python code beside it (#2079).
+TIKTOKEN_PACK = {
+    "name": "qwen4-35b-a3b-oq4e",
+    "repo_id": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+    "revision": "b2ba2a33a33b9885ec2795ad418bcf54735499d1",
+    "module": "tokenization_qwen4",
+    "class": "Qwen4Tokenizer",
+    "sha256": {
+        "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+        "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+        "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+        "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+    },
+}
+# The files that qsrv reads.
+TIKTOKEN_PACK_FILES = ("tiktoken.model", "tokenizer_config.json")
+
+TIKTOKEN_TEXTS = [
+    "Hello world! It's 12:34, and we'll see what they've done.",
+    "def add(a, b):\n    return a + b  # 1234567890\n\n\n\tprint(add(1, 2))\r\n",
+    "  leading,   inner  and trailing spaces   \n \n\n",
+    "Việt Nam, Zürich, naïve café, Ελλάδα, Россия, 日本語の文章, 한국어, العربية, हिन्दी",
+    # The same words with combining marks: the reference does not normalize the text.
+    "Vie\u0323\u0302t Nam, Zu\u0308rich, nai\u0308ve cafe\u0301, \u1112\u1161\u11ab\u1100\u116e\u11a8, \u212b, \ufb01",
+    "\"])\u064e\u0628 ();\u0e31\u0e19 //\u0bbe\u0b95",
+    "😀👍🏽👨‍👩‍👧‍👦 🇯🇵 ﷽ \u200b\u00a0\u3000|",
+    "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\nplan\n</think>\n\nok<|im_end|>",
+    "<tool_call>\n<function=get>\n<parameter=q>\nx\n</parameter>\n</function>\n</tool_call>",
+    "{\"key\": [1, 2.5, null, true], \"path\": \"C:\\\\dir\\\\file.txt\", \"url\": \"https://example.com/a?b=c&d=%20\"}",
+]
+
 
 class QtDriver:
     """NDJSON subprocess client for `zig-out/bin/quicktok-golden-driver`."""
@@ -527,7 +561,7 @@ def fetch_model_dir(m: dict, cache_dir: str | None, offline: bool, extra_files: 
             local_files_only=offline,
         )
         paths[fname] = p
-    return os.path.dirname(paths["tokenizer.json"])
+    return os.path.dirname(paths["tokenizer_config.json"])
 
 
 def convert_vocab_only_gguf(llama_cpp_dir: str, hf_dir: str, out_gguf: str) -> None:
@@ -814,6 +848,80 @@ def build_chat_cases() -> list[tuple[str, dict]]:
     ]
 
 
+def load_tiktoken_reference(model_dir: str):
+    """The pack's own tokenizer class (#2079). Its files run only if they are the pinned ones."""
+    wrong = []
+    for fname, expected in TIKTOKEN_PACK["sha256"].items():
+        with open(os.path.join(model_dir, fname), "rb") as f:
+            actual = hashlib.sha256(f.read()).hexdigest()
+        if actual != expected:
+            wrong.append(f"{fname}: got {actual}, expected {expected}")
+    if wrong:
+        raise AssertionError("tiktoken pack sha256 mismatch: " + "; ".join(wrong))
+    # `tokenization_qwen4.py` imports the file beside it, so both need a package.
+    package = types.ModuleType("quicktok_tiktoken_pack")
+    package.__path__ = [model_dir]
+    sys.modules[package.__name__] = package
+    module = importlib.import_module(f"{package.__name__}.{TIKTOKEN_PACK['module']}")
+    return getattr(module, TIKTOKEN_PACK["class"]).from_pretrained(model_dir)
+
+
+def verify_tiktoken_pack(qt: QtDriver, model_dir: str, unicode_chunks: list[str]) -> dict:
+    """Same token ids as the pack's own tokenizer, from `tiktoken.model` and `tokenizer_config.json`."""
+    name = TIKTOKEN_PACK["name"]
+    print(f"\n=== {name} (tiktoken.model) ===")
+    ref = load_tiktoken_reference(model_dir)
+    qt.open_tokenizer(model_dir)
+    if qt.vocab_size(False) != ref.num_base_tokens:
+        raise AssertionError(f"{name}: {qt.vocab_size(False)} base tokens, expected {ref.num_base_tokens}")
+
+    def same(text: str, special: bool) -> list[int]:
+        want = ref.tokenize_segment(text, allow_special=special)
+        got = qt.encode(text, False, not special)
+        if got != want:
+            raise AssertionError(f"{name} (special={special}) mismatch on {text!r}:\n  reference={want}\n  quicktok={got}")
+        return got
+
+    chunk_shas = [hash_u32_le_hex(same(chunk, True)) for chunk in unicode_chunks]
+    print(f"  [PASS] 1,112,064 Unicode scalar sweep ({len(chunk_shas)} chunks, 0 diffs)")
+
+    encode_goldens = []
+    for text in TIKTOKEN_TEXTS:
+        for special in (True, False):
+            encode_goldens.append({
+                "text": text,
+                "add_special_tokens": False,
+                "encode_special_tokens": not special,
+                "ids": same(text, special),
+            })
+    for token_id, content in sorted((i, c) for c, i in ref.special_tokens.items() if not c.startswith("<|reserved_token_")):
+        if same(f"a{content}b", True).count(token_id) != 1:
+            raise AssertionError(f"{name}: special token {content!r} is not id {token_id}")
+    print(f"  [PASS] {len(TIKTOKEN_TEXTS)} texts with and without special tokens, and every named special token (0 diffs)")
+
+    # Texts of random vocabulary entries reach far more merges than natural text.
+    rng = random.Random(2079)
+    for _ in range(3000):
+        ids = [rng.randrange(ref.num_base_tokens) for _ in range(rng.randrange(1, 40))]
+        same(b"".join(ref.model.decode_single_token_bytes(i) for i in ids).decode("utf-8", "ignore"), False)
+    print("  [PASS] 3000 texts of random vocabulary entries (0 diffs)")
+
+    stream_goldens = []
+    for text in TIKTOKEN_TEXTS:
+        ids = ref.tokenize_segment(text, allow_special=True)
+        deltas = qt.decode_stream_steps(ids, False)
+        if not text == ref.decode(ids) == qt.decode(ids, False) == "".join(deltas):
+            raise AssertionError(f"{name}: {text!r} does not come back from its ids")
+        stream_goldens.append({"skip_special_tokens": False, "ids": ids, "deltas": deltas})
+    print("  [PASS] decode and DecodeStream give the text back (0 diffs)")
+    return {
+        "name": name,
+        "encode_cases": encode_goldens,
+        "decode_stream_cases": stream_goldens,
+        "unicode_chunk_sha256s": chunk_shas,
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Verify pure-Zig quicktok against HF tokenizers & transformers goldens")
     ap.add_argument("--driver", required=True, help="Path to built quicktok-golden-driver executable")
@@ -821,11 +929,16 @@ def main() -> int:
     ap.add_argument("--offline", action="store_true", help="Require all HF files to already exist in cache")
     ap.add_argument("--export-zig-dir", default=None, help="Write self-contained golden bundle for Zig quicktok-golden-test replay")
     ap.add_argument("--llama-cpp-dir", default=None, help="Path to pinned llama.cpp checkout containing convert_hf_to_gguf.py for --vocab-only GGUF parity")
+    ap.add_argument("--only-tiktoken-dir", default=None, help="Check only the tiktoken pack, from this local folder")
     args = ap.parse_args()
 
     verify_python_versions()
     qt = QtDriver(args.driver)
     try:
+        if args.only_tiktoken_dir:
+            verify_tiktoken_pack(qt, os.path.abspath(args.only_tiktoken_dir), build_unicode_chunks())
+            return 0
+
         refusal_goldens = verify_d10_request_refusals(qt)
 
         unicode_chunks = build_unicode_chunks()
@@ -875,6 +988,8 @@ def main() -> int:
                 "<s>[INST] hello [/INST]</s>",
                 "<think>reasoning</think> answer",
                 "plain text with emoji 😀👍🏽 and Việt Nam 日本語",
+                # Combining marks after two or more punctuation characters start a new word.
+                "\"])\u064e\u0628 ();\u0e31\u0e19 //\u0bbe\u0b95",
             ]
             for add_sp in (False, True):
                 for enc_sp in (False, True):
@@ -1162,11 +1277,19 @@ def main() -> int:
                 model_entry["gguf_model_dir"] = exported_gguf_dir
             manifest_models.append(model_entry)
 
+        pack_dir = fetch_model_dir({**TIKTOKEN_PACK, "files": list(TIKTOKEN_PACK["sha256"])}, args.cache_dir, args.offline)
+        tiktoken_entry = verify_tiktoken_pack(qt, pack_dir, unicode_chunks)
+
         if args.export_zig_dir:
             os.makedirs(args.export_zig_dir, exist_ok=True)
+            tiktoken_entry["model_dir"] = os.path.join("models", TIKTOKEN_PACK["name"])
+            dst_dir = os.path.join(args.export_zig_dir, tiktoken_entry["model_dir"])
+            os.makedirs(dst_dir, exist_ok=True)
+            for fname in TIKTOKEN_PACK_FILES:
+                shutil.copy2(os.path.join(pack_dir, fname), os.path.join(dst_dir, fname))
             out_path = os.path.join(args.export_zig_dir, "golden_manifest.json")
             with open(out_path, "w", encoding="utf-8") as f:
-                json.dump({"models": manifest_models, "refusal_cases": refusal_goldens}, f, ensure_ascii=False)
+                json.dump({"models": manifest_models, "tiktoken_model": tiktoken_entry, "refusal_cases": refusal_goldens}, f, ensure_ascii=False)
             print(f"\nWrote Zig golden bundle: {out_path}")
 
         print("\nALL QUICKTOK GOLDEN CHECKS PASSED")

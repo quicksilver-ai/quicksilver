@@ -2941,6 +2941,100 @@ test "quicktok (#1880): a model file that cannot be used is named with the reaso
     }
 }
 
+const TIKTOKEN_CONFIG =
+    \\{"pretokenize_regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+    \\"added_tokens_decoder":{
+    \\"261":{"content":"<|im_end|>","lstrip":false,"normalized":false,"rstrip":false,"single_word":false,"special":true},
+    \\"262":{"content":"<note>","lstrip":false,"normalized":false,"rstrip":false,"single_word":false,"special":false}}}
+;
+
+/// An Arabic vowel sign and a letter: one word for the split regex.
+const MARK_AND_LETTER = "\u{064E}\u{0628}";
+
+/// A rank file with every byte (id = byte), then "ab", "abc", "bca", "])" and `MARK_AND_LETTER`.
+fn tiktokenRanksAlloc(gpa: std.mem.Allocator) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    for (0..256) |b| try out.print(gpa, "{b64} {d}\n", .{ &[_]u8{@intCast(b)}, b });
+    for ([_][]const u8{ "ab", "abc", "bca", "])", MARK_AND_LETTER }, 256..) |t, rank| try out.print(gpa, "{b64} {d}\n", .{ t, rank });
+    return out.toOwnedSlice(gpa);
+}
+
+test "quicktok (#2079): a directory with tiktoken.model gives the ids of tiktoken" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const ranks = try tiktokenRanksAlloc(gpa);
+    defer gpa.free(ranks);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "tiktoken.model", .data = ranks });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = TIKTOKEN_CONFIG });
+    const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+
+    var tok = try qt.Tokenizer.openModelDir(io, gpa, path);
+    defer tok.deinit();
+    try std.testing.expectEqual(@as(u32, 261), tok.vocabSize(false));
+    try std.testing.expectEqual(@as(u32, 263), tok.vocabSize(true));
+    for ([_]struct { text: []const u8, ids: []const u32, plain: bool = false }{
+        .{ .text = "abcab", .ids = &.{ 257, 256 } },
+        // No merge leads to "bca", but tiktoken takes a piece that is a token as it is.
+        .{ .text = "bca", .ids = &.{258} },
+        // "e" and a combining accent stay two characters: tiktoken does not normalize the text.
+        .{ .text = "e\xcc\x81", .ids = &.{ 'e', 0xcc, 0x81 } },
+        .{ .text = "\xc3\xa9", .ids = &.{ 0xc3, 0xa9 } },
+        // Punctuation ends before a combining mark, also after its first character.
+        .{ .text = "])" ++ MARK_AND_LETTER, .ids = &.{ 259, 260 } },
+        .{ .text = "a<|im_end|><note>", .ids = &.{ 'a', 261, 262 } },
+        .{ .text = "<|im_end|>", .ids = &.{ '<', '|', 'i', 'm', '_', 'e', 'n', 'd', '|', '>' }, .plain = true },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c.text});
+        const ids = try tok.encodeAlloc(gpa, c.text, .{ .add_special_tokens = false, .encode_special_tokens = c.plain });
+        defer gpa.free(ids);
+        try std.testing.expectEqualSlices(u32, c.ids, ids);
+        const text = try tok.decodeAlloc(gpa, ids, false);
+        defer gpa.free(text);
+        try std.testing.expectEqualStrings(c.text, text);
+    }
+
+    // `tokenizer.json` wins if both are there.
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = SYNTHETIC_BPE_SPECIAL_JSON });
+    var hf = try qt.Tokenizer.openModelDir(io, gpa, path);
+    defer hf.deinit();
+    try std.testing.expect(hf.vocabSize(true) != 263);
+}
+
+test "quicktok (#2079): a tiktoken.model that cannot be used exactly is refused with the reason" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const ranks = try tiktokenRanksAlloc(gpa);
+    defer gpa.free(ranks);
+    for ([_]struct { config: ?[]const u8 = TIKTOKEN_CONFIG, replace: [2][]const u8 = .{ "", "" }, ranks: ?[]const u8 = null, err: anyerror, want: []const u8 }{
+        .{ .config = null, .err = error.UnsupportedFeature, .want = "'pretokenize_regex' in tokenizer_config.json" },
+        .{ .replace = .{ "pretokenize_regex", "other_key" }, .err = error.UnsupportedFeature, .want = "'pretokenize_regex' in tokenizer_config.json" },
+        .{ .replace = .{ "(?i:'s", "(?i:'z" }, .err = error.UnsupportedFeature, .want = "unsupported Split pre_tokenizer regex" },
+        .{ .replace = .{ "added_tokens_decoder", "other_key" }, .err = error.UnsupportedFeature, .want = "'added_tokens_decoder' in tokenizer_config.json" },
+        .{ .replace = .{ "\"262\"", "\"x\"" }, .err = error.LoadFailed, .want = "entry 'x'" },
+        .{ .replace = .{ "\"lstrip\":false", "\"lstrip\":true" }, .err = error.LoadFailed, .want = "unsupported added_tokens flag: lstrip" },
+        .{ .ranks = "YQ== 0\nYg== 2\n", .err = error.LoadFailed, .want = "tiktoken.model is malformed" },
+        .{ .ranks = "not base64\n", .err = error.LoadFailed, .want = "tiktoken.model is malformed" },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c.want});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "tiktoken.model", .data = c.ranks orelse ranks });
+        if (c.config) |config| {
+            const text = if (c.replace[0].len == 0) try gpa.dupe(u8, config) else try std.mem.replaceOwned(u8, gpa, config, c.replace[0], c.replace[1]);
+            defer gpa.free(text);
+            try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = text });
+        }
+        const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(path);
+        try std.testing.expectError(c.err, qt.Tokenizer.openModelDir(io, gpa, path));
+        try expectLastError(c.want);
+    }
+}
+
 test "quicktok (#1799): a directory with its own template ignores the GGUF files beside it" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

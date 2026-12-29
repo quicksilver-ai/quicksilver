@@ -2129,6 +2129,7 @@ test "http: /v1/chat/completions host-owned ChatTemplate (sampling, SSE, non-str
         defer r.deinit(gpa);
         try std.testing.expectEqual(@as(u16, 501), r.status);
         try std.testing.expect(std.mem.indexOf(u8, r.body, "template_engine_unavailable") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "pass --chat-template <file>") != null);
 
         var r_comp = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"no-tmpl-model\",\"prompt\":\"hi\"}", null);
         defer r_comp.deinit(gpa);

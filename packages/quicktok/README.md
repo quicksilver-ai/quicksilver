@@ -2,7 +2,7 @@
 
 quicktok turns text into the token numbers that a language model reads, and turns numbers back into text. It also turns a chat into the exact prompt text that a model expects.
 
-It reads the files that come with a Hugging Face model: `tokenizer.json`, the chat template, and the settings files beside them.
+It reads the files that come with a Hugging Face model: `tokenizer.json` or `tiktoken.model`, the chat template, and the settings files beside them.
 
 ## When to use it
 
@@ -101,6 +101,12 @@ The two switches of `EncodeOptions`:
 
 quicktok refuses a `tokenizer.json` of more than 64 MiB and a template of more than 1 MiB. It ignores the settings for truncation and padding in `tokenizer.json`.
 
+### tiktoken.model
+
+Without a `tokenizer.json`, `Tokenizer.openModelDir` reads `tiktoken.model` (at most 32 MiB). `tokenizer_config.json` must have the split regex (`pretokenize_regex`, one of those that quicktok supports) and the special tokens (`added_tokens_decoder`). quicktok refuses a folder without them, because a guess gives wrong token IDs without an error. The text is not normalized, as in tiktoken.
+
+quicktok knows only the special tokens that `added_tokens_decoder` names. The tokenizer of Qwen4 also has the names `<|reserved_token_N|>` for the IDs after them; these come from its Python code, and quicktok treats them as plain text.
+
 ### Tool-call parsing rules and limits
 
 `parseToolCallsFromContentAlloc` returns a tool call only when its name and arguments were read to completion (`whole` or `repaired`, or `open` for an unclosed parameter-list format when the model ended generation naturally rather than via `max_tokens` or a client `stop` string). Cut or unreadable calls — including arguments nested deeper than 128 container levels — are never handed out as tool calls; their text stays in `content` in source order with the true `finish_reason`.
@@ -110,10 +116,10 @@ quicktok refuses a `tokenizer.json` of more than 64 MiB and a template of more t
 
 ### GGUF metadata loading
 
-When `tokenizer.json` or a chat template file is absent from `model_dir`, `Tokenizer.openModelDir` and `Template.openModelDir` fall back to reading `tokenizer.ggml.*` and `tokenizer.chat_template` (plus `tokenizer.chat_template.<variant>`) directly from the directory's `.gguf` file via `quickformats.GgufFile` (metadata-only parse capped at 64 MiB / 65,536 KV entries / 1,048,576 vocab tokens; synthesized JSON capped at 64 MiB). Direct single-file entrypoints (`openGgufBytes`, `openGgufFile`) are also provided. `mmproj` files and hidden dotfiles are skipped; multi-shard sets (`<stem>-00001-of-0000N.gguf`) pick shard 1 and fail with its name if it is missing, while multiple unrelated `.gguf` files fail closed.
+When `model_dir` has no `tokenizer.json` and no `tiktoken.model`, or no chat template file, `Tokenizer.openModelDir` and `Template.openModelDir` fall back to reading `tokenizer.ggml.*` and `tokenizer.chat_template` (plus `tokenizer.chat_template.<variant>`) directly from the directory's `.gguf` file via `quickformats.GgufFile` (metadata-only parse capped at 64 MiB / 65,536 KV entries / 1,048,576 vocab tokens; synthesized JSON capped at 64 MiB). Direct single-file entrypoints (`openGgufBytes`, `openGgufFile`) are also provided. `mmproj` files and hidden dotfiles are skipped; multi-shard sets (`<stem>-00001-of-0000N.gguf`) pick shard 1 and fail with its name if it is missing, while multiple unrelated `.gguf` files fail closed.
 
 If the directory holds both kinds of files, one rule decides for each fact:
-- **Tokenizer:** `tokenizer.json`, else the GGUF.
+- **Tokenizer:** `tokenizer.json`, else `tiktoken.model`, else the GGUF.
 - **Chat templates:** if there is any Hugging Face template, all of them come from there, named ones such as `tool_use` too. Else all come from the GGUF.
 - **Special tokens for the template:** `tokenizer_config.json` and `special_tokens_map.json`. If they give none, or if the template came from the GGUF, the GGUF fills in the missing ones.
 
