@@ -635,6 +635,20 @@ pub const rows = [_]Row{
                 .remover = "none: test-only helper",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/tools_tests.zig", .decl = "SteppedGit.write" },
+                .name = "writeFile",
+                .count = 2,
+                .reason = "test helper outside test block in test suite file",
+                .remover = "none: test-only helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/tools_tests.zig", .decl = "SteppedGit.follow" },
+                .name = "readFileAlloc",
+                .count = 1,
+                .reason = "test helper outside test block in test suite file",
+                .remover = "none: test-only helper",
+            },
+            .{
                 .site = .{ .path = "tests/abi_facts_tests.zig", .decl = "readManifestVersion" },
                 .name = "readFileAlloc",
                 .count = 1,
@@ -843,6 +857,13 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/patcher_table_test.zig", .decl = "dirHasAnyEntry" },
                 .name = "openDir",
+                .count = 1,
+                .reason = "test helper outside test block in test suite file",
+                .remover = "none: test-only helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/tools_tests.zig", .decl = "SteppedGit.follow" },
+                .name = "openFile",
                 .count = 1,
                 .reason = "test helper outside test block in test suite file",
                 .remover = "none: test-only helper",
@@ -2283,6 +2304,14 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/tools_tests.zig", .decl = "writeExecScript" },
                 .name = "std.Io.Dir",
+                .count = 1,
+                .allow_type = true,
+                .reason = "test helper outside test block in test suite file",
+                .remover = "none: test-only helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/tools_tests.zig", .decl = "SteppedGit" },
+                .name = "std.testing.TmpDir",
                 .count = 1,
                 .allow_type = true,
                 .reason = "test helper outside test block in test suite file",
