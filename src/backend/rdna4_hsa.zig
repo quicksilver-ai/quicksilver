@@ -2411,6 +2411,7 @@ const MockHsaState = struct {
     sig_destroys: u32 = 0,
     sig_resets: u32 = 0,
     wait_calls: u32 = 0,
+    on_wait: ?*const fn () void = null,
     doorbell_rings: u32 = 0,
     last_doorbell_val: i64 = -1,
     write_index: u64 = 0,
@@ -2751,6 +2752,7 @@ const MockHsaState = struct {
     }
     fn mSigWait(_: hsa.Signal, _: hsa.SignalCondition, _: i64, _: u64, _: hsa.WaitState) callconv(.c) i64 {
         current.wait_calls += 1;
+        if (current.on_wait) |hook| hook();
         if (current.spurious_wait_returns > 0) {
             current.spurious_wait_returns -= 1;
             return 1;
@@ -4951,4 +4953,269 @@ test "rdna4_hsa aql locking T6: T1 holds streaming B open on stream 1 while T2 s
     try std.testing.expect(w.ok.load(.acquire));
 
     _ = try cmdCommitAndWait(c1, 0);
+}
+
+// ============================================================================
+// Command life (#2116, #2100, #2099): a command whose packets reached the queue ends only after the
+// GPU is proven done with it, or as `-2` with its buffers still reserved.
+// ============================================================================
+
+const life = struct {
+    const encoder = @import("../encoder.zig");
+    const lifecycle = @import("../lifecycle/hold.zig");
+    const Ledger = @import("../device_facts.zig").MemoryLedger;
+
+    fn onDrop(_: *lifecycle.Hold) void {}
+
+    /// One bound resource on the queue of `stream`, as the core keeps it.
+    const Core = struct {
+        ledger: Ledger = undefined,
+        hc: *lifecycle.HoldContext = undefined,
+        hold: lifecycle.Hold = undefined,
+        stream: H = undefined,
+
+        fn init(self: *Core, stream: H) !void {
+            self.ledger = Ledger.init(std.math.maxInt(u64));
+            self.hc = try lifecycle.HoldContext.createForQueue(stream, null, null, null, &self.ledger);
+            self.hold = lifecycle.Hold.init(onDrop, self.hc);
+            self.stream = stream;
+        }
+
+        fn begin(self: *Core, streaming: bool) !encoder.CommandBuffer {
+            var cb = try encoder.CommandBuffer.beginWithHoldContext(.{ .vt = &vtable, .raw = self.stream }, streaming, self.hc);
+            errdefer cb.release();
+            try cb.addHold(&self.hold);
+            return cb;
+        }
+
+        fn expectReserved(self: *Core) !void {
+            try std.testing.expect(!self.hold.isIdle());
+            try std.testing.expect(self.hc.isFaulted());
+        }
+    };
+
+    const Aql = struct {
+        mock: MockHsaState,
+        dev: H = undefined,
+        stream: H = undefined,
+        kern: H = undefined,
+        core: Core = .{},
+
+        fn init(self: *Aql) !void {
+            self.mock.reset();
+            var info: hal.DeviceInfo = .{};
+            self.dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+            as(Device, self.dev).dispatch_timeout_ns = 2 * std.time.ns_per_ms;
+            self.stream = try streamCreate(self.dev);
+            self.kern = (try kernelCompile(self.dev, .hsaco, "\x7fELF\x02\x01\x01\x40life", "k_life", .fast)).raw;
+            try self.core.init(self.stream);
+        }
+
+        fn deinit(self: *Aql) void {
+            kernelRelease(self.kern);
+            streamRelease(self.stream);
+            deviceRelease(self.dev);
+        }
+    };
+
+    /// A queue of four packets on a GPU that never runs one.
+    const stuck_ring: MockHsaState = .{ .kernarg_size = 16, .queue_size_override = 4, .auto_retire_on_doorbell = false, .wait_return_val = 1 };
+    /// The GPU never signals completion.
+    const stuck_signal: MockHsaState = .{ .kernarg_size = 16, .wait_return_val = 1 };
+
+    const Fired = struct {
+        count: std.atomic.Value(u32) = .init(0),
+        fn cb(raw: ?*anyopaque, _: c_int) callconv(.c) void {
+            const self: *Fired = @ptrCast(@alignCast(raw.?));
+            _ = self.count.fetchAdd(1, .acq_rel);
+        }
+    };
+
+    fn sleepMs(ms: isize) void {
+        var ts = std.c.timespec{ .sec = 0, .nsec = ms * std.time.ns_per_ms };
+        _ = std.c.nanosleep(&ts, null);
+    }
+
+    /// Commits `cb` and waits for it. Either call may report the failure.
+    fn commitFails(cb: *encoder.CommandBuffer) !void {
+        cb.commitAsync() catch return;
+        _ = cb.wait() catch return;
+        return error.TestUnexpectedResult;
+    }
+
+    fn emptyWaitsForOlder(streaming: bool) !void {
+        const h = try FakePm4Harness.init(.{ .timeout_ns = 5 * std.time.ns_per_s, .paused = true });
+        defer h.deinit(true);
+        const s = try h.makeStream(3);
+        defer streamRelease(s);
+        const a = try pm4SubmitNormal(s, h.kern, 1);
+        var fired: Fired = .{};
+        const b = try cmdBegin(s, streaming);
+        try cmdAddCompletedHandler(b, Fired.cb, &fired);
+        try cmdCommitAsync(b);
+        sleepMs(20);
+        const early = fired.count.load(.acquire);
+        h.paused.store(false, .release);
+        _ = try cmdWait(b, 0);
+        _ = try cmdWait(a, 0);
+        try std.testing.expectEqual(@as(u32, 0), early);
+        try std.testing.expectEqual(@as(u32, 1), fired.count.load(.acquire));
+    }
+};
+
+test "rdna4_hsa command life L1: aql normal commit that fails after its first packets keeps its buffers reserved" {
+    var t: life.Aql = .{ .mock = life.stuck_ring };
+    try t.init();
+    defer t.deinit();
+    var cb = try t.core.begin(false);
+    defer cb.release();
+    for (0..6) |i| try pm4EncodeDispatch(cb.raw.?, t.kern, @intCast(i));
+    try life.commitFails(&cb);
+    try std.testing.expectEqual(@as(u64, 4), t.mock.write_index);
+    try t.core.expectReserved();
+}
+
+test "rdna4_hsa command life L2: aql streaming commit without room for its end packet keeps its buffers reserved" {
+    var t: life.Aql = .{ .mock = life.stuck_ring };
+    try t.init();
+    defer t.deinit();
+    var cb = try t.core.begin(true);
+    defer cb.release();
+    for (0..4) |i| try pm4EncodeDispatch(cb.raw.?, t.kern, @intCast(i));
+    try life.commitFails(&cb);
+    try std.testing.expectEqual(@as(u64, 4), t.mock.write_index);
+    try t.core.expectReserved();
+}
+
+test "rdna4_hsa command life L3: aql release of an open streaming buffer keeps its buffers reserved when the drain times out" {
+    var t: life.Aql = .{ .mock = life.stuck_signal };
+    try t.init();
+    defer t.deinit();
+    var cb = try t.core.begin(true);
+    try pm4EncodeDispatch(cb.raw.?, t.kern, 1);
+    cb.release();
+    try t.core.expectReserved();
+}
+
+test "rdna4_hsa command life L4: release of an open streaming buffer drops the holds only after the drain" {
+    const S = struct {
+        var hold: *life.lifecycle.Hold = undefined;
+        var held_in_drain: u32 = 0;
+        fn onWait() void {
+            held_in_drain = hold.openCount() + hold.gpuCount();
+        }
+    };
+    var t: life.Aql = .{ .mock = .{ .kernarg_size = 16, .on_wait = S.onWait } };
+    try t.init();
+    defer t.deinit();
+    S.hold = &t.core.hold;
+    var cb = try t.core.begin(true);
+    try pm4EncodeDispatch(cb.raw.?, t.kern, 1);
+    cb.release();
+    try std.testing.expectEqual(@as(u32, 1), t.mock.wait_calls);
+    try std.testing.expectEqual(@as(u32, 1), S.held_in_drain);
+    try std.testing.expect(t.core.hold.isIdle());
+    try std.testing.expect(!t.core.hc.isFaulted());
+}
+
+test "rdna4_hsa command life L5: a commit the core refuses keeps the streamed buffers reserved when the drain times out" {
+    var t: life.Aql = .{ .mock = life.stuck_signal };
+    try t.init();
+    defer t.deinit();
+    var cb = try t.core.begin(true);
+    defer cb.release();
+    try pm4EncodeDispatch(cb.raw.?, t.kern, 1);
+    life.encoder.setTestFailRegisterIdForTest(true);
+    defer life.encoder.setTestFailRegisterIdForTest(false);
+    try std.testing.expectError(Error.OutOfMemory, cb.commitAsync());
+    try t.core.expectReserved();
+}
+
+test "rdna4_hsa command life L6: an encode error after streamed launches keeps the buffers reserved when the drain times out" {
+    var t: life.Aql = .{ .mock = life.stuck_signal };
+    try t.init();
+    defer t.deinit();
+    var cb = try t.core.begin(true);
+    defer cb.release();
+    try pm4EncodeDispatch(cb.raw.?, t.kern, 1);
+    encLaunchBlocks(cb.raw.?, .{ 0, 1, 1 }, .{ 32, 1, 1 });
+    try life.commitFails(&cb);
+    try t.core.expectReserved();
+}
+
+test "rdna4_hsa command life L7: pm4 commit that fails after its first launches keeps its buffers reserved" {
+    const h = try FakePm4Harness.init(.{ .ring_dwords = 256, .timeout_ns = 60 * std.time.ns_per_ms, .paused = true });
+    defer h.deinit(true);
+    const s = try h.makeStream(2);
+    defer streamRelease(s);
+    var core: life.Core = .{};
+    try core.init(s);
+    var cb = try core.begin(false);
+    defer cb.release();
+    for (0..12) |i| try pm4EncodeDispatch(cb.raw.?, h.kern, @intCast(i));
+    try life.commitFails(&cb);
+    try std.testing.expect(h.ctx.isStalledOrFaulted());
+    try core.expectReserved();
+}
+
+test "rdna4_hsa command life L8: pm4 release of an open streaming buffer keeps its buffers reserved when the drain times out" {
+    const h = try FakePm4Harness.init(.{ .timeout_ns = 60 * std.time.ns_per_ms, .paused = true });
+    defer h.deinit(true);
+    const s = try h.makeStream(1);
+    defer streamRelease(s);
+    var core: life.Core = .{};
+    try core.init(s);
+    var cb = try core.begin(true);
+    try pm4EncodeDispatch(cb.raw.?, h.kern, 1);
+    cb.release();
+    try core.expectReserved();
+}
+
+test "rdna4_hsa command life L9: an empty normal buffer completes after earlier work on the stream" {
+    try life.emptyWaitsForOlder(false);
+}
+
+test "rdna4_hsa command life L10: an empty streaming buffer completes after earlier work on the stream" {
+    try life.emptyWaitsForOlder(true);
+}
+
+test "rdna4_hsa command life L11: a completion handler runs without a wait or a release" {
+    const h = try FakePm4Harness.init(.{});
+    defer h.deinit(true);
+    const s = try h.makeStream(1);
+    defer streamRelease(s);
+    var fired: life.Fired = .{};
+    const c = try cmdBegin(s, false);
+    try cmdAddCompletedHandler(c, life.Fired.cb, &fired);
+    try pm4EncodeDispatch(c, h.kern, 1);
+    try cmdCommitAsync(c);
+    for (0..100) |_| {
+        if (fired.count.load(.acquire) != 0) break;
+        life.sleepMs(5);
+    }
+    const without_wait = fired.count.load(.acquire);
+    _ = try cmdWait(c, 0);
+    try std.testing.expectEqual(@as(u32, 1), without_wait);
+}
+
+test "rdna4_hsa command life L12: more commits than the in-flight limit return without a wait" {
+    try runBounded(3000, struct {
+        fn body() !void {
+            const n = life.lifecycle.HoldContext.MAX_INFLIGHT_CBS + 2;
+            const h = try FakePm4Harness.init(.{ .ring_dwords = 2048 });
+            defer h.deinit(true);
+            const s = try h.makeStream(n);
+            defer streamRelease(s);
+            var core: life.Core = .{};
+            try core.init(s);
+            var cbs: [n]life.encoder.CommandBuffer = undefined;
+            for (&cbs, 0..) |*cb, i| {
+                cb.* = try core.begin(false);
+                try pm4EncodeDispatch(cb.raw.?, h.kern, @intCast(i));
+                try cb.commitAsync();
+            }
+            for (&cbs) |*cb| _ = try cb.wait();
+            try std.testing.expect(core.hold.isIdle());
+        }
+    }.body);
 }
