@@ -375,8 +375,13 @@ pub const DecodeMoeSingleChipSpec = struct {
 
 /// Modern `ROCm/plasm` `63fd4bb` native `gfx1151` 4-token (`B <= 4`) double-buffered MoE down-reduce
 /// kernels (`gen_moedn.py`). Share the exact 64-byte `DecodeMoeDnB8PipeKernarg` ABI and `grid = h, wg = 32`
-/// launch geometry of `k_moe_dn_*_b8_pipe`; ALWAYS write 4 output rows `0..3` so callers must size `out`
-/// for at least 4 rows.
+/// launch geometry of `k_moe_dn_*_b8_pipe`.
+/// IMPORTANT (4-row / 32-entry input+output contract): even when active `B < 4` (including `B = 1`),
+/// these kernels unconditionally read 4 rows of `x_q8_base` (`4 * 8 * 640 = 20480` B), 32 FP32 values
+/// of `topk_w` (`4 * 8 * 4 = 128` B), and up to 32 `u32` entries of each dedup list (`uniq_ids`,
+/// `uniq_mask`, `uniq_slots`, `32 * 4 = 128` B each, sentinel-terminated with `DECODE_UNIQ_SENTINEL`),
+/// and unconditionally write 4 FP32 output rows (`4 * M * 4` B) to `out_base`. Callers MUST size all
+/// of those input and output buffers for at least 4 tokens / 32 unique entries to prevent GPU page faults.
 pub const DECODE_MOE_PLASM63_SPECS = [_]DecodeMoeSingleChipSpec{
     .{ .entry = "k_dec_moe_dn_q5k_b128", .kernarg_kind = .dn_b8_pipe, .kernarg_bytes = 64, .lds_bytes = 0, .wg_size = 32, .oracle = "decodeMoeDnB8PipeRef(.gguf_q5_k)", .rel_path = "kernels/gfx1151/k_dec_moe_dn_q5k_b128.s", .asm_src = @embedFile("kernels/gfx1151/k_dec_moe_dn_q5k_b128.s") },
     .{ .entry = "k_dec_moe_dn_q6k_b128", .kernarg_kind = .dn_b8_pipe, .kernarg_bytes = 64, .lds_bytes = 0, .wg_size = 32, .oracle = "decodeMoeDnB8PipeRef(.gguf_q6_k)", .rel_path = "kernels/gfx1151/k_dec_moe_dn_q6k_b128.s", .asm_src = @embedFile("kernels/gfx1151/k_dec_moe_dn_q6k_b128.s") },

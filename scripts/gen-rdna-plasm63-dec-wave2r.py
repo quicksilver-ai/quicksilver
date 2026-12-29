@@ -3,17 +3,23 @@
 # Copyright 2026 Quicksilver Contributors (Apache-2.0)
 # Generates Quicksilver Wave 2D-2R AMDGPU assembly units from ROCm/plasm 63fd4bb
 # (Copyright (C) 2026 Advanced Micro Devices, Inc., MIT License).
-"""Reproducibly generate or verify Wave 2D-2R gfx1151 `.s` files from ROCm/plasm 63fd4bb.
+"""Reproducibly generate or verify Wave 2D-2S gfx1151 `.s` files from ROCm/plasm 63fd4bb.
 
-Upstream-generated / verbatim files (3, regenerated & byte-checked against pinned 63fd4bb):
+Upstream-generated / verbatim files (5, regenerated or byte-checked against pinned 63fd4bb):
   - `packages/groups/rdna_attn/kernels/gfx1151/`:
     - `qsa_score.s`              (`qsa_score.s`, batched nrows>8 + flat nrows<=8 QSA indexer scorer)
     - `k_qsa_attn_pf_i8_kv16.s`  (`gen_qsa_attn_pf_i8.py --kv16`, FP16-WMMA QSA prefill attention)
+  - `packages/groups/rdna_moe/kernels/gfx1151/`:
+    - `k_dec_moe_dn_q5k_b128.s`  (`dec_moe_dn_q5k_b128.s`, byte-exact native B<=4 double-buffered Q5_K MoE down)
+    - `k_dec_moe_dn_q6k_b128.s`  (`dec_moe_dn_q6k_b128.s`, byte-exact native B<=4 double-buffered Q6_K MoE down)
   - `packages/groups/rdna_recurrent/kernels/gfx1151/`:
     - `k_dec_hc_norm.s`          (`gen_dec.py`, native HC RMSNorm + optional Q8_1)
 
-Translated via upstream `arch/gfx1151/translate/plasm_isa.py` (1, instruction stream checked
-against `build/isa/work/qwen4/k_delta128_b4_fast/k.gfx11.s` when present):
+Translated via live upstream `arch/gfx1151/translate/{nasm_lite.py,plasm_isa.py}` + ROCm LLVM (3,
+translated on the fly from `arch/gfx1201/engines/qwen4/kernels/*.asm` and instruction-stream checked;
+fail-closed, never skipped):
+  - `packages/groups/rdna_matmul/kernels/gfx1151/k_lmhead_q4_0_b4_r128.s`
+  - `packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_q8_b4_fast.s`
   - `packages/groups/rdna_recurrent/kernels/gfx1151/k_delta128_b4_fast.s`
 
 Hand-modified gfx1151 derivatives (4, explicitly marked `Modified from ROCm/plasm 63fd4bb` in
@@ -31,6 +37,7 @@ Usage:
 
 import argparse
 import hashlib
+import os
 import re
 import subprocess
 import sys
@@ -44,6 +51,12 @@ REQ_FP_LINES = (
     "    .amdhsa_dx10_clamp 0\n",
     "    .amdhsa_float_denorm_mode_32 3\n",
     "    .amdhsa_float_denorm_mode_16_64 3\n",
+)
+
+TRANSLATED_FILES = (
+    ("k_lmhead_q4_0_b4_r128", "packages/groups/rdna_matmul/kernels/gfx1151/k_lmhead_q4_0_b4_r128.s"),
+    ("k_gemv_q8_b4_fast", "packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_q8_b4_fast.s"),
+    ("k_delta128_b4_fast", "packages/groups/rdna_recurrent/kernels/gfx1151/k_delta128_b4_fast.s"),
 )
 
 HAND_MODIFIED_FILES = (
@@ -108,6 +121,13 @@ def generate_all(plasm_dir: Path) -> dict[str, str]:
             i8_out.read_text().replace("k_qsa_attn_pf_i8", "k_qsa_attn_pf_i8_kv16")
         )
 
+        outputs["packages/groups/rdna_moe/kernels/gfx1151/k_dec_moe_dn_q5k_b128.s"] = (
+            qwen4ctx / "dec_moe_dn_q5k_b128.s"
+        ).read_text()
+        outputs["packages/groups/rdna_moe/kernels/gfx1151/k_dec_moe_dn_q6k_b128.s"] = (
+            qwen4ctx / "dec_moe_dn_q6k_b128.s"
+        ).read_text()
+
         subprocess.check_call(
             [sys.executable, "-I", str(qwen4ctx / "gen_dec.py"), str(dec_dir)],
             stdout=subprocess.DEVNULL,
@@ -119,9 +139,55 @@ def generate_all(plasm_dir: Path) -> dict[str, str]:
     return outputs
 
 
+def translate_via_plasm_isa(plasm_dir: Path, llvm_dir: Path, kernel_name: str) -> str:
+    """Run upstream nasm_lite.py + plasm_isa.py + llvm-mc/llvm-objdump live (fail-closed)."""
+    tr = plasm_dir / "arch/gfx1151/translate"
+    q4 = plasm_dir / "arch/gfx1201/engines/qwen4"
+    mc = llvm_dir / "llvm-mc"
+    objdump = llvm_dir / "llvm-objdump"
+    for tool in (mc, objdump):
+        if not tool.is_file():
+            raise RuntimeError(f"Required ROCm LLVM tool not found: {tool} (pass --llvm-dir)")
+    with tempfile.TemporaryDirectory() as td:
+        w = Path(td)
+        subprocess.check_call(
+            [
+                sys.executable, "-I", str(tr / "nasm_lite.py"),
+                f"kernels/{kernel_name}.asm", f"kernels:{plasm_dir}/toolchain/isa",
+                "--bin", str(w / "k.bin"),
+            ],
+            cwd=q4,
+            stdout=subprocess.DEVNULL,
+        )
+        subprocess.check_call(
+            [sys.executable, "-I", str(tr / "plasm_isa.py"), "split", str(w / "k.bin"), str(w / "k.code"), str(w / "k.desc.json")],
+            stdout=subprocess.DEVNULL,
+        )
+        (w / "k.wrap.s").write_text(f'.text\n.p2align 8\nplasm_kernel:\n.incbin "{w / "k.code"}"\n')
+        subprocess.check_call(
+            [str(mc), "-triple=amdgcn-amd-amdhsa", "-mcpu=gfx1201", "-mattr=+wavefrontsize32", "-filetype=obj", str(w / "k.wrap.s"), "-o", str(w / "k.wrap.o")],
+            stdout=subprocess.DEVNULL,
+        )
+        dis = subprocess.check_output(
+            [str(objdump), "-d", "--mcpu=gfx1201", "--mattr=+wavefrontsize32", str(w / "k.wrap.o")],
+            text=True,
+        )
+        (w / "k.dis").write_text(dis)
+        subprocess.check_call(
+            [
+                sys.executable, "-I", str(tr / "plasm_isa.py"), "translate",
+                f"qwen4/{kernel_name}", str(w / "k.dis"), str(w / "k.desc.json"),
+                str(w / "k.gfx11.s"), str(w / "report.json"),
+            ],
+            stdout=subprocess.DEVNULL,
+        )
+        return (w / "k.gfx11.s").read_text()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--plasm-dir", required=True, type=Path, help="Path to ROCm/plasm checkout at pinned commit")
+    ap.add_argument("--llvm-dir", type=Path, default=Path(os.environ.get("LLVM", "/opt/rocm/llvm/bin")), help="Path to ROCm LLVM bin dir")
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check", action="store_true", help="Verify committed .s files match generator output")
     mode.add_argument("--write", action="store_true", help="Write generated .s files into the repository")
@@ -130,7 +196,7 @@ def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     plasm_dir = args.plasm_dir.resolve()
     outputs = generate_all(plasm_dir)
-    assert len(outputs) == 3, f"Expected 3 Wave 2D-2R upstream .s files, got {len(outputs)}"
+    assert len(outputs) == 5, f"Expected 5 Wave 2D-2S upstream .s files, got {len(outputs)}"
 
     mismatches = 0
     for rel, content in sorted(outputs.items()):
@@ -149,17 +215,19 @@ def main() -> int:
                 mismatches += 1
 
     if args.check:
-        # Verify plasm_isa.py-translated k_delta128_b4_fast.s instruction stream when translated artifact exists.
-        translated_ref = plasm_dir / "arch/gfx1151/build/isa/work/qwen4/k_delta128_b4_fast/k.gfx11.s"
-        delta_dst = repo_root / "packages/groups/rdna_recurrent/kernels/gfx1151/k_delta128_b4_fast.s"
-        if translated_ref.exists():
-            ref_body = extract_insn_body(translated_ref.read_text(), "plasm_kernel")
-            got_body = extract_insn_body(delta_dst.read_text(), "k_delta128_b4_fast")
-            if ref_body != got_body:
-                print("MISMATCH packages/groups/rdna_recurrent/kernels/gfx1151/k_delta128_b4_fast.s vs plasm_isa.py output", file=sys.stderr)
+        # Live plasm_isa.py translation check for all 3 translated gfx1151 kernels (fail-closed, zero SKIP).
+        for kname, rel in TRANSLATED_FILES:
+            dst = repo_root / rel
+            if not dst.exists():
+                print(f"MISSING translated {rel}", file=sys.stderr)
                 mismatches += 1
-        else:
-            print(f"SKIP: k_delta128_b4_fast translated artifact not present at {translated_ref}")
+                continue
+            ref_asm = translate_via_plasm_isa(plasm_dir, args.llvm_dir, kname)
+            ref_body = extract_insn_body(ref_asm, "plasm_kernel")
+            got_body = extract_insn_body(dst.read_text(), kname)
+            if ref_body != got_body:
+                print(f"MISMATCH {rel} vs live plasm_isa.py translation ({len(got_body)} vs {len(ref_body)} insns)", file=sys.stderr)
+                mismatches += 1
         # Verify all 4 hand-modified gfx1151 files carry explicit Modified provenance headers.
         for rel in HAND_MODIFIED_FILES:
             p = repo_root / rel
@@ -173,11 +241,12 @@ def main() -> int:
                 mismatches += 1
 
         if mismatches:
-            print(f"FAIL: {mismatches} Wave 2D-2R check failures against pinned {PIN_SHA}", file=sys.stderr)
+            print(f"FAIL: {mismatches} Wave 2D-2S check failures against pinned {PIN_SHA}", file=sys.stderr)
             return 1
-        extra = " + 1 plasm_isa.py-translated (k_delta128_b4_fast)" if translated_ref.exists() else ""
         print(
-            f"PASS: all {len(outputs)}/{len(outputs)} Wave 2D-2R upstream .s files{extra} + "
+            f"PASS: all {len(outputs)}/{len(outputs)} Wave 2D-2S upstream .s files + "
+            f"{len(TRANSLATED_FILES)}/{len(TRANSLATED_FILES)} live plasm_isa.py translations "
+            f"({', '.join(k for k, _ in TRANSLATED_FILES)}) + "
             f"{len(HAND_MODIFIED_FILES)}/{len(HAND_MODIFIED_FILES)} hand-modified headers match pinned {PIN_SHA}"
         )
     return 0

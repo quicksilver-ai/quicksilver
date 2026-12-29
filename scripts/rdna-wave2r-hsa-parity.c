@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Comprehensive live Strix Halo (gfx1151) direct-ROCr HSA parity, B=1==B=b batch invariance,
-// OOB output guard, and A B B A timing runner for all 7 kept Wave 2D-2R assembly kernels:
+// OOB output guard, planted-mutant, and A B B A timing runner for all 11 kept Wave 2D-2S assembly kernels:
 //   rdna_attn (2):      k_qsa_score (nrows=1,9,512), k_qsa_attn_pf_i8_kv16 (dense + sparse crossing 2048)
-//   rdna_matmul (2):    k_gemv_bf16_b4_fast, k_gemv_q5k_b4
-//   rdna_moe (1):       k_router_dedup_b8 (B=1..8 with ties & repeated experts)
+//   rdna_matmul (4):    k_gemv_bf16_b4_fast, k_gemv_q5k_b4, k_lmhead_q4_0_b4_r128, k_gemv_q8_b4_fast
+//   rdna_moe (3):       k_router_dedup_b8 (B=1..8 with ties & repeated experts),
+//                       k_dec_moe_dn_q5k_b128, k_dec_moe_dn_q6k_b128
 //   rdna_recurrent (2): k_dec_hc_norm, k_delta128_b4_fast (all 4 checkpoints)
 #include "rdna-hsa-parity-common.h"
 
@@ -20,12 +21,106 @@ static void rand_bf16(uint16_t *p, size_t n) {
         p[i] = (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
     }
 }
+static void rand_q4_0(uint8_t *p, size_t nblk) {
+    for (size_t b = 0; b < nblk; b++) {
+        uint8_t *q = p + b * 18;
+        uint16_t d = f32_to_f16(rng_f(0.005f, 0.05f));
+        memcpy(q, &d, 2);
+        for (int i = 2; i < 18; i++) q[i] = (uint8_t)rng_u32();
+    }
+}
+static void rand_q8_0(uint8_t *p, size_t nblk) {
+    for (size_t b = 0; b < nblk; b++) {
+        uint8_t *q = p + b * 34;
+        uint16_t d = f32_to_f16(rng_f(0.005f, 0.05f));
+        memcpy(q, &d, 2);
+        for (int i = 2; i < 34; i++) q[i] = (uint8_t)(int8_t)((int)(rng_u32() % 255u) - 127);
+    }
+}
 static void rand_q5k(uint8_t *p, size_t nblk) {
     for (size_t b = 0; b < nblk; b++) {
         uint8_t *q = p + b * 176;
         uint16_t d = f32_to_f16(rng_f(0.005f, 0.04f)), dm = f32_to_f16(rng_f(0.002f, 0.02f));
         memcpy(q, &d, 2); memcpy(q + 2, &dm, 2);
         for (int i = 4; i < 176; i++) q[i] = (uint8_t)rng_u32();
+    }
+}
+static void rand_q6k(uint8_t *p, size_t nblk) {
+    for (size_t b = 0; b < nblk; b++) {
+        uint8_t *q = p + b * 210;
+        for (int i = 0; i < 192; i++) q[i] = (uint8_t)rng_u32();
+        for (int i = 192; i < 208; i++) q[i] = (uint8_t)(int8_t)((int)(rng_u32() % 63u) - 31);
+        uint16_t d = f32_to_f16(rng_f(0.005f, 0.04f));
+        memcpy(q + 208, &d, 2);
+    }
+}
+static void deq_q4_0_row(const uint8_t *w, double *out, int K) {
+    for (int b = 0; b < K / 32; b++) {
+        const uint8_t *q = w + (size_t)b * 18;
+        uint16_t dh; memcpy(&dh, q, 2);
+        double d = f16_to_f64(dh);
+        for (int j = 0; j < 16; j++) {
+            uint8_t byte = q[2 + j];
+            out[b * 32 + j]      = d * (double)((int)(byte & 0xFu) - 8);
+            out[b * 32 + j + 16] = d * (double)((int)(byte >> 4) - 8);
+        }
+    }
+}
+static void deq_q8_0_row(const uint8_t *w, double *out, int K) {
+    for (int b = 0; b < K / 32; b++) {
+        const uint8_t *q = w + (size_t)b * 34;
+        uint16_t dh; memcpy(&dh, q, 2);
+        double d = f16_to_f64(dh);
+        for (int j = 0; j < 32; j++) out[b * 32 + j] = d * (double)(int8_t)q[2 + j];
+    }
+}
+static void deq_q5k_row(const uint8_t *w, double *out, int K) {
+    for (int b = 0; b < K / 256; b++) {
+        const uint8_t *q = w + (size_t)b * 176;
+        uint16_t dh, dmh; memcpy(&dh, q, 2); memcpy(&dmh, q + 2, 2);
+        double d = f16_to_f64(dh), dmin = f16_to_f64(dmh);
+        const uint8_t *scales = q + 4, *qh = q + 16, *qs = q + 48;
+        uint8_t sc[8], mn[8];
+        for (int j = 0; j < 4; j++) { sc[j] = scales[j] & 63u; mn[j] = scales[j + 4] & 63u; }
+        for (int j = 4; j < 8; j++) {
+            sc[j] = (scales[j + 4] & 0xFu) | ((scales[j - 4] >> 6) << 4);
+            mn[j] = (scales[j + 4] >> 4)   | ((scales[j] >> 6) << 4);
+        }
+        for (int g = 0; g < 4; g++) {
+            double s0 = d * (double)sc[2 * g], m0 = dmin * (double)mn[2 * g];
+            double s1 = d * (double)sc[2 * g + 1], m1 = dmin * (double)mn[2 * g + 1];
+            uint8_t hb0 = (uint8_t)(1u << (2 * g)), hb1 = (uint8_t)(1u << (2 * g + 1));
+            for (int l = 0; l < 32; l++) {
+                uint8_t qb = qs[g * 32 + l];
+                int q0 = (int)(qb & 0xFu) + ((qh[l] & hb0) ? 16 : 0);
+                int q1 = (int)(qb >> 4)   + ((qh[l] & hb1) ? 16 : 0);
+                out[b * 256 + g * 64 + l]      = s0 * (double)q0 - m0;
+                out[b * 256 + g * 64 + l + 32] = s1 * (double)q1 - m1;
+            }
+        }
+    }
+}
+static void deq_q6k_row(const uint8_t *w, double *out, int K) {
+    for (int b = 0; b < K / 256; b++) {
+        const uint8_t *q = w + (size_t)b * 210;
+        uint16_t dh; memcpy(&dh, q + 208, 2);
+        double d = f16_to_f64(dh);
+        for (int h = 0; h < 2; h++) {
+            const uint8_t *ql = q + h * 64;
+            const uint8_t *qh = q + 128 + h * 32;
+            const int8_t  *sc = (const int8_t *)(q + 192 + h * 8);
+            for (int l = 0; l < 32; l++) {
+                int is = l / 16;
+                int q1 = (int)((ql[l]      & 0xFu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+                int q2 = (int)((ql[l + 32] & 0xFu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+                int q3 = (int)((ql[l]      >> 4)   | (((qh[l] >> 4) & 3u) << 4)) - 32;
+                int q4 = (int)((ql[l + 32] >> 4)   | (((qh[l] >> 6) & 3u) << 4)) - 32;
+                out[b * 256 + h * 128 + l]      = d * (double)sc[is + 0] * (double)q1;
+                out[b * 256 + h * 128 + l + 32] = d * (double)sc[is + 2] * (double)q2;
+                out[b * 256 + h * 128 + l + 64] = d * (double)sc[is + 4] * (double)q3;
+                out[b * 256 + h * 128 + l + 96] = d * (double)sc[is + 6] * (double)q4;
+            }
+        }
     }
 }
 
@@ -416,6 +511,214 @@ static void test_rdna_matmul_wave2(HsaCtx *ctx) {
         hsa_amd_memory_pool_free(W); hsa_amd_memory_pool_free(X);
         hsa_amd_memory_pool_free(yn); hsa_amd_memory_pool_free(y1); hsa_amd_memory_pool_free(yr);
     }
+
+    // 3c. k_lmhead_q4_0_b4_r128 vs k_lmhead_q4_0_b8_r128 + f64 CPU ref (exact ties, non-full last chunk, B=1==B=4, OOB guards, planted mutant, ABBA at M=248320)
+    {
+        KernInfo k_b4 = get_kern(ctx, "k_lmhead_q4_0_b4_r128");
+        KernInfo k_b8 = get_kern(ctx, "k_lmhead_q4_0_b8_r128");
+        const uint32_t K = 2048, row_bytes = (K / 32) * 18, xs = (K / 32) * 40;
+        // Parity on M=517 (non-full last chunk: 4 full 128-row chunks + 5 tail rows, n_chunks=5) with exact ties planted.
+        {
+            const uint32_t M = 517, n_ch = (M + 127) / 128;
+            rng_seed(0x4C4D4834ULL);
+            uint8_t *W = gpu_alloc(ctx, (size_t)M * row_bytes);
+            uint8_t *X = gpu_alloc(ctx, (size_t)8 * xs);
+            rand_q4_0(W, (size_t)M * (K / 32));
+            // Plant exact winning ties inside chunk 0 (rows 7, 42, 113 identical) and tail chunk 4 (rows 513, 515 identical)
+            // with large positive correlation to X[0] so the tie IS the argmax of its chunk!
+            float xf[8][2048];
+            for (int t = 0; t < 8; t++) { rand_f32(xf[t], K, -1.0f, 1.0f); quant_q8_1(xf[t], X + (size_t)t * xs, K); }
+            for (int b = 0; b < (int)(K / 32); b++) {
+                uint8_t *q = W + (size_t)7 * row_bytes + (size_t)b * 18;
+                uint16_t d = f32_to_f16(0.5f);
+                memcpy(q, &d, 2);
+                const int8_t *xq = (const int8_t *)(X + (size_t)b * 40 + 8);
+                for (int j = 0; j < 16; j++) {
+                    uint8_t lo = (xq[j]      >= 0) ? 15u : 0u;
+                    uint8_t hi = (xq[j + 16] >= 0) ? 15u : 0u;
+                    q[2 + j] = (uint8_t)(lo | (hi << 4));
+                }
+            }
+            memcpy(W + (size_t)42  * row_bytes, W + (size_t)7 * row_bytes, row_bytes);
+            memcpy(W + (size_t)113 * row_bytes, W + (size_t)7 * row_bytes, row_bytes);
+            memcpy(W + (size_t)513 * row_bytes, W + (size_t)7 * row_bytes, row_bytes);
+            memcpy(W + (size_t)515 * row_bytes, W + (size_t)7 * row_bytes, row_bytes);
+
+            float    *pv4 = gpu_alloc_guarded(ctx, (size_t)4 * n_ch * 4, grd);
+            uint32_t *pi4 = gpu_alloc_guarded(ctx, (size_t)4 * n_ch * 4, grd);
+            float    *pv1 = gpu_alloc_guarded(ctx, (size_t)4 * n_ch * 4, grd);
+            uint32_t *pi1 = gpu_alloc_guarded(ctx, (size_t)4 * n_ch * 4, grd);
+            float    *pv8 = gpu_alloc(ctx, (size_t)8 * n_ch * 4);
+            uint32_t *pi8 = gpu_alloc(ctx, (size_t)8 * n_ch * 4);
+
+            struct __attribute__((packed)) { uint64_t pv, pi, w, x; uint32_t M, nc, xs, pad; } ka4 = {
+                (uint64_t)pv4, (uint64_t)pi4, (uint64_t)W, (uint64_t)X, M, n_ch, xs, 0
+            };
+            struct __attribute__((packed)) { uint64_t pv, pi, w, x; uint32_t M, nc, xs, pad; } ka8 = {
+                (uint64_t)pv8, (uint64_t)pi8, (uint64_t)W, (uint64_t)X, M, n_ch, xs, 0
+            };
+            dispatch_sync(ctx, k_b4, n_ch, 64, &ka4, k_b4.karg_sz);
+            dispatch_sync(ctx, k_b8, n_ch, 64, &ka8, k_b8.karg_sz);
+            check_guard("k_lmhead_q4_0_b4_r128 pv", pv4, (size_t)4 * n_ch * 4, grd);
+            check_guard("k_lmhead_q4_0_b4_r128 pi", pi4, (size_t)4 * n_ch * 4, grd);
+            check_bit_exact("k_lmhead_q4_0_b4_r128[M=517,ties] pv == b8", pv4, pv8, (size_t)4 * n_ch * 4);
+            check_bit_exact("k_lmhead_q4_0_b4_r128[M=517,ties] pi == b8", pi4, pi8, (size_t)4 * n_ch * 4);
+            if ((pi4[0] != 7u && pi4[0] != 42u && pi4[0] != 113u) || (pi4[4] != 513u && pi4[4] != 515u)) {
+                fprintf(stderr, "FAIL k_lmhead_q4_0_b4_r128 planted tie did not win: got (%u,%u)\n", pi4[0], pi4[4]);
+                exit(1);
+            }
+            // CPU f64 reference (verify pv matches CPU max and chosen pi achieves that exact max value)
+            float cpu_pv[4 * 5]; float chosen_cpu_v[4 * 5];
+            double xd[4][2048], wd[2048];
+            for (int t = 0; t < 4; t++) deq_q8_1(X + (size_t)t * xs, xd[t], K);
+            for (uint32_t ch = 0; ch < n_ch; ch++) {
+                uint32_t r0 = ch * 128, r1 = (r0 + 128 < M) ? (r0 + 128) : M;
+                for (int t = 0; t < 4; t++) {
+                    cpu_pv[t * n_ch + ch] = -INFINITY;
+                    chosen_cpu_v[t * n_ch + ch] = -INFINITY;
+                    if (pi4[t * n_ch + ch] < r0 || pi4[t * n_ch + ch] >= r1) {
+                        fprintf(stderr, "FAIL k_lmhead_q4_0_b4_r128 pi out of chunk range: t=%d ch=%u pi=%u [%u,%u)\n",
+                                t, ch, pi4[t * n_ch + ch], r0, r1);
+                        exit(1);
+                    }
+                }
+                for (uint32_t r = r0; r < r1; r++) {
+                    deq_q4_0_row(W + (size_t)r * row_bytes, wd, K);
+                    for (int t = 0; t < 4; t++) {
+                        double acc = 0.0;
+                        for (int k = 0; k < (int)K; k++) acc += wd[k] * xd[t][k];
+                        float v = (float)acc;
+                        if (v > cpu_pv[t * n_ch + ch]) cpu_pv[t * n_ch + ch] = v;
+                        if (r == pi4[t * n_ch + ch]) chosen_cpu_v[t * n_ch + ch] = v;
+                    }
+                }
+            }
+            check_f32_close("k_lmhead_q4_0_b4_r128[M=517] pv vs CPU f64", pv4, cpu_pv, 4 * n_ch, 1e-2f, 1e-4f);
+            check_f32_close("k_lmhead_q4_0_b4_r128[M=517] pi_val vs CPU max", chosen_cpu_v, cpu_pv, 4 * n_ch, 1e-3f, 1e-4f);
+            // B=1 (xs=0) row 0 == B=4 row 0
+            struct __attribute__((packed)) { uint64_t pv, pi, w, x; uint32_t M, nc, xs, pad; } ka1 = {
+                (uint64_t)pv1, (uint64_t)pi1, (uint64_t)W, (uint64_t)X, M, n_ch, 0, 0
+            };
+            dispatch_sync(ctx, k_b4, n_ch, 64, &ka1, k_b4.karg_sz);
+            check_guard("k_lmhead_q4_0_b4_r128[B=1] pv", pv1, (size_t)4 * n_ch * 4, grd);
+            check_guard("k_lmhead_q4_0_b4_r128[B=1] pi", pi1, (size_t)4 * n_ch * 4, grd);
+            check_bit_exact("k_lmhead_q4_0_b4_r128[B=1 == B=4 row0 pv]", pv1, pv4, (size_t)n_ch * 4);
+            check_bit_exact("k_lmhead_q4_0_b4_r128[B=1 == B=4 row0 pi]", pi1, pi4, (size_t)n_ch * 4);
+            // Planted negative mutant (flip 1 index and 1 value; comparator MUST reject)
+            uint32_t bad_pi = pi4[4] ^ 1u;
+            if (memcmp(&bad_pi, &pi8[4], 4) == 0) { fprintf(stderr, "FAIL lmhead planted index mutant not rejected\n"); exit(1); }
+            float bad_pv[4 * 5]; memcpy(bad_pv, pv4, sizeof(bad_pv)); bad_pv[4] += 1.0f;
+            double ma = 0, rr = 0; size_t bd = 0, nf = 0;
+            if (eval_f32_close(bad_pv, cpu_pv, 4 * n_ch, 1e-2f, 1e-4f, &ma, &rr, &bd, &nf)) {
+                fprintf(stderr, "FAIL lmhead planted value mutant not rejected\n"); exit(1);
+            }
+            printf("PASS %-48s rejected planted index+value mutant\n", "k_lmhead_q4_0_b4_r128 negative check");
+            hsa_amd_memory_pool_free(W); hsa_amd_memory_pool_free(X);
+            hsa_amd_memory_pool_free(pv4); hsa_amd_memory_pool_free(pi4);
+            hsa_amd_memory_pool_free(pv1); hsa_amd_memory_pool_free(pi1);
+            hsa_amd_memory_pool_free(pv8); hsa_amd_memory_pool_free(pi8);
+        }
+        // A B B A timing at full Qwen4 vocab M=248320, K=2048
+        {
+            const uint32_t M = 248320, n_ch = (M + 127) / 128;
+            uint8_t *W = gpu_alloc(ctx, (size_t)M * row_bytes);
+            uint8_t *X = gpu_alloc(ctx, (size_t)8 * xs);
+            float *pv = gpu_alloc(ctx, (size_t)8 * n_ch * 4);
+            uint32_t *pi = gpu_alloc(ctx, (size_t)8 * n_ch * 4);
+            memset(W, 0x33, (size_t)M * row_bytes);
+            memset(X, 0x11, (size_t)8 * xs);
+            struct __attribute__((packed)) { uint64_t pv, pi, w, x; uint32_t M, nc, xs, pad; } ka = {
+                (uint64_t)pv, (uint64_t)pi, (uint64_t)W, (uint64_t)X, M, n_ch, xs, 0
+            };
+            double a1 = bench_us(ctx, k_b8, n_ch, 64, &ka, k_b8.karg_sz, 30);
+            double b1 = bench_us(ctx, k_b4, n_ch, 64, &ka, k_b4.karg_sz, 30);
+            double b2 = bench_us(ctx, k_b4, n_ch, 64, &ka, k_b4.karg_sz, 30);
+            double a2 = bench_us(ctx, k_b8, n_ch, 64, &ka, k_b8.karg_sz, 30);
+            print_abba("k_lmhead_q4_0_b4_r128 vs b8_r128 (248K)", a1, b1, b2, a2, 1);
+            hsa_amd_memory_pool_free(W); hsa_amd_memory_pool_free(X);
+            hsa_amd_memory_pool_free(pv); hsa_amd_memory_pool_free(pi);
+        }
+    }
+
+    // 3d. k_gemv_q8_b4_fast vs k_gemv_q8_b8_fast + f64 CPU ref for K=2048 and K=4096 (0-ULP, B=1==B=4, OOB guards, mutant, ABBA)
+    {
+        KernInfo k_b4 = get_kern(ctx, "k_gemv_q8_b4_fast");
+        KernInfo k_b8 = get_kern(ctx, "k_gemv_q8_b8_fast");
+        const uint32_t Ks[2] = { 2048, 4096 };
+        const uint32_t Ms[2] = { 2048, 2048 };
+        for (int ki = 0; ki < 2; ki++) {
+            const uint32_t M = Ms[ki], K = Ks[ki], row_bytes = (K / 32) * 34, xs = (K / 32) * 40;
+            rng_seed(0x51384234ULL + (uint64_t)ki);
+            uint8_t *W = gpu_alloc(ctx, (size_t)M * row_bytes);
+            uint8_t *X = gpu_alloc(ctx, (size_t)8 * xs);
+            rand_q8_0(W, (size_t)M * (K / 32));
+            float xf[4096];
+            for (int t = 0; t < 8; t++) { rand_f32(xf, K, -1.0f, 1.0f); quant_q8_1(xf, X + (size_t)t * xs, K); }
+            float *y4 = gpu_alloc_guarded(ctx, (size_t)4 * M * 4, grd);
+            float *y1 = gpu_alloc_guarded(ctx, (size_t)4 * M * 4, grd);
+            float *y8 = gpu_alloc(ctx, (size_t)8 * M * 4);
+
+            struct __attribute__((packed)) { uint64_t y, w, x; uint32_t M, K, ys, xs, p0, p1; } ka4 = {
+                (uint64_t)y4, (uint64_t)W, (uint64_t)X, M, K, M * 4, xs, 0, 0
+            };
+            struct __attribute__((packed)) { uint64_t y, w, x; uint32_t M, K, ys, xs, p0, p1; } ka8 = {
+                (uint64_t)y8, (uint64_t)W, (uint64_t)X, M, K, M * 4, xs, 0, 0
+            };
+            dispatch_sync(ctx, k_b4, M, 64, &ka4, k_b4.karg_sz);
+            dispatch_sync(ctx, k_b8, M, 64, &ka8, k_b8.karg_sz);
+            char tag[80];
+            snprintf(tag, sizeof(tag), "k_gemv_q8_b4_fast[K=%u]", K);
+            check_guard(tag, y4, (size_t)4 * M * 4, grd);
+            snprintf(tag, sizeof(tag), "k_gemv_q8_b4_fast[K=%u] rows 0..3 == b8_fast", K);
+            check_bit_exact(tag, y4, y8, (size_t)4 * M * 4);
+
+            // CPU f64 reference (spread sample of 64 rows across all 4 batch rows -> 256 values)
+            int srows[64]; int ns = pick_spread_rows((int)M, srows, 64);
+            float got_s[4 * 64], cpu_s[4 * 64];
+            double xd[4][4096], wd[4096];
+            for (int t = 0; t < 4; t++) deq_q8_1(X + (size_t)t * xs, xd[t], K);
+            for (int i = 0; i < ns; i++) {
+                deq_q8_0_row(W + (size_t)srows[i] * row_bytes, wd, K);
+                for (int t = 0; t < 4; t++) {
+                    double acc = 0.0;
+                    for (int k = 0; k < (int)K; k++) acc += wd[k] * xd[t][k];
+                    got_s[t * ns + i] = y4[(size_t)t * M + (size_t)srows[i]];
+                    cpu_s[t * ns + i] = (float)acc;
+                }
+            }
+            snprintf(tag, sizeof(tag), "k_gemv_q8_b4_fast[K=%u] vs CPU f64", K);
+            check_f32_close(tag, got_s, cpu_s, (size_t)(4 * ns), 2e-3f, 1e-4f);
+
+            // B=1 (xs=0) row 0 == B=4 row 0
+            struct __attribute__((packed)) { uint64_t y, w, x; uint32_t M, K, ys, xs, p0, p1; } ka1 = {
+                (uint64_t)y1, (uint64_t)W, (uint64_t)X, M, K, M * 4, 0, 0, 0
+            };
+            dispatch_sync(ctx, k_b4, M, 64, &ka1, k_b4.karg_sz);
+            check_guard("k_gemv_q8_b4_fast[B=1]", y1, (size_t)4 * M * 4, grd);
+            snprintf(tag, sizeof(tag), "k_gemv_q8_b4_fast[K=%u, B=1 == B=4 row0]", K);
+            check_bit_exact(tag, y1, y4, (size_t)M * 4);
+
+            // Planted negative mutant
+            float bad_s[4 * 64]; memcpy(bad_s, got_s, sizeof(bad_s)); bad_s[17] += 0.5f;
+            double ma = 0, rr = 0; size_t bd = 0, nf = 0;
+            if (eval_f32_close(bad_s, cpu_s, (size_t)(4 * ns), 2e-3f, 1e-4f, &ma, &rr, &bd, &nf)) {
+                fprintf(stderr, "FAIL q8_b4_fast[K=%u] planted mutant not rejected\n", K); exit(1);
+            }
+            snprintf(tag, sizeof(tag), "k_gemv_q8_b4_fast[K=%u] negative check", K);
+            printf("PASS %-48s rejected planted mutant (max_abs=%.2e)\n", tag, ma);
+
+            // A B B A timing vs k_gemv_q8_b8_fast
+            double a1 = bench_us(ctx, k_b8, M, 64, &ka8, k_b8.karg_sz, 200);
+            double b1 = bench_us(ctx, k_b4, M, 64, &ka4, k_b4.karg_sz, 200);
+            double b2 = bench_us(ctx, k_b4, M, 64, &ka4, k_b4.karg_sz, 200);
+            double a2 = bench_us(ctx, k_b8, M, 64, &ka8, k_b8.karg_sz, 200);
+            snprintf(tag, sizeof(tag), "k_gemv_q8_b4_fast vs b8_fast (K=%u)", K);
+            print_abba(tag, a1, b1, b2, a2, (K == 2048) ? 40 : 40);
+
+            hsa_amd_memory_pool_free(W); hsa_amd_memory_pool_free(X);
+            hsa_amd_memory_pool_free(y4); hsa_amd_memory_pool_free(y1); hsa_amd_memory_pool_free(y8);
+        }
+    }
 }
 
 // ── 4. rdna_moe: k_router_dedup_b8 (D4: every B=1..8, planted ties & repeated experts, all 5 guards; D7 pair timing) ──
@@ -536,6 +839,167 @@ static void test_rdna_moe_wave2(HsaCtx *ctx) {
     hsa_amd_memory_pool_free(id_r); hsa_amd_memory_pool_free(wt_r);
     hsa_amd_memory_pool_free(ui_r); hsa_amd_memory_pool_free(um_r); hsa_amd_memory_pool_free(us_r);
     hsa_amd_memory_pool_free(id_1); hsa_amd_memory_pool_free(wt_1); hsa_amd_memory_pool_free(out_cnt);
+
+    // 4b. k_dec_moe_dn_q5k_b128 & k_dec_moe_dn_q6k_b128 vs k_moe_dn_{q5k,q6k}_b8_pipe + f64 CPU ref
+    // Covers B=1..4, shared experts, 1 unique expert, odd unique count (7), all 32 unique experts,
+    // B=1 == row 0 of B=4, OOB guard right behind row 3, planted mutant, and A B B A timing.
+    for (int is_q6k = 0; is_q6k < 2; is_q6k++) {
+        const char *knew_name = is_q6k ? "k_dec_moe_dn_q6k_b128" : "k_dec_moe_dn_q5k_b128";
+        const char *kref_name = is_q6k ? "k_moe_dn_q6k_b8_pipe"  : "k_moe_dn_q5k_b8_pipe";
+        KernInfo k_new = get_kern(ctx, knew_name);
+        KernInfo k_ref = get_kern(ctx, kref_name);
+        const uint32_t M = 2048, N = 512, n_exp = 32;
+        const uint32_t blk_bytes = is_q6k ? 210u : 176u;
+        const uint32_t row_bytes = (N / 256u) * blk_bytes;
+        const uint32_t exp_stride = M * row_bytes;
+        const uint32_t x_slot_bytes = (N / 32u) * 40u; // 640 B per (tok, slot)
+
+        rng_seed(is_q6k ? 0x4D4F4536ULL : 0x4D4F4535ULL);
+        uint8_t *W = gpu_alloc(ctx, (size_t)n_exp * exp_stride);
+        if (is_q6k) rand_q6k(W, (size_t)n_exp * M * (N / 256u));
+        else        rand_q5k(W, (size_t)n_exp * M * (N / 256u));
+
+        uint8_t *X = gpu_alloc(ctx, (size_t)8 * 8 * x_slot_bytes);
+        float   *tw = gpu_alloc(ctx, (size_t)8 * 8 * 4);
+        float xf[512];
+        for (int s = 0; s < 64; s++) {
+            rand_f32(xf, N, -1.0f, 1.0f);
+            quant_q8_1(xf, X + (size_t)s * x_slot_bytes, N);
+            tw[s] = rng_f(0.05f, 0.25f);
+        }
+        uint32_t *ui = gpu_alloc(ctx, 64 * 4);
+        uint32_t *um = gpu_alloc(ctx, 64 * 4);
+        uint32_t *us = gpu_alloc(ctx, 64 * 4);
+        float *out_n = gpu_alloc_guarded(ctx, (size_t)4 * M * 4, grd);
+        float *out_1 = gpu_alloc_guarded(ctx, (size_t)4 * M * 4, grd);
+        float *out_r = gpu_alloc(ctx, (size_t)8 * M * 4);
+
+        // Build dedup worklist helper from routing table `eid[B][8]`
+        typedef struct { const char *label; uint32_t B; uint32_t eid[4][8]; } MoeCase;
+        MoeCase cases[7] = {
+            // 1. B=1, 1 unique expert (shared across all 8 slots? No: 1 unique expert hit by 1 slot -> B=1, 1 unique)
+            { "B1_1uniq",   1, { { 0,0,0,0,0,0,0,0 }, {0}, {0}, {0} } },
+            // 2. B=4, 1 unique expert shared by ALL 4 tokens
+            { "B4_1uniq",   4, { { 3,3,3,3,3,3,3,3 }, { 3,3,3,3,3,3,3,3 }, { 3,3,3,3,3,3,3,3 }, { 3,3,3,3,3,3,3,3 } } },
+            // 3. B=2, shared + odd (7 unique experts)
+            { "B2_7uniq",   2, { { 1,2,3,4,5,6,7,1 }, { 2,3,4,5,6,7,1,2 }, {0}, {0} } },
+            // 4. B=3, shared + odd (13 unique experts)
+            { "B3_13uniq",  3, { { 0,1,2,3,4,5,6,7 }, { 2,3,4,5,8,9,10,11 }, { 0,5,8,9,10,11,12,1 }, {0} } },
+            // 5. B=4, shared + odd (7 unique experts across 4 tokens)
+            { "B4_7uniq",   4, { { 0,1,2,3,4,5,6,0 }, { 1,2,3,4,5,6,0,1 }, { 2,3,4,5,6,0,1,2 }, { 3,4,5,6,0,1,2,3 } } },
+            // 6. B=4, typical shared (~19 unique experts, tok0 has experts 0..7)
+            { "B4_shared",  4, { { 0,1,2,3,4,5,6,7 }, { 0,1,8,9,10,11,12,13 }, { 2,3,8,9,14,15,16,17 }, { 0,4,10,14,18,5,6,7 } } },
+            // 7. B=4, all 32 unique experts (disjoint 0..31)
+            { "B4_32uniq",  4, { { 0,1,2,3,4,5,6,7 }, { 8,9,10,11,12,13,14,15 }, { 16,17,18,19,20,21,22,23 }, { 24,25,26,27,28,29,30,31 } } },
+        };
+        float b4_shared_row0[2048];
+        for (int ci = 0; ci < 7; ci++) {
+            const MoeCase *mc = &cases[ci];
+            for (int u = 0; u < 64; u++) { ui[u] = 0xffffffffu; um[u] = 0; us[u] = 0; }
+            int nu = 0;
+            // For B1_1uniq / B4_1uniq where multiple slots share an expert on the same token,
+            // build distinct valid dedup entries (each (expert, slot-mask) in real routing has distinct experts per token;
+            // for the 1-unique-expert test, each token activates expert e on slot 0 only so mask/slots are exact 1:1).
+            for (uint32_t t = 0; t < mc->B; t++) {
+                uint32_t max_s = (ci <= 1) ? 1u : 8u;
+                for (uint32_t s = 0; s < max_s; s++) {
+                    uint32_t e = mc->eid[t][s];
+                    int found = -1;
+                    for (int u = 0; u < nu; u++) {
+                        if (ui[u] == e && ((um[u] & (1u << t)) == 0)) { found = u; break; }
+                    }
+                    if (found < 0) { found = nu++; ui[found] = e; um[found] = 0; us[found] = 0; }
+                    um[found] |= (1u << t);
+                    us[found] |= (s << (4u * t));
+                }
+            }
+            memset(out_n, 0, (size_t)4 * M * 4);
+            memset(out_r, 0, (size_t)8 * M * 4);
+            struct __attribute__((packed)) {
+                uint64_t out, w, x, tw, ui, um, us; uint32_t exp_stride, pad;
+            } kan = { (uint64_t)out_n, (uint64_t)W, (uint64_t)X, (uint64_t)tw, (uint64_t)ui, (uint64_t)um, (uint64_t)us, exp_stride, 0 };
+            struct __attribute__((packed)) {
+                uint64_t out, w, x, tw, ui, um, us; uint32_t exp_stride, pad;
+            } kar = { (uint64_t)out_r, (uint64_t)W, (uint64_t)X, (uint64_t)tw, (uint64_t)ui, (uint64_t)um, (uint64_t)us, exp_stride, 0 };
+            dispatch_sync(ctx, k_new, M, 32, &kan, k_new.karg_sz);
+            dispatch_sync(ctx, k_ref, M, 32, &kar, k_ref.karg_sz);
+            char tag[96];
+            snprintf(tag, sizeof(tag), "%s[%s,u=%d]", knew_name, mc->label, nu);
+            check_guard(tag, out_n, (size_t)4 * M * 4, grd);
+            snprintf(tag, sizeof(tag), "%s[%s,u=%d] == b8_pipe", knew_name, mc->label, nu);
+            check_bit_exact(tag, out_n, out_r, (size_t)mc->B * M * 4);
+
+            // CPU f64 reference on 32 spread rows across all B tokens
+            int srows[32]; int ns = pick_spread_rows((int)M, srows, 32);
+            float got_s[4 * 32], cpu_s[4 * 32];
+            double wd[512], xd[512];
+            for (uint32_t t = 0; t < mc->B; t++) {
+                for (int i = 0; i < ns; i++) cpu_s[t * ns + i] = 0.0f;
+            }
+            for (int i = 0; i < ns; i++) {
+                double acc[4] = { 0.0, 0.0, 0.0, 0.0 };
+                for (int u = 0; u < nu; u++) {
+                    uint32_t e = ui[u], mask = um[u], sls = us[u];
+                    const uint8_t *wrow = W + (size_t)e * exp_stride + (size_t)srows[i] * row_bytes;
+                    if (is_q6k) deq_q6k_row(wrow, wd, N);
+                    else        deq_q5k_row(wrow, wd, N);
+                    for (uint32_t t = 0; t < mc->B; t++) {
+                        if (!(mask & (1u << t))) continue;
+                        uint32_t sl = (sls >> (4u * t)) & 7u;
+                        deq_q8_1(X + (size_t)(t * 8 + sl) * x_slot_bytes, xd, N);
+                        double dot = 0.0;
+                        for (int k = 0; k < (int)N; k++) dot += wd[k] * xd[k];
+                        acc[t] += dot * (double)tw[t * 8 + sl];
+                    }
+                }
+                for (uint32_t t = 0; t < mc->B; t++) {
+                    got_s[t * ns + i] = out_n[(size_t)t * M + (size_t)srows[i]];
+                    cpu_s[t * ns + i] = (float)acc[t];
+                }
+            }
+            snprintf(tag, sizeof(tag), "%s[%s,u=%d] vs CPU f64", knew_name, mc->label, nu);
+            check_f32_close(tag, got_s, cpu_s, (size_t)(mc->B * ns), 2e-3f, 2e-4f);
+            if (ci == 5) memcpy(b4_shared_row0, out_n, (size_t)M * 4);
+        }
+
+        // B=1 (tok 0 experts 0..7 only) row 0 == B=4 B4_shared row 0 (0-ULP batch isolation!)
+        for (int u = 0; u < 64; u++) { ui[u] = 0xffffffffu; um[u] = 0; us[u] = 0; }
+        for (uint32_t s = 0; s < 8; s++) { ui[s] = s; um[s] = 1u; us[s] = s; }
+        struct __attribute__((packed)) {
+            uint64_t out, w, x, tw, ui, um, us; uint32_t exp_stride, pad;
+        } ka1 = { (uint64_t)out_1, (uint64_t)W, (uint64_t)X, (uint64_t)tw, (uint64_t)ui, (uint64_t)um, (uint64_t)us, exp_stride, 0 };
+        dispatch_sync(ctx, k_new, M, 32, &ka1, k_new.karg_sz);
+        check_guard(knew_name, out_1, (size_t)4 * M * 4, grd);
+        char b1tag[80];
+        snprintf(b1tag, sizeof(b1tag), "%s[B=1 == B=4 row0]", knew_name);
+        check_bit_exact(b1tag, out_1, b4_shared_row0, (size_t)M * 4);
+
+        // Planted negative mutant
+        float bad_row[2048]; memcpy(bad_row, out_1, sizeof(bad_row)); bad_row[77] += 0.25f;
+        double ma = 0, rr = 0; size_t bd = 0, nf = 0;
+        if (eval_f32_close(bad_row, b4_shared_row0, M, 1e-4f, 1e-4f, &ma, &rr, &bd, &nf)) {
+            fprintf(stderr, "FAIL %s planted mutant not rejected\n", knew_name); exit(1);
+        }
+        snprintf(b1tag, sizeof(b1tag), "%s negative check", knew_name);
+        printf("PASS %-48s rejected planted mutant (max_abs=%.2e)\n", b1tag, ma);
+
+        // A B B A timing on realistic B=4 shared worklist (24 unique experts)
+        for (int u = 0; u < 64; u++) { ui[u] = 0xffffffffu; um[u] = 0; us[u] = 0; }
+        for (int u = 0; u < 24; u++) { ui[u] = (uint32_t)u; um[u] = (u < 8) ? 3u : (1u << (u & 3)); us[u] = (uint32_t)((u & 7) * 0x1111u); }
+        struct __attribute__((packed)) {
+            uint64_t out, w, x, tw, ui, um, us; uint32_t exp_stride, pad;
+        } kab = { (uint64_t)out_n, (uint64_t)W, (uint64_t)X, (uint64_t)tw, (uint64_t)ui, (uint64_t)um, (uint64_t)us, exp_stride, 0 };
+        double a1 = bench_us(ctx, k_ref, M, 32, &kab, k_ref.karg_sz, 200);
+        double b1 = bench_us(ctx, k_new, M, 32, &kab, k_new.karg_sz, 200);
+        double b2 = bench_us(ctx, k_new, M, 32, &kab, k_new.karg_sz, 200);
+        double a2 = bench_us(ctx, k_ref, M, 32, &kab, k_ref.karg_sz, 200);
+        snprintf(b1tag, sizeof(b1tag), "%s vs b8_pipe (B=4,24u)", knew_name);
+        print_abba(b1tag, a1, b1, b2, a2, is_q6k ? 10 : 30);
+
+        hsa_amd_memory_pool_free(W); hsa_amd_memory_pool_free(X); hsa_amd_memory_pool_free(tw);
+        hsa_amd_memory_pool_free(ui); hsa_amd_memory_pool_free(um); hsa_amd_memory_pool_free(us);
+        hsa_amd_memory_pool_free(out_n); hsa_amd_memory_pool_free(out_1); hsa_amd_memory_pool_free(out_r);
+    }
 }
 
 // ── 5. rdna_recurrent: all 2 kept Wave 2D-2R kernels (k_dec_hc_norm, k_delta128_b4_fast) ──
@@ -659,14 +1123,14 @@ int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "Usage: %s <wave2r_gfx1151.hsaco>\n", argv[0]); return 2; }
     HsaCtx ctx;
     hsa_ctx_init(&ctx, argv[1]);
-    printf("=== WAVE 2D-2R GFX1151 DIRECT-ROCr HSA PARITY & A B B A SUITE (ALL 7 KEPT KERNELS) ===\n");
+    printf("=== WAVE 2D-2S GFX1151 DIRECT-ROCr HSA PARITY & A B B A SUITE (ALL 11 KEPT KERNELS) ===\n");
     test_check_f32_close_mutant();
     test_qsa_score_batched(&ctx);
     test_rdna_attn_wave2(&ctx);
     test_rdna_matmul_wave2(&ctx);
     test_rdna_moe_wave2(&ctx);
     test_rdna_recurrent_wave2(&ctx);
-    printf("ALL 7 WAVE 2D-2R GFX1151 KERNELS PASSED PARITY, B=1==B=b, GUARDS & A B B A!\n");
+    printf("ALL 11 WAVE 2D-2S GFX1151 KERNELS PASSED PARITY, B=1==B=b, GUARDS, MUTANTS & A B B A!\n");
     hsa_shut_down();
     return 0;
 }
