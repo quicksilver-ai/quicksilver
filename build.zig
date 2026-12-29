@@ -12,7 +12,6 @@
 const std = @import("std");
 const quickdevice_build = @import("quickdevice");
 const build_graph_audit = @import("scripts/build_graph_audit.zig");
-const repo_roots = @import("tools/zigcheck/roots.zig");
 const math_mode = @import("src/backend/math_mode.zig");
 const ops_kernels = @import("packages/groups/ops/ops_kernels.zig");
 const mlx_nax_qmm_kernels = @import("packages/groups/ops/mlx_nax_qmm_kernels.zig");
@@ -2793,11 +2792,9 @@ fn addZigCheckHandles(
                     } else |_| {}
                 }
                 if (std.fs.path.dirname(zig_dir)) |zig_parent| {
+                    // zigcheck refuses to skip a folder of `tools/zigcheck/roots.tsv` (ZC-ROOT).
                     if (std.mem.eql(u8, zig_parent, real_root)) {
-                        const base = std.fs.path.basename(zig_dir);
-                        if (repo_roots.kindOf(base) == null) {
-                            detected_skip_root_dir = base;
-                        }
+                        detected_skip_root_dir = std.fs.path.basename(zig_dir);
                     }
                 }
             }
@@ -2852,7 +2849,7 @@ fn addZigCheckHandles(
     test_step.dependOn(&run_check.step);
 
     const zc_step = b.step("zigcheck", "Run std.zig.Ast source owner-rule checker and unit tests, and the package and kernel-group checks");
-    const zc_sources_step = b.step("zigcheck-sources", "Only the std.zig.Ast source owner-rule checker and its unit tests; also works on a part of the tree");
+    const zc_sources_step = b.step("zigcheck-sources", "Only the std.zig.Ast source owner-rule checker and its unit tests, over the whole repository");
     zc_sources_step.dependOn(&run_unit.step);
     zc_sources_step.dependOn(&run_check.step);
     zc_step.dependOn(zc_sources_step);

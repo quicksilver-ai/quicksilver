@@ -495,18 +495,24 @@ pub fn checkTreeWithOptions(
     if (opts.whole_repo) try kernel_coverage.checkRepoFiles(allocator, tree.files.items, &report);
     try zon_paths.checkTreeMetadata(allocator, &tree, &report);
     if (opts.whole_repo) try mlx_attribution.checkRepoTree(allocator, tree.attr_files.items, tree.mlx_kernel_names.items, tree.all_dirs.items, &report);
-    if (opts.whole_repo) try checkRoots(allocator, tree.all_dirs.items, &report);
+    if (opts.whole_repo) try checkRoots(allocator, tree.all_dirs.items, opts.walk.extra_skip_root_dir, &report);
     try vendored_json.checkMaterializedMlxServe(allocator, io, root_dir, &report);
     return report;
 }
 
 const ROOTS_TSV = "tools/zigcheck/roots.tsv";
 
-/// `ZC-ROOT`: every top-level folder that holds a walked file is a row of `roots.tsv`, and every row is such a folder.
-fn checkRoots(allocator: std.mem.Allocator, all_dirs: []const []const u8, report: *Report) !void {
+/// `ZC-ROOT`: every top-level folder that holds a walked file is a row of `roots.tsv`, every row is such a folder,
+/// and the skipped toolchain folder is not a row.
+fn checkRoots(allocator: std.mem.Allocator, all_dirs: []const []const u8, skip_root_dir: ?[]const u8, report: *Report) !void {
+    if (skip_root_dir) |s| if (roots.kindOf(s) != null) {
+        const msg = try std.fmt.allocPrint(allocator, "the run skips '{s}' as a toolchain folder, but " ++ ROOTS_TSV ++ " lists it", .{s});
+        defer allocator.free(msg);
+        try report.addFinding(allocator, s, 1, 1, "ZC-ROOT", msg, "");
+    };
     for (all_dirs) |d| {
         if (std.mem.indexOfScalar(u8, d, '/') != null or roots.kindOf(d) != null) continue;
-        const msg = try std.fmt.allocPrint(allocator, "top-level folder '{s}' is not in " ++ ROOTS_TSV ++ "; add it with its kind", .{d});
+        const msg = try std.fmt.allocPrint(allocator, "top-level folder '{s}' is not in " ++ ROOTS_TSV ++ "; add it with its kind, or to .gitignore if it holds no sources", .{d});
         defer allocator.free(msg);
         try report.addFinding(allocator, d, 1, 1, "ZC-ROOT", msg, "");
     }
@@ -530,14 +536,21 @@ test "ZC-ROOT: an unlisted top-level folder and a row without a folder are findi
     {
         var rep: Report = .{};
         defer rep.deinit(a);
-        try checkRoots(a, dirs.items, &rep);
+        try checkRoots(a, dirs.items, "zig-x86_64-linux-0.17.1", &rep);
         try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
+    }
+    {
+        var rep: Report = .{};
+        defer rep.deinit(a);
+        try checkRoots(a, dirs.items, "tools", &rep);
+        try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
+        try std.testing.expectEqualStrings("tools", rep.findings.items[0].path);
     }
     try dirs.append(a, "zz unlisted");
     _ = dirs.orderedRemove(0);
     var rep: Report = .{};
     defer rep.deinit(a);
-    try checkRoots(a, dirs.items, &rep);
+    try checkRoots(a, dirs.items, null, &rep);
     try std.testing.expectEqual(@as(usize, 2), rep.findings.items.len);
     try std.testing.expectEqualStrings("zz unlisted", rep.findings.items[0].path);
     try std.testing.expectEqualStrings(ROOTS_TSV, rep.findings.items[1].path);
@@ -549,7 +562,7 @@ test "error-path: checkRoots" {
         fn f(a: std.mem.Allocator) !void {
             var rep: Report = .{};
             defer rep.deinit(a);
-            try checkRoots(a, &.{ "zz unlisted", "src" }, &rep);
+            try checkRoots(a, &.{ "zz unlisted", "src" }, "src", &rep);
         }
     }.f, .{});
     try std.testing.expect(runs >= 2);

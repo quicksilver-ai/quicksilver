@@ -56,14 +56,10 @@ TMP_REAL="$(cd "$TMP" && pwd -P)"
 WORK="$TMP_REAL/repo"
 mkdir -p "$WORK" "$TMP_REAL/gc" "$TMP_REAL/cache" "$TMP_REAL/out"
 
-# Copy the whole working tree without mutating `$ROOT`: `zigcheck-sources` checks a whole repository, so every
-# top-level folder of `tools/zigcheck/roots.tsv` must be there (ZC-ROOT).
-tar -C "$ROOT" \
-  --exclude='.zig-cache' \
-  --exclude='zig-out' \
-  --exclude='.git' \
-  --exclude='.quickpack' \
-  -cf - . | tar -xf - -C "$WORK"
+# Copy what zigcheck walks in a checkout (tracked files and new ones that no ignore rule covers) without mutating
+# `$ROOT`: `zigcheck-sources` checks a whole repository, so every folder of `tools/zigcheck/roots.tsv` must be there.
+git -C "$ROOT" ls-files -z --cached --others --exclude-standard |
+  tar -C "$ROOT" --null -T - -cf - | tar -xf - -C "$WORK"
 
 cp "$WORK/build.zig" "$TMP_REAL/build.zig.orig"
 cp "$WORK/packages/quickpack/src/manifest.zig" "$TMP_REAL/manifest.zig.orig"

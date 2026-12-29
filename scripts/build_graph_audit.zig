@@ -9,7 +9,6 @@
 //! canonical-path manifest for `zigcheck --resolved-graph <tsv>`'s multi-seed `@import` closure.
 
 const std = @import("std");
-const repo_roots = @import("../tools/zigcheck/roots.zig");
 const Step = std.Build.Step;
 const Module = std.Build.Module;
 const LazyPath = std.Build.LazyPath;
@@ -2220,7 +2219,7 @@ fn collectPackageClosureFiles(
         progress = false;
         const snapshot = sortUniqueStrings(col.arena, &set);
         for (snapshot) |dir_rel| {
-            if (repo_roots.packageRootOf(dir_rel) == null) continue;
+            if (!std.mem.startsWith(u8, dir_rel, "packages/")) continue;
             if (scanned_builds.contains(dir_rel)) continue;
             scanned_builds.put(col.arena, dir_rel, {}) catch @panic("OOM");
 
@@ -2262,7 +2261,7 @@ fn collectPackageClosureFiles(
                 if (!set.contains(collapsed)) {
                     set.put(col.arena, collapsed, {}) catch @panic("OOM");
                     progress = true;
-                    if (repo_roots.packageRootOf(collapsed) != null) {
+                    if (std.mem.startsWith(u8, collapsed, "packages/")) {
                         const child_zon = std.fmt.allocPrint(col.arena, "{s}/build.zig.zon", .{collapsed}) catch @panic("OOM");
                         if (col.canonicalizeCachePath(col.b.root, child_zon) != null) {
                             collectZonClosure(col, child_zon, false, false, &set);

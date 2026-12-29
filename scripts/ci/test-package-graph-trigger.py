@@ -157,7 +157,15 @@ class PackageGraphTriggerTests(unittest.TestCase):
             with open(table, "w", encoding="utf-8") as fh:
                 fh.write("# root\tkind\npackages\tpackage\ncommon\tpackage\nsrc\tsource\n")
             self.assertEqual(trig.repo_roots.package_roots(table), ("packages", "common"))
-            for bad in ("packages\tpkg\n", "packages\n", "src\tsource\n", "a\tpackage\textra\n"):
+            for bad in (
+                "packages\tpkg\n",
+                "packages\n",
+                "src\tsource\n",
+                "a\tpackage\textra\n",
+                "packages\tpackage\npackages\tsource\n",
+                "packages/x\tpackage\n",
+                "\tpackage\n",
+            ):
                 with open(table, "w", encoding="utf-8") as fh:
                     fh.write(bad)
                 with self.assertRaises(ValueError, msg=bad):
