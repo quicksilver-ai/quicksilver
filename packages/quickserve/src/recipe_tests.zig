@@ -1762,7 +1762,7 @@ test "S5 (#825): every shipped recipe in recipes/<backend>/ loads in qsrv with p
     var conflict: qd.devmatch.SealConflict = undefined;
     var rset = try qs.recipes.loadServeRecipeSet(gpa, io, null, repo_root, &conflict);
     defer rset.deinit(gpa);
-    try std.testing.expectEqual(@as(usize, 8), rset.recipes.len);
+    try std.testing.expectEqual(@as(usize, 9), rset.recipes.len);
     // All legacy top-level schema-1 files and recipes/adapters/ are moved away -> 0 skipped entries.
     try std.testing.expectEqual(@as(usize, 0), rset.skipped.len);
 
@@ -1961,6 +1961,36 @@ test "S5 (#825): every shipped recipe in recipes/<backend>/ loads in qsrv with p
             try std.testing.expectEqual(qd.ChainRule.matched, rgb10.chain_rule);
             try std.testing.expectEqual(@as(usize, 1), rgb10.chain.len);
             try std.testing.expectEqualStrings("cuda/sm121-gb10", rgb10.chain[0].name);
+        }
+
+        // 4d. NVIDIA RTX PRO 6000 Blackwell (sm_120, x86_64 discrete 96 GiB) -> [cuda/sm120-rtx-pro-6000].
+        {
+            var rtx6000 = try qd.testProfile(gpa, .{
+                .name = "nvidia-rtx-pro-6000",
+                .device_id = "nvidia-rtx-pro-6000",
+                .chip = "NVIDIA RTX PRO 6000 Blackwell",
+                .vendor = qd.Vendor.nvidia,
+                .arch = qd.Arch.x86_64,
+                .os = qd.Os.linux,
+                .gpu_family = "sm_120",
+                .vram_gb = @as(u32, 96),
+                .unified_memory = false,
+                .endpoints = @as([]const []const u8, &.{"cuda"}),
+                .features = @as([]const []const u8, &.{ "fp4", "fp8", "bf16", "int8", "tma", "tensor_cores", "flash_attn" }),
+            }, .host);
+            defer rtx6000.deinit(gpa);
+
+            var r6000_diag: qs.recipes.Diagnostic = .{};
+            var r6000 = try qs.recipes.resolveServeConfig(gpa, .{
+                .device = &rtx6000,
+                .backend = "cuda",
+                .backend_rule = "single_device",
+                .set = &rset,
+            }, &r6000_diag);
+            defer r6000.deinit(gpa);
+            try std.testing.expectEqual(qd.ChainRule.matched, r6000.chain_rule);
+            try std.testing.expectEqual(@as(usize, 1), r6000.chain.len);
+            try std.testing.expectEqualStrings("cuda/sm120-rtx-pro-6000", r6000.chain[0].name);
         }
 
         // Recipe parser refuses serve.engine_options.cuda_rms_threads naming the option.
