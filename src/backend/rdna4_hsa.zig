@@ -17,7 +17,6 @@
 //!     once the HSA completion signal drains (never from a detached background thread).
 
 const std = @import("std");
-const qs_config = @import("../config.zig");
 const types = @import("../types.zig");
 const plugin_boundary = @import("../plugin_boundary.zig");
 const hal = @import("backend.zig");
@@ -263,7 +262,7 @@ pub fn initWithRuntime(
     out_info: *hal.DeviceInfo,
 ) Error!H {
     hsa.clearError();
-    try hal.validateBackendConfig(cfg);
+    _ = try decodeAndValidateRdnaConfig(cfg);
     if (rt.hsa_init() != .success) {
         return hsa.fail(Error.BackendUnavailable, "hsa_init failed", .{});
     }
@@ -457,42 +456,38 @@ pub fn initWithRuntime(
     return d;
 }
 
-const RdnaTransport = enum { auto, pm4, aql };
-
-fn parseRdnaTransport(raw_opt: ?[]const u8) Error!RdnaTransport {
-    const raw = raw_opt orelse return .auto;
-    if (raw.len == 0 or std.mem.eql(u8, raw, "auto")) return .auto;
-    if (std.mem.eql(u8, raw, "aql")) return .aql;
-    if (std.mem.eql(u8, raw, "pm4")) return .pm4;
-    return hsa.fail(Error.InvalidEnvValue, "invalid QUICKSILVER_RDNA_BACKEND='{s}' (expected auto|pm4|aql)", .{raw});
-}
-
-fn desiredRdnaTransport() Error!RdnaTransport {
-    return parseRdnaTransport(try qs_config.rdnaBackend());
-}
-
-const ParsedVisibleOrdinal = union(enum) {
-    any,
-    ordinal: c_int,
-    non_numeric,
-};
-
-fn parseRocrVisibleOrdinal(raw_opt: ?[]const u8) ParsedVisibleOrdinal {
-    const raw = raw_opt orelse return .any;
-    const trimmed = std.mem.trim(u8, raw, " \t");
-    if (trimmed.len == 0) return .any;
-    const first_tok = std.mem.trim(u8, std.mem.sliceTo(trimmed, ','), " \t");
-    const parsed = std.fmt.parseInt(u16, first_tok, 10) catch return .non_numeric;
-    return .{ .ordinal = @intCast(parsed) };
+fn decodeAndValidateRdnaConfig(cfg: hal.BackendConfig) Error!hal.DecodedRdnaConfig {
+    if ((cfg.flags & hal.BACKEND_CONFIG_RDNA_RESERVED_MASK) != 0) {
+        return hsa.fail(
+            Error.InvalidEnvValue,
+            "invalid quickrdna4 BackendConfig flags=0x{x}: reserved bits set",
+            .{cfg.flags},
+        );
+    }
+    if ((cfg.flags & hal.BACKEND_CONFIG_RDNA_TRANSPORT_MASK) == hal.BACKEND_CONFIG_RDNA_TRANSPORT_UNSPECIFIED) {
+        return hsa.fail(
+            Error.InvalidEnvValue,
+            "quickrdna4 requires host BackendConfig transport flags (flags=0x{x}); update host Quicksilver runtime",
+            .{cfg.flags},
+        );
+    }
+    return hal.decodeRdnaBackendConfig(cfg) catch {
+        return hsa.fail(
+            Error.InvalidEnvValue,
+            "invalid quickrdna4 BackendConfig ordinal flags=0x{x}",
+            .{cfg.flags},
+        );
+    };
 }
 
 fn deviceInitDefault(cfg: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!H {
-    try hal.validateBackendConfig(cfg);
-    const transport = try desiredRdnaTransport();
+    hsa.clearError();
+    const decoded = try decodeAndValidateRdnaConfig(cfg);
+    const transport = decoded.transport;
     if (transport != .aql) {
-        const dev_ord_opt: ?c_int = switch (parseRocrVisibleOrdinal(try qs_config.rocrVisibleDevices())) {
+        const dev_ord_opt: ?c_int = switch (decoded.visible) {
             .any => -1,
-            .ordinal => |ord| ord,
+            .ordinal => |ord| @intCast(ord),
             .non_numeric => blk_nonnum: {
                 if (transport == .pm4) {
                     return hsa.fail(Error.InvalidEnvValue, "QUICKSILVER_RDNA_BACKEND=pm4 requires numeric ROCR_VISIBLE_DEVICES ordinal", .{});
@@ -2765,7 +2760,7 @@ test "rdna4_hsa: MockHSA Strix Halo device init, PCI BDF, buffers, precompiled H
 
     {
         var info: hal.DeviceInfo = .{};
-        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
         defer deviceRelease(dev);
 
         try std.testing.expectEqual(hal.BackendKind.rdna4_hsa, info.backend);
@@ -2911,7 +2906,7 @@ test "rdna4_hsa: MockHSA discrete RDNA 4 DMA copy, non-zero private_segment refu
     mock.reset();
 
     var info: hal.DeviceInfo = .{};
-    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
     defer deviceRelease(dev);
 
     try std.testing.expect(!info.has_unified_memory);
@@ -2978,7 +2973,7 @@ test "rdna4_hsa: MockHSA encReplayBatch patches buffer addresses and honors barr
     mock.reset();
 
     var info: hal.DeviceInfo = .{};
-    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
     defer deviceRelease(dev);
 
     const stream = try streamCreate(dev);
@@ -3056,7 +3051,7 @@ test "rdna4_hsa: B1 ring backpressure handles 6 launches on a 4-slot ring withou
     mock.reset();
 
     var info: hal.DeviceInfo = .{};
-    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
     defer deviceRelease(dev);
 
     const stream = try streamCreate(dev);
@@ -3092,7 +3087,7 @@ test "rdna4_hsa: B2 concurrent 2-launch CB appends barrier-AND packet carrying c
     mock.reset();
 
     var info: hal.DeviceInfo = .{};
-    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
     defer deviceRelease(dev);
 
     const stream = try streamCreate(dev);
@@ -3132,7 +3127,7 @@ test "rdna4_hsa: B3 two commits set barrier=1 on first packet and allow pipeline
     mock.reset();
 
     var info: hal.DeviceInfo = .{};
-    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
     defer deviceRelease(dev);
 
     const stream = try streamCreate(dev);
@@ -3184,7 +3179,7 @@ test "rdna4_hsa: B4 spurious early signal wait returns loop until signal reaches
     mock.reset();
 
     var info: hal.DeviceInfo = .{};
-    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
     defer deviceRelease(dev);
 
     {
@@ -3221,7 +3216,7 @@ test "rdna4_hsa: stream requests 4096-entry queue and clamps to agent power-of-t
     var mock: MockHsaState = .{ .queue_max_size = 16384 };
     mock.reset();
     var info: hal.DeviceInfo = .{};
-    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
     defer deviceRelease(dev);
 
     const s1 = try streamCreate(dev);
@@ -3239,7 +3234,7 @@ test "rdna4_hsa: stream kernarg slab + signal pool yields 1 alloc on first CB an
     mock.reset();
 
     var info: hal.DeviceInfo = .{};
-    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
     defer deviceRelease(dev);
 
     const fake_elf = "\x7fELF\x02\x01\x01\x40slab-reuse";
@@ -3323,7 +3318,7 @@ test "rdna4_hsa: two async in-flight CBs use distinct slabs and signals without 
     mock.reset();
 
     var info: hal.DeviceInfo = .{};
-    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
     defer deviceRelease(dev);
 
     const fake_elf = "\x7fELF\x02\x01\x01\x40slab-async";
@@ -3394,7 +3389,7 @@ test "rdna4_hsa: discrete VRAM copy reuses stream DMA stage + signal across stea
 
     {
         var info: hal.DeviceInfo = undefined;
-        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
         defer deviceRelease(dev);
         const stream = try streamCreate(dev);
         defer streamRelease(stream);
@@ -3450,7 +3445,7 @@ test "rdna4_hsa: discrete VRAM copy timeout abandons stage + signal without reus
 
     {
         var info: hal.DeviceInfo = undefined;
-        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
         defer deviceRelease(dev);
         const stream = try streamCreate(dev);
         defer streamRelease(stream);
@@ -3492,7 +3487,7 @@ test "rdna4_hsa: streaming submit B1a drains published packets on mid-encode fai
 
     {
         var info: hal.DeviceInfo = .{};
-        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
         defer deviceRelease(dev);
         const stream = try streamCreate(dev);
         defer streamRelease(stream);
@@ -3553,7 +3548,7 @@ test "rdna4_hsa: streaming submit B1b slab-growth alloc failure never double-poo
 
     {
         var info: hal.DeviceInfo = .{};
-        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
         defer deviceRelease(dev);
         const stream = try streamCreate(dev);
         defer streamRelease(stream);
@@ -3588,7 +3583,7 @@ test "rdna4_hsa: streaming submit B1c avoids deadlock on older CB wait/release a
     mock.reset();
 
     var info: hal.DeviceInfo = .{};
-    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
     defer deviceRelease(dev);
     const stream = try streamCreate(dev);
     defer streamRelease(stream);
@@ -3643,7 +3638,7 @@ test "rdna4_hsa: streaming submit handles ring wrap and multi-slab growth cleanl
 
     {
         var info: hal.DeviceInfo = .{};
-        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
         defer deviceRelease(dev);
         const stream = try streamCreate(dev);
         defer streamRelease(stream);
@@ -3685,20 +3680,62 @@ test "rdna4_hsa: streaming submit handles ring wrap and multi-slab growth cleanl
     try std.testing.expectEqual(mock.sig_creates, mock.sig_destroys);
 }
 
-test "rdna4_hsa: parseRdnaTransport accepts auto/pm4/aql and fails closed on unknown values" {
-    try std.testing.expectEqual(RdnaTransport.auto, try parseRdnaTransport(null));
-    try std.testing.expectEqual(RdnaTransport.auto, try parseRdnaTransport(""));
-    try std.testing.expectEqual(RdnaTransport.auto, try parseRdnaTransport("auto"));
-    try std.testing.expectEqual(RdnaTransport.pm4, try parseRdnaTransport("pm4"));
-    try std.testing.expectEqual(RdnaTransport.aql, try parseRdnaTransport("aql"));
-    try std.testing.expectError(Error.InvalidEnvValue, parseRdnaTransport("bogus"));
-    try std.testing.expectError(Error.InvalidEnvValue, parseRdnaTransport("PM4"));
-    try std.testing.expectEqual(ParsedVisibleOrdinal.any, parseRocrVisibleOrdinal(null));
-    try std.testing.expectEqual(ParsedVisibleOrdinal.any, parseRocrVisibleOrdinal(""));
-    try std.testing.expectEqual(ParsedVisibleOrdinal{ .ordinal = 1 }, parseRocrVisibleOrdinal("1"));
-    try std.testing.expectEqual(ParsedVisibleOrdinal{ .ordinal = 2 }, parseRocrVisibleOrdinal("2,0"));
-    try std.testing.expectEqual(ParsedVisibleOrdinal.non_numeric, parseRocrVisibleOrdinal("-1"));
-    try std.testing.expectEqual(ParsedVisibleOrdinal.non_numeric, parseRocrVisibleOrdinal("GPU-deadbeef"));
+test "rdna4_hsa: BackendConfig transport & ordinal flags encode/decode and refuse legacy flags=0 or reserved bits" {
+    const f_auto = try hal.encodeRdnaBackendConfigFlags(null, null);
+    try std.testing.expectEqual(hal.BACKEND_CONFIG_RDNA_TRANSPORT_AUTO, f_auto);
+    const d_auto = try decodeAndValidateRdnaConfig(.{ .flags = f_auto });
+    try std.testing.expectEqual(hal.RdnaTransport.auto, d_auto.transport);
+    try std.testing.expectEqual(hal.RdnaVisibleOrdinal.any, d_auto.visible);
+
+    const f_auto2 = try hal.encodeRdnaBackendConfigFlags("", "");
+    try std.testing.expectEqual(f_auto, f_auto2);
+    const f_auto3 = try hal.encodeRdnaBackendConfigFlags("auto", "   ");
+    try std.testing.expectEqual(f_auto, f_auto3);
+
+    const f_pm4 = try hal.encodeRdnaBackendConfigFlags("pm4", "1");
+    const d_pm4 = try decodeAndValidateRdnaConfig(.{ .flags = f_pm4 });
+    try std.testing.expectEqual(hal.RdnaTransport.pm4, d_pm4.transport);
+    try std.testing.expectEqual(hal.RdnaVisibleOrdinal{ .ordinal = 1 }, d_pm4.visible);
+
+    const f_aql = try hal.encodeRdnaBackendConfigFlags("aql", "2,0");
+    const d_aql = try decodeAndValidateRdnaConfig(.{ .flags = f_aql });
+    try std.testing.expectEqual(hal.RdnaTransport.aql, d_aql.transport);
+    try std.testing.expectEqual(hal.RdnaVisibleOrdinal{ .ordinal = 2 }, d_aql.visible);
+
+    const f_nonnum = try hal.encodeRdnaBackendConfigFlags("auto", "GPU-deadbeef");
+    const d_nonnum = try decodeAndValidateRdnaConfig(.{ .flags = f_nonnum });
+    try std.testing.expectEqual(hal.RdnaTransport.auto, d_nonnum.transport);
+    try std.testing.expectEqual(hal.RdnaVisibleOrdinal.non_numeric, d_nonnum.visible);
+
+    const f_neg = try hal.encodeRdnaBackendConfigFlags("pm4", "-1");
+    const d_neg = try decodeAndValidateRdnaConfig(.{ .flags = f_neg });
+    try std.testing.expectEqual(hal.RdnaTransport.pm4, d_neg.transport);
+    try std.testing.expectEqual(hal.RdnaVisibleOrdinal.non_numeric, d_neg.visible);
+
+    try std.testing.expectError(Error.InvalidEnvValue, hal.encodeRdnaBackendConfigFlags("bogus", null));
+    try std.testing.expectError(Error.InvalidEnvValue, hal.encodeRdnaBackendConfigFlags("PM4", null));
+
+    // Legacy host (flags == 0) must be refused with an update-host message.
+    try std.testing.expectError(Error.InvalidEnvValue, decodeAndValidateRdnaConfig(.{ .flags = 0 }));
+    try std.testing.expect(std.mem.indexOf(u8, lastError(), "update host") != null);
+
+    // Reserved bit and mutually exclusive/stray ordinal bits must be refused.
+    try std.testing.expectError(Error.InvalidEnvValue, decodeAndValidateRdnaConfig(.{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AUTO | (1 << 5) }));
+    try std.testing.expect(std.mem.indexOf(u8, lastError(), "reserved") != null);
+    try std.testing.expectError(Error.InvalidEnvValue, decodeAndValidateRdnaConfig(.{
+        .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AUTO | hal.BACKEND_CONFIG_FLAG_RDNA_ORDINAL_SET | hal.BACKEND_CONFIG_FLAG_RDNA_ORDINAL_NON_NUMERIC,
+    }));
+    try std.testing.expectError(Error.InvalidEnvValue, decodeAndValidateRdnaConfig(.{
+        .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AUTO | (@as(u32, 3) << hal.BACKEND_CONFIG_RDNA_ORDINAL_SHIFT),
+    }));
+
+    // Mock AQL initWithRuntime accepts valid auto/aql + ordinal flags and refuses flags=0.
+    var mock: MockHsaState = .{};
+    mock.reset();
+    var info: hal.DeviceInfo = .{};
+    try std.testing.expectError(Error.InvalidEnvValue, initWithRuntime(MockHsaState.runtime(), null, .{ .flags = 0 }, &info));
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = f_aql }, &info);
+    deviceRelease(dev);
 }
 
 // ============================================================================
@@ -4600,7 +4637,7 @@ test "rdna4_hsa pm4 locking T20: timeout reports completion status -2 and retain
         var mock: MockHsaState = .{ .kernarg_size = 16, .wait_return_val = 1 };
         mock.reset();
         var info: hal.DeviceInfo = .{};
-        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
         defer deviceRelease(dev);
         as(Device, dev).dispatch_timeout_ns = 30 * std.time.ns_per_ms;
         const s = try streamCreate(dev);
@@ -4807,7 +4844,7 @@ test "rdna4_hsa aql locking T1: commit A, open B, wait A, reentrant refusals, co
     var mock: MockHsaState = .{ .kernarg_size = 64 };
     mock.reset();
     var info: hal.DeviceInfo = .{};
-    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
     defer deviceRelease(dev);
     const s = try streamCreate(dev);
     defer streamRelease(s);
@@ -4830,7 +4867,7 @@ test "rdna4_hsa aql locking T2: commit A, open B, release A, commit B" {
     var mock: MockHsaState = .{ .kernarg_size = 64 };
     mock.reset();
     var info: hal.DeviceInfo = .{};
-    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
     defer deviceRelease(dev);
     const s = try streamCreate(dev);
     defer streamRelease(s);
@@ -4848,7 +4885,7 @@ test "rdna4_hsa aql locking T3: commit A times out while B open; wait A returns 
     var mock: MockHsaState = .{ .kernarg_size = 64, .wait_return_val = 1 };
     mock.reset();
     var info: hal.DeviceInfo = .{};
-    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
     defer deviceRelease(dev);
     as(Device, dev).dispatch_timeout_ns = 40 * std.time.ns_per_ms;
     const s = try streamCreate(dev);
@@ -4866,7 +4903,7 @@ test "rdna4_hsa aql locking T4: T1 holds streaming B open while T2 waits for fin
     var mock: MockHsaState = .{ .kernarg_size = 64 };
     mock.reset();
     var info: hal.DeviceInfo = .{};
-    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
     defer deviceRelease(dev);
     const s = try streamCreate(dev);
     defer streamRelease(s);
@@ -4897,7 +4934,7 @@ test "rdna4_hsa aql locking T5: streaming B open on stream 1, same thread submit
     var mock: MockHsaState = .{ .kernarg_size = 64 };
     mock.reset();
     var info: hal.DeviceInfo = .{};
-    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
     defer deviceRelease(dev);
     const s1 = try streamCreate(dev);
     defer streamRelease(s1);
@@ -4923,7 +4960,7 @@ test "rdna4_hsa aql locking T6: T1 holds streaming B open on stream 1 while T2 s
     var mock: MockHsaState = .{ .kernarg_size = 64 };
     mock.reset();
     var info: hal.DeviceInfo = .{};
-    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
     defer deviceRelease(dev);
     const s1 = try streamCreate(dev);
     defer streamRelease(s1);

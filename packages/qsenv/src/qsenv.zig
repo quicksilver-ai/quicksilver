@@ -630,7 +630,7 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .libquicksilver = true },
         .default_path = null,
         .grammar_hint = "`auto` \\| `pm4` \\| `aql`",
-        .consumer = "src/backend/rdna4_hsa.zig (desiredRdnaTransport)",
+        .consumer = "src/device.zig (backendConfigForKind -> BackendConfig.flags)",
         .doc = "Select AMD RDNA submission transport on Linux: `auto` (default: direct `/dev/kfd` PM4 on `gfx1151` and `gfx1201`, falling back to ROCr HSA AQL on pre-`ACQUIRE_VM` rejection such as unsupported GPU, missing Large-BAR, non-numeric `ROCR_VISIBLE_DEVICES`, or inaccessible `/dev/kfd`; post-`ACQUIRE_VM` init failures fail closed and require `QUICKSILVER_RDNA_BACKEND=aql`), `pm4` (require direct `/dev/kfd` PM4, fail closed if unavailable), or `aql` (force ROCr HSA AQL).",
     },
     .{
@@ -640,7 +640,7 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .libquicksilver = true },
         .default_path = null,
         .grammar_hint = "comma-separated non-negative GPU ordinal list (e.g. 0 or 1)",
-        .consumer = "src/backend/rdna4_hsa.zig (deviceInitDefault)",
+        .consumer = "src/device.zig (backendConfigForKind -> BackendConfig.flags)",
         .doc = "Select AMD ROCm GPU ordinal for direct /dev/kfd PM4 node matching (mirrors ROCr HSA ROCR_VISIBLE_DEVICES).",
     },
 };

@@ -34,8 +34,28 @@ extern "C" {
 #define QS_BACKEND_ABI_VERSION 8u
 
 // Configuration flags passed to `device_init_default`.
-// Currently reserved (no flags defined); any non-zero bit MUST be refused with
-// `QS_BACKEND_INIT_ERR_CONFIG`.
+// Non-RDNA backends (Metal, CUDA, HIP) currently define no flags and MUST refuse any
+// non-zero `flags` bit with `QS_BACKEND_INIT_ERR_CONFIG`.
+//
+// RDNA4/HSA (`QS_BACKEND_RDNA4_HSA`) flag layout (ABI v8, 8-byte struct unchanged):
+// - Bits 0..1: required transport selector (`0` = unspecified/legacy host, refused with
+//   `QS_BACKEND_INIT_ERR_CONFIG`; `1` = auto, `2` = pm4, `3` = aql).
+// - Bit 2 (`QS_BACKEND_CONFIG_FLAG_RDNA_ORDINAL_SET`): numeric `ROCR_VISIBLE_DEVICES`
+//   first-token GPU ordinal (`0..65535`) encoded in bits 16..31.
+// - Bit 3 (`QS_BACKEND_CONFIG_FLAG_RDNA_ORDINAL_NON_NUMERIC`): `ROCR_VISIBLE_DEVICES`
+//   was set to a non-numeric value (mutually exclusive with bit 2).
+// - Bits 4..15: reserved (`0`); bits 16..31 MUST be `0` when bit 2 is clear.
+#define QS_BACKEND_CONFIG_RDNA_TRANSPORT_MASK          0x3u
+#define QS_BACKEND_CONFIG_RDNA_TRANSPORT_UNSPECIFIED   0u
+#define QS_BACKEND_CONFIG_RDNA_TRANSPORT_AUTO          1u
+#define QS_BACKEND_CONFIG_RDNA_TRANSPORT_PM4           2u
+#define QS_BACKEND_CONFIG_RDNA_TRANSPORT_AQL           3u
+#define QS_BACKEND_CONFIG_FLAG_RDNA_ORDINAL_SET        (1u << 2)
+#define QS_BACKEND_CONFIG_FLAG_RDNA_ORDINAL_NON_NUMERIC (1u << 3)
+#define QS_BACKEND_CONFIG_RDNA_ORDINAL_SHIFT           16u
+#define QS_BACKEND_CONFIG_RDNA_ORDINAL_MASK            0xFFFF0000u
+#define QS_BACKEND_CONFIG_RDNA_RESERVED_MASK           0x0000FFF0u
+
 typedef struct QsBackendConfig {
     uint32_t flags;
     // Metal language version encoded as `(major << 16) | minor`.

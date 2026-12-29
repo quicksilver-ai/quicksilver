@@ -6595,6 +6595,7 @@ pub fn build(b: *std.Build) void {
     var quickmetal_lib: ?*std.Build.Step.Compile = null;
     var quickcuda_lib: ?*std.Build.Step.Compile = null;
     var quickhip_lib: ?*std.Build.Step.Compile = null;
+    var quickrdna4_lib: ?*std.Build.Step.Compile = null;
     for (quickdevice_build.backend_catalog.ENTRIES) |spec| {
         const bmod = b.createModule(.{
             .root_source_file = b.path(spec.plugin_src),
@@ -6626,6 +6627,8 @@ pub fn build(b: *std.Build) void {
             quickcuda_lib = blib;
         } else if (spec.kind == .hip) {
             quickhip_lib = blib;
+        } else if (spec.kind == .rdna4_hsa) {
+            quickrdna4_lib = blib;
         }
     }
 
@@ -6641,6 +6644,8 @@ pub fn build(b: *std.Build) void {
             plugin_lib: ?*std.Build.Step.Compile = null,
             env_name: ?[]const u8 = null,
             env_val: ?[]const u8 = null,
+            env2_name: ?[]const u8 = null,
+            env2_val: ?[]const u8 = null,
         };
         const lo_cases = [_]LoadOrderCase{
             .{
@@ -6683,6 +6688,36 @@ pub fn build(b: *std.Build) void {
                 .env_name = "QS_TRACE_CUDA",
                 .env_val = "1",
             },
+            .{
+                .name = "env-load-order-rdna-bogus",
+                .filter = "ENV-O RDNA1: invalid rdna backend env is refused in host with var name and value",
+                .plugin_lib = quickrdna4_lib,
+                .env_name = "QUICKSILVER_RDNA_BACKEND",
+                .env_val = "bogus",
+            },
+            .{
+                .name = "env-load-order-rdna-pm4-nonnum",
+                .filter = "ENV-O RDNA2: quickrdna4 plugin receives pm4 + non-numeric visible ordinal and refuses with diagnostic",
+                .plugin_lib = quickrdna4_lib,
+                .env_name = "QUICKSILVER_RDNA_BACKEND",
+                .env_val = "pm4",
+                .env2_name = "ROCR_VISIBLE_DEVICES",
+                .env2_val = "GPU-deadbeef",
+            },
+            .{
+                .name = "env-load-order-rdna-pm4-dev0",
+                .filter = "ENV-O RDNA3: quickrdna4 plugin receives pm4 + ordinal 0 (never InvalidEnvValue; reports PM4 unavailable without GPU)",
+                .plugin_lib = quickrdna4_lib,
+                .env_name = "QUICKSILVER_RDNA_BACKEND",
+                .env_val = "pm4",
+                .env2_name = "ROCR_VISIBLE_DEVICES",
+                .env2_val = "0",
+            },
+            .{
+                .name = "env-load-order-rdna-direct-flags",
+                .filter = "ENV-O RDNA4: quickrdna4 plugin refuses direct flags=0 (update host) and reserved flag bits",
+                .plugin_lib = quickrdna4_lib,
+            },
         };
         const lo_mod = b.createModule(.{
             .root_source_file = b.path("src/env_load_order_test.zig"),
@@ -6705,6 +6740,12 @@ pub fn build(b: *std.Build) void {
                 "QUICKSILVER_MATH_ORDER",
                 "-u",
                 "QUICKSILVER_BACKEND_PATH",
+                "-u",
+                "QUICKSILVER_RDNA_BACKEND",
+                "-u",
+                "ROCR_VISIBLE_DEVICES",
+                "-u",
+                "QUICKSILVER_ENDPOINT",
             });
             lrun.setName(b.fmt("run test {s}", .{lc.name}));
             lrun.has_side_effects = true;
@@ -6713,6 +6754,9 @@ pub fn build(b: *std.Build) void {
             }
             if (lc.env_name) |k| {
                 lrun.addArg(b.fmt("{s}={s}", .{ k, lc.env_val.? }));
+            }
+            if (lc.env2_name) |k2| {
+                lrun.addArg(b.fmt("{s}={s}", .{ k2, lc.env2_val.? }));
             }
             lrun.addArtifactArg(lo_exe);
             lrun.addArgs(&.{ "--qs-test-filter", lc.filter });

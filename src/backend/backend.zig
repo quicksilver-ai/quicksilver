@@ -364,15 +364,100 @@ pub const CMD_STATUS_NOT_TERMINAL: c_int = -2;
 /// unproven completion (context lost); any other non-zero value indicates a terminal GPU fault.
 pub const CmdCompletedFn = *const fn (ctx: ?*anyopaque, status: c_int) callconv(.c) void;
 
+pub const BACKEND_CONFIG_RDNA_TRANSPORT_MASK: u32 = 0x3;
+pub const BACKEND_CONFIG_RDNA_TRANSPORT_UNSPECIFIED: u32 = 0;
+pub const BACKEND_CONFIG_RDNA_TRANSPORT_AUTO: u32 = 1;
+pub const BACKEND_CONFIG_RDNA_TRANSPORT_PM4: u32 = 2;
+pub const BACKEND_CONFIG_RDNA_TRANSPORT_AQL: u32 = 3;
+pub const BACKEND_CONFIG_FLAG_RDNA_ORDINAL_SET: u32 = 1 << 2;
+pub const BACKEND_CONFIG_FLAG_RDNA_ORDINAL_NON_NUMERIC: u32 = 1 << 3;
+pub const BACKEND_CONFIG_RDNA_ORDINAL_SHIFT: u5 = 16;
+pub const BACKEND_CONFIG_RDNA_ORDINAL_MASK: u32 = 0xFFFF_0000;
+pub const BACKEND_CONFIG_RDNA_RESERVED_MASK: u32 = 0x0000_FFF0;
+
+pub const RdnaTransport = enum(u2) {
+    auto = 1,
+    pm4 = 2,
+    aql = 3,
+};
+
+pub const RdnaVisibleOrdinal = union(enum) {
+    any,
+    ordinal: u16,
+    non_numeric,
+};
+
+pub const DecodedRdnaConfig = struct {
+    transport: RdnaTransport,
+    visible: RdnaVisibleOrdinal,
+};
+
 pub const BackendConfig = extern struct {
     flags: u32 = 0,
     metal_language_version: u32 = 0,
 };
 
-/// Single validator for `BackendConfig.flags` across all built-in backends.
-/// Refuses any unknown/reserved flag bit with `Error.InvalidEnvValue`.
+/// Single-owner host encoder for RDNA4/HSA `BackendConfig.flags`.
+/// Always emits a non-zero transport selector (`1=auto`, `2=pm4`, `3=aql`) so an older host
+/// passing `flags=0` is never mistaken for `auto`.
+pub fn encodeRdnaBackendConfigFlags(rdna_backend: ?[]const u8, rocr_visible_devices: ?[]const u8) Error!u32 {
+    const transport_bits: u32 = if (rdna_backend) |raw| blk: {
+        if (raw.len == 0 or std.mem.eql(u8, raw, "auto")) break :blk BACKEND_CONFIG_RDNA_TRANSPORT_AUTO;
+        if (std.mem.eql(u8, raw, "pm4")) break :blk BACKEND_CONFIG_RDNA_TRANSPORT_PM4;
+        if (std.mem.eql(u8, raw, "aql")) break :blk BACKEND_CONFIG_RDNA_TRANSPORT_AQL;
+        return Error.InvalidEnvValue;
+    } else BACKEND_CONFIG_RDNA_TRANSPORT_AUTO;
+
+    const ordinal_bits: u32 = if (rocr_visible_devices) |raw| blk_ord: {
+        const trimmed = std.mem.trim(u8, raw, " \t");
+        if (trimmed.len == 0) break :blk_ord 0;
+        const first_tok = std.mem.trim(u8, std.mem.sliceTo(trimmed, ','), " \t");
+        const parsed = std.fmt.parseInt(u16, first_tok, 10) catch {
+            break :blk_ord BACKEND_CONFIG_FLAG_RDNA_ORDINAL_NON_NUMERIC;
+        };
+        break :blk_ord BACKEND_CONFIG_FLAG_RDNA_ORDINAL_SET | (@as(u32, parsed) << BACKEND_CONFIG_RDNA_ORDINAL_SHIFT);
+    } else 0;
+
+    return transport_bits | ordinal_bits;
+}
+
+/// Single-owner decoder/validator for RDNA4/HSA `BackendConfig.flags`.
+/// Rejects `transport=0` (legacy host), reserved bits, conflicting ordinal flags, and
+/// stray ordinal bits with `Error.InvalidEnvValue`.
+pub fn decodeRdnaBackendConfig(cfg: BackendConfig) Error!DecodedRdnaConfig {
+    if ((cfg.flags & BACKEND_CONFIG_RDNA_RESERVED_MASK) != 0) return Error.InvalidEnvValue;
+    const transport: RdnaTransport = switch (cfg.flags & BACKEND_CONFIG_RDNA_TRANSPORT_MASK) {
+        BACKEND_CONFIG_RDNA_TRANSPORT_AUTO => .auto,
+        BACKEND_CONFIG_RDNA_TRANSPORT_PM4 => .pm4,
+        BACKEND_CONFIG_RDNA_TRANSPORT_AQL => .aql,
+        else => return Error.InvalidEnvValue,
+    };
+    const has_ord = (cfg.flags & BACKEND_CONFIG_FLAG_RDNA_ORDINAL_SET) != 0;
+    const has_non_num = (cfg.flags & BACKEND_CONFIG_FLAG_RDNA_ORDINAL_NON_NUMERIC) != 0;
+    if (has_ord and has_non_num) return Error.InvalidEnvValue;
+    if (!has_ord and (cfg.flags & BACKEND_CONFIG_RDNA_ORDINAL_MASK) != 0) return Error.InvalidEnvValue;
+    const visible: RdnaVisibleOrdinal = if (has_ord)
+        .{ .ordinal = @intCast((cfg.flags & BACKEND_CONFIG_RDNA_ORDINAL_MASK) >> BACKEND_CONFIG_RDNA_ORDINAL_SHIFT) }
+    else if (has_non_num)
+        .non_numeric
+    else
+        .any;
+    return .{ .transport = transport, .visible = visible };
+}
+
+/// Single validator for non-RDNA `BackendConfig.flags` (`metal`, `cuda`, `hip`).
+/// Refuses any non-zero flag bit with `Error.InvalidEnvValue`.
 pub fn validateBackendConfig(cfg: BackendConfig) Error!void {
     if (cfg.flags != 0) return Error.InvalidEnvValue;
+}
+
+/// Kind-aware validator for `BackendConfig.flags`: enforces strict `flags == 0` on
+/// Metal/CUDA/HIP and validates the RDNA transport/ordinal flag contract on `.rdna4_hsa`.
+pub fn validateBackendConfigForKind(kind: BackendKind, cfg: BackendConfig) Error!void {
+    switch (kind) {
+        .rdna4_hsa => _ = try decodeRdnaBackendConfig(cfg),
+        .metal, .cuda, .hip => try validateBackendConfig(cfg),
+    }
 }
 
 // Single owner of the active Metal language version latched by `metal.deviceInitDefault`
@@ -926,7 +1011,7 @@ pub fn stubVTable(kind: BackendKind) VTable {
             return @ptrCast(&dev_sentinel);
         }
         fn deviceInitDefaultRdna4(cfg: BackendConfig, out_info: *DeviceInfo) Error!*anyopaque {
-            try validateBackendConfig(cfg);
+            try validateBackendConfigForKind(.rdna4_hsa, cfg);
             out_info.* = .{ .backend = .rdna4_hsa, .has_unified_memory = true };
             return @ptrCast(&dev_sentinel);
         }

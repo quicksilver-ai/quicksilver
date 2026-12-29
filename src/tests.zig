@@ -1532,6 +1532,106 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
     try std.testing.expectError(qs.Error.InvalidEnvValue, hal.rdna4_hsa.vtable.deviceInitDefault(.{ .flags = 1 << 3 }, &di));
 }
 
+test "rdna4_hsa: BackendConfig flags validation, registry rebuild diag, and Device.initForTest forwarding" {
+    const hal = qs.backend;
+    const reg = qs.BackendRegistry;
+    var di: qs.DeviceInfo = .{};
+
+    // Non-RDNA backends refuse RDNA transport bits; RDNA4 refuses legacy flags=0 and reserved bits.
+    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.metal.vtable.deviceInitDefault(.{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AUTO }, &di));
+    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.cuda.vtable.deviceInitDefault(.{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AUTO }, &di));
+    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.hip.vtable.deviceInitDefault(.{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AUTO }, &di));
+    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.rdna4_hsa.vtable.deviceInitDefault(.{ .flags = 0 }, &di));
+    try std.testing.expect(std.mem.indexOf(u8, hal.rdna4_hsa.vtable.lastError(), "update host") != null);
+    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.rdna4_hsa.vtable.deviceInitDefault(.{
+        .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AUTO | (1 << 5),
+    }, &di));
+    try std.testing.expect(std.mem.indexOf(u8, hal.rdna4_hsa.vtable.lastError(), "reserved") != null);
+
+    // Registry C-ABI bridge for `.rdna4_hsa`:
+    // 1. Old plugin returning `QS_BACKEND_INIT_ERR_CONFIG` with empty `last_error` gets a clear
+    //    rebuild-plugin diagnostic from the host.
+    // 2. Plugin returning a non-empty `last_error` (e.g. naming `QUICKSILVER_RDNA_BACKEND=aql`)
+    //    propagates its exact message through `vt.lastError()`.
+    // 3. `Device.initForTest` forwards encoded RDNA flags to `.rdna4_hsa` and `flags == 0` to `.cuda`.
+    const OldPlugin = struct {
+        var last_flags: u32 = 0;
+        var msg: []const u8 = "";
+        var rc: c_int = reg.QS_BACKEND_INIT_ERR_CONFIG;
+        var fake_dev: u8 = 0;
+        fn devInit(cfg_opt: ?*const reg.QsBackendConfig, out_info_opt: ?*reg.QsBackendDeviceInfo, out_dev_opt: ?*?*anyopaque) callconv(.c) c_int {
+            const c = cfg_opt orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
+            last_flags = c.flags;
+            if (rc == reg.QS_BACKEND_INIT_OK) {
+                if (out_info_opt) |oi| {
+                    oi.backend = @backingInt(qs.BackendKind.rdna4_hsa);
+                    oi.memory_size_bytes = 32 * 1024 * 1024 * 1024;
+                }
+                if (out_dev_opt) |od| od.* = @ptrCast(&fake_dev);
+            }
+            return rc;
+        }
+        fn devRel(_: ?*anyopaque) callconv(.c) void {}
+        fn lastErr(buf_opt: ?[*]u8, cap: usize) callconv(.c) usize {
+            if (msg.len == 0) return 0;
+            const b = buf_opt orelse return msg.len;
+            const n = @min(msg.len, cap);
+            @memcpy(b[0..n], msg[0..n]);
+            return n;
+        }
+    };
+    var rdna_c = plugin_export.exportZigVTable(&hal.rdna4_hsa.vtable, "0.1.0");
+    rdna_c.device_init_default = OldPlugin.devInit;
+    rdna_c.device_release = OldPlugin.devRel;
+    rdna_c.last_error = OldPlugin.lastErr;
+    reg.registerCBridgeForTest(.rdna4_hsa, &rdna_c);
+    defer reg.registerCBridgeForTest(.rdna4_hsa, null);
+    const rdna_dyn = try hal.getVTable(.rdna4_hsa);
+
+    // Case 1: silent ERR_CONFIG -> host rebuild diagnostic.
+    OldPlugin.msg = "";
+    OldPlugin.rc = reg.QS_BACKEND_INIT_ERR_CONFIG;
+    try std.testing.expectError(qs.Error.InvalidEnvValue, rdna_dyn.deviceInitDefault(.{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AUTO }, &di));
+    try std.testing.expect(std.mem.indexOf(u8, rdna_dyn.lastError(), "rebuild quickrdna4") != null);
+
+    // Case 2: explicit plugin diagnostic (e.g. QUICKSILVER_RDNA_BACKEND=aql) passes through untouched.
+    OldPlugin.msg = "set QUICKSILVER_RDNA_BACKEND=aql to use ROCr HSA";
+    OldPlugin.rc = reg.QS_BACKEND_INIT_ERR_NO_DEVICE;
+    try std.testing.expectError(qs.Error.NoMetalDevice, rdna_dyn.deviceInitDefault(.{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AUTO }, &di));
+    try std.testing.expect(std.mem.indexOf(u8, rdna_dyn.lastError(), "QUICKSILVER_RDNA_BACKEND=aql") != null);
+
+    // Case 3: Device.initForTest encodes RDNA transport + visible ordinal into BackendConfig.flags
+    // for `.rdna4_hsa` while keeping `flags == 0` for non-RDNA backends (`.cuda`).
+    defer qs.config.resetForTest();
+    try qs.config.setRdnaForTest("pm4", "1,2");
+    OldPlugin.msg = "";
+    OldPlugin.rc = reg.QS_BACKEND_INIT_OK;
+    var prof: qs.quickdevice.DeviceProfile = .{};
+    defer prof.deinit(std.testing.allocator);
+    try prof.setField(std.testing.allocator, .page_size, 16384, .host);
+    try prof.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+    const facts = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(facts);
+    var d_test = try qs.Device.initForTest(rdna_dyn, facts);
+    defer d_test.deinit();
+    const want_flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_PM4 |
+        hal.BACKEND_CONFIG_FLAG_RDNA_ORDINAL_SET |
+        (@as(u32, 1) << hal.BACKEND_CONFIG_RDNA_ORDINAL_SHIFT);
+    try std.testing.expectEqual(want_flags, OldPlugin.last_flags);
+
+    // Non-RDNA backend `.cuda` still receives `flags == 0` even when RDNA env vars are set.
+    var cuda_c2 = plugin_export.exportZigVTable(&hal.cuda.vtable, "0.1.0");
+    cuda_c2.device_init_default = OldPlugin.devInit;
+    cuda_c2.device_release = OldPlugin.devRel;
+    reg.registerCBridgeForTest(.cuda, &cuda_c2);
+    defer reg.registerCBridgeForTest(.cuda, null);
+    const cuda_dyn2 = try hal.getVTable(.cuda);
+    var d_cuda = try qs.Device.initForTest(cuda_dyn2, facts);
+    defer d_cuda.deinit();
+    try std.testing.expectEqual(@as(u32, 0), OldPlugin.last_flags);
+}
+
 test "PG-V2a T5 (#531): headless recording vtable observes every MemPool and Context residency, release, and arch op" {
     const hal = qs.backend;
 
