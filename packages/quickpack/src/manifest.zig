@@ -1279,7 +1279,7 @@ fn writeStringList(w: *std.Io.Writer, allocator: Allocator, items: []const []u8,
     }
 }
 
-fn writeConstStringListSorted(w: *std.Io.Writer, allocator: Allocator, items: []const []const u8, indent: []const u8) !void {
+pub fn writeConstStringListSorted(w: *std.Io.Writer, allocator: Allocator, items: []const []const u8, indent: []const u8) !void {
     const order = try allocator.alloc(usize, items.len);
     defer allocator.free(order);
     for (order, 0..) |*slot, i| slot.* = i;
@@ -1290,7 +1290,7 @@ fn writeConstStringListSorted(w: *std.Io.Writer, allocator: Allocator, items: []
     }.lessThan);
     for (order) |idx| {
         try w.writeAll(indent);
-        try w.writeAll("- ");
+        try w.writeAll("  - ");
         try qsyaml.writeScalar(w, items[idx]);
         try w.writeByte('\n');
     }
@@ -1640,6 +1640,13 @@ pub const DepSpec = struct {
         for (self.endpoints.items) |ep| if (std.mem.eql(u8, ep, "default") or other.matchesEndpoint(ep)) return true;
         for (other.endpoints.items) |ep| if (std.mem.eql(u8, ep, "default") or self.matchesEndpoint(ep)) return true;
         return false;
+    }
+
+    /// Whether every endpoint that installs `other` installs this dependency too.
+    pub fn coversEndpoints(self: *const DepSpec, other: *const DepSpec) bool {
+        if (other.endpoints.items.len == 0) return self.matchesEndpoint("default");
+        for (other.endpoints.items) |ep| if (!self.matchesEndpoint(ep)) return false;
+        return true;
     }
 
     /// The single effective adapter view applied by both the installer and
@@ -2749,16 +2756,7 @@ fn parseDepFromMap(
         switch (files_node.*) {
             .list => {
                 const arr = files_node.asList("files", null) catch return error.InvalidManifest;
-                if (from_shorthand) {
-                    for (dep.files.items) |f| a.free(f);
-                    dep.files.clearRetainingCapacity();
-                }
-                for (arr) |*item| {
-                    const fs = item.asString("files", null) catch return error.InvalidManifest;
-                    const f_dup = try a.dupe(u8, fs);
-                    errdefer a.free(f_dup);
-                    try dep.files.append(a, f_dup);
-                }
+                try replaceFiles(a, arr, &dep.files);
             },
             .map => |*fmap| {
                 if (dep.source != .hf) return error.InvalidManifest;
@@ -2776,17 +2774,7 @@ fn parseDepFromMap(
     }
     const ep_map_opt = entries.getOptionalMap("entrypoints", null) catch return error.InvalidEntrypoint;
     if (ep_map_opt) |ep_m| {
-        if (from_shorthand) {
-            var it = ep_m.entries.iterator();
-            while (it.next()) |kv| {
-                if (dep.entrypoints.fetchSwapRemove(kv.key_ptr.*)) |old| {
-                    var old_val = old.value;
-                    a.free(old.key);
-                    old_val.deinit(a);
-                }
-            }
-        }
-        try parseEntrypointsMap(a, ep_m, &dep.entrypoints);
+        try replaceEntrypoints(a, ep_m, &dep.entrypoints);
     }
     if (entries.getOptionalMap("endpoint_overrides", null) catch return error.InvalidEntrypoint) |ov_m| {
         if (from_shorthand) {
@@ -2804,6 +2792,27 @@ fn parseDepFromMap(
         try parseEntrypointsMap(a, ov_m, &dep.entrypoints);
     }
     return dep;
+}
+
+/// The `files:` list of an entry, in place of the one of its short form.
+pub fn replaceFiles(a: Allocator, list: []const qsyaml.Node, files: *std.ArrayListUnmanaged([]u8)) !void {
+    for (files.items) |f| a.free(f);
+    files.clearRetainingCapacity();
+    for (list) |*item| {
+        const file = try a.dupe(u8, item.asString("files", null) catch return error.InvalidManifest);
+        errdefer a.free(file);
+        try files.append(a, file);
+    }
+}
+
+/// The `entrypoints:` of an entry. Those of its short form for other endpoints stay.
+pub fn replaceEntrypoints(a: Allocator, map: *const qsyaml.Map, entrypoints: *EntrypointMap) !void {
+    for (map.entries.keys()) |key| {
+        var old = entrypoints.fetchSwapRemove(key) orelse continue;
+        a.free(old.key);
+        old.value.deinit(a);
+    }
+    try parseEntrypointsMap(a, map, entrypoints);
 }
 
 fn isSafePinnedFilePath(p: []const u8) bool {
@@ -3095,6 +3104,31 @@ pub fn sectionPathsAlloc(a: Allocator, raw: []const u8, section: []const u8) err
     }
     if (out.items.len == 0) return null;
     return try out.toOwnedSlice(a);
+}
+
+test "error-path: replaceFiles, replaceEntrypoints, hashSortedList" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    var doc = try qsyaml.parse(gpa, "files: [b.zig, a.zig]\nentrypoints:\n  metal:\n    library: own.dylib\n", .{});
+    defer doc.deinit();
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, map: *const qsyaml.Map) !void {
+            var dep = try parseShorthandSpec(a, "backend:metal", "metal", .backend);
+            defer dep.deinit(a);
+            try replaceFiles(a, try map.getList("files", null), &dep.files);
+            try replaceEntrypoints(a, try map.getMap("entrypoints", null), &dep.entrypoints);
+            try std.testing.expectEqual(1, dep.entrypoints.count());
+            try std.testing.expectEqualStrings("own.dylib", dep.entrypoints.get("metal").?.library);
+
+            var listed = std.crypto.hash.sha2.Sha256.init(.{});
+            try hashSortedList(&listed, a, "files", dep.files.items);
+            std.mem.reverse([]u8, dep.files.items);
+            var reversed = std.crypto.hash.sha2.Sha256.init(.{});
+            try hashSortedList(&reversed, a, "files", dep.files.items);
+            try std.testing.expectEqual(listed.finalResult(), reversed.finalResult());
+        }
+    }.body, .{try doc.asMap(null)});
+    try std.testing.expect(runs >= 2);
 }
 
 test "error-path: sectionPathsAlloc" {
@@ -3882,6 +3916,19 @@ fn hashTaggedU64(h: *std.crypto.hash.sha2.Sha256, tag: []const u8, value: u64) v
     hashTaggedBytes(h, tag, &buf);
 }
 
+fn hashSortedList(h: *std.crypto.hash.sha2.Sha256, a: Allocator, tag: []const u8, items: []const []u8) Allocator.Error!void {
+    if (items.len == 0) return;
+    const sorted = try a.dupe([]u8, items);
+    defer a.free(sorted);
+    std.mem.sort([]u8, sorted, {}, struct {
+        fn lessThan(_: void, x: []u8, y: []u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lessThan);
+    hashTaggedU64(h, tag, sorted.len);
+    for (sorted) |item| hashField(h, item);
+}
+
 fn hashEntrypointMap(
     h: *std.crypto.hash.sha2.Sha256,
     a: Allocator,
@@ -4015,7 +4062,9 @@ pub fn baseIdentityDigest(a: Allocator, dep: *const DepSpec) Allocator.Error![32
                     if (ed.version) |v| hashTaggedBytes(&h, "version", v);
                     if (ed.rev) |v| hashTaggedBytes(&h, "rev", v);
                     if (ed.sha256) |v| hashTaggedBytes(&h, "sha256", v);
-                    if (ed.build_cmd) |v| hashTaggedBytes(&h, "build", v);
+                    if (ed.build_cmd) |*v| v.hashTagged(&h, "build");
+                    try hashSortedList(&h, a, "files", ed.files.items);
+                    try hashEntrypointMap(&h, a, "entrypoints", &ed.entrypoints);
                     hashField(&h, "end");
                 }
             }
@@ -4035,20 +4084,7 @@ pub fn baseIdentityDigest(a: Allocator, dep: *const DepSpec) Allocator.Error![32
         }
     }
 
-    if (dep.files.items.len > 0) {
-        const order = try a.alloc(usize, dep.files.items.len);
-        defer a.free(order);
-        for (order, 0..) |*slot, i| slot.* = i;
-        std.mem.sort(usize, order, dep.files.items, struct {
-            fn lessThan(items: []const []u8, x: usize, y: usize) bool {
-                return std.mem.lessThan(u8, items[x], items[y]);
-            }
-        }.lessThan);
-        hashTaggedU64(&h, "files", order.len);
-        for (order) |idx| {
-            hashField(&h, dep.files.items[idx]);
-        }
-    }
+    try hashSortedList(&h, a, "files", dep.files.items);
 
     if (dep.pinned_files.items.len > 0) {
         const order = try a.alloc(usize, dep.pinned_files.items.len);

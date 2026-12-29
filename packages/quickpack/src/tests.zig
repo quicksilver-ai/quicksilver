@@ -4457,11 +4457,10 @@ test "quickpack.fetcher: R24 single-owner pin rule refuses moving refs, unpinned
             \\
         );
         defer ov.deinit(alloc);
-        var extra_dep = try ov.extra_deps.items[0].toDepSpec(alloc);
-        defer extra_dep.deinit(alloc);
+        const extra_dep = &ov.extra_deps.items[0];
         try std.testing.expectEqualStrings("helper", extra_dep.name);
         try std.testing.expectEqualStrings("main", extra_dep.rev.?);
-        try std.testing.expectError(fetcher.FetchError.UnpinnedDependency, fetcher.requireContentPin(&extra_dep));
+        try std.testing.expectError(fetcher.FetchError.UnpinnedDependency, fetcher.requireContentPin(extra_dep));
     }
 
     // 6. Single-owner lock pin validation (`manifest.validateLockedPin`, `resolution.preflight`,
@@ -8508,26 +8507,25 @@ test "baseIdentityDigest matches installer effectiveAdapter precedence and extra
     try std.testing.expect(!std.mem.eql(u8, &d_a, &d_no_ov));
     try std.testing.expect(!std.mem.eql(u8, &d_b, &d_no_ov));
 
-    // 2. extra_deps with identical (name, kind, source) appended in opposite orders
-    //    (e.g. across a recipe chain) must produce identical digests regardless of order.
-    var ed1: adapter.ExtraDep = .{
-        .name = try alloc.dupe(u8, "shared"),
+    // 2. The order of extra_deps does not change the digest.
+    var ed1: manifest.DepSpec = .{
+        .name = try alloc.dupe(u8, "shared_a"),
         .kind = .lib,
         .source = .github,
         .repo = try alloc.dupe(u8, "org/shared"),
         .subdir = try alloc.dupe(u8, "sub/a"),
         .version = try alloc.dupe(u8, "^1.0.0"),
-        .build_cmd = try alloc.dupe(u8, "make a"),
+        .build_cmd = try .fromShellAlloc(alloc, "make a"),
     };
     defer ed1.deinit(alloc);
-    var ed2: adapter.ExtraDep = .{
-        .name = try alloc.dupe(u8, "shared"),
+    var ed2: manifest.DepSpec = .{
+        .name = try alloc.dupe(u8, "shared_b"),
         .kind = .lib,
         .source = .github,
         .repo = try alloc.dupe(u8, "org/shared"),
         .subdir = try alloc.dupe(u8, "sub/a"),
         .rev = try alloc.dupe(u8, "0123456789abcdef0123456789abcdef01234567"),
-        .build_cmd = try alloc.dupe(u8, "make b"),
+        .build_cmd = try .fromShellAlloc(alloc, "make b"),
     };
     defer ed2.deinit(alloc);
 
