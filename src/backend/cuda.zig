@@ -264,6 +264,69 @@ const CapturedGraph = struct {
     }
 };
 
+/// Maximum number of concurrent side streams supported during multi-stream CUDA Graph capture.
+pub const MAX_GRAPH_LANES: u8 = 3;
+
+/// Marks a contiguous range `[start_cmd, end_cmd)` in a baked `ReplayGraph` to execute on side
+/// stream `lane` (`1..MAX_GRAPH_LANES`), forked from the main capture stream before
+/// `fork_before_cmd` and joined back onto the main stream before `join_before_cmd`.
+pub const GraphLaneSpan = struct {
+    fork_before_cmd: u32,
+    start_cmd: u32,
+    end_cmd: u32,
+    join_before_cmd: u32,
+    lane: u8,
+    /// If `extra_wait_after_cmd != maxInt(u32)`, main stream records an event immediately after
+    /// `extra_wait_after_cmd` and this side lane waits on it immediately before `extra_wait_before_cmd`.
+    extra_wait_after_cmd: u32 = std.math.maxInt(u32),
+    extra_wait_before_cmd: u32 = std.math.maxInt(u32),
+    /// Disable programmatic dependent launch on every command in `[start_cmd, end_cmd)`.
+    disable_pdl: bool = false,
+    /// Disable programmatic dependent launch on `start_cmd` (the first command after `cuStreamWaitEvent`).
+    first_plain: bool = true,
+};
+
+fn validateGraphLanes(lanes: []const GraphLaneSpan, n_cmds: usize) Error!void {
+    for (lanes, 0..) |a, i| {
+        if (a.lane < 1 or a.lane > MAX_GRAPH_LANES) return error.InvalidShape;
+        if (a.start_cmd >= a.end_cmd) return error.InvalidShape;
+        if (a.fork_before_cmd > a.start_cmd) return error.InvalidShape;
+        if (a.end_cmd > a.join_before_cmd) return error.InvalidShape;
+        if (a.join_before_cmd > n_cmds) return error.InvalidShape;
+        const has_extra = a.extra_wait_after_cmd != std.math.maxInt(u32) or a.extra_wait_before_cmd != std.math.maxInt(u32);
+        if (has_extra) {
+            if (a.extra_wait_after_cmd >= a.start_cmd or a.extra_wait_after_cmd < a.fork_before_cmd) return error.InvalidShape;
+            if (a.extra_wait_before_cmd < a.start_cmd or a.extra_wait_before_cmd >= a.end_cmd) return error.InvalidShape;
+        }
+        for (lanes[i + 1 ..]) |b| {
+            // No two spans may claim the same command index.
+            if (a.start_cmd < b.end_cmd and b.start_cmd < a.end_cmd) return error.InvalidShape;
+            // Spans sharing a lane must be non-overlapping in [fork_before_cmd, join_before_cmd).
+            if (a.lane == b.lane and a.fork_before_cmd < b.join_before_cmd and b.fork_before_cmd < a.join_before_cmd) {
+                return error.InvalidShape;
+            }
+        }
+    }
+}
+
+/// Attaches multi-stream fork/join spans to the next `ReplayGraph` capture on `stream`.
+/// Consumed and cleared automatically by the next `encReplayBatch` call on `stream`.
+/// Passing an empty slice clears any previously staged spans.
+pub fn setNextReplayGraphLanes(stream: device.Stream, lanes: []const GraphLaneSpan) Error!void {
+    try requireCuda(stream.vt, "setNextReplayGraphLanes");
+    try validateGraphLanes(lanes, std.math.maxInt(u32));
+    const s = as(Stream, stream.raw);
+    const owned: []GraphLaneSpan = if (lanes.len > 0)
+        alloc.dupe(GraphLaneSpan, lanes) catch return error.OutOfMemory
+    else
+        &.{};
+    _ = std.c.pthread_mutex_lock(&s.graphs_mu);
+    const prev = s.next_lanes;
+    s.next_lanes = owned;
+    _ = std.c.pthread_mutex_unlock(&s.graphs_mu);
+    if (prev.len > 0) alloc.free(prev);
+}
+
 const Stream = struct {
     refs: Ref = .init(1),
     d: *Device,
@@ -274,6 +337,11 @@ const Stream = struct {
     submit_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     graphs_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     capture_stream: ?H = null,
+    capture_side_streams: [MAX_GRAPH_LANES]?H = @splat(null),
+    capture_fork_ev: ?H = null,
+    capture_extra_evs: [MAX_GRAPH_LANES]?H = @splat(null),
+    capture_join_evs: [MAX_GRAPH_LANES]?H = @splat(null),
+    next_lanes: []GraphLaneSpan = &.{},
     graphs: std.ArrayList(*CapturedGraph) = .empty,
     fn sync(s: *Stream) Error!void {
         try check(s.d.cu.cuStreamSynchronize(s.raw),"cuStreamSynchronize",error.CommandBufferExecutionFailed);
@@ -281,12 +349,23 @@ const Stream = struct {
     fn destroy(s: *Stream) void {
         defer release(s.d);
         s.completer.shutdown();
+        if (s.next_lanes.len > 0) alloc.free(s.next_lanes);
         for (s.graphs.items) |g| release(g);
         s.graphs.deinit(alloc);
         _ = std.c.pthread_mutex_destroy(&s.graphs_mu);
         _ = std.c.pthread_mutex_destroy(&s.submit_mu);
         s.d.push() catch return;
         defer s.d.pop();
+        if (s.capture_fork_ev) |ev| _ = s.d.cu.cuEventDestroy_v2(ev);
+        for (s.capture_extra_evs) |ev_opt| {
+            if (ev_opt) |ev| _ = s.d.cu.cuEventDestroy_v2(ev);
+        }
+        for (s.capture_join_evs) |ev_opt| {
+            if (ev_opt) |ev| _ = s.d.cu.cuEventDestroy_v2(ev);
+        }
+        for (s.capture_side_streams) |st_opt| {
+            if (st_opt) |st| _ = s.d.cu.cuStreamDestroy_v2(st);
+        }
         if (s.capture_stream) |cap| _ = s.d.cu.cuStreamDestroy_v2(cap);
         _ = s.d.cu.cuStreamDestroy_v2(s.raw);
     }
@@ -1073,7 +1152,15 @@ fn launchOne(cu: *const api.Driver, stream_raw: H, item: *const Launch, failed: 
         try check(cu.cuLaunchKernel(item.function, g[0], g[1], g[2], b[0], b[1], b[2], item.shared, stream_raw, &item.params, null), "cuLaunchKernel", failed);
     }
 }
-fn captureGraph(s: *Stream, digest: Digest, launches: []const Launch, kernels: []*Kernel, buffers: []*Buffer) Error!*CapturedGraph {
+fn captureGraph(
+    s: *Stream,
+    digest: Digest,
+    launches: []const Launch,
+    kernels: []*Kernel,
+    buffers: []*Buffer,
+    lanes: []const GraphLaneSpan,
+) Error!*CapturedGraph {
+    try validateGraphLanes(lanes, launches.len);
     const d = s.d;
     const cu = &d.cu;
     const failed = error.CommandBufferCommitFailed;
@@ -1083,6 +1170,31 @@ fn captureGraph(s: *Stream, digest: Digest, launches: []const Launch, kernels: [
         var cap: H = undefined;
         try check(cu.cuStreamCreate(&cap, 1), "cuStreamCreate(capture)", failed);
         s.capture_stream = cap;
+    }
+    if (lanes.len > 0) {
+        if (s.capture_fork_ev == null) {
+            var ev: H = undefined;
+            try check(cu.cuEventCreate(&ev, 2), "cuEventCreate(fork)", failed);
+            s.capture_fork_ev = ev;
+        }
+        for (lanes) |sp| {
+            const idx: usize = sp.lane - 1;
+            if (s.capture_side_streams[idx] == null) {
+                var st: H = undefined;
+                try check(cu.cuStreamCreate(&st, 1), "cuStreamCreate(side)", failed);
+                s.capture_side_streams[idx] = st;
+            }
+            if (s.capture_join_evs[idx] == null) {
+                var ev: H = undefined;
+                try check(cu.cuEventCreate(&ev, 2), "cuEventCreate(join)", failed);
+                s.capture_join_evs[idx] = ev;
+            }
+            if (sp.extra_wait_after_cmd != std.math.maxInt(u32) and s.capture_extra_evs[idx] == null) {
+                var ev: H = undefined;
+                try check(cu.cuEventCreate(&ev, 2), "cuEventCreate(extra)", failed);
+                s.capture_extra_evs[idx] = ev;
+            }
+        }
     }
     const cap_stream = s.capture_stream.?;
     // Raise dynamic shared memory limits before stream capture begins (forbidden during capture).
@@ -1095,7 +1207,72 @@ fn captureGraph(s: *Stream, digest: Digest, launches: []const Launch, kernels: [
             if (discard) |dg| _ = cu.cuGraphDestroy(dg);
         }
     };
-    for (launches) |*item| try launchOne(cu, cap_stream, item, failed);
+    if (lanes.len == 0) {
+        for (launches) |*item| try launchOne(cu, cap_stream, item, failed);
+    } else {
+        for (launches, 0..) |*item, idx_usize| {
+            const i: u32 = @intCast(idx_usize);
+            // 1. Join any completed side lanes whose join point is before command `i`.
+            for (lanes) |sp| {
+                if (sp.join_before_cmd == i) {
+                    try check(cu.cuStreamWaitEvent(cap_stream, s.capture_join_evs[sp.lane - 1].?, 0), "cuStreamWaitEvent(join)", failed);
+                }
+            }
+            // 2. Fork any side lanes whose fork point is before command `i`.
+            var any_fork = false;
+            for (lanes) |sp| {
+                if (sp.fork_before_cmd == i) {
+                    any_fork = true;
+                    break;
+                }
+            }
+            if (any_fork) {
+                try check(cu.cuEventRecord(s.capture_fork_ev.?, cap_stream), "cuEventRecord(fork)", failed);
+                for (lanes) |sp| {
+                    if (sp.fork_before_cmd == i) {
+                        try check(cu.cuStreamWaitEvent(s.capture_side_streams[sp.lane - 1].?, s.capture_fork_ev.?, 0), "cuStreamWaitEvent(fork)", failed);
+                    }
+                }
+            }
+            // 3. Launch command `i` on its assigned lane (or main stream), honoring extra wait and PDL rules.
+            var target_stream = cap_stream;
+            var launch_item = item.*;
+            var ending_lane: u8 = 0;
+            for (lanes) |sp| {
+                if (i >= sp.start_cmd and i < sp.end_cmd) {
+                    const lidx: usize = sp.lane - 1;
+                    target_stream = s.capture_side_streams[lidx].?;
+                    if (sp.extra_wait_before_cmd == i) {
+                        try check(cu.cuStreamWaitEvent(target_stream, s.capture_extra_evs[lidx].?, 0), "cuStreamWaitEvent(extra)", failed);
+                    }
+                    if (sp.disable_pdl or (sp.first_plain and i == sp.start_cmd)) {
+                        launch_item.pdl = false;
+                    }
+                    if (i + 1 == sp.end_cmd) ending_lane = sp.lane;
+                    break;
+                }
+            }
+            try launchOne(cu, target_stream, &launch_item, failed);
+            // 4. Record any extra main-stream event after command `i`.
+            for (lanes) |sp| {
+                if (sp.extra_wait_after_cmd == i) {
+                    try check(cu.cuEventRecord(s.capture_extra_evs[sp.lane - 1].?, cap_stream), "cuEventRecord(extra)", failed);
+                }
+            }
+            // 5. Record join event at the end of a side lane span.
+            if (ending_lane != 0) {
+                const lidx: usize = ending_lane - 1;
+                try check(cu.cuEventRecord(s.capture_join_evs[lidx].?, s.capture_side_streams[lidx].?), "cuEventRecord(join)", failed);
+            }
+        }
+        // Join any side lanes terminating at the end of the graph.
+        const end_idx: u32 = @intCast(launches.len);
+        for (lanes) |sp| {
+            if (sp.join_before_cmd == end_idx) {
+                try check(cu.cuStreamWaitEvent(cap_stream, s.capture_join_evs[sp.lane - 1].?, 0), "cuStreamWaitEvent(join_end)", failed);
+            }
+        }
+    }
     var raw_graph: H = undefined;
     capturing = false;
     try check(cu.cuStreamEndCapture(cap_stream, &raw_graph), "cuStreamEndCapture", failed);
@@ -1131,22 +1308,33 @@ fn replayBatch(
     const cmds = cmds_ptr[0..n_cmds];
     const binds = binds_ptr[0..n_binds];
 
+    // Atomically consume any staged multi-stream lane spans for this capture.
+    _ = std.c.pthread_mutex_lock(&s.graphs_mu);
+    const pending_lanes = s.next_lanes;
+    s.next_lanes = &.{};
+    _ = std.c.pthread_mutex_unlock(&s.graphs_mu);
+    defer if (pending_lanes.len > 0) alloc.free(pending_lanes);
+
     const attrs_epoch = launch_attrs_epoch.load(.acquire);
     const fast_key = computeFastReplayKey(attrs_epoch, cmds, binds, bytes_pool, bytes_pool_len, patches, n_patches);
-    if (fast_key) |fk| {
-        _ = std.c.pthread_mutex_lock(&s.graphs_mu);
-        for (s.graphs.items) |g| {
-            if (g.fast_key) |gk| {
-                if (gk.attrs_epoch == fk.attrs_epoch and gk.lo == fk.lo and gk.hi == fk.hi) {
-                    retain(g);
-                    _ = std.c.pthread_mutex_unlock(&s.graphs_mu);
-                    errdefer release(g);
-                    try c.work.append(c.arena.allocator(), .{ .graph = g });
-                    return;
+    if (pending_lanes.len == 0) {
+        if (fast_key) |fk| {
+            _ = std.c.pthread_mutex_lock(&s.graphs_mu);
+            for (s.graphs.items) |g| {
+                if (g.fast_key) |gk| {
+                    if (gk.attrs_epoch == fk.attrs_epoch and gk.lo == fk.lo and gk.hi == fk.hi) {
+                        retain(g);
+                        _ = std.c.pthread_mutex_unlock(&s.graphs_mu);
+                        errdefer release(g);
+                        try c.work.append(c.arena.allocator(), .{ .graph = g });
+                        return;
+                    }
                 }
             }
+            _ = std.c.pthread_mutex_unlock(&s.graphs_mu);
         }
-        _ = std.c.pthread_mutex_unlock(&s.graphs_mu);
+    } else {
+        try validateGraphLanes(pending_lanes, n_cmds);
     }
 
     var scratch = std.heap.ArenaAllocator.init(alloc);
@@ -1263,14 +1451,15 @@ fn replayBatch(
     _ = std.c.pthread_mutex_lock(&s.graphs_mu);
     defer _ = std.c.pthread_mutex_unlock(&s.graphs_mu);
 
-    var found: ?*CapturedGraph = null;
-    for (s.graphs.items) |g| {
+    var found_idx: ?usize = null;
+    for (s.graphs.items, 0..) |g, gi| {
         if (std.mem.eql(u8, &g.digest, &digest)) {
-            found = g;
+            found_idx = gi;
             break;
         }
     }
-    const graph = if (found) |g| blk: {
+    const graph = if (found_idx != null and pending_lanes.len == 0) blk: {
+        const g = s.graphs.items[found_idx.?];
         g.fast_key = fast_key;
         break :blk g;
     } else blk: {
@@ -1278,14 +1467,19 @@ fn replayBatch(
         errdefer alloc.free(k_owned);
         const b_owned = try alloc.dupe(*Buffer, seen_buffers.items);
         errdefer alloc.free(b_owned);
-        const cg = try captureGraph(s, digest, launches.items, k_owned, b_owned);
+        const cg = try captureGraph(s, digest, launches.items, k_owned, b_owned, pending_lanes);
         errdefer release(cg);
         cg.fast_key = fast_key;
-        if (s.graphs.items.len >= max_cached_graphs) {
-            const evicted = s.graphs.orderedRemove(0);
-            release(evicted);
+        if (found_idx) |gi| {
+            release(s.graphs.items[gi]);
+            s.graphs.items[gi] = cg;
+        } else {
+            if (s.graphs.items.len >= max_cached_graphs) {
+                const evicted = s.graphs.orderedRemove(0);
+                release(evicted);
+            }
+            try s.graphs.append(alloc, cg);
         }
-        try s.graphs.append(alloc, cg);
         break :blk cg;
     };
     retain(graph);
@@ -1426,6 +1620,8 @@ const FakeDriver = struct {
     var graph_captures: u32 = 0;
     var graph_uploads: u32 = 0;
     var graph_launches: u32 = 0;
+    var event_records: u32 = 0;
+    var stream_waits: u32 = 0;
     var graph_execs_live: std.atomic.Value(i32) = .init(0);
     var graphs_live: std.atomic.Value(i32) = .init(0);
 
@@ -1471,6 +1667,8 @@ const FakeDriver = struct {
         graph_captures = 0;
         graph_uploads = 0;
         graph_launches = 0;
+        event_records = 0;
+        stream_waits = 0;
         graph_execs_live.store(0, .release);
         graphs_live.store(0, .release);
         gate.store(true,.release);
@@ -1504,7 +1702,8 @@ const FakeDriver = struct {
     fn syncStream(_: H) callconv(.c) c_int { stream_syncs += 1; return 0; }
     fn newEvent(out: *H,_: u32) callconv(.c) c_int { out.* = &token; _ = events.fetchAdd(1,.acq_rel); return 0; }
     fn freeEvent(_: H) callconv(.c) c_int { _ = events.fetchSub(1,.acq_rel); return 0; }
-    fn record(_: H,_: H) callconv(.c) c_int { return 0; }
+    fn record(_: H,_: H) callconv(.c) c_int { event_records += 1; return 0; }
+    fn streamWaitEvent(_: H,_: H,_: u32) callconv(.c) c_int { stream_waits += 1; return 0; }
     fn syncEvent(_: H) callconv(.c) c_int {
         while (!gate.load(.acquire)) std.Thread.yield() catch {};
         return sync_status;
@@ -1558,6 +1757,7 @@ const FakeDriver = struct {
         cu.cuEventDestroy_v2 = freeEvent;
         cu.cuEventRecord = record;
         cu.cuEventSynchronize = syncEvent;
+        cu.cuStreamWaitEvent = streamWaitEvent;
         cu.cuLaunchKernel = launchKernel;
         cu.cuLaunchKernelEx = launchKernelEx;
         cu.cuTensorMapEncodeTiled = encodeTensorMapTiled;
@@ -2125,6 +2325,74 @@ test "cuda: encReplayBatch captures once per fingerprint, replays via cuGraphLau
         end(enc);
         cmdRelease(c);
     }
+
+    kernelRelease(k.raw);
+    streamRelease(s);
+    deviceRelease(d);
+    try FakeDriver.expectAllFreed();
+}
+
+test "cuda: multi-stream ReplayGraph lanes validate spans, fork/join across side streams, and clean up" {
+    const d = try FakeDriver.device();
+    const s = try streamCreate(d);
+    const qs_stream: device.Stream = .{ .vt = &vtable, .raw = s };
+    const cubin = fakeCubin(8);
+    const k = try compile(d, .cubin, &cubin, "k_ms", .fast);
+
+    // Non-CUDA stream is refused.
+    var non_cuda_vt = vtable;
+    non_cuda_vt.kind = .metal;
+    var dummy_non_cuda: u8 = 0;
+    try std.testing.expectError(error.UnsupportedOperation, setNextReplayGraphLanes(.{ .vt = &non_cuda_vt, .raw = &dummy_non_cuda }, &.{}));
+
+    // Invalid spans (lane 0, lane > MAX_GRAPH_LANES, empty range, overlapping commands, same-lane overlap) are refused.
+    try std.testing.expectError(error.InvalidShape, setNextReplayGraphLanes(qs_stream, &.{.{ .fork_before_cmd = 0, .start_cmd = 0, .end_cmd = 1, .join_before_cmd = 2, .lane = 0 }}));
+    try std.testing.expectError(error.InvalidShape, setNextReplayGraphLanes(qs_stream, &.{.{ .fork_before_cmd = 0, .start_cmd = 0, .end_cmd = 1, .join_before_cmd = 2, .lane = MAX_GRAPH_LANES + 1 }}));
+    try std.testing.expectError(error.InvalidShape, setNextReplayGraphLanes(qs_stream, &.{.{ .fork_before_cmd = 0, .start_cmd = 1, .end_cmd = 1, .join_before_cmd = 2, .lane = 1 }}));
+    try std.testing.expectError(error.InvalidShape, setNextReplayGraphLanes(qs_stream, &.{
+        .{ .fork_before_cmd = 0, .start_cmd = 0, .end_cmd = 2, .join_before_cmd = 3, .lane = 1 },
+        .{ .fork_before_cmd = 0, .start_cmd = 1, .end_cmd = 3, .join_before_cmd = 3, .lane = 2 },
+    }));
+    try std.testing.expectError(error.InvalidShape, setNextReplayGraphLanes(qs_stream, &.{
+        .{ .fork_before_cmd = 0, .start_cmd = 0, .end_cmd = 1, .join_before_cmd = 3, .lane = 1 },
+        .{ .fork_before_cmd = 2, .start_cmd = 2, .end_cmd = 3, .join_before_cmd = 4, .lane = 1 },
+    }));
+
+    const cmd_tpl: hal.ReplayCmd = .{
+        .pso = k.raw,
+        .binding_start = 0,
+        .binding_count = 0,
+        .barrier_before = 0,
+        .use_threadgroups = 1,
+        .grid = .{ 1, 1, 1 },
+        .tg = .{ 32, 1, 1 },
+        .tgmem_len = 0,
+        .tgmem_idx = 0,
+    };
+    const cmds = [_]hal.ReplayCmd{ cmd_tpl, cmd_tpl, cmd_tpl, cmd_tpl, cmd_tpl };
+    const empty_binds: [1]hal.ReplayBind = undefined;
+
+    // Fork lanes 1 & 2 before cmd 1 (cmd 1 on lane 1, cmd 2 on lane 2, cmd 3 on main), join before cmd 4.
+    const lanes = [_]GraphLaneSpan{
+        .{ .fork_before_cmd = 1, .start_cmd = 1, .end_cmd = 2, .join_before_cmd = 4, .lane = 1 },
+        .{ .fork_before_cmd = 1, .start_cmd = 2, .end_cmd = 3, .join_before_cmd = 4, .lane = 2 },
+    };
+    try setNextReplayGraphLanes(qs_stream, &lanes);
+
+    for (0..3) |_| {
+        const c = try cmdBegin(s, false);
+        const enc = try beginCompute(c);
+        try replayBatch(enc, &cmds, cmds.len, &empty_binds, 0, null, 0, null, 0, 0);
+        end(enc);
+        _ = try commitWait(c, 0);
+    }
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.graph_captures);
+    try std.testing.expectEqual(@as(u32, 3), FakeDriver.graph_launches);
+    try std.testing.expectEqual(@as(u32, 5), FakeDriver.launches);
+    // 1 fork record + 2 side join records during capture (plus 3 completion marker records = 6 total).
+    try std.testing.expectEqual(@as(u32, 6), FakeDriver.event_records);
+    // 2 fork waits (lane 1, lane 2) + 2 join waits on main stream = 4 stream waits.
+    try std.testing.expectEqual(@as(u32, 4), FakeDriver.stream_waits);
 
     kernelRelease(k.raw);
     streamRelease(s);

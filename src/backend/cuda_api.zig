@@ -39,6 +39,7 @@ pub const Driver = struct {
     cuEventDestroy_v2: *const fn (H) callconv(.c) c_int,
     cuEventRecord: *const fn (H, H) callconv(.c) c_int,
     cuEventSynchronize: *const fn (H) callconv(.c) c_int,
+    cuStreamWaitEvent: *const fn (H, H, u32) callconv(.c) c_int,
     cuLaunchKernel: *const fn (H, u32, u32, u32, u32, u32, u32, u32, H, [*]const *const anyopaque, ?H) callconv(.c) c_int,
     cuLaunchKernelEx: *const fn (*const LaunchConfig, H, [*]const *const anyopaque, ?H) callconv(.c) c_int,
     cuTensorMapEncodeTiled: *const fn (*TensorMap, c_int, u32, u64, [*]const u64, [*]const u64, [*]const u32, [*]const u32, c_int, c_int, c_int, c_int) callconv(.c) c_int,
