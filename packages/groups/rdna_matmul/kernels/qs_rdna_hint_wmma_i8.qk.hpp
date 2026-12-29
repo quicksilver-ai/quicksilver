@@ -234,8 +234,9 @@ QS_FUNC QS_FORCEINLINE void gemm_wmma_i8_body(
     const qs_u32 hi = lane >> 4u;
     const qs_u32 wm = (wave / kWavesN) * 32u;
     const qs_u32 wn = (wave % kWavesN) * 32u;
-    // A wave whose whole part lies outside the matrix only loads and waits.
-    const bool live = tile_m + wm < p.M && tile_n + wn < p.N;
+    // In the large tile, a wave whose whole part lies outside the matrix only loads and waits.
+    // The 64x64 tile has no such test: with it, the HINT8 kernel spills on gfx1151.
+    const bool live = BM == 64u || (tile_m + wm < p.M && tile_n + wn < p.N);
 
     QS_SHARED(qs_u32, lds_a, BM * kLdsRowU32);
     QS_SHARED(qs_u32, lds_b, BN * kLdsRowU32);
