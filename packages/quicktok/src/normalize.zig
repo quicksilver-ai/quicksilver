@@ -13,6 +13,7 @@
 //! - `content`: string kept, `null` kept as JSON `null`, array flattened from
 //!   `{"type":"text","text":"..."}` parts (any other part -> `UnsupportedContentPart`).
 //! - `tool_calls`: parses JSON-string `arguments` into key-order-preserving JSON objects.
+//! - Keeps the top-level `enable_thinking` and `reasoning_effort`; `fitTemplate` gives them to the template.
 //! - Strips non-template OpenAI fields (`model`, `temperature`, `max_tokens`, `stream`, ...).
 //! - Keeps the role `developer`, as transformers does. A server that wants another role changes the request (`canonicalRole`).
 
@@ -20,6 +21,7 @@ const std = @import("std");
 const qsyaml = @import("qsyaml");
 const diag = @import("diag.zig");
 const mlx_serve_text = @import("mlx_serve_text");
+const family = @import("template_family.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -68,6 +70,8 @@ fn normalizeArguments(aa: Allocator, v: std.json.Value) NormalizeError!std.json.
     return switch (v) {
         .object => v,
         .string => |s| {
+            // A streamed call without arguments ends with an empty string.
+            if (std.mem.trim(u8, s, " \t\r\n").len == 0) return .{ .object = .empty };
             const parsed = qsyaml.json.parseFromSliceLeakyMaxDepth(std.json.Value, aa, s, .{}, MAX_TOOL_ARGS_NESTING_DEPTH) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.NestingTooDeep => {
@@ -411,7 +415,7 @@ pub fn normalizeChatRequestAlloc(allocator: Allocator, raw_json: []const u8) Nor
     }
 
     if (forced_tool) |ft| {
-        const instr = try mlx_serve_text.tools_choice.toolChoiceInstruction(aa, ft);
+        const instr = std.mem.trim(u8, try mlx_serve_text.tools_choice.toolChoiceInstruction(aa, ft), "\n");
         const first_is_system = norm_msgs.items.len > 0 and
             norm_msgs.items[0] == .object and
             if (norm_msgs.items[0].object.get("role")) |rv|
@@ -422,18 +426,18 @@ pub fn normalizeChatRequestAlloc(allocator: Allocator, raw_json: []const u8) Nor
             var sys_obj = &norm_msgs.items[0].object;
             if (sys_obj.get("content")) |cv| {
                 if (cv == .string and cv.string.len > 0) {
-                    const merged = try std.mem.concat(aa, u8, &.{ cv.string, instr });
+                    const merged = try std.mem.concat(aa, u8, &.{ cv.string, "\n\n", instr });
                     try sys_obj.put(aa, "content", .{ .string = merged });
                 } else {
-                    try sys_obj.put(aa, "content", .{ .string = std.mem.trimStart(u8, instr, "\n") });
+                    try sys_obj.put(aa, "content", .{ .string = instr });
                 }
             } else {
-                try sys_obj.put(aa, "content", .{ .string = std.mem.trimStart(u8, instr, "\n") });
+                try sys_obj.put(aa, "content", .{ .string = instr });
             }
         } else {
             var sys_obj: std.json.ObjectMap = .empty;
             try sys_obj.put(aa, "role", .{ .string = "system" });
-            try sys_obj.put(aa, "content", .{ .string = std.mem.trimStart(u8, instr, "\n") });
+            try sys_obj.put(aa, "content", .{ .string = instr });
             try norm_msgs.insert(0, .{ .object = sys_obj });
         }
     }
@@ -457,6 +461,10 @@ pub fn normalizeChatRequestAlloc(allocator: Allocator, raw_json: []const u8) Nor
         }
     }
 
+    // A value of another type counts as absent, as in mlx-serve.
+    if (root.get("enable_thinking")) |v| if (v == .bool) try out.put(aa, "enable_thinking", v);
+    if (root.get("reasoning_effort")) |v| if (v == .string) try out.put(aa, "reasoning_effort", v);
+
     if (root.get("chat_template_kwargs")) |kwargs| {
         try validateTemplateKwargs(kwargs);
         if (kwargs == .object) {
@@ -474,4 +482,77 @@ pub fn normalizeChatRequestAlloc(allocator: Allocator, raw_json: []const u8) Nor
     }
 
     return std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = out }, .{});
+}
+
+/// Changes a normalized request to what the template `tpl` can read, as mlx-serve does. `aa` keeps what is added.
+pub fn fitTemplate(aa: Allocator, request: *std.json.ObjectMap, tpl: []const u8) Allocator.Error!void {
+    const string_content = family.requiresStringContent(tpl);
+    const reasoning_field = family.requiresReasoningField(tpl);
+    if (string_content or reasoning_field) for (request.get("messages").?.array.items) |*m| {
+        const message = &m.object;
+        if (string_content and (message.get("content") orelse .null) == .null) {
+            try message.put(aa, "content", .{ .string = "" });
+        }
+        if (reasoning_field and std.mem.eql(u8, message.get("role").?.string, "assistant") and !message.contains("reasoning_content")) {
+            try message.put(aa, "reasoning_content", .{ .string = "" });
+        }
+    };
+    if (family.requiresToolKeys(tpl)) if (request.get("tools")) |tools| for (tools.array.items) |*tool| {
+        if (tool.* != .object) continue;
+        const function = tool.object.getPtr("function") orelse continue;
+        if (function.* != .object) continue;
+        if (!function.object.contains("description")) try function.object.put(aa, "description", .{ .string = "" });
+        if (!function.object.contains("parameters")) {
+            var parameters: std.json.ObjectMap = .empty;
+            try parameters.put(aa, "type", .{ .string = "object" });
+            try parameters.put(aa, "properties", .{ .object = .empty });
+            try function.object.put(aa, "parameters", .{ .object = parameters });
+        }
+    };
+    try fitThinking(aa, request, tpl);
+}
+
+/// Puts the top-level `enable_thinking` and `reasoning_effort` among the globals of the template, in the words that it
+/// knows. They win over `chat_template_kwargs`. A request without them keeps its kwargs and the template's defaults.
+fn fitThinking(aa: Allocator, request: *std.json.ObjectMap, tpl: []const u8) Allocator.Error!void {
+    if (!request.contains("enable_thinking") and !request.contains("reasoning_effort")) return;
+    var globals: std.json.ObjectMap = if (request.get("chat_template_kwargs")) |kwargs| kwargs.object else .empty;
+    const enable = request.get("enable_thinking") orelse globals.get("enable_thinking") orelse .null;
+    const effort_value = request.get("reasoning_effort") orelse globals.get("reasoning_effort") orelse .null;
+    const effort: ?[]const u8 = if (effort_value == .string) effort_value.string else null;
+    const thinking = (enable == .bool and enable.bool) or (effort != null and !std.mem.eql(u8, effort.?, "none"));
+
+    try globals.put(aa, "enable_thinking", .{ .bool = thinking or family.refusesThinkingOff(tpl) });
+    if (family.readsThinkingMode(tpl)) {
+        try globals.put(aa, "thinking_mode", .{ .string = if (thinking) "thinking" else "chat" });
+    }
+    // Some templates turn thinking off only by the effort.
+    if (effort != null or !thinking) {
+        try globals.put(aa, "reasoning_effort", .{ .string = family.effortWord(tpl, effort, thinking) });
+        if (family.readsStrength(tpl)) {
+            try globals.put(aa, "reasoning_strength", .{ .string = family.strengthWord(effort, thinking) });
+        }
+    }
+    try request.put(aa, "chat_template_kwargs", .{ .object = globals });
+}
+
+test "error-path: fitTemplate, fitThinking" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator) !void {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const aa = arena.allocator();
+            var request = (try std.json.parseFromSliceLeaky(std.json.Value, aa,
+                \\{"messages":[{"role":"assistant"}],"tools":[{"function":{"name":"f"}}],"reasoning_effort":"low"}
+            , .{})).object;
+            try fitTemplate(aa, &request, "<|channel|> 'ifm|think' fn.description | tojson thinking_mode reasoning_strength");
+            try std.testing.expectEqual(4, request.get("chat_template_kwargs").?.object.count());
+
+            var bare = (try std.json.parseFromSliceLeaky(std.json.Value, aa, "{\"enable_thinking\":false}", .{})).object;
+            try fitThinking(aa, &bare, "");
+            try std.testing.expectEqualStrings("no_think", bare.get("chat_template_kwargs").?.object.get("reasoning_effort").?.string);
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
 }
