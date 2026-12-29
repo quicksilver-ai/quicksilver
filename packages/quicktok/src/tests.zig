@@ -1223,7 +1223,7 @@ test "quicktok (#2102): a broken byte token does not change text that was sent" 
 
     const b = BYTE_ID;
     const bad = "\u{FFFD}";
-    try std.testing.expectEqual(0, try wrongStreamCases(&tok,&.{
+    try std.testing.expectEqual(0, try wrongStreamCases(&tok, &.{
         .{ .name = "newline, cut character", .ids = &.{ b + 0x0A, b + 0xF0 }, .sent = &.{ "\n", "", bad } },
         .{ .name = "letter, cut character", .ids = &.{ b + 0x61, b + 0xF0 }, .sent = &.{ "a", "", bad } },
         .{ .name = "newline, two of four bytes", .ids = &.{ b + 0x0A, b + 0xF0, b + 0x9F }, .sent = &.{ "\n", "", "", bad ++ bad } },
@@ -1256,7 +1256,7 @@ test "quicktok (#2102): an added token that is not skipped ends a broken row of 
     defer gpa.free(json);
     var tok = try qt.Tokenizer.openJsonBytes(std.testing.io, gpa, json);
     defer tok.deinit();
-    try std.testing.expectEqual(0, try wrongStreamCases(&tok,&.{
+    try std.testing.expectEqual(0, try wrongStreamCases(&tok, &.{
         .{ .name = "newline, cut character, <s>", .ids = &.{ BYTE_ID + 0x0A, BYTE_ID + 0xF0, 1 }, .sent = &.{ "\n", "", "\u{FFFD}<s>", "" } },
     }));
 }
@@ -1322,7 +1322,7 @@ test "quicktok (#2102): ByteLevel returns bytes that can not change at once" {
     defer tok.deinit();
     const b = BYTE_ID;
     const bad = "\u{FFFD}";
-    try std.testing.expectEqual(0, try wrongStreamCases(&tok,&.{
+    try std.testing.expectEqual(0, try wrongStreamCases(&tok, &.{
         .{ .name = "a real U+FFFD", .ids = &.{ b + 256, b + 0x61 }, .sent = &.{ bad, "a", "" } },
         .{ .name = "bytes that start nothing", .ids = &.{ b + 0xFF, b + 0x80, b + 258 }, .sent = &.{ bad, bad, "x" ++ bad, "" } },
         .{ .name = "a second byte that can not follow E0", .ids = &.{ b + 0xE0, b + 0x80 }, .sent = &.{ "", bad ++ bad, "" } },
@@ -1383,46 +1383,6 @@ test "quicktok (#2102): ByteLevel returns correct text in the same pieces as bef
         try std.testing.expectEqual(null, try ds.flush());
         try std.testing.expectEqual(text.len, sent);
     }
-}
-
-test "quicktok: DecodeStream returns DecodeFailed on prefix mismatch (InvalidPrefix)" {
-    const gpa = std.testing.allocator;
-
-    const MismatchTok = struct {
-        pub fn decodeAlloc(_: *const @This(), allocator: Allocator, ids: []const u32, _: bool) (qt.Error || Allocator.Error)![]u8 {
-            if (ids.len == 0) return allocator.dupe(u8, "");
-            if (ids.len == 1 and ids[0] == 1) return allocator.dupe(u8, "hello");
-            if (ids.len == 2 and ids[0] == 1 and ids[1] == 2) return allocator.dupe(u8, "world!");
-            return allocator.dupe(u8, "world!!");
-        }
-    };
-    const tok: MismatchTok = .{};
-    var stream = qt.DecodeStreamImpl(MismatchTok, qt.Error).init(gpa, &tok, true);
-    defer stream.deinit();
-
-    const first = (try stream.step(1)) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings("hello", first);
-    try std.testing.expectError(error.DecodeFailed, stream.step(2));
-    const msg = try qt.lastErrorAlloc(gpa);
-    defer gpa.free(msg);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "InvalidPrefix") != null);
-
-    // Positive control: incomplete UTF-8 ending in U+FFFD still buffers (`null`) until completed.
-    const BufferingTok = struct {
-        pub fn decodeAlloc(_: *const @This(), allocator: Allocator, ids: []const u32, _: bool) (qt.Error || Allocator.Error)![]u8 {
-            if (ids.len == 0) return allocator.dupe(u8, "");
-            if (ids.len == 1) return allocator.dupe(u8, "a");
-            if (ids.len == 2) return allocator.dupe(u8, "a\u{FFFD}");
-            return allocator.dupe(u8, "a😀");
-        }
-    };
-    const btok: BufferingTok = .{};
-    var bstream = qt.DecodeStreamImpl(BufferingTok, qt.Error).init(gpa, &btok, true);
-    defer bstream.deinit();
-
-    try std.testing.expectEqualStrings("a", (try bstream.step(1)) orelse return error.TestUnexpectedResult);
-    try std.testing.expect((try bstream.step(2)) == null);
-    try std.testing.expectEqualStrings("😀", (try bstream.step(3)) orelse return error.TestUnexpectedResult);
 }
 
 /// Self-contained synthetic template exercising the same Jinja2 constructs used by modern
@@ -2469,9 +2429,8 @@ test "quicktok (#1619): DecodeStream.flush and decodeTokenRawBytesAlloc on ByteL
     {
         var ds = try bl_tok.newDecodeStream(true);
         defer ds.deinit();
-        try std.testing.expectEqual(@as(?[]const u8, null), try ds.step(3)); // literal U+FFFD
-        const f1 = (try ds.flush()).?;
-        try std.testing.expectEqualStrings("\u{FFFD}", f1);
+        // A literal U+FFFD is a complete character, so it does not wait (#2102).
+        try std.testing.expectEqualStrings("\u{FFFD}", (try ds.step(3)).?);
         try std.testing.expectEqual(@as(?[]const u8, null), try ds.flush());
     }
     {

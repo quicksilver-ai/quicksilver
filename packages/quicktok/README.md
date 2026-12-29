@@ -73,7 +73,7 @@ All of them are in [src/root.zig](src/root.zig).
 | --- | --- |
 | `Tokenizer` | Opens `tokenizer.json`. `encodeSpansAlloc` encodes chat prompts with origin isolation, `encodeAlloc` encodes raw text, `decodeAlloc` makes text. |
 | `EncodeOptions` | Two switches that you must always set. They have no default. |
-| `Tokenizer.newDecodeStream` | Decodes one token at a time. It waits until a character is complete. |
+| `Tokenizer.newDecodeStream` | Decodes one token at a time. It waits until a character is complete. Text that it returned never changes. For broken byte tokens the text can therefore differ from `decodeAlloc`. |
 | `Template` | Opens a chat template and fills it in with `renderSpansAlloc` (or `renderAlloc` for text inspection only). |
 | `RenderedSpans` | Rendered chat prompt text plus per-byte `Origin` runs (`.template`, `.assistant`, `.input`). |
 | `normalizeChatRequestAlloc` | Turns the body of an OpenAI chat request into the input for a template. |
