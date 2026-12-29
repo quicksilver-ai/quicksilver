@@ -1079,7 +1079,6 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "lifecycle_handle", .module = lifecycle_handle_mod },
             .{ .name = "quickdevice", .module = qdev_mod },
             .{ .name = "quickplan", .module = quickplan_mod },
-            .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
             .{ .name = "math_mode", .module = math_mode_mod },
             .{ .name = "qs_nonfinite_lint", .module = qs_nonfinite_lint_mod },
             .{ .name = "qs_metal_c", .module = qs_metal_c_mod },
@@ -1154,7 +1153,6 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 .{ .name = "lifecycle_handle", .module = lifecycle_handle_mod },
                 .{ .name = "quickdevice", .module = qdev_mod },
                 .{ .name = "quickplan", .module = quickplan_mod },
-                .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
                 .{ .name = "math_mode", .module = math_mode_mod },
                 .{ .name = "qs_nonfinite_lint", .module = qs_nonfinite_lint_mod },
                 .{ .name = "qs_metal_c", .module = qs_metal_c_test },
@@ -1783,23 +1781,23 @@ fn addOpContractNegChecks(
         },
         .{
             .name = "kernel_abi_bad_padding",
-            .with_core = true,
+            .with_core = false,
             .expected = "ImplicitPadding",
             .src =
-            \\const qs = @import("quicksilver");
+            \\const kernel_abi = @import("quickgroup_common_header").kernel_abi;
             \\const BadPad = extern struct { a: u32, b: u64 };
-            \\comptime { _ = qs.kernel_abi.mslStruct(BadPad); }
+            \\comptime { _ = kernel_abi.mslStruct(BadPad); }
             \\
             ,
         },
         .{
             .name = "kernel_abi_bad_field_type",
-            .with_core = true,
+            .with_core = false,
             .expected = "UnsupportedFieldType",
             .src =
-            \\const qs = @import("quicksilver");
+            \\const kernel_abi = @import("quickgroup_common_header").kernel_abi;
             \\const BadField = extern struct { a: u32, flag: bool };
-            \\comptime { _ = qs.kernel_abi.mslStruct(BadField); }
+            \\comptime { _ = kernel_abi.mslStruct(BadField); }
             \\
             ,
         },
@@ -1996,6 +1994,7 @@ fn addOpContractNegChecks(
             .optimize = optimize,
         });
         mod.addImport("op_contract", core_host.op_contract);
+        mod.addImport("quickgroup_common_header", core_host.quickgroup_common_header);
         if (tc.with_core) {
             mod.addImport("quicksilver", core_host.root);
         }
@@ -3633,7 +3632,7 @@ pub fn build(b: *std.Build) void {
     // catches string-based ObjC dispatch and @available(macOS 26+) in any .m outside qd_observe.m.
     {
         const grep_mod = b.createModule(.{
-            .root_source_file = b.path("src/objc_observe_grep_check.zig"),
+            .root_source_file = b.path("tools/objc_observe_grep_check.zig"),
             .target = b.graph.host,
             .optimize = optimize,
             .link_libc = true,
@@ -5773,6 +5772,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickmlx", .module = qmlx_test_pkg_mod },
             .{ .name = "quickweights", .module = qw_test_pkg_mod },
             .{ .name = "quickgroup_common", .module = kg_common_mod },
+            .{ .name = "quickgroup_common_header", .module = core.quickgroup_common_header },
             .{ .name = "quickgroup_elem", .module = core.quickgroup_elem },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
             .{ .name = "quickgroup_elem", .module = kg_elem_mod },

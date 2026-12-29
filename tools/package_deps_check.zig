@@ -25,6 +25,9 @@
 //!       `packages/**/test/gpu/**`. A file under `packages/**/test/gpu/` imports only modules, and the
 //!       root imports it (otherwise its tests never run). A file under `src/gpu_tests/` imports by path
 //!       only inside `src/`, and the root reaches it, or `build.zig` makes it the root of its own binary.
+//! - A5: Outside its tests, a file under `src/` imports only `src/`, the packages below the core (`CORE_DEPS`) and its own build hook
+//!       (`CORE_HOOKS`). Outside their tests, the `CORE_DEPS` import only each other and are of kind `lib`, so no import leads from the
+//!       core to a package that depends on it (#1644).
 
 const std = @import("std");
 const fsopen = @import("fsopen");
@@ -72,6 +75,29 @@ pub const OUTSIDE_READS = [_]OutsideRead{
     .{ .build_rel = "packages/quickserve/build.zig", .path = "../quickstream/src/root.zig" },
 };
 
+/// A5 (#1644): the folders below the core, the only ones outside `src/` that a file in `src/` may import. Outside its tests, each imports
+/// only its own folder and other rows, and none is a package of another kind than `lib`, so no import leads from the core back up to it.
+/// A row that neither the core nor another row imports is stale and fails.
+pub const CORE_DEPS = [_][]const u8{
+    "packages/fsopen",
+    "packages/qsenv",
+    "packages/qslifecycle",
+    "packages/qsyaml",
+    "packages/quickdevice",
+    "packages/quickformats",
+    "packages/quickplan",
+};
+
+/// A module that `build.zig` gives one core file from outside `src/`. That file declares what the module must provide.
+pub const CoreHook = struct {
+    name: []const u8,
+    file: []const u8,
+};
+
+pub const CORE_HOOKS = [_]CoreHook{
+    .{ .name = "aot_hook_impl", .file = "src/aot_hook.zig" },
+};
+
 pub const PackageDepsError = error{
     InvalidImportsTsv,
     ImportNameConflict,
@@ -91,6 +117,8 @@ pub const PackageDepsError = error{
     UnknownBuildStep,
     BuildListFailed,
     StaleAllowlistEntry,
+    UpwardCoreImport,
+    CoreDepNotLib,
     OutOfMemory,
 };
 
@@ -120,6 +148,8 @@ pub const CheckOptions = struct {
     owned_aux_modules: []const OwnedAuxModule = &OWNED_AUX_MODULES,
     d8_allowlist: []const D8AllowEntry = &D8_BUILD_ALLOWLIST,
     outside_reads: []const OutsideRead = &OUTSIDE_READS,
+    core_deps: []const []const u8 = &CORE_DEPS,
+    core_hooks: []const CoreHook = &CORE_HOOKS,
     /// Additional target package names referenced by non-Zig channels (e.g., kernel-group
     /// C++ `#include` / `.cpp_header` refs already verified by R4) so A1's unused check
     /// recognizes them as live dependencies.
@@ -248,6 +278,8 @@ pub const ResolvedImportEntry = union(enum) {
 
 pub const ImportMap = struct {
     entries: std.StringHashMapUnmanaged(ResolvedImportEntry) = .empty,
+    /// Every target path of a name as `imports.tsv` lists it, `<options>` and `<external>` included.
+    targets: std.StringHashMapUnmanaged(std.ArrayListUnmanaged([]u8)) = .empty,
 
     pub fn deinit(self: *ImportMap, a: std.mem.Allocator) void {
         var it = self.entries.iterator();
@@ -259,6 +291,30 @@ pub const ImportMap = struct {
             }
         }
         self.entries.deinit(a);
+        var tit = self.targets.iterator();
+        while (tit.next()) |kv| {
+            a.free(kv.key_ptr.*);
+            for (kv.value_ptr.items) |t| a.free(t);
+            kv.value_ptr.deinit(a);
+        }
+        self.targets.deinit(a);
+    }
+
+    fn addTarget(self: *ImportMap, a: std.mem.Allocator, name: []const u8, target: []const u8) !void {
+        const gop = try self.targets.getOrPut(a, name);
+        if (!gop.found_existing) {
+            gop.key_ptr.* = a.dupe(u8, name) catch |err| {
+                self.targets.removeByPtr(gop.key_ptr);
+                return err;
+            };
+            gop.value_ptr.* = .empty;
+        }
+        for (gop.value_ptr.items) |t| {
+            if (std.mem.eql(u8, t, target)) return;
+        }
+        const owned = try a.dupe(u8, target);
+        errdefer a.free(owned);
+        try gop.value_ptr.append(a, owned);
     }
 
     pub fn parseAndValidate(
@@ -296,6 +352,9 @@ pub const ImportMap = struct {
             accums.deinit(a);
         }
 
+        var map: ImportMap = .{};
+        errdefer map.deinit(a);
+
         var owners: PackageOwners = .{};
         defer owners.deinit(a);
         var line_it = std.mem.splitScalar(u8, tsv_bytes, '\n');
@@ -320,6 +379,7 @@ pub const ImportMap = struct {
                 gop.value_ptr.* = .{};
             }
             if (!from_gen) gop.value_ptr.has_non_generated = true;
+            try map.addTarget(a, name, target);
             if (std.mem.eql(u8, target, "<options>")) {
                 gop.value_ptr.has_options = true;
             } else if (std.mem.eql(u8, target, "<external>")) {
@@ -328,9 +388,6 @@ pub const ImportMap = struct {
                 try gop.value_ptr.addDir(a, try owners.of(a, repo_fd, target));
             }
         }
-
-        var map: ImportMap = .{};
-        errdefer map.deinit(a);
 
         var first_err: ?anyerror = null;
         var it = accums.iterator();
@@ -470,6 +527,8 @@ const ManifestRecord = struct {
     manifest_rel: []u8, // "quickpack.yaml" or "packages/.../quickpack.yaml"
     pkg_name: []u8,
     pkg_version: []u8,
+    /// `package.kind`, empty when the manifest has none.
+    pkg_kind: []u8,
     deps: std.ArrayListUnmanaged(DepEntry) = .empty,
     scripts: std.ArrayListUnmanaged(NamedCmd) = .empty,
     entrypoint_builds: std.ArrayListUnmanaged(NamedCmd) = .empty,
@@ -481,6 +540,7 @@ const ManifestRecord = struct {
         a.free(self.manifest_rel);
         a.free(self.pkg_name);
         a.free(self.pkg_version);
+        a.free(self.pkg_kind);
         for (self.deps.items) |*d| d.deinit(a);
         self.deps.deinit(a);
         for (self.scripts.items) |*s| s.deinit(a);
@@ -541,12 +601,14 @@ fn parseManifestRecord(
         return error.InvalidManifest;
     const pkg_version = (pkg_map.getOptionalString("version", null) catch return error.InvalidManifest) orelse
         "0.0.0";
+    const pkg_kind = (pkg_map.getOptionalString("kind", null) catch return error.InvalidManifest) orelse "";
 
     var rec: ManifestRecord = .{
         .dir_rel = try a.dupe(u8, dir_rel),
         .manifest_rel = try a.dupe(u8, manifest_rel),
         .pkg_name = try a.dupe(u8, pkg_name),
         .pkg_version = try a.dupe(u8, pkg_version),
+        .pkg_kind = try a.dupe(u8, pkg_kind),
     };
     errdefer rec.deinit(a);
 
@@ -1452,6 +1514,169 @@ fn checkPackageGpuTests(
     }
 }
 
+const CORE = "src";
+
+fn isUnder(path: []const u8, dir: []const u8) bool {
+    return path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/';
+}
+
+fn coreDepOf(core_deps: []const []const u8, path: []const u8) ?usize {
+    for (core_deps, 0..) |d, i| {
+        if (isUnder(path, d)) return i;
+    }
+    return null;
+}
+
+/// The `.zig` files below `dir_rel`, without build scripts.
+fn collectZigFiles(a: std.mem.Allocator, dir_fd: fsopen.Fd, dir_rel: []const u8, out: *std.ArrayListUnmanaged([]u8)) !void {
+    var it = try fsopen.iterate(a, dir_fd);
+    defer it.deinit();
+    while (try it.next()) |ent| {
+        if (shouldSkipWalkDir(ent.name)) continue;
+        const rel = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir_rel, ent.name });
+        if (ent.kind == .directory) {
+            defer a.free(rel);
+            var sub = try fsopen.openDirBeneath(a, dir_fd, ent.name);
+            defer sub.close();
+            try collectZigFiles(a, sub.fd, rel, out);
+        } else if (ent.kind == .file and std.mem.endsWith(u8, ent.name, ".zig") and !std.mem.eql(u8, ent.name, "build.zig")) {
+            errdefer a.free(rel);
+            try out.append(a, rel);
+        } else a.free(rel);
+    }
+}
+
+const NamedImport = struct {
+    name: []u8,
+    in_test: bool,
+};
+
+/// The imports of `file` that name a module, without `std`, `builtin` and `root`.
+fn collectNamedImports(a: std.mem.Allocator, repo_fd: fsopen.Fd, file: []const u8, out: *std.ArrayListUnmanaged(NamedImport)) !void {
+    const bytes = try fsopen.readAlloc(a, repo_fd, file, .{ .source = .project, .max_bytes = 16 * 1024 * 1024 });
+    defer a.free(bytes);
+    var parsed = try ParsedZig.parse(a, bytes);
+    defer parsed.deinit(a);
+    for (0..parsed.tree.tokens.len) |ti| {
+        const name = try parsed.importAt(a, ti) orelse continue;
+        errdefer a.free(name);
+        if (std.mem.endsWith(u8, name, ".zig") or std.mem.endsWith(u8, name, ".zon") or std.mem.eql(u8, name, "std") or
+            std.mem.eql(u8, name, "builtin") or std.mem.eql(u8, name, "root"))
+        {
+            a.free(name);
+            continue;
+        }
+        try out.append(a, .{ .name = name, .in_test = parsed.inTest(ti) });
+    }
+}
+
+fn freeLists(a: std.mem.Allocator, files: *std.ArrayListUnmanaged([]u8), imports: *std.ArrayListUnmanaged(NamedImport)) void {
+    for (files.items) |f| a.free(f);
+    files.deinit(a);
+    for (imports.items) |im| a.free(im.name);
+    imports.deinit(a);
+}
+
+/// The first target of `name` that is not `<options>`, below `home`, or in a row of `core_deps` (whose hit it counts). Null: all are.
+fn targetAbove(
+    import_map: *const ImportMap,
+    name: []const u8,
+    home: []const u8,
+    core_deps: []const []const u8,
+    dep_hits: []usize,
+) error{UnknownZigImport}!?[]const u8 {
+    const targets = import_map.targets.get(name) orelse return error.UnknownZigImport;
+    for (targets.items) |t| {
+        if (std.mem.eql(u8, t, "<options>") or isUnder(t, home)) continue;
+        const i = coreDepOf(core_deps, t) orelse return t;
+        dep_hits[i] += 1;
+    }
+    return null;
+}
+
+/// A5: outside its tests, a file in `src/` imports other files of `src/`, the rows of `CORE_DEPS` and its row of `CORE_HOOKS` only,
+/// and a row of `CORE_DEPS` imports only its own folder and other rows, so no import leads from the core to a package that depends on it.
+fn checkCoreImports(
+    a: std.mem.Allocator,
+    repo_fd: fsopen.Fd,
+    import_map: *const ImportMap,
+    manifests: []const ManifestRecord,
+    opts: CheckOptions,
+    first_err: *?anyerror,
+) !void {
+    const dep_hits = try a.alloc(usize, opts.core_deps.len);
+    defer a.free(dep_hits);
+    @memset(dep_hits, 0);
+    const hook_hits = try a.alloc(usize, opts.core_hooks.len);
+    defer a.free(hook_hits);
+    @memset(hook_hits, 0);
+
+    for (opts.core_deps) |dep| {
+        for (manifests) |m| {
+            if (std.mem.eql(u8, m.dir_rel, dep) and !std.mem.eql(u8, m.pkg_kind, "lib")) {
+                logFail(opts.quiet, "[package-deps-check] A5 FAIL CORE_DEPS row {s}: its kind is '{s}'; the core imports lib packages only\n", .{ dep, m.pkg_kind });
+                recordErr(first_err, error.CoreDepNotLib);
+            }
+        }
+    }
+
+    var files: std.ArrayListUnmanaged([]u8) = .empty;
+    var imports: std.ArrayListUnmanaged(NamedImport) = .empty;
+    defer freeLists(a, &files, &imports);
+    for (0..opts.core_deps.len + 1) |hi| {
+        // `src/` must exist; a row whose folder is gone is stale.
+        const home = if (hi == 0) CORE else opts.core_deps[hi - 1];
+        if (hi > 0 and !isDirBeneath(a, repo_fd, home)) continue;
+        for (files.items) |f| a.free(f);
+        files.clearRetainingCapacity();
+        {
+            var dir = try fsopen.openDirBeneath(a, repo_fd, home);
+            defer dir.close();
+            try collectZigFiles(a, dir.fd, home, &files);
+        }
+        for (files.items) |file| {
+            if (isTestRelPath(file[home.len + 1 ..]) or isUnder(file, CORE_GPU_TESTS)) continue;
+            for (imports.items) |im| a.free(im.name);
+            imports.clearRetainingCapacity();
+            try collectNamedImports(a, repo_fd, file, &imports);
+            next_import: for (imports.items) |im| {
+                if (im.in_test) continue;
+                for (opts.core_hooks, hook_hits) |h, *n| {
+                    if (std.mem.eql(u8, h.name, im.name) and std.mem.eql(u8, h.file, file)) {
+                        n.* += 1;
+                        continue :next_import;
+                    }
+                }
+                const above = targetAbove(import_map, im.name, home, opts.core_deps, dep_hits) catch |err| {
+                    logFail(opts.quiet, "[package-deps-check] A5 FAIL {s}: unknown @import(\"{s}\") not in configured build graph\n", .{ file, im.name });
+                    recordErr(first_err, err);
+                    continue;
+                } orelse continue;
+                logFail(
+                    opts.quiet,
+                    "[package-deps-check] A5 FAIL {s}: @import(\"{s}\") reaches {s}, which is neither in {s} nor in CORE_DEPS\n",
+                    .{ file, im.name, above, home },
+                );
+                recordErr(first_err, error.UpwardCoreImport);
+            }
+        }
+    }
+
+    if (!opts.check_stale) return;
+    for (opts.core_deps, dep_hits) |dep, n| {
+        if (n == 0) {
+            logFail(opts.quiet, "[package-deps-check] A5 FAIL stale CORE_DEPS row '{s}': neither src/ nor another row imports it\n", .{dep});
+            recordErr(first_err, error.StaleAllowlistEntry);
+        }
+    }
+    for (opts.core_hooks, hook_hits) |h, n| {
+        if (n == 0) {
+            logFail(opts.quiet, "[package-deps-check] A5 FAIL stale CORE_HOOKS row '{s}' '{s}'\n", .{ h.name, h.file });
+            recordErr(first_err, error.StaleAllowlistEntry);
+        }
+    }
+}
+
 /// The imports of `file` that name a file, not a module.
 fn collectPathImports(a: std.mem.Allocator, repo_fd: fsopen.Fd, file: []const u8, out: *std.ArrayListUnmanaged([]u8)) !void {
     const bytes = try fsopen.readAlloc(a, repo_fd, file, .{ .source = .project, .max_bytes = 16 * 1024 * 1024 });
@@ -2032,7 +2257,10 @@ pub fn checkRepoPackageDeps(
     // 8. A4: what the GPU test root and the GPU tests of the packages import.
     try checkGpuTestImports(a, repo_fd, opts.quiet, &first_err);
 
-    // 9. Stale allowlist checks (Cases 11b & 11c).
+    // 9. A5: what the core imports.
+    try checkCoreImports(a, repo_fd, import_map, manifests.items, opts, &first_err);
+
+    // 10. Stale allowlist checks (Cases 11b & 11c).
     if (opts.check_stale) {
         for (opts.owned_aux_modules, 0..) |aux, i| {
             if (aux_hits[i] == 0) {
@@ -2108,6 +2336,7 @@ fn seedA1A2Fixture(a: std.mem.Allocator, root_fd: fsopen.Fd) !void {
         \\    rev: abc
         \\
     );
+    try writeFixture(a, root_fd, "repo/src/root.zig", "pub const core = true;\n");
     try writeFixture(a, root_fd, "repo/packages/fsopen/build.zig", "pub fn build(_: anytype) void {}\n");
     try writeFixture(a, root_fd, "repo/packages/fsopen/src/fsopen.zig", "pub const ok = true;\n");
 
@@ -2215,6 +2444,8 @@ test "package-deps-check: baseline fixture passes (case 17)" {
         .owned_aux_modules = &.{},
         .d8_allowlist = &.{},
         .outside_reads = &.{},
+        .core_deps = &.{},
+        .core_hooks = &.{},
         .step_override = FIXTURE_STEPS,
         .quiet = true,
     });
@@ -2226,6 +2457,8 @@ test "package-deps-check: A1 missing, unused, no-manifest, range, zon-unused (ca
         .owned_aux_modules = &.{},
         .d8_allowlist = &.{},
         .outside_reads = &.{},
+        .core_deps = &.{},
+        .core_hooks = &.{},
         .step_override = FIXTURE_STEPS,
         .quiet = true,
     };
@@ -2390,6 +2623,8 @@ test "package-deps-check: A1 a package with a build.zig.zon declares the neighbo
             .owned_aux_modules = &.{},
             .d8_allowlist = &.{},
             .outside_reads = c.allow,
+            .core_deps = &.{},
+            .core_hooks = &.{},
             .step_override = FIXTURE_STEPS,
             .quiet = true,
         });
@@ -2425,6 +2660,8 @@ test "package-deps-check: A4 the GPU test root and the GPU tests of packages imp
             .owned_aux_modules = &.{},
             .d8_allowlist = &.{},
             .outside_reads = &.{},
+            .core_deps = &.{},
+            .core_hooks = &.{},
             .step_override = FIXTURE_STEPS,
             .quiet = true,
         });
@@ -2463,6 +2700,8 @@ test "package-deps-check: A4 a core GPU test stays inside src/ and the GPU test 
             .owned_aux_modules = &.{},
             .d8_allowlist = &.{},
             .outside_reads = &.{},
+            .core_deps = &.{},
+            .core_hooks = &.{},
             .step_override = FIXTURE_STEPS,
             .quiet = true,
         });
@@ -2476,6 +2715,8 @@ test "package-deps-check: A1 root rule, unknown name, conflict, files exemption,
         .owned_aux_modules = &.{},
         .d8_allowlist = &.{},
         .outside_reads = &.{},
+        .core_deps = &.{},
+        .core_hooks = &.{},
         .step_override = FIXTURE_STEPS,
         .quiet = true,
     };
@@ -2576,6 +2817,8 @@ test "package-deps-check: A2 store/scripts lookup and stale allowlists (cases 10
         .owned_aux_modules = &.{},
         .d8_allowlist = &.{},
         .outside_reads = &.{},
+        .core_deps = &.{},
+        .core_hooks = &.{},
         .step_override = FIXTURE_STEPS,
         .quiet = true,
     };
@@ -2628,6 +2871,8 @@ test "package-deps-check: A2 store/scripts lookup and stale allowlists (cases 10
         const opts_stale_d8: CheckOptions = .{
             .owned_aux_modules = &.{},
             .d8_allowlist = &.{.{ .manifest_rel = "packages/quickterm/quickpack.yaml", .entry_key = "entrypoints.default.build", .issue = "#905" }},
+            .core_deps = &.{},
+            .core_hooks = &.{},
             .step_override = FIXTURE_STEPS,
             .check_stale = true,
             .quiet = true,
@@ -2646,6 +2891,8 @@ test "package-deps-check: A2 store/scripts lookup and stale allowlists (cases 10
             .owned_aux_modules = &.{.{ .mod = "unused_aux_mod", .pkg = "quickgroup-attn" }},
             .d8_allowlist = &.{},
             .outside_reads = &.{},
+            .core_deps = &.{},
+            .core_hooks = &.{},
             .step_override = FIXTURE_STEPS,
             .check_stale = true,
             .quiet = true,
@@ -2660,6 +2907,8 @@ test "package-deps-check: qpk schema sections, https repo normalization, and mul
         .owned_aux_modules = &.{},
         .d8_allowlist = &.{},
         .outside_reads = &.{},
+        .core_deps = &.{},
+        .core_hooks = &.{},
         .step_override = FIXTURE_STEPS,
         .quiet = true,
     };
@@ -2819,3 +3068,103 @@ const A3_ROOT =
     \\}
     \\
 ;
+
+const CORE_FIXTURE_TSV =
+    "# import_name\ttarget_path\tfrom_generated\n" ++
+    "quicksilver\tsrc/root.zig\t0\n" ++
+    "build_opts\t<options>\t1\n" ++
+    "fsopen\tpackages/fsopen/src/fsopen.zig\t0\n" ++
+    "qsyaml\tpackages/qsyaml/src/root.zig\t0\n" ++
+    "quickgroup_common\tpackages/groups/common/src/root.zig\t0\n" ++
+    "quickweights\tpackages/quickweights/src/root.zig\t0\n" ++
+    "core_hook_impl\tsrc/hook_default.zig\t0\n" ++
+    "core_hook_impl\tpackages/quickgroup-catalog/src/hook.zig\t0\n";
+
+const CORE_FIXTURE_FILES = [_][2][]const u8{
+    .{ "repo/src/root.zig", "const std = @import(\"std\");\nconst self = @import(\"quicksilver\");\nconst opts = @import(\"build_opts\");\nconst f = @import(\"fsopen\");\n" },
+    .{ "repo/src/hook.zig", "const impl = @import(\"core_hook_impl\");\n" },
+    .{ "repo/src/hook_default.zig", "pub const enabled = false;\n" },
+    // Below the core, a test may import what it likes: a `test` block and a test file. A build script is no module source.
+    .{ "repo/packages/fsopen/src/fsopen.zig", "const y = @import(\"qsyaml\");\ntest {\n    _ = @import(\"quicksilver\");\n}\n" },
+    .{ "repo/packages/fsopen/src/tests.zig", "const c = @import(\"quickgroup_common\");\n" },
+    .{ "repo/packages/fsopen/build.zig", "const q = @import(\"quickgroup_common\");\n" },
+    .{ "repo/packages/qsyaml/src/root.zig", "pub const ok = 1;\n" },
+    .{ "repo/packages/groups/common/src/root.zig", "pub const c = 1;\n" },
+    .{ "repo/packages/quickweights/src/root.zig", "const qs = @import(\"quicksilver\");\n" },
+};
+
+const CoreCase = struct {
+    name: []const u8,
+    /// One more file of the fixture: its path and text.
+    file: ?[2][]const u8 = null,
+    core_deps: []const []const u8 = &.{ "packages/fsopen", "packages/qsyaml" },
+    core_hooks: []const CoreHook = &.{.{ .name = "core_hook_impl", .file = "src/hook.zig" }},
+    want: ?anyerror,
+};
+
+fn runCoreCase(a: std.mem.Allocator, root_fd: fsopen.Fd, c: CoreCase) !void {
+    for (CORE_FIXTURE_FILES) |f| try writeFixture(a, root_fd, f[0], f[1]);
+    if (c.file) |f| try writeFixture(a, root_fd, f[0], f[1]);
+    var repo = try fsopen.openDirBeneath(a, root_fd, "repo");
+    defer repo.close();
+    var map = try ImportMap.parseAndValidate(a, repo.fd, CORE_FIXTURE_TSV, true);
+    defer map.deinit(a);
+    var kernel = try parseManifestRecord(a, "packages/groups/common", "packages/groups/common/quickpack.yaml", "package:\n  name: quickgroup-common\n  kind: kernel\n");
+    defer kernel.deinit(a);
+    var lib = try parseManifestRecord(a, "packages/quickweights", "packages/quickweights/quickpack.yaml", "package:\n  name: quickweights\n  kind: lib\n");
+    defer lib.deinit(a);
+    var first_err: ?anyerror = null;
+    try checkCoreImports(a, repo.fd, &map, &.{ kernel, lib }, .{
+        .core_deps = c.core_deps,
+        .core_hooks = c.core_hooks,
+        .quiet = true,
+    }, &first_err);
+    if (c.want) |want| {
+        std.testing.expectEqual(want, first_err orelse error.NoFailure) catch |err| {
+            std.debug.print("A5 case '{s}'\n", .{c.name});
+            return err;
+        };
+    } else if (first_err) |err| {
+        std.debug.print("A5 case '{s}' fails with {s}\n", .{ c.name, @errorName(err) });
+        return err;
+    }
+}
+
+test "package-deps-check: A5 outside tests the core imports src/, CORE_DEPS and its hooks only, and CORE_DEPS never reach back" {
+    const a = std.testing.allocator;
+    const cases = [_]CoreCase{
+        // No file of src/ imports qsyaml; the import of fsopen keeps its row alive.
+        .{ .name = "baseline", .want = null },
+        .{ .name = "kernel package", .file = .{ "repo/src/bad.zig", "const c = @import(\"quickgroup_common\");\n" }, .want = error.UpwardCoreImport },
+        .{ .name = "lib package that is no row", .file = .{ "repo/src/sub/bad.zig", "const w = @import(\"quickweights\");\n" }, .want = error.UpwardCoreImport },
+        .{ .name = "kernel package in a test block", .file = .{ "repo/src/bad.zig", "test {\n    _ = @import(\"quickgroup_common\");\n}\n" }, .want = null },
+        .{ .name = "kernel package in a test file", .file = .{ "repo/src/bad_test.zig", "const c = @import(\"quickgroup_common\");\n" }, .want = null },
+        .{ .name = "kernel package in a core GPU test", .file = .{ "repo/src/gpu_tests/k.zig", "const c = @import(\"quickgroup_common\");\n" }, .want = null },
+        .{ .name = "hook outside its file", .file = .{ "repo/src/device.zig", "const impl = @import(\"core_hook_impl\");\n" }, .want = error.UpwardCoreImport },
+        .{
+            .name = "stale hook",
+            .core_hooks = &.{ .{ .name = "core_hook_impl", .file = "src/hook.zig" }, .{ .name = "gone_impl", .file = "src/hook.zig" } },
+            .want = error.StaleAllowlistEntry,
+        },
+        .{
+            .name = "row that imports the core",
+            .file = .{ "repo/src/w.zig", "const w = @import(\"quickweights\");\n" },
+            .core_deps = &.{ "packages/fsopen", "packages/qsyaml", "packages/quickweights" },
+            .want = error.UpwardCoreImport,
+        },
+        .{
+            .name = "row of a kernel package",
+            .file = .{ "repo/src/k.zig", "const c = @import(\"quickgroup_common\");\n" },
+            .core_deps = &.{ "packages/fsopen", "packages/qsyaml", "packages/groups/common" },
+            .want = error.CoreDepNotLib,
+        },
+        .{ .name = "stale row", .core_deps = &.{ "packages/fsopen", "packages/qsyaml", "packages/gone" }, .want = error.StaleAllowlistEntry },
+        .{ .name = "row that imports no row", .core_deps = &.{"packages/fsopen"}, .want = error.UpwardCoreImport },
+        .{ .name = "unknown import", .file = .{ "repo/src/u.zig", "const u = @import(\"nowhere\");\n" }, .want = error.UnknownZigImport },
+    };
+    for (cases) |c| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try runCoreCase(a, tmp.dir.handle, c);
+    }
+}
