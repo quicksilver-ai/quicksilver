@@ -2369,19 +2369,20 @@ fn formatLockDisplay(buf: []u8, project_dir: []const u8) []const u8 {
     return std.fmt.bufPrint(buf, "{s}/quickpack.lock", .{trimmed}) catch "quickpack.lock";
 }
 
-fn setLockDiag(diag: ?*Diagnostic, project_dir: []const u8, err: anyerror, triple_opt: ?qpl.TargetTriple) void {
+fn setLockDiag(diag: ?*Diagnostic, project: *const EffectiveProjectDir, err: anyerror, triple_opt: ?qpl.TargetTriple) void {
     var path_buf: [512]u8 = undefined;
-    const lock_path = formatLockDisplay(&path_buf, project_dir);
+    const lock_path = formatLockDisplay(&path_buf, project.path);
+    const hint = qpl.errorHintFor(err, project.using_global);
     switch (err) {
         error.LegacyLockfile => setDiag(
             diag,
             "'{s}' uses a legacy lockfile format ({s}): {s}",
-            .{ lock_path, @errorName(err), qpl.errorHint(err) },
+            .{ lock_path, @errorName(err), hint },
         ),
         error.LockFromEarlierQpk => setDiag(
             diag,
             "'{s}' was written by an earlier qpk ({s}): {s}",
-            .{ lock_path, @errorName(err), qpl.errorHint(err) },
+            .{ lock_path, @errorName(err), hint },
         ),
         error.LockSectionMissing => {
             var tri_buf: [128]u8 = undefined;
@@ -2392,23 +2393,23 @@ fn setLockDiag(diag: ?*Diagnostic, project_dir: []const u8, err: anyerror, tripl
             setDiag(
                 diag,
                 "'{s}' has no section for target '{s}' ({s}): {s}",
-                .{ lock_path, tri_str, @errorName(err), qpl.errorHint(err) },
+                .{ lock_path, tri_str, @errorName(err), hint },
             );
         },
         error.ResolutionDrift => setDiag(
             diag,
             "'{s}' is out of date with quickpack.yaml ({s}): {s}",
-            .{ lock_path, @errorName(err), qpl.errorHint(err) },
+            .{ lock_path, @errorName(err), hint },
         ),
         error.LockfileMalformed => setDiag(
             diag,
             "'{s}' is unreadable or malformed ({s}): {s}",
-            .{ lock_path, @errorName(err), qpl.errorHint(err) },
+            .{ lock_path, @errorName(err), hint },
         ),
         error.ManifestMalformed => setDiag(
             diag,
             "the quickpack.yaml beside '{s}' is missing or malformed ({s}): {s}",
-            .{ lock_path, @errorName(err), qpl.errorHint(err) },
+            .{ lock_path, @errorName(err), hint },
         ),
         else => {},
     }
@@ -2420,20 +2421,22 @@ fn setEngineResolveDiag(
     name: []const u8,
     backend: []const u8,
     err: qpl.LookupError,
+    user_packages: bool,
 ) void {
+    const hint = qpl.errorHintFor(err, user_packages);
     if (is_models_store) {
         setDiag(diag, "model engine '{s}' in .quickpack/models/ could not be loaded for backend '{s}' ({s}): {s}", .{
             name,
             backend,
             @errorName(err),
-            qpl.errorHint(err),
+            hint,
         });
     } else {
         setDiag(diag, "engine package '{s}' could not be resolved for backend '{s}' ({s}): {s}", .{
             name,
             backend,
             @errorName(err),
-            qpl.errorHint(err),
+            hint,
         });
     }
 }
@@ -2447,13 +2450,14 @@ const ResolvedEnginePackage = struct {
 fn resolveInstalledEnginePackage(
     allocator: Allocator,
     io: std.Io,
-    project_dir: []const u8,
+    project: *const EffectiveProjectDir,
     name: []const u8,
     backend: []const u8,
     require_built: bool,
     is_models_store: bool,
     diag: ?*Diagnostic,
 ) !ResolvedEnginePackage {
+    const project_dir = project.path;
     if (qpl.resolveEntrypoint(allocator, io, project_dir, name, backend)) |ep_val| {
         var ep = ep_val;
         defer ep.deinit(allocator);
@@ -2474,7 +2478,7 @@ fn resolveInstalledEnginePackage(
                 return .{ .name = name_dup, .pkg_dir = dir_dup, .lib_path = null };
             } else |_| {}
         }
-        setEngineResolveDiag(diag, is_models_store, name, backend, err);
+        setEngineResolveDiag(diag, is_models_store, name, backend, err, project.using_global);
         return err;
     }
 }
@@ -2521,7 +2525,7 @@ pub fn resolveProjectBackend(
         } else |err| switch (err) {
             error.LockfileMissing => break :blk opts.builtin_backends,
             else => {
-                setLockDiag(opts.diag, active_project_dir, err, null);
+                setLockDiag(opts.diag, &eff_proj, err, null);
                 return err;
             },
         }
@@ -2617,7 +2621,7 @@ pub fn resolveProjectBackend(
             active_project_dir,
             lock_triple,
         ) catch |err| {
-            setLockDiag(opts.diag, active_project_dir, err, lock_triple);
+            setLockDiag(opts.diag, &eff_proj, err, lock_triple);
             return err;
         };
         check.deinit(allocator);
@@ -2642,7 +2646,7 @@ pub fn resolveProjectBackend(
             const ep = try resolveInstalledEnginePackage(
                 allocator,
                 io,
-                active_project_dir,
+                &eff_proj,
                 opts.engine_arg,
                 res.backend,
                 opts.require_built_engine,
@@ -2725,7 +2729,7 @@ pub fn resolveProjectBackend(
                     const ep = try resolveInstalledEnginePackage(
                         allocator,
                         io,
-                        active_project_dir,
+                        &eff_proj,
                         chosen,
                         res.backend,
                         opts.require_built_engine,

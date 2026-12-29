@@ -4274,8 +4274,20 @@ test "recipes.resolveProjectBackend (#2168): user-global fallback outside a loca
         }
     }
 
-    // 8. Corrupt/legacy quickpack.lock in global store fails closed.
+    // 8. Corrupt/legacy quickpack.lock in global store fails closed. The commands reach the user's packages.
     {
+        var missing: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.NotInstalled, qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = empty_cwd,
+            .quickpack_home = qpk_home,
+            .engine_arg = "nope",
+            .engine_explicit = true,
+            .builtin_backends = &.{"cuda"},
+            .synthetic_host = &host,
+            .diag = &missing,
+        }));
+        try std.testing.expect(std.mem.indexOf(u8, missing.message(), "run `qpk install -g`") != null);
+
         try tmp.dir.writeFile(io, .{
             .sub_path = "qpk_home/global/quickpack.lock",
             .data = "version: 4\nsections: {}\n",
@@ -4291,5 +4303,6 @@ test "recipes.resolveProjectBackend (#2168): user-global fallback outside a loca
             .diag = &diag,
         }));
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "quickpack.lock") != null);
+        try std.testing.expect(std.mem.endsWith(u8, diag.message(), "run `qpk lock -g && qpk install -g`"));
     }
 }
