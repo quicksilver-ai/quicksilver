@@ -67,6 +67,7 @@ To read a file from disk, use `GgufFile.open(gpa, path)`. It maps the file into 
 | [`GgufFile`, `GgufWriter`](src/containers/gguf.zig) | Read GGUF version 2 and 3, and write version 3. |
 | [`parseHeader`](src/containers/safetensors_meta.zig) | Reads the names, types, shapes and positions of the tensors in a Safetensors file. |
 | [`config_json`](src/containers/config_json.zig) | Reads how a model was quantized from its `config.json`. |
+| [`tiktoken`](src/containers/tiktoken.zig) | Turns a `tiktoken.model` and its `tokenizer_config.json` into the text of a `tokenizer.json`. |
 | [`detectGguf`, `detectSafetensors`](src/detect.zig) | Find the format of every tensor in a model. |
 | [`WeightPlan`](src/decode_cpu.zig) | Decodes the rows of one weight matrix to BF16 or INT8. |
 | [`fwht256`](src/transforms/hadamard.zig) | The Hadamard transform, which the HINT formats need. |
@@ -83,4 +84,4 @@ To read a file from disk, use `GgufFile.open(gpa, path)`. It maps the file into 
 
 Run `zig build quickformats-test quickformats-containers-test -Dprecompile-metal=false` in the repository root.
 
-quickformats needs [fsopen](../fsopen/README.md) and, for its tests, [qsgate](../qsgate/README.md). [quickquant](../quickquant/README.md), [quickweights](../quickweights/README.md), the kernel groups `fusion` and `formats`, and the Quicksilver runtime use it.
+quickformats needs [fsopen](../fsopen/README.md) and, for its tests, [qsgate](../qsgate/README.md). [quickquant](../quickquant/README.md), [quickweights](../quickweights/README.md), [quicktok](../quicktok/README.md), the kernel groups `fusion` and `formats`, and the Quicksilver runtime use it.

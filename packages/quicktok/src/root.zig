@@ -1666,7 +1666,7 @@ pub const Tokenizer = struct {
             defer allocator.free(raw);
             return openJsonBytes(io, allocator, raw);
         }
-        if (try readOptionalEntry(allocator, md.dir.fd, "tiktoken.model", tiktoken_loader.MAX_TIKTOKEN_BYTES)) |ranks| {
+        if (try readOptionalEntry(allocator, md.dir.fd, "tiktoken.model", quickformats.tiktoken.MAX_BYTES)) |ranks| {
             defer allocator.free(ranks);
             try md.readJson();
             const json_bytes = try tiktoken_loader.tokenizerJsonAlloc(allocator, ranks, md.config);
