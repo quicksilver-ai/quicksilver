@@ -218,7 +218,7 @@ def compare_suite_results(
     lines.append(
         f"compat-suite summary: {len(matched)} expected failures matched; "
         f"{len(unexpected)} unexpected failures; {len(other_error)} other errors; {len(now_passing)} now passing; "
-        f"{len(skips)} skipped"
+        f"{len(actual_failures.keys() & skips.keys())} of {len(skips)} tests on the skip list failed"
     )
     if missing_summary:
         lines.append(f"ERROR: pytest printed no summary line (fail-closed) in {len(missing_summary)} run(s): {missing_summary[:10]}")

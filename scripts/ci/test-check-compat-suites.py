@@ -33,7 +33,7 @@ class CheckCompatSuitesTests(unittest.TestCase):
             skips,
         )
         self.assertTrue(ok, lines)
-        self.assertIn("1 expected failures matched; 0 unexpected failures; 0 other errors; 0 now passing; 1 skipped", lines[0])
+        self.assertIn("1 expected failures matched; 0 unexpected failures; 0 other errors; 0 now passing; 1 of 1 tests on the skip list failed", lines[0])
 
     def test_02_new_failure_fails_closed(self) -> None:
         skips = {}
