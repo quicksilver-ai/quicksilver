@@ -80,7 +80,7 @@ Each runtime object that wraps a backend handle stores the vtable that created i
 <details>
 <summary>How zigcheck keeps this rule</summary>
 
-`zigcheck` (`zig build zigcheck`) is the repository's source rule checker. Rows in `tools/zigcheck/table.zig`, including `PLG-DLOPEN` and `PLG-METAL-C`, keep this rule in place. `PLG-DLOPEN` lets only its owner files name the dynamic loader calls, so no plugin skips the load checks. `PLG-METAL-C` lets only its owner files name the Metal C shim entry points, so all other code goes through a vtable. Each row lists its owners, the names it covers and its exceptions.
+`zigcheck` (`zig build zigcheck`) is the repository's source rule checker. Rows in `tools/zigcheck/rows/` (joined in `tools/zigcheck/table.zig`), including `PLG-DLOPEN` and `PLG-METAL-C`, keep this rule in place. `PLG-DLOPEN` lets only its owner files name the dynamic loader calls, so no plugin skips the load checks. `PLG-METAL-C` lets only its owner files name the Metal C shim entry points, so all other code goes through a vtable. Each row lists its owners, the names it covers and its exceptions.
 
 </details>
 
@@ -101,7 +101,7 @@ The precompiler `qs-aot` (`scripts/qs_aot.zig`) runs in three build steps:
 
 The build fails if the pinned toolchain is absent. Check it with `scripts/ci/fetch-pinned.sh --verify metal-toolchain`. `zig build precompile-metallibs` runs the three steps alone and installs the output to `zig-out/precompiled_metallibs`.
 
-The Metal backend registers the embedded `.metallib` files before it compiles its first kernel. It then loads the precompiled library whose source hash, language version and math mode match. If none matches, it compiles the Metal source at run time. A miss on a unit that the list marks as precompiled panics in Debug builds. Release builds log the miss once and continue (`checkPrecompiledHitOrMiss` in `src/backend/metal.zig`). With `-Dprecompile-metal=false`, every kernel compiles from source at first use.
+The Metal backend registers the embedded `.metallib` files before it compiles its first kernel. It then loads the precompiled library whose source hash, language version and math mode match. If none matches, it compiles the Metal source at run time. A miss on a unit that the list marks as precompiled panics in Debug builds. Release builds log the miss once and continue (`checkPrecompiledHitOrMiss` in `packages/quickgroup-catalog/src/precompiled_catalog.zig`). With `-Dprecompile-metal=false`, every kernel compiles from source at first use.
 
 </details>
 

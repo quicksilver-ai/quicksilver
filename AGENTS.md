@@ -33,14 +33,15 @@ Quicksilver uses Zig 0.17.1 (pinned in `build.zig.zon`).
   ```sh
   zig build zigcheck test-macos -Dprecompile-metal=false
   ```
+- **Native `quicktok` adapter materialization** (required once per checkout before `qsrv`, `quickserve-test` or `quickserve-quicktok-test`; without it these steps stop with a message that names the script):
+  ```sh
+  zig build qpk -Doptimize=ReleaseSafe -Dprecompile-metal=false
+  ./scripts/quicktok/fetch-adapter.sh zig-out/bin/qpk
+  ```
 - **Targeted package tests & CLIs**:
   ```sh
   zig build quickpack-test quickserve-test qpk qsrv -Doptimize=ReleaseSafe -Dprecompile-metal=false
   zig build cabi-audit -Dprecompile-metal=false
-  ```
-- **Native `quicktok` adapter materialization** (required once per checkout before `quickserve-quicktok-test` or serving tokenized models):
-  ```sh
-  ./scripts/quicktok/fetch-adapter.sh zig-out/bin/qpk
   ```
 - **GPU tests** (Metal host required):
   ```sh
@@ -62,7 +63,7 @@ Minimum rules for every Quicksilver package:
    - Model engines export `symbol: qs_engine_plugin_init_v2` (see `packages/quickengine/include/quickengine.h`).
    - GPU backend plugins export `symbol: qs_backend_plugin_init_v3` (see `include/quicksilver_backend.h`, `QS_BACKEND_ABI_VERSION == 8`).
 3. **Optional model weights** (`weights:` section): mark large packs `optional: true`, include `size:` (bytes or human string) and per-file SHA-256 `files:` pins, and set `endpoints:` if a pack is backend-specific. Users install/uninstall on demand via `qpk install --weight <name>` / `qpk uninstall --weight <name>`, or accept the interactive `qsrv` prompt.
-4. **Commands** (`bin:` map, optional): give each command name a path relative to the package, to an executable regular file. A user install (`qpk install` outside a project, or with `-g`) links these commands into `~/.local/bin` (or `$QPK_INSTALL_DIR`). `qpk add` does not. Do not name a command `qpk-env`, `qpk-env.fish`, `env` or `env.fish`; qpk refuses these names ([Commands (`bin:`)](docs/QUICKPACK-AUTHORING.md#commands-bin)).
+4. **Commands** (`bin:` map, optional): give each command name a path relative to the package, to an executable regular file. A user install (`qpk install` or `qpk add` outside a project, or with `-g`) links these commands into `~/.local/bin` (or `$QPK_INSTALL_DIR`). A `qpk add` in a project does not. Do not name a command `qpk-env`, `qpk-env.fish`, `env` or `env.fish`; qpk refuses these names ([Commands (`bin:`)](docs/QUICKPACK-AUTHORING.md#commands-bin)).
 5. **Serving recipes** (`recipes/<backend>/<device>.yaml`): use `recipe.schema: 2`, keep device/weight selection in recipes (`serve.weight`, `serve.engine_options`) rather than hard-coding device defaults in the engine. Verify with `qsrv recipe show --json`.
 6. **Pre-release validation**:
    ```sh
@@ -88,7 +89,7 @@ qpk inspect zig-out/lib/libquickdevice.dylib --header packages/quickdevice/inclu
 ```
 
 - `qpk inspect` parses Mach-O 64-bit (including Universal/Fat) and ELF 64-bit symbol tables directly in pure Zig, pairs every exported symbol with its signature and doc comment from `package.header` / `--header` (recursively following local `#include "..."`), recognizes standard Quicksilver entrypoints (`qs_engine_plugin_init_v2`, `qs_engine_options_schema_v1`, `qs_engine_register_model`, `mlx_serve_engine_v1`, `qs_backend_plugin_init_v3`, `qs_ext_init_backend`, `qs_ext_shutdown`), and reports undocumented exports and header-only declarations.
-- For packages with strict last-error contracts (`libquickdevice`, `libquicksilver`), also run `zig build cabi-audit`.
+- For packages with strict last-error contracts, also run their audit: `zig build cabi-audit` for `libquicksilver` and `libquickengine`, `zig build quickdevice-test` for `libquickdevice`.
 
 ## 5. Core Engineering Invariants
 

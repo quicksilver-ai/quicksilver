@@ -335,4 +335,4 @@ If your engine uses a kind that an older `qsrv` does not know, that `qsrv` print
 
 Run `zig build quickengine-test -Dprecompile-metal=false` in the repository root.
 
-quickengine needs [qslifecycle](../qslifecycle/README.md), [fsopen](../fsopen/README.md), [qsyaml](../qsyaml/README.md) and [quickplan](../quickplan/README.md). [quickserve](../quickserve/README.md) uses it.
+quickengine needs [qslifecycle](../qslifecycle/README.md), [fsopen](../fsopen/README.md), [qsyaml](../qsyaml/README.md), [quickplan](../quickplan/README.md) and [quickcache](../quickcache/README.md). [quickserve](../quickserve/README.md) uses it.

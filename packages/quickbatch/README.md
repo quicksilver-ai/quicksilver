@@ -151,4 +151,4 @@ The page rules come from [quickcache](../quickcache/README.md).
 
 Run `zig build quickbatch-test -Dprecompile-metal=false` in the repository root.
 
-quickbatch needs [quickcache](../quickcache/README.md), [qslifecycle](../qslifecycle/README.md) and [quickdevice](../quickdevice/README.md), from which it takes only the error handling of the C interface. No other package in this repository uses it yet.
+quickbatch needs [quickcache](../quickcache/README.md), [qslifecycle](../qslifecycle/README.md), [quickplan](../quickplan/README.md) and [quickdevice](../quickdevice/README.md), from which it takes only the error handling of the C interface. No other package in this repository uses it yet.
