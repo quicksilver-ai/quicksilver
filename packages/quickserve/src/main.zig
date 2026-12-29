@@ -388,6 +388,7 @@ pub fn main(init: std.process.Init) !void {
 
             qs.bench.runCell(io, gpa, &workloads, .{
                 .server_argv = server_argv,
+                .user = .{ .quickpack_home = env_cfg.get(.quickpack_home), .home = env_cfg.get(.home) },
                 .sampling_json = b.sampling orelse qs.bench.GREEDY_SAMPLING,
                 .settings_json = b.settings,
                 .json_path = b.json_path orelse "bench.json",

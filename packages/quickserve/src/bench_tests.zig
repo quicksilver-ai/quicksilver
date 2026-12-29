@@ -556,8 +556,40 @@ const Stub = struct {
     io: std.Io,
     server: std.Io.net.Server,
     mode: Mode,
+    /// Chat requests to answer before it ends.
+    chats: usize,
+    thread: std.Thread,
 
     const Mode = enum { ok, http500, error_event };
+
+    fn start(self: *Stub, io: std.Io, mode: Mode, chats: usize) !void {
+        var addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        const server = try addr.listen(io, .{});
+        self.* = .{ .io = io, .server = server, .mode = mode, .chats = chats, .thread = undefined };
+        errdefer self.server.deinit(io);
+        self.thread = try std.Thread.spawn(.{}, serve, .{self});
+    }
+
+    fn port(self: *const Stub) u16 {
+        return self.server.socket.address.getPort();
+    }
+
+    /// If a run never sent its request, the stub still waits: one connection ends it.
+    fn end(self: *Stub) !void {
+        const io = self.io;
+        const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(self.port()) };
+        if (std.Io.net.IpAddress.connect(&addr, io, .{ .mode = .stream })) |c| {
+            var cc = c;
+            cc.close(io);
+        } else |_| {}
+        // Every wait has a limit: a stub that does not finish fails the test instead of hanging it.
+        var done: std.atomic.Value(bool) = .init(false);
+        const limit = try std.Thread.spawn(.{}, stubLimit, .{ io, &done });
+        self.thread.join();
+        done.store(true, .release);
+        limit.join();
+        self.server.deinit(io);
+    }
 
     fn contentLength(head: []const u8) usize {
         var it = std.mem.splitSequence(u8, head, "\r\n");
@@ -612,7 +644,8 @@ const Stub = struct {
                         ev("{\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":3}}") ++ "data: [DONE]\n\n");
                 },
             }
-            return;
+            self.chats -= 1;
+            if (self.chats == 0) return;
         }
     }
 };
@@ -635,12 +668,9 @@ const STUB_TIMING: br.Timing = .{
 fn stubRun(mode: Stub.Mode, comptime script_fmt: []const u8, req_line: []const u8, extra: struct { forbid: []const br.Pattern = &.{}, mem_interval_ms: i64 = 0 }) !br.RunOutcome {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-    var stub: Stub = .{ .io = io, .server = try addr.listen(io, .{}), .mode = mode };
-    defer stub.server.deinit(io);
-    const port = stub.server.socket.address.getPort();
-    const th = try std.Thread.spawn(.{}, Stub.serve, .{&stub});
-    const script = try std.fmt.allocPrint(gpa, script_fmt, .{ port, req_line });
+    var stub: Stub = undefined;
+    try stub.start(io, mode, 1);
+    const script = try std.fmt.allocPrint(gpa, script_fmt, .{ stub.port(), req_line });
     defer gpa.free(script);
     var timing = STUB_TIMING;
     timing.mem_interval_ms = extra.mem_interval_ms;
@@ -653,18 +683,7 @@ fn stubRun(mode: Stub.Mode, comptime script_fmt: []const u8, req_line: []const u
         .valid_forbid = extra.forbid,
         .timing = timing,
     }, Quiet{});
-    // A run that never sent its request leaves the stub waiting: one connection ends it.
-    const stub_addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
-    if (std.Io.net.IpAddress.connect(&stub_addr, io, .{ .mode = .stream })) |c| {
-        var cc = c;
-        cc.close(io);
-    } else |_| {}
-    // Every wait has a limit: a stub that does not finish fails the test instead of hanging it.
-    var done: std.atomic.Value(bool) = .init(false);
-    const limit = try std.Thread.spawn(.{}, stubLimit, .{ io, &done });
-    th.join();
-    done.store(true, .release);
-    limit.join();
+    try stub.end();
     return out;
 }
 
@@ -720,11 +739,17 @@ test "bench cell: a run that stops the cell is not valid in the JSON record (#20
     var workloads = try qs.bench.loadBuiltinWorkloads(gpa, null);
     defer workloads.deinit(gpa);
 
-    for ([_]struct { settings: ?[]const u8, why: []const u8 }{
+    // A link to nothing: the runs folder does not exist yet, and cannot be made.
+    const link = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/runs", .{&tmp.sub_path});
+    defer gpa.free(link);
+    try tmp.dir.symLink(io, "nothing", "runs", .{});
+
+    for ([_]struct { settings: ?[]const u8 = null, runs: ?[]const u8 = null, why: []const u8 }{
         // The server ends at once.
-        .{ .settings = null, .why = "server died" },
+        .{ .why = "server died" },
         // No server is started.
         .{ .settings = "{\"other\":1}", .why = "--settings takes only" },
+        .{ .runs = link, .why = "cannot make the run folder" },
     }) |row| {
         errdefer std.debug.print("row {s}\n", .{row.why});
         var out: std.Io.Writer.Allocating = .init(gpa);
@@ -733,7 +758,9 @@ test "bench cell: a run that stops the cell is not valid in the JSON record (#20
         defer progress.deinit();
         try std.testing.expectError(error.CellStopped, qs.bench.runCell(io, gpa, &workloads, .{
             .server_argv = &.{ "/bin/sh", "-c", "exit 3" },
+            .user = .{},
             .settings_json = row.settings,
+            .runs_dir = row.runs,
             .json_path = json_path,
             .cool_gate = false,
             .box_wait = false,
@@ -754,6 +781,57 @@ test "bench cell: a run that stops the cell is not valid in the JSON record (#20
         try std.testing.expect(std.mem.startsWith(u8, whys[0].string, "the cell stopped: "));
         try std.testing.expect(std.mem.endsWith(u8, whys[1].string, " measured runs ran"));
         try std.testing.expectEqualStrings("incomplete", record.get("verdict").?.string);
+    }
+}
+
+test "bench cell: a server with its own HOME uses the packages of the user (#2090)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.quickpack/global");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.quickpack/global/engine", .data = "" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const home = try std.fs.path.join(gpa, &.{ root, "home" });
+    defer gpa.free(home);
+    const quickpack_home = try std.fs.path.join(gpa, &.{ home, ".quickpack" });
+    defer gpa.free(quickpack_home);
+    var all = try qs.bench.loadBuiltinWorkloads(gpa, null);
+    defer all.deinit(gpa);
+    var one = all;
+    one.items = all.items[0..1];
+    const n_runs = 1 + qs.bench.MEASURED_PER_PROMPT;
+
+    for ([_]struct { name: []const u8, user: qs.bench.UserEnv }{
+        .{ .name = "home", .user = .{ .home = home } },
+        .{ .name = "quickpack-home", .user = .{ .quickpack_home = quickpack_home, .home = "/not/used" } },
+    }) |row| {
+        const runs_dir = try std.fmt.allocPrint(gpa, "{s}/runs-{s}", .{ root, row.name });
+        defer gpa.free(runs_dir);
+        var stub: Stub = undefined;
+        try stub.start(io, .ok, n_runs);
+        // The stand-in looks for its engine where qsrv does, and its HOME must be the folder of the run.
+        const script = try std.fmt.allocPrint(gpa, "case \"$HOME\" in */runs-{s}/*) ;; *) exit 4;; esac; " ++
+            "[ -f \"${{QUICKPACK_HOME:-$HOME/.quickpack}}/global/engine\" ] || exit 3; " ++ SERVE_SCRIPT, .{ row.name, stub.port(), GOOD_REQ });
+        defer gpa.free(script);
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var progress: std.Io.Writer.Allocating = .init(gpa);
+        defer progress.deinit();
+        const ran = qs.bench.runCell(io, gpa, &one, .{
+            .server_argv = &.{ "/bin/sh", "-c", script },
+            .user = row.user,
+            .runs_dir = runs_dir,
+            .cool_gate = false,
+            .box_wait = false,
+            .timing = STUB_TIMING,
+        }, &out.writer, &progress.writer);
+        try stub.end();
+        errdefer std.debug.print("row {s}\n{s}\n", .{ row.name, progress.written() });
+        try ran;
+        try std.testing.expect(std.mem.indexOf(u8, progress.written(), "not valid") == null);
+        try std.testing.expectEqual(n_runs, std.mem.count(u8, progress.written(), " valid"));
     }
 }
 

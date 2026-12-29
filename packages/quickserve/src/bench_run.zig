@@ -19,6 +19,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const qpl = @import("quickpack_lookup");
 const qsyaml = @import("qsyaml");
 const bench_stream = @import("bench_stream.zig");
 const bench_cool = @import("bench_cool.zig");
@@ -581,6 +582,8 @@ pub const RunSpec = struct {
     measured: bool,
     /// The server's HOME (the run's folder), set as run1 does: `env HOME=<dir> <server>`. Null: the bench's own HOME.
     home: ?[]const u8 = null,
+    /// The folder of the user's own packages, for a server with another HOME. Null: as in the bench's environment.
+    quickpack_home: ?[]const u8 = null,
     cool_gate: bool = true,
     box_wait: bool = true,
     guard_gib: ?u64 = null,
@@ -835,12 +838,12 @@ pub fn runOne(io: std.Io, gpa: Allocator, spec: RunSpec, progress: anytype) !Run
 
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
-    var home_word: ?[]u8 = null;
-    defer if (home_word) |w| gpa.free(w);
-    if (spec.home) |h| {
-        home_word = try std.fmt.allocPrint(gpa, "HOME={s}", .{h});
-        try argv.appendSlice(gpa, &.{ "/usr/bin/env", home_word.? });
-    }
+    var words: [3]?[]u8 = @splat(null);
+    defer for (words) |word| if (word) |w| gpa.free(w);
+    if (spec.home != null or spec.quickpack_home != null) words[0] = try gpa.dupe(u8, "/usr/bin/env");
+    if (spec.home) |h| words[1] = try std.fmt.allocPrint(gpa, qpl.HOME_VAR ++ "={s}", .{h});
+    if (spec.quickpack_home) |h| words[2] = try std.fmt.allocPrint(gpa, qpl.QUICKPACK_HOME_VAR ++ "={s}", .{h});
+    for (words) |word| if (word) |w| try argv.append(gpa, w);
     try argv.appendSlice(gpa, spec.server_argv);
     try argv.appendSlice(gpa, &CHILD_FLAGS);
 

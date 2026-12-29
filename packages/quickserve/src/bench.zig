@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const fsopen = @import("fsopen");
+const qpl = @import("quickpack_lookup");
 const bench_stream = @import("bench_stream.zig");
 const bench_run = @import("bench_run.zig");
 const bench_cool = @import("bench_cool.zig");
@@ -299,9 +300,13 @@ pub const NOT_PORTED = [_][]const u8{
 /// Measured runs of each prompt (the harness's one-arm record: A A A A A A on p01 p01 p14 p14 p21 p21).
 pub const MEASURED_PER_PROMPT: usize = 2;
 
+pub const UserEnv = qpl.HomeEnv;
+
 pub const Options = struct {
     /// argv[0] = this executable, then the server flags every run gets.
     server_argv: []const []const u8,
+    /// The bench's own environment: a server with its own HOME still uses the packages of this user.
+    user: UserEnv,
     sampling_json: []const u8 = GREEDY_SAMPLING,
     /// The harness's SETTINGS (bench_stream.mapSettings), merged into each request's chat_template_kwargs.
     settings_json: ?[]const u8 = null,
@@ -677,11 +682,19 @@ fn oneRun(
         };
     }
 
+    // A wrong QUICKPACK_HOME stays as it is: the server refuses it if it needs it.
+    const quickpack_home = qpl.quickpackHomeOptional(gpa, opts.user) catch |err| switch (err) {
+        error.InvalidHome => null,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    defer if (quickpack_home) |h| gpa.free(h);
+
     var out = bench_run.runOne(io, gpa, .{
         .server_argv = opts.server_argv,
         .body = body,
         .measured = measured,
         .home = home,
+        .quickpack_home = quickpack_home,
         .cool_gate = opts.cool_gate,
         .box_wait = opts.box_wait,
         .guard_gib = opts.guard_gib,
