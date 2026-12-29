@@ -4467,6 +4467,21 @@ pub fn build(b: *std.Build) void {
 
             const run_qsrv_kl_eval = b.addSystemCommand(&.{ "scripts/ci/run-test", "scripts/test-qsrv-kl-eval.py" });
             run_qsrv_kl_eval.addArtifactArg(qsrv_exe);
+            // Only the test loads this engine. It is not installed and not part of a package.
+            run_qsrv_kl_eval.addArtifactArg(b.addLibrary(.{
+                .name = "qsrv_test_table_engine",
+                .linkage = .dynamic,
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("packages/quickserve/test/table_engine.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                    .link_libc = true,
+                    .imports = &.{
+                        .{ .name = "fsopen", .module = fsopen_mod },
+                        .{ .name = "quickengine", .module = qe_mod },
+                    },
+                }),
+            }));
             run_qsrv_kl_eval.has_side_effects = true;
             qs_serve_test_step.dependOn(&run_qsrv_kl_eval.step);
         }

@@ -2734,18 +2734,6 @@ fn commitHasMonorepoPackages(
     return false;
 }
 
-fn makeTempPublishDir(
-    allocator: std.mem.Allocator,
-    _: std.Io,
-    env_map: *const std.process.Environ.Map,
-) ![]u8 {
-    const tmp_base = std.mem.trimEnd(u8, env_map.get("TMPDIR") orelse "/tmp", "/");
-    const parent = if (tmp_base.len > 0) tmp_base else "/tmp";
-    const tmp_z = activation.temporary(allocator, parent) catch return error.CommandFailed;
-    defer allocator.free(tmp_z);
-    return allocator.dupe(u8, tmp_z);
-}
-
 const PublishValidation = struct {
     publishable: bool,
     name: []u8,
@@ -3389,11 +3377,11 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         discovered.deinit(allocator);
     }
 
-    const stage_dir = try makeTempPublishDir(allocator, io, env_map);
-    defer {
-        fsopen.deleteRelTreeBestEffort(allocator, stage_dir);
-        allocator.free(stage_dir);
-    }
+    var stage_folder = try global_store.TempFolder.open(allocator, ctx.cli_env.homeEnv(), env_map.get("TMPDIR") orelse "/tmp");
+    defer stage_folder.close();
+    const stage_dir = stage_folder.path;
+    try activation.checkpoint("crash:publish-staged");
+    try activation.checkpoint("pause:publish-staged");
 
     // Copy any caller-supplied `--source-archive` ONCE into our private 0700 stage dir before
     // any validation, then use ONLY that staged copy for both validation and upload (no TOCTOU).

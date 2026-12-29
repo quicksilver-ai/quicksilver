@@ -129,7 +129,6 @@ pub const quickpack = [_]root.Site{
     .{ .path = "packages/quickpack/src/main.zig", .decl = "createAnnotatedTagObject" },
     .{ .path = "packages/quickpack/src/main.zig", .decl = "findScanProjectRoot" },
     .{ .path = "packages/quickpack/src/main.zig", .decl = "joinAbsPath" },
-    .{ .path = "packages/quickpack/src/main.zig", .decl = "makeTempPublishDir" },
     .{ .path = "packages/quickpack/src/main.zig", .decl = "parseManifestFromGen" },
     .{ .path = "packages/quickpack/src/main.zig", .decl = "parseManifestText" },
     .{ .path = "packages/quickpack/src/main.zig", .decl = "parseOptionalManifest" },
