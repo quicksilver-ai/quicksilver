@@ -387,6 +387,11 @@ pub fn run(io: std.Io, gpa: Allocator, opts: Options, cancel: *const std.atomic.
 
     const ref_ids = try dumpSide(io, gpa, opts, .reference, ref_dump, text, null, cancel, err_w, why);
     defer gpa.free(ref_ids);
+    {
+        // Compared with itself, a reference that cannot be used is refused before the candidate loads.
+        var checked = try compareDumps(gpa, ref_dump, ref_dump, ref_ids[0..opts.tokens], opts.top_k, cancel, why);
+        checked.deinit(gpa);
+    }
     const cand_ids = try dumpSide(io, gpa, opts, .candidate, cand_dump, text, ref_ids, cancel, err_w, why);
     defer gpa.free(cand_ids);
 

@@ -385,7 +385,9 @@ const Http = struct {
 const IDS = "{\"tokens\":[1,3,5,7,9,11,13,15]}";
 
 const Setup = struct {
+    ref_bump: f32 = 0,
     cand_bump: f32 = 0,
+    top_k: u32 = 4,
     tokenize: []const []const u8 = &.{ IDS, IDS },
     completion: @FieldType(Http, "completion") = .{ .status = "200 OK", .body = "{}" },
     cand_cached: u32 = 0,
@@ -440,7 +442,7 @@ fn runWith(setup: Setup) !Result {
         const cand = std.mem.eql(u8, side, "cand");
         try d.tmp.dir.createDirPath(io, side);
         const side_dir = try d.join(arena, side);
-        try writeDump(arena, try std.fmt.allocPrint(arena, "{s}/dump.bin", .{side_dir}), TOKENS - 1, VOCAB, if (cand) setup.cand_bump else 0);
+        try writeDump(arena, try std.fmt.allocPrint(arena, "{s}/dump.bin", .{side_dir}), TOKENS - 1, VOCAB, if (cand) setup.cand_bump else setup.ref_bump);
         try d.write(try std.fmt.allocPrint(arena, "{s}/port", .{side}), try std.fmt.allocPrint(arena, "{d}", .{port}));
         try d.write(try std.fmt.allocPrint(arena, "{s}/req", .{side}), try std.fmt.allocPrint(arena, REQ_FMT ++ "\n", .{
             if (cand) setup.cand_cached else 0,
@@ -459,7 +461,7 @@ fn runWith(setup: Setup) !Result {
         .ref_argv = argvs[0],
         .cand_argv = argvs[1],
         .tokens = setup.tokens,
-        .top_k = 4,
+        .top_k = setup.top_k,
         .json = setup.json,
         .out_path = if (setup.out_name) |n| try d.join(arena, n) else null,
         .tmp_parent = tmp_parent,
@@ -535,6 +537,21 @@ test "kl-eval run: refusals print no numbers and leave no child and no folder" {
     try expectRefused(.{ .completion = .{ .status = "500 Internal Server Error", .body = "{\"error\":\"returns only the last row\"}" } }, "status 500: {\"error\":\"returns only the last row\"}");
     try expectRefused(.{ .tokens = TOKENS - 1, .cand_prompt_tokens = TOKENS - 1 }, "the reference read 6 prompt tokens, not the 5");
     try expectRefused(.{ .out_name = "child.sh" }, "exists");
+}
+
+test "kl-eval run: a reference that cannot be used is refused before the candidate starts" {
+    const cases = [_]struct { setup: Setup, why: []const u8 }{
+        .{ .setup = .{ .ref_bump = std.math.nan(f32) }, .why = "the reference's logit of token 3 in row 2 is nan" },
+        .{ .setup = .{ .top_k = VOCAB }, .why = "--top-k 8 is not below the vocabulary size 8" },
+    };
+    for (cases) |c| {
+        var r = try runWith(c.setup);
+        defer r.deinit();
+        try std.testing.expectEqual(@as(?anyerror, error.Refused), r.err);
+        try std.testing.expectEqualStrings(c.why, r.why.message());
+        try r.d.tmp.dir.access(std.testing.io, "ref/pid", .{});
+        try std.testing.expectError(error.FileNotFound, r.d.tmp.dir.access(std.testing.io, "cand/pid", .{}));
+    }
 }
 
 test "kl-eval run: a child that dies, and an interrupt during the request" {
