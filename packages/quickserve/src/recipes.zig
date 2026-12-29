@@ -2145,7 +2145,7 @@ pub const ResolveProjectModelOptions = struct {
     /// True if `project_dir` is the folder of the user's own packages.
     user_packages: bool = false,
 
-    /// What a `qpk install --weight` that `qsrv` names needs, to reach the user's own packages.
+    /// What every `qpk` command that `qsrv` names needs, to reach the user's own packages.
     fn globalFlag(self: *const ResolveProjectModelOptions) []const u8 {
         return if (self.user_packages) " -g" else "";
     }
@@ -2288,7 +2288,7 @@ fn promptAndInstallDeclaredWeight(
         setDiag(diag, "weight pack '{s}' was not found in .quickpack/weights/ after install ({s}): {s}", .{
             w.name,
             @errorName(err),
-            qpl.errorHint(err),
+            qpl.errorHintFor(err, opts.user_packages),
         });
         return err;
     };
@@ -2671,7 +2671,7 @@ pub fn resolveProjectBackend(
                 return err;
             },
             else => {
-                setDiag(opts.diag, "failed to inspect root model package ({s}): {s}", .{ @errorName(err), qpl.errorHint(err) });
+                setDiag(opts.diag, "failed to inspect root model package ({s}): {s}", .{ @errorName(err), qpl.errorHintFor(err, eff_proj.using_global) });
                 return err;
             },
         };
@@ -2688,7 +2688,7 @@ pub fn resolveProjectBackend(
             const candidates_opt: ?[][]u8 = qpl.listEntrypointPackages(allocator, io, active_project_dir, .model, res.backend) catch |err| switch (err) {
                 error.StoreMissing => null,
                 else => {
-                    setDiag(opts.diag, "failed to scan .quickpack/models/ ({s}): {s}", .{ @errorName(err), qpl.errorHint(err) });
+                    setDiag(opts.diag, "failed to scan .quickpack/models/ ({s}): {s}", .{ @errorName(err), qpl.errorHintFor(err, eff_proj.using_global) });
                     return err;
                 },
             };
@@ -2796,7 +2796,7 @@ pub fn resolveProjectModel(
                             setDiag(diag, "failed to inspect declared weights for '{s}' ({s}): {s}", .{
                                 arg,
                                 @errorName(ferr),
-                                qpl.errorHint(ferr),
+                                qpl.errorHintFor(ferr, opts.user_packages),
                             });
                             return ferr;
                         },
@@ -2807,7 +2807,7 @@ pub fn resolveProjectModel(
                         return promptAndInstallDeclaredWeight(allocator, io, opts, &decl, "", diag);
                     }
                     if (err == error.StoreMissing) {
-                        setDiag(diag, "model '{s}' not found as a directory and no '.quickpack/' store exists; run `qpk install` or pass --model <dir>", .{arg});
+                        setDiag(diag, "model '{s}' not found as a directory and no '.quickpack/' store exists; run `qpk install{s}` or pass --model <dir>", .{ arg, opts.globalFlag() });
                         return error.StoreMissing;
                     }
                     const installed_opt: ?[][]u8 = qpl.listPackages(allocator, io, opts.project_dir, .weight) catch null;
@@ -2816,15 +2816,15 @@ pub fn resolveProjectModel(
                         if (list.len > 0) {
                             var list_buf: [256]u8 = undefined;
                             const found_list = formatPackageList(&list_buf, list);
-                            setDiag(diag, "weight package '{s}' not installed in .quickpack/weights/ (found: {s}); run `qpk add hf://<org>/<repo> && qpk install` or pass --model <name|dir>", .{ arg, found_list });
+                            setDiag(diag, "weight package '{s}' not installed in .quickpack/weights/ (found: {s}); run `qpk add{s} hf://<org>/<repo> && qpk install{s}` or pass --model <name|dir>", .{ arg, found_list, opts.globalFlag(), opts.globalFlag() });
                             return error.NotInstalled;
                         }
                     }
-                    setDiag(diag, "weight package '{s}' not installed in .quickpack/weights/ (found none); run `qpk add hf://<org>/<repo> && qpk install` or pass --model <dir>", .{arg});
+                    setDiag(diag, "weight package '{s}' not installed in .quickpack/weights/ (found none); run `qpk add{s} hf://<org>/<repo> && qpk install{s}` or pass --model <dir>", .{ arg, opts.globalFlag(), opts.globalFlag() });
                     return error.NotInstalled;
                 },
                 else => {
-                    setDiag(diag, "failed to resolve weight package '{s}' ({s}): {s}", .{ arg, @errorName(err), qpl.errorHint(err) });
+                    setDiag(diag, "failed to resolve weight package '{s}' ({s}): {s}", .{ arg, @errorName(err), qpl.errorHintFor(err, opts.user_packages) });
                     return err;
                 },
             };
@@ -2854,7 +2854,7 @@ pub fn resolveProjectModel(
                         setDiag(diag, "failed to inspect declared weights for '{s}' ({s}): {s}", .{
                             want_name,
                             @errorName(ferr),
-                            qpl.errorHint(ferr),
+                            qpl.errorHintFor(ferr, opts.user_packages),
                         });
                         return ferr;
                     },
@@ -2864,10 +2864,12 @@ pub fn resolveProjectModel(
                     defer decl.deinit(allocator);
                     return promptAndInstallDeclaredWeight(allocator, io, opts, &decl, ctx_prefix, diag);
                 }
-                setDiag(diag, "{s}weight pack '{s}', which is neither installed nor declared in quickpack.yaml; run `qpk add hf://<org>/<repo> --name {s} && qpk install` or pass --model <dir>", .{
+                setDiag(diag, "{s}weight pack '{s}', which is neither installed nor declared in quickpack.yaml; run `qpk add{s} hf://<org>/<repo> --name {s} && qpk install{s}` or pass --model <dir>", .{
                     ctx_prefix,
                     want_name,
+                    opts.globalFlag(),
                     want_name,
+                    opts.globalFlag(),
                 });
                 return error.ModelPackMissing;
             },
@@ -2875,7 +2877,7 @@ pub fn resolveProjectModel(
                 setDiag(diag, "failed to open recipe weight pack '{s}' ({s}): {s}", .{
                     want_name,
                     @errorName(err),
-                    qpl.errorHint(err),
+                    qpl.errorHintFor(err, opts.user_packages),
                 });
                 return err;
             },
@@ -2894,7 +2896,7 @@ pub fn resolveProjectModel(
     const weights_opt: ?[][]u8 = qpl.listPackages(allocator, io, opts.project_dir, .weight) catch |err| switch (err) {
         error.StoreMissing => null,
         else => {
-            setDiag(diag, "failed to list .quickpack/weights/ ({s}): {s}", .{ @errorName(err), qpl.errorHint(err) });
+            setDiag(diag, "failed to list .quickpack/weights/ ({s}): {s}", .{ @errorName(err), qpl.errorHintFor(err, opts.user_packages) });
             return err;
         },
     };
@@ -2905,7 +2907,7 @@ pub fn resolveProjectModel(
         const declared = qpl.listOptionalWeights(allocator, io, opts.project_dir, opts.engine_package_dir, opts.endpoint) catch |err| switch (err) {
             error.StoreMissing => try allocator.alloc(qpl.OptionalWeight, 0),
             else => {
-                setDiag(diag, "failed to inspect declared optional weights ({s}): {s}", .{ @errorName(err), qpl.errorHint(err) });
+                setDiag(diag, "failed to inspect declared optional weights ({s}): {s}", .{ @errorName(err), qpl.errorHintFor(err, opts.user_packages) });
                 return err;
             },
         };
@@ -2952,9 +2954,9 @@ pub fn resolveProjectModel(
         }
 
         if (weights_opt == null) {
-            setDiag(diag, "no --model specified and no '.quickpack/' store found; run `qpk add hf://<org>/<repo> && qpk install` or pass --model <dir>", .{});
+            setDiag(diag, "no --model specified and no '.quickpack/' store found; run `qpk add{s} hf://<org>/<repo> && qpk install{s}` or pass --model <dir>", .{ opts.globalFlag(), opts.globalFlag() });
         } else {
-            setDiag(diag, "no weight packages installed in .quickpack/weights/; run `qpk add hf://<org>/<repo> && qpk install` or pass --model <dir>", .{});
+            setDiag(diag, "no weight packages installed in .quickpack/weights/; run `qpk add{s} hf://<org>/<repo> && qpk install{s}` or pass --model <dir>", .{ opts.globalFlag(), opts.globalFlag() });
         }
         return error.ModelPackMissing;
     }
@@ -2988,7 +2990,7 @@ pub fn resolveProjectModel(
     };
 
     var pkg = qpl.resolvePackage(allocator, io, opts.project_dir, .weight, chosen) catch |err| {
-        setDiag(diag, "failed to open weight package '{s}' ({s}): {s}", .{ chosen, @errorName(err), qpl.errorHint(err) });
+        setDiag(diag, "failed to open weight package '{s}' ({s}): {s}", .{ chosen, @errorName(err), qpl.errorHintFor(err, opts.user_packages) });
         return err;
     };
     defer pkg.deinit(allocator);
