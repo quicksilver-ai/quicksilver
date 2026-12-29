@@ -168,7 +168,7 @@ pub const computed_allow = [_]Allow{
         .remover = "Class B cabi_error PR",
     },
     .{
-        .site = .{ .path = "packages/quickdevice/src/probe.zig", .decl = "applyCatalogEntry" },
+        .site = .{ .path = "packages/quickdevice/src/probe.zig", .decl = "applyChipFacts" },
         .name = "@field",
         .count = 1,
         .reason = "comptime field-table copy from catalog entry into DeviceProfile via setField",
