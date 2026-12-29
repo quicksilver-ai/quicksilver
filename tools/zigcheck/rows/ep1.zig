@@ -633,5 +633,5 @@ test "EP-1 live rows: shrink-only exact uncovered length pins" {
     try std.testing.expectEqual(@as(usize, 73), ep1_uncovered.quicktok.len);
     try std.testing.expectEqual(@as(usize, 115), ep1_uncovered.quickserve.len);
     try std.testing.expectEqual(@as(usize, 30), ep1_uncovered.groups_codegen.len);
-    try std.testing.expectEqual(@as(usize, 59), ep1_uncovered.zigcheck.len);
+    try std.testing.expectEqual(@as(usize, 58), ep1_uncovered.zigcheck.len);
 }
