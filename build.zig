@@ -4475,6 +4475,12 @@ pub fn build(b: *std.Build) void {
             run_check_abi.has_side_effects = true;
             qs_serve_test_step.dependOn(&run_check_abi.step);
 
+            const run_init_template = b.addSystemCommand(&.{ "scripts/ci/run-test", "scripts/test-qpk-init-template.py" });
+            run_init_template.addFileArg(qpk_dep_opt.?.namedLazyPath("qpk-cli"));
+            run_init_template.addArtifactArg(qsrv_exe);
+            run_init_template.has_side_effects = true;
+            qs_serve_test_step.dependOn(&run_init_template.step);
+
             const run_qsrv_kl_eval = b.addSystemCommand(&.{ "scripts/ci/run-test", "scripts/test-qsrv-kl-eval.py" });
             run_qsrv_kl_eval.addArtifactArg(qsrv_exe);
             run_qsrv_kl_eval.has_side_effects = true;

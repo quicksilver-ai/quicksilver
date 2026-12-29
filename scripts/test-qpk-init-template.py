@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""`qpk init --template` (#2145) through the real program.
+
+- Every listed template makes a package that builds against this repository and passes its own test.
+- With a qsrv: `qsrv check-abi` accepts the library, and a server answers with the prompt.
+- A file or link in the way stops it before anything is written.
+
+Usage: scripts/test-qpk-init-template.py <path-to-qpk> [path-to-qsrv]
+"""
+
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.request
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+QPK = ""
+QSRV = None
+SUFFIX = ".dylib" if sys.platform == "darwin" else ".so"
+# Of the package name: the name in build.zig.zon and of the library.
+IDENTS = {"my-model": "my_model", "3d": "_3d", "test": "_test"}
+# So that qsrv does not depend on the machine of the test.
+DEVICE = """device_id: apple-m4
+name: Apple M4
+vendor: apple
+os: macos
+arch: arm64
+gpu_family: apple9
+endpoints: [metal, cpu]
+"""
+
+
+def snapshot(folder):
+    found = {}
+    for path in sorted(folder.rglob("*")):
+        rel = str(path.relative_to(folder))
+        found[rel] = os.readlink(path) if path.is_symlink() else path.read_bytes() if path.is_file() else None
+    return found
+
+
+class InitTemplate(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="qpk-init-template-")
+        self.addCleanup(tmp.cleanup)
+        self.top = pathlib.Path(tmp.name).resolve()
+        self.work = self.top / "work"
+        self.work.mkdir()
+        home = self.top / "home"
+        home.mkdir()
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("QPK_", "QSRV_", "QUICKPACK_", "QUICKSILVER_"))}
+        self.env["HOME"] = str(home)
+
+    def run_in(self, folder, *argv, env=None):
+        return subprocess.run(argv, cwd=folder, env=env or self.env, capture_output=True, text=True, timeout=900)
+
+    def init(self, *args):
+        return self.run_in(self.work, QPK, "init", *args)
+
+    def templates(self):
+        listed = self.init("--list-templates")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        return [line.split()[0] for line in listed.stdout.splitlines()]
+
+    def test_list_writes_nothing(self):
+        self.assertEqual(self.templates(), ["model-zig"])
+        self.assertEqual(snapshot(self.work), {})
+
+    def test_unknown_template(self):
+        done = self.init("--template", "model-cobol")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("model-cobol", done.stderr)
+        self.assertIn("model-zig", done.stderr)
+        self.assertEqual(snapshot(self.work), {})
+
+    def test_existing_file_stops_it(self):
+        (self.work / "src").mkdir()
+        (self.work / "src/model.zig").write_text("// mine\n")
+        before = snapshot(self.work)
+        done = self.init("--template", "model-zig", "my-model")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("src/model.zig", done.stderr)
+        self.assertEqual(snapshot(self.work), before)
+
+    def test_force_replaces_only_template_files(self):
+        (self.work / "src").mkdir()
+        (self.work / "src/model.zig").write_text("// mine\n")
+        (self.work / "src/other.zig").write_text("// other\n")
+        done = self.init("--template", "model-zig", "--force", "my-model")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("qs_model_vtable", (self.work / "src/model.zig").read_text())
+        self.assertEqual((self.work / "src/other.zig").read_text(), "// other\n")
+
+    def test_links_are_refused(self):
+        outside = self.top / "outside"
+        outside.mkdir()
+        (outside / "file").write_text("keep\n")
+        for link, target in (("src", outside), ("build.zig", outside / "file"), ("build.zig", outside / "missing")):
+            for force in ([], ["--force"]):
+                with self.subTest(link=link, target=target.name, force=force):
+                    (self.work / link).symlink_to(target)
+                    before = snapshot(self.work), snapshot(outside)
+                    done = self.init("--template", "model-zig", *force, "my-model")
+                    self.assertNotEqual(done.returncode, 0)
+                    self.assertEqual((snapshot(self.work), snapshot(outside)), before)
+                    (self.work / link).unlink()
+
+    def use_this_repository(self):
+        zon = self.work / "build.zig.zon"
+        text, count = re.subn(
+            r'\.url = "https://[^"]+",\s*\.hash = "[^"]+",',
+            lambda _: f'.path = "{os.path.relpath(ROOT, self.work)}",',
+            zon.read_text(),
+        )
+        self.assertEqual(count, 1, "the quicksilver dependency of build.zig.zon was not found")
+        zon.write_text(text)
+
+    def test_every_template_builds_and_serves(self):
+        cache = self.top / "cache"
+        env = dict(self.env, ZIG_LOCAL_CACHE_DIR=str(cache))
+        # The caller's global cache: with the new HOME, Zig would build everything again.
+        env["ZIG_GLOBAL_CACHE_DIR"] = os.environ.get("ZIG_GLOBAL_CACHE_DIR") or str(pathlib.Path.home() / ".cache/zig")
+        for template in self.templates():
+            for name, ident in IDENTS.items():
+                with self.subTest(template=template, name=name):
+                    self.work = self.top / f"{template}-{name}"
+                    self.work.mkdir()
+                    done = self.init("--template", template, name)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    library = f"zig-out/lib/lib{ident}{SUFFIX}"
+                    self.assertIn(f"qsrv --engine ./{library} --model ./model", done.stderr)
+                    self.use_this_repository()
+                    built = self.run_in(self.work, "zig", "build", "install", "test", env=env)
+                    self.assertEqual(built.returncode, 0, built.stderr[-4000:])
+                    self.assertTrue((self.work / library).is_file())
+                    if QSRV and template.startswith("model-") and name == "my-model":
+                        self.check_abi(library)
+                        self.serve(library)
+
+    def check_abi(self, library):
+        done = self.run_in(self.work, QSRV, "check-abi", "--engine", f"./{library}", "--json")
+        report = json.loads(done.stdout)
+        self.assertTrue(report["ok"], report)
+        status = {c["id"]: c["status"] for c in report["checks"]}
+        self.assertEqual(status["model_registered"], "pass", report)
+        self.assertEqual(status["open_missing_model"], "pass", report)
+
+    def serve(self, library):
+        device = self.top / "device.yaml"
+        device.write_text(DEVICE)
+        env = dict(self.env, QUICKDEVICE_FILE=str(device), QUICKSILVER_ENDPOINT="metal")
+        log_path = self.top / "serve.log"
+        with open(log_path, "wb") as log:
+            server = subprocess.Popen(
+                [QSRV, "--engine", f"./{library}", "--model", "./model", "--served-model-name", "echo", "--port", "0"],
+                cwd=self.work, env=env, stdout=log, stderr=log,
+            )
+        try:
+            end = time.monotonic() + 60
+            while not (found := re.search(r"listening=127\.0\.0\.1:(\d+)", log_path.read_text(errors="replace"))):
+                if server.poll() is not None or time.monotonic() > end:
+                    self.fail(f"qsrv does not listen:\n{log_path.read_text(errors='replace')}")
+                time.sleep(0.05)
+            body = {"model": "echo", "temperature": 0, "messages": [{"role": "user", "content": "Hello"}]}
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{found[1]}/v1/chat/completions",
+                json.dumps(body).encode(), {"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(request, timeout=60) as reply:
+                answer = json.load(reply)
+            self.assertEqual(answer["choices"][0]["message"]["content"], "Hello")
+        finally:
+            server.terminate()
+            server.wait(timeout=60)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) not in (2, 3):
+        sys.exit(__doc__)
+    QPK = os.path.abspath(sys.argv[1])
+    QSRV = os.path.abspath(sys.argv[2]) if len(sys.argv) == 3 else None
+    unittest.main(argv=sys.argv[:1])
