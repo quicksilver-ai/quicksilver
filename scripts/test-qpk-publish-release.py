@@ -16,6 +16,8 @@ Covers:
       lockfile v5 records `tag` + `archive_sha256`, `--frozen` passes, then fails closed after
       asset mutation or tag move; ready-built asset selection vs `--from-source`.
   T6: `package.tag_prefix` custom tag prefix (e.g. `tag_prefix: qpk` -> `qpk-v0.1.0`).
+  T23: The run dies after a step that worked: the next run continues, a public version stays as it
+      is, and a package that stops in the middle leaves the others complete.
 """
 
 from __future__ import annotations
@@ -55,7 +57,9 @@ class StandInState:
         self.lock = threading.Lock()
         # tag -> {"tag_name": str, "isDraft": bool, "prerelease": bool, "targetCommitish": str, "assets": {name: path}}
         self.releases: dict[str, dict] = {}
+        # (step, tag): the step does nothing (`fail_on`), or works (`fail_after`), and the answer is an error.
         self.fail_on: dict[tuple[str, str], str] = {}
+        self.fail_after: set[tuple[str, str]] = set()
         self.corrupt_download: set[tuple[str, str]] = set()
         self.releases_http_override: int | None = None
         self.releases_http_headers: dict[str, str] = {}
@@ -88,6 +92,15 @@ def start_standin_server(state: StandInState):
                     self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
+
+        def _send_done(self, code: int, step: str, tag: str):
+            with state.lock:
+                lost = (step, tag) in state.fail_after
+                state.fail_after.discard((step, tag))
+            if lost:
+                self._send_json(500, {"error": f"connection lost after {step}"})
+            else:
+                self._send_json(code, {"ok": True})
 
         def do_GET(self):
             parsed = urllib.parse.urlparse(self.path)
@@ -255,7 +268,7 @@ def start_standin_server(state: StandInState):
                         "targetCommitish": req.get("target", ""),
                         "assets": {},
                     }
-                self._send_json(201, {"ok": True})
+                self._send_done(201, "create", tag)
                 return
 
             if path.startswith("/_gh/upload/"):
@@ -278,7 +291,7 @@ def start_standin_server(state: StandInState):
                     with open(dest, "wb") as f:
                         f.write(raw)
                     rel["assets"][aname] = dest
-                self._send_json(200, {"ok": True})
+                self._send_done(200, "upload", tag)
                 return
 
             if path == "/_gh/publish":
@@ -294,7 +307,7 @@ def start_standin_server(state: StandInState):
                         self._send_json(404, {"error": "missing release"})
                         return
                     rel["isDraft"] = False
-                self._send_json(200, {"ok": True})
+                self._send_done(200, "publish", tag)
                 return
 
             self.send_error(404)
@@ -467,6 +480,86 @@ def init_signed_repo(work: str, remote_dir: str, repo_dir: str, ssh_key: str, al
     run_cmd(["git", "config", "commit.gpgsign", "false"], cwd=repo_dir)
     run_cmd(["git", "remote", "add", "origin", "https://github.com/demo/monorepo.git"], cwd=repo_dir)
     run_cmd(["git", "config", f"url.file://{remote_dir}.insteadOf", "https://github.com/demo/monorepo.git"], cwd=repo_dir)
+
+
+def assets_of(state: StandInState, tag: str) -> dict[str, bytes]:
+    return {name: Path(path).read_bytes() for name, path in state.releases[tag]["assets"].items()}
+
+
+def assert_public_and_complete(state: StandInState, tag: str):
+    assets = assets_of(state, tag)
+    assert state.releases[tag]["isDraft"] is False, tag
+    sums = dict(reversed(line.split()) for line in assets.pop("SHA256SUMS").decode().splitlines())
+    assert sums == {name: hashlib.sha256(data).hexdigest() for name, data in assets.items()}, (tag, sums)
+    assert "release.json" in assets and len(assets) == 2, (tag, sorted(assets))
+
+
+def test_run_dies_after_a_step(qpk: str, work: str, ssh_key: str, allowed_signers: str, base_env: dict[str, str]):
+    """T23, in a repository of its own with the packages one, two and three."""
+    remote_dir, repo_dir, bin_dir = (os.path.join(work, d) for d in ("remote.git", "repo", "bin"))
+    os.makedirs(bin_dir)
+    state = StandInState("demo/monorepo", os.path.join(work, "storage"), remote_dir)
+    srv = start_standin_server(state)
+    write_mock_gh(bin_dir, srv.server_port, os.path.join(work, "gh.jsonl"))
+    env = base_env | {
+        "PATH": bin_dir + ":" + base_env["PATH"],
+        "QPK_GITHUB_API_URL": f"http://127.0.0.1:{srv.server_port}",
+    }
+    init_signed_repo(work, remote_dir, repo_dir, ssh_key, allowed_signers)
+    Path(repo_dir, "LICENSE").write_text(APACHE_TEXT)
+    Path(repo_dir, "quickpack.yaml").write_text("package:\n  name: root\n  version: 1.0.0\n  license: Apache-2.0\n  publish: false\n")
+    for name in ("one", "two", "three"):
+        package = Path(repo_dir, "packages", name)
+        package.mkdir(parents=True)
+        (package / "quickpack.yaml").write_text(f"package:\n  name: {name}\n  version: 1.0.0\n  license: Apache-2.0\n")
+    run_cmd(["git", "add", "-A"], cwd=repo_dir)
+    run_cmd(["git", "commit", "-m", "packages"], cwd=repo_dir)
+    run_cmd(["git", "push", "-u", "origin", "main"], cwd=repo_dir)
+
+    def publish(*args: str, message: str | None = None):
+        r = run_cmd([qpk, "publish", "--apply", "--yes", *args], cwd=repo_dir, env=env, check=message is None)
+        if message is not None:
+            assert r.returncode != 0 and message in r.stderr, f"{args}: rc {r.returncode}\n{r.stdout}\n{r.stderr}"
+        return r
+
+    one = ("--package", "one")
+    tag = "one-v1.0.0"
+    # The tag exists on this machine only.
+    hook = Path(remote_dir, "hooks", "pre-receive")
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    publish(*one, message="failed to push tag")
+    hook.unlink()
+    run_cmd(["git", "rev-parse", "--verify", f"refs/tags/{tag}"], cwd=repo_dir)
+    assert run_cmd(["git", "ls-remote", "--tags", remote_dir]).stdout == "" and not state.releases
+
+    # GitHub has the draft, then one of its files, then the public release, but the answer is lost.
+    state.fail_after.add(("create", tag))
+    publish(*one, message="connection lost after create")
+    assert state.releases[tag]["isDraft"] is True and not state.releases[tag]["assets"]
+    state.fail_after.add(("upload", tag))
+    publish(*one, message="connection lost after upload")
+    assert state.releases[tag]["isDraft"] is True and len(state.releases[tag]["assets"]) == 1
+    state.fail_after.add(("publish", tag))
+    publish(*one, message="connection lost after publish")
+    assert_public_and_complete(state, tag)
+    before = assets_of(state, tag)
+    publish(*one, message="already public")
+    assert assets_of(state, tag) == before
+    print("PASS T23a: a run that dies after a step continues, and a public version stays as it is")
+
+    # All packages: one is public, two stops in the middle, three is not touched by that.
+    state.fail_after.add(("upload", "two-v1.0.0"))
+    r = publish(message="connection lost after upload")
+    assert "published three-v1.0.0" in r.stdout and "published two-v1.0.0" not in r.stdout, r.stdout
+    assert_public_and_complete(state, "three-v1.0.0")
+    assert state.releases["two-v1.0.0"]["isDraft"] is True and len(state.releases["two-v1.0.0"]["assets"]) == 1
+    assert "resumed draft" in publish("--package", "two").stdout
+    assert_public_and_complete(state, "two-v1.0.0")
+    assert assets_of(state, tag) == before
+    srv.shutdown()
+    print("PASS T23b: a package that stops in the middle leaves the others complete, and a second run completes it")
 
 
 def main():
@@ -730,6 +823,10 @@ def main():
         assert "published pkg-b-v0.2.0" in r_multi.stdout, r_multi.stdout
         assert state.releases["pkg-b-v0.2.0"]["isDraft"] is False
         print("PASS T4: multi-package isolation — pkg-b published cleanly despite pkg-a/qpk already-public refusals")
+
+        crash_dir = os.path.join(work, "t23")
+        os.makedirs(crash_dir)
+        test_run_dies_after_a_step(qpk, crash_dir, ssh_key, allowed_signers, base_env)
 
         # ── T3d: Moved tag on remote refused ──
         with open(os.path.join(repo_dir, "packages/pkg-b/quickpack.yaml"), "w") as f:
