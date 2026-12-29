@@ -244,20 +244,45 @@ static void f_sdpa_masked_vec(const row *r) {
     if(use_sinks) release(sinks);
 }
 
+// The bool mask (B,1,1,SK) of a left-padded batch: row b masks its first b*param columns.
+static mlx_array left_padding_mask(const row *r) {
+    int batch=r->dims[0], sk=r->dims[2];
+    unsigned char *bdata=malloc((size_t)batch*(size_t)sk);
+    for(int b=0;b<batch;b++) for(int c=0;c<sk;c++) bdata[b*sk+c]=c>=b*r->param;
+    mlx_array mask=mlx_array_new_data(bdata,(int[]){batch,1,1,sk},4,MLX_BOOL);
+    free(bdata);
+    return mask;
+}
+
 // One query token per row of a left-padded batch: k, v are (B,H,SK,D) (seeds[0], seeds[2]), q is (B,H,1,D) (seeds[1]).
-// The bool mask (B,1,1,SK) broadcasts over the heads; row b masks its first b*param columns.
 // FORM: sdpa_left_padded seeds=3 rank=4..4 param=int
 static void f_sdpa_left_padded(const row *r) {
     const int *d=r->dims;
-    int sk=d[2], mdims[4]={d[0],1,1,sk};
-    mlx_array k=signed_in(r,0), v=signed_in(r,2);
+    mlx_array k=signed_in(r,0), v=signed_in(r,2), mask=left_padding_mask(r);
     mlx_array q=make_with(r->dt,(int[]){d[0],d[1],1,d[3]},4,r->seeds[1],signed_value);
-    unsigned char *bdata=malloc((size_t)d[0]*(size_t)sk);
-    for(int b=0;b<d[0];b++) for(int c=0;c<sk;c++) bdata[b*sk+c]=c>=b*r->param;
-    mlx_array mask=mlx_array_new_data(bdata,mdims,4,MLX_BOOL);
-    free(bdata);
     RUN(sdpa_call(q,k,v,.125f,"array",mask,none,false));
     release(q); release(k); release(v); release(mask);
+}
+
+// The same inputs through the operations of stock's unfused fallback (mlx/fast.cpp:835-926), float32 only. The SDPA call
+// takes that path for a CPU stream, where stock runs it on the CPU; here both providers run it on the GPU.
+// FORM: sdpa_left_padded_unfused seeds=3 rank=4..4 param=int
+static void f_sdpa_left_padded_unfused(const row *r) {
+    const int *d=r->dims;
+    const float scale=.125f, lowest=-0x1.fffffep127f;
+    assert(r->dt==MLX_FLOAT32);
+    mlx_array k=signed_in(r,0), v=signed_in(r,2), mask=left_padding_mask(r);
+    mlx_array q=make_with(r->dt,(int[]){d[0],d[1],1,d[3]},4,r->seeds[1],signed_value);
+    mlx_array factor=mlx_array_new_data(&scale,d,0,r->dt), min=mlx_array_new_data(&lowest,d,0,r->dt);
+    mlx_array qs=mlx_array_new(), kt=mlx_array_new(), scores=mlx_array_new(), masked=mlx_array_new(), probs=mlx_array_new();
+    OK(mlx_multiply(&qs,factor,q,s));
+    OK(mlx_swapaxes(&kt,k,-1,-2,s));
+    OK(mlx_matmul(&scores,qs,kt,s));
+    OK(mlx_where(&masked,mask,scores,min,s));
+    OK(mlx_softmax_axis(&probs,masked,-1,true,s));
+    RUN(mlx_matmul(&y,probs,v,s));
+    release(q); release(k); release(v); release(mask); release(factor); release(min);
+    release(qs); release(kt); release(scores); release(masked); release(probs);
 }
 
 // Sliding-window causal vector/2-pass SDPA: k, v are (B,HKV,SK,D) (seeds[0], seeds[2]);
