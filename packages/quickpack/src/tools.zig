@@ -1718,10 +1718,8 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
                     "Accept: application/json",
                     "-H",
                     "User-Agent: qpk",
-                    "--connect-timeout",
-                    "5",
                     "--max-time",
-                    if (builtin.is_test) "5" else "10",
+                    "5",
                 })
             else if (args.include_headers)
                 &(CURL_FLAGS ++ CURL_HEADER_FLAGS)
