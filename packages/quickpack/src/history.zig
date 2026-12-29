@@ -26,6 +26,8 @@ pub const Report = struct {
     removed: usize = 0,
     kept: usize = 0,
     partials_removed: usize = 0,
+    /// What killed commands left. A dry run counts it; otherwise it is gone when the lock is taken.
+    leftovers: usize = 0,
 };
 
 const Slot = struct {
@@ -102,9 +104,9 @@ fn isInstalled(a: Allocator) !bool {
     return if (opened == .wrong_type) error.PathEscape else error.IoFailed;
 }
 
-/// Records in `stage` which generation comes before it. Call this right before the publish that swaps
-/// the installed store into `<slot>/store`.
-/// - The installed store is complete: `stage` names `slot`.
+/// Records in `stage` which generation comes before it. Call this right before `finishTemp` and the
+/// publish that swaps the installed store into the slot. `slot` is still the unfinished folder.
+/// - The installed store is complete: `stage` names the slot, as `finishTemp` will name it.
 /// - It is damaged: `stage` takes over its pointer, so that the older good generations stay reachable.
 /// - Nothing is installed: `stage` has no pointer.
 pub fn displaced(gpa: Allocator, io: std.Io, stage: []const u8, slot: []const u8) !void {
@@ -114,7 +116,7 @@ pub fn displaced(gpa: Allocator, io: std.Io, stage: []const u8, slot: []const u8
 
     const before: ?[]const u8 = if (try fetcher.completeGenerationDigest(a, live)) |digest| blk: {
         try activation.writeFileDurable(a, io, try child(a, slot, "digest"), try manifest.formatTreeDigestV2(a, &digest));
-        break :blk std.fs.path.basename(slot);
+        break :blk try activation.finishedName(a, slot);
     } else head(a) catch |err| switch (err) {
         // A new install repairs a store whose pointer is broken.
         error.InvalidHistory, error.PathEscape => null,
@@ -242,10 +244,10 @@ fn protect(slots: *Slots, start: ?[]const u8) void {
 
 // A slot with unknown metadata or a `<slot>/.pin` marker (outside the hashed
 // `store/` tree so pinning never breaks rollback digests) is always retained.
-// Unpublished staging slots (no `store/.qpk-lock`) are guaranteed abandoned from
-// a crashed install ONLY while holding the exclusive project lock (or in `--dry-run`
-// under shared lock where nothing is deleted), so they are reclaimed instead of
-// leaking multi-GiB trees forever (#1522).
+// A killed command leaves its unfinished work under another name, and the next command removes
+// that (`activation.sweepTrash`). Versions of qpk up to 0.7 used the name of a slot for it: a slot
+// with a `store/` that has no `.qpk-lock`. The caller holds the project lock, so such a slot is
+// abandoned, and it is removed (#1522).
 // After `qpk rollback` swaps a slot's `store/`, its `<slot>/.pin` stays on the
 // slot and protects the generation now in that slot, and the displaced store
 // can point to its own slot, so reachability starts exclusively from real
@@ -263,19 +265,21 @@ fn inspect(a: Allocator, path: [:0]const u8) !Slot {
         slot.keep = slot.unknown;
         return slot;
     }
-    slot.parent = try pointer(a, store);
-    const has_lock = (try kind(a, try child(a, store, lock_name))) == .file;
-    slot.published = has_lock;
+    slot.published = (try kind(a, try child(a, store, lock_name))) == .file;
+    // The pointer of an unfinished store can be damaged, and it says nothing.
+    if (slot.published) slot.parent = try pointer(a, store);
     // Any entry in `<slot>/` other than `store`, `lock`, or `digest` — including
-    // `<slot>/.pin` — keeps the slot retained.
+    // `<slot>/.pin` — keeps the slot retained. A killed write of `lock` or `digest` leaves a temp file.
     var dir = try fsopen.openDir(a, fsopen.CWD, path, .{ .source = .project, .max_bytes = 0 });
     defer dir.close();
     var it = try fsopen.iterate(a, dir.fd);
     defer it.deinit();
     while (try it.next()) |entry| {
         if (std.mem.eql(u8, entry.name, "store")) continue;
-        if (entry.kind != .file or (!std.mem.eql(u8, entry.name, "lock") and
-            !std.mem.eql(u8, entry.name, "digest"))) return slot;
+        if (entry.kind != .file) return slot;
+        for ([_][]const u8{ "lock", "digest" }) |own| {
+            if (std.mem.eql(u8, entry.name, own) or fsopen.isStaleTempOf(entry.name, own)) break;
+        } else return slot;
     }
     slot.legacy_store_pin = (try kind(a, try child(a, store, ".pin"))) != null;
     slot.keep = false;
@@ -306,7 +310,8 @@ pub fn collect(
     var gen = try fetcher.openGenerationWriteLinksLater(allocator, io, home_env);
     defer gen.deinit();
     if (!gen.holdsWriteLock()) return error.LockRequired;
-    const report = try collectLocked(allocator, false);
+    var report = try collectLocked(allocator, false);
+    report.leftovers += gen.swept;
     // Unlike other commands, first make space: the repair of command links writes files. If the disk
     // is still full, the removal stands, and `.qpk-bins-dirty` stays for the next repair.
     const repaired = fetcher.reconcileUserScopeFromLiveStore(allocator, io, home_env, explicit_global_dir, gen.recovered);
@@ -325,12 +330,18 @@ fn collectLocked(allocator: Allocator, dry_run: bool) !Report {
     var dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .project, .max_bytes = 0 });
     defer dir.close();
 
-    // Sweep leftover `.trash-*` entries before live-store checks; sweep errors are reported, not fatal.
-    if (!dry_run) sweepTrashNonFatal(a, dir.fd);
+    // Sweep what killed commands left before the live-store checks; sweep errors are reported, not fatal.
+    var report = Report{};
+    if (dry_run) {
+        var it = try fsopen.iterate(a, dir.fd);
+        defer it.deinit();
+        while (try it.next()) |entry| {
+            if (activation.isLeftover(entry.name)) report.leftovers += 1;
+        }
+    } else sweepTrashNonFatal(a, dir.fd);
 
     // Sweep abandoned resumable HF partial download dirs under `.qpk-history/.partial/hf-*`
     // (safe under the exclusive project generation lock; no concurrent install is running).
-    var report = Report{};
     const partial_st = try fsopen.statOptional(a, dir.fd, hf_partial_dir_name, .{
         .source = .project,
         .max_bytes = 0,
@@ -439,6 +450,7 @@ test "error-path: isPublished, head, isInstalled, displaced, discardIfEmpty, nex
     const Project = struct {
         const weights = manifest.DepKind.weight.sectionPrefix();
         const slot = root ++ "/qpk-SLOT01";
+        const unfinished = root ++ "/.tmp-SLOT01";
 
         /// Installed store -> qpk-WEIGHT (holds the weight "w") -> qpk-OLD001.
         fn write(io_in: std.Io, dir: std.Io.Dir) !void {
@@ -446,6 +458,7 @@ test "error-path: isPublished, head, isInstalled, displaced, discardIfEmpty, nex
             try dir.createDirPath(io_in, live);
             try dir.createDirPath(io_in, "stage");
             try dir.createDirPath(io_in, slot);
+            try dir.createDirPath(io_in, unfinished);
             try dir.createDirPath(io_in, root ++ "/qpk-OLD001/store");
             try dir.createDirPath(io_in, root ++ "/qpk-WEIGHT/store/" ++ weights ++ "/w");
             try dir.writeFile(io_in, .{ .sub_path = live ++ "/" ++ lock_name, .data = lock });
@@ -477,11 +490,11 @@ test "error-path: isPublished, head, isInstalled, displaced, discardIfEmpty, nex
         // The installed store is damaged, and its pointer is broken: the new store gets no pointer.
         try cwd.createDirPath(io, live ++ "/libs/not_in_lock");
         try cwd.writeFile(io, .{ .sub_path = "stage/" ++ pointer_name, .data = "qpk-SLOT01" });
-        try displaced(gpa, io, "stage", Project.slot);
+        try displaced(gpa, io, "stage", Project.unfinished);
         try Project.expectPointer(io, cwd, "stage/" ++ pointer_name, null);
         // The same with a good pointer: the new store takes it over.
         try cwd.writeFile(io, .{ .sub_path = live ++ "/" ++ pointer_name, .data = "qpk-WEIGHT" });
-        try displaced(gpa, io, "stage", Project.slot);
+        try displaced(gpa, io, "stage", Project.unfinished);
         try Project.expectPointer(io, cwd, "stage/" ++ pointer_name, "qpk-WEIGHT");
         try cwd.deleteTree(io, live);
     }
@@ -498,14 +511,21 @@ test "error-path: isPublished, head, isInstalled, displaced, discardIfEmpty, nex
                 const slot = try next(arena.allocator());
                 try std.testing.expectEqualStrings(root ++ "/qpk-WEIGHT", slot.?);
             }
-            try displaced(a, io_in, "stage", Project.slot);
+            try displaced(a, io_in, "stage", Project.unfinished);
             try Project.expectPointer(io_in, dir, "stage/" ++ pointer_name, "qpk-SLOT01");
-            // Only the empty slot is a leftover. A slot with files but no store may be the user's.
+            // An empty slot is a leftover. A slot with files but no store may be the user's. Killed
+            // writes of `lock` and an unfinished store with a damaged pointer do not count as such.
+            try dir.writeFile(io_in, .{ .sub_path = root ++ "/qpk-OLD001/.lock.fsopen-00000a", .data = "x" });
+            try dir.createDirPath(io_in, root ++ "/qpk-HALF01/store");
+            try dir.writeFile(io_in, .{ .sub_path = root ++ "/qpk-HALF01/store/" ++ pointer_name, .data = "" });
             try dir.createDirPath(io_in, root ++ "/qpk-EMPTY1");
             try dir.createDirPath(io_in, root ++ "/qpk-USER01");
             try dir.writeFile(io_in, .{ .sub_path = root ++ "/qpk-USER01/mine", .data = "x" });
             const report = try collectLocked(a, true);
-            try std.testing.expectEqual(Report{ .eligible = 1, .kept = 4 }, report);
+            try std.testing.expectEqual(Report{ .eligible = 3, .kept = 3, .leftovers = 1 }, report);
+            var old: std.heap.ArenaAllocator = .init(a);
+            defer old.deinit();
+            try std.testing.expect(!(try inspect(old.allocator(), root ++ "/qpk-OLD001")).keep);
             try discardIfEmpty(a, Project.slot);
             try std.testing.expectEqual(@as(usize, 1), try drop(a, io_in, "w"));
             try Project.expectPointer(io_in, dir, live ++ "/" ++ pointer_name, "qpk-OLD001");

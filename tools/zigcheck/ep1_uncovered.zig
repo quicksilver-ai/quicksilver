@@ -10,7 +10,6 @@ pub const quickpack = [_]root.Site{
     .{ .path = "packages/quickpack/src/activation.zig", .decl = "ScanView.lock" },
     .{ .path = "packages/quickpack/src/activation.zig", .decl = "ScanView.manifest" },
     .{ .path = "packages/quickpack/src/activation.zig", .decl = "formatJournalMeta" },
-    .{ .path = "packages/quickpack/src/activation.zig", .decl = "temporary" },
     .{ .path = "packages/quickpack/src/adapter.zig", .decl = "AdapterOverlay.loadOverlayFile" },
     .{ .path = "packages/quickpack/src/adapter.zig", .decl = "AdapterOverlay.loadTypedOverlayFile" },
     .{ .path = "packages/quickpack/src/adapter.zig", .decl = "AdapterOverlay.parseFromMap" },

@@ -336,7 +336,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                 "qpk add: --no-install does not download '{s}', so its kind is not known; added as '{s}' (pass --kind to change it)\n",
                 .{ dep.name, dep.kind.sectionPrefix() },
             );
-        } else try applyDeclaredKind(ctx, &m, &dep, .{
+        } else try applyDeclaredKind(ctx, &gen, &m, &dep, .{
             .mode = .resolve_add,
             .explicit_ep = explicit_ep,
             .publishers = &publishers.known,
@@ -385,12 +385,12 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
 /// Reads the kind of a new dependency from its package, with the host and trusted publishers
 /// of the install that follows.
-fn applyDeclaredKind(ctx: *Ctx, m: *manifest.Manifest, dep: *manifest.DepSpec, opts: InstallOptions) !void {
-    if (!package_arg.kindNeedsFetch(dep)) return package_arg.applyDeclaredKind(ctx.gpa, ctx.io, dep, null);
+fn applyDeclaredKind(ctx: *Ctx, gen: *const activation.Generation, m: *manifest.Manifest, dep: *manifest.DepSpec, opts: InstallOptions) !void {
+    if (!package_arg.kindNeedsFetch(dep)) return package_arg.applyDeclaredKind(ctx.gpa, ctx.io, gen, dep, null);
     var rc = try target_context.resolveTargetContext(ctx.gpa, ctx.io, ctx.cli_env.targetEnv(), m, opts.explicit_ep, opts.explicit_dev);
     defer rc.deinit(ctx.gpa);
     const triple = rc.triple();
-    try package_arg.applyDeclaredKind(ctx.gpa, ctx.io, dep, .{
+    try package_arg.applyDeclaredKind(ctx.gpa, ctx.io, gen, dep, .{
         // `qpk install` refuses a branch, tag or range without a lock, so it must not fetch one here.
         .allow_resolution = opts.mode != .install,
         .target_triple = triple,
@@ -970,7 +970,7 @@ fn runInstallWithGen(
                 if (entry.release_range != null) short_name_resolves = true;
             } else {
                 _ = manifest_edit.startFromDeclaredKind(m, &dep);
-                try applyDeclaredKind(ctx, m, &dep, opts);
+                try applyDeclaredKind(ctx, gen, m, &dep, opts);
             }
             if ((try names.getOrPut(allocator, dep.name)).found_existing) return error.DuplicateDependency;
             try filter_names.append(allocator, dep.name);
@@ -4370,6 +4370,9 @@ fn cmdVersion(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 fn cmdGc(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const dry = parsed.has("--dry-run");
     const report = try history.collect(ctx.gpa, ctx.io, dry, ctx.cli_env.homeEnv(), ctx.global_dir);
+    if (report.leftovers > 0) {
+        std.debug.print("qpk gc: {s} {d} leftover(s) of stopped commands\n", .{ if (dry) "would remove" else "removed", report.leftovers });
+    }
     std.debug.print("qpk gc: eligible={d} removed={d} kept={d}\n", .{ report.eligible, report.removed, report.kept });
 }
 
