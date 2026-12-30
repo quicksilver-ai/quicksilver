@@ -23,6 +23,7 @@ Covers:
   T28: `qpk registry` register, add and remove, with a server that checks the signatures.
   T29: `qpk registry` invite, promote, demote, transfer, revoke, alias, describe and rotate.
   T30: `qpk publish --register`.
+  T31: `qpk registry delete` asks for the name.
 """
 
 from __future__ import annotations
@@ -579,6 +580,11 @@ def test_run_dies_after_a_step(qpk: str, work: str, ssh_key: str, allowed_signer
     print("PASS T23b: a package that stops in the middle leaves the others complete, and a second run completes it")
 
 
+def registry_time(seconds: int) -> str:
+    """The time `seconds` from now, as the registry writes it."""
+    return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + seconds))
+
+
 def test_publish_register(qpk: str, work: str, ssh_key: str, allowed_signers: str, base_env: dict[str, str]):
     """T30: `qpk publish --register` lists the repository after the release, and only then."""
     remote_dir, repo_dir, bin_dir, home = (os.path.join(work, d) for d in ("remote.git", "repo", "bin", "home"))
@@ -613,7 +619,7 @@ def test_publish_register(qpk: str, work: str, ssh_key: str, allowed_signers: st
             elif self.path == "/api/challenge":
                 asked.append(got | {"public": sorted(tag for tag, release in state.releases.items() if not release["isDraft"])})
                 self.answer(200, {"nonce": nonce, "fingerprint": got["actor"], "command": "",
-                                  "message": f"qsrv.ai|{got['action']}|{got['org']}|{got['repo']}|{got['actor']}|-|||2026-12-30T00:00:00.000Z|{nonce}"})
+                                  "message": f"qsrv.ai|{got['action']}|{got['org']}|{got['repo']}|{got['actor']}|-|||{registry_time(300)}|{nonce}"})
             else:
                 org["repos"].append(asked[-1]["repo"])
                 self.answer(200, {"org": "demo", "repo": asked[-1]["repo"], "action": "add"})
@@ -660,7 +666,8 @@ def test_publish_register(qpk: str, work: str, ssh_key: str, allowed_signers: st
     publish(*apply, message="connection lost after create")
     assert not asked and not org["repos"], asked
     down.append("/api/challenge")
-    publish(*apply, message="qpk registry add demo/monorepo")
+    r = publish(*apply, message="qpk registry add demo/monorepo")
+    assert "https://github.com/demo/monorepo/releases/tag/v1.0.0\n" in r.stderr, r.stderr
     assert state.releases["v1.0.0"]["isDraft"] is False and not org["repos"]
     down.clear()
     assert run_cmd([qpk, "registry", "add", "demo/monorepo"], cwd=repo_dir, env=env).stdout == "added demo/monorepo\n"
@@ -799,7 +806,7 @@ def test_registry_changes(qpk: str, work: str, base_env: dict[str, str]):
     nonce = "0123456789abcdef" * 3
     asked: dict = {}
     made: list[str] = []
-    lie: dict[str, str] = {}
+    lie: dict = {}
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
@@ -828,7 +835,7 @@ def test_registry_changes(qpk: str, work: str, base_env: dict[str, str]):
                     subject = fingerprint if action == "register" else got.get("target", "-")
                 text = urllib.parse.quote(got.get("description", ""), safe="-_.!~*()")
                 message = (f"qsrv.ai|{action}|{got['org']}|{got.get('repo', '-')}|{fingerprint}|{subject}|{got.get('alias', '')}|{text}"
-                           f"|2026-12-30T00:00:00.000Z|{nonce}")
+                           f"|{registry_time(lie.get('seconds', 300))}|{nonce}")
                 asked["message"] = message
                 answer = {"nonce": nonce, "message": message, "fingerprint": fingerprint, "command": f"touch {work}/executed"}
             else:
@@ -897,7 +904,48 @@ def test_registry_changes(qpk: str, work: str, base_env: dict[str, str]):
         assert made == [f"qsrv.ai|rotate|acme|-|{fingerprint}|{ann}||"] * 2, made
         print("PASS T29: qpk registry invites, changes and removes members, and replaces keys")
 
+        # delete is forever: a script needs --yes, and a user types the name.
+        made.clear()
+        registry("delete", "acme", refused="it needs --yes")
+
+        def delete_typing(typed: bytes) -> tuple[int, str]:
+            master, slave = pty.openpty()
+            proc = subprocess.Popen([qpk, "registry", "delete", "acme"], cwd=work, env=env, stdin=slave, stdout=slave, stderr=slave)
+            os.close(slave)
+            said, answered, deadline = b"", False, time.monotonic() + 60
+            while time.monotonic() < deadline:
+                if select.select([master], [], [], 0.2)[0]:
+                    try:
+                        chunk = os.read(master, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    said += chunk
+                    if not answered and b"to delete it: " in said:
+                        os.write(master, typed + b"\n")
+                        answered = True
+                elif proc.poll() is not None:
+                    break
+            else:
+                proc.kill()
+            os.close(master)
+            return proc.wait(timeout=60), said.decode("utf-8", "replace")
+
+        for typed in (b"", b"y", b"yes"):
+            rc, said = delete_typing(typed)
+            assert rc != 0 and "nothing changed" in said and not made, (typed, rc, said, made)
+        rc, said = delete_typing(b"acme")
+        assert rc == 0 and "deleted acme" in said, (rc, said)
+        assert registry("delete", "acme", "--yes") == "deleted acme\n"
+        assert made == [f"qsrv.ai|delete|acme|-|{fingerprint}|-||"] * 2, made
+        print("PASS T31: qpk registry delete asks for the name")
+
         done = len(made)
+        for seconds in (-1, 7 * 60):
+            lie["seconds"] = seconds
+            registry("add", "acme/tool", refused="Is the clock of this computer right?")
+        lie.clear()
         registry("add", "acme", refused="write the repository as <org>/<repo>")
         registry("add", "acme/a/b", refused="is not the name of a repository")
         lie["action"] = "remove"

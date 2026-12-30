@@ -37,7 +37,7 @@ pub const Error = trust.Error || error{
 };
 
 /// The changes that qpk can sign, with the names of the API. `qpk registry` has a command of the same name for each.
-pub const Action = enum { register, add, remove, invite, revoke, promote, demote, transfer, rotate, alias, describe };
+pub const Action = enum { register, add, remove, invite, revoke, promote, demote, transfer, rotate, alias, describe, delete };
 
 /// One change. `org` and `repo` come from `orgNameAlloc` and `repoNameAlloc`.
 pub const Change = struct {
@@ -216,7 +216,7 @@ pub fn change(
         .actor = if (wanted.action == .register) null else key.fingerprint,
         .target = switch (wanted.action) {
             .revoke, .promote, .demote, .transfer => wanted.subject,
-            .register, .add, .remove, .invite, .rotate, .alias, .describe => null,
+            .register, .add, .remove, .invite, .rotate, .alias, .describe, .delete => null,
         },
         .publicKey = wanted.public_key,
         .alias = wanted.alias,
@@ -225,7 +225,8 @@ pub fn change(
     defer a.free(ask_text);
     const challenge = try requestJson(Challenge, a, io, base_url, "/api/challenge", ask_text, tool_env);
     defer challenge.deinit();
-    try checkChallenge(a, challenge.value, wanted, key.fingerprint);
+    const now: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_s));
+    try checkChallenge(a, challenge.value, wanted, key.fingerprint, now);
 
     const signature = try trust.signTextAlloc(a, io, key_path, SIGN_NAMESPACE, challenge.value.message, tool_env);
     defer a.free(signature);
@@ -250,8 +251,39 @@ pub fn change(
 /// The API sends a shell command too. qpk never reads it.
 const Challenge = struct { nonce: []const u8, message: []const u8, fingerprint: []const u8 };
 
-/// Accepts only the text for exactly this change. Of the text, the registry chooses the time and the code.
-fn checkChallenge(a: Allocator, challenge: Challenge, wanted: Change, fingerprint: []const u8) Error!void {
+/// The registry gives a text five minutes. One more is for a computer whose clock is slow.
+const MAX_AHEAD_S = 6 * 60;
+
+const TIME_FORMAT = "0000-00-00T00:00:00.000Z";
+
+/// The time `seconds` after 1970 as the registry writes it. Two such texts compare like their times.
+fn timeText(seconds: i64) [TIME_FORMAT.len]u8 {
+    const time: std.time.epoch.EpochSeconds = .{ .secs = @intCast(@max(seconds, 0)) };
+    const year = time.getEpochDay().calculateYearDay();
+    const month = year.calculateMonthDay();
+    const day = time.getDaySeconds();
+    var text: [TIME_FORMAT.len]u8 = TIME_FORMAT.*;
+    // Each number with the place after its last digit.
+    for ([_]struct { usize, u32 }{
+        .{ 4, year.year },
+        .{ 7, month.month.numeric() },
+        .{ 10, @as(u32, month.day_index) + 1 },
+        .{ 13, day.getHoursIntoDay() },
+        .{ 16, day.getMinutesIntoHour() },
+        .{ 19, day.getSecondsIntoMinute() },
+    }) |part| {
+        var place, var rest = part;
+        while (rest > 0) : (rest /= 10) {
+            place -= 1;
+            text[place] = '0' + @as(u8, @intCast(rest % 10));
+        }
+    }
+    return text;
+}
+
+/// Accepts only the text for exactly this change. Of the text, the registry chooses the time when it ends and the
+/// code. `now` is in seconds after 1970.
+fn checkChallenge(a: Allocator, challenge: Challenge, wanted: Change, fingerprint: []const u8, now: i64) Error!void {
     if (!std.mem.eql(u8, challenge.fingerprint, fingerprint)) {
         std.debug.print("qpk registry: the registry wants a signature of the key {f}, but this key is {s}\n", .{
             manifest.ScreenText{ .text = challenge.fingerprint }, fingerprint,
@@ -276,13 +308,21 @@ fn checkChallenge(a: Allocator, challenge: Challenge, wanted: Change, fingerprin
     start.writer.writeByte('|') catch return error.OutOfMemory;
     const end = std.mem.cutPrefix(u8, challenge.message, start.written()) orelse "";
     const time, const code = std.mem.cutScalar(u8, end, '|') orelse .{ "", "" };
-    var valid = time.len > 0 and code.len == 48 and std.mem.eql(u8, code, challenge.nonce);
-    for (time) |c| valid = valid and (std.ascii.isDigit(c) or std.mem.indexOfScalar(u8, "TZ:.-", c) != null);
+    var valid = time.len == TIME_FORMAT.len and code.len == 48 and std.mem.eql(u8, code, challenge.nonce);
+    if (valid) for (time, TIME_FORMAT) |c, f| {
+        valid = valid and (if (f == '0') std.ascii.isDigit(c) else c == f);
+    };
     for (code) |c| valid = valid and (std.ascii.isDigit(c) or (c >= 'a' and c <= 'f'));
     if (!valid) {
         std.debug.print("qpk registry: qpk does not sign this text of the registry, because it is not the one for this change: {f}\n", .{
             manifest.ScreenText{ .text = challenge.message },
         });
+        return error.UnexpectedChallenge;
+    }
+    const earliest = timeText(now);
+    const latest = timeText(now + MAX_AHEAD_S);
+    if (std.mem.order(u8, time, &earliest) != .gt or std.mem.order(u8, time, &latest) == .gt) {
+        std.debug.print("qpk registry: qpk does not sign this text of the registry: it ends at {s}, and here it is {s}. Is the clock of this computer right?\n", .{ time, earliest });
         return error.UnexpectedChallenge;
     }
 }
@@ -497,10 +537,10 @@ test "registry (#1997): qpk signs only the text for the change that the user ask
     const time_and_code = "2026-12-27T20:27:34.145Z|" ++ nonce;
     const good: Challenge = .{ .nonce = nonce, .fingerprint = "SHA256:a", .message = "qsrv.ai|add|demo|tool|SHA256:a|-|||" ++ time_and_code };
     const add: Change = .{ .action = .add, .org = "demo", .repo = "tool" };
-    try checkChallenge(a, good, add, "SHA256:a");
+    try checkChallenge(a, good, add, "SHA256:a", EXAMPLE_NOW);
     var register = good;
     register.message = "qsrv.ai|register|demo|-|SHA256:a|SHA256:a|||" ++ time_and_code;
-    try checkChallenge(a, register, .{ .action = .register, .org = "demo" }, "SHA256:a");
+    try checkChallenge(a, register, .{ .action = .register, .org = "demo" }, "SHA256:a", EXAMPLE_NOW);
 
     // For a member, an alias and a description, each with an answer about something else.
     const others = [_]struct { wanted: Change, right: []const u8, wrong: []const u8 }{
@@ -534,18 +574,18 @@ test "registry (#1997): qpk signs only the text for the change that the user ask
         errdefer std.debug.print("case: {s}\n", .{case.right});
         var answer = good;
         answer.message = case.right;
-        try checkChallenge(a, answer, case.wanted, "SHA256:a");
+        try checkChallenge(a, answer, case.wanted, "SHA256:a", EXAMPLE_NOW);
         answer.message = case.wrong;
-        try std.testing.expectError(error.UnexpectedChallenge, checkChallenge(a, answer, case.wanted, "SHA256:a"));
+        try std.testing.expectError(error.UnexpectedChallenge, checkChallenge(a, answer, case.wanted, "SHA256:a", EXAMPLE_NOW));
     }
 
     var other_key = good;
     other_key.fingerprint = "SHA256:b";
-    try std.testing.expectError(error.UnexpectedChallenge, checkChallenge(a, other_key, add, "SHA256:a"));
+    try std.testing.expectError(error.UnexpectedChallenge, checkChallenge(a, other_key, add, "SHA256:a", EXAMPLE_NOW));
     var other_nonce = good;
     other_nonce.nonce = "3795ce1efe74f8b9e6dea5735401d1cdec8c85593bb13d84";
-    try std.testing.expectError(error.UnexpectedChallenge, checkChallenge(a, other_nonce, add, "SHA256:a"));
-    try std.testing.expectError(error.UnexpectedChallenge, checkChallenge(a, .{ .nonce = "", .fingerprint = "SHA256:a", .message = "qsrv.ai|add|demo|tool|SHA256:a|-|||2026|" }, add, "SHA256:a"));
+    try std.testing.expectError(error.UnexpectedChallenge, checkChallenge(a, other_nonce, add, "SHA256:a", EXAMPLE_NOW));
+    try std.testing.expectError(error.UnexpectedChallenge, checkChallenge(a, .{ .nonce = "", .fingerprint = "SHA256:a", .message = "qsrv.ai|add|demo|tool|SHA256:a|-|||2026|" }, add, "SHA256:a", EXAMPLE_NOW));
     for ([_][]const u8{
         "",
         "qsrv.ai|remove|demo|tool|SHA256:a|-|||" ++ time_and_code,
@@ -562,10 +602,91 @@ test "registry (#1997): qpk signs only the text for the change that the user ask
         errdefer std.debug.print("accepted: {s}\n", .{message});
         var bad = good;
         bad.message = message;
-        try std.testing.expectError(error.UnexpectedChallenge, checkChallenge(a, bad, add, "SHA256:a"));
+        try std.testing.expectError(error.UnexpectedChallenge, checkChallenge(a, bad, add, "SHA256:a", EXAMPLE_NOW));
     }
     for ([_][]const u8{ "", ".", "..", "a/b", "a b", "a|b", &@as([101]u8, @splat('a')) }) |raw| {
         try std.testing.expectError(error.InvalidRepoName, repoNameAlloc(a, raw));
+    }
+}
+
+/// For the tests: 2026-12-27T20:25:00Z, before the end of the example text.
+const EXAMPLE_NOW = 1798403100;
+
+test "registry (#1997): qpk signs no text that ended, and none that ends too late" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqualStrings("1970-01-01T00:00:00.000Z", &timeText(0));
+    try std.testing.expectEqualStrings("2024-02-29T23:59:59.000Z", &timeText(1709251199));
+    try std.testing.expectEqualStrings("2026-12-27T20:25:00.000Z", &timeText(EXAMPLE_NOW));
+    const nonce = "2795ce1efe74f8b9e6dea5735401d1cdec8c85593bb13d84";
+    const rows = [_]struct { []const u8, bool }{
+        .{ "2026-12-27T20:25:01.000Z", true },
+        .{ "2026-12-27T20:30:00.000Z", true },
+        // The clock here is 40 seconds slow.
+        .{ "2026-12-27T20:30:40.999Z", true },
+        .{ "2026-12-27T20:31:00.001Z", false },
+        .{ "2026-12-27T20:25:00.000Z", false },
+        .{ "2026-12-27T20:24:59.999Z", false },
+        .{ "2025-12-27T20:27:34.145Z", false },
+        .{ "2027-12-27T20:27:34.145Z", false },
+        .{ "2026-12-27T20:27:34Z", false },
+        .{ "2026-12-27 20:27:34.145Z", false },
+        .{ "2026-12-27T20:27:34.145+", false },
+        .{ "2026-12-27T20:2x:34.145Z", false },
+    };
+    for (rows) |row| {
+        const time, const good = row;
+        errdefer std.debug.print("time: {s}\n", .{time});
+        const message = try std.fmt.allocPrint(a, "qsrv.ai|add|demo|tool|SHA256:a|-|||{s}|{s}", .{ time, nonce });
+        defer a.free(message);
+        const result = checkChallenge(a, .{ .nonce = nonce, .fingerprint = "SHA256:a", .message = message }, .{ .action = .add, .org = "demo", .repo = "tool" }, "SHA256:a", EXAMPLE_NOW);
+        if (good) try result else try std.testing.expectError(error.UnexpectedChallenge, result);
+    }
+}
+
+test "registry (#1997): the signed example of the registry" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const env: tools.EnvLookup = .{ .path_override = "/usr/bin:/bin" };
+    const example: Challenge = .{
+        .nonce = "2795ce1efe74f8b9e6dea5735401d1cdec8c85593bb13d84",
+        .fingerprint = "SHA256:tm+hgfUiIGOgL7EhEy1oAkVbgKFg+C8VDf6/duSs6pA",
+        .message = "qsrv.ai|add|demo|tool|SHA256:tm+hgfUiIGOgL7EhEy1oAkVbgKFg+C8VDf6/duSs6pA|-|||2026-12-27T20:27:34.145Z|2795ce1efe74f8b9e6dea5735401d1cdec8c85593bb13d84",
+    };
+    try checkChallenge(a, example, .{ .action = .add, .org = "demo", .repo = "tool" }, example.fingerprint, EXAMPLE_NOW);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "signers",
+        .data = "owner ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINndYflNjJnKtb9JnoHKbm7ElvQSbDC6P5VRaFev6fZW\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "sig",
+        .data =
+        \\-----BEGIN SSH SIGNATURE-----
+        \\U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg2d1h+U2Mmcq1v0megcpubsSW9B
+        \\JsMLo/lVFoV6/p9lYAAAATcXNydi5haS1yZWdpc3RyeS12MQAAAAAAAAAGc2hhNTEyAAAA
+        \\UwAAAAtzc2gtZWQyNTUxOQAAAEAMfSOYKWsPqvoiZYhd0eAWPvFlse0khZjnrONkwqvTeL
+        \\YYVr26aiAXXHFmxTtQQvlaG70HZKTptz3iVRDWq5EB
+        \\-----END SSH SIGNATURE-----
+        \\
+        ,
+    });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const signers = try std.fmt.allocPrint(a, "{s}/signers", .{dir});
+    defer a.free(signers);
+    const sig = try std.fmt.allocPrint(a, "{s}/sig", .{dir});
+    defer a.free(sig);
+    for ([_]struct { []const u8, bool }{ .{ SIGN_NAMESPACE, true }, .{ trust.SSH_SIGN_NAMESPACE, false } }) |row| {
+        const namespace, const good = row;
+        var res = try tools.run(a, io, .ssh_keygen_verify, .{
+            .tool_args = &.{ "-Y", "verify", "-f", signers, "-I", "owner", "-n", namespace, "-s", sig },
+            .stdin_data = example.message,
+            .env_lookup = env,
+        });
+        defer res.deinit(a);
+        try std.testing.expectEqual(good, res.status == .exited and res.status.exited == 0);
     }
 }
 
@@ -609,9 +730,7 @@ test "error-path: change, checkChallenge, repoNameAlloc, findOrg, findMember" {
         .flags = .{ .permissions = .executable_file },
     });
     // The last argument of curl is the URL, and the POST comes on the standard input.
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "curl",
-        .data =
+    const curl = try std.mem.replaceOwned(u8, a,
         \\#!/bin/sh
         \\for url; do :; done
         \\read -r body
@@ -623,10 +742,10 @@ test "error-path: change, checkChallenge, repoNameAlloc, findOrg, findMember" {
         \\*/api/confirm\ *$n*'BEGIN SSH SIGNATURE'*) answer '{"org":"acme","repo":"tool","action":"add"}'; exit ;;
         \\*) exit 6 ;;
         \\esac
-        \\answer '{"nonce":"'$n'","fingerprint":"SHA256:a","command":"no","message":"qsrv.ai|add|acme|'$r'|SHA256:a|-|||2026-12-30T00:00:00Z|'$n'"}'
-        ,
-        .flags = .{ .permissions = .executable_file },
-    });
+        \\answer '{"nonce":"'$n'","fingerprint":"SHA256:a","command":"no","message":"qsrv.ai|add|acme|'$r'|SHA256:a|-|||IN_FIVE_MINUTES|'$n'"}'
+    , "IN_FIVE_MINUTES", &timeText(@as(i64, @intCast(@divTrunc(std.Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_s))) + 5 * 60));
+    defer a.free(curl);
+    try tmp.dir.writeFile(io, .{ .sub_path = "curl", .data = curl, .flags = .{ .permissions = .executable_file } });
     const env: tools.EnvLookup = .{ .path_override = bin };
     var fingerprint = "SHA256:a".*;
     const key: trust.SshPublicKeyInfo = .{ .key_type = &.{}, .key_blob = &.{}, .canonical_line = &.{}, .fingerprint = &fingerprint };
@@ -638,8 +757,8 @@ test "error-path: change, checkChallenge, repoNameAlloc, findOrg, findMember" {
             try checkChallenge(alloc, .{
                 .nonce = nonce,
                 .fingerprint = "SHA256:a",
-                .message = "qsrv.ai|add|acme|tool|SHA256:a|-|||2026|" ++ nonce,
-            }, .{ .action = .add, .org = "acme", .repo = repo }, public.fingerprint);
+                .message = "qsrv.ai|add|acme|tool|SHA256:a|-|||2026-12-27T20:27:34.145Z|" ++ nonce,
+            }, .{ .action = .add, .org = "acme", .repo = repo }, public.fingerprint, EXAMPLE_NOW);
             try change(alloc, io_arg, DEFAULT_URL, .{ .action = .add, .org = "acme", .repo = repo }, "key", public, tool_env);
             const org = try findOrg(&.{.{ ._id = "acme", .repos = &.{}, .principals = &.{ANN} }}, DEFAULT_URL, "acme");
             _ = try findMember(org, "ann");

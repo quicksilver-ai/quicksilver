@@ -8,6 +8,7 @@ const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
 const qsenv = @import("qsenv");
 const quickdevice = @import("quickdevice");
+const quickterm = @import("quickterm");
 const command_text = @import("command_text.zig");
 const process_scope = @import("process_scope.zig");
 const declaration = @import("declaration.zig");
@@ -3788,7 +3789,12 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             });
         }
         if (publish_failed) return error.CommandFailed;
-        if (listing) |*l| try addRegistryListing(ctx, l);
+        if (listing) |*l| {
+            errdefer for (packages.items) |p| {
+                std.debug.print("qpk publish: public release: https://github.com/{s}/{s}/releases/tag/{s}\n", .{ l.org, l.repo, p.tag });
+            };
+            try addRegistryListing(ctx, l);
+        }
         return;
     }
 
@@ -5140,6 +5146,25 @@ fn readRegistryKey(ctx: *Ctx, path: []const u8) anyerror!trust.SshPublicKeyInfo 
     return key;
 }
 
+/// Returns only when the user typed the name of the organization.
+fn confirmRegistryDelete(io: std.Io, base_url: []const u8, org: []const u8) anyerror!void {
+    if (!quickterm.stdinIsTty() or !quickterm.isTty(std.Io.File.stderr().handle)) {
+        std.debug.print("qpk registry: delete is forever; without a terminal it needs --yes\n", .{});
+        return error.InvalidArgs;
+    }
+    std.debug.print(
+        \\qpk registry: {s} removes '{s}', its list of repositories and its members forever.
+        \\Nobody can register the name again, you neither. GitHub does not change.
+        \\Type the name of the organization to delete it:
+    ++ " ", .{ base_url, org });
+    var buf: [256]u8 = undefined;
+    var stdin = std.Io.File.stdin().reader(io, &buf);
+    const line = try stdin.interface.takeDelimiter('\n') orelse "";
+    if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line, " \t\r"), org)) return;
+    std.debug.print("qpk registry: this is not the name; nothing changed\n", .{});
+    return error.InvalidArgs;
+}
+
 /// Every command that changes the registry. It has the name of its action.
 fn cmdRegistryChange(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const action = std.meta.stringToEnum(registry.Action, parsed.spec.name).?;
@@ -5171,7 +5196,7 @@ fn cmdRegistryChange(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
     const reads_members = switch (action) {
         .rotate, .revoke, .promote, .demote, .transfer => true,
-        .register, .add, .remove, .invite, .alias, .describe => false,
+        .register, .add, .remove, .invite, .alias, .describe, .delete => false,
     };
     const orgs = if (reads_members) try registry.orgs(ctx.gpa, ctx.io, base_url, tool_env) else null;
     defer if (orgs) |all| all.deinit();
@@ -5190,6 +5215,7 @@ fn cmdRegistryChange(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
     if (action == .alias) change.alias = parsed.positional(1).?;
     if (action == .describe) change.description = parsed.positional(1).?;
+    if (action == .delete and !parsed.has("--yes")) try confirmRegistryDelete(ctx.io, base_url, org);
 
     std.debug.print("qpk registry: signing with the key {s}\n", .{key.fingerprint});
     if (change.subject) |subject| std.debug.print("qpk registry: {t} {s}\n", .{ action, subject });
@@ -5206,6 +5232,7 @@ fn cmdRegistryChange(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .rotate => "changed the key in",
         .alias => "changed the alias in",
         .describe => "described",
+        .delete => "deleted",
     };
     try writeStdoutFmt(ctx.gpa, ctx.io, "{s} {s}{s}{s}\n", .{ done, org, if (repo == null) "" else "/", repo orelse "" });
 }
@@ -5276,6 +5303,7 @@ fn handlerFor(id: cli_args.CommandId) Handler {
         .registry_rotate,
         .registry_alias,
         .registry_describe,
+        .registry_delete,
         => cmdRegistryChange,
         .script_shorthand => cmdRun,
         .patch_group, .skill_group, .store_group, .config_group, .trust_group, .key_group, .registry_group => unreachable,
