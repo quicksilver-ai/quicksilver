@@ -288,6 +288,8 @@ class CheckAbi(unittest.TestCase):
 
         for files, detail in (
             ({"metal/default.yaml": RECIPE.format("unknown")}, 'unknown engine option "unknown"'),
+            # qsrv serve matches the endpoint without regard to case, so this recipe is for metal too.
+            ({"metal/default.yaml": RECIPE.format("mixed").replace("arch:", "endpoint: Metal\n  arch:")}, 'unknown engine option "mixed"'),
             ({"cuda/default.yaml": RECIPE_HEAD + "serve:\n  port: 1\n"}, "disallowed key 'port'"),
             ({"metal/default.yaml": "recipe: [\n"}, "default.yaml"),
         ):
