@@ -1163,7 +1163,14 @@ class CiPathRouterTests(unittest.TestCase):
         # A release may use a Mac: a manual start, never a push to main.
         release = "github.event_name == 'workflow_dispatch'"
         self.assertIn("    if: ${{ " + release + " }}\n", job("release-qpk.yml", "route-mac"))
-        self.assertIn("fromJSON((" + release + ")\n", job("release-qpk.yml", "stage"))
+        # The job `hosts` makes every list of hosts. It names a Mac once, behind the same condition.
+        before, found, after = job("release-qpk.yml", "hosts").partition('if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then\n')
+        self.assertTrue(found)
+        self.assertNotIn("xcode-27", before)
+        self.assertEqual(after.count("xcode-27"), 1)
+        for job_id in ("pack", "packed", "native", "projects", "dry-run"):
+            self.assertRegex(job("release-qpk.yml", job_id), r"(?m)^        include: \$\{\{ fromJSON\(needs\.hosts\.outputs\.(all|source)\) \}\}$")
+        self.assertIn("&& " + release + " }}\n", job("release-qpk.yml", "quickstart"))
         self.assertIn("&& " + release + " }}\n", job("release-qpk.yml", "qualify"))
         self.assertIn(
             "    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_run_id == '' }}\n",

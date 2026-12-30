@@ -1,7 +1,10 @@
 name: Release Quickpack
 # Builds, tests and prepares the releases of two packages, quickpack (qpk-v*) and quickserve (qsrv-v*), from
 # one commit. It has no signing key and publishes nothing: a maintainer signs and publishes the prepared files
-# of a manual run on main with scripts/publish-qpk-release.sh.
+# of a manual run on main with scripts/publish-qpk-release.sh. scripts/release-qpk-run.py starts such a run.
+#
+# `pack` builds the programs once per host. Every job that tests or publishes them checks its copy against the
+# digests of `pack`. The other jobs run side by side, and `qualify` at the end needs all of them.
 "on":
   push:
     branches: [main]
@@ -45,7 +48,7 @@ jobs:
     permissions: {}
     with:
       lanes: |
-        linux-arm64 linux_arm64 ubuntu-24.04-arm
+        linux-arm64 linux_arm64 ubuntu-24.04-arm 5
 
   # Only a manual start, which prepares a release, needs a Mac. A push to main builds the two Linux hosts.
   route-mac:
@@ -54,73 +57,155 @@ jobs:
     permissions: {}
     with:
       lanes: |
-        darwin-arm64 macos_arm64 xcode-27
+        darwin-arm64 macos_arm64 xcode-27 5
         quickstart macos_arm64 xcode-27
 
-  stage:
+  # The hosts of the jobs below. `native` and `projects` leave the Mac out if the maintainers' Macs passed
+  # these suites on the same files before the merge (scripts/release-mac-proof.py). Without that proof they run there.
+  hosts:
     needs: [route, route-mac]
     if: ${{ !cancelled() && needs.route.result == 'success' && (needs.route-mac.result == 'success' || (needs.route-mac.result == 'skipped' && github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
-    # The Mac needs more than an hour for all tests.
-    timeout-minutes: 120
-    # Zig 0.17.1 distribution pins live in scripts/ci/pins.tsv
-    strategy:
-      fail-fast: false
-      matrix:
-        include: >-
-          ${{ fromJSON((github.event_name == 'workflow_dispatch')
-          && '[{"runner":"xcode-27","target":"darwin-arm64","host":"Darwin-arm64","zig":"aarch64-macos","pin":"QPK_ZIG_MAC_ARM64_SHA256"},{"runner":"ubuntu-24.04","target":"linux-x86_64","host":"Linux-x86_64","zig":"x86_64-linux","pin":"QPK_ZIG_LINUX_X64_SHA256"},{"runner":"ubuntu-24.04-arm","target":"linux-arm64","host":"Linux-aarch64","zig":"aarch64-linux","pin":"QPK_ZIG_LINUX_ARM64_SHA256"}]'
-          || '[{"runner":"ubuntu-24.04","target":"linux-x86_64","host":"Linux-x86_64","zig":"x86_64-linux","pin":"QPK_ZIG_LINUX_X64_SHA256"},{"runner":"ubuntu-24.04-arm","target":"linux-arm64","host":"Linux-aarch64","zig":"aarch64-linux","pin":"QPK_ZIG_LINUX_ARM64_SHA256"}]') }}
-    runs-on: ${{ fromJSON(needs.route.outputs.routes)[matrix.target] || fromJSON(needs.route-mac.outputs.routes || '{}')[matrix.target] || matrix.runner }}
-    env:
-      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-stage-${{ matrix.target }}.tsv
-      QS_AOT_CACHE_DIR: "off"
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      statuses: read
+    outputs:
+      all: ${{ steps.hosts.outputs.all }}
+      source: ${{ steps.hosts.outputs.source }}
+      proven: ${{ steps.hosts.outputs.proven }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Resolve pinned Zig cache key (${{ matrix.target }})
+          fetch-depth: 2
+      - name: Choose the hosts
+        id: hosts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          linux='{"runner":"ubuntu-24.04","target":"linux-x86_64","pin":"QPK_ZIG_LINUX_X64_SHA256"},{"runner":"ubuntu-24.04-arm","target":"linux-arm64","pin":"QPK_ZIG_LINUX_ARM64_SHA256"}'
+          all="[$linux]" source="[$linux]" proven=false
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            all="[{\"runner\":\"xcode-27\",\"target\":\"darwin-arm64\",\"pin\":\"QPK_ZIG_MAC_ARM64_SHA256\"},$linux]"
+            if python3 scripts/release-mac-proof.py "$GITHUB_SHA"; then proven=true; else source="$all"; fi
+          fi
+          printf '%s\n' "all=$all" "source=$source" "proven=$proven" >> "$GITHUB_OUTPUT"
+
+  pack:
+    needs: [route, route-mac, hosts]
+    if: ${{ !cancelled() && needs.hosts.result == 'success' }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.hosts.outputs.all) }}
+    runs-on: ${{ fromJSON(needs.route.outputs.routes)[matrix.target] || fromJSON(needs.route-mac.outputs.routes || '{}')[matrix.target] || matrix.runner }}
+    env:
+      QS_AOT_CACHE_DIR: "off"
+    # The digests of the files of one host. Each host sets only its own.
+    outputs:
+      darwin-arm64: ${{ steps.digests.outputs.darwin-arm64 }}
+      linux-arm64: ${{ steps.digests.outputs.linux-arm64 }}
+      linux-x86_64: ${{ steps.digests.outputs.linux-x86_64 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Resolve pinned Zig cache key
         id: zig-pin
         run: |
           zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
           zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
           echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
           echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
-
-      - name: Cache pinned Zig download (${{ matrix.target }})
+      - name: Cache pinned Zig download
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
           key: qs-${{ matrix.target }}-zig-${{ steps.zig-pin.outputs.zig_sha }}
-      - name: Verify native host and pinned Zig 0.17.1 distribution
+      - name: Install pinned Zig 0.17.1
         timeout-minutes: 10
         env:
           CONFIGURED_PIN: ${{ vars[matrix.pin] }}
+        run: bash scripts/ci/install-zig.sh${{ matrix.target }}
+      - name: Pack qpk and quickdevice, and with that qpk also qsrv
         run: |
-          test "$(uname -s)-$(uname -m)" = "${{ matrix.host }}"
-          SHA256=$(bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" --sha256 zig)
-          if [[ -n "$CONFIGURED_PIN" && "$CONFIGURED_PIN" != "$SHA256" ]]; then
-            echo "::error::Repository Zig pin disagrees with reviewed distribution checksum"
-            exit 1
-          fi
-          cd "$(mktemp -d "$RUNNER_TEMP/qpk.XXXXXX")"
-          dist=zig-${{ matrix.zig }}-0.17.1
-          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" zig zig.tar.xz
-          tar -xf zig.tar.xz
-          echo "$PWD/$dist" >> "$GITHUB_PATH"
-          if [ "${{ matrix.host }}" = "Darwin-arm64" ]; then
-            bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" --verify metal-toolchain
-          fi
-      - name: Run native Quickpack and Quickdevice tests
+          packed="$RUNNER_TEMP/packed"
+          mkdir -p "$packed/qpk-${{ matrix.target }}" "$packed/qsrv-${{ matrix.target }}" zig-out/bin
+          scripts/package-qpk.sh ${{ matrix.target }}
+          cp zig-out/packages/qpk-*-${{ matrix.target }}.tar.gz "$packed/qpk-${{ matrix.target }}/"
+          tar -xzf "$packed/qpk-${{ matrix.target }}"/*.tar.gz -C zig-out/bin
+          scripts/package-qsrv.sh --out-dir "$RUNNER_TEMP/qsrv" ${{ matrix.target }}
+          cp "$RUNNER_TEMP"/qsrv/*.tar.gz "$RUNNER_TEMP"/qsrv/*.tar.gz.meta.json "$packed/qsrv-${{ matrix.target }}/"
+      - name: Record the digests
+        id: digests
         run: |
-          test "$(zig version)" = 0.17.1
-          zig build quickpack-test --test-timeout 30m
-          zig build quickdevice-test --test-timeout 30m
-          scripts/ci/run-test scripts/check-qpk-recovery.sh
+          digests=$(cd "$RUNNER_TEMP/packed" && shasum -a 256 qpk-*/* qsrv-*/*)
+          echo "$digests"
+          { echo "${{ matrix.target }}<<DIGESTS"; echo "$digests"; echo DIGESTS; } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qpk-${{ matrix.target }}
+          path: ${{ runner.temp }}/packed/qpk-${{ matrix.target }}
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qsrv-${{ matrix.target }}
+          path: ${{ runner.temp }}/packed/qsrv-${{ matrix.target }}
+          if-no-files-found: error
+
+  # Everything that tests the packed files on their own host.
+  packed:
+    needs: [route, route-mac, hosts, pack]
+    if: ${{ !cancelled() && needs.pack.result == 'success' }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.hosts.outputs.all) }}
+    runs-on: ${{ fromJSON(needs.route.outputs.routes)[matrix.target] || fromJSON(needs.route-mac.outputs.routes || '{}')[matrix.target] || matrix.runner }}
+    env:
+      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-packed-${{ matrix.target }}.tsv
+      QS_AOT_CACHE_DIR: "off"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Resolve pinned Zig cache key
+        id: zig-pin
+        run: |
+          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
+          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
+          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
+          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
+      - name: Cache pinned Zig download
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
+          key: qs-${{ matrix.target }}-zig-${{ steps.zig-pin.outputs.zig_sha }}
+      - name: Install pinned Zig 0.17.1
+        timeout-minutes: 10
+        env:
+          CONFIGURED_PIN: ${{ vars[matrix.pin] }}
+        run: bash scripts/ci/install-zig.sh${{ matrix.target }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: q*-${{ matrix.target }}
+          path: ${{ runner.temp }}/packed
+      - name: Check the digests and unpack the programs
+        env:
+          DIGESTS: ${{ needs.pack.outputs[matrix.target] }}
+        run: |
+          test -n "$DIGESTS"
+          (cd "$RUNNER_TEMP/packed" && shasum -a 256 -c <<< "$DIGESTS")
+          mkdir -p zig-out/bin zig-out/packages
+          cp "$RUNNER_TEMP/packed/qpk-${{ matrix.target }}"/*.tar.gz zig-out/packages/
+          tar -xzf zig-out/packages/qpk-*-${{ matrix.target }}.tar.gz -C zig-out/bin
       - name: Rehearse binary and source installation
         run: |
           version=$(awk '/^  version: / {print $2; exit}' packages/quickpack/quickpack.yaml)
           echo "QPK_VERSION=$version" >> "$GITHUB_ENV"
-          scripts/package-qpk.sh ${{ matrix.target }}
           scripts/ci/run-test scripts/test-qpk-installer.sh "$version" ${{ matrix.target }}
       - name: Verify the packaged CLIs in an isolated project
         run: |
@@ -131,11 +216,6 @@ jobs:
           export QPK="$PWD/qpk" QUICKDEVICE="$PWD/quickdevice"
           "$GITHUB_WORKSPACE/scripts/ci/run-test" "$GITHUB_WORKSPACE/scripts/test-qpk-acceptance.sh" "$GITHUB_WORKSPACE/acceptance-${{ matrix.target }}"
           cd "$GITHUB_WORKSPACE"
-          mkdir -p zig-out/bin
-          cp "$QPK" zig-out/bin/qpk
-          cp "$QUICKDEVICE" zig-out/bin/quickdevice
-          scripts/ci/run-test scripts/test-qpk-projects.sh
-          scripts/ci/run-test scripts/test-qpk-release-dry-run.sh "$PWD/zig-out/bin/qpk" "$PWD/zig-out/bin/quickdevice"
           # The files of a manual run get published. The test is strict by itself for a version without a tag.
           strict=()
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then strict=(--strict); fi
@@ -146,32 +226,161 @@ jobs:
           name: acceptance-${{ matrix.target }}
           path: acceptance-${{ matrix.target }}
           if-no-files-found: error
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: qpk-${{ matrix.target }}
-          path: zig-out/packages/qpk-${{ env.QPK_VERSION }}-${{ matrix.target }}.tar.gz
-          if-no-files-found: error
-      # With the packaged qpk, which the step above put into zig-out/bin.
-      - name: Pack qsrv and install it with qpk, without a build
-        run: |
-          scripts/package-qsrv.sh --out-dir "$PWD/zig-out/packages/qsrv" ${{ matrix.target }}
-          scripts/ci/run-test scripts/test-qsrv-install.py --archive-dir "$PWD/zig-out/packages/qsrv"
-      - name: Build a project from each qpk init template and serve it with the packaged qsrv
+      - name: Install the packed qsrv with qpk, without a build
+        run: scripts/ci/run-test scripts/test-qsrv-install.py --archive-dir "$RUNNER_TEMP/packed/qsrv-${{ matrix.target }}"
+      - name: Build a project from each qpk init template and serve it with the packed qsrv
         run: |
           released=$(mktemp -d "$RUNNER_TEMP/qsrv.XXXXXX")
-          tar -xzf zig-out/packages/qsrv/qsrv-*-${{ matrix.target }}.tar.gz -C "$released"
+          tar -xzf "$RUNNER_TEMP/packed/qsrv-${{ matrix.target }}"/*.tar.gz -C "$released"
           scripts/ci/run-test scripts/test-qpk-init-template.py zig-out/bin/qpk "$released/zig-out/bin/qsrv"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: qsrv-${{ matrix.target }}
-          path: |
-            zig-out/packages/qsrv/*.tar.gz
-            zig-out/packages/qsrv/*.tar.gz.meta.json
-          if-no-files-found: error
       - name: Verify gate-runner receipts
-        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:release-qpk.yml:stage --event "${{ github.event_name }}"
+        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:release-qpk.yml:packed --event "${{ github.event_name }}"
 
-  # A Mac job of its own: it runs beside `stage`, which needs more than an hour there.
+  native:
+    needs: [route, route-mac, hosts]
+    if: ${{ !cancelled() && needs.hosts.result == 'success' }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.hosts.outputs.source) }}
+    runs-on: ${{ fromJSON(needs.route.outputs.routes)[matrix.target] || fromJSON(needs.route-mac.outputs.routes || '{}')[matrix.target] || matrix.runner }}
+    env:
+      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-native-${{ matrix.target }}.tsv
+      QS_AOT_CACHE_DIR: "off"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Resolve pinned Zig cache key
+        id: zig-pin
+        run: |
+          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
+          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
+          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
+          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
+      - name: Cache pinned Zig download
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
+          key: qs-${{ matrix.target }}-zig-${{ steps.zig-pin.outputs.zig_sha }}
+      - name: Install pinned Zig 0.17.1
+        timeout-minutes: 10
+        env:
+          CONFIGURED_PIN: ${{ vars[matrix.pin] }}
+        run: bash scripts/ci/install-zig.sh${{ matrix.target }}
+      - name: Run native Quickpack and Quickdevice tests
+        run: |
+          zig build quickpack-test --test-timeout 30m
+          zig build quickdevice-test --test-timeout 30m
+          scripts/ci/run-test scripts/check-qpk-recovery.sh
+      - name: Verify gate-runner receipts
+        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:release-qpk.yml:native --event "${{ github.event_name }}"
+
+  # The project suites, with the packed programs.
+  projects:
+    needs: [route, route-mac, hosts, pack]
+    if: ${{ !cancelled() && needs.pack.result == 'success' }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.hosts.outputs.source) }}
+    runs-on: ${{ fromJSON(needs.route.outputs.routes)[matrix.target] || fromJSON(needs.route-mac.outputs.routes || '{}')[matrix.target] || matrix.runner }}
+    env:
+      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-projects-${{ matrix.target }}.tsv
+      QS_AOT_CACHE_DIR: "off"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Resolve pinned Zig cache key
+        id: zig-pin
+        run: |
+          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
+          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
+          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
+          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
+      - name: Cache pinned Zig download
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
+          key: qs-${{ matrix.target }}-zig-${{ steps.zig-pin.outputs.zig_sha }}
+      - name: Install pinned Zig 0.17.1
+        timeout-minutes: 10
+        env:
+          CONFIGURED_PIN: ${{ vars[matrix.pin] }}
+        run: bash scripts/ci/install-zig.sh${{ matrix.target }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: q*-${{ matrix.target }}
+          path: ${{ runner.temp }}/packed
+      - name: Check the digests and unpack the programs
+        env:
+          DIGESTS: ${{ needs.pack.outputs[matrix.target] }}
+        run: |
+          test -n "$DIGESTS"
+          (cd "$RUNNER_TEMP/packed" && shasum -a 256 -c <<< "$DIGESTS")
+          mkdir -p zig-out/bin
+          tar -xzf "$RUNNER_TEMP/packed/qpk-${{ matrix.target }}"/*.tar.gz -C zig-out/bin
+      - name: Run the Quickpack project suites
+        run: |
+          scripts/ci/run-test scripts/test-qpk-projects.sh
+      - name: Verify gate-runner receipts
+        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:release-qpk.yml:projects --event "${{ github.event_name }}"
+
+  # The release scripts, with the packed programs.
+  dry-run:
+    needs: [route, route-mac, hosts, pack]
+    if: ${{ !cancelled() && needs.pack.result == 'success' }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.hosts.outputs.all) }}
+    runs-on: ${{ fromJSON(needs.route.outputs.routes)[matrix.target] || fromJSON(needs.route-mac.outputs.routes || '{}')[matrix.target] || matrix.runner }}
+    env:
+      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-dry-run-${{ matrix.target }}.tsv
+      QS_AOT_CACHE_DIR: "off"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Resolve pinned Zig cache key
+        id: zig-pin
+        run: |
+          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
+          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
+          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
+          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
+      - name: Cache pinned Zig download
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
+          key: qs-${{ matrix.target }}-zig-${{ steps.zig-pin.outputs.zig_sha }}
+      - name: Install pinned Zig 0.17.1
+        timeout-minutes: 10
+        env:
+          CONFIGURED_PIN: ${{ vars[matrix.pin] }}
+        run: bash scripts/ci/install-zig.sh${{ matrix.target }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: q*-${{ matrix.target }}
+          path: ${{ runner.temp }}/packed
+      - name: Check the digests and unpack the programs
+        env:
+          DIGESTS: ${{ needs.pack.outputs[matrix.target] }}
+        run: |
+          test -n "$DIGESTS"
+          (cd "$RUNNER_TEMP/packed" && shasum -a 256 -c <<< "$DIGESTS")
+          mkdir -p zig-out/bin
+          tar -xzf "$RUNNER_TEMP/packed/qpk-${{ matrix.target }}"/*.tar.gz -C zig-out/bin
+      - name: Run the release dry run
+        run: |
+          scripts/ci/run-test scripts/test-qpk-release-dry-run.sh "$PWD/zig-out/bin/qpk" "$PWD/zig-out/bin/quickdevice"
+      - name: Verify gate-runner receipts
+        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:release-qpk.yml:dry-run --event "${{ github.event_name }}"
+
   quickstart:
     needs: [route-mac]
     if: ${{ !cancelled() && needs.route-mac.result == 'success' && github.event_name == 'workflow_dispatch' }}
@@ -183,14 +392,14 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Resolve pinned Zig cache key (darwin-arm64)
+      - name: Resolve pinned Zig cache key
         id: zig-pin
         run: |
           zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
           zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
           echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
           echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
-      - name: Cache pinned Zig download (darwin-arm64)
+      - name: Cache pinned Zig download
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
@@ -199,45 +408,22 @@ jobs:
         timeout-minutes: 10
         env:
           CONFIGURED_PIN: ${{ vars.QPK_ZIG_MAC_ARM64_SHA256 }}
-        run: |
-          SHA256=$(bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" --sha256 zig)
-          if [[ -n "$CONFIGURED_PIN" && "$CONFIGURED_PIN" != "$SHA256" ]]; then
-            echo "::error::Repository Zig pin disagrees with reviewed distribution checksum"
-            exit 1
-          fi
-          cd "$(mktemp -d "$RUNNER_TEMP/qpk-zig.XXXXXX")"
-          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" zig zig.tar.xz
-          tar -xf zig.tar.xz
-          echo "$PWD/zig-aarch64-macos-0.17.1" >> "$GITHUB_PATH"
-          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" --verify metal-toolchain
+        run: bash scripts/ci/install-zig.shdarwin-arm64
       - name: Follow the quickstart of README.md as a new user
         run: scripts/ci/run-test scripts/test-readme-quickstart.sh "$GITHUB_SHA"
       - name: Verify gate-runner receipts
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:release-qpk.yml:quickstart --event "${{ github.event_name }}"
 
-  qualify:
-    needs: [stage, quickstart]
-    if: ${{ !cancelled() && needs.stage.result == 'success' && needs.quickstart.result == 'success' && github.event_name == 'workflow_dispatch' }}
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          pattern: qpk-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/qpk-dist
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          pattern: acceptance-*
-          path: ${{ runner.temp }}/qpk-evidence
-      - name: Require matched receipts from all three native hosts
-        run: python3 scripts/verify-qpk-receipts.py "$RUNNER_TEMP/qpk-dist" "$RUNNER_TEMP/qpk-evidence" > "$RUNNER_TEMP/native.json"
-
+  # One job per package. It does not wait for the longer suites: the prepared files count only if the whole run is
+  # green, and scripts/publish-qpk-release.sh checks that.
   rehearse-publish:
-    needs: [qualify]
-    if: ${{ !cancelled() && needs.qualify.result == 'success' && github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+    needs: [pack, packed]
+    if: ${{ !cancelled() && needs.packed.result == 'success' && github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [quickpack, quickserve]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -246,14 +432,14 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Resolve pinned Zig cache key (linux-x86_64)
+      - name: Resolve pinned Zig cache key
         id: zig-pin
         run: |
           zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
           zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
           echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
           echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
-      - name: Cache pinned Zig download (linux-x86_64)
+      - name: Cache pinned Zig download
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
@@ -262,16 +448,84 @@ jobs:
         timeout-minutes: 10
         env:
           CONFIGURED_PIN: ${{ vars.QPK_ZIG_LINUX_X64_SHA256 }}
+        run: bash scripts/ci/install-zig.shlinux-x86_64
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: q*-*
+          path: ${{ runner.temp }}/packed
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: acceptance-*
+          path: ${{ runner.temp }}/qpk-evidence
+      - name: Require the packed files and matched receipts of all three native hosts
+        env:
+          DARWIN_ARM64: ${{ needs.pack.outputs.darwin-arm64 }}
+          LINUX_ARM64: ${{ needs.pack.outputs.linux-arm64 }}
+          LINUX_X86_64: ${{ needs.pack.outputs.linux-x86_64 }}
         run: |
-          SHA256=$(bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" --sha256 zig)
-          if [[ -n "$CONFIGURED_PIN" && "$CONFIGURED_PIN" != "$SHA256" ]]; then
-            echo "::error::Repository Zig pin disagrees with reviewed distribution checksum"
-            exit 1
-          fi
-          cd "$(mktemp -d "$RUNNER_TEMP/qpk-zig.XXXXXX")"
-          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" zig zig.tar.xz
-          tar -xf zig.tar.xz
-          echo "$PWD/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+          for digests in "$DARWIN_ARM64" "$LINUX_ARM64" "$LINUX_X86_64"; do
+            test -n "$digests"
+            (cd "$RUNNER_TEMP/packed" && shasum -a 256 -c <<< "$digests")
+          done
+          mkdir "$RUNNER_TEMP/qpk-dist" "$RUNNER_TEMP/qsrv-dist"
+          cp "$RUNNER_TEMP"/packed/qpk-*/* "$RUNNER_TEMP/qpk-dist/"
+          cp "$RUNNER_TEMP"/packed/qsrv-*/* "$RUNNER_TEMP/qsrv-dist/"
+          python3 scripts/verify-qpk-receipts.py "$RUNNER_TEMP/qpk-dist" "$RUNNER_TEMP/qpk-evidence" > "$RUNNER_TEMP/native.json"
+      - name: Assemble the release and rehearse its publish against a local stand-in for GitHub
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          case "$PACKAGE" in quickpack) dist="$RUNNER_TEMP/qpk-dist" ;; quickserve) dist="$RUNNER_TEMP/qsrv-dist" ;; esac
+          scripts/prepare-qpk-release.sh \
+            --package "$PACKAGE" \
+            --dist "$dist" \
+            --qpk-dist "$RUNNER_TEMP/qpk-dist" \
+            --native-json "$RUNNER_TEMP/native.json" \
+            --bin-dir "$RUNNER_TEMP/qpk-bin" \
+            --host-target linux-x86_64 \
+            --publish-args "$RUNNER_TEMP/publish-args.txt" \
+            --summary "$GITHUB_STEP_SUMMARY"
+          # `qpk publish --apply` refuses a checkout with changes. The rehearsal publishes from a clone.
+          git status --porcelain
+          test -z "$(git status --porcelain)"
+          python3 scripts/rehearse-qpk-release.py \
+            --repo "$GITHUB_WORKSPACE" \
+            --publish-args "$RUNNER_TEMP/publish-args.txt" \
+            --qpk "$RUNNER_TEMP/qpk-bin/qpk" \
+            --target linux-x86_64
+          mkdir "$RUNNER_TEMP/prepared"
+          mv "$dist" "$RUNNER_TEMP/prepared/dist"
+          mv "$RUNNER_TEMP/publish-args.txt" "$RUNNER_TEMP/prepared/publish-args.txt"
+      # The files that scripts/publish-qpk-release.sh signs and publishes.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: prepared-${{ matrix.package }}
+          path: ${{ runner.temp }}/prepared
+          if-no-files-found: error
+
+  # The last job. It fails if any other job did not run and pass, so a skipped job cannot leave a green run.
+  qualify:
+    needs: [hosts, pack, packed, native, projects, dry-run, quickstart, rehearse-publish]
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' }}
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      statuses: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Require every job
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          # Without the input dry_run nothing is prepared, and nothing can be published from the run.
+          jq -e --arg dry_run "$DRY_RUN" 'all(to_entries[]; .value.result == "success"
+            or (.key == "rehearse-publish" and .value.result == "skipped" and $dry_run == "false"))' <<< "$NEEDS" > /dev/null
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: qpk-*
@@ -283,47 +537,13 @@ jobs:
           path: ${{ runner.temp }}/qpk-evidence
       - name: Require matched receipts from all three native hosts
         run: python3 scripts/verify-qpk-receipts.py "$RUNNER_TEMP/qpk-dist" "$RUNNER_TEMP/qpk-evidence" > "$RUNNER_TEMP/native.json"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          pattern: qsrv-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/qsrv-dist
-      - name: Assemble the release of each package and rehearse its publish against a local stand-in for GitHub
+      - name: Name the suites that this run left out, with their proof
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROVEN: ${{ needs.hosts.outputs.proven }}
         run: |
-          rehearse() {
-            scripts/prepare-qpk-release.sh \
-              --package "$1" \
-              --dist "$2" \
-              --qpk-dist "$RUNNER_TEMP/qpk-dist" \
-              --native-json "$RUNNER_TEMP/native.json" \
-              --bin-dir "$RUNNER_TEMP/qpk-bin" \
-              --host-target linux-x86_64 \
-              --publish-args "$RUNNER_TEMP/$1-args.txt" \
-              --summary "$GITHUB_STEP_SUMMARY"
-            # `qpk publish --apply` refuses a checkout with changes. The rehearsal publishes from a clone.
-            git status --porcelain
-            test -z "$(git status --porcelain)"
-            python3 scripts/rehearse-qpk-release.py \
-              --repo "$GITHUB_WORKSPACE" \
-              --publish-args "$RUNNER_TEMP/$1-args.txt" \
-              --qpk "$RUNNER_TEMP/qpk-bin/qpk" \
-              --target linux-x86_64
-          }
-          rehearse quickserve "$RUNNER_TEMP/qsrv-dist"
-          rehearse quickpack "$RUNNER_TEMP/qpk-dist"
-          mkdir -p "$RUNNER_TEMP/prepared/quickpack" "$RUNNER_TEMP/prepared/quickserve"
-          mv "$RUNNER_TEMP/qpk-dist" "$RUNNER_TEMP/prepared/quickpack/dist"
-          mv "$RUNNER_TEMP/qsrv-dist" "$RUNNER_TEMP/prepared/quickserve/dist"
-          mv "$RUNNER_TEMP/quickpack-args.txt" "$RUNNER_TEMP/prepared/quickpack/publish-args.txt"
-          mv "$RUNNER_TEMP/quickserve-args.txt" "$RUNNER_TEMP/prepared/quickserve/publish-args.txt"
-      # The files that scripts/publish-qpk-release.sh signs and publishes.
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: prepared-quickpack
-          path: ${{ runner.temp }}/prepared/quickpack
-          if-no-files-found: error
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: prepared-quickserve
-          path: ${{ runner.temp }}/prepared/quickserve
-          if-no-files-found: error
+          if [[ "$PROVEN" == true ]]; then
+            python3 scripts/release-mac-proof.py "$GITHUB_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "This run left out no suite." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
