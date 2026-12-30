@@ -354,6 +354,63 @@ pub fn main(init: std.process.Init) !void {
             try stdout_writer.interface.flush();
             return;
         },
+        .check_abi_worker => |w| {
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            qs.check_abi.runWorker(io, arena.allocator(), w);
+        },
+        .check_abi => |c| {
+            if (c.help) {
+                std.debug.print("{s}", .{qs.cli.USAGE});
+                return;
+            }
+            var arena_state = std.heap.ArenaAllocator.init(gpa);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+
+            var library = c.engine orelse "";
+            var package_dir: ?[]const u8 = null;
+            var backend: ?[]const u8 = null;
+            if (c.engine == null or !qs.recipes.isDirectLibraryPath(c.engine.?)) {
+                var backend_diag: qs.recipes.Diagnostic = .{};
+                const res = qs.recipes.resolveProjectBackend(arena, io, .{
+                    .project_dir = ".",
+                    .home_dir = env_cfg.get(.home),
+                    .engine_arg = c.engine orelse qs.cli.DEFAULT_ENGINE,
+                    .engine_explicit = c.engine != null,
+                    .env_endpoint = env_cfg.get(.endpoint),
+                    .probe_options = .{
+                        .home = env_cfg.get(.home),
+                        .overlay_path = env_cfg.get(.quickdevice_file),
+                    },
+                    .picker = picker_io,
+                    .diag = &backend_diag,
+                }) catch |err| {
+                    const why = if (backend_diag.message().len > 0) backend_diag.message() else qpl.errorHint(err);
+                    std.debug.print("qsrv check-abi: cannot find the engine ({s}): {s}\n", .{ @errorName(err), why });
+                    std.process.exit(1);
+                };
+                library = res.engine_library_path orelse {
+                    std.debug.print("qsrv check-abi: this folder has no model package; pass --engine <pkg|path>\n", .{});
+                    std.process.exit(1);
+                };
+                package_dir = res.engine_package_dir;
+                backend = res.resolution.backend;
+            }
+
+            const self_exe = self_exe_res catch |err| {
+                std.debug.print("qsrv check-abi: cannot find the qsrv executable ({s})\n", .{@errorName(err)});
+                std.process.exit(1);
+            };
+            const report = qs.check_abi.run(io, arena, self_exe, library, package_dir, backend, c.timeout_s) catch |err| {
+                std.debug.print("qsrv check-abi: cannot run the checks ({s})\n", .{@errorName(err)});
+                std.process.exit(1);
+            };
+            try qs.check_abi.writeReport(&stdout_writer.interface, arena, &report, c.json);
+            try stdout_writer.interface.flush();
+            if (!report.ok) std.process.exit(1);
+            return;
+        },
         .bench => |b| {
             if (b.help) {
                 std.debug.print("{s}", .{qs.cli.USAGE});

@@ -4464,6 +4464,11 @@ pub fn build(b: *std.Build) void {
             run_qsrv_connections.has_side_effects = true;
             qs_serve_test_step.dependOn(&run_qsrv_connections.step);
 
+            const run_check_abi = b.addSystemCommand(&.{ "scripts/ci/run-test", "scripts/test-qsrv-check-abi.py" });
+            run_check_abi.addArtifactArg(qsrv_exe);
+            run_check_abi.has_side_effects = true;
+            qs_serve_test_step.dependOn(&run_check_abi.step);
+
             const run_qsrv_kl_eval = b.addSystemCommand(&.{ "scripts/ci/run-test", "scripts/test-qsrv-kl-eval.py" });
             run_qsrv_kl_eval.addArtifactArg(qsrv_exe);
             // Only the test loads this engine. It is not installed and not part of a package.
