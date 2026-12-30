@@ -49,6 +49,8 @@ pub const OpenConfig = struct {
     context: u32 = 0,
     max_concurrent: u32 = 0,
     memory_budget: u64 = 0,
+    /// Sentences for the user after the sizes, if the model needs more than `memory_budget`.
+    memory_budget_hint: []const u8 = "",
     settings_json: []const u8 = "",
     options_json: []const u8 = "",
     served_model_name: ?[]const u8 = null,
@@ -407,7 +409,20 @@ const BackendDispatch = union(enum) {
     v1_compat: V1CompatAdapter,
 };
 
-/// A loaded engine library with no model open. `EngineHost.openLibrary` opens the model through the
+const BUDGET_SYMBOL = "qs_ext_set_memory_budget";
+const BudgetSetter = *const fn (u64) callconv(.c) u64;
+
+pub const PluginAbi = union(enum) {
+    v2: qe.EnginePluginInitV2Fn,
+    v1_compat: *const anyopaque,
+};
+
+pub const PluginTable = union(enum) {
+    v2: qe.Engine,
+    v1_compat: qe.v1.Engine,
+};
+
+/// A loaded engine library with no model open.`EngineHost.openLibrary` opens the model through the
 /// same handle, so reading the option list first does not load the library twice.
 pub const EngineLibrary = struct {
     image: pb.Image,
@@ -460,6 +475,98 @@ pub const EngineLibrary = struct {
         return try qe.parseOptionsSchemaJson(allocator, buf, diag_out);
     }
 
+    /// The engine ABI that the library offers, in the server's order: copy-out v2, then `mlx_serve_engine_v1`
+    /// through the compatibility reader (#896). `qs_engine_v1` is refused by its presence alone.
+    pub fn findAbi(
+        self: EngineLibrary,
+        why: *qe.OptionsDiagnostic,
+    ) error{ InvalidEngineAbi, LegacyEngineAbi, EngineSymbolNotFound }!PluginAbi {
+        const img = self.image;
+        if (pb.lookupSymbol(img, qe.init_symbol)) |sym| {
+            if (!pb.acceptCode(img, @intFromPtr(sym))) {
+                why.set(qe.init_symbol ++ " is not a function of this library", .{});
+                return error.InvalidEngineAbi;
+            }
+            return .{ .v2 = @ptrCast(@alignCast(sym)) };
+        }
+        if (pb.lookupSymbol(img, qe.legacy_mlx_serve_symbol)) |sym| {
+            const in_image = if (pb.imageOf(@intFromPtr(sym))) |sym_img| sym_img.base == img.base else |_| false;
+            if (!in_image) {
+                why.set(qe.legacy_mlx_serve_symbol ++ " is not in this library", .{});
+                return error.InvalidEngineAbi;
+            }
+            return .{ .v1_compat = sym };
+        }
+        if (pb.lookupSymbol(img, qe.legacy_qs_symbol) != null) {
+            why.set("legacy qs_engine_v1 ABI is removed; export qs_engine_plugin_init_v2", .{});
+            return error.LegacyEngineAbi;
+        }
+        why.set("the library does not export " ++ qe.init_symbol, .{});
+        return error.EngineSymbolNotFound;
+    }
+
+    /// Copies the engine's table out and checks its size, its version and every slot.
+    pub fn readTable(self: *EngineLibrary, abi: PluginAbi, why: *qe.OptionsDiagnostic) error{InvalidEngineAbi}!PluginTable {
+        switch (abi) {
+            .v2 => |init_fn| {
+                var raw: qe.Engine = std.mem.zeroes(qe.Engine);
+                var written: u32 = 0;
+                self.code_ran = true;
+                const rc = init_fn(&raw, @sizeOf(qe.Engine), &written);
+                if (rc != 0) {
+                    why.set(qe.init_symbol ++ " returned {d}", .{rc});
+                    return error.InvalidEngineAbi;
+                }
+                pb.acceptStruct(qe.Engine, written, raw.version, qe.version) catch {
+                    why.set("the table has {d} bytes and version {d}; qsrv needs {d} bytes and version {d}", .{
+                        written, raw.version, @sizeOf(qe.Engine), qe.version,
+                    });
+                    return error.InvalidEngineAbi;
+                };
+                const table = pb.copyInExact(qe.Engine, &raw) catch {
+                    why.set("the table's size field is {d}; qsrv needs {d}", .{ raw.size, @sizeOf(qe.Engine) });
+                    return error.InvalidEngineAbi;
+                };
+                if (table.badSlot(self.image)) |slot| {
+                    why.set("the table's '{s}' is empty or is not a function of this library", .{slot});
+                    return error.InvalidEngineAbi;
+                }
+                return .{ .v2 = table };
+            },
+            .v1_compat => |sym| {
+                const table = pb.copyIn(qe.v1.Engine, sym, qe.v1.Engine.min_size) catch {
+                    why.set(qe.legacy_mlx_serve_symbol ++ " has a wrong size", .{});
+                    return error.InvalidEngineAbi;
+                };
+                if (!V1CompatAdapter.validateTable(table, self.image)) {
+                    why.set(qe.legacy_mlx_serve_symbol ++ " has a wrong size or version, or a slot that is empty or is not a function of this library", .{});
+                    return error.InvalidEngineAbi;
+                }
+                return .{ .v1_compat = table };
+            },
+        }
+    }
+
+    /// The optional `qs_ext_set_memory_budget`, accepted only from the plugin image, our own host image, or a
+    /// linked `libquicksilver` shared library.
+    pub fn budgetSetter(self: EngineLibrary, why: *qe.OptionsDiagnostic) error{InvalidEngineAbi}!?BudgetSetter {
+        const sym = pb.lookupSymbol(self.image, BUDGET_SYMBOL) orelse return null;
+        const allowed = blk: {
+            const sym_img = pb.acceptCodeInResolvedImage(@intFromPtr(sym)) catch break :blk false;
+            const self_imgs = pb.selfImage();
+            if (sym_img.base == self.image.base or
+                (self_imgs.self_base != 0 and sym_img.base == self_imgs.self_base) or
+                (self_imgs.main_base != 0 and sym_img.base == self_imgs.main_base)) break :blk true;
+            const fname_z = sym_img.fname orelse break :blk false;
+            break :blk std.mem.startsWith(u8, std.fs.path.basename(std.mem.span(fname_z)), "libquicksilver.");
+        };
+        if (!allowed) {
+            why.set(BUDGET_SYMBOL ++ " is not a function of this library or of libquicksilver", .{});
+            return error.InvalidEngineAbi;
+        }
+        return @ptrCast(@alignCast(sym));
+    }
+
     fn closeUnused(self: EngineLibrary) void {
         if (!self.code_ran) pb.closeUnused(self.image);
     }
@@ -475,7 +582,7 @@ pub const EngineHost = struct {
     plugin_image: ?pb.Image = null,
     /// Optional `qs_ext_set_memory_budget` symbol resolved from a dynamic engine plugin and
     /// verified via `plugin_boundary.acceptCodeInResolvedImage`.
-    budget_setter: ?*const fn (u64) callconv(.c) u64 = null,
+    budget_setter: ?BudgetSetter = null,
     served_name_buf: []u8,
     created_unix: i64,
     next_req_id: std.atomic.Value(u64) = .init(1),
@@ -533,7 +640,7 @@ pub const EngineHost = struct {
         if (quickplan.budgetFromOpen(cfg.memory_budget)) |budget| {
             var est_bytes: u64 = 0;
             const lbv = qe.Verdict.accept(table.load_bytes.?(&open_args, &est_bytes));
-            if (lbv.isOk()) try refuseOverBudget(.before_open, est_bytes,budget, host_state, out_verdict);
+            if (lbv.isOk()) try refuseOverBudget(.before_open, est_bytes, budget, cfg.memory_budget_hint, host_state, out_verdict);
         }
 
         const handle = table.open.?(&open_args, &raw_info, &verdict) orelse {
@@ -570,7 +677,7 @@ pub const EngineHost = struct {
         if (quickplan.budgetFromOpen(cfg.memory_budget)) |budget| {
             var mem: qe.Memory = .{};
             table.memory.?(handle, &mem);
-            try refuseOverBudget(.after_open, mem.active +| mem.cache, budget, host_state, out_verdict);
+            try refuseOverBudget(.after_open, mem.active +| mem.cache, budget, cfg.memory_budget_hint, host_state, out_verdict);
         }
 
         const chosen_name: []const u8 = blk: {
@@ -604,11 +711,17 @@ pub const EngineHost = struct {
     }
 
     /// Refuses the open if the engine needs more memory than the budget. After open, the caller's `errdefer` closes the engine.
-    fn refuseOverBudget(check: quickplan.BudgetCheck, bytes: u64, budget: u64, host_state: *HostCallbackState, out_verdict: ?*qe.Verdict) OpenError!void {
+    fn refuseOverBudget(check:quickplan.BudgetCheck, bytes: u64, budget: u64, hint: []const u8, host_state: *HostCallbackState, out_verdict: ?*qe.Verdict) OpenError!void {
         var msg: quickplan.MessageBuffer = undefined;
-        const why = quickplan.overBudget(check, bytes, budget, &msg) orelse return;
+        const sizes = quickplan.overBudget(check, bytes, budget, &msg) orelse return;
         host_state.opening.store(false, .release);
-        if (out_verdict) |ov| ov.* = qe.Verdict.named(.failed, why);
+        if (out_verdict) |ov| {
+            var text: [qe.MAX_VERDICT_WHY_BYTES]u8 = undefined;
+            const why = std.fmt.bufPrint(&text, "{s}{s}{s}", .{ sizes, if (hint.len > 0) ". " else "", hint }) catch |err| switch (err) {
+                error.NoSpaceLeft => sizes,
+            };
+            ov.* = qe.Verdict.named(.failed, why);
+        }
         return error.EngineOpenFailed;
     }
 
@@ -644,7 +757,7 @@ pub const EngineHost = struct {
         if (quickplan.budgetFromOpen(cfg.memory_budget)) |budget| {
             var est_bytes: u64 = 0;
             const lbv = V1CompatAdapter.copyVerdict(v1_tbl.load_bytes.?(&v1_open, &est_bytes));
-            if (lbv.isOk()) try refuseOverBudget(.before_open, est_bytes,budget, host_state, out_verdict);
+            if (lbv.isOk()) try refuseOverBudget(.before_open, est_bytes, budget, cfg.memory_budget_hint, host_state, out_verdict);
         }
 
         var raw_v1_info: qe.v1.Info = .{};
@@ -749,7 +862,8 @@ pub const EngineHost = struct {
         return openLibraryInSlot(allocator, library, cfg, created_unix, out_verdict, null, null);
     }
 
-    /// Open an engine from a library that `EngineLibrary.load` returned. Call it once per library.
+    /// Open an engine from a library that `EngineLibrary.load` returned. If it fails before any plugin code has run,
+    /// it closes the library. So call it again only for a library whose engine table was read without an error.
     pub fn openLibrary(
         allocator: Allocator,
         library: EngineLibrary,
@@ -771,125 +885,49 @@ pub const EngineHost = struct {
 
     fn openLibraryInSlot(
         allocator: Allocator,
-        library: EngineLibrary,
+        loaded: EngineLibrary,
         cfg: OpenConfig,
         created_unix: i64,
         out_verdict: ?*qe.Verdict,
         io_opt: ?std.Io,
         out_timing: ?*OpenTiming,
     ) OpenError!EngineHost {
-        const t0: i128 = if (io_opt) |io| std.Io.Clock.awake.now(io).nanoseconds - library.dlopen_ns else 0;
-        const img = library.image;
-
-        // Resolve optional `qs_ext_set_memory_budget` and accept it ONLY if it resides in the
-        // plugin image, our own host image, or a linked `libquicksilver` shared library.
-        const budget_setter: ?*const fn (u64) callconv(.c) u64 = blk_bs: {
-            if (cfg.memory_budget == 0) break :blk_bs null;
-            const sym = pb.lookupSymbol(img, "qs_ext_set_memory_budget") orelse break :blk_bs null;
-            const fp = @intFromPtr(sym);
-            const sym_img = pb.acceptCodeInResolvedImage(fp) catch {
-                library.closeUnused();
-                return error.InvalidEngineAbi;
+        const t0: i128 = if (io_opt) |io| std.Io.Clock.awake.now(io).nanoseconds - loaded.dlopen_ns else 0;
+        var library = loaded;
+        var why: qe.OptionsDiagnostic = .{};
+        var budget_setter: ?BudgetSetter = null;
+        const table = blk: {
+            errdefer library.closeUnused();
+            if (cfg.memory_budget != 0) budget_setter = try library.budgetSetter(&why);
+            const abi = library.findAbi(&why) catch |err| switch (err) {
+                error.LegacyEngineAbi => {
+                    if (out_verdict) |ov| ov.* = qe.Verdict.named(.unsupported, why.message());
+                    return error.InvalidEngineAbi;
+                },
+                else => |e| return e,
             };
-            const self_imgs = pb.selfImage();
-            const in_allowed_image = sym_img.base == img.base or
-                (self_imgs.self_base != 0 and sym_img.base == self_imgs.self_base) or
-                (self_imgs.main_base != 0 and sym_img.base == self_imgs.main_base) or
-                blk_qs: {
-                    const fname_z = sym_img.fname orelse break :blk_qs false;
-                    const base_name = std.fs.path.basename(std.mem.span(fname_z));
-                    break :blk_qs std.mem.startsWith(u8, base_name, "libquicksilver.");
-                };
-            if (!in_allowed_image) {
-                library.closeUnused();
-                return error.InvalidEngineAbi;
-            }
-            break :blk_bs @ptrCast(@alignCast(sym));
+            break :blk try library.readTable(abi, &why);
         };
 
-        // 1. Primary path: copy-out `qs_engine_plugin_init_v2`.
-        if (pb.lookupSymbol(img, qe.init_symbol)) |init_sym| {
-            if (!pb.acceptCode(img, @intFromPtr(init_sym))) {
-                library.closeUnused();
-                return error.InvalidEngineAbi;
-            }
-            const init_fn: qe.EnginePluginInitV2Fn = @ptrCast(@alignCast(init_sym));
-            var raw_v2_tbl: qe.Engine = std.mem.zeroes(qe.Engine);
-            var written: u32 = 0;
-            // Once init_fn is invoked, keep the image resident (never dlclose after plugin code runs).
-            const rc = init_fn(&raw_v2_tbl, @sizeOf(qe.Engine), &written);
-            if (rc != 0) return error.InvalidEngineAbi;
-            const v2_tbl = pb.copyInExact(qe.Engine, &raw_v2_tbl) catch return error.InvalidEngineAbi;
-            pb.acceptStruct(qe.Engine, written, v2_tbl.version, qe.version) catch return error.InvalidEngineAbi;
-            if (!v2_tbl.validate(img)) return error.InvalidEngineAbi;
+        if (budget_setter) |set_fn| _ = set_fn(cfg.memory_budget);
+        errdefer if (budget_setter) |set_fn| {
+            _ = set_fn(0);
+        };
 
-            if (budget_setter) |set_fn| _ = set_fn(cfg.memory_budget);
-            errdefer if (budget_setter) |set_fn| {
-                _ = set_fn(0);
-            };
-
-            const t1: i128 = if (io_opt) |io| std.Io.Clock.awake.now(io).nanoseconds else 0;
-            var host = try openValidatedV2(allocator, v2_tbl, img, cfg, created_unix, out_verdict);
-            const t2: i128 = if (io_opt) |io| std.Io.Clock.awake.now(io).nanoseconds else 0;
-            if (out_timing) |ot| {
-                if (io_opt != null) {
-                    ot.dlopen_ns = if (t1 >= t0) t1 - t0 else 0;
-                    ot.open_ns = if (t2 >= t1) t2 - t1 else 0;
-                }
+        const t1: i128 = if (io_opt) |io| std.Io.Clock.awake.now(io).nanoseconds else 0;
+        var host = switch (table) {
+            .v2 => |t| try openValidatedV2(allocator, t, library.image, cfg, created_unix, out_verdict),
+            .v1_compat => |t| try openValidatedV1Compat(allocator, t, library.image, cfg, created_unix, out_verdict),
+        };
+        const t2: i128 = if (io_opt) |io| std.Io.Clock.awake.now(io).nanoseconds else 0;
+        if (out_timing) |ot| {
+            if (io_opt != null) {
+                ot.dlopen_ns = if (t1 >= t0) t1 - t0 else 0;
+                ot.open_ns = if (t2 >= t1) t2 - t1 else 0;
             }
-            host.budget_setter = budget_setter;
-            return host;
         }
-
-        // 2. Single-owner compatibility exception (#896): external comparison plugins that ONLY
-        //    offer `mlx_serve_engine_v1`. Copy ONLY `min(size, @sizeOf(v1.Engine))` bytes via
-        //    `plugin_boundary.copyIn` and verify every slot with `acceptCode` before calling.
-        if (pb.lookupSymbol(img, qe.legacy_mlx_serve_symbol)) |v1_sym| {
-            const sym_img = pb.imageOf(@intFromPtr(v1_sym)) catch {
-                library.closeUnused();
-                return error.InvalidEngineAbi;
-            };
-            if (sym_img.base != img.base) {
-                library.closeUnused();
-                return error.InvalidEngineAbi;
-            }
-            const v1_tbl = pb.copyIn(qe.v1.Engine, v1_sym, qe.v1.Engine.min_size) catch {
-                library.closeUnused();
-                return error.InvalidEngineAbi;
-            };
-            if (!V1CompatAdapter.validateTable(v1_tbl, img)) {
-                library.closeUnused();
-                return error.InvalidEngineAbi;
-            }
-
-            if (budget_setter) |set_fn| _ = set_fn(cfg.memory_budget);
-            errdefer if (budget_setter) |set_fn| {
-                _ = set_fn(0);
-            };
-
-            const t1: i128 = if (io_opt) |io| std.Io.Clock.awake.now(io).nanoseconds else 0;
-            var host = try openValidatedV1Compat(allocator, v1_tbl, img, cfg, created_unix, out_verdict);
-            const t2: i128 = if (io_opt) |io| std.Io.Clock.awake.now(io).nanoseconds else 0;
-            if (out_timing) |ot| {
-                if (io_opt != null) {
-                    ot.dlopen_ns = if (t1 >= t0) t1 - t0 else 0;
-                    ot.open_ns = if (t2 >= t1) t2 - t1 else 0;
-                }
-            }
-            host.budget_setter = budget_setter;
-            return host;
-        }
-
-        // 3. Presence-only refusal of legacy `qs_engine_v1` (never dereferenced or called).
-        const has_legacy_qs = pb.lookupSymbol(img, qe.legacy_qs_symbol) != null;
-        library.closeUnused();
-        if (has_legacy_qs) {
-            if (out_verdict) |ov| {
-                ov.* = qe.Verdict.refuse(.unsupported, "legacy qs_engine_v1 ABI is removed; export qs_engine_plugin_init_v2");
-            }
-            return error.InvalidEngineAbi;
-        }
-        return error.EngineSymbolNotFound;
+        host.budget_setter = budget_setter;
+        return host;
     }
 
     pub fn abiVersion(self: *const EngineHost) u32 {

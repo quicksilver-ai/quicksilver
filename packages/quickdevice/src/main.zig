@@ -501,7 +501,13 @@ fn emitDecision(allocator: std.mem.Allocator, io: std.Io, prof: *const qd.Device
     } else {
         const reason = res.mismatch_reason orelse "mismatch";
         var det_buf: [128]u8 = undefined;
-        const msg = if (res.formatDetail(&det_buf)) |det|
+        const msg = if (res.mismatch_values) |values|
+            try std.fmt.allocPrint(
+                allocator,
+                "MISMATCH device={s} recipe={s} reason=\"{s}\" detail=\"{f}\"\n",
+                .{ prof.device_id, rpath, reason, values },
+            )
+        else if (res.formatDetail(&det_buf)) |det|
             try std.fmt.allocPrint(
                 allocator,
                 "MISMATCH device={s} recipe={s} reason=\"{s}\" detail=\"{s}\"\n",

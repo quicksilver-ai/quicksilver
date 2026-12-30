@@ -18,7 +18,14 @@ Do not use it in these cases:
 
 ## Install with qpk
 
-Today, [build `qsrv` from source](#build-from-source). The command `qpk install qsrv` fails with qpk 0.6.0, because the packages that it needs have no published versions ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). It works from qpk 0.7.0 on. To use it then, first [install `qpk`](../quickpack/README.md#install). From qpk 0.7.0 on, it also links `qslv`, a second name of `qsrv`; qpk 0.6.0 does not know that name.
+First [install `qpk`](../quickpack/README.md#install) 0.7.0 or newer. Then install the ready-built, signed `qsrv`:
+
+```sh
+qpk install qsrv
+qsrv --help
+```
+
+The release runs on macOS (Apple silicon) and Linux (x86-64 and arm64), and you do not need Zig for it. `qpk` checks the signature and the archive before it unpacks anything. Outside a project, it links the commands `qsrv` and `qslv` into `~/.local/bin`. They are two names for the same program.
 
 A `qpk` built from `main` can also download the source of one commit into your project, and you build it there. For this you need that `qpk`, Zig 0.17.1 and a project that `qpk init` made. Replace `<commit>` with a full commit of the branch `main` that is not older than this page. `qpk` also downloads the tokenizer code. It does not run the build for you.
 
@@ -89,6 +96,7 @@ Install an engine and a weight pack into a project folder with [`qpk`](../quickp
 | `qsrv` | Starts the server, by default on `127.0.0.1:8080`. |
 | `qsrv recipe show` | Prints the detected device and every setting with its source. It loads no model. `--json` prints JSON. |
 | `qsrv recipe help` | Lists the engine's own options, with the value that each one has now. It loads the engine library, but no model. `--json` prints JSON. |
+| `qsrv check-abi [--engine <pkg\|path>] [--json]` | For authors of model engines. Checks that `qsrv` can use the engine library: its functions, option list and recipes, and that it refuses a model folder without a model and bad options with a reason. It needs no weights and starts no server. A plugin that crashes or hangs is a failed check. The exit code is 0 if no check failed, 1 if one failed and 2 for wrong usage. It generates no tokens, so it does not test requests. It does not show whether the engine used the GPU before it refused, or that bad options were the reason for a refusal. With a library path it skips the recipes, because it does not know the package. |
 | `qsrv bench [--prompts <dir>] [--json <file>]` | Runs the shared test harness's standard cell on the model, by the harness's method: a fresh server for each run, one unmeasured run per prompt, then each prompt twice after the machine cools to 40 °C. It prints prefill, decode, TTFT, wall time, hit rate and peak memory for each prompt and their average, and writes every run to `bench.json`. The built-in prompts are the harness's three standard prompts (`src/bench_prompts/`). A folder of your own needs `order.txt`, `SHA256SUMS` and one JSON chat request per file. macOS only for now. Compare `qsrv bench` numbers only with each other: on the same build its first token came about 22 ms later than under the shared harness, so prefill reads about 2.4 % lower for a prompt of about 17.7K tokens (#1763); speed decisions use the harness. |
 | `qsrv kl-eval --model <dir> --ref-model <dir>` | Shows how far a changed engine or weight pack moves the next-token probabilities. See [Compare two models](#compare-two-models). |
 | `qsrv --help` | Lists every option. |
@@ -137,7 +145,7 @@ flowchart LR
 
 **Weight pack.** `qsrv` uses the folder or package in `--model`. Without this option, it uses the one that the recipe names, and then the one in `.quickpack/weights/`.
 
-If several of them fit, `qsrv` asks you on a terminal. In a script it stops and lists them.
+If several of them fit, `qsrv` asks you on a terminal. In a script it stops and lists them. A weight that an installed weight pack names as its dependency, such as a table that several packs share, does not count.
 
 **Packages of your user.** In a folder without a `quickpack.yaml`, `qsrv` uses the packages that `qpk install <package>` installed for your user, and prints their folder. The folders above do not count. In a project, only its own packages count. `--engine builtin` does not use the packages of your user.
 
@@ -199,7 +207,7 @@ A stream that has nothing to send for 15 seconds, for example during a long tool
 
 `qsrv` cancels an in-flight request if the client closes or half-closes (`shutdown(SHUT_WR)`) its TCP connection while waiting for generation (matching nginx). `GET` and `HEAD` requests with a non-empty body or `Transfer-Encoding: chunked` are refused and close the connection. Pressing Ctrl-C once starts a graceful drain: idle connections close at once, and running requests are cancelled and have 10 seconds to write the end of their answer. If something still hangs 15 seconds after the signal, for example the engine, `qsrv` ends with exit code 1. A second `SIGINT` or `SIGTERM` exits immediately (`130` / `143`).
 
-`qsrv` passes `tools` to the chat template, parses tool calls from recognized template dialects into OpenAI `tool_calls` (streaming and non-streaming, including `parallel_tool_calls`; Muse/Inkling channel-framed replies buffer until end-of-stream when `tools` are active), leaves unknown templates as plain text (reported in `qsrv: start tool_calls=off (unknown template)`), and supports `tool_choice: "auto" | "none" | "required"` and named functions (enforcing decode-time `tool_gate` and failing closed with `400 unsupported_capability` when the template dialect has no known tool-call opener or the engine lacks `Caps.tool_gate`).
+`qsrv` passes `tools` to the chat template, parses tool calls from recognized template dialects into OpenAI `tool_calls` (streaming and non-streaming, including `parallel_tool_calls`; Muse/Inkling channel-framed replies buffer until end-of-stream when `tools` are active), leaves unknown templates as plain text (reported in `qsrv: start tool_calls=off (unknown template)`), and supports `tool_choice: "auto" | "none" | "required"` and named functions (enforcing decode-time `tool_gate` and failing closed with `400 unsupported_capability` when the template dialect has no known tool-call opener or the engine lacks `Caps.tool_gate`). With a named function, calls to other functions are left out of the reply.
 
 ## Test and dependents
 

@@ -101,6 +101,16 @@ pub const CommandId = enum {
     trust_add,
     trust_list,
     trust_remove,
+    key_group,
+    key_generate,
+    key_select,
+    key_list,
+    key_show,
+    key_export,
+    registry_group,
+    registry_orgs,
+    registry_show,
+    registry_history,
     script_shorthand,
 };
 
@@ -121,6 +131,15 @@ pub const Spec = struct {
     sub_is_optional: bool = false,
     /// Whether to include this spec in the global usage listing.
     show_in_global_help: bool = true,
+
+    /// `qpk config set` and `qpk skill install` have a `--global` too. It is another one, without `-g`.
+    pub fn takesGlobal(self: *const Spec) bool {
+        for (self.flags) |flag| {
+            const short = flag.short orelse continue;
+            if (std.mem.eql(u8, flag.name, "--global") and std.mem.eql(u8, short, "-g")) return true;
+        }
+        return false;
+    }
 };
 
 /// Shared `--endpoint` / `--device` flags declared once and reused across commands.
@@ -228,6 +247,67 @@ const TRUST_SUBS = [_]Spec{
         },
         .positionals = .{ .names = &.{"<publisher>"}, .min = 1, .max = 1 },
         .summary = "Remove a trusted third-party publisher (all keys or one --fingerprint)",
+    },
+};
+
+const KEY_SUBS = [_]Spec{
+    .{
+        .id = .key_generate,
+        .name = "generate",
+        .positionals = .{ .names = &.{"<name>"}, .min = 1, .max = 1 },
+        .summary = "Make an Ed25519 signing key in ${XDG_CONFIG_HOME:-~/.config}/qpk/keys (never replaces a key)",
+    },
+    .{
+        .id = .key_select,
+        .name = "select",
+        .flags = &CONFIG_SCOPE_FLAGS,
+        .conflicts = &.{.{ "--local", "--global" }},
+        .positionals = .{ .names = &.{"<name|path>"}, .min = 1, .max = 1 },
+        .summary = "Sign releases with this key: sets publish.signing_key for you (default) or for this repository (--local)",
+    },
+    .{
+        .id = .key_list,
+        .name = "list",
+        .summary = "List your signing keys with their fingerprints, and which one is selected",
+    },
+    .{
+        .id = .key_show,
+        .name = "show",
+        .positionals = .{ .names = &.{"[name|path]"}, .min = 0, .max = 1 },
+        .summary = "Print the file, type and fingerprint of a key (default: the selected key)",
+    },
+    .{
+        .id = .key_export,
+        .name = "export",
+        .positionals = .{ .names = &.{"[name|path]"}, .min = 0, .max = 1 },
+        .summary = "Print the public key as one line without a comment (default: the selected key)",
+    },
+};
+
+const JSON_FLAGS = [_]Flag{
+    .{ .name = "--json", .value = .none },
+};
+
+const REGISTRY_SUBS = [_]Spec{
+    .{
+        .id = .registry_orgs,
+        .name = "orgs",
+        .flags = &JSON_FLAGS,
+        .summary = "List the organizations with their number of repositories and members",
+    },
+    .{
+        .id = .registry_show,
+        .name = "show",
+        .flags = &JSON_FLAGS,
+        .positionals = .{ .names = &.{"<org>"}, .min = 1, .max = 1 },
+        .summary = "Print the repositories of an organization, and its members with their key fingerprints",
+    },
+    .{
+        .id = .registry_history,
+        .name = "history",
+        .flags = &JSON_FLAGS,
+        .positionals = .{ .names = &.{"<org>"}, .min = 1, .max = 1 },
+        .summary = "Print the last changes of an organization, the newest first",
     },
 };
 
@@ -375,9 +455,11 @@ pub const COMMANDS = [_]Spec{
         .name = "init",
         .flags = &.{
             .{ .name = "--force", .short = "-f", .value = .none },
+            .{ .name = "--template", .value = .required, .value_hint = "<name>" },
+            .{ .name = "--list-templates", .value = .none },
         },
         .positionals = .{ .names = &.{"[name]"}, .min = 0, .max = 1 },
-        .summary = "Create quickpack.yaml, .gitignore, and .quickpack/ (--force overwrites quickpack.yaml and updates .gitignore)",
+        .summary = "Create quickpack.yaml, .gitignore, and .quickpack/ (--template adds a starter package; --force overwrites the files it creates)",
     },
     .{
         .id = .add,
@@ -553,6 +635,18 @@ pub const COMMANDS = [_]Spec{
         .name = "trust",
         .summary = "Manage trusted third-party publisher SSH keys (${XDG_CONFIG_HOME:-~/.config}/qpk/allowed_signers)",
         .sub = &TRUST_SUBS,
+    },
+    .{
+        .id = .key_group,
+        .name = "key",
+        .summary = "Make, select and show your own keys for signed releases",
+        .sub = &KEY_SUBS,
+    },
+    .{
+        .id = .registry_group,
+        .name = "registry",
+        .summary = "Show organizations on the package registry (qsrv.ai); a listing never makes a package trusted",
+        .sub = &REGISTRY_SUBS,
     },
     .{
         .id = .skill_group,

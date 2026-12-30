@@ -8,12 +8,13 @@
 //!   large temporary folders of `TempFolder`.
 //! - `src/<prepared_sha256>/`: immutable read-only source entries (`tree/` + `marker`).
 //! - `built/<build_key>/`: immutable read-only built entries (`tree/` + `marker`), where
-//!   `build_key` is the exact `qpk-build-v4` digest from `approval.zig`.
+//!   `build_key` is the exact build key from `approval.zig`.
 //!
 //! Path-isolation invariant: no `$QUICKPACK_HOME/store/...` path is ever written to
 //! `quickpack.lock`, `quickpack.yaml`, `qpk run` environment, or `qpk path` output.
 const std = @import("std");
 const fsopen = @import("fsopen");
+const process_scope = @import("process_scope.zig");
 const manifest = @import("manifest.zig");
 const home_env_mod = @import("home_env.zig");
 const receipt_mod = @import("receipt.zig");
@@ -561,8 +562,8 @@ pub const GlobalStore = struct {
             if (err != error.StoreCorrupted) return err;
             if (offline) {
                 std.debug.print(
-                    "qpk: the stored copy of '{s}' is damaged; run `qpk install` without `--offline` to replace it\n",
-                    .{package},
+                    "qpk: the stored copy of '{s}' is damaged; run {f} without `--offline` to replace it\n",
+                    .{ package, process_scope.here(&.{.{ .id = .install }}) },
                 );
                 return err;
             }
@@ -785,7 +786,7 @@ pub const GlobalStore = struct {
                 },
             }
         }
-        std.debug.print("qpk: the stored copy of '{s}' cannot be replaced; run `qpk store gc`\n", .{package});
+        std.debug.print("qpk: the stored copy of '{s}' cannot be replaced; run {f}\n", .{ package, process_scope.here(&.{.{ .id = .store_gc }}) });
         return error.StoreCorrupted;
     }
 
@@ -1006,8 +1007,16 @@ fn collectKeepKeysFromProjectDir(
         .max_bytes = 0,
     }, .file) catch |err| return mapFsErr(err);
     if (lf_stat != null) {
-        var rd = lock_reader.read(a, project_dir_fd, manifest.LOCK_FILE, manifest.LOCK_FILE, .{
-            .command = "",
+        const here = std.mem.eql(u8, project_path, ".");
+        const lock_path = if (here)
+            try a.dupe(u8, manifest.LOCK_FILE)
+        else
+            try std.fmt.allocPrint(a, "{s}/{s}", .{ project_path, manifest.LOCK_FILE });
+        defer a.free(lock_path);
+        var rd = lock_reader.read(a, project_dir_fd, manifest.LOCK_FILE, lock_path, .{
+            .command = "qpk store",
+            // The other folder is that of the user's packages.
+            .scope = if (here) process_scope.get() else .user,
             .missing = .empty,
             .legacy_v1 = .allow,
             .earlier_v4 = .refuse,

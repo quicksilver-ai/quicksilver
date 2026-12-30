@@ -80,6 +80,8 @@ new handle: user 8
 | [`KillableRef`](src/killable_ref.zig) | Counts the threads that use an object. `beginClose` refuses new users, and `waitDrained` waits for the current ones. |
 | [`Issuer(T)`](src/issued.zig) | Gives out increasing numbers, starting at 1, and never repeats one. It has no lock, so use it from one thread or under your own lock. |
 
+`isGreedyTemperature` has nothing to do with handles. It is the one place that says below which temperature [quickengine](../quickengine/README.md) and [quickdraft](../quickdraft/README.md) take the most likely token.
+
 ## Threads
 
 `resolve` takes no lock and checks the handle at that moment only. If another thread can retire the same handle, do not keep the pointer. Use `withLocked`, `retireTake` or `retireIf` instead. They work on the value while they hold the lock of the table.
@@ -88,7 +90,7 @@ To close a shared object, let each user call `tryAcquire` first and `release` at
 
 The closing thread calls `beginClose`. If it returns true, call `waitDrained` and then free the object. If it returns false, another thread is already closing it.
 
-Keep the `KillableRef` itself in memory that outlives the object. The last `release` can still use it for a moment after `waitDrained` has returned.
+After `waitDrained` returns, you can free the object and its `KillableRef`. The last `release` does not use the `KillableRef` after it lowers the count.
 
 ## Errors and limits
 

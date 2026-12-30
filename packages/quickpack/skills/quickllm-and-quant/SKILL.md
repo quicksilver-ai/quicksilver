@@ -41,7 +41,7 @@ _ = try step.wait();
    - `Step.beginFused` turns on the step-recording peephole fusion: `add` followed by `rmsNorm` of its sum becomes one `rmsNormResidual` launch, bit-exact with the unfused pair.
    - Call `step.flushPending()` before any direct encoder use. Read the launch, fusion and refusal counts and the last refusal with `step.fusionStats()`.
    - `step.rmsNormResidual` and `step.map` fail closed on an unmatched contract (`UnsupportedOperation`, `InvalidShape` or `InvalidDType`). They never fall back.
-   - `step.linear` with `.prologue` / `.epilogue`, and every `int8_b256f` or `hint4l_g16_h256` weight, needs a Metal device with NAX and the `fast_lossless` math order. Other combinations fail with `UnsupportedOperation`. The kernel table is in `packages/quickllm/src/llm_linear.zig`.
+   - `step.linear` with the `int8_scales` prologue or an epilogue, and every `int8_b256f` or `hint4l_g16_h256` weight, needs a Metal device with NAX and the `fast_lossless` math order. Other combinations fail with `UnsupportedOperation`. The `rms_norm` prologue is refused on every device today: no kernel implements it. The kernel table is in `packages/quickllm/src/llm_linear.zig`.
 4. **KV cache**: there are two forms.
    - Caller-owned buffers: keep separate persistent BF16 K and V buffers shaped `[batch, kv_heads, capacity, head_dim]`. Append new tokens with `ops.kvAppendPairBf16`. Pass prefix views whose third dimension is `kv_len` (capacity strides kept) to `step.attention`.
    - Paged: `kv_pool.KvPool` owns the K/V buffers of one `quickcache.Ledger` and never exposes them. Use `step.bindKv`, `step.pagedAppend` / `step.ropePagedAppend` and `step.pagedAttention`. Contiguous KV is the same path with `LedgerConfig.contiguous_mode = true`.

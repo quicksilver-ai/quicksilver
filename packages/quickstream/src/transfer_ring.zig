@@ -45,12 +45,15 @@ pub const TransferSlot = struct {
 };
 
 /// Pre-allocated double/triple-buffered host staging ring for async weight/activation transfers.
+/// Supports both allocator-owned pageable backing (`init`) and backend-owned pinned host backing
+/// (`initWithBacking`, e.g. `cuMemHostAlloc` / ROCr pinned pools / Metal shared buffers).
 pub const TransferRing = struct {
     allocator: Allocator,
     slots: []TransferSlot,
     backing: []u8,
     slot_bytes: usize,
     next_acquire_cursor: usize = 0,
+    owns_backing: bool = true,
 
     /// Allocate `num_slots` staging slots of `slot_bytes` bytes each from one contiguous backing slab.
     pub fn init(allocator: Allocator, num_slots: usize, slot_bytes: usize) TransferError!TransferRing {
@@ -60,6 +63,25 @@ pub const TransferRing = struct {
         const backing = try allocator.alloc(u8, total_bytes);
         errdefer allocator.free(backing);
 
+        var ring = try initWithBacking(allocator, num_slots, slot_bytes, backing);
+        ring.owns_backing = true;
+        return ring;
+    }
+
+    /// Initialize `num_slots` staging slots of `slot_bytes` bytes each backed by caller-owned
+    /// memory (typically page-locked / pinned host memory from CUDA `cuMemHostAlloc` or HSA).
+    /// `deinit` frees only the slot descriptor table and leaves `external_backing` to the caller.
+    pub fn initWithBacking(
+        allocator: Allocator,
+        num_slots: usize,
+        slot_bytes: usize,
+        external_backing: []u8,
+    ) TransferError!TransferRing {
+        if (num_slots == 0 or slot_bytes == 0) return error.InvalidConfig;
+
+        const total_bytes = std.math.mul(usize, num_slots, slot_bytes) catch return error.Overflow;
+        if (external_backing.len < total_bytes) return error.InvalidConfig;
+
         const slots = try allocator.alloc(TransferSlot, num_slots);
         for (slots, 0..) |*slot, idx| {
             const start = idx * slot_bytes;
@@ -68,26 +90,44 @@ pub const TransferRing = struct {
                 .generation = 0,
                 .byte_len = 0,
                 .state = .idle,
-                .buf = backing[start .. start + slot_bytes],
+                .buf = external_backing[start .. start + slot_bytes],
             };
         }
 
         return .{
             .allocator = allocator,
             .slots = slots,
-            .backing = backing,
+            .backing = external_backing[0..total_bytes],
             .slot_bytes = slot_bytes,
             .next_acquire_cursor = 0,
+            .owns_backing = false,
         };
     }
 
     pub fn deinit(self: *TransferRing) void {
         if (self.slots.len > 0) self.allocator.free(self.slots);
-        if (self.backing.len > 0) self.allocator.free(self.backing);
+        if (self.owns_backing and self.backing.len > 0) self.allocator.free(self.backing);
         self.slots = &.{};
         self.backing = &.{};
         self.slot_bytes = 0;
         self.next_acquire_cursor = 0;
+        self.owns_backing = false;
+    }
+
+    /// Return the oldest `.in_flight` slot (lowest `generation`, tie-break lowest `slot_idx`),
+    /// or `null` if no slot is in flight. Useful for ring-full DMA backpressure waits.
+    pub fn oldestInFlight(self: *const TransferRing) ?*const TransferSlot {
+        var best: ?*const TransferSlot = null;
+        for (self.slots) |*slot| {
+            if (slot.state != .in_flight) continue;
+            if (best == null or
+                slot.generation < best.?.generation or
+                (slot.generation == best.?.generation and slot.slot_idx < best.?.slot_idx))
+            {
+                best = slot;
+            }
+        }
+        return best;
     }
 
     /// Acquire the next `.idle` staging slot in round-robin order, transitioning it to `.staging`.

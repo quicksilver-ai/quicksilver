@@ -42,6 +42,7 @@ const release_fetch_mod = @import("release_fetch.zig");
 const config_mod = @import("config.zig");
 const trust_mod = @import("trust.zig");
 const user_file_mod = @import("user_file.zig");
+const publisher_keys_mod = @import("publisher_keys.zig");
 const project_init_mod = @import("project_init.zig");
 const skills_mod = @import("skills.zig");
 const registry_mod = @import("registry.zig");
@@ -64,6 +65,7 @@ comptime {
     _ = config_mod;
     _ = trust_mod;
     _ = user_file_mod;
+    _ = publisher_keys_mod;
     _ = project_init_mod;
     _ = skills_mod;
     _ = registry_mod;
@@ -1616,6 +1618,82 @@ test "quickpack.semver: deterministic monorepo & root git tag selection from ls-
     try std.testing.expect(m8 == null);
 }
 
+test "quickpack.transitive: two packages of one kind whose names differ only in case are refused" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+
+    for ([_][2][]const u8{
+        .{ "table", "package:\n  name: table\n  version: 1.0.0\n  license: MIT\n" },
+        .{ "upper", "package:\n  name: upper\n  version: 1.0.0\n  license: MIT\nlibs:\n  Table:\n    source: path\n    path: ../table\n" },
+        .{ "lower", "package:\n  name: lower\n  version: 1.0.0\n  license: MIT\nlibs:\n  table:\n    source: path\n    path: ../table\n" },
+    }) |pkg| {
+        try tmp.dir.createDirPath(io, pkg[0]);
+        const sub = try std.fmt.allocPrint(alloc, "{s}/quickpack.yaml", .{pkg[0]});
+        defer alloc.free(sub);
+        try tmp.dir.writeFile(io, .{ .sub_path = sub, .data = pkg[1] });
+    }
+
+    const Run = struct {
+        fn install(dir: []const u8, comptime deps: []const u8, lf: *manifest.Lockfile, filter: []const []const u8, locked: ?[64]u8) !usize {
+            const a = std.testing.allocator;
+            const yaml = try std.mem.replaceOwned(u8, a, "package:\n  name: app\n  version: 0.1.0\n" ++ deps, "ROOT", dir);
+            defer a.free(yaml);
+            var m = try manifest.Manifest.parseFromYaml(a, yaml);
+            defer m.deinit();
+            const store_root = try std.fmt.allocPrint(a, "{s}/store", .{dir});
+            defer a.free(store_root);
+            return fetcher.installManifestDeps(a, std.testing.io, &m, lf, filter, "metal", .{
+                .target_triple = .{ .backend = "metal", .os = "macos", .arch = "arm64" },
+                .store_root = store_root,
+                .allow_resolution = locked == null,
+                .expected_fingerprint = locked,
+            });
+        }
+    };
+    const table = "  table:\n    source: path\n    path: ROOT/table\n";
+    const Table = "  Table:\n    source: path\n    path: ROOT/table\n";
+    const upper = "  upper:\n    source: path\n    path: ROOT/upper\n";
+    const lower = "  lower:\n    source: path\n    path: ROOT/lower\n";
+    inline for (.{ table ++ upper, upper ++ table, upper ++ lower, lower ++ upper }) |deps| {
+        var lf = manifest.Lockfile.init(alloc);
+        defer lf.deinit();
+        try std.testing.expectError(error.DuplicateDependency, Run.install(root, "libs:\n" ++ deps, &lf, &.{}, null));
+    }
+
+    // A lock that holds such a pair, installed as it is.
+    var pair = manifest.Lockfile.init(alloc);
+    defer pair.deinit();
+    var other = manifest.Lockfile.init(alloc);
+    defer other.deinit();
+    _ = try Run.install(root, "libs:\n" ++ upper, &pair, &.{}, null);
+    _ = try Run.install(root, "libs:\n" ++ lower, &other, &.{}, null);
+    for (other.sections.items[0].entries.items) |*e| {
+        try pair.sections.items[0].entries.ensureUnusedCapacity(alloc, 1);
+        pair.sections.items[0].entries.appendAssumeCapacity(try e.clone(alloc));
+    }
+    try std.testing.expect(pair.sections.items[0].findEntry("table") != null and pair.sections.items[0].findEntry("Table") != null);
+    try std.testing.expectError(error.DuplicateDependency, Run.install(root, "libs:\n" ++ upper ++ lower, &pair, &.{}, @splat('0')));
+    // The same lock, asked for one of the two only.
+    try std.testing.expectEqual(@as(usize, 2), try Run.install(root, "libs:\n" ++ upper, &pair, &.{}, @splat('0')));
+
+    // Each kind has its own folder.
+    var kinds = manifest.Lockfile.init(alloc);
+    defer kinds.deinit();
+    try std.testing.expectEqual(@as(usize, 3), try Run.install(root, "libs:\n" ++ upper ++ "assets:\n" ++ table, &kinds, &.{}, null));
+
+    // A name changed by hand, and only that package installed: the old name leaves the lock.
+    var renamed = manifest.Lockfile.init(alloc);
+    defer renamed.deinit();
+    _ = try Run.install(root, "libs:\n" ++ table, &renamed, &.{}, null);
+    _ = try Run.install(root, "libs:\n" ++ Table, &renamed, &.{"Table"}, null);
+    try std.testing.expect(renamed.sections.items[0].findEntry("Table") != null);
+    try std.testing.expect(renamed.sections.items[0].findEntry("table") == null);
+}
+
 test "quickpack.transitive: 3-package DAG, diamond match, diamond conflict, 2-node cycle, and lockfile round-trip" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1699,7 +1777,7 @@ test "quickpack.transitive: 3-package DAG, diamond match, diamond conflict, 2-no
     const pkg_b_path = try std.fmt.allocPrint(alloc, "{s}/libs/pkg_b", .{store1});
     defer alloc.free(pkg_b_path);
     const got_b_sha = try fetcher.sha256Path(alloc, pkg_b_path);
-    try std.testing.expectEqualStrings(try manifest.requireTreeDigestV2(le_b.sha256, le_b.name), &got_b_sha);
+    try std.testing.expectEqualStrings(try manifest.requireTreeDigestV2(le_b.sha256, le_b.name, null), &got_b_sha);
 
     // Deterministic YAML v4 lockfile round-trip with `edges`.
     const lock_yaml1 = try lf1.serialize(alloc);
@@ -2105,7 +2183,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
 
     // Verify lockfile `adapter:` round-trip and bit-for-bit SHA-256 verification.
     const got_rust_sha = try fetcher.hashTreeFd(alloc, pkg_rust.fd);
-    try std.testing.expectEqualStrings(try manifest.requireTreeDigestV2(le_rust.sha256, le_rust.name), &got_rust_sha);
+    try std.testing.expectEqualStrings(try manifest.requireTreeDigestV2(le_rust.sha256, le_rust.name, null), &got_rust_sha);
     const lf_txt1 = try lf.serialize(alloc);
     defer alloc.free(lf_txt1);
     try std.testing.expect(std.mem.indexOf(u8, lf_txt1, "adapter: cargo\n") != null);
@@ -3312,7 +3390,7 @@ test "quickpack.patcher: unified diff + replace overlay, post-patch SHA-256 lock
 
     // Post-patch SHA-256 differs from unpatched upstream and matches installed tree bit-for-bit!
     const le = lf.sections.items[0].findEntry("turbonax").?;
-    const le_hex = try manifest.requireTreeDigestV2(le.sha256, le.name);
+    const le_hex = try manifest.requireTreeDigestV2(le.sha256, le.name, null);
     try std.testing.expect(!std.mem.eql(u8, &pre_patch_sha, le_hex));
     const pkg_installed = try std.fmt.allocPrint(alloc, "{s}/kernels/turbonax", .{store});
     defer alloc.free(pkg_installed);
@@ -4559,13 +4637,13 @@ test "quickpack.fetcher: R24 single-owner pin rule refuses moving refs, unpinned
         defer lf_missing.deinit();
         if (lf_missing.sections.items[0].entries.items[0].commit) |old_c| alloc.free(old_c);
         lf_missing.sections.items[0].entries.items[0].commit = null;
-        try std.testing.expectError(error.UnpinnedLockEntry, manifest.validateLockedPin(&lf_missing.sections.items[0].entries.items[0]));
+        try std.testing.expectError(error.UnpinnedLockEntry, manifest.validateLockedPin(&lf_missing.sections.items[0].entries.items[0], null));
 
         var lf_branch = try manifest.Lockfile.decodeForReader(alloc, valid_lock_yaml);
         defer lf_branch.deinit();
         if (lf_branch.sections.items[0].entries.items[0].commit) |old_c| alloc.free(old_c);
         lf_branch.sections.items[0].entries.items[0].commit = try alloc.dupe(u8, "main");
-        try std.testing.expectError(error.UnpinnedLockEntry, manifest.validateLockedPin(&lf_branch.sections.items[0].entries.items[0]));
+        try std.testing.expectError(error.UnpinnedLockEntry, manifest.validateLockedPin(&lf_branch.sections.items[0].entries.items[0], null));
 
         // `resolution.preflight` refuses the locked entry without a full commit SHA.
         const r24_triple: manifest.TargetTriple = .{ .backend = "metal", .os = "macos", .arch = "arm64" };
@@ -4722,7 +4800,7 @@ test "quickpack.fetcher: R24 hf LFS oid verification, empty-tree refusal, commit
         });
         defer le.deinit(alloc);
         try std.testing.expectEqualStrings(commit_a, le.commit.?);
-        _ = try manifest.validateLockedPin(&le);
+        _ = try manifest.validateLockedPin(&le, null);
     }
 
     // 2. Mismatched LFS oid -> HashMismatch (disabling LFS oid check breaks this test).
@@ -9580,19 +9658,19 @@ test "#953: dep target: refused, triple-only Lock v4 sections, earlier-v4 policy
     ;
     try std.testing.expectError(
         error.LockFromEarlierQpk,
-        lock_reader.parseBytes(alloc, earlier_v4_yaml, lock_reader.policyFor(.verify)),
+        lock_reader.parseBytes(alloc, earlier_v4_yaml, lock_reader.policyFor(.verify, null)),
     );
     try std.testing.expectError(
         error.LockFromEarlierQpk,
-        lock_reader.parseBytes(alloc, earlier_v4_yaml, lock_reader.policyFor(.install_locked)),
+        lock_reader.parseBytes(alloc, earlier_v4_yaml, lock_reader.policyFor(.install_locked, null)),
     );
-    var rw_lf = try lock_reader.parseBytes(alloc, earlier_v4_yaml, lock_reader.policyFor(.lock));
+    var rw_lf = try lock_reader.parseBytes(alloc, earlier_v4_yaml, lock_reader.policyFor(.lock, null));
     defer rw_lf.deinit();
     try std.testing.expectEqual(@as(usize, 0), rw_lf.sections.items.len);
     try std.testing.expectEqual(@as(usize, 2), rw_lf.earlier_v4_dropped_sections);
     try std.testing.expectEqual(@as(usize, 2), rw_lf.earlier_v4_dropped_triples.items.len);
 
-    // 6. Build permit qpk-build-v4 binds triple section_key + identity + build_cmd (user-global across projects, #1271).
+    // 6. The build permit binds triple section_key + identity + build_cmd (user-global across projects, #1271).
     const no_patches: []const manifest.LockedPatch = &.{};
     const no_overlay: ?*const adapter.AdapterOverlay = null;
     const p1 = approval.digest("/usr/bin:/bin", "pkg", "zig build", "src1", "prep1", "id-commit-1", "metal", "metal/macos/arm64", no_overlay, no_patches);
@@ -12786,8 +12864,8 @@ test "#1398: preflight mixed-section guard and installDepWithOptions offline gua
     const sec = lf.sectionFor(cpu_triple).?;
     const depa_ent = sec.findEntry("depa").?;
     const depb_ent = sec.findEntry("depb").?;
-    const depa_prep = try manifest.validateLockedPin(depa_ent);
-    const depb_prep = try manifest.validateLockedPin(depb_ent);
+    const depa_prep = try manifest.validateLockedPin(depa_ent, null);
+    const depb_prep = try manifest.validateLockedPin(depb_ent, null);
 
     // 0. Warm `.quickpack/` with an invalid/unwritable `QUICKPACK_HOME`: `preflight` must
     //    return `.warm` without opening the shared store.
@@ -12839,7 +12917,7 @@ test "#1398: preflight mixed-section guard and installDepWithOptions offline gua
     );
 }
 
-test "quickpack (#1274): resolveBuildCommand precedence, argv vs shell, per-OS maps, and qpk-build-v4 hashing" {
+test "quickpack (#1274): resolveBuildCommand precedence, argv vs shell, per-OS maps, and build key hashing" {
     const a = std.testing.allocator;
     const approval = @import("approval.zig");
     const cli_args = @import("cli_args.zig");
@@ -12918,13 +12996,13 @@ test "quickpack (#1274): resolveBuildCommand precedence, argv vs shell, per-OS m
     try std.testing.expect(manifest.resolveBuildCommand(.{ .mode = .local, .pkg = &rt, .endpoint = "metal", .target_os = "macos" }).?.eql(.{ .exec = &.{ "zig", "build", "-Dmetal" } }));
     try std.testing.expect(manifest.resolveBuildCommand(.{ .mode = .local, .pkg = &rt, .endpoint = "cpu", .target_os = "linux" }).?.eql(.{ .shell = "make -j4 linux" }));
 
-    // 4. Domain-tagged qpk-build-v4 hashing: shell matches legacy digest; argv never collides with shell or differently-split argv.
+    // 4. Domain-tagged build key: shell matches legacy digest; argv never collides with shell or differently-split argv.
     const no_ov: ?*const adapter.AdapterOverlay = null;
     const no_patches: []const manifest.LockedPatch = &.{};
     const d_legacy = approval.digest("/usr/bin:/bin", "p", "a b", "s", "p", "i", "cpu", "cpu/linux/x86_64", no_ov, no_patches);
-    const d_shell = approval.digestCommand("/usr/bin:/bin", "p", .{ .shell = "a b" }, "s", "p", "i", "cpu", "cpu/linux/x86_64", no_ov, no_patches);
-    const d_argv_1 = approval.digestCommand("/usr/bin:/bin", "p", .{ .exec = &.{"a b"} }, "s", "p", "i", "cpu", "cpu/linux/x86_64", no_ov, no_patches);
-    const d_argv_2 = approval.digestCommand("/usr/bin:/bin", "p", .{ .exec = &.{ "a", "b" } }, "s", "p", "i", "cpu", "cpu/linux/x86_64", no_ov, no_patches);
+    const d_shell = approval.digestCommand("/usr/bin:/bin", "p", .{ .shell = "a b" }, "s", "p", "i", "cpu", "cpu/linux/x86_64", no_ov, no_patches, &.{});
+    const d_argv_1 = approval.digestCommand("/usr/bin:/bin", "p", .{ .exec = &.{"a b"} }, "s", "p", "i", "cpu", "cpu/linux/x86_64", no_ov, no_patches, &.{});
+    const d_argv_2 = approval.digestCommand("/usr/bin:/bin", "p", .{ .exec = &.{ "a", "b" } }, "s", "p", "i", "cpu", "cpu/linux/x86_64", no_ov, no_patches, &.{});
     try std.testing.expectEqualSlices(u8, &d_legacy, &d_shell);
     try std.testing.expect(!std.mem.eql(u8, &d_shell, &d_argv_1));
     try std.testing.expect(!std.mem.eql(u8, &d_shell, &d_argv_2));
@@ -13200,6 +13278,152 @@ test "quickpack (#1456): optional weights skipped by default, selective install 
     });
     try std.testing.expectEqual(@as(usize, 0), n_only);
     try std.testing.expect(lf_only.sectionFor(triple).?.resolution != null);
+}
+
+test "two weight packs from Hugging Face share one table: one download, and it goes with the last pack" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const commit = "abababababababababababababababababababab";
+    const table_bytes = "\x02\x00\x00\x00\x00\x00\x00\x00{}table rows";
+    var table_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(table_bytes, &table_digest, .{});
+    try tmp.dir.createDirPath(io, "repos/org/NGRAM-TABLE");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repos/org/NGRAM-TABLE/rows.safetensors", .data = table_bytes });
+    const table = try std.fmt.allocPrint(a,
+        \\  NGRAM-TABLE:
+        \\    source: hf://org/NGRAM-TABLE@{s}
+        \\    files:
+        \\      rows.safetensors: {s}
+        \\
+    , .{ commit, std.fmt.bytesToHex(table_digest, .lower) });
+    // Nothing asks for `extra`, and the server does not have it.
+    const pack_yaml = try std.fmt.allocPrint(a,
+        \\package:
+        \\  name: pack
+        \\  version: 0.1.0
+        \\  kind: weight
+        \\weights:
+        \\{s}  extra:
+        \\    source: hf://org/extra@{s}
+        \\    optional: true
+        \\
+    , .{ table, commit });
+    for ([_][]const u8{ "pack-a", "pack-b" }) |name| {
+        const dir = try std.fmt.allocPrint(a, "repos/org/{s}", .{name});
+        try tmp.dir.createDirPath(io, dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/quickpack.yaml", .{dir}), .data = pack_yaml });
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/config.json", .{dir}), .data = try std.fmt.allocPrint(a, "{{\"name\":\"{s}\"}}\n", .{name}) });
+    }
+
+    // Serves the folders below `repos/` like Hugging Face, and writes each request into a file.
+    try tmp.dir.writeFile(io, .{ .sub_path = "server.py", .data =
+        \\import http.server, json, os, sys
+        \\from pathlib import Path
+        \\root = Path(sys.argv[2])
+        \\class H(http.server.BaseHTTPRequestHandler):
+        \\    def log_message(self, *args): pass
+        \\    def do_GET(self):
+        \\        with (root / "requests").open("a") as f: f.write(self.path + "\n")
+        \\        parts = self.path.split("?")[0].strip("/").split("/")
+        \\        body = None
+        \\        if parts[:2] == ["api", "models"]:
+        \\            repo = root / "repos" / parts[2] / parts[3]
+        \\            body = json.dumps([{"type": "file", "path": p.name, "size": p.stat().st_size} for p in repo.iterdir()]).encode()
+        \\        elif len(parts) == 5 and parts[2] == "resolve":
+        \\            body = (root / "repos" / parts[0] / parts[1] / parts[4]).read_bytes()
+        \\        self.send_response(404 if body is None else 200)
+        \\        self.send_header("Content-Length", str(len(body or b"")))
+        \\        self.end_headers()
+        \\        self.wfile.write(body or b"")
+        \\srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        \\with open(sys.argv[1] + ".tmp", "w") as f: f.write(str(srv.server_address[1]) + "\n")
+        \\os.replace(sys.argv[1] + ".tmp", sys.argv[1])
+        \\srv.serve_forever()
+        \\
+    });
+    const port_file = try std.fmt.allocPrint(a, "{s}/port", .{root});
+    var server = try std.process.spawn(io, .{
+        .argv = &.{ "python3", try std.fmt.allocPrint(a, "{s}/server.py", .{root}), port_file, root },
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer server.kill(io);
+    const base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{try test_port.waitForPortFile(a, io, port_file)});
+
+    const home_env: home_env_mod.HomeEnv = .{ .quickpack_home = try std.fmt.allocPrint(a, "{s}/home", .{root}) };
+    const triple: manifest.TargetTriple = .{ .backend = "cpu", .os = "macos", .arch = "arm64" };
+    const orig_cwd = try std.process.currentPathAlloc(io, a);
+    defer fsopen.changeDirPath(gpa, orig_cwd) catch {};
+
+    const none = "package:\n  name: app\n  version: 0.1.0\n";
+    const only_a = none ++ "weights:\n  pack-a:\n    source: hf://org/pack-a@" ++ commit ++ "\n";
+    const pack_b = "  pack-b:\n    source: hf://org/pack-b@" ++ commit ++ "\n";
+    const steps = [_]struct {
+        new_project: ?[]const u8 = null,
+        yaml: []const u8,
+        add: ?[]const u8 = null,
+        remove: ?[]const u8 = null,
+        installed: []const []const u8,
+        table_downloads: usize = 1,
+    }{
+        .{ .new_project = "proj", .yaml = only_a, .add = "pack-a", .installed = &.{ "NGRAM-TABLE", "pack-a" } },
+        // The project names the table too, and then no longer.
+        .{ .yaml = try std.mem.concat(a, u8, &.{ only_a, table }), .add = "NGRAM-TABLE", .installed = &.{ "NGRAM-TABLE", "pack-a" } },
+        .{ .yaml = only_a, .remove = "NGRAM-TABLE", .installed = &.{ "NGRAM-TABLE", "pack-a" } },
+        .{ .yaml = only_a ++ pack_b, .add = "pack-b", .installed = &.{ "NGRAM-TABLE", "pack-a", "pack-b" } },
+        .{ .yaml = none ++ "weights:\n" ++ pack_b, .remove = "pack-a", .installed = &.{ "NGRAM-TABLE", "pack-b" } },
+        .{ .yaml = none, .remove = "pack-b", .installed = &.{} },
+        // The lock of a new project has no digest to find the table in the shared store (#1968).
+        .{ .new_project = "other", .yaml = only_a, .add = "pack-a", .installed = &.{ "NGRAM-TABLE", "pack-a" }, .table_downloads = 2 },
+    };
+    var lf = manifest.Lockfile.init(gpa);
+    defer lf.deinit();
+    for (steps) |step| {
+        if (step.new_project) |dir| {
+            try tmp.dir.createDirPath(io, dir);
+            try fsopen.changeDirPath(a, try std.fmt.allocPrint(a, "{s}/{s}", .{ root, dir }));
+            lf.deinit();
+            lf = manifest.Lockfile.init(gpa);
+        }
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest.MANIFEST_FILE, .data = step.yaml });
+        var m = try manifest.Manifest.parseFromYaml(gpa, step.yaml);
+        defer m.deinit();
+        const filter: []const []const u8 = if (step.add) |name| &.{name} else &.{};
+        _ = try fetcher.installTransactional(gpa, io, &m, &lf, filter, "cpu", .{
+            .allow_resolution = step.add != null,
+            .remove_root = step.remove,
+            .target_triple = triple,
+            .use_shared_store = true,
+            .inputs_digest = try resolution_mod.prepare(&m),
+            .home_env = home_env,
+            .hf_api_base = base_url,
+        });
+        const sec = lf.sectionFor(triple).?;
+        try std.testing.expectEqual(step.installed.len, sec.entries.items.len);
+        for ([_][]const u8{ "NGRAM-TABLE", "pack-a", "pack-b" }) |name| {
+            const file = if (std.mem.eql(u8, name, "NGRAM-TABLE")) "rows.safetensors" else "config.json";
+            const path = try std.fmt.allocPrint(a, ".quickpack/weights/{s}/{s}", .{ name, file });
+            const wanted = for (step.installed) |i| {
+                if (std.mem.eql(u8, i, name)) break true;
+            } else false;
+            try std.testing.expectEqual(wanted, sec.findEntry(name) != null);
+            if (std.Io.Dir.cwd().statFile(io, path, .{})) |_| try std.testing.expect(wanted) else |err| {
+                if (wanted or err != error.FileNotFound) return err;
+            }
+        }
+        const needs_table = sec.weightPackThatNeeds("NGRAM-TABLE");
+        try std.testing.expectEqual(step.installed.len > 0, needs_table != null);
+        try std.testing.expect(sec.weightPackThatNeeds("pack-a") == null);
+        const requests = try tmp.dir.readFileAlloc(io, "requests", a, .limited(1 << 16));
+        try std.testing.expectEqual(step.table_downloads, std.mem.count(u8, requests, "/org/NGRAM-TABLE/resolve/"));
+    }
 }
 
 test "quickpack.manifest: unified files map pins main-repo SHA-256 and extra HF files, round-trips, hashes base identity, and fails closed" {
@@ -14532,12 +14756,10 @@ test "E2E Bug 1: HF README.md YAML frontmatter license detection, precedence, an
     try std.testing.expectEqualStrings("GPL-3.0-only", cfrep.block_spdx orelse "");
 }
 
-test "E2E Bug 2: allowEmptyVerifiedSection permits empty global lock while keeping local 0-dep EmptyLockfile" {
-    try std.testing.expect(resolution_mod.allowEmptyVerifiedSection(true, 0, true));
-    try std.testing.expect(!resolution_mod.allowEmptyVerifiedSection(true, 0, false));
-    try std.testing.expect(resolution_mod.allowEmptyVerifiedSection(true, 1, false));
-    try std.testing.expect(!resolution_mod.allowEmptyVerifiedSection(false, 0, true));
-    try std.testing.expect(!resolution_mod.allowEmptyVerifiedSection(false, 1, false));
+test "E2E Bug 2: allowEmptyVerifiedSection permits a resolved lock without packages if the project's file is there" {
+    try std.testing.expect(resolution_mod.allowEmptyVerifiedSection(true, true));
+    try std.testing.expect(!resolution_mod.allowEmptyVerifiedSection(true, false));
+    try std.testing.expect(!resolution_mod.allowEmptyVerifiedSection(false, true));
 }
 
 test "E2E Bug 4: publishLicenseGate skip_project_root applies only in report mode and still audits deps strictly" {
@@ -16033,8 +16255,10 @@ test "declaration: round-trip property across endpoint x device x recipes with s
 
 test {
     _ = short_names_scan;
+    _ = @import("command_text.zig");
     _ = @import("manifest_edit.zig");
     _ = @import("package_arg.zig");
+    _ = @import("process_scope.zig");
 }
 
 /// Gives each field of a dependency, of its adapter and of an entrypoint a value of its own. The

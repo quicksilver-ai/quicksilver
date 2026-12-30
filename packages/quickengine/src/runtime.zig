@@ -32,6 +32,8 @@ var g_model_slot: ModelSlot = .{};
 pub const io = std.Io.Threaded.global_single_threaded.io();
 pub const max_draft_cap: usize = 64;
 pub const max_tool_gate_opener: usize = 256;
+/// `Stats.spec_mode` of a request that this runtime drafted for.
+pub const SPEC_MODE = "speculative";
 
 pub fn nowNs() u64 {
     return @intCast(std.Io.Clock.awake.now(io).nanoseconds);
@@ -1895,7 +1897,7 @@ pub const EngineRuntime = struct {
         req.stats.rounds += 1;
         req.stats.drafted += k;
         req.stats.accepted += outcome.accepted;
-        req.stats.spec_mode = abi.encodeStrTrunc(abi.MAX_SPEC_MODE_BYTES, "speculative");
+        req.stats.spec_mode = abi.encodeStrTrunc(abi.MAX_SPEC_MODE_BYTES, SPEC_MODE);
 
         const maybe_reason = self.commitTokens(lane, out_toks[0..outcome.emitted], &.{}) catch {
             self.finishLane(lanes, idx, .failed, abi.Verdict.refuse(.failed, "out of memory"));

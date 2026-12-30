@@ -84,4 +84,4 @@ To read a file from disk, use `GgufFile.open(gpa, path)`. It maps the file into 
 
 Run `zig build quickformats-test quickformats-containers-test -Dprecompile-metal=false` in the repository root.
 
-quickformats needs [fsopen](../fsopen/README.md) and, for its tests, [qsgate](../qsgate/README.md). [quickquant](../quickquant/README.md), [quickweights](../quickweights/README.md), [quicktok](../quicktok/README.md), the kernel groups `fusion` and `formats`, and the Quicksilver runtime use it.
+quickformats needs [fsopen](../fsopen/README.md), [qsyaml](../qsyaml/README.md) and, for its tests, [qsgate](../qsgate/README.md). [quickquant](../quickquant/README.md), [quickweights](../quickweights/README.md), [quicktok](../quicktok/README.md), the kernel groups `fusion` and `formats`, and the Quicksilver runtime use it.

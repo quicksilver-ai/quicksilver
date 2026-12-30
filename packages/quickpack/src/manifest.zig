@@ -6,6 +6,7 @@ const fsopen = @import("fsopen");
 const backend_catalog = @import("backend_catalog");
 const qsyaml = @import("qsyaml");
 const qpk_build_opts = @import("qpk_build_opts");
+const command_text = @import("command_text.zig");
 const semver = @import("semver.zig");
 const manifest_schema = @import("manifest_schema.zig");
 const adapter = @import("adapter.zig");
@@ -587,7 +588,7 @@ pub const BuildCommandView = union(enum) {
         "libc",  "std",       "targets",   "version",   "zen",  "help",
     };
 
-    /// Feeds the command into the single `command` slot of `qpk-build-v4` (#1274).
+    /// Feeds the command into the single `command` slot of the build key (#1274).
     /// - `.shell`: hashed identically to legacy `hashField(h, cmd)` (zero permit churn).
     /// - `.exec`: domain-tagged `"argv\x00"` + length-framed args inside one length-prefixed
     ///   slot so `["a b"]`, `["a", "b"]`, and shell `"a b"` can never collide.
@@ -1776,7 +1777,8 @@ pub const DepLock = enum {
     bound_files,
     /// In the project text and in the edge of the lock, which say which version is asked for.
     selector,
-    /// In the project text only: it does not change what is installed for this dependency.
+    /// In the project text only: it is not part of the entry's identity, but it can decide whether the
+    /// entry is installed.
     project,
     /// In neither; the table says why. The text of the project's file can still have it.
     none,
@@ -2058,7 +2060,7 @@ pub const Manifest = struct {
             if (std.mem.eql(u8, other.name, dep.name)) return error.InvalidManifest;
             if (!sameEnvIdent(other.name, dep.name) or !other.sharesEndpoint(&dep)) continue;
             std.debug.print(
-                "qpk: '{s}' and '{s}' would get the same variable names in `qpk run`; rename one of the two dependencies\n",
+                "qpk: '{s}' and '{s}' would get the same QPK_* variable names; rename one of the two dependencies\n",
                 .{ other.name, dep.name },
             );
             return error.InvalidManifest;
@@ -2078,16 +2080,24 @@ pub const Manifest = struct {
     }
 
     pub fn parseFromYaml(allocator: Allocator, text: []const u8) !Manifest {
-        return parse(allocator, text, &DEP_KEYS);
+        var where: qsyaml.Diagnostic = .{};
+        return parseFromYamlAt(allocator, text, &where);
+    }
+
+    /// `parseFromYaml` for a caller that shows the error: `where` then says which entry is wrong. Its
+    /// `line` stays 0 if the error is about the whole file.
+    pub fn parseFromYamlAt(allocator: Allocator, text: []const u8, where: *qsyaml.Diagnostic) !Manifest {
+        return parse(allocator, text, &DEP_KEYS, where);
     }
 
     /// For the content of `ADAPTED_MANIFEST_FILE`, which qpk writes.
     pub fn parseGenerated(allocator: Allocator, text: []const u8) !Manifest {
-        return parse(allocator, text, &GENERATED_DEP_KEYS);
+        var where: qsyaml.Diagnostic = .{};
+        return parse(allocator, text, &GENERATED_DEP_KEYS, &where);
     }
 
-    fn parse(allocator: Allocator, text: []const u8, dep_keys: []const []const u8) !Manifest {
-        var doc = qsyaml.parse(allocator, text, .{ .max_bytes = manifest_max_bytes }) catch |err| {
+    fn parse(allocator: Allocator, text: []const u8, dep_keys: []const []const u8, where: *qsyaml.Diagnostic) !Manifest {
+        var doc = qsyaml.parseWithDiag(allocator, text, .{ .max_bytes = manifest_max_bytes }, where) catch |err| {
             return if (err == error.EmptyDocument) error.InvalidManifest else err;
         };
         defer doc.deinit();
@@ -2102,7 +2112,7 @@ pub const Manifest = struct {
         };
         errdefer m.deinit();
 
-        const root_map = doc.asMap(null) catch return error.InvalidManifest;
+        const root_map = doc.asMap(where) catch return error.InvalidManifest;
         if (root_map.get("toolchain") != null) {
             std.debug.print(
                 "qpk: quickpack.yaml: `toolchain:` was removed in qpk 0.7.0; delete the section (Quicksilver is a regular `libs:` dependency now)\n",
@@ -2110,9 +2120,11 @@ pub const Manifest = struct {
             );
             return error.InvalidManifest;
         }
-        root_map.expectOnly(&MANIFEST_ROOT_KEYS, null) catch return error.InvalidManifest;
+        root_map.expectOnly(&MANIFEST_ROOT_KEYS, where) catch return error.InvalidManifest;
 
-        if (root_map.getOptionalInt(i64, "schema", null) catch return error.InvalidManifest) |sv| {
+        // Each `notePlace` is for the errors that come after it and name no place of their own.
+        if (root_map.getOptionalInt(i64, "schema", where) catch return error.InvalidManifest) |sv| {
+            notePlace(where, root_map, "schema", VALUE_NOT_ALLOWED);
             if (sv > MANIFEST_SCHEMA_VERSION) {
                 std.debug.print("qpk: manifest schema {d} requires a newer qpk; upgrade qpk\n", .{sv});
                 return error.InvalidManifest;
@@ -2121,70 +2133,74 @@ pub const Manifest = struct {
         }
 
         // `package:` section (or optional root-level `name`/`version`/`description`/`license`).
-        const explicit_pkg_map = root_map.getOptionalMap("package", null) catch return error.InvalidManifest;
+        const explicit_pkg_map = root_map.getOptionalMap("package", where) catch return error.InvalidManifest;
         m.has_package_section = explicit_pkg_map != null;
         const pkg_map: *const qsyaml.Map = if (explicit_pkg_map) |pm| blk_pm: {
-            pm.expectOnly(&PACKAGE_KEYS, null) catch return error.InvalidManifest;
-            if (pm.getOptionalString("kind", null) catch return error.InvalidManifest) |pk| {
+            pm.expectOnly(&PACKAGE_KEYS, where) catch return error.InvalidManifest;
+            if (pm.getOptionalString("kind", where) catch return error.InvalidManifest) |pk| {
                 m.package_kind = if (std.mem.eql(u8, pk, "library") or std.mem.eql(u8, pk, "libraries"))
                     .lib
                 else
                     DepKind.fromString(pk);
                 m.package_kind_text = try allocator.dupe(u8, pk);
             }
-            if (pm.getOptionalString("header", null) catch return error.InvalidManifest) |hdr| {
+            if (pm.getOptionalString("header", where) catch return error.InvalidManifest) |hdr| {
+                notePlace(where, pm, "header", VALUE_NOT_ALLOWED);
                 if (!isSafeRelPath(hdr)) return error.InvalidManifest;
                 m.package_header = try allocator.dupe(u8, hdr);
             }
-            if (pm.getOptionalString("tag_prefix", null) catch return error.InvalidManifest) |tp| {
+            if (pm.getOptionalString("tag_prefix", where) catch return error.InvalidManifest) |tp| {
+                notePlace(where, pm, "tag_prefix", VALUE_NOT_ALLOWED);
                 if (!isSafeName(tp)) return error.InvalidManifest;
                 m.tag_prefix = try allocator.dupe(u8, tp);
             }
-            if (pm.getOptionalString("language", null) catch return error.InvalidManifest) |lang| {
+            if (pm.getOptionalString("language", where) catch return error.InvalidManifest) |lang| {
                 m.package_language = try allocator.dupe(u8, lang);
             }
-            if (pm.getOptionalString("cli", null) catch return error.InvalidManifest) |cli| {
+            if (pm.getOptionalString("cli", where) catch return error.InvalidManifest) |cli| {
                 m.package_cli = try allocator.dupe(u8, cli);
             }
             break :blk_pm pm;
         } else root_map;
 
-        if (pkg_map.getOptionalString("name", null) catch return error.InvalidManifest) |n| {
+        if (pkg_map.getOptionalString("name", where) catch return error.InvalidManifest) |n| {
+            notePlace(where, pkg_map, "name", VALUE_NOT_ALLOWED);
             try validatePackageName(n);
             const dup_n = try allocator.dupe(u8, n);
             allocator.free(m.name);
             m.name = dup_n;
             m.has_explicit_name = explicit_pkg_map != null;
         }
-        if (pkg_map.getOptionalString("version", null) catch return error.InvalidManifest) |v| {
+        if (pkg_map.getOptionalString("version", where) catch return error.InvalidManifest) |v| {
             const dup_v = try allocator.dupe(u8, v);
             if (m.version) |old| allocator.free(old);
             m.version = dup_v;
             m.has_explicit_version = explicit_pkg_map != null;
         }
-        if (pkg_map.getOptionalBool("publish", null) catch return error.InvalidManifest) |pb| {
+        if (pkg_map.getOptionalBool("publish", where) catch return error.InvalidManifest) |pb| {
             m.publishable = pb;
-        } else if (root_map.getOptionalBool("publish", null) catch return error.InvalidManifest) |pb| {
+        } else if (root_map.getOptionalBool("publish", where) catch return error.InvalidManifest) |pb| {
             m.publishable = pb;
         }
-        if (pkg_map.getOptionalBool("standalone", null) catch return error.InvalidManifest) |st| {
+        if (pkg_map.getOptionalBool("standalone", where) catch return error.InvalidManifest) |st| {
             m.standalone = st;
         }
-        if (pkg_map.getOptionalString("description", null) catch return error.InvalidManifest) |d| {
+        if (pkg_map.getOptionalString("description", where) catch return error.InvalidManifest) |d| {
             m.description = try allocator.dupe(u8, d);
         }
-        if (pkg_map.getOptionalString("license", null) catch return error.InvalidManifest) |l| {
+        if (pkg_map.getOptionalString("license", where) catch return error.InvalidManifest) |l| {
             m.license = try allocator.dupe(u8, l);
         }
-        if (pkg_map.getOptionalString("citation", null) catch return error.InvalidManifest) |c| {
+        if (pkg_map.getOptionalString("citation", where) catch return error.InvalidManifest) |c| {
             m.citation = try allocator.dupe(u8, c);
         }
-        if (pkg_map.getOptionalString("bibtex", null) catch return error.InvalidManifest) |b| {
+        if (pkg_map.getOptionalString("bibtex", where) catch return error.InvalidManifest) |b| {
             m.bibtex = try allocator.dupe(u8, b);
         }
 
         const lic_a = root_map.get("licenses");
         const lic_b = root_map.get("license_policy");
+        notePlace(where, root_map, if (lic_b != null) "license_policy" else "licenses", "");
         if (lic_a != null and lic_b != null) return error.InvalidLicensePolicy;
         if (lic_a orelse lic_b) |lp_val| {
             const lp_map = lp_val.asMap("licenses", null) catch return error.InvalidLicensePolicy;
@@ -2192,11 +2208,13 @@ pub const Manifest = struct {
         }
 
         if (root_map.get("security")) |sec_val| {
-            const sec_map = sec_val.asMap("security", null) catch return error.InvalidManifest;
+            const sec_map = sec_val.asMap("security", where) catch return error.InvalidManifest;
+            notePlace(where, root_map, "security", "");
             m.security_policy = try SecurityPolicy.parseFromMap(allocator, sec_map);
         }
 
-        if (root_map.getOptionalList("endpoints", null) catch return error.InvalidEndpoint) |eps| {
+        if (root_map.getOptionalList("endpoints", where) catch return error.InvalidEndpoint) |eps| {
+            notePlace(where, root_map, "endpoints", VALUE_NOT_ALLOWED);
             for (eps) |item| {
                 const ep_s = item.asString("endpoints", null) catch return error.InvalidEndpoint;
                 if (!isSafeEndpointName(ep_s)) return error.InvalidEndpoint;
@@ -2206,17 +2224,19 @@ pub const Manifest = struct {
             }
         }
 
-        if (root_map.getOptionalMap("entrypoints", null) catch return error.InvalidEntrypoint) |ep_map| {
+        if (root_map.getOptionalMap("entrypoints", where) catch return error.InvalidEntrypoint) |ep_map| {
+            notePlace(where, root_map, "entrypoints", "");
             try parseEntrypointsMap(allocator, ep_map, &m.entrypoints);
         }
 
-        if (root_map.getOptionalMap("bin", null) catch return error.InvalidManifest) |bin_map| {
+        if (root_map.getOptionalMap("bin", where) catch return error.InvalidManifest) |bin_map| {
             var bit = bin_map.entries.iterator();
             while (bit.next()) |kv| {
                 const cmd_name = kv.key_ptr.*;
+                notePlace(where, bin_map, cmd_name, "this name or path is not allowed");
                 if (!isSafeName(cmd_name) or isReservedBinName(cmd_name)) return error.InvalidManifest;
                 if (m.bin.contains(cmd_name)) return error.InvalidManifest;
-                const rel_path = kv.value_ptr.asString(cmd_name, null) catch return error.InvalidManifest;
+                const rel_path = kv.value_ptr.asString(cmd_name, where) catch return error.InvalidManifest;
                 if (!isSafeRelPath(rel_path)) return error.InvalidManifest;
                 const k_dup = try allocator.dupe(u8, cmd_name);
                 errdefer allocator.free(k_dup);
@@ -2226,15 +2246,16 @@ pub const Manifest = struct {
             }
         }
 
-        if (root_map.getOptionalMap("scripts", null) catch return error.InvalidManifest) |sc| {
+        if (root_map.getOptionalMap("scripts", where) catch return error.InvalidManifest) |sc| {
             var it = sc.entries.iterator();
             while (it.next()) |kv| {
                 if (std.mem.eql(u8, kv.key_ptr.*, "build")) {
+                    notePlace(where, sc, "build", VALUE_NOT_ALLOWED);
                     if (m.build_script) |*old| old.deinit(allocator);
                     m.build_script = try BuildSpec.parseFromNode(allocator, kv.value_ptr, "build");
                     continue;
                 }
-                const cmd = kv.value_ptr.asString(kv.key_ptr.*, null) catch return error.InvalidManifest;
+                const cmd = kv.value_ptr.asString(kv.key_ptr.*, where) catch return error.InvalidManifest;
                 const sn = try allocator.dupe(u8, kv.key_ptr.*);
                 errdefer allocator.free(sn);
                 const sc_cmd = try allocator.dupe(u8, cmd);
@@ -2244,26 +2265,27 @@ pub const Manifest = struct {
         }
 
         for (DepKind.ALL) |kind| {
-            try m.parseDepSection(allocator, root_map, kind.sectionPrefix(), kind, dep_keys);
+            try m.parseDepSection(allocator, root_map, kind.sectionPrefix(), kind, dep_keys, where);
         }
-        try m.parseDepSection(allocator, root_map, "dependencies", .asset, dep_keys);
+        try m.parseDepSection(allocator, root_map, "dependencies", .asset, dep_keys, where);
 
         return m;
     }
 
-    fn parseDepSection(self: *Manifest, allocator: Allocator, root_map: *const qsyaml.Map, key: []const u8, kind: DepKind, dep_keys: []const []const u8) !void {
-        const tbl = (root_map.getOptionalMap(key, null) catch return error.InvalidManifest) orelse return;
+    fn parseDepSection(self: *Manifest, allocator: Allocator, root_map: *const qsyaml.Map, key: []const u8, kind: DepKind, dep_keys: []const []const u8, where: *qsyaml.Diagnostic) !void {
+        const tbl = (root_map.getOptionalMap(key, where) catch return error.InvalidManifest) orelse return;
         var ent_it = tbl.entries.iterator();
         while (ent_it.next()) |ekv| {
+            notePlace(where, tbl, ekv.key_ptr.*, "");
             switch (ekv.value_ptr.*) {
                 .scalar => {
-                    const shorthand = ekv.value_ptr.asString(ekv.key_ptr.*, null) catch return error.InvalidManifest;
+                    const shorthand = ekv.value_ptr.asString(ekv.key_ptr.*, where) catch return error.InvalidManifest;
                     var dep = try parseShorthandSpec(allocator, shorthand, ekv.key_ptr.*, kind);
                     errdefer dep.deinit(allocator);
                     try self.addDep(allocator, dep);
                 },
                 .map => |*dmap| {
-                    var dep = try parseDepFromMap(allocator, ekv.key_ptr.*, kind, dmap, dep_keys);
+                    var dep = try parseDepFromMap(allocator, ekv.key_ptr.*, kind, dmap, dep_keys, where);
                     errdefer dep.deinit(allocator);
                     try self.addDep(allocator, dep);
                 },
@@ -2644,24 +2666,28 @@ fn parseDepFromMap(
     default_kind: DepKind,
     entries: *const qsyaml.Map,
     allowed_keys: []const []const u8,
+    where: *qsyaml.Diagnostic,
 ) !DepSpec {
     if (isGitMetadataSegment(name)) {
         std.debug.print("qpk: refusing dependency '{s}': git metadata name is not allowed\n", .{name});
         return error.GitMetadataPath;
     }
     if (!isSafeName(name)) return error.InvalidName;
-    entries.expectOnly(allowed_keys, null) catch return error.InvalidManifest;
+    entries.expectOnly(allowed_keys, where) catch return error.InvalidManifest;
     if (entries.get("target") != null) {
         std.debug.print(
-            "qpk: dependency '{s}': `target:` on a dependency is not supported: qpk installs every dependency for the backend; put device-specific choices in a recipe (`recipes/<backend>/<device>.yaml`)\n",
+            "qpk: dependency '{s}': `target:` on a dependency is not supported: every dependency is installed for the backend; put device-specific choices in a recipe (`recipes/<backend>/<device>.yaml`)\n",
             .{name},
         );
         return error.DependencyTargetUnsupported;
     }
 
     var kind = default_kind;
-    if (entries.getOptionalString("kind", null) catch return error.InvalidManifest) |ks| {
-        kind = DepKind.fromString(ks) orelse return error.InvalidManifest;
+    if (entries.getOptionalString("kind", where) catch return error.InvalidManifest) |ks| {
+        kind = DepKind.fromString(ks) orelse {
+            notePlace(where, entries, "kind", VALUE_NOT_ALLOWED);
+            return error.InvalidManifest;
+        };
     }
 
     var from_shorthand = false;
@@ -2678,6 +2704,7 @@ fn parseDepFromMap(
                 from_shorthand = true;
                 break :blk_init try parseShorthandSpec(a, ss, name, kind);
             }
+            notePlace(where, entries, "source", VALUE_NOT_ALLOWED);
             return error.InvalidSource;
         } else if (entries.get("path") != null) {
             break :blk_init .{
@@ -2701,14 +2728,14 @@ fn parseDepFromMap(
     };
     errdefer dep.deinit(a);
 
-    if (entries.getOptionalString("repo", null) catch return error.InvalidManifest) |s| {
+    if (entries.getOptionalString("repo", where) catch return error.InvalidManifest) |s| {
         const split = try splitSubdir(s, 0);
         try setOptDup(a, &dep.repo, split.base);
         if (split.subdir) |sd| {
             try setOptDup(a, &dep.subdir, sd);
         }
     }
-    if (entries.getOptionalString("url", null) catch return error.InvalidManifest) |s| {
+    if (entries.getOptionalString("url", where) catch return error.InvalidManifest) |s| {
         const start_pos = if (std.mem.indexOf(u8, s, "://")) |si|
             (std.mem.indexOfScalarPos(u8, s, si + 3, '/') orelse s.len)
         else
@@ -2719,7 +2746,7 @@ fn parseDepFromMap(
             try setOptDup(a, &dep.subdir, sd);
         }
     }
-    if (entries.getOptionalString("path", null) catch return error.InvalidManifest) |s| try setOptDup(a, &dep.path, s);
+    if (entries.getOptionalString("path", where) catch return error.InvalidManifest) |s| try setOptDup(a, &dep.path, s);
     if (entries.getOptionalString("subdir", null) catch return error.InvalidSubdir) |s| {
         if (!isSafeSubdir(s)) return error.InvalidSubdir;
         try setOptDup(a, &dep.subdir, s);
@@ -2728,7 +2755,7 @@ fn parseDepFromMap(
     const explicit_tag = entries.getOptionalString("tag", null) catch return error.InvalidVersion;
     const explicit_rev = entries.getOptionalString("rev", null) catch return error.InvalidVersion;
     try applyExplicitSelectors(a, &dep.version, &dep.rev, &dep.ref_from_default, explicit_version, explicit_tag, explicit_rev);
-    if (entries.getOptionalString("sha256", null) catch return error.InvalidManifest) |s| try setOptDup(a, &dep.sha256, s);
+    if (entries.getOptionalString("sha256", where) catch return error.InvalidManifest) |s| try setOptDup(a, &dep.sha256, s);
     if (entries.get("build")) |bnode| {
         const parsed_build = try BuildSpec.parseFromNode(a, bnode, "build");
         if (dep.build_cmd) |*old| old.deinit(a);
@@ -2737,7 +2764,7 @@ fn parseDepFromMap(
     if (entries.getOptionalMap("limits", null) catch return error.InvalidLimits) |lim_map| {
         dep.archive_limits = try parseDepLimitsFromMap(lim_map);
     }
-    if (entries.getOptionalBool("optional", null) catch return error.InvalidManifest) |opt_v| {
+    if (entries.getOptionalBool("optional", where) catch return error.InvalidManifest) |opt_v| {
         if (opt_v and dep.kind != .weight) {
             std.debug.print("qpk: 'optional: true' is only supported on weights dependencies (got '{s}' on '{s}')\n", .{
                 dep.kind.sectionPrefix(),
@@ -2747,7 +2774,7 @@ fn parseDepFromMap(
         }
         dep.optional = opt_v;
     }
-    if (entries.getOptionalBool("source_only", null) catch return error.InvalidManifest) |so_v| {
+    if (entries.getOptionalBool("source_only", where) catch return error.InvalidManifest) |so_v| {
         if (so_v and dep.kind != .lib and dep.kind != .kernel) {
             std.debug.print("qpk: 'source_only: true' is only supported on libs and kernels dependencies (got '{s}' on '{s}')\n", .{
                 dep.kind.sectionPrefix(),
@@ -2757,7 +2784,7 @@ fn parseDepFromMap(
         }
         dep.source_only = so_v;
     }
-    if (entries.getOptionalString("files_from", null) catch return error.InvalidManifest) |folder| {
+    if (entries.getOptionalString("files_from", where) catch return error.InvalidManifest) |folder| {
         if (!isSafeSubdir(folder)) return error.InvalidManifest;
         try setOptDup(a, &dep.files_from, folder);
     }
@@ -2766,16 +2793,19 @@ fn parseDepFromMap(
             switch (sz_node.*) {
                 .scalar => |sc| {
                     if (sc.style == .plain and isPlainAsciiDigits(sc.text)) {
-                        const bytes = sz_node.asInt(u64, "size", null) catch return error.InvalidManifest;
+                        const bytes = sz_node.asInt(u64, "size", where) catch return error.InvalidManifest;
                         if (bytes == 0) return error.InvalidManifest;
                         const formatted = try formatHumanSizeAlloc(a, bytes);
                         if (dep.size) |old| a.free(old);
                         dep.size = formatted;
                         dep.size_bytes = bytes;
                     } else {
-                        const sz_str = sz_node.asString("size", null) catch return error.InvalidManifest;
+                        const sz_str = sz_node.asString("size", where) catch return error.InvalidManifest;
                         const trimmed = std.mem.trim(u8, sz_str, " ");
-                        if (!isValidSizeDisplay(trimmed)) return error.InvalidManifest;
+                        if (!isValidSizeDisplay(trimmed)) {
+                            notePlace(where, entries, "size", VALUE_NOT_ALLOWED);
+                            return error.InvalidManifest;
+                        }
                         try setOptDup(a, &dep.size, trimmed);
                         dep.size_bytes = null;
                     }
@@ -2784,10 +2814,10 @@ fn parseDepFromMap(
             }
         }
     }
-    if (entries.getOptionalString("citation", null) catch return error.InvalidManifest) |s| {
+    if (entries.getOptionalString("citation", where) catch return error.InvalidManifest) |s| {
         try setOptDup(a, &dep.citation, s);
     }
-    if (entries.getOptionalString("bibtex", null) catch return error.InvalidManifest) |s| {
+    if (entries.getOptionalString("bibtex", where) catch return error.InvalidManifest) |s| {
         try setOptDup(a, &dep.bibtex, s);
     }
     if (entries.getOptionalList("endpoints", null) catch return error.InvalidEndpoint) |arr| {
@@ -2818,7 +2848,7 @@ fn parseDepFromMap(
     if (entries.get("files")) |files_node| {
         switch (files_node.*) {
             .list => {
-                const arr = files_node.asList("files", null) catch return error.InvalidManifest;
+                const arr = files_node.asList("files", where) catch return error.InvalidManifest;
                 try replaceFiles(a, arr, &dep.files);
             },
             .map => |*fmap| {
@@ -2830,7 +2860,9 @@ fn parseDepFromMap(
                     for (dep.pinned_files.items) |*pf| pf.deinit(a);
                     dep.pinned_files.clearRetainingCapacity();
                 }
-                try parsePinnedFilesMap(a, fmap, &dep.pinned_files);
+                const entry_place = where.*;
+                try parsePinnedFilesMap(a, fmap, &dep.pinned_files, where);
+                where.* = entry_place;
             },
             else => return error.InvalidManifest,
         }
@@ -2905,10 +2937,11 @@ fn parseLowerSha256(raw: []const u8) error{InvalidSha256}![64]u8 {
 
 const PINNED_FILE_EXTRA_KEYS = [_][]const u8{ "source", "sha256", "path" };
 
-fn parsePinnedFilesMap(a: Allocator, fmap: *const qsyaml.Map, dst: *std.ArrayListUnmanaged(PinnedFile)) !void {
+fn parsePinnedFilesMap(a: Allocator, fmap: *const qsyaml.Map, dst: *std.ArrayListUnmanaged(PinnedFile), where: *qsyaml.Diagnostic) !void {
     var it = fmap.entries.iterator();
     while (it.next()) |kv| {
         const dest_raw = kv.key_ptr.*;
+        notePlace(where, fmap, dest_raw, "");
         if (!isSafePinnedFilePath(dest_raw)) return error.InvalidManifest;
         for (dst.items) |existing| {
             if (pinnedPathsOverlap(existing.dest, dest_raw)) return error.InvalidManifest;
@@ -2916,7 +2949,7 @@ fn parsePinnedFilesMap(a: Allocator, fmap: *const qsyaml.Map, dst: *std.ArrayLis
 
         switch (kv.value_ptr.*) {
             .scalar => {
-                const sha_raw = kv.value_ptr.asString("files", null) catch return error.InvalidManifest;
+                const sha_raw = kv.value_ptr.asString("files", where) catch return error.InvalidManifest;
                 const sha_lo = parseLowerSha256(sha_raw) catch return error.InvalidSha256;
                 const dest_dup = try a.dupe(u8, dest_raw);
                 errdefer a.free(dest_dup);
@@ -2926,11 +2959,11 @@ fn parsePinnedFilesMap(a: Allocator, fmap: *const qsyaml.Map, dst: *std.ArrayLis
                 });
             },
             .map => |*em| {
-                em.expectOnly(&PINNED_FILE_EXTRA_KEYS, null) catch return error.InvalidManifest;
-                const src_raw = em.getString("source", null) catch return error.InvalidManifest;
-                const sha_raw = em.getString("sha256", null) catch return error.InvalidManifest;
+                em.expectOnly(&PINNED_FILE_EXTRA_KEYS, where) catch return error.InvalidManifest;
+                const src_raw = em.getString("source", where) catch return error.InvalidManifest;
+                const sha_raw = em.getString("sha256", where) catch return error.InvalidManifest;
                 const sha_lo = parseLowerSha256(sha_raw) catch return error.InvalidSha256;
-                const src_path_opt = em.getOptionalString("path", null) catch return error.InvalidManifest;
+                const src_path_opt = em.getOptionalString("path", where) catch return error.InvalidManifest;
                 if (src_path_opt) |sp| {
                     if (!isSafePinnedFilePath(sp)) return error.InvalidManifest;
                 }
@@ -3810,15 +3843,15 @@ pub fn validContentPin(value: []const u8) bool {
 }
 
 /// Validates that a locked entry for a remote source carries an immutable full commit SHA.
-pub fn validateLockedCommit(entry: *const LockEntry) error{UnpinnedLockEntry}!void {
+fn validateLockedCommit(entry: *const LockEntry, scope: ?command_text.Scope) error{UnpinnedLockEntry}!void {
     switch (entry.source) {
         .github, .git, .hf => {
             const commit = entry.commit orelse {
-                std.debug.print("qpk: locked dependency '{s}' is missing a full commit SHA; run `qpk lock` to refresh {s}\n", .{ entry.name, LOCK_FILE });
+                std.debug.print("qpk: locked dependency '{s}' is missing a full commit SHA; run {f} to refresh {s}\n", .{ entry.name, command_text.text(scope, &.{.{ .id = .lock }}), LOCK_FILE });
                 return error.UnpinnedLockEntry;
             };
             if (!isFullCommitSha(commit)) {
-                std.debug.print("qpk: locked dependency '{s}' has non-immutable commit '{s}'; run `qpk lock` to refresh {s}\n", .{ entry.name, commit, LOCK_FILE });
+                std.debug.print("qpk: locked dependency '{s}' has non-immutable commit '{s}'; run {f} to refresh {s}\n", .{ entry.name, commit, command_text.text(scope, &.{.{ .id = .lock }}), LOCK_FILE });
                 return error.UnpinnedLockEntry;
             }
         },
@@ -3831,13 +3864,13 @@ pub fn validateLockedCommit(entry: *const LockEntry) error{UnpinnedLockEntry}!vo
 /// remote sources (`.github`, `.git`, `.hf`). Returns the 64-hex tree digest slice.
 /// On Lock v5 `entry.sha256` mirrors `prepared_sha256`; on legacy Lock v4 it holds the v4
 /// on-disk `sha256` so read-only `qpk licenses` and `qpk notices` verify v4 built trees cleanly.
-pub fn validateLockedPin(entry: *const LockEntry) error{ LegacyDigest, UnsupportedDigestAlgorithm, InvalidLockfile, UnpinnedLockEntry }![]const u8 {
-    const hex = try requireTreeDigestV2(entry.sha256, entry.name);
-    try validateLockedCommit(entry);
+pub fn validateLockedPin(entry: *const LockEntry, scope: ?command_text.Scope) error{ LegacyDigest, UnsupportedDigestAlgorithm, InvalidLockfile, UnpinnedLockEntry }![]const u8 {
+    const hex = try requireTreeDigestV2(entry.sha256, entry.name, scope);
+    try validateLockedCommit(entry, scope);
     return hex;
 }
 
-pub fn parseTreeDigest(raw: []const u8) error{ UnsupportedDigestAlgorithm, InvalidLockfile }!TreeDigest {
+pub fn parseTreeDigest(raw: []const u8, scope: ?command_text.Scope) error{ UnsupportedDigestAlgorithm, InvalidLockfile }!TreeDigest {
     if (std.mem.indexOfScalar(u8, raw, ':')) |colon| {
         const algo = raw[0..colon];
         const hex = raw[colon + 1 ..];
@@ -3850,8 +3883,8 @@ pub fn parseTreeDigest(raw: []const u8) error{ UnsupportedDigestAlgorithm, Inval
             return .{ .algo = .v1_legacy, .hex = hex };
         }
         std.debug.print(
-            "qpk: unsupported tree digest algorithm '{s}'; run `rm quickpack.lock && qpk lock` to refresh to {s}\n",
-            .{ algo, TREE_DIGEST_ALGO },
+            "qpk: unsupported tree digest algorithm '{s}' in {s}; remove that file and run {f} to refresh to {s}\n",
+            .{ algo, LOCK_FILE, command_text.text(scope, &.{.{ .id = .lock }}), TREE_DIGEST_ALGO },
         );
         return error.UnsupportedDigestAlgorithm;
     }
@@ -3863,12 +3896,12 @@ pub fn formatTreeDigestV2(a: Allocator, hex: []const u8) ![]u8 {
     return std.fmt.allocPrint(a, "{s}{s}", .{ TREE_DIGEST_PREFIX, hex });
 }
 
-pub fn requireTreeDigestV2(raw: []const u8, pkg_name: []const u8) error{ LegacyDigest, UnsupportedDigestAlgorithm, InvalidLockfile }![]const u8 {
-    const td = try parseTreeDigest(raw);
+pub fn requireTreeDigestV2(raw: []const u8, pkg_name: []const u8, scope: ?command_text.Scope) error{ LegacyDigest, UnsupportedDigestAlgorithm, InvalidLockfile }![]const u8 {
+    const td = try parseTreeDigest(raw, scope);
     if (td.algo != .sha256_tree_v2) {
         std.debug.print(
-            "qpk: legacy v1 tree digest for '{s}'; run `qpk lock` to refresh quickpack.lock to {s}\n",
-            .{ pkg_name, TREE_DIGEST_ALGO },
+            "qpk: legacy v1 tree digest for '{s}'; run {f} to refresh quickpack.lock to {s}\n",
+            .{ pkg_name, command_text.text(scope, &.{.{ .id = .lock }}), TREE_DIGEST_ALGO },
         );
         return error.LegacyDigest;
     }
@@ -3877,6 +3910,8 @@ pub fn requireTreeDigestV2(raw: []const u8, pkg_name: []const u8) error{ LegacyD
 
 /// Where reading `quickpack.lock` stopped, for the message of `lock_reader.zig`.
 pub const LockDiagnostic = struct {
+    /// Whose lock it is, for the commands in a message; null: the caller does not know.
+    scope: ?command_text.Scope,
     /// The line and the key. Line 0: only the entry is known, not the line in it.
     at: qsyaml.Diagnostic = .{},
     /// The first line of the section or the package that was read last.
@@ -3898,13 +3933,33 @@ pub const LockDiagnostic = struct {
     }
 };
 
-/// Notes that the value of `key` in `tbl` is wrong, for a value that YAML itself accepts.
-fn noteLockValue(diag: *qsyaml.Diagnostic, tbl: *const qsyaml.Map, key: []const u8) void {
+const VALUE_NOT_ALLOWED = "this value is not allowed";
+
+/// Makes `diag` point at `key` in `tbl`.
+fn notePlace(diag: *qsyaml.Diagnostic, tbl: *const qsyaml.Map, key: []const u8, detail: []const u8) void {
     const span: qsyaml.Span = if (tbl.entries.getIndex(key)) |i| tbl.keySpanAt(i) else .{ .line = tbl.line, .col = tbl.col };
-    diag.* = .{ .line = span.line, .col = span.col, .has_key = true, .detail = "this value is not allowed" };
+    diag.* = .{ .line = span.line, .col = span.col, .has_key = true, .detail = detail };
     diag.key_len = @min(key.len, diag.key_buf.len);
     @memcpy(diag.key_buf[0..diag.key_len], key[0..diag.key_len]);
 }
+
+/// Notes that the value of `key` in `tbl` is wrong, for a value that YAML itself accepts.
+fn noteLockValue(diag: *qsyaml.Diagnostic, tbl: *const qsyaml.Map, key: []const u8) void {
+    notePlace(diag, tbl, key, VALUE_NOT_ALLOWED);
+}
+
+/// The end of a message about a manifest that qpk cannot read: `: line 4, key 'pathh': unknown key`.
+/// Nothing if the place is not known.
+pub const ManifestPlace = struct {
+    at: *const qsyaml.Diagnostic,
+
+    pub fn format(self: ManifestPlace, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.at.line == 0) return;
+        try w.print(": line {d}", .{self.at.line});
+        if (self.at.keyName()) |key| try w.print(", key '{f}'", .{ScreenText{ .text = key }});
+        if (self.at.detail.len > 0) try w.print(": {s}", .{self.at.detail});
+    }
+};
 
 fn badLockValue(diag: *qsyaml.Diagnostic, tbl: *const qsyaml.Map, key: []const u8) error{InvalidLockfile} {
     noteLockValue(diag, tbl, key);
@@ -3917,9 +3972,10 @@ fn optionalLockDigest(a: Allocator, tbl: *const qsyaml.Map, key: []const u8, dia
     return try a.dupe(u8, digest);
 }
 
-fn optionalTreeDigest(a: Allocator, tbl: *const qsyaml.Map, key: []const u8, diag: *qsyaml.Diagnostic) !?[]u8 {
+fn optionalTreeDigest(a: Allocator, tbl: *const qsyaml.Map, key: []const u8, lock_diag: *LockDiagnostic) !?[]u8 {
+    const diag = &lock_diag.at;
     const digest = (tbl.getOptionalString(key, diag) catch return error.InvalidLockfile) orelse return null;
-    _ = parseTreeDigest(digest) catch |err| return if (err == error.InvalidLockfile) badLockValue(diag, tbl, key) else err;
+    _ = parseTreeDigest(digest, lock_diag.scope) catch |err| return if (err == error.InvalidLockfile) badLockValue(diag, tbl, key) else err;
     return try a.dupe(u8, digest);
 }
 
@@ -4299,12 +4355,12 @@ pub fn validateLockEntries(a: Allocator, entries: []const LockEntry, strict: boo
     }
     for (entries) |e| {
         if (!isSafeName(e.name)) return error.InvalidLockfile;
-        _ = try parseTreeDigest(e.sha256);
+        _ = try parseTreeDigest(e.sha256, null);
         if (e.source_sha256) |digest| {
-            _ = try parseTreeDigest(digest);
+            _ = try parseTreeDigest(digest, null);
         }
         if (e.prepared_sha256) |digest| {
-            _ = try parseTreeDigest(digest);
+            _ = try parseTreeDigest(digest, null);
         }
         for (e.patches.items) |patch| {
             if (!validDigest(patch.sha256)) return error.InvalidLockfile;
@@ -4377,7 +4433,8 @@ fn lockFieldFault(e: *const LockEntry) ?LockFieldFault {
         return .{ .field = "archive_name", .rule = "is missing, but `archive_kind` is source" };
     }
     const location_fits = switch (e.source) {
-        .github, .git => std.mem.startsWith(u8, e.resolved, "git+"),
+        .github => std.mem.startsWith(u8, e.resolved, "git+https://github.com/") and extractGithubSlug(e.resolved) != null,
+        .git => std.mem.startsWith(u8, e.resolved, "git+"),
         .hf => std.mem.startsWith(u8, e.resolved, "hf://"),
         .path => std.mem.startsWith(u8, e.resolved, "path:"),
         .url => isSafeGitUrl(e.resolved),
@@ -4486,7 +4543,7 @@ fn parsePackagesMap(
                 const pp = pm.getString("path", diag) catch return error.InvalidLockfile;
                 const safe = if (schema == .v4 or schema == .v5) isSafeSubdir(pp) else isSafePatchSourcePath(pp);
                 if (!safe) {
-                    std.debug.print("qpk: {s}: the path of a patch of '{s}' is not allowed; rename the patch file, write its new path into quickpack.yaml and into quickpack.lock, and run `qpk lock`\n", .{ LOCK_FILE, name });
+                    std.debug.print("qpk: {s}: the path of a patch of '{s}' is not allowed; rename the patch file, write its new path into quickpack.yaml and into quickpack.lock, and run {f}\n", .{ LOCK_FILE, name, command_text.text(lock_diag.scope, &.{.{ .id = .lock }}) });
                     return error.InvalidPatch;
                 }
                 const ps = pm.getString("sha256", diag) catch return error.InvalidLockfile;
@@ -4509,9 +4566,9 @@ fn parsePackagesMap(
         defer allocator.free(ip_want);
         if (!std.mem.eql(u8, ip_want, ip_given)) return badLockValue(diag, tbl, "install_path");
 
-        const source_digest = try optionalTreeDigest(allocator, tbl, "source_sha256", diag);
+        const source_digest = try optionalTreeDigest(allocator, tbl, "source_sha256", lock_diag);
         errdefer if (source_digest) |digest| allocator.free(digest);
-        var prepared_digest = try optionalTreeDigest(allocator, tbl, "prepared_sha256", diag);
+        var prepared_digest = try optionalTreeDigest(allocator, tbl, "prepared_sha256", lock_diag);
         errdefer if (prepared_digest) |digest| allocator.free(digest);
 
         const s_d: []u8 = if (schema == .v5) blk_v5: {
@@ -4519,7 +4576,7 @@ fn parsePackagesMap(
             break :blk_v5 try allocator.dupe(u8, pd);
         } else blk_old: {
             const raw_s = tbl.getString("sha256", diag) catch return error.InvalidLockfile;
-            _ = try parseTreeDigest(raw_s);
+            _ = try parseTreeDigest(raw_s, lock_diag.scope);
             if (schema == .v4 and prepared_digest == null) {
                 prepared_digest = try allocator.dupe(u8, raw_s);
             }
@@ -4962,6 +5019,18 @@ pub const LockSection = struct {
         return null;
     }
 
+    /// The installed weight pack that names the weight `name` as its dependency, for example a table
+    /// that several packs share. Null if none does.
+    pub fn weightPackThatNeeds(self: *const LockSection, name: []const u8) ?[]const u8 {
+        const entry = self.findEntry(name) orelse return null;
+        if (entry.kind != .weight) return null;
+        for (entry.edges.items) |edge| {
+            const requester = self.findEntry(edge.from) orelse continue;
+            if (requester.kind == .weight) return requester.name;
+        }
+        return null;
+    }
+
     /// Computes the per-section Lock v4 resolution fingerprint (`"qpk-resolution-v4"`),
     /// binding the serialized manifest (including canonical `target:` predicates), `section_key`,
     /// build mode, recipe/adapter digests, and this section's canonical package graph.
@@ -5004,6 +5073,27 @@ pub const LockSection = struct {
         m: *Manifest,
         project_dir_fd: fsopen.Fd,
     ) ![32]u8 {
+        return prepareInputs(m, struct {
+            a: Allocator,
+            fd: fsopen.Fd,
+
+            fn recipeSha256(self: @This(), path: []const u8) ![64]u8 {
+                var src = patchsrc.readWithMax(self.a, self.fd, path, adapter.adapter_max_bytes) catch |err| switch (err) {
+                    patchsrc.Error.OutOfMemory => return error.OutOfMemory,
+                    patchsrc.Error.PathEscape => return error.PathEscape,
+                    patchsrc.Error.NotRegular => return fsopen.Error.NotRegular,
+                    patchsrc.Error.TooLarge => return fsopen.Error.TooLarge,
+                    patchsrc.Error.NotFound => return fsopen.Error.NotFound,
+                    else => return error.InvalidAdapter,
+                };
+                defer src.deinit(self.a);
+                return src.sha256;
+            }
+        }{ .a = m.allocator, .fd = project_dir_fd });
+    }
+
+    /// `prepareInputsInDir` with the digest of each recipe file from `files.recipeSha256(path)`.
+    pub fn prepareInputs(m: *Manifest, files: anytype) ![32]u8 {
         std.mem.sort(DepSpec, m.deps.items, {}, struct {
             fn less(_: void, lhs: DepSpec, rhs: DepSpec) bool {
                 return std.mem.lessThan(u8, lhs.name, rhs.name);
@@ -5014,16 +5104,8 @@ pub const LockSection = struct {
         for (m.deps.items, 0..) |d, i| {
             if (i > 0 and std.mem.eql(u8, d.name, m.deps.items[i - 1].name)) return error.DuplicateDependency;
             if (d.adapter_recipe) |path| {
-                var src = patchsrc.readWithMax(m.allocator, project_dir_fd, path, adapter.adapter_max_bytes) catch |err| switch (err) {
-                    patchsrc.Error.OutOfMemory => return error.OutOfMemory,
-                    patchsrc.Error.PathEscape => return error.PathEscape,
-                    patchsrc.Error.NotRegular => return fsopen.Error.NotRegular,
-                    patchsrc.Error.TooLarge => return fsopen.Error.TooLarge,
-                    patchsrc.Error.NotFound => return fsopen.Error.NotFound,
-                    else => return error.InvalidAdapter,
-                };
-                defer src.deinit(m.allocator);
-                hash.update(&src.sha256);
+                const recipe = try files.recipeSha256(path);
+                hash.update(&recipe);
             }
         }
         var digest: [32]u8 = undefined;
@@ -5048,13 +5130,22 @@ pub const LockSection = struct {
         project_dir_fd: fsopen.Fd,
         fixed_builds: ?bool,
     ) !?SectionFingerprintMatch {
+        if (self.resolution == null) return error.IncompleteResolution;
+        if (fixed_builds) |fb| {
+            if (fb != self.buildMode().allowsBuilds()) return null;
+        }
+        return self.matchFingerprint(a, m, try prepareInputsInDir(m, project_dir_fd));
+    }
+
+    /// Checks `resolution` against `m` and `inputs`, the digest of its recipe files.
+    pub fn matchFingerprint(
+        self: *const LockSection,
+        a: Allocator,
+        m: *const Manifest,
+        inputs: [32]u8,
+    ) !?SectionFingerprintMatch {
         const locked = self.resolution orelse return error.IncompleteResolution;
         const sec_builds = self.buildMode().allowsBuilds();
-        if (fixed_builds) |fb| {
-            if (fb != sec_builds) return null;
-        }
-
-        const inputs = try prepareInputsInDir(m, project_dir_fd);
         for ([_]bool{ true, false }) |sort_lists| {
             const candidate = try self.fingerprintOrder(a, m, sec_builds, inputs, sort_lists);
             if (std.mem.eql(u8, &locked, &candidate)) {
@@ -5067,6 +5158,42 @@ pub const LockSection = struct {
             }
         }
         return null;
+    }
+
+    /// Writes the section as it stands in quickpack.lock.
+    fn write(self: *const LockSection, a: Allocator, w: *std.Io.Writer) !void {
+        try w.writeAll("  ");
+        try qsyaml.writeScalar(w, self.key);
+        try w.writeAll(":\n    backend: ");
+        try qsyaml.writeScalar(w, self.backend);
+        try w.writeAll("\n    os: ");
+        try qsyaml.writeScalar(w, self.os);
+        try w.writeAll("\n    arch: ");
+        try qsyaml.writeScalar(w, self.arch);
+        try w.writeByte('\n');
+        if (self.provided_backends.items.len > 0) {
+            try w.writeAll("    provided_backends:\n");
+            try writeStringList(w, a, self.provided_backends.items, true);
+        }
+        try w.print("    build_mode: {s}\n", .{self.buildMode().asString()});
+        if (self.resolution) |res| {
+            try w.print("    resolution: \"{s}\"\n", .{&res});
+        } else {
+            try w.writeAll("    resolution: null\n");
+        }
+        try writePackagesMap(w, a, self.entries.items, "    ");
+    }
+
+    /// The digest of the text that qpk writes for this section. Quoting and line ends in the file do
+    /// not matter.
+    pub fn sha256(self: *const LockSection, a: Allocator) ![64]u8 {
+        var aw: std.Io.Writer.Allocating = .init(a);
+        defer aw.deinit();
+        self.write(a, &aw.writer) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+            else => return err,
+        };
+        return fsopen.sha256BytesHex(aw.written());
     }
 
     pub fn validate(self: *const LockSection, a: Allocator) !void {
@@ -5266,7 +5393,7 @@ pub const Lockfile = struct {
     }
 
     pub fn decodeForReader(allocator: Allocator, text: []const u8) !Lockfile {
-        var lock_diag: LockDiagnostic = .{};
+        var lock_diag: LockDiagnostic = .{ .scope = null };
         return decodeForReaderPolicy(allocator, text, false, &lock_diag);
     }
 
@@ -5430,26 +5557,7 @@ pub const Lockfile = struct {
                 std.debug.print("qpk: cannot write {s}: '{s}' of '{s}' {s}\n", .{ LOCK_FILE, fault.field, e.name, fault.rule });
                 return error.InvalidLockfile;
             };
-            try w.writeAll("  ");
-            try qsyaml.writeScalar(w, sec.key);
-            try w.writeAll(":\n    backend: ");
-            try qsyaml.writeScalar(w, sec.backend);
-            try w.writeAll("\n    os: ");
-            try qsyaml.writeScalar(w, sec.os);
-            try w.writeAll("\n    arch: ");
-            try qsyaml.writeScalar(w, sec.arch);
-            try w.writeByte('\n');
-            if (sec.provided_backends.items.len > 0) {
-                try w.writeAll("    provided_backends:\n");
-                try writeStringList(w, allocator, sec.provided_backends.items, true);
-            }
-            try w.print("    build_mode: {s}\n", .{sec.buildMode().asString()});
-            if (sec.resolution) |res| {
-                try w.print("    resolution: \"{s}\"\n", .{&res});
-            } else {
-                try w.writeAll("    resolution: null\n");
-            }
-            try writePackagesMap(w, allocator, sec.entries.items, "    ");
+            try sec.write(allocator, w);
         }
         return aw.toOwnedSlice();
     }
@@ -5533,6 +5641,41 @@ test "Q1 rejects unsupported schemas and incomplete locks" {
     try std.testing.expectError(error.InvalidManifest, Manifest.parseFromYaml(a, "schema: 9\n"));
 }
 
+test "an error in a manifest names the line and the key (#2090)" {
+    const a = std.testing.allocator;
+    const head = "package:\n  name: demo\n";
+    const sha: [64]u8 = @splat('a');
+    for ([_][2][]const u8{
+        .{ head ++ "future_field: true\n", ": line 3, key 'future_field': unknown key" },
+        .{ head ++ "  licence: MIT\n", ": line 3, key 'licence': unknown key" },
+        .{ head ++ "libs:\n  a:\n    pathh: ./a\n", ": line 5, key 'pathh': unknown key" },
+        .{ head ++ "libs:\n  a:\n    kind: libz\n", ": line 5, key 'kind': this value is not allowed" },
+        .{ head ++ "libs:\n  a:\n    source: gitlab\n", ": line 5, key 'source': this value is not allowed" },
+        .{ head ++ "libs:\n  a: path:./a\n  b:\n    path: ./b\n    subdir: ../c\n", ": line 5, key 'b'" },
+        // `models:` is read before `libs:`, so the entry in `libs:` is the second one with this name.
+        .{ head ++ "libs:\n  a: path:./a\nmodels:\n  a: path:./b\n", ": line 4, key 'a'" },
+        .{ head ++ "scripts:\n  build: 123\n", ": line 4, key 'build': this value is not allowed" },
+        .{ head ++ "bin:\n  tool: ../tool\n", ": line 4, key 'tool': this name or path is not allowed" },
+        .{ head ++ "weights:\n  w:\n    source: hf://acme/w\n    files:\n      ../x: " ++ sha ++ "\n", ": line 7, key '../x'" },
+        // After a good file, an error of the entry is not put on that file.
+        .{ head ++ "weights:\n  w:\n    source: hf://acme/w\n    files:\n      x: " ++ sha ++ "\n    entrypoints: 1\n", ": line 4, key 'w'" },
+        .{ "package:\n  name: 123\n", ": line 2, key 'name': typed plain scalar must be quoted in string field" },
+        .{ "package:\n  name: \"a b\"\n", ": line 2, key 'name': this value is not allowed" },
+        .{ "package:\n\tname: demo\n", ": line 2: tab in leading indentation" },
+        // Its own message says what to do.
+        .{ head ++ "toolchain:\n  quicksilver: main\n", "" },
+    }) |case| {
+        errdefer std.debug.print("manifest:\n{s}", .{case[0]});
+        var where: qsyaml.Diagnostic = .{};
+        if (Manifest.parseFromYamlAt(a, case[0], &where)) |m| {
+            var got = m;
+            got.deinit();
+            return error.TestUnexpectedResult;
+        } else |_| {}
+        try std.testing.expectFmt(case[1], "{f}", .{ManifestPlace{ .at = &where }});
+    }
+}
+
 test "a lock entry whose fields do not belong together is refused (#2077)" {
     const a = std.testing.allocator;
     const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -5583,6 +5726,11 @@ test "a lock entry whose fields do not belong together is refused (#2077)" {
         .{ .source = "hf", .resolved = "hf://acme/demo", .fields = commit, .edge = range_tag, .bad = "edges.tag" },
         // The location has the form of its source.
         .{ .source = "github", .resolved = "hf://acme/demo", .fields = commit, .bad = "resolved" },
+        .{ .source = "github", .resolved = "git+https://gitlab.com/acme/demo.git", .fields = commit, .bad = "resolved" },
+        .{ .source = "github", .resolved = "git+https://gitlab.com/acme/demo.git", .fields = commit ++ tag ++ digest, .edge = range_tag, .bad = "resolved" },
+        .{ .source = "github", .resolved = "git+https://github.com.example.org/acme/demo.git", .fields = commit, .bad = "resolved" },
+        .{ .source = "github", .resolved = "git+https://github.com/acme", .fields = commit, .bad = "resolved" },
+        .{ .source = "github", .resolved = "git+acme/demo", .fields = commit, .bad = "resolved" },
         .{ .source = "git", .resolved = "path:../demo", .fields = commit, .bad = "resolved" },
         .{ .source = "hf", .resolved = git, .fields = commit, .bad = "resolved" },
         .{ .source = "url", .resolved = "path:../demo", .bad = "resolved" },
@@ -5622,7 +5770,7 @@ test "a lock entry whose fields do not belong together is refused (#2077)" {
             lf.deinit();
             continue;
         };
-        var where: LockDiagnostic = .{};
+        var where: LockDiagnostic = .{ .scope = null };
         try std.testing.expectError(error.InvalidLockfile, Lockfile.decodeForReaderPolicy(a, text, false, &where));
         try std.testing.expectEqualStrings(bad, where.at.keyName().?);
         try std.testing.expectEqualStrings("demo", where.package().?);
@@ -5776,12 +5924,12 @@ test "Q1 optional source and prepared digests round trip and reject malformed va
 
     // Versioned tree digest: v2 accepted, unknown algorithm refused, v1 fails closed in requireTreeDigestV2.
     const v2_hex = "sha256-tree-v2:" ++ prepared;
-    const td_v2 = try parseTreeDigest(v2_hex);
+    const td_v2 = try parseTreeDigest(v2_hex, null);
     try std.testing.expectEqual(TreeDigest.Algo.sha256_tree_v2, td_v2.algo);
-    try std.testing.expectEqualStrings(prepared, try requireTreeDigestV2(v2_hex, "demo"));
-    try std.testing.expectError(error.LegacyDigest, requireTreeDigestV2(prepared, "demo"));
-    try std.testing.expectError(error.LegacyDigest, requireTreeDigestV2("sha256-tree-v1:" ++ prepared, "demo"));
-    try std.testing.expectError(error.UnsupportedDigestAlgorithm, parseTreeDigest("sha256-tree-v9:" ++ prepared));
+    try std.testing.expectEqualStrings(prepared, try requireTreeDigestV2(v2_hex, "demo", null));
+    try std.testing.expectError(error.LegacyDigest, requireTreeDigestV2(prepared, "demo", null));
+    try std.testing.expectError(error.LegacyDigest, requireTreeDigestV2("sha256-tree-v1:" ++ prepared, "demo", null));
+    try std.testing.expectError(error.UnsupportedDigestAlgorithm, parseTreeDigest("sha256-tree-v9:" ++ prepared, null));
     const bad_algo_lock =
         "version: 4\nsections:\n  metal/macos/arm64:\n    backend: metal\n    os: macos\n    arch: arm64\n    resolution: null\n    packages:\n      demo:\n        kind: libs\n        source: path\n        resolved: path:upstream\n        base_identity_sha256: \"" ++ base_id ++ "\"\n        install_path: .quickpack/libs/demo\n        sha256: \"sha256-tree-v9:" ++ prepared ++ "\"\n        edges:\n          - from: \"root:app\"\n            want: head\n";
     try std.testing.expectError(error.UnsupportedDigestAlgorithm, Lockfile.decodeForReader(a, bad_algo_lock));
@@ -5933,6 +6081,163 @@ test "error-path: LockEntry.clone" {
     try std.testing.expect(runs >= 2);
 }
 
+test "the digest of a lock section covers each field, and not how the file is written (#2077)" {
+    const a = std.testing.allocator;
+    var lf = try Lockfile.decodeForReader(a, test_oom_lock_yaml);
+    defer lf.deinit();
+    const sec = &lf.sections.items[0];
+    const digest = try sec.sha256(a);
+
+    const text = try lf.serialize(a);
+    defer a.free(text);
+    const section_text = text[std.mem.indexOf(u8, text, "  metal/macos/arm64:").?..];
+    try std.testing.expectEqualStrings(&fsopen.sha256BytesHex(section_text), &digest);
+
+    const crlf = try std.mem.replaceOwned(u8, a, text, "\n", "\r\n");
+    defer a.free(crlf);
+    const quoted = try std.mem.replaceOwned(u8, a, text, "backend: metal", "backend: 'metal'");
+    defer a.free(quoted);
+    try std.testing.expect(!std.mem.eql(u8, text, quoted));
+    for ([_][]const u8{ text, crlf, quoted }) |same| {
+        var again = try Lockfile.decodeForReader(a, same);
+        defer again.deinit();
+        try std.testing.expectEqualStrings(&digest, &try again.sections.items[0].sha256(a));
+    }
+
+    const other = "resolution: \"" ++ test_oom_sha ++ "\"";
+    for ([_][2][]const u8{
+        .{ "      - cpu\n", "" },
+        .{ "build_mode: no-build", "build_mode: build" },
+        .{ "resolution: null", other },
+        .{ "path:upstream/parent_a", "path:upstream/parent_b" },
+    }) |edit| {
+        const changed = try std.mem.replaceOwned(u8, a, text, edit[0], edit[1]);
+        defer a.free(changed);
+        try std.testing.expect(!std.mem.eql(u8, text, changed));
+        var edited = try Lockfile.decodeForReader(a, changed);
+        defer edited.deinit();
+        try std.testing.expect(!std.mem.eql(u8, &digest, &try edited.sections.items[0].sha256(a)));
+    }
+}
+
+test "resolution covers each key of a lock section, except provided_backends (#2077)" {
+    const a = std.testing.allocator;
+    const text = "version: 5\nsections:\n  metal/macos/arm64:\n    backend: metal\n    os: macos\n    arch: arm64\n" ++
+        "    provided_backends: [metal]\n    build_mode: build\n    resolution: \"" ++ test_oom_sha ++ "\"\n    packages:\n" ++
+        "      demo:\n        kind: libs\n        source: github\n        resolved: \"git+https://github.com/acme/demo.git\"\n" ++
+        "        subdir: one\n        base_identity_sha256: \"" ++ test_oom_base_id ++ "\"\n" ++
+        "        commit: \"abababababababababababababababababababab\"\n        tag: v1.0.0\n" ++
+        "        archive_name: demo.tar.gz\n        archive_kind: source\n        archive_sha256: \"" ++ test_oom_sha ++ "\"\n" ++
+        "        adapter: overlay\n        patches:\n          - path: fix.patch\n            sha256: \"" ++ test_oom_sha ++ "\"\n" ++
+        "        limits:\n          entries: 10\n          bytes: 1000\n        install_path: .quickpack/libs/demo\n" ++
+        "        source_sha256: \"sha256-tree-v2:" ++ test_oom_sha ++ "\"\n" ++
+        "        prepared_sha256: \"sha256-tree-v2:" ++ test_oom_sha ++ "\"\n        built: true\n" ++
+        "        edges:\n          - from: \"root:app\"\n            want: \"^1.0\"\n            tag: v1.0.0\n" ++
+        "            request_sha256: \"" ++ test_oom_sha ++ "\"\n";
+    var m = try Manifest.parseFromYaml(a, "package:\n  name: app\n");
+    defer m.deinit();
+    const Lock = struct {
+        fn proven(yaml: []const u8, project: *const Manifest) !bool {
+            var lf = Lockfile.decodeForReader(std.testing.allocator, yaml) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return false,
+            };
+            defer lf.deinit();
+            const sec = &lf.sections.items[0];
+            if (sec.resolution == null) return false;
+            return try sec.matchFingerprint(std.testing.allocator, project, @splat(0)) != null;
+        }
+    };
+    var unsealed = try Lockfile.decodeForReader(a, text);
+    defer unsealed.deinit();
+    const resolution = try unsealed.sections.items[0].fingerprint(a, &m, true, @splat(0));
+    const old_resolution = "resolution: \"" ++ test_oom_sha;
+    const new_resolution = try std.mem.concat(a, u8, &.{ "resolution: \"", &resolution });
+    defer a.free(new_resolution);
+    const sealed = try std.mem.replaceOwned(u8, a, text, old_resolution, new_resolution);
+    defer a.free(sealed);
+    try std.testing.expect(try Lock.proven(sealed, &m));
+
+    const Edit = struct { key: []const u8, old: []const u8, new: []const u8 };
+    const edits = [_]Edit{
+        .{ .key = "backend", .old = "    backend: metal", .new = "    backend: cpu" },
+        .{ .key = "os", .old = "os: macos", .new = "os: linux" },
+        .{ .key = "arch", .old = "arch: arm64", .new = "arch: x86_64" },
+        .{ .key = "provided_backends", .old = "[metal]", .new = "[cpu]" },
+        .{ .key = "build_mode", .old = "build_mode: build", .new = "build_mode: no-build" },
+        .{ .key = "resolution", .old = "resolution: \"", .new = "resolution: null # \"" },
+        .{ .key = "packages", .old = "demo", .new = "other" },
+        .{ .key = "kind", .old = " kind: libs", .new = " kind: kernels" },
+        .{ .key = "source", .old = " source: github", .new = " source: git" },
+        .{ .key = "resolved", .old = "acme/demo.git", .new = "acme/fork.git" },
+        .{ .key = "subdir", .old = "subdir: one", .new = "subdir: two" },
+        .{ .key = "base_identity_sha256", .old = test_oom_base_id, .new = BASE_INPUTS_PREFIX ++ "1" ++ test_oom_sha[1..] },
+        .{ .key = "commit", .old = "commit: \"a", .new = "commit: \"b" },
+        .{ .key = "tag", .old = "        tag: v1.0.0\n        archive", .new = "        tag: v1.0.1\n        archive" },
+        .{ .key = "archive_name", .old = "archive_name: demo", .new = "archive_name: other" },
+        .{ .key = "archive_kind", .old = "archive_kind: source", .new = "archive_kind: prebuilt" },
+        .{ .key = "archive_sha256", .old = "archive_sha256: \"0", .new = "archive_sha256: \"1" },
+        .{ .key = "adapter", .old = "adapter: overlay", .new = "adapter: recipe" },
+        .{ .key = "patches", .old = "        patches:\n          - path: fix.patch\n            sha256: \"" ++ test_oom_sha ++ "\"\n", .new = "" },
+        .{ .key = "path", .old = " path: fix.patch", .new = " path: other.patch" },
+        .{ .key = "sha256", .old = " sha256: \"0", .new = " sha256: \"1" },
+        .{ .key = "limits", .old = "entries: 10", .new = "entries: 11" },
+        .{ .key = "limits", .old = "bytes: 1000", .new = "bytes: 1001" },
+        .{ .key = "install_path", .old = ".quickpack/libs/demo", .new = ".quickpack/libs/other" },
+        .{ .key = "source_sha256", .old = "source_sha256: \"sha256-tree-v2:0", .new = "source_sha256: \"sha256-tree-v2:1" },
+        .{ .key = "prepared_sha256", .old = "prepared_sha256: \"sha256-tree-v2:0", .new = "prepared_sha256: \"sha256-tree-v2:1" },
+        .{ .key = "built", .old = "built: true", .new = "built: false" },
+        .{ .key = "edges", .old = "            tag: v1.0.0\n", .new = "" },
+        .{ .key = "from", .old = "root:app", .new = "root:other" },
+        .{ .key = "want", .old = "want: \"^1.0\"", .new = "want: \"^1.1\"" },
+        .{ .key = "request_sha256", .old = "request_sha256: \"0", .new = "request_sha256: \"1" },
+    };
+    for (edits) |edit| {
+        errdefer std.debug.print("lock key: {s}\n", .{edit.key});
+        const changed = try std.mem.replaceOwned(u8, a, sealed, edit.old, edit.new);
+        defer a.free(changed);
+        try std.testing.expect(!std.mem.eql(u8, sealed, changed));
+        const covered = !std.mem.eql(u8, edit.key, "provided_backends");
+        try std.testing.expectEqual(!covered, try Lock.proven(changed, &m));
+    }
+    inline for (.{ LOCK_V5_SECTION_KEYS, LOCK_V5_ENTRY_KEYS, LOCK_EDGE_KEYS, LOCK_PATCH_KEYS }) |keys| {
+        for (keys) |key| {
+            errdefer std.debug.print("lock key without a row: {s}\n", .{key});
+            try std.testing.expect(for (edits) |edit| {
+                if (std.mem.eql(u8, edit.key, key)) break true;
+            } else false);
+        }
+    }
+}
+
+test "error-path: LockSection.write, LockSection.sha256, LockSection.prepareInputsInDir, LockSection.matchFingerprint" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dep.yaml", .data = "one\n" });
+    const path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(path);
+    var dir = try fsopen.openDir(gpa, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 0 });
+    defer dir.close();
+    var lf = try Lockfile.decodeForReader(gpa, test_oom_lock_yaml);
+    defer lf.deinit();
+    lf.sections.items[0].resolution = @splat('0');
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, sec: *const LockSection, fd: fsopen.Fd) !void {
+            var aw: std.Io.Writer.Allocating = .init(a);
+            defer aw.deinit();
+            try LockSection.write(sec, a, &aw.writer);
+            try std.testing.expectEqualStrings(&fsopen.sha256BytesHex(aw.written()), &try LockSection.sha256(sec, a));
+            var m = try Manifest.parseFromYaml(a, "libs:\n  dep:\n    source: path\n    path: ../dep\n    adapter: dep.yaml\n");
+            defer m.deinit();
+            const inputs = try LockSection.prepareInputsInDir(&m, fd);
+            try std.testing.expect(try LockSection.matchFingerprint(sec, a, &m, inputs) == null);
+        }
+    }.body, .{ &lf.sections.items[0], dir.fd });
+    try std.testing.expect(runs >= 2);
+}
+
 test "error-path: LockSection.clone" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
@@ -6037,17 +6342,21 @@ test "error-path: Manifest.providedBackendsAlloc" {
     try std.testing.expect(runs >= 2);
 }
 
-test "error-path: Manifest.parseFromYaml, Manifest.parseGenerated, Manifest.parse" {
+test "error-path: Manifest.parseFromYaml, Manifest.parseFromYamlAt, Manifest.parseGenerated, Manifest.parse" {
     const qsgate = @import("qsgate");
     const text = "package:\n  name: app\nlibs:\n  dep:\n    source: github\n    repo: acme/dep\n    files_from: packages/demo\n    patches: [fix.patch]\n";
-    try std.testing.expectError(error.InvalidManifest, Manifest.parse(std.testing.allocator, text, &DEP_KEYS));
+    var refused: qsyaml.Diagnostic = .{};
+    try std.testing.expectError(error.InvalidManifest, Manifest.parse(std.testing.allocator, text, &DEP_KEYS, &refused));
     const runs = try qsgate.run(struct {
         fn body(a: Allocator, yaml: []const u8) !void {
             var m = try Manifest.parseGenerated(a, yaml);
             defer m.deinit();
             try std.testing.expectEqualStrings("packages/demo", m.deps.items[0].files_from.?);
-            var again = try Manifest.parse(a, yaml, &GENERATED_DEP_KEYS);
+            var where: qsyaml.Diagnostic = .{};
+            var again = try Manifest.parse(a, yaml, &GENERATED_DEP_KEYS, &where);
             defer again.deinit();
+            var plain = try Manifest.parseFromYamlAt(a, "package:\n  name: app\nlibs:\n  dep: github:acme/dep\n", &where);
+            defer plain.deinit();
 
             // One dependency for each way to name a source.
             var all = try Manifest.parseFromYaml(a,
@@ -6489,7 +6798,8 @@ test "error-path: parsePinnedFilesMap, PinnedFile.clone" {
                 for (list.items) |*pf| pf.deinit(a);
                 list.deinit(a);
             }
-            try parsePinnedFilesMap(a, m, &list);
+            var where: qsyaml.Diagnostic = .{};
+            try parsePinnedFilesMap(a, m, &list, &where);
             var cloned = try PinnedFile.clone(&list.items[1], a);
             cloned.deinit(a);
         }

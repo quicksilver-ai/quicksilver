@@ -270,13 +270,9 @@ def _make_omlx_receipt(
 
 def _make_fixture_repo(root: pathlib.Path, pin: str) -> pathlib.Path:
     repo = root / "fixture-repo"
-    (repo / "packages" / "quickpack").mkdir(parents=True)
     (repo / "scripts").mkdir(parents=True)
     (repo / "docs").mkdir(parents=True)
-    (repo / "packages" / "quickpack" / "release-key.sha256").write_text(pin + "\n", encoding="utf-8")
-    (repo / "scripts" / "install-qpk.sh").write_text(
-        f"pinned_key_sha256 = '{pin}'\n", encoding="utf-8"
-    )
+    (repo / "scripts" / "mlx-wheel-release-key.sha256").write_text(pin + "\n", encoding="utf-8")
     (repo / "docs" / "QUICKPACK-SUPPORT.md").write_text(
         f"Pinned key: {pin}\n", encoding="utf-8"
     )

@@ -205,6 +205,57 @@ def pinned_weight_stays(p: Project) -> None:
     assert (p.dir / ".quickpack/weights/w/data").exists(), "rollback did not go to the pinned version"
 
 
+def second_uninstall_frees_the_weight(p: Project) -> None:
+    """`--keep-cache` keeps the older version with the weight, as a kill right after the commit does."""
+    p.depend("a")
+    p.depend("w", kind="weights")
+    p.ok("install")
+    p.ok("install", "--weight", "w")
+    p.ok("uninstall", "--weight", "w", "--keep-cache")
+    older = p.dir / ".qpk-history" / (p.dir / ".quickpack/.qpk-previous").read_text()
+    data = older / "store/weights/w/data"
+    p.ok("gc")
+    assert data.exists(), "--keep-cache did not keep the older version"
+    r = p.run("uninstall", "--weight", "w", "--keep-cache")
+    assert r.returncode != 0 and data.exists(), "a second --keep-cache removed the older version"
+
+    p.ok("uninstall", "--weight", "w")
+    assert not older.exists(), "the older version with the weight is still there"
+    p.ok("verify")
+    p.ok("rollback")
+    assert not (p.dir / ".quickpack/weights/w").exists(), "rollback went to a version with the weight"
+    p.ok("verify")
+    r = p.run("uninstall", "--weight", "w")
+    assert r.returncode != 0 and "is not installed" in r.stderr, r.stderr
+
+
+def printed_command_clears_the_shared_store(p: Project) -> None:
+    """The older version is gone, but the shared store cannot be cleared: the lock of the user's packages is damaged."""
+    p.depend("a")
+    p.depend("w", kind="weights")
+    p.ok("install")
+    p.ok("install", "--weight", "w")
+    home = Path(p.env["QUICKPACK_HOME"])
+
+    def stored() -> list[Path]:
+        return [f for f in home.glob("store/src/*/tree/quickpack.yaml") if "name: w\n" in f.read_text()]
+
+    assert stored(), "the shared store does not hold the weight"
+    user_lock = home / "global/quickpack.lock"
+    user_lock.parent.mkdir(exist_ok=True)
+    user_lock.write_text("damaged\n")
+    r = p.run("uninstall", "--weight", "w")
+    user_lock.unlink()
+    assert r.returncode == 0 and "to repair, run: " in r.stderr, r.stderr
+    assert not list(p.dir.glob(".qpk-history/*/store/weights/w")), "the older version with the weight is still there"
+    assert stored(), "the shared store was cleared, so this case tests nothing"
+
+    command = r.stderr.split("to repair, run: ")[1].splitlines()[0]
+    env = {**p.env, "PATH": f"{Path(p.qpk).parent}:{p.env['PATH']}"}
+    r = subprocess.run(["sh", "-c", command], cwd=p.dir, env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0 and not stored(), f"{command}: rc {r.returncode}: {r.stderr.strip()[-300:]}"
+
+
 def offline_weight_matches_patch(p: Project) -> None:
     p.depend("a")
     p.depend("w", kind="weights")
@@ -332,6 +383,161 @@ def path_change_keeps_builds_valid(p: Project) -> None:
     p.install_built("a")
     p.env["PATH"] += ":/nonexistent-bin"
     p.ok("verify")
+
+
+def set_zig(p: Project, text: str) -> None:
+    zig = p.root / "bin/zig"
+    zig.write_text(f"#!/bin/sh\n# {text}\necho 0.0.0\n")
+    zig.chmod(0o755)
+
+
+def set_xcode(p: Project, build: str) -> None:
+    plist = p.root / "X.app/Contents/version.plist"
+    plist.write_text(f"<dict>\n\t<key>ProductBuildVersion</key>\n\t<string>{build}</string>\n</dict>\n")
+
+
+def set_git(p: Project, password: str, host: str) -> None:
+    p.env.update({
+        "GIT_CONFIG_COUNT": "2",
+        "GIT_CONFIG_KEY_0": f"url.https://me:{password}@{host}/?token={password}.insteadOf",
+        "GIT_CONFIG_VALUE_0": "https://unused.invalid/",
+        "GIT_CONFIG_KEY_1": "http.extraHeader",
+        "GIT_CONFIG_VALUE_1": f"Authorization: {password}",
+    })
+
+
+def built_with_known_tools(p: Project) -> None:
+    (p.root / "bin").mkdir()
+    (p.root / "X.app/Contents/Developer").mkdir(parents=True)
+    p.env["PATH"] = f"{p.root}/bin:/usr/bin:/bin"
+    p.env["DEVELOPER_DIR"] = str(p.root / "X.app/Contents/Developer")
+    set_zig(p, "one")
+    set_xcode(p, "17A1")
+    set_git(p, "SECRET1", "one.invalid")
+    p.depend("a", BUILD)
+    p.install_built("a")
+    expect_note(p, None)
+
+
+def expect_note(p: Project, note: "str | None") -> None:
+    """The installed files stay valid. `verify` and an offline install say what changed."""
+    for args in (("verify",), ("install", "--offline")):
+        r = p.run(*args)
+        said = (r.stdout + r.stderr).strip()
+        assert r.returncode == 0, f"{' '.join(args)}: rc {r.returncode}: {said[-300:]}"
+        assert "SECRET" not in said, f"{' '.join(args)} shows a password"
+        if note is None:
+            assert "note: 'a'" not in said, f"{' '.join(args)} says: {said[-300:]}"
+        else:
+            assert note in said and "qpk install" in said, f"{' '.join(args)} says: {said[-300:]}"
+    assert "SECRET" not in (p.dir / ".quickpack/.qpk-receipt").read_text(), "the receipt holds a password"
+
+
+def expect_new_build(p: Project, note: str) -> None:
+    expect_note(p, note)
+    for args in (("install",), ("install", "--frozen")):
+        r = p.run(*args)
+        assert r.returncode != 0 and "unapproved build" in r.stderr, f"{' '.join(args)} asks nothing: {r.stderr.strip()[-300:]}"
+    p.ok("approve", "a")
+    p.ok("install", "--frozen")
+    expect_note(p, None)
+
+
+def another_zig_builds_again(p: Project) -> None:
+    built_with_known_tools(p)
+    set_zig(p, "two")
+    expect_new_build(p, "another Zig (then: ")
+
+
+def another_xcode_builds_again(p: Project) -> None:
+    built_with_known_tools(p)
+    if sys.platform != "darwin":
+        return
+    set_xcode(p, "17B2")
+    expect_new_build(p, f"another Xcode (then: 17A1 {p.env['DEVELOPER_DIR']}, now: 17B2 ")
+
+
+def another_xcode_folder_builds_again(p: Project) -> None:
+    built_with_known_tools(p)
+    if sys.platform != "darwin":
+        return
+    (p.root / "X.app").rename(p.root / "Y.app")
+    p.env["DEVELOPER_DIR"] = str(p.root / "Y.app/Contents/Developer")
+    expect_new_build(p, f"now: 17A1 {p.env['DEVELOPER_DIR']})")
+
+
+def another_git_setting_builds_again(p: Project) -> None:
+    built_with_known_tools(p)
+    set_git(p, "SECRET2", "one.invalid")
+    expect_note(p, None)
+    p.ok("install", "--frozen")
+    set_git(p, "SECRET2", "two.invalid")
+    expect_new_build(p, "another setting 'git url.https://two.invalid/.insteadof'")
+
+
+def without_tools(p: Project) -> None:
+    built_with_known_tools(p)
+    (p.root / "bin/zig").unlink()
+    (p.root / "X.app").rename(p.root / "gone")
+
+
+def missing_tools_keep_the_build(p: Project) -> None:
+    without_tools(p)
+    expect_note(p, None)
+    p.ok("install", "--frozen")
+    p.ok("install")
+    assert p.file("a", "marker").exists(), "an install without the tools lost the build"
+    expect_note(p, None)
+
+
+def remove_without_the_tools(p: Project) -> None:
+    without_tools(p)
+    p.depend("c")
+    p.ok("install")
+    p.ok("remove", "c")
+    assert p.file("a", "marker").exists() and not p.file("c", "data").exists(), "remove c kept c or lost the build of a"
+    expect_note(p, None)
+
+
+def lock_beside_a_damaged_receipt(p: Project) -> None:
+    p.depend("a", BUILD)
+    p.install_built("a")
+    receipt = p.dir / ".quickpack/.qpk-receipt"
+    receipt.chmod(0o644)
+    receipt.write_text("format: 99\n")
+    p.ok("lock")
+
+
+def new_build_without_the_xcode(p: Project) -> None:
+    """A new package must not be built under the key of an Xcode that is gone."""
+    without_tools(p)
+    if sys.platform != "darwin":
+        return
+    p.depend("b", BUILD)
+    p.ok("approve", "b")
+    r = p.run("install")
+    assert r.returncode != 0 and "Xcode" in r.stderr and "17A1" in r.stderr, f"install says: {r.stderr.strip()[-300:]}"
+    assert p.file("a", "marker").exists() and not p.file("b", "marker").exists(), "the refused install changed the packages"
+    (p.root / "gone").rename(p.root / "X.app")
+    set_zig(p, "one")
+    r = p.run("install")
+    assert r.returncode != 0 and "unapproved build for b" in r.stderr, f"the key of b does not say its Xcode: {r.stderr.strip()[-300:]}"
+    p.ok("approve", "b")
+    p.ok("install")
+    assert p.file("b", "marker").exists(), "b was not built"
+
+
+def receipt_of_an_older_qpk(p: Project) -> None:
+    built_with_known_tools(p)
+    receipt = p.dir / ".quickpack/.qpk-receipt"
+    old = [line for line in receipt.read_text().splitlines(True) if not line.startswith(("    machine:", "      "))]
+    receipt.chmod(0o644)
+    receipt.write_text("".join(old))
+    set_zig(p, "two")
+    expect_note(p, None)
+    p.ok("approve", "a")
+    p.ok("install", "--frozen")
+    assert "    machine:\n" in receipt.read_text(), "the next install did not write what the machine gave"
 
 
 def git(folder: Path, *args: str) -> str:
@@ -937,6 +1143,29 @@ def weight_that_fits_no_model(p: Project) -> None:
     assert r.returncode != 0 and "UnsupportedEndpoint" in r.stderr, messages(r)
 
 
+def table_of_two_weight_packs(p: Project) -> None:
+    """The weight packs `a` and `b` share the weight `table`, which the project does not name."""
+    p.package("table")
+    for name in ("a", "b"):
+        with (p.depend(name, kind="weights") / "quickpack.yaml").open("a") as f:
+            f.write("  kind: weight\nweights:\n  table:\n    source: path\n    path: ../pkg-table\n")
+    table = p.dir / ".quickpack/weights/table/data"
+    p.ok("install")
+    assert not table.exists(), "the table is there without a pack"
+    p.ok("install", "--weight", "a")
+    assert table.exists(), "the table did not come with the pack"
+    p.ok("install", "--weight", "b")
+
+    r = p.run("uninstall", "--weight", "table")
+    assert r.returncode != 0 and "needs 'table'" in r.stderr, f"the table of a pack was removed: {messages(r)}"
+    p.ok("verify")
+    p.ok("uninstall", "--weight", "a")
+    assert table.exists(), "the table is gone, and b needs it"
+    p.ok("verify")
+    p.ok("uninstall", "--weight", "b")
+    assert not table.exists(), "the table stays without a pack"
+
+
 def publish_needs_the_locked_files(p: Project) -> None:
     depend_on_commit(p, p.package("dep"))
     p.deps["libs"]["dep"] += "    patches: [fix.patch]\n"
@@ -988,6 +1217,8 @@ CASES = (
     rollback_past_damaged_files,
     missing_older_version,
     pinned_weight_stays,
+    second_uninstall_frees_the_weight,
+    printed_command_clears_the_shared_store,
     offline_weight_matches_patch,
     user_update_keeps_builds,
     names_do_not_share_builds,
@@ -997,6 +1228,15 @@ CASES = (
     verify_after_changed_build,
     install_after_changed_build,
     path_change_keeps_builds_valid,
+    another_zig_builds_again,
+    another_xcode_builds_again,
+    another_xcode_folder_builds_again,
+    another_git_setting_builds_again,
+    missing_tools_keep_the_build,
+    remove_without_the_tools,
+    lock_beside_a_damaged_receipt,
+    new_build_without_the_xcode,
+    receipt_of_an_older_qpk,
     local_folder_of_a_package,
     local_folder_of_a_fetched_package,
     shared_local_folder_of_a_fetched_package,
@@ -1024,6 +1264,7 @@ CASES = (
     weight_that_fits_both_models,
     weight_that_two_models_declare_differently,
     weight_that_fits_no_model,
+    table_of_two_weight_packs,
     publish_needs_the_locked_files,
 )
 

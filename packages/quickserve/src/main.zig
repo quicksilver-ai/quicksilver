@@ -217,10 +217,7 @@ pub fn main(init: std.process.Init) !void {
                 if (backend_diag.message().len > 0) {
                     std.debug.print("qsrv: {s}\n", .{backend_diag.message()});
                 } else {
-                    std.debug.print("qsrv: failed to resolve backend/lock ({s}): {s}\n", .{
-                        @errorName(err),
-                        qpl.errorHint(err),
-                    });
+                    std.debug.print("qsrv: failed to resolve backend/lock ({s})\n", .{@errorName(err)});
                 }
                 std.process.exit(1);
             };
@@ -278,7 +275,7 @@ pub fn main(init: std.process.Init) !void {
                 var model_diag: qs.recipes.Diagnostic = .{};
                 var model_res = qs.recipes.resolveProjectModel(gpa, io, .{
                     .project_dir = backend_res.effective_project_dir,
-                    .user_packages = backend_res.using_global_store,
+                    .scope = backend_res.scope,
                     .model_arg = if (show_args.model_set) show_args.model_dir else null,
                     .recipe_weight = resolved.weight,
                     .recipe_label = leafRecipeLabel(&resolved),
@@ -342,7 +339,7 @@ pub fn main(init: std.process.Init) !void {
             const option_list: qs.recipes.EngineOptionList = blk: {
                 if (backend_res.is_builtin_engine) break :blk .none;
                 const lib_path = backend_res.engine_library_path orelse
-                    if (backend_res.engine_package_dir == null) show_args.engine else break :blk .not_built;
+                    if (backend_res.engine_package_dir == null) show_args.engine else break :blk .{ .not_built = backend_res.scope };
                 var library = qs.EngineLibrary.load(gpa, lib_path, null) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => break :blk .load_failed,
@@ -352,6 +349,67 @@ pub fn main(init: std.process.Init) !void {
             };
             try qs.recipes.formatRecipeHelp(gpa, &stdout_writer.interface, &resolved, option_list, show_args.json);
             try stdout_writer.interface.flush();
+            return;
+        },
+        .check_abi_worker => |w| {
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            qs.check_abi.runWorker(io, arena.allocator(), w);
+        },
+        .check_abi => |c| {
+            if (c.help) {
+                std.debug.print("{s}", .{qs.cli.USAGE});
+                return;
+            }
+            var arena_state = std.heap.ArenaAllocator.init(gpa);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+
+            var library = c.engine orelse "";
+            var package_dir: ?[]const u8 = null;
+            var backend: ?[]const u8 = null;
+            if (c.engine == null or !qs.recipes.isDirectLibraryPath(c.engine.?)) {
+                var backend_diag: qs.recipes.Diagnostic = .{};
+                const res = qs.recipes.resolveProjectBackend(arena, io, .{
+                    .project_dir = ".",
+                    .home_dir = env_cfg.get(.home),
+                    .quickpack_home = env_cfg.get(.quickpack_home),
+                    .engine_arg = c.engine orelse qs.cli.DEFAULT_ENGINE,
+                    .engine_explicit = c.engine != null,
+                    .env_endpoint = env_cfg.get(.endpoint),
+                    .probe_options = .{
+                        .home = env_cfg.get(.home),
+                        .overlay_path = env_cfg.get(.quickdevice_file),
+                    },
+                    .picker = picker_io,
+                    .diag = &backend_diag,
+                }) catch |err| {
+                    if (backend_diag.message().len > 0) {
+                        std.debug.print("qsrv check-abi: cannot find the engine ({s}): {s}\n", .{ @errorName(err), backend_diag.message() });
+                    } else {
+                        std.debug.print("qsrv check-abi: cannot find the engine ({s})\n", .{@errorName(err)});
+                    }
+                    std.process.exit(1);
+                };
+                library = res.engine_library_path orelse {
+                    std.debug.print("qsrv check-abi: this folder has no model package; pass --engine <pkg|path>\n", .{});
+                    std.process.exit(1);
+                };
+                package_dir = res.engine_package_dir;
+                backend = res.resolution.backend;
+            }
+
+            const self_exe = self_exe_res catch |err| {
+                std.debug.print("qsrv check-abi: cannot find the qsrv executable ({s})\n", .{@errorName(err)});
+                std.process.exit(1);
+            };
+            const report = qs.check_abi.run(io, arena, self_exe, library, package_dir, backend, c.timeout_s) catch |err| {
+                std.debug.print("qsrv check-abi: cannot run the checks ({s})\n", .{@errorName(err)});
+                std.process.exit(1);
+            };
+            try qs.check_abi.writeReport(&stdout_writer.interface, arena, &report, c.json);
+            try stdout_writer.interface.flush();
+            if (!report.ok) std.process.exit(1);
             return;
         },
         .bench => |b| {
@@ -388,6 +446,7 @@ pub fn main(init: std.process.Init) !void {
 
             qs.bench.runCell(io, gpa, &workloads, .{
                 .server_argv = server_argv,
+                .user = .{ .quickpack_home = env_cfg.get(.quickpack_home), .home = env_cfg.get(.home) },
                 .sampling_json = b.sampling orelse qs.bench.GREEDY_SAMPLING,
                 .settings_json = b.settings,
                 .json_path = b.json_path orelse "bench.json",
@@ -395,7 +454,7 @@ pub fn main(init: std.process.Init) !void {
                 .guard_gib = b.guard_gib,
                 .valid_require = b.valid_require,
                 .valid_forbid = b.valid_forbid,
-                .drafter = if (b.drafter) |d| std.meta.stringToEnum(qs.bench_run.Drafter, d).? else .none,
+                .drafter = b.drafter orelse .none,
             }, &stdout_writer.interface, &stderr_writer.interface) catch |err| {
                 std.debug.print("qsrv bench: stopped ({s})\n", .{@errorName(err)});
                 std.process.exit(1);
@@ -466,10 +525,7 @@ pub fn main(init: std.process.Init) !void {
                 if (backend_diag.message().len > 0) {
                     std.debug.print("qsrv: {s}\n", .{backend_diag.message()});
                 } else {
-                    std.debug.print("qsrv: failed to resolve backend/lock ({s}): {s}\n", .{
-                        @errorName(err),
-                        qpl.errorHint(err),
-                    });
+                    std.debug.print("qsrv: failed to resolve backend/lock ({s})\n", .{@errorName(err)});
                 }
                 std.process.exit(1);
             };
@@ -564,7 +620,7 @@ pub fn main(init: std.process.Init) !void {
             var model_diag: qs.recipes.Diagnostic = .{};
             var model_res = qs.recipes.resolveProjectModel(gpa, io, .{
                 .project_dir = backend_res.effective_project_dir,
-                .user_packages = backend_res.using_global_store,
+                .scope = backend_res.scope,
                 .model_arg = if (parsed.model_set) parsed.model_dir else null,
                 .recipe_weight = resolved.weight,
                 .recipe_label = leafRecipeLabel(&resolved),
@@ -690,6 +746,7 @@ pub fn main(init: std.process.Init) !void {
                 .context = resolved.context,
                 .max_concurrent = effective_max_concurrent,
                 .memory_budget = resolved.memoryBudgetBytes(),
+                .memory_budget_hint = resolved.memoryBudgetHint(),
                 .settings_json = "", // Reserved per #827; engine options go strictly via options_json.
                 .options_json = effective_options_json,
                 .served_model_name = parsed.served_model_name,

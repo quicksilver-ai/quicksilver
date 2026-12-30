@@ -63,6 +63,18 @@ Key conventions:
 
 ### Model Engine Package with Optional Weights & Recipes (`kind: model`)
 
+To start a new one, use a `qpk` that is newer than 0.7.0 (until that release is out, [build it from source](../packages/quickpack/README.md#build-from-source)) and run this in an empty folder:
+
+```sh
+qpk init --template model-zig my-model
+zig build
+qsrv --engine ./zig-out/lib/libmy_model.dylib --model ./model
+```
+
+On Linux the library ends in `.so`. The first `zig build` downloads Quicksilver, about 10 MB. The new model repeats the prompt, and its small tokenizer knows only the text `Hello` and a few letters. Replace the functions in `src/model.zig` with your model. To write it in C or C++, use `model-c` or `model-cpp`; the file is then `src/model.c` or `src/model.cpp`. `qsrv check-abi --engine <library>` checks the library without weights.
+
+A complete manifest has more parts:
+
 ```yaml
 package:
   name: my-model
@@ -96,6 +108,7 @@ weights:
 
 - **Optional weights**: `optional: true` keeps `qpk install` fast by skipping multi-gigabyte downloads until requested via `qpk install --weight <name>` or interactively prompted by `qsrv`. Remove an optional weight pack without touching `quickpack.yaml` via `qpk uninstall --weight <name>`.
 - **Per-file SHA-256 `files:` maps**: pin every weight/config/tokenizer file so `qpk install --weight` and `qpk verify` validate exact digests and resume safely across interrupted downloads.
+- **A file set that several weight packs share**, such as a large table: publish it as a weight repository of its own. Put a `quickpack.yaml` into each pack that names it under `weights:`, without `optional: true`, with the same name, commit and `files:` map in all packs. `qpk` installs it with the first pack, beside it in `.quickpack/weights/`, and removes it with the last one. If the entries differ, `qpk` installs a second copy under a name with a suffix. So give changed files a new name.
 - **Endpoint filtering**: set `endpoints: [metal]` or `endpoints: [cuda]` on backend-specific weight packs so incompatible packs are skipped by `qpk` and `qsrv`.
 - **Chat template** (`chat_template.jinja` in the top folder of the package): add it if the model comes in weight packs without a chat template. `qsrv` finds it by its name, so `quickpack.yaml` has no field for it. It uses the file only if the weight pack has no template and the user names none. Put it into each ready-built archive too.
 - **Serving recipes** (`recipes/<backend>/<device>.yaml`): bind variants to weight packs with `serve.weight`. [RECIPES.md](../packages/quickserve/RECIPES.md) is the full guide:
@@ -157,6 +170,10 @@ Contract rules:
 - **Zero-drift validation:** call `qe.validateOptionsJsonSpecs` against the same `ENGINE_OPTIONS` table inside `open()`, and call `qe.checkOptionSpecs` in your engine's unit tests.
 - **Host behavior:** `qsrv recipe help` queries `qs_engine_options_schema_v1` without loading weights and prints each option's effective value, provenance (`from <recipe|flag>` vs `default`), choices, bounds, `applies_to`, and help text. `qsrv` (the server) and `qsrv bench` validate merged `serve.engine_options` + `--engine-options` pre-load on the same loaded library handle before loading the tokenizer or weights (unknown schema versions or unknown option kinds skip the early check with a note and defer to `open()`).
 - **Discovery:** `qpk inspect` recognizes `qs_engine_options_schema_v1` as a built-in Quicksilver contract without requiring a custom header and surfaces it in `entrypoint.options_schema_symbol`. See [packages/quickengine/README.md](../packages/quickengine/README.md#engine-options) and [packages/quickserve/README.md](../packages/quickserve/README.md#commands) for usage examples.
+
+#### Check the engine
+
+After `qpk build`, run `qsrv check-abi` in the package folder. It loads the engine the way the server does, without weights, and names each check that fails. The exit code is 0 if no check failed, so CI can use it. `--json` prints the report as JSON (`qsrv.check_abi.v1`). See [what it does not test](../packages/quickserve/README.md#commands).
 
 ### GPU Backend Plugin (`kind: backend`)
 
@@ -342,7 +359,19 @@ Users install your ready-built archives only from a signed release, and only aft
 
 #### Make a release key
 
-Use a key only for releases, not your SSH login key. You can also use it as your Git signing key. Make it with the standard OpenSSH command. This is not a `qpk` command:
+Use a key only for releases, not your SSH login key. You can also use it as your Git signing key.
+
+The short way makes a key without a passphrase, selects it, and turns signing on:
+
+```sh
+qpk key generate release
+qpk key select release
+qpk config set publish.sign true
+```
+
+The key is the file `~/.config/qpk/keys/release`, or `$XDG_CONFIG_HOME/qpk/keys/release` if that variable is an absolute path. Keep a backup of it in a safe place. `qpk key generate` never replaces a key. `qpk key list` shows your keys and which one is selected. `qpk key show` prints the fingerprint of the selected key, and `qpk key export` its public key as one line. `select`, `show` and `export` also take the name of a key, or a path with a `/`. After this short way, continue at [Give users your fingerprint](#give-users-your-fingerprint).
+
+For a key with a passphrase, use the standard OpenSSH command. This is not a `qpk` command:
 
 ```sh
 ssh-keygen -t ed25519 -C "<publisher> qpk release" -f ~/.ssh/qpk_release_ed25519
@@ -373,7 +402,7 @@ ssh-add ~/.ssh/qpk_release_ed25519
 qpk config set publish.signing_key ~/.ssh/qpk_release_ed25519.pub
 ```
 
-Never set a private key file whose first line is not `-----BEGIN OPENSSH PRIVATE KEY-----`. Outside `quicksilver-ai`, `qpk publish --check` and `qpk publish --apply` refuse such a key, because only official releases can use an OpenSSL key.
+Never set a private key file whose first line is not `-----BEGIN OPENSSH PRIVATE KEY-----`. `qpk publish --check` and `qpk publish --apply` refuse such a key. They also refuse a private key file that other users of the computer can read: run `chmod 600` on it.
 
 In both cases, turn signing on:
 
@@ -393,7 +422,7 @@ Do this before your first signed release. Print the fingerprint with OpenSSH:
 ssh-keygen -lf ~/.ssh/qpk_release_ed25519.pub
 ```
 
-The output is `<bits> SHA256:<base64> <comment> (<TYPE>)`. The second field is your fingerprint. `qpk` shows users the same `SHA256:<base64>` text when it asks them to trust you. Put the fingerprint and the full line of the `.pub` file on a channel outside the repository and its releases, for example your website.
+The output is `<bits> SHA256:<base64> <comment> (<TYPE>)`. The second field is your fingerprint. For a key from `qpk key generate`, use `qpk key show` and `qpk key export` instead. `qpk` shows users the same `SHA256:<base64>` text when it asks them to trust you. Put the fingerprint and the full line of the `.pub` file on a channel outside the repository and its releases, for example your website.
 
 > **Trust warning:** A public key in the same repository or release only shows that one account uploaded the key and the archives. It does not prove who the publisher is. Users must compare the fingerprint with one from another source before they trust it.
 
@@ -424,14 +453,14 @@ When it signs, `qpk publish --apply` does these steps:
 3. It checks the new signature against `release.pub`.
 4. It uploads `release.pub`, `SHA256SUMS` and `SHA256SUMS.sig` with the release.
 
-When `qpk` signs with an OpenSSH key, it writes `release.pub` itself and refuses a `release.pub` that you pass with `--asset`. To change the signing for one publish:
+`qpk` writes `release.pub` itself when it signs, and refuses a `release.pub` that you pass with `--asset`. To change the signing for one publish:
 
 ```sh
 qpk publish --apply --sign-key ~/.ssh/other_ed25519   # signs with this key, also when publish.sign is false
 qpk publish --apply --no-sign                         # does not sign
 ```
 
-If `publish.sign` is `true` but `publish.signing_key` is not set, `qpk publish` stops and tells you what to set.
+If `publish.sign` is `true` but `publish.signing_key` is not set, `qpk publish` stops and tells you what to set. If `publish.signing_key` is set but `publish.sign` is not `true`, `qpk publish --apply` stops before it makes the tag, and `--check` warns. The same applies to a `quicksilver-ai` repository without a key. To publish without a signature, pass `--no-sign`.
 
 #### Test as a user
 

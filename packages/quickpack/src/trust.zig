@@ -9,13 +9,15 @@
 //!   no OpenSSH options such as `cert-authority`/`namespaces=`, and never `quicksilver-ai`).
 //! - For every verification, `qpk` writes a temporary single-owner `allowed_signers` containing
 //!   only the parsed entries for that normalized lowercase owner.
-//! - Official `quicksilver-ai/*` releases NEVER consult `allowed_signers` and always verify
-//!   solely against the compiled-in fingerprint from `#1735`.
+//! - `quicksilver-ai/*` releases go through the same check, but only with the built-in keys of
+//!   `packages/quickpack/release-keys.pub`: neither `allowed_signers` nor `--trust-publisher` can add one.
 
 const std = @import("std");
+const qpk_trust_opts = @import("qpk_trust_opts");
 const fsopen = @import("fsopen");
 const qsgate = @import("qsgate");
 const quickterm = @import("quickterm");
+const process_scope = @import("process_scope.zig");
 const home_env_mod = @import("home_env.zig");
 const manifest = @import("manifest.zig");
 const store = @import("store.zig");
@@ -35,16 +37,12 @@ pub const Error = error{
     OfficialPublisherReserved,
     TrustedKeyNotFound,
     InvalidSshKey,
+    KeyFileReadableByOthers,
     InvalidAllowedSigners,
     InvalidTrustOverride,
     SshKeygenNotFound,
     SshKeygenFailed,
     IoFailed,
-};
-
-pub const SigningKeyFormat = enum {
-    ssh,
-    openssl_pem,
 };
 
 pub const SshPublicKeyInfo = struct {
@@ -112,11 +110,65 @@ pub const AddResult = struct {
     }
 };
 
-pub const ThirdPartyVerifyOutcome = enum {
+pub const VerifyOutcome = enum {
     verified,
     untrusted_fallback,
     failed_closed,
 };
+
+const OFFICIAL_OWNER: []const u8 = "quicksilver-ai";
+const MAX_OFFICIAL_KEYS: usize = 2;
+
+/// True only in a test build (`-Dtest-release-key=<public key>`), which trusts that key instead of
+/// the tracked ones. `qpk --version` then says `[test-key]`, and the release scripts refuse it.
+pub const HAS_TEST_RELEASE_KEY: bool = qpk_trust_opts.test_release_key.len > 0;
+
+/// The keys that may sign `quicksilver-ai/*` releases.
+pub const OFFICIAL_KEYS: []const AllowedSignerEntry = blk: {
+    @setEvalBranchQuota(20_000);
+    const text = if (HAS_TEST_RELEASE_KEY) qpk_trust_opts.test_release_key else @embedFile("official_release_keys");
+    const parsed = parseOfficialKeys(text) orelse
+        @compileError("packages/quickpack/release-keys.pub must have one or two lines 'ssh-ed25519 <key> [comment]'");
+    const keys = parsed.items[0..parsed.len].*;
+    break :blk &keys;
+};
+
+const OfficialKeys = struct {
+    items: [MAX_OFFICIAL_KEYS]AllowedSignerEntry = undefined,
+    len: usize = 0,
+};
+
+/// Takes only plain Ed25519 lines, so the file can neither widen the trust with an OpenSSH option
+/// (`cert-authority`, `namespaces=`) nor name another publisher. Null for anything else.
+fn parseOfficialKeys(text: []const u8) ?OfficialKeys {
+    // Base64 of the wire header: "ssh-ed25519" and the length 32. With the key it is 51 bytes.
+    const header = "AAAAC3NzaC1lZDI1NTE5AAAAI";
+    var out: OfficialKeys = .{};
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        var toks = std.mem.tokenizeAny(u8, line, " \t");
+        const key_type = toks.next().?;
+        const blob = toks.next() orelse return null;
+        if (!std.mem.eql(u8, key_type, "ssh-ed25519") or blob.len != 68 or !std.mem.startsWith(u8, blob, header)) return null;
+        for (blob) |c| if (b64Val(c) == null) return null;
+        // The last two bits of the length are the first two of this character.
+        if (b64Val(blob[header.len]).? >> 4 != 0) return null;
+        if (out.len == MAX_OFFICIAL_KEYS) return null;
+        out.items[out.len] = .{ .owner = @constCast(OFFICIAL_OWNER), .key_type = @constCast(key_type), .key_blob = @constCast(blob) };
+        out.len += 1;
+    }
+    return if (out.len == 0) null else out;
+}
+
+/// True if `info` is one of the built-in keys.
+pub fn isOfficialKey(info: *const SshPublicKeyInfo) bool {
+    for (OFFICIAL_KEYS) |k| {
+        if (std.mem.eql(u8, k.key_type, info.key_type) and std.mem.eql(u8, k.key_blob, info.key_blob)) return true;
+    }
+    return false;
+}
 
 pub fn freeEntries(a: Allocator, entries: []AllowedSignerEntry) void {
     for (entries) |*e| e.deinit(a);
@@ -135,7 +187,7 @@ pub fn freeTrustOverrides(a: Allocator, items: []TrustPublisherOverride) void {
 
 /// Returns true iff `slug` (`owner/repo`) belongs to the official `quicksilver-ai` org.
 pub fn isOfficialRepoSlug(slug: []const u8) bool {
-    return std.ascii.startsWithIgnoreCase(slug, "quicksilver-ai/");
+    return std.ascii.startsWithIgnoreCase(slug, OFFICIAL_OWNER ++ "/");
 }
 
 /// Validates and normalizes a third-party publisher owner name to lowercase ASCII.
@@ -149,7 +201,7 @@ pub fn normalizePublisherAlloc(a: Allocator, raw: []const u8) Error![]u8 {
         }
     }
     if (!manifest.isSafeName(raw)) return error.InvalidPublisherName;
-    if (std.ascii.eqlIgnoreCase(raw, "quicksilver-ai")) {
+    if (std.ascii.eqlIgnoreCase(raw, OFFICIAL_OWNER)) {
         return error.OfficialPublisherReserved;
     }
     const lower = try a.alloc(u8, raw.len);
@@ -417,7 +469,7 @@ pub fn parseAllowedSigners(a: Allocator, text: []const u8) Error![]AllowedSigner
         const owner = normalizePublisherAlloc(a, tok0) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.OfficialPublisherReserved => {
-                std.debug.print("qpk trust: refusing allowed_signers line {d}: 'quicksilver-ai' is reserved for the compiled-in official key\n", .{line_no});
+                std.debug.print("qpk trust: refusing allowed_signers line {d}: 'quicksilver-ai' is reserved for the built-in keys\n", .{line_no});
                 return error.InvalidAllowedSigners;
             },
             else => {
@@ -472,7 +524,7 @@ pub fn parseTrustPublisherOverridesAlloc(a: Allocator, raw_vals: []const []const
         var ov = parseTrustPublisherOverrideAlloc(a, rv) catch |err| {
             switch (err) {
                 error.OfficialPublisherReserved => std.debug.print(
-                    "qpk: --trust-publisher refuses 'quicksilver-ai'; official Quicksilver releases verify only against the compiled-in fingerprint\n",
+                    "qpk: --trust-publisher refuses 'quicksilver-ai'; qpk checks its releases only against the built-in keys\n",
                     .{},
                 ),
                 error.OutOfMemory => return error.OutOfMemory,
@@ -604,18 +656,34 @@ fn readRegularFileAlloc(a: Allocator, path: []const u8, max_bytes: usize) Error!
     };
 }
 
-/// Detects whether a publisher signing key file is an OpenSSH key (private or `.pub`)
-/// or an OpenSSL PEM private key (used by official `release-qpk.yml`).
-pub fn detectSigningKeyFormat(a: Allocator, key_path: []const u8) Error!SigningKeyFormat {
-    const bytes = try readRegularFileAlloc(a, key_path, 64 * 1024);
+/// Refuses a signing key file that is not an OpenSSH key (private or `.pub`), or a private key that
+/// other users can read. `ssh-keygen` refuses the latter too, but only when it signs.
+pub fn checkSigningKeyFile(a: Allocator, key_path: []const u8) Error!void {
+    var parent = store.Dir.openPath(a, std.fs.path.dirname(key_path) orelse ".") catch return error.IoFailed;
+    defer parent.close();
+    const max_bytes = 64 * 1024;
+    var file = fsopen.openFile(a, parent.fd, std.fs.path.basename(key_path), .{
+        .source = .project,
+        .max_bytes = max_bytes,
+    }) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        else => return error.IoFailed,
+    };
+    defer file.close();
+    const bytes = fsopen.readFdAlloc(a, file.fd, max_bytes) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        else => return error.IoFailed,
+    };
     defer a.free(bytes);
     const trimmed = std.mem.trimStart(u8, bytes, " \t\r\n");
-    if (std.mem.startsWith(u8, trimmed, "-----BEGIN OPENSSH PRIVATE KEY-----")) return .ssh;
+    if (std.mem.startsWith(u8, trimmed, "-----BEGIN OPENSSH PRIVATE KEY-----")) {
+        if (file.mode & 0o077 != 0) return error.KeyFileReadableByOthers;
+        return;
+    }
     var toks = std.mem.tokenizeAny(u8, trimmed, " \t\r\n");
     if (toks.next()) |first| {
-        if (isSupportedSshKeyType(first)) return .ssh;
+        if (isSupportedSshKeyType(first)) return;
     }
-    if (std.mem.indexOf(u8, bytes, "-----BEGIN ") != null) return .openssl_pem;
     return error.InvalidSshKey;
 }
 
@@ -1052,6 +1120,97 @@ fn formatCliTrustOverridesForOwnerAlloc(a: Allocator, overrides: []const TrustPu
     return try buf.toOwnedSlice(a);
 }
 
+/// Verifies `SHA256SUMS.sig` with the keys in `trusted`, which are all of one publisher. A missing or
+/// wrong signature always fails closed. `advice` ends every such message.
+fn verifyKnownPublisher(
+    a: Allocator,
+    io: std.Io,
+    trusted: []const AllowedSignerEntry,
+    repo_slug: []const u8,
+    advice: []const u8,
+    sums_body: []const u8,
+    sums_map: *const std.StringArrayHashMapUnmanaged([64]u8),
+    sig_bytes_opt: ?[]const u8,
+    rel_pub_bytes_opt: ?[]const u8,
+    tool_env: tools.EnvLookup,
+) Error!VerifyOutcome {
+    const owner = trusted[0].owner;
+    if (!try tools.isToolAvailable(a, .ssh_keygen_verify, tool_env)) {
+        std.debug.print(
+            "qpk: ssh-keygen (OpenSSH >= 8.2) is required to verify signed releases for trusted publisher '{s}'; install openssh-client\n",
+            .{owner},
+        );
+        return .failed_closed;
+    }
+    const trusted_fps = try formatTrustedFingerprintsAlloc(a, io, trusted, tool_env);
+    defer a.free(trusted_fps);
+
+    const sig_bytes = sig_bytes_opt orelse {
+        std.debug.print(
+            "qpk: refusing release for '{s}': missing SHA256SUMS.sig (trusted publisher '{s}' expects {s}). {s}\n",
+            .{ repo_slug, owner, trusted_fps, advice },
+        );
+        return .failed_closed;
+    };
+    if (!isSshSignatureArmored(sig_bytes)) {
+        std.debug.print(
+            "qpk: refusing release for '{s}': SHA256SUMS.sig is not an SSH signature (trusted publisher '{s}' expects {s}). {s}\n",
+            .{ repo_slug, owner, trusted_fps, advice },
+        );
+        return .failed_closed;
+    }
+    if (try verifyWithSingleOwnerAllowedSigners(a, io, owner, trusted, sums_body, sig_bytes, tool_env)) {
+        if (rel_pub_bytes_opt) |rpub| {
+            if (sums_map.get("release.pub")) |want_sha| {
+                const got_sha = fsopen.sha256BytesHex(rpub);
+                if (!std.ascii.eqlIgnoreCase(&got_sha, &want_sha)) {
+                    std.debug.print("qpk: refusing release for '{s}': signed release.pub digest mismatch. {s}\n", .{ repo_slug, advice });
+                    return .failed_closed;
+                }
+            }
+        }
+        return .verified;
+    }
+
+    const incoming_fp_opt = try checkNovalidateFingerprintAlloc(a, io, sums_body, sig_bytes, tool_env);
+    defer if (incoming_fp_opt) |fp| a.free(fp);
+    if (incoming_fp_opt) |inc_fp| {
+        std.debug.print(
+            "qpk: refusing release for '{s}': publisher '{s}' signed with unrecognized key {s} (trusted: {s}). {s}\n",
+            .{ repo_slug, owner, inc_fp, trusted_fps, advice },
+        );
+    } else {
+        std.debug.print(
+            "qpk: refusing release for '{s}': SHA256SUMS.sig verification failed for trusted publisher '{s}' (trusted: {s}). {s}\n",
+            .{ repo_slug, owner, trusted_fps, advice },
+        );
+    }
+    return .failed_closed;
+}
+
+/// Verifies a `quicksilver-ai/*` release with `keys`, which are `OFFICIAL_KEYS` outside unit tests.
+/// The releases before qpk 0.7.0 have only an OpenSSL signature (`release.pem`) and are refused.
+pub fn verifyOfficialRelease(
+    a: Allocator,
+    io: std.Io,
+    keys: []const AllowedSignerEntry,
+    repo_slug: []const u8,
+    sums_body: []const u8,
+    sums_map: *const std.StringArrayHashMapUnmanaged([64]u8),
+    sig_bytes_opt: ?[]const u8,
+    tool_env: tools.EnvLookup,
+) Error!VerifyOutcome {
+    const update = "https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install";
+    const advice = if (sig_bytes_opt) |sig|
+        (if (isSshSignatureArmored(sig))
+            "If quicksilver-ai has a new key, this qpk is too old for it: run the installer again: " ++ update
+        else
+            "This release has only the old OpenSSL signature (release.pem), which qpk no longer accepts: use a newer release. For qpk itself, run the installer again: " ++ update)
+    else
+        "Every release of quicksilver-ai is signed, so do not use this one";
+    return verifyKnownPublisher(a, io, keys, repo_slug, advice, sums_body, sums_map, sig_bytes_opt, null, tool_env);
+}
+
 /// Verifies a third-party GitHub release using Git-style SSH signing (`allowed_signers` +
 /// `release.pub` + `SSHSIG` `SHA256SUMS.sig`, namespace `qpk-release`).
 ///
@@ -1082,7 +1241,7 @@ pub fn verifyThirdPartySshRelease(
     sig_bytes_opt: ?[]const u8,
     rel_pub_bytes_opt: ?[]const u8,
     tool_env: tools.EnvLookup,
-) Error!ThirdPartyVerifyOutcome {
+) Error!VerifyOutcome {
     const owner = try normalizePublisherAlloc(a, owner_raw);
     defer a.free(owner);
 
@@ -1097,68 +1256,16 @@ pub fn verifyThirdPartySshRelease(
         }
     }
     const has_cli_override = hasCliTrustOverrideForOwner(trust_overrides, owner);
-    const has_ssh_keygen = try tools.isToolAvailable(a, .ssh_keygen_verify, tool_env);
 
     // ── Branch A: KNOWN publisher in allowed_signers -> ALWAYS fail closed (ready-built OR source) ──
     if (owner_entries.items.len > 0) {
-        if (!has_ssh_keygen) {
-            std.debug.print(
-                "qpk: ssh-keygen (OpenSSH >= 8.2) is required to verify signed releases for trusted publisher '{s}'; install openssh-client or run `qpk trust remove {s}`\n",
-                .{ owner, owner },
-            );
-            return .failed_closed;
-        }
-        const trusted_fps = try formatTrustedFingerprintsAlloc(a, io, owner_entries.items, tool_env);
-        defer a.free(trusted_fps);
-
-        const sig_bytes = sig_bytes_opt orelse {
-            std.debug.print(
-                "qpk: refusing release for '{s}': missing SHA256SUMS.sig (trusted publisher '{s}' expects {s}; verify out-of-band, or revoke a key with `qpk trust remove {s} --fingerprint <SHA256:...>`, or untrust all keys with `qpk trust remove {s}`)\n",
-                .{ repo_slug, owner, trusted_fps, owner, owner },
-            );
-            return .failed_closed;
-        };
-        if (!isSshSignatureArmored(sig_bytes)) {
-            std.debug.print(
-                "qpk: refusing release for '{s}': SHA256SUMS.sig is not an SSH signature (trusted publisher '{s}' expects {s}; verify out-of-band, or revoke a key with `qpk trust remove {s} --fingerprint <SHA256:...>`, or untrust all keys with `qpk trust remove {s}`)\n",
-                .{ repo_slug, owner, trusted_fps, owner, owner },
-            );
-            return .failed_closed;
-        }
-        const ok = try verifyWithSingleOwnerAllowedSigners(a, io, owner, owner_entries.items, sums_body, sig_bytes, tool_env);
-        if (ok) {
-            if (rel_pub_bytes_opt) |rpub| {
-                if (sums_map.get("release.pub")) |want_sha| {
-                    const got_sha = fsopen.sha256BytesHex(rpub);
-                    if (!std.ascii.eqlIgnoreCase(&got_sha, &want_sha)) {
-                        std.debug.print(
-                            "qpk: refusing release for '{s}': signed release.pub digest mismatch (verify out-of-band, or revoke a key with `qpk trust remove {s} --fingerprint <SHA256:...>`)\n",
-                            .{ repo_slug, owner },
-                        );
-                        return .failed_closed;
-                    }
-                }
-            }
-            return .verified;
-        }
-
-        // Verification failed for a known publisher: extract incoming fingerprint if possible
-        // and print both fingerprints plus safe key-rotation recovery commands.
-        const incoming_fp_opt = try checkNovalidateFingerprintAlloc(a, io, sums_body, sig_bytes, tool_env);
-        defer if (incoming_fp_opt) |fp| a.free(fp);
-
-        if (incoming_fp_opt) |inc_fp| {
-            std.debug.print(
-                "qpk: refusing release for '{s}': publisher '{s}' signed with unrecognized key {s} (trusted: {s}). After verifying a key rotation out-of-band, run `qpk trust add {s} <key>` (keeps earlier keys for older releases; revoke a compromised key with `qpk trust remove {s} --fingerprint <SHA256:...>`)\n",
-                .{ repo_slug, owner, inc_fp, trusted_fps, owner, owner },
-            );
-        } else {
-            std.debug.print(
-                "qpk: refusing release for '{s}': SHA256SUMS.sig verification failed for trusted publisher '{s}' (trusted: {s}). After verifying a key rotation out-of-band, run `qpk trust add {s} <key>` (keeps earlier keys for older releases; revoke a compromised key with `qpk trust remove {s} --fingerprint <SHA256:...>`)\n",
-                .{ repo_slug, owner, trusted_fps, owner, owner },
-            );
-        }
-        return .failed_closed;
+        const advice = try std.fmt.allocPrint(
+            a,
+            "After verifying a key rotation out-of-band, run {f} (keeps earlier keys for older releases; revoke a compromised key with {f})",
+            .{ process_scope.here(&.{.{ .id = .trust_add, .args = &.{ owner, "<key>" } }}), process_scope.here(&.{.{ .id = .trust_remove, .args = &.{ owner, "--fingerprint", "<SHA256:...>" } }}) },
+        );
+        defer a.free(advice);
+        return verifyKnownPublisher(a, io, owner_entries.items, repo_slug, advice, sums_body, sums_map, sig_bytes_opt, rel_pub_bytes_opt, tool_env);
     }
 
     // ── Branch B: UNKNOWN publisher (not in allowed_signers) ──
@@ -1203,7 +1310,7 @@ pub fn verifyThirdPartySshRelease(
         }
     }
 
-    if (!has_ssh_keygen) {
+    if (!try tools.isToolAvailable(a, .ssh_keygen_verify, tool_env)) {
         if (has_cli_override) {
             std.debug.print(
                 "qpk: ssh-keygen (OpenSSH >= 8.2) is required to verify --trust-publisher for '{s}'; install openssh-client\n",
@@ -1268,13 +1375,13 @@ pub fn verifyThirdPartySshRelease(
 
     // Sub-branch B3: Non-TTY or declined -> never write allowed_signers, build from source.
     std.debug.print(
-        "qpk: third-party publisher '{s}' ({s}, key {s}) is not trusted; run `qpk trust add {s} <key>` or pass `--trust-publisher {s}={s}` to allow ready-built installs (building from source)\n",
-        .{ owner, repo_slug, pub_info.fingerprint, owner, owner, pub_info.fingerprint },
+        "qpk: third-party publisher '{s}' ({s}, key {s}) is not trusted; run {f} or pass `--trust-publisher {s}={s}` to allow ready-built installs (building from source)\n",
+        .{ owner, repo_slug, pub_info.fingerprint, process_scope.here(&.{.{ .id = .trust_add, .args = &.{ owner, "<key>" } }}), owner, pub_info.fingerprint },
     );
     return .untrusted_fallback;
 }
 
-test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc, parseTrustPublisherOverrideAlloc, parseTrustPublisherOverridesAlloc, allowedSignersPathAlloc, validateSshPubKeyWireBlob, computeSshKeyFingerprintAlloc, parseAllowedSigners, loadAllowedSigners, tryParseAndFingerprintSshPubKeyAlloc, canonicalizeAndFingerprintSshPubKeyAlloc, readRegularFileAlloc, detectSigningKeyFormat, deriveSshPublicKeyFromSigningKeyAlloc, signAndSelfVerifySumsSsh, addTrustedPublisher, listTrustedPublishers, removeTrustedPublisher, verifyWithSingleOwnerAllowedSigners, checkNovalidateFingerprintAlloc, formatTrustedFingerprintsAlloc, verifyThirdPartySshRelease" {
+test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc, parseTrustPublisherOverrideAlloc, parseTrustPublisherOverridesAlloc, allowedSignersPathAlloc, validateSshPubKeyWireBlob, computeSshKeyFingerprintAlloc, parseAllowedSigners, loadAllowedSigners, tryParseAndFingerprintSshPubKeyAlloc, canonicalizeAndFingerprintSshPubKeyAlloc, readRegularFileAlloc, checkSigningKeyFile, deriveSshPublicKeyFromSigningKeyAlloc, signAndSelfVerifySumsSsh, addTrustedPublisher, listTrustedPublishers, removeTrustedPublisher, verifyWithSingleOwnerAllowedSigners, checkNovalidateFingerprintAlloc, formatTrustedFingerprintsAlloc, verifyKnownPublisher, verifyOfficialRelease, verifyThirdPartySshRelease" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1324,7 +1431,7 @@ test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc,
         try std.testing.expect(g.status == .exited and g.status.exited == 0);
     }
 
-    try std.testing.expectEqual(SigningKeyFormat.ssh, try detectSigningKeyFormat(a, k1_path));
+    try checkSigningKeyFile(a, k1_path);
     var pub1 = try deriveSshPublicKeyFromSigningKeyAlloc(a, io, k1_path, tool_env);
     defer pub1.deinit(a);
     var pub2 = try deriveSshPublicKeyFromSigningKeyAlloc(a, io, k2_path, tool_env);
@@ -1347,22 +1454,22 @@ test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc,
 
     // Unknown publisher, non-TTY -> untrusted_fallback (never prompts, never writes allowed_signers).
     try std.testing.expectEqual(
-        ThirdPartyVerifyOutcome.untrusted_fallback,
+        VerifyOutcome.untrusted_fallback,
         try verifyThirdPartySshRelease(a, io, "AliceOrg", "AliceOrg/pkg", home_env, &.{}, true, false, sums_body, &empty_sums, sig1_bytes, pub1.canonical_line, tool_env),
     );
     // Unknown publisher + source-only selection -> untrusted_fallback cleanly without prompting.
     try std.testing.expectEqual(
-        ThirdPartyVerifyOutcome.untrusted_fallback,
+        VerifyOutcome.untrusted_fallback,
         try verifyThirdPartySshRelease(a, io, "AliceOrg", "AliceOrg/pkg", home_env, &.{}, false, false, sums_body, &empty_sums, null, null, no_ssh_env),
     );
     // Unknown publisher + unverifiable sig against release.pub -> untrusted_fallback (review point 3, no prompt).
     try std.testing.expectEqual(
-        ThirdPartyVerifyOutcome.untrusted_fallback,
+        VerifyOutcome.untrusted_fallback,
         try verifyThirdPartySshRelease(a, io, "AliceOrg", "AliceOrg/pkg", home_env, &.{}, true, false, sums_body, &empty_sums, sig1_bytes, pub2.canonical_line, tool_env),
     );
     // Unknown publisher + missing ssh-keygen -> untrusted_fallback (source fallback).
     try std.testing.expectEqual(
-        ThirdPartyVerifyOutcome.untrusted_fallback,
+        VerifyOutcome.untrusted_fallback,
         try verifyThirdPartySshRelease(a, io, "AliceOrg", "AliceOrg/pkg", home_env, &.{}, true, false, sums_body, &empty_sums, sig1_bytes, pub1.canonical_line, no_ssh_env),
     );
     // Unknown publisher + --trust-publisher match -> verified (without persisting).
@@ -1371,7 +1478,7 @@ test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc,
     var ov_ok = try parseTrustPublisherOverrideAlloc(a, ov_ok_str);
     defer ov_ok.deinit(a);
     try std.testing.expectEqual(
-        ThirdPartyVerifyOutcome.verified,
+        VerifyOutcome.verified,
         try verifyThirdPartySshRelease(a, io, "AliceOrg", "AliceOrg/pkg", home_env, &.{ov_ok}, true, false, sums_body, &empty_sums, sig1_bytes, pub1.canonical_line, tool_env),
     );
     // Unknown publisher + --trust-publisher mismatch -> failed_closed (for BOTH prebuilt and source!).
@@ -1380,17 +1487,17 @@ test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc,
     var ov_bad = try parseTrustPublisherOverrideAlloc(a, ov_bad_str);
     defer ov_bad.deinit(a);
     try std.testing.expectEqual(
-        ThirdPartyVerifyOutcome.failed_closed,
+        VerifyOutcome.failed_closed,
         try verifyThirdPartySshRelease(a, io, "AliceOrg", "AliceOrg/pkg", home_env, &.{ov_bad}, true, false, sums_body, &empty_sums, sig1_bytes, pub1.canonical_line, tool_env),
     );
     try std.testing.expectEqual(
-        ThirdPartyVerifyOutcome.failed_closed,
+        VerifyOutcome.failed_closed,
         try verifyThirdPartySshRelease(a, io, "AliceOrg", "AliceOrg/pkg", home_env, &.{ov_bad}, false, false, sums_body, &empty_sums, sig1_bytes, pub1.canonical_line, tool_env),
     );
     // Repeatable --trust-publisher for the same owner during key rotation (#1867 item 4):
     // second override matches even when the first override does not.
     try std.testing.expectEqual(
-        ThirdPartyVerifyOutcome.verified,
+        VerifyOutcome.verified,
         try verifyThirdPartySshRelease(a, io, "AliceOrg", "AliceOrg/pkg", home_env, &.{ ov_bad, ov_ok }, true, false, sums_body, &empty_sums, sig1_bytes, pub1.canonical_line, tool_env),
     );
 
@@ -1409,29 +1516,29 @@ test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc,
     try std.testing.expectEqualStrings(pub1.fingerprint, listed[0].fingerprint);
 
     try std.testing.expectEqual(
-        ThirdPartyVerifyOutcome.verified,
+        VerifyOutcome.verified,
         try verifyThirdPartySshRelease(a, io, "AliceOrg", "AliceOrg/pkg", home_env, &.{}, true, false, sums_body, &empty_sums, sig1_bytes, pub1.canonical_line, tool_env),
     );
     try std.testing.expectEqual(
-        ThirdPartyVerifyOutcome.verified,
+        VerifyOutcome.verified,
         try verifyThirdPartySshRelease(a, io, "AliceOrg", "AliceOrg/pkg", home_env, &.{}, false, false, sums_body, &empty_sums, sig1_bytes, pub1.canonical_line, tool_env),
     );
     // Known publisher + missing ssh-keygen -> failed_closed (prebuilt AND source!).
     try std.testing.expectEqual(
-        ThirdPartyVerifyOutcome.failed_closed,
+        VerifyOutcome.failed_closed,
         try verifyThirdPartySshRelease(a, io, "AliceOrg", "AliceOrg/pkg", home_env, &.{}, true, false, sums_body, &empty_sums, sig1_bytes, pub1.canonical_line, no_ssh_env),
     );
     try std.testing.expectEqual(
-        ThirdPartyVerifyOutcome.failed_closed,
+        VerifyOutcome.failed_closed,
         try verifyThirdPartySshRelease(a, io, "AliceOrg", "AliceOrg/pkg", home_env, &.{}, false, false, sums_body, &empty_sums, sig1_bytes, pub1.canonical_line, no_ssh_env),
     );
     // Known publisher + missing sig -> failed_closed (prebuilt AND source!).
     try std.testing.expectEqual(
-        ThirdPartyVerifyOutcome.failed_closed,
+        VerifyOutcome.failed_closed,
         try verifyThirdPartySshRelease(a, io, "AliceOrg", "AliceOrg/pkg", home_env, &.{}, true, false, sums_body, &empty_sums, null, pub1.canonical_line, tool_env),
     );
     try std.testing.expectEqual(
-        ThirdPartyVerifyOutcome.failed_closed,
+        VerifyOutcome.failed_closed,
         try verifyThirdPartySshRelease(a, io, "AliceOrg", "AliceOrg/pkg", home_env, &.{}, false, false, sums_body, &empty_sums, null, pub1.canonical_line, tool_env),
     );
     // Known publisher + different key signature -> failed_closed (prebuilt AND source!).
@@ -1439,17 +1546,17 @@ test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc,
     const sig2_bytes = try tmp.dir.readFileAlloc(io, "SHA256SUMS.sig", a, .limited(64 * 1024));
     defer a.free(sig2_bytes);
     try std.testing.expectEqual(
-        ThirdPartyVerifyOutcome.failed_closed,
+        VerifyOutcome.failed_closed,
         try verifyThirdPartySshRelease(a, io, "AliceOrg", "AliceOrg/pkg", home_env, &.{}, true, false, sums_body, &empty_sums, sig2_bytes, pub2.canonical_line, tool_env),
     );
     try std.testing.expectEqual(
-        ThirdPartyVerifyOutcome.failed_closed,
+        VerifyOutcome.failed_closed,
         try verifyThirdPartySshRelease(a, io, "AliceOrg", "AliceOrg/pkg", home_env, &.{}, false, false, sums_body, &empty_sums, sig2_bytes, pub2.canonical_line, tool_env),
     );
     // Unknown publisher + matching --trust-publisher (pub1) + release.pub=pub1 + sig signed by DIFFERENT key k2:
     // MUST fail closed (kills removal of the cryptographic verify against release.pub before --trust-publisher!).
     try std.testing.expectEqual(
-        ThirdPartyVerifyOutcome.failed_closed,
+        VerifyOutcome.failed_closed,
         try verifyThirdPartySshRelease(a, io, "OtherOrg", "OtherOrg/pkg", home_env, &.{.{ .owner = @constCast("otherorg"), .fingerprint = pub1.fingerprint }}, true, false, sums_body, &empty_sums, sig2_bytes, pub1.canonical_line, tool_env),
     );
 
@@ -1655,7 +1762,7 @@ test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc,
             freeEntries(alloc, loaded);
             const raw_key = try readRegularFileAlloc(alloc, key_path, 64 * 1024);
             alloc.free(raw_key);
-            _ = try detectSigningKeyFormat(alloc, key_path);
+            try checkSigningKeyFile(alloc, key_path);
         }
     }.body, .{ home_env, pub1.canonical_line, pub1.key_type, pub1.key_blob, pub1.fingerprint, k1_path });
     try std.testing.expect(runs_pure >= 4);
@@ -1715,7 +1822,36 @@ test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc,
             var sm: std.StringArrayHashMapUnmanaged([64]u8) = .empty;
             defer sm.deinit(alloc);
             _ = try verifyThirdPartySshRelease(alloc, io_arg, "oompub", "oompub/pkg", he, &.{}, true, false, sb, &sm, s1, pub_info.canonical_line, te);
+            _ = try verifyKnownPublisher(alloc, io_arg, &single, "oompub/pkg", "advice", sb, &sm, s1, null, te);
+            _ = try verifyOfficialRelease(alloc, io_arg, &single, "quicksilver-ai/pkg", sb, &sm, s1, te);
         }
     }.body, .{ io, home_env, k1_path, &pub1, sums_path, sums_body, sig_path, sig1_bytes, no_ssh_env });
     try std.testing.expect(runs_ssh >= 4);
+}
+
+test "parseOfficialKeys takes only one or two plain Ed25519 key lines" {
+    const good = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICzOYXa9xiLVIIrMg7TVTrf6qOQjgP+sOxoWqZ8Ovc/u";
+    const one = parseOfficialKeys("# comment\n\n" ++ good ++ " the comment of the key\n").?;
+    try std.testing.expectEqual(@as(usize, 1), one.len);
+    try std.testing.expectEqualStrings("quicksilver-ai", one.items[0].owner);
+    try std.testing.expectEqualStrings(good["ssh-ed25519 ".len..], one.items[0].key_blob);
+    try validateSshPubKeyWireBlob(std.testing.allocator, one.items[0].key_type, one.items[0].key_blob);
+    try std.testing.expectEqual(@as(usize, 2), parseOfficialKeys(good ++ "\n" ++ good).?.len);
+
+    for ([_][]const u8{
+        "",
+        "# only a comment\n",
+        good ++ "\n" ++ good ++ "\n" ++ good,
+        "ssh-ed25519",
+        "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ",
+        "cert-authority " ++ good,
+        "namespaces=\"git\" " ++ good,
+        "quicksilver-ai " ++ good,
+        // Too short, too long, not Base64, another type in the wire header, another key length.
+        good[0 .. good.len - 1],
+        good ++ "A",
+        good[0 .. good.len - 1] ++ "=",
+        "ssh-ed25519 AAAAB3NzaC1lZDI1NTE5AAAAICzOYXa9xiLVIIrMg7TVTrf6qOQjgP+sOxoWqZ8Ovc/u",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIQzOYXa9xiLVIIrMg7TVTrf6qOQjgP+sOxoWqZ8Ovc/u",
+    }) |text| try std.testing.expect(parseOfficialKeys(text) == null);
 }

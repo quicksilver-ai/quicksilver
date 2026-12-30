@@ -107,6 +107,21 @@ const CUDA_SM90_YAML =
     \\
 ;
 
+test "recipes (#2215): the mismatch reason of a number names the wanted and the found value" {
+    const gpa = std.testing.allocator;
+    const Row = struct { target: qd.TargetSpec, device: qd.MatchProfile, want: []const u8 };
+    const rows = [_]Row{
+        .{ .target = .{ .memory_gb = 16 }, .device = .{ .memory_gb = 8 }, .want = "memory_gb mismatch: recipe wants 16, device has 8" },
+        .{ .target = .{ .memory_gb = 16 }, .device = .{}, .want = "memory_gb unknown: recipe wants 16, device value not reported" },
+        .{ .target = .{ .chip = "NVIDIA RTX 5090" }, .device = .{}, .want = "chip: chip mismatch (NVIDIA RTX 5090)" },
+    };
+    for (rows) |row| {
+        const reason = try qs.recipes.formatMismatchReasonAlloc(gpa, &qd.devmatch.accepts(&row.device, &row.target));
+        defer gpa.free(reason);
+        try std.testing.expectEqualStrings(row.want, reason);
+    }
+}
+
 test "S4 T1 & T2 & T9: recipe sets context on matching device only, flags beat recipe, settings_json stays empty, R6 no-match root mismatches, canonical startup line lists variants" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -1762,7 +1777,7 @@ test "S5 (#825): every shipped recipe in recipes/<backend>/ loads in qsrv with p
     var conflict: qd.devmatch.SealConflict = undefined;
     var rset = try qs.recipes.loadServeRecipeSet(gpa, io, null, repo_root, &conflict);
     defer rset.deinit(gpa);
-    try std.testing.expectEqual(@as(usize, 6), rset.recipes.len);
+    try std.testing.expectEqual(@as(usize, 9), rset.recipes.len);
     // All legacy top-level schema-1 files and recipes/adapters/ are moved away -> 0 skipped entries.
     try std.testing.expectEqual(@as(usize, 0), rset.skipped.len);
 
@@ -1902,6 +1917,96 @@ test "S5 (#825): every shipped recipe in recipes/<backend>/ loads in qsrv with p
         try std.testing.expectEqual(@as(usize, 1), res.chain.len);
         try std.testing.expectEqualStrings("cuda/sm86-rtx-3090", res.chain[0].name);
         try std.testing.expectEqualStrings("", res.options_json);
+
+        // 4b. NVIDIA RTX 5090 (sm_120, x86_64 discrete) -> [cuda/sm120-rtx-5090].
+        {
+            var rtx5090 = try qd.testProfile(gpa, .{
+                .name = "nvidia-rtx-5090",
+                .device_id = "nvidia-rtx-5090",
+                .chip = "NVIDIA RTX 5090",
+                .vendor = qd.Vendor.nvidia,
+                .arch = qd.Arch.x86_64,
+                .os = qd.Os.linux,
+                .gpu_family = "sm_120",
+                .vram_gb = @as(u32, 32),
+                .unified_memory = false,
+                .endpoints = @as([]const []const u8, &.{"cuda"}),
+                .features = @as([]const []const u8, &.{ "fp4", "fp8", "bf16", "int8", "tma", "tensor_cores", "flash_attn" }),
+            }, .host);
+            defer rtx5090.deinit(gpa);
+
+            var r5090_diag: qs.recipes.Diagnostic = .{};
+            var r5090 = try qs.recipes.resolveServeConfig(gpa, .{
+                .device = &rtx5090,
+                .backend = "cuda",
+                .backend_rule = "single_device",
+                .set = &rset,
+            }, &r5090_diag);
+            defer r5090.deinit(gpa);
+            try std.testing.expectEqual(qd.ChainRule.matched, r5090.chain_rule);
+            try std.testing.expectEqual(@as(usize, 1), r5090.chain.len);
+            try std.testing.expectEqualStrings("cuda/sm120-rtx-5090", r5090.chain[0].name);
+        }
+
+        // 4c. NVIDIA GB10 DGX Spark (sm_121, arm64 unified) -> [cuda/sm121-gb10].
+        {
+            var gb10 = try qd.testProfile(gpa, .{
+                .name = "nvidia-gb10",
+                .device_id = "nvidia-gb10",
+                .chip = "NVIDIA GB10",
+                .vendor = qd.Vendor.nvidia,
+                .arch = qd.Arch.arm64,
+                .os = qd.Os.linux,
+                .gpu_family = "sm_121",
+                .vram_gb = @as(u32, 128),
+                .unified_memory = true,
+                .endpoints = @as([]const []const u8, &.{"cuda"}),
+                .features = @as([]const []const u8, &.{ "fp4", "fp8", "bf16", "int8", "tma", "tensor_cores", "flash_attn" }),
+            }, .host);
+            defer gb10.deinit(gpa);
+
+            var gb10_diag: qs.recipes.Diagnostic = .{};
+            var rgb10 = try qs.recipes.resolveServeConfig(gpa, .{
+                .device = &gb10,
+                .backend = "cuda",
+                .backend_rule = "single_device",
+                .set = &rset,
+            }, &gb10_diag);
+            defer rgb10.deinit(gpa);
+            try std.testing.expectEqual(qd.ChainRule.matched, rgb10.chain_rule);
+            try std.testing.expectEqual(@as(usize, 1), rgb10.chain.len);
+            try std.testing.expectEqualStrings("cuda/sm121-gb10", rgb10.chain[0].name);
+        }
+
+        // 4d. NVIDIA RTX PRO 6000 Blackwell (sm_120, x86_64 discrete 96 GiB) -> [cuda/sm120-rtx-pro-6000].
+        {
+            var rtx6000 = try qd.testProfile(gpa, .{
+                .name = "nvidia-rtx-pro-6000",
+                .device_id = "nvidia-rtx-pro-6000",
+                .chip = "NVIDIA RTX PRO 6000 Blackwell",
+                .vendor = qd.Vendor.nvidia,
+                .arch = qd.Arch.x86_64,
+                .os = qd.Os.linux,
+                .gpu_family = "sm_120",
+                .vram_gb = @as(u32, 96),
+                .unified_memory = false,
+                .endpoints = @as([]const []const u8, &.{"cuda"}),
+                .features = @as([]const []const u8, &.{ "fp4", "fp8", "bf16", "int8", "tma", "tensor_cores", "flash_attn" }),
+            }, .host);
+            defer rtx6000.deinit(gpa);
+
+            var r6000_diag: qs.recipes.Diagnostic = .{};
+            var r6000 = try qs.recipes.resolveServeConfig(gpa, .{
+                .device = &rtx6000,
+                .backend = "cuda",
+                .backend_rule = "single_device",
+                .set = &rset,
+            }, &r6000_diag);
+            defer r6000.deinit(gpa);
+            try std.testing.expectEqual(qd.ChainRule.matched, r6000.chain_rule);
+            try std.testing.expectEqual(@as(usize, 1), r6000.chain.len);
+            try std.testing.expectEqualStrings("cuda/sm120-rtx-pro-6000", r6000.chain[0].name);
+        }
 
         // Recipe parser refuses serve.engine_options.cuda_rms_threads naming the option.
         var rdiag: qs.recipes.Diagnostic = .{};
@@ -2311,6 +2416,26 @@ test "#1028: qsrv memory budget precedence, narrow-only device alloc_ceiling cla
         try qs.recipes.formatStartupLine(gpa, &aw.writer, &res_clamp);
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "clamped from 500000 MiB to device alloc_ceiling") != null);
     }
+
+    // 4. The hint for a model that does not fit names what set the limit, and an option only if raising it helps.
+    const machine = "This is the most that this machine can give a model. Use a smaller model or a smaller --context.";
+    for ([_]struct { set: *const qd.RecipeSet, env_mb: ?u64 = null, flag_mb: ?u64 = null, hint: []const u8 }{
+        .{ .set = &empty_set, .hint = machine },
+        .{ .set = &rset, .flag_mb = 500000, .hint = machine },
+        .{ .set = &rset, .env_mb = 32768, .flag_mb = 16384, .hint = "--memory-budget-mb set this limit. Raise it, or use a smaller model or a smaller --context." },
+        .{ .set = &rset, .env_mb = 32768, .hint = "QSRV_MEMORY_BUDGET_MB set this limit. Raise it, or use a smaller model or a smaller --context." },
+        .{ .set = &rset, .hint = "The recipe set this limit. Use a smaller model or a smaller --context." },
+    }) |case| {
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &mac512,
+            .backend = "metal",
+            .set = case.set,
+            .env_memory_budget_mb = case.env_mb,
+            .flags = .{ .memory_budget_mb = case.flag_mb },
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqualStrings(case.hint, res.memoryBudgetHint());
+    }
 }
 
 test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a terminal, explicit name/path, and no persistence" {
@@ -2327,6 +2452,7 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
     {
         var diag: qs.recipes.Diagnostic = .{};
         try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = null,
             .picker = null,
@@ -2340,6 +2466,7 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
         defer aw.deinit();
         var diag: qs.recipes.Diagnostic = .{};
         try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = null,
             .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
@@ -2352,6 +2479,7 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
     {
         var diag: qs.recipes.Diagnostic = .{};
         try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = null,
             .picker = null,
@@ -2365,6 +2493,7 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
     {
         var diag: qs.recipes.Diagnostic = .{};
         var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = null,
             .picker = null,
@@ -2381,6 +2510,7 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
         var aw: std.Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
         var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = null,
             .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
@@ -2395,6 +2525,7 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
     {
         var diag: qs.recipes.Diagnostic = .{};
         try std.testing.expectError(error.ModelChoiceNeeded, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = null,
             .picker = null,
@@ -2410,6 +2541,7 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
         defer aw.deinit();
         var diag: qs.recipes.Diagnostic = .{};
         try std.testing.expectError(error.EndOfStream, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = null,
             .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
@@ -2422,6 +2554,7 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
         var aw1: std.Io.Writer.Allocating = .init(gpa);
         defer aw1.deinit();
         var res1 = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = null,
             .picker = .{ .reader = &r1, .writer = &aw1.writer, .is_tty = true },
@@ -2433,6 +2566,7 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
 
         // Picker saves nothing: a second call still prompts (non-TTY fails closed again, TTY prompts again).
         try std.testing.expectError(error.ModelChoiceNeeded, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = null,
             .picker = null,
@@ -2441,6 +2575,7 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
         var aw2: std.Io.Writer.Allocating = .init(gpa);
         defer aw2.deinit();
         var res2 = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = null,
             .picker = .{ .reader = &r2, .writer = &aw2.writer, .is_tty = true },
@@ -2449,9 +2584,42 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
         try std.testing.expectEqualStrings("alpha_w", res2.package_name.?);
     }
 
+    // `alpha_w` belongs to the pack `qwen4_hint8`, for example as its table: no choice is left.
+    {
+        const entry =
+            \\        kind: weights
+            \\        source: path
+            \\        resolved: path:x
+            \\        base_identity_sha256: "qpk-base-inputs-v1:1111111111111111111111111111111111111111111111111111111111111111"
+            \\        prepared_sha256: "sha256-tree-v2:2222222222222222222222222222222222222222222222222222222222222222"
+            \\        edges:
+            \\          - want: head
+            \\            from:
+        ;
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "proj/quickpack.lock",
+            .data = "version: 5\nsections:\n  cpu/macos/arm64:\n    backend: cpu\n    os: macos\n    arch: arm64\n    build_mode: no-build\n    resolution: null\n    packages:\n" ++
+                "      alpha_w:\n        install_path: .quickpack/weights/alpha_w\n" ++ entry ++ " qwen4_hint8\n" ++
+                "      qwen4_hint8:\n        install_path: .quickpack/weights/qwen4_hint8\n" ++ entry ++ " \"root:app\"\n",
+        });
+        var diag: qs.recipes.Diagnostic = .{};
+        var res = qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
+            .project_dir = proj_dir,
+            .model_arg = null,
+            .picker = null,
+        }, &diag) catch |err| {
+            std.debug.print("{s}\n", .{diag.message()});
+            return err;
+        };
+        defer res.deinit(gpa);
+        try std.testing.expectEqualStrings("qwen4_hint8", res.package_name.?);
+    }
+
     // Explicit bare package name resolves from .quickpack/weights/; unknown bare name fails closed naming found packs.
     {
         var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = "alpha_w",
             .picker = null,
@@ -2463,6 +2631,7 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
     {
         var diag: qs.recipes.Diagnostic = .{};
         try std.testing.expectError(error.NotInstalled, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = "missing_w",
             .picker = null,
@@ -2475,6 +2644,7 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
     // Explicit filesystem path bypasses qpk lookup unchanged.
     {
         var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = "./local_weights",
             .picker = null,
@@ -2903,6 +3073,7 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
     {
         var diag: qs.recipes.Diagnostic = .{};
         try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .recipe_weight = "qwen4-hint8",
             .recipe_label = "metal/apple10@hint8",
@@ -2924,6 +3095,7 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
         defer aw.deinit();
         var diag: qs.recipes.Diagnostic = .{};
         try std.testing.expectError(error.WeightInstallDeclined, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .recipe_weight = "qwen4-hint8",
             .recipe_label = "metal/apple10@hint8",
@@ -2943,6 +3115,7 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
     {
         var diag: qs.recipes.Diagnostic = .{};
         try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .engine_package_dir = eng_dir,
             .endpoint = "metal",
@@ -2961,6 +3134,7 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
         defer aw.deinit();
         var diag: qs.recipes.Diagnostic = .{};
         try std.testing.expectError(error.EndOfStream, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .engine_package_dir = eng_dir,
             .endpoint = "metal",
@@ -2976,6 +3150,7 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
         var aw: std.Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
         var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .engine_package_dir = eng_dir,
             .endpoint = "metal",
@@ -2998,6 +3173,7 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
         var aw: std.Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
         var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .recipe_weight = "qwen4-hint8",
             .recipe_label = "metal/apple10@hint8",
@@ -3017,6 +3193,7 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
     FakeInstaller.reset();
     {
         var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .recipe_weight = "qwen4-hint8",
             .engine_package_dir = eng_dir,
@@ -3029,6 +3206,7 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
     }
     {
         var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = "qwen4-oq4e",
             .recipe_weight = "qwen4-hint8",
@@ -3412,6 +3590,7 @@ test "recipes: Diagnostic.set truncates instead of erasing and optional weight l
     defer gpa.free(proj_dir);
     var diag: qs.recipes.Diagnostic = .{};
     try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+        .scope = .project,
         .project_dir = proj_dir,
         .picker = null,
     }, &diag));
@@ -3465,6 +3644,7 @@ test "resolveProjectModel: filters optional weights by active endpoint and refus
     {
         var diag: qs.recipes.Diagnostic = .{};
         try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .endpoint = "metal",
             .picker = null,
@@ -3482,6 +3662,7 @@ test "resolveProjectModel: filters optional weights by active endpoint and refus
         var aw: std.Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
         try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = "cuda-only-pack",
             .endpoint = "metal",
@@ -4089,7 +4270,7 @@ test "recipes.resolveProjectBackend (#2168): user-global fallback outside a loca
             .synthetic_host = &host,
         });
         defer res.deinit(gpa);
-        try std.testing.expect(res.using_global_store);
+        try std.testing.expect(res.scope == .user);
         try std.testing.expectEqualStrings(global_proj, res.effective_project_dir);
         try std.testing.expect(!res.is_builtin_engine);
         try std.testing.expectEqualStrings("qwen4", res.selected_engine_name.?);
@@ -4097,6 +4278,7 @@ test "recipes.resolveProjectBackend (#2168): user-global fallback outside a loca
 
         // Global weight resolution via effective_project_dir: bare name, auto-select, and explicit path.
         var m_bare = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = res.effective_project_dir,
             .model_arg = "qwen4-pack",
         }, null);
@@ -4105,6 +4287,7 @@ test "recipes.resolveProjectBackend (#2168): user-global fallback outside a loca
         try std.testing.expect(std.mem.endsWith(u8, m_bare.model_dir, "/qpk_home/global/.quickpack/weights/qwen4-pack"));
 
         var m_auto = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = res.effective_project_dir,
             .model_arg = null,
         }, null);
@@ -4113,6 +4296,7 @@ test "recipes.resolveProjectBackend (#2168): user-global fallback outside a loca
         try std.testing.expectEqualStrings("qwen4-pack", m_auto.package_name.?);
 
         var m_path = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = res.effective_project_dir,
             .model_arg = explicit_model,
         }, null);
@@ -4132,7 +4316,7 @@ test "recipes.resolveProjectBackend (#2168): user-global fallback outside a loca
             .synthetic_host = &host,
         });
         defer res.deinit(gpa);
-        try std.testing.expect(res.using_global_store);
+        try std.testing.expect(res.scope == .user);
         try std.testing.expect(!res.is_builtin_engine);
         try std.testing.expectEqualStrings("qwen4", res.selected_engine_name.?);
     }
@@ -4148,7 +4332,7 @@ test "recipes.resolveProjectBackend (#2168): user-global fallback outside a loca
             .synthetic_host = &host,
         });
         defer res.deinit(gpa);
-        try std.testing.expect(!res.using_global_store);
+        try std.testing.expect(res.scope == .project);
         try std.testing.expect(res.is_builtin_engine);
         try std.testing.expectEqualStrings(empty_cwd, res.effective_project_dir);
     }
@@ -4165,7 +4349,7 @@ test "recipes.resolveProjectBackend (#2168): user-global fallback outside a loca
             .synthetic_host = &host,
         });
         defer res.deinit(gpa);
-        try std.testing.expect(res.using_global_store);
+        try std.testing.expect(res.scope == .user);
         try std.testing.expect(!res.is_builtin_engine);
         try std.testing.expectEqualStrings("home_eng", res.selected_engine_name.?);
     }
@@ -4219,7 +4403,7 @@ test "recipes.resolveProjectBackend (#2168): user-global fallback outside a loca
             .synthetic_host = &host,
         });
         defer res.deinit(gpa);
-        try std.testing.expect(!res.using_global_store);
+        try std.testing.expect(res.scope == .project);
         try std.testing.expect(res.is_builtin_engine);
         try std.testing.expectEqualStrings(local_proj, res.effective_project_dir);
 
@@ -4260,15 +4444,15 @@ test "recipes.resolveProjectBackend (#2168): user-global fallback outside a loca
         });
         const user = try std.fs.path.join(gpa, &.{ user_home, ".quickpack/global" });
         defer gpa.free(user);
-        for ([_]struct { user_packages: bool, command: []const u8 }{
-            .{ .user_packages = true, .command = "`qpk install -g --weight pack`" },
-            .{ .user_packages = false, .command = "`qpk install --weight pack`" },
+        for ([_]struct { user: bool, command: []const u8 }{
+            .{ .user = true, .command = "`qpk install -g --weight pack`" },
+            .{ .user = false, .command = "`qpk install --weight pack`" },
         }) |row| {
             var diag: qs.recipes.Diagnostic = .{};
             try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
                 .project_dir = user,
                 .model_arg = "pack",
-                .user_packages = row.user_packages,
+                .scope = if (row.user) .user else .project,
             }, &diag));
             try std.testing.expect(std.mem.indexOf(u8, diag.message(), row.command) != null);
         }
@@ -4317,7 +4501,7 @@ test "every qpk command that qsrv names reaches the packages it is about (#2090)
         fn wrong(name: []const u8, message: []const u8, user_packages: bool) usize {
             var commands: usize = 0;
             var with_flag: usize = 0;
-            for ([_][]const u8{ "qpk install", "qpk lock", "qpk add" }) |command| {
+            for ([_][]const u8{ "qpk install", "qpk lock", "qpk add", "qpk recover" }) |command| {
                 var at: usize = 0;
                 while (std.mem.indexOfPos(u8, message, at, command)) |i| {
                     at = i + command.len;
@@ -4344,7 +4528,7 @@ test "every qpk command that qsrv names reaches the packages it is about (#2090)
                 .project_dir = row.dir,
                 .model_arg = row.model,
                 .recipe_weight = row.recipe_weight,
-                .user_packages = user_packages,
+                .scope = if (user_packages) .user else .project,
             }, &diag)) |_| return error.TestUnexpectedResult else |_| {}
             bad += Check.wrong(row.name, diag.message(), user_packages);
         }
@@ -4354,11 +4538,21 @@ test "every qpk command that qsrv names reaches the packages it is about (#2090)
     defer gpu.deinit(gpa);
     var gpus = [_]qd.ProbedGpu{.{ .id = "0000:01:00.0", .profile = gpu, .endpoints = &.{"cuda"} }};
     const host: qd.HostProbe = .{ .host_profile = gpu, .gpus = &gpus };
-    for ([_][]const u8{ "an engine that is not installed", "an old lock" }, 0..) |name, i| {
-        if (i == 1) try tmp.dir.writeFile(io, .{ .sub_path = "home/.quickpack/global/quickpack.lock", .data = "version: 4\nsections: {}\n" });
+    for ([_]struct { name: []const u8, err: anyerror, file: ?[]const u8 = null, data: []const u8 = "", names: []const u8 }{
+        .{ .name = "an engine that is not installed", .err = error.NotInstalled, .names = "qpk " },
+        .{ .name = "an old lock", .err = error.LegacyLockfile, .file = "quickpack.lock", .data = "version: 4\nsections: {}\n", .names = "qpk lock" },
+        .{ .name = "an interrupted command", .err = error.RecoveryRequired, .file = ".qpk-history/journal", .data = "v1\nstage=.qpk-history/qpk-legacy\ninode=1\nprior=\n", .names = "run `qpk recover" },
+    }) |row| {
+        if (row.file) |file| {
+            const path = try std.fs.path.join(gpa, &.{ "home/.quickpack/global", file });
+            defer gpa.free(path);
+            try tmp.dir.createDirPath(io, std.fs.path.dirname(path).?);
+            try tmp.dir.writeFile(io, .{ .sub_path = path, .data = row.data });
+        }
         for ([_][]const u8{ empty, user }) |dir| {
+            errdefer std.debug.print("{s}\n", .{row.name});
             var diag: qs.recipes.Diagnostic = .{};
-            if (qs.recipes.resolveProjectBackend(gpa, io, .{
+            try std.testing.expectError(row.err, qs.recipes.resolveProjectBackend(gpa, io, .{
                 .project_dir = dir,
                 .home_dir = home,
                 .engine_arg = "nope",
@@ -4366,9 +4560,10 @@ test "every qpk command that qsrv names reaches the packages it is about (#2090)
                 .builtin_backends = &.{"cuda"},
                 .synthetic_host = &host,
                 .diag = &diag,
-            })) |_| return error.TestUnexpectedResult else |_| {}
+            }));
+            try std.testing.expect(std.mem.indexOf(u8, diag.message(), row.names) != null);
             // In the folder of the user's packages itself, it is the project of the current folder.
-            bad += Check.wrong(name, diag.message(), dir.ptr == empty.ptr);
+            bad += Check.wrong(row.name, diag.message(), dir.ptr == empty.ptr);
         }
     }
     try std.testing.expectEqual(@as(usize, 0), bad);

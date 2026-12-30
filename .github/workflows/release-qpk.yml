@@ -1,10 +1,10 @@
 name: Release Quickpack
-# Releases two packages from one commit: a qpk-v* tag releases quickpack, a qsrv-v* tag releases quickserve.
-# Every run builds and tests both. Only the job `publish` looks at the tag (scripts/prepare-qpk-release.sh).
+# Builds, tests and prepares the releases of two packages, quickpack (qpk-v*) and quickserve (qsrv-v*), from
+# one commit. It has no signing key and publishes nothing: a maintainer signs and publishes the prepared files
+# of a manual run on main with scripts/publish-qpk-release.sh.
 "on":
   push:
     branches: [main]
-    tags: ['qpk-v*', 'qsrv-v*']
     paths:
       - 'build.zig'
       - 'build.zig.zon'
@@ -28,7 +28,7 @@ name: Release Quickpack
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Rehearse release assembly and local loopback publish without tagging or publishing"
+        description: "Prepare the release files, rehearse their publish on a local stand-in, and upload them"
         type: boolean
         default: true
 
@@ -47,9 +47,9 @@ jobs:
       lanes: |
         linux-arm64 linux_arm64 ubuntu-24.04-arm
 
-  # Only a release needs a Mac: a tag, or a manual start to rehearse one. A push to main builds the two Linux hosts.
+  # Only a manual start, which prepares a release, needs a Mac. A push to main builds the two Linux hosts.
   route-mac:
-    if: ${{ github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' }}
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     uses: ./.github/workflows/darkbloom-route.yml
     permissions: {}
     with:
@@ -67,7 +67,7 @@ jobs:
       fail-fast: false
       matrix:
         include: >-
-          ${{ fromJSON((github.event_name == 'workflow_dispatch' || github.ref_type == 'tag')
+          ${{ fromJSON((github.event_name == 'workflow_dispatch')
           && '[{"runner":"xcode-27","target":"darwin-arm64","host":"Darwin-arm64","zig":"aarch64-macos","pin":"QPK_ZIG_MAC_ARM64_SHA256"},{"runner":"ubuntu-24.04","target":"linux-x86_64","host":"Linux-x86_64","zig":"x86_64-linux","pin":"QPK_ZIG_LINUX_X64_SHA256"},{"runner":"ubuntu-24.04-arm","target":"linux-arm64","host":"Linux-aarch64","zig":"aarch64-linux","pin":"QPK_ZIG_LINUX_ARM64_SHA256"}]'
           || '[{"runner":"ubuntu-24.04","target":"linux-x86_64","host":"Linux-x86_64","zig":"x86_64-linux","pin":"QPK_ZIG_LINUX_X64_SHA256"},{"runner":"ubuntu-24.04-arm","target":"linux-arm64","host":"Linux-aarch64","zig":"aarch64-linux","pin":"QPK_ZIG_LINUX_ARM64_SHA256"}]') }}
     runs-on: ${{ fromJSON(needs.route.outputs.routes)[matrix.target] || fromJSON(needs.route-mac.outputs.routes || '{}')[matrix.target] || matrix.runner }}
@@ -119,9 +119,6 @@ jobs:
       - name: Rehearse binary and source installation
         run: |
           version=$(awk '/^  version: / {print $2; exit}' packages/quickpack/quickpack.yaml)
-          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ]]; then
-            scripts/prepare-qpk-release.sh --print-package --tag "$GITHUB_REF_NAME"
-          fi
           echo "QPK_VERSION=$version" >> "$GITHUB_ENV"
           scripts/package-qpk.sh ${{ matrix.target }}
           scripts/ci/run-test scripts/test-qpk-installer.sh "$version" ${{ matrix.target }}
@@ -139,9 +136,9 @@ jobs:
           cp "$QUICKDEVICE" zig-out/bin/quickdevice
           scripts/ci/run-test scripts/test-qpk-projects.sh
           scripts/ci/run-test scripts/test-qpk-release-dry-run.sh "$PWD/zig-out/bin/qpk" "$PWD/zig-out/bin/quickdevice"
+          # The files of a manual run get published. The test is strict by itself for a version without a tag.
           strict=()
-          # A manual dry run may come before the version pull request. The test is strict by itself for a version without a tag.
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then strict=(--strict); fi
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then strict=(--strict); fi
           scripts/ci/run-test scripts/test-qpk-own-archives.sh "${strict[@]}"
           scripts/ci/run-test scripts/test-qpk-receipts.py "$QPK_ARCHIVE" "acceptance-${{ matrix.target }}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -159,6 +156,11 @@ jobs:
         run: |
           scripts/package-qsrv.sh --out-dir "$PWD/zig-out/packages/qsrv" ${{ matrix.target }}
           scripts/ci/run-test scripts/test-qsrv-install.py --archive-dir "$PWD/zig-out/packages/qsrv"
+      - name: Build a project from each qpk init template and serve it with the packaged qsrv
+        run: |
+          released=$(mktemp -d "$RUNNER_TEMP/qsrv.XXXXXX")
+          tar -xzf zig-out/packages/qsrv/qsrv-*-${{ matrix.target }}.tar.gz -C "$released"
+          scripts/ci/run-test scripts/test-qpk-init-template.py zig-out/bin/qpk "$released/zig-out/bin/qsrv"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: qsrv-${{ matrix.target }}
@@ -172,7 +174,7 @@ jobs:
   # A Mac job of its own: it runs beside `stage`, which needs more than an hour there.
   quickstart:
     needs: [route-mac]
-    if: ${{ !cancelled() && needs.route-mac.result == 'success' && (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag') }}
+    if: ${{ !cancelled() && needs.route-mac.result == 'success' && github.event_name == 'workflow_dispatch' }}
     timeout-minutes: 60
     runs-on: ${{ fromJSON(needs.route-mac.outputs.routes || '{}')['quickstart'] || 'xcode-27' }}
     env:
@@ -215,7 +217,7 @@ jobs:
 
   qualify:
     needs: [stage, quickstart]
-    if: ${{ !cancelled() && needs.stage.result == 'success' && needs.quickstart.result == 'success' && (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag') }}
+    if: ${{ !cancelled() && needs.stage.result == 'success' && needs.quickstart.result == 'success' && github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -232,13 +234,6 @@ jobs:
           path: ${{ runner.temp }}/qpk-evidence
       - name: Require matched receipts from all three native hosts
         run: python3 scripts/verify-qpk-receipts.py "$RUNNER_TEMP/qpk-dist" "$RUNNER_TEMP/qpk-evidence" > "$RUNNER_TEMP/native.json"
-      - name: Verify pinned publisher fingerprint consistency
-        run: |
-          key_file=$(tr -d '[:space:]' < packages/quickpack/release-key.sha256)
-          [[ "$key_file" =~ ^[0-9a-f]{64}$ ]]
-          pinned=$(awk -F"'" '/^pinned_key_sha256 = / {print $2; exit}' scripts/install-qpk.sh)
-          [[ "$pinned" == "$key_file" ]]
-          grep -Fq "$key_file" docs/QUICKPACK-SUPPORT.md
 
   rehearse-publish:
     needs: [qualify]
@@ -316,92 +311,19 @@ jobs:
           }
           rehearse quickserve "$RUNNER_TEMP/qsrv-dist"
           rehearse quickpack "$RUNNER_TEMP/qpk-dist"
-
-  publish:
-    if: github.event_name == 'push' && github.ref_type == 'tag' && (startsWith(github.ref, 'refs/tags/qpk-v') || startsWith(github.ref, 'refs/tags/qsrv-v')) && github.repository == 'quicksilver-ai/quicksilver'
-    needs: qualify
-    runs-on: ubuntu-24.04
-    # Restrict this environment to protected qpk-v* and qsrv-v* tags and require reviewer approval.
-    environment: qpk-release
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+          mkdir -p "$RUNNER_TEMP/prepared/quickpack" "$RUNNER_TEMP/prepared/quickserve"
+          mv "$RUNNER_TEMP/qpk-dist" "$RUNNER_TEMP/prepared/quickpack/dist"
+          mv "$RUNNER_TEMP/qsrv-dist" "$RUNNER_TEMP/prepared/quickserve/dist"
+          mv "$RUNNER_TEMP/quickpack-args.txt" "$RUNNER_TEMP/prepared/quickpack/publish-args.txt"
+          mv "$RUNNER_TEMP/quickserve-args.txt" "$RUNNER_TEMP/prepared/quickserve/publish-args.txt"
+      # The files that scripts/publish-qpk-release.sh signs and publishes.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          persist-credentials: false
-          fetch-depth: 0
-      - name: Resolve pinned Zig cache key (linux-x86_64)
-        id: zig-pin
-        run: |
-          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
-          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
-          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
-          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
-      - name: Cache pinned Zig download (linux-x86_64)
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+          name: prepared-quickpack
+          path: ${{ runner.temp }}/prepared/quickpack
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
-          key: qs-linux-x86_64-zig-${{ steps.zig-pin.outputs.zig_sha }}
-      - name: Install pinned Zig 0.17.1 for isolated source-archive build check
-        timeout-minutes: 10
-        env:
-          CONFIGURED_PIN: ${{ vars.QPK_ZIG_LINUX_X64_SHA256 }}
-        run: |
-          SHA256=$(bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" --sha256 zig)
-          if [[ -n "$CONFIGURED_PIN" && "$CONFIGURED_PIN" != "$SHA256" ]]; then
-            echo "::error::Repository Zig pin disagrees with reviewed distribution checksum"
-            exit 1
-          fi
-          cd "$(mktemp -d "$RUNNER_TEMP/qpk-zig.XXXXXX")"
-          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" zig zig.tar.xz
-          tar -xf zig.tar.xz
-          echo "$PWD/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          pattern: qpk-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/qpk-dist
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          pattern: acceptance-*
-          path: ${{ runner.temp }}/qpk-evidence
-      - name: Require matched receipts from all three native hosts
-        run: python3 scripts/verify-qpk-receipts.py "$RUNNER_TEMP/qpk-dist" "$RUNNER_TEMP/qpk-evidence" > "$RUNNER_TEMP/native.json"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          pattern: qsrv-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/qsrv-dist
-      - name: Fetch the signed release tag, which the checkout replaced by its commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: scripts/ci/fetch-release-tag.sh "$GITHUB_REF_NAME" "$GITHUB_SHA"
-      - name: Prepare the release of the tagged package and publish it via qpk publish --apply
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PRIVATE_PEM: ${{ secrets.QPK_SIGNING_KEY_PEM }}
-          PUBLIC_PEM: ${{ vars.QPK_RELEASE_PUBLIC_PEM }}
-        run: |
-          package=$(scripts/prepare-qpk-release.sh --print-package --tag "$GITHUB_REF_NAME")
-          case "$package" in
-            quickpack) dist="$RUNNER_TEMP/qpk-dist" ;;
-            quickserve) dist="$RUNNER_TEMP/qsrv-dist" ;;
-          esac
-          pub_pem="$RUNNER_TEMP/qpk-public.pem"
-          sign_key="$RUNNER_TEMP/qpk-sign.pem"
-          trap 'rm -f "$pub_pem" "$sign_key"' EXIT
-          printf '%s\n' "$PUBLIC_PEM" > "$pub_pem"
-          scripts/prepare-qpk-release.sh \
-            --dist "$dist" \
-            --qpk-dist "$RUNNER_TEMP/qpk-dist" \
-            --native-json "$RUNNER_TEMP/native.json" \
-            --bin-dir "$RUNNER_TEMP/qpk-bin" \
-            --tag "$GITHUB_REF_NAME" \
-            --host-target linux-x86_64 \
-            --public-pem-file "$pub_pem" \
-            --publish-args "$RUNNER_TEMP/publish-args.txt" \
-            --summary "$GITHUB_STEP_SUMMARY"
-          printf '%s\n' "$PRIVATE_PEM" > "$sign_key"
-          chmod 0600 "$sign_key"
-          mapfile -t publish_args < "$RUNNER_TEMP/publish-args.txt"
-          "$RUNNER_TEMP/qpk-bin/qpk" publish --apply --yes "${publish_args[@]}" --sign-key "$sign_key"
+          name: prepared-quickserve
+          path: ${{ runner.temp }}/prepared/quickserve
+          if-no-files-found: error

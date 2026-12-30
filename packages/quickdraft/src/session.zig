@@ -17,6 +17,7 @@
 //! - `RoundPlan` is the sole authority for both solo and grouped execution (never bypassed).
 
 const std = @import("std");
+const lifecycle = @import("qslifecycle");
 const tree_mod = @import("tree.zig");
 const verify_mod = @import("verify.zig");
 const lookup_mod = @import("lookup.zig");
@@ -56,9 +57,9 @@ pub const SamplingProfile = struct {
         if (!std.math.isFinite(self.temperature)) return .off;
         if (self.thinking_temperature) |tt| {
             if (!std.math.isFinite(tt)) return .off;
-            if (self.top_k != 1 and (self.temperature < 0.01) != (tt < 0.01)) return .off;
+            if (self.top_k != 1 and lifecycle.isGreedyTemperature(self.temperature) != lifecycle.isGreedyTemperature(tt)) return .off;
         }
-        return if (self.temperature < 0.01 or self.top_k == 1) .greedy else .stochastic;
+        return if (lifecycle.isGreedyTemperature(self.temperature) or self.top_k == 1) .greedy else .stochastic;
     }
 };
 

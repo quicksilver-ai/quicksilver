@@ -7,7 +7,7 @@
 #
 # GitHub's answer proves only that the signing key belongs to the account of the tagger. That the tagger may
 # release comes from the repository settings: only admins can push a release tag (ruleset "release tags"), and
-# each publish job waits for an approval (environment qpk-release).
+# the publish job of release-mlx-wheel.yml waits for an approval (environment qpk-release).
 #
 # usage: GH_TOKEN=... GITHUB_REPOSITORY=<owner/repo> scripts/ci/fetch-release-tag.sh <tag> <commit>
 set -euo pipefail

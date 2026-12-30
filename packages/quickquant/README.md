@@ -79,7 +79,7 @@ qquant convert (GGUF gguf_q4_k): 1 quantized, 0 copied, 262144 -> 36864 bytes, a
 | `qquant formats` | Lists all formats with their size in bits per number. |
 | `qquant plans` | Lists the built-in plans. A plan gives different formats to different parts of a model. |
 | `qquant inspect <file>` | Shows the number of tensors and the size of a Safetensors file, and estimates its size in common formats. For a GGUF file, it shows the counts only. |
-| `qquant plan <file> --plan <name>` | Prints the planned format of each tensor as JSON. The text goes to standard error, so save it with `2> plan.json`. |
+| `qquant plan <file> [--plan <name>]` | Prints the planned format of each tensor as JSON. Without `--plan`, it uses `hint4l-rp`. The text goes to standard error, so save it with `2> plan.json`. |
 | `qquant convert <in> <out>` | Converts a Safetensors file. See the options below. |
 | `qquant eval-kld [--method yaqa\|llamacpp] --ctx <N> --ids <ids.u32> [--text <file>] <ref.dump> <arm.dump>` | Scores two `MSLGT001` prompt-logits dumps against window token IDs (`yaqa` default, or `llamacpp` uint16 16-nat floor) and prints the standard KLD/PPL statistics block to stdout. |
 
@@ -100,7 +100,7 @@ Options of `convert`. Use `--format` or `--plan`, not both:
 | [`evalKldFiles`](src/kld.zig) / [`evalKldSlices`](src/kld.zig) | Scores two `MSLGT001` prompt-logits dumps (`yaqa` and `llamacpp`). |
 | [`quantizeMatrixGptq`](src/gptq.zig) | Quantizes one matrix with GPTQ, a method that uses sample inputs to lower the error. |
 | [`searchAwqScales`](src/awq.zig) | Finds scales for AWQ, another method that uses sample inputs. |
-| [`calibrate`](src/calibrate.zig) | Collects the statistics that GPTQ and AWQ need. |
+| [`ActivationStats`](src/calibrate.zig) / [`HessianAccumulator`](src/calibrate.zig) | Collect the statistics that GPTQ and AWQ need. |
 | [`allocateBitBudget`](src/bit_alloc.zig) | Divides a size limit over the layers of a model. |
 | [`SafetensorsWriter`](src/safetensors_writer.zig) | Writes a Safetensors file. |
 

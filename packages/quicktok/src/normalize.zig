@@ -66,6 +66,21 @@ pub fn validateTemplateKwargs(val: std.json.Value) error{InvalidArg}!void {
     }
 }
 
+/// Checks that `tools` is null or an array of objects, and names the entry that is not one (#2090).
+pub fn validateTools(val: std.json.Value) error{InvalidArg}!void {
+    switch (val) {
+        .null => {},
+        .array => |arr| for (arr.items, 0..) |tool, i| if (tool != .object) {
+            diag.setFmt("'tools[{d}]' must be an object", .{i});
+            return error.InvalidArg;
+        },
+        else => {
+            diag.set("'tools' must be an array");
+            return error.InvalidArg;
+        },
+    }
+}
+
 fn normalizeArguments(aa: Allocator, v: std.json.Value) NormalizeError!std.json.Value {
     return switch (v) {
         .object => v,
@@ -383,15 +398,7 @@ pub fn normalizeChatRequestAlloc(allocator: Allocator, raw_json: []const u8) Nor
         .auto;
 
     const tools_opt = root.get("tools");
-    if (tools_opt) |tools| {
-        switch (tools) {
-            .null, .array => {},
-            else => {
-                diag.set("'tools' must be an array");
-                return error.InvalidArg;
-            },
-        }
-    }
+    if (tools_opt) |tools| try validateTools(tools);
 
     const forced_tool = try resolveForcedTool(tool_choice, tools_opt);
 
