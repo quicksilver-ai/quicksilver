@@ -82,7 +82,7 @@ qpk publish --check
 qpk publish --apply --tag-only
 ```
 
-`qpk publish --apply` without `--tag-only` publishes: it makes the signed tag and the GitHub release, and uploads the files with `gh`. Run it only when you mean to release ([QUICKPACK-AUTHORING.md](https://github.com/quicksilver-ai/quicksilver/blob/main/docs/QUICKPACK-AUTHORING.md#publish)).
+`qpk publish --apply` without `--tag-only` publishes: it makes the signed tag and the GitHub release, and uploads the files with `gh`. Run it only when you mean to release ([QUICKPACK-AUTHORING.md](https://github.com/quicksilver-ai/quicksilver/blob/main/docs/QUICKPACK-AUTHORING.md#publish)). With a qpk newer than 0.7.0, `--register` also lists the repository on qsrv.ai after the release ([steps](https://github.com/quicksilver-ai/quicksilver/blob/main/docs/QUICKPACK-AUTHORING.md#list-your-packages-on-qsrvai)).
 
 - **Security waivers (`security.waive:` in `quickpack.yaml`)**: root-only, content-pinned by exact `path` + `sha256` + `reason`, applies only to text-heuristic rules during `qpk publish` (never waives symlinks, unexpected binaries, spoofed weights, or bidi control characters). Avoid adding new waivers; write clean docs and fixtures instead.
 - **Signing & publisher trust**: configure publisher signing with `qpk key generate <name>`, `qpk key select <name>` and `qpk config set publish.sign true`, and verify third-party publisher fingerprints out-of-band before `qpk trust add`.

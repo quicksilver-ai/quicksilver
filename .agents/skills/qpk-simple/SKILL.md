@@ -56,6 +56,7 @@ In a project, leave out `-g`.
 | Task | Command |
 | --- | --- |
 | Install a package | `qpk i <spec>` |
+| Install a package that qsrv.ai lists by name | `qpk i <name>` (qpk newer than 0.7.0) |
 | Install with a build, in a script | `qpk approve <spec>`, then `qpk i <spec> --allow-builds` |
 | Install from a local folder | `qpk i path:../pkg` |
 | Install a backend plugin | `qpk i backend:metal` |
