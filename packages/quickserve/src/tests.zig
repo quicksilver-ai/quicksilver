@@ -8424,7 +8424,7 @@ test "sse (#1826): rows 11, 13, 14 tool holdback, post-drain tool parse, and flu
         var parse_count: OomAllocator = .{ .child = parse_arena.allocator() };
         const reply = "<tool_call>{\"name\":\"ping\",\"arguments\":{}}</tool_call>";
         const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"parameters\":{\"type\":\"object\"}}}]";
-        try std.testing.expect((try qs.tokenizer.parseToolCallsFromContentAlloc(parse_count.allocator(), reply, tools, true, .model_stop)) != null);
+        try std.testing.expect((try qs.tokenizer.parseToolCallsFromContentAlloc(parse_count.allocator(), reply, tools, .model_stop)) != null);
         const parse_allocs = parse_count.count;
         var first_failed: ?usize = null;
         var last_failed: usize = 0;

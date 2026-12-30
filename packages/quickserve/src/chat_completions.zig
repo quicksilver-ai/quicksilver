@@ -450,14 +450,31 @@ const ChatSseEmitter = struct {
 
 /// The reply ended normally without the call that `tool_choice` requires. A reply that was cut or
 /// cancelled is no such failure: it keeps its own finish reason.
-fn forcedToolMissing(forced: tokenizer.ForcedTool, finish_reason: []const u8, calls_opt: ?[]const tokenizer.ParsedToolCall) bool {
-    if (!std.mem.eql(u8, finish_reason, "stop")) return false;
-    const calls = calls_opt orelse return true;
-    if (calls.len == 0) return true;
-    return switch (forced) {
-        .any => false,
-        .name => |want| !std.mem.eql(u8, calls[0].name, want),
+fn forcedToolMissing(forced: ?tokenizer.ForcedTool, finish_reason: []const u8, parsed: ?tokenizer.ParsedToolResult) bool {
+    const calls = if (parsed) |result| result.calls.len else 0;
+    return forced != null and calls == 0 and std.mem.eql(u8, finish_reason, "stop");
+}
+
+/// Leaves out the calls that the request does not allow: calls to other tools when `tool_choice` names
+/// one, then all but the first without `parallel_tool_calls`. The result can have no calls; its content
+/// is still the text of the reply, because the raw text has the calls left out. `parsed` is in the
+/// request arena, which also frees those calls.
+fn keepAllowedCalls(chat_req: *const ChatRequest, parsed: ?tokenizer.ParsedToolResult) ?tokenizer.ParsedToolResult {
+    var result = parsed orelse return null;
+    if (chat_req.forced_tool) |forced| switch (forced) {
+        .any => {},
+        .name => |want| {
+            var kept: usize = 0;
+            for (result.calls) |call| {
+                if (!std.mem.eql(u8, call.name, want)) continue;
+                result.calls[kept] = call;
+                kept += 1;
+            }
+            result.calls = result.calls[0..kept];
+        },
     };
+    if (!chat_req.allow_parallel_tools and result.calls.len > 1) result.calls = result.calls[0..1];
+    return result;
 }
 
 fn resolveDialectPassthrough(
@@ -1079,13 +1096,12 @@ pub fn handleChatCompletions(
             return;
         }
 
-        const parsed_opt: ?tokenizer.ParsedToolResult = if (tool_emitter.whole.items.len > 0 and
+        const all_calls: ?tokenizer.ParsedToolResult = if (tool_emitter.whole.items.len > 0 and
             tokenizer.shouldParseToolCalls(drained.summary.finish_details))
             tokenizer.parseToolCallsFromContentAlloc(
                 arena,
                 tool_emitter.whole.items,
                 chat_req.tools_json,
-                chat_req.allow_parallel_tools,
                 textEndFrom(drained.summary.finish_reason, drained.summary.stopped_by_seq),
             ) catch {
                 stream.finish(.{ .failed = .{
@@ -1096,16 +1112,14 @@ pub fn handleChatCompletions(
             }
         else
             null;
-        const calls_opt: ?[]tokenizer.ParsedToolCall = if (parsed_opt) |pr| pr.calls else null;
+        const parsed_opt = keepAllowedCalls(&chat_req, all_calls);
 
-        if (chat_req.forced_tool) |ft| {
-            if (forcedToolMissing(ft, drained.summary.finish_reason, calls_opt)) {
-                stream.finish(.{ .failed = .{
-                    .diag_kind = .failed,
-                    .terminal = drained.terminal,
-                } });
-                return;
-            }
+        if (forcedToolMissing(chat_req.forced_tool, drained.summary.finish_reason, parsed_opt)) {
+            stream.finish(.{ .failed = .{
+                .diag_kind = .failed,
+                .terminal = drained.terminal,
+            } });
+            return;
         }
 
         var final_finish_reason = drained.summary.finish_reason;
@@ -1177,14 +1191,13 @@ pub fn handleChatCompletions(
         },
     };
 
-    const parsed_tool_result: ?tokenizer.ParsedToolResult = if (parse_tools_active and
+    const all_calls: ?tokenizer.ParsedToolResult = if (parse_tools_active and
         collected.text.len > 0 and
         tokenizer.shouldParseToolCalls(collected.finish_details))
         tokenizer.parseToolCallsFromContentAlloc(
             arena,
             collected.text,
             chat_req.tools_json,
-            chat_req.allow_parallel_tools,
             textEndFrom(collected.finish_reason, collected.stopped_by_seq),
         ) catch {
             openai.respondError(req, arena, .{ .status = .internal_server_error, .message = "out of memory parsing tool calls", .err_type = "server_error" });
@@ -1192,18 +1205,16 @@ pub fn handleChatCompletions(
         }
     else
         null;
-    const parsed_tool_calls: ?[]tokenizer.ParsedToolCall = if (parsed_tool_result) |pr| pr.calls else null;
+    const parsed_tool_result = keepAllowedCalls(&chat_req, all_calls);
 
-    if (chat_req.forced_tool) |ft| {
-        if (forcedToolMissing(ft, collected.finish_reason, parsed_tool_calls)) {
-            openai.respondError(req, arena, .{
-                .status = .internal_server_error,
-                .message = "model did not produce the required tool call for 'tool_choice'",
-                .err_type = "server_error",
-                .code = "tool_choice_unfulfilled",
-            });
-            return;
-        }
+    if (forcedToolMissing(chat_req.forced_tool, collected.finish_reason, parsed_tool_result)) {
+        openai.respondError(req, arena, .{
+            .status = .internal_server_error,
+            .message = "model did not produce the required tool call for 'tool_choice'",
+            .err_type = "server_error",
+            .code = "tool_choice_unfulfilled",
+        });
+        return;
     }
 
     const final_finish_reason: []const u8 = if (parsed_tool_result != null)
@@ -1221,7 +1232,7 @@ pub fn handleChatCompletions(
         w.writeAll(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":") catch break :blk false;
         if (parsed_tool_result) |pr| {
             const visible = stripPassthroughMarkersAlloc(arena, pr.content, passthrough) catch break :blk false;
-            if (visible.len > 0) {
+            if (visible.len > 0 or pr.calls.len == 0) {
                 std.json.Stringify.encodeJsonString(visible, .{}, w) catch break :blk false;
             } else {
                 w.writeAll("null") catch break :blk false;
@@ -1230,13 +1241,15 @@ pub fn handleChatCompletions(
                 w.writeAll(",\"reasoning_content\":") catch break :blk false;
                 std.json.Stringify.encodeJsonString(collected.reasoning, .{}, w) catch break :blk false;
             }
-            w.writeAll(",\"tool_calls\":[") catch break :blk false;
-            for (pr.calls, 0..) |tc, idx| {
-                if (idx > 0) w.writeByte(',') catch break :blk false;
-                const call_id = newToolCallId(io);
-                writeToolCallObject(w, null, &call_id, tc) catch break :blk false;
+            if (pr.calls.len > 0) {
+                w.writeAll(",\"tool_calls\":[") catch break :blk false;
+                for (pr.calls, 0..) |tc, idx| {
+                    if (idx > 0) w.writeByte(',') catch break :blk false;
+                    const call_id = newToolCallId(io);
+                    writeToolCallObject(w, null, &call_id, tc) catch break :blk false;
+                }
+                w.writeByte(']') catch break :blk false;
             }
-            w.writeByte(']') catch break :blk false;
         } else {
             const plain_text = cleanNonToolFallbackAlloc(arena, active_dialect, collected.text, passthrough) catch break :blk false;
             std.json.Stringify.encodeJsonString(plain_text, .{}, w) catch break :blk false;
