@@ -574,6 +574,27 @@ pub fn streamSynchronize(stream: device.Stream) Error!void {
     try s.sync();
 }
 
+/// Page-locks an existing host memory range (`cuMemHostRegister_v2`, flags=0) so `copyH2DAsync`
+/// reads directly via the hardware DMA engine at full PCIe line rate with zero CPU staging copy.
+/// Caller must pair every successful call with `hostUnregister` before unmapping `ptr`.
+pub fn hostRegister(dev: device.Device, ptr: *anyopaque, byte_len: usize) Error!void {
+    try requireCuda(dev.vt, "hostRegister");
+    if (byte_len == 0) return error.InvalidShape;
+    const d = as(Device, dev.raw);
+    try d.push();
+    defer d.pop();
+    try check(d.cu.cuMemHostRegister_v2(ptr, byte_len, 0), "cuMemHostRegister_v2", error.BufferWrapFailed);
+}
+
+/// Unregisters a host range previously pinned by `hostRegister`.
+pub fn hostUnregister(dev: device.Device, ptr: *anyopaque) void {
+    if (dev.vt.kind != .cuda) return;
+    const d = as(Device, dev.raw);
+    d.push() catch return;
+    defer d.pop();
+    _ = d.cu.cuMemHostUnregister(ptr);
+}
+
 /// Lightweight RAII wrapper around a hardware `CUevent` (`CU_EVENT_DISABLE_TIMING`) for
 /// cross-stream DMA-to-compute dependencies (`cuEventRecord` / `cuStreamWaitEvent`) and
 /// zero-allocation host fence waits.
@@ -3339,6 +3360,12 @@ test "cuda: memGetInfo, async DMA copies, streamSynchronize, and GpuEvent enforc
     try ev.synchronize();
     try streamSynchronize(s1);
     try std.testing.expectEqual(@as(u32, 1), FakeDriver.stream_syncs);
+
+    try hostRegister(dev1, &buf, buf.len);
+    try std.testing.expectEqual(@as(i32, 1), FakeDriver.registered_live);
+    hostUnregister(dev1, &buf);
+    try std.testing.expectEqual(@as(i32, 0), FakeDriver.registered_live);
+    try std.testing.expectError(error.InvalidShape, hostRegister(dev1, &buf, 0));
 
     ev.deinit();
     streamRelease(s1_raw);
