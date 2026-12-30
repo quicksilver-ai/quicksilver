@@ -1097,6 +1097,13 @@ pub const rows = [_]Row{
                 .remover = "none: non-fatal gc trash sweep",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/history.zig", .decl = "collectLocked" },
+                .name = "catch",
+                .count = 1,
+                .reason = "gc --dry-run names a folder that it cannot open and does not count it as a leftover",
+                .remover = "none: a dry run reports and goes on",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/git_meta_tests.zig", .decl = "LoopbackHttp.serve" },
                 .name = "catch",
                 .count = 4,
