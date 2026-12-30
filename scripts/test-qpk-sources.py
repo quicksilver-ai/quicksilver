@@ -298,6 +298,52 @@ class Inputs(unittest.TestCase):
                 server.shutdown()
                 thread.join()
 
+    def test_refused_archive_member_is_named(self):
+        """The message names the member and the reason, not only `PathEscape`."""
+        def member(name, kind=tarfile.REGTYPE, link=""):
+            info = tarfile.TarInfo(name)
+            info.type, info.linkname = kind, link
+            return info
+
+        cases = {
+            "hard": (member("pkg/hard", tarfile.LNKTYPE, "pkg/LICENSE"), "'pkg/hard': a hard link is not allowed"),
+            "outside": (member("pkg/../../out"), "'pkg/../../out': this path is not allowed in a package"),
+            "twice": (member("pkg/LICENSE"), "'pkg/LICENSE': the archive has it twice"),
+            "pipe": (member("pkg/pipe", tarfile.FIFOTYPE), "'pkg/pipe': only files, folders and symbolic links are allowed"),
+        }
+        served = self.lib.parent
+        for name, (bad, _) in cases.items():
+            with tarfile.open(served/f"{name}.tar.gz", "w:gz") as out:
+                out.add(self.lib/"LICENSE", arcname="pkg/LICENSE")
+                out.addfile(bad)
+
+        def serve(*args, **kw):
+            return http.server.SimpleHTTPRequestHandler(*args, directory=served, **kw)
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), serve) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                for name, (_, message) in cases.items():
+                    with self.subTest(archive=name):
+                        sha = hashlib.sha256((served/f"{name}.tar.gz").read_bytes()).hexdigest()
+                        r = subprocess.run([qpk, "add", f"http://127.0.0.1:{server.server_port}/{name}.tar.gz//pkg", "--name", name, "--sha256", sha],
+                                           cwd=self.project, capture_output=True, text=True, timeout=HANG_LIMIT_S)
+                        self.assertNotEqual(r.returncode, 0)
+                        self.assertIn(f"qpk: refusing archive member {message}\n", r.stderr)
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_error_in_the_manifest_names_the_line_and_the_key(self):
+        manifest = self.project/"quickpack.yaml"
+        text = "package:\n  name: demo\n  version: 0.1.0\nlibs:\n  math:\n    pathh: ../math\n"
+        manifest.write_text(text)
+        r = subprocess.run([qpk, "install"], cwd=self.project, capture_output=True, text=True, timeout=HANG_LIMIT_S)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("qpk: malformed 'quickpack.yaml': InvalidManifest: line 6, key 'pathh': unknown key\n", r.stderr)
+        self.assertEqual(manifest.read_text(), text)
+
     def test_archive_keeps_mac_metadata_files(self):
         """Members named `._*` are files on every machine, also where tar would hide them."""
         served = self.lib.parent

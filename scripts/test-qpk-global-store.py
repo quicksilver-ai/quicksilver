@@ -1211,6 +1211,30 @@ def main() -> int:
             run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_open, open_env)
         print("PASS 20: a stored build keeps its digest when others may write some of its files")
 
+        # ── 21. `qpk store gc` names a lock that it cannot read, and removes nothing ──
+        gc_home = root / "home-gc-lock"
+        gc_env = make_env(gc_home)
+        proj_gc = root / "proj-gc-lock"
+        write_project_manifest(proj_gc, "gc-lock-app", dots_pkg)
+        run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_gc, gc_env)
+        stored = sorted(p.name for p in (gc_home / "store" / "src").iterdir())
+        assert stored, "the test needs a package in the store"
+        own_lock = gc_home / "global" / "quickpack.lock"
+        own_lock.parent.mkdir(exist_ok=True)
+        for lock, shown in ((own_lock, f"{gc_home}/global/quickpack.lock"), (proj_gc / "quickpack.lock", "quickpack.lock")):
+            before = lock.read_bytes() if lock.exists() else None
+            lock.write_text("version: 5\nsections: {}\nextra: 1\n")
+            r_gc = run_qpk(qpk, ["store", "gc"], proj_gc, gc_env, check=False)
+            assert r_gc.returncode != 0, f"store gc accepted a damaged {shown}"
+            assert f"qpk store: malformed {shown} (" in r_gc.stderr and "line 3, key 'extra'" in r_gc.stderr, r_gc.stderr
+            assert sorted(p.name for p in (gc_home / "store" / "src").iterdir()) == stored, "store gc removed a package"
+            if before is None:
+                lock.unlink()
+            else:
+                lock.write_bytes(before)
+        run_qpk(qpk, ["store", "gc"], proj_gc, gc_env)
+        print("PASS 21: store gc names the lock that it cannot read")
+
     print("PASS test-qpk-global-store: all #1272 + #1315-item-3 + #1398 checks passed")
     return 0
 
