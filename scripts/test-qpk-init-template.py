@@ -164,6 +164,11 @@ class InitTemplate(unittest.TestCase):
                 done = self.init("--template", template, "my-model")
                 self.assertEqual(done.returncode, 0, done.stderr)
                 built = self.run_in(self.work, "zig", "build", env=env)
+                for wait in (10, 60):
+                    if not re.search(r"bad HTTP response code: '5\d\d ", built.stderr):
+                        break
+                    time.sleep(wait)  # GitHub has a problem, not the template
+                    built = self.run_in(self.work, "zig", "build", env=env)
                 self.assertEqual(built.returncode, 0, built.stderr[-4000:])
                 if QSRV and template.startswith("model-"):
                     self.check_abi(f"zig-out/lib/libmy_model{SUFFIX}")
