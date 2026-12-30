@@ -11184,6 +11184,8 @@ pub fn installTransactional(
         .tool_env = options.tool_env,
         .home_env = options.home_env,
         .installed = blk_rec: {
+            // `qpk lock` builds nothing and looks up no build, so a damaged receipt does not stop it.
+            if (options.lock_only) break :blk_rec receipt_mod.Receipt.init(allocator);
             var opened_live = try store.Store.openOptional(a, ".", .live);
             defer opened_live.deinit(a);
             if (opened_live != .ok) break :blk_rec receipt_mod.Receipt.init(allocator);
@@ -11191,7 +11193,6 @@ pub fn installTransactional(
         },
     };
     defer machine.deinit();
-    // `qpk lock` builds nothing and looks up no build.
     if (!options.lock_only) opts.machine = &machine;
     opts.clone_mode_reported = &clone_mode_reported;
     opts.rebuilt_refreshes = &rebuilt_refreshes;

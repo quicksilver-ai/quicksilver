@@ -834,6 +834,8 @@ pub const BuildShell = struct {
     vars: [VARS.len]?[]const u8,
     git: std.ArrayListUnmanaged(ExtraEnvPair) = .empty,
 
+    /// The receipt keeps these values as they are, and `qpk verify` prints them. Never add a variable that
+    /// can hold a password.
     pub const VARS = [_][:0]const u8{ "GIT_ALLOW_PROTOCOL", "DEVELOPER_DIR" };
 
     pub fn read(a: Allocator, lookup: EnvLookup) Error!BuildShell {

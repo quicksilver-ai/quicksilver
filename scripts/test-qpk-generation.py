@@ -439,6 +439,24 @@ def missing_tools_keep_the_build(p: Project) -> None:
     expect_note(p, None)
 
 
+def remove_without_the_tools(p: Project) -> None:
+    without_tools(p)
+    p.depend("c")
+    p.ok("install")
+    p.ok("remove", "c")
+    assert p.file("a", "marker").exists() and not p.file("c", "data").exists(), "remove c kept c or lost the build of a"
+    expect_note(p, None)
+
+
+def lock_beside_a_damaged_receipt(p: Project) -> None:
+    p.depend("a", BUILD)
+    p.install_built("a")
+    receipt = p.dir / ".quickpack/.qpk-receipt"
+    receipt.chmod(0o644)
+    receipt.write_text("format: 99\n")
+    p.ok("lock")
+
+
 def new_build_without_the_xcode(p: Project) -> None:
     """A new package must not be built under the key of an Xcode that is gone."""
     without_tools(p)
@@ -1139,6 +1157,8 @@ CASES = (
     another_xcode_folder_builds_again,
     another_git_setting_builds_again,
     missing_tools_keep_the_build,
+    remove_without_the_tools,
+    lock_beside_a_damaged_receipt,
     new_build_without_the_xcode,
     receipt_of_an_older_qpk,
     local_folder_of_a_package,
