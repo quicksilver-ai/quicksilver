@@ -136,8 +136,10 @@ jobs:
           cp "$QUICKDEVICE" zig-out/bin/quickdevice
           scripts/ci/run-test scripts/test-qpk-projects.sh
           scripts/ci/run-test scripts/test-qpk-release-dry-run.sh "$PWD/zig-out/bin/qpk" "$PWD/zig-out/bin/quickdevice"
-          # A run may come before the version pull request. The test is strict by itself for a version without a tag.
-          scripts/ci/run-test scripts/test-qpk-own-archives.sh
+          # The files of a manual run get published. The test is strict by itself for a version without a tag.
+          strict=()
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then strict=(--strict); fi
+          scripts/ci/run-test scripts/test-qpk-own-archives.sh "${strict[@]}"
           scripts/ci/run-test scripts/test-qpk-receipts.py "$QPK_ARCHIVE" "acceptance-${{ matrix.target }}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

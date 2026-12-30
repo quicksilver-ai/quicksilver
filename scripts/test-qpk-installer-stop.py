@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""What scripts/install-qpk.sh leaves behind when it is stopped (#2032), and its platform check (#2025).
+"""What scripts/install-qpk.sh leaves behind when it is stopped (#2032), its platform check (#2025), and
+whose signature it accepts.
 
 Needs no release and no network: a stand-in for curl waits until the test ends it. The full installer
 runs in scripts/test-qpk-installer.sh, which only the release workflow starts.
@@ -12,6 +13,7 @@ from __future__ import annotations
 import ast
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import struct
@@ -132,6 +134,10 @@ def a_signal_reaches_a_program_that_is_being_started(work: Path) -> None:
     # A copy of the installer whose new process waits just before, or just after, it gets its own group.
     source, step, delay = INSTALLER.read_text(), "    os.setpgrp()\n", 0.6
     assert source.count(step) == 1, "the installer has no single place where a program gets its group"
+    # Without its check of ssh-keygen, so that the first program is the download.
+    first = "\n    check_ssh_keygen()\n"
+    assert source.count(first) == 1, "the installer does not check ssh-keygen in one place"
+    source = source.replace(first, "\n")
     installs = []
     try:
         for place in ("before", "after"):
@@ -196,7 +202,7 @@ def only_macos_programs(work: Path) -> None:
     # The functions of the installer itself, because a Linux host never calls them.
     source = INSTALLER.read_text().split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
     wanted = [n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name in ("macos_build", "macos_minimum", "require_macos")]
-    space = {"re": __import__("re"), "subprocess": subprocess, "version": "0.7.0",
+    space = {"re": re, "subprocess": subprocess, "version": "0.7.0",
              "run_tool": lambda *_, **__: subprocess.CompletedProcess([], 0, stdout="15.2\n")}
     exec(compile(ast.Module(wanted, []), str(INSTALLER), "exec"), space)
 
@@ -218,6 +224,144 @@ def only_macos_programs(work: Path) -> None:
         assert (got is None) if problem is None else (got is not None and problem in got), f"{builds}: {got}"
 
 
+SIGNED = "missing or incorrect checksum for provenance.json"  # the first check after the signature
+NOT_SIGNED = "install-qpk.sh: SHA256SUMS is not signed by a key of quicksilver-ai (ssh-keygen: "
+
+
+def new_key(work: Path, name: str) -> Path:
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", name, "-f", str(work / name)], check=True, stdin=subprocess.DEVNULL)
+    return work / name
+
+
+def public(key: Path) -> str:
+    return key.with_name(key.name + ".pub").read_text().strip()
+
+
+def installer_with(script: Path, *keys: Path) -> Path:
+    """The installer with the public halves of `keys` in place of its own."""
+    source, count = re.subn(r"(?ms)^release_keys = '''\n.*?^'''", lambda _: "\n".join(["release_keys = '''", *map(public, keys), "'''"]), INSTALLER.read_text())
+    assert count == 1, "the installer has no single list of release keys"
+    script.write_text(source)
+    return script
+
+
+def signed_release(folder: Path, key: Path, namespace: str = "qpk-release") -> Path:
+    """A release whose list names a wrong checksum, so that an installer stops right after the signature."""
+    folder.mkdir()
+    (folder / "provenance.json").write_text("{}\n")
+    (folder / "SHA256SUMS").write_text("0" * 64 + "  provenance.json\n")
+    shutil.copy(f"{key}.pub", folder / "release.pub")
+    subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-n", namespace, "-f", str(key), str(folder / "SHA256SUMS")],
+                   check=True, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return folder
+
+
+def refusal(work: Path, script: Path, release: Path, **env: str) -> str:
+    """How an install of `release` ends. It never succeeds, and never leaves anything but its lock."""
+    dest = work / "dest"
+    r = subprocess.run(["/bin/sh", str(script), "--release-dir", str(release), "--version", "0.7.0", "--no-modify-path"],
+                       env={**os.environ, "HOME": str(work / "home"), "QPK_INSTALL_DIR": str(dest), **env},
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 1 and "Traceback" not in r.stderr, f"status {r.returncode}: {r.stderr}"
+    left = {p.name for p in dest.iterdir()} - {".qpk-install.lock"} if dest.is_dir() else set()
+    assert not left, f"a refused install left {left}"
+    return r.stderr
+
+
+def expect(case: str, got: str, wanted: str) -> None:
+    assert wanted in got, f"{case}: expected {wanted!r}, got: {got}"
+
+
+def only_a_built_in_key_signs(work: Path) -> None:
+    ours, second, third = (new_key(work, name) for name in ("ours", "second", "third"))
+    one, two = installer_with(work / "one.sh", ours), installer_with(work / "two.sh", ours, second)
+    by = {key.name: signed_release(work / f"by-{key.name}", key) for key in (ours, second, third)}
+
+    expect("the key", refusal(work, one, by["ours"]), SIGNED)
+    # During a change of the key, the installer has both.
+    expect("the old key of two", refusal(work, two, by["ours"]), SIGNED)
+    expect("the new key of two", refusal(work, two, by["second"]), SIGNED)
+
+    # A release brings its own release.pub, and nothing at run time adds a key.
+    config = work / "home/.config/qpk"
+    config.mkdir(parents=True)
+    (config / "allowed_signers").write_text("quicksilver-ai " + " ".join(public(third).split()[:2]) + "\n")
+    shutil.copy(f"{third}.pub", config / "release.pem")
+    for script, name in ((one, "one key"), (two, "two keys"), (INSTALLER, "the real key")):
+        got = refusal(work, script, by["third"], QPK_RELEASE_KEY=f"{third}.pub", QPK_RELEASE_KEY_SHA256="0" * 64)
+        expect(f"another key against {name}", got, NOT_SIGNED)
+
+    expect("another purpose", refusal(work, one, signed_release(work / "purpose", ours, "git")), NOT_SIGNED)
+    changed = signed_release(work / "changed", ours)
+    (changed / "SHA256SUMS").write_text("1" * 64 + "  provenance.json\n")
+    expect("a changed list", refusal(work, one, changed), NOT_SIGNED)
+    cut = signed_release(work / "cut", ours)
+    signature = (cut / "SHA256SUMS.sig").read_text()
+    (cut / "SHA256SUMS.sig").write_text(signature[:len(signature) // 2])
+    expect("a cut signature", refusal(work, one, cut), NOT_SIGNED)
+
+    missing = signed_release(work / "missing", ours)
+    (missing / "SHA256SUMS.sig").unlink()
+    expect("no signature", refusal(work, one, missing), "SHA256SUMS.sig")
+    old = signed_release(work / "old", ours)
+    (old / "SHA256SUMS.sig").write_bytes(b"\x30\x45 raw OpenSSL bytes")
+    (old / "release.pem").write_text("-----BEGIN PUBLIC KEY-----\n")
+    expect("only the old OpenSSL signature", refusal(work, one, old), "qpk-v0.7.0 has no SSH signature")
+
+
+def ssh_keygen_that_cannot_check(work: Path) -> None:
+    ours = new_key(work, "ours")
+    script, release = installer_with(work / "one.sh", ours), signed_release(work / "release", ours)
+    tools = work / "only"
+    tools.mkdir()
+
+    def stand_in(name: str, body: str) -> None:
+        (tools / name).write_text(f"#!/bin/sh\n{body}\n")
+        (tools / name).chmod(0o755)
+
+    for name in ("python3", "uname"):
+        stand_in(name, f'exec "{shutil.which(name)}" "$@"')
+    got = refusal(work, script, release, PATH=str(tools))
+    expect("no ssh-keygen", got, "install-qpk.sh: ssh-keygen was not found.")
+    expect("no ssh-keygen", got, "apt install openssh-client")
+    # How the option is refused depends on the getopt of the system.
+    for text in ("unknown option -- Y", "illegal option -- Y", "invalid option -- 'Y'", "unrecognized option: Y"):
+        stand_in("ssh-keygen", f'echo "ssh-keygen: {text}" >&2; exit 1')
+        expect(text, refusal(work, script, release, PATH=str(tools)), "install-qpk.sh: this ssh-keygen is too old.")
+    stand_in("ssh-keygen", 'echo "No user exists for uid 1234" >&2; exit 255')
+    expect("a user without a name", refusal(work, script, release, PATH=str(tools)), NOT_SIGNED + "No user exists for uid 1234)")
+
+
+def the_same_keys_everywhere(work: Path) -> None:
+    root = INSTALLER.parents[1]
+    names = ("packages/quickpack/release-keys.pub", "scripts/install-qpk.sh", "docs/QUICKPACK-SUPPORT.md")
+
+    def compare(case: str, changed: str | None = None, change=None) -> subprocess.CompletedProcess:
+        copy = work / case
+        for name in names:
+            (copy / name).parent.mkdir(parents=True, exist_ok=True)
+            text = (root / name).read_text()
+            (copy / name).write_text(change(text) if name == changed else text)
+            assert name != changed or (copy / name).read_text() != text, f"{case}: the test changed nothing in {name}"
+        return subprocess.run(["bash", "-c", 'source "$1/scripts/release-lib.sh"; qs_release_keys test "$2"', "bash", str(root), str(copy)],
+                              capture_output=True, text=True)
+
+    keys, installer, support = names
+    same = compare("same")
+    assert same.returncode == 0 and same.stdout.startswith("ssh-ed25519 "), f"the keys differ: {same.stderr}"
+    key = same.stdout.split()[1]
+    other = key[:40] + ("A" if key[40] != "A" else "B") + key[41:]
+    for case, name, change, problem in (
+        ("a letter in the installer", installer, lambda text: text.replace(key, other), "are not those of"),
+        ("a key only in the file", keys, lambda text: f"{text}ssh-ed25519 {other}\n", "are not those of"),
+        ("a key only in the installer", installer, lambda text: text.replace(f"ssh-ed25519 {key}", f"ssh-ed25519 {key}\nssh-ed25519 {other}"), "are not those of"),
+        ("no key in the file", keys, lambda text: text.replace("ssh-ed25519 ", "# "), "no key in"),
+        ("another key in the documentation", support, lambda text: text.replace(key, other), "does not name the release key"),
+    ):
+        got = compare(case, name, change)
+        assert got.returncode != 0 and problem in got.stderr, f"{case}: status {got.returncode}: {got.stderr}"
+
+
 def main() -> int:
     # A shell starts background jobs, as test-qpk-projects.sh does, with SIGINT and SIGQUIT ignored,
     # and the installer would inherit that.
@@ -225,7 +369,8 @@ def main() -> int:
     signal.signal(signal.SIGQUIT, signal.SIG_DFL)
     red = 0
     for case in (a_stop_signal_cleans_up, ctrl_z_also_stops_the_download,
-                 a_signal_reaches_a_program_that_is_being_started, the_next_run_cleans_up, only_macos_programs):
+                 a_signal_reaches_a_program_that_is_being_started, the_next_run_cleans_up, only_macos_programs,
+                 only_a_built_in_key_signs, ssh_keygen_that_cannot_check, the_same_keys_everywhere):
         work = Path(tempfile.mkdtemp(prefix="qpk-installer-stop."))
         try:
             (work / "bin").mkdir()
@@ -235,7 +380,7 @@ def main() -> int:
             curl.chmod(0o755)
             case(work)
             print(f"PASS {case.__name__}")
-        except (AssertionError, subprocess.TimeoutExpired) as exc:
+        except (AssertionError, subprocess.SubprocessError) as exc:
             red += 1
             print(f"FAIL {case.__name__}: {exc}", file=sys.stderr)
         finally:

@@ -353,9 +353,13 @@ def check_signature(sums, signature):
     signers = stage/'allowed_signers'
     signers.write_text(''.join(f'quicksilver-ai {line}\n' for line in release_keys if line))
     with sums.open('rb') as signed:
-        run_tool('SHA256SUMS is not signed by a key of quicksilver-ai',
-                 ['ssh-keygen', '-Y', 'verify', '-f', signers, '-I', 'quicksilver-ai', '-n', 'qpk-release', '-s', signature],
-                 stdin=signed, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        res = run_tool('cannot check the signature of SHA256SUMS',
+                       ['ssh-keygen', '-Y', 'verify', '-f', signers, '-I', 'quicksilver-ai', '-n', 'qpk-release', '-s', signature],
+                       check=False, stdin=signed, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if res.returncode != 0:
+        # ssh-keygen also fails for other reasons, for example in a container whose user has no name.
+        said = ' '.join(re.sub(rb'[^ -~]', b' ', res.stdout).decode('ascii').split())
+        raise SystemExit(f'install-qpk.sh: SHA256SUMS is not signed by a key of quicksilver-ai (ssh-keygen: {said})')
 
 def fetch(name):
     path = stage/name

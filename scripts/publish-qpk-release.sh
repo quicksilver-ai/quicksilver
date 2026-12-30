@@ -124,4 +124,12 @@ if [[ "$dry_run" -eq 1 ]]; then
   echo "publish-qpk-release: --dry-run, nothing is signed or published"
   exit 0
 fi
+# A .pub file proves nothing about the key that signs. A release signed by another key cannot be repaired:
+# every qpk refuses it, and its version is used up.
+[[ "$sign_key" != *.pub ]] || fail "--sign-key must be the private key to publish"
+signing_key=$(ssh-keygen -y -f "$sign_key" | awk 'NR == 1 {print $1, $2}')
+grep -Fxq "$signing_key" <<< "$release_keys" || fail "$sign_key signs with another key than $public_file says"
+# `qpk publish` builds the source archive once, to check it.
+zig_version=$(jq -r .zig "$dist/provenance.json")
+[[ "$(zig version)" == "$zig_version" ]] || fail "Zig $zig_version must be on PATH"
 "$work/bin/qpk" publish --apply "${publish_args[@]}" --sign-key "$sign_key"

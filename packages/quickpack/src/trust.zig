@@ -126,7 +126,7 @@ pub const HAS_TEST_RELEASE_KEY: bool = qpk_trust_opts.test_release_key.len > 0;
 pub const OFFICIAL_KEYS: []const AllowedSignerEntry = blk: {
     @setEvalBranchQuota(20_000);
     const text = if (HAS_TEST_RELEASE_KEY) qpk_trust_opts.test_release_key else @embedFile("official_release_keys");
-    const parsed = parseOfficialKeys(text) catch
+    const parsed = parseOfficialKeys(text) orelse
         @compileError("packages/quickpack/release-keys.pub must have one or two lines 'ssh-ed25519 <key> [comment]'");
     const keys = parsed.items[0..parsed.len].*;
     break :blk &keys;
@@ -138,8 +138,8 @@ const OfficialKeys = struct {
 };
 
 /// Takes only plain Ed25519 lines, so the file can neither widen the trust with an OpenSSH option
-/// (`cert-authority`, `namespaces=`) nor name another publisher.
-fn parseOfficialKeys(text: []const u8) error{InvalidSshKey}!OfficialKeys {
+/// (`cert-authority`, `namespaces=`) nor name another publisher. Null for anything else.
+fn parseOfficialKeys(text: []const u8) ?OfficialKeys {
     // Base64 of the wire header: "ssh-ed25519" and the length 32. With the key it is 51 bytes.
     const header = "AAAAC3NzaC1lZDI1NTE5AAAAI";
     var out: OfficialKeys = .{};
@@ -149,17 +149,16 @@ fn parseOfficialKeys(text: []const u8) error{InvalidSshKey}!OfficialKeys {
         if (line.len == 0 or line[0] == '#') continue;
         var toks = std.mem.tokenizeAny(u8, line, " \t");
         const key_type = toks.next().?;
-        const blob = toks.next() orelse return error.InvalidSshKey;
-        if (!std.mem.eql(u8, key_type, "ssh-ed25519") or blob.len != 68 or !std.mem.startsWith(u8, blob, header)) return error.InvalidSshKey;
-        for (blob) |c| if (b64Val(c) == null) return error.InvalidSshKey;
+        const blob = toks.next() orelse return null;
+        if (!std.mem.eql(u8, key_type, "ssh-ed25519") or blob.len != 68 or !std.mem.startsWith(u8, blob, header)) return null;
+        for (blob) |c| if (b64Val(c) == null) return null;
         // The last two bits of the length are the first two of this character.
-        if (b64Val(blob[header.len]).? >> 4 != 0) return error.InvalidSshKey;
-        if (out.len == MAX_OFFICIAL_KEYS) return error.InvalidSshKey;
+        if (b64Val(blob[header.len]).? >> 4 != 0) return null;
+        if (out.len == MAX_OFFICIAL_KEYS) return null;
         out.items[out.len] = .{ .owner = @constCast(OFFICIAL_OWNER), .key_type = @constCast(key_type), .key_blob = @constCast(blob) };
         out.len += 1;
     }
-    if (out.len == 0) return error.InvalidSshKey;
-    return out;
+    return if (out.len == 0) null else out;
 }
 
 /// True if `info` is one of the built-in keys.
@@ -1201,11 +1200,13 @@ pub fn verifyOfficialRelease(
     tool_env: tools.EnvLookup,
 ) Error!VerifyOutcome {
     const update = "https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install";
-    const old_signature = if (sig_bytes_opt) |sig| !isSshSignatureArmored(sig) else false;
-    const advice = if (old_signature)
-        "This release has only the old OpenSSL signature (release.pem), which qpk no longer accepts: use a newer release. For qpk itself, run the installer again: " ++ update
+    const advice = if (sig_bytes_opt) |sig|
+        (if (isSshSignatureArmored(sig))
+            "If quicksilver-ai has a new key, this qpk is too old for it: run the installer again: " ++ update
+        else
+            "This release has only the old OpenSSL signature (release.pem), which qpk no longer accepts: use a newer release. For qpk itself, run the installer again: " ++ update)
     else
-        "If quicksilver-ai has a new key, this qpk is too old for it: run the installer again: " ++ update;
+        "Every release of quicksilver-ai is signed, so do not use this one";
     return verifyKnownPublisher(a, io, keys, repo_slug, advice, sums_body, sums_map, sig_bytes_opt, null, tool_env);
 }
 
@@ -1820,20 +1821,21 @@ test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc,
             var sm: std.StringArrayHashMapUnmanaged([64]u8) = .empty;
             defer sm.deinit(alloc);
             _ = try verifyThirdPartySshRelease(alloc, io_arg, "oompub", "oompub/pkg", he, &.{}, true, false, sb, &sm, s1, pub_info.canonical_line, te);
+            _ = try verifyKnownPublisher(alloc, io_arg, &single, "oompub/pkg", "advice", sb, &sm, s1, null, te);
             _ = try verifyOfficialRelease(alloc, io_arg, &single, "quicksilver-ai/pkg", sb, &sm, s1, te);
         }
     }.body, .{ io, home_env, k1_path, &pub1, sums_path, sums_body, sig_path, sig1_bytes, no_ssh_env });
     try std.testing.expect(runs_ssh >= 4);
 }
 
-test "error-path: parseOfficialKeys" {
+test "parseOfficialKeys takes only one or two plain Ed25519 key lines" {
     const good = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICzOYXa9xiLVIIrMg7TVTrf6qOQjgP+sOxoWqZ8Ovc/u";
-    const one = try parseOfficialKeys("# comment\n\n" ++ good ++ " the comment of the key\n");
+    const one = parseOfficialKeys("# comment\n\n" ++ good ++ " the comment of the key\n").?;
     try std.testing.expectEqual(@as(usize, 1), one.len);
     try std.testing.expectEqualStrings("quicksilver-ai", one.items[0].owner);
     try std.testing.expectEqualStrings(good["ssh-ed25519 ".len..], one.items[0].key_blob);
     try validateSshPubKeyWireBlob(std.testing.allocator, one.items[0].key_type, one.items[0].key_blob);
-    try std.testing.expectEqual(@as(usize, 2), (try parseOfficialKeys(good ++ "\n" ++ good)).len);
+    try std.testing.expectEqual(@as(usize, 2), parseOfficialKeys(good ++ "\n" ++ good).?.len);
 
     for ([_][]const u8{
         "",
@@ -1850,5 +1852,5 @@ test "error-path: parseOfficialKeys" {
         good[0 .. good.len - 1] ++ "=",
         "ssh-ed25519 AAAAB3NzaC1lZDI1NTE5AAAAICzOYXa9xiLVIIrMg7TVTrf6qOQjgP+sOxoWqZ8Ovc/u",
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIQzOYXa9xiLVIIrMg7TVTrf6qOQjgP+sOxoWqZ8Ovc/u",
-    }) |text| try std.testing.expectError(error.InvalidSshKey, parseOfficialKeys(text));
+    }) |text| try std.testing.expect(parseOfficialKeys(text) == null);
 }
