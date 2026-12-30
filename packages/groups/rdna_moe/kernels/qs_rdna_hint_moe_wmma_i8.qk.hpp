@@ -213,7 +213,7 @@ QS_FUNC QS_FORCEINLINE void moe_wmma_i8_body(
 // Large-chunk (`BM = 64, BN = 128, BK = 128`, 256 threads = 8 waves of `32 x 32` = 2x2 WMMA tiles/wave):
 //   - `BK = 128` keeps total LDS at 25.0 KiB (`2` WGs/CU = 16 waves/CU) across all HINT2–8 widths.
 //   - Uses shared-fragment `wmma_2x2_k16<BK>` (2x higher WMMA/LDS ratio) and shared `load_b_tile`.
-template <qs_u32 Bits, bool GatherBySlotTok>
+template <qs_u32 Bits, bool GatherBySlotTok, bool OutF16 = false>
 QS_FUNC QS_FORCEINLINE void moe_wmma_t64_n128_body(
     QS_GLOBAL_CONST_PTR(qs_i8) x_q,
     QS_GLOBAL_CONST_PTR(float) x_s,
@@ -225,6 +225,7 @@ QS_FUNC QS_FORCEINLINE void moe_wmma_t64_n128_body(
     QS_GLOBAL_CONST_PTR(qs_u32) slot_tok,
     QS_GLOBAL_CONST_PTR(float) slot_w,
     QS_GLOBAL_PTR(float) y_out,
+    QS_GLOBAL_PTR(__fp16) y_out_f16,
     const QsRdnaHintMoeWmmaParams& p,
     qs_u32 tgid,
     qs_u32 tid
@@ -373,14 +374,24 @@ QS_FUNC QS_FORCEINLINE void moe_wmma_t64_n128_body(
             if (lr0 < R) {
                 const qs_u32 slot0 = row0 + lr0;
                 const float rw0 = GatherBySlotTok ? 1.0f : slot_w[slot0];
-                if (gn0 < p.N) y_out[(qs_u64)slot0 * (qs_u64)p.N + (qs_u64)gn0] = acc00[e] * rw0;
-                if (gn1 < p.N) y_out[(qs_u64)slot0 * (qs_u64)p.N + (qs_u64)gn1] = acc01[e] * rw0;
+                if (OutF16) {
+                    if (gn0 < p.N) y_out_f16[(qs_u64)slot0 * (qs_u64)p.N + (qs_u64)gn0] = (__fp16)(acc00[e] * rw0);
+                    if (gn1 < p.N) y_out_f16[(qs_u64)slot0 * (qs_u64)p.N + (qs_u64)gn1] = (__fp16)(acc01[e] * rw0);
+                } else {
+                    if (gn0 < p.N) y_out[(qs_u64)slot0 * (qs_u64)p.N + (qs_u64)gn0] = acc00[e] * rw0;
+                    if (gn1 < p.N) y_out[(qs_u64)slot0 * (qs_u64)p.N + (qs_u64)gn1] = acc01[e] * rw0;
+                }
             }
             if (lr1 < R) {
                 const qs_u32 slot1 = row0 + lr1;
                 const float rw1 = GatherBySlotTok ? 1.0f : slot_w[slot1];
-                if (gn0 < p.N) y_out[(qs_u64)slot1 * (qs_u64)p.N + (qs_u64)gn0] = acc10[e] * rw1;
-                if (gn1 < p.N) y_out[(qs_u64)slot1 * (qs_u64)p.N + (qs_u64)gn1] = acc11[e] * rw1;
+                if (OutF16) {
+                    if (gn0 < p.N) y_out_f16[(qs_u64)slot1 * (qs_u64)p.N + (qs_u64)gn0] = (__fp16)(acc10[e] * rw1);
+                    if (gn1 < p.N) y_out_f16[(qs_u64)slot1 * (qs_u64)p.N + (qs_u64)gn1] = (__fp16)(acc11[e] * rw1);
+                } else {
+                    if (gn0 < p.N) y_out[(qs_u64)slot1 * (qs_u64)p.N + (qs_u64)gn0] = acc10[e] * rw1;
+                    if (gn1 < p.N) y_out[(qs_u64)slot1 * (qs_u64)p.N + (qs_u64)gn1] = acc11[e] * rw1;
+                }
             }
         }
     }
@@ -574,7 +585,7 @@ QS_KERNEL qs_rdna_hint_moe_gu_wmma_b##BITS##_i8_t64_n128_k128( \
     QS_PARAM(QsRdnaHintMoeWmmaParams, p, 9) \
     QS_METAL_TG1_TID_ATTRS \
 ) { \
-    qs_rdna_moe_wmma::moe_wmma_t64_n128_body<BITS##u, true>(x_q, x_s, w_q, w_ms, w_s, tile_count, tiles, slot_tok, (QS_GLOBAL_CONST_PTR(float))0, y_out, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
+    qs_rdna_moe_wmma::moe_wmma_t64_n128_body<BITS##u, true, false>(x_q, x_s, w_q, w_ms, w_s, tile_count, tiles, slot_tok, (QS_GLOBAL_CONST_PTR(float))0, y_out, (QS_GLOBAL_PTR(__fp16))0, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
 } \
 QS_KERNEL qs_rdna_hint_moe_dn_wmma_b##BITS##_i8_t64_n128_k128( \
     QS_BUF_IN(qs_i8, x_q, 0), \
@@ -589,7 +600,58 @@ QS_KERNEL qs_rdna_hint_moe_dn_wmma_b##BITS##_i8_t64_n128_k128( \
     QS_PARAM(QsRdnaHintMoeWmmaParams, p, 9) \
     QS_METAL_TG1_TID_ATTRS \
 ) { \
-    qs_rdna_moe_wmma::moe_wmma_t64_n128_body<BITS##u, false>(x_q, x_s, w_q, w_ms, w_s, tile_count, tiles, (QS_GLOBAL_CONST_PTR(qs_u32))0, slot_w, y_out, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
+    qs_rdna_moe_wmma::moe_wmma_t64_n128_body<BITS##u, false, false>(x_q, x_s, w_q, w_ms, w_s, tile_count, tiles, (QS_GLOBAL_CONST_PTR(qs_u32))0, slot_w, y_out, (QS_GLOBAL_PTR(__fp16))0, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
+} \
+QS_KERNEL qs_rdna_hint_moe_dn_wmma_b##BITS##_y16_t64_n128_k128( \
+    QS_BUF_IN(qs_i8, x_q, 0), \
+    QS_BUF_IN(float, x_s, 1), \
+    QS_BUF_IN(qs_u8, w_q, 2), \
+    QS_BUF_IN(qs_u8, w_ms, 3), \
+    QS_BUF_IN(float, w_s, 4), \
+    QS_BUF_IN(qs_u32, tile_count, 5), \
+    QS_BUF_IN(qs_u32, tiles, 6), \
+    QS_BUF_IN(float, slot_w, 7), \
+    QS_BUF_OUT(__fp16, y_out_f16, 8), \
+    QS_PARAM(QsRdnaHintMoeWmmaParams, p, 9) \
+    QS_METAL_TG1_TID_ATTRS \
+) { \
+    qs_rdna_moe_wmma::moe_wmma_t64_n128_body<BITS##u, false, true>(x_q, x_s, w_q, w_ms, w_s, tile_count, tiles, (QS_GLOBAL_CONST_PTR(qs_u32))0, slot_w, (QS_GLOBAL_PTR(float))0, y_out_f16, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
+}
+
+// Portable FP16 `moe_ypair` combine (`grid_x = C`, `tg_x = 256`, `H = 2048`, `K = 8`):
+// Halves `moe_ypair` DRAM traffic (`128 MiB` vs `256 MiB` per layer!) on BOTH gfx1151 & gfx1201.
+QS_KERNEL qs_rdna_hint_moe_combine_f16(
+    QS_BUF_OUT(float, block_out, 0),
+    QS_BUF_IN(__fp16, moe_ypair_f16, 1),
+    QS_BUF_IN(qs_u32, tok_slot, 2)
+    QS_METAL_TG1_TID_ATTRS
+) {
+    const qs_u32 tok = QS_TG1_IDX();
+    const qs_u32 tid = QS_THREAD_IDX_FLAT();
+    if (tid >= 256u) return;
+    const qs_u32 col0 = tid * 8u;
+    const qs_u32 slots[8] = {
+        tok_slot[tok * 8u + 0u], tok_slot[tok * 8u + 1u],
+        tok_slot[tok * 8u + 2u], tok_slot[tok * 8u + 3u],
+        tok_slot[tok * 8u + 4u], tok_slot[tok * 8u + 5u],
+        tok_slot[tok * 8u + 6u], tok_slot[tok * 8u + 7u]
+    };
+    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+    for (qs_u32 k = 0u; k < 8u; ++k) {
+        typedef __fp16 qs_h8 __attribute__((ext_vector_type(8)));
+        const qs_h8 hv = *reinterpret_cast<const qs_h8*>(moe_ypair_f16 + (qs_u64)slots[k] * 2048ull + (qs_u64)col0);
+        acc[0] += (float)hv[0]; acc[1] += (float)hv[1];
+        acc[2] += (float)hv[2]; acc[3] += (float)hv[3];
+        acc[4] += (float)hv[4]; acc[5] += (float)hv[5];
+        acc[6] += (float)hv[6]; acc[7] += (float)hv[7];
+    }
+    typedef float qs_f4_loc __attribute__((ext_vector_type(4)));
+    const qs_u64 dst = (qs_u64)tok * 2048ull + (qs_u64)col0;
+    *reinterpret_cast<qs_f4_loc*>(block_out + dst + 0u) = qs_f4_loc{ acc[0], acc[1], acc[2], acc[3] };
+    *reinterpret_cast<qs_f4_loc*>(block_out + dst + 4u) = qs_f4_loc{ acc[4], acc[5], acc[6], acc[7] };
 }
 
 QS_DEFINE_MOE_WMMA_T64_N128(2)

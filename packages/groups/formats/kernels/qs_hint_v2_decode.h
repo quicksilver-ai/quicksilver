@@ -373,6 +373,99 @@ QS_FUNC QS_FORCEINLINE void decode16_canonical(
     }
 }
 
+template <qs_u32 Bits>
+struct Unpack16I8Impl {
+    QS_FUNC QS_FORCEINLINE void run(
+        QS_GLOBAL_CONST_PTR(qs_u8) blk_ptr,
+        QS_GLOBAL_CONST_PTR(qs_u8) ms_blk,
+        qs_u32 sub,
+        qs_u32 (&out_u32)[4]
+    ) {
+        float w[16];
+        QsHintV2Decoder<Bits>::decode16_raw(blk_ptr, ms_blk, sub, w);
+        out_u32[0] = pack4_i8_from_f32(w[0], w[1], w[2], w[3]);
+        out_u32[1] = pack4_i8_from_f32(w[4], w[5], w[6], w[7]);
+        out_u32[2] = pack4_i8_from_f32(w[8], w[9], w[10], w[11]);
+        out_u32[3] = pack4_i8_from_f32(w[12], w[13], w[14], w[15]);
+    }
+};
+
+#if defined(__HIP__) && defined(__AMDGCN__)
+// 0-ULP 4-level `v_perm_b32` LUT specialization for HINT2: each 8-weight sub-group only has
+// 4 possible codes {0, 1, 2, 3}. Computing those 4 i8 bytes once halves f16->f32/fma/rint/cvt
+// VALU instructions across ALL HINT2 decode and prefill kernels with bit-exact 0-ULP parity.
+template <>
+struct Unpack16I8Impl<2u> {
+    QS_FUNC QS_FORCEINLINE qs_u32 perm4(qs_u32 lut, qs_u32 byte_codes) {
+        const qs_u32 sel = (byte_codes & 0x03u)
+            | ((byte_codes & 0x0Cu) << 6u)
+            | ((byte_codes & 0x30u) << 12u)
+            | ((byte_codes & 0xC0u) << 18u);
+        return __builtin_amdgcn_perm(0u, lut, sel);
+    }
+
+    QS_FUNC QS_FORCEINLINE void run(
+        QS_GLOBAL_CONST_PTR(qs_u8) blk_ptr,
+        QS_GLOBAL_CONST_PTR(qs_u8) ms_blk,
+        qs_u32 sub,
+        qs_u32 (&out_u32)[4]
+    ) {
+        const qs_u32 lo = ((QS_GLOBAL_CONST_PTR(qs_u32))blk_ptr)[sub];
+        const qs_u32 mbyte = (qs_u32)ms_blk[sub];
+        const qs_u32 hi_mask = *((QS_GLOBAL_CONST_PTR(qs_u32))(ms_blk + 16u));
+        const qs_u32 sel0 = (mbyte & 0x0Fu) | (((hi_mask >> (sub * 2u)) & 1u) << 4u);
+        const qs_u32 sel1 = (mbyte >> 4u) | (((hi_mask >> (sub * 2u + 1u)) & 1u) << 4u);
+
+        float s0, d0, s1, d1;
+        QsHintV2Decoder<2u>::decode_sd(sel0, s0, d0);
+        QsHintV2Decoder<2u>::decode_sd(sel1, s1, d1);
+
+        // 4 possible half-bit patterns for 2-bit codes 0, 1, 2, 3:
+        //   code 0: OFF,  code 1: OFF + STEP,  code 2: OFF | 0x8000,  code 3: (OFF + STEP) | 0x8000
+        const float v_pos0 = f16_bits_to_f32((qs_u16)QS_HINT_V2_B2_OFF);
+        const float v_pos1 = f16_bits_to_f32((qs_u16)(QS_HINT_V2_B2_OFF + QS_HINT_V2_B2_STEP));
+        const float v_neg0 = -v_pos0;
+        const float v_neg1 = -v_pos1;
+
+        const qs_u32 lut0 = pack4_i8_from_f32(
+            qs_rint_rne(qs_fma(v_pos0, s0, d0)),
+            qs_rint_rne(qs_fma(v_pos1, s0, d0)),
+            qs_rint_rne(qs_fma(v_neg0, s0, d0)),
+            qs_rint_rne(qs_fma(v_neg1, s0, d0))
+        );
+        const qs_u32 lut1 = pack4_i8_from_f32(
+            qs_rint_rne(qs_fma(v_pos0, s1, d1)),
+            qs_rint_rne(qs_fma(v_pos1, s1, d1)),
+            qs_rint_rne(qs_fma(v_neg0, s1, d1)),
+            qs_rint_rne(qs_fma(v_neg1, s1, d1))
+        );
+
+        // Bit layout of `lo`: [0..7]=w0..w3, [16..23]=w4..w7, [8..15]=w8..w11, [24..31]=w12..w15.
+        out_u32[0] = perm4(lut0, lo);
+        out_u32[1] = perm4(lut0, lo >> 16u);
+        out_u32[2] = perm4(lut1, lo >> 8u);
+        out_u32[3] = perm4(lut1, lo >> 24u);
+    }
+};
+#endif
+
+template <>
+struct Unpack16I8Impl<8u> {
+    QS_FUNC QS_FORCEINLINE void run(
+        QS_GLOBAL_CONST_PTR(qs_u8) blk_ptr,
+        QS_GLOBAL_CONST_PTR(qs_u8) ms_blk,
+        qs_u32 sub,
+        qs_u32 (&out_u32)[4]
+    ) {
+        (void)ms_blk;
+        QS_GLOBAL_CONST_PTR(qs_u32) p32 = (QS_GLOBAL_CONST_PTR(qs_u32))(blk_ptr + sub * 16u);
+        out_u32[0] = p32[0];
+        out_u32[1] = p32[1];
+        out_u32[2] = p32[2];
+        out_u32[3] = p32[3];
+    }
+};
+
 // Unpacks 16 weights (`sub * 16 .. sub * 16 + 15`) into 4 packed u32 words (`16 x int8`).
 template <qs_u32 Bits>
 QS_FUNC QS_FORCEINLINE void unpack16_i8(
@@ -381,12 +474,7 @@ QS_FUNC QS_FORCEINLINE void unpack16_i8(
     qs_u32 sub,
     qs_u32 (&out_u32)[4]
 ) {
-    float w[16];
-    QsHintV2Decoder<Bits>::decode16_raw(blk_ptr, ms_blk, sub, w);
-    out_u32[0] = pack4_i8_from_f32(w[0], w[1], w[2], w[3]);
-    out_u32[1] = pack4_i8_from_f32(w[4], w[5], w[6], w[7]);
-    out_u32[2] = pack4_i8_from_f32(w[8], w[9], w[10], w[11]);
-    out_u32[3] = pack4_i8_from_f32(w[12], w[13], w[14], w[15]);
+    Unpack16I8Impl<Bits>::run(blk_ptr, ms_blk, sub, out_u32);
 }
 
 } // namespace qs_hint_v2

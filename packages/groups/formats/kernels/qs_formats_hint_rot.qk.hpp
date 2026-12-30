@@ -78,20 +78,20 @@ QS_FUNC QS_FORCEINLINE void store_f32x8(QS_GLOBAL_PTR(float) ptr, const float (&
 }
 
 QS_FUNC QS_FORCEINLINE void store_i8x8_quant(QS_GLOBAL_PTR(qs_i8) ptr, const float (&v)[8], float inv_s) {
-    qs_u32 p0 = 0u;
-    qs_u32 p1 = 0u;
+    qs_u32 q[8];
 #pragma clang loop unroll(full)
-    for (qs_u32 r = 0u; r < 4u; ++r) {
-        const float s0 = v[r] * inv_s;
-        const float c0 = (s0 > 127.0f) ? 127.0f : ((s0 < -127.0f) ? -127.0f : s0);
-        p0 |= ((qs_u32)(qs_u8)(qs_i8)(qs_i32)qs_rint_rne(c0)) << (r * 8u);
-        const float s1 = v[r + 4u] * inv_s;
-        const float c1 = (s1 > 127.0f) ? 127.0f : ((s1 < -127.0f) ? -127.0f : s1);
-        p1 |= ((qs_u32)(qs_u8)(qs_i8)(qs_i32)qs_rint_rne(c1)) << (r * 8u);
+    for (qs_u32 r = 0u; r < 8u; ++r) {
+        const float s = v[r] * inv_s;
+        const float c = (s > 127.0f) ? 127.0f : ((s < -127.0f) ? -127.0f : s);
+        q[r] = (qs_u32)(qs_i32)qs_rint_rne(c);
     }
+    const qs_u32 p01 = __builtin_amdgcn_perm(q[1], q[0], 0x00000400u);
+    const qs_u32 p23 = __builtin_amdgcn_perm(q[3], q[2], 0x04000000u);
+    const qs_u32 p45 = __builtin_amdgcn_perm(q[5], q[4], 0x00000400u);
+    const qs_u32 p67 = __builtin_amdgcn_perm(q[7], q[6], 0x04000000u);
     QS_GLOBAL_PTR(qs_u32) dst32 = reinterpret_cast<QS_GLOBAL_PTR(qs_u32)>(ptr);
-    dst32[0] = p0;
-    dst32[1] = p1;
+    dst32[0] = __builtin_amdgcn_perm(p23, p01, 0x07060100u);
+    dst32[1] = __builtin_amdgcn_perm(p67, p45, 0x07060100u);
 }
 #else
 QS_FUNC QS_FORCEINLINE qs_u32 sign_mask8(qs_u32 k0) { return qs_fwht::splitmix_sign_mask8((qs_u64)k0); }
@@ -189,6 +189,48 @@ QS_KERNEL qs_fmt_hint_swiglu_fwht256_quant_i8_w4(
     const qs_u32 lane = tid & 31u;
     const qs_u32 n_blk = p.K >> 8u;
     if (blk_idx >= p.M * n_blk) return;
+    const qs_u32 m = blk_idx / n_blk;
+    const qs_u32 g = blk_idx - m * n_blk;
+    const qs_u32 k0 = (g << 8u) + (lane << 3u);
+    const qs_u64 gate_base = (qs_u64)m * (qs_u64)p.x_row_stride + (qs_u64)k0;
+    const qs_u64 up_base = gate_base + (qs_u64)p.K;
+    const qs_u64 out_base = (qs_u64)m * (qs_u64)p.y_row_stride + (qs_u64)k0;
+
+    float gv[8], uv[8], v[8];
+    qs_hint_rot_fast::load_f32x8(gu_in + gate_base, gv);
+    qs_hint_rot_fast::load_f32x8(gu_in + up_base, uv);
+    bool local_nonfinite = false;
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+    for (qs_u32 r = 0u; r < 8u; ++r) {
+        const float act = qs_swiglu_amdgpu_exp2_f32(gv[r], uv[r]);
+        if (!!qs_hint_rot_fast::bit_is_nonfinite(act)) local_nonfinite = true;
+        v[r] = act;
+    }
+    const bool row_nonfinite = (qs_simd32_or_u32_precise(local_nonfinite ? 1u : 0u) != 0u);
+    qs_hint_rot_fast::apply_sign8(v, k0);
+    qs_fwht::fwht256_in_reg(v, lane);
+    const qs_fwht::Block256QuantScale q = qs_fwht::block256_quant_scale(v, 1.0e-20f, row_nonfinite);
+    if (lane == 0u) {
+        x_s[(qs_u64)m * (qs_u64)n_blk + (qs_u64)g] = q.sv;
+    }
+    qs_hint_rot_fast::store_i8x8_quant(x_q + out_base, v, q.inv);
+}
+
+// 2b. 1-wave/WG (`tg_x = 32`, `grid_x = n_blks`) SwiGLU + FWHT-256 + B256F quant for decode/verify (`M <= 8`):
+//     Eliminates CU starvation on 40-CU Halo & 64-CU R9700 (`64` WGs at M=4 instead of `16`!).
+QS_KERNEL qs_fmt_hint_swiglu_fwht256_quant_i8_w1(
+    QS_BUF_IN(float, gu_in, 0),
+    QS_BUF_OUT(qs_i8, x_q, 1),
+    QS_BUF_OUT(float, x_s, 2),
+    QS_PARAM(QsHintRotParams, p, 3)
+    QS_METAL_TG1_TID_ATTRS
+) {
+    const qs_u32 lane = QS_THREAD_IDX_FLAT();
+    const qs_u32 blk_idx = QS_TG1_IDX();
+    const qs_u32 n_blk = p.K >> 8u;
+    if (lane >= 32u || p.M == 0u || p.K == 0u || blk_idx >= p.M * n_blk) return;
     const qs_u32 m = blk_idx / n_blk;
     const qs_u32 g = blk_idx - m * n_blk;
     const qs_u32 k0 = (g << 8u) + (lane << 3u);
@@ -414,7 +456,11 @@ QS_KERNEL qs_fmt_hint_hc_comb_norm_f32(
 #pragma clang loop unroll(full)
 #endif
     for (qs_u32 r = 0u; r < 8u; ++r) res[r] = (res[r] * nw[r]) * inv_rms;
-    qs_hint_rot_fast::store_f32x8(out_xn + stream_base, res);
+    if (p.write_norm == 1u) {
+        qs_hint_rot_fast::store_f32x8(out_xn + stream_base, res);
+    } else if (p.write_norm == 2u && tid == 0u) {
+        out_xn[tgid] = inv_rms;
+    }
 }
 
 QS_KERNEL qs_fmt_hint_hc_comb_norm_fwht256_q8(
@@ -507,6 +553,504 @@ QS_KERNEL qs_fmt_hint_hc_comb_norm_fwht256_q8(
     }
     qs_hint_rot_fast::store_i8x8_quant(rot_q + stream_base, res, q.inv);
 }
+
+// 8b. FUSED HC Combine + Next Grouped RMSNorm + Next Inject Partials (`[B, 4, 4]`) + FWHT-256 (`i8`)!
+//     Eliminates 77/80 standalone `qs_fmt_hint_inject_f32` dispatches & 10.74 GB DRAM reads of `xn`!
+//     - Reads `cur_inj_part[tok, 0..3, c]` (when `inject_stride_elems == 16`) OR flat `inject[tok, c]` (stride == 4).
+//     - Computes 4 per-stream dot products against `next_inj_w[0..3, c*2048..+2048]` (`F32`) while `xn`
+//       is ALREADY in registers `res[0..7]`, writing `next_inj_part[tok * 16 + c * 4 + 0..3]`.
+//     - 0-ULP deterministic across all `M = 1..8192`!
+QS_KERNEL qs_fmt_hint_hc_comb_norm_fwht256_inj_q8(
+    QS_BUF_OUT(float, res_hc, 0),
+    QS_BUF_IN(float, block_out, 1),
+    QS_BUF_IN(float, inject, 2),
+    QS_BUF_IN(float, shexp_out, 3),
+    QS_BUF_IN(float, shexp_gate, 4),
+    QS_BUF_IN(float, next_norm_w, 5),
+    QS_BUF_OUT(float, out_xn, 6),
+    QS_BUF_OUT(qs_i8, rot_q, 7),
+    QS_BUF_OUT(float, rot_s, 8),
+    QS_BUF_IN(float, next_inj_w, 9),
+    QS_BUF_OUT(float, next_inj_part, 10),
+    QS_PARAM(QsHintHcCombNormParams, p, 11)
+    QS_METAL_TG1_TID_ATTRS
+) {
+    const qs_u32 tgid = QS_TG1_IDX();
+    const qs_u32 tid = QS_THREAD_IDX_FLAT();
+    if (tid >= 256u || p.B == 0u || p.dim != 2048u) return;
+    if (tgid >= p.B * 4u) return;
+
+    const qs_u32 tok = tgid >> 2u;
+    const qs_u32 c = tgid & 3u;
+    const qs_u32 wave = tid >> 5u;
+    const qs_u32 lane = tid & 31u;
+    const qs_u32 col0 = tid << 3u;
+    const qs_u32 k_global = c * 2048u + col0;
+    const qs_u64 stream_base = (qs_u64)tgid * 2048ull + (qs_u64)col0;
+    const qs_u64 tok_base = (qs_u64)tok * 2048ull + (qs_u64)col0;
+    const qs_u64 norm_base = (qs_u64)c * 2048ull + (qs_u64)col0;
+
+    float inj_raw;
+    if (p.inject_stride_elems == 16u) {
+        const qs_u64 ib = (qs_u64)tok * 16ull;
+        inj_raw = (inject[ib + 0u + c] + inject[ib + 4u + c]) + (inject[ib + 8u + c] + inject[ib + 12u + c]);
+    } else {
+        inj_raw = inject[(qs_u64)tok * (qs_u64)p.inject_stride_elems + (qs_u64)c];
+    }
+    const float w_inj = 2.0f * qs_sigmoid_amdgpu_exp2_f32(inj_raw * 0.25f);
+    const float w_shexp = (p.has_shexp != 0u)
+        ? qs_sigmoid_amdgpu_exp2_f32(shexp_gate[(qs_u64)tok * (qs_u64)p.shexp_gate_stride_elems])
+        : 0.0f;
+
+    float res[8], bo[8];
+    qs_hint_rot_fast::load_f32x8(res_hc + stream_base, res);
+    qs_hint_rot_fast::load_f32x8(block_out + tok_base, bo);
+    if (p.has_shexp != 0u) {
+        float so[8];
+        qs_hint_rot_fast::load_f32x8(shexp_out + tok_base, so);
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+        for (qs_u32 r = 0u; r < 8u; ++r) bo[r] = qs_fma(so[r], w_shexp, bo[r]);
+    }
+    float local_sq = 0.0f;
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+    for (qs_u32 r = 0u; r < 8u; ++r) {
+        const float u = qs_fma(bo[r], w_inj, res[r]);
+        res[r] = u;
+        local_sq = qs_fma(u, u, local_sq);
+    }
+    qs_hint_rot_fast::store_f32x8(res_hc + stream_base, res);
+
+    local_sq += QS_SHFL_XOR_F32(local_sq, 16u);
+    local_sq += QS_SHFL_XOR_F32(local_sq, 8u);
+    local_sq += QS_SHFL_XOR_F32(local_sq, 4u);
+    local_sq += QS_SHFL_XOR_F32(local_sq, 2u);
+    local_sq += QS_SHFL_XOR_F32(local_sq, 1u);
+    QS_SHARED(float, w_red, 32); // reused for both RMS sum_sq (8 floats) and inject (32 floats)!
+    if (lane == 0u) w_red[wave] = local_sq;
+    QS_BARRIER_TG();
+    const float sum_sq = ((w_red[0] + w_red[1]) + (w_red[2] + w_red[3])) + ((w_red[4] + w_red[5]) + (w_red[6] + w_red[7]));
+    const float inv_rms = qs_rsqrt_precise(sum_sq * (1.0f / 2048.0f) + p.eps);
+
+    float nw[8];
+    qs_hint_rot_fast::load_f32x8(next_norm_w + norm_base, nw);
+    bool local_nonfinite = false;
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+    for (qs_u32 r = 0u; r < 8u; ++r) {
+        const float y = (res[r] * nw[r]) * inv_rms;
+        res[r] = y;
+        if (!!qs_hint_rot_fast::bit_is_nonfinite(y)) local_nonfinite = true;
+    }
+    if (p.write_norm == 1u) {
+        qs_hint_rot_fast::store_f32x8(out_xn + stream_base, res);
+    } else if (p.write_norm == 2u && tid == 0u) {
+        out_xn[tgid] = inv_rms;
+    }
+
+    // Fused next-HC inject partial dot products directly from registers `res[0..7]`!
+    float inj0 = 0.0f, inj1 = 0.0f, inj2 = 0.0f, inj3 = 0.0f;
+    {
+        float w0[8], w1[8], w2[8], w3[8];
+        qs_hint_rot_fast::load_f32x8(next_inj_w + 0ull * 8192ull + (qs_u64)k_global, w0);
+        qs_hint_rot_fast::load_f32x8(next_inj_w + 1ull * 8192ull + (qs_u64)k_global, w1);
+        qs_hint_rot_fast::load_f32x8(next_inj_w + 2ull * 8192ull + (qs_u64)k_global, w2);
+        qs_hint_rot_fast::load_f32x8(next_inj_w + 3ull * 8192ull + (qs_u64)k_global, w3);
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+        for (qs_u32 r = 0u; r < 8u; ++r) {
+            inj0 = qs_fma(w0[r], res[r], inj0);
+            inj1 = qs_fma(w1[r], res[r], inj1);
+            inj2 = qs_fma(w2[r], res[r], inj2);
+            inj3 = qs_fma(w3[r], res[r], inj3);
+        }
+    }
+
+    // Inline FWHT-256 + B256F quant directly from registers!
+    const bool row_nonfinite = (qs_simd32_or_u32_precise(local_nonfinite ? 1u : 0u) != 0u);
+    qs_hint_rot_fast::apply_sign8(res, k_global);
+    qs_fwht::fwht256_in_reg(res, lane);
+    const qs_fwht::Block256QuantScale q = qs_fwht::block256_quant_scale(res, 1.0e-20f, row_nonfinite);
+    if (lane == 0u) {
+        const qs_u32 g = c * 8u + wave;
+        rot_s[(qs_u64)tok * 32ull + (qs_u64)g] = q.sv;
+    }
+    qs_hint_rot_fast::store_i8x8_quant(rot_q + stream_base, res, q.inv);
+
+    // Reduce 4 inject partials across the 8 waves of this stream `c` -> `next_inj_part[tok*16 + c*4 + 0..3]`.
+    QS_BARRIER_TG();
+    float ivals[4] = { inj0, inj1, inj2, inj3 };
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+    for (qs_u32 ri = 0u; ri < 4u; ++ri) {
+        float v = ivals[ri];
+        v += QS_SHFL_XOR_F32(v, 16u);
+        v += QS_SHFL_XOR_F32(v, 8u);
+        v += QS_SHFL_XOR_F32(v, 4u);
+        v += QS_SHFL_XOR_F32(v, 2u);
+        v += QS_SHFL_XOR_F32(v, 1u);
+        if (lane == 0u) w_red[wave * 4u + ri] = v;
+    }
+    QS_BARRIER_TG();
+    if (tid < 4u) {
+        const float s0 = (w_red[0u + tid] + w_red[4u + tid]) + (w_red[8u + tid] + w_red[12u + tid]);
+        const float s1 = (w_red[16u + tid] + w_red[20u + tid]) + (w_red[24u + tid] + w_red[28u + tid]);
+        next_inj_part[(qs_u64)tok * 16ull + (qs_u64)c * 4ull + (qs_u64)tid] = s0 + s1;
+    }
+}
+
+// 8c. Also allow `qs_fmt_hint_hc_comb_norm_f32` to consume `inject_stride_elems == 16` partials
+//     (used on last layer / before PLE layers after a fused-inject layer!).
+QS_KERNEL qs_fmt_hint_hc_comb_norm_inj_f32(
+    QS_BUF_OUT(float, res_hc, 0),
+    QS_BUF_IN(float, block_out, 1),
+    QS_BUF_IN(float, inject, 2),
+    QS_BUF_IN(float, shexp_out, 3),
+    QS_BUF_IN(float, shexp_gate, 4),
+    QS_BUF_IN(float, next_norm_w, 5),
+    QS_BUF_OUT(float, out_xn, 6),
+    QS_PARAM(QsHintHcCombNormParams, p, 7)
+    QS_METAL_TG1_TID_ATTRS
+) {
+    const qs_u32 tgid = QS_TG1_IDX();
+    const qs_u32 tid = QS_THREAD_IDX_FLAT();
+    if (tid >= 256u || p.B == 0u || p.dim != 2048u) return;
+    if (tgid >= p.B * 4u) return;
+
+    const qs_u32 tok = tgid >> 2u;
+    const qs_u32 c = tgid & 3u;
+    const qs_u32 col0 = tid << 3u;
+    const qs_u64 stream_base = (qs_u64)tgid * 2048ull + (qs_u64)col0;
+    const qs_u64 tok_base = (qs_u64)tok * 2048ull + (qs_u64)col0;
+    const qs_u64 norm_base = (qs_u64)c * 2048ull + (qs_u64)col0;
+
+    float inj_raw;
+    if (p.inject_stride_elems == 16u) {
+        const qs_u64 ib = (qs_u64)tok * 16ull;
+        inj_raw = (inject[ib + 0u + c] + inject[ib + 4u + c]) + (inject[ib + 8u + c] + inject[ib + 12u + c]);
+    } else {
+        inj_raw = inject[(qs_u64)tok * (qs_u64)p.inject_stride_elems + (qs_u64)c];
+    }
+    const float w_inj = 2.0f * qs_sigmoid_amdgpu_exp2_f32(inj_raw * 0.25f);
+    const float w_shexp = (p.has_shexp != 0u)
+        ? qs_sigmoid_amdgpu_exp2_f32(shexp_gate[(qs_u64)tok * (qs_u64)p.shexp_gate_stride_elems])
+        : 0.0f;
+
+    float res[8], bo[8];
+    qs_hint_rot_fast::load_f32x8(res_hc + stream_base, res);
+    qs_hint_rot_fast::load_f32x8(block_out + tok_base, bo);
+    if (p.has_shexp != 0u) {
+        float so[8];
+        qs_hint_rot_fast::load_f32x8(shexp_out + tok_base, so);
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+        for (qs_u32 r = 0u; r < 8u; ++r) bo[r] = qs_fma(so[r], w_shexp, bo[r]);
+    }
+    float local_sq = 0.0f;
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+    for (qs_u32 r = 0u; r < 8u; ++r) {
+        const float u = qs_fma(bo[r], w_inj, res[r]);
+        res[r] = u;
+        local_sq = qs_fma(u, u, local_sq);
+    }
+    qs_hint_rot_fast::store_f32x8(res_hc + stream_base, res);
+    if (p.write_norm == 0u) return;
+
+    local_sq += QS_SHFL_XOR_F32(local_sq, 16u);
+    local_sq += QS_SHFL_XOR_F32(local_sq, 8u);
+    local_sq += QS_SHFL_XOR_F32(local_sq, 4u);
+    local_sq += QS_SHFL_XOR_F32(local_sq, 2u);
+    local_sq += QS_SHFL_XOR_F32(local_sq, 1u);
+    QS_SHARED(float, w_red, 8);
+    if ((tid & 31u) == 0u) w_red[tid >> 5u] = local_sq;
+    QS_BARRIER_TG();
+    const float sum_sq = ((w_red[0] + w_red[1]) + (w_red[2] + w_red[3])) + ((w_red[4] + w_red[5]) + (w_red[6] + w_red[7]));
+    const float inv_rms = qs_rsqrt_precise(sum_sq * (1.0f / 2048.0f) + p.eps);
+
+    float nw[8];
+    qs_hint_rot_fast::load_f32x8(next_norm_w + norm_base, nw);
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+    for (qs_u32 r = 0u; r < 8u; ++r) res[r] = (res[r] * nw[r]) * inv_rms;
+    if (p.write_norm == 1u) {
+        qs_hint_rot_fast::store_f32x8(out_xn + stream_base, res);
+    } else if (p.write_norm == 2u && tid == 0u) {
+        out_xn[tgid] = inv_rms;
+    }
+}
+
+#if defined(__HIP__) && defined(__AMDGCN__)
+// 8d. FUSED MoE FP16 Combine (`8` routed experts directly from `moe_ypair_f16[tok_slot]`) +
+//     Shared Expert Combine + HC Combine + Next Grouped RMSNorm (`rstd` or `xn`) + Next Inject Partials + FWHT-256!
+//     Eliminates `qs_rdna_hint_moe_combine_f16` (`143 ms`) + `block_out` write/read (`~50 ms`) + `out_xn` (`~230 ms`)!
+//     100% 0-ULP identical to `qs_rdna_hint_moe_combine_f16` -> `qs_fmt_hint_hc_comb_norm_fwht256_inj_q8`.
+QS_KERNEL qs_fmt_hint_hc_comb_moe16_norm_fwht256_inj_q8(
+    QS_BUF_OUT(float, res_hc, 0),
+    QS_BUF_IN(__fp16, moe_ypair_f16, 1),
+    QS_BUF_IN(float, inject, 2),
+    QS_BUF_IN(float, shexp_out, 3),
+    QS_BUF_IN(float, shexp_gate, 4),
+    QS_BUF_IN(float, next_norm_w, 5),
+    QS_BUF_OUT(float, out_xn, 6),
+    QS_BUF_OUT(qs_i8, rot_q, 7),
+    QS_BUF_OUT(float, rot_s, 8),
+    QS_BUF_IN(float, next_inj_w, 9),
+    QS_BUF_OUT(float, next_inj_part, 10),
+    QS_BUF_IN(qs_u32, moe_tok_slot, 11),
+    QS_PARAM(QsHintHcCombNormParams, p, 12)
+    QS_METAL_TG1_TID_ATTRS
+) {
+    const qs_u32 tgid = QS_TG1_IDX();
+    const qs_u32 tid = QS_THREAD_IDX_FLAT();
+    if (tid >= 256u || p.B == 0u || p.dim != 2048u) return;
+    if (tgid >= p.B * 4u) return;
+
+    const qs_u32 tok = tgid >> 2u;
+    const qs_u32 c = tgid & 3u;
+    const qs_u32 wave = tid >> 5u;
+    const qs_u32 lane = tid & 31u;
+    const qs_u32 col0 = tid << 3u;
+    const qs_u32 k_global = c * 2048u + col0;
+    const qs_u64 stream_base = (qs_u64)tgid * 2048ull + (qs_u64)col0;
+    const qs_u64 tok_base = (qs_u64)tok * 2048ull + (qs_u64)col0;
+    const qs_u64 norm_base = (qs_u64)c * 2048ull + (qs_u64)col0;
+
+    float inj_raw;
+    if (p.inject_stride_elems == 16u) {
+        const qs_u64 ib = (qs_u64)tok * 16ull;
+        inj_raw = (inject[ib + 0u + c] + inject[ib + 4u + c]) + (inject[ib + 8u + c] + inject[ib + 12u + c]);
+    } else {
+        inj_raw = inject[(qs_u64)tok * (qs_u64)p.inject_stride_elems + (qs_u64)c];
+    }
+    const float w_inj = 2.0f * qs_sigmoid_amdgpu_exp2_f32(inj_raw * 0.25f);
+    const float w_shexp = (p.has_shexp != 0u)
+        ? qs_sigmoid_amdgpu_exp2_f32(shexp_gate[(qs_u64)tok * (qs_u64)p.shexp_gate_stride_elems])
+        : 0.0f;
+
+    float bo[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    {
+        typedef __fp16 qs_h8 __attribute__((ext_vector_type(8)));
+        const qs_u64 sb = (qs_u64)tok * 8ull;
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+        for (qs_u32 k = 0u; k < 8u; ++k) {
+            const qs_u32 slot = moe_tok_slot[sb + (qs_u64)k];
+            const qs_h8 hv = *reinterpret_cast<const qs_h8*>(moe_ypair_f16 + (qs_u64)slot * 2048ull + (qs_u64)col0);
+            bo[0] += (float)hv[0]; bo[1] += (float)hv[1];
+            bo[2] += (float)hv[2]; bo[3] += (float)hv[3];
+            bo[4] += (float)hv[4]; bo[5] += (float)hv[5];
+            bo[6] += (float)hv[6]; bo[7] += (float)hv[7];
+        }
+    }
+    if (p.has_shexp != 0u) {
+        float so[8];
+        qs_hint_rot_fast::load_f32x8(shexp_out + tok_base, so);
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+        for (qs_u32 r = 0u; r < 8u; ++r) bo[r] = qs_fma(so[r], w_shexp, bo[r]);
+    }
+    float res[8];
+    qs_hint_rot_fast::load_f32x8(res_hc + stream_base, res);
+    float local_sq = 0.0f;
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+    for (qs_u32 r = 0u; r < 8u; ++r) {
+        const float u = qs_fma(bo[r], w_inj, res[r]);
+        res[r] = u;
+        local_sq = qs_fma(u, u, local_sq);
+    }
+    qs_hint_rot_fast::store_f32x8(res_hc + stream_base, res);
+
+    local_sq += QS_SHFL_XOR_F32(local_sq, 16u);
+    local_sq += QS_SHFL_XOR_F32(local_sq, 8u);
+    local_sq += QS_SHFL_XOR_F32(local_sq, 4u);
+    local_sq += QS_SHFL_XOR_F32(local_sq, 2u);
+    local_sq += QS_SHFL_XOR_F32(local_sq, 1u);
+    QS_SHARED(float, w_red, 32);
+    if (lane == 0u) w_red[wave] = local_sq;
+    QS_BARRIER_TG();
+    const float sum_sq = ((w_red[0] + w_red[1]) + (w_red[2] + w_red[3])) + ((w_red[4] + w_red[5]) + (w_red[6] + w_red[7]));
+    const float inv_rms = qs_rsqrt_precise(sum_sq * (1.0f / 2048.0f) + p.eps);
+
+    float nw[8];
+    qs_hint_rot_fast::load_f32x8(next_norm_w + norm_base, nw);
+    bool local_nonfinite = false;
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+    for (qs_u32 r = 0u; r < 8u; ++r) {
+        const float y = (res[r] * nw[r]) * inv_rms;
+        res[r] = y;
+        if (!!qs_hint_rot_fast::bit_is_nonfinite(y)) local_nonfinite = true;
+    }
+    if (p.write_norm == 1u) {
+        qs_hint_rot_fast::store_f32x8(out_xn + stream_base, res);
+    } else if (p.write_norm == 2u && tid == 0u) {
+        out_xn[tgid] = inv_rms;
+    }
+
+    float inj0 = 0.0f, inj1 = 0.0f, inj2 = 0.0f, inj3 = 0.0f;
+    {
+        float w0[8], w1[8], w2[8], w3[8];
+        qs_hint_rot_fast::load_f32x8(next_inj_w + 0ull * 8192ull + (qs_u64)k_global, w0);
+        qs_hint_rot_fast::load_f32x8(next_inj_w + 1ull * 8192ull + (qs_u64)k_global, w1);
+        qs_hint_rot_fast::load_f32x8(next_inj_w + 2ull * 8192ull + (qs_u64)k_global, w2);
+        qs_hint_rot_fast::load_f32x8(next_inj_w + 3ull * 8192ull + (qs_u64)k_global, w3);
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+        for (qs_u32 r = 0u; r < 8u; ++r) {
+            inj0 = qs_fma(w0[r], res[r], inj0);
+            inj1 = qs_fma(w1[r], res[r], inj1);
+            inj2 = qs_fma(w2[r], res[r], inj2);
+            inj3 = qs_fma(w3[r], res[r], inj3);
+        }
+    }
+
+    const bool row_nonfinite = (qs_simd32_or_u32_precise(local_nonfinite ? 1u : 0u) != 0u);
+    qs_hint_rot_fast::apply_sign8(res, k_global);
+    qs_fwht::fwht256_in_reg(res, lane);
+    const qs_fwht::Block256QuantScale q = qs_fwht::block256_quant_scale(res, 1.0e-20f, row_nonfinite);
+    if (lane == 0u) {
+        const qs_u32 g = c * 8u + wave;
+        rot_s[(qs_u64)tok * 32ull + (qs_u64)g] = q.sv;
+    }
+    qs_hint_rot_fast::store_i8x8_quant(rot_q + stream_base, res, q.inv);
+
+    QS_BARRIER_TG();
+    float ivals[4] = { inj0, inj1, inj2, inj3 };
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+    for (qs_u32 ri = 0u; ri < 4u; ++ri) {
+        float v = ivals[ri];
+        v += QS_SHFL_XOR_F32(v, 16u);
+        v += QS_SHFL_XOR_F32(v, 8u);
+        v += QS_SHFL_XOR_F32(v, 4u);
+        v += QS_SHFL_XOR_F32(v, 2u);
+        v += QS_SHFL_XOR_F32(v, 1u);
+        if (lane == 0u) w_red[wave * 4u + ri] = v;
+    }
+    QS_BARRIER_TG();
+    if (tid < 4u) {
+        const float s0 = (w_red[0u + tid] + w_red[4u + tid]) + (w_red[8u + tid] + w_red[12u + tid]);
+        const float s1 = (w_red[16u + tid] + w_red[20u + tid]) + (w_red[24u + tid] + w_red[28u + tid]);
+        next_inj_part[(qs_u64)tok * 16ull + (qs_u64)c * 4ull + (qs_u64)tid] = s0 + s1;
+    }
+}
+
+// 8e. FUSED MoE FP16 Combine + HC Combine + Optional Norm (no FWHT — before PLE & final layer).
+QS_KERNEL qs_fmt_hint_hc_comb_moe16_norm_inj_f32(
+    QS_BUF_OUT(float, res_hc, 0),
+    QS_BUF_IN(__fp16, moe_ypair_f16, 1),
+    QS_BUF_IN(float, inject, 2),
+    QS_BUF_IN(float, shexp_out, 3),
+    QS_BUF_IN(float, shexp_gate, 4),
+    QS_BUF_IN(float, next_norm_w, 5),
+    QS_BUF_OUT(float, out_xn, 6),
+    QS_BUF_IN(qs_u32, moe_tok_slot, 7),
+    QS_PARAM(QsHintHcCombNormParams, p, 8)
+    QS_METAL_TG1_TID_ATTRS
+) {
+    const qs_u32 tgid = QS_TG1_IDX();
+    const qs_u32 tid = QS_THREAD_IDX_FLAT();
+    if (tid >= 256u || p.B == 0u || p.dim != 2048u) return;
+    if (tgid >= p.B * 4u) return;
+
+    const qs_u32 tok = tgid >> 2u;
+    const qs_u32 c = tgid & 3u;
+    const qs_u32 col0 = tid << 3u;
+    const qs_u64 stream_base = (qs_u64)tgid * 2048ull + (qs_u64)col0;
+    const qs_u64 tok_base = (qs_u64)tok * 2048ull + (qs_u64)col0;
+    const qs_u64 norm_base = (qs_u64)c * 2048ull + (qs_u64)col0;
+
+    float inj_raw;
+    if (p.inject_stride_elems == 16u) {
+        const qs_u64 ib = (qs_u64)tok * 16ull;
+        inj_raw = (inject[ib + 0u + c] + inject[ib + 4u + c]) + (inject[ib + 8u + c] + inject[ib + 12u + c]);
+    } else {
+        inj_raw = inject[(qs_u64)tok * (qs_u64)p.inject_stride_elems + (qs_u64)c];
+    }
+    const float w_inj = 2.0f * qs_sigmoid_amdgpu_exp2_f32(inj_raw * 0.25f);
+    const float w_shexp = (p.has_shexp != 0u)
+        ? qs_sigmoid_amdgpu_exp2_f32(shexp_gate[(qs_u64)tok * (qs_u64)p.shexp_gate_stride_elems])
+        : 0.0f;
+
+    float bo[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    {
+        typedef __fp16 qs_h8 __attribute__((ext_vector_type(8)));
+        const qs_u64 sb = (qs_u64)tok * 8ull;
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+        for (qs_u32 k = 0u; k < 8u; ++k) {
+            const qs_u32 slot = moe_tok_slot[sb + (qs_u64)k];
+            const qs_h8 hv = *reinterpret_cast<const qs_h8*>(moe_ypair_f16 + (qs_u64)slot * 2048ull + (qs_u64)col0);
+            bo[0] += (float)hv[0]; bo[1] += (float)hv[1];
+            bo[2] += (float)hv[2]; bo[3] += (float)hv[3];
+            bo[4] += (float)hv[4]; bo[5] += (float)hv[5];
+            bo[6] += (float)hv[6]; bo[7] += (float)hv[7];
+        }
+    }
+    if (p.has_shexp != 0u) {
+        float so[8];
+        qs_hint_rot_fast::load_f32x8(shexp_out + tok_base, so);
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+        for (qs_u32 r = 0u; r < 8u; ++r) bo[r] = qs_fma(so[r], w_shexp, bo[r]);
+    }
+    float res[8];
+    qs_hint_rot_fast::load_f32x8(res_hc + stream_base, res);
+    float local_sq = 0.0f;
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+    for (qs_u32 r = 0u; r < 8u; ++r) {
+        const float u = qs_fma(bo[r], w_inj, res[r]);
+        res[r] = u;
+        local_sq = qs_fma(u, u, local_sq);
+    }
+    qs_hint_rot_fast::store_f32x8(res_hc + stream_base, res);
+    if (p.write_norm == 0u) return;
+
+    local_sq += QS_SHFL_XOR_F32(local_sq, 16u);
+    local_sq += QS_SHFL_XOR_F32(local_sq, 8u);
+    local_sq += QS_SHFL_XOR_F32(local_sq, 4u);
+    local_sq += QS_SHFL_XOR_F32(local_sq, 2u);
+    local_sq += QS_SHFL_XOR_F32(local_sq, 1u);
+    QS_SHARED(float, w_red, 8);
+    if ((tid & 31u) == 0u) w_red[tid >> 5u] = local_sq;
+    QS_BARRIER_TG();
+    const float sum_sq = ((w_red[0] + w_red[1]) + (w_red[2] + w_red[3])) + ((w_red[4] + w_red[5]) + (w_red[6] + w_red[7]));
+    const float inv_rms = qs_rsqrt_precise(sum_sq * (1.0f / 2048.0f) + p.eps);
+
+    float nw[8];
+    qs_hint_rot_fast::load_f32x8(next_norm_w + norm_base, nw);
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+    for (qs_u32 r = 0u; r < 8u; ++r) res[r] = (res[r] * nw[r]) * inv_rms;
+    if (p.write_norm == 1u) {
+        qs_hint_rot_fast::store_f32x8(out_xn + stream_base, res);
+    } else if (p.write_norm == 2u && tid == 0u) {
+        out_xn[tgid] = inv_rms;
+    }
+}
+#endif // __HIP__ && __AMDGCN__
 
 // 6. 2D-Parallel F32 GEMM (`qs_fmt_hint_gemm_f32_f32`) for low-M F32 weights
 //    (`block_inject_weight [4, 8192]`, `in_proj_ba [64, 2048]`) with float4 loads!
@@ -911,5 +1455,78 @@ QS_KERNEL qs_fmt_hint_router_bf16_m4(
         if (p.B > 1u) y_out[1ull * (qs_u64)p.y_stride_elems + (qs_u64)m] = a1;
         if (p.B > 2u) y_out[2ull * (qs_u64)p.y_stride_elems + (qs_u64)m] = a2;
         if (p.B > 3u) y_out[3ull * (qs_u64)p.y_stride_elems + (qs_u64)m] = a3;
+    }
+}
+
+// 15. Tiled BF16 Tall-Skinny Prefill GEMM (`qs_fmt_hint_gemm_bf16_tall`) for `in_proj_ba` (`[B, 64] = [B, 2048] * [64, 2048]^T`):
+//     Each WG (`tg_x = 256`) computes a `32 x 32` output tile (4x more work/WG than 8x32 -> 4x less W traffic,
+//     2x smaller BF16 weights -> ~5x faster than `qs_fmt_hint_gemm_f32_tall`!).
+//     Grid: `ceil(B / 32) * ceil(M / 32)`, TG: `256` (`8` rows x `32` cols -> each thread computes `4` rows).
+QS_KERNEL qs_fmt_hint_gemm_bf16_tall(
+    QS_BUF_OUT(float, y_out, 0),
+    QS_BUF_IN(qs_u16, w_bf16, 1),
+    QS_BUF_IN(float, x_in, 2),
+    QS_PARAM(QsHintGemmF32Params, p, 3)
+    QS_METAL_TG1_TID_ATTRS
+) {
+    const qs_u32 tid = QS_THREAD_IDX_FLAT();
+    if (tid >= 256u || p.B == 0u || p.M == 0u || p.K == 0u) return;
+
+    const qs_u32 n_tiles = (p.M + 31u) >> 5u;
+    const qs_u32 tgid = QS_TG1_IDX();
+    const qs_u32 tb = tgid / n_tiles;
+    const qs_u32 tn = tgid - tb * n_tiles;
+    const qs_u32 b0 = tb * 32u;
+    const qs_u32 n0 = tn * 32u;
+    if (b0 >= p.B) return;
+
+    const qs_u32 r = tid >> 5u;  // 0..7
+    const qs_u32 c = tid & 31u;  // 0..31
+    const qs_u32 gn = n0 + c;
+    const qs_u64 xs = (qs_u64)p.x_stride_elems;
+    const qs_u64 ks = (qs_u64)p.K;
+
+    QS_SHARED(float, lds_x, 32 * 33); // 4.2 KiB
+    QS_SHARED(float, lds_w, 32 * 33); // 4.2 KiB -> 8.4 KiB total (max occupancy!)
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (qs_u32 k0 = 0u; k0 < p.K; k0 += 32u) {
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+        for (qs_u32 wr = 0u; wr < 4u; ++wr) {
+            const qs_u32 lr = r + wr * 8u;
+            const qs_u32 gb = b0 + lr;
+            lds_x[lr * 33u + c] = (gb < p.B && (k0 + c) < p.K) ? x_in[(qs_u64)gb * xs + (qs_u64)(k0 + c)] : 0.0f;
+            const qs_u32 wrow = n0 + lr;
+            lds_w[lr * 33u + c] = (wrow < p.M && (k0 + c) < p.K)
+                ? qs_bits_to_f32(((qs_u32)w_bf16[(qs_u64)wrow * ks + (qs_u64)(k0 + c)]) << 16u)
+                : 0.0f;
+        }
+        QS_BARRIER_TG();
+
+        const qs_u32 wb = c * 33u;
+        const qs_u32 xb0 = (r + 0u) * 33u;
+        const qs_u32 xb1 = (r + 8u) * 33u;
+        const qs_u32 xb2 = (r + 16u) * 33u;
+        const qs_u32 xb3 = (r + 24u) * 33u;
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+        for (qs_u32 kk = 0u; kk < 32u; ++kk) {
+            const float wv = lds_w[wb + kk];
+            acc0 = qs_fma(lds_x[xb0 + kk], wv, acc0);
+            acc1 = qs_fma(lds_x[xb1 + kk], wv, acc1);
+            acc2 = qs_fma(lds_x[xb2 + kk], wv, acc2);
+            acc3 = qs_fma(lds_x[xb3 + kk], wv, acc3);
+        }
+        QS_BARRIER_TG();
+    }
+
+    if (gn < p.M) {
+        if (b0 + r + 0u < p.B) y_out[(qs_u64)(b0 + r + 0u) * (qs_u64)p.y_stride_elems + (qs_u64)gn] = acc0;
+        if (b0 + r + 8u < p.B) y_out[(qs_u64)(b0 + r + 8u) * (qs_u64)p.y_stride_elems + (qs_u64)gn] = acc1;
+        if (b0 + r + 16u < p.B) y_out[(qs_u64)(b0 + r + 16u) * (qs_u64)p.y_stride_elems + (qs_u64)gn] = acc2;
+        if (b0 + r + 24u < p.B) y_out[(qs_u64)(b0 + r + 24u) * (qs_u64)p.y_stride_elems + (qs_u64)gn] = acc3;
     }
 }

@@ -62,15 +62,27 @@ QS_FUNC QS_FORCEINLINE void gemm_wmma_i8_body(
     constexpr qs_u32 kUnrollA = kPassesA < 4u ? kPassesA : 4u;
     QS_STATIC_ASSERT(kPassesA * kThreads == BM * kSubs, "every thread loads the same number of activation groups");
     QS_STATIC_ASSERT(kPassesA % kUnrollA == 0u, "the activation passes split into whole unrolled groups");
-    QS_STATIC_ASSERT(BK == 64u || BK == 256u, "a block of 256 columns is loaded in 4 parts or whole");
+    QS_STATIC_ASSERT(BK == 64u || BK == 128u || BK == 256u, "a block of 256 columns is loaded in 4, 2, or 1 parts");
 
     if (p.M == 0u || p.N == 0u || p.K == 0u) return;
     const qs_u32 n_tiles = (p.N + BN - 1u) / BN;
     const qs_u32 m_tiles = (p.M + BM - 1u) / BM;
     if (tgid >= n_tiles * m_tiles) return;
 
-    const qs_u32 tm = tgid / n_tiles;
-    const qs_u32 tn = tgid - tm * n_tiles;
+    qs_u32 tm, tn;
+    if (BM == 64u && n_tiles >= 4u && m_tiles >= 4u) {
+        const qs_u32 kGroupN = 4u;
+        const qs_u32 group_size = m_tiles * kGroupN;
+        const qs_u32 g_idx = tgid / group_size;
+        const qs_u32 rem = tgid - g_idx * group_size;
+        const qs_u32 n0 = g_idx * kGroupN;
+        const qs_u32 g_w = (n0 + kGroupN <= n_tiles) ? kGroupN : (n_tiles - n0);
+        tm = rem / g_w;
+        tn = n0 + (rem - tm * g_w);
+    } else {
+        tm = tgid / n_tiles;
+        tn = tgid - tm * n_tiles;
+    }
     const qs_u32 tile_m = tm * BM;
     const qs_u32 tile_n = tn * BN;
 
@@ -84,13 +96,13 @@ QS_FUNC QS_FORCEINLINE void gemm_wmma_i8_body(
     // The 64-row tiles have no such test: with it, the 64x64 HINT8 kernel spills on gfx1151.
     const bool live = BM == 64u || (tile_m + wm < p.M && tile_n + wn < p.N);
 
-    // Double-buffer 128x128 (`BM==128, BK==64`: 34.8 KiB LDS, cuts barriers in half).
-    // Keep 64x64 single-buffered (`8.7 KiB` LDS -> max CU occupancy, lowest VGPRs!) and BK==256 single-buffered.
-    constexpr qs_u32 kBufs = (BM == 128u && BK == 64u) ? 2u : 1u;
+    // Single-buffered LDS across all tiles (`128x128 BK=64`: 17.4 KiB <= 32 KiB -> 2 WGs/CU!)
+    // For `128x128 BK=64` (`kPassesA == 1`, `kPassesB == 1`), prefetch next tile into 8 VGPRs
+    // BEFORE running the 16 WMMAs so global loads + HINT unpack overlap 100% with WMMA compute!
     constexpr qs_u32 kLdsASize = BM * kLdsRowU32;
     constexpr qs_u32 kLdsBSize = BN * kLdsRowU32;
-    QS_SHARED(qs_u32, lds_a_mem, kBufs * kLdsASize);
-    QS_SHARED(qs_u32, lds_b_mem, kBufs * kLdsBSize);
+    QS_SHARED(qs_u32, lds_a_mem, kLdsASize);
+    QS_SHARED(qs_u32, lds_b_mem, kLdsBSize);
 
     // 4 tiles (2x2 of 16x16) x 8 elems per lane = 32 f32 running accumulators.
     float acc00[8], acc01[8], acc10[8], acc11[8];
@@ -136,11 +148,47 @@ QS_FUNC QS_FORCEINLINE void gemm_wmma_i8_body(
         }
     };
 
-    if (kBufs == 2u) {
-        // Ping-pong double-buffered LDS (`BK == 64`): 1 barrier per K=64 sub-tile (halves WG syncs!)
-        qs_u32 cur_buf = 0u;
-        load_a_buf(lds_a_mem, 0u, 0u);
-        load_b_tile<Bits, BN, BK, kThreads>(lds_b_mem, w_q, w_ms, tile_n, p.N, p.K, 0u, 0u, tid);
+    if (BM == 128u && BN == 128u && BK == 64u) {
+        // Software-pipelined 128x128 (`17.4 KiB` LDS -> 2 WGs/CU!):
+        // Prefetch next tile (16B A + 16B B = 8 VGPRs) BEFORE running the 16 WMMAs!
+        const qs_u64 c_stride = row_bytes_codes<Bits>(p.K);
+        const qs_u64 m_stride = row_bytes_mscales<Bits>(p.K);
+        const qs_u32 gm_p = tile_m + a_r0;
+        const qs_u32 gn_p = tile_n + a_r0;
+        const qs_u32 dst_p = a_r0 * kLdsRowU32 + a_sub * 4u;
+
+        auto prefetch_ab = [&](qs_u32 g_idx, qs_u32 part_idx, qs_u32 (&pa)[4], qs_u32 (&pb)[4]) {
+            const qs_u32 sub_in_256 = part_idx * 4u + a_sub;
+            if (gm_p < p.M) {
+                const qs_u4 va = *reinterpret_cast<const qs_u4*>(
+                    x_q + (qs_u64)gm_p * (qs_u64)p.K + (qs_u64)(g_idx * 256u + sub_in_256 * 16u)
+                );
+                pa[0] = va[0]; pa[1] = va[1]; pa[2] = va[2]; pa[3] = va[3];
+            } else {
+                pa[0] = 0u; pa[1] = 0u; pa[2] = 0u; pa[3] = 0u;
+            }
+            if (gn_p < p.N) {
+                if (Bits == 8u) {
+                    const qs_u4 vb = *reinterpret_cast<const qs_u4*>(
+                        w_q + (qs_u64)gn_p * c_stride + (qs_u64)(g_idx * 256u + sub_in_256 * 16u)
+                    );
+                    pb[0] = vb[0]; pb[1] = vb[1]; pb[2] = vb[2]; pb[3] = vb[3];
+                } else {
+                    const qs_u64 c_off = (qs_u64)gn_p * c_stride + (qs_u64)g_idx * (qs_u64)(Bits * 32u);
+                    const qs_u64 m_off = (qs_u64)gn_p * m_stride + (qs_u64)g_idx * (qs_u64)((Bits == 2u) ? 20u : 16u);
+                    qs_hint_v2::unpack16_i8<Bits>(w_q + c_off, w_ms + m_off, sub_in_256, pb);
+                }
+            } else {
+                pb[0] = 0u; pb[1] = 0u; pb[2] = 0u; pb[3] = 0u;
+            }
+        };
+
+        qs_u32 cur_a[4], cur_b[4];
+        prefetch_ab(0u, 0u, cur_a, cur_b);
+        lds_a_mem[dst_p + 0u] = cur_a[0]; lds_a_mem[dst_p + 1u] = cur_a[1];
+        lds_a_mem[dst_p + 2u] = cur_a[2]; lds_a_mem[dst_p + 3u] = cur_a[3];
+        lds_b_mem[dst_p + 0u] = cur_b[0]; lds_b_mem[dst_p + 1u] = cur_b[1];
+        lds_b_mem[dst_p + 2u] = cur_b[2]; lds_b_mem[dst_p + 3u] = cur_b[3];
         QS_BARRIER_TG();
 
         for (qs_u32 g = 0u; g < n_blk; ++g) {
@@ -150,28 +198,31 @@ QS_FUNC QS_FORCEINLINE void gemm_wmma_i8_body(
             qs_v8i c11 = {0, 0, 0, 0, 0, 0, 0, 0};
 
             for (qs_u32 part = 0u; part < 4u; ++part) {
-                const qs_u32* la_cur = lds_a_mem + cur_buf * kLdsASize;
-                const qs_u32* lb_cur = lds_b_mem + cur_buf * kLdsBSize;
-                const qs_u32 next_buf = cur_buf ^ 1u;
                 const bool has_next = (part + 1u < 4u) || (g + 1u < n_blk);
                 const qs_u32 ng = (part + 1u < 4u) ? g : (g + 1u);
                 const qs_u32 np = (part + 1u < 4u) ? (part + 1u) : 0u;
 
+                qs_u32 nxt_a[4], nxt_b[4];
+                if (has_next) {
+                    prefetch_ab(ng, np, nxt_a, nxt_b);
+                }
                 if (live) {
 #if defined(__clang__)
 #pragma clang loop unroll_count(2)
 #endif
                     for (qs_u32 ks = 0u; ks < 4u; ++ks) {
                         const qs_u32 k0_u32 = ks * 4u;
-                        wmma_2x2_k16<BK>(la_cur, lb_cur, wm, wn, k0_u32, k0_u32, lane, c00, c01, c10, c11);
+                        wmma_2x2_k16<BK>(lds_a_mem, lds_b_mem, wm, wn, k0_u32, k0_u32, lane, c00, c01, c10, c11);
                     }
                 }
                 if (has_next) {
-                    load_a_buf(lds_a_mem + next_buf * kLdsASize, ng, np);
-                    load_b_tile<Bits, BN, BK, kThreads>(lds_b_mem + next_buf * kLdsBSize, w_q, w_ms, tile_n, p.N, p.K, ng, np, tid);
+                    QS_BARRIER_TG();
+                    lds_a_mem[dst_p + 0u] = nxt_a[0]; lds_a_mem[dst_p + 1u] = nxt_a[1];
+                    lds_a_mem[dst_p + 2u] = nxt_a[2]; lds_a_mem[dst_p + 3u] = nxt_a[3];
+                    lds_b_mem[dst_p + 0u] = nxt_b[0]; lds_b_mem[dst_p + 1u] = nxt_b[1];
+                    lds_b_mem[dst_p + 2u] = nxt_b[2]; lds_b_mem[dst_p + 3u] = nxt_b[3];
                     QS_BARRIER_TG();
                 }
-                cur_buf = next_buf;
             }
 
             // Exact B256F fold: p_g = xs[m, g] * ws[g, n] rounded to f32 before fma(float(C_g), p_g, acc).
@@ -300,6 +351,10 @@ QS_DEFINE_WMMA_GEMM_KERNEL(qs_rdna_hint_gemm_wmma_b5_i8_t128, 5, 128, 128, 64)
 QS_DEFINE_WMMA_GEMM_KERNEL(qs_rdna_hint_gemm_wmma_b6_i8_t128, 6, 128, 128, 64)
 QS_DEFINE_WMMA_GEMM_KERNEL(qs_rdna_hint_gemm_wmma_b8_i8_t128, 8, 128, 128, 64)
 QS_DEFINE_WMMA_GEMM_KERNEL(qs_rdna_hint_gemm_wmma_b4_i8_m128_k256, 4, 128, 64, 256)
+QS_DEFINE_WMMA_GEMM_KERNEL(qs_rdna_hint_gemm_wmma_b4_i8_n256_k128, 4, 64, 256, 128)
+QS_DEFINE_WMMA_GEMM_KERNEL(qs_rdna_hint_gemm_wmma_b5_i8_n256_k128, 5, 64, 256, 128)
+QS_DEFINE_WMMA_GEMM_KERNEL(qs_rdna_hint_gemm_wmma_b6_i8_n256_k128, 6, 64, 256, 128)
+QS_DEFINE_WMMA_GEMM_KERNEL(qs_rdna_hint_gemm_wmma_b8_i8_n256_k128, 8, 64, 256, 128)
 #undef QS_DEFINE_WMMA_GEMM_KERNEL
 
 // ---------------------------------------------------------------------------
@@ -317,7 +372,7 @@ QS_STATIC_ASSERT(sizeof(QsRdnaHintHcUpMixParams) == 8, "");
 
 namespace qs_rdna_wmma {
 
-template <qs_u32 Bits>
+template <qs_u32 Bits, bool UseRstd = false>
 QS_FUNC QS_FORCEINLINE void hc_up_mix_wmma_body(
     QS_GLOBAL_CONST_PTR(qs_i8) x_q,
     QS_GLOBAL_CONST_PTR(float) x_s,
@@ -326,6 +381,8 @@ QS_FUNC QS_FORCEINLINE void hc_up_mix_wmma_body(
     QS_GLOBAL_CONST_PTR(float) w_s,
     QS_GLOBAL_CONST_PTR(float) xn_in,
     QS_GLOBAL_PTR(float) cur_f32,
+    QS_GLOBAL_CONST_PTR(float) rstd_in,
+    QS_GLOBAL_CONST_PTR(float) norm_w,
     const QsRdnaHintHcUpMixParams& p,
     qs_u32 tgid,
     qs_u32 tid
@@ -445,6 +502,8 @@ QS_FUNC QS_FORCEINLINE void hc_up_mix_wmma_body(
         const qs_u32 gn1 = c * p.dim + gn1_local;
         const float ws0 = (gn0_local < p.dim) ? w_s[gn0] : 0.0f;
         const float ws1 = (gn1_local < p.dim) ? w_s[gn1] : 0.0f;
+        const float nw0 = (UseRstd && gn0_local < p.dim) ? norm_w[gn0] : 1.0f;
+        const float nw1 = (UseRstd && gn1_local < p.dim) ? norm_w[gn1] : 1.0f;
         const qs_u64 c_off = (qs_u64)c * (qs_u64)p.dim;
         const qs_u64 row_stride = (qs_u64)N_total;
 
@@ -455,15 +514,29 @@ QS_FUNC QS_FORCEINLINE void hc_up_mix_wmma_body(
             const qs_u32 gm1 = tile_m + wm + 16u + r_off;
             if (gm0 < p.M) {
                 const float xs0 = lds_xs[wm + r_off];
+                const float rs0 = UseRstd ? rstd_in[(qs_u64)gm0 * 4ull + (qs_u64)c] : 1.0f;
                 const qs_u64 base0 = (qs_u64)gm0 * row_stride + c_off;
-                if (gn0_local < p.dim) mix00[e] = qs_fma(xn_in[base0 + gn0_local], qs_sigmoid_amdgpu_exp2_f32((float)c00[e] * (xs0 * ws0)), mix00[e]);
-                if (gn1_local < p.dim) mix01[e] = qs_fma(xn_in[base0 + gn1_local], qs_sigmoid_amdgpu_exp2_f32((float)c01[e] * (xs0 * ws1)), mix01[e]);
+                if (gn0_local < p.dim) {
+                    const float x00 = UseRstd ? ((xn_in[base0 + gn0_local] * nw0) * rs0) : xn_in[base0 + gn0_local];
+                    mix00[e] = qs_fma(x00, qs_sigmoid_amdgpu_exp2_f32((float)c00[e] * (xs0 * ws0)), mix00[e]);
+                }
+                if (gn1_local < p.dim) {
+                    const float x01 = UseRstd ? ((xn_in[base0 + gn1_local] * nw1) * rs0) : xn_in[base0 + gn1_local];
+                    mix01[e] = qs_fma(x01, qs_sigmoid_amdgpu_exp2_f32((float)c01[e] * (xs0 * ws1)), mix01[e]);
+                }
             }
             if (gm1 < p.M) {
                 const float xs1 = lds_xs[wm + 16u + r_off];
+                const float rs1 = UseRstd ? rstd_in[(qs_u64)gm1 * 4ull + (qs_u64)c] : 1.0f;
                 const qs_u64 base1 = (qs_u64)gm1 * row_stride + c_off;
-                if (gn0_local < p.dim) mix10[e] = qs_fma(xn_in[base1 + gn0_local], qs_sigmoid_amdgpu_exp2_f32((float)c10[e] * (xs1 * ws0)), mix10[e]);
-                if (gn1_local < p.dim) mix11[e] = qs_fma(xn_in[base1 + gn1_local], qs_sigmoid_amdgpu_exp2_f32((float)c11[e] * (xs1 * ws1)), mix11[e]);
+                if (gn0_local < p.dim) {
+                    const float x10 = UseRstd ? ((xn_in[base1 + gn0_local] * nw0) * rs1) : xn_in[base1 + gn0_local];
+                    mix10[e] = qs_fma(x10, qs_sigmoid_amdgpu_exp2_f32((float)c10[e] * (xs1 * ws0)), mix10[e]);
+                }
+                if (gn1_local < p.dim) {
+                    const float x11 = UseRstd ? ((xn_in[base1 + gn1_local] * nw1) * rs1) : xn_in[base1 + gn1_local];
+                    mix11[e] = qs_fma(x11, qs_sigmoid_amdgpu_exp2_f32((float)c11[e] * (xs1 * ws1)), mix11[e]);
+                }
             }
         }
     }
@@ -498,7 +571,22 @@ QS_KERNEL qs_rdna_hint_hc_up_mix_b##BITS##_i8( \
     QS_PARAM(QsRdnaHintHcUpMixParams, p, 7) \
     QS_METAL_TG1_TID_ATTRS \
 ) { \
-    qs_rdna_wmma::hc_up_mix_wmma_body<BITS##u>(x_q, x_s, w_q, w_ms, w_s, xn_in, cur_f32, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
+    qs_rdna_wmma::hc_up_mix_wmma_body<BITS##u, false>(x_q, x_s, w_q, w_ms, w_s, xn_in, cur_f32, (QS_GLOBAL_CONST_PTR(float))0, (QS_GLOBAL_CONST_PTR(float))0, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
+} \
+QS_KERNEL qs_rdna_hint_hc_up_mix_rn_b##BITS##_i8( \
+    QS_BUF_IN(qs_i8, x_q, 0), \
+    QS_BUF_IN(float, x_s, 1), \
+    QS_BUF_IN(qs_u8, w_q, 2), \
+    QS_BUF_IN(qs_u8, w_ms, 3), \
+    QS_BUF_IN(float, w_s, 4), \
+    QS_BUF_IN(float, res_hc, 5), \
+    QS_BUF_OUT(float, cur_f32, 6), \
+    QS_BUF_IN(float, rstd_in, 7), \
+    QS_BUF_IN(float, norm_w, 8), \
+    QS_PARAM(QsRdnaHintHcUpMixParams, p, 9) \
+    QS_METAL_TG1_TID_ATTRS \
+) { \
+    qs_rdna_wmma::hc_up_mix_wmma_body<BITS##u, true>(x_q, x_s, w_q, w_ms, w_s, res_hc, cur_f32, rstd_in, norm_w, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
 }
 
 QS_DEFINE_HC_UP_MIX_WMMA(4)
