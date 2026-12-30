@@ -1441,8 +1441,7 @@ fn replayBatch(
                     if (pt.mtl_buf) |raw_buf| {
                         const buf = as(Buffer, raw_buf);
                         const off = std.math.add(usize, pt.byte_offset, rb.offset_or_len) catch return error.InvalidShape;
-                        const span: usize = if (rb.bytes_pool_off > 0) @as(usize, rb.bytes_pool_off) else 1;
-                        const addr = try buf.range(s, off, span);
+                        const addr = try buf.range(s, off, 1);
                         args[rb.slot] = try ta.dupe(u8, std.mem.asBytes(&addr));
                         try seen_buffers.append(ta, buf);
                     } else if (pt.inline_ptr) |iptr| {
@@ -2637,12 +2636,30 @@ test "cuda: replayBatch resolves kind 0 static buffer, kind 1 inline bytes, and 
         end(enc);
         cmdRelease(c);
     }
-    // 3. Buffer patch off + span exceeds buffer length (256): byte_offset=240, delta=12, span=8 -> 260 > 256.
+    // 3. N1: negative-stride buffer patch view at end of 256-byte buffer (byte_offset=240, delta=12,
+    //    baked span=16 -> off=252) MUST succeed with addr + 252 (matching qs_metal.m:1812-1815),
+    //    while off == 256 (byte_offset=244, delta=12) MUST be refused with InvalidShape.
+    {
+        var neg_stride_patches = patches;
+        neg_stride_patches[0].byte_offset = 240;
+        var neg_stride_binds = binds;
+        neg_stride_binds[2].offset_or_len = 12;
+        neg_stride_binds[2].bytes_pool_off = 16;
+        FakeDriver.clearOps();
+        const c = try cmdBegin(s, false);
+        const enc = try beginCompute(c);
+        try replayBatch(enc, &cmds, cmds.len, &neg_stride_binds, neg_stride_binds.len, &pool, pool.len, &neg_stride_patches, neg_stride_patches.len, 0);
+        end(enc);
+        _ = try commitWait(c, 0);
+        try std.testing.expect(FakeDriver.op_log_len >= 1);
+        const got_neg_addr = std.mem.bytesToValue(u64, FakeDriver.op_log[0].param_bytes[2][0..8]);
+        try std.testing.expectEqual(@as(u64, 0x2000 + 252), got_neg_addr);
+    }
     var oob_buf_patches = patches;
-    oob_buf_patches[0].byte_offset = 240;
+    oob_buf_patches[0].byte_offset = 244;
     var oob_buf_binds = binds;
     oob_buf_binds[2].offset_or_len = 12;
-    oob_buf_binds[2].bytes_pool_off = 8;
+    oob_buf_binds[2].bytes_pool_off = 4;
     {
         const c = try cmdBegin(s, false);
         const enc = try beginCompute(c);
@@ -2650,14 +2667,17 @@ test "cuda: replayBatch resolves kind 0 static buffer, kind 1 inline bytes, and 
         end(enc);
         cmdRelease(c);
     }
-    // 4. Inline patch with delta > 0 and span == 0.
+    // 4. N2: Inline patch with inline_len=8, delta=4, span=0: `rem = inline_len - delta == 4 == k.sizes[3]`,
+    //    so only the explicit `delta > 0 and span_len == 0` guard refuses it (kills mutant disabling that check).
+    var span0_patches = patches;
+    span0_patches[1].inline_len = 8;
     var bad_span0_binds = binds;
     bad_span0_binds[3].offset_or_len = 4;
     bad_span0_binds[3].bytes_pool_off = 0;
     {
         const c = try cmdBegin(s, false);
         const enc = try beginCompute(c);
-        try std.testing.expectError(error.InvalidShape, replayBatch(enc, &cmds, cmds.len, &bad_span0_binds, bad_span0_binds.len, &pool, pool.len, &patches, patches.len, 0));
+        try std.testing.expectError(error.InvalidShape, replayBatch(enc, &cmds, cmds.len, &bad_span0_binds, bad_span0_binds.len, &pool, pool.len, &span0_patches, span0_patches.len, 0));
         end(enc);
         cmdRelease(c);
     }
