@@ -104,7 +104,7 @@ fn expectReadBack(command: Command, positionals: usize, flag: ?[]const u8) !void
 
 test "command_text: the parser reads each command back, with the scope of the message" {
     // Not commands that a message can tell somebody to run.
-    const not_commands = [_]cli_args.CommandId{ .help, .version, .patch_group, .skill_group, .store_group, .config_group, .trust_group, .script_shorthand };
+    const not_commands = [_]cli_args.CommandId{ .help, .version, .patch_group, .skill_group, .store_group, .config_group, .trust_group, .key_group, .script_shorthand };
     var with_g: usize = 0;
     for (std.enums.values(cli_args.CommandId)) |id| {
         errdefer std.debug.print("command {t}\n", .{id});

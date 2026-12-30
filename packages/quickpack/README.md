@@ -122,6 +122,7 @@ In a project, `qpk add` only downloads. If a package has a build command, run `q
 | `qpk inspect <library>` | Lists the functions of a shared library, with their documentation. |
 | `qpk publish --check`, `qpk publish --apply` | Checks your own package, or publishes it as a [GitHub release](#packages-with-a-github-release). |
 | `qpk config get\|set\|unset\|list` | Sets the SSH key that signs your releases (`publish.signing_key`) and whether to sign by default (`publish.sign`). [Signing](../../docs/QUICKPACK-AUTHORING.md#sign-your-releases) has the steps. |
+| `qpk key generate\|select\|list\|show\|export` | Makes a key for signed releases, selects the one that signs, and prints fingerprints and public keys. It never replaces a key. |
 | `qpk trust add\|list\|remove` | Manages the SSH keys of other publishers that you trust. Compare a key's `SHA256:` fingerprint with one from another source before you add it. |
 | `qpk rollback` | Goes back to the previous install, without a network. |
 

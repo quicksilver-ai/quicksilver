@@ -47,6 +47,7 @@ const publish_release = @import("publish_release.zig");
 const release_fetch = @import("release_fetch.zig");
 const config = @import("config.zig");
 const trust = @import("trust.zig");
+const publisher_keys = @import("publisher_keys.zig");
 const project_init = @import("project_init.zig");
 
 const version = @import("version.zig");
@@ -4833,6 +4834,171 @@ fn cmdTrustRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     try writeStdoutFmt(ctx.gpa, ctx.io, "removed {d} key(s) for {s}\n", .{ removed, publisher });
 }
 
+/// The reason why `qpk key` cannot use the key `spec`, for the user.
+fn printKeyError(spec: []const u8, err: publisher_keys.Error) void {
+    switch (err) {
+        error.InvalidKeyName => std.debug.print("qpk key: '{s}' is not a key name: use letters, digits, '.', '_' and '-', not '.' or '-' first and not '.pub' last; write a path with a '/'\n", .{spec}),
+        error.KeyExists => std.debug.print("qpk key: a key '{s}' exists already, and qpk never replaces a key; use another name\n", .{spec}),
+        error.KeyNotFound => std.debug.print("qpk key: there is no key '{s}'; {f} shows your keys\n", .{ spec, command_text.text(.user, &.{.{ .id = .key_list }}) }),
+        error.InvalidSshKey => std.debug.print("qpk key: '{s}' is not an OpenSSH key\n", .{spec}),
+        error.KeyFileReadableByOthers => std.debug.print("qpk key: other users can read the signing key '{s}'; run `chmod 600` on it first\n", .{spec}),
+        error.SshKeygenNotFound => std.debug.print("qpk key: ssh-keygen (OpenSSH >= 8.2) is required; install openssh-client\n", .{}),
+        error.NotInGitRepo => std.debug.print("qpk key: --local requires running inside a git repository\n", .{}),
+        error.HomeNotSet => std.debug.print("qpk key: HOME is not set\n", .{}),
+        else => std.debug.print("qpk key: cannot use the key '{s}' ({s})\n", .{ spec, @errorName(err) }),
+    }
+}
+
+fn cmdKeyGenerate(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const name = parsed.positional(0).?;
+    const tool_env = ctx.cli_env.toolEnv();
+    const path = publisher_keys.generate(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), name, tool_env) catch |err| {
+        printKeyError(name, err);
+        return err;
+    };
+    defer ctx.gpa.free(path);
+    try printKey(ctx, path);
+    std.debug.print("qpk key: the key has no passphrase. Keep a backup of the file, and do not share it.\nqpk key: to sign your releases with it, run {f}\n", .{
+        command_text.text(.user, &.{.{ .id = .key_select, .args = &.{name} }}),
+    });
+}
+
+fn printKey(ctx: *Ctx, path: []const u8) anyerror!void {
+    var key = publisher_keys.readPublicKey(ctx.gpa, ctx.io, path, ctx.cli_env.toolEnv()) catch |err| {
+        printKeyError(path, err);
+        return err;
+    };
+    defer key.deinit(ctx.gpa);
+    try writeStdoutFmt(ctx.gpa, ctx.io, "file: {s}\ntype: {s}\nfingerprint: {s}\n", .{ path, key.key_type, key.fingerprint });
+}
+
+fn cmdKeySelect(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const spec = parsed.positional(0).?;
+    const scope: config.ConfigScope = if (parsed.has("--local")) .local else .global;
+    const home_env = ctx.cli_env.homeEnv();
+    const tool_env = ctx.cli_env.toolEnv();
+    const path = publisher_keys.findPath(ctx.gpa, home_env, spec) catch |err| {
+        printKeyError(spec, err);
+        return err;
+    };
+    defer ctx.gpa.free(path);
+    var key = publisher_keys.readPublicKey(ctx.gpa, ctx.io, path, tool_env) catch |err| {
+        printKeyError(path, err);
+        return err;
+    };
+    defer key.deinit(ctx.gpa);
+    config.setKey(ctx.gpa, ctx.io, home_env, ".", scope, "publish.signing_key", path, tool_env) catch |err| {
+        printKeyError(path, err);
+        return err;
+    };
+    try writeStdoutFmt(ctx.gpa, ctx.io, "selected {s} {s} ({s})\n", .{ path, key.fingerprint, scope.label() });
+
+    var eff = try config.resolveEffectivePublishConfig(ctx.gpa, ctx.io, home_env, ".", tool_env);
+    defer eff.deinit(ctx.gpa);
+    if (scope == .global and eff.signing_key_scope.? == .local) {
+        std.debug.print("qpk key: this repository has its own key, {s}; to change it, add --local\n", .{eff.signing_key_raw.?});
+    }
+    if (!eff.sign) {
+        const flag = if (scope == .local) "--local" else "";
+        std.debug.print("qpk key: qpk does not sign yet; run {f}\n", .{
+            command_text.text(.user, &.{.{ .id = .config_set, .args = &.{ flag, "publish.sign", "true" } }}),
+        });
+    }
+}
+
+fn cmdKeyList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    _ = parsed;
+    const home_env = ctx.cli_env.homeEnv();
+    const tool_env = ctx.cli_env.toolEnv();
+    const names = publisher_keys.listNames(ctx.gpa, home_env) catch |err| {
+        std.debug.print("qpk key: cannot read the keys folder ({s})\n", .{@errorName(err)});
+        return err;
+    };
+    defer publisher_keys.freeNames(ctx.gpa, names);
+    var eff = try config.resolveEffectivePublishConfig(ctx.gpa, ctx.io, home_env, ".", tool_env);
+    defer eff.deinit(ctx.gpa);
+    const selected: ?[]u8 = if (eff.signing_key_expanded) |path|
+        try fsopen.canonicalPathOptional(ctx.gpa, path)
+    else
+        null;
+    defer if (selected) |path| ctx.gpa.free(path);
+
+    // A key that cannot be used does not hide the others, but the command fails.
+    var first_err: ?anyerror = null;
+    var selected_listed = false;
+    for (names) |name| {
+        const path = publisher_keys.findPath(ctx.gpa, home_env, name) catch |err| {
+            printKeyError(name, err);
+            return err;
+        };
+        defer ctx.gpa.free(path);
+        const is_selected = if (selected) |s| std.mem.eql(u8, s, path) else false;
+        if (is_selected) selected_listed = true;
+        printKeyRow(ctx, name, path, if (is_selected) eff.signing_key_scope else null) catch |err| {
+            if (first_err == null) first_err = err;
+        };
+    }
+    if (eff.signing_key_expanded) |raw| {
+        if (!selected_listed) try printKeyRow(ctx, raw, selected orelse raw, eff.signing_key_scope);
+    }
+    if (first_err) |err| return err;
+}
+
+/// One line of `qpk key list`.
+fn printKeyRow(ctx: *Ctx, name: []const u8, path: []const u8, selected: ?config.ConfigScope) anyerror!void {
+    var key = publisher_keys.readPublicKey(ctx.gpa, ctx.io, path, ctx.cli_env.toolEnv()) catch |err| {
+        printKeyError(path, err);
+        return err;
+    };
+    defer key.deinit(ctx.gpa);
+    try writeStdoutFmt(ctx.gpa, ctx.io, "{s}\t{s}\t{s}{s}\n", .{
+        name,
+        key.key_type,
+        key.fingerprint,
+        if (selected) |scope| switch (scope) {
+            .global => "\tselected (global)",
+            .local => "\tselected (local)",
+        } else "",
+    });
+}
+
+/// The path of the key that the command names, or of the selected key.
+fn keyArgPath(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror![]u8 {
+    const home_env = ctx.cli_env.homeEnv();
+    if (parsed.positional(0)) |spec| {
+        return publisher_keys.findPath(ctx.gpa, home_env, spec) catch |err| {
+            printKeyError(spec, err);
+            return err;
+        };
+    }
+    var eff = try config.resolveEffectivePublishConfig(ctx.gpa, ctx.io, home_env, ".", ctx.cli_env.toolEnv());
+    defer eff.deinit(ctx.gpa);
+    const path = eff.signing_key_expanded orelse {
+        std.debug.print("qpk key: no key is selected; name one, or run {f}\n", .{
+            command_text.text(.user, &.{.{ .id = .key_select, .args = &.{"<name>"} }}),
+        });
+        return error.InvalidArgs;
+    };
+    return ctx.gpa.dupe(u8, path);
+}
+
+fn cmdKeyShow(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const path = try keyArgPath(ctx, parsed);
+    defer ctx.gpa.free(path);
+    try printKey(ctx, path);
+}
+
+fn cmdKeyExport(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const path = try keyArgPath(ctx, parsed);
+    defer ctx.gpa.free(path);
+    var key = publisher_keys.readPublicKey(ctx.gpa, ctx.io, path, ctx.cli_env.toolEnv()) catch |err| {
+        printKeyError(path, err);
+        return err;
+    };
+    defer key.deinit(ctx.gpa);
+    try writeStdoutFmt(ctx.gpa, ctx.io, "{s}\n", .{key.canonical_line});
+}
+
 fn handlerFor(id: cli_args.CommandId) Handler {
     return switch (id) {
         .help => cmdHelp,
@@ -4880,8 +5046,13 @@ fn handlerFor(id: cli_args.CommandId) Handler {
         .trust_add => cmdTrustAdd,
         .trust_list => cmdTrustList,
         .trust_remove => cmdTrustRemove,
+        .key_generate => cmdKeyGenerate,
+        .key_select => cmdKeySelect,
+        .key_list => cmdKeyList,
+        .key_show => cmdKeyShow,
+        .key_export => cmdKeyExport,
         .script_shorthand => cmdRun,
-        .patch_group, .skill_group, .store_group, .config_group, .trust_group => unreachable,
+        .patch_group, .skill_group, .store_group, .config_group, .trust_group, .key_group => unreachable,
     };
 }
 

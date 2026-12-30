@@ -42,6 +42,7 @@ const release_fetch_mod = @import("release_fetch.zig");
 const config_mod = @import("config.zig");
 const trust_mod = @import("trust.zig");
 const user_file_mod = @import("user_file.zig");
+const publisher_keys_mod = @import("publisher_keys.zig");
 const project_init_mod = @import("project_init.zig");
 const skills_mod = @import("skills.zig");
 const registry_mod = @import("registry.zig");
@@ -64,6 +65,7 @@ comptime {
     _ = config_mod;
     _ = trust_mod;
     _ = user_file_mod;
+    _ = publisher_keys_mod;
     _ = project_init_mod;
     _ = skills_mod;
     _ = registry_mod;
