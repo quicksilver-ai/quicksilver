@@ -277,7 +277,6 @@ const MLX_STOCK_ALLOWLIST = [_][]const u8{
     "elem_gather_qmm_affine_bf16",
 };
 
-const ROPE_MATH_REQUIRE_MARKER = "// QS_REQUIRES: qs_rope_math.h";
 const OPS_ABI_CONSTS_REQUIRE_MARKER = "// QS_REQUIRES: qs_ops_abi.h";
 
 fn isMlxStockAllowlisted(rid: []const u8, allowlist: []const []const u8) bool {
@@ -745,13 +744,6 @@ fn loadFusionKernelFiles(
     return list.toOwnedSlice(allocator);
 }
 
-fn lookupDiskUnit(disk_units: []const kg_common.PortableUnit, name: []const u8) ?kg_common.PortableUnit {
-    for (disk_units) |unit| {
-        if (std.mem.eql(u8, unit.name, name)) return unit;
-    }
-    return null;
-}
-
 fn emitDeviceRootMsl(
     allocator: std.mem.Allocator,
     disk_units: []const kg_common.PortableUnit,
@@ -773,54 +765,30 @@ fn emitDeviceRootMsl(
     const metal_std: []const u8 = if (is_metal4) "metal4.0" else "metal3.2";
     const math_modes = try MathModeMask.resolveForUnit(rid, order, group, spec.modes, &MLX_STOCK_ALLOWLIST);
 
-    const abi_hdr_name = try std.fmt.allocPrint(allocator, "{s}_{s}.hpp", .{ rid, be_name });
-    defer allocator.free(abi_hdr_name);
-
-    const dev_qk_name = try std.fmt.allocPrint(allocator, "{s}_{s}.qk.hpp", .{ rid, be_name });
-    defer allocator.free(dev_qk_name);
-
-    const abi_body = try codegen.emitRootHeaderBody(allocator, root, abi, order, backend);
-    defer allocator.free(abi_body);
-
     const req_headers = try codegen.collectUniqueHeaders(allocator, root);
     defer allocator.free(req_headers);
-
-    const dev_body = try codegen.emitDeviceKernelBody(allocator, root, abi, order, backend);
-    defer allocator.free(dev_body);
-
-    var needs_rope_math = false;
     var needs_ops_abi_consts = false;
     for (req_headers) |hdr_name| {
-        const disk_unit = lookupDiskUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
-        if (std.mem.indexOf(u8, disk_unit.source, ROPE_MATH_REQUIRE_MARKER) != null) {
-            needs_rope_math = true;
-        }
-        if (std.mem.indexOf(u8, disk_unit.source, OPS_ABI_CONSTS_REQUIRE_MARKER) != null) {
-            needs_ops_abi_consts = true;
-        }
-    }
-
-    var units: std.ArrayList(kg_common.PortableUnit) = .empty;
-    defer units.deinit(allocator);
-    if (fusion.mlx_references.find(rid)) |ref| {
-        try units.append(allocator, lookupDiskUnit(disk_units, ref.prelude.unitName()) orelse embeddedMlxPrelude(ref.prelude));
-    }
-    try units.append(allocator, .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER });
-    if (needs_rope_math) {
-        try units.append(allocator, .{ .name = "qs_rope_math.h", .source = kg_common.QS_ROPE_MATH_HEADER });
-    }
-    if (needs_ops_abi_consts) {
-        try units.append(allocator, .{ .name = "qs_ops_abi_consts.h", .source = kg_ops.ops_abi.OPS_CONSTS_HEADER });
-    }
-    try units.append(allocator, .{ .name = abi_hdr_name, .source = abi_body });
-    for (req_headers) |hdr_name| {
-        const disk_unit = lookupDiskUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
-        try units.append(allocator, disk_unit);
+        const disk_unit = codegen.findUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
+        if (std.mem.indexOf(u8, disk_unit.source, OPS_ABI_CONSTS_REQUIRE_MARKER) != null) needs_ops_abi_consts = true;
         try recordHeaderManifest(allocator, manifest_headers, hdr_name, rid, avail_backends, is_metal4, math_modes);
     }
-    try units.append(allocator, .{ .name = dev_qk_name, .source = dev_body });
+    const prelude = if (fusion.mlx_references.find(rid)) |ref|
+        codegen.findUnit(disk_units, ref.prelude.unitName()) orelse embeddedMlxPrelude(ref.prelude)
+    else
+        null;
+    const ops_abi_consts = [_]kg_common.PortableUnit{.{ .name = "qs_ops_abi_consts.h", .source = kg_ops.ops_abi.OPS_CONSTS_HEADER }};
 
-    const flat_src = try kg_common.assemblePortableUnits(allocator, units.items);
+    const flat_src = try codegen.emitKernelSource(
+        allocator,
+        root,
+        abi,
+        order,
+        backend,
+        disk_units,
+        prelude,
+        if (needs_ops_abi_consts) &ops_abi_consts else &.{},
+    );
     errdefer allocator.free(flat_src);
 
     const flat_fname = try std.fmt.allocPrint(allocator, "{s}_{s}.metal", .{ rid, be_name });
@@ -886,8 +854,8 @@ fn emitDeviceHorizontalMsl(
     var needs_rope_math = false;
     var needs_ops_abi_consts = false;
     for (req_headers) |hdr_name| {
-        const disk_unit = lookupDiskUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
-        if (std.mem.indexOf(u8, disk_unit.source, ROPE_MATH_REQUIRE_MARKER) != null) {
+        const disk_unit = codegen.findUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
+        if (std.mem.indexOf(u8, disk_unit.source, codegen.ROPE_MATH_REQUIRE_MARKER) != null) {
             needs_rope_math = true;
         }
         if (std.mem.indexOf(u8, disk_unit.source, OPS_ABI_CONSTS_REQUIRE_MARKER) != null) {
@@ -922,7 +890,7 @@ fn emitDeviceHorizontalMsl(
     const h_math_modes = try MathModeMask.resolveForUnit(hid, order, group, spec.modes, &MLX_STOCK_ALLOWLIST);
 
     for (req_headers) |hdr_name| {
-        const disk_unit = lookupDiskUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
+        const disk_unit = codegen.findUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
         try units.append(allocator, disk_unit);
         try recordHeaderManifest(allocator, manifest_headers, hdr_name, hid, avail_backends, is_metal4, h_math_modes);
     }
@@ -1016,7 +984,7 @@ fn appendExternalConsumerHeaders(
 ) !void {
     for (entries) |ext| {
         if (ext.reason.len == 0) return error.MissingExternalHeaderReason;
-        if (lookupDiskUnit(disk_units, ext.hdr_name) == null) return error.MissingKernelHeader;
+        if (codegen.findUnit(disk_units, ext.hdr_name) == null) return error.MissingKernelHeader;
         const rel = if (std.mem.startsWith(u8, ext.hdr_name, FUSION_INC_PREFIX))
             ext.hdr_name[FUSION_INC_PREFIX.len..]
         else
