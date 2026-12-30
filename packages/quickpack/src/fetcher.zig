@@ -10017,7 +10017,6 @@ pub fn publishGeneration(
     explicit_global_dir: ?[]const u8,
     root_entries: []const @import("bin_links.zig").RootBinTarget,
     no_modify_path: bool,
-    build_path: []const u8,
     retain_out: ?*bool,
 ) anyerror!PublishGenerationResult {
     const bin_links = @import("bin_links.zig");
@@ -10045,7 +10044,7 @@ pub fn publishGeneration(
 
     if (gdir_opt) |gdir| {
         try checkpoint("crash:after-publish-before-bins");
-        const sres = try bin_links.linkAfterCommit(allocator, io, home_env, gdir, root_entries, build_path, no_modify_path);
+        const sres = try bin_links.linkAfterCommit(allocator, io, home_env, gdir, root_entries, no_modify_path);
         return .{
             .outcome = pub_res.outcome,
             .linked_bins = sres.linked,
@@ -11510,7 +11509,6 @@ pub fn installTransactional(
         options.explicit_global_dir,
         root_bin_targets,
         options.no_modify_path,
-        options.build_path,
         &retain,
     );
     try afterCommit(discardUnusedSlot(allocator, slot), "could not remove an unused history folder", "qpk gc");
@@ -11656,7 +11654,6 @@ pub fn rollback(
         explicit_global_dir,
         root_bin_targets,
         true,
-        "",
         null,
     );
     try afterCommit(reportRollback(a, present, &restored.lock, section), "rolled back, but could not check the result", "qpk verify");
@@ -14663,7 +14660,6 @@ test "error-path: openGenerationWriteLinksLater, openGenerationWrite, openGenera
                     null,
                     &.{},
                     true,
-                    "",
                     null,
                 );
             }
