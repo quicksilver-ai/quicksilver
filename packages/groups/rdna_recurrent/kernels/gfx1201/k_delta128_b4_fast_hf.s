@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND MIT
-// Ported from ROCm/plasm 63fd4bb (arch/gfx1201/engines/qwen4/kernels/k_delta128_b4_fast_hf.asm):
+// Ported from ROCm/plasm 63fd4bb (arch/gfx1201/engines/qwen4/kernels/k_delta128_b4_fast.asm) with HF head order (hk = hv >> 1):
 // 134 same-bank VOPD dual-issue pairs expanded 1:1 into constituent VALU instructions for ROCm LLVM assembler (0 other diffs).
 .amdgcn_target "amdgcn-amd-amdhsa--gfx1201"
 .text

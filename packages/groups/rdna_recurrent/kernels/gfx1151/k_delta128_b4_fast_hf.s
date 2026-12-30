@@ -1,6 +1,6 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
-// Translated from ROCm/plasm 63fd4bb (arch/gfx1201/engines/qwen4/kernels/k_delta128_b4_fast_hf.asm) for gfx1151.
+// Translated from ROCm/plasm 63fd4bb (arch/gfx1201/engines/qwen4/kernels/k_delta128_b4_fast.asm) for gfx1151 with HF head order (hk = hv >> 1).
 // Verified via plasm_isa.py + LLVM 19.1.1
 .amdgcn_target "amdgcn-amd-amdhsa--gfx1151"
 .text

@@ -26,8 +26,6 @@ pub const PF_GDN_SCAN_HF_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/p
 pub const PF_GDN_SCAN_HF_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/pf_gdn_scan_hf.s");
 pub const K_DELTA128_B8_FAST_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_delta128_b8_fast.s");
 pub const K_DELTA128_B8_FAST_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/k_delta128_b8_fast.s");
-pub const K_DELTA128_B8_FAST_HF_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_delta128_b8_fast_hf.s");
-pub const K_DELTA128_B8_FAST_HF_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/k_delta128_b8_fast_hf.s");
 pub const K_DELTA128_B4_FAST_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_delta128_b4_fast.s");
 pub const K_DELTA128_B4_FAST_HF_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_delta128_b4_fast_hf.s");
 pub const K_DELTA128_B4_FAST_HF_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/k_delta128_b4_fast_hf.s");
@@ -381,10 +379,6 @@ pub const DELTA128_B8_FAST_GFX1151_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/k_delta128_b8_fast.s");
 pub const DELTA128_B8_FAST_GFX1201_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/k_delta128_b8_fast.s");
-pub const DELTA128_B8_FAST_HF_GFX1151_CONTRACT: hsaco.AsmKernelContract =
-    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/k_delta128_b8_fast_hf.s");
-pub const DELTA128_B8_FAST_HF_GFX1201_CONTRACT: hsaco.AsmKernelContract =
-    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/k_delta128_b8_fast_hf.s");
 pub const DELTA128_B8_SPARSE_GFX1151_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/k_delta128_b8_sparse.s");
 pub const DELTA128_B8_SPARSE_GFX1201_CONTRACT: hsaco.AsmKernelContract =
@@ -428,8 +422,6 @@ comptime {
     for ([_]hsaco.AsmKernelContract{
         DELTA128_B8_FAST_GFX1151_CONTRACT,
         DELTA128_B8_FAST_GFX1201_CONTRACT,
-        DELTA128_B8_FAST_HF_GFX1151_CONTRACT,
-        DELTA128_B8_FAST_HF_GFX1201_CONTRACT,
         DELTA128_B8_SPARSE_GFX1151_CONTRACT,
         DELTA128_B8_SPARSE_GFX1201_CONTRACT,
         DELTA128_CB_GFX1151_CONTRACT,
@@ -918,8 +910,6 @@ test "quickgroup-rdna-recurrent: manifests, dual-chip contracts (gfx1151 + gfx12
         "kernels/gfx1201/k_delta128_cb_hf.s",
         "kernels/gfx1151/k_delta128_b4_fast_hf.s",
         "kernels/gfx1201/k_delta128_b4_fast_hf.s",
-        "kernels/gfx1151/k_delta128_b8_fast_hf.s",
-        "kernels/gfx1201/k_delta128_b8_fast_hf.s",
     }) |rel| {
         try std.testing.expectEqual(
             common_header.backends_tsv.UnitMathMode.precise,
@@ -983,8 +973,6 @@ test "quickgroup-rdna-recurrent: manifests, dual-chip contracts (gfx1151 + gfx12
         .{ .local_path = "kernels/gfx1201/k_delta128_cb_hf.s", .bytes = K_DELTA128_CB_HF_GFX1201_ASM },
         .{ .local_path = "kernels/gfx1151/k_delta128_b4_fast_hf.s", .bytes = K_DELTA128_B4_FAST_HF_GFX1151_ASM },
         .{ .local_path = "kernels/gfx1201/k_delta128_b4_fast_hf.s", .bytes = K_DELTA128_B4_FAST_HF_GFX1201_ASM },
-        .{ .local_path = "kernels/gfx1151/k_delta128_b8_fast_hf.s", .bytes = K_DELTA128_B8_FAST_HF_GFX1151_ASM },
-        .{ .local_path = "kernels/gfx1201/k_delta128_b8_fast_hf.s", .bytes = K_DELTA128_B8_FAST_HF_GFX1201_ASM },
     };
     const pins = [_]hsaco.ProvenancePin{
         .{ .source_repo = "ROCm/plasm", .commit_sha = PIN_PLASM_PR104 },

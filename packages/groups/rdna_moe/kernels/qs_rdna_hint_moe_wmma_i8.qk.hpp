@@ -11,10 +11,10 @@
 //   - `qs_rdna_hint_moe_tiles` below, for any chunk. `pf_moe_group` (`gfx1151`, chunks above 512)
 //     writes only `{ off, cnt }[256]`, so its output needs this kernel.
 //
-// Tile geometry: `BM` rows x 64 columns, 4 waves = 128 threads, one `BM x 16` part per wave.
-//   - `*_i8_k256`:     `BM = 16`, 20.4 KiB LDS; the faster one up to 16 rows per expert.
-//   - `*_i8_t32_k256`: `BM = 32`, 24.5 KiB LDS; reads the weights of an expert half as often when it has
-//     more than 16 rows.
+// Tile geometry:
+//   - `*_i8_k256`:          `BM = 16, BN = 64, BK = 256`, 128 threads, 20.4 KiB LDS (<=16 rows/exp).
+//   - `*_i8_t32_k256`:      `BM = 32, BN = 64, BK = 256`, 128 threads, 24.5 KiB LDS (17..48 rows/exp).
+//   - `*_i8_t64_n128_k128`: `BM = 64, BN = 128, BK = 128`, 256 threads, 25.0 KiB LDS (>48 rows/exp).
 // Each load phase reads whole blocks of 256 weights. Loads of 64 columns are much slower when the rows
 // lie a power of two apart: 3.1x on `gfx1151` for HINT4 with `K = 2048` (1024 B per row).
 // Launch geometry: `tg_x = 128`, `grid_x = max_tiles * ceil(N / 64)` (exits when `tile_idx >= tile_count[0]`).
@@ -52,36 +52,6 @@ using qs_rdna_wmma::row_bytes_mscales;
 static constexpr qs_u32 kBN = 64u;   // columns of the output tile
 static constexpr qs_u32 kSubs = 16u; // groups of 16 values in a row of 256
 static constexpr qs_u32 kLdsRowU32 = qs_rdna_wmma::LdsRow<256u>::kU32; // 65 u32
-
-QS_FUNC QS_FORCEINLINE qs_v8i wmma_step_16x16x16(
-    const qs_u32* lds_a,
-    const qs_u32* lds_b,
-    qs_u32 m0,
-    qs_u32 n0,
-    qs_u32 k0_u32,
-    qs_u32 lane,
-    qs_v8i acc
-) {
-    return qs_rdna_wmma::wmma_step_16x16x16<256u>(lds_a, lds_b, m0, n0, k0_u32, lane, acc);
-}
-
-template <qs_u32 Bits>
-using LoadExpB16 = qs_rdna_wmma::LoadB16<Bits>;
-
-// Loads the weights `[tile_n .. tile_n + kBN - 1, g*256 .. g*256 + 255]`, 16 per thread and pass.
-template <qs_u32 Bits>
-QS_FUNC QS_FORCEINLINE void load_expert_b_tile(
-    qs_u32* lds_b,
-    QS_GLOBAL_CONST_PTR(qs_u8) w_q_exp,
-    QS_GLOBAL_CONST_PTR(qs_u8) w_ms_exp,
-    qs_u32 tile_n,
-    qs_u32 N,
-    qs_u32 K,
-    qs_u32 g,
-    qs_u32 tid
-) {
-    qs_rdna_wmma::load_b_tile<Bits, kBN, 256u, 128u>(lds_b, w_q_exp, w_ms_exp, tile_n, N, K, g, 0u, tid);
-}
 
 // `GatherBySlotTok == true`  -> Stage 1 (`gate_up_proj`): reads `x_q[slot_tok[row0 + r]]`, writes `y_out[row0 + r, n]`.
 // `GatherBySlotTok == false` -> Stage 2 (`down_proj`): reads contiguous `x_q[row0 + r]`, scales by `slot_w[row0 + r]`,
@@ -189,7 +159,7 @@ QS_FUNC QS_FORCEINLINE void moe_wmma_i8_body(
             }
         }
 
-        load_expert_b_tile<Bits>(lds_b, w_q_exp, w_ms_exp, tile_n, p.N, p.K, g, tid);
+        qs_rdna_wmma::load_b_tile<Bits, kBN, 256u, 128u>(lds_b, w_q_exp, w_ms_exp, tile_n, p.N, p.K, g, 0u, tid);
         QS_BARRIER_TG();
 
         for (qs_u32 k64 = 0u; k64 < 4u; ++k64) {
@@ -201,7 +171,7 @@ QS_FUNC QS_FORCEINLINE void moe_wmma_i8_body(
                 if (TM == 2u && 16u < R) {
                     qs_rdna_wmma::wmma_2x1_k16<256u>(lds_a, lds_b, 0u, wn, k0, lane, c[0], c[1]);
                 } else {
-                    c[0] = wmma_step_16x16x16(lds_a, lds_b, 0u, wn, k0, lane, c[0]);
+                    c[0] = qs_rdna_wmma::wmma_step_16x16x16<256u>(lds_a, lds_b, 0u, wn, k0, lane, c[0]);
                 }
             }
         }
@@ -240,11 +210,9 @@ QS_FUNC QS_FORCEINLINE void moe_wmma_i8_body(
     }
 }
 
-// Large-chunk (`BM = 64, BN = 128`, 256 threads = 8 waves of `32 x 32` = 2x2 WMMA tiles/wave):
-//   - For `Bits == 4 || Bits == 8` (power-of-two row bytes 1024B/2048B on K=2048): `BK = 256`
-//     reads full 256-column blocks contiguously (destroys Halo 64B half-block bank cliff!).
-//   - For `Bits == 2, 3, 5, 6` (non-power-of-two row bytes): `BK = 128` (`25.0 KiB` LDS -> 2 WGs/CU!).
-//   - Both use shared-fragment `wmma_2x2_k16<BK>` (2x higher WMMA/LDS ratio!).
+// Large-chunk (`BM = 64, BN = 128, BK = 128`, 256 threads = 8 waves of `32 x 32` = 2x2 WMMA tiles/wave):
+//   - `BK = 128` keeps total LDS at 25.0 KiB (`2` WGs/CU = 16 waves/CU) across all HINT2–8 widths.
+//   - Uses shared-fragment `wmma_2x2_k16<BK>` (2x higher WMMA/LDS ratio) and shared `load_b_tile`.
 template <qs_u32 Bits, bool GatherBySlotTok>
 QS_FUNC QS_FORCEINLINE void moe_wmma_t64_n128_body(
     QS_GLOBAL_CONST_PTR(qs_i8) x_q,
@@ -268,7 +236,6 @@ QS_FUNC QS_FORCEINLINE void moe_wmma_t64_n128_body(
     constexpr qs_u32 kSubs = BK / 16u;
     constexpr qs_u32 kRowsPerPass = 256u / kSubs;
     constexpr qs_u32 kPassesA = BM / kRowsPerPass;
-    constexpr qs_u32 kPassesB = BN / kRowsPerPass;
     constexpr qs_u32 kLdsStride = qs_rdna_wmma::LdsRow<BK>::kU32;
 
     const qs_u32 n_tiles = (p.N + BN - 1u) / BN;
@@ -358,23 +325,7 @@ QS_FUNC QS_FORCEINLINE void moe_wmma_t64_n128_body(
                     lds_a[dst + 3u] = 0u;
                 }
             }
-#if defined(__clang__)
-#pragma clang loop unroll(full)
-#endif
-            for (qs_u32 pass = 0u; pass < kPassesB; ++pass) {
-                const qs_u32 lr = r0 + pass * kRowsPerPass;
-                const qs_u32 gn = tile_n + lr;
-                const qs_u32 sub = sub_base;
-                const qs_u32 dst = lr * kLdsStride + sub * 4u;
-                if (gn < p.N) {
-                    LoadExpB16<Bits>::run(lds_b, dst, w_q_exp, w_ms_exp, gn, c_stride, m_stride, g, part * kSubs + sub);
-                } else {
-                    lds_b[dst + 0u] = 0u;
-                    lds_b[dst + 1u] = 0u;
-                    lds_b[dst + 2u] = 0u;
-                    lds_b[dst + 3u] = 0u;
-                }
-            }
+            qs_rdna_wmma::load_b_tile<Bits, BN, BK, 256u>(lds_b, w_q_exp, w_ms_exp, tile_n, p.N, p.K, g, part, tid);
             QS_BARRIER_TG();
 
             if (wave_live) {
@@ -610,7 +561,7 @@ QS_DEFINE_MOE_WMMA_KERNELS(8, _i8_t32_k256, 32)
 #undef QS_DEFINE_MOE_WMMA_KERNELS
 
 #define QS_DEFINE_MOE_WMMA_T64_N128(BITS) \
-QS_KERNEL qs_rdna_hint_moe_gu_wmma_b##BITS##_i8_t64_n128_k256( \
+QS_KERNEL qs_rdna_hint_moe_gu_wmma_b##BITS##_i8_t64_n128_k128( \
     QS_BUF_IN(qs_i8, x_q, 0), \
     QS_BUF_IN(float, x_s, 1), \
     QS_BUF_IN(qs_u8, w_q, 2), \
@@ -625,7 +576,7 @@ QS_KERNEL qs_rdna_hint_moe_gu_wmma_b##BITS##_i8_t64_n128_k256( \
 ) { \
     qs_rdna_moe_wmma::moe_wmma_t64_n128_body<BITS##u, true>(x_q, x_s, w_q, w_ms, w_s, tile_count, tiles, slot_tok, (QS_GLOBAL_CONST_PTR(float))0, y_out, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
 } \
-QS_KERNEL qs_rdna_hint_moe_dn_wmma_b##BITS##_i8_t64_n128_k256( \
+QS_KERNEL qs_rdna_hint_moe_dn_wmma_b##BITS##_i8_t64_n128_k128( \
     QS_BUF_IN(qs_i8, x_q, 0), \
     QS_BUF_IN(float, x_s, 1), \
     QS_BUF_IN(qs_u8, w_q, 2), \

@@ -5582,6 +5582,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_formats", .module = kg_formats_mod },
+            .{ .name = "quickgroup_rdna_recurrent", .module = kg_rdna_recurrent_mod },
         },
     });
     const rdna_hint_verify_exe = b.addExecutable(.{

@@ -152,15 +152,8 @@ QS_FUNC QS_FORCEINLINE qs_u32 wmma_row_of(qs_u32 hi, qs_u32 elem) {
 #endif
 }
 
-template <qs_u32 Bits>
-QS_FUNC QS_FORCEINLINE qs_u64 row_bytes_codes(qs_u32 K) {
-    return (qs_u64)(K >> 8u) * (qs_u64)((Bits == 8u) ? 256u : (Bits * 32u));
-}
-
-template <qs_u32 Bits>
-QS_FUNC QS_FORCEINLINE qs_u64 row_bytes_mscales(qs_u32 K) {
-    return (Bits == 8u) ? 0ull : ((qs_u64)(K >> 8u) * (qs_u64)((Bits == 2u) ? 20u : 16u));
-}
+using qs_hint_v2::row_bytes_codes;
+using qs_hint_v2::row_bytes_mscales;
 
 template <qs_u32 Bits>
 struct LoadB16 {

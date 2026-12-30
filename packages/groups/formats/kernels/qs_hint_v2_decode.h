@@ -21,6 +21,17 @@
 
 namespace qs_hint_v2 {
 
+// Single-owner row byte strides for HINT2-8 weights (`K % 256 == 0`).
+template <qs_u32 Bits>
+QS_FUNC QS_FORCEINLINE qs_u64 row_bytes_codes(qs_u32 K) {
+    return (qs_u64)(K >> 8u) * (qs_u64)((Bits == 8u) ? 256u : (Bits * 32u));
+}
+
+template <qs_u32 Bits>
+QS_FUNC QS_FORCEINLINE qs_u64 row_bytes_mscales(qs_u32 K) {
+    return (Bits == 8u) ? 0ull : ((qs_u64)(K >> 8u) * (qs_u64)((Bits == 2u) ? 20u : 16u));
+}
+
 // Hardware IEEE binary16 bit-pattern -> binary32 conversion preserving subnormals.
 // On AMDGPU with `-fdenormal-fp-math=ieee` (`float_denorm_mode_16_64 == 3`), emits one
 // `v_cvt_f32_f16` instruction; on Metal emits native `float(as_type<half>(u))`.

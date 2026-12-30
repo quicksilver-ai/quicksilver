@@ -1538,13 +1538,16 @@ else
                 if [ "$TAG" = "w32" ] && { [ "$ARCH" = "gfx1151" ] || [ "$ARCH" = "gfx1201" ]; }; then
                     EXPECTED_KERNELS=0
                     case "$(basename "$KSRC")" in
+                        qs_formats_hint_rot.qk.hpp) EXPECTED_KERNELS=12 ;;
+                        qs_rdna_hint_gemv.qk.hpp) EXPECTED_KERNELS=26 ;;
                         qs_rdna_hint_wmma_i8.qk.hpp) EXPECTED_KERNELS=13 ;;
+                        qs_rdna_hint_moe_dec.qk.hpp) EXPECTED_KERNELS=24 ;;
                         qs_rdna_hint_moe_wmma_i8.qk.hpp) EXPECTED_KERNELS=38 ;;
                     esac
                     if [ "$EXPECTED_KERNELS" -gt 0 ]; then
                         ACTUAL_KERNELS="$(grep -c '^define .*amdgpu_kernel ' "$LL_HIP_O2" || true)"
                         if [ "$ACTUAL_KERNELS" -ne "$EXPECTED_KERNELS" ]; then
-                            echo "[kg-aot] ERROR: $(basename "$KSRC") (${ARCH}_${TAG}, ${KMM}) emitted ${ACTUAL_KERNELS} amdgpu_kernel functions (expected ${EXPECTED_KERNELS}; missing WMMA builtin guard?)" >&2
+                            echo "[kg-aot] ERROR: $(basename "$KSRC") (${ARCH}_${TAG}, ${KMM}) emitted ${ACTUAL_KERNELS} amdgpu_kernel functions (expected ${EXPECTED_KERNELS}; missing WMMA/sudot4 builtin guard?)" >&2
                             exit 1
                         fi
                     fi

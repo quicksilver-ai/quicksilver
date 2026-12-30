@@ -140,28 +140,6 @@ QS_FUNC QS_FORCEINLINE void apply_sign8(float (&v)[8], qs_u32 k0) {
     }
 }
 
-QS_FUNC QS_FORCEINLINE void fwht256_f32_block(
-    QS_GLOBAL_CONST_PTR(float) x_in,
-    QS_GLOBAL_PTR(float) x_rot,
-    const QsHintRotParams& p,
-    qs_u32 blk_idx,
-    qs_u32 lane
-) {
-    const qs_u32 n_blk = p.K >> 8u;
-    if (blk_idx >= p.M * n_blk) return;
-    const qs_u32 m = blk_idx / n_blk;
-    const qs_u32 g = blk_idx - m * n_blk;
-    const qs_u32 k0 = (g << 8u) + (lane << 3u);
-    const qs_u64 in_base = (qs_u64)m * (qs_u64)p.x_row_stride + (qs_u64)k0;
-    const qs_u64 out_base = (qs_u64)m * (qs_u64)p.y_row_stride + (qs_u64)k0;
-
-    float v[8];
-    load_f32x8(x_in + in_base, v);
-    apply_sign8(v, k0);
-    qs_fwht::fwht256_in_reg(v, lane);
-    store_f32x8(x_rot + out_base, v);
-}
-
 QS_FUNC QS_FORCEINLINE void fwht256_q8_block(
     QS_GLOBAL_CONST_PTR(float) x_in,
     QS_GLOBAL_PTR(qs_i8) x_q,
@@ -195,36 +173,6 @@ QS_FUNC QS_FORCEINLINE void fwht256_q8_block(
         x_s[(qs_u64)m * (qs_u64)n_blk + (qs_u64)g] = q.sv;
     }
     store_i8x8_quant(x_q + out_base, v, q.inv);
-}
-
-QS_FUNC QS_FORCEINLINE void swiglu_fwht256_f32_block(
-    QS_GLOBAL_CONST_PTR(float) gu_in,
-    QS_GLOBAL_PTR(float) x_rot,
-    const QsHintRotParams& p,
-    qs_u32 blk_idx,
-    qs_u32 lane
-) {
-    const qs_u32 n_blk = p.K >> 8u;
-    if (blk_idx >= p.M * n_blk) return;
-    const qs_u32 m = blk_idx / n_blk;
-    const qs_u32 g = blk_idx - m * n_blk;
-    const qs_u32 k0 = (g << 8u) + (lane << 3u);
-    const qs_u64 gate_base = (qs_u64)m * (qs_u64)p.x_row_stride + (qs_u64)k0;
-    const qs_u64 up_base = gate_base + (qs_u64)p.K;
-    const qs_u64 out_base = (qs_u64)m * (qs_u64)p.y_row_stride + (qs_u64)k0;
-
-    float gv[8], uv[8], v[8];
-    load_f32x8(gu_in + gate_base, gv);
-    load_f32x8(gu_in + up_base, uv);
-#if defined(__clang__)
-#pragma clang loop unroll(full)
-#endif
-    for (qs_u32 r = 0u; r < 8u; ++r) {
-        v[r] = fast_silu_f32(gv[r]) * uv[r];
-    }
-    apply_sign8(v, k0);
-    qs_fwht::fwht256_in_reg(v, lane);
-    store_f32x8(x_rot + out_base, v);
 }
 
 QS_FUNC QS_FORCEINLINE void swiglu_fwht256_q8_block(
@@ -268,42 +216,7 @@ QS_FUNC QS_FORCEINLINE void swiglu_fwht256_q8_block(
 
 } // namespace qs_hint_rot_fast
 
-// 1. `[M, K]` F32 -> `[M, K]` F32 `x_rot` (tg_x = 32 legacy + tg_x = 128 4-wave).
-QS_KERNEL qs_fmt_hint_fwht256_f32(
-    QS_BUF_IN(float, x_in, 0),
-    QS_BUF_OUT(float, x_rot, 1),
-    QS_PARAM(QsHintRotParams, p, 2)
-    QS_METAL_TG1_TID_ATTRS
-) {
-    const qs_u32 lane = QS_THREAD_IDX_FLAT();
-    if (lane >= 32u || p.M == 0u || p.K == 0u) return;
-    qs_hint_rot_fast::fwht256_f32_block(x_in, x_rot, p, QS_TG1_IDX(), lane);
-}
-
-QS_KERNEL qs_fmt_hint_fwht256_f32_w4(
-    QS_BUF_IN(float, x_in, 0),
-    QS_BUF_OUT(float, x_rot, 1),
-    QS_PARAM(QsHintRotParams, p, 2)
-    QS_METAL_TG1_TID_ATTRS
-) {
-    const qs_u32 tid = QS_THREAD_IDX_FLAT();
-    if (tid >= 128u || p.M == 0u || p.K == 0u) return;
-    qs_hint_rot_fast::fwht256_f32_block(x_in, x_rot, p, QS_TG1_IDX() * 4u + (tid >> 5u), tid & 31u);
-}
-
-// 2. `[M, K]` F32 -> `[M, K]` `i8` + `[M, K/256]` `f32` `x_s` (`I8-H256-B256F`).
-QS_KERNEL qs_fmt_hint_fwht256_quant_i8(
-    QS_BUF_IN(float, x_in, 0),
-    QS_BUF_OUT(qs_i8, x_q, 1),
-    QS_BUF_OUT(float, x_s, 2),
-    QS_PARAM(QsHintRotParams, p, 3)
-    QS_METAL_TG1_TID_ATTRS
-) {
-    const qs_u32 lane = QS_THREAD_IDX_FLAT();
-    if (lane >= 32u || p.M == 0u || p.K == 0u) return;
-    qs_hint_rot_fast::fwht256_q8_block(x_in, x_q, x_s, p, QS_TG1_IDX(), lane);
-}
-
+// 1. `[M, K]` F32 -> `[M, K]` `i8` + `[M, K/256]` `f32` `x_s` (`I8-H256-B256F`, 4-wave/WG).
 QS_KERNEL qs_fmt_hint_fwht256_quant_i8_w4(
     QS_BUF_IN(float, x_in, 0),
     QS_BUF_OUT(qs_i8, x_q, 1),
@@ -316,31 +229,7 @@ QS_KERNEL qs_fmt_hint_fwht256_quant_i8_w4(
     qs_hint_rot_fast::fwht256_q8_block(x_in, x_q, x_s, p, QS_TG1_IDX() * 4u + (tid >> 5u), tid & 31u);
 }
 
-// 3. `[M, 2*K]` F32 (`gate|up`) -> `silu(gate) * up` -> FWHT-256 -> `[M, K]` F32 `x_rot`.
-QS_KERNEL qs_fmt_hint_swiglu_fwht256_f32(
-    QS_BUF_IN(float, gu_in, 0),
-    QS_BUF_OUT(float, x_rot, 1),
-    QS_PARAM(QsHintRotParams, p, 2)
-    QS_METAL_TG1_TID_ATTRS
-) {
-    const qs_u32 lane = QS_THREAD_IDX_FLAT();
-    if (lane >= 32u || p.M == 0u || p.K == 0u) return;
-    qs_hint_rot_fast::swiglu_fwht256_f32_block(gu_in, x_rot, p, QS_TG1_IDX(), lane);
-}
-
-// 4. `[M, 2*K]` F32 (`gate|up`) -> `silu(gate) * up` -> FWHT-256 + `B256F` quant -> `[M, K]` `i8` + `[M, K/256]` `f32`.
-QS_KERNEL qs_fmt_hint_swiglu_fwht256_quant_i8(
-    QS_BUF_IN(float, gu_in, 0),
-    QS_BUF_OUT(qs_i8, x_q, 1),
-    QS_BUF_OUT(float, x_s, 2),
-    QS_PARAM(QsHintRotParams, p, 3)
-    QS_METAL_TG1_TID_ATTRS
-) {
-    const qs_u32 lane = QS_THREAD_IDX_FLAT();
-    if (lane >= 32u || p.M == 0u || p.K == 0u) return;
-    qs_hint_rot_fast::swiglu_fwht256_q8_block(gu_in, x_q, x_s, p, QS_TG1_IDX(), lane);
-}
-
+// 2. `[M, 2*K]` F32 (`gate|up`) -> `silu(gate) * up` -> FWHT-256 + `B256F` quant (4-wave/WG).
 QS_KERNEL qs_fmt_hint_swiglu_fwht256_quant_i8_w4(
     QS_BUF_IN(float, gu_in, 0),
     QS_BUF_OUT(qs_i8, x_q, 1),
@@ -353,34 +242,7 @@ QS_KERNEL qs_fmt_hint_swiglu_fwht256_quant_i8_w4(
     qs_hint_rot_fast::swiglu_fwht256_q8_block(gu_in, x_q, x_s, p, QS_TG1_IDX() * 4u + (tid >> 5u), tid & 31u);
 }
 
-// 5. HC Bottleneck `silu(0.25 * x)` -> FWHT-256 (`K = 256`, 1 wave32/row)
-QS_KERNEL qs_fmt_hint_scale_silu_fwht256_f32(
-    QS_BUF_IN(float, x_in, 0),
-    QS_BUF_OUT(float, x_rot, 1),
-    QS_PARAM(QsHintRotParams, p, 2)
-    QS_METAL_TG1_TID_ATTRS
-) {
-    const qs_u32 lane = QS_THREAD_IDX_FLAT();
-    const qs_u32 m = QS_TG1_IDX();
-    if (lane >= 32u || m >= p.M || p.K != 256u) return;
-
-    const qs_u32 k0 = lane << 3u;
-    const qs_u64 in_base = (qs_u64)m * (qs_u64)p.x_row_stride + (qs_u64)k0;
-    const qs_u64 out_base = (qs_u64)m * (qs_u64)p.y_row_stride + (qs_u64)k0;
-
-    float v[8];
-    qs_hint_rot_fast::load_f32x8(x_in + in_base, v);
-#if defined(__clang__)
-#pragma clang loop unroll(full)
-#endif
-    for (qs_u32 r = 0u; r < 8u; ++r) {
-        v[r] = qs_hint_rot_fast::fast_silu_f32(v[r] * 0.25f);
-    }
-    qs_hint_rot_fast::apply_sign8(v, k0);
-    qs_fwht::fwht256_in_reg(v, lane);
-    qs_hint_rot_fast::store_f32x8(x_rot + out_base, v);
-}
-
+// 3. HC Bottleneck `silu(0.25 * x)` -> FWHT-256 + `B256F` quant (`K = 256`, 1 wave32/row).
 QS_KERNEL qs_fmt_hint_scale_silu_fwht256_quant_i8(
     QS_BUF_IN(float, x_in, 0),
     QS_BUF_OUT(qs_i8, x_q, 1),
@@ -415,113 +277,8 @@ QS_KERNEL qs_fmt_hint_scale_silu_fwht256_quant_i8(
     qs_hint_rot_fast::store_i8x8_quant(x_q + out_base, v, q.inv);
 }
 
-// 6. Fused HC Pre-Mix -> F32 `cur_f32` + FWHT-256 (`cur_rot` or `cur_q/cur_s`)
-QS_KERNEL qs_fmt_hint_hc_pre_mix_fwht256_f32(
-    QS_BUF_IN(float, xn_in, 0),
-    QS_BUF_IN(float, gate_in, 1),
-    QS_BUF_OUT(float, cur_f32, 2),
-    QS_BUF_OUT(float, cur_rot, 3),
-    QS_PARAM(QsHintRotParams, p, 4)
-    QS_METAL_TG1_TID_ATTRS
-) {
-    const qs_u32 lane = QS_THREAD_IDX_FLAT();
-    if (lane >= 32u || p.M == 0u || p.K == 0u) return;
-    const qs_u32 n_blk = p.K >> 8u;
-    const qs_u32 tgid = QS_TG1_IDX();
-    if (tgid >= p.M * n_blk) return;
-
-    const qs_u32 m = tgid / n_blk;
-    const qs_u32 g = tgid - m * n_blk;
-    const qs_u32 k0 = (g << 8u) + (lane << 3u);
-    const qs_u64 dim = (qs_u64)p.K;
-    const qs_u64 sbase = (qs_u64)m * 4ull * dim + (qs_u64)k0;
-    const qs_u64 out_base = (qs_u64)m * (qs_u64)p.y_row_stride + (qs_u64)k0;
-
-    float v[8];
-    float x0[8], g0[8], x1[8], g1[8], x2[8], g2[8], x3[8], g3[8];
-    qs_hint_rot_fast::load_f32x8(xn_in + sbase + 0ull * dim, x0);
-    qs_hint_rot_fast::load_f32x8(gate_in + sbase + 0ull * dim, g0);
-    qs_hint_rot_fast::load_f32x8(xn_in + sbase + 1ull * dim, x1);
-    qs_hint_rot_fast::load_f32x8(gate_in + sbase + 1ull * dim, g1);
-    qs_hint_rot_fast::load_f32x8(xn_in + sbase + 2ull * dim, x2);
-    qs_hint_rot_fast::load_f32x8(gate_in + sbase + 2ull * dim, g2);
-    qs_hint_rot_fast::load_f32x8(xn_in + sbase + 3ull * dim, x3);
-    qs_hint_rot_fast::load_f32x8(gate_in + sbase + 3ull * dim, g3);
-#if defined(__clang__)
-#pragma clang loop unroll(full)
-#endif
-    for (qs_u32 r = 0u; r < 8u; ++r) {
-        float acc = 0.0f;
-        acc = acc + x0[r] * qs_hint_rot_fast::fast_sigmoid_f32(g0[r]);
-        acc = acc + x1[r] * qs_hint_rot_fast::fast_sigmoid_f32(g1[r]);
-        acc = acc + x2[r] * qs_hint_rot_fast::fast_sigmoid_f32(g2[r]);
-        acc = acc + x3[r] * qs_hint_rot_fast::fast_sigmoid_f32(g3[r]);
-        v[r] = acc * 0.25f;
-    }
-    qs_hint_rot_fast::store_f32x8(cur_f32 + out_base, v);
-    qs_hint_rot_fast::apply_sign8(v, k0);
-    qs_fwht::fwht256_in_reg(v, lane);
-    qs_hint_rot_fast::store_f32x8(cur_rot + out_base, v);
-}
-
-QS_KERNEL qs_fmt_hint_hc_pre_mix_fwht256_quant_i8(
-    QS_BUF_IN(float, xn_in, 0),
-    QS_BUF_IN(float, gate_in, 1),
-    QS_BUF_OUT(float, cur_f32, 2),
-    QS_BUF_OUT(qs_i8, cur_q, 3),
-    QS_BUF_OUT(float, cur_s, 4),
-    QS_PARAM(QsHintRotParams, p, 5)
-    QS_METAL_TG1_TID_ATTRS
-) {
-    const qs_u32 lane = QS_THREAD_IDX_FLAT();
-    if (lane >= 32u || p.M == 0u || p.K == 0u) return;
-    const qs_u32 n_blk = p.K >> 8u;
-    const qs_u32 tgid = QS_TG1_IDX();
-    if (tgid >= p.M * n_blk) return;
-
-    const qs_u32 m = tgid / n_blk;
-    const qs_u32 g = tgid - m * n_blk;
-    const qs_u32 k0 = (g << 8u) + (lane << 3u);
-    const qs_u64 dim = (qs_u64)p.K;
-    const qs_u64 sbase = (qs_u64)m * 4ull * dim + (qs_u64)k0;
-    const qs_u64 out_base = (qs_u64)m * (qs_u64)p.y_row_stride + (qs_u64)k0;
-
-    float v[8];
-    float x0[8], g0[8], x1[8], g1[8], x2[8], g2[8], x3[8], g3[8];
-    qs_hint_rot_fast::load_f32x8(xn_in + sbase + 0ull * dim, x0);
-    qs_hint_rot_fast::load_f32x8(gate_in + sbase + 0ull * dim, g0);
-    qs_hint_rot_fast::load_f32x8(xn_in + sbase + 1ull * dim, x1);
-    qs_hint_rot_fast::load_f32x8(gate_in + sbase + 1ull * dim, g1);
-    qs_hint_rot_fast::load_f32x8(xn_in + sbase + 2ull * dim, x2);
-    qs_hint_rot_fast::load_f32x8(gate_in + sbase + 2ull * dim, g2);
-    qs_hint_rot_fast::load_f32x8(xn_in + sbase + 3ull * dim, x3);
-    qs_hint_rot_fast::load_f32x8(gate_in + sbase + 3ull * dim, g3);
-    bool local_nonfinite = false;
-#if defined(__clang__)
-#pragma clang loop unroll(full)
-#endif
-    for (qs_u32 r = 0u; r < 8u; ++r) {
-        float acc = 0.0f;
-        acc = acc + x0[r] * qs_hint_rot_fast::fast_sigmoid_f32(g0[r]);
-        acc = acc + x1[r] * qs_hint_rot_fast::fast_sigmoid_f32(g1[r]);
-        acc = acc + x2[r] * qs_hint_rot_fast::fast_sigmoid_f32(g2[r]);
-        acc = acc + x3[r] * qs_hint_rot_fast::fast_sigmoid_f32(g3[r]);
-        const float y = acc * 0.25f;
-        if (!!qs_hint_rot_fast::bit_is_nonfinite(y)) local_nonfinite = true;
-        v[r] = y;
-    }
-    qs_hint_rot_fast::store_f32x8(cur_f32 + out_base, v);
-    const bool row_nonfinite = (qs_simd32_or_u32_precise(local_nonfinite ? 1u : 0u) != 0u);
-    qs_hint_rot_fast::apply_sign8(v, k0);
-    qs_fwht::fwht256_in_reg(v, lane);
-    const qs_fwht::Block256QuantScale q = qs_fwht::block256_quant_scale(v, 1.0e-20f, row_nonfinite);
-    if (lane == 0u) cur_s[(qs_u64)m * (qs_u64)n_blk + (qs_u64)g] = q.sv;
-    qs_hint_rot_fast::store_i8x8_quant(cur_q + out_base, v, q.inv);
-}
-
-// 7. Pure-F32 GDN Output RMSNorm(D=128) * sigmoid(z) (`qs_fmt_hint_gdn_norm_gate_f32`)
-//    AND FUSED GDN Output RMSNorm(D=128) * sigmoid(z) + FWHT-256 -> `rot_f32` or `rot_q/rot_s`!
-//    Fused launch: `tg_x = 128` (4 waves/WG, 1 wave32 per 2 adjacent v_heads = 256 elems),
+// 4. FUSED GDN Output RMSNorm(D=128) * sigmoid(z) + FWHT-256 + B256F quant (`qs_fmt_hint_gdn_norm_gate_fwht256_q8`)
+//    Launch: `tg_x = 128` (4 waves/WG, 1 wave32 per 2 adjacent v_heads = 256 elems),
 //    `grid_x = ceil(B * (v_heads / 2) / 4)`. Zero LDS (half-wave 16-lane shfl_xor)!
 struct QsHintGdnNormGateParams {
     qs_u32 B;
@@ -534,98 +291,6 @@ struct QsHintGdnNormGateParams {
     qs_u32 _pad;
 };
 QS_STATIC_ASSERT(sizeof(QsHintGdnNormGateParams) == 32, "");
-
-QS_KERNEL qs_fmt_hint_gdn_norm_gate_f32(
-    QS_BUF_IN(float, out_in, 0),
-    QS_BUF_IN(float, ssm_norm, 1),
-    QS_BUF_IN(float, z_in, 2),
-    QS_BUF_OUT(float, out_f32, 3),
-    QS_PARAM(QsHintGdnNormGateParams, p, 4)
-    QS_METAL_TG1_TID_ATTRS
-) {
-    const qs_u32 tgid = QS_TG1_IDX();
-    const qs_u32 lane = QS_THREAD_IDX_FLAT();
-    if (lane >= 32u || p.B == 0u || p.v_heads == 0u) return;
-    if (tgid >= p.B * p.v_heads) return;
-
-    const qs_u32 tok = tgid / p.v_heads;
-    const qs_u32 hv = tgid - tok * p.v_heads;
-    const qs_u64 out_base = (qs_u64)tok * (qs_u64)p.out_row_stride_elems + (qs_u64)p.out_offset_elems + (qs_u64)hv * 128ull;
-    const qs_u64 z_base = (qs_u64)tok * (qs_u64)p.z_row_stride_elems + (qs_u64)hv * 128ull;
-    const qs_u64 dst_base = (qs_u64)tok * (qs_u64)p.dst_row_stride_elems + (qs_u64)hv * 128ull;
-
-    float v_out[4], v_norm[4], v_z[4];
-    for (qs_u32 c = 0u; c < 4u; ++c) {
-        const qs_u32 idx = c * 32u + lane;
-        v_out[c] = out_in[out_base + idx];
-        v_norm[c] = ssm_norm[idx];
-        v_z[c] = z_in[z_base + idx];
-    }
-    float sum_sq = v_out[0] * v_out[0] + v_out[1] * v_out[1] + v_out[2] * v_out[2] + v_out[3] * v_out[3];
-    sum_sq += QS_SHFL_XOR_F32(sum_sq, 16u);
-    sum_sq += QS_SHFL_XOR_F32(sum_sq, 8u);
-    sum_sq += QS_SHFL_XOR_F32(sum_sq, 4u);
-    sum_sq += QS_SHFL_XOR_F32(sum_sq, 2u);
-    sum_sq += QS_SHFL_XOR_F32(sum_sq, 1u);
-    const float inv_rms = qs_rsqrt_precise(sum_sq * (1.0f / 128.0f) + p.eps);
-    for (qs_u32 c = 0u; c < 4u; ++c) {
-        const qs_u32 idx = c * 32u + lane;
-        out_f32[dst_base + idx] = v_out[c] * inv_rms * v_norm[c] * qs_hint_rot_fast::fast_sigmoid_f32(v_z[c]);
-    }
-}
-
-QS_KERNEL qs_fmt_hint_gdn_norm_gate_fwht256_f32(
-    QS_BUF_IN(float, out_in, 0),
-    QS_BUF_IN(float, ssm_norm, 1),
-    QS_BUF_IN(float, z_in, 2),
-    QS_BUF_OUT(float, rot_f32, 3),
-    QS_PARAM(QsHintGdnNormGateParams, p, 4)
-    QS_METAL_TG1_TID_ATTRS
-) {
-    const qs_u32 tid = QS_THREAD_IDX_FLAT();
-    if (tid >= 128u || p.B == 0u || p.v_heads == 0u) return;
-    const qs_u32 n_blk = p.v_heads >> 1u; // 2 heads (256 elems) per wave32
-    const qs_u32 blk_idx = QS_TG1_IDX() * 4u + (tid >> 5u);
-    if (blk_idx >= p.B * n_blk) return;
-
-    const qs_u32 lane = tid & 31u;
-    const qs_u32 tok = blk_idx / n_blk;
-    const qs_u32 g = blk_idx - tok * n_blk;
-    const qs_u32 k0 = (g << 8u) + (lane << 3u);
-    const qs_u32 norm_off = (lane & 15u) << 3u; // 0..120 inside the 128-elem head!
-
-    const qs_u64 out_base = (qs_u64)tok * (qs_u64)p.out_row_stride_elems + (qs_u64)p.out_offset_elems + (qs_u64)k0;
-    const qs_u64 z_base = (qs_u64)tok * (qs_u64)p.z_row_stride_elems + (qs_u64)k0;
-    const qs_u64 dst_base = (qs_u64)tok * (qs_u64)p.dst_row_stride_elems + (qs_u64)k0;
-
-    float v_out[8], v_norm[8], v_z[8];
-    qs_hint_rot_fast::load_f32x8(out_in + out_base, v_out);
-    qs_hint_rot_fast::load_f32x8(ssm_norm + norm_off, v_norm);
-    qs_hint_rot_fast::load_f32x8(z_in + z_base, v_z);
-
-    float sq = 0.0f;
-#if defined(__clang__)
-#pragma clang loop unroll(full)
-#endif
-    for (qs_u32 r = 0u; r < 8u; ++r) sq = qs_fma(v_out[r], v_out[r], sq);
-    // Reduce across 16 lanes (one 128-elem head: lanes 0..15 and 16..31 independently!)
-    sq += QS_SHFL_XOR_F32(sq, 8u);
-    sq += QS_SHFL_XOR_F32(sq, 4u);
-    sq += QS_SHFL_XOR_F32(sq, 2u);
-    sq += QS_SHFL_XOR_F32(sq, 1u);
-    const float inv_rms = qs_rsqrt_precise(sq * (1.0f / 128.0f) + p.eps);
-
-    float v[8];
-#if defined(__clang__)
-#pragma clang loop unroll(full)
-#endif
-    for (qs_u32 r = 0u; r < 8u; ++r) {
-        v[r] = v_out[r] * inv_rms * v_norm[r] * qs_hint_rot_fast::fast_sigmoid_f32(v_z[r]);
-    }
-    qs_hint_rot_fast::apply_sign8(v, k0);
-    qs_fwht::fwht256_in_reg(v, lane);
-    qs_hint_rot_fast::store_f32x8(rot_f32 + dst_base, v);
-}
 
 QS_KERNEL qs_fmt_hint_gdn_norm_gate_fwht256_q8(
     QS_BUF_IN(float, out_in, 0),
@@ -867,85 +532,7 @@ QS_KERNEL qs_fmt_hint_hc_comb_norm_fwht256_q8(
     qs_hint_rot_fast::store_i8x8_quant(rot_q + stream_base, res, q.inv);
 }
 
-QS_KERNEL qs_fmt_hint_hc_comb_norm_fwht256_f32(
-    QS_BUF_OUT(float, res_hc, 0),
-    QS_BUF_IN(float, block_out, 1),
-    QS_BUF_IN(float, inject, 2),
-    QS_BUF_IN(float, shexp_out, 3),
-    QS_BUF_IN(float, shexp_gate, 4),
-    QS_BUF_IN(float, next_norm_w, 5),
-    QS_BUF_OUT(float, out_xn, 6),
-    QS_BUF_OUT(float, rot_f32, 7),
-    QS_PARAM(QsHintHcCombNormParams, p, 8)
-    QS_METAL_TG1_TID_ATTRS
-) {
-    const qs_u32 tgid = QS_TG1_IDX();
-    const qs_u32 tid = QS_THREAD_IDX_FLAT();
-    if (tid >= 256u || p.B == 0u || p.dim != 2048u) return;
-    if (tgid >= p.B * 4u) return;
-
-    const qs_u32 tok = tgid >> 2u;
-    const qs_u32 c = tgid & 3u;
-    const qs_u32 wave = tid >> 5u;
-    const qs_u32 lane = tid & 31u;
-    const qs_u32 col0 = tid << 3u;
-    const qs_u32 k_global = c * 2048u + col0;
-    const qs_u64 stream_base = (qs_u64)tgid * 2048ull + (qs_u64)col0;
-    const qs_u64 tok_base = (qs_u64)tok * 2048ull + (qs_u64)col0;
-    const qs_u64 norm_base = (qs_u64)c * 2048ull + (qs_u64)col0;
-
-    const float w_inj = 2.0f * qs_hint_rot_fast::fast_sigmoid_f32(inject[(qs_u64)tok * (qs_u64)p.inject_stride_elems + (qs_u64)c] * 0.25f);
-    const float w_shexp = (p.has_shexp != 0u)
-        ? qs_hint_rot_fast::fast_sigmoid_f32(shexp_gate[(qs_u64)tok * (qs_u64)p.shexp_gate_stride_elems])
-        : 0.0f;
-
-    float res[8], bo[8];
-    qs_hint_rot_fast::load_f32x8(res_hc + stream_base, res);
-    qs_hint_rot_fast::load_f32x8(block_out + tok_base, bo);
-    if (p.has_shexp != 0u) {
-        float so[8];
-        qs_hint_rot_fast::load_f32x8(shexp_out + tok_base, so);
-#if defined(__clang__)
-#pragma clang loop unroll(full)
-#endif
-        for (qs_u32 r = 0u; r < 8u; ++r) bo[r] = qs_fma(so[r], w_shexp, bo[r]);
-    }
-    float local_sq = 0.0f;
-#if defined(__clang__)
-#pragma clang loop unroll(full)
-#endif
-    for (qs_u32 r = 0u; r < 8u; ++r) {
-        const float u = qs_fma(bo[r], w_inj, res[r]);
-        res[r] = u;
-        local_sq = qs_fma(u, u, local_sq);
-    }
-    qs_hint_rot_fast::store_f32x8(res_hc + stream_base, res);
-
-    local_sq += QS_SHFL_XOR_F32(local_sq, 16u);
-    local_sq += QS_SHFL_XOR_F32(local_sq, 8u);
-    local_sq += QS_SHFL_XOR_F32(local_sq, 4u);
-    local_sq += QS_SHFL_XOR_F32(local_sq, 2u);
-    local_sq += QS_SHFL_XOR_F32(local_sq, 1u);
-    QS_SHARED(float, w_red, 8);
-    if (lane == 0u) w_red[wave] = local_sq;
-    QS_BARRIER_TG();
-    const float sum_sq = ((w_red[0] + w_red[1]) + (w_red[2] + w_red[3])) + ((w_red[4] + w_red[5]) + (w_red[6] + w_red[7]));
-    const float inv_rms = qs_rsqrt_precise(sum_sq * (1.0f / 2048.0f) + p.eps);
-
-    float nw[8];
-    qs_hint_rot_fast::load_f32x8(next_norm_w + norm_base, nw);
-#if defined(__clang__)
-#pragma clang loop unroll(full)
-#endif
-    for (qs_u32 r = 0u; r < 8u; ++r) res[r] = (res[r] * nw[r]) * inv_rms;
-    qs_hint_rot_fast::store_f32x8(out_xn + stream_base, res);
-
-    qs_hint_rot_fast::apply_sign8(res, k_global);
-    qs_fwht::fwht256_in_reg(res, lane);
-    qs_hint_rot_fast::store_f32x8(rot_f32 + stream_base, res);
-}
-
-// 9. 2D-Parallel F32 GEMM (`qs_fmt_hint_gemm_f32_f32`) for low-M F32 weights
+// 6. 2D-Parallel F32 GEMM (`qs_fmt_hint_gemm_f32_f32`) for low-M F32 weights
 //    (`block_inject_weight [4, 8192]`, `in_proj_ba [64, 2048]`) with float4 loads!
 struct QsHintGemmF32Params {
     qs_u32 B;
