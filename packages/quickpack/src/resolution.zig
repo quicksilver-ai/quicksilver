@@ -160,7 +160,12 @@ pub fn proveSection(
     if (sec.resolution == null) return .none;
     var dir = try fsopen.openDir(a, fsopen.CWD, project_dir, .{ .source = .typed, .max_bytes = 0 });
     defer dir.close();
-    if (try sec.checkFingerprintInDir(a, m, dir.fd, null) != null) return .project;
+    const on_disk = sec.checkFingerprintInDir(a, m, dir.fd, null) catch |err| switch (err) {
+        // A recipe file that is gone or not readable was edited too.
+        error.NotFound, error.NotRegular, error.TooLarge, error.PathEscape, error.InvalidAdapter => null,
+        else => return err,
+    };
+    if (on_disk != null) return .project;
 
     const commit: LastCommit = .{ .a = a, .io = io, .project_dir = project_dir, .tool_env = tool_env };
     const fits = commit.fits(sec) catch |err| switch (err) {
@@ -187,7 +192,11 @@ const LastCommit = struct {
         };
         defer m.deinit();
         const inputs = try manifest.LockSection.prepareInputs(&m, self);
-        return try sec.matchFingerprint(self.a, &m, inputs) != null;
+        const match = sec.matchFingerprint(self.a, &m, inputs) catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+            else => return error.NotCommitted,
+        };
+        return match != null;
     }
 
     /// `NotCommitted` without Git, without a commit, or if the commit has no such file of at most
@@ -984,6 +993,7 @@ test "a lock section is proven by quickpack.yaml on disk or in the last commit (
     defer gpa.free(app);
     const yaml = "package:\n  name: app\nlibs:\n  dep:\n    source: github\n    repo: acme/dep\n    adapter: dep.yaml\n";
     const edited = yaml ++ "  more:\n    source: github\n    repo: acme/more\n";
+    const twice = yaml ++ "kernels:\n  dep:\n    source: path\n    path: ../dep\n";
     try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = "package:\n  name: another-project\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "app/quickpack.yaml", .data = yaml });
     try tmp.dir.writeFile(io, .{ .sub_path = "app/dep.yaml", .data = "one\n" });
@@ -1046,6 +1056,9 @@ test "a lock section is proven by quickpack.yaml on disk or in the last commit (
     // The recipe file of the commit counts, not the one on disk.
     try tmp.dir.writeFile(io, .{ .sub_path = "app/dep.yaml", .data = "two\n" });
     try repo.expect(.last_commit, yaml, .{});
+    try tmp.dir.deleteFile(io, "app/dep.yaml");
+    try repo.expect(.last_commit, yaml, .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/dep.yaml", .data = "two\n" });
 
     // A change in the lock fits neither file.
     entry.commit.?[0] = 'c';
@@ -1068,10 +1081,12 @@ test "a lock section is proven by quickpack.yaml on disk or in the last commit (
     try repo.commit();
     try repo.expect(.none, edited, .{});
     try tmp.dir.writeFile(io, .{ .sub_path = "app/dep.yaml", .data = "one\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "app/quickpack.yaml", .data = "package: [\n" });
-    try repo.git(&.{ "add", "." });
-    try repo.commit();
-    try repo.expect(.none, edited, .{});
+    for ([_][]const u8{ twice, "package: [\n" }) |bad| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "app/quickpack.yaml", .data = bad });
+        try repo.git(&.{ "add", "." });
+        try repo.commit();
+        try repo.expect(.none, edited, .{});
+    }
 }
 
 test "error-path: proveSection, LastCommit.fits, LastCommit.read, LastCommit.recipeSha256" {

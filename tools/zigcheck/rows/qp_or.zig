@@ -1477,8 +1477,8 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/resolution.zig", .decl = "proveSection" },
                 .name = "switch_arm",
-                .count = 1,
-                .reason = "a project without Git or without a commit has no proof there, and the answer is Proof.none",
+                .count = 2,
+                .reason = "a recipe file that is gone on disk sends the check to the last commit, and without a commit the answer is Proof.none",
                 .remover = "none: absence is an answer of the proof",
             },
             .{
