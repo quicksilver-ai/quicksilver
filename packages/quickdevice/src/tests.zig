@@ -4116,6 +4116,32 @@ test "#826 S1: multi-device probe, simpledrm exclusion, RTX 3090 catalog, and 2-
         try std.testing.expect(qd.match(&host.gpus[0].profile, &pt).matched);
     }
 
+    // 3d. Discrete catalog card (RTX 5090, 10de:2b85) and unlisted NVIDIA card (10de:2fff)
+    // with sysfs vram_bytes == 0 must not inherit host memory from buildLinuxHostProbeWithMem.
+    const discrete_zero_cards = [_]qd.probe.LinuxDrmCard{
+        .{
+            .card_index = 0,
+            .pci_slot = "0000:01:00.0",
+            .pci_vendor = 0x10de,
+            .pci_device = 0x2b85,
+            .vram_bytes = 0,
+        },
+        .{
+            .card_index = 1,
+            .pci_slot = "0000:02:00.0",
+            .pci_vendor = 0x10de,
+            .pci_device = 0x2fff,
+            .vram_bytes = 0,
+        },
+    };
+    for (discrete_zero_cards) |card| {
+        var host = try qd.probe.buildLinuxHostProbeWithMem(a, cpu, "7.0", "580.178", .x86_64, 128 * 1024 * 1024 * 1024, &.{card});
+        defer host.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), host.gpus.len);
+        try std.testing.expect(!host.gpus[0].profile.present(.total_memory_bytes));
+        try std.testing.expect(!host.gpus[0].profile.present(.max_buffer_bytes));
+    }
+
     // 4. Two GPU devices with no terminal / no override: refused with BackendChoiceNeeded listing both + override.
     {
         var host = try qd.probe.buildLinuxHostProbe(a, cpu, "6.12", "570.124", .x86_64, &.{ rtx3090_card, gfx12_card });
