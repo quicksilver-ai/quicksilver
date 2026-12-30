@@ -5006,12 +5006,7 @@ fn cmdRegistryShow(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer ctx.gpa.free(base_url);
     const orgs = try registry.orgs(ctx.gpa, ctx.io, base_url, ctx.cli_env.toolEnv());
     defer orgs.deinit();
-    const org = for (orgs.value) |org| {
-        if (std.mem.eql(u8, org._id, name)) break org;
-    } else {
-        std.debug.print("qpk registry: {s} has no organization '{s}'\n", .{ base_url, name });
-        return error.OrgNotFound;
-    };
+    const org = try registry.findOrg(orgs.value, base_url, name);
     if (parsed.has("--json")) return printRegistryJson(ctx, org);
     try writeStdoutFmt(ctx.gpa, ctx.io, "organization: {s}\ndescription: {f}\n", .{ name, screen(org.description) });
     for (org.repos) |repo| try writeStdoutFmt(ctx.gpa, ctx.io, "repository: {s}/{f}\n", .{ name, screen(repo) });
@@ -5040,27 +5035,32 @@ fn cmdRegistryHistory(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
 }
 
-fn cmdRegistryRegister(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    try changeRegistry(ctx, parsed, .register);
+/// The public key at `path`, of the only type that the registry takes.
+fn readRegistryKey(ctx: *Ctx, path: []const u8) anyerror!trust.SshPublicKeyInfo {
+    var key = publisher_keys.readPublicKey(ctx.gpa, ctx.io, path, ctx.cli_env.toolEnv()) catch |err| {
+        printKeyError(path, err);
+        return err;
+    };
+    errdefer key.deinit(ctx.gpa);
+    if (!std.mem.eql(u8, key.key_type, "ssh-ed25519")) {
+        std.debug.print("qpk registry: the registry takes only ssh-ed25519 keys, and '{s}' is {s}\n", .{ path, key.key_type });
+        return error.InvalidSshKey;
+    }
+    return key;
 }
 
-fn cmdRegistryAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    try changeRegistry(ctx, parsed, .add);
-}
-
-fn cmdRegistryRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    try changeRegistry(ctx, parsed, .remove);
-}
-
-fn changeRegistry(ctx: *Ctx, parsed: *const cli_args.Parsed, action: registry.Action) anyerror!void {
+/// Every command that changes the registry. It has the name of its action.
+fn cmdRegistryChange(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const action = std.meta.stringToEnum(registry.Action, parsed.spec.name).?;
     const target = parsed.positional(0).?;
-    const slash = if (action == .register) target.len else std.mem.indexOfScalar(u8, target, '/') orelse {
+    const has_repo = action == .add or action == .remove;
+    const slash = if (!has_repo) target.len else std.mem.indexOfScalar(u8, target, '/') orelse {
         std.debug.print("qpk registry: write the repository as <org>/<repo>, not '{f}'\n", .{screen(target)});
         return error.InvalidArgs;
     };
     const org = try registry.orgNameAlloc(ctx.gpa, target[0..slash]);
     defer ctx.gpa.free(org);
-    const repo: ?[]u8 = if (action == .register) null else try registry.repoNameAlloc(ctx.gpa, target[slash + 1 ..]);
+    const repo: ?[]u8 = if (has_repo) try registry.repoNameAlloc(ctx.gpa, target[slash + 1 ..]) else null;
     defer if (repo) |name| ctx.gpa.free(name);
     const base_url = try registry.baseUrlAlloc(ctx.gpa, ctx.cli_env.cfg.get(.qpk_registry_url));
     defer ctx.gpa.free(base_url);
@@ -5068,21 +5068,53 @@ fn changeRegistry(ctx: *Ctx, parsed: *const cli_args.Parsed, action: registry.Ac
     const tool_env = ctx.cli_env.toolEnv();
     const key_path = try keyArgPath(ctx, parsed.get("--key"));
     defer ctx.gpa.free(key_path);
-    var key = publisher_keys.readPublicKey(ctx.gpa, ctx.io, key_path, tool_env) catch |err| {
-        printKeyError(key_path, err);
-        return err;
-    };
+    var key = try readRegistryKey(ctx, key_path);
     defer key.deinit(ctx.gpa);
-    if (!std.mem.eql(u8, key.key_type, "ssh-ed25519")) {
-        std.debug.print("qpk registry: the registry takes only ssh-ed25519 keys, and '{s}' is {s}\n", .{ key_path, key.key_type });
-        return error.InvalidSshKey;
+
+    var new_key: ?trust.SshPublicKeyInfo = null;
+    defer if (new_key) |*new| new.deinit(ctx.gpa);
+    if (action == .invite or action == .rotate) {
+        const new_path = try keyArgPath(ctx, parsed.positional(1).?);
+        defer ctx.gpa.free(new_path);
+        new_key = try readRegistryKey(ctx, new_path);
     }
+    const reads_members = switch (action) {
+        .rotate, .revoke, .promote, .demote, .transfer => true,
+        .register, .add, .remove, .invite, .alias, .describe => false,
+    };
+    const orgs = if (reads_members) try registry.orgs(ctx.gpa, ctx.io, base_url, tool_env) else null;
+    defer if (orgs) |all| all.deinit();
+    const member = if (orgs) |all|
+        try registry.findMember(try registry.findOrg(all.value, base_url, org), if (action == .rotate) key.fingerprint else parsed.positional(1).?)
+    else
+        null;
+
+    var change: registry.Change = .{ .action = action, .org = org, .repo = repo };
+    if (new_key) |new| {
+        change.subject = new.fingerprint;
+        // The registry reads the new key of the owner from GitHub, and refuses it here.
+        if (action == .invite or !std.mem.eql(u8, member.?.role, "owner")) change.public_key = new.canonical_line;
+    } else if (member) |known| {
+        change.subject = known.fingerprint;
+    }
+    if (action == .alias) change.alias = parsed.positional(1).?;
+    if (action == .describe) change.description = parsed.positional(1).?;
+
     std.debug.print("qpk registry: signing with the key {s}\n", .{key.fingerprint});
-    try registry.change(ctx.gpa, ctx.io, base_url, action, org, repo, key_path, &key, tool_env);
+    if (change.subject) |subject| std.debug.print("qpk registry: {t} {s}\n", .{ action, subject });
+    try registry.change(ctx.gpa, ctx.io, base_url, change, key_path, &key, tool_env);
     const done = switch (action) {
         .register => "registered",
         .add => "added",
         .remove => "removed",
+        .invite => "invited to",
+        .revoke => "revoked in",
+        .promote => "promoted in",
+        .demote => "demoted in",
+        .transfer => "transferred",
+        .rotate => "changed the key in",
+        .alias => "changed the alias in",
+        .describe => "described",
     };
     try writeStdoutFmt(ctx.gpa, ctx.io, "{s} {s}{s}{s}\n", .{ done, org, if (repo == null) "" else "/", repo orelse "" });
 }
@@ -5142,9 +5174,18 @@ fn handlerFor(id: cli_args.CommandId) Handler {
         .registry_orgs => cmdRegistryOrgs,
         .registry_show => cmdRegistryShow,
         .registry_history => cmdRegistryHistory,
-        .registry_register => cmdRegistryRegister,
-        .registry_add => cmdRegistryAdd,
-        .registry_remove => cmdRegistryRemove,
+        .registry_register,
+        .registry_add,
+        .registry_remove,
+        .registry_invite,
+        .registry_revoke,
+        .registry_promote,
+        .registry_demote,
+        .registry_transfer,
+        .registry_rotate,
+        .registry_alias,
+        .registry_describe,
+        => cmdRegistryChange,
         .script_shorthand => cmdRun,
         .patch_group, .skill_group, .store_group, .config_group, .trust_group, .key_group, .registry_group => unreachable,
     };

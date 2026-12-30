@@ -35,6 +35,7 @@ This page covers qpk 0.7.0 (`packages/quickpack/quickpack.yaml`) and Quickdevice
 
 The release workflow, [release-qpk.yml](../.github/workflows/release-qpk.yml), prepares the releases of two packages: `qpk`, with the tag `qpk-v<version>`, and `qsrv`, with the tag `qsrv-v<version>`. It has no signing key and publishes nothing. A maintainer signs and publishes the prepared files on their own computer. These rules apply:
 
+- First raise the version, in a pull request that also renews all waiver hashes in `packages/quickpack/quickpack.yaml`. Then merge the last code. While the version has no tag, CI refuses a changed file with an old hash.
 - To prepare a release, start the workflow by hand on `main`, with the input `dry_run`, which is on by default. A pushed tag starts nothing.
 - Every run builds and tests both packages, so an error in one also stops a release of the other. `scripts/prepare-qpk-release.sh` alone decides which package a tag means and which files its release holds.
 - A release needs passing receipts from the same run, attempt and commit (`scripts/verify-qpk-receipts.py`). Rerun all jobs together when you repeat qualification. In a release of `qpk`, `provenance.json` holds these receipts. In a release of `qsrv`, it holds the digests of the `qsrv` archives.

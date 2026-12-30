@@ -114,6 +114,14 @@ pub const CommandId = enum {
     registry_register,
     registry_add,
     registry_remove,
+    registry_invite,
+    registry_revoke,
+    registry_promote,
+    registry_demote,
+    registry_transfer,
+    registry_rotate,
+    registry_alias,
+    registry_describe,
     script_shorthand,
 };
 
@@ -295,6 +303,8 @@ const REGISTRY_KEY_FLAGS = [_]Flag{
     .{ .name = "--key", .value = .required, .value_hint = "<name|path>" },
 };
 
+const REGISTRY_MEMBER: []const []const u8 = &.{ "<org>", "<fingerprint|alias>" };
+
 const REGISTRY_SUBS = [_]Spec{
     .{
         .id = .registry_orgs,
@@ -336,6 +346,62 @@ const REGISTRY_SUBS = [_]Spec{
         .flags = &REGISTRY_KEY_FLAGS,
         .positionals = .{ .names = &.{"<org>/<repo>"}, .min = 1, .max = 1 },
         .summary = "Take a repository off the list; the repository and its releases stay on GitHub",
+    },
+    .{
+        .id = .registry_invite,
+        .name = "invite",
+        .flags = &REGISTRY_KEY_FLAGS,
+        .positionals = .{ .names = &.{ "<org>", "<key name|path>" }, .min = 2, .max = 2 },
+        .summary = "Make the owner of this public key a member, who can add repositories",
+    },
+    .{
+        .id = .registry_revoke,
+        .name = "revoke",
+        .flags = &REGISTRY_KEY_FLAGS,
+        .positionals = .{ .names = REGISTRY_MEMBER, .min = 2, .max = 2 },
+        .summary = "Remove a member from the organization on the registry; access on GitHub does not change",
+    },
+    .{
+        .id = .registry_promote,
+        .name = "promote",
+        .flags = &REGISTRY_KEY_FLAGS,
+        .positionals = .{ .names = REGISTRY_MEMBER, .min = 2, .max = 2 },
+        .summary = "Make a member an admin, who can invite and revoke members and remove repositories",
+    },
+    .{
+        .id = .registry_demote,
+        .name = "demote",
+        .flags = &REGISTRY_KEY_FLAGS,
+        .positionals = .{ .names = REGISTRY_MEMBER, .min = 2, .max = 2 },
+        .summary = "Make an admin a member",
+    },
+    .{
+        .id = .registry_transfer,
+        .name = "transfer",
+        .flags = &REGISTRY_KEY_FLAGS,
+        .positionals = .{ .names = REGISTRY_MEMBER, .min = 2, .max = 2 },
+        .summary = "Make another member the owner; you become an admin",
+    },
+    .{
+        .id = .registry_rotate,
+        .name = "rotate",
+        .flags = &REGISTRY_KEY_FLAGS,
+        .positionals = .{ .names = &.{ "<org>", "<new key name|path>" }, .min = 2, .max = 2 },
+        .summary = "Replace your key, signed with the old one; an owner puts the new key into qsrv.pub first",
+    },
+    .{
+        .id = .registry_alias,
+        .name = "alias",
+        .flags = &REGISTRY_KEY_FLAGS,
+        .positionals = .{ .names = &.{ "<org>", "<alias>" }, .min = 2, .max = 2 },
+        .summary = "Set your public name in an organization; '' removes it",
+    },
+    .{
+        .id = .registry_describe,
+        .name = "describe",
+        .flags = &REGISTRY_KEY_FLAGS,
+        .positionals = .{ .names = &.{ "<org>", "<text>" }, .min = 2, .max = 2 },
+        .summary = "Set the public description of an organization; '' removes it",
     },
 };
 

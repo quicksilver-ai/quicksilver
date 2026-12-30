@@ -1267,8 +1267,10 @@ def t21_temporary_folder_of_publish(root):
     waits = second.poll() is None
     os.kill(first.pid, signal.SIGCONT)
     first.communicate(timeout=HANG_LIMIT_S)
-    finish(second)
+    log = finish(second)
     require(waits and len(used) == 1, f"store gc did not wait for publish: {used}")
+    line = f"qpk: waiting for another qpk process that uses the shared store ({env['QUICKPACK_HOME']}/store/.lock)...\n"
+    require(log.count(line) == 1, f"store gc did not say once that it waits:\n{log}")
     require(not list(staging.iterdir()), f"publish left {list(staging.iterdir())}")
     print("PASS t21-publish-temporary-folder", flush=True)
 

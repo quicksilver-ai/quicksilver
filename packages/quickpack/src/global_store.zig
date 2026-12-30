@@ -372,10 +372,18 @@ pub const GlobalStore = struct {
         errdefer store_dir.close();
         fsopen.tryChmodFd(store_dir.fd, 0o700);
 
-        var lock = fsopen.openAndLockAt(a, store_dir.fd, ".lock", lock_mode) catch |err| return mapFsErr(err);
+        // Null: a read-only disk without a lock file, in `.shared` mode only.
+        const lock_fd = fsopen.openLockFileForModeAt(a, store_dir.fd, ".lock", lock_mode) catch |err| return mapFsErr(err);
+        var lock: ?fsopen.FileLock = if (lock_fd) |fd| .{ .fd = fd } else null;
         errdefer if (lock) |*l| l.release();
-        // `openAndLockAt(..., .shared)` returns `null` ONLY on `EROFS` when `.lock` is absent.
-        if (lock == null and lock_mode != .shared) return error.IoFailed;
+        if (lock_fd) |fd| {
+            const exclusive = lock_mode != .shared;
+            const acquired_now = fsopen.flockTry(fd, exclusive) catch |err| return mapFsErr(err);
+            if (!acquired_now) {
+                std.debug.print("qpk: waiting for another qpk process that uses the shared store ({s}/store/.lock)...\n", .{anchor.home_path});
+                fsopen.flockBlocking(fd, exclusive) catch |err| return mapFsErr(err);
+            }
+        }
         var read_only = lock == null;
 
         var src_dir = try openSubdirForLockMode(a, store_dir.fd, "src", lock_mode, missing, &read_only);

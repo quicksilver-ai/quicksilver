@@ -21,6 +21,7 @@ Covers:
   T24: `qpk key` generate, select, list, show and export.
   T27: `qpk registry` orgs, show and history.
   T28: `qpk registry` register, add and remove, with a server that checks the signatures.
+  T29: `qpk registry` invite, promote, demote, transfer, revoke, alias, describe and rotate.
 """
 
 from __future__ import annotations
@@ -689,7 +690,12 @@ def test_registry_changes(qpk: str, work: str, base_env: dict[str, str]):
     pub, signers = Path(work, "qsrv.pub"), Path(work, "signers")
     pub.write_text(public)
     signers.write_text("owner " + public)
-    fingerprint = run_cmd(["ssh-keygen", "-lf", str(pub)]).stdout.split()[1]
+
+    def fingerprint_of(path: Path) -> str:
+        return run_cmd(["ssh-keygen", "-lf", str(path)]).stdout.split()[1]
+
+    fingerprint = fingerprint_of(pub)
+    members = [{"key": "k", "fingerprint": fingerprint, "role": "owner", "alias": "", "addedAt": None}]
     nonce = "0123456789abcdef" * 3
     asked: dict = {}
     made: list[str] = []
@@ -699,6 +705,13 @@ def test_registry_changes(qpk: str, work: str, base_env: dict[str, str]):
         def log_message(self, fmt, *args):
             pass
 
+        def do_GET(self):
+            body = json.dumps([{"_id": "acme", "repos": [], "principals": members}]).encode()
+            self.send_response(200 if self.path == "/api/orgs" else 404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_POST(self):
             got = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             status = 200
@@ -706,8 +719,16 @@ def test_registry_changes(qpk: str, work: str, base_env: dict[str, str]):
                 asked.clear()
                 asked.update(got)
                 action = lie.get("action", got["action"])
-                subject = fingerprint if action == "register" else "-"
-                message = f"qsrv.ai|{action}|{got['org']}|{got.get('repo', '-')}|{fingerprint}|{subject}|||2026-12-30T00:00:00.000Z|{nonce}"
+                if "publicKey" in got:
+                    Path(work, "got.pub").write_text(got["publicKey"] + "\n")
+                    subject = fingerprint_of(Path(work, "got.pub"))
+                elif action == "rotate":
+                    subject = fingerprint_of(pub)
+                else:
+                    subject = fingerprint if action == "register" else got.get("target", "-")
+                text = urllib.parse.quote(got.get("description", ""), safe="-_.!~*()")
+                message = (f"qsrv.ai|{action}|{got['org']}|{got.get('repo', '-')}|{fingerprint}|{subject}|{got.get('alias', '')}|{text}"
+                           f"|2026-12-30T00:00:00.000Z|{nonce}")
                 asked["message"] = message
                 answer = {"nonce": nonce, "message": message, "fingerprint": fingerprint, "command": f"touch {work}/executed"}
             else:
@@ -744,6 +765,37 @@ def test_registry_changes(qpk: str, work: str, base_env: dict[str, str]):
         assert made == [f"qsrv.ai|register|acme|-|{fingerprint}|{fingerprint}||",
                         f"qsrv.ai|add|acme|tool|{fingerprint}|-||",
                         f"qsrv.ai|remove|acme|tool|{fingerprint}|-||"], made
+
+        # T29: members. qpk finds a member by the alias, and signs the fingerprint.
+        made.clear()
+        run_cmd([qpk, "key", "generate", "ann"], cwd=work, env=env)
+        ann_pub = Path(work, "ann.pub")
+        ann_pub.write_text(run_cmd([qpk, "key", "export", "ann"], cwd=work, env=env).stdout)
+        ann = fingerprint_of(ann_pub)
+        assert registry("invite", "acme", "./ann.pub") == "invited to acme\n"
+        registry("promote", "acme", "ann", refused="'ann' is not a member")
+        members.append({"key": "k", "fingerprint": ann, "role": "member", "alias": "Ann", "addedAt": None})
+        for action in ("promote", "demote", "transfer"):
+            registry(action, "acme", "ann")
+        registry("revoke", "acme", ann)
+        registry("alias", "acme", "boss")
+        registry("alias", "acme", "")
+        registry("describe", "acme", "Ann's 100% | tools")
+        assert made == [f"qsrv.ai|{action}|acme|-|{fingerprint}|{ann}||" for action in ("invite", "promote", "demote", "transfer", "revoke")] + [
+            f"qsrv.ai|alias|acme|-|{fingerprint}|-|boss|",
+            f"qsrv.ai|alias|acme|-|{fingerprint}|-||",
+            f"qsrv.ai|describe|acme|-|{fingerprint}|-||Ann%27s%20100%25%20%7C%20tools"], made
+
+        # The registry reads the new key of an owner from GitHub; another member sends it.
+        made.clear()
+        registry("rotate", "acme", "ann", refused="qpk does not sign this text")
+        pub.write_text(ann_pub.read_text())
+        assert registry("rotate", "acme", "ann") == "changed the key in acme\n" and "publicKey" not in asked, asked
+        members[0]["role"] = "member"
+        registry("rotate", "acme", "ann")
+        assert asked["publicKey"] + "\n" == ann_pub.read_text(), asked
+        assert made == [f"qsrv.ai|rotate|acme|-|{fingerprint}|{ann}||"] * 2, made
+        print("PASS T29: qpk registry invites, changes and removes members, and replaces keys")
 
         done = len(made)
         registry("add", "acme", refused="write the repository as <org>/<repo>")
