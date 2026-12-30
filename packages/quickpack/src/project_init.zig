@@ -135,9 +135,9 @@ pub fn deriveDefaultPackageNameAlloc(allocator: Allocator, cwd_path: []const u8)
 
 /// Resolve the package name for `qpk init`: explicit positional wins verbatim (validated later),
 /// otherwise derive from the current working directory basename.
-pub fn resolvePackageNameAlloc(allocator: Allocator, io: std.Io, explicit_opt: ?[]const u8) ![]u8 {
+pub fn resolvePackageNameAlloc(allocator: Allocator, explicit_opt: ?[]const u8) ![]u8 {
     if (explicit_opt) |explicit| return allocator.dupe(u8, explicit);
-    const cwd = try std.process.currentPathAlloc(io, allocator);
+    const cwd = try @import("home_env.zig").currentFolder(allocator);
     defer allocator.free(cwd);
     return deriveDefaultPackageNameAlloc(allocator, cwd);
 }
@@ -829,14 +829,14 @@ test "error-path: deriveDefaultPackageNameAlloc, resolvePackageNameAlloc, render
     defer dir.close();
 
     const runs = try qsgate.run(struct {
-        fn body(fa: Allocator, io_arg: std.Io, dir_fd: fsopen.Fd) !void {
+        fn body(fa: Allocator, dir_fd: fsopen.Fd) !void {
             const d1 = try deriveDefaultPackageNameAlloc(fa, "/tmp/My Cool App");
             defer fa.free(d1);
 
-            const r1 = try resolvePackageNameAlloc(fa, io_arg, "explicit-app");
+            const r1 = try resolvePackageNameAlloc(fa, "explicit-app");
             defer fa.free(r1);
 
-            const r2 = try resolvePackageNameAlloc(fa, io_arg, null);
+            const r2 = try resolvePackageNameAlloc(fa, null);
             defer fa.free(r2);
 
             const y = try renderInitManifestAlloc(fa, "oom-app");
@@ -850,6 +850,6 @@ test "error-path: deriveDefaultPackageNameAlloc, resolvePackageNameAlloc, render
             defer plan.deinit(fa);
             _ = try commitGitignore(fa, dir_fd, &plan);
         }
-    }.body, .{ io, dir.fd });
+    }.body, .{dir.fd});
     try std.testing.expect(runs >= 4);
 }

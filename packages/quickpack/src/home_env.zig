@@ -328,6 +328,8 @@ test "error-path: currentFolder" {
     }
     try std.testing.expectError(error.PathTooLong, currentFolder(a));
     try std.testing.expectError(error.PathTooLong, refuseQpkHomeAsProject(a, .{}));
+    try std.testing.expectError(error.PathTooLong, @import("project_init.zig").resolvePackageNameAlloc(a, null));
+    try std.testing.expectError(error.PathTooLong, @import("target_context.zig").resolveTargetContext(a, io, .{}, null, "cpu", null));
 }
 
 test "error-path: projectFolder, hasManifest" {

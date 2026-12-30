@@ -180,7 +180,7 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const pkg_name = try project_init.resolvePackageNameAlloc(arena, io, parsed.positional(0));
+    const pkg_name = try project_init.resolvePackageNameAlloc(arena, parsed.positional(0));
     const files: []const project_init.ProjectFile = if (template) |t| blk: {
         var random: [4]u8 = undefined;
         io.random(&random);
@@ -5390,7 +5390,7 @@ fn enterGlobalProjectIfRequested(
             const split_idx = std.mem.indexOf(u8, rest, "//");
             const path_part = if (split_idx) |idx| rest[0..idx] else rest;
             const subdir_suffix = if (split_idx) |idx| rest[idx..] else "";
-            const cwd_abs = try std.process.currentPathAlloc(ctx.io, gpa);
+            const cwd_abs = try home_env_mod.currentFolder(gpa);
             defer gpa.free(cwd_abs);
             const abs_path = try std.fs.path.resolve(gpa, &.{ cwd_abs, path_part });
             defer gpa.free(abs_path);
