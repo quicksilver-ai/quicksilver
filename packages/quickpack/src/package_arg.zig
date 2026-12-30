@@ -150,6 +150,7 @@ pub fn applyDeclaredKind(
     probe.store_root = probe_root;
     probe.run_builds = false;
     probe.enforce_approval = false;
+    probe.manifest_only = true;
     var entry = try fetcher.installDepWithOptions(a, io, dep, options.target_triple.backend, probe);
     defer entry.deinit(a);
     try activation.checkpoint("crash:lookup");
