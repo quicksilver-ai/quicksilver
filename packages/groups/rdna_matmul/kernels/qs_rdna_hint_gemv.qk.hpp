@@ -132,7 +132,7 @@ QS_FUNC QS_FORCEINLINE qs_u32 row_bytes_mscales(qs_u32 K) {
     return (Bits == 8u) ? 0u : ((K >> 8u) * ((Bits == 2u) ? 20u : 16u));
 }
 
-template <qs_u32 Bits, qs_u32 MaxB>
+template <qs_u32 Bits, qs_u32 MaxB, qs_u32 RowsPerWg = 8u>
 QS_FUNC QS_FORCEINLINE void gemv_batched_body(
     QS_GLOBAL_CONST_PTR(float) x_rot,
     QS_GLOBAL_CONST_PTR(qs_u8) w_q,
@@ -143,9 +143,9 @@ QS_FUNC QS_FORCEINLINE void gemv_batched_body(
     qs_u32 tgid,
     qs_u32 tid
 ) {
-    const qs_u32 row_in_wg = tid >> 4u; // 0..7 for tg_x = 128
+    const qs_u32 row_in_wg = tid >> 4u; // 0..(RowsPerWg-1) for tg_x = RowsPerWg * 16
     const qs_u32 lk = tid & 15u;
-    const qs_u32 n = tgid * 8u + row_in_wg;
+    const qs_u32 n = tgid * RowsPerWg + row_in_wg;
     if (n >= p.N || p.M == 0u || p.K == 0u) return;
 
     const qs_u32 n_blk = p.K >> 8u;
@@ -253,5 +253,27 @@ QS_KERNEL qs_rdna_hint_gemv_b8_f32(
     QS_PARAM(QsRdnaHintGemvParams, p, 5)
     QS_METAL_TG1_TID_ATTRS
 ) {
-    qs_rdna_hint::gemv_batched_body<8u, 16u>(x_rot, w_q, w_ms, w_s, y_out, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT());
+    qs_rdna_hint::gemv_batched_body<8u, 16u, 8u>(x_rot, w_q, w_ms, w_s, y_out, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT());
 }
+
+// Dedicated low-VGPR `M=1` decode variants (`MaxB = 1`, `tg_x = 64`, `grid_x = ceil(N / 4)`):
+// drops VGPRs from 86..92 down to ~42 (2x wave occupancy) and doubles WG count on small-N,
+// while sharing the exact 0-ULP `gemv_batched_body` reduction order (`M=1 == M=2..16`).
+#define QS_DEFINE_HINT_GEMV_M1(BITS) \
+QS_KERNEL qs_rdna_hint_gemv_b##BITS##_m1_f32( \
+    QS_BUF_IN(float, x_rot, 0), \
+    QS_BUF_IN(qs_u8, w_q, 1), \
+    QS_BUF_IN(qs_u8, w_ms, 2), \
+    QS_BUF_IN(float, w_s, 3), \
+    QS_BUF_OUT(float, y_out, 4), \
+    QS_PARAM(QsRdnaHintGemvParams, p, 5) \
+    QS_METAL_TG1_TID_ATTRS \
+) { \
+    qs_rdna_hint::gemv_batched_body<BITS##u, 1u, 4u>(x_rot, w_q, w_ms, w_s, y_out, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
+}
+
+QS_DEFINE_HINT_GEMV_M1(4)
+QS_DEFINE_HINT_GEMV_M1(5)
+QS_DEFINE_HINT_GEMV_M1(6)
+QS_DEFINE_HINT_GEMV_M1(8)
+#undef QS_DEFINE_HINT_GEMV_M1
