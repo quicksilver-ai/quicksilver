@@ -542,6 +542,18 @@ Instead of `qpk registry add`, you can run `qpk publish --apply --register`. It 
 
 `qpk registry remove <org>/<repo>` takes a repository off the list. The repository and its releases stay on GitHub.
 
+#### In CI
+
+Store the private key as a secret of your CI, here `RELEASE_KEY`, and write it to a file that only this job can read. Then no command asks a question:
+
+```sh
+umask 077
+printf '%s\n' "$RELEASE_KEY" > "$RUNNER_TEMP/release-key"
+qpk publish --apply --yes --register --sign-key "$RUNNER_TEMP/release-key"
+```
+
+This key signs the release too, so your users must trust it. Do not store the owner's key in CI. Invite the CI key as a member: a member can add repositories, but not remove them or change other members. The job also needs a [Git signing key](#what-you-need) for the tag.
+
 #### Members
 
 The key that registered the organization is the owner. Other people can get their own access. A role on qsrv.ai gives no access on GitHub, and users do not trust a member's key because of it.
@@ -554,8 +566,11 @@ The key that registered the organization is the owner. Other people can get thei
 | `qpk registry transfer <org> <member>` | owner | Makes another member the owner. The old owner becomes an admin. |
 | `qpk registry alias <org> <alias>` | everyone, for their own key | Sets a public name. `''` removes it. |
 | `qpk registry describe <org> <text>` | owner, admin | Sets the public description of the organization. `''` removes it. |
+| `qpk registry delete <org>` | owner | Removes the organization forever. Nobody can register the name again. `qpk` asks for the name first; a script needs `--yes`. |
 
 `<key>` is the name of one of your keys, or a path with a `/` to a `.pub` file, for example `./ann.pub`. `<member>` is a fingerprint or an alias. `qpk` prints the fingerprint before it signs. An alias proves nothing: compare the fingerprint before you give somebody a role.
+
+`qpk registry revoke` works on qsrv.ai only. The person keeps their access on GitHub, and users who trust their key still trust it. If a key was stolen, also do the steps in [If your release key was stolen](#if-your-release-key-was-stolen).
 
 To replace your own key, make a new one and run `qpk registry rotate <org> <new-key>`, still with the old key selected. If you are the owner, first replace `qsrv.pub` on GitHub with the new public key. Then select the new key. Your users must also trust it before you sign releases with it: see [Change your key](#change-your-key).
 

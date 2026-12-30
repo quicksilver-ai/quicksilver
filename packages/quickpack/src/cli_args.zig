@@ -122,6 +122,7 @@ pub const CommandId = enum {
     registry_rotate,
     registry_alias,
     registry_describe,
+    registry_delete,
     script_shorthand,
 };
 
@@ -402,6 +403,15 @@ const REGISTRY_SUBS = [_]Spec{
         .flags = &REGISTRY_KEY_FLAGS,
         .positionals = .{ .names = &.{ "<org>", "<text>" }, .min = 2, .max = 2 },
         .summary = "Set the public description of an organization; '' removes it",
+    },
+    .{
+        .id = .registry_delete,
+        .name = "delete",
+        .flags = &(REGISTRY_KEY_FLAGS ++ [_]Flag{
+            .{ .name = "--yes", .value = .none },
+        }),
+        .positionals = .{ .names = &.{"<org>"}, .min = 1, .max = 1 },
+        .summary = "Remove your organization from the registry forever: nobody can register the name again",
     },
 };
 
