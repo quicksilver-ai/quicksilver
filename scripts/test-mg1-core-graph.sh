@@ -26,6 +26,7 @@
 #     C20: dead nested `struct { fn helper(...) ... }` fails (`T-REACH:`).
 #     C21: control — new test file wired to `test_step` via `b.addRunArtifact(addQsTest(...))` passes.
 #     C22: control — CLI `-Dqs-filter=ENV-O` does not falsely trigger fixed-filter `T-REACH` failure.
+#   C23/C24: a GPU test program that the build adds and the GPU step of ci.yml does not start fails (`GPU-RUN:`).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -283,11 +284,20 @@ run_case "C21: control wired test root passes T-REACH" pass "" mg1-graph-audit -
 # C22 (#1196): control — developer CLI -Dqs-filter does not falsely trigger fixed-filter T-REACH failures.
 restore_work
 run_case "C22: control -Dqs-filter=ENV-O passes mg1-graph-audit" pass "" mg1-graph-audit -Dprecompile-metal=false -Dqs-filter=ENV-O
+
+# C23 / C24: a fifth GPU test program, once only installed by gpu-test-build and once only started by gpu-test, while ci.yml starts neither.
+gpu_probe='    const gpu_probe = b.addExecutable(.{ .name = "gpu-probe", .root_module = b.createModule(.{ .root_source_file = b.path("packages/quickmlx/test/quant_admit_rows.zig"), .target = target, .optimize = optimize }) });'
+restore_work
+inject_before_core_audit "$gpu_probe gpu_build_step.dependOn(&b.addInstallArtifact(gpu_probe, .{}).step);"
+run_case "C23: GPU program built by gpu-test-build and not started fails GPU-RUN" fail "GPU test program 'gpu-probe' is built" mg1-graph-audit -Dprecompile-metal=false
+restore_work
+inject_before_core_audit "$gpu_probe gpu_step.dependOn(&b.addRunArtifact(gpu_probe).step);"
+run_case "C24: GPU program of gpu-test that CI does not start fails GPU-RUN" fail "GPU test program 'gpu-probe' is built" mg1-graph-audit -Dprecompile-metal=false
 fi
 
 restore_work
 if [ "$MACOS_ONLY" -eq 1 ]; then
   echo "PASS MG-1 macOS-only suite: C4b + C9 verified"
 else
-  echo "PASS MG-1 + T-REACH core resolved-graph suite: all cases verified (C0a-C22)"
+  echo "PASS MG-1 + T-REACH core resolved-graph suite: all cases verified (C0a-C24)"
 fi

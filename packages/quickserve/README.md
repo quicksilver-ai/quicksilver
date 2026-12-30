@@ -137,7 +137,7 @@ flowchart LR
 
 **Weight pack.** `qsrv` uses the folder or package in `--model`. Without this option, it uses the one that the recipe names, and then the one in `.quickpack/weights/`.
 
-If several of them fit, `qsrv` asks you on a terminal. In a script it stops and lists them.
+If several of them fit, `qsrv` asks you on a terminal. In a script it stops and lists them. A weight that an installed weight pack names as its dependency, such as a table that several packs share, does not count.
 
 **Packages of your user.** In a folder without a `quickpack.yaml`, `qsrv` uses the packages that `qpk install <package>` installed for your user, and prints their folder. The folders above do not count. In a project, only its own packages count. `--engine builtin` does not use the packages of your user.
 

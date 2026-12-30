@@ -2311,6 +2311,26 @@ test "#1028: qsrv memory budget precedence, narrow-only device alloc_ceiling cla
         try qs.recipes.formatStartupLine(gpa, &aw.writer, &res_clamp);
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "clamped from 500000 MiB to device alloc_ceiling") != null);
     }
+
+    // 4. The hint for a model that does not fit names what set the limit, and an option only if raising it helps.
+    const machine = "This is the most that this machine can give a model. Use a smaller model or a smaller --context.";
+    for ([_]struct { set: *const qd.RecipeSet, env_mb: ?u64 = null, flag_mb: ?u64 = null, hint: []const u8 }{
+        .{ .set = &empty_set, .hint = machine },
+        .{ .set = &rset, .flag_mb = 500000, .hint = machine },
+        .{ .set = &rset, .env_mb = 32768, .flag_mb = 16384, .hint = "--memory-budget-mb set this limit. Raise it, or use a smaller model or a smaller --context." },
+        .{ .set = &rset, .env_mb = 32768, .hint = "QSRV_MEMORY_BUDGET_MB set this limit. Raise it, or use a smaller model or a smaller --context." },
+        .{ .set = &rset, .hint = "The recipe set this limit. Use a smaller model or a smaller --context." },
+    }) |case| {
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &mac512,
+            .backend = "metal",
+            .set = case.set,
+            .env_memory_budget_mb = case.env_mb,
+            .flags = .{ .memory_budget_mb = case.flag_mb },
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqualStrings(case.hint, res.memoryBudgetHint());
+    }
 }
 
 test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a terminal, explicit name/path, and no persistence" {
@@ -2447,6 +2467,37 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
         }, null);
         defer res2.deinit(gpa);
         try std.testing.expectEqualStrings("alpha_w", res2.package_name.?);
+    }
+
+    // `alpha_w` belongs to the pack `qwen4_hint8`, for example as its table: no choice is left.
+    {
+        const entry =
+            \\        kind: weights
+            \\        source: path
+            \\        resolved: path:x
+            \\        base_identity_sha256: "qpk-base-inputs-v1:1111111111111111111111111111111111111111111111111111111111111111"
+            \\        prepared_sha256: "sha256-tree-v2:2222222222222222222222222222222222222222222222222222222222222222"
+            \\        edges:
+            \\          - want: head
+            \\            from:
+        ;
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "proj/quickpack.lock",
+            .data = "version: 5\nsections:\n  cpu/macos/arm64:\n    backend: cpu\n    os: macos\n    arch: arm64\n    build_mode: no-build\n    resolution: null\n    packages:\n" ++
+                "      alpha_w:\n        install_path: .quickpack/weights/alpha_w\n" ++ entry ++ " qwen4_hint8\n" ++
+                "      qwen4_hint8:\n        install_path: .quickpack/weights/qwen4_hint8\n" ++ entry ++ " \"root:app\"\n",
+        });
+        var diag: qs.recipes.Diagnostic = .{};
+        var res = qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = proj_dir,
+            .model_arg = null,
+            .picker = null,
+        }, &diag) catch |err| {
+            std.debug.print("{s}\n", .{diag.message()});
+            return err;
+        };
+        defer res.deinit(gpa);
+        try std.testing.expectEqualStrings("qwen4_hint8", res.package_name.?);
     }
 
     // Explicit bare package name resolves from .quickpack/weights/; unknown bare name fails closed naming found packs.

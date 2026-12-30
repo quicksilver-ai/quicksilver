@@ -303,7 +303,6 @@ qpk: no project here: installed for your user
 qpk: done (1 package(s) installed, wrote quickpack.lock)
 
 $ qpk uninstall hello-tool
-qpk: unlinked 1 command(s) for 'hello-tool'
 qpk: no project here: removed for your user
 qpk: removed 'hello-tool' from user packages
 ```

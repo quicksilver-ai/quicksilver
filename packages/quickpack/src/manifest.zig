@@ -4962,6 +4962,18 @@ pub const LockSection = struct {
         return null;
     }
 
+    /// The installed weight pack that names the weight `name` as its dependency, for example a table
+    /// that several packs share. Null if none does.
+    pub fn weightPackThatNeeds(self: *const LockSection, name: []const u8) ?[]const u8 {
+        const entry = self.findEntry(name) orelse return null;
+        if (entry.kind != .weight) return null;
+        for (entry.edges.items) |edge| {
+            const requester = self.findEntry(edge.from) orelse continue;
+            if (requester.kind == .weight) return requester.name;
+        }
+        return null;
+    }
+
     /// Computes the per-section Lock v4 resolution fingerprint (`"qpk-resolution-v4"`),
     /// binding the serialized manifest (including canonical `target:` predicates), `section_key`,
     /// build mode, recipe/adapter digests, and this section's canonical package graph.

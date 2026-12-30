@@ -388,6 +388,7 @@ pub fn main(init: std.process.Init) !void {
 
             qs.bench.runCell(io, gpa, &workloads, .{
                 .server_argv = server_argv,
+                .user = .{ .quickpack_home = env_cfg.get(.quickpack_home), .home = env_cfg.get(.home) },
                 .sampling_json = b.sampling orelse qs.bench.GREEDY_SAMPLING,
                 .settings_json = b.settings,
                 .json_path = b.json_path orelse "bench.json",
@@ -690,6 +691,7 @@ pub fn main(init: std.process.Init) !void {
                 .context = resolved.context,
                 .max_concurrent = effective_max_concurrent,
                 .memory_budget = resolved.memoryBudgetBytes(),
+                .memory_budget_hint = resolved.memoryBudgetHint(),
                 .settings_json = "", // Reserved per #827; engine options go strictly via options_json.
                 .options_json = effective_options_json,
                 .served_model_name = parsed.served_model_name,

@@ -2345,6 +2345,17 @@ test "quicktok (#1619): DecodeStream flushes tail bytes at EOS and </think>, tok
             cap_state.mu.unlock(io);
         }
 
+        // An entry of `tools` that is not an object is refused by name (#2090).
+        {
+            var r_bad = try postJson(gpa, io, port, "/v1/chat/completions",
+                \\{"model":"qt-test-model","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}},"x"],"tool_choice":"required"}
+            );
+            defer r_bad.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 400), r_bad.status);
+            try std.testing.expect(std.mem.indexOf(u8, r_bad.body, "'tools[1]' must be an object") != null);
+            try std.testing.expect(std.mem.indexOf(u8, r_bad.body, "\"param\":\"tools\"") != null);
+        }
+
         // Point 3 & 4 E2E: /v1/chat/completions streaming flushes "hi\u{FFFD}" and emits exact raw bytes + injective UTF-8 tokens.
         {
             const partial_toks = [_]u32{2}; // [0xF0, 0x9F]

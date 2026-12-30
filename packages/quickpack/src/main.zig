@@ -618,6 +618,13 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         );
         return error.InvalidArgs;
     }
+    if (sec.weightPackThatNeeds(weight_name)) |pack| {
+        std.debug.print(
+            "qpk {s} --weight: the installed weight pack '{s}' needs '{s}'; qpk removes '{s}' together with the last pack that needs it\n",
+            .{ cmd, pack, weight_name, weight_name },
+        );
+        return error.InvalidArgs;
+    }
 
     var prepared_hex_opt: ?[64]u8 = null;
     const raw_digest = existing_entry.prepared_sha256 orelse existing_entry.sha256;
@@ -1970,13 +1977,7 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     };
 
     if (active_sec.entries.items.len == 0) {
-        const manifest_dep_count: usize = if (m_opt) |m| m.deps.items.len else 0;
-        const allow_empty_target = resolution.allowEmptyVerifiedSection(
-            active_sec.resolution != null,
-            manifest_dep_count,
-            ctx.global_dir != null,
-        );
-        if (!allow_empty_target) {
+        if (!resolution.allowEmptyVerifiedSection(active_sec.resolution != null, m_opt != null)) {
             std.debug.print("qpk verify: FAIL '{s}' has no locked packages\n", .{manifest.LOCK_FILE});
             return error.EmptyLockfile;
         }
@@ -1994,6 +1995,10 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .libraries = true,
         .top_level = .refuse,
     }, &own);
+    if (active_sec.entries.items.len == 0) {
+        std.debug.print("qpk verify: no packages for {s}, and none is installed.\n", .{active_sec.key});
+        return;
+    }
     std.debug.print("qpk verify: all {d} package(s) verified bit-for-bit.\n", .{own.ok});
 }
 

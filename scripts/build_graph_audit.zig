@@ -51,6 +51,9 @@ pub const CoreAuthorized = struct {
     /// Top-level gate step names whose reachable `Step.Run` -> `Step.Compile(.@"test")` nodes
     /// are emitted as `TEST_ROOT` rows for resolved-graph `T-REACH` verification.
     test_gate_steps: []const []const u8 = &.{},
+    /// Top-level steps that build or start the GPU test programs. Each program is emitted as a `GPU_PROGRAM` row:
+    /// the GPU step of ci.yml must start it.
+    gpu_program_steps: []const []const u8 = &.{},
     /// Repo-relative file paths or directory prefixes (trailing `/`) whose test targets are
     /// inactive in this configure invocation (inactive `-D` option, target OS, or absent optional
     /// vendor adapter). Emitted as `TEST_UNCONFIGURED` rows only while inactive.
@@ -446,6 +449,7 @@ const TestReachManifest = struct {
     test_root_rows: []const []const u8,
     unconfigured_paths: []const []const u8,
     unconfigured_filter_rows: []const []const u8,
+    gpu_programs: []const []const u8,
 };
 
 fn writeManifestAndRunZigcheck(
@@ -492,6 +496,11 @@ fn writeManifestAndRunZigcheck(
             buf.appendSlice(b.allocator, row) catch @panic("OOM");
             buf.append(b.allocator, '\n') catch @panic("OOM");
         }
+        for (tr.gpu_programs) |name| {
+            buf.appendSlice(b.allocator, "GPU_PROGRAM\t") catch @panic("OOM");
+            buf.appendSlice(b.allocator, name) catch @panic("OOM");
+            buf.append(b.allocator, '\n') catch @panic("OOM");
+        }
     }
     const wf = b.addWriteFiles();
     const manifest_lp = wf.add(manifest_name, buf.items);
@@ -508,6 +517,39 @@ fn isPathUnderRoot(path: []const u8, root_real: []const u8) bool {
     return std.mem.startsWith(u8, path, root_real) and
         path.len > root_real.len and
         path[root_real.len] == '/';
+}
+
+/// The names of all programs that `auth.gpu_program_steps` build or start. The walk stops at a program, so the tools that build it do not count.
+fn collectGpuPrograms(b: *std.Build, col: *Collector, auth: CoreAuthorized) []const []const u8 {
+    var names: std.StringHashMapUnmanaged(void) = .empty;
+    var visited: std.AutoHashMapUnmanaged(*Step, void) = .empty;
+    var queue: std.ArrayListUnmanaged(*Step) = .empty;
+    for (auth.gpu_program_steps) |step_name| {
+        const tls = b.top_level_steps.get(step_name) orelse {
+            col.failf("INCOMPLETE: GPU program step '{s}' is not registered in b.top_level_steps", .{step_name});
+            continue;
+        };
+        queue.append(b.allocator, &tls.step) catch @panic("OOM");
+    }
+    var qi: usize = 0;
+    while (qi < queue.items.len) : (qi += 1) {
+        const st = queue.items[qi];
+        if ((visited.getOrPut(b.allocator, st) catch @panic("OOM")).found_existing) continue;
+        if (st.tag == .compile) {
+            const c: *Step.Compile = @fieldParentPtr("step", st);
+            if (c.kind == .exe or c.kind.isTest()) names.put(b.allocator, c.name, {}) catch @panic("OOM");
+            continue;
+        }
+        if (st.tag == .run) {
+            const run: *Step.Run = @fieldParentPtr("step", st);
+            for (run.argv.items) |arg| {
+                if (arg == .artifact) queue.append(b.allocator, &arg.artifact.artifact.step) catch @panic("OOM");
+            }
+        }
+        queue.appendSlice(b.allocator, st.dependencies.items) catch @panic("OOM");
+    }
+    if (auth.gpu_program_steps.len > 0 and names.count() == 0) col.failf("INCOMPLETE: the GPU test steps build no program", .{});
+    return sortUniqueStrings(b.allocator, &names);
 }
 
 fn collectTestReachManifest(
@@ -658,6 +700,7 @@ fn collectTestReachManifest(
         .test_root_rows = sortUniqueStrings(b.allocator, &test_root_set),
         .unconfigured_paths = sortUniqueStrings(b.allocator, &unconfigured_set),
         .unconfigured_filter_rows = sortUniqueStrings(b.allocator, &unconfigured_filter_set),
+        .gpu_programs = collectGpuPrograms(b, col, auth),
     };
 }
 

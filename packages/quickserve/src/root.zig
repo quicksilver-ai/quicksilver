@@ -39,6 +39,7 @@ pub const ServerConfig = http_server.ServerConfig;
 pub const CliArgs = cli.CliArgs;
 
 test {
+    _ = bench;
     _ = bench_run;
     _ = cli;
     _ = engine_host;
