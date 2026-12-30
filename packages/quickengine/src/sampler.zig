@@ -375,6 +375,25 @@ inline fn scaledWeight(v: f32, max_raw: f32, temp: f64) f64 {
     return @exp(scaledLogitDiff(v, max_raw, temp));
 }
 
+/// How many of the first `weights` stay after top_p and then min_p, in the order of mlx-serve.
+/// `weights` is not empty, is sorted from high to low, starts with 1.0, and has top_k applied.
+/// `total` is the weight that top_p counts; it includes tokens that the caller left out of `weights`.
+pub fn keepCount(weights: []const f64, total: f64, top_p: f32, min_p: f32) usize {
+    var keep = weights.len;
+    if (top_p < 1.0) {
+        var cum: f64 = 0.0;
+        for (weights, 1..) |w, n| {
+            cum += w / total;
+            if (cum >= top_p) {
+                keep = n;
+                break;
+            }
+        }
+    }
+    while (keep > 1 and weights[keep - 1] < min_p) keep -= 1;
+    return keep;
+}
+
 /// Computes the deterministic filtered probability distribution over `logits` (already shaped
 /// with penalties & bias) into `scratch.candidates` and `scratch.probs` (summing to 1.0).
 /// Returns the number of active candidates `m >= 1`.
@@ -403,19 +422,16 @@ fn buildDistribution(
         return 1;
     }
 
-    // Lower cutoff from min_p: exp((v - max_raw) / temp) >= min_p  <=>  (v - max_raw) / temp >= ln(min_p).
-    const has_min_p = s.min_p > 0.0 and s.min_p < 1.0;
-    const min_p_log_thresh: f64 = if (has_min_p)
-        @log(@as(f64, s.min_p))
-    else
-        -std.math.inf(f64);
-
-    // The cuts apply in the order top_k, top_p, min_p, as in mlx-serve. Without top_k, min_p can
-    // drop tokens before the sort, if top_p still counts their weight (`dropped`). With top_k,
-    // the tokens that top_p counts are known only after the selection.
+    // `keepCount` decides which tokens stay. To keep the sort small, tokens that are clearly below
+    // the min_p limit are dropped while collecting, and top_p still counts their weight (`dropped`).
+    // The margin leaves a token at the limit to `keepCount`. With top_k and top_p nothing is dropped
+    // here, because the tokens that top_p counts are known only after the selection.
     const use_top_p = s.top_p < 1.0;
     const use_top_k = s.top_k > 0 and s.top_k < logits.len;
-    const drop_early = has_min_p and !(use_top_k and use_top_p);
+    const drop_below: f64 = if (s.min_p > 0.0 and !(use_top_k and use_top_p))
+        @log(@as(f64, s.min_p)) - 1e-9
+    else
+        -std.math.inf(f64);
     var dropped: f64 = 0.0;
 
     // Collect surviving finite candidates using raw logits (strictly monotone for temp > 0,
@@ -426,7 +442,7 @@ fn buildDistribution(
         try scratch.candidates.ensureTotalCapacity(gpa, k);
         for (logits, 0..) |v, i| {
             if (!std.math.isFinite(v)) continue;
-            if (drop_early and scaledLogitDiff(v, max_raw, temp) < min_p_log_thresh) continue;
+            if (scaledLogitDiff(v, max_raw, temp) < drop_below) continue;
             const cand: Candidate = .{ .token = @intCast(i), .val = v };
             const items = scratch.candidates.items;
             if (items.len == k and !candidateDesc({}, cand, items[k - 1])) continue;
@@ -446,7 +462,7 @@ fn buildDistribution(
             const sd = scaledLogitDiff(v, max_raw, temp);
             // Skip underflowed tail (< exp(-80) ~ 1.8e-35) unless top_k needs it.
             if (!use_top_k and sd < -80.0) continue;
-            if (drop_early and sd < min_p_log_thresh) {
+            if (sd < drop_below) {
                 if (use_top_p) dropped += @exp(sd);
                 continue;
             }
@@ -474,23 +490,8 @@ fn buildDistribution(
         scratch.probs.appendAssumeCapacity(w);
         sum += w;
     }
-    sum += dropped;
 
-    // Nucleus (top_p) truncation.
-    var keep: usize = m;
-    if (use_top_p) {
-        var cum: f64 = 0.0;
-        const limit: f64 = s.top_p;
-        keep = 0;
-        for (scratch.probs.items) |w| {
-            cum += w / sum;
-            keep += 1;
-            if (cum >= limit) break;
-        }
-    }
-    if (has_min_p and !drop_early) {
-        while (scaledLogitDiff(scratch.candidates.items[keep - 1].val, max_raw, temp) < min_p_log_thresh) keep -= 1;
-    }
+    const keep = keepCount(scratch.probs.items, sum + dropped, s.top_p, s.min_p);
     scratch.candidates.shrinkRetainingCapacity(keep);
     scratch.probs.shrinkRetainingCapacity(keep);
 
@@ -766,6 +767,35 @@ test "sampler (#2237): top_p counts the tokens that min_p drops" {
     // top_p counts only the top_k tokens: 0.5 of 0.8 is 0.625.
     const cut: abi.Sampling = .{ .temperature = 1.0, .top_k = 2, .top_p = 0.6, .min_p = 0.2 };
     try std.testing.expectEqual(1, try buildDistribution(a, &row, cut, &scratch));
+
+    // A token at the min_p limit has the same result when tokens are dropped early and when not.
+    for (1..100) |i| {
+        const p = @as(f32, @floatFromInt(i)) / 100.0;
+        const edge = [_]f32{ 0.0, @log(p), -std.math.inf(f32) };
+        const want = keepCount(&.{ 1.0, @exp(@as(f64, edge[1])) }, 1.0, 1.0, p);
+        for ([_]u32{ 0, 2 }) |top_k| for ([_]f32{ 0.9999, 1.0 }) |top_p| {
+            const cfg: abi.Sampling = .{ .temperature = 1.0, .top_k = top_k, .top_p = top_p, .min_p = p };
+            try std.testing.expectEqual(want, try buildDistribution(a, &edge, cfg, &scratch));
+        };
+    }
+}
+
+test "sampler (#2237): keepCount cuts by top_p against the total, then by min_p" {
+    const weights = [_]f64{ 1.0, 0.5, 0.25, 0.25 };
+    const Case = struct { total: f64 = 2.0, top_p: f32 = 1.0, min_p: f32 = 0.0, keep: usize };
+    for ([_]Case{
+        .{ .keep = 4 },
+        .{ .top_p = 0.5, .keep = 1 },
+        .{ .top_p = 0.75, .keep = 2 },
+        .{ .top_p = 0.76, .keep = 3 },
+        .{ .total = 4.0, .top_p = 0.375, .keep = 2 },
+        .{ .total = 4.0, .top_p = 0.9, .keep = 4 },
+        .{ .min_p = 0.25, .keep = 4 },
+        .{ .min_p = 0.26, .keep = 2 },
+        .{ .min_p = 1.0, .keep = 1 },
+        .{ .top_p = 0.76, .min_p = 0.5, .keep = 2 },
+        .{ .top_p = 0.5, .min_p = 0.25, .keep = 1 },
+    }) |c| try std.testing.expectEqual(c.keep, keepCount(&weights, c.total, c.top_p, c.min_p));
 }
 
 test "sampler: computeLogprob matches log-softmax and orders top-k deterministically" {
