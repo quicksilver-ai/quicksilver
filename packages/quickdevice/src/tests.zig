@@ -282,6 +282,24 @@ test "quickdevice.probe: Linux /proc + AMD KFD RDNA4 parsers, catalog lookup, an
     try std.testing.expectEqualStrings("nvidia-rtx-5090", rtx5090.device_id);
     try std.testing.expectEqualStrings("sm_120", rtx5090.gpu_family);
 
+    const gb10 = qd.probe.lookupCatalogByChip("NVIDIA GB10").?;
+    try std.testing.expectEqualStrings("nvidia-gb10", gb10.device_id);
+    try std.testing.expectEqualStrings("sm_121", gb10.gpu_family);
+    try std.testing.expect(gb10.unified_memory);
+    try std.testing.expectEqual(@as(u32, 48), gb10.default_gpu_cores);
+    const gb10_pci = qd.probe.matchCard(0x10de, 0x2e12, 0).entry.?;
+    try std.testing.expectEqualStrings("nvidia-gb10", gb10_pci.device_id);
+    const rtx5090_pci = qd.probe.matchCard(0x10de, 0x2b85, 0).entry.?;
+    try std.testing.expectEqualStrings("nvidia-rtx-5090", rtx5090_pci.device_id);
+
+    const rtx6000 = qd.probe.lookupCatalogByChip("NVIDIA RTX PRO 6000 Blackwell Workstation Edition").?;
+    try std.testing.expectEqualStrings("nvidia-rtx-pro-6000", rtx6000.device_id);
+    try std.testing.expectEqualStrings("sm_120", rtx6000.gpu_family);
+    try std.testing.expect(!rtx6000.unified_memory);
+    try std.testing.expectEqual(@as(u32, 188), rtx6000.default_gpu_cores);
+    const rtx6000_pci = qd.probe.matchCard(0x10de, 0x2bb1, 0).entry.?;
+    try std.testing.expectEqualStrings("nvidia-rtx-pro-6000", rtx6000_pci.device_id);
+
     // Live headless host probe (no Metal GPU call, no overlays).
     var host = try qd.probeHost(alloc, .{ .query_metal = false, .load_overlays = false });
     defer host.deinit(alloc);
@@ -4048,6 +4066,109 @@ test "#826 S1: multi-device probe, simpledrm exclusion, RTX 3090 catalog, and 2-
         var pt = try qd.recipes.parseMatchYamlBuffer(a, rtx_recipe_yaml);
         defer pt.deinit(a);
         try std.testing.expect(qd.match(&host.gpus[0].profile, &pt).matched);
+    }
+
+    // 3b. GB10 DGX Spark catalog entry (10de:2e12, sm_121, arm64 unified memory with sysfs vram=0).
+    const gb10_card: qd.probe.LinuxDrmCard = .{
+        .card_index = 0,
+        .pci_slot = "0000:01:00.0",
+        .pci_vendor = 0x10de,
+        .pci_device = 0x2e12,
+        .vram_bytes = 0,
+    };
+    {
+        const spark_cpu: qd.probe.CpuInfoParsed = .{
+            .model_name = "NVIDIA Grace",
+            .cpu_cores = 20,
+        };
+        var host = try qd.probe.buildLinuxHostProbeWithMem(a, spark_cpu, "7.0", "580.178", .arm64, 128 * 1024 * 1024 * 1024, &.{gb10_card});
+        defer host.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), host.gpus.len);
+        try std.testing.expectEqualStrings("nvidia-gb10", host.gpus[0].profile.device_id);
+        try std.testing.expectEqualStrings("NVIDIA GB10", host.gpus[0].profile.chip);
+        try std.testing.expectEqualStrings("sm_121", host.gpus[0].profile.gpu_family);
+        try std.testing.expect(host.gpus[0].profile.unified_memory);
+        try std.testing.expectEqual(@as(u32, 128), host.gpus[0].profile.vram_gb);
+        try std.testing.expectEqual(@as(u64, 128 * 1024 * 1024 * 1024), host.gpus[0].profile.total_memory_bytes);
+
+        const gb10_recipe_yaml =
+            \\recipe:
+            \\  schema: 2
+            \\target:
+            \\  vendor: nvidia
+            \\  os: linux
+            \\  arch: arm64
+            \\  chip: "NVIDIA GB10"
+            \\  gpu_family: sm_121
+            \\  unified_memory: true
+            \\  required_features: [fp4, fp8, bf16, int8, tma, tensor_cores, flash_attn]
+            \\
+        ;
+        var pt = try qd.recipes.parseMatchYamlBuffer(a, gb10_recipe_yaml);
+        defer pt.deinit(a);
+        try std.testing.expect(qd.match(&host.gpus[0].profile, &pt).matched);
+    }
+
+    // 3c. RTX PRO 6000 Blackwell catalog entry (10de:2bb1, sm_120, x86_64 discrete 96 GiB).
+    const rtx6000_card: qd.probe.LinuxDrmCard = .{
+        .card_index = 2,
+        .pci_slot = "0000:01:00.0",
+        .pci_vendor = 0x10de,
+        .pci_device = 0x2bb1,
+        .vram_bytes = 96 * 1024 * 1024 * 1024,
+    };
+    {
+        var host = try qd.probe.buildLinuxHostProbe(a, cpu, "7.0", "580.178", .x86_64, &.{rtx6000_card});
+        defer host.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), host.gpus.len);
+        try std.testing.expectEqualStrings("nvidia-rtx-pro-6000", host.gpus[0].profile.device_id);
+        try std.testing.expectEqualStrings("NVIDIA RTX PRO 6000 Blackwell", host.gpus[0].profile.chip);
+        try std.testing.expectEqualStrings("sm_120", host.gpus[0].profile.gpu_family);
+        try std.testing.expect(!host.gpus[0].profile.unified_memory);
+        try std.testing.expectEqual(@as(u32, 96), host.gpus[0].profile.vram_gb);
+
+        const rtx6000_recipe_yaml =
+            \\recipe:
+            \\  schema: 2
+            \\target:
+            \\  vendor: nvidia
+            \\  os: linux
+            \\  arch: x86_64
+            \\  chip: "NVIDIA RTX PRO 6000 Blackwell"
+            \\  gpu_family: sm_120
+            \\  unified_memory: false
+            \\  required_features: [fp4, fp8, bf16, int8, tma, tensor_cores, flash_attn]
+            \\
+        ;
+        var pt = try qd.recipes.parseMatchYamlBuffer(a, rtx6000_recipe_yaml);
+        defer pt.deinit(a);
+        try std.testing.expect(qd.match(&host.gpus[0].profile, &pt).matched);
+    }
+
+    // 3d. Discrete catalog card (RTX 5090, 10de:2b85) and unlisted NVIDIA card (10de:2fff)
+    // with sysfs vram_bytes == 0 must not inherit host memory from buildLinuxHostProbeWithMem.
+    const discrete_zero_cards = [_]qd.probe.LinuxDrmCard{
+        .{
+            .card_index = 0,
+            .pci_slot = "0000:01:00.0",
+            .pci_vendor = 0x10de,
+            .pci_device = 0x2b85,
+            .vram_bytes = 0,
+        },
+        .{
+            .card_index = 1,
+            .pci_slot = "0000:02:00.0",
+            .pci_vendor = 0x10de,
+            .pci_device = 0x2fff,
+            .vram_bytes = 0,
+        },
+    };
+    for (discrete_zero_cards) |card| {
+        var host = try qd.probe.buildLinuxHostProbeWithMem(a, cpu, "7.0", "580.178", .x86_64, 128 * 1024 * 1024 * 1024, &.{card});
+        defer host.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), host.gpus.len);
+        try std.testing.expect(!host.gpus[0].profile.present(.total_memory_bytes));
+        try std.testing.expect(!host.gpus[0].profile.present(.max_buffer_bytes));
     }
 
     // 4. Two GPU devices with no terminal / no override: refused with BackendChoiceNeeded listing both + override.
