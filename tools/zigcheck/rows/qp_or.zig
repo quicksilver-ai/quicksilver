@@ -887,18 +887,11 @@ pub const rows = [_]Row{
                 .remover = "none: resolver cache reuse filter",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "fetchAndDetachRef" },
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "fetchRef" },
                 .name = "else_err",
-                .count = 1,
-                .reason = "falls back from shallow fetch to full fetch path when shallow fetch fails",
+                .count = 2,
+                .reason = "asks for the history when the server refuses a commit id; every other error is returned",
                 .remover = "none: git fetch fallback strategy",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "fetchCheckout" },
-                .name = "else_err",
-                .count = 7,
-                .reason = "best-effort git fetch/checkout fallback probes before final verified checkout check",
-                .remover = "none: git checkout fallback strategy",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "findMatchingRecord" },
@@ -1032,13 +1025,6 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "helper returns null when statNoFollow fails on path kind inspection",
                 .remover = "optional-read follow-up: migrate to fsopen.statOptional",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "unshallowAndCheckout" },
-                .name = "else_err",
-                .count = 1,
-                .reason = "ignores best-effort unshallow failure before explicit checkout verification",
-                .remover = "none: git fetch fallback strategy",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "verifyCheckout" },

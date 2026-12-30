@@ -21,6 +21,7 @@ pub const rows = [_]Row{
                     "sparse-checkout",
                     "update-ref",
                     "ls-tree",
+                    "rev-list",
                 },
                 .verify_owners = &.{
                     .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "verifyCheckout" },
@@ -580,7 +581,7 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "run" },
                 .name = "argv",
-                .count = 34,
+                .count = 35,
                 .reason = "child-process spawn argv builder in single subprocess owner tools.zig (TL-1)",
                 .remover = "none: subprocess spawner owned by TL-1",
             },
