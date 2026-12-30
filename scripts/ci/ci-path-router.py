@@ -1668,8 +1668,11 @@ def merged_head_with_this_tree(repo: pathlib.Path) -> tuple[str, str]:
     if len(commits) != 3 or not all(SHA40_RE.match(c) for c in commits):
         return "", "HEAD is not a merge of one pull request"
     _, base, head = commits
-    # With main's old state in it, the merge that the pull request's run tested has the tree of the head itself.
-    if git("merge-base", base, head) != base:
+    # With main's old state in it, the merge that the pull request's run tested has the tree of the head itself. That also holds if main only had
+    # another commit with the tree of their one common ancestor: a batch that started on the head of the batch before, not on its merge commit.
+    common = git("merge-base", "--all", base, head).split()
+    base_tree = git("rev-parse", f"{base}^{{tree}}")
+    if len(common) != 1 or not SHA40_RE.match(base_tree) or git("rev-parse", f"{common[0]}^{{tree}}") != base_tree:
         return "", "the pull request did not contain main"
     tree = git("rev-parse", "HEAD^{tree}")
     if not SHA40_RE.match(tree) or git("rev-parse", f"{head}^{{tree}}") != tree:
