@@ -488,7 +488,7 @@ pub const RAW_QS_KERNEL_H_ALLOWLIST = [_]RawQsKernelHAllowEntry{
         .reason = "single-owner comptime splice `QS_KERNEL_HEADER`, `QS_KERNEL_HEADER_PATH`, and negative #error guard assertion",
     },
     .{
-        .rel_path = "packages/groups/kernel_groups_check.zig",
+        .rel_path = "tools/kernel_groups_check.zig",
         .max_refs = null,
         .reason = "R5/R6/R7 allowlist path constants and unit tests (never reads raw header as C/Metal)",
     },

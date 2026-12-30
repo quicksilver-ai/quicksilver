@@ -715,6 +715,9 @@ const GIT_UNTRUSTED_ARGV_FLAGS = [_][]const u8{
     "-c", "filter.lfs.clean=",
     "-c", "filter.lfs.smudge=",
     "-c", "filter.lfs.required=false",
+    // Without these, clone and fetch leave a maintenance process running.
+    "-c", "maintenance.auto=false",
+    "-c", "gc.auto=0",
 };
 
 const GIT_PUBLISH_ARGV_FLAGS = [_][]const u8{
