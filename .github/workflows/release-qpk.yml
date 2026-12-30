@@ -128,7 +128,7 @@ jobs:
         timeout-minutes: 10
         env:
           CONFIGURED_PIN: ${{ vars[matrix.pin] }}
-        run: bash scripts/ci/install-zig.sh${{ matrix.target }}
+        run: bash scripts/ci/install-zig.sh ${{ matrix.target }}
       - name: Pack qpk and quickdevice, and with that qpk also qsrv
         run: |
           packed="$RUNNER_TEMP/packed"
@@ -188,7 +188,7 @@ jobs:
         timeout-minutes: 10
         env:
           CONFIGURED_PIN: ${{ vars[matrix.pin] }}
-        run: bash scripts/ci/install-zig.sh${{ matrix.target }}
+        run: bash scripts/ci/install-zig.sh ${{ matrix.target }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: q*-${{ matrix.target }}
@@ -268,7 +268,7 @@ jobs:
         timeout-minutes: 10
         env:
           CONFIGURED_PIN: ${{ vars[matrix.pin] }}
-        run: bash scripts/ci/install-zig.sh${{ matrix.target }}
+        run: bash scripts/ci/install-zig.sh ${{ matrix.target }}
       - name: Run native Quickpack and Quickdevice tests
         run: |
           zig build quickpack-test --test-timeout 30m
@@ -310,7 +310,7 @@ jobs:
         timeout-minutes: 10
         env:
           CONFIGURED_PIN: ${{ vars[matrix.pin] }}
-        run: bash scripts/ci/install-zig.sh${{ matrix.target }}
+        run: bash scripts/ci/install-zig.sh ${{ matrix.target }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: q*-${{ matrix.target }}
@@ -362,7 +362,7 @@ jobs:
         timeout-minutes: 10
         env:
           CONFIGURED_PIN: ${{ vars[matrix.pin] }}
-        run: bash scripts/ci/install-zig.sh${{ matrix.target }}
+        run: bash scripts/ci/install-zig.sh ${{ matrix.target }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: q*-${{ matrix.target }}
@@ -408,7 +408,7 @@ jobs:
         timeout-minutes: 10
         env:
           CONFIGURED_PIN: ${{ vars.QPK_ZIG_MAC_ARM64_SHA256 }}
-        run: bash scripts/ci/install-zig.shdarwin-arm64
+        run: bash scripts/ci/install-zig.sh darwin-arm64
       - name: Follow the quickstart of README.md as a new user
         run: scripts/ci/run-test scripts/test-readme-quickstart.sh "$GITHUB_SHA"
       - name: Verify gate-runner receipts
@@ -448,7 +448,7 @@ jobs:
         timeout-minutes: 10
         env:
           CONFIGURED_PIN: ${{ vars.QPK_ZIG_LINUX_X64_SHA256 }}
-        run: bash scripts/ci/install-zig.shlinux-x86_64
+        run: bash scripts/ci/install-zig.sh linux-x86_64
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: q*-*
