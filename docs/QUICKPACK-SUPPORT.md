@@ -168,7 +168,7 @@ Verify a downloaded wheel release against the pinned key in `scripts/mlx-wheel-r
 
 ```sh
 openssl pkey -pubin -in release.pem -outform DER | shasum -a 256
-# Must match scripts/mlx-wheel-release-key.sha256
+# Expected: 7b1855a75b5fce05ee98f6effcc7746973a9a70f287806249dbd0a70ec69d97f
 openssl dgst -sha256 -verify release.pem -signature SHA256SUMS.sig SHA256SUMS
 shasum -a 256 -c SHA256SUMS
 ```
