@@ -3122,14 +3122,14 @@ fn runMoeSpeedGate(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8
     for (ops) |op| {
         std.debug.print("\n=== SPEED GATE: MoE {s} [{d}, {d}, {d}], top 8, even routing ===\n", .{ op.name, E, op.N, op.K });
         for ([_]usize{ 2, 3, 4, 5, 6, 8 }) |bits| {
-            for ([_]usize{ 256, 512, 768, 1024, 1280, 1536, 2048 }) |M| {
+            for ([_]usize{ 16, 64, 128, 256, 512, 768, 1024, 1280, 1536, 2048 }) |M| {
                 if (M > max_m) continue;
-                const cnt = M * 8 / E;
+                const rpe: f64 = @as(f64, @floatFromInt(M * 8)) / @as(f64, @floatFromInt(E));
                 for (MOE_TILES) |tile| {
                     const t = try timeMoeOp(alloc, ctx, hsaco, bump, p_tiles, tile, bits, op.part, op.is_dn, op.N, op.K, M);
                     const flops = 2.0 * @as(f64, @floatFromInt(M * 8 * op.N * op.K));
-                    std.debug.print("  HINT{d} {s} M={d:4} ({d:3} rows/exp), BM={d:2}, _i8{s:<14}: {d:7.1}us ({d:.2} TOPS), worklist {d:.1}us\n", .{
-                        bits, op.part, M, cnt, tile.bm, tile.suffix, t.gemm_us, flops / t.gemm_us / 1.0e6, t.list_us,
+                    std.debug.print("  HINT{d} {s} M={d:4} ({d:5.1} rows/exp), BM={d:2}, _i8{s:<14}: {d:7.1}us ({d:.2} TOPS), worklist {d:.1}us\n", .{
+                        bits, op.part, M, rpe, tile.bm, tile.suffix, t.gemm_us, flops / t.gemm_us / 1.0e6, t.list_us,
                     });
                 }
             }
@@ -3154,11 +3154,15 @@ fn timeMoeOp(
     const E = MOE_EXPERTS;
     const n_blk = K / 256;
     const n_slots = M * 8;
-    const cnt = n_slots / E;
+    const base_cnt = n_slots / E;
+    const rem_cnt = n_slots % E;
     var einfo: [E * 2]u32 = undefined;
+    var off_cur: usize = 0;
     for (0..E) |e| {
-        einfo[e * 2 + 0] = @intCast(e * cnt);
+        const cnt = base_cnt + (if (e < rem_cnt) @as(usize, 1) else 0);
+        einfo[e * 2 + 0] = @intCast(off_cur);
         einfo[e * 2 + 1] = @intCast(cnt);
+        off_cur += cnt;
     }
 
     bump.reset();
