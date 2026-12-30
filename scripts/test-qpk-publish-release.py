@@ -19,6 +19,7 @@ Covers:
   T23: The run dies after a step that worked: the next run continues, a public version stays as it
       is, and a package that stops in the middle leaves the others complete.
   T24: `qpk key` generate, select, list, show and export.
+  T27: `qpk registry` orgs, show and history.
 """
 
 from __future__ import annotations
@@ -633,6 +634,52 @@ def test_key_commands(qpk: str, work: str, base_env: dict[str, str]):
     print("PASS T24: qpk key makes, selects, lists and exports keys, and never replaces one")
 
 
+def test_registry_reads(qpk: str, base_env: dict[str, str]):
+    """T27: `qpk registry` shows what the registry says, and no control character of it reaches the terminal."""
+    member = {"key": "k", "fingerprint": "SHA256:abc", "role": "owner", "alias": "ann", "addedAt": None}
+    acme = {"_id": "acme", "repos": ["tool"], "principals": [member], "key": "k", "fingerprint": "SHA256:abc",
+            "description": "tools\x1b[2J\u009b"}
+    event = {"_id": "1", "org": "acme", "actor": "SHA256:abc", "action": "add", "repo": "tool", "target": "", "at": "2026-12-30T00:00:00Z"}
+    answers = {"/api/orgs": [acme], "/api/orgs/acme/history": [event], "/api/orgs/other/history": []}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            found = self.path in answers
+            body = json.dumps(answers[self.path]).encode() if found else b"slow\x1bdown"
+            self.send_response(200 if found else 429)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        env = base_env | {"QPK_REGISTRY_URL": f"http://127.0.0.1:{server.server_port}"}
+
+        def registry(*args: str, refused: str | None = None) -> str:
+            r = run_cmd([qpk, "registry", *args], env=env, check=refused is None)
+            assert all(c in "\n\t" or " " <= c <= "~" for c in r.stdout + r.stderr), (args, r.stdout, r.stderr)
+            if refused is not None:
+                assert r.returncode != 0 and refused in r.stderr, f"registry {args}: rc {r.returncode}\n{r.stdout}\n{r.stderr}"
+            return r.stdout
+
+        assert registry("orgs").startswith("acme\t1 repositories\t1 members\ttools\\x1b[2J")
+        shown = registry("show", "Acme")
+        assert "repository: acme/tool\n" in shown and "owner: SHA256:abc ann\n" in shown, shown
+        assert registry("history", "acme") == "2026-12-30T00:00:00Z\tadd\ttool\t\tby SHA256:abc\n"
+        assert json.loads(registry("orgs", "--json"))[0]["description"] == acme["description"]
+        assert json.loads(registry("show", "acme", "--json"))["principals"] == [member]
+        assert json.loads(registry("history", "acme", "--json"))[0]["action"] == "add"
+        assert json.loads(registry("history", "other", "--json")) == []
+        registry("show", "other", refused="has no organization 'other'")
+        registry("history", "../orgs", refused="is not the name of an organization")
+        registry("history", "busy", refused="HTTP 429): slow\\x1bdown")
+        server.shutdown()
+    print("PASS T27: qpk registry shows organizations, members and changes, as text and as JSON")
+
+
 def main():
     qpk = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "..", "zig-out", "bin", "qpk"))
     assert os.access(qpk, os.X_OK), f"missing qpk binary: {qpk}"
@@ -680,6 +727,7 @@ def main():
         keys_dir = os.path.join(work, "t24")
         os.makedirs(keys_dir)
         test_key_commands(qpk, keys_dir, base_env)
+        test_registry_reads(qpk, base_env)
 
         # ── Build monorepo with pkg-a (0.1.0), pkg-b (0.2.0), and custom-prefix pkg-qpk (tag_prefix: qpk) ──
         init_signed_repo(work, remote_dir, repo_dir, ssh_key, allowed_signers)
