@@ -252,6 +252,7 @@ class CheckAbi(unittest.TestCase):
             "raise(SIGKILL);": "signal 9",
             "exit(0);": "exit code 0",
             "for (;;) pause();": "did not return within 1 s",
+            "signal(SIGALRM, SIG_IGN); signal(SIGTERM, SIG_IGN); for (;;) pause();": "did not return within 1 s",
         }.items():
             with self.subTest(body):
                 checks = self.assert_fails(self.build(f"OPEN={body}"), "open_missing_model", detail, "--timeout-s", "1")
