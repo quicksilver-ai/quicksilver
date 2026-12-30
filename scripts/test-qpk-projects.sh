@@ -36,6 +36,7 @@ group_rest() {
   scripts/ci/run-test scripts/test-qpk-notices-symlink.sh "$qpk"
   scripts/ci/run-test scripts/test-qpk-argv.sh "$qpk"
   scripts/ci/run-test scripts/test-qpk-bin-and-user-install.sh "$qpk"
+  scripts/ci/run-test scripts/test-qpk-init-template.py "$qpk"
   scripts/ci/run-test scripts/test-qpk-inspect.sh "$qpk"
   scripts/ci/run-test scripts/test-qpk-boundary.sh "$qpk"
   scripts/ci/run-test scripts/test-qpk-optional-read-class.sh "$qpk"

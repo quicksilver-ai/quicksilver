@@ -4,7 +4,7 @@
 //! - Bounded active connections (`max_connections`); excess connections receive `503`.
 //! - One owner for the socket of a connection, with a limit for every wait on the client (`connection.zig`, #1969).
 //! - Bounded request body reads (`max_body_bytes`); oversized payloads receive `413 Payload Too Large`.
-//! - Optional constant-time Bearer API key authentication (`--api-key`) on `/v1/*` routes.
+//! - Optional constant-time Bearer API key authentication (`--api-key`) on every route except `/health`.
 //! - Graceful shutdown drain: stops accepting new connections, closes at once the connections
 //!   that wait for client bytes, cancels every in-flight engine request, lets the others write the
 //!   end of their answer (at most `shutdown_drain_ms`), and waits under `self.mu` until all worker
@@ -749,7 +749,7 @@ pub const HttpServer = struct {
             return;
         }
 
-        // Optional Bearer auth on /v1/* routes (reject duplicate Authorization headers).
+        // Optional Bearer auth on every other route (reject duplicate Authorization headers).
         if (self.config.api_key) |expected_key| {
             if (auth_count != 1 or !verifyBearerAuth(auth_header, expected_key)) {
                 openai.respondError(req, arena, .{

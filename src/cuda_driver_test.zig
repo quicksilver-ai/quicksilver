@@ -386,3 +386,77 @@ test "CUDA driver: dynamic shared memory above 48 KiB, thread-block clusters, PD
     const tmap = try cuda.encodeTensorMap2D(dev, cuda.CU_TENSOR_MAP_DATA_TYPE_FLOAT32, tma_buf, 0, 128, 128, 128 * 4, 128, 128);
     try expect(tmap.opaque_words[0] != 0 or tmap.opaque_words[1] != 0);
 }
+
+test "CUDA driver: ReplayGraph captures and replays CUDA Graphs (clusters, PDL, >48 KiB shared mem)" {
+    errdefer std.debug.print("CUDA: {s}\n", .{cuda.vtable.lastError()});
+    var dev = try Device.initBackend(.cuda);
+    defer dev.deinit();
+    var stream = try dev.createStream();
+    defer stream.deinit();
+    const hc = try HoldContext.createForQueue(stream.raw, stream.vt.residencyAdd, stream.vt.residencyRemove, stream.vt.residencyCommit, try dev.ledger());
+    defer hc.destroy();
+    const tt = qs.op_contract.mintTestTicket();
+
+    const src =
+        \\extern "C" __global__ void step_smem(unsigned int *buf) {
+        \\  extern __shared__ unsigned int sm[];
+        \\  unsigned i = threadIdx.x;
+        \\  if (i < 8) sm[i + 19000] = buf[i] + 1;
+        \\  __syncthreads();
+        \\  if (i < 8) buf[i] = sm[i + 19000];
+        \\  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+        \\}
+        \\extern "C" __global__ void step_cluster(unsigned int *buf) {
+        \\  asm volatile("griddepcontrol.wait;" ::: "memory");
+        \\  unsigned rank = 0;
+        \\  asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(rank));
+        \\  if (threadIdx.x == 0) buf[rank] += rank;
+        \\}
+    ;
+    const cubin = cubinOf(src, "--gpu-architecture=sm_120") catch |err| switch (err) {
+        error.NoNvrtc => return error.SkipZigTest,
+        else => return err,
+    };
+    defer std.testing.allocator.free(cubin);
+
+    var k1 = try dev.compileKernel(.cubin, cubin, "step_smem", .fast);
+    defer k1.deinit();
+    var k2 = try dev.compileKernel(.cubin, cubin, "step_cluster", .fast);
+    defer k2.deinit();
+    try cuda.setKernelLaunchAttrs(k2, .{
+        .cluster_dim = .{ 8, 1, 1 },
+        .programmatic_dependent_launch = true,
+    });
+
+    var buf = try Buffer.allocDomainWithHoldContext(dev, 8 * @sizeOf(u32), .host_pinned, hc);
+    defer buf.deinit();
+    const host = buf.sliceAs(u32, 8).?;
+    @memset(host, 0);
+    const addr = try cuda.bufferDeviceAddress(buf);
+
+    var graph = qs.ReplayGraph.init(std.testing.allocator);
+    defer graph.deinit();
+    {
+        var rec_enc: qs.Encoder = .{ .vt = stream.vt, .raw = null };
+        try rec_enc.attachRecorder(&graph);
+        try rec_enc.bindPipeline(tt, k1);
+        try rec_enc.setBytes(&addr, @sizeOf(u64), 0);
+        try rec_enc.setThreadgroupMemory(80000, 0);
+        try rec_enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try rec_enc.bindPipeline(tt, k2);
+        try rec_enc.setBytes(&addr, @sizeOf(u64), 0);
+        try rec_enc.launchThreadgroups(tt, .{ 8, 1, 1 }, .{ 32, 1, 1 });
+    }
+    try graph.bakeReplayBatch();
+
+    // Replay 20 times through encReplayBatch -> CUDA Graph capture + 20 cuGraphLaunch calls.
+    for (0..20) |_| {
+        var cmd = try Command.beginWithHoldContext(stream, false, hc);
+        defer cmd.release();
+        var enc = try cmd.beginCompute();
+        try graph.replay(&enc, &.{});
+        enc.end();
+        _ = try cmd.commitAndWait();
+    }
+    for (host, 0..) |v, i| try expectEqual(@as(u32, @intCast(20 * (1 + i))), v);
+}

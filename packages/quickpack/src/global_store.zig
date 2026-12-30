@@ -8,7 +8,7 @@
 //!   large temporary folders of `TempFolder`.
 //! - `src/<prepared_sha256>/`: immutable read-only source entries (`tree/` + `marker`).
 //! - `built/<build_key>/`: immutable read-only built entries (`tree/` + `marker`), where
-//!   `build_key` is the exact `qpk-build-v4` digest from `approval.zig`.
+//!   `build_key` is the exact build key from `approval.zig`.
 //!
 //! Path-isolation invariant: no `$QUICKPACK_HOME/store/...` path is ever written to
 //! `quickpack.lock`, `quickpack.yaml`, `qpk run` environment, or `qpk path` output.
@@ -1006,11 +1006,18 @@ fn collectKeepKeysFromProjectDir(
         .max_bytes = 0,
     }, .file) catch |err| return mapFsErr(err);
     if (lf_stat != null) {
-        var rd = lock_reader.read(a, project_dir_fd, manifest.LOCK_FILE, manifest.LOCK_FILE, .{
-            .command = "",
+        const user_packages = !std.mem.eql(u8, project_path, ".");
+        const lock_path = if (user_packages)
+            try std.fmt.allocPrint(a, "{s}/{s}", .{ project_path, manifest.LOCK_FILE })
+        else
+            try a.dupe(u8, manifest.LOCK_FILE);
+        defer a.free(lock_path);
+        var rd = lock_reader.read(a, project_dir_fd, manifest.LOCK_FILE, lock_path, .{
+            .command = "qpk store",
             .missing = .empty,
             .legacy_v1 = .allow,
             .earlier_v4 = .refuse,
+            .earlier_v4_message = if (user_packages) "an earlier qpk wrote the lock of your own packages; run `qpk lock -g` to rewrite it" else null,
             .v4 = .allow,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,

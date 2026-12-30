@@ -10,7 +10,7 @@ licenses:
   waive:
     - package: quickpack
       path: build.zig
-      sha256: "7dd96bff2c0cf43ca51649cdd4d9f36a369717c9d3dddac3dbd0c959d745c381"
+      sha256: "afa166a9109311309f0b18b83339bdcd3191a772dedab1ebce0a67d2f5a01a13"
       reason: "umbrella header SPDX generator string literal (1 line(s))"
     - package: quickpack
       path: packages/quickpack/src/git_meta_tests.zig
@@ -22,13 +22,13 @@ licenses:
       reason: "negative SPDX license-gate test fixtures (1 line(s))"
     - package: quickpack
       path: packages/quickpack/src/tests.zig
-      sha256: "861bf673e5a939b5c09806f515847fe108983f1fa46aa31d130880945c255a87"
+      sha256: "337dae73342fbe13469e3a51c7bff75a5a5a4c4c295ccf3b789bb153824b3766"
       reason: "negative SPDX license-gate test fixtures (16 line(s))"
 
 security:
   waive:
     - path: packages/quickpack/skills/quickpack/SKILL.md
-      sha256: "1891104d3cad9ad263c0ff01fc90f05f21350d939a1100e606577ea7afade5c0"
+      sha256: "ca298b4ef73d6f52334743912079f08c5711f9fb6d79867abd85f1fba5b2215c"
       reason: "self-hosted scanner rules/docs/negative test fixtures (8 text finding(s))"
     - path: packages/quickpack/src/config.zig
       sha256: "20a8e5a0f67a73f608479254d63a2fea198d769c6e98050494511ca8fa0e7f8d"
@@ -52,10 +52,10 @@ security:
       sha256: "4179e0f7231c7e6f65a4d1f85e7edd018a8e3ed1cdde275083ef517748882d56"
       reason: "self-hosted scanner rules/docs/negative test fixtures (4 text finding(s))"
     - path: packages/quickpack/src/tests.zig
-      sha256: "861bf673e5a939b5c09806f515847fe108983f1fa46aa31d130880945c255a87"
+      sha256: "337dae73342fbe13469e3a51c7bff75a5a5a4c4c295ccf3b789bb153824b3766"
       reason: "self-hosted scanner rules/docs/negative test fixtures (10 text finding(s))"
     - path: scripts/install-qpk.sh
-      sha256: "ff07ad54b597a5e7ac585f84cb6d6f73e6de9aa6c4c523ae5969c4a1f36df161"
+      sha256: "209f446fd71cad5c814fba89840a20f06d604d33df0640f22ca0f70e0fa75152"
       reason: "installer usage header comment (1 text finding(s))"
 
 scripts:

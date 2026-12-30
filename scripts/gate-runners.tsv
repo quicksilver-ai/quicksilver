@@ -74,6 +74,7 @@ scripts/test-qpk-device-profile.sh	ci:ci.yml:macos-ci:cpu,ci:ci.yml:quickpack-pr
 scripts/test-qpk-generation.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-global-store.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-graph.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-init-template.py	ci:ci.yml:macos-ci:cpu,ci:ci.yml:quickpack-projects-linux,ci:quicktok.yml:verify,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-inspect.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-installer-stop.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-installer.sh	ci:release-qpk.yml:stage	always	quickpack	-
@@ -102,6 +103,7 @@ scripts/test-qpk-target-lock-v4.sh	ci:ci.yml:quickpack-projects-linux,ci:release
 scripts/test-qpk-unknown-device-prompt.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-zig-build-cache.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qquant-cli.sh	ci:ci.yml:macos-ci:cpu	always	quickquant	-
+scripts/test-qsrv-check-abi.py	ci:ci.yml:macos-ci:cpu	always	quickserve	-
 scripts/test-qsrv-connections.py	ci:ci.yml:macos-ci:cpu	always	quickserve	-
 scripts/test-qsrv-install.py	ci:quicktok.yml:verify,ci:release-qpk.yml:stage	always	quickserve	-
 scripts/test-qsrv-kl-eval.py	ci:ci.yml:macos-ci:cpu	always	quickserve	-

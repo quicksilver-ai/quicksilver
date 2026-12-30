@@ -13,6 +13,8 @@ const global_store = @import("global_store.zig");
 const home_env_mod = @import("home_env.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const receipt_mod = @import("receipt.zig");
+const tools = @import("tools.zig");
+const zig_preflight = @import("zig_preflight.zig");
 const Allocator = std.mem.Allocator;
 
 /// Parse the project lock bytes already recovered and read by `Generation.open` or `Generation.openScanView`.
@@ -135,6 +137,98 @@ pub fn checkFingerprintInDir(
     return error.ResolutionDrift;
 }
 
+/// What shows that a lock section is as qpk wrote it. `resolution` covers quickpack.yaml, the build
+/// mode and the entries, so it proves the entries if it fits a quickpack.yaml.
+pub const Proof = enum {
+    /// The one on disk.
+    project,
+    /// The one of the last commit: only quickpack.yaml or its recipe files were edited since.
+    last_commit,
+    none,
+};
+
+/// Looks for a proof of `sec`. `m` is quickpack.yaml of the folder `project_dir`. Only an error that
+/// says nothing about the section is returned.
+pub fn proveSection(
+    a: Allocator,
+    io: std.Io,
+    sec: *const manifest.LockSection,
+    m: *manifest.Manifest,
+    project_dir: []const u8,
+    tool_env: tools.EnvLookup,
+) !Proof {
+    if (sec.resolution == null) return .none;
+    var dir = try fsopen.openDir(a, fsopen.CWD, project_dir, .{ .source = .typed, .max_bytes = 0 });
+    defer dir.close();
+    const on_disk = sec.checkFingerprintInDir(a, m, dir.fd, null) catch |err| switch (err) {
+        // A recipe file that is gone or not readable was edited too.
+        error.NotFound, error.NotRegular, error.TooLarge, error.PathEscape, error.InvalidAdapter => null,
+        else => return err,
+    };
+    if (on_disk != null) return .project;
+
+    const commit: LastCommit = .{ .a = a, .io = io, .project_dir = project_dir, .tool_env = tool_env };
+    const fits = commit.fits(sec) catch |err| switch (err) {
+        error.NotCommitted => false,
+        else => return err,
+    };
+    return if (fits) .last_commit else .none;
+}
+
+/// The files of a project as they are in the last commit.
+const LastCommit = struct {
+    a: Allocator,
+    io: std.Io,
+    project_dir: []const u8,
+    tool_env: tools.EnvLookup,
+
+    /// Whether `resolution` of `sec` fits quickpack.yaml. `NotCommitted` if the commit has no valid one.
+    fn fits(self: LastCommit, sec: *const manifest.LockSection) !bool {
+        const text = try self.read(manifest.MANIFEST_FILE, manifest.manifest_max_bytes);
+        defer self.a.free(text);
+        var m = manifest.Manifest.parseFromYaml(self.a, text) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.NotCommitted,
+        };
+        defer m.deinit();
+        const inputs = try manifest.LockSection.prepareInputs(&m, self);
+        const match = sec.matchFingerprint(self.a, &m, inputs) catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+            else => return error.NotCommitted,
+        };
+        return match != null;
+    }
+
+    /// `NotCommitted` without Git, without a commit, or if the commit has no such file of at most
+    /// `max_bytes`.
+    fn read(self: LastCommit, path: []const u8, max_bytes: usize) ![]u8 {
+        const object = try std.fmt.allocPrint(self.a, "HEAD:./{s}", .{path});
+        defer self.a.free(object);
+        const res = tools.run(self.a, self.io, .git_publish, .{
+            .git_dir = self.project_dir,
+            .git_args = &.{ "cat-file", "blob", object },
+            .stdout_cap_override = max_bytes,
+            // A partial clone would download a file that it does not have.
+            .extra_env = &.{.{ .key = "GIT_ALLOW_PROTOCOL", .value = "none" }},
+            .env_lookup = self.tool_env,
+        }) catch |err| switch (err) {
+            error.ToolNotFound, error.OutputTooLarge => return error.NotCommitted,
+            else => return err,
+        };
+        defer self.a.free(res.stderr);
+        if (res.status == .exited and res.status.exited == 0) return res.stdout;
+        self.a.free(res.stdout);
+        return error.NotCommitted;
+    }
+
+    pub fn recipeSha256(self: LastCommit, path: []const u8) ![64]u8 {
+        if (!manifest.isSafeSubdir(path)) return error.NotCommitted;
+        const bytes = try self.read(path, adapter.adapter_max_bytes);
+        defer self.a.free(bytes);
+        return fsopen.sha256BytesHex(bytes);
+    }
+};
+
 // Walk reverse edges breadth-first. The first route to the project is
 // shortest, and a visited slot cannot pull us around a cycle.
 fn reportSection(a: Allocator, sec: *const manifest.LockSection, entry: *const manifest.LockEntry, project: []const u8) !void {
@@ -172,7 +266,7 @@ fn buildInputs(
     e: *const manifest.LockEntry,
     pkg: *const store.Dir,
     triple: manifest.TargetTriple,
-) !?[64]u8 {
+) !?approval.Inputs {
     var pkg_m_opt = dep_manifest.installedManifest(a, pkg, e) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidTransitiveManifest,
@@ -266,17 +360,200 @@ pub fn recordBuildInputs(
         var opened_pkg = try opened_st.ok.openPackage(e.kind, e.name);
         defer opened_pkg.deinit(a);
         if (opened_pkg != .ok) return error.IoFailed;
-        re.build_inputs_sha256 = try buildInputs(a, io, &opened_st.ok, sec, m, e, &opened_pkg.ok, triple);
+        const inputs = try buildInputs(a, io, &opened_st.ok, sec, m, e, &opened_pkg.ok, triple) orelse continue;
+        re.build_inputs_sha256 = inputs.forEntry(re.machine != null).*;
     }
 }
 
+/// What this machine gives the builds of one run. It is read for the first build key, so a run without a
+/// build never looks for a compiler.
+pub const MachineSource = struct {
+    a: Allocator,
+    io: std.Io,
+    tool_env: tools.EnvLookup,
+    home_env: home_env_mod.HomeEnv,
+    /// The receipt of the store that is installed now.
+    installed: receipt_mod.Receipt,
+    now: ?approval.Machine = null,
+
+    pub fn deinit(self: *MachineSource) void {
+        if (self.now) |*m| m.deinit(self.a);
+        self.installed.deinit();
+    }
+
+    fn get(self: *MachineSource) !*const approval.Machine {
+        if (self.now == null) self.now = try machineNow(self.a, self.io, self.tool_env, self.home_env);
+        return &self.now.?;
+    }
+
+    /// What goes into the key of the package `name`.
+    pub fn forPackage(self: *MachineSource, a: Allocator, kind: manifest.DepKind, name: []const u8) !approval.Machine {
+        const recorded = if (self.installed.find(kind, name)) |e| (if (e.machine) |*m| m else null) else null;
+        return (try self.get()).forPackage(a, recorded);
+    }
+
+    /// The Xcode of the builds of this project, if there is none now. No build may run then: it would
+    /// silently use something else, or nothing.
+    pub fn goneXcode(self: *MachineSource) !?[]const u8 {
+        const now = try self.get();
+        for (self.installed.entries.items) |*e| if (e.machine) |*m| {
+            if (now.lacksXcodeOf(m)) return m.values.get(approval.Machine.XCODE).?;
+        };
+        return null;
+    }
+};
+
+/// What this machine gives a build now, and nothing else.
+pub fn machineNow(
+    a: Allocator,
+    io: std.Io,
+    tool_env: tools.EnvLookup,
+    home_env: home_env_mod.HomeEnv,
+) !approval.Machine {
+    var user = try tools.BuildShell.read(a, tool_env);
+    defer user.deinit(a);
+    const bin_dir = try home_env_mod.commandBinDirOptional(a, home_env);
+    defer if (bin_dir) |d| a.free(d);
+    var chain = zig_preflight.Toolchain.read(a, io, tool_env, bin_dir) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ToolchainUnreadable => {
+            std.debug.print("qpk: cannot read the compilers that a build uses; check `zig` on PATH, DEVELOPER_DIR and `xcode-select -p`\n", .{});
+            return error.IoFailed;
+        },
+    };
+    defer chain.deinit(a);
+    return approval.Machine.of(a, &user, &chain);
+}
+
 /// False if the files of `e` come from another build command than `inputs`.
-pub fn isBuiltFrom(receipt_opt: ?*const receipt_mod.Receipt, e: *const manifest.LockEntry, inputs: ?[64]u8) bool {
+pub fn isBuiltFrom(receipt_opt: ?*const receipt_mod.Receipt, e: *const manifest.LockEntry, inputs: ?approval.Inputs) bool {
     const want = inputs orelse return true;
     const rec = receipt_opt orelse return true;
     const re = rec.find(e.kind, e.name) orelse return true;
     const have = re.build_inputs_sha256 orelse return true;
-    return std.mem.eql(u8, &have, &want);
+    return std.mem.eql(u8, &have, want.forEntry(re.machine != null));
+}
+
+pub const MachineState = union(enum) {
+    same,
+    /// An older qpk wrote the receipt entry, so nobody knows what the machine gave.
+    unknown,
+    changed: approval.Machine.Change,
+};
+
+/// The one comparison of what the machine gave the build of `e` with what it gives now. A change does
+/// not make the installed files wrong: an install builds again, every other command only says it.
+pub fn machineState(receipt: *const receipt_mod.Receipt, e: *const manifest.LockEntry, now: *const approval.Machine) MachineState {
+    const re = receipt.find(e.kind, e.name) orelse return .same;
+    if (re.build_mode == .prebuilt) return .same;
+    const recorded = if (re.machine) |*m| m else return .unknown;
+    return if (now.changeSince(recorded)) |change| .{ .changed = change } else .same;
+}
+
+/// Says that `name` was built with something else. It never shows the value of a git setting.
+pub fn printMachineNote(cmd: []const u8, name: []const u8, change: approval.Machine.Change) void {
+    std.debug.print("{s}: note: '{s}' was built with another ", .{ cmd, name });
+    if (!std.mem.startsWith(u8, change.name, "git ")) {
+        std.debug.print("{s} (then: {f}, now: {f})", .{
+            change.name,
+            manifest.ScreenText{ .text = change.old orelse "none" },
+            manifest.ScreenText{ .text = change.new orelse "none" },
+        });
+    } else std.debug.print("setting '{f}'", .{manifest.ScreenText{ .text = change.name }});
+    std.debug.print("; run `qpk install` to build it again\n", .{});
+}
+
+/// For an install whose files all match the lock: `.stage` if a package must be built again because the
+/// machine gives something else. Without `may_build` the files stay, with a note.
+pub fn replayOnThisMachine(
+    a: Allocator,
+    io: std.Io,
+    sec: *const manifest.LockSection,
+    tool_env: tools.EnvLookup,
+    home_env: home_env_mod.HomeEnv,
+    may_build: bool,
+) !Replay {
+    var opened = try store.Store.openOptional(a, ".", .live);
+    defer opened.deinit(a);
+    if (opened != .ok) return .warm;
+    var receipt = try receipt_mod.Receipt.readOptionalFromStoreFd(a, opened.ok.fd);
+    defer receipt.deinit();
+    for (receipt.entries.items) |*re| {
+        if (re.build_mode == .built) break;
+    } else return .warm;
+    var now = try machineNow(a, io, tool_env, home_env);
+    defer now.deinit(a);
+    for (sec.entries.items) |*e| switch (machineState(&receipt, e, &now)) {
+        .same => {},
+        .unknown => if (may_build) return .stage,
+        .changed => |change| {
+            if (may_build) return .stage;
+            printMachineNote("qpk install", e.name, change);
+        },
+    };
+    return .warm;
+}
+
+test "error-path: machineNow, replayOnThisMachine, MachineSource.get, MachineSource.forPackage, MachineSource.goneXcode" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, io: std.Io) !void {
+            var env: std.StringHashMapUnmanaged([]const u8) = .empty;
+            defer env.deinit(a);
+            for ([_][2][]const u8{
+                .{ "PATH", "/nonexistent-bin" }, .{ "DEVELOPER_DIR", "/nonexistent-xcode" }, .{ "GIT_ALLOW_PROTOCOL", "https" },
+            }) |kv| try env.put(a, kv[0], kv[1]);
+            var receipt = receipt_mod.Receipt.init(a);
+            defer receipt.deinit();
+            var then = try machineNow(a, io, .fromMap(&env), .{});
+            defer then.deinit(a);
+            try then.putFmt(a, approval.Machine.ZIG, "sha256 abc", .{});
+            try then.putFmt(a, approval.Machine.XCODE, "17A1 /X", .{});
+            try receipt.upsert(.lib, "new", @splat('a'), @splat('b'), @splat('c'), &then);
+            try receipt.upsert(.lib, "old", @splat('a'), @splat('b'), @splat('c'), null);
+            var entry: manifest.LockEntry = .{
+                .name = @constCast("new"),
+                .kind = .lib,
+                .source = .path,
+                .resolved = @constCast("path:new"),
+                .sha256 = @constCast(""),
+                .built = true,
+            };
+
+            // The compilers of the receipt are gone here, which changes nothing for the installed build.
+            var gone = try machineNow(a, io, .fromMap(&env), .{});
+            defer gone.deinit(a);
+            try std.testing.expect(machineState(&receipt, &entry, &gone) == .same);
+
+            var source: MachineSource = .{ .a = a, .io = io, .tool_env = .fromMap(&env), .home_env = .{}, .installed = receipt_mod.Receipt.init(a) };
+            defer source.deinit();
+            try source.installed.upsert(.lib, "new", @splat('a'), @splat('b'), @splat('c'), &then);
+            try std.testing.expect(!(try source.get()).values.contains(approval.Machine.XCODE));
+            var installed = try source.forPackage(a, .lib, "new");
+            defer installed.deinit(a);
+            try std.testing.expect(installed.values.contains(approval.Machine.XCODE));
+            var never_built = try source.forPackage(a, .lib, "other");
+            defer never_built.deinit(a);
+            try std.testing.expect(!never_built.values.contains(approval.Machine.XCODE));
+            try std.testing.expectEqualStrings("17A1 /X", (try source.goneXcode()).?);
+
+            try env.put(a, "GIT_ALLOW_PROTOCOL", "file");
+            var other = try machineNow(a, io, .fromMap(&env), .{});
+            defer other.deinit(a);
+            try std.testing.expectEqualStrings("GIT_ALLOW_PROTOCOL", machineState(&receipt, &entry, &other).changed.name);
+            entry.name = @constCast("old");
+            try std.testing.expect(machineState(&receipt, &entry, &other) == .unknown);
+
+            const sec: manifest.LockSection = .{
+                .key = @constCast("cpu/macos/arm64"),
+                .backend = @constCast("cpu"),
+                .os = @constCast("macos"),
+                .arch = @constCast("arm64"),
+            };
+            try std.testing.expectEqual(Replay.warm, try replayOnThisMachine(a, io, &sec, .fromMap(&env), .{}, true));
+        }
+    }.body, .{std.testing.io});
+    try std.testing.expect(runs >= 2);
 }
 
 /// Derives whether `e` should be `built: true` via the single `manifest.deriveEntryBuilt`
@@ -292,8 +569,8 @@ pub fn checkEntryBuiltMatches(
     e: *const manifest.LockEntry,
     pkg: *const store.Dir,
     triple: manifest.TargetTriple,
-) !?[64]u8 {
-    const inputs = try buildInputs(a, io, st, sec, m_opt, e, pkg, triple);
+) !?approval.Inputs {
+    const inputs =try buildInputs(a, io, st, sec, m_opt, e, pkg, triple);
     const derived_built = manifest.deriveEntryBuilt(sec.buildMode(), inputs != null, false);
     if (e.built != derived_built) {
         std.debug.print(
@@ -617,12 +894,11 @@ test "error-path: replayPackageEdges" {
     try std.testing.expect(runs >= 2);
 }
 
-/// Decides whether `qpk verify` permits a resolved lock section with 0 entries.
-/// - Local projects allow 0 entries only when the manifest declares deps (all filtered out for this target);
-///   0-dep local projects keep returning `EmptyLockfile`.
-/// - Global installs (`-g`) allow a resolved 0-entry section (e.g. right after `qpk remove -g <last>`).
-pub fn allowEmptyVerifiedSection(has_resolution: bool, manifest_dep_count: usize, is_global: bool) bool {
-    return has_resolution and (manifest_dep_count > 0 or is_global);
+/// Decides whether `qpk verify` permits a lock section without packages. The project's file, whose
+/// fingerprint is the `resolution` of the section, must say that there are none: a project without
+/// dependencies, or one whose dependencies are all for other targets.
+pub fn allowEmptyVerifiedSection(has_resolution: bool, has_manifest: bool) bool {
+    return has_resolution and has_manifest;
 }
 
 /// Formats the actionable diagnostic printed when `preflight` detects on-disk store drift.
@@ -704,6 +980,157 @@ test "error-path: checkFingerprintInDir, preflightProject" {
     try std.testing.expectError(error.ResolutionDrift, checkFingerprintInDir(&lf, &m, triple, null, "qpk publish", project.fd));
 }
 
+test "a lock section is proven by quickpack.yaml on disk or in the last commit (#2077)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The project is in a folder of the repository, and another project is above it.
+    try tmp.dir.createDirPath(io, "app");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const app = try std.fmt.allocPrint(gpa, "{s}/app", .{root});
+    defer gpa.free(app);
+    const yaml = "package:\n  name: app\nlibs:\n  dep:\n    source: github\n    repo: acme/dep\n    adapter: dep.yaml\n";
+    const edited = yaml ++ "  more:\n    source: github\n    repo: acme/more\n";
+    const twice = yaml ++ "kernels:\n  dep:\n    source: path\n    path: ../dep\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = "package:\n  name: another-project\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/quickpack.yaml", .data = yaml });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/dep.yaml", .data = "one\n" });
+    // The section below is newer than the lock of each commit: `qpk lock` ran after it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/quickpack.lock", .data = "version: 5\nsections: {}\n" });
+
+    var sec = try manifest.LockSection.initCopy(gpa, "cpu/macos/arm64", "cpu", "macos", "arm64");
+    defer sec.deinit(gpa);
+    try sec.entries.append(gpa, .{
+        .name = try gpa.dupe(u8, "dep"),
+        .kind = .lib,
+        .source = .github,
+        .resolved = try gpa.dupe(u8, "git+https://github.com/acme/dep.git"),
+        .commit = try gpa.dupe(u8, "abababababababababababababababababababab"),
+        .base_identity_sha256 = try gpa.dupe(u8, manifest.BASE_INPUTS_PREFIX ++ "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        .sha256 = try gpa.dupe(u8, manifest.TREE_DIGEST_PREFIX ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+    });
+    const entry = &sec.entries.items[0];
+    try entry.addEdge(gpa, .{ .from = try gpa.dupe(u8, "root:app"), .want = try gpa.dupe(u8, "head") });
+    {
+        var m = try manifest.Manifest.parseFromYaml(gpa, yaml);
+        defer m.deinit();
+        var dir = try fsopen.openDir(gpa, fsopen.CWD, app, .{ .source = .typed, .max_bytes = 0 });
+        defer dir.close();
+        sec.resolution = try sec.fingerprint(gpa, &m, false, try manifest.LockSection.prepareInputsInDir(&m, dir.fd));
+    }
+
+    const Repo = struct {
+        root: []const u8,
+        app: []const u8,
+        sec: *const manifest.LockSection,
+
+        fn git(self: @This(), args: []const []const u8) !void {
+            try tools.runVoid(std.testing.allocator, std.testing.io, .git_untrusted_meta, .{ .git_dir = self.root, .git_args = args, .ceiling_dir = self.root });
+        }
+
+        fn commit(self: @This()) !void {
+            try self.git(&.{ "-c", "user.email=test@example.invalid", "-c", "user.name=fixture", "commit", "-qm", "state" });
+        }
+
+        fn expect(self: @This(), want: Proof, project_yaml: []const u8, tool_env: tools.EnvLookup) !void {
+            var m = try manifest.Manifest.parseFromYaml(std.testing.allocator, project_yaml);
+            defer m.deinit();
+            try std.testing.expectEqual(want, try proveSection(std.testing.allocator, std.testing.io, self.sec, &m, self.app, tool_env));
+        }
+    };
+    const repo: Repo = .{ .root = root, .app = app, .sec = &sec };
+
+    // Without a commit only the file on disk counts.
+    try repo.expect(.project, yaml, .{});
+    try repo.git(&.{ "init", "-q", "." });
+    try repo.expect(.none, edited, .{});
+
+    try repo.git(&.{ "add", "." });
+    try repo.commit();
+    try repo.expect(.last_commit, edited, .{});
+    // No git in this PATH.
+    try repo.expect(.none, edited, .{ .path_override = app });
+
+    // The recipe file of the commit counts, not the one on disk.
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/dep.yaml", .data = "two\n" });
+    try repo.expect(.last_commit, yaml, .{});
+    try tmp.dir.deleteFile(io, "app/dep.yaml");
+    try repo.expect(.last_commit, yaml, .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/dep.yaml", .data = "two\n" });
+
+    // A change in the lock fits neither file.
+    entry.commit.?[0] = 'c';
+    try repo.expect(.none, edited, .{});
+    entry.commit.?[0] = 'a';
+    sec.build_mode = .build;
+    try repo.expect(.none, edited, .{});
+    sec.build_mode = .no_build;
+    const resolution = sec.resolution;
+    sec.resolution = null;
+    try repo.expect(.none, yaml, .{});
+    sec.resolution = resolution;
+    try repo.expect(.last_commit, edited, .{});
+
+    // The last commit has another recipe file, no recipe file, or no valid quickpack.yaml.
+    try repo.git(&.{ "add", "." });
+    try repo.commit();
+    try repo.expect(.none, edited, .{});
+    try repo.git(&.{ "rm", "-q", "--cached", "app/dep.yaml" });
+    try repo.commit();
+    try repo.expect(.none, edited, .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/dep.yaml", .data = "one\n" });
+    for ([_][]const u8{ twice, "package: [\n" }) |bad| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "app/quickpack.yaml", .data = bad });
+        try repo.git(&.{ "add", "." });
+        try repo.commit();
+        try repo.expect(.none, edited, .{});
+    }
+}
+
+test "error-path: proveSection, LastCommit.fits, LastCommit.read, LastCommit.recipeSha256" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const yaml = "libs:\n  dep:\n    source: path\n    path: ../dep\n    adapter: dep.yaml\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = yaml });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dep.yaml", .data = "one\n" });
+    try tools.runVoid(gpa, io, .git_untrusted_meta, .{ .git_args = &.{ "init", "-q", root }, .ceiling_dir = root });
+    try tools.runVoid(gpa, io, .git_untrusted_meta, .{ .git_dir = root, .git_args = &.{ "add", "." }, .ceiling_dir = root });
+    try tools.runVoid(gpa, io, .git_untrusted_meta, .{
+        .git_dir = root,
+        .git_args = &.{ "-c", "user.email=test@example.invalid", "-c", "user.name=fixture", "commit", "-qm", "state" },
+        .ceiling_dir = root,
+    });
+    var sec = try manifest.LockSection.initCopy(gpa, "cpu/macos/arm64", "cpu", "macos", "arm64");
+    defer sec.deinit(gpa);
+    var committed = try manifest.Manifest.parseFromYaml(gpa, yaml);
+    defer committed.deinit();
+    const commit: LastCommit = .{ .a = gpa, .io = io, .project_dir = root, .tool_env = .{} };
+    sec.resolution = try sec.fingerprint(gpa, &committed, false, try manifest.LockSection.prepareInputs(&committed, commit));
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, dir: []const u8, section: *const manifest.LockSection) !void {
+            var m = try manifest.Manifest.parseFromYaml(a, "package:\n  name: edited\n");
+            defer m.deinit();
+            try std.testing.expectEqual(Proof.last_commit, try proveSection(a, std.testing.io, section, &m, dir, .{}));
+            const last: LastCommit = .{ .a = a, .io = std.testing.io, .project_dir = dir, .tool_env = .{} };
+            try std.testing.expect(try LastCommit.fits(last, section));
+            const text = try LastCommit.read(last, "dep.yaml", 4);
+            defer a.free(text);
+            try std.testing.expectEqualStrings("one\n", text);
+            try std.testing.expectEqualStrings(&fsopen.sha256BytesHex(text), &try LastCommit.recipeSha256(last, "dep.yaml"));
+            try std.testing.expectError(error.NotCommitted, LastCommit.recipeSha256(last, "../dep.yaml"));
+        }
+    }.body, .{ root, &sec });
+    try std.testing.expect(runs >= 2);
+}
+
 test "error-path: checkEntryBuiltMatches, recordBuildInputs" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
@@ -756,7 +1183,7 @@ test "error-path: checkEntryBuiltMatches, recordBuildInputs" {
             // The receipt of a build with this command fits; one of another command does not.
             var rec = receipt_mod.Receipt.init(a);
             defer rec.deinit();
-            try rec.upsert(.lib, "demo", @splat('a'), @splat('b'), @splat('c'));
+            try rec.upsert(.lib, "demo", @splat('a'), @splat('b'), @splat('c'), &.{});
             try std.testing.expect(isBuiltFrom(&rec, &ok_entry, got));
             var entries = [_]manifest.LockEntry{ok_entry};
             sec.entries = .fromOwnedSlice(&entries);

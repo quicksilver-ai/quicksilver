@@ -10,6 +10,7 @@
 //!   and common Zig/OS/editor ignores. When `.gitignore` already exists as a regular file, reads
 //!   and merges before creating `quickpack.yaml` or `.quickpack/`, preserves existing bytes, file
 //!   mode, and line endings (CRLF or LF), and appends only missing Quickpack entries.
+//! - With `--template`, writes the files of one of `TEMPLATES` instead of the bare `quickpack.yaml`.
 //! - Refuses symlinks, non-regular files, and oversized `.gitignore` fail-closed via `fsopen`.
 
 const std = @import("std");
@@ -164,6 +165,107 @@ pub fn renderInitManifestAlloc(allocator: Allocator, pkg_name: []const u8) ![]u8
     const base_yaml = try m.fileTextAlloc(allocator);
     defer allocator.free(base_yaml);
     return std.fmt.allocPrint(allocator, "{s}{s}", .{ base_yaml, INIT_TEMPLATE_COMMENTS });
+}
+
+/// One file that `qpk init` writes. `path` is relative to the project folder.
+pub const ProjectFile = struct {
+    path: []const u8,
+    text: []const u8,
+};
+
+pub const Template = struct {
+    name: []const u8,
+    summary: []const u8,
+    /// With `@…@` placeholders, which `renderTemplate` fills in.
+    files: []const ProjectFile,
+};
+
+pub const TEMPLATES = [_]Template{
+    .{
+        .name = "model-zig",
+        .summary = "A model engine for qsrv, in Zig. It repeats the prompt until you add your model.",
+        .files = &.{
+            .{ .path = manifest.MANIFEST_FILE, .text = @embedFile("templates/model-zig/quickpack.yaml.tmpl") },
+            .{ .path = "build.zig", .text = @embedFile("templates/model-zig/build.zig.tmpl") },
+            .{ .path = "build.zig.zon", .text = @embedFile("templates/model-zig/build.zig.zon.tmpl") },
+            .{ .path = "src/engine.zig", .text = @embedFile("templates/model-zig/src/engine.zig.tmpl") },
+            .{ .path = "src/model.zig", .text = @embedFile("templates/model-zig/src/model.zig.tmpl") },
+            .{ .path = "model/config.json", .text = @embedFile("templates/model-zig/model/config.json.tmpl") },
+            .{ .path = "model/tokenizer.json", .text = @embedFile("templates/model-zig/model/tokenizer.json.tmpl") },
+            .{ .path = "model/chat_template.jinja", .text = @embedFile("templates/model-zig/model/chat_template.jinja.tmpl") },
+            .{ .path = "recipes/metal/default.yaml", .text = @embedFile("templates/model-zig/recipes/metal/default.yaml.tmpl") },
+        },
+    },
+};
+
+/// The quicksilver archive that the templates build with. A commit cannot name its own hash, so this is an older
+/// commit. `scripts/test-qpk-init-template.py` builds each template with it, and requires that it contains the
+/// previous qpk release. So the pull request with a new qpk version moves it.
+const TEMPLATE_QUICKSILVER_COMMIT = "9ea0f1ac8425b1f402407a0813ba8ee455a05d7b";
+const TEMPLATE_QUICKSILVER_HASH = "quicksilver-0.1.0-v3PSMwCVLwOlhePLxq7CSc7bYXXOtcQpsxMEMZKOsHJG";
+
+pub fn findTemplate(name: []const u8) ?*const Template {
+    for (&TEMPLATES) |*t| {
+        if (std.mem.eql(u8, t.name, name)) return t;
+    }
+    return null;
+}
+
+/// `pkg_name` as a name that Zig accepts in `build.zig.zon`: an identifier of at most 32 bytes.
+pub fn zigPackageName(arena: Allocator, pkg_name: []const u8) Allocator.Error![]const u8 {
+    const max_len = 32;
+    const out = try std.fmt.allocPrint(arena, "_{s}", .{pkg_name[0..@min(pkg_name.len, max_len - 1)]});
+    for (out) |*c| {
+        if (!std.ascii.isAlphanumeric(c.*)) c.* = '_';
+    }
+    const plain = out[1..];
+    if (plain.len == 0 or std.ascii.isDigit(plain[0]) or std.mem.eql(u8, plain, "_") or std.zig.Token.getKeyword(plain) != null) return out;
+    return plain;
+}
+
+/// The fingerprint that Zig checks in `build.zig.zon`: the CRC-32 of the name above a random number, which is not 0 or all ones.
+fn zigFingerprint(zig_name: []const u8, random: u32) u64 {
+    const id = std.math.clamp(random, 1, std.math.maxInt(u32) - 1);
+    return (@as(u64, std.hash.Crc32.hash(zig_name)) << 32) | id;
+}
+
+/// The files of `template` for the package `pkg_name`. `arena` owns them.
+pub fn renderTemplate(arena: Allocator, template: *const Template, pkg_name: []const u8, random: u32) (Allocator.Error || error{InvalidName})![]const ProjectFile {
+    if (!manifest.isSafeName(pkg_name)) return error.InvalidName;
+    const zig_name = try zigPackageName(arena, pkg_name);
+    const values = [_][2][]const u8{
+        .{ "@NAME@", pkg_name },
+        .{ "@IDENT@", zig_name },
+        .{ "@FINGERPRINT@", try std.fmt.allocPrint(arena, "0x{x:0>16}", .{zigFingerprint(zig_name, random)}) },
+        .{ "@QUICKSILVER_COMMIT@", TEMPLATE_QUICKSILVER_COMMIT },
+        .{ "@QUICKSILVER_HASH@", TEMPLATE_QUICKSILVER_HASH },
+    };
+    const files = try arena.alloc(ProjectFile, template.files.len);
+    for (files, template.files) |*out, in| {
+        out.* = in;
+        for (values) |v| out.text = try std.mem.replaceOwned(u8, arena, out.text, v[0], v[1]);
+    }
+    return files;
+}
+
+/// Refuses a target that exists, unless `force` replaces it. A link, also as a folder on the way, is always refused.
+pub fn checkTarget(allocator: Allocator, dir_fd: fsopen.Fd, path: []const u8, force: bool) (fsopen.Error || error{AlreadyExists})!void {
+    const st = try fsopen.statAnyOptional(allocator, dir_fd, path, .{ .source = .project, .max_bytes = 0 }) orelse return;
+    switch (st.kind) {
+        .file => if (!force) return error.AlreadyExists,
+        .symlink => return error.IsSymlink,
+        else => return error.NotRegular,
+    }
+}
+
+/// Writes a file that `checkTarget` allowed, and the folders above it. Without `force` it never replaces a file.
+pub fn writeProjectFile(allocator: Allocator, dir_fd: fsopen.Fd, file: ProjectFile, force: bool) (fsopen.Error || error{AlreadyExists})!void {
+    var parent: ?fsopen.Dir = if (std.fs.path.dirname(file.path)) |dir| try fsopen.makeDirBeneath(allocator, dir_fd, dir, .{ .source = .project, .max_bytes = 0 }) else null;
+    defer if (parent) |*p| p.close();
+    const parent_fd = if (parent) |p| p.fd else dir_fd;
+    const name = std.fs.path.basename(file.path);
+    if (force) return fsopen.replaceFile(allocator, parent_fd, name, file.text, .{ .source = .project, .max_bytes = 0 });
+    if (!try fsopen.createNewFile(allocator, parent_fd, name, file.text)) return error.AlreadyExists;
 }
 
 fn normalizeGitignorePattern(raw_line: []const u8) ?[]const u8 {
@@ -450,6 +552,72 @@ test "project_init: prepareGitignore and commitGitignore preserve mode, fail on 
     const victim_bytes = try fsopen.readAlloc(a, dir.fd, "victim.txt", .{ .source = .project, .max_bytes = 64 });
     defer a.free(victim_bytes);
     try std.testing.expectEqualStrings("keep\n", victim_bytes);
+}
+
+test "project_init: every template renders a valid manifest with no placeholder left" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (&TEMPLATES) |*t| {
+        try std.testing.expectEqual(t, findTemplate(t.name).?);
+        for ([_][]const u8{ "my-model", "3d", "123", "true" }) |name| {
+            const files = try renderTemplate(arena, t, name, 7);
+            for (files) |f| {
+                // `@IDENT@` is a placeholder; `@import` and `@"name"` are Zig.
+                for (f.text, 0..) |c, at| {
+                    if (c == '@' and at + 1 < f.text.len) try std.testing.expect(!std.ascii.isUpper(f.text[at + 1]));
+                }
+            }
+            try std.testing.expectEqualStrings(manifest.MANIFEST_FILE, files[0].path);
+            var parsed = try manifest.Manifest.parseFromYaml(std.testing.allocator, files[0].text);
+            defer parsed.deinit();
+            try std.testing.expectEqualStrings(name, parsed.name);
+        }
+        try std.testing.expectError(error.InvalidName, renderTemplate(arena, t, "a/b", 7));
+    }
+    try std.testing.expect(findTemplate("model") == null);
+}
+
+test "project_init: zigPackageName and zigFingerprint follow the rules of build.zig.zon" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const long: [64]u8 = @splat('a');
+    for ([_][2][]const u8{
+        .{ "my-model", "my_model" },
+        .{ "a.b", "a_b" },
+        .{ "3d", "_3d" },
+        .{ "test", "_test" },
+        .{ "_", "__" },
+        .{ &long, long[0..31] },
+    }) |case| try std.testing.expectEqualStrings(case[1], try zigPackageName(arena, case[0]));
+
+    // The fingerprints of packages that Zig itself checks.
+    try std.testing.expectEqual(@as(u64, 0x3a344195933af2cb), zigFingerprint("quickengine", 0x933af2cb));
+    try std.testing.expectEqual(@as(u64, 0xfdc7434333d273bf), zigFingerprint("quicksilver", 0x33d273bf));
+    try std.testing.expectEqual(@as(u32, 1), @as(u32, @truncate(zigFingerprint("a", 0))));
+    try std.testing.expectEqual(@as(u32, 0xffff_fffe), @as(u32, @truncate(zigFingerprint("a", 0xffff_ffff))));
+}
+
+test "error-path: zigPackageName, renderTemplate, checkTarget, writeProjectFile" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir = try fsopen.openDir(std.testing.allocator, tmp.dir.handle, ".", .{ .source = .typed, .max_bytes = 0 });
+    defer dir.close();
+    _ = try qsgate.run(struct {
+        fn body(fa: Allocator, dir_fd: fsopen.Fd) !void {
+            var arena_state = std.heap.ArenaAllocator.init(fa);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            _ = try zigPackageName(arena, "my-model");
+            const files = try renderTemplate(arena, &TEMPLATES[0], "my-model", 7);
+            try checkTarget(fa, dir_fd, files[3].path, true);
+            try writeProjectFile(fa, dir_fd, files[3], true);
+        }
+    }.body, .{dir.fd});
+    const again: ProjectFile = .{ .path = "src/engine.zig", .text = "mine\n" };
+    try std.testing.expectError(error.AlreadyExists, checkTarget(std.testing.allocator, dir.fd, again.path, false));
+    try std.testing.expectError(error.AlreadyExists, writeProjectFile(std.testing.allocator, dir.fd, again, false));
 }
 
 test "error-path: deriveDefaultPackageNameAlloc, resolvePackageNameAlloc, renderInitManifestAlloc, mergeExistingGitignoreAlloc, inspectGitignore, prepareGitignore, commitGitignore" {

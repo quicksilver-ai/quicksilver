@@ -7,7 +7,7 @@
 # - Earlier-v4 per-device locks refused by readers / --frozen and rewritten by writers with R1 notice
 # - Selection without .quickpack/ and fail-closed NoSectionForBackend on missing triple
 # - Legacy v1/v2/v3 lockfiles fail closed with LegacyLockfile
-# - Build permit qpk-build-v4 binds (backend, os, arch) section_key + identity
+# - Build permit qpk-build-v5 binds (backend, os, arch) section_key + identity
 # - Concise one-line device/backend/target summary on stderr
 set -euo pipefail
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
@@ -464,7 +464,7 @@ YAML
 )
 echo "PASS T5: legacy v1/v2/v3 locks fail closed with LegacyLockfile and qpk lock migrates to v4"
 
-# ── Test 6 (#953 §7.9): Build permit qpk-build-v4 survives same-triple write, revokes across triple/cmd ──
+# ── Test 6 (#953 §7.9): Build permit qpk-build-v5 survives same-triple write, revokes across triple/cmd ──
 mkdir -p "$work/t6-permit"
 make_pkg "$work/pkgs/buildable" "buildable" ""
 cat > "$work/t6-permit/quickpack.yaml" <<YAML
@@ -507,7 +507,7 @@ PY
   expect_fail "$qpk" install --allow-builds --device "$work/profiles/apple10.yaml"
   grep -Fq "BuildApprovalRequired" "$work/cmd.log"
 )
-echo "PASS T6: build permit qpk-build-v4 survives same-triple lock write and revokes across triple or build-cmd change"
+echo "PASS T6: build permit qpk-build-v5 survives same-triple lock write and revokes across triple or build-cmd change"
 
 # ── Test 7 (F4): Changing device_id/hostname does NOT alter section fingerprint ──
 cat > "$work/profiles/apple9-host-b.yaml" <<'YAML'

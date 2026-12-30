@@ -107,6 +107,21 @@ const CUDA_SM90_YAML =
     \\
 ;
 
+test "recipes (#2215): the mismatch reason of a number names the wanted and the found value" {
+    const gpa = std.testing.allocator;
+    const Row = struct { target: qd.TargetSpec, device: qd.MatchProfile, want: []const u8 };
+    const rows = [_]Row{
+        .{ .target = .{ .memory_gb = 16 }, .device = .{ .memory_gb = 8 }, .want = "memory_gb mismatch: recipe wants 16, device has 8" },
+        .{ .target = .{ .memory_gb = 16 }, .device = .{}, .want = "memory_gb unknown: recipe wants 16, device value not reported" },
+        .{ .target = .{ .chip = "NVIDIA RTX 5090" }, .device = .{}, .want = "chip: chip mismatch (NVIDIA RTX 5090)" },
+    };
+    for (rows) |row| {
+        const reason = try qs.recipes.formatMismatchReasonAlloc(gpa, &qd.devmatch.accepts(&row.device, &row.target));
+        defer gpa.free(reason);
+        try std.testing.expectEqualStrings(row.want, reason);
+    }
+}
+
 test "S4 T1 & T2 & T9: recipe sets context on matching device only, flags beat recipe, settings_json stays empty, R6 no-match root mismatches, canonical startup line lists variants" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -1762,7 +1777,7 @@ test "S5 (#825): every shipped recipe in recipes/<backend>/ loads in qsrv with p
     var conflict: qd.devmatch.SealConflict = undefined;
     var rset = try qs.recipes.loadServeRecipeSet(gpa, io, null, repo_root, &conflict);
     defer rset.deinit(gpa);
-    try std.testing.expectEqual(@as(usize, 6), rset.recipes.len);
+    try std.testing.expectEqual(@as(usize, 9), rset.recipes.len);
     // All legacy top-level schema-1 files and recipes/adapters/ are moved away -> 0 skipped entries.
     try std.testing.expectEqual(@as(usize, 0), rset.skipped.len);
 
@@ -1902,6 +1917,96 @@ test "S5 (#825): every shipped recipe in recipes/<backend>/ loads in qsrv with p
         try std.testing.expectEqual(@as(usize, 1), res.chain.len);
         try std.testing.expectEqualStrings("cuda/sm86-rtx-3090", res.chain[0].name);
         try std.testing.expectEqualStrings("", res.options_json);
+
+        // 4b. NVIDIA RTX 5090 (sm_120, x86_64 discrete) -> [cuda/sm120-rtx-5090].
+        {
+            var rtx5090 = try qd.testProfile(gpa, .{
+                .name = "nvidia-rtx-5090",
+                .device_id = "nvidia-rtx-5090",
+                .chip = "NVIDIA RTX 5090",
+                .vendor = qd.Vendor.nvidia,
+                .arch = qd.Arch.x86_64,
+                .os = qd.Os.linux,
+                .gpu_family = "sm_120",
+                .vram_gb = @as(u32, 32),
+                .unified_memory = false,
+                .endpoints = @as([]const []const u8, &.{"cuda"}),
+                .features = @as([]const []const u8, &.{ "fp4", "fp8", "bf16", "int8", "tma", "tensor_cores", "flash_attn" }),
+            }, .host);
+            defer rtx5090.deinit(gpa);
+
+            var r5090_diag: qs.recipes.Diagnostic = .{};
+            var r5090 = try qs.recipes.resolveServeConfig(gpa, .{
+                .device = &rtx5090,
+                .backend = "cuda",
+                .backend_rule = "single_device",
+                .set = &rset,
+            }, &r5090_diag);
+            defer r5090.deinit(gpa);
+            try std.testing.expectEqual(qd.ChainRule.matched, r5090.chain_rule);
+            try std.testing.expectEqual(@as(usize, 1), r5090.chain.len);
+            try std.testing.expectEqualStrings("cuda/sm120-rtx-5090", r5090.chain[0].name);
+        }
+
+        // 4c. NVIDIA GB10 DGX Spark (sm_121, arm64 unified) -> [cuda/sm121-gb10].
+        {
+            var gb10 = try qd.testProfile(gpa, .{
+                .name = "nvidia-gb10",
+                .device_id = "nvidia-gb10",
+                .chip = "NVIDIA GB10",
+                .vendor = qd.Vendor.nvidia,
+                .arch = qd.Arch.arm64,
+                .os = qd.Os.linux,
+                .gpu_family = "sm_121",
+                .vram_gb = @as(u32, 128),
+                .unified_memory = true,
+                .endpoints = @as([]const []const u8, &.{"cuda"}),
+                .features = @as([]const []const u8, &.{ "fp4", "fp8", "bf16", "int8", "tma", "tensor_cores", "flash_attn" }),
+            }, .host);
+            defer gb10.deinit(gpa);
+
+            var gb10_diag: qs.recipes.Diagnostic = .{};
+            var rgb10 = try qs.recipes.resolveServeConfig(gpa, .{
+                .device = &gb10,
+                .backend = "cuda",
+                .backend_rule = "single_device",
+                .set = &rset,
+            }, &gb10_diag);
+            defer rgb10.deinit(gpa);
+            try std.testing.expectEqual(qd.ChainRule.matched, rgb10.chain_rule);
+            try std.testing.expectEqual(@as(usize, 1), rgb10.chain.len);
+            try std.testing.expectEqualStrings("cuda/sm121-gb10", rgb10.chain[0].name);
+        }
+
+        // 4d. NVIDIA RTX PRO 6000 Blackwell (sm_120, x86_64 discrete 96 GiB) -> [cuda/sm120-rtx-pro-6000].
+        {
+            var rtx6000 = try qd.testProfile(gpa, .{
+                .name = "nvidia-rtx-pro-6000",
+                .device_id = "nvidia-rtx-pro-6000",
+                .chip = "NVIDIA RTX PRO 6000 Blackwell",
+                .vendor = qd.Vendor.nvidia,
+                .arch = qd.Arch.x86_64,
+                .os = qd.Os.linux,
+                .gpu_family = "sm_120",
+                .vram_gb = @as(u32, 96),
+                .unified_memory = false,
+                .endpoints = @as([]const []const u8, &.{"cuda"}),
+                .features = @as([]const []const u8, &.{ "fp4", "fp8", "bf16", "int8", "tma", "tensor_cores", "flash_attn" }),
+            }, .host);
+            defer rtx6000.deinit(gpa);
+
+            var r6000_diag: qs.recipes.Diagnostic = .{};
+            var r6000 = try qs.recipes.resolveServeConfig(gpa, .{
+                .device = &rtx6000,
+                .backend = "cuda",
+                .backend_rule = "single_device",
+                .set = &rset,
+            }, &r6000_diag);
+            defer r6000.deinit(gpa);
+            try std.testing.expectEqual(qd.ChainRule.matched, r6000.chain_rule);
+            try std.testing.expectEqual(@as(usize, 1), r6000.chain.len);
+            try std.testing.expectEqualStrings("cuda/sm120-rtx-pro-6000", r6000.chain[0].name);
+        }
 
         // Recipe parser refuses serve.engine_options.cuda_rms_threads naming the option.
         var rdiag: qs.recipes.Diagnostic = .{};
@@ -2311,6 +2416,26 @@ test "#1028: qsrv memory budget precedence, narrow-only device alloc_ceiling cla
         try qs.recipes.formatStartupLine(gpa, &aw.writer, &res_clamp);
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "clamped from 500000 MiB to device alloc_ceiling") != null);
     }
+
+    // 4. The hint for a model that does not fit names what set the limit, and an option only if raising it helps.
+    const machine = "This is the most that this machine can give a model. Use a smaller model or a smaller --context.";
+    for ([_]struct { set: *const qd.RecipeSet, env_mb: ?u64 = null, flag_mb: ?u64 = null, hint: []const u8 }{
+        .{ .set = &empty_set, .hint = machine },
+        .{ .set = &rset, .flag_mb = 500000, .hint = machine },
+        .{ .set = &rset, .env_mb = 32768, .flag_mb = 16384, .hint = "--memory-budget-mb set this limit. Raise it, or use a smaller model or a smaller --context." },
+        .{ .set = &rset, .env_mb = 32768, .hint = "QSRV_MEMORY_BUDGET_MB set this limit. Raise it, or use a smaller model or a smaller --context." },
+        .{ .set = &rset, .hint = "The recipe set this limit. Use a smaller model or a smaller --context." },
+    }) |case| {
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &mac512,
+            .backend = "metal",
+            .set = case.set,
+            .env_memory_budget_mb = case.env_mb,
+            .flags = .{ .memory_budget_mb = case.flag_mb },
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqualStrings(case.hint, res.memoryBudgetHint());
+    }
 }
 
 test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a terminal, explicit name/path, and no persistence" {
@@ -2447,6 +2572,37 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
         }, null);
         defer res2.deinit(gpa);
         try std.testing.expectEqualStrings("alpha_w", res2.package_name.?);
+    }
+
+    // `alpha_w` belongs to the pack `qwen4_hint8`, for example as its table: no choice is left.
+    {
+        const entry =
+            \\        kind: weights
+            \\        source: path
+            \\        resolved: path:x
+            \\        base_identity_sha256: "qpk-base-inputs-v1:1111111111111111111111111111111111111111111111111111111111111111"
+            \\        prepared_sha256: "sha256-tree-v2:2222222222222222222222222222222222222222222222222222222222222222"
+            \\        edges:
+            \\          - want: head
+            \\            from:
+        ;
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "proj/quickpack.lock",
+            .data = "version: 5\nsections:\n  cpu/macos/arm64:\n    backend: cpu\n    os: macos\n    arch: arm64\n    build_mode: no-build\n    resolution: null\n    packages:\n" ++
+                "      alpha_w:\n        install_path: .quickpack/weights/alpha_w\n" ++ entry ++ " qwen4_hint8\n" ++
+                "      qwen4_hint8:\n        install_path: .quickpack/weights/qwen4_hint8\n" ++ entry ++ " \"root:app\"\n",
+        });
+        var diag: qs.recipes.Diagnostic = .{};
+        var res = qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = proj_dir,
+            .model_arg = null,
+            .picker = null,
+        }, &diag) catch |err| {
+            std.debug.print("{s}\n", .{diag.message()});
+            return err;
+        };
+        defer res.deinit(gpa);
+        try std.testing.expectEqualStrings("qwen4_hint8", res.package_name.?);
     }
 
     // Explicit bare package name resolves from .quickpack/weights/; unknown bare name fails closed naming found packs.

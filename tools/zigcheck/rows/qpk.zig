@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Row family `qpk` (QPK-1, QPK-4, QPK-TARGET-1, QPK-LOCK-1, QPK-LOCK-2, QPK-LOCK-3, QPK-STORE-1, QPK-STORE-2, QPK-STORE-3, QPK-STORE-4, QPK-STORE-5, QPK-REUSE-1, QPK-ARGV-1, QPK-CMD-1, QPK-MANIFEST-1, QPK-MANIFEST-2, QPK-MANIFEST-3, QPK-PKG-MANIFEST-1, QPK-PKG-MANIFEST-2) and its tests.
+//! Row family `qpk` (QPK-1, QPK-4, QPK-TARGET-1, QPK-LOCK-1, QPK-LOCK-2, QPK-LOCK-3, QPK-STORE-1, QPK-STORE-2, QPK-STORE-3, QPK-STORE-4, QPK-STORE-5, QPK-REUSE-1, QPK-ARGV-1, QPK-BUILD-ENV-1, QPK-CMD-1, QPK-MANIFEST-1, QPK-MANIFEST-2, QPK-MANIFEST-3, QPK-MANIFEST-4, QPK-PKG-MANIFEST-1, QPK-PKG-MANIFEST-2) and its tests.
 
 const root = @import("../root.zig");
 const Row = root.Row;
@@ -21,6 +21,7 @@ pub const rows = [_]Row{
                     "sparse-checkout",
                     "update-ref",
                     "ls-tree",
+                    "rev-list",
                 },
                 .verify_owners = &.{
                     .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "verifyCheckout" },
@@ -421,7 +422,7 @@ pub const rows = [_]Row{
             .{ .path = "packages/quickpack/src/activation.zig", .decl = "moveStoreFolder" },
             .{ .path = "packages/quickpack/src/activation.zig", .decl = "StorePlace" },
             .{ .path = "packages/quickpack/src/activation.zig", .decl = "StorePlace.trade" },
-            .{ .path = "packages/quickpack/src/activation.zig", .decl = "StorePlace.look" },
+            .{ .path = "packages/quickpack/src/activation.zig", .decl = "StorePlace.goBack" },
         },
         .allow = &.{
             .{
@@ -552,7 +553,7 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "SPEC_TABLE" },
                 .name = "minimal",
-                .count = 5,
+                .count = 6,
                 .reason = "EnvPolicy.minimal enum value in child-process tool table",
                 .remover = "none: unrelated enum tag in tools.zig",
             },
@@ -580,7 +581,7 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "run" },
                 .name = "argv",
-                .count = 34,
+                .count = 36,
                 .reason = "child-process spawn argv builder in single subprocess owner tools.zig (TL-1)",
                 .remover = "none: subprocess spawner owned by TL-1",
             },
@@ -638,20 +639,12 @@ pub const rows = [_]Row{
         .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "writeManifestTracked" }} } },
     },
     // #2054: nobody replaces `quickpack.yaml` past `manifest_edit.write`. `createNewFile` is free: it
-    // never touches a file that exists.
+    // never touches a file that exists. `qpk init --force` is the exception: see QPK-MANIFEST-4.
     .{
         .id = "QPK-MANIFEST-3",
         .added_by = "manifest-edit-2054",
         .scope = &.{"packages/quickpack/"},
         .include_tests = false,
-        .allow = &.{
-            .{
-                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdInit" },
-                .name = "replaceFile",
-                .reason = "`qpk init --force`: the person asks for a new file",
-                .remover = "none: there is no text to keep",
-            },
-        },
         .rule = .{ .no_call_with_arg = .{
             .callees = &.{
                 .{ .name = "replaceFile", .arg_index = 2 },
@@ -661,6 +654,41 @@ pub const rows = [_]Row{
             },
             .arg_names = &.{ "MANIFEST_FILE", "quickpack.yaml" },
         } },
+    },
+    // #2145: `writeProjectFile` can replace `quickpack.yaml`, and QPK-MANIFEST-3 does not see it, because the path is
+    // a variable. Only `qpk init` calls it, where the person asks for new files with `--force`.
+    .{
+        .id = "QPK-MANIFEST-4",
+        .added_by = "init-template-2145",
+        .scope = &.{"packages/quickpack/"},
+        .include_tests = false,
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/project_init.zig", .decl = "writeProjectFile" },
+            .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdInit" },
+        },
+        .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "writeProjectFile" }} } },
+    },
+    // The build key covers `BuildShell`, so a build gets the user's environment only from there. One read
+    // more in `buildEnv` would be a value that changes a build without a new approval. The scope is one
+    // file, because only `tools.zig` makes the environment of a program.
+    .{
+        .id = "QPK-BUILD-ENV-1",
+        .added_by = "build-key-v5",
+        .scope = &.{"packages/quickpack/src/tools.zig"},
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/tools.zig", .decl = "Args" },
+            .{ .path = "packages/quickpack/src/tools.zig", .decl = "buildChildEnv" },
+            .{ .path = "packages/quickpack/src/tools.zig", .decl = "isToolAvailable" },
+            .{ .path = "packages/quickpack/src/tools.zig", .decl = "run" },
+        },
+        .allow = &.{.{
+            .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "buildEnv" },
+            .name = "env_lookup",
+            .reason = "hands the user's environment to BuildShell.read, which the build key covers",
+            .remover = "none: the one read",
+        }},
+        .include_tests = false,
+        .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "env_lookup" }} } },
     },
     // #2041: the raw text of a command stays in `manifest.zig`. Everybody else prints the view with `{f}`.
     .{
@@ -783,6 +811,29 @@ pub const rows = [_]Row{
         },
     },
 };
+
+test "QPK-BUILD-ENV-1: a build reads the user's environment once" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const NO_ALLOW = @import("../tests.zig").NO_ALLOW;
+    const a = std.testing.allocator;
+    const row = for (zc.table.rows) |r| {
+        if (std.mem.eql(u8, r.id, "QPK-BUILD-ENV-1")) break r;
+    } else return error.MissingRow;
+    const only = [_]zc.Row{row};
+    for ([_][]const u8{
+        "fn buildEnv(args: anytype) void { read(args.env_lookup); }\n",
+        "fn buildEnv(args: anytype) void { read(args.env_lookup); put(args.env_lookup.get(\"CC\")); }\n",
+        "fn helper(args: anytype) void { put(args.env_lookup.get(\"CC\")); }\n",
+    }, [_]usize{ 0, 1, 1 }) |src, want| {
+        var st = try zc.rules.RunState.init(a, &only, NO_ALLOW);
+        defer st.deinit(a);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        try zc.rules.checkBytes(a, "packages/quickpack/src/tools.zig", src, &only, NO_ALLOW, &st, &rep);
+        try std.testing.expectEqual(want, rep.findings.items.len);
+    }
+}
 
 test "QPK-REUSE-1: only mayServe compares the origin of reused files" {
     const std = @import("std");
@@ -1273,6 +1324,27 @@ test "QPK-MANIFEST-3: a direct replace of quickpack.yaml is refused in every fil
             defer r.deinit(a);
             try std.testing.expectEqual(case[1], th.countFindings(&r, row.id));
         }
+    }
+}
+
+test "QPK-MANIFEST-4: only qpk init writes whole project files" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const a = std.testing.allocator;
+    const row = th.findLiveRow("QPK-MANIFEST-4") orelse return error.MissingRow;
+    const single = [_]zc.Row{row};
+    const other = "fn cmdAdd(a: anytype, fd: i32, f: anytype) !void { try project_init.writeProjectFile(a, fd, f, true); }\n";
+    const init = "fn cmdInit(a: anytype, fd: i32, f: anytype) !void { try project_init.writeProjectFile(a, fd, f, true); }\n";
+    for ([_]struct { []const u8, []const u8, usize }{
+        .{ "packages/quickpack/src/main.zig", other, 1 },
+        .{ "packages/quickpack/src/patch_command.zig", init, 1 },
+        .{ "packages/quickpack/src/main.zig", init, 0 },
+    }) |case| {
+        try th.expectCleanParse(a, case[1]);
+        var r = try zc.checkSource(a, case[0], case[1], &single, th.NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(case[2], th.countFindings(&r, row.id));
     }
 }
 
