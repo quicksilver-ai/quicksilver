@@ -92,6 +92,7 @@ pub const rows = [_]Row{
         .scope = &.{""},
         .except = &.{
             .{ .path = "build.zig", .names = &.{"aot_hook_impl"}, .reason = "it wires the module" },
+            .{ .path = "tools/package_deps_check.zig", .names = &.{"aot_hook_impl"}, .reason = "A5 lets src/aot_hook.zig import it (CORE_HOOKS)" },
         },
         .owners = &.{
             .{ .path = "src/aot_hook.zig" },

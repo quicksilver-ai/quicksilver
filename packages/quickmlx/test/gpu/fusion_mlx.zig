@@ -7,6 +7,7 @@ const qs = @import("quicksilver");
 const catalog = @import("quickgroup_catalog");
 const quickmlx = @import("quickmlx");
 const fusion = @import("quickgroup_fusion");
+const kernel_abi = @import("quickgroup_common_header").kernel_abi;
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
 
@@ -472,7 +473,7 @@ const StockRefParams = extern struct {
 /// Vendored MLX 0.33.0 operator functor reference (verbatim `utils.h`/`unary_ops.h`/`binary_ops.h`
 /// functors in `.mlx_safe`) covering all 25 prebuilt chains; real stock MLX parity is checked
 /// separately by `scripts/abi/cases/compile.tsv` and the unfused `mlx_*` closure tests below.
-const MLX_FUNCTOR_REF_SRC: []const u8 = catalog.metal_units.COMPILED_JIT_PREAMBLE_MSL ++ qs.kernel_abi.mslStruct(StockRefParams) ++
+const MLX_FUNCTOR_REF_SRC: []const u8 = catalog.metal_units.COMPILED_JIT_PREAMBLE_MSL ++ kernel_abi.mslStruct(StockRefParams) ++
     \\template <typename T>
     \\METAL_FUNC T ref_u1(T x, uint op) {
     \\  switch (op) {
