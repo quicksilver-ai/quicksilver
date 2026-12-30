@@ -45,7 +45,7 @@ pub const ALL = [_]Skill{
         .name = "qpk-simple",
         .category = .core,
         .is_dev = true,
-        .summary = "Concise everyday `qpk` and `qsrv` cheatsheet (minimal flags, zero unnecessary `qpk init`)",
+        .summary = "Concise everyday `qpk` and `qsrv` cheatsheet (minimal flags, zero unnecessary `init`)",
         .content = @embedFile("skill_qpk-simple"),
     },
     .{

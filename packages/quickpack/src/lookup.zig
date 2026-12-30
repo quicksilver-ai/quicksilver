@@ -15,6 +15,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const backend_catalog = @import("backend_catalog");
 const fsopen = @import("fsopen");
+const command_text = @import("command_text.zig");
 const declaration = @import("declaration.zig");
 const home_env = @import("home_env.zig");
 const lock_reader = @import("lock_reader.zig");
@@ -33,6 +34,9 @@ pub const quickpackHomeOptional = home_env.quickpackHomeOptional;
 pub const HOME_VAR = declaration.HOME_VAR;
 pub const QUICKPACK_HOME_VAR = declaration.QUICKPACK_HOME_VAR;
 pub const hasManifest = home_env.hasManifest;
+/// A `qpk` command in a message (#2090).
+pub const Scope = command_text.Scope;
+pub const commandText = command_text.text;
 
 pub const DepKind = manifest.DepKind;
 pub const Dir = store.Dir;
@@ -146,27 +150,34 @@ pub fn freeOptionalWeights(a: Allocator, items: []OptionalWeight) void {
     a.free(items);
 }
 
-/// Returns the canonical remediation hint for a `LookupError`.
-pub fn errorHint(err: anyerror) []const u8 {
-    return errorHintFor(err, false);
-}
+/// What to do about an error. Prints with `{f}`.
+pub const Hint = union(enum) {
+    run: command_text.Text,
+    text: []const u8,
 
-/// `errorHint` for packages of the project, or for the user's own packages. A command without `-g`
-/// does not reach those from another folder.
-pub fn errorHintFor(err: anyerror, user_packages: bool) []const u8 {
+    pub fn format(self: Hint, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (self) {
+            .run => |commands| try w.print("run {f}", .{commands}),
+            .text => |words| try w.writeAll(words),
+        }
+    }
+};
+
+/// The hint for a `LookupError`, for the packages of the project or for the user's own.
+pub fn errorHintFor(err: anyerror, scope: Scope) Hint {
     return switch (err) {
         error.StoreMissing,
         error.NotInstalled,
         error.EntrypointNotFound,
-        => if (user_packages) "run `qpk install -g`" else "run `qpk install`",
-        error.LockFromEarlierQpk => if (user_packages) "run `qpk lock -g`" else "run `qpk lock`",
+        => .{ .run = command_text.text(scope, &.{.{ .id = .install }}) },
+        error.LockFromEarlierQpk => .{ .run = command_text.text(scope, &.{.{ .id = .lock }}) },
         error.LockfileMissing,
         error.LegacyLockfile,
         error.LockSectionMissing,
         error.ResolutionDrift,
-        => if (user_packages) "run `qpk lock -g && qpk install -g`" else "run `qpk lock && qpk install`",
-        error.RecoveryRequired => if (user_packages) "run `qpk recover -g`" else "run `qpk recover`",
-        else => "check project manifest and `.quickpack/` integrity",
+        => .{ .run = command_text.text(scope, &.{ .{ .id = .lock }, .{ .id = .install } }) },
+        error.RecoveryRequired => .{ .run = command_text.text(scope, &.{.{ .id = .recover }}) },
+        else => .{ .text = "check project manifest and `.quickpack/` integrity" },
     };
 }
 
@@ -254,6 +265,8 @@ fn readProjectScoped(
         project_lock.DEFAULT_HISTORY_REL,
         project_lock.DEFAULT_HISTORY_REL,
         null,
+        // `errorHintFor` names it, with the scope.
+        null,
         Adapter{ .proj_dir = &proj_dir, .inner = ctx },
         Adapter.call,
         deinitFn,
@@ -299,6 +312,7 @@ fn readLockfileV5(a: Allocator, proj_dir: *const store.Dir) LookupError!manifest
 
     return lock_reader.parseBytes(a, text, .{
         .command = "",
+        .scope = null,
         .missing = .refuse,
         .legacy_v1 = .refuse,
         .earlier_v4 = .refuse,
@@ -315,6 +329,7 @@ fn readLockfileV5(a: Allocator, proj_dir: *const store.Dir) LookupError!manifest
 fn readLockIfPresent(a: Allocator, proj_dir: *const store.Dir) LookupError!lock_reader.Read {
     return lock_reader.read(a, proj_dir.fd, manifest.LOCK_FILE, manifest.LOCK_FILE, .{
         .command = "",
+        .scope = null,
         .missing = .empty,
         .legacy_v1 = .refuse,
         .earlier_v4 = .refuse,
@@ -939,7 +954,7 @@ pub fn checkLock(
 
                 if (sec.resolution == null) return error.ResolutionDrift;
                 for (sec.entries.items) |*e| {
-                    _ = manifest.validateLockedPin(e) catch return error.LockfileMalformed;
+                    _ = manifest.validateLockedPin(e, null) catch return error.LockfileMalformed;
                 }
 
                 const match_opt = sec.checkFingerprintInDir(alloc, &m, proj_dir.fd, null) catch |err| switch (err) {
@@ -1285,19 +1300,22 @@ test "quickpack_lookup: backendSearchDir normalizes project_dir and delegates to
     try std.testing.expectEqualStrings("relative/proj/.quickpack/backends", p3);
 }
 
-test "quickpack_lookup: errorHint maps install vs lock+install vs earlier-v4 errors" {
-    try std.testing.expectEqualStrings("run `qpk lock -g`", errorHintFor(error.LockFromEarlierQpk, true));
-    try std.testing.expectEqualStrings("run `qpk recover -g`", errorHintFor(error.RecoveryRequired, true));
-    try std.testing.expectEqualStrings("run `qpk recover`", errorHint(error.RecoveryRequired));
-    try std.testing.expectEqualStrings(errorHint(error.PathEscape), errorHintFor(error.PathEscape, true));
-    try std.testing.expectEqualStrings("run `qpk install`", errorHint(error.StoreMissing));
-    try std.testing.expectEqualStrings("run `qpk install`", errorHint(error.NotInstalled));
-    try std.testing.expectEqualStrings("run `qpk install`", errorHint(error.EntrypointNotFound));
-    try std.testing.expectEqualStrings("run `qpk lock && qpk install`", errorHint(error.LockfileMissing));
-    try std.testing.expectEqualStrings("run `qpk lock && qpk install`", errorHint(error.LegacyLockfile));
-    try std.testing.expectEqualStrings("run `qpk lock`", errorHint(error.LockFromEarlierQpk));
-    try std.testing.expectEqualStrings("run `qpk lock && qpk install`", errorHint(error.LockSectionMissing));
-    try std.testing.expectEqualStrings("run `qpk lock && qpk install`", errorHint(error.ResolutionDrift));
+test "quickpack_lookup: the hint of each error, for the project and for the user" {
+    for ([_]struct { anyerror, []const u8, []const u8 }{
+        .{ error.StoreMissing, "run `qpk install`", "run `qpk install -g`" },
+        .{ error.NotInstalled, "run `qpk install`", "run `qpk install -g`" },
+        .{ error.EntrypointNotFound, "run `qpk install`", "run `qpk install -g`" },
+        .{ error.LockFromEarlierQpk, "run `qpk lock`", "run `qpk lock -g`" },
+        .{ error.LockfileMissing, "run `qpk lock && qpk install`", "run `qpk lock -g && qpk install -g`" },
+        .{ error.LegacyLockfile, "run `qpk lock && qpk install`", "run `qpk lock -g && qpk install -g`" },
+        .{ error.LockSectionMissing, "run `qpk lock && qpk install`", "run `qpk lock -g && qpk install -g`" },
+        .{ error.ResolutionDrift, "run `qpk lock && qpk install`", "run `qpk lock -g && qpk install -g`" },
+        .{ error.RecoveryRequired, "run `qpk recover`", "run `qpk recover -g`" },
+        .{ error.PathEscape, "check project manifest and `.quickpack/` integrity", "check project manifest and `.quickpack/` integrity" },
+    }) |row| {
+        try std.testing.expectFmt(row[1], "{f}", .{errorHintFor(row[0], .project)});
+        try std.testing.expectFmt(row[2], "{f}", .{errorHintFor(row[0], .user)});
+    }
 }
 
 test "quickpack_lookup: resolvePackage missing store, missing package, happy path, and symlink escape" {

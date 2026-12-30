@@ -120,7 +120,8 @@ test "#1648: recipe help without a list says why and still prints the recipe's v
 
     const cases = [_]struct { list: qs.recipes.EngineOptionList, state: []const u8, notice: []const u8 }{
         .{ .list = .none, .state = "\"none\"", .notice = "does not declare its options" },
-        .{ .list = .not_built, .state = "\"not_built\"", .notice = "is not built" },
+        .{ .list = .{ .not_built = .project }, .state = "\"not_built\"", .notice = "is not built, so its options cannot be described. Build or install it first (`qpk build`)" },
+        .{ .list = .{ .not_built = .user }, .state = "\"not_built\"", .notice = "first (`qpk install -g`)" },
         .{ .list = .load_failed, .state = "\"load_failed\"", .notice = "is missing or cannot be loaded" },
         .{ .list = .{ .listed = &newer }, .state = "\"newer_format\"", .notice = "newer format" },
     };

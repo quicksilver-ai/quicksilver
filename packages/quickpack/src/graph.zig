@@ -2,6 +2,7 @@
 //! edges even for diamonds and cycles.
 const std = @import("std");
 const fsopen = @import("fsopen");
+const process_scope = @import("process_scope.zig");
 const declaration = @import("declaration.zig");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
@@ -28,7 +29,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, mode: Mode, target_name: ?[]const u
         .why => .why,
         .path => .path,
     };
-    const policy = lock_reader.policyFor(cmd);
+    const policy = lock_reader.policyFor(cmd, process_scope.get());
     var lf = try lock_reader.readFromGeneration(a, &gen, policy);
     defer lf.deinit();
 
@@ -48,11 +49,12 @@ pub fn run(a: std.mem.Allocator, io: std.Io, mode: Mode, target_name: ?[]const u
         defer ot.deinit(a);
         const triple = ot.triple();
         const sec = lf.sectionFor(triple) orelse {
-            std.debug.print("{s}: no lock section for {s}/{s}/{s}; run `qpk lock`\n", .{
+            std.debug.print("{s}: no lock section for {s}/{s}/{s}; run {f}\n", .{
                 policy.command,
                 triple.backend,
                 triple.os,
                 triple.arch,
+                process_scope.here(&.{.{ .id = .lock }}),
             });
             return error.NoSectionForBackend;
         };
@@ -72,7 +74,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, mode: Mode, target_name: ?[]const u
     }
     if (!tree and pending.count() == 0) return error.UnknownDependency;
     if (path and pending.count() != 1) {
-        std.debug.print("Several versions installed. Use qpk path {s} --from <parent>\n", .{target_name.?});
+        std.debug.print("Several versions installed. Use {f}\n", .{process_scope.here(&.{.{ .id = .path, .args = &.{ target_name.?, "--from", "<parent>" } }})});
         return error.AmbiguousDependency;
     }
     // `path` requires the package folder to exist as an in-store directory;

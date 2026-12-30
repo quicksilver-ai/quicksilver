@@ -217,10 +217,7 @@ pub fn main(init: std.process.Init) !void {
                 if (backend_diag.message().len > 0) {
                     std.debug.print("qsrv: {s}\n", .{backend_diag.message()});
                 } else {
-                    std.debug.print("qsrv: failed to resolve backend/lock ({s}): {s}\n", .{
-                        @errorName(err),
-                        qpl.errorHint(err),
-                    });
+                    std.debug.print("qsrv: failed to resolve backend/lock ({s})\n", .{@errorName(err)});
                 }
                 std.process.exit(1);
             };
@@ -278,7 +275,7 @@ pub fn main(init: std.process.Init) !void {
                 var model_diag: qs.recipes.Diagnostic = .{};
                 var model_res = qs.recipes.resolveProjectModel(gpa, io, .{
                     .project_dir = backend_res.effective_project_dir,
-                    .user_packages = backend_res.using_global_store,
+                    .scope = backend_res.scope,
                     .model_arg = if (show_args.model_set) show_args.model_dir else null,
                     .recipe_weight = resolved.weight,
                     .recipe_label = leafRecipeLabel(&resolved),
@@ -342,7 +339,7 @@ pub fn main(init: std.process.Init) !void {
             const option_list: qs.recipes.EngineOptionList = blk: {
                 if (backend_res.is_builtin_engine) break :blk .none;
                 const lib_path = backend_res.engine_library_path orelse
-                    if (backend_res.engine_package_dir == null) show_args.engine else break :blk .not_built;
+                    if (backend_res.engine_package_dir == null) show_args.engine else break :blk .{ .not_built = backend_res.scope };
                 var library = qs.EngineLibrary.load(gpa, lib_path, null) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => break :blk .load_failed,
@@ -376,6 +373,7 @@ pub fn main(init: std.process.Init) !void {
                 const res = qs.recipes.resolveProjectBackend(arena, io, .{
                     .project_dir = ".",
                     .home_dir = env_cfg.get(.home),
+                    .quickpack_home = env_cfg.get(.quickpack_home),
                     .engine_arg = c.engine orelse qs.cli.DEFAULT_ENGINE,
                     .engine_explicit = c.engine != null,
                     .env_endpoint = env_cfg.get(.endpoint),
@@ -386,8 +384,11 @@ pub fn main(init: std.process.Init) !void {
                     .picker = picker_io,
                     .diag = &backend_diag,
                 }) catch |err| {
-                    const why = if (backend_diag.message().len > 0) backend_diag.message() else qpl.errorHint(err);
-                    std.debug.print("qsrv check-abi: cannot find the engine ({s}): {s}\n", .{ @errorName(err), why });
+                    if (backend_diag.message().len > 0) {
+                        std.debug.print("qsrv check-abi: cannot find the engine ({s}): {s}\n", .{ @errorName(err), backend_diag.message() });
+                    } else {
+                        std.debug.print("qsrv check-abi: cannot find the engine ({s})\n", .{@errorName(err)});
+                    }
                     std.process.exit(1);
                 };
                 library = res.engine_library_path orelse {
@@ -524,10 +525,7 @@ pub fn main(init: std.process.Init) !void {
                 if (backend_diag.message().len > 0) {
                     std.debug.print("qsrv: {s}\n", .{backend_diag.message()});
                 } else {
-                    std.debug.print("qsrv: failed to resolve backend/lock ({s}): {s}\n", .{
-                        @errorName(err),
-                        qpl.errorHint(err),
-                    });
+                    std.debug.print("qsrv: failed to resolve backend/lock ({s})\n", .{@errorName(err)});
                 }
                 std.process.exit(1);
             };
@@ -622,7 +620,7 @@ pub fn main(init: std.process.Init) !void {
             var model_diag: qs.recipes.Diagnostic = .{};
             var model_res = qs.recipes.resolveProjectModel(gpa, io, .{
                 .project_dir = backend_res.effective_project_dir,
-                .user_packages = backend_res.using_global_store,
+                .scope = backend_res.scope,
                 .model_arg = if (parsed.model_set) parsed.model_dir else null,
                 .recipe_weight = resolved.weight,
                 .recipe_label = leafRecipeLabel(&resolved),

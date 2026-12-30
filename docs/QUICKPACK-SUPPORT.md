@@ -23,15 +23,15 @@ This page tells you which platforms the Quickpack release supports and how to ch
 
 ## Support matrix
 
-This page covers qpk 0.6.0 (`packages/quickpack/quickpack.yaml`) and Quickdevice 0.1.0 (`packages/quickdevice/quickpack.yaml`). The release workflow builds both with Zig 0.17.1 (`scripts/ci/pins.tsv`).
+This page covers qpk 0.7.0 (`packages/quickpack/quickpack.yaml`) and Quickdevice 0.1.1 (`packages/quickdevice/quickpack.yaml`). The release workflow builds both with Zig 0.17.1 (`scripts/ci/pins.tsv`).
 
-[Native rehearsal 49725827029](https://github.com/quicksilver-ai/quicksilver/actions/runs/49725827029) tested these versions at CI merge commit `c0796f59068691d12b0af5940b1d2c2f9d710303`. Each host passed binary and source installation, version checks, device probe, frozen and offline replay, and project rollback. A receipt is the `receipt.json` file that `scripts/test-qpk-acceptance.sh` writes on each host. The `qualify` job matched all three archives to their native receipts. These digests identify that rehearsal only. Before you trust a release, check its key as [Publisher key verification](#publisher-key-verification) describes.
+[Release run 52768321501](https://github.com/quicksilver-ai/quicksilver/actions/runs/52768321501) prepared the release [qpk-v0.7.0](https://github.com/quicksilver-ai/quicksilver/releases/tag/qpk-v0.7.0) at commit `eff0c6db606f41be3a8571762e14dd2681e3d314`. Each host passed binary and source installation, version checks, device probe, frozen and offline replay, and project rollback. A receipt is the `receipt.json` file that `scripts/test-qpk-acceptance.sh` writes on each host. The `qualify` job matched all three archives to their native receipts. The release holds the archives that this run tested. Before you trust a release, check its key as [Publisher key verification](#publisher-key-verification) describes.
 
-| Target | Acceptance artifact ID | Rehearsal archive SHA-256 |
+| Target | Acceptance artifact ID | Release archive SHA-256 |
 | --- | --- | --- |
-| darwin-arm64 | 16965991820 | `db878822aa8be9653721d9713e0d3303b747ceedad3f66c6bf0ab6d2f3e1c8d8` |
-| linux-x86_64 | 16965952114 | `5122928bee5dc076479df568d9d040bd775da584b7bc94b854b687f5ea902ded` |
-| linux-arm64 | 16965439011 | `4645ac39dfcd05f8ccd271a710a3beab5af483540d4dd2c062f10bbe27c95b37` |
+| darwin-arm64 | 18252533580 | `57a546071dd222ddfb472d8d26d39cca8e0db0967bddac69c0140e7d594d144a` |
+| linux-x86_64 | 18252441065 | `e9d1558915006b471adaa57b927fa400e76ffa0aed75a805da6ac46501240bfc` |
+| linux-arm64 | 18251593084 | `b08d447f9d1bee1b7dcb3be48331b4742c757dfafb70fb4292a3a98655e934ff` |
 
 The release workflow, [release-qpk.yml](../.github/workflows/release-qpk.yml), prepares the releases of two packages: `qpk`, with the tag `qpk-v<version>`, and `qsrv`, with the tag `qsrv-v<version>`. It has no signing key and publishes nothing. A maintainer signs and publishes the prepared files on their own computer. These rules apply:
 
@@ -41,7 +41,7 @@ The release workflow, [release-qpk.yml](../.github/workflows/release-qpk.yml), p
 - `scripts/ci/pins.tsv` pins the Zig distribution hashes. If you set the repository variables `QPK_ZIG_MAC_ARM64_SHA256`, `QPK_ZIG_LINUX_X64_SHA256` and `QPK_ZIG_LINUX_ARM64_SHA256`, each must match its pin.
 - The `rehearse-publish` job assembles the release files of both packages. It rehearses `qpk publish` for both against a local stand-in for GitHub (`scripts/rehearse-qpk-release.py`). For `qpk` it also runs `install-qpk.sh` on the result. `scripts/test-qsrv-install.py` tests `qpk install qsrv` on each host.
 - The same job then uploads the files as the artifacts `prepared-quickpack` and `prepared-quickserve`. They expire under the repository retention settings.
-- `scripts/publish-qpk-release.sh` takes the files of such a run, and signs and publishes them with `qpk publish --apply`. First it checks the run, its commit, the digests that GitHub recorded and the signing key. It packs nothing, so a release holds the files that the run tested. `--dry-run` stops before anything is signed.
+- `scripts/publish-qpk-release.sh` takes the files of such a run, and signs and publishes them with `qpk publish --apply`. First it checks the run, its commit, the digests that GitHub recorded and the signing key. It packs nothing, so a release holds the files that the run tested. It shows the files and asks for the tag name before it signs. `--dry-run` stops there, and `--yes` does not ask. Without a terminal, publishing needs `--yes`.
 - `qpk publish` writes `release.pub`, `release.json` and `SHA256SUMS`, and signs `SHA256SUMS` with the release key. The release holds `SHA256SUMS`, `SHA256SUMS.sig` and every file that `SHA256SUMS` lists: each native archive, the source archive, `provenance.json`, `release.pub`, `release.json` and, for `qpk`, `install-qpk.sh`.
 - The private release key is not in a GitHub secret. `qpk publish` refuses a private key file that other users of the computer can read.
 

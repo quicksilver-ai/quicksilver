@@ -324,10 +324,12 @@ mkdir -p "$init_big_gi_dir"
     grep -q 'TooLarge' init.log
     test ! -e quickpack.yaml
     test ! -e .quickpack
+    test ! -e .qpk-history
 )
 
 # `qpk add` refuses a dependency whose variables in `qpk run` have the names of another one's.
 env_dir="$work/env-name-conflict"
+same_names="qpk: 'foo-bar' and 'foo_bar' would get the same QPK_* variable names; rename one of the two dependencies"
 mkdir -p "$env_dir"
 (
     cd "$env_dir"
@@ -335,11 +337,18 @@ mkdir -p "$env_dir"
     "$qpk" add --no-install --kind lib --name foo-bar path:../one
     cp quickpack.yaml before.yaml
     if "$qpk" add --no-install --kind lib --name foo_bar path:../two >add.log 2>&1; then exit 1; fi
-    grep -Fq "'foo-bar' and 'foo_bar'" add.log
+    grep -Fxq "$same_names" add.log
     cmp quickpack.yaml before.yaml
     # The same name replaces the old entry, as before.
     "$qpk" add --no-install --kind lib --name foo-bar path:../two
     grep -Fq '../two' quickpack.yaml
+    # With `-g` too, the message names no command that would need `-g`.
+    export QUICKPACK_HOME="$env_dir/home"
+    "$qpk" add -g --no-install --kind lib --name foo-bar "path:$env_dir/one"
+    cp "$QUICKPACK_HOME/global/quickpack.yaml" before.yaml
+    if "$qpk" add -g --no-install --kind lib --name foo_bar "path:$env_dir/two" >add.log 2>&1; then exit 1; fi
+    grep -Fxq "$same_names" add.log
+    cmp "$QUICKPACK_HOME/global/quickpack.yaml" before.yaml
 )
 
 # Root package.name validation via single isSafeName validator (#1300).
@@ -503,6 +512,21 @@ fresh_global_home="$work/fresh-global-home"
     QUICKPACK_HOME="$fresh_global_home" "$qpk" status -g >"$work/fresh-status-g.log" 2>&1
     grep -Fq 'Global packages: none' "$work/fresh-status-g.log"
     test -z "$(ls -A "$fresh_global_home/global" 2>/dev/null || true)"
+)
+
+# Without a manifest, `qpk init` helps only a project: it has no `-g`.
+mkdir "$work/no-manifest"
+(
+    cd "$work/no-manifest"
+    export QUICKPACK_HOME="$work/no-manifest-home"
+    # `remove x` works on the packages of the user here, also without `-g`.
+    for args in "remove -g x" "remove x" "lock -g"; do
+        # shellcheck disable=SC2086 # two or three words
+        if "$qpk" $args >"$work/no-manifest.log" 2>&1; then exit 1; fi
+        grep -Fxq "qpk: 'quickpack.yaml' not found (run \`qpk add -g <spec>\` first)" "$work/no-manifest.log"
+    done
+    if "$qpk" lock >"$work/no-manifest.log" 2>&1; then exit 1; fi
+    grep -Fxq "qpk: 'quickpack.yaml' not found (run \`qpk init\` first)" "$work/no-manifest.log"
 )
 
 # A package or a build may hold a read-only folder. Every command that replaces or removes it must

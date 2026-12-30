@@ -8,6 +8,7 @@
 //! takes out lines that the command has read, so what somebody saves in between is never lost silently.
 
 const std = @import("std");
+const process_scope = @import("process_scope.zig");
 const activation = @import("activation.zig");
 const manifest = @import("manifest.zig");
 const manifest_schema = @import("manifest_schema.zig");
@@ -83,7 +84,7 @@ pub fn write(a: Allocator, gen: *const Generation, proposed: []const u8, renamed
     };
     defer a.free(both);
     try gen.writeManifestTracked(both, renamed);
-    std.debug.print("qpk: {s} changed while this command ran; it has both changes now, run `qpk install`\n", .{manifest.MANIFEST_FILE});
+    std.debug.print("qpk: {s} changed while this command ran; it has both changes now, run {f}\n", .{ manifest.MANIFEST_FILE, process_scope.here(&.{.{ .id = .install }}) });
 }
 
 /// Whether two entries name the same package, whatever version they ask for.

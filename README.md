@@ -13,7 +13,7 @@ Start with the [roadmap](docs/EPIC.md). [docs/ARCHITECTURE.md](docs/ARCHITECTURE
 
 ## Quickstart (`qpk`, `quickdevice`, and `qsrv`)
 
-To install the released `qpk` and `quickdevice`, see [Install](packages/quickpack/README.md#install) in the quickpack README. `qpk install qsrv` works from qpk 0.7.0 on. It fails with qpk 0.6.0 ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)).
+To install the released `qpk` and `quickdevice`, see [Install](packages/quickpack/README.md#install) in the quickpack README. Then `qpk install qsrv` installs the ready-built, signed `qsrv`. It needs qpk 0.7.0 or newer.
 
 This quickstart needs a `qpk` built from this checkout, because `backend:metal` uses the commit that `qpk` was built from. So build the three commands from this repository with Zig 0.17.1. Run these commands in the repository root. The second one downloads the tokenizer code from GitHub.
 
@@ -69,7 +69,7 @@ Quicksilver's `MemPool` includes a generic, budgeted **Warmbuffer** pre-allocato
 
 ## Modular GPU Backend Extensions (`packages/backends/`)
 
-Quickpack 0.6.0 accepts the `backend:<name>` shorthands that the [backend status](docs/ARCHITECTURE.md#backend-status) table marks Yes. `qpk install` runs declared builds by default after prompting once per version on an interactive TTY (and saves a user-global permit; `--no-build` skips builds), caching verified sources and built outputs in the per-user read-only store (`~/.quickpack/store/`, materialized via copy-on-write clone; `--local` opts out, `--rebuild` forces a fresh build, and `qpk store gc|path` manages the cache). Pass `-g`/`--global` on project commands (`add`, `install`, `list`, `verify`, `path`, `remove`) to operate on the user-global project at `~/.quickpack/global/`. In headless CI, pre-approve each package with `qpk approve` and run `qpk install --allow-builds`, as in the [Quickstart](#quickstart-qpk-quickdevice-and-qsrv). [QUICKPACK-SUPPORT.md](docs/QUICKPACK-SUPPORT.md#upgrade-and-recover) gives the approval rules. The [QuickMetal](packages/backends/quickmetal/README.md) and [QuickCUDA](packages/backends/quickcuda/README.md) READMEs explain how to build and test those plugins.
+qpk 0.7.0 accepts the `backend:<name>` shorthands that the [backend status](docs/ARCHITECTURE.md#backend-status) table marks Yes. `qpk install` runs declared builds by default after prompting once per version on an interactive TTY (and saves a user-global permit; `--no-build` skips builds), caching verified sources and built outputs in the per-user read-only store (`~/.quickpack/store/`, materialized via copy-on-write clone; `--local` opts out, `--rebuild` forces a fresh build, and `qpk store gc|path` manages the cache). Pass `-g`/`--global` on project commands (`add`, `install`, `list`, `verify`, `path`, `remove`) to operate on the user-global project at `~/.quickpack/global/`. In headless CI, pre-approve each package with `qpk approve` and run `qpk install --allow-builds`, as in the [Quickstart](#quickstart-qpk-quickdevice-and-qsrv). [QUICKPACK-SUPPORT.md](docs/QUICKPACK-SUPPORT.md#upgrade-and-recover) gives the approval rules. The [QuickMetal](packages/backends/quickmetal/README.md) and [QuickCUDA](packages/backends/quickcuda/README.md) READMEs explain how to build and test those plugins.
 
 ## Build and Test
 

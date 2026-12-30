@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const fsopen = @import("fsopen");
+const process_scope = @import("process_scope.zig");
 const declaration = @import("declaration.zig");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
@@ -274,7 +275,7 @@ fn runScriptImpl(
     var output_keys: declaration.OutputKeys = .{};
     defer output_keys.deinit(allocator);
 
-    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.run));
+    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.run, process_scope.get()));
     defer lf.deinit();
     const triple_key = try triple.formatKeyAlloc(allocator);
     defer allocator.free(triple_key);
@@ -379,8 +380,8 @@ fn runScriptImpl(
             for (fm.section.entries.items) |*e| {
                 const s = dep_store_opt orelse {
                     std.debug.print(
-                        "qpk run: locked package '{s}' ({s}) is not installed in {s}; run `qpk install --frozen`\n",
-                        .{ e.name, fm.section.key, manifest.STORE_DIR },
+                        "qpk run: locked package '{s}' ({s}) is not installed in {s}; run {f}\n",
+                        .{ e.name, fm.section.key, manifest.STORE_DIR, process_scope.here(&.{.{ .id = .install, .args = &.{"--frozen"} }}) },
                     );
                     return error.NotInstalled;
                 };
@@ -390,8 +391,8 @@ fn runScriptImpl(
                     .ok => {},
                     .missing => {
                         std.debug.print(
-                            "qpk run: locked package '{s}' ({s}) is not installed in {s}; run `qpk install --frozen`\n",
-                            .{ e.name, fm.section.key, manifest.STORE_DIR },
+                            "qpk run: locked package '{s}' ({s}) is not installed in {s}; run {f}\n",
+                            .{ e.name, fm.section.key, manifest.STORE_DIR, process_scope.here(&.{.{ .id = .install, .args = &.{"--frozen"} }}) },
                         );
                         return error.NotInstalled;
                     },

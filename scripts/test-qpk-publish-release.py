@@ -18,6 +18,7 @@ Covers:
   T6: `package.tag_prefix` custom tag prefix (e.g. `tag_prefix: qpk` -> `qpk-v0.1.0`).
   T23: The run dies after a step that worked: the next run continues, a public version stays as it
       is, and a package that stops in the middle leaves the others complete.
+  T24: `qpk key` generate, select, list, show and export.
 """
 
 from __future__ import annotations
@@ -574,6 +575,64 @@ def test_run_dies_after_a_step(qpk: str, work: str, ssh_key: str, allowed_signer
     print("PASS T23b: a package that stops in the middle leaves the others complete, and a second run completes it")
 
 
+def test_key_commands(qpk: str, work: str, base_env: dict[str, str]):
+    """T24: `qpk key` makes, selects and shows keys, and `qpk publish --check` takes the selected one."""
+    home, repo = os.path.join(work, "home"), os.path.join(work, "repo")
+    os.makedirs(home)
+    os.makedirs(repo)
+    run_cmd(["git", "init", "-q", "-b", "main"], cwd=repo)
+    Path(repo, "LICENSE").write_text(APACHE_TEXT)
+    Path(repo, "quickpack.yaml").write_text("package:\n  name: keyed\n  version: 1.0.0\n  license: Apache-2.0\n")
+    run_cmd(["git", "add", "-A"], cwd=repo)
+    run_cmd(["git", "-c", "user.name=T", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+             "commit", "-q", "-m", "keyed"], cwd=repo)
+    run_cmd(["git", "remote", "add", "origin", "https://github.com/demo/keyed.git"], cwd=repo)
+    env = {name: value for name, value in base_env.items() if name != "XDG_CONFIG_HOME"} | {"HOME": home}
+    keys = Path(home, ".config", "qpk", "keys")
+
+    def key(*args: str, refused: str | None = None):
+        r = run_cmd([qpk, "key", *args], cwd=repo, env=env, check=refused is None)
+        if refused is not None:
+            assert r.returncode != 0 and refused in r.stderr, f"key {args}: rc {r.returncode}\n{r.stdout}\n{r.stderr}"
+        return r
+
+    assert key("list").stdout == ""
+    key("export", refused="no key is selected")
+    made = key("generate", "first")
+    assert (keys / "first").stat().st_mode & 0o777 == 0o600 and keys.stat().st_mode & 0o777 == 0o700
+    assert sorted(p.name for p in keys.iterdir()) == ["first"], "only the key itself stays in the folder"
+    private = (keys / "first").read_bytes()
+    key("generate", "first", refused="never replaces a key")
+    assert (keys / "first").read_bytes() == private
+    key("generate", "../out", refused="is not a key name")
+    key("select", "missing", refused="there is no key 'missing'")
+
+    # OpenSSH reads the exported line, and names the same fingerprint.
+    line = key("export", "first").stdout
+    assert len(line.split()) == 2 and line.count("\n") == 1, line
+    pub = Path(work, "qsrv.pub")
+    pub.write_text(line)
+    first = run_cmd(["ssh-keygen", "-lf", str(pub)]).stdout.split()[1]
+    assert f"fingerprint: {first}\n" in made.stdout and first in key("show", str(keys / "first")).stdout
+
+    # Selecting does not turn signing on. A repository can have its own key.
+    assert "qpk config set publish.sign true" in key("select", "first").stderr
+    key("generate", "second")
+    key("select", "--local", "second")
+    rows = [row.split("\t") for row in key("list").stdout.splitlines()]
+    assert [(row[0], row[3:]) for row in rows] == [("first", []), ("second", ["selected (local)"])], rows
+    assert rows[1][2] in key("show").stdout and key("export").stdout == key("export", "second").stdout
+    assert "this repository has its own key" in key("select", "first").stderr
+
+    run_cmd([qpk, "config", "set", "publish.sign", "true"], cwd=repo, env=env)
+    run_cmd([qpk, "publish", "--check"], cwd=repo, env=env)
+    (keys / "second").chmod(0o644)
+    assert first in key("list", refused="other users can read").stdout, "an unusable key hides the others"
+    r = run_cmd([qpk, "publish", "--check"], cwd=repo, env=env, check=False)
+    assert r.returncode != 0 and "other users can read" in r.stderr, r.stderr
+    print("PASS T24: qpk key makes, selects, lists and exports keys, and never replaces one")
+
+
 def main():
     qpk = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "..", "zig-out", "bin", "qpk"))
     assert os.access(qpk, os.X_OK), f"missing qpk binary: {qpk}"
@@ -617,6 +676,10 @@ def main():
         # Exercise GH_TOKEN pass-through and GH_REPO stripping (#1549 review items 2 & 10)
         base_env["GH_TOKEN"] = "ghs_test_token_1549"
         base_env["GH_REPO"] = "evil/hijack"
+
+        keys_dir = os.path.join(work, "t24")
+        os.makedirs(keys_dir)
+        test_key_commands(qpk, keys_dir, base_env)
 
         # ── Build monorepo with pkg-a (0.1.0), pkg-b (0.2.0), and custom-prefix pkg-qpk (tag_prefix: qpk) ──
         init_signed_repo(work, remote_dir, repo_dir, ssh_key, allowed_signers)
@@ -1135,6 +1198,15 @@ def main():
             inst_copy = os.path.join(t12_stage, "install-qpk.sh")
             shutil.copy2(os.path.join(repo_root, "scripts/install-qpk.sh"), inst_copy)
 
+            # T26: without a key, --apply stops before the tag, and --check says so and passes.
+            unsigned = [qpk, "publish", "--remote", "gh_origin", "--package", "pkg-qpk"]
+            r_unsigned = run_cmd([*unsigned, "--apply", "--yes"], cwd=repo_dir, env=base_env, check=False)
+            assert r_unsigned.returncode != 0 and "refuses unsigned quicksilver-ai releases" in r_unsigned.stderr, r_unsigned.stderr
+            assert run_cmd(["git", "tag", "-l", f"qpk-v{qpk_ver}"], cwd=repo_dir).stdout == ""
+            assert f"qpk-v{qpk_ver}" not in state.releases
+            assert "warning: --apply will stop" in run_cmd([*unsigned, "--check"], cwd=repo_dir, env=base_env).stderr
+            assert "--apply will stop" not in run_cmd([*unsigned, "--check", "--no-sign"], cwd=repo_dir, env=base_env).stderr
+
             # quicksilver-ai has no exception for an OpenSSL key either.
             r_openssl = run_cmd([
                 qpk, "publish", "--check", "--remote", "gh_origin", "--package", "pkg-qpk",
@@ -1373,6 +1445,14 @@ def main():
         # Configure repo-local signing via `qpk config` (stored inside .git/, never dirtying worktree!)
         # so `qpk publish --apply` signs SHA256SUMS and uploads release.pub automatically.
         run_cmd([qpk, "config", "set", "--local", "publish.signing_key", ssh_sign_priv], cwd=repo_dir, env=base_env)
+        # T26: a selected key that does not sign is no reason to publish without a signature.
+        forgot = [qpk, "publish", "--package", "pkg-prebuilt", "--asset", pb_tar]
+        r_forgot = run_cmd([*forgot, "--apply", "--yes"], cwd=repo_dir, env=base_env, check=False)
+        assert r_forgot.returncode != 0 and "publish.sign is not true" in r_forgot.stderr, r_forgot.stderr
+        assert run_cmd(["git", "tag", "-l", "pkg-prebuilt-v0.1.0"], cwd=repo_dir).stdout == ""
+        assert "pkg-prebuilt-v0.1.0" not in state.releases
+        assert "warning: --apply will stop" in run_cmd([*forgot, "--check"], cwd=repo_dir, env=base_env).stderr
+        print("PASS T26: a release without a signature needs --no-sign, for quicksilver-ai and when a key is selected")
         run_cmd([qpk, "config", "set", "--local", "publish.sign", "true"], cwd=repo_dir, env=base_env)
         r_cfg_get = run_cmd([qpk, "config", "get", "publish.signing_key"], cwd=repo_dir, env=base_env)
         assert r_cfg_get.stdout.strip() == ssh_sign_priv, r_cfg_get.stdout

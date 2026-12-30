@@ -23,6 +23,7 @@ const quickterm = @import("quickterm");
 const declaration = @import("declaration.zig");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
+const process_scope = @import("process_scope.zig");
 const recipe = @import("recipe.zig");
 const target_triple = @import("target_triple.zig");
 
@@ -252,7 +253,7 @@ pub fn buildTargetChoicePlan(
     }
 
     // (a) Project lockfile sections for `backend` (through single-owner `lock_reader`).
-    var lock_res = try lock_reader.read(allocator, project_dir_fd, "quickpack.lock", "quickpack.lock", lock_reader.policyFor(.lock));
+    var lock_res = try lock_reader.read(allocator, project_dir_fd, "quickpack.lock", "quickpack.lock", lock_reader.policyFor(.lock, process_scope.get()));
     defer lock_res.deinit(allocator);
     if (lock_res.wasPresent()) {
         const secs = try lock_res.lock.sectionsForBackend(allocator, backend);

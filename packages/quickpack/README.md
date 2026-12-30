@@ -12,7 +12,7 @@ It is not a general package manager for Zig or C libraries. It installs files an
 
 ## Install
 
-This section installs the released commands `qpk` and [`quickdevice`](../quickdevice/README.md). The latest release is qpk 0.6.0. It works on macOS (`darwin-arm64`) and Linux (`linux-x86_64`, `linux-arm64`). Use one of the two ways below.
+This section installs the released commands `qpk` and [`quickdevice`](../quickdevice/README.md). The latest release is qpk 0.7.0, with quickdevice 0.1.1. It works on macOS (`darwin-arm64`) and Linux (`linux-x86_64`, `linux-arm64`). Use one of the two ways below.
 
 With Homebrew:
 
@@ -37,7 +37,7 @@ quickdevice init     # writes ~/.quickdevice/device.yaml
 quickdevice probe
 ```
 
-`qpk install qsrv` fails with qpk 0.6.0 ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). It works from qpk 0.7.0 on. Until then, [build `qsrv` from source](../quickserve/README.md#build-from-source).
+Then `qpk install qsrv` installs the ready-built, signed [`qsrv`](../quickserve/README.md). It needs qpk 0.7.0 or newer.
 
 ## Build from source
 
@@ -105,8 +105,8 @@ In a project, `qpk add` only downloads. If a package has a build command, run `q
 
 | Command | What it does |
 | --- | --- |
-| `qpk init [name]` | Sets up a project in the current folder (`quickpack.yaml`, `.gitignore`, `.quickpack/`); defaults `name` to the folder name. |
-| `qpk init --template model-zig [name]` | Also creates a small model engine that `qsrv` can serve, and prints the two commands that build and start it. If a file is in the way, it writes nothing. `qpk init --list-templates` lists the templates. |
+| `qpk init [name]` | Sets up a project in the current folder (`quickpack.yaml`, `.gitignore`, `.quickpack/`); defaults `name` to the folder name. If something is in the way, it writes nothing. If a write fails later, it prints the command that finishes the project. |
+| `qpk init --template model-zig [name]` | Also creates a small model engine that `qsrv` can serve, and prints the two commands that build and start it. `qpk init --list-templates` lists the templates. |
 | `qpk add <what>`, `qpk remove <name>` | Changes the list in `quickpack.yaml`. In a folder without this file, it changes [the packages of your user](#install-for-your-user). |
 | `qpk lock` | Writes a new lock and downloads the packages. Run it after you edit `quickpack.yaml` by hand. Run `qpk install` afterwards to build them. |
 | `qpk install` | Installs and builds what the lock names, without optional weights. A Git branch, tag or range that the lock does not name stops it with `UnboundEdge`. Run `qpk lock` first. |
@@ -122,6 +122,7 @@ In a project, `qpk add` only downloads. If a package has a build command, run `q
 | `qpk inspect <library>` | Lists the functions of a shared library, with their documentation. |
 | `qpk publish --check`, `qpk publish --apply` | Checks your own package, or publishes it as a [GitHub release](#packages-with-a-github-release). |
 | `qpk config get\|set\|unset\|list` | Sets the SSH key that signs your releases (`publish.signing_key`) and whether to sign by default (`publish.sign`). [Signing](../../docs/QUICKPACK-AUTHORING.md#sign-your-releases) has the steps. |
+| `qpk key generate\|select\|list\|show\|export` | Makes a key for signed releases, selects the one that signs, and prints fingerprints and public keys. It never replaces a key. |
 | `qpk trust add\|list\|remove` | Manages the SSH keys of other publishers that you trust. Compare a key's `SHA256:` fingerprint with one from another source before you add it. |
 | `qpk rollback` | Goes back to the previous install, without a network. |
 
@@ -312,7 +313,7 @@ If `~/.local/bin` is not on your `PATH`, `qpk` adds a line to the start file of 
 
 `qpk` looks for `quickpack.yaml` only in the current folder, not in the folders above it. So run `qpk add` in the main folder of your project. With `--local`, `qpk add` and `qpk install` never install for your user.
 
-Some packages of Quicksilver have a short name, for example `qsrv` in `qpk install qsrv`. The short names are `qsrv`, `qslv`, `quickserve` and `quickdevice`. `qslv` is a second name of `qsrv`. All four fail with qpk 0.6.0 ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)), and qpk 0.6.0 does not know the name `qslv` at all. They work from qpk 0.7.0 on. Until then, build `qsrv` from the repository as the [quickserve README](../quickserve/README.md#build-from-source) shows. The command `quickdevice` comes with the [released `qpk`](#install), or you can [build it](../quickdevice/README.md#commands). [QUICKPACK-DESIGN.md](../../docs/QUICKPACK-DESIGN.md#user-installs-and-commands) has all rules.
+Some packages of Quicksilver have a short name, for example `qsrv` in `qpk install qsrv`. The short names are `qsrv`, `qslv`, `quickserve` and `quickdevice`. `qslv` is a second name of `qsrv`. The short names need qpk 0.7.0 or newer. The command `quickdevice` comes with the [released `qpk`](#install), or you can [build it](../quickdevice/README.md#commands). [QUICKPACK-DESIGN.md](../../docs/QUICKPACK-DESIGN.md#user-installs-and-commands) has all rules.
 
 ### Go back
 

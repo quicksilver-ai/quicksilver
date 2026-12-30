@@ -238,6 +238,7 @@ const c_sys = struct {
     extern "c" fn fchmod(fd: c_int, mode: std.c.mode_t) c_int;
     extern "c" fn fchmodat(dirfd: c_int, pathname: [*:0]const u8, mode: std.c.mode_t, flags: c_int) c_int;
     extern "c" fn fchdir(fd: c_int) c_int;
+    extern "c" fn faccessat(dirfd: c_int, pathname: [*:0]const u8, mode: c_int, flags: c_int) c_int;
     extern "c" fn mkdirat(dirfd: c_int, pathname: [*:0]const u8, mode: std.c.mode_t) c_int;
     extern "c" fn renameat(olddirfd: c_int, oldpath: [*:0]const u8, newdirfd: c_int, newpath: [*:0]const u8) c_int;
     extern "c" fn renamex_np(from: [*:0]const u8, to: [*:0]const u8, flags: c_uint) c_int;
@@ -2042,6 +2043,13 @@ pub fn isExecutableFile(allocator: Allocator, path: []const u8) Allocator.Error!
     if (std.c.access(path_z.ptr, std.c.X_OK) != 0) return false;
     const st = statFollow(allocator, CWD, path) catch |err| return if (err == Error.OutOfMemory) error.OutOfMemory else false;
     return st.kind == .file;
+}
+
+/// Fails if this process has no permission to make a new entry in the open folder `dir_fd`, or if its
+/// disk is read-only. Success is no promise: a full disk or a special rule can still stop the write.
+pub fn checkNewEntryAllowed(dir_fd: Fd) Error!void {
+    const rc = c_sys.faccessat(dir_fd, ".", std.c.W_OK | std.c.X_OK, 0);
+    if (rc != 0) return mapErrno(std.posix.errno(rc));
 }
 
 pub const LockMode = enum {

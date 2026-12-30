@@ -8,6 +8,7 @@ const qsyaml = @import("qsyaml");
 const fsopen = @import("fsopen");
 const qsgate = @import("qsgate");
 const quickdevice = @import("quickdevice");
+const process_scope = @import("process_scope.zig");
 const binary_inspect = @import("binary_inspect.zig");
 const home_env_mod = @import("home_env.zig");
 const manifest = @import("manifest.zig");
@@ -553,8 +554,8 @@ pub const ReleaseMetadata = struct {
                 }
                 if (from_source and as.is_prebuilt) {
                     std.debug.print(
-                        "qpk: --from-source contradicts locked archive '{s}' (prebuilt) for '{s}'; run `qpk lock --from-source` or `qpk update --from-source {s}` to relock from source\n",
-                        .{ lname, pkg_name, pkg_name },
+                        "qpk: --from-source contradicts locked archive '{s}' (prebuilt) for '{s}'; run {f} or {f} to relock from source\n",
+                        .{ lname, pkg_name, process_scope.here(&.{.{ .id = .lock, .args = &.{"--from-source"} }}), process_scope.here(&.{.{ .id = .update, .args = &.{ "--from-source", pkg_name } }}) },
                     );
                     return error.LockFlagConflict;
                 }
@@ -588,8 +589,8 @@ pub fn checkSectionArchiveFlags(section: *const manifest.LockSection, from_sourc
         if (e.archive_kind == .prebuilt) {
             const aname = e.archive_name orelse "prebuilt archive";
             std.debug.print(
-                "qpk: --from-source contradicts locked archive '{s}' (prebuilt) for '{s}'; run `qpk lock --from-source` or `qpk update --from-source {s}` to relock from source\n",
-                .{ aname, e.name, e.name },
+                "qpk: --from-source contradicts locked archive '{s}' (prebuilt) for '{s}'; run {f} or {f} to relock from source\n",
+                .{ aname, e.name, process_scope.here(&.{.{ .id = .lock, .args = &.{"--from-source"} }}), process_scope.here(&.{.{ .id = .update, .args = &.{ "--from-source", e.name } }}) },
             );
             return error.LockFlagConflict;
         }
@@ -1158,8 +1159,8 @@ pub fn authorizeReleaseArchive(
         if (locked_archive_name != null) {
             const owner = slugOwner(repo_slug) orelse repo_slug;
             std.debug.print(
-                "qpk: refusing locked ready-built archive '{s}' for '{s}': no trusted publisher key (run `qpk trust add {s} <key>`, pass `--trust-publisher`, or relock with `qpk lock --from-source`)\n",
-                .{ candidate.name, pkg_name, owner },
+                "qpk: refusing locked ready-built archive '{s}' for '{s}': no trusted publisher key (run {f}, pass `--trust-publisher`, or relock with {f})\n",
+                .{ candidate.name, pkg_name, process_scope.here(&.{.{ .id = .trust_add, .args = &.{ owner, "<key>" } }}), process_scope.here(&.{.{ .id = .lock, .args = &.{"--from-source"} }}) },
             );
             return error.InvalidReleaseSignature;
         }

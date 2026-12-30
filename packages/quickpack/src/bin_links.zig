@@ -20,6 +20,7 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
 const qsgate = @import("qsgate");
+const command_text = @import("command_text.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const home_env_mod = @import("home_env.zig");
 const manifest = @import("manifest.zig");
@@ -1554,7 +1555,7 @@ pub fn linkAfterCommit(
     };
     const err = failed orelse return linked.?;
     const res = linked orelse {
-        std.debug.print("qpk: note: the packages are updated, but their command links are not ({s}); to repair, run: qpk recover -g\n", .{@errorName(err)});
+        std.debug.print("qpk: note: the packages are updated, but their command links are not ({s}); to repair, run: {f}\n", .{ @errorName(err), command_text.text(.user, &.{.{ .id = .recover }}).bare() });
         return .{};
     };
     if (try home_env_mod.commandBinDirOptional(a, home_env)) |dir| {
