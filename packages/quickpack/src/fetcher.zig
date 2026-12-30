@@ -56,6 +56,7 @@ pub const FetchError = error{
     RevNotCommit,
     DependencyVersionConflict,
     DuplicateDependency,
+    RegistryNameTaken,
     InvalidTransitiveManifest,
     InvalidAdapter,
     ReservedOutputKey,
@@ -1302,6 +1303,10 @@ pub const InstallOptions = struct {
     /// What the user can do if a dependency needs the signed release of a kept package with other files.
     /// How to take the signed files; null: a `qpk update` without a name.
     take_signed_files: ?[]const u8 = null,
+    /// New packages of the project whose address the registry gave for a plain name.
+    registry_names: []const []const u8 = &.{},
+    /// Internal: the walk only reads the graph (`lookForTakenNames`).
+    look_only: bool = false,
 
     fn lockedAdapter(self: *const InstallOptions) ?[]const u8 {
         return if (self.locked_entry) |e| e.adapter else null;
@@ -3709,7 +3714,9 @@ fn refuseUnsignedSource(dep: *const manifest.DepSpec, slug: []const u8, ref: []c
     );
     if (dep.source == .github and dep.files.items.len == 0) {
         const folder = dep.subdir orelse "";
-        std.debug.print("  On the command line, name it as:  {s}{s}{s}@{s}\n", .{ slug, if (folder.len > 0) "//" else "", folder, commit });
+        std.debug.print("  On the command line:  {f} {s}{s}{s}@{s}\n", .{
+            process_scope.here(&.{.{ .id = .install }}).bare(), slug, if (folder.len > 0) "//" else "", folder, commit,
+        });
     }
     return FetchError.UnsignedPublisherSource;
 }
@@ -3724,7 +3731,7 @@ fn resolvedByteSource(
 ) FetchError!ByteSource {
     const slug = publisherSlug(dep) orelse return .unsigned_allowed;
     if (!(tiers.publishers.contains(slug) catch |err| return mapReleaseFetchErr(err))) return .unsigned_allowed;
-    if (tag == null) return refuseUnsignedSource(dep, slug, ref, commit, "is not a signed release");
+    if (tag == null) return refuseUnsignedSource(dep, slug, ref, commit, "is not a signed release. qpk takes a package of this publisher from a signed release, or, while it has none, from a commit that you name");
     for (tiers.pins) |*pin| {
         const rev = pin.rev orelse continue;
         if (pin.version != null or !std.ascii.eqlIgnoreCase(rev, commit)) continue;
@@ -7622,6 +7629,28 @@ const GraphResolver = struct {
         }
     }
 
+    /// A plain name must mean one package. If another package brings a different one with the name that
+    /// the registry just gave a meaning, `qpk approve <name>` would not say which one it is for.
+    fn refuseTakenRegistryName(self: *const GraphResolver, dep: *const manifest.DepSpec, base_id: []const u8, requester: []const u8) FetchError!void {
+        const a = self.allocator;
+        for (self.options.registry_names) |name| {
+            if (!std.mem.eql(u8, name, dep.name)) continue;
+            const root = self.root_manifest.findDepConst(name) orelse continue;
+            const root_base = try manifest.baseIdentitySha256(a, root);
+            defer a.free(root_base);
+            if (std.mem.eql(u8, root_base, base_id)) continue;
+            const root_source = try root.formatSourceDisplayAlloc(a);
+            defer a.free(root_source);
+            const dep_source = try dep.formatSourceDisplayAlloc(a);
+            defer a.free(dep_source);
+            std.debug.print(
+                "qpk: the registry says that '{s}' is {s}, but '{s}' needs another package with this name: {s}\n  Nothing is changed. To have both, give the new one another name:  {f}\n",
+                .{ name, root_source, requester, dep_source, process_scope.here(&.{.{ .id = .add, .args = &.{ root_source, "--name", "<other-name>" } }}).bare() },
+            );
+            return FetchError.RegistryNameTaken;
+        }
+    }
+
     fn visitDep(
         self: *GraphResolver,
         dep: *const manifest.DepSpec,
@@ -7638,6 +7667,8 @@ const GraphResolver = struct {
             return;
         }
         if (is_transitive) try dep_manifest.checkDeclaredByPackage(dep, requester_from);
+        // Weights can be very large, and the install that follows downloads them.
+        if (self.options.look_only and dep.kind == .weight) return;
         if (dep.subdir) |sd| {
             if (!manifest.isSafeSubdir(sd)) return FetchError.InvalidSubdir;
         }
@@ -7650,6 +7681,7 @@ const GraphResolver = struct {
         defer a.free(base_id);
         const want = try manifest.formatEdgeWantAlloc(a, dep);
         defer a.free(want);
+        if (is_transitive) try self.refuseTakenRegistryName(dep, base_id, requester_from);
 
         const allow_res = self.options.allow_resolution and self.options.expected_fingerprint == null;
 
@@ -7804,7 +7836,7 @@ const GraphResolver = struct {
             return;
         }
 
-        const verb = if (self.options.allow_update) "updating" else "installing";
+        const verb = if (self.options.look_only) "reading" else if (self.options.allow_update) "updating" else "installing";
         if (dep.subdir) |sd| {
             std.debug.print("qpk: {s} [{s}] {s} ({s}, subdir={s}, endpoint={s}{s})...\n", .{
                 verb,
@@ -8129,7 +8161,9 @@ const GraphResolver = struct {
         try node.appendRequirement(a, requester_from, want);
 
         const display_hex = if (manifest.parseTreeDigest(lock_ent.sha256, process_scope.get())) |td| td.hex else |_| lock_ent.sha256;
-        if (bound.tag) |t| {
+        if (self.options.look_only) {
+            // Nothing is installed.
+        } else if (bound.tag) |t| {
             std.debug.print("qpk: installed {s} ({s}) -> {s} (sha256={s})\n", .{
                 lock_ent.name,
                 t,
@@ -10974,6 +11008,33 @@ fn resetStageClean(a: Allocator, io: std.Io, stage: [:0]const u8, live_runtime: 
         });
 }
 
+/// Reads the whole graph into the folder `dir`, without weights, builds and questions, and refuses it
+/// when `GraphResolver.refuseTakenRegistryName` does. A partial install does not read the packages that
+/// it keeps, and an install builds the first packages before it has read the last ones.
+fn lookForTakenNames(
+    allocator: Allocator,
+    io: std.Io,
+    m: *const manifest.Manifest,
+    lockfile: *const manifest.Lockfile,
+    endpoint: []const u8,
+    dir: []const u8,
+    options: InstallOptions,
+) !void {
+    var looked = try lockfile.clone(allocator);
+    defer looked.deinit();
+    var opts = options;
+    opts.look_only = true;
+    opts.store_root = dir;
+    opts.run_builds = false;
+    opts.reuse_builds = false;
+    opts.prompt_approval = false;
+    opts.stage_receipt = null;
+    opts.any_ran_build = null;
+    if (opts.prebuilt_host) |*host| host.allow_tty_trust_prompt = false;
+    _ = try runGraphResolution(allocator, io, m, &looked, &.{}, &.{}, endpoint, opts);
+    try deleteRelTreeFsopen(allocator, dir);
+}
+
 /// Hashes the prior live store for rollback history. Returns `null` when the prior live
 /// store itself is unreadable or contains special files so a clean-walk install can replace
 /// a corrupt store without recording a broken rollback target.
@@ -11247,6 +11308,9 @@ pub fn installTransactional(
             working_lock.pruneUnvisited();
         }
         const upd_filter: []const []const u8 = if (opts.allow_update and options.remove_root == null and !is_weight_remove) filter else &.{};
+        if (options.registry_names.len > 0) {
+            try lookForTakenNames(allocator, io, m, &working_lock, endpoint, try childPath(a, slot, "look"), opts);
+        }
         const res = try runGraphResolution(allocator, io, m, &working_lock, effective_filter, upd_filter, endpoint, opts);
         const build_escalation = !did_full_walk and section_mode == .no_build and any_ran_build_flag;
         if (!res.escalate and !build_escalation) break :blk_run res.installed_count;
@@ -14266,6 +14330,56 @@ test "error-path: runParanoidScanWithWaivers" {
         }
     }.check, .{clean_rel});
     try std.testing.expect(runs >= 2);
+}
+
+test "error-path: lookForTakenNames" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    // `outer` needs an `inner` of its own, which a build must not reach.
+    for ([_][3][]const u8{
+        .{ "outer", "outer", "libs:\n  inner:\n    source: path\n    path: ../theirs\n" },
+        .{ "theirs", "inner", "entrypoints:\n  default:\n    library: out.txt\n    symbol: demo_init\n    build: \"false\"\n" },
+        .{ "ours", "inner", "" },
+    }) |pkg| {
+        const text = try std.fmt.allocPrint(gpa, "package:\n  name: {s}\n  version: 1.0.0\n  kind: lib\n  license: MIT\n{s}", .{ pkg[1], pkg[2] });
+        defer gpa.free(text);
+        const file = try std.fmt.allocPrint(gpa, "{s}/quickpack.yaml", .{pkg[0]});
+        defer gpa.free(file);
+        try tmp.dir.createDirPath(io, pkg[0]);
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = text });
+    }
+    const app = try std.fmt.allocPrint(gpa, "package:\n  name: app\nlibs:\n  outer:\n    source: path\n    path: {s}/outer\n  inner:\n    source: path\n    path: {s}/ours\n    endpoints: [metal]\n", .{ root, root });
+    defer gpa.free(app);
+    var m = try manifest.Manifest.parseFromYaml(gpa, app);
+    defer m.deinit();
+    const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/look", .{&tmp.sub_path});
+    defer gpa.free(dir);
+
+    var options: InstallOptions = .{
+        .target_triple = .{ .backend = "cpu", .os = "linux", .arch = "x86_64" },
+        .allow_resolution = true,
+        .run_builds = true,
+        .registry_names = &.{"inner"},
+    };
+    const lock = manifest.Lockfile.init(gpa);
+    // Each run copies a package, so only the shortest way to the refusal gets the faults.
+    const runs = try @import("qsgate").run(struct {
+        fn body(a: Allocator, io_h: std.Io, man: *const manifest.Manifest, lf: *const manifest.Lockfile, look_dir: []const u8, opts: InstallOptions) !void {
+            defer fsopen.deleteRelTreeBestEffort(std.testing.allocator, look_dir);
+            if (lookForTakenNames(a, io_h, man, lf, "cpu", look_dir, opts)) |_| return error.TestUnexpectedResult else |err| {
+                if (err != FetchError.RegistryNameTaken) return err;
+            }
+        }
+    }.body, .{ io, &m, &lock, dir, options });
+    try std.testing.expect(runs >= 2);
+
+    options.registry_names = &.{"outer"};
+    try lookForTakenNames(gpa, io, &m, &lock, "cpu", dir, options);
+    try std.testing.expect(statKindNoFollow(gpa, dir) == null);
 }
 
 test "error-path: hasPermit, completeGenerationDigest, reportOtherSections, detachWeight, pruneWeight, cloneStoreToStage, collectInstalledModelSlotNames, findRequiredWeightOwnerInModels, resolveDeclaredWeightForInstall" {

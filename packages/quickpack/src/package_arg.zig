@@ -24,6 +24,8 @@ pub const Spec = struct {
     text: []const u8,
     /// Set when `text` is a first-party short name such as `qsrv`.
     short: ?short_names.Entry = null,
+    /// The user gave a plain name, and `text` is the address that the registry has for it.
+    from_registry: bool = false,
 
     /// True for a package on GitHub: a short name, `github:owner/name` or `owner/name`.
     pub fn isGithub(self: Spec) bool {
@@ -134,8 +136,6 @@ pub const Address = struct {
 pub const Answer = struct {
     arena: std.heap.ArenaAllocator,
     found: ?Address = null,
-    /// Why there is no usable answer. It is printed already.
-    failure: ?registry.Error = null,
     /// Without `found`: every plain name that the registry has.
     names: []const []const u8 = &.{},
     /// Without `found`: packages with this name that others list. They are only shown.
@@ -147,15 +147,9 @@ pub const Answer = struct {
     }
 };
 
-/// Asks the registry for the plain name `name`, for which `isSafeName` is true.
-pub fn askRegistry(a: Allocator, io: std.Io, configured_url: ?[]const u8, name: []const u8, tool_env: tools.EnvLookup) Allocator.Error!Answer {
-    return requestAnswer(a, io, configured_url, name, tool_env) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => |failure| .{ .arena = .init(a), .failure = failure },
-    };
-}
-
-fn requestAnswer(a: Allocator, io: std.Io, configured_url: ?[]const u8, name: []const u8, tool_env: tools.EnvLookup) registry.Error!Answer {
+/// Asks the registry for the plain name `name`, for which `isSafeName` is true. An error is printed
+/// already.
+pub fn askRegistry(a: Allocator, io: std.Io, configured_url: ?[]const u8, name: []const u8, tool_env: tools.EnvLookup) registry.Error!Answer {
     const base = try registry.baseUrlAlloc(a, configured_url);
     defer a.free(base);
     const path = try std.mem.concat(a, u8, &.{ "/api/packages/", name });
@@ -465,7 +459,7 @@ test "package_arg: declaredAt finds a package by its address" {
     try std.testing.expect(declaredAt(&m, .{ .repo = "a/twin", .subdir = "" }) == null);
 }
 
-test "error-path: askRegistry, requestAnswer, parseAnswer" {
+test "error-path: askRegistry, parseAnswer" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -483,17 +477,15 @@ test "error-path: askRegistry, requestAnswer, parseAnswer" {
         fn body(alloc: Allocator, io_h: std.Io, path: []const u8) !void {
             var found = try askRegistry(alloc, io_h, null, "x", .{ .path_override = path });
             defer found.deinit();
-            // An injected fault can also end the request itself.
-            if (found.failure) |err| return err;
             try std.testing.expectEqualStrings("o/x", found.found.?.repo);
-            var unknown = try requestAnswer(alloc, io_h, null, "tool", .{ .path_override = path });
+            var unknown = try askRegistry(alloc, io_h, null, "tool", .{ .path_override = path });
             defer unknown.deinit();
             try std.testing.expectEqual(1, unknown.matches.len);
             var parsed = try parseAnswer(alloc, 200, "x", "{\"names\":[\"x\"],\"repo\":\"o/x\",\"subdir\":\"\"}");
             defer parsed.deinit();
-            var other = try askRegistry(alloc, io_h, null, "y", .{ .path_override = path });
-            defer other.deinit();
-            if (other.failure.? != error.MalformedResponse) return other.failure.?;
+            if (askRegistry(alloc, io_h, null, "y", .{ .path_override = path })) |_| return error.TestUnexpectedResult else |err| {
+                if (err != error.MalformedResponse) return err;
+            }
         }
     }.body, .{ io, bin });
     try std.testing.expect(runs >= 4);

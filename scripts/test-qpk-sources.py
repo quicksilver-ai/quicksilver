@@ -1031,7 +1031,8 @@ sys.exit(rc)
             def do_GET(self):
                 name = self.path.removeprefix("/api/packages/")
                 asked.append(name)
-                status, headers, body = answers.get(name, (500, {}, "no such row"))
+                row = answers.get(name, (500, {}, "no such row"))
+                status, headers, body = row() if callable(row) else row
                 if status is None:  # silent until the client leaves
                     self.connection.settimeout(60)
                     self.connection.recv(1)
@@ -1085,30 +1086,185 @@ sys.exit(rc)
                 text = self.manifest.read_text()
                 self.assertIn("repo: fixture/hub\n", text)
                 self.assertNotIn("0tool", text+(self.project/"quickpack.lock").read_text())
-        # The declared name needs no registry; the other name finds the same package.
+        # `install` and `add` find the declared package behind its other name.
         asked.clear()
         before = self.manifest.read_bytes()
-        self.call("install", "tool")
-        self.call("install", "--frozen")
-        self.assertEqual(asked, [])
-        for command in ("install", "add", "update"):
+        for command in ("install", "add"):
             with self.subTest(command=command):
                 self.call(command, "0tool")
                 self.assertEqual(self.manifest.read_bytes(), before)
-        self.call("remove", "0tool")
+        self.assertEqual(asked, ["0tool", "0tool"])
+        # Nothing else asks, and a declared name needs no registry.
+        asked.clear()
+        self.call("install", "tool")
+        self.call("install", "--frozen")
+        self.call("update", "tool")
+        for args in (["update"], ["remove"], ["uninstall"], ["approve"], ["approve", "--update"]):
+            with self.subTest(args=args):
+                self.call(*args, "0tool", reject=True)
+                self.assertEqual(self.manifest.read_bytes(), before)
+        self.call("remove", "tool")
         self.assertNotIn("fixture/hub", self.manifest.read_text())
+        self.assertEqual(asked, [])
 
-    def test_approve_by_plain_name(self):
-        """`approve` finds a package that is not declared yet, and one that is declared under another name."""
+    def test_approval_of_a_plain_name(self):
+        """The commands that the refused install prints work, and need no registry."""
         self.git_package("built", self.declared("  kind: lib\n", "built", self.BUILD), "https://github.com/fixture/built.git")
         subprocess.run(["git", "branch", "-M", "main"], cwd=self.root/"built", check=True)
-        self.registry({"0built": self.found("0built", "built", repo="fixture/built")})
+        asked = self.registry({"0built": self.found("0built", "built", repo="fixture/built")})
         r = self.call("install", "0built", reject=True)
         self.assertIn("BuildApprovalRequired", r.stderr)
-        self.call("approve", "0built")
-        self.call("install", "0built")
+        self.assertIn("qpk approve fixture/built && qpk install fixture/built\n", r.stderr)
+        asked.clear()
+        self.call("approve", "fixture/built")
+        self.call("install", "fixture/built")
         self.assert_installed("libs", "built", "built", "out.txt")
-        self.assertIn("approved built", self.call("approve", "0built").stderr)
+        self.assertEqual(asked, [])
+
+    def parent_and_child(self):
+        """`parent` needs `child`, which builds. The registry knows another `child`, which is also declared as `other`."""
+        other = self.git_package("other", self.declared("  kind: lib\n", "other", self.BUILD), "https://github.com/fixture/other.git")
+        subprocess.run(["git", "branch", "-M", "main"], cwd=self.root/"other", check=True)
+        self.package("child", self.declared("  kind: lib\n", "child", self.BUILD))
+        self.package("parent", self.declared("  kind: lib\n", "parent", "libs:\n  child:\n    source: path\n    path: ../child\n"))
+        self.manifest.write_text(self.manifest.read_text()+"libs:\n  parent:\n    source: path\n    path: ../parent\n"
+                                 f"  other:\n    source: github\n    repo: fixture/other\n    rev: {other.rpartition('@')[2]}\n")
+        return self.registry({"child": self.found("child", repo="fixture/other")})
+
+    def test_a_dependency_of_a_dependency_keeps_its_name(self):
+        """`approve` works on the package that is here, never on the one that the registry has."""
+        asked = self.parent_and_child()
+        child = self.project/".quickpack/libs/child/built/out.txt"
+        for answers in ("the declared address", "no usable answer"):
+            for locked in (False, True):
+                # `--update` needs a lock.
+                for args in (["approve"], ["approve", "--update"])[:1+locked]:
+                    with self.subTest(answers=answers, locked=locked, args=args):
+                        shutil.rmtree(self.root/"qpk-home", ignore_errors=True)
+                        shutil.rmtree(self.root/"home", ignore_errors=True)
+                        (self.root/"home").mkdir()
+                        shutil.rmtree(self.project/".quickpack", ignore_errors=True)
+                        (self.project/"quickpack.lock").unlink(missing_ok=True)
+                        if locked:
+                            self.call("lock")
+                        self.assertIn("approved child", self.call(*args, "child").stderr)
+                        # The permit is for `child`, so only `other` stops the install now.
+                        r = self.call("install", reject=True)
+                        self.assertIn("unapproved build for other", r.stderr)
+                        self.assertNotIn("unapproved build for child", r.stderr)
+                        self.call("approve", "other")
+                        self.call("install")
+                        self.assertTrue(child.is_file())
+            self.env |= {"QPK_REGISTRY_URL": "http://127.0.0.1:1"}
+        # An entry of its own needs an address.
+        before = self.manifest.read_bytes()
+        for command in ("install", "add"):
+            with self.subTest(command=command):
+                r = self.call(command, "child", reject=True)
+                self.assertIn("because another package needs it", r.stderr)
+                self.assertIn(f"  qpk {command} <owner>/<repo>\n", r.stderr)
+                self.assertEqual(self.manifest.read_bytes(), before)
+        self.assertEqual(asked, [])
+
+    def test_a_slot_name_is_not_a_plain_name(self):
+        """Two packages need different `child` packages, so one gets a name with a suffix."""
+        asked = self.parent_and_child()
+        self.package("child2", self.declared("  kind: lib\n", "child", self.BUILD))
+        self.package("second", self.declared("  kind: lib\n", "second", "libs:\n  child:\n    source: path\n    path: ../child2\n"))
+        self.manifest.write_text(self.manifest.read_text()+"  second:\n    source: path\n    path: ../second\n")
+        self.call("lock")
+        slot = re.search(r"child__qpk_[0-9a-f]+", (self.project/"quickpack.lock").read_text())[0]
+        self.assertIn(f"approved {slot}", self.call("approve", slot).stderr)
+        for command in ("install", "add"):
+            for name in (slot, "gone__qpk_0123456789abcdef"):
+                with self.subTest(command=command, name=name):
+                    self.call(command, name, reject=True)
+        self.assertEqual(asked, [])
+
+    def test_a_dependency_of_a_user_package_keeps_its_name(self):
+        asked = self.parent_and_child()
+        home = self.root/"qpk-home/global"
+        home.mkdir(parents=True)
+        text = self.manifest.read_text().replace("path: ..", f"path: {self.root}")
+        self.manifest.unlink()
+        (home/"quickpack.yaml").write_text(text)
+        self.call("lock", "-g")
+        for args in (["approve", "-g"], ["approve"]):
+            with self.subTest(args=args):
+                self.assertIn("approved child", self.call(*args, "child").stderr)
+        self.call("approve", "other")
+        self.call("install", "-g")
+        self.assertTrue((home/".quickpack/libs/child/built/out.txt").is_file())
+        self.assertEqual(asked, [])
+
+    def test_remove_of_a_left_command_removes_no_other_package(self):
+        """`old` is only in the list of linked commands, and the registry gives the address of `kept` for it."""
+        spec = self.git_package("kept", self.declared("  kind: lib\n", "kept"), "https://github.com/fixture/kept.git")
+        asked = self.registry({"old": self.found("old", repo="fixture/kept")})
+        old = self.package("old", self.declared("  kind: lib\n", "old", "bin:\n  old-cmd: src.txt\n"))
+        (old/"src.txt").write_text("#!/bin/sh\n")
+        (old/"src.txt").chmod(0o755)
+        self.manifest.unlink()
+        self.env |= {"QPK_INSTALL_DIR": str(self.root/"commands")}
+        self.call("install", "fixture/kept@"+spec.rpartition("@")[2])
+        listed = self.root/"qpk-home/global/quickpack.yaml"
+        kept = listed.read_bytes()
+        self.call("install", str(old))
+        self.assertTrue((self.root/"commands/old-cmd").is_symlink())
+        listed.write_bytes(kept)
+        self.assertIn("stale command", self.call("remove", "old").stderr)
+        self.assertFalse((self.root/"commands/old-cmd").is_symlink())
+        self.assertEqual(listed.read_bytes(), kept)
+        self.assertEqual(asked, [])
+
+    def test_a_name_that_a_dependency_uses_stops_the_install(self):
+        """Without a lock, qpk learns only from the download that `parent` needs another `child`. Both build."""
+        self.parent_and_child()
+        spec = self.git_package("hubchild", self.declared("  kind: lib\n", "child", self.BUILD), "https://github.com/fixture/child.git")
+        subprocess.run(["git", "branch", "-M", "main"], cwd=self.root/"hubchild", check=True)
+        self.registry({"child": self.found("child", repo="fixture/child")})
+        before = self.manifest.read_bytes()
+        for args in (["install", "child"], ["add", "child"]):
+            with self.subTest(args=args):
+                r = self.call(*args, reject=True)
+                self.assertIn("'parent' needs another package with this name", r.stderr)
+                self.assertIn("RegistryNameTaken", r.stderr)
+                self.assertNotIn("unapproved build", r.stderr)
+                self.assertEqual(self.manifest.read_bytes(), before)
+                self.assertFalse((self.project/"quickpack.lock").exists())
+                self.assertFalse((self.project/".quickpack/libs/child").exists())
+        # The printed command gives the new one another name.
+        self.call("add", "github:fixture/child", "--name", "mychild")
+        self.assertIn(spec.rpartition("@")[2], (self.project/"quickpack.lock").read_text())
+        self.assertIn("  mychild:\n", self.manifest.read_text())
+
+    def test_another_command_waits_for_the_answer(self):
+        self.git_package("hublib", self.declared("  kind: lib\n", "hublib"), "https://github.com/fixture/hublib.git")
+        subprocess.run(["git", "branch", "-M", "main"], cwd=self.root/"hublib", check=True)
+        self.package("local", self.declared("  kind: lib\n", "local"))
+        self.call("install", "../local")
+        go = threading.Event()
+        self.addCleanup(go.set)
+        row = self.found("hublib", repo="fixture/hublib")
+
+        def answer():
+            go.wait(4)
+            return row
+
+        asked = self.registry({"hublib": answer})
+        run = {"cwd": self.project, "env": self.env, "stderr": subprocess.PIPE, "text": True}
+        first = subprocess.Popen([qpk, "install", "hublib"], **run)
+        while not asked and first.poll() is None:
+            time.sleep(0.01)
+        second = subprocess.Popen([qpk, "remove", "local"], **run)
+        time.sleep(0.5)
+        self.assertIsNone(second.poll(), "the second command did not wait")
+        go.set()
+        for process in (first, second):
+            stderr = process.communicate(timeout=HANG_LIMIT_S)[1]
+            self.assertEqual(process.returncode, 0, stderr)
+        self.assert_installed("libs", "hublib")
+        self.assertNotIn("local", self.manifest.read_text())
 
     def test_plain_name_in_an_empty_home(self):
         self.git_package("hublib", self.declared("  kind: lib\n", "hublib"), "https://github.com/fixture/hublib.git")
@@ -1169,7 +1325,7 @@ sys.exit(rc)
                     asked.clear()
                     self.assertIn(message, self.call(command, name, reject=True).stderr)
                     self.assertEqual(asked, questions)
-                    self.assertFalse((self.root/"qpk-home/global/quickpack.yaml").exists())
+                    self.assertEqual(list((self.root/"qpk-home/global").iterdir()), [])
 
     def test_registry_is_not_asked(self):
         asked = self.registry({})
@@ -1179,11 +1335,11 @@ sys.exit(rc)
             with self.subTest(name=name):
                 self.call("install", name, reject=True)
         self.assertEqual(asked, [])
-        # A name that is not declared is not removed or updated, whatever the registry says.
-        for command in ("remove", "update"):
+        # Only `add` and `install` take a new package, so only they ask.
+        for command in ("remove", "update", "approve", "lock"):
             with self.subTest(command=command):
                 self.call(command, "typo", reject=True)
-        self.assertEqual(asked, ["typo", "typo"])
+        self.assertEqual(asked, [])
 
     def test_install_of_a_new_package_moves_no_other(self):
         """Not even when the new package builds, which installs the whole section again."""
@@ -1294,7 +1450,7 @@ sys.exit(rc)
                 with self.subTest(command=command, new=new):
                     self.call("add", f"../{old}/util")
                     self.assertNotIn("replaced", self.call(command, f"../{old}/util").stderr)
-                    self.assertIn(f"replaced 'util' (was path:../{old}/util); to keep both, use `qpk add` with `--name`",
+                    self.assertIn(f"replaced 'util' (was path:../{old}/util); to keep both, use `qpk add <spec> --name <other-name>`",
                                   self.call(command, f"../{new}/util").stderr)
 
     def test_plain_name_says_what_it_replaces(self):

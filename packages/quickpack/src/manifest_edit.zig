@@ -109,7 +109,9 @@ pub fn replacedAlloc(a: Allocator, m: *const Manifest, dep: *const DepSpec) !?[]
 
 /// Says after the change that `replacedAlloc` gave the source `was`.
 pub fn printReplaced(name: []const u8, was: []const u8) void {
-    std.debug.print("qpk: replaced '{s}' (was {s}); to keep both, use `qpk add` with `--name`\n", .{ name, was });
+    std.debug.print("qpk: replaced '{s}' (was {s}); to keep both, use {f}\n", .{
+        name, was, process_scope.here(&.{.{ .id = .add, .args = &.{ "<spec>", "--name", "<other-name>" } }}),
+    });
 }
 
 test "error-path: replacedAlloc" {

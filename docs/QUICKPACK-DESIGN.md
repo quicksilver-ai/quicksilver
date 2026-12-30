@@ -170,8 +170,11 @@ A package that `install` names for the first time is resolved as `add` does it: 
 
 - The answer is only an address: a GitHub repository and a folder in it. It says nothing about trust. The rules for signatures, scans and build approvals are the same as for an address that you typed.
 - `quickpack.yaml` and `quickpack.lock` hold the address, never the plain name. A later change in the registry does not move an existing project.
-- qpk asks only for a name that is not declared and not a short name, in `add`, `install`, `approve`, `update` and `remove`. The last two look for a dependency with that address. `--frozen` and `--offline` never ask.
-- qpk asks once, for at most 5 seconds, and follows no redirect. Without a usable answer, `add`, `install` and `approve` stop, change nothing and show the form with an address.
+- Only `add` and `install` ask, because only they take a new package. `approve`, `update`, `remove` and `uninstall` work with the names that are declared or installed.
+- They ask only for a name that is not declared, not a short name and not in `quickpack.lock`. A package that is there only for another package keeps its name. An entry of its own needs the address. `--frozen` and `--offline` never ask.
+- If the project already declares the package at that address under another name, qpk uses that entry.
+- If another package needs a different package with the same name, the install stops with `RegistryNameTaken` before it builds or changes anything. `add --no-install` downloads nothing, so it does not check this.
+- qpk asks once, for at most 5 seconds, and follows no redirect. Other qpk commands in the same project wait meanwhile. Without a usable answer, qpk stops, changes nothing and shows the form with an address.
 - For an unknown name, qpk lists the known names. If others list packages with that name, qpk shows their addresses and installs none of them, even if there is only one.
 
 `QPK_REGISTRY_URL` sets another registry ([ENVIRONMENT.md](ENVIRONMENT.md)).
