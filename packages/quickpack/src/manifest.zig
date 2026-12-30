@@ -1776,7 +1776,8 @@ pub const DepLock = enum {
     bound_files,
     /// In the project text and in the edge of the lock, which say which version is asked for.
     selector,
-    /// In the project text only: it does not change what is installed for this dependency.
+    /// In the project text only: it is not part of the entry's identity, but it can decide whether the
+    /// entry is installed.
     project,
     /// In neither; the table says why. The text of the project's file can still have it.
     none,
@@ -4377,7 +4378,8 @@ fn lockFieldFault(e: *const LockEntry) ?LockFieldFault {
         return .{ .field = "archive_name", .rule = "is missing, but `archive_kind` is source" };
     }
     const location_fits = switch (e.source) {
-        .github, .git => std.mem.startsWith(u8, e.resolved, "git+"),
+        .github => std.mem.startsWith(u8, e.resolved, "git+https://github.com/") and extractGithubSlug(e.resolved) != null,
+        .git => std.mem.startsWith(u8, e.resolved, "git+"),
         .hf => std.mem.startsWith(u8, e.resolved, "hf://"),
         .path => std.mem.startsWith(u8, e.resolved, "path:"),
         .url => isSafeGitUrl(e.resolved),
@@ -5595,6 +5597,11 @@ test "a lock entry whose fields do not belong together is refused (#2077)" {
         .{ .source = "hf", .resolved = "hf://acme/demo", .fields = commit, .edge = range_tag, .bad = "edges.tag" },
         // The location has the form of its source.
         .{ .source = "github", .resolved = "hf://acme/demo", .fields = commit, .bad = "resolved" },
+        .{ .source = "github", .resolved = "git+https://gitlab.com/acme/demo.git", .fields = commit, .bad = "resolved" },
+        .{ .source = "github", .resolved = "git+https://gitlab.com/acme/demo.git", .fields = commit ++ tag ++ digest, .edge = range_tag, .bad = "resolved" },
+        .{ .source = "github", .resolved = "git+https://github.com.example.org/acme/demo.git", .fields = commit, .bad = "resolved" },
+        .{ .source = "github", .resolved = "git+https://github.com/acme", .fields = commit, .bad = "resolved" },
+        .{ .source = "github", .resolved = "git+acme/demo", .fields = commit, .bad = "resolved" },
         .{ .source = "git", .resolved = "path:../demo", .fields = commit, .bad = "resolved" },
         .{ .source = "hf", .resolved = git, .fields = commit, .bad = "resolved" },
         .{ .source = "url", .resolved = "path:../demo", .bad = "resolved" },
