@@ -23,23 +23,17 @@ const HINT_ALL_KERNELS = [_][:0]const u8{
     "qs_rdna_hint_moe_gu_b8_f32",              "qs_rdna_hint_moe_dn_b2_f32",              "qs_rdna_hint_moe_dn_b3_f32",
     "qs_rdna_hint_moe_dn_b4_f32",              "qs_rdna_hint_moe_dn_b5_f32",              "qs_rdna_hint_moe_dn_b6_f32",
     "qs_rdna_hint_moe_dn_b8_f32",              "qs_rdna_hint_gemm_wmma_b4_i8",            "qs_rdna_hint_gemm_wmma_b5_i8",
-    "qs_rdna_hint_gemm_wmma_b6_i8",            "qs_rdna_hint_gemm_wmma_b8_i8",            "qs_rdna_hint_gemm_wmma_b4_i8_k256",
-    "qs_rdna_hint_gemm_wmma_b5_i8_k256",       "qs_rdna_hint_gemm_wmma_b6_i8_k256",       "qs_rdna_hint_gemm_wmma_b8_i8_k256",
-    "qs_rdna_hint_gemm_wmma_b4_i8_m128_k256",  "qs_rdna_hint_gemm_wmma_b5_i8_m128_k256",  "qs_rdna_hint_gemm_wmma_b6_i8_m128_k256",
-    "qs_rdna_hint_gemm_wmma_b8_i8_m128_k256",  "qs_rdna_hint_moe_gu_wmma_b2_i8_t32_k256", "qs_rdna_hint_moe_gu_wmma_b3_i8_t32_k256",
-    "qs_rdna_hint_moe_gu_wmma_b4_i8_t32_k256", "qs_rdna_hint_moe_gu_wmma_b5_i8_t32_k256", "qs_rdna_hint_moe_gu_wmma_b6_i8_t32_k256",
-    "qs_rdna_hint_moe_gu_wmma_b8_i8_t32_k256", "qs_rdna_hint_moe_dn_wmma_b2_i8_t32_k256", "qs_rdna_hint_moe_dn_wmma_b3_i8_t32_k256",
-    "qs_rdna_hint_moe_dn_wmma_b4_i8_t32_k256", "qs_rdna_hint_moe_dn_wmma_b5_i8_t32_k256", "qs_rdna_hint_moe_dn_wmma_b6_i8_t32_k256",
-    "qs_rdna_hint_moe_dn_wmma_b8_i8_t32_k256", "qs_rdna_hint_gemm_wmma_b4_i8_t128",       "qs_rdna_hint_gemm_wmma_b5_i8_t128",
-    "qs_rdna_hint_gemm_wmma_b6_i8_t128",       "qs_rdna_hint_gemm_wmma_b8_i8_t128",       "qs_rdna_hint_moe_gu_wmma_b2_i8_t32",
-    "qs_rdna_hint_moe_gu_wmma_b3_i8_t32",      "qs_rdna_hint_moe_gu_wmma_b4_i8_t32",      "qs_rdna_hint_moe_gu_wmma_b5_i8_t32",
-    "qs_rdna_hint_moe_gu_wmma_b6_i8_t32",      "qs_rdna_hint_moe_gu_wmma_b8_i8_t32",      "qs_rdna_hint_moe_dn_wmma_b2_i8_t32",
-    "qs_rdna_hint_moe_dn_wmma_b3_i8_t32",      "qs_rdna_hint_moe_dn_wmma_b4_i8_t32",      "qs_rdna_hint_moe_dn_wmma_b5_i8_t32",
-    "qs_rdna_hint_moe_dn_wmma_b6_i8_t32",      "qs_rdna_hint_moe_dn_wmma_b8_i8_t32",      "qs_rdna_hint_moe_gu_wmma_b2_i8_k256",
-    "qs_rdna_hint_moe_gu_wmma_b3_i8_k256",     "qs_rdna_hint_moe_gu_wmma_b4_i8_k256",     "qs_rdna_hint_moe_gu_wmma_b5_i8_k256",
-    "qs_rdna_hint_moe_gu_wmma_b6_i8_k256",     "qs_rdna_hint_moe_gu_wmma_b8_i8_k256",     "qs_rdna_hint_moe_dn_wmma_b2_i8_k256",
-    "qs_rdna_hint_moe_dn_wmma_b3_i8_k256",     "qs_rdna_hint_moe_dn_wmma_b4_i8_k256",     "qs_rdna_hint_moe_dn_wmma_b5_i8_k256",
-    "qs_rdna_hint_moe_dn_wmma_b6_i8_k256",     "qs_rdna_hint_moe_dn_wmma_b8_i8_k256",     "qs_rdna_hint_moe_tiles",
+    "qs_rdna_hint_gemm_wmma_b6_i8",            "qs_rdna_hint_gemm_wmma_b8_i8",            "qs_rdna_hint_moe_gu_wmma_b2_i8_t32_k256",
+    "qs_rdna_hint_moe_gu_wmma_b3_i8_t32_k256", "qs_rdna_hint_moe_gu_wmma_b4_i8_t32_k256", "qs_rdna_hint_moe_gu_wmma_b5_i8_t32_k256",
+    "qs_rdna_hint_moe_gu_wmma_b6_i8_t32_k256", "qs_rdna_hint_moe_gu_wmma_b8_i8_t32_k256", "qs_rdna_hint_moe_dn_wmma_b2_i8_t32_k256",
+    "qs_rdna_hint_moe_dn_wmma_b3_i8_t32_k256", "qs_rdna_hint_moe_dn_wmma_b4_i8_t32_k256", "qs_rdna_hint_moe_dn_wmma_b5_i8_t32_k256",
+    "qs_rdna_hint_moe_dn_wmma_b6_i8_t32_k256", "qs_rdna_hint_moe_dn_wmma_b8_i8_t32_k256", "qs_rdna_hint_gemm_wmma_b4_i8_t128",
+    "qs_rdna_hint_gemm_wmma_b5_i8_t128",       "qs_rdna_hint_gemm_wmma_b6_i8_t128",       "qs_rdna_hint_gemm_wmma_b8_i8_t128",
+    "qs_rdna_hint_moe_gu_wmma_b2_i8_k256",     "qs_rdna_hint_moe_gu_wmma_b3_i8_k256",     "qs_rdna_hint_moe_gu_wmma_b4_i8_k256",
+    "qs_rdna_hint_moe_gu_wmma_b5_i8_k256",     "qs_rdna_hint_moe_gu_wmma_b6_i8_k256",     "qs_rdna_hint_moe_gu_wmma_b8_i8_k256",
+    "qs_rdna_hint_moe_dn_wmma_b2_i8_k256",     "qs_rdna_hint_moe_dn_wmma_b3_i8_k256",     "qs_rdna_hint_moe_dn_wmma_b4_i8_k256",
+    "qs_rdna_hint_moe_dn_wmma_b5_i8_k256",     "qs_rdna_hint_moe_dn_wmma_b6_i8_k256",     "qs_rdna_hint_moe_dn_wmma_b8_i8_k256",
+    "qs_rdna_hint_moe_tiles",
 };
 const HINT_VERIFY_CONTRACT: op_contract.OpContract(HintVerifyArg, HintRoute, void, void) = .{
     .args = .init(.{
@@ -153,8 +147,6 @@ const DenseTile = struct {
 const DENSE_TILES = [_]DenseTile{
     .{ .suffix = "", .bm = 64, .bn = 64 },
     .{ .suffix = "_t128", .bm = 128, .bn = 128 },
-    .{ .suffix = "_k256", .bm = 64, .bn = 64 },
-    .{ .suffix = "_m128_k256", .bm = 128, .bn = 64 },
 };
 
 /// Tile of a grouped MoE WMMA kernel: `bm` rows by `bn` columns, 128 threads.
@@ -174,7 +166,6 @@ const MoeTile = struct {
 };
 const MOE_TILES = [_]MoeTile{
     .{ .suffix = "_k256", .bm = 16, .bn = 64 },
-    .{ .suffix = "_t32", .bm = 32, .bn = 128 },
     .{ .suffix = "_t32_k256", .bm = 32, .bn = 64 },
 };
 
@@ -1380,7 +1371,7 @@ fn runMoeSpeedGate(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8
     var p_tiles = try ctx.dev.compileKernel(.hsaco, hsaco, "qs_rdna_hint_moe_tiles", .fast);
     defer p_tiles.deinit();
     for ([_]usize{ 4, 5 }) |bits| {
-        for ([_]usize{ 64, 256, 512, 2048 }) |M| {
+        for ([_]usize{ 64, 256, 512, 768, 1024, 2048 }) |M| {
             if (M > max_m) continue;
             const cnt = M * 8 / E;
             for (MOE_TILES) |tile| {
