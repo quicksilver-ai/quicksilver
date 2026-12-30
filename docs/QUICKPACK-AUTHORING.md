@@ -373,7 +373,7 @@ ssh-add ~/.ssh/qpk_release_ed25519
 qpk config set publish.signing_key ~/.ssh/qpk_release_ed25519.pub
 ```
 
-Never set a private key file whose first line is not `-----BEGIN OPENSSH PRIVATE KEY-----`. Outside `quicksilver-ai`, `qpk publish --check` and `qpk publish --apply` refuse such a key, because only official releases can use an OpenSSL key.
+Never set a private key file whose first line is not `-----BEGIN OPENSSH PRIVATE KEY-----`. `qpk publish --check` and `qpk publish --apply` refuse such a key. They also refuse a private key file that other users of the computer can read: run `chmod 600` on it.
 
 In both cases, turn signing on:
 
@@ -424,7 +424,7 @@ When it signs, `qpk publish --apply` does these steps:
 3. It checks the new signature against `release.pub`.
 4. It uploads `release.pub`, `SHA256SUMS` and `SHA256SUMS.sig` with the release.
 
-When `qpk` signs with an OpenSSH key, it writes `release.pub` itself and refuses a `release.pub` that you pass with `--asset`. To change the signing for one publish:
+`qpk` writes `release.pub` itself when it signs, and refuses a `release.pub` that you pass with `--asset`. To change the signing for one publish:
 
 ```sh
 qpk publish --apply --sign-key ~/.ssh/other_ed25519   # signs with this key, also when publish.sign is false

@@ -27,7 +27,7 @@ curl -fsSLO https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/sc
 sh install-qpk.sh
 ```
 
-The script installs the latest signed release of `qpk` and `quickdevice` into `~/.local/bin`. It checks the release signature before it unpacks anything. To check the publisher key yourself before you run the script, see [Publisher key verification](../../docs/QUICKPACK-SUPPORT.md#publisher-key-verification). That section also lists the options of the script. For upgrades and rollback, see [Upgrade and recover](../../docs/QUICKPACK-SUPPORT.md#upgrade-and-recover).
+The script installs the latest signed release of `qpk` and `quickdevice` into `~/.local/bin`. It checks the release signature before it unpacks anything. It needs Python 3 and `ssh-keygen` from OpenSSH 8.2 or later. To check the publisher key yourself before you run the script, see [Publisher key verification](../../docs/QUICKPACK-SUPPORT.md#publisher-key-verification). That section also lists the options of the script. For upgrades and rollback, see [Upgrade and recover](../../docs/QUICKPACK-SUPPORT.md#upgrade-and-recover).
 
 Check the install:
 
@@ -187,7 +187,7 @@ To publish your own package, read [What you need](../../docs/QUICKPACK-AUTHORING
 
 The publisher is the GitHub account or organization in `github:<publisher>/<repo>`. A third-party publisher is any publisher other than `quicksilver-ai`. A publisher signs each release with its release key. The public half of that key is the publisher key, attached to the release as `release.pub`. A fingerprint is a short text form of a key, such as `SHA256:<base64>`.
 
-A ready-built archive runs no build, so it needs no build approval. The signature check takes the place of that approval. `qpk` checks releases of `quicksilver-ai/*` with a key built into `qpk`. An unknown publisher is a third-party publisher with no key in your trusted keys file, `allowed_signers`. The first time `qpk` would install its ready-built archive, it asks:
+A ready-built archive runs no build, so it needs no build approval. The signature check takes the place of that approval. `qpk` checks releases of `quicksilver-ai/*` in the same way, but only with a key built into `qpk`. Your trusted keys cannot add another one. An unknown publisher is a third-party publisher with no key in your trusted keys file, `allowed_signers`. The first time `qpk` would install its ready-built archive, it asks:
 
 ```text
 qpk: unknown third-party publisher '<publisher>' (<publisher>/<repo>)

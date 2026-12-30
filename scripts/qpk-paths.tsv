@@ -146,7 +146,7 @@ qsrv_files	packages/quickformats
 qsrv_files	packages/quickpack/build.zig
 qsrv_files	packages/quickpack/build.zig.zon
 qsrv_files	packages/quickpack/quickpack.yaml
-qsrv_files	packages/quickpack/release-key.sha256
+qsrv_files	packages/quickpack/release-keys.pub
 qsrv_files	packages/quickpack/src/adapter.zig
 qsrv_files	packages/quickpack/src/bin_links.zig
 qsrv_files	packages/quickpack/src/declaration.zig

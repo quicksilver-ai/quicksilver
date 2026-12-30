@@ -738,8 +738,6 @@ const CliPublishers = struct {
         };
         errdefer trust.freeTrustOverrides(ctx.gpa, overrides);
         return .{ .overrides = overrides, .known = try .init(ctx.gpa, .{
-            .release_key_path = ctx.cli_env.cfg.get(.qpk_release_key),
-            .release_key_sha256 = ctx.cli_env.cfg.get(.qpk_release_key_sha256),
             .trust_publishers = overrides,
             .home_env = ctx.cli_env.homeEnv(),
         }) };
@@ -4367,7 +4365,7 @@ fn cmdHelp(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
 fn cmdVersion(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     _ = parsed;
-    const key_tag: []const u8 = if (release_fetch.ALLOW_TEST_RELEASE_KEY) " [test-key]" else "";
+    const key_tag: []const u8 = if (trust.HAS_TEST_RELEASE_KEY) " [test-key]" else "";
     std.debug.print("qpk {s} ({s}){s} (quickpack for Quicksilver)\n", .{
         version.VERSION,
         manifest.defaultHostRev(),
@@ -4722,7 +4720,7 @@ fn cmdTrustAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var res = trust.addTrustedPublisher(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), publisher, key_arg, ctx.cli_env.toolEnv()) catch |err| {
         switch (err) {
             trust.Error.OfficialPublisherReserved => std.debug.print(
-                "qpk trust: 'quicksilver-ai' is reserved for official Quicksilver releases, which verify only against the compiled-in fingerprint\n",
+                "qpk trust: 'quicksilver-ai' is reserved: qpk checks its releases only against the built-in keys\n",
                 .{},
             ),
             trust.Error.InvalidPublisherName => std.debug.print("qpk trust: invalid publisher name '{s}' (wildcards, patterns, and whitespace are forbidden)\n", .{publisher}),
@@ -4842,8 +4840,6 @@ fn prebuiltHostFromCtx(
     return release_fetch.PrebuiltHost.fromProfile(
         triple,
         profile,
-        ctx.cli_env.cfg.get(.qpk_release_key),
-        ctx.cli_env.cfg.get(.qpk_release_key_sha256),
         trust_publishers,
         allow_tty_trust_prompt,
         ctx.cli_env.homeEnv(),

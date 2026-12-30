@@ -10,7 +10,7 @@ licenses:
   waive:
     - package: quickpack
       path: build.zig
-      sha256: "c79aef699758990c6ca9dff53cbee07f1dfae669beb6973110daa4d73a195101"
+      sha256: "7dd96bff2c0cf43ca51649cdd4d9f36a369717c9d3dddac3dbd0c959d745c381"
       reason: "umbrella header SPDX generator string literal (1 line(s))"
     - package: quickpack
       path: packages/quickpack/src/git_meta_tests.zig
@@ -40,7 +40,7 @@ security:
       sha256: "a06424aba2deee2b8222a31780c60cc7a049841abd0fb0e8e0d7193f4c2a3bc7"
       reason: "self-hosted scanner rules/docs/negative test fixtures (2 text finding(s))"
     - path: packages/quickpack/src/release_fetch.zig
-      sha256: "42ea6e9e889e591cf9409916988eea0458bac5b6dbd7497224febada538ddd27"
+      sha256: "d459851ca29bdb8bc0d7f4e24a84387d034c137f8b9eec8763c0a840f48db5f6"
       reason: "test string for the scan of a release archive (1 text finding(s))"
     - path: packages/quickpack/src/scanner.zig
       sha256: "a17cd06d0318998aabec5c075b7cc92593919388cc2f59ef2350586ddaafd794"
@@ -55,7 +55,7 @@ security:
       sha256: "861bf673e5a939b5c09806f515847fe108983f1fa46aa31d130880945c255a87"
       reason: "self-hosted scanner rules/docs/negative test fixtures (10 text finding(s))"
     - path: scripts/install-qpk.sh
-      sha256: "f090fbc1dbe334bef8dbdbd951a9be0d2a5f01c6ad607902275a4c103f806f7e"
+      sha256: "ff07ad54b597a5e7ac585f84cb6d6f73e6de9aa6c4c523ae5969c4a1f36df161"
       reason: "installer usage header comment (1 text finding(s))"
 
 scripts:
