@@ -3,7 +3,8 @@
 // Fused HC Up-Mix, and MTP Draft S4 LM-Head (`M = 1..16`, `K % 256 == 0`).
 //
 // Consumes `x_q [M, K] i8` + `x_s [M, K/256] f32` (`I8-H256-B256F`) matching prefill WMMA:
-//   - Exact int32 16-lane reduction per 256-block -> 0-ULP `M=1 == M=2..8` & `decode == prefill`.
+//   - Exact int32 16-lane reduction per 256-block -> 0-ULP `M=1 == M=2..8` row-invariant
+//     (`_m1`/`_f32` also match prefill WMMA at 0 ULP; `_k64` sums 4 K-stripes in tree order `(s0+s1)+(s2+s3)`).
 //   - AMDGPU compile requirement: `-fdenormal-fp-math=ieee` (`float_denorm_mode_16_64 == 3`).
 
 #include "qs_rdna_hint_dec.h"
