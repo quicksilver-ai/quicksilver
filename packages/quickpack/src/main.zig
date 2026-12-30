@@ -346,10 +346,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const dep_name = try allocator.dupe(u8, dep.name);
     defer allocator.free(dep_name);
 
-    const replaced: ?[]u8 = if (m.findDepConst(dep_name)) |old|
-        (if (manifest_edit.sameSource(old, &dep)) null else try old.formatSourceDisplayAlloc(allocator))
-    else
-        null;
+    const replaced = try manifest_edit.replacedAlloc(allocator, &m, &dep);
     defer if (replaced) |r| allocator.free(r);
 
     try manifest_edit.putDep(allocator, &m, &dep, explicit_build != null);
@@ -380,7 +377,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     } else {
         std.debug.print("qpk: added '{s}' to {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
     }
-    if (replaced) |was| std.debug.print("qpk: replaced '{s}' (was {s}); use --name to keep both\n", .{ dep_name, was });
+    if (replaced) |was| manifest_edit.printReplaced(dep_name, was);
 }
 
 /// Reads the kind of a new dependency from its package, with the host and trusted publishers
@@ -951,6 +948,9 @@ fn runInstallWithGen(
     defer if (inline_proposed) |p| allocator.free(p);
     var approved_spec_dep_name: ?[]u8 = null;
     defer if (approved_spec_dep_name) |n| allocator.free(n);
+    var replaced_arena: std.heap.ArenaAllocator = .init(allocator);
+    defer replaced_arena.deinit();
+    var replaced: std.ArrayListUnmanaged([2][]const u8) = .empty;
     if (inline_specs.items.len > 0) {
         var names: std.StringHashMapUnmanaged(void) = .empty;
         defer names.deinit(allocator);
@@ -974,6 +974,9 @@ fn runInstallWithGen(
                 approved_spec_dep_name = try allocator.dupe(u8, dep.name);
                 request.?.name = approved_spec_dep_name.?;
             }
+            if (request == null) if (try manifest_edit.replacedAlloc(replaced_arena.allocator(), m, &dep)) |was| {
+                try replaced.append(replaced_arena.allocator(), .{ try replaced_arena.allocator().dupe(u8, dep.name), was });
+            };
             try manifest_edit.putDep(allocator, m, &dep, false);
         }
         if (request == null) {
@@ -1226,6 +1229,7 @@ fn runInstallWithGen(
             try manifest_edit.write(allocator, gen, proposed, &renamed);
         }
     }
+    for (replaced.items) |r| manifest_edit.printReplaced(r[0], r[1]);
 
     if (ctx.auto_global and (mode == .install or mode == .resolve_add)) {
         std.debug.print("qpk: no project here: installed for your user\n", .{});
@@ -4883,13 +4887,14 @@ fn enterGlobalProjectIfRequested(
     }
 
     // Auto-init `$QUICKPACK_HOME/global/quickpack.yaml` when adding, installing, or approving
-    // inline specs or known first-party short names.
-    const auto_init = parsed.spec.id == .add or ((parsed.spec.id == .install or parsed.spec.id == .approve) and blk_in: {
-        for (parsed.positionals.items) |pos| {
-            if (package_arg.resolve(null, pos) == .spec) break :blk_in true;
-        }
-        break :blk_in false;
-    });
+    // inline specs or known first-party short names. For a plain name, `findPlainNames` does it, but
+    // only after the registry has found it.
+    const auto_init = switch (parsed.spec.id) {
+        .add, .install, .approve => for (parsed.positionals.items) |pos| {
+            if (package_arg.resolve(null, pos) == .spec) break true;
+        } else false,
+        else => false,
+    };
     const gdir = try global_store.ensureGlobalProjectDir(gpa, ctx.cli_env.homeEnv(), auto_init);
     errdefer gpa.free(gdir);
 
@@ -4912,9 +4917,17 @@ fn findPlainNames(ctx: *Ctx, parsed: *cli_args.Parsed, rewritten_specs: *std.Arr
     if (parsed.has("--frozen") or parsed.has("--offline") or parsed.get("--weight") != null) return;
 
     const gpa = ctx.gpa;
+    var asks = false;
     for (parsed.positionals.items) |arg| {
-        if (package_arg.resolve(null, arg) == .unknown and manifest.isSafeName(arg)) break;
-    } else return;
+        if (package_arg.resolve(null, arg) != .unknown) continue;
+        if (manifest.isSafeName(arg)) {
+            asks = true;
+        } else if (parsed.spec.id == .add or parsed.spec.id == .install) {
+            std.debug.print("qpk {s}: '{f}' is not a package name or an address\n", .{ parsed.spec.name, manifest.ScreenText{ .text = arg } });
+            return error.InvalidSpec;
+        }
+    }
+    if (!asks) return;
 
     // With `--name`, the user asks for a new entry, whatever is declared already.
     var m_opt = if (parsed.spec.id == .add and parsed.get("--name") != null) null else blk: {

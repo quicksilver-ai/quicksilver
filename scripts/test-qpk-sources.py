@@ -1058,6 +1058,13 @@ class PackageArguments(unittest.TestCase):
                         self.assertIn(f"qpk {command} <owner>/<repo>", r.stderr)
                     if name == "tool":
                         self.assertIn("  alice/tool\n  bob/kit//packages/tool\n", r.stderr)
+        # The same outside a project, in an empty home: no package of the user appears.
+        self.manifest.unlink()
+        for name in ("busy", "quen4", "a$b"):
+            for command in ("install", "add"):
+                with self.subTest(name=name, command=command, project=False):
+                    self.call(command, name, reject=True)
+                    self.assertFalse((self.root/"qpk-home/global/quickpack.yaml").exists())
 
     def test_registry_is_not_asked(self):
         asked = self.registry({})
@@ -1177,10 +1184,23 @@ class PackageArguments(unittest.TestCase):
         for parent in ("x", "y"):
             (self.root/parent).mkdir()
             self.package(f"{parent}/util", self.declared("  kind: lib\n", "util"))
-        said = "replaced 'util' (was path:../x/util); use --name to keep both"
-        self.assertNotIn("replaced", self.call("add", "../x/util").stderr)
-        self.assertNotIn("replaced", self.call("add", "../x/util").stderr)
-        self.assertIn(said, self.call("add", "../y/util").stderr)
+        for command in ("add", "install"):
+            for old, new in (("x", "y"), ("y", "x")):
+                with self.subTest(command=command, new=new):
+                    self.call("add", f"../{old}/util")
+                    self.assertNotIn("replaced", self.call(command, f"../{old}/util").stderr)
+                    self.assertIn(f"replaced 'util' (was path:../{old}/util); to keep both, use `qpk add` with `--name`",
+                                  self.call(command, f"../{new}/util").stderr)
+
+    def test_plain_name_says_what_it_replaces(self):
+        """The user typed only a plain name, so qpk must say that another package had the same name."""
+        self.package("hublib", self.declared("  kind: lib\n", "hublib"))
+        self.call("add", "../hublib")
+        (self.root/"git").mkdir()
+        self.git_package("git/hublib", self.declared("  kind: lib\n", "hublib"), "https://github.com/fixture/hublib.git")
+        subprocess.run(["git", "branch", "-M", "main"], cwd=self.root/"git/hublib", check=True)
+        self.registry({"0lib": self.found("0lib", repo="fixture/hublib")})
+        self.assertIn("replaced 'hublib' (was path:../hublib)", self.call("install", "0lib").stderr)
 
     def test_short_name_reaches_declared_package(self):
         before = self.pin_quickserve()

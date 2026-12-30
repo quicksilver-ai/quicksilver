@@ -98,6 +98,38 @@ pub fn sameSource(x: *const DepSpec, y: *const DepSpec) bool {
     return true;
 }
 
+/// The source of the other package that `m` declares under the name of `dep`, or null. `putDep` takes
+/// that one out.
+pub fn replacedAlloc(a: Allocator, m: *const Manifest, dep: *const DepSpec) !?[]u8 {
+    const old = m.findDepConst(dep.name) orelse return null;
+    if (sameSource(old, dep)) return null;
+    return try old.formatSourceDisplayAlloc(a);
+}
+
+/// Says after the change that `replacedAlloc` gave the source `was`.
+pub fn printReplaced(name: []const u8, was: []const u8) void {
+    std.debug.print("qpk: replaced '{s}' (was {s}); to keep both, use `qpk add` with `--name`\n", .{ name, was });
+}
+
+test "error-path: replacedAlloc" {
+    const runs = try @import("qsgate").run(struct {
+        fn body(a: Allocator) !void {
+            var m = try Manifest.parseFromYaml(a, "package:\n  name: app\nlibs:\n  tool:\n    source: path\n    path: ../tool\n");
+            defer m.deinit();
+            var same = try m.findDepConst("tool").?.clone(a);
+            defer same.deinit(a);
+            try std.testing.expect(try replacedAlloc(a, &m, &same) == null);
+            const other: DepSpec = .{ .name = @constCast("tool"), .source = .github, .repo = @constCast("acme/tool") };
+            const was = (try replacedAlloc(a, &m, &other)).?;
+            defer a.free(was);
+            try std.testing.expectEqualStrings("path:../tool", was);
+            const new: DepSpec = .{ .name = @constCast("new") };
+            try std.testing.expect(try replacedAlloc(a, &m, &new) == null);
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
+}
+
 /// Gives `dep` the kind that the project has for this package, which a package without a kind of its
 /// own keeps. Returns whether the project declares it.
 pub fn startFromDeclaredKind(m: *const Manifest, dep: *DepSpec) bool {
