@@ -1,0 +1,19 @@
+//! Writes the Metal source of the kernel. `zig build` runs it.
+
+const std = @import("std");
+const fusion = @import("quickgroup_fusion");
+const kernel = @import("graph.zig");
+
+/// The C++ files of the kernel. Each name is a `cpp_header` of the graph, and build.zig says where the file is.
+const kernel_files = [_]fusion.codegen.PortableUnit{
+    .{ .name = "fusion/map_core.qkh.hpp", .source = @embedFile("fusion/map_core.qkh.hpp") },
+    .{ .name = "fusion/smoke_bf16_hooks.qkh.hpp", .source = @embedFile("fusion/smoke_bf16_hooks.qkh.hpp") },
+    .{ .name = "kernels/scale.qkh.hpp", .source = @embedFile("kernels/scale.qkh.hpp") },
+};
+
+pub fn main(init: std.process.Init) !void {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const source = try fusion.codegen.emitKernelSource(init.gpa, kernel.root, kernel.abi, .fast_lossless, .metal, &kernel_files, null, &.{});
+    defer init.gpa.free(source);
+    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[1], .data = source });
+}

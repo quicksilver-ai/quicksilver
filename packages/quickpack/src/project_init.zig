@@ -184,6 +184,8 @@ pub const ProjectFile = struct {
 pub const Template = struct {
     name: []const u8,
     summary: []const u8,
+    /// What `qpk init` prints as the next commands.
+    kind: enum { model, kernel } = .model,
     /// With `@…@` placeholders, which `renderTemplate` fills in. `quickpack.yaml` is the last one: see `Plan`.
     files: []const ProjectFile,
 };
@@ -235,13 +237,28 @@ pub const TEMPLATES = [_]Template{
             .{ .path = manifest.MANIFEST_FILE, .text = @embedFile("templates/model-cpp/quickpack.yaml.tmpl") },
         }),
     },
+    .{
+        .name = "kernel-kgdag",
+        .summary = "A Metal kernel made of parts, with a check of the shader. It multiplies BF16 values until you add your calculation.",
+        .kind = .kernel,
+        .files = &.{
+            .{ .path = "build.zig", .text = @embedFile("templates/kernel-kgdag/build.zig.tmpl") },
+            .{ .path = "build.zig.zon", .text = @embedFile("templates/kernel-kgdag/build.zig.zon.tmpl") },
+            .{ .path = "kernels/scale.qkh.hpp", .text = @embedFile("templates/kernel-kgdag/kernels/scale.qkh.hpp.tmpl") },
+            .{ .path = "src/check.zig", .text = @embedFile("templates/kernel-kgdag/src/check.zig.tmpl") },
+            .{ .path = "src/gen.zig", .text = @embedFile("templates/kernel-kgdag/src/gen.zig.tmpl") },
+            .{ .path = "src/gpu_test.zig", .text = @embedFile("templates/kernel-kgdag/src/gpu_test.zig.tmpl") },
+            .{ .path = "src/graph.zig", .text = @embedFile("templates/kernel-kgdag/src/graph.zig.tmpl") },
+            .{ .path = manifest.MANIFEST_FILE, .text = @embedFile("templates/kernel-kgdag/quickpack.yaml.tmpl") },
+        },
+    },
 };
 
 /// The quicksilver archive that the templates build with. A commit cannot name its own hash, so this is an older
 /// commit. `scripts/test-qpk-init-template.py` builds each template with it, and requires that it contains the
 /// previous qpk release. So the pull request with a new qpk version moves it.
-const TEMPLATE_QUICKSILVER_COMMIT = "9ea0f1ac8425b1f402407a0813ba8ee455a05d7b";
-const TEMPLATE_QUICKSILVER_HASH = "quicksilver-0.1.0-v3PSMwCVLwOlhePLxq7CSc7bYXXOtcQpsxMEMZKOsHJG";
+const TEMPLATE_QUICKSILVER_COMMIT = "734645b4654d17fffc40801f11bdbf7bb2492974";
+const TEMPLATE_QUICKSILVER_HASH = "quicksilver-0.1.0-v3PSM_a5SgPBPazbiREOUg1srmfSLo6q90b4j8jkh-7J";
 
 pub fn findTemplate(name: []const u8) ?*const Template {
     for (&TEMPLATES) |*t| {

@@ -201,11 +201,12 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .unchanged => " ('" ++ project_init.GITIGNORE_FILE ++ "' already up to date)",
     };
     std.debug.print("qpk: initialized '{s}', '{s}/'{s}\n", .{ manifest.MANIFEST_FILE, manifest.STORE_DIR, gi_note });
-    if (template) |t| {
-        std.debug.print("qpk: '{s}' is a {s} package. Next, build and start it:\n  zig build\n  qsrv --engine ./zig-out/lib/lib{s}{s} --model ./model\n", .{
+    if (template) |t| switch (t.kind) {
+        .model => std.debug.print("qpk: '{s}' is a {s} package. Next, build and start it:\n  zig build\n  qsrv --engine ./zig-out/lib/lib{s}{s} --model ./model\n", .{
             pkg_name, t.name, try project_init.zigPackageName(arena, pkg_name), builtin.target.dynamicLibSuffix(),
-        });
-    }
+        }),
+        .kernel => std.debug.print("qpk: '{s}' is a {s} package. Next, build and test it:\n  zig build test\n  zig build gpu-test    # on a Mac\n", .{ pkg_name, t.name }),
+    };
 }
 
 fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
