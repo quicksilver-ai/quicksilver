@@ -796,6 +796,11 @@ test "sampler (#2237): keepCount cuts by top_p against the total, then by min_p"
         .{ .top_p = 0.76, .min_p = 0.5, .keep = 2 },
         .{ .top_p = 0.5, .min_p = 0.25, .keep = 1 },
     }) |c| try std.testing.expectEqual(c.keep, keepCount(&weights, c.total, c.top_p, c.min_p));
+
+    // Probabilities 0.5, 0.3, 0.15, 0.05, with the last token in the list or only in the total.
+    const row = [_]f64{ 1.0, 0.6, 0.3, 0.1 };
+    try std.testing.expectEqual(3, keepCount(&row, 2.0, 0.82, 0.2));
+    try std.testing.expectEqual(3, keepCount(row[0..3], 2.0, 0.82, 0.2));
 }
 
 test "sampler: computeLogprob matches log-softmax and orders top-k deterministically" {
