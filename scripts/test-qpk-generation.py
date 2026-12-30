@@ -229,6 +229,33 @@ def second_uninstall_frees_the_weight(p: Project) -> None:
     assert r.returncode != 0 and "is not installed" in r.stderr, r.stderr
 
 
+def printed_command_clears_the_shared_store(p: Project) -> None:
+    """The older version is gone, but the shared store cannot be cleared: the lock of the user's packages is damaged."""
+    p.depend("a")
+    p.depend("w", kind="weights")
+    p.ok("install")
+    p.ok("install", "--weight", "w")
+    home = Path(p.env["QUICKPACK_HOME"])
+
+    def stored() -> list[Path]:
+        return [f for f in home.glob("store/src/*/tree/quickpack.yaml") if "name: w\n" in f.read_text()]
+
+    assert stored(), "the shared store does not hold the weight"
+    user_lock = home / "global/quickpack.lock"
+    user_lock.parent.mkdir(exist_ok=True)
+    user_lock.write_text("damaged\n")
+    r = p.run("uninstall", "--weight", "w")
+    user_lock.unlink()
+    assert r.returncode == 0 and "to repair, run: " in r.stderr, r.stderr
+    assert not list(p.dir.glob(".qpk-history/*/store/weights/w")), "the older version with the weight is still there"
+    assert stored(), "the shared store was cleared, so this case tests nothing"
+
+    command = r.stderr.split("to repair, run: ")[1].splitlines()[0]
+    env = {**p.env, "PATH": f"{Path(p.qpk).parent}:{p.env['PATH']}"}
+    r = subprocess.run(["sh", "-c", command], cwd=p.dir, env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0 and not stored(), f"{command}: rc {r.returncode}: {r.stderr.strip()[-300:]}"
+
+
 def offline_weight_matches_patch(p: Project) -> None:
     p.depend("a")
     p.depend("w", kind="weights")
@@ -1013,6 +1040,7 @@ CASES = (
     missing_older_version,
     pinned_weight_stays,
     second_uninstall_frees_the_weight,
+    printed_command_clears_the_shared_store,
     offline_weight_matches_patch,
     user_update_keeps_builds,
     names_do_not_share_builds,

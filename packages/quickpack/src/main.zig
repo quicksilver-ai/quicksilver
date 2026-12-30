@@ -676,7 +676,8 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     };
 
     const gflag: []const u8 = if (ctx.global_dir != null) " -g" else "";
-    const free_space = try std.fmt.allocPrint(allocator, "qpk uninstall{s} --weight {s} && qpk store gc", .{ gflag, weight_name });
+    // `;` and not `&&`: if no older version is left, the uninstall fails, and the shared store still has to be cleared.
+    const free_space = try std.fmt.allocPrint(allocator, "qpk uninstall{s} --weight {s}; qpk store gc", .{ gflag, weight_name });
     defer allocator.free(free_space);
     if (keep_cache) {
         std.debug.print("qpk: uninstalled weight '{s}' (kept its copies in older versions and in the shared store; to free the disk space, run: {s})\n", .{ weight_name, free_space });
