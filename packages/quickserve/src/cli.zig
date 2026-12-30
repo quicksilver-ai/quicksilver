@@ -381,13 +381,12 @@ pub fn parseCommand(args: []const []const u8) ParseError!Command {
     if (args.len >= 1 and std.mem.eql(u8, args[0], "check-abi")) {
         return .{ .check_abi = try parseCheckAbiArgs(args[1..]) };
     }
-    if (args.len == 6 and std.mem.eql(u8, args[0], check_abi.WORKER_COMMAND)) {
+    if (args.len == 5 and std.mem.eql(u8, args[0], check_abi.WORKER_COMMAND)) {
         return .{ .check_abi_worker = .{
             .library = args[1],
             .package_dir = args[2],
             .backend = args[3],
             .empty_dir = args[4],
-            .timeout_s = try parseTimeout(args[5]),
         } };
     }
     if (args.len >= 1 and std.mem.eql(u8, args[0], "kl-eval")) {
