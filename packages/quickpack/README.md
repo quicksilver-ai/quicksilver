@@ -127,7 +127,7 @@ In a project, `qpk add` only downloads. If a package has a build command, run `q
 | `qpk key generate\|select\|list\|show\|export` | Makes a key for signed releases, selects the one that signs, and prints fingerprints and public keys. It never replaces a key. |
 | `qpk trust add\|list\|remove` | Manages the SSH keys of other publishers that you trust. Compare a key's `SHA256:` fingerprint with one from another source before you add it. |
 | `qpk registry orgs`, `qpk registry show <org>`, `qpk registry history <org>` | Shows the organizations on [qsrv.ai](https://qsrv.ai), their repositories and members, and the last changes. `--json` prints JSON. A listing does not make a package trusted. |
-| `qpk registry register <org>`, `qpk registry add\|remove <org>/<repo>` | Registers your organization on qsrv.ai, and lists your repositories there. [List your packages on qsrv.ai](../../docs/QUICKPACK-AUTHORING.md#list-your-packages-on-qsrvai) has the steps. |
+| `qpk registry register <org>`, `qpk registry add\|remove <org>/<repo>` | Registers your organization on qsrv.ai, and lists your repositories there. More commands manage its members and keys. [List your packages on qsrv.ai](../../docs/QUICKPACK-AUTHORING.md#list-your-packages-on-qsrvai) has the steps. |
 | `qpk rollback` | Goes back to the previous install, without a network. |
 
 Zig programs can read an installed project with the module `quickpack_lookup` ([src/lookup.zig](src/lookup.zig)). It only reads. `qsrv` uses it.
