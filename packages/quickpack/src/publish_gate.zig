@@ -17,6 +17,8 @@
 
 const std = @import("std");
 const fsopen = @import("fsopen");
+const process_scope = @import("process_scope.zig");
+const cli_args = @import("cli_args.zig");
 const fetcher = @import("fetcher.zig");
 const receipt_mod = @import("receipt.zig");
 const license = @import("license.zig");
@@ -180,9 +182,11 @@ pub const GateReport = struct {
             }
         }
         if (self.store_mismatch) {
-            std.debug.print("  [store] MISMATCH: {s}\n", .{
-                self.store_mismatch_reason orelse "installed store does not match quickpack.lock — run `qpk install --frozen`",
-            });
+            if (self.store_mismatch_reason) |why| {
+                std.debug.print("  [store] MISMATCH: {s}\n", .{why});
+            } else {
+                std.debug.print("  [store] MISMATCH: installed store does not match quickpack.lock — run {f}\n", .{process_scope.here(&.{.{ .id = .install, .args = &.{"--frozen"} }})});
+            }
         }
     }
 
@@ -234,13 +238,26 @@ pub const GateReport = struct {
             }
         }
         if (self.notices_mismatch) {
-            std.debug.print("qpk publish: {s}\n", .{self.notices_reason orelse "THIRD_PARTY_NOTICES.md is out of date — run `qpk notices --write` and commit"});
+            if (self.notices_reason) |why| {
+                std.debug.print("qpk publish: {s}\n", .{why});
+            } else {
+                std.debug.print("qpk publish: THIRD_PARTY_NOTICES.md is out of date — run {f} and commit\n", .{process_scope.here(&.{.{ .id = .notices, .args = &.{"--write"} }})});
+            }
         }
         if (self.citations_mismatch) {
-            std.debug.print("qpk publish: {s}\n", .{self.citations_reason orelse "CITATIONS.md is out of date — run `qpk citations --write` and commit"});
+            if (self.citations_reason) |why| {
+                std.debug.print("qpk publish: {s}\n", .{why});
+            } else {
+                std.debug.print("qpk publish: CITATIONS.md is out of date — run {f} and commit\n", .{process_scope.here(&.{.{ .id = .citations, .args = &.{"--write"} }})});
+            }
         }
     }
 };
+
+/// Why a generated file at HEAD is refused, and the command that writes it again.
+fn staleFileReason(allocator: Allocator, why: []const u8, id: cli_args.CommandId) error{OutOfMemory}![]u8 {
+    return std.fmt.allocPrint(allocator, "{s} {f} and commit", .{ why, process_scope.here(&.{.{ .id = id, .args = &.{"--write"} }}) });
+}
 
 const LoadedStoreLock = struct {
     read: lock_reader.Read,
@@ -261,17 +278,19 @@ fn loadStoreLock(
     const prefix = if (mode == .publish) "qpk publish" else "qpk licenses";
     var store_lock = lock_reader.read(allocator, st.fd, ".qpk-lock", store.STORE_LOCK_DISPLAY_PATH, .{
         .command = "",
+        .scope = process_scope.get(),
         .missing = .refuse,
         .legacy_v1 = if (mode == .report) .allow else .refuse,
         .v4 = if (mode == .report) .allow else .refuse,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            const msg = "installed store lock '.quickpack/.qpk-lock' is missing or unreadable — run `qpk install --frozen`";
+            const msg = try std.fmt.allocPrint(allocator, "installed store lock '.quickpack/.qpk-lock' is missing or unreadable — run {f}", .{process_scope.here(&.{.{ .id = .install, .args = &.{"--frozen"} }})});
             if (mode == .publish) {
+                defer allocator.free(msg);
                 std.debug.print("{s}: {s}\n", .{ prefix, msg });
             } else {
-                out_reason.* = try allocator.dupe(u8, msg);
+                out_reason.* = msg;
             }
             return error.StoreMismatch;
         },
@@ -283,14 +302,13 @@ fn loadStoreLock(
             // Read-only `qpk licenses` allows inspecting legacy unsectioned lockfiles (`section_key == null`)
             // against a v4 store; entry verification matches `kind` + `sha256` and re-hashes bytes on disk.
             if (mode == .report) break :blk null;
-            const msg = "installed store lock '.quickpack/.qpk-lock' is v4 but no target section was selected — run `qpk install --frozen`";
-            std.debug.print("{s}: {s}\n", .{ prefix, msg });
+            std.debug.print("{s}: installed store lock '.quickpack/.qpk-lock' is v4 but no target section was selected — run {f}\n", .{ prefix, process_scope.here(&.{.{ .id = .install, .args = &.{"--frozen"} }}) });
             return error.StoreMismatch;
         };
         for (store_lock.lock.sections.items) |*sec| {
             if (std.mem.eql(u8, sec.key, sk)) break :blk sec;
         }
-        const msg = try std.fmt.allocPrint(allocator, "installed store lock '.quickpack/.qpk-lock' is missing section '{s}' — run `qpk install --frozen`", .{sk});
+        const msg = try std.fmt.allocPrint(allocator, "installed store lock '.quickpack/.qpk-lock' is missing section '{s}' — run {f}", .{ sk, process_scope.here(&.{.{ .id = .install, .args = &.{"--frozen"} }}) });
         if (mode == .publish) {
             defer allocator.free(msg);
             std.debug.print("{s}: {s}\n", .{ prefix, msg });
@@ -332,7 +350,7 @@ fn verifyEntryMatchesStoreLock(
         break :blk_v4_leg name_fallback;
     };
     const se = se_opt orelse {
-        const msg = try std.fmt.allocPrint(allocator, "installed store is missing entry for '{s}' — run `qpk install --frozen`", .{e.name});
+        const msg = try std.fmt.allocPrint(allocator, "installed store is missing entry for '{s}' — run {f}", .{ e.name, process_scope.here(&.{.{ .id = .install, .args = &.{"--frozen"} }}) });
         if (mode == .publish) {
             defer allocator.free(msg);
             std.debug.print("{s}: {s}\n", .{ prefix, msg });
@@ -343,9 +361,9 @@ fn verifyEntryMatchesStoreLock(
     };
     if (se.kind != e.kind or !std.mem.eql(u8, se.sha256, e.sha256)) {
         const msg = if (section_key) |sk|
-            try std.fmt.allocPrint(allocator, "installed store for '{s}' does not match quickpack.lock (HashMismatch for section {s}) — run `qpk install --frozen`", .{ e.name, sk })
+            try std.fmt.allocPrint(allocator, "installed store for '{s}' does not match quickpack.lock (HashMismatch for section {s}) — run {f}", .{ e.name, sk, process_scope.here(&.{.{ .id = .install, .args = &.{"--frozen"} }}) })
         else
-            try std.fmt.allocPrint(allocator, "installed store for '{s}' does not match quickpack.lock (HashMismatch) — run `qpk install --frozen`", .{e.name});
+            try std.fmt.allocPrint(allocator, "installed store for '{s}' does not match quickpack.lock (HashMismatch) — run {f}", .{ e.name, process_scope.here(&.{.{ .id = .install, .args = &.{"--frozen"} }}) });
         if (mode == .publish) {
             defer allocator.free(msg);
             std.debug.print("{s}: {s}\n", .{ prefix, msg });
@@ -409,7 +427,7 @@ pub fn publishLicenseGate(
     if (opts.entries.len > 0) {
         if (opts.store_opt == null) {
             if (opts.mode == .publish) {
-                std.debug.print("qpk publish: package store not installed — run `qpk install --frozen`\n", .{});
+                std.debug.print("qpk publish: package store not installed — run {f}\n", .{process_scope.here(&.{.{ .id = .install, .args = &.{"--frozen"} }})});
                 return error.NotInstalled;
             }
             for (opts.entries) |*e| {
@@ -440,7 +458,7 @@ pub fn publishLicenseGate(
                     .ok => {},
                     .missing => {
                         if (opts.mode == .publish) {
-                            std.debug.print("qpk publish: package '{s}' not installed — run `qpk install --frozen`\n", .{e.name});
+                            std.debug.print("qpk publish: package '{s}' not installed — run {f}\n", .{ e.name, process_scope.here(&.{.{ .id = .install, .args = &.{"--frozen"} }}) });
                             return error.NotInstalled;
                         }
                         const name_copy = try allocator.dupe(u8, e.name);
@@ -500,9 +518,9 @@ pub fn publishLicenseGate(
                         .ok => |*d| d,
                         .missing => {
                             if (opts.mode == .publish) {
-                                std.debug.print("qpk publish: package '{s}' not installed — run `qpk install --frozen`\n", .{e.name});
+                                std.debug.print("qpk publish: package '{s}' not installed — run {f}\n", .{ e.name, process_scope.here(&.{.{ .id = .install, .args = &.{"--frozen"} }}) });
                             } else {
-                                std.debug.print("qpk licenses: package '{s}' not installed — run `qpk install --frozen`\n", .{e.name});
+                                std.debug.print("qpk licenses: package '{s}' not installed — run {f}\n", .{ e.name, process_scope.here(&.{.{ .id = .install, .args = &.{"--frozen"} }}) });
                             }
                             return error.NotInstalled;
                         },
@@ -558,14 +576,14 @@ pub fn publishLicenseGate(
                         switch (digest_out) {
                             .match => {},
                             .not_built => if (opts.mode == .publish) {
-                                std.debug.print("qpk publish: {s} is not built; run `qpk install`\n", .{e.name});
+                                std.debug.print("qpk publish: {s} is not built; run {f}\n", .{ e.name, process_scope.here(&.{.{ .id = .install }}) });
                                 return error.NotBuilt;
                             },
                             .mismatch => {
                                 const msg = if (opts.section_key) |sk|
-                                    try std.fmt.allocPrint(allocator, "installed store for '{s}' does not match quickpack.lock (HashMismatch for section {s}) — run `qpk install --frozen`", .{ e.name, sk })
+                                    try std.fmt.allocPrint(allocator, "installed store for '{s}' does not match quickpack.lock (HashMismatch for section {s}) — run {f}", .{ e.name, sk, process_scope.here(&.{.{ .id = .install, .args = &.{"--frozen"} }}) })
                                 else
-                                    try std.fmt.allocPrint(allocator, "installed store for '{s}' does not match quickpack.lock (HashMismatch) — run `qpk install --frozen`", .{e.name});
+                                    try std.fmt.allocPrint(allocator, "installed store for '{s}' does not match quickpack.lock (HashMismatch) — run {f}", .{ e.name, process_scope.here(&.{.{ .id = .install, .args = &.{"--frozen"} }}) });
                                 if (opts.mode == .publish) {
                                     defer allocator.free(msg);
                                     std.debug.print("qpk publish: {s}\n", .{msg});
@@ -624,10 +642,7 @@ pub fn publishLicenseGate(
                     defer allocator.free(expected_empty);
                     if (!std.mem.eql(u8, committed, expected_empty)) {
                         gate.notices_mismatch = true;
-                        gate.notices_reason = try allocator.dupe(
-                            u8,
-                            "THIRD_PARTY_NOTICES.md at HEAD is out of date for 0 locked dependencies — remove it or run `qpk notices --write` and commit",
-                        );
+                        gate.notices_reason = try staleFileReason(allocator, "THIRD_PARTY_NOTICES.md at HEAD is out of date for 0 locked dependencies — remove it or run", .notices);
                     }
                 }
             } else {
@@ -644,27 +659,18 @@ pub fn publishLicenseGate(
                 if (committed_opt) |committed| {
                     if (!std.mem.eql(u8, committed, expected_notices)) {
                         gate.notices_mismatch = true;
-                        gate.notices_reason = try allocator.dupe(
-                            u8,
-                            "THIRD_PARTY_NOTICES.md at HEAD does not match locked dependencies — run `qpk notices --write` and commit",
-                        );
+                        gate.notices_reason = try staleFileReason(allocator, "THIRD_PARTY_NOTICES.md at HEAD does not match locked dependencies — run", .notices);
                     }
                 } else {
                     gate.notices_mismatch = true;
-                    gate.notices_reason = try allocator.dupe(
-                        u8,
-                        "THIRD_PARTY_NOTICES.md is missing at HEAD — run `qpk notices --write` and commit",
-                    );
+                    gate.notices_reason = try staleFileReason(allocator, "THIRD_PARTY_NOTICES.md is missing at HEAD — run", .notices);
                 }
             }
         } else |err| switch (err) {
             fsopen.Error.OutOfMemory => return error.OutOfMemory,
             else => {
                 gate.notices_mismatch = true;
-                gate.notices_reason = try allocator.dupe(
-                    u8,
-                    "THIRD_PARTY_NOTICES.md is unreadable or not a regular file — run `qpk notices --write` and commit",
-                );
+                gate.notices_reason = try staleFileReason(allocator, "THIRD_PARTY_NOTICES.md is unreadable or not a regular file — run", .notices);
             },
         }
 
@@ -685,10 +691,7 @@ pub fn publishLicenseGate(
                     defer allocator.free(expected_empty);
                     if (!std.mem.eql(u8, committed, expected_empty)) {
                         gate.citations_mismatch = true;
-                        gate.citations_reason = try allocator.dupe(
-                            u8,
-                            "CITATIONS.md at HEAD is out of date for 0 locked dependencies — remove it or run `qpk citations --write` and commit",
-                        );
+                        gate.citations_reason = try staleFileReason(allocator, "CITATIONS.md at HEAD is out of date for 0 locked dependencies — remove it or run", .citations);
                     }
                 }
             } else {
@@ -706,27 +709,18 @@ pub fn publishLicenseGate(
                 if (committed_cit_opt) |committed| {
                     if (!std.mem.eql(u8, committed, expected_citations)) {
                         gate.citations_mismatch = true;
-                        gate.citations_reason = try allocator.dupe(
-                            u8,
-                            "CITATIONS.md at HEAD does not match locked dependencies — run `qpk citations --write` and commit",
-                        );
+                        gate.citations_reason = try staleFileReason(allocator, "CITATIONS.md at HEAD does not match locked dependencies — run", .citations);
                     }
                 } else {
                     gate.citations_mismatch = true;
-                    gate.citations_reason = try allocator.dupe(
-                        u8,
-                        "CITATIONS.md is missing at HEAD — run `qpk citations --write` and commit",
-                    );
+                    gate.citations_reason = try staleFileReason(allocator, "CITATIONS.md is missing at HEAD — run", .citations);
                 }
             }
         } else |err| switch (err) {
             fsopen.Error.OutOfMemory => return error.OutOfMemory,
             else => {
                 gate.citations_mismatch = true;
-                gate.citations_reason = try allocator.dupe(
-                    u8,
-                    "CITATIONS.md is unreadable or not a regular file — run `qpk citations --write` and commit",
-                );
+                gate.citations_reason = try staleFileReason(allocator, "CITATIONS.md is unreadable or not a regular file — run", .citations);
             },
         }
     }

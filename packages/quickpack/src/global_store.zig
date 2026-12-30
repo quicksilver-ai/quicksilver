@@ -14,6 +14,7 @@
 //! `quickpack.lock`, `quickpack.yaml`, `qpk run` environment, or `qpk path` output.
 const std = @import("std");
 const fsopen = @import("fsopen");
+const process_scope = @import("process_scope.zig");
 const manifest = @import("manifest.zig");
 const home_env_mod = @import("home_env.zig");
 const receipt_mod = @import("receipt.zig");
@@ -561,8 +562,8 @@ pub const GlobalStore = struct {
             if (err != error.StoreCorrupted) return err;
             if (offline) {
                 std.debug.print(
-                    "qpk: the stored copy of '{s}' is damaged; run `qpk install` without `--offline` to replace it\n",
-                    .{package},
+                    "qpk: the stored copy of '{s}' is damaged; run {f} without `--offline` to replace it\n",
+                    .{ package, process_scope.here(&.{.{ .id = .install }}) },
                 );
                 return err;
             }
@@ -785,7 +786,7 @@ pub const GlobalStore = struct {
                 },
             }
         }
-        std.debug.print("qpk: the stored copy of '{s}' cannot be replaced; run `qpk store gc`\n", .{package});
+        std.debug.print("qpk: the stored copy of '{s}' cannot be replaced; run {f}\n", .{ package, process_scope.here(&.{.{ .id = .store_gc }}) });
         return error.StoreCorrupted;
     }
 
@@ -1006,18 +1007,19 @@ fn collectKeepKeysFromProjectDir(
         .max_bytes = 0,
     }, .file) catch |err| return mapFsErr(err);
     if (lf_stat != null) {
-        const user_packages = !std.mem.eql(u8, project_path, ".");
-        const lock_path = if (user_packages)
-            try std.fmt.allocPrint(a, "{s}/{s}", .{ project_path, manifest.LOCK_FILE })
+        const here = std.mem.eql(u8, project_path, ".");
+        const lock_path = if (here)
+            try a.dupe(u8, manifest.LOCK_FILE)
         else
-            try a.dupe(u8, manifest.LOCK_FILE);
+            try std.fmt.allocPrint(a, "{s}/{s}", .{ project_path, manifest.LOCK_FILE });
         defer a.free(lock_path);
         var rd = lock_reader.read(a, project_dir_fd, manifest.LOCK_FILE, lock_path, .{
             .command = "qpk store",
+            // The other folder is that of the user's packages.
+            .scope = if (here) process_scope.get() else .user,
             .missing = .empty,
             .legacy_v1 = .allow,
             .earlier_v4 = .refuse,
-            .earlier_v4_message = if (user_packages) "an earlier qpk wrote the lock of your own packages; run `qpk lock -g` to rewrite it" else null,
             .v4 = .allow,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,

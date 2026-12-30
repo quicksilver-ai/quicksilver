@@ -19,6 +19,7 @@
 //!   (`acquireRead` -> `hasPendingRecovery` -> `readFn` -> `lockAppeared` on both ok and
 //!   error results -> one retry under `LOCK_SH`).
 
+const command_text = @import("command_text.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
@@ -191,6 +192,8 @@ pub fn readScoped(
     history_rel: []const u8,
     history_display: []const u8,
     out_lock: ?*?fsopen.FileLock,
+    /// The command that repairs an interrupted transaction; null: the caller says it.
+    repair: ?command_text.Text,
     ctx: anytype,
     comptime readFn: fn (@TypeOf(ctx), Allocator) E!T,
     comptime deinitFn: ?fn (*T, Allocator) void,
@@ -205,7 +208,11 @@ pub fn readScoped(
         };
 
         if (try hasPendingRecovery(allocator, anchor_fd, history_rel)) {
-            std.debug.print("qpk: interrupted transaction detected in '{s}'; run `qpk recover` (`qpk recover -g` for your own packages)\n", .{history_display});
+            if (repair) |command| {
+                std.debug.print("qpk: interrupted transaction detected in '{s}'; run {f}\n", .{ history_display, command });
+            } else {
+                std.debug.print("qpk: interrupted transaction detected in '{s}'\n", .{history_display});
+            }
             return error.RecoveryRequired;
         }
 
@@ -275,7 +282,7 @@ test "error-path: acquireWrite, acquireRead, lockAppeared, hasPendingRecovery, r
             if (lock_opt) |*l| l.release();
             _ = try lockAppeared(a, fd, DEFAULT_HISTORY_REL);
             _ = try hasPendingRecovery(a, fd, DEFAULT_HISTORY_REL);
-            const got = try readScoped([]u8, TestErr, a, fd, DEFAULT_HISTORY_REL, DEFAULT_HISTORY_REL, null, {}, readAlloc, freeSlice);
+            const got = try readScoped([]u8, TestErr, a, fd, DEFAULT_HISTORY_REL, DEFAULT_HISTORY_REL, null, null, {}, readAlloc, freeSlice);
             a.free(got);
         }
     }.runRead, .{root_dir.fd});

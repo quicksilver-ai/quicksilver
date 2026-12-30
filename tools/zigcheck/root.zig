@@ -16,6 +16,7 @@ pub const ep1 = @import("ep1.zig");
 pub const table = @import("table.zig");
 pub const resolved_graph = @import("resolved_graph.zig");
 pub const kernel_coverage = @import("kernel_coverage.zig");
+pub const import_closure = @import("import_closure.zig");
 pub const zon_paths = @import("zon_paths.zig");
 pub const mlx_attribution = @import("mlx_attribution.zig");
 pub const vendored_json = @import("vendored_json.zig");
@@ -255,6 +256,8 @@ pub const StringsMatchOnlyInOwners = struct {
     exact: []const []const u8 = &.{},
     prefixes: []const []const u8 = &.{},
     suffixes: []const []const u8 = &.{},
+    /// Anywhere in the string. `ignore_case` holds here too.
+    contains: []const []const u8 = &.{},
     ignore_case: bool = false,
 };
 
@@ -493,6 +496,7 @@ pub fn checkTreeWithOptions(
     }
     try state.finalize(allocator, rows, computed_allow, &report);
     if (opts.whole_repo) try kernel_coverage.checkRepoFiles(allocator, tree.files.items, &report);
+    if (opts.whole_repo) try import_closure.checkRepoFiles(allocator, tree.files.items, &report);
     try zon_paths.checkTreeMetadata(allocator, &tree, &report);
     if (opts.whole_repo) try mlx_attribution.checkRepoTree(allocator, tree.attr_files.items, tree.mlx_kernel_names.items, tree.all_dirs.items, &report);
     if (opts.whole_repo) try checkRoots(allocator, tree.all_dirs.items, opts.walk.extra_skip_root_dir, &report);

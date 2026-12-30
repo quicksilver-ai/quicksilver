@@ -2380,8 +2380,10 @@ fn plantedStatement(a: std.mem.Allocator, rule: zc.Rule) !?[]u8 {
             try p(a, "_ = \"{s}\";", .{spec.exact[0]})
         else if (spec.prefixes.len > 0)
             try p(a, "_ = \"{s}\";", .{spec.prefixes[0]})
+        else if (spec.suffixes.len > 0)
+            try p(a, "_ = \"{s}\";", .{spec.suffixes[0]})
         else
-            try p(a, "_ = \"{s}\";", .{spec.suffixes[0]}),
+            try p(a, "_ = \"{s}\";", .{spec.contains[0]}),
         .no_binop_on_field => |spec| try p(a, "q.{s} += 1;", .{spec.fields[0]}),
         .untrusted_git_subcommands => |spec| try p(a, "q.run(.{s}, .{{ .git_args = &.{{\"push\"}} }});", .{spec.tool_rows[0]}),
         .receiver_aware_calls => |spec| try p(a, "_ = q.{s}(1);", .{spec.owner_module_methods[0]}),
@@ -2435,6 +2437,7 @@ test "every live row checks a file in a new folder of its scope" {
 
 test {
     _ = @import("ep1.zig");
+    _ = @import("import_closure.zig");
     _ = @import("kernel_coverage.zig");
     _ = @import("mlx_attribution.zig");
     _ = @import("resolved_graph.zig");

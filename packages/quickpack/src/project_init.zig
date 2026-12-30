@@ -16,6 +16,7 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
 const qsgate = @import("qsgate");
+const command_text = @import("command_text.zig");
 const declaration = @import("declaration.zig");
 const fetcher = @import("fetcher.zig");
 const manifest = @import("manifest.zig");
@@ -30,26 +31,26 @@ pub const GITIGNORE_MAX_BYTES: usize = 512 * 1024;
 const STORE_DIR_ENTRY = manifest.STORE_DIR_GITIGNORE;
 const HISTORY_DIR_ENTRY = fetcher.HISTORY_DIR ++ "/";
 
-pub const INIT_TEMPLATE_COMMENTS =
+pub const INIT_TEMPLATE_FORMAT =
     \\
     \\# Optional package metadata (fill in before publishing):
     \\#   description: "Short summary of this package"
     \\#   license: Apache-2.0
     \\
-    \\# Optional dependencies (or run `qpk add <owner>/<repo>` / `qpk add backend:metal`):
+    \\# Optional dependencies (or run {f} / {f}):
     \\# libs:
     \\#   example:
     \\#     source: github
     \\#     repo: owner/repo
     \\#     version: ^0.1.0
     \\
-    \\# Optional per-endpoint module entrypoints (`qpk resolve [--endpoint <metal|cuda|cpu>]`):
+    \\# Optional per-endpoint module entrypoints ({f}):
     \\# entrypoints:
     \\#   default:
-    \\#     library: zig-out/lib/libquickmetal{ext}
+    \\#     library: zig-out/lib/libquickmetal{{ext}}
     \\#     symbol: qs_backend_plugin_init_v3
     \\#   metal:
-    \\#     library: zig-out/lib/libquickmetal{ext}
+    \\#     library: zig-out/lib/libquickmetal{{ext}}
     \\#     symbol: qs_backend_plugin_init_v3
     \\#     build: zig build -Doptimize=ReleaseFast
     \\
@@ -164,7 +165,12 @@ pub fn renderInitManifestAlloc(allocator: Allocator, pkg_name: []const u8) ![]u8
 
     const base_yaml = try m.fileTextAlloc(allocator);
     defer allocator.free(base_yaml);
-    return std.fmt.allocPrint(allocator, "{s}{s}", .{ base_yaml, INIT_TEMPLATE_COMMENTS });
+    return std.fmt.allocPrint(allocator, "{s}" ++ INIT_TEMPLATE_FORMAT, .{
+        base_yaml,
+        command_text.text(.project, &.{.{ .id = .add, .args = &.{"<owner>/<repo>"} }}),
+        command_text.text(.project, &.{.{ .id = .add, .args = &.{"backend:metal"} }}),
+        command_text.text(.project, &.{.{ .id = .resolve, .args = &.{"[--endpoint <metal|cuda|cpu>]"} }}),
+    });
 }
 
 /// One file that `qpk init` writes. `path` is relative to the project folder.

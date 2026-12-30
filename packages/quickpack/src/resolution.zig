@@ -1,6 +1,7 @@
 //! Validate frozen inputs before choosing local reuse or transactional materialization.
 const std = @import("std");
 const fsopen = @import("fsopen");
+const process_scope = @import("process_scope.zig");
 const activation = @import("activation.zig");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
@@ -100,23 +101,24 @@ pub fn checkFingerprintInDir(
     project_fd: fsopen.Fd,
 ) !FingerprintMatch {
     const a = lf.allocator;
-    try lock_reader.requireCurrentVersion(lf, command, manifest.LOCK_FILE);
+    try lock_reader.requireCurrentVersion(lf, command, manifest.LOCK_FILE, process_scope.get());
 
     const sec = lf.sectionFor(triple) orelse {
-        std.debug.print("{s}: no lock section for {s}/{s}/{s}; run `qpk lock`\n", .{
+        std.debug.print("{s}: no lock section for {s}/{s}/{s}; run {f}\n", .{
             command,
             triple.backend,
             triple.os,
             triple.arch,
+            process_scope.here(&.{.{ .id = .lock }}),
         });
         return error.NoSectionForBackend;
     };
     if (sec.resolution == null) {
-        std.debug.print("{s}: lock section '{s}' has an incomplete resolution (partial install); run a full qpk install to complete it\n", .{ command, sec.key });
+        std.debug.print("{s}: lock section '{s}' has an incomplete resolution (partial install); run a full {f} to complete it\n", .{ command, sec.key, process_scope.here(&.{.{ .id = .install }}).bare() });
         return error.IncompleteResolution;
     }
     for (sec.entries.items) |*e| {
-        _ = try manifest.validateLockedPin(e);
+        _ = try manifest.validateLockedPin(e, process_scope.get());
     }
 
     if (try sec.checkFingerprintInDir(a, m, project_fd, fixed_builds)) |hit| {
@@ -460,7 +462,7 @@ pub fn printMachineNote(cmd: []const u8, name: []const u8, change: approval.Mach
             manifest.ScreenText{ .text = change.new orelse "none" },
         });
     } else std.debug.print("setting '{f}'", .{manifest.ScreenText{ .text = change.name }});
-    std.debug.print("; run `qpk install` to build it again\n", .{});
+    std.debug.print("; run {f} to build it again\n", .{process_scope.here(&.{.{ .id = .install }})});
 }
 
 /// For an install whose files all match the lock: `.stage` if a package must be built again because the
@@ -574,8 +576,8 @@ pub fn checkEntryBuiltMatches(
     const derived_built = manifest.deriveEntryBuilt(sec.buildMode(), inputs != null, false);
     if (e.built != derived_built) {
         std.debug.print(
-            "qpk: lockfile section '{s}' is out of date for '{s}' (built={}, expected built={}); run `qpk lock` to refresh {s}\n",
-            .{ sec.key, e.name, e.built, derived_built, manifest.LOCK_FILE },
+            "qpk: lockfile section '{s}' is out of date for '{s}' (built={}, expected built={}); run {f} to refresh {s}\n",
+            .{ sec.key, e.name, e.built, derived_built, process_scope.here(&.{.{ .id = .lock }}), manifest.LOCK_FILE },
         );
         return error.ResolutionDrift;
     }
@@ -596,9 +598,9 @@ pub fn preflightProject(
     project_fd: fsopen.Fd,
 ) !void {
     const a = lf.allocator;
-    try lock_reader.requireCurrentVersion(lf, "qpk", manifest.LOCK_FILE);
+    try lock_reader.requireCurrentVersion(lf, "qpk", manifest.LOCK_FILE, process_scope.get());
     const locked = sec.resolution orelse {
-        std.debug.print("qpk: lock section '{s}' has an incomplete resolution (partial install); run a full qpk install to complete it\n", .{sec.key});
+        std.debug.print("qpk: lock section '{s}' has an incomplete resolution (partial install); run a full {f} to complete it\n", .{ sec.key, process_scope.here(&.{.{ .id = .install }}).bare() });
         return error.IncompleteResolution;
     };
     if (!std.mem.eql(u8, &locked, &expected)) return error.ResolutionDrift;
@@ -627,7 +629,7 @@ pub fn preflightProject(
         if (!std.mem.eql(u8, &want_key, &entry_key)) return error.UnboundEdge;
     }
     for (sec.entries.items) |*e| {
-        _ = try manifest.validateLockedPin(e);
+        _ = try manifest.validateLockedPin(e, process_scope.get());
         for (e.projectPatches()) |patch| {
             const outcome = try patchsrc.verifyLockedPatch(a, project_fd, patch.path, patch.sha256);
             if (outcome != .ok) {
@@ -763,7 +765,7 @@ pub fn preflight(
         var offset: usize = 0;
         while (offset < n) : (offset += 1) {
             const e = &sec.entries.items[(start + offset) % n];
-            const expected_hex = try manifest.validateLockedPin(e);
+            const expected_hex = try manifest.validateLockedPin(e, process_scope.get());
             const in_shared = if (gs_opt) |*gs|
                 try gs.hasValidSrcOffline(expected_hex[0..64], e.name)
             else
@@ -834,7 +836,7 @@ fn replayPackageEdges(
             const key = cand.slotKey() orelse continue;
             if (std.mem.eql(u8, &key, &want_key) and cand.hasRequester(e.name)) break;
         } else {
-            std.debug.print("qpk: unbound transitive edge '{s}' from '{s}' (UnboundEdge); run `qpk lock` first\n", .{ dep.name, e.name });
+            std.debug.print("qpk: unbound transitive edge '{s}' from '{s}' (UnboundEdge); run {f} first\n", .{ dep.name, e.name, process_scope.here(&.{.{ .id = .lock }}) });
             return error.UnboundEdge;
         }
     }
@@ -905,8 +907,8 @@ pub fn allowEmptyVerifiedSection(has_resolution: bool, has_manifest: bool) bool 
 pub fn formatHashMismatchDiagAlloc(a: Allocator, pkg_name: []const u8) Allocator.Error![]u8 {
     return std.fmt.allocPrint(
         a,
-        "qpk: installed package '{s}' in .quickpack does not match quickpack.lock (HashMismatch); run `qpk verify` to inspect or `qpk clean && qpk install --frozen` to restore",
-        .{pkg_name},
+        "qpk: installed package '{s}' in .quickpack does not match quickpack.lock (HashMismatch); run {f} to inspect or {f} to restore",
+        .{ pkg_name, process_scope.here(&.{.{ .id = .verify }}), process_scope.here(&.{ .{ .id = .clean }, .{ .id = .install, .args = &.{"--frozen"} } }) },
     );
 }
 

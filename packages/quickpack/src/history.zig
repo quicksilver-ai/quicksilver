@@ -8,6 +8,8 @@
 //! with a bad form is an error. The pointer inside a slot never changes, because the slot's digest covers it.
 const std = @import("std");
 const fsopen = @import("fsopen");
+const command_text = @import("command_text.zig");
+const process_scope = @import("process_scope.zig");
 const activation = @import("activation.zig");
 const fetcher = @import("fetcher.zig");
 const home_env_mod = @import("home_env.zig");
@@ -315,7 +317,7 @@ pub fn collect(
     // Unlike other commands, first make space: the repair of command links writes files. If the disk
     // is still full, the removal stands, and `.qpk-bins-dirty` stays for the next repair.
     const repaired = fetcher.reconcileUserScopeFromLiveStore(allocator, io, home_env, explicit_global_dir, gen.recovered);
-    try fetcher.afterCommit(if (repaired) |_| {} else |err| err, "could not repair the command links", "qpk recover -g");
+    try fetcher.afterCommit(if (repaired) |_| {} else |err| err, "could not repair the command links", command_text.text(.user, &.{.{ .id = .recover }}));
     return report;
 }
 
@@ -404,7 +406,7 @@ fn collectLocked(allocator: Allocator, dry_run: bool) !Report {
     if (try isInstalled(a)) {
         protect(&slots, try head(a));
     } else if (published > 0) {
-        std.debug.print("qpk gc: nothing is installed here, so all {d} older version(s) stay; run `qpk install` first to remove them\n", .{published});
+        std.debug.print("qpk gc: nothing is installed here, so all {d} older version(s) stay; run {f} first to remove them\n", .{ published, process_scope.here(&.{.{ .id = .install }}) });
         for (slots.values()) |*slot| {
             if (slot.published) slot.keep = true;
         }

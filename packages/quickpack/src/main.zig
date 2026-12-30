@@ -8,6 +8,8 @@ const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
 const qsenv = @import("qsenv");
 const quickdevice = @import("quickdevice");
+const command_text = @import("command_text.zig");
+const process_scope = @import("process_scope.zig");
 const declaration = @import("declaration.zig");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
@@ -149,7 +151,7 @@ fn parseOptionalManifest(allocator: std.mem.Allocator, source: anytype) !?manife
 
 fn parseManifestFromGen(allocator: std.mem.Allocator, gen: *const activation.Generation) !manifest.Manifest {
     return (try parseOptionalManifest(allocator, gen)) orelse {
-        std.debug.print("qpk: '{s}' not found (run `qpk init` first)\n", .{manifest.MANIFEST_FILE});
+        std.debug.print("qpk: '{s}' not found (run {f} first)\n", .{ manifest.MANIFEST_FILE, process_scope.here(&.{.{ .id = .init }}) });
         return error.ManifestNotFound;
     };
 }
@@ -274,8 +276,8 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             defer allocator.free(pin);
             const changes_entry = explicit_kind != null or explicit_subdir != null or explicit_version != null or explicit_sha != null or explicit_build != null;
             std.debug.print(
-                "qpk add: {s} '{s}', already declared as {s}; to replace it, run `qpk remove {s}` first, or `qpk add` with the full package spec\n",
-                .{ if (changes_entry) "will not change" else "keeping", name, pin, name },
+                "qpk add: {s} '{s}', already declared as {s}; to replace it, run {f} first, or {f} with the full package spec\n",
+                .{ if (changes_entry) "will not change" else "keeping", name, pin, process_scope.here(&.{.{ .id = .remove, .args = &.{name} }}), process_scope.here(&.{.{ .id = .add }}) },
             );
             if (changes_entry) return error.InvalidArgs;
             if (no_install) return;
@@ -346,7 +348,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
     // Fail closed on legacy v1/v2 lockfiles before editing quickpack.yaml.
     {
-        var existing_lock = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.add));
+        var existing_lock = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.add, process_scope.get()));
         existing_lock.deinit();
     }
 
@@ -483,7 +485,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const proposed = try manifest_edit.proposeAlloc(allocator, &gen, &m);
     defer allocator.free(proposed);
     const resolution = @import("resolution.zig");
-    const lock_policy = lock_reader.policyFor(.remove);
+    const lock_policy = lock_reader.policyFor(.remove, process_scope.get());
     var lock_read = try lock_reader.readFromGenerationWithBytes(allocator, &gen, lock_policy);
     defer lock_read.deinit();
     var lock = &lock_read.lock;
@@ -529,7 +531,6 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, publishers.overrides, false),
             .publishers = &publishers.known,
             .explicit_global_dir = ctx.global_dir,
-            .approval_remedy_global = user_scope_gdir != null,
         }) catch |err| {
             if (err == error.NoSpace) sayHowToFreeSpace();
             return err;
@@ -593,14 +594,14 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     if (m.findDepConst(weight_name)) |dep| {
         if (dep.kind == .weight and !dep.optional) {
             std.debug.print(
-                "qpk {s} --weight: '{s}' is a required (non-optional) weight in {s}; use `qpk remove {s}` or mark it `optional: true`\n",
-                .{ cmd, weight_name, manifest.MANIFEST_FILE, weight_name },
+                "qpk {s} --weight: '{s}' is a required (non-optional) weight in {s}; use {f} or mark it `optional: true`\n",
+                .{ cmd, weight_name, manifest.MANIFEST_FILE, process_scope.here(&.{.{ .id = .remove, .args = &.{weight_name} }}) },
             );
             return error.InvalidArgs;
         }
     }
 
-    const lock_policy = lock_reader.policyFor(.remove);
+    const lock_policy = lock_reader.policyFor(.remove, process_scope.get());
     var lock_read = try lock_reader.readFromGenerationWithBytes(allocator, &gen, lock_policy);
     defer lock_read.deinit();
     var lock = &lock_read.lock;
@@ -612,7 +613,7 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     if (!locked and !keep_cache) {
         const dropped = try history.drop(allocator, io, weight_name);
         if (dropped > 0) {
-            std.debug.print("qpk: removed {d} older version(s) that held weight '{s}'; run `qpk store gc` to clear the shared store too\n", .{ dropped, weight_name });
+            std.debug.print("qpk: removed {d} older version(s) that held weight '{s}'; run {f} to clear the shared store too\n", .{ dropped, weight_name, process_scope.here(&.{.{ .id = .store_gc }}) });
             return;
         }
     }
@@ -655,7 +656,7 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
     if (sec.weightPackThatNeeds(weight_name)) |pack| {
         std.debug.print(
-            "qpk {s} --weight: the installed weight pack '{s}' needs '{s}'; qpk removes '{s}' together with the last pack that needs it\n",
+            "qpk {s} --weight: the installed weight pack '{s}' needs '{s}'; '{s}' is removed together with the last pack that needs it\n",
             .{ cmd, pack, weight_name, weight_name },
         );
         return error.InvalidArgs;
@@ -705,12 +706,11 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         return err;
     };
 
-    const gflag: []const u8 = if (ctx.global_dir != null) " -g" else "";
-    // `;` and not `&&`: if no older version is left, the uninstall fails, and the shared store still has to be cleared.
-    const free_space = try std.fmt.allocPrint(allocator, "qpk uninstall{s} --weight {s}; qpk store gc", .{ gflag, weight_name });
-    defer allocator.free(free_space);
+    var free_space = process_scope.here(&.{ .{ .id = .uninstall, .args = &.{ "--weight", weight_name } }, .{ .id = .store_gc } });
+    // Not `&&`: if no older version is left, the uninstall fails, and the shared store still has to be cleared.
+    free_space.separator = "; ";
     if (keep_cache) {
-        std.debug.print("qpk: uninstalled weight '{s}' (kept its copies in older versions and in the shared store; to free the disk space, run: {s})\n", .{ weight_name, free_space });
+        std.debug.print("qpk: uninstalled weight '{s}' (kept its copies in older versions and in the shared store; to free the disk space, run: {f})\n", .{ weight_name, free_space.bare() });
         return;
     }
 
@@ -721,7 +721,7 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
 /// A removal builds a new generation first, so that a failure changes nothing. That needs space.
 fn sayHowToFreeSpace() void {
-    std.debug.print("qpk: no space left on the disk, and a removal needs some first; to free space, run: qpk gc && qpk store gc\n", .{});
+    std.debug.print("qpk: no space left on the disk, and a removal needs some first; to free space, run: {f}\n", .{process_scope.here(&.{ .{ .id = .gc }, .{ .id = .store_gc } }).bare()});
 }
 
 fn freeWeightSpace(ctx: *Ctx, weight_name: []const u8, prepared_hex_opt: ?[64]u8) !void {
@@ -733,7 +733,7 @@ fn freeWeightSpace(ctx: *Ctx, weight_name: []const u8, prepared_hex_opt: ?[64]u8
         switch (outcome) {
             .reclaimed => std.debug.print("qpk: uninstalled weight '{s}' (reclaimed shared-store entry {s})\n", .{ weight_name, hex[0..12] }),
             .still_referenced => std.debug.print("qpk: uninstalled weight '{s}' (shared-store entry {s} still referenced; kept)\n", .{ weight_name, hex[0..12] }),
-            .store_busy => std.debug.print("qpk: uninstalled weight '{s}' (shared store busy; run `qpk store gc` to reclaim disk space)\n", .{weight_name}),
+            .store_busy => std.debug.print("qpk: uninstalled weight '{s}' (shared store busy; run {f} to reclaim disk space)\n", .{ weight_name, process_scope.here(&.{.{ .id = .store_gc }}) }),
             .absent => std.debug.print("qpk: uninstalled weight '{s}'\n", .{weight_name}),
             .skipped_read_only => std.debug.print("qpk: uninstalled weight '{s}' (skipped shared-store reclaim: read-only store)\n", .{weight_name}),
             .skipped_no_space => std.debug.print("qpk: uninstalled weight '{s}' (skipped shared-store reclaim: no space left on device)\n", .{weight_name}),
@@ -930,7 +930,7 @@ fn runInstallWithGen(
 
     if (allow_builds and no_build) return error.InvalidArgs;
     if (allow_resolution and allow_builds) {
-        std.debug.print("qpk: --allow-builds cannot be used with resolving commands (lock, add, update); lock first, then run `qpk install --allow-builds`\n", .{});
+        std.debug.print("qpk: --allow-builds cannot be used with resolving commands (lock, add, update); lock first, then run {f}\n", .{process_scope.here(&.{.{ .id = .install, .args = &.{"--allow-builds"} }})});
         return error.InvalidArgs;
     }
     if (mode == .lock and (frozen or offline or request != null)) return error.InvalidArgs;
@@ -956,7 +956,7 @@ fn runInstallWithGen(
         .update => .update,
         .resolve_add => .add,
     };
-    const lock_policy = lock_reader.policyFor(reader_cmd);
+    const lock_policy = lock_reader.policyFor(reader_cmd, process_scope.get());
     var lf = try lock_reader.readFromGeneration(allocator, gen, lock_policy);
     defer lf.deinit();
 
@@ -1189,39 +1189,26 @@ fn runInstallWithGen(
         for (provided_backends) |pb| allocator.free(pb);
         if (provided_backends.len > 0) allocator.free(provided_backends);
     }
-    const gflag: []const u8 = if (is_user_scope) " -g" else "";
     var approval_remedy_owned: ?[]u8 = null;
     defer if (approval_remedy_owned) |r| allocator.free(r);
     if (mode == .update and filter_names.items.len == 1) {
-        approval_remedy_owned = try std.fmt.allocPrint(
-            allocator,
-            "qpk approve{s} --update {s} && qpk update{s} {s}",
-            .{ gflag, filter_names.items[0], gflag, filter_names.items[0] },
-        );
+        approval_remedy_owned = try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(&.{ .{ .id = .approve, .args = &.{ "--update", filter_names.items[0] } }, .{ .id = .update, .args = &.{filter_names.items[0]} } }).bare()});
     } else if (opts.source_spec) |sspec| {
-        approval_remedy_owned = try std.fmt.allocPrint(
-            allocator,
-            "qpk approve{s} {s} && qpk install{s} {s}",
-            .{ gflag, sspec, gflag, sspec },
-        );
+        approval_remedy_owned = try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(&.{ .{ .id = .approve, .args = &.{sspec} }, .{ .id = .install, .args = &.{sspec} } }).bare()});
     } else if (inline_specs.items.len == 1 and opts.positionals.len == 1) {
-        approval_remedy_owned = try std.fmt.allocPrint(
-            allocator,
-            "qpk approve{s} {s} && qpk install{s} {s}",
-            .{ gflag, opts.positionals[0], gflag, opts.positionals[0] },
-        );
+        approval_remedy_owned = try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(&.{ .{ .id = .approve, .args = &.{opts.positionals[0]} }, .{ .id = .install, .args = &.{opts.positionals[0]} } }).bare()});
     }
 
     // A partial run cannot take other files for a package that it keeps, but these steps can.
     const take_signed_files = if (opts.weight_name) |wname|
         try std.fmt.allocPrint(allocator, "To keep the installed files, declare '{s}' in {s} with `rev:` set to that commit, then run the same command again", .{ wname, manifest.MANIFEST_FILE })
     else switch (mode) {
-        .update => try std.fmt.allocPrint(allocator, "To take the signed files, run `qpk update{s}` without a name", .{gflag}),
+        .update => try std.fmt.allocPrint(allocator, "To take the signed files, run {f} without a name", .{process_scope.here(&.{.{ .id = .update }})}),
         .resolve_add => if (request != null)
-            try std.fmt.allocPrint(allocator, "To take the signed files, run `qpk add{s} --no-install {s}`, then `qpk lock{s}` and `qpk install{s}`", .{ gflag, opts.positionals[0], gflag, gflag })
+            try std.fmt.allocPrint(allocator, "To take the signed files, run {f}, then {f} and {f}", .{ process_scope.here(&.{.{ .id = .add, .args = &.{ "--no-install", opts.positionals[0] } }}), process_scope.here(&.{.{ .id = .lock }}), process_scope.here(&.{.{ .id = .install }}) })
         else
-            try std.fmt.allocPrint(allocator, "To take the signed files, run the same `qpk add` again with `--no-install`, then `qpk lock{s}` and `qpk install{s}`", .{ gflag, gflag }),
-        .lock, .install => try std.fmt.allocPrint(allocator, "To take the signed files, run `qpk lock{s}` without a name, then `qpk install{s}`", .{ gflag, gflag }),
+            try std.fmt.allocPrint(allocator, "To take the signed files, run the same {f} again with `--no-install`, then {f} and {f}", .{ process_scope.here(&.{.{ .id = .add }}), process_scope.here(&.{.{ .id = .lock }}), process_scope.here(&.{.{ .id = .install }}) }),
+        .lock, .install => try std.fmt.allocPrint(allocator, "To take the signed files, run {f} without a name, then {f}", .{ process_scope.here(&.{.{ .id = .lock }}), process_scope.here(&.{.{ .id = .install }}) }),
     };
     defer allocator.free(take_signed_files);
 
@@ -1242,7 +1229,6 @@ fn runInstallWithGen(
             .explicit_allow_builds = allow_builds or (locked_mode and effective_run_builds),
             .prompt_approval = mode_allows_builds and (request == null) and effective_run_builds and resolved_weight == null,
             .approval_remedy = approval_remedy_owned,
-            .approval_remedy_global = is_user_scope,
             .approval_remedy_update = mode == .update,
             .request = if (request) |*r| r else null,
             .install_weight = if (resolved_weight) |*rw| rw.asSelected() else null,
@@ -1402,7 +1388,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var gen = try fetcher.openGenerationRead(allocator, io);
     defer gen.deinit();
 
-    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.resolve));
+    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.resolve, process_scope.get()));
     defer lf.deinit();
 
     const target_env = ctx.cli_env.targetEnv();
@@ -1733,7 +1719,7 @@ fn cmdInspect(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
         var gen = try fetcher.openGenerationRead(allocator, io);
         defer gen.deinit();
-        var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.resolve));
+        var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.resolve, process_scope.get()));
         defer lf.deinit();
 
         var opened_st = try store.Store.open(allocator, ".", .live);
@@ -1968,7 +1954,7 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer gen.deinit();
 
     const resolution = @import("resolution.zig");
-    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.verify));
+    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.verify, process_scope.get()));
     defer lf.deinit();
 
     if (lf.sections.items.len == 0) {
@@ -2010,10 +1996,11 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             break :blk_sec fm.section;
         }
         if (lf.sectionFor(triple)) |sec| break :blk_sec sec;
-        std.debug.print("qpk verify: FAIL no lock section for {s}/{s}/{s}; run `qpk lock`\n", .{
+        std.debug.print("qpk verify: FAIL no lock section for {s}/{s}/{s}; run {f}\n", .{
             triple.backend,
             triple.os,
             triple.arch,
+            process_scope.here(&.{.{ .id = .lock }}),
         });
         return error.NoSectionForBackend;
     };
@@ -2070,13 +2057,13 @@ const VerifyCommand = struct {
         const resolution = @import("resolution.zig");
         const allocator = self.ctx.gpa;
         const e = found.entry;
-        const expected_hex = try manifest.validateLockedPin(e);
+        const expected_hex = try manifest.validateLockedPin(e, process_scope.get());
         if (found.not_built) {
-            std.debug.print("qpk verify: FAIL {s} is not built; run `qpk install`\n", .{e.name});
+            std.debug.print("qpk verify: FAIL {s} is not built; run {f}\n", .{ e.name, process_scope.here(&.{.{ .id = .install }}) });
             return error.NotBuilt;
         }
         if (!resolution.isBuiltFrom(found.receipt, e, self.inputs)) {
-            std.debug.print("qpk verify: FAIL {s} was built with another build command; run `qpk install`\n", .{e.name});
+            std.debug.print("qpk verify: FAIL {s} was built with another build command; run {f}\n", .{ e.name, process_scope.here(&.{.{ .id = .install }}) });
             return error.NotBuilt;
         }
         if (self.inputs != null) {
@@ -2156,11 +2143,12 @@ fn selectTargetLockSection(
     defer tc.deinit(allocator);
     const triple = tc.triple();
     const sec = lf.sectionFor(triple) orelse {
-        std.debug.print("{s}: no lock section for {s}/{s}/{s}; run `qpk lock` (or pass --endpoint/--device)\n", .{
+        std.debug.print("{s}: no lock section for {s}/{s}/{s}; run {f} (or pass --endpoint/--device)\n", .{
             cmd,
             triple.backend,
             triple.os,
             triple.arch,
+            process_scope.here(&.{.{ .id = .lock }}),
         });
         return error.NoSectionForBackend;
     };
@@ -2307,7 +2295,7 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     else
         null;
 
-    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.licenses));
+    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.licenses, process_scope.get()));
     defer lf.deinit();
 
     const sel = try selectTargetLockSection(
@@ -2364,7 +2352,7 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
     if (write_notices) {
         if (gate.store_mismatch) {
-            std.debug.print("qpk licenses: installed store does not match quickpack.lock; no notices written — run `qpk install --frozen`\n", .{});
+            std.debug.print("qpk licenses: installed store does not match quickpack.lock; no notices written — run {f}\n", .{process_scope.here(&.{.{ .id = .install, .args = &.{"--frozen"} }})});
             std.process.exit(2);
         }
         const st = st_opt orelse {
@@ -2378,7 +2366,7 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
 
     if (gate.store_mismatch) {
-        std.debug.print("qpk licenses: FAIL (installed store does not match quickpack.lock — run `qpk install --frozen`)\n", .{});
+        std.debug.print("qpk licenses: FAIL (installed store does not match quickpack.lock — run {f})\n", .{process_scope.here(&.{.{ .id = .install, .args = &.{"--frozen"} }})});
         std.process.exit(2);
     }
     if (gate.blocked_count > 0) {
@@ -2407,7 +2395,7 @@ fn cmdNotices(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
     var m_opt: ?manifest.Manifest = try parseOptionalManifest(allocator, &gen);
     defer if (m_opt) |*m| m.deinit();
-    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.notices));
+    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.notices, process_scope.get()));
     defer lf.deinit();
 
     const sel = try selectTargetLockSection(
@@ -2430,7 +2418,7 @@ fn cmdNotices(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const st = switch (opened_st) {
         .ok => |*s| s,
         .missing => {
-            std.debug.print("qpk notices: package store not installed (run `qpk install` first)\n", .{});
+            std.debug.print("qpk notices: package store not installed (run {f} first)\n", .{process_scope.here(&.{.{ .id = .install }})});
             return error.NotInstalled;
         },
         .wrong_type => |issue| {
@@ -2491,7 +2479,7 @@ fn cmdCitations(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
     var m_opt: ?manifest.Manifest = try parseOptionalManifest(allocator, &gen);
     defer if (m_opt) |*m| m.deinit();
-    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.citations));
+    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.citations, process_scope.get()));
     defer lf.deinit();
 
     const sel = try selectTargetLockSection(
@@ -2514,7 +2502,7 @@ fn cmdCitations(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const st = switch (opened_st) {
         .ok => |*s| s,
         .missing => {
-            std.debug.print("qpk citations: package store not installed (run `qpk install` first)\n", .{});
+            std.debug.print("qpk citations: package store not installed (run {f} first)\n", .{process_scope.here(&.{.{ .id = .install }})});
             return error.NotInstalled;
         },
         .wrong_type => |issue| {
@@ -3017,7 +3005,7 @@ fn validatePublishPackage(
     const lock_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ validate_dir, manifest.LOCK_FILE });
     defer allocator.free(lock_path);
     const resolution = @import("resolution.zig");
-    var lf = try resolution.loadReader(allocator, io, lock_path, lock_reader.policyFor(.publish));
+    var lf = try resolution.loadReader(allocator, io, lock_path, lock_reader.policyFor(.publish, process_scope.get()));
     defer lf.deinit();
     var pub_entries: []const manifest.LockEntry = &.{};
     var pub_section_key: ?[]const u8 = null;
@@ -3042,7 +3030,7 @@ fn validatePublishPackage(
             const triple: manifest.TargetTriple = .{ .backend = sec.backend, .os = sec.os, .arch = sec.arch };
             const fm = resolution.checkFingerprintInDir(&lf, &m, triple, null, "qpk publish", pkg_dir_h.fd) catch |err| {
                 if (err == error.ResolutionDrift)
-                    std.debug.print("qpk publish: quickpack.yaml changed after quickpack.lock was written; run `qpk lock` and commit the lock\n", .{});
+                    std.debug.print("qpk publish: quickpack.yaml changed after quickpack.lock was written; run {f} and commit the lock\n", .{process_scope.here(&.{.{ .id = .lock }})});
                 return err;
             };
             try resolution.preflightProject(&lf, fm.section, &m, triple, fm.expected, pkg_dir_h.fd);
@@ -3124,16 +3112,17 @@ fn validatePublishPackage(
             };
             if (sync_res.notices_written or sync_res.citations_written) {
                 const next_step: []const u8 = if (source_archive_path != null)
-                    "commit the updated file(s), rebuild --source-archive, and re-run `qpk publish --apply`"
+                    "commit the updated file(s), rebuild --source-archive, and re-run"
                 else
-                    "commit the updated file(s) and re-run `qpk publish --apply`";
+                    "commit the updated file(s) and re-run";
                 std.debug.print(
-                    "qpk publish: refreshed{s}{s} in '{s}'; {s}\n",
+                    "qpk publish: refreshed{s}{s} in '{s}'; {s} {f}\n",
                     .{
                         if (sync_res.notices_written) " THIRD_PARTY_NOTICES.md" else "",
                         if (sync_res.citations_written) " CITATIONS.md" else "",
                         worktree_pkg_dir,
                         next_step,
+                        process_scope.here(&.{.{ .id = .publish, .args = &.{"--apply"} }}),
                     },
                 );
             }
@@ -3408,8 +3397,8 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                 effective_sign_key_owned = try allocator.dupe(u8, sk);
             } else {
                 std.debug.print(
-                    "qpk publish: publish.sign is true in config, but publish.signing_key is not set; run `qpk config set publish.signing_key <path>` or pass `--sign-key <path>` / `--no-sign`\n",
-                    .{},
+                    "qpk publish: publish.sign is true in config, but publish.signing_key is not set; run {f} or pass `--sign-key <path>` / `--no-sign`\n",
+                    .{process_scope.here(&.{.{ .id = .config_set, .args = &.{ "publish.signing_key", "<path>" } }})},
                 );
                 return error.InvalidArgs;
             }
@@ -3854,7 +3843,7 @@ fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
     var m = if (ctx.global_dir != null)
         (try parseOptionalManifest(allocator, &gen)) orelse {
-            std.debug.print("Global packages: none (run `qpk add -g <spec>` to install)\n", .{});
+            std.debug.print("Global packages: none (run {f} to install)\n", .{process_scope.here(&.{.{ .id = .add, .args = &.{"<spec>"} }})});
             return;
         }
     else
@@ -3865,7 +3854,7 @@ fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer rc.deinit(allocator);
     const triple = rc.triple();
 
-    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.list));
+    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.list, process_scope.get()));
     defer lf.deinit();
 
     if (m.version) |ver| {
@@ -3887,10 +3876,11 @@ fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const list_entries: []const manifest.LockEntry = blk_le: {
         if (!lf.isLegacy() and lf.sections.items.len > 0) {
             if (lf.sectionFor(triple)) |sec| break :blk_le sec.entries.items;
-            std.debug.print("qpk list: no lock section for {s}/{s}/{s}; run `qpk lock`\n", .{
+            std.debug.print("qpk list: no lock section for {s}/{s}/{s}; run {f}\n", .{
                 triple.backend,
                 triple.os,
                 triple.arch,
+                process_scope.here(&.{.{ .id = .lock }}),
             });
             return error.NoSectionForBackend;
         }
@@ -4213,7 +4203,7 @@ fn buildScanTrust(
         break :blk_v &out.view.?;
     };
 
-    var lock_read = try lock_reader.readFromGenerationWithBytes(gpa, active_view, lock_reader.policyFor(.scan));
+    var lock_read = try lock_reader.readFromGenerationWithBytes(gpa, active_view, lock_reader.policyFor(.scan, process_scope.get()));
     if (lock_read.bytes != null) {
         out.lockfile = lock_read.lock;
     } else {
@@ -4552,7 +4542,7 @@ fn cmdSkillList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 fn cmdSkillPrint(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const name = parsed.positional(0) orelse skills.DEFAULT_SKILL_NAME;
     const skill = skills.lookup(name) orelse {
-        std.debug.print("qpk skill: unknown skill '{s}' (run `qpk skill list` to see available skills)\n", .{name});
+        std.debug.print("qpk skill: unknown skill '{s}' (run {f} to see available skills)\n", .{ name, process_scope.here(&.{.{ .id = .skill_list }}) });
         return error.UnknownSkill;
     };
     try std.Io.File.stdout().writeStreamingAll(ctx.io, skill.content);
@@ -4572,7 +4562,7 @@ fn cmdSkillInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         error.UnknownSkill => {
             for (parsed.positionals.items) |name| {
                 if (skills.lookup(name) == null) {
-                    std.debug.print("qpk skill: unknown skill '{s}' (run `qpk skill list` to see available skills)\n", .{name});
+                    std.debug.print("qpk skill: unknown skill '{s}' (run {f} to see available skills)\n", .{ name, process_scope.here(&.{.{ .id = .skill_list }}) });
                     break;
                 }
             }
@@ -4631,7 +4621,7 @@ fn cmdClean(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
     try activation.Generation.clearProject(ctx.gpa, ctx.io, fetcher.writeJournalCfg(ctx.cli_env.homeEnv()));
     if (user_scope_gdir) |gdir| {
-        if (!marked) try fetcher.afterCommit(bin_links.markBinsDirty(ctx.gpa, gdir), "could not mark the command links for repair", "qpk clean -g");
+        if (!marked) try fetcher.afterCommit(bin_links.markBinsDirty(ctx.gpa, gdir), "could not mark the command links for repair", command_text.text(.user, &.{.{ .id = .clean }}));
         try activation.checkpoint("pause:clean-before-links");
         const sres = try bin_links.linkAfterCommit(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), gdir, &.{}, true);
         if (sres.unlinked > 0) {
@@ -4957,7 +4947,7 @@ fn enterGlobalProjectIfRequested(
         if (eligible) {
             var applies = try home_env_mod.projectFolder(gpa, ctx.cli_env.homeEnv(), ".");
             defer applies.deinit(gpa);
-            auto_global = applies == .user;
+            auto_global = command_text.Scope.of(false, applies) == .user;
         }
     }
 
@@ -5082,6 +5072,7 @@ pub fn main(init: std.process.Init) !void {
         }
         const gdir_owned = try enterGlobalProjectIfRequested(&ctx, &parsed, &rewritten_specs);
         defer if (gdir_owned) |g| gpa.free(g);
+        try process_scope.setProcessScope(.of(gdir_owned != null, null));
         const handler: Handler = handlerFor(parsed.spec.id);
         handler(&ctx, &parsed) catch |err| {
             if (err == error.UnknownTargetTriple) std.process.exit(2);
@@ -5090,6 +5081,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    try process_scope.setProcessScope(.project);
     // npm-style shorthand: if `cmd` is not a flag and matches a `scripts:` entry in `quickpack.yaml`, run it.
     if (cmd.len > 0 and cmd[0] != '-') {
         const is_script = blk_s: {
@@ -5116,6 +5108,6 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    std.debug.print("qpk: unknown command or script '{s}' (run `qpk help`)\n", .{cmd});
+    std.debug.print("qpk: unknown command or script '{s}' (run {f})\n", .{ cmd, process_scope.here(&.{.{ .id = .help }}) });
     return error.InvalidArgs;
 }
