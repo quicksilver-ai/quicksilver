@@ -1198,6 +1198,15 @@ def main():
             inst_copy = os.path.join(t12_stage, "install-qpk.sh")
             shutil.copy2(os.path.join(repo_root, "scripts/install-qpk.sh"), inst_copy)
 
+            # T26: without a key, --apply stops before the tag, and --check says so and passes.
+            unsigned = [qpk, "publish", "--remote", "gh_origin", "--package", "pkg-qpk"]
+            r_unsigned = run_cmd([*unsigned, "--apply", "--yes"], cwd=repo_dir, env=base_env, check=False)
+            assert r_unsigned.returncode != 0 and "refuses unsigned quicksilver-ai releases" in r_unsigned.stderr, r_unsigned.stderr
+            assert run_cmd(["git", "tag", "-l", f"qpk-v{qpk_ver}"], cwd=repo_dir).stdout == ""
+            assert f"qpk-v{qpk_ver}" not in state.releases
+            assert "warning: --apply will stop" in run_cmd([*unsigned, "--check"], cwd=repo_dir, env=base_env).stderr
+            assert "--apply will stop" not in run_cmd([*unsigned, "--check", "--no-sign"], cwd=repo_dir, env=base_env).stderr
+
             # quicksilver-ai has no exception for an OpenSSL key either.
             r_openssl = run_cmd([
                 qpk, "publish", "--check", "--remote", "gh_origin", "--package", "pkg-qpk",
@@ -1436,6 +1445,14 @@ def main():
         # Configure repo-local signing via `qpk config` (stored inside .git/, never dirtying worktree!)
         # so `qpk publish --apply` signs SHA256SUMS and uploads release.pub automatically.
         run_cmd([qpk, "config", "set", "--local", "publish.signing_key", ssh_sign_priv], cwd=repo_dir, env=base_env)
+        # T26: a selected key that does not sign is no reason to publish without a signature.
+        forgot = [qpk, "publish", "--package", "pkg-prebuilt", "--asset", pb_tar]
+        r_forgot = run_cmd([*forgot, "--apply", "--yes"], cwd=repo_dir, env=base_env, check=False)
+        assert r_forgot.returncode != 0 and "publish.sign is not true" in r_forgot.stderr, r_forgot.stderr
+        assert run_cmd(["git", "tag", "-l", "pkg-prebuilt-v0.1.0"], cwd=repo_dir).stdout == ""
+        assert "pkg-prebuilt-v0.1.0" not in state.releases
+        assert "warning: --apply will stop" in run_cmd([*forgot, "--check"], cwd=repo_dir, env=base_env).stderr
+        print("PASS T26: a release without a signature needs --no-sign, for quicksilver-ai and when a key is selected")
         run_cmd([qpk, "config", "set", "--local", "publish.sign", "true"], cwd=repo_dir, env=base_env)
         r_cfg_get = run_cmd([qpk, "config", "get", "publish.signing_key"], cwd=repo_dir, env=base_env)
         assert r_cfg_get.stdout.strip() == ssh_sign_priv, r_cfg_get.stdout

@@ -3409,6 +3409,23 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
     const sign_key: ?[]const u8 = effective_sign_key_owned;
 
+    // A public release cannot be signed later. So without a signature only when the user says so.
+    if (sign_key == null and !no_sign and !tag_only) {
+        const slug = try publish_release.resolveRemoteRepoSlugAlloc(allocator, io, wt.top, remote, ctx.cli_env.toolEnv());
+        defer if (slug) |s| allocator.free(s);
+        const official = if (slug) |s| trust.isOfficialRepoSlug(s) else false;
+        if (official or eff_pub_cfg.signing_key_raw != null) {
+            std.debug.print("qpk publish: {s}{s}; pass `--sign-key <path>`, or `--no-sign` to publish without a signature\n", .{
+                if (check_only) "warning: --apply will stop: " else "",
+                if (eff_pub_cfg.signing_key_raw != null)
+                    "publish.signing_key is set, but publish.sign is not true, so the release would have no signature"
+                else
+                    "the release would have no signature, and qpk refuses unsigned quicksilver-ai releases",
+            });
+            if (!check_only) return error.InvalidArgs;
+        }
+    }
+
     // Before the checks of the packages, because those refresh stale attribution files.
     if (!check_only and !tag_only) {
         try publish_release.ensurePublishPreflight(
