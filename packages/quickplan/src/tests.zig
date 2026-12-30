@@ -290,7 +290,7 @@ test "quickplan: fitSlabs sizes resident fast path, exact discrete spill, unifie
     try min_plan.add(w_d, MIN_SLABS * SLAB);
     var msg: qp.MessageBuffer = undefined;
     const refusal_zero = min_plan.overBudgetBeforeOpen(b_zero, &msg) orelse return error.TestUnexpectedResult;
-    try expect(std.mem.indexOf(u8, refusal_zero, "exceeds memory_budget (0 bytes)") != null);
+    try expectEqualStrings("the model needs 15.44 GiB of memory, but the limit is 0.00 GiB", refusal_zero);
 
     // 4. Changed free memory between load_bytes (device_free = null) and open:
     //    (a) load_bytes sees ceiling 28 GiB -> 7,573 slabs; open sees 20 GiB free -> streams with 2,912 >= 256 slabs.
@@ -305,8 +305,7 @@ test "quickplan: fitSlabs sizes resident fast path, exact discrete spill, unifie
     const b_open_oom = qp.effectiveBudget(qp.budgetFromOpen(0), 28 * GIB, 15 * GIB + 200 * 1024 * 1024);
     try expectError(error.BelowMinSlabs, qp.fitSlabs(&fixed_discrete, b_open_oom, SLAB, TOTAL_SLABS, MIN_SLABS));
     const refusal_open = min_plan.overBudgetBeforeOpen(b_open_oom, &msg) orelse return error.TestUnexpectedResult;
-    try expect(std.mem.indexOf(u8, refusal_open, "exceeds memory_budget") != null);
-    try expect(std.mem.indexOf(u8, refusal_open, "bytes)") != null);
+    try expectEqualStrings("the model needs 15.44 GiB of memory, but the limit is 15.19 GiB", refusal_open);
 
     // 5. Non-page-multiple slab size: fitSlabs rounds via arenaBytes and matches MemoryPlan.add + verify.
     var np = try qp.MemoryPlan.init(PAGE, false);
