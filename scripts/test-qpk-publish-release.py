@@ -22,6 +22,7 @@ Covers:
   T27: `qpk registry` orgs, show and history.
   T28: `qpk registry` register, add and remove, with a server that checks the signatures.
   T29: `qpk registry` invite, promote, demote, transfer, revoke, alias, describe and rotate.
+  T30: `qpk publish --register`.
 """
 
 from __future__ import annotations
@@ -578,6 +579,105 @@ def test_run_dies_after_a_step(qpk: str, work: str, ssh_key: str, allowed_signer
     print("PASS T23b: a package that stops in the middle leaves the others complete, and a second run completes it")
 
 
+def test_publish_register(qpk: str, work: str, ssh_key: str, allowed_signers: str, base_env: dict[str, str]):
+    """T30: `qpk publish --register` lists the repository after the release, and only then."""
+    remote_dir, repo_dir, bin_dir, home = (os.path.join(work, d) for d in ("remote.git", "repo", "bin", "home"))
+    os.makedirs(bin_dir)
+    os.makedirs(home)
+    state = StandInState("demo/monorepo", os.path.join(work, "storage"), remote_dir)
+    github = start_standin_server(state)
+    write_mock_gh(bin_dir, github.server_port, os.path.join(work, "gh.jsonl"))
+    org: dict = {"_id": "demo", "repos": [], "principals": []}
+    asked: list[dict] = []
+    down: list[str] = []
+    nonce = "0123456789abcdef" * 3
+
+    class Registry(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def answer(self, status: int, value):
+            body = json.dumps(value).encode()
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            self.answer(200, [org])
+
+        def do_POST(self):
+            got = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path in down:
+                self.answer(502, {"error": "down"})
+            elif self.path == "/api/challenge":
+                asked.append(got | {"public": sorted(tag for tag, release in state.releases.items() if not release["isDraft"])})
+                self.answer(200, {"nonce": nonce, "fingerprint": got["actor"], "command": "",
+                                  "message": f"qsrv.ai|{got['action']}|{got['org']}|{got['repo']}|{got['actor']}|-|||2026-12-30T00:00:00.000Z|{nonce}"})
+            else:
+                org["repos"].append(asked[-1]["repo"])
+                self.answer(200, {"org": "demo", "repo": asked[-1]["repo"], "action": "add"})
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Registry)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = {name: value for name, value in base_env.items() if name != "XDG_CONFIG_HOME"} | {
+        "HOME": home,
+        "PATH": bin_dir + ":" + base_env["PATH"],
+        "QPK_GITHUB_API_URL": f"http://127.0.0.1:{github.server_port}",
+        "QPK_REGISTRY_URL": f"http://127.0.0.1:{server.server_port}",
+    }
+    init_signed_repo(work, remote_dir, repo_dir, ssh_key, allowed_signers)
+    Path(repo_dir, "LICENSE").write_text(APACHE_TEXT)
+
+    def commit(version: str):
+        Path(repo_dir, "quickpack.yaml").write_text(f"package:\n  name: one\n  version: {version}\n  license: Apache-2.0\n")
+        run_cmd(["git", "add", "-A"], cwd=repo_dir)
+        run_cmd(["git", "commit", "-m", version], cwd=repo_dir)
+        run_cmd(["git", "push", "-u", "origin", "main"], cwd=repo_dir)
+
+    def publish(*args: str, message: str | None = None):
+        r = run_cmd([qpk, "publish", *args, "--register"], cwd=repo_dir, env=env, check=message is None)
+        if message is not None:
+            assert r.returncode != 0 and message in r.stderr, f"{args}: rc {r.returncode}\n{r.stdout}\n{r.stderr}"
+        return r
+
+    commit("1.0.0")
+    apply = ("--apply", "--yes")
+    # Nothing on GitHub changes when the listing would be refused.
+    publish(*apply, message="--register needs a signed release")
+    run_cmd([qpk, "key", "generate", "owner"], cwd=repo_dir, env=env)
+    run_cmd([qpk, "key", "select", "owner"], cwd=repo_dir, env=env)
+    run_cmd([qpk, "config", "set", "publish.sign", "true"], cwd=repo_dir, env=env)
+    publish(*apply, message="is not a member")
+    assert not state.releases and run_cmd(["git", "ls-remote", "--tags", remote_dir]).stdout == ""
+    shown = run_cmd([qpk, "key", "show"], cwd=repo_dir, env=env).stdout
+    fingerprint = shown.split("fingerprint: ")[1].strip()
+    org["principals"].append({"key": "k", "fingerprint": fingerprint, "role": "member", "alias": "", "addedAt": None})
+
+    assert "gets demo/monorepo after the release" in publish("--check").stderr
+    # A release that fails is not listed. A listing that fails leaves the release as it is.
+    state.fail_after.add(("create", "v1.0.0"))
+    publish(*apply, message="connection lost after create")
+    assert not asked and not org["repos"], asked
+    down.append("/api/challenge")
+    publish(*apply, message="qpk registry add demo/monorepo")
+    assert state.releases["v1.0.0"]["isDraft"] is False and not org["repos"]
+    down.clear()
+    assert run_cmd([qpk, "registry", "add", "demo/monorepo"], cwd=repo_dir, env=env).stdout == "added demo/monorepo\n"
+
+    org["repos"].clear()
+    asked.clear()
+    commit("1.1.0")
+    assert "added demo/monorepo\n" in publish(*apply).stdout
+    assert [(a["action"], a["repo"], "v1.1.0" in a["public"]) for a in asked] == [("add", "monorepo", True)], asked
+    commit("1.2.0")
+    assert "lists demo/monorepo already" in publish(*apply).stderr and len(asked) == 1, asked
+    assert state.releases["v1.2.0"]["isDraft"] is False
+    github.shutdown()
+    server.shutdown()
+    print("PASS T30: qpk publish --register lists the repository after the release, and only then")
+
+
 def test_key_commands(qpk: str, work: str, base_env: dict[str, str]):
     """T24: `qpk key` makes, selects and shows keys, and `qpk publish --check` takes the selected one."""
     home, repo = os.path.join(work, "home"), os.path.join(work, "repo")
@@ -864,6 +964,9 @@ def main():
         registry_dir = os.path.join(work, "t28")
         os.makedirs(registry_dir)
         test_registry_changes(qpk, registry_dir, base_env)
+        listing_dir = os.path.join(work, "t30")
+        os.makedirs(listing_dir)
+        test_publish_register(qpk, listing_dir, ssh_key, allowed_signers, base_env)
 
         # ── Build monorepo with pkg-a (0.1.0), pkg-b (0.2.0), and custom-prefix pkg-qpk (tag_prefix: qpk) ──
         init_signed_repo(work, remote_dir, repo_dir, ssh_key, allowed_signers)
