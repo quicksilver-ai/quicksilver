@@ -1105,10 +1105,16 @@ sys.exit(rc)
                         self.assertIn("  alice/tool\n  bob/kit//packages/tool\n", r.stderr)
         # The same outside a project, in an empty home: no package of the user appears.
         self.manifest.unlink()
-        for name in ("busy", "quen4", "a$b"):
+        for name, questions, message in (
+            ("busy", ["busy"], "'busy' is not declared, and its address was not found"),
+            ("quen4", ["quen4"], "unknown package 'quen4'"),
+            ("a$b", [], "'a$b' is not a package name or an address"),
+        ):
             for command in ("install", "add"):
                 with self.subTest(name=name, command=command, project=False):
-                    self.call(command, name, reject=True)
+                    asked.clear()
+                    self.assertIn(message, self.call(command, name, reject=True).stderr)
+                    self.assertEqual(asked, questions)
                     self.assertFalse((self.root/"qpk-home/global/quickpack.yaml").exists())
 
     def test_registry_is_not_asked(self):

@@ -547,12 +547,15 @@ grep -q 'qpk lock' log
 cp valid.lock quickpack.lock
 "$qpk" verify --endpoint cpu --device apple-m4
 
-# P11: resolving commands refuse --allow-builds; inline moving-ref shorthand on install fails closed.
+# P11: resolving commands refuse --allow-builds; a plain install refuses a branch that is not in the lock.
 reject "$qpk" lock --allow-builds --endpoint cpu --device apple-m4
 reject "$qpk" update --allow-builds --endpoint cpu --device apple-m4
 reject "$qpk" add github:fixture/moving@main --allow-builds
-reject "$qpk" install github:fixture/moving@main --endpoint cpu --device apple-m4
+cp quickpack.yaml declared.yaml
+printf '  moving:\n    source: github\n    repo: fixture/moving\n    rev: main\n' >> quickpack.yaml
+reject "$qpk" install --endpoint cpu --device apple-m4
 grep -q UnboundEdge log || { echo "expected UnboundEdge before any download, got:" >&2; cat log >&2; exit 1; }
+mv declared.yaml quickpack.yaml
 "$qpk" verify --endpoint cpu --device apple-m4
 
 # #412, #413: shared resolution-fingerprint owner across verify, run, and install --frozen,
