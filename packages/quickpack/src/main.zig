@@ -73,6 +73,7 @@ const CliEnv = struct {
             .shell = self.cfg.get(.shell),
             .zdotdir = self.cfg.get(.zdotdir),
             .xdg_config_home = self.cfg.get(.xdg_config_home),
+            .path = self.cfg.get(.path),
         };
     }
 
@@ -4610,7 +4611,7 @@ fn cmdClean(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     if (user_scope_gdir) |gdir| {
         if (!marked) try fetcher.afterCommit(bin_links.markBinsDirty(ctx.gpa, gdir), "could not mark the command links for repair", "qpk clean -g");
         try activation.checkpoint("pause:clean-before-links");
-        const sres = try bin_links.linkAfterCommit(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), gdir, &.{}, "", true);
+        const sres = try bin_links.linkAfterCommit(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), gdir, &.{}, true);
         if (sres.unlinked > 0) {
             std.debug.print("qpk: unlinked {d} command(s)\n", .{sres.unlinked});
         }

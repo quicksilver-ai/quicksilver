@@ -105,20 +105,35 @@ brew_cellar="$work/homebrew/Cellar/qpk/0.7.0/bin"
 brew_bin="$work/homebrew/bin"
 mkdir -p "$brew_cellar" "$brew_bin" "$clean_bin"
 printf '#!/bin/sh\necho brew\n' >"$brew_cellar/qpk"
-printf '#!/bin/sh\necho script\n' >"$clean_bin/qpk"
-chmod 0755 "$brew_cellar/qpk" "$clean_bin/qpk"
+chmod 0755 "$brew_cellar/qpk"
 ln -s "$brew_cellar/qpk" "$brew_bin/qpk"
-if HOME="$clean_home" QUICKPACK_HOME="$clean_qpk_home" QPK_INSTALL_DIR="$clean_bin" \
-    PATH="$brew_bin:$clean_bin:/usr/bin:/bin" "$qpk" --version >"$work/out.log" 2>&1; then
+# What install-qpk.sh leaves in the folder. The printed command removes all of it but the env files.
+script_bin="$work/script's bin"
+mkdir -p "$script_bin/.qpk-generations/gen-1"
+ln -s gen-1 "$script_bin/.qpk-generations/current"
+for tool in qpk quickdevice; do
+    printf '#!/bin/sh\necho script\n' >"$script_bin/.qpk-generations/gen-1/$tool"
+    chmod 0755 "$script_bin/.qpk-generations/gen-1/$tool"
+    ln -s ".qpk-generations/current/$tool" "$script_bin/$tool"
+done
+touch "$script_bin/.qpk-install.lock" "$script_bin/qpk-env" "$script_bin/qpk-env.fish"
+if HOME="$clean_home" QUICKPACK_HOME="$clean_qpk_home" QPK_INSTALL_DIR="$script_bin" \
+    PATH="$brew_bin:$script_bin:/usr/bin:/bin" "$qpk" --version >"$work/out.log" 2>&1; then
     if assert_contains "dual-install" "both Homebrew qpk" \
         && assert_contains "dual-install" "active on PATH: $brew_bin/qpk" \
         && assert_contains "dual-install" "brew uninstall qpk"; then
-        note_pass
+        # shellcheck disable=SC2016  # the backquotes are in the printed text
+        dual_remove=$(sed -n 's/.* or `\(rm .*\)`$/\1/p' "$work/out.log")
+        sh -c "$dual_remove"
+        if [ "$(ls -A "$script_bin")" = "$(printf 'qpk-env\nqpk-env.fish')" ]; then
+            note_pass
+        else
+            note_fail "dual-install" "the printed command left: $(ls -A "$script_bin")"
+        fi
     fi
 else
     note_fail "dual-install" "qpk --version failed in dual-install check"
 fi
-rm -f "$clean_bin/qpk"
 
 # 3. Outside-project install defaults to user-global, links bin:, leaves zero CWD artifacts
 empty_cwd="$work/empty-cwd"
@@ -542,6 +557,18 @@ if (cd "$fb_proj" && env -u QPK_INSTALL_DIR HOME="$fb_home" QUICKPACK_HOME="$fb_
     note_pass
 else
     note_fail "zig-fallback-local-bin" "zig in ~/.local/bin (off PATH) was not found during preflight/build"
+fi
+
+# 17b. That folder is only on the PATH of the build: a command linked there still needs the shell setup.
+if (cd "$empty_cwd" && env -u QPK_INSTALL_DIR -u QPK_NO_MODIFY_PATH -u ZDOTDIR -u XDG_CONFIG_HOME \
+    HOME="$fb_home" QUICKPACK_HOME="$fb_qh" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
+    "$qpk" install "path:$pkg_dir" >"$work/out.log" 2>&1) \
+    && [ -L "$fb_home/.local/bin/hello-cmd" ] \
+    && grep -Fxq "$env_line" "$fb_home/.zshenv" \
+    && grep -Fxq "  $env_line" "$work/out.log"; then
+    note_pass
+else
+    note_fail "zig-fallback-path-setup" "a command linked beside zig in ~/.local/bin (off PATH) got no shell PATH setup"
 fi
 
 # 18. fish without ~/.config/fish/conf.d creates conf.d/qpk.fish cleanly (matching install-qpk.sh)
