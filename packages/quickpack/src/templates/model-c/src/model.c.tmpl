@@ -34,8 +34,10 @@ static QsVerdict refuse(QsVerdictCode code, const char* why) {
 // Writes one score per token. It makes one token certain: the next prompt token, or the end token after the last one.
 static QsVerdict predict(Echo* m, float* scores, size_t cap, size_t* written) {
     if (!scores || cap < VOCAB_SIZE) return refuse(QS_VERDICT_FAILED, "the score buffer is too small");
+    uint32_t token = m->next < m->prompt_len ? m->prompt[m->next] : EOS_TOKEN;
+    if (token >= VOCAB_SIZE) return refuse(QS_VERDICT_FAILED, "the prompt has a token that is not in the vocabulary");
     for (size_t i = 0; i < VOCAB_SIZE; i++) scores[i] = -100;
-    scores[m->next < m->prompt_len ? m->prompt[m->next] : EOS_TOKEN] = 100;
+    scores[token] = 100;
     m->next += 1;
     *written = VOCAB_SIZE;
     return ok();

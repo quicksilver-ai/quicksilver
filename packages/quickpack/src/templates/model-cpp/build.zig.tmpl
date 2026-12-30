@@ -15,7 +15,12 @@ pub fn build(b: *std.Build) void {
         .linkage = .dynamic,
         .root_module = modelModule(b, quicksilver, "src/engine.zig", target, optimize),
     });
-    library.link_z_defs = true; // on Linux too, a missing function stops the build
+    if (target.result.ofmt == .elf) {
+        // On Linux too, a missing function stops the build. Zig's own linker does not check it, LLD does.
+        library.link_z_defs = true;
+        library.use_llvm = true;
+        library.use_lld = true;
+    }
     b.installArtifact(library);
 
     const tests = b.addTest(.{ .root_module = modelModule(b, quicksilver, "src/test.zig", target, optimize) });

@@ -35,8 +35,10 @@ QsVerdict refuse(QsVerdictCode code, const char* why) {
 QsVerdict predict(void* model, float* scores, size_t cap, size_t* written) {
     auto& m = *static_cast<Echo*>(model);
     if (!scores || cap < vocab_size) return refuse(QS_VERDICT_FAILED, "the score buffer is too small");
+    const uint32_t token = m.next < m.prompt.size() ? m.prompt[m.next] : eos_token;
+    if (token >= vocab_size) return refuse(QS_VERDICT_FAILED, "the prompt has a token that is not in the vocabulary");
     std::fill_n(scores, vocab_size, -100.0f);
-    scores[m.next < m.prompt.size() ? m.prompt[m.next] : eos_token] = 100;
+    scores[token] = 100;
     m.next += 1;
     *written = vocab_size;
     return {};
