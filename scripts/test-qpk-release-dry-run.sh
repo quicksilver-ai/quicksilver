@@ -328,8 +328,9 @@ printf '%s\n' "$release_key" > "$work/release-key.pub"
 : > "$work/other-key"
 printf '%s\n' "${release_key%?}A" > "$work/other-key.pub"
 
+publish_command=(env GH_STANDIN="$standin" PATH="$standin/bin:$PATH" bash "$pub_repo/scripts/publish-qpk-release.sh" --run 123)
 publish_prepared() {
-  GH_STANDIN="$standin" PATH="$standin/bin:$PATH" bash "$pub_repo/scripts/publish-qpk-release.sh" --run 123 --dry-run "$@"
+  "${publish_command[@]}" --dry-run "$@"
 }
 # refuse_prepared <case> <message> [<arguments>...]
 refuse_prepared() {
@@ -348,6 +349,45 @@ for tag in "qpk-v$version" "qsrv-v$qsrv_version"; do
 done
 refuse_prepared other-key "is not a key of packages/quickpack/release-keys.pub" --tag "qpk-v$version" --sign-key "$work/other-key"
 refuse_prepared wrong-version "disagrees with packages/quickpack/quickpack.yaml" --tag qpk-v99.0.0 --sign-key "$work/release-key"
+refuse_prepared dry-run-and-yes "--dry-run and --yes do not go together" --tag "qpk-v$version" --sign-key "$work/release-key" --yes
+
+# Publishing is confirmed in a terminal, or with --yes. A .pub file as the key stops every row before anything
+# is signed, and its message shows that the script went on after the question.
+confirm_args=(--tag "qpk-v$version" --sign-key "$work/release-key.pub")
+past_question="--sign-key must be the private key to publish"
+for row in "|without a terminal, publishing needs --yes" "--yes|$past_question"; do
+  yes=${row%%|*}
+  if out=$("${publish_command[@]}" "${confirm_args[@]}" ${yes:+"$yes"} 2>&1 < /dev/null) || ! grep -Fq -- "${row#*|}" <<<"$out"; then
+    printf "FAIL [no terminal, '%s']: expected '%s', got:\n%s\n" "$yes" "${row#*|}" "$out" >&2
+    exit 1
+  fi
+done
+for row in "qpk-v$version|$past_question" "yes|not confirmed" "|not confirmed"; do
+  qs_run_python_block python3 - "${row%%|*}" "${row#*|}" "${publish_command[@]}" "${confirm_args[@]}" <<'PY'
+import os
+import pty
+import sys
+
+answer, want, *command = sys.argv[1:]
+pid, terminal = pty.fork()
+if pid == 0:
+    os.execvp(command[0], command)
+out, asked = b"", False
+while True:
+    try:
+        chunk = os.read(terminal, 4096)
+    except OSError:  # Linux reports the end of the program so.
+        break
+    if not chunk:
+        break
+    out += chunk
+    if not asked and b" to publish it: " in out:
+        os.write(terminal, answer.encode() + b"\n")
+        asked = True
+code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+assert asked and code == 1 and want.encode() in out, (answer, want, asked, code, out)
+PY
+done
 cp "$standin/run.json" "$work/run.json"
 for change in '.event = "pull_request"' '.event = "push"' '.path = ".github/workflows/other.yml"' '.head_branch = "topic"' \
   '.head_repository.full_name = "someone/quicksilver"' '.head_sha = "0000000000000000000000000000000000000000"' \
@@ -377,7 +417,7 @@ cp "$work/provenance.json" "$standin/prepared/quickpack/dist/provenance.json"
 pack_prepared quickpack 1
 : > "$pub_repo/untracked"
 refuse_prepared changed-checkout "the checkout has changes"
-echo "PASS 3c: publish-qpk-release.sh refuses another run, key, digest or file set"
+echo "PASS 3c: publish-qpk-release.sh asks first, and refuses another run, key, digest or file set"
 
 # 4. Run full hermetic loopback rehearsal against a clean monorepo fixture clone
 #    (uses the real scripts/install-qpk.sh, real host qpk/quickdevice binaries,

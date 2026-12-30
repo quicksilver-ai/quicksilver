@@ -9,9 +9,10 @@
 # GitHub lets a run of any branch upload an artifact of any name. So this checks the run first, and then the
 # download against the digest that GitHub recorded for the artifact.
 #
-# usage: scripts/publish-qpk-release.sh --run <run id> --tag <qpk-vX.Y.Z|qsrv-vX.Y.Z> --sign-key <file> [--dry-run]
+# usage: scripts/publish-qpk-release.sh --run <run id> --tag <qpk-vX.Y.Z|qsrv-vX.Y.Z> --sign-key <file> [--dry-run | --yes]
 #
-# --dry-run stops before `qpk publish --apply`, which makes the signed tag, uploads the files and publishes.
+# It shows the files and asks before `qpk publish --apply`, which makes the signed tag, uploads the files and
+# publishes. --dry-run stops there. --yes does not ask; without a terminal, publishing needs it.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -24,19 +25,22 @@ fail() {
 }
 
 repo=quicksilver-ai/quicksilver
-run_id="" tag="" sign_key="" dry_run=0
+run_id="" tag="" sign_key="" dry_run=0 yes=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --run) run_id="${2:-}"; shift 2 ;;
     --tag) tag="${2:-}"; shift 2 ;;
     --sign-key) sign_key="${2:-}"; shift 2 ;;
     --dry-run) dry_run=1; shift ;;
+    --yes) yes=1; shift ;;
     *) fail "unknown argument: $1" ;;
   esac
 done
 [[ "$run_id" =~ ^[1-9][0-9]*$ ]] || fail "--run needs the id of a run of release-qpk.yml"
 [[ -n "$tag" && -n "$sign_key" ]] || fail "--tag and --sign-key are needed"
 [[ -f "$sign_key" ]] || fail "no such file: $sign_key"
+[[ "$dry_run" -eq 0 || "$yes" -eq 0 ]] || fail "--dry-run and --yes do not go together"
+[[ "$dry_run" -eq 1 || "$yes" -eq 1 || -t 0 ]] || fail "without a terminal, publishing needs --yes"
 
 package=$(scripts/prepare-qpk-release.sh --print-package --tag "$tag")
 release_keys=$(qs_release_keys publish-qpk-release)
@@ -124,6 +128,11 @@ if [[ "$dry_run" -eq 1 ]]; then
   echo "publish-qpk-release: --dry-run, nothing is signed or published"
   exit 0
 fi
+if [[ "$yes" -eq 0 ]]; then
+  answer=""
+  read -r -p "A published version cannot be changed. Type $tag to publish it: " answer || true
+  [[ "$answer" == "$tag" ]] || fail "not confirmed, nothing is signed or published"
+fi
 # A .pub file proves nothing about the key that signs. A release signed by another key cannot be repaired:
 # every qpk refuses it, and its version is used up.
 [[ "$sign_key" != *.pub ]] || fail "--sign-key must be the private key to publish"
@@ -132,4 +141,4 @@ grep -Fxq "$signing_key" <<< "$release_keys" || fail "$sign_key signs with anoth
 # `qpk publish` builds the source archive once, to check it.
 zig_version=$(jq -r .zig "$dist/provenance.json")
 [[ "$(zig version)" == "$zig_version" ]] || fail "Zig $zig_version must be on PATH"
-"$work/bin/qpk" publish --apply "${publish_args[@]}" --sign-key "$sign_key"
+"$work/bin/qpk" publish --apply --yes "${publish_args[@]}" --sign-key "$sign_key"
