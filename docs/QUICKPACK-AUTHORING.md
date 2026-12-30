@@ -448,7 +448,7 @@ qpk publish --apply --sign-key ~/.ssh/other_ed25519   # signs with this key, als
 qpk publish --apply --no-sign                         # does not sign
 ```
 
-If `publish.sign` is `true` but `publish.signing_key` is not set, `qpk publish` stops and tells you what to set.
+If `publish.sign` is `true` but `publish.signing_key` is not set, `qpk publish` stops and tells you what to set. If `publish.signing_key` is set but `publish.sign` is not `true`, `qpk publish --apply` stops before it makes the tag, and `--check` warns. The same applies to a `quicksilver-ai` repository without a key. To publish without a signature, pass `--no-sign`.
 
 #### Test as a user
 
