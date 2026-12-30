@@ -19,6 +19,8 @@ qpk verify
 
 `qpk patch edit` copies the file from the installed package to `patches/<name>/<path>`. It refuses if the installed package no longer matches the lock. A repeated edit command keeps your edits and does not copy the file again.
 
+A patch does not change the version: `qpk install demo` keeps the commit in `quickpack.lock`, even if there is a newer version. Only `qpk update demo` moves it. It then prints the old and the new version and names each file that you replace, so that you can compare it.
+
 Commit the file in `patches/`, `quickpack.yaml` and `quickpack.lock` together. To change the replacement later, edit the same file and reinstall. A replacement supplies the entire file and can hide upstream changes. Compare it with the new upstream version when you upgrade.
 
 ## Apply a unified diff

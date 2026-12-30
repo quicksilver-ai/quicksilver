@@ -2501,6 +2501,31 @@ def main():
             run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=patch_a, env=pa_env)
             assert open(os.path.join(patch_a, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-patched-source"
 
+            # A patch that comes after the lock keeps the release: the lock names the same archive as a
+            # lock written with the patch. Without the patch, it names the first archive again.
+            late = os.path.join(work, "consumer-t15-patch-late")
+            os.makedirs(os.path.join(late, "patches"))
+            shutil.copy(os.path.join(patch_a, "patches/origin.patch"), os.path.join(late, "patches"))
+            with open(os.path.join(patch_a, "quickpack.yaml")) as f, open(os.path.join(late, "quickpack.yaml"), "w") as g:
+                g.write(f.read().replace("    patches:\n      - patches/origin.patch\n", ""))
+            late_env = dict(pa_env, QUICKPACK_HOME=os.path.join(work, "t15-patch-late-home"))
+
+            def release_fields(folder):
+                return re.findall(r"^\s+(?:commit|tag|archive_\w+): .*$", open(os.path.join(folder, "quickpack.lock")).read(), re.M)
+
+            run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=late, env=late_env)
+            run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=late, env=late_env)
+            unpatched = release_fields(late)
+            run_cmd([qpk, "patch", "add", "pkg-prebuilt", "patches/origin.patch"], cwd=late, env=late_env)
+            run_cmd([qpk, "install", "pkg-prebuilt", "--endpoint", "cpu"], cwd=late, env=late_env)
+            assert release_fields(late) == release_fields(patch_a), (release_fields(late), release_fields(patch_a))
+            assert open(os.path.join(late, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-patched-source"
+            run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=late, env=late_env)
+            run_cmd([qpk, "patch", "remove", "pkg-prebuilt", "patches/origin.patch"], cwd=late, env=late_env)
+            run_cmd([qpk, "install", "pkg-prebuilt", "--endpoint", "cpu"], cwd=late, env=late_env)
+            assert release_fields(late) == unpatched, (release_fields(late), unpatched)
+            run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=late, env=late_env)
+
             # Now switch release.json to Device C (no matching prebuilt): replay Device A's lock
             # with `--frozen` AND lock fresh on Device C to confirm byte-identical locks!
             resign_release_json(rel_obj2)
