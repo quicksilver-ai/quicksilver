@@ -35,11 +35,13 @@ ISSUE_RE = re.compile(r"^#[1-9][0-9]*$")
 # pytest adds this line for a test whose subtests failed; each subtest has its own line.
 SUBTESTS_RE = re.compile(r"^contains \d+ failed subtests?$")
 ANY_FAILURE = "*"
+# Between two texts in `failure`: the error contains one of them.
+EITHER = " || "
 
 
 class Expected(NamedTuple):
     issue: str
-    # Text that the error of every failure of this test (and of its subtests) contains; "*" for any.
+    # Text (or one of the texts, see EITHER) that the error of every failure of this test (and of its subtests) contains; "*" for any.
     failure: str
     reason: str
 
@@ -153,6 +155,9 @@ def load_suite_lists(suite: str, suites_dir: pathlib.Path = SUITES_DIR) -> tuple
         raise ValueError(f"{suite}: a skip row must name its error, not {ANY_FAILURE!r}: {unnamed[:10]}")
     listed = _load_tsv(suites_dir / f"{suite}-expected-failures.tsv", EXPECTED_HEADER, check_issue=True)
     expected = {t: Expected(*c) for t, c in listed.items()}
+    for tid, row in [*skips.items(), *expected.items()]:
+        if not all(text.strip() for text in row.failure.split(EITHER)):
+            raise ValueError(f"{suite}: an empty text between {EITHER!r} matches every error: {tid}")
     overlap = sorted(set(skips) & set(expected))
     if overlap:
         raise ValueError(f"{suite}: test_id(s) appear in both skip and expected-failures: {overlap[:10]}")
@@ -211,7 +216,7 @@ def compare_suite_results(
         (t, e)
         for t in sorted(actual_failures.keys() & listed.keys())
         for e in sorted(actual_failures[t] or {""})
-        if listed[t] != ANY_FAILURE and listed[t] not in e
+        if listed[t] != ANY_FAILURE and not any(text in e for text in listed[t].split(EITHER))
     ]
 
     lines: list[str] = []
