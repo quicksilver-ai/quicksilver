@@ -827,4 +827,15 @@ test "quickstream.vram_pool: VramSlabPool LRU eviction, pin protection, group re
         .hit => |s| try std.testing.expectEqual(@as(u32, 4), s),
         .miss_promote => return error.TestUnexpectedResult,
     }
+
+    // Frequency-aware second-chance eviction: hot slab (hit 3x -> freq=3) survives a sweep of
+    // one-off cold slabs (freq=0) instead of being evicted by pure LRU!
+    var fpool = try qst.VramSlabPool.init(allocator, 0x2000_0000, 4096, 4, 4, 4, 2);
+    defer fpool.deinit();
+    try fpool.populateInitial(4);
+    // Warm logical slab 0 to max frequency (3).
+    for (0..3) |_| _ = try fpool.acquireOrEvict(0);
+    // Sweep 6 one-off cold slabs (4..9): slab 0 must survive while cold slabs rotate out.
+    for (4..10) |cold| _ = try fpool.acquireOrEvict(@intCast(cold));
+    try std.testing.expect(fpool.lookup(0) != null);
 }

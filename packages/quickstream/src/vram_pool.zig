@@ -179,6 +179,9 @@ pub const VramSlabPool = struct {
     slot_pin: []u32,
     /// Monotonic LRU timestamp per physical slot.
     slot_last_touch: []u64,
+    /// 2-bit saturating frequency counter (`0..3`) per physical slot for frequency-aware
+    /// second-chance eviction (protects Zipfian hot experts from one-off cold-miss sweeps).
+    slot_freq: []u8,
     /// O(1) intrusive doubly-linked LRU list over evictable occupied slots `[sticky_slabs .. active_slabs)`.
     /// `lru_head` is most-recently-used; `lru_tail` is least-recently-used (eviction candidate).
     lru_prev: []i32,
@@ -232,6 +235,10 @@ pub const VramSlabPool = struct {
         errdefer allocator.free(slot_last_touch);
         @memset(slot_last_touch, 0);
 
+        const slot_freq = try allocator.alloc(u8, capacity_slabs);
+        errdefer allocator.free(slot_freq);
+        @memset(slot_freq, 0);
+
         const lru_prev = try allocator.alloc(i32, capacity_slabs);
         errdefer allocator.free(lru_prev);
         @memset(lru_prev, -1);
@@ -266,6 +273,7 @@ pub const VramSlabPool = struct {
             .slot_owner = slot_owner,
             .slot_pin = slot_pin,
             .slot_last_touch = slot_last_touch,
+            .slot_freq = slot_freq,
             .lru_prev = lru_prev,
             .lru_next = lru_next,
             .in_lru = in_lru,
@@ -282,6 +290,7 @@ pub const VramSlabPool = struct {
         self.allocator.free(self.slot_owner);
         self.allocator.free(self.slot_pin);
         self.allocator.free(self.slot_last_touch);
+        self.allocator.free(self.slot_freq);
         self.allocator.free(self.lru_prev);
         self.allocator.free(self.lru_next);
         self.allocator.free(self.in_lru);
@@ -292,6 +301,7 @@ pub const VramSlabPool = struct {
         self.slot_owner = &.{};
         self.slot_pin = &.{};
         self.slot_last_touch = &.{};
+        self.slot_freq = &.{};
         self.lru_prev = &.{};
         self.lru_next = &.{};
         self.in_lru = &.{};
@@ -402,6 +412,7 @@ pub const VramSlabPool = struct {
         @memset(self.slot_owner, -1);
         @memset(self.slot_pin, 0);
         @memset(self.slot_last_touch, 0);
+        @memset(self.slot_freq, 0);
         @memset(self.group_resident_count, 0);
         self.resident_count = 0;
         self.tick = 0;
@@ -448,6 +459,7 @@ pub const VramSlabPool = struct {
             self.lruRemove(other);
             self.slot_owner[other] = -1;
             self.slot_last_touch[other] = 0;
+            self.slot_freq[other] = 0;
             self.residency[target_id] = -1;
             self.group_resident_count[target_id / self.slabs_per_group] -= 1;
             self.resident_count -= 1;
@@ -471,6 +483,7 @@ pub const VramSlabPool = struct {
         self.tick += 1;
         self.slot_owner[slot] = @intCast(target_id);
         self.slot_last_touch[slot] = self.tick;
+        self.slot_freq[slot] = 0;
         self.residency[target_id] = @intCast(slot);
         self.group_resident_count[target_id / self.slabs_per_group] += 1;
         self.resident_count += 1;
@@ -513,6 +526,7 @@ pub const VramSlabPool = struct {
                 self.lruRemove(old_s);
                 self.slot_owner[old_s] = -1;
                 self.slot_last_touch[old_s] = 0;
+                self.slot_freq[old_s] = 0;
                 self.residency[lid] = -1;
                 self.group_resident_count[group_id] -= 1;
                 self.resident_count -= 1;
@@ -534,6 +548,7 @@ pub const VramSlabPool = struct {
             self.tick += 1;
             self.slot_owner[s] = @intCast(lid);
             self.slot_last_touch[s] = self.tick;
+            self.slot_freq[s] = 0;
             self.residency[lid] = @intCast(s);
             self.group_resident_count[group_id] += 1;
             self.resident_count += 1;
@@ -609,6 +624,7 @@ pub const VramSlabPool = struct {
         if (existing >= 0) {
             const slot: u32 = @intCast(existing);
             self.slot_last_touch[slot] = now;
+            if (self.slot_freq[slot] < 3) self.slot_freq[slot] += 1;
             self.lruMoveToFront(slot);
             self.telemetry.hits += 1;
             return .{ .hit = slot };
@@ -616,17 +632,43 @@ pub const VramSlabPool = struct {
 
         self.telemetry.misses += 1;
 
-        // O(1) free-slot pop, else O(1) tail walk from `lru_tail` over evictable window
-        // `[sticky_slabs .. active_slabs)` skipping only currently pinned slots.
+        // O(1) free-slot pop, else bounded O(1) second-chance frequency-aware walk from `lru_tail`:
+        // hot Zipfian slots (`slot_freq > 0`) get decremented and rotated to `lru_head` (up to 8
+        // skips per miss), so one-off cold experts (`slot_freq == 0`) are evicted first.
         const slot: u32 = if (self.free_top > 0) blk_free: {
             self.free_top -= 1;
             break :blk_free self.free_stack[self.free_top];
         } else blk_lru: {
+            var second_chances: u32 = 0;
+            var fallback_unpinned: ?u32 = null;
+            const orig_head = self.lru_head;
             var cur = self.lru_tail;
             while (cur >= 0) {
                 const s: u32 = @intCast(cur);
+                const prev_node = self.lru_prev[s];
+                const reached_orig_head = (cur == orig_head);
+                if (self.slot_pin[s] == 0) {
+                    if (self.slot_freq[s] == 0) break :blk_lru s;
+                    if (second_chances < 8) {
+                        self.slot_freq[s] -= 1;
+                        self.slot_last_touch[s] = now;
+                        self.lruMoveToFront(s);
+                        second_chances += 1;
+                    } else {
+                        if (fallback_unpinned == null) fallback_unpinned = s;
+                        break :blk_lru fallback_unpinned.?;
+                    }
+                }
+                if (reached_orig_head) break;
+                cur = prev_node;
+            }
+            if (fallback_unpinned) |fb| break :blk_lru fb;
+            // All scanned unpinned candidates received a second chance; pick current unpinned tail.
+            var cur2 = self.lru_tail;
+            while (cur2 >= 0) {
+                const s: u32 = @intCast(cur2);
                 if (self.slot_pin[s] == 0) break :blk_lru s;
-                cur = self.lru_prev[s];
+                cur2 = self.lru_prev[s];
             }
             return error.AllSlotsPinned;
         };
@@ -644,6 +686,7 @@ pub const VramSlabPool = struct {
 
         self.slot_owner[slot] = @intCast(logical_id);
         self.slot_last_touch[slot] = now;
+        self.slot_freq[slot] = 0;
         self.residency[logical_id] = @intCast(slot);
         self.group_resident_count[logical_id / self.slabs_per_group] += 1;
         self.resident_count += 1;
@@ -693,6 +736,7 @@ pub const VramSlabPool = struct {
                 self.resident_count -= 1;
                 self.slot_owner[s] = -1;
                 self.slot_last_touch[s] = 0;
+                self.slot_freq[s] = 0;
                 self.telemetry.evictions += 1;
                 evicted_count += 1;
             }
