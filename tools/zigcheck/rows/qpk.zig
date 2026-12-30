@@ -701,7 +701,22 @@ pub const rows = [_]Row{
         },
         .include_tests = false,
         .rule = .{ .strings_match_only_in_owners = .{
-            .contains = &.{ "`qpk ", "&& qpk ", "run qpk ", "run: qpk ", "full qpk " },
+            .contains = &.{
+                "`qpk ",          "&& qpk ",
+                // The commands with `-g`, after any word.
+                " qpk add",       " qpk approve",
+                " qpk build",     " qpk citations",
+                " qpk clean",     " qpk gc",
+                " qpk inspect",   " qpk install",
+                " qpk licenses",  " qpk list",
+                " qpk lock",      " qpk notices",
+                " qpk path",      " qpk recover",
+                " qpk remove",    " qpk resolve",
+                " qpk rollback",  " qpk run",
+                " qpk scan",      " qpk tree",
+                " qpk uninstall", " qpk update",
+                " qpk verify",    " qpk why",
+            },
         } },
     },
     // #2090: only `main` of `qpk` says the scope of the process. `QPK-CMD-3` is in `import_closure.zig`.
@@ -1304,6 +1319,7 @@ test "QPK-CMD-2/4: a message gets its qpk command from command_text, and only ma
         .{ "QPK-CMD-2", fetcher, "fn f(p: anytype) void { p(\"Edit it and run qpk install {s}\\n\", .{\"x\"}); }\n", 1 },
         .{ "QPK-CMD-2", fetcher, "fn f(p: anytype) void { p(\"to repair, run: qpk recover -g\\n\", .{}); }\n", 1 },
         .{ "QPK-CMD-2", fetcher, "fn f(p: anytype) void { p(\"run a full qpk install\\n\", .{}); }\n", 1 },
+        .{ "QPK-CMD-2", fetcher, "fn f(p: anytype) void { p(\"Several versions. Use qpk path {s}\\n\", .{\"x\"}); }\n", 1 },
         .{ "QPK-CMD-2", fetcher, "const t =\n    \\\\one\n    \\\\two `qpk add x`\n;\n", 1 },
         // The name of the running command in front of a message, and a test.
         .{ "QPK-CMD-2", fetcher, "fn f(p: anytype) void { p(\"qpk lock: no section; run {f}\\n\", .{process_scope.here(&.{.{ .id = .lock }})}); }\n", 0 },

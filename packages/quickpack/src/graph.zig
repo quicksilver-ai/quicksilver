@@ -74,7 +74,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, mode: Mode, target_name: ?[]const u
     }
     if (!tree and pending.count() == 0) return error.UnknownDependency;
     if (path and pending.count() != 1) {
-        std.debug.print("Several versions installed. Use qpk path {s} --from <parent>\n", .{target_name.?});
+        std.debug.print("Several versions installed. Use {f}\n", .{process_scope.here(&.{.{ .id = .path, .args = &.{ target_name.?, "--from", "<parent>" } }})});
         return error.AmbiguousDependency;
     }
     // `path` requires the package folder to exist as an in-store directory;

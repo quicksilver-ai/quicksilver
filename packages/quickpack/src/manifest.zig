@@ -2676,7 +2676,7 @@ fn parseDepFromMap(
     entries.expectOnly(allowed_keys, where) catch return error.InvalidManifest;
     if (entries.get("target") != null) {
         std.debug.print(
-            "qpk: dependency '{s}': `target:` on a dependency is not supported: qpk installs every dependency for the backend; put device-specific choices in a recipe (`recipes/<backend>/<device>.yaml`)\n",
+            "qpk: dependency '{s}': `target:` on a dependency is not supported: every dependency is installed for the backend; put device-specific choices in a recipe (`recipes/<backend>/<device>.yaml`)\n",
             .{name},
         );
         return error.DependencyTargetUnsupported;
@@ -3883,8 +3883,8 @@ pub fn parseTreeDigest(raw: []const u8, scope: ?command_text.Scope) error{ Unsup
             return .{ .algo = .v1_legacy, .hex = hex };
         }
         std.debug.print(
-            "qpk: unsupported tree digest algorithm '{s}'; run `rm quickpack.lock`, then {f} to refresh to {s}\n",
-            .{ algo, command_text.text(scope, &.{.{ .id = .lock }}), TREE_DIGEST_ALGO },
+            "qpk: unsupported tree digest algorithm '{s}' in {s}; remove that file and run {f} to refresh to {s}\n",
+            .{ algo, LOCK_FILE, command_text.text(scope, &.{.{ .id = .lock }}), TREE_DIGEST_ALGO },
         );
         return error.UnsupportedDigestAlgorithm;
     }

@@ -2604,6 +2604,7 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
         });
         var diag: qs.recipes.Diagnostic = .{};
         var res = qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = null,
             .picker = null,
@@ -4500,7 +4501,7 @@ test "every qpk command that qsrv names reaches the packages it is about (#2090)
         fn wrong(name: []const u8, message: []const u8, user_packages: bool) usize {
             var commands: usize = 0;
             var with_flag: usize = 0;
-            for ([_][]const u8{ "qpk install", "qpk lock", "qpk add" }) |command| {
+            for ([_][]const u8{ "qpk install", "qpk lock", "qpk add", "qpk recover" }) |command| {
                 var at: usize = 0;
                 while (std.mem.indexOfPos(u8, message, at, command)) |i| {
                     at = i + command.len;
@@ -4537,11 +4538,21 @@ test "every qpk command that qsrv names reaches the packages it is about (#2090)
     defer gpu.deinit(gpa);
     var gpus = [_]qd.ProbedGpu{.{ .id = "0000:01:00.0", .profile = gpu, .endpoints = &.{"cuda"} }};
     const host: qd.HostProbe = .{ .host_profile = gpu, .gpus = &gpus };
-    for ([_][]const u8{ "an engine that is not installed", "an old lock" }, 0..) |name, i| {
-        if (i == 1) try tmp.dir.writeFile(io, .{ .sub_path = "home/.quickpack/global/quickpack.lock", .data = "version: 4\nsections: {}\n" });
+    for ([_]struct { name: []const u8, err: anyerror, file: ?[]const u8 = null, data: []const u8 = "", names: []const u8 }{
+        .{ .name = "an engine that is not installed", .err = error.NotInstalled, .names = "qpk " },
+        .{ .name = "an old lock", .err = error.LegacyLockfile, .file = "quickpack.lock", .data = "version: 4\nsections: {}\n", .names = "qpk lock" },
+        .{ .name = "an interrupted command", .err = error.RecoveryRequired, .file = ".qpk-history/journal", .data = "v1\nstage=.qpk-history/qpk-legacy\ninode=1\nprior=\n", .names = "run `qpk recover" },
+    }) |row| {
+        if (row.file) |file| {
+            const path = try std.fs.path.join(gpa, &.{ "home/.quickpack/global", file });
+            defer gpa.free(path);
+            try tmp.dir.createDirPath(io, std.fs.path.dirname(path).?);
+            try tmp.dir.writeFile(io, .{ .sub_path = path, .data = row.data });
+        }
         for ([_][]const u8{ empty, user }) |dir| {
+            errdefer std.debug.print("{s}\n", .{row.name});
             var diag: qs.recipes.Diagnostic = .{};
-            if (qs.recipes.resolveProjectBackend(gpa, io, .{
+            try std.testing.expectError(row.err, qs.recipes.resolveProjectBackend(gpa, io, .{
                 .project_dir = dir,
                 .home_dir = home,
                 .engine_arg = "nope",
@@ -4549,9 +4560,10 @@ test "every qpk command that qsrv names reaches the packages it is about (#2090)
                 .builtin_backends = &.{"cuda"},
                 .synthetic_host = &host,
                 .diag = &diag,
-            })) |_| return error.TestUnexpectedResult else |_| {}
+            }));
+            try std.testing.expect(std.mem.indexOf(u8, diag.message(), row.names) != null);
             // In the folder of the user's packages itself, it is the project of the current folder.
-            bad += Check.wrong(name, diag.message(), dir.ptr == empty.ptr);
+            bad += Check.wrong(row.name, diag.message(), dir.ptr == empty.ptr);
         }
     }
     try std.testing.expectEqual(@as(usize, 0), bad);

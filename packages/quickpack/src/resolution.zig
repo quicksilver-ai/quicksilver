@@ -462,7 +462,7 @@ pub fn printMachineNote(cmd: []const u8, name: []const u8, change: approval.Mach
             manifest.ScreenText{ .text = change.new orelse "none" },
         });
     } else std.debug.print("setting '{f}'", .{manifest.ScreenText{ .text = change.name }});
-    std.debug.print("; run `qpk install` to build it again\n", .{});
+    std.debug.print("; run {f} to build it again\n", .{process_scope.here(&.{.{ .id = .install }})});
 }
 
 /// For an install whose files all match the lock: `.stage` if a package must be built again because the

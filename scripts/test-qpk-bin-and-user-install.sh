@@ -2484,23 +2484,30 @@ rem_pkg="$work/rem-pkg"
 mkdir -p "$rem_pkg"
 printf 'package:\n  name: rem-pkg\n  version: 0.1.0\n  kind: lib\n  license: Apache-2.0\nentrypoints:\n  default:\n    library: built/ok\n    symbol: rem_init\n    build: mkdir -p built && echo ok > built/ok\n' >"$rem_pkg/quickpack.yaml"
 echo 'Apache License, Version 2.0' >"$rem_pkg/LICENSE"
+mkdir -p "$work/rem-home" "$work/rem-qh" "$work/rem-bin" "$work/rem-path" "$work/rem-project"
+# The messages say `qpk`; the program under test can have another name.
+ln -s "$qpk" "$work/rem-path/qpk"
 rem_qpk() {
     (cd "$rem_cwd" && HOME="$work/rem-home" QUICKPACK_HOME="$work/rem-qh" QPK_INSTALL_DIR="$work/rem-bin" \
-        PATH="$(dirname "$qpk"):$PATH" "$@" >"$work/out.log" 2>&1)
+        PATH="$work/rem-path:$PATH" "$@" >"$work/out.log" 2>&1)
 }
-# `rem_check <case> <command>`: `qpk verify` fails and names the command; the command repairs the state.
+rem_pass() {
+    echo "PASS remedy-$1$rem_g"
+    note_pass
+}
+# `rem_check <case> <reason> <command>`: `qpk verify` fails with the reason and names the command;
+# the command repairs the state.
 rem_check() {
     if rem_qpk "$qpk" verify $rem_g; then
         note_fail "remedy-$1$rem_g" "qpk verify accepted the broken state"
-    elif assert_contains "remedy-$1$rem_g" "run \`$2\`"; then
-        if rem_qpk sh -c "$2" && rem_qpk "$qpk" verify $rem_g; then
-            note_pass
+    elif assert_contains "remedy-$1$rem_g" "$2" && assert_contains "remedy-$1$rem_g" "\`$3\`"; then
+        if rem_qpk sh -c "$3" && rem_qpk "$qpk" verify $rem_g; then
+            rem_pass "$1"
         else
-            note_fail "remedy-$1$rem_g" "$2 did not repair the state"
+            note_fail "remedy-$1$rem_g" "$3 did not repair the state"
         fi
     fi
 }
-mkdir -p "$work/rem-home" "$work/rem-qh" "$work/rem-bin" "$work/rem-project"
 printf 'package:\n  name: rem-project\n  version: 0.1.0\n' >"$work/rem-project/quickpack.yaml"
 for rem_g in -g ""; do
     if [ -n "$rem_g" ]; then
@@ -2515,21 +2522,42 @@ for rem_g in -g ""; do
     fi
     if [ -n "$rem_g" ]; then
         # Without -g in a folder without a project, qpk works on the packages of the user: the note says -g.
-        if rem_qpk "$qpk" install --no-build "path:$rem_pkg" \
-            && assert_contains "remedy-no-project" "skipped build" \
+        if ! rem_qpk "$qpk" install --no-build "path:$rem_pkg"; then
+            note_fail "remedy-no-project" "the install without a project failed"
+        elif assert_contains "remedy-no-project" "skipped build" \
             && assert_contains "remedy-no-project" "run \`qpk install -g\`"; then
-            note_pass
-        else
-            note_fail "remedy-no-project" "a note without a project does not name -g"
+            rem_pass no-project
         fi
     fi
-    rem_check not-built "qpk install$rem_s"
-    sed 's/^version: 5$/version: 4/' "$rem_dir/quickpack.lock" >"$work/rem.lock"
+
+    # Nothing is built yet, so in a v4 lock both digests are the same.
+    awk '/^version: 5$/ { print "version: 4"; next }
+        /^ +build_mode: / { next }
+        /^ +prepared_sha256: / { line = $0; sub(/prepared_sha256/, "sha256", line); print line }
+        { print }' "$rem_dir/quickpack.lock" >"$work/rem.lock"
     cp "$work/rem.lock" "$rem_dir/quickpack.lock"
-    rem_check old-lock "qpk lock$rem_s"
+    rem_check old-lock "is a v4 lockfile" "qpk lock$rem_s"
+
+    rem_built="$rem_dir/.quickpack/libs/rem-pkg/built/ok"
+    if ! rem_qpk "$qpk" install $rem_g --no-build || [ -e "$rem_built" ]; then
+        note_fail "remedy-not-built$rem_g" "install --no-build failed, or built the package"
+    elif assert_contains "remedy-not-built$rem_g" "skipped build for 'rem-pkg'" \
+        && assert_contains "remedy-not-built$rem_g" "run \`qpk install$rem_s\`"; then
+        if rem_qpk sh -c "qpk install$rem_s" && [ -e "$rem_built" ] && rem_qpk "$qpk" verify $rem_g; then
+            rem_pass not-built
+        else
+            note_fail "remedy-not-built$rem_g" "qpk install$rem_s did not build the package"
+        fi
+    fi
+
     if [ -x "$qpk_fault" ]; then
-        rem_qpk env QPK_TEST_FAILPOINT=crash:pending "$qpk_fault" install $rem_g --rebuild
-        rem_check interrupted "qpk recover$rem_s"
+        rem_rc=0
+        rem_qpk env QPK_TEST_FAILPOINT=crash:pending "$qpk_fault" install $rem_g --rebuild || rem_rc=$?
+        if [ "$rem_rc" -ne 86 ]; then
+            note_fail "remedy-interrupted$rem_g" "the install ended with $rem_rc, not at the crash"
+        else
+            rem_check interrupted "RecoveryRequired" "qpk recover$rem_s"
+        fi
     fi
 done
 

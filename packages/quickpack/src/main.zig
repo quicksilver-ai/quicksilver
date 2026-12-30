@@ -613,7 +613,7 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     if (!locked and !keep_cache) {
         const dropped = try history.drop(allocator, io, weight_name);
         if (dropped > 0) {
-            std.debug.print("qpk: removed {d} older version(s) that held weight '{s}'; run `qpk store gc` to clear the shared store too\n", .{ dropped, weight_name });
+            std.debug.print("qpk: removed {d} older version(s) that held weight '{s}'; run {f} to clear the shared store too\n", .{ dropped, weight_name, process_scope.here(&.{.{ .id = .store_gc }}) });
             return;
         }
     }
@@ -656,7 +656,7 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
     if (sec.weightPackThatNeeds(weight_name)) |pack| {
         std.debug.print(
-            "qpk {s} --weight: the installed weight pack '{s}' needs '{s}'; qpk removes '{s}' together with the last pack that needs it\n",
+            "qpk {s} --weight: the installed weight pack '{s}' needs '{s}'; '{s}' is removed together with the last pack that needs it\n",
             .{ cmd, pack, weight_name, weight_name },
         );
         return error.InvalidArgs;
