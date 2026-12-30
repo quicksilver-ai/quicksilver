@@ -4351,7 +4351,7 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const targets = parsed.positionals.items;
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
-    const cwd_real = try fetcher.realpathAlloc(gpa, ".");
+    const cwd_real = try home_env_mod.currentFolder(gpa);
     defer gpa.free(cwd_real);
 
     const proj = try findScanProjectRoot(gpa, cwd_real);

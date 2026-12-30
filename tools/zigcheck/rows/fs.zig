@@ -564,13 +564,6 @@ pub const rows = [_]Row{
                 .remover = "none: test-only helper",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdScan" },
-                .name = "realpathAlloc",
-                .count = 1,
-                .reason = "containment realpath check for qpk scan project/store trust comparison",
-                .remover = "none: containment realpath",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "resolveScanTarget" },
                 .name = "realpathAlloc",
                 .count = 3,

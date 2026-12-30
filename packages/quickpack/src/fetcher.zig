@@ -46,6 +46,7 @@ pub const FetchError = error{
     InvalidSubdir,
     SubdirNotFound,
     PathEscape,
+    PathTooLong,
     GitMetadataPath,
     SecurityScanFailed,
     NotStandalonePackage,
@@ -2013,6 +2014,10 @@ pub fn pathMode(allocator: Allocator, path: []const u8) ?u32 {
 pub fn realpathAlloc(allocator: Allocator, path: []const u8) FetchError![]u8 {
     return fsopen.canonicalPath(allocator, path) catch |err| switch (err) {
         fsopen.Error.OutOfMemory => return FetchError.OutOfMemory,
+        error.PathTooLong => {
+            home_env_mod.sayPathTooLong(path);
+            return FetchError.PathTooLong;
+        },
         else => return FetchError.PathEscape,
     };
 }
@@ -2066,7 +2071,7 @@ pub fn checkNoEscapingSymlinksDir(
             // Reject any symlink whose target escapes `real_subdir_root` (or is dangling).
             const child = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ real_subdir_root, rel_child });
             defer allocator.free(child);
-            const target_real = realpathAlloc(allocator, child) catch return FetchError.PathEscape;
+            const target_real = try realpathAlloc(allocator, child);
             defer allocator.free(target_real);
             if (!isSameOrInside(target_real, real_subdir_root)) {
                 return FetchError.PathEscape;

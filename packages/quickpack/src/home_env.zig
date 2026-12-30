@@ -182,13 +182,33 @@ fn sameFolder(x: fsopen.Stat, y: fsopen.Stat) bool {
     return x.dev == y.dev and x.ino == y.ino;
 }
 
+/// The full path of the current folder. Says why if there is none.
+pub fn currentFolder(a: Allocator) error{ PathTooLong, IoFailed, OutOfMemory }![]u8 {
+    return fsopen.canonicalPath(a, ".") catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.PathTooLong => {
+            sayPathTooLong(".");
+            return error.PathTooLong;
+        },
+        else => {
+            std.debug.print("qpk: cannot read the path of the current folder ({s})\n", .{@errorName(err)});
+            return error.IoFailed;
+        },
+    };
+}
+
+pub fn sayPathTooLong(path: []const u8) void {
+    const what = if (std.mem.eql(u8, path, ".")) "this folder" else path;
+    std.debug.print("qpk: the full path of {s} is longer than this system allows ({d} bytes); move the project to a folder with a shorter path\n", .{ what, std.fs.max_path_bytes });
+}
+
 /// Refuses the current folder as a project if its `.quickpack` is the qpk home or holds it, before any
 /// work (#1992). `activation.refuseHomeFolder` looks again when `.quickpack` is replaced or removed.
 pub fn refuseQpkHomeAsProject(allocator: Allocator, env: HomeEnv) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const cwd = (try fsopen.canonicalPathBestEffort(a, ".")) orelse return error.IoFailed;
+    const cwd = try currentFolder(a);
     const live = try store.storeRootPath(a, cwd);
     const project_store: ProjectStore = if (try statFolder(a, live)) |st| .{ .existing = st } else .{ .missing = live };
     if (!try homeIsIn(a, env, project_store)) return;
@@ -280,6 +300,34 @@ test "error-path: cleanHomePath, realPathOfMaybeNew, homeIsIn, statFolder, refus
         }
     }.body, .{outside});
     try std.testing.expect(runs >= 2);
+}
+
+test "error-path: currentFolder" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const start = try currentFolder(a);
+    defer a.free(start);
+    const runs = try qsgate.run(struct {
+        fn body(gate: Allocator) !void {
+            gate.free(try currentFolder(gate));
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 1);
+
+    // A folder whose full path is too long. Each step down is short.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var orig = try fsopen.openDir(a, fsopen.CWD, ".", .{ .source = .typed, .max_bytes = 0 });
+    defer orig.close();
+    defer fsopen.changeDirFd(orig.fd) catch @panic("cannot go back to the first folder");
+    try fsopen.changeDirFd(tmp.dir.handle);
+    const step: [200]u8 = @splat('d');
+    for (0..std.fs.max_path_bytes / step.len + 1) |_| {
+        try std.Io.Dir.cwd().createDir(io, &step, .default_dir);
+        try fsopen.changeDirPath(a, &step);
+    }
+    try std.testing.expectError(error.PathTooLong, currentFolder(a));
+    try std.testing.expectError(error.PathTooLong, refuseQpkHomeAsProject(a, .{}));
 }
 
 test "error-path: projectFolder, hasManifest" {
