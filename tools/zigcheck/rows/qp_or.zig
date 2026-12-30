@@ -452,6 +452,13 @@ pub const rows = [_]Row{
                 .remover = "none: scanner target error mapping",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/resolution.zig", .decl = "proveSection" },
+                .name = "NotFound",
+                .count = 1,
+                .reason = "a recipe file that is gone on disk is an edit since the last commit, which is checked next",
+                .remover = "none: absence is an answer of the proof",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "scanFileInDir" },
                 .name = "NotFound",
                 .count = 1,
@@ -1459,6 +1466,13 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "delegates parent-dir open error to lock_reader.handleParentOpenError which returns empty Lockfile only on NotFound with .empty policy",
                 .remover = "none: single lock reader parent-dir delegation",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/resolution.zig", .decl = "proveSection" },
+                .name = "switch_arm",
+                .count = 2,
+                .reason = "a recipe file that is gone on disk sends the check to the last commit, and without a commit the answer is Proof.none",
+                .remover = "none: absence is an answer of the proof",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "classifyFile" },

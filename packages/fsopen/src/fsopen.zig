@@ -2036,11 +2036,11 @@ pub fn canonicalPathBestEffort(allocator: Allocator, path: []const u8) Allocator
 
 /// Returns `true` if `path` (following symlinks, as for PATH lookup) is a regular file
 /// with execute permission for the calling process.
-pub fn isExecutableFile(allocator: Allocator, path: []const u8) bool {
-    const path_z = allocator.dupeSentinel(u8, path, 0) catch return false;
+pub fn isExecutableFile(allocator: Allocator, path: []const u8) Allocator.Error!bool {
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
     if (std.c.access(path_z.ptr, std.c.X_OK) != 0) return false;
-    const st = statFollow(allocator, CWD, path) catch return false;
+    const st = statFollow(allocator, CWD, path) catch |err| return if (err == Error.OutOfMemory) error.OutOfMemory else false;
     return st.kind == .file;
 }
 

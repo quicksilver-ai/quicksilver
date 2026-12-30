@@ -5018,6 +5018,27 @@ pub const LockSection = struct {
         m: *Manifest,
         project_dir_fd: fsopen.Fd,
     ) ![32]u8 {
+        return prepareInputs(m, struct {
+            a: Allocator,
+            fd: fsopen.Fd,
+
+            fn recipeSha256(self: @This(), path: []const u8) ![64]u8 {
+                var src = patchsrc.readWithMax(self.a, self.fd, path, adapter.adapter_max_bytes) catch |err| switch (err) {
+                    patchsrc.Error.OutOfMemory => return error.OutOfMemory,
+                    patchsrc.Error.PathEscape => return error.PathEscape,
+                    patchsrc.Error.NotRegular => return fsopen.Error.NotRegular,
+                    patchsrc.Error.TooLarge => return fsopen.Error.TooLarge,
+                    patchsrc.Error.NotFound => return fsopen.Error.NotFound,
+                    else => return error.InvalidAdapter,
+                };
+                defer src.deinit(self.a);
+                return src.sha256;
+            }
+        }{ .a = m.allocator, .fd = project_dir_fd });
+    }
+
+    /// `prepareInputsInDir` with the digest of each recipe file from `files.recipeSha256(path)`.
+    pub fn prepareInputs(m: *Manifest, files: anytype) ![32]u8 {
         std.mem.sort(DepSpec, m.deps.items, {}, struct {
             fn less(_: void, lhs: DepSpec, rhs: DepSpec) bool {
                 return std.mem.lessThan(u8, lhs.name, rhs.name);
@@ -5028,16 +5049,8 @@ pub const LockSection = struct {
         for (m.deps.items, 0..) |d, i| {
             if (i > 0 and std.mem.eql(u8, d.name, m.deps.items[i - 1].name)) return error.DuplicateDependency;
             if (d.adapter_recipe) |path| {
-                var src = patchsrc.readWithMax(m.allocator, project_dir_fd, path, adapter.adapter_max_bytes) catch |err| switch (err) {
-                    patchsrc.Error.OutOfMemory => return error.OutOfMemory,
-                    patchsrc.Error.PathEscape => return error.PathEscape,
-                    patchsrc.Error.NotRegular => return fsopen.Error.NotRegular,
-                    patchsrc.Error.TooLarge => return fsopen.Error.TooLarge,
-                    patchsrc.Error.NotFound => return fsopen.Error.NotFound,
-                    else => return error.InvalidAdapter,
-                };
-                defer src.deinit(m.allocator);
-                hash.update(&src.sha256);
+                const recipe = try files.recipeSha256(path);
+                hash.update(&recipe);
             }
         }
         var digest: [32]u8 = undefined;
@@ -5062,13 +5075,22 @@ pub const LockSection = struct {
         project_dir_fd: fsopen.Fd,
         fixed_builds: ?bool,
     ) !?SectionFingerprintMatch {
+        if (self.resolution == null) return error.IncompleteResolution;
+        if (fixed_builds) |fb| {
+            if (fb != self.buildMode().allowsBuilds()) return null;
+        }
+        return self.matchFingerprint(a, m, try prepareInputsInDir(m, project_dir_fd));
+    }
+
+    /// Checks `resolution` against `m` and `inputs`, the digest of its recipe files.
+    pub fn matchFingerprint(
+        self: *const LockSection,
+        a: Allocator,
+        m: *const Manifest,
+        inputs: [32]u8,
+    ) !?SectionFingerprintMatch {
         const locked = self.resolution orelse return error.IncompleteResolution;
         const sec_builds = self.buildMode().allowsBuilds();
-        if (fixed_builds) |fb| {
-            if (fb != sec_builds) return null;
-        }
-
-        const inputs = try prepareInputsInDir(m, project_dir_fd);
         for ([_]bool{ true, false }) |sort_lists| {
             const candidate = try self.fingerprintOrder(a, m, sec_builds, inputs, sort_lists);
             if (std.mem.eql(u8, &locked, &candidate)) {
@@ -5081,6 +5103,42 @@ pub const LockSection = struct {
             }
         }
         return null;
+    }
+
+    /// Writes the section as it stands in quickpack.lock.
+    fn write(self: *const LockSection, a: Allocator, w: *std.Io.Writer) !void {
+        try w.writeAll("  ");
+        try qsyaml.writeScalar(w, self.key);
+        try w.writeAll(":\n    backend: ");
+        try qsyaml.writeScalar(w, self.backend);
+        try w.writeAll("\n    os: ");
+        try qsyaml.writeScalar(w, self.os);
+        try w.writeAll("\n    arch: ");
+        try qsyaml.writeScalar(w, self.arch);
+        try w.writeByte('\n');
+        if (self.provided_backends.items.len > 0) {
+            try w.writeAll("    provided_backends:\n");
+            try writeStringList(w, a, self.provided_backends.items, true);
+        }
+        try w.print("    build_mode: {s}\n", .{self.buildMode().asString()});
+        if (self.resolution) |res| {
+            try w.print("    resolution: \"{s}\"\n", .{&res});
+        } else {
+            try w.writeAll("    resolution: null\n");
+        }
+        try writePackagesMap(w, a, self.entries.items, "    ");
+    }
+
+    /// The digest of the text that qpk writes for this section. Quoting and line ends in the file do
+    /// not matter.
+    pub fn sha256(self: *const LockSection, a: Allocator) ![64]u8 {
+        var aw: std.Io.Writer.Allocating = .init(a);
+        defer aw.deinit();
+        self.write(a, &aw.writer) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+            else => return err,
+        };
+        return fsopen.sha256BytesHex(aw.written());
     }
 
     pub fn validate(self: *const LockSection, a: Allocator) !void {
@@ -5444,26 +5502,7 @@ pub const Lockfile = struct {
                 std.debug.print("qpk: cannot write {s}: '{s}' of '{s}' {s}\n", .{ LOCK_FILE, fault.field, e.name, fault.rule });
                 return error.InvalidLockfile;
             };
-            try w.writeAll("  ");
-            try qsyaml.writeScalar(w, sec.key);
-            try w.writeAll(":\n    backend: ");
-            try qsyaml.writeScalar(w, sec.backend);
-            try w.writeAll("\n    os: ");
-            try qsyaml.writeScalar(w, sec.os);
-            try w.writeAll("\n    arch: ");
-            try qsyaml.writeScalar(w, sec.arch);
-            try w.writeByte('\n');
-            if (sec.provided_backends.items.len > 0) {
-                try w.writeAll("    provided_backends:\n");
-                try writeStringList(w, allocator, sec.provided_backends.items, true);
-            }
-            try w.print("    build_mode: {s}\n", .{sec.buildMode().asString()});
-            if (sec.resolution) |res| {
-                try w.print("    resolution: \"{s}\"\n", .{&res});
-            } else {
-                try w.writeAll("    resolution: null\n");
-            }
-            try writePackagesMap(w, allocator, sec.entries.items, "    ");
+            try sec.write(allocator, w);
         }
         return aw.toOwnedSlice();
     }
@@ -5949,6 +5988,163 @@ test "error-path: LockEntry.clone" {
             c.deinit(a);
         }
     }.cloneEntry, .{&lf.sections.items[0].entries.items[1]});
+    try std.testing.expect(runs >= 2);
+}
+
+test "the digest of a lock section covers each field, and not how the file is written (#2077)" {
+    const a = std.testing.allocator;
+    var lf = try Lockfile.decodeForReader(a, test_oom_lock_yaml);
+    defer lf.deinit();
+    const sec = &lf.sections.items[0];
+    const digest = try sec.sha256(a);
+
+    const text = try lf.serialize(a);
+    defer a.free(text);
+    const section_text = text[std.mem.indexOf(u8, text, "  metal/macos/arm64:").?..];
+    try std.testing.expectEqualStrings(&fsopen.sha256BytesHex(section_text), &digest);
+
+    const crlf = try std.mem.replaceOwned(u8, a, text, "\n", "\r\n");
+    defer a.free(crlf);
+    const quoted = try std.mem.replaceOwned(u8, a, text, "backend: metal", "backend: 'metal'");
+    defer a.free(quoted);
+    try std.testing.expect(!std.mem.eql(u8, text, quoted));
+    for ([_][]const u8{ text, crlf, quoted }) |same| {
+        var again = try Lockfile.decodeForReader(a, same);
+        defer again.deinit();
+        try std.testing.expectEqualStrings(&digest, &try again.sections.items[0].sha256(a));
+    }
+
+    const other = "resolution: \"" ++ test_oom_sha ++ "\"";
+    for ([_][2][]const u8{
+        .{ "      - cpu\n", "" },
+        .{ "build_mode: no-build", "build_mode: build" },
+        .{ "resolution: null", other },
+        .{ "path:upstream/parent_a", "path:upstream/parent_b" },
+    }) |edit| {
+        const changed = try std.mem.replaceOwned(u8, a, text, edit[0], edit[1]);
+        defer a.free(changed);
+        try std.testing.expect(!std.mem.eql(u8, text, changed));
+        var edited = try Lockfile.decodeForReader(a, changed);
+        defer edited.deinit();
+        try std.testing.expect(!std.mem.eql(u8, &digest, &try edited.sections.items[0].sha256(a)));
+    }
+}
+
+test "resolution covers each key of a lock section, except provided_backends (#2077)" {
+    const a = std.testing.allocator;
+    const text = "version: 5\nsections:\n  metal/macos/arm64:\n    backend: metal\n    os: macos\n    arch: arm64\n" ++
+        "    provided_backends: [metal]\n    build_mode: build\n    resolution: \"" ++ test_oom_sha ++ "\"\n    packages:\n" ++
+        "      demo:\n        kind: libs\n        source: github\n        resolved: \"git+https://github.com/acme/demo.git\"\n" ++
+        "        subdir: one\n        base_identity_sha256: \"" ++ test_oom_base_id ++ "\"\n" ++
+        "        commit: \"abababababababababababababababababababab\"\n        tag: v1.0.0\n" ++
+        "        archive_name: demo.tar.gz\n        archive_kind: source\n        archive_sha256: \"" ++ test_oom_sha ++ "\"\n" ++
+        "        adapter: overlay\n        patches:\n          - path: fix.patch\n            sha256: \"" ++ test_oom_sha ++ "\"\n" ++
+        "        limits:\n          entries: 10\n          bytes: 1000\n        install_path: .quickpack/libs/demo\n" ++
+        "        source_sha256: \"sha256-tree-v2:" ++ test_oom_sha ++ "\"\n" ++
+        "        prepared_sha256: \"sha256-tree-v2:" ++ test_oom_sha ++ "\"\n        built: true\n" ++
+        "        edges:\n          - from: \"root:app\"\n            want: \"^1.0\"\n            tag: v1.0.0\n" ++
+        "            request_sha256: \"" ++ test_oom_sha ++ "\"\n";
+    var m = try Manifest.parseFromYaml(a, "package:\n  name: app\n");
+    defer m.deinit();
+    const Lock = struct {
+        fn proven(yaml: []const u8, project: *const Manifest) !bool {
+            var lf = Lockfile.decodeForReader(std.testing.allocator, yaml) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return false,
+            };
+            defer lf.deinit();
+            const sec = &lf.sections.items[0];
+            if (sec.resolution == null) return false;
+            return try sec.matchFingerprint(std.testing.allocator, project, @splat(0)) != null;
+        }
+    };
+    var unsealed = try Lockfile.decodeForReader(a, text);
+    defer unsealed.deinit();
+    const resolution = try unsealed.sections.items[0].fingerprint(a, &m, true, @splat(0));
+    const old_resolution = "resolution: \"" ++ test_oom_sha;
+    const new_resolution = try std.mem.concat(a, u8, &.{ "resolution: \"", &resolution });
+    defer a.free(new_resolution);
+    const sealed = try std.mem.replaceOwned(u8, a, text, old_resolution, new_resolution);
+    defer a.free(sealed);
+    try std.testing.expect(try Lock.proven(sealed, &m));
+
+    const Edit = struct { key: []const u8, old: []const u8, new: []const u8 };
+    const edits = [_]Edit{
+        .{ .key = "backend", .old = "    backend: metal", .new = "    backend: cpu" },
+        .{ .key = "os", .old = "os: macos", .new = "os: linux" },
+        .{ .key = "arch", .old = "arch: arm64", .new = "arch: x86_64" },
+        .{ .key = "provided_backends", .old = "[metal]", .new = "[cpu]" },
+        .{ .key = "build_mode", .old = "build_mode: build", .new = "build_mode: no-build" },
+        .{ .key = "resolution", .old = "resolution: \"", .new = "resolution: null # \"" },
+        .{ .key = "packages", .old = "demo", .new = "other" },
+        .{ .key = "kind", .old = " kind: libs", .new = " kind: kernels" },
+        .{ .key = "source", .old = " source: github", .new = " source: git" },
+        .{ .key = "resolved", .old = "acme/demo.git", .new = "acme/fork.git" },
+        .{ .key = "subdir", .old = "subdir: one", .new = "subdir: two" },
+        .{ .key = "base_identity_sha256", .old = test_oom_base_id, .new = BASE_INPUTS_PREFIX ++ "1" ++ test_oom_sha[1..] },
+        .{ .key = "commit", .old = "commit: \"a", .new = "commit: \"b" },
+        .{ .key = "tag", .old = "        tag: v1.0.0\n        archive", .new = "        tag: v1.0.1\n        archive" },
+        .{ .key = "archive_name", .old = "archive_name: demo", .new = "archive_name: other" },
+        .{ .key = "archive_kind", .old = "archive_kind: source", .new = "archive_kind: prebuilt" },
+        .{ .key = "archive_sha256", .old = "archive_sha256: \"0", .new = "archive_sha256: \"1" },
+        .{ .key = "adapter", .old = "adapter: overlay", .new = "adapter: recipe" },
+        .{ .key = "patches", .old = "        patches:\n          - path: fix.patch\n            sha256: \"" ++ test_oom_sha ++ "\"\n", .new = "" },
+        .{ .key = "path", .old = " path: fix.patch", .new = " path: other.patch" },
+        .{ .key = "sha256", .old = " sha256: \"0", .new = " sha256: \"1" },
+        .{ .key = "limits", .old = "entries: 10", .new = "entries: 11" },
+        .{ .key = "limits", .old = "bytes: 1000", .new = "bytes: 1001" },
+        .{ .key = "install_path", .old = ".quickpack/libs/demo", .new = ".quickpack/libs/other" },
+        .{ .key = "source_sha256", .old = "source_sha256: \"sha256-tree-v2:0", .new = "source_sha256: \"sha256-tree-v2:1" },
+        .{ .key = "prepared_sha256", .old = "prepared_sha256: \"sha256-tree-v2:0", .new = "prepared_sha256: \"sha256-tree-v2:1" },
+        .{ .key = "built", .old = "built: true", .new = "built: false" },
+        .{ .key = "edges", .old = "            tag: v1.0.0\n", .new = "" },
+        .{ .key = "from", .old = "root:app", .new = "root:other" },
+        .{ .key = "want", .old = "want: \"^1.0\"", .new = "want: \"^1.1\"" },
+        .{ .key = "request_sha256", .old = "request_sha256: \"0", .new = "request_sha256: \"1" },
+    };
+    for (edits) |edit| {
+        errdefer std.debug.print("lock key: {s}\n", .{edit.key});
+        const changed = try std.mem.replaceOwned(u8, a, sealed, edit.old, edit.new);
+        defer a.free(changed);
+        try std.testing.expect(!std.mem.eql(u8, sealed, changed));
+        const covered = !std.mem.eql(u8, edit.key, "provided_backends");
+        try std.testing.expectEqual(!covered, try Lock.proven(changed, &m));
+    }
+    inline for (.{ LOCK_V5_SECTION_KEYS, LOCK_V5_ENTRY_KEYS, LOCK_EDGE_KEYS, LOCK_PATCH_KEYS }) |keys| {
+        for (keys) |key| {
+            errdefer std.debug.print("lock key without a row: {s}\n", .{key});
+            try std.testing.expect(for (edits) |edit| {
+                if (std.mem.eql(u8, edit.key, key)) break true;
+            } else false);
+        }
+    }
+}
+
+test "error-path: LockSection.write, LockSection.sha256, LockSection.prepareInputsInDir, LockSection.matchFingerprint" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dep.yaml", .data = "one\n" });
+    const path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(path);
+    var dir = try fsopen.openDir(gpa, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 0 });
+    defer dir.close();
+    var lf = try Lockfile.decodeForReader(gpa, test_oom_lock_yaml);
+    defer lf.deinit();
+    lf.sections.items[0].resolution = @splat('0');
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, sec: *const LockSection, fd: fsopen.Fd) !void {
+            var aw: std.Io.Writer.Allocating = .init(a);
+            defer aw.deinit();
+            try LockSection.write(sec, a, &aw.writer);
+            try std.testing.expectEqualStrings(&fsopen.sha256BytesHex(aw.written()), &try LockSection.sha256(sec, a));
+            var m = try Manifest.parseFromYaml(a, "libs:\n  dep:\n    source: path\n    path: ../dep\n    adapter: dep.yaml\n");
+            defer m.deinit();
+            const inputs = try LockSection.prepareInputsInDir(&m, fd);
+            try std.testing.expect(try LockSection.matchFingerprint(sec, a, &m, inputs) == null);
+        }
+    }.body, .{ &lf.sections.items[0], dir.fd });
     try std.testing.expect(runs >= 2);
 }
 

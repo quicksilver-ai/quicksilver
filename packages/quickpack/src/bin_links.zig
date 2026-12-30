@@ -1614,7 +1614,7 @@ pub fn detectDualInstall(
 
     const script_qpk = try std.fmt.allocPrint(a, "{s}/qpk", .{bin_dir});
     defer a.free(script_qpk);
-    if (!fsopen.isExecutableFile(a, script_qpk)) return null;
+    if (!try fsopen.isExecutableFile(a, script_qpk)) return null;
 
     const script_canon = try fsopen.canonicalPathBestEffort(a, script_qpk);
     defer if (script_canon) |c| a.free(c);
@@ -1630,7 +1630,7 @@ pub fn detectDualInstall(
         if (dir.len == 0) continue;
         const candidate = try std.fmt.allocPrint(a, "{s}/qpk", .{dir});
         defer a.free(candidate);
-        if (!fsopen.isExecutableFile(a, candidate)) continue;
+        if (!try fsopen.isExecutableFile(a, candidate)) continue;
 
         if (first_active == null) {
             first_active = try a.dupe(u8, candidate);

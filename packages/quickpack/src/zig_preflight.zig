@@ -73,15 +73,7 @@ fn dirHasExecutableZig(allocator: Allocator, dir: []const u8) Allocator.Error!bo
     if (trimmed.len == 0) return false;
     const candidate = try std.fmt.allocPrint(allocator, "{s}/zig", .{trimmed});
     defer allocator.free(candidate);
-    return isProgram(candidate);
-}
-
-/// `isExecutableFile` answers no when it finds no memory. With its own buffer, a no always means that
-/// there is no such program.
-fn isProgram(path: []const u8) bool {
-    var buf: [4 * std.fs.max_path_bytes]u8 = undefined;
-    var fixed = std.heap.FixedBufferAllocator.init(&buf);
-    return fsopen.isExecutableFile(fixed.allocator(), path);
+    return fsopen.isExecutableFile(allocator, candidate);
 }
 
 fn pathHasExecutableZig(allocator: Allocator, path_env: []const u8) Allocator.Error!bool {
@@ -249,7 +241,7 @@ fn plistString(text: []const u8, comptime key: []const u8) ?[]const u8 {
 
 /// SHA-256 of the program at `path`, through a symlink. Null if there is no such program.
 fn programSha256(a: Allocator, path: []const u8) Toolchain.ReadError!?[64]u8 {
-    if (!isProgram(path)) return null;
+    if (!try fsopen.isExecutableFile(a, path)) return null;
     const real = try fsopen.canonicalPathBestEffort(a, path) orelse return error.ToolchainUnreadable;
     defer a.free(real);
     var f = fsopen.openFile(a, fsopen.CWD, real, .{ .source = .typed, .max_bytes = std.math.maxInt(usize) }) catch |err| return switch (err) {
