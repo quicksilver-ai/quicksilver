@@ -333,7 +333,7 @@ Some packages of Quicksilver have a short name, for example `qsrv` in `qpk insta
 | `NoSectionForBackend` | The lock does not cover this kind of computer. See [Share a project](#share-a-project). |
 | `SecurityScanFailed` | The scan found suspicious code, or a build did not produce the library that the package declares. The line above the error says which. |
 | `UnboundEdge` | `quickpack.yaml` names a package that is not in the lock. Run `qpk lock`, then `qpk install`. |
-| `RecoveryRequired` | An earlier command was interrupted. Run `qpk recover`. |
+| `RecoveryRequired` | An earlier command was interrupted. Run `qpk recover`, or `qpk recover -g` for packages that you installed for yourself. |
 | `LegacyLockfile` | An older version of `qpk` wrote the lock. Run `qpk lock`, then `qpk install`. |
 | `ZigToolchainMissing`, `ZigVersionMismatch` | The package needs Zig 0.17.1 to build. Install exactly this version, as the message shows. |
 | `XcodeMissing` | A package must be built, but the Xcode that built the installed packages is gone. Install Xcode or the Command Line Tools, or let `DEVELOPER_DIR` name its folder. |

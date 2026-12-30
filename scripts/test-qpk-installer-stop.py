@@ -11,6 +11,10 @@ Usage: test-qpk-installer-stop.py [path-to-install-qpk.sh]
 from __future__ import annotations
 
 import ast
+import contextlib
+import errno
+import fcntl
+import io
 import os
 from pathlib import Path
 import re
@@ -21,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 
 INSTALLER = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).with_name("install-qpk.sh")).resolve()
 
@@ -197,13 +202,48 @@ def macho(*builds: tuple[int, int, int]) -> bytes:
     return struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 2, len(builds), len(commands), 0, 0) + commands
 
 
-def only_macos_programs(work: Path) -> None:
-    # The functions of the installer itself, because a Linux host never calls them.
+def functions(names: tuple[str, ...], space: dict) -> dict:
+    """The functions `names` of the installer itself, with `space` as the rest of the program."""
     source = INSTALLER.read_text().split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
-    wanted = [n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name in ("macos_build", "macos_minimum", "require_macos")]
-    space = {"re": re, "subprocess": subprocess, "version": "0.7.0",
-             "run_tool": lambda *_, **__: subprocess.CompletedProcess([], 0, stdout="15.2\n")}
+    wanted = [n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name in names]
+    assert len(wanted) == len(names), f"the installer has not all of {names}"
     exec(compile(ast.Module(wanted, []), str(INSTALLER), "exec"), space)
+    return space
+
+
+def a_failed_cleanup_is_always_shown(work: Path) -> None:
+    class Stage:
+        def __init__(self, prefix: str, dir: Path):
+            self.name = str(dir / f"{prefix}test")
+            os.mkdir(self.name)
+
+        def cleanup(self) -> None:
+            raise OSError(5, "Input/output error")
+
+    for fails in (True, False):
+        dest = work / f"dest-{fails}"
+        dest.mkdir()
+        notes: list[str] = []
+        space = functions(("stage_dir",), {
+            "contextlib": contextlib, "errno": errno, "fcntl": fcntl, "sys": sys, "Path": Path,
+            "dest": dest, "stage_prefix": ".qpk-staging-", "stage_lock_name": ".in-use", "late_notes": notes,
+            "tempfile": types.SimpleNamespace(TemporaryDirectory=Stage), "remove_leftovers": lambda: None,
+            "open_install_lock": lambda: (dest / ".qpk-install.lock").open("a"), "sh_single_quote": repr})
+        shown = io.StringIO()
+        with contextlib.redirect_stderr(shown), contextlib.suppress(SystemExit):
+            with space["stage_dir"]():
+                if fails:
+                    raise SystemExit("the download failed")
+        # After an error nothing shows late_notes, and after an install they come last.
+        now, later = ("could not remove the temporary folder" in text for text in (shown.getvalue(), "".join(notes)))
+        assert (now, later) == (fails, not fails), f"failed install: {fails}, shown at once: {now}, kept for the end: {later}"
+
+
+def only_macos_programs(work: Path) -> None:
+    # Not in a run of the installer, because a Linux host never calls them.
+    space = functions(("macos_build", "require_macos"), {
+        "re": re, "subprocess": subprocess, "version": "0.7.0",
+        "run_tool": lambda *_, **__: subprocess.CompletedProcess([], 0, stdout="15.2\n")})
 
     program = work / "qpk"
     for builds, problem in (
@@ -370,7 +410,8 @@ def main() -> int:
     signal.signal(signal.SIGQUIT, signal.SIG_DFL)
     red = 0
     for case in (a_stop_signal_cleans_up, ctrl_z_also_stops_the_download,
-                 a_signal_reaches_a_program_that_is_being_started, the_next_run_cleans_up, only_macos_programs,
+                 a_signal_reaches_a_program_that_is_being_started, the_next_run_cleans_up,
+                 a_failed_cleanup_is_always_shown, only_macos_programs,
                  only_a_built_in_key_signs, ssh_keygen_that_cannot_check, the_same_keys_everywhere):
         work = Path(tempfile.mkdtemp(prefix="qpk-installer-stop."))
         try:

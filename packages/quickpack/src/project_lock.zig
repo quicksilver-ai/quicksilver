@@ -205,7 +205,7 @@ pub fn readScoped(
         };
 
         if (try hasPendingRecovery(allocator, anchor_fd, history_rel)) {
-            std.debug.print("qpk: interrupted transaction detected in '{s}'; run `qpk recover`\n", .{history_display});
+            std.debug.print("qpk: interrupted transaction detected in '{s}'; run `qpk recover` (`qpk recover -g` for your own packages)\n", .{history_display});
             return error.RecoveryRequired;
         }
 

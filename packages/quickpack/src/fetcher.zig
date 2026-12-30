@@ -9007,6 +9007,13 @@ fn setArchiveReject(reject_out: ?*ArchiveRejectKind, kind: ArchiveRejectKind) vo
     if (reject_out) |ro| ro.* = kind;
 }
 
+/// Refuses the archive because of its member `name`, and says which one it is and why.
+fn refuseMember(reject_out: ?*ArchiveRejectKind, kind: ArchiveRejectKind, name: []const u8, reason: []const u8) FetchError {
+    setArchiveReject(reject_out, kind);
+    std.debug.print("qpk: refusing archive member '{f}': {s}\n", .{ manifest.ScreenText{ .text = name }, reason });
+    return error.PathEscape;
+}
+
 fn validateMembersWithLimitsAndPolicyDiag(
     a: Allocator,
     names: []const u8,
@@ -9032,61 +9039,43 @@ fn validateMembersWithLimitsAndPolicyDiag(
             setArchiveReject(reject_out, .listing_mismatch);
             return error.PathEscape;
         }
+        const raw_name = paths.next() orelse {
+            setArchiveReject(reject_out, .listing_mismatch);
+            return error.PathEscape;
+        };
         const kind = line[0];
         if (kind != '-' and kind != 'd' and kind != 'l' and !(zip and kind == '?')) {
-            setArchiveReject(reject_out, .forbidden_entry_type);
-            return error.PathEscape;
+            return refuseMember(reject_out, .forbidden_entry_type, raw_name, if (kind == 'h') "a hard link is not allowed" else "only files, folders and symbolic links are allowed");
         }
         if ((zip or strict_release) and kind == 'l') {
-            setArchiveReject(reject_out, .forbidden_entry_type);
-            return error.PathEscape;
+            return refuseMember(reject_out, .forbidden_entry_type, raw_name, if (zip) "a symbolic link is not allowed in a zip file" else "a symbolic link is not allowed in a release archive");
         }
         // Refuse setuid / setgid / sticky mode bits on strict release tarballs.
         if (strict_release and !zip and line.len >= 10) {
             for (line[1..10]) |mc| {
                 if (mc == 's' or mc == 'S' or mc == 't' or mc == 'T') {
-                    setArchiveReject(reject_out, .forbidden_mode_bits);
-                    return error.PathEscape;
+                    return refuseMember(reject_out, .forbidden_mode_bits, raw_name, "it has a setuid, setgid or sticky bit");
                 }
             }
         }
-        const raw_name = paths.next() orelse {
-            setArchiveReject(reject_out, .listing_mismatch);
-            return error.PathEscape;
-        };
         var name = raw_name;
         while (std.mem.startsWith(u8, name, "./")) name = name[2..];
         const is_abs = name.len > 0 and name[0] == '/';
         name = std.mem.trimEnd(u8, name, "/");
-        if (is_abs) {
-            setArchiveReject(reject_out, .absolute_member);
-            return error.PathEscape;
-        }
+        if (is_abs) return refuseMember(reject_out, .absolute_member, raw_name, "an absolute path is not allowed");
         const is_root_dir = (kind == 'd' and (name.len == 0 or std.mem.eql(u8, name, ".")));
         if (!is_root_dir) {
-            if (!manifest.isSafeRelPath(name)) {
-                setArchiveReject(reject_out, .unsafe_member);
-                return error.PathEscape;
-            }
-            if (entries.contains(name)) {
-                setArchiveReject(reject_out, .duplicate_member);
-                return error.PathEscape;
-            }
+            if (!manifest.isSafeRelPath(name)) return refuseMember(reject_out, .unsafe_member, raw_name, "this path is not allowed in a package");
+            if (entries.contains(name)) return refuseMember(reject_out, .duplicate_member, raw_name, "the archive has it twice");
             if (strict_release and manifest.hasGitMetadataSegment(name)) {
-                setArchiveReject(reject_out, .git_metadata);
-                return error.PathEscape;
+                return refuseMember(reject_out, .git_metadata, raw_name, "git metadata is not allowed in a release archive");
             }
         }
-        const size = if (zip)
-            (parseZipSize(line) orelse {
-                setArchiveReject(reject_out, .listing_mismatch);
-                return error.PathEscape;
-            })
+        const size = (if (zip)
+            parseZipSize(line)
         else
-            (parseTarSize(line, raw_name) orelse {
-                setArchiveReject(reject_out, .listing_mismatch);
-                return error.PathEscape;
-            });
+            parseTarSize(line, raw_name)) orelse
+            return refuseMember(reject_out, .listing_mismatch, raw_name, "qpk cannot read its size in the listing of the archive");
         entry_count += 1;
         if (entry_count > limits.max_entries) {
             setArchiveReject(reject_out, .limits_exceeded);
@@ -9120,8 +9109,7 @@ fn validateMembersWithLimitsAndPolicyDiag(
         const key = entry.key_ptr.*;
         for (key, 0..) |c, i| {
             if (c == '/' and (entries.get(key[0..i]) orelse 'd') != 'd') {
-                setArchiveReject(reject_out, .unsafe_member);
-                return error.PathEscape;
+                return refuseMember(reject_out, .unsafe_member, key, "it is inside a member that is not a folder");
             }
         }
     }

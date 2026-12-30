@@ -165,7 +165,7 @@ pub fn errorHintFor(err: anyerror, user_packages: bool) []const u8 {
         error.LockSectionMissing,
         error.ResolutionDrift,
         => if (user_packages) "run `qpk lock -g && qpk install -g`" else "run `qpk lock && qpk install`",
-        error.RecoveryRequired => "run `qpk recover`",
+        error.RecoveryRequired => if (user_packages) "run `qpk recover -g`" else "run `qpk recover`",
         else => "check project manifest and `.quickpack/` integrity",
     };
 }
@@ -1287,6 +1287,8 @@ test "quickpack_lookup: backendSearchDir normalizes project_dir and delegates to
 
 test "quickpack_lookup: errorHint maps install vs lock+install vs earlier-v4 errors" {
     try std.testing.expectEqualStrings("run `qpk lock -g`", errorHintFor(error.LockFromEarlierQpk, true));
+    try std.testing.expectEqualStrings("run `qpk recover -g`", errorHintFor(error.RecoveryRequired, true));
+    try std.testing.expectEqualStrings("run `qpk recover`", errorHint(error.RecoveryRequired));
     try std.testing.expectEqualStrings(errorHint(error.PathEscape), errorHintFor(error.PathEscape, true));
     try std.testing.expectEqualStrings("run `qpk install`", errorHint(error.StoreMissing));
     try std.testing.expectEqualStrings("run `qpk install`", errorHint(error.NotInstalled));
