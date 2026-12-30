@@ -452,6 +452,13 @@ pub const rows = [_]Row{
                 .remover = "none: scanner target error mapping",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/resolution.zig", .decl = "proveSection" },
+                .name = "NotFound",
+                .count = 1,
+                .reason = "a recipe file that is gone on disk is an edit since the last commit, which is checked next",
+                .remover = "none: absence is an answer of the proof",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "scanFileInDir" },
                 .name = "NotFound",
                 .count = 1,
