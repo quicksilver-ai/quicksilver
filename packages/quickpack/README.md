@@ -12,7 +12,7 @@ It is not a general package manager for Zig or C libraries. It installs files an
 
 ## Install
 
-This section installs the released commands `qpk` and [`quickdevice`](../quickdevice/README.md). The latest release is qpk 0.6.0. It works on macOS (`darwin-arm64`) and Linux (`linux-x86_64`, `linux-arm64`). Use one of the two ways below.
+This section installs the released commands `qpk` and [`quickdevice`](../quickdevice/README.md). The latest release is qpk 0.7.0, with quickdevice 0.1.1. It works on macOS (`darwin-arm64`) and Linux (`linux-x86_64`, `linux-arm64`). Use one of the two ways below.
 
 With Homebrew:
 
@@ -37,7 +37,7 @@ quickdevice init     # writes ~/.quickdevice/device.yaml
 quickdevice probe
 ```
 
-`qpk install qsrv` fails with qpk 0.6.0 ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). It works from qpk 0.7.0 on. Until then, [build `qsrv` from source](../quickserve/README.md#build-from-source).
+Then `qpk install qsrv` installs the ready-built, signed [`qsrv`](../quickserve/README.md). It needs qpk 0.7.0 or newer.
 
 ## Build from source
 
@@ -313,7 +313,7 @@ If `~/.local/bin` is not on your `PATH`, `qpk` adds a line to the start file of 
 
 `qpk` looks for `quickpack.yaml` only in the current folder, not in the folders above it. So run `qpk add` in the main folder of your project. With `--local`, `qpk add` and `qpk install` never install for your user.
 
-Some packages of Quicksilver have a short name, for example `qsrv` in `qpk install qsrv`. The short names are `qsrv`, `qslv`, `quickserve` and `quickdevice`. `qslv` is a second name of `qsrv`. All four fail with qpk 0.6.0 ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)), and qpk 0.6.0 does not know the name `qslv` at all. They work from qpk 0.7.0 on. Until then, build `qsrv` from the repository as the [quickserve README](../quickserve/README.md#build-from-source) shows. The command `quickdevice` comes with the [released `qpk`](#install), or you can [build it](../quickdevice/README.md#commands). [QUICKPACK-DESIGN.md](../../docs/QUICKPACK-DESIGN.md#user-installs-and-commands) has all rules.
+Some packages of Quicksilver have a short name, for example `qsrv` in `qpk install qsrv`. The short names are `qsrv`, `qslv`, `quickserve` and `quickdevice`. `qslv` is a second name of `qsrv`. The short names need qpk 0.7.0 or newer. The command `quickdevice` comes with the [released `qpk`](#install), or you can [build it](../quickdevice/README.md#commands). [QUICKPACK-DESIGN.md](../../docs/QUICKPACK-DESIGN.md#user-installs-and-commands) has all rules.
 
 ### Go back
 
