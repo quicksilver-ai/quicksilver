@@ -68,6 +68,9 @@ with tempfile.TemporaryDirectory() as work:
     assert decision['matched'] is False
     assert decision['mismatch_reason'] == 'memory_gb mismatch', decision
     assert decision['mismatch_detail'] == 'memory_gb', decision
+    text = subprocess.check_output([cli, 'check', '--file', 'src/fixtures/gfx1201.yaml',
+                                    '--recipe', path('floor.yaml')])
+    assert b'reason="memory_gb mismatch" detail="recipe wants 32, device has 16"' in text, text
 
     # #826 Acceptance: with --no-metal, declared apple10.yaml never matches attested apple-nax.
     nomtl = subprocess.run([cli, 'check', '--no-metal', '--file', 'src/fixtures/apple10.yaml', '--json',

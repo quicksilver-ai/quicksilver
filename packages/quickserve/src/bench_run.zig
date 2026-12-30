@@ -19,6 +19,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const qe = @import("quickengine");
+const qpl = @import("quickpack_lookup");
 const qsyaml = @import("qsyaml");
 const bench_stream = @import("bench_stream.zig");
 const bench_cool = @import("bench_cool.zig");
@@ -117,8 +119,9 @@ pub fn draftedLineWhy(req: ReqLine) ?[]const u8 {
     return null;
 }
 
-/// What the arm declares about drafting (the lane's arm.env Q4_DRAFTER): none by default.
-pub const Drafter = enum { none, mtp, dflash2 };
+/// What the arm declares about drafting (the lane's arm.env Q4_DRAFTER): none by default. `speculative` is the builtin
+/// engine, which does not say what kind of drafter its model has.
+pub const Drafter = enum { none, mtp, dflash2, speculative };
 
 /// arm.env's two #54 rules for a declared drafter, as log-line patterns: with none, a request line other than
 /// "spec_mode=none rounds=N drafted=0 " is forbidden; with a drafter, a request line with that spec_mode and at least
@@ -126,9 +129,14 @@ pub const Drafter = enum { none, mtp, dflash2 };
 pub fn drafterPatterns(d: Drafter) struct { require: ?[]const u8, forbid: ?[]const u8 } {
     return switch (d) {
         .none => .{ .require = null, .forbid = "^qsrv: req (?!.* spec_mode=none rounds=[0-9]+ drafted=0 )" },
-        .mtp => .{ .require = "^qsrv: req .* spec_mode=mtp rounds=[0-9]+ drafted=[1-9]", .forbid = null },
-        .dflash2 => .{ .require = "^qsrv: req .* spec_mode=dflash2 rounds=[0-9]+ drafted=[1-9]", .forbid = null },
+        .mtp => .{ .require = draftedPattern("mtp"), .forbid = null },
+        .dflash2 => .{ .require = draftedPattern("dflash2"), .forbid = null },
+        .speculative => .{ .require = draftedPattern(qe.runtime.SPEC_MODE), .forbid = null },
     };
+}
+
+fn draftedPattern(comptime spec_mode: []const u8) []const u8 {
+    return "^qsrv: req .* spec_mode=" ++ spec_mode ++ " rounds=[0-9]+ drafted=[1-9]";
 }
 
 /// outcome.log_lines_why: every required pattern matches some log line and no forbidden pattern matches any.
@@ -581,6 +589,8 @@ pub const RunSpec = struct {
     measured: bool,
     /// The server's HOME (the run's folder), set as run1 does: `env HOME=<dir> <server>`. Null: the bench's own HOME.
     home: ?[]const u8 = null,
+    /// The folder of the user's own packages, for a server with another HOME. Null: as in the bench's environment.
+    quickpack_home: ?[]const u8 = null,
     cool_gate: bool = true,
     box_wait: bool = true,
     guard_gib: ?u64 = null,
@@ -835,12 +845,12 @@ pub fn runOne(io: std.Io, gpa: Allocator, spec: RunSpec, progress: anytype) !Run
 
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
-    var home_word: ?[]u8 = null;
-    defer if (home_word) |w| gpa.free(w);
-    if (spec.home) |h| {
-        home_word = try std.fmt.allocPrint(gpa, "HOME={s}", .{h});
-        try argv.appendSlice(gpa, &.{ "/usr/bin/env", home_word.? });
-    }
+    var words: [3]?[]u8 = @splat(null);
+    defer for (words) |word| if (word) |w| gpa.free(w);
+    if (spec.home != null or spec.quickpack_home != null) words[0] = try gpa.dupe(u8, "/usr/bin/env");
+    if (spec.home) |h| words[1] = try std.fmt.allocPrint(gpa, qpl.HOME_VAR ++ "={s}", .{h});
+    if (spec.quickpack_home) |h| words[2] = try std.fmt.allocPrint(gpa, qpl.QUICKPACK_HOME_VAR ++ "={s}", .{h});
+    for (words) |word| if (word) |w| try argv.append(gpa, w);
     try argv.appendSlice(gpa, spec.server_argv);
     try argv.appendSlice(gpa, &CHILD_FLAGS);
 

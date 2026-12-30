@@ -108,6 +108,7 @@ weights:
 
 - **Optional weights**: `optional: true` keeps `qpk install` fast by skipping multi-gigabyte downloads until requested via `qpk install --weight <name>` or interactively prompted by `qsrv`. Remove an optional weight pack without touching `quickpack.yaml` via `qpk uninstall --weight <name>`.
 - **Per-file SHA-256 `files:` maps**: pin every weight/config/tokenizer file so `qpk install --weight` and `qpk verify` validate exact digests and resume safely across interrupted downloads.
+- **A file set that several weight packs share**, such as a large table: publish it as a weight repository of its own. Put a `quickpack.yaml` into each pack that names it under `weights:`, without `optional: true`, with the same name, commit and `files:` map in all packs. `qpk` installs it with the first pack, beside it in `.quickpack/weights/`, and removes it with the last one. If the entries differ, `qpk` installs a second copy under a name with a suffix. So give changed files a new name.
 - **Endpoint filtering**: set `endpoints: [metal]` or `endpoints: [cuda]` on backend-specific weight packs so incompatible packs are skipped by `qpk` and `qsrv`.
 - **Chat template** (`chat_template.jinja` in the top folder of the package): add it if the model comes in weight packs without a chat template. `qsrv` finds it by its name, so `quickpack.yaml` has no field for it. It uses the file only if the weight pack has no template and the user names none. Put it into each ready-built archive too.
 - **Serving recipes** (`recipes/<backend>/<device>.yaml`): bind variants to weight packs with `serve.weight`. [RECIPES.md](../packages/quickserve/RECIPES.md) is the full guide:
@@ -389,7 +390,7 @@ ssh-add ~/.ssh/qpk_release_ed25519
 qpk config set publish.signing_key ~/.ssh/qpk_release_ed25519.pub
 ```
 
-Never set a private key file whose first line is not `-----BEGIN OPENSSH PRIVATE KEY-----`. Outside `quicksilver-ai`, `qpk publish --check` and `qpk publish --apply` refuse such a key, because only official releases can use an OpenSSL key.
+Never set a private key file whose first line is not `-----BEGIN OPENSSH PRIVATE KEY-----`. `qpk publish --check` and `qpk publish --apply` refuse such a key. They also refuse a private key file that other users of the computer can read: run `chmod 600` on it.
 
 In both cases, turn signing on:
 
@@ -440,7 +441,7 @@ When it signs, `qpk publish --apply` does these steps:
 3. It checks the new signature against `release.pub`.
 4. It uploads `release.pub`, `SHA256SUMS` and `SHA256SUMS.sig` with the release.
 
-When `qpk` signs with an OpenSSH key, it writes `release.pub` itself and refuses a `release.pub` that you pass with `--asset`. To change the signing for one publish:
+`qpk` writes `release.pub` itself when it signs, and refuses a `release.pub` that you pass with `--asset`. To change the signing for one publish:
 
 ```sh
 qpk publish --apply --sign-key ~/.ssh/other_ed25519   # signs with this key, also when publish.sign is false

@@ -40,6 +40,7 @@ pub const ServerConfig = http_server.ServerConfig;
 pub const CliArgs = cli.CliArgs;
 
 test {
+    _ = bench;
     _ = bench_run;
     _ = check_abi;
     _ = cli;

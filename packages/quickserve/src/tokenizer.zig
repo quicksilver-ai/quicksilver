@@ -305,6 +305,7 @@ pub const shouldParseToolCalls = qt.shouldParseToolCalls;
 pub const forcedToolOpenerAlloc = qt.forcedToolOpenerAlloc;
 
 pub const validateTemplateKwargs = qt.validateTemplateKwargs;
+pub const validateTools = qt.validateTools;
 
 pub fn validateToolChoice(val: std.json.Value) TemplateRenderError!ToolChoice {
     return qt.validateToolChoice(val) catch |err| switch (err) {

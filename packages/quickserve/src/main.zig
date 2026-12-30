@@ -445,6 +445,7 @@ pub fn main(init: std.process.Init) !void {
 
             qs.bench.runCell(io, gpa, &workloads, .{
                 .server_argv = server_argv,
+                .user = .{ .quickpack_home = env_cfg.get(.quickpack_home), .home = env_cfg.get(.home) },
                 .sampling_json = b.sampling orelse qs.bench.GREEDY_SAMPLING,
                 .settings_json = b.settings,
                 .json_path = b.json_path orelse "bench.json",
@@ -452,7 +453,7 @@ pub fn main(init: std.process.Init) !void {
                 .guard_gib = b.guard_gib,
                 .valid_require = b.valid_require,
                 .valid_forbid = b.valid_forbid,
-                .drafter = if (b.drafter) |d| std.meta.stringToEnum(qs.bench_run.Drafter, d).? else .none,
+                .drafter = b.drafter orelse .none,
             }, &stdout_writer.interface, &stderr_writer.interface) catch |err| {
                 std.debug.print("qsrv bench: stopped ({s})\n", .{@errorName(err)});
                 std.process.exit(1);
@@ -747,6 +748,7 @@ pub fn main(init: std.process.Init) !void {
                 .context = resolved.context,
                 .max_concurrent = effective_max_concurrent,
                 .memory_budget = resolved.memoryBudgetBytes(),
+                .memory_budget_hint = resolved.memoryBudgetHint(),
                 .settings_json = "", // Reserved per #827; engine options go strictly via options_json.
                 .options_json = effective_options_json,
                 .served_model_name = parsed.served_model_name,

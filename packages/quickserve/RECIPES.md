@@ -30,13 +30,13 @@ serve:
     temperature: 0.7
 ```
 
-A recipe has these three parts and no others:
+A recipe has these parts and no others:
 
 | Part | What it holds |
 | --- | --- |
 | `recipe` | `schema: 2`, always. Optional: `extends` and `description`. |
 | `target` | The device that the recipe is for. |
-| `serve` | The settings. |
+| `serve` | The settings. Optional: a recipe without `serve` sets no values. |
 
 Run `qsrv recipe show` in the project folder. It loads no model. It prints the recipes in use and where each value comes from. This is a part of the output:
 
@@ -104,7 +104,7 @@ A value that starts with `./` or `../` in `engine_options` is a path relative to
 
 ## Build on another recipe: `extends`
 
-A recipe for one device can extend a more general one. It then contains only the settings that differ. This is `recipes/metal/apple10.yaml`:
+A recipe for one device can extend a more general one. It then contains only the settings that differ. For example, save this as `recipes/metal/apple10.yaml` in your project:
 
 ```yaml
 recipe:
@@ -118,7 +118,7 @@ serve:
   context: 32768
 ```
 
-On a computer with an `apple10` GPU, `context` is now 32768, and `max_concurrent` is still 2, from `metal/default`.
+On a computer with an `apple10` GPU, `context` is now 32768, and `max_concurrent` is still 2, from your `metal/default`.
 
 These rules apply:
 
@@ -132,7 +132,7 @@ The settings of the general recipe apply first. The more specific recipe then re
 
 ## Offer a choice: variants
 
-`extends` is for different devices. A variant is a second recipe for the same device, for example with a longer context. Put `@` and a name at the end of the file name. This is `recipes/metal/apple10@long.yaml`:
+`extends` is for different devices. A variant is a second recipe for the same device, for example with a longer context. Put `@` and a name at the end of the file name. For example, save this as `recipes/metal/apple10@long.yaml` in your project:
 
 ```yaml
 recipe:
@@ -153,13 +153,13 @@ A variant uses its own settings and those of its `extends` chain: here `metal/ap
 
 ## Which recipe is used
 
-`qsrv` uses the recipes of the engine package and those of your project. If both have a recipe with the same name, yours replaces the other one completely. The settings of the two files are not merged. To change one setting and keep the rest, run `qsrv recipe show`. The last recipe in `chain` is the most specific one, and its path is in parentheses. Copy that file to `recipes/<backend>/` in your project, with the same file name. Then change the copy.
+`qsrv` uses the recipes of the engine package and those of your project. If both have a recipe with the same name, yours replaces the other one completely. The settings of the two files are not merged. To change one setting and keep the rest, run `qsrv recipe show`. The last recipe in `chain` is the most specific one, and its path is in parentheses. Copy that file to `recipes/<backend>/` in your project, with the same file name. Then change the copy, but keep its `target`: it must repeat every value of the recipe that it extends.
 
 Then `qsrv` picks the most specific recipe that fits: the one at the end of the longest `extends` chain. It does not matter where the recipe comes from. For example, `metal/apple10` from the engine package wins over `metal/default` from your project.
 
 On a terminal, `qsrv` then shows a list, if there is more than one recipe. The list also contains the recipes for other devices, after the compatible ones. Press Enter to accept the recipe that `qsrv` picked. If no recipe fits, Enter picks none. In a script, `qsrv` uses that recipe without a question.
 
-`qsrv` also has a few recipes built in. It uses them only if there is no engine. Do not extend them: your recipe then fails with `MissingFallback` when you add an engine.
+`qsrv` also has a few recipes built in. It uses them only if there is no engine. They choose the device only and set no `serve` values. Do not extend them: your recipe then fails with `MissingFallback` when you add an engine.
 
 | To do this | Use |
 | --- | --- |
