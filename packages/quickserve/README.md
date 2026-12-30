@@ -89,6 +89,16 @@ With `"stream": true`, the reply arrives as server-sent events and ends with `da
 
 Install an engine and a weight pack into a project folder with [`qpk`](../quickpack/README.md). Then run `qsrv` in that folder without options. It finds both by itself.
 
+For example, the Qwen4 engine runs on a Mac with an M5-family chip and macOS 27.2 or newer:
+
+```sh
+mkdir qwen4-serve && cd qwen4-serve
+qpk init
+qpk add github:quicksilver-ai/qwen4@0.1.0
+```
+
+`@0.1.0` installs its signed, ready-built release. Its weight packs come from Hugging Face. The [qwen4 README](https://github.com/quicksilver-ai/qwen4/blob/v0.1.0/README.md#get-a-model-pack) says which pack to download and how to start `qsrv` with it.
+
 ## Commands
 
 | Command | What it does |
