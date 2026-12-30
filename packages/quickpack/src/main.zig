@@ -159,14 +159,6 @@ fn parseManifestFromGen(allocator: std.mem.Allocator, gen: *const activation.Gen
     };
 }
 
-fn printInitFileError(path: []const u8, action: []const u8, err: anyerror) void {
-    if (err == error.AlreadyExists) {
-        std.debug.print("qpk init: '{s}' already exists (remove it or pass --force to overwrite)\n", .{path});
-    } else {
-        std.debug.print("qpk init: failed to {s} '{s}': {s}\n", .{ action, path, @errorName(err) });
-    }
-}
-
 fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const allocator = ctx.gpa;
     const io = ctx.io;
@@ -182,7 +174,6 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         }
     else
         null;
-    const force = parsed.has("--force");
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -195,43 +186,14 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .{ .path = manifest.MANIFEST_FILE, .text = try project_init.renderInitManifestAlloc(arena, pkg_name) },
     });
     try home_env_mod.refuseQpkHomeAsProject(allocator, ctx.cli_env.homeEnv());
-    for (files) |f| {
-        project_init.checkTarget(allocator, fsopen.CWD, f.path, force) catch |err| {
-            printInitFileError(f.path, "inspect", err);
-            return err;
-        };
-    }
-    project_init.inspectGitignore(allocator, fsopen.CWD) catch |err| {
-        std.debug.print("qpk init: failed to inspect '{s}': {s}\n", .{ project_init.GITIGNORE_FILE, @errorName(err) });
-        return err;
-    };
+    var plan: project_init.Plan = .{ .template = template, .pkg_name = pkg_name, .files = files, .force = parsed.has("--force") };
+    try plan.check(allocator, fsopen.CWD);
     try activation.checkpoint("pause:before-manifest-create");
     var proj_lock = try project_lock.acquireWrite(allocator, fsopen.CWD, fetcher.HISTORY_DIR, fetcher.HISTORY_DIR);
     defer proj_lock.release();
-    var gi_plan = project_init.prepareGitignore(allocator, fsopen.CWD) catch |err| {
-        std.debug.print("qpk init: failed to prepare '{s}': {s}\n", .{ project_init.GITIGNORE_FILE, @errorName(err) });
-        return err;
-    };
-    defer gi_plan.deinit(allocator);
-    for (files, 0..) |f, written| {
-        project_init.writeProjectFile(allocator, fsopen.CWD, f, force) catch |err| {
-            printInitFileError(f.path, "write", err);
-            if (written > 0) std.debug.print("qpk init: {d} of {d} files are written. Solve the problem, then run it again with --force\n", .{ written, files.len });
-            return err;
-        };
-    }
-    for ([_][]const u8{
-        manifest.STORE_DIR ++ "/backends",
-        manifest.STORE_DIR ++ "/plugins",
-        manifest.STORE_DIR ++ "/" ++ store.BIN_DIR,
-    }) |sub| {
-        var d = try fsopen.makeDirBeneath(allocator, fsopen.CWD, sub, .{
-            .source = .project,
-            .max_bytes = 0,
-        });
-        d.close();
-    }
-    const gi_action = try project_init.commitGitignore(allocator, fsopen.CWD, &gi_plan);
+    // Another qpk command may have changed the folder before this one got the lock.
+    try plan.check(allocator, fsopen.CWD);
+    const gi_action = try plan.writeProject(allocator, fsopen.CWD);
     const gi_note: []const u8 = switch (gi_action) {
         .created => " and '" ++ project_init.GITIGNORE_FILE ++ "'",
         .updated => " (updated '" ++ project_init.GITIGNORE_FILE ++ "')",

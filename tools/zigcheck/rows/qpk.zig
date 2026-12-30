@@ -328,8 +328,15 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdInit" },
                 .name = "STORE_DIR",
-                .count = 4,
-                .reason = "creates initial .quickpack subdirectories during qpk init",
+                .count = 1,
+                .reason = "reports the new .quickpack after qpk init",
+                .remover = "none: store init display",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/project_init.zig", .decl = "STORE_DIRS" },
+                .name = "STORE_DIR",
+                .count = 3,
+                .reason = "names the initial .quickpack subdirectories that qpk init creates",
                 .remover = "none: store init writer",
             },
             .{
@@ -673,7 +680,7 @@ pub const rows = [_]Row{
             .arg_names = &.{ "MANIFEST_FILE", "quickpack.yaml" },
         } },
     },
-    // #2145: `writeProjectFile` can replace `quickpack.yaml`, and QPK-MANIFEST-3 does not see it, because the path is
+    // #2145: `Plan.writeProject` can replace `quickpack.yaml`, and QPK-MANIFEST-3 does not see it, because the path is
     // a variable. Only `qpk init` calls it, where the person asks for new files with `--force`.
     .{
         .id = "QPK-MANIFEST-4",
@@ -681,10 +688,10 @@ pub const rows = [_]Row{
         .scope = &.{"packages/quickpack/"},
         .include_tests = false,
         .owners = &.{
-            .{ .path = "packages/quickpack/src/project_init.zig", .decl = "writeProjectFile" },
+            .{ .path = "packages/quickpack/src/project_init.zig", .decl = "Plan" },
             .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdInit" },
         },
-        .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "writeProjectFile" }} } },
+        .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "writeProject" }} } },
     },
     // The build key covers `BuildShell`, so a build gets the user's environment only from there. One read
     // more in `buildEnv` would be a value that changes a build without a new approval. The scope is one
@@ -1434,8 +1441,8 @@ test "QPK-MANIFEST-4: only qpk init writes whole project files" {
     const a = std.testing.allocator;
     const row = th.findLiveRow("QPK-MANIFEST-4") orelse return error.MissingRow;
     const single = [_]zc.Row{row};
-    const other = "fn cmdAdd(a: anytype, fd: i32, f: anytype) !void { try project_init.writeProjectFile(a, fd, f, true); }\n";
-    const init = "fn cmdInit(a: anytype, fd: i32, f: anytype) !void { try project_init.writeProjectFile(a, fd, f, true); }\n";
+    const other = "fn cmdAdd(a: anytype, fd: i32, f: anytype) !void { _ = try f.writeProject(a, fd); }\n";
+    const init = "fn cmdInit(a: anytype, fd: i32, f: anytype) !void { _ = try f.writeProject(a, fd); }\n";
     for ([_]struct { []const u8, []const u8, usize }{
         .{ "packages/quickpack/src/main.zig", other, 1 },
         .{ "packages/quickpack/src/patch_command.zig", init, 1 },

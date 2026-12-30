@@ -324,6 +324,7 @@ mkdir -p "$init_big_gi_dir"
     grep -q 'TooLarge' init.log
     test ! -e quickpack.yaml
     test ! -e .quickpack
+    test ! -e .qpk-history
 )
 
 # `qpk add` refuses a dependency whose variables in `qpk run` have the names of another one's.

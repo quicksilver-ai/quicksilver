@@ -396,6 +396,13 @@ pub const rows = [_]Row{
                 .remover = "none: patchsrc error mapper",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/project_init.zig", .decl = "Plan.printProblem" },
+                .name = "NotDir",
+                .count = 1,
+                .reason = "chooses the message of qpk init; the caller returns the error",
+                .remover = "none: qpk init error display",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/publish_gate.zig", .decl = "publishLicenseGate" },
                 .name = "NotInstalled",
                 .count = 3,
