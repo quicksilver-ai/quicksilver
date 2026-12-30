@@ -1616,6 +1616,64 @@ test "quickpack.semver: deterministic monorepo & root git tag selection from ls-
     try std.testing.expect(m8 == null);
 }
 
+test "quickpack.transitive: two packages of one kind whose names differ only in case are refused" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+
+    for ([_][2][]const u8{
+        .{ "table", "package:\n  name: table\n  version: 1.0.0\n  license: MIT\n" },
+        .{ "upper", "package:\n  name: upper\n  version: 1.0.0\n  license: MIT\nlibs:\n  Table:\n    source: path\n    path: ../table\n" },
+        .{ "lower", "package:\n  name: lower\n  version: 1.0.0\n  license: MIT\nlibs:\n  table:\n    source: path\n    path: ../table\n" },
+    }) |pkg| {
+        try tmp.dir.createDirPath(io, pkg[0]);
+        const sub = try std.fmt.allocPrint(alloc, "{s}/quickpack.yaml", .{pkg[0]});
+        defer alloc.free(sub);
+        try tmp.dir.writeFile(io, .{ .sub_path = sub, .data = pkg[1] });
+    }
+
+    const Run = struct {
+        fn install(dir: []const u8, comptime deps: []const u8, lf: *manifest.Lockfile, filter: []const []const u8) !usize {
+            const a = std.testing.allocator;
+            const yaml = try std.mem.replaceOwned(u8, a, "package:\n  name: app\n  version: 0.1.0\n" ++ deps, "ROOT", dir);
+            defer a.free(yaml);
+            var m = try manifest.Manifest.parseFromYaml(a, yaml);
+            defer m.deinit();
+            const store_root = try std.fmt.allocPrint(a, "{s}/store", .{dir});
+            defer a.free(store_root);
+            return fetcher.installManifestDeps(a, std.testing.io, &m, lf, filter, "metal", .{
+                .target_triple = .{ .backend = "metal", .os = "macos", .arch = "arm64" },
+                .store_root = store_root,
+            });
+        }
+    };
+    const table = "  table:\n    source: path\n    path: ROOT/table\n";
+    const Table = "  Table:\n    source: path\n    path: ROOT/table\n";
+    const upper = "  upper:\n    source: path\n    path: ROOT/upper\n";
+    const lower = "  lower:\n    source: path\n    path: ROOT/lower\n";
+    inline for (.{ table ++ upper,upper ++ table, upper ++ lower, lower ++ upper }) |deps| {
+        var lf = manifest.Lockfile.init(alloc);
+        defer lf.deinit();
+        try std.testing.expectError(error.DuplicateDependency, Run.install(root, "libs:\n" ++ deps, &lf, &.{}));
+    }
+
+    // Each kind has its own folder.
+    var kinds = manifest.Lockfile.init(alloc);
+    defer kinds.deinit();
+    try std.testing.expectEqual(@as(usize, 3), try Run.install(root, "libs:\n" ++ upper ++ "assets:\n" ++ table, &kinds, &.{}));
+
+    // A name changed by hand, and only that package installed: the old name leaves the lock.
+    var renamed = manifest.Lockfile.init(alloc);
+    defer renamed.deinit();
+    _ = try Run.install(root, "libs:\n" ++ table, &renamed, &.{});
+    _ = try Run.install(root, "libs:\n" ++ Table, &renamed, &.{"Table"});
+    try std.testing.expect(renamed.sections.items[0].findEntry("Table") != null);
+    try std.testing.expect(renamed.sections.items[0].findEntry("table") == null);
+}
+
 test "quickpack.transitive: 3-package DAG, diamond match, diamond conflict, 2-node cycle, and lockfile round-trip" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
