@@ -20,7 +20,7 @@ With Homebrew:
 brew install quicksilver-ai/tap/qpk
 ```
 
-With the full name, Homebrew trusts only this formula, and it can ask you to confirm. If Homebrew refuses to load the formula because the tap is not trusted, run `brew trust --formula quicksilver-ai/tap/qpk` and try again.
+With the full name, Homebrew trusts only this formula, and it can ask you to confirm. If Homebrew later refuses to load the formula because the tap is not trusted, run `brew trust --formula quicksilver-ai/tap/qpk` and try again.
 
 With the signed installer script. First download the script, then run it:
 

@@ -16,7 +16,7 @@ Use this skill when building or maintaining a standalone model engine shared lib
 ## 1. Two Routes to an Engine
 
 1. **Native Zig / C engine (`quickengine` + `quickllm` or direct backend)**:
-   - Start with `qpk init --template model-zig <name>` in an empty folder. It makes a small engine that builds and that `qsrv` serves. Replace the functions in `src/model.zig`.
+   - Start with `qpk init --template model-zig <name>` in an empty folder. It makes a small engine that builds and that `qsrv` serves. Replace the functions in `src/model.zig`. For a model in C or C++, use `--template model-c` or `--template model-cpp`; the model is then in `src/model.c` or `src/model.cpp`.
    - Implement `QsModelVtable` (`packages/quickengine/include/quickengine.h`) and register it when the shared library loads (`__DATA,__mod_init_func` on macOS, `.init_array` on Linux) or via `qs_engine_plugin_init_v2`.
    - `qsrv` handles HTTP, tokenization (`quicktok`), chat templates, tool-call parsing, batch scheduling, sampling, and stop conditions; your engine focuses on weight loading, KV/slot lifecycle, `prefill`, and `decode_step`.
 2. **Existing MLX-C engine (`quickmlx` / `libquicksilver`)**:
