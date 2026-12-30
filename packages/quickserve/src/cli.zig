@@ -1,6 +1,7 @@
 //! Strict CLI argument parser for `quickserve` (`qsrv`).
 
 const std = @import("std");
+const bench_run = @import("bench_run.zig");
 const http_server = @import("http_server.zig");
 const kl_eval = @import("kl_eval.zig");
 
@@ -103,8 +104,9 @@ pub const USAGE = std.fmt.comptimePrint(
     \\  --guard-gib <n>             Stop a server once the box uses more than n GiB (vm_stat; default: off)
     \\  --valid-require <regexes>   Lines the server log must have, one regular expression a line (a run without them is not valid)
     \\  --valid-forbid <regexes>    Lines the server log must not have, one regular expression a line
-    \\  --drafter <none|mtp|dflash2> The drafter the server must use (default: none): with none a run that drafted is
-    \\                              not valid; with a drafter, a run that drafted no token is not valid
+    \\  --drafter <name>            The drafter the server must use: none (default), mtp, dflash2, or speculative for a model
+    \\                              that drafts on the builtin engine. With none a run that drafted is not valid; with a
+    \\                              drafter, a run that drafted no token is not valid
     \\  bench takes every option below but these: {s}.
     \\  Each run's server listens on 127.0.0.1 and serves the model as "qsrv", the name each request gives.
     \\
@@ -198,12 +200,10 @@ pub const BenchArgs = struct {
     /// regular expression a line.
     valid_require: ?[]const u8 = null,
     valid_forbid: ?[]const u8 = null,
-    /// `--drafter none|mtp|dflash2`: what the arm declares (the harness's Q4_DRAFTER); null = none.
-    drafter: ?[]const u8 = null,
+    /// `--drafter <name>`: what the arm declares (the harness's Q4_DRAFTER); null = none.
+    drafter: ?bench_run.Drafter = null,
     help: bool = false,
 };
-
-pub const DRAFTERS = [_][]const u8{ "none", "mtp", "dflash2" };
 
 /// The bench-only flags; every other flag goes to each run's `qsrv` server child unchanged.
 pub const BENCH_ONLY_FLAGS = [_][]const u8{ "--prompts", "--json", "--sampling", "--settings", "--runs", "--guard-gib", "--valid-require", "--valid-forbid", "--drafter" };
@@ -562,10 +562,7 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
             out.valid_forbid = next_val;
         } else if (mode == .bench and std.mem.eql(u8, arg, "--drafter")) {
             if (out.drafter != null) return error.DuplicateFlag;
-            var known = false;
-            for (DRAFTERS) |d| known = known or std.mem.eql(u8, next_val, d);
-            if (!known) return error.InvalidValue;
-            out.drafter = next_val;
+            out.drafter = std.meta.stringToEnum(bench_run.Drafter, next_val) orelse return error.InvalidValue;
         } else if (std.mem.eql(u8, arg, "--engine")) {
             if (seen_engine) return error.DuplicateFlag;
             if (next_val.len == 0) return error.InvalidValue;

@@ -204,6 +204,15 @@ test "bench drafted rule (#54): the arm's declared drafter decides, by drafted t
     // A declared drafter that drafted: valid; rounds alone never makes a run "drafted".
     try std.testing.expect(try drafterWhy(.mtp, "qsrv: req id=1 cached_tokens=0 spec_mode=mtp rounds=300 drafted=600 accepted=400") == null);
     try std.testing.expect(try drafterWhy(.dflash2, "qsrv: req id=1 cached_tokens=0 spec_mode=dflash2 rounds=9 drafted=1 accepted=1") == null);
+    // The builtin engine drafted: valid only when the arm declares `speculative`.
+    const builtin_line = "qsrv: req id=1 cached_tokens=0 spec_mode=speculative rounds=4 drafted=3 accepted=1";
+    for (std.enums.values(br.Drafter)) |d| {
+        const why = try drafterWhy(d, builtin_line);
+        defer if (why) |w| gpa.free(w);
+        try std.testing.expectEqual(d == .speculative, why == null);
+    }
+    const idle = (try drafterWhy(.speculative, "qsrv: req id=1 cached_tokens=0 spec_mode=speculative rounds=4 drafted=0 accepted=0")).?;
+    gpa.free(idle);
     // A request line without a numeric drafted= cannot be judged: it stops the cell.
     try std.testing.expectEqualStrings("the 'qsrv: req' line has no numeric drafted=", br.draftedLineWhy(br.parseLastReqLine("qsrv: req cached_tokens=0 spec_mode=none rounds=10").?).?);
     try std.testing.expect(br.draftedLineWhy(br.parseLastReqLine(NO_DRAFTER_REQ).?) == null);

@@ -4156,7 +4156,9 @@ test "cli: parseCommand dispatches qsrv bench flags and rejects missing/HTTP-onl
     try std.testing.expectEqual(@as(?u64, 400), ported.bench.guard_gib);
     try std.testing.expectEqualStrings("^a", ported.bench.valid_require.?);
     try std.testing.expectEqualStrings("b$", ported.bench.valid_forbid.?);
-    try std.testing.expectEqualStrings("mtp", ported.bench.drafter.?);
+    try std.testing.expectEqual(.mtp, ported.bench.drafter.?);
+    const builtin_drafts = try qs.cli.parseCommand(&.{ "bench", "--drafter", "speculative" });
+    try std.testing.expectEqual(.speculative, builtin_drafts.bench.drafter.?);
     try std.testing.expectError(error.InvalidValue, qs.cli.parseCommand(&.{ "bench", "--drafter", "eagle" }));
     try std.testing.expectError(error.InvalidValue, qs.cli.parseCommand(&.{ "bench", "--guard-gib", "0" }));
     try std.testing.expectError(error.DuplicateFlag, qs.cli.parseCommand(&.{ "bench", "--drafter", "none", "--drafter", "mtp" }));

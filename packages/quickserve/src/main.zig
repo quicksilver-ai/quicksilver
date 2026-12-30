@@ -396,7 +396,7 @@ pub fn main(init: std.process.Init) !void {
                 .guard_gib = b.guard_gib,
                 .valid_require = b.valid_require,
                 .valid_forbid = b.valid_forbid,
-                .drafter = if (b.drafter) |d| std.meta.stringToEnum(qs.bench_run.Drafter, d).? else .none,
+                .drafter = b.drafter orelse .none,
             }, &stdout_writer.interface, &stderr_writer.interface) catch |err| {
                 std.debug.print("qsrv bench: stopped ({s})\n", .{@errorName(err)});
                 std.process.exit(1);

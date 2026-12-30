@@ -19,6 +19,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const qe = @import("quickengine");
 const qpl = @import("quickpack_lookup");
 const qsyaml = @import("qsyaml");
 const bench_stream = @import("bench_stream.zig");
@@ -118,8 +119,9 @@ pub fn draftedLineWhy(req: ReqLine) ?[]const u8 {
     return null;
 }
 
-/// What the arm declares about drafting (the lane's arm.env Q4_DRAFTER): none by default.
-pub const Drafter = enum { none, mtp, dflash2 };
+/// What the arm declares about drafting (the lane's arm.env Q4_DRAFTER): none by default. `speculative` is the builtin
+/// engine, which does not say what kind of drafter its model has.
+pub const Drafter = enum { none, mtp, dflash2, speculative };
 
 /// arm.env's two #54 rules for a declared drafter, as log-line patterns: with none, a request line other than
 /// "spec_mode=none rounds=N drafted=0 " is forbidden; with a drafter, a request line with that spec_mode and at least
@@ -127,9 +129,14 @@ pub const Drafter = enum { none, mtp, dflash2 };
 pub fn drafterPatterns(d: Drafter) struct { require: ?[]const u8, forbid: ?[]const u8 } {
     return switch (d) {
         .none => .{ .require = null, .forbid = "^qsrv: req (?!.* spec_mode=none rounds=[0-9]+ drafted=0 )" },
-        .mtp => .{ .require = "^qsrv: req .* spec_mode=mtp rounds=[0-9]+ drafted=[1-9]", .forbid = null },
-        .dflash2 => .{ .require = "^qsrv: req .* spec_mode=dflash2 rounds=[0-9]+ drafted=[1-9]", .forbid = null },
+        .mtp => .{ .require = draftedPattern("mtp"), .forbid = null },
+        .dflash2 => .{ .require = draftedPattern("dflash2"), .forbid = null },
+        .speculative => .{ .require = draftedPattern(qe.runtime.SPEC_MODE), .forbid = null },
     };
+}
+
+fn draftedPattern(comptime spec_mode: []const u8) []const u8 {
+    return "^qsrv: req .* spec_mode=" ++ spec_mode ++ " rounds=[0-9]+ drafted=[1-9]";
 }
 
 /// outcome.log_lines_why: every required pattern matches some log line and no forbidden pattern matches any.
