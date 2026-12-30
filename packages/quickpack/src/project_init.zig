@@ -7,11 +7,12 @@
 //! - Writes a clean starter `quickpack.yaml` (`schema: 1`, `package.name`, `package.version: 0.1.0`,
 //!   starter `scripts.info`, and commented `description`/`license`/`libs`/`entrypoints` guidance).
 //! - Sets up `.gitignore` with Quickpack (`.quickpack/`, `.qpk-history/`, `.quickpack-adapted.yaml`)
-//!   and common Zig/OS/editor ignores. When `.gitignore` already exists as a regular file, reads
-//!   and merges before creating `quickpack.yaml` or `.quickpack/`, preserves existing bytes, file
-//!   mode, and line endings (CRLF or LF), and appends only missing Quickpack entries.
+//!   and common Zig/OS/editor ignores. When `.gitignore` already exists as a regular file, preserves
+//!   existing bytes, file mode, and line endings (CRLF or LF), and appends only missing Quickpack entries.
 //! - With `--template`, writes the files of one of `TEMPLATES` instead of the bare `quickpack.yaml`.
 //! - Refuses symlinks, non-regular files, and oversized `.gitignore` fail-closed via `fsopen`.
+//! - `Plan` checks every target before the first write, and writes `quickpack.yaml` last. Without that file
+//!   the folder is no project, so an `init` that stops in the middle does not block the next one.
 
 const std = @import("std");
 const fsopen = @import("fsopen");
@@ -19,6 +20,7 @@ const qsgate = @import("qsgate");
 const declaration = @import("declaration.zig");
 const fetcher = @import("fetcher.zig");
 const manifest = @import("manifest.zig");
+const store = @import("store.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -176,7 +178,7 @@ pub const ProjectFile = struct {
 pub const Template = struct {
     name: []const u8,
     summary: []const u8,
-    /// With `@…@` placeholders, which `renderTemplate` fills in.
+    /// With `@…@` placeholders, which `renderTemplate` fills in. `quickpack.yaml` is the last one: see `Plan`.
     files: []const ProjectFile,
 };
 
@@ -185,7 +187,6 @@ pub const TEMPLATES = [_]Template{
         .name = "model-zig",
         .summary = "A model engine for qsrv, in Zig. It repeats the prompt until you add your model.",
         .files = &.{
-            .{ .path = manifest.MANIFEST_FILE, .text = @embedFile("templates/model-zig/quickpack.yaml.tmpl") },
             .{ .path = "build.zig", .text = @embedFile("templates/model-zig/build.zig.tmpl") },
             .{ .path = "build.zig.zon", .text = @embedFile("templates/model-zig/build.zig.zon.tmpl") },
             .{ .path = "src/engine.zig", .text = @embedFile("templates/model-zig/src/engine.zig.tmpl") },
@@ -194,6 +195,7 @@ pub const TEMPLATES = [_]Template{
             .{ .path = "model/tokenizer.json", .text = @embedFile("templates/model-zig/model/tokenizer.json.tmpl") },
             .{ .path = "model/chat_template.jinja", .text = @embedFile("templates/model-zig/model/chat_template.jinja.tmpl") },
             .{ .path = "recipes/metal/default.yaml", .text = @embedFile("templates/model-zig/recipes/metal/default.yaml.tmpl") },
+            .{ .path = manifest.MANIFEST_FILE, .text = @embedFile("templates/model-zig/quickpack.yaml.tmpl") },
         },
     },
 };
@@ -231,7 +233,7 @@ fn zigFingerprint(zig_name: []const u8, random: u32) u64 {
 
 /// The files of `template` for the package `pkg_name`. `arena` owns them.
 pub fn renderTemplate(arena: Allocator, template: *const Template, pkg_name: []const u8, random: u32) (Allocator.Error || error{InvalidName})![]const ProjectFile {
-    if (!manifest.isSafeName(pkg_name)) return error.InvalidName;
+    try manifest.validatePackageName(pkg_name);
     const zig_name = try zigPackageName(arena, pkg_name);
     const values = [_][2][]const u8{
         .{ "@NAME@", pkg_name },
@@ -248,18 +250,135 @@ pub fn renderTemplate(arena: Allocator, template: *const Template, pkg_name: []c
     return files;
 }
 
-/// Refuses a target that exists, unless `force` replaces it. A link, also as a folder on the way, is always refused.
-pub fn checkTarget(allocator: Allocator, dir_fd: fsopen.Fd, path: []const u8, force: bool) (fsopen.Error || error{AlreadyExists})!void {
-    const st = try fsopen.statAnyOptional(allocator, dir_fd, path, .{ .source = .project, .max_bytes = 0 }) orelse return;
-    switch (st.kind) {
-        .file => if (!force) return error.AlreadyExists,
-        .symlink => return error.IsSymlink,
-        else => return error.NotRegular,
-    }
-}
+const STORE_DIRS = [_][]const u8{
+    manifest.STORE_DIR ++ "/backends",
+    manifest.STORE_DIR ++ "/plugins",
+    manifest.STORE_DIR ++ "/" ++ store.BIN_DIR,
+};
 
-/// Writes a file that `checkTarget` allowed, and the folders above it. Without `force` it never replaces a file.
-pub fn writeProjectFile(allocator: Allocator, dir_fd: fsopen.Fd, file: ProjectFile, force: bool) (fsopen.Error || error{AlreadyExists})!void {
+/// What one `qpk init` writes.
+pub const Plan = struct {
+    template: ?*const Template,
+    pkg_name: []const u8,
+    /// `quickpack.yaml` is the last one.
+    files: []const ProjectFile,
+    force: bool,
+    /// The target in work. After an error, it is what the message names.
+    at: []const u8 = ".",
+
+    pub const Error = fsopen.Error || error{AlreadyExists};
+
+    /// Looks at every target and changes nothing. Prints what is in the way.
+    pub fn check(self: *Plan, allocator: Allocator, dir_fd: fsopen.Fd) Error!void {
+        self.checkTargets(allocator, dir_fd) catch |err| {
+            self.printProblem(err);
+            return err;
+        };
+    }
+
+    /// Writes the project. If it fails, it prints the problem and the command that finishes the project.
+    pub fn writeProject(self: *Plan, allocator: Allocator, dir_fd: fsopen.Fd) Error!GitignoreAction {
+        return self.writeTargets(allocator, dir_fd) catch |err| {
+            self.printProblem(err);
+            try self.printRest(allocator, dir_fd, err);
+            return err;
+        };
+    }
+
+    fn checkTargets(self: *Plan, allocator: Allocator, dir_fd: fsopen.Fd) Error!void {
+        try self.checkFolder(allocator, dir_fd, ".", true);
+        try self.checkFolder(allocator, dir_fd, fetcher.HISTORY_DIR, false);
+        for (STORE_DIRS) |path| try self.checkFolder(allocator, dir_fd, path, false);
+        self.at = GITIGNORE_FILE;
+        var gitignore = try prepareGitignore(allocator, dir_fd);
+        gitignore.deinit(allocator);
+        for (self.files) |f| try self.checkFile(allocator, dir_fd, f.path);
+    }
+
+    /// The folder can be used, or can be made. `new_entry`: something will be made in it.
+    fn checkFolder(self: *Plan, allocator: Allocator, dir_fd: fsopen.Fd, path: []const u8, new_entry: bool) Error!void {
+        var dir = if (std.mem.eql(u8, path, ".")) dir: {
+            self.at = path;
+            break :dir try fsopen.openDir(allocator, dir_fd, path, .{ .source = .project, .max_bytes = 0 });
+        } else dir: {
+            const parent = std.fs.path.dirname(path) orelse ".";
+            try self.checkFolder(allocator, dir_fd, parent, false);
+            self.at = path;
+            break :dir try fsopen.openDirOptional(allocator, dir_fd, path, .{ .source = .project, .max_bytes = 0 }) orelse
+                return self.checkFolder(allocator, dir_fd, parent, true);
+        };
+        defer dir.close();
+        if (new_entry) try fsopen.checkNewEntryAllowed(dir.fd);
+    }
+
+    fn checkFile(self: *Plan, allocator: Allocator, dir_fd: fsopen.Fd, path: []const u8) Error!void {
+        try self.checkFolder(allocator, dir_fd, std.fs.path.dirname(path) orelse ".", true);
+        self.at = path;
+        const st = try fsopen.statAnyOptional(allocator, dir_fd, path, .{ .source = .project, .max_bytes = 0 }) orelse return;
+        switch (st.kind) {
+            .file => if (!self.force) return error.AlreadyExists,
+            .symlink => return error.IsSymlink,
+            else => return error.NotRegular,
+        }
+    }
+
+    fn writeTargets(self: *Plan, allocator: Allocator, dir_fd: fsopen.Fd) Error!GitignoreAction {
+        for (STORE_DIRS) |path| {
+            self.at = path;
+            var dir = try fsopen.makeDirBeneath(allocator, dir_fd, path, .{ .source = .project, .max_bytes = 0 });
+            dir.close();
+        }
+        self.at = GITIGNORE_FILE;
+        var gitignore = try prepareGitignore(allocator, dir_fd);
+        defer gitignore.deinit(allocator);
+        const action = try commitGitignore(allocator, dir_fd, &gitignore);
+        for (self.files) |f| {
+            self.at = f.path;
+            try writeProjectFile(allocator, dir_fd, f, self.force);
+        }
+        return action;
+    }
+
+    fn printProblem(self: *const Plan, err: Error) void {
+        const at = if (std.mem.eql(u8, self.at, ".")) "this folder" else self.at;
+        switch (err) {
+            error.AlreadyExists => std.debug.print("qpk init: '{s}' already exists (remove it or pass --force to overwrite)\n", .{at}),
+            error.IsSymlink => std.debug.print("qpk init: '{s}' is a link, and qpk does not write through links. Remove it first\n", .{at}),
+            error.NotDir => std.debug.print("qpk init: '{s}' must be a folder. Remove or rename what is there now\n", .{at}),
+            error.NotRegular => std.debug.print("qpk init: '{s}' must be a normal file. Remove or rename what is there now\n", .{at}),
+            error.AccessDenied => std.debug.print("qpk init: you have no permission to read or write '{s}'\n", .{at}),
+            error.ReadOnlyFs => std.debug.print("qpk init: '{s}' is on a read-only disk\n", .{at}),
+            error.NoSpace => std.debug.print("qpk init: no space on the disk for '{s}'\n", .{at}),
+            error.TooLarge => std.debug.print("qpk init: '{s}' is larger than {d} KiB. Make it smaller\n", .{ at, GITIGNORE_MAX_BYTES / 1024 }),
+            else => std.debug.print("qpk init: failed at '{s}': {s}\n", .{ at, @errorName(err) }),
+        }
+    }
+
+    fn printRest(self: *const Plan, allocator: Allocator, dir_fd: fsopen.Fd, err: Error) fsopen.Error!void {
+        // Only `quickpack.yaml` was missing, and now it is there: another command made this a project.
+        if (err == error.AlreadyExists and self.template == null) return;
+        const force = try self.needsForce(allocator, dir_fd);
+        std.debug.print("qpk init: the project is not complete. Solve the problem, then run: qpk init{s}{s}{s} {s}\n", .{
+            if (self.template != null) " --template " else "",
+            if (self.template) |t| t.name else "",
+            if (force) " --force" else "",
+            self.pkg_name,
+        });
+        if (force) std.debug.print("qpk init: some files may have their new text already. --force replaces them again, so first copy a file that you want to keep\n", .{});
+    }
+
+    /// Whether the next run finds files of this plan.
+    fn needsForce(self: *const Plan, allocator: Allocator, dir_fd: fsopen.Fd) fsopen.Error!bool {
+        if (self.force) return true;
+        for (self.files) |f| {
+            if (try fsopen.statAnyOptional(allocator, dir_fd, f.path, .{ .source = .project, .max_bytes = 0 }) != null) return true;
+        }
+        return false;
+    }
+};
+
+/// Writes a file that `Plan.check` allowed, and the folders above it. Without `force` it never replaces a file.
+fn writeProjectFile(allocator: Allocator, dir_fd: fsopen.Fd, file: ProjectFile, force: bool) Plan.Error!void {
     var parent: ?fsopen.Dir = if (std.fs.path.dirname(file.path)) |dir| try fsopen.makeDirBeneath(allocator, dir_fd, dir, .{ .source = .project, .max_bytes = 0 }) else null;
     defer if (parent) |*p| p.close();
     const parent_fd = if (parent) |p| p.fd else dir_fd;
@@ -330,16 +449,8 @@ pub fn mergeExistingGitignoreAlloc(allocator: Allocator, existing: []const u8) A
     return owned;
 }
 
-/// Fail-closed preflight for `.gitignore`: allows absent or regular file; rejects symlink / dir / special.
-pub fn inspectGitignore(allocator: Allocator, dir_fd: fsopen.Fd) fsopen.Error!void {
-    _ = try fsopen.statOptional(allocator, dir_fd, GITIGNORE_FILE, .{
-        .source = .project,
-        .max_bytes = 0,
-    }, .file);
-}
-
-/// Read and merge `.gitignore` before any project files are created, so symlinks, non-regular
-/// files, or oversized `.gitignore` (> 512 KiB) fail closed without leaving a half-created project.
+/// Reads `.gitignore` and merges the missing entries, without a write. Refuses symlinks, non-regular
+/// files, and more than `GITIGNORE_MAX_BYTES`.
 pub fn prepareGitignore(allocator: Allocator, dir_fd: fsopen.Fd) fsopen.Error!GitignorePlan {
     const st_opt = try fsopen.statOptional(allocator, dir_fd, GITIGNORE_FILE, .{
         .source = .project,
@@ -361,8 +472,7 @@ pub fn prepareGitignore(allocator: Allocator, dir_fd: fsopen.Fd) fsopen.Error!Gi
     return .{ .action = .unchanged };
 }
 
-/// Commit a prepared `.gitignore` plan after `quickpack.yaml` and `.quickpack/` are in place.
-/// Preserves the existing file mode via `fsopen.replaceFile`.
+/// Commit a prepared `.gitignore` plan. Preserves the existing file mode via `fsopen.replaceFile`.
 pub fn commitGitignore(allocator: Allocator, dir_fd: fsopen.Fd, plan: *const GitignorePlan) fsopen.Error!GitignoreAction {
     switch (plan.action) {
         .unchanged => return .unchanged,
@@ -547,7 +657,6 @@ test "project_init: prepareGitignore and commitGitignore preserve mode, fail on 
     try fsopen.replaceFile(a, dir.fd, "victim.txt", "keep\n", .{ .source = .project, .max_bytes = 0 });
     try fsopen.unlinkAtZ(dir.fd, GITIGNORE_FILE, false);
     try fsopen.createSymlinkAtZ(dir.fd, "victim.txt", GITIGNORE_FILE);
-    try std.testing.expectError(fsopen.Error.IsSymlink, inspectGitignore(a, dir.fd));
     try std.testing.expectError(fsopen.Error.IsSymlink, prepareGitignore(a, dir.fd));
     const victim_bytes = try fsopen.readAlloc(a, dir.fd, "victim.txt", .{ .source = .project, .max_bytes = 64 });
     defer a.free(victim_bytes);
@@ -568,8 +677,9 @@ test "project_init: every template renders a valid manifest with no placeholder 
                     if (c == '@' and at + 1 < f.text.len) try std.testing.expect(!std.ascii.isUpper(f.text[at + 1]));
                 }
             }
-            try std.testing.expectEqualStrings(manifest.MANIFEST_FILE, files[0].path);
-            var parsed = try manifest.Manifest.parseFromYaml(std.testing.allocator, files[0].text);
+            const own_manifest = files[files.len - 1];
+            try std.testing.expectEqualStrings(manifest.MANIFEST_FILE, own_manifest.path);
+            var parsed = try manifest.Manifest.parseFromYaml(std.testing.allocator, own_manifest.text);
             defer parsed.deinit();
             try std.testing.expectEqualStrings(name, parsed.name);
         }
@@ -599,7 +709,11 @@ test "project_init: zigPackageName and zigFingerprint follow the rules of build.
     try std.testing.expectEqual(@as(u32, 0xffff_fffe), @as(u32, @truncate(zigFingerprint("a", 0xffff_ffff))));
 }
 
-test "error-path: zigPackageName, renderTemplate, checkTarget, writeProjectFile" {
+fn testPlan(files: []const ProjectFile, force: bool) Plan {
+    return .{ .template = &TEMPLATES[0], .pkg_name = "my-model", .files = files, .force = force };
+}
+
+test "error-path: zigPackageName, renderTemplate, Plan.check, Plan.writeProject" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var dir = try fsopen.openDir(std.testing.allocator, tmp.dir.handle, ".", .{ .source = .typed, .max_bytes = 0 });
@@ -610,17 +724,60 @@ test "error-path: zigPackageName, renderTemplate, checkTarget, writeProjectFile"
             defer arena_state.deinit();
             const arena = arena_state.allocator();
             _ = try zigPackageName(arena, "my-model");
-            const files = try renderTemplate(arena, &TEMPLATES[0], "my-model", 7);
-            try checkTarget(fa, dir_fd, files[3].path, true);
-            try writeProjectFile(fa, dir_fd, files[3], true);
+            var plan = testPlan(try renderTemplate(arena, &TEMPLATES[0], "my-model", 7), true);
+            try plan.check(fa, dir_fd);
+            _ = try plan.writeProject(fa, dir_fd);
         }
     }.body, .{dir.fd});
-    const again: ProjectFile = .{ .path = "src/engine.zig", .text = "mine\n" };
-    try std.testing.expectError(error.AlreadyExists, checkTarget(std.testing.allocator, dir.fd, again.path, false));
-    try std.testing.expectError(error.AlreadyExists, writeProjectFile(std.testing.allocator, dir.fd, again, false));
+    const again = [_]ProjectFile{.{ .path = "src/engine.zig", .text = "mine\n" }};
+    var plan = testPlan(&again, false);
+    try std.testing.expectError(error.AlreadyExists, plan.check(std.testing.allocator, dir.fd));
+    try std.testing.expectError(error.AlreadyExists, plan.writeProject(std.testing.allocator, dir.fd));
 }
 
-test "error-path: deriveDefaultPackageNameAlloc, resolvePackageNameAlloc, renderInitManifestAlloc, mergeExistingGitignoreAlloc, inspectGitignore, prepareGitignore, commitGitignore" {
+test "project_init: a write that fails at any target leaves no quickpack.yaml, and the next run finishes the project" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const files = try renderTemplate(arena, &TEMPLATES[0], "my-model", 7);
+
+    var targets: std.ArrayListUnmanaged([]const u8) = .empty;
+    try targets.appendSlice(arena, &STORE_DIRS);
+    try targets.append(arena, GITIGNORE_FILE);
+    for (files) |f| try targets.append(arena, f.path);
+    for (targets.items, 0..) |target, step| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var dir = try fsopen.openDir(arena, tmp.dir.handle, ".", .{ .source = .typed, .max_bytes = 0 });
+        defer dir.close();
+
+        // A link stops the write of a folder and of a file. `check` does not run, as if the link came after it.
+        if (std.fs.path.dirname(target)) |parent| {
+            var made = try fsopen.makeDirBeneath(arena, dir.fd, parent, .{ .source = .project, .max_bytes = 0 });
+            made.close();
+        }
+        const target_z = try arena.dupeSentinel(u8, target, 0);
+        try fsopen.createSymlinkAtZ(dir.fd, "missing", target_z);
+
+        var plan = testPlan(files, false);
+        const want: Plan.Error = if (step <= STORE_DIRS.len) error.IsSymlink else error.AlreadyExists;
+        try std.testing.expectError(want, plan.writeProject(arena, dir.fd));
+        try std.testing.expectEqualStrings(target, plan.at);
+
+        try fsopen.unlinkAtZ(dir.fd, target_z, false);
+        try std.testing.expect(!try fsopen.existsNoFollowAt(arena, dir.fd, manifest.MANIFEST_FILE));
+        const files_written = step > STORE_DIRS.len + 1;
+        try std.testing.expectEqual(files_written, try plan.needsForce(arena, dir.fd));
+        var next = testPlan(files, files_written);
+        try next.check(arena, dir.fd);
+        _ = try next.writeProject(arena, dir.fd);
+        for (files) |f| {
+            try std.testing.expectEqualStrings(f.text, try fsopen.readAlloc(arena, dir.fd, f.path, .{ .source = .project, .max_bytes = f.text.len }));
+        }
+    }
+}
+
+test "error-path: deriveDefaultPackageNameAlloc, resolvePackageNameAlloc, renderInitManifestAlloc, mergeExistingGitignoreAlloc, prepareGitignore, commitGitignore" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -652,7 +809,6 @@ test "error-path: deriveDefaultPackageNameAlloc, resolvePackageNameAlloc, render
                 fa.free(merged);
             }
 
-            try inspectGitignore(fa, dir_fd);
             var plan = try prepareGitignore(fa, dir_fd);
             defer plan.deinit(fa);
             _ = try commitGitignore(fa, dir_fd, &plan);

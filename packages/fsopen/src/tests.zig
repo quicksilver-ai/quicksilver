@@ -1885,7 +1885,28 @@ test "isUnwritableFs, createAndOpenDirAt existing dir, and openAndLockAt AccessD
     }
 }
 
-test "fsopen: appendChunks creates 0600 regular file, appends across truncation, refuses symlink/dir" {
+test "fsopen: checkNewEntryAllowed wants write and search permission (#2145)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+    var dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer dir.close();
+    defer fsopen.chmodFd(dir.fd, 0o755) catch {};
+
+    try fsopen.checkNewEntryAllowed(dir.fd);
+    try fsopen.checkNewEntryAllowed(fsopen.CWD);
+    if (std.c.geteuid() == 0) return;
+    for ([_]u32{ 0o555, 0o666, 0o000 }) |mode| {
+        try fsopen.chmodFd(dir.fd, mode);
+        try std.testing.expectError(fsopen.Error.AccessDenied, fsopen.checkNewEntryAllowed(dir.fd));
+    }
+    try fsopen.chmodFd(dir.fd, 0o300);
+    try fsopen.checkNewEntryAllowed(dir.fd);
+}
+
+test "fsopen: appendChunks creates 0600 regular file,appends across truncation, refuses symlink/dir" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});

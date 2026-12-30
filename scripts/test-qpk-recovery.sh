@@ -1016,6 +1016,14 @@ def t19_two_commands_at_once_lose_nothing(root):
     require("name: second" in manifest_file.read_text(), "init replaced a manifest that another command had written")
     print("PASS t19a-init", flush=True)
 
+    folder("t19-init-template")
+    first = paused(("init", "--template", "model-zig", "first"), point)
+    run(("init", "second"))
+    code, log = resume(first)
+    require(code == 1 and "already exists" in log, f"init did not refuse the new manifest (exit {code}):\n{log}")
+    require(not Path("build.zig").exists(), "init wrote template files into the project of another command")
+    print("PASS t19a-init-template", flush=True)
+
     folder("t19-first-user-package")
     specs = [package("one"), package("two")]
     first = paused(("add", "-g", specs[0], "--no-install", "--kind", "lib"), point)
