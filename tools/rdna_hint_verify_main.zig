@@ -891,6 +891,7 @@ fn testWmmaDenseAll(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u
     const K: usize = 1024;
     const n_blk = K / 256;
     const nan_row: usize = 14;
+    const zero_row: usize = 2;
 
     for (widths) |bits| {
         const pw = try buildRandomPackedWeight(alloc, bits, N, K, 0x5500 + @as(u64, bits));
@@ -918,6 +919,9 @@ fn testWmmaDenseAll(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u
             }
         }
         xs[nan_row * n_blk + 1] = std.math.nan(f32);
+        // Every block sum of this row is 0. The scale products have both signs, and where all are negative
+        // every product is -0: the result is +0 only when the sum starts from +0.
+        @memset(xq[zero_row * K ..][0..K], 0);
 
         const ws_row_tmp = try alloc.alloc(f32, n_blk);
         defer alloc.free(ws_row_tmp);
@@ -1036,6 +1040,7 @@ fn testWmmaMoeAll(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8,
             v.* = (prng.random().float(f32) - 0.5) * 0.04 * size;
         }
         xs[2 * n_blk + 1] = std.math.nan(f32);
+        @memset(xq[4 * K ..][0..K], 0); // must give +0, as in the dense test
 
         // GU gathers its rows with `slot_tok`; DN reads them in slot order and applies `slot_w`.
         for ([_]bool{ true, false }) |is_gu| {
