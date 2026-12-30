@@ -1244,6 +1244,13 @@ pub const rows = [_]Row{
                 .remover = "none: scan trust revokes store binaries into HIGH findings (#692)",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdKeyList" },
+                .name = "catch",
+                .count = 1,
+                .reason = "lists the keys after one that cannot be used, and returns first_err at the end",
+                .remover = "none: aggregate key listing loop",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdList" },
                 .name = "catch",
                 .count = 1,

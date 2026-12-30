@@ -359,7 +359,19 @@ Users install your ready-built archives only from a signed release, and only aft
 
 #### Make a release key
 
-Use a key only for releases, not your SSH login key. You can also use it as your Git signing key. Make it with the standard OpenSSH command. This is not a `qpk` command:
+Use a key only for releases, not your SSH login key. You can also use it as your Git signing key.
+
+The short way makes a key without a passphrase, selects it, and turns signing on:
+
+```sh
+qpk key generate release
+qpk key select release
+qpk config set publish.sign true
+```
+
+The key is the file `~/.config/qpk/keys/release`, or `$XDG_CONFIG_HOME/qpk/keys/release` if that variable is an absolute path. Keep a backup of it in a safe place. `qpk key generate` never replaces a key. `qpk key list` shows your keys and which one is selected. `qpk key show` prints the fingerprint of the selected key, and `qpk key export` its public key as one line. `select`, `show` and `export` also take the name of a key, or a path with a `/`. After this short way, continue at [Give users your fingerprint](#give-users-your-fingerprint).
+
+For a key with a passphrase, use the standard OpenSSH command. This is not a `qpk` command:
 
 ```sh
 ssh-keygen -t ed25519 -C "<publisher> qpk release" -f ~/.ssh/qpk_release_ed25519
@@ -410,7 +422,7 @@ Do this before your first signed release. Print the fingerprint with OpenSSH:
 ssh-keygen -lf ~/.ssh/qpk_release_ed25519.pub
 ```
 
-The output is `<bits> SHA256:<base64> <comment> (<TYPE>)`. The second field is your fingerprint. `qpk` shows users the same `SHA256:<base64>` text when it asks them to trust you. Put the fingerprint and the full line of the `.pub` file on a channel outside the repository and its releases, for example your website.
+The output is `<bits> SHA256:<base64> <comment> (<TYPE>)`. The second field is your fingerprint. For a key from `qpk key generate`, use `qpk key show` and `qpk key export` instead. `qpk` shows users the same `SHA256:<base64>` text when it asks them to trust you. Put the fingerprint and the full line of the `.pub` file on a channel outside the repository and its releases, for example your website.
 
 > **Trust warning:** A public key in the same repository or release only shows that one account uploaded the key and the archives. It does not prove who the publisher is. Users must compare the fingerprint with one from another source before they trust it.
 
