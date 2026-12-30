@@ -4369,7 +4369,7 @@ fn fetchContent(
     defer a.free(wanted);
     // A server that knows no filter has sent everything already.
     if (wanted.len == 0) return;
-    const refusal = "qpk: {s} does not send single files of a commit, and qpk does not download the whole commit for them\n";
+    const refusal = "qpk: {s} did not send the content of the selected files; qpk does not download the whole commit instead\n";
     tools.runVoid(a, io, .git_untrusted_fetch, .{
         .git_dir = stage_dir,
         .git_args = &.{ "fetch", "--no-tags", "--no-write-fetch-head", "--filter=blob:none", "--stdin", "origin" },
@@ -12095,7 +12095,9 @@ test "partial fetch: a package that is a part of a repository downloads only its
         \\cd "$1"; mkdir bin; real=$(command -v git)
         \\cat > bin/git <<EOF
         \\#!/bin/sh
-        \\case "\$*" in *" fetch "*"--depth 1 origin"*) echo refused >> $1/refused; exit 128;; esac
+        \\case "\$*" in *" fetch "*" origin -- "*)
+        \\  if [ \$(wc -c < $1/refused) -lt \$(wc -c < $1/refuse) ]; then printf x >> $1/refused; exit 128; fi;;
+        \\esac
         \\exec $real "\$@"
         \\EOF
         \\chmod +x bin/git
@@ -12124,32 +12126,38 @@ test "partial fetch: a package that is a part of a repository downloads only its
     const folder: FetchShape = .{ .subdir = "want" };
     const path = try std.fmt.allocPrint(gpa, "{s}/bin:/usr/bin:/bin", .{root});
     defer gpa.free(path);
-    var refusing: std.StringHashMapUnmanaged([]const u8) = .empty;
-    defer refusing.deinit(gpa);
-    try refusing.put(gpa, "PATH", path);
+    var env: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env.deinit(gpa);
+    try env.put(gpa, "PATH", path);
 
     // The settings of the server, and what the install may cost. A server without filters sends the
-    // whole commit in the first request, and then none asks for content. With `history` git refuses the
-    // commit id alone, so qpk asks for the history, whose content is as large as the commit's.
+    // whole commit in the first request, and then none asks for content. `refuse` holds one letter per
+    // request for the commit id that git refuses: after one, qpk asks for the history of the commit,
+    // and after two for the whole history. That content is as large as the commit's.
     // Each request leaves one pack: the clone, the ref, the content.
-    for ([_]struct { shape: FetchShape, filter: []const u8 = "true", history: bool = false, max_bytes: usize = 200_000, packs: usize = 3 }{
+    for ([_]struct { shape: FetchShape, filter: []const u8 = "true", refuse: []const u8 = "", max_bytes: usize = 200_000, packs: usize = 3 }{
         .{ .shape = listed },
         .{ .shape = folder },
-        .{ .shape = listed, .history = true },
-        .{ .shape = folder, .history = true },
+        .{ .shape = listed, .refuse = "x" },
+        .{ .shape = folder, .refuse = "x" },
+        .{ .shape = listed, .refuse = "xx" },
+        .{ .shape = folder, .refuse = "xx" },
         .{ .shape = listed, .filter = "false", .max_bytes = 5_000_000, .packs = 2 },
         .{ .shape = folder, .filter = "false", .max_bytes = 5_000_000, .packs = 2 },
     }) |case| {
-        errdefer std.debug.print("{s}, server with filter: {s}, history: {}\n", .{ @tagName(case.shape), case.filter, case.history });
-        tmp.dir.deleteFile(io, "refused") catch |err| if (err != error.FileNotFound) return err;
+        errdefer std.debug.print("{s}, server with filter: {s}, refused: '{s}'\n", .{ @tagName(case.shape), case.filter, case.refuse });
+        try tmp.dir.writeFile(io, .{ .sub_path = "refuse", .data = case.refuse });
+        try tmp.dir.writeFile(io, .{ .sub_path = "refused", .data = "" });
         const set = try std.process.run(gpa, io, .{ .argv = &.{ "/usr/bin/env", "git", "-C", src, "config", "uploadpack.allowFilter", case.filter } });
         defer gpa.free(set.stdout);
         defer gpa.free(set.stderr);
         try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, set.term);
 
-        var checkout = try fetchCheckout(gpa, io, url, made.stdout, expected, case.shape, "dep", staging, if (case.history) tools.EnvLookup.fromMap(&refusing) else .{});
+        var checkout = try fetchCheckout(gpa, io, url, made.stdout, expected, case.shape, "dep", staging, tools.EnvLookup.fromMap(&env));
         defer checkout.deinit(gpa);
-        if (case.history) try tmp.dir.access(io, "refused", .{});
+        const refused = try tmp.dir.readFileAlloc(io, "refused", gpa, .limited(16));
+        defer gpa.free(refused);
+        try std.testing.expectEqualStrings(case.refuse, refused);
         const measure =
             \\cd "$1"; test -f want/199.txt; test -f LICENSE; test ! -e other
             \\if [ $2 = files ]; then test -f 'odd [a-z]*?!/#x'; else test ! -e 'odd [a-z]*?!'; fi
