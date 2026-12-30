@@ -196,6 +196,10 @@ jobs:
           tar -xf "$zig_tmp/zig.tar.xz" -C "$zig_tmp"
           echo "$zig_tmp/zig-${{ matrix.zig }}-0.17.1" >> "$GITHUB_PATH"
           "$zig_tmp/zig-${{ matrix.zig }}-0.17.1/zig" version | grep -qx "0.17.1"
+          # The template test needs the Metal compiler. The Xcode chosen here applies to the later steps only.
+          if [ "${{ matrix.host }}" = "Darwin-arm64" ]; then
+            bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" --verify metal-toolchain
+          fi
 
       - name: Verify fail-closed build before adapter fetch, then materialize via qpk
         run: |
@@ -220,9 +224,6 @@ jobs:
 
       - name: Build and serve a project from each qpk init template
         run: |
-          if [ "${{ matrix.host }}" = "Darwin-arm64" ]; then
-            bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
-          fi
           zig build qsrv -Dprecompile-metal=false
           scripts/ci/run-test scripts/test-qpk-init-template.py zig-out/bin/qpk zig-out/bin/qsrv
 
