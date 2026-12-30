@@ -1514,6 +1514,21 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
 
     // 3. Round-trip through `exportZigVTable` preserves null vs non-null optional slots and
     //    rejects NULL `QsBackendConfig*` with `QS_BACKEND_INIT_ERR_CONFIG`.
+    try expectCudaCBridgeOptionality();
+
+    // All 4 built-in backends refuse unknown `BackendConfig.flags` bits with `InvalidEnvValue`.
+    var di: qs.DeviceInfo = .{};
+    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.metal.vtable.deviceInitDefault(.{ .flags = 1 << 3 }, &di));
+    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.cuda.vtable.deviceInitDefault(.{ .flags = 1 << 3 }, &di));
+    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.hip.vtable.deviceInitDefault(.{ .flags = 1 << 3 }, &di));
+    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.rdna4_hsa.vtable.deviceInitDefault(.{ .flags = 1 << 3 }, &di));
+}
+
+fn expectCudaCBridgeOptionality() !void {
+    const hal = qs.backend;
+    const reg = hal.registry;
+    const plugin_export = hal.plugin_export;
+
     const cuda_c = plugin_export.exportZigVTable(&hal.cuda.vtable, "0.1.0");
     try std.testing.expectEqual(qs.BackendKind.cuda, try reg.validatePluginVTable(&cuda_c, .cuda, null));
     try std.testing.expectEqual(@as(?*const anyopaque, null), @as(?*const anyopaque, @ptrCast(cuda_c.residency_add)));
@@ -1524,21 +1539,28 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
     const bad_cfg: reg.QsBackendConfig = .{ .flags = 1 << 9 };
     try std.testing.expectEqual(reg.QS_BACKEND_INIT_ERR_CONFIG, cuda_c.device_init_default.?(&bad_cfg, &ci, &out_d));
 
-    // When a CUDA plugin leaves optional slots NULL, `getVTable(.cuda)` exposes them as `null`.
+    // Built-in CUDA provides `enc_replay_batch` (CUDA Graph replay) while leaving other optional
+    // slots NULL; `getVTable(.cuda)` preserves both non-null and null optional slots faithfully.
+    try std.testing.expect(cuda_c.enc_replay_batch != null);
     reg.registerCBridgeForTest(.cuda, &cuda_c);
     defer reg.registerCBridgeForTest(.cuda, null);
     const cuda_dyn = try hal.getVTable(.cuda);
     try std.testing.expect(cuda_dyn.residencyAdd == null);
     try std.testing.expect(cuda_dyn.cmdBeginComputeConcurrent == null);
     try std.testing.expect(!cuda_dyn.hasSetBuffers());
-    try std.testing.expect(!cuda_dyn.hasReplayBatch());
+    try std.testing.expect(cuda_dyn.hasReplayBatch());
 
-    // All 4 built-in backends refuse unknown `BackendConfig.flags` bits with `InvalidEnvValue`.
-    var di: qs.DeviceInfo = .{};
-    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.metal.vtable.deviceInitDefault(.{ .flags = 1 << 3 }, &di));
-    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.cuda.vtable.deviceInitDefault(.{ .flags = 1 << 3 }, &di));
-    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.hip.vtable.deviceInitDefault(.{ .flags = 1 << 3 }, &di));
-    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.rdna4_hsa.vtable.deviceInitDefault(.{ .flags = 1 << 3 }, &di));
+    // A CUDA plugin that leaves `enc_replay_batch` NULL must still report `hasReplayBatch() == false`.
+    var cuda_no_replay = cuda_c;
+    cuda_no_replay.enc_replay_batch = null;
+    try std.testing.expectEqual(qs.BackendKind.cuda, try reg.validatePluginVTable(&cuda_no_replay, .cuda, null));
+    reg.registerCBridgeForTest(.cuda, &cuda_no_replay);
+    const cuda_dyn_no_replay = try hal.getVTable(.cuda);
+    try std.testing.expect(!cuda_dyn_no_replay.hasReplayBatch());
+}
+
+test "PG-V1 CUDA (#2132): exportZigVTable preserves enc_replay_batch and NULL override reports hasReplayBatch() == false" {
+    try expectCudaCBridgeOptionality();
 }
 
 test "rdna4_hsa: BackendConfig flags validation, registry rebuild diag, and Device.initForTest forwarding" {
