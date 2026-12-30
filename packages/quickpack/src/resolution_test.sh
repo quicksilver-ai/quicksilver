@@ -961,7 +961,7 @@ for cmd_args in "list" "verify" "tree"; do
     test -f .qpk-history/pending
     test -f .qpk-history/journal
 done
-for cmd_args in "install --frozen --endpoint cpu --device apple-m4" "install --endpoint cpu --device apple-m4" "remove fixture" "patch edit fixture data" "recover"; do
+for cmd_args in "install --frozen --endpoint cpu --device apple-m4" "install --endpoint cpu --device apple-m4" "install fixture --endpoint cpu --device apple-m4" "update fixture" "remove fixture" "patch edit fixture data" "recover"; do
     # shellcheck disable=SC2086
     REJECT_FAST_CASE="R18:$cmd_args" reject_fast "$qpk" $cmd_args
     if grep -Fq "PublishFailed" log && grep -Fq "pending publish cannot complete: quickpack.lock is a directory" log; then

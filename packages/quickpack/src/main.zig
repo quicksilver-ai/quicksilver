@@ -4967,7 +4967,8 @@ fn findPlainNames(ctx: *Ctx, parsed: *cli_args.Parsed, rewritten_specs: *std.Arr
 
     // With `--name`, the user asks for a new entry, whatever is declared already.
     var m_opt = if (parsed.spec.id == .add and parsed.get("--name") != null) null else blk: {
-        var gen = try fetcher.openGenerationRead(gpa, ctx.io);
+        // All these commands change the project, so they first repair one that a killed command left.
+        var gen = try fetcher.openGenerationWrite(gpa, ctx.io, ctx.cli_env.homeEnv(), ctx.global_dir);
         defer gen.deinit();
         break :blk try parseOptionalManifest(gpa, &gen);
     };
