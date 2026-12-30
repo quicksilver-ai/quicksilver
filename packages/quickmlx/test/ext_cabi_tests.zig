@@ -639,7 +639,7 @@ test "ext_cabi: thread-local error isolation across threads" {
 }
 
 test "ext_cabi: static cabi_error.auditExports covers all 25 exports" {
-    const core_report = try cabi_error.auditExports(std.testing.allocator, @embedFile("c_abi.zig"), .{
+    const core_report = try cabi_error.auditExports(std.testing.allocator, @embedFile("c_abi"), .{
         .slot_ident = "Err",
         .getter_name = "qs_ext_last_error",
         .expected_exports = &c_abi.exported_symbols,

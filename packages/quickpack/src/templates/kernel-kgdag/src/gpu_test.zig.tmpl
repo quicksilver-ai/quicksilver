@@ -1,0 +1,48 @@
+//! Runs the kernel on the GPU and compares each bit with the calculation in Zig. `zig build gpu-test` starts it.
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const kernel = @import("graph.zig");
+
+fn bufferNumber(comptime name: []const u8) u32 {
+    return comptime for (kernel.abi.buffers) |b| {
+        if (std.mem.eql(u8, b.name, name)) break b.index;
+    } else @compileError("the kernel has no buffer '" ++ name ++ "'");
+}
+
+test "the kernel writes the same bits as the calculation in Zig" {
+    // Not a multiple of 64, so the last group of threads is not full.
+    const n = 100;
+    var input: [n]u16 = undefined;
+    for (&input, 0..) |*bits, i| bits.* = qs.f32ToBf16(@as(f32, @floatFromInt(i)) * 0.37 - 9);
+    input[0] = 0x8000; // -0.0
+    input[1] = 0x7fc0; // NaN
+    input[2] = 0x7f80; // infinity
+
+    var gpu = try qs.Context.init(std.testing.allocator);
+    defer gpu.deinit();
+    var memory = try gpu.createArena(1 << 16);
+    defer memory.deinit();
+    const x = try memory.allocTensor(&.{n}, .bfloat16);
+    const y = try memory.allocTensor(&.{n}, .bfloat16);
+    @memcpy(x.hostSlice(u16).?, &input);
+
+    var pipeline = try gpu.dev.compilePipeline(@embedFile("scale.metal"), kernel.function_name, kernel.math_mode);
+    defer pipeline.deinit();
+    const params: kernel.Params = .{ .total_elems = n, .scale = 1.5 };
+
+    // This ticket is only for tests. In your program, `quicksilver.op_contract` checks the buffers and makes one.
+    const ticket = qs.op_contract.mintTestTicket();
+    var commands = try gpu.beginCommandBuffer(true);
+    var encoder = try commands.beginCompute();
+    try encoder.bindPipeline(ticket, pipeline);
+    try encoder.setTensorReadOnly(x, bufferNumber("x_in"));
+    try encoder.setTensor(y, bufferNumber("out_buf"));
+    try encoder.setValue(kernel.Params, &params, kernel.abi.params_buffer_index);
+    // Groups of 64 threads, one thread for each value.
+    try encoder.launchThreadgroups(ticket, .{ (n + 63) / 64, 1, 1 }, .{ 64, 1, 1 });
+    encoder.end();
+    _ = try commands.commitAndWait();
+
+    try std.testing.expectEqualSlices(u16, &try kernel.expected(n, input, params.scale), y.hostSlice(u16).?);
+}

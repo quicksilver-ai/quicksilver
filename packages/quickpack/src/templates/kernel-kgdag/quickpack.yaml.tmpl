@@ -1,0 +1,17 @@
+schema: 1
+
+package:
+  name: "@NAME@"
+  version: 0.1.0
+  kind: kernel
+  license: Apache-2.0
+  language: zig
+  description: "A Metal kernel for Quicksilver"
+
+endpoints:
+  - metal
+
+scripts:
+  build: zig build
+  test: zig build test
+  gpu-test: zig build gpu-test

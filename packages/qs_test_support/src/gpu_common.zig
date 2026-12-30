@@ -1,5 +1,5 @@
 //! Shared helpers for the GPU tests (NAX and residency-set gates, BF16/F32 tolerance helpers, guarded outputs).
-//! New tests go in the matching src/gpu_tests/<area>.zig file.
+//! gpu_tests.zig says where new tests go.
 
 const std = @import("std");
 const qs = @import("quicksilver");

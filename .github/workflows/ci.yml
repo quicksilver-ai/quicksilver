@@ -203,6 +203,7 @@ jobs:
           scripts/ci/run-test scripts/test-check-gate-runners.py
           scripts/ci/run-test scripts/check-gate-runners.py --check-static
           scripts/ci/run-test --isolated scripts/test-mlx-wheel.py -v
+          scripts/ci/run-test --isolated scripts/test-release-qpk-run.py -v
           python3 scripts/abi/gen_layout_cases.py --check
           python3 scripts/abi/parity.py --check
           python3 scripts/abi/parity.py --selftest
@@ -578,10 +579,10 @@ jobs:
             --no-skips \
             --require-test "packages.quickmlx.test.gpu.runtime.test.gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayGraph + SharedEvent" \
             --require-test "packages.quickmlx.test.gpu.runtime.test.gpu: Wave 3B NativeGraph multi-round output lifetime & self-feedback 0-ULP vs PG=0" \
-            --require-test "src.gpu_tests.runtime.test.gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse convergence, raw dual-handle refusal)" \
+            --require-test "packages.quickllm.test.gpu.runtime.test.gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse convergence, raw dual-handle refusal)" \
             --require-test "packages.quickmlx.test.gpu.runtime.test.gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonly-inputs" \
             --require-test "packages.quickmlx.test.gpu.runtime.test.gpu: #875 live encoder qs_ck dispatch refused under verify mode" \
-            --require-test "src.gpu_tests.runtime.test.gpu: #875 MPP tensor<device const half> compile probe" \
+            --require-test "packages.quickllm.test.gpu.runtime.test.gpu: #875 MPP tensor<device const half> compile probe" \
             --require-test "packages.quickmlx.test.gpu.residency.test.gpu: #875 CbC M03: declared in-place write orders cleanly and undeclared cast escape fails verify mode" \
             --require-test "packages.quickmlx.test.gpu.residency.test.gpu: custom_kernel declared write_in_mask enforces immutable-storage and QUICKSILVER_STRICT_COW guards (#813)" \
             --require-test "packages.quickmlx.test.gpu.residency.test.gpu: NativeGraph replay of a verified custom kernel, then eager operations (#1341)" \
@@ -773,6 +774,7 @@ jobs:
           scripts/ci/run-test scripts/test-check-gate-runners.py
           scripts/ci/run-test scripts/check-gate-runners.py --check-static
           scripts/ci/run-test --isolated scripts/test-mlx-wheel.py -v
+          scripts/ci/run-test --isolated scripts/test-release-qpk-run.py -v
           python3 scripts/abi/gen_layout_cases.py --check
           python3 scripts/abi/parity.py --check
           python3 scripts/abi/parity.py --selftest

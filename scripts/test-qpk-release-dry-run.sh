@@ -58,8 +58,21 @@ assert "workflow_dispatch" in reh and "inputs.dry_run" in reh, reh
 assert "contents: read" in reh, reh
 assert "scripts/prepare-qpk-release.sh" in reh, "rehearse-publish must use shared prepare-qpk-release.sh"
 # The files are uploaded only after the rehearsal of their publish.
-uploads = re.findall(r"(?m)^          name: (prepared-\S+)$", reh)
-assert uploads == ["prepared-quickpack", "prepared-quickserve"], uploads
+uploads = re.findall(r"(?m)^          name: (prepared-.+)$", reh)
+assert uploads == ["prepared-${{ matrix.package }}"] and "\n        package: [quickpack, quickserve]\n" in reh, uploads
+# `qualify` needs every job, and fails if one of them did not pass. Its own condition skips it only for a push.
+last = job_blocks["qualify"]
+needs = re.search(r"(?m)^    needs: \[(.*)\]$", last)
+assert needs and set(needs[1].split(", ")) == set(job_blocks) - {"route", "route-mac", "qualify"}, needs
+assert "    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' }}\n" in last and "NEEDS: ${{ toJSON(needs) }}" in last, last
+# Only `stage` builds the programs, once, and the files that get published are compared with its digests.
+packers = [(name, script) for name, block in job_blocks.items() for script in re.findall(r"scripts/package-q\w+\.sh", block)]
+assert packers == [("stage", "scripts/package-qpk.sh"), ("stage", "scripts/package-qsrv.sh")], packers
+assert -1 < reh.find("shasum -a 256 -c") < reh.index("scripts/prepare-qpk-release.sh"), reh
+# A release needs two Macs, and a third one only without the proof.
+assert re.findall(r"xcode-27 ?(\d*)\n", job_blocks["route-mac"] + "\n") == ["2", ""], job_blocks["route-mac"]
+hosts_lists = {name: found[1] for name, block in job_blocks.items() if (found := re.search(r"fromJSON\(needs\.hosts\.outputs\.(\w+)\)", block))}
+assert hosts_lists == {"stage": "all", "source": "source"}, hosts_lists
 assert -1 < reh.find("scripts/rehearse-qpk-release.py") < reh.index("upload-artifact"), reh
 # One owner says what a release holds: the job names no asset.
 assert "--publish-args" in reh and "--asset" not in reh, "rehearse-publish must take its assets from prepare-qpk-release.sh"
@@ -301,8 +314,22 @@ case "$2" in
 esac
 exec jq -r "$4" "$file"
 SH
-chmod +x "$standin/bin/gh"
+# The private key files of this test are empty. This says which public key such a file has.
+cat > "$standin/bin/ssh-keygen" <<'SH'
+#!/bin/sh
+# ssh-keygen -y -f <file>
+exec cat "$3.signs"
+SH
+chmod +x "$standin/bin/gh" "$standin/bin/ssh-keygen"
 cp -R "$dist" "$standin/prepared/quickpack/dist"
+# A qpk that only says how it was called: nothing here can publish.
+mkdir "$work/standin-qpk"
+cat > "$work/standin-qpk/qpk" <<'SH'
+#!/bin/sh
+echo "stand-in qpk: $*"
+SH
+chmod +x "$work/standin-qpk/qpk"
+tar -C "$work/standin-qpk" -czf "$standin/prepared/quickpack/dist/qpk-$version-$host_target.tar.gz" qpk
 cp "$work/publish-args.txt" "$standin/prepared/quickpack/publish-args.txt"
 cp -R "$qsrv_dist" "$standin/prepared/quickserve/dist"
 cp "$work/qsrv-args.txt" "$standin/prepared/quickserve/publish-args.txt"
@@ -322,11 +349,14 @@ pack_prepared quickpack 1
 pack_prepared quickserve 2
 jq -n --arg sha "$(git -C "$pub_repo" rev-parse HEAD)" '{event: "workflow_dispatch", path: ".github/workflows/release-qpk.yml",
   head_branch: "main", head_repository: {full_name: "quicksilver-ai/quicksilver"}, head_sha: $sha, status: "completed", conclusion: "success"}' > "$standin/run.json"
-# The script compares only the public half before it signs.
-: > "$work/release-key"
-printf '%s\n' "$release_key" > "$work/release-key.pub"
-: > "$work/other-key"
+# Three keys: the release key, another key, and one whose .pub file claims to be the release key.
+for name in release-key other-key false-key; do
+  : > "$work/$name"
+  printf '%s\n' "$release_key" > "$work/$name.pub"
+  printf '%s\n' "$release_key" > "$work/$name.signs"
+done
 printf '%s\n' "${release_key%?}A" > "$work/other-key.pub"
+printf '%s\n' "${release_key%?}A" > "$work/false-key.signs"
 
 publish_command=(env GH_STANDIN="$standin" PATH="$standin/bin:$PATH" bash "$pub_repo/scripts/publish-qpk-release.sh" --run 123)
 publish_prepared() {
@@ -351,24 +381,23 @@ refuse_prepared other-key "is not a key of packages/quickpack/release-keys.pub" 
 refuse_prepared wrong-version "disagrees with packages/quickpack/quickpack.yaml" --tag qpk-v99.0.0 --sign-key "$work/release-key"
 refuse_prepared dry-run-and-yes "--dry-run and --yes do not go together" --tag "qpk-v$version" --sign-key "$work/release-key" --yes
 
-# Publishing is confirmed in a terminal, or with --yes. A .pub file as the key stops every row before anything
-# is signed, and its message shows that the script went on after the question.
-confirm_args=(--tag "qpk-v$version" --sign-key "$work/release-key.pub")
-past_question="--sign-key must be the private key to publish"
-for row in "|without a terminal, publishing needs --yes" "--yes|$past_question"; do
-  yes=${row%%|*}
-  if out=$("${publish_command[@]}" "${confirm_args[@]}" ${yes:+"$yes"} 2>&1 < /dev/null) || ! grep -Fq -- "${row#*|}" <<<"$out"; then
-    printf "FAIL [no terminal, '%s']: expected '%s', got:\n%s\n" "$yes" "${row#*|}" "$out" >&2
-    exit 1
-  fi
-done
-for row in "qpk-v$version|$past_question" "yes|not confirmed" "|not confirmed"; do
-  qs_run_python_block python3 - "${row%%|*}" "${row#*|}" "${publish_command[@]}" "${confirm_args[@]}" <<'PY'
+# Publishing is confirmed in a terminal, or with --yes.
+publishes="stand-in qpk: publish --apply --yes --package quickpack --source-archive "
+out=$("${publish_command[@]}" --tag "qpk-v$version" --sign-key "$work/release-key" --yes 2>&1 < /dev/null)
+grep -Fq -- "$publishes" <<<"$out"
+if out=$("${publish_command[@]}" --tag "qpk-v$version" --sign-key "$work/release-key" 2>&1 < /dev/null) ||
+  ! grep -Fq "without a terminal, publishing needs --yes" <<<"$out"; then
+  printf "FAIL [no terminal]: got:\n%s\n" "$out" >&2
+  exit 1
+fi
+# in_terminal <key> <answer, or - if it must not ask> <exit status> <message>
+in_terminal() {
+  qs_run_python_block python3 - "$2" "$3" "$4" "${publish_command[@]}" --tag "qpk-v$version" --sign-key "$work/$1" <<'PY'
 import os
 import pty
 import sys
 
-answer, want, *command = sys.argv[1:]
+answer, status, want, *command = sys.argv[1:]
 pid, terminal = pty.fork()
 if pid == 0:
     os.execvp(command[0], command)
@@ -385,9 +414,22 @@ while True:
         os.write(terminal, answer.encode() + b"\n")
         asked = True
 code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
-assert asked and code == 1 and want.encode() in out, (answer, want, asked, code, out)
+assert asked == (answer != "-") and code == int(status) and want.encode() in out, (answer, status, want, asked, code, out)
+assert code == 0 or b"stand-in qpk" not in out, out
 PY
-done
+}
+in_terminal release-key "qpk-v$version" 0 "$publishes"
+in_terminal release-key yes 1 "not confirmed"
+in_terminal release-key "" 1 "not confirmed"
+# The checks of the key and of Zig come before the question.
+in_terminal release-key.pub - 1 "--sign-key must be the private key to publish"
+in_terminal false-key - 1 "signs with another key"
+cp "$standin/prepared/quickpack/dist/provenance.json" "$work/provenance.json"
+jq '.zig = "0.0.0"' "$work/provenance.json" > "$standin/prepared/quickpack/dist/provenance.json"
+pack_prepared quickpack 1
+in_terminal release-key - 1 "Zig 0.0.0 must be on PATH"
+cp "$work/provenance.json" "$standin/prepared/quickpack/dist/provenance.json"
+pack_prepared quickpack 1
 cp "$standin/run.json" "$work/run.json"
 for change in '.event = "pull_request"' '.event = "push"' '.path = ".github/workflows/other.yml"' '.head_branch = "topic"' \
   '.head_repository.full_name = "someone/quicksilver"' '.head_sha = "0000000000000000000000000000000000000000"' \
@@ -417,7 +459,7 @@ cp "$work/provenance.json" "$standin/prepared/quickpack/dist/provenance.json"
 pack_prepared quickpack 1
 : > "$pub_repo/untracked"
 refuse_prepared changed-checkout "the checkout has changes"
-echo "PASS 3c: publish-qpk-release.sh asks first, and refuses another run, key, digest or file set"
+echo "PASS 3c: publish-qpk-release.sh asks after its checks and before it publishes, and refuses another run, key, digest or file set"
 
 # 4. Run full hermetic loopback rehearsal against a clean monorepo fixture clone
 #    (uses the real scripts/install-qpk.sh, real host qpk/quickdevice binaries,
