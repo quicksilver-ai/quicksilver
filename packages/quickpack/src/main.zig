@@ -48,6 +48,7 @@ const release_fetch = @import("release_fetch.zig");
 const config = @import("config.zig");
 const trust = @import("trust.zig");
 const publisher_keys = @import("publisher_keys.zig");
+const registry = @import("registry.zig");
 const project_init = @import("project_init.zig");
 
 const version = @import("version.zig");
@@ -4978,6 +4979,67 @@ fn cmdKeyExport(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     try writeStdoutFmt(ctx.gpa, ctx.io, "{s}\n", .{key.canonical_line});
 }
 
+fn screen(text: []const u8) manifest.ScreenText {
+    return .{ .text = text };
+}
+
+/// Only ASCII: no text of the registry reaches the terminal as it is.
+fn printRegistryJson(ctx: *Ctx, value: anytype) anyerror!void {
+    try writeStdoutFmt(ctx.gpa, ctx.io, "{f}\n", .{std.json.fmt(value, .{ .whitespace = .indent_2, .escape_unicode = true })});
+}
+
+fn cmdRegistryOrgs(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const base_url = try registry.baseUrlAlloc(ctx.gpa, ctx.cli_env.cfg.get(.qpk_registry_url));
+    defer ctx.gpa.free(base_url);
+    const orgs = try registry.orgs(ctx.gpa, ctx.io, base_url, ctx.cli_env.toolEnv());
+    defer orgs.deinit();
+    if (parsed.has("--json")) return printRegistryJson(ctx, orgs.value);
+    for (orgs.value) |org| {
+        try writeStdoutFmt(ctx.gpa, ctx.io, "{f}\t{d} repositories\t{d} members\t{f}\n", .{ screen(org._id), org.repos.len, org.principals.len, screen(org.description) });
+    }
+}
+
+fn cmdRegistryShow(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const name = try registry.orgNameAlloc(ctx.gpa, parsed.positional(0).?);
+    defer ctx.gpa.free(name);
+    const base_url = try registry.baseUrlAlloc(ctx.gpa, ctx.cli_env.cfg.get(.qpk_registry_url));
+    defer ctx.gpa.free(base_url);
+    const orgs = try registry.orgs(ctx.gpa, ctx.io, base_url, ctx.cli_env.toolEnv());
+    defer orgs.deinit();
+    const org = for (orgs.value) |org| {
+        if (std.mem.eql(u8, org._id, name)) break org;
+    } else {
+        std.debug.print("qpk registry: {s} has no organization '{s}'\n", .{ base_url, name });
+        return error.OrgNotFound;
+    };
+    if (parsed.has("--json")) return printRegistryJson(ctx, org);
+    try writeStdoutFmt(ctx.gpa, ctx.io, "organization: {s}\ndescription: {f}\n", .{ name, screen(org.description) });
+    for (org.repos) |repo| try writeStdoutFmt(ctx.gpa, ctx.io, "repository: {s}/{f}\n", .{ name, screen(repo) });
+    for (org.principals) |member| {
+        try writeStdoutFmt(ctx.gpa, ctx.io, "{f}: {f} {f}\n", .{ screen(member.role), screen(member.fingerprint), screen(member.alias) });
+    }
+}
+
+fn cmdRegistryHistory(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const name = try registry.orgNameAlloc(ctx.gpa, parsed.positional(0).?);
+    defer ctx.gpa.free(name);
+    const base_url = try registry.baseUrlAlloc(ctx.gpa, ctx.cli_env.cfg.get(.qpk_registry_url));
+    defer ctx.gpa.free(base_url);
+    const events = try registry.history(ctx.gpa, ctx.io, base_url, name, ctx.cli_env.toolEnv());
+    defer events.deinit();
+    if (events.value.len == 0) {
+        std.debug.print("qpk registry: there are no changes for '{s}'; {f} shows whether the organization exists\n", .{
+            name, command_text.text(.user, &.{.{ .id = .registry_show, .args = &.{name} }}),
+        });
+    }
+    if (parsed.has("--json")) return printRegistryJson(ctx, events.value);
+    for (events.value) |event| {
+        try writeStdoutFmt(ctx.gpa, ctx.io, "{f}\t{f}\t{f}\t{f}\tby {f}\n", .{
+            screen(event.at), screen(event.action), screen(event.repo), screen(event.target), screen(event.actor),
+        });
+    }
+}
+
 fn handlerFor(id: cli_args.CommandId) Handler {
     return switch (id) {
         .help => cmdHelp,
@@ -5030,8 +5092,11 @@ fn handlerFor(id: cli_args.CommandId) Handler {
         .key_list => cmdKeyList,
         .key_show => cmdKeyShow,
         .key_export => cmdKeyExport,
+        .registry_orgs => cmdRegistryOrgs,
+        .registry_show => cmdRegistryShow,
+        .registry_history => cmdRegistryHistory,
         .script_shorthand => cmdRun,
-        .patch_group, .skill_group, .store_group, .config_group, .trust_group, .key_group => unreachable,
+        .patch_group, .skill_group, .store_group, .config_group, .trust_group, .key_group, .registry_group => unreachable,
     };
 }
 
