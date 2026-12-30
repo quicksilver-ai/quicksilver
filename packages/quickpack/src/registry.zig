@@ -30,12 +30,30 @@ pub const Error = trust.Error || error{
     RegistryRefused,
     InvalidOrgName,
     InvalidRepoName,
+    OrgNotFound,
+    MemberNotFound,
     /// The registry wants a signature that qpk does not give.
     UnexpectedChallenge,
 };
 
-/// The changes that qpk can sign, with the names of the API.
-pub const Action = enum { register, add, remove };
+/// The changes that qpk can sign, with the names of the API. `qpk registry` has a command of the same name for each.
+pub const Action = enum { register, add, remove, invite, revoke, promote, demote, transfer, rotate, alias, describe };
+
+/// One change. `org` and `repo` come from `orgNameAlloc` and `repoNameAlloc`.
+pub const Change = struct {
+    action: Action,
+    org: []const u8,
+    /// Only for `.add` and `.remove`.
+    repo: ?[]const u8 = null,
+    /// The fingerprint of the member that the change is about, or of the new key.
+    subject: ?[]const u8 = null,
+    /// The new key, for `.invite`, and for `.rotate` of a member. For the owner, the registry reads it from GitHub.
+    public_key: ?[]const u8 = null,
+    /// For `.alias`; empty removes it.
+    alias: ?[]const u8 = null,
+    /// For `.describe`; empty removes it.
+    description: ?[]const u8 = null,
+};
 
 /// The answers of the registry, with the names of its API. Their texts can hold any character: print
 /// them only as `manifest.ScreenText` or as JSON.
@@ -138,27 +156,76 @@ pub fn history(a: Allocator, io: std.Io, base_url: []const u8, org: []const u8, 
     return requestJson([]const Event, a, io, base_url, path, null, tool_env);
 }
 
-/// Makes one change, signed with the key at `key_path`. `org` and `repo` come from `orgNameAlloc` and
-/// `repoNameAlloc`; `repo` is null only for `.register`. The registry sends a text with a code for one use,
-/// qpk signs it, and only the signed answer makes the change.
+/// The organization `name`, a name from `orgNameAlloc`.
+pub fn findOrg(all: []const Org, base_url: []const u8, name: []const u8) Error!*const Org {
+    for (all) |*org| {
+        if (std.mem.eql(u8, org._id, name)) return org;
+    }
+    std.debug.print("qpk registry: {s} has no organization '{s}'\n", .{ base_url, name });
+    return error.OrgNotFound;
+}
+
+/// The member with this fingerprint, or with this alias in any case.
+pub fn findMember(org: *const Org, name: []const u8) Error!*const Member {
+    var found: ?*const Member = null;
+    for (org.principals) |*member| {
+        const same_alias = member.alias.len > 0 and std.ascii.eqlIgnoreCase(member.alias, name);
+        if (!same_alias and !std.mem.eql(u8, member.fingerprint, name)) continue;
+        if (found != null) {
+            std.debug.print("qpk registry: '{f}' fits more than one member; use the fingerprint\n", .{manifest.ScreenText{ .text = name }});
+            return error.MemberNotFound;
+        }
+        found = member;
+    }
+    const member = found orelse {
+        std.debug.print("qpk registry: '{f}' is not a member; {f} shows the members\n", .{
+            manifest.ScreenText{ .text = name }, command_text.text(.user, &.{.{ .id = .registry_show, .args = &.{org._id} }}),
+        });
+        return error.MemberNotFound;
+    };
+    // It becomes a part of the text that qpk signs.
+    if (!trust.isValidSshSha256Fingerprint(member.fingerprint)) return error.MalformedResponse;
+    return member;
+}
+
+/// Makes one change, signed with the key at `key_path`. The registry sends a text with a code for one use, qpk
+/// signs it, and only the signed answer makes the change.
 pub fn change(
     a: Allocator,
     io: std.Io,
     base_url: []const u8,
-    action: Action,
-    org: []const u8,
-    repo: ?[]const u8,
+    wanted: Change,
     key_path: []const u8,
     key: *const trust.SshPublicKeyInfo,
     tool_env: tools.EnvLookup,
 ) Error!void {
-    const Ask = struct { org: []const u8, action: Action, repo: ?[]const u8, actor: ?[]const u8 };
-    const ask: Ask = .{ .org = org, .action = action, .repo = repo, .actor = if (action == .register) null else key.fingerprint };
-    const ask_text = try std.json.Stringify.valueAlloc(a, ask, .{ .emit_null_optional_fields = false });
+    const Ask = struct {
+        org: []const u8,
+        action: Action,
+        repo: ?[]const u8,
+        actor: ?[]const u8,
+        target: ?[]const u8,
+        publicKey: ?[]const u8,
+        alias: ?[]const u8,
+        description: ?[]const u8,
+    };
+    const ask_text = try std.json.Stringify.valueAlloc(a, Ask{
+        .org = wanted.org,
+        .action = wanted.action,
+        .repo = wanted.repo,
+        .actor = if (wanted.action == .register) null else key.fingerprint,
+        .target = switch (wanted.action) {
+            .revoke, .promote, .demote, .transfer => wanted.subject,
+            .register, .add, .remove, .invite, .rotate, .alias, .describe => null,
+        },
+        .publicKey = wanted.public_key,
+        .alias = wanted.alias,
+        .description = wanted.description,
+    }, .{ .emit_null_optional_fields = false });
     defer a.free(ask_text);
     const challenge = try requestJson(Challenge, a, io, base_url, "/api/challenge", ask_text, tool_env);
     defer challenge.deinit();
-    try checkChallenge(a, challenge.value, ask.action, org, repo, key.fingerprint);
+    try checkChallenge(a, challenge.value, wanted, key.fingerprint);
 
     const signature = try trust.signTextAlloc(a, io, key_path, SIGN_NAMESPACE, challenge.value.message, tool_env);
     defer a.free(signature);
@@ -166,13 +233,13 @@ pub fn change(
     defer a.free(answer_text);
     // The change can be made although no good answer arrives.
     errdefer std.debug.print("qpk registry: before you try again, run {f} to see whether the change is there\n", .{
-        command_text.text(.user, &.{.{ .id = .registry_history, .args = &.{org} }}),
+        command_text.text(.user, &.{.{ .id = .registry_history, .args = &.{wanted.org} }}),
     });
     const Receipt = struct { org: []const u8, repo: []const u8, action: []const u8 };
     const receipt = try requestJson(Receipt, a, io, base_url, "/api/confirm", answer_text, tool_env);
     defer receipt.deinit();
     const done = receipt.value;
-    if (!std.mem.eql(u8, done.org, org) or !std.mem.eql(u8, done.repo, repo orelse "") or !std.mem.eql(u8, done.action, @tagName(action))) {
+    if (!std.mem.eql(u8, done.org, wanted.org) or !std.mem.eql(u8, done.repo, wanted.repo orelse "") or !std.mem.eql(u8, done.action, @tagName(wanted.action))) {
         std.debug.print("qpk registry: the registry confirms another change: {f} {f} {f}\n", .{
             manifest.ScreenText{ .text = done.action }, manifest.ScreenText{ .text = done.org }, manifest.ScreenText{ .text = done.repo },
         });
@@ -184,17 +251,30 @@ pub fn change(
 const Challenge = struct { nonce: []const u8, message: []const u8, fingerprint: []const u8 };
 
 /// Accepts only the text for exactly this change. Of the text, the registry chooses the time and the code.
-fn checkChallenge(a: Allocator, challenge: Challenge, action: Action, org: []const u8, repo: ?[]const u8, fingerprint: []const u8) Error!void {
+fn checkChallenge(a: Allocator, challenge: Challenge, wanted: Change, fingerprint: []const u8) Error!void {
     if (!std.mem.eql(u8, challenge.fingerprint, fingerprint)) {
         std.debug.print("qpk registry: the registry wants a signature of the key {f}, but this key is {s}\n", .{
             manifest.ScreenText{ .text = challenge.fingerprint }, fingerprint,
         });
         return error.UnexpectedChallenge;
     }
-    const subject = if (action == .register) fingerprint else "-";
-    const start = try std.fmt.allocPrint(a, "qsrv.ai|{t}|{s}|{s}|{s}|{s}|||", .{ action, org, repo orelse "-", fingerprint, subject });
-    defer a.free(start);
-    const end = std.mem.cutPrefix(u8, challenge.message, start) orelse "";
+    var start: std.Io.Writer.Allocating = .init(a);
+    defer start.deinit();
+    start.writer.print("qsrv.ai|{t}|{s}|{s}|{s}|{s}|{s}|", .{
+        wanted.action,
+        wanted.org,
+        wanted.repo orelse "-",
+        fingerprint,
+        if (wanted.action == .register) fingerprint else wanted.subject orelse "-",
+        wanted.alias orelse "",
+    }) catch return error.OutOfMemory;
+    // The registry writes every other character of a description as `%` and two hex digits.
+    for (wanted.description orelse "") |c| {
+        const plain = std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "-_.!~*()", c) != null;
+        (if (plain) start.writer.writeByte(c) else start.writer.print("%{X:0>2}", .{c})) catch return error.OutOfMemory;
+    }
+    start.writer.writeByte('|') catch return error.OutOfMemory;
+    const end = std.mem.cutPrefix(u8, challenge.message, start.written()) orelse "";
     const time, const code = std.mem.cutScalar(u8, end, '|') orelse .{ "", "" };
     var valid = time.len > 0 and code.len == 48 and std.mem.eql(u8, code, challenge.nonce);
     for (time) |c| valid = valid and (std.ascii.isDigit(c) or std.mem.indexOfScalar(u8, "TZ:.-", c) != null);
@@ -416,18 +496,56 @@ test "registry (#1997): qpk signs only the text for the change that the user ask
     const nonce = "2795ce1efe74f8b9e6dea5735401d1cdec8c85593bb13d84";
     const time_and_code = "2026-12-27T20:27:34.145Z|" ++ nonce;
     const good: Challenge = .{ .nonce = nonce, .fingerprint = "SHA256:a", .message = "qsrv.ai|add|demo|tool|SHA256:a|-|||" ++ time_and_code };
-    try checkChallenge(a, good, .add, "demo", "tool", "SHA256:a");
+    const add: Change = .{ .action = .add, .org = "demo", .repo = "tool" };
+    try checkChallenge(a, good, add, "SHA256:a");
     var register = good;
     register.message = "qsrv.ai|register|demo|-|SHA256:a|SHA256:a|||" ++ time_and_code;
-    try checkChallenge(a, register, .register, "demo", null, "SHA256:a");
+    try checkChallenge(a, register, .{ .action = .register, .org = "demo" }, "SHA256:a");
+
+    // For a member, an alias and a description, each with an answer about something else.
+    const others = [_]struct { wanted: Change, right: []const u8, wrong: []const u8 }{
+        .{
+            .wanted = .{ .action = .promote, .org = "demo", .subject = "SHA256:b" },
+            .right = "qsrv.ai|promote|demo|-|SHA256:a|SHA256:b|||" ++ time_and_code,
+            .wrong = "qsrv.ai|promote|demo|-|SHA256:a|SHA256:c|||" ++ time_and_code,
+        },
+        .{
+            .wanted = .{ .action = .invite, .org = "demo", .subject = "SHA256:b", .public_key = "ssh-ed25519 b" },
+            .right = "qsrv.ai|invite|demo|-|SHA256:a|SHA256:b|||" ++ time_and_code,
+            .wrong = "qsrv.ai|invite|demo|-|SHA256:a|-|||" ++ time_and_code,
+        },
+        .{
+            .wanted = .{ .action = .alias, .org = "demo", .alias = "ann" },
+            .right = "qsrv.ai|alias|demo|-|SHA256:a|-|ann||" ++ time_and_code,
+            .wrong = "qsrv.ai|alias|demo|-|SHA256:a|-|bob||" ++ time_and_code,
+        },
+        .{
+            .wanted = .{ .action = .alias, .org = "demo", .alias = "" },
+            .right = "qsrv.ai|alias|demo|-|SHA256:a|-|||" ++ time_and_code,
+            .wrong = "qsrv.ai|alias|demo|-|SHA256:a|-|ann||" ++ time_and_code,
+        },
+        .{
+            .wanted = .{ .action = .describe, .org = "demo", .description = "A|b's 100%_(x)" },
+            .right = "qsrv.ai|describe|demo|-|SHA256:a|-||A%7Cb%27s%20100%25_(x)|" ++ time_and_code,
+            .wrong = "qsrv.ai|describe|demo|-|SHA256:a|-||A|b's 100%_(x)|" ++ time_and_code,
+        },
+    };
+    for (others) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.right});
+        var answer = good;
+        answer.message = case.right;
+        try checkChallenge(a, answer, case.wanted, "SHA256:a");
+        answer.message = case.wrong;
+        try std.testing.expectError(error.UnexpectedChallenge, checkChallenge(a, answer, case.wanted, "SHA256:a"));
+    }
 
     var other_key = good;
     other_key.fingerprint = "SHA256:b";
-    try std.testing.expectError(error.UnexpectedChallenge, checkChallenge(a, other_key, .add, "demo", "tool", "SHA256:a"));
+    try std.testing.expectError(error.UnexpectedChallenge, checkChallenge(a, other_key, add, "SHA256:a"));
     var other_nonce = good;
     other_nonce.nonce = "3795ce1efe74f8b9e6dea5735401d1cdec8c85593bb13d84";
-    try std.testing.expectError(error.UnexpectedChallenge, checkChallenge(a, other_nonce, .add, "demo", "tool", "SHA256:a"));
-    try std.testing.expectError(error.UnexpectedChallenge, checkChallenge(a, .{ .nonce = "", .fingerprint = "SHA256:a", .message = "qsrv.ai|add|demo|tool|SHA256:a|-|||2026|" }, .add, "demo", "tool", "SHA256:a"));
+    try std.testing.expectError(error.UnexpectedChallenge, checkChallenge(a, other_nonce, add, "SHA256:a"));
+    try std.testing.expectError(error.UnexpectedChallenge, checkChallenge(a, .{ .nonce = "", .fingerprint = "SHA256:a", .message = "qsrv.ai|add|demo|tool|SHA256:a|-|||2026|" }, add, "SHA256:a"));
     for ([_][]const u8{
         "",
         "qsrv.ai|remove|demo|tool|SHA256:a|-|||" ++ time_and_code,
@@ -444,14 +562,40 @@ test "registry (#1997): qpk signs only the text for the change that the user ask
         errdefer std.debug.print("accepted: {s}\n", .{message});
         var bad = good;
         bad.message = message;
-        try std.testing.expectError(error.UnexpectedChallenge, checkChallenge(a, bad, .add, "demo", "tool", "SHA256:a"));
+        try std.testing.expectError(error.UnexpectedChallenge, checkChallenge(a, bad, add, "SHA256:a"));
     }
     for ([_][]const u8{ "", ".", "..", "a/b", "a b", "a|b", &@as([101]u8, @splat('a')) }) |raw| {
         try std.testing.expectError(error.InvalidRepoName, repoNameAlloc(a, raw));
     }
 }
 
-test "error-path: change, checkChallenge, repoNameAlloc" {
+/// For the tests.
+const ANN: Member = .{ .key = "k", .role = "member", .alias = "Ann", .fingerprint = "SHA256:tm+hgfUiIGOgL7EhEy1oAkVbgKFg+C8VDf6/duSs6pA" };
+
+test "registry (#1997): a member has one name only, and no fingerprint with other text in it" {
+    var bob = ANN;
+    bob.alias = "";
+    bob.fingerprint = "SHA256:2d1hU2Mmcq1v0megcpubsSW9BJsMLo/lVFoV6/p9lYA";
+    var odd = ANN;
+    odd.alias = "odd";
+    odd.fingerprint = "SHA256:a|b";
+    var twin = bob;
+    twin.alias = "twin";
+    twin.fingerprint = "SHA256:3d1hU2Mmcq1v0megcpubsSW9BJsMLo/lVFoV6/p9lYA";
+    var twin2 = twin;
+    twin2.alias = "TWIN";
+    const all = [_]Org{.{ ._id = "acme", .repos = &.{}, .principals = &.{ ANN, bob, odd, twin, twin2 } }};
+    const org = try findOrg(&all, DEFAULT_URL, "acme");
+    try std.testing.expectError(error.OrgNotFound, findOrg(&all, DEFAULT_URL, "acm"));
+    try std.testing.expectEqualStrings(ANN.fingerprint, (try findMember(org, "ann")).fingerprint);
+    try std.testing.expectEqualStrings(bob.fingerprint, (try findMember(org, bob.fingerprint)).fingerprint);
+    try std.testing.expectError(error.MalformedResponse, findMember(org, "odd"));
+    for ([_][]const u8{ "", "an", "twin", "SHA256:" }) |name| {
+        try std.testing.expectError(error.MemberNotFound, findMember(org, name));
+    }
+}
+
+test "error-path: change, checkChallenge, repoNameAlloc, findOrg, findMember" {
     const qsgate = @import("qsgate");
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -495,13 +639,15 @@ test "error-path: change, checkChallenge, repoNameAlloc" {
                 .nonce = nonce,
                 .fingerprint = "SHA256:a",
                 .message = "qsrv.ai|add|acme|tool|SHA256:a|-|||2026|" ++ nonce,
-            }, .add, "acme", repo, public.fingerprint);
-            try change(alloc, io_arg, DEFAULT_URL, .add, "acme", repo, "key", public, tool_env);
+            }, .{ .action = .add, .org = "acme", .repo = repo }, public.fingerprint);
+            try change(alloc, io_arg, DEFAULT_URL, .{ .action = .add, .org = "acme", .repo = repo }, "key", public, tool_env);
+            const org = try findOrg(&.{.{ ._id = "acme", .repos = &.{}, .principals = &.{ANN} }}, DEFAULT_URL, "acme");
+            _ = try findMember(org, "ann");
         }
     }.body, .{ io, env, &key });
     try std.testing.expect(runs >= 8);
     // The registry confirms the repository tool, not odd.
-    try std.testing.expectError(error.MalformedResponse, change(a, io, DEFAULT_URL, .add, "acme", "odd", "key", &key, env));
+    try std.testing.expectError(error.MalformedResponse, change(a, io, DEFAULT_URL, .{ .action = .add, .org = "acme", .repo = "odd" }, "key", &key, env));
 }
 
 test "error-path: baseUrlAlloc, request" {

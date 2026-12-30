@@ -540,6 +540,23 @@ qpk registry add <org>/<repo>
 
 `qpk registry remove <org>/<repo>` takes a repository off the list. The repository and its releases stay on GitHub.
 
+#### Members
+
+The key that registered the organization is the owner. Other people can get their own access. A role on qsrv.ai gives no access on GitHub, and users do not trust a member's key because of it.
+
+| Command | Who can use it | What it does |
+| --- | --- | --- |
+| `qpk registry invite <org> <key>` | owner, admin | Makes a key a member. A member can add repositories. |
+| `qpk registry promote\|demote <org> <member>` | owner | Makes a member an admin, or an admin a member. |
+| `qpk registry revoke <org> <member>` | owner; admin for members | Removes a member. |
+| `qpk registry transfer <org> <member>` | owner | Makes another member the owner. The old owner becomes an admin. |
+| `qpk registry alias <org> <alias>` | everyone, for their own key | Sets a public name. `''` removes it. |
+| `qpk registry describe <org> <text>` | owner, admin | Sets the public description of the organization. `''` removes it. |
+
+`<key>` is the name of one of your keys, or a path with a `/` to a `.pub` file, for example `./ann.pub`. `<member>` is a fingerprint or an alias. `qpk` prints the fingerprint before it signs. An alias proves nothing: compare the fingerprint before you give somebody a role.
+
+To replace your own key, make a new one and run `qpk registry rotate <org> <new-key>`, still with the old key selected. If you are the owner, first replace `qsrv.pub` on GitHub with the new public key. Then select the new key. Your users must also trust it before you sign releases with it: see [Change your key](#change-your-key).
+
 ### Add a package to an app
 
 For consumer apps adding a local or remote package (`qpk init` creates a starter `quickpack.yaml`, `.gitignore` with Quickpack and Zig/OS/editor ignores, and `.quickpack/`, defaulting `package.name` to the current folder name if omitted; `--force` overwrites `quickpack.yaml` and ensures `.gitignore` has the Quickpack entries while preserving existing rules, line endings, and file mode):
