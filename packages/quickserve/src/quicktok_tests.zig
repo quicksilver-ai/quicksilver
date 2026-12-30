@@ -4114,7 +4114,8 @@ test "quickserve+quicktok (#1668): tool_choice required and named function fail-
                 defer gpa.free(finish);
                 // Without a call the field is absent, not an empty list.
                 const has_field = std.mem.indexOf(u8, r.body, "\"tool_calls\":[") != null;
-                // A stream can split a name between chunks, so the content is compared as a whole.
+                // A stream can split a name between chunks, so the content is compared as a whole. It has
+                // sent the line end before a call when it sees the call.
                 const content = if (r.status != 200) try gpa.dupe(u8, "") else if (stream) blk: {
                     var sse = try collectToolChatSse(gpa, r.body);
                     defer sse.deinit(gpa);
@@ -4127,7 +4128,7 @@ test "quickserve+quicktok (#1668): tool_choice required and named function fail-
                 };
                 defer gpa.free(content);
                 if (r.status == 200 and weather == calls and has_field == (calls > 0) and
-                    std.mem.indexOf(u8, r.body, "get_time") == null and std.mem.eql(u8, content, row.content) and
+                    std.mem.indexOf(u8, r.body, "get_time") == null and std.mem.eql(u8, std.mem.trimEnd(u8, content, "\n"), row.content) and
                     std.mem.indexOf(u8, r.body, finish) != null) continue;
                 std.debug.print("named tool_choice (stream {}, parallel {}): status {d}, reply {s}, body {s}\n", .{ stream, parallel, r.status, row.reply, r.body });
                 bad += 1;
@@ -5129,7 +5130,7 @@ test "quickserve+quicktok (#1668): Muse ATEM and Inkling special-token passthrou
 
         for (fixtures) |fx| {
             // Direct mlx-serve adapter reference output.
-            var ref_res = (try qt.parseToolCallsFromContentAlloc(gpa, fx.reply, weather_tools, true, .model_stop)) orelse return error.TestUnexpectedResult;
+            var ref_res = (try qt.parseToolCallsFromContentAlloc(gpa, fx.reply, weather_tools, .model_stop)) orelse return error.TestUnexpectedResult;
             defer ref_res.deinit(gpa);
             const ref_calls = ref_res.calls;
             try std.testing.expectEqual(@as(usize, 1), ref_calls.len);
