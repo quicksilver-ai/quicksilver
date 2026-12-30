@@ -5581,6 +5581,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "quickgroup_formats", .module = kg_formats_mod },
             .{ .name = "quickgroup_rdna_recurrent", .module = kg_rdna_recurrent_mod },
         },

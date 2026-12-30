@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const fsopen = @import("fsopen");
 const kg_fmt = @import("quickgroup_formats");
 const kg_rec = @import("quickgroup_rdna_recurrent");
 const hint_v2 = kg_fmt.hint_v2;
@@ -97,7 +98,7 @@ const HINT_VERIFY_CONTRACT: op_contract.OpContract(HintVerifyArg, HintRoute, voi
     }.ok,
 };
 
-fn validateHintTicket(arena_cap: u64) !op_contract.DispatchTicket {
+fn validateHintContract(arena_cap: u64) op_contract.Error!op_contract.Validated(HintRoute, void) {
     var shape: [op_contract.MAX_DIMS]i32 = @splat(0);
     var strides: [op_contract.MAX_DIMS]i64 = @splat(0);
     shape[0] = @intCast(@min(arena_cap, @as(u64, std.math.maxInt(i32))));
@@ -111,8 +112,7 @@ fn validateHintTicket(arena_cap: u64) !op_contract.DispatchTicket {
         .buffer_id = 1,
         .byte_offset = 0,
     });
-    const val = try op_contract.validate(&HINT_VERIFY_CONTRACT, .rdna4, &facts, {});
-    return val.ticket();
+    return op_contract.validate(&HINT_VERIFY_CONTRACT, .rdna4, &facts, {});
 }
 
 const GUARD_BYTES: usize = 256;
@@ -691,7 +691,7 @@ fn testUnpackAll30848(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const
         const params: hint_v2.HintV2UnpackParams = .{ .num_blocks = n_blks };
         const geo = kg_fmt.launchGeometryHintV2Unpack(n_blks);
 
-        const ticket = try validateHintTicket(bump.cap);
+        const ticket = (try validateHintContract(bump.cap)).ticket();
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try enc.bindPipeline(ticket, pso);
@@ -743,7 +743,7 @@ fn testUnpackAll30848(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const
 
 /// [2/7] ALL 12 rotation & auxiliary kernels in `qs_formats_hint_rot.qk.hpp` with guard bytes and edge cases.
 fn testRotAuxAll(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8, bump: *ArenaBump) !void {
-    const ticket = try validateHintTicket(bump.cap);
+    const ticket = (try validateHintContract(bump.cap)).ticket();
 
     // 2.1 qs_fmt_hint_fwht256_quant_i8_w4: BOTH codes & scales 0-ULP (normal, cancel, -0.0, NaN->qNaN, floor)
     {
@@ -1521,7 +1521,7 @@ fn checkStridedOutput(
 /// [3/7] ALL 14 W8A8 dense GEMV + S4 draft kernels (`m1`, `f32`, `k64` x HINT4/5/6/8 at M=1..8 +
 ///       non-zero `y_col_off`/`y_stride` + S4 pack/draft + _m1 M=2 refusal).
 fn testGemvQ8All(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8, bump: *ArenaBump) !void {
-    const ticket = try validateHintTicket(bump.cap);
+    const ticket = (try validateHintContract(bump.cap)).ticket();
     const widths = [_]u8{ 4, 5, 6, 8 };
     const N: usize = 67;
     const K: usize = 2048;
@@ -1775,7 +1775,7 @@ fn testGemvQ8All(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8, 
 ///       verified against CPU reference on ALL served row counts (m4: M=1..4, f32: M=1..8, WMMA: M=1,65)
 ///       + 0-ULP cross-kernel identity + `_m1` M=2 refusal + tight guards behind row M-1!
 fn testHcUpMixAll(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8, bump: *ArenaBump) !void {
-    const ticket = try validateHintTicket(bump.cap);
+    const ticket = (try validateHintContract(bump.cap)).ticket();
     const dim: usize = 128; // 2 tiles of 64
     const max_m: usize = 65; // >1 WMMA tile (64) to exercise partial tile
 
@@ -1842,7 +1842,7 @@ fn testHcUpMixAll(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8,
         const launchHc = struct {
             fn go(
                 cb: *qs.CommandBuffer,
-                tk: op_contract.DispatchTicket,
+                tk: anytype,
                 b: *ArenaBump,
                 pso: qs.Pipeline,
                 dxq: usize,
@@ -1968,7 +1968,7 @@ fn testHcUpMixAll(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8,
 
 /// [5/7] ALL 24 W8A8 MoE decode/verify kernels (`gu_k64[1..8]`, `dn_w1[1..8]`, `gu/dn_dedup_k32[1..4]` x HINT2..8).
 fn testMoeDecQ8All(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8, bump: *ArenaBump) !void {
-    const ticket = try validateHintTicket(bump.cap);
+    const ticket = (try validateHintContract(bump.cap)).ticket();
     const widths = [_]u8{ 2, 3, 4, 5, 6, 8 };
 
     // 5a. gu_q8_k64 (K=1024 to exercise all 4 K-stripes) + dn_q8_w1 (K=512) at M=1 and M=8 with -0 & NaN
@@ -2348,7 +2348,7 @@ fn testMoeDecQ8All(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8
 
 /// [6/7] ALL 9 dense WMMA kernels (including non-zero y_col_off/y_stride) + ALL 38 MoE WMMA/group/tiles kernels.
 fn testWmmaAll(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8, bump: *ArenaBump) !void {
-    const ticket = try validateHintTicket(bump.cap);
+    const ticket = (try validateHintContract(bump.cap)).ticket();
 
     // 6a. Dense WMMA (9 kernels: 64x64, 128x128 x HINT4..8 + b4_m128_k256)
     {
@@ -2767,7 +2767,7 @@ fn testHfGdnParity(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8
     var p_b4 = try ctx.dev.compileKernel(.hsaco, hsaco, "k_delta128_b4_fast_hf", .fast);
     defer p_b4.deinit();
 
-    const ticket = try validateHintTicket(bump.cap);
+    const ticket = (try validateHintContract(bump.cap)).ticket();
     const n_tok: u32 = 5;
     const qkv_rows: usize = 16;
     const state_elems: usize = kg_rec.STATE_ELEMS;
@@ -3012,7 +3012,7 @@ fn nowNs() i64 {
 fn timeLaunch(
     ctx: *qs.Context,
     bump: *ArenaBump,
-    ticket: op_contract.DispatchTicket,
+    ticket: anytype,
     pso: qs.Pipeline,
     offsets: []const usize,
     params: anytype,
@@ -3054,7 +3054,7 @@ fn runSpeedGate(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8, b
         const d_wm = try bump.alloc(64);
         const d_ws = try bump.alloc(n_blk * N * 4);
         const d_y = try bump.alloc(wm * N * 4);
-        const ticket = try validateHintTicket(bump.cap);
+        const ticket = (try validateHintContract(bump.cap)).ticket();
         const wp: QsRdnaHintWmmaParams = .{ .M = @intCast(wm), .N = N, .K = K, .y_stride = N, .y_col_off = 0 };
         const t_warm = try timeLaunch(ctx, bump, ticket, p_warm, &.{ d_xq, d_xs, d_wq, d_wm, d_ws, d_y }, wp, DENSE_TILES[1].groups(wm, N), DENSE_TILES[1].threads());
         _ = try timeLaunch(ctx, bump, ticket, p_warm, &.{ d_xq, d_xs, d_wq, d_wm, d_ws, d_y }, wp, DENSE_TILES[1].groups(wm, N), DENSE_TILES[1].threads());
@@ -3081,7 +3081,7 @@ fn runSpeedGate(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8, b
         const d_ws = try bump.alloc(n_blk * N * 4);
         const d_y = try bump.alloc(max_m * N * 4);
 
-        const ticket = try validateHintTicket(bump.cap);
+        const ticket = (try validateHintContract(bump.cap)).ticket();
         std.debug.print("  HINT{d} [N={d}, K={d}]:\n", .{ bits, N, K });
         for (ms_all) |M| {
             if (M > max_m) continue;
@@ -3189,7 +3189,7 @@ fn timeMoeOp(
         for (slot_tok, 0..) |*t, s| t.* = @intCast(s * 7 % M);
         break :blk try bump.upload(ctx.queue, std.mem.sliceAsBytes(slot_tok));
     };
-    const ticket = try validateHintTicket(bump.cap);
+    const ticket = (try validateHintContract(bump.cap)).ticket();
 
     const tp: QsRdnaHintMoeTilesParams = .{ .n_experts = E, .bm = @intCast(tile.bm), .max_tiles = @intCast(max_tiles) };
     const list_us = try timeLaunch(ctx, bump, ticket, p_tiles, &.{ d_ei, d_count, d_tiles }, tp, 1, 256);
@@ -3208,23 +3208,39 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(alloc);
     defer alloc.free(args);
     if (args.len < 2) {
-        std.debug.print("usage: qs-rdna-hint-verify <hsaco_path> [--bench] [--max-m N]\n", .{});
+        std.debug.print("usage: qs-rdna-hint-verify <rel_hsaco_path | --hsaco-fd N> [--bench] [--max-m N]\n", .{});
         std.process.exit(2);
     }
-    const hsaco_path = args[1];
+    var hsaco_path: ?[]const u8 = null;
+    var hsaco_fd: ?fsopen.Fd = null;
     var do_bench = false;
     var max_m: usize = 512;
-    var i: usize = 2;
+    var i: usize = 1;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--bench")) {
             do_bench = true;
         } else if (std.mem.eql(u8, args[i], "--max-m") and i + 1 < args.len) {
             i += 1;
             max_m = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--hsaco-fd") and i + 1 < args.len) {
+            i += 1;
+            hsaco_fd = try std.fmt.parseInt(fsopen.Fd, args[i], 10);
+        } else if (hsaco_path == null) {
+            hsaco_path = args[i];
         }
     }
 
-    const hsaco = try std.Io.Dir.cwd().readFileAlloc(init.io, hsaco_path, alloc, .limited(64 * 1024 * 1024));
+    const hsaco = if (hsaco_fd) |fd|
+        try fsopen.readFdAlloc(alloc, fd, 64 * 1024 * 1024)
+    else if (hsaco_path) |p|
+        try fsopen.readAlloc(alloc, fsopen.CWD, p, .{
+            .source = .project,
+            .max_bytes = 64 * 1024 * 1024,
+        })
+    else {
+        std.debug.print("error: missing HSACO path or --hsaco-fd\n", .{});
+        std.process.exit(2);
+    };
     defer alloc.free(hsaco);
 
     var ctx = try qs.Context.initBackend(alloc, .rdna4_hsa);

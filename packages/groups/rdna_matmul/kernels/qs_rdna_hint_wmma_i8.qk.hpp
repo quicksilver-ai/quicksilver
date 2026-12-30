@@ -317,14 +317,6 @@ QS_STATIC_ASSERT(sizeof(QsRdnaHintHcUpMixParams) == 8, "");
 
 namespace qs_rdna_wmma {
 
-QS_FUNC QS_FORCEINLINE float hc_fast_sigmoid_f32(float x) {
-    if (x >= 0.0f) {
-        return 1.0f / (1.0f + __builtin_amdgcn_exp2f(-x * 1.4426950408889634f));
-    }
-    const float e = __builtin_amdgcn_exp2f(x * 1.4426950408889634f);
-    return e / (1.0f + e);
-}
-
 template <qs_u32 Bits>
 QS_FUNC QS_FORCEINLINE void hc_up_mix_wmma_body(
     QS_GLOBAL_CONST_PTR(qs_i8) x_q,
@@ -464,14 +456,14 @@ QS_FUNC QS_FORCEINLINE void hc_up_mix_wmma_body(
             if (gm0 < p.M) {
                 const float xs0 = lds_xs[wm + r_off];
                 const qs_u64 base0 = (qs_u64)gm0 * row_stride + c_off;
-                if (gn0_local < p.dim) mix00[e] = qs_fma(xn_in[base0 + gn0_local], hc_fast_sigmoid_f32((float)c00[e] * (xs0 * ws0)), mix00[e]);
-                if (gn1_local < p.dim) mix01[e] = qs_fma(xn_in[base0 + gn1_local], hc_fast_sigmoid_f32((float)c01[e] * (xs0 * ws1)), mix01[e]);
+                if (gn0_local < p.dim) mix00[e] = qs_fma(xn_in[base0 + gn0_local], qs_sigmoid_amdgpu_exp2_f32((float)c00[e] * (xs0 * ws0)), mix00[e]);
+                if (gn1_local < p.dim) mix01[e] = qs_fma(xn_in[base0 + gn1_local], qs_sigmoid_amdgpu_exp2_f32((float)c01[e] * (xs0 * ws1)), mix01[e]);
             }
             if (gm1 < p.M) {
                 const float xs1 = lds_xs[wm + 16u + r_off];
                 const qs_u64 base1 = (qs_u64)gm1 * row_stride + c_off;
-                if (gn0_local < p.dim) mix10[e] = qs_fma(xn_in[base1 + gn0_local], hc_fast_sigmoid_f32((float)c10[e] * (xs1 * ws0)), mix10[e]);
-                if (gn1_local < p.dim) mix11[e] = qs_fma(xn_in[base1 + gn1_local], hc_fast_sigmoid_f32((float)c11[e] * (xs1 * ws1)), mix11[e]);
+                if (gn0_local < p.dim) mix10[e] = qs_fma(xn_in[base1 + gn0_local], qs_sigmoid_amdgpu_exp2_f32((float)c10[e] * (xs1 * ws0)), mix10[e]);
+                if (gn1_local < p.dim) mix11[e] = qs_fma(xn_in[base1 + gn1_local], qs_sigmoid_amdgpu_exp2_f32((float)c11[e] * (xs1 * ws1)), mix11[e]);
             }
         }
     }

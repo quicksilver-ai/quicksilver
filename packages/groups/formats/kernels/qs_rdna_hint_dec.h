@@ -24,12 +24,6 @@ using qs_hint_v2::row_bytes_mscales;
 
 typedef qs_u32 qs_u4 __attribute__((ext_vector_type(4)));
 
-QS_FUNC QS_FORCEINLINE float fast_sigmoid_f32(float x) {
-    if (x >= 0.0f) return 1.0f / (1.0f + __builtin_amdgcn_exp2f(-x * 1.4426950408889634f));
-    const float e = __builtin_amdgcn_exp2f(x * 1.4426950408889634f);
-    return e / (1.0f + e);
-}
-
 QS_FUNC QS_FORCEINLINE qs_i32 sdot4_16_vec(const qs_u32 (&w)[4], const qs_u4& xv) {
     qs_i32 acc = 0;
     acc = __builtin_amdgcn_sudot4(true, (qs_i32)w[0], true, (qs_i32)xv[0], acc, false);

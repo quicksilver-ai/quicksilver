@@ -40,7 +40,6 @@ namespace qs_rdna_hint_q8 {
 using qs_rdna_hint_dec::qs_u4;
 using qs_rdna_hint_dec::row_bytes_codes;
 using qs_rdna_hint_dec::row_bytes_mscales;
-using qs_rdna_hint_dec::fast_sigmoid_f32;
 using qs_rdna_hint_dec::sdot4_16_vec;
 using qs_rdna_hint_dec::sdot4_16;
 using qs_rdna_hint_dec::reduce16_i32;
@@ -260,7 +259,7 @@ QS_FUNC QS_FORCEINLINE void hc_up_mix_q8_body(
             const qs_i32 dot = reduce16_i32(sdot4_16(w4, xp));
             if (lk == 0u) {
                 const float gate = (float)dot * (xs0 * w_s[gn]);
-                mix = qs_fma(xn_in[gn], fast_sigmoid_f32(gate), mix);
+                mix = qs_fma(xn_in[gn], qs_sigmoid_amdgpu_exp2_f32(gate), mix);
             }
         }
         if (lk == 0u) cur_f32[n] = mix * 0.25f;
@@ -295,10 +294,10 @@ QS_FUNC QS_FORCEINLINE void hc_up_mix_q8_body(
             reduce16_i32_x4(d0, d1, d2, d3);
             if (lk == 0u) {
                 const float ws = w_s[gn];
-                mix0 = qs_fma(xn_in[(qs_u64)(m0 + 0u) * n_total + gn], fast_sigmoid_f32((float)d0 * (xs0 * ws)), mix0);
-                if (cnt > 1u) mix1 = qs_fma(xn_in[(qs_u64)(m0 + 1u) * n_total + gn], fast_sigmoid_f32((float)d1 * (xs1 * ws)), mix1);
-                if (cnt > 2u) mix2 = qs_fma(xn_in[(qs_u64)(m0 + 2u) * n_total + gn], fast_sigmoid_f32((float)d2 * (xs2 * ws)), mix2);
-                if (cnt > 3u) mix3 = qs_fma(xn_in[(qs_u64)(m0 + 3u) * n_total + gn], fast_sigmoid_f32((float)d3 * (xs3 * ws)), mix3);
+                mix0 = qs_fma(xn_in[(qs_u64)(m0 + 0u) * n_total + gn], qs_sigmoid_amdgpu_exp2_f32((float)d0 * (xs0 * ws)), mix0);
+                if (cnt > 1u) mix1 = qs_fma(xn_in[(qs_u64)(m0 + 1u) * n_total + gn], qs_sigmoid_amdgpu_exp2_f32((float)d1 * (xs1 * ws)), mix1);
+                if (cnt > 2u) mix2 = qs_fma(xn_in[(qs_u64)(m0 + 2u) * n_total + gn], qs_sigmoid_amdgpu_exp2_f32((float)d2 * (xs2 * ws)), mix2);
+                if (cnt > 3u) mix3 = qs_fma(xn_in[(qs_u64)(m0 + 3u) * n_total + gn], qs_sigmoid_amdgpu_exp2_f32((float)d3 * (xs3 * ws)), mix3);
             }
         }
         if (lk == 0u) {
