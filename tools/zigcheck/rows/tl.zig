@@ -111,6 +111,20 @@ pub const rows = [_]Row{
                 .remover = "none: benchmark harness port outside quickpack",
             },
             .{
+                .site = .{ .path = "packages/quickserve/src/check_abi.zig", .decl = "run" },
+                .name = "argv",
+                .count = 1,
+                .reason = "qsrv check-abi runs its checks in a child of this same executable, so a plugin that crashes or hangs is a failed check (#2146)",
+                .remover = "none: child process lifecycle",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/check_abi.zig", .decl = "run" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "qsrv check-abi runs its checks in a child of this same executable, so a plugin that crashes or hangs is a failed check (#2146)",
+                .remover = "none: child process lifecycle",
+            },
+            .{
                 .site = .{ .path = "packages/quickserve/src/bench_tests.zig", .decl = "Stub.start" },
                 .name = "spawn",
                 .count = 1,
