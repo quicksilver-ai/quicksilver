@@ -22,6 +22,7 @@ Covers:
   T27: `qpk registry` orgs, show and history.
   T28: `qpk registry` register, add and remove, with a server that checks the signatures.
   T29: `qpk registry` invite, promote, demote, transfer, revoke, alias, describe and rotate.
+  T32: `qpk add` says once what it takes for this machine, also for a model.
 """
 
 from __future__ import annotations
@@ -2119,6 +2120,48 @@ def main():
         assert open(os.path.join(consumer_tp_add, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-prebuilt-archive"
         assert not os.path.exists(os.path.join(empty_home, ".config/qpk/allowed_signers"))
 
+        # T32: `qpk add` without --kind looks up the kind first. It says once, and rightly, what it takes for this machine.
+        def add_alone(case: str, spec: str, env: dict[str, str]) -> tuple[str, str]:
+            project = os.path.join(work, f"consumer-t32-{case}")
+            os.makedirs(project)
+            Path(project, "quickpack.yaml").write_text("package:\n  name: t32\n  version: 0.1.0\n  license: Apache-2.0\n")
+            r = run_cmd([qpk, "add", "--endpoint", "cpu", spec], cwd=project,
+                        env=env | {"QUICKPACK_HOME": os.path.join(work, f"t32-{case}-qpk-home")})
+            return project, r.stderr
+
+        # A ready-built model has ABI numbers that a ready-built library must not have.
+        model_dir = os.path.join(repo_dir, "packages/pkg-model")
+        os.makedirs(model_dir)
+        Path(model_dir, "quickpack.yaml").write_text(
+            "package:\n  name: pkg-model\n  version: 0.1.0\n  kind: model\n  license: Apache-2.0\n"
+            "bin:\n  pkg-model-cli: zig-out/bin/pkg-model-cli\n")
+        Path(model_dir, "LICENSE").write_text("Apache License, Version 2.0\n")
+        run_cmd(["git", "add", "-A"], cwd=repo_dir)
+        run_cmd(["git", "commit", "-m", "add pkg-model 0.1.0"], cwd=repo_dir)
+        run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
+        model_stage = os.path.join(work, "t32-stage")
+        os.makedirs(model_stage)
+        for name in ("quickpack.yaml", "LICENSE"):
+            shutil.copyfile(os.path.join(model_dir, name), os.path.join(model_stage, name))
+        model_sha = compile_tiny_host_bin(os.path.join(model_stage, "zig-out/bin/pkg-model-cli"))
+        model_tar = os.path.join(work, f"pkg-model-0.1.0-{host_plat}.tar.gz")
+        run_cmd(["tar", "-C", model_stage, "-czf", model_tar, "quickpack.yaml", "LICENSE", "zig-out/bin/pkg-model-cli"])
+        Path(model_tar + ".meta.json").write_text(json.dumps(pb_meta | {
+            "binaries": [{"path": "zig-out/bin/pkg-model-cli", "sha256": model_sha}],
+            "abi": {"engine_abi": 2, "model_abi": 3},
+        }))
+        run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-model", "--asset", model_tar], cwd=repo_dir, env=base_env)
+
+        library = "github:demo/monorepo//packages/pkg-prebuilt@^0.1.0"
+        for case, spec, folder in (("model", "github:demo/monorepo//packages/pkg-model@^0.1.0", "models/pkg-model"),
+                                   ("library", library, "libs/pkg-prebuilt")):
+            project, said = add_alone(case, spec, t14_env)
+            assert said.count("ready-built for ") == 1 and "building from source" not in said, f"{case}:\n{said}"
+            assert os.path.isdir(os.path.join(project, ".quickpack", folder, "zig-out/bin")), said
+        _, said = add_alone("unknown-publisher", library, d2_env)
+        assert said.count("third-party ready-built package has no trusted publisher key") == 1 and "ready-built for " not in said, said
+        print("PASS T32: qpk add says once what it takes for this machine, also for a model")
+
         # T15d: Known publisher tampered sig AND wrong-key sig BOTH fail closed for BOTH
         # ready-built AND `--from-source` (naming both fingerprints and `qpk trust remove`).
         consumer_bad_sig = os.path.join(work, "consumer-t15-badsig")
@@ -2282,6 +2325,8 @@ def main():
             nm_env["QUICKPACK_HOME"] = os.path.join(work, "t15-nomatch-qpk-home")
             r_nm = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_nomatch, env=nm_env)
             assert "no ready-built package for this machine: building from source" in r_nm.stderr, r_nm.stderr
+            _, said = add_alone("no-match", library, t14_env)
+            assert said.count("no ready-built package for this machine: building from source") == 1 and "ready-built for " not in said, said
             # Cross-machine lock identity (D3): Device C's lock (no matching prebuilt) MUST be
             # byte-identical to Device A's lock (prebuilt selected), including `archive_kind: prebuilt`
             # and `resolution:` digest, and BOTH must refuse `--from-source` identically!
