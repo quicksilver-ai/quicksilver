@@ -1636,7 +1636,7 @@ test "quickpack.transitive: two packages of one kind whose names differ only in 
     }
 
     const Run = struct {
-        fn install(dir: []const u8, comptime deps: []const u8, lf: *manifest.Lockfile, filter: []const []const u8) !usize {
+        fn install(dir: []const u8, comptime deps: []const u8, lf: *manifest.Lockfile, filter: []const []const u8, locked: ?[64]u8) !usize {
             const a = std.testing.allocator;
             const yaml = try std.mem.replaceOwned(u8, a, "package:\n  name: app\n  version: 0.1.0\n" ++ deps, "ROOT", dir);
             defer a.free(yaml);
@@ -1647,6 +1647,8 @@ test "quickpack.transitive: two packages of one kind whose names differ only in 
             return fetcher.installManifestDeps(a, std.testing.io, &m, lf, filter, "metal", .{
                 .target_triple = .{ .backend = "metal", .os = "macos", .arch = "arm64" },
                 .store_root = store_root,
+                .allow_resolution = locked == null,
+                .expected_fingerprint = locked,
             });
         }
     };
@@ -1654,22 +1656,38 @@ test "quickpack.transitive: two packages of one kind whose names differ only in 
     const Table = "  Table:\n    source: path\n    path: ROOT/table\n";
     const upper = "  upper:\n    source: path\n    path: ROOT/upper\n";
     const lower = "  lower:\n    source: path\n    path: ROOT/lower\n";
-    inline for (.{ table ++ upper,upper ++ table, upper ++ lower, lower ++ upper }) |deps| {
+    inline for (.{ table ++ upper, upper ++ table, upper ++ lower, lower ++ upper }) |deps| {
         var lf = manifest.Lockfile.init(alloc);
         defer lf.deinit();
-        try std.testing.expectError(error.DuplicateDependency, Run.install(root, "libs:\n" ++ deps, &lf, &.{}));
+        try std.testing.expectError(error.DuplicateDependency, Run.install(root, "libs:\n" ++ deps, &lf, &.{}, null));
     }
+
+    // A lock that holds such a pair, installed as it is.
+    var pair = manifest.Lockfile.init(alloc);
+    defer pair.deinit();
+    var other = manifest.Lockfile.init(alloc);
+    defer other.deinit();
+    _ = try Run.install(root, "libs:\n" ++ upper, &pair, &.{}, null);
+    _ = try Run.install(root, "libs:\n" ++ lower, &other, &.{}, null);
+    for (other.sections.items[0].entries.items) |*e| {
+        try pair.sections.items[0].entries.ensureUnusedCapacity(alloc, 1);
+        pair.sections.items[0].entries.appendAssumeCapacity(try e.clone(alloc));
+    }
+    try std.testing.expect(pair.sections.items[0].findEntry("table") != null and pair.sections.items[0].findEntry("Table") != null);
+    try std.testing.expectError(error.DuplicateDependency, Run.install(root, "libs:\n" ++ upper ++ lower, &pair, &.{}, @splat('0')));
+    // The same lock, asked for one of the two only.
+    try std.testing.expectEqual(@as(usize, 2), try Run.install(root, "libs:\n" ++ upper, &pair, &.{}, @splat('0')));
 
     // Each kind has its own folder.
     var kinds = manifest.Lockfile.init(alloc);
     defer kinds.deinit();
-    try std.testing.expectEqual(@as(usize, 3), try Run.install(root, "libs:\n" ++ upper ++ "assets:\n" ++ table, &kinds, &.{}));
+    try std.testing.expectEqual(@as(usize, 3), try Run.install(root, "libs:\n" ++ upper ++ "assets:\n" ++ table, &kinds, &.{}, null));
 
     // A name changed by hand, and only that package installed: the old name leaves the lock.
     var renamed = manifest.Lockfile.init(alloc);
     defer renamed.deinit();
-    _ = try Run.install(root, "libs:\n" ++ table, &renamed, &.{});
-    _ = try Run.install(root, "libs:\n" ++ Table, &renamed, &.{"Table"});
+    _ = try Run.install(root, "libs:\n" ++ table, &renamed, &.{}, null);
+    _ = try Run.install(root, "libs:\n" ++ Table, &renamed, &.{"Table"}, null);
     try std.testing.expect(renamed.sections.items[0].findEntry("Table") != null);
     try std.testing.expect(renamed.sections.items[0].findEntry("table") == null);
 }
