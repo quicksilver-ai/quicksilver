@@ -401,19 +401,18 @@ const Worker = struct {
             set.recipes.len, with_options, self.args.backend, ignored.items,
         });
     }
+
+    fn checkAll(self: *Worker) !void {
+        const schema = try self.checkLibrary();
+        try self.checkRecipes(if (schema) |*s| s else null);
+    }
 };
 
-/// Runs every check and writes one line for each to `out`.
+/// Runs every check and writes one line for each to `out`, after `started` and, for an error, before `stopped`.
 fn runChecks(io: std.Io, arena: Allocator, args: WorkerArgs, out: *std.Io.Writer) !void {
     var worker: Worker = .{ .arena = arena, .io = io, .args = args, .out = out };
-    const schema = try worker.checkLibrary();
-    try worker.checkRecipes(if (schema) |*s| s else null);
-}
-
-/// `runChecks` between `started` and, for an error, `stopped`.
-fn writeChecks(io: std.Io, arena: Allocator, args: WorkerArgs, out: *std.Io.Writer) !void {
     try writeLine(out, .started);
-    runChecks(io, arena, args, out) catch |err| {
+    worker.checkAll() catch |err| {
         try writeLine(out, .stopped);
         return err;
     };
@@ -430,7 +429,7 @@ pub fn runWorker(io: std.Io, arena: Allocator, args: WorkerArgs) noreturn {
 
     var buf: [4096]u8 = undefined;
     var out = fsopen.asInheritFile(report_fd).writerStreaming(io, &buf);
-    writeChecks(io, arena, args, &out.interface) catch |err| {
+    runChecks(io, arena, args, &out.interface) catch |err| {
         std.debug.print("qsrv check-abi: the checks stopped ({s})\n", .{@errorName(err)});
         std.c._exit(1);
     };
@@ -502,9 +501,13 @@ test "error-path: runChecks, writeReport" {
             const arena = arena_state.allocator();
             var buf: [16 * 1024]u8 = undefined;
             var out = std.Io.Writer.fixed(&buf);
-            try runChecks(std.testing.io, arena, worker_args, &out);
             // Memory that ran out is an error of the run, never a failed check of the plugin.
-            try std.testing.expectEqual(std.enums.values(Id).len, std.mem.count(u8, out.buffered(), "\n"));
+            runChecks(std.testing.io, arena, worker_args, &out) catch |err| {
+                try std.testing.expect(std.mem.endsWith(u8, out.buffered(), "\n{\"stopped\":{}}\n"));
+                return err;
+            };
+            try std.testing.expect(std.mem.startsWith(u8, out.buffered(), "{\"started\":{}}\n"));
+            try std.testing.expectEqual(1 + std.enums.values(Id).len, std.mem.count(u8, out.buffered(), "\n"));
             try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "\"fail\"") == null);
 
             const report: Report = .{ .library = "lib\n.so", .abi = "v2", .ok = false, .checks = &.{
@@ -542,7 +545,7 @@ test "a child that ends before it has started is no failed check" {
 test "error-path: readChecks" {
     const line = "{\"started\":{}}\n{\"checked\":{\"check\":{\"id\":\"load\",\"status\":\"pass\",\"detail\":\"a\\nb\"},\"abi\":\"v2\"}}\n";
     const Case = struct { text: []const u8, checks: usize, want: enum { ended, timed_out, stopped }, close: bool };
-    for ([_]Case{
+    const cases = [_]Case{
         .{ .text = line, .checks = 1, .want = .ended, .close = true },
         .{ .text = line, .checks = 1, .want = .timed_out, .close = false },
         .{ .text = line ++ "{\"stopped\":{}}\n", .checks = 1, .want = .stopped, .close = false },
@@ -551,11 +554,12 @@ test "error-path: readChecks" {
         .{ .text = line ++ line, .checks = 1, .want = .ended, .close = false },
         // The end of the line is missing.
         .{ .text = line[0 .. line.len - 1], .checks = 0, .want = .ended, .close = true },
-    }) |case| {
-        _ = try @import("qsgate").run(struct {
-            fn go(a: Allocator, c: Case) !void {
-                var arena_state = std.heap.ArenaAllocator.init(a);
-                defer arena_state.deinit();
+    };
+    _ = try @import("qsgate").run(struct {
+        fn go(a: Allocator, all: []const Case) !void {
+            var arena_state = std.heap.ArenaAllocator.init(a);
+            defer arena_state.deinit();
+            for (all) |c| {
                 var fds: [2]std.posix.fd_t = undefined;
                 try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
                 defer _ = std.c.close(fds[0]);
@@ -567,7 +571,10 @@ test "error-path: readChecks" {
                 try std.testing.expectEqual(@as(isize, @intCast(c.text.len)), written);
 
                 const read = readChecks(std.testing.io, arena_state.allocator(), fds[0], 0) catch |err| switch (err) {
-                    error.ChecksStopped => return std.testing.expect(c.want == .stopped),
+                    error.ChecksStopped => {
+                        try std.testing.expect(c.want == .stopped);
+                        continue;
+                    },
                     else => return err,
                 };
                 try std.testing.expect(c.want != .stopped and read.started);
@@ -575,15 +582,6 @@ test "error-path: readChecks" {
                 try std.testing.expectEqual(c.checks, read.checks.items.len);
                 if (c.checks > 0) try std.testing.expectEqualStrings("a\nb", read.checks.items[0].detail);
             }
-        }.go, .{case});
-    }
-}
-
-test "error-path: writeChecks" {
-    var none = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    const args: WorkerArgs = .{ .library = "lib.so", .package_dir = "", .backend = "", .empty_dir = "" };
-    var buf: [64]u8 = undefined;
-    var out = std.Io.Writer.fixed(&buf);
-    try std.testing.expectError(error.OutOfMemory, writeChecks(std.testing.io, none.allocator(), args, &out));
-    try std.testing.expectEqualStrings("{\"started\":{}}\n{\"stopped\":{}}\n", out.buffered());
+        }
+    }.go, .{@as([]const Case, &cases)});
 }
