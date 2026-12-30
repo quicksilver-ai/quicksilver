@@ -845,11 +845,14 @@ test "a stop signal while qpk ends a silent git stops qpk, without a second try"
 
 test "git that still moves has no limit, and git that got no data, or got it too slowly, has a second try" {
     // The shell text of a stand-in for git, how often it must run, and whether the command must fail.
-    const cases = [_]struct { body: []const u8, runs: usize, fails: ?tools.Error = null, ticks: bool = false }{
+    const id = "0123456789abcdef0123456789abcdef01234567";
+    const cases = [_]struct { body: []const u8, runs: usize, fails: ?tools.Error = null, ticks: bool = false, ids: []const []const u8 = &.{} }{
         // Progress, and a pack that grows without a word.
         .{ .body = "while read i && [ $i != end ]; do printf 'Receiving %s\\r' $i >&2; done <> ticks", .runs = 1, .ticks = true },
         .{ .body = "while read i && [ $i != end ]; do echo x >> .git/objects/pack/tmp_pack; done <> ticks", .runs = 1, .ticks = true },
         .{ .body = "[ $try = 2 ] || read x <> ticks", .runs = 2 },
+        // The second try gets the ids again.
+        .{ .body = "[ $(grep -c '^" ++ id ++ "$') = 2 ] && [ $try = 2 ] || read x <> ticks", .runs = 2, .ids = &.{ id, id } },
         // The texts of git for a fetch and for a lookup. The second try accepts a slower line.
         .{ .body = "[ $GIT_HTTP_LOW_SPEED_LIMIT = 1024 ] || { echo 'error: RPC failed; curl 28 Operation too slow. Less than 16384 bytes/sec transferred the last 60 seconds' >&2; exit 128; }", .runs = 2 },
         .{ .body = "echo \"fatal: unable to access 'x': Operation too slow. Less than 1024 bytes/sec\" >&2; exit 128", .runs = 2, .fails = error.Stalled },
@@ -882,6 +885,7 @@ test "git that still moves has no limit, and git that got no data, or got it too
         const result = tools.runVoid(alloc, io, .git_untrusted_fetch, .{
             .git_dir = root,
             .git_args = &.{ "--literal-pathspecs", "fetch", "origin" },
+            .fetch_ids = case.ids,
             .env_lookup = tools.EnvLookup.fromMap(&env_map),
             .test_stall_ms = 2000,
             .test_stall_gate = &git.started,

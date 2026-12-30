@@ -57,7 +57,7 @@ def end_in_one_line(kind, exc, trace):
     os._exit(status)
 sys.excepthook = end_in_one_line
 
-parser =argparse.ArgumentParser(allow_abbrev=False)
+parser = argparse.ArgumentParser(allow_abbrev=False)
 parser.add_argument('--version')
 parser.add_argument('--release-dir', type=Path)
 parser.add_argument('--from-source', action='store_true')
@@ -713,17 +713,24 @@ def stage_dir():
         raise SystemExit(
             f'install-qpk.sh: cannot stage installation in {dest}: {exc.strerror or exc}'
         ) from None
+    installed = False
     try:
         yield tmp.name
+        installed = True
     finally:
         in_use.close()
         try:
             tmp.cleanup()
         except OSError as exc:
-            late_notes.append(
+            note = (
                 f'qpk: note: could not remove the temporary folder ({exc.strerror or exc}); '
                 f'to repair, run: rm -rf {sh_single_quote(tmp.name)}'
             )
+            if installed:
+                late_notes.append(note)
+            else:
+                # An install that stops here does not reach the end, where late_notes are shown.
+                print(note, file=sys.stderr, flush=True)
 
 def activate():
     # Serialize writers under .qpk-install.lock, recover any interrupted journal,

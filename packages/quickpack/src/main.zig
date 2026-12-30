@@ -112,25 +112,27 @@ const Ctx = struct {
 const Handler = *const fn (*Ctx, *const cli_args.Parsed) anyerror!void;
 
 fn parseManifestText(allocator: std.mem.Allocator, text: []const u8) !manifest.Manifest {
-    return manifest.Manifest.parseFromYaml(allocator, text) catch |err| {
+    var where: qsyaml.Diagnostic = .{};
+    return manifest.Manifest.parseFromYamlAt(allocator, text, &where) catch |err| {
+        const place: manifest.ManifestPlace = .{ .at = &where };
         if (err == error.UnsupportedBackendRdna) {
-            std.debug.print("qpk: AMD backends are excluded from this release\n", .{});
+            std.debug.print("qpk: AMD backends are excluded from this release{f}\n", .{place});
         } else if (err == error.InvalidSubdir) {
-            std.debug.print("qpk: invalid monorepo 'subdir' path in '{s}' (traversal, absolute path, backslash, NUL, or .git rejected)\n", .{manifest.MANIFEST_FILE});
+            std.debug.print("qpk: invalid monorepo 'subdir' path in '{s}' (traversal, absolute path, backslash, NUL, or .git rejected){f}\n", .{ manifest.MANIFEST_FILE, place });
         } else if (err == error.InvalidKind) {
-            std.debug.print("qpk: backend:* shorthand in '{s}' requires kind: backend\n", .{manifest.MANIFEST_FILE});
+            std.debug.print("qpk: backend:* shorthand in '{s}' requires kind: backend{f}\n", .{ manifest.MANIFEST_FILE, place });
         } else if (err == error.InvalidVersion) {
-            std.debug.print("qpk: invalid SemVer version range in '{s}'\n", .{manifest.MANIFEST_FILE});
+            std.debug.print("qpk: invalid SemVer version range in '{s}'{f}\n", .{ manifest.MANIFEST_FILE, place });
         } else if (err == error.InvalidAdapter) {
-            std.debug.print("qpk: invalid package 'adapter:' configuration in '{s}'\n", .{manifest.MANIFEST_FILE});
+            std.debug.print("qpk: invalid package 'adapter:' configuration in '{s}'{f}\n", .{ manifest.MANIFEST_FILE, place });
         } else if (err == error.InvalidLicensePolicy) {
-            std.debug.print("qpk: invalid 'licenses:' policy in '{s}'\n", .{manifest.MANIFEST_FILE});
+            std.debug.print("qpk: invalid 'licenses:' policy in '{s}'{f}\n", .{ manifest.MANIFEST_FILE, place });
         } else if (err == error.InvalidPatch) {
-            std.debug.print("qpk: invalid 'patches:' entry in '{s}'\n", .{manifest.MANIFEST_FILE});
+            std.debug.print("qpk: invalid 'patches:' entry in '{s}'{f}\n", .{ manifest.MANIFEST_FILE, place });
         } else if (err == error.InvalidLimits) {
-            std.debug.print("qpk: invalid 'limits:' entry in '{s}' (expected positive integer 'entries' and/or 'bytes')\n", .{manifest.MANIFEST_FILE});
+            std.debug.print("qpk: invalid 'limits:' entry in '{s}' (expected positive integer 'entries' and/or 'bytes'){f}\n", .{ manifest.MANIFEST_FILE, place });
         } else {
-            std.debug.print("qpk: malformed '{s}': {s}\n", .{ manifest.MANIFEST_FILE, @errorName(err) });
+            std.debug.print("qpk: malformed '{s}': {s}{f}\n", .{ manifest.MANIFEST_FILE, @errorName(err), place });
         }
         return err;
     };

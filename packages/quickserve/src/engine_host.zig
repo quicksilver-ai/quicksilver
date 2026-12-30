@@ -862,7 +862,8 @@ pub const EngineHost = struct {
         return openLibraryInSlot(allocator, library, cfg, created_unix, out_verdict, null, null);
     }
 
-    /// Open an engine from a library that `EngineLibrary.load` returned. Call it once per library.
+    /// Open an engine from a library that `EngineLibrary.load` returned. If it fails before any plugin code has run,
+    /// it closes the library. So call it again only for a library whose engine table was read without an error.
     pub fn openLibrary(
         allocator: Allocator,
         library: EngineLibrary,

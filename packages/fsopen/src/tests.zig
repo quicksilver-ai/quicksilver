@@ -782,15 +782,16 @@ test "fsopen (#909): sync, rename, exchange, makeTempDir, symlink, unlink, chmod
     const c_abs = try std.fmt.allocPrint(a, "{s}/c.txt", .{root});
     defer a.free(c_abs);
     try fsopen.chmodAtZ(root_dir.fd, "c.txt", 0o600);
-    try std.testing.expect(!fsopen.isExecutableFile(a, c_abs));
+    try std.testing.expect(!try fsopen.isExecutableFile(a, c_abs));
     try fsopen.chmodAtZ(root_dir.fd, "c.txt", 0o700);
-    try std.testing.expect(fsopen.isExecutableFile(a, c_abs));
-    try std.testing.expect(!fsopen.isExecutableFile(a, root));
+    try std.testing.expect(try fsopen.isExecutableFile(a, c_abs));
+    try std.testing.expect(!try fsopen.isExecutableFile(a, root));
+    try std.testing.expectError(error.OutOfMemory, fsopen.isExecutableFile(std.testing.failing_allocator, c_abs));
 
     var c_file = try fsopen.openFile(a, root_dir.fd, "c.txt", .{ .source = .project, .max_bytes = 64 });
     defer c_file.close();
     try fsopen.chmodFd(c_file.fd, 0o644);
-    try std.testing.expect(!fsopen.isExecutableFile(a, c_abs));
+    try std.testing.expect(!try fsopen.isExecutableFile(a, c_abs));
 
     // changeDirFd round-trip
     const canon_root = try fsopen.canonicalPath(a, root);

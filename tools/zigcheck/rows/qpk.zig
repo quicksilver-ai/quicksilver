@@ -21,6 +21,7 @@ pub const rows = [_]Row{
                     "sparse-checkout",
                     "update-ref",
                     "ls-tree",
+                    "rev-list",
                 },
                 .verify_owners = &.{
                     .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "verifyCheckout" },
