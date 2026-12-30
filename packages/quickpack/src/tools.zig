@@ -1202,7 +1202,7 @@ fn buildChildEnv(
 /// allowlisted/test PATH rather than mutating or consulting the ambient process PATH.
 fn resolveExecutableAlloc(allocator: Allocator, tool: []const u8, path_env: []const u8) Error![]u8 {
     if (std.mem.indexOfScalar(u8, tool, '/') != null) {
-        if (!fsopen.isExecutableFile(allocator, tool)) return Error.ToolNotFound;
+        if (!try fsopen.isExecutableFile(allocator, tool)) return Error.ToolNotFound;
         return try allocator.dupe(u8, tool);
     }
     var it = std.mem.splitScalar(u8, path_env, ':');
@@ -1210,7 +1210,7 @@ fn resolveExecutableAlloc(allocator: Allocator, tool: []const u8, path_env: []co
         if (dir.len == 0) continue;
         const candidate = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, tool });
         defer allocator.free(candidate);
-        if (fsopen.isExecutableFile(allocator, candidate)) {
+        if (try fsopen.isExecutableFile(allocator, candidate)) {
             return try allocator.dupe(u8, candidate);
         }
     }
@@ -1236,7 +1236,7 @@ pub fn isToolAvailable(allocator: Allocator, purpose: Purpose, env_lookup: EnvLo
         if (dir.len == 0) continue;
         const candidate = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, tool });
         defer allocator.free(candidate);
-        if (fsopen.isExecutableFile(allocator, candidate)) return true;
+        if (try fsopen.isExecutableFile(allocator, candidate)) return true;
     }
     return false;
 }
@@ -1787,7 +1787,7 @@ pub fn openBatch(allocator: Allocator, io: std.Io, comptime purpose: Purpose, ar
             if (args.cwd == .path) {
                 const rel_check = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ args.cwd.path, effective_tool });
                 defer allocator.free(rel_check);
-                if (!fsopen.isExecutableFile(allocator, rel_check)) return Error.ToolNotFound;
+                if (!try fsopen.isExecutableFile(allocator, rel_check)) return Error.ToolNotFound;
                 break :blk_exe try allocator.dupe(u8, effective_tool);
             }
         }
@@ -1877,7 +1877,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
             if (args.cwd == .path) {
                 const rel_check = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ args.cwd.path, effective_tool });
                 defer allocator.free(rel_check);
-                if (!fsopen.isExecutableFile(allocator, rel_check)) return Error.ToolNotFound;
+                if (!try fsopen.isExecutableFile(allocator, rel_check)) return Error.ToolNotFound;
                 break :blk_exe try allocator.dupe(u8, effective_tool);
             }
         }
