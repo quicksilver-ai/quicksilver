@@ -3399,8 +3399,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "raw_encoder_vtable", .module = core.raw_encoder_vtable },
             .{ .name = "backend_plugin_export", .module = core.backend_plugin_export_test },
-            .{ .name = "quickweights", .module = qw_test_pkg_mod },
-            .{ .name = "fsopen", .module = fsopen_mod },
         },
     });
     const mem_diag_probe_exe = b.addExecutable(.{
@@ -3547,11 +3545,26 @@ pub fn build(b: *std.Build) void {
     // The tests inside the package files (the Safetensors loader).
     const run_qw_unit = b.addRunArtifact(addQsTest(b, "quickweights-unit-test", qw_test_pkg_mod, filters));
     test_step.dependOn(&run_qw_unit.step);
+    const qw_core_tests = addQsTest(b, "quickweights-core-test", b.createModule(.{
+        .root_source_file = b.path("packages/quickweights/test/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "quickweights", .module = qw_test_pkg_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
+        },
+    }), filters);
+    const run_qw_core = b.addRunArtifact(qw_core_tests);
+    run_qw_core.has_side_effects = true;
+    test_step.dependOn(&run_qw_core.step);
     const qw_neg_step = addQuickweightsNegChecks(b, qw_host_mod, optimize);
     test_step.dependOn(qw_neg_step);
     const qw_step = b.step("quickweights-test", "Run quickweights typed layout, SafeTensors transform, BufferPlan, and compile-fail tests");
     qw_step.dependOn(&run_qw.step);
     qw_step.dependOn(&run_qw_unit.step);
+    qw_step.dependOn(&run_qw_core.step);
     qw_step.dependOn(qw_neg_step);
 
     const qllm_suite_mod = b.createModule(.{
@@ -3777,6 +3790,7 @@ pub fn build(b: *std.Build) void {
     qs_test_step.dependOn(op_contract_neg_step);
     qs_test_step.dependOn(&run_qw.step);
     qs_test_step.dependOn(&run_qw_unit.step);
+    qs_test_step.dependOn(&run_qw_core.step);
     qs_test_step.dependOn(qw_neg_step);
     qs_test_step.dependOn(&run_qllm.step);
     qs_test_step.dependOn(&run_qmlx.step);
@@ -3786,7 +3800,7 @@ pub fn build(b: *std.Build) void {
     qs_test_step.dependOn(zc_step);
 
     const registry_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/registry_lifecycle_tests.zig"),
+        .root_source_file = b.path("packages/quickweights/test/registry_lifecycle_tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -3830,7 +3844,7 @@ pub fn build(b: *std.Build) void {
     const ops_host_tsan_mod = b.createModule(opsHostOptions(b, core_tsan, qs_tsan_mod, target, optimize, true));
     const qmlx_tsan_mod = b.createModule(quickmlxOptions(b, core_tsan, qs_tsan_mod, ops_host_tsan_mod, target, optimize, true));
     const registry_tsan_mod = b.createModule(.{
-        .root_source_file = b.path("src/registry_lifecycle_tests.zig"),
+        .root_source_file = b.path("packages/quickweights/test/registry_lifecycle_tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -5777,7 +5791,7 @@ pub fn build(b: *std.Build) void {
         run_fc_aot.addArg("--probe-file");
         run_fc_aot.addFileArg(core.precompile_probe_record.?);
         run_fc_aot.addArg("--test-unit");
-        run_fc_aot.addPrefixedFileArg("fc_probe.metal:fast:metal3_2:", b.path("src/gpu_tests/fixtures/fc_probe.metal"));
+        run_fc_aot.addPrefixedFileArg("fc_probe.metal:fast:metal3_2:", b.path("packages/quickgroup-catalog/test/gpu/fixtures/fc_probe.metal"));
         break :blk b.createModule(.{
             .root_source_file = fc_out_dir.path(b, "precompiled_metallibs.zig"),
             .target = target,
@@ -6047,7 +6061,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     const ext_cabi_tests_mod = b.createModule(.{
-        .root_source_file = b.path("src/ext_cabi_tests.zig"),
+        .root_source_file = b.path("packages/quickmlx/test/ext_cabi_tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -6255,6 +6269,7 @@ pub fn build(b: *std.Build) void {
         // proving exp/sin/log/__mulsc3 resolve to Apple libSystem identically to libquicksilver.dylib).
         const audited_test_bins = [_]*std.Build.Step.Compile{
             cpu_tests,
+            qw_core_tests,
             core_unit_tests,
             qmlx_unit_tests,
             qmlx_suite_tests,
@@ -6796,7 +6811,7 @@ pub fn build(b: *std.Build) void {
             },
         };
         const lo_mod = b.createModule(.{
-            .root_source_file = b.path("src/env_load_order_test.zig"),
+            .root_source_file = b.path("packages/quickmlx/test/env_load_order_test.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
@@ -6873,7 +6888,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     const metal_plugin_e2e_mod = b.createModule(.{
-        .root_source_file = b.path("src/metal_plugin_e2e_test.zig"),
+        .root_source_file = b.path("packages/quickmlx/test/metal_plugin_e2e_test.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,

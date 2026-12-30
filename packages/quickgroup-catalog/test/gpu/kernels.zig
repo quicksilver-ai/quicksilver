@@ -1,5 +1,4 @@
 //! Kernel bundles, precompiled metallibs and math modes. The kernels of a group are tested in packages/groups/<group>/test/gpu/.
-//! New tests go in the matching src/gpu_tests/<area>.zig file.
 
 const std = @import("std");
 const qs = @import("quicksilver");

@@ -6596,11 +6596,6 @@ test "replay: binding-metadata P-W1a/P-W1b resolvePatch, Moves exact span parity
     }
 }
 
-test {
-    _ = @import("pagesize_slice_b_tests.zig");
-    _ = @import("memory_budget_owner_tests.zig");
-}
-
 test "#1514 MemPool.acquireExact: page-exact sizing, exact mark, ledger/residency, backpressure, wide bypass, and first-free release" {
     const FakeExact = struct {
         var dev_raw: u8 = 0;

@@ -553,7 +553,7 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertEqual(qpk["parity_scope"], "scoped")
         self.assertEqual(qpk["parity_exports"], [])
         self.assertEqual(qpk["gpu_test_scope"], "scoped")
-        self.assertEqual(qpk["gpu_test_filters"], ["src.gpu_tests.device_nax.test."])
+        self.assertEqual(qpk["gpu_test_filters"], ["packages.groups.ops.test.gpu.device_nax.test."])
 
         # SDPA kernel PR -> scoped to SDPA exports + SDPA GPU filters.
         sdpa = self._decide(["packages/groups/ops/kernels/qs_mlx_steel_attention_nax.metal", "packages/groups/ops/src/mlx_nax_sdpa.zig"])
