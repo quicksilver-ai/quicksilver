@@ -1,5 +1,4 @@
 //! Command buffers and graphs (ReplayGraph, barriers, #481/#392 checks).
-//! New tests go in the matching src/gpu_tests/<area>.zig file.
 
 const std = @import("std");
 const qs = @import("quicksilver");

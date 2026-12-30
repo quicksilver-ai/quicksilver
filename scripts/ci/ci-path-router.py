@@ -40,7 +40,7 @@ SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp"})
 GENERIC_DOC_BASENAMES = frozenset({"README.md", "SKILL.md", "NOTICE"})
-SMOKE_GPU_FILTER = "src.gpu_tests.device_nax.test."
+SMOKE_GPU_FILTER = "packages.groups.ops.test.gpu.device_nax.test."
 MAX_EXPLICIT_PARITY_ROWS = 200
 
 # ---- Operation families: single owner of exports and GPU test filters per family. ----
@@ -353,7 +353,7 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
             "packages.groups.common.test.gpu.smoke.test.",
             "packages.groups.formats.test.gpu.formats.test.",
             "packages.groups.llm.test.gpu.argmax_partials.test.",
-            "src.gpu_tests.kernels.test.",
+            "packages.quickgroup-catalog.test.gpu.kernels.test.",
         ),
     },
     "host_f64_io": {
@@ -500,7 +500,7 @@ OP_ZIG_EXACT: dict[str, tuple[str, ...]] = {
 # GPU test files -> direct GPU filter (no extra parity exports beyond smoke).
 GPU_TEST_FILE_MAP: dict[str, str] = {
     "packages/quickmlx/test/gpu/codec_edge_red.zig": "packages.quickmlx.test.gpu.codec_edge_red.test.",
-    "src/gpu_tests/device_nax.zig": "src.gpu_tests.device_nax.test.",
+    "packages/groups/ops/test/gpu/device_nax.zig": "packages.groups.ops.test.gpu.device_nax.test.",
     "packages/groups/common/test/gpu/owners.zig": "packages.groups.common.test.gpu.owners.test.",
     "packages/groups/common/test/gpu/smoke.zig": "packages.groups.common.test.gpu.smoke.test.",
     "packages/groups/elem/test/gpu/gather_mm.zig": "packages.groups.elem.test.gpu.gather_mm.test.",
@@ -522,12 +522,12 @@ GPU_TEST_FILE_MAP: dict[str, str] = {
     "packages/groups/ops/test/gpu/ops_mlx_parity.zig": "packages.groups.ops.test.gpu.ops_mlx_parity.test.",
     "packages/groups/ops/test/gpu/sdpa.zig": "packages.groups.ops.test.gpu.sdpa.test.",
     "packages/quickmlx/test/gpu/fusion_mlx.zig":"packages.quickmlx.test.gpu.fusion_mlx.test.",
-    "src/gpu_tests/kernels.zig": "src.gpu_tests.kernels.test.",
+    "packages/quickgroup-catalog/test/gpu/kernels.zig": "packages.quickgroup-catalog.test.gpu.kernels.test.",
     "packages/quickmlx/test/gpu/mlx_compat.zig": "packages.quickmlx.test.gpu.mlx_compat.test.",
     "packages/quickmlx/test/gpu/mxfp.zig": "packages.quickmlx.test.gpu.mxfp.test.",
     "packages/quickmlx/test/gpu/nax_mxfp_codecs_parity.zig": "packages.quickmlx.test.gpu.nax_mxfp_codecs_parity.test.",
     "src/gpu_tests/residency.zig": "src.gpu_tests.residency.test.",
-    "src/gpu_tests/runtime.zig": "src.gpu_tests.runtime.test.",
+    "packages/quickllm/test/gpu/runtime.zig": "packages.quickllm.test.gpu.runtime.test.",
     "packages/quickmlx/test/gpu/device_info.zig": "packages.quickmlx.test.gpu.device_info.test.",
     "packages/quickmlx/test/gpu/kernels.zig": "packages.quickmlx.test.gpu.kernels.test.",
     "packages/quickmlx/test/gpu/residency.zig": "packages.quickmlx.test.gpu.residency.test.",
@@ -603,12 +603,9 @@ NON_GPU_GLOBS: tuple[str, ...] = (
     "src/op_contract_tests.zig",
     "src/tests.zig",
     "tests/abi_facts_tests.zig",
-    "src/ext_cabi_tests.zig",
-    "src/env_load_order_test.zig",
-    "src/memory_budget_owner_tests.zig",
-    "src/pagesize_slice_b_tests.zig",
-    "src/registry_lifecycle_tests.zig",
     "src/residency_hold_tests.zig",
+    "packages/quickmlx/test/env_load_order_test.zig",
+    "packages/quickmlx/test/ext_cabi_tests.zig",
     "packages/quickmlx/test/op_contract_tests.zig",
     "packages/quickmlx/test/residency_hold_tests.zig",
     "packages/quickmlx/test/slice_a_epoch_tests.zig",
@@ -1753,6 +1750,8 @@ LINUX_GPU_OP_ONLY_GLOBS: tuple[str, ...] = (
     "packages/quickgroup-catalog/src/metal_units.zig",
     "packages/quickgroup-catalog/src/llm_linear_kernels.zig",
     "src/gpu_tests/**",
+    "packages/quickgroup-catalog/test/gpu/**",
+    "packages/quickllm/test/gpu/**",
     "packages/quickmlx/test/gpu/**",
     "packages/quickmlx/src/stock_*.zig",
     "packages/quickmlx/src/host_f64_ops.*",
