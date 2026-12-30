@@ -3,8 +3,8 @@ name: Release Quickpack
 # one commit. It has no signing key and publishes nothing: a maintainer signs and publishes the prepared files
 # of a manual run on main with scripts/publish-qpk-release.sh. scripts/release-qpk-run.py starts such a run.
 #
-# `pack` builds the programs once per host. Every job that tests or publishes them checks its copy against the
-# digests of `pack`. The other jobs run side by side, and `qualify` at the end needs all of them.
+# GitHub often has no Mac for a job, and one missing Mac costs the whole run. So a release needs only two Mac
+# jobs, `stage` and `quickstart`, if the Mac part of `source` is already proven.
 "on":
   push:
     branches: [main]
@@ -48,7 +48,7 @@ jobs:
     permissions: {}
     with:
       lanes: |
-        linux-arm64 linux_arm64 ubuntu-24.04-arm 5
+        linux-arm64 linux_arm64 ubuntu-24.04-arm 2
 
   # Only a manual start, which prepares a release, needs a Mac. A push to main builds the two Linux hosts.
   route-mac:
@@ -57,11 +57,12 @@ jobs:
     permissions: {}
     with:
       lanes: |
-        darwin-arm64 macos_arm64 xcode-27 5
+        darwin-arm64 macos_arm64 xcode-27 2
         quickstart macos_arm64 xcode-27
 
-  # The hosts of the jobs below. `native` and `projects` leave the Mac out if the maintainers' Macs passed
-  # these suites on the same files before the merge (scripts/release-mac-proof.py). Without that proof they run there.
+  # The hosts of `stage` and `source`. A manual run leaves the Mac out of `source` if the maintainers' Macs passed
+  # its suites on the same files before the merge (scripts/release-mac-proof.py). A push to main skips `source` if the
+  # merged pull request passed the whole Linux set on the same files. Without a proof everything runs.
   hosts:
     needs: [route, route-mac]
     if: ${{ !cancelled() && needs.route.result == 'success' && (needs.route-mac.result == 'success' || (needs.route-mac.result == 'skipped' && github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
@@ -69,6 +70,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      actions: read
       statuses: read
     outputs:
       all: ${{ steps.hosts.outputs.all }}
@@ -78,36 +80,45 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 0
       - name: Choose the hosts
         id: hosts
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          MAC_CI: ${{ vars.MAC_CI }}
         run: |
           linux='{"runner":"ubuntu-24.04","target":"linux-x86_64","pin":"QPK_ZIG_LINUX_X64_SHA256"},{"runner":"ubuntu-24.04-arm","target":"linux-arm64","pin":"QPK_ZIG_LINUX_ARM64_SHA256"}'
           all="[$linux]" source="[$linux]" proven=false
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             all="[{\"runner\":\"xcode-27\",\"target\":\"darwin-arm64\",\"pin\":\"QPK_ZIG_MAC_ARM64_SHA256\"},$linux]"
             if python3 scripts/release-mac-proof.py "$GITHUB_SHA"; then proven=true; else source="$all"; fi
+          else
+            python3 -I scripts/ci/ci-path-router.py --event push --ref "$GITHUB_REF" --repo-name "$GITHUB_REPOSITORY" \
+              --check-tested --mac-ci "$MAC_CI" --github-output "$RUNNER_TEMP/plan.txt"
+            if grep -Fxq already_tested=true "$RUNNER_TEMP/plan.txt"; then source='[]'; fi
           fi
           printf '%s\n' "all=$all" "source=$source" "proven=$proven" >> "$GITHUB_OUTPUT"
 
-  pack:
+  # Builds the programs of one host, and tests the packed files there.
+  stage:
     needs: [route, route-mac, hosts]
     if: ${{ !cancelled() && needs.hosts.result == 'success' }}
-    timeout-minutes: 40
+    timeout-minutes: 90
+    # Zig 0.17.1 distribution pins live in scripts/ci/pins.tsv
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.hosts.outputs.all) }}
     runs-on: ${{ fromJSON(needs.route.outputs.routes)[matrix.target] || fromJSON(needs.route-mac.outputs.routes || '{}')[matrix.target] || matrix.runner }}
     env:
+      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-stage-${{ matrix.target }}.tsv
       QS_AOT_CACHE_DIR: "off"
-    # The digests of the files of one host. Each host sets only its own.
+    # The digests of the packed files. Each host sets only its own.
     outputs:
-      darwin-arm64: ${{ steps.digests.outputs.darwin-arm64 }}
-      linux-arm64: ${{ steps.digests.outputs.linux-arm64 }}
-      linux-x86_64: ${{ steps.digests.outputs.linux-x86_64 }}
+      darwin-arm64: ${{ steps.pack.outputs.darwin-arm64 }}
+      linux-arm64: ${{ steps.pack.outputs.linux-arm64 }}
+      linux-x86_64: ${{ steps.pack.outputs.linux-x86_64 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -130,20 +141,57 @@ jobs:
           CONFIGURED_PIN: ${{ vars[matrix.pin] }}
         run: bash scripts/ci/install-zig.sh ${{ matrix.target }}
       - name: Pack qpk and quickdevice, and with that qpk also qsrv
+        id: pack
         run: |
-          packed="$RUNNER_TEMP/packed"
-          mkdir -p "$packed/qpk-${{ matrix.target }}" "$packed/qsrv-${{ matrix.target }}" zig-out/bin
+          version=$(awk '/^  version: / {print $2; exit}' packages/quickpack/quickpack.yaml)
+          echo "QPK_VERSION=$version" >> "$GITHUB_ENV"
           scripts/package-qpk.sh ${{ matrix.target }}
-          cp zig-out/packages/qpk-*-${{ matrix.target }}.tar.gz "$packed/qpk-${{ matrix.target }}/"
-          tar -xzf "$packed/qpk-${{ matrix.target }}"/*.tar.gz -C zig-out/bin
-          scripts/package-qsrv.sh --out-dir "$RUNNER_TEMP/qsrv" ${{ matrix.target }}
-          cp "$RUNNER_TEMP"/qsrv/*.tar.gz "$RUNNER_TEMP"/qsrv/*.tar.gz.meta.json "$packed/qsrv-${{ matrix.target }}/"
-      - name: Record the digests
-        id: digests
-        run: |
-          digests=$(cd "$RUNNER_TEMP/packed" && shasum -a 256 qpk-*/* qsrv-*/*)
+          mkdir -p zig-out/bin
+          tar -xzf "zig-out/packages/qpk-$version-${{ matrix.target }}.tar.gz" -C zig-out/bin
+          scripts/package-qsrv.sh --out-dir "$PWD/zig-out/packages/qsrv" ${{ matrix.target }}
+          packed="$RUNNER_TEMP/packed"
+          mkdir -p "$packed/qpk-${{ matrix.target }}" "$packed/qsrv-${{ matrix.target }}"
+          cp "zig-out/packages/qpk-$version-${{ matrix.target }}.tar.gz" "$packed/qpk-${{ matrix.target }}/"
+          cp zig-out/packages/qsrv/*.tar.gz zig-out/packages/qsrv/*.tar.gz.meta.json "$packed/qsrv-${{ matrix.target }}/"
+          digests=$(cd "$packed" && shasum -a 256 qpk-*/* qsrv-*/*)
           echo "$digests"
           { echo "${{ matrix.target }}<<DIGESTS"; echo "$digests"; echo DIGESTS; } >> "$GITHUB_OUTPUT"
+      # First, because it finds an outdated waiver hash within a minute.
+      - name: Check the source archives of both packages
+        run: |
+          # The files of a manual run get published. The test is strict by itself for a version without a tag.
+          strict=()
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then strict=(--strict); fi
+          scripts/ci/run-test scripts/test-qpk-own-archives.sh "${strict[@]}"
+      - name: Rehearse binary and source installation
+        run: |
+          scripts/ci/run-test scripts/test-qpk-installer.sh "$QPK_VERSION" ${{ matrix.target }}
+      - name: Verify the packaged CLIs in an isolated project
+        run: |
+          mkdir -p "$RUNNER_TEMP/qpk-native-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          cd "$RUNNER_TEMP/qpk-native-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          export QPK_ARCHIVE="$GITHUB_WORKSPACE/zig-out/packages/qpk-$QPK_VERSION-${{ matrix.target }}.tar.gz"
+          tar -xzf "$QPK_ARCHIVE"
+          export QPK="$PWD/qpk" QUICKDEVICE="$PWD/quickdevice"
+          "$GITHUB_WORKSPACE/scripts/ci/run-test" "$GITHUB_WORKSPACE/scripts/test-qpk-acceptance.sh" "$GITHUB_WORKSPACE/acceptance-${{ matrix.target }}"
+          cd "$GITHUB_WORKSPACE"
+          scripts/ci/run-test scripts/test-qpk-receipts.py "$QPK_ARCHIVE" "acceptance-${{ matrix.target }}"
+      - name: Install the packed qsrv with qpk, without a build
+        run: |
+          scripts/ci/run-test scripts/test-qsrv-install.py --archive-dir "$PWD/zig-out/packages/qsrv"
+      - name: Build a project from each qpk init template and serve it with the packed qsrv
+        run: |
+          released=$(mktemp -d "$RUNNER_TEMP/qsrv.XXXXXX")
+          tar -xzf zig-out/packages/qsrv/qsrv-*-${{ matrix.target }}.tar.gz -C "$released"
+          scripts/ci/run-test scripts/test-qpk-init-template.py zig-out/bin/qpk "$released/zig-out/bin/qsrv"
+      - name: Run the release dry run
+        run: |
+          scripts/ci/run-test scripts/test-qpk-release-dry-run.sh "$PWD/zig-out/bin/qpk" "$PWD/zig-out/bin/quickdevice"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: acceptance-${{ matrix.target }}
+          path: acceptance-${{ matrix.target }}
+          if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: qpk-${{ matrix.target }}
@@ -154,99 +202,21 @@ jobs:
           name: qsrv-${{ matrix.target }}
           path: ${{ runner.temp }}/packed/qsrv-${{ matrix.target }}
           if-no-files-found: error
-
-  # Everything that tests the packed files on their own host.
-  packed:
-    needs: [route, route-mac, hosts, pack]
-    if: ${{ !cancelled() && needs.pack.result == 'success' }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.hosts.outputs.all) }}
-    runs-on: ${{ fromJSON(needs.route.outputs.routes)[matrix.target] || fromJSON(needs.route-mac.outputs.routes || '{}')[matrix.target] || matrix.runner }}
-    env:
-      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-packed-${{ matrix.target }}.tsv
-      QS_AOT_CACHE_DIR: "off"
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - name: Resolve pinned Zig cache key
-        id: zig-pin
-        run: |
-          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
-          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
-          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
-          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
-      - name: Cache pinned Zig download
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
-          key: qs-${{ matrix.target }}-zig-${{ steps.zig-pin.outputs.zig_sha }}
-      - name: Install pinned Zig 0.17.1
-        timeout-minutes: 10
-        env:
-          CONFIGURED_PIN: ${{ vars[matrix.pin] }}
-        run: bash scripts/ci/install-zig.sh ${{ matrix.target }}
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          pattern: q*-${{ matrix.target }}
-          path: ${{ runner.temp }}/packed
-      - name: Check the digests and unpack the programs
-        env:
-          DIGESTS: ${{ needs.pack.outputs[matrix.target] }}
-        run: |
-          test -n "$DIGESTS"
-          (cd "$RUNNER_TEMP/packed" && shasum -a 256 -c <<< "$DIGESTS")
-          mkdir -p zig-out/bin zig-out/packages
-          cp "$RUNNER_TEMP/packed/qpk-${{ matrix.target }}"/*.tar.gz zig-out/packages/
-          tar -xzf zig-out/packages/qpk-*-${{ matrix.target }}.tar.gz -C zig-out/bin
-      - name: Rehearse binary and source installation
-        run: |
-          version=$(awk '/^  version: / {print $2; exit}' packages/quickpack/quickpack.yaml)
-          echo "QPK_VERSION=$version" >> "$GITHUB_ENV"
-          scripts/ci/run-test scripts/test-qpk-installer.sh "$version" ${{ matrix.target }}
-      - name: Verify the packaged CLIs in an isolated project
-        run: |
-          mkdir -p "$RUNNER_TEMP/qpk-native-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          cd "$RUNNER_TEMP/qpk-native-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          export QPK_ARCHIVE="$GITHUB_WORKSPACE/zig-out/packages/qpk-$QPK_VERSION-${{ matrix.target }}.tar.gz"
-          tar -xzf "$QPK_ARCHIVE"
-          export QPK="$PWD/qpk" QUICKDEVICE="$PWD/quickdevice"
-          "$GITHUB_WORKSPACE/scripts/ci/run-test" "$GITHUB_WORKSPACE/scripts/test-qpk-acceptance.sh" "$GITHUB_WORKSPACE/acceptance-${{ matrix.target }}"
-          cd "$GITHUB_WORKSPACE"
-          # The files of a manual run get published. The test is strict by itself for a version without a tag.
-          strict=()
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then strict=(--strict); fi
-          scripts/ci/run-test scripts/test-qpk-own-archives.sh "${strict[@]}"
-          scripts/ci/run-test scripts/test-qpk-receipts.py "$QPK_ARCHIVE" "acceptance-${{ matrix.target }}"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: acceptance-${{ matrix.target }}
-          path: acceptance-${{ matrix.target }}
-          if-no-files-found: error
-      - name: Install the packed qsrv with qpk, without a build
-        run: scripts/ci/run-test scripts/test-qsrv-install.py --archive-dir "$RUNNER_TEMP/packed/qsrv-${{ matrix.target }}"
-      - name: Build a project from each qpk init template and serve it with the packed qsrv
-        run: |
-          released=$(mktemp -d "$RUNNER_TEMP/qsrv.XXXXXX")
-          tar -xzf "$RUNNER_TEMP/packed/qsrv-${{ matrix.target }}"/*.tar.gz -C "$released"
-          scripts/ci/run-test scripts/test-qpk-init-template.py zig-out/bin/qpk "$released/zig-out/bin/qsrv"
       - name: Verify gate-runner receipts
-        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:release-qpk.yml:packed --event "${{ github.event_name }}"
+        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:release-qpk.yml:stage --event "${{ github.event_name }}"
 
-  native:
+  # The suites that test the source, not the packed files. Like CI, they use a qpk built from the same commit.
+  source:
     needs: [route, route-mac, hosts]
-    if: ${{ !cancelled() && needs.hosts.result == 'success' }}
-    timeout-minutes: 60
+    if: ${{ !cancelled() && needs.hosts.result == 'success' && needs.hosts.outputs.source != '[]' }}
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.hosts.outputs.source) }}
     runs-on: ${{ fromJSON(needs.route.outputs.routes)[matrix.target] || fromJSON(needs.route-mac.outputs.routes || '{}')[matrix.target] || matrix.runner }}
     env:
-      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-native-${{ matrix.target }}.tsv
+      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-source-${{ matrix.target }}.tsv
       QS_AOT_CACHE_DIR: "off"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -274,112 +244,12 @@ jobs:
           zig build quickpack-test --test-timeout 30m
           zig build quickdevice-test --test-timeout 30m
           scripts/ci/run-test scripts/check-qpk-recovery.sh
-      - name: Verify gate-runner receipts
-        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:release-qpk.yml:native --event "${{ github.event_name }}"
-
-  # The project suites, with the packed programs.
-  projects:
-    needs: [route, route-mac, hosts, pack]
-    if: ${{ !cancelled() && needs.pack.result == 'success' }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.hosts.outputs.source) }}
-    runs-on: ${{ fromJSON(needs.route.outputs.routes)[matrix.target] || fromJSON(needs.route-mac.outputs.routes || '{}')[matrix.target] || matrix.runner }}
-    env:
-      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-projects-${{ matrix.target }}.tsv
-      QS_AOT_CACHE_DIR: "off"
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - name: Resolve pinned Zig cache key
-        id: zig-pin
-        run: |
-          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
-          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
-          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
-          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
-      - name: Cache pinned Zig download
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
-          key: qs-${{ matrix.target }}-zig-${{ steps.zig-pin.outputs.zig_sha }}
-      - name: Install pinned Zig 0.17.1
-        timeout-minutes: 10
-        env:
-          CONFIGURED_PIN: ${{ vars[matrix.pin] }}
-        run: bash scripts/ci/install-zig.sh ${{ matrix.target }}
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          pattern: q*-${{ matrix.target }}
-          path: ${{ runner.temp }}/packed
-      - name: Check the digests and unpack the programs
-        env:
-          DIGESTS: ${{ needs.pack.outputs[matrix.target] }}
-        run: |
-          test -n "$DIGESTS"
-          (cd "$RUNNER_TEMP/packed" && shasum -a 256 -c <<< "$DIGESTS")
-          mkdir -p zig-out/bin
-          tar -xzf "$RUNNER_TEMP/packed/qpk-${{ matrix.target }}"/*.tar.gz -C zig-out/bin
       - name: Run the Quickpack project suites
         run: |
+          zig build qpk quickdevice -Doptimize=ReleaseFast
           scripts/ci/run-test scripts/test-qpk-projects.sh
       - name: Verify gate-runner receipts
-        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:release-qpk.yml:projects --event "${{ github.event_name }}"
-
-  # The release scripts, with the packed programs.
-  dry-run:
-    needs: [route, route-mac, hosts, pack]
-    if: ${{ !cancelled() && needs.pack.result == 'success' }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.hosts.outputs.all) }}
-    runs-on: ${{ fromJSON(needs.route.outputs.routes)[matrix.target] || fromJSON(needs.route-mac.outputs.routes || '{}')[matrix.target] || matrix.runner }}
-    env:
-      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-dry-run-${{ matrix.target }}.tsv
-      QS_AOT_CACHE_DIR: "off"
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - name: Resolve pinned Zig cache key
-        id: zig-pin
-        run: |
-          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
-          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
-          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
-          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
-      - name: Cache pinned Zig download
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
-          key: qs-${{ matrix.target }}-zig-${{ steps.zig-pin.outputs.zig_sha }}
-      - name: Install pinned Zig 0.17.1
-        timeout-minutes: 10
-        env:
-          CONFIGURED_PIN: ${{ vars[matrix.pin] }}
-        run: bash scripts/ci/install-zig.sh ${{ matrix.target }}
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          pattern: q*-${{ matrix.target }}
-          path: ${{ runner.temp }}/packed
-      - name: Check the digests and unpack the programs
-        env:
-          DIGESTS: ${{ needs.pack.outputs[matrix.target] }}
-        run: |
-          test -n "$DIGESTS"
-          (cd "$RUNNER_TEMP/packed" && shasum -a 256 -c <<< "$DIGESTS")
-          mkdir -p zig-out/bin
-          tar -xzf "$RUNNER_TEMP/packed/qpk-${{ matrix.target }}"/*.tar.gz -C zig-out/bin
-      - name: Run the release dry run
-        run: |
-          scripts/ci/run-test scripts/test-qpk-release-dry-run.sh "$PWD/zig-out/bin/qpk" "$PWD/zig-out/bin/quickdevice"
-      - name: Verify gate-runner receipts
-        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:release-qpk.yml:dry-run --event "${{ github.event_name }}"
+        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:release-qpk.yml:source --event "${{ github.event_name }}"
 
   quickstart:
     needs: [route-mac]
@@ -414,11 +284,11 @@ jobs:
       - name: Verify gate-runner receipts
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:release-qpk.yml:quickstart --event "${{ github.event_name }}"
 
-  # One job per package. It does not wait for the longer suites: the prepared files count only if the whole run is
-  # green, and scripts/publish-qpk-release.sh checks that.
+  # One job per package. It does not wait for `source`: the prepared files count only if the whole run is green, and
+  # scripts/publish-qpk-release.sh checks that.
   rehearse-publish:
-    needs: [pack, packed]
-    if: ${{ !cancelled() && needs.packed.result == 'success' && github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+    needs: [stage]
+    if: ${{ !cancelled() && needs.stage.result == 'success' && github.event_name == 'workflow_dispatch' && inputs.dry_run }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -459,9 +329,9 @@ jobs:
           path: ${{ runner.temp }}/qpk-evidence
       - name: Require the packed files and matched receipts of all three native hosts
         env:
-          DARWIN_ARM64: ${{ needs.pack.outputs.darwin-arm64 }}
-          LINUX_ARM64: ${{ needs.pack.outputs.linux-arm64 }}
-          LINUX_X86_64: ${{ needs.pack.outputs.linux-x86_64 }}
+          DARWIN_ARM64: ${{ needs.stage.outputs.darwin-arm64 }}
+          LINUX_ARM64: ${{ needs.stage.outputs.linux-arm64 }}
+          LINUX_X86_64: ${{ needs.stage.outputs.linux-x86_64 }}
         run: |
           for digests in "$DARWIN_ARM64" "$LINUX_ARM64" "$LINUX_X86_64"; do
             test -n "$digests"
@@ -505,7 +375,7 @@ jobs:
 
   # The last job. It fails if any other job did not run and pass, so a skipped job cannot leave a green run.
   qualify:
-    needs: [hosts, pack, packed, native, projects, dry-run, quickstart, rehearse-publish]
+    needs: [hosts, stage, source, quickstart, rehearse-publish]
     if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' }}
     timeout-minutes: 10
     runs-on: ubuntu-24.04

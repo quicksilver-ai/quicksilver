@@ -34,7 +34,7 @@ def verify(dist, evidence, target):
     require((receipt["os"], receipt["arch"]) == (system, machine), "host")
     for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_SHA"):
         require(receipt["ci"][key] == os.environ[key], key)
-    require(receipt["ci"]["GITHUB_JOB"] == "packed", "job")
+    require(receipt["ci"]["GITHUB_JOB"] == "stage", "job")
     for name, filename in (("profile", "profile.json"), ("transcript", "transcript.txt")):
         require(sha(directory / filename) == receipt[name + "_sha256"], name)
     profile = json.loads((directory / "profile.json").read_text())

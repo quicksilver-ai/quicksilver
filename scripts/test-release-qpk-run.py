@@ -144,15 +144,12 @@ class MacProof(unittest.TestCase):
         self.assertIn("    test_step.dependOn(qdev_test_step);", build)
 
     def test_the_release_leaves_out_nothing_else(self):
-        """Only `native` and `projects` use the shorter host list, and they run exactly the suites that the proof names."""
+        """Only `source` uses the shorter host list, and it runs exactly the suites that the proof names."""
         short = "fromJSON(needs.hosts.outputs.source)"
         users = [name for name in re.findall(r"(?m)^  ([a-z-]+):$", RELEASE.split("\njobs:\n")[1]) if short in job(RELEASE, name)]
-        self.assertEqual(users, ["native", "projects"])
-        text = job(RELEASE, "native") + job(RELEASE, "projects")
-        for suite in load(PROOF).SUITES:
-            self.assertIn(suite, text)
-        ran = re.findall(r"(?m)^\s+(?:zig build \S+|scripts/ci/run-test \S+)", text)
-        self.assertEqual(len(ran), len(load(PROOF).SUITES), ran)
+        self.assertEqual(users, ["source"])
+        ran = re.findall(r"(?m)^ +(?:scripts/ci/run-test )?((?:zig build|scripts/(?!ci/)) ?\S+)", job(RELEASE, "source"))
+        self.assertEqual([r for r in ran if r != "zig build qpk"], list(load(PROOF).SUITES))
 
 
 class Rerun(unittest.TestCase):
@@ -163,16 +160,16 @@ class Rerun(unittest.TestCase):
         def of(name, conclusion, runner="r"):
             return {"name": name, "conclusion": conclusion, "runner_name": runner}
 
-        lost, final = of("pack (darwin-arm64)", "cancelled", ""), of("qualify", "failure")
+        lost, final = of("stage (darwin-arm64)", "cancelled", ""), of("qualify", "failure")
         self.assertEqual(decide(None, []), "start")
         self.assertEqual(decide({"status": "in_progress", "conclusion": None}, [lost]), "wait")
         self.assertEqual(decide({"status": "queued", "conclusion": None}, []), "wait")
         self.assertEqual(decide({"status": "completed", "conclusion": "success"}, []), "done")
-        self.assertEqual(decide(done, [lost, final, of("native", "success"), of("packed", "skipped", "")]), "start")
-        self.assertEqual(decide(done, [lost, final, of("projects", "failure")]), "stop: projects")
-        self.assertEqual(decide(done, [lost, final, of("projects", "timed_out")]), "stop: projects")
+        self.assertEqual(decide(done, [lost, final, of("source", "success"), of("rehearse-publish", "skipped", "")]), "start")
+        self.assertEqual(decide(done, [lost, final, of("source", "failure")]), "stop: source")
+        self.assertEqual(decide(done, [lost, final, of("source", "timed_out")]), "stop: source")
         # Somebody stopped the run while its jobs were working.
-        self.assertEqual(decide({**done, "conclusion": "cancelled"}, [of("projects", "cancelled"), final]), "stop: cancelled")
+        self.assertEqual(decide({**done, "conclusion": "cancelled"}, [of("source", "cancelled"), final]), "stop: cancelled")
         self.assertEqual(decide(done, [final]), "stop: failure")
 
 

@@ -65,11 +65,14 @@ last = job_blocks["qualify"]
 needs = re.search(r"(?m)^    needs: \[(.*)\]$", last)
 assert needs and set(needs[1].split(", ")) == set(job_blocks) - {"route", "route-mac", "qualify"}, needs
 assert "    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' }}\n" in last and "NEEDS: ${{ toJSON(needs) }}" in last, last
-# Only `pack` builds the programs. Every job that uses them compares them with its digests first.
-for name, block in job_blocks.items():
-    assert (name == "pack") == ("scripts/package-qpk.sh" in block or "scripts/package-qsrv.sh" in block), name
-    users = "packed" in re.findall(r"path: \$\{\{ runner\.temp \}\}/(\S+)", block)
-    assert users == ("shasum -a 256 -c" in block) == (name in ("packed", "projects", "dry-run", "rehearse-publish")), name
+# Only `stage` builds the programs, once, and the files that get published are compared with its digests.
+packers = [(name, script) for name, block in job_blocks.items() for script in re.findall(r"scripts/package-q\w+\.sh", block)]
+assert packers == [("stage", "scripts/package-qpk.sh"), ("stage", "scripts/package-qsrv.sh")], packers
+assert -1 < reh.find("shasum -a 256 -c") < reh.index("scripts/prepare-qpk-release.sh"), reh
+# A release needs two Macs, and a third one only without the proof.
+assert re.findall(r"xcode-27 ?(\d*)\n", job_blocks["route-mac"] + "\n") == ["2", ""], job_blocks["route-mac"]
+hosts_lists = {name: found[1] for name, block in job_blocks.items() if (found := re.search(r"fromJSON\(needs\.hosts\.outputs\.(\w+)\)", block))}
+assert hosts_lists == {"stage": "all", "source": "source"}, hosts_lists
 assert -1 < reh.find("scripts/rehearse-qpk-release.py") < reh.index("upload-artifact"), reh
 # One owner says what a release holds: the job names no asset.
 assert "--publish-args" in reh and "--asset" not in reh, "rehearse-publish must take its assets from prepare-qpk-release.sh"
