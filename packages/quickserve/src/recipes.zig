@@ -606,6 +606,7 @@ pub fn formatMismatchReasonAlloc(allocator: Allocator, outcome: *const qd.devmat
     var detail_buf: [256]u8 = undefined;
     const pred = outcome.mismatch_predicate orelse "target";
     const reason = outcome.mismatch_reason orelse "mismatch";
+    if (outcome.mismatch_values) |values| return std.fmt.allocPrint(allocator, "{s}: {f}", .{ reason, values });
     if (outcome.formatDetail(&detail_buf)) |det| {
         return std.fmt.allocPrint(allocator, "{s}: {s} ({s})", .{ pred, reason, det });
     }

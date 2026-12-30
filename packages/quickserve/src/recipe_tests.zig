@@ -107,6 +107,21 @@ const CUDA_SM90_YAML =
     \\
 ;
 
+test "recipes (#2215): the mismatch reason of a number names the wanted and the found value" {
+    const gpa = std.testing.allocator;
+    const Row = struct { target: qd.TargetSpec, device: qd.MatchProfile, want: []const u8 };
+    const rows = [_]Row{
+        .{ .target = .{ .memory_gb = 16 }, .device = .{ .memory_gb = 8 }, .want = "memory_gb mismatch: recipe wants 16, device has 8" },
+        .{ .target = .{ .memory_gb = 16 }, .device = .{}, .want = "memory_gb unknown: recipe wants 16, device value not reported" },
+        .{ .target = .{ .chip = "NVIDIA RTX 5090" }, .device = .{}, .want = "chip: chip mismatch (NVIDIA RTX 5090)" },
+    };
+    for (rows) |row| {
+        const reason = try qs.recipes.formatMismatchReasonAlloc(gpa, &qd.devmatch.accepts(&row.device, &row.target));
+        defer gpa.free(reason);
+        try std.testing.expectEqualStrings(row.want, reason);
+    }
+}
+
 test "S4 T1 & T2 & T9: recipe sets context on matching device only, flags beat recipe, settings_json stays empty, R6 no-match root mismatches, canonical startup line lists variants" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

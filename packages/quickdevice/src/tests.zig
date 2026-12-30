@@ -438,6 +438,35 @@ test "quickdevice.matcher: exact match, feature/endpoint mismatches and fallback
     try std.testing.expectEqualStrings("nonexistent-tag", r_tag.mismatch_detail.?);
 }
 
+test "quickdevice.devmatch (#2215): a number or yes/no mismatch keeps the wanted and the found value" {
+    const known: qd.MatchProfile = .{ .memory_gb = 8, .gpu_cores = 64, .cpu_cores = 32, .shared_mem_kb = 128, .unified_memory = false };
+    const unknown: qd.MatchProfile = .{};
+    const Row = struct { target: qd.TargetSpec, field: []const u8, known: []const u8, unknown: []const u8 };
+    const rows = [_]Row{
+        .{ .target = .{ .memory_gb = 16 }, .field = "memory_gb", .known = "recipe wants 16, device has 8", .unknown = "recipe wants 16, device value not reported" },
+        .{ .target = .{ .gpu_cores = 80 }, .field = "gpu_cores", .known = "recipe wants 80, device has 64", .unknown = "recipe wants 80, device value not reported" },
+        .{ .target = .{ .cpu_cores = 24 }, .field = "cpu_cores", .known = "recipe wants 24, device has 32", .unknown = "recipe wants 24, device value not reported" },
+        .{ .target = .{ .shared_mem_kb = 64 }, .field = "shared_mem_kb", .known = "recipe wants 64, device has 128", .unknown = "recipe wants 64, device value not reported" },
+        .{ .target = .{ .unified_memory = true }, .field = "unified_memory", .known = "recipe wants true, device has false", .unknown = "recipe wants true, device value not reported" },
+    };
+    for (rows) |row| {
+        for ([_]*const qd.MatchProfile{ &known, &unknown }, [_][]const u8{ row.known, row.unknown }, [_][]const u8{ "mismatch", "unknown" }) |device, values, kind| {
+            const outcome = qd.devmatch.accepts(device, &row.target);
+            try std.testing.expect(!outcome.matched);
+            try std.testing.expectEqualStrings(row.field, outcome.mismatch_predicate.?);
+            try std.testing.expectEqualStrings(row.field, outcome.mismatch_detail.?);
+            var reason_buf: [64]u8 = undefined;
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&reason_buf, "{s} {s}", .{ row.field, kind }), outcome.mismatch_reason.?);
+            var values_buf: [128]u8 = undefined;
+            try std.testing.expectEqualStrings(values, try std.fmt.bufPrint(&values_buf, "{f}", .{outcome.mismatch_values.?}));
+        }
+    }
+
+    const same: qd.TargetSpec = .{ .memory_gb = 8, .gpu_cores = 64, .cpu_cores = 32, .shared_mem_kb = 128, .unified_memory = false };
+    try std.testing.expect(qd.devmatch.accepts(&known, &same).matched);
+    try std.testing.expect(qd.devmatch.accepts(&known, &.{ .chip = "other" }).mismatch_values == null);
+}
+
 test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     try std.testing.expectEqual(@as(u32, 2), qd.c_abi.qs_device_abi_version());
     if (@sizeOf(usize) == 8) {
