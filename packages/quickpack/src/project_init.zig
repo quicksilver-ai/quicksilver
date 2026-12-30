@@ -185,15 +185,15 @@ pub const TEMPLATES = [_]Template{
         .name = "model-zig",
         .summary = "A model engine for qsrv, in Zig. It repeats the prompt until you add your model.",
         .files = &.{
-            templateFile("model-zig", manifest.MANIFEST_FILE),
-            templateFile("model-zig", "build.zig"),
-            templateFile("model-zig", "build.zig.zon"),
-            templateFile("model-zig", "src/engine.zig"),
-            templateFile("model-zig", "src/model.zig"),
-            templateFile("model-zig", "model/config.json"),
-            templateFile("model-zig", "model/tokenizer.json"),
-            templateFile("model-zig", "model/chat_template.jinja"),
-            templateFile("model-zig", "recipes/metal/default.yaml"),
+            .{ .path = manifest.MANIFEST_FILE, .text = @embedFile("templates/model-zig/quickpack.yaml.tmpl") },
+            .{ .path = "build.zig", .text = @embedFile("templates/model-zig/build.zig.tmpl") },
+            .{ .path = "build.zig.zon", .text = @embedFile("templates/model-zig/build.zig.zon.tmpl") },
+            .{ .path = "src/engine.zig", .text = @embedFile("templates/model-zig/src/engine.zig.tmpl") },
+            .{ .path = "src/model.zig", .text = @embedFile("templates/model-zig/src/model.zig.tmpl") },
+            .{ .path = "model/config.json", .text = @embedFile("templates/model-zig/model/config.json.tmpl") },
+            .{ .path = "model/tokenizer.json", .text = @embedFile("templates/model-zig/model/tokenizer.json.tmpl") },
+            .{ .path = "model/chat_template.jinja", .text = @embedFile("templates/model-zig/model/chat_template.jinja.tmpl") },
+            .{ .path = "recipes/metal/default.yaml", .text = @embedFile("templates/model-zig/recipes/metal/default.yaml.tmpl") },
         },
     },
 };
@@ -202,10 +202,6 @@ pub const TEMPLATES = [_]Template{
 /// commit of `main`. Each qpk release moves it.
 const TEMPLATE_QUICKSILVER_COMMIT = "9ea0f1ac8425b1f402407a0813ba8ee455a05d7b";
 const TEMPLATE_QUICKSILVER_HASH = "quicksilver-0.1.0-v3PSMwCVLwOlhePLxq7CSc7bYXXOtcQpsxMEMZKOsHJG";
-
-fn templateFile(comptime template: []const u8, comptime path: []const u8) ProjectFile {
-    return .{ .path = path, .text = @embedFile("templates/" ++ template ++ "/" ++ path ++ ".tmpl") };
-}
 
 pub fn findTemplate(name: []const u8) ?*const Template {
     for (&TEMPLATES) |*t| {
@@ -264,12 +260,11 @@ pub fn checkTarget(allocator: Allocator, dir_fd: fsopen.Fd, path: []const u8, fo
 
 /// Writes a file that `checkTarget` allowed, and the folders above it. Without `force` it never replaces a file.
 pub fn writeProjectFile(allocator: Allocator, dir_fd: fsopen.Fd, file: ProjectFile, force: bool) (fsopen.Error || error{AlreadyExists})!void {
-    const policy: fsopen.Policy = .{ .source = .project, .max_bytes = 0 };
-    var parent: ?fsopen.Dir = if (std.fs.path.dirname(file.path)) |dir| try fsopen.makeDirBeneath(allocator, dir_fd, dir, policy) else null;
+    var parent: ?fsopen.Dir = if (std.fs.path.dirname(file.path)) |dir| try fsopen.makeDirBeneath(allocator, dir_fd, dir, .{ .source = .project, .max_bytes = 0 }) else null;
     defer if (parent) |*p| p.close();
     const parent_fd = if (parent) |p| p.fd else dir_fd;
     const name = std.fs.path.basename(file.path);
-    if (force) return fsopen.replaceFile(allocator, parent_fd, name, file.text, policy);
+    if (force) return fsopen.replaceFile(allocator, parent_fd, name, file.text, .{ .source = .project, .max_bytes = 0 });
     if (!try fsopen.createNewFile(allocator, parent_fd, name, file.text)) return error.AlreadyExists;
 }
 
