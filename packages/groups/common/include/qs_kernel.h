@@ -2571,7 +2571,12 @@ QS_FUNC QS_FORCEINLINE float qs_swiglu_freestanding_f32(float gate, float up) {
     return qs_silu_freestanding_f32(gate) * up;
 }
 
-#if defined(__HIP__) && defined(__AMDGCN__)
+#if defined(__has_builtin)
+#  if __has_builtin(__builtin_amdgcn_exp2f)
+#    define QS_AMDGCN_HAS_EXP2F 1
+#  endif
+#endif
+#if defined(__HIP__) && defined(__AMDGCN__) && defined(QS_AMDGCN_HAS_EXP2F)
 // Hardware RDNA SFU exp2 sigmoid/silu/swiglu matching ROCm/plasm `v_exp_f32` (~1 ULP vs software exp).
 QS_FUNC QS_FORCEINLINE float qs_sigmoid_amdgpu_exp2_f32(float x) {
     if (x >= 0.0f) {
@@ -2593,6 +2598,7 @@ QS_FUNC QS_FORCEINLINE float qs_sigmoid_amdgpu_exp2_f32(float x) { return qs_sig
 QS_FUNC QS_FORCEINLINE float qs_silu_amdgpu_exp2_f32(float x) { return qs_silu_freestanding_f32(x); }
 QS_FUNC QS_FORCEINLINE float qs_swiglu_amdgpu_exp2_f32(float gate, float up) { return qs_swiglu_freestanding_f32(gate, up); }
 #endif
+#undef QS_AMDGCN_HAS_EXP2F
 
 struct qs__offsetof_self_check {
     qs_u32 first;
