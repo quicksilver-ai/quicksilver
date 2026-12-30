@@ -522,6 +522,24 @@ If you stop signing, users who trust your key cannot install your new releases. 
 
 [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#ready-built-packages-1641) gives the rules that `qpk` uses to check signatures.
 
+### List your packages on qsrv.ai
+
+[qsrv.ai](https://qsrv.ai) lists GitHub organizations and their repositories. There is no account: your SSH key signs each change. It must be an `ssh-ed25519` key, for example your release key. A listing helps users to find a package. It does not make the package trusted, and it does not replace a signed release.
+
+1. Print your public key with `qpk key export`. Commit this line as the file `qsrv.pub` at the root of the public GitHub repository `<org>/.github`.
+2. Register the organization, then add each repository:
+
+```sh
+qpk registry register <org>
+qpk registry add <org>/<repo>
+```
+
+3. Look at the result with `qpk registry show <org>`.
+
+`qpk` signs with the selected key. To use another one, add `--key <name|path>`. Before it signs, `qpk` checks that the text from the registry is for exactly your change. If a command stops after it signed, the change can still be made: look at `qpk registry history <org>` before you try again.
+
+`qpk registry remove <org>/<repo>` takes a repository off the list. The repository and its releases stay on GitHub.
+
 ### Add a package to an app
 
 For consumer apps adding a local or remote package (`qpk init` creates a starter `quickpack.yaml`, `.gitignore` with Quickpack and Zig/OS/editor ignores, and `.quickpack/`, defaulting `package.name` to the current folder name if omitted; `--force` overwrites `quickpack.yaml` and ensures `.gitignore` has the Quickpack entries while preserving existing rules, line endings, and file mode):

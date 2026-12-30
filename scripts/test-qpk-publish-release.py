@@ -20,6 +20,7 @@ Covers:
       is, and a package that stops in the middle leaves the others complete.
   T24: `qpk key` generate, select, list, show and export.
   T27: `qpk registry` orgs, show and history.
+  T28: `qpk registry` register, add and remove, with a server that checks the signatures.
 """
 
 from __future__ import annotations
@@ -680,6 +681,86 @@ def test_registry_reads(qpk: str, base_env: dict[str, str]):
     print("PASS T27: qpk registry shows organizations, members and changes, as text and as JSON")
 
 
+def test_registry_changes(qpk: str, work: str, base_env: dict[str, str]):
+    """T28: `qpk registry` signs only the change that the user asked for, and only that change is made."""
+    env = {name: value for name, value in base_env.items() if name != "XDG_CONFIG_HOME"} | {"HOME": work}
+    run_cmd([qpk, "key", "generate", "owner"], cwd=work, env=env)
+    public = run_cmd([qpk, "key", "export", "owner"], cwd=work, env=env).stdout
+    pub, signers = Path(work, "qsrv.pub"), Path(work, "signers")
+    pub.write_text(public)
+    signers.write_text("owner " + public)
+    fingerprint = run_cmd(["ssh-keygen", "-lf", str(pub)]).stdout.split()[1]
+    nonce = "0123456789abcdef" * 3
+    asked: dict = {}
+    made: list[str] = []
+    lie: dict[str, str] = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            got = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            status = 200
+            if self.path == "/api/challenge":
+                asked.clear()
+                asked.update(got)
+                action = lie.get("action", got["action"])
+                subject = fingerprint if action == "register" else "-"
+                message = f"qsrv.ai|{action}|{got['org']}|{got.get('repo', '-')}|{fingerprint}|{subject}|||2026-12-30T00:00:00.000Z|{nonce}"
+                asked["message"] = message
+                answer = {"nonce": nonce, "message": message, "fingerprint": fingerprint, "command": f"touch {work}/executed"}
+            else:
+                assert self.path == "/api/confirm" and got["nonce"] == nonce, (self.path, got)
+                Path(work, "sig").write_text(got["signature"])
+                check = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(signers), "-I", "owner", "-n", "qsrv.ai-registry-v1",
+                                        "-s", os.path.join(work, "sig")], input=asked["message"], capture_output=True, text=True)
+                if check.returncode != 0 or "status" in lie:
+                    status, answer = 410, {"error": "used" if "status" in lie else check.stderr}
+                else:
+                    made.append(asked["message"].rsplit("|", 2)[0])
+                    answer = {"org": asked["org"], "repo": asked.get("repo", ""), "action": asked["action"]}
+            body = json.dumps(answer).encode()
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        env["QPK_REGISTRY_URL"] = f"http://127.0.0.1:{server.server_port}"
+
+        def registry(*args: str, refused: str | None = None) -> str:
+            r = run_cmd([qpk, "registry", *args], cwd=work, env=env, check=refused is None)
+            if refused is not None:
+                assert r.returncode != 0 and refused in r.stderr, f"registry {args}: rc {r.returncode}\n{r.stdout}\n{r.stderr}"
+            return r.stdout
+
+        registry("register", "acme", refused="no key is selected")
+        assert registry("register", "Acme", "--key", "owner") == "registered acme\n"
+        run_cmd([qpk, "key", "select", "owner"], cwd=work, env=env)
+        assert registry("add", "Acme/Tool") == "added acme/tool\n"
+        assert registry("remove", "acme/tool") == "removed acme/tool\n"
+        assert made == [f"qsrv.ai|register|acme|-|{fingerprint}|{fingerprint}||",
+                        f"qsrv.ai|add|acme|tool|{fingerprint}|-||",
+                        f"qsrv.ai|remove|acme|tool|{fingerprint}|-||"], made
+
+        done = len(made)
+        registry("add", "acme", refused="write the repository as <org>/<repo>")
+        registry("add", "acme/a/b", refused="is not the name of a repository")
+        lie["action"] = "remove"
+        registry("add", "acme/tool", refused="qpk does not sign this text")
+        lie.clear()
+        lie["status"] = "410"
+        registry("add", "acme/tool", refused="qpk registry history acme")
+        run_cmd([qpk, "key", "generate", "other"], cwd=work, env=env)
+        lie.clear()
+        registry("add", "acme/tool", "--key", "other", refused="wants a signature of the key")
+        assert len(made) == done and not Path(work, "executed").exists(), made
+        server.shutdown()
+    print("PASS T28: qpk registry registers, adds and removes, and signs no other text")
+
+
 def main():
     qpk = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "..", "zig-out", "bin", "qpk"))
     assert os.access(qpk, os.X_OK), f"missing qpk binary: {qpk}"
@@ -728,6 +809,9 @@ def main():
         os.makedirs(keys_dir)
         test_key_commands(qpk, keys_dir, base_env)
         test_registry_reads(qpk, base_env)
+        registry_dir = os.path.join(work, "t28")
+        os.makedirs(registry_dir)
+        test_registry_changes(qpk, registry_dir, base_env)
 
         # ── Build monorepo with pkg-a (0.1.0), pkg-b (0.2.0), and custom-prefix pkg-qpk (tag_prefix: qpk) ──
         init_signed_repo(work, remote_dir, repo_dir, ssh_key, allowed_signers)
