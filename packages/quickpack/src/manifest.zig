@@ -5134,9 +5134,9 @@ pub const LockSection = struct {
     pub fn sha256(self: *const LockSection, a: Allocator) ![64]u8 {
         var aw: std.Io.Writer.Allocating = .init(a);
         defer aw.deinit();
-        self.write(a, &aw.writer) catch |err| return switch (err) {
-            error.WriteFailed => error.OutOfMemory,
-            else => |e| e,
+        self.write(a, &aw.writer) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+            else => |e| return e,
         };
         return fsopen.sha256BytesHex(aw.written());
     }
@@ -6120,16 +6120,31 @@ test "resolution covers each key of a lock section, except provided_backends (#2
     }
 }
 
-test "error-path: LockSection.write, LockSection.sha256" {
+test "error-path: LockSection.write, LockSection.sha256, LockSection.prepareInputsInDir, LockSection.matchFingerprint" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dep.yaml", .data = "one\n" });
+    const path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(path);
+    var dir = try fsopen.openDir(gpa, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 0 });
+    defer dir.close();
     var lf = try Lockfile.decodeForReader(gpa, test_oom_lock_yaml);
     defer lf.deinit();
+    lf.sections.items[0].resolution = @splat('0');
     const runs = try qsgate.run(struct {
-        fn digest(a: Allocator, sec: *const LockSection) !void {
-            _ = try sec.sha256(a);
+        fn body(a: Allocator, sec: *const LockSection, fd: fsopen.Fd) !void {
+            var aw: std.Io.Writer.Allocating = .init(a);
+            defer aw.deinit();
+            try LockSection.write(sec, a, &aw.writer);
+            try std.testing.expectEqualStrings(&fsopen.sha256BytesHex(aw.written()), &try LockSection.sha256(sec, a));
+            var m = try Manifest.parseFromYaml(a, "libs:\n  dep:\n    source: path\n    path: ../dep\n    adapter: dep.yaml\n");
+            defer m.deinit();
+            const inputs = try LockSection.prepareInputsInDir(&m, fd);
+            try std.testing.expect(try LockSection.matchFingerprint(sec, a, &m, inputs) == null);
         }
-    }.digest, .{&lf.sections.items[0]});
+    }.body, .{ &lf.sections.items[0], dir.fd });
     try std.testing.expect(runs >= 2);
 }
 

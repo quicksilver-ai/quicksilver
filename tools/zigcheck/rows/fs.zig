@@ -1401,6 +1401,13 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/resolution.zig", .decl = "proveSection" },
+                .name = "typed",
+                .count = 1,
+                .reason = "caller-supplied project directory, which git -C gets too",
+                .remover = "none: audited typed source",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "openRootDirNoFollow" },
                 .name = "typed",
                 .count = 3,
