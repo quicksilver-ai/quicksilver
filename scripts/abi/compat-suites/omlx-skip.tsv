@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Tests of the oMLX suite that ask for something Quicksilver does not offer or does differently on purpose.
-# They may pass, or fail with the text in `failure`; another error is red. A test with wrong values never belongs here.
+# They may pass, or fail with the text in `failure` (or one of the texts, between ` || `); another error is red. A test with wrong values never belongs here.
 test_id	failure	reason
 tests/test_affine4_integration.py::test_a_leave_peaks_at_one_packed_layer[leavers0]	< (1.25 * 3343968)	checks memory to the byte; the buffer pool rounds arrays below 1 MiB
 tests/test_affine4_integration.py::test_a_leave_peaks_at_one_packed_layer[leavers1]	< (1.25 * 3343968)	checks memory to the byte; the buffer pool rounds arrays below 1 MiB
@@ -17,7 +17,7 @@ tests/test_m5_gather_qmm_nax.py::test_glm_dsa_switch_glu_row_map[quant0]	Graph e
 tests/test_m5_gather_qmm_nax.py::test_glm_dsa_switch_glu_row_map[quant1]	Graph export is not available	our graphs differ from MLX's: graph export is not supported
 tests/test_m5_gather_qmm_nax.py::test_qwen_regrouped_call_row_map	Graph export is not available	our graphs differ from MLX's: graph export is not supported
 tests/test_m5_gather_qmm_nax.py::test_qwen_weighted_sum_prefill_row_map	Graph export is not available	our graphs differ from MLX's: graph export is not supported
-tests/test_mlx0330_compat.py::test_runtime_uses_exact_mlx_0330	assert '0.33.0+quicksilver' == '0.33.0'	reads the version text, which ends in +quicksilver here
+tests/test_mlx0330_compat.py::test_runtime_uses_exact_mlx_0330	assert '0.33.0+quicksilver' == '0.33.0' || assert '0.33.0+quicksilver.1' == '0.33.0'	reads the version text, which ends in +quicksilver here, or in +quicksilver.1 in the release wheels
 tests/test_mlx_vlm_glm5_next_compat.py::test_kda_affine_fusion_does_not_retain_a_second_weight_bank	<= 24064	checks memory to the byte; the buffer pool rounds arrays below 1 MiB
 tests/test_oq.py::TestCalibrationWalkMatchesNativeForward::test_deepseek_v4_bf16_sensitivity_at_release_head_widths	Function transformations (grad, vjp, jvp, vmap, checkpoint) is not available	gradients, vmap and distributed calls are not supported
 tests/test_oq.py::TestCalibrationWalkMatchesNativeForward::test_sensitivity_scores_every_layer[deepseek_v3]	Function transformations (grad, vjp, jvp, vmap, checkpoint) is not available	gradients, vmap and distributed calls are not supported
