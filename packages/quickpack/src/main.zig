@@ -151,7 +151,9 @@ fn parseOptionalManifest(allocator: std.mem.Allocator, source: anytype) !?manife
 
 fn parseManifestFromGen(allocator: std.mem.Allocator, gen: *const activation.Generation) !manifest.Manifest {
     return (try parseOptionalManifest(allocator, gen)) orelse {
-        std.debug.print("qpk: '{s}' not found (run {f} first)\n", .{ manifest.MANIFEST_FILE, process_scope.here(&.{.{ .id = .init }}) });
+        // `qpk init` has no `-g`: it would write into the current folder.
+        const first: command_text.Command = if (process_scope.get() == .user) .{ .id = .add, .args = &.{"<spec>"} } else .{ .id = .init };
+        std.debug.print("qpk: '{s}' not found (run {f} first)\n", .{ manifest.MANIFEST_FILE, process_scope.here(&.{first}) });
         return error.ManifestNotFound;
     };
 }

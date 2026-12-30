@@ -513,6 +513,21 @@ fresh_global_home="$work/fresh-global-home"
     test -z "$(ls -A "$fresh_global_home/global" 2>/dev/null || true)"
 )
 
+# Without a manifest, `qpk init` helps only a project: it has no `-g`.
+mkdir "$work/no-manifest"
+(
+    cd "$work/no-manifest"
+    export QUICKPACK_HOME="$work/no-manifest-home"
+    # `remove x` works on the packages of the user here, also without `-g`.
+    for args in "remove -g x" "remove x" "lock -g"; do
+        # shellcheck disable=SC2086 # two or three words
+        if "$qpk" $args >"$work/no-manifest.log" 2>&1; then exit 1; fi
+        grep -Fxq "qpk: 'quickpack.yaml' not found (run \`qpk add -g <spec>\` first)" "$work/no-manifest.log"
+    done
+    if "$qpk" lock >"$work/no-manifest.log" 2>&1; then exit 1; fi
+    grep -Fxq "qpk: 'quickpack.yaml' not found (run \`qpk init\` first)" "$work/no-manifest.log"
+)
+
 # A package or a build may hold a read-only folder. Every command that replaces or removes it must
 # still work, and nothing of a build may stay in the live store.
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/upstream-license"
