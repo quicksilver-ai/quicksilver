@@ -2060,8 +2060,8 @@ pub const Manifest = struct {
             if (std.mem.eql(u8, other.name, dep.name)) return error.InvalidManifest;
             if (!sameEnvIdent(other.name, dep.name) or !other.sharesEndpoint(&dep)) continue;
             std.debug.print(
-                "qpk: '{s}' and '{s}' would get the same variable names in {f}; rename one of the two dependencies\n",
-                .{ other.name, dep.name, command_text.text(.project, &.{.{ .id = .run }}) },
+                "qpk: '{s}' and '{s}' would get the same QPK_* variable names; rename one of the two dependencies\n",
+                .{ other.name, dep.name },
             );
             return error.InvalidManifest;
         }

@@ -4,6 +4,24 @@
 const root = @import("../root.zig");
 const Row = root.Row;
 
+/// The commands with `-g`. A test compares them with the table of the parser.
+const GLOBAL_COMMANDS = [_][]const u8{
+    "add",       "approve",  "build",   "citations", "clean",
+    "gc",        "inspect",  "install", "licenses",  "list",
+    "lock",      "notices",  "path",    "recover",   "remove",
+    "resolve",   "rollback", "run",     "scan",      "tree",
+    "uninstall", "update",   "verify",  "why",
+};
+
+/// Any command after a backtick or `&&`, and those with `-g` after a word, a line break or a tab too.
+const COMMAND_TEXTS = blk: {
+    var texts: []const []const u8 = &.{ "`qpk ", "&& qpk " };
+    for (GLOBAL_COMMANDS) |name| {
+        for (.{ " ", "\n", "\t" }) |before| texts = texts ++ .{before ++ "qpk " ++ name};
+    }
+    break :blk texts[0..texts.len].*;
+};
+
 pub const rows = [_]Row{
     .{
         .id = "QPK-1",
@@ -701,22 +719,7 @@ pub const rows = [_]Row{
         },
         .include_tests = false,
         .rule = .{ .strings_match_only_in_owners = .{
-            .contains = &.{
-                "`qpk ",          "&& qpk ",
-                // The commands with `-g`, after any word.
-                " qpk add",       " qpk approve",
-                " qpk build",     " qpk citations",
-                " qpk clean",     " qpk gc",
-                " qpk inspect",   " qpk install",
-                " qpk licenses",  " qpk list",
-                " qpk lock",      " qpk notices",
-                " qpk path",      " qpk recover",
-                " qpk remove",    " qpk resolve",
-                " qpk rollback",  " qpk run",
-                " qpk scan",      " qpk tree",
-                " qpk uninstall", " qpk update",
-                " qpk verify",    " qpk why",
-            },
+            .contains = &COMMAND_TEXTS,
         } },
     },
     // #2090: only `main` of `qpk` says the scope of the process. `QPK-CMD-3` is in `import_closure.zig`.
@@ -1321,6 +1324,9 @@ test "QPK-CMD-2/4: a message gets its qpk command from command_text, and only ma
         .{ "QPK-CMD-2", fetcher, "fn f(p: anytype) void { p(\"run a full qpk install\\n\", .{}); }\n", 1 },
         .{ "QPK-CMD-2", fetcher, "fn f(p: anytype) void { p(\"Several versions. Use qpk path {s}\\n\", .{\"x\"}); }\n", 1 },
         .{ "QPK-CMD-2", fetcher, "const t =\n    \\\\one\n    \\\\two `qpk add x`\n;\n", 1 },
+        .{ "QPK-CMD-2", fetcher, "fn f(p: anytype) void { p(\"to repair, run:\\nqpk recover\\n\", .{}); }\n", 1 },
+        .{ "QPK-CMD-2", fetcher, "fn f(p: anytype) void { p(\"to repair, run:\\n\\tqpk recover\\n\", .{}); }\n", 1 },
+        .{ "QPK-CMD-2", fetcher, "const t =\n    \\\\to repair, run:\n    \\\\qpk recover\n;\n", 1 },
         // The name of the running command in front of a message, and a test.
         .{ "QPK-CMD-2", fetcher, "fn f(p: anytype) void { p(\"qpk lock: no section; run {f}\\n\", .{process_scope.here(&.{.{ .id = .lock }})}); }\n", 0 },
         .{ "QPK-CMD-2", fetcher, "test \"t\" { try eql(\"run `qpk lock`\", x); }\n", 0 },
@@ -1337,6 +1343,25 @@ test "QPK-CMD-2/4: a message gets its qpk command from command_text, and only ma
         defer r.deinit(a);
         try std.testing.expectEqual(case[3], r.findings.items.len);
     }
+}
+
+test "QPK-CMD-2: the commands with -g are those of the parser" {
+    const std = @import("std");
+    const cli_args = @import("qpk_cli_args");
+    const a = std.testing.allocator;
+    var want: std.ArrayList([]const u8) = .empty;
+    defer want.deinit(a);
+    for (&cli_args.COMMANDS) |*spec| {
+        if (spec.takesGlobal()) try want.append(a, spec.name);
+        // A subcommand with `-g` needs its two words in the list.
+        for (spec.sub) |*sub| try std.testing.expect(!sub.takesGlobal());
+    }
+    std.mem.sort([]const u8, want.items, {}, struct {
+        fn less(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.less);
+    try std.testing.expectEqualDeep(want.items, @as([]const []const u8, &GLOBAL_COMMANDS));
 }
 
 test "QPK-MANIFEST-1: a command does not write a whole new text over a manifest" {
