@@ -52,8 +52,10 @@ def main():
     work = os.path.realpath(tempfile.mkdtemp(prefix="test-qsrv-install."))
     srv = None
     try:
-        # A qpk that takes the test key, and qsrv as the release packs it.
-        h.run_cmd([zig, "build", "qpk", "-Dprecompile-metal=false", "-Dallow-test-release-key=true", "--prefix", f"{work}/tk"], cwd=ROOT)
+        # The key of the releases and tags, a qpk that has it built in, and qsrv as the release packs it.
+        ssh_key = f"{work}/key"
+        h.run_cmd(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", ssh_key])
+        h.run_cmd([zig, "build", "qpk", "-Dprecompile-metal=false", f"-Dtest-release-key={h.public_key(ssh_key)}", "--prefix", f"{work}/tk"], cwd=ROOT)
         qpk = f"{work}/tk/bin/qpk"
         packed = os.path.abspath(args.archive_dir) if args.archive_dir else f"{work}/packed"
         if not args.archive_dir:
@@ -61,15 +63,6 @@ def main():
         archive = f"qsrv-{ver}-{target}.tar.gz"
         with open(f"{packed}/{archive}.meta.json", encoding="utf-8") as f:
             meta = json.load(f)
-
-        key, pem = f"{work}/sign.pem", f"{work}/release.pem"
-        h.run_cmd(["openssl", "genrsa", "-out", key, "2048"])
-        h.run_cmd(["openssl", "rsa", "-in", key, "-pubout", "-out", pem])
-        der = subprocess.check_output(["openssl", "pkey", "-pubin", "-in", pem, "-outform", "DER"])
-        with open(f"{work}/key.der", "wb") as f:
-            f.write(der)
-        ssh_key = f"{work}/tag-key"
-        h.run_cmd(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", ssh_key])
 
         major, minor, _ = ver.split(".")
         newer = f"{major}.{int(minor) + 1}.0"
@@ -86,7 +79,7 @@ def main():
             for asset in assets:
                 shutil.copyfile(f"{packed}/{asset['name']}", f"{folder}/{asset['name']}")
                 entries.append({**{k: v for k, v in asset.items() if k not in ("schema", "toolchain")}, "kind": "prebuilt"})
-            h.sign_release_dir(folder, key, pem, {
+            h.sign_release_dir(folder, ssh_key, {
                 "schema": 1, "package": "quickserve", "version": version, "tag": f"qsrv-v{version}",
                 "commit": commit, "source_archive": source, "assets": entries,
             })
@@ -109,7 +102,6 @@ def main():
                 "PATH": f"{trap}:/usr/bin:/bin", "HOME": home, "QUICKPACK_HOME": f"{work}/{name}/qpk",
                 "QPK_NO_MODIFY_PATH": "1",
                 "QPK_GITHUB_API_URL": f"http://127.0.0.1:{srv.server_port}",
-                "QPK_RELEASE_KEY_SHA256": h.sha256_file(f"{work}/key.der"),
                 # Nothing but this host: git reads files only, and every other download meets a dead proxy.
                 "GIT_ALLOW_PROTOCOL": "file", "GIT_CONFIG_COUNT": "1",
                 "GIT_CONFIG_KEY_0": f"url.file://{bare}.insteadOf", "GIT_CONFIG_VALUE_0": f"https://github.com/{SLUG}.git",
@@ -197,6 +189,18 @@ def main():
         check_program(f"{env['HOME']}/.local/bin/qsrv", env)
         no_compiler("install beside a newer release")
         print("PASS 5: one line names a newer release outside the range")
+
+        # 6. The qpk that is released does not have the test key: it refuses, without a lock and with one.
+        fingerprint = h.run_cmd(["ssh-keygen", "-lf", f"{ssh_key}.pub"]).stdout.split()[1]
+        env = env_for("other-key")
+        cwd = folder("other-key")
+        for file, command in (("quickpack.yaml", ["lock"]), ("quickpack.lock", ["install"]), ("quickpack.lock", ["install", "--frozen"])):
+            shutil.copyfile(f"{work}/project-qsrv/cwd/{file}", f"{cwd}/{file}")
+            r = h.run_cmd([f"{ROOT}/zig-out/bin/qpk", *command], cwd=cwd, env=env, check=False)
+            assert r.returncode != 0 and f"signed with unrecognized key {fingerprint}" in r.stderr, (command, r.stderr)
+            assert not os.path.exists(f"{cwd}/.quickpack/libs/quickserve"), command
+        no_compiler("a refused install")
+        print("PASS 6: a qpk without the test key refuses the release, listed and locked")
     finally:
         if srv is not None:
             srv.shutdown()
