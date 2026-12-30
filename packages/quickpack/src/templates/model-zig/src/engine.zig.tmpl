@@ -1,0 +1,15 @@
+//! Makes the model known when a server loads this library. Your code goes into model.zig.
+const std = @import("std");
+const builtin = @import("builtin");
+const qe = @import("quickengine");
+const model = @import("model.zig");
+
+fn register() callconv(.c) void {
+    if (qe.qs_engine_register_model(model.qs_model_vtable()) != qe.QS_ENGINE_OK)
+        std.debug.print("@NAME@: {s}\n", .{qe.lastRegisterError()});
+}
+
+const init_section = if (builtin.os.tag == .macos) "__DATA,__mod_init_func" else ".init_array";
+
+/// The system runs `register` when a server loads this library.
+export const @IDENT@_init: *const fn () callconv(.c) void linksection(init_section) = &register;

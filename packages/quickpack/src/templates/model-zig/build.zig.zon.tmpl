@@ -1,0 +1,19 @@
+.{
+    .name = .@IDENT@,
+    .version = "0.1.0",
+    .fingerprint = @FINGERPRINT@,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "quickpack.yaml",
+        "recipes",
+        "src",
+    },
+    .dependencies = .{
+        .quicksilver = .{
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/@QUICKSILVER_COMMIT@.tar.gz",
+            .hash = "@QUICKSILVER_HASH@",
+        },
+    },
+}
