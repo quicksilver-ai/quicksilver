@@ -212,7 +212,7 @@ In CI, pass the fingerprint from the publisher's own channel on every `qpk` comm
 qpk install --frozen --trust-publisher <publisher>=SHA256:<base64>
 ```
 
-`qpk add`, `lock`, `update`, `install`, `approve` and `remove` accept this flag. `qpk` does not save it. You can give the flag more than once for one publisher, for example while it changes its key. `qpk` then accepts a release signed with any of these keys. `qpk` ignores the flag for a publisher that is already in your trusted keys file. With the flag, `qpk` stops if the release has no signature or another key, or if `ssh-keygen` is missing.
+`qpk add`, `lock`, `update`, `install`, `approve`, `remove` and `uninstall` accept this flag. `qpk` does not save it. You can give the flag more than once for one publisher, for example while it changes its key. `qpk` then accepts a release signed with any of these keys. `qpk` ignores the flag for a publisher that is already in your trusted keys file. With the flag, `qpk` stops if the release has no signature or another key, or if `ssh-keygen` is missing.
 
 The other way is to save the key once on each computer. A CI job that starts with an empty home folder must do this at the start of each job. Get the key line from the publisher's own channel:
 

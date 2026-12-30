@@ -90,7 +90,7 @@ To close a shared object, let each user call `tryAcquire` first and `release` at
 
 The closing thread calls `beginClose`. If it returns true, call `waitDrained` and then free the object. If it returns false, another thread is already closing it.
 
-Keep the `KillableRef` itself in memory that outlives the object. The last `release` can still use it for a moment after `waitDrained` has returned.
+After `waitDrained` returns, you can free the object and its `KillableRef`. The last `release` does not use the `KillableRef` after it lowers the count.
 
 ## Errors and limits
 
