@@ -1,7 +1,7 @@
 Quicksilver `quickformats` Third-Party Notices
 
 This package is licensed under the Apache License, Version 2.0, and incorporates
-or adapts code from the following open-source project:
+or adapts code from the following open-source projects:
 
 --------------------------------------------------------------------------------
 mlx-serve (https://github.com/ddalcu/mlx-serve)
@@ -12,6 +12,16 @@ Ported / adapted components in `packages/quickformats/src/`:
 - `containers/tiktoken.zig`: `appendModel`, `appendToken` and `bytesToUnicode`
   (from `tiktokenToTokenizerJsonWith` in `src/sdk/tokenizer/load.zig` and
   `buildBytesToUnicode` in `src/sdk/tokenizer/pretokenize.zig`).
+
+--------------------------------------------------------------------------------
+Sushi (https://github.com/beamivalice/sushi)
+Copyright (c) 2026 Theinruj Toranavikrai
+Copyright (c) 2026 David Dalcu
+Licensed under the MIT License (below).
+
+- `containers/tiktoken.zig`: `bytesToUnicode`. The function of mlx-serve that it
+  is adapted from is the same as `buildBytesToUnicode` in
+  `src/text/tokenizer.zig` of Sushi (commit 908cf679).
 
 --------------------------------------------------------------------------------
 MIT License Text (applies to MIT-licensed upstream components above):

@@ -57,7 +57,7 @@ python3 scripts/check-skill-docs.py
 ./zig-out/bin/qpk scan .agents/skills
 ```
 
-- **Full headless CPU suite**: `zig build test -Dprecompile-metal=false` (requires tokenizer adapter fetched above).
+- **Full headless CPU suite**: `zig build test -Dprecompile-metal=false` (requires the tokenizer adapter fetched above, and a system `ruby` with Psych for the `qsyaml-oracle` step).
 - **GPU tests**: `zig build gpu-test` (Metal host) or `zig build cuda-driver-test -Dprecompile-metal=false` (Linux + NVIDIA GPU + CUDA Toolkit).
 - **Regenerating `scripts/qpk-paths.tsv`**: never hand-edit; run `zig build qpk-paths-gen -Dtarget=aarch64-macos -Dprecompile-metal=true -Doptimize=ReleaseFast` whenever changing files in any package's build closure.
 

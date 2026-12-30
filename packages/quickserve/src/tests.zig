@@ -2305,6 +2305,21 @@ test "http: /v1/chat/completions host-owned ChatTemplate (sampling, SSE, non-str
         try std.testing.expectEqual(@as(u16, 400), r1.status);
         try std.testing.expect(std.mem.indexOf(u8, r1.body, "unsupported_content_part") != null);
 
+        // An entry of `tools` that is not an object -> 400 with its index, also if the request turns the tools off
+        for ([_]struct { fields: []const u8, message: []const u8 }{
+            .{ .fields = "\"tools\":[\"x\"]", .message = "'tools[0]' must be an object" },
+            .{ .fields = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"ping\"}},null]", .message = "'tools[1]' must be an object" },
+            .{ .fields = "\"tools\":[[]],\"tool_choice\":\"none\"", .message = "'tools[0]' must be an object" },
+        }) |case| {
+            const req = try std.fmt.allocPrint(gpa, "{{\"model\":\"chat-model\",\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}],{s}}}", .{case.fields});
+            defer gpa.free(req);
+            var r = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", req, null);
+            defer r.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 400), r.status);
+            try std.testing.expect(std.mem.indexOf(u8, r.body, case.message) != null);
+            try std.testing.expect(std.mem.indexOf(u8, r.body, "\"param\":\"tools\"") != null);
+        }
+
         // top_logprobs without logprobs:true -> 400
         var r2 = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"top_logprobs\":2}", null);
         defer r2.deinit(gpa);
@@ -4141,7 +4156,9 @@ test "cli: parseCommand dispatches qsrv bench flags and rejects missing/HTTP-onl
     try std.testing.expectEqual(@as(?u64, 400), ported.bench.guard_gib);
     try std.testing.expectEqualStrings("^a", ported.bench.valid_require.?);
     try std.testing.expectEqualStrings("b$", ported.bench.valid_forbid.?);
-    try std.testing.expectEqualStrings("mtp", ported.bench.drafter.?);
+    try std.testing.expectEqual(.mtp, ported.bench.drafter.?);
+    const builtin_drafts = try qs.cli.parseCommand(&.{ "bench", "--drafter", "speculative" });
+    try std.testing.expectEqual(.speculative, builtin_drafts.bench.drafter.?);
     try std.testing.expectError(error.InvalidValue, qs.cli.parseCommand(&.{ "bench", "--drafter", "eagle" }));
     try std.testing.expectError(error.InvalidValue, qs.cli.parseCommand(&.{ "bench", "--guard-gib", "0" }));
     try std.testing.expectError(error.DuplicateFlag, qs.cli.parseCommand(&.{ "bench", "--drafter", "none", "--drafter", "mtp" }));
@@ -4624,10 +4641,11 @@ test "#1028: EngineHost.open refuses over-budget model via load_bytes BEFORE cal
         qs.EngineHost.open(gpa, &Spy.table, .{
             .model_dir = "/models/oversized",
             .memory_budget = 8 * 1024 * 1024, // 8 MiB < 16 MiB load_bytes
+            .memory_budget_hint = "Use a smaller model.",
         }, 0, &v),
     );
     try std.testing.expectEqual(@as(usize, 0), Spy.open_calls);
-    try std.testing.expect(std.mem.indexOf(u8, v.whySlice(), "load_bytes") != null);
+    try std.testing.expectEqualStrings("the model needs 0.02 GiB of memory, but the limit is 0.00 GiB. Use a smaller model.", v.whySlice());
 }
 
 test "#1869: EngineHost.open closes an engine that reserved more than the budget, its cache included" {
@@ -6579,6 +6597,48 @@ test "http (#1618 point 5): client TCP disconnect during blocked prefill cancels
     }
 }
 
+test "cli: the help and the parsers agree on every option of qsrv, bench and recipe show (#2090)" {
+    const gpa = std.testing.allocator;
+    // The sentences of the help that list options.
+    const recipe_part = blk: {
+        const start = std.mem.indexOf(u8, qs.cli.USAGE, "The recipe options are").?;
+        break :blk qs.cli.USAGE[start..std.mem.indexOfPos(u8, qs.cli.USAGE, start, "\n\n").?];
+    };
+    const bench_part = blk: {
+        const start = std.mem.indexOf(u8, qs.cli.USAGE, "bench takes every option below but these: ").?;
+        break :blk qs.cli.USAGE[start..std.mem.indexOfPos(u8, qs.cli.USAGE, start, "\n").?];
+    };
+    for (qs.cli.OPTIONS) |o| {
+        errdefer std.debug.print("option {s}\n", .{o.flag});
+        const number = if (o.value) |v| std.mem.startsWith(u8, v, "<u") else false;
+        const with_value = [_][]const u8{ o.flag, if (number) "1" else "x" };
+        const args: []const []const u8 = if (o.value == null) with_value[0..1] else &with_value;
+        for ([_]struct { prefix: []const []const u8, taken: bool }{
+            .{ .prefix = &.{}, .taken = true },
+            .{ .prefix = &.{"bench"}, .taken = o.bench },
+            .{ .prefix = &.{ "recipe", "show" }, .taken = o.recipe },
+            .{ .prefix = &.{ "recipe", "help" }, .taken = o.recipe },
+        }) |command| {
+            const all = try std.mem.concat(gpa, []const u8, &.{ command.prefix, args });
+            defer gpa.free(all);
+            if (command.taken) _ = try qs.cli.parseCommand(all) else try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(all));
+        }
+
+        const line = try std.fmt.allocPrint(gpa, "\n  {s} ", .{o.flag});
+        defer gpa.free(line);
+        try std.testing.expect(std.mem.indexOf(u8, qs.cli.USAGE, line) != null);
+        try std.testing.expectEqual(o.recipe, listsFlag(recipe_part, o.flag));
+        try std.testing.expectEqual(!o.bench, listsFlag(bench_part, o.flag));
+    }
+    try std.testing.expect(std.mem.indexOf(u8, qs.cli.USAGE, "every route except /health") != null);
+}
+
+fn listsFlag(text: []const u8, flag: []const u8) bool {
+    var words = std.mem.tokenizeAny(u8, text, " ,.\n");
+    while (words.next()) |word| if (std.mem.eql(u8, word, flag)) return true;
+    return false;
+}
+
 test "cli: --prompt-logits-dump flag, help text, and option merge" {
     const gpa = std.testing.allocator;
 
@@ -8366,7 +8426,7 @@ test "sse (#1826): rows 11, 13, 14 tool holdback, post-drain tool parse, and flu
         var parse_count: OomAllocator = .{ .child = parse_arena.allocator() };
         const reply = "<tool_call>{\"name\":\"ping\",\"arguments\":{}}</tool_call>";
         const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"parameters\":{\"type\":\"object\"}}}]";
-        try std.testing.expect((try qs.tokenizer.parseToolCallsFromContentAlloc(parse_count.allocator(), reply, tools, true, .model_stop)) != null);
+        try std.testing.expect((try qs.tokenizer.parseToolCallsFromContentAlloc(parse_count.allocator(), reply, tools, .model_stop)) != null);
         const parse_allocs = parse_count.count;
         var first_failed: ?usize = null;
         var last_failed: usize = 0;

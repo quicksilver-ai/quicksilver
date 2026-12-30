@@ -49,6 +49,8 @@ pub const OpenConfig = struct {
     context: u32 = 0,
     max_concurrent: u32 = 0,
     memory_budget: u64 = 0,
+    /// Sentences for the user after the sizes, if the model needs more than `memory_budget`.
+    memory_budget_hint: []const u8 = "",
     settings_json: []const u8 = "",
     options_json: []const u8 = "",
     served_model_name: ?[]const u8 = null,
@@ -638,7 +640,7 @@ pub const EngineHost = struct {
         if (quickplan.budgetFromOpen(cfg.memory_budget)) |budget| {
             var est_bytes: u64 = 0;
             const lbv = qe.Verdict.accept(table.load_bytes.?(&open_args, &est_bytes));
-            if (lbv.isOk()) try refuseOverBudget(.before_open, est_bytes,budget, host_state, out_verdict);
+            if (lbv.isOk()) try refuseOverBudget(.before_open, est_bytes, budget, cfg.memory_budget_hint, host_state, out_verdict);
         }
 
         const handle = table.open.?(&open_args, &raw_info, &verdict) orelse {
@@ -675,7 +677,7 @@ pub const EngineHost = struct {
         if (quickplan.budgetFromOpen(cfg.memory_budget)) |budget| {
             var mem: qe.Memory = .{};
             table.memory.?(handle, &mem);
-            try refuseOverBudget(.after_open, mem.active +| mem.cache, budget, host_state, out_verdict);
+            try refuseOverBudget(.after_open, mem.active +| mem.cache, budget, cfg.memory_budget_hint, host_state, out_verdict);
         }
 
         const chosen_name: []const u8 = blk: {
@@ -709,11 +711,17 @@ pub const EngineHost = struct {
     }
 
     /// Refuses the open if the engine needs more memory than the budget. After open, the caller's `errdefer` closes the engine.
-    fn refuseOverBudget(check: quickplan.BudgetCheck, bytes: u64, budget: u64, host_state: *HostCallbackState, out_verdict: ?*qe.Verdict) OpenError!void {
+    fn refuseOverBudget(check:quickplan.BudgetCheck, bytes: u64, budget: u64, hint: []const u8, host_state: *HostCallbackState, out_verdict: ?*qe.Verdict) OpenError!void {
         var msg: quickplan.MessageBuffer = undefined;
-        const why = quickplan.overBudget(check, bytes, budget, &msg) orelse return;
+        const sizes = quickplan.overBudget(check, bytes, budget, &msg) orelse return;
         host_state.opening.store(false, .release);
-        if (out_verdict) |ov| ov.* = qe.Verdict.named(.failed, why);
+        if (out_verdict) |ov| {
+            var text: [qe.MAX_VERDICT_WHY_BYTES]u8 = undefined;
+            const why = std.fmt.bufPrint(&text, "{s}{s}{s}", .{ sizes, if (hint.len > 0) ". " else "", hint }) catch |err| switch (err) {
+                error.NoSpaceLeft => sizes,
+            };
+            ov.* = qe.Verdict.named(.failed, why);
+        }
         return error.EngineOpenFailed;
     }
 
@@ -749,7 +757,7 @@ pub const EngineHost = struct {
         if (quickplan.budgetFromOpen(cfg.memory_budget)) |budget| {
             var est_bytes: u64 = 0;
             const lbv = V1CompatAdapter.copyVerdict(v1_tbl.load_bytes.?(&v1_open, &est_bytes));
-            if (lbv.isOk()) try refuseOverBudget(.before_open, est_bytes,budget, host_state, out_verdict);
+            if (lbv.isOk()) try refuseOverBudget(.before_open, est_bytes, budget, cfg.memory_budget_hint, host_state, out_verdict);
         }
 
         var raw_v1_info: qe.v1.Info = .{};
@@ -854,7 +862,8 @@ pub const EngineHost = struct {
         return openLibraryInSlot(allocator, library, cfg, created_unix, out_verdict, null, null);
     }
 
-    /// Open an engine from a library that `EngineLibrary.load` returned. Call it once per library.
+    /// Open an engine from a library that `EngineLibrary.load` returned. If it fails before any plugin code has run,
+    /// it closes the library. So call it again only for a library whose engine table was read without an error.
     pub fn openLibrary(
         allocator: Allocator,
         library: EngineLibrary,

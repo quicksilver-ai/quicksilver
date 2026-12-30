@@ -4,9 +4,8 @@
 #
 # Single owner of the release assembly & pre-publish validation of quickpack (tag qpk-v*) and
 # quickserve (tag qsrv-v*), and of which tag belongs to which package.
-# Called by BOTH `rehearse-publish` (workflow_dispatch dry_run) and `publish`
-# (tag push) in `.github/workflows/release-qpk.yml` so rehearsal and real
-# publishing always assemble and verify the exact same release files.
+# `rehearse-publish` in `.github/workflows/release-qpk.yml` calls it, rehearses the publish with the
+# files and uploads them. `scripts/publish-qpk-release.sh` signs and publishes those same files.
 #
 # --publish-args gets the arguments for `qpk publish`, one per line: the package, the source archive
 # and every asset. The qpk that publishes is the one in the qpk archives of the same run: they are in
@@ -29,7 +28,6 @@ usage:
     [--publish-args <file>] \
     [--tag <qpk-vX.Y.Z|qsrv-vX.Y.Z>] \
     [--host-target <linux-x86_64|linux-arm64|darwin-arm64>] \
-    [--public-pem-file <file>] \
     [--summary <file>]
 
   scripts/prepare-qpk-release.sh --print-package --tag <qpk-vX.Y.Z|qsrv-vX.Y.Z>
@@ -50,7 +48,6 @@ native_json=""
 bin_dir=""
 explicit_tag=""
 host_target="linux-x86_64"
-public_pem_file=""
 summary_file=""
 package=""
 qpk_dist=""
@@ -70,7 +67,6 @@ while [[ $# -gt 0 ]]; do
     --publish-args) publish_args_file="${2:-}"; shift 2 ;;
     --tag) explicit_tag="${2:-}"; shift 2 ;;
     --host-target) host_target="${2:-}"; shift 2 ;;
-    --public-pem-file) public_pem_file="${2:-}"; shift 2 ;;
     --summary) summary_file="${2:-}"; shift 2 ;;
     -h|--help) usage ;;
     *) echo "prepare-qpk-release: unknown argument: $1" >&2; usage ;;
@@ -293,12 +289,12 @@ device_ver=$(awk '/^  version: / {print $2; exit}' packages/quickdevice/quickpac
   exit 1
 }
 
-pinned=$(qs_release_verify_pinned_key_consistency prepare-qpk-release ".")
+release_keys=$(qs_release_keys prepare-qpk-release)
 
 source_archive="$package-$version-source.tar.gz"
 archives=("$prefix-$version-darwin-arm64.tar.gz" "$prefix-$version-linux-arm64.tar.gz" "$prefix-$version-linux-x86_64.tar.gz")
 # Nothing else may be in the folder, above all no archive of another package.
-own_files=("${archives[@]}" "$source_archive" provenance.json release.pem)
+own_files=("${archives[@]}" "$source_archive" provenance.json)
 if [[ "$package" == quickpack ]]; then
   own_files+=(install-qpk.sh)
 else
@@ -371,14 +367,6 @@ for name in "${other_assets[@]}"; do
   [[ -s "$dist/$name" ]] || { echo "prepare-qpk-release: missing $name" >&2; exit 1; }
 done
 
-if [[ -n "$public_pem_file" ]]; then
-  qs_release_emit_verified_public_pem prepare-qpk-release "$public_pem_file" "$dist/release.pem" "$pinned"
-  other_assets+=(release.pem)
-elif [[ -e "$dist/release.pem" ]]; then
-  echo "prepare-qpk-release: $dist/release.pem was not made by this script" >&2
-  exit 1
-fi
-
 mkdir -p "$bin_dir"
 host_archive="$qpk_dist/qpk-$qpk_ver-$host_target.tar.gz"
 [[ -s "$host_archive" ]] || { echo "prepare-qpk-release: missing host archive: $host_archive" >&2; exit 1; }
@@ -393,6 +381,13 @@ if [[ "$got_ver" == *"[test-key]"* ]]; then
   echo "prepare-qpk-release: refusing test-key qpk build ('$got_ver')" >&2
   exit 1
 fi
+while IFS= read -r key; do
+  # The key is one string in the program: qpk builds the text of release-keys.pub in.
+  grep -aFq "${key#* }" "$bin_dir/qpk" || {
+    echo "prepare-qpk-release: the packaged qpk does not have the release key '$key' built in" >&2
+    exit 1
+  }
+done <<< "$release_keys"
 
 summary_assets=("${expected_tarballs[@]}" "${other_assets[@]}")
 

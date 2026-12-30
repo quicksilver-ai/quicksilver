@@ -2353,8 +2353,7 @@ fn splitAssetArg(raw_arg: []const u8) struct { archive: []const u8, explicit_met
 }
 
 fn isAuxiliaryAssetName(base: []const u8) bool {
-    return std.mem.eql(u8, base, "release.pem") or
-        std.mem.eql(u8, base, "release.pub") or
+    return std.mem.eql(u8, base, "release.pub") or
         std.mem.eql(u8, base, "provenance.json") or
         std.mem.eql(u8, base, "install-qpk.sh");
 }
@@ -2631,7 +2630,7 @@ fn stageAndValidateExtraAssets(
         }
 
         // No `.meta.json` receipt: ONLY allow explicit non-tarball release helpers
-        // (`release.pem`, `provenance.json`, `install-qpk.sh`) or standalone `qpk`
+        // (`provenance.json`, `install-qpk.sh`) or standalone `qpk`
         // installer tarballs (containing `bin/qpk` or root `qpk` for `qpk-*` without
         // `quickpack.yaml`) as `.auxiliary`. Refuse everything else (including `.tgz`,
         // raw binaries, or package `.tar.gz` missing its receipt) (#1641).
@@ -2755,58 +2754,9 @@ pub fn validatePublishExtraAssets(
     );
 }
 
-/// Validates that `--sign-key` is readable and permitted for the target repository.
-///
-/// Third-party publishers must sign releases with an OpenSSH key (`ssh-keygen -t ed25519`)
-/// so `qpk publish` attaches `release.pub` and consumers verify `SHA256SUMS.sig` via
-/// `ssh-keygen -Y verify` (#1550, #1867). OpenSSL PEM keys are reserved for official
-/// `quicksilver-ai/*` releases and require `--asset release.pem`.
-pub fn validatePublishSigningKeyForRepo(
-    a: Allocator,
-    key_path: []const u8,
-    repo_slug_opt: ?[]const u8,
-    has_release_pem: bool,
-) Error!trust.SigningKeyFormat {
-    const key_fmt = trust.detectSigningKeyFormat(a, key_path) catch |err| switch (err) {
-        trust.Error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            std.debug.print("qpk publish: cannot read or recognize signing key '{s}' ({s})\n", .{ key_path, @errorName(err) });
-            return error.CommandFailed;
-        },
-    };
-    if (key_fmt == .openssl_pem) {
-        const is_official = if (repo_slug_opt) |slug| trust.isOfficialRepoSlug(slug) else false;
-        if (!is_official) {
-            std.debug.print(
-                "qpk publish: OpenSSL PEM signing key '{s}' is only supported for official quicksilver-ai/* releases; third-party publishers must sign with an OpenSSH key (generate one with `ssh-keygen -t ed25519`)\n",
-                .{key_path},
-            );
-            return error.CommandFailed;
-        }
-        if (!has_release_pem) {
-            std.debug.print(
-                "qpk publish: OpenSSL PEM signing key '{s}' requires `--asset release.pem` so the signature can be verified\n",
-                .{key_path},
-            );
-            return error.InvalidAsset;
-        }
-    }
-    return key_fmt;
-}
-
-/// The key of a release, after every check that needs neither the network nor a write.
-pub const SigningKey = struct {
-    format: trust.SigningKeyFormat,
-    /// Set for an OpenSSH key: qpk attaches it as `release.pub`.
-    ssh_pub: ?trust.SshPublicKeyInfo = null,
-
-    pub fn deinit(self: *SigningKey, a: Allocator) void {
-        if (self.ssh_pub) |*info| info.deinit(a);
-    }
-};
-
-/// Checks `--sign-key` together with the names of the `--asset` files. `qpk publish --check` and
-/// `--apply` both call this, so that a check never accepts flags that the publish refuses (#2084).
+/// Checks `--sign-key` together with the names of the `--asset` files, and returns the public key,
+/// which qpk attaches as `release.pub`. `qpk publish --check` and `--apply` both call this, so that a
+/// check never accepts flags that the publish refuses (#2084).
 pub fn resolveSigningKey(
     a: Allocator,
     io: std.Io,
@@ -2814,17 +2764,24 @@ pub fn resolveSigningKey(
     repo_slug_opt: ?[]const u8,
     extra_assets: []const []const u8,
     tool_env: tools.EnvLookup,
-) Error!SigningKey {
-    var has_pem = false;
-    var has_pub = false;
+) Error!trust.SshPublicKeyInfo {
+    trust.checkSigningKeyFile(a, key_path) catch |err| switch (err) {
+        trust.Error.OutOfMemory => return error.OutOfMemory,
+        trust.Error.InvalidSshKey => {
+            std.debug.print("qpk publish: signing key '{s}' is not an OpenSSH key; generate one with `ssh-keygen -t ed25519`\n", .{key_path});
+            return error.CommandFailed;
+        },
+        trust.Error.KeyFileReadableByOthers => {
+            std.debug.print("qpk publish: other users can read the signing key '{s}'; run `chmod 600` on it first\n", .{key_path});
+            return error.CommandFailed;
+        },
+        else => {
+            std.debug.print("qpk publish: cannot read signing key '{s}' ({s})\n", .{ key_path, @errorName(err) });
+            return error.CommandFailed;
+        },
+    };
     for (extra_assets) |raw| {
-        const name = std.fs.path.basename(splitAssetArg(raw).archive);
-        if (std.mem.eql(u8, name, "release.pem")) has_pem = true;
-        if (std.mem.eql(u8, name, "release.pub")) has_pub = true;
-    }
-    const format = try validatePublishSigningKeyForRepo(a, key_path, repo_slug_opt, has_pem);
-    if (format != .ssh) return .{ .format = format };
-    if (has_pub) {
+        if (!std.mem.eql(u8, std.fs.path.basename(splitAssetArg(raw).archive), "release.pub")) continue;
         std.debug.print("qpk publish: do not pass --asset release.pub manually when signing with an SSH key; qpk attaches release.pub automatically\n", .{});
         return error.InvalidAsset;
     }
@@ -2839,7 +2796,12 @@ pub fn resolveSigningKey(
             return error.CommandFailed;
         },
     };
-    return .{ .format = format, .ssh_pub = info };
+    if (repo_slug_opt) |slug| {
+        if (trust.isOfficialRepoSlug(slug) and !trust.isOfficialKey(&info)) {
+            std.debug.print("qpk publish: warning: {s} is not a built-in key, so qpk will refuse this release of {s}\n", .{ info.fingerprint, slug });
+        }
+    }
+    return info;
 }
 
 const DELETE_DRAFT_ADVICE = "qpk publish: a draft resumes only with the files it was made with; delete the draft release '{s}', then publish again (in CI: run all jobs again)\n";
@@ -2949,37 +2911,27 @@ pub fn publishPackageRelease(
         });
     }
 
-    // If signing with an OpenSSH key, derive and attach `release.pub` BEFORE computing
-    // SHA256SUMS so `release.pub` is automatically covered by the signed checksum manifest
-    // (#1550). OpenSSL PEM keys keep the existing official release-qpk.yml path.
-    var sign_fmt_opt: ?trust.SigningKeyFormat = null;
+    // Attach `release.pub` BEFORE computing SHA256SUMS, so that the signed list covers it (#1550).
     var ssh_pub_info_opt: ?trust.SshPublicKeyInfo = null;
     defer if (ssh_pub_info_opt) |*info| info.deinit(a);
     if (opts.sign_key) |key_path| {
-        const signing_key = try resolveSigningKey(a, io, key_path, remote_repo_slug, opts.extra_assets, opts.tool_env);
-        sign_fmt_opt = signing_key.format;
-        if (signing_key.ssh_pub) |info| {
-            var pub_info = info;
-            errdefer pub_info.deinit(a);
-            const pub_contents = try std.fmt.allocPrint(a, "{s}\n", .{pub_info.canonical_line});
-            defer a.free(pub_contents);
-            fsopen.replaceFile(a, dist_dir.fd, "release.pub", pub_contents, .{
-                .source = .project,
-                .max_bytes = 0,
-            }) catch |err| return mapFsErr(err);
-            const pub_sha = fsopen.sha256BytesHex(pub_contents);
-            const pub_name = try a.dupe(u8, "release.pub");
-            errdefer a.free(pub_name);
-            const pub_path = try std.fmt.allocPrint(a, "{s}/release.pub", .{dist_dir_path});
-            errdefer a.free(pub_path);
-            try assets.append(a, .{
-                .name = pub_name,
-                .path = pub_path,
-                .sha256 = pub_sha,
-                .kind = .auxiliary,
-            });
-            ssh_pub_info_opt = pub_info;
-        }
+        ssh_pub_info_opt = try resolveSigningKey(a, io, key_path, remote_repo_slug, opts.extra_assets, opts.tool_env);
+        const pub_contents = try std.fmt.allocPrint(a, "{s}\n", .{ssh_pub_info_opt.?.canonical_line});
+        defer a.free(pub_contents);
+        fsopen.replaceFile(a, dist_dir.fd, "release.pub", pub_contents, .{
+            .source = .project,
+            .max_bytes = 0,
+        }) catch |err| return mapFsErr(err);
+        const pub_name = try a.dupe(u8, "release.pub");
+        errdefer a.free(pub_name);
+        const pub_path = try std.fmt.allocPrint(a, "{s}/release.pub", .{dist_dir_path});
+        errdefer a.free(pub_path);
+        try assets.append(a, .{
+            .name = pub_name,
+            .path = pub_path,
+            .sha256 = fsopen.sha256BytesHex(pub_contents),
+            .kind = .auxiliary,
+        });
     }
 
     // Write SHA256SUMS
@@ -3004,51 +2956,26 @@ pub fn publishPackageRelease(
         break :blk_sums spath;
     };
 
-    // Optional SHA256SUMS.sig (OpenSSH `ssh-keygen -Y sign` for SSH keys; OpenSSL SHA-256 for PEM keys)
     if (opts.sign_key) |key_path| {
         const sig_path = try std.fmt.allocPrint(a, "{s}/SHA256SUMS.sig", .{dist_dir_path});
         errdefer a.free(sig_path);
-        if (sign_fmt_opt == .ssh) {
-            trust.signAndSelfVerifySumsSsh(
-                a,
-                io,
-                key_path,
-                &ssh_pub_info_opt.?,
-                sums_path_ref,
-                sums_txt,
-                sig_path,
-                opts.tool_env,
-            ) catch |err| switch (err) {
-                trust.Error.OutOfMemory => return error.OutOfMemory,
-                trust.Error.SshKeygenNotFound => {
-                    std.debug.print("qpk publish: ssh-keygen (OpenSSH >= 8.2) is required to sign releases; install openssh-client or pass --no-sign\n", .{});
-                    return error.CommandFailed;
-                },
-                else => return error.CommandFailed,
-            };
-        } else {
-            var release_pem_path: ?[]const u8 = null;
-            for (assets.items) |as| {
-                if (std.mem.eql(u8, as.name, "release.pem")) {
-                    release_pem_path = as.path;
-                    break;
-                }
-            }
-            release_sums.signAndVerifyPemSums(
-                a,
-                io,
-                key_path,
-                sums_path_ref,
-                sig_path,
-                release_pem_path,
-                "qpk publish",
-                opts.tool_env,
-            ) catch |err| return switch (err) {
-                release_sums.PemSignError.OutOfMemory => error.OutOfMemory,
-                release_sums.PemSignError.ToolNotFound => error.GhNotAvailable,
-                else => error.CommandFailed,
-            };
-        }
+        trust.signAndSelfVerifySumsSsh(
+            a,
+            io,
+            key_path,
+            &ssh_pub_info_opt.?,
+            sums_path_ref,
+            sums_txt,
+            sig_path,
+            opts.tool_env,
+        ) catch |err| switch (err) {
+            trust.Error.OutOfMemory => return error.OutOfMemory,
+            trust.Error.SshKeygenNotFound => {
+                std.debug.print("qpk publish: ssh-keygen (OpenSSH >= 8.2) is required to sign releases; install openssh-client or pass --no-sign\n", .{});
+                return error.CommandFailed;
+            },
+            else => return error.CommandFailed,
+        };
         const sig_sha = try hashFileInDir(a, dist_dir.fd, "SHA256SUMS.sig");
         const sig_name = try a.dupe(u8, "SHA256SUMS.sig");
         errdefer a.free(sig_name);
@@ -4337,80 +4264,61 @@ test "error-path: sourceLayoutForPublish, buildAndVerifyAutoSourceArchive" {
     try std.testing.expect(runs >= 2);
 }
 
-test "error-path: validatePublishSigningKeyForRepo" {
-    const a = std.testing.allocator;
-    const io = std.testing.io;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "id_ed25519", .data = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "release.pem", .data = "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "garbage.key", .data = "not-a-key\n" });
-
-    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
-    defer a.free(tmp_abs);
-    const ssh_path = try std.fmt.allocPrint(a, "{s}/id_ed25519", .{tmp_abs});
-    defer a.free(ssh_path);
-    const pem_path = try std.fmt.allocPrint(a, "{s}/release.pem", .{tmp_abs});
-    defer a.free(pem_path);
-    const bad_path = try std.fmt.allocPrint(a, "{s}/garbage.key", .{tmp_abs});
-    defer a.free(bad_path);
-
-    // OpenSSH keys are accepted for both third-party and official repos (and unknown/local remotes).
-    try std.testing.expectEqual(trust.SigningKeyFormat.ssh, try validatePublishSigningKeyForRepo(a, ssh_path, "demo/monorepo", false));
-    try std.testing.expectEqual(trust.SigningKeyFormat.ssh, try validatePublishSigningKeyForRepo(a, ssh_path, null, false));
-    try std.testing.expectEqual(trust.SigningKeyFormat.ssh, try validatePublishSigningKeyForRepo(a, ssh_path, "quicksilver-ai/quicksilver", false));
-
-    // OpenSSL PEM keys are refused outside quicksilver-ai/* (even if release.pem is attached).
-    try std.testing.expectError(error.CommandFailed, validatePublishSigningKeyForRepo(a, pem_path, "demo/monorepo", false));
-    try std.testing.expectError(error.CommandFailed, validatePublishSigningKeyForRepo(a, pem_path, "demo/monorepo", true));
-    try std.testing.expectError(error.CommandFailed, validatePublishSigningKeyForRepo(a, pem_path, null, true));
-
-    // Official quicksilver-ai/* OpenSSL PEM requires --asset release.pem.
-    try std.testing.expectError(error.InvalidAsset, validatePublishSigningKeyForRepo(a, pem_path, "quicksilver-ai/quicksilver", false));
-    try std.testing.expectEqual(trust.SigningKeyFormat.openssl_pem, try validatePublishSigningKeyForRepo(a, pem_path, "quicksilver-ai/quicksilver", true));
-    try std.testing.expectEqual(trust.SigningKeyFormat.openssl_pem, try validatePublishSigningKeyForRepo(a, pem_path, "QUICKSILVER-AI/qwen4", true));
-
-    // Unrecognized key fails closed.
-    try std.testing.expectError(error.CommandFailed, validatePublishSigningKeyForRepo(a, bad_path, "demo/monorepo", false));
-
-    // OOM gate (EP-1).
-    const runs = try qsgate.run(struct {
-        fn call(alloc: Allocator, path: []const u8) !void {
-            _ = try validatePublishSigningKeyForRepo(alloc, path, "quicksilver-ai/quicksilver", true);
-        }
-    }.call, .{pem_path});
-    try std.testing.expect(runs >= 1);
-}
-
 test "error-path: resolveSigningKey" {
     const a = std.testing.allocator;
     const io = std.testing.io;
+    const env: tools.EnvLookup = .{ .path_override = "/usr/bin:/bin" };
+    const official = "quicksilver-ai/quicksilver";
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(root);
     const key = try std.fmt.allocPrint(a, "{s}/key", .{root});
     defer a.free(key);
-    try tmp.dir.writeFile(io, .{ .sub_path = "key", .data = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n" });
-    const pem = try std.fmt.allocPrint(a, "{s}/pem", .{root});
-    defer a.free(pem);
-    try tmp.dir.writeFile(io, .{ .sub_path = "pem", .data = "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n" });
-    const env: tools.EnvLookup = .{ .path_override = "/usr/bin:/bin" };
-    const official = "quicksilver-ai/quicksilver";
+    const other = try std.fmt.allocPrint(a, "{s}/other", .{root});
+    defer a.free(other);
 
-    try std.testing.expectError(error.InvalidAsset, resolveSigningKey(a, io, key, "demo/x", &.{"dist/release.pub"}, env));
-    // Not a real key: no public key can be made from it.
-    try std.testing.expectError(error.CommandFailed, resolveSigningKey(a, io, key, "demo/x", &.{}, env));
-    try std.testing.expectError(error.InvalidAsset, resolveSigningKey(a, io, pem, official, &.{"release.pub"}, env));
+    var gen = try tools.run(a, io, .ssh_keygen_sign, .{
+        .tool_args = &.{ "-t", "ed25519", "-N", "", "-f", key },
+        .env_lookup = env,
+    });
+    defer gen.deinit(a);
+    try std.testing.expect(gen.status == .exited and gen.status.exited == 0);
 
+    // One format for every repository.
+    for ([_]?[]const u8{ "demo/x", null, official }) |slug| {
+        var info = try resolveSigningKey(a, io, key, slug, &.{"dist/provenance.json"}, env);
+        info.deinit(a);
+        try std.testing.expectError(error.InvalidAsset, resolveSigningKey(a, io, key, slug, &.{"dist/release.pub"}, env));
+    }
+
+    // An OpenSSL key, no key at all, and a file that is not there.
+    for ([_][]const u8{ "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n", "not-a-key\n" }) |text| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "other", .data = text });
+        try std.testing.expectError(error.CommandFailed, resolveSigningKey(a, io, other, official, &.{}, env));
+    }
+    try tmp.dir.deleteFile(io, "other");
+    try std.testing.expectError(error.CommandFailed, resolveSigningKey(a, io, other, official, &.{}, env));
+
+    // A private key that other users can read, although its .pub is beside it.
+    {
+        var dir = try openTypedDir(a, root, false);
+        defer dir.close();
+        var file = try fsopen.openFile(a, dir.fd, "key", .{ .source = .project, .max_bytes = 64 * 1024 });
+        defer file.close();
+        try fsopen.chmodFd(file.fd, 0o640);
+        try std.testing.expectError(error.CommandFailed, resolveSigningKey(a, io, key, official, &.{}, env));
+        try fsopen.chmodFd(file.fd, 0o600);
+    }
+
+    // Without ssh-keygen, so that no run starts a process.
     const runs = try qsgate.run(struct {
-        fn body(alloc: Allocator, io_arg: std.Io, path: []const u8, e: tools.EnvLookup) !void {
-            var found = try resolveSigningKey(alloc, io_arg, path, official, &.{"dist/release.pem"}, e);
-            defer found.deinit(alloc);
-            try std.testing.expectEqual(trust.SigningKeyFormat.openssl_pem, found.format);
+        fn body(alloc: Allocator, io_arg: std.Io, path: []const u8) !void {
+            if (resolveSigningKey(alloc, io_arg, path, official, &.{}, .{ .path_override = "/nonexistent" })) |_| {
+                return error.TestUnexpectedResult;
+            } else |err| if (err != error.CommandFailed) return err;
         }
-    }.body, .{ io, pem, env });
+    }.body, .{ io, key });
     try std.testing.expect(runs >= 1);
 }
 

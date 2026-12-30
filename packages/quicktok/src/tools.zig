@@ -335,8 +335,8 @@ fn buildRemainingContentAlloc(
 /// 1. Strips Muse `to=self` reasoning (`withoutMuseReasoning`) and Inkling `<|content_thinking|>`.
 /// 2. Runs dialect dispatch (`parseToolCallsFor`, which gives tag text its declared type), filters inferred raw-JSON calls,
 ///    and falls back to bare-JSON inference when no structured calls were proposed.
-/// 3. Applies the single `ReadStatus` + `TextEnd` completeness gate BEFORE `parallel_tool_calls`,
-///    forced `tool_choice`, hoisting, or schema coercion.
+/// 3. Applies the single `ReadStatus` + `TextEnd` completeness gate BEFORE hoisting or schema
+///    coercion. The caller applies `parallel_tool_calls` and forced `tool_choice` to the result.
 /// 4. Returns `null` when zero calls pass (so the caller delivers the text and true finish_reason),
 ///    or `ParsedToolResult{ .calls, .content }` keeping good calls and placing any rejected calls'
 ///    text into `content` in order.
@@ -345,7 +345,6 @@ pub fn parseToolCallsFromContentAlloc(
     allocator: Allocator,
     content_text: []const u8,
     tools_json: ?[]const u8,
-    allow_parallel: bool,
     text_end: TextEnd,
 ) Allocator.Error!?ParsedToolResult {
     if (content_text.len == 0) return null;
@@ -371,7 +370,7 @@ pub fn parseToolCallsFromContentAlloc(
         else
             null) orelse
         return null;
-    return takeToolCallsAlloc(allocator, raw_calls, content_text, src, tools_json, allow_parallel, text_end);
+    return takeToolCallsAlloc(allocator, raw_calls, content_text, src, tools_json, text_end);
 }
 
 /// Steps 2 (rejection) to 4 of `parseToolCallsFromContentAlloc`. Takes ownership of `raw_calls`, also when it fails.
@@ -382,7 +381,6 @@ fn takeToolCallsAlloc(
     content_text: []const u8,
     src: []const u8,
     tools_json: ?[]const u8,
-    allow_parallel: bool,
     text_end: TextEnd,
 ) Allocator.Error!?ParsedToolResult {
     // Partition proposals via the single completeness rule before any downstream mutation.
@@ -427,14 +425,6 @@ fn takeToolCallsAlloc(
     else
         try buildRemainingContentAlloc(allocator, src, accepted_spans.items);
     errdefer allocator.free(remaining_content);
-
-    if (!allow_parallel and good.items.len > 1) {
-        for (good.items[1..]) |tc| {
-            allocator.free(tc.name);
-            allocator.free(tc.arguments);
-        }
-        good.shrinkRetainingCapacity(1);
-    }
 
     const calls = try good.toOwnedSlice(allocator);
     errdefer freeParsedToolCalls(allocator, calls);
@@ -605,15 +595,14 @@ test "error-path: takeToolCallsAlloc" {
         ;
 
         fn go(a: Allocator) !void {
-            // Two good calls, one of two calls kept, a good call before a cut one, and no good call.
-            for ([_]struct { reads: [2]ReadStatus, parallel: bool, calls: usize }{
-                .{ .reads = .{ .whole, .whole }, .parallel = true, .calls = 2 },
-                .{ .reads = .{ .whole, .whole }, .parallel = false, .calls = 1 },
-                .{ .reads = .{ .whole, .cut }, .parallel = true, .calls = 1 },
-                .{ .reads = .{ .cut, .cut }, .parallel = true, .calls = 0 },
+            // Two good calls, a good call before a cut one, and no good call.
+            for ([_]struct { reads: [2]ReadStatus, calls: usize }{
+                .{ .reads = .{ .whole, .whole }, .calls = 2 },
+                .{ .reads = .{ .whole, .cut }, .calls = 1 },
+                .{ .reads = .{ .cut, .cut }, .calls = 0 },
             }) |c| {
                 const raw = try rawCalls(a, c.reads);
-                var res = (try takeToolCallsAlloc(a, raw, src, src, tools_json, c.parallel, .length)) orelse {
+                var res = (try takeToolCallsAlloc(a, raw, src, src, tools_json, .length)) orelse {
                     try std.testing.expectEqual(c.calls, 0);
                     continue;
                 };

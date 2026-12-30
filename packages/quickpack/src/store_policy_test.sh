@@ -563,6 +563,8 @@ ln -s "$work/fs2-outside" .quickpack
 reject_fast "$qpk" init demo
 grep -q IsSymlink log
 test ! -d "$work/fs2-outside/backends"
+test ! -e quickpack.yaml
+test ! -e .qpk-history
 unlink .quickpack
 
 # QP09/QP10/QP11: `qpk remove` / `qpk add` refuse symlinked quickpack.yaml (no write-through).

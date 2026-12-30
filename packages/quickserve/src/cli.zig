@@ -1,11 +1,85 @@
 //! Strict CLI argument parser for `quickserve` (`qsrv`).
 
 const std = @import("std");
+const bench_run = @import("bench_run.zig");
 const http_server = @import("http_server.zig");
 const check_abi = @import("check_abi.zig");
 const kl_eval = @import("kl_eval.zig");
 
 pub const DEFAULT_ENGINE: []const u8 = "builtin";
+
+/// An option of `qsrv` itself, and which other commands take it too.
+pub const Option = struct {
+    flag: []const u8,
+    /// What stands for the value in the help. Null: the option takes none.
+    value: ?[]const u8 = null,
+    text: []const u8,
+    bench: bool = true,
+    /// `recipe show` and `recipe help`.
+    recipe: bool = false,
+};
+
+/// The help and the parsers read this one list: a flag that is not here is refused.
+pub const OPTIONS = [_]Option{
+    .{ .flag = "--model", .value = "<dir|pkg>", .recipe = true, .text = "Model directory or installed qpk weight pack (auto-resolved from .quickpack/weights/ if omitted)" },
+    .{ .flag = "--engine", .value = "<" ++ DEFAULT_ENGINE ++ "|pkg|path>", .recipe = true, .text = "Engine source: package name, .dylib/.so path, or '" ++ DEFAULT_ENGINE ++ "' (default) when no qpk model is installed" },
+    .{ .flag = "--host", .value = "<addr>", .bench = false, .text = "Bind address (default: " ++ http_server.DEFAULT_HOST ++ ")" },
+    .{ .flag = "--port", .value = "<u16>", .bench = false, .text = std.fmt.comptimePrint("Bind port (default: {d})", .{http_server.DEFAULT_PORT}) },
+    .{ .flag = "--served-model-name", .value = "<name>", .bench = false, .text = "Override model ID advertised by /v1/models" },
+    .{ .flag = "--context", .value = "<u32>", .recipe = true, .text = "Context window override (beats recipe value)" },
+    .{ .flag = "--max-concurrent", .value = "<u32>", .recipe = true, .text = "Max concurrent sequences (beats recipe value)" },
+    .{ .flag = "--memory-budget-mb", .value = "<u64>", .recipe = true, .text = "Memory budget in MiB (or QSRV_MEMORY_BUDGET_MB; beats recipe, clamped <= device ceiling). Set it for each server if several run on one machine" },
+    .{ .flag = "--engine-options", .value = "<json>", .recipe = true, .text = "Engine options JSON object passed via Open.options_json (beats recipe)" },
+    .{ .flag = "--defaults", .value = "<json>", .recipe = true, .text = "Sampling defaults JSON object (beats recipe)" },
+    .{ .flag = "--recipe", .value = "<name>", .recipe = true, .text = "Force a named serving recipe (or set QSRV_RECIPE)" },
+    .{ .flag = "--variant", .value = "<name>", .recipe = true, .text = "Select a @<variant> serving recipe" },
+    .{ .flag = "--max-connections", .value = "<u32>", .bench = false, .text = std.fmt.comptimePrint("Max concurrent HTTP connections (default: {d})", .{http_server.DEFAULT_MAX_CONNECTIONS}) },
+    .{ .flag = "--max-body-bytes", .value = "<usize>", .text = std.fmt.comptimePrint("Max HTTP request body bytes (default: {d})", .{http_server.DEFAULT_MAX_BODY_BYTES}) },
+    .{ .flag = "--chat-template", .value = "<path>", .text = "Optional Jinja chat template file override" },
+    .{ .flag = "--chat-template-variant", .value = "<n>", .text = "Optional named chat template variant (e.g. tool_use)" },
+    .{ .flag = "--use-generation-config", .recipe = true, .text = "Load default sampling params from <model>/generation_config.json" },
+    .{ .flag = "--api-key", .value = "<secret>", .bench = false, .text = "Optional Bearer API key; every route except /health then needs it" },
+    .{ .flag = "--prompt-logits-dump", .value = "<path>", .bench = false, .text = "diagnostic: writes the logits of every echoed prompt (non-streaming echo+logprobs) to disk; forces max_concurrent=1; engines without Caps.prompt_logprobs are refused at startup and last-row-only engines on first request (default: off)" },
+};
+
+const OptionUser = enum { serve, bench, recipe };
+
+fn takesOption(user: OptionUser, flag: []const u8) bool {
+    for (OPTIONS) |o| {
+        if (!std.mem.eql(u8, o.flag, flag)) continue;
+        return switch (user) {
+            .serve => true,
+            .bench => o.bench,
+            .recipe => o.recipe,
+        };
+    }
+    return false;
+}
+
+/// The lines of the help for `OPTIONS`.
+const OPTION_LINES = blk: {
+    @setEvalBranchQuota(20_000);
+    var lines: []const u8 = "";
+    for (OPTIONS) |o| {
+        const head = o.flag ++ if (o.value) |v| " " ++ v else "";
+        const pad: [HELP_COLUMN]u8 = @splat(' ');
+        const gap = if (head.len < HELP_COLUMN) pad[head.len..] else " ";
+        lines = lines ++ "  " ++ head ++ gap ++ o.text ++ "\n";
+    }
+    break :blk lines;
+};
+const HELP_COLUMN = 28;
+
+/// The options of `OPTIONS` that `user` takes, or those that it does not take.
+fn optionNames(comptime user: OptionUser, comptime taken: bool) []const u8 {
+    @setEvalBranchQuota(20_000);
+    var names: []const u8 = "";
+    for (OPTIONS) |o| {
+        if (takesOption(user, o.flag) != taken) continue;
+        names = names ++ (if (names.len > 0) ", " else "") ++ o.flag;
+    }
+    return names;
+}
 
 pub const USAGE = std.fmt.comptimePrint(
     \\qsrv — Minimalistic OpenAI-Compatible HTTP Server for Quicksilver (quickserve)
@@ -14,9 +88,12 @@ pub const USAGE = std.fmt.comptimePrint(
     \\  qsrv [--model <dir|pkg>] [options]
     \\  qsrv bench [--model <dir|pkg>] [--prompts <dir>] [--json <file>] [--runs <dir>] [--sampling <json>] [--settings <json>] [server options]
     \\  qsrv kl-eval --model <dir|pkg> --ref-model <dir|pkg> [kl-eval options]
-    \\  qsrv recipe show [--json] [--recipe <name>] [--variant <name>] [--engine <{s}|pkg|path>]
-    \\  qsrv recipe help [same options as recipe show]   (lists the engine's own options)
+    \\  qsrv recipe show [--json] [recipe options]   (prints each setting and where it comes from)
+    \\  qsrv recipe help [--json] [recipe options]   (lists the engine's own options)
     \\  qsrv check-abi [--engine <pkg|path>] [--json] [--timeout-s <n>]
+    \\
+    \\The recipe options are these of the options below:
+    \\  {s}
     \\
     \\qsrv check-abi checks that qsrv can use an engine library: its functions, option list, recipes and how it refuses
     \\a model folder without a model. It needs no weights and starts no server. Without --engine it checks the model
@@ -35,11 +112,11 @@ pub const USAGE = std.fmt.comptimePrint(
     \\  --guard-gib <n>             Stop a server once the box uses more than n GiB (vm_stat; default: off)
     \\  --valid-require <regexes>   Lines the server log must have, one regular expression a line (a run without them is not valid)
     \\  --valid-forbid <regexes>    Lines the server log must not have, one regular expression a line
-    \\  --drafter <none|mtp|dflash2> The drafter the server must use (default: none): with none a run that drafted is
-    \\                              not valid; with a drafter, a run that drafted no token is not valid
-    \\  bench takes every option below but --host, --port, --served-model-name, --api-key, --max-connections and
-    \\  --prompt-logits-dump:
-    \\  each run's server listens on 127.0.0.1 and serves the model as "qsrv", the name each request gives.
+    \\  --drafter <name>            The drafter the server must use: none (default), mtp, dflash2, or speculative for a model
+    \\                              that drafts on the builtin engine. With none a run that drafted is not valid; with a
+    \\                              drafter, a run that drafted no token is not valid
+    \\  bench takes every option below but these: {s}.
+    \\  Each run's server listens on 127.0.0.1 and serves the model as "qsrv", the name each request gives.
     \\
     \\qsrv kl-eval runs a reference and then a candidate on one short prompt and prints how far the candidate's next-token
     \\distributions are from the reference's. It is {s}.
@@ -55,41 +132,18 @@ pub const USAGE = std.fmt.comptimePrint(
     \\  --out <path>                Write the JSON to a new file
     \\
     \\Options:
-    \\  --model <dir|pkg>           Model directory or installed qpk weight pack (auto-resolved from .quickpack/weights/ if omitted)
-    \\  --engine <{s}|pkg|path> Engine source: package name, .dylib/.so path, or '{s}' (default) when no qpk model is installed
-    \\  --host <addr>               Bind address (default: {s})
-    \\  --port <u16>                Bind port (default: {d})
-    \\  --served-model-name <name>  Override model ID advertised by /v1/models
-    \\  --context <u32>             Context window override (beats recipe value)
-    \\  --max-concurrent <u32>      Max concurrent sequences (beats recipe value)
-    \\  --memory-budget-mb <u64>    Memory budget in MiB (or QSRV_MEMORY_BUDGET_MB; beats recipe, clamped <= device ceiling). Set it for each server if several run on one machine
-    \\  --engine-options <json>     Engine options JSON object passed via Open.options_json (beats recipe)
-    \\  --defaults <json>           Sampling defaults JSON object (beats recipe)
-    \\  --recipe <name>             Force a named serving recipe (or set QSRV_RECIPE)
-    \\  --variant <name>            Select a @<variant> serving recipe
-    \\  --max-connections <u32>     Max concurrent HTTP connections (default: {d})
-    \\  --max-body-bytes <usize>    Max HTTP request body bytes (default: {d})
-    \\  --chat-template <path>      Optional Jinja chat template file override
-    \\  --chat-template-variant <n> Optional named chat template variant (e.g. tool_use)
-    \\  --use-generation-config     Load default sampling params from <model>/generation_config.json
-    \\  --api-key <secret>          Optional Bearer API key required on /v1/* routes
-    \\  --prompt-logits-dump <path> diagnostic: writes the logits of every echoed prompt (non-streaming echo+logprobs) to disk; forces max_concurrent=1; engines without Caps.prompt_logprobs are refused at startup and last-row-only engines on first request (default: off)
-    \\  -V, --version               Show qsrv version and git commit and exit 0
+    \\{s}  -V, --version               Show qsrv version and git commit and exit 0
     \\  -h, --help                  Show this help and exit 0
     \\
 , .{
-    DEFAULT_ENGINE,
+    optionNames(.recipe, true),
+    optionNames(.bench, false),
     kl_eval.NOTE,
     kl_eval.DEFAULT_TOP_K,
     kl_eval.MIN_TOKENS,
     kl_eval.MAX_TOKENS,
     kl_eval.DEFAULT_TOKENS,
-    DEFAULT_ENGINE,
-    DEFAULT_ENGINE,
-    http_server.DEFAULT_HOST,
-    http_server.DEFAULT_PORT,
-    http_server.DEFAULT_MAX_CONNECTIONS,
-    http_server.DEFAULT_MAX_BODY_BYTES,
+    OPTION_LINES,
 });
 
 pub const RecipeShowArgs = struct {
@@ -154,12 +208,10 @@ pub const BenchArgs = struct {
     /// regular expression a line.
     valid_require: ?[]const u8 = null,
     valid_forbid: ?[]const u8 = null,
-    /// `--drafter none|mtp|dflash2`: what the arm declares (the harness's Q4_DRAFTER); null = none.
-    drafter: ?[]const u8 = null,
+    /// `--drafter <name>`: what the arm declares (the harness's Q4_DRAFTER); null = none.
+    drafter: ?bench_run.Drafter = null,
     help: bool = false,
 };
-
-pub const DRAFTERS = [_][]const u8{ "none", "mtp", "dflash2" };
 
 /// The bench-only flags; every other flag goes to each run's `qsrv` server child unchanged.
 pub const BENCH_ONLY_FLAGS = [_][]const u8{ "--prompts", "--json", "--sampling", "--settings", "--runs", "--guard-gib", "--valid-require", "--valid-forbid", "--drafter" };
@@ -329,13 +381,12 @@ pub fn parseCommand(args: []const []const u8) ParseError!Command {
     if (args.len >= 1 and std.mem.eql(u8, args[0], "check-abi")) {
         return .{ .check_abi = try parseCheckAbiArgs(args[1..]) };
     }
-    if (args.len == 6 and std.mem.eql(u8, args[0], check_abi.WORKER_COMMAND)) {
+    if (args.len == 5 and std.mem.eql(u8, args[0], check_abi.WORKER_COMMAND)) {
         return .{ .check_abi_worker = .{
             .library = args[1],
             .package_dir = args[2],
             .backend = args[3],
             .empty_dir = args[4],
-            .timeout_s = try parseTimeout(args[5]),
         } };
     }
     if (args.len >= 1 and std.mem.eql(u8, args[0], "kl-eval")) {
@@ -412,13 +463,14 @@ pub fn parseRecipeShowArgs(args: []const []const u8) ParseError!RecipeShowArgs {
             out.json = true;
             continue;
         }
+        if (!std.mem.startsWith(u8, arg, "--")) return error.UnexpectedPositional;
+        if (!takesOption(.recipe, arg)) return error.UnknownFlag;
         if (std.mem.eql(u8, arg, "--use-generation-config")) {
             if (seen_gen_config) return error.DuplicateFlag;
             seen_gen_config = true;
             out.use_generation_config = true;
             continue;
         }
-        if (!std.mem.startsWith(u8, arg, "--")) return error.UnexpectedPositional;
         if (i + 1 >= args.len) return error.MissingValue;
         i += 1;
         const val = args[i];
@@ -480,10 +532,8 @@ pub fn parseArgs(args: []const []const u8) ParseError!CliArgs {
 
 const ServeParseMode = enum { serve, bench };
 
-/// Single-owner flag parser shared by `qsrv` (serve) and `qsrv bench`.
-/// Every non-HTTP serve flag is handled once here; `.bench` additionally accepts and
-/// requires `--workloads` and refuses HTTP-only flags (`--host`, `--port`, `--api-key`,
-/// `--max-connections`).
+/// Single-owner flag parser shared by `qsrv` (serve) and `qsrv bench`. `OPTIONS` says which flags of
+/// `qsrv` the bench takes; it also takes `BENCH_ONLY_FLAGS`, and requires none of them.
 fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!BenchArgs {
     var out: BenchArgs = .{};
     var seen_model = false;
@@ -514,14 +564,21 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
             out.help = true;
             return out;
         }
+        if (!std.mem.startsWith(u8, arg, "--")) {
+            return error.UnexpectedPositional;
+        }
+        const takes_flag = switch (mode) {
+            .serve => takesOption(.serve, arg),
+            .bench => takesOption(.bench, arg) or for (BENCH_ONLY_FLAGS) |f| {
+                if (std.mem.eql(u8, arg, f)) break true;
+            } else false,
+        };
+        if (!takes_flag) return error.UnknownFlag;
         if (std.mem.eql(u8, arg, "--use-generation-config")) {
             if (seen_gen_config) return error.DuplicateFlag;
             seen_gen_config = true;
             out.serve.use_generation_config = true;
             continue;
-        }
-        if (!std.mem.startsWith(u8, arg, "--")) {
-            return error.UnexpectedPositional;
         }
 
         const next_val = blk: {
@@ -571,10 +628,7 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
             out.valid_forbid = next_val;
         } else if (mode == .bench and std.mem.eql(u8, arg, "--drafter")) {
             if (out.drafter != null) return error.DuplicateFlag;
-            var known = false;
-            for (DRAFTERS) |d| known = known or std.mem.eql(u8, next_val, d);
-            if (!known) return error.InvalidValue;
-            out.drafter = next_val;
+            out.drafter = std.meta.stringToEnum(bench_run.Drafter, next_val) orelse return error.InvalidValue;
         } else if (std.mem.eql(u8, arg, "--engine")) {
             if (seen_engine) return error.DuplicateFlag;
             if (next_val.len == 0) return error.InvalidValue;

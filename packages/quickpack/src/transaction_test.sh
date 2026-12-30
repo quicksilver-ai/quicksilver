@@ -171,8 +171,19 @@ rm ".quickpack/backends/libextra.$suffix"
 "$qpk" verify --endpoint cpu
 "$qpk" remove example --endpoint cpu
 test ! -e "$wired"
+# Without packages there is nothing wrong, unless the store or the project's file has some (#2090).
+"$qpk" verify --endpoint cpu >log 2>&1
+grep 'no packages for cpu/' log
+mkdir -p .quickpack/libs/extra
+echo extra > .quickpack/libs/extra/data
 if "$qpk" verify --endpoint cpu >log 2>&1; then exit 1; fi
-grep EmptyLockfile log
+grep HashMismatch log
+rm -r .quickpack/libs/extra
+cp quickpack.yaml empty.yaml
+cp native.yaml quickpack.yaml
+if "$qpk" verify --endpoint cpu >log 2>&1; then exit 1; fi
+grep ResolutionDrift log
+mv empty.yaml quickpack.yaml
 saved=".qpk-history/$(cat .quickpack/.qpk-previous)/store/backends"
 printf broken > "$saved/libquickmetal.$suffix"
 if "$qpk" rollback >log 2>&1; then exit 1; fi
@@ -313,6 +324,7 @@ mkdir -p "$init_big_gi_dir"
     grep -q 'TooLarge' init.log
     test ! -e quickpack.yaml
     test ! -e .quickpack
+    test ! -e .qpk-history
 )
 
 # `qpk add` refuses a dependency whose variables in `qpk run` have the names of another one's.

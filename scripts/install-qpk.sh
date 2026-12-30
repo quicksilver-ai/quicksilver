@@ -2,9 +2,8 @@
 # Usage: curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh
 #        scripts/install-qpk.sh [--version X.Y.Z] [--from-source] [--no-modify-path]
 #        scripts/install-qpk.sh --recover
-# The installer pins the publisher public key SPKI SHA-256 in-repo (matching
-# packages/quickpack/release-key.sha256). No runtime environment variable may
-# override the pinned fingerprint.
+# The installer has the public keys that sign the releases built in (the lines of
+# packages/quickpack/release-keys.pub). Nothing at run time can add another one.
 # --release-dir DIR uses an offline copy of the same signed release.
 set -eu
 if ! command -v python3 >/dev/null 2>&1 || { [ "$(uname -s)" = "Darwin" ] && [ "$(command -v python3)" = "/usr/bin/python3" ] && ! xcode-select -p >/dev/null 2>&1; }; then
@@ -58,7 +57,7 @@ def end_in_one_line(kind, exc, trace):
     os._exit(status)
 sys.excepthook = end_in_one_line
 
-parser =argparse.ArgumentParser(allow_abbrev=False)
+parser = argparse.ArgumentParser(allow_abbrev=False)
 parser.add_argument('--version')
 parser.add_argument('--release-dir', type=Path)
 parser.add_argument('--from-source', action='store_true')
@@ -113,9 +112,10 @@ if fault_point is not None:
     if not args.release_dir:
         parser.error('QPK_INSTALL_FAULT is only permitted with --release-dir')
 
-# SHA-256 of the publisher public key SubjectPublicKeyInfo (DER):
-#   openssl pkey -pubin -in release.pem -outform DER | shasum -a 256
-pinned_key_sha256 = '7b1855a75b5fce05ee98f6effcc7746973a9a70f287806249dbd0a70ec69d97f'
+# The lines of packages/quickpack/release-keys.pub. scripts/release-lib.sh refuses a difference.
+release_keys = '''
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICzOYXa9xiLVIIrMg7TVTrf6qOQjgP+sOxoWqZ8Ovc/u
+'''.split('\n')
 
 releases_json_dir_env = os.getenv('QPK_RELEASES_JSON_DIR')
 if releases_json_dir_env is not None and not args.release_dir:
@@ -160,6 +160,17 @@ def run_tool(problem, cmd, check=True, **options):
         how = f'exited with {res.returncode}' if res.returncode > 0 else f'was stopped by signal {-res.returncode}'
         raise SystemExit(f'install-qpk.sh: {problem}: {name} {how}')
     return res
+
+def check_ssh_keygen():
+    install = ('ssh-keygen of OpenSSH 8.2 or newer checks the signature of the release. Install it: '
+               'apt install openssh-client, apk add openssh-keygen, dnf install openssh, brew install openssh')
+    if shutil.which('ssh-keygen') is None:
+        raise SystemExit(f'install-qpk.sh: ssh-keygen was not found. {install}')
+    # It has no option that prints its version. One that is too old does not know -Y.
+    probe = run_tool('cannot check ssh-keygen', ['ssh-keygen', '-Y', 'verify'], check=False,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if re.search(rb'(unknown|illegal|invalid|unrecognized) option', probe.stdout):
+        raise SystemExit(f'install-qpk.sh: this ssh-keygen is too old. {install}')
 
 def select_latest_qpk_version(pages):
     best = None
@@ -327,41 +338,28 @@ def resolve_latest_version():
 
 version = None
 tag = None
-explicit_key = None
-expected_key_sha256 = pinned_key_sha256
 if not args.recover:
-    if os.getenv('QPK_RELEASE_KEY_SHA256') is not None:
-        parser.error('QPK_RELEASE_KEY_SHA256 is not supported; install-qpk.sh verifies only against its built-in pinned_key_sha256')
-    env_key = os.getenv('QPK_RELEASE_KEY')
-    if env_key:
-        explicit_key = Path(env_key)
-        if not explicit_key.is_file():
-            parser.error('QPK_RELEASE_KEY does not point to an existing file: ' + env_key)
-    else:
-        home_for_key = parse_abs_env_dir(os.getenv('HOME'))
-        if home_for_key is not None:
-            default_key = home_for_key/'.config/qpk/release.pem'
-            if default_key.is_file():
-                explicit_key = default_key
+    check_ssh_keygen()
     version = args.version or resolve_latest_version()
     tag = 'qpk-v' + version
 
-def verify_publisher_key(key_path):
-    resolved = str(key_path.resolve())
-    der, pem = (
-        run_tool(
-            f'cannot read the publisher public key {key_path}',
-            ['openssl', 'pkey', '-pubin', '-in', resolved, '-outform', form],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        ).stdout
-        for form in ('DER', 'PEM')
-    )
-    actual = hashlib.sha256(der).hexdigest()
-    if actual != expected_key_sha256:
+def check_signature(sums, signature):
+    # The same check as packages/quickpack/src/trust.zig: one publisher, and only for the purpose qpk-release.
+    if b'-----BEGIN SSH SIGNATURE-----' not in signature.read_bytes():
         raise SystemExit(
-            f'publisher key fingerprint mismatch: got {actual}, expected {expected_key_sha256}'
+            f'install-qpk.sh: {tag} has no SSH signature. The releases before 0.7.0 have the old OpenSSL '
+            'signature (release.pem), which this installer does not accept: install a newer version'
         )
-    return hashlib.sha256(pem).hexdigest()
+    signers = stage/'allowed_signers'
+    signers.write_text(''.join(f'quicksilver-ai {line}\n' for line in release_keys if line))
+    with sums.open('rb') as signed:
+        res = run_tool('cannot check the signature of SHA256SUMS',
+                       ['ssh-keygen', '-Y', 'verify', '-f', signers, '-I', 'quicksilver-ai', '-n', 'qpk-release', '-s', signature],
+                       check=False, stdin=signed, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if res.returncode != 0:
+        # ssh-keygen also fails for other reasons, for example in a container whose user has no name.
+        said = ' '.join(re.sub(rb'[^ -~]', b' ', res.stdout).decode('ascii').split())
+        raise SystemExit(f'install-qpk.sh: SHA256SUMS is not signed by a key of quicksilver-ai (ssh-keygen: {said})')
 
 def fetch(name):
     path = stage/name
@@ -715,17 +713,24 @@ def stage_dir():
         raise SystemExit(
             f'install-qpk.sh: cannot stage installation in {dest}: {exc.strerror or exc}'
         ) from None
+    installed = False
     try:
         yield tmp.name
+        installed = True
     finally:
         in_use.close()
         try:
             tmp.cleanup()
         except OSError as exc:
-            late_notes.append(
+            note = (
                 f'qpk: note: could not remove the temporary folder ({exc.strerror or exc}); '
                 f'to repair, run: rm -rf {sh_single_quote(tmp.name)}'
             )
+            if installed:
+                late_notes.append(note)
+            else:
+                # An install that stops here does not reach the end, where late_notes are shown.
+                print(note, file=sys.stderr, flush=True)
 
 def activate():
     # Serialize writers under .qpk-install.lock, recover any interrupted journal,
@@ -1125,19 +1130,14 @@ check_homebrew_conflict()
 prepare_dest_dir()
 with stage_dir() as tmp:
     stage = Path(tmp)
-    key = explicit_key if explicit_key is not None else fetch('release.pem')
-    canonical_pem_sha256 = verify_publisher_key(key)
     sums = fetch('SHA256SUMS')
-    run_tool('SHA256SUMS is not signed by the publisher key',
-             ['openssl','dgst','-sha256','-verify',key,'-signature',fetch('SHA256SUMS.sig'),sums])
+    check_signature(sums, fetch('SHA256SUMS.sig'))
     hashes = {}
     for line in sums.read_text().splitlines():
         digest, name = line.split('  ')
         if name in hashes or not re.fullmatch('[0-9a-f]{64}', digest):
             raise SystemExit('invalid checksum manifest')
         hashes[name] = digest
-    if 'release.pem' in hashes and hashes['release.pem'] != canonical_pem_sha256:
-        raise SystemExit('signed release.pem digest disagrees with trusted publisher key')
     proof = json.loads(verified('provenance.json').read_text())
     if (proof['repository'], proof['tag'], proof['zig']) != (repo, tag, zig_version):
         raise SystemExit('release provenance mismatch')

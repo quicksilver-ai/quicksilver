@@ -47,36 +47,24 @@ if cur_name is not None:
     job_blocks[cur_name] = "\n".join(cur_lines)
 
 assert "rehearse-publish" in job_blocks, "missing rehearse-publish job"
-assert "publish" in job_blocks, "missing publish job"
-
 reh = job_blocks["rehearse-publish"]
-pub = job_blocks["publish"]
 
-# Manual rehearsal MUST stay strictly read-only, outside qpk-release, with zero secrets and zero uploads.
+# The whole workflow has no key, writes nothing to the repository, and no tag starts it.
+code = re.sub(r"(?m)^\s*#.*$", "", wf_text)
+for word in ("secrets.", "contents: write", "environment:", "tags:", "ref_type", "--sign-key"):
+    assert word not in code, f"release-qpk.yml must not have '{word}'"
+
 assert "workflow_dispatch" in reh and "inputs.dry_run" in reh, reh
 assert "contents: read" in reh, reh
-assert "contents: write" not in reh, "rehearse-publish must never have contents: write"
-assert "environment:" not in reh, "rehearse-publish must never enter environment: qpk-release"
-assert "secrets." not in reh, "rehearse-publish must never reference secrets"
-assert "upload-artifact" not in reh, "rehearse-publish must never upload artifacts"
 assert "scripts/prepare-qpk-release.sh" in reh, "rehearse-publish must use shared prepare-qpk-release.sh"
-assert "scripts/rehearse-qpk-release.py" in reh, "rehearse-publish must run rehearse-qpk-release.py"
+# The files are uploaded only after the rehearsal of their publish.
+uploads = re.findall(r"(?m)^          name: (prepared-\S+)$", reh)
+assert uploads == ["prepared-quickpack", "prepared-quickserve"], uploads
+assert -1 < reh.find("scripts/rehearse-qpk-release.py") < reh.index("upload-artifact"), reh
+# One owner says what a release holds: the job names no asset.
+assert "--publish-args" in reh and "--asset" not in reh, "rehearse-publish must take its assets from prepare-qpk-release.sh"
 assert "QPK_ZIG_LINUX_X64_SHA256" in reh, "rehearse-publish must install pinned Zig 0.17.1 for isolated source-archive build check"
-
-# Real publish MUST stay strictly gated on qpk-v* and qsrv-v* tag pushes and share prepare-qpk-release.sh.
-assert "github.event_name == 'push'" in pub, pub
-assert "github.ref_type == 'tag'" in pub, pub
-assert "(startsWith(github.ref, 'refs/tags/qpk-v') || startsWith(github.ref, 'refs/tags/qsrv-v'))" in pub, pub
-# One owner says what a release holds: neither job names an asset, and publish takes the package from the tag.
-for name, block in (("rehearse-publish", reh), ("publish", pub)):
-    assert "--publish-args" in block and "--asset" not in block, f"{name} must take its assets from prepare-qpk-release.sh"
-assert "--package" not in pub, pub
-assert "environment: qpk-release" in pub, pub
-assert "scripts/prepare-qpk-release.sh" in pub, "publish must use shared prepare-qpk-release.sh"
-fetch_tag = 'scripts/ci/fetch-release-tag.sh "$GITHUB_REF_NAME" "$GITHUB_SHA"'
-assert -1 < pub.find(fetch_tag) < pub.index("secrets."), "publish must fetch and check the tag before it uses the signing key"
-assert "QPK_ZIG_LINUX_X64_SHA256" in pub, "publish must install pinned Zig 0.17.1 for isolated source-archive build check"
-print("PASS 1: release-qpk.yml dry-run guardrails, Zig 0.17.1 pin, & shared prepare-qpk-release.sh verified")
+print("PASS 1: release-qpk.yml has no key and no publish job, and uploads the rehearsed files")
 PY
 
 # 2. Prepare synthetic 3-platform dist dir with the real host binaries and verify prepare-qpk-release.sh.
@@ -130,22 +118,30 @@ grep -Fq "quickpack-$version-source.tar.gz" "$summary"
 grep -Fq "provenance.json" "$summary"
 grep -Fq "install-qpk.sh" "$summary"
 test -x "$work/extract-bin/qpk"
-key_file_pin=$(tr -d '[:space:]' < packages/quickpack/release-key.sha256)
-inst_pin=$(awk -F"'" '/^pinned_key_sha256 = / {print $2; exit}' scripts/install-qpk.sh)
-[[ "$key_file_pin" =~ ^[0-9a-f]{64}$ && "$key_file_pin" == "$inst_pin" ]] || {
-  echo "FAIL: release-key.sha256 ($key_file_pin) disagrees with install-qpk.sh ($inst_pin)" >&2
-  exit 1
-}
-grep -Fq "$key_file_pin" docs/QUICKPACK-SUPPORT.md || {
-  echo "FAIL: docs/QUICKPACK-SUPPORT.md missing pinned fingerprint $key_file_pin" >&2
-  exit 1
-}
+# shellcheck source=scripts/release-lib.sh
+source "$root/scripts/release-lib.sh"
+release_key=$(qs_release_keys test-qpk-release-dry-run | head -n 1)
+# One letter less in the installer, in the docs or in the key file must be noticed.
+for changed in scripts/install-qpk.sh docs/QUICKPACK-SUPPORT.md packages/quickpack/release-keys.pub; do
+  keys_root="$work/keys-root"
+  rm -rf "$keys_root"
+  mkdir -p "$keys_root/scripts" "$keys_root/docs" "$keys_root/packages/quickpack"
+  for file in scripts/install-qpk.sh docs/QUICKPACK-SUPPORT.md packages/quickpack/release-keys.pub; do
+    cp "$file" "$keys_root/$file"
+  done
+  qs_release_keys test "$keys_root" >/dev/null
+  sed "s|${release_key}|${release_key%?}|" "$changed" > "$keys_root/$changed"
+  if qs_release_keys test "$keys_root" >/dev/null 2>&1; then
+    echo "FAIL: a changed release key in $changed was not noticed" >&2
+    exit 1
+  fi
+done
 qpk_ver_out=$("$work/extract-bin/qpk" --version 2>&1)
 if [[ "$qpk_ver_out" == *"[test-key]"* ]]; then
   echo "FAIL: release qpk binary carries [test-key]: $qpk_ver_out" >&2
   exit 1
 fi
-echo "PASS 2: prepare-qpk-release.sh assembled assets, verified single-source key pin and versions, and wrote checksums summary"
+echo "PASS 2: prepare-qpk-release.sh assembled assets, verified the release keys and versions, and wrote checksums summary"
 
 # 2b. Verify prepare-qpk-release.sh refuses a [test-key] qpk build.
 mkdir -p "$work/test-key-bin" "$work/test-key-dist"
@@ -165,9 +161,24 @@ if scripts/prepare-qpk-release.sh \
   echo "FAIL: prepare-qpk-release.sh unexpectedly accepted [test-key] qpk binary" >&2
   exit 1
 fi
-echo "PASS 2b: prepare-qpk-release.sh fails closed on [test-key] qpk build"
+# A program that says nothing, but does not have the key either.
+cat > "$work/test-key-bin/qpk" <<SH
+#!/bin/sh
+echo "qpk $version (deadbeef) (quickpack for Quicksilver)"
+SH
+tar -C "$work/test-key-bin" -czf "$work/test-key-dist/qpk-$version-$host_target.tar.gz" qpk quickdevice
+if out=$(scripts/prepare-qpk-release.sh \
+    --dist "$work/test-key-dist" \
+    --native-json "$work/native.json" \
+    --bin-dir "$work/extract-bin-no-key" \
+    --host-target "$host_target" 2>&1); then
+  echo "FAIL: prepare-qpk-release.sh accepted a qpk without the release key" >&2
+  exit 1
+fi
+grep -Fq "does not have the release key" <<<"$out"
+echo "PASS 2b: prepare-qpk-release.sh fails closed on a [test-key] qpk and on a qpk without the release key"
 
-# 3. Negative checks: mismatched tag, removed --no-verify-bin, and mismatched QPK_RELEASE_PUBLIC_PEM MUST fail closed.
+# 3. Negative checks: mismatched tag and removed --no-verify-bin MUST fail closed.
 if scripts/prepare-qpk-release.sh --no-verify-bin >/dev/null 2>&1; then
   echo "FAIL: removed --no-verify-bin flag unexpectedly succeeded" >&2
   exit 1
@@ -181,20 +192,7 @@ if scripts/prepare-qpk-release.sh \
   echo "FAIL: mismatched --tag unexpectedly succeeded" >&2
   exit 1
 fi
-
-openssl genrsa -out "$work/wrong-priv.pem" 2048 >/dev/null 2>&1
-openssl rsa -in "$work/wrong-priv.pem" -pubout -out "$work/wrong-pub.pem" >/dev/null 2>&1
-if scripts/prepare-qpk-release.sh \
-    --dist "$dist" \
-    --native-json "$work/native.json" \
-    --bin-dir "$work/extract-bin-bad-pem" \
-    --host-target "$host_target" \
-    --public-pem-file "$work/wrong-pub.pem" >/dev/null 2>&1; then
-  echo "FAIL: mismatched --public-pem-file fingerprint unexpectedly succeeded" >&2
-  exit 1
-fi
-rm -f "$dist/release.pem"
-echo "PASS 3: prepare-qpk-release.sh fails closed on --no-verify-bin, mismatched tag, and mismatched publisher key pin"
+echo "PASS 3: prepare-qpk-release.sh fails closed on --no-verify-bin and a mismatched tag"
 
 # 3a. A release of quickserve, with archives that only have to be tar files here.
 qsrv_version=$(awk '/^  version: / {print $2; exit}' packages/quickserve/quickpack.yaml)
@@ -286,6 +284,100 @@ grep -Fq "licenses:" "$waiver_out"
 grep -Fq "security:" "$waiver_out"
 grep -Fq "pipe-to-shell" "$waiver_out"
 echo "PASS 3b: prepare-qpk-release.sh --print-waivers reports archive-relative findings and pins without modifying quickpack.yaml"
+
+# 3c. publish-qpk-release.sh takes only the files of a finished release run of this commit on main. The
+#     stand-in for gh answers from files. --dry-run stops before anything is signed.
+pub_repo="$work/publish-checkout"
+git clone -q --depth 1 "file://$root" "$pub_repo"
+standin="$work/gh-standin"
+mkdir -p "$standin/bin" "$standin/prepared/quickpack" "$standin/prepared/quickserve"
+cat > "$standin/bin/gh" <<'SH'
+#!/bin/sh
+# gh api <path> [--jq <filter>]
+case "$2" in
+  */zip) id=${2%/zip}; exec cat "$GH_STANDIN/${id##*/}.zip" ;;
+  *"/artifacts?name="*) name=${2##*name=}; file="$GH_STANDIN/${name%%&*}.json" ;;
+  *) file="$GH_STANDIN/run.json" ;;
+esac
+exec jq -r "$4" "$file"
+SH
+chmod +x "$standin/bin/gh"
+cp -R "$dist" "$standin/prepared/quickpack/dist"
+cp "$work/publish-args.txt" "$standin/prepared/quickpack/publish-args.txt"
+cp -R "$qsrv_dist" "$standin/prepared/quickserve/dist"
+cp "$work/qsrv-args.txt" "$standin/prepared/quickserve/publish-args.txt"
+for package in quickpack quickserve; do
+  provenance="$standin/prepared/$package/dist/provenance.json"
+  jq '.run = "https://github.com/quicksilver-ai/quicksilver/actions/runs/123/attempts/1"' "$provenance" > "$work/provenance.json"
+  cp "$work/provenance.json" "$provenance"
+done
+# pack_prepared <package> <artifact id>
+pack_prepared() {
+  rm -f "$standin/$2.zip"
+  (cd "$standin/prepared/$1" && python3 -m zipfile -c "$standin/$2.zip" dist publish-args.txt)
+  jq -n --argjson id "$2" --arg digest "sha256:$(qs_release_sha256_file "$standin/$2.zip")" \
+    '{artifacts: [{$id, expired: false, $digest}]}' > "$standin/prepared-$1.json"
+}
+pack_prepared quickpack 1
+pack_prepared quickserve 2
+jq -n --arg sha "$(git -C "$pub_repo" rev-parse HEAD)" '{event: "workflow_dispatch", path: ".github/workflows/release-qpk.yml",
+  head_branch: "main", head_repository: {full_name: "quicksilver-ai/quicksilver"}, head_sha: $sha, status: "completed", conclusion: "success"}' > "$standin/run.json"
+# The script compares only the public half before it signs.
+: > "$work/release-key"
+printf '%s\n' "$release_key" > "$work/release-key.pub"
+: > "$work/other-key"
+printf '%s\n' "${release_key%?}A" > "$work/other-key.pub"
+
+publish_prepared() {
+  GH_STANDIN="$standin" PATH="$standin/bin:$PATH" bash "$pub_repo/scripts/publish-qpk-release.sh" --run 123 --dry-run "$@"
+}
+# refuse_prepared <case> <message> [<arguments>...]
+refuse_prepared() {
+  local label="$1" want="$2" out
+  shift 2
+  [[ $# -gt 0 ]] || set -- --tag "qpk-v$version" --sign-key "$work/release-key"
+  if out=$(publish_prepared "$@" 2>&1); then
+    echo "FAIL [$label]: publish-qpk-release.sh unexpectedly succeeded" >&2
+    exit 1
+  fi
+  grep -Fq -- "$want" <<<"$out" || { printf "FAIL [%s]: expected '%s', got:\n%s\n" "$label" "$want" "$out" >&2; exit 1; }
+}
+for tag in "qpk-v$version" "qsrv-v$qsrv_version"; do
+  out=$(publish_prepared --tag "$tag" --sign-key "$work/release-key")
+  grep -Fq "nothing is signed or published" <<<"$out"
+done
+refuse_prepared other-key "is not a key of packages/quickpack/release-keys.pub" --tag "qpk-v$version" --sign-key "$work/other-key"
+refuse_prepared wrong-version "disagrees with packages/quickpack/quickpack.yaml" --tag qpk-v99.0.0 --sign-key "$work/release-key"
+cp "$standin/run.json" "$work/run.json"
+for change in '.event = "pull_request"' '.event = "push"' '.path = ".github/workflows/other.yml"' '.head_branch = "topic"' \
+  '.head_repository.full_name = "someone/quicksilver"' '.head_sha = "0000000000000000000000000000000000000000"' \
+  '.status = "in_progress" | .conclusion = null' '.conclusion = "failure"'; do
+  jq "$change" "$work/run.json" > "$standin/run.json"
+  refuse_prepared "run: $change" "is not a finished release run of this commit"
+done
+cp "$work/run.json" "$standin/run.json"
+cp "$standin/prepared-quickpack.json" "$work/artifacts.json"
+for row in '.artifacts[0].expired = true|has expired' '.artifacts[0].digest = null|has no digest' \
+  '.artifacts = []|exactly one artifact' '.artifacts += .artifacts|exactly one artifact' \
+  '.artifacts[0].digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"|differs from GitHub'; do
+  jq "${row%|*}" "$work/artifacts.json" > "$standin/prepared-quickpack.json"
+  refuse_prepared "artifact: ${row%|*}" "${row##*|}"
+done
+cp "$standin/prepared/quickpack/dist/provenance.json" "$work/provenance.json"
+printf extra > "$standin/prepared/quickpack/dist/extra.txt"
+pack_prepared quickpack 1
+refuse_prepared extra-file "'extra.txt' is in the prepared files"
+rm "$standin/prepared/quickpack/dist/extra.txt" "$standin/prepared/quickpack/dist/provenance.json"
+pack_prepared quickpack 1
+refuse_prepared missing-file "do not have provenance.json"
+jq '.run = "https://github.com/quicksilver-ai/quicksilver/actions/runs/1234/attempts/1"' "$work/provenance.json" > "$standin/prepared/quickpack/dist/provenance.json"
+pack_prepared quickpack 1
+refuse_prepared other-run "provenance.json is not of qpk-v$version"
+cp "$work/provenance.json" "$standin/prepared/quickpack/dist/provenance.json"
+pack_prepared quickpack 1
+: > "$pub_repo/untracked"
+refuse_prepared changed-checkout "the checkout has changes"
+echo "PASS 3c: publish-qpk-release.sh refuses another run, key, digest or file set"
 
 # 4. Run full hermetic loopback rehearsal against a clean monorepo fixture clone
 #    (uses the real scripts/install-qpk.sh, real host qpk/quickdevice binaries,
@@ -469,7 +561,7 @@ python3 scripts/rehearse-qpk-release.py \
   --target "$host_target"
 
 # Confirm zero untracked/ephemeral files were left inside the repository.
-if [[ -e "$root/release.pem" || -e "$root/ephemeral-sign.pem" ]]; then
+if [[ -e "$root/release.pub" || -e "$root/ephemeral-sign" ]]; then
   echo "FAIL: ephemeral key material leaked into repository root" >&2
   exit 1
 fi

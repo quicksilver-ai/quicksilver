@@ -1,0 +1,18 @@
+recipe:
+  schema: 2
+  description: "NVIDIA RTX PRO 6000 Blackwell (sm_120, 96 GiB discrete) serving recipe"
+target:
+  vendor: nvidia
+  os: linux
+  arch: x86_64
+  chip: "NVIDIA RTX PRO 6000 Blackwell"
+  gpu_family: sm_120
+  unified_memory: false
+  required_features:
+    - fp4
+    - fp8
+    - bf16
+    - int8
+    - tma
+    - tensor_cores
+    - flash_attn

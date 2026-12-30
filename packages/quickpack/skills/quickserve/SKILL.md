@@ -89,7 +89,7 @@ qsrv kl-eval --engine ./libcandidate.so --model ./weights \
 
 | Symptom / Status | Likely Cause & Fix |
 | --- | --- |
-| `no quickengine model backend registered` | No engine found in project/global store — install one (`qpk i <engine>`) or pass `--engine <path>` |
+| `no quickengine model backend registered` | No engine found in project/global store — install one (`qpk i github:<owner>/<repo>@<full commit hash>`, see `qpk-simple`) or pass `--engine <path>` |
 | `EngineSymbolNotFound` / `InvalidEngineAbi` | Shared library does not export `qs_engine_plugin_init_v2` or was built for a retired ABI — rebuild or inspect with `qpk inspect <lib>` |
 | `port 8080 is already in use` | Stop the existing server or pass `--port <n>` |
 | `unknown engine option "..."` | Run `qsrv recipe help` to see accepted option names and types |

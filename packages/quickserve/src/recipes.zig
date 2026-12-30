@@ -197,6 +197,17 @@ pub const ResolvedServe = struct {
     pub fn memoryBudgetBytes(self: *const ResolvedServe) u64 {
         return std.math.mul(u64, self.memory_budget_mb, 1024 * 1024) catch std.math.maxInt(u64);
     }
+
+    /// For a model that does not fit: what set the budget, and what helps. `formatStartupLine` names the recipe.
+    pub fn memoryBudgetHint(self: *const ResolvedServe) []const u8 {
+        const smaller = "a smaller model or a smaller --context.";
+        const src = self.memory_budget_source;
+        if (self.memory_budget_clamped_from_mb != null or std.mem.eql(u8, src, "device-alloc-ceiling"))
+            return "This is the most that this machine can give a model. Use " ++ smaller;
+        if (std.mem.eql(u8, src, "flag")) return "--memory-budget-mb set this limit. Raise it, or use " ++ smaller;
+        if (std.mem.eql(u8, src, "env")) return "QSRV_MEMORY_BUDGET_MB set this limit. Raise it, or use " ++ smaller;
+        return "The recipe set this limit. Use " ++ smaller;
+    }
 };
 
 pub const Diagnostic = struct {
@@ -606,6 +617,7 @@ pub fn formatMismatchReasonAlloc(allocator: Allocator, outcome: *const qd.devmat
     var detail_buf: [256]u8 = undefined;
     const pred = outcome.mismatch_predicate orelse "target";
     const reason = outcome.mismatch_reason orelse "mismatch";
+    if (outcome.mismatch_values) |values| return std.fmt.allocPrint(allocator, "{s}: {f}", .{ reason, values });
     if (outcome.formatDetail(&detail_buf)) |det| {
         return std.fmt.allocPrint(allocator, "{s}: {s} ({s})", .{ pred, reason, det });
     }
@@ -2766,7 +2778,8 @@ pub fn resolveProjectBackend(
 ///    - Installed -> returns `.quickpack/weights/<name>` (disambiguates multiple installed packs).
 ///    - Uninstalled & declared -> on TTY shows size + source and prompts `[y/N]` before calling
 ///      `install_weight_fn`; off TTY fails closed naming the exact `qpk install --weight <name>` command.
-/// 3. Project `.quickpack/weights/` auto-lookup via `quickpack_lookup.listPackages`:
+/// 3. Project `.quickpack/weights/` auto-lookup via `quickpack_lookup.listModelWeights`, which leaves
+///    out the weights that belong to another installed pack:
 ///    - 1 installed -> auto-select.
 ///    - >1 installed -> interactive `quickterm` picker on a TTY (saves nothing, asks each time),
 ///      or `error.ModelChoiceNeeded` listing all found packages on non-TTY.
@@ -2893,7 +2906,7 @@ pub fn resolveProjectModel(
         };
     }
 
-    const weights_opt: ?[][]u8 = qpl.listPackages(allocator, io, opts.project_dir, .weight) catch |err| switch (err) {
+    const weights_opt: ?[][]u8 = qpl.listModelWeights(allocator, opts.project_dir) catch |err| switch (err) {
         error.StoreMissing => null,
         else => {
             setDiag(diag, "failed to list .quickpack/weights/ ({s}): {s}", .{ @errorName(err), qpl.errorHintFor(err, opts.user_packages) });

@@ -134,8 +134,8 @@ If your engine uses a kind that an older `qsrv` does not know, that `qsrv` print
 | `no quickengine model backend registered` | No model was registered before `open`. | Call `qs_engine_register_model` when the library loads. |
 | `no registered model backend claimed this model` | Every `probe` returned false without a reason. | Check the model folder, or correct `probe`. |
 | `model reported vocab_size == 0` | `open` did not fill `QsModelInfo.vocab_size`. | Set it in `open`. |
-| `model load_bytes (…) exceeds memory_budget (…)` | The model needs more memory than the server allows. | Raise `--memory-budget-mb`, or use a smaller model. |
-| `model memory after open (…) exceeds memory_budget (…)` | `memory_stats` reports more memory than the budget (`active` and `cache` together), although `load_bytes` was below it. | Correct `load_bytes`. [quickplan](../quickplan/README.md) gives both numbers from one plan. |
+| `the model needs … GiB of memory, but the limit is … GiB` | The model needs more memory than the server allows. | Use a smaller model or a smaller `--context`. If you set `--memory-budget-mb`, you can also raise it. |
+| `the loaded model holds … GiB of memory, but the limit is … GiB` | `memory_stats` reports more memory than the budget (`active` and `cache` together), although `load_bytes` was below it. | Correct `load_bytes`. [quickplan](../quickplan/README.md) gives both numbers from one plan. |
 | `the engine's queue is full` | Too many requests wait: four per slot, but at least 16. | Send the request again later. |
 | `invalid prefill logits`, `invalid decode logits` | The function returned `ok` but did not report the expected number of scores. | Write one score per token for each request, and store the count. |
 | `legacy qs_engine_v1 ABI is removed; …` | The library was built with an older version of quickengine. | Change your functions to the present `QsModelVtable`, and build again. |

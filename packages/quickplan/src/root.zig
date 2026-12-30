@@ -58,6 +58,104 @@ pub fn budgetAfter(budget: ?u64, weight_bytes: u64, scratch_bytes: u64) ?u64 {
     return (budget orelse return null) -| (weight_bytes +| scratch_bytes);
 }
 
+/// Combines an optional user budget (`budgetFromOpen`), an optional device allocation ceiling
+/// (`quickdevice`'s `effectiveAllocCeiling`, the single owner of device working-set headroom),
+/// and an optional live device-free byte count (`device_free`, queried ONCE at the start of `open`
+/// before any allocation, where `0` means nothing left and `null` means unknown).
+/// Returns the tightest non-null limit, or `null` when all three are `null`.
+pub fn effectiveBudget(user_budget: ?u64, device_ceiling: ?u64, device_free: ?u64) ?u64 {
+    var limit: ?u64 = user_budget;
+    for ([_]?u64{ device_ceiling, device_free }) |cand_opt| {
+        if (cand_opt) |cand| {
+            limit = if (limit) |cur| @min(cur, cand) else cand;
+        }
+    }
+    return limit;
+}
+
+/// Result of `fitSlabs` sizing an elastic fixed-slab GPU pool inside a budget.
+pub const SlabFit = struct {
+    resident_slabs: u64,
+    spilled_slabs: u64,
+    /// Exact raw bytes for the resident slabs (`resident_slabs * slab_bytes`).
+    raw_bytes: u64,
+    /// Page-rounded GPU bytes reserved by the slab pool (`arenaBytes(raw_bytes, page)`).
+    /// Add `pool_bytes` (or `raw_bytes`, which `MemoryPlan.add` rounds identically) to the
+    /// same `MemoryPlan` and allocate that exact size so `plan.verify(&reserved)` matches.
+    pool_bytes: u64,
+    streaming: bool,
+};
+
+pub const SlabFitError = error{
+    InvalidSlabSpec,
+    SizeOverflow,
+    BelowMinSlabs,
+};
+
+/// Sizes an elastic fixed-slab GPU pool on top of `fixed`, a `MemoryPlan` that already declares
+/// every non-streamable part (dense weights, KV/slot state, scratch, drafter, and — on unified
+/// memory — `.host_budget` parts).
+///
+/// - Query `device_free` ONCE at the start of `open` before allocating any fixed parts, so fixed
+///   allocations are never subtracted twice (once from live free VRAM and again in `fixed.loadBytes()`).
+/// - When `budget` is `null`, or the full pool fits inside `budget`, returns all `total_slabs`
+///   with `streaming = false` (resident fast path).
+/// - Otherwise returns the largest `resident_slabs` in `[min_slabs, total_slabs]` whose
+///   page-rounded pool fits alongside `fixed.loadBytes()` within `budget`.
+/// - Returns `error.BelowMinSlabs` if fewer than `min_slabs` fit; callers format the refusal with
+///   `overBudget` against the minimum-streamable plan rather than shrinking silently below `min_slabs`.
+pub fn fitSlabs(
+    fixed: *const MemoryPlan,
+    budget: ?u64,
+    slab_bytes: u64,
+    total_slabs: u64,
+    min_slabs: u64,
+) SlabFitError!SlabFit {
+    if (slab_bytes == 0 or total_slabs == 0 or min_slabs == 0 or min_slabs > total_slabs) {
+        return error.InvalidSlabSpec;
+    }
+    const full_raw = std.math.mul(u64, total_slabs, slab_bytes) catch return error.SizeOverflow;
+    const full_pool = arenaBytes(full_raw, fixed.page) orelse return error.SizeOverflow;
+    const base_bytes = fixed.loadBytes();
+    const full_total = std.math.add(u64, base_bytes, full_pool) catch return error.SizeOverflow;
+
+    if (fits(full_total, budget)) {
+        return .{
+            .resident_slabs = total_slabs,
+            .spilled_slabs = 0,
+            .raw_bytes = full_raw,
+            .pool_bytes = full_pool,
+            .streaming = false,
+        };
+    }
+
+    const limit = budget.?;
+    const min_raw = std.math.mul(u64, min_slabs, slab_bytes) catch return error.SizeOverflow;
+    const min_pool = arenaBytes(min_raw, fixed.page) orelse return error.SizeOverflow;
+    const min_total = std.math.add(u64, base_bytes, min_pool) catch return error.SizeOverflow;
+    if (limit < min_total) return error.BelowMinSlabs;
+
+    const rem = limit - base_bytes;
+    const aligned_rem = rem & ~(fixed.page - 1);
+    var n = @min(total_slabs, aligned_rem / slab_bytes);
+    while (n >= min_slabs) {
+        const raw = std.math.mul(u64, n, slab_bytes) catch return error.SizeOverflow;
+        const pool = arenaBytes(raw, fixed.page) orelse return error.SizeOverflow;
+        const total = std.math.add(u64, base_bytes, pool) catch return error.SizeOverflow;
+        if (total <= limit) {
+            return .{
+                .resident_slabs = n,
+                .spilled_slabs = total_slabs - n,
+                .raw_bytes = raw,
+                .pool_bytes = pool,
+                .streaming = n < total_slabs,
+            };
+        }
+        n -= 1;
+    }
+    return error.BelowMinSlabs;
+}
+
 /// Long enough for every message of this package.
 pub const MAX_MESSAGE_BYTES = 256;
 pub const MessageBuffer = [MAX_MESSAGE_BYTES]u8;
@@ -74,15 +172,18 @@ pub fn fits(bytes: u64, budget: ?u64) bool {
     return bytes <= (budget orelse return true);
 }
 
-/// `fits` with a message: returns null if the model fits, or the reason for the refusal.
+/// `fits` with a message: returns null if the model fits, or the reason for the refusal. The size is rounded up and the limit down, so
+/// the two numbers differ even if the model needs only one byte too much.
 pub fn overBudget(check: BudgetCheck, bytes: u64, budget: ?u64, buffer: *MessageBuffer) ?[]const u8 {
     if (fits(bytes, budget)) return null;
-    const limit = budget.?;
     const what = switch (check) {
-        .before_open => "model load_bytes",
-        .after_open => "model memory after open",
+        .before_open => "the model needs",
+        .after_open => "the loaded model holds",
     };
-    return format(buffer, "{s} ({d} bytes) exceeds memory_budget ({d} bytes)", .{ what, bytes, limit });
+    const gib = 1 << 30;
+    const size: u64 = @intCast((@as(u128, bytes) * 100 + gib - 1) / gib);
+    const limit: u64 = @intCast(@as(u128, budget.?) * 100 / gib);
+    return format(buffer, "{s} {d}.{d:0>2} GiB of memory, but the limit is {d}.{d:0>2} GiB", .{ what, size / 100, size % 100, limit / 100, limit % 100 });
 }
 
 fn format(buffer: *MessageBuffer, comptime fmt: []const u8, args: anytype) []const u8 {

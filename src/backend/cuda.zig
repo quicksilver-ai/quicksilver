@@ -1,6 +1,7 @@
 //! CUDA Driver + NVRTC backend for 64-bit Linux/WSL. Device children hold
 //! references to the primary context. Push/pop preserves the caller's context.
 const std = @import("std");
+const builtin = @import("builtin");
 const math_mode = @import("math_mode");
 const types = @import("../types.zig");
 const device = @import("../device.zig");
@@ -13,6 +14,13 @@ const check = api.check;
 const Error = types.Error;
 const H = *anyopaque;
 const alloc = std.heap.c_allocator;
+var test_graph_alloc: ?std.mem.Allocator = null;
+inline fn graphAlloc() std.mem.Allocator {
+    if (builtin.is_test) {
+        if (test_graph_alloc) |a| return a;
+    }
+    return alloc;
+}
 const Ref = std.atomic.Value(usize);
 const slots = types.MAX_METAL_BUFFERS;
 
@@ -25,7 +33,11 @@ fn retain(p: anytype) void {
 fn release(p: anytype) void {
     if (p.refs.fetchSub(1, .acq_rel) == 1) {
         p.destroy();
-        alloc.destroy(p);
+        if (@TypeOf(p) == *CapturedGraph) {
+            graphAlloc().destroy(p);
+        } else {
+            alloc.destroy(p);
+        }
     }
 }
 
@@ -185,6 +197,161 @@ const Completer = struct {
     }
 };
 
+/// Maximum number of captured CUDA Graphs cached per stream before FIFO eviction.
+/// Each cached graph retains every kernel and buffer it references until evicted or the stream
+/// is released. Callers whose per-step arguments change should keep varying values in device
+/// memory rather than changing inline bytes, which produces a new fingerprint and recaptures.
+const max_cached_graphs: usize = 64;
+
+/// Bumped whenever `setKernelLaunchAttrs` updates a kernel's cluster/PDL attributes,
+/// invalidating any fast-path replay key computed under an older attribute snapshot.
+var launch_attrs_epoch: std.atomic.Value(u64) = .init(1);
+
+const FastReplayKey = struct {
+    attrs_epoch: u64,
+    lo: u64,
+    hi: u64,
+};
+
+fn computeFastReplayKey(
+    attrs_epoch: u64,
+    cmds: []const hal.ReplayCmd,
+    binds: []const hal.ReplayBind,
+    bytes_pool: ?[*]const u8,
+    bytes_pool_len: usize,
+    patches: ?[*]const hal.ReplayPatchTensor,
+    n_patches: u32,
+) ?FastReplayKey {
+    if (bytes_pool_len > 0 and bytes_pool == null) return null;
+    if (n_patches > 0 and patches == null) return null;
+    var h0 = std.hash.Wyhash.init(0x243f6a8885a308d3);
+    var h1 = std.hash.Wyhash.init(0x13198a2e03707344);
+    const meta = [_]u64{ attrs_epoch, cmds.len, binds.len, bytes_pool_len, n_patches };
+    h0.update(std.mem.sliceAsBytes(&meta));
+    h1.update(std.mem.sliceAsBytes(&meta));
+    h0.update(std.mem.sliceAsBytes(cmds));
+    h1.update(std.mem.sliceAsBytes(cmds));
+    h0.update(std.mem.sliceAsBytes(binds));
+    h1.update(std.mem.sliceAsBytes(binds));
+    if (bytes_pool_len > 0) {
+        const pool = bytes_pool.?[0..bytes_pool_len];
+        h0.update(pool);
+        h1.update(pool);
+    }
+    if (n_patches > 0) {
+        for (patches.?[0..n_patches]) |pt| {
+            // Dual-source patches are invalid; bypass the fast cache so replayBatch refuses them.
+            if (pt.mtl_buf != null and pt.inline_ptr != null) return null;
+            const pmeta = [_]u64{
+                if (pt.mtl_buf) |b| @intFromPtr(b) else 0,
+                pt.byte_offset,
+                pt.inline_len,
+                @intFromBool(pt.inline_ptr != null),
+            };
+            h0.update(std.mem.sliceAsBytes(&pmeta));
+            h1.update(std.mem.sliceAsBytes(&pmeta));
+            if (pt.inline_ptr) |iptr| {
+                const slice = iptr[0..pt.inline_len];
+                h0.update(slice);
+                h1.update(slice);
+            }
+        }
+    }
+    return .{ .attrs_epoch = attrs_epoch, .lo = h0.final(), .hi = h1.final() };
+}
+
+const CapturedGraph = struct {
+    refs: Ref = .init(1),
+    d: *Device,
+    digest: Digest,
+    fast_key: ?FastReplayKey = null,
+    exec: H,
+    kernels: []*Kernel,
+    buffers: []*Buffer,
+
+    fn destroy(g: *CapturedGraph) void {
+        if (g.d.push()) |_| {
+            _ = g.d.cu.cuGraphExecDestroy(g.exec);
+            g.d.pop();
+        } else |_| {}
+        for (g.kernels) |k| release(k);
+        for (g.buffers) |b| release(b);
+        graphAlloc().free(g.kernels);
+        graphAlloc().free(g.buffers);
+        release(g.d);
+    }
+};
+
+/// Maximum number of concurrent side streams supported during multi-stream CUDA Graph capture.
+pub const MAX_GRAPH_LANES: u8 = 3;
+
+/// Marks a contiguous range `[start_cmd, end_cmd)` in a baked `ReplayGraph` to execute on side
+/// stream `lane` (`1..MAX_GRAPH_LANES`), forked from the main capture stream before
+/// `fork_before_cmd` and joined back onto the main stream before `join_before_cmd`.
+pub const GraphLaneSpan = struct {
+    fork_before_cmd: u32,
+    start_cmd: u32,
+    end_cmd: u32,
+    join_before_cmd: u32,
+    lane: u8,
+    /// If `extra_wait_after_cmd != maxInt(u32)`, main stream records an event immediately after
+    /// `extra_wait_after_cmd` and this side lane waits on it immediately before `extra_wait_before_cmd`.
+    extra_wait_after_cmd: u32 = std.math.maxInt(u32),
+    extra_wait_before_cmd: u32 = std.math.maxInt(u32),
+    /// Disable programmatic dependent launch on every command in `[start_cmd, end_cmd)`.
+    disable_pdl: bool = false,
+    /// Disable programmatic dependent launch on `start_cmd` (the first command after `cuStreamWaitEvent`).
+    first_plain: bool = true,
+};
+
+fn validateGraphLanes(lanes: []const GraphLaneSpan, n_cmds: usize) Error!void {
+    for (lanes, 0..) |a, i| {
+        if (a.lane < 1 or a.lane > MAX_GRAPH_LANES) return error.InvalidShape;
+        if (a.start_cmd >= a.end_cmd) return error.InvalidShape;
+        if (a.fork_before_cmd > a.start_cmd) return error.InvalidShape;
+        if (a.end_cmd > a.join_before_cmd) return error.InvalidShape;
+        if (a.join_before_cmd > n_cmds) return error.InvalidShape;
+        const has_extra = a.extra_wait_after_cmd != std.math.maxInt(u32) or a.extra_wait_before_cmd != std.math.maxInt(u32);
+        if (has_extra) {
+            if (a.extra_wait_after_cmd >= a.start_cmd or a.extra_wait_after_cmd < a.fork_before_cmd) return error.InvalidShape;
+            if (a.extra_wait_before_cmd < a.start_cmd or a.extra_wait_before_cmd >= a.end_cmd) return error.InvalidShape;
+            // `extra_wait_after_cmd` records on the main capture stream immediately after that command;
+            // refuse if any lane span claims that command index.
+            for (lanes) |b| {
+                if (a.extra_wait_after_cmd >= b.start_cmd and a.extra_wait_after_cmd < b.end_cmd) {
+                    return error.InvalidShape;
+                }
+            }
+        }
+        for (lanes[i + 1 ..]) |b| {
+            // No two spans may claim the same command index.
+            if (a.start_cmd < b.end_cmd and b.start_cmd < a.end_cmd) return error.InvalidShape;
+            // Spans sharing a lane must be non-overlapping in [fork_before_cmd, join_before_cmd).
+            if (a.lane == b.lane and a.fork_before_cmd < b.join_before_cmd and b.fork_before_cmd < a.join_before_cmd) {
+                return error.InvalidShape;
+            }
+        }
+    }
+}
+
+/// Attaches multi-stream fork/join spans to the next `ReplayGraph` capture on `stream`.
+/// Consumed and cleared automatically by the next `encReplayBatch` call on `stream`.
+/// Passing an empty slice clears any previously staged spans.
+pub fn setNextReplayGraphLanes(stream: device.Stream, lanes: []const GraphLaneSpan) Error!void {
+    try requireCuda(stream.vt, "setNextReplayGraphLanes");
+    try validateGraphLanes(lanes, std.math.maxInt(u32));
+    const s = as(Stream, stream.raw);
+    const owned: []GraphLaneSpan = if (lanes.len > 0)
+        alloc.dupe(GraphLaneSpan, lanes) catch return error.OutOfMemory
+    else
+        &.{};
+    _ = std.c.pthread_mutex_lock(&s.graphs_mu);
+    const prev = s.next_lanes;
+    s.next_lanes = owned;
+    _ = std.c.pthread_mutex_unlock(&s.graphs_mu);
+    if (prev.len > 0) alloc.free(prev);
+}
+
 const Stream = struct {
     refs: Ref = .init(1),
     d: *Device,
@@ -193,15 +360,38 @@ const Stream = struct {
     /// Held over the launches of a command buffer and its place in the queue, so that threads which
     /// commit on one stream at the same time keep both in the same order.
     submit_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    graphs_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    capture_stream: ?H = null,
+    capture_side_streams: [MAX_GRAPH_LANES]?H = @splat(null),
+    capture_fork_ev: ?H = null,
+    capture_extra_evs: [MAX_GRAPH_LANES]?H = @splat(null),
+    capture_join_evs: [MAX_GRAPH_LANES]?H = @splat(null),
+    next_lanes: []GraphLaneSpan = &.{},
+    graphs: std.ArrayList(*CapturedGraph) = .empty,
     fn sync(s: *Stream) Error!void {
         try check(s.d.cu.cuStreamSynchronize(s.raw),"cuStreamSynchronize",error.CommandBufferExecutionFailed);
     }
     fn destroy(s: *Stream) void {
         defer release(s.d);
         s.completer.shutdown();
+        if (s.next_lanes.len > 0) alloc.free(s.next_lanes);
+        for (s.graphs.items) |g| release(g);
+        s.graphs.deinit(graphAlloc());
+        _ = std.c.pthread_mutex_destroy(&s.graphs_mu);
         _ = std.c.pthread_mutex_destroy(&s.submit_mu);
         s.d.push() catch return;
         defer s.d.pop();
+        if (s.capture_fork_ev) |ev| _ = s.d.cu.cuEventDestroy_v2(ev);
+        for (s.capture_extra_evs) |ev_opt| {
+            if (ev_opt) |ev| _ = s.d.cu.cuEventDestroy_v2(ev);
+        }
+        for (s.capture_join_evs) |ev_opt| {
+            if (ev_opt) |ev| _ = s.d.cu.cuEventDestroy_v2(ev);
+        }
+        for (s.capture_side_streams) |st_opt| {
+            if (st_opt) |st| _ = s.d.cu.cuStreamDestroy_v2(st);
+        }
+        if (s.capture_stream) |cap| _ = s.d.cu.cuStreamDestroy_v2(cap);
         _ = s.d.cu.cuStreamDestroy_v2(s.raw);
     }
 };
@@ -323,6 +513,140 @@ fn tensorMapElementBytes(data_type: c_int) ?u64 {
     };
 }
 
+/// Live free and total VRAM reported by `cuMemGetInfo_v2` on the active CUDA device context.
+pub const MemInfo = struct {
+    free_bytes: usize,
+    total_bytes: usize,
+};
+
+/// Queries live free and total GPU VRAM (`cuMemGetInfo_v2`) for a CUDA device.
+pub fn memGetInfo(dev: device.Device) Error!MemInfo {
+    try requireCuda(dev.vt, "memGetInfo");
+    const d = as(Device, dev.raw);
+    try d.push();
+    defer d.pop();
+    var free_b: usize = 0;
+    var total_b: usize = 0;
+    try check(d.cu.cuMemGetInfo_v2(&free_b, &total_b), "cuMemGetInfo_v2", error.DeviceInfoFailed);
+    return .{ .free_bytes = free_b, .total_bytes = total_b };
+}
+
+/// Truly asynchronous Host-to-Device copy on `stream` into `dst` at `dst_offset` without
+/// host synchronization. Validates CUDA handles, device ownership, and buffer bounds through
+/// `Buffer.range`, and holds `Stream.submit_mu` so copies on a compute stream never interleave
+/// with another thread's command-buffer submission.
+/// Caller guarantees `src` remains valid until a recorded `GpuEvent` or `streamSynchronize` completes.
+pub fn copyH2DAsync(stream: device.Stream, dst: buffer.Buffer, dst_offset: usize, src: []const u8) Error!void {
+    try requireCuda(stream.vt, "copyH2DAsync");
+    try requireCuda(dst.vt, "copyH2DAsync");
+    const s = as(Stream, stream.raw);
+    const addr = try as(Buffer, dst.raw).range(s, dst_offset, src.len);
+    if (src.len == 0) return;
+    try s.d.push();
+    defer s.d.pop();
+    _ = std.c.pthread_mutex_lock(&s.submit_mu);
+    defer _ = std.c.pthread_mutex_unlock(&s.submit_mu);
+    try check(s.d.cu.cuMemcpyHtoDAsync_v2(addr, src.ptr, src.len, s.raw), "cuMemcpyHtoDAsync_v2", error.CommandBufferExecutionFailed);
+}
+
+/// Synchronize the host thread until all work enqueued on `stream` completes.
+pub fn streamSynchronize(stream: device.Stream) Error!void {
+    try requireCuda(stream.vt, "streamSynchronize");
+    const s = as(Stream, stream.raw);
+    try s.d.push();
+    defer s.d.pop();
+    try s.sync();
+}
+
+/// Owned RAII handle for a host memory range page-locked via `cuMemHostRegister_v2` (flags = 0)
+/// so `copyH2DAsync` reads directly via the hardware DMA engine without a staging copy.
+/// Retains the parent CUDA device and unregisters automatically in `deinit`.
+pub const HostRegistration = struct {
+    dev: *Device,
+    ptr: *anyopaque,
+
+    pub fn init(dev: device.Device, ptr: *anyopaque, byte_len: usize) Error!HostRegistration {
+        try requireCuda(dev.vt, "HostRegistration.init");
+        if (byte_len == 0) return error.InvalidShape;
+        const d = as(Device, dev.raw);
+        try d.push();
+        defer d.pop();
+        try check(d.cu.cuMemHostRegister_v2(ptr, byte_len, 0), "cuMemHostRegister_v2", error.BufferWrapFailed);
+        retain(d);
+        return .{ .dev = d, .ptr = ptr };
+    }
+
+    pub fn deinit(self: *HostRegistration) void {
+        defer release(self.dev);
+        self.dev.push() catch return;
+        defer self.dev.pop();
+        _ = self.dev.cu.cuMemHostUnregister(self.ptr);
+    }
+};
+
+/// Lightweight RAII wrapper around a hardware `CUevent` (`CU_EVENT_DISABLE_TIMING`) for
+/// cross-stream DMA-to-compute dependencies (`cuEventRecord` / `cuStreamWaitEvent`) and
+/// zero-allocation host fence waits.
+pub const GpuEvent = struct {
+    dev: *Device,
+    raw: H,
+
+    const CU_EVENT_DISABLE_TIMING: u32 = 2;
+    const CUDA_ERROR_NOT_READY: c_int = 600;
+
+    pub fn init(dev: device.Device) Error!GpuEvent {
+        try requireCuda(dev.vt, "GpuEvent.init");
+        const d = as(Device, dev.raw);
+        try d.push();
+        defer d.pop();
+        var ev: H = undefined;
+        try check(d.cu.cuEventCreate(&ev, CU_EVENT_DISABLE_TIMING), "cuEventCreate", error.SharedEventCreateFailed);
+        retain(d);
+        return .{ .dev = d, .raw = ev };
+    }
+
+    pub fn deinit(self: *GpuEvent) void {
+        defer release(self.dev);
+        self.dev.push() catch return;
+        defer self.dev.pop();
+        _ = self.dev.cu.cuEventDestroy_v2(self.raw);
+    }
+
+    pub fn record(self: *const GpuEvent, stream: device.Stream) Error!void {
+        try requireCuda(stream.vt, "GpuEvent.record");
+        const s = as(Stream, stream.raw);
+        if (s.d != self.dev) return error.InvalidShape;
+        try self.dev.push();
+        defer self.dev.pop();
+        try check(self.dev.cu.cuEventRecord(self.raw, s.raw), "cuEventRecord", error.CommandBufferExecutionFailed);
+    }
+
+    pub fn waitOnStream(self: *const GpuEvent, stream: device.Stream) Error!void {
+        try requireCuda(stream.vt, "GpuEvent.waitOnStream");
+        const s = as(Stream, stream.raw);
+        if (s.d != self.dev) return error.InvalidShape;
+        try self.dev.push();
+        defer self.dev.pop();
+        try check(self.dev.cu.cuStreamWaitEvent(s.raw, self.raw, 0), "cuStreamWaitEvent", error.CommandBufferExecutionFailed);
+    }
+
+    pub fn synchronize(self: *const GpuEvent) Error!void {
+        try self.dev.push();
+        defer self.dev.pop();
+        try check(self.dev.cu.cuEventSynchronize(self.raw), "cuEventSynchronize", error.CommandBufferExecutionFailed);
+    }
+
+    pub fn isComplete(self: *const GpuEvent) Error!bool {
+        try self.dev.push();
+        defer self.dev.pop();
+        const st = self.dev.cu.cuEventQuery(self.raw);
+        if (st == 0) return true;
+        if (st == CUDA_ERROR_NOT_READY) return false;
+        try check(st, "cuEventQuery", error.CommandBufferExecutionFailed);
+        unreachable;
+    }
+};
+
 /// Returns the 64-bit CUDA device address of a buffer allocated or wrapped by this backend.
 /// Refuses handles from non-CUDA backends. Used by CUDA executors that embed device pointers
 /// inside by-value kernel parameter structs.
@@ -336,6 +660,12 @@ pub const CU_TENSOR_MAP_DATA_TYPE_UINT8 = api.CU_TENSOR_MAP_DATA_TYPE_UINT8;
 pub const CU_TENSOR_MAP_DATA_TYPE_FLOAT16 = api.CU_TENSOR_MAP_DATA_TYPE_FLOAT16;
 pub const CU_TENSOR_MAP_DATA_TYPE_FLOAT32 = api.CU_TENSOR_MAP_DATA_TYPE_FLOAT32;
 pub const CU_TENSOR_MAP_DATA_TYPE_BFLOAT16 = api.CU_TENSOR_MAP_DATA_TYPE_BFLOAT16;
+pub const CU_TENSOR_MAP_SWIZZLE_NONE = api.CU_TENSOR_MAP_SWIZZLE_NONE;
+pub const CU_TENSOR_MAP_SWIZZLE_32B = api.CU_TENSOR_MAP_SWIZZLE_32B;
+pub const CU_TENSOR_MAP_SWIZZLE_64B = api.CU_TENSOR_MAP_SWIZZLE_64B;
+pub const CU_TENSOR_MAP_SWIZZLE_128B = api.CU_TENSOR_MAP_SWIZZLE_128B;
+pub const CU_TENSOR_MAP_L2_PROMOTION_NONE = api.CU_TENSOR_MAP_L2_PROMOTION_NONE;
+pub const CU_TENSOR_MAP_L2_PROMOTION_L2_256B = api.CU_TENSOR_MAP_L2_PROMOTION_L2_256B;
 
 /// Encodes a 2D Hopper/Blackwell TMA tensor map (`cuTensorMapEncodeTiled`) for a row-major
 /// `[rows][cols]` matrix at `byte_offset` inside `buf` with `row_stride_bytes` between rows
@@ -352,11 +682,41 @@ pub fn encodeTensorMap2D(
     box_cols: u32,
     box_rows: u32,
 ) Error!TensorMap {
-    try requireCuda(dev.vt, "encodeTensorMap2D");
-    try requireCuda(buf.vt, "encodeTensorMap2D");
+    return encodeTensorMap2DEx(
+        dev,
+        data_type,
+        buf,
+        byte_offset,
+        cols,
+        rows,
+        row_stride_bytes,
+        box_cols,
+        box_rows,
+        api.CU_TENSOR_MAP_SWIZZLE_NONE,
+        api.CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+    );
+}
+
+/// Encodes a 2D TMA tensor map with explicit swizzle (`CU_TENSOR_MAP_SWIZZLE_*`) and L2 promotion,
+/// checking CUDA backend ownership, device match, data type, stride, and buffer bounds.
+pub fn encodeTensorMap2DEx(
+    dev: device.Device,
+    data_type: c_int,
+    buf: buffer.Buffer,
+    byte_offset: usize,
+    cols: u64,
+    rows: u64,
+    row_stride_bytes: u64,
+    box_cols: u32,
+    box_rows: u32,
+    swizzle: c_int,
+    l2_promotion: c_int,
+) Error!TensorMap {
+    try requireCuda(dev.vt, "encodeTensorMap2DEx");
+    try requireCuda(buf.vt, "encodeTensorMap2DEx");
     const d = as(Device, dev.raw);
     const b = as(Buffer, buf.raw);
-    if (b.d != d) return api.fail(error.InvalidShape, "encodeTensorMap2D: buffer belongs to a different CUDA device", .{});
+    if (b.d != d) return api.fail(error.InvalidShape, "encodeTensorMap2DEx: buffer belongs to a different CUDA device", .{});
     const elem_bytes = tensorMapElementBytes(data_type) orelse return error.InvalidShape;
     if (cols == 0 or rows == 0 or box_cols == 0 or box_rows == 0) return error.InvalidShape;
     const row_bytes = std.math.mul(u64, cols, elem_bytes) catch return error.InvalidShape;
@@ -385,8 +745,8 @@ pub fn encodeTensorMap2D(
             &box,
             &elem_strides,
             api.CU_TENSOR_MAP_INTERLEAVE_NONE,
-            api.CU_TENSOR_MAP_SWIZZLE_NONE,
-            api.CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+            swizzle,
+            l2_promotion,
             api.CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
         ),
         "cuTensorMapEncodeTiled",
@@ -561,6 +921,7 @@ pub fn setKernelLaunchAttrs(pipe: device.Pipeline, attrs: LaunchAttrs) Error!voi
     }
     k.cluster_dim = cd;
     k.pdl = attrs.programmatic_dependent_launch;
+    _ = launch_attrs_epoch.fetchAdd(1, .acq_rel);
 }
 pub fn nvrtcCompileFlags(mode: types.MathMode) Error![]const [*:0]const u8 {
     return (try math_mode.spec(mode, .nvrtc)).c_flags;
@@ -742,15 +1103,19 @@ const Bindings = struct {
     args: [slots][]const u8 = @splat(&.{}),
     shared: u32 = 0,
 };
+const WorkItem = union(enum) {
+    launch: Launch,
+    graph: *CapturedGraph,
+};
 const Command = struct {
     /// One reference for the caller, one for the completion thread from commit to completion.
     refs: Ref = .init(1),
     stream: *Stream,
-    arena: std.heap.ArenaAllocator = .init(alloc),
+    arena: std.heap.ArenaAllocator,
     kernels: std.ArrayList(*Kernel) = .empty,
     buffers: std.ArrayList(*Buffer) = .empty,
     signals: std.ArrayList(Signal) = .empty,
-    launches: std.ArrayList(Launch) = .empty,
+    work: std.ArrayList(WorkItem) = .empty,
     bindings: Bindings = .{},
     submitted: bool = false,
     failure: ?Error = null,
@@ -781,6 +1146,10 @@ const Command = struct {
                 c.stream.d.pop();
             } else |_| {}
         }
+        for (c.work.items) |item| switch (item) {
+            .graph => |g| release(g),
+            .launch => {},
+        };
         for (c.kernels.items) |k| release(k);
         for (c.buffers.items) |b| release(b);
         for (c.signals.items) |signal| release(signal.event);
@@ -830,7 +1199,7 @@ fn cmdBegin(p: H, _: bool) Error!H {
     const s = as(Stream,p);
     const c = try alloc.create(Command);
     retain(s);
-    c.* = .{.stream=s};
+    c.* = .{ .stream = s, .arena = .init(graphAlloc()) };
     return c;
 }
 fn beginCompute(p: H) Error!H {
@@ -886,7 +1255,7 @@ fn launch(p: H,grid: [3]u32,block: [3]u32) void {
         if (arg.len != k.sizes[i]) { c.failure = error.InvalidShape; return; }
         item.params[i] = arg.ptr;
     }
-    c.launches.append(c.arena.allocator(),item) catch { c.failure = error.OutOfMemory; };
+    c.work.append(c.arena.allocator(), .{ .launch = item }) catch { c.failure = error.OutOfMemory; };
 }
 fn launchThreads(p: H,threads: [3]u32,block: [3]u32) void {
     var grid: [3]u32 = undefined;
@@ -896,6 +1265,409 @@ fn launchThreads(p: H,threads: [3]u32,block: [3]u32) void {
     }
     launch(p,grid,block);
 }
+fn ensureDynamicShared(cu: *const api.Driver, item: *const Launch, failed: Error) Error!void {
+    if (item.kernel) |k| {
+        if (item.shared > k.max_dynamic_shared.load(.acquire)) {
+            _ = std.c.pthread_mutex_lock(&k.attrs_mu);
+            defer _ = std.c.pthread_mutex_unlock(&k.attrs_mu);
+            if (item.shared > k.max_dynamic_shared.load(.acquire)) {
+                try check(
+                    cu.cuFuncSetAttribute(item.function, api.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, @intCast(item.shared)),
+                    "cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)",
+                    failed,
+                );
+                k.max_dynamic_shared.store(item.shared, .release);
+            }
+        }
+    }
+}
+fn launchOne(cu: *const api.Driver, stream_raw: H, item: *const Launch, failed: Error) Error!void {
+    const g = item.grid;
+    const b = item.block;
+    if (item.cluster_dim[0] != 0 or item.pdl) {
+        var attrs: [2]api.LaunchAttribute = .{ .{}, .{} };
+        var n_attrs: u32 = 0;
+        if (item.cluster_dim[0] != 0) {
+            attrs[n_attrs].id = api.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
+            @memcpy(attrs[n_attrs].value[0..12], std.mem.asBytes(&item.cluster_dim));
+            n_attrs += 1;
+        }
+        if (item.pdl) {
+            attrs[n_attrs].id = api.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
+            const one: c_int = 1;
+            @memcpy(attrs[n_attrs].value[0..4], std.mem.asBytes(&one));
+            n_attrs += 1;
+        }
+        const cfg: api.LaunchConfig = .{
+            .grid = g,
+            .block = b,
+            .shared_mem_bytes = item.shared,
+            .stream = stream_raw,
+            .attrs = &attrs,
+            .num_attrs = n_attrs,
+        };
+        try check(cu.cuLaunchKernelEx(&cfg, item.function, &item.params, null), "cuLaunchKernelEx", failed);
+    } else {
+        try check(cu.cuLaunchKernel(item.function, g[0], g[1], g[2], b[0], b[1], b[2], item.shared, stream_raw, &item.params, null), "cuLaunchKernel", failed);
+    }
+}
+fn captureGraph(
+    s: *Stream,
+    digest: Digest,
+    launches: []const Launch,
+    kernels_src: []const *Kernel,
+    buffers_src: []const *Buffer,
+    lanes: []const GraphLaneSpan,
+) Error!*CapturedGraph {
+    try validateGraphLanes(lanes, launches.len);
+    const d = s.d;
+    const cu = &d.cu;
+    const failed = error.CommandBufferCommitFailed;
+    try d.push();
+    defer d.pop();
+    if (s.capture_stream == null) {
+        var cap: H = undefined;
+        try check(cu.cuStreamCreate(&cap, 1), "cuStreamCreate(capture)", failed);
+        s.capture_stream = cap;
+    }
+    if (lanes.len > 0) {
+        if (s.capture_fork_ev == null) {
+            var ev: H = undefined;
+            try check(cu.cuEventCreate(&ev, 2), "cuEventCreate(fork)", failed);
+            s.capture_fork_ev = ev;
+        }
+        for (lanes) |sp| {
+            const idx: usize = sp.lane - 1;
+            if (s.capture_side_streams[idx] == null) {
+                var st: H = undefined;
+                try check(cu.cuStreamCreate(&st, 1), "cuStreamCreate(side)", failed);
+                s.capture_side_streams[idx] = st;
+            }
+            if (s.capture_join_evs[idx] == null) {
+                var ev: H = undefined;
+                try check(cu.cuEventCreate(&ev, 2), "cuEventCreate(join)", failed);
+                s.capture_join_evs[idx] = ev;
+            }
+            if (sp.extra_wait_after_cmd != std.math.maxInt(u32) and s.capture_extra_evs[idx] == null) {
+                var ev: H = undefined;
+                try check(cu.cuEventCreate(&ev, 2), "cuEventCreate(extra)", failed);
+                s.capture_extra_evs[idx] = ev;
+            }
+        }
+    }
+    const cap_stream = s.capture_stream.?;
+    // Raise dynamic shared memory limits before stream capture begins (forbidden during capture).
+    for (launches) |*item| try ensureDynamicShared(cu, item, failed);
+    try check(cu.cuStreamBeginCapture_v2(cap_stream, api.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL), "cuStreamBeginCapture", failed);
+    var capturing = true;
+    errdefer if (capturing) {
+        var discard: ?H = null;
+        if (cu.cuStreamEndCapture(cap_stream, @ptrCast(&discard)) == 0) {
+            if (discard) |dg| _ = cu.cuGraphDestroy(dg);
+        }
+    };
+    if (lanes.len == 0) {
+        for (launches) |*item| try launchOne(cu, cap_stream, item, failed);
+    } else {
+        for (launches, 0..) |*item, idx_usize| {
+            const i: u32 = @intCast(idx_usize);
+            // 1. Join any completed side lanes whose join point is before command `i`.
+            for (lanes) |sp| {
+                if (sp.join_before_cmd == i) {
+                    try check(cu.cuStreamWaitEvent(cap_stream, s.capture_join_evs[sp.lane - 1].?, 0), "cuStreamWaitEvent(join)", failed);
+                }
+            }
+            // 2. Fork any side lanes whose fork point is before command `i`.
+            var any_fork = false;
+            for (lanes) |sp| {
+                if (sp.fork_before_cmd == i) {
+                    any_fork = true;
+                    break;
+                }
+            }
+            if (any_fork) {
+                try check(cu.cuEventRecord(s.capture_fork_ev.?, cap_stream), "cuEventRecord(fork)", failed);
+                for (lanes) |sp| {
+                    if (sp.fork_before_cmd == i) {
+                        try check(cu.cuStreamWaitEvent(s.capture_side_streams[sp.lane - 1].?, s.capture_fork_ev.?, 0), "cuStreamWaitEvent(fork)", failed);
+                    }
+                }
+            }
+            // 3. Launch command `i` on its assigned lane (or main stream), honoring extra wait and PDL rules.
+            var target_stream = cap_stream;
+            var launch_item = item.*;
+            var ending_lane: u8 = 0;
+            for (lanes) |sp| {
+                if (i >= sp.start_cmd and i < sp.end_cmd) {
+                    const lidx: usize = sp.lane - 1;
+                    target_stream = s.capture_side_streams[lidx].?;
+                    if (sp.extra_wait_before_cmd == i) {
+                        try check(cu.cuStreamWaitEvent(target_stream, s.capture_extra_evs[lidx].?, 0), "cuStreamWaitEvent(extra)", failed);
+                    }
+                    if (sp.disable_pdl or (sp.first_plain and i == sp.start_cmd)) {
+                        launch_item.pdl = false;
+                    }
+                    if (i + 1 == sp.end_cmd) ending_lane = sp.lane;
+                    break;
+                }
+            }
+            try launchOne(cu, target_stream, &launch_item, failed);
+            // 4. Record any extra main-stream event after command `i`.
+            for (lanes) |sp| {
+                if (sp.extra_wait_after_cmd == i) {
+                    try check(cu.cuEventRecord(s.capture_extra_evs[sp.lane - 1].?, cap_stream), "cuEventRecord(extra)", failed);
+                }
+            }
+            // 5. Record join event at the end of a side lane span.
+            if (ending_lane != 0) {
+                const lidx: usize = ending_lane - 1;
+                try check(cu.cuEventRecord(s.capture_join_evs[lidx].?, s.capture_side_streams[lidx].?), "cuEventRecord(join)", failed);
+            }
+        }
+        // Join any side lanes terminating at the end of the graph.
+        const end_idx: u32 = @intCast(launches.len);
+        for (lanes) |sp| {
+            if (sp.join_before_cmd == end_idx) {
+                try check(cu.cuStreamWaitEvent(cap_stream, s.capture_join_evs[sp.lane - 1].?, 0), "cuStreamWaitEvent(join_end)", failed);
+            }
+        }
+    }
+    var raw_graph: H = undefined;
+    capturing = false;
+    try check(cu.cuStreamEndCapture(cap_stream, &raw_graph), "cuStreamEndCapture", failed);
+    defer _ = cu.cuGraphDestroy(raw_graph);
+    var exec: H = undefined;
+    try check(cu.cuGraphInstantiateWithFlags(&exec, raw_graph, 0), "cuGraphInstantiateWithFlags", failed);
+    errdefer _ = cu.cuGraphExecDestroy(exec);
+    try check(cu.cuGraphUpload(exec, cap_stream), "cuGraphUpload", failed);
+    try check(cu.cuStreamSynchronize(cap_stream), "cuStreamSynchronize(capture)", failed);
+    const ga = graphAlloc();
+    const cg = try ga.create(CapturedGraph);
+    errdefer ga.destroy(cg);
+    const k_owned = try ga.dupe(*Kernel, kernels_src);
+    errdefer ga.free(k_owned);
+    const b_owned = try ga.dupe(*Buffer, buffers_src);
+    errdefer ga.free(b_owned);
+    retain(d);
+    for (k_owned) |k| retain(k);
+    for (b_owned) |b| retain(b);
+    cg.* = .{ .d = d, .digest = digest, .exec = exec, .kernels = k_owned, .buffers = b_owned };
+    return cg;
+}
+/// Encodes a baked `ReplayGraph` batch on CUDA via stream-cached CUDA Graph capture and
+/// `cuGraphLaunch`. Cached graphs (up to `max_cached_graphs` per stream, FIFO-evicted) retain
+/// their referenced kernels and buffers until eviction or stream release. Varying inline bytes
+/// across steps produce distinct fingerprints and trigger recapture/eviction; keep per-step
+/// changing parameters in device memory to stay on the cached replay path.
+fn replayBatch(
+    p: H,
+    cmds_ptr: [*]const hal.ReplayCmd,
+    n_cmds: u32,
+    binds_ptr: [*]const hal.ReplayBind,
+    n_binds: u32,
+    bytes_pool: ?[*]const u8,
+    bytes_pool_len: usize,
+    patches: ?[*]const hal.ReplayPatchTensor,
+    n_patches: u32,
+    _: u8,
+) Error!void {
+    const c = as(Command, p);
+    if (c.failure) |err| return err;
+    if (n_cmds == 0) return;
+    const s = c.stream;
+    const cmds = cmds_ptr[0..n_cmds];
+    const binds = binds_ptr[0..n_binds];
+
+    // Atomically consume any staged multi-stream lane spans for this capture.
+    _ = std.c.pthread_mutex_lock(&s.graphs_mu);
+    const pending_lanes = s.next_lanes;
+    s.next_lanes = &.{};
+    _ = std.c.pthread_mutex_unlock(&s.graphs_mu);
+    defer if (pending_lanes.len > 0) alloc.free(pending_lanes);
+
+    const attrs_epoch = launch_attrs_epoch.load(.acquire);
+    const fast_key = computeFastReplayKey(attrs_epoch, cmds, binds, bytes_pool, bytes_pool_len, patches, n_patches);
+    if (pending_lanes.len == 0) {
+        if (fast_key) |fk| {
+            _ = std.c.pthread_mutex_lock(&s.graphs_mu);
+            for (s.graphs.items) |g| {
+                if (g.fast_key) |gk| {
+                    if (gk.attrs_epoch == fk.attrs_epoch and gk.lo == fk.lo and gk.hi == fk.hi) {
+                        retain(g);
+                        _ = std.c.pthread_mutex_unlock(&s.graphs_mu);
+                        errdefer release(g);
+                        try c.work.append(c.arena.allocator(), .{ .graph = g });
+                        return;
+                    }
+                }
+            }
+            _ = std.c.pthread_mutex_unlock(&s.graphs_mu);
+        }
+    } else {
+        try validateGraphLanes(pending_lanes, n_cmds);
+    }
+
+    var scratch = std.heap.ArenaAllocator.init(graphAlloc());
+    defer scratch.deinit();
+    const ta = scratch.allocator();
+
+    var launches: std.ArrayList(Launch) = .empty;
+    try launches.ensureTotalCapacity(ta, n_cmds);
+    var seen_kernels: std.ArrayList(*Kernel) = .empty;
+    var seen_buffers: std.ArrayList(*Buffer) = .empty;
+
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(std.mem.asBytes(&n_cmds));
+
+    for (cmds) |rc| {
+        const k = as(Kernel, rc.pso);
+        if (k.d != s.d) return error.UnsupportedOperation;
+        if (rc.tgmem_len > 0 and (rc.tgmem_idx != 0 or rc.tgmem_len > std.math.maxInt(c_int))) {
+            return error.UnsupportedOperation;
+        }
+        const b_start: usize = rc.binding_start;
+        const b_count: usize = rc.binding_count;
+        if (b_start > binds.len or b_count > binds.len - b_start) return error.InvalidShape;
+
+        var grid = rc.grid;
+        const block = rc.tg;
+        for (grid, block) |g, b| {
+            if (g == 0 or b == 0) return error.InvalidShape;
+        }
+        if (rc.use_threadgroups == 0) {
+            for (&grid, rc.grid, block) |*g, t, b| g.* = 1 + (t - 1) / b;
+        }
+        _ = std.c.pthread_mutex_lock(&k.attrs_mu);
+        const cd = k.cluster_dim;
+        const pdl = k.pdl;
+        _ = std.c.pthread_mutex_unlock(&k.attrs_mu);
+        if (cd[0] != 0) {
+            for (grid, cd) |g, d| {
+                if (g % d != 0) return error.InvalidShape;
+            }
+        }
+
+        var args: [slots][]const u8 = @splat(&.{});
+        for (binds[b_start .. b_start + b_count]) |rb| {
+            if (rb.slot >= slots) return error.BufferSlotOverflow;
+            switch (rb.kind) {
+                0 => { // static buffer
+                    const raw_buf = rb.mtl_buf orelse return error.InvalidShape;
+                    const buf = as(Buffer, raw_buf);
+                    const addr = try buf.range(s, rb.offset_or_len, 1);
+                    args[rb.slot] = try ta.dupe(u8, std.mem.asBytes(&addr));
+                    try seen_buffers.append(ta, buf);
+                },
+                1 => { // inline bytes
+                    const pool = bytes_pool orelse return error.InvalidShape;
+                    const off: usize = rb.bytes_pool_off;
+                    const len = rb.offset_or_len;
+                    if (len == 0 or len > types.MAX_INLINE_BYTES or off > bytes_pool_len or len > bytes_pool_len - off) {
+                        return error.InvalidShape;
+                    }
+                    args[rb.slot] = pool[off .. off + len];
+                },
+                2 => { // patch tensor
+                    const p_arr = patches orelse return error.InvalidShape;
+                    if (rb.patch_id >= n_patches) return error.InvalidShape;
+                    const pt = p_arr[rb.patch_id];
+                    if (pt.mtl_buf != null and pt.inline_ptr != null) return error.InvalidShape;
+                    if (pt.mtl_buf) |raw_buf| {
+                        const buf = as(Buffer, raw_buf);
+                        const off = std.math.add(usize, pt.byte_offset, rb.offset_or_len) catch return error.InvalidShape;
+                        const addr = try buf.range(s, off, 1);
+                        args[rb.slot] = try ta.dupe(u8, std.mem.asBytes(&addr));
+                        try seen_buffers.append(ta, buf);
+                    } else if (pt.inline_ptr) |iptr| {
+                        const delta = rb.offset_or_len;
+                        if (delta > pt.inline_len) return error.InvalidShape;
+                        var rem = pt.inline_len - delta;
+                        const span_len: usize = rb.bytes_pool_off;
+                        if (delta > 0 and span_len == 0) return error.InvalidShape;
+                        if (span_len > 0) {
+                            if (span_len > rem) return error.InvalidShape;
+                            rem = span_len;
+                        }
+                        if (rem == 0 or rem > types.MAX_INLINE_BYTES) return error.InvalidShape;
+                        args[rb.slot] = iptr[delta .. delta + rem];
+                    } else {
+                        return error.InvalidShape;
+                    }
+                },
+                else => return error.InvalidShape,
+            }
+        }
+
+        const shared: u32 = @intCast(rc.tgmem_len);
+        var item: Launch = .{
+            .kernel = k,
+            .function = k.function,
+            .grid = grid,
+            .block = block,
+            .shared = shared,
+            .cluster_dim = cd,
+            .pdl = pdl,
+            .params = undefined,
+        };
+        const fn_addr: usize = @intFromPtr(k.function);
+        hasher.update(std.mem.asBytes(&fn_addr));
+        hasher.update(std.mem.asBytes(&grid));
+        hasher.update(std.mem.asBytes(&block));
+        hasher.update(std.mem.asBytes(&shared));
+        hasher.update(std.mem.asBytes(&cd));
+        const pdl_u8: u8 = @intFromBool(pdl);
+        hasher.update(std.mem.asBytes(&pdl_u8));
+        hasher.update(std.mem.asBytes(&k.argc));
+        for (0..k.argc) |i| {
+            const arg = args[i];
+            if (arg.len != k.sizes[i]) return error.InvalidShape;
+            item.params[i] = arg.ptr;
+            hasher.update(std.mem.asBytes(&arg.len));
+            hasher.update(arg);
+        }
+        launches.appendAssumeCapacity(item);
+        try seen_kernels.append(ta, k);
+    }
+
+    var digest: Digest = undefined;
+    hasher.final(&digest);
+
+    _ = std.c.pthread_mutex_lock(&s.graphs_mu);
+    defer _ = std.c.pthread_mutex_unlock(&s.graphs_mu);
+
+    var found_idx: ?usize = null;
+    for (s.graphs.items, 0..) |g, gi| {
+        if (std.mem.eql(u8, &g.digest, &digest)) {
+            found_idx = gi;
+            break;
+        }
+    }
+    const graph = if (found_idx != null and pending_lanes.len == 0) blk: {
+        const g = s.graphs.items[found_idx.?];
+        g.fast_key = fast_key;
+        break :blk g;
+    } else blk: {
+        if (found_idx == null and s.graphs.items.len < max_cached_graphs) {
+            try s.graphs.ensureUnusedCapacity(graphAlloc(), 1);
+        }
+        const cg = try captureGraph(s, digest, launches.items, seen_kernels.items, seen_buffers.items, pending_lanes);
+        cg.fast_key = fast_key;
+        if (found_idx) |gi| {
+            release(s.graphs.items[gi]);
+            s.graphs.items[gi] = cg;
+        } else {
+            if (s.graphs.items.len >= max_cached_graphs) {
+                const evicted = s.graphs.orderedRemove(0);
+                release(evicted);
+            }
+            s.graphs.appendAssumeCapacity(cg);
+        }
+        break :blk cg;
+    };
+    retain(graph);
+    errdefer release(graph);
+    try c.work.append(c.arena.allocator(), .{ .graph = graph });
+}
 fn submit(c: *Command) Error!void {
     const s = c.stream;
     const cu = &s.d.cu;
@@ -903,48 +1675,15 @@ fn submit(c: *Command) Error!void {
     try s.d.push();
     defer s.d.pop();
     c.submitted = true;
-    for (c.launches.items) |*item| {
-        if (item.kernel) |k| {
-            if (item.shared > k.max_dynamic_shared.load(.acquire)) {
-                _ = std.c.pthread_mutex_lock(&k.attrs_mu);
-                defer _ = std.c.pthread_mutex_unlock(&k.attrs_mu);
-                if (item.shared > k.max_dynamic_shared.load(.acquire)) {
-                    try check(
-                        cu.cuFuncSetAttribute(item.function, api.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, @intCast(item.shared)),
-                        "cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)",
-                        failed,
-                    );
-                    k.max_dynamic_shared.store(item.shared, .release);
-                }
-            }
-        }
-        const g = item.grid;
-        const b = item.block;
-        if (item.cluster_dim[0] != 0 or item.pdl) {
-            var attrs: [2]api.LaunchAttribute = .{ .{}, .{} };
-            var n_attrs: u32 = 0;
-            if (item.cluster_dim[0] != 0) {
-                attrs[n_attrs].id = api.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
-                @memcpy(attrs[n_attrs].value[0..12], std.mem.asBytes(&item.cluster_dim));
-                n_attrs += 1;
-            }
-            if (item.pdl) {
-                attrs[n_attrs].id = api.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
-                const one: c_int = 1;
-                @memcpy(attrs[n_attrs].value[0..4], std.mem.asBytes(&one));
-                n_attrs += 1;
-            }
-            const cfg: api.LaunchConfig = .{
-                .grid = g,
-                .block = b,
-                .shared_mem_bytes = item.shared,
-                .stream = s.raw,
-                .attrs = &attrs,
-                .num_attrs = n_attrs,
-            };
-            try check(cu.cuLaunchKernelEx(&cfg, item.function, &item.params, null), "cuLaunchKernelEx", failed);
-        } else {
-            try check(cu.cuLaunchKernel(item.function,g[0],g[1],g[2],b[0],b[1],b[2],item.shared,s.raw,&item.params,null),"cuLaunchKernel",failed);
+    for (c.work.items) |*w| {
+        switch (w.*) {
+            .launch => |*item| {
+                try ensureDynamicShared(cu, item, failed);
+                try launchOne(cu, s.raw, item, failed);
+            },
+            .graph => |g| {
+                try check(cu.cuGraphLaunch(g.exec, s.raw), "cuGraphLaunch", failed);
+            },
         }
     }
     var marker: H = undefined;
@@ -1012,7 +1751,7 @@ pub const vtable: hal.VTable = .{
         .encSetKernel = setKernel,
         .encSetBuffer = setBuffer,
         .encSetBuffers = null,
-        .encReplayBatch = null,
+        .encReplayBatch = replayBatch,
         .encSetBytes = setBytes,
         .encSetSharedMem = setShared,
         .encBarrier = noop, // CUDA stream order serializes these launches.
@@ -1040,11 +1779,21 @@ const FakeDriver = struct {
     var tmap_status: c_int = 0;
     var tmap_calls: u32 = 0;
     var last_tmap_addr: u64 = 0;
+    var last_tmap_swizzle: c_int = -1;
+    var last_tmap_l2: c_int = -1;
     var events: std.atomic.Value(i32) = .init(0);
     var streams: std.atomic.Value(i32) = .init(0);
     var contexts_released: std.atomic.Value(u32) = .init(0);
     var stream_syncs: u32 = 0;
     var token: u8 = 0;
+    var stream_tokens: [32]u8 = @splat(0);
+    var next_stream_id: std.atomic.Value(usize) = .init(0);
+    var event_tokens: [64]u8 = @splat(0);
+    var next_event_id: std.atomic.Value(usize) = .init(0);
+    var func_tokens: [32]u8 = @splat(0);
+    var next_func_id: usize = 0;
+    var param_sizes: []const usize = &.{};
+    var fail_launch_on_call: u32 = 0;
     var pinned_token: [64]u8 = @splat(0);
     var modules: i32 = 0;
     var module_loads: u32 = 0;
@@ -1058,14 +1807,82 @@ const FakeDriver = struct {
     var host_unregisters: u32 = 0;
     var registered_live: i32 = 0;
     var get_dev_ptr_status: c_int = 0;
+    var graph_captures: u32 = 0;
+    var graph_end_captures: u32 = 0;
+    var graph_destroys: u32 = 0;
+    var graph_uploads: u32 = 0;
+    var graph_launches: u32 = 0;
+    var event_records: u32 = 0;
+    var stream_waits: u32 = 0;
+    var graph_execs_live: std.atomic.Value(i32) = .init(0);
+    var graphs_live: std.atomic.Value(i32) = .init(0);
+    var mem_free_bytes: usize = 32 * 1024 * 1024 * 1024;
+    var mem_total_bytes: usize = 32 * 1024 * 1024 * 1024;
+    var h2d_calls: u32 = 0;
+    var last_h2d_addr: u64 = 0;
+    var last_h2d_len: usize = 0;
+    var event_query_status: c_int = 0;
+
+    const OpKind = enum { launch, launch_ex, event_record, stream_wait };
+    const OpEntry = struct {
+        kind: OpKind,
+        stream: H,
+        handle: H,
+        pdl: c_int = 0,
+        cluster: [3]u32 = .{ 0, 0, 0 },
+        param_count: usize = 0,
+        param_lens: [8]usize = @splat(0),
+        param_bytes: [8][16]u8 = @splat(@splat(0)),
+    };
+    var op_log: [128]OpEntry = undefined;
+    var op_log_len: usize = 0;
+
+    fn clearOps() void {
+        op_log_len = 0;
+    }
+
+    fn logOp(entry: OpEntry) void {
+        if (op_log_len < op_log.len) {
+            op_log[op_log_len] = entry;
+            op_log_len += 1;
+        }
+    }
+
+    fn recordParams(entry: *OpEntry, params: [*]const *const anyopaque) void {
+        const n = @min(param_sizes.len, entry.param_bytes.len);
+        entry.param_count = n;
+        for (0..n) |i| {
+            const len = @min(param_sizes[i], entry.param_bytes[i].len);
+            entry.param_lens[i] = len;
+            const src: [*]const u8 = @ptrCast(params[i]);
+            @memcpy(entry.param_bytes[i][0..len], src[0..len]);
+        }
+    }
 
     fn loadModule(out: *H,_: [*]const u8) callconv(.c) c_int { out.* = &token; modules += 1; module_loads += 1; return 0; }
     fn unloadModule(_: H) callconv(.c) c_int { modules -= 1; return 0; }
     /// Knows the kernels whose name starts with `k`.
-    fn getFunction(out: *H,_: H,name: [*:0]const u8) callconv(.c) c_int { out.* = &token; return if (name[0] == 'k') 0 else 500; }
+    fn getFunction(out: *H,_: H,name: [*:0]const u8) callconv(.c) c_int {
+        if (name[0] != 'k') return 500;
+        const idx = next_func_id % func_tokens.len;
+        next_func_id += 1;
+        out.* = &func_tokens[idx];
+        return 0;
+    }
     fn functionAttribute(out: *c_int,_: c_int,_: H) callconv(.c) c_int { out.* = 1024; return 0; }
-    fn noParams(_: H,_: usize,_: *usize,_: *usize) callconv(.c) c_int { return 1; }
-    fn memAlloc(out: *u64, _: usize) callconv(.c) c_int { out.* = 0x1000; device_allocs += 1; device_live += 1; return 0; }
+    fn getParamInfo(_: H, idx: usize, off: *usize, sz: *usize) callconv(.c) c_int {
+        if (idx >= param_sizes.len) return 1;
+        off.* = idx * 8;
+        sz.* = param_sizes[idx];
+        return 0;
+    }
+    fn memAlloc(out: *u64, bytes: usize) callconv(.c) c_int {
+        out.* = 0x1000 * @as(u64, device_allocs + 1);
+        mem_free_bytes -|= bytes;
+        device_allocs += 1;
+        device_live += 1;
+        return 0;
+    }
     fn memAllocManaged(out: *u64, _: usize, _: u32) callconv(.c) c_int { out.* = @intFromPtr(&pinned_token); device_allocs += 1; device_live += 1; return 0; }
     fn memFree(_: u64) callconv(.c) c_int { device_frees += 1; device_live -= 1; return 0; }
     fn memHostAlloc(out: *?*anyopaque, _: usize, _: u32) callconv(.c) c_int { out.* = &pinned_token; host_allocs += 1; pinned_live += 1; return 0; }
@@ -1077,8 +1894,26 @@ const FakeDriver = struct {
         out.* = @intFromPtr(ptr);
         return 0;
     }
+    fn beginCapture(_: H, _: c_int) callconv(.c) c_int { graph_captures += 1; return 0; }
+    fn endCapture(_: H, out: *H) callconv(.c) c_int {
+        graph_end_captures += 1;
+        out.* = &token;
+        _ = graphs_live.fetchAdd(1, .acq_rel);
+        return 0;
+    }
+    fn graphInstantiate(out: *H, _: H, _: u64) callconv(.c) c_int { out.* = &token; _ = graph_execs_live.fetchAdd(1, .acq_rel); return 0; }
+    fn graphUpload(_: H, _: H) callconv(.c) c_int { graph_uploads += 1; return 0; }
+    fn graphLaunch(_: H, _: H) callconv(.c) c_int { graph_launches += 1; return 0; }
+    fn graphDestroy(_: H) callconv(.c) c_int { graph_destroys += 1; _ = graphs_live.fetchSub(1, .acq_rel); return 0; }
+    fn graphExecDestroy(_: H) callconv(.c) c_int { _ = graph_execs_live.fetchSub(1, .acq_rel); return 0; }
 
     fn reset() void {
+        next_stream_id.store(0, .release);
+        next_event_id.store(0, .release);
+        next_func_id = 0;
+        param_sizes = &.{};
+        fail_launch_on_call = 0;
+        op_log_len = 0;
         modules = 0;
         module_loads = 0;
         device_allocs = 0;
@@ -1091,6 +1926,21 @@ const FakeDriver = struct {
         host_unregisters = 0;
         registered_live = 0;
         get_dev_ptr_status = 0;
+        graph_captures = 0;
+        graph_end_captures = 0;
+        graph_destroys = 0;
+        graph_uploads = 0;
+        graph_launches = 0;
+        event_records = 0;
+        stream_waits = 0;
+        graph_execs_live.store(0, .release);
+        graphs_live.store(0, .release);
+        mem_free_bytes = 32 * 1024 * 1024 * 1024;
+        mem_total_bytes = 32 * 1024 * 1024 * 1024;
+        h2d_calls = 0;
+        last_h2d_addr = 0;
+        last_h2d_len = 0;
+        event_query_status = 0;
         gate.store(true,.release);
         sync_status = 0;
         launch_status = 0;
@@ -1104,6 +1954,8 @@ const FakeDriver = struct {
         tmap_status = 0;
         tmap_calls = 0;
         last_tmap_addr = 0;
+        last_tmap_swizzle = -1;
+        last_tmap_l2 = -1;
         stream_syncs = 0;
         contexts_released.store(0,.release);
     }
@@ -1115,12 +1967,44 @@ const FakeDriver = struct {
     }
     fn popCtx(out: *H) callconv(.c) c_int { out.* = &token; return 0; }
     fn ctxRelease(_: c_int) callconv(.c) c_int { _ = contexts_released.fetchAdd(1,.acq_rel); return 0; }
-    fn newStream(out: *H,_: u32) callconv(.c) c_int { out.* = &token; _ = streams.fetchAdd(1,.acq_rel); return 0; }
+    fn newStream(out: *H,_: u32) callconv(.c) c_int {
+        const idx = next_stream_id.fetchAdd(1, .acq_rel) % stream_tokens.len;
+        out.* = &stream_tokens[idx];
+        _ = streams.fetchAdd(1,.acq_rel);
+        return 0;
+    }
     fn freeStream(_: H) callconv(.c) c_int { _ = streams.fetchSub(1,.acq_rel); return 0; }
     fn syncStream(_: H) callconv(.c) c_int { stream_syncs += 1; return 0; }
-    fn newEvent(out: *H,_: u32) callconv(.c) c_int { out.* = &token; _ = events.fetchAdd(1,.acq_rel); return 0; }
+    fn memGetInfoFake(free_out: *usize, total_out: *usize) callconv(.c) c_int {
+        free_out.* = mem_free_bytes;
+        total_out.* = mem_total_bytes;
+        return 0;
+    }
+    fn memcpyH2D(dst: u64, _: [*]const u8, len: usize, _: H) callconv(.c) c_int {
+        h2d_calls += 1;
+        last_h2d_addr = dst;
+        last_h2d_len = len;
+        return 0;
+    }
+    fn memcpyD2H(_: [*]u8, _: u64, _: usize, _: H) callconv(.c) c_int { return 0; }
+    fn newEvent(out: *H,_: u32) callconv(.c) c_int {
+        const idx = next_event_id.fetchAdd(1, .acq_rel) % event_tokens.len;
+        out.* = &event_tokens[idx];
+        _ = events.fetchAdd(1,.acq_rel);
+        return 0;
+    }
     fn freeEvent(_: H) callconv(.c) c_int { _ = events.fetchSub(1,.acq_rel); return 0; }
-    fn record(_: H,_: H) callconv(.c) c_int { return 0; }
+    fn record(ev: H, st: H) callconv(.c) c_int {
+        event_records += 1;
+        logOp(.{ .kind = .event_record, .stream = st, .handle = ev });
+        return 0;
+    }
+    fn streamWaitEvent(st: H, ev: H, _: u32) callconv(.c) c_int {
+        stream_waits += 1;
+        logOp(.{ .kind = .stream_wait, .stream = st, .handle = ev });
+        return 0;
+    }
+    fn queryEvent(_: H) callconv(.c) c_int { return event_query_status; }
     fn syncEvent(_: H) callconv(.c) c_int {
         while (!gate.load(.acquire)) std.Thread.yield() catch {};
         return sync_status;
@@ -1131,11 +2015,15 @@ const FakeDriver = struct {
         last_set_attr_val = value;
         return 0;
     }
-    fn launchKernel(_: H,_: u32,_: u32,_: u32,_: u32,_: u32,_: u32,_: u32,_: H,_: [*]const *const anyopaque,_: ?H) callconv(.c) c_int {
+    fn launchKernel(func: H,_: u32,_: u32,_: u32,_: u32,_: u32,_: u32,_: u32,st: H,params: [*]const *const anyopaque,_: ?H) callconv(.c) c_int {
         launches += 1;
+        var entry: OpEntry = .{ .kind = .launch, .stream = st, .handle = func, .pdl = 0 };
+        recordParams(&entry, params);
+        logOp(entry);
+        if (fail_launch_on_call != 0 and launches + launches_ex == fail_launch_on_call) return 1;
         return launch_status;
     }
-    fn launchKernelEx(cfg: *const api.LaunchConfig, _: H, _: [*]const *const anyopaque, _: ?H) callconv(.c) c_int {
+    fn launchKernelEx(cfg: *const api.LaunchConfig, func: H, params: [*]const *const anyopaque, _: ?H) callconv(.c) c_int {
         launches_ex += 1;
         last_cluster = .{ 0, 0, 0 };
         last_pdl = 0;
@@ -1149,11 +2037,23 @@ const FakeDriver = struct {
                 }
             }
         }
+        var entry: OpEntry = .{
+            .kind = .launch_ex,
+            .stream = cfg.stream,
+            .handle = func,
+            .pdl = last_pdl,
+            .cluster = last_cluster,
+        };
+        recordParams(&entry, params);
+        logOp(entry);
+        if (fail_launch_on_call != 0 and launches + launches_ex == fail_launch_on_call) return 1;
         return launch_status;
     }
-    fn encodeTensorMapTiled(out: *api.TensorMap, _: c_int, _: u32, addr: u64, _: [*]const u64, _: [*]const u64, _: [*]const u32, _: [*]const u32, _: c_int, _: c_int, _: c_int, _: c_int) callconv(.c) c_int {
+    fn encodeTensorMapTiled(out: *api.TensorMap, _: c_int, _: u32, addr: u64, _: [*]const u64, _: [*]const u64, _: [*]const u32, _: [*]const u32, _: c_int, swizzle: c_int, l2_promo: c_int, _: c_int) callconv(.c) c_int {
         tmap_calls += 1;
         last_tmap_addr = addr;
+        last_tmap_swizzle = swizzle;
+        last_tmap_l2 = l2_promo;
         if (tmap_status != 0) return tmap_status;
         out.opaque_words[0] = addr;
         return 0;
@@ -1168,19 +2068,31 @@ const FakeDriver = struct {
         cu.cuStreamCreate = newStream;
         cu.cuStreamDestroy_v2 = freeStream;
         cu.cuStreamSynchronize = syncStream;
+        cu.cuMemGetInfo_v2 = memGetInfoFake;
+        cu.cuMemcpyHtoDAsync_v2 = memcpyH2D;
+        cu.cuMemcpyDtoHAsync_v2 = memcpyD2H;
         cu.cuEventCreate = newEvent;
         cu.cuEventDestroy_v2 = freeEvent;
         cu.cuEventRecord = record;
         cu.cuEventSynchronize = syncEvent;
+        cu.cuEventQuery = queryEvent;
+        cu.cuStreamWaitEvent = streamWaitEvent;
         cu.cuLaunchKernel = launchKernel;
         cu.cuLaunchKernelEx = launchKernelEx;
         cu.cuTensorMapEncodeTiled = encodeTensorMapTiled;
+        cu.cuStreamBeginCapture_v2 = beginCapture;
+        cu.cuStreamEndCapture = endCapture;
+        cu.cuGraphInstantiateWithFlags = graphInstantiate;
+        cu.cuGraphUpload = graphUpload;
+        cu.cuGraphLaunch = graphLaunch;
+        cu.cuGraphDestroy = graphDestroy;
+        cu.cuGraphExecDestroy = graphExecDestroy;
         cu.cuModuleLoadData = loadModule;
         cu.cuModuleUnload = unloadModule;
         cu.cuModuleGetFunction = getFunction;
         cu.cuFuncGetAttribute = functionAttribute;
         cu.cuFuncSetAttribute = setFunctionAttribute;
-        cu.cuFuncGetParamInfo = noParams;
+        cu.cuFuncGetParamInfo = getParamInfo;
         cu.cuMemAlloc_v2 = memAlloc;
         cu.cuMemAllocManaged = memAllocManaged;
         cu.cuMemFree_v2 = memFree;
@@ -1195,7 +2107,7 @@ const FakeDriver = struct {
     }
     /// One launch of a kernel without arguments.
     fn stageLaunch(c: *Command) !void {
-        try c.launches.append(c.arena.allocator(),.{.kernel=null,.function=&token,.grid=.{1,1,1},.block=.{1,1,1},.shared=0,.params=undefined});
+        try c.work.append(c.arena.allocator(), .{ .launch = .{.kernel=null,.function=&token,.grid=.{1,1,1},.block=.{1,1,1},.shared=0,.params=undefined} });
     }
     /// The completion thread drops the last references, so the test waits for them.
     fn expectAllFreed() !void {
@@ -1209,6 +2121,8 @@ const FakeDriver = struct {
         try std.testing.expectEqual(@as(i32,0),device_live);
         try std.testing.expectEqual(@as(i32,0),pinned_live);
         try std.testing.expectEqual(@as(i32,0),registered_live);
+        try std.testing.expectEqual(@as(i32,0),graphs_live.load(.acquire));
+        try std.testing.expectEqual(@as(i32,0),graph_execs_live.load(.acquire));
     }
 };
 const HandlerLog = struct {
@@ -1614,13 +2528,33 @@ test "cuda: bufferDeviceAddress and encodeTensorMap2D validate backend, device o
     try std.testing.expectEqual(@as(u64, 0x1040), tm.opaque_words[0]);
     try std.testing.expectEqual(@as(u32, 1), FakeDriver.tmap_calls);
     try std.testing.expectEqual(@as(u64, 0x1040), FakeDriver.last_tmap_addr);
+    try std.testing.expectEqual(CU_TENSOR_MAP_SWIZZLE_NONE, FakeDriver.last_tmap_swizzle);
+    try std.testing.expectEqual(CU_TENSOR_MAP_L2_PROMOTION_L2_256B, FakeDriver.last_tmap_l2);
+
+    // encodeTensorMap2DEx passes explicit swizzle and L2 promotion.
+    const tm_ex = try encodeTensorMap2DEx(
+        dev1,
+        CU_TENSOR_MAP_DATA_TYPE_UINT8,
+        b1,
+        64,
+        32,
+        16,
+        32,
+        16,
+        16,
+        CU_TENSOR_MAP_SWIZZLE_128B,
+        CU_TENSOR_MAP_L2_PROMOTION_NONE,
+    );
+    try std.testing.expectEqual(@as(u64, 0x1040), tm_ex.opaque_words[0]);
+    try std.testing.expectEqual(CU_TENSOR_MAP_SWIZZLE_128B, FakeDriver.last_tmap_swizzle);
+    try std.testing.expectEqual(CU_TENSOR_MAP_L2_PROMOTION_NONE, FakeDriver.last_tmap_l2);
 
     // Unknown data type, zero dimension, stride < cols * elem_bytes, and out-of-bounds span are refused before calling driver.
     try std.testing.expectError(error.InvalidShape, encodeTensorMap2D(dev1, 99, b1, 0, 16, 16, 64, 16, 16));
     try std.testing.expectError(error.InvalidShape, encodeTensorMap2D(dev1, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, b1, 0, 0, 16, 64, 16, 16));
     try std.testing.expectError(error.InvalidShape, encodeTensorMap2D(dev1, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, b1, 0, 16, 16, 60, 16, 16));
     try std.testing.expectError(error.InvalidShape, encodeTensorMap2D(dev1, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, b1, 68, 16, 16, 64, 16, 16));
-    try std.testing.expectEqual(@as(u32, 1), FakeDriver.tmap_calls);
+    try std.testing.expectEqual(@as(u32, 2), FakeDriver.tmap_calls);
 
     // Cross-device buffer is refused before calling driver.
     var d2_struct = d1.*;
@@ -1628,14 +2562,838 @@ test "cuda: bufferDeviceAddress and encodeTensorMap2D validate backend, device o
     d2_struct.modules = .empty;
     const dev2 = fakeDevice(&vtable, &d2_struct);
     try std.testing.expectError(error.InvalidShape, encodeTensorMap2D(dev2, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, b1, 0, 16, 16, 64, 16, 16));
-    try std.testing.expectEqual(@as(u32, 1), FakeDriver.tmap_calls);
+    try std.testing.expectEqual(@as(u32, 2), FakeDriver.tmap_calls);
 
     // Driver failure maps to InvalidShape (not UnsupportedOperation).
     FakeDriver.tmap_status = 1;
     try std.testing.expectError(error.InvalidShape, encodeTensorMap2D(dev1, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, b1, 0, 16, 16, 64, 16, 16));
-    try std.testing.expectEqual(@as(u32, 2), FakeDriver.tmap_calls);
+    try std.testing.expectEqual(@as(u32, 3), FakeDriver.tmap_calls);
 
     bufferRelease(rb1.raw);
+    deviceRelease(d1);
+    try FakeDriver.expectAllFreed();
+}
+
+test "cuda: encReplayBatch captures once per fingerprint, replays via cuGraphLaunch, and cleans up on stream release" {
+    const d = try FakeDriver.device();
+    const s = try streamCreate(d);
+    const cubin = fakeCubin(8);
+    const k = try compile(d, .cubin, &cubin, "k_graph", .fast);
+    try setKernelLaunchAttrs(fakePipeline(&vtable, k.raw), .{ .cluster_dim = .{ 4, 1, 1 }, .programmatic_dependent_launch = true });
+
+    const cmds = [_]hal.ReplayCmd{
+        .{
+            .pso = k.raw,
+            .binding_start = 0,
+            .binding_count = 0,
+            .barrier_before = 0,
+            .use_threadgroups = 1,
+            .grid = .{ 4, 1, 1 },
+            .tg = .{ 128, 1, 1 },
+            .tgmem_len = 80000,
+            .tgmem_idx = 0,
+        },
+        .{
+            .pso = k.raw,
+            .binding_start = 0,
+            .binding_count = 0,
+            .barrier_before = 0,
+            .use_threadgroups = 1,
+            .grid = .{ 4, 1, 1 },
+            .tg = .{ 128, 1, 1 },
+            .tgmem_len = 0,
+            .tgmem_idx = 0,
+        },
+    };
+    const empty_binds: [1]hal.ReplayBind = undefined;
+
+    // Replay 5 identical batches: captured + uploaded ONCE, launched 5 times via cuGraphLaunch.
+    for (0..5) |_| {
+        const c = try cmdBegin(s, false);
+        const enc = try beginCompute(c);
+        try replayBatch(enc, &cmds, cmds.len, &empty_binds, 0, null, 0, null, 0, 0);
+        end(enc);
+        _ = try commitWait(c, 0);
+    }
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.graph_captures);
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.graph_uploads);
+    try std.testing.expectEqual(@as(u32, 5), FakeDriver.graph_launches);
+    try std.testing.expectEqual(@as(u32, 2), FakeDriver.launches_ex); // 2 kernels during the 1 capture
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.set_attr_calls); // raised before capture
+
+    // Changing grid produces a distinct fingerprint and captures a second graph.
+    var cmds2 = cmds;
+    cmds2[0].grid = .{ 8, 1, 1 };
+    {
+        const c = try cmdBegin(s, false);
+        const enc = try beginCompute(c);
+        try replayBatch(enc, &cmds2, cmds2.len, &empty_binds, 0, null, 0, null, 0, 0);
+        end(enc);
+        _ = try commitWait(c, 0);
+    }
+    try std.testing.expectEqual(@as(u32, 2), FakeDriver.graph_captures);
+    try std.testing.expectEqual(@as(u32, 6), FakeDriver.graph_launches);
+
+    // Invalid cluster divisibility fails closed before capture.
+    var bad_cmds = cmds;
+    bad_cmds[0].grid = .{ 3, 1, 1 };
+    {
+        const c = try cmdBegin(s, false);
+        const enc = try beginCompute(c);
+        try std.testing.expectError(error.InvalidShape, replayBatch(enc, &bad_cmds, 1, &empty_binds, 0, null, 0, null, 0, 0));
+        end(enc);
+        cmdRelease(c);
+    }
+
+    kernelRelease(k.raw);
+    streamRelease(s);
+    deviceRelease(d);
+    try FakeDriver.expectAllFreed();
+}
+
+test "cuda: multi-stream ReplayGraph lanes validate spans, fork/join across side streams, and clean up" {
+    const d = try FakeDriver.device();
+    const s = try streamCreate(d);
+    const qs_stream: device.Stream = .{ .vt = &vtable, .raw = s };
+    const cubin = fakeCubin(8);
+    const k = try compile(d, .cubin, &cubin, "k_ms", .fast);
+
+    // Non-CUDA stream is refused.
+    var non_cuda_vt = vtable;
+    non_cuda_vt.kind = .metal;
+    var dummy_non_cuda: u8 = 0;
+    try std.testing.expectError(error.UnsupportedOperation, setNextReplayGraphLanes(.{ .vt = &non_cuda_vt, .raw = &dummy_non_cuda }, &.{}));
+
+    // Invalid spans (lane 0, lane > MAX_GRAPH_LANES, empty range, overlapping commands, same-lane overlap) are refused.
+    try std.testing.expectError(error.InvalidShape, setNextReplayGraphLanes(qs_stream, &.{.{ .fork_before_cmd = 0, .start_cmd = 0, .end_cmd = 1, .join_before_cmd = 2, .lane = 0 }}));
+    try std.testing.expectError(error.InvalidShape, setNextReplayGraphLanes(qs_stream, &.{.{ .fork_before_cmd = 0, .start_cmd = 0, .end_cmd = 1, .join_before_cmd = 2, .lane = MAX_GRAPH_LANES + 1 }}));
+    try std.testing.expectError(error.InvalidShape, setNextReplayGraphLanes(qs_stream, &.{.{ .fork_before_cmd = 0, .start_cmd = 1, .end_cmd = 1, .join_before_cmd = 2, .lane = 1 }}));
+    try std.testing.expectError(error.InvalidShape, setNextReplayGraphLanes(qs_stream, &.{
+        .{ .fork_before_cmd = 0, .start_cmd = 0, .end_cmd = 2, .join_before_cmd = 3, .lane = 1 },
+        .{ .fork_before_cmd = 0, .start_cmd = 1, .end_cmd = 3, .join_before_cmd = 3, .lane = 2 },
+    }));
+    try std.testing.expectError(error.InvalidShape, setNextReplayGraphLanes(qs_stream, &.{
+        .{ .fork_before_cmd = 0, .start_cmd = 0, .end_cmd = 1, .join_before_cmd = 3, .lane = 1 },
+        .{ .fork_before_cmd = 2, .start_cmd = 2, .end_cmd = 3, .join_before_cmd = 4, .lane = 1 },
+    }));
+
+    const cmd_tpl: hal.ReplayCmd = .{
+        .pso = k.raw,
+        .binding_start = 0,
+        .binding_count = 0,
+        .barrier_before = 0,
+        .use_threadgroups = 1,
+        .grid = .{ 1, 1, 1 },
+        .tg = .{ 32, 1, 1 },
+        .tgmem_len = 0,
+        .tgmem_idx = 0,
+    };
+    const cmds = [_]hal.ReplayCmd{ cmd_tpl, cmd_tpl, cmd_tpl, cmd_tpl, cmd_tpl };
+    const empty_binds: [1]hal.ReplayBind = undefined;
+
+    // Fork lanes 1 & 2 before cmd 1 (cmd 1 on lane 1, cmd 2 on lane 2, cmd 3 on main), join before cmd 4.
+    const lanes = [_]GraphLaneSpan{
+        .{ .fork_before_cmd = 1, .start_cmd = 1, .end_cmd = 2, .join_before_cmd = 4, .lane = 1 },
+        .{ .fork_before_cmd = 1, .start_cmd = 2, .end_cmd = 3, .join_before_cmd = 4, .lane = 2 },
+    };
+    try setNextReplayGraphLanes(qs_stream, &lanes);
+
+    for (0..3) |_| {
+        const c = try cmdBegin(s, false);
+        const enc = try beginCompute(c);
+        try replayBatch(enc, &cmds, cmds.len, &empty_binds, 0, null, 0, null, 0, 0);
+        end(enc);
+        _ = try commitWait(c, 0);
+    }
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.graph_captures);
+    try std.testing.expectEqual(@as(u32, 3), FakeDriver.graph_launches);
+    try std.testing.expectEqual(@as(u32, 5), FakeDriver.launches);
+    // 1 fork record + 2 side join records during capture (plus 3 completion marker records = 6 total).
+    try std.testing.expectEqual(@as(u32, 6), FakeDriver.event_records);
+    // 2 fork waits (lane 1, lane 2) + 2 join waits on main stream = 4 stream waits.
+    try std.testing.expectEqual(@as(u32, 4), FakeDriver.stream_waits);
+
+    kernelRelease(k.raw);
+    streamRelease(s);
+    deviceRelease(d);
+    try FakeDriver.expectAllFreed();
+}
+
+test "cuda: replayBatch resolves kind 0 static buffer, kind 1 inline bytes, and kind 2 patch tensors with delta/span and refuses invalid patches" {
+    const d = try FakeDriver.device();
+    const s = try streamCreate(d);
+    const cubin = fakeCubin(8);
+
+    // 4 parameters: slot 0 = static buffer ptr (8B), slot 1 = inline u32 (4B),
+    // slot 2 = buffer patch ptr (8B), slot 3 = inline patch u32 (4B).
+    FakeDriver.param_sizes = &.{ 8, 4, 8, 4 };
+    const k = try compile(d, .cubin, &cubin, "k_binds", .fast);
+    const b_static = try bufferAlloc(d, 128, .device_local); // addr = 0x1000
+    const b_patch = try bufferAlloc(d, 256, .device_local); // addr = 0x2000
+
+    const pool = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44 };
+    const inline_patch_buf = [_]u8{ 0x10, 0x20, 0x30, 0x40, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC };
+
+    const cmds = [_]hal.ReplayCmd{.{
+        .pso = k.raw,
+        .binding_start = 0,
+        .binding_count = 4,
+        .barrier_before = 0,
+        .use_threadgroups = 1,
+        .grid = .{ 1, 1, 1 },
+        .tg = .{ 32, 1, 1 },
+        .tgmem_len = 0,
+        .tgmem_idx = 0,
+    }};
+    const binds = [_]hal.ReplayBind{
+        .{ .mtl_buf = b_static.raw, .offset_or_len = 16, .bytes_pool_off = 0, .patch_id = 0, .slot = 0, .kind = 0 },
+        .{ .mtl_buf = null, .offset_or_len = 4, .bytes_pool_off = 4, .patch_id = 0, .slot = 1, .kind = 1 },
+        // Buffer patch with relative delta=16 and span=8 (on top of patch byte_offset=32 => addr + 48).
+        .{ .mtl_buf = null, .offset_or_len = 16, .bytes_pool_off = 8, .patch_id = 0, .slot = 2, .kind = 2 },
+        // Inline patch with relative delta=4 and span=4 => inline_patch_buf[4..8].
+        .{ .mtl_buf = null, .offset_or_len = 4, .bytes_pool_off = 4, .patch_id = 1, .slot = 3, .kind = 2 },
+    };
+    const patches = [_]hal.ReplayPatchTensor{
+        .{ .mtl_buf = b_patch.raw, .byte_offset = 32, .inline_ptr = null, .inline_len = 0 },
+        .{ .mtl_buf = null, .byte_offset = 0, .inline_ptr = &inline_patch_buf, .inline_len = inline_patch_buf.len },
+    };
+
+    FakeDriver.clearOps();
+    {
+        const c = try cmdBegin(s, false);
+        const enc = try beginCompute(c);
+        try replayBatch(enc, &cmds, cmds.len, &binds, binds.len, &pool, pool.len, &patches, patches.len, 0);
+        end(enc);
+        _ = try commitWait(c, 0);
+    }
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.graph_captures);
+    try std.testing.expect(FakeDriver.op_log_len >= 1);
+    const launch_op = FakeDriver.op_log[0];
+    try std.testing.expectEqual(FakeDriver.OpKind.launch, launch_op.kind);
+    try std.testing.expectEqual(@as(usize, 4), launch_op.param_count);
+    const got_static_addr = std.mem.bytesToValue(u64, launch_op.param_bytes[0][0..8]);
+    const got_patch_addr = std.mem.bytesToValue(u64, launch_op.param_bytes[2][0..8]);
+    try std.testing.expectEqual(@as(u64, 0x1000 + 16), got_static_addr);
+    try std.testing.expectEqualSlices(u8, &.{ 0x11, 0x22, 0x33, 0x44 }, launch_op.param_bytes[1][0..4]);
+    try std.testing.expectEqual(@as(u64, 0x2000 + 32 + 16), got_patch_addr);
+    try std.testing.expectEqualSlices(u8, &.{ 0x55, 0x66, 0x77, 0x88 }, launch_op.param_bytes[3][0..4]);
+
+    // Refusal cases:
+    // 1. Dual mtl_buf + inline_ptr on a patch tensor.
+    var dual_patches = patches;
+    dual_patches[0].inline_ptr = &inline_patch_buf;
+    dual_patches[0].inline_len = 4;
+    {
+        const c = try cmdBegin(s, false);
+        const enc = try beginCompute(c);
+        try std.testing.expectError(error.InvalidShape, replayBatch(enc, &cmds, cmds.len, &binds, binds.len, &pool, pool.len, &dual_patches, dual_patches.len, 0));
+        end(enc);
+        cmdRelease(c);
+    }
+    // 2. Buffer patch byte_offset + delta overflow.
+    var ovf_patches = patches;
+    ovf_patches[0].byte_offset = std.math.maxInt(usize) - 4;
+    {
+        const c = try cmdBegin(s, false);
+        const enc = try beginCompute(c);
+        try std.testing.expectError(error.InvalidShape, replayBatch(enc, &cmds, cmds.len, &binds, binds.len, &pool, pool.len, &ovf_patches, ovf_patches.len, 0));
+        end(enc);
+        cmdRelease(c);
+    }
+    // 3. N1: negative-stride buffer patch view at end of 256-byte buffer (byte_offset=240, delta=12,
+    //    baked span=16 -> off=252) MUST succeed with addr + 252 (matching qs_metal.m:1812-1815),
+    //    while off == 256 (byte_offset=244, delta=12) MUST be refused with InvalidShape.
+    {
+        var neg_stride_patches = patches;
+        neg_stride_patches[0].byte_offset = 240;
+        var neg_stride_binds = binds;
+        neg_stride_binds[2].offset_or_len = 12;
+        neg_stride_binds[2].bytes_pool_off = 16;
+        FakeDriver.clearOps();
+        const c = try cmdBegin(s, false);
+        const enc = try beginCompute(c);
+        try replayBatch(enc, &cmds, cmds.len, &neg_stride_binds, neg_stride_binds.len, &pool, pool.len, &neg_stride_patches, neg_stride_patches.len, 0);
+        end(enc);
+        _ = try commitWait(c, 0);
+        try std.testing.expect(FakeDriver.op_log_len >= 1);
+        const got_neg_addr = std.mem.bytesToValue(u64, FakeDriver.op_log[0].param_bytes[2][0..8]);
+        try std.testing.expectEqual(@as(u64, 0x2000 + 252), got_neg_addr);
+    }
+    var oob_buf_patches = patches;
+    oob_buf_patches[0].byte_offset = 244;
+    var oob_buf_binds = binds;
+    oob_buf_binds[2].offset_or_len = 12;
+    oob_buf_binds[2].bytes_pool_off = 4;
+    {
+        const c = try cmdBegin(s, false);
+        const enc = try beginCompute(c);
+        try std.testing.expectError(error.InvalidShape, replayBatch(enc, &cmds, cmds.len, &oob_buf_binds, oob_buf_binds.len, &pool, pool.len, &oob_buf_patches, oob_buf_patches.len, 0));
+        end(enc);
+        cmdRelease(c);
+    }
+    // 4. N2: Inline patch with inline_len=8, delta=4, span=0: `rem = inline_len - delta == 4 == k.sizes[3]`,
+    //    so only the explicit `delta > 0 and span_len == 0` guard refuses it (kills mutant disabling that check).
+    var span0_patches = patches;
+    span0_patches[1].inline_len = 8;
+    var bad_span0_binds = binds;
+    bad_span0_binds[3].offset_or_len = 4;
+    bad_span0_binds[3].bytes_pool_off = 0;
+    {
+        const c = try cmdBegin(s, false);
+        const enc = try beginCompute(c);
+        try std.testing.expectError(error.InvalidShape, replayBatch(enc, &cmds, cmds.len, &bad_span0_binds, bad_span0_binds.len, &pool, pool.len, &span0_patches, span0_patches.len, 0));
+        end(enc);
+        cmdRelease(c);
+    }
+    // 5. Inline patch with delta + span > inline_len.
+    var bad_oob_inline = binds;
+    bad_oob_inline[3].offset_or_len = 10;
+    bad_oob_inline[3].bytes_pool_off = 4;
+    {
+        const c = try cmdBegin(s, false);
+        const enc = try beginCompute(c);
+        try std.testing.expectError(error.InvalidShape, replayBatch(enc, &cmds, cmds.len, &bad_oob_inline, bad_oob_inline.len, &pool, pool.len, &patches, patches.len, 0));
+        end(enc);
+        cmdRelease(c);
+    }
+    // 6. Inline patch with delta > inline_len.
+    var bad_delta_inline = binds;
+    bad_delta_inline[3].offset_or_len = 64;
+    bad_delta_inline[3].bytes_pool_off = 4;
+    {
+        const c = try cmdBegin(s, false);
+        const enc = try beginCompute(c);
+        try std.testing.expectError(error.InvalidShape, replayBatch(enc, &cmds, cmds.len, &bad_delta_inline, bad_delta_inline.len, &pool, pool.len, &patches, patches.len, 0));
+        end(enc);
+        cmdRelease(c);
+    }
+    // 7. Empty patch (neither mtl_buf nor inline_ptr).
+    var empty_patches = patches;
+    empty_patches[1].inline_ptr = null;
+    empty_patches[1].inline_len = 0;
+    {
+        const c = try cmdBegin(s, false);
+        const enc = try beginCompute(c);
+        try std.testing.expectError(error.InvalidShape, replayBatch(enc, &cmds, cmds.len, &binds, binds.len, &pool, pool.len, &empty_patches, empty_patches.len, 0));
+        end(enc);
+        cmdRelease(c);
+    }
+
+    bufferRelease(b_static.raw);
+    bufferRelease(b_patch.raw);
+    kernelRelease(k.raw);
+    streamRelease(s);
+    deviceRelease(d);
+    try FakeDriver.expectAllFreed();
+}
+
+test "cuda: replayBatch OOM at every allocation point unwinds cleanly without double-free or leak" {
+    const FailAlloc = struct {
+        backing: std.mem.Allocator,
+        fail_at: std.atomic.Value(usize),
+        count: std.atomic.Value(usize),
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.count.fetchAdd(1, .acq_rel);
+            if (idx == self.fail_at.load(.acquire)) return null;
+            return self.backing.rawAlloc(len, alignment, ret_addr);
+        }
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+        }
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.count.fetchAdd(1, .acq_rel);
+            if (idx == self.fail_at.load(.acquire)) return null;
+            return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    var fa: FailAlloc = .{
+        .backing = std.testing.allocator,
+        .fail_at = .init(std.math.maxInt(usize)),
+        .count = .init(0),
+    };
+    test_graph_alloc = fa.allocator();
+    defer test_graph_alloc = null;
+
+    const d = try FakeDriver.device();
+    const s = try streamCreate(d);
+    const cubin = fakeCubin(8);
+    FakeDriver.param_sizes = &.{8};
+    const k = try compile(d, .cubin, &cubin, "k_oom", .fast);
+    const buf = try bufferAlloc(d, 64, .device_local);
+
+    const cmds = [_]hal.ReplayCmd{.{
+        .pso = k.raw,
+        .binding_start = 0,
+        .binding_count = 1,
+        .barrier_before = 0,
+        .use_threadgroups = 1,
+        .grid = .{ 1, 1, 1 },
+        .tg = .{ 32, 1, 1 },
+        .tgmem_len = 0,
+        .tgmem_idx = 0,
+    }};
+    const binds = [_]hal.ReplayBind{.{
+        .mtl_buf = buf.raw,
+        .offset_or_len = 0,
+        .bytes_pool_off = 0,
+        .patch_id = 0,
+        .slot = 0,
+        .kind = 0,
+    }};
+
+    var fail_idx: usize = 0;
+    while (true) : (fail_idx += 1) {
+        if (fail_idx > 64) return error.TestUnexpectedResult;
+        fa.count.store(0, .release);
+        fa.fail_at.store(fail_idx, .release);
+        const c = try cmdBegin(s, false);
+        const enc = try beginCompute(c);
+        const res = replayBatch(enc, &cmds, cmds.len, &binds, binds.len, null, 0, null, 0, 0);
+        fa.fail_at.store(std.math.maxInt(usize), .release);
+        if (res) |_| {
+            end(enc);
+            _ = try commitWait(c, 0);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            end(enc);
+            cmdRelease(c);
+            try std.testing.expectEqual(@as(i32, 0), FakeDriver.graphs_live.load(.acquire));
+        }
+    }
+    // Must have exercised scratch, s.graphs.ensureUnusedCapacity, CapturedGraph, k_owned, b_owned, and c.work.
+    try std.testing.expect(fail_idx >= 5);
+
+    bufferRelease(buf.raw);
+    kernelRelease(k.raw);
+    streamRelease(s);
+    deviceRelease(d);
+    try FakeDriver.expectAllFreed();
+}
+
+test "cuda: replayBatch multi-stream op_log verifies exact fork/extra/join stream order, PDL flags, end-of-graph join, and all validateGraphLanes refusals" {
+    const d = try FakeDriver.device();
+    const s = try streamCreate(d);
+    const s_ptr = as(Stream, s);
+    const qs_stream: device.Stream = .{ .vt = &vtable, .raw = s };
+    const cubin = fakeCubin(8);
+
+    // Distinct kernels per command so op_log proves exact command placement and order.
+    var ks: [6]hal.CompiledKernel = undefined;
+    const names = [_][:0]const u8{ "k0", "k1", "k2", "k3", "k4", "k5" };
+    for (&ks, names) |*slot, name| {
+        slot.* = try compile(d, .cubin, &cubin, name, .fast);
+        try setKernelLaunchAttrs(fakePipeline(&vtable, slot.raw), .{ .programmatic_dependent_launch = true });
+    }
+
+    // B3 + B4e: complete validateGraphLanes refusal matrix.
+    // 1. fork_before_cmd > start_cmd
+    try std.testing.expectError(error.InvalidShape, setNextReplayGraphLanes(qs_stream, &.{
+        .{ .fork_before_cmd = 2, .start_cmd = 1, .end_cmd = 2, .join_before_cmd = 3, .lane = 1 },
+    }));
+    // 2. end_cmd > join_before_cmd
+    try std.testing.expectError(error.InvalidShape, setNextReplayGraphLanes(qs_stream, &.{
+        .{ .fork_before_cmd = 0, .start_cmd = 1, .end_cmd = 3, .join_before_cmd = 2, .lane = 1 },
+    }));
+    // 3. extra_wait_after_cmd >= start_cmd
+    try std.testing.expectError(error.InvalidShape, setNextReplayGraphLanes(qs_stream, &.{
+        .{ .fork_before_cmd = 0, .start_cmd = 1, .end_cmd = 3, .join_before_cmd = 4, .lane = 1, .extra_wait_after_cmd = 1, .extra_wait_before_cmd = 2 },
+    }));
+    // 4. extra_wait_after_cmd < fork_before_cmd
+    try std.testing.expectError(error.InvalidShape, setNextReplayGraphLanes(qs_stream, &.{
+        .{ .fork_before_cmd = 1, .start_cmd = 2, .end_cmd = 4, .join_before_cmd = 5, .lane = 1, .extra_wait_after_cmd = 0, .extra_wait_before_cmd = 3 },
+    }));
+    // 5. extra_wait_before_cmd < start_cmd
+    try std.testing.expectError(error.InvalidShape, setNextReplayGraphLanes(qs_stream, &.{
+        .{ .fork_before_cmd = 0, .start_cmd = 2, .end_cmd = 4, .join_before_cmd = 5, .lane = 1, .extra_wait_after_cmd = 1, .extra_wait_before_cmd = 1 },
+    }));
+    // 6. extra_wait_before_cmd >= end_cmd
+    try std.testing.expectError(error.InvalidShape, setNextReplayGraphLanes(qs_stream, &.{
+        .{ .fork_before_cmd = 0, .start_cmd = 1, .end_cmd = 3, .join_before_cmd = 4, .lane = 1, .extra_wait_after_cmd = 0, .extra_wait_before_cmd = 3 },
+    }));
+    // 7. Half-specified extra wait (only after or only before set)
+    try std.testing.expectError(error.InvalidShape, setNextReplayGraphLanes(qs_stream, &.{
+        .{ .fork_before_cmd = 0, .start_cmd = 1, .end_cmd = 3, .join_before_cmd = 4, .lane = 1, .extra_wait_after_cmd = 0 },
+    }));
+    try std.testing.expectError(error.InvalidShape, setNextReplayGraphLanes(qs_stream, &.{
+        .{ .fork_before_cmd = 0, .start_cmd = 1, .end_cmd = 3, .join_before_cmd = 4, .lane = 1, .extra_wait_before_cmd = 2 },
+    }));
+    // 8. B3 counterexample: extra_wait_after_cmd lies inside another lane's [start_cmd, end_cmd), in both span orders.
+    const b3_a: GraphLaneSpan = .{ .fork_before_cmd = 0, .start_cmd = 1, .end_cmd = 4, .join_before_cmd = 6, .lane = 1, .extra_wait_after_cmd = 0, .extra_wait_before_cmd = 2 };
+    const b3_b: GraphLaneSpan = .{ .fork_before_cmd = 0, .start_cmd = 0, .end_cmd = 1, .join_before_cmd = 2, .lane = 2 };
+    try std.testing.expectError(error.InvalidShape, setNextReplayGraphLanes(qs_stream, &.{ b3_a, b3_b }));
+    try std.testing.expectError(error.InvalidShape, setNextReplayGraphLanes(qs_stream, &.{ b3_b, b3_a }));
+
+    var cmds: [6]hal.ReplayCmd = undefined;
+    for (&cmds, ks) |*cmd_slot, k_item| {
+        cmd_slot.* = .{
+            .pso = k_item.raw,
+            .binding_start = 0,
+            .binding_count = 0,
+            .barrier_before = 0,
+            .use_threadgroups = 1,
+            .grid = .{ 1, 1, 1 },
+            .tg = .{ 32, 1, 1 },
+            .tgmem_len = 0,
+            .tgmem_idx = 0,
+        };
+    }
+    const empty_binds: [1]hal.ReplayBind = undefined;
+
+    // 9. B4e: join_before_cmd > n_cmds reached via replayBatch.
+    try setNextReplayGraphLanes(qs_stream, &.{
+        .{ .fork_before_cmd = 0, .start_cmd = 1, .end_cmd = 2, .join_before_cmd = 7, .lane = 1 },
+    });
+    {
+        const c = try cmdBegin(s, false);
+        const enc = try beginCompute(c);
+        try std.testing.expectError(error.InvalidShape, replayBatch(enc, &cmds, cmds.len, &empty_binds, 0, null, 0, null, 0, 0));
+        end(enc);
+        cmdRelease(c);
+    }
+
+    // B4 + B4a: 6 commands with:
+    // - cmd 0: main stream (PDL=1), followed by extra_ev[0] record on main
+    // - lane 1: fork=0, start=1, end=4, join=4, first_plain=true, disable_pdl=false, extra_after=0, extra_before=2
+    //   -> cmd 1 on side1 (PDL=0 via first_plain), extra_wait on side1, cmd 2 on side1 (PDL=1), cmd 3 on side1 (PDL=1), join_ev[0] record
+    // - join lane 1 on main before cmd 4
+    // - lane 2: fork=4, start=4, end=6, join=6 (end-of-graph join == n_cmds!), disable_pdl=true, first_plain=false
+    //   -> cmd 4 on side2 (PDL=0 via disable_pdl), cmd 5 on side2 (PDL=0 via disable_pdl), join_ev[1] record, end-of-graph join wait on main!
+    const lanes = [_]GraphLaneSpan{
+        .{
+            .fork_before_cmd = 0,
+            .start_cmd = 1,
+            .end_cmd = 4,
+            .join_before_cmd = 4,
+            .lane = 1,
+            .extra_wait_after_cmd = 0,
+            .extra_wait_before_cmd = 2,
+            .first_plain = true,
+            .disable_pdl = false,
+        },
+        .{
+            .fork_before_cmd = 4,
+            .start_cmd = 4,
+            .end_cmd = 6,
+            .join_before_cmd = 6,
+            .lane = 2,
+            .first_plain = false,
+            .disable_pdl = true,
+        },
+    };
+    try setNextReplayGraphLanes(qs_stream, &lanes);
+    FakeDriver.clearOps();
+    {
+        const c = try cmdBegin(s, false);
+        const enc = try beginCompute(c);
+        try replayBatch(enc, &cmds, cmds.len, &empty_binds, 0, null, 0, null, 0, 0);
+        end(enc);
+        _ = try commitWait(c, 0);
+    }
+
+    const cap = s_ptr.capture_stream.?;
+    const side1 = s_ptr.capture_side_streams[0].?;
+    const side2 = s_ptr.capture_side_streams[1].?;
+    const fork_ev = s_ptr.capture_fork_ev.?;
+    const extra1 = s_ptr.capture_extra_evs[0].?;
+    const join1 = s_ptr.capture_join_evs[0].?;
+    const join2 = s_ptr.capture_join_evs[1].?;
+    var fn_h: [6]H = undefined;
+    for (&fn_h, ks) |*dst, k_item| dst.* = as(Kernel, k_item.raw).function;
+
+    // Expect exact 16 capture operations (plus 1 final completion marker record on s_ptr.raw = 17).
+    try std.testing.expectEqual(@as(usize, 17), FakeDriver.op_log_len);
+    const ops = FakeDriver.op_log[0..16];
+    const Expected = struct { kind: FakeDriver.OpKind, stream: H, handle: H, pdl: c_int = 0 };
+    const want = [_]Expected{
+        // i=0: fork lane 1
+        .{ .kind = .event_record, .stream = cap, .handle = fork_ev },
+        .{ .kind = .stream_wait, .stream = side1, .handle = fork_ev },
+        // cmd 0 on main (PDL=1) + extra record
+        .{ .kind = .launch_ex, .stream = cap, .handle = fn_h[0], .pdl = 1 },
+        .{ .kind = .event_record, .stream = cap, .handle = extra1 },
+        // i=1: cmd 1 on side1 (first_plain -> plain launch, PDL=0)
+        .{ .kind = .launch, .stream = side1, .handle = fn_h[1], .pdl = 0 },
+        // i=2: extra wait on side1 + cmd 2 on side1 (PDL=1)
+        .{ .kind = .stream_wait, .stream = side1, .handle = extra1 },
+        .{ .kind = .launch_ex, .stream = side1, .handle = fn_h[2], .pdl = 1 },
+        // i=3: cmd 3 on side1 (PDL=1) + join1 record
+        .{ .kind = .launch_ex, .stream = side1, .handle = fn_h[3], .pdl = 1 },
+        .{ .kind = .event_record, .stream = side1, .handle = join1 },
+        // i=4: join lane 1 on cap, then fork lane 2, then cmd 4 on side2 (disable_pdl -> plain launch, PDL=0)
+        .{ .kind = .stream_wait, .stream = cap, .handle = join1 },
+        .{ .kind = .event_record, .stream = cap, .handle = fork_ev },
+        .{ .kind = .stream_wait, .stream = side2, .handle = fork_ev },
+        .{ .kind = .launch, .stream = side2, .handle = fn_h[4], .pdl = 0 },
+        // i=5: cmd 5 on side2 (disable_pdl -> plain launch, PDL=0) + join2 record
+        .{ .kind = .launch, .stream = side2, .handle = fn_h[5], .pdl = 0 },
+        .{ .kind = .event_record, .stream = side2, .handle = join2 },
+        // end-of-graph join (join_before_cmd == n_cmds == 6)
+        .{ .kind = .stream_wait, .stream = cap, .handle = join2 },
+    };
+    for (want, ops) |w, got| {
+        try std.testing.expectEqual(w.kind, got.kind);
+        try std.testing.expectEqual(w.stream, got.stream);
+        try std.testing.expectEqual(w.handle, got.handle);
+        try std.testing.expectEqual(w.pdl, got.pdl);
+    }
+
+    for (ks) |k_item| kernelRelease(k_item.raw);
+    streamRelease(s);
+    deviceRelease(d);
+    try FakeDriver.expectAllFreed();
+}
+
+test "cuda: replayBatch invalidates fast cache on attrs_epoch bump and recaptures when lanes are staged after serial capture" {
+    const d = try FakeDriver.device();
+    const s = try streamCreate(d);
+    const qs_stream: device.Stream = .{ .vt = &vtable, .raw = s };
+    const cubin = fakeCubin(8);
+    const k = try compile(d, .cubin, &cubin, "k_inv", .fast);
+    const kp = fakePipeline(&vtable, k.raw);
+
+    const cmds = [_]hal.ReplayCmd{
+        .{ .pso = k.raw, .binding_start = 0, .binding_count = 0, .barrier_before = 0, .use_threadgroups = 1, .grid = .{ 1, 1, 1 }, .tg = .{ 32, 1, 1 }, .tgmem_len = 0, .tgmem_idx = 0 },
+        .{ .pso = k.raw, .binding_start = 0, .binding_count = 0, .barrier_before = 0, .use_threadgroups = 1, .grid = .{ 1, 1, 1 }, .tg = .{ 32, 1, 1 }, .tgmem_len = 0, .tgmem_idx = 0 },
+    };
+    const empty_binds: [1]hal.ReplayBind = undefined;
+
+    // 1. Capture serially with PDL=false; second replay hits fast cache.
+    for (0..2) |_| {
+        const c = try cmdBegin(s, false);
+        const enc = try beginCompute(c);
+        try replayBatch(enc, &cmds, cmds.len, &empty_binds, 0, null, 0, null, 0, 0);
+        end(enc);
+        _ = try commitWait(c, 0);
+    }
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.graph_captures);
+    try std.testing.expectEqual(@as(u32, 2), FakeDriver.launches);
+    try std.testing.expectEqual(@as(u32, 0), FakeDriver.launches_ex);
+
+    // 2. Bumping launch attributes must invalidate fast cache and trigger a new capture with PDL=true.
+    try setKernelLaunchAttrs(kp, .{ .programmatic_dependent_launch = true });
+    {
+        const c = try cmdBegin(s, false);
+        const enc = try beginCompute(c);
+        try replayBatch(enc, &cmds, cmds.len, &empty_binds, 0, null, 0, null, 0, 0);
+        end(enc);
+        _ = try commitWait(c, 0);
+    }
+    try std.testing.expectEqual(@as(u32, 2), FakeDriver.graph_captures);
+    try std.testing.expectEqual(@as(u32, 2), FakeDriver.launches_ex);
+    try std.testing.expectEqual(@as(c_int, 1), FakeDriver.last_pdl);
+
+    // 3. Staging lanes for the EXACT same batch must bypass fast cache and recapture with side streams.
+    FakeDriver.clearOps();
+    try setNextReplayGraphLanes(qs_stream, &.{
+        .{ .fork_before_cmd = 0, .start_cmd = 0, .end_cmd = 1, .join_before_cmd = 2, .lane = 1 },
+    });
+    {
+        const c = try cmdBegin(s, false);
+        const enc = try beginCompute(c);
+        try replayBatch(enc, &cmds, cmds.len, &empty_binds, 0, null, 0, null, 0, 0);
+        end(enc);
+        _ = try commitWait(c, 0);
+    }
+    try std.testing.expectEqual(@as(u32, 3), FakeDriver.graph_captures);
+    try std.testing.expect(FakeDriver.stream_waits >= 2); // fork wait + join wait
+
+    kernelRelease(k.raw);
+    streamRelease(s);
+    deviceRelease(d);
+    try FakeDriver.expectAllFreed();
+}
+
+test "cuda: replayBatch unwinds failed mid-capture launch cleanly and recovers on subsequent capture" {
+    const d = try FakeDriver.device();
+    const s = try streamCreate(d);
+    const cubin = fakeCubin(8);
+    const k = try compile(d, .cubin, &cubin, "k_fail", .fast);
+
+    const cmds = [_]hal.ReplayCmd{
+        .{ .pso = k.raw, .binding_start = 0, .binding_count = 0, .barrier_before = 0, .use_threadgroups = 1, .grid = .{ 1, 1, 1 }, .tg = .{ 32, 1, 1 }, .tgmem_len = 0, .tgmem_idx = 0 },
+        .{ .pso = k.raw, .binding_start = 0, .binding_count = 0, .barrier_before = 0, .use_threadgroups = 1, .grid = .{ 1, 1, 1 }, .tg = .{ 32, 1, 1 }, .tgmem_len = 0, .tgmem_idx = 0 },
+    };
+    const empty_binds: [1]hal.ReplayBind = undefined;
+
+    // Fail on the 2nd launch inside capture: must end capture and destroy partial raw graph.
+    FakeDriver.fail_launch_on_call = 2;
+    {
+        const c = try cmdBegin(s, false);
+        const enc = try beginCompute(c);
+        try std.testing.expectError(error.CommandBufferCommitFailed, replayBatch(enc, &cmds, cmds.len, &empty_binds, 0, null, 0, null, 0, 0));
+        end(enc);
+        cmdRelease(c);
+    }
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.graph_captures);
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.graph_end_captures);
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.graph_destroys);
+    try std.testing.expectEqual(@as(i32, 0), FakeDriver.graphs_live.load(.acquire));
+    try std.testing.expectEqual(@as(i32, 0), FakeDriver.graph_execs_live.load(.acquire));
+
+    // Next replay after clearing failure captures and executes cleanly.
+    FakeDriver.fail_launch_on_call = 0;
+    {
+        const c = try cmdBegin(s, false);
+        const enc = try beginCompute(c);
+        try replayBatch(enc, &cmds, cmds.len, &empty_binds, 0, null, 0, null, 0, 0);
+        end(enc);
+        _ = try commitWait(c, 0);
+    }
+    try std.testing.expectEqual(@as(u32, 2), FakeDriver.graph_captures);
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.graph_launches);
+
+    kernelRelease(k.raw);
+    streamRelease(s);
+    deviceRelease(d);
+    try FakeDriver.expectAllFreed();
+}
+
+test "cuda: cached graph retains referenced kernels and buffers past caller and stream release until command completion" {
+    const d = try FakeDriver.device();
+    const s = try streamCreate(d);
+    const cubin = fakeCubin(8);
+    FakeDriver.param_sizes = &.{8};
+    const k = try compile(d, .cubin, &cubin, "k_ret", .fast);
+    const buf = try bufferAlloc(d, 64, .device_local);
+
+    const cmds = [_]hal.ReplayCmd{.{
+        .pso = k.raw,
+        .binding_start = 0,
+        .binding_count = 1,
+        .barrier_before = 0,
+        .use_threadgroups = 1,
+        .grid = .{ 1, 1, 1 },
+        .tg = .{ 32, 1, 1 },
+        .tgmem_len = 0,
+        .tgmem_idx = 0,
+    }};
+    const binds = [_]hal.ReplayBind{.{
+        .mtl_buf = buf.raw,
+        .offset_or_len = 0,
+        .bytes_pool_off = 0,
+        .patch_id = 0,
+        .slot = 0,
+        .kind = 0,
+    }};
+
+    FakeDriver.gate.store(false, .release);
+    const c = try cmdBegin(s, false);
+    const enc = try beginCompute(c);
+    try replayBatch(enc, &cmds, cmds.len, &binds, binds.len, null, 0, null, 0, 0);
+    end(enc);
+    try commit(c);
+
+    // Caller drops kernel, buffer, stream, and command while execution is still gated.
+    kernelRelease(k.raw);
+    bufferRelease(buf.raw);
+    streamRelease(s);
+    cmdRelease(c);
+    deviceRelease(d);
+
+    try std.testing.expectEqual(@as(i32, 1), FakeDriver.device_live);
+    try std.testing.expectEqual(@as(i32, 1), FakeDriver.modules);
+    try std.testing.expectEqual(@as(i32, 1), FakeDriver.graph_execs_live.load(.acquire));
+
+    // Releasing the completion gate drains the command and frees graph, kernel, buffer, stream, and device.
+    FakeDriver.gate.store(true, .release);
+    try FakeDriver.expectAllFreed();
+    try std.testing.expectEqual(@as(i32, 0), FakeDriver.modules);
+}
+
+test "cuda: memGetInfo, checked copyH2DAsync, streamSynchronize, GpuEvent, and RAII HostRegistration enforce backend/device/bounds checks" {
+    const d1 = try FakeDriver.device();
+    const dev1 = fakeDevice(&vtable, d1);
+    const s1_raw = try streamCreate(d1);
+    const s1: device.Stream = .{ .vt = &vtable, .raw = s1_raw };
+    const rb1 = try bufferAlloc(d1, 64, .device_local); // addr = 0x1000
+    const b1 = fakeBuffer(&vtable, rb1.raw, rb1.len);
+
+    var non_cuda_vt = vtable;
+    non_cuda_vt.kind = .metal;
+    var dummy_non_cuda: u8 = 0;
+    const bad_dev = fakeDevice(&non_cuda_vt, &dummy_non_cuda);
+    const bad_buf = fakeBuffer(&non_cuda_vt, &dummy_non_cuda, 64);
+
+    // Point 3 (#2216 B1): querying memGetInfo ONCE before allocating fixed buffers observes full
+    // pre-load free VRAM; a subsequent bufferAlloc lowers live free bytes so querying after would
+    // double-count fixed allocations against fixed.loadBytes().
+    FakeDriver.mem_free_bytes = 24 * 1024 * 1024 * 1024;
+    FakeDriver.mem_total_bytes = 32 * 1024 * 1024 * 1024;
+    const mi_before = try memGetInfo(dev1);
+    try std.testing.expectEqual(@as(usize, 24 * 1024 * 1024 * 1024), mi_before.free_bytes);
+    try std.testing.expectEqual(@as(usize, 32 * 1024 * 1024 * 1024), mi_before.total_bytes);
+    const fixed_alloc = try bufferAlloc(d1, 4 * 1024 * 1024 * 1024, .device_local);
+    const mi_after = try memGetInfo(dev1);
+    try std.testing.expectEqual(@as(usize, 20 * 1024 * 1024 * 1024), mi_after.free_bytes);
+    bufferRelease(fixed_alloc.raw);
+
+    // B6: checked (Buffer, offset) copyH2DAsync validates handles, device ownership, and bounds.
+    var payload: [16]u8 = @splat(0x5a);
+    try copyH2DAsync(s1, b1, 16, &payload);
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.h2d_calls);
+    try std.testing.expectEqual(@as(u64, 0x1000 + 16), FakeDriver.last_h2d_addr);
+    try std.testing.expectEqual(@as(usize, 16), FakeDriver.last_h2d_len);
+    try std.testing.expectEqual(@as(u32, 0), FakeDriver.stream_syncs);
+
+    // Out-of-bounds, non-CUDA buffer, and cross-device buffer are all refused before calling driver.
+    try std.testing.expectError(error.InvalidShape, copyH2DAsync(s1, b1, 56, &payload));
+    try std.testing.expectError(error.InvalidShape, copyH2DAsync(s1, b1, 65, payload[0..0]));
+    try std.testing.expectError(error.UnsupportedOperation, copyH2DAsync(s1, bad_buf, 0, &payload));
+    var d2_struct = d1.*;
+    d2_struct.refs = .init(1);
+    d2_struct.modules = .empty;
+    var s2_struct = as(Stream, s1_raw).*;
+    s2_struct.d = &d2_struct;
+    try std.testing.expectError(error.InvalidShape, copyH2DAsync(.{ .vt = &vtable, .raw = &s2_struct }, b1, 0, &payload));
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.h2d_calls);
+
+    // S1: GpuEvent.isComplete returns true (0), false (CUDA_ERROR_NOT_READY=600), and errors on failure (700).
+    var ev = try GpuEvent.init(dev1);
+    try ev.record(s1);
+    try ev.waitOnStream(s1);
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.stream_waits);
+    try std.testing.expect(try ev.isComplete());
+    FakeDriver.event_query_status = 600;
+    try std.testing.expect(!(try ev.isComplete()));
+    FakeDriver.event_query_status = 700;
+    try std.testing.expectError(error.CommandBufferExecutionFailed, ev.isComplete());
+    FakeDriver.event_query_status = 0;
+    try ev.synchronize();
+    try streamSynchronize(s1);
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.stream_syncs);
+
+    // S6: RAII HostRegistration retains device, unregisters in deinit, and refuses non-CUDA or 0-len.
+    try std.testing.expectError(error.UnsupportedOperation, HostRegistration.init(bad_dev, &payload, payload.len));
+    try std.testing.expectError(error.InvalidShape, HostRegistration.init(dev1, &payload, 0));
+    var reg = try HostRegistration.init(dev1, &payload, payload.len);
+    try std.testing.expectEqual(@as(i32, 1), FakeDriver.registered_live);
+    reg.deinit();
+    try std.testing.expectEqual(@as(i32, 0), FakeDriver.registered_live);
+
+    ev.deinit();
+    bufferRelease(rb1.raw);
+    streamRelease(s1_raw);
     deviceRelease(d1);
     try FakeDriver.expectAllFreed();
 }

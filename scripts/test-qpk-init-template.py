@@ -7,7 +7,8 @@
 - The same with the Quicksilver commit that the template pins, which is what a user builds. Needs the network.
 - That commit contains the previous qpk release, so a pull request with a new version must move it.
 - With a qsrv: `qsrv check-abi` accepts each library, and a server answers with the prompt.
-- A file or link in the way stops it before anything is written.
+- Whatever is in the way of `qpk init`, with or without a template, stops it before anything is written.
+- After a write that fails, the command that it prints finishes the project.
 
 Usage: scripts/test-qpk-init-template.py <path-to-qpk> [path-to-qsrv]
 """
@@ -16,6 +17,7 @@ import json
 import os
 import pathlib
 import re
+import resource
 import subprocess
 import sys
 import tempfile
@@ -115,19 +117,120 @@ class InitTemplate(unittest.TestCase):
                     self.assertEqual((snapshot(self.work), snapshot(outside)), before)
                     (self.work / link).unlink()
 
-    @unittest.skipIf(os.geteuid() == 0, "root can write into every folder")
-    def test_failed_write_says_how_to_go_on(self):
-        recipes = self.work / "recipes"
-        recipes.mkdir(mode=0o555)
-        done = self.init("--template", "model-zig", "my-model")
-        recipes.chmod(0o755)
+    def refused_unchanged(self, name, make, template_only=False, mode=None):
+        """`make` puts something at `name`. Then `init` must name it, and change nothing."""
+        for template in ([], ["--template", "model-zig"]):
+            if template_only and not template:
+                continue
+            for force in ([], ["--force"]):
+                with self.subTest(name=name, make=make.__name__, mode=mode, template=template, force=force):
+                    self.work = pathlib.Path(tempfile.mkdtemp(dir=self.top))
+                    path = self.work / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    make(path)
+                    before = snapshot(self.work)
+                    if mode is not None:
+                        path.chmod(mode)
+                    done = self.init(*template, *force, "my-model")
+                    if mode is not None:
+                        path.chmod(0o755)
+                    self.assertNotEqual(done.returncode, 0)
+                    self.assertIn("this folder" if name == "." else f"'{name}'", done.stderr)
+                    self.assertEqual(snapshot(self.work), before)
+
+    def test_what_is_in_the_way_stops_it_before_the_first_write(self):
+        outside = self.top / "outside"
+        outside.mkdir()
+
+        def folder(path):
+            path.mkdir(exist_ok=True)
+
+        def file(path):
+            path.write_text("mine\n")
+
+        def big_file(path):
+            path.write_bytes(b"a" * (512 * 1024 + 1))
+
+        def link(path):
+            path.symlink_to(outside)
+
+        def dangling_link(path):
+            path.symlink_to(outside / "missing")
+
+        for name in (".quickpack", ".quickpack/backends", ".quickpack/plugins", ".quickpack/bin", ".qpk-history"):
+            for make in (file, link, dangling_link):
+                self.refused_unchanged(name, make)
+        for make in (folder, big_file, link, dangling_link):
+            self.refused_unchanged(".gitignore", make)
+        for name in ("src", "model", "recipes", "recipes/metal"):
+            for make in (file, link, dangling_link):
+                self.refused_unchanged(name, make, template_only=True)
+        self.refused_unchanged("src/model.zig", folder, template_only=True)
+        self.assertEqual(snapshot(outside), {})
+        if os.geteuid() == 0:
+            return  # root can read and write everything
+        self.refused_unchanged(".", folder, mode=0o555)
+        for mode in (0o555, 0o000):
+            self.refused_unchanged(".quickpack", folder, mode=mode)
+            for name in ("src", "recipes", "recipes/metal"):
+                self.refused_unchanged(name, folder, template_only=True, mode=mode)
+        self.refused_unchanged(".gitignore", file, mode=0o000)
+        # A folder that cannot be read stops the check for qpk's own folder, which prints no path.
+        self.work = pathlib.Path(tempfile.mkdtemp(dir=self.top))
+        self.work.chmod(0o300)
+        done = self.init("my-model")
+        self.work.chmod(0o755)
         self.assertNotEqual(done.returncode, 0)
-        self.assertIn("recipes/metal/default.yaml", done.stderr)
-        self.assertRegex(done.stderr, r"\d+ of \d+ files are written\. .* --force")
-        self.assertTrue((self.work / "quickpack.yaml").is_file())
-        again = self.init("--template", "model-zig", "--force", "my-model")
-        self.assertEqual(again.returncode, 0, again.stderr)
-        self.assertTrue((recipes / "metal/default.yaml").is_file())
+        self.assertEqual(snapshot(self.work), {})
+
+    def init_with_file_limit(self, limit, *args):
+        """`init` that cannot write a file of more than `limit` bytes. Python ignores SIGXFSZ, and `init` inherits that."""
+
+        def set_limit():
+            resource.setrlimit(resource.RLIMIT_FSIZE, (limit, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
+
+        return subprocess.run(
+            [QPK, "init", *args], cwd=self.work, env=self.env, capture_output=True, text=True, timeout=900,
+            preexec_fn=set_limit, restore_signals=False,
+        )
+
+    def test_the_printed_command_finishes_the_project_after_a_failed_write(self):
+        for args in (["my-model"], ["--template", "model-zig", "my-model"]):
+            self.work = pathlib.Path(tempfile.mkdtemp(dir=self.top))
+            self.assertEqual(self.init(*args).returncode, 0)
+            whole = snapshot(self.work)
+            project_files = {n for n, text in whole.items() if text is not None and not n.startswith((".qpk-history", ".gitignore"))}
+            for size in sorted({len(whole[n]) for n in project_files | {".gitignore"}}):
+                with self.subTest(args=args, limit=size - 1):
+                    self.work = pathlib.Path(tempfile.mkdtemp(dir=self.top))
+                    failed = self.init_with_file_limit(size - 1, *args)
+                    self.assertNotEqual(failed.returncode, 0)
+                    left = snapshot(self.work)
+                    self.assertNotIn("quickpack.yaml", left)
+                    command = re.search(r"then run: qpk init (.+)$", failed.stderr, re.M)
+                    self.assertIsNotNone(command, failed.stderr)
+                    self.assertEqual("--force" in command[1].split(), bool(project_files & set(left)))
+                    again = self.init(*command[1].split())
+                    self.assertEqual(again.returncode, 0, again.stderr)
+                    self.assertEqual(set(snapshot(self.work)), set(whole))
+                    self.assertEqual((self.work / "quickpack.yaml").read_bytes(), whole["quickpack.yaml"])
+
+    def test_a_stopped_init_is_no_project(self):
+        self.assertEqual(self.init("above").returncode, 0)
+        above = (self.work / "quickpack.yaml").read_bytes()
+        package = self.top / "package"
+        package.mkdir()
+        self.work = self.work / "below"
+        self.work.mkdir()
+        self.assertNotEqual(self.init_with_file_limit(0, "my-model").returncode, 0)
+        left = snapshot(self.work)
+        self.assertIn(".quickpack", left)
+        self.assertNotIn("quickpack.yaml", left)
+        added = self.run_in(self.work, QPK, "add", "--no-install", "--kind", "lib", "--name", "mine", f"path:{package}")
+        self.assertEqual(added.returncode, 0, added.stderr)
+        self.assertEqual(snapshot(self.work), left)
+        self.assertEqual((self.work.parent / "quickpack.yaml").read_bytes(), above)
+        self.assertIn("mine:", (self.top / "home/.quickpack/global/quickpack.yaml").read_text())
 
     def pinned_commit(self):
         return re.search(r"/archive/([0-9a-f]{40})\.tar\.gz", (self.work / "build.zig.zon").read_text())[1]

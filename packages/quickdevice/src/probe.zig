@@ -579,6 +579,23 @@ pub const CATALOG = [_]CatalogEntry{
         .features = &FEAT_NVIDIA_BLACKWELL,
     },
     .{
+        .match_substring = "RTX PRO 6000",
+        .device_id = "nvidia-rtx-pro-6000",
+        .chip = "NVIDIA RTX PRO 6000 Blackwell",
+        .vendor = .nvidia,
+        .gpu_family = "sm_120",
+        .pci_vendor = 0x10de,
+        .pci_device = 0x2bb1,
+        .default_gpu_cores = 188,
+        .default_vram_gb = 96,
+        .unified_memory = false,
+        .memory_bandwidth_gbs = 1792,
+        .shared_mem_kb = 100,
+        .max_threads_per_group = 1024,
+        .endpoints = &EP_NVIDIA_CUDA,
+        .features = &FEAT_NVIDIA_BLACKWELL,
+    },
+    .{
         .match_substring = "RTX 5090",
         .device_id = "nvidia-rtx-5090",
         .chip = "NVIDIA RTX 5090",
@@ -591,6 +608,23 @@ pub const CATALOG = [_]CatalogEntry{
         .unified_memory = false,
         .memory_bandwidth_gbs = 1792,
         .shared_mem_kb = 128,
+        .max_threads_per_group = 1024,
+        .endpoints = &EP_NVIDIA_CUDA,
+        .features = &FEAT_NVIDIA_BLACKWELL,
+    },
+    .{
+        .match_substring = "GB10",
+        .device_id = "nvidia-gb10",
+        .chip = "NVIDIA GB10",
+        .vendor = .nvidia,
+        .gpu_family = "sm_121",
+        .pci_vendor = 0x10de,
+        .pci_device = 0x2e12,
+        .default_gpu_cores = 48,
+        .default_vram_gb = 128,
+        .unified_memory = true,
+        .memory_bandwidth_gbs = 273,
+        .shared_mem_kb = 100,
         .max_threads_per_group = 1024,
         .endpoints = &EP_NVIDIA_CUDA,
         .features = &FEAT_NVIDIA_BLACKWELL,
@@ -2024,12 +2058,14 @@ pub fn buildLinuxHostProbeWithMem(
                 try p.addFeature(allocator, "int8");
                 catalog_note = try nameUnlistedCard(allocator, &p, card, &match);
             }
-            if (card.vram_bytes > 0) {
-                try p.setField(allocator, .total_memory_bytes, card.vram_bytes, .host);
-                const vram = devmatch.bytesToMemoryGb(card.vram_bytes);
+            const is_unified = p.present(.unified_memory) and p.unified_memory;
+            const total_mem: u64 = if (card.vram_bytes > 0) card.vram_bytes else if (is_unified) host_mem_bytes else 0;
+            if (total_mem > 0) {
+                try p.setField(allocator, .total_memory_bytes, total_mem, .host);
+                const vram = devmatch.bytesToMemoryGb(total_mem);
                 if (vram > 0) try p.setField(allocator, .vram_gb, vram, .derived);
-                try p.setField(allocator, .max_buffer_bytes, card.vram_bytes, .derived);
-                try p.setField(allocator, .recommended_working_set_bytes, prof.derivedWorkingSet(card.vram_bytes), .derived);
+                try p.setField(allocator, .max_buffer_bytes, total_mem, .derived);
+                try p.setField(allocator, .recommended_working_set_bytes, prof.derivedWorkingSet(total_mem), .derived);
             }
         } else if (card.pci_vendor == 0x8086) {
             try p.setField(allocator, .vendor, .intel, .host);

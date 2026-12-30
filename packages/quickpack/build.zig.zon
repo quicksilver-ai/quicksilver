@@ -6,7 +6,7 @@
     .paths = .{
         "build.zig",
         "build.zig.zon",
-        "release-key.sha256",
+        "release-keys.pub",
         "src",
         "test",
         "skills",

@@ -3,7 +3,9 @@
 //! `qsrv check-abi` (#2146): checks that `qsrv` can use an engine library, without weights or a server.
 //!
 //! The checks run in a child process, so a plugin that crashes, exits or hangs is a failed check. The child
-//! writes one JSON line per check, in the order of `Id`. A missing line is the check that ended it.
+//! writes `started`, then one JSON line per check, in the order of `Id`. A missing line is the check that ended it.
+//! It is an error of `qsrv`, and no failed check, if `started` is missing or the child says `stopped`.
+//! The parent keeps the time limit, because a plugin can block signals in its own process.
 
 const std = @import("std");
 const fsopen = @import("fsopen");
@@ -58,12 +60,14 @@ pub const WorkerArgs = struct {
     backend: []const u8,
     /// An empty folder, used as a model folder without a model.
     empty_dir: []const u8,
-    timeout_s: u32,
 };
 
-const WorkerLine = struct {
-    check: Check,
-    abi: ?[]const u8,
+const WorkerLine = union(enum) {
+    /// From here on, plugin code can end the child.
+    started,
+    checked: struct { check: Check, abi: ?[]const u8 },
+    /// An error of the child itself, not of the plugin.
+    stopped,
 };
 
 // ── Parent ───────────────────────────────────────────────────────────────────
@@ -81,41 +85,29 @@ pub fn run(io: std.Io, arena: Allocator, self_exe: []const u8, library: []const 
             package_dir orelse "",
             backend orelse "",
             empty_dir,
-            try std.fmt.allocPrint(arena, "{d}", .{timeout_s}),
         },
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .inherit,
     });
-    var rbuf: [4096]u8 = undefined;
-    var reader = child.stdout.?.reader(io, &rbuf);
-    const out = reader.interface.allocRemaining(arena, .limited(MAX_WORKER_OUTPUT)) catch |err| {
-        child.kill(io);
-        return err;
+    const reading = readChecks(io, arena, child.stdout.?.handle, timeout_s);
+    // Not `Child.kill`: it sends SIGTERM, which a plugin can block. A child that has ended keeps its own status.
+    std.posix.kill(child.id.?, .KILL) catch |err| switch (err) {
+        error.ProcessNotFound => {},
+        else => return err,
     };
     const term = try child.wait(io);
+    const read = try reading;
+    if (!read.started) return error.ChecksStopped;
 
     const ids = comptime std.enums.values(Id);
-    var checks: std.ArrayList(Check) = .empty;
-    var abi: ?[]const u8 = null;
-    var lines = std.mem.splitScalar(u8, out, '\n');
-    while (checks.items.len < ids.len) {
-        const text = lines.next() orelse break;
-        const line = qsyaml.json.parseFromSliceLeaky(WorkerLine, arena, text, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => break,
-        };
-        if (line.check.id != ids[checks.items.len]) break;
-        abi = line.abi;
-        try checks.append(arena, line.check);
-    }
+    var checks = read.checks;
     if (checks.items.len < ids.len) {
-        const why = switch (term) {
+        const why = if (read.timed_out)
+            try std.fmt.allocPrint(arena, "the plugin did not return within {d} s", .{timeout_s})
+        else switch (term) {
             .exited => |code| try std.fmt.allocPrint(arena, "the plugin ended the process with exit code {d}", .{code}),
-            .signal => |sig| if (sig == .ALRM)
-                try std.fmt.allocPrint(arena, "the plugin did not return within {d} s", .{timeout_s})
-            else
-                try std.fmt.allocPrint(arena, "the plugin crashed (signal {d})", .{@backingInt(sig)}),
+            .signal => |sig| try std.fmt.allocPrint(arena, "the plugin crashed (signal {d})", .{@backingInt(sig)}),
             else => "the plugin stopped the process",
         };
         try checks.append(arena, .{ .id = ids[checks.items.len], .status = .fail, .detail = why });
@@ -126,7 +118,60 @@ pub fn run(io: std.Io, arena: Allocator, self_exe: []const u8, library: []const 
 
     var ok = true;
     for (checks.items) |c| ok = ok and c.status != .fail;
-    return .{ .library = library, .abi = abi, .ok = ok, .checks = checks.items };
+    return .{ .library = library, .abi = read.abi, .ok = ok, .checks = checks.items };
+}
+
+const Read = struct {
+    started: bool = false,
+    checks: std.ArrayList(Check) = .empty,
+    abi: ?[]const u8 = null,
+    timed_out: bool = false,
+};
+
+/// Reads the child's lines until each check has one, the pipe ends, or `timeout_s` passes without a new line.
+fn readChecks(io: std.Io, arena: Allocator, fd: std.posix.fd_t, timeout_s: u32) !Read {
+    const ids = comptime std.enums.values(Id);
+    const limit_ns = @as(i96, timeout_s) * std.time.ns_per_s;
+    var read: Read = .{};
+    var text: std.ArrayList(u8) = .empty;
+    var line_start: usize = 0;
+    var deadline_ns = std.Io.Clock.awake.now(io).nanoseconds + limit_ns;
+    while (true) {
+        while (std.mem.indexOfScalarPos(u8, text.items, line_start, '\n')) |line_end| {
+            const line = qsyaml.json.parseFromSliceLeaky(WorkerLine, arena, text.items[line_start..line_end], .{ .allocate = .alloc_always }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return read,
+            };
+            line_start = line_end + 1;
+            deadline_ns = std.Io.Clock.awake.now(io).nanoseconds + limit_ns;
+            const checked = switch (line) {
+                .started => {
+                    read.started = true;
+                    continue;
+                },
+                .checked => |c| c,
+                .stopped => return error.ChecksStopped,
+            };
+            if (checked.check.id != ids[read.checks.items.len]) return read;
+            read.abi = checked.abi;
+            try read.checks.append(arena, checked.check);
+            if (read.checks.items.len == ids.len) return read;
+        }
+
+        const left_ns = @max(0, deadline_ns - std.Io.Clock.awake.now(io).nanoseconds);
+        const left_ms = std.math.lossyCast(i32, @divFloor(left_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms));
+        var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        if (try std.posix.poll(&pfd, left_ms) == 0) {
+            if (left_ms > 0) continue;
+            read.timed_out = true;
+            return read;
+        }
+        var buf: [4096]u8 = undefined;
+        const n = try std.posix.read(fd, &buf);
+        if (n == 0) return read;
+        if (text.items.len + n > MAX_WORKER_OUTPUT) return error.StreamTooLong;
+        try text.appendSlice(arena, buf[0..n]);
+    }
 }
 
 pub fn writeReport(w: *std.Io.Writer, arena: Allocator, report: *const Report, json: bool) !void {
@@ -155,6 +200,12 @@ pub fn writeReport(w: *std.Io.Writer, arena: Allocator, report: *const Report, j
 
 // ── Child ────────────────────────────────────────────────────────────────────
 
+fn writeLine(out: *std.Io.Writer, line: WorkerLine) !void {
+    try std.json.Stringify.value(line, .{}, out);
+    try out.writeByte('\n');
+    try out.flush();
+}
+
 const Worker = struct {
     arena: Allocator,
     io: std.Io,
@@ -164,19 +215,14 @@ const Worker = struct {
 
     fn report(self: *Worker, id: Id, status: Status, comptime fmt: []const u8, args: anytype) !void {
         const text = try std.fmt.allocPrint(self.arena, fmt, args);
-        const line: WorkerLine = .{
+        try writeLine(self.out, .{ .checked = .{
             .abi = self.abi,
             .check = .{
                 .id = id,
                 .status = status,
                 .detail = if (std.unicode.utf8ValidateSlice(text)) text else "the reason is not valid UTF-8",
             },
-        };
-        try std.json.Stringify.value(line, .{}, self.out);
-        try self.out.writeByte('\n');
-        try self.out.flush();
-        // The next check has the whole limit again.
-        _ = std.c.alarm(self.args.timeout_s);
+        } });
     }
 
     fn skipAll(self: *Worker, ids: []const Id, why: []const u8) !void {
@@ -355,13 +401,21 @@ const Worker = struct {
             set.recipes.len, with_options, self.args.backend, ignored.items,
         });
     }
+
+    fn checkAll(self: *Worker) !void {
+        const schema = try self.checkLibrary();
+        try self.checkRecipes(if (schema) |*s| s else null);
+    }
 };
 
-/// Runs every check and writes one line for each to `out`.
+/// Runs every check and writes one line for each to `out`, after `started` and, for an error, before `stopped`.
 fn runChecks(io: std.Io, arena: Allocator, args: WorkerArgs, out: *std.Io.Writer) !void {
     var worker: Worker = .{ .arena = arena, .io = io, .args = args, .out = out };
-    const schema = try worker.checkLibrary();
-    try worker.checkRecipes(if (schema) |*s| s else null);
+    try writeLine(out, .started);
+    worker.checkAll() catch |err| {
+        try writeLine(out, .stopped);
+        return err;
+    };
 }
 
 /// The child's program. It does not return to code that a plugin's exit handlers could disturb.
@@ -372,10 +426,6 @@ pub fn runWorker(io: std.Io, arena: Allocator, args: WorkerArgs) noreturn {
         std.debug.print("qsrv check-abi: cannot redirect the plugin's output\n", .{});
         std.c._exit(1);
     }
-
-    // The limit of each check: SIGALRM ends the process. A parent can have left it ignored.
-    std.posix.sigaction(.ALRM, &.{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
-    _ = std.c.alarm(args.timeout_s);
 
     var buf: [4096]u8 = undefined;
     var out = fsopen.asInheritFile(report_fd).writerStreaming(io, &buf);
@@ -443,8 +493,7 @@ test "error-path: runChecks, writeReport" {
     errdefer std.debug.print("{s}\n", .{cc.stderr});
     try std.testing.expect(cc.term == .exited and cc.term.exited == 0);
 
-    // With 0 as the limit, `alarm` never fires in this process.
-    const args: WorkerArgs = .{ .library = library, .package_dir = dir, .backend = "metal", .empty_dir = empty, .timeout_s = 0 };
+    const args: WorkerArgs = .{ .library = library, .package_dir = dir, .backend = "metal", .empty_dir = empty };
     _ = try qsgate.run(struct {
         fn go(a: Allocator, worker_args: WorkerArgs) !void {
             var arena_state = std.heap.ArenaAllocator.init(a);
@@ -452,9 +501,13 @@ test "error-path: runChecks, writeReport" {
             const arena = arena_state.allocator();
             var buf: [16 * 1024]u8 = undefined;
             var out = std.Io.Writer.fixed(&buf);
-            try runChecks(std.testing.io, arena, worker_args, &out);
             // Memory that ran out is an error of the run, never a failed check of the plugin.
-            try std.testing.expectEqual(std.enums.values(Id).len, std.mem.count(u8, out.buffered(), "\n"));
+            runChecks(std.testing.io, arena, worker_args, &out) catch |err| {
+                try std.testing.expect(std.mem.endsWith(u8, out.buffered(), "\n{\"stopped\":{}}\n"));
+                return err;
+            };
+            try std.testing.expect(std.mem.startsWith(u8, out.buffered(), "{\"started\":{}}\n"));
+            try std.testing.expectEqual(1 + std.enums.values(Id).len, std.mem.count(u8, out.buffered(), "\n"));
             try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "\"fail\"") == null);
 
             const report: Report = .{ .library = "lib\n.so", .abi = "v2", .ok = false, .checks = &.{
@@ -481,4 +534,54 @@ test "error-path: run" {
             return error.TestUnexpectedResult;
         }
     }.go, .{});
+}
+
+test "a child that ends before it has started is no failed check" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try std.testing.expectError(error.ChecksStopped, run(std.testing.io, arena_state.allocator(), "/usr/bin/false", "lib.so", null, null, 30));
+}
+
+test "error-path: readChecks" {
+    const line = "{\"started\":{}}\n{\"checked\":{\"check\":{\"id\":\"load\",\"status\":\"pass\",\"detail\":\"a\\nb\"},\"abi\":\"v2\"}}\n";
+    const Case = struct { text: []const u8, checks: usize, want: enum { ended, timed_out, stopped }, close: bool };
+    const cases = [_]Case{
+        .{ .text = line, .checks = 1, .want = .ended, .close = true },
+        .{ .text = line, .checks = 1, .want = .timed_out, .close = false },
+        .{ .text = line ++ "{\"stopped\":{}}\n", .checks = 1, .want = .stopped, .close = false },
+        // Not a line of the child, and a line out of order.
+        .{ .text = line ++ "{}\n", .checks = 1, .want = .ended, .close = false },
+        .{ .text = line ++ line, .checks = 1, .want = .ended, .close = false },
+        // The end of the line is missing.
+        .{ .text = line[0 .. line.len - 1], .checks = 0, .want = .ended, .close = true },
+    };
+    _ = try @import("qsgate").run(struct {
+        fn go(a: Allocator, all: []const Case) !void {
+            var arena_state = std.heap.ArenaAllocator.init(a);
+            defer arena_state.deinit();
+            for (all) |c| {
+                var fds: [2]std.posix.fd_t = undefined;
+                try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+                defer _ = std.c.close(fds[0]);
+                const written = std.c.write(fds[1], c.text.ptr, c.text.len);
+                if (c.close) _ = std.c.close(fds[1]);
+                defer if (!c.close) {
+                    _ = std.c.close(fds[1]);
+                };
+                try std.testing.expectEqual(@as(isize, @intCast(c.text.len)), written);
+
+                const read = readChecks(std.testing.io, arena_state.allocator(), fds[0], 0) catch |err| switch (err) {
+                    error.ChecksStopped => {
+                        try std.testing.expect(c.want == .stopped);
+                        continue;
+                    },
+                    else => return err,
+                };
+                try std.testing.expect(c.want != .stopped and read.started);
+                try std.testing.expectEqual(c.want == .timed_out, read.timed_out);
+                try std.testing.expectEqual(c.checks, read.checks.items.len);
+                if (c.checks > 0) try std.testing.expectEqualStrings("a\nb", read.checks.items[0].detail);
+            }
+        }
+    }.go, .{@as([]const Case, &cases)});
 }

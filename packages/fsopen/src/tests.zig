@@ -782,15 +782,16 @@ test "fsopen (#909): sync, rename, exchange, makeTempDir, symlink, unlink, chmod
     const c_abs = try std.fmt.allocPrint(a, "{s}/c.txt", .{root});
     defer a.free(c_abs);
     try fsopen.chmodAtZ(root_dir.fd, "c.txt", 0o600);
-    try std.testing.expect(!fsopen.isExecutableFile(a, c_abs));
+    try std.testing.expect(!try fsopen.isExecutableFile(a, c_abs));
     try fsopen.chmodAtZ(root_dir.fd, "c.txt", 0o700);
-    try std.testing.expect(fsopen.isExecutableFile(a, c_abs));
-    try std.testing.expect(!fsopen.isExecutableFile(a, root));
+    try std.testing.expect(try fsopen.isExecutableFile(a, c_abs));
+    try std.testing.expect(!try fsopen.isExecutableFile(a, root));
+    try std.testing.expectError(error.OutOfMemory, fsopen.isExecutableFile(std.testing.failing_allocator, c_abs));
 
     var c_file = try fsopen.openFile(a, root_dir.fd, "c.txt", .{ .source = .project, .max_bytes = 64 });
     defer c_file.close();
     try fsopen.chmodFd(c_file.fd, 0o644);
-    try std.testing.expect(!fsopen.isExecutableFile(a, c_abs));
+    try std.testing.expect(!try fsopen.isExecutableFile(a, c_abs));
 
     // changeDirFd round-trip
     const canon_root = try fsopen.canonicalPath(a, root);
@@ -1883,6 +1884,27 @@ test "isUnwritableFs, createAndOpenDirAt existing dir, and openAndLockAt AccessD
         defer _ = std.c.fchmodat(root_dir.fd, ".lock", 0o600, 0);
         try std.testing.expectError(fsopen.Error.AccessDenied, fsopen.openAndLockAt(a, root_dir.fd, ".lock", .shared));
     }
+}
+
+test "fsopen: checkNewEntryAllowed wants write and search permission (#2145)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+    var dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer dir.close();
+    defer fsopen.chmodFd(dir.fd, 0o755) catch {};
+
+    try fsopen.checkNewEntryAllowed(dir.fd);
+    try fsopen.checkNewEntryAllowed(fsopen.CWD);
+    if (std.c.geteuid() == 0) return;
+    for ([_]u32{ 0o555, 0o666, 0o000 }) |mode| {
+        try fsopen.chmodFd(dir.fd, mode);
+        try std.testing.expectError(fsopen.Error.AccessDenied, fsopen.checkNewEntryAllowed(dir.fd));
+    }
+    try fsopen.chmodFd(dir.fd, 0o300);
+    try fsopen.checkNewEntryAllowed(dir.fd);
 }
 
 test "fsopen: appendChunks creates 0600 regular file, appends across truncation, refuses symlink/dir" {
