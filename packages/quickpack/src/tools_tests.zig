@@ -558,6 +558,8 @@ test "tools (T3, I2): untrusted git rows enforce -c flags, GIT_TERMINAL_PROMPT=0
     try std.testing.expect(containsLine(argv_txt, "filter.lfs.clean="));
     try std.testing.expect(containsLine(argv_txt, "filter.lfs.smudge="));
     try std.testing.expect(containsLine(argv_txt, "filter.lfs.required=false"));
+    try std.testing.expect(containsLine(argv_txt, "maintenance.auto=false"));
+    try std.testing.expect(containsLine(argv_txt, "gc.auto=0"));
 
     // Forced git env vars + allowlisted SSH/config/test vars.
     try std.testing.expect(containsLine(env_txt, "GIT_TERMINAL_PROMPT=0"));
