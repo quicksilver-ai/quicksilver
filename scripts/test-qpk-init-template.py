@@ -29,7 +29,7 @@ QSRV = None
 SUFFIX = ".dylib" if sys.platform == "darwin" else ".so"
 # Of the package name: the name in build.zig.zon and of the library.
 IDENTS = {"my-model": "my_model", "3d": "_3d", "test": "_test"}
-# So that qsrv does not depend on the machine of the test.
+# On a Mac, so that qsrv does not depend on the machine of the test. On Linux, qsrv looks at the machine, as for a user.
 DEVICE = """device_id: apple-m4
 name: Apple M4
 vendor: apple
@@ -57,7 +57,7 @@ class InitTemplate(unittest.TestCase):
         self.work.mkdir()
         home = self.top / "home"
         home.mkdir()
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("QPK_", "QSRV_", "QUICKPACK_", "QUICKSILVER_"))}
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("QPK_", "QSRV_", "QUICKPACK_", "QUICKSILVER_", "QUICKDEVICE_"))}
         self.env["HOME"] = str(home)
 
     def run_in(self, folder, *argv, env=None):
@@ -228,9 +228,11 @@ class InitTemplate(unittest.TestCase):
         self.assertEqual(status["open_missing_model"], "pass", report)
 
     def serve(self, library):
-        device = self.top / "device.yaml"
-        device.write_text(DEVICE)
-        env = dict(self.env, QUICKDEVICE_FILE=str(device), QUICKSILVER_ENDPOINT="metal")
+        env = dict(self.env)
+        if sys.platform == "darwin":
+            device = self.top / "device.yaml"
+            device.write_text(DEVICE)
+            env.update(QUICKDEVICE_FILE=str(device), QUICKSILVER_ENDPOINT="metal")
         log_path = self.top / "serve.log"
         with open(log_path, "wb") as log:
             server = subprocess.Popen(

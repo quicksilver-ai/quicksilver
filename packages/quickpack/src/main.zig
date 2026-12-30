@@ -151,13 +151,12 @@ fn parseManifestFromGen(allocator: std.mem.Allocator, gen: *const activation.Gen
     };
 }
 
-fn reportInitFile(path: []const u8, action: []const u8, err: anyerror) anyerror {
+fn printInitFileError(path: []const u8, action: []const u8, err: anyerror) void {
     if (err == error.AlreadyExists) {
         std.debug.print("qpk init: '{s}' already exists (remove it or pass --force to overwrite)\n", .{path});
     } else {
         std.debug.print("qpk init: failed to {s} '{s}': {s}\n", .{ action, path, @errorName(err) });
     }
-    return err;
 }
 
 fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
@@ -189,7 +188,10 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     });
     try home_env_mod.refuseQpkHomeAsProject(allocator, ctx.cli_env.homeEnv());
     for (files) |f| {
-        project_init.checkTarget(allocator, fsopen.CWD, f.path, force) catch |err| return reportInitFile(f.path, "inspect", err);
+        project_init.checkTarget(allocator, fsopen.CWD, f.path, force) catch |err| {
+            printInitFileError(f.path, "inspect", err);
+            return err;
+        };
     }
     project_init.inspectGitignore(allocator, fsopen.CWD) catch |err| {
         std.debug.print("qpk init: failed to inspect '{s}': {s}\n", .{ project_init.GITIGNORE_FILE, @errorName(err) });
@@ -205,9 +207,9 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer gi_plan.deinit(allocator);
     for (files, 0..) |f, written| {
         project_init.writeProjectFile(allocator, fsopen.CWD, f, force) catch |err| {
-            const reported = reportInitFile(f.path, "write", err);
+            printInitFileError(f.path, "write", err);
             if (written > 0) std.debug.print("qpk init: {d} of {d} files are written. Solve the problem, then run it again with --force\n", .{ written, files.len });
-            return reported;
+            return err;
         };
     }
     for ([_][]const u8{
