@@ -4079,7 +4079,7 @@ test "quickserve+quicktok (#1668): tool_choice required and named function fail-
         // A named choice delivers the calls to that tool only, wherever a call to another tool stands.
         const right = "<tool_call>\n<function=get_weather>\n<parameter=city>Paris</parameter>\n</function>\n</tool_call>\n";
         const other = "<tool_call>\n<function=get_time>\n</function>\n</tool_call>\n";
-        const NamedRow = struct { reply: []const u8, reason: qe.Reason = .stop, calls: usize, finish: []const u8 };
+        const NamedRow = struct { reply: []const u8, reason: qe.Reason = .stop, calls: usize, finish: []const u8, content: []const u8 = "" };
         var bad: usize = 0;
         for ([_]NamedRow{
             .{ .reply = right ++ right, .calls = 2, .finish = "tool_calls" },
@@ -4088,6 +4088,7 @@ test "quickserve+quicktok (#1668): tool_choice required and named function fail-
             .{ .reply = right ++ other ++ right, .calls = 2, .finish = "tool_calls" },
             .{ .reply = right ++ other, .reason = .length, .calls = 1, .finish = "length" },
             .{ .reply = other, .reason = .length, .calls = 0, .finish = "length" },
+            .{ .reply = "Let me check.\n" ++ other, .reason = .length, .calls = 0, .finish = "length", .content = "Let me check." },
         }) |row| {
             const full = try std.fmt.allocPrint(gpa, "</think>\n{s}", .{row.reply});
             defer gpa.free(full);
@@ -4098,20 +4099,39 @@ test "quickserve+quicktok (#1668): tool_choice required and named function fail-
             st.emit_batches = batches;
             st.finish_reason = row.reason;
 
-            for ([_][]const u8{ body_named, body_named_s }, [_]bool{ false, true }) |body, stream| {
+            for ([_]bool{ false, true }) |stream| for ([_]bool{ true, false }) |parallel| {
+                const body = try std.fmt.allocPrint(
+                    gpa,
+                    "{{\"model\":\"qwen4-test\",\"stream\":{},\"parallel_tool_calls\":{},\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s},\"tool_choice\":{{\"type\":\"function\",\"function\":{{\"name\":\"get_weather\"}}}}}}",
+                    .{ stream, parallel, two_tools },
+                );
+                defer gpa.free(body);
                 var r = try postJson(gpa, io, port, "/v1/chat/completions", body);
                 defer r.deinit(gpa);
+                const calls = if (parallel) row.calls else @min(row.calls, 1);
                 const weather = std.mem.count(u8, r.body, "\"name\":\"get_weather\"");
-                const time = std.mem.count(u8, r.body, "\"name\":\"get_time\"");
                 const finish = try std.fmt.allocPrint(gpa, "\"finish_reason\":\"{s}\"", .{row.finish});
                 defer gpa.free(finish);
                 // Without a call the field is absent, not an empty list.
                 const has_field = std.mem.indexOf(u8, r.body, "\"tool_calls\":[") != null;
-                if (r.status == 200 and weather == row.calls and time == 0 and has_field == (row.calls > 0) and
+                // A stream can split a name between chunks, so the content is compared as a whole.
+                const content = if (r.status != 200) try gpa.dupe(u8, "") else if (stream) blk: {
+                    var sse = try collectToolChatSse(gpa, r.body);
+                    defer sse.deinit(gpa);
+                    break :blk try gpa.dupe(u8, sse.content);
+                } else blk: {
+                    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, r.body, .{});
+                    defer parsed.deinit();
+                    const text = parsed.value.object.get("choices").?.array.items[0].object.get("message").?.object.get("content").?;
+                    break :blk try gpa.dupe(u8, if (text == .string) text.string else "");
+                };
+                defer gpa.free(content);
+                if (r.status == 200 and weather == calls and has_field == (calls > 0) and
+                    std.mem.indexOf(u8, r.body, "get_time") == null and std.mem.eql(u8, content, row.content) and
                     std.mem.indexOf(u8, r.body, finish) != null) continue;
-                std.debug.print("named tool_choice (stream {}): status {d}, reply {s}, body {s}\n", .{ stream, r.status, row.reply, r.body });
+                std.debug.print("named tool_choice (stream {}, parallel {}): status {d}, reply {s}, body {s}\n", .{ stream, parallel, r.status, row.reply, r.body });
                 bad += 1;
-            }
+            };
         }
         try std.testing.expectEqual(@as(usize, 0), bad);
 
