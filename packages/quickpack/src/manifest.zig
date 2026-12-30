@@ -5265,6 +5265,19 @@ pub const Lockfile = struct {
         return self.legacy_version != null;
     }
 
+    /// Whether any section has a package with this name, or a slot with this name.
+    pub fn hasPackage(self: *const Lockfile, name: []const u8) bool {
+        for (self.sections.items) |*s| if (anyNamed(s.entries.items, name)) return true;
+        return anyNamed(self.entries.items, name);
+    }
+
+    fn anyNamed(entries: []const LockEntry, name: []const u8) bool {
+        for (entries) |*e| {
+            if (std.mem.eql(u8, e.name, name) or std.mem.eql(u8, packageBaseName(e.name), name)) return true;
+        }
+        return false;
+    }
+
     pub fn init(allocator: Allocator) Lockfile {
         return .{ .allocator = allocator };
     }

@@ -385,7 +385,7 @@ const Worker = struct {
             };
             const options = serve.engine_options_json orelse continue;
             // Another backend can have another library, with other options.
-            if (r.target.endpoint) |ep| if (!std.mem.eql(u8, ep, self.args.backend)) continue;
+            if (r.target.endpoint) |ep| if (!std.ascii.eqlIgnoreCase(ep, self.args.backend)) continue;
             const list = schema orelse continue;
             var why: qe.OptionsDiagnostic = .{};
             qe.validateOptionsJson(self.arena, list, options, &why) catch |err| {

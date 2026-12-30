@@ -27,7 +27,7 @@
 //!       only inside `src/`, and the root reaches it, or `build.zig` makes it the root of its own binary.
 //! - A5: Outside its tests, a file under `src/` imports only `src/`, the packages below the core (`CORE_DEPS`) and its own build hook
 //!       (`CORE_HOOKS`). Outside their tests, the `CORE_DEPS` import only each other and are of kind `lib`, so no import leads from the
-//!       core to a package that depends on it (#1644).
+//!       core to a package that depends on it. `src/` holds no Metal kernel source (`.metal`) outside `src/gpu_tests/` (#1644).
 
 const std = @import("std");
 const fsopen = @import("fsopen");
@@ -118,6 +118,7 @@ pub const PackageDepsError = error{
     BuildListFailed,
     StaleAllowlistEntry,
     UpwardCoreImport,
+    MetalSourceInCore,
     CoreDepNotLib,
     OutOfMemory,
 };
@@ -1527,8 +1528,8 @@ fn coreDepOf(core_deps: []const []const u8, path: []const u8) ?usize {
     return null;
 }
 
-/// The `.zig` files below `dir_rel`, without build scripts.
-fn collectZigFiles(a: std.mem.Allocator, dir_fd: fsopen.Fd, dir_rel: []const u8, out: *std.ArrayListUnmanaged([]u8)) !void {
+/// The files below `dir_rel` that end with `suffix`, without build scripts.
+fn collectFiles(a: std.mem.Allocator, dir_fd: fsopen.Fd, dir_rel: []const u8, suffix: []const u8, out: *std.ArrayListUnmanaged([]u8)) !void {
     var it = try fsopen.iterate(a, dir_fd);
     defer it.deinit();
     while (try it.next()) |ent| {
@@ -1538,8 +1539,8 @@ fn collectZigFiles(a: std.mem.Allocator, dir_fd: fsopen.Fd, dir_rel: []const u8,
             defer a.free(rel);
             var sub = try fsopen.openDirBeneath(a, dir_fd, ent.name);
             defer sub.close();
-            try collectZigFiles(a, sub.fd, rel, out);
-        } else if (ent.kind == .file and std.mem.endsWith(u8, ent.name, ".zig") and !std.mem.eql(u8, ent.name, "build.zig")) {
+            try collectFiles(a, sub.fd, rel, suffix, out);
+        } else if (ent.kind == .file and std.mem.endsWith(u8, ent.name, suffix) and !std.mem.eql(u8, ent.name, "build.zig")) {
             errdefer a.free(rel);
             try out.append(a, rel);
         } else a.free(rel);
@@ -1632,7 +1633,20 @@ fn checkCoreImports(
         {
             var dir = try fsopen.openDirBeneath(a, repo_fd, home);
             defer dir.close();
-            try collectZigFiles(a, dir.fd, home, &files);
+            try collectFiles(a, dir.fd, home, ".zig", &files);
+            if (hi == 0) {
+                var metal: std.ArrayListUnmanaged([]u8) = .empty;
+                defer {
+                    for (metal.items) |f| a.free(f);
+                    metal.deinit(a);
+                }
+                try collectFiles(a, dir.fd, home, ".metal", &metal);
+                for (metal.items) |file| {
+                    if (isUnder(file, CORE_GPU_TESTS)) continue;
+                    logFail(opts.quiet, "[package-deps-check] A5 FAIL {s}: Metal kernel source in the core; move it to the package that owns the kernel\n", .{file});
+                    recordErr(first_err, error.MetalSourceInCore);
+                }
+            }
         }
         for (files.items) |file| {
             if (isTestRelPath(file[home.len + 1 ..]) or isUnder(file, CORE_GPU_TESTS)) continue;
@@ -3160,6 +3174,8 @@ test "package-deps-check: A5 outside tests the core imports src/, CORE_DEPS and 
         },
         .{ .name = "stale row", .core_deps = &.{ "packages/fsopen", "packages/qsyaml", "packages/gone" }, .want = error.StaleAllowlistEntry },
         .{ .name = "row that imports no row", .core_deps = &.{"packages/fsopen"}, .want = error.UpwardCoreImport },
+        .{ .name = "Metal source", .file = .{ "repo/src/sub/k.metal", "" }, .want = error.MetalSourceInCore },
+        .{ .name = "Metal source of a core GPU test", .file = .{ "repo/src/gpu_tests/fixtures/k.metal", "" }, .want = null },
         .{ .name = "unknown import", .file = .{ "repo/src/u.zig", "const u = @import(\"nowhere\");\n" }, .want = error.UnknownZigImport },
     };
     for (cases) |c| {

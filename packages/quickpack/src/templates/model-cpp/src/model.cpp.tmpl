@@ -12,6 +12,8 @@
 #include <system_error>
 #include <vector>
 
+extern "C" const QsModelVtable* qs_model_vtable(); // as engine.zig calls it
+
 namespace {
 
 constexpr uint32_t vocab_size = 22; // must match model/tokenizer.json

@@ -56,6 +56,7 @@ pub const FetchError = error{
     RevNotCommit,
     DependencyVersionConflict,
     DuplicateDependency,
+    RegistryNameTaken,
     InvalidTransitiveManifest,
     InvalidAdapter,
     ReservedOutputKey,
@@ -1302,6 +1303,10 @@ pub const InstallOptions = struct {
     /// What the user can do if a dependency needs the signed release of a kept package with other files.
     /// How to take the signed files; null: a `qpk update` without a name.
     take_signed_files: ?[]const u8 = null,
+    /// New packages of the project whose address the registry gave for a plain name.
+    registry_names: []const []const u8 = &.{},
+    /// Internal: the walk only reads the graph (`lookForTakenNames`).
+    look_only: bool = false,
 
     fn lockedAdapter(self: *const InstallOptions) ?[]const u8 {
         return if (self.locked_entry) |e| e.adapter else null;
@@ -3642,6 +3647,68 @@ pub fn findMatchingRecord(
     return null;
 }
 
+/// The base identity under which `snapshot` holds the commit of the edge from `from` to `dep`: that of
+/// the lock entry which differs from `dep` only in its patches, otherwise `base_id`. A patch never
+/// chooses the commit, so everything that looks for a locked commit asks here first. The lock does not
+/// have the file that a patch replaces, so the identity of the old patches cannot be computed again.
+/// Instead, the entry must have the same name and source location.
+fn commitIdentity(
+    a: Allocator,
+    snapshot: *const manifest.Lockfile,
+    dep: *const manifest.DepSpec,
+    base_id: []const u8,
+    from: []const u8,
+) FetchError![]const u8 {
+    var location: ?[]u8 = null;
+    defer if (location) |l| a.free(l);
+    var found: ?[]const u8 = null;
+    for (snapshot.entries.items) |*e| {
+        const id = e.base_identity_sha256 orelse continue;
+        if (e.kind != dep.kind or e.source != dep.source or !e.hasRequester(from)) continue;
+        if (std.mem.eql(u8, id, base_id)) return base_id;
+        if (dep.patches.items.len == 0 and e.patches.items.len == 0) continue;
+        if (!std.mem.eql(u8, manifest.packageBaseName(e.name), dep.name) or !optStrEql(e.subdir, dep.subdir)) continue;
+        if (location == null) location = try depNormalizedLocationAlloc(a, dep);
+        if (std.mem.eql(u8, e.resolved, location.?)) found = id;
+    }
+    return found orelse base_id;
+}
+
+test "error-path: commitIdentity" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator) !void {
+            var edges = [_]manifest.LockEdge{.{ .from = @constCast("root:app"), .want = @constCast("head") }};
+            var patches = [_]manifest.LockedPatch{.{ .path = @constCast("fix.patch"), .sha256 = @constCast("") }};
+            var entries = [_]manifest.LockEntry{.{
+                .name = @constCast("demo"),
+                .kind = .lib,
+                .source = .github,
+                .resolved = @constCast("git+https://github.com/acme/demo.git"),
+                .base_identity_sha256 = @constCast("old"),
+                .patches = .fromOwnedSlice(&patches),
+                .sha256 = @constCast(""),
+                .edges = .fromOwnedSlice(&edges),
+            }};
+            const lock: manifest.Lockfile = .{ .allocator = a, .entries = .fromOwnedSlice(&entries) };
+            var dep: manifest.DepSpec = .{ .name = @constCast("demo"), .kind = .lib, .source = .github, .repo = @constCast("acme/demo") };
+
+            try std.testing.expectEqualStrings("old", try commitIdentity(a, &lock, &dep, "new", "root:app"));
+            try std.testing.expectEqualStrings("new", try commitIdentity(a, &lock, &dep, "new", "parent"));
+            dep.repo = @constCast("other/demo");
+            try std.testing.expectEqualStrings("new", try commitIdentity(a, &lock, &dep, "new", "root:app"));
+            dep.repo = @constCast("acme/demo");
+            dep.subdir = @constCast("packages/demo");
+            try std.testing.expectEqualStrings("new", try commitIdentity(a, &lock, &dep, "new", "root:app"));
+            dep.subdir = null;
+            // Without patches on either side, something else changed.
+            entries[0].patches = .empty;
+            try std.testing.expectEqualStrings("new", try commitIdentity(a, &lock, &dep, "new", "root:app"));
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
+}
+
 /// Where the bytes of a bound edge may come from (#1550). `bindEdge` decides; the fetch only reads it.
 pub const ByteSource = enum {
     /// The user, a manifest or the lock names the full commit.
@@ -3707,6 +3774,12 @@ fn refuseUnsignedSource(dep: *const manifest.DepSpec, slug: []const u8, ref: []c
         "qpk: refusing '{s}' from '{s}': '{s}' {s}\n  Pin the commit it points to now:  rev: {s}\n",
         .{ dep.name, slug, ref, reason, commit },
     );
+    if (dep.source == .github and dep.files.items.len == 0) {
+        const folder = dep.subdir orelse "";
+        std.debug.print("  On the command line:  {f} {s}{s}{s}@{s}\n", .{
+            process_scope.here(&.{.{ .id = .install }}).bare(), slug, if (folder.len > 0) "//" else "", folder, commit,
+        });
+    }
     return FetchError.UnsignedPublisherSource;
 }
 
@@ -3720,7 +3793,7 @@ fn resolvedByteSource(
 ) FetchError!ByteSource {
     const slug = publisherSlug(dep) orelse return .unsigned_allowed;
     if (!(tiers.publishers.contains(slug) catch |err| return mapReleaseFetchErr(err))) return .unsigned_allowed;
-    if (tag == null) return refuseUnsignedSource(dep, slug, ref, commit, "is not a signed release");
+    if (tag == null) return refuseUnsignedSource(dep, slug, ref, commit, "is not a signed release. qpk takes a package of this publisher from a signed release, or, while it has none, from a commit that you name");
     for (tiers.pins) |*pin| {
         const rev = pin.rev orelse continue;
         if (pin.version != null or !std.ascii.eqlIgnoreCase(rev, commit)) continue;
@@ -5471,7 +5544,8 @@ pub fn installDepWithOptions(
                             // even when Machine B picks a different prebuilt or Machine C falls back to source.
                             if (options.allow_resolution or options.locked_tag != null or options.locked_archive_sha256 != null) {
                                 resolved_tag = try allocator.dupe(u8, sel.tag);
-                                if (options.allow_resolution) {
+                                // A replay without a locked entry has new patches, so the locked kind may be wrong.
+                                if (options.allow_resolution or options.locked_entry == null) {
                                     // Derive `archive_kind` purely from lock policy (`--from-source` or
                                     // manifest patches/adapter), NEVER from whether this machine happened
                                     // to match a prebuilt, so locks written on Device A and Device C are
@@ -7265,7 +7339,7 @@ const GraphResolver = struct {
     fn slot(
         self: *GraphResolver,
         dep: *const manifest.DepSpec,
-        base_id: []const u8,
+        commit_id: []const u8,
         slot_key: [32]u8,
         requester: []const u8,
         want: []const u8,
@@ -7340,7 +7414,7 @@ const GraphResolver = struct {
             if (allow_res) {
                 // Restart Step 1: record the conflict, leave this edge unbound for the rest of
                 // the walk, and finish the walk so later pins are seen.
-                try self.recordConflict(dep, base_id, dep.name, requester, want);
+                try self.recordConflict(dep, commit_id, dep.name, requester, want);
                 return .conflict;
             }
             printVersionConflict(dep, occupant, requester, want);
@@ -7380,7 +7454,7 @@ const GraphResolver = struct {
     fn recordConflict(
         self: *GraphResolver,
         dep: *const manifest.DepSpec,
-        base_id: []const u8,
+        commit_id: []const u8,
         existing_slot: []const u8,
         requester: []const u8,
         want: []const u8,
@@ -7403,8 +7477,8 @@ const GraphResolver = struct {
                 .want = wn,
             });
         }
-        if (!self.conflict_groups.contains(base_id)) {
-            const g_dup = try a.dupe(u8, base_id);
+        if (!self.conflict_groups.contains(commit_id)) {
+            const g_dup = try a.dupe(u8, commit_id);
             errdefer a.free(g_dup);
             try self.conflict_groups.put(a, g_dup, {});
         }
@@ -7413,12 +7487,12 @@ const GraphResolver = struct {
     fn recordLiveEdge(
         self: *GraphResolver,
         dep: *const manifest.DepSpec,
-        base_id: []const u8,
+        commit_id: []const u8,
         requester_slot_key: [32]u8,
         bound: *const BoundEdge,
     ) FetchError!void {
         const a = self.allocator;
-        const g_dup = try a.dupe(u8, base_id);
+        const g_dup = try a.dupe(u8, commit_id);
         errdefer a.free(g_dup);
         const dn_dup = try a.dupe(u8, dep.name);
         errdefer a.free(dn_dup);
@@ -7452,7 +7526,7 @@ const GraphResolver = struct {
     fn collectPeersAlloc(
         self: *const GraphResolver,
         dep: *const manifest.DepSpec,
-        base_id: []const u8,
+        commit_id: []const u8,
     ) FetchError!std.ArrayListUnmanaged(semver.Range) {
         const a = self.allocator;
         var peers: std.ArrayListUnmanaged(semver.Range) = .empty;
@@ -7468,18 +7542,25 @@ const GraphResolver = struct {
                 const range = other.version orelse continue;
                 const other_base = try manifest.baseIdentitySha256(a, other);
                 defer a.free(other_base);
-                if (!std.mem.eql(u8, base_id, other_base)) continue;
+                const other_commit_id = try commitIdentity(a, &self.snapshot, other, other_base, frame.parent);
+                if (!std.mem.eql(u8, commit_id, other_commit_id)) continue;
                 // Peers are pending range edges of the group WITHOUT a matching snapshot record.
                 const other_want = try manifest.formatEdgeWantAlloc(a, other);
                 defer a.free(other_want);
-                if (!self.edgeUpdateSkipped(frame.parent, other_base, other_want)) {
-                    if (findMatchingRecord(a, &self.snapshot, other, other_base, frame.parent) != null) continue;
+                if (!self.edgeUpdateSkipped(frame.parent, other_commit_id, other_want)) {
+                    if (findMatchingRecord(a, &self.snapshot, other, other_commit_id, frame.parent) != null) continue;
                 }
                 try peers.ensureUnusedCapacity(a, 1);
                 peers.appendAssumeCapacity(semver.Range.parse(a, range) catch return FetchError.InvalidVersion);
             }
         }
         return peers;
+    }
+
+    /// True if a resolving walk puts new packages into the cache folder first. Otherwise they go straight
+    /// into the stage, and the folder holds at most a signed release that a kept package is compared with.
+    fn stagesInCache(self: *const GraphResolver) bool {
+        return !self.options.run_builds and self.options.request == null and self.options.install_weight == null;
     }
 
     fn ensureStagedCacheRoot(self: *GraphResolver) FetchError![]const u8 {
@@ -7612,6 +7693,28 @@ const GraphResolver = struct {
         }
     }
 
+    /// A plain name must mean one package. If another package brings a different one with the name that
+    /// the registry just gave a meaning, `qpk approve <name>` would not say which one it is for.
+    fn refuseTakenRegistryName(self: *const GraphResolver, dep: *const manifest.DepSpec, base_id: []const u8, requester: []const u8) FetchError!void {
+        const a = self.allocator;
+        for (self.options.registry_names) |name| {
+            if (!std.mem.eql(u8, name, dep.name)) continue;
+            const root = self.root_manifest.findDepConst(name) orelse continue;
+            const root_base = try manifest.baseIdentitySha256(a, root);
+            defer a.free(root_base);
+            if (std.mem.eql(u8, root_base, base_id)) continue;
+            const root_source = try root.formatSourceDisplayAlloc(a);
+            defer a.free(root_source);
+            const dep_source = try dep.formatSourceDisplayAlloc(a);
+            defer a.free(dep_source);
+            std.debug.print(
+                "qpk: the registry says that '{s}' is {s}, but '{s}' needs another package with this name: {s}\n  Nothing is changed. To have both, give the new one another name:  {f}\n",
+                .{ name, root_source, requester, dep_source, process_scope.here(&.{.{ .id = .add, .args = &.{ root_source, "--name", "<other-name>" } }}).bare() },
+            );
+            return FetchError.RegistryNameTaken;
+        }
+    }
+
     fn visitDep(
         self: *GraphResolver,
         dep: *const manifest.DepSpec,
@@ -7628,6 +7731,8 @@ const GraphResolver = struct {
             return;
         }
         if (is_transitive) try dep_manifest.checkDeclaredByPackage(dep, requester_from);
+        // Weights can be very large, and the install that follows downloads them.
+        if (self.options.look_only and dep.kind == .weight) return;
         if (dep.subdir) |sd| {
             if (!manifest.isSafeSubdir(sd)) return FetchError.InvalidSubdir;
         }
@@ -7638,22 +7743,25 @@ const GraphResolver = struct {
 
         const base_id = try manifest.baseIdentitySha256(a, dep);
         defer a.free(base_id);
+        // `base_id` stands for the content of the slot, `commit_id` for the choice of its commit.
+        const commit_id = try commitIdentity(a, &self.snapshot, dep, base_id, requester_from);
         const want = try manifest.formatEdgeWantAlloc(a, dep);
         defer a.free(want);
+        if (is_transitive) try self.refuseTakenRegistryName(dep, base_id, requester_from);
 
         const allow_res = self.options.allow_resolution and self.options.expected_fingerprint == null;
 
         // Gather tiers for single-owner `bindEdge` BEFORE `slot()` runs!
-        const ta_slice: []const []const u8 = if (self.tier_a.get(base_id)) |list| list.items else &.{};
-        const tc_slice: []const []const u8 = if (self.tier_c.get(base_id)) |list| list.items else &.{};
+        const ta_slice: []const []const u8 = if (self.tier_a.get(commit_id)) |list| list.items else &.{};
+        const tc_slice: []const []const u8 = if (self.tier_c.get(commit_id)) |list| list.items else &.{};
         var tb_list = if (allow_res and dep.version != null and (dep.source == .github or dep.source == .git))
-            try self.collectTierBAlloc(dep, base_id)
+            try self.collectTierBAlloc(dep, commit_id)
         else
             CommitList.empty;
         defer freeCommitList(a, &tb_list);
 
         var peers = if (allow_res and dep.version != null and (dep.source == .github or dep.source == .git))
-            try self.collectPeersAlloc(dep, base_id)
+            try self.collectPeersAlloc(dep, commit_id)
         else
             std.ArrayListUnmanaged(semver.Range).empty;
         defer {
@@ -7666,7 +7774,7 @@ const GraphResolver = struct {
             self.io,
             &self.snapshot,
             dep,
-            base_id,
+            commit_id,
             requester_from,
             allow_res,
             .{
@@ -7676,7 +7784,7 @@ const GraphResolver = struct {
                 .tier_b = tb_list.items,
                 .tier_c = tc_slice,
                 .peers = peers.items,
-                .update_skip = self.edgeUpdateSkipped(requester_from, base_id, want),
+                .update_skip = self.edgeUpdateSkipped(requester_from, commit_id, want),
                 .github_api_url = self.options.github_api_url,
                 .release_listings = self.releaseListings(),
             },
@@ -7704,11 +7812,11 @@ const GraphResolver = struct {
 
         // Record this edge as live for the current walk (even if `slot()` records a singleton conflict).
         if (allow_res) {
-            try self.recordLiveEdge(dep, base_id, requester_slot_key, &bound);
+            try self.recordLiveEdge(dep, commit_id, requester_slot_key, &bound);
             // Tier (c): bindings made in this run only, without a matching record.
             if (!bound.from_record) {
                 if (bound.commit) |c| {
-                    try addUniqueCommit(a, &self.tier_c, base_id, c);
+                    try addUniqueCommit(a, &self.tier_c, commit_id, c);
                 }
             }
         }
@@ -7722,7 +7830,7 @@ const GraphResolver = struct {
         }
         const need: SlotNeed = .of(dep, bound.source);
         var buf: [128]u8 = undefined;
-        const chosen = try self.slot(dep, base_id, slot_key, requester_from, want, is_transitive, &buf);
+        const chosen = try self.slot(dep, commit_id, slot_key, requester_from, want, is_transitive, &buf);
         const key: []const u8 = switch (chosen) {
             .use => |k| k,
             .conflict => return, // Restart Step 1: leave unbound, finish walk.
@@ -7794,7 +7902,7 @@ const GraphResolver = struct {
             return;
         }
 
-        const verb = if (self.options.allow_update) "updating" else "installing";
+        const verb = if (self.options.look_only) "reading" else if (self.options.allow_update) "updating" else "installing";
         if (dep.subdir) |sd| {
             std.debug.print("qpk: {s} [{s}] {s} ({s}, subdir={s}, endpoint={s}{s})...\n", .{
                 verb,
@@ -7816,7 +7924,7 @@ const GraphResolver = struct {
             });
         }
 
-        const use_walk_cache = allow_res and !self.options.run_builds and self.options.request == null and self.options.install_weight == null;
+        const use_walk_cache = allow_res and self.stagesInCache();
 
         // Extract locked `prepared_sha256` / `source_sha256` from the snapshot for the exact
         // same `(slot_key, kind, source)` so `installDepWithOptions` can reuse `store/src/`
@@ -7829,11 +7937,17 @@ const GraphResolver = struct {
         var locked_archive_kind: ?manifest.ArchiveKind = null;
         var locked_archive_sha: ?[]const u8 = null;
         var locked_built: ?bool = null;
+        // If the patches changed, only the release of the locked commit still holds: its tag and archive.
+        const same_patches = std.mem.eql(u8, commit_id, base_id);
+        const locked_key = manifest.slotKeyDigest(commit_id, bound.commit);
         if (!self.options.allow_update) {
             for (self.snapshot.entries.items) |*se| {
                 if (se.kind != dep.kind or se.source != dep.source) continue;
                 const sk = se.slotKey() orelse continue;
-                if (!std.mem.eql(u8, &sk, &slot_key)) continue;
+                if (!std.mem.eql(u8, &sk, &locked_key)) continue;
+                locked_tag = se.tag;
+                locked_archive_sha = se.archive_sha256;
+                if (!same_patches) break;
                 if (se.prepared_sha256) |pstr| {
                     if (std.mem.startsWith(u8, pstr, manifest.TREE_DIGEST_PREFIX)) {
                         const hex = pstr[manifest.TREE_DIGEST_PREFIX.len..];
@@ -7849,10 +7963,8 @@ const GraphResolver = struct {
                     locked_src = locked_prep;
                 }
                 locked_entry = se;
-                locked_tag = se.tag;
                 locked_archive_name = se.archive_name;
                 locked_archive_kind = se.archive_kind;
-                locked_archive_sha = se.archive_sha256;
                 locked_built = se.built;
                 break;
             }
@@ -8119,7 +8231,9 @@ const GraphResolver = struct {
         try node.appendRequirement(a, requester_from, want);
 
         const display_hex = if (manifest.parseTreeDigest(lock_ent.sha256, process_scope.get())) |td| td.hex else |_| lock_ent.sha256;
-        if (bound.tag) |t| {
+        if (self.options.look_only) {
+            // Nothing is installed.
+        } else if (bound.tag) |t| {
             std.debug.print("qpk: installed {s} ({s}) -> {s} (sha256={s})\n", .{
                 lock_ent.name,
                 t,
@@ -8390,9 +8504,39 @@ const GraphResolver = struct {
         return false;
     }
 
+    /// Names each dependency of the project whose commit is not the locked one any more, with its
+    /// patches that replace a whole file: they hide what the new version changed in that file.
+    fn reportMovedRoots(self: *const GraphResolver) void {
+        for (self.root_manifest.deps.items) |*dep| {
+            if (!dep.matchesEndpoint(self.active_endpoint)) continue;
+            const was = rootRecord(&self.snapshot, dep) orelse continue;
+            const now = rootRecord(&self.walk_lock, dep) orelse continue;
+            const old = was.entry.commit orelse continue;
+            const new = now.entry.commit orelse continue;
+            if (std.ascii.eqlIgnoreCase(old, new)) continue;
+            if (was.edge.tag != null and now.edge.tag != null) {
+                std.debug.print("qpk: {s} moves from {s} to {s}\n", .{ dep.name, was.edge.tag.?, now.edge.tag.? });
+            } else {
+                std.debug.print("qpk: {s} moves from commit {s} to {s}\n", .{ dep.name, old[0..@min(old.len, 12)], new[0..@min(new.len, 12)] });
+            }
+            for (dep.patches.items) |patch| if (patch.replace) |file| {
+                std.debug.print("  {s} still replaces {s}: compare it with that file in the new version\n", .{ patch.path, file });
+            };
+        }
+    }
+
+    fn rootRecord(lock: *const manifest.Lockfile, dep: *const manifest.DepSpec) ?MatchedRecord {
+        for (lock.entries.items) |*e| {
+            if (e.kind != dep.kind or !std.mem.eql(u8, manifest.packageBaseName(e.name), dep.name)) continue;
+            return .{ .slot_name = e.name, .entry = e, .edge = e.rootEdge() orelse continue };
+        }
+        return null;
+    }
+
     /// Materializes newly-installed slots from `staged_cache_root` into `options.store_root`
     /// after the winning resolution walk finishes cleanly.
     fn materializeWinningWalk(self: *GraphResolver) FetchError!void {
+        if (!self.stagesInCache()) return;
         const cache_root = self.staged_cache_root orelse return;
         const a = self.allocator;
         const cwd = std.Io.Dir.cwd();
@@ -8621,6 +8765,7 @@ const GraphResolver = struct {
             return .{ .escalate = true };
         }
 
+        self.reportMovedRoots();
         try self.materializeWinningWalk();
         out_lockfile.deinit();
         out_lockfile.* = self.walk_lock;
@@ -10963,6 +11108,33 @@ fn resetStageClean(a: Allocator, io: std.Io, stage: [:0]const u8, live_runtime: 
         });
 }
 
+/// Reads the whole graph into the folder `dir`, without weights, builds and questions, and refuses it
+/// when `GraphResolver.refuseTakenRegistryName` does. A partial install does not read the packages that
+/// it keeps, and an install builds the first packages before it has read the last ones.
+fn lookForTakenNames(
+    allocator: Allocator,
+    io: std.Io,
+    m: *const manifest.Manifest,
+    lockfile: *const manifest.Lockfile,
+    endpoint: []const u8,
+    dir: []const u8,
+    options: InstallOptions,
+) !void {
+    var looked = try lockfile.clone(allocator);
+    defer looked.deinit();
+    var opts = options;
+    opts.look_only = true;
+    opts.store_root = dir;
+    opts.run_builds = false;
+    opts.reuse_builds = false;
+    opts.prompt_approval = false;
+    opts.stage_receipt = null;
+    opts.any_ran_build = null;
+    if (opts.prebuilt_host) |*host| host.allow_tty_trust_prompt = false;
+    _ = try runGraphResolution(allocator, io, m, &looked, &.{}, &.{}, endpoint, opts);
+    try deleteRelTreeFsopen(allocator, dir);
+}
+
 /// Hashes the prior live store for rollback history. Returns `null` when the prior live
 /// store itself is unreadable or contains special files so a clean-walk install can replace
 /// a corrupt store without recording a broken rollback target.
@@ -11236,6 +11408,9 @@ pub fn installTransactional(
             working_lock.pruneUnvisited();
         }
         const upd_filter: []const []const u8 = if (opts.allow_update and options.remove_root == null and !is_weight_remove) filter else &.{};
+        if (options.registry_names.len > 0) {
+            try lookForTakenNames(allocator, io, m, &working_lock, endpoint, try childPath(a, slot, "look"), opts);
+        }
         const res = try runGraphResolution(allocator, io, m, &working_lock, effective_filter, upd_filter, endpoint, opts);
         const build_escalation = !did_full_walk and section_mode == .no_build and any_ran_build_flag;
         if (!res.escalate and !build_escalation) break :blk_run res.installed_count;
@@ -14255,6 +14430,56 @@ test "error-path: runParanoidScanWithWaivers" {
         }
     }.check, .{clean_rel});
     try std.testing.expect(runs >= 2);
+}
+
+test "error-path: lookForTakenNames" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    // `outer` needs an `inner` of its own, which a build must not reach.
+    for ([_][3][]const u8{
+        .{ "outer", "outer", "libs:\n  inner:\n    source: path\n    path: ../theirs\n" },
+        .{ "theirs", "inner", "entrypoints:\n  default:\n    library: out.txt\n    symbol: demo_init\n    build: \"false\"\n" },
+        .{ "ours", "inner", "" },
+    }) |pkg| {
+        const text = try std.fmt.allocPrint(gpa, "package:\n  name: {s}\n  version: 1.0.0\n  kind: lib\n  license: MIT\n{s}", .{ pkg[1], pkg[2] });
+        defer gpa.free(text);
+        const file = try std.fmt.allocPrint(gpa, "{s}/quickpack.yaml", .{pkg[0]});
+        defer gpa.free(file);
+        try tmp.dir.createDirPath(io, pkg[0]);
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = text });
+    }
+    const app = try std.fmt.allocPrint(gpa, "package:\n  name: app\nlibs:\n  outer:\n    source: path\n    path: {s}/outer\n  inner:\n    source: path\n    path: {s}/ours\n    endpoints: [metal]\n", .{ root, root });
+    defer gpa.free(app);
+    var m = try manifest.Manifest.parseFromYaml(gpa, app);
+    defer m.deinit();
+    const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/look", .{&tmp.sub_path});
+    defer gpa.free(dir);
+
+    var options: InstallOptions = .{
+        .target_triple = .{ .backend = "cpu", .os = "linux", .arch = "x86_64" },
+        .allow_resolution = true,
+        .run_builds = true,
+        .registry_names = &.{"inner"},
+    };
+    const lock = manifest.Lockfile.init(gpa);
+    // Each run copies a package, so only the shortest way to the refusal gets the faults.
+    const runs = try @import("qsgate").run(struct {
+        fn body(a: Allocator, io_h: std.Io, man: *const manifest.Manifest, lf: *const manifest.Lockfile, look_dir: []const u8, opts: InstallOptions) !void {
+            defer fsopen.deleteRelTreeBestEffort(std.testing.allocator, look_dir);
+            if (lookForTakenNames(a, io_h, man, lf, "cpu", look_dir, opts)) |_| return error.TestUnexpectedResult else |err| {
+                if (err != FetchError.RegistryNameTaken) return err;
+            }
+        }
+    }.body, .{ io, &m, &lock, dir, options });
+    try std.testing.expect(runs >= 2);
+
+    options.registry_names = &.{"outer"};
+    try lookForTakenNames(gpa, io, &m, &lock, "cpu", dir, options);
+    try std.testing.expect(statKindNoFollow(gpa, dir) == null);
 }
 
 test "error-path: hasPermit, completeGenerationDigest, reportOtherSections, detachWeight, pruneWeight, cloneStoreToStage, collectInstalledModelSlotNames, findRequiredWeightOwnerInModels, resolveDeclaredWeightForInstall" {
