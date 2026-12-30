@@ -20,7 +20,7 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
 
 | Command | Purpose |
 | --- | --- |
-| `qpk init [name] [--force]` | Initialize `quickpack.yaml` (defaults `name` to the current folder name; `--force` overwrites `quickpack.yaml` and updates `.gitignore`), `.gitignore` (Quickpack + Zig/OS/editor ignores; non-destructively merges missing Quickpack entries while preserving existing bytes, line endings, and file mode), and `.quickpack/{backends,plugins,bin}/` |
+| `qpk init [name] [--force] [--template <name>]`, `qpk init --list-templates` | Initialize `quickpack.yaml` (defaults `name` to the current folder name; `--force` overwrites `quickpack.yaml` and updates `.gitignore`), `.gitignore` (Quickpack + Zig/OS/editor ignores; non-destructively merges missing Quickpack entries while preserving existing bytes, line endings, and file mode), and `.quickpack/{backends,plugins,bin}/`. `--template model-zig` starts a model engine package ([authoring guide](https://github.com/quicksilver-ai/quicksilver/blob/main/docs/QUICKPACK-AUTHORING.md#model-engine-package-with-optional-weights--recipes-kind-model)); `--list-templates` lists the templates |
 | `qpk add backend:<name>[@ref\|^range]` | Add a modular Quicksilver GPU backend extension. qpk accepts only the shorthands that the [backend status](https://github.com/quicksilver-ai/quicksilver/blob/main/docs/ARCHITECTURE.md#backend-status) table marks "Yes", and refuses the others. The [QuickMetal README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/backends/quickmetal/README.md#which-revision-qpk-installs) owns the default revision of each `backend:<name>` without `@<ref>` |
 | `qpk add hf://<org>/<repo>[//subdir][@rev][#sha256=<hex>]` | Add Hugging Face model weights (prefer Safetensors / GGUF ONLY) |
 | `qpk add github:<owner>/<repo>[//subdir][@ref\|^range] [--subdir <p>] [--version <r>]` | Add a GitHub kernel plugin, backend, or monorepo subdir (supports SemVer ranges & sparse-checkout) |
@@ -43,6 +43,7 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
 | `qpk run <script> [-- args...]` | Run a `scripts:` entry with `pre<script>`/`post<script>` hooks and `.quickpack` + endpoint env injected |
 | `qpk skill [print\|install [--global\|--local]]` | Print or install this `quickpack` agent skill |
 | `qpk config get\|list`, `qpk config set\|unset [--local]` | Publisher signing settings `publish.signing_key` (an SSH key) and `publish.sign`; `set`/`unset` write user-global settings, or repo-local ones with `--local` |
+| `qpk key generate\|select\|list\|show\|export` | Make a key for signed releases, select the one that signs, and print fingerprints and public keys. It never replaces a key ([Signing](https://github.com/quicksilver-ai/quicksilver/blob/main/docs/QUICKPACK-AUTHORING.md#make-a-release-key)) |
 | `qpk trust add\|list\|remove` | Trusted third-party publisher SSH keys in `~/.config/qpk/allowed_signers`. **Never** add a key on its own word: a key in the same repository or release does not prove the publisher; compare its `SHA256:` fingerprint with an independent source |
 | `qpk remove <name>` / `qpk clean` | Remove a dependency and its command links, or wipe `.quickpack/` |
 
