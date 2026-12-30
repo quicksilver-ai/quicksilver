@@ -630,10 +630,12 @@ test "approval: what the machine gives a build is in the build key" {
     try other.putFmt(a, Machine.XCODE, "17B2 /X", .{});
     var keys: [3][64]u8 = undefined;
     for ([_]*const Machine{ &.{}, &one, &other }, &keys) |machine, *key| {
-        key.* = digestCommand("/bin", "p", .{ .shell = "make" }, "s", "p", "i", "cpu", "cpu/linux/x86_64", no_overlay, no_patches, machine);
+        key.* = digestCommand("/bin", "p", .{ .shell = "cd 'packages/part' && make" }, "s", "p", "i", "cpu", "cpu/linux/x86_64", no_overlay, no_patches, machine);
     }
     try std.testing.expect(!std.mem.eql(u8, &keys[0], &keys[1]));
     try std.testing.expect(!std.mem.eql(u8, &keys[1], &keys[2]));
+    // Another value here means that every approval is lost: then the version in the digest must change too.
+    try std.testing.expectEqualStrings("0f4d3683afa0a25361cf64a4f65b5638204dc0c980d2e43a6f169995de5f046b", &keys[1]);
 }
 
 test "error-path: ensureApproved" {

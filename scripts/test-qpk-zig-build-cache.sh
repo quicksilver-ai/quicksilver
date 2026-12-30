@@ -315,8 +315,9 @@ cd "$work/z5"
 [[ ! -e .quickpack/kernels/z5_consumer/zig-pkg ]]
 echo "PASS Z5: fetched Zig dep with relative .path sub-package builds cleanly and leaves no zig-pkg"
 
-# ── Z7a: what locks and approvals hold for a package in a subfolder does not change ──
-# The two pinned values are from the qpk before the build started in the subfolder.
+# ── Z7a: what a lock holds for a package in a subfolder does not change, and an approval names the whole command ──
+# The pinned value is from the qpk before the build started in the subfolder. The approval covers the machine, so
+# approval.zig pins its digest with fixed inputs.
 z7a_repo="$work/z7a/repo"
 mkdir -p "$z7a_repo/packages/part" "$work/z7a/app"
 printf '%s' "$mit_license" > "$z7a_repo/LICENSE"
@@ -362,20 +363,12 @@ z7a_qpk lock --endpoint cpu
 z7a_approved=$(z7a_qpk approve part --endpoint cpu 2>&1)
 z7a_line="cd 'packages/part' && mkdir -p out && echo built > out/part.txt"
 grep -Fq "$z7a_line" <<<"$z7a_approved"
-z7a_permit=$(sed -n 's/.* build cd .*(\([0-9a-f]\{64\}\))$/\1/p' <<<"$z7a_approved")
 z7a_prepared=$(sed -n 's/^ *prepared_sha256: *//p' quickpack.lock)
 z7a_want_prepared=sha256-tree-v2:0bb0179c860c08239f91ac60e2a4948cac343dd36a9617c91c34c6aac47b45d4
-z7a_want_permit=ccb0f8c8a40520388c42da1231f0bbb8d63c4a4334e3985f2e3802989e849a95
 if [[ $z7a_prepared != "$z7a_want_prepared" ]]; then
   echo "FAIL Z7a: the lock of a package in a subfolder changed: '$z7a_prepared'" >&2
-  z7a_failed=1
+  exit 1
 fi
-# The approval also covers the system.
-if [[ $(uname -sm) == "Darwin arm64" && $z7a_permit != "$z7a_want_permit" ]]; then
-  echo "FAIL Z7a: the approval of a package in a subfolder changed: '$z7a_permit'" >&2
-  z7a_failed=1
-fi
-[[ -z ${z7a_failed:-} ]] || exit 1
 z7a_qpk install --endpoint cpu
 cp quickpack.lock before.lock
 rm -rf .quickpack
@@ -383,7 +376,7 @@ z7a_qpk install --frozen --endpoint cpu
 cmp before.lock quickpack.lock
 z7a_qpk lock --endpoint cpu
 cmp before.lock quickpack.lock
-echo "PASS Z7a: the lock and the approval of a package in a subfolder stay the same"
+echo "PASS Z7a: the lock of a package in a subfolder stays the same, and its approval names the whole command"
 
 # ── Z7: a package in a subfolder of its repository builds in that folder and leaves no work folders ──
 z7_sub=packages/closure_lib
