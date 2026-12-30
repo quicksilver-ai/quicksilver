@@ -1157,7 +1157,7 @@ fn runSpeedGate(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8, b
     const N: usize = 12288;
     const K: usize = 2048;
     const n_blk = K / 256;
-    const ms_all = [_]usize{ 1, 2, 4, 8, 9, 12, 16, 17, 64, 512, 2048 };
+    const ms_all = [_]usize{ 1, 2, 4, 8, 9, 12, 16, 17, 64, 128, 256, 512, 2048 };
     const widths = [_]u8{ 4, 5, 6, 8 };
     const gemv_names = [_][:0]const u8{
         "qs_rdna_hint_gemv_b4_f32",
@@ -1363,10 +1363,9 @@ fn timeLaunch(
 /// Gate and up of the grouped MoE with the real shape, 16- against 32-row tiles. The rows are spread
 /// evenly over the experts; real routing is uneven, so the served choice needs a run with a real prompt.
 fn runMoeSpeedGate(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8, bump: *ArenaBump, max_m: usize) !void {
-    const E: usize = 256;
-    const N: usize = 1024;
+    const E = MOE_GATE_EXPERTS;
+    const N = MOE_GATE_N;
     const K: usize = 2048;
-    const n_blk = K / 256;
     std.debug.print("\n=== SPEED GATE: MoE gate+up [{d}, {d}, {d}], top 8, even routing ===\n", .{ E, N, K });
 
     var p_tiles = try ctx.dev.compileKernel(.hsaco, hsaco, "qs_rdna_hint_moe_tiles", .fast);
@@ -1374,44 +1373,116 @@ fn runMoeSpeedGate(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8
     for ([_]usize{ 4, 5 }) |bits| {
         for ([_]usize{ 64, 256, 512, 2048 }) |M| {
             if (M > max_m) continue;
-            const n_slots = M * 8;
-            const cnt = n_slots / E;
-            const einfo = try alloc.alloc(u32, 512);
-            defer alloc.free(einfo);
-            for (0..E) |e| {
-                einfo[e * 2 + 0] = @intCast(e * cnt);
-                einfo[e * 2 + 1] = @intCast(cnt);
-            }
-            const slot_tok = try alloc.alloc(u32, n_slots);
-            defer alloc.free(slot_tok);
-            for (slot_tok, 0..) |*t, s| t.* = @intCast(s * 7 % M);
-
+            const cnt = M * 8 / E;
             for (MOE_TILES) |tile| {
+                const t = try timeMoeGateUp(alloc, ctx, hsaco, bump, p_tiles, tile, bits, K, M);
+                const ops = 2.0 * @as(f64, @floatFromInt(M * 8 * N * K));
+                std.debug.print("  HINT{d} M={d:4} ({d:3} rows per expert), {d} rows per tile, _i8{s}: {d:7.1}us ({d:.2} TOPS), worklist {d:.1}us\n", .{ bits, M, cnt, tile.bm, tile.suffix, t.gemm_us, ops / t.gemm_us / 1.0e6, t.list_us });
+            }
+        }
+    }
+}
+
+const MOE_GATE_EXPERTS: usize = 256;
+const MOE_GATE_N: usize = 1024;
+
+/// Times the worklist kernel and one gate+up launch. `M` tokens, top 8, even routing.
+fn timeMoeGateUp(
+    alloc: std.mem.Allocator,
+    ctx: *qs.Context,
+    hsaco: []const u8,
+    bump: *ArenaBump,
+    p_tiles: qs.Pipeline,
+    tile: MoeTile,
+    bits: usize,
+    K: usize,
+    M: usize,
+) !struct { gemm_us: f64, list_us: f64 } {
+    const E = MOE_GATE_EXPERTS;
+    const N = MOE_GATE_N;
+    const n_blk = K / 256;
+    const n_slots = M * 8;
+    const cnt = n_slots / E;
+    var einfo: [E * 2]u32 = undefined;
+    for (0..E) |e| {
+        einfo[e * 2 + 0] = @intCast(e * cnt);
+        einfo[e * 2 + 1] = @intCast(cnt);
+    }
+    const slot_tok = try alloc.alloc(u32, n_slots);
+    defer alloc.free(slot_tok);
+    for (slot_tok, 0..) |*t, s| t.* = @intCast(s * 7 % M);
+
+    bump.reset();
+    const max_tiles = tile.maxTiles(E, n_slots);
+    const d_xq = try bump.alloc(M * K);
+    const d_xs = try bump.alloc(M * n_blk * 4);
+    const d_wq = try bump.alloc(E * N * n_blk * bits * 32);
+    const d_wm = try bump.alloc(E * N * n_blk * 16);
+    const d_ws = try bump.alloc(E * N * n_blk * 4);
+    const d_count = try bump.alloc(4);
+    const d_tiles = try bump.alloc(max_tiles * 16);
+    const d_y = try bump.alloc(n_slots * N * 4);
+    const d_ei = try bump.upload(ctx.queue, std.mem.sliceAsBytes(&einfo));
+    const d_slot = try bump.upload(ctx.queue, std.mem.sliceAsBytes(slot_tok));
+    const ticket = try validateHintTicket(bump.cap);
+
+    const tp: QsRdnaHintMoeTilesParams = .{ .n_experts = E, .bm = @intCast(tile.bm), .max_tiles = @intCast(max_tiles) };
+    const list_us = try timeLaunch(ctx, bump, ticket, p_tiles, &.{ d_ei, d_count, d_tiles }, tp, 1, 256);
+
+    var name_buf: [64]u8 = undefined;
+    const kname = try std.fmt.bufPrintSentinel(&name_buf, "qs_rdna_hint_moe_gu_wmma_b{d}_i8{s}", .{ bits, tile.suffix }, 0);
+    var pso = try ctx.dev.compileKernel(.hsaco, hsaco, kname, .fast);
+    defer pso.deinit();
+    const params: QsRdnaHintMoeWmmaParams = .{ .N = N, .K = @intCast(K), .max_tiles = @intCast(max_tiles) };
+    const gemm_us = try timeLaunch(ctx, bump, ticket, pso, &.{ d_xq, d_xs, d_wq, d_wm, d_ws, d_count, d_tiles, d_slot, d_y }, params, tile.groups(max_tiles, N), 128);
+    return .{ .gemm_us = gemm_us, .list_us = list_us };
+}
+
+/// Tests whether a power-of-two row stride makes the first read of the weights slow. A row of `K` codes
+/// is `K * bits / 8` bytes: 1024 for HINT4 and 2048 for HINT8 at `K = 2048`, never a power of two for
+/// the other cases here. Each case runs in both orders, so that a clock ramp shows as a difference
+/// between the passes.
+fn runStrideProbe(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8, bump: *ArenaBump) !void {
+    const Case = struct { bits: usize, K: usize };
+    const dense = [_]Case{
+        .{ .bits = 4, .K = 1792 }, .{ .bits = 4, .K = 2048 }, .{ .bits = 4, .K = 2304 },
+        .{ .bits = 5, .K = 1792 }, .{ .bits = 5, .K = 2048 }, .{ .bits = 5, .K = 2304 },
+        .{ .bits = 8, .K = 1792 }, .{ .bits = 8, .K = 2048 }, .{ .bits = 8, .K = 2304 },
+    };
+    var p_tiles = try ctx.dev.compileKernel(.hsaco, hsaco, "qs_rdna_hint_moe_tiles", .fast);
+    defer p_tiles.deinit();
+
+    for ([_]bool{ false, true }) |reverse| {
+        std.debug.print("\n=== STRIDE PROBE, {s} order: weights per ns ===\n", .{if (reverse) "reverse" else "forward"});
+        for (0..dense.len) |i| {
+            const c = dense[if (reverse) dense.len - 1 - i else i];
+            const N: usize = 12288;
+            const M: usize = 64;
+            const n_blk = c.K / 256;
+            for (DENSE_TILES) |tile| {
                 bump.reset();
-                const max_tiles = tile.maxTiles(E, n_slots);
-                const d_xq = try bump.alloc(M * K);
+                const d_xq = try bump.alloc(M * c.K);
                 const d_xs = try bump.alloc(M * n_blk * 4);
-                const d_wq = try bump.alloc(E * N * n_blk * bits * 32);
-                const d_wm = try bump.alloc(E * N * n_blk * 16);
-                const d_ws = try bump.alloc(E * N * n_blk * 4);
-                const d_count = try bump.alloc(4);
-                const d_tiles = try bump.alloc(max_tiles * 16);
-                const d_y = try bump.alloc(n_slots * N * 4);
-                const d_ei = try bump.upload(ctx.queue, std.mem.sliceAsBytes(einfo));
-                const d_slot = try bump.upload(ctx.queue, std.mem.sliceAsBytes(slot_tok));
+                const d_wq = try bump.alloc(N * n_blk * c.bits * 32);
+                const d_wm = try bump.alloc(N * n_blk * 16);
+                const d_ws = try bump.alloc(N * n_blk * 4);
+                const d_y = try bump.alloc(M * N * 4);
                 const ticket = try validateHintTicket(bump.cap);
-
-                const tp: QsRdnaHintMoeTilesParams = .{ .n_experts = E, .bm = @intCast(tile.bm), .max_tiles = @intCast(max_tiles) };
-                const list_us = try timeLaunch(ctx, bump, ticket, p_tiles, &.{ d_ei, d_count, d_tiles }, tp, 1, 256);
-
                 var name_buf: [64]u8 = undefined;
-                const kname = try std.fmt.bufPrintSentinel(&name_buf, "qs_rdna_hint_moe_gu_wmma_b{d}_i8{s}", .{ bits, tile.suffix }, 0);
+                const kname = try std.fmt.bufPrintSentinel(&name_buf, "qs_rdna_hint_gemm_wmma_b{d}_i8{s}", .{ c.bits, tile.suffix }, 0);
                 var pso = try ctx.dev.compileKernel(.hsaco, hsaco, kname, .fast);
                 defer pso.deinit();
-                const params: QsRdnaHintMoeWmmaParams = .{ .N = N, .K = K, .max_tiles = @intCast(max_tiles) };
-                const us = try timeLaunch(ctx, bump, ticket, pso, &.{ d_xq, d_xs, d_wq, d_wm, d_ws, d_count, d_tiles, d_slot, d_y }, params, tile.groups(max_tiles, N), 128);
-                const ops = 2.0 * @as(f64, @floatFromInt(n_slots * N * K));
-                std.debug.print("  HINT{d} M={d:4} ({d:3} rows per expert), {d} rows per tile, _i8{s}: {d:7.1}us ({d:.2} TOPS), worklist {d:.1}us\n", .{ bits, M, cnt, tile.bm, tile.suffix, us, ops / us / 1.0e6, list_us });
+                const params: QsRdnaHintWmmaParams = .{ .M = M, .N = N, .K = @intCast(c.K), .y_stride = N, .y_col_off = 0 };
+                const us = try timeLaunch(ctx, bump, ticket, pso, &.{ d_xq, d_xs, d_wq, d_wm, d_ws, d_y }, params, tile.groups(M, N), tile.threads());
+                std.debug.print("  dense HINT{d} K={d} (row {d:4} B) _i8{s}: {d:7.1}us, {d:6.1}\n", .{ c.bits, c.K, c.K * c.bits / 8, tile.suffix, us, @as(f64, @floatFromInt(N * c.K)) / us / 1.0e3 });
+            }
+        }
+        for (0..6) |i| { // the HINT4 and HINT5 cases
+            const c = dense[if (reverse) 5 - i else i];
+            for (MOE_TILES) |tile| {
+                const t = try timeMoeGateUp(alloc, ctx, hsaco, bump, p_tiles, tile, c.bits, c.K, 256);
+                const weights: f64 = @floatFromInt(MOE_GATE_EXPERTS * MOE_GATE_N * c.K);
+                std.debug.print("  MoE   HINT{d} K={d} (row {d:4} B) _i8{s}: {d:7.1}us, {d:6.1}\n", .{ c.bits, c.K, c.K * c.bits / 8, tile.suffix, t.gemm_us, weights / t.gemm_us / 1.0e3 });
             }
         }
     }
@@ -1422,16 +1493,19 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(alloc);
     defer alloc.free(args);
     if (args.len < 2) {
-        std.debug.print("usage: qs-rdna-hint-verify <hsaco_path> [--bench] [--max-m N]\n", .{});
+        std.debug.print("usage: qs-rdna-hint-verify <hsaco_path> [--bench] [--max-m N] [--stride-probe]\n", .{});
         std.process.exit(2);
     }
     const hsaco_path = args[1];
     var do_bench = false;
+    var do_stride_probe = false;
     var max_m: usize = 512;
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--bench")) {
             do_bench = true;
+        } else if (std.mem.eql(u8, args[i], "--stride-probe")) {
+            do_stride_probe = true;
         } else if (std.mem.eql(u8, args[i], "--max-m") and i + 1 < args.len) {
             i += 1;
             max_m = try std.fmt.parseInt(usize, args[i], 10);
@@ -1458,5 +1532,6 @@ pub fn main(init: std.process.Init) !void {
     if (do_bench) {
         try runSpeedGate(alloc, &ctx, hsaco, &bump, max_m);
     }
+    if (do_stride_probe) try runStrideProbe(alloc, &ctx, hsaco, &bump);
     std.debug.print("\nALL RDNA HINT2-8 HARDWARE GATES PASSED!\n", .{});
 }
