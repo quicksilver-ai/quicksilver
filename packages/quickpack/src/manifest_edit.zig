@@ -116,9 +116,9 @@ test "error-path: replacedAlloc" {
         fn body(a: Allocator) !void {
             var m = try Manifest.parseFromYaml(a, "package:\n  name: app\nlibs:\n  tool:\n    source: path\n    path: ../tool\n");
             defer m.deinit();
-            var same = try m.findDepConst("tool").?.clone(a);
-            defer same.deinit(a);
-            try std.testing.expect(try replacedAlloc(a, &m, &same) == null);
+            var unchanged = try m.findDepConst("tool").?.clone(a);
+            defer unchanged.deinit(a);
+            try std.testing.expect(try replacedAlloc(a, &m, &unchanged) == null);
             const other: DepSpec = .{ .name = @constCast("tool"), .source = .github, .repo = @constCast("acme/tool") };
             const was = (try replacedAlloc(a, &m, &other)).?;
             defer a.free(was);
