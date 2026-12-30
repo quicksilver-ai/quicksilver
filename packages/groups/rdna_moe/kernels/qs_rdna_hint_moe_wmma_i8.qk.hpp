@@ -22,7 +22,7 @@
 // AMDGPU compile requirement: `-fdenormal-fp-math=ieee` (`float_denorm_mode_16_64 == 3`).
 
 #include "qs_kernel.h"
-#include "qs_hint_v2_decode.qkh.hpp"
+#include "qs_rdna_hint_wmma.h"
 
 struct QsRdnaHintMoeWmmaParams {
     qs_u32 N;
@@ -40,154 +40,16 @@ struct QsRdnaHintMoeTilesParams {
 };
 QS_STATIC_ASSERT(sizeof(QsRdnaHintMoeTilesParams) == 16, "");
 
-#if defined(__HIP__) && defined(__AMDGCN__)
+#if defined(QS_RDNA_WMMA_I8)
 
 namespace qs_rdna_moe_wmma {
 
-typedef int qs_v2i __attribute__((ext_vector_type(2)));
-typedef int qs_v4i __attribute__((ext_vector_type(4)));
-typedef int qs_v8i __attribute__((ext_vector_type(8)));
+using namespace qs_rdna_wmma;
 
-static constexpr qs_u32 kBN = 64u;   // columns of the output tile
-static constexpr qs_u32 kSubs = 16u; // groups of 16 values in a row of 256
-// LDS words per tile row of 256 int8 values. The extra word keeps the rows off the same LDS bank.
-static constexpr qs_u32 kLdsRowU32 = 65u;
-
-QS_FUNC QS_FORCEINLINE qs_v8i wmma_step_16x16x16(
-    const qs_u32* lds_a,
-    const qs_u32* lds_b,
-    qs_u32 m0,
-    qs_u32 n0,
-    qs_u32 k0_u32,
-    qs_u32 lane,
-    qs_v8i acc
-) {
-    const qs_u32 l16 = lane & 15u;
-    const qs_u32 hi = lane >> 4u;
-#if defined(__gfx1201__)
-    const qs_u32 a_base = (m0 + l16) * kLdsRowU32 + k0_u32 + hi * 2u;
-    const qs_u32 b_base = (n0 + l16) * kLdsRowU32 + k0_u32 + hi * 2u;
-    qs_v2i va = { (int)lds_a[a_base + 0u], (int)lds_a[a_base + 1u] };
-    qs_v2i vb = { (int)lds_b[b_base + 0u], (int)lds_b[b_base + 1u] };
-    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, va, true, vb, acc, false);
-#else
-    (void)hi;
-    const qs_u32 a_base = (m0 + l16) * kLdsRowU32 + k0_u32;
-    const qs_u32 b_base = (n0 + l16) * kLdsRowU32 + k0_u32;
-    qs_v4i va = {
-        (int)lds_a[a_base + 0u], (int)lds_a[a_base + 1u],
-        (int)lds_a[a_base + 2u], (int)lds_a[a_base + 3u]
-    };
-    qs_v4i vb = {
-        (int)lds_b[b_base + 0u], (int)lds_b[b_base + 1u],
-        (int)lds_b[b_base + 2u], (int)lds_b[b_base + 3u]
-    };
-    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, va, true, vb, acc, false);
-#endif
-}
-
-QS_FUNC QS_FORCEINLINE qs_u32 wmma_row_of(qs_u32 hi, qs_u32 elem) {
-#if defined(__gfx1201__)
-    return hi * 8u + elem;
-#else
-    return elem * 2u + hi;
-#endif
-}
-
-template <qs_u32 Bits>
-QS_FUNC QS_FORCEINLINE qs_u64 row_bytes_codes(qs_u32 K) {
-    return (qs_u64)(K >> 8u) * (qs_u64)((Bits == 8u) ? 256u : (Bits * 32u));
-}
-
-template <qs_u32 Bits>
-QS_FUNC QS_FORCEINLINE qs_u64 row_bytes_mscales(qs_u32 K) {
-    return (Bits == 8u) ? 0ull : ((qs_u64)(K >> 8u) * (qs_u64)((Bits == 2u) ? 20u : 16u));
-}
-
-template <qs_u32 Bits>
-struct LoadExpB16 {
-    static QS_DEVICE QS_FORCEINLINE void run(
-        qs_u32* lds_b,
-        qs_u32 dst,
-        QS_GLOBAL_CONST_PTR(qs_u8) w_q_exp,
-        QS_GLOBAL_CONST_PTR(qs_u8) w_ms_exp,
-        qs_u32 gn,
-        qs_u64 c_stride,
-        qs_u64 m_stride,
-        qs_u32 g,
-        qs_u32 sub_in_256
-    ) {
-        const qs_u64 c_off = (qs_u64)gn * c_stride + (qs_u64)g * (qs_u64)(Bits * 32u);
-        const qs_u64 m_off = (qs_u64)gn * m_stride + (qs_u64)g * (qs_u64)((Bits == 2u) ? 20u : 16u);
-        qs_u32 p4[4];
-        qs_hint_v2::unpack16_i8<Bits>(w_q_exp + c_off, w_ms_exp + m_off, sub_in_256, p4);
-        lds_b[dst + 0u] = p4[0];
-        lds_b[dst + 1u] = p4[1];
-        lds_b[dst + 2u] = p4[2];
-        lds_b[dst + 3u] = p4[3];
-    }
-};
-
-template <>
-struct LoadExpB16<8u> {
-    static QS_DEVICE QS_FORCEINLINE void run(
-        qs_u32* lds_b,
-        qs_u32 dst,
-        QS_GLOBAL_CONST_PTR(qs_u8) w_q_exp,
-        QS_GLOBAL_CONST_PTR(qs_u8) w_ms_exp,
-        qs_u32 gn,
-        qs_u64 c_stride,
-        qs_u64 m_stride,
-        qs_u32 g,
-        qs_u32 sub_in_256
-    ) {
-        (void)w_ms_exp;
-        (void)m_stride;
-        QS_GLOBAL_CONST_PTR(qs_u32) src = (QS_GLOBAL_CONST_PTR(qs_u32))(
-            w_q_exp + (qs_u64)gn * c_stride + (qs_u64)g * 256ull + (qs_u64)sub_in_256 * 16ull
-        );
-        lds_b[dst + 0u] = src[0];
-        lds_b[dst + 1u] = src[1];
-        lds_b[dst + 2u] = src[2];
-        lds_b[dst + 3u] = src[3];
-    }
-};
-
-// Loads the weights `[tile_n .. tile_n + kBN - 1, g*256 .. g*256 + 255]`, 16 per thread and pass.
-template <qs_u32 Bits>
-QS_FUNC QS_FORCEINLINE void load_expert_b_tile(
-    qs_u32* lds_b,
-    QS_GLOBAL_CONST_PTR(qs_u8) w_q_exp,
-    QS_GLOBAL_CONST_PTR(qs_u8) w_ms_exp,
-    qs_u32 tile_n,
-    qs_u32 N,
-    qs_u32 K,
-    qs_u32 g,
-    qs_u32 tid
-) {
-    constexpr qs_u32 kRowsPerPass = 128u / kSubs;
-    const qs_u64 c_stride = row_bytes_codes<Bits>(K);
-    const qs_u64 m_stride = row_bytes_mscales<Bits>(K);
-    const qs_u32 sub = tid % kSubs;
-    const qs_u32 r0 = tid / kSubs;
-
-#if defined(__clang__)
-#pragma clang loop unroll(full)
-#endif
-    for (qs_u32 pass = 0u; pass < kBN / kRowsPerPass; ++pass) {
-        const qs_u32 lr = r0 + pass * kRowsPerPass;
-        const qs_u32 gn = tile_n + lr;
-        const qs_u32 dst = lr * kLdsRowU32 + sub * 4u;
-        if (gn < N) {
-            LoadExpB16<Bits>::run(lds_b, dst, w_q_exp, w_ms_exp, gn, c_stride, m_stride, g, sub);
-        } else {
-            lds_b[dst + 0u] = 0u;
-            lds_b[dst + 1u] = 0u;
-            lds_b[dst + 2u] = 0u;
-            lds_b[dst + 3u] = 0u;
-        }
-    }
-}
+static constexpr qs_u32 kBN = 64u;       // columns of the output tile
+static constexpr qs_u32 kSubs = 16u;     // groups of 16 values in a row of 256
+static constexpr qs_u32 kThreads = 128u; // 4 waves
+static constexpr qs_u32 kLdsRowU32 = LdsRow<256u>::kU32;
 
 // `GatherBySlotTok == true`  -> Stage 1 (`gate_up_proj`): reads `x_q[slot_tok[row0 + r]]`, writes `y_out[row0 + r, n]`.
 // `GatherBySlotTok == false` -> Stage 2 (`down_proj`): reads contiguous `x_q[row0 + r]`, scales by `slot_w[row0 + r]`,
@@ -210,7 +72,7 @@ QS_FUNC QS_FORCEINLINE void moe_wmma_i8_body(
     qs_u32 tid
 ) {
     constexpr qs_u32 TM = BM / 16u;
-    constexpr qs_u32 kPassesA = BM * kSubs / 128u; // groups of 16 activations per thread
+    constexpr qs_u32 kPassesA = BM * kSubs / kThreads; // groups of 16 activations per thread
     QS_STATIC_ASSERT(BM == 16u || BM == 32u, "a wave holds 1 or 2 WMMA tiles");
 
     const qs_u32 n_tiles = (p.N + kBN - 1u) / kBN;
@@ -273,7 +135,7 @@ QS_FUNC QS_FORCEINLINE void moe_wmma_i8_body(
 #pragma clang loop unroll(full)
 #endif
         for (qs_u32 pass = 0u; pass < kPassesA; ++pass) {
-            const qs_u32 group = tid + pass * 128u;
+            const qs_u32 group = tid + pass * kThreads;
             const qs_u32 lr = group / kSubs;
             const qs_u32 sub = group % kSubs;
             const qs_u32 dst = lr * kLdsRowU32 + sub * 4u;
@@ -295,7 +157,7 @@ QS_FUNC QS_FORCEINLINE void moe_wmma_i8_body(
             }
         }
 
-        load_expert_b_tile<Bits>(lds_b, w_q_exp, w_ms_exp, tile_n, p.N, p.K, g, tid);
+        load_b_tile<Bits, kBN, 256u, kThreads>(lds_b, w_q_exp, w_ms_exp, tile_n, p.N, p.K, g, 0u, tid);
         QS_BARRIER_TG();
 
         // Only 64 columns are unrolled, so that the operands of a whole block do not fill the registers.
@@ -309,7 +171,7 @@ QS_FUNC QS_FORCEINLINE void moe_wmma_i8_body(
 #pragma clang loop unroll(full)
 #endif
                 for (qs_u32 ks = 0u; ks < 4u; ++ks) {
-                    c[mt] = wmma_step_16x16x16(lds_a, lds_b, mt * 16u, wn, k64 * 16u + ks * 4u, lane, c[mt]);
+                    c[mt] = wmma_step_16x16x16<256u>(lds_a, lds_b, mt * 16u, wn, k64 * 16u + ks * 4u, lane, c[mt]);
                 }
             }
         }
@@ -436,4 +298,4 @@ QS_DEFINE_MOE_WMMA_KERNELS(6, _i8_t32_k256, 32)
 QS_DEFINE_MOE_WMMA_KERNELS(8, _i8_t32_k256, 32)
 #undef QS_DEFINE_MOE_WMMA_KERNELS
 
-#endif // __HIP__ && __AMDGCN__
+#endif // QS_RDNA_WMMA_I8

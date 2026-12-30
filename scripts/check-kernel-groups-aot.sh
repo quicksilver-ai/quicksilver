@@ -87,6 +87,7 @@ done
 
 RAW_COMMON_INC_DIR="${ROOT_DIR}/packages/groups/common/include"
 FUSION_HDR_INC_DIR="${ROOT_DIR}/packages/groups/fusion/kernels"
+FORMATS_HDR_INC_DIR="${ROOT_DIR}/packages/groups/formats/kernels"
 ZIG_BIN="${ZIG_BIN:-zig}"
 CLANG_BIN="${CLANG_BIN:-clang++}"
 
@@ -1520,7 +1521,7 @@ else
                     --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
                     -cuid=0000000000000000 \
                     -std=c++14 -O2 ${PORTABLE_MM_FLAGS[@]+"${PORTABLE_MM_FLAGS[@]}"} \
-                    -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$HSACO_OUT"
+                    -I"$INC_DIR" -I"$KDIR" -I"$FORMATS_HDR_INC_DIR" "$KSRC" -o "$HSACO_OUT"
                 test -s "$HSACO_OUT"
                 HSACO_SHA="$(sha256sum "$HSACO_OUT" | awk '{print $1}')"
                 echo "[kg-aot] compiled target=amdgpu_hsaco arch=${ARCH}_${TAG} kernel=${KTAG} math_mode=${KMM} sha256=${HSACO_SHA}"
@@ -1532,7 +1533,7 @@ else
                 "$CLANG_BIN" -x hip --offload-arch="$ARCH" -mcode-object-version=6 ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
                     --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
                     -std=c++14 -O2 -gline-tables-only ${PORTABLE_MM_FLAGS[@]+"${PORTABLE_MM_FLAGS[@]}"} \
-                    -S -emit-llvm -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$LL_HIP_O2"
+                    -S -emit-llvm -I"$INC_DIR" -I"$KDIR" -I"$FORMATS_HDR_INC_DIR" "$KSRC" -o "$LL_HIP_O2"
                 test -s "$LL_HIP_O2"
             done
             IFS="$OLD_IFS"
