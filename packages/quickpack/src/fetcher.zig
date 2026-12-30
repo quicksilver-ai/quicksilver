@@ -12339,7 +12339,9 @@ test "error-path: fetchRef, checkoutIds, missingIds, fetchContent" {
     defer gpa.free(before);
     try std.testing.expectEqual(@as(usize, 2), before.len);
     const runs = try qsgate.run(struct {
-        fn body(a: Allocator, io_h: std.Io, dir: []const u8, text: []const u8) !void {
+        fn body(a: Allocator, io_h: std.Io, dir: []const u8, text: []const u8, tmp_dir: std.Io.Dir) !void {
+            // Git that qpk ended in the run before leaves its lock. An install throws the folder away.
+            tmp_dir.deleteFile(io_h, "stage/.git/shallow.lock") catch |err| if (err != error.FileNotFound) return err;
             const parent = parentDirOf(dir);
             _ = try fetchRef(a, io_h, dir, parent, "src", "main", .{});
             var some = try checkoutIds(a, text, &.{"a/b/x"});
@@ -12347,7 +12349,7 @@ test "error-path: fetchRef, checkoutIds, missingIds, fetchContent" {
             a.free(try missingIds(a, io_h, dir, parent, &some, .{}));
             try fetchContent(a, io_h, dir, parent, "src", text, &.{"a/b/x"}, .{});
         }
-    }.body, .{ io, stage, listing });
+    }.body, .{ io, stage, listing, tmp.dir });
     try std.testing.expect(runs >= 2);
     const after = try missingIds(gpa, io, stage, root, &ids, .{});
     defer gpa.free(after);
