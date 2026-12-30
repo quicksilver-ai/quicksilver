@@ -71,7 +71,7 @@ zig build
 qsrv --engine ./zig-out/lib/libmy_model.dylib --model ./model
 ```
 
-On Linux the library ends in `.so`. The first `zig build` downloads Quicksilver, about 10 MB. The new model repeats the prompt, and its small tokenizer knows only the text `Hello` and a few letters. Replace the functions in `src/model.zig` with your model. `qsrv check-abi --engine <library>` checks the library without weights.
+On Linux the library ends in `.so`. The first `zig build` downloads Quicksilver, about 10 MB. The new model repeats the prompt, and its small tokenizer knows only the text `Hello` and a few letters. Replace the functions in `src/model.zig` with your model. To write it in C or C++, use `model-c` or `model-cpp`; the file is then `src/model.c` or `src/model.cpp`. `qsrv check-abi --engine <library>` checks the library without weights.
 
 A complete manifest has more parts:
 

@@ -1,0 +1,42 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const quicksilver = b.dependency("quicksilver", .{
+        .target = target,
+        .optimize = optimize,
+        // This model has no GPU code. Remove this line when you add some.
+        .@"precompile-metal" = false,
+    });
+
+    const library = b.addLibrary(.{
+        .name = "@IDENT@",
+        .linkage = .dynamic,
+        .root_module = modelModule(b, quicksilver, "src/engine.zig", target, optimize),
+    });
+    library.link_z_defs = true; // on Linux too, a missing function stops the build
+    b.installArtifact(library);
+
+    const tests = b.addTest(.{ .root_module = modelModule(b, quicksilver, "src/test.zig", target, optimize) });
+    b.step("test", "Test the model").dependOn(&b.addRunArtifact(tests).step);
+}
+
+fn modelModule(
+    b: *std.Build,
+    quicksilver: *std.Build.Dependency,
+    root: []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Module {
+    const module = b.createModule(.{
+        .root_source_file = b.path(root),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quickengine", .module = quicksilver.module("quickengine") }},
+    });
+    module.addIncludePath(quicksilver.path("packages/quickengine/include"));
+    module.addCSourceFile(.{ .file = b.path("src/model.c"), .flags = &.{ "-std=c11", "-Wall" } });
+    return module;
+}

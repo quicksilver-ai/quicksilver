@@ -3,6 +3,7 @@
 """`qpk init --template` (#2145) through the real program.
 
 - Every listed template makes a package that builds against this repository and passes its own test.
+- Without `qs_model_vtable` in the C or C++ file, the build fails and names it.
 - With a qsrv: `qsrv check-abi` accepts the library, and a server answers with the prompt.
 - A file or link in the way stops it before anything is written.
 
@@ -69,7 +70,7 @@ class InitTemplate(unittest.TestCase):
         return [line.split()[0] for line in listed.stdout.splitlines()]
 
     def test_list_writes_nothing(self):
-        self.assertEqual(self.templates(), ["model-zig"])
+        self.assertEqual(self.templates(), ["model-zig", "model-c", "model-cpp"])
         self.assertEqual(snapshot(self.work), {})
 
     def test_unknown_template(self):
@@ -127,7 +128,9 @@ class InitTemplate(unittest.TestCase):
         # The caller's global cache: with the new HOME, Zig would build everything again.
         env["ZIG_GLOBAL_CACHE_DIR"] = os.environ.get("ZIG_GLOBAL_CACHE_DIR") or str(pathlib.Path.home() / ".cache/zig")
         for template in self.templates():
-            for name, ident in IDENTS.items():
+            # The names go through the same code for every template.
+            for name in IDENTS if template == "model-zig" else ("my-model",):
+                ident = IDENTS[name]
                 with self.subTest(template=template, name=name):
                     self.work = self.top / f"{template}-{name}"
                     self.work.mkdir()
@@ -142,6 +145,17 @@ class InitTemplate(unittest.TestCase):
                     if QSRV and template.startswith("model-") and name == "my-model":
                         self.check_abi(library)
                         self.serve(library)
+                    source = {"model-c": "src/model.c", "model-cpp": "src/model.cpp"}.get(template)
+                    if source:
+                        self.missing_function_stops_the_build(self.work / source, env)
+
+    def missing_function_stops_the_build(self, source, env):
+        text = source.read_text()
+        self.assertEqual(text.count("qs_model_vtable("), 1)
+        source.write_text(text.replace("qs_model_vtable(", "another_name("))
+        built = self.run_in(self.work, "zig", "build", env=env)
+        self.assertNotEqual(built.returncode, 0)
+        self.assertIn("qs_model_vtable", built.stderr)
 
     def check_abi(self, library):
         done = self.run_in(self.work, QSRV, "check-abi", "--engine", f"./{library}", "--json")
