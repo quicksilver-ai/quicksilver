@@ -171,11 +171,14 @@ flowchart LR
     quickserve --> fsopen
     quickserve --> qsyaml
     quickserve --> qsenv
+    quickserve --> qsgate
+    quickserve --> quickcache
     quickserve --> quickterm
     quickserve --> quickplan
+    quickserve --> quicktok
     quickserve -.-> quickengine
     quickserve -.-> quickstream
-    quickserve -.-> quicktok
+    quickserve -.-> quickformats
     quickpack --> quickdevice
     quickpack --> fsopen
     quickpack --> qsyaml
@@ -189,6 +192,8 @@ flowchart LR
     quickengine --> qslifecycle
     quickengine --> fsopen
     quickengine --> quickplan
+    quickengine --> qsyaml
+    quickengine --> quickcache
     quickbatch --> quickcache
     quickbatch --> quickplan
     quickbatch --> quickdevice
@@ -198,6 +203,8 @@ flowchart LR
     quickdraft --> qslifecycle
     quickstream --> fsopen
     quicktok -.-> fsopen
+    quicktok -.-> qsyaml
+    quicktok -.-> quickformats
     qsyaml --> qsgate
 ```
 
