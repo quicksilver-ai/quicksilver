@@ -1,7 +1,7 @@
 name: Release Quickpack
 # Builds, tests and prepares the releases of two packages, quickpack (qpk-v*) and quickserve (qsrv-v*), from
 # one commit. It has no signing key and publishes nothing: a maintainer signs and publishes the prepared files
-# of a manual run on main with scripts/publish-prepared-release.sh.
+# of a manual run on main with scripts/publish-qpk-release.sh.
 "on":
   push:
     branches: [main]
@@ -309,7 +309,7 @@ jobs:
           mv "$RUNNER_TEMP/qsrv-dist" "$RUNNER_TEMP/prepared/quickserve/dist"
           mv "$RUNNER_TEMP/quickpack-args.txt" "$RUNNER_TEMP/prepared/quickpack/publish-args.txt"
           mv "$RUNNER_TEMP/quickserve-args.txt" "$RUNNER_TEMP/prepared/quickserve/publish-args.txt"
-      # The files that scripts/publish-prepared-release.sh signs and publishes.
+      # The files that scripts/publish-qpk-release.sh signs and publishes.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: prepared-quickpack

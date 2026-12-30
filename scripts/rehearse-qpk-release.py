@@ -4,8 +4,8 @@
 
 Runs inside an ephemeral temp directory with zero writes to the repository, zero
 contact with github.com/origin, zero real tags, zero GitHub Releases, and zero
-uploaded artifacts. All ephemeral keys (RSA signing keypair + ED25519 SSH tag key)
-are created inside the temp directory and deleted in `finally`.
+uploaded artifacts. All ephemeral keys (one signs the release, one the tag) are
+created inside the temp directory and deleted in `finally`.
 """
 
 from __future__ import annotations
@@ -337,7 +337,7 @@ def mirror_tokenizer(repo: str, work: str) -> dict[str, str]:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", required=True, help="Checked-out repository root")
-    parser.add_argument("--publish-args", required=True, help="File from prepare-qpk-release.sh --publish-args, without release.pem")
+    parser.add_argument("--publish-args", required=True, help="File from prepare-qpk-release.sh --publish-args")
     parser.add_argument("--qpk", required=True, help="Path to freshly packaged host qpk binary")
     parser.add_argument("--target", required=True, choices=["linux-x86_64", "linux-arm64", "darwin-arm64"])
     args = parser.parse_args()
@@ -355,7 +355,6 @@ def main():
         values[flag].append(value)
     (package,), (src_archive,) = values["--package"], values["--source-archive"]
     prepared = {os.path.basename(p): p for p in [src_archive, *values["--asset"]]}
-    assert "release.pem" not in prepared, "a rehearsal signs with its own key"
     for p in prepared.values():
         assert os.path.isfile(p) and os.path.getsize(p) > 0, f"missing prepared asset: {p}"
 
@@ -368,15 +367,11 @@ def main():
     try:
         # 1. Generate ephemeral keys inside temp dir (never written to repo or uploaded).
         ssh_key = os.path.join(work, "id_ed25519")
-        run_cmd(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", ssh_key])
-
-        sign_priv = os.path.join(work, "ephemeral-sign.pem")
-        rel_pem = os.path.join(work, "release.pem")
-        run_cmd(["openssl", "genrsa", "-out", sign_priv, "2048"])
-        os.chmod(sign_priv, 0o600)
-        run_cmd(["openssl", "rsa", "-in", sign_priv, "-pubout", "-out", rel_pem])
-        pub_der = subprocess.check_output(["openssl", "pkey", "-pubin", "-in", rel_pem, "-outform", "DER"])
-        pub_sha = hashlib.sha256(pub_der).hexdigest()
+        sign_key = os.path.join(work, "ephemeral-sign")
+        for key in (ssh_key, sign_key):
+            run_cmd(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", key])
+        with open(f"{sign_key}.pub", "r", encoding="utf-8") as f:
+            sign_pub = " ".join(f.read().split()[:2])
 
         # 2. Create an isolated single-commit bare remote + worktree from repo HEAD (`--no-tags`
         #    so pre-bump dry runs against an existing version do not collide with historical tags).
@@ -447,20 +442,14 @@ def main():
         pub_env["GH_TOKEN"] = "ghs_rehearsal_ephemeral_token"
         pub_env["GITHUB_REPOSITORY"] = state.repo_slug
 
-        # The state in which the job `publish` starts: the signed tag is on origin, main has moved on, and
-        # actions/checkout left a detached HEAD and the commit in refs/tags/<tag>.
-        tag_ref = f"refs/tags/{tag}"
-        run_cmd(["git", "tag", "-s", "-m", tag, tag], cwd=clone_dir)
+        # The state in which publish-qpk-release.sh starts: a checkout of the commit of the run, while main
+        # has moved on. There is no tag yet; qpk makes and pushes it.
         later = run_cmd(["git", "commit-tree", "-p", "HEAD", "-m", "later", "HEAD^{tree}"], cwd=clone_dir).stdout.strip()
-        run_cmd(["git", "push", "--no-verify", "origin", tag_ref, f"{later}:refs/heads/main"], cwd=clone_dir)
+        run_cmd(["git", "push", "--no-verify", "origin", f"{later}:refs/heads/main"], cwd=clone_dir)
         run_cmd(["git", "checkout", "--detach"], cwd=clone_dir)
-        run_cmd(["git", "update-ref", tag_ref, head_sha], cwd=clone_dir)
-        # From the checkout of this file, as in the workflow: --repo can be a test's small repository.
-        fetch_tag = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci/fetch-release-tag.sh")
-        run_cmd([fetch_tag, tag, head_sha], cwd=clone_dir, env=pub_env)
 
         r_pub = run_cmd(
-            [qpk, "publish", "--apply", "--yes", *publish_args, "--sign-key", sign_priv, "--asset", rel_pem],
+            [qpk, "publish", "--apply", "--yes", *publish_args, "--sign-key", sign_key],
             cwd=clone_dir,
             env=pub_env,
             check=False,
@@ -475,23 +464,31 @@ def main():
                 )
             sys.exit(r_pub.returncode)
         assert f"published {tag}" in r_pub.stdout, r_pub.stdout
-        assert state.tag_verify_hits == 2, f"expected 2 tag verify calls (script and qpk), got {state.tag_verify_hits}"
+        assert "is not a built-in key" in r_pub.stderr, "qpk did not warn about the rehearsal key: " + r_pub.stderr
+        assert state.tag_verify_hits == 1, f"expected 1 tag verify call, got {state.tag_verify_hits}"
+        tagged = run_cmd(["git", "rev-parse", f"refs/tags/{tag}^{{commit}}"], cwd=bare_remote).stdout.strip()
+        assert tagged == head_sha, f"{tag} names {tagged}, not {head_sha}"
 
         rel = state.releases.get(tag)
         assert rel is not None and rel["isDraft"] is False, rel
         assert rel["targetCommitish"] == head_sha, rel
 
         # What prepare-qpk-release.sh lists, and what qpk adds. test-qpk-release-dry-run.sh checks that list.
-        expected_uploaded = sorted([*prepared, "release.pem", "release.json", "SHA256SUMS", "SHA256SUMS.sig"])
+        expected_uploaded = sorted([*prepared, "release.pub", "release.json", "SHA256SUMS", "SHA256SUMS.sig"])
         got_uploaded = sorted(rel["assets"].keys())
         assert got_uploaded == expected_uploaded, f"asset set mismatch:\n  got:      {got_uploaded}\n  expected: {expected_uploaded}"
 
-        # Verify OpenSSL signature + SHA256SUMS + release.json digests against uploaded and prepared files.
-        run_cmd([
-            "openssl", "dgst", "-sha256", "-verify", rel_pem,
-            "-signature", rel["assets"]["SHA256SUMS.sig"],
-            rel["assets"]["SHA256SUMS"],
-        ])
+        # Verify the signature + SHA256SUMS + release.json digests against uploaded and prepared files.
+        signers = os.path.join(work, "allowed_signers")
+        with open(signers, "w", encoding="utf-8") as f:
+            f.write(f"quicksilver-ai {sign_pub}\n")
+        with open(rel["assets"]["SHA256SUMS"], "rb") as f:
+            verify = subprocess.run(
+                ["ssh-keygen", "-Y", "verify", "-f", signers, "-I", "quicksilver-ai", "-n", "qpk-release",
+                 "-s", rel["assets"]["SHA256SUMS.sig"]],
+                stdin=f, capture_output=True, text=True,
+            )
+        assert verify.returncode == 0, verify.stdout + verify.stderr
         sums_map: dict[str, str] = {}
         with open(rel["assets"]["SHA256SUMS"], "r", encoding="utf-8") as sf:
             for line in sf:
@@ -518,8 +515,8 @@ def main():
             return
 
         # 5. Install from the staged stand-in release directory with install-qpk.sh --release-dir.
-        # First verify the unmodified installer refuses the ephemeral rehearsal key (both bare and
-        # with QPK_RELEASE_KEY_SHA256 set), then run a temp copy stamped with pub_sha.
+        # First verify that the unmodified installer refuses the ephemeral rehearsal key, then run a
+        # temp copy that has this key instead.
         rel_dir = os.path.join(storage, tag)
         inst_home = os.path.join(work, "inst-home")
         inst_dest = os.path.join(work, "inst-dest")
@@ -528,34 +525,19 @@ def main():
         inst_env = os.environ.copy()
         inst_env["HOME"] = inst_home
         inst_env["QPK_INSTALL_DIR"] = inst_dest
-        inst_env.pop("QPK_RELEASE_KEY", None)
-        inst_env.pop("QPK_RELEASE_KEY_SHA256", None)
 
         unmod_inst = prepared["install-qpk.sh"]
-        r_unmod_bare = run_cmd(
+        r_unmod = run_cmd(
             ["sh", unmod_inst, "--release-dir", rel_dir, "--no-modify-path"],
             env=inst_env,
             check=False,
         )
-        assert r_unmod_bare.returncode != 0, "unmodified install-qpk.sh must refuse ephemeral rehearsal key"
-        unmod_override_env = inst_env.copy()
-        unmod_override_env["QPK_RELEASE_KEY_SHA256"] = pub_sha
-        r_unmod_ov = run_cmd(
-            ["sh", unmod_inst, "--release-dir", rel_dir, "--no-modify-path"],
-            env=unmod_override_env,
-            check=False,
-        )
-        assert r_unmod_ov.returncode != 0, "unmodified install-qpk.sh must refuse QPK_RELEASE_KEY_SHA256 override"
+        assert r_unmod.returncode != 0 and "SHA256SUMS is not signed by a key of quicksilver-ai" in r_unmod.stderr, r_unmod.stderr
 
         inst_src = open(unmod_inst, "r", encoding="utf-8").read()
         stamped_inst = os.path.join(work, "install-qpk-rehearsal.sh")
-        stamped_src, n_sub = re.subn(
-            r"(?m)^pinned_key_sha256 = '[0-9a-f]{64}'$",
-            f"pinned_key_sha256 = '{pub_sha}'",
-            inst_src,
-            count=1,
-        )
-        assert n_sub == 1, "failed to stamp pinned_key_sha256 in rehearsal copy of install-qpk.sh"
+        stamped_src, n_sub = re.subn(r"(?m)^ssh-ed25519 \S+$", sign_pub, inst_src)
+        assert n_sub >= 1, "found no release key in install-qpk.sh"
         with open(stamped_inst, "w", encoding="utf-8") as sf:
             sf.write(stamped_src)
         os.chmod(stamped_inst, 0o755)

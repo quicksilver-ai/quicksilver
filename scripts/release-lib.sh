@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Helpers that the release scripts share (`scripts/prepare-qpk-release.sh`,
-# `scripts/publish-prepared-release.sh` and `scripts/prepare-mlx-wheel-release.sh`).
+# `scripts/publish-qpk-release.sh` and `scripts/prepare-mlx-wheel-release.sh`).
 #
 # `SHA256SUMS` formatting lives in the single Zig owner `packages/quickpack/src/release_sums.zig`
 # (used by `qpk publish` and `zig build qpk-release-sums`).

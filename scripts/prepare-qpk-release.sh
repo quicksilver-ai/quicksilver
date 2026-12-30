@@ -5,7 +5,7 @@
 # Single owner of the release assembly & pre-publish validation of quickpack (tag qpk-v*) and
 # quickserve (tag qsrv-v*), and of which tag belongs to which package.
 # `rehearse-publish` in `.github/workflows/release-qpk.yml` calls it, rehearses the publish with the
-# files and uploads them. `scripts/publish-prepared-release.sh` signs and publishes those same files.
+# files and uploads them. `scripts/publish-qpk-release.sh` signs and publishes those same files.
 #
 # --publish-args gets the arguments for `qpk publish`, one per line: the package, the source archive
 # and every asset. The qpk that publishes is the one in the qpk archives of the same run: they are in

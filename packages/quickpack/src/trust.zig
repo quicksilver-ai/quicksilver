@@ -1200,7 +1200,7 @@ pub fn verifyOfficialRelease(
     sig_bytes_opt: ?[]const u8,
     tool_env: tools.EnvLookup,
 ) Error!VerifyOutcome {
-    const update = "curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh";
+    const update = "https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install";
     const old_signature = if (sig_bytes_opt) |sig| !isSshSignatureArmored(sig) else false;
     const advice = if (old_signature)
         "This release has only the old OpenSSL signature (release.pem), which qpk no longer accepts: use a newer release. For qpk itself, run the installer again: " ++ update
