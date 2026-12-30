@@ -38,9 +38,7 @@ pub const kernel_groups = struct {
 };
 pub const math_mode = @import("math_mode");
 pub const nonfinite_lint = @import("qs_nonfinite_lint");
-pub const QS_NONFINITE_HEADER = @import("quickgroup_common_header").QS_NONFINITE_HEADER;
 pub const QS_NONFINITE_HEADER_PATH = nonfinite_lint.QS_NONFINITE_HEADER_PATH;
-pub const kernel_abi = @import("quickgroup_common_header").kernel_abi;
 pub const aot_hook = @import("aot_hook.zig");
 pub const op_contract = @import("op_contract");
 pub const plugin_boundary = @import("plugin_boundary.zig");

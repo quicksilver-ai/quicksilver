@@ -4,6 +4,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const raw_enc = @import("raw_encoder_vtable");
+const kernel_abi = @import("quickgroup_common_header").kernel_abi;
 const quickllm = @import("quickllm");
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
@@ -39,7 +40,7 @@ test "gpu: Wave 19 baked ReplayGraph cached-IMP batch replay 0-ULP parity (sched
         bias: f32,
     };
     const src = comptime "#include <metal_stdlib>\nusing namespace metal;\n" ++
-        qs.kernel_abi.mslStructNamed(Params, "ScaleParams") ++
+        kernel_abi.mslStructNamed(Params, "ScaleParams") ++
         \\kernel void qs_test_scale_bias(
         \\    const device bfloat* x [[buffer(0)]],
         \\    device bfloat* y       [[buffer(1)]],

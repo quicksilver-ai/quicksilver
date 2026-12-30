@@ -188,7 +188,7 @@ pub const rows = [_]Row{
                 .remover = "none: test harness tool outside quickpack",
             },
             .{
-                .site = .{ .path = "packages/groups/package_deps_check.zig", .decl = "StepCache.hasStep" },
+                .site = .{ .path = "tools/package_deps_check.zig", .decl = "StepCache.hasStep" },
                 .name = "argv",
                 .count = 1,
                 .reason = "build-time A2 package-deps-check invokes zig build -l to verify build steps (#905)",
