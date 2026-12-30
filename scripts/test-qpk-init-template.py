@@ -3,7 +3,7 @@
 """`qpk init --template` (#2145) through the real program.
 
 - Every listed template makes a package that builds against this repository and passes its own test.
-- Without `qs_model_vtable` in the C or C++ file, the build fails and names it.
+- Without `qs_model_vtable` in the C or C++ file, or with a wrong return type, the build fails and names it.
 - The same with the Quicksilver commit that the template pins, which is what a user builds. Needs the network.
 - That commit contains the previous qpk release, so a pull request with a new version must move it.
 - With a qsrv: `qsrv check-abi` accepts each library, and a server answers with the prompt.
@@ -312,15 +312,26 @@ class InitTemplate(unittest.TestCase):
                         self.serve(library)
                     source = {"model-c": "src/model.c", "model-cpp": "src/model.cpp"}.get(template)
                     if source:
-                        self.missing_function_stops_the_build(self.work / source, env)
+                        self.wrong_function_stops_the_build(self.work / source, env)
 
-    def missing_function_stops_the_build(self, source, env):
+    def wrong_function_stops_the_build(self, source, env):
         text = source.read_text()
-        self.assertEqual(text.count("qs_model_vtable("), 1)
-        source.write_text(text.replace("qs_model_vtable(", "another_name("))
-        built = self.run_in(self.work, "zig", "build", env=env)
-        self.assertNotEqual(built.returncode, 0)
-        self.assertIn("qs_model_vtable", built.stderr)
+        head, definition = text.rsplit("const QsModelVtable* qs_model_vtable(", 1)
+        self.assertEqual(definition.count("return &vtable;"), 1)
+        for case, changed, message in (
+            ("missing", head + "const QsModelVtable* another_name(" + definition, "undefined symbol: _?qs_model_vtable"),
+            ("wrong type", head + "QsModelVtable qs_model_vtable(" + definition.replace("return &vtable;", "return vtable;"), "conflicting types for 'qs_model_vtable'|differ only in their return type"),
+        ):
+            with self.subTest(source=source.name, case=case):
+                source.write_text(changed)
+                built = self.run_in(self.work, "zig", "build", env=env)
+                self.assertNotEqual(built.returncode, 0)
+                self.assertRegex(built.stderr, message)
+        # Linux shows these functions only with the GNU standard. Zig builds for it from every host.
+        if source.name == "model.c":
+            source.write_text(text + "\n#include <sys/mman.h>\nvoid reads_weights(void* p);\nvoid reads_weights(void* p) { madvise(p, (size_t)pread(0, p, 1, 0), MADV_WILLNEED); }\n")
+            built = self.run_in(self.work, "zig", "build", "-Dtarget=x86_64-linux-gnu", env=env)
+            self.assertEqual(built.returncode, 0, built.stderr[-4000:])
 
     def check_abi(self, library):
         done = self.run_in(self.work, QSRV, "check-abi", "--engine", f"./{library}", "--json")

@@ -277,7 +277,8 @@ const MLX_STOCK_ALLOWLIST = [_][]const u8{
     "elem_gather_qmm_affine_bf16",
 };
 
-const OPS_ABI_CONSTS_REQUIRE_MARKER = "// QS_REQUIRES: qs_ops_abi.h";
+const OPS_ABI_HEADER_NAME = "qs_ops_abi.h";
+const OPS_ABI_CONSTS_REQUIRE_MARKER = "// QS_REQUIRES: " ++ OPS_ABI_HEADER_NAME;
 
 fn isMlxStockAllowlisted(rid: []const u8, allowlist: []const []const u8) bool {
     for (allowlist) |allowed| {
@@ -777,7 +778,7 @@ fn emitDeviceRootMsl(
         codegen.findUnit(disk_units, ref.prelude.unitName()) orelse embeddedMlxPrelude(ref.prelude)
     else
         null;
-    const ops_abi_consts = [_]kg_common.PortableUnit{.{ .name = "qs_ops_abi_consts.h", .source = kg_ops.ops_abi.OPS_CONSTS_HEADER }};
+    const ops_abi_consts = [_]kg_common.PortableUnit{.{ .name = OPS_ABI_HEADER_NAME, .source = kg_ops.ops_abi.OPS_CONSTS_HEADER }};
 
     const flat_src = try codegen.emitKernelSource(
         allocator,
@@ -868,7 +869,7 @@ fn emitDeviceHorizontalMsl(
         try units.append(allocator, .{ .name = "qs_rope_math.h", .source = kg_common.QS_ROPE_MATH_HEADER });
     }
     if (needs_ops_abi_consts) {
-        try units.append(allocator, .{ .name = "qs_ops_abi_consts.h", .source = kg_ops.ops_abi.OPS_CONSTS_HEADER });
+        try units.append(allocator, .{ .name = OPS_ABI_HEADER_NAME, .source = kg_ops.ops_abi.OPS_CONSTS_HEADER });
     }
 
     for (h.branches, spec.branch_abis) |br, br_abi| {

@@ -24,6 +24,7 @@
 //!      `emitDeviceKernelBody`. `qs-fusion-gen --device-msl` and kernel packages outside this repository call it.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const common_header = @import("quickgroup_common_header");
 const c = @import("contract.zig");
 const tree = @import("tree.zig");
@@ -1039,8 +1040,10 @@ pub fn emitRootHeaderBody(
 
 pub const PortableUnit = common_header.PortableUnit;
 
-/// A kernel file with this line gets `qs_rope_math.h` in front of it.
-pub const ROPE_MATH_REQUIRE_MARKER = "// QS_REQUIRES: qs_rope_math.h";
+/// Starts a line in a kernel file that names a header which the file needs in front of it.
+const REQUIRE_MARKER = "// QS_REQUIRES: ";
+const ROPE_MATH_HEADER_NAME = "qs_rope_math.h";
+pub const ROPE_MATH_REQUIRE_MARKER = REQUIRE_MARKER ++ ROPE_MATH_HEADER_NAME;
 
 pub fn findUnit(units: []const PortableUnit, name: []const u8) ?PortableUnit {
     for (units) |unit| {
@@ -1053,6 +1056,7 @@ pub fn findUnit(units: []const PortableUnit, name: []const u8) ?PortableUnit {
 /// header, the graph's kernel files and the entry point, in the order in which they compile.
 /// `kernel_files` holds every file that a `cpp_header` of the graph names, under that name; more files
 /// do no harm. `prelude` comes first of all, and `extra_headers` directly after the shared headers.
+/// A header that a kernel file requires comes from the shared headers or from `extra_headers`.
 pub fn emitKernelSource(
     allocator: std.mem.Allocator,
     root: tree.Root,
@@ -1078,7 +1082,18 @@ pub fn emitKernelSource(
     var needs_rope_math = false;
     for (req_headers) |name| {
         const file = findUnit(kernel_files, name) orelse return error.MissingKernelHeader;
-        if (std.mem.indexOf(u8, file.source, ROPE_MATH_REQUIRE_MARKER) != null) needs_rope_math = true;
+        var lines = std.mem.splitScalar(u8, file.source, '\n');
+        while (lines.next()) |line| {
+            if (!std.mem.startsWith(u8, line, REQUIRE_MARKER)) continue;
+            const required = std.mem.trimEnd(u8, line[REQUIRE_MARKER.len..], " \r");
+            if (std.mem.eql(u8, required, ROPE_MATH_HEADER_NAME)) {
+                needs_rope_math = true;
+            } else if (!std.mem.eql(u8, required, "qs_nonfinite.h") and findUnit(extra_headers, required) == null) {
+                // `qs_kernel.h` contains `qs_nonfinite.h`.
+                if (!builtin.is_test) std.debug.print("'{s}' requires '{s}', which is not in extra_headers\n", .{ name, required });
+                return error.MissingRequiredHeader;
+            }
+        }
     }
 
     var units: std.ArrayList(PortableUnit) = .empty;
@@ -1086,7 +1101,7 @@ pub fn emitKernelSource(
     if (prelude) |unit| try units.append(allocator, unit);
     try units.append(allocator, .{ .name = "qs_kernel.h", .source = common_header.QS_KERNEL_HEADER });
     if (needs_rope_math) {
-        try units.append(allocator, .{ .name = "qs_rope_math.h", .source = common_header.QS_ROPE_MATH_HEADER });
+        try units.append(allocator, .{ .name = ROPE_MATH_HEADER_NAME, .source = common_header.QS_ROPE_MATH_HEADER });
     }
     try units.appendSlice(allocator, extra_headers);
     try units.append(allocator, .{ .name = abi_hdr_name, .source = abi_body });
@@ -1922,6 +1937,21 @@ test "error-path: emitKernelSource" {
         error.MissingKernelHeader,
         emitKernelSource(std.testing.allocator, root, abi, .fast_lossless, .metal, files[0..1], null, &.{}),
     );
+
+    const needs_header = [_]PortableUnit{ files[0], .{
+        .name = files[2].name,
+        .source = "// QS_REQUIRES: qs_nonfinite.h\n// QS_REQUIRES: mine.h\n// core\n",
+    } };
+    for ([_][]const PortableUnit{ &.{}, &.{.{ .name = "other.h", .source = "// other\n" }} }) |extra| {
+        try std.testing.expectError(
+            error.MissingRequiredHeader,
+            emitKernelSource(std.testing.allocator, root, abi, .fast_lossless, .metal, &needs_header, null, extra),
+        );
+    }
+    const mine = [_]PortableUnit{.{ .name = "mine.h", .source = "// mine\n" }};
+    const met = try emitKernelSource(std.testing.allocator, root, abi, .fast_lossless, .metal, &needs_header, null, &mine);
+    defer std.testing.allocator.free(met);
+    try std.testing.expect(std.mem.indexOf(u8, met, "// mine\n") != null);
 }
 
 test "error-path: assembleMetalShader" {
