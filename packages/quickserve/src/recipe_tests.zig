@@ -2452,6 +2452,7 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
     {
         var diag: qs.recipes.Diagnostic = .{};
         try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = null,
             .picker = null,
@@ -2465,6 +2466,7 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
         defer aw.deinit();
         var diag: qs.recipes.Diagnostic = .{};
         try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = null,
             .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
@@ -2477,6 +2479,7 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
     {
         var diag: qs.recipes.Diagnostic = .{};
         try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = null,
             .picker = null,
@@ -2490,6 +2493,7 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
     {
         var diag: qs.recipes.Diagnostic = .{};
         var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = null,
             .picker = null,
@@ -2506,6 +2510,7 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
         var aw: std.Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
         var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = null,
             .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
@@ -2520,6 +2525,7 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
     {
         var diag: qs.recipes.Diagnostic = .{};
         try std.testing.expectError(error.ModelChoiceNeeded, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = null,
             .picker = null,
@@ -2535,6 +2541,7 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
         defer aw.deinit();
         var diag: qs.recipes.Diagnostic = .{};
         try std.testing.expectError(error.EndOfStream, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = null,
             .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
@@ -2547,6 +2554,7 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
         var aw1: std.Io.Writer.Allocating = .init(gpa);
         defer aw1.deinit();
         var res1 = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = null,
             .picker = .{ .reader = &r1, .writer = &aw1.writer, .is_tty = true },
@@ -2558,6 +2566,7 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
 
         // Picker saves nothing: a second call still prompts (non-TTY fails closed again, TTY prompts again).
         try std.testing.expectError(error.ModelChoiceNeeded, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = null,
             .picker = null,
@@ -2566,6 +2575,7 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
         var aw2: std.Io.Writer.Allocating = .init(gpa);
         defer aw2.deinit();
         var res2 = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = null,
             .picker = .{ .reader = &r2, .writer = &aw2.writer, .is_tty = true },
@@ -2608,6 +2618,7 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
     // Explicit bare package name resolves from .quickpack/weights/; unknown bare name fails closed naming found packs.
     {
         var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = "alpha_w",
             .picker = null,
@@ -2619,6 +2630,7 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
     {
         var diag: qs.recipes.Diagnostic = .{};
         try std.testing.expectError(error.NotInstalled, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = "missing_w",
             .picker = null,
@@ -2631,6 +2643,7 @@ test "qpk weight lookup (#1455): 0, 1, and >1 weight packages on and off a termi
     // Explicit filesystem path bypasses qpk lookup unchanged.
     {
         var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = "./local_weights",
             .picker = null,
@@ -3059,6 +3072,7 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
     {
         var diag: qs.recipes.Diagnostic = .{};
         try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .recipe_weight = "qwen4-hint8",
             .recipe_label = "metal/apple10@hint8",
@@ -3080,6 +3094,7 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
         defer aw.deinit();
         var diag: qs.recipes.Diagnostic = .{};
         try std.testing.expectError(error.WeightInstallDeclined, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .recipe_weight = "qwen4-hint8",
             .recipe_label = "metal/apple10@hint8",
@@ -3099,6 +3114,7 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
     {
         var diag: qs.recipes.Diagnostic = .{};
         try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .engine_package_dir = eng_dir,
             .endpoint = "metal",
@@ -3117,6 +3133,7 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
         defer aw.deinit();
         var diag: qs.recipes.Diagnostic = .{};
         try std.testing.expectError(error.EndOfStream, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .engine_package_dir = eng_dir,
             .endpoint = "metal",
@@ -3132,6 +3149,7 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
         var aw: std.Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
         var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .engine_package_dir = eng_dir,
             .endpoint = "metal",
@@ -3154,6 +3172,7 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
         var aw: std.Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
         var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .recipe_weight = "qwen4-hint8",
             .recipe_label = "metal/apple10@hint8",
@@ -3173,6 +3192,7 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
     FakeInstaller.reset();
     {
         var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .recipe_weight = "qwen4-hint8",
             .engine_package_dir = eng_dir,
@@ -3185,6 +3205,7 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
     }
     {
         var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = "qwen4-oq4e",
             .recipe_weight = "qwen4-hint8",
@@ -3568,6 +3589,7 @@ test "recipes: Diagnostic.set truncates instead of erasing and optional weight l
     defer gpa.free(proj_dir);
     var diag: qs.recipes.Diagnostic = .{};
     try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+        .scope = .project,
         .project_dir = proj_dir,
         .picker = null,
     }, &diag));
@@ -3621,6 +3643,7 @@ test "resolveProjectModel: filters optional weights by active endpoint and refus
     {
         var diag: qs.recipes.Diagnostic = .{};
         try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .endpoint = "metal",
             .picker = null,
@@ -3638,6 +3661,7 @@ test "resolveProjectModel: filters optional weights by active endpoint and refus
         var aw: std.Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
         try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = proj_dir,
             .model_arg = "cuda-only-pack",
             .endpoint = "metal",
@@ -4245,7 +4269,7 @@ test "recipes.resolveProjectBackend (#2168): user-global fallback outside a loca
             .synthetic_host = &host,
         });
         defer res.deinit(gpa);
-        try std.testing.expect(res.using_global_store);
+        try std.testing.expect(res.scope == .user);
         try std.testing.expectEqualStrings(global_proj, res.effective_project_dir);
         try std.testing.expect(!res.is_builtin_engine);
         try std.testing.expectEqualStrings("qwen4", res.selected_engine_name.?);
@@ -4253,6 +4277,7 @@ test "recipes.resolveProjectBackend (#2168): user-global fallback outside a loca
 
         // Global weight resolution via effective_project_dir: bare name, auto-select, and explicit path.
         var m_bare = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = res.effective_project_dir,
             .model_arg = "qwen4-pack",
         }, null);
@@ -4261,6 +4286,7 @@ test "recipes.resolveProjectBackend (#2168): user-global fallback outside a loca
         try std.testing.expect(std.mem.endsWith(u8, m_bare.model_dir, "/qpk_home/global/.quickpack/weights/qwen4-pack"));
 
         var m_auto = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = res.effective_project_dir,
             .model_arg = null,
         }, null);
@@ -4269,6 +4295,7 @@ test "recipes.resolveProjectBackend (#2168): user-global fallback outside a loca
         try std.testing.expectEqualStrings("qwen4-pack", m_auto.package_name.?);
 
         var m_path = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
             .project_dir = res.effective_project_dir,
             .model_arg = explicit_model,
         }, null);
@@ -4288,7 +4315,7 @@ test "recipes.resolveProjectBackend (#2168): user-global fallback outside a loca
             .synthetic_host = &host,
         });
         defer res.deinit(gpa);
-        try std.testing.expect(res.using_global_store);
+        try std.testing.expect(res.scope == .user);
         try std.testing.expect(!res.is_builtin_engine);
         try std.testing.expectEqualStrings("qwen4", res.selected_engine_name.?);
     }
@@ -4304,7 +4331,7 @@ test "recipes.resolveProjectBackend (#2168): user-global fallback outside a loca
             .synthetic_host = &host,
         });
         defer res.deinit(gpa);
-        try std.testing.expect(!res.using_global_store);
+        try std.testing.expect(res.scope == .project);
         try std.testing.expect(res.is_builtin_engine);
         try std.testing.expectEqualStrings(empty_cwd, res.effective_project_dir);
     }
@@ -4321,7 +4348,7 @@ test "recipes.resolveProjectBackend (#2168): user-global fallback outside a loca
             .synthetic_host = &host,
         });
         defer res.deinit(gpa);
-        try std.testing.expect(res.using_global_store);
+        try std.testing.expect(res.scope == .user);
         try std.testing.expect(!res.is_builtin_engine);
         try std.testing.expectEqualStrings("home_eng", res.selected_engine_name.?);
     }
@@ -4375,7 +4402,7 @@ test "recipes.resolveProjectBackend (#2168): user-global fallback outside a loca
             .synthetic_host = &host,
         });
         defer res.deinit(gpa);
-        try std.testing.expect(!res.using_global_store);
+        try std.testing.expect(res.scope == .project);
         try std.testing.expect(res.is_builtin_engine);
         try std.testing.expectEqualStrings(local_proj, res.effective_project_dir);
 
@@ -4416,15 +4443,15 @@ test "recipes.resolveProjectBackend (#2168): user-global fallback outside a loca
         });
         const user = try std.fs.path.join(gpa, &.{ user_home, ".quickpack/global" });
         defer gpa.free(user);
-        for ([_]struct { user_packages: bool, command: []const u8 }{
-            .{ .user_packages = true, .command = "`qpk install -g --weight pack`" },
-            .{ .user_packages = false, .command = "`qpk install --weight pack`" },
+        for ([_]struct { user: bool, command: []const u8 }{
+            .{ .user = true, .command = "`qpk install -g --weight pack`" },
+            .{ .user = false, .command = "`qpk install --weight pack`" },
         }) |row| {
             var diag: qs.recipes.Diagnostic = .{};
             try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
                 .project_dir = user,
                 .model_arg = "pack",
-                .user_packages = row.user_packages,
+                .scope = if (row.user) .user else .project,
             }, &diag));
             try std.testing.expect(std.mem.indexOf(u8, diag.message(), row.command) != null);
         }
@@ -4500,7 +4527,7 @@ test "every qpk command that qsrv names reaches the packages it is about (#2090)
                 .project_dir = row.dir,
                 .model_arg = row.model,
                 .recipe_weight = row.recipe_weight,
-                .user_packages = user_packages,
+                .scope = if (user_packages) .user else .project,
             }, &diag)) |_| return error.TestUnexpectedResult else |_| {}
             bad += Check.wrong(row.name, diag.message(), user_packages);
         }

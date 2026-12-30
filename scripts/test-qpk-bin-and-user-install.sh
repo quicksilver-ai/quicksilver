@@ -2479,5 +2479,59 @@ elif assert_contains "broken-package-manifest" "cannot read quickpack.yaml of 'b
     note_pass
 fi
 
+# The command that a message names repairs the state, for the packages of the user and for a project (#2090).
+rem_pkg="$work/rem-pkg"
+mkdir -p "$rem_pkg"
+printf 'package:\n  name: rem-pkg\n  version: 0.1.0\n  kind: lib\n  license: Apache-2.0\nentrypoints:\n  default:\n    library: built/ok\n    symbol: rem_init\n    build: mkdir -p built && echo ok > built/ok\n' >"$rem_pkg/quickpack.yaml"
+echo 'Apache License, Version 2.0' >"$rem_pkg/LICENSE"
+rem_qpk() {
+    (cd "$rem_cwd" && HOME="$work/rem-home" QUICKPACK_HOME="$work/rem-qh" QPK_INSTALL_DIR="$work/rem-bin" \
+        PATH="$(dirname "$qpk"):$PATH" "$@" >"$work/out.log" 2>&1)
+}
+# `rem_check <case> <command>`: `qpk verify` fails and names the command; the command repairs the state.
+rem_check() {
+    if rem_qpk "$qpk" verify $rem_g; then
+        note_fail "remedy-$1$rem_g" "qpk verify accepted the broken state"
+    elif assert_contains "remedy-$1$rem_g" "run \`$2\`"; then
+        if rem_qpk sh -c "$2" && rem_qpk "$qpk" verify $rem_g; then
+            note_pass
+        else
+            note_fail "remedy-$1$rem_g" "$2 did not repair the state"
+        fi
+    fi
+}
+mkdir -p "$work/rem-home" "$work/rem-qh" "$work/rem-bin" "$work/rem-project"
+printf 'package:\n  name: rem-project\n  version: 0.1.0\n' >"$work/rem-project/quickpack.yaml"
+for rem_g in -g ""; do
+    if [ -n "$rem_g" ]; then
+        rem_cwd=$empty_cwd rem_dir="$work/rem-qh/global" rem_s=" -g"
+    else
+        rem_cwd="$work/rem-project" rem_dir="$work/rem-project" rem_s=""
+    fi
+    if ! { rem_qpk "$qpk" add $rem_g --no-install "path:$rem_pkg" && rem_qpk "$qpk" lock $rem_g \
+        && rem_qpk "$qpk" approve $rem_g rem-pkg && rem_qpk "$qpk" install $rem_g --no-build; }; then
+        note_fail "remedy-setup$rem_g" "the setup failed"
+        continue
+    fi
+    if [ -n "$rem_g" ]; then
+        # Without -g in a folder without a project, qpk works on the packages of the user: the note says -g.
+        if rem_qpk "$qpk" install --no-build "path:$rem_pkg" \
+            && assert_contains "remedy-no-project" "skipped build" \
+            && assert_contains "remedy-no-project" "run \`qpk install -g\`"; then
+            note_pass
+        else
+            note_fail "remedy-no-project" "a note without a project does not name -g"
+        fi
+    fi
+    rem_check not-built "qpk install$rem_s"
+    sed 's/^version: 5$/version: 4/' "$rem_dir/quickpack.lock" >"$work/rem.lock"
+    cp "$work/rem.lock" "$rem_dir/quickpack.lock"
+    rem_check old-lock "qpk lock$rem_s"
+    if [ -x "$qpk_fault" ]; then
+        rem_qpk env QPK_TEST_FAILPOINT=crash:pending "$qpk_fault" install $rem_g --rebuild
+        rem_check interrupted "qpk recover$rem_s"
+    fi
+done
+
 echo "test-qpk-bin-and-user-install: $pass_count passed, $fail_count failed"
 [ "$fail_count" -eq 0 ]

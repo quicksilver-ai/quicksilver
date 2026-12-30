@@ -690,6 +690,32 @@ pub const rows = [_]Row{
         .include_tests = false,
         .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "env_lookup" }} } },
     },
+    // #2090: a message names a qpk command only through `command_text`, which knows if it needs `-g`.
+    // Mentions count too. The help text of the commands themselves is in `cli_args.zig`.
+    .{
+        .id = "QPK-CMD-2",
+        .added_by = "command-text-2090",
+        .scope = &.{ "packages/quickpack/src/", "packages/quickserve/src/" },
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/cli_args.zig" },
+        },
+        .include_tests = false,
+        .rule = .{ .strings_match_only_in_owners = .{
+            .contains = &.{ "`qpk ", "&& qpk ", "run qpk ", "run: qpk ", "full qpk " },
+        } },
+    },
+    // #2090: only `main` of `qpk` says the scope of the process. `QPK-CMD-3` is in `import_closure.zig`.
+    .{
+        .id = "QPK-CMD-4",
+        .added_by = "command-text-2090",
+        .scope = &.{ "packages/quickpack/src/", "packages/quickserve/src/" },
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/process_scope.zig" },
+            .{ .path = "packages/quickpack/src/main.zig", .decl = "main" },
+        },
+        .include_tests = false,
+        .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "setProcessScope" }} } },
+    },
     // #2041: the raw text of a command stays in `manifest.zig`. Everybody else prints the view with `{f}`.
     .{
         .id = "QPK-CMD-1",
@@ -1262,6 +1288,39 @@ test "QPK-CMD-1: the raw text of a command is refused outside its owner" {
     var ok = try zc.checkSource(a, path, good, &single, th.NO_ALLOW);
     defer ok.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), ok.findings.items.len);
+}
+
+test "QPK-CMD-2/4: a message gets its qpk command from command_text, and only main sets the scope" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const a = std.testing.allocator;
+    const fetcher = "packages/quickpack/src/fetcher.zig";
+    const recipes = "packages/quickserve/src/recipes.zig";
+    for ([_]struct { []const u8, []const u8, []const u8, usize }{
+        .{ "QPK-CMD-2", fetcher, "fn f(p: anytype) void { p(\"x; run `qpk install`\\n\", .{}); }\n", 1 },
+        .{ "QPK-CMD-2", recipes, "fn f(p: anytype) void { p(\"x; run `qpk install{s}`\\n\", .{\" -g\"}); }\n", 1 },
+        .{ "QPK-CMD-2", fetcher, "fn f(p: anytype) void { p(\"run `rm a && qpk lock`\", .{}); }\n", 1 },
+        .{ "QPK-CMD-2", fetcher, "fn f(p: anytype) void { p(\"Edit it and run qpk install {s}\\n\", .{\"x\"}); }\n", 1 },
+        .{ "QPK-CMD-2", fetcher, "fn f(p: anytype) void { p(\"to repair, run: qpk recover -g\\n\", .{}); }\n", 1 },
+        .{ "QPK-CMD-2", fetcher, "fn f(p: anytype) void { p(\"run a full qpk install\\n\", .{}); }\n", 1 },
+        .{ "QPK-CMD-2", fetcher, "const t =\n    \\\\one\n    \\\\two `qpk add x`\n;\n", 1 },
+        // The name of the running command in front of a message, and a test.
+        .{ "QPK-CMD-2", fetcher, "fn f(p: anytype) void { p(\"qpk lock: no section; run {f}\\n\", .{process_scope.here(&.{.{ .id = .lock }})}); }\n", 0 },
+        .{ "QPK-CMD-2", fetcher, "test \"t\" { try eql(\"run `qpk lock`\", x); }\n", 0 },
+        .{ "QPK-CMD-4", fetcher, "fn f() !void { try process_scope.setProcessScope(.user); }\n", 1 },
+        .{ "QPK-CMD-4", fetcher, "fn f() void { _ = process_scope.here(&.{}); }\n", 0 },
+    }) |case| {
+        errdefer std.debug.print("{s}: {s}\n", .{ case[0], case[2] });
+        var row = th.findLiveRow(case[0]) orelse return error.MissingRow;
+        // Owners that this test does not read count as stale.
+        row.owners = &.{};
+        const single = [_]zc.Row{row};
+        try th.expectCleanParse(a, case[2]);
+        var r = try zc.checkSource(a, case[1], case[2], &single, th.NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(case[3], r.findings.items.len);
+    }
 }
 
 test "QPK-MANIFEST-1: a command does not write a whole new text over a manifest" {

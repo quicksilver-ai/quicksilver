@@ -14,6 +14,8 @@ const qsyaml = @import("qsyaml");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 const backend_catalog = @import("backend_catalog");
+const command_text = @import("command_text.zig");
+const process_scope = @import("process_scope.zig");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
 const scanner = @import("scanner.zig");
@@ -1255,10 +1257,8 @@ pub const InstallOptions = struct {
     /// When true (`--no-build`), print a notice for each dependency whose build was skipped (#1624 D5).
     report_skipped_builds: bool = false,
     /// Exact pasteable remedy command printed on `BuildApprovalRequired` (#1624 D4).
-    /// When set, prints this exact command. Otherwise formats using `approval_remedy_global`
-    /// and `approval_remedy_update`.
+    /// When set, prints this exact command. Otherwise `approval_remedy_update` decides.
     approval_remedy: ?[]const u8 = null,
-    approval_remedy_global: bool = false,
     approval_remedy_update: bool = false,
     /// Explicit user-global directory (when invoked with `-g` or auto-global). Even when null,
     /// `publishGeneration` detects user scope from the working directory (#1624 D2).
@@ -1300,7 +1300,8 @@ pub const InstallOptions = struct {
     /// Internal: what the fetch learned about the files, for `mayServe`.
     facts: ?*SlotFacts = null,
     /// What the user can do if a dependency needs the signed release of a kept package with other files.
-    take_signed_files: []const u8 = "To take the signed files, run `qpk update` without a name",
+    /// How to take the signed files; null: a `qpk update` without a name.
+    take_signed_files: ?[]const u8 = null,
 
     fn lockedAdapter(self: *const InstallOptions) ?[]const u8 {
         return if (self.locked_entry) |e| e.adapter else null;
@@ -1796,7 +1797,7 @@ pub fn printNotBuilt(cmd: []const u8, entries: []const manifest.LockEntry, recei
     var n: usize = 0;
     for (entries) |*e| {
         if (!lacksBuild(e, receipt_opt)) continue;
-        std.debug.print("{s}: {s} is not built; run `qpk install`\n", .{ cmd, e.name });
+        std.debug.print("{s}: {s} is not built; run {f}\n", .{ cmd, e.name, process_scope.here(&.{.{ .id = .install }}) });
         n += 1;
     }
     return n;
@@ -1814,7 +1815,7 @@ pub fn verifyLockedDigest(
     section: ?[]const u8,
     receipt_opt: ?*const receipt_mod.Receipt,
 ) !DigestOutcome {
-    const expected_prepared = try manifest.validateLockedPin(entry);
+    const expected_prepared = try manifest.validateLockedPin(entry, process_scope.get());
     const not_built = lacksBuild(entry, receipt_opt);
     const expected_tree_hex: []const u8 = if (entry.built) blk_rec: {
         // Built entry in Lock v5: when a matching `.quickpack/.qpk-receipt` entry exists,
@@ -3952,13 +3953,14 @@ pub fn bindEdge(
     // Rule 2: Replay mode (`install`, `--frozen`, `--offline`, `preflight`, `publish`).
     if (!allow_resolution) {
         const mrec = findMatchingRecord(allocator, snapshot, dep, base_id, from) orelse {
-            std.debug.print("qpk: unbound edge '{s}' from '{s}' (UnboundEdge); run `qpk lock` first\n", .{
+            std.debug.print("qpk: unbound edge '{s}' from '{s}' (UnboundEdge); run {f} first\n", .{
                 dep.name,
                 manifest.displayFrom(from),
+                process_scope.here(&.{.{ .id = .lock }}),
             });
             return FetchError.UnboundEdge;
         };
-        _ = try manifest.validateLockedPin(mrec.entry);
+        _ = try manifest.validateLockedPin(mrec.entry, process_scope.get());
         const commit_l = try lowerHexAlloc(allocator, mrec.entry.commit.?);
         errdefer allocator.free(commit_l);
         const fetch_r = try allocator.dupe(u8, commit_l);
@@ -3977,7 +3979,7 @@ pub fn bindEdge(
     if (dep.source == .hf or dep.version == null) {
         if (!tiers.update_skip) {
             if (findMatchingRecord(allocator, snapshot, dep, base_id, from)) |mrec| {
-                if (manifest.validateLockedPin(mrec.entry)) |_| {
+                if (manifest.validateLockedPin(mrec.entry, process_scope.get())) |_| {
                     if (mrec.entry.commit) |c| {
                         const commit_l = try lowerHexAlloc(allocator, c);
                         errdefer allocator.free(commit_l);
@@ -4048,7 +4050,7 @@ pub fn bindEdge(
 
     const valid_mrec: ?MatchedRecord = if (!tiers.update_skip) blk_mr: {
         const mr = findMatchingRecord(allocator, snapshot, dep, base_id, from) orelse break :blk_mr null;
-        _ = manifest.validateLockedPin(mr.entry) catch break :blk_mr null;
+        _ = manifest.validateLockedPin(mr.entry, process_scope.get()) catch break :blk_mr null;
         if (mr.entry.commit == null or mr.edge.tag == null) break :blk_mr null;
         break :blk_mr mr;
     } else null;
@@ -4715,10 +4717,10 @@ pub fn requireContentPin(dep: *const manifest.DepSpec) FetchError!void {
             }
             if (dep.rev) |r| {
                 if (manifest.isFullCommitSha(r)) return;
-                std.debug.print("qpk: Hugging Face dependency '{s}' uses moving ref '{s}'; pin a full commit SHA or run `qpk lock`\n", .{ dep.name, r });
+                std.debug.print("qpk: Hugging Face dependency '{s}' uses moving ref '{s}'; pin a full commit SHA or run {f}\n", .{ dep.name, r, process_scope.here(&.{.{ .id = .lock }}) });
                 return FetchError.UnpinnedDependency;
             }
-            std.debug.print("qpk: Hugging Face dependency '{s}' has no commit SHA pin; pin a full commit SHA or run `qpk lock`\n", .{dep.name});
+            std.debug.print("qpk: Hugging Face dependency '{s}' has no commit SHA pin; pin a full commit SHA or run {f}\n", .{ dep.name, process_scope.here(&.{.{ .id = .lock }}) });
             return FetchError.UnpinnedDependency;
         },
         .github, .git => {
@@ -4729,15 +4731,15 @@ pub fn requireContentPin(dep: *const manifest.DepSpec) FetchError!void {
                 }
             }
             if (dep.version) |vr| {
-                std.debug.print("qpk: dependency '{s}' uses SemVer range '{s}' without a lock pin; run `qpk lock` first\n", .{ dep.name, vr });
+                std.debug.print("qpk: dependency '{s}' uses SemVer range '{s}' without a lock pin; run {f} first\n", .{ dep.name, vr, process_scope.here(&.{.{ .id = .lock }}) });
                 return FetchError.UnpinnedDependency;
             }
             if (dep.rev) |r| {
                 if (manifest.isFullCommitSha(r)) return;
-                std.debug.print("qpk: dependency '{s}' uses moving ref '{s}' without a lock pin; pin a full commit SHA or run `qpk lock`\n", .{ dep.name, r });
+                std.debug.print("qpk: dependency '{s}' uses moving ref '{s}' without a lock pin; pin a full commit SHA or run {f}\n", .{ dep.name, r, process_scope.here(&.{.{ .id = .lock }}) });
                 return FetchError.UnpinnedDependency;
             }
-            std.debug.print("qpk: dependency '{s}' has no commit SHA pin; pin a full commit SHA or run `qpk lock`\n", .{dep.name});
+            std.debug.print("qpk: dependency '{s}' has no commit SHA pin; pin a full commit SHA or run {f}\n", .{ dep.name, process_scope.here(&.{.{ .id = .lock }}) });
             return FetchError.UnpinnedDependency;
         },
     }
@@ -4802,7 +4804,7 @@ fn validatePublishSection(
         .entries = borrowedEntryList(entries),
     };
     for (entries) |*entry| {
-        _ = manifest.validateLockedPin(entry) catch return FetchError.UnpinnedDependency;
+        _ = manifest.validateLockedPin(entry, process_scope.get()) catch return FetchError.UnpinnedDependency;
     }
     for (m.deps.items) |*dep| {
         const entry_opt = view.findEntry(dep.name);
@@ -4862,7 +4864,7 @@ pub fn validatePublishLockSection(
     lf: *const manifest.Lockfile,
     entries: []const manifest.LockEntry,
 ) FetchError!void {
-    lock_reader.requireCurrentVersion(lf, "qpk publish", manifest.LOCK_FILE) catch return FetchError.LegacyLockfile;
+    lock_reader.requireCurrentVersion(lf, "qpk publish", manifest.LOCK_FILE, process_scope.get()) catch return FetchError.LegacyLockfile;
     const root_from = try manifest.formatRootFromAlloc(allocator, m.name);
     defer allocator.free(root_from);
     try validatePublishSection(allocator, m, entries, root_from);
@@ -4876,7 +4878,7 @@ pub fn validatePublishLock(
     m: *const manifest.Manifest,
     lf: *const manifest.Lockfile,
 ) FetchError!void {
-    lock_reader.requireCurrentVersion(lf, "qpk publish", manifest.LOCK_FILE) catch return FetchError.LegacyLockfile;
+    lock_reader.requireCurrentVersion(lf, "qpk publish", manifest.LOCK_FILE, process_scope.get()) catch return FetchError.LegacyLockfile;
     const root_from = try manifest.formatRootFromAlloc(allocator, m.name);
     defer allocator.free(root_from);
 
@@ -5064,8 +5066,8 @@ pub fn installDepWithOptions(
     if (!options.allow_resolution and options.from_source and options.locked_archive_kind == .prebuilt) {
         const aname = options.locked_archive_name orelse "prebuilt archive";
         std.debug.print(
-            "qpk: --from-source contradicts locked archive '{s}' (prebuilt) for '{s}'; run `qpk lock --from-source` or `qpk update --from-source {s}` to relock from source\n",
-            .{ aname, dep.name, dep.name },
+            "qpk: --from-source contradicts locked archive '{s}' (prebuilt) for '{s}'; run {f} or {f} to relock from source\n",
+            .{ aname, dep.name, process_scope.here(&.{.{ .id = .lock, .args = &.{"--from-source"} }}), process_scope.here(&.{.{ .id = .update, .args = &.{ "--from-source", dep.name } }}) },
         );
         return FetchError.LockFlagConflict;
     }
@@ -5311,8 +5313,8 @@ pub fn installDepWithOptions(
                                 if (options.locked_archive_sha256) |locked_ash| {
                                     if (!sel.matchesLockedArchive(options.locked_archive_name, locked_ash)) {
                                         std.debug.print(
-                                            "qpk: locked release archive digest mismatch for '{s}' (locked={s}, remote_source={s}); run `qpk lock` or `qpk update` to refresh\n",
-                                            .{ dep.name, locked_ash, sel.source_sha256 },
+                                            "qpk: locked release archive digest mismatch for '{s}' (locked={s}, remote_source={s}); run {f} or {f} to refresh\n",
+                                            .{ dep.name, locked_ash, sel.source_sha256, process_scope.here(&.{.{ .id = .lock }}), process_scope.here(&.{.{ .id = .update }}) },
                                         );
                                         return FetchError.HashMismatch;
                                     }
@@ -5768,8 +5770,8 @@ pub fn installDepWithOptions(
         if (!matched) {
             if (fetched_from_release) {
                 std.debug.print(
-                    "qpk: SHA-256 mismatch for '{s}': expected {s}, got {s}; if an older qpk wrote this sha256, run `qpk lock` or `qpk update {s}` and use the new value\n",
-                    .{ dep.name, expected, pre_digest, dep.name },
+                    "qpk: SHA-256 mismatch for '{s}': expected {s}, got {s}; if an older qpk wrote this sha256, run {f} or {f} and use the new value\n",
+                    .{ dep.name, expected, pre_digest, process_scope.here(&.{.{ .id = .lock }}), process_scope.here(&.{.{ .id = .update, .args = &.{dep.name} }}) },
                 );
             } else {
                 std.debug.print("qpk: SHA-256 mismatch for '{s}': expected {s}, got {s}\n", .{ dep.name, expected, pre_digest });
@@ -5981,8 +5983,8 @@ pub fn installDepWithOptions(
         if (other_files and same_source) if (adapted_opt) |*ad| if (ad.shim) |shim| {
             // Another qpk can also write other files for the same adapter, so this does not blame the shim alone.
             std.debug.print(
-                "qpk: the adapter of '{s}', or its shim '{s}', does not give the files that {s} has; if you changed one of them, run `qpk install`\n",
-                .{ dep.name, shim, manifest.LOCK_FILE },
+                "qpk: the adapter of '{s}', or its shim '{s}', does not give the files that {s} has; if you changed one of them, run {f}\n",
+                .{ dep.name, shim, manifest.LOCK_FILE, process_scope.here(&.{.{ .id = .install }}) },
             );
             return FetchError.HashMismatch;
         };
@@ -6065,8 +6067,8 @@ pub fn installDepWithOptions(
                     std.debug.print("{s}", .{mname});
                 }
                 std.debug.print(
-                    ") omitted from a ready-built lock; run `qpk lock --from-source` or `qpk update --from-source {s}` to lock and build from source\n",
-                    .{slot_name},
+                    ") omitted from a ready-built lock; run {f} or {f} to lock and build from source\n",
+                    .{ process_scope.here(&.{.{ .id = .lock, .args = &.{"--from-source"} }}), process_scope.here(&.{.{ .id = .update, .args = &.{ "--from-source", slot_name } }}) },
                 );
                 return FetchError.LockFlagConflict;
             }
@@ -6081,8 +6083,8 @@ pub fn installDepWithOptions(
                 const sec_disp = options.section_key orelse options.target_triple.backend;
                 const sname = options.store_name orelse dep.name;
                 std.debug.print(
-                    "qpk: lockfile section '{s}' is out of date for '{s}' (built={}, expected built={}); run `qpk lock` to refresh {s}\n",
-                    .{ sec_disp, sname, lb, derived_built, manifest.LOCK_FILE },
+                    "qpk: lockfile section '{s}' is out of date for '{s}' (built={}, expected built={}); run {f} to refresh {s}\n",
+                    .{ sec_disp, sname, lb, derived_built, process_scope.here(&.{.{ .id = .lock }}), manifest.LOCK_FILE },
                 );
                 return FetchError.ResolutionDrift;
             }
@@ -6121,12 +6123,12 @@ pub fn installDepWithOptions(
             });
             // Both are views, so they are equal only if the package's own command is the one in use.
             if (!std.meta.eql(package_build, effective_build)) std.debug.print(
-                "qpk: {s}: its build: does not run, because the release has a ready-built archive; to build it from source, run `qpk lock --from-source`\n",
-                .{dep.name},
+                "qpk: {s}: its build: does not run, because the release has a ready-built archive; to build it from source, run {f}\n",
+                .{ dep.name, process_scope.here(&.{.{ .id = .lock, .args = &.{"--from-source"} }}) },
             );
         }
         if (!effective_run_dep_build and !skip_build_prebuilt and options.report_skipped_builds and options.request == null) {
-            std.debug.print("qpk: note: skipped build for '{s}' (--no-build); run `qpk install` to build\n", .{dep.name});
+            std.debug.print("qpk: note: skipped build for '{s}' (--no-build); run {f} to build\n", .{ dep.name, process_scope.here(&.{.{ .id = .install }}) });
         }
         const id = manifest.slotKeyDigest(base_id, resolved_commit);
         const triple = options.target_triple;
@@ -6167,11 +6169,9 @@ pub fn installDepWithOptions(
                         if (options.approval_remedy) |remedy| {
                             std.debug.print("qpk: unapproved build for {s}. Run interactively on a TTY or run:\n  {s}\n", .{ slot_name, remedy });
                         } else if (options.approval_remedy_update) {
-                            const gflag: []const u8 = if (options.approval_remedy_global) " -g" else "";
-                            std.debug.print("qpk: unapproved build for {s}. Run interactively on a TTY or run:\n  qpk approve{s} --update {s} && qpk update{s}\n", .{ slot_name, gflag, slot_name, gflag });
+                            std.debug.print("qpk: unapproved build for {s}. Run interactively on a TTY or run:\n  {f}\n", .{ slot_name, process_scope.here(&.{ .{ .id = .approve, .args = &.{ "--update", slot_name } }, .{ .id = .update } }).bare() });
                         } else {
-                            const gflag: []const u8 = if (options.approval_remedy_global) " -g" else "";
-                            std.debug.print("qpk: unapproved build for {s}. Run interactively on a TTY or run `qpk approve{s} {s}` with the same target.\n", .{ slot_name, gflag, slot_name });
+                            std.debug.print("qpk: unapproved build for {s}. Run interactively on a TTY or run {f} with the same target.\n", .{ slot_name, process_scope.here(&.{.{ .id = .approve, .args = &.{slot_name} }}) });
                         }
                         return FetchError.BuildApprovalRequired;
                     },
@@ -7213,7 +7213,7 @@ const GraphResolver = struct {
         for (self.walk_lock.entries.items) |*e| {
             if (e.edges.items.len == 0) continue;
             const base_id = e.base_identity_sha256 orelse {
-                std.debug.print("qpk: legacy lockfile cannot be partially installed; run `qpk lock`\n", .{});
+                std.debug.print("qpk: legacy lockfile cannot be partially installed; run {f}\n", .{process_scope.here(&.{.{ .id = .lock }})});
                 return FetchError.LegacyLockfile;
             };
             const sk = manifest.slotKeyDigest(base_id, e.commit);
@@ -7559,7 +7559,6 @@ const GraphResolver = struct {
             .build_name = build_name,
             .report_skipped_builds = self.options.report_skipped_builds,
             .approval_remedy = self.options.approval_remedy,
-            .approval_remedy_global = self.options.approval_remedy_global,
             .approval_remedy_update = self.options.approval_remedy_update,
             .enforce_approval = self.options.enforce_approval,
             .request = null,
@@ -7760,10 +7759,14 @@ const GraphResolver = struct {
                         defer signed.deinit(a);
                         if (!optStrEql(signed.prepared_sha256, kept_entry.prepared_sha256)) {
                             std.debug.print(
-                                "qpk: '{s}' in '{s}' needs the signed release, which holds other files than the installed package at commit {s}\n" ++
-                                    "  {s}.\n",
-                                .{ dep.name, manifest.displayFrom(requester_from), bound.commit orelse "unknown", self.options.take_signed_files },
+                                "qpk: '{s}' in '{s}' needs the signed release, which holds other files than the installed package at commit {s}\n",
+                                .{ dep.name, manifest.displayFrom(requester_from), bound.commit orelse "unknown" },
                             );
+                            if (self.options.take_signed_files) |how| {
+                                std.debug.print("  {s}.\n", .{how});
+                            } else {
+                                std.debug.print("  To take the signed files, run {f} without a name.\n", .{process_scope.here(&.{.{ .id = .update }})});
+                            }
                             return FetchError.HashMismatch;
                         }
                     }
@@ -7998,7 +8001,6 @@ const GraphResolver = struct {
                     .reuse_builds = self.options.reuse_builds,
                     .report_skipped_builds = self.options.report_skipped_builds,
                     .approval_remedy = self.options.approval_remedy,
-                    .approval_remedy_global = self.options.approval_remedy_global,
                     .approval_remedy_update = self.options.approval_remedy_update,
                     .explicit_allow_builds = self.options.explicit_allow_builds,
                     .any_ran_build = self.options.any_ran_build,
@@ -8116,7 +8118,7 @@ const GraphResolver = struct {
         errdefer if (!node_transferred) node.deinit(a);
         try node.appendRequirement(a, requester_from, want);
 
-        const display_hex = if (manifest.parseTreeDigest(lock_ent.sha256)) |td| td.hex else |_| lock_ent.sha256;
+        const display_hex = if (manifest.parseTreeDigest(lock_ent.sha256, process_scope.get())) |td| td.hex else |_| lock_ent.sha256;
         if (bound.tag) |t| {
             std.debug.print("qpk: installed {s} ({s}) -> {s} (sha256={s})\n", .{
                 lock_ent.name,
@@ -9552,7 +9554,7 @@ pub fn refuseExtraPackages(a: Allocator, root: []const u8, sec: *const manifest.
         .unreadable => return error.IoFailed,
     };
     if (!try storeHasExtraPackages(a, st, sec.entries.items, sec.os, true)) return;
-    std.debug.print("{s}: {s} holds files that the lock does not name; run `qpk install`\n", .{ cmd, root });
+    std.debug.print("{s}: {s} holds files that the lock does not name; run {f}\n", .{ cmd, root, process_scope.here(&.{.{ .id = .install }}) });
     return error.HashMismatch;
 }
 
@@ -9762,7 +9764,7 @@ pub fn verifySection(
         };
         assertNoGitMetadataFd(a, pkg.fd) catch |err| {
             if (err == FetchError.GitMetadataPath)
-                check.fail("{s} ({s}): git metadata entry found inside installed package; reinstall with `qpk lock && qpk install`", .{ e.name, pkg.path });
+                check.fail("{s} ({s}): git metadata entry found inside installed package; reinstall with {f}", .{ e.name, pkg.path, process_scope.here(&.{ .{ .id = .lock }, .{ .id = .install } }) });
             return err;
         };
         if (@TypeOf(visitor) != void) try visitor.beforeDigest(st, e, pkg);
@@ -9791,13 +9793,13 @@ pub fn verifySection(
         });
     }
     if (check.kinds == null and try storeHasExtraPackages(a, st, entries, target_os, check.report_extra)) {
-        check.fail("{s} holds files that the lock does not name; run `qpk install`", .{root});
+        check.fail("{s} holds files that the lock does not name; run {f}", .{ root, process_scope.here(&.{.{ .id = .install }}) });
         return error.HashMismatch;
     }
     if (check.top_level == .refuse) {
         if (try leftoverAtTop(a, st.fd)) |name| {
             defer a.free(name);
-            check.fail("unexpected entry '{s}' in {s} (an older qpk can have left it); run `qpk install` to rebuild", .{ name, root });
+            check.fail("unexpected entry '{s}' in {s} (an older qpk can have left it); run {f} to rebuild", .{ name, root, process_scope.here(&.{.{ .id = .install }}) });
             return error.HashMismatch;
         }
     }
@@ -9825,6 +9827,7 @@ fn reportUnexpectedOnTotalFailure(
 fn verifyPackagePayload(a: Allocator, _: std.Io, live_dir: []const u8, payload: []const u8) anyerror!void {
     var lf = try lock_reader.parseBytes(a, payload, .{
         .command = "",
+        .scope = process_scope.get(),
         .missing = .empty,
         .legacy_v1 = .allow,
         .earlier_v4 = .refuse,
@@ -9873,6 +9876,7 @@ pub fn completeGenerationDigest(a: Allocator, store_root: []const u8) !?[64]u8 {
         defer dir.close();
         const read = lock_reader.read(a, dir.fd, ".qpk-lock", ".qpk-lock", .{
             .command = "",
+            .scope = process_scope.get(),
             .missing = .empty,
             .legacy_v1 = .allow,
             .v4 = .allow,
@@ -9897,7 +9901,7 @@ pub fn completeGenerationDigest(a: Allocator, store_root: []const u8) !?[64]u8 {
 }
 
 fn printDamaged(store_root: []const u8, err: anyerror) void {
-    std.debug.print("qpk: the files in {s} do not match their lock ({s}), so `qpk rollback` will not go back to them\n", .{ store_root, @errorName(err) });
+    std.debug.print("qpk: the files in {s} do not match their lock ({s}), so {f} will not go back to them\n", .{ store_root, @errorName(err), process_scope.here(&.{.{ .id = .rollback }}) });
 }
 
 // The lock inside the directory is authoritative during publication. The
@@ -9929,6 +9933,7 @@ pub fn reconcileUserScopeFromLiveStore(
 
     var live_read = try lock_reader.read(a, opened_live.ok.fd, ".qpk-lock", store.STORE_LOCK_DISPLAY_PATH, .{
         .command = "recover",
+        .scope = process_scope.get(),
         .missing = .empty,
         .legacy_v1 = .allow,
         .v4 = .allow,
@@ -10018,7 +10023,7 @@ pub fn recoverProject(
         defer arena.deinit();
         const aa = arena.allocator();
         if (try gen.lock()) |bytes| {
-            const lf = try lock_reader.parseBytes(aa, bytes, .{ .command = "", .missing = .empty, .legacy_v1 = .allow, .v4 = .allow, .earlier_v4 = .rewrite });
+            const lf = try lock_reader.parseBytes(aa, bytes, .{ .command = "", .scope = process_scope.get(), .missing = .empty, .legacy_v1 = .allow, .v4 = .allow, .earlier_v4 = .rewrite });
             if (installedSection(aa, manifest.STORE_DIR, &lf, false)) |section| {
                 try printLiveNotBuilt(aa, "qpk recover", section.entries);
             } else |err| switch (err) {
@@ -10776,8 +10781,8 @@ pub fn refuseChangedShim(a: Allocator, io: std.Io, prefix: []const u8, dep: *con
     defer used.deinit(a);
     if (try patchsrc.verifyLockedPatch(a, fsopen.CWD, shim, &used.sha256) == .ok) return;
     std.debug.print(
-        "{s}the adapter shim '{s}' of '{s}' changed after {s} was written; run `qpk install` to use the new file\n",
-        .{ prefix, shim, dep.name, manifest.LOCK_FILE },
+        "{s}the adapter shim '{s}' of '{s}' changed after {s} was written; run {f} to use the new file\n",
+        .{ prefix, shim, dep.name, manifest.LOCK_FILE, process_scope.here(&.{.{ .id = .install }}) },
     );
     return FetchError.HashMismatch;
 }
@@ -10917,16 +10922,18 @@ pub fn resolveDeclaredWeightForInstall(
     }
 
     const sec = lf.sectionFor(triple) orelse {
-        std.debug.print("qpk install --weight: installed model '{s}' is not locked in {s}; run `qpk install` first\n", .{
+        std.debug.print("qpk install --weight: installed model '{s}' is not locked in {s}; run {f} first\n", .{
             matched_model.?,
             manifest.LOCK_FILE,
+            process_scope.here(&.{.{ .id = .install }}),
         });
         return error.IncompleteLockfile;
     };
     const model_entry = sec.findEntry(matched_model.?) orelse {
-        std.debug.print("qpk install --weight: installed model '{s}' is not locked in {s}; run `qpk install` first\n", .{
+        std.debug.print("qpk install --weight: installed model '{s}' is not locked in {s}; run {f} first\n", .{
             matched_model.?,
             manifest.LOCK_FILE,
+            process_scope.here(&.{.{ .id = .install }}),
         });
         return error.IncompleteLockfile;
     };
@@ -11009,6 +11016,7 @@ pub fn installTransactional(
     ldir.close();
     var old_read = try lock_reader.readFromGenerationWithBytes(a, gen, .{
         .command = "qpk install",
+        .scope = process_scope.get(),
         .missing = .empty,
         .legacy_v1 = options.legacy_v1,
         .earlier_v4 = options.earlier_v4,
@@ -11456,8 +11464,8 @@ pub fn installTransactional(
                     if (ps.findEntry(ne.name)) |oe| {
                         if (oe.built != ne.built) {
                             std.debug.print(
-                                "qpk: lockfile section '{s}' is out of date for '{s}' (built={}, expected built={}); run `qpk lock` to refresh {s}\n",
-                                .{ new_section.key, ne.name, oe.built, ne.built, manifest.LOCK_FILE },
+                                "qpk: lockfile section '{s}' is out of date for '{s}' (built={}, expected built={}); run {f} to refresh {s}\n",
+                                .{ new_section.key, ne.name, oe.built, ne.built, process_scope.here(&.{.{ .id = .lock }}), manifest.LOCK_FILE },
                             );
                             return error.ResolutionDrift;
                         }
@@ -11474,8 +11482,8 @@ pub fn installTransactional(
                         for (ps.entries.items) |*oe| {
                             if (std.mem.eql(u8, oe.base_identity_sha256 orelse continue, identity)) break;
                         } else std.debug.print(
-                            "qpk: {s} does not have the patches that a package gives '{s}' (an older qpk does not record them); run `qpk lock`\n",
-                            .{ manifest.LOCK_FILE, ne.name },
+                            "qpk: {s} does not have the patches that a package gives '{s}' (an older qpk does not record them); run {f}\n",
+                            .{ manifest.LOCK_FILE, ne.name, process_scope.here(&.{.{ .id = .lock }}) },
                         );
                     }
                     for (new_section.entries.items) |*ne| {
@@ -11483,8 +11491,8 @@ pub fn installTransactional(
                         const kind = ne.adapter orelse continue;
                         if (oe.adapter != null or adapter.AdapterKind.fromString(kind) != .monorepo_closure) continue;
                         std.debug.print(
-                            "qpk: {s} was written by an older qpk that does not know the archive layout of '{s}'; run `qpk lock` or `qpk update {s}`\n",
-                            .{ manifest.LOCK_FILE, ne.name, ne.name },
+                            "qpk: {s} was written by an older qpk that does not know the archive layout of '{s}'; run {f} or {f}\n",
+                            .{ manifest.LOCK_FILE, ne.name, process_scope.here(&.{.{ .id = .lock }}), process_scope.here(&.{.{ .id = .update, .args = &.{ne.name} }}) },
                         );
                     }
                 }
@@ -11524,9 +11532,9 @@ pub fn installTransactional(
             }
         }
         if (lf.earlier_v4_dropped_sections > 0) {
-            lock_reader.printEarlierV4RewriteNotice(lf, section_key);
+            lock_reader.printEarlierV4RewriteNotice(lf, section_key, process_scope.get());
         } else if (old_read.lock.earlier_v4_dropped_sections > 0) {
-            lock_reader.printEarlierV4RewriteNotice(&old_read.lock, section_key);
+            lock_reader.printEarlierV4RewriteNotice(&old_read.lock, section_key, process_scope.get());
         }
         return count;
     }
@@ -11567,7 +11575,7 @@ pub fn installTransactional(
         options.no_modify_path,
         &retain,
     );
-    try afterCommit(discardUnusedSlot(allocator, slot), "could not remove an unused history folder", "qpk gc");
+    try afterCommit(discardUnusedSlot(allocator, slot), "could not remove an unused history folder", process_scope.here(&.{.{ .id = .gc }}));
 
     // Release `LOCK_SH` before opportunistic `LOCK_EX | LOCK_NB` store refresh / staging sweep.
     if (gs_opt) |*gs| {
@@ -11588,7 +11596,7 @@ pub fn installTransactional(
     try afterCommit(
         runPostPublishStoreMaintenance(allocator, a, options.home_env, options.use_shared_store, rebuilt_refreshes.items),
         "skipped optional shared-store maintenance",
-        "qpk store gc",
+        process_scope.here(&.{.{ .id = .store_gc }}),
     );
 
     if (was_v4_rewrite) {
@@ -11601,9 +11609,9 @@ pub fn installTransactional(
         }
     }
     if (lf.earlier_v4_dropped_sections > 0) {
-        lock_reader.printEarlierV4RewriteNotice(lf, section_key);
+        lock_reader.printEarlierV4RewriteNotice(lf, section_key, process_scope.get());
     } else if (old_read.lock.earlier_v4_dropped_sections > 0) {
-        lock_reader.printEarlierV4RewriteNotice(&old_read.lock, section_key);
+        lock_reader.printEarlierV4RewriteNotice(&old_read.lock, section_key, process_scope.get());
     }
     return count;
 }
@@ -11611,10 +11619,10 @@ pub fn installTransactional(
 /// Boundary for a step after a committed change (#1809): the change stands, so every error of the
 /// step except `OutOfMemory` becomes a note with the command that repairs it. Command links and the
 /// shell PATH have their own, `bin_links.linkAfterCommit`.
-pub fn afterCommit(step: anyerror!void, what: []const u8, repair: []const u8) error{OutOfMemory}!void {
+pub fn afterCommit(step: anyerror!void, what: []const u8, repair: command_text.Text) error{OutOfMemory}!void {
     step catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => std.debug.print("qpk: note: {s} ({s}); to repair, run: {s}\n", .{ what, @errorName(err), repair }),
+        else => std.debug.print("qpk: note: {s} ({s}); to repair, run: {f}\n", .{ what, @errorName(err), repair.bare() }),
     };
 }
 
@@ -11674,7 +11682,7 @@ pub fn rollback(
         .source = .walk,
         .max_bytes = manifest.lock_max_bytes,
     });
-    const expected_hex = try manifest.requireTreeDigestV2(std.mem.trim(u8, digest, " \t\r\n"), slot);
+    const expected_hex = try manifest.requireTreeDigestV2(std.mem.trim(u8, digest, " \t\r\n"), slot, process_scope.get());
     const actual = try sha256Path(allocator, stage);
     if (!std.ascii.eqlIgnoreCase(expected_hex, &actual)) return error.HashMismatch;
 
@@ -11682,7 +11690,7 @@ pub fn rollback(
     // that it replaced, for example after `qpk lock` or `git pull` (#1801).
     var stage_dir = try fsopen.openDir(a, fsopen.CWD, stage, .{ .source = .project, .max_bytes = 0 });
     defer stage_dir.close();
-    var restored = try lock_reader.read(a, stage_dir.fd, ".qpk-lock", try childPath(a, stage, ".qpk-lock"), lock_reader.policyFor(.rollback));
+    var restored = try lock_reader.read(a, stage_dir.fd, ".qpk-lock", try childPath(a, stage, ".qpk-lock"), lock_reader.policyFor(.rollback, process_scope.get()));
     defer restored.deinit(a);
     if (!restored.wasPresent()) return error.NoPreviousInstallation;
     const section = try installedSection(a, stage, &restored.lock, true);
@@ -11712,7 +11720,7 @@ pub fn rollback(
         true,
         null,
     );
-    try afterCommit(reportRollback(a, present, &restored.lock, section), "rolled back, but could not check the result", "qpk verify");
+    try afterCommit(reportRollback(a, present, &restored.lock, section), "rolled back, but could not check the result", process_scope.here(&.{.{ .id = .verify }}));
 }
 
 fn reportRollback(a: Allocator, before: ?[]const u8, after: *const manifest.Lockfile, section: InstalledSection) !void {
@@ -11725,6 +11733,7 @@ fn reportRollback(a: Allocator, before: ?[]const u8, after: *const manifest.Lock
 fn reportOtherSections(a: Allocator, before: []const u8, after: *const manifest.Lockfile, installed_key: ?[]const u8) !void {
     const old = lock_reader.parseBytes(a, before, .{
         .command = "",
+        .scope = process_scope.get(),
         .missing = .empty,
         .legacy_v1 = .allow,
         .v4 = .allow,
@@ -11742,7 +11751,7 @@ fn reportOtherSections(a: Allocator, before: []const u8, after: *const manifest.
             const same = std.mem.eql(u8, try manifest.serializeEntriesCanonical(a, s.entries.items), try manifest.serializeEntriesCanonical(a, sec.entries.items));
             if (same) continue;
         }
-        std.debug.print("qpk rollback: {s} also goes back for {s}; run `qpk lock` for that target to update it\n", .{ manifest.LOCK_FILE, sec.key });
+        std.debug.print("qpk rollback: {s} also goes back for {s}; run {f} for that target to update it\n", .{ manifest.LOCK_FILE, sec.key, process_scope.here(&.{.{ .id = .lock }}) });
     }
 }
 
@@ -13601,7 +13610,7 @@ test "#962: fetcher installManifestDeps working_lock seed loops are OOM-safe" {
         \\        want: head
         \\
     ;
-    var lf_v3 = try lock_reader.parseBytes(gpa, v3_yaml, lock_reader.policyFor(.lock));
+    var lf_v3 = try lock_reader.parseBytes(gpa, v3_yaml, lock_reader.policyFor(.lock, null));
     defer lf_v3.deinit();
 
     const os_str = "linux";
@@ -13638,7 +13647,7 @@ test "#962: fetcher installManifestDeps working_lock seed loops are OOM-safe" {
         \\
     , .{ os_str, arch_str, os_str, arch_str, base_id, sha, base_id, sha });
     defer gpa.free(v4_yaml);
-    var lf_v4 = try lock_reader.parseBytes(gpa, v4_yaml, lock_reader.policyFor(.lock));
+    var lf_v4 = try lock_reader.parseBytes(gpa, v4_yaml, lock_reader.policyFor(.lock, null));
     defer lf_v4.deinit();
 
     const Helpers = struct {
@@ -13730,7 +13739,7 @@ test "#962: fetcher installTransactional working_lock seed loops are OOM-safe" {
         \\        want: head
         \\
     ;
-    var lf_v3 = try lock_reader.parseBytes(gpa, v3_yaml, lock_reader.policyFor(.lock));
+    var lf_v3 = try lock_reader.parseBytes(gpa, v3_yaml, lock_reader.policyFor(.lock, null));
     defer lf_v3.deinit();
 
     const os_str = "linux";
@@ -13767,7 +13776,7 @@ test "#962: fetcher installTransactional working_lock seed loops are OOM-safe" {
         \\
     , .{ os_str, arch_str, os_str, arch_str, base_id, sha, base_id, sha });
     defer gpa.free(v4_yaml);
-    var lf_v4 = try lock_reader.parseBytes(gpa, v4_yaml, lock_reader.policyFor(.lock));
+    var lf_v4 = try lock_reader.parseBytes(gpa, v4_yaml, lock_reader.policyFor(.lock, null));
     defer lf_v4.deinit();
 
     const Helpers = struct {
@@ -14885,9 +14894,9 @@ test "error-path: bindEdge, bindEdgeReplay, resolvedByteSource" {
 }
 
 test "afterCommit: every error but OutOfMemory is a note (#1809)" {
-    try afterCommit({}, "ok", "x");
-    try afterCommit(error.AccessDenied, "could not clean up", "qpk gc");
-    try std.testing.expectError(error.OutOfMemory, afterCommit(error.OutOfMemory, "oom", "x"));
+    try afterCommit({}, "ok", process_scope.here(&.{.{ .id = .gc }}));
+    try afterCommit(error.AccessDenied, "could not clean up", process_scope.here(&.{.{ .id = .gc }}));
+    try std.testing.expectError(error.OutOfMemory, afterCommit(error.OutOfMemory, "oom", process_scope.here(&.{.{ .id = .gc }})));
 }
 
 test "error-path: openGenerationWriteLinksLater, openGenerationWrite, openGenerationRead, recoverProject, reconcileUserScopeFromLiveStore, publishGeneration, runPostPublishStoreMaintenance, discardUnusedSlot, reportRollback, extractArchiveRootInStagingWithLimits, extractVerifiedTarballToDir, validateArchiveWithLimits, validateArchiveWithLimitsAndEnv, validateMembersWithLimits, verifyFrozenSectionReleasePins" {

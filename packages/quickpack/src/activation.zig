@@ -9,6 +9,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
+const process_scope = @import("process_scope.zig");
 const home_env_mod = @import("home_env.zig");
 const project_lock = @import("project_lock.zig");
 const store = @import("store.zig");
@@ -978,8 +979,8 @@ fn reportRecoveryRequired(cfg: JournalConfig, hist_display: []const u8, file: []
     std.debug.print(
         "qpk: recovery required — cannot use '{s}' ({s}).\n" ++
             "  Fix '{s}' (permissions or symlink) and re-run the command so recovery finishes,\n" ++
-            "  or move '{s}' aside and run `qpk install` to rebuild from your manifest and lockfile.\n",
-        .{ file, reason, file, hist_display },
+            "  or move '{s}' aside and run {f} to rebuild from your manifest and lockfile.\n",
+        .{ file, reason, file, hist_display, process_scope.here(&.{.{ .id = .install }}) },
     );
 }
 
@@ -1449,6 +1450,7 @@ fn openCommon(
             cfg.history_rel,
             history_path,
             &held_lock,
+            process_scope.here(&.{.{ .id = .recover }}),
             Body.ReadCtx{
                 .cfg = cfg,
                 .live_path = live_path,

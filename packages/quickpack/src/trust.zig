@@ -17,6 +17,7 @@ const qpk_trust_opts = @import("qpk_trust_opts");
 const fsopen = @import("fsopen");
 const qsgate = @import("qsgate");
 const quickterm = @import("quickterm");
+const process_scope = @import("process_scope.zig");
 const home_env_mod = @import("home_env.zig");
 const manifest = @import("manifest.zig");
 const store = @import("store.zig");
@@ -1260,8 +1261,8 @@ pub fn verifyThirdPartySshRelease(
     if (owner_entries.items.len > 0) {
         const advice = try std.fmt.allocPrint(
             a,
-            "After verifying a key rotation out-of-band, run `qpk trust add {s} <key>` (keeps earlier keys for older releases; revoke a compromised key with `qpk trust remove {s} --fingerprint <SHA256:...>`)",
-            .{ owner, owner },
+            "After verifying a key rotation out-of-band, run {f} (keeps earlier keys for older releases; revoke a compromised key with {f})",
+            .{ process_scope.here(&.{.{ .id = .trust_add, .args = &.{ owner, "<key>" } }}), process_scope.here(&.{.{ .id = .trust_remove, .args = &.{ owner, "--fingerprint", "<SHA256:...>" } }}) },
         );
         defer a.free(advice);
         return verifyKnownPublisher(a, io, owner_entries.items, repo_slug, advice, sums_body, sums_map, sig_bytes_opt, rel_pub_bytes_opt, tool_env);
@@ -1374,8 +1375,8 @@ pub fn verifyThirdPartySshRelease(
 
     // Sub-branch B3: Non-TTY or declined -> never write allowed_signers, build from source.
     std.debug.print(
-        "qpk: third-party publisher '{s}' ({s}, key {s}) is not trusted; run `qpk trust add {s} <key>` or pass `--trust-publisher {s}={s}` to allow ready-built installs (building from source)\n",
-        .{ owner, repo_slug, pub_info.fingerprint, owner, owner, pub_info.fingerprint },
+        "qpk: third-party publisher '{s}' ({s}, key {s}) is not trusted; run {f} or pass `--trust-publisher {s}={s}` to allow ready-built installs (building from source)\n",
+        .{ owner, repo_slug, pub_info.fingerprint, process_scope.here(&.{.{ .id = .trust_add, .args = &.{ owner, "<key>" } }}), owner, pub_info.fingerprint },
     );
     return .untrusted_fallback;
 }

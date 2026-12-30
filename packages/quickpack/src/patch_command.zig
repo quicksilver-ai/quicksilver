@@ -1,5 +1,6 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
+const process_scope = @import("process_scope.zig");
 const activation = @import("activation.zig");
 const declaration = @import("declaration.zig");
 const lock_reader = @import("lock_reader.zig");
@@ -24,18 +25,19 @@ fn capture(
     target: []const u8,
     path: []const u8,
 ) !CaptureOutcome {
-    const policy = lock_reader.policyFor(.patch_edit);
+    const policy = lock_reader.policyFor(.patch_edit, process_scope.get());
     var lock = try lock_reader.readFromGeneration(a, gen, policy);
     defer lock.deinit();
     var ot = try target_context.resolveTriple(a, io, target_env, m, null, null);
     defer ot.deinit(a);
     const triple = ot.triple();
     const sec = lock.sectionFor(triple) orelse {
-        std.debug.print("{s}: no lock section for {s}/{s}/{s}; run `qpk lock`\n", .{
+        std.debug.print("{s}: no lock section for {s}/{s}/{s}; run {f}\n", .{
             policy.command,
             triple.backend,
             triple.os,
             triple.arch,
+            process_scope.here(&.{.{ .id = .lock }}),
         });
         return error.NoSectionForBackend;
     };
@@ -179,7 +181,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, gen: *const activation.Generation, 
             old.deinit(a);
             return .{ .mutated = true };
         }
-        std.debug.print("Patch already registered at {s}. Edit it and run qpk install {s}\n", .{ path, name });
+        std.debug.print("Patch already registered at {s}. Edit it and run {f}\n", .{ path, process_scope.here(&.{.{ .id = .install, .args = &.{name} }}).bare() });
         return .{ .mutated = false };
     }
     if (remove) return error.UnknownPatch;
@@ -194,10 +196,10 @@ pub fn run(a: std.mem.Allocator, io: std.Io, gen: *const activation.Generation, 
         switch (outcome) {
             .created => {
                 created_path = try a.dupe(u8, path);
-                std.debug.print("Edit {s}, then run qpk install {s}\n", .{ path, name });
+                std.debug.print("Edit {s}, then run {f}\n", .{ path, process_scope.here(&.{.{ .id = .install, .args = &.{name} }}).bare() });
             },
             .reused => {
-                std.debug.print("Re-registered existing patch at {s}. Edit it and run qpk install {s}\n", .{ path, name });
+                std.debug.print("Re-registered existing patch at {s}. Edit it and run {f}\n", .{ path, process_scope.here(&.{.{ .id = .install, .args = &.{name} }}).bare() });
             },
         }
     } else {
