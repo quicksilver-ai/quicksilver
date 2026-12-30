@@ -2504,6 +2504,8 @@ test "quickdraft.session (#1100 PR3): SamplingProfile, boundary terminations, co
     try std.testing.expectEqual(qd.SpecArm.greedy, (qd.SamplingProfile{ .temperature = 0.0 }).selectArm());
     try std.testing.expectEqual(qd.SpecArm.greedy, (qd.SamplingProfile{ .temperature = 0.8, .top_k = 1 }).selectArm());
     try std.testing.expectEqual(qd.SpecArm.stochastic, (qd.SamplingProfile{ .temperature = 0.7 }).selectArm());
+    try std.testing.expectEqual(qd.SpecArm.greedy, (qd.SamplingProfile{ .temperature = 0.005, .thinking_temperature = 0.0099 }).selectArm());
+    try std.testing.expectEqual(qd.SpecArm.stochastic, (qd.SamplingProfile{ .temperature = 0.01 }).selectArm());
     try std.testing.expectEqual(qd.SpecArm.off, (qd.SamplingProfile{ .temperature = 0.0, .penalized = true }).selectArm());
     try std.testing.expectEqual(qd.SpecArm.off, (qd.SamplingProfile{ .temperature = 0.0, .has_constraint = true }).selectArm());
     try std.testing.expectEqual(qd.SpecArm.off, (qd.SamplingProfile{ .temperature = 0.0, .logprobs_n = 1 }).selectArm());
