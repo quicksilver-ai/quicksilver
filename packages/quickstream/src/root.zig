@@ -11,6 +11,8 @@
 pub const weight_stream = @import("weight_stream.zig");
 pub const transfer_ring = @import("transfer_ring.zig");
 pub const token_stream = @import("token_stream.zig");
+pub const dma_queue = @import("dma_queue.zig");
+pub const vram_pool = @import("vram_pool.zig");
 
 // Weight streaming exports.
 pub const LayerRange = weight_stream.LayerRange;
@@ -42,3 +44,20 @@ pub const Utf8StreamBuffer = token_stream.Utf8StreamBuffer;
 pub const StopSequenceMatcher = token_stream.StopSequenceMatcher;
 pub const CheckResult = token_stream.CheckResult;
 pub const formatSseDelta = token_stream.formatSseDelta;
+
+// GPU VRAM streaming & async DMA exports.
+pub const DmaError = dma_queue.DmaError;
+pub const DmaFence = dma_queue.DmaFence;
+pub const DmaTelemetry = dma_queue.DmaTelemetry;
+pub const DmaVTable = dma_queue.DmaVTable;
+pub const DmaQueue = dma_queue.DmaQueue;
+pub const MockDmaBackend = dma_queue.MockDmaBackend;
+
+pub const VramBudgetError = vram_pool.VramBudgetError;
+pub const VramPoolError = vram_pool.VramPoolError;
+pub const VramBudgetInput = vram_pool.VramBudgetInput;
+pub const VramBudgetPlan = vram_pool.VramBudgetPlan;
+pub const AcquireOutcome = vram_pool.AcquireOutcome;
+pub const ShrinkOutcome = vram_pool.ShrinkOutcome;
+pub const VramPoolTelemetry = vram_pool.VramPoolTelemetry;
+pub const VramSlabPool = vram_pool.VramSlabPool;

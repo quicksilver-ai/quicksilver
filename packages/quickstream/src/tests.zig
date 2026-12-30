@@ -617,3 +617,170 @@ test "quickstream.token_stream: SpscTokenRing.len wraparound clamp and Utf8Strea
     try std.testing.expectEqualStrings("🚀!", p2);
     try std.testing.expectEqual(@as(usize, 0), ubuf.pendingLen());
 }
+
+test "quickstream.transfer_ring: initWithBacking wraps caller-owned pinned memory without freeing it" {
+    var pinned_mem: [4 * 64]u8 = @splat(0);
+    var ring = try qst.TransferRing.initWithBacking(std.testing.allocator, 4, 64, &pinned_mem);
+    defer ring.deinit();
+
+    try std.testing.expect(!ring.owns_backing);
+    try std.testing.expectEqual(@as(usize, 4), ring.slotCount());
+    const s0 = ring.acquireStaging().?;
+    @memcpy(s0.buf[0..4], "CUDA");
+    try ring.markInFlight(s0.slot_idx, 10, 4);
+    try std.testing.expectEqual(@as(u64, 10), ring.oldestInFlight().?.generation);
+    try std.testing.expectEqualStrings("CUDA", pinned_mem[0..4]);
+
+    // Undersized external backing is rejected fail-closed.
+    try std.testing.expectError(
+        error.InvalidConfig,
+        qst.TransferRing.initWithBacking(std.testing.allocator, 4, 64, pinned_mem[0..128]),
+    );
+}
+
+test "quickstream.dma_queue: staged H2D DMA, ring backpressure recycle, compute wait, and D2H verification" {
+    const allocator = std.testing.allocator;
+    var mock = try qst.MockDmaBackend.init(allocator, 4096, 0x10000);
+    defer mock.deinit();
+    mock.auto_complete = false;
+
+    var pinned_backing: [2 * 256]u8 = @splat(0);
+    var ring = try qst.TransferRing.initWithBacking(allocator, 2, 256, &pinned_backing);
+    defer ring.deinit();
+
+    var q = qst.DmaQueue.init(&mock, qst.MockDmaBackend.vtable(), &ring);
+
+    const payload_a = "expert-slab-A-0123456789";
+    const payload_b = "expert-slab-B-9876543210";
+    const payload_c = "expert-slab-C-abcdefghij";
+
+    const f1 = try q.stageAndCopyH2DAsync(0x10000, payload_a);
+    const f2 = try q.stageAndCopyH2DAsync(0x10100, payload_b);
+    try std.testing.expectEqual(@as(usize, 2), ring.inFlightCount());
+    try std.testing.expect(!q.pollFence(f1));
+    try std.testing.expect(!q.pollFence(f2));
+
+    // Third staged copy fills the 2-slot ring -> automatically syncs oldest fence (f1) and recycles slot 0!
+    const f3 = try q.stageAndCopyH2DAsync(0x10200, payload_c);
+    try std.testing.expectEqual(@as(u64, 1), q.telemetry.ring_stalls);
+    try std.testing.expectEqual(@as(usize, 2), ring.inFlightCount());
+
+    var dummy_stream: u8 = 0;
+    try q.waitOnCompute(&dummy_stream, f3);
+    try std.testing.expectEqual(@as(u64, 1), mock.wait_count);
+    try std.testing.expectEqual(f3, mock.last_wait_fence);
+
+    try q.syncFence(f3);
+    try std.testing.expectEqual(@as(usize, 0), ring.inFlightCount());
+    try std.testing.expectEqual(@as(usize, 2), ring.idleCount());
+
+    // Read back via async D2H and verify exact bytes.
+    var readback: [payload_c.len]u8 = @splat(0);
+    try q.copyD2HAsync(&readback, 0x10200);
+    try std.testing.expectEqualStrings(payload_c, &readback);
+    try std.testing.expectEqual(@as(u64, 3), q.telemetry.h2d_ops);
+    try std.testing.expectEqual(@as(u64, 1), q.telemetry.d2h_ops);
+    try std.testing.expectError(error.InvalidFence, q.syncFence(0));
+    try std.testing.expectError(error.InvalidFence, q.syncFence(999));
+}
+
+test "quickstream.vram_pool: VramBudgetPlan resident fast path, 32 GiB 1M spill, and fail-closed OOM" {
+    const GiB: usize = 1024 * 1024 * 1024;
+    const slab: usize = 1_843_200; // ~1.76 MiB expert blob
+
+    // Case 1: 96 GiB GPU fits all 10,240 experts + 15 GiB fixed -> streaming_enabled == false (0% overhead).
+    const plan_96g = try qst.VramBudgetPlan.compute(.{
+        .total_vram_bytes = 96 * GiB,
+        .free_vram_bytes = 95 * GiB,
+        .headroom_bytes = 1 * GiB,
+        .fixed_resident_bytes = 15 * GiB,
+        .slab_bytes = slab,
+        .total_slabs = 10240,
+        .min_resident_slabs = 256,
+    });
+    try std.testing.expect(!plan_96g.streaming_enabled);
+    try std.testing.expectEqual(@as(usize, 10240), plan_96g.resident_slabs);
+    try std.testing.expectEqual(@as(usize, 0), plan_96g.spilled_slabs);
+
+    // Case 2: 32 GiB RTX 5090 at 1M INT8-KV (~15 GiB fixed + ~17.6 GiB experts) -> spills cold tail cleanly.
+    const plan_32g = try qst.VramBudgetPlan.compute(.{
+        .total_vram_bytes = 32 * GiB,
+        .free_vram_bytes = 31 * GiB,
+        .headroom_bytes = 1 * GiB,
+        .fixed_resident_bytes = 15 * GiB,
+        .slab_bytes = slab,
+        .total_slabs = 10240,
+        .min_resident_slabs = 256,
+    });
+    try std.testing.expect(plan_32g.streaming_enabled);
+    try std.testing.expect(plan_32g.resident_slabs >= 8000 and plan_32g.resident_slabs < 10240);
+    try std.testing.expectEqual(@as(usize, 10240) - plan_32g.resident_slabs, plan_32g.spilled_slabs);
+
+    // Case 3: Fail-closed when usable VRAM cannot even fit fixed + 1 layer floor (256 slabs).
+    try std.testing.expectError(error.InsufficientVramBudget, qst.VramBudgetPlan.compute(.{
+        .total_vram_bytes = 16 * GiB,
+        .free_vram_bytes = 16 * GiB,
+        .headroom_bytes = 1 * GiB,
+        .fixed_resident_bytes = 15 * GiB,
+        .slab_bytes = slab,
+        .total_slabs = 10240,
+        .min_resident_slabs = 256,
+    }));
+}
+
+test "quickstream.vram_pool: VramSlabPool LRU eviction, pin protection, group residency, and elastic shrink/grow" {
+    const allocator = std.testing.allocator;
+    // 4 groups x 4 slabs = 16 logical slabs, 8 VRAM capacity slots, min 4 active slots.
+    var pool = try qst.VramSlabPool.init(allocator, 0x1000_0000, 4096, 4, 4, 8, 4);
+    defer pool.deinit();
+
+    try pool.populateInitial(8);
+    try std.testing.expect(pool.isGroupFullyResident(0));
+    try std.testing.expect(pool.isGroupFullyResident(1));
+    try std.testing.expect(!pool.isGroupFullyResident(2));
+    try std.testing.expectEqual(@as(u32, 8), pool.resident_count);
+
+    // Touch slab 0 so slab 1 becomes the oldest LRU victim; pin slab 1 so slab 2 is chosen instead.
+    switch (try pool.acquireOrEvict(0)) {
+        .hit => |s| try std.testing.expectEqual(@as(u32, 0), s),
+        .miss_promote => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(pool.pin(1));
+
+    // Promote logical slab 8 (group 2, local 0) -> must evict slab 2 (slot 2), NOT pinned slab 1!
+    switch (try pool.acquireOrEvict(8)) {
+        .miss_promote => |m| {
+            try std.testing.expectEqual(@as(u32, 2), m.slot);
+            try std.testing.expectEqual(@as(?u32, 2), m.evicted_logical_id);
+        },
+        .hit => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(?u32, null), pool.lookup(2));
+    try std.testing.expectEqual(@as(?u32, 2), pool.lookup(8));
+    try std.testing.expect(!pool.isGroupFullyResident(0));
+    try std.testing.expectEqual(@as(u64, 0x1000_0000 + 2 * 4096), pool.slotDeviceAddr(2));
+
+    // Pinning all active slots causes fail-closed AllSlotsPinned on a miss.
+    pool.unpinAll();
+    for (0..pool.active_slabs) |s| {
+        const owner: u32 = @intCast(pool.slot_owner[s]);
+        try std.testing.expect(pool.pin(owner));
+    }
+    try std.testing.expectError(error.AllSlotsPinned, pool.acquireOrEvict(9));
+
+    // Elastic shrink refuses while tail slots are pinned, succeeds once unpinned, and grow restores them.
+    try std.testing.expectError(error.CannotShrinkPinned, pool.shrink(2));
+    pool.unpinAll();
+    try std.testing.expectError(error.BelowMinSlabs, pool.shrink(5));
+    const shrunk = try pool.shrink(2);
+    try std.testing.expectEqual(@as(u32, 6), shrunk.new_active_slabs);
+    try std.testing.expectEqual(@as(u32, 2), shrunk.evicted_count);
+    try std.testing.expectEqual(@as(usize, 8192), shrunk.freed_bytes);
+    try std.testing.expectEqual(@as(usize, 8192), pool.loanedTailBytes());
+    try std.testing.expectEqual(@as(u64, 0x1000_0000 + 6 * 4096), pool.loanedTailDeviceAddr());
+
+    const restored = pool.grow(4); // clamped to capacity 8
+    try std.testing.expectEqual(@as(u32, 2), restored);
+    try std.testing.expectEqual(@as(u32, 8), pool.active_slabs);
+    try std.testing.expectEqual(@as(usize, 0), pool.loanedTailBytes());
+}
