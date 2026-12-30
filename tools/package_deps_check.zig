@@ -165,6 +165,9 @@ pub const CheckOptions = struct {
     outside_reads: []const OutsideRead = &OUTSIDE_READS,
     core_deps: []const []const u8 = &CORE_DEPS,
     core_hooks: []const CoreHook = &(CORE_HOOKS ++ CORE_TEST_HELPERS),
+    /// The files that `build.zig` does not build for this target or configuration (`unconfigured_test_paths` there; an entry that ends
+    /// with `/` is a folder). The import map may lack their module names, so A5 accepts an unknown name in them, and nothing else.
+    unconfigured_paths: []const []const u8 = &.{},
     /// Additional target package names referenced by non-Zig channels (e.g., kernel-group
     /// C++ `#include` / `.cpp_header` refs already verified by R4) so A1's unused check
     /// recognizes them as live dependencies.
@@ -1542,6 +1545,13 @@ fn coreDepOf(core_deps: []const []const u8, path: []const u8) ?usize {
     return null;
 }
 
+fn isUnconfigured(paths: []const []const u8, file: []const u8) bool {
+    for (paths) |p| {
+        if (std.mem.eql(u8, file, p) or (std.mem.endsWith(u8, p, "/") and std.mem.startsWith(u8, file, p))) return true;
+    }
+    return false;
+}
+
 /// The files below `dir_rel` that end with `suffix`, without build scripts.
 fn collectFiles(a: std.mem.Allocator, dir_fd: fsopen.Fd, dir_rel: []const u8, suffix: []const u8, out: *std.ArrayListUnmanaged([]u8)) !void {
     var it = try fsopen.iterate(a, dir_fd);
@@ -1676,6 +1686,7 @@ fn checkCoreImports(
                     }
                 }
                 const above = targetAbove(import_map, im.name, home, opts.core_deps, dep_hits) catch |err| {
+                    if (isUnconfigured(opts.unconfigured_paths, file)) continue;
                     logFail(opts.quiet, "[package-deps-check] A5 FAIL {s}: unknown @import(\"{s}\") not in configured build graph\n", .{ file, im.name });
                     recordErr(first_err, err);
                     continue;
@@ -3129,6 +3140,7 @@ const CoreCase = struct {
     file: ?[2][]const u8 = null,
     core_deps: []const []const u8 = &.{ "packages/fsopen", "packages/qsyaml" },
     core_hooks: []const CoreHook = &.{.{ .name = "core_hook_impl", .file = "src/hook.zig" }},
+    unconfigured_paths: []const []const u8 = &.{},
     want: ?anyerror,
 };
 
@@ -3147,6 +3159,7 @@ fn runCoreCase(a: std.mem.Allocator, root_fd: fsopen.Fd, c: CoreCase) !void {
     try checkCoreImports(a, repo.fd, &map, &.{ kernel, lib }, .{
         .core_deps = c.core_deps,
         .core_hooks = c.core_hooks,
+        .unconfigured_paths = c.unconfigured_paths,
         .quiet = true,
     }, &first_err);
     if (c.want) |want| {
@@ -3199,6 +3212,24 @@ test "package-deps-check: A5 the core and its tests import src/, CORE_DEPS and t
         .{ .name = "row that imports no row", .core_deps = &.{"packages/fsopen"}, .want = error.UpwardCoreImport },
         .{ .name = "Metal source", .file = .{ "repo/src/sub/k.metal", "" }, .want = error.MetalSourceInCore },
         .{ .name = "unknown import", .file = .{ "repo/src/u.zig", "const u = @import(\"nowhere\");\n" }, .want = error.UnknownZigImport },
+        .{
+            .name = "unknown import beside an unconfigured file",
+            .file = .{ "repo/src/u.zig", "const u = @import(\"nowhere\");\n" },
+            .unconfigured_paths = &.{ "src/u", "src/mac_test.zig" },
+            .want = error.UnknownZigImport,
+        },
+        .{
+            .name = "unknown import in an unconfigured file",
+            .file = .{ "repo/src/mac_test.zig", "const u = @import(\"nowhere\");\n" },
+            .unconfigured_paths = &.{"src/mac_test.zig"},
+            .want = null,
+        },
+        .{
+            .name = "kernel package in an unconfigured folder",
+            .file = .{ "repo/src/mac/a_test.zig", "const u = @import(\"nowhere\");\nconst c = @import(\"quickgroup_common\");\n" },
+            .unconfigured_paths = &.{"src/mac/"},
+            .want = error.UpwardCoreImport,
+        },
     };
     for (cases) |c| {
         var tmp = std.testing.tmpDir(.{});

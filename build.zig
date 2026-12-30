@@ -7063,6 +7063,7 @@ pub fn build(b: *std.Build) void {
         if (run_kg_check_opt) |run_kg_check| {
             run_kg_check.addArg("--imports");
             run_kg_check.addFileArg(pg_imports.imports_tsv);
+            for (unconfigured_test_paths.items) |p| run_kg_check.addArgs(&.{ "--unconfigured", p });
         }
     }
 
