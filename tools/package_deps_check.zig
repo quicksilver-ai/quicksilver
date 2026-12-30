@@ -26,7 +26,7 @@
 //!       root imports it (otherwise its tests never run). A file under `src/gpu_tests/` imports by path
 //!       only inside `src/`, and the root reaches it, or `build.zig` makes it the root of its own binary.
 //! - A5: A file under `src/` imports only `src/`, the packages below the core (`CORE_DEPS`) and its own build hook (`CORE_HOOKS`).
-//!       Its tests may also import the shared test helpers (`CORE_TEST_SUPPORT`). Outside their tests, the `CORE_DEPS` import only each
+//!       This covers its tests too; `CORE_TEST_HELPERS` names the exceptions. Outside their tests, the `CORE_DEPS` import only each
 //!       other and are of kind `lib`, so no import leads from the core to a package that depends on it. `src/` holds no Metal kernel
 //!       source (`.metal`) (#1644).
 
@@ -99,6 +99,19 @@ pub const CORE_HOOKS = [_]CoreHook{
     .{ .name = "aot_hook_impl", .file = "src/aot_hook.zig" },
 };
 
+/// The core tests that use the shared helpers in `packages/qs_test_support`. Some helpers there import `quickmlx`, so a new test in
+/// `src/` does not get a row: move it to the package that it needs. The rows go when the helpers that need only the core are apart (#1644).
+pub const CORE_TEST_HELPERS = [_]CoreHook{
+    // `gpu_common`: the residency-set gate.
+    .{ .name = "qs_test_support", .file = "src/gpu_tests/residency.zig" },
+    // `gpu_common`: skip or fail without a Metal device. The file must run last in the GPU test binary, after the tests of all packages.
+    .{ .name = "qs_test_support", .file = "src/gpu_tests/kernel_coverage_gate.zig" },
+    // `counting_mock`: needs only the core.
+    .{ .name = "qs_test_support", .file = "src/op_contract_tests.zig" },
+    // `fake_backend.zig` as a module of its own: needs only the core.
+    .{ .name = "fake_backend", .file = "src/residency_hold_tests.zig" },
+};
+
 pub const PackageDepsError = error{
     InvalidImportsTsv,
     ImportNameConflict,
@@ -151,7 +164,7 @@ pub const CheckOptions = struct {
     d8_allowlist: []const D8AllowEntry = &D8_BUILD_ALLOWLIST,
     outside_reads: []const OutsideRead = &OUTSIDE_READS,
     core_deps: []const []const u8 = &CORE_DEPS,
-    core_hooks: []const CoreHook = &CORE_HOOKS,
+    core_hooks: []const CoreHook = &(CORE_HOOKS ++ CORE_TEST_HELPERS),
     /// Additional target package names referenced by non-Zig channels (e.g., kernel-group
     /// C++ `#include` / `.cpp_header` refs already verified by R4) so A1's unused check
     /// recognizes them as live dependencies.
@@ -1517,8 +1530,6 @@ fn checkPackageGpuTests(
 }
 
 const CORE = "src";
-/// The shared test helpers. Some of them import packages above the core, but no shipped file reaches them.
-const CORE_TEST_SUPPORT = "packages/qs_test_support";
 
 fn isUnder(path: []const u8, dir: []const u8) bool {
     return path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/';
@@ -1581,29 +1592,26 @@ fn freeLists(a: std.mem.Allocator, files: *std.ArrayListUnmanaged([]u8), imports
     imports.deinit(a);
 }
 
-/// The first target of `name` that is not `<options>`, below `home` or `support`, or in a row of `core_deps` (whose hit it counts).
-/// Null: all are.
+/// The first target of `name` that is not `<options>`, below `home`, or in a row of `core_deps` (whose hit it counts). Null: all are.
 fn targetAbove(
     import_map: *const ImportMap,
     name: []const u8,
     home: []const u8,
-    support: ?[]const u8,
     core_deps: []const []const u8,
     dep_hits: []usize,
 ) error{UnknownZigImport}!?[]const u8 {
     const targets = import_map.targets.get(name) orelse return error.UnknownZigImport;
     for (targets.items) |t| {
         if (std.mem.eql(u8, t, "<options>") or isUnder(t, home)) continue;
-        if (support) |s| if (isUnder(t, s)) continue;
         const i = coreDepOf(core_deps, t) orelse return t;
         dep_hits[i] += 1;
     }
     return null;
 }
 
-/// A5: a file in `src/` imports other files of `src/`, the rows of `CORE_DEPS` and its row of `CORE_HOOKS` only; its tests may also
-/// import `CORE_TEST_SUPPORT`. Outside its tests, a row of `CORE_DEPS` imports only its own folder and other rows, so no import leads
-/// from the core to a package that depends on it.
+/// A5: a file in `src/`, tests included, imports other files of `src/`, the rows of `CORE_DEPS` and its row of `CORE_HOOKS` or
+/// `CORE_TEST_HELPERS` only. Outside its tests, a row of `CORE_DEPS` imports only its own folder and other rows, so no import leads from
+/// the core to a package that depends on it.
 fn checkCoreImports(
     a: std.mem.Allocator,
     repo_fd: fsopen.Fd,
@@ -1655,21 +1663,19 @@ fn checkCoreImports(
             }
         }
         for (files.items) |file| {
-            const test_file = isTestRelPath(file[home.len + 1 ..]) or isUnder(file, CORE_GPU_TESTS);
-            if (hi > 0 and test_file) continue;
+            if (hi > 0 and isTestRelPath(file[home.len + 1 ..])) continue;
             for (imports.items) |im| a.free(im.name);
             imports.clearRetainingCapacity();
             try collectNamedImports(a, repo_fd, file, &imports);
             next_import: for (imports.items) |im| {
-                const in_test = test_file or im.in_test;
-                if (hi > 0 and in_test) continue;
+                if (hi > 0 and im.in_test) continue;
                 for (opts.core_hooks, hook_hits) |h, *n| {
                     if (std.mem.eql(u8, h.name, im.name) and std.mem.eql(u8, h.file, file)) {
                         n.* += 1;
                         continue :next_import;
                     }
                 }
-                const above = targetAbove(import_map, im.name, home, if (in_test) CORE_TEST_SUPPORT else null, opts.core_deps, dep_hits) catch |err| {
+                const above = targetAbove(import_map, im.name, home, opts.core_deps, dep_hits) catch |err| {
                     logFail(opts.quiet, "[package-deps-check] A5 FAIL {s}: unknown @import(\"{s}\") not in configured build graph\n", .{ file, im.name });
                     recordErr(first_err, err);
                     continue;
@@ -1693,7 +1699,7 @@ fn checkCoreImports(
     }
     for (opts.core_hooks, hook_hits) |h, n| {
         if (n == 0) {
-            logFail(opts.quiet, "[package-deps-check] A5 FAIL stale CORE_HOOKS row '{s}' '{s}'\n", .{ h.name, h.file });
+            logFail(opts.quiet, "[package-deps-check] A5 FAIL stale CORE_HOOKS or CORE_TEST_HELPERS row '{s}' '{s}'\n", .{ h.name, h.file });
             recordErr(first_err, error.StaleAllowlistEntry);
         }
     }
@@ -3154,7 +3160,7 @@ fn runCoreCase(a: std.mem.Allocator, root_fd: fsopen.Fd, c: CoreCase) !void {
     }
 }
 
-test "package-deps-check: A5 the core imports src/, CORE_DEPS and its hooks only, its tests also the test helpers, and CORE_DEPS never reach back" {
+test "package-deps-check: A5 the core and its tests import src/, CORE_DEPS and their listed modules only, and CORE_DEPS never reach back" {
     const a = std.testing.allocator;
     const cases = [_]CoreCase{
         // No file of src/ imports qsyaml; the import of fsopen keeps its row alive.
@@ -3164,9 +3170,13 @@ test "package-deps-check: A5 the core imports src/, CORE_DEPS and its hooks only
         .{ .name = "kernel package in a test block", .file = .{ "repo/src/bad.zig", "test {\n    _ = @import(\"quickgroup_common\");\n}\n" }, .want = error.UpwardCoreImport },
         .{ .name = "kernel package in a test file", .file = .{ "repo/src/bad_test.zig", "const c = @import(\"quickgroup_common\");\n" }, .want = error.UpwardCoreImport },
         .{ .name = "kernel package in a core GPU test", .file = .{ "repo/src/gpu_tests/k.zig", "const c = @import(\"quickgroup_common\");\n" }, .want = error.UpwardCoreImport },
-        .{ .name = "test helpers in a test file", .file = .{ "repo/src/ok_test.zig", "const s = @import(\"qs_test_support\");\n" }, .want = null },
-        .{ .name = "test helpers in a test block", .file = .{ "repo/src/ok.zig", "test {\n    _ = @import(\"qs_test_support\");\n}\n" }, .want = null },
-        .{ .name = "test helpers outside tests", .file = .{ "repo/src/bad.zig", "const s = @import(\"qs_test_support\");\n" }, .want = error.UpwardCoreImport },
+        .{ .name = "test helpers in an unlisted test file", .file = .{ "repo/src/bad_test.zig", "const s = @import(\"qs_test_support\");\n" }, .want = error.UpwardCoreImport },
+        .{
+            .name = "test helpers in a listed test file",
+            .file = .{ "repo/src/ok_test.zig", "const s = @import(\"qs_test_support\");\n" },
+            .core_hooks = &.{ .{ .name = "core_hook_impl", .file = "src/hook.zig" }, .{ .name = "qs_test_support", .file = "src/ok_test.zig" } },
+            .want = null,
+        },
         .{ .name = "hook outside its file", .file = .{ "repo/src/device.zig", "const impl = @import(\"core_hook_impl\");\n" }, .want = error.UpwardCoreImport },
         .{
             .name = "stale hook",
