@@ -165,7 +165,7 @@ def check_previous(expected=None):
 def leftovers():
     """What a killed command leaves in `.qpk-history`; the next command that takes the lock removes it."""
     return sorted(p.name for p in Path(".qpk-history").iterdir()
-                  if p.name.startswith((".tmp-", ".trash-", "restore.tmp", ".restore.tmp")))
+                  if p.name.startswith((".tmp-", ".trash-", "kept-", "restore.tmp", ".restore.tmp")))
 
 
 def seed(root, name):
@@ -1119,6 +1119,29 @@ def t20c_killed_recovery(root):
     print("PASS t20c-restore", flush=True)
 
 
+def t20f_killed_clean(root):
+    # `qpk clean` moves the store aside before it becomes trash. After a kill there, the next command removes it.
+    seed(root, "t20-clean-kept")
+    run(("clean",), "crash:clean-kept")
+    require([n[:5] for n in leftovers()] == ["kept-"] and not Path(".quickpack").exists(), f"the kill came at another step: {leftovers()}")
+    log = run(("gc", "--dry-run"))
+    require("would remove 1 leftover(s)" in log and len(leftovers()) == 1, f"gc --dry-run:\n{log}")
+    log = run(("gc",))
+    require("removed 1 leftover(s)" in log and not leftovers(), f"gc left {leftovers()}:\n{log}")
+    # A folder of qpk itself stays, and qpk says once where it is.
+    Path(".qpk-history/kept-abcdef/store/src").mkdir(parents=True)
+    log = run(("gc",))
+    require(log.count("'kept-abcdef'") == 1 and Path(".qpk-history/kept-abcdef/store/src").exists(), f"gc and a kept home:\n{log}")
+    # A folder that qpk cannot open stays too. The dry run names it and goes on.
+    locked = Path(".qpk-history/kept-locked")
+    locked.mkdir()
+    locked.chmod(0)
+    log = run(("gc", "--dry-run"))
+    locked.chmod(0o700)
+    require("cannot look into 'kept-locked'" in log, f"gc --dry-run and a folder without permission:\n{log}")
+    print("PASS t20f-clean", flush=True)
+
+
 def t20d_unfinished_link(root):
     # The repair of the command links removes a link that got no command name.
     seed(root, "t20-link")
@@ -1251,6 +1274,7 @@ with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
         t20c_killed_recovery(root)
         t20d_unfinished_link(root)
         t20e_build_lives_on(root)
+        t20f_killed_clean(root)
         t21_temporary_folder_of_publish(root)
     finally:
         os.chdir(original)

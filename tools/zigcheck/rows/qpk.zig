@@ -421,7 +421,7 @@ pub const rows = [_]Row{
             .{ .path = "packages/quickpack/src/activation.zig", .decl = "moveStoreFolder" },
             .{ .path = "packages/quickpack/src/activation.zig", .decl = "StorePlace" },
             .{ .path = "packages/quickpack/src/activation.zig", .decl = "StorePlace.trade" },
-            .{ .path = "packages/quickpack/src/activation.zig", .decl = "StorePlace.look" },
+            .{ .path = "packages/quickpack/src/activation.zig", .decl = "StorePlace.goBack" },
         },
         .allow = &.{
             .{

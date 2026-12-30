@@ -150,7 +150,7 @@ pub fn discardIfEmpty(gpa: Allocator, slot: []const u8) !void {
     }
     var dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .project, .max_bytes = 0 });
     defer dir.close();
-    try activation.trashSlot(a, dir.fd, std.fs.path.basename(slot), dir.fd, .slot);
+    try activation.trashSlot(a, dir.fd, std.fs.path.basename(slot), dir.fd);
     sweepTrashNonFatal(a, dir.fd);
 }
 
@@ -217,7 +217,7 @@ pub fn drop(gpa: Allocator, io: std.Io, name: []const u8) !usize {
         }
     }
 
-    for (gone.keys()) |id| try activation.trashSlot(a, dir.fd, id, dir.fd, .slot);
+    for (gone.keys()) |id| try activation.trashSlot(a, dir.fd, id, dir.fd);
     _ = try activation.sweepTrash(a, dir.fd);
     if (late_pointer) |id| {
         try activation.checkpoint("crash:pointer-late");
@@ -336,7 +336,12 @@ fn collectLocked(allocator: Allocator, dry_run: bool) !Report {
         var it = try fsopen.iterate(a, dir.fd);
         defer it.deinit();
         while (try it.next()) |entry| {
-            if (activation.isLeftover(entry.name)) report.leftovers += 1;
+            const forgotten = activation.isForgottenStore(a, dir.fd, entry.name) catch |err| blk: {
+                if (err == error.OutOfMemory) return err;
+                activation.printCannotLook(entry.name, err);
+                break :blk false;
+            };
+            if (activation.isLeftover(entry.name) or forgotten) report.leftovers += 1;
         }
     } else sweepTrashNonFatal(a, dir.fd);
 
@@ -423,7 +428,7 @@ fn collectLocked(allocator: Allocator, dry_run: bool) !Report {
             std.debug.print("qpk gc: note: ignoring legacy {s}/store/.pin; pins now live at {s}/.pin\n", .{ slot.path, slot.path });
         }
         if (!dry_run) {
-            try activation.trashSlot(a, dir.fd, entry.key_ptr.*, dir.fd, .slot);
+            try activation.trashSlot(a, dir.fd, entry.key_ptr.*, dir.fd);
             report.removed += 1;
         }
         std.debug.print("qpk gc: {s} {s}\n", .{ if (dry_run) "would remove" else "removed", slot.path });
