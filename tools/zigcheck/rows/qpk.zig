@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Row family `qpk` (QPK-1, QPK-4, QPK-TARGET-1, QPK-LOCK-1, QPK-LOCK-2, QPK-LOCK-3, QPK-STORE-1, QPK-STORE-2, QPK-STORE-3, QPK-STORE-4, QPK-STORE-5, QPK-REUSE-1, QPK-ARGV-1, QPK-CMD-1, QPK-MANIFEST-1, QPK-MANIFEST-2, QPK-MANIFEST-3, QPK-PKG-MANIFEST-1, QPK-PKG-MANIFEST-2) and its tests.
+//! Row family `qpk` (QPK-1, QPK-4, QPK-TARGET-1, QPK-LOCK-1, QPK-LOCK-2, QPK-LOCK-3, QPK-STORE-1, QPK-STORE-2, QPK-STORE-3, QPK-STORE-4, QPK-STORE-5, QPK-REUSE-1, QPK-ARGV-1, QPK-CMD-1, QPK-MANIFEST-1, QPK-MANIFEST-2, QPK-MANIFEST-3, QPK-MANIFEST-4, QPK-PKG-MANIFEST-1, QPK-PKG-MANIFEST-2) and its tests.
 
 const root = @import("../root.zig");
 const Row = root.Row;
@@ -638,7 +638,7 @@ pub const rows = [_]Row{
         .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "writeManifestTracked" }} } },
     },
     // #2054: nobody replaces `quickpack.yaml` past `manifest_edit.write`. `createNewFile` is free: it
-    // never touches a file that exists. `qpk init --force` writes whole new files with `project_init.writeProjectFile`.
+    // never touches a file that exists. `qpk init --force` is the exception: see QPK-MANIFEST-4.
     .{
         .id = "QPK-MANIFEST-3",
         .added_by = "manifest-edit-2054",
@@ -653,6 +653,19 @@ pub const rows = [_]Row{
             },
             .arg_names = &.{ "MANIFEST_FILE", "quickpack.yaml" },
         } },
+    },
+    // #2145: `writeProjectFile` can replace `quickpack.yaml`, and QPK-MANIFEST-3 does not see it, because the path is
+    // a variable. Only `qpk init` calls it, where the person asks for new files with `--force`.
+    .{
+        .id = "QPK-MANIFEST-4",
+        .added_by = "init-template-2145",
+        .scope = &.{"packages/quickpack/"},
+        .include_tests = false,
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/project_init.zig", .decl = "writeProjectFile" },
+            .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdInit" },
+        },
+        .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "writeProjectFile" }} } },
     },
     // #2041: the raw text of a command stays in `manifest.zig`. Everybody else prints the view with `{f}`.
     .{
@@ -1265,6 +1278,27 @@ test "QPK-MANIFEST-3: a direct replace of quickpack.yaml is refused in every fil
             defer r.deinit(a);
             try std.testing.expectEqual(case[1], th.countFindings(&r, row.id));
         }
+    }
+}
+
+test "QPK-MANIFEST-4: only qpk init writes whole project files" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const a = std.testing.allocator;
+    const row = th.findLiveRow("QPK-MANIFEST-4") orelse return error.MissingRow;
+    const single = [_]zc.Row{row};
+    const other = "fn cmdAdd(a: anytype, fd: i32, f: anytype) !void { try project_init.writeProjectFile(a, fd, f, true); }\n";
+    const init = "fn cmdInit(a: anytype, fd: i32, f: anytype) !void { try project_init.writeProjectFile(a, fd, f, true); }\n";
+    for ([_]struct { []const u8, []const u8, usize }{
+        .{ "packages/quickpack/src/main.zig", other, 1 },
+        .{ "packages/quickpack/src/patch_command.zig", init, 1 },
+        .{ "packages/quickpack/src/main.zig", init, 0 },
+    }) |case| {
+        try th.expectCleanParse(a, case[1]);
+        var r = try zc.checkSource(a, case[0], case[1], &single, th.NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(case[2], th.countFindings(&r, row.id));
     }
 }
 

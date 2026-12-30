@@ -4,7 +4,9 @@
 
 - Every listed template makes a package that builds against this repository and passes its own test.
 - Without `qs_model_vtable` in the C or C++ file, the build fails and names it.
-- With a qsrv: `qsrv check-abi` accepts the library, and a server answers with the prompt.
+- The same with the Quicksilver commit that the template pins, which is what a user builds. Needs the network.
+- That commit contains the previous qpk release, so a pull request with a new version must move it.
+- With a qsrv: `qsrv check-abi` accepts each library, and a server answers with the prompt.
 - A file or link in the way stops it before anything is written.
 
 Usage: scripts/test-qpk-init-template.py <path-to-qpk> [path-to-qsrv]
@@ -109,8 +111,63 @@ class InitTemplate(unittest.TestCase):
                     before = snapshot(self.work), snapshot(outside)
                     done = self.init("--template", "model-zig", *force, "my-model")
                     self.assertNotEqual(done.returncode, 0)
+                    self.assertNotIn("--force", done.stderr)
                     self.assertEqual((snapshot(self.work), snapshot(outside)), before)
                     (self.work / link).unlink()
+
+    @unittest.skipIf(os.geteuid() == 0, "root can write into every folder")
+    def test_failed_write_says_how_to_go_on(self):
+        recipes = self.work / "recipes"
+        recipes.mkdir(mode=0o555)
+        done = self.init("--template", "model-zig", "my-model")
+        recipes.chmod(0o755)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("recipes/metal/default.yaml", done.stderr)
+        self.assertRegex(done.stderr, r"\d+ of \d+ files are written\. .* --force")
+        self.assertTrue((self.work / "quickpack.yaml").is_file())
+        again = self.init("--template", "model-zig", "--force", "my-model")
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertTrue((recipes / "metal/default.yaml").is_file())
+
+    def pinned_commit(self):
+        return re.search(r"/archive/([0-9a-f]{40})\.tar\.gz", (self.work / "build.zig.zon").read_text())[1]
+
+    def test_pin_contains_the_previous_release(self):
+        done = self.init("--template", "model-zig", "my-model")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        version = re.search(r"(?m)^  version: (\d+)\.(\d+)\.(\d+)$", (ROOT / "packages/quickpack/quickpack.yaml").read_text())
+        own = tuple(int(n) for n in version.groups())
+        repo = self.top / "repo"
+        repo.mkdir()
+
+        def git(*args):
+            run = self.run_in(repo, "git", *args)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            return run.stdout
+
+        git("init", "-q")
+        git("remote", "add", "origin", "https://github.com/quicksilver-ai/quicksilver")
+        tags = re.findall(r"refs/tags/qpk-v(\d+)\.(\d+)\.(\d+)$", git("ls-remote", "--tags", "origin"), re.M)
+        previous = "refs/tags/qpk-v{}.{}.{}".format(*max(t for t in (tuple(map(int, tag)) for tag in tags) if t < own))
+        pin = self.pinned_commit()
+        git("fetch", "-q", "--filter=tree:0", "origin", pin, f"{previous}:{previous}")
+        contains = self.run_in(repo, "git", "merge-base", "--is-ancestor", previous, pin)
+        self.assertEqual(contains.returncode, 0, f"move TEMPLATE_QUICKSILVER_COMMIT: {pin} does not contain {previous}. {contains.stderr}")
+
+    def test_every_template_builds_with_its_pinned_commit(self):
+        # A new global cache, so that Zig downloads the commit and checks its hash.
+        env = dict(self.env, ZIG_LOCAL_CACHE_DIR=str(self.top / "cache"), ZIG_GLOBAL_CACHE_DIR=str(self.top / "global-cache"))
+        for template in self.templates():
+            with self.subTest(template=template):
+                self.work = self.top / template
+                self.work.mkdir()
+                done = self.init("--template", template, "my-model")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                built = self.run_in(self.work, "zig", "build", env=env)
+                self.assertEqual(built.returncode, 0, built.stderr[-4000:])
+                if QSRV and template.startswith("model-"):
+                    self.check_abi(f"zig-out/lib/libmy_model{SUFFIX}")
+                    self.serve(f"zig-out/lib/libmy_model{SUFFIX}")
 
     def use_this_repository(self):
         zon = self.work / "build.zig.zon"
