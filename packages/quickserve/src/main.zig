@@ -376,6 +376,7 @@ pub fn main(init: std.process.Init) !void {
                 const res = qs.recipes.resolveProjectBackend(arena, io, .{
                     .project_dir = ".",
                     .home_dir = env_cfg.get(.home),
+                    .quickpack_home = env_cfg.get(.quickpack_home),
                     .engine_arg = c.engine orelse qs.cli.DEFAULT_ENGINE,
                     .engine_explicit = c.engine != null,
                     .env_endpoint = env_cfg.get(.endpoint),

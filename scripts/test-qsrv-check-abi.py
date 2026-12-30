@@ -150,9 +150,9 @@ class CheckAbi(unittest.TestCase):
         )
         return library
 
-    def qsrv(self, *args, cwd=None):
-        env = {k: v for k, v in os.environ.items() if k not in ("QPK_DEVICE", "QSRV_RECIPE")}
-        env.update(QUICKDEVICE_FILE=str(self.tmp / "device.yaml"), QUICKSILVER_ENDPOINT="metal", HOME=str(self.tmp))
+    def qsrv(self, *args, cwd=None, **extra_env):
+        env = {k: v for k, v in os.environ.items() if k not in ("QPK_DEVICE", "QSRV_RECIPE", "QUICKPACK_HOME")}
+        env.update(QUICKDEVICE_FILE=str(self.tmp / "device.yaml"), QUICKSILVER_ENDPOINT="metal", HOME=str(self.tmp), **extra_env)
         return subprocess.run([QSRV, *args], cwd=cwd or self.tmp, env=env, capture_output=True, text=True, timeout=120)
 
     def check(self, *args, cwd=None):
@@ -311,6 +311,10 @@ class CheckAbi(unittest.TestCase):
         run = self.qsrv("check-abi", cwd=empty)
         self.assertEqual(run.returncode, 1)
         self.assertIn("no model package", run.stderr)
+        # Outside a project it looks for the user's packages in QUICKPACK_HOME, so it refuses a relative one.
+        run = self.qsrv("check-abi", cwd=empty, QUICKPACK_HOME="relative")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("QUICKPACK_HOME", run.stderr)
 
 
 if __name__ == "__main__":
