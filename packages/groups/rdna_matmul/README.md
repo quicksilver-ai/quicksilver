@@ -20,7 +20,7 @@ Covers 23 dual-chip `c512` prefill GEMMs, 14 dual-chip decode GEMVs, 20 `gfx1151
 
 - Modern `gfx1201` decode kernels (`63fd4bb`, 4 files; always process 4 rows): `k_gemv_q4_0_b4_fast`, `k_gemv_q8_b4_fast`, `k_gemv_q8_b4_k8192`, `k_lmhead_q4_0_b4_r128` (exact full-vocab target LM head; no 2-bit screen)
 
-- Modern `gfx1151` Wave 2A–2R decode & MTP draft-only LM-head screen kernels (`63fd4bb`): `k_gemv_bf16`, `k_gemv_q8_b4_k256`, `k_dec_q8hc_k8192`, `k_gemv_q4_0_b4_fast`, `k_gemv_bf16_b4_fast`, `k_gemv_q5k_b4`, and **drafts-only** `k_lmh_screen_b1` + `k_lmh_pick` + `k_head_pick_toph` (175 us 64K MTP draft head; drafts are always verified by the exact full-vocab target LM head)
+- Modern `gfx1151` Wave 2A–2R decode & MTP draft-only LM-head screen kernels (`63fd4bb`): `k_gemv_bf16`, `k_gemv_q8_b4_k256`, `k_dec_q8hc_k8192`, `k_gemv_q4_0_b4_fast`, `k_gemv_q8_b4_fast`, `k_gemv_bf16_b4_fast`, `k_gemv_q5k_b4`, `k_lmhead_q4_0_b4_r128` (exact target LM head), and **drafts-only** `k_lmh_screen_b1` + `k_lmh_pick` + `k_head_pick_toph` (175 us 64K MTP draft head; drafts are always verified by the exact full-vocab target LM head)
 
 - Modern `gfx1151` FP16 WMMA `c2048` (`Q4_0` and native `Q8_0` weights; weight `d * q` and activation `d * q` are each rounded to FP16 once before FP32 WMMA accumulation): `pf_gemm_h16o_gdn_in{,_q8}_c2048`, `pf_gemm_h16_qsa_in{,_q8}_c2048`, `pf_gemm_h16_out{,_q8}_c2048`, `pf_gemm_h16_shexp_gu{,_q8}_c2048`, `pf_gemm_h16a_shexp_dn{,_q8}_c2048`
 - Modern `gfx1151` `Q8_0` & fused HC `c2048`: `pf_gemm_ba_c2048`, `pf_gemm_hc_dn_c2048`, `pf_gemm_hc_upmix_c2048`

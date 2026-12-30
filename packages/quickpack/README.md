@@ -20,6 +20,8 @@ With Homebrew:
 brew install quicksilver-ai/tap/qpk
 ```
 
+With the full name, Homebrew trusts only this formula, and it can ask you to confirm. If Homebrew refuses to load the formula because the tap is not trusted, run `brew trust --formula quicksilver-ai/tap/qpk` and try again.
+
 With the signed installer script. First download the script, then run it:
 
 ```sh
@@ -92,12 +94,13 @@ The line about the device names your own computer. Later outputs on this page le
 | --- | --- |
 | `backend:metal`, `backend:cuda` | A Quicksilver [GPU backend](../backends/README.md). |
 | `hf://org/model` | The weights of a model from Hugging Face. |
-| `github:owner/repo` | A package from GitHub. |
+| `qwen4` | A package that the registry at `qsrv.ai` knows by a plain name. `qpk` prints the address that it stands for. |
+| `owner/repo` or `github:owner/repo` | A package from GitHub. |
 | `git:https://host/repo.git` | A package from another Git server. |
 | `https://host/file.tar.gz#sha256=…` | A file or an archive. The SHA-256 is required, and `http://` is refused. |
 | `path:../folder` | A package on your computer. `qpk` copies it. |
 
-Add `//folder` for a package inside a larger repository. Add `@version` for one version or a range of versions. `hf://` accepts only one revision. `https:` and `path:` accept neither. `qpk --help` shows every form.
+Add `//folder` for a package inside a larger repository. Add `@version` for one version or a range of versions. `hf://` accepts only one revision. `https:`, `path:` and plain names accept neither. `qpk --help` shows every form. Plain names and `owner/repo` need a `qpk` newer than 0.7.0.
 
 In a project, `qpk add` only downloads. If a package has a build command, run `qpk install` afterwards to build it. Every `backend:` package has one. For [your user](#install-for-your-user), `qpk add` also builds, and asks for the approval as `qpk install` does.
 
@@ -106,10 +109,11 @@ In a project, `qpk add` only downloads. If a package has a build command, run `q
 | Command | What it does |
 | --- | --- |
 | `qpk init [name]` | Sets up a project in the current folder (`quickpack.yaml`, `.gitignore`, `.quickpack/`); defaults `name` to the folder name. If something is in the way, it writes nothing. If a write fails later, it prints the command that finishes the project. |
-| `qpk init --template model-zig [name]` | Also creates a small model engine that `qsrv` can serve, and prints the two commands that build and start it. `qpk init --list-templates` lists the templates. |
+| `qpk init --template model-zig [name]` | Also creates a small model engine that `qsrv` can serve (`model-c` and `model-cpp` do the same in C and C++), and prints the two commands that build and start it. `qpk init --list-templates` lists the templates. |
 | `qpk add <what>`, `qpk remove <name>` | Changes the list in `quickpack.yaml`. In a folder without this file, it changes [the packages of your user](#install-for-your-user). |
 | `qpk lock` | Writes a new lock and downloads the packages. Run it after you edit `quickpack.yaml` by hand. Run `qpk install` afterwards to build them. |
 | `qpk install` | Installs and builds what the lock names, without optional weights. A Git branch, tag or range that the lock does not name stops it with `UnboundEdge`. Run `qpk lock` first. |
+| `qpk install <package>` | Adds a package to the list, locks it, installs it and builds it. |
 | `qpk install --weight <name>` | Installs weights that the project marks as optional. `qpk uninstall --weight <name>` removes them again. |
 | `qpk update` | Moves to the newest versions that the list allows. It keeps the builds of unchanged packages and names the others. Run `qpk install` afterwards to build them. |
 | `qpk verify` | Compares the installed files with the lock, for this kind of computer. For a package that qpk built, it compares them with the record that qpk wrote into `.quickpack/` after the build. |
@@ -124,6 +128,8 @@ In a project, `qpk add` only downloads. If a package has a build command, run `q
 | `qpk config get\|set\|unset\|list` | Sets the SSH key that signs your releases (`publish.signing_key`) and whether to sign by default (`publish.sign`). [Signing](../../docs/QUICKPACK-AUTHORING.md#sign-your-releases) has the steps. |
 | `qpk key generate\|select\|list\|show\|export` | Makes a key for signed releases, selects the one that signs, and prints fingerprints and public keys. It never replaces a key. |
 | `qpk trust add\|list\|remove` | Manages the SSH keys of other publishers that you trust. Compare a key's `SHA256:` fingerprint with one from another source before you add it. |
+| `qpk registry orgs`, `qpk registry show <org>`, `qpk registry history <org>` | Shows the organizations on [qsrv.ai](https://qsrv.ai), their repositories and members, and the last changes. `--json` prints JSON. A listing does not make a package trusted. |
+| `qpk registry register <org>`, `qpk registry add\|remove <org>/<repo>` | Registers your organization on qsrv.ai, and lists your repositories there. More commands manage its members and keys. [List your packages on qsrv.ai](../../docs/QUICKPACK-AUTHORING.md#list-your-packages-on-qsrvai) has the steps. |
 | `qpk rollback` | Goes back to the previous install, without a network. |
 
 Zig programs can read an installed project with the module `quickpack_lookup` ([src/lookup.zig](src/lookup.zig)). It only reads. `qsrv` uses it.
@@ -211,7 +217,7 @@ In CI, pass the fingerprint from the publisher's own channel on every `qpk` comm
 qpk install --frozen --trust-publisher <publisher>=SHA256:<base64>
 ```
 
-`qpk add`, `lock`, `update`, `install`, `approve` and `remove` accept this flag. `qpk` does not save it. You can give the flag more than once for one publisher, for example while it changes its key. `qpk` then accepts a release signed with any of these keys. `qpk` ignores the flag for a publisher that is already in your trusted keys file. With the flag, `qpk` stops if the release has no signature or another key, or if `ssh-keygen` is missing.
+`qpk add`, `lock`, `update`, `install`, `approve`, `remove` and `uninstall` accept this flag. `qpk` does not save it. You can give the flag more than once for one publisher, for example while it changes its key. `qpk` then accepts a release signed with any of these keys. `qpk` ignores the flag for a publisher that is already in your trusted keys file. With the flag, `qpk` stops if the release has no signature or another key, or if `ssh-keygen` is missing.
 
 The other way is to save the key once on each computer. A CI job that starts with an empty home folder must do this at the start of each job. Get the key line from the publisher's own channel:
 

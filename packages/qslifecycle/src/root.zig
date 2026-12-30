@@ -16,6 +16,12 @@ pub const SlotTable = handle.SlotTable;
 pub const Issuer = issued.Issuer;
 pub const KillableRef = killable_ref.KillableRef;
 
+/// Whether a request with this temperature takes the most likely token (the limit of mlx-serve).
+/// It is here because `quickengine` and `quickdraft` must agree on it and share no other package.
+pub fn isGreedyTemperature(temperature: f32) bool {
+    return temperature < 0.01;
+}
+
 test {
     _ = handle;
     _ = issued;

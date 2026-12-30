@@ -131,10 +131,12 @@ pub fn checkFingerprintInDir(
         };
     }
 
-    std.debug.print("{s}: FAIL resolution drift for section '{s}' (endpoint={s})\n", .{
+    std.debug.print("{s}: FAIL resolution drift for section '{s}' (endpoint={s}); run {f} to write the changes to {s}\n", .{
         command,
         sec.key,
         triple.backend,
+        process_scope.here(&.{.{ .id = .lock }}),
+        manifest.LOCK_FILE,
     });
     return error.ResolutionDrift;
 }

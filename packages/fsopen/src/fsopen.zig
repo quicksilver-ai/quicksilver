@@ -2177,36 +2177,26 @@ pub fn existsNoFollowAt(allocator: Allocator, dir_fd: Fd, name: []const u8) Erro
     return true;
 }
 
-/// Opens (or creates `0o600`) single-component lock file `name` under `dir_fd` with
-/// `O_NOFOLLOW | O_CLOEXEC` and acquires an advisory `flock(2)`.
+/// Opens (or creates `0o600`) single-component lock file `name` under `dir_fd`, without locking it.
 ///
-/// For `mode == .shared` ONLY, if `O_RDWR | O_CREAT` fails with `Error.ReadOnlyFs` (`EROFS`),
+/// For `mode == .shared` ONLY, if the open for writing fails with `Error.ReadOnlyFs` (`EROFS`),
 /// falls back to `O_RDONLY` without creating the file (returning `null` if the lock file is
 /// absent on the read-only mount). NEVER falls back on `Error.AccessDenied` (`EACCES`):
 /// on `EACCES` another process may still write, so failing closed is required (#1628).
+pub fn openLockFileForModeAt(allocator: Allocator, dir_fd: Fd, name: []const u8, mode: LockMode) Error!?Fd {
+    return openLockFileAt(allocator, dir_fd, name, true) catch |err| {
+        if (mode == .shared and err == Error.ReadOnlyFs) return openLockFileAt(allocator, dir_fd, name, false);
+        return err;
+    };
+}
+
+/// Opens the lock file as `openLockFileForModeAt` does and acquires an advisory `flock(2)`.
 ///
 /// Returns `null` ONLY for `.try_exclusive` when contended, or `.shared` on a read-only mount
 /// when `name` does not exist.
 pub fn openAndLockAt(allocator: Allocator, dir_fd: Fd, name: []const u8, mode: LockMode) Error!?FileLock {
-    if (!isSafePathComponent(name)) return Error.PathEscape;
-    const name_z = try allocator.dupeSentinel(u8, name, 0);
-    defer allocator.free(name_z);
-    const fd = openatRaw(dir_fd, name_z.ptr, .{
-        .ACCMODE = .RDWR,
-        .CREAT = true,
-        .NOFOLLOW = true,
-        .CLOEXEC = true,
-    }, 0o600) catch |err| blk_ro: {
-        if (mode == .shared and err == Error.ReadOnlyFs) {
-            const ro_fd = (try openLockFileAt(allocator, dir_fd, name, false)) orelse return null;
-            break :blk_ro ro_fd;
-        }
-        return err;
-    };
+    const fd = (try openLockFileForModeAt(allocator, dir_fd, name, mode)) orelse return null;
     errdefer _ = std.c.close(fd);
-
-    const st = try fstatFd(fd);
-    if (st.kind != .file) return Error.NotRegular;
 
     const op: c_int = switch (mode) {
         .shared => LOCK_SH,

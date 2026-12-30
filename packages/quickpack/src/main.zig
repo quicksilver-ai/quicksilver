@@ -8,6 +8,7 @@ const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
 const qsenv = @import("qsenv");
 const quickdevice = @import("quickdevice");
+const quickterm = @import("quickterm");
 const command_text = @import("command_text.zig");
 const process_scope = @import("process_scope.zig");
 const declaration = @import("declaration.zig");
@@ -48,6 +49,7 @@ const release_fetch = @import("release_fetch.zig");
 const config = @import("config.zig");
 const trust = @import("trust.zig");
 const publisher_keys = @import("publisher_keys.zig");
+const registry = @import("registry.zig");
 const project_init = @import("project_init.zig");
 
 const version = @import("version.zig");
@@ -110,6 +112,7 @@ const Ctx = struct {
     cli_env: CliEnv,
     global_dir: ?[]const u8 = null,
     auto_global: bool = false,
+    plain_names: PlainNames,
 };
 
 const Handler = *const fn (*Ctx, *const cli_args.Parsed) anyerror!void;
@@ -226,6 +229,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var publishers = try CliPublishers.init(ctx, parsed);
     defer publishers.deinit(ctx.gpa);
 
+    try startUserPackages(ctx, .add, parsed.positionals.items);
     var gen = try fetcher.openGenerationWrite(allocator, io, ctx.cli_env.homeEnv(), ctx.global_dir);
     defer gen.deinit();
 
@@ -233,9 +237,13 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer m.deinit();
 
     // With `--name`, the user asks for an entry of that name, whatever is declared already.
-    const spec: package_arg.Spec = switch (package_arg.resolve(if (explicit_name == null) &m else null, spec_str)) {
+    const spec: package_arg.Spec = found: switch (package_arg.resolve(if (explicit_name == null) &m else null, spec_str)) {
         .spec => |s| s,
-        .unknown => .{ .text = spec_str },
+        .unknown => {
+            var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.add, process_scope.get()));
+            defer lf.deinit();
+            continue :found try findPlainName(ctx, .add, &m, &lf, spec_str, explicit_name != null);
+        },
         .declared => |name| {
             const pin = try m.findDepConst(name).?.formatSourceDisplayAlloc(allocator);
             defer allocator.free(pin);
@@ -260,7 +268,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
     if (!no_install) {
         const gh_api_off = if (ctx.cli_env.cfg.get(.qpk_github_api_url)) |u| std.mem.eql(u8, u, "off") else false;
-        const is_github_candidate = (spec.short != null or spec.isBackend() or std.mem.startsWith(u8, spec.text, "github:")) and !gh_api_off;
+        const is_github_candidate = (spec.isGithub() or spec.isBackend()) and !gh_api_off;
         const needs_zig = (spec.requiresZig() or
             (explicit_build != null and (manifest.BuildCommandView{ .shell = explicit_build.? }).usesZig())) and !is_github_candidate;
         if (needs_zig) {
@@ -336,10 +344,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const dep_name = try allocator.dupe(u8, dep.name);
     defer allocator.free(dep_name);
 
-    const replaced: ?[]u8 = if (m.findDepConst(dep_name)) |old|
-        (if (manifest_edit.sameSource(old, &dep)) null else try old.formatSourceDisplayAlloc(allocator))
-    else
-        null;
+    const replaced = try manifest_edit.replacedAlloc(allocator, &m, &dep);
     defer if (replaced) |r| allocator.free(r);
 
     try manifest_edit.putDep(allocator, &m, &dep, explicit_build != null);
@@ -362,7 +367,8 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .allow_tty_trust_prompt = true,
             .local_only = parsed.has("--local"),
             .positionals = &names,
-            .source_spec = spec_str,
+            .source_spec = spec.text,
+            .registry_names = if (spec.from_registry) &names else &.{},
         });
     }
     if (ctx.global_dir != null) {
@@ -370,7 +376,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     } else {
         std.debug.print("qpk: added '{s}' to {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
     }
-    if (replaced) |was| std.debug.print("qpk: replaced '{s}' (was {s}); use --name to keep both\n", .{ dep_name, was });
+    if (replaced) |was| manifest_edit.printReplaced(dep_name, was);
 }
 
 /// Reads the kind of a new dependency from its package, with the host and trusted publishers
@@ -381,8 +387,7 @@ fn applyDeclaredKind(ctx: *Ctx, gen: *const activation.Generation, m: *manifest.
     defer rc.deinit(ctx.gpa);
     const triple = rc.triple();
     try package_arg.applyDeclaredKind(ctx.gpa, ctx.io, gen, dep, .{
-        // `qpk install` refuses a branch, tag or range without a lock, so it must not fetch one here.
-        .allow_resolution = opts.mode != .install,
+        .allow_resolution = true,
         .target_triple = triple,
         .tool_env = ctx.cli_env.toolEnv(),
         .home_env = ctx.cli_env.homeEnv(),
@@ -733,6 +738,8 @@ const InstallOptions = struct {
     request: ?@import("approval.zig").Request = null,
     positionals: []const []const u8 = &.{},
     source_spec: ?[]const u8 = null,
+    /// The new packages whose address the registry gave.
+    registry_names: []const []const u8 = &.{},
 };
 
 /// The publishers that a command knows, read once at its start (#1550).
@@ -763,6 +770,10 @@ const CliPublishers = struct {
 fn cmdInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var publishers = try CliPublishers.init(ctx, parsed);
     defer publishers.deinit(ctx.gpa);
+    // With these, qpk takes no new package.
+    if (!parsed.has("--frozen") and !parsed.has("--offline") and parsed.get("--weight") == null) {
+        try startUserPackages(ctx, .install, parsed.positionals.items);
+    }
     return runInstall(ctx, .{
         .mode = .install,
         .explicit_ep = parsed.get("--endpoint"),
@@ -932,9 +943,12 @@ fn runInstallWithGen(
     // `lock` and `update` take only names; a name that is not declared is refused below.
     const takes_specs = mode == .install or mode == .resolve_add;
     for (opts.positionals) |arg| {
-        switch (package_arg.resolve(m, arg)) {
+        found: switch (package_arg.resolve(m, arg)) {
             .declared => |name| try filter_names.append(allocator, name),
-            .unknown => try filter_names.append(allocator, arg),
+            .unknown => if (mode == .install)
+                continue :found try findPlainName(ctx, .install, m, &lf, arg, false)
+            else
+                try filter_names.append(allocator, arg),
             .spec => |spec| if (takes_specs)
                 try inline_specs.append(allocator, spec)
             else
@@ -957,11 +971,16 @@ fn runInstallWithGen(
     }
 
     // Resolve inline specs in memory and write `quickpack.yaml` only after commit.
-    var short_name_resolves = false;
     var inline_proposed: ?[]u8 = null;
     defer if (inline_proposed) |p| allocator.free(p);
     var approved_spec_dep_name: ?[]u8 = null;
     defer if (approved_spec_dep_name) |n| allocator.free(n);
+    var replaced_arena: std.heap.ArenaAllocator = .init(allocator);
+    defer replaced_arena.deinit();
+    var replaced: std.ArrayListUnmanaged([2][]const u8) = .empty;
+    var registry_names: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer registry_names.deinit(allocator);
+    try registry_names.appendSlice(allocator, opts.registry_names);
     if (inline_specs.items.len > 0) {
         var names: std.StringHashMapUnmanaged(void) = .empty;
         defer names.deinit(allocator);
@@ -974,19 +993,21 @@ fn runInstallWithGen(
                 return err;
             };
             errdefer dep.deinit(allocator);
-            if (spec.short) |entry| {
-                // The table knows its kind. A version range needs a look at the releases, as in `qpk add`.
-                if (entry.release_range != null) short_name_resolves = true;
-            } else {
+            // The kind of a short name is in its table.
+            if (spec.short == null) {
                 _ = manifest_edit.startFromDeclaredKind(m, &dep);
                 try applyDeclaredKind(ctx, gen, m, &dep, opts);
             }
             if ((try names.getOrPut(allocator, dep.name)).found_existing) return error.DuplicateDependency;
             try filter_names.append(allocator, dep.name);
+            if (spec.from_registry) try registry_names.append(allocator, dep.name);
             if (request != null and request.?.name.len == 0) {
                 approved_spec_dep_name = try allocator.dupe(u8, dep.name);
                 request.?.name = approved_spec_dep_name.?;
             }
+            if (request == null) if (try manifest_edit.replacedAlloc(replaced_arena.allocator(), m, &dep)) |was| {
+                try replaced.append(replaced_arena.allocator(), .{ try replaced_arena.allocator().dupe(u8, dep.name), was });
+            };
             try manifest_edit.putDep(allocator, m, &dep, false);
         }
         if (request == null) {
@@ -1021,11 +1042,7 @@ fn runInstallWithGen(
     }
     for (filter_names.items) |name| {
         const dep = m.findDepConst(name) orelse {
-            if (ctx.global_dir != null) {
-                short_names.printUnknownShortName(name);
-            } else {
-                std.debug.print("qpk: unknown dependency '{s}'\n", .{name});
-            }
+            std.debug.print("qpk: unknown dependency '{s}'\n", .{name});
             return error.UnknownDependency;
         };
         if (!dep.matchesEndpoint(triple.backend)) {
@@ -1161,7 +1178,7 @@ fn runInstallWithGen(
     } else if (opts.source_spec) |sspec| {
         approval_remedy_owned = try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(&.{ .{ .id = .approve, .args = &.{sspec} }, .{ .id = .install, .args = &.{sspec} } }).bare()});
     } else if (inline_specs.items.len == 1 and opts.positionals.len == 1) {
-        approval_remedy_owned = try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(&.{ .{ .id = .approve, .args = &.{opts.positionals[0]} }, .{ .id = .install, .args = &.{opts.positionals[0]} } }).bare()});
+        approval_remedy_owned = try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(&.{ .{ .id = .approve, .args = &.{inline_specs.items[0].text} }, .{ .id = .install, .args = &.{inline_specs.items[0].text} } }).bare()});
     }
 
     // A partial run cannot take other files for a package that it keeps, but these steps can.
@@ -1187,7 +1204,8 @@ fn runInstallWithGen(
         triple.backend,
         .{
             .allow_update = allow_update,
-            .allow_resolution = allow_resolution or short_name_resolves or (resolved_weight != null and !offline),
+            // A package that the command names for the first time is looked up, as in `qpk add`.
+            .allow_resolution = allow_resolution or inline_specs.items.len > 0 or (resolved_weight != null and !offline),
             .run_builds = effective_run_builds and resolved_weight == null,
             .lock_only = mode == .lock,
             .report_skipped_builds = no_build and mode != .lock,
@@ -1217,6 +1235,7 @@ fn runInstallWithGen(
             .prebuilt_host = prebuilt_host,
             .publishers = opts.publishers,
             .take_signed_files = take_signed_files,
+            .registry_names = registry_names.items,
             .legacy_v1 = lock_policy.legacy_v1,
             .explicit_global_dir = ctx.global_dir,
             .no_modify_path = opts.no_modify_path,
@@ -1231,6 +1250,7 @@ fn runInstallWithGen(
             try manifest_edit.write(allocator, gen, proposed, &renamed);
         }
     }
+    for (replaced.items) |r| manifest_edit.printReplaced(r[0], r[1]);
 
     if (ctx.auto_global and (mode == .install or mode == .resolve_add)) {
         std.debug.print("qpk: no project here: installed for your user\n", .{});
@@ -3312,6 +3332,74 @@ fn resolvePublishWorktree(
     return .{ .top = top, .head = head };
 }
 
+/// What `qpk publish --register` does on the package registry after the releases.
+const RegistryListing = struct {
+    base_url: []u8,
+    org: []u8,
+    repo: []u8,
+    key_path: []const u8,
+    key: trust.SshPublicKeyInfo,
+
+    fn deinit(self: *RegistryListing, a: std.mem.Allocator) void {
+        a.free(self.base_url);
+        a.free(self.org);
+        a.free(self.repo);
+        self.key.deinit(a);
+    }
+};
+
+/// Only reads. Null when the repository is on the list already; fails when the registry would refuse to list it.
+fn planRegistryListing(ctx: *Ctx, top: []const u8, remote: []const u8, sign_key: ?[]const u8) anyerror!?RegistryListing {
+    const tool_env = ctx.cli_env.toolEnv();
+    const key_path = sign_key orelse {
+        std.debug.print("qpk publish: --register needs a signed release; pass `--sign-key <path>`, or set publish.sign to true\n", .{});
+        return error.InvalidArgs;
+    };
+    const slug = try publish_release.resolveRemoteRepoSlugAlloc(ctx.gpa, ctx.io, top, remote, tool_env) orelse {
+        std.debug.print("qpk publish: --register needs a GitHub repository, and the remote '{s}' is none\n", .{remote});
+        return error.InvalidArgs;
+    };
+    defer ctx.gpa.free(slug);
+    const owner, const name = std.mem.cutScalar(u8, slug, '/').?;
+    const org = try registry.orgNameAlloc(ctx.gpa, owner);
+    errdefer ctx.gpa.free(org);
+    const repo = try registry.repoNameAlloc(ctx.gpa, name);
+    errdefer ctx.gpa.free(repo);
+    const base_url = try registry.baseUrlAlloc(ctx.gpa, ctx.cli_env.cfg.get(.qpk_registry_url));
+    errdefer ctx.gpa.free(base_url);
+
+    const orgs = try registry.orgs(ctx.gpa, ctx.io, base_url, tool_env);
+    defer orgs.deinit();
+    const known = try registry.findOrg(orgs.value, base_url, org);
+    for (known.repos) |other| {
+        if (!std.mem.eql(u8, other, repo)) continue;
+        std.debug.print("qpk publish: {s} lists {s}/{s} already\n", .{ base_url, org, repo });
+        ctx.gpa.free(org);
+        ctx.gpa.free(repo);
+        ctx.gpa.free(base_url);
+        return null;
+    }
+    var key = try readRegistryKey(ctx, key_path);
+    errdefer key.deinit(ctx.gpa);
+    _ = try registry.findMember(known, key.fingerprint);
+    std.debug.print("qpk publish: {s} gets {s}/{s} after the release, signed with the key {s}\n", .{ base_url, org, repo, key.fingerprint });
+    return .{ .base_url = base_url, .org = org, .repo = repo, .key_path = key_path, .key = key };
+}
+
+fn addRegistryListing(ctx: *Ctx, listing: *const RegistryListing) anyerror!void {
+    const name = try std.fmt.allocPrint(ctx.gpa, "{s}/{s}", .{ listing.org, listing.repo });
+    defer ctx.gpa.free(name);
+    errdefer std.debug.print("qpk publish: the release is public, but maybe not listed; to list it, run {f} with the same key\n", .{
+        command_text.text(.user, &.{.{ .id = .registry_add, .args = &.{name} }}),
+    });
+    try registry.change(ctx.gpa, ctx.io, listing.base_url, .{
+        .action = .add,
+        .org = listing.org,
+        .repo = listing.repo,
+    }, listing.key_path, &listing.key, ctx.cli_env.toolEnv());
+    try writeStdoutFmt(ctx.gpa, ctx.io, "added {s}\n", .{name});
+}
+
 fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const allocator = ctx.gpa;
     const io = ctx.io;
@@ -3387,6 +3475,10 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             if (!check_only) return error.InvalidArgs;
         }
     }
+
+    // Before the first change on GitHub: a release cannot be taken back when the listing is refused.
+    var listing: ?RegistryListing = if (parsed.has("--register")) try planRegistryListing(ctx, wt.top, remote, sign_key) else null;
+    defer if (listing) |*l| l.deinit(allocator);
 
     // Before the checks of the packages, because those refresh stale attribution files.
     if (!check_only and !tag_only) {
@@ -3697,6 +3789,12 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             });
         }
         if (publish_failed) return error.CommandFailed;
+        if (listing) |*l| {
+            errdefer for (packages.items) |p| {
+                std.debug.print("qpk publish: public release: https://github.com/{s}/{s}/releases/tag/{s}\n", .{ l.org, l.repo, p.tag });
+            };
+            try addRegistryListing(ctx, l);
+        }
         return;
     }
 
@@ -4494,7 +4592,7 @@ fn runPatchOp(ctx: *Ctx, op: patch_command.Op, parsed: *const cli_args.Parsed) a
         try fetcher.checkpoint("enospc:manifest-write");
         try manifest_edit.write(ctx.gpa, &gen, proposed, &manifest_renamed);
         try fetcher.checkpoint("fail:manifest-post-rename-sync");
-        std.debug.print("Updated quickpack.yaml. Reinstall {s} to refresh quickpack.lock.\n", .{dep});
+        std.debug.print("Updated quickpack.yaml. Run {f} to install the change and write it to quickpack.lock.\n", .{process_scope.here(&.{.{ .id = .install, .args = &.{dep} }})});
     }
 }
 
@@ -4942,9 +5040,9 @@ fn printKeyRow(ctx: *Ctx, name: []const u8, path: []const u8, selected: ?config.
 }
 
 /// The path of the key that the command names, or of the selected key.
-fn keyArgPath(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror![]u8 {
+fn keyArgPath(ctx: *Ctx, named: ?[]const u8) anyerror![]u8 {
     const home_env = ctx.cli_env.homeEnv();
-    if (parsed.positional(0)) |spec| {
+    if (named) |spec| {
         return publisher_keys.findPath(ctx.gpa, home_env, spec) catch |err| {
             printKeyError(spec, err);
             return err;
@@ -4962,13 +5060,13 @@ fn keyArgPath(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror![]u8 {
 }
 
 fn cmdKeyShow(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    const path = try keyArgPath(ctx, parsed);
+    const path = try keyArgPath(ctx, parsed.positional(0));
     defer ctx.gpa.free(path);
     try printKey(ctx, path);
 }
 
 fn cmdKeyExport(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    const path = try keyArgPath(ctx, parsed);
+    const path = try keyArgPath(ctx, parsed.positional(0));
     defer ctx.gpa.free(path);
     var key = publisher_keys.readPublicKey(ctx.gpa, ctx.io, path, ctx.cli_env.toolEnv()) catch |err| {
         printKeyError(path, err);
@@ -4976,6 +5074,167 @@ fn cmdKeyExport(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     };
     defer key.deinit(ctx.gpa);
     try writeStdoutFmt(ctx.gpa, ctx.io, "{s}\n", .{key.canonical_line});
+}
+
+fn screen(text: []const u8) manifest.ScreenText {
+    return .{ .text = text };
+}
+
+/// Only ASCII: no text of the registry reaches the terminal as it is.
+fn printRegistryJson(ctx: *Ctx, value: anytype) anyerror!void {
+    try writeStdoutFmt(ctx.gpa, ctx.io, "{f}\n", .{std.json.fmt(value, .{ .whitespace = .indent_2, .escape_unicode = true })});
+}
+
+fn cmdRegistryOrgs(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const base_url = try registry.baseUrlAlloc(ctx.gpa, ctx.cli_env.cfg.get(.qpk_registry_url));
+    defer ctx.gpa.free(base_url);
+    const orgs = try registry.orgs(ctx.gpa, ctx.io, base_url, ctx.cli_env.toolEnv());
+    defer orgs.deinit();
+    if (parsed.has("--json")) return printRegistryJson(ctx, orgs.value);
+    for (orgs.value) |org| {
+        try writeStdoutFmt(ctx.gpa, ctx.io, "{f}\t{d} repositories\t{d} members\t{f}\n", .{ screen(org._id), org.repos.len, org.principals.len, screen(org.description) });
+    }
+}
+
+fn cmdRegistryShow(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const name = try registry.orgNameAlloc(ctx.gpa, parsed.positional(0).?);
+    defer ctx.gpa.free(name);
+    const base_url = try registry.baseUrlAlloc(ctx.gpa, ctx.cli_env.cfg.get(.qpk_registry_url));
+    defer ctx.gpa.free(base_url);
+    const orgs = try registry.orgs(ctx.gpa, ctx.io, base_url, ctx.cli_env.toolEnv());
+    defer orgs.deinit();
+    const org = try registry.findOrg(orgs.value, base_url, name);
+    if (parsed.has("--json")) return printRegistryJson(ctx, org);
+    try writeStdoutFmt(ctx.gpa, ctx.io, "organization: {s}\ndescription: {f}\n", .{ name, screen(org.description) });
+    for (org.repos) |repo| try writeStdoutFmt(ctx.gpa, ctx.io, "repository: {s}/{f}\n", .{ name, screen(repo) });
+    for (org.principals) |member| {
+        try writeStdoutFmt(ctx.gpa, ctx.io, "{f}: {f} {f}\n", .{ screen(member.role), screen(member.fingerprint), screen(member.alias) });
+    }
+}
+
+fn cmdRegistryHistory(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const name = try registry.orgNameAlloc(ctx.gpa, parsed.positional(0).?);
+    defer ctx.gpa.free(name);
+    const base_url = try registry.baseUrlAlloc(ctx.gpa, ctx.cli_env.cfg.get(.qpk_registry_url));
+    defer ctx.gpa.free(base_url);
+    const events = try registry.history(ctx.gpa, ctx.io, base_url, name, ctx.cli_env.toolEnv());
+    defer events.deinit();
+    if (events.value.len == 0) {
+        std.debug.print("qpk registry: there are no changes for '{s}'; {f} shows whether the organization exists\n", .{
+            name, command_text.text(.user, &.{.{ .id = .registry_show, .args = &.{name} }}),
+        });
+    }
+    if (parsed.has("--json")) return printRegistryJson(ctx, events.value);
+    for (events.value) |event| {
+        try writeStdoutFmt(ctx.gpa, ctx.io, "{f}\t{f}\t{f}\t{f}\tby {f}\n", .{
+            screen(event.at), screen(event.action), screen(event.repo), screen(event.target), screen(event.actor),
+        });
+    }
+}
+
+/// The public key at `path`, of the only type that the registry takes.
+fn readRegistryKey(ctx: *Ctx, path: []const u8) anyerror!trust.SshPublicKeyInfo {
+    var key = publisher_keys.readPublicKey(ctx.gpa, ctx.io, path, ctx.cli_env.toolEnv()) catch |err| {
+        printKeyError(path, err);
+        return err;
+    };
+    errdefer key.deinit(ctx.gpa);
+    if (!std.mem.eql(u8, key.key_type, "ssh-ed25519")) {
+        std.debug.print("qpk registry: the registry takes only ssh-ed25519 keys, and '{s}' is {s}\n", .{ path, key.key_type });
+        return error.InvalidSshKey;
+    }
+    return key;
+}
+
+/// Returns only when the user typed the name of the organization.
+fn confirmRegistryDelete(io: std.Io, base_url: []const u8, org: []const u8) anyerror!void {
+    if (!quickterm.stdinIsTty() or !quickterm.isTty(std.Io.File.stderr().handle)) {
+        std.debug.print("qpk registry: delete is forever; without a terminal it needs --yes\n", .{});
+        return error.InvalidArgs;
+    }
+    std.debug.print(
+        \\qpk registry: {s} removes '{s}', its list of repositories and its members forever.
+        \\Nobody can register the name again, you neither. GitHub does not change.
+        \\Type the name of the organization to delete it:
+    ++ " ", .{ base_url, org });
+    var buf: [256]u8 = undefined;
+    var stdin = std.Io.File.stdin().reader(io, &buf);
+    const line = try stdin.interface.takeDelimiter('\n') orelse "";
+    if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line, " \t\r"), org)) return;
+    std.debug.print("qpk registry: this is not the name; nothing changed\n", .{});
+    return error.InvalidArgs;
+}
+
+/// Every command that changes the registry. It has the name of its action.
+fn cmdRegistryChange(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const action = std.meta.stringToEnum(registry.Action, parsed.spec.name).?;
+    const target = parsed.positional(0).?;
+    const has_repo = action == .add or action == .remove;
+    const slash = if (!has_repo) target.len else std.mem.indexOfScalar(u8, target, '/') orelse {
+        std.debug.print("qpk registry: write the repository as <org>/<repo>, not '{f}'\n", .{screen(target)});
+        return error.InvalidArgs;
+    };
+    const org = try registry.orgNameAlloc(ctx.gpa, target[0..slash]);
+    defer ctx.gpa.free(org);
+    const repo: ?[]u8 = if (has_repo) try registry.repoNameAlloc(ctx.gpa, target[slash + 1 ..]) else null;
+    defer if (repo) |name| ctx.gpa.free(name);
+    const base_url = try registry.baseUrlAlloc(ctx.gpa, ctx.cli_env.cfg.get(.qpk_registry_url));
+    defer ctx.gpa.free(base_url);
+
+    const tool_env = ctx.cli_env.toolEnv();
+    const key_path = try keyArgPath(ctx, parsed.get("--key"));
+    defer ctx.gpa.free(key_path);
+    var key = try readRegistryKey(ctx, key_path);
+    defer key.deinit(ctx.gpa);
+
+    var new_key: ?trust.SshPublicKeyInfo = null;
+    defer if (new_key) |*new| new.deinit(ctx.gpa);
+    if (action == .invite or action == .rotate) {
+        const new_path = try keyArgPath(ctx, parsed.positional(1).?);
+        defer ctx.gpa.free(new_path);
+        new_key = try readRegistryKey(ctx, new_path);
+    }
+    const reads_members = switch (action) {
+        .rotate, .revoke, .promote, .demote, .transfer => true,
+        .register, .add, .remove, .invite, .alias, .describe, .delete => false,
+    };
+    const orgs = if (reads_members) try registry.orgs(ctx.gpa, ctx.io, base_url, tool_env) else null;
+    defer if (orgs) |all| all.deinit();
+    const member = if (orgs) |all|
+        try registry.findMember(try registry.findOrg(all.value, base_url, org), if (action == .rotate) key.fingerprint else parsed.positional(1).?)
+    else
+        null;
+
+    var change: registry.Change = .{ .action = action, .org = org, .repo = repo };
+    if (new_key) |new| {
+        change.subject = new.fingerprint;
+        // The registry reads the new key of the owner from GitHub, and refuses it here.
+        if (action == .invite or !std.mem.eql(u8, member.?.role, "owner")) change.public_key = new.canonical_line;
+    } else if (member) |known| {
+        change.subject = known.fingerprint;
+    }
+    if (action == .alias) change.alias = parsed.positional(1).?;
+    if (action == .describe) change.description = parsed.positional(1).?;
+    if (action == .delete and !parsed.has("--yes")) try confirmRegistryDelete(ctx.io, base_url, org);
+
+    std.debug.print("qpk registry: signing with the key {s}\n", .{key.fingerprint});
+    if (change.subject) |subject| std.debug.print("qpk registry: {t} {s}\n", .{ action, subject });
+    try registry.change(ctx.gpa, ctx.io, base_url, change, key_path, &key, tool_env);
+    const done = switch (action) {
+        .register => "registered",
+        .add => "added",
+        .remove => "removed",
+        .invite => "invited to",
+        .revoke => "revoked in",
+        .promote => "promoted in",
+        .demote => "demoted in",
+        .transfer => "transferred",
+        .rotate => "changed the key in",
+        .alias => "changed the alias in",
+        .describe => "described",
+        .delete => "deleted",
+    };
+    try writeStdoutFmt(ctx.gpa, ctx.io, "{s} {s}{s}{s}\n", .{ done, org, if (repo == null) "" else "/", repo orelse "" });
 }
 
 fn handlerFor(id: cli_args.CommandId) Handler {
@@ -5030,8 +5289,24 @@ fn handlerFor(id: cli_args.CommandId) Handler {
         .key_list => cmdKeyList,
         .key_show => cmdKeyShow,
         .key_export => cmdKeyExport,
+        .registry_orgs => cmdRegistryOrgs,
+        .registry_show => cmdRegistryShow,
+        .registry_history => cmdRegistryHistory,
+        .registry_register,
+        .registry_add,
+        .registry_remove,
+        .registry_invite,
+        .registry_revoke,
+        .registry_promote,
+        .registry_demote,
+        .registry_transfer,
+        .registry_rotate,
+        .registry_alias,
+        .registry_describe,
+        .registry_delete,
+        => cmdRegistryChange,
         .script_shorthand => cmdRun,
-        .patch_group, .skill_group, .store_group, .config_group, .trust_group, .key_group => unreachable,
+        .patch_group, .skill_group, .store_group, .config_group, .trust_group, .key_group, .registry_group => unreachable,
     };
 }
 
@@ -5126,35 +5401,82 @@ fn enterGlobalProjectIfRequested(
         }
     }
 
-    // Auto-init `$QUICKPACK_HOME/global/quickpack.yaml` when adding, installing, or approving
-    // inline specs or known first-party short names.
-    const auto_init = parsed.spec.id == .add or ((parsed.spec.id == .install or parsed.spec.id == .approve) and blk_in: {
-        for (parsed.positionals.items) |pos| {
-            if (package_arg.resolve(null, pos) == .spec) break :blk_in true;
-        }
-        break :blk_in false;
-    });
+    // Auto-init `$QUICKPACK_HOME/global/quickpack.yaml` when approving an inline spec or a known
+    // first-party short name. `add` and `install` do it in `startUserPackages`.
+    const auto_init = parsed.spec.id == .approve and package_arg.resolve(null, parsed.positional(0).?) == .spec;
     const gdir = try global_store.ensureGlobalProjectDir(gpa, ctx.cli_env.homeEnv(), auto_init);
     errdefer gpa.free(gdir);
 
     try fsopen.changeDirPath(gpa, gdir);
 
-    // If `qpk install <unknown>` ran outside a project (or with `-g`) before any global
-    // manifest exists, list available short names instead of failing with a cryptic ManifestNotFound.
-    if (parsed.spec.id == .install and !auto_init and parsed.positionals.items.len > 0) {
-        const has_global_manifest = try fsopen.statOptional(gpa, fsopen.CWD, manifest.MANIFEST_FILE, .{
-            .source = .project,
-            .max_bytes = 0,
-        }, .file);
-        if (has_global_manifest == null) {
-            short_names.printUnknownShortName(parsed.positionals.items[0]);
-            return error.UnknownDependency;
-        }
-    }
-
     ctx.global_dir = gdir;
     ctx.auto_global = auto_global;
     return gdir;
+}
+
+/// The addresses that the registry gave for plain names. Each name is asked for once.
+const PlainNames = struct {
+    arena: std.heap.ArenaAllocator,
+    found: std.StringHashMapUnmanaged(package_arg.Address) = .empty,
+};
+
+/// The address of a package that `add` or `install` takes for the first time by a plain name.
+fn addressOf(ctx: *Ctx, command: cli_args.CommandId, name: []const u8) !package_arg.Address {
+    if (ctx.plain_names.found.get(name)) |address| return address;
+    if (!manifest.isSafeName(name) or std.mem.indexOf(u8, name, manifest.SLOT_MARKER) != null) {
+        std.debug.print("qpk {t}: '{f}' is not a package name or an address\n", .{ command, manifest.ScreenText{ .text = name } });
+        return error.InvalidSpec;
+    }
+    const a = ctx.plain_names.arena.allocator();
+    const answer = package_arg.askRegistry(a, ctx.io, ctx.cli_env.cfg.get(.qpk_registry_url), name, ctx.cli_env.toolEnv()) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        std.debug.print("qpk: '{s}' is not declared, and its address was not found; give the address:\n  {f}\n", .{
+            name, process_scope.here(&.{.{ .id = command, .args = &.{"<owner>/<repo>"} }}).bare(),
+        });
+        return err;
+    };
+    const address = answer.found orelse {
+        short_names.printUnknownPackage(name, answer.names);
+        if (answer.matches.len > 0) std.debug.print("Packages with this name from others. To take one, give its address:\n", .{});
+        for (answer.matches) |match| std.debug.print("  {f}\n", .{match});
+        return error.UnknownDependency;
+    };
+    try ctx.plain_names.found.put(a, name, address);
+    return address;
+}
+
+/// What a name stands for that `package_arg.resolve` does not know: the declared package with the
+/// address that the registry gives, or else that address. A package that is here only for another one
+/// keeps its name, so the registry is not asked for it. `new_entry`: the user asks for an entry of its own.
+fn findPlainName(
+    ctx: *Ctx,
+    command: cli_args.CommandId,
+    m: *const manifest.Manifest,
+    lf: *const manifest.Lockfile,
+    name: []const u8,
+    new_entry: bool,
+) !package_arg.PackageArg {
+    if (m.findDepConst(name) == null and lf.hasPackage(name)) {
+        std.debug.print("qpk {t}: '{s}' is here only because another package needs it; for an entry of its own, give the address:\n  {f}\n", .{
+            command, name, process_scope.here(&.{.{ .id = command, .args = &.{"<owner>/<repo>"} }}).bare(),
+        });
+        return error.UnknownDependency;
+    }
+    const address = try addressOf(ctx, command, name);
+    const a = ctx.plain_names.arena.allocator();
+    if (!new_entry) if (package_arg.declaredAt(m, address)) |declared| return .{ .declared = try a.dupe(u8, declared) };
+    return .{ .spec = .{ .text = try std.fmt.allocPrint(a, "{f}", .{address}), .from_registry = true } };
+}
+
+/// Makes the `quickpack.yaml` of the user before the first package, if the registry knows every plain
+/// name in `args`.
+fn startUserPackages(ctx: *Ctx, command: cli_args.CommandId, args: []const []const u8) !void {
+    if (ctx.global_dir == null or args.len == 0) return;
+    if (try fsopen.statOptional(ctx.gpa, fsopen.CWD, manifest.MANIFEST_FILE, .{ .source = .project, .max_bytes = 0 }, .file) != null) return;
+    for (args) |arg| if (package_arg.resolve(null, arg) == .unknown) {
+        _ = try addressOf(ctx, command, arg);
+    };
+    ctx.gpa.free(try global_store.ensureGlobalProjectDir(ctx.gpa, ctx.cli_env.homeEnv(), true));
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -5192,7 +5514,8 @@ pub fn main(init: std.process.Init) !void {
 
     const cmd = raw_args[1];
     const rest = raw_args[2..];
-    var ctx: Ctx = .{ .gpa = gpa, .io = io, .env = init.environ_map, .cli_env = cli_env };
+    var ctx: Ctx = .{ .gpa = gpa, .io = io, .env = init.environ_map, .cli_env = cli_env, .plain_names = .{ .arena = .init(gpa) } };
+    defer ctx.plain_names.arena.deinit();
     var diag: cli_args.Diagnostic = .{};
 
     if (cli_args.isRemovedRecipeCommand(cmd)) {

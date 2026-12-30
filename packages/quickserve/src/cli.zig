@@ -399,7 +399,7 @@ pub fn parseBenchArgs(args: []const []const u8) ParseError!BenchArgs {
     return parseServeOrBench(args, .bench);
 }
 
-/// Seconds for `alarm(2)`, where 0 means no limit.
+/// Seconds for each check. 0 is refused.
 fn parseTimeout(text: []const u8) ParseError!u32 {
     const n = std.fmt.parseInt(u32, text, 10) catch return error.InvalidValue;
     return if (n == 0) error.InvalidValue else n;

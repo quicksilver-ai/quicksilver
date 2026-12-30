@@ -56,6 +56,8 @@ The first `zig build` downloads Quicksilver, about 10 MB. These files matter mos
 | `src/engine.zig` | The function `register`, which makes the model known when a server loads the library. |
 | `model/` | A tokenizer with 22 tokens, a chat template and `config.json`. |
 
+The templates `model-c` and `model-cpp` make the same engine with the model in `src/model.c` or `src/model.cpp`.
+
 On Linux the library is `libecho.so`. The [quickserve README](../quickserve/README.md#example) shows how to send a request and what comes back. The tokenizer knows only a few letters, so send only the text `Hello world`.
 
 ## Main types

@@ -20,10 +20,12 @@
 //!    - Collects every unique core/hook `.qkh.hpp` path visited by `tree.walk`.
 //!    - Emits `QS_KERNEL qs_fus__<id>(QS_ARGS__<id>__<backend> QS_METAL_ATTRS)` dispatching into
 //!      `::qs_cores::<CoreSym>::template run<Binding>(bindings, qs__params QS_METAL_PASS_ATTRS)`.
-//!    - `qs-fusion-gen --device-msl` concatenates `qs_kernel.h`, `emitRootHeaderBody`, the unique
-//!      `.qkh.hpp` units, and `emitDeviceKernelBody` via `quickgroup_common.assemblePortableUnits`.
+//!    - `emitKernelSource` concatenates `qs_kernel.h`, `emitRootHeaderBody`, the unique `.qkh.hpp` units, and
+//!      `emitDeviceKernelBody`. `qs-fusion-gen --device-msl` and kernel packages outside this repository call it.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const common_header = @import("quickgroup_common_header");
 const c = @import("contract.zig");
 const tree = @import("tree.zig");
 const params = @import("params.zig");
@@ -1036,6 +1038,78 @@ pub fn emitRootHeaderBody(
     return aw.toOwnedSlice();
 }
 
+pub const PortableUnit = common_header.PortableUnit;
+
+/// Starts a line in a kernel file that names a header which the file needs in front of it.
+const REQUIRE_MARKER = "// QS_REQUIRES: ";
+const ROPE_MATH_HEADER_NAME = "qs_rope_math.h";
+pub const ROPE_MATH_REQUIRE_MARKER = REQUIRE_MARKER ++ ROPE_MATH_HEADER_NAME;
+
+pub fn findUnit(units: []const PortableUnit, name: []const u8) ?PortableUnit {
+    for (units) |unit| {
+        if (std.mem.eql(u8, unit.name, name)) return unit;
+    }
+    return null;
+}
+
+/// Writes the complete source of the kernel `qs_fus__<id>` of one graph: `qs_kernel.h`, the generated
+/// header, the graph's kernel files and the entry point, in the order in which they compile.
+/// `kernel_files` holds every file that a `cpp_header` of the graph names, under that name; more files
+/// do no harm. `prelude` comes first of all, and `extra_headers` directly after the shared headers.
+/// A header that a kernel file requires comes from the shared headers or from `extra_headers`.
+pub fn emitKernelSource(
+    allocator: std.mem.Allocator,
+    root: tree.Root,
+    abi: params.RootAbiLayout,
+    order: c.MathOrder,
+    backend: c.BackendKind,
+    kernel_files: []const PortableUnit,
+    prelude: ?PortableUnit,
+    extra_headers: []const PortableUnit,
+) ![]u8 {
+    const names = .{ root.id(), backend.endpointName() };
+    const abi_hdr_name = try std.fmt.allocPrint(allocator, "{s}_{s}.hpp", names);
+    defer allocator.free(abi_hdr_name);
+    const abi_body = try emitRootHeaderBody(allocator, root, abi, order, backend);
+    defer allocator.free(abi_body);
+    const dev_name = try std.fmt.allocPrint(allocator, "{s}_{s}.qk.hpp", names);
+    defer allocator.free(dev_name);
+    const dev_body = try emitDeviceKernelBody(allocator, root, abi, order, backend);
+    defer allocator.free(dev_body);
+    const req_headers = try collectUniqueHeaders(allocator, root);
+    defer allocator.free(req_headers);
+
+    var needs_rope_math = false;
+    for (req_headers) |name| {
+        const file = findUnit(kernel_files, name) orelse return error.MissingKernelHeader;
+        var lines = std.mem.splitScalar(u8, file.source, '\n');
+        while (lines.next()) |line| {
+            if (!std.mem.startsWith(u8, line, REQUIRE_MARKER)) continue;
+            const required = std.mem.trimEnd(u8, line[REQUIRE_MARKER.len..], " \r");
+            if (std.mem.eql(u8, required, ROPE_MATH_HEADER_NAME)) {
+                needs_rope_math = true;
+            } else if (!std.mem.eql(u8, required, "qs_nonfinite.h") and findUnit(extra_headers, required) == null) {
+                // `qs_kernel.h` contains `qs_nonfinite.h`.
+                if (!builtin.is_test) std.debug.print("'{s}' requires '{s}', which is not in extra_headers\n", .{ name, required });
+                return error.MissingRequiredHeader;
+            }
+        }
+    }
+
+    var units: std.ArrayList(PortableUnit) = .empty;
+    defer units.deinit(allocator);
+    if (prelude) |unit| try units.append(allocator, unit);
+    try units.append(allocator, .{ .name = "qs_kernel.h", .source = common_header.QS_KERNEL_HEADER });
+    if (needs_rope_math) {
+        try units.append(allocator, .{ .name = ROPE_MATH_HEADER_NAME, .source = common_header.QS_ROPE_MATH_HEADER });
+    }
+    try units.appendSlice(allocator, extra_headers);
+    try units.append(allocator, .{ .name = abi_hdr_name, .source = abi_body });
+    for (req_headers) |name| try units.append(allocator, findUnit(kernel_files, name).?);
+    try units.append(allocator, .{ .name = dev_name, .source = dev_body });
+    return common_header.assemblePortableUnits(allocator, units.items);
+}
+
 /// Emit the body-only portable C++14 device kernel entrypoint (`QS_KERNEL qs_fus__<id>`,
 /// zero `#include` directives, trailing `\n`) for concatenation after `qs_kernel.h`,
 /// `emitRootHeaderBody`, and the unique `.qkh.hpp` units from `collectUniqueHeaders`.
@@ -1812,6 +1886,72 @@ test "codegen: emitDeviceKernelBody refuses fn_consts when hasParamsBinding is f
         error.FnConstRequiresParams,
         emitDeviceKernelBody(std.testing.allocator, root, bad_abi, .fast_lossless, .metal),
     );
+}
+
+test "error-path: emitKernelSource" {
+    const graphs = @import("graphs.zig");
+    const qsgate = @import("qsgate");
+    const root = graphs.graph_smoke_map_scaled.single;
+    const abi = comptime params.deriveRootAbiLayout(root, .metal);
+    const files = [_]PortableUnit{
+        .{ .name = "fusion/smoke_bf16_hooks.qkh.hpp", .source = "// hooks\n" },
+        .{ .name = "fusion/not_used.qkh.hpp", .source = "// not used\n" },
+        .{ .name = "fusion/map_core.qkh.hpp", .source = ROPE_MATH_REQUIRE_MARKER ++ "\n// core\n" },
+    };
+    const runs = try qsgate.run(struct {
+        fn run(alloc: std.mem.Allocator, layout: params.RootAbiLayout, units: []const PortableUnit) !void {
+            const prelude: PortableUnit = .{ .name = "first.h", .source = "// first\n" };
+            const extra = [_]PortableUnit{.{ .name = "extra.h", .source = "// extra\n" }};
+            const out = emitKernelSource(alloc, root, layout, .fast_lossless, .metal, units, prelude, &extra) catch |err| switch (err) {
+                // std.Io.Writer.Allocating maps allocator OOM to error.WriteFailed.
+                error.WriteFailed => return error.OutOfMemory,
+                else => return err,
+            };
+            defer alloc.free(out);
+            var pos: usize = 0;
+            for ([_][]const u8{
+                "first.h",
+                "qs_kernel.h",
+                "qs_rope_math.h",
+                "extra.h",
+                "smoke_map_scaled_metal.hpp",
+                "fusion/map_core.qkh.hpp",
+                "fusion/smoke_bf16_hooks.qkh.hpp",
+                "smoke_map_scaled_metal.qk.hpp",
+            }) |name| {
+                var line: [128]u8 = undefined;
+                const marker = try std.fmt.bufPrint(&line, "#line 1 \"{s}\"\n", .{name});
+                pos = std.mem.indexOfPos(u8, out, pos, marker) orelse return error.TestExpectedEqual;
+            }
+            try std.testing.expect(std.mem.indexOf(u8, out, "// not used") == null);
+        }
+    }.run, .{ abi, &files });
+    try std.testing.expect(runs >= 2);
+
+    const no_marker = [_]PortableUnit{ files[0], .{ .name = files[2].name, .source = "// core\n" } };
+    const plain = try emitKernelSource(std.testing.allocator, root, abi, .fast_lossless, .metal, &no_marker, null, &.{});
+    defer std.testing.allocator.free(plain);
+    try std.testing.expect(std.mem.startsWith(u8, plain, "#line 1 \"qs_kernel.h\"\n"));
+    try std.testing.expect(std.mem.indexOf(u8, plain, "qs_rope_math.h\"\n") == null);
+    try std.testing.expectError(
+        error.MissingKernelHeader,
+        emitKernelSource(std.testing.allocator, root, abi, .fast_lossless, .metal, files[0..1], null, &.{}),
+    );
+
+    const needs_header = [_]PortableUnit{ files[0], .{
+        .name = files[2].name,
+        .source = "// QS_REQUIRES: qs_nonfinite.h\n// QS_REQUIRES: mine.h\n// core\n",
+    } };
+    for ([_][]const PortableUnit{ &.{}, &.{.{ .name = "other.h", .source = "// other\n" }} }) |extra| {
+        try std.testing.expectError(
+            error.MissingRequiredHeader,
+            emitKernelSource(std.testing.allocator, root, abi, .fast_lossless, .metal, &needs_header, null, extra),
+        );
+    }
+    const mine = [_]PortableUnit{.{ .name = "mine.h", .source = "// mine\n" }};
+    const met = try emitKernelSource(std.testing.allocator, root, abi, .fast_lossless, .metal, &needs_header, null, &mine);
+    defer std.testing.allocator.free(met);
+    try std.testing.expect(std.mem.indexOf(u8, met, "// mine\n") != null);
 }
 
 test "error-path: assembleMetalShader" {

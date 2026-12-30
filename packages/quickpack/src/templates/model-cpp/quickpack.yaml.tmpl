@@ -1,0 +1,19 @@
+schema: 1
+
+package:
+  name: "@NAME@"
+  version: 0.1.0
+  kind: model
+  license: Apache-2.0
+  language: cpp
+  description: "A model engine for qsrv"
+
+entrypoints:
+  default:
+    library: zig-out/lib/lib@IDENT@{ext}
+    symbol: qs_engine_plugin_init_v2
+    build: zig build -Doptimize=ReleaseFast
+
+scripts:
+  build: zig build -Doptimize=ReleaseFast
+  test: zig build test
