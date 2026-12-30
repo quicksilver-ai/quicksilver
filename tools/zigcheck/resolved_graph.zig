@@ -10,6 +10,10 @@
 //!   TEST_ROOT\t<gate_step>\t<module_label>\t<canonical_zig>\t<unfiltered|fixed>[\t<filter>...]
 //!   TEST_UNCONFIGURED\t<repo_rel_path_or_dir_prefix>
 //!   TEST_UNCONFIGURED_FILTER\t<repo_rel_path>\t<filter_substring>
+//!   GPU_PROGRAM\t<program_name>
+//!
+//! GPU-RUN: the GPU step of `.github/workflows/ci.yml` must start `./zig-out/bin/<program_name>` for every `GPU_PROGRAM`. A program
+//! that is built and not started has tests that never run.
 //!
 //! MG-1:
 //! 1. Fails closed (`ZC-SCOPE` / `ZC-READ` / `ZC-PARSE`) if `CORE_ROOT` is empty or any listed
@@ -582,6 +586,57 @@ fn testMatchesAnyFilter(test_name: ?[]const u8, filters: []const []const u8) boo
     return false;
 }
 
+const CI_WORKFLOW = ".github/workflows/ci.yml";
+const GPU_CI_STEP = "      - name: Run Metal GPU test binary with skip allow-list (Lane A)\n";
+
+/// True if a line of the step names `./zig-out/bin/<name>` as a whole word, outside of a comment.
+fn stepStartsProgram(step: []const u8, name: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, step, '\n');
+    while (lines.next()) |line| {
+        var words = std.mem.tokenizeAny(u8, line, " \t\r");
+        while (words.next()) |word| {
+            if (word[0] == '#') break;
+            const prefix = "./zig-out/bin/";
+            if (std.mem.startsWith(u8, word, prefix) and std.mem.eql(u8, word[prefix.len..], name)) return true;
+        }
+    }
+    return false;
+}
+
+fn checkGpuProgramsRun(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    repo_root: []const u8,
+    programs: []const []const u8,
+    report: *root.Report,
+) !void {
+    if (programs.len == 0) return;
+    const path = try std.fs.path.join(allocator, &.{ repo_root, CI_WORKFLOW });
+    defer allocator.free(path);
+    const text = switch (try walk.readFileLimited(allocator, io, path)) {
+        .ok => |b| b,
+        .too_large => return report.addFinding(allocator, CI_WORKFLOW, 1, 1, "ZC-BYTES", "workflow exceeds 16 MiB limit", ""),
+        .read_err => |err| {
+            const msg = try std.fmt.allocPrint(allocator, "cannot read the workflow that starts the GPU test programs: {s}", .{@errorName(err)});
+            defer allocator.free(msg);
+            return report.addFinding(allocator, CI_WORKFLOW, 1, 1, "ZC-READ", msg, "");
+        },
+    };
+    defer allocator.free(text);
+
+    const start = std.mem.indexOf(u8, text, GPU_CI_STEP) orelse
+        return report.addFinding(allocator, CI_WORKFLOW, 1, 1, "GPU-RUN", "the step 'Run Metal GPU test binary with skip allow-list (Lane A)' is missing", "");
+    const body = text[start + GPU_CI_STEP.len ..];
+    const step = body[0 .. std.mem.indexOf(u8, body, "\n      - ") orelse body.len];
+    const line: u32 = @intCast(std.mem.count(u8, text[0..start], "\n") + 1);
+    for (programs) |name| {
+        if (stepStartsProgram(step, name)) continue;
+        const msg = try std.fmt.allocPrint(allocator, "GPU test program '{s}' is built, but this step does not start ./zig-out/bin/{s}", .{ name, name });
+        defer allocator.free(msg);
+        try report.addFinding(allocator, CI_WORKFLOW, line, 1, "GPU-RUN", msg, "");
+    }
+}
+
 fn checkTestReachability(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -813,6 +868,7 @@ fn checkManifestBytesInto(
     var test_roots: std.ArrayListUnmanaged(TestRootEntry) = .empty;
     var unconfigured_paths: std.ArrayListUnmanaged([]const u8) = .empty;
     var unconfigured_filters: std.ArrayListUnmanaged(UnconfiguredFilterEntry) = .empty;
+    var gpu_programs: std.ArrayListUnmanaged([]const u8) = .empty;
 
     var line_no: u32 = 0;
     var it = std.mem.splitScalar(u8, bytes, '\n');
@@ -842,6 +898,8 @@ fn checkManifestBytesInto(
             repo_root = rest;
         } else if (std.mem.eql(u8, kind, "SKIP_ROOT_DIR")) {
             skip_root_dir = rest;
+        } else if (std.mem.eql(u8, kind, "GPU_PROGRAM")) {
+            try gpu_programs.append(pa, rest);
         } else if (std.mem.eql(u8, kind, "TEST_UNCONFIGURED")) {
             try unconfigured_paths.append(pa, rest);
         } else if (std.mem.eql(u8, kind, "TEST_UNCONFIGURED_FILTER")) {
@@ -1012,7 +1070,52 @@ fn checkManifestBytesInto(
             allow_list,
             report,
         );
+        try checkGpuProgramsRun(allocator, io, rr, gpu_programs.items, report);
     }
+}
+
+test "GPU-RUN: a GPU test program that is built and not started is red" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(repo_real);
+    const programs = [_][]const u8{ "gpu-test", "pool-test", "rows" };
+
+    // No workflow, then no GPU step in it: red.
+    try tmp.dir.createDirPath(io, ".github/workflows");
+    for ([_]?[]const u8{ null, "      - name: Another step\n        run: ./zig-out/bin/gpu-test\n" }, [_][]const u8{ "ZC-READ", "GPU-RUN" }) |yml, row_id| {
+        if (yml) |data| try tmp.dir.writeFile(io, .{ .sub_path = CI_WORKFLOW, .data = data });
+        var rep: root.Report = .{};
+        defer rep.deinit(a);
+        try checkGpuProgramsRun(a, io, repo_real, &programs, &rep);
+        try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
+        try std.testing.expectEqualStrings(row_id, rep.findings.items[0].row_id);
+    }
+
+    // `pool-test` is only the start of another name, in a comment, and in the next step.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = CI_WORKFLOW,
+        .data = "jobs:\n" ++ GPU_CI_STEP ++
+            \\        run: |
+            \\          run.py --binary ./zig-out/bin/gpu-test --no-skips || failed=1
+            \\          run.py --binary ./zig-out/bin/pool-test-dbg # ./zig-out/bin/pool-test
+            \\          # ./zig-out/bin/pool-test
+            \\          ./zig-out/bin/rows || failed=1
+            \\
+            \\      - name: The next step
+            \\        run: ./zig-out/bin/pool-test
+            \\
+        ,
+    });
+    var rep: root.Report = .{};
+    defer rep.deinit(a);
+    try checkGpuProgramsRun(a, io, repo_real, &programs, &rep);
+    try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
+    try std.testing.expectEqualStrings("GPU-RUN", rep.findings.items[0].row_id);
+    try std.testing.expectEqual(@as(u32, 2), rep.findings.items[0].line);
+    try std.testing.expect(std.mem.indexOf(u8, rep.findings.items[0].message, "'pool-test'") != null);
 }
 
 test "T-REACH resolved graph: reachability, non-test import refusal, fixed filters, unnamed tests, allowlist, and fail-closed (#1196)" {

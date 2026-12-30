@@ -961,9 +961,9 @@ fn ensureLineInRcFile(
 pub fn ensureBinDirOnPath(
     a: Allocator,
     home_env: home_env_mod.HomeEnv,
-    path_env: []const u8,
     cli_no_modify_path: bool,
 ) Error!void {
+    const user_path = home_env.path orelse return;
     var anchor = (try openBinDir(a, home_env, true)) orelse return;
     defer anchor.deinit(a);
 
@@ -1055,7 +1055,7 @@ pub fn ensureBinDirOnPath(
         }
     }
 
-    const already_in_path = try binDirIsOnPath(a, anchor.canon_bin_path, path_env);
+    const already_in_path = try binDirIsOnPath(a, anchor.canon_bin_path, user_path);
     if (already_in_path) return;
 
     const posix_cmd = if (is_default_bin)
@@ -1544,12 +1544,11 @@ pub fn linkAfterCommit(
     home_env: home_env_mod.HomeEnv,
     global_dir: []const u8,
     root_entries: []const RootBinTarget,
-    build_path: []const u8,
     no_modify_path: bool,
 ) Allocator.Error!SyncResult {
     var linked: ?SyncResult = null;
     var failed: ?anyerror = null;
-    linkAfterCommitImpl(a, io, home_env, global_dir, root_entries, build_path, no_modify_path, &linked) catch |err| switch (err) {
+    linkAfterCommitImpl(a, io, home_env, global_dir, root_entries, no_modify_path, &linked) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => failed = err,
     };
@@ -1573,16 +1572,13 @@ fn linkAfterCommitImpl(
     home_env: home_env_mod.HomeEnv,
     global_dir: []const u8,
     root_entries: []const RootBinTarget,
-    build_path: []const u8,
     no_modify_path: bool,
     linked_out: *?SyncResult,
 ) anyerror!void {
     const res = try reconcileGlobalBins(a, io, home_env, global_dir, root_entries);
     try clearBinsDirty(a, global_dir);
     linked_out.* = res;
-    if (res.linked > 0 and build_path.len > 0) {
-        try ensureBinDirOnPath(a, home_env, build_path, no_modify_path);
-    }
+    if (res.linked > 0) try ensureBinDirOnPath(a, home_env, no_modify_path);
 }
 
 /// Removes only symlinks in `QPK_INSTALL_DIR` / `$HOME/.local/bin` recorded for `pkg_name`
@@ -1681,9 +1677,13 @@ pub fn warnIfDualInstall(
             "qpk: notice: both Homebrew qpk ({s}) and script-installed qpk ({s}) exist; active on PATH: {s}\n",
             .{ info.brew_path, info.script_path, info.active_path },
         );
+        // `qpk-env` and `qpk-env.fish` stay: the shell start file reads them for the commands that
+        // the other qpk links here.
+        const dir = try shSingleQuoteAlloc(a, std.fs.path.dirname(info.script_path).?);
+        defer a.free(dir);
         std.debug.print(
-            "qpk: to remove one, run `brew uninstall qpk` or `rm -f \"{s}\"`\n",
-            .{info.script_path},
+            "qpk: to remove one, run `brew uninstall qpk` or `rm -rf {0s}/qpk {0s}/quickdevice {0s}/.qpk-generations {0s}/.qpk-install.lock`\n",
+            .{dir},
         );
     }
 }
@@ -1704,6 +1704,7 @@ test "error-path: syncPackageBins, validateStagedGlobalBins, reconcileGlobalBins
     const he: home_env_mod.HomeEnv = .{
         .home = root_abs,
         .install_dir = bin_dir,
+        .path = "/usr/bin:/bin",
     };
 
     try tmp.dir.createDirPath(io, "qpk_home/global/.quickpack/libs/pkg-a/zig-out/bin");
@@ -1915,7 +1916,7 @@ test "error-path: syncPackageBins, validateStagedGlobalBins, reconcileGlobalBins
                 mut.deinit(alloc);
             }
             try warnIfDualInstall(alloc, env_arg, p_env);
-            try ensureBinDirOnPath(alloc, env_arg, "/usr/bin:/bin", true);
+            try ensureBinDirOnPath(alloc, env_arg, true);
             const q1 = try shSingleQuoteAlloc(alloc, "a'b");
             alloc.free(q1);
             const q2 = try shDoubleQuoteInnerAlloc(alloc, "a$b");
@@ -2028,16 +2029,16 @@ test "error-path: linkAfterCommit, linkAfterCommitImpl" {
     try markBinsDirty(a, gdir);
     const bad: home_env_mod.HomeEnv = .{ .home = gdir, .install_dir = "rel/bin" };
     var linked: ?SyncResult = null;
-    try std.testing.expectError(error.InvalidHome, linkAfterCommitImpl(a, io, bad, gdir, &.{}, "", true, &linked));
-    try std.testing.expectEqual(SyncResult{}, try linkAfterCommit(a, io, bad, gdir, &.{}, "", true));
+    try std.testing.expectError(error.InvalidHome, linkAfterCommitImpl(a, io, bad, gdir, &.{}, true, &linked));
+    try std.testing.expectEqual(SyncResult{}, try linkAfterCommit(a, io, bad, gdir, &.{}, true));
     try std.testing.expect(try hasBinsDirty(a, gdir));
 
     const good: home_env_mod.HomeEnv = .{ .home = gdir };
     const runs = try qsgate.run(struct {
         fn body(alloc: Allocator, io_arg: std.Io, he: home_env_mod.HomeEnv, dir: []const u8) !void {
-            _ = try linkAfterCommit(alloc, io_arg, he, dir, &.{}, "", true);
+            _ = try linkAfterCommit(alloc, io_arg, he, dir, &.{}, true);
             var out: ?SyncResult = null;
-            try linkAfterCommitImpl(alloc, io_arg, he, dir, &.{}, "", true, &out);
+            try linkAfterCommitImpl(alloc, io_arg, he, dir, &.{}, true, &out);
         }
     }.body, .{ io, good, gdir });
     try std.testing.expect(runs >= 1);

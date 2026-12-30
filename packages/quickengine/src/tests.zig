@@ -2339,7 +2339,7 @@ test "#1028: EngineRuntime.open refuses over-budget models BEFORE calling vtable
     var v: abi.Verdict = .{};
     try std.testing.expect(eng.open.?(&o_tight, &info, &v) == null);
     try std.testing.expectEqual(abi.Verdict.Code.failed, v.code);
-    try std.testing.expectEqualStrings("model load_bytes (16777216 bytes) exceeds memory_budget (8388608 bytes)", v.whySlice());
+    try std.testing.expectEqualStrings("the model needs 0.02 GiB of memory, but the limit is 0.00 GiB", v.whySlice());
     try std.testing.expectEqual(@as(?*MockModel, null), MockModel.last_opened.load(.acquire));
 
     // 16 MiB fits load_bytes, but the open model also holds 4096 bytes of cache. It is closed again (#1869).
@@ -2347,7 +2347,7 @@ test "#1028: EngineRuntime.open refuses over-budget models BEFORE calling vtable
     o_cache.memory_budget = 16 * 1024 * 1024;
     v = .{};
     try std.testing.expect(eng.open.?(&o_cache, &info, &v) == null);
-    try std.testing.expectEqualStrings("model memory after open (16781312 bytes) exceeds memory_budget (16777216 bytes)", v.whySlice());
+    try std.testing.expectEqualStrings("the loaded model holds 0.02 GiB of memory, but the limit is 0.01 GiB", v.whySlice());
     try std.testing.expectEqual(@as(?*MockModel, null), MockModel.last_opened.load(.acquire));
 
     // With room for the cache, and with 0 ("no budget"), it opens cleanly.

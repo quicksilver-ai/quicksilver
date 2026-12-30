@@ -8,6 +8,8 @@ const Sha = std.crypto.hash.sha2.Sha256;
 const Allocator = std.mem.Allocator;
 const manifest = @import("manifest.zig");
 const home_env_mod = @import("home_env.zig");
+const tools = @import("tools.zig");
+const zig_preflight = @import("zig_preflight.zig");
 
 pub const Request = struct {
     name: []const u8,
@@ -46,6 +48,119 @@ pub const Request = struct {
 
 const field = manifest.hashField;
 
+/// What this machine gives a build besides PATH: the compilers and the settings of the user's shell.
+/// The build key covers it and the receipt keeps it. It never holds the value of a git setting, only a
+/// hash of the value without its credentials.
+pub const Machine = struct {
+    /// Sorted by name.
+    values: std.StringArrayHashMapUnmanaged([]u8) = .empty,
+
+    pub const XCODE = "Xcode";
+    pub const ZIG = "Zig";
+
+    pub fn of(a: Allocator, user: *const tools.BuildShell, chain: *const zig_preflight.Toolchain) Allocator.Error!Machine {
+        var out: Machine = .{};
+        errdefer out.deinit(a);
+        if (chain.zig_sha256) |sha| try out.putFmt(a, ZIG, "sha256 {s}", .{&sha});
+        if (chain.xcode) |x| try out.putFmt(a, XCODE, "{s} {s}", .{ x.version, x.dir });
+        for (tools.BuildShell.VARS, user.vars) |name, value| {
+            // With an Xcode, its folder already stands for DEVELOPER_DIR.
+            if (chain.xcode != null and std.mem.eql(u8, name, "DEVELOPER_DIR")) continue;
+            if (value) |v| try out.putFmt(a, name, "{s}", .{v});
+        }
+        for (user.git.items) |setting| {
+            const clean = try tools.cleanGitSettingAlloc(a, setting);
+            defer clean.deinit(a);
+            const name = try std.fmt.allocPrint(a, "git {s}", .{clean.name});
+            defer a.free(name);
+            // A setting can occur more than once, and then the order counts.
+            var hash = Sha.init(.{});
+            field(&hash, out.values.get(name) orelse "");
+            field(&hash, clean.value orelse "");
+            var raw: [32]u8 = undefined;
+            hash.final(&raw);
+            try out.putFmt(a, name, "{s}", .{&std.fmt.bytesToHex(raw, .lower)});
+        }
+        out.sort();
+        return out;
+    }
+
+    pub fn deinit(self: *Machine, a: Allocator) void {
+        for (self.values.keys(), self.values.values()) |name, value| {
+            a.free(name);
+            a.free(value);
+        }
+        self.values.deinit(a);
+    }
+
+    pub fn clone(self: *const Machine, a: Allocator) Allocator.Error!Machine {
+        var out: Machine = .{};
+        errdefer out.deinit(a);
+        for (self.values.keys(), self.values.values()) |name, value| try out.putFmt(a, name, "{s}", .{value});
+        return out;
+    }
+
+    pub fn putFmt(self: *Machine, a: Allocator, name: []const u8, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
+        const value = try std.fmt.allocPrint(a, fmt, args);
+        errdefer a.free(value);
+        if (self.values.getPtr(name)) |old| {
+            a.free(old.*);
+            old.* = value;
+            return;
+        }
+        const own_name = try a.dupe(u8, name);
+        errdefer a.free(own_name);
+        try self.values.put(a, own_name, value);
+    }
+
+    fn sort(self: *Machine) void {
+        const Order = struct {
+            names: []const []const u8,
+            pub fn lessThan(ctx: @This(), x: usize, y: usize) bool {
+                return std.mem.lessThan(u8, ctx.names[x], ctx.names[y]);
+            }
+        };
+        self.values.sort(Order{ .names = self.values.keys() });
+    }
+
+    pub const Change = struct { name: []const u8, old: ?[]const u8, new: ?[]const u8 };
+
+    /// The first value that is not as recorded, or null. A compiler that is gone is no change: the files that
+    /// it made stay as they are.
+    pub fn changeSince(self: *const Machine, recorded: *const Machine) ?Change {
+        const xcode_is_gone = self.lacksXcodeOf(recorded);
+        for (self.values.keys(), self.values.values()) |name, new| {
+            // DEVELOPER_DIR can still name the folder of the Xcode that is gone.
+            if (xcode_is_gone and std.mem.eql(u8, name, "DEVELOPER_DIR")) continue;
+            const old = recorded.values.get(name);
+            if (old == null or !std.mem.eql(u8, old.?, new)) return .{ .name = name, .old = old, .new = new };
+        }
+        for (recorded.values.keys(), recorded.values.values()) |name, old| {
+            if (std.mem.eql(u8, name, XCODE) or std.mem.eql(u8, name, ZIG)) continue;
+            if (!self.values.contains(name)) return .{ .name = name, .old = old, .new = null };
+        }
+        return null;
+    }
+
+    pub fn lacksXcodeOf(self: *const Machine, recorded: *const Machine) bool {
+        return recorded.values.contains(XCODE) and !self.values.contains(XCODE);
+    }
+
+    /// What goes into the key of a package. `recorded` is what its installed build had: without a change it
+    /// counts, so a build is found again after its compiler is gone. Every other key says what is here now.
+    pub fn forPackage(self: *const Machine, a: Allocator, recorded: ?*const Machine) Allocator.Error!Machine {
+        if (recorded) |old| if (self.changeSince(old) == null) return old.clone(a);
+        return self.clone(a);
+    }
+
+    fn hashInto(self: *const Machine, hash: *Sha) void {
+        for (self.values.keys(), self.values.values()) |name, value| {
+            field(hash, name);
+            field(hash, value);
+        }
+    }
+};
+
 pub fn digest(
     build_path: []const u8,
     name: []const u8,
@@ -69,6 +184,7 @@ pub fn digest(
         section_key,
         overlay,
         patches,
+        &.{},
     );
 }
 
@@ -83,9 +199,10 @@ pub fn digestCommand(
     section_key: []const u8,
     overlay: anytype,
     patches: anytype,
+    machine: *const Machine,
 ) [64]u8 {
     var hash = Sha.init(.{});
-    field(&hash, "qpk-build-v4");
+    field(&hash, "qpk-build-v5");
     field(&hash, build_path);
     field(&hash, name);
     command.hashApprovalSlot(&hash);
@@ -95,32 +212,60 @@ pub fn digestCommand(
         field(&hash, patch.sha256);
     }
     hashOverlayEnv(&hash, overlay);
+    field(&hash, "machine");
+    machine.hashInto(&hash);
     var raw: [32]u8 = undefined;
     hash.final(&raw);
     return std.fmt.bytesToHex(raw, .lower);
 }
 
+/// Hashes the variables of the adapter sorted by name, so that their order in the file does not count.
 fn hashOverlayEnv(hash: *Sha, overlay: anytype) void {
-    if (overlay) |ov| {
-        var it = ov.env.iterator();
-        while (it.next()) |kv| {
-            field(hash, kv.key_ptr.*);
-            field(hash, kv.value_ptr.*);
+    const ov = overlay orelse return;
+    var last: ?[]const u8 = null;
+    for (0..ov.env.count()) |_| {
+        var next: ?[]const u8 = null;
+        for (ov.env.keys()) |name| {
+            if (last) |l| if (!std.mem.lessThan(u8, l, name)) continue;
+            if (next) |n| if (!std.mem.lessThan(u8, name, n)) continue;
+            next = name;
         }
+        const name = next orelse return;
+        field(hash, name);
+        field(hash, ov.env.get(name).?);
+        last = name;
     }
 }
 
 /// The build inputs that neither the prepared files nor the machine give: the command and the
 /// variables of the adapter. The receipt keeps this digest, so that `qpk verify` finds files that an
-/// older command made. `PATH` is not in it: another `PATH` does not make installed files wrong.
-pub fn inputsDigest(command: manifest.BuildCommandView, overlay: anytype) [64]u8 {
+/// older command made. `PATH` is not in it: another `PATH` does not make installed files wrong. What the
+/// machine gives is in `Machine`, for the same reason.
+pub const Inputs = struct {
+    sorted: [64]u8,
+    /// With the variables in the order of the file. A receipt without a machine part holds this one.
+    in_file_order: [64]u8,
+
+    /// The digest that a receipt entry holds: only an entry with a machine part has the sorted one.
+    pub fn forEntry(self: *const Inputs, has_machine: bool) *const [64]u8 {
+        return if (has_machine) &self.sorted else &self.in_file_order;
+    }
+};
+
+pub fn inputsDigest(command: manifest.BuildCommandView, overlay: anytype) Inputs {
     var hash = Sha.init(.{});
     field(&hash, "qpk-build-inputs-v1");
     command.hashApprovalSlot(&hash);
+    var by_file = hash;
     hashOverlayEnv(&hash, overlay);
-    var raw: [32]u8 = undefined;
-    hash.final(&raw);
-    return std.fmt.bytesToHex(raw, .lower);
+    if (overlay) |ov| for (ov.env.keys(), ov.env.values()) |name, value| {
+        field(&by_file, name);
+        field(&by_file, value);
+    };
+    var raw: [2][32]u8 = undefined;
+    hash.final(&raw[0]);
+    by_file.final(&raw[1]);
+    return .{ .sorted = std.fmt.bytesToHex(raw[0], .lower), .in_file_order = std.fmt.bytesToHex(raw[1], .lower) };
 }
 
 pub fn check(a: Allocator, io: std.Io, home_env: home_env_mod.HomeEnv, token: [64]u8, grant: bool) !void {
@@ -345,7 +490,7 @@ test "error-path: describeAlloc" {
     try std.testing.expect(runs >= 2);
 }
 
-test "approval: qpk-build-v4 digest is stable across projects and revokes on any input change" {
+test "approval: the build key is stable across projects and revokes on any input change" {
     const no_overlay: ?*const @import("adapter.zig").AdapterOverlay = null;
     const no_patches: []const manifest.LockedPatch = &.{};
     const base = digest("/usr/bin:/bin", "quickmetal", "zig build quickmetal", "src1", "prep1", "id1", "metal", "metal/macos/arm64", no_overlay, no_patches);
@@ -363,6 +508,134 @@ test "approval: qpk-build-v4 digest is stable across projects and revokes on any
     for ([_][64]u8{ diff_path, diff_name, diff_cmd, diff_src, diff_prep, diff_id, diff_ep, diff_sec }) |other| {
         try std.testing.expect(!std.mem.eql(u8, &base, &other));
     }
+}
+
+test "error-path: Machine.of, Machine.putFmt, Machine.forPackage, Machine.clone" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        const Setting = tools.ExtraEnvPair;
+
+        fn machine(a: Allocator, chain: zig_preflight.Toolchain, git: []const Setting) !Machine {
+            var user: tools.BuildShell = .{ .path = "/bin", .vars = @splat(null) };
+            defer user.deinit(a);
+            try user.git.appendSlice(a, git);
+            return Machine.of(a, &user, &chain);
+        }
+
+        fn expectChange(a: Allocator, now: *const Machine, chain: zig_preflight.Toolchain, git: []const Setting, want: ?[]const u8) !void {
+            var other = try machine(a, chain, git);
+            defer other.deinit(a);
+            const change = other.changeSince(now) orelse return std.testing.expect(want == null);
+            try std.testing.expectEqualStrings(want orelse return error.UnexpectedChange, change.name);
+        }
+
+        fn body(a: Allocator) !void {
+            const xcode: zig_preflight.Toolchain.Xcode = .{ .dir = @constCast("/X"), .version = @constCast("17A1") };
+            const newer: zig_preflight.Toolchain.Xcode = .{ .dir = @constCast("/X"), .version = @constCast("17B2") };
+            const chain: zig_preflight.Toolchain = .{ .xcode = xcode, .zig_sha256 = @splat('a') };
+            const git = [_]Setting{
+                .{ .key = "url.https://me:SECRET@host/.insteadOf", .value = "https://github.com/" },
+                .{ .key = "http.extraHeader", .value = "SECRET" },
+            };
+            var now = try machine(a, chain, &git);
+            defer now.deinit(a);
+            for (now.values.keys(), now.values.values()) |name, value| {
+                try std.testing.expect(std.mem.indexOf(u8, name, "SECRET") == null);
+                try std.testing.expect(std.mem.indexOf(u8, value, "SECRET") == null);
+            }
+
+            try expectChange(a, &now, chain, &git, null);
+            try expectChange(a, &now, chain, &.{ git[1], git[0] }, null);
+            try expectChange(a, &now, chain, &.{ .{ .key = "url.https://me:OTHER@host/.insteadOf", .value = git[0].value }, .{ .key = git[1].key, .value = "OTHER" } }, null);
+            try expectChange(a, &now, chain, &.{ .{ .key = git[0].key, .value = "https://gitlab.com/" }, git[1] }, "git url.https://host/.insteadof");
+            try expectChange(a, &now, chain, git[0..1], "git http.extraheader");
+            try expectChange(a, &now, .{ .xcode = newer, .zig_sha256 = chain.zig_sha256 }, &git, Machine.XCODE);
+            try expectChange(a, &now, .{ .xcode = xcode, .zig_sha256 = @splat('b') }, &git, Machine.ZIG);
+
+            var gone = try machine(a, .{}, &git);
+            defer gone.deinit(a);
+            try gone.putFmt(a, "DEVELOPER_DIR", "/X", .{});
+            try std.testing.expect(gone.changeSince(&now) == null);
+            try std.testing.expect(gone.lacksXcodeOf(&now) and !now.lacksXcodeOf(&gone));
+
+            // An installed build keeps its key without its compilers. A new build never gets them.
+            var installed = try gone.forPackage(a, &now);
+            defer installed.deinit(a);
+            try std.testing.expectEqualStrings(now.values.get(Machine.XCODE).?, installed.values.get(Machine.XCODE).?);
+            var new = try gone.forPackage(a, null);
+            defer new.deinit(a);
+            try std.testing.expect(!new.values.contains(Machine.XCODE) and !new.values.contains(Machine.ZIG));
+            try std.testing.expectEqualStrings("/X", new.values.get("DEVELOPER_DIR").?);
+
+            var copy = try now.clone(a);
+            defer copy.deinit(a);
+            try std.testing.expect(copy.changeSince(&now) == null);
+
+            var one: Machine = .{};
+            defer one.deinit(a);
+            try one.putFmt(a, "b", "{d}", .{1});
+            try one.putFmt(a, "b", "{d}", .{2});
+            try std.testing.expectEqualStrings("2", one.values.get("b").?);
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
+}
+
+test "approval: the order of an adapter's variables changes neither the build key nor the build inputs" {
+    const a = std.testing.allocator;
+    const Overlay = struct { env: std.StringArrayHashMapUnmanaged([]u8) = .empty };
+    const Keys = struct {
+        fn key(ov: *const Overlay) [64]u8 {
+            const no_patches: []const manifest.LockedPatch = &.{};
+            return digest("/usr/bin:/bin", "p", "make", "s", "p", "i", "cpu", "cpu/linux/x86_64", @as(?*const Overlay, ov), no_patches);
+        }
+        fn inputs(ov: *const Overlay) [64]u8 {
+            return inputsDigest(.{ .shell = "make" }, @as(?*const Overlay, ov)).sorted;
+        }
+    };
+    var one: Overlay = .{};
+    defer one.env.deinit(a);
+    try one.env.put(a, "MODE", @constCast("fast"));
+    try one.env.put(a, "ARCH", @constCast("arm64"));
+    var other: Overlay = .{};
+    defer other.env.deinit(a);
+    try other.env.put(a, "ARCH", @constCast("arm64"));
+    try other.env.put(a, "MODE", @constCast("fast"));
+    var changed: Overlay = .{};
+    defer changed.env.deinit(a);
+    try changed.env.put(a, "ARCH", @constCast("arm64"));
+    try changed.env.put(a, "MODE", @constCast("slow"));
+
+    try std.testing.expect(!std.mem.eql(u8, &Keys.key(&one), &Keys.key(&changed)));
+    try std.testing.expect(!std.mem.eql(u8, &Keys.inputs(&one), &Keys.inputs(&changed)));
+    try std.testing.expectEqualStrings(&Keys.key(&one), &Keys.key(&other));
+    try std.testing.expectEqualStrings(&Keys.inputs(&one), &Keys.inputs(&other));
+
+    // An old receipt entry is compared in the order of the file, a new one only in sorted order.
+    const by_file = inputsDigest(.{ .shell = "make" }, @as(?*const Overlay, &one));
+    try std.testing.expectEqualStrings(&by_file.in_file_order, by_file.forEntry(false));
+    try std.testing.expectEqualStrings(&by_file.sorted, by_file.forEntry(true));
+    try std.testing.expect(!std.mem.eql(u8, &by_file.sorted, &by_file.in_file_order));
+}
+
+test "approval: what the machine gives a build is in the build key" {
+    const a = std.testing.allocator;
+    const no_overlay: ?*const @import("adapter.zig").AdapterOverlay = null;
+    const no_patches: []const manifest.LockedPatch = &.{};
+    var one: Machine = .{};
+    defer one.deinit(a);
+    try one.putFmt(a, Machine.XCODE, "17A1 /X", .{});
+    var other: Machine = .{};
+    defer other.deinit(a);
+    try other.putFmt(a, Machine.XCODE, "17B2 /X", .{});
+    var keys: [3][64]u8 = undefined;
+    for ([_]*const Machine{ &.{}, &one, &other }, &keys) |machine, *key| {
+        key.* = digestCommand("/bin", "p", .{ .shell = "cd 'packages/part' && make" }, "s", "p", "i", "cpu", "cpu/linux/x86_64", no_overlay, no_patches, machine);
+    }
+    try std.testing.expect(!std.mem.eql(u8, &keys[0], &keys[1]));
+    try std.testing.expect(!std.mem.eql(u8, &keys[1], &keys[2]));
+    // Another value here means that every approval is lost: then the version in the digest must change too.
+    try std.testing.expectEqualStrings("0f4d3683afa0a25361cf64a4f65b5638204dc0c980d2e43a6f169995de5f046b", &keys[1]);
 }
 
 test "error-path: ensureApproved" {

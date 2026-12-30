@@ -27,7 +27,7 @@ curl -fsSLO https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/sc
 sh install-qpk.sh
 ```
 
-The script installs the latest signed release of `qpk` and `quickdevice` into `~/.local/bin`. It checks the release signature before it unpacks anything. To check the publisher key yourself before you run the script, see [Publisher key verification](../../docs/QUICKPACK-SUPPORT.md#publisher-key-verification). That section also lists the options of the script. For upgrades and rollback, see [Upgrade and recover](../../docs/QUICKPACK-SUPPORT.md#upgrade-and-recover).
+The script installs the latest signed release of `qpk` and `quickdevice` into `~/.local/bin`. It checks the release signature before it unpacks anything. It needs Python 3 and `ssh-keygen` from OpenSSH 8.2 or later. To check the publisher key yourself before you run the script, see [Publisher key verification](../../docs/QUICKPACK-SUPPORT.md#publisher-key-verification). That section also lists the options of the script. For upgrades and rollback, see [Upgrade and recover](../../docs/QUICKPACK-SUPPORT.md#upgrade-and-recover).
 
 Check the install:
 
@@ -187,7 +187,7 @@ To publish your own package, read [What you need](../../docs/QUICKPACK-AUTHORING
 
 The publisher is the GitHub account or organization in `github:<publisher>/<repo>`. A third-party publisher is any publisher other than `quicksilver-ai`. A publisher signs each release with its release key. The public half of that key is the publisher key, attached to the release as `release.pub`. A fingerprint is a short text form of a key, such as `SHA256:<base64>`.
 
-A ready-built archive runs no build, so it needs no build approval. The signature check takes the place of that approval. `qpk` checks releases of `quicksilver-ai/*` with a key built into `qpk`. An unknown publisher is a third-party publisher with no key in your trusted keys file, `allowed_signers`. The first time `qpk` would install its ready-built archive, it asks:
+A ready-built archive runs no build, so it needs no build approval. The signature check takes the place of that approval. `qpk` checks releases of `quicksilver-ai/*` in the same way, but only with a key built into `qpk`. Your trusted keys cannot add another one. An unknown publisher is a third-party publisher with no key in your trusted keys file, `allowed_signers`. The first time `qpk` would install its ready-built archive, it asks:
 
 ```text
 qpk: unknown third-party publisher '<publisher>' (<publisher>/<repo>)
@@ -303,7 +303,6 @@ qpk: no project here: installed for your user
 qpk: done (1 package(s) installed, wrote quickpack.lock)
 
 $ qpk uninstall hello-tool
-qpk: unlinked 1 command(s) for 'hello-tool'
 qpk: no project here: removed for your user
 qpk: removed 'hello-tool' from user packages
 ```
@@ -337,6 +336,7 @@ Some packages of Quicksilver have a short name, for example `qsrv` in `qpk insta
 | `RecoveryRequired` | An earlier command was interrupted. Run `qpk recover`. |
 | `LegacyLockfile` | An older version of `qpk` wrote the lock. Run `qpk lock`, then `qpk install`. |
 | `ZigToolchainMissing`, `ZigVersionMismatch` | The package needs Zig 0.17.1 to build. Install exactly this version, as the message shows. |
+| `XcodeMissing` | A package must be built, but the Xcode that built the installed packages is gone. Install Xcode or the Command Line Tools, or let `DEVELOPER_DIR` name its folder. |
 | `ForeignCommandExists` | `~/.local/bin` already has a command with this name that belongs to something else. The message names it. Remove or rename it. |
 | `GitHub API rate limit reached` | GitHub accepts no more requests from you for now. Set `GH_TOKEN` to a GitHub token, or try again later. |
 | `InvalidReleaseSignature` | A signature check failed. The line before the error names the cause. See [When a signature check fails](#when-a-signature-check-fails). |

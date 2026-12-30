@@ -138,7 +138,7 @@ flowchart LR
 
 **Weight pack.** `qsrv` uses the folder or package in `--model`. Without this option, it uses the one that the recipe names, and then the one in `.quickpack/weights/`.
 
-If several of them fit, `qsrv` asks you on a terminal. In a script it stops and lists them.
+If several of them fit, `qsrv` asks you on a terminal. In a script it stops and lists them. A weight that an installed weight pack names as its dependency, such as a table that several packs share, does not count.
 
 **Packages of your user.** In a folder without a `quickpack.yaml`, `qsrv` uses the packages that `qpk install <package>` installed for your user, and prints their folder. The folders above do not count. In a project, only its own packages count. `--engine builtin` does not use the packages of your user.
 
@@ -200,7 +200,7 @@ A stream that has nothing to send for 15 seconds, for example during a long tool
 
 `qsrv` cancels an in-flight request if the client closes or half-closes (`shutdown(SHUT_WR)`) its TCP connection while waiting for generation (matching nginx). `GET` and `HEAD` requests with a non-empty body or `Transfer-Encoding: chunked` are refused and close the connection. Pressing Ctrl-C once starts a graceful drain: idle connections close at once, and running requests are cancelled and have 10 seconds to write the end of their answer. If something still hangs 15 seconds after the signal, for example the engine, `qsrv` ends with exit code 1. A second `SIGINT` or `SIGTERM` exits immediately (`130` / `143`).
 
-`qsrv` passes `tools` to the chat template, parses tool calls from recognized template dialects into OpenAI `tool_calls` (streaming and non-streaming, including `parallel_tool_calls`; Muse/Inkling channel-framed replies buffer until end-of-stream when `tools` are active), leaves unknown templates as plain text (reported in `qsrv: start tool_calls=off (unknown template)`), and supports `tool_choice: "auto" | "none" | "required"` and named functions (enforcing decode-time `tool_gate` and failing closed with `400 unsupported_capability` when the template dialect has no known tool-call opener or the engine lacks `Caps.tool_gate`).
+`qsrv` passes `tools` to the chat template, parses tool calls from recognized template dialects into OpenAI `tool_calls` (streaming and non-streaming, including `parallel_tool_calls`; Muse/Inkling channel-framed replies buffer until end-of-stream when `tools` are active), leaves unknown templates as plain text (reported in `qsrv: start tool_calls=off (unknown template)`), and supports `tool_choice: "auto" | "none" | "required"` and named functions (enforcing decode-time `tool_gate` and failing closed with `400 unsupported_capability` when the template dialect has no known tool-call opener or the engine lacks `Caps.tool_gate`). With a named function, calls to other functions are left out of the reply.
 
 ## Test and dependents
 

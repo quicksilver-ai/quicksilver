@@ -1160,11 +1160,11 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertRegex(texts["air-equiv.yml"], r'(?m)^"on":\n  workflow_call: \{\}\n\n')
         self.assertIn("    if: ${{ inputs.mac }}\n", job("quicktok.yml", "route-mac"))
         self.assertIn("fromJSON(inputs.mac\n", job("quicktok.yml", "verify"))
-        # A release may use a Mac: a tag or a manual start, never a push to main.
-        release = "github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'"
+        # A release may use a Mac: a manual start, never a push to main.
+        release = "github.event_name == 'workflow_dispatch'"
         self.assertIn("    if: ${{ " + release + " }}\n", job("release-qpk.yml", "route-mac"))
         self.assertIn("fromJSON((" + release + ")\n", job("release-qpk.yml", "stage"))
-        self.assertIn("(" + release + ") }}\n", job("release-qpk.yml", "qualify"))
+        self.assertIn("&& " + release + " }}\n", job("release-qpk.yml", "qualify"))
         self.assertIn(
             "    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_run_id == '' }}\n",
             job("release-mlx-wheel.yml", "route-mac"),

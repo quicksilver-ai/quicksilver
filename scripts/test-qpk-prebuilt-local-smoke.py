@@ -4,14 +4,13 @@
 """Hermetic local-release-folder E2E smoke test for #1641 ready-built packages.
 
 Stages ready-built archives for `qpk` (+ `quickdevice`), `qsrv`, `quickmetal`,
-and `qwen4` into an isolated local release folder signed with an ephemeral RSA
+and `qwen4` into an isolated local release folder signed with an ephemeral SSH
 test key (zero network, zero GitHub uploads, zero repository mutations), then
 proves:
-  1. Unmodified `install-qpk.sh` and normal `qpk` builds (`-Dallow-test-release-key=false`)
-     hard-refuse the ephemeral test key and `[test-key]` binaries.
+  1. Unmodified `install-qpk.sh` and normal `qpk` builds refuse the test key.
   2. `qpk` and `quickdevice` install and run from the local release folder with
      no Zig and no Xcode (`env -i PATH=/usr/bin:/bin DEVELOPER_DIR=/nonexistent`).
-  3. The dedicated `-Dallow-test-release-key=true` (`[test-key]`) build of `qpk`
+  3. The dedicated `-Dtest-release-key=<public key>` (`[test-key]`) build of `qpk`
      installs ready-built `qsrv`, `quickmetal`, and `qwen4` from the local
      release folder without invoking Zig (enforced by a failing `zig` trap on
      PATH), records `build_mode: prebuilt`, and passes `qpk verify`.
@@ -112,9 +111,16 @@ def pack_deterministic_tar_gz(src_dir: str, out_path: str) -> None:
                 tf.addfile(ti, f)
 
 
-def sign_release_dir(rel_dir: str, sign_priv: str, rel_pem: str, release_meta: dict) -> None:
-    """Write release.json, release.pem, SHA256SUMS, and SHA256SUMS.sig in rel_dir."""
-    shutil.copyfile(rel_pem, os.path.join(rel_dir, "release.pem"))
+def public_key(ssh_key: str) -> str:
+    """'ssh-ed25519 <key>' of a private key, without the comment."""
+    with open(ssh_key + ".pub", encoding="utf-8") as f:
+        return " ".join(f.read().split()[:2])
+
+
+def sign_release_dir(rel_dir: str, ssh_key: str, release_meta: dict) -> None:
+    """Write release.json, release.pub, SHA256SUMS, and SHA256SUMS.sig in rel_dir, as `qpk publish` does."""
+    with open(os.path.join(rel_dir, "release.pub"), "w", encoding="utf-8") as f:
+        f.write(public_key(ssh_key) + "\n")
     with open(os.path.join(rel_dir, "release.json"), "w", encoding="utf-8") as f:
         json.dump(release_meta, f, indent=2)
         f.write("\n")
@@ -130,9 +136,7 @@ def sign_release_dir(rel_dir: str, sign_priv: str, rel_pem: str, release_meta: d
     with open(sums_path, "w", encoding="utf-8") as f:
         f.writelines(entries)
 
-    sig_path = os.path.join(rel_dir, "SHA256SUMS.sig")
-    run_cmd(["openssl", "dgst", "-sha256", "-sign", sign_priv, "-out", sig_path, sums_path])
-    run_cmd(["openssl", "dgst", "-sha256", "-verify", rel_pem, "-signature", sig_path, sums_path])
+    run_cmd(["ssh-keygen", "-Y", "sign", "-f", ssh_key, "-n", "qpk-release", sums_path])
 
 
 def make_signed_bare_repo(
@@ -545,8 +549,7 @@ def main() -> None:
         return
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--qpk", default="", help="Path to normal release qpk binary (-Dallow-test-release-key=false)")
-    parser.add_argument("--qpk-test-key", default="", help="Path to test-key qpk binary (-Dallow-test-release-key=true)")
+    parser.add_argument("--qpk", default="", help="Path to normal release qpk binary")
     parser.add_argument("--quickdevice", default="", help="Path to quickdevice binary")
     parser.add_argument(
         "--prebuilt-dir",
@@ -588,23 +591,24 @@ def main() -> None:
         assert normal_ver_out.startswith(f"qpk {qpk_ver} "), f"unexpected normal qpk --version: {normal_ver_out}"
         assert "[test-key]" not in normal_ver_out, f"expected normal qpk without [test-key], got: {normal_ver_out}"
 
-        if args.qpk_test_key:
-            qpk_test_key = os.path.abspath(args.qpk_test_key)
-        else:
-            tk_prefix = os.path.join(work, "test-key-prefix")
-            run_cmd(
-                [
-                    zig,
-                    "build",
-                    "qpk",
-                    "-Dprecompile-metal=false",
-                    "-Dallow-test-release-key=true",
-                    "--prefix",
-                    tk_prefix,
-                ],
-                cwd=repo_root,
-            )
-            qpk_test_key = os.path.join(tk_prefix, "bin/qpk")
+        # One key signs the releases and the tags. It is only in the temp dir.
+        ssh_key = os.path.join(work, "ephemeral_ed25519")
+        run_cmd(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", ssh_key])
+        test_key_fp = run_cmd(["ssh-keygen", "-lf", f"{ssh_key}.pub"]).stdout.split()[1]
+        tk_prefix = os.path.join(work, "test-key-prefix")
+        run_cmd(
+            [
+                zig,
+                "build",
+                "qpk",
+                "-Dprecompile-metal=false",
+                f"-Dtest-release-key={public_key(ssh_key)}",
+                "--prefix",
+                tk_prefix,
+            ],
+            cwd=repo_root,
+        )
+        qpk_test_key = os.path.join(tk_prefix, "bin/qpk")
         r_tk_v = run_cmd([qpk_test_key, "--version"])
         tk_ver_out = (r_tk_v.stdout + r_tk_v.stderr).strip()
         assert "[test-key]" in tk_ver_out, f"expected [test-key] stamp in qpk --version, got: {tk_ver_out}"
@@ -668,17 +672,7 @@ def main() -> None:
                 cwd=repo_root,
             )
 
-        # 1. Generate ephemeral RSA-2048 publisher key + ED25519 SSH tag key inside temp dir only.
-        sign_priv = os.path.join(work, "ephemeral-test-sign.pem")
-        rel_pem = os.path.join(work, "release.pem")
-        run_cmd(["openssl", "genrsa", "-out", sign_priv, "2048"])
-        os.chmod(sign_priv, 0o600)
-        run_cmd(["openssl", "rsa", "-in", sign_priv, "-pubout", "-out", rel_pem])
-        pub_der = subprocess.check_output(["openssl", "pkey", "-pubin", "-in", rel_pem, "-outform", "DER"])
-        test_key_sha = hashlib.sha256(pub_der).hexdigest()
-
-        ssh_key = os.path.join(work, "ephemeral_tag_ed25519")
-        run_cmd(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", ssh_key])
+        # 1. The repositories with their signed tags.
         bare_qs, qs_commit = make_signed_bare_repo(
             work, "quicksilver", ssh_key, [f"qsrv-v{qsrv_ver}", f"quickmetal-v{qm_ver}"]
         )
@@ -713,8 +707,7 @@ def main() -> None:
             f.write("\n")
         sign_release_dir(
             qpk_rel_dir,
-            sign_priv,
-            rel_pem,
+            ssh_key,
             {
                 "schema": 1,
                 "package": "quickpack",
@@ -756,8 +749,7 @@ def main() -> None:
             qsrv_meta = receipt_to_release_asset(json.load(f))
         sign_release_dir(
             qsrv_rel_dir,
-            sign_priv,
-            rel_pem,
+            ssh_key,
             {
                 "schema": 1,
                 "package": "quickserve",
@@ -786,8 +778,7 @@ def main() -> None:
             qm_meta = receipt_to_release_asset(json.load(f))
         sign_release_dir(
             qm_rel_dir,
-            sign_priv,
-            rel_pem,
+            ssh_key,
             {
                 "schema": 1,
                 "package": "quickmetal",
@@ -825,8 +816,7 @@ def main() -> None:
             q4_src_name = os.path.basename(q4_src_path)
         sign_release_dir(
             qwen4_rel_dir,
-            sign_priv,
-            rel_pem,
+            ssh_key,
             {
                 "schema": 1,
                 "package": "qwen4",
@@ -933,41 +923,32 @@ def main() -> None:
             env=neg_inst_env,
             check=False,
         )
-        assert r_unmod.returncode != 0 and "publisher key fingerprint mismatch" in r_unmod.stderr, (
-            f"unmodified install-qpk.sh must refuse ephemeral key by fingerprint: rc={r_unmod.returncode}\nSTDERR:\n{r_unmod.stderr}"
+        assert r_unmod.returncode != 0 and "SHA256SUMS is not signed by a key of quicksilver-ai" in r_unmod.stderr, (
+            f"unmodified install-qpk.sh must refuse the test key: rc={r_unmod.returncode}\nSTDERR:\n{r_unmod.stderr}"
         )
 
-        # 1b. Normal qpk build (-Dallow-test-release-key=false) refuses QPK_RELEASE_KEY_SHA256 & QPK_RELEASE_KEY.
+        # 1b. A normal qpk build refuses the test key.
         neg_consumer = os.path.join(work, "neg-consumer")
         os.makedirs(neg_consumer, exist_ok=True)
         with open(os.path.join(neg_consumer, "quickpack.yaml"), "w", encoding="utf-8") as f:
             f.write(consumer_yaml)
+        neg_env = {
+            **neg_inst_env,
+            "QUICKPACK_HOME": os.path.join(work, "neg-qpk-home"),
+            "QPK_GITHUB_API_URL": api_url,
+            **git_rewrite_env,
+        }
 
-        for env_key, env_val, want_msg in [
-            ("QPK_RELEASE_KEY_SHA256", test_key_sha, "QPK_RELEASE_KEY_SHA256 is disabled in release builds"),
-            ("QPK_RELEASE_KEY", rel_pem, "QPK_RELEASE_KEY is disabled in release builds"),
-        ]:
-            neg_env = {
-                "PATH": f"{trap_bin}:/usr/bin:/bin",
-                "HOME": neg_home,
-                "DEVELOPER_DIR": COMMAND_LINE_TOOLS,
-                "QUICKPACK_HOME": os.path.join(work, "neg-qpk-home"),
-                "QPK_GITHUB_API_URL": api_url,
-                env_key: env_val,
-                **git_rewrite_env,
-            }
-            r_neg = run_cmd(
-                [qpk_normal, "lock", "--local", "--endpoint", "metal"],
-                cwd=neg_consumer,
-                env=neg_env,
-                check=False,
+        def normal_qpk_refuses(command):
+            r_neg = run_cmd([qpk_normal, command, "--local", "--endpoint", "metal"], cwd=neg_consumer, env=neg_env, check=False)
+            assert r_neg.returncode != 0 and f"signed with unrecognized key {test_key_fp}" in r_neg.stderr, (
+                f"normal qpk must refuse the test key on {command}: rc={r_neg.returncode}\nSTDERR:\n{r_neg.stderr}"
             )
-            assert r_neg.returncode != 0 and want_msg in r_neg.stderr, (
-                f"normal qpk must refuse {env_key} on lock: rc={r_neg.returncode}\nSTDERR:\n{r_neg.stderr}"
-            )
-        assert not os.path.exists(os.path.join(neg_consumer, ".quickpack/models/qwen4"))
+            assert not os.path.exists(os.path.join(neg_consumer, ".quickpack/models/qwen4"))
+
+        normal_qpk_refuses("lock")
         assert not os.path.exists(zig_trap_log), "zig trap hit during negative test!"
-        print("PASS 1: unmodified install-qpk.sh and normal qpk build (-Dallow-test-release-key=false) refuse the test key")
+        print("PASS 1: unmodified install-qpk.sh and a normal qpk build refuse the test key")
 
         # ── PASS 2: Install & start qpk + quickdevice from local release folder WITHOUT Zig ──
         clean_home = os.path.join(work, "clean-home")
@@ -975,13 +956,8 @@ def main() -> None:
         stamped_inst = os.path.join(work, "install-qpk-rehearsal.sh")
         with open(os.path.join(repo_root, "scripts/install-qpk.sh"), "r", encoding="utf-8") as f:
             inst_src = f.read()
-        stamped_src, n_sub = re.subn(
-            r"""pinned_key_sha256\s*=\s*['"][0-9a-f]{64}['"]""",
-            f"pinned_key_sha256 = '{test_key_sha}'",
-            inst_src,
-            count=1,
-        )
-        assert n_sub == 1, "failed to locate pinned_key_sha256 in scripts/install-qpk.sh"
+        stamped_src, n_sub = re.subn(r"(?m)^ssh-ed25519 \S+$", public_key(ssh_key), inst_src)
+        assert n_sub in (1, 2), "failed to put the test key into scripts/install-qpk.sh"
         with open(stamped_inst, "w", encoding="utf-8") as f:
             f.write(stamped_src)
         os.chmod(stamped_inst, 0o755)
@@ -1024,7 +1000,6 @@ def main() -> None:
             "QUICKPACK_HOME": os.path.join(work, "clean-qpk-home"),
             "DEVELOPER_DIR": COMMAND_LINE_TOOLS,
             "QPK_GITHUB_API_URL": api_url,
-            "QPK_RELEASE_KEY_SHA256": test_key_sha,
             **git_rewrite_env,
         }
 
@@ -1037,30 +1012,9 @@ def main() -> None:
         lock_s = time.monotonic() - t_start
         assert not os.path.exists(zig_trap_log), f"zig was invoked during prebuilt lock:\n{r_lock.stderr}"
 
-        # Also prove normal qpk refuses the ephemeral test key on locked `install` (direct download path).
+        # The normal qpk refuses the test key on a locked `install` too (direct download path).
         shutil.copyfile(os.path.join(consumer, "quickpack.lock"), os.path.join(neg_consumer, "quickpack.lock"))
-        for env_key, env_val, want_msg in [
-            ("QPK_RELEASE_KEY_SHA256", test_key_sha, "QPK_RELEASE_KEY_SHA256 is disabled in release builds"),
-            ("QPK_RELEASE_KEY", rel_pem, "QPK_RELEASE_KEY is disabled in release builds"),
-        ]:
-            neg_env = {
-                "PATH": f"{trap_bin}:/usr/bin:/bin",
-                "HOME": neg_home,
-                "DEVELOPER_DIR": COMMAND_LINE_TOOLS,
-                "QUICKPACK_HOME": os.path.join(work, "neg-qpk-home"),
-                "QPK_GITHUB_API_URL": api_url,
-                env_key: env_val,
-                **git_rewrite_env,
-            }
-            r_neg_i = run_cmd(
-                [qpk_normal, "install", "--local", "--endpoint", "metal"],
-                cwd=neg_consumer,
-                env=neg_env,
-                check=False,
-            )
-            assert r_neg_i.returncode != 0 and want_msg in r_neg_i.stderr, (
-                f"normal qpk must refuse {env_key} on locked install: rc={r_neg_i.returncode}\nSTDERR:\n{r_neg_i.stderr}"
-            )
+        normal_qpk_refuses("install")
 
         t_start = time.monotonic()
         r_inst = run_cmd(
@@ -1135,7 +1089,7 @@ def main() -> None:
         )
 
         # ── PASS 6: Zero leaked keys in repository root ────────────────────────
-        for leaked in ("release.pem", "ephemeral-test-sign.pem"):
+        for leaked in ("release.pub", "ephemeral_ed25519", "ephemeral_ed25519.pub"):
             assert not os.path.exists(os.path.join(repo_root, leaked)), f"leaked {leaked} in repo root"
         print("PASS 6: no test key file in the repository root")
         print("test-qpk-prebuilt-local-smoke: ALL CHECKS PASSED")

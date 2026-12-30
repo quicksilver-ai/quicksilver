@@ -2888,11 +2888,11 @@ pub fn build(b: *std.Build) void {
     ) orelse false;
 
     const host_rev_opt = b.option([]const u8, "host-rev", "Override default git revision for qpk backend:metal shorthand");
-    const allow_test_release_key = b.option(
-        bool,
-        "allow-test-release-key",
-        "Allow QPK_RELEASE_KEY_SHA256/QPK_RELEASE_KEY test overrides in qpk (test builds only; default: false)",
-    ) orelse false;
+    const test_release_key = b.option(
+        []const u8,
+        "test-release-key",
+        "Public key 'ssh-ed25519 <key>' that qpk trusts for quicksilver-ai/* instead of its release-keys.pub (test builds only)",
+    ) orelse "";
     const has_quickpack = hasLocalFile(b, "packages/quickpack/build.zig.zon");
     const qpk_dep_opt = if (has_quickpack)
         (if (host_rev_opt) |hr|
@@ -2900,13 +2900,13 @@ pub fn build(b: *std.Build) void {
                 .target = target,
                 .optimize = optimize,
                 .@"host-rev" = hr,
-                .@"allow-test-release-key" = allow_test_release_key,
+                .@"test-release-key" = test_release_key,
             })
         else
             b.lazyDependency("quickpack", .{
                 .target = target,
                 .optimize = optimize,
-                .@"allow-test-release-key" = allow_test_release_key,
+                .@"test-release-key" = test_release_key,
             }))
     else
         null;
@@ -5578,6 +5578,25 @@ pub fn build(b: *std.Build) void {
     const run_rdna_hsa_parity_tests = b.addRunArtifact(rdna_hsa_parity_tests);
     const rdna_hsa_parity_test_step = b.step("rdna-hsa-parity-test", "Run headless mock-HSA parity harness unit tests");
     rdna_hsa_parity_test_step.dependOn(&run_rdna_hsa_parity_tests.step);
+
+    const rdna_hint_verify_mod = b.createModule(.{
+        .root_source_file = b.path("tools/rdna_hint_verify_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "quickgroup_formats", .module = kg_formats_mod },
+            .{ .name = "quickgroup_rdna_recurrent", .module = kg_rdna_recurrent_mod },
+        },
+    });
+    const rdna_hint_verify_exe = b.addExecutable(.{
+        .name = "qs-rdna-hint-verify",
+        .root_module = rdna_hint_verify_mod,
+    });
+    const install_rdna_hint_verify = b.addInstallArtifact(rdna_hint_verify_exe, .{});
+    b.step("qs-rdna-hint-verify", "Build live RDNA HINT2-8 direct-ROCr HSA parity and speed-gate harness").dependOn(&install_rdna_hint_verify.step);
     test_step.dependOn(rdna_hsa_parity_test_step);
 
     // Standalone direct-ROCr HSA unary transcendental sweep tool for RDNA (#207, #310).
@@ -6929,6 +6948,7 @@ pub fn build(b: *std.Build) void {
             .poison_header = qdev_dep.path("src/c/qs_no_env.h"),
             .cli_filters = filters,
             .test_gate_steps = test_gate_steps.items,
+            .gpu_program_steps = &.{ "gpu-test-build", "gpu-test" },
             .unconfigured_test_paths = unconfigured_test_paths.items,
             .unconfigured_test_filters = &.{},
             .skip_root_dir = zc_handles.skip_root_dir,

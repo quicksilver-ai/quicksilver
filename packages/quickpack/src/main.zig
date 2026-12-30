@@ -73,6 +73,7 @@ const CliEnv = struct {
             .shell = self.cfg.get(.shell),
             .zdotdir = self.cfg.get(.zdotdir),
             .xdg_config_home = self.cfg.get(.xdg_config_home),
+            .path = self.cfg.get(.path),
         };
     }
 
@@ -582,6 +583,18 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer lock_read.deinit();
     var lock = &lock_read.lock;
 
+    // An earlier uninstall can stop after its commit and before `history.drop`. This one finishes it.
+    const locked = for (lock.sections.items) |*s| {
+        if (s.findEntry(weight_name) != null) break true;
+    } else false;
+    if (!locked and !keep_cache) {
+        const dropped = try history.drop(allocator, io, weight_name);
+        if (dropped > 0) {
+            std.debug.print("qpk: removed {d} older version(s) that held weight '{s}'; run `qpk store gc` to clear the shared store too\n", .{ dropped, weight_name });
+            return;
+        }
+    }
+
     var rc = try target_context.resolveTargetContext(allocator, io, ctx.cli_env.targetEnv(), &m, explicit_ep, explicit_dev);
     defer rc.deinit(allocator);
     const triple = rc.triple();
@@ -615,6 +628,13 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         std.debug.print(
             "qpk {s} --weight: '{s}' is a required (non-optional) weight of installed model '{s}'\n",
             .{ cmd, weight_name, owner_model },
+        );
+        return error.InvalidArgs;
+    }
+    if (sec.weightPackThatNeeds(weight_name)) |pack| {
+        std.debug.print(
+            "qpk {s} --weight: the installed weight pack '{s}' needs '{s}'; qpk removes '{s}' together with the last pack that needs it\n",
+            .{ cmd, pack, weight_name, weight_name },
         );
         return error.InvalidArgs;
     }
@@ -663,14 +683,18 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         return err;
     };
 
+    const gflag: []const u8 = if (ctx.global_dir != null) " -g" else "";
+    // `;` and not `&&`: if no older version is left, the uninstall fails, and the shared store still has to be cleared.
+    const free_space = try std.fmt.allocPrint(allocator, "qpk uninstall{s} --weight {s}; qpk store gc", .{ gflag, weight_name });
+    defer allocator.free(free_space);
     if (keep_cache) {
-        std.debug.print("qpk: uninstalled weight '{s}' (kept shared-store cache; run `qpk store gc` to reclaim disk space)\n", .{weight_name});
+        std.debug.print("qpk: uninstalled weight '{s}' (kept its copies in older versions and in the shared store; to free the disk space, run: {s})\n", .{ weight_name, free_space });
         return;
     }
 
     const what = try std.fmt.allocPrint(allocator, "uninstalled weight '{s}', but older copies may still use disk space", .{weight_name});
     defer allocator.free(what);
-    try fetcher.afterCommit(freeWeightSpace(ctx, weight_name, prepared_hex_opt), what, "qpk gc && qpk store gc");
+    try fetcher.afterCommit(freeWeightSpace(ctx, weight_name, prepared_hex_opt), what, free_space);
 }
 
 /// A removal builds a new generation first, so that a failure changes nothing. That needs space.
@@ -738,8 +762,6 @@ const CliPublishers = struct {
         };
         errdefer trust.freeTrustOverrides(ctx.gpa, overrides);
         return .{ .overrides = overrides, .known = try .init(ctx.gpa, .{
-            .release_key_path = ctx.cli_env.cfg.get(.qpk_release_key),
-            .release_key_sha256 = ctx.cli_env.cfg.get(.qpk_release_key_sha256),
             .trust_publishers = overrides,
             .home_env = ctx.cli_env.homeEnv(),
         }) };
@@ -1047,7 +1069,7 @@ fn runInstallWithGen(
         sort_lists = fm.sort_lists;
         effective_run_builds = fm.builds;
         try release_fetch.checkSectionArchiveFlags(fm.section, opts.from_source);
-        const replay = try resolution.preflight(
+        var replay = try resolution.preflight(
             io,
             &lf,
             fm.section,
@@ -1057,6 +1079,9 @@ fn runInstallWithGen(
             offline,
             if (offline and !opts.local_only) ctx.cli_env.homeEnv() else null,
         );
+        if (replay == .warm and !opts.rebuild) {
+            replay = try resolution.replayOnThisMachine(allocator, io, fm.section, ctx.cli_env.toolEnv(), ctx.cli_env.homeEnv(), effective_run_builds and !offline);
+        }
         if (frozen and !offline) {
             try fetcher.verifyFrozenSectionReleasePins(
                 allocator,
@@ -1972,13 +1997,7 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     };
 
     if (active_sec.entries.items.len == 0) {
-        const manifest_dep_count: usize = if (m_opt) |m| m.deps.items.len else 0;
-        const allow_empty_target = resolution.allowEmptyVerifiedSection(
-            active_sec.resolution != null,
-            manifest_dep_count,
-            ctx.global_dir != null,
-        );
-        if (!allow_empty_target) {
+        if (!resolution.allowEmptyVerifiedSection(active_sec.resolution != null, m_opt != null)) {
             std.debug.print("qpk verify: FAIL '{s}' has no locked packages\n", .{manifest.LOCK_FILE});
             return error.EmptyLockfile;
         }
@@ -1990,12 +2009,17 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .project = if (m_opt) |*m| m else null,
         .triple = triple,
     };
+    defer own.deinit();
     try fetcher.verifySection(allocator, manifest.STORE_DIR, active_sec.entries.items, active_sec.os, .{
         .cmd = "qpk verify",
         .section = active_sec.key,
         .libraries = true,
         .top_level = .refuse,
     }, &own);
+    if (active_sec.entries.items.len == 0) {
+        std.debug.print("qpk verify: no packages for {s}, and none is installed.\n", .{active_sec.key});
+        return;
+    }
     std.debug.print("qpk verify: all {d} package(s) verified bit-for-bit.\n", .{own.ok});
 }
 
@@ -2006,8 +2030,14 @@ const VerifyCommand = struct {
     project: ?*const manifest.Manifest,
     triple: manifest.TargetTriple,
     /// The build inputs of the package that is checked now; null if it is not built.
-    inputs: ?[64]u8 = null,
+    inputs: ?@import("approval.zig").Inputs = null,
+    /// What the machine gives a build now; read for the first package that was built.
+    machine: ?@import("approval.zig").Machine = null,
     ok: usize = 0,
+
+    fn deinit(self: *VerifyCommand) void {
+        if (self.machine) |*m| m.deinit(self.ctx.gpa);
+    }
 
     pub fn beforeDigest(self: *VerifyCommand, st: *const store.Store, e: *const manifest.LockEntry, dir: *const store.Dir) !void {
         const resolution = @import("resolution.zig");
@@ -2026,6 +2056,15 @@ const VerifyCommand = struct {
         if (!resolution.isBuiltFrom(found.receipt, e, self.inputs)) {
             std.debug.print("qpk verify: FAIL {s} was built with another build command; run `qpk install`\n", .{e.name});
             return error.NotBuilt;
+        }
+        if (self.inputs != null) {
+            if (self.machine == null) {
+                self.machine = try resolution.machineNow(allocator, self.ctx.io, self.ctx.cli_env.toolEnv(), self.ctx.cli_env.homeEnv());
+            }
+            switch (resolution.machineState(found.receipt, e, &self.machine.?)) {
+                .same, .unknown => {},
+                .changed => |change| resolution.printMachineNote("qpk verify", e.name, change),
+            }
         }
         // Verify every locked patch file bit-for-bit through the single patchsrc owner.
         // Missing, unreadable, symlinked, oversize, and tampered patches all produce one
@@ -4367,7 +4406,7 @@ fn cmdHelp(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
 fn cmdVersion(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     _ = parsed;
-    const key_tag: []const u8 = if (release_fetch.ALLOW_TEST_RELEASE_KEY) " [test-key]" else "";
+    const key_tag: []const u8 = if (trust.HAS_TEST_RELEASE_KEY) " [test-key]" else "";
     std.debug.print("qpk {s} ({s}){s} (quickpack for Quicksilver)\n", .{
         version.VERSION,
         manifest.defaultHostRev(),
@@ -4572,7 +4611,7 @@ fn cmdClean(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     if (user_scope_gdir) |gdir| {
         if (!marked) try fetcher.afterCommit(bin_links.markBinsDirty(ctx.gpa, gdir), "could not mark the command links for repair", "qpk clean -g");
         try activation.checkpoint("pause:clean-before-links");
-        const sres = try bin_links.linkAfterCommit(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), gdir, &.{}, "", true);
+        const sres = try bin_links.linkAfterCommit(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), gdir, &.{}, true);
         if (sres.unlinked > 0) {
             std.debug.print("qpk: unlinked {d} command(s)\n", .{sres.unlinked});
         }
@@ -4722,7 +4761,7 @@ fn cmdTrustAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var res = trust.addTrustedPublisher(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), publisher, key_arg, ctx.cli_env.toolEnv()) catch |err| {
         switch (err) {
             trust.Error.OfficialPublisherReserved => std.debug.print(
-                "qpk trust: 'quicksilver-ai' is reserved for official Quicksilver releases, which verify only against the compiled-in fingerprint\n",
+                "qpk trust: 'quicksilver-ai' is reserved: qpk checks its releases only against the built-in keys\n",
                 .{},
             ),
             trust.Error.InvalidPublisherName => std.debug.print("qpk trust: invalid publisher name '{s}' (wildcards, patterns, and whitespace are forbidden)\n", .{publisher}),
@@ -4842,8 +4881,6 @@ fn prebuiltHostFromCtx(
     return release_fetch.PrebuiltHost.fromProfile(
         triple,
         profile,
-        ctx.cli_env.cfg.get(.qpk_release_key),
-        ctx.cli_env.cfg.get(.qpk_release_key_sha256),
         trust_publishers,
         allow_tty_trust_prompt,
         ctx.cli_env.homeEnv(),

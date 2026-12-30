@@ -29,13 +29,13 @@ This document is the authoritative development guide for contributors and coding
 
 ## 2. Build, Test & Static Verification Gates
 
-Quicksilver pins **Zig 0.17.1** (in `build.zig.zon`). Pass `-Dprecompile-metal=false` on non-macOS hosts or when running headless CPU checks.
+Quicksilver pins **Zig 0.17.1** (in `build.zig.zon`). `zig build test` also needs a system `ruby` with Psych, for the `qsyaml-oracle` step. Pass `-Dprecompile-metal=false` on non-macOS hosts or when running headless CPU checks.
 
 - **Static checks & C ABI audit (macOS / Linux)**:
   ```sh
   zig build zigcheck cabi-audit -Dprecompile-metal=false
   ```
-- **Build CLIs & materialize `quicktok` adapter** (required once per checkout before `qsrv`, `quickserve-test` or `quickserve-quicktok-test`; without it these steps stop with a message that names the script):
+- **Build CLIs & materialize `quicktok` adapter** (required once per checkout before `qsrv`, `quickserve-test`, `quickserve-quicktok-test`, `test` or `test-macos`; without it these steps stop with a message that names the script):
   ```sh
   zig build qpk quickdevice -Doptimize=ReleaseSafe -Dprecompile-metal=false
   ./scripts/quicktok/fetch-adapter.sh zig-out/bin/qpk
@@ -80,7 +80,7 @@ Quicksilver pins **Zig 0.17.1** (in `build.zig.zon`). Pass `-Dprecompile-metal=f
    - Model engines export `qs_engine_plugin_init_v2` (and optional `qs_engine_options_schema_v1` via `quickengine.copyOutOptionsSchemaJson` over one `[]const quickengine.OptionSpec` table).
    - GPU backend plugins export `qs_backend_plugin_init_v3` (`QS_BACKEND_ABI_VERSION` in `include/quicksilver_backend.h`) and must not require hard link-time dependencies on vendor GPU drivers in cross-platform CLIs.
    - Every fallible `qs_*` export clears its thread-local error on entry and sets a non-empty message on failure; `*_last_error()` never clears it.
-   - Verify exported symbols and header docs without `dlopen` using `qpk inspect [target] [--format json|md] [--header <path>]`. JSON on stdout is pure data (schema `quickpack.inspect.v1`), for example `qpk inspect zig-out/lib/libquicksilver.dylib > quicksilver-abi.json` or `qpk inspect quickengine --header packages/quickengine/include/quickengine.h --format md`.
+   - Verify exported symbols and header docs without `dlopen` using `qpk inspect [target] [--format json|md] [--header <path>]`. JSON on stdout is pure data (schema `quickpack.inspect.v1`). For example, after `zig build lib`, `qpk inspect zig-out/lib/libquicksilver.dylib > quicksilver-abi.json`. A target name is an installed dependency of the project. `qpk inspect --header packages/quickengine/include/quickengine.h --format md` adds the declarations and doc comments of that header to the project in the current folder.
    - Packages with a strict last-error contract also have an audit: `zig build cabi-audit` for `libquicksilver` and `libquickengine`, `zig build quickdevice-test` for `libquickdevice`.
 5. **Canonical Quickpack (`qpk`) authoring**:
    - Declare `package.{name,version,kind,license}` (and `header` for C-ABI packages), per-endpoint `entrypoints:` using `{ext}`, and schema-2 serving recipes in `recipes/<backend>/<device>.yaml` (keep device tuning in recipes, not hard-coded engine defaults; check them with `qsrv recipe show --json`).

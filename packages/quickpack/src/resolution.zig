@@ -13,6 +13,8 @@ const global_store = @import("global_store.zig");
 const home_env_mod = @import("home_env.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const receipt_mod = @import("receipt.zig");
+const tools = @import("tools.zig");
+const zig_preflight = @import("zig_preflight.zig");
 const Allocator = std.mem.Allocator;
 
 /// Parse the project lock bytes already recovered and read by `Generation.open` or `Generation.openScanView`.
@@ -172,7 +174,7 @@ fn buildInputs(
     e: *const manifest.LockEntry,
     pkg: *const store.Dir,
     triple: manifest.TargetTriple,
-) !?[64]u8 {
+) !?approval.Inputs {
     var pkg_m_opt = dep_manifest.installedManifest(a, pkg, e) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidTransitiveManifest,
@@ -266,17 +268,200 @@ pub fn recordBuildInputs(
         var opened_pkg = try opened_st.ok.openPackage(e.kind, e.name);
         defer opened_pkg.deinit(a);
         if (opened_pkg != .ok) return error.IoFailed;
-        re.build_inputs_sha256 = try buildInputs(a, io, &opened_st.ok, sec, m, e, &opened_pkg.ok, triple);
+        const inputs = try buildInputs(a, io, &opened_st.ok, sec, m, e, &opened_pkg.ok, triple) orelse continue;
+        re.build_inputs_sha256 = inputs.forEntry(re.machine != null).*;
     }
 }
 
+/// What this machine gives the builds of one run. It is read for the first build key, so a run without a
+/// build never looks for a compiler.
+pub const MachineSource = struct {
+    a: Allocator,
+    io: std.Io,
+    tool_env: tools.EnvLookup,
+    home_env: home_env_mod.HomeEnv,
+    /// The receipt of the store that is installed now.
+    installed: receipt_mod.Receipt,
+    now: ?approval.Machine = null,
+
+    pub fn deinit(self: *MachineSource) void {
+        if (self.now) |*m| m.deinit(self.a);
+        self.installed.deinit();
+    }
+
+    fn get(self: *MachineSource) !*const approval.Machine {
+        if (self.now == null) self.now = try machineNow(self.a, self.io, self.tool_env, self.home_env);
+        return &self.now.?;
+    }
+
+    /// What goes into the key of the package `name`.
+    pub fn forPackage(self: *MachineSource, a: Allocator, kind: manifest.DepKind, name: []const u8) !approval.Machine {
+        const recorded = if (self.installed.find(kind, name)) |e| (if (e.machine) |*m| m else null) else null;
+        return (try self.get()).forPackage(a, recorded);
+    }
+
+    /// The Xcode of the builds of this project, if there is none now. No build may run then: it would
+    /// silently use something else, or nothing.
+    pub fn goneXcode(self: *MachineSource) !?[]const u8 {
+        const now = try self.get();
+        for (self.installed.entries.items) |*e| if (e.machine) |*m| {
+            if (now.lacksXcodeOf(m)) return m.values.get(approval.Machine.XCODE).?;
+        };
+        return null;
+    }
+};
+
+/// What this machine gives a build now, and nothing else.
+pub fn machineNow(
+    a: Allocator,
+    io: std.Io,
+    tool_env: tools.EnvLookup,
+    home_env: home_env_mod.HomeEnv,
+) !approval.Machine {
+    var user = try tools.BuildShell.read(a, tool_env);
+    defer user.deinit(a);
+    const bin_dir = try home_env_mod.commandBinDirOptional(a, home_env);
+    defer if (bin_dir) |d| a.free(d);
+    var chain = zig_preflight.Toolchain.read(a, io, tool_env, bin_dir) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ToolchainUnreadable => {
+            std.debug.print("qpk: cannot read the compilers that a build uses; check `zig` on PATH, DEVELOPER_DIR and `xcode-select -p`\n", .{});
+            return error.IoFailed;
+        },
+    };
+    defer chain.deinit(a);
+    return approval.Machine.of(a, &user, &chain);
+}
+
 /// False if the files of `e` come from another build command than `inputs`.
-pub fn isBuiltFrom(receipt_opt: ?*const receipt_mod.Receipt, e: *const manifest.LockEntry, inputs: ?[64]u8) bool {
+pub fn isBuiltFrom(receipt_opt: ?*const receipt_mod.Receipt, e: *const manifest.LockEntry, inputs: ?approval.Inputs) bool {
     const want = inputs orelse return true;
     const rec = receipt_opt orelse return true;
     const re = rec.find(e.kind, e.name) orelse return true;
     const have = re.build_inputs_sha256 orelse return true;
-    return std.mem.eql(u8, &have, &want);
+    return std.mem.eql(u8, &have, want.forEntry(re.machine != null));
+}
+
+pub const MachineState = union(enum) {
+    same,
+    /// An older qpk wrote the receipt entry, so nobody knows what the machine gave.
+    unknown,
+    changed: approval.Machine.Change,
+};
+
+/// The one comparison of what the machine gave the build of `e` with what it gives now. A change does
+/// not make the installed files wrong: an install builds again, every other command only says it.
+pub fn machineState(receipt: *const receipt_mod.Receipt, e: *const manifest.LockEntry, now: *const approval.Machine) MachineState {
+    const re = receipt.find(e.kind, e.name) orelse return .same;
+    if (re.build_mode == .prebuilt) return .same;
+    const recorded = if (re.machine) |*m| m else return .unknown;
+    return if (now.changeSince(recorded)) |change| .{ .changed = change } else .same;
+}
+
+/// Says that `name` was built with something else. It never shows the value of a git setting.
+pub fn printMachineNote(cmd: []const u8, name: []const u8, change: approval.Machine.Change) void {
+    std.debug.print("{s}: note: '{s}' was built with another ", .{ cmd, name });
+    if (!std.mem.startsWith(u8, change.name, "git ")) {
+        std.debug.print("{s} (then: {f}, now: {f})", .{
+            change.name,
+            manifest.ScreenText{ .text = change.old orelse "none" },
+            manifest.ScreenText{ .text = change.new orelse "none" },
+        });
+    } else std.debug.print("setting '{f}'", .{manifest.ScreenText{ .text = change.name }});
+    std.debug.print("; run `qpk install` to build it again\n", .{});
+}
+
+/// For an install whose files all match the lock: `.stage` if a package must be built again because the
+/// machine gives something else. Without `may_build` the files stay, with a note.
+pub fn replayOnThisMachine(
+    a: Allocator,
+    io: std.Io,
+    sec: *const manifest.LockSection,
+    tool_env: tools.EnvLookup,
+    home_env: home_env_mod.HomeEnv,
+    may_build: bool,
+) !Replay {
+    var opened = try store.Store.openOptional(a, ".", .live);
+    defer opened.deinit(a);
+    if (opened != .ok) return .warm;
+    var receipt = try receipt_mod.Receipt.readOptionalFromStoreFd(a, opened.ok.fd);
+    defer receipt.deinit();
+    for (receipt.entries.items) |*re| {
+        if (re.build_mode == .built) break;
+    } else return .warm;
+    var now = try machineNow(a, io, tool_env, home_env);
+    defer now.deinit(a);
+    for (sec.entries.items) |*e| switch (machineState(&receipt, e, &now)) {
+        .same => {},
+        .unknown => if (may_build) return .stage,
+        .changed => |change| {
+            if (may_build) return .stage;
+            printMachineNote("qpk install", e.name, change);
+        },
+    };
+    return .warm;
+}
+
+test "error-path: machineNow, replayOnThisMachine, MachineSource.get, MachineSource.forPackage, MachineSource.goneXcode" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, io: std.Io) !void {
+            var env: std.StringHashMapUnmanaged([]const u8) = .empty;
+            defer env.deinit(a);
+            for ([_][2][]const u8{
+                .{ "PATH", "/nonexistent-bin" }, .{ "DEVELOPER_DIR", "/nonexistent-xcode" }, .{ "GIT_ALLOW_PROTOCOL", "https" },
+            }) |kv| try env.put(a, kv[0], kv[1]);
+            var receipt = receipt_mod.Receipt.init(a);
+            defer receipt.deinit();
+            var then = try machineNow(a, io, .fromMap(&env), .{});
+            defer then.deinit(a);
+            try then.putFmt(a, approval.Machine.ZIG, "sha256 abc", .{});
+            try then.putFmt(a, approval.Machine.XCODE, "17A1 /X", .{});
+            try receipt.upsert(.lib, "new", @splat('a'), @splat('b'), @splat('c'), &then);
+            try receipt.upsert(.lib, "old", @splat('a'), @splat('b'), @splat('c'), null);
+            var entry: manifest.LockEntry = .{
+                .name = @constCast("new"),
+                .kind = .lib,
+                .source = .path,
+                .resolved = @constCast("path:new"),
+                .sha256 = @constCast(""),
+                .built = true,
+            };
+
+            // The compilers of the receipt are gone here, which changes nothing for the installed build.
+            var gone = try machineNow(a, io, .fromMap(&env), .{});
+            defer gone.deinit(a);
+            try std.testing.expect(machineState(&receipt, &entry, &gone) == .same);
+
+            var source: MachineSource = .{ .a = a, .io = io, .tool_env = .fromMap(&env), .home_env = .{}, .installed = receipt_mod.Receipt.init(a) };
+            defer source.deinit();
+            try source.installed.upsert(.lib, "new", @splat('a'), @splat('b'), @splat('c'), &then);
+            try std.testing.expect(!(try source.get()).values.contains(approval.Machine.XCODE));
+            var installed = try source.forPackage(a, .lib, "new");
+            defer installed.deinit(a);
+            try std.testing.expect(installed.values.contains(approval.Machine.XCODE));
+            var never_built = try source.forPackage(a, .lib, "other");
+            defer never_built.deinit(a);
+            try std.testing.expect(!never_built.values.contains(approval.Machine.XCODE));
+            try std.testing.expectEqualStrings("17A1 /X", (try source.goneXcode()).?);
+
+            try env.put(a, "GIT_ALLOW_PROTOCOL", "file");
+            var other = try machineNow(a, io, .fromMap(&env), .{});
+            defer other.deinit(a);
+            try std.testing.expectEqualStrings("GIT_ALLOW_PROTOCOL", machineState(&receipt, &entry, &other).changed.name);
+            entry.name = @constCast("old");
+            try std.testing.expect(machineState(&receipt, &entry, &other) == .unknown);
+
+            const sec: manifest.LockSection = .{
+                .key = @constCast("cpu/macos/arm64"),
+                .backend = @constCast("cpu"),
+                .os = @constCast("macos"),
+                .arch = @constCast("arm64"),
+            };
+            try std.testing.expectEqual(Replay.warm, try replayOnThisMachine(a, io, &sec, .fromMap(&env), .{}, true));
+        }
+    }.body, .{std.testing.io});
+    try std.testing.expect(runs >= 2);
 }
 
 /// Derives whether `e` should be `built: true` via the single `manifest.deriveEntryBuilt`
@@ -292,8 +477,8 @@ pub fn checkEntryBuiltMatches(
     e: *const manifest.LockEntry,
     pkg: *const store.Dir,
     triple: manifest.TargetTriple,
-) !?[64]u8 {
-    const inputs = try buildInputs(a, io, st, sec, m_opt, e, pkg, triple);
+) !?approval.Inputs {
+    const inputs =try buildInputs(a, io, st, sec, m_opt, e, pkg, triple);
     const derived_built = manifest.deriveEntryBuilt(sec.buildMode(), inputs != null, false);
     if (e.built != derived_built) {
         std.debug.print(
@@ -617,12 +802,11 @@ test "error-path: replayPackageEdges" {
     try std.testing.expect(runs >= 2);
 }
 
-/// Decides whether `qpk verify` permits a resolved lock section with 0 entries.
-/// - Local projects allow 0 entries only when the manifest declares deps (all filtered out for this target);
-///   0-dep local projects keep returning `EmptyLockfile`.
-/// - Global installs (`-g`) allow a resolved 0-entry section (e.g. right after `qpk remove -g <last>`).
-pub fn allowEmptyVerifiedSection(has_resolution: bool, manifest_dep_count: usize, is_global: bool) bool {
-    return has_resolution and (manifest_dep_count > 0 or is_global);
+/// Decides whether `qpk verify` permits a lock section without packages. The project's file, whose
+/// fingerprint is the `resolution` of the section, must say that there are none: a project without
+/// dependencies, or one whose dependencies are all for other targets.
+pub fn allowEmptyVerifiedSection(has_resolution: bool, has_manifest: bool) bool {
+    return has_resolution and has_manifest;
 }
 
 /// Formats the actionable diagnostic printed when `preflight` detects on-disk store drift.
@@ -756,7 +940,7 @@ test "error-path: checkEntryBuiltMatches, recordBuildInputs" {
             // The receipt of a build with this command fits; one of another command does not.
             var rec = receipt_mod.Receipt.init(a);
             defer rec.deinit();
-            try rec.upsert(.lib, "demo", @splat('a'), @splat('b'), @splat('c'));
+            try rec.upsert(.lib, "demo", @splat('a'), @splat('b'), @splat('c'), &.{});
             try std.testing.expect(isBuiltFrom(&rec, &ok_entry, got));
             var entries = [_]manifest.LockEntry{ok_entry};
             sec.entries = .fromOwnedSlice(&entries);
