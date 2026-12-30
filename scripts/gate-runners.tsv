@@ -110,7 +110,7 @@ scripts/test-qsrv-kl-eval.py	ci:ci.yml:macos-ci:cpu	always	quickserve	-
 scripts/test-qsrv-stdio.sh	ci:ci.yml:macos-ci:cpu	always	quickserve	-
 scripts/test-readme-quickstart.sh	ci:release-qpk.yml:quickstart	always	quickpack	-
 scripts/test-release-qpk-run.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	quickpack	-
-scripts/test-tag-qpk-packages.shci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:projects	always	quickpack	-
+scripts/test-tag-qpk-packages.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:projects	always	quickpack	-
 scripts/test-toolchain-identity.sh	ci:ci.yml:macos-ci:gpu	always	ci	-
 scripts/test-vl-d-c-gates.sh	ci:ci.yml:macos-ci:gpu	always	ci	-
 scripts/test-vl-d-c04.sh	ci:ci.yml:static-checks-linux	always	ci	-
