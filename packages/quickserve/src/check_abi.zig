@@ -3,8 +3,9 @@
 //! `qsrv check-abi` (#2146): checks that `qsrv` can use an engine library, without weights or a server.
 //!
 //! The checks run in a child process, so a plugin that crashes, exits or hangs is a failed check. The child
-//! writes one JSON line per check, in the order of `Id`. A missing line is the check that ended it, unless the
-//! child says `stopped`. The parent keeps the time limit, because a plugin can block signals in its own process.
+//! writes `started`, then one JSON line per check, in the order of `Id`. A missing line is the check that ended it.
+//! It is an error of `qsrv`, and no failed check, if `started` is missing or the child says `stopped`.
+//! The parent keeps the time limit, because a plugin can block signals in its own process.
 
 const std = @import("std");
 const fsopen = @import("fsopen");
@@ -62,6 +63,8 @@ pub const WorkerArgs = struct {
 };
 
 const WorkerLine = union(enum) {
+    /// From here on, plugin code can end the child.
+    started,
     checked: struct { check: Check, abi: ?[]const u8 },
     /// An error of the child itself, not of the plugin.
     stopped,
@@ -95,6 +98,7 @@ pub fn run(io: std.Io, arena: Allocator, self_exe: []const u8, library: []const 
     };
     const term = try child.wait(io);
     const read = try reading;
+    if (!read.started) return error.ChecksStopped;
 
     const ids = comptime std.enums.values(Id);
     var checks = read.checks;
@@ -118,6 +122,7 @@ pub fn run(io: std.Io, arena: Allocator, self_exe: []const u8, library: []const 
 }
 
 const Read = struct {
+    started: bool = false,
     checks: std.ArrayList(Check) = .empty,
     abi: ?[]const u8 = null,
     timed_out: bool = false,
@@ -138,7 +143,12 @@ fn readChecks(io: std.Io, arena: Allocator, fd: std.posix.fd_t, timeout_s: u32) 
                 else => return read,
             };
             line_start = line_end + 1;
+            deadline_ns = std.Io.Clock.awake.now(io).nanoseconds + limit_ns;
             const checked = switch (line) {
+                .started => {
+                    read.started = true;
+                    continue;
+                },
                 .checked => |c| c,
                 .stopped => return error.ChecksStopped,
             };
@@ -146,7 +156,6 @@ fn readChecks(io: std.Io, arena: Allocator, fd: std.posix.fd_t, timeout_s: u32) 
             read.abi = checked.abi;
             try read.checks.append(arena, checked.check);
             if (read.checks.items.len == ids.len) return read;
-            deadline_ns = std.Io.Clock.awake.now(io).nanoseconds + limit_ns;
         }
 
         const left_ns = @max(0, deadline_ns - std.Io.Clock.awake.now(io).nanoseconds);
@@ -401,8 +410,9 @@ fn runChecks(io: std.Io, arena: Allocator, args: WorkerArgs, out: *std.Io.Writer
     try worker.checkRecipes(if (schema) |*s| s else null);
 }
 
-/// `runChecks`, and `stopped` as the last line for an error, so that the parent does not blame the plugin for it.
+/// `runChecks` between `started` and, for an error, `stopped`.
 fn writeChecks(io: std.Io, arena: Allocator, args: WorkerArgs, out: *std.Io.Writer) !void {
+    try writeLine(out, .started);
     runChecks(io, arena, args, out) catch |err| {
         try writeLine(out, .stopped);
         return err;
@@ -411,16 +421,14 @@ fn writeChecks(io: std.Io, arena: Allocator, args: WorkerArgs, out: *std.Io.Writ
 
 /// The child's program. It does not return to code that a plugin's exit handlers could disturb.
 pub fn runWorker(io: std.Io, arena: Allocator, args: WorkerArgs) noreturn {
-    var buf: [4096]u8 = undefined;
     // What the plugin prints to stdout goes to stderr. Only the report uses the pipe.
     const report_fd = std.c.dup(std.posix.STDOUT_FILENO);
     if (report_fd < 0 or std.c.dup2(std.posix.STDERR_FILENO, std.posix.STDOUT_FILENO) < 0) {
         std.debug.print("qsrv check-abi: cannot redirect the plugin's output\n", .{});
-        var out = fsopen.asInheritFile(if (report_fd < 0) std.posix.STDOUT_FILENO else report_fd).writerStreaming(io, &buf);
-        writeLine(&out.interface, .stopped) catch |err| std.debug.print("qsrv check-abi: cannot write the report ({s})\n", .{@errorName(err)});
         std.c._exit(1);
     }
 
+    var buf: [4096]u8 = undefined;
     var out = fsopen.asInheritFile(report_fd).writerStreaming(io, &buf);
     writeChecks(io, arena, args, &out.interface) catch |err| {
         std.debug.print("qsrv check-abi: the checks stopped ({s})\n", .{@errorName(err)});
@@ -525,8 +533,14 @@ test "error-path: run" {
     }.go, .{});
 }
 
+test "a child that ends before it has started is no failed check" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try std.testing.expectError(error.ChecksStopped, run(std.testing.io, arena_state.allocator(), "/usr/bin/false", "lib.so", null, null, 30));
+}
+
 test "error-path: readChecks" {
-    const line = "{\"checked\":{\"check\":{\"id\":\"load\",\"status\":\"pass\",\"detail\":\"a\\nb\"},\"abi\":\"v2\"}}\n";
+    const line = "{\"started\":{}}\n{\"checked\":{\"check\":{\"id\":\"load\",\"status\":\"pass\",\"detail\":\"a\\nb\"},\"abi\":\"v2\"}}\n";
     const Case = struct { text: []const u8, checks: usize, want: enum { ended, timed_out, stopped }, close: bool };
     for ([_]Case{
         .{ .text = line, .checks = 1, .want = .ended, .close = true },
@@ -556,7 +570,7 @@ test "error-path: readChecks" {
                     error.ChecksStopped => return std.testing.expect(c.want == .stopped),
                     else => return err,
                 };
-                try std.testing.expect(c.want != .stopped);
+                try std.testing.expect(c.want != .stopped and read.started);
                 try std.testing.expectEqual(c.want == .timed_out, read.timed_out);
                 try std.testing.expectEqual(c.checks, read.checks.items.len);
                 if (c.checks > 0) try std.testing.expectEqualStrings("a\nb", read.checks.items[0].detail);
@@ -571,5 +585,5 @@ test "error-path: writeChecks" {
     var buf: [64]u8 = undefined;
     var out = std.Io.Writer.fixed(&buf);
     try std.testing.expectError(error.OutOfMemory, writeChecks(std.testing.io, none.allocator(), args, &out));
-    try std.testing.expectEqualStrings("{\"stopped\":{}}\n", out.buffered());
+    try std.testing.expectEqualStrings("{\"started\":{}}\n{\"stopped\":{}}\n", out.buffered());
 }
