@@ -816,6 +816,27 @@ def t15_enospc_gc_and_clean(root):
         run(install)
     print("PASS t15-enospc-weight-pointer", flush=True)
 
+    # A kill after the commit and before the removal keeps the older version. A second uninstall removes it.
+    run(("clean",))
+    run(("gc",))
+    run(install)
+    run(("install", "--no-build", "--weight", "w"))
+    proc = start(("uninstall", "--weight", "w"), "crash:published")
+    out, _ = proc.communicate(timeout=HANG_LIMIT_S)
+    require(proc.returncode == 86, f"uninstall with a kill after the commit: rc={proc.returncode}\n{out}")
+    run(("gc",))
+    require(not Path(".quickpack/weights/w").exists(), "the killed uninstall did not commit")
+    require(list(Path(".qpk-history").glob("*/store/weights/w")), "the killed uninstall removed the older version")
+    run(("uninstall", "--weight", "w"))
+    held = [str(p) for p in Path(".qpk-history").glob("*/store/weights/w")]
+    require(not held, f"a second uninstall kept older copies: {held}")
+    check_previous(True)
+    run(("verify",))
+    run(rollback)
+    run(("verify",))
+    run(install)
+    print("PASS t15-killed-weight-uninstall", flush=True)
+
     # The shared store is optional, so a full disk never fails the install, also not after the entry
     # got its name there.
     patch.write_text("not in the store yet\n")

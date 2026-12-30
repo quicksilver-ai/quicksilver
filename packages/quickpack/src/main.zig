@@ -582,6 +582,18 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer lock_read.deinit();
     var lock = &lock_read.lock;
 
+    // An earlier uninstall can stop after its commit and before `history.drop`. This one finishes it.
+    const locked = for (lock.sections.items) |*s| {
+        if (s.findEntry(weight_name) != null) break true;
+    } else false;
+    if (!locked and !keep_cache) {
+        const dropped = try history.drop(allocator, io, weight_name);
+        if (dropped > 0) {
+            std.debug.print("qpk: removed {d} older version(s) that held weight '{s}'; run `qpk store gc` to clear the shared store too\n", .{ dropped, weight_name });
+            return;
+        }
+    }
+
     var rc = try target_context.resolveTargetContext(allocator, io, ctx.cli_env.targetEnv(), &m, explicit_ep, explicit_dev);
     defer rc.deinit(allocator);
     const triple = rc.triple();
@@ -670,14 +682,18 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         return err;
     };
 
+    const gflag: []const u8 = if (ctx.global_dir != null) " -g" else "";
+    // `;` and not `&&`: if no older version is left, the uninstall fails, and the shared store still has to be cleared.
+    const free_space = try std.fmt.allocPrint(allocator, "qpk uninstall{s} --weight {s}; qpk store gc", .{ gflag, weight_name });
+    defer allocator.free(free_space);
     if (keep_cache) {
-        std.debug.print("qpk: uninstalled weight '{s}' (kept shared-store cache; run `qpk store gc` to reclaim disk space)\n", .{weight_name});
+        std.debug.print("qpk: uninstalled weight '{s}' (kept its copies in older versions and in the shared store; to free the disk space, run: {s})\n", .{ weight_name, free_space });
         return;
     }
 
     const what = try std.fmt.allocPrint(allocator, "uninstalled weight '{s}', but older copies may still use disk space", .{weight_name});
     defer allocator.free(what);
-    try fetcher.afterCommit(freeWeightSpace(ctx, weight_name, prepared_hex_opt), what, "qpk gc && qpk store gc");
+    try fetcher.afterCommit(freeWeightSpace(ctx, weight_name, prepared_hex_opt), what, free_space);
 }
 
 /// A removal builds a new generation first, so that a failure changes nothing. That needs space.
