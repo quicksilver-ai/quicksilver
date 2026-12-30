@@ -106,7 +106,7 @@ In a project, `qpk add` only downloads. If a package has a build command, run `q
 | Command | What it does |
 | --- | --- |
 | `qpk init [name]` | Sets up a project in the current folder (`quickpack.yaml`, `.gitignore`, `.quickpack/`); defaults `name` to the folder name. If something is in the way, it writes nothing. If a write fails later, it prints the command that finishes the project. |
-| `qpk init --template model-zig [name]` | Also creates a small model engine that `qsrv` can serve, and prints the two commands that build and start it. `qpk init --list-templates` lists the templates. |
+| `qpk init --template model-zig [name]` | Also creates a small model engine that `qsrv` can serve (`model-c` and `model-cpp` do the same in C and C++), and prints the two commands that build and start it. `qpk init --list-templates` lists the templates. |
 | `qpk add <what>`, `qpk remove <name>` | Changes the list in `quickpack.yaml`. In a folder without this file, it changes [the packages of your user](#install-for-your-user). |
 | `qpk lock` | Writes a new lock and downloads the packages. Run it after you edit `quickpack.yaml` by hand. Run `qpk install` afterwards to build them. |
 | `qpk install` | Installs and builds what the lock names, without optional weights. A Git branch, tag or range that the lock does not name stops it with `UnboundEdge`. Run `qpk lock` first. |

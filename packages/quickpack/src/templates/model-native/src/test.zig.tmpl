@@ -1,0 +1,48 @@
+//! Tests the model through the table that the engine uses.
+const std = @import("std");
+const qe = @import("quickengine");
+
+extern fn qs_model_vtable() callconv(.c) *const qe.QsModelVtable;
+
+fn log(_: *anyopaque, _: *const qe.LogMsg) callconv(.c) void {}
+fn wake(_: *anyopaque) callconv(.c) void {}
+
+test "the model repeats the prompt and then ends" {
+    const model = qs_model_vtable();
+    try std.testing.expect(model.validate());
+
+    var no_state: u8 = 0;
+    const host: qe.Host = .{ .ctx = &no_state, .log = log, .wake = wake };
+    const options: qe.Open = .{
+        .model_dir = .of("model"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 0,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    var info: qe.QsModelInfo = .{};
+    var why: qe.Verdict = .{};
+    const opened = model.open.?(&options, &info, &why) orelse return error.OpenFailed;
+    defer model.close.?(opened);
+    try std.testing.expect(info.validate());
+
+    const prompt = [_]u32{ 21, 7 };
+    var slot: u64 = 0;
+    var cached: u32 = 0;
+    try std.testing.expect(model.alloc_slot.?(opened, 1, .of(&prompt), &.{}, &slot, &cached).isOk());
+    defer model.free_slot.?(opened, slot, 0, 0);
+
+    const scores = try std.testing.allocator.alloc(f32, info.vocab_size);
+    defer std.testing.allocator.free(scores);
+    var written: usize = 0;
+    try std.testing.expect(model.prefill.?(opened, slot, .of(&prompt), 0, true, scores.ptr, scores.len, &written).isOk());
+    for ([_]u32{ 21, 7, info.eos[0] }) |token| {
+        try std.testing.expectEqual(scores.len, written);
+        try std.testing.expectEqual(token, std.mem.indexOfMax(f32, scores));
+        try std.testing.expect(model.decode_step.?(opened, .of(&.{slot}), .of(&.{token}), scores.ptr, scores.len, &written).isOk());
+    }
+}
