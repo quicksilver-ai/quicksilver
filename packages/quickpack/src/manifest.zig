@@ -5136,7 +5136,7 @@ pub const LockSection = struct {
         defer aw.deinit();
         self.write(a, &aw.writer) catch |err| switch (err) {
             error.WriteFailed => return error.OutOfMemory,
-            else => |e| return e,
+            else => return err,
         };
         return fsopen.sha256BytesHex(aw.written());
     }

@@ -165,7 +165,7 @@ pub fn proveSection(
     const commit: LastCommit = .{ .a = a, .io = io, .project_dir = project_dir, .tool_env = tool_env };
     const fits = commit.fits(sec) catch |err| switch (err) {
         error.NotCommitted => false,
-        else => |e| return e,
+        else => return err,
     };
     return if (fits) .last_commit else .none;
 }
@@ -204,7 +204,7 @@ const LastCommit = struct {
             .env_lookup = self.tool_env,
         }) catch |err| switch (err) {
             error.ToolNotFound, error.OutputTooLarge => return error.NotCommitted,
-            else => |e| return e,
+            else => return err,
         };
         defer self.a.free(res.stderr);
         if (res.status == .exited and res.status.exited == 0) return res.stdout;
