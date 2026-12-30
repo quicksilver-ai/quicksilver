@@ -399,4 +399,83 @@ YAML
   cmp .quickpack/libs/demo/quickpack.yaml <(git -C "$upstream" show "$(sed -n '/^      demo:/,/commit:/s/.*commit: //p' quickpack.lock)":quickpack.yaml)
 done
 
+# 6. Two packages give one child the same patch, so they share its slot. An update of another package keeps
+#    the child. When one of them drops its patch, the child has two slots, and both keep the locked commit.
+selector="shared child"
+rm -rf "$root/keep-commit"
+mkdir -p "$upstream" "$other" "$root/keep-commit/app"
+git init -q -b main "$upstream"
+git init -q -b main "$other"
+release "$upstream" demo 1.0.0
+release "$other" other 1.0.0
+old=$(git -C "$upstream" rev-parse HEAD)
+
+parent() { # <name> <patches line>
+  mkdir -p "$root/keep-commit/$1"
+  printf -- '--- a/same.txt\n+++ b/same.txt\n@@ -1,1 +1,1 @@\n-original\n+patched\n' > "$root/keep-commit/$1/fix.patch"
+  cat > "$root/keep-commit/$1/quickpack.yaml" <<YAML
+package:
+  name: $1
+  version: 1.0.0
+  kind: lib
+  license: MIT
+libs:
+  demo:
+    source: github
+    repo: fixture/demo
+    version: ^1.0.0
+    $2
+YAML
+}
+
+expect_slots() { # <number of slots> <step>
+  expect_locked "$old" "$2"
+  slots=(.quickpack/libs/demo*)
+  if [ "${#slots[@]}" -ne "$1" ] || [ "$(grep -Fc "commit: $old" quickpack.lock)" -ne "$1" ]; then
+    echo "[$2] expected $1 slot(s) of demo at $old, found: ${slots[*]}" >&2
+    cat quickpack.lock >&2
+    exit 1
+  fi
+  "$qpk" install --frozen
+  "$qpk" verify
+}
+
+parent first 'patches: [fix.patch]'
+parent second 'patches: [fix.patch]'
+cd "$root/keep-commit/app"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: app
+  version: 0.1.0
+libs:
+  first:
+    source: path
+    path: ../first
+  second:
+    source: path
+    path: ../second
+  other:
+    source: github
+    repo: fixture/other
+    version: ^1.0.0
+YAML
+"$qpk" lock
+"$qpk" install
+release "$upstream" demo 1.1.0
+release "$other" other 1.1.0
+"$qpk" update other
+expect_slots 1 "shared child, update other"
+
+parent first ''
+"$qpk" install
+expect_slots 2 "one parent drops its patch, install"
+test "$(cat .quickpack/libs/demo*/same.txt | sort | tr '\n' ' ')" = "original patched "
+"$qpk" update other
+expect_slots 2 "two slots, update other"
+
+parent first 'patches: [fix.patch]'
+"$qpk" lock
+"$qpk" install
+expect_slots 1 "the patch is back, lock and install"
+
 echo "Dependency patch checks passed"
