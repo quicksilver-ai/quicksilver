@@ -2129,7 +2129,7 @@ def main():
                         env=env | {"QUICKPACK_HOME": os.path.join(work, f"t32-{case}-qpk-home")})
             return project, r.stderr
 
-        # A ready-built model has ABI numbers that a ready-built library must not have.
+        # A ready-built model has ABI numbers that packages of other kinds, except backends, must not have.
         model_dir = os.path.join(repo_dir, "packages/pkg-model")
         os.makedirs(model_dir)
         Path(model_dir, "quickpack.yaml").write_text(
@@ -2152,13 +2152,14 @@ def main():
         }))
         run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-model", "--asset", model_tar], cwd=repo_dir, env=base_env)
 
-        library = "github:demo/monorepo//packages/pkg-prebuilt@^0.1.0"
+        # This one declares no kind, so it stays a kernel, the first guess of qpk for `github:`.
+        no_kind = "github:demo/monorepo//packages/pkg-prebuilt@^0.1.0"
         for case, spec, folder in (("model", "github:demo/monorepo//packages/pkg-model@^0.1.0", "models/pkg-model"),
-                                   ("library", library, "libs/pkg-prebuilt")):
+                                   ("no-kind", no_kind, "kernels/pkg-prebuilt")):
             project, said = add_alone(case, spec, t14_env)
             assert said.count("ready-built for ") == 1 and "building from source" not in said, f"{case}:\n{said}"
             assert os.path.isdir(os.path.join(project, ".quickpack", folder, "zig-out/bin")), said
-        _, said = add_alone("unknown-publisher", library, d2_env)
+        _, said = add_alone("unknown-publisher", no_kind, d2_env)
         assert said.count("third-party ready-built package has no trusted publisher key") == 1 and "ready-built for " not in said, said
         print("PASS T32: qpk add says once what it takes for this machine, also for a model")
 
@@ -2325,7 +2326,7 @@ def main():
             nm_env["QUICKPACK_HOME"] = os.path.join(work, "t15-nomatch-qpk-home")
             r_nm = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_nomatch, env=nm_env)
             assert "no ready-built package for this machine: building from source" in r_nm.stderr, r_nm.stderr
-            _, said = add_alone("no-match", library, t14_env)
+            _, said = add_alone("no-match", no_kind, t14_env)
             assert said.count("no ready-built package for this machine: building from source") == 1 and "ready-built for " not in said, said
             # Cross-machine lock identity (D3): Device C's lock (no matching prebuilt) MUST be
             # byte-identical to Device A's lock (prebuilt selected), including `archive_kind: prebuilt`
