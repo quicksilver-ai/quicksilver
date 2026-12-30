@@ -42,6 +42,6 @@ fn modelModule(
         .imports = &.{.{ .name = "quickengine", .module = quicksilver.module("quickengine") }},
     });
     module.addIncludePath(quicksilver.path("packages/quickengine/include"));
-    module.addCSourceFile(.{ .file = b.path("src/model.c"), .flags = &.{ "-std=c11", "-Wall" } });
+    module.addCSourceFile(.{ .file = b.path("src/model.c"), .flags = &.{ "-std=gnu11", "-Wall" } });
     return module;
 }
