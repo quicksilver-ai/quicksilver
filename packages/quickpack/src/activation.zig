@@ -480,7 +480,9 @@ const StorePlace = struct {
     fn look(self: StorePlace) !void {
         if (self.stageNow() == .absent) return;
         refuseHomeContents(self.a, self.history_fd, self.stage_rel, self.live) catch |err| {
-            if (err == error.QpkHomeInProject) self.goBack() catch return error.RecoveryRequired;
+            if (err == error.QpkHomeInProject) {
+                self.goBack() catch return error.RecoveryRequired;
+            } else printCannotLook(self.stage_rel, err);
             return err;
         };
     }
@@ -610,8 +612,14 @@ fn removeEntryRecursiveNoFollow(allocator: Allocator, parent_fd: fsopen.Fd, name
     _ = try fsopen.unlinkOptionalAtZ(parent_fd, name_z, true);
 }
 
-/// One command can sweep more than once.
-var said_kept_home = false;
+/// One command can sweep more than once. Only its first sweep names the homes.
+var said_kept_homes = false;
+
+/// Names a folder of the history that cannot be opened. It stays where it is.
+pub fn printCannotLook(name: []const u8, err: anyerror) void {
+    if (err == error.OutOfMemory) return;
+    std.debug.print("qpk: cannot look into '{s}' in the history folder of this project ({s}), so it stays; check its permissions\n", .{ name, @errorName(err) });
+}
 
 /// Makes trash of each store that a killed `StorePlace.remove` left. A qpk home stays, and qpk says where it is.
 fn trashForgottenStores(allocator: Allocator, history_fd: fsopen.Fd) !void {
@@ -626,12 +634,20 @@ fn trashForgottenStores(allocator: Allocator, history_fd: fsopen.Fd) !void {
             if (std.mem.startsWith(u8, ent.name, KEPT_PREFIX)) try kept.append(a, try a.dupe(u8, ent.name));
         }
     }
+    var homes: usize = 0;
+    defer if (homes > 0) {
+        said_kept_homes = true;
+    };
     for (kept.items) |name| {
-        if (try isForgottenStore(a, history_fd, name)) {
+        const forgotten = isForgottenStore(a, history_fd, name) catch |err| {
+            printCannotLook(name, err);
+            return err;
+        };
+        if (forgotten) {
             try intoTrash(a, history_fd, name, history_fd, .store);
-        } else if (!said_kept_home) {
-            said_kept_home = true;
-            std.debug.print("qpk: note: '{s}' in the history folder of this project holds the folder of a qpk home, so qpk never deletes it; move it out if you need it, or delete it yourself\n", .{name});
+        } else {
+            homes += 1;
+            if (!said_kept_homes) std.debug.print("qpk: note: '{s}' in the history folder of this project holds the folder of a qpk home, so qpk never deletes it; move it out if you need it, or delete it yourself\n", .{name});
         }
     }
 }
@@ -2638,7 +2654,7 @@ test "error-path: refuseHomeContents, refuseHomeFolder, putBackIfHome, StorePlac
                 .live = try std.fmt.allocPrintSentinel(s, "{s}/.quickpack", .{p.root}, 0),
             };
             // Without memory it does not know where the store is.
-            swapped.goBack() catch return error.OutOfMemory;
+            swapped.goBack() catch |err| return if (err == error.RecoveryRequired) error.OutOfMemory else err;
         }
     }.body, .{&project});
     try std.testing.expect(runs >= 2);

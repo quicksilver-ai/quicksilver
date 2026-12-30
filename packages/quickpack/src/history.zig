@@ -336,7 +336,12 @@ fn collectLocked(allocator: Allocator, dry_run: bool) !Report {
         var it = try fsopen.iterate(a, dir.fd);
         defer it.deinit();
         while (try it.next()) |entry| {
-            if (activation.isLeftover(entry.name) or try activation.isForgottenStore(a, dir.fd, entry.name)) report.leftovers += 1;
+            const forgotten = activation.isForgottenStore(a, dir.fd, entry.name) catch |err| blk: {
+                if (err == error.OutOfMemory) return err;
+                activation.printCannotLook(entry.name, err);
+                break :blk false;
+            };
+            if (activation.isLeftover(entry.name) or forgotten) report.leftovers += 1;
         }
     } else sweepTrashNonFatal(a, dir.fd);
 
