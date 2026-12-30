@@ -17,8 +17,11 @@ This section installs the released commands `qpk` and [`quickdevice`](../quickde
 With Homebrew:
 
 ```sh
+brew trust --formula quicksilver-ai/tap/qpk
 brew install quicksilver-ai/tap/qpk
 ```
+
+Current Homebrew refuses a formula from a tap outside Homebrew until you trust that formula. The first line trusts only this formula. An older Homebrew without `brew trust` needs only the second line.
 
 With the signed installer script. First download the script, then run it:
 
