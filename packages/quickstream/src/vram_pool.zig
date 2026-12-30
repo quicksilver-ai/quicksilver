@@ -171,6 +171,7 @@ pub const VramSlabPool = struct {
     capacity_slabs: u32,
     active_slabs: u32,
     min_active_slabs: u32,
+    sticky_slabs: u32 = 0,
     num_groups: u32,
     slabs_per_group: u32,
 
@@ -289,6 +290,20 @@ pub const VramSlabPool = struct {
         }
     }
 
+    /// Protect physical slots `[0 .. sticky_slabs)` as permanently resident (never evicted by
+    /// `acquireOrEvict`), preventing Belady sequential-scan thrashing across multi-chunk prefill
+    /// while leaving `[sticky_slabs .. active_slabs)` as the dynamic LRU window for spilled groups.
+    /// Fails closed if `sticky_slabs >= active_slabs`.
+    pub fn setStickyPrefix(self: *VramSlabPool, sticky_slabs: u32) VramPoolError!void {
+        if (sticky_slabs >= self.active_slabs) return error.InvalidConfig;
+        self.sticky_slabs = sticky_slabs;
+    }
+
+    /// Number of leading full groups (`0..sticky_groups-1`) covered 1:1 by the sticky prefix.
+    pub fn stickyGroupCount(self: *const VramSlabPool) u32 {
+        return self.sticky_slabs / self.slabs_per_group;
+    }
+
     /// Convert `(group_id, local_idx)` (e.g. `(layer, expert)`) into a flat logical slab ID.
     pub fn logicalId(self: *const VramSlabPool, group_id: u32, local_idx: u32) VramPoolError!u32 {
         if (group_id >= self.num_groups or local_idx >= self.slabs_per_group) return error.InvalidSlabId;
@@ -356,10 +371,10 @@ pub const VramSlabPool = struct {
 
         self.telemetry.misses += 1;
 
-        // First look for any free slot in `[0 .. active_slabs)`.
+        // Scan only the evictable window `[sticky_slabs .. active_slabs)`.
         var chosen_slot: ?u32 = null;
         var best_tick: u64 = std.math.maxInt(u64);
-        for (0..self.active_slabs) |s_usize| {
+        for (self.sticky_slabs..self.active_slabs) |s_usize| {
             const s: u32 = @intCast(s_usize);
             if (self.slot_owner[s] < 0) {
                 chosen_slot = s;
@@ -411,7 +426,8 @@ pub const VramSlabPool = struct {
                 .freed_bytes = 0,
             };
         }
-        if (reclaim_slabs > self.active_slabs or self.active_slabs - reclaim_slabs < self.min_active_slabs) {
+        const floor_slabs = @max(self.min_active_slabs, self.sticky_slabs + 1);
+        if (reclaim_slabs > self.active_slabs or self.active_slabs - reclaim_slabs < floor_slabs) {
             return error.BelowMinSlabs;
         }
 

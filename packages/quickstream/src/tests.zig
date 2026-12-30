@@ -783,4 +783,18 @@ test "quickstream.vram_pool: VramSlabPool LRU eviction, pin protection, group re
     try std.testing.expectEqual(@as(u32, 2), restored);
     try std.testing.expectEqual(@as(u32, 8), pool.active_slabs);
     try std.testing.expectEqual(@as(usize, 0), pool.loanedTailBytes());
+
+    // Sticky prefix protects leading full groups from Belady sequential-scan thrashing.
+    try pool.populateInitial(8);
+    try pool.setStickyPrefix(4); // protect group 0 (slabs 0..3), keep slots 4..7 evictable
+    try std.testing.expectEqual(@as(u32, 1), pool.stickyGroupCount());
+    for (8..16) |lid| {
+        const out = try pool.acquireOrEvict(@intCast(lid));
+        switch (out) {
+            .miss_promote => |m| try std.testing.expect(m.slot >= 4),
+            .hit => return error.TestUnexpectedResult,
+        }
+    }
+    try std.testing.expect(pool.isGroupFullyResident(0));
+    try std.testing.expectError(error.InvalidConfig, pool.setStickyPrefix(8));
 }
