@@ -121,6 +121,15 @@ pub const Spec = struct {
     sub_is_optional: bool = false,
     /// Whether to include this spec in the global usage listing.
     show_in_global_help: bool = true,
+
+    /// `qpk config set` and `qpk skill install` have a `--global` too. It is another one, without `-g`.
+    pub fn takesGlobal(self: *const Spec) bool {
+        for (self.flags) |flag| {
+            const short = flag.short orelse continue;
+            if (std.mem.eql(u8, flag.name, "--global") and std.mem.eql(u8, short, "-g")) return true;
+        }
+        return false;
+    }
 };
 
 /// Shared `--endpoint` / `--device` flags declared once and reused across commands.

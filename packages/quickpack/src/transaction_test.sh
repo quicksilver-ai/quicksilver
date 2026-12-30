@@ -328,6 +328,7 @@ mkdir -p "$init_big_gi_dir"
 
 # `qpk add` refuses a dependency whose variables in `qpk run` have the names of another one's.
 env_dir="$work/env-name-conflict"
+same_names="qpk: 'foo-bar' and 'foo_bar' would get the same QPK_* variable names; rename one of the two dependencies"
 mkdir -p "$env_dir"
 (
     cd "$env_dir"
@@ -335,11 +336,18 @@ mkdir -p "$env_dir"
     "$qpk" add --no-install --kind lib --name foo-bar path:../one
     cp quickpack.yaml before.yaml
     if "$qpk" add --no-install --kind lib --name foo_bar path:../two >add.log 2>&1; then exit 1; fi
-    grep -Fq "'foo-bar' and 'foo_bar'" add.log
+    grep -Fxq "$same_names" add.log
     cmp quickpack.yaml before.yaml
     # The same name replaces the old entry, as before.
     "$qpk" add --no-install --kind lib --name foo-bar path:../two
     grep -Fq '../two' quickpack.yaml
+    # With `-g` too, the message names no command that would need `-g`.
+    export QUICKPACK_HOME="$env_dir/home"
+    "$qpk" add -g --no-install --kind lib --name foo-bar "path:$env_dir/one"
+    cp "$QUICKPACK_HOME/global/quickpack.yaml" before.yaml
+    if "$qpk" add -g --no-install --kind lib --name foo_bar "path:$env_dir/two" >add.log 2>&1; then exit 1; fi
+    grep -Fxq "$same_names" add.log
+    cmp "$QUICKPACK_HOME/global/quickpack.yaml" before.yaml
 )
 
 # Root package.name validation via single isSafeName validator (#1300).

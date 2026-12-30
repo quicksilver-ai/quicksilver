@@ -52,7 +52,7 @@ pub const Text = struct {
             const found = find(command.id);
             if (found.parent) |parent| try w.print(" {s}", .{parent.name});
             try w.print(" {s}", .{found.spec.name});
-            if (takesGlobal(found.spec)) {
+            if (found.spec.takesGlobal()) {
                 if (self.scope == .user) try w.writeAll(" -g");
                 if (self.scope == null) unsure = true;
             }
@@ -77,15 +77,6 @@ fn find(id: cli_args.CommandId) Found {
     return .{ .spec = &cli_args.SHORTHAND_SPEC };
 }
 
-/// `qpk config set` and `qpk skill install` have a `--global` too. It is another one, without `-g`.
-fn takesGlobal(spec: *const cli_args.Spec) bool {
-    for (spec.flags) |flag| {
-        const short = flag.short orelse continue;
-        if (std.mem.eql(u8, flag.name, "--global") and std.mem.eql(u8, short, "-g")) return true;
-    }
-    return false;
-}
-
 /// The parser reads the text of the command back: the same command, positionals and flag, and `-g` if
 /// the table has it.
 fn expectReadBack(command: Command, positionals: usize, flag: ?[]const u8) !void {
@@ -107,7 +98,7 @@ fn expectReadBack(command: Command, positionals: usize, flag: ?[]const u8) !void
         try std.testing.expectEqual(positionals, parsed.positionals.items.len);
         if (flag) |name| try std.testing.expect(parsed.has(name));
         // The parser refuses `-g` where the table has none, so this is what the table says.
-        try std.testing.expectEqual(scope == .user and takesGlobal(found.spec), parsed.has("--global"));
+        try std.testing.expectEqual(scope == .user and found.spec.takesGlobal(), parsed.has("--global"));
     }
 }
 
@@ -126,7 +117,7 @@ test "command_text: the parser reads each command back, with the scope of the me
         const args: []const []const u8 = &.{ "a", "b" };
         const min = found.spec.positionals.min;
         try expectReadBack(.{ .id = id, .args = args[0..min] }, min, null);
-        if (takesGlobal(found.spec)) with_g += 1;
+        if (found.spec.takesGlobal()) with_g += 1;
     }
     try std.testing.expect(with_g > 15);
 }

@@ -2816,6 +2816,7 @@ fn addZigCheckHandles(
     test_mod.addImport("qsenv", qsenv_mod);
     test_mod.addImport("qsgate", qsgate_mod);
     test_mod.addOptions("zc_test_opts", zc_test_opts);
+    test_mod.addAnonymousImport("qpk_cli_args", .{ .root_source_file = b.path("packages/quickpack/src/cli_args.zig") });
     const unit_tests = addQsTest(b, "zigcheck-unit-test", test_mod, filters);
     const run_unit = b.addRunArtifact(unit_tests);
     test_step.dependOn(&run_unit.step);
