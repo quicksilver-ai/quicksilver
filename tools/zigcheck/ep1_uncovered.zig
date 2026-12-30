@@ -704,13 +704,10 @@ pub const quickserve = [_]root.Site{
 };
 
 pub const groups_codegen = [_]root.Site{
-    .{ .path = "packages/groups/fusion/src/codegen.zig", .decl = "collectUniqueHeaders" },
     .{ .path = "packages/groups/fusion/src/codegen.zig", .decl = "collectUniqueHeadersForHorizontal" },
-    .{ .path = "packages/groups/fusion/src/codegen.zig", .decl = "emitDeviceKernelBody" },
     .{ .path = "packages/groups/fusion/src/codegen.zig", .decl = "emitHorizontalDeviceKernelBody" },
     .{ .path = "packages/groups/fusion/src/codegen.zig", .decl = "emitHorizontalHeaderBody" },
     .{ .path = "packages/groups/fusion/src/codegen.zig", .decl = "emitRootHeader" },
-    .{ .path = "packages/groups/fusion/src/codegen.zig", .decl = "emitRootHeaderBody" },
     .{ .path = "packages/groups/fusion/src/tree.zig", .decl = "CpuRefContext.record" },
     .{ .path = "packages/groups/fusion_gen_main.zig", .decl = "appendMetalUnitsOutput" },
     .{ .path = "packages/groups/fusion_gen_main.zig", .decl = "emitAllMatrixHeaders" },
