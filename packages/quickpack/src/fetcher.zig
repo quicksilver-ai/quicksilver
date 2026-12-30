@@ -53,6 +53,7 @@ pub const FetchError = error{
     RefMoved,
     RevNotCommit,
     DependencyVersionConflict,
+    DuplicateDependency,
     InvalidTransitiveManifest,
     InvalidAdapter,
     ReservedOutputKey,
@@ -7276,6 +7277,22 @@ const GraphResolver = struct {
                     return .{ .use = item.key_ptr.* };
                 }
             }
+        }
+
+        // Many disks treat two such slots as one folder, so every machine refuses the pair.
+        for (self.resolved_nodes.values()) |*node| {
+            if (node.kind != dep.kind or std.mem.eql(u8, node.name, dep.name)) continue;
+            if (!std.ascii.eqlIgnoreCase(node.name, dep.name)) continue;
+            // The full run drops a kept slot that nothing asks for any more, such as the old name after a change.
+            if (self.walk_filter.len > 0 and node.kept) return .escalate;
+            std.debug.print(
+                "qpk: '{s}' and '{s}' in {s} differ only in upper and lower case: on many disks, such as the default of a Mac, these are one folder. Use one name for both, or remove one\n  '{s}':\n",
+                .{ node.name, dep.name, dep.kind.sectionPrefix(), node.name },
+            );
+            for (node.requirements.items) |req| self.printChain(req.requester);
+            std.debug.print("  '{s}':\n", .{dep.name});
+            self.printChain(requester);
+            return FetchError.DuplicateDependency;
         }
 
         // 2. In replay mode, the lockfile is authoritative: find the snapshot slot with equal slot_key.

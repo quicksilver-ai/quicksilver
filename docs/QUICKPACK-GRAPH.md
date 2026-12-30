@@ -31,6 +31,8 @@ The suffix is the first 12 bytes of the slot key in hex, so it identifies the sl
 
 A slot that a project root requests owns the plain name when no other slot holds it. Otherwise the lock's holder keeps it: the slot that has the plain name in the current lock (`GraphResolver.slot` in [fetcher.zig](../packages/quickpack/src/fetcher.zig)). Any other version takes a suffixed name. An unfiltered `qpk update` ignores the old holder, so the first slot that the graph walk reaches takes the plain name.
 
+qpk refuses two dependencies of one kind whose names differ only in upper and lower case, such as `Table` and `table`. On many disks, the macOS default among them, both slots would be one folder. The message names both and the packages that request them.
+
 ## How qpk picks a version
 
 qpk reuses a locked commit while it still satisfies the request. To pick a fresh Git tag, qpk requires the current range. When no locked commit or earlier binding in this run applies, it prefers the release that satisfies the most pending requests on the current walk, from manifests that it has already read. The highest SemVer wins a tie.
