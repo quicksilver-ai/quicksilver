@@ -13,6 +13,7 @@ const kernel_files = [_]fusion.codegen.PortableUnit{
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    // `.fast_lossless` is the order in which a kernel adds numbers up. It is not the `math_mode` of the graph.
     const source = try fusion.codegen.emitKernelSource(init.gpa, kernel.root, kernel.abi, .fast_lossless, .metal, &kernel_files, null, &.{});
     defer init.gpa.free(source);
     try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[1], .data = source });

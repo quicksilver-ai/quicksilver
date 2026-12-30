@@ -9,7 +9,8 @@
 - With a qsrv: `qsrv check-abi` accepts each library, and a server answers with the prompt.
 - The kernel template checks its Metal shader on a Mac, and finds an array that is not in registers, a function
   that is not inlined, and a part of the wrong type. On Linux it says that the check did not run.
-- With `--gpu`, on a Mac: the kernel runs on the GPU, and a kernel with a wrong result fails.
+- With `--gpu`, on a Mac: only the test of the kernel template. The kernel also runs on the GPU, and one with a
+  wrong result fails.
 - Whatever is in the way of `qpk init`, with or without a template, stops it before anything is written.
 - After a write that fails, the command that it prints finishes the project.
 
@@ -294,16 +295,17 @@ class InitTemplate(unittest.TestCase):
         self.assertEqual(count, 1, "the quicksilver dependency of build.zig.zon was not found")
         zon.write_text(text)
 
-    def test_every_template_builds_and_serves(self):
-        cache = self.top / "cache"
-        env = dict(self.env, ZIG_LOCAL_CACHE_DIR=str(cache))
+    def build_env(self):
+        env = dict(self.env, ZIG_LOCAL_CACHE_DIR=str(self.top / "cache"))
         # The caller's global cache: with the new HOME, Zig would build everything again.
         env["ZIG_GLOBAL_CACHE_DIR"] = os.environ.get("ZIG_GLOBAL_CACHE_DIR") or str(pathlib.Path.home() / ".cache/zig")
+        return env
+
+    def test_every_model_template_builds_and_serves(self):
+        env = self.build_env()
         for template in self.templates():
-            if template.startswith("kernel-"):
-                with self.subTest(template=template):
-                    self.kernel_template(template, env)
-                continue
+            if template == "kernel-kgdag":
+                continue  # test_kernel_template
             # The names go through the same code for every template.
             for name in IDENTS if template == "model-zig" else ("my-model",):
                 ident = IDENTS[name]
@@ -333,7 +335,8 @@ class InitTemplate(unittest.TestCase):
         self.assertIn(there, built.stderr)
         self.assertNotIn(absent, built.stderr)
 
-    def kernel_template(self, template, env):
+    def test_kernel_template(self):
+        template, env = "kernel-kgdag", self.build_env()
         self.work = self.top / template
         self.work.mkdir()
         done = self.init("--template", template, "my-kernel")
@@ -350,7 +353,8 @@ class InitTemplate(unittest.TestCase):
             ran = self.run_in(self.work, "zig", "build", "gpu-test", "--summary", "all", env=env)
             if GPU:
                 self.assertEqual(ran.returncode, 0, ran.stderr[-4000:])
-                self.assertIn("1/1 tests passed", ran.stderr)
+                # The one in src/gpu_test.zig, and the one in src/graph.zig, which it imports.
+                self.assertIn("2/2 tests passed", ran.stderr)
             else:
                 self.assertNotEqual(ran.returncode, 0)
                 self.assertIn("did NOT run", ran.stderr)
@@ -448,4 +452,4 @@ if __name__ == "__main__":
         sys.exit(__doc__)
     QPK = os.path.abspath(sys.argv[1])
     QSRV = os.path.abspath(sys.argv[2]) if len(sys.argv) == 3 else None
-    unittest.main(argv=sys.argv[:1])
+    unittest.main(argv=sys.argv[:1] + ["InitTemplate.test_kernel_template"] * GPU)

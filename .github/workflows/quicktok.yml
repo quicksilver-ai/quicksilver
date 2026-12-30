@@ -220,6 +220,9 @@ jobs:
 
       - name: Build and serve a project from each qpk init template
         run: |
+          if [ "${{ matrix.host }}" = "Darwin-arm64" ]; then
+            bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
+          fi
           zig build qsrv -Dprecompile-metal=false
           scripts/ci/run-test scripts/test-qpk-init-template.py zig-out/bin/qpk zig-out/bin/qsrv
 
