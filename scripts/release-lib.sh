@@ -2,13 +2,11 @@
 # Copyright 2026 Quicksilver AI
 # SPDX-License-Identifier: Apache-2.0
 #
-# Single-owner release key-pin verification, `release.pem` validation, and
-# summary helpers shared across Quicksilver release scripts
-# (`scripts/prepare-qpk-release.sh` and `scripts/prepare-mlx-wheel-release.sh`).
+# Helpers that the release scripts share (`scripts/prepare-qpk-release.sh`,
+# `scripts/publish-prepared-release.sh` and `scripts/prepare-mlx-wheel-release.sh`).
 #
-# `SHA256SUMS` formatting and OpenSSL PEM `SHA256SUMS.sig` signing live in the
-# single Zig owner `packages/quickpack/src/release_sums.zig` (used by `qpk publish`
-# and `zig build qpk-release-sums`).
+# `SHA256SUMS` formatting lives in the single Zig owner `packages/quickpack/src/release_sums.zig`
+# (used by `qpk publish` and `zig build qpk-release-sums`).
 
 qs_release_sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -26,52 +24,28 @@ qs_release_sha256_stdin() {
   fi
 }
 
-# Verify that packages/quickpack/release-key.sha256, scripts/install-qpk.sh, and
-# docs/QUICKPACK-SUPPORT.md all agree on the pinned publisher public-key DER SHA-256
-# and print that 64-char hex fingerprint.
-qs_release_verify_pinned_key_consistency() {
+# Print "<keytype> <key>" of every key in packages/quickpack/release-keys.pub, one per line. Fail if
+# scripts/install-qpk.sh has other keys, or if docs/QUICKPACK-SUPPORT.md does not name one of them.
+qs_release_keys() {
   local caller="$1" repo_root="${2:-.}"
-  local key_file_pin pinned
-  key_file_pin=$(tr -d '[:space:]' < "$repo_root/packages/quickpack/release-key.sha256")
-  [[ "$key_file_pin" =~ ^[0-9a-f]{64}$ ]] || {
-    echo "${caller}: invalid fingerprint in packages/quickpack/release-key.sha256: '$key_file_pin'" >&2
+  local keys installer_keys key
+  keys=$(awk '/^ssh-/ {print $1, $2}' "$repo_root/packages/quickpack/release-keys.pub")
+  [[ -n "$keys" ]] || {
+    echo "${caller}: no key in packages/quickpack/release-keys.pub" >&2
     return 1
   }
-  pinned=$(awk -F"'" '/^pinned_key_sha256 = / {print $2; exit}' "$repo_root/scripts/install-qpk.sh")
-  [[ "$pinned" =~ ^[0-9a-f]{64}$ ]] || {
-    echo "${caller}: invalid pinned_key_sha256 in scripts/install-qpk.sh: '$pinned'" >&2
-    return 1
-  }
-  if [[ "$pinned" != "$key_file_pin" ]]; then
-    echo "${caller}: scripts/install-qpk.sh ($pinned) disagrees with packages/quickpack/release-key.sha256 ($key_file_pin)" >&2
+  installer_keys=$(awk '/^ssh-/ {print $1, $2}' "$repo_root/scripts/install-qpk.sh")
+  if [[ "$installer_keys" != "$keys" ]]; then
+    echo "${caller}: the keys in scripts/install-qpk.sh are not those of packages/quickpack/release-keys.pub" >&2
     return 1
   fi
-  grep -Fq "$pinned" "$repo_root/docs/QUICKPACK-SUPPORT.md" || {
-    echo "${caller}: docs/QUICKPACK-SUPPORT.md does not match pinned_key_sha256 ($pinned)" >&2
-    return 1
-  }
-  printf '%s\n' "$pinned"
-}
-
-# Emit normalized PEM public key to <out_release_pem> and verify its DER SHA-256
-# matches <expected_pin>.
-qs_release_emit_verified_public_pem() {
-  local caller="$1" public_pem_file="$2" out_release_pem="$3" expected_pin="$4"
-  [[ -s "$public_pem_file" ]] || {
-    echo "${caller}: missing or empty public PEM file: $public_pem_file" >&2
-    return 1
-  }
-  openssl pkey -pubin -in "$public_pem_file" -outform PEM -out "$out_release_pem"
-  [[ -s "$out_release_pem" ]] || {
-    echo "${caller}: failed to emit $out_release_pem" >&2
-    return 1
-  }
-  local actual
-  actual=$(openssl pkey -pubin -in "$out_release_pem" -outform DER | qs_release_sha256_stdin)
-  if [[ "$actual" != "$expected_pin" ]]; then
-    echo "::error::QPK_RELEASE_PUBLIC_PEM fingerprint ($actual) disagrees with pinned key ($expected_pin)" >&2
-    return 1
-  fi
+  while IFS= read -r key; do
+    grep -Fq "$key" "$repo_root/docs/QUICKPACK-SUPPORT.md" || {
+      echo "${caller}: docs/QUICKPACK-SUPPORT.md does not name the release key '$key'" >&2
+      return 1
+    }
+  done <<< "$keys"
+  printf '%s\n' "$keys"
 }
 
 # Append a Markdown asset table to <summary_file>.

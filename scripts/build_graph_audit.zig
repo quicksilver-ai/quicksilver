@@ -2143,7 +2143,7 @@ const QSRV_QUICKPACK: PartialNeighbour = .{
         "packages/quickpack/build.zig",
         "packages/quickpack/build.zig.zon",
         "packages/quickpack/quickpack.yaml",
-        "packages/quickpack/release-key.sha256",
+        "packages/quickpack/release-keys.pub",
     },
 };
 

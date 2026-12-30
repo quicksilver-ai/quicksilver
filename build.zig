@@ -2888,11 +2888,11 @@ pub fn build(b: *std.Build) void {
     ) orelse false;
 
     const host_rev_opt = b.option([]const u8, "host-rev", "Override default git revision for qpk backend:metal shorthand");
-    const allow_test_release_key = b.option(
-        bool,
-        "allow-test-release-key",
-        "Allow QPK_RELEASE_KEY_SHA256/QPK_RELEASE_KEY test overrides in qpk (test builds only; default: false)",
-    ) orelse false;
+    const test_release_key = b.option(
+        []const u8,
+        "test-release-key",
+        "Public key 'ssh-ed25519 <key>' that qpk trusts for quicksilver-ai/* instead of its release-keys.pub (test builds only)",
+    ) orelse "";
     const has_quickpack = hasLocalFile(b, "packages/quickpack/build.zig.zon");
     const qpk_dep_opt = if (has_quickpack)
         (if (host_rev_opt) |hr|
@@ -2900,13 +2900,13 @@ pub fn build(b: *std.Build) void {
                 .target = target,
                 .optimize = optimize,
                 .@"host-rev" = hr,
-                .@"allow-test-release-key" = allow_test_release_key,
+                .@"test-release-key" = test_release_key,
             })
         else
             b.lazyDependency("quickpack", .{
                 .target = target,
                 .optimize = optimize,
-                .@"allow-test-release-key" = allow_test_release_key,
+                .@"test-release-key" = test_release_key,
             }))
     else
         null;
