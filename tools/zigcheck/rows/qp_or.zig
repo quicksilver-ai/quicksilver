@@ -588,8 +588,15 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "StorePlace.trade" },
                 .name = "catch",
-                .count = 5,
+                .count = 6,
                 .reason = "each error is returned in the Result, which says where the two folders are now",
+                .remover = "none: Result of the store owner",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "StorePlace.trade" },
+                .name = "switch_arm",
+                .count = 3,
+                .reason = "each error of the second look is returned in the Result, which says where the two folders are now",
                 .remover = "none: Result of the store owner",
             },
             .{
@@ -686,7 +693,7 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "sweepTrash" },
                 .name = "catch",
-                .count = 2,
+                .count = 3,
                 .reason = "records first error while sweeping remaining .trash-* entries and returns first_err at the end",
                 .remover = "none: multi-entry trash sweep",
             },
@@ -712,7 +719,7 @@ pub const rows = [_]Row{
                 .remover = "none: the folder stays in the history, where nothing deletes it",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "trashSlot" },
+                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "intoTrash" },
                 .name = "switch_arm",
                 .count = 1,
                 .reason = "if the rename finds no space, the directory is deleted where it is",
@@ -1081,6 +1088,13 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "gc reports trash sweep errors as non-fatal warnings before slot inspection",
                 .remover = "none: non-fatal gc trash sweep",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/history.zig", .decl = "collectLocked" },
+                .name = "catch",
+                .count = 1,
+                .reason = "gc --dry-run names a folder that it cannot open and does not count it as a leftover",
+                .remover = "none: a dry run reports and goes on",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/git_meta_tests.zig", .decl = "LoopbackHttp.serve" },

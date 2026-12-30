@@ -53,6 +53,7 @@ pub const FetchError = error{
     RefMoved,
     RevNotCommit,
     DependencyVersionConflict,
+    DuplicateDependency,
     InvalidTransitiveManifest,
     InvalidAdapter,
     ReservedOutputKey,
@@ -75,6 +76,7 @@ pub const FetchError = error{
     UnsignedPublisherSource,
     ZigToolchainMissing,
     ZigVersionMismatch,
+    XcodeMissing,
     UnpinnedDependency,
     UnpinnedLockEntry,
     UnboundEdge,
@@ -1202,7 +1204,9 @@ pub const InstallOptions = struct {
     target_triple: manifest.TargetTriple,
     /// Canonical sorted backends declared by `quickpack.yaml` (written to Lock v4 `provided_backends`).
     provided_backends: []const []const u8 = &.{},
-    /// Active Lock v4 section key bound into `qpk-build-v4` permits.
+    /// What the machine gives a build. `installTransactional` has one for all packages.
+    machine: ?*@import("resolution.zig").MachineSource = null,
+    /// Active Lock v4 section key bound into the build permits.
     section_key: ?[]const u8 = null,
     /// Expected Lock v4 section key enforced on frozen installs.
     expected_section_key: ?[]const u8 = null,
@@ -1302,6 +1306,10 @@ pub const InstallOptions = struct {
         return if (self.locked_entry) |e| e.adapter else null;
     }
 };
+
+fn machineErr(err: anyerror) FetchError {
+    return if (err == error.OutOfMemory) FetchError.OutOfMemory else FetchError.IoFailed;
+}
 
 fn parentDirOf(path: []const u8) []const u8 {
     if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| {
@@ -6072,6 +6080,8 @@ pub fn installDepWithOptions(
     const effective_run_dep_build = options.run_builds and !skip_build_prebuilt;
     const ran_build = effective_build != null and effective_run_dep_build;
     var computed_build_key: ?[64]u8 = null;
+    var key_machine: approval.Machine = .{};
+    defer key_machine.deinit(allocator);
     var built_hit_digest: ?[64]u8 = null;
     if (effective_build == null and !skip_build_prebuilt) {
         const slot_name = options.build_name orelse options.store_name orelse dep.name;
@@ -6116,8 +6126,11 @@ pub fn installDepWithOptions(
         );
         defer allocator.free(fallback_sec);
         const sec_key = options.section_key orelse fallback_sec;
-        // Single build-key owner (#1271 + #1272 + #1274): exact `qpk-build-v4` digest.
-        const token = approval.digestCommand(options.build_path, slot_name, bcmd, &pre_digest, &prepared, &id, active_endpoint, sec_key, overlay_ptr, applied_patches.items);
+        // Single build-key owner (#1271 + #1272 + #1274).
+        if (!skip_build_prebuilt) if (options.machine) |source| {
+            key_machine = source.forPackage(allocator, dep.kind, slot_name) catch |err| return machineErr(err);
+        };
+        const token = approval.digestCommand(options.build_path, slot_name, bcmd, &pre_digest, &prepared, &id, active_endpoint, sec_key, overlay_ptr, applied_patches.items, &key_machine);
         computed_build_key = token;
 
         if (options.request != null or (options.enforce_approval and effective_run_dep_build)) {
@@ -6194,6 +6207,15 @@ pub fn installDepWithOptions(
                         std.debug.print("qpk: unavailable object sha256={s} for {s}\n", .{ &token, slot_name });
                     }
                     return FetchError.StoreMiss;
+                }
+                if (options.machine) |source| {
+                    if (source.goneXcode() catch |err| return machineErr(err)) |xcode| {
+                        std.debug.print(
+                            "qpk: '{s}' must be built, but the Xcode of this project's builds is gone (it was: {f}); install Xcode or the Command Line Tools, or let DEVELOPER_DIR name its folder, then run the command again\n",
+                            .{ slot_name, manifest.ScreenText{ .text = xcode } },
+                        );
+                        return FetchError.XcodeMissing;
+                    }
                 }
                 if (bcmd.usesZig()) {
                     const fb_bin = try home_env_mod.commandBinDirOptional(allocator, options.home_env);
@@ -6366,7 +6388,7 @@ pub fn installDepWithOptions(
             break :blk_pub local_digest;
         };
         if (options.stage_receipt) |rec| {
-            try rec.upsert(dep.kind, slot_name, bkey, prepared, built_digest);
+            try rec.upsert(dep.kind, slot_name, bkey, prepared, built_digest, &key_machine);
         }
     } else if (skip_build_prebuilt and prebuilt_asset_name != null and prebuilt_asset_sha256 != null) {
         if (options.stage_receipt) |rec| {
@@ -7257,6 +7279,22 @@ const GraphResolver = struct {
             }
         }
 
+        // Many disks treat two such slots as one folder, so every machine refuses the pair.
+        for (self.resolved_nodes.values()) |*node| {
+            if (node.kind != dep.kind or std.mem.eql(u8, node.name, dep.name)) continue;
+            if (!std.ascii.eqlIgnoreCase(node.name, dep.name)) continue;
+            // The full run drops a kept slot that nothing asks for any more, such as the old name after a change.
+            if (self.walk_filter.len > 0 and node.kept) return .escalate;
+            std.debug.print(
+                "qpk: '{s}' and '{s}' in {s} differ only in upper and lower case: on many disks, such as the default of a Mac, these are one folder. Use one name for both, or remove one\n  '{s}':\n",
+                .{ node.name, dep.name, dep.kind.sectionPrefix(), node.name },
+            );
+            for (node.requirements.items) |req| self.printChain(req.requester);
+            std.debug.print("  '{s}':\n", .{dep.name});
+            self.printChain(requester);
+            return FetchError.DuplicateDependency;
+        }
+
         // 2. In replay mode, the lockfile is authoritative: find the snapshot slot with equal slot_key.
         if (!allow_res and !self.snapshot.isLegacy()) {
             for (self.snapshot.entries.items) |*snap| {
@@ -7520,6 +7558,7 @@ const GraphResolver = struct {
             .tool_env = self.options.tool_env,
             .home_env = self.options.home_env,
             .build_path = self.options.build_path,
+            .machine = self.options.machine,
             .git_listings = self.gitListings(),
             .hf_revisions = self.hfRevisions(),
             .release_listings = self.releaseListings(),
@@ -7961,6 +8000,7 @@ const GraphResolver = struct {
                     .tool_env = self.options.tool_env,
                     .home_env = self.options.home_env,
                     .build_path = self.options.build_path,
+                    .machine = self.options.machine,
                     .git_listings = self.gitListings(),
                     .hf_revisions = self.hfRevisions(),
                     .release_listings = self.releaseListings(),
@@ -8379,7 +8419,7 @@ const GraphResolver = struct {
                                 re.prebuilt_sha256.?,
                             );
                         } else if (re.build_mode != .prebuilt) {
-                            try dst_rec.upsert(node.kind, slot_name, re.build_key, re.prepared_sha256, re.built_tree_sha256);
+                            try dst_rec.upsert(node.kind, slot_name, re.build_key, re.prepared_sha256, re.built_tree_sha256, if (re.machine) |*own| own else null);
                         }
                     }
                 }
@@ -10017,7 +10057,6 @@ pub fn publishGeneration(
     explicit_global_dir: ?[]const u8,
     root_entries: []const @import("bin_links.zig").RootBinTarget,
     no_modify_path: bool,
-    build_path: []const u8,
     retain_out: ?*bool,
 ) anyerror!PublishGenerationResult {
     const bin_links = @import("bin_links.zig");
@@ -10045,7 +10084,7 @@ pub fn publishGeneration(
 
     if (gdir_opt) |gdir| {
         try checkpoint("crash:after-publish-before-bins");
-        const sres = try bin_links.linkAfterCommit(allocator, io, home_env, gdir, root_entries, build_path, no_modify_path);
+        const sres = try bin_links.linkAfterCommit(allocator, io, home_env, gdir, root_entries, no_modify_path);
         return .{
             .outcome = pub_res.outcome,
             .linked_bins = sres.linked,
@@ -11154,6 +11193,22 @@ pub fn installTransactional(
     opts.reuse_builds = !options.lock_only and options.request == null and !options.report_skipped_builds;
     opts.global_store = if (gs_opt) |*gs| gs else null;
     opts.stage_receipt = &stage_receipt;
+    var machine: @import("resolution.zig").MachineSource = .{
+        .a = allocator,
+        .io = io,
+        .tool_env = options.tool_env,
+        .home_env = options.home_env,
+        .installed = blk_rec: {
+            // `qpk lock` builds nothing and looks up no build, so a damaged receipt does not stop it.
+            if (options.lock_only) break :blk_rec receipt_mod.Receipt.init(allocator);
+            var opened_live = try store.Store.openOptional(a, ".", .live);
+            defer opened_live.deinit(a);
+            if (opened_live != .ok) break :blk_rec receipt_mod.Receipt.init(allocator);
+            break :blk_rec try receipt_mod.Receipt.readOptionalFromStoreFd(allocator, opened_live.ok.fd);
+        },
+    };
+    defer machine.deinit();
+    if (!options.lock_only) opts.machine = &machine;
     opts.clone_mode_reported = &clone_mode_reported;
     opts.rebuilt_refreshes = &rebuilt_refreshes;
     if (shared_publishers) |*p| opts.publishers = p;
@@ -11510,7 +11565,6 @@ pub fn installTransactional(
         options.explicit_global_dir,
         root_bin_targets,
         options.no_modify_path,
-        options.build_path,
         &retain,
     );
     try afterCommit(discardUnusedSlot(allocator, slot), "could not remove an unused history folder", "qpk gc");
@@ -11656,7 +11710,6 @@ pub fn rollback(
         explicit_global_dir,
         root_bin_targets,
         true,
-        "",
         null,
     );
     try afterCommit(reportRollback(a, present, &restored.lock, section), "rolled back, but could not check the result", "qpk verify");
@@ -13825,7 +13878,7 @@ test "error-path: acceptedBuiltLibraryAlloc, trustAcceptedNativeFiles" {
     {
         var rec = receipt_mod.Receipt.init(gpa);
         defer rec.deinit();
-        try rec.upsert(.lib, "made", @splat('b'), prepared, try sha256Path(gpa, made_path));
+        try rec.upsert(.lib, "made", @splat('b'), prepared, try sha256Path(gpa, made_path), &.{});
         try rec.upsertPrebuilt(.lib, "ready", @splat('b'), prepared, try sha256Path(gpa, ready_path), "ready.tar.gz", @splat('c'));
         const text = try rec.serialize(gpa);
         defer gpa.free(text);
@@ -14663,7 +14716,6 @@ test "error-path: openGenerationWriteLinksLater, openGenerationWrite, openGenera
                     null,
                     &.{},
                     true,
-                    "",
                     null,
                 );
             }

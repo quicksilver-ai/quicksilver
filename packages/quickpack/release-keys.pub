@@ -1,0 +1,3 @@
+# The public keys that sign the releases of quicksilver-ai/*. qpk builds them in and trusts no other key for them.
+# One or two lines: ssh-ed25519 <key> [comment]. scripts/install-qpk.sh has the same lines (docs/QUICKPACK-SUPPORT.md).
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICzOYXa9xiLVIIrMg7TVTrf6qOQjgP+sOxoWqZ8Ovc/u quicksilver-ai

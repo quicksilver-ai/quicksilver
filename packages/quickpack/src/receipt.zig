@@ -11,6 +11,7 @@ const std = @import("std");
 const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
 const manifest = @import("manifest.zig");
+const approval = @import("approval.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -51,11 +52,14 @@ pub const Entry = struct {
     built_tree_sha256: [64]u8,
     /// `approval.inputsDigest` of the build, set by `resolution.recordBuildInputs`.
     build_inputs_sha256: ?[64]u8 = null,
+    /// What the machine gave the build. Null: an older qpk wrote this entry.
+    machine: ?approval.Machine = null,
     build_mode: BuildMode = .built,
     prebuilt_asset: ?[]u8 = null,
     prebuilt_sha256: ?[64]u8 = null,
 
     pub fn deinit(self: *Entry, a: Allocator) void {
+        if (self.machine) |*m| m.deinit(a);
         a.free(self.name);
         if (self.prebuilt_asset) |pa| a.free(pa);
     }
@@ -64,7 +68,9 @@ pub const Entry = struct {
         const name_dup = try a.dupe(u8, self.name);
         errdefer a.free(name_dup);
         const pa_dup = if (self.prebuilt_asset) |pa| try a.dupe(u8, pa) else null;
+        errdefer if (pa_dup) |pa| a.free(pa);
         return .{
+            .machine = if (self.machine) |*m| try m.clone(a) else null,
             .kind = self.kind,
             .name = name_dup,
             .build_key = self.build_key,
@@ -84,6 +90,7 @@ const ENTRY_KEYS = [_][]const u8{
     "prepared_sha256",
     "built_tree_sha256",
     "build_inputs_sha256",
+    "machine",
     "build_mode",
     "prebuilt_asset",
     "prebuilt_sha256",
@@ -136,9 +143,14 @@ pub const Receipt = struct {
         build_key: [64]u8,
         prepared_sha256: [64]u8,
         built_tree_sha256: [64]u8,
+        machine: ?*const approval.Machine,
     ) Allocator.Error!void {
+        var own_machine = if (machine) |m| try m.clone(self.allocator) else null;
+        errdefer if (own_machine) |*m| m.deinit(self.allocator);
         for (self.entries.items) |*e| {
             if (e.kind == kind and std.mem.eql(u8, e.name, name)) {
+                if (e.machine) |*m| m.deinit(self.allocator);
+                e.machine = own_machine;
                 e.build_key = build_key;
                 e.prepared_sha256 = prepared_sha256;
                 e.built_tree_sha256 = built_tree_sha256;
@@ -160,6 +172,7 @@ pub const Receipt = struct {
             .build_key = build_key,
             .prepared_sha256 = prepared_sha256,
             .built_tree_sha256 = built_tree_sha256,
+            .machine = own_machine,
         });
     }
 
@@ -181,6 +194,8 @@ pub const Receipt = struct {
                 e.prepared_sha256 = prepared_sha256;
                 e.built_tree_sha256 = built_tree_sha256;
                 e.build_inputs_sha256 = null;
+                if (e.machine) |*m| m.deinit(self.allocator);
+                e.machine = null;
                 e.build_mode = .prebuilt;
                 if (e.prebuilt_asset) |old_pa| self.allocator.free(old_pa);
                 e.prebuilt_asset = asset_dup;
@@ -250,7 +265,7 @@ pub const Receipt = struct {
                     if (pa_raw != null or ps_raw != null) return error.InvalidReceipt;
                 },
                 .prebuilt => {
-                    if (inputs != null) return error.InvalidReceipt;
+                    if (inputs != null or tbl.get("machine") != null) return error.InvalidReceipt;
                     const pa = pa_raw orelse return error.InvalidReceipt;
                     const ps = ps_raw orelse return error.InvalidReceipt;
                     if (!manifest.isSafeName(pa) or !isLowerHex64(ps)) return error.InvalidReceipt;
@@ -259,6 +274,16 @@ pub const Receipt = struct {
                 },
             }
             if (out.find(kind, name_s) != null) return error.InvalidReceipt;
+            var machine: ?approval.Machine = null;
+            errdefer if (machine) |*m| m.deinit(allocator);
+            if (tbl.getOptionalMap("machine", null) catch return error.InvalidReceipt) |recorded| {
+                machine = .{};
+                var values = recorded.entries.iterator();
+                while (values.next()) |v| {
+                    const text_v = v.value_ptr.asString(v.key_ptr.*, null) catch return error.InvalidReceipt;
+                    try machine.?.putFmt(allocator, v.key_ptr.*, "{s}", .{text_v});
+                }
+            }
             const name_dup = try allocator.dupe(u8, name_s);
             errdefer allocator.free(name_dup);
             try out.entries.append(allocator, .{
@@ -268,6 +293,7 @@ pub const Receipt = struct {
                 .prepared_sha256 = prep[0..64].*,
                 .built_tree_sha256 = built[0..64].*,
                 .build_inputs_sha256 = if (inputs) |s| s[0..64].* else null,
+                .machine = machine,
                 .build_mode = build_mode,
                 .prebuilt_asset = pa_dup,
                 .prebuilt_sha256 = ps_arr,
@@ -310,6 +336,16 @@ pub const Receipt = struct {
                 .{ &e.build_key, &e.prepared_sha256, &e.built_tree_sha256 },
             );
             if (e.build_inputs_sha256) |s| try w.print("    build_inputs_sha256: \"{s}\"\n", .{&s});
+            if (e.machine) |*m| {
+                try w.writeAll(if (m.values.count() == 0) "    machine: {}\n" else "    machine:\n");
+                for (m.values.keys(), m.values.values()) |name, value| {
+                    try w.writeAll("      ");
+                    try qsyaml.writeScalar(w, name);
+                    try w.writeAll(": ");
+                    try qsyaml.writeScalar(w, value);
+                    try w.writeByte('\n');
+                }
+            }
             if (e.build_mode == .prebuilt) {
                 try w.writeAll("    build_mode: prebuilt\n");
                 if (e.prebuilt_asset) |pa| {
@@ -350,8 +386,13 @@ test "receipt: round-trip serialize/parse and fail-closed validation" {
     const bk: [64]u8 = "1111111111111111111111111111111111111111111111111111111111111111".*;
     const prep: [64]u8 = "2222222222222222222222222222222222222222222222222222222222222222".*;
     const built: [64]u8 = "3333333333333333333333333333333333333333333333333333333333333333".*;
-    try r.upsert(.kernel, "kdemo", bk, prep, built);
-    try r.upsert(.backend, "quickmetal", bk, prep, built);
+    var machine: approval.Machine = .{};
+    defer machine.deinit(a);
+    try machine.putFmt(a, "Xcode", "17A1 /X: y", .{});
+    try machine.putFmt(a, "git url.https://host/.insteadOf", "abc", .{});
+    try r.upsert(.kernel, "kdemo", bk, prep, built, &machine);
+    try r.upsert(.backend, "quickmetal", bk, prep, built, null);
+    try r.upsert(.lib, "plain", bk, prep, built, &.{});
     r.entries.items[0].build_inputs_sha256 = bk;
 
     const bytes = try r.serialize(a);
@@ -359,8 +400,12 @@ test "receipt: round-trip serialize/parse and fail-closed validation" {
 
     var parsed = try Receipt.parse(a, bytes);
     defer parsed.deinit();
-    try std.testing.expectEqual(@as(usize, 2), parsed.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 3), parsed.entries.items.len);
     const e = parsed.find(.kernel, "kdemo").?;
+    try std.testing.expect(e.machine.?.changeSince(&machine) == null);
+    // An entry of an older qpk has no machine part; a new entry has one, also if it is empty.
+    try std.testing.expect(parsed.find(.backend, "quickmetal").?.machine == null);
+    try std.testing.expectEqual(@as(usize, 0), parsed.find(.lib, "plain").?.machine.?.values.count());
     try std.testing.expectEqualStrings(&bk, &e.build_key);
     try std.testing.expectEqualStrings(&prep, &e.prepared_sha256);
     try std.testing.expectEqualStrings(&built, &e.built_tree_sha256);
@@ -392,7 +437,12 @@ test "error-path: Entry.clone" {
     };
     const runs = try qsgate.run(struct {
         fn runClone(a: Allocator, e: *const Entry) !void {
-            var c = try Entry.clone(e, a);
+            var machine: approval.Machine = .{};
+            defer machine.deinit(a);
+            try machine.putFmt(a, "Zig", "1", .{});
+            var with_machine = e.*;
+            with_machine.machine = machine;
+            var c = try Entry.clone(&with_machine, a);
             c.deinit(a);
         }
     }.runClone, .{&sample});
@@ -408,8 +458,11 @@ test "error-path: Receipt.upsert" {
         fn runUpsert(a: Allocator, b: [64]u8, p: [64]u8, bt: [64]u8) !void {
             var r = Receipt.init(a);
             defer r.deinit();
-            try Receipt.upsert(&r, .kernel, "kdemo", b, p, bt);
-            try Receipt.upsert(&r, .kernel, "kdemo", b, p, bt);
+            var machine: approval.Machine = .{};
+            defer machine.deinit(a);
+            try machine.putFmt(a, "Zig", "1", .{});
+            try Receipt.upsert(&r, .kernel, "kdemo", b, p, bt, &machine);
+            try Receipt.upsert(&r, .kernel, "kdemo", b, p, bt, &machine);
             try Receipt.upsertPrebuilt(&r, .backend, "quickmetal", b, p, bt, "quickmetal-0.1.0-darwin-arm64-metal.tar.gz", p);
             try Receipt.upsertPrebuilt(&r, .backend, "quickmetal", b, p, bt, "quickmetal-0.1.0-darwin-arm64-metal.tar.gz", bt);
         }
@@ -448,6 +501,8 @@ test "error-path: Receipt.parse" {
         \\    build_key: "1111111111111111111111111111111111111111111111111111111111111111"
         \\    prepared_sha256: "2222222222222222222222222222222222222222222222222222222222222222"
         \\    built_tree_sha256: "3333333333333333333333333333333333333333333333333333333333333333"
+        \\    machine:
+        \\      Zig: "1"
         \\
     ;
     try std.testing.expectError(error.InvalidReceipt, Receipt.parse(std.testing.allocator, "format: 99\npackages: {}\n"));
@@ -468,7 +523,7 @@ test "error-path: Receipt.serialize" {
     const built: [64]u8 = "3333333333333333333333333333333333333333333333333333333333333333".*;
     var r = Receipt.init(a0);
     defer r.deinit();
-    try r.upsert(.kernel, "kdemo", bk, prep, built);
+    try r.upsert(.kernel, "kdemo", bk, prep, built, &.{});
     const runs = try qsgate.run(struct {
         fn runSer(a: Allocator, rec: *const Receipt) !void {
             const bytes = try Receipt.serialize(rec, a);

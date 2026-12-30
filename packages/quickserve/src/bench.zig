@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const fsopen = @import("fsopen");
+const qpl = @import("quickpack_lookup");
 const bench_stream = @import("bench_stream.zig");
 const bench_run = @import("bench_run.zig");
 const bench_cool = @import("bench_cool.zig");
@@ -299,9 +300,13 @@ pub const NOT_PORTED = [_][]const u8{
 /// Measured runs of each prompt (the harness's one-arm record: A A A A A A on p01 p01 p14 p14 p21 p21).
 pub const MEASURED_PER_PROMPT: usize = 2;
 
+pub const UserEnv = qpl.HomeEnv;
+
 pub const Options = struct {
     /// argv[0] = this executable, then the server flags every run gets.
     server_argv: []const []const u8,
+    /// The bench's own environment: a server with its own HOME still uses the packages of this user.
+    user: UserEnv,
     sampling_json: []const u8 = GREEDY_SAMPLING,
     /// The harness's SETTINGS (bench_stream.mapSettings), merged into each request's chat_template_kwargs.
     settings_json: ?[]const u8 = null,
@@ -459,7 +464,9 @@ const RunRec = struct {
     n: usize,
     prompt: usize,
     tag: []u8,
+    /// Why the run does not count. `stopped`: it also ended the cell, and `Cell.stop` says why.
     invalid: ?[]u8 = null,
+    stopped: bool = false,
     cool: ?bench_cool.GateResult = null,
     mem: bench_run.MemSummary = .{},
     m: ?bench_run.Measured = null,
@@ -484,7 +491,29 @@ const Cell = struct {
         self.runs.deinit(self.gpa);
         if (self.stop) |s| self.gpa.free(s);
     }
+
+    /// The last run ends the cell. A run without numbers is never recorded as valid.
+    fn stopHere(self: *Cell, why: []const u8) Allocator.Error!void {
+        const rec = &self.runs.items[self.runs.items.len - 1];
+        self.stop = try std.fmt.allocPrint(self.gpa, "{s}: {s}", .{ rec.tag, why });
+        rec.invalid = try self.gpa.dupe(u8, why);
+        rec.stopped = true;
+    }
 };
+
+test "error-path: Cell.stopHere" {
+    _ = try @import("qsgate").run(struct {
+        fn go(a: Allocator) !void {
+            var cell: Cell = .{ .gpa = a };
+            defer cell.deinit();
+            try cell.runs.ensureUnusedCapacity(a, 1);
+            cell.runs.appendAssumeCapacity(.{ .n = 1, .prompt = 0, .tag = try a.dupe(u8, "run-1") });
+            try cell.stopHere("server died");
+            try std.testing.expectEqualStrings("run-1: server died", cell.stop.?);
+            try std.testing.expectEqualStrings("server died", cell.runs.items[0].invalid.?);
+        }
+    }.go, .{});
+}
 
 fn compilePatterns(gpa: Allocator, text: ?[]const u8, flag: []const u8, err_w: *std.Io.Writer, out: *std.ArrayList(bench_run.Pattern)) RunError!void {
     const t = text orelse return;
@@ -631,12 +660,12 @@ fn oneRun(
     progress.state("starting");
 
     const body = bench_stream.buildRequestBody(gpa, item.body, opts.sampling_json, opts.settings_json, SEED) catch |err| {
-        cell.stop = try gpa.dupe(u8, switch (err) {
+        try cell.stopHere(switch (err) {
             error.UnsupportedSettingsKey => "--settings takes only thinking, enable_thinking and chat_template_kwargs",
             error.InvalidSettings => "--settings must be a JSON object: thinking / enable_thinking booleans, chat_template_kwargs an object",
             else => "the prompt is not a JSON object, or --sampling is not one",
         });
-        progress.state(cell.stop.?);
+        progress.state(rec.invalid.?);
         return true;
     };
     defer gpa.free(body);
@@ -645,17 +674,27 @@ fn oneRun(
     defer if (home) |h| gpa.free(h);
     if (opts.runs_dir) |rd| {
         home = makeRunDir(gpa, rd, tag) catch |err| {
-            cell.stop = try std.fmt.allocPrint(gpa, "cannot make the run folder {s}/{s} ({s})", .{ rd, tag, @errorName(err) });
-            progress.state(cell.stop.?);
+            const why = try std.fmt.allocPrint(gpa, "cannot make the run folder {s}/{s} ({s})", .{ rd, tag, @errorName(err) });
+            defer gpa.free(why);
+            try cell.stopHere(why);
+            progress.state(rec.invalid.?);
             return true;
         };
     }
+
+    // A wrong QUICKPACK_HOME stays as it is: the server refuses it if it needs it.
+    const quickpack_home = qpl.quickpackHomeOptional(gpa, opts.user) catch |err| switch (err) {
+        error.InvalidHome => null,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    defer if (quickpack_home) |h| gpa.free(h);
 
     var out = bench_run.runOne(io, gpa, .{
         .server_argv = opts.server_argv,
         .body = body,
         .measured = measured,
         .home = home,
+        .quickpack_home = quickpack_home,
         .cool_gate = opts.cool_gate,
         .box_wait = opts.box_wait,
         .guard_gib = opts.guard_gib,
@@ -682,7 +721,7 @@ fn oneRun(
     if (out.cool) |g| printCoolLine(err_w, measured_n, g);
 
     if (out.stop) |why| {
-        cell.stop = try std.fmt.allocPrint(gpa, "{s}: {s}", .{ tag, why });
+        try cell.stopHere(why);
         var buf: [600]u8 = undefined;
         progress.state(std.fmt.bufPrint(&buf, "{s}. The cell stops here.", .{why}) catch why);
         printLogTail(err_w, out.log);
@@ -767,7 +806,8 @@ fn report(gpa: Allocator, cell: *Cell, workloads: *const WorkloadSet, opts: Opti
     for (cell.runs.items) |r| {
         if (r.n > 0 and r.m != null) present += 1;
         if (r.n > 0 and r.m != null and r.invalid == null) valid += 1;
-        if (r.invalid) |why| try whys.append(gpa, try std.fmt.allocPrint(gpa, "{s} ({s}): not valid: {s}", .{ r.tag, workloads.items[r.prompt].prompt_id, why }));
+        // The run that stopped the cell has its reason above.
+        if (!r.stopped) if (r.invalid) |why| try whys.append(gpa, try std.fmt.allocPrint(gpa, "{s} ({s}): not valid: {s}", .{ r.tag, workloads.items[r.prompt].prompt_id, why }));
         if (r.n > 0) {
             if (r.mem.freeRamDistrusted()) {
                 if (r.mem.free_min_gib orelse r.mem.free_min_gb) |fg| {

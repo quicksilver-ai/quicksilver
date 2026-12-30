@@ -225,15 +225,17 @@ pub const Pm4Ring = struct {
     /// Flushes HDP (on discrete gfx12: store fence, write 1, full fence) and rings the doorbell
     /// ONLY with `last_published_wptr` so concurrent waiters never publish half-encoded dispatches
     /// early (caller MUST hold `Context.ring_mu`).
+    /// The stores are atomic with release order: a reader that sees the doorbell sees the packets
+    /// before it. On x86-64 they are plain `mov`s; `storeFence` orders them for the GPU.
     pub fn ringDoorbellPublished(self: *Pm4Ring) void {
         storeFence();
         if (self.hdp_ptr) |hdp| {
-            hdp.* = 1;
+            @atomicStore(u32, hdp, 1, .release);
             storeFence();
         }
-        self.wptr_ptr.* = self.last_published_wptr;
+        @atomicStore(u64, self.wptr_ptr, self.last_published_wptr, .release);
         storeFence();
-        self.doorbell_ptr.* = self.last_published_wptr;
+        @atomicStore(u64, self.doorbell_ptr, self.last_published_wptr, .release);
         storeFence();
     }
 
@@ -816,7 +818,7 @@ pub const Context = struct {
                 _ = self.checkVmFault(0);
                 _ = self.failed_at.fetchMax(target_pos, .acq_rel);
                 return hsa.fail(Error.CommandBufferExecutionFailed, "KFD PM4 ring space timeout (rptr={d} wptr={d} sig={d} want={d} fault=0x{x})", .{
-                    self.pm4.rptr_ptr.*,
+                    @atomicLoad(u64, self.pm4.rptr_ptr, .monotonic),
                     self.pm4.last_published_wptr,
                     self.pm4.readSignal(),
                     target_pos,

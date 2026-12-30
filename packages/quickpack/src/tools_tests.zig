@@ -11,6 +11,7 @@ const fetcher = @import("fetcher.zig");
 const manifest = @import("manifest.zig");
 const runner = @import("runner.zig");
 const publish_odb = @import("publish_odb.zig");
+const program = @import("program.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -1494,6 +1495,27 @@ test "a stop signal to qpk ends the program of every kind of row, and a time lim
     defer alloc.free(deaf_pids);
     try Row.expectGone(io, deaf_pids);
 
+    // While somebody else stops qpk (a paused container), a git without data may go on past its limit:
+    // the limit counts from the start again. This one is stopped below, beside the next one.
+    try tmp.dir.createDirPath(io, "silent");
+    const silent = try tmp.dir.openDir(io, "silent", .{});
+    defer silent.close(io);
+    const quiet = try std.fmt.allocPrint(alloc, "#!/bin/sh\necho x >> '{s}/quiet-runs'\nsleep 8\n", .{root});
+    defer alloc.free(quiet);
+    try writeExecScript(silent, io, "git", quiet);
+    const silent_path = try std.fmt.allocPrint(alloc, "{s}/silent:/usr/bin:/bin", .{root});
+    defer alloc.free(silent_path);
+    const paused = try Row.start(alloc, io, .git_untrusted_fetch, .{
+        .git_dir = root,
+        .git_args = &.{ "fetch", "origin" },
+        .env_lookup = .{ .path_override = silent_path },
+        .test_stall_ms = 4500,
+    });
+    for (0..1000) |_| {
+        if (tmp.dir.access(io, "quiet-runs", .{})) |_| break else |_| try std.Io.sleep(io, .fromMilliseconds(10), .awake);
+    }
+    _ = std.posix.system.kill(paused, .STOP);
+
     const short = try std.fmt.allocPrint(alloc, "#!/bin/sh\ntouch '{s}/started'\nsleep 1\n", .{root});
     defer alloc.free(short);
     try writeExecScript(bin, io, "git", short);
@@ -1508,11 +1530,68 @@ test "a stop signal to qpk ends the program of every kind of row, and a time lim
     _ = std.posix.system.kill(pid, .TSTP);
     const stopped = try Row.wait(pid, std.posix.W.UNTRACED);
     try std.testing.expect(std.posix.W.IFSTOPPED(stopped));
-    try std.Io.sleep(io, .fromMilliseconds(4500), .awake);
+    try std.Io.sleep(io, .fromMilliseconds(5500), .awake);
     _ = std.posix.system.kill(pid, .CONT);
-    const ended = try Row.wait(pid, 0);
-    try std.testing.expect(std.posix.W.IFEXITED(ended));
-    try std.testing.expectEqual(@as(u8, 0), std.posix.W.EXITSTATUS(ended));
+    _ = std.posix.system.kill(paused, .CONT);
+    for ([_]std.posix.pid_t{ pid, paused }) |row_pid| {
+        const ended = try Row.wait(row_pid, 0);
+        try std.testing.expect(std.posix.W.IFEXITED(ended));
+        try std.testing.expectEqual(@as(u8, 0), std.posix.W.EXITSTATUS(ended));
+    }
+    const quiet_runs = try tmp.dir.readFileAlloc(io, "quiet-runs", alloc, .limited(64));
+    defer alloc.free(quiet_runs);
+    try std.testing.expectEqualStrings("x\n", quiet_runs);
+}
+
+test "a Ctrl-C that comes while qpk starts a script reaches the script (#2028)" {
+    const pty = struct {
+        extern "c" fn posix_openpt(flags: c_int) std.posix.fd_t;
+        extern "c" fn grantpt(fd: std.posix.fd_t) c_int;
+        extern "c" fn unlockpt(fd: std.posix.fd_t) c_int;
+        extern "c" fn ptsname(fd: std.posix.fd_t) ?[*:0]const u8;
+        extern "c" fn setsid() std.posix.pid_t;
+    };
+    // Between the signal handler of qpk and the exec, a Ctrl-C reaches only qpk and the copy of its
+    // handler in the new process. Here it comes just before the new process exists: the same for qpk.
+    const Early = struct {
+        var real: *const std.Io.VTable = undefined;
+
+        fn spawn(userdata: ?*anyopaque, options: std.process.SpawnOptions) std.process.SpawnError!std.process.Child {
+            _ = std.posix.system.kill(std.c.getpid(), .INT);
+            return real.processSpawn(userdata, options);
+        }
+    };
+    const io = std.testing.io;
+    const control = pty.posix_openpt(@bitCast(std.posix.O{ .ACCMODE = .RDWR, .NOCTTY = true }));
+    try std.testing.expect(control >= 0);
+    defer _ = std.c.close(control);
+    try std.testing.expectEqual(@as(c_int, 0), pty.grantpt(control));
+    try std.testing.expectEqual(@as(c_int, 0), pty.unlockpt(control));
+    const name = pty.ptsname(control) orelse return error.NoTerminal;
+
+    const pid = std.c.fork();
+    if (pid == 0) {
+        // The first process of a session gets the terminal that it opens, and is in front of it.
+        _ = pty.setsid();
+        if (std.c.open(name, .{ .ACCMODE = .RDWR }) < 0) std.c._exit(9);
+        // A shell starts background jobs with INT ignored, and qpk would then ignore it too.
+        std.posix.sigaction(.INT, &.{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
+        Early.real = io.vtable;
+        var vtable = io.vtable.*;
+        vtable.processSpawn = Early.spawn;
+        var script = program.Program.start(.{ .userdata = io.userdata, .vtable = &vtable }, .user, .{ .argv = &.{ "/bin/sleep", "5" } }) catch std.c._exit(8);
+        // In a group of its own the script would get every signal from qpk, and this test would show nothing.
+        if (script.own_group) std.c._exit(7);
+        _ = script.wait(null) catch std.c._exit(6);
+        std.c._exit(5);
+    }
+    try std.testing.expect(pid > 0);
+    var raw_status: c_int = 0;
+    while (std.c.waitpid(pid, &raw_status, 0) != pid) {}
+    const status: u32 = @bitCast(raw_status);
+    errdefer std.debug.print("status: 0x{x}\n", .{status});
+    try std.testing.expect(std.posix.W.IFSIGNALED(status));
+    try std.testing.expectEqual(std.posix.SIG.INT, std.posix.W.TERMSIG(status));
 }
 
 test "tools (TL-2): git_publish hardening and openBatch truncated/garbled refusal plus large-blob streaming" {

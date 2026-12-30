@@ -126,6 +126,11 @@ pub fn validateTemplateKwargs(val: std.json.Value) error{InvalidArg}!void {
     return normalize.validateTemplateKwargs(val);
 }
 
+pub fn validateTools(val: std.json.Value) error{InvalidArg}!void {
+    diag.clear();
+    return normalize.validateTools(val);
+}
+
 /// Explicit encoding flags (D5/D6): no defaults so every endpoint states its policy.
 pub const EncodeOptions = struct {
     /// Whether to run the tokenizer's post-processor (e.g. BOS/EOS insertion).

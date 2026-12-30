@@ -297,11 +297,9 @@ pub const quickpack = [_]root.Site{
     .{ .path = "packages/quickpack/src/toml.zig", .decl = "Parser.parseTableHeader" },
     .{ .path = "packages/quickpack/src/toml.zig", .decl = "Parser.parseValue" },
     .{ .path = "packages/quickpack/src/toml.zig", .decl = "parse" },
-    .{ .path = "packages/quickpack/src/tools.zig", .decl = "appendParentGitConfig" },
     .{ .path = "packages/quickpack/src/tools.zig", .decl = "buildChildEnv" },
     .{ .path = "packages/quickpack/src/tools.zig", .decl = "buildCurlAuthConfig" },
     .{ .path = "packages/quickpack/src/tools.zig", .decl = "openBatch" },
-    .{ .path = "packages/quickpack/src/tools.zig", .decl = "resolveCeilingDirAlloc" },
     .{ .path = "packages/quickpack/src/tools.zig", .decl = "run" },
     .{ .path = "packages/quickpack/src/tools.zig", .decl = "runVoid" },
 };

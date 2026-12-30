@@ -1014,7 +1014,7 @@ def main() -> int:
             + "        path: patches/note.txt\n"
         )
         # Create trap_bin BEFORE approve/install so PATH stays identical across approve -> install -> --offline
-        # (qpk-build-v4 permits bind PATH), then drop trap scripts into trap_bin right before `--offline`.
+        # (build permits bind PATH), then drop trap scripts into trap_bin right before `--offline`.
         trap_bin = root / "trap-bin-1398"
         trap_bin.mkdir()
         net_flag = root / "net-attempt-1398"

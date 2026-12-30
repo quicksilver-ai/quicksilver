@@ -52,7 +52,9 @@ Never duplicate option parsing logic between recipes, `qsrv`, and `open()`:
    }
    ```
    *(Must NOT open a model, touch weights, or allocate GPU memory.)*
-3. Validate `Open.options_json` inside `open()` with `qe.validateOptionsJsonSpecs(&ENGINE_OPTIONS, ...)` and call `qe.checkOptionSpecs(&ENGINE_OPTIONS)` in unit tests.
+3. Validate `Open.options_json` inside `open()`, and check the table in a unit test. Both calls take a diagnostic, `var diag: qe.OptionsDiagnostic = .{};`:
+   - `try qe.validateOptionsJsonSpecs(allocator, &ENGINE_OPTIONS, options_json, &diag);` in `open()`;
+   - `try qe.checkOptionSpecs(std.testing.allocator, &ENGINE_OPTIONS, &diag);` in a test.
 4. Note relative paths in recipes: any string option starting with `./` or `../` in a recipe is resolved by `qsrv` relative to the recipe file and refused if missing (`error.RelativePathMissing`).
 
 ---

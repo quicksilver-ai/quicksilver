@@ -159,16 +159,12 @@ pub const VarId = enum(usize) {
     gh_token = 36,
     github_token = 37,
 
-    // ── qpk ready-built release publisher key verification (#1641) ───────────
-    qpk_release_key = 38,
-    qpk_release_key_sha256 = 39,
-
     // ── libquicksilver AMD RDNA direct KFD PM4 vs ROCr HSA AQL transport ────
-    rdna_backend = 40,
-    rocr_visible_devices = 41,
+    rdna_backend = 38,
+    rocr_visible_devices = 39,
 
     // ── qpk package registry (#1997) ─────────────────────────────────────────
-    qpk_registry_url = 42,
+    qpk_registry_url = 40,
 };
 
 pub const VarSpec = struct {
@@ -607,26 +603,6 @@ pub const TABLE = [_]VarSpec{
         .doc = "Fallback GitHub bearer token used when `GH_TOKEN` is unset or empty; passed to curl strictly via `-K -` stdin (never argv or child env) for requests to the configured GitHub API base (`QPK_GITHUB_API_URL`, default `https://api.github.com`) and `github.com` release downloads, and forwarded to `gh` during `qpk publish --apply` (#1549).",
     },
     .{
-        .id = .qpk_release_key,
-        .name = "QPK_RELEASE_KEY",
-        .kind = .path,
-        .images = .{ .qpk = true },
-        .default_path = null,
-        .grammar_hint = "path to publisher PEM public key (test builds of qpk or install-qpk.sh)",
-        .consumer = "packages/quickpack/src/release_fetch.zig + scripts/install-qpk.sh",
-        .doc = "Path to a local publisher PEM public key. Rejected in release builds of `qpk` (official `quicksilver-ai/*` releases use the compiled-in fingerprint and third-party publishers use `~/.config/qpk/allowed_signers` via `qpk trust add`); honored only in `-Dallow-test-release-key=true` test builds of `qpk` and in `scripts/install-qpk.sh` (still verified against `pinned_key_sha256`) (#1641).",
-    },
-    .{
-        .id = .qpk_release_key_sha256,
-        .name = "QPK_RELEASE_KEY_SHA256",
-        .kind = .path,
-        .images = .{ .qpk = true },
-        .default_path = null,
-        .grammar_hint = "64-hex lowercase SHA-256 of publisher public key SPKI DER (test builds of qpk only)",
-        .consumer = "packages/quickpack/src/release_fetch.zig",
-        .doc = "Override the pinned publisher public key SPKI DER SHA-256 fingerprint for ready-built signature verification; rejected in all release builds of `qpk` and in `scripts/install-qpk.sh`, and honored only in `-Dallow-test-release-key=true` test builds of `qpk` (#1641).",
-    },
-    .{
         .id = .rdna_backend,
         .name = "QUICKSILVER_RDNA_BACKEND",
         .kind = .path,
@@ -891,8 +867,6 @@ pub const Config = struct {
     qpk_github_api_url: ?[]const u8 = defaultValue(.qpk_github_api_url),
     gh_token: ?[]const u8 = defaultValue(.gh_token),
     github_token: ?[]const u8 = defaultValue(.github_token),
-    qpk_release_key: ?[]const u8 = defaultValue(.qpk_release_key),
-    qpk_release_key_sha256: ?[]const u8 = defaultValue(.qpk_release_key_sha256),
     rdna_backend: ?[]const u8 = defaultValue(.rdna_backend),
     rocr_visible_devices: ?[]const u8 = defaultValue(.rocr_visible_devices),
     qpk_registry_url: ?[]const u8 = defaultValue(.qpk_registry_url),
@@ -1023,8 +997,6 @@ pub const Config = struct {
             .qpk_github_api_url => cfg.qpk_github_api_url = parsed,
             .gh_token => cfg.gh_token = parsed,
             .github_token => cfg.github_token = parsed,
-            .qpk_release_key => cfg.qpk_release_key = parsed,
-            .qpk_release_key_sha256 => cfg.qpk_release_key_sha256 = parsed,
             .qpk_registry_url => cfg.qpk_registry_url = parsed,
             .rdna_backend => {
                 if (!std.mem.eql(u8, parsed, "auto") and !std.mem.eql(u8, parsed, "pm4") and !std.mem.eql(u8, parsed, "aql")) {
@@ -1095,8 +1067,6 @@ pub const Config = struct {
             .qpk_github_api_url => self.qpk_github_api_url,
             .gh_token => self.gh_token,
             .github_token => self.github_token,
-            .qpk_release_key => self.qpk_release_key,
-            .qpk_release_key_sha256 => self.qpk_release_key_sha256,
             .rdna_backend => self.rdna_backend,
             .rocr_visible_devices => self.rocr_visible_devices,
             .qpk_registry_url => self.qpk_registry_url,
@@ -1146,8 +1116,6 @@ pub const Config = struct {
             .qpk_github_api_url => next.qpk_github_api_url = val,
             .gh_token => next.gh_token = val,
             .github_token => next.github_token = val,
-            .qpk_release_key => next.qpk_release_key = val,
-            .qpk_release_key_sha256 => next.qpk_release_key_sha256 = val,
             .rdna_backend => next.rdna_backend = val,
             .rocr_visible_devices => next.rocr_visible_devices = val,
             .qpk_registry_url => next.qpk_registry_url = val,

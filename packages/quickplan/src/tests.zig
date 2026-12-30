@@ -51,8 +51,17 @@ test "quickplan: no budget and an empty budget are different" {
     try expect(qp.overBudget(.before_open, 1, 0, &buf) != null);
 
     try expect(qp.overBudget(.before_open, 100, 100, &buf) == null);
-    try expectEqualStrings("model load_bytes (101 bytes) exceeds memory_budget (100 bytes)", qp.overBudget(.before_open, 101, 100, &buf).?);
-    try expectEqualStrings("model memory after open (101 bytes) exceeds memory_budget (100 bytes)", qp.overBudget(.after_open, 101, 100, &buf).?);
+}
+
+test "quickplan: the refusal gives both sizes in GiB, and they always differ" {
+    const gib: u64 = 1 << 30;
+    var buf: qp.MessageBuffer = undefined;
+    try expectEqualStrings("the model needs 40.50 GiB of memory, but the limit is 32.00 GiB", qp.overBudget(.before_open, 40 * gib + gib / 2, 32 * gib, &buf).?);
+    try expectEqualStrings("the loaded model holds 40.50 GiB of memory, but the limit is 32.00 GiB", qp.overBudget(.after_open, 40 * gib + gib / 2, 32 * gib, &buf).?);
+
+    // One byte too much, with the limit on a hundredth of a GiB and just below one.
+    try expectEqualStrings("the model needs 32.01 GiB of memory, but the limit is 32.00 GiB", qp.overBudget(.before_open, 32 * gib + 1, 32 * gib, &buf).?);
+    try expectEqualStrings("the model needs 32.00 GiB of memory, but the limit is 31.99 GiB", qp.overBudget(.before_open, 32 * gib, 32 * gib - 1, &buf).?);
 }
 
 test "quickplan: the budget after weights and scratch stops at 0 and never wraps" {
@@ -183,7 +192,7 @@ test "quickplan: the longest messages fit in the buffer" {
     const name: [qp.MAX_NAME_BYTES]u8 = @splat('n');
     const m: qp.Mismatch = .{ .part = &name, .planned = MAX, .reserved = MAX };
     try expect(std.mem.endsWith(u8, m.message(&buf), "bytes"));
-    try expect(std.mem.endsWith(u8, qp.overBudget(.after_open, MAX, MAX - 1, &buf).?, "bytes)"));
+    try expectEqualStrings("the loaded model holds 17179869184.00 GiB of memory, but the limit is 17179869183.99 GiB", qp.overBudget(.after_open, MAX, MAX - 1, &buf).?);
 }
 
 test "quickplan: a wrong plan is refused and stays unchanged" {

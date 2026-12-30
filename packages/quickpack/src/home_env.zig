@@ -18,6 +18,8 @@ pub const HomeEnv = struct {
     shell: ?[]const u8 = null,
     zdotdir: ?[]const u8 = null,
     xdg_config_home: ?[]const u8 = null,
+    /// The user's own `PATH`. Builds can get another one (`zig_preflight.buildPathWithFallback`).
+    path: ?[]const u8 = null,
 };
 
 pub fn shouldSkipPathModify(env: HomeEnv, cli_no_modify_path: bool) bool {
