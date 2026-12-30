@@ -3331,6 +3331,74 @@ fn resolvePublishWorktree(
     return .{ .top = top, .head = head };
 }
 
+/// What `qpk publish --register` does on the package registry after the releases.
+const RegistryListing = struct {
+    base_url: []u8,
+    org: []u8,
+    repo: []u8,
+    key_path: []const u8,
+    key: trust.SshPublicKeyInfo,
+
+    fn deinit(self: *RegistryListing, a: std.mem.Allocator) void {
+        a.free(self.base_url);
+        a.free(self.org);
+        a.free(self.repo);
+        self.key.deinit(a);
+    }
+};
+
+/// Only reads. Null when the repository is on the list already; fails when the registry would refuse to list it.
+fn planRegistryListing(ctx: *Ctx, top: []const u8, remote: []const u8, sign_key: ?[]const u8) anyerror!?RegistryListing {
+    const tool_env = ctx.cli_env.toolEnv();
+    const key_path = sign_key orelse {
+        std.debug.print("qpk publish: --register needs a signed release; pass `--sign-key <path>`, or set publish.sign to true\n", .{});
+        return error.InvalidArgs;
+    };
+    const slug = try publish_release.resolveRemoteRepoSlugAlloc(ctx.gpa, ctx.io, top, remote, tool_env) orelse {
+        std.debug.print("qpk publish: --register needs a GitHub repository, and the remote '{s}' is none\n", .{remote});
+        return error.InvalidArgs;
+    };
+    defer ctx.gpa.free(slug);
+    const owner, const name = std.mem.cutScalar(u8, slug, '/').?;
+    const org = try registry.orgNameAlloc(ctx.gpa, owner);
+    errdefer ctx.gpa.free(org);
+    const repo = try registry.repoNameAlloc(ctx.gpa, name);
+    errdefer ctx.gpa.free(repo);
+    const base_url = try registry.baseUrlAlloc(ctx.gpa, ctx.cli_env.cfg.get(.qpk_registry_url));
+    errdefer ctx.gpa.free(base_url);
+
+    const orgs = try registry.orgs(ctx.gpa, ctx.io, base_url, tool_env);
+    defer orgs.deinit();
+    const known = try registry.findOrg(orgs.value, base_url, org);
+    for (known.repos) |other| {
+        if (!std.mem.eql(u8, other, repo)) continue;
+        std.debug.print("qpk publish: {s} lists {s}/{s} already\n", .{ base_url, org, repo });
+        ctx.gpa.free(org);
+        ctx.gpa.free(repo);
+        ctx.gpa.free(base_url);
+        return null;
+    }
+    var key = try readRegistryKey(ctx, key_path);
+    errdefer key.deinit(ctx.gpa);
+    _ = try registry.findMember(known, key.fingerprint);
+    std.debug.print("qpk publish: {s} gets {s}/{s} after the release, signed with the key {s}\n", .{ base_url, org, repo, key.fingerprint });
+    return .{ .base_url = base_url, .org = org, .repo = repo, .key_path = key_path, .key = key };
+}
+
+fn addRegistryListing(ctx: *Ctx, listing: *const RegistryListing) anyerror!void {
+    const name = try std.fmt.allocPrint(ctx.gpa, "{s}/{s}", .{ listing.org, listing.repo });
+    defer ctx.gpa.free(name);
+    errdefer std.debug.print("qpk publish: the release is public, but maybe not listed; to list it, run {f} with the same key\n", .{
+        command_text.text(.user, &.{.{ .id = .registry_add, .args = &.{name} }}),
+    });
+    try registry.change(ctx.gpa, ctx.io, listing.base_url, .{
+        .action = .add,
+        .org = listing.org,
+        .repo = listing.repo,
+    }, listing.key_path, &listing.key, ctx.cli_env.toolEnv());
+    try writeStdoutFmt(ctx.gpa, ctx.io, "added {s}\n", .{name});
+}
+
 fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const allocator = ctx.gpa;
     const io = ctx.io;
@@ -3406,6 +3474,10 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             if (!check_only) return error.InvalidArgs;
         }
     }
+
+    // Before the first change on GitHub: a release cannot be taken back when the listing is refused.
+    var listing: ?RegistryListing = if (parsed.has("--register")) try planRegistryListing(ctx, wt.top, remote, sign_key) else null;
+    defer if (listing) |*l| l.deinit(allocator);
 
     // Before the checks of the packages, because those refresh stale attribution files.
     if (!check_only and !tag_only) {
@@ -3716,6 +3788,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             });
         }
         if (publish_failed) return error.CommandFailed;
+        if (listing) |*l| try addRegistryListing(ctx, l);
         return;
     }
 

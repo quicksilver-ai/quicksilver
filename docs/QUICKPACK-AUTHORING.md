@@ -524,7 +524,7 @@ If you stop signing, users who trust your key cannot install your new releases. 
 
 ### List your packages on qsrv.ai
 
-[qsrv.ai](https://qsrv.ai) lists GitHub organizations and their repositories. There is no account: your SSH key signs each change. It must be an `ssh-ed25519` key, for example your release key. A listing helps users to find a package. It does not make the package trusted, and it does not replace a signed release.
+[qsrv.ai](https://qsrv.ai) lists GitHub organizations and personal GitHub accounts with their repositories. `<org>` is the name of either. You need no account on qsrv.ai: your SSH key signs each change. It must be an `ssh-ed25519` key, for example your release key. A listing helps users to find a package. It does not make the package trusted, and it does not replace a signed release.
 
 1. Print your public key with `qpk key export`. Commit this line as the file `qsrv.pub` at the root of the public GitHub repository `<org>/.github`.
 2. Register the organization, then add each repository:
@@ -535,6 +535,8 @@ qpk registry add <org>/<repo>
 ```
 
 3. Look at the result with `qpk registry show <org>`.
+
+Instead of `qpk registry add`, you can run `qpk publish --apply --register`. It signs the release and the listing with the same key. Before it changes anything on GitHub, `qpk` checks that the organization is registered and that your key is a member. It lists the repository only after every release is public. If only the listing fails, the release stays public: run `qpk registry add <org>/<repo>`. `qpk publish --check --register` checks the same and changes nothing.
 
 `qpk` signs with the selected key. To use another one, add `--key <name|path>`. Before it signs, `qpk` checks that the text from the registry is for exactly your change. If a command stops after it signed, the change can still be made: look at `qpk registry history <org>` before you try again.
 
