@@ -6014,7 +6014,6 @@ test "the digest of a lock section covers each field, and not how the file is wr
         try std.testing.expectEqualStrings(&digest, &try again.sections.items[0].sha256(a));
     }
 
-    // `provided_backends` and `resolution` itself are not covered by `resolution`.
     const other = "resolution: \"" ++ test_oom_sha ++ "\"";
     for ([_][2][]const u8{
         .{ "      - cpu\n", "" },
@@ -6028,6 +6027,96 @@ test "the digest of a lock section covers each field, and not how the file is wr
         var edited = try Lockfile.decodeForReader(a, changed);
         defer edited.deinit();
         try std.testing.expect(!std.mem.eql(u8, &digest, &try edited.sections.items[0].sha256(a)));
+    }
+}
+
+test "resolution covers each key of a lock section, except provided_backends (#2077)" {
+    const a = std.testing.allocator;
+    const text = "version: 5\nsections:\n  metal/macos/arm64:\n    backend: metal\n    os: macos\n    arch: arm64\n" ++
+        "    provided_backends: [metal]\n    build_mode: build\n    resolution: \"" ++ test_oom_sha ++ "\"\n    packages:\n" ++
+        "      demo:\n        kind: libs\n        source: github\n        resolved: \"git+https://github.com/acme/demo.git\"\n" ++
+        "        subdir: one\n        base_identity_sha256: \"" ++ test_oom_base_id ++ "\"\n" ++
+        "        commit: \"abababababababababababababababababababab\"\n        tag: v1.0.0\n" ++
+        "        archive_name: demo.tar.gz\n        archive_kind: source\n        archive_sha256: \"" ++ test_oom_sha ++ "\"\n" ++
+        "        adapter: overlay\n        patches:\n          - path: fix.patch\n            sha256: \"" ++ test_oom_sha ++ "\"\n" ++
+        "        limits:\n          entries: 10\n          bytes: 1000\n        install_path: .quickpack/libs/demo\n" ++
+        "        source_sha256: \"sha256-tree-v2:" ++ test_oom_sha ++ "\"\n" ++
+        "        prepared_sha256: \"sha256-tree-v2:" ++ test_oom_sha ++ "\"\n        built: true\n" ++
+        "        edges:\n          - from: \"root:app\"\n            want: \"^1.0\"\n            tag: v1.0.0\n" ++
+        "            request_sha256: \"" ++ test_oom_sha ++ "\"\n";
+    var m = try Manifest.parseFromYaml(a, "package:\n  name: app\n");
+    defer m.deinit();
+    const Lock = struct {
+        fn proven(yaml: []const u8, project: *const Manifest) !bool {
+            var lf = Lockfile.decodeForReader(std.testing.allocator, yaml) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return false,
+            };
+            defer lf.deinit();
+            const sec = &lf.sections.items[0];
+            if (sec.resolution == null) return false;
+            return try sec.matchFingerprint(std.testing.allocator, project, @splat(0)) != null;
+        }
+    };
+    var unsealed = try Lockfile.decodeForReader(a, text);
+    defer unsealed.deinit();
+    const resolution = try unsealed.sections.items[0].fingerprint(a, &m, true, @splat(0));
+    const old_resolution = "resolution: \"" ++ test_oom_sha;
+    const new_resolution = try std.mem.concat(a, u8, &.{ "resolution: \"", &resolution });
+    defer a.free(new_resolution);
+    const sealed = try std.mem.replaceOwned(u8, a, text, old_resolution, new_resolution);
+    defer a.free(sealed);
+    try std.testing.expect(try Lock.proven(sealed, &m));
+
+    const Edit = struct { key: []const u8, old: []const u8, new: []const u8 };
+    const edits = [_]Edit{
+        .{ .key = "backend", .old = "    backend: metal", .new = "    backend: cpu" },
+        .{ .key = "os", .old = "os: macos", .new = "os: linux" },
+        .{ .key = "arch", .old = "arch: arm64", .new = "arch: x86_64" },
+        .{ .key = "provided_backends", .old = "[metal]", .new = "[cpu]" },
+        .{ .key = "build_mode", .old = "build_mode: build", .new = "build_mode: no-build" },
+        .{ .key = "resolution", .old = "resolution: \"", .new = "resolution: null # \"" },
+        .{ .key = "packages", .old = "demo", .new = "other" },
+        .{ .key = "kind", .old = " kind: libs", .new = " kind: kernels" },
+        .{ .key = "source", .old = " source: github", .new = " source: git" },
+        .{ .key = "resolved", .old = "acme/demo.git", .new = "acme/fork.git" },
+        .{ .key = "subdir", .old = "subdir: one", .new = "subdir: two" },
+        .{ .key = "base_identity_sha256", .old = test_oom_base_id, .new = BASE_INPUTS_PREFIX ++ "1" ++ test_oom_sha[1..] },
+        .{ .key = "commit", .old = "commit: \"a", .new = "commit: \"b" },
+        .{ .key = "tag", .old = "        tag: v1.0.0\n        archive", .new = "        tag: v1.0.1\n        archive" },
+        .{ .key = "archive_name", .old = "archive_name: demo", .new = "archive_name: other" },
+        .{ .key = "archive_kind", .old = "archive_kind: source", .new = "archive_kind: prebuilt" },
+        .{ .key = "archive_sha256", .old = "archive_sha256: \"0", .new = "archive_sha256: \"1" },
+        .{ .key = "adapter", .old = "adapter: overlay", .new = "adapter: recipe" },
+        .{ .key = "patches", .old = "        patches:\n          - path: fix.patch\n            sha256: \"" ++ test_oom_sha ++ "\"\n", .new = "" },
+        .{ .key = "path", .old = " path: fix.patch", .new = " path: other.patch" },
+        .{ .key = "sha256", .old = " sha256: \"0", .new = " sha256: \"1" },
+        .{ .key = "limits", .old = "entries: 10", .new = "entries: 11" },
+        .{ .key = "limits", .old = "bytes: 1000", .new = "bytes: 1001" },
+        .{ .key = "install_path", .old = ".quickpack/libs/demo", .new = ".quickpack/libs/other" },
+        .{ .key = "source_sha256", .old = "source_sha256: \"sha256-tree-v2:0", .new = "source_sha256: \"sha256-tree-v2:1" },
+        .{ .key = "prepared_sha256", .old = "prepared_sha256: \"sha256-tree-v2:0", .new = "prepared_sha256: \"sha256-tree-v2:1" },
+        .{ .key = "built", .old = "built: true", .new = "built: false" },
+        .{ .key = "edges", .old = "            tag: v1.0.0\n", .new = "" },
+        .{ .key = "from", .old = "root:app", .new = "root:other" },
+        .{ .key = "want", .old = "want: \"^1.0\"", .new = "want: \"^1.1\"" },
+        .{ .key = "request_sha256", .old = "request_sha256: \"0", .new = "request_sha256: \"1" },
+    };
+    for (edits) |edit| {
+        errdefer std.debug.print("lock key: {s}\n", .{edit.key});
+        const changed = try std.mem.replaceOwned(u8, a, sealed, edit.old, edit.new);
+        defer a.free(changed);
+        try std.testing.expect(!std.mem.eql(u8, sealed, changed));
+        const covered = !std.mem.eql(u8, edit.key, "provided_backends");
+        try std.testing.expectEqual(!covered, try Lock.proven(changed, &m));
+    }
+    inline for (.{ LOCK_V5_SECTION_KEYS, LOCK_V5_ENTRY_KEYS, LOCK_EDGE_KEYS, LOCK_PATCH_KEYS }) |keys| {
+        for (keys) |key| {
+            errdefer std.debug.print("lock key without a row: {s}\n", .{key});
+            try std.testing.expect(for (edits) |edit| {
+                if (std.mem.eql(u8, edit.key, key)) break true;
+            } else false);
+        }
     }
 }
 

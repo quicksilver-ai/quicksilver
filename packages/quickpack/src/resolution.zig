@@ -989,6 +989,8 @@ const ProofFixture = struct {
         try self.put("quickpack.yaml", "package:\n  name: another-project\n");
         try self.put("app/quickpack.yaml", YAML);
         try self.put("app/dep.yaml", "one\n");
+        // The section below is newer than the lock of each commit: `qpk lock` ran after it.
+        try self.put("app/quickpack.lock", "version: 5\nsections: {}\n");
 
         try self.lf.upsertSection(try manifest.LockSection.initCopy(gpa, "cpu/macos/arm64", "cpu", "macos", "arm64"));
         const sec = self.section();
