@@ -438,7 +438,7 @@ pub fn preflight(
         defer digest_out.deinit(a);
         if (digest_out == .match or digest_out == .not_built) {
             if (!e.isTransitive()) if (m.findDepConst(e.name)) |dep|
-                try fetcher.refuseChangedShim(a, io, "qpk: ", dep, pkg.fd);
+                try fetcher.refuseChangedShim(a, fsopen.CWD, "qpk: ", dep, pkg.fd);
         }
         switch (digest_out) {
             .match => if (!isBuiltFrom(if (rec_opt) |*r| r else null, e, inputs)) {

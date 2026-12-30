@@ -2048,7 +2048,7 @@ const VerifyCommand = struct {
             }
         }
         if (self.project) |m| if (!e.isTransitive()) if (m.findDepConst(e.name)) |dep|
-            try fetcher.refuseChangedShim(allocator, self.ctx.io, "qpk verify: FAIL ", dep, found.dir.fd);
+            try fetcher.refuseChangedShim(allocator, fsopen.CWD, "qpk verify: FAIL ", dep, found.dir.fd);
         std.debug.print("qpk verify: OK   {s}{s} ({s}", .{
             e.name,
             if (e.isTransitive()) " [transitive]" else "",
@@ -3079,6 +3079,14 @@ fn validatePublishPackage(
         }
         return error.LicenseCheckFailed;
     }
+    if (pst) |st| for (pub_entries) |*e| {
+        if (e.isTransitive()) continue;
+        const dep = m.findDepConst(e.name) orelse continue;
+        var opened_pkg = try st.openPackage(e.kind, e.name);
+        defer opened_pkg.deinit(allocator);
+        if (opened_pkg != .ok) return error.IoFailed;
+        try fetcher.refuseChangedShim(allocator, pkg_dir_h.fd, "qpk publish: ", dep, opened_pkg.ok.fd);
+    };
 
     const lic_s = std.mem.trim(u8, m.license orelse "", " \t\r\n");
     const is_official_repo = if (origin_slug) |s| trust.isOfficialRepoSlug(s) else false;

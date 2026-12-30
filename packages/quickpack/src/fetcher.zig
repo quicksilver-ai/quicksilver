@@ -5803,7 +5803,7 @@ pub fn installDepWithOptions(
         .recipe_path => |overlay_path| blk_rec: {
             // `dep_manifest.checkDeclaredByPackage` has refused a missing file with a message.
             if (options.declared_by_package) return FetchError.InvalidTransitiveManifest;
-            loaded_recipe_overlay = try loadProjectAdapter(allocator, io, overlay_path);
+            loaded_recipe_overlay = try loadProjectAdapter(allocator, fsopen.CWD, overlay_path);
             break :blk_rec &loaded_recipe_overlay.?;
         },
     };
@@ -5816,7 +5816,7 @@ pub fn installDepWithOptions(
         if (!options.declared_by_package) {
             var package_dir = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
             defer package_dir.close();
-            try refuseChangedShim(allocator, io, "qpk: ", dep, package_dir.fd);
+            try refuseChangedShim(allocator, fsopen.CWD, "qpk: ", dep, package_dir.fd);
         }
         resolved_adapter = options.lockedAdapter();
     } else if (closure_subdir) |sub| {
@@ -10693,9 +10693,9 @@ pub fn findRequiredWeightOwnerInModels(
 /// Where an install puts the file `shim:` of an adapter, in the folder of the package.
 const SHIM_DIR = ".quickpack-shim";
 
-/// Reads the adapter file `path` of the project.
-fn loadProjectAdapter(a: Allocator, io: std.Io, path: []const u8) FetchError!adapter.AdapterOverlay {
-    return adapter.AdapterOverlay.loadOverlayFile(a, io, path) catch |err| switch (err) {
+/// Reads the adapter file `path` of the project in the folder `project_fd`.
+fn loadProjectAdapter(a: Allocator, project_fd: fsopen.Fd, path: []const u8) FetchError!adapter.AdapterOverlay {
+    return adapter.AdapterOverlay.loadOverlayFileInDir(a, project_fd, path) catch |err| switch (err) {
         error.OutOfMemory => FetchError.OutOfMemory,
         error.GitMetadataPath => FetchError.GitMetadataPath,
         error.PathEscape => FetchError.PathEscape,
@@ -10705,25 +10705,26 @@ fn loadProjectAdapter(a: Allocator, io: std.Io, path: []const u8) FetchError!ada
 }
 
 /// The path of the shim that the project gives its own dependency `dep`, or null.
-fn projectShim(a: Allocator, io: std.Io, dep: *const manifest.DepSpec) FetchError!?[]u8 {
+fn projectShim(a: Allocator, project_fd: fsopen.Fd, dep: *const manifest.DepSpec) FetchError!?[]u8 {
     var loaded: ?adapter.AdapterOverlay = null;
     defer if (loaded) |*ov| ov.deinit(a);
     const overlay: *const adapter.AdapterOverlay = switch (dep.effectiveAdapter()) {
         .none => return null,
         .overlay => |ov| ov,
         .recipe_path => |path| blk: {
-            loaded = try loadProjectAdapter(a, io, path);
+            loaded = try loadProjectAdapter(a, project_fd, path);
             break :blk &loaded.?;
         },
     };
     return if (overlay.shim) |shim| try a.dupe(u8, shim) else null;
 }
 
-/// Refuses the package in `package_fd` if it was made with another shim than the project has now.
-/// The lock has one digest for all files of a package, so this compares with the copy in the
-/// package. `dep` is a dependency of the project itself; the shim of a package is part of its files.
-pub fn refuseChangedShim(a: Allocator, io: std.Io, prefix: []const u8, dep: *const manifest.DepSpec, package_fd: fsopen.Fd) FetchError!void {
-    const shim = try projectShim(a, io, dep) orelse return;
+/// Refuses the package in `package_fd` if it was made with another shim than the project in the
+/// folder `project_fd` has. The lock has one digest for all files of a package, so this compares
+/// with the copy in the package. `dep` is a dependency of the project itself; the shim of a
+/// package is part of its files.
+pub fn refuseChangedShim(a: Allocator, project_fd: fsopen.Fd, prefix: []const u8, dep: *const manifest.DepSpec, package_fd: fsopen.Fd) FetchError!void {
+    const shim = try projectShim(a, project_fd, dep) orelse return;
     defer a.free(shim);
     const copy = try std.fmt.allocPrint(a, SHIM_DIR ++ "/{s}", .{std.fs.path.basename(shim)});
     defer a.free(copy);
@@ -10735,7 +10736,7 @@ pub fn refuseChangedShim(a: Allocator, io: std.Io, prefix: []const u8, dep: *con
     };
     var used = found orelse return;
     defer used.deinit(a);
-    if (try patchsrc.verifyLockedPatch(a, fsopen.CWD, shim, &used.sha256) == .ok) return;
+    if (try patchsrc.verifyLockedPatch(a, project_fd, shim, &used.sha256) == .ok) return;
     std.debug.print(
         "{s}the adapter shim '{s}' of '{s}' changed after {s} was written; run `qpk install` to use the new file\n",
         .{ prefix, shim, dep.name, manifest.LOCK_FILE },
@@ -14049,18 +14050,14 @@ test "error-path: loadProjectAdapter, projectShim, refuseChangedShim" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
-    defer gpa.free(root);
     try tmp.dir.createDirPath(io, "pkg/" ++ SHIM_DIR);
     try tmp.dir.createDirPath(io, "other");
     try tmp.dir.writeFile(io, .{ .sub_path = "pkg/" ++ SHIM_DIR ++ "/s.c", .data = "one\n" });
+    // The project is not the current folder: both files are found in `project` only.
+    const project = tmp.dir.handle;
     try tmp.dir.writeFile(io, .{ .sub_path = "s.c", .data = "one\n" });
-    const file_text = try std.fmt.allocPrint(gpa, "adapter:\n  kind: overlay\n  shim: {s}/s.c\n", .{root});
-    defer gpa.free(file_text);
-    try tmp.dir.writeFile(io, .{ .sub_path = "adapter.yaml", .data = file_text });
-    const text = try std.fmt.allocPrint(gpa, "package:\n  name: app\nlibs:\n  dep:\n    source: path\n    path: ../dep\n    adapter: {s}/adapter.yaml\n", .{root});
-    defer gpa.free(text);
-    var m = try manifest.Manifest.parseFromYaml(gpa, text);
+    try tmp.dir.writeFile(io, .{ .sub_path = "adapter.yaml", .data = "adapter:\n  kind: overlay\n  shim: s.c\n" });
+    var m = try manifest.Manifest.parseFromYaml(gpa, "package:\n  name: app\nlibs:\n  dep:\n    source: path\n    path: ../dep\n    adapter: adapter.yaml\n");
     defer m.deinit();
     const dep = &m.deps.items[0];
     var pkg = try tmp.dir.openDir(io, "pkg", .{});
@@ -14069,23 +14066,23 @@ test "error-path: loadProjectAdapter, projectShim, refuseChangedShim" {
     defer other.close(io);
 
     const runs = try qsgate.run(struct {
-        fn body(a: Allocator, io_in: std.Io, d: *const manifest.DepSpec, fd: fsopen.Fd) !void {
-            var overlay = try loadProjectAdapter(a, io_in, d.adapter_recipe.?);
+        fn body(a: Allocator, project_fd: fsopen.Fd, d: *const manifest.DepSpec, fd: fsopen.Fd) !void {
+            var overlay = try loadProjectAdapter(a, project_fd, d.adapter_recipe.?);
             defer overlay.deinit(a);
-            const shim = (try projectShim(a, io_in, d)).?;
+            const shim = (try projectShim(a, project_fd, d)).?;
             defer a.free(shim);
             try std.testing.expectEqualStrings(overlay.shim.?, shim);
-            try refuseChangedShim(a, io_in, "qpk: ", d, fd);
+            try refuseChangedShim(a, project_fd, "qpk: ", d, fd);
         }
-    }.body, .{ io, dep, pkg.handle });
+    }.body, .{ project, dep, pkg.handle });
     try std.testing.expect(runs >= 2);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "s.c", .data = "two\n" });
-    try std.testing.expectError(FetchError.HashMismatch, refuseChangedShim(gpa, io, "qpk: ", dep, pkg.handle));
+    try std.testing.expectError(FetchError.HashMismatch, refuseChangedShim(gpa, project, "qpk: ", dep, pkg.handle));
     // A deleted shim is a changed one. A package that has no copy did not use it.
     try tmp.dir.deleteFile(io, "s.c");
-    try std.testing.expectError(FetchError.HashMismatch, refuseChangedShim(gpa, io, "qpk: ", dep, pkg.handle));
-    try refuseChangedShim(gpa, io, "qpk: ", dep, other.handle);
+    try std.testing.expectError(FetchError.HashMismatch, refuseChangedShim(gpa, project, "qpk: ", dep, pkg.handle));
+    try refuseChangedShim(gpa, project, "qpk: ", dep, other.handle);
 }
 
 test "error-path: computeHfPartialKey, regularFileSizeAt, unlinkFileIfExistsAt, sweepStaleHfPartialsForRepo, renameRelAt, downloadHfFileResumable, movePartialTreeToInstall" {
