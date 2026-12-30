@@ -48,7 +48,7 @@ const trust = @import("trust.zig");
 const project_init = @import("project_init.zig");
 
 const version = @import("version.zig");
-const SKILL_MD = @embedFile("quickpack_skill");
+const skills = @import("skills.zig");
 
 const CliEnv = struct {
     cfg: qsenv.Config,
@@ -4478,36 +4478,71 @@ fn cmdPatchRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     return runPatchOp(ctx, .remove, parsed);
 }
 
-fn cmdSkillPrint(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdSkillList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     _ = parsed;
-    try std.Io.File.stdout().writeStreamingAll(ctx.io, SKILL_MD);
+    const text = try skills.formatListAlloc(ctx.gpa);
+    defer ctx.gpa.free(text);
+    try std.Io.File.stdout().writeStreamingAll(ctx.io, text);
+}
+
+fn cmdSkillPrint(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const name = parsed.positional(0) orelse skills.DEFAULT_SKILL_NAME;
+    const skill = skills.lookup(name) orelse {
+        std.debug.print("qpk skill: unknown skill '{s}' (run `qpk skill list` to see available skills)\n", .{name});
+        return error.UnknownSkill;
+    };
+    try std.Io.File.stdout().writeStreamingAll(ctx.io, skill.content);
 }
 
 fn cmdSkillInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const gpa = ctx.gpa;
     const local = parsed.has("--local");
-    const dst_dir = if (local)
-        try gpa.dupe(u8, ".agents/skills/quickpack")
+    const install_all = parsed.has("--all");
+    const install_dev = parsed.has("--dev");
+
+    var sel = skills.selectForInstall(gpa, install_all, install_dev, parsed.positionals.items) catch |err| switch (err) {
+        error.ConflictingSelection => {
+            std.debug.print("qpk skill install: cannot combine `--all`/`--dev` with each other or with explicit skill names\n", .{});
+            return error.InvalidArgs;
+        },
+        error.UnknownSkill => {
+            for (parsed.positionals.items) |name| {
+                if (skills.lookup(name) == null) {
+                    std.debug.print("qpk skill: unknown skill '{s}' (run `qpk skill list` to see available skills)\n", .{name});
+                    break;
+                }
+            }
+            return error.UnknownSkill;
+        },
+        else => return err,
+    };
+    defer sel.deinit(gpa);
+
+    const base_dir = if (local)
+        try gpa.dupe(u8, ".agents/skills")
     else blk_h: {
         const home = ctx.cli_env.homeEnv().home orelse return error.MissingHome;
         if (home.len == 0) return error.MissingHome;
-        break :blk_h try std.fmt.allocPrint(gpa, "{s}/.agents/skills/quickpack", .{home});
+        break :blk_h try std.fmt.allocPrint(gpa, "{s}/.agents/skills", .{home});
     };
-    defer gpa.free(dst_dir);
-    const dst_file = try std.fmt.allocPrint(gpa, "{s}/SKILL.md", .{dst_dir});
-    defer gpa.free(dst_file);
-    if (local) {
-        try fsopen.replaceFile(gpa, fsopen.CWD, dst_file, SKILL_MD, .{
-            .source = .project,
-            .max_bytes = 0,
-        });
-    } else {
-        try fsopen.replaceFile(gpa, fsopen.CWD, dst_file, SKILL_MD, .{
-            .source = .typed,
-            .max_bytes = 0,
-        });
+    defer gpa.free(base_dir);
+
+    for (sel.items.items) |skill| {
+        const dst_file = try std.fmt.allocPrint(gpa, "{s}/{s}/SKILL.md", .{ base_dir, skill.name });
+        defer gpa.free(dst_file);
+        if (local) {
+            try fsopen.replaceFile(gpa, fsopen.CWD, dst_file, skill.content, .{
+                .source = .project,
+                .max_bytes = 0,
+            });
+        } else {
+            try fsopen.replaceFile(gpa, fsopen.CWD, dst_file, skill.content, .{
+                .source = .typed,
+                .max_bytes = 0,
+            });
+        }
+        std.debug.print("qpk: installed agent skill to {s}\n", .{dst_file});
     }
-    std.debug.print("qpk: installed agent skill to {s}\n", .{dst_file});
 }
 
 fn cmdClean(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
@@ -4771,6 +4806,7 @@ fn handlerFor(id: cli_args.CommandId) Handler {
         .notices => cmdNotices,
         .citations => cmdCitations,
         .publish => cmdPublish,
+        .skill_list => cmdSkillList,
         .skill_print => cmdSkillPrint,
         .skill_install => cmdSkillInstall,
         .list => cmdList,

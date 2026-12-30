@@ -4009,14 +4009,18 @@ def main():
             locked = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=project, env=env)
             assert locked.stderr.count(files_note) == 1, locked.stderr
             assert locked.stderr.count("under files:") == 1, locked.stderr
+            built = os.path.join(project, ".quickpack/libs/pkg-layout-both/built-by-project")
             if host == "a":
                 installed = run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=project, env=env)
                 assert installed.stderr.count(build_note) == 1, installed.stderr
                 assert "qpk lock --from-source" in installed.stderr, installed.stderr
-                slot = os.path.join(project, ".quickpack/libs/pkg-layout-both")
-                assert not os.path.exists(os.path.join(slot, "built-by-project")), "the build ran on a ready-built archive"
+                assert not os.path.exists(built), "the build ran on a ready-built archive"
             else:
-                assert build_note not in locked.stderr, locked.stderr
+                # No archive fits, so the package comes from its source and the build of the project runs.
+                run_cmd([qpk, "approve", "pkg-layout-both", "--endpoint", "cpu"], cwd=project, env=env)
+                installed = run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=project, env=env)
+                assert build_note not in locked.stderr + installed.stderr, installed.stderr
+                assert os.path.exists(built), "the build did not run on the source"
         print("PASS T23 (#2090): paths under files: that a release does not hold, and a build: that a ready-built archive does not run, are named")
 
         # ── T21 (#1844): 6-path source-archive exact-set-equality owner in --check and --apply ──

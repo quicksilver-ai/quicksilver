@@ -256,12 +256,12 @@ fn firstDifference(s: Allocator, text: []const u8, was: *const Manifest, name: [
 }
 
 /// The field `name` of the struct or union that `x` points to.
-fn fieldPtr(x: anytype, comptime name: []const u8) @TypeOf(&@field(x, name)) {
+pub fn fieldPtr(x: anytype, comptime name: []const u8) @TypeOf(&@field(x, name)) {
     return &@field(x, name);
 }
 
 /// Equal in every field. A new field of any of these types takes part without a change here.
-fn same(x: anytype, y: @TypeOf(x)) bool {
+pub fn same(x: anytype, y: @TypeOf(x)) bool {
     if (@TypeOf(x) == Allocator) return true;
     switch (@typeInfo(@TypeOf(x))) {
         .void => return true,

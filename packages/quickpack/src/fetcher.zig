@@ -3107,6 +3107,7 @@ fn readyBuiltSourceIdentity(
         );
         return FetchError.InvalidTransitiveManifest;
     }
+    try noteFilesNotInRelease(allocator, dep, src_tree);
 
     const sub = layout.closure_subdir orelse
         return LockIdentity.ofSourceTree(allocator, src_tree, src_digest, false, null);
@@ -4210,12 +4211,9 @@ pub const VerifiedCheckout = struct {
     dir: []u8,
     commit: []u8,
     own_files: ?[][]u8 = null,
-    moved: bool = false,
 
     pub fn deinit(self: *VerifiedCheckout, allocator: Allocator) void {
-        if (!self.moved) {
-            fsopen.deleteRelTreeBestEffort(allocator, self.dir);
-        }
+        fsopen.deleteRelTreeBestEffort(allocator, self.dir);
         allocator.free(self.dir);
         allocator.free(self.commit);
         if (self.own_files) |files| manifest.freePathList(allocator, files);
@@ -4627,10 +4625,12 @@ fn copyCheckoutSelection(
     return copySelection(allocator, io, verified.dir, install_rel, paths);
 }
 
-fn moveCheckoutInto(
+/// A copy, not a move: a process that git left running works in the folder of the clone, also after a
+/// rename, and would write into the package.
+fn copyWholeCheckout(
     allocator: Allocator,
     io: std.Io,
-    verified: *VerifiedCheckout,
+    verified: VerifiedCheckout,
     install_rel: []const u8,
 ) FetchError!void {
     const cwd = std.Io.Dir.cwd();
@@ -4638,12 +4638,12 @@ fn moveCheckoutInto(
         cwd.createDirPath(io, install_rel[0..slash]) catch return FetchError.IoFailed;
     }
     try deleteRelTreeFsopen(allocator, install_rel);
-    const src_z = try allocator.dupeSentinel(u8, verified.dir, 0);
-    defer allocator.free(src_z);
-    const dst_z = try allocator.dupeSentinel(u8, install_rel, 0);
-    defer allocator.free(dst_z);
-    fsopen.renameAtZ(fsopen.CWD, src_z, fsopen.CWD, dst_z) catch return FetchError.IoFailed;
-    verified.moved = true;
+    try admitTree(allocator, verified.dir);
+    try tools.runVoid(allocator, io, .copy_fs, .{
+        .copy_mode = .recursive_no_deref,
+        .copy_src = verified.dir,
+        .copy_dst = install_rel,
+    });
 }
 
 // Local and Git manifests select literal source paths. Keep the selected paths
@@ -5411,12 +5411,10 @@ pub fn installDepWithOptions(
                                         options.tool_env,
                                         null,
                                     );
-                                    try noteFilesNotInRelease(allocator, dep, src_extract);
                                     identity_opt = try readyBuiltSourceIdentity(allocator, io, src_extract, src_digest, install_rel, dep, sel);
                                 }
                                 computed_pre_digest = identity_opt.?.source();
                             } else {
-                                try noteFilesNotInRelease(allocator, dep, install_rel);
                                 var src_layout_res = try verifyExtractedReleaseSourceLayout(allocator, io, install_rel, dep, sel);
                                 errdefer src_layout_res.deinit(allocator);
                                 release_fetch.verifySourceReleaseTreeHasNoBinaries(allocator, install_rel, dep.name) catch |err| return switch (err) {
@@ -5424,6 +5422,7 @@ pub fn installDepWithOptions(
                                     release_fetch.Error.IoFailed => FetchError.IoFailed,
                                     else => FetchError.SecurityScanFailed,
                                 };
+                                try noteFilesNotInRelease(allocator, dep, install_rel);
                                 computed_pre_digest = extracted_digest;
                                 if (src_layout_res.closure_subdir) |cs| {
                                     if (dep.effectiveAdapter() != .none) {
@@ -5522,7 +5521,7 @@ pub fn installDepWithOptions(
                 } else if (dep.subdir) |sd| {
                     computed_pre_digest = try extractCheckoutSubdir(allocator, io, verified, sd, install_rel, dep.name);
                 } else {
-                    try moveCheckoutInto(allocator, io, &verified, install_rel);
+                    try copyWholeCheckout(allocator, io, verified, install_rel);
                 }
                 resolved_commit = try lowerHexAlloc(allocator, verified.commit);
                 resolved = try depNormalizedLocationAlloc(allocator, dep);
@@ -5964,7 +5963,11 @@ pub fn installDepWithOptions(
         const other_files = if (options.locked_prepared_sha256) |*locked| !std.mem.eql(u8, locked, &prepared) else false;
         const same_source = if (options.locked_source_sha256) |*locked| std.mem.eql(u8, locked, &pre_digest) else false;
         if (other_files and same_source) if (adapted_opt) |*ad| if (ad.shim) |shim| {
-            printChangedShim("qpk: ", shim, dep.name);
+            // Another qpk can also write other files for the same adapter, so this does not blame the shim alone.
+            std.debug.print(
+                "qpk: the adapter of '{s}', or its shim '{s}', does not give the files that {s} has; if you changed one of them, run `qpk install`\n",
+                .{ dep.name, shim, manifest.LOCK_FILE },
+            );
             return FetchError.HashMismatch;
         };
     }
@@ -10727,13 +10730,6 @@ fn projectShim(a: Allocator, io: std.Io, dep: *const manifest.DepSpec) FetchErro
     return if (overlay.shim) |shim| try a.dupe(u8, shim) else null;
 }
 
-fn printChangedShim(prefix: []const u8, shim: []const u8, dep_name: []const u8) void {
-    std.debug.print(
-        "{s}the adapter shim '{s}' of '{s}' changed after {s} was written; run `qpk install` to use the new file\n",
-        .{ prefix, shim, dep_name, manifest.LOCK_FILE },
-    );
-}
-
 /// Refuses the package in `package_fd` if it was made with another shim than the project has now.
 /// The lock has one digest for all files of a package, so this compares with the copy in the
 /// package. `dep` is a dependency of the project itself; the shim of a package is part of its files.
@@ -10751,7 +10747,10 @@ pub fn refuseChangedShim(a: Allocator, io: std.Io, prefix: []const u8, dep: *con
     var used = found orelse return;
     defer used.deinit(a);
     if (try patchsrc.verifyLockedPatch(a, fsopen.CWD, shim, &used.sha256) == .ok) return;
-    printChangedShim(prefix, shim, dep.name);
+    std.debug.print(
+        "{s}the adapter shim '{s}' of '{s}' changed after {s} was written; run `qpk install` to use the new file\n",
+        .{ prefix, shim, dep.name, manifest.LOCK_FILE },
+    );
     return FetchError.HashMismatch;
 }
 
@@ -11335,7 +11334,7 @@ pub fn installTransactional(
 
     try runtimeLibrariesEntries(allocator, stage, working_lock.entries.items, triple.os, io, null);
     try dropLeftoversAtTop(allocator, stage);
-    try verifySection(allocator, stage, working_lock.entries.items, triple.os, .{ .top_level = .refuse }, {});
+    try verifySection(allocator, stage, working_lock.entries.items, triple.os, .{ .top_level = .refuse, .cmd = "qpk" }, {});
     if (!options.lock_only and !options.report_skipped_builds) _ = printNotBuilt("qpk", working_lock.entries.items, &stage_receipt);
 
     // Remove any stale `.quickpack/THIRD_PARTY_NOTICES.md` or `.quickpack/CITATIONS.md`

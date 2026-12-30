@@ -207,7 +207,7 @@ pub const rows = [_]Row{
                 .remover = "none: lookup lock check error mapping",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/lookup.zig", .decl = "errorHint" },
+                .site = .{ .path = "packages/quickpack/src/lookup.zig", .decl = "errorHintFor" },
                 .name = "NotInstalled",
                 .count = 1,
                 .reason = "formats CLI hint for error.NotInstalled",
