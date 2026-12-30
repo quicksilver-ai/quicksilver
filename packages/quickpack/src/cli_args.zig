@@ -107,6 +107,10 @@ pub const CommandId = enum {
     key_list,
     key_show,
     key_export,
+    registry_group,
+    registry_orgs,
+    registry_show,
+    registry_history,
     script_shorthand,
 };
 
@@ -277,6 +281,33 @@ const KEY_SUBS = [_]Spec{
         .name = "export",
         .positionals = .{ .names = &.{"[name|path]"}, .min = 0, .max = 1 },
         .summary = "Print the public key as one line without a comment (default: the selected key)",
+    },
+};
+
+const JSON_FLAGS = [_]Flag{
+    .{ .name = "--json", .value = .none },
+};
+
+const REGISTRY_SUBS = [_]Spec{
+    .{
+        .id = .registry_orgs,
+        .name = "orgs",
+        .flags = &JSON_FLAGS,
+        .summary = "List the organizations with their number of repositories and members",
+    },
+    .{
+        .id = .registry_show,
+        .name = "show",
+        .flags = &JSON_FLAGS,
+        .positionals = .{ .names = &.{"<org>"}, .min = 1, .max = 1 },
+        .summary = "Print the repositories of an organization, and its members with their key fingerprints",
+    },
+    .{
+        .id = .registry_history,
+        .name = "history",
+        .flags = &JSON_FLAGS,
+        .positionals = .{ .names = &.{"<org>"}, .min = 1, .max = 1 },
+        .summary = "Print the last changes of an organization, the newest first",
     },
 };
 
@@ -610,6 +641,12 @@ pub const COMMANDS = [_]Spec{
         .name = "key",
         .summary = "Make, select and show your own keys for signed releases",
         .sub = &KEY_SUBS,
+    },
+    .{
+        .id = .registry_group,
+        .name = "registry",
+        .summary = "Show organizations on the package registry (qsrv.ai); a listing never makes a package trusted",
+        .sub = &REGISTRY_SUBS,
     },
     .{
         .id = .skill_group,

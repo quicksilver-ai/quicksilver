@@ -188,21 +188,52 @@ pub const Template = struct {
     files: []const ProjectFile,
 };
 
+/// The files that are the same for a model in every language.
+const MODEL_FILES = [_]ProjectFile{
+    .{ .path = "build.zig.zon", .text = @embedFile("templates/model-zig/build.zig.zon.tmpl") },
+    .{ .path = "model/config.json", .text = @embedFile("templates/model-zig/model/config.json.tmpl") },
+    .{ .path = "model/tokenizer.json", .text = @embedFile("templates/model-zig/model/tokenizer.json.tmpl") },
+    .{ .path = "model/chat_template.jinja", .text = @embedFile("templates/model-zig/model/chat_template.jinja.tmpl") },
+    .{ .path = "recipes/metal/default.yaml", .text = @embedFile("templates/model-zig/recipes/metal/default.yaml.tmpl") },
+};
+
+/// `MODEL_FILES`, and the Zig files that register and test a model in another language.
+const NATIVE_MODEL_FILES = MODEL_FILES ++ [_]ProjectFile{
+    .{ .path = "src/engine.zig", .text = @embedFile("templates/model-native/src/engine.zig.tmpl") },
+    .{ .path = "src/test.zig", .text = @embedFile("templates/model-native/src/test.zig.tmpl") },
+};
+
 pub const TEMPLATES = [_]Template{
     .{
         .name = "model-zig",
         .summary = "A model engine for qsrv, in Zig. It repeats the prompt until you add your model.",
-        .files = &.{
+        .files = &([_]ProjectFile{
             .{ .path = "build.zig", .text = @embedFile("templates/model-zig/build.zig.tmpl") },
-            .{ .path = "build.zig.zon", .text = @embedFile("templates/model-zig/build.zig.zon.tmpl") },
             .{ .path = "src/engine.zig", .text = @embedFile("templates/model-zig/src/engine.zig.tmpl") },
             .{ .path = "src/model.zig", .text = @embedFile("templates/model-zig/src/model.zig.tmpl") },
-            .{ .path = "model/config.json", .text = @embedFile("templates/model-zig/model/config.json.tmpl") },
-            .{ .path = "model/tokenizer.json", .text = @embedFile("templates/model-zig/model/tokenizer.json.tmpl") },
-            .{ .path = "model/chat_template.jinja", .text = @embedFile("templates/model-zig/model/chat_template.jinja.tmpl") },
-            .{ .path = "recipes/metal/default.yaml", .text = @embedFile("templates/model-zig/recipes/metal/default.yaml.tmpl") },
+        } ++ MODEL_FILES ++ [_]ProjectFile{
             .{ .path = manifest.MANIFEST_FILE, .text = @embedFile("templates/model-zig/quickpack.yaml.tmpl") },
-        },
+        }),
+    },
+    .{
+        .name = "model-c",
+        .summary = "The same model engine, in C.",
+        .files = &([_]ProjectFile{
+            .{ .path = "build.zig", .text = @embedFile("templates/model-c/build.zig.tmpl") },
+            .{ .path = "src/model.c", .text = @embedFile("templates/model-c/src/model.c.tmpl") },
+        } ++ NATIVE_MODEL_FILES ++ [_]ProjectFile{
+            .{ .path = manifest.MANIFEST_FILE, .text = @embedFile("templates/model-c/quickpack.yaml.tmpl") },
+        }),
+    },
+    .{
+        .name = "model-cpp",
+        .summary = "The same model engine, in C++.",
+        .files = &([_]ProjectFile{
+            .{ .path = "build.zig", .text = @embedFile("templates/model-cpp/build.zig.tmpl") },
+            .{ .path = "src/model.cpp", .text = @embedFile("templates/model-cpp/src/model.cpp.tmpl") },
+        } ++ NATIVE_MODEL_FILES ++ [_]ProjectFile{
+            .{ .path = manifest.MANIFEST_FILE, .text = @embedFile("templates/model-cpp/quickpack.yaml.tmpl") },
+        }),
     },
 };
 

@@ -6,6 +6,7 @@
 //! Philox-4x32-10 PRNG.
 
 const std = @import("std");
+const lifecycle = @import("qslifecycle");
 const abi = @import("engine_abi.zig");
 
 const Allocator = std.mem.Allocator;
@@ -520,8 +521,8 @@ pub fn sample(
     if (!abi.validateSampling(s).isOk()) return error.InvalidSampling;
     if (logits.len == 0) return error.EmptyLogits;
 
-    // Greedy fast path: temperature == 0 (negative/non-finite refused above).
-    if (s.temperature <= 0.0) {
+    // Greedy fast path (negative/non-finite temperatures are refused above).
+    if (lifecycle.isGreedyTemperature(s.temperature)) {
         return argmaxDeterministic(logits);
     }
 
@@ -594,8 +595,7 @@ pub const SpecVerifyOutcome = struct {
 /// mutable so penalties/bias can be applied once with the prefix history), writing the accepted
 /// prefix plus the final corrected/bonus token into `out_tokens[0..emitted]`.
 ///
-/// Uses a single sample-and-compare loop over `sampleShaped` for both greedy (`temperature == 0`)
-/// and stochastic (`temperature > 0`) decoding: draws `x` from the served target distribution at
+/// Uses a single sample-and-compare loop over `sampleShaped` for both greedy and stochastic decoding: draws `x` from the served target distribution at
 /// position `i`, emits `x`, accepts and records `x` in the intra-round history if `x == draft_tokens[i]`,
 /// or stops immediately on mismatch. After `k` accepts, samples one bonus token from row `k`.
 /// The round also ends right after it emits `stop_after` (`abi.no_token` = none). So `rng` advances
@@ -1093,6 +1093,38 @@ test "sampler: repetition loop detector catches periodic cycles and ignores non-
     try std.testing.expect(!isEos(&.{}, 151645));
 }
 
+test "sampler (#2090): a temperature below 0.01 is greedy, also in speculative verify" {
+    const a = std.testing.allocator;
+    var scratch: SamplerScratch = .{};
+    defer scratch.deinit(a);
+    const hist: TokenHistory = .{};
+    const row = [_]f32{ 1.0, 0.999 };
+
+    for ([_]f32{ 0.005, 0.0099 }) |temperature| {
+        for ([_]abi.Sampling{
+            .{ .temperature = temperature },
+            .{ .temperature = temperature, .top_k = 2, .top_p = 0.99, .min_p = 0.01 },
+        }) |cfg| {
+            var rng = Philox4x32.init(0x2090);
+            for (0..64) |_| {
+                try std.testing.expectEqual(0, try sample(a, &row, cfg, &rng, &scratch));
+
+                var r0 = row;
+                var r1 = row;
+                var out: [2]u32 = undefined;
+                const res = try verifySpeculative(a, &.{0}, &.{ &r0, &r1 }, cfg, &hist, &rng, &scratch, &out, abi.no_token);
+                try std.testing.expectEqualSlices(u32, &.{ 0, 0 }, out[0..res.emitted]);
+            }
+        }
+    }
+
+    // 0.01 itself samples.
+    var rng = Philox4x32.init(0x2090);
+    var seen = [_]bool{ false, false };
+    for (0..64) |_| seen[try sample(a, &row, .{ .temperature = 0.01 }, &rng, &scratch)] = true;
+    try std.testing.expectEqual([_]bool{ true, true }, seen);
+}
+
 test "sampler (#471): tiny positive temperatures converge to argmax across fast, filtered, and speculative paths" {
     var scratch: SamplerScratch = .{};
     defer scratch.deinit(std.testing.allocator);
@@ -1165,12 +1197,12 @@ test "sampler (#471): tiny positive temperatures converge to argmax across fast,
         }
     }
 
-    // 3. Argmax in the middle (positive and all-negative) plus extreme floatMax / floatTrueMin.
-    {
+    // 3. Argmax in the middle (positive and all-negative) plus extreme floatMax, at floatTrueMin and at 0.01, the lowest
+    // temperature that samples (floatMax / 0.01 overflows f32).
+    for ([_]f32{ std.math.floatTrueMin(f32), 0.01 }) |tiny_t| {
         const mid_pos = [_]f32{ 0.5, 2.0, 1.0 };
         const mid_neg = [_]f32{ -3.0, -1.0, -2.0 };
         const extreme = [_]f32{ -std.math.floatMax(f32), std.math.floatMax(f32), 0.0 };
-        const tiny_t = std.math.floatTrueMin(f32);
         const cfgs = [_]abi.Sampling{
             .{ .temperature = tiny_t },
             .{ .temperature = tiny_t, .top_k = 3 },
@@ -1196,15 +1228,20 @@ test "sampler (#471): tiny positive temperatures converge to argmax across fast,
         );
     }
 
-    // 5. Exact argmax tie at tiny temperature samples uniformly over tied winners and never emits losers.
+    // 5. Exact argmax tie: below 0.01 the lowest id wins; at 0.01 the winners share the draws and losers never appear.
     {
         const tied = [_]f32{ 1.0, 2.0, 2.0, 0.5 };
         for ([_]abi.Sampling{
-            .{ .temperature = 1e-45 },
-            .{ .temperature = 1e-45, .top_k = 4 },
-            .{ .temperature = 1e-45, .min_p = 0.1 },
+            .{ .temperature = 0.01 },
+            .{ .temperature = 0.01, .top_k = 4 },
+            .{ .temperature = 0.01, .min_p = 0.1 },
         }) |cfg| {
             var rng = Philox4x32.init(0x471_0007);
+            var greedy = cfg;
+            greedy.temperature = 1e-45;
+            for (0..64) |_| {
+                try std.testing.expectEqual(1, try sample(std.testing.allocator, &tied, greedy, &rng, &scratch));
+            }
             var seen1 = false;
             var seen2 = false;
             for (0..64) |_| {

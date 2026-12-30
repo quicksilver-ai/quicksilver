@@ -66,7 +66,7 @@ All of them are in [src/qsenv.zig](src/qsenv.zig).
 | Name | What it does |
 | --- | --- |
 | `TABLE` | One row per variable: name, kind, limits, default, and the programs that read it. |
-| `Config` | The variables of one program, read once. `get(.name)` returns the value with its own type. For a variable of another program, it returns the default, even if the variable is set. |
+| `Config` | The variables of one program, read once. `get(.name)` returns the value with its own type. For a variable that the program of the `Config` does not read, it panics. |
 | `Config.initForImageFromEnv` | Reads only the variables of one program, such as `.qpk` or `.qsrv`. |
 | `Config.withOverride` | Returns a copy with one value changed, for tests. |
 | `ParseDiagnostic` | The variable, its value and the expected form after a refusal. |

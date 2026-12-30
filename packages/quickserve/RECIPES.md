@@ -96,7 +96,7 @@ To see all values and features of your computer, [build `quickdevice`](../quickd
 | `memory_budget_mb` | The memory limit, in MiB. If the limit of the device is known, `qsrv` lowers a higher value to it. |
 | `weight` | The name of an installed weight pack. `qsrv` loads it if you do not pass `--model`. |
 | `engine_options` | Options of the engine itself. `qsrv recipe help` lists them. |
-| `defaults` | Sampling values for requests that do not send their own: `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty` and `repetition_penalty`. |
+| `defaults` | Sampling values for requests that do not send their own: `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty` and `repetition_penalty`. With a `temperature` below 0.01, `qsrv`'s own sampler always takes the most likely token. |
 
 `qsrv` refuses every other key. The host, the port, the API key and the engine are not recipe settings. Pass them as command options.
 

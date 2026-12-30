@@ -106,7 +106,7 @@ In a project, `qpk add` only downloads. If a package has a build command, run `q
 | Command | What it does |
 | --- | --- |
 | `qpk init [name]` | Sets up a project in the current folder (`quickpack.yaml`, `.gitignore`, `.quickpack/`); defaults `name` to the folder name. If something is in the way, it writes nothing. If a write fails later, it prints the command that finishes the project. |
-| `qpk init --template model-zig [name]` | Also creates a small model engine that `qsrv` can serve, and prints the two commands that build and start it. `qpk init --list-templates` lists the templates. |
+| `qpk init --template model-zig [name]` | Also creates a small model engine that `qsrv` can serve (`model-c` and `model-cpp` do the same in C and C++), and prints the two commands that build and start it. `qpk init --list-templates` lists the templates. |
 | `qpk add <what>`, `qpk remove <name>` | Changes the list in `quickpack.yaml`. In a folder without this file, it changes [the packages of your user](#install-for-your-user). |
 | `qpk lock` | Writes a new lock and downloads the packages. Run it after you edit `quickpack.yaml` by hand. Run `qpk install` afterwards to build them. |
 | `qpk install` | Installs and builds what the lock names, without optional weights. A Git branch, tag or range that the lock does not name stops it with `UnboundEdge`. Run `qpk lock` first. |
@@ -124,6 +124,7 @@ In a project, `qpk add` only downloads. If a package has a build command, run `q
 | `qpk config get\|set\|unset\|list` | Sets the SSH key that signs your releases (`publish.signing_key`) and whether to sign by default (`publish.sign`). [Signing](../../docs/QUICKPACK-AUTHORING.md#sign-your-releases) has the steps. |
 | `qpk key generate\|select\|list\|show\|export` | Makes a key for signed releases, selects the one that signs, and prints fingerprints and public keys. It never replaces a key. |
 | `qpk trust add\|list\|remove` | Manages the SSH keys of other publishers that you trust. Compare a key's `SHA256:` fingerprint with one from another source before you add it. |
+| `qpk registry orgs`, `qpk registry show <org>`, `qpk registry history <org>` | Shows the organizations on [qsrv.ai](https://qsrv.ai), their repositories and members, and the last changes. `--json` prints JSON. A listing does not make a package trusted. |
 | `qpk rollback` | Goes back to the previous install, without a network. |
 
 Zig programs can read an installed project with the module `quickpack_lookup` ([src/lookup.zig](src/lookup.zig)). It only reads. `qsrv` uses it.
@@ -211,7 +212,7 @@ In CI, pass the fingerprint from the publisher's own channel on every `qpk` comm
 qpk install --frozen --trust-publisher <publisher>=SHA256:<base64>
 ```
 
-`qpk add`, `lock`, `update`, `install`, `approve` and `remove` accept this flag. `qpk` does not save it. You can give the flag more than once for one publisher, for example while it changes its key. `qpk` then accepts a release signed with any of these keys. `qpk` ignores the flag for a publisher that is already in your trusted keys file. With the flag, `qpk` stops if the release has no signature or another key, or if `ssh-keygen` is missing.
+`qpk add`, `lock`, `update`, `install`, `approve`, `remove` and `uninstall` accept this flag. `qpk` does not save it. You can give the flag more than once for one publisher, for example while it changes its key. `qpk` then accepts a release signed with any of these keys. `qpk` ignores the flag for a publisher that is already in your trusted keys file. With the flag, `qpk` stops if the release has no signature or another key, or if `ssh-keygen` is missing.
 
 The other way is to save the key once on each computer. A CI job that starts with an empty home folder must do this at the start of each job. Get the key line from the publisher's own channel:
 
