@@ -587,7 +587,7 @@ pub const BuildCommandView = union(enum) {
         "libc",  "std",       "targets",   "version",   "zen",  "help",
     };
 
-    /// Feeds the command into the single `command` slot of `qpk-build-v4` (#1274).
+    /// Feeds the command into the single `command` slot of the build key (#1274).
     /// - `.shell`: hashed identically to legacy `hashField(h, cmd)` (zero permit churn).
     /// - `.exec`: domain-tagged `"argv\x00"` + length-framed args inside one length-prefixed
     ///   slot so `["a b"]`, `["a", "b"]`, and shell `"a b"` can never collide.

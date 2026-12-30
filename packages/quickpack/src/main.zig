@@ -1052,7 +1052,7 @@ fn runInstallWithGen(
         sort_lists = fm.sort_lists;
         effective_run_builds = fm.builds;
         try release_fetch.checkSectionArchiveFlags(fm.section, opts.from_source);
-        const replay = try resolution.preflight(
+        var replay = try resolution.preflight(
             io,
             &lf,
             fm.section,
@@ -1062,6 +1062,9 @@ fn runInstallWithGen(
             offline,
             if (offline and !opts.local_only) ctx.cli_env.homeEnv() else null,
         );
+        if (replay == .warm and !opts.rebuild) {
+            replay = try resolution.replayOnThisMachine(allocator, io, fm.section, ctx.cli_env.toolEnv(), ctx.cli_env.homeEnv(), effective_run_builds and !offline);
+        }
         if (frozen and !offline) {
             try fetcher.verifyFrozenSectionReleasePins(
                 allocator,
@@ -1989,6 +1992,7 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .project = if (m_opt) |*m| m else null,
         .triple = triple,
     };
+    defer own.deinit();
     try fetcher.verifySection(allocator, manifest.STORE_DIR, active_sec.entries.items, active_sec.os, .{
         .cmd = "qpk verify",
         .section = active_sec.key,
@@ -2009,8 +2013,14 @@ const VerifyCommand = struct {
     project: ?*const manifest.Manifest,
     triple: manifest.TargetTriple,
     /// The build inputs of the package that is checked now; null if it is not built.
-    inputs: ?[64]u8 = null,
+    inputs: ?@import("approval.zig").Inputs = null,
+    /// What the machine gives a build now; read for the first package that was built.
+    machine: ?@import("approval.zig").Machine = null,
     ok: usize = 0,
+
+    fn deinit(self: *VerifyCommand) void {
+        if (self.machine) |*m| m.deinit(self.ctx.gpa);
+    }
 
     pub fn beforeDigest(self: *VerifyCommand, st: *const store.Store, e: *const manifest.LockEntry, dir: *const store.Dir) !void {
         const resolution = @import("resolution.zig");
@@ -2029,6 +2039,15 @@ const VerifyCommand = struct {
         if (!resolution.isBuiltFrom(found.receipt, e, self.inputs)) {
             std.debug.print("qpk verify: FAIL {s} was built with another build command; run `qpk install`\n", .{e.name});
             return error.NotBuilt;
+        }
+        if (self.inputs != null) {
+            if (self.machine == null) {
+                self.machine = try resolution.machineNow(allocator, self.ctx.io, self.ctx.cli_env.toolEnv(), self.ctx.cli_env.homeEnv());
+            }
+            switch (resolution.machineState(found.receipt, e, &self.machine.?)) {
+                .same, .unknown => {},
+                .changed => |change| resolution.printMachineNote("qpk verify", e.name, change),
+            }
         }
         // Verify every locked patch file bit-for-bit through the single patchsrc owner.
         // Missing, unreadable, symlinked, oversize, and tampered patches all produce one

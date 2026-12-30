@@ -75,6 +75,7 @@ pub const FetchError = error{
     UnsignedPublisherSource,
     ZigToolchainMissing,
     ZigVersionMismatch,
+    XcodeMissing,
     UnpinnedDependency,
     UnpinnedLockEntry,
     UnboundEdge,
@@ -1202,7 +1203,9 @@ pub const InstallOptions = struct {
     target_triple: manifest.TargetTriple,
     /// Canonical sorted backends declared by `quickpack.yaml` (written to Lock v4 `provided_backends`).
     provided_backends: []const []const u8 = &.{},
-    /// Active Lock v4 section key bound into `qpk-build-v4` permits.
+    /// What the machine gives a build. `installTransactional` has one for all packages.
+    machine: ?*@import("resolution.zig").MachineSource = null,
+    /// Active Lock v4 section key bound into the build permits.
     section_key: ?[]const u8 = null,
     /// Expected Lock v4 section key enforced on frozen installs.
     expected_section_key: ?[]const u8 = null,
@@ -1302,6 +1305,10 @@ pub const InstallOptions = struct {
         return if (self.locked_entry) |e| e.adapter else null;
     }
 };
+
+fn machineErr(err: anyerror) FetchError {
+    return if (err == error.OutOfMemory) FetchError.OutOfMemory else FetchError.IoFailed;
+}
 
 fn parentDirOf(path: []const u8) []const u8 {
     if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| {
@@ -6072,6 +6079,8 @@ pub fn installDepWithOptions(
     const effective_run_dep_build = options.run_builds and !skip_build_prebuilt;
     const ran_build = effective_build != null and effective_run_dep_build;
     var computed_build_key: ?[64]u8 = null;
+    var key_machine: approval.Machine = .{};
+    defer key_machine.deinit(allocator);
     var built_hit_digest: ?[64]u8 = null;
     if (effective_build == null and !skip_build_prebuilt) {
         const slot_name = options.build_name orelse options.store_name orelse dep.name;
@@ -6116,8 +6125,11 @@ pub fn installDepWithOptions(
         );
         defer allocator.free(fallback_sec);
         const sec_key = options.section_key orelse fallback_sec;
-        // Single build-key owner (#1271 + #1272 + #1274): exact `qpk-build-v4` digest.
-        const token = approval.digestCommand(options.build_path, slot_name, bcmd, &pre_digest, &prepared, &id, active_endpoint, sec_key, overlay_ptr, applied_patches.items);
+        // Single build-key owner (#1271 + #1272 + #1274).
+        if (!skip_build_prebuilt) if (options.machine) |source| {
+            key_machine = source.forPackage(allocator, dep.kind, slot_name) catch |err| return machineErr(err);
+        };
+        const token = approval.digestCommand(options.build_path, slot_name, bcmd, &pre_digest, &prepared, &id, active_endpoint, sec_key, overlay_ptr, applied_patches.items, &key_machine);
         computed_build_key = token;
 
         if (options.request != null or (options.enforce_approval and effective_run_dep_build)) {
@@ -6194,6 +6206,15 @@ pub fn installDepWithOptions(
                         std.debug.print("qpk: unavailable object sha256={s} for {s}\n", .{ &token, slot_name });
                     }
                     return FetchError.StoreMiss;
+                }
+                if (options.machine) |source| {
+                    if (source.goneXcode() catch |err| return machineErr(err)) |xcode| {
+                        std.debug.print(
+                            "qpk: '{s}' must be built, but the Xcode of this project's builds is gone (it was: {f}); install Xcode or the Command Line Tools, or let DEVELOPER_DIR name its folder, then run the command again\n",
+                            .{ slot_name, manifest.ScreenText{ .text = xcode } },
+                        );
+                        return FetchError.XcodeMissing;
+                    }
                 }
                 if (bcmd.usesZig()) {
                     const fb_bin = try home_env_mod.commandBinDirOptional(allocator, options.home_env);
@@ -6366,7 +6387,7 @@ pub fn installDepWithOptions(
             break :blk_pub local_digest;
         };
         if (options.stage_receipt) |rec| {
-            try rec.upsert(dep.kind, slot_name, bkey, prepared, built_digest);
+            try rec.upsert(dep.kind, slot_name, bkey, prepared, built_digest, &key_machine);
         }
     } else if (skip_build_prebuilt and prebuilt_asset_name != null and prebuilt_asset_sha256 != null) {
         if (options.stage_receipt) |rec| {
@@ -7520,6 +7541,7 @@ const GraphResolver = struct {
             .tool_env = self.options.tool_env,
             .home_env = self.options.home_env,
             .build_path = self.options.build_path,
+            .machine = self.options.machine,
             .git_listings = self.gitListings(),
             .hf_revisions = self.hfRevisions(),
             .release_listings = self.releaseListings(),
@@ -7961,6 +7983,7 @@ const GraphResolver = struct {
                     .tool_env = self.options.tool_env,
                     .home_env = self.options.home_env,
                     .build_path = self.options.build_path,
+                    .machine = self.options.machine,
                     .git_listings = self.gitListings(),
                     .hf_revisions = self.hfRevisions(),
                     .release_listings = self.releaseListings(),
@@ -8379,7 +8402,7 @@ const GraphResolver = struct {
                                 re.prebuilt_sha256.?,
                             );
                         } else if (re.build_mode != .prebuilt) {
-                            try dst_rec.upsert(node.kind, slot_name, re.build_key, re.prepared_sha256, re.built_tree_sha256);
+                            try dst_rec.upsert(node.kind, slot_name, re.build_key, re.prepared_sha256, re.built_tree_sha256, if (re.machine) |*own| own else null);
                         }
                     }
                 }
@@ -11154,6 +11177,22 @@ pub fn installTransactional(
     opts.reuse_builds = !options.lock_only and options.request == null and !options.report_skipped_builds;
     opts.global_store = if (gs_opt) |*gs| gs else null;
     opts.stage_receipt = &stage_receipt;
+    var machine: @import("resolution.zig").MachineSource = .{
+        .a = allocator,
+        .io = io,
+        .tool_env = options.tool_env,
+        .home_env = options.home_env,
+        .installed = blk_rec: {
+            // `qpk lock` builds nothing and looks up no build, so a damaged receipt does not stop it.
+            if (options.lock_only) break :blk_rec receipt_mod.Receipt.init(allocator);
+            var opened_live = try store.Store.openOptional(a, ".", .live);
+            defer opened_live.deinit(a);
+            if (opened_live != .ok) break :blk_rec receipt_mod.Receipt.init(allocator);
+            break :blk_rec try receipt_mod.Receipt.readOptionalFromStoreFd(allocator, opened_live.ok.fd);
+        },
+    };
+    defer machine.deinit();
+    if (!options.lock_only) opts.machine = &machine;
     opts.clone_mode_reported = &clone_mode_reported;
     opts.rebuilt_refreshes = &rebuilt_refreshes;
     if (shared_publishers) |*p| opts.publishers = p;
@@ -13825,7 +13864,7 @@ test "error-path: acceptedBuiltLibraryAlloc, trustAcceptedNativeFiles" {
     {
         var rec = receipt_mod.Receipt.init(gpa);
         defer rec.deinit();
-        try rec.upsert(.lib, "made", @splat('b'), prepared, try sha256Path(gpa, made_path));
+        try rec.upsert(.lib, "made", @splat('b'), prepared, try sha256Path(gpa, made_path), &.{});
         try rec.upsertPrebuilt(.lib, "ready", @splat('b'), prepared, try sha256Path(gpa, ready_path), "ready.tar.gz", @splat('c'));
         const text = try rec.serialize(gpa);
         defer gpa.free(text);

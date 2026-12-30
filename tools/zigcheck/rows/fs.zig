@@ -1205,6 +1205,13 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/zig_preflight.zig", .decl = "programSha256" },
+                .name = "typed",
+                .count = 1,
+                .reason = "the user's own zig and clang, resolved from PATH and DEVELOPER_DIR, hashed for the build key",
+                .remover = "none: audited typed source",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "writeNoticesFile" },
                 .name = "typed",
                 .count = 1,

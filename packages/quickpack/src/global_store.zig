@@ -8,7 +8,7 @@
 //!   large temporary folders of `TempFolder`.
 //! - `src/<prepared_sha256>/`: immutable read-only source entries (`tree/` + `marker`).
 //! - `built/<build_key>/`: immutable read-only built entries (`tree/` + `marker`), where
-//!   `build_key` is the exact `qpk-build-v4` digest from `approval.zig`.
+//!   `build_key` is the exact build key from `approval.zig`.
 //!
 //! Path-isolation invariant: no `$QUICKPACK_HOME/store/...` path is ever written to
 //! `quickpack.lock`, `quickpack.yaml`, `qpk run` environment, or `qpk path` output.

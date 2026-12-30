@@ -9592,7 +9592,7 @@ test "#953: dep target: refused, triple-only Lock v4 sections, earlier-v4 policy
     try std.testing.expectEqual(@as(usize, 2), rw_lf.earlier_v4_dropped_sections);
     try std.testing.expectEqual(@as(usize, 2), rw_lf.earlier_v4_dropped_triples.items.len);
 
-    // 6. Build permit qpk-build-v4 binds triple section_key + identity + build_cmd (user-global across projects, #1271).
+    // 6. The build permit binds triple section_key + identity + build_cmd (user-global across projects, #1271).
     const no_patches: []const manifest.LockedPatch = &.{};
     const no_overlay: ?*const adapter.AdapterOverlay = null;
     const p1 = approval.digest("/usr/bin:/bin", "pkg", "zig build", "src1", "prep1", "id-commit-1", "metal", "metal/macos/arm64", no_overlay, no_patches);
@@ -12839,7 +12839,7 @@ test "#1398: preflight mixed-section guard and installDepWithOptions offline gua
     );
 }
 
-test "quickpack (#1274): resolveBuildCommand precedence, argv vs shell, per-OS maps, and qpk-build-v4 hashing" {
+test "quickpack (#1274): resolveBuildCommand precedence, argv vs shell, per-OS maps, and build key hashing" {
     const a = std.testing.allocator;
     const approval = @import("approval.zig");
     const cli_args = @import("cli_args.zig");
@@ -12918,13 +12918,13 @@ test "quickpack (#1274): resolveBuildCommand precedence, argv vs shell, per-OS m
     try std.testing.expect(manifest.resolveBuildCommand(.{ .mode = .local, .pkg = &rt, .endpoint = "metal", .target_os = "macos" }).?.eql(.{ .exec = &.{ "zig", "build", "-Dmetal" } }));
     try std.testing.expect(manifest.resolveBuildCommand(.{ .mode = .local, .pkg = &rt, .endpoint = "cpu", .target_os = "linux" }).?.eql(.{ .shell = "make -j4 linux" }));
 
-    // 4. Domain-tagged qpk-build-v4 hashing: shell matches legacy digest; argv never collides with shell or differently-split argv.
+    // 4. Domain-tagged build key: shell matches legacy digest; argv never collides with shell or differently-split argv.
     const no_ov: ?*const adapter.AdapterOverlay = null;
     const no_patches: []const manifest.LockedPatch = &.{};
     const d_legacy = approval.digest("/usr/bin:/bin", "p", "a b", "s", "p", "i", "cpu", "cpu/linux/x86_64", no_ov, no_patches);
-    const d_shell = approval.digestCommand("/usr/bin:/bin", "p", .{ .shell = "a b" }, "s", "p", "i", "cpu", "cpu/linux/x86_64", no_ov, no_patches);
-    const d_argv_1 = approval.digestCommand("/usr/bin:/bin", "p", .{ .exec = &.{"a b"} }, "s", "p", "i", "cpu", "cpu/linux/x86_64", no_ov, no_patches);
-    const d_argv_2 = approval.digestCommand("/usr/bin:/bin", "p", .{ .exec = &.{ "a", "b" } }, "s", "p", "i", "cpu", "cpu/linux/x86_64", no_ov, no_patches);
+    const d_shell = approval.digestCommand("/usr/bin:/bin", "p", .{ .shell = "a b" }, "s", "p", "i", "cpu", "cpu/linux/x86_64", no_ov, no_patches, &.{});
+    const d_argv_1 = approval.digestCommand("/usr/bin:/bin", "p", .{ .exec = &.{"a b"} }, "s", "p", "i", "cpu", "cpu/linux/x86_64", no_ov, no_patches, &.{});
+    const d_argv_2 = approval.digestCommand("/usr/bin:/bin", "p", .{ .exec = &.{ "a", "b" } }, "s", "p", "i", "cpu", "cpu/linux/x86_64", no_ov, no_patches, &.{});
     try std.testing.expectEqualSlices(u8, &d_legacy, &d_shell);
     try std.testing.expect(!std.mem.eql(u8, &d_shell, &d_argv_1));
     try std.testing.expect(!std.mem.eql(u8, &d_shell, &d_argv_2));
