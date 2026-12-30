@@ -797,4 +797,34 @@ test "quickstream.vram_pool: VramSlabPool LRU eviction, pin protection, group re
     }
     try std.testing.expect(pool.isGroupFullyResident(0));
     try std.testing.expectError(error.InvalidConfig, pool.setStickyPrefix(8));
+
+    // Self-healing sticky prefix after global-LRU decode scrambles slots 0..3.
+    try pool.setStickyPrefix(0);
+    // Evict slots 0..3 via global LRU decode misses.
+    for (8..12) |lid| _ = try pool.acquireOrEvict(@intCast(lid));
+    try std.testing.expect(!pool.isGroupFullyResident(0));
+    var restored_slots: usize = 0;
+    for (0..4) |s| {
+        if (try pool.restoreSlot1to1(@intCast(s))) restored_slots += 1;
+    }
+    try std.testing.expect(restored_slots > 0);
+    try std.testing.expect(pool.isGroupFullyResident(0));
+    for (0..4) |s| {
+        try std.testing.expectEqual(@as(?u32, @intCast(s)), pool.lookup(@intCast(s)));
+    }
+
+    // Contiguous group assignment into evictable window keeps pool & LRU 100% coherent.
+    try pool.setStickyPrefix(4);
+    try pool.assignContiguousGroup(3, 4); // map group 3 (slabs 12..15) into slots 4..7
+    try std.testing.expect(pool.isGroupFullyResident(0));
+    try std.testing.expect(pool.isGroupFullyResident(3));
+    for (0..4) |i| {
+        try std.testing.expectEqual(@as(?u32, @intCast(4 + i)), pool.lookup(@intCast(12 + i)));
+    }
+    // Switching back to global LRU decode immediately hits group 3 and evicts cleanly without corruption.
+    try pool.setStickyPrefix(0);
+    switch (try pool.acquireOrEvict(12)) {
+        .hit => |s| try std.testing.expectEqual(@as(u32, 4), s),
+        .miss_promote => return error.TestUnexpectedResult,
+    }
 }
