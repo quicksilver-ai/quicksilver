@@ -154,7 +154,7 @@ pub fn askRegistry(a: Allocator, io: std.Io, configured_url: ?[]const u8, name: 
     defer a.free(base);
     const path = try std.mem.concat(a, u8, &.{ "/api/packages/", name });
     defer a.free(path);
-    var response = try registry.get(a, io, base, path, tool_env);
+    var response = try registry.request(a, io, base, path, null, tool_env);
     defer response.deinit(a);
     var answer = parseAnswer(a, response.status, name, response.body) catch |err| {
         if (err == error.MalformedResponse) {
