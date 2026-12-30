@@ -212,6 +212,15 @@ class Inputs(unittest.TestCase):
                           "--sha256", hashlib.sha256(archive.read_bytes()).hexdigest())
                 self.call("add", f"{url}/math/data.txt#sha256={'0'*64}", "--name", "wrong", reject=True)
                 self.assertNotIn("wrong", (self.project/"quickpack.yaml").read_text())
+                # The install that `qpk patch` names works for a URL too, with the patch and without it.
+                patch = self.project/"patches/archive/data.txt"
+                self.call("patch", "edit", "archive", "data.txt")
+                patch.write_bytes(data+b"patched\n")
+                self.call("install", "archive")
+                self.assertEqual((self.project/self.call("path", "archive")/"data.txt").read_bytes(), data+b"patched\n")
+                self.call("verify")
+                self.call("patch", "remove", "archive", "patches/archive/data.txt")
+                self.call("install", "archive")
             finally:
                 server.shutdown()
                 thread.join()

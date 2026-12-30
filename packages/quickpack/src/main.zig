@@ -4495,7 +4495,7 @@ fn runPatchOp(ctx: *Ctx, op: patch_command.Op, parsed: *const cli_args.Parsed) a
         try fetcher.checkpoint("enospc:manifest-write");
         try manifest_edit.write(ctx.gpa, &gen, proposed, &manifest_renamed);
         try fetcher.checkpoint("fail:manifest-post-rename-sync");
-        std.debug.print("Updated quickpack.yaml. Reinstall {s} to refresh quickpack.lock.\n", .{dep});
+        std.debug.print("Updated quickpack.yaml. Run {f} to install the change and write it to quickpack.lock.\n", .{process_scope.here(&.{.{ .id = .install, .args = &.{dep} }})});
     }
 }
 

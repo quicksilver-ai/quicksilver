@@ -64,7 +64,6 @@ pub const quickpack = [_]root.Site{
     .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "copyCheckoutSelection" },
     .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "copySelection" },
     .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "copyWholeCheckout" },
-    .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "depNormalizedLocationAlloc" },
     .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "downloadVerified" },
     .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "extractArchiveSubdir" },
     .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "extractArchiveSubdirInStaging" },
