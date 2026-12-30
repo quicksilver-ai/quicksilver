@@ -1906,7 +1906,7 @@ test "fsopen: checkNewEntryAllowed wants write and search permission (#2145)" {
     try fsopen.checkNewEntryAllowed(dir.fd);
 }
 
-test "fsopen: appendChunks creates 0600 regular file,appends across truncation, refuses symlink/dir" {
+test "fsopen: appendChunks creates 0600 regular file, appends across truncation, refuses symlink/dir" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
