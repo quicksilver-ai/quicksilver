@@ -18,7 +18,14 @@ Do not use it in these cases:
 
 ## Install with qpk
 
-Today, [build `qsrv` from source](#build-from-source). The command `qpk install qsrv` fails with qpk 0.6.0, because the packages that it needs have no published versions ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). It works from qpk 0.7.0 on. To use it then, first [install `qpk`](../quickpack/README.md#install). From qpk 0.7.0 on, it also links `qslv`, a second name of `qsrv`; qpk 0.6.0 does not know that name.
+First [install `qpk`](../quickpack/README.md#install) 0.7.0 or newer. Then install the ready-built, signed `qsrv`:
+
+```sh
+qpk install qsrv
+qsrv --help
+```
+
+The release runs on macOS (Apple silicon) and Linux (x86-64 and arm64), and you do not need Zig for it. `qpk` checks the signature and the archive before it unpacks anything. Outside a project, it links the commands `qsrv` and `qslv` into `~/.local/bin`. They are two names for the same program.
 
 A `qpk` built from `main` can also download the source of one commit into your project, and you build it there. For this you need that `qpk`, Zig 0.17.1 and a project that `qpk init` made. Replace `<commit>` with a full commit of the branch `main` that is not older than this page. `qpk` also downloads the tokenizer code. It does not run the build for you.
 

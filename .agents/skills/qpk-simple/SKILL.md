@@ -20,9 +20,9 @@ Use the shortest command that works. Add `qpk init`, `--kind`, `--no-install`, `
    - `--engine`: `qsrv` takes the single installed engine. Pass `--engine <name>` when more than one is installed.
    - `--model`: `qsrv` takes the weight that the recipe names, or the single installed weight pack. Otherwise pass `--model <folder>`.
 
-## Before the first releases
+## Install `qpk` and `qsrv`
 
-qpk 0.7.0 and `qsrv` 0.1.0 are not published yet. Until they are, build `qpk` and `qsrv` from a Quicksilver checkout, as the [quickserve README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickserve/README.md#build-from-source) shows. `qpk i qsrv` does not work before the `qsrv` release.
+Install `qpk` 0.7.0 or newer as the [quickpack README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install) shows. Then `qpk i qsrv` installs the ready-built, signed `qsrv`.
 
 A package from `quicksilver-ai` without a signed release needs a full commit hash.
 
