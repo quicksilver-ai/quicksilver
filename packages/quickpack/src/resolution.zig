@@ -137,6 +137,82 @@ pub fn checkFingerprintInDir(
     return error.ResolutionDrift;
 }
 
+/// What shows that a lock section is as qpk wrote it. `resolution` covers quickpack.yaml, the build
+/// mode and the entries, so it proves the entries if it fits a quickpack.yaml.
+pub const Proof = enum {
+    /// The one on disk.
+    project,
+    /// The one of the last commit: only quickpack.yaml or its recipe files were edited since.
+    last_commit,
+    none,
+};
+
+/// Looks for a proof of `sec`. `m` is quickpack.yaml of the folder `project_dir`. Only an error that
+/// says nothing about the section is returned.
+pub fn proveSection(
+    a: Allocator,
+    io: std.Io,
+    sec: *const manifest.LockSection,
+    m: *manifest.Manifest,
+    project_dir: []const u8,
+    tool_env: tools.EnvLookup,
+) !Proof {
+    if (sec.resolution == null) return .none;
+    var dir = try fsopen.openDir(a, fsopen.CWD, project_dir, .{ .source = .typed, .max_bytes = 0 });
+    defer dir.close();
+    if (try sec.checkFingerprintInDir(a, m, dir.fd, null) != null) return .project;
+
+    const commit: LastCommit = .{ .a = a, .io = io, .project_dir = project_dir, .tool_env = tool_env };
+    const text = try commit.read(manifest.MANIFEST_FILE, manifest.manifest_max_bytes) orelse return .none;
+    defer a.free(text);
+    var committed = manifest.Manifest.parseFromYaml(a, text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .none,
+    };
+    defer committed.deinit();
+    const inputs = manifest.LockSection.prepareInputs(&committed, commit) catch |err| switch (err) {
+        error.NotCommitted, error.DuplicateDependency => return .none,
+        else => |e| return e,
+    };
+    return if (try sec.matchFingerprint(a, &committed, inputs) != null) .last_commit else .none;
+}
+
+/// The files of a project as they are in the last commit.
+const LastCommit = struct {
+    a: Allocator,
+    io: std.Io,
+    project_dir: []const u8,
+    tool_env: tools.EnvLookup,
+
+    /// Null without Git, without a commit, or if the commit has no such file of at most `max_bytes`.
+    fn read(self: LastCommit, path: []const u8, max_bytes: usize) !?[]u8 {
+        const object = try std.fmt.allocPrint(self.a, "HEAD:./{s}", .{path});
+        defer self.a.free(object);
+        const res = tools.run(self.a, self.io, .git_publish, .{
+            .git_dir = self.project_dir,
+            .git_args = &.{ "cat-file", "blob", object },
+            .stdout_cap_override = max_bytes,
+            // A partial clone would download a file that it does not have.
+            .extra_env = &.{.{ .key = "GIT_ALLOW_PROTOCOL", .value = "none" }},
+            .env_lookup = self.tool_env,
+        }) catch |err| switch (err) {
+            error.ToolNotFound, error.OutputTooLarge => return null,
+            else => |e| return e,
+        };
+        defer self.a.free(res.stderr);
+        if (res.status == .exited and res.status.exited == 0) return res.stdout;
+        self.a.free(res.stdout);
+        return null;
+    }
+
+    pub fn recipeSha256(self: LastCommit, path: []const u8) ![64]u8 {
+        if (!manifest.isSafeSubdir(path)) return error.NotCommitted;
+        const bytes = try self.read(path, adapter.adapter_max_bytes) orelse return error.NotCommitted;
+        defer self.a.free(bytes);
+        return fsopen.sha256BytesHex(bytes);
+    }
+};
+
 // Walk reverse edges breadth-first. The first route to the project is
 // shortest, and a visited slot cannot pull us around a cycle.
 fn reportSection(a: Allocator, sec: *const manifest.LockSection, entry: *const manifest.LockEntry, project: []const u8) !void {
@@ -886,6 +962,143 @@ test "error-path: checkFingerprintInDir, preflightProject" {
     sec.entries.items[0].edges.items[0].from[0] = 'r';
     sec.resolution = @splat('0');
     try std.testing.expectError(error.ResolutionDrift, checkFingerprintInDir(&lf, &m, triple, null, "qpk publish", project.fd));
+}
+
+/// A project in the folder `app` of a Git repository, with a lock section that fits it.
+const ProofFixture = struct {
+    tmp: std.testing.TmpDir,
+    root: [:0]const u8,
+    app: []const u8,
+    lf: manifest.Lockfile,
+
+    const YAML = "package:\n  name: app\nlibs:\n  dep:\n    source: github\n    repo: acme/dep\n    adapter: dep.yaml\n";
+    const EDITED = YAML ++ "  more:\n    source: github\n    repo: acme/more\n";
+    const COMMIT = "abababababababababababababababababababab";
+
+    fn init() !ProofFixture {
+        const gpa = std.testing.allocator;
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(std.testing.io, "app");
+        const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+        errdefer gpa.free(root);
+        const app = try std.fmt.allocPrint(gpa, "{s}/app", .{root});
+        errdefer gpa.free(app);
+        var self: ProofFixture = .{ .tmp = tmp, .root = root, .app = app, .lf = manifest.Lockfile.init(gpa) };
+        errdefer self.lf.deinit();
+        try self.put("quickpack.yaml", "package:\n  name: another-project\n");
+        try self.put("app/quickpack.yaml", YAML);
+        try self.put("app/dep.yaml", "one\n");
+
+        try self.lf.upsertSection(try manifest.LockSection.initCopy(gpa, "cpu/macos/arm64", "cpu", "macos", "arm64"));
+        const sec = self.section();
+        try sec.entries.append(gpa, .{
+            .name = try gpa.dupe(u8, "dep"),
+            .kind = .lib,
+            .source = .github,
+            .resolved = try gpa.dupe(u8, "git+https://github.com/acme/dep.git"),
+            .commit = try gpa.dupe(u8, COMMIT),
+            .base_identity_sha256 = try gpa.dupe(u8, manifest.BASE_INPUTS_PREFIX ++ "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            .sha256 = try gpa.dupe(u8, manifest.TREE_DIGEST_PREFIX ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        });
+        try sec.entries.items[0].addEdge(gpa, .{ .from = try gpa.dupe(u8, "root:app"), .want = try gpa.dupe(u8, "head") });
+        var m = try manifest.Manifest.parseFromYaml(gpa, YAML);
+        defer m.deinit();
+        var dir = try fsopen.openDir(gpa, fsopen.CWD, app, .{ .source = .typed, .max_bytes = 0 });
+        defer dir.close();
+        sec.resolution = try sec.fingerprint(gpa, &m, false, try manifest.LockSection.prepareInputsInDir(&m, dir.fd));
+        return self;
+    }
+
+    fn deinit(self: *ProofFixture) void {
+        self.lf.deinit();
+        std.testing.allocator.free(self.app);
+        std.testing.allocator.free(self.root);
+        self.tmp.cleanup();
+    }
+
+    fn section(self: *ProofFixture) *manifest.LockSection {
+        return &self.lf.sections.items[0];
+    }
+
+    fn put(self: *ProofFixture, path: []const u8, data: []const u8) !void {
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = data });
+    }
+
+    fn git(self: *ProofFixture, args: []const []const u8) !void {
+        try tools.runVoid(std.testing.allocator, std.testing.io, .git_untrusted_meta, .{ .git_dir = self.root, .git_args = args, .ceiling_dir = self.root });
+    }
+
+    fn commitAll(self: *ProofFixture) !void {
+        try self.git(&.{ "add", "." });
+        try self.git(&.{ "-c", "user.email=test@example.invalid", "-c", "user.name=fixture", "commit", "-qm", "state" });
+    }
+
+    fn prove(self: *ProofFixture, yaml: []const u8, tool_env: tools.EnvLookup) !Proof {
+        var m = try manifest.Manifest.parseFromYaml(std.testing.allocator, yaml);
+        defer m.deinit();
+        return proveSection(std.testing.allocator, std.testing.io, self.section(), &m, self.app, tool_env);
+    }
+};
+
+test "a lock section is proven by quickpack.yaml on disk or in the last commit (#2077)" {
+    var fx = try ProofFixture.init();
+    defer fx.deinit();
+    const sec = fx.section();
+
+    // Without a commit only the file on disk counts.
+    try std.testing.expectEqual(Proof.project, try fx.prove(ProofFixture.YAML, .{}));
+    try fx.git(&.{ "init", "-q", "." });
+    try std.testing.expectEqual(Proof.none, try fx.prove(ProofFixture.EDITED, .{}));
+
+    try fx.commitAll();
+    try std.testing.expectEqual(Proof.last_commit, try fx.prove(ProofFixture.EDITED, .{}));
+    try std.testing.expectEqual(Proof.none, try fx.prove(ProofFixture.EDITED, .{ .path_override = fx.app }));
+
+    // The recipe file of the commit counts, not the one on disk.
+    try fx.put("app/dep.yaml", "two\n");
+    try std.testing.expectEqual(Proof.last_commit, try fx.prove(ProofFixture.YAML, .{}));
+
+    // A change in the lock fits neither file.
+    const entry = &sec.entries.items[0];
+    entry.commit.?[0] = 'c';
+    try std.testing.expectEqual(Proof.none, try fx.prove(ProofFixture.EDITED, .{}));
+    entry.commit.?[0] = 'a';
+    sec.build_mode = .build;
+    try std.testing.expectEqual(Proof.none, try fx.prove(ProofFixture.EDITED, .{}));
+    sec.build_mode = .no_build;
+    const resolution = sec.resolution;
+    sec.resolution = null;
+    try std.testing.expectEqual(Proof.none, try fx.prove(ProofFixture.YAML, .{}));
+    sec.resolution = resolution;
+    try std.testing.expectEqual(Proof.last_commit, try fx.prove(ProofFixture.EDITED, .{}));
+
+    // The last commit has another recipe file, no recipe file, or no valid quickpack.yaml.
+    try fx.commitAll();
+    try std.testing.expectEqual(Proof.none, try fx.prove(ProofFixture.EDITED, .{}));
+    try fx.git(&.{ "rm", "-q", "--cached", "app/dep.yaml" });
+    try fx.git(&.{ "-c", "user.email=test@example.invalid", "-c", "user.name=fixture", "commit", "-qm", "no recipe" });
+    try std.testing.expectEqual(Proof.none, try fx.prove(ProofFixture.EDITED, .{}));
+    try fx.put("app/dep.yaml", "one\n");
+    try fx.put("app/quickpack.yaml", "package: [\n");
+    try fx.commitAll();
+    try std.testing.expectEqual(Proof.none, try fx.prove(ProofFixture.EDITED, .{}));
+}
+
+test "error-path: proveSection, LastCommit.read, LastCommit.recipeSha256, LockSection.prepareInputs, LockSection.matchFingerprint" {
+    const qsgate = @import("qsgate");
+    var fx = try ProofFixture.init();
+    defer fx.deinit();
+    try fx.git(&.{ "init", "-q", "." });
+    try fx.commitAll();
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, f: *ProofFixture) !void {
+            var m = try manifest.Manifest.parseFromYaml(a, ProofFixture.EDITED);
+            defer m.deinit();
+            try std.testing.expectEqual(Proof.last_commit, try proveSection(a, std.testing.io, f.section(), &m, f.app, .{}));
+        }
+    }.body, .{&fx});
+    try std.testing.expect(runs >= 2);
 }
 
 test "error-path: checkEntryBuiltMatches, recordBuildInputs" {
