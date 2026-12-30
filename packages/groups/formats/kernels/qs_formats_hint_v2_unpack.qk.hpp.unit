@@ -1,5 +1,2 @@
-id = kg_formats_hint_v2_unpack
-backends = metal,cuda,hip,rdna4_hsa
+backends = hip
 modes = precise
-metal_std = metal3_2
-source = kg_formats_msl.FORMATS_HINT_V2_UNPACK_MSL

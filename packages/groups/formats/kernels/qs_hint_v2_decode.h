@@ -37,11 +37,21 @@ QS_FUNC QS_FORCEINLINE float f16_bits_to_f32(qs_u16 bits) {
 }
 
 QS_FUNC QS_FORCEINLINE qs_u32 pack4_i8_from_f32(float a, float b, float c, float d) {
+#if defined(__HIP__) && defined(__AMDGCN__)
+    const qs_u32 i0 = (qs_u32)(qs_i32)a;
+    const qs_u32 i1 = (qs_u32)(qs_i32)b;
+    const qs_u32 i2 = (qs_u32)(qs_i32)c;
+    const qs_u32 i3 = (qs_u32)(qs_i32)d;
+    const qs_u32 p01 = __builtin_amdgcn_perm(i1, i0, 0x00000400u);
+    const qs_u32 p23 = __builtin_amdgcn_perm(i3, i2, 0x04000000u);
+    return __builtin_amdgcn_perm(p23, p01, 0x07060100u);
+#else
     const qs_u32 b0 = (qs_u32)(qs_u8)(qs_i8)(qs_i32)a;
     const qs_u32 b1 = (qs_u32)(qs_u8)(qs_i8)(qs_i32)b;
     const qs_u32 b2 = (qs_u32)(qs_u8)(qs_i8)(qs_i32)c;
     const qs_u32 b3 = (qs_u32)(qs_u8)(qs_i8)(qs_i32)d;
     return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+#endif
 }
 
 QS_FUNC QS_FORCEINLINE float decode_halfbits_raw(qs_u16 hbits, float s, float d) {
@@ -112,7 +122,8 @@ struct QsHintV2Decoder<2u> {
         //   bits 16..23: w4..w7,   bits 24..31: w12..w15.
         const qs_u32 lo = ((QS_GLOBAL_CONST_PTR(qs_u32))blk_ptr)[sub];
         const qs_u32 mbyte = (qs_u32)ms_blk[sub];
-        const qs_u32 hi_mask = load_u32_le(ms_blk + 16u);
+        // `kMscalesBytes == 20` is 4-byte aligned, so `ms_blk + 16u` is always 4-byte aligned.
+        const qs_u32 hi_mask = *((QS_GLOBAL_CONST_PTR(qs_u32))(ms_blk + 16u));
         const qs_u32 sel0 = (mbyte & 0x0Fu) | (((hi_mask >> (sub * 2u)) & 1u) << 4u);
         const qs_u32 sel1 = (mbyte >> 4u) | (((hi_mask >> (sub * 2u + 1u)) & 1u) << 4u);
 

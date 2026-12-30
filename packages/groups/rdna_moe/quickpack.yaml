@@ -32,3 +32,8 @@ dependencies:
     repo: quicksilver-ai/quicksilver
     subdir: packages/groups/fusion
     version: "^0.1.0"
+  quickgroup-formats:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/groups/formats
+    version: "^0.1.0"

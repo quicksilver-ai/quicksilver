@@ -13,7 +13,7 @@ pub const FORMATS_QUANT_MSL: []const u8 = common_header.inlineHeaderStatic(
 ).source;
 
 pub const HINT_V2_PARAMS_HEADER_DISK: []const u8 = @embedFile("kernels/qs_hint_v2_params.h");
-pub const HINT_V2_DECODE_HEADER_SOURCE: []const u8 = @embedFile("kernels/qs_hint_v2_decode.qkh.hpp");
+pub const HINT_V2_DECODE_HEADER_SOURCE: []const u8 = @embedFile("kernels/qs_hint_v2_decode.h");
 pub const FORMATS_HINT_V2_UNPACK_SOURCE: []const u8 = @embedFile("kernels/qs_formats_hint_v2_unpack.qk.hpp");
 pub const FORMATS_HINT_V2_UNPACK_MSL: []const u8 = common_header.inlineHeaderStatic(
     common_header.inlineHeaderStatic(
@@ -23,8 +23,8 @@ pub const FORMATS_HINT_V2_UNPACK_MSL: []const u8 = common_header.inlineHeaderSta
             FORMATS_HINT_V2_UNPACK_SOURCE,
         ),
         .{
-            .marker = "#include \"qs_hint_v2_decode.qkh.hpp\"",
-            .path = "packages/groups/formats/kernels/qs_hint_v2_decode.qkh.hpp",
+            .marker = "#include \"qs_hint_v2_decode.h\"",
+            .path = "packages/groups/formats/kernels/qs_hint_v2_decode.h",
             .source = HINT_V2_DECODE_HEADER_SOURCE,
         },
     ),

@@ -13,7 +13,7 @@
 //     `.amdhsa_float_denorm_mode_16_64 3` (subnormal IEEE f16 preservation for HINT3–HINT6).
 
 #include "qs_kernel.h"
-#include "qs_hint_v2_decode.qkh.hpp"
+#include "qs_hint_v2_decode.h"
 
 namespace {
 
