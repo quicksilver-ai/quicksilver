@@ -156,6 +156,11 @@ jobs:
         run: |
           scripts/package-qsrv.sh --out-dir "$PWD/zig-out/packages/qsrv" ${{ matrix.target }}
           scripts/ci/run-test scripts/test-qsrv-install.py --archive-dir "$PWD/zig-out/packages/qsrv"
+      - name: Build a project from each qpk init template and serve it with the packaged qsrv
+        run: |
+          released=$(mktemp -d "$RUNNER_TEMP/qsrv.XXXXXX")
+          tar -xzf zig-out/packages/qsrv/qsrv-*-${{ matrix.target }}.tar.gz -C "$released"
+          scripts/ci/run-test scripts/test-qpk-init-template.py zig-out/bin/qpk "$released/zig-out/bin/qsrv"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: qsrv-${{ matrix.target }}

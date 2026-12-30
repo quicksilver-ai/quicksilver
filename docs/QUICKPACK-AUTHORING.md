@@ -63,6 +63,18 @@ Key conventions:
 
 ### Model Engine Package with Optional Weights & Recipes (`kind: model`)
 
+To start a new one, use a `qpk` that is newer than 0.7.0 (until that release is out, [build it from source](../packages/quickpack/README.md#build-from-source)) and run this in an empty folder:
+
+```sh
+qpk init --template model-zig my-model
+zig build
+qsrv --engine ./zig-out/lib/libmy_model.dylib --model ./model
+```
+
+On Linux the library ends in `.so`. The first `zig build` downloads Quicksilver, about 10 MB. The new model repeats the prompt, and its small tokenizer knows only the text `Hello` and a few letters. Replace the functions in `src/model.zig` with your model. `qsrv check-abi --engine <library>` checks the library without weights.
+
+A complete manifest has more parts:
+
 ```yaml
 package:
   name: my-model

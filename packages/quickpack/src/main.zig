@@ -154,31 +154,47 @@ fn parseManifestFromGen(allocator: std.mem.Allocator, gen: *const activation.Gen
     };
 }
 
-fn refuseExistingManifest() error{AlreadyExists} {
-    std.debug.print("qpk init: '{s}' already exists (remove it or pass --force to overwrite)\n", .{manifest.MANIFEST_FILE});
-    return error.AlreadyExists;
+fn printInitFileError(path: []const u8, action: []const u8, err: anyerror) void {
+    if (err == error.AlreadyExists) {
+        std.debug.print("qpk init: '{s}' already exists (remove it or pass --force to overwrite)\n", .{path});
+    } else {
+        std.debug.print("qpk init: failed to {s} '{s}': {s}\n", .{ action, path, @errorName(err) });
+    }
 }
 
 fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const allocator = ctx.gpa;
     const io = ctx.io;
-    const pkg_name_opt = parsed.positional(0);
-    const force = parsed.has("--force");
-    const pkg_name = try project_init.resolvePackageNameAlloc(allocator, io, pkg_name_opt);
-    defer allocator.free(pkg_name);
-    const full_yaml = try project_init.renderInitManifestAlloc(allocator, pkg_name);
-    defer allocator.free(full_yaml);
-    try home_env_mod.refuseQpkHomeAsProject(allocator, ctx.cli_env.homeEnv());
-    if (!force) {
-        if (fsopen.statNoFollow(allocator, fsopen.CWD, manifest.MANIFEST_FILE)) |_| {
-            return refuseExistingManifest();
-        } else |err| switch (err) {
-            fsopen.Error.NotFound => {},
-            else => {
-                std.debug.print("qpk init: failed to inspect '{s}': {s}\n", .{ manifest.MANIFEST_FILE, @errorName(err) });
-                return err;
-            },
+    if (parsed.has("--list-templates")) {
+        for (&project_init.TEMPLATES) |*t| try writeStdoutFmt(allocator, io, "{s}  {s}\n", .{ t.name, t.summary });
+        return;
+    }
+    const template: ?*const project_init.Template = if (parsed.get("--template")) |name|
+        project_init.findTemplate(name) orelse {
+            std.debug.print("qpk init: there is no template '{s}'. The templates are:\n", .{name});
+            for (&project_init.TEMPLATES) |*t| std.debug.print("  {s}  {s}\n", .{ t.name, t.summary });
+            return error.UnknownTemplate;
         }
+    else
+        null;
+    const force = parsed.has("--force");
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const pkg_name = try project_init.resolvePackageNameAlloc(arena, io, parsed.positional(0));
+    const files: []const project_init.ProjectFile = if (template) |t| blk: {
+        var random: [4]u8 = undefined;
+        io.random(&random);
+        break :blk try project_init.renderTemplate(arena, t, pkg_name, @bitCast(random));
+    } else try arena.dupe(project_init.ProjectFile, &.{
+        .{ .path = manifest.MANIFEST_FILE, .text = try project_init.renderInitManifestAlloc(arena, pkg_name) },
+    });
+    try home_env_mod.refuseQpkHomeAsProject(allocator, ctx.cli_env.homeEnv());
+    for (files) |f| {
+        project_init.checkTarget(allocator, fsopen.CWD, f.path, force) catch |err| {
+            printInitFileError(f.path, "inspect", err);
+            return err;
+        };
     }
     project_init.inspectGitignore(allocator, fsopen.CWD) catch |err| {
         std.debug.print("qpk init: failed to inspect '{s}': {s}\n", .{ project_init.GITIGNORE_FILE, @errorName(err) });
@@ -192,13 +208,12 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         return err;
     };
     defer gi_plan.deinit(allocator);
-    if (force) {
-        try fsopen.replaceFile(allocator, fsopen.CWD, manifest.MANIFEST_FILE, full_yaml, .{
-            .source = .project,
-            .max_bytes = 0,
-        });
-    } else if (!try fsopen.createNewFile(allocator, fsopen.CWD, manifest.MANIFEST_FILE, full_yaml)) {
-        return refuseExistingManifest();
+    for (files, 0..) |f, written| {
+        project_init.writeProjectFile(allocator, fsopen.CWD, f, force) catch |err| {
+            printInitFileError(f.path, "write", err);
+            if (written > 0) std.debug.print("qpk init: {d} of {d} files are written. Solve the problem, then run it again with --force\n", .{ written, files.len });
+            return err;
+        };
     }
     for ([_][]const u8{
         manifest.STORE_DIR ++ "/backends",
@@ -218,6 +233,11 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .unchanged => " ('" ++ project_init.GITIGNORE_FILE ++ "' already up to date)",
     };
     std.debug.print("qpk: initialized '{s}', '{s}/'{s}\n", .{ manifest.MANIFEST_FILE, manifest.STORE_DIR, gi_note });
+    if (template) |t| {
+        std.debug.print("qpk: '{s}' is a {s} package. Next, build and start it:\n  zig build\n  qsrv --engine ./zig-out/lib/lib{s}{s} --model ./model\n", .{
+            pkg_name, t.name, try project_init.zigPackageName(arena, pkg_name), builtin.target.dynamicLibSuffix(),
+        });
+    }
 }
 
 fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {

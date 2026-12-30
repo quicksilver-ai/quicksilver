@@ -1,0 +1,132 @@
+//! A model that repeats the prompt. It has one slot and no weights. Replace its parts with your model.
+//! https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickengine/README.md explains each function.
+const std = @import("std");
+const qe = @import("quickengine");
+
+const Echo = struct {
+    prompt: std.ArrayList(u32) = .empty,
+    next: usize = 0, // index of the prompt token to predict next
+    busy: bool = false,
+    generation: u32 = 1,
+};
+
+const gpa = std.heap.smp_allocator;
+const vocab_size = 22; // must match model/tokenizer.json
+const eos_token = 2;
+
+fn self(model: *anyopaque) *Echo {
+    return @ptrCast(@alignCast(model));
+}
+
+/// Writes one score per token. It makes one token certain: the next prompt token, or the end token after the last one.
+fn predict(m: *Echo, scores: []f32, written: *usize) qe.Verdict {
+    if (scores.len < vocab_size) return .refuse(.failed, "the score buffer is too small");
+    @memset(scores[0..vocab_size], -100);
+    scores[if (m.next < m.prompt.items.len) m.prompt.items[m.next] else eos_token] = 100;
+    m.next += 1;
+    written.* = vocab_size;
+    return .ok;
+}
+
+/// Says whether this code can run the model in a folder. A real model also reads config.json.
+fn probe(model_dir: qe.Str, _: qe.Str, why: *qe.Verdict) callconv(.c) bool {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&buf, "{s}/config.json", .{model_dir.slice()}, 0) catch {
+        why.* = .refuse(.unsupported, "the path of the model folder is too long");
+        return false;
+    };
+    const exists_only = 0;
+    if (std.c.access(path.ptr, exists_only) == 0) return true;
+    why.* = .refuse(.unsupported, "the model folder has no config.json");
+    return false;
+}
+
+fn loadBytes(_: *const qe.Open, bytes: *u64) callconv(.c) qe.Verdict {
+    bytes.* = 0;
+    return .ok;
+}
+
+fn open(_: *const qe.Open, info: *qe.QsModelInfo, why: *qe.Verdict) callconv(.c) ?*anyopaque {
+    const m = gpa.create(Echo) catch {
+        why.* = .refuse(.failed, "out of memory");
+        return null;
+    };
+    m.* = .{};
+    info.* = .{ .vocab_size = vocab_size, .context_window = 256 };
+    info.setEos(&.{eos_token});
+    return m;
+}
+
+fn close(model: *anyopaque) callconv(.c) void {
+    const m = self(model);
+    m.prompt.deinit(gpa);
+    gpa.destroy(m);
+}
+
+fn allocSlot(model: *anyopaque, _: u64, prompt: qe.Span(u32), _: *const qe.CacheHint, slot: *u64, cached: *u32) callconv(.c) qe.Verdict {
+    const m = self(model);
+    if (m.busy or m.generation == std.math.maxInt(u32)) return .refuse(.busy, "this model has one slot");
+    m.prompt.clearRetainingCapacity();
+    m.prompt.appendSlice(gpa, prompt.slice()) catch return .refuse(.failed, "out of memory");
+    m.next = 0;
+    m.busy = true;
+    slot.* = @as(u64, m.generation) << 32; // slot 0 and its generation
+    cached.* = 0;
+    return .ok;
+}
+
+fn freeSlot(model: *anyopaque, _: u64, _: u32, _: u64) callconv(.c) void {
+    self(model).busy = false;
+    self(model).generation += 1;
+}
+
+fn rewindSlot(_: *anyopaque, _: u64, _: u32) callconv(.c) qe.Verdict {
+    return .ok;
+}
+
+fn prefill(model: *anyopaque, _: u64, _: qe.Span(u32), _: u32, last: bool, scores: ?[*]f32, cap: usize, written: *usize) callconv(.c) qe.Verdict {
+    if (!last) return .ok; // only the last part of the prompt needs scores
+    const buffer = scores orelse return .refuse(.failed, "no score buffer");
+    return predict(self(model), buffer[0..cap], written);
+}
+
+fn decodeStep(model: *anyopaque, _: qe.Span(u64), _: qe.Span(u32), scores: [*]f32, cap: usize, written: *usize) callconv(.c) qe.Verdict {
+    return predict(self(model), scores[0..cap], written);
+}
+
+fn memoryStats(_: *anyopaque, out: *qe.Memory) callconv(.c) void {
+    out.* = .{};
+}
+
+const vtable: qe.QsModelVtable = .{
+    .name = qe.QsModelVtable.encodeName("@NAME@"),
+    .model_version = qe.QsModelVtable.encodeVersion("0.1.0"),
+    .probe = probe,
+    .load_bytes = loadBytes,
+    .open = open,
+    .close = close,
+    .alloc_slot = allocSlot,
+    .free_slot = freeSlot,
+    .rewind_slot = rewindSlot,
+    .prefill = prefill,
+    .decode_step = decodeStep,
+    .memory_stats = memoryStats,
+};
+
+/// engine.zig registers this table.
+pub fn qs_model_vtable() callconv(.c) *const qe.QsModelVtable {
+    return &vtable;
+}
+
+test "the model repeats the prompt and then ends" {
+    var m: Echo = .{};
+    defer m.prompt.deinit(gpa);
+    try m.prompt.appendSlice(gpa, &.{ 21, 7 });
+    for ([_]usize{ 21, 7, eos_token }) |token| {
+        var scores: [vocab_size]f32 = undefined;
+        var written: usize = 0;
+        try std.testing.expect(predict(&m, &scores, &written).isOk());
+        try std.testing.expectEqual(vocab_size, written);
+        try std.testing.expectEqual(token, std.mem.indexOfMax(f32, &scores));
+    }
+}
