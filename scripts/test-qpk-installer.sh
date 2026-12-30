@@ -183,7 +183,7 @@ printf bad > "$release/SHA256SUMS.sig"
 expect_failure
 expect_message 'has no SSH signature'
 sign_release
-case_name=key-not-built-in
+case_name='key-not-built-in'
 expect_refusal scripts/install-qpk.sh --release-dir "$release" --version "$version"
 expect_message 'SHA256SUMS is not signed by a key of quicksilver-ai'
 for tool in qpk quickdevice; do cmp "$work/$tool" "$QPK_INSTALL_DIR/$tool"; done

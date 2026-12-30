@@ -36,7 +36,6 @@ class Install:
         self.pid_file = work / f"curl-{time.monotonic_ns()}"
         env = {**os.environ, "HOME": str(work / "home"), "QPK_INSTALL_DIR": str(dest),
                "PATH": f"{work / 'bin'}:{os.environ['PATH']}", "CURL_PID": str(self.pid_file)}
-        env.pop("QPK_RELEASE_KEY", None)
         before = stages(dest)
         # In a process group of its own, as a job of a shell.
         self.run = subprocess.Popen(["sh", str(script), "--version", "0.7.0", "--no-modify-path"], env=env,
@@ -288,8 +287,7 @@ def only_a_built_in_key_signs(work: Path) -> None:
     (config / "allowed_signers").write_text("quicksilver-ai " + " ".join(public(third).split()[:2]) + "\n")
     shutil.copy(f"{third}.pub", config / "release.pem")
     for script, name in ((one, "one key"), (two, "two keys"), (INSTALLER, "the real key")):
-        got = refusal(work, script, by["third"], QPK_RELEASE_KEY=f"{third}.pub", QPK_RELEASE_KEY_SHA256="0" * 64)
-        expect(f"another key against {name}", got, NOT_SIGNED)
+        expect(f"another key against {name}", refusal(work, script, by["third"]), NOT_SIGNED)
 
     expect("another purpose", refusal(work, one, signed_release(work / "purpose", ours, "git")), NOT_SIGNED)
     changed = signed_release(work / "changed", ours)
@@ -347,6 +345,9 @@ def the_same_keys_everywhere(work: Path) -> None:
                               capture_output=True, text=True)
 
     keys, installer, support = names
+    # scripts/prepare-mlx-wheel-release.sh makes no release without it.
+    wheel_key = (root / "scripts/mlx-wheel-release-key.sha256").read_text().strip()
+    assert wheel_key in (root / support).read_text(), f"{support} does not name the key of the wheels, {wheel_key}"
     same = compare("same")
     assert same.returncode == 0 and same.stdout.startswith("ssh-ed25519 "), f"the keys differ: {same.stderr}"
     key = same.stdout.split()[1]
