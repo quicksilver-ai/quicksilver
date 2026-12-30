@@ -6,18 +6,21 @@
 
 const std = @import("std");
 const qsyaml = @import("qsyaml");
+const command_text = @import("command_text.zig");
 const manifest = @import("manifest.zig");
 const release_fetch = @import("release_fetch.zig");
 const tools = @import("tools.zig");
+const trust = @import("trust.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const DEFAULT_URL = "https://qsrv.ai";
 /// The second name of the registry only redirects to the first, and qpk follows no redirect.
 const ALIAS_URL = "https://qslv.ai";
+/// Not the namespace of releases: a signature for the registry never makes a release valid.
+const SIGN_NAMESPACE = "qsrv.ai-registry-v1";
 
-pub const Error = error{
-    OutOfMemory,
+pub const Error = trust.Error || error{
     InvalidRegistryUrl,
     /// No complete answer: no network, no such host, too slow, or curl is missing.
     RegistryUnreachable,
@@ -26,7 +29,13 @@ pub const Error = error{
     /// An answer with an error status.
     RegistryRefused,
     InvalidOrgName,
+    InvalidRepoName,
+    /// The registry wants a signature that qpk does not give.
+    UnexpectedChallenge,
 };
+
+/// The changes that qpk can sign, with the names of the API.
+pub const Action = enum { register, add, remove };
 
 /// The answers of the registry, with the names of its API. Their texts can hold any character: print
 /// them only as `manifest.ScreenText` or as JSON.
@@ -89,12 +98,12 @@ pub const Response = struct {
     }
 };
 
-/// Reads `path` once, without a second try. `base_url` comes from `baseUrlAlloc`. The caller has checked every
-/// name in `path`, which starts with `/`.
-pub fn get(a: Allocator, io: std.Io, base_url: []const u8, path: []const u8, tool_env: tools.EnvLookup) Error!Response {
+/// Asks for `path` once, without a second try: a GET, or a POST of the JSON text `post`. `base_url` comes from
+/// `baseUrlAlloc`. The caller has checked every name in `path`, which starts with `/`.
+pub fn request(a: Allocator, io: std.Io, base_url: []const u8, path: []const u8, post: ?[]const u8, tool_env: tools.EnvLookup) Error!Response {
     const url = try std.mem.concat(a, u8, &.{ base_url, path });
     defer a.free(url);
-    var res = tools.run(a, io, .registry_api, .{ .url = url, .env_lookup = tool_env }) catch |err| switch (err) {
+    var res = tools.run(a, io, .registry_api, .{ .url = url, .stdin_data = post, .env_lookup = tool_env }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             std.debug.print("qpk: no answer from the registry ({s}): {s}\n", .{ url, @errorName(err) });
@@ -119,14 +128,94 @@ pub fn get(a: Allocator, io: std.Io, base_url: []const u8, path: []const u8, too
 
 /// All organizations.
 pub fn orgs(a: Allocator, io: std.Io, base_url: []const u8, tool_env: tools.EnvLookup) Error!std.json.Parsed([]const Org) {
-    return getJson([]const Org, a, io, base_url, "/api/orgs", tool_env);
+    return requestJson([]const Org, a, io, base_url, "/api/orgs", null, tool_env);
 }
 
 /// The last changes of `org`, a name from `orgNameAlloc`. For an unknown organization the list is empty too.
 pub fn history(a: Allocator, io: std.Io, base_url: []const u8, org: []const u8, tool_env: tools.EnvLookup) Error!std.json.Parsed([]const Event) {
     const path = try std.fmt.allocPrint(a, "/api/orgs/{s}/history", .{org});
     defer a.free(path);
-    return getJson([]const Event, a, io, base_url, path, tool_env);
+    return requestJson([]const Event, a, io, base_url, path, null, tool_env);
+}
+
+/// Makes one change, signed with the key at `key_path`. `org` and `repo` come from `orgNameAlloc` and
+/// `repoNameAlloc`; `repo` is null only for `.register`. The registry sends a text with a code for one use,
+/// qpk signs it, and only the signed answer makes the change.
+pub fn change(
+    a: Allocator,
+    io: std.Io,
+    base_url: []const u8,
+    action: Action,
+    org: []const u8,
+    repo: ?[]const u8,
+    key_path: []const u8,
+    key: *const trust.SshPublicKeyInfo,
+    tool_env: tools.EnvLookup,
+) Error!void {
+    const Ask = struct { org: []const u8, action: Action, repo: ?[]const u8, actor: ?[]const u8 };
+    const ask: Ask = .{ .org = org, .action = action, .repo = repo, .actor = if (action == .register) null else key.fingerprint };
+    const ask_text = try std.json.Stringify.valueAlloc(a, ask, .{ .emit_null_optional_fields = false });
+    defer a.free(ask_text);
+    const challenge = try requestJson(Challenge, a, io, base_url, "/api/challenge", ask_text, tool_env);
+    defer challenge.deinit();
+    try checkChallenge(a, challenge.value, ask.action, org, repo, key.fingerprint);
+
+    const signature = try trust.signTextAlloc(a, io, key_path, SIGN_NAMESPACE, challenge.value.message, tool_env);
+    defer a.free(signature);
+    const answer_text = try std.json.Stringify.valueAlloc(a, .{ .nonce = challenge.value.nonce, .signature = signature }, .{});
+    defer a.free(answer_text);
+    // The change can be made although no good answer arrives.
+    errdefer std.debug.print("qpk registry: before you try again, run {f} to see whether the change is there\n", .{
+        command_text.text(.user, &.{.{ .id = .registry_history, .args = &.{org} }}),
+    });
+    const Receipt = struct { org: []const u8, repo: []const u8, action: []const u8 };
+    const receipt = try requestJson(Receipt, a, io, base_url, "/api/confirm", answer_text, tool_env);
+    defer receipt.deinit();
+    const done = receipt.value;
+    if (!std.mem.eql(u8, done.org, org) or !std.mem.eql(u8, done.repo, repo orelse "") or !std.mem.eql(u8, done.action, @tagName(action))) {
+        std.debug.print("qpk registry: the registry confirms another change: {f} {f} {f}\n", .{
+            manifest.ScreenText{ .text = done.action }, manifest.ScreenText{ .text = done.org }, manifest.ScreenText{ .text = done.repo },
+        });
+        return error.MalformedResponse;
+    }
+}
+
+/// The API sends a shell command too. qpk never reads it.
+const Challenge = struct { nonce: []const u8, message: []const u8, fingerprint: []const u8 };
+
+/// Accepts only the text for exactly this change. Of the text, the registry chooses the time and the code.
+fn checkChallenge(a: Allocator, challenge: Challenge, action: Action, org: []const u8, repo: ?[]const u8, fingerprint: []const u8) Error!void {
+    if (!std.mem.eql(u8, challenge.fingerprint, fingerprint)) {
+        std.debug.print("qpk registry: the registry wants a signature of the key {f}, but this key is {s}\n", .{
+            manifest.ScreenText{ .text = challenge.fingerprint }, fingerprint,
+        });
+        return error.UnexpectedChallenge;
+    }
+    const subject = if (action == .register) fingerprint else "-";
+    const start = try std.fmt.allocPrint(a, "qsrv.ai|{t}|{s}|{s}|{s}|{s}|||", .{ action, org, repo orelse "-", fingerprint, subject });
+    defer a.free(start);
+    const end = std.mem.cutPrefix(u8, challenge.message, start) orelse "";
+    const time, const code = std.mem.cutScalar(u8, end, '|') orelse .{ "", "" };
+    var valid = time.len > 0 and code.len == 48 and std.mem.eql(u8, code, challenge.nonce);
+    for (time) |c| valid = valid and (std.ascii.isDigit(c) or std.mem.indexOfScalar(u8, "TZ:.-", c) != null);
+    for (code) |c| valid = valid and (std.ascii.isDigit(c) or (c >= 'a' and c <= 'f'));
+    if (!valid) {
+        std.debug.print("qpk registry: qpk does not sign this text of the registry, because it is not the one for this change: {f}\n", .{
+            manifest.ScreenText{ .text = challenge.message },
+        });
+        return error.UnexpectedChallenge;
+    }
+}
+
+/// The name of a GitHub repository as the registry writes it, in lowercase and without the organization.
+pub fn repoNameAlloc(a: Allocator, raw: []const u8) Error![]u8 {
+    var valid = raw.len <= 100 and std.mem.trim(u8, raw, ".").len > 0;
+    for (raw) |c| valid = valid and (std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "_.-", c) != null);
+    if (!valid) {
+        std.debug.print("qpk registry: '{f}' is not the name of a repository\n", .{manifest.ScreenText{ .text = raw }});
+        return error.InvalidRepoName;
+    }
+    return std.ascii.allocLowerString(a, raw);
 }
 
 /// The name of an organization as the registry writes it, in lowercase. Only a name that GitHub allows.
@@ -141,8 +230,8 @@ pub fn orgNameAlloc(a: Allocator, raw: []const u8) Error![]u8 {
     return std.ascii.allocLowerString(a, raw);
 }
 
-fn getJson(comptime T: type, a: Allocator, io: std.Io, base_url: []const u8, path: []const u8, tool_env: tools.EnvLookup) Error!std.json.Parsed(T) {
-    var answer = try get(a, io, base_url, path, tool_env);
+fn requestJson(comptime T: type, a: Allocator, io: std.Io, base_url: []const u8, path: []const u8, post: ?[]const u8, tool_env: tools.EnvLookup) Error!std.json.Parsed(T) {
+    var answer = try request(a, io, base_url, path, post, tool_env);
     defer answer.deinit(a);
     if (answer.status != 200) {
         const start = answer.body[0..@min(answer.body.len, 300)];
@@ -197,7 +286,7 @@ test "registry (#1997): baseUrlAlloc takes only a scheme, a host and a port" {
     }
 }
 
-test "registry (#1997): get returns every status, follows no redirect and does not wait for a silent server" {
+test "registry (#1997): request returns every status, follows no redirect and does not wait for a silent server" {
     // Gives one answer for each connection, in order, and then ends.
     const StandIn = struct {
         srv: std.Io.net.Server,
@@ -245,19 +334,19 @@ test "registry (#1997): get returns every status, follows no redirect and does n
     {
         const thread = try std.Thread.spawn(.{}, StandIn.serve, .{&server});
         defer thread.join();
-        var found = try get(a, io, base, "/api/packages/x", env);
+        var found = try request(a, io, base, "/api/packages/x", null, env);
         defer found.deinit(a);
         try std.testing.expectEqual(@as(u16, 200), found.status);
         try std.testing.expectEqualStrings("{\"repo\":\"o/r\"}", found.body);
-        try std.testing.expectError(error.RegistryRedirect, get(a, io, base, "/api/packages/x", env));
-        var missing = try get(a, io, base, "/api/packages/x", env);
+        try std.testing.expectError(error.RegistryRedirect, request(a, io, base, "/api/packages/x", null, env));
+        var missing = try request(a, io, base, "/api/packages/x", null, env);
         defer missing.deinit(a);
         try std.testing.expectEqual(@as(u16, 404), missing.status);
         try std.testing.expectEqualStrings("{\"code\":\"unknown_package\"}", missing.body);
-        try std.testing.expectError(error.RegistryUnreachable, get(a, io, base, "/api/packages/x", env));
+        try std.testing.expectError(error.RegistryUnreachable, request(a, io, base, "/api/packages/x", null, env));
     }
     // The system still takes the connection, but nobody answers.
-    try std.testing.expectError(error.RegistryUnreachable, get(a, io, base, "/api/packages/x", env));
+    try std.testing.expectError(error.RegistryUnreachable, request(a, io, base, "/api/packages/x", null, env));
 }
 
 test "registry (#1997): orgNameAlloc takes only names of GitHub organizations" {
@@ -270,7 +359,7 @@ test "registry (#1997): orgNameAlloc takes only names of GitHub organizations" {
     }
 }
 
-test "error-path: orgs, history, orgNameAlloc, getJson" {
+test "error-path: orgs, history, orgNameAlloc, requestJson" {
     const qsgate = @import("qsgate");
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -311,7 +400,7 @@ test "error-path: orgs, history, orgNameAlloc, getJson" {
             const events = try history(alloc, io_arg, DEFAULT_URL, name, env);
             defer events.deinit();
             try std.testing.expectEqualStrings("add", events.value[0].action);
-            if (getJson([]const Event, alloc, io_arg, DEFAULT_URL, "/api/orgs/busy/history", env)) |_| return error.TestUnexpectedResult else |err| {
+            if (requestJson([]const Event, alloc, io_arg, DEFAULT_URL, "/api/orgs/busy/history", null, env)) |_| return error.TestUnexpectedResult else |err| {
                 if (err != error.RegistryRefused) return err;
             }
         }
@@ -322,7 +411,100 @@ test "error-path: orgs, history, orgNameAlloc, getJson" {
     try std.testing.expectError(error.MalformedResponse, history(a, io, DEFAULT_URL, "odd", env));
 }
 
-test "error-path: baseUrlAlloc, get" {
+test "registry (#1997): qpk signs only the text for the change that the user asked for" {
+    const a = std.testing.allocator;
+    const nonce = "2795ce1efe74f8b9e6dea5735401d1cdec8c85593bb13d84";
+    const time_and_code = "2026-12-27T20:27:34.145Z|" ++ nonce;
+    const good: Challenge = .{ .nonce = nonce, .fingerprint = "SHA256:a", .message = "qsrv.ai|add|demo|tool|SHA256:a|-|||" ++ time_and_code };
+    try checkChallenge(a, good, .add, "demo", "tool", "SHA256:a");
+    var register = good;
+    register.message = "qsrv.ai|register|demo|-|SHA256:a|SHA256:a|||" ++ time_and_code;
+    try checkChallenge(a, register, .register, "demo", null, "SHA256:a");
+
+    var other_key = good;
+    other_key.fingerprint = "SHA256:b";
+    try std.testing.expectError(error.UnexpectedChallenge, checkChallenge(a, other_key, .add, "demo", "tool", "SHA256:a"));
+    var other_nonce = good;
+    other_nonce.nonce = "3795ce1efe74f8b9e6dea5735401d1cdec8c85593bb13d84";
+    try std.testing.expectError(error.UnexpectedChallenge, checkChallenge(a, other_nonce, .add, "demo", "tool", "SHA256:a"));
+    try std.testing.expectError(error.UnexpectedChallenge, checkChallenge(a, .{ .nonce = "", .fingerprint = "SHA256:a", .message = "qsrv.ai|add|demo|tool|SHA256:a|-|||2026|" }, .add, "demo", "tool", "SHA256:a"));
+    for ([_][]const u8{
+        "",
+        "qsrv.ai|remove|demo|tool|SHA256:a|-|||" ++ time_and_code,
+        "qsrv.ai|add|other|tool|SHA256:a|-|||" ++ time_and_code,
+        "qsrv.ai|add|demo|tool2|SHA256:a|-|||" ++ time_and_code,
+        "qsrv.ai|add|demo|tool|SHA256:b|-|||" ++ time_and_code,
+        "qsrv.ai|add|demo|tool|SHA256:a|SHA256:b|||" ++ time_and_code,
+        "qsrv.ai|add|demo|tool|SHA256:a|-|alias||" ++ time_and_code,
+        "qsrv.ai|add|demo|tool|SHA256:a|-|||" ++ nonce,
+        "qsrv.ai|add|demo|tool|SHA256:a|-||||" ++ nonce,
+        "qsrv.ai|add|demo|tool|SHA256:a|-|||x|" ++ nonce,
+        "qsrv.ai|add|demo|tool|SHA256:a|-|||" ++ time_and_code ++ "\n",
+    }) |message| {
+        errdefer std.debug.print("accepted: {s}\n", .{message});
+        var bad = good;
+        bad.message = message;
+        try std.testing.expectError(error.UnexpectedChallenge, checkChallenge(a, bad, .add, "demo", "tool", "SHA256:a"));
+    }
+    for ([_][]const u8{ "", ".", "..", "a/b", "a b", "a|b", &@as([101]u8, @splat('a')) }) |raw| {
+        try std.testing.expectError(error.InvalidRepoName, repoNameAlloc(a, raw));
+    }
+}
+
+test "error-path: change, checkChallenge, repoNameAlloc" {
+    const qsgate = @import("qsgate");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bin = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(bin);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "ssh-keygen",
+        .data = "#!/bin/sh\necho '-----BEGIN SSH SIGNATURE-----'\n",
+        .flags = .{ .permissions = .executable_file },
+    });
+    // The last argument of curl is the URL, and the POST comes on the standard input.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "curl",
+        .data =
+        \\#!/bin/sh
+        \\for url; do :; done
+        \\read -r body
+        \\n=2795ce1efe74f8b9e6dea5735401d1cdec8c85593bb13d84
+        \\answer() { printf "HTTP/1.1 200 X\r\n\r\n%s" "$1"; }
+        \\case "$url $body" in
+        \\*/api/challenge\ '{"org":"acme","action":"add","repo":"tool","actor":"SHA256:a"}') r=tool ;;
+        \\*/api/challenge\ '{"org":"acme","action":"add","repo":"odd","actor":"SHA256:a"}') r=odd ;;
+        \\*/api/confirm\ *$n*'BEGIN SSH SIGNATURE'*) answer '{"org":"acme","repo":"tool","action":"add"}'; exit ;;
+        \\*) exit 6 ;;
+        \\esac
+        \\answer '{"nonce":"'$n'","fingerprint":"SHA256:a","command":"no","message":"qsrv.ai|add|acme|'$r'|SHA256:a|-|||2026-12-30T00:00:00Z|'$n'"}'
+        ,
+        .flags = .{ .permissions = .executable_file },
+    });
+    const env: tools.EnvLookup = .{ .path_override = bin };
+    var fingerprint = "SHA256:a".*;
+    const key: trust.SshPublicKeyInfo = .{ .key_type = &.{}, .key_blob = &.{}, .canonical_line = &.{}, .fingerprint = &fingerprint };
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, io_arg: std.Io, tool_env: tools.EnvLookup, public: *const trust.SshPublicKeyInfo) !void {
+            const repo = try repoNameAlloc(alloc, "Tool");
+            defer alloc.free(repo);
+            const nonce = "2795ce1efe74f8b9e6dea5735401d1cdec8c85593bb13d84";
+            try checkChallenge(alloc, .{
+                .nonce = nonce,
+                .fingerprint = "SHA256:a",
+                .message = "qsrv.ai|add|acme|tool|SHA256:a|-|||2026|" ++ nonce,
+            }, .add, "acme", repo, public.fingerprint);
+            try change(alloc, io_arg, DEFAULT_URL, .add, "acme", repo, "key", public, tool_env);
+        }
+    }.body, .{ io, env, &key });
+    try std.testing.expect(runs >= 8);
+    // The registry confirms the repository tool, not odd.
+    try std.testing.expectError(error.MalformedResponse, change(a, io, DEFAULT_URL, .add, "acme", "odd", "key", &key, env));
+}
+
+test "error-path: baseUrlAlloc, request" {
     const qsgate = @import("qsgate");
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -339,7 +521,7 @@ test "error-path: baseUrlAlloc, get" {
         fn body(alloc: Allocator, io_arg: std.Io, path: []const u8) !void {
             const base = try baseUrlAlloc(alloc, ALIAS_URL);
             defer alloc.free(base);
-            var answer = try get(alloc, io_arg, base, "/api/packages/x", .{ .path_override = path });
+            var answer = try request(alloc, io_arg, base, "/api/packages/x", null, .{ .path_override = path });
             defer answer.deinit(alloc);
             try std.testing.expectEqualStrings("{}", answer.body);
         }

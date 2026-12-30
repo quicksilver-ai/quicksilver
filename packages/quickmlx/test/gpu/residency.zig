@@ -1808,18 +1808,23 @@ test "gpu: #554 mlx_set_wired_limit and mlx_set_memory_limit enforce residency b
     const rec_ws = m.runtimeRecommendedWorkingSetForTest();
     if (rec_ws > 0) {
         try std.testing.expectEqual(rec_ws, m.runtimeResidencyBudgetForTest());
-        // #1056 N2: maxRecommendedWorkingSet() reports ledger.budgetBytes() so setting
-        // wired_limit to max_recommended_working_set_size succeeds and +4096 fails.
+        // The reported maximum is the wired ceiling. Metal's own working set is above it when
+        // `iogpu.wired_limit_mb` is raised into the OS reserve: a limit up to the working set is
+        // accepted and clamped to the ceiling, a higher one is refused (#1028).
         try std.testing.expectEqual(rec_ws, m.maxRecommendedWorkingSet());
+        const metal_ws: usize = @intCast(try m.runtimeDeviceForTest().?.recommendedWorkingSetBytes());
         var prev_w_max: usize = 999;
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_wired_limit(&prev_w_max, rec_ws));
         try std.testing.expectEqual(@as(usize, 0), prev_w_max);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_wired_limit(&prev_w_max, metal_ws));
+        try std.testing.expectEqual(rec_ws, prev_w_max);
+        try std.testing.expectEqual(rec_ws, m.runtimeResidencyBudgetForTest());
         var prev_w_over: usize = 999;
-        try std.testing.expect(m.mlx_set_wired_limit(&prev_w_over, rec_ws +| 4096) != 0);
+        try std.testing.expect(m.mlx_set_wired_limit(&prev_w_over, metal_ws +| 4096) != 0);
         // Restore tracked wired_limit to 0 so section 2 observes the clean baseline.
         var prev_w_reset: usize = 999;
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_wired_limit(&prev_w_reset, 0));
-        try std.testing.expectEqual(rec_ws, prev_w_reset);
+        try std.testing.expectEqual(metal_ws, prev_w_reset);
     }
     var cached_before: usize = 0;
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_cache_memory(&cached_before));

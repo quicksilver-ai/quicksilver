@@ -4943,9 +4943,9 @@ fn printKeyRow(ctx: *Ctx, name: []const u8, path: []const u8, selected: ?config.
 }
 
 /// The path of the key that the command names, or of the selected key.
-fn keyArgPath(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror![]u8 {
+fn keyArgPath(ctx: *Ctx, named: ?[]const u8) anyerror![]u8 {
     const home_env = ctx.cli_env.homeEnv();
-    if (parsed.positional(0)) |spec| {
+    if (named) |spec| {
         return publisher_keys.findPath(ctx.gpa, home_env, spec) catch |err| {
             printKeyError(spec, err);
             return err;
@@ -4963,13 +4963,13 @@ fn keyArgPath(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror![]u8 {
 }
 
 fn cmdKeyShow(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    const path = try keyArgPath(ctx, parsed);
+    const path = try keyArgPath(ctx, parsed.positional(0));
     defer ctx.gpa.free(path);
     try printKey(ctx, path);
 }
 
 fn cmdKeyExport(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    const path = try keyArgPath(ctx, parsed);
+    const path = try keyArgPath(ctx, parsed.positional(0));
     defer ctx.gpa.free(path);
     var key = publisher_keys.readPublicKey(ctx.gpa, ctx.io, path, ctx.cli_env.toolEnv()) catch |err| {
         printKeyError(path, err);
@@ -5040,6 +5040,53 @@ fn cmdRegistryHistory(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
 }
 
+fn cmdRegistryRegister(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    try changeRegistry(ctx, parsed, .register);
+}
+
+fn cmdRegistryAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    try changeRegistry(ctx, parsed, .add);
+}
+
+fn cmdRegistryRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    try changeRegistry(ctx, parsed, .remove);
+}
+
+fn changeRegistry(ctx: *Ctx, parsed: *const cli_args.Parsed, action: registry.Action) anyerror!void {
+    const target = parsed.positional(0).?;
+    const slash = if (action == .register) target.len else std.mem.indexOfScalar(u8, target, '/') orelse {
+        std.debug.print("qpk registry: write the repository as <org>/<repo>, not '{f}'\n", .{screen(target)});
+        return error.InvalidArgs;
+    };
+    const org = try registry.orgNameAlloc(ctx.gpa, target[0..slash]);
+    defer ctx.gpa.free(org);
+    const repo: ?[]u8 = if (action == .register) null else try registry.repoNameAlloc(ctx.gpa, target[slash + 1 ..]);
+    defer if (repo) |name| ctx.gpa.free(name);
+    const base_url = try registry.baseUrlAlloc(ctx.gpa, ctx.cli_env.cfg.get(.qpk_registry_url));
+    defer ctx.gpa.free(base_url);
+
+    const tool_env = ctx.cli_env.toolEnv();
+    const key_path = try keyArgPath(ctx, parsed.get("--key"));
+    defer ctx.gpa.free(key_path);
+    var key = publisher_keys.readPublicKey(ctx.gpa, ctx.io, key_path, tool_env) catch |err| {
+        printKeyError(key_path, err);
+        return err;
+    };
+    defer key.deinit(ctx.gpa);
+    if (!std.mem.eql(u8, key.key_type, "ssh-ed25519")) {
+        std.debug.print("qpk registry: the registry takes only ssh-ed25519 keys, and '{s}' is {s}\n", .{ key_path, key.key_type });
+        return error.InvalidSshKey;
+    }
+    std.debug.print("qpk registry: signing with the key {s}\n", .{key.fingerprint});
+    try registry.change(ctx.gpa, ctx.io, base_url, action, org, repo, key_path, &key, tool_env);
+    const done = switch (action) {
+        .register => "registered",
+        .add => "added",
+        .remove => "removed",
+    };
+    try writeStdoutFmt(ctx.gpa, ctx.io, "{s} {s}{s}{s}\n", .{ done, org, if (repo == null) "" else "/", repo orelse "" });
+}
+
 fn handlerFor(id: cli_args.CommandId) Handler {
     return switch (id) {
         .help => cmdHelp,
@@ -5095,6 +5142,9 @@ fn handlerFor(id: cli_args.CommandId) Handler {
         .registry_orgs => cmdRegistryOrgs,
         .registry_show => cmdRegistryShow,
         .registry_history => cmdRegistryHistory,
+        .registry_register => cmdRegistryRegister,
+        .registry_add => cmdRegistryAdd,
+        .registry_remove => cmdRegistryRemove,
         .script_shorthand => cmdRun,
         .patch_group, .skill_group, .store_group, .config_group, .trust_group, .key_group, .registry_group => unreachable,
     };

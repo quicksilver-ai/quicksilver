@@ -727,6 +727,32 @@ pub fn deriveSshPublicKeyFromSigningKeyAlloc(
     return try canonicalizeAndFingerprintSshPubKeyAlloc(a, io, sib_bytes, tool_env);
 }
 
+/// The armored SSH signature of `text`. A signature is valid only in its `namespace`.
+pub fn signTextAlloc(
+    a: Allocator,
+    io: std.Io,
+    key_path: []const u8,
+    namespace: []const u8,
+    text: []const u8,
+    tool_env: tools.EnvLookup,
+) Error![]u8 {
+    var res = tools.run(a, io, .ssh_keygen_sign, .{
+        .tool_args = &.{ "-Y", "sign", "-f", key_path, "-n", namespace },
+        .stdin_data = text,
+        .env_lookup = tool_env,
+    }) catch |err| switch (err) {
+        tools.Error.OutOfMemory => return error.OutOfMemory,
+        tools.Error.ToolNotFound => return error.SshKeygenNotFound,
+        else => return error.SshKeygenFailed,
+    };
+    defer res.deinit(a);
+    if (res.status != .exited or res.status.exited != 0 or !isSshSignatureArmored(res.stdout)) {
+        std.debug.print("qpk: ssh-keygen -Y sign failed: {s}\n", .{std.mem.trim(u8, res.stderr, " \t\r\n")});
+        return error.SshKeygenFailed;
+    }
+    return a.dupe(u8, res.stdout);
+}
+
 /// Signs `sums_body` with `ssh-keygen -Y sign -n qpk-release`, atomically writes the
 /// armored SSH signature to `sig_path`, and immediately self-verifies it against `pub_info`.
 pub fn signAndSelfVerifySumsSsh(
@@ -740,26 +766,14 @@ pub fn signAndSelfVerifySumsSsh(
     tool_env: tools.EnvLookup,
 ) Error!void {
     _ = sums_path;
-    var sign_res = tools.run(a, io, .ssh_keygen_sign, .{
-        .tool_args = &.{ "-Y", "sign", "-f", key_path, "-n", SSH_SIGN_NAMESPACE },
-        .stdin_data = sums_body,
-        .env_lookup = tool_env,
-    }) catch |err| switch (err) {
-        tools.Error.OutOfMemory => return error.OutOfMemory,
-        tools.Error.ToolNotFound => return error.SshKeygenNotFound,
-        else => return error.SshKeygenFailed,
-    };
-    defer sign_res.deinit(a);
-    if (sign_res.status != .exited or sign_res.status.exited != 0 or !isSshSignatureArmored(sign_res.stdout)) {
-        std.debug.print("qpk publish: ssh-keygen -Y sign failed: {s}\n", .{std.mem.trim(u8, sign_res.stderr, " \t\r\n")});
-        return error.SshKeygenFailed;
-    }
+    const sig = try signTextAlloc(a, io, key_path, SSH_SIGN_NAMESPACE, sums_body, tool_env);
+    defer a.free(sig);
 
     const sig_parent = std.fs.path.dirname(sig_path) orelse ".";
     const sig_base = std.fs.path.basename(sig_path);
     var sig_dir = store.Dir.openPath(a, sig_parent) catch return error.IoFailed;
     defer sig_dir.close();
-    fsopen.replaceFile(a, sig_dir.fd, sig_base, sign_res.stdout, .{ .source = .project, .max_bytes = 0 }) catch |err| switch (err) {
+    fsopen.replaceFile(a, sig_dir.fd, sig_base, sig, .{ .source = .project, .max_bytes = 0 }) catch |err| switch (err) {
         fsopen.Error.OutOfMemory => return error.OutOfMemory,
         else => return error.IoFailed,
     };
@@ -1381,7 +1395,7 @@ pub fn verifyThirdPartySshRelease(
     return .untrusted_fallback;
 }
 
-test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc, parseTrustPublisherOverrideAlloc, parseTrustPublisherOverridesAlloc, allowedSignersPathAlloc, validateSshPubKeyWireBlob, computeSshKeyFingerprintAlloc, parseAllowedSigners, loadAllowedSigners, tryParseAndFingerprintSshPubKeyAlloc, canonicalizeAndFingerprintSshPubKeyAlloc, readRegularFileAlloc, checkSigningKeyFile, deriveSshPublicKeyFromSigningKeyAlloc, signAndSelfVerifySumsSsh, addTrustedPublisher, listTrustedPublishers, removeTrustedPublisher, verifyWithSingleOwnerAllowedSigners, checkNovalidateFingerprintAlloc, formatTrustedFingerprintsAlloc, verifyKnownPublisher, verifyOfficialRelease, verifyThirdPartySshRelease" {
+test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc, parseTrustPublisherOverrideAlloc, parseTrustPublisherOverridesAlloc, allowedSignersPathAlloc, validateSshPubKeyWireBlob, computeSshKeyFingerprintAlloc, parseAllowedSigners, loadAllowedSigners, tryParseAndFingerprintSshPubKeyAlloc, canonicalizeAndFingerprintSshPubKeyAlloc, readRegularFileAlloc, checkSigningKeyFile, deriveSshPublicKeyFromSigningKeyAlloc, signTextAlloc, signAndSelfVerifySumsSsh, addTrustedPublisher, listTrustedPublishers, removeTrustedPublisher, verifyWithSingleOwnerAllowedSigners, checkNovalidateFingerprintAlloc, formatTrustedFingerprintsAlloc, verifyKnownPublisher, verifyOfficialRelease, verifyThirdPartySshRelease" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1798,6 +1812,7 @@ test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc,
                 var dp = dp_val;
                 dp.deinit(alloc);
             } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (signTextAlloc(alloc, io_arg, kp, SSH_SIGN_NAMESPACE, sb, te)) |sig| alloc.free(sig) else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
             if (signAndSelfVerifySumsSsh(alloc, io_arg, kp, pub_info, sp, sb, sigp, te)) {} else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
             if (addTrustedPublisher(alloc, io_arg, he, "oompub", pub_info.canonical_line, te)) |ar_val| {
                 var ar = ar_val;

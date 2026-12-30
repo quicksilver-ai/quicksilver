@@ -7,8 +7,12 @@
 //! Every `metal` invocation must name the verified macOS SDK via `-isysroot <sdk_path>` so AIR
 //! checks and unit tests compile against the exact same headers as shipping AOT builds rather
 //! than silently picking up the host OS's installed Metal headers.
+//!
+//! `checkAirHygiene` checks the AIR that such a command writes. The module is exported, so a kernel
+//! package outside this repository can use it too.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const MetalCliError = error{
     InvalidMetalBin,
@@ -706,6 +710,91 @@ pub fn verifyEmbeddedMetallibs(
         found += 1;
     }
     return found;
+}
+
+/// Checks the text AIR of one kernel (`MetalCompileOutput.llvm_ir`): it holds the function `expected_kernel_sym`,
+/// no helper that was not inlined, and no array on the private stack.
+pub fn checkAirHygiene(
+    ir_text: []const u8,
+    expected_kernel_sym: []const u8,
+    is_metal4: bool,
+) !void {
+    // 1. Refuse any outlined user helper `define` (only the kernel entry + Metal 4.0 `metal::`/`mpp::` tensor intrinsics).
+    var pos: usize = 0;
+    var found_kernel = false;
+    while (std.mem.indexOfPos(u8, ir_text, pos, "define ")) |dpos| {
+        const line_end = std.mem.indexOfScalarPos(u8, ir_text, dpos, '\n') orelse ir_text.len;
+        const line = ir_text[dpos..line_end];
+        if (std.mem.indexOfScalar(u8, line, '@')) |at| {
+            const after = line[at + 1 ..];
+            const sym_end = std.mem.indexOfAny(u8, after, " (") orelse after.len;
+            const sym = after[0..sym_end];
+            if (std.mem.eql(u8, sym, expected_kernel_sym)) {
+                found_kernel = true;
+            } else if (is_metal4 and (std.mem.startsWith(u8, sym, "_ZN5metal") or std.mem.startsWith(u8, sym, "_ZN3mpp"))) {
+                // Metal 4.0 tensor / cooperative_tensor intrinsic wrapper.
+            } else {
+                if (!builtin.is_test) {
+                    std.debug.print("[zero-overhead] FAIL (air-hygiene): unexpected outlined define @{s} in {s}\n", .{ sym, expected_kernel_sym });
+                }
+                return error.OutlinedHelperCallDetected;
+            }
+        }
+        pos = line_end;
+    }
+    if (!found_kernel) return error.MissingFunctionInIr;
+
+    // 2. Refuse unexpected private stack allocas (spills). Only hardware simdgroup_matrix (Metal 3.2)
+    //    and Metal 4.0 tensor/matmul2d descriptor/cooperative_tensor handles are permitted.
+    var line_it = std.mem.splitScalar(u8, ir_text, '\n');
+    while (line_it.next()) |line| {
+        if (std.mem.indexOf(u8, line, " alloca ") == null) continue;
+        if (std.mem.indexOf(u8, line, "struct.metal::simdgroup_matrix") != null) continue;
+        if (is_metal4 and (std.mem.indexOf(u8, line, "struct.mpp::tensor_ops::matmul2d_descriptor") != null or
+            std.mem.indexOf(u8, line, "struct.metal::array") != null or
+            std.mem.indexOf(u8, line, "alloca [2 x i32]") != null or
+            std.mem.indexOf(u8, line, "alloca i8, i64 %") != null))
+        {
+            continue;
+        }
+        if (!builtin.is_test) {
+            std.debug.print("[zero-overhead] FAIL (air-hygiene): unexpected private stack alloca in {s}: {s}\n", .{ expected_kernel_sym, line });
+        }
+        return error.UnexpectedAllocaInMetalAir;
+    }
+}
+
+test "metal_cli: checkAirHygiene rejects outlined helpers and private spills" {
+    const clean_ir =
+        \\define void @qs_fus__ops_rms_norm_bf16() {
+        \\  ret void
+        \\}
+        \\
+    ;
+    try checkAirHygiene(clean_ir, "qs_fus__ops_rms_norm_bf16", false);
+    try std.testing.expectError(error.MissingFunctionInIr, checkAirHygiene("declare void @qs_fus__ops_rms_norm_bf16()\n", "qs_fus__ops_rms_norm_bf16", false));
+
+    const outlined_ir =
+        \\define void @qs_fus__ops_rms_norm_bf16() {
+        \\  ret void
+        \\}
+        \\define float @qs_helper_outlined() {
+        \\  ret float 0.0
+        \\}
+        \\
+    ;
+    try std.testing.expectError(error.OutlinedHelperCallDetected, checkAirHygiene(outlined_ir, "qs_fus__ops_rms_norm_bf16", false));
+
+    const spill_ir =
+        \\define void @qs_fus__ops_rms_norm_bf16() {
+        \\  %s = alloca [16 x float], align 4
+        \\  ret void
+        \\}
+        \\
+    ;
+    for ([_]bool{ false, true }) |is_metal4| {
+        try std.testing.expectError(error.UnexpectedAllocaInMetalAir, checkAirHygiene(spill_ir, "qs_fus__ops_rms_norm_bf16", is_metal4));
+    }
 }
 
 test "metal_cli: appendMetalCompileArgs enforces -isysroot and canonical flag order" {

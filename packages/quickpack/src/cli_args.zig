@@ -111,6 +111,9 @@ pub const CommandId = enum {
     registry_orgs,
     registry_show,
     registry_history,
+    registry_register,
+    registry_add,
+    registry_remove,
     script_shorthand,
 };
 
@@ -288,6 +291,10 @@ const JSON_FLAGS = [_]Flag{
     .{ .name = "--json", .value = .none },
 };
 
+const REGISTRY_KEY_FLAGS = [_]Flag{
+    .{ .name = "--key", .value = .required, .value_hint = "<name|path>" },
+};
+
 const REGISTRY_SUBS = [_]Spec{
     .{
         .id = .registry_orgs,
@@ -308,6 +315,27 @@ const REGISTRY_SUBS = [_]Spec{
         .flags = &JSON_FLAGS,
         .positionals = .{ .names = &.{"<org>"}, .min = 1, .max = 1 },
         .summary = "Print the last changes of an organization, the newest first",
+    },
+    .{
+        .id = .registry_register,
+        .name = "register",
+        .flags = &REGISTRY_KEY_FLAGS,
+        .positionals = .{ .names = &.{"<org>"}, .min = 1, .max = 1 },
+        .summary = "Register your GitHub organization; its public repository .github must hold the public key as qsrv.pub",
+    },
+    .{
+        .id = .registry_add,
+        .name = "add",
+        .flags = &REGISTRY_KEY_FLAGS,
+        .positionals = .{ .names = &.{"<org>/<repo>"}, .min = 1, .max = 1 },
+        .summary = "List a public GitHub repository of your organization",
+    },
+    .{
+        .id = .registry_remove,
+        .name = "remove",
+        .flags = &REGISTRY_KEY_FLAGS,
+        .positionals = .{ .names = &.{"<org>/<repo>"}, .min = 1, .max = 1 },
+        .summary = "Take a repository off the list; the repository and its releases stay on GitHub",
     },
 };
 
@@ -645,7 +673,7 @@ pub const COMMANDS = [_]Spec{
     .{
         .id = .registry_group,
         .name = "registry",
-        .summary = "Show organizations on the package registry (qsrv.ai); a listing never makes a package trusted",
+        .summary = "Show or change organizations on the package registry (qsrv.ai); a listing never makes a package trusted",
         .sub = &REGISTRY_SUBS,
     },
     .{

@@ -553,7 +553,7 @@ pub const Args = struct {
     git_address: ?[]const u8 = null,
     /// Subcommand arguments for `gh_release`, `tar_create`, and `openssl_sign`.
     tool_args: []const []const u8 = &.{},
-    /// Optional stdin payload (`git_publish` for `mktag` / `update-ref --stdin`).
+    /// Optional stdin payload (`git_publish` for `mktag` / `update-ref --stdin`). With it, `registry_api` sends a POST.
     stdin_data: ?[]const u8 = null,
     /// Optional stdout byte cap override (must not exceed the row's `SPEC_TABLE` cap).
     stdout_cap_override: ?usize = null,
@@ -1874,6 +1874,8 @@ const CURL_FLAGS = [_][]const u8{ "-q", "-fsS", "-g", "-L", "--connect-timeout",
 /// For the response headers in the output. Without the second flag, the answer of an HTTPS proxy comes first and looks
 /// like the response.
 const CURL_HEADER_FLAGS = [_][]const u8{ "-i", "--suppress-connect-headers" };
+/// No `-L`: the registry never redirects.
+const CURL_REGISTRY_FLAGS = [_][]const u8{ "-q", "-sS" } ++ CURL_HEADER_FLAGS ++ [_][]const u8{ "-g", "-H", "Accept: application/json", "-H", "User-Agent: qpk" };
 
 /// The stdin of `git fetch --stdin`: one full object id per line, and nothing else.
 fn idLinesAlloc(allocator: Allocator, ids: []const []const u8) Error![]u8 {
@@ -2006,17 +2008,12 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
                     "--speed-time",
                     "60",
                 })
+            else if (purpose == .registry_api and args.stdin_data != null)
+                // The registry reads from GitHub before it answers a POST.
+                &(CURL_REGISTRY_FLAGS ++ [_][]const u8{ "--max-time", "30", "-H", "Content-Type: application/json", "--data-binary", "@-" })
             else if (purpose == .registry_api)
-                // No `-L`: the registry never redirects. A user waits for the answer, so the whole request is short.
-                &([_][]const u8{ "-q", "-sS" } ++ CURL_HEADER_FLAGS ++ [_][]const u8{
-                    "-g",
-                    "-H",
-                    "Accept: application/json",
-                    "-H",
-                    "User-Agent: qpk",
-                    "--max-time",
-                    "5",
-                })
+                // A user waits for the answer, so the whole request is short.
+                &(CURL_REGISTRY_FLAGS ++ [_][]const u8{ "--max-time", "5" })
             else if (args.include_headers)
                 &(CURL_FLAGS ++ CURL_HEADER_FLAGS)
             else
@@ -2144,7 +2141,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
 
     const id_lines: ?[]u8 = if (purpose == .git_untrusted_fetch and args.fetch_ids.len > 0) try idLinesAlloc(allocator, args.fetch_ids) else null;
     defer if (id_lines) |lines| allocator.free(lines);
-    const effective_stdin: ?[]const u8 = auth_cfg orelse id_lines orelse (if (purpose == .git_publish or purpose == .ssh_keygen_sign or purpose == .ssh_keygen_verify) args.stdin_data else null);
+    const effective_stdin: ?[]const u8 = auth_cfg orelse id_lines orelse (if (purpose == .git_publish or purpose == .registry_api or purpose == .ssh_keygen_sign or purpose == .ssh_keygen_verify) args.stdin_data else null);
     const capture_download_http_code = purpose == .hf_download or purpose == .url_download;
     const effective_stdout_mode: StdoutMode = if (capture_download_http_code)
         .{ .bytes = 32 }
