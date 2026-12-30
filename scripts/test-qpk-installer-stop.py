@@ -404,10 +404,11 @@ def the_same_keys_everywhere(work: Path) -> None:
 
 
 def main() -> int:
-    # A shell starts background jobs, as test-qpk-projects.sh does, with SIGINT and SIGQUIT ignored,
-    # and the installer would inherit that.
+    # The installer keeps a signal ignored that its caller ignores: SIGHUP under nohup, SIGINT and SIGQUIT
+    # in a background job of a shell, as test-qpk-projects.sh starts them.
     signal.signal(signal.SIGINT, signal.default_int_handler)
-    signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+    for number in (signal.SIGHUP, signal.SIGQUIT, signal.SIGTERM, signal.SIGTSTP):
+        signal.signal(number, signal.SIG_DFL)
     red = 0
     for case in (a_stop_signal_cleans_up, ctrl_z_also_stops_the_download,
                  a_signal_reaches_a_program_that_is_being_started, the_next_run_cleans_up,
