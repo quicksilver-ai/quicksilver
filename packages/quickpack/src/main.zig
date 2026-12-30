@@ -203,8 +203,12 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         return err;
     };
     defer gi_plan.deinit(allocator);
-    for (files) |f| {
-        project_init.writeProjectFile(allocator, fsopen.CWD, f, force) catch |err| return reportInitFile(f.path, "write", err);
+    for (files, 0..) |f, written| {
+        project_init.writeProjectFile(allocator, fsopen.CWD, f, force) catch |err| {
+            const reported = reportInitFile(f.path, "write", err);
+            if (written > 0) std.debug.print("qpk init: {d} of {d} files are written. Solve the problem, then run it again with --force\n", .{ written, files.len });
+            return reported;
+        };
     }
     for ([_][]const u8{
         manifest.STORE_DIR ++ "/backends",

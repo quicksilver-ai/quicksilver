@@ -199,7 +199,8 @@ pub const TEMPLATES = [_]Template{
 };
 
 /// The quicksilver archive that the templates build with. A commit cannot name its own hash, so this is an older
-/// commit of `main`. Each qpk release moves it.
+/// commit. `scripts/test-qpk-init-template.py` builds each template with it, and requires that it contains the
+/// previous qpk release. So the pull request with a new qpk version moves it.
 const TEMPLATE_QUICKSILVER_COMMIT = "9ea0f1ac8425b1f402407a0813ba8ee455a05d7b";
 const TEMPLATE_QUICKSILVER_HASH = "quicksilver-0.1.0-v3PSMwCVLwOlhePLxq7CSc7bYXXOtcQpsxMEMZKOsHJG";
 
@@ -250,9 +251,8 @@ pub fn renderTemplate(arena: Allocator, template: *const Template, pkg_name: []c
 /// Refuses a target that exists, unless `force` replaces it. A link, also as a folder on the way, is always refused.
 pub fn checkTarget(allocator: Allocator, dir_fd: fsopen.Fd, path: []const u8, force: bool) (fsopen.Error || error{AlreadyExists})!void {
     const st = try fsopen.statAnyOptional(allocator, dir_fd, path, .{ .source = .project, .max_bytes = 0 }) orelse return;
-    if (!force) return error.AlreadyExists;
     switch (st.kind) {
-        .file => {},
+        .file => if (!force) return error.AlreadyExists,
         .symlink => return error.IsSymlink,
         else => return error.NotRegular,
     }
