@@ -117,15 +117,25 @@ YAML
 parent a '^1.0.0'
 parent b '<1.5.0'
 "$qpk" init diamond
-if "$qpk" install ./a ./b >log 2>&1; then
+"$qpk" add ./a --no-install
+"$qpk" add ./b --no-install
+if "$qpk" install >log 2>&1; then
   echo "ERROR: qpk install resolved unpinned transitive SemVer ranges without qpk lock" >&2
   exit 1
 fi
 grep -q UnboundEdge log
-"$qpk" add ./a --no-install
-"$qpk" add ./b --no-install
 "$qpk" lock
+cp quickpack.lock locked
 "$qpk" install --frozen
+# Named on the command line, the same two packages give the same lock.
+mkdir ../diamond-named
+cp -R a b ../diamond-named
+(
+  cd ../diamond-named
+  "$qpk" init diamond
+  "$qpk" install ./a ./b
+  cmp quickpack.lock ../diamond/locked
+)
 left=$("$qpk" path selected --from a)
 test "$left" = "$("$qpk" path selected --from b)"
 git -C ../upstream show v1.0.0:src/core/file.zig | cmp - "$left/src/core/file.zig"

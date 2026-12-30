@@ -111,6 +111,7 @@ const Ctx = struct {
     cli_env: CliEnv,
     global_dir: ?[]const u8 = null,
     auto_global: bool = false,
+    plain_names: PlainNames,
 };
 
 const Handler = *const fn (*Ctx, *const cli_args.Parsed) anyerror!void;
@@ -227,6 +228,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var publishers = try CliPublishers.init(ctx, parsed);
     defer publishers.deinit(ctx.gpa);
 
+    try startUserPackages(ctx, .add, parsed.positionals.items);
     var gen = try fetcher.openGenerationWrite(allocator, io, ctx.cli_env.homeEnv(), ctx.global_dir);
     defer gen.deinit();
 
@@ -234,9 +236,13 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer m.deinit();
 
     // With `--name`, the user asks for an entry of that name, whatever is declared already.
-    const spec: package_arg.Spec = switch (package_arg.resolve(if (explicit_name == null) &m else null, spec_str)) {
+    const spec: package_arg.Spec = found: switch (package_arg.resolve(if (explicit_name == null) &m else null, spec_str)) {
         .spec => |s| s,
-        .unknown => .{ .text = spec_str },
+        .unknown => {
+            var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.add, process_scope.get()));
+            defer lf.deinit();
+            continue :found try findPlainName(ctx, .add, &m, &lf, spec_str, explicit_name != null);
+        },
         .declared => |name| {
             const pin = try m.findDepConst(name).?.formatSourceDisplayAlloc(allocator);
             defer allocator.free(pin);
@@ -261,7 +267,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
     if (!no_install) {
         const gh_api_off = if (ctx.cli_env.cfg.get(.qpk_github_api_url)) |u| std.mem.eql(u8, u, "off") else false;
-        const is_github_candidate = (spec.short != null or spec.isBackend() or std.mem.startsWith(u8, spec.text, "github:")) and !gh_api_off;
+        const is_github_candidate = (spec.isGithub() or spec.isBackend()) and !gh_api_off;
         const needs_zig = (spec.requiresZig() or
             (explicit_build != null and (manifest.BuildCommandView{ .shell = explicit_build.? }).usesZig())) and !is_github_candidate;
         if (needs_zig) {
@@ -337,10 +343,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const dep_name = try allocator.dupe(u8, dep.name);
     defer allocator.free(dep_name);
 
-    const replaced: ?[]u8 = if (m.findDepConst(dep_name)) |old|
-        (if (manifest_edit.sameSource(old, &dep)) null else try old.formatSourceDisplayAlloc(allocator))
-    else
-        null;
+    const replaced = try manifest_edit.replacedAlloc(allocator, &m, &dep);
     defer if (replaced) |r| allocator.free(r);
 
     try manifest_edit.putDep(allocator, &m, &dep, explicit_build != null);
@@ -363,7 +366,8 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .allow_tty_trust_prompt = true,
             .local_only = parsed.has("--local"),
             .positionals = &names,
-            .source_spec = spec_str,
+            .source_spec = spec.text,
+            .registry_names = if (spec.from_registry) &names else &.{},
         });
     }
     if (ctx.global_dir != null) {
@@ -371,7 +375,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     } else {
         std.debug.print("qpk: added '{s}' to {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
     }
-    if (replaced) |was| std.debug.print("qpk: replaced '{s}' (was {s}); use --name to keep both\n", .{ dep_name, was });
+    if (replaced) |was| manifest_edit.printReplaced(dep_name, was);
 }
 
 /// Reads the kind of a new dependency from its package, with the host and trusted publishers
@@ -382,8 +386,7 @@ fn applyDeclaredKind(ctx: *Ctx, gen: *const activation.Generation, m: *manifest.
     defer rc.deinit(ctx.gpa);
     const triple = rc.triple();
     try package_arg.applyDeclaredKind(ctx.gpa, ctx.io, gen, dep, .{
-        // `qpk install` refuses a branch, tag or range without a lock, so it must not fetch one here.
-        .allow_resolution = opts.mode != .install,
+        .allow_resolution = true,
         .target_triple = triple,
         .tool_env = ctx.cli_env.toolEnv(),
         .home_env = ctx.cli_env.homeEnv(),
@@ -734,6 +737,8 @@ const InstallOptions = struct {
     request: ?@import("approval.zig").Request = null,
     positionals: []const []const u8 = &.{},
     source_spec: ?[]const u8 = null,
+    /// The new packages whose address the registry gave.
+    registry_names: []const []const u8 = &.{},
 };
 
 /// The publishers that a command knows, read once at its start (#1550).
@@ -764,6 +769,10 @@ const CliPublishers = struct {
 fn cmdInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var publishers = try CliPublishers.init(ctx, parsed);
     defer publishers.deinit(ctx.gpa);
+    // With these, qpk takes no new package.
+    if (!parsed.has("--frozen") and !parsed.has("--offline") and parsed.get("--weight") == null) {
+        try startUserPackages(ctx, .install, parsed.positionals.items);
+    }
     return runInstall(ctx, .{
         .mode = .install,
         .explicit_ep = parsed.get("--endpoint"),
@@ -933,9 +942,12 @@ fn runInstallWithGen(
     // `lock` and `update` take only names; a name that is not declared is refused below.
     const takes_specs = mode == .install or mode == .resolve_add;
     for (opts.positionals) |arg| {
-        switch (package_arg.resolve(m, arg)) {
+        found: switch (package_arg.resolve(m, arg)) {
             .declared => |name| try filter_names.append(allocator, name),
-            .unknown => try filter_names.append(allocator, arg),
+            .unknown => if (mode == .install)
+                continue :found try findPlainName(ctx, .install, m, &lf, arg, false)
+            else
+                try filter_names.append(allocator, arg),
             .spec => |spec| if (takes_specs)
                 try inline_specs.append(allocator, spec)
             else
@@ -958,11 +970,16 @@ fn runInstallWithGen(
     }
 
     // Resolve inline specs in memory and write `quickpack.yaml` only after commit.
-    var short_name_resolves = false;
     var inline_proposed: ?[]u8 = null;
     defer if (inline_proposed) |p| allocator.free(p);
     var approved_spec_dep_name: ?[]u8 = null;
     defer if (approved_spec_dep_name) |n| allocator.free(n);
+    var replaced_arena: std.heap.ArenaAllocator = .init(allocator);
+    defer replaced_arena.deinit();
+    var replaced: std.ArrayListUnmanaged([2][]const u8) = .empty;
+    var registry_names: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer registry_names.deinit(allocator);
+    try registry_names.appendSlice(allocator, opts.registry_names);
     if (inline_specs.items.len > 0) {
         var names: std.StringHashMapUnmanaged(void) = .empty;
         defer names.deinit(allocator);
@@ -975,19 +992,21 @@ fn runInstallWithGen(
                 return err;
             };
             errdefer dep.deinit(allocator);
-            if (spec.short) |entry| {
-                // The table knows its kind. A version range needs a look at the releases, as in `qpk add`.
-                if (entry.release_range != null) short_name_resolves = true;
-            } else {
+            // The kind of a short name is in its table.
+            if (spec.short == null) {
                 _ = manifest_edit.startFromDeclaredKind(m, &dep);
                 try applyDeclaredKind(ctx, gen, m, &dep, opts);
             }
             if ((try names.getOrPut(allocator, dep.name)).found_existing) return error.DuplicateDependency;
             try filter_names.append(allocator, dep.name);
+            if (spec.from_registry) try registry_names.append(allocator, dep.name);
             if (request != null and request.?.name.len == 0) {
                 approved_spec_dep_name = try allocator.dupe(u8, dep.name);
                 request.?.name = approved_spec_dep_name.?;
             }
+            if (request == null) if (try manifest_edit.replacedAlloc(replaced_arena.allocator(), m, &dep)) |was| {
+                try replaced.append(replaced_arena.allocator(), .{ try replaced_arena.allocator().dupe(u8, dep.name), was });
+            };
             try manifest_edit.putDep(allocator, m, &dep, false);
         }
         if (request == null) {
@@ -1022,11 +1041,7 @@ fn runInstallWithGen(
     }
     for (filter_names.items) |name| {
         const dep = m.findDepConst(name) orelse {
-            if (ctx.global_dir != null) {
-                short_names.printUnknownShortName(name);
-            } else {
-                std.debug.print("qpk: unknown dependency '{s}'\n", .{name});
-            }
+            std.debug.print("qpk: unknown dependency '{s}'\n", .{name});
             return error.UnknownDependency;
         };
         if (!dep.matchesEndpoint(triple.backend)) {
@@ -1162,7 +1177,7 @@ fn runInstallWithGen(
     } else if (opts.source_spec) |sspec| {
         approval_remedy_owned = try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(&.{ .{ .id = .approve, .args = &.{sspec} }, .{ .id = .install, .args = &.{sspec} } }).bare()});
     } else if (inline_specs.items.len == 1 and opts.positionals.len == 1) {
-        approval_remedy_owned = try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(&.{ .{ .id = .approve, .args = &.{opts.positionals[0]} }, .{ .id = .install, .args = &.{opts.positionals[0]} } }).bare()});
+        approval_remedy_owned = try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(&.{ .{ .id = .approve, .args = &.{inline_specs.items[0].text} }, .{ .id = .install, .args = &.{inline_specs.items[0].text} } }).bare()});
     }
 
     // A partial run cannot take other files for a package that it keeps, but these steps can.
@@ -1188,7 +1203,8 @@ fn runInstallWithGen(
         triple.backend,
         .{
             .allow_update = allow_update,
-            .allow_resolution = allow_resolution or short_name_resolves or (resolved_weight != null and !offline),
+            // A package that the command names for the first time is looked up, as in `qpk add`.
+            .allow_resolution = allow_resolution or inline_specs.items.len > 0 or (resolved_weight != null and !offline),
             .run_builds = effective_run_builds and resolved_weight == null,
             .lock_only = mode == .lock,
             .report_skipped_builds = no_build and mode != .lock,
@@ -1218,6 +1234,7 @@ fn runInstallWithGen(
             .prebuilt_host = prebuilt_host,
             .publishers = opts.publishers,
             .take_signed_files = take_signed_files,
+            .registry_names = registry_names.items,
             .legacy_v1 = lock_policy.legacy_v1,
             .explicit_global_dir = ctx.global_dir,
             .no_modify_path = opts.no_modify_path,
@@ -1232,6 +1249,7 @@ fn runInstallWithGen(
             try manifest_edit.write(allocator, gen, proposed, &renamed);
         }
     }
+    for (replaced.items) |r| manifest_edit.printReplaced(r[0], r[1]);
 
     if (ctx.auto_global and (mode == .install or mode == .resolve_add)) {
         std.debug.print("qpk: no project here: installed for your user\n", .{});
@@ -5282,35 +5300,82 @@ fn enterGlobalProjectIfRequested(
         }
     }
 
-    // Auto-init `$QUICKPACK_HOME/global/quickpack.yaml` when adding, installing, or approving
-    // inline specs or known first-party short names.
-    const auto_init = parsed.spec.id == .add or ((parsed.spec.id == .install or parsed.spec.id == .approve) and blk_in: {
-        for (parsed.positionals.items) |pos| {
-            if (package_arg.resolve(null, pos) == .spec) break :blk_in true;
-        }
-        break :blk_in false;
-    });
+    // Auto-init `$QUICKPACK_HOME/global/quickpack.yaml` when approving an inline spec or a known
+    // first-party short name. `add` and `install` do it in `startUserPackages`.
+    const auto_init = parsed.spec.id == .approve and package_arg.resolve(null, parsed.positional(0).?) == .spec;
     const gdir = try global_store.ensureGlobalProjectDir(gpa, ctx.cli_env.homeEnv(), auto_init);
     errdefer gpa.free(gdir);
 
     try fsopen.changeDirPath(gpa, gdir);
 
-    // If `qpk install <unknown>` ran outside a project (or with `-g`) before any global
-    // manifest exists, list available short names instead of failing with a cryptic ManifestNotFound.
-    if (parsed.spec.id == .install and !auto_init and parsed.positionals.items.len > 0) {
-        const has_global_manifest = try fsopen.statOptional(gpa, fsopen.CWD, manifest.MANIFEST_FILE, .{
-            .source = .project,
-            .max_bytes = 0,
-        }, .file);
-        if (has_global_manifest == null) {
-            short_names.printUnknownShortName(parsed.positionals.items[0]);
-            return error.UnknownDependency;
-        }
-    }
-
     ctx.global_dir = gdir;
     ctx.auto_global = auto_global;
     return gdir;
+}
+
+/// The addresses that the registry gave for plain names. Each name is asked for once.
+const PlainNames = struct {
+    arena: std.heap.ArenaAllocator,
+    found: std.StringHashMapUnmanaged(package_arg.Address) = .empty,
+};
+
+/// The address of a package that `add` or `install` takes for the first time by a plain name.
+fn addressOf(ctx: *Ctx, command: cli_args.CommandId, name: []const u8) !package_arg.Address {
+    if (ctx.plain_names.found.get(name)) |address| return address;
+    if (!manifest.isSafeName(name) or std.mem.indexOf(u8, name, manifest.SLOT_MARKER) != null) {
+        std.debug.print("qpk {t}: '{f}' is not a package name or an address\n", .{ command, manifest.ScreenText{ .text = name } });
+        return error.InvalidSpec;
+    }
+    const a = ctx.plain_names.arena.allocator();
+    const answer = package_arg.askRegistry(a, ctx.io, ctx.cli_env.cfg.get(.qpk_registry_url), name, ctx.cli_env.toolEnv()) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        std.debug.print("qpk: '{s}' is not declared, and its address was not found; give the address:\n  {f}\n", .{
+            name, process_scope.here(&.{.{ .id = command, .args = &.{"<owner>/<repo>"} }}).bare(),
+        });
+        return err;
+    };
+    const address = answer.found orelse {
+        short_names.printUnknownPackage(name, answer.names);
+        if (answer.matches.len > 0) std.debug.print("Packages with this name from others. To take one, give its address:\n", .{});
+        for (answer.matches) |match| std.debug.print("  {f}\n", .{match});
+        return error.UnknownDependency;
+    };
+    try ctx.plain_names.found.put(a, name, address);
+    return address;
+}
+
+/// What a name stands for that `package_arg.resolve` does not know: the declared package with the
+/// address that the registry gives, or else that address. A package that is here only for another one
+/// keeps its name, so the registry is not asked for it. `new_entry`: the user asks for an entry of its own.
+fn findPlainName(
+    ctx: *Ctx,
+    command: cli_args.CommandId,
+    m: *const manifest.Manifest,
+    lf: *const manifest.Lockfile,
+    name: []const u8,
+    new_entry: bool,
+) !package_arg.PackageArg {
+    if (m.findDepConst(name) == null and lf.hasPackage(name)) {
+        std.debug.print("qpk {t}: '{s}' is here only because another package needs it; for an entry of its own, give the address:\n  {f}\n", .{
+            command, name, process_scope.here(&.{.{ .id = command, .args = &.{"<owner>/<repo>"} }}).bare(),
+        });
+        return error.UnknownDependency;
+    }
+    const address = try addressOf(ctx, command, name);
+    const a = ctx.plain_names.arena.allocator();
+    if (!new_entry) if (package_arg.declaredAt(m, address)) |declared| return .{ .declared = try a.dupe(u8, declared) };
+    return .{ .spec = .{ .text = try std.fmt.allocPrint(a, "{f}", .{address}), .from_registry = true } };
+}
+
+/// Makes the `quickpack.yaml` of the user before the first package, if the registry knows every plain
+/// name in `args`.
+fn startUserPackages(ctx: *Ctx, command: cli_args.CommandId, args: []const []const u8) !void {
+    if (ctx.global_dir == null or args.len == 0) return;
+    if (try fsopen.statOptional(ctx.gpa, fsopen.CWD, manifest.MANIFEST_FILE, .{ .source = .project, .max_bytes = 0 }, .file) != null) return;
+    for (args) |arg| if (package_arg.resolve(null, arg) == .unknown) {
+        _ = try addressOf(ctx, command, arg);
+    };
+    ctx.gpa.free(try global_store.ensureGlobalProjectDir(ctx.gpa, ctx.cli_env.homeEnv(), true));
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -5348,7 +5413,8 @@ pub fn main(init: std.process.Init) !void {
 
     const cmd = raw_args[1];
     const rest = raw_args[2..];
-    var ctx: Ctx = .{ .gpa = gpa, .io = io, .env = init.environ_map, .cli_env = cli_env };
+    var ctx: Ctx = .{ .gpa = gpa, .io = io, .env = init.environ_map, .cli_env = cli_env, .plain_names = .{ .arena = .init(gpa) } };
+    defer ctx.plain_names.arena.deinit();
     var diag: cli_args.Diagnostic = .{};
 
     if (cli_args.isRemovedRecipeCommand(cmd)) {
