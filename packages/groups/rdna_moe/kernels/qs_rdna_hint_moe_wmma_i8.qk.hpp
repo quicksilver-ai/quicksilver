@@ -11,10 +11,12 @@
 //   - `qs_rdna_hint_moe_tiles` below, for any chunk. `pf_moe_group` (`gfx1151`, chunks above 512)
 //     writes only `{ off, cnt }[256]`, so its output needs this kernel.
 //
-// Tile geometry (4 waves = 128 threads, `BK = 64`):
-//   - `*_i8`:     `BM = 16, BN = 64`,  one  `16x16` WMMA tile per wave,  5.4 KiB LDS.
-//   - `*_i8_t32`: `BM = 32, BN = 128`, 2x2 `16x16` WMMA tiles per wave, 10.9 KiB LDS; decodes the
-//     weights of an expert half as often when it has more than 16 rows.
+// Tile geometry (4 waves = 128 threads):
+//   - `*_i8`:      `BM = 16, BN = 64, BK = 64`,  one  `16x16` WMMA tile per wave,  5.4 KiB LDS.
+//   - `*_i8_k256`: `BM = 16, BN = 64, BK = 256`, one  `16x16` WMMA tile per wave, 20.4 KiB LDS; a
+//     quarter of the barriers, and each load phase reads whole 256-weight blocks.
+//   - `*_i8_t32`:  `BM = 32, BN = 128, BK = 64`, 2x2 `16x16` WMMA tiles per wave, 10.9 KiB LDS; decodes
+//     the weights of an expert half as often when it has more than 16 rows.
 // Launch geometry: `tg_x = 128`, `grid_x = max_tiles * ceil(N / BN)` (exits when `tile_idx >= tile_count[0]`).
 //
 // AMDGPU compile requirement: `-fdenormal-fp-math=ieee` (`float_denorm_mode_16_64 == 3`).
@@ -46,8 +48,13 @@ typedef int qs_v2i __attribute__((ext_vector_type(2)));
 typedef int qs_v4i __attribute__((ext_vector_type(4)));
 typedef int qs_v8i __attribute__((ext_vector_type(8)));
 
-static constexpr qs_u32 kLdsRowU32 = 17u;
+// LDS words per tile row of `BK` int8 values. The extra word keeps the rows off the same LDS bank.
+template <qs_u32 BK>
+struct LdsRow {
+    static constexpr qs_u32 kU32 = BK / 4u + 1u;
+};
 
+template <qs_u32 BK>
 QS_FUNC QS_FORCEINLINE qs_v8i wmma_step_16x16x16(
     const qs_u32* lds_a,
     const qs_u32* lds_b,
@@ -57,6 +64,7 @@ QS_FUNC QS_FORCEINLINE qs_v8i wmma_step_16x16x16(
     qs_u32 lane,
     qs_v8i acc
 ) {
+    constexpr qs_u32 kLdsRowU32 = LdsRow<BK>::kU32;
     const qs_u32 l16 = lane & 15u;
     const qs_u32 hi = lane >> 4u;
 #if defined(__gfx1201__)
@@ -148,7 +156,8 @@ struct LoadExpB16<8u> {
     }
 };
 
-template <qs_u32 Bits, qs_u32 BN>
+// Loads the weights `[tile_n .. tile_n + BN - 1, g*256 + part*BK .. +BK-1]`, 16 per thread and pass.
+template <qs_u32 Bits, qs_u32 BN, qs_u32 BK>
 QS_FUNC QS_FORCEINLINE void load_expert_b_tile(
     qs_u32* lds_b,
     QS_GLOBAL_CONST_PTR(qs_u8) w_q_exp,
@@ -157,22 +166,24 @@ QS_FUNC QS_FORCEINLINE void load_expert_b_tile(
     qs_u32 N,
     qs_u32 K,
     qs_u32 g,
-    qs_u32 sub64,
+    qs_u32 part,
     qs_u32 tid
 ) {
+    constexpr qs_u32 kSubs = BK / 16u;         // groups of 16 weights per row
+    constexpr qs_u32 kRowsPerPass = 128u / kSubs;
     const qs_u64 c_stride = row_bytes_codes<Bits>(K);
     const qs_u64 m_stride = row_bytes_mscales<Bits>(K);
-    const qs_u32 sub_in_64 = tid & 3u;
-    const qs_u32 sub_in_256 = sub64 * 4u + sub_in_64;
-    const qs_u32 r0 = tid >> 2u;
+    const qs_u32 sub = tid % kSubs;
+    const qs_u32 sub_in_256 = part * kSubs + sub;
+    const qs_u32 r0 = tid / kSubs;
 
 #if defined(__clang__)
 #pragma clang loop unroll(full)
 #endif
-    for (qs_u32 pass = 0u; pass < BN / 32u; ++pass) {
-        const qs_u32 lr = r0 + pass * 32u;
+    for (qs_u32 pass = 0u; pass < BN / kRowsPerPass; ++pass) {
+        const qs_u32 lr = r0 + pass * kRowsPerPass;
         const qs_u32 gn = tile_n + lr;
-        const qs_u32 dst = lr * kLdsRowU32 + sub_in_64 * 4u;
+        const qs_u32 dst = lr * LdsRow<BK>::kU32 + sub * 4u;
         if (gn < N) {
             LoadExpB16<Bits>::run(lds_b, dst, w_q_exp, w_ms_exp, gn, c_stride, m_stride, g, sub_in_256);
         } else {
@@ -188,7 +199,8 @@ QS_FUNC QS_FORCEINLINE void load_expert_b_tile(
 // `GatherBySlotTok == false` -> Stage 2 (`down_proj`): reads contiguous `x_q[row0 + r]`, scales by `slot_w[row0 + r]`,
 //                               writes `y_out[row0 + r, n]`.
 // Each of the 4 waves computes `BM x BM` outputs (`T x T` WMMA tiles), so `BN = 4 * BM`.
-template <qs_u32 Bits, bool GatherBySlotTok, qs_u32 BM>
+// `BK` columns are loaded between two barriers: 64, or a whole block of 256.
+template <qs_u32 Bits, bool GatherBySlotTok, qs_u32 BM, qs_u32 BK>
 QS_FUNC QS_FORCEINLINE void moe_wmma_i8_body(
     QS_GLOBAL_CONST_PTR(qs_i8) x_q,
     QS_GLOBAL_CONST_PTR(float) x_s,
@@ -206,7 +218,12 @@ QS_FUNC QS_FORCEINLINE void moe_wmma_i8_body(
 ) {
     constexpr qs_u32 BN = 4u * BM;
     constexpr qs_u32 T = BM / 16u;
+    constexpr qs_u32 kLdsRowU32 = LdsRow<BK>::kU32;
+    constexpr qs_u32 kSubs = BK / 16u;             // groups of 16 columns per row
+    constexpr qs_u32 kGroupsA = BM * kSubs;        // groups of 16 activations per tile
+    constexpr qs_u32 kPassesA = (kGroupsA + 127u) / 128u;
     QS_STATIC_ASSERT(BM == 16u || BM == 32u, "a wave holds 1x1 or 2x2 WMMA tiles");
+    QS_STATIC_ASSERT(BK == 64u || BK == 256u, "a block of 256 columns is loaded in 4 parts or whole");
 
     const qs_u32 n_tiles = (p.N + BN - 1u) / BN;
     if (n_tiles == 0u || p.K == 0u) return;
@@ -262,15 +279,20 @@ QS_FUNC QS_FORCEINLINE void moe_wmma_i8_body(
 #endif
         for (qs_u32 i = 0u; i < T * T; ++i) c[i / T][i % T] = qs_v8i{0, 0, 0, 0, 0, 0, 0, 0};
 
-        for (qs_u32 sub64 = 0u; sub64 < 4u; ++sub64) {
-            // Load A[BM, 64] int8 into lds_a: the first BM * 4 threads load 16 B each.
-            if (tid < BM * 4u) {
-                const qs_u32 lr = tid >> 2u;
-                const qs_u32 sub_in_64 = tid & 3u;
-                const qs_u32 dst = lr * kLdsRowU32 + sub_in_64 * 4u;
+        for (qs_u32 part = 0u; part < 256u / BK; ++part) {
+            // Load A[BM, BK] int8 into lds_a, 16 B per thread and pass.
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+            for (qs_u32 pass = 0u; pass < kPassesA; ++pass) {
+                const qs_u32 group = tid + pass * 128u;
+                if (group >= kGroupsA) continue;
+                const qs_u32 lr = group / kSubs;
+                const qs_u32 sub = group % kSubs;
+                const qs_u32 dst = lr * kLdsRowU32 + sub * 4u;
                 if (lr < R) {
                     const qs_u32 src_r = lds_src_row[lr];
-                    const qs_u32 k_byte = g * 256u + sub64 * 64u + sub_in_64 * 16u;
+                    const qs_u32 k_byte = g * 256u + part * BK + sub * 16u;
                     QS_GLOBAL_CONST_PTR(qs_u32) src = (QS_GLOBAL_CONST_PTR(qs_u32))(
                         x_q + (qs_u64)src_r * (qs_u64)p.K + (qs_u64)k_byte
                     );
@@ -286,20 +308,24 @@ QS_FUNC QS_FORCEINLINE void moe_wmma_i8_body(
                 }
             }
 
-            load_expert_b_tile<Bits, BN>(lds_b, w_q_exp, w_ms_exp, tile_n, p.N, p.K, g, sub64, tid);
+            load_expert_b_tile<Bits, BN, BK>(lds_b, w_q_exp, w_ms_exp, tile_n, p.N, p.K, g, part, tid);
             QS_BARRIER_TG();
 
+            // Only 64 columns are unrolled, so that the operands of a whole block do not fill the registers.
+            for (qs_u32 k64 = 0u; k64 < BK / 64u; ++k64) {
 #if defined(__clang__)
 #pragma clang loop unroll(full)
 #endif
-            for (qs_u32 mt = 0u; mt < T; ++mt) {
-                if (mt * 16u >= R) continue;
+                for (qs_u32 mt = 0u; mt < T; ++mt) {
+                    if (mt * 16u >= R) continue;
 #if defined(__clang__)
 #pragma clang loop unroll(full)
 #endif
-                for (qs_u32 i = 0u; i < 4u * T; ++i) {
-                    const qs_u32 nt = i % T;
-                    c[mt][nt] = wmma_step_16x16x16(lds_a, lds_b, mt * 16u, wn + nt * 16u, (i / T) * 4u, lane, c[mt][nt]);
+                    for (qs_u32 i = 0u; i < 4u * T; ++i) {
+                        const qs_u32 nt = i % T;
+                        const qs_u32 k0_u32 = k64 * 16u + (i / T) * 4u;
+                        c[mt][nt] = wmma_step_16x16x16<BK>(lds_a, lds_b, mt * 16u, wn + nt * 16u, k0_u32, lane, c[mt][nt]);
+                    }
                 }
             }
             QS_BARRIER_TG();
@@ -394,7 +420,7 @@ QS_KERNEL qs_rdna_hint_moe_tiles(
     if (e == 255u) tile_count[0] = first + n;
 }
 
-#define QS_DEFINE_MOE_WMMA_KERNELS(BITS, SUFFIX, BM) \
+#define QS_DEFINE_MOE_WMMA_KERNELS(BITS, SUFFIX, BM, BK) \
 QS_KERNEL qs_rdna_hint_moe_gu_wmma_b##BITS##SUFFIX( \
     QS_BUF_IN(qs_i8, x_q, 0), \
     QS_BUF_IN(float, x_s, 1), \
@@ -408,7 +434,7 @@ QS_KERNEL qs_rdna_hint_moe_gu_wmma_b##BITS##SUFFIX( \
     QS_PARAM(QsRdnaHintMoeWmmaParams, p, 9) \
     QS_METAL_TG1_TID_ATTRS \
 ) { \
-    qs_rdna_moe_wmma::moe_wmma_i8_body<BITS##u, true, BM##u>(x_q, x_s, w_q, w_ms, w_s, tile_count, tiles, slot_tok, (QS_GLOBAL_CONST_PTR(float))0, y_out, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
+    qs_rdna_moe_wmma::moe_wmma_i8_body<BITS##u, true, BM##u, BK##u>(x_q, x_s, w_q, w_ms, w_s, tile_count, tiles, slot_tok, (QS_GLOBAL_CONST_PTR(float))0, y_out, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
 } \
 QS_KERNEL qs_rdna_hint_moe_dn_wmma_b##BITS##SUFFIX( \
     QS_BUF_IN(qs_i8, x_q, 0), \
@@ -423,21 +449,27 @@ QS_KERNEL qs_rdna_hint_moe_dn_wmma_b##BITS##SUFFIX( \
     QS_PARAM(QsRdnaHintMoeWmmaParams, p, 9) \
     QS_METAL_TG1_TID_ATTRS \
 ) { \
-    qs_rdna_moe_wmma::moe_wmma_i8_body<BITS##u, false, BM##u>(x_q, x_s, w_q, w_ms, w_s, tile_count, tiles, (QS_GLOBAL_CONST_PTR(qs_u32))0, slot_w, y_out, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
+    qs_rdna_moe_wmma::moe_wmma_i8_body<BITS##u, false, BM##u, BK##u>(x_q, x_s, w_q, w_ms, w_s, tile_count, tiles, (QS_GLOBAL_CONST_PTR(qs_u32))0, slot_w, y_out, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
 }
 
-QS_DEFINE_MOE_WMMA_KERNELS(2, _i8, 16)
-QS_DEFINE_MOE_WMMA_KERNELS(3, _i8, 16)
-QS_DEFINE_MOE_WMMA_KERNELS(4, _i8, 16)
-QS_DEFINE_MOE_WMMA_KERNELS(5, _i8, 16)
-QS_DEFINE_MOE_WMMA_KERNELS(6, _i8, 16)
-QS_DEFINE_MOE_WMMA_KERNELS(8, _i8, 16)
-QS_DEFINE_MOE_WMMA_KERNELS(2, _i8_t32, 32)
-QS_DEFINE_MOE_WMMA_KERNELS(3, _i8_t32, 32)
-QS_DEFINE_MOE_WMMA_KERNELS(4, _i8_t32, 32)
-QS_DEFINE_MOE_WMMA_KERNELS(5, _i8_t32, 32)
-QS_DEFINE_MOE_WMMA_KERNELS(6, _i8_t32, 32)
-QS_DEFINE_MOE_WMMA_KERNELS(8, _i8_t32, 32)
+QS_DEFINE_MOE_WMMA_KERNELS(2, _i8, 16, 64)
+QS_DEFINE_MOE_WMMA_KERNELS(3, _i8, 16, 64)
+QS_DEFINE_MOE_WMMA_KERNELS(4, _i8, 16, 64)
+QS_DEFINE_MOE_WMMA_KERNELS(5, _i8, 16, 64)
+QS_DEFINE_MOE_WMMA_KERNELS(6, _i8, 16, 64)
+QS_DEFINE_MOE_WMMA_KERNELS(8, _i8, 16, 64)
+QS_DEFINE_MOE_WMMA_KERNELS(2, _i8_k256, 16, 256)
+QS_DEFINE_MOE_WMMA_KERNELS(3, _i8_k256, 16, 256)
+QS_DEFINE_MOE_WMMA_KERNELS(4, _i8_k256, 16, 256)
+QS_DEFINE_MOE_WMMA_KERNELS(5, _i8_k256, 16, 256)
+QS_DEFINE_MOE_WMMA_KERNELS(6, _i8_k256, 16, 256)
+QS_DEFINE_MOE_WMMA_KERNELS(8, _i8_k256, 16, 256)
+QS_DEFINE_MOE_WMMA_KERNELS(2, _i8_t32, 32, 64)
+QS_DEFINE_MOE_WMMA_KERNELS(3, _i8_t32, 32, 64)
+QS_DEFINE_MOE_WMMA_KERNELS(4, _i8_t32, 32, 64)
+QS_DEFINE_MOE_WMMA_KERNELS(5, _i8_t32, 32, 64)
+QS_DEFINE_MOE_WMMA_KERNELS(6, _i8_t32, 32, 64)
+QS_DEFINE_MOE_WMMA_KERNELS(8, _i8_t32, 32, 64)
 #undef QS_DEFINE_MOE_WMMA_KERNELS
 
 #endif // __HIP__ && __AMDGCN__

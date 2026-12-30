@@ -14,25 +14,29 @@ const op_contract = qs.op_contract;
 const HintRoute = enum(u8) { rdna4 };
 const HintVerifyArg = enum { out };
 const HINT_ALL_KERNELS = [_][:0]const u8{
-    "qs_fmt_hint_v2_unpack_b2_i8",        "qs_fmt_hint_v2_unpack_b3_i8",        "qs_fmt_hint_v2_unpack_b4_i8",
-    "qs_fmt_hint_v2_unpack_b5_i8",        "qs_fmt_hint_v2_unpack_b6_i8",        "qs_fmt_hint_fwht256_f32",
-    "qs_fmt_hint_fwht256_quant_i8",       "qs_fmt_hint_swiglu_fwht256_f32",     "qs_fmt_hint_swiglu_fwht256_quant_i8",
-    "qs_rdna_hint_gemv_b4_f32",           "qs_rdna_hint_gemv_b5_f32",           "qs_rdna_hint_gemv_b6_f32",
-    "qs_rdna_hint_gemv_b8_f32",           "qs_rdna_hint_moe_gu_b2_f32",         "qs_rdna_hint_moe_gu_b3_f32",
-    "qs_rdna_hint_moe_gu_b4_f32",         "qs_rdna_hint_moe_gu_b5_f32",         "qs_rdna_hint_moe_gu_b6_f32",
-    "qs_rdna_hint_moe_gu_b8_f32",         "qs_rdna_hint_moe_dn_b2_f32",         "qs_rdna_hint_moe_dn_b3_f32",
-    "qs_rdna_hint_moe_dn_b4_f32",         "qs_rdna_hint_moe_dn_b5_f32",         "qs_rdna_hint_moe_dn_b6_f32",
-    "qs_rdna_hint_moe_dn_b8_f32",         "qs_rdna_hint_gemm_wmma_b4_i8",       "qs_rdna_hint_gemm_wmma_b5_i8",
-    "qs_rdna_hint_gemm_wmma_b6_i8",       "qs_rdna_hint_gemm_wmma_b8_i8",       "qs_rdna_hint_moe_gu_wmma_b2_i8",
-    "qs_rdna_hint_moe_gu_wmma_b3_i8",     "qs_rdna_hint_moe_gu_wmma_b4_i8",     "qs_rdna_hint_moe_gu_wmma_b5_i8",
-    "qs_rdna_hint_moe_gu_wmma_b6_i8",     "qs_rdna_hint_moe_gu_wmma_b8_i8",     "qs_rdna_hint_moe_dn_wmma_b2_i8",
-    "qs_rdna_hint_moe_dn_wmma_b3_i8",     "qs_rdna_hint_moe_dn_wmma_b4_i8",     "qs_rdna_hint_moe_dn_wmma_b5_i8",
-    "qs_rdna_hint_moe_dn_wmma_b6_i8",     "qs_rdna_hint_moe_dn_wmma_b8_i8",     "qs_rdna_hint_gemm_wmma_b4_i8_t128",
-    "qs_rdna_hint_gemm_wmma_b5_i8_t128",  "qs_rdna_hint_gemm_wmma_b6_i8_t128",  "qs_rdna_hint_gemm_wmma_b8_i8_t128",
-    "qs_rdna_hint_moe_gu_wmma_b2_i8_t32", "qs_rdna_hint_moe_gu_wmma_b3_i8_t32", "qs_rdna_hint_moe_gu_wmma_b4_i8_t32",
-    "qs_rdna_hint_moe_gu_wmma_b5_i8_t32", "qs_rdna_hint_moe_gu_wmma_b6_i8_t32", "qs_rdna_hint_moe_gu_wmma_b8_i8_t32",
-    "qs_rdna_hint_moe_dn_wmma_b2_i8_t32", "qs_rdna_hint_moe_dn_wmma_b3_i8_t32", "qs_rdna_hint_moe_dn_wmma_b4_i8_t32",
-    "qs_rdna_hint_moe_dn_wmma_b5_i8_t32", "qs_rdna_hint_moe_dn_wmma_b6_i8_t32", "qs_rdna_hint_moe_dn_wmma_b8_i8_t32",
+    "qs_fmt_hint_v2_unpack_b2_i8",         "qs_fmt_hint_v2_unpack_b3_i8",         "qs_fmt_hint_v2_unpack_b4_i8",
+    "qs_fmt_hint_v2_unpack_b5_i8",         "qs_fmt_hint_v2_unpack_b6_i8",         "qs_fmt_hint_fwht256_f32",
+    "qs_fmt_hint_fwht256_quant_i8",        "qs_fmt_hint_swiglu_fwht256_f32",      "qs_fmt_hint_swiglu_fwht256_quant_i8",
+    "qs_rdna_hint_gemv_b4_f32",            "qs_rdna_hint_gemv_b5_f32",            "qs_rdna_hint_gemv_b6_f32",
+    "qs_rdna_hint_gemv_b8_f32",            "qs_rdna_hint_moe_gu_b2_f32",          "qs_rdna_hint_moe_gu_b3_f32",
+    "qs_rdna_hint_moe_gu_b4_f32",          "qs_rdna_hint_moe_gu_b5_f32",          "qs_rdna_hint_moe_gu_b6_f32",
+    "qs_rdna_hint_moe_gu_b8_f32",          "qs_rdna_hint_moe_dn_b2_f32",          "qs_rdna_hint_moe_dn_b3_f32",
+    "qs_rdna_hint_moe_dn_b4_f32",          "qs_rdna_hint_moe_dn_b5_f32",          "qs_rdna_hint_moe_dn_b6_f32",
+    "qs_rdna_hint_moe_dn_b8_f32",          "qs_rdna_hint_gemm_wmma_b4_i8",        "qs_rdna_hint_gemm_wmma_b5_i8",
+    "qs_rdna_hint_gemm_wmma_b6_i8",        "qs_rdna_hint_gemm_wmma_b8_i8",        "qs_rdna_hint_moe_gu_wmma_b2_i8",
+    "qs_rdna_hint_moe_gu_wmma_b3_i8",      "qs_rdna_hint_moe_gu_wmma_b4_i8",      "qs_rdna_hint_moe_gu_wmma_b5_i8",
+    "qs_rdna_hint_moe_gu_wmma_b6_i8",      "qs_rdna_hint_moe_gu_wmma_b8_i8",      "qs_rdna_hint_moe_dn_wmma_b2_i8",
+    "qs_rdna_hint_moe_dn_wmma_b3_i8",      "qs_rdna_hint_moe_dn_wmma_b4_i8",      "qs_rdna_hint_moe_dn_wmma_b5_i8",
+    "qs_rdna_hint_moe_dn_wmma_b6_i8",      "qs_rdna_hint_moe_dn_wmma_b8_i8",      "qs_rdna_hint_gemm_wmma_b4_i8_t128",
+    "qs_rdna_hint_gemm_wmma_b5_i8_t128",   "qs_rdna_hint_gemm_wmma_b6_i8_t128",   "qs_rdna_hint_gemm_wmma_b8_i8_t128",
+    "qs_rdna_hint_moe_gu_wmma_b2_i8_t32",  "qs_rdna_hint_moe_gu_wmma_b3_i8_t32",  "qs_rdna_hint_moe_gu_wmma_b4_i8_t32",
+    "qs_rdna_hint_moe_gu_wmma_b5_i8_t32",  "qs_rdna_hint_moe_gu_wmma_b6_i8_t32",  "qs_rdna_hint_moe_gu_wmma_b8_i8_t32",
+    "qs_rdna_hint_moe_dn_wmma_b2_i8_t32",  "qs_rdna_hint_moe_dn_wmma_b3_i8_t32",  "qs_rdna_hint_moe_dn_wmma_b4_i8_t32",
+    "qs_rdna_hint_moe_dn_wmma_b5_i8_t32",  "qs_rdna_hint_moe_dn_wmma_b6_i8_t32",  "qs_rdna_hint_moe_dn_wmma_b8_i8_t32",
+    "qs_rdna_hint_moe_gu_wmma_b2_i8_k256", "qs_rdna_hint_moe_gu_wmma_b3_i8_k256", "qs_rdna_hint_moe_gu_wmma_b4_i8_k256",
+    "qs_rdna_hint_moe_gu_wmma_b5_i8_k256", "qs_rdna_hint_moe_gu_wmma_b6_i8_k256", "qs_rdna_hint_moe_gu_wmma_b8_i8_k256",
+    "qs_rdna_hint_moe_dn_wmma_b2_i8_k256", "qs_rdna_hint_moe_dn_wmma_b3_i8_k256", "qs_rdna_hint_moe_dn_wmma_b4_i8_k256",
+    "qs_rdna_hint_moe_dn_wmma_b5_i8_k256", "qs_rdna_hint_moe_dn_wmma_b6_i8_k256", "qs_rdna_hint_moe_dn_wmma_b8_i8_k256",
     "qs_rdna_hint_moe_tiles",
 };
 const HINT_VERIFY_CONTRACT: op_contract.OpContract(HintVerifyArg, HintRoute, void, void) = .{
@@ -159,7 +163,11 @@ const MoeTile = struct {
         return @intCast(max_tiles * ((N + 4 * self.bm - 1) / (4 * self.bm)));
     }
 };
-const MOE_TILES = [_]MoeTile{ .{ .suffix = "", .bm = 16 }, .{ .suffix = "_t32", .bm = 32 } };
+const MOE_TILES = [_]MoeTile{
+    .{ .suffix = "", .bm = 16 },
+    .{ .suffix = "_k256", .bm = 16 },
+    .{ .suffix = "_t32", .bm = 32 },
+};
 
 fn splitmix64Sign(k: u64) f32 {
     var z = k +% 0x9E3779B97F4A7C15;
@@ -1095,7 +1103,7 @@ fn testWmmaMoeAll(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8,
                 try expectF32BitsEqOrNan(std.mem.bytesAsSlice(f32, got_b[0 .. n_slots * N * 4]), want, kname);
             }
         }
-        std.debug.print("  PASS MoE WMMA HINT{d}: worklist, GU + DN, 16- and 32-row tiles (rows per expert {any}, N={d}, K={d}, NaN row) 0-ULP!\n", .{ bits, cnts, N, K });
+        std.debug.print("  PASS MoE WMMA HINT{d}: worklist, GU + DN, 16-, 16x256- and 32-row tiles (rows per expert {any}, N={d}, K={d}, NaN row) 0-ULP!\n", .{ bits, cnts, N, K });
     }
     std.debug.print("PASS [6/6] Universal INT8 WMMA grouped MoE (HINT2/3/4/5/6/8) 0-ULP!\n", .{});
 }
@@ -1403,7 +1411,7 @@ fn runMoeSpeedGate(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8
                 const params: QsRdnaHintMoeWmmaParams = .{ .N = N, .K = K, .max_tiles = @intCast(max_tiles) };
                 const us = try timeLaunch(ctx, bump, ticket, pso, &.{ d_xq, d_xs, d_wq, d_wm, d_ws, d_count, d_tiles, d_slot, d_y }, params, tile.groups(max_tiles, N), 128);
                 const ops = 2.0 * @as(f64, @floatFromInt(n_slots * N * K));
-                std.debug.print("  HINT{d} M={d:4} ({d:3} rows per expert), {d} rows per tile: {d:7.1}us ({d:.2} TOPS), worklist {d:.1}us\n", .{ bits, M, cnt, tile.bm, us, ops / us / 1.0e6, list_us });
+                std.debug.print("  HINT{d} M={d:4} ({d:3} rows per expert), {d} rows per tile, _i8{s}: {d:7.1}us ({d:.2} TOPS), worklist {d:.1}us\n", .{ bits, M, cnt, tile.bm, tile.suffix, us, ops / us / 1.0e6, list_us });
             }
         }
     }
