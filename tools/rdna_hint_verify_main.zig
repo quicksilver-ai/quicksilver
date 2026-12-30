@@ -29,11 +29,11 @@ const HINT_ALL_KERNELS = [_][:0]const u8{
     "qs_rdna_hint_moe_dn_wmma_b3_i8_t32_k256", "qs_rdna_hint_moe_dn_wmma_b4_i8_t32_k256", "qs_rdna_hint_moe_dn_wmma_b5_i8_t32_k256",
     "qs_rdna_hint_moe_dn_wmma_b6_i8_t32_k256", "qs_rdna_hint_moe_dn_wmma_b8_i8_t32_k256", "qs_rdna_hint_gemm_wmma_b4_i8_t128",
     "qs_rdna_hint_gemm_wmma_b5_i8_t128",       "qs_rdna_hint_gemm_wmma_b6_i8_t128",       "qs_rdna_hint_gemm_wmma_b8_i8_t128",
-    "qs_rdna_hint_moe_gu_wmma_b2_i8_k256",     "qs_rdna_hint_moe_gu_wmma_b3_i8_k256",     "qs_rdna_hint_moe_gu_wmma_b4_i8_k256",
-    "qs_rdna_hint_moe_gu_wmma_b5_i8_k256",     "qs_rdna_hint_moe_gu_wmma_b6_i8_k256",     "qs_rdna_hint_moe_gu_wmma_b8_i8_k256",
-    "qs_rdna_hint_moe_dn_wmma_b2_i8_k256",     "qs_rdna_hint_moe_dn_wmma_b3_i8_k256",     "qs_rdna_hint_moe_dn_wmma_b4_i8_k256",
-    "qs_rdna_hint_moe_dn_wmma_b5_i8_k256",     "qs_rdna_hint_moe_dn_wmma_b6_i8_k256",     "qs_rdna_hint_moe_dn_wmma_b8_i8_k256",
-    "qs_rdna_hint_moe_tiles",
+    "qs_rdna_hint_gemm_wmma_b4_i8_m128_k256",  "qs_rdna_hint_moe_gu_wmma_b2_i8_k256",     "qs_rdna_hint_moe_gu_wmma_b3_i8_k256",
+    "qs_rdna_hint_moe_gu_wmma_b4_i8_k256",     "qs_rdna_hint_moe_gu_wmma_b5_i8_k256",     "qs_rdna_hint_moe_gu_wmma_b6_i8_k256",
+    "qs_rdna_hint_moe_gu_wmma_b8_i8_k256",     "qs_rdna_hint_moe_dn_wmma_b2_i8_k256",     "qs_rdna_hint_moe_dn_wmma_b3_i8_k256",
+    "qs_rdna_hint_moe_dn_wmma_b4_i8_k256",     "qs_rdna_hint_moe_dn_wmma_b5_i8_k256",     "qs_rdna_hint_moe_dn_wmma_b6_i8_k256",
+    "qs_rdna_hint_moe_dn_wmma_b8_i8_k256",     "qs_rdna_hint_moe_tiles",
 };
 const HINT_VERIFY_CONTRACT: op_contract.OpContract(HintVerifyArg, HintRoute, void, void) = .{
     .args = .init(.{
@@ -135,6 +135,12 @@ const DenseTile = struct {
     suffix: []const u8,
     bm: usize,
     bn: usize,
+    /// The one width that has this tile; null for all widths.
+    only_bits: ?u8 = null,
+
+    fn has(self: DenseTile, bits: u8) bool {
+        return self.only_bits == null or self.only_bits.? == bits;
+    }
 
     fn groups(self: DenseTile, M: usize, N: usize) u32 {
         return @intCast(((N + self.bn - 1) / self.bn) * ((M + self.bm - 1) / self.bm));
@@ -147,6 +153,7 @@ const DenseTile = struct {
 const DENSE_TILES = [_]DenseTile{
     .{ .suffix = "", .bm = 64, .bn = 64 },
     .{ .suffix = "_t128", .bm = 128, .bn = 128 },
+    .{ .suffix = "_m128_k256", .bm = 128, .bn = 64, .only_bits = 4 },
 };
 
 /// Tile of a grouped MoE WMMA kernel: `bm` rows by `bn` columns, 128 threads.
@@ -924,6 +931,7 @@ fn testWmmaDenseAll(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u
         }
 
         for (DENSE_TILES) |tile| {
+            if (!tile.has(bits)) continue;
             var name_buf: [64]u8 = undefined;
             const kname = try std.fmt.bufPrintSentinel(&name_buf, "qs_rdna_hint_gemm_wmma_b{d}_i8{s}", .{ bits, tile.suffix }, 0);
             var pso = try ctx.dev.compileKernel(.hsaco, hsaco, kname, .fast);
@@ -1318,6 +1326,7 @@ fn runSpeedGate(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8, b
             std.debug.print("    M={d:4}: gemv={d:7.1}us  inline_wmma={d:7.1}us  unpack+wmma={d:7.1}us  (peak {d:.2} TOPS)\n", .{ M, gemv_us, inline_us, unpack_wmma_us, tops });
 
             for (DENSE_TILES) |tile| {
+                if (!tile.has(bits)) continue;
                 var name_buf: [64]u8 = undefined;
                 const kname = try std.fmt.bufPrintSentinel(&name_buf, "qs_rdna_hint_gemm_wmma_b{d}_i8{s}", .{ bits, tile.suffix }, 0);
                 var pso = try ctx.dev.compileKernel(.hsaco, hsaco, kname, .fast);
