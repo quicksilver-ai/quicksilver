@@ -4099,29 +4099,29 @@ fn resolveScanTarget(allocator: std.mem.Allocator, cwd_real: []const u8, raw_arg
         if (st.kind == .symlink) {
             const parent_in = std.fs.path.dirname(clean) orelse ".";
             const leaf = std.fs.path.basename(clean);
-            if (fetcher.realpathAlloc(allocator, parent_in)) |parent_real| {
+            if (try fsopen.canonicalPathBestEffort(allocator, parent_in)) |parent_real| {
                 defer allocator.free(parent_real);
                 return .{ .path = try joinAbsPath(allocator, parent_real, leaf), .is_symlink = true };
-            } else |_| {}
+            }
             const fallback = if (clean[0] == '/')
                 try allocator.dupe(u8, clean)
             else
                 try joinAbsPath(allocator, cwd_real, clean);
             return .{ .path = fallback, .is_symlink = true };
         }
-        if (fetcher.realpathAlloc(allocator, clean)) |real| {
+        if (try fsopen.canonicalPathBestEffort(allocator, clean)) |real| {
             return .{ .path = real, .is_symlink = false };
-        } else |_| {}
+        }
     } else |_| {
         // Target missing or unreadable: still resolve parent so store-root identity stays consistent
         // after `chdir(project_root)` (e.g. `./.quickpack` before any install).
         const parent_in = std.fs.path.dirname(clean) orelse ".";
         const leaf = std.fs.path.basename(clean);
         if (leaf.len > 0 and !std.mem.eql(u8, leaf, ".") and !std.mem.eql(u8, leaf, "..")) {
-            if (fetcher.realpathAlloc(allocator, parent_in)) |parent_real| {
+            if (try fsopen.canonicalPathBestEffort(allocator, parent_in)) |parent_real| {
                 defer allocator.free(parent_real);
                 return .{ .path = try joinAbsPath(allocator, parent_real, leaf), .is_symlink = false };
-            } else |_| {}
+            }
         }
     }
     const fallback = if (clean[0] == '/')

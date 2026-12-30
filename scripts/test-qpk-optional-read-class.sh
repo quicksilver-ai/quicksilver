@@ -555,8 +555,14 @@ import os, subprocess, sys
 qpk, project = sys.argv[1:]
 source = os.open(os.path.dirname(project), os.O_RDONLY)
 os.chdir(os.path.dirname(project))
+limit, length = os.pathconf("/", "PC_PATH_MAX"), len(os.getcwd())
 for _ in range(4096 // 200 + 1):
     os.mkdir("d" * 200)
+    if length < limit <= length + 201:
+        # Only the target of the scan is too long, not this folder.
+        run = subprocess.run([qpk, "scan", "d" * 200], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        assert "qpk scan: 0 files" in run.stderr and "move the project" not in run.stderr, (run.returncode, run.stderr)
+    length += 201
     os.chdir("d" * 200)
 os.mkdir("empty")
 os.rename(os.path.basename(project), "project", src_dir_fd=source, dst_dir_fd=os.open(".", os.O_RDONLY))
