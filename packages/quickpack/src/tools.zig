@@ -543,6 +543,14 @@ pub const Args = struct {
     git_dir: ?[]const u8 = null,
     /// Git subcommand arguments (`git_untrusted_fetch`, `git_untrusted_meta`, `git_publish`, `git_publish_remote`).
     git_args: []const []const u8 = &.{},
+    /// Object ids that `fetch --stdin` gets (`git_untrusted_fetch`). No other text reaches the
+    /// stdin of git in a repository of a stranger.
+    fetch_ids: []const []const u8 = &.{},
+    /// Git must not download content that the repository lacks (`git_untrusted_fetch`;
+    /// `git_untrusted_meta` never may).
+    no_download: bool = false,
+    /// The address for the line about a long download (`git_untrusted_fetch`).
+    git_address: ?[]const u8 = null,
     /// Subcommand arguments for `gh_release`, `tar_create`, and `openssl_sign`.
     tool_args: []const []const u8 = &.{},
     /// Optional stdin payload (`git_publish` for `mktag` / `update-ref --stdin`).
@@ -1132,6 +1140,9 @@ fn buildChildEnv(
             try env.put("GIT_TERMINAL_PROMPT", "0");
             try env.put("GIT_HTTP_LOW_SPEED_LIMIT", if (spec.stall_ms != null) GIT_FIRST_LOW_SPEED else GIT_LOW_SPEED);
             try env.put("GIT_HTTP_LOW_SPEED_TIME", if (builtin.is_test) args.test_low_speed_time orelse "60" else "60");
+            // In a partial clone every git command downloads the content that it lacks. Git before
+            // 2.45 does not know this variable; there only the tests that count bytes guard it.
+            if (spec.stall_ms == null or args.no_download) try env.put("GIT_NO_LAZY_FETCH", "1");
             if (args.ceiling_dir) |cdir| {
                 const resolved = try resolveCeilingDirAlloc(allocator, cdir);
                 defer allocator.free(resolved);
@@ -1329,6 +1340,23 @@ const Stall = struct {
     slow: bool = false,
     tries: u32 = 1,
     gate: ?*const std.atomic.Value(u32) = null,
+    /// Where git downloads from. Null when it does not download.
+    address: ?[]const u8 = null,
+    next_line_ms: u64 = FIRST_LINE_MS,
+    line_bytes: ?u64 = null,
+
+    const FIRST_LINE_MS = 30 * std.time.ms_per_s;
+    const LINE_INTERVAL_MS = 60 * std.time.ms_per_s;
+
+    /// Whether the user gets a line now, `run_ms` after the start of this try: once after
+    /// `FIRST_LINE_MS`, and then at most once per interval while the packs grow.
+    fn lineDue(self: *Stall, run_ms: u64, bytes: u64) bool {
+        if (run_ms < self.next_line_ms) return false;
+        self.next_line_ms = run_ms + LINE_INTERVAL_MS;
+        const grew = if (self.line_bytes) |last| bytes > last else true;
+        self.line_bytes = bytes;
+        return grew;
+    }
 
     /// curl's text for a transfer below `GIT_HTTP_LOW_SPEED_LIMIT`. Git hands it on.
     const SLOW_TEXT = "Operation too slow";
@@ -1492,7 +1520,12 @@ fn spawnAndRun(
         if (stall) |s| {
             const now = running.now();
             const before = pack_bytes;
-            if (ready == 0) pack_bytes = try s.packBytes(allocator);
+            const run_ms: u64 = @intCast(@divTrunc(now - start_ns, std.time.ns_per_ms));
+            const line_time = s.address != null and run_ms >= s.next_line_ms;
+            if (ready == 0 or line_time) pack_bytes = try s.packBytes(allocator);
+            if (line_time and s.lineDue(run_ms, pack_bytes)) {
+                std.debug.print("qpk: still fetching {s}, {d} MB so far\n", .{ s.address.?, pack_bytes / 1_000_000 });
+            }
             // Much longer than one `poll`: qpk itself stood still (SIGSTOP, a paused container).
             const paused = now - last_look_ns > 5 * std.time.ns_per_s;
             last_look_ns = now;
@@ -1842,6 +1875,60 @@ const CURL_FLAGS = [_][]const u8{ "-q", "-fsS", "-g", "-L", "--connect-timeout",
 /// like the response.
 const CURL_HEADER_FLAGS = [_][]const u8{ "-i", "--suppress-connect-headers" };
 
+/// The stdin of `git fetch --stdin`: one full object id per line, and nothing else.
+fn idLinesAlloc(allocator: Allocator, ids: []const []const u8) Error![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (ids) |id| {
+        // One repository has ids of one length.
+        if ((id.len != 40 and id.len != 64) or id.len != ids[0].len) return Error.IoFailed;
+        for (id) |c| if (!std.ascii.isHex(c)) return Error.IoFailed;
+        try out.appendSlice(allocator, id);
+        try out.append(allocator, '\n');
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+test "error-path: idLinesAlloc" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const sha1: []const u8 = "0123456789abcdef0123456789abcdef01234567";
+    const sha256: []const u8 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    for ([_][]const u8{ sha1, sha256 }) |id| {
+        const lines = try idLinesAlloc(gpa, &.{ id, id });
+        defer gpa.free(lines);
+        const want = try std.fmt.allocPrint(gpa, "{s}\n{s}\n", .{ id, id });
+        defer gpa.free(want);
+        try std.testing.expectEqualStrings(want, lines);
+    }
+    for ([_][]const u8{ "", "main", sha256, sha1[0..39], "0123456789abcdef0123456789abcdef0123456\n", "+refs/heads/x:refs/heads/yyyyyyyyyyyyyyy" }) |bad| {
+        try std.testing.expectError(Error.IoFailed, idLinesAlloc(gpa, &.{ sha1, bad }));
+    }
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, id: []const u8) !void {
+            a.free(try idLinesAlloc(a, &.{ id, id }));
+        }
+    }.body, .{sha1});
+    try std.testing.expect(runs >= 2);
+}
+
+test "a long download has one line after 30 seconds, and then at most one per minute while it grows" {
+    var stall: Stall = .{ .limit_ms = 0, .checkout = "" };
+    const looks = [_]struct { ms: u64, bytes: u64, line: bool }{
+        .{ .ms = 29_999, .bytes = 5, .line = false },
+        .{ .ms = 30_000, .bytes = 5, .line = true },
+        .{ .ms = 89_999, .bytes = 9, .line = false },
+        .{ .ms = 90_000, .bytes = 9, .line = true },
+        .{ .ms = 150_000, .bytes = 9, .line = false },
+        .{ .ms = 209_999, .bytes = 10, .line = false },
+        .{ .ms = 210_000, .bytes = 10, .line = true },
+    };
+    for (looks) |look| {
+        errdefer std.debug.print("at {d} ms\n", .{look.ms});
+        try std.testing.expectEqual(look.line, stall.lineDue(look.ms, look.bytes));
+    }
+}
+
 /// Runs an external tool according to its comptime `Purpose` policy row.
 pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error!RunResult {
     if (purpose == .git_publish_batch) return Error.IoFailed;
@@ -1964,6 +2051,8 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
         },
         .git_untrusted_fetch, .git_untrusted_meta => {
             try argv.appendSlice(allocator, &GIT_UNTRUSTED_ARGV_FLAGS);
+            // Without a common commit to talk about, git asks for exactly these objects.
+            if (args.fetch_ids.len > 0) try argv.appendSlice(allocator, &.{ "-c", "fetch.negotiationAlgorithm=noop" });
             if (args.git_dir) |gd| {
                 try argv.appendSlice(allocator, &.{ "-C", gd });
             }
@@ -2053,7 +2142,9 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
     else
         spec.deadline_ms;
 
-    const effective_stdin: ?[]const u8 = auth_cfg orelse (if (purpose == .git_publish or purpose == .ssh_keygen_sign or purpose == .ssh_keygen_verify) args.stdin_data else null);
+    const id_lines: ?[]u8 = if (purpose == .git_untrusted_fetch and args.fetch_ids.len > 0) try idLinesAlloc(allocator, args.fetch_ids) else null;
+    defer if (id_lines) |lines| allocator.free(lines);
+    const effective_stdin: ?[]const u8 = auth_cfg orelse id_lines orelse (if (purpose == .git_publish or purpose == .ssh_keygen_sign or purpose == .ssh_keygen_verify) args.stdin_data else null);
     const capture_download_http_code = purpose == .hf_download or purpose == .url_download;
     const effective_stdout_mode: StdoutMode = if (capture_download_http_code)
         .{ .bytes = 32 }
@@ -2069,6 +2160,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
         // `git clone` names its new folder last.
         .checkout = args.git_dir orelse if (args.git_args.len > 0) args.git_args[args.git_args.len - 1] else return Error.IoFailed,
         .gate = if (builtin.is_test) args.test_stall_gate else null,
+        .address = args.git_address,
     } else null;
 
     var res = while (true) {
@@ -2102,6 +2194,8 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
             const s = &stall.?;
             if (s.tries > 1 or s.killed) return err;
             s.tries += 1;
+            s.next_line_ms = Stall.FIRST_LINE_MS;
+            s.line_bytes = null;
             try child_env.put("GIT_HTTP_LOW_SPEED_LIMIT", GIT_LOW_SPEED);
             std.debug.print("qpk: the connection of git {s}; trying once more\n", .{if (s.slow) "is very slow" else "brings no data"});
         }
