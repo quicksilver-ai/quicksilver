@@ -1,0 +1,14 @@
+// The kernel calls `apply` once for each value. Put your own calculation there.
+// The code compiles as Metal and as C++14, so use the names of qs_kernel.h, such as qs_u32.
+
+namespace qs_hooks {
+
+struct Scale {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(float x, QS_CONST_REF(CtxT) ctx) {
+        // `qs__op_scale` is the operand `scale` of src/graph.zig.
+        return x * ctx.qs__op_scale;
+    }
+};
+
+} // namespace qs_hooks

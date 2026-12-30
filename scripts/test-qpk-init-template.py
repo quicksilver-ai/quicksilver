@@ -7,10 +7,14 @@
 - The same with the Quicksilver commit that the template pins, which is what a user builds. Needs the network.
 - That commit contains the previous qpk release, so a pull request with a new version must move it.
 - With a qsrv: `qsrv check-abi` accepts each library, and a server answers with the prompt.
+- The kernel template checks its Metal shader on a Mac, and finds an array that is not in registers, a function
+  that is not inlined, and a part of the wrong type. On Linux it says that the check did not run.
+- With `--gpu`, on a Mac: only the test of the kernel template. The kernel also runs on the GPU, and one with a
+  wrong result fails.
 - Whatever is in the way of `qpk init`, with or without a template, stops it before anything is written.
 - After a write that fails, the command that it prints finishes the project.
 
-Usage: scripts/test-qpk-init-template.py <path-to-qpk> [path-to-qsrv]
+Usage: scripts/test-qpk-init-template.py <path-to-qpk> [path-to-qsrv] [--gpu]
 """
 
 import json
@@ -28,6 +32,7 @@ import urllib.request
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 QPK = ""
 QSRV = None
+GPU = False
 SUFFIX = ".dylib" if sys.platform == "darwin" else ".so"
 # Of the package name: the name in build.zig.zon and of the library.
 IDENTS = {"my-model": "my_model", "3d": "_3d", "test": "_test"}
@@ -74,7 +79,7 @@ class InitTemplate(unittest.TestCase):
         return [line.split()[0] for line in listed.stdout.splitlines()]
 
     def test_list_writes_nothing(self):
-        self.assertEqual(self.templates(), ["model-zig", "model-c", "model-cpp"])
+        self.assertEqual(self.templates(), ["model-zig", "model-c", "model-cpp", "kernel-kgdag"])
         self.assertEqual(snapshot(self.work), {})
 
     def test_unknown_template(self):
@@ -266,13 +271,16 @@ class InitTemplate(unittest.TestCase):
                 self.work.mkdir()
                 done = self.init("--template", template, "my-model")
                 self.assertEqual(done.returncode, 0, done.stderr)
-                built = self.run_in(self.work, "zig", "build", env=env)
+                steps = ["install", "test"] if template.startswith("kernel-") else ["install"]
+                built = self.run_in(self.work, "zig", "build", *steps, env=env)
                 for wait in (10, 60):
                     if not re.search(r"bad HTTP response code: '5\d\d ", built.stderr):
                         break
                     time.sleep(wait)  # GitHub has a problem, not the template
-                    built = self.run_in(self.work, "zig", "build", env=env)
+                    built = self.run_in(self.work, "zig", "build", *steps, env=env)
                 self.assertEqual(built.returncode, 0, built.stderr[-4000:])
+                if template.startswith("kernel-"):
+                    self.check_kernel_output(built)
                 if QSRV and template.startswith("model-"):
                     self.check_abi(f"zig-out/lib/libmy_model{SUFFIX}")
                     self.serve(f"zig-out/lib/libmy_model{SUFFIX}")
@@ -287,12 +295,17 @@ class InitTemplate(unittest.TestCase):
         self.assertEqual(count, 1, "the quicksilver dependency of build.zig.zon was not found")
         zon.write_text(text)
 
-    def test_every_template_builds_and_serves(self):
-        cache = self.top / "cache"
-        env = dict(self.env, ZIG_LOCAL_CACHE_DIR=str(cache))
+    def build_env(self):
+        env = dict(self.env, ZIG_LOCAL_CACHE_DIR=str(self.top / "cache"))
         # The caller's global cache: with the new HOME, Zig would build everything again.
         env["ZIG_GLOBAL_CACHE_DIR"] = os.environ.get("ZIG_GLOBAL_CACHE_DIR") or str(pathlib.Path.home() / ".cache/zig")
+        return env
+
+    def test_every_model_template_builds_and_serves(self):
+        env = self.build_env()
         for template in self.templates():
+            if template == "kernel-kgdag":
+                continue  # test_kernel_template
             # The names go through the same code for every template.
             for name in IDENTS if template == "model-zig" else ("my-model",):
                 ident = IDENTS[name]
@@ -313,6 +326,65 @@ class InitTemplate(unittest.TestCase):
                     source = {"model-c": "src/model.c", "model-cpp": "src/model.cpp"}.get(template)
                     if source:
                         self.wrong_function_stops_the_build(self.work / source, env)
+
+    def check_kernel_output(self, built):
+        """The Metal source is there. The check of the shader ran on a Mac, and says on Linux that it did not."""
+        self.assertIn("qs_fus__scale", (self.work / "zig-out/kernels/scale.metal").read_text())
+        passed, not_run = "and the check passed", "did NOT run"
+        there, absent = (passed, not_run) if sys.platform == "darwin" else (not_run, passed)
+        self.assertIn(there, built.stderr)
+        self.assertNotIn(absent, built.stderr)
+
+    def test_kernel_template(self):
+        template, env = "kernel-kgdag", self.build_env()
+        self.work = self.top / template
+        self.work.mkdir()
+        done = self.init("--template", template, "my-kernel")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("zig build test", done.stderr)
+        self.assertNotIn("qsrv", done.stderr)
+        self.use_this_repository()
+        # The second run finds everything in the cache, and must still say what the check did.
+        for _ in range(2):
+            built = self.run_in(self.work, "zig", "build", "install", "test", env=env)
+            self.assertEqual(built.returncode, 0, built.stderr[-4000:])
+            self.check_kernel_output(built)
+        if GPU or sys.platform != "darwin":
+            ran = self.run_in(self.work, "zig", "build", "gpu-test", "--summary", "all", env=env)
+            if GPU:
+                self.assertEqual(ran.returncode, 0, ran.stderr[-4000:])
+                # The one in src/gpu_test.zig, and the one in src/graph.zig, which it imports.
+                self.assertIn("2/2 tests passed", ran.stderr)
+            else:
+                self.assertNotEqual(ran.returncode, 0)
+                self.assertIn("did NOT run", ran.stderr)
+
+        hook = "kernels/scale.qkh.hpp"
+        result = "return x * ctx.qs__op_scale;"
+        cases = [
+            ("wrong type", "src/graph.zig", ".out = f32_type }", ".out = .{ .dtype = .bfloat16 } }", "KernelGroup edge invalid: .*child=scale "),
+        ]
+        if sys.platform == "darwin":
+            cases += [
+                ("array", hook, result, "float a[64]; for (qs_u32 i = 0u; i < 64u; ++i) a[i] = x * (float)i; return a[qs_f32_to_bits(x) & 63u] * ctx.qs__op_scale;", "UnexpectedAllocaInMetalAir"),
+                ("not inlined", hook, "struct Scale {", "__attribute__((noinline)) float helper(float x) { return x * x; }\n\nstruct Scale {", "OutlinedHelperCallDetected"),
+                ("not Metal", hook, result, "return y;", "use of undeclared identifier 'y'"),
+            ]
+            if GPU:
+                cases.append(("wrong result", hook, result, "return x * ctx.qs__op_scale + 1.0f;", "TestExpectedEqual"))
+        for case, name, old, new, message in cases:
+            with self.subTest(template=template, case=case):
+                path = self.work / name
+                text = path.read_text()
+                self.assertEqual(text.count(old), 1)
+                changed = text.replace(old, new)
+                if case == "not inlined":
+                    changed = changed.replace(result, "return helper(x) * ctx.qs__op_scale;")
+                path.write_text(changed)
+                built = self.run_in(self.work, "zig", "build", "gpu-test" if case == "wrong result" else "test", env=env)
+                path.write_text(text)
+                self.assertNotEqual(built.returncode, 0)
+                self.assertRegex(built.stderr, message)
 
     def wrong_function_stops_the_build(self, source, env):
         text = source.read_text()
@@ -373,8 +445,11 @@ class InitTemplate(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    GPU = "--gpu" in sys.argv
+    if GPU:
+        sys.argv.remove("--gpu")
     if len(sys.argv) not in (2, 3):
         sys.exit(__doc__)
     QPK = os.path.abspath(sys.argv[1])
     QSRV = os.path.abspath(sys.argv[2]) if len(sys.argv) == 3 else None
-    unittest.main(argv=sys.argv[:1])
+    unittest.main(argv=sys.argv[:1] + ["InitTemplate.test_kernel_template"] * GPU)
