@@ -222,3 +222,125 @@ test "quickplan: a wrong plan is refused and stays unchanged" {
     for (2..qp.MAX_PARTS) |i| _ = try plan.addPart(names[i..][0..1], .gpu);
     try expectError(error.TooManyParts, plan.addPart("one more", .gpu));
 }
+
+test "quickplan: effectiveBudget combines user cap, quickdevice ceiling, and live free with 0 empty and null unknown" {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    try expectEqual(@as(?u64, null), qp.effectiveBudget(null, null, null));
+    // Open.memory_budget == 0 translates via budgetFromOpen to null (no user cap), never a refusal.
+    try expectEqual(@as(?u64, 28 * GIB), qp.effectiveBudget(qp.budgetFromOpen(0), 28 * GIB, 31 * GIB));
+    // Live free == 0 means nothing left (0), never "all total VRAM".
+    try expectEqual(@as(?u64, 0), qp.effectiveBudget(null, 28 * GIB, 0));
+    try expectEqual(@as(?u64, 0), qp.effectiveBudget(32 * GIB, 28 * GIB, 0));
+    // Tightest of (user_budget, device_ceiling, device_free) wins.
+    try expectEqual(@as(?u64, 28 * GIB), qp.effectiveBudget(null, 28 * GIB, 31 * GIB));
+    try expectEqual(@as(?u64, 24 * GIB), qp.effectiveBudget(24 * GIB, 28 * GIB, 31 * GIB));
+    try expectEqual(@as(?u64, 20 * GIB), qp.effectiveBudget(24 * GIB, 28 * GIB, 20 * GIB));
+    try expectEqual(@as(?u64, 24 * GIB), qp.effectiveBudget(24 * GIB, 28 * GIB, null));
+}
+
+test "quickplan: fitSlabs sizes resident fast path, exact discrete spill, unified host_budget, free=0 refusal, changed free between load_bytes and open, and verify rounding parity" {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const PAGE: u64 = 4096;
+    const SLAB: u64 = 1_843_200; // 450 * 4096 bytes (~1.76 MiB expert blob)
+    const TOTAL_SLABS: u64 = 10240;
+    const MIN_SLABS: u64 = 256;
+
+    // Build a discrete fixed-parts plan: 15 GiB fixed GPU + 11 GiB host_budget (ignored on discrete).
+    var fixed_discrete = try qp.MemoryPlan.init(PAGE, false);
+    const w_d = try fixed_discrete.addPart("weights", .gpu);
+    const kv_d = try fixed_discrete.addPart("slot_state", .gpu);
+    const ple_d = try fixed_discrete.addPart("ple_cache", .host_budget);
+    try fixed_discrete.add(w_d, 3 * GIB);
+    try fixed_discrete.add(kv_d, 12 * GIB);
+    try fixed_discrete.add(ple_d, 11 * GIB);
+    try expectEqual(15 * GIB, fixed_discrete.loadBytes());
+
+    // 1. 96 GiB card (quickdevice derivedWorkingSet = 84 GiB, live free = 95 GiB): all 10,240 slabs fit.
+    const b96 = qp.effectiveBudget(qp.budgetFromOpen(0), 84 * GIB, 95 * GIB);
+    const fit_96 = try qp.fitSlabs(&fixed_discrete, b96, SLAB, TOTAL_SLABS, MIN_SLABS);
+    try expect(!fit_96.streaming);
+    try expectEqual(TOTAL_SLABS, fit_96.resident_slabs);
+    try expectEqual(@as(u64, 0), fit_96.spilled_slabs);
+    try expectEqual(TOTAL_SLABS * SLAB, fit_96.pool_bytes);
+
+    // 2. 32 GiB card (quickdevice ceiling = 28 GiB, live free = 31 GiB -> 28 GiB limit, 13 GiB for experts):
+    //    exact floor(13 GiB / 1_843_200) = 7,573 resident slabs, 2,667 spilled slabs.
+    const b32 = qp.effectiveBudget(qp.budgetFromOpen(0), 28 * GIB, 31 * GIB);
+    const fit_32 = try qp.fitSlabs(&fixed_discrete, b32, SLAB, TOTAL_SLABS, MIN_SLABS);
+    try expect(fit_32.streaming);
+    try expectEqual(@as(u64, 7573), fit_32.resident_slabs);
+    try expectEqual(@as(u64, TOTAL_SLABS - 7573), fit_32.spilled_slabs);
+    try expectEqual(@as(u64, 7573) * SLAB, fit_32.pool_bytes);
+
+    // Finalizing the single MemoryPlan matches fit_32 and passes plan.verify(&reserved).
+    var final_32 = fixed_discrete;
+    try final_32.add(w_d, fit_32.pool_bytes);
+    try expect(qp.fits(final_32.loadBytes(), b32));
+    try expect(!qp.fits(final_32.loadBytes() + SLAB, b32));
+    var got_32 = final_32.count();
+    try got_32.add(w_d, 3 * GIB);
+    try got_32.add(w_d, fit_32.raw_bytes);
+    try got_32.add(kv_d, 12 * GIB);
+    try expect(final_32.verify(&got_32) == null);
+
+    // 3. free == 0 fails closed with BelowMinSlabs and sizes in overBudget message.
+    const b_zero = qp.effectiveBudget(qp.budgetFromOpen(0), 28 * GIB, 0);
+    try expectError(error.BelowMinSlabs, qp.fitSlabs(&fixed_discrete, b_zero, SLAB, TOTAL_SLABS, MIN_SLABS));
+    var min_plan = fixed_discrete;
+    try min_plan.add(w_d, MIN_SLABS * SLAB);
+    var msg: qp.MessageBuffer = undefined;
+    const refusal_zero = min_plan.overBudgetBeforeOpen(b_zero, &msg) orelse return error.TestUnexpectedResult;
+    try expect(std.mem.indexOf(u8, refusal_zero, "exceeds memory_budget (0 bytes)") != null);
+
+    // 4. Changed free memory between load_bytes (device_free = null) and open:
+    //    (a) load_bytes sees ceiling 28 GiB -> 7,573 slabs; open sees 20 GiB free -> streams with 2,912 >= 256 slabs.
+    const b_load = qp.effectiveBudget(qp.budgetFromOpen(0), 28 * GIB, null);
+    const fit_load = try qp.fitSlabs(&fixed_discrete, b_load, SLAB, TOTAL_SLABS, MIN_SLABS);
+    try expectEqual(@as(u64, 7573), fit_load.resident_slabs);
+    const b_open_tight = qp.effectiveBudget(qp.budgetFromOpen(0), 28 * GIB, 20 * GIB);
+    const fit_open_tight = try qp.fitSlabs(&fixed_discrete, b_open_tight, SLAB, TOTAL_SLABS, MIN_SLABS);
+    try expect(fit_open_tight.streaming and fit_open_tight.resident_slabs >= MIN_SLABS);
+    try expectEqual(@as(u64, 2912), fit_open_tight.resident_slabs);
+    //    (b) open sees only 15.2 GiB free (below fixed + 256 slabs) -> refuses with sizes, never shrinks below 256.
+    const b_open_oom = qp.effectiveBudget(qp.budgetFromOpen(0), 28 * GIB, 15 * GIB + 200 * 1024 * 1024);
+    try expectError(error.BelowMinSlabs, qp.fitSlabs(&fixed_discrete, b_open_oom, SLAB, TOTAL_SLABS, MIN_SLABS));
+    const refusal_open = min_plan.overBudgetBeforeOpen(b_open_oom, &msg) orelse return error.TestUnexpectedResult;
+    try expect(std.mem.indexOf(u8, refusal_open, "exceeds memory_budget") != null);
+    try expect(std.mem.indexOf(u8, refusal_open, "bytes)") != null);
+
+    // 5. Non-page-multiple slab size: fitSlabs rounds via arenaBytes and matches MemoryPlan.add + verify.
+    var np = try qp.MemoryPlan.init(PAGE, false);
+    const np_w = try np.addPart("weights", .gpu);
+    try np.add(np_w, PAGE);
+    const np_fit = try qp.fitSlabs(&np, 4 * PAGE, 5000, 10, 1);
+    try expectEqual(@as(u64, 2), np_fit.resident_slabs); // 2 * 5000 = 10000 -> rounds to 3 * 4096 = 12288
+    try expectEqual(@as(u64, 3 * PAGE), np_fit.pool_bytes);
+    try np.add(np_w, np_fit.pool_bytes);
+    var np_got = np.count();
+    try np_got.add(np_w, PAGE);
+    try np_got.add(np_w, np_fit.raw_bytes);
+    try expect(np.verify(&np_got) == null);
+
+    // 6. Unified memory (shared_memory = true): host_budget counts against quickdevice's unified ceiling.
+    var fixed_unified = try qp.MemoryPlan.init(PAGE, true);
+    const w_u = try fixed_unified.addPart("weights", .gpu);
+    const kv_u = try fixed_unified.addPart("slot_state", .gpu);
+    const ple_u = try fixed_unified.addPart("ple_cache", .host_budget);
+    try fixed_unified.add(w_u, 3 * GIB);
+    try fixed_unified.add(kv_u, 12 * GIB);
+    try fixed_unified.add(ple_u, 11 * GIB);
+    try expectEqual(26 * GIB, fixed_unified.loadBytes());
+    const fit_u30 = try qp.fitSlabs(&fixed_unified, qp.effectiveBudget(null, 30 * GIB, 30 * GIB), SLAB, TOTAL_SLABS, MIN_SLABS);
+    try expect(fit_u30.streaming);
+    try expectEqual(@as(u64, 2330), fit_u30.resident_slabs);
+    const fit_u128 = try qp.fitSlabs(&fixed_unified, qp.effectiveBudget(null, 112 * GIB, 120 * GIB), SLAB, TOTAL_SLABS, MIN_SLABS);
+    try expect(!fit_u128.streaming);
+    try expectEqual(TOTAL_SLABS, fit_u128.resident_slabs);
+
+    // 7. Invalid slab specs and overflow fail closed.
+    try expectError(error.InvalidSlabSpec, qp.fitSlabs(&fixed_discrete, b32, 0, TOTAL_SLABS, MIN_SLABS));
+    try expectError(error.InvalidSlabSpec, qp.fitSlabs(&fixed_discrete, b32, SLAB, 0, MIN_SLABS));
+    try expectError(error.InvalidSlabSpec, qp.fitSlabs(&fixed_discrete, b32, SLAB, TOTAL_SLABS, 0));
+    try expectError(error.InvalidSlabSpec, qp.fitSlabs(&fixed_discrete, b32, SLAB, TOTAL_SLABS, TOTAL_SLABS + 1));
+    try expectError(error.SizeOverflow, qp.fitSlabs(&fixed_discrete, b32, MAX, 2, 1));
+}

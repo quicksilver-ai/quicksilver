@@ -513,6 +513,140 @@ fn tensorMapElementBytes(data_type: c_int) ?u64 {
     };
 }
 
+/// Live free and total VRAM reported by `cuMemGetInfo_v2` on the active CUDA device context.
+pub const MemInfo = struct {
+    free_bytes: usize,
+    total_bytes: usize,
+};
+
+/// Queries live free and total GPU VRAM (`cuMemGetInfo_v2`) for a CUDA device.
+pub fn memGetInfo(dev: device.Device) Error!MemInfo {
+    try requireCuda(dev.vt, "memGetInfo");
+    const d = as(Device, dev.raw);
+    try d.push();
+    defer d.pop();
+    var free_b: usize = 0;
+    var total_b: usize = 0;
+    try check(d.cu.cuMemGetInfo_v2(&free_b, &total_b), "cuMemGetInfo_v2", error.DeviceInfoFailed);
+    return .{ .free_bytes = free_b, .total_bytes = total_b };
+}
+
+/// Truly asynchronous Host-to-Device copy on `stream` into `dst` at `dst_offset` without
+/// host synchronization. Validates CUDA handles, device ownership, and buffer bounds through
+/// `Buffer.range`, and holds `Stream.submit_mu` so copies on a compute stream never interleave
+/// with another thread's command-buffer submission.
+/// Caller guarantees `src` remains valid until a recorded `GpuEvent` or `streamSynchronize` completes.
+pub fn copyH2DAsync(stream: device.Stream, dst: buffer.Buffer, dst_offset: usize, src: []const u8) Error!void {
+    try requireCuda(stream.vt, "copyH2DAsync");
+    try requireCuda(dst.vt, "copyH2DAsync");
+    const s = as(Stream, stream.raw);
+    const addr = try as(Buffer, dst.raw).range(s, dst_offset, src.len);
+    if (src.len == 0) return;
+    try s.d.push();
+    defer s.d.pop();
+    _ = std.c.pthread_mutex_lock(&s.submit_mu);
+    defer _ = std.c.pthread_mutex_unlock(&s.submit_mu);
+    try check(s.d.cu.cuMemcpyHtoDAsync_v2(addr, src.ptr, src.len, s.raw), "cuMemcpyHtoDAsync_v2", error.CommandBufferExecutionFailed);
+}
+
+/// Synchronize the host thread until all work enqueued on `stream` completes.
+pub fn streamSynchronize(stream: device.Stream) Error!void {
+    try requireCuda(stream.vt, "streamSynchronize");
+    const s = as(Stream, stream.raw);
+    try s.d.push();
+    defer s.d.pop();
+    try s.sync();
+}
+
+/// Owned RAII handle for a host memory range page-locked via `cuMemHostRegister_v2` (flags = 0)
+/// so `copyH2DAsync` reads directly via the hardware DMA engine without a staging copy.
+/// Retains the parent CUDA device and unregisters automatically in `deinit`.
+pub const HostRegistration = struct {
+    dev: *Device,
+    ptr: *anyopaque,
+
+    pub fn init(dev: device.Device, ptr: *anyopaque, byte_len: usize) Error!HostRegistration {
+        try requireCuda(dev.vt, "HostRegistration.init");
+        if (byte_len == 0) return error.InvalidShape;
+        const d = as(Device, dev.raw);
+        try d.push();
+        defer d.pop();
+        try check(d.cu.cuMemHostRegister_v2(ptr, byte_len, 0), "cuMemHostRegister_v2", error.BufferWrapFailed);
+        retain(d);
+        return .{ .dev = d, .ptr = ptr };
+    }
+
+    pub fn deinit(self: *HostRegistration) void {
+        defer release(self.dev);
+        self.dev.push() catch return;
+        defer self.dev.pop();
+        _ = self.dev.cu.cuMemHostUnregister(self.ptr);
+    }
+};
+
+/// Lightweight RAII wrapper around a hardware `CUevent` (`CU_EVENT_DISABLE_TIMING`) for
+/// cross-stream DMA-to-compute dependencies (`cuEventRecord` / `cuStreamWaitEvent`) and
+/// zero-allocation host fence waits.
+pub const GpuEvent = struct {
+    dev: *Device,
+    raw: H,
+
+    const CU_EVENT_DISABLE_TIMING: u32 = 2;
+    const CUDA_ERROR_NOT_READY: c_int = 600;
+
+    pub fn init(dev: device.Device) Error!GpuEvent {
+        try requireCuda(dev.vt, "GpuEvent.init");
+        const d = as(Device, dev.raw);
+        try d.push();
+        defer d.pop();
+        var ev: H = undefined;
+        try check(d.cu.cuEventCreate(&ev, CU_EVENT_DISABLE_TIMING), "cuEventCreate", error.SharedEventCreateFailed);
+        retain(d);
+        return .{ .dev = d, .raw = ev };
+    }
+
+    pub fn deinit(self: *GpuEvent) void {
+        defer release(self.dev);
+        self.dev.push() catch return;
+        defer self.dev.pop();
+        _ = self.dev.cu.cuEventDestroy_v2(self.raw);
+    }
+
+    pub fn record(self: *const GpuEvent, stream: device.Stream) Error!void {
+        try requireCuda(stream.vt, "GpuEvent.record");
+        const s = as(Stream, stream.raw);
+        if (s.d != self.dev) return error.InvalidShape;
+        try self.dev.push();
+        defer self.dev.pop();
+        try check(self.dev.cu.cuEventRecord(self.raw, s.raw), "cuEventRecord", error.CommandBufferExecutionFailed);
+    }
+
+    pub fn waitOnStream(self: *const GpuEvent, stream: device.Stream) Error!void {
+        try requireCuda(stream.vt, "GpuEvent.waitOnStream");
+        const s = as(Stream, stream.raw);
+        if (s.d != self.dev) return error.InvalidShape;
+        try self.dev.push();
+        defer self.dev.pop();
+        try check(self.dev.cu.cuStreamWaitEvent(s.raw, self.raw, 0), "cuStreamWaitEvent", error.CommandBufferExecutionFailed);
+    }
+
+    pub fn synchronize(self: *const GpuEvent) Error!void {
+        try self.dev.push();
+        defer self.dev.pop();
+        try check(self.dev.cu.cuEventSynchronize(self.raw), "cuEventSynchronize", error.CommandBufferExecutionFailed);
+    }
+
+    pub fn isComplete(self: *const GpuEvent) Error!bool {
+        try self.dev.push();
+        defer self.dev.pop();
+        const st = self.dev.cu.cuEventQuery(self.raw);
+        if (st == 0) return true;
+        if (st == CUDA_ERROR_NOT_READY) return false;
+        try check(st, "cuEventQuery", error.CommandBufferExecutionFailed);
+        unreachable;
+    }
+};
+
 /// Returns the 64-bit CUDA device address of a buffer allocated or wrapped by this backend.
 /// Refuses handles from non-CUDA backends. Used by CUDA executors that embed device pointers
 /// inside by-value kernel parameter structs.
@@ -1682,6 +1816,12 @@ const FakeDriver = struct {
     var stream_waits: u32 = 0;
     var graph_execs_live: std.atomic.Value(i32) = .init(0);
     var graphs_live: std.atomic.Value(i32) = .init(0);
+    var mem_free_bytes: usize = 32 * 1024 * 1024 * 1024;
+    var mem_total_bytes: usize = 32 * 1024 * 1024 * 1024;
+    var h2d_calls: u32 = 0;
+    var last_h2d_addr: u64 = 0;
+    var last_h2d_len: usize = 0;
+    var event_query_status: c_int = 0;
 
     const OpKind = enum { launch, launch_ex, event_record, stream_wait };
     const OpEntry = struct {
@@ -1736,8 +1876,9 @@ const FakeDriver = struct {
         sz.* = param_sizes[idx];
         return 0;
     }
-    fn memAlloc(out: *u64, _: usize) callconv(.c) c_int {
+    fn memAlloc(out: *u64, bytes: usize) callconv(.c) c_int {
         out.* = 0x1000 * @as(u64, device_allocs + 1);
+        mem_free_bytes -|= bytes;
         device_allocs += 1;
         device_live += 1;
         return 0;
@@ -1794,6 +1935,12 @@ const FakeDriver = struct {
         stream_waits = 0;
         graph_execs_live.store(0, .release);
         graphs_live.store(0, .release);
+        mem_free_bytes = 32 * 1024 * 1024 * 1024;
+        mem_total_bytes = 32 * 1024 * 1024 * 1024;
+        h2d_calls = 0;
+        last_h2d_addr = 0;
+        last_h2d_len = 0;
+        event_query_status = 0;
         gate.store(true,.release);
         sync_status = 0;
         launch_status = 0;
@@ -1828,6 +1975,18 @@ const FakeDriver = struct {
     }
     fn freeStream(_: H) callconv(.c) c_int { _ = streams.fetchSub(1,.acq_rel); return 0; }
     fn syncStream(_: H) callconv(.c) c_int { stream_syncs += 1; return 0; }
+    fn memGetInfoFake(free_out: *usize, total_out: *usize) callconv(.c) c_int {
+        free_out.* = mem_free_bytes;
+        total_out.* = mem_total_bytes;
+        return 0;
+    }
+    fn memcpyH2D(dst: u64, _: [*]const u8, len: usize, _: H) callconv(.c) c_int {
+        h2d_calls += 1;
+        last_h2d_addr = dst;
+        last_h2d_len = len;
+        return 0;
+    }
+    fn memcpyD2H(_: [*]u8, _: u64, _: usize, _: H) callconv(.c) c_int { return 0; }
     fn newEvent(out: *H,_: u32) callconv(.c) c_int {
         const idx = next_event_id.fetchAdd(1, .acq_rel) % event_tokens.len;
         out.* = &event_tokens[idx];
@@ -1845,6 +2004,7 @@ const FakeDriver = struct {
         logOp(.{ .kind = .stream_wait, .stream = st, .handle = ev });
         return 0;
     }
+    fn queryEvent(_: H) callconv(.c) c_int { return event_query_status; }
     fn syncEvent(_: H) callconv(.c) c_int {
         while (!gate.load(.acquire)) std.Thread.yield() catch {};
         return sync_status;
@@ -1908,10 +2068,14 @@ const FakeDriver = struct {
         cu.cuStreamCreate = newStream;
         cu.cuStreamDestroy_v2 = freeStream;
         cu.cuStreamSynchronize = syncStream;
+        cu.cuMemGetInfo_v2 = memGetInfoFake;
+        cu.cuMemcpyHtoDAsync_v2 = memcpyH2D;
+        cu.cuMemcpyDtoHAsync_v2 = memcpyD2H;
         cu.cuEventCreate = newEvent;
         cu.cuEventDestroy_v2 = freeEvent;
         cu.cuEventRecord = record;
         cu.cuEventSynchronize = syncEvent;
+        cu.cuEventQuery = queryEvent;
         cu.cuStreamWaitEvent = streamWaitEvent;
         cu.cuLaunchKernel = launchKernel;
         cu.cuLaunchKernelEx = launchKernelEx;
@@ -3155,4 +3319,81 @@ test "cuda: cached graph retains referenced kernels and buffers past caller and 
     FakeDriver.gate.store(true, .release);
     try FakeDriver.expectAllFreed();
     try std.testing.expectEqual(@as(i32, 0), FakeDriver.modules);
+}
+
+test "cuda: memGetInfo, checked copyH2DAsync, streamSynchronize, GpuEvent, and RAII HostRegistration enforce backend/device/bounds checks" {
+    const d1 = try FakeDriver.device();
+    const dev1 = fakeDevice(&vtable, d1);
+    const s1_raw = try streamCreate(d1);
+    const s1: device.Stream = .{ .vt = &vtable, .raw = s1_raw };
+    const rb1 = try bufferAlloc(d1, 64, .device_local); // addr = 0x1000
+    const b1 = fakeBuffer(&vtable, rb1.raw, rb1.len);
+
+    var non_cuda_vt = vtable;
+    non_cuda_vt.kind = .metal;
+    var dummy_non_cuda: u8 = 0;
+    const bad_dev = fakeDevice(&non_cuda_vt, &dummy_non_cuda);
+    const bad_buf = fakeBuffer(&non_cuda_vt, &dummy_non_cuda, 64);
+
+    // Point 3 (#2216 B1): querying memGetInfo ONCE before allocating fixed buffers observes full
+    // pre-load free VRAM; a subsequent bufferAlloc lowers live free bytes so querying after would
+    // double-count fixed allocations against fixed.loadBytes().
+    FakeDriver.mem_free_bytes = 24 * 1024 * 1024 * 1024;
+    FakeDriver.mem_total_bytes = 32 * 1024 * 1024 * 1024;
+    const mi_before = try memGetInfo(dev1);
+    try std.testing.expectEqual(@as(usize, 24 * 1024 * 1024 * 1024), mi_before.free_bytes);
+    try std.testing.expectEqual(@as(usize, 32 * 1024 * 1024 * 1024), mi_before.total_bytes);
+    const fixed_alloc = try bufferAlloc(d1, 4 * 1024 * 1024 * 1024, .device_local);
+    const mi_after = try memGetInfo(dev1);
+    try std.testing.expectEqual(@as(usize, 20 * 1024 * 1024 * 1024), mi_after.free_bytes);
+    bufferRelease(fixed_alloc.raw);
+
+    // B6: checked (Buffer, offset) copyH2DAsync validates handles, device ownership, and bounds.
+    var payload: [16]u8 = @splat(0x5a);
+    try copyH2DAsync(s1, b1, 16, &payload);
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.h2d_calls);
+    try std.testing.expectEqual(@as(u64, 0x1000 + 16), FakeDriver.last_h2d_addr);
+    try std.testing.expectEqual(@as(usize, 16), FakeDriver.last_h2d_len);
+    try std.testing.expectEqual(@as(u32, 0), FakeDriver.stream_syncs);
+
+    // Out-of-bounds, non-CUDA buffer, and cross-device buffer are all refused before calling driver.
+    try std.testing.expectError(error.InvalidShape, copyH2DAsync(s1, b1, 56, &payload));
+    try std.testing.expectError(error.InvalidShape, copyH2DAsync(s1, b1, 65, payload[0..0]));
+    try std.testing.expectError(error.UnsupportedOperation, copyH2DAsync(s1, bad_buf, 0, &payload));
+    var d2_struct = d1.*;
+    d2_struct.refs = .init(1);
+    d2_struct.modules = .empty;
+    var s2_struct = as(Stream, s1_raw).*;
+    s2_struct.d = &d2_struct;
+    try std.testing.expectError(error.InvalidShape, copyH2DAsync(.{ .vt = &vtable, .raw = &s2_struct }, b1, 0, &payload));
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.h2d_calls);
+
+    // S1: GpuEvent.isComplete returns true (0), false (CUDA_ERROR_NOT_READY=600), and errors on failure (700).
+    var ev = try GpuEvent.init(dev1);
+    try ev.record(s1);
+    try ev.waitOnStream(s1);
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.stream_waits);
+    try std.testing.expect(try ev.isComplete());
+    FakeDriver.event_query_status = 600;
+    try std.testing.expect(!(try ev.isComplete()));
+    FakeDriver.event_query_status = 700;
+    try std.testing.expectError(error.CommandBufferExecutionFailed, ev.isComplete());
+    FakeDriver.event_query_status = 0;
+    try ev.synchronize();
+    try streamSynchronize(s1);
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.stream_syncs);
+
+    // S6: RAII HostRegistration retains device, unregisters in deinit, and refuses non-CUDA or 0-len.
+    try std.testing.expectError(error.UnsupportedOperation, HostRegistration.init(bad_dev, &payload, payload.len));
+    try std.testing.expectError(error.InvalidShape, HostRegistration.init(dev1, &payload, 0));
+    var reg = try HostRegistration.init(dev1, &payload, payload.len);
+    try std.testing.expectEqual(@as(i32, 1), FakeDriver.registered_live);
+    reg.deinit();
+    try std.testing.expectEqual(@as(i32, 0), FakeDriver.registered_live);
+
+    ev.deinit();
+    bufferRelease(rb1.raw);
+    streamRelease(s1_raw);
+    deviceRelease(d1);
+    try FakeDriver.expectAllFreed();
 }
