@@ -413,7 +413,8 @@ int32_t qb_scheduler_plan_step(QbScheduler* handle, QbStepPlan* out_plan);
 // no copy. After a commit that succeeds, keep the copy until `qb_scheduler_take_released_states` returns its handle: a
 // rollback can go back to it, and a later request with the same prompt can get it (`QbStepItem.ssm_checkpoint_handle`).
 // If the commit fails, the handle is still yours. A handle names one copy at one position. Another copy needs another
-// number, and a number that was not returned yet is refused (`QB_ERR_DUPLICATE_ID`).
+// number, and a number that was not returned yet is refused (`QB_ERR_DUPLICATE_ID`), except for the same request at the
+// same position.
 int32_t qb_scheduler_commit_prefill(
     QbScheduler* handle,
     uint64_t slot_handle,
