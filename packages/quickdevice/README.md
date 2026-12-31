@@ -168,7 +168,7 @@ You get this output on a Mac that itself reports `metal4`, `nax_int8` and `nax_b
 
 ## Change what is detected
 
-quickdevice starts with the detected values and then applies these files, if they exist. A later file wins.
+quickdevice starts with the detected values and then applies these files, if they exist. A later file wins, but quickdevice refuses a file that sets a memory limit higher than an earlier file did.
 
 1. `~/.quickdevice/device.yaml`, for this user.
 2. `./quickdevice.yaml`, for this project. This file may only take something away, change `name` or set `overrides`.

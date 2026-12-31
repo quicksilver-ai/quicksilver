@@ -49,6 +49,10 @@ pub const Timing = struct {
     stop_wait_ms: i64 = 60_000,
     /// Memory timeline interval (run1's `MEM`, default 5 s). 0 disables the background sampler (unit tests).
     mem_interval_ms: i64 = MEM_INTERVAL_MS,
+    /// For tests: gets the phase of the run when it changes.
+    phase: ?*std.atomic.Value(MemPhase) = null,
+    /// For tests: gets the phase of each row after the memory sampler has written it.
+    mem_row: ?*std.atomic.Value(MemPhase) = null,
 };
 
 pub const ReqLine = struct {
@@ -501,6 +505,7 @@ const MemSampler = struct {
     sink: *LogSink,
     phase: *std.atomic.Value(MemPhase),
     interval_ms: i64,
+    last_row: ?*std.atomic.Value(MemPhase),
     done: std.atomic.Value(bool) = .init(false),
     tsv: std.ArrayList(u8) = .empty,
 
@@ -527,6 +532,7 @@ const MemSampler = struct {
                     self.tsv.appendSlice(self.gpa, row) catch {};
                 }
             } else |_| {}
+            if (self.last_row) |r| r.store(ph, .release);
             var waited: i64 = 0;
             while (waited < self.interval_ms and !self.done.load(.acquire) and !self.sink.isClosed()) {
                 const step = @min(@as(i64, 100), self.interval_ms - waited);
@@ -867,17 +873,19 @@ pub fn runOne(io: std.Io, gpa: Allocator, spec: RunSpec, progress: anytype) !Run
             return out;
         },
     };
-    var mem_phase: std.atomic.Value(MemPhase) = .init(.load);
+    const t = spec.timing;
+    var own_phase: std.atomic.Value(MemPhase) = .init(.load);
+    const mem_phase = t.phase orelse &own_phase;
+    mem_phase.store(.load, .release);
     defer if (run.mem) |m| {
         m.tsv.deinit(gpa);
         gpa.destroy(m);
     };
     defer if (run.guard) |g| gpa.destroy(g);
     errdefer run.abandon(io);
-    const t = spec.timing;
     if (builtin.os.tag == .macos and t.mem_interval_ms > 0) {
         const m = try gpa.create(MemSampler);
-        m.* = .{ .io = io, .gpa = gpa, .sink = sink, .phase = &mem_phase, .interval_ms = t.mem_interval_ms };
+        m.* = .{ .io = io, .gpa = gpa, .sink = sink, .phase = mem_phase, .interval_ms = t.mem_interval_ms, .last_row = t.mem_row };
         run.mem = m;
         run.mem_thread = std.Thread.spawn(.{}, MemSampler.run, .{m}) catch |err| {
             out.stop = try fail(gpa, "the memory timeline sampler could not start ({s})", .{@errorName(err)});
@@ -897,7 +905,7 @@ pub fn runOne(io: std.Io, gpa: Allocator, spec: RunSpec, progress: anytype) !Run
 
     // 2. Readiness.
     progress.state("waiting for /health");
-    const port = switch (try waitReady(io, gpa, sink, t, t_spawn, &mem_phase, null)) {
+    const port = switch (try waitReady(io, gpa, sink, t, t_spawn, mem_phase, null)) {
         .port => |p| p,
         .failed => |why| {
             out.stop = why;
@@ -924,7 +932,7 @@ pub fn runOne(io: std.Io, gpa: Allocator, spec: RunSpec, progress: anytype) !Run
     progress.state("measuring");
     var stream = bench_stream.Stream.init(gpa, 0);
     defer stream.deinit();
-    const sent = sendChat(io, gpa, port, spec.body, &stream, t.request_idle_ms, &mem_phase);
+    const sent = sendChat(io, gpa, port, spec.body, &stream, t.request_idle_ms, mem_phase);
     mem_phase.store(.end, .release);
     // Wall time ends with the stream's last byte, as the harness's client stops its clock when the stream ends.
     const t_end = stream.last_byte_ns orelse nowNs(io);
