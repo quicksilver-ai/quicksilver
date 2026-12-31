@@ -2248,7 +2248,7 @@ test "error-path: GlobalStore.publish" {
         fn body(alloc: Allocator, store_ptr: *const GlobalStore, d: *const [64]u8, pfd: fsopen.Fd) !void {
             var gs_copy = store_ptr.*;
             gs_copy.allocator = alloc;
-            _ = try gs_copy.publish(.src, d, d, pfd, "pkg");
+            _ = try gs_copy.publish(.src, d, d, pfd, "pkg", null);
         }
     }.body, .{ &gs, &dig, pdir.fd });
     try std.testing.expect(runs >= 1);
