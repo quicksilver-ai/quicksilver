@@ -30,6 +30,7 @@ pub const Driver = struct {
     cuMemHostGetDevicePointer_v2: *const fn (*u64, *anyopaque, u32) callconv(.c) c_int,
     cuMemcpyHtoDAsync_v2: *const fn (u64, [*]const u8, usize, H) callconv(.c) c_int,
     cuMemcpyDtoHAsync_v2: *const fn ([*]u8, u64, usize, H) callconv(.c) c_int,
+    cuMemsetD8Async: *const fn (u64, u8, usize, H) callconv(.c) c_int,
     cuModuleLoadData: *const fn (*H, [*]const u8) callconv(.c) c_int,
     cuModuleUnload: *const fn (H) callconv(.c) c_int,
     cuModuleGetFunction: *const fn (*H, H, Z) callconv(.c) c_int,
