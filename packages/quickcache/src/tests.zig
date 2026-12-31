@@ -1884,6 +1884,91 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
     }
 }
 
+test "kv ledger (#2339): a step that is not larger than one before allocates nothing" {
+    const kv = qc;
+    var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var ledger = try kv.Ledger.init(fa.allocator(), .{ .max_slots = 2, .num_pages = 16, .page_size = 4, .bytes_per_page = 4096, .state_kinds = .attention_only });
+    defer ledger.deinit();
+    const a = try ledger.open();
+    const b = try ledger.open();
+    const prompt = [_]i32{ 1, 2, 3, 4, 5, 6 };
+    try ledger.complete(try ledger.bind(1, &.{
+        .{ .seq = a, .append = 6, .tokens = &prompt },
+        .{ .seq = b, .append = 6, .tokens = &prompt },
+    }, .{}), .ok);
+    // Two leases at once, so that there are tables for two.
+    const wa = try ledger.bind(1, &.{.{ .seq = a, .append = 1, .tokens = &.{7} }}, .{});
+    const wb = try ledger.bind(1, &.{.{ .seq = b, .append = 1, .tokens = &.{7} }}, .{});
+    try ledger.complete(wa, .ok);
+    try ledger.complete(wb, .ok);
+
+    // From here on, every allocation and every growth fails.
+    fa.fail_index = fa.alloc_index;
+    fa.resize_fail_index = fa.resize_index;
+    for ([_]i32{ 8, 9, 10 }) |t| {
+        const la = try ledger.bind(1, &.{.{ .seq = a, .append = 1, .tokens = &.{t} }}, .{});
+        const lb = try ledger.bind(1, &.{.{ .seq = b, .append = 1, .tokens = &.{-t} }}, .{});
+        try ledger.complete(lb, .ok);
+        try ledger.complete(la, .ok);
+    }
+    // The tokens of a step that is cancelled are gone, also if a reader is open.
+    try ledger.complete(try ledger.bind(1, &.{.{ .seq = a, .append = 1, .tokens = &.{99} }}, .{}), .cancelled);
+    const step = try ledger.bind(1, &.{.{ .seq = a, .append = 1, .tokens = &.{11} }}, .{});
+    const reader = try ledger.bind(1, &.{.{ .seq = a }}, .{});
+    try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }, try ledger.seqTokens(a));
+    try ledger.complete(reader, .ok);
+    try ledger.complete(step, .ok);
+    try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 }, try ledger.seqTokens(a));
+    try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3, 4, 5, 6, 7, -8, -9, -10 }, try ledger.seqTokens(b));
+
+    fa.fail_index = std.math.maxInt(usize);
+    fa.resize_fail_index = std.math.maxInt(usize);
+    _ = try ledger.end(a, 0, null);
+    _ = try ledger.end(b, 0, null);
+}
+
+test "kv ledger (#2339): the tables of an open lease do not change when others complete and bind" {
+    const kv = qc;
+    var ledger = try kv.Ledger.init(std.testing.allocator, .{ .max_slots = 3, .num_pages = 16, .page_size = 4, .bytes_per_page = 4096, .state_kinds = .attention_only });
+    defer ledger.deinit();
+    var seqs: [3]kv.SeqHandle = undefined;
+    for (&seqs) |*s| s.* = try ledger.open();
+    const t = [_]i32{ 1, 2, 3 };
+
+    // `held` takes used tables, not fresh ones.
+    try ledger.complete(try ledger.bind(1, &.{.{ .seq = seqs[0], .append = 3, .tokens = &t }}, .{}), .ok);
+    const held = try ledger.bind(1, &.{.{ .seq = seqs[1], .append = 3, .tokens = &t }}, .{});
+    const view = ledger.leaseView(held.id).?;
+    const pid: i32 = @intCast((try ledger.seqPages(seqs[1]))[0]);
+
+    var other = try ledger.bind(1, &.{.{ .seq = seqs[2], .append = 3, .tokens = &t }}, .{});
+    for (0..4) |i| {
+        const now = ledger.leaseView(held.id).?;
+        const next = ledger.leaseView(other.id).?;
+        try std.testing.expectEqual(view.slot_mapping.ptr, now.slot_mapping.ptr);
+        try std.testing.expect(now.slot_mapping.ptr != next.slot_mapping.ptr);
+        try std.testing.expect(now.block_tables.ptr != next.block_tables.ptr);
+        try std.testing.expect(now.seq_lens.ptr != next.seq_lens.ptr);
+        try std.testing.expect(now.entries.ptr != next.entries.ptr);
+        try std.testing.expect(now.pinned_pages.ptr != next.pinned_pages.ptr);
+        try std.testing.expectEqualSlices(i32, &.{ pid * 4, pid * 4 + 1, pid * 4 + 2 }, now.slot_mapping);
+        try std.testing.expectEqualSlices(i32, &.{pid}, now.block_tables);
+        try std.testing.expectEqualSlices(i32, &.{3}, now.seq_lens);
+        try std.testing.expect(now.entries[0].seq.eql(seqs[1]));
+        try std.testing.expectEqualSlices(u32, &.{@intCast(pid)}, now.pinned_pages);
+        try ledger.complete(other, .ok);
+        // A larger step and a smaller one take the tables that are free.
+        const n: u32 = if (i % 2 == 0) 3 else 1;
+        other = try ledger.bind(1, &.{
+            .{ .seq = seqs[0], .append = n, .tokens = t[0..n] },
+            .{ .seq = seqs[2], .append = n, .tokens = t[0..n] },
+        }, .{});
+    }
+    try ledger.complete(held, .ok);
+    try ledger.complete(other, .ok);
+    for (seqs) |s| _ = try ledger.end(s, 0, null);
+}
+
 test "kv ledger #225 P2: LeaseToken capability and abandonFaulted quarantine" {
     const kv = qc;
 
