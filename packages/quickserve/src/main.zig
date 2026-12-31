@@ -168,7 +168,11 @@ pub fn main(init: std.process.Init) !void {
 
     const cli_args = if (arg_list.items.len > 1) arg_list.items[1..] else &.{};
     const cmd = qs.cli.parseCommand(cli_args) catch |err| {
-        std.debug.print("qsrv: {s}\n\n{s}", .{ @errorName(err), qs.cli.USAGE });
+        if (err == error.ApiKeyAndApiKeyFile) {
+            std.debug.print("qsrv: --api-key and --api-key-file cannot be used together\n\n{s}", .{qs.cli.USAGE});
+        } else {
+            std.debug.print("qsrv: {s}\n\n{s}", .{ @errorName(err), qs.cli.USAGE });
+        }
         std.process.exit(2);
     };
 
@@ -502,6 +506,21 @@ pub fn main(init: std.process.Init) !void {
                 std.debug.print("{s}", .{qs.cli.USAGE});
                 return;
             }
+
+            var loaded_api_key: ?[]u8 = null;
+            defer if (loaded_api_key) |k| {
+                @memset(k, 0);
+                gpa.free(k);
+            };
+            const effective_api_key: ?[]const u8 = if (parsed.api_key_file) |key_path| blk: {
+                var key_diag: qs.api_key.Diagnostic = .{};
+                const loaded = qs.api_key.loadFileAlloc(gpa, key_path, &key_diag) catch {
+                    std.debug.print("qsrv: {s}\n", .{key_diag.message()});
+                    std.process.exit(1);
+                };
+                loaded_api_key = loaded;
+                break :blk loaded;
+            } else parsed.api_key;
 
             const diag_clock = qs.diag.Clock.monotonic();
             const t_proc_start = diag_clock.nowNs(io);
@@ -840,7 +859,7 @@ pub fn main(init: std.process.Init) !void {
                 .port = parsed.port,
                 .max_connections = parsed.max_connections,
                 .max_body_bytes = parsed.max_body_bytes,
-                .api_key = parsed.api_key,
+                .api_key = effective_api_key,
                 .allow_origins = parsed.allowOrigins(),
                 .sampling_defaults = sampling_defaults,
                 .chat_template = template_status,

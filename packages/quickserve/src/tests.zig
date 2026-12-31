@@ -9501,3 +9501,202 @@ test "browser_guard: GET/HEAD read-only route invariant" {
     }
     try std.testing.expectEqual(@as(u32, 0), server.fake.submit_count.load(.acquire));
 }
+
+test "cli and api_key: --api-key-file parses, enforces permissions/type/symlink/empty, and never leaks key bytes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. CLI parsing & conflict with --api-key.
+    {
+        const parsed = try qs.cli.parseArgs(&.{ "--api-key-file", "/tmp/qsrv-key" });
+        try std.testing.expectEqualStrings("/tmp/qsrv-key", parsed.api_key_file.?);
+        try std.testing.expectEqual(@as(?[]const u8, null), parsed.api_key);
+        try std.testing.expectError(error.InvalidValue, qs.cli.parseArgs(&.{ "--api-key-file", "" }));
+        try std.testing.expectError(error.DuplicateFlag, qs.cli.parseArgs(&.{ "--api-key-file", "a", "--api-key-file", "b" }));
+        try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "bench", "--api-key-file", "a" }));
+
+        const both = [_][]const u8{ "--api-key", "super-secret-inline", "--api-key-file", "/tmp/qsrv-key" };
+        try std.testing.expectError(error.ApiKeyAndApiKeyFile, qs.cli.parseArgs(&both));
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base_dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base_dir);
+
+    const chmodPath = struct {
+        fn call(a: Allocator, p: []const u8, mode: std.c.mode_t) !void {
+            const z = try a.dupeSentinel(u8, p, 0);
+            defer a.free(z);
+            const c_chmod = struct {
+                extern "c" fn chmod(path: [*:0]const u8, m: std.c.mode_t) c_int;
+            }.chmod;
+            try std.testing.expectEqual(@as(c_int, 0), c_chmod(z.ptr, mode));
+        }
+    }.call;
+
+    const secret = "qsrv-file-secret-9f8e7d";
+
+    // 2. Valid 0600 file (multi-line), 0400 file (CRLF), and no-newline file.
+    {
+        const p1 = try std.fmt.allocPrint(gpa, "{s}/k600", .{base_dir});
+        defer gpa.free(p1);
+        try tmp.dir.writeFile(io, .{ .sub_path = "k600", .data = secret ++ "\nsecond-line-ignored\n" });
+        try chmodPath(gpa, p1, 0o600);
+        const k1 = try qs.api_key.loadFileAlloc(gpa, p1, null);
+        defer gpa.free(k1);
+        try std.testing.expectEqualStrings(secret, k1);
+
+        const p2 = try std.fmt.allocPrint(gpa, "{s}/k400", .{base_dir});
+        defer gpa.free(p2);
+        try tmp.dir.writeFile(io, .{ .sub_path = "k400", .data = secret ++ "\r\n" });
+        try chmodPath(gpa, p2, 0o400);
+        defer chmodPath(gpa, p2, 0o600) catch {};
+        const k2 = try qs.api_key.loadFileAlloc(gpa, p2, null);
+        defer gpa.free(k2);
+        try std.testing.expectEqualStrings(secret, k2);
+
+        const p3 = try std.fmt.allocPrint(gpa, "{s}/knonl", .{base_dir});
+        defer gpa.free(p3);
+        try tmp.dir.writeFile(io, .{ .sub_path = "knonl", .data = secret });
+        try chmodPath(gpa, p3, 0o600);
+        const k3 = try qs.api_key.loadFileAlloc(gpa, p3, null);
+        defer gpa.free(k3);
+        try std.testing.expectEqualStrings(secret, k3);
+
+        // End-to-end HTTP check with loaded key + log hygiene (key never appears in logs).
+        var cap: CaptureLogBuf = .{ .gpa = gpa };
+        defer cap.deinit();
+        var sink: qs.diag.LogSink = .{ .write_ctx = @ptrCast(&cap), .write_fn = CaptureLogBuf.writeCb };
+        var server: ConnServer = undefined;
+        try server.start(.normal, .{ .api_key = k1, .diag_sink = &sink });
+        defer server.stop();
+
+        var unauth = try sendRawHttp(gpa, io, server.port(), "GET", "/v1/models", null, null);
+        defer unauth.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 401), unauth.status);
+        try std.testing.expect(std.mem.indexOf(u8, unauth.body, secret) == null);
+
+        var ok_r = try sendRawHttp(gpa, io, server.port(), "GET", "/v1/models", null, k1);
+        defer ok_r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), ok_r.status);
+
+        // Key from --api-key-file counts as a key for browser_guard: foreign Origin/Host
+        // gets 401 (not 403) without the key and 200 with the key.
+        {
+            const client = try ConnClient.open(server.port());
+            defer client.close();
+            try client.sendAll(
+                "POST /v1/completions HTTP/1.1\r\n" ++
+                    "Host: other.test:8080\r\n" ++
+                    "Origin: https://other.test\r\n" ++
+                    "Content-Length: 36\r\n\r\n" ++
+                    "{\"model\":\"conn-model\",\"prompt\":\"hi\"}",
+            );
+            const raw_401 = try client.readAll(5_000);
+            defer gpa.free(raw_401);
+            try std.testing.expect(std.mem.startsWith(u8, raw_401, "HTTP/1.1 401"));
+            try std.testing.expect(std.mem.indexOf(u8, raw_401, secret) == null);
+            try std.testing.expectEqual(@as(u32, 0), server.fake.submit_count.load(.acquire));
+        }
+        {
+            const client = try ConnClient.open(server.port());
+            defer client.close();
+            const req = try std.fmt.allocPrint(
+                gpa,
+                "GET /v1/models HTTP/1.1\r\nHost: other.test:8080\r\nOrigin: https://other.test\r\nAuthorization: Bearer {s}\r\nConnection: close\r\n\r\n",
+                .{k1},
+            );
+            defer gpa.free(req);
+            try client.sendAll(req);
+            const raw_200 = try client.readAll(5_000);
+            defer gpa.free(raw_200);
+            try std.testing.expect(std.mem.startsWith(u8, raw_200, "HTTP/1.1 200"));
+        }
+        try std.testing.expect(std.mem.indexOf(u8, cap.buf.items, secret) == null);
+    }
+
+    // 3. Refusal: missing file.
+    {
+        const missing = try std.fmt.allocPrint(gpa, "{s}/does-not-exist", .{base_dir});
+        defer gpa.free(missing);
+        var d: qs.api_key.Diagnostic = .{};
+        try std.testing.expectError(error.ApiKeyFileMissing, qs.api_key.loadFileAlloc(gpa, missing, &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.message(), "does-not-exist") != null);
+    }
+
+    // 4. Refusal: directory and FIFO (not regular files).
+    {
+        try tmp.dir.createDirPath(io, "dir-key");
+        const dir_path = try std.fmt.allocPrint(gpa, "{s}/dir-key", .{base_dir});
+        defer gpa.free(dir_path);
+        var d1: qs.api_key.Diagnostic = .{};
+        try std.testing.expectError(error.ApiKeyFileNotRegular, qs.api_key.loadFileAlloc(gpa, dir_path, &d1));
+        try std.testing.expect(std.mem.indexOf(u8, d1.message(), "dir-key") != null);
+
+        const fifo_path = try std.fmt.allocPrint(gpa, "{s}/fifo-key", .{base_dir});
+        defer gpa.free(fifo_path);
+        const fifo_z = try gpa.dupeSentinel(u8, fifo_path, 0);
+        defer gpa.free(fifo_z);
+        const mkfifo_fn = struct {
+            extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+        }.mkfifo;
+        try std.testing.expectEqual(@as(c_int, 0), mkfifo_fn(fifo_z.ptr, 0o600));
+        var d2: qs.api_key.Diagnostic = .{};
+        try std.testing.expectError(error.ApiKeyFileNotRegular, qs.api_key.loadFileAlloc(gpa, fifo_path, &d2));
+        try std.testing.expect(std.mem.indexOf(u8, d2.message(), "fifo-key") != null);
+    }
+
+    // 5. Refusal: symlink leaf (even when pointing at a valid 0600 file).
+    {
+        const target = try std.fmt.allocPrint(gpa, "{s}/k600", .{base_dir});
+        defer gpa.free(target);
+        const link = try std.fmt.allocPrint(gpa, "{s}/k-link", .{base_dir});
+        defer gpa.free(link);
+        const tz = try gpa.dupeSentinel(u8, target, 0);
+        defer gpa.free(tz);
+        const lz = try gpa.dupeSentinel(u8, link, 0);
+        defer gpa.free(lz);
+        const symlink_fn = struct {
+            extern "c" fn symlink(oldpath: [*:0]const u8, newpath: [*:0]const u8) c_int;
+        }.symlink;
+        try std.testing.expectEqual(@as(c_int, 0), symlink_fn(tz.ptr, lz.ptr));
+        var d: qs.api_key.Diagnostic = .{};
+        try std.testing.expectError(error.ApiKeyFileIsSymlink, qs.api_key.loadFileAlloc(gpa, link, &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.message(), "k-link") != null);
+        try std.testing.expect(std.mem.indexOf(u8, d.message(), secret) == null);
+    }
+
+    // 6. Refusal: readable by group (0640) or others (0604, 0644), never leaking key bytes.
+    for ([_]struct { name: []const u8, mode: std.c.mode_t }{
+        .{ .name = "k640", .mode = 0o640 },
+        .{ .name = "k604", .mode = 0o604 },
+        .{ .name = "k644", .mode = 0o644 },
+    }) |row| {
+        const p = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ base_dir, row.name });
+        defer gpa.free(p);
+        try tmp.dir.writeFile(io, .{ .sub_path = row.name, .data = secret ++ "\n" });
+        try chmodPath(gpa, p, row.mode);
+        var d: qs.api_key.Diagnostic = .{};
+        try std.testing.expectError(error.ApiKeyFileInsecurePermissions, qs.api_key.loadFileAlloc(gpa, p, &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.message(), row.name) != null);
+        try std.testing.expect(std.mem.indexOf(u8, d.message(), "readable by group or others") != null);
+        try std.testing.expect(std.mem.indexOf(u8, d.message(), secret) == null);
+    }
+
+    // 7. Refusal: empty file or empty first line.
+    for ([_]struct { name: []const u8, data: []const u8 }{
+        .{ .name = "kempty", .data = "" },
+        .{ .name = "knl", .data = "\n" ++ secret ++ "\n" },
+        .{ .name = "kcrlf", .data = "\r\n" ++ secret ++ "\r\n" },
+    }) |row| {
+        const p = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ base_dir, row.name });
+        defer gpa.free(p);
+        try tmp.dir.writeFile(io, .{ .sub_path = row.name, .data = row.data });
+        try chmodPath(gpa, p, 0o600);
+        var d: qs.api_key.Diagnostic = .{};
+        try std.testing.expectError(error.ApiKeyFileEmpty, qs.api_key.loadFileAlloc(gpa, p, &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.message(), row.name) != null);
+        try std.testing.expect(std.mem.indexOf(u8, d.message(), secret) == null);
+    }
+}

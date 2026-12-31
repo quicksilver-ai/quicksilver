@@ -961,6 +961,13 @@ pub const rows = [_]Row{
                 .remover = "none: audited output source",
             },
             .{
+                .site = .{ .path = "packages/quickserve/src/api_key.zig", .decl = "loadFileAlloc" },
+                .name = "output",
+                .count = 1,
+                .reason = "qsrv --api-key-file opens an explicit user path following parent dirs while refusing symlink leaves (O_NOFOLLOW)",
+                .remover = "none: audited key-file open policy",
+            },
+            .{
                 .site = .{ .path = "packages/quickserve/src/bench.zig", .decl = "makeRunDir" },
                 .name = "output",
                 .count = 1,
