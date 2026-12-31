@@ -648,7 +648,7 @@ if [ -z "$t10_port" ]; then
 fi
 
 t10_http_rc=0
-python3 - "$t10_port" "$t10_secret" <<'PY' || t10_http_rc=$?
+qs_run_python_block python3 - "$t10_port" "$t10_secret" <<'PY' || t10_http_rc=$?
 import http.client, sys
 port = int(sys.argv[1])
 secret = sys.argv[2]
