@@ -304,6 +304,15 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     var dep_owned = true;
     errdefer if (dep_owned) dep.deinit(allocator);
     if (explicit_version) |ver| {
+        if (spec.short) |entry| {
+            if (entry.release_range == null) {
+                std.debug.print("qpk add: '{s}' has no versions of its own: this qpk takes it at the commit that fits; leave out --version\n", .{entry.short_name});
+                return error.ConflictingRevision;
+            }
+            // The range comes from the table of this qpk, not from the user.
+            if (dep.version) |range| allocator.free(range);
+            dep.version = null;
+        }
         manifest.applyExplicitSelectors(allocator, &dep.version, &dep.rev, &dep.ref_from_default, ver, null, null) catch |err| {
             if (err == error.ConflictingRevision) {
                 std.debug.print("qpk add: cannot specify both explicit revision/version and --version '{s}'\n", .{ver});
@@ -453,7 +462,11 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
                 return;
             }
         }
-        std.debug.print("qpk: dependency '{s}' not found\n", .{dep_name});
+        var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.remove, process_scope.get()));
+        defer lf.deinit();
+        if (lf.hasPackage(dep_name)) {
+            std.debug.print("qpk: '{s}' is here only because another package needs it; it goes when that package is removed\n", .{dep_name});
+        } else std.debug.print("qpk: dependency '{s}' not found\n", .{dep_name});
         return error.NotFound;
     };
     _ = m.removeDep(effective_name);
@@ -1036,7 +1049,9 @@ fn runInstallWithGen(
     }
     for (filter_names.items) |name| {
         const dep = m.findDepConst(name) orelse {
-            std.debug.print("qpk: unknown dependency '{s}'\n", .{name});
+            if (lf.hasPackage(name)) {
+                std.debug.print("qpk: '{s}' is here only because another package needs it; name that package, or give no name for all packages\n", .{name});
+            } else std.debug.print("qpk: unknown dependency '{s}'\n", .{name});
             return error.UnknownDependency;
         };
         if (!dep.matchesEndpoint(triple.backend)) {

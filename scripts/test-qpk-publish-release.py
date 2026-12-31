@@ -172,6 +172,9 @@ def start_standin_server(state: StandInState):
                 with state.lock:
                     state.tag_verify_hits += 1
                     override = dict(state.tag_verify_override) if state.tag_verify_override is not None else None
+                if override is not None and "http" in override:
+                    self._send_json(override["http"], {"message": "Server Error"})
+                    return
                 cat = subprocess.run(
                     ["git", "--git-dir", state.remote_dir, "cat-file", "tag", tag_sha],
                     stdin=subprocess.DEVNULL,
@@ -1403,6 +1406,8 @@ def main():
         r_ua = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-b"], cwd=repo_dir, env=base_env, check=False)
         assert r_ua.returncode != 0 and "unsigned" in r_ua.stderr, r_ua.stderr
         assert "let git sign tags" in r_ua.stderr and r_ua.stderr.endswith("\nerror: UnsignedTag\n"), r_ua.stderr
+        # git makes no second tag with this name, so the advice names the removal.
+        assert "`git tag -d <tag>`" in r_ua.stderr and "`git push <remote> :refs/tags/<tag>`" in r_ua.stderr, r_ua.stderr
         assert "pkg-b-v0.2.2" not in state.releases
 
         # T7c: pre-existing unsigned remote tag (deleted locally) -> fetched & refused
@@ -1423,6 +1428,14 @@ def main():
         assert "pkg-b-v0.2.2" not in state.releases
         ls_after_del = run_cmd(["git", "ls-remote", "origin", "refs/tags/pkg-b-v0.2.2"], cwd=repo_dir).stdout.strip()
         assert ls_after_del == "", f"expected newly pushed unverified remote tag to be deleted, got: {ls_after_del}"
+
+        # T7g: GitHub does not answer the question about a good tag -> that is the error, not the tag
+        state.tag_verify_override = {"http": 500}
+        r_ask = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-b"], cwd=repo_dir, env=base_env, check=False)
+        state.tag_verify_override = None
+        assert r_ask.returncode != 0 and "verification query failed" in r_ask.stderr, r_ask.stderr
+        assert "git tag -d" not in r_ask.stderr and r_ask.stderr.endswith("\nerror: CommandFailed\n"), r_ask.stderr
+        assert "pkg-b-v0.2.2" not in state.releases
 
         # T7e: pre-existing remote signed tag where GitHub reports verified=false -> refused with reason AND remote tag NOT deleted!
         run_cmd(["git", "push", "origin", "refs/tags/pkg-b-v0.2.2"], cwd=repo_dir)
