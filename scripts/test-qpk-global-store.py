@@ -15,7 +15,8 @@ Verifies:
      `store/built/<build_key>/tree/`, and `qpk verify` passes bit-for-bit.
   5. `--local` opts out of `$QUICKPACK_HOME/store/` completely (nothing written to `store/`).
   6. `--rebuild` ignores `store/built/<build_key>`, executes the build fresh, updates the
-     project's `.quickpack/.qpk-receipt`, and refreshes `store/built/`.
+     project's `.quickpack/.qpk-receipt`, and refreshes `store/built/`. With the name of a
+     package, only that package and what it needs are built again.
   7. `-g` / `--global` (`add -g`, `install -g`, `list -g`, `verify -g`, `path -g`) works from
      an empty directory with no local `quickpack.yaml`, and `qpk path -g` prints
      `$QUICKPACK_HOME/global/.quickpack/...` (never `$QUICKPACK_HOME/store/...`).
@@ -393,6 +394,53 @@ def main() -> int:
         assert art_b.read_text() != before_art, "--rebuild did not update project artifact"
         run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_b, env)
         print("PASS 6: --rebuild forces fresh build and updates project receipt + store")
+
+        # ── 6b. `install <name> --rebuild` builds only that package and what it needs ──
+        rb_counts = {name: root / f"{name}.count" for name in ("rbnamed", "rbneeded", "rbother")}
+
+        def path_libs(*names: str) -> str:
+            return "libs:\n" + "".join(f"  {n}:\n    source: path\n    path: {root / f'pkg-{n}'}\n" for n in names)
+
+        for name, count in rb_counts.items():
+            pkg = root / f"pkg-{name}"
+            pkg.mkdir()
+            (pkg / "LICENSE").write_text(MIT_LICENSE)
+            build = f"mkdir -p out && {emit_shlib_cmd('out/librb')} && echo x >> {count} && cp {count} out/artifact.txt"
+            (pkg / "quickpack.yaml").write_text(
+                f"package:\n  name: {name}\n  version: 0.1.0\n  license: MIT\n"
+                f"entrypoints:\n  default:\n    library: out/librb{{ext}}\n    build: \"{build}\"\n"
+                + (path_libs("rbneeded") if name == "rbnamed" else "")
+            )
+        proj_rb = root / "proj-rebuild-one"
+        proj_rb.mkdir()
+        (proj_rb / "quickpack.yaml").write_text(
+            "package:\n  name: rebuild-app\n  version: 0.1.0\n  license: MIT\n" + path_libs("rbnamed", "rbother")
+        )
+
+        def rb_state() -> dict[str, tuple[int, int, str]]:
+            """For each package: how often it was built, the build that is installed, its receipt entry."""
+            receipt = (proj_rb / ".quickpack" / ".qpk-receipt").read_text()
+            state = {}
+            for name, count in rb_counts.items():
+                entry = re.search(rf'^  "?libs/{name}"?:\n(?:    .*\n)+', receipt, re.M)
+                assert entry, receipt
+                installed = count_lines(proj_rb / ".quickpack" / "libs" / name / "out" / "artifact.txt")
+                state[name] = (count_lines(count), installed, entry.group(0))
+            return state
+
+        run_qpk(qpk, ["lock", "--endpoint", "cpu"], proj_rb, env)
+        for name in rb_counts:
+            run_qpk(qpk, ["approve", name, "--endpoint", "cpu"], proj_rb, env)
+        run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_rb, env)
+        first = rb_state()
+        assert all(s[:2] == (1, 1) for s in first.values()), first
+        run_qpk(qpk, ["install", "rbnamed", "--rebuild", "--endpoint", "cpu"], proj_rb, env)
+        second = rb_state()
+        for name in ("rbnamed", "rbneeded"):
+            assert second[name][:2] == (2, 2) and second[name][2] != first[name][2], (name, first, second)
+        assert second["rbother"] == first["rbother"], (first, second)
+        run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_rb, env)
+        print("PASS 6b: install <name> --rebuild builds only that package and what it needs")
 
         # ── 7. `-g` / `--global` works from an empty directory ──
         empty_dir = root / "empty-cwd"
