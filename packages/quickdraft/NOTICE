@@ -1,7 +1,18 @@
 Quicksilver `quickdraft` Third-Party Notices
 
 This package is licensed under the Apache License, Version 2.0, and incorporates
-or adapts speculative-decoding logic from the following open-source project:
+or adapts speculative-decoding logic from the following open-source projects:
+
+--------------------------------------------------------------------------------
+Splash (https://github.com/incoai/splash)
+Licensed under the Apache License, Version 2.0, the license of this package.
+
+Vendored in `packages/quickdraft/src/`, ported from C++ to Zig, from commit
+0f6074d4fb75d46f692ba410fe993916ae7b6cec:
+- `planner.zig`: the acceptance model of `VerifyBudget`: its prior, the caps, the
+  labels of a tree and the damped Newton fit (from `runtime/model/VerifyBudget.cpp`
+  and `VerifyBudget.hpp`).
+- `tests.zig`: the cases for it (from `dev/tests/engine/verify_budget_test.cpp`).
 
 --------------------------------------------------------------------------------
 mlx-serve (https://github.com/ddalcu/mlx-serve)
