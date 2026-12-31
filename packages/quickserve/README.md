@@ -83,7 +83,7 @@ The reply is one line. It is wrapped here, and `created` will differ:
 
 With `"stream": true`, the reply arrives as server-sent events and ends with `data: [DONE]`. Press Ctrl-C to stop the server.
 
-`--api-key` is optional. With it, each request except `/health` must send `Authorization: Bearer <key>`. Without `--api-key`, `qsrv` refuses (`403`) a request from a browser page whose origin is not listed with `--allow-origin`, and a request whose `Host` is a name other than `localhost` or an IP address. Requests without an `Origin` header (`curl`, SDKs) to an IP address or `localhost` work as before. To allow a web UI, a webview or a host name such as `host.docker.internal`, pass `--allow-origin <origin|host>` or set `--api-key`. `--allow-origin '*'` turns both checks off.
+An API key is optional. Prefer `--api-key-file <path>`, which reads the key from the first line of a regular file readable only by its owner (`chmod 600`); `--api-key <secret>` also remains available (the two options cannot be used together). With a key set, each request except `/health` must send `Authorization: Bearer <key>`. Without a key, `qsrv` refuses (`403`) a request from a browser page whose origin is not listed with `--allow-origin`, and a request whose `Host` is a name other than `localhost` or an IP address. Requests without an `Origin` header (`curl`, SDKs) to an IP address or `localhost` work as before. To allow a web UI, a webview or a host name such as `host.docker.internal`, pass `--allow-origin <origin|host>` or set a key (`--api-key-file` or `--api-key`). `--allow-origin '*'` turns both checks off.
 
 ### With a real model
 
@@ -198,7 +198,7 @@ When a request fails, the body contains an `error` object with a message:
 | --- | --- |
 | 400 | The `model` field is missing, a parameter is wrong, `n` is not 1, the `response_format` of a chat is not text, or the request has more tokens than the context holds. Also a malformed request line, header or chunked body, or a body that ends before its `Content-Length`. For these HTTP faults, `qsrv` closes the connection. |
 | 401 | The API key is missing or wrong. |
-| 403 | Without `--api-key`: the request's `Origin` or `Host` is not allowed. See `--allow-origin`. |
+| 403 | Without a key (`--api-key-file` or `--api-key`): the request's `Origin` or `Host` is not allowed. See `--allow-origin`. |
 | 404 | The `model` field does not name the loaded model, or the route does not exist. |
 | 405 | The route does not accept this HTTP method. |
 | 408 | The request line and headers were not complete 30 seconds after their first byte arrived, the body stopped for more than 60 seconds, or the whole body took more than 10 minutes. `qsrv` closes the connection. A new connection that sends nothing for 30 seconds, or a kept-alive connection that sends no next request for 60 seconds, is closed without a response. |
