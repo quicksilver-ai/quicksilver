@@ -9825,7 +9825,7 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
     const io = std.testing.io;
 
     const N: usize = 256;
-    // Only for a server that hangs. Under TSan all answers come close together at the end, after many seconds.
+    // Only for a server that hangs. Under TSan on a small Linux machine the slowest answer took 15.3 s.
     const ANSWER_LIMIT_MS = 120_000;
     // One process holds both client and server sockets (2 * N + reserve FDs); raise soft
     // RLIMIT_NOFILE within the existing hard limit and restore afterwards.
@@ -9921,7 +9921,6 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
     for (clients[0..opened]) |c| c.close();
     opened = 0;
 
-    std.debug.print("DEBUG 256 clients: slowest answer {d} ms\n", .{shared.slowest_ms.load(.acquire)});
     errdefer std.debug.print(
         "256-client burst: ok={d} 503={d} other={d} send_err={d} read_err={d} submits={d} slowest={d} ms\n",
         .{
