@@ -3,9 +3,9 @@
 //! Pure-Zig, zero-allocation hot-path speculative width & tree-budget optimizer combining:
 //! - Per-slot & per-depth online EMA acceptance tracker (`AcceptanceTracker`) with strict
 //!   observed-label eligibility (never poisons unobserved descendants below a rejected parent).
-//! - Deterministic online IRLS calibration (`VerifyBudget`, `CalibStream`, `CalibParams`)
-//!   with separate greedy/sampled 4,096-label rolling histories and exact Schur-complement
-//!   arrowhead Hessian refits in `f64`.
+//! - Deterministic online calibration (`VerifyBudget`, `CalibStream`, `CalibParams`) of chains and trees
+//!   with separate greedy/sampled 4,096-label rolling histories, a prior for each drafter
+//!   (`AcceptancePrior`) and damped Newton fits in `f64`.
 //! - Exact-shape `(active_lanes, physical_w)` latency table (`StepCosts`) with 2-sample PSO
 //!   warmup filtering, `compiled_or_repacked` guards, `>2.5x` spike rejection, and monotone
 //!   linear interpolation/extrapolation.
@@ -30,13 +30,8 @@ pub const MAX_GROUP_WIDTH: u8 = 8;
 pub const history_cap: usize = 4096;
 pub const refit_interval: u32 = 64;
 pub const min_fit_labels: usize = 64;
-pub const irls_iters: usize = 4;
-pub const irls_lambda: f64 = 1.0;
-pub const prob_eps: f32 = 1e-5;
-pub const min_slope: f32 = 0.25;
-pub const max_slope: f32 = 4.0;
-pub const min_bias: f32 = -4.0;
-pub const max_bias: f32 = 4.0;
+pub const irls_iters: usize = 16;
+pub const prob_eps = 1e-6;
 
 pub const step_cost_warmup_samples: u32 = 2;
 pub const step_cost_min_trusted: u32 = 3;
@@ -71,8 +66,7 @@ pub fn clampProb(raw_p: f32) f32 {
 }
 
 pub fn logitF64(p_val: f64) f64 {
-    const eps_f64: f64 = @floatCast(prob_eps);
-    const pc = std.math.clamp(p_val, eps_f64, 1.0 - eps_f64);
+    const pc = std.math.clamp(p_val, prob_eps, 1.0 - prob_eps);
     return @log(pc / (1.0 - pc));
 }
 
@@ -231,14 +225,22 @@ pub const AcceptanceTracker = struct {
     }
 };
 
-// ── Online Calibrated Acceptance Budget (Ported from `splash_budget.zig`) ────
+// ── Online Calibrated Acceptance Budget (vendored from Splash `runtime/model/VerifyBudget.cpp`) ─
 
 pub const ObservedLabel = struct {
     raw_logit: f32 = 0.0,
     pos: u8 = 0,
     accepted: u8 = 0,
+    /// The bound that the token's siblings left for its chance (`TreeNode.accept_cap`).
+    cap: f32 = 1.0,
+
+    /// A label whose cap bounds its chance says nothing about the parameters.
+    fn capped(self: *const ObservedLabel, eta: f64) bool {
+        return self.cap < 1.0 and eta > logitF64(self.cap);
+    }
 };
 
+/// `P(accept) = sigmoid(slope * logit(q) + bias[pos])` for a draft probability `q`.
 pub const CalibParams = struct {
     fitted: bool = false,
     slope: f32 = 1.0,
@@ -247,13 +249,116 @@ pub const CalibParams = struct {
     pub fn calibratedProb(self: *const CalibParams, pos: usize, raw_prob: f32) f32 {
         if (!std.math.isFinite(raw_prob)) return 0.0;
         const p_bounded = std.math.clamp(raw_prob, 0.0, 1.0);
-        if (!self.fitted) return p_bounded;
-        const pos_idx = @min(pos, MAX_TRACKED_DEPTH - 1);
-        const x_logit = logitF64(@floatCast(clampProb(p_bounded)));
-        const eta = @as(f64, @floatCast(self.slope)) * x_logit + @as(f64, @floatCast(self.bias[pos_idx]));
-        return @floatCast(sigmoidF64(eta));
+        const bias = self.bias[@min(pos, MAX_TRACKED_DEPTH - 1)];
+        if (self.slope == 1.0 and bias == 0.0) return p_bounded;
+        return @floatCast(sigmoidF64(@as(f64, self.slope) * logitF64(p_bounded) + bias));
     }
 };
+
+/// What a budget assumes before it has labels, and how many labels it takes to move it.
+/// The default takes a draft probability as the chance itself. Both precisions must be above 0.
+pub const AcceptancePrior = struct {
+    slope: f32 = 1.0,
+    bias: [MAX_TRACKED_DEPTH]f32 = @splat(0.0),
+    slope_precision: f64 = 1.0,
+    bias_precision: f64 = 1.0,
+
+    /// Splash's fit for DFlash2 drafters. It has 7 positions; the later ones take the last value.
+    pub const dflash2: AcceptancePrior = .{
+        .slope = 0.7,
+        .bias = [_]f32{ 0.0, -0.35, -0.8, -0.75, -0.75, -0.85 } ++ @as([MAX_TRACKED_DEPTH - 6]f32, @splat(-0.45)),
+        .slope_precision = 50.0,
+        .bias_precision = 4.0,
+    };
+};
+
+const Theta = struct {
+    slope: f64,
+    bias: [MAX_TRACKED_DEPTH]f64,
+
+    fn of(slope: f32, bias: [MAX_TRACKED_DEPTH]f32) Theta {
+        var out: Theta = .{ .slope = slope, .bias = undefined };
+        for (&out.bias, bias) |*o, b| o.* = b;
+        return out;
+    }
+
+    fn eta(self: *const Theta, label: *const ObservedLabel) f64 {
+        return self.slope * label.raw_logit + self.bias[label.pos];
+    }
+
+    /// The negative log posterior, up to a constant.
+    fn objective(self: *const Theta, labels: []const ObservedLabel, prior: *const AcceptancePrior) f64 {
+        var value: f64 = 0.0;
+        for (labels) |*label| {
+            const z = @min(self.eta(label), if (label.cap < 1.0) logitF64(label.cap) else std.math.inf(f64));
+            const margin = if (label.accepted != 0) z else -z;
+            value += if (margin > 0.0) std.math.log1p(@exp(-margin)) else -margin + std.math.log1p(@exp(margin));
+        }
+        const ds = self.slope - prior.slope;
+        value += 0.5 * prior.slope_precision * ds * ds;
+        for (self.bias, prior.bias) |b, b0| value += 0.5 * prior.bias_precision * (b - b0) * (b - b0);
+        return value;
+    }
+};
+
+/// The most likely parameters for `labels` under `prior`, by damped Newton steps from `start`.
+/// Every label needs a finite `raw_logit` and `pos < MAX_TRACKED_DEPTH`.
+pub fn fitAcceptance(labels: []const ObservedLabel, start: CalibParams, prior: AcceptancePrior) CalibParams {
+    var theta: Theta = .of(start.slope, start.bias);
+    var current = theta.objective(labels, &prior);
+    for (0..irls_iters) |_| {
+        var g_s = prior.slope_precision * (theta.slope - prior.slope);
+        var h_ss = prior.slope_precision;
+        var g_b: [MAX_TRACKED_DEPTH]f64 = undefined;
+        var h_sb: [MAX_TRACKED_DEPTH]f64 = @splat(0.0);
+        var h_bb: [MAX_TRACKED_DEPTH]f64 = @splat(prior.bias_precision);
+        for (&g_b, theta.bias, prior.bias) |*g, b, b0| g.* = prior.bias_precision * (b - b0);
+
+        for (labels) |*label| {
+            const eta = theta.eta(label);
+            if (label.capped(eta)) continue;
+            const x: f64 = label.raw_logit;
+            const p = sigmoidF64(eta);
+            const residual = p - @as(f64, @floatFromInt(label.accepted));
+            const weight = p * (1.0 - p);
+            g_s += residual * x;
+            h_ss += weight * x * x;
+            g_b[label.pos] += residual;
+            h_sb[label.pos] += weight * x;
+            h_bb[label.pos] += weight;
+        }
+
+        // The Hessian is an arrowhead: only the slope couples the positions.
+        var schur = h_ss;
+        var rhs = g_s;
+        for (h_sb, h_bb, g_b) |sb, bb, g| {
+            schur -= sb * sb / bb;
+            rhs -= sb * g / bb;
+        }
+        const step_s = rhs / schur;
+
+        var scale: f64 = 1.0;
+        const next: Theta, const value: f64 = for (0..30) |_| {
+            var candidate: Theta = .{ .slope = theta.slope - scale * step_s, .bias = undefined };
+            for (&candidate.bias, theta.bias, h_sb, h_bb, g_b) |*o, b, sb, bb, g| {
+                o.* = b - scale * (g - sb * step_s) / bb;
+            }
+            const v = candidate.objective(labels, &prior);
+            if (v <= current) break .{ candidate, v };
+            scale *= 0.5;
+        } else break;
+
+        var largest = @abs(next.slope - theta.slope);
+        for (next.bias, theta.bias) |n, b| largest = @max(largest, @abs(n - b));
+        theta = next;
+        current = value;
+        if (largest < 1e-9) break;
+    }
+
+    var out: CalibParams = .{ .fitted = true, .slope = @floatCast(theta.slope) };
+    for (&out.bias, theta.bias) |*o, b| o.* = @floatCast(b);
+    return out;
+}
 
 pub const CalibStream = struct {
     labels: [history_cap]ObservedLabel = @splat(.{}),
@@ -262,10 +367,58 @@ pub const CalibStream = struct {
     total_cycles: u64 = 0,
     cycles_since_refit: u32 = 0,
     refit_count: u32 = 0,
+    prior: AcceptancePrior = .{},
     params: CalibParams = .{},
 
+    pub fn init(prior: AcceptancePrior) CalibStream {
+        return .{ .prior = prior, .params = .{ .slope = prior.slope, .bias = prior.bias } };
+    }
+
     pub fn reset(self: *CalibStream) void {
-        self.* = .{};
+        self.* = .init(self.prior);
+    }
+
+    fn append(self: *CalibStream, label: ObservedLabel) void {
+        self.labels[self.head] = label;
+        self.head = (self.head + 1) % history_cap;
+        if (self.len < history_cap) self.len += 1;
+    }
+
+    fn endCycle(self: *CalibStream) void {
+        self.total_cycles +|= 1;
+        self.cycles_since_refit +|= 1;
+        if (self.cycles_since_refit >= refit_interval and self.len >= min_fit_labels) {
+            self.refit();
+            self.cycles_since_refit = 0;
+        }
+    }
+
+    /// Label every row of `tree` whose parent the target reached, siblings included: accepted if it holds the
+    /// target's token after its parent. `target_tokens` are the target's tokens from the anchor on, as in
+    /// `VerifyResult.emittedTokens()`. A row with a cap or a probability outside `[0, 1]` gets no label.
+    /// Returns the number of labels.
+    pub fn recordTree(self: *CalibStream, tree: *const tree_mod.TreeDraft, target_tokens: []const i32) usize {
+        var on_path: [MAX_TREE_NODES]bool = @splat(false);
+        on_path[0] = true;
+        var added: usize = 0;
+        for (tree.slice(), 0..) |*node, row| {
+            const parent = node.parent orelse continue;
+            const at = tree.nodes[parent].depth;
+            if (!on_path[parent] or at >= target_tokens.len) continue;
+            const accepted = node.token_id == target_tokens[at];
+            on_path[row] = accepted;
+            if (!(node.accept_cap >= 0.0 and node.accept_cap <= 1.0)) continue;
+            if (!(node.draft_prob >= 0.0 and node.draft_prob <= 1.0)) continue;
+            self.append(.{
+                .raw_logit = @floatCast(logitF64(node.draft_prob)),
+                .pos = @intCast(@min(at, MAX_TRACKED_DEPTH - 1)),
+                .accepted = @intFromBool(accepted),
+                .cap = node.accept_cap,
+            });
+            added += 1;
+        }
+        if (added > 0) self.endCycle();
+        return added;
     }
 
     pub fn recordOutcome(self: *CalibStream, raw_probs: []const f32, accepted_drafts: usize) usize {
@@ -276,111 +429,21 @@ pub const CalibStream = struct {
         while (p_idx <= last_eligible) : (p_idx += 1) {
             const rp = raw_probs[p_idx];
             if (!std.math.isFinite(rp)) continue;
-            const pc = clampProb(rp);
-            self.labels[self.head] = .{
-                .raw_logit = @floatCast(logitF64(@floatCast(pc))),
+            self.append(.{
+                .raw_logit = @floatCast(logitF64(rp)),
                 .pos = @intCast(p_idx),
-                .accepted = if (p_idx < accepted_drafts) 1 else 0,
-            };
-            self.head = (self.head + 1) % history_cap;
-            if (self.len < history_cap) self.len += 1;
+                .accepted = @intFromBool(p_idx < accepted_drafts),
+            });
             added += 1;
         }
-
-        if (added > 0) {
-            self.total_cycles +|= 1;
-            self.cycles_since_refit +|= 1;
-            if (self.cycles_since_refit >= refit_interval and self.len >= min_fit_labels) {
-                self.refit();
-                self.cycles_since_refit = 0;
-            }
-        }
+        if (added > 0) self.endCycle();
         return added;
     }
 
-    /// Deterministic fixed-order L2-regularized Newton/IRLS Schur-complement solver in `f64`.
+    /// Fit the labels from the current parameters.
     pub fn refit(self: *CalibStream) void {
         if (self.len < min_fit_labels) return;
-        const n_obs = self.len;
-        const start = if (n_obs < history_cap) 0 else self.head;
-
-        var s_cur: f64 = 1.0;
-        var b_cur: [MAX_TRACKED_DEPTH]f64 = @splat(0.0);
-
-        var iter: usize = 0;
-        while (iter < irls_iters) : (iter += 1) {
-            var g_s: f64 = irls_lambda * (s_cur - 1.0);
-            var h_ss: f64 = irls_lambda;
-            var g_b: [MAX_TRACKED_DEPTH]f64 = @splat(0.0);
-            var h_sb: [MAX_TRACKED_DEPTH]f64 = @splat(0.0);
-            var h_bb: [MAX_TRACKED_DEPTH]f64 = @splat(irls_lambda);
-
-            for (0..MAX_TRACKED_DEPTH) |pi| {
-                g_b[pi] = irls_lambda * b_cur[pi];
-            }
-
-            var k_obs: usize = 0;
-            while (k_obs < n_obs) : (k_obs += 1) {
-                const slot = (start + k_obs) % history_cap;
-                const lbl = self.labels[slot];
-                const p_i: usize = @min(@as(usize, lbl.pos), MAX_TRACKED_DEPTH - 1);
-                const x_val: f64 = @floatCast(lbl.raw_logit);
-                const y_val: f64 = if (lbl.accepted != 0) 1.0 else 0.0;
-                const eta = s_cur * x_val + b_cur[p_i];
-                const p_hat = sigmoidF64(eta);
-                const resid = p_hat - y_val;
-                const wt = p_hat * (1.0 - p_hat);
-
-                g_s += resid * x_val;
-                h_ss += wt * x_val * x_val;
-                g_b[p_i] += resid;
-                h_sb[p_i] += wt * x_val;
-                h_bb[p_i] += wt;
-            }
-
-            var schur: f64 = h_ss;
-            var rhs_s: f64 = -g_s;
-            for (0..MAX_TRACKED_DEPTH) |pi| {
-                const inv_hbb = 1.0 / h_bb[pi];
-                schur -= (h_sb[pi] * h_sb[pi]) * inv_hbb;
-                rhs_s += (h_sb[pi] * g_b[pi]) * inv_hbb;
-            }
-
-            if (!std.math.isFinite(schur) or schur < 1e-6 or !std.math.isFinite(rhs_s)) break;
-            const delta_s = std.math.clamp(rhs_s / schur, -1.5, 1.5);
-            if (!std.math.isFinite(delta_s)) break;
-
-            const next_s = std.math.clamp(s_cur + delta_s, @as(f64, min_slope), @as(f64, max_slope));
-            if (!std.math.isFinite(next_s)) break;
-            const eff_delta_s = next_s - s_cur;
-
-            var next_b: [MAX_TRACKED_DEPTH]f64 = b_cur;
-            var all_ok = true;
-            for (0..MAX_TRACKED_DEPTH) |pi| {
-                const raw_db = (-g_b[pi] - h_sb[pi] * eff_delta_s) / h_bb[pi];
-                if (!std.math.isFinite(raw_db)) {
-                    all_ok = false;
-                    break;
-                }
-                const delta_b = std.math.clamp(raw_db, -2.0, 2.0);
-                next_b[pi] = std.math.clamp(b_cur[pi] + delta_b, @as(f64, min_bias), @as(f64, max_bias));
-            }
-            if (!all_ok) break;
-
-            s_cur = next_s;
-            b_cur = next_b;
-        }
-
-        if (!std.math.isFinite(s_cur)) return;
-        for (0..MAX_TRACKED_DEPTH) |pi| {
-            if (!std.math.isFinite(b_cur[pi])) return;
-        }
-
-        self.params.slope = @floatCast(s_cur);
-        for (0..MAX_TRACKED_DEPTH) |pi| {
-            self.params.bias[pi] = @floatCast(b_cur[pi]);
-        }
-        self.params.fitted = true;
+        self.params = fitAcceptance(self.labels[0..self.len], self.params, self.prior);
         self.refit_count +|= 1;
     }
 };
@@ -388,20 +451,18 @@ pub const CalibStream = struct {
 pub const VerifyBudget = struct {
     greedy: CalibStream = .{},
     sampled: CalibStream = .{},
-    slot_cycles: u32 = 0,
-    slot_accepted_ewma: f32 = 0.0,
 
     pub fn init() VerifyBudget {
         return .{};
     }
 
-    pub fn resetSlot(self: *VerifyBudget) void {
-        self.slot_cycles = 0;
-        self.slot_accepted_ewma = 0.0;
+    pub fn initWithPrior(prior: AcceptancePrior) VerifyBudget {
+        return .{ .greedy = .init(prior), .sampled = .init(prior) };
     }
 
     pub fn resetAll(self: *VerifyBudget) void {
-        self.* = .{};
+        self.greedy.reset();
+        self.sampled.reset();
     }
 
     pub fn streamConst(self: *const VerifyBudget, is_sampled: bool) *const CalibStream {
@@ -417,17 +478,7 @@ pub const VerifyBudget = struct {
     }
 
     pub fn recordOutcome(self: *VerifyBudget, raw_probs: []const f32, accepted_drafts: usize, is_sampled: bool) usize {
-        const added = self.streamMut(is_sampled).recordOutcome(raw_probs, accepted_drafts);
-        if (added > 0) {
-            const acc_f: f32 = @floatFromInt(@min(accepted_drafts, raw_probs.len));
-            self.slot_cycles +|= 1;
-            if (self.slot_cycles == 1) {
-                self.slot_accepted_ewma = acc_f;
-            } else {
-                self.slot_accepted_ewma = 0.75 * self.slot_accepted_ewma + 0.25 * acc_f;
-            }
-        }
-        return added;
+        return self.streamMut(is_sampled).recordOutcome(raw_probs, accepted_drafts);
     }
 
     pub fn calibratedProb(self: *const VerifyBudget, pos: usize, raw_prob: f32, is_sampled: bool) f32 {

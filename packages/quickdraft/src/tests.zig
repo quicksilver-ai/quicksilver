@@ -369,6 +369,209 @@ test "quickdraft.verify (#465): ProposalKind validation and batch seed derived f
 
 // ── 3. Adaptive EV Width & Splash-Tree Planner ───────────────────────────────
 
+const Label = qd.planner.ObservedLabel;
+const positions = qd.planner.MAX_TRACKED_DEPTH;
+
+/// The posterior's mode by plain Newton steps over the dense Hessian, solved by Gauss-Jordan elimination. No caps.
+fn referenceFit(labels: []const Label, prior: qd.AcceptancePrior) [1 + positions]f64 {
+    const n = 1 + positions;
+    var at: [n]f64 = undefined;
+    at[0] = prior.slope;
+    for (at[1..], prior.bias) |*a, b| a.* = b;
+    const from = at;
+    for (0..100) |_| {
+        var system: [n][n + 1]f64 = @splat(@splat(0.0));
+        for (labels) |label| {
+            var x: [n]f64 = @splat(0.0);
+            x[0] = label.raw_logit;
+            x[1 + label.pos] = 1.0;
+            var z: f64 = 0.0;
+            for (at, x) |a, v| z += a * v;
+            const p = 1.0 / (1.0 + @exp(-z));
+            for (0..n) |i| {
+                system[i][n] += (p - @as(f64, @floatFromInt(label.accepted))) * x[i];
+                for (0..n) |k| system[i][k] += p * (1.0 - p) * x[i] * x[k];
+            }
+        }
+        for (0..n) |i| {
+            const precision = if (i == 0) prior.slope_precision else prior.bias_precision;
+            system[i][n] += precision * (at[i] - from[i]);
+            system[i][i] += precision;
+        }
+        for (0..n) |column| {
+            const pivot = system[column][column];
+            for (&system[column]) |*v| v.* /= pivot;
+            for (0..n) |row| {
+                if (row == column) continue;
+                const factor = system[row][column];
+                for (&system[row], system[column]) |*v, c| v.* -= factor * c;
+            }
+        }
+        var largest: f64 = 0.0;
+        for (&at, system) |*a, row| {
+            a.* -= row[n];
+            largest = @max(largest, @abs(row[n]));
+        }
+        if (largest < 1e-12) break;
+    }
+    return at;
+}
+
+fn fitDistance(a: qd.planner.CalibParams, b: [1 + positions]f64) f64 {
+    var largest = @abs(a.slope - b[0]);
+    for (a.bias, b[1..]) |x, y| largest = @max(largest, @abs(x - y));
+    return largest;
+}
+
+fn paramsOf(p: qd.planner.CalibParams) [1 + positions]f64 {
+    var out: [1 + positions]f64 = undefined;
+    out[0] = p.slope;
+    for (out[1..], p.bias) |*o, b| o.* = b;
+    return out;
+}
+
+/// `count` uncapped labels of 7 positions, drawn from a known acceptance model.
+fn drawLabels(out: []Label, slope: f64, bias: [7]f64) void {
+    var prng = std.Random.DefaultPrng.init(0x7e51f1);
+    const random = prng.random();
+    for (out) |*label| {
+        const pos = random.uintLessThan(u8, 7);
+        const x: f32 = @floatCast(std.math.clamp(1.5 + 2.0 * random.floatNorm(f64), -13.0, 13.0));
+        const p = 1.0 / (1.0 + @exp(-(slope * x + bias[pos])));
+        label.* = .{ .raw_logit = x, .pos = pos, .accepted = @intFromBool(random.float(f64) < p) };
+    }
+}
+
+test "quickdraft.planner: the acceptance fit is the posterior's mode, for both priors" {
+    var labels: [qd.planner.history_cap]Label = undefined;
+    const truth = [7]f64{ 0.8, 0.6, 0.4, 0.4, 0.3, 0.3, 0.2 };
+    drawLabels(&labels, 0.85, truth);
+    for ([_]qd.AcceptancePrior{ .dflash2, .{} }) |prior| {
+        const start = qd.planner.CalibStream.init(prior).params;
+        for ([_]usize{ 3, 64, labels.len }) |count| {
+            const fit = qd.planner.fitAcceptance(labels[0..count], start, prior);
+            try std.testing.expect(fitDistance(fit, referenceFit(labels[0..count], prior)) < 1e-6);
+            const again = qd.planner.fitAcceptance(labels[0..count], fit, prior);
+            try std.testing.expect(fitDistance(again, paramsOf(fit)) < 1e-6);
+        }
+        const all = qd.planner.fitAcceptance(&labels, start, prior);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.85), all.slope, 0.1);
+        for (truth, all.bias[0..7]) |want, got| try std.testing.expect(@abs(want - got) < 0.3);
+        // No label has a later position, so those keep the prior.
+        try std.testing.expectEqualSlices(f32, prior.bias[7..], all.bias[7..]);
+    }
+}
+
+test "quickdraft.planner: a label tells the fit nothing once its cap bounds its chance" {
+    const prior: qd.AcceptancePrior = .dflash2;
+    const start = qd.planner.CalibStream.init(prior).params;
+    var labels: [1024 + 50]Label = undefined;
+    drawLabels(labels[0..1024], 0.85, .{ 0.8, 0.6, 0.4, 0.4, 0.3, 0.3, 0.2 });
+    const fit = qd.planner.fitAcceptance(labels[0..1024], start, prior);
+    for (labels[1024..], 0..) |*label, i| {
+        label.* = .{ .raw_logit = 1.0, .pos = @intCast(i % 7), .accepted = @intCast(i % 2), .cap = 1e-3 };
+    }
+    const bounded = qd.planner.fitAcceptance(&labels, start, prior);
+    try std.testing.expect(fitDistance(bounded, paramsOf(fit)) < 1e-6);
+    // Under their caps they count like any other.
+    @memset(labels[1024..], .{ .raw_logit = 0.0, .pos = 0, .accepted = 0, .cap = 0.9 });
+    const under = qd.planner.fitAcceptance(&labels, start, prior);
+    try std.testing.expect(under.bias[0] < fit.bias[0] - 0.05);
+}
+
+test "quickdraft.planner: the fit stays finite when every label is extreme and disagrees with the start" {
+    var labels: [qd.planner.history_cap]Label = undefined;
+    for (&labels, 0..) |*label, i| {
+        const high = i % 2 == 0;
+        label.* = .{
+            .raw_logit = if (high) 13.8 else -13.8,
+            .pos = @intCast(i % positions),
+            .accepted = @intFromBool(!high),
+            .cap = if (i % 3 == 0) 0.0 else 1.0,
+        };
+    }
+    for ([_]qd.AcceptancePrior{ .dflash2, .{} }) |prior| {
+        const fit = qd.planner.fitAcceptance(&labels, qd.planner.CalibStream.init(prior).params, prior);
+        for (paramsOf(fit)) |v| try std.testing.expect(std.math.isFinite(v));
+        try std.testing.expect(fit.calibratedProb(1, 1.0) < 0.5);
+    }
+}
+
+test "quickdraft.planner: a tree labels each row under the target's path, siblings included" {
+    // The target takes 11 after the anchor, 14 after row 1 and 16 after row 4.
+    var tree = qd.TreeDraft.initRoot(10);
+    const rows = [_]struct { parent: u16, token: i32, prob: f32, cap: f32 }{
+        .{ .parent = 0, .token = 11, .prob = 0.6, .cap = 1.0 },
+        .{ .parent = 0, .token = 12, .prob = 0.3, .cap = 0.45 },
+        .{ .parent = 1, .token = 13, .prob = 0.5, .cap = 0.7 },
+        .{ .parent = 1, .token = 14, .prob = 0.2, .cap = -1.0 }, // accepted, but without a valid cap
+        .{ .parent = 2, .token = 15, .prob = 0.4, .cap = 1.0 }, // off the path
+        .{ .parent = 4, .token = 16, .prob = 0.7, .cap = 1.0 },
+        .{ .parent = 6, .token = 17, .prob = 0.2, .cap = 1.0 }, // past the target's tokens
+        .{ .parent = 4, .token = 18, .prob = 0.25, .cap = std.math.nan(f32) },
+    };
+    for (rows) |r| tree.nodes[try tree.addChild(r.parent, r.token, r.prob)].accept_cap = r.cap;
+
+    var budget = qd.VerifyBudget.initWithPrior(.dflash2);
+    const greedy = &budget.greedy;
+    try std.testing.expectEqual(@as(usize, 4), greedy.recordTree(&tree, &.{ 11, 14, 16 }));
+    const x = qd.planner.logitF64;
+    const want = [_]Label{
+        .{ .raw_logit = @floatCast(x(@as(f32, 0.6))), .pos = 0, .accepted = 1 },
+        .{ .raw_logit = @floatCast(x(@as(f32, 0.3))), .pos = 0, .accepted = 0, .cap = 0.45 },
+        .{ .raw_logit = @floatCast(x(@as(f32, 0.5))), .pos = 1, .accepted = 0, .cap = 0.7 },
+        .{ .raw_logit = @floatCast(x(@as(f32, 0.7))), .pos = 2, .accepted = 1 },
+    };
+    try std.testing.expectEqualSlices(Label, &want, greedy.labels[0..greedy.len]);
+
+    // One token of the target labels only the anchor's children, and none labels nothing.
+    try std.testing.expectEqual(@as(usize, 2), greedy.recordTree(&tree, &.{11}));
+    try std.testing.expectEqual(@as(usize, 0), greedy.recordTree(&tree, &.{}));
+    try std.testing.expectEqual(@as(u64, 2), greedy.total_cycles);
+
+    // The rows keep their caps when the tree is renumbered, so its labels stay the same.
+    const flat = try tree.preorderFlatten(null);
+    try std.testing.expectEqual(@as(usize, 4), budget.sampled.recordTree(&flat, &.{ 11, 14, 16 }));
+    var caps: f32 = 0.0;
+    for (budget.sampled.labels[0..4]) |label| caps += label.cap;
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0 + 0.45 + 0.7 + 1.0), caps, 1e-6);
+
+    // A probability that was written past `addChild` and is none gives no label.
+    for ([_]f32{ -1.0, 1.5, std.math.nan(f32) }, 0..) |prob, i| {
+        tree.nodes[try tree.addChild(4, @intCast(19 + i), 0.5)].draft_prob = prob;
+    }
+    try std.testing.expectEqual(@as(usize, 4), greedy.recordTree(&tree, &.{ 11, 14, 16 }));
+
+    // A chain gives the same labels through both entries.
+    const probs = [_]f32{ 0.9, 0.6, 0.8 };
+    const chain = try qd.TreeDraft.fromLinearDraftProbs(1, &.{ 2, 3, 4 }, &probs);
+    var by_tree = qd.VerifyBudget.init();
+    var by_count = qd.VerifyBudget.init();
+    try std.testing.expectEqual(@as(usize, 2), by_tree.greedy.recordTree(&chain, &.{ 2, 9 }));
+    try std.testing.expectEqual(@as(usize, 2), by_count.recordOutcome(&probs, 1, false));
+    try std.testing.expectEqualSlices(Label, by_count.greedy.labels[0..2], by_tree.greedy.labels[0..2]);
+}
+
+test "quickdraft.planner: a budget starts at its prior, fits each policy apart, and a reset keeps the prior" {
+    var budget = qd.VerifyBudget.initWithPrior(.dflash2);
+    // 0.9 at the first and third position: sigmoid(0.7 * ln 9) and sigmoid(0.7 * ln 9 - 0.8).
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8232), budget.calibratedProb(0, 0.9, false), 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.6766), budget.calibratedProb(2, 0.9, true), 1e-4);
+    // Without a prior the draft's probability is the chance itself, to the bit.
+    try std.testing.expectEqual(@as(f32, 0.9), qd.VerifyBudget.init().calibratedProb(2, 0.9, false));
+
+    const prior = budget.sampled.params;
+    const chain: [7]f32 = @splat(0.6);
+    for (0..qd.planner.refit_interval) |_| _ = budget.recordOutcome(&chain, chain.len, false);
+    try std.testing.expect(budget.isFitted(false) and !budget.isFitted(true));
+    for (budget.greedy.params.bias[0..7], prior.bias[0..7]) |up, from| try std.testing.expect(up > from);
+    try std.testing.expectEqual(prior, budget.sampled.params);
+
+    budget.resetAll();
+    try std.testing.expectEqual(prior, budget.greedy.params);
+    try std.testing.expectEqual(@as(usize, 0), budget.greedy.len);
+}
+
 test "quickdraft.planner: IRLS calibration, StepCosts, compute-knee protection, and Splash-Tree allocation" {
     // 1. Observed-label eligibility + online IRLS convergence + bit-exact determinism.
     var vb_a = qd.VerifyBudget.init();

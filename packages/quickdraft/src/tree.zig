@@ -39,6 +39,8 @@ pub const TreeNode = struct {
     log_prob: f32 = 0.0,
     /// Cumulative path reach probability in `[0, 1]` (`1.0` at root; preserved in linear domain for EV trees).
     reach_prob: f32 = 1.0,
+    /// What this node's earlier siblings left of their parent's probability: the most that its own acceptance can be.
+    accept_cap: f32 = 1.0,
     /// 512-bit ancestor bitset: bit `j` is 1 iff node `j` is an ancestor of this node (including itself).
     ancestor_bits: [ANCESTOR_WORDS]u64 = @splat(0),
 
@@ -393,6 +395,7 @@ pub const TreeDraft = struct {
                 out_tree.nodes[0].log_prob = old_node.log_prob;
                 break :blk 0;
             };
+            out_tree.nodes[new_idx].accept_cap = old_node.accept_cap;
 
             old_to_new[old_idx] = new_idx;
             new_to_old[new_idx] = old_idx;
