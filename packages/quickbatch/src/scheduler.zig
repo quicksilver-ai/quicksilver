@@ -444,7 +444,7 @@ pub const Scheduler = struct {
             .available = self.availableMemoryBytes(),
             .evictable = evictable,
             .reclaimable = reclaimable,
-            .chunk = self.promptPiece(),
+            .chunk = self.promptPiece().tokens,
         };
     }
 
@@ -1021,25 +1021,38 @@ pub const Scheduler = struct {
         }
     }
 
+    const PromptPiece = struct {
+        tokens: u32,
+        /// With the short rest of a prompt, it may have up to this many.
+        most: u32,
+    };
+
+    fn smallestPiece(self: *const Scheduler) u32 {
+        return @min(self.cfg.max_prefill_chunk_tokens, self.cfg.interleave_prefill_chunk_tokens);
+    }
+
+    /// How many prompt tokens a step of `pause_ms` takes, by the measured steps.
+    fn tokensIn(self: *const Scheduler, pause_ms: u128) u32 {
+        return @intCast(@min(pause_ms * std.time.ns_per_ms * self.prompt_tokens / self.prompt_ns, self.cfg.max_prefill_chunk_tokens));
+    }
+
     /// The only owner of the size of a prefill chunk: how many prompt tokens the next prefill step takes, for all its
     /// prompts together. If nobody decodes, it is the largest size. Otherwise the chunk stops the slots that decode,
     /// and the pause that it may take follows the share of the prompts among all slots. Requests in the queue do not
     /// count: they wait for the ones that run, and larger chunks would only slow those down.
-    fn promptPiece(self: *const Scheduler) u32 {
+    fn promptPiece(self: *const Scheduler) PromptPiece {
         const largest = self.cfg.max_prefill_chunk_tokens;
         const decoding: u128 = self.slot_pool.decoding_count;
-        if (decoding == 0) return largest;
-        const smallest = @min(largest, self.cfg.interleave_prefill_chunk_tokens);
-        if (self.prompt_tokens == 0) return smallest;
+        if (decoding == 0) return .{ .tokens = largest, .most = largest };
+        const smallest = self.smallestPiece();
+        if (self.prompt_tokens == 0) return .{ .tokens = smallest, .most = smallest };
 
         const prompts: u128 = @max(1, self.slot_pool.prefilling_count);
         const min_ms: u128 = self.cfg.interleave_min_pause_ms;
         const more_ms: u128 = self.cfg.interleave_max_pause_ms - self.cfg.interleave_min_pause_ms;
-        const pause_ns = (min_ms * (prompts + decoding) + more_ms * prompts) * std.time.ns_per_ms / (prompts + decoding);
-        const fitting = pause_ns * self.prompt_tokens / self.prompt_ns;
-        if (fitting >= largest) return largest;
-        const tokens: u32 = @intCast(fitting);
-        return @max(smallest, tokens - tokens % smallest);
+        const fitting = self.tokensIn(min_ms + more_ms * prompts / (prompts + decoding));
+        const tokens = if (fitting == largest) largest else @max(smallest, fitting - fitting % smallest);
+        return .{ .tokens = tokens, .most = @max(tokens, self.tokensIn(self.cfg.interleave_max_pause_ms)) };
     }
 
     fn shouldInterleaveDecode(self: *const Scheduler) bool {
@@ -1132,7 +1145,9 @@ pub const Scheduler = struct {
         };
         std.sort.pdq(Handle, ordered, Order{ .sched = self, .earliest = earliest }, Order.lessThan);
 
-        var budget = self.promptPiece();
+        const piece = self.promptPiece();
+        const smallest = self.smallestPiece();
+        var budget = piece.tokens;
 
         const items = self.plan_items[self.plan_turn];
         var item_idx: usize = 0;
@@ -1142,7 +1157,11 @@ pub const Scheduler = struct {
             const s = self.slot_pool.get(sh) catch continue;
             const rem = s.remainingPrefill();
             if (rem == 0) continue;
-            const take = @min(rem, budget);
+            // Every part has a fixed cost, so a short one is slow for each token. The short rest of a prompt goes into
+            // the part before it, and the few tokens that others leave over are only for a prompt that they finish.
+            const with_rest = rem > budget and rem - budget < smallest and rem <= piece.most - total_toks;
+            const take = if (with_rest) rem else @min(rem, budget);
+            if (item_idx > 0 and take < rem and take < smallest) continue;
             // What an earlier one in this step leaves over is no turn: it can be a single token.
             if (item_idx == 0) s.waiting_since_step = self.step_counter;
 
@@ -1166,7 +1185,7 @@ pub const Scheduler = struct {
                 .ssm_checkpoint_handle = ssm_h,
             };
             item_idx += 1;
-            budget -= take;
+            budget -|= take;
             total_toks += take;
         }
 
