@@ -55,7 +55,7 @@ security:
       sha256: "f1fc1c3deba035a071aa28b6f8b5616216d532ac25913f0c80608cdf4f0ffcc0"
       reason: "self-hosted scanner rules/docs/negative test fixtures (10 text finding(s))"
     - path: scripts/install-qpk.sh
-      sha256: "9314aae462b5ea1ea070e7328b51406ddded5cedc6eca2f479ad93b554fa147e"
+      sha256: "e3b98815118a5747cffb86b743e2cd1bd21466f1c2dcbb658569a635bdf700ad"
       reason: "installer usage header comment (1 text finding(s))"
 
 scripts:
