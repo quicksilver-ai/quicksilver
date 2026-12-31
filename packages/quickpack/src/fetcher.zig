@@ -4672,10 +4672,10 @@ fn takeFailed(dep: *const manifest.DepSpec, err: FetchError) FetchError {
         .path => dep.path,
     } orelse dep.name;
     if (dep.files.items.len == 0) {
-        std.debug.print("qpk: '{s}': '{s}' has no folder '{s}'\n", .{ dep.name, source, dep.subdir orelse "." });
+        std.debug.print("qpk: '{s}': '{f}' has no folder '{f}'\n", .{ dep.name, manifest.ScreenText{ .text = source }, manifest.ScreenText{ .text = dep.subdir orelse "." } });
         return err;
     }
-    std.debug.print("qpk: '{s}': '{s}' does not have all of these `files:`:\n", .{ dep.name, source });
+    std.debug.print("qpk: '{s}': '{f}' does not have all of these `files:`:\n", .{ dep.name, manifest.ScreenText{ .text = source } });
     for (dep.files.items) |path| std.debug.print("  {f}\n", .{manifest.ScreenText{ .text = path }});
     return err;
 }
