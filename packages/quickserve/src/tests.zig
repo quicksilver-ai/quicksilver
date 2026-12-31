@@ -3465,6 +3465,7 @@ test "diag: columns math, edge cases (-), copyTruncated (~), startup report, and
             .model_dir = "/models/my demo",
             .context_window = 32768,
             .max_concurrent = 4,
+            .max_connections = 1024,
             .caps = .{ .drafts = true, .logprobs = true },
             .load_s = 1.25,
             .footprint_bytes = 4096,
@@ -3473,7 +3474,7 @@ test "diag: columns math, edge cases (-), copyTruncated (~), startup report, and
         });
         try qs.diag.formatListeningLine(&aw.writer, "127.0.0.1", 8080);
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start engine=/path/libengine.dylib sha256=0123456789abcdef") != null);
-        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start model=/models/my_demo context=32768 max_concurrent=4 caps=logprobs,drafts\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start model=/models/my_demo context=32768 max_concurrent=4 max_connections=1024 caps=logprobs,drafts\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start load_s=1.25 footprint_bytes=4096\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start tool_calls=off (unknown template)\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start engine_says=loaded ok next\n") != null);
@@ -4332,7 +4333,7 @@ test "quickserve.constants: USAGE, defaults, top_logprobs cap, and bound error m
         std.fmt.comptimePrint("'{s}' (default)", .{qs.cli.DEFAULT_ENGINE}),
         std.fmt.comptimePrint("(default: {s})", .{qs.http_server.DEFAULT_HOST}),
         std.fmt.comptimePrint("(default: {d})", .{qs.http_server.DEFAULT_PORT}),
-        std.fmt.comptimePrint("(default: {d})", .{qs.http_server.DEFAULT_MAX_CONNECTIONS}),
+        std.fmt.comptimePrint("(default: at least {d}", .{qs.http_server.DEFAULT_MAX_CONNECTIONS}),
         std.fmt.comptimePrint("(default: {d})", .{qs.http_server.DEFAULT_MAX_BODY_BYTES}),
     };
     for (expect_snippets) |snippet| {
@@ -9716,4 +9717,298 @@ test "cli and api_key: --api-key-file parses, enforces permissions/type/symlink/
         try std.testing.expect(std.mem.indexOf(u8, d.message(), row.name) != null);
         try std.testing.expect(std.mem.indexOf(u8, d.message(), secret) == null);
     }
+}
+
+test "http: defaultMaxConnections scales with max_concurrent and clamps to RLIMIT_NOFILE" {
+    const hs = qs.http_server;
+
+    // Without --max-connections: at least 1024, or max_concurrent + 256 if higher.
+    try std.testing.expectEqual(@as(u32, 1024), hs.defaultMaxConnections(1, null));
+    try std.testing.expectEqual(@as(u32, 1024), hs.defaultMaxConnections(64, null));
+    try std.testing.expectEqual(@as(u32, 1024), hs.defaultMaxConnections(768, null));
+    try std.testing.expectEqual(@as(u32, 1280), hs.defaultMaxConnections(1024, null));
+    try std.testing.expectEqual(@as(u32, 2304), hs.defaultMaxConnections(2048, null));
+
+    // Clamps to RLIMIT_NOFILE - FD_RESERVE so qsrv never promises more open sockets than FDs.
+    try std.testing.expectEqual(@as(u32, 1024), hs.defaultMaxConnections(1, 4096));
+    try std.testing.expectEqual(@as(u32, 1024), hs.defaultMaxConnections(64, 1024 + hs.FD_RESERVE));
+    try std.testing.expectEqual(@as(u32, 384), hs.defaultMaxConnections(64, 512));
+    try std.testing.expectEqual(@as(u32, 128), hs.defaultMaxConnections(64, 256));
+    try std.testing.expectEqual(@as(u32, 32), hs.defaultMaxConnections(64, 64));
+    try std.testing.expectEqual(@as(u32, 1), hs.defaultMaxConnections(64, 1));
+
+    // CLI tracks whether --max-connections was passed explicitly.
+    const def_args = try qs.cli.parseArgs(&.{});
+    try std.testing.expect(!def_args.max_connections_set);
+    const exp_args = try qs.cli.parseArgs(&.{ "--max-connections", "40" });
+    try std.testing.expect(exp_args.max_connections_set);
+    try std.testing.expectEqual(@as(u32, 40), exp_args.max_connections);
+    try std.testing.expectEqual(@as(u32, 40), hs.resolveMaxConnections(40, 256));
+}
+
+test "http: idle header and idle keep-alive connections release slots on timeout" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var server: ConnServer = undefined;
+    try server.start(.normal, .{
+        .max_connections = 2,
+        .head_read_timeout_ms = 120,
+        .keep_alive_idle_timeout_ms = 120,
+        .finish_idle_timeout_ms = 50,
+    });
+    defer server.stop();
+
+    // 1a. Two silent pre-header clients (0 bytes sent) fill both slots -> 3rd gets 503; after
+    //     head_read_timeout_ms they close silently and release their slots -> new client gets 200.
+    {
+        const s1 = try ConnClient.open(server.port());
+        defer s1.close();
+        const s2 = try ConnClient.open(server.port());
+        defer s2.close();
+
+        var saw_503 = false;
+        for (0..40) |_| {
+            var r = try sendRawHttp(gpa, io, server.port(), "GET", "/v1/models", null, null);
+            defer r.deinit(gpa);
+            if (r.status == 503) {
+                saw_503 = true;
+                break;
+            }
+            std.Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
+        }
+        try std.testing.expect(saw_503);
+
+        // Silent new connections close without a response once head_read_timeout_ms elapses.
+        const raw1 = try s1.readAll(3_000);
+        defer gpa.free(raw1);
+        const raw2 = try s2.readAll(3_000);
+        defer gpa.free(raw2);
+        try std.testing.expectEqual(@as(usize, 0), raw1.len);
+        try std.testing.expectEqual(@as(usize, 0), raw2.len);
+
+        var got_200 = false;
+        for (0..40) |_| {
+            var r = try sendRawHttp(gpa, io, server.port(), "GET", "/v1/models", null, null);
+            defer r.deinit(gpa);
+            if (r.status == 200) {
+                got_200 = true;
+                break;
+            }
+            std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+        }
+        try std.testing.expect(got_200);
+    }
+
+    // 1b. Two stalled partial-header clients fill both slots -> 3rd gets 503; after
+    //     head_read_timeout_ms they receive 408 and release their slots -> new client gets 200.
+    {
+        const p1 = try ConnClient.open(server.port());
+        defer p1.close();
+        const p2 = try ConnClient.open(server.port());
+        defer p2.close();
+        try p1.sendAll("GET /v1/models HTTP/1.1\r\n");
+        try p2.sendAll("GET /v1/models HTTP/1.1\r\n");
+
+        var saw_503 = false;
+        for (0..40) |_| {
+            var r = try sendRawHttp(gpa, io, server.port(), "GET", "/v1/models", null, null);
+            defer r.deinit(gpa);
+            if (r.status == 503) {
+                saw_503 = true;
+                break;
+            }
+            std.Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
+        }
+        try std.testing.expect(saw_503);
+
+        const raw1 = try p1.readAll(3_000);
+        defer gpa.free(raw1);
+        const raw2 = try p2.readAll(3_000);
+        defer gpa.free(raw2);
+        try std.testing.expect(std.mem.startsWith(u8, raw1, "HTTP/1.1 408"));
+        try std.testing.expect(std.mem.startsWith(u8, raw2, "HTTP/1.1 408"));
+
+        var got_200 = false;
+        for (0..40) |_| {
+            var r = try sendRawHttp(gpa, io, server.port(), "GET", "/v1/models", null, null);
+            defer r.deinit(gpa);
+            if (r.status == 200) {
+                got_200 = true;
+                break;
+            }
+            std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+        }
+        try std.testing.expect(got_200);
+    }
+
+    // 2. Two keep-alive clients finish one request and sit idle -> 3rd gets 503; after
+    //    keep_alive_idle_timeout_ms they close silently and release their slots -> new client gets 200.
+    {
+        const k1 = try ConnClient.open(server.port());
+        defer k1.close();
+        const k2 = try ConnClient.open(server.port());
+        defer k2.close();
+
+        const req = "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n";
+        try k1.sendAll(req);
+        try k2.sendAll(req);
+
+        // Drain the first 200 response on each keep-alive socket without closing either socket.
+        const readOne = struct {
+            fn call(fd: std.c.fd_t, out: []u8) !usize {
+                var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+                if ((try std.posix.poll(&pfd, 3_000)) == 0) return error.TimedOut;
+                const rc = std.c.read(fd, out.ptr, out.len);
+                if (rc <= 0) return error.UnexpectedEof;
+                return @intCast(rc);
+            }
+        }.call;
+        var buf1: [2048]u8 = undefined;
+        var buf2: [2048]u8 = undefined;
+        const n1 = try readOne(k1.fd, &buf1);
+        const n2 = try readOne(k2.fd, &buf2);
+        try std.testing.expect(std.mem.startsWith(u8, buf1[0..n1], "HTTP/1.1 200"));
+        try std.testing.expect(std.mem.startsWith(u8, buf2[0..n2], "HTTP/1.1 200"));
+
+        var r503 = try sendRawHttp(gpa, io, server.port(), "GET", "/v1/models", null, null);
+        defer r503.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 503), r503.status);
+
+        // Wait for silent EOF on both idle keep-alive sockets after keep_alive_idle_timeout_ms.
+        const eof1 = try k1.readAll(3_000);
+        defer gpa.free(eof1);
+        const eof2 = try k2.readAll(3_000);
+        defer gpa.free(eof2);
+        try std.testing.expectEqual(@as(usize, 0), eof1.len);
+        try std.testing.expectEqual(@as(usize, 0), eof2.len);
+
+        var got_200 = false;
+        for (0..40) |_| {
+            var r = try sendRawHttp(gpa, io, server.port(), "GET", "/v1/models", null, null);
+            defer r.deinit(gpa);
+            if (r.status == 200) {
+                got_200 = true;
+                break;
+            }
+            std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+        }
+        try std.testing.expect(got_200);
+    }
+}
+
+test "http: 256 simultaneous clients connect and complete with zero 503s or resets" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const N: usize = 256;
+    // One process holds both client and server sockets (2 * N + reserve FDs); raise soft
+    // RLIMIT_NOFILE within the existing hard limit and restore afterwards.
+    const old_limit = std.posix.getrlimit(.NOFILE) catch null;
+    defer if (old_limit) |lim| {
+        std.posix.setrlimit(.NOFILE, lim) catch {};
+    };
+    const eff_max_conn = qs.http_server.resolveMaxConnections(null, N);
+    // Ensure this test process also has room for the 256 client-side sockets.
+    _ = qs.http_server.raiseNofileForConnections(@intCast(N * 2 + 64));
+    try std.testing.expect(eff_max_conn >= N);
+
+    var server: ConnServer = undefined;
+    try server.start(.normal, .{ .max_connections = eff_max_conn });
+    defer server.stop();
+
+    // Open all 256 TCP connections back-to-back with zero sleeps and keep every socket open
+    // simultaneously, exercising both rapid accept-queue draining and 256 active server slots.
+    var clients: [N]ConnClient = undefined;
+    var opened: usize = 0;
+    errdefer for (clients[0..opened]) |c| c.close();
+    for (0..N) |i| {
+        clients[i] = try ConnClient.open(server.port());
+        opened += 1;
+    }
+
+    const Shared = struct {
+        clients: []const ConnClient,
+        ready: std.atomic.Value(usize) = .init(0),
+        go: std.atomic.Value(bool) = .init(false),
+        ok_count: std.atomic.Value(usize) = .init(0),
+        status_503: std.atomic.Value(usize) = .init(0),
+        other_status: std.atomic.Value(usize) = .init(0),
+        send_errors: std.atomic.Value(usize) = .init(0),
+        read_errors: std.atomic.Value(usize) = .init(0),
+    };
+    var shared: Shared = .{ .clients = &clients };
+
+    const Worker = struct {
+        fn run(s: *Shared, idx: usize) void {
+            const client = s.clients[idx];
+            _ = s.ready.fetchAdd(1, .acq_rel);
+            while (!s.go.load(.acquire)) {
+                std.atomic.spinLoopHint();
+            }
+            const wire =
+                "POST /v1/completions HTTP/1.1\r\n" ++
+                "Host: 127.0.0.1\r\n" ++
+                "Content-Type: application/json\r\n" ++
+                "Connection: close\r\n" ++
+                "Content-Length: 36\r\n\r\n" ++
+                "{\"model\":\"conn-model\",\"prompt\":\"hi\"}";
+            client.sendAll(wire) catch {
+                _ = s.send_errors.fetchAdd(1, .acq_rel);
+                return;
+            };
+            const raw = client.readAll(15_000) catch {
+                _ = s.read_errors.fetchAdd(1, .acq_rel);
+                return;
+            };
+            defer std.testing.allocator.free(raw);
+            if (std.mem.startsWith(u8, raw, "HTTP/1.1 200")) {
+                _ = s.ok_count.fetchAdd(1, .acq_rel);
+            } else if (std.mem.startsWith(u8, raw, "HTTP/1.1 503")) {
+                _ = s.status_503.fetchAdd(1, .acq_rel);
+            } else {
+                _ = s.other_status.fetchAdd(1, .acq_rel);
+            }
+        }
+    };
+
+    var threads: [N]std.Thread = undefined;
+    var spawned: usize = 0;
+    errdefer {
+        shared.go.store(true, .release);
+        for (threads[0..spawned]) |t| t.join();
+    }
+    for (0..N) |i| {
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{ &shared, i });
+        spawned += 1;
+    }
+    // Wait until all 256 worker threads are ready at the starting line, then fire together.
+    while (shared.ready.load(.acquire) < N) {
+        std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
+    }
+    shared.go.store(true, .release);
+
+    for (threads[0..spawned]) |t| t.join();
+    spawned = 0;
+    for (clients[0..opened]) |c| c.close();
+    opened = 0;
+
+    errdefer std.debug.print(
+        "256-client burst: ok={d} 503={d} other={d} send_err={d} read_err={d} submits={d}\n",
+        .{
+            shared.ok_count.load(.acquire),
+            shared.status_503.load(.acquire),
+            shared.other_status.load(.acquire),
+            shared.send_errors.load(.acquire),
+            shared.read_errors.load(.acquire),
+            server.fake.submit_count.load(.acquire),
+        },
+    );
+    try std.testing.expectEqual(@as(usize, 0), shared.send_errors.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), shared.read_errors.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), shared.status_503.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), shared.other_status.load(.acquire));
+    try std.testing.expectEqual(N, shared.ok_count.load(.acquire));
+    try std.testing.expectEqual(@as(u32, N), server.fake.submit_count.load(.acquire));
+    _ = gpa;
 }

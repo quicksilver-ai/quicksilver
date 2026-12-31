@@ -61,7 +61,7 @@ qsrv --engine ./zig-out/lib/libecho.dylib --model ./model --api-key secret
 `qsrv` prints several lines. These two matter:
 
 ```text
-qsrv: start model=./model context=256 max_concurrent=1 caps=penalties,logit_bias,logprobs,tool_gate
+qsrv: start model=./model context=256 max_concurrent=1 max_connections=1024 caps=penalties,logit_bias,logprobs,tool_gate
 qsrv: start listening=127.0.0.1:8080
 ```
 
@@ -205,11 +205,11 @@ When a request fails, the body contains an `error` object with a message:
 | 408 | The request line and headers were not complete 30 seconds after their first byte arrived, the body stopped for more than 60 seconds, or the whole body took more than 10 minutes. `qsrv` closes the connection. A new connection that sends nothing for 30 seconds, or a kept-alive connection that sends no next request for 60 seconds, is closed without a response. |
 | 413 | The body is larger than `--max-body-bytes`, by default 4 MiB. |
 | 417 | The `Expect` header has a value other than `100-continue`. |
-| 429 | The queue of the engine is full. Send the request again later. |
+| 429 | The queue of the engine is full (for example `quickengine`'s built-in runtime allows `max(max_concurrent * 4, 16)` waiting requests; `quickbatch`-backed engines have no fixed queue limit). Send the request again later. |
 | 431 | The request line and headers do not fit in 16 KiB. `qsrv` closes the connection. |
 | 500 | The engine failed, the server ran out of memory, or a forced `tool_choice` was not fulfilled (`tool_choice_unfulfilled`). |
 | 501 | Neither the weight pack nor the engine package has a chat template. Pass `--chat-template <file>` or use `/v1/completions`. |
-| 503 | The server is stopping, or more than `--max-connections` clients are connected, by default 32. |
+| 503 | The server is stopping, or more than `--max-connections` clients are connected. Without `--max-connections`, the limit is at least 1024 (or `max_concurrent + 256` if higher), clamped to the process's open-file limit (`RLIMIT_NOFILE`), and is printed on the `qsrv: start model=…` line. `qsrv` requests the largest `listen()` queue the OS allows; on macOS the kernel caps it with `kern.ipc.somaxconn` (128 by default — `qsrv` does not change system settings). |
 
 If `qsrv` cannot read the whole body of a request, it sends the error and closes the connection.
 
