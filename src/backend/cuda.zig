@@ -362,8 +362,7 @@ const Stream = struct {
     d: *Device,
     raw: H,
     completer: *Completer,
-    /// Held over the launches of a command buffer and its place in the queue, so that threads which
-    /// commit on one stream at the same time keep both in the same order.
+    /// Held by an open `Submission`.
     submit_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     graphs_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     capture_stream: ?H = null,
@@ -373,6 +372,12 @@ const Stream = struct {
     capture_join_evs: [MAX_GRAPH_LANES]?H = @splat(null),
     next_lanes: []GraphLaneSpan = &.{},
     graphs: std.ArrayList(*CapturedGraph) = .empty,
+    /// Waits until no other thread puts work on the stream. The caller ends the submission.
+    fn submit(s: *Stream) Submission {
+        _ = std.c.pthread_mutex_lock(&s.submit_mu);
+        return .{ .s = s };
+    }
+    /// Waits for the GPU, so never call it with an open `Submission`: that would block every commit on the stream.
     fn sync(s: *Stream) Error!void {
         try check(s.d.cu.cuStreamSynchronize(s.raw),"cuStreamSynchronize",error.CommandBufferExecutionFailed);
     }
@@ -398,6 +403,36 @@ const Stream = struct {
         }
         if (s.capture_stream) |cap| _ = s.d.cu.cuStreamDestroy_v2(cap);
         _ = s.d.cu.cuStreamDestroy_v2(s.raw);
+    }
+};
+/// The only way to put work on a compute stream (zigcheck row CU-1). The driver orders single calls, so the lock keeps
+/// the calls of one command together, and in the order of the completion queue. The caller has pushed the context.
+const Submission = struct {
+    s: *Stream,
+
+    fn end(sub: Submission) void {
+        _ = std.c.pthread_mutex_unlock(&sub.s.submit_mu);
+    }
+    fn copyIn(sub: Submission, addr: u64, src: []const u8) Error!void {
+        try check(sub.s.d.cu.cuMemcpyHtoDAsync_v2(addr, src.ptr, src.len, sub.s.raw), "cuMemcpyHtoDAsync", error.CommandBufferExecutionFailed);
+    }
+    fn copyOut(sub: Submission, dst: []u8, addr: u64) Error!void {
+        try check(sub.s.d.cu.cuMemcpyDtoHAsync_v2(dst.ptr, addr, dst.len, sub.s.raw), "cuMemcpyDtoHAsync", error.CommandBufferExecutionFailed);
+    }
+    fn fill(sub: Submission, addr: u64, value: u8, bytes: usize) Error!void {
+        try check(sub.s.d.cu.cuMemsetD8Async(addr, value, bytes, sub.s.raw), "cuMemsetD8Async", error.CommandBufferExecutionFailed);
+    }
+    fn record(sub: Submission, event: H, failed: Error) Error!void {
+        try check(sub.s.d.cu.cuEventRecord(event, sub.s.raw), "cuEventRecord", failed);
+    }
+    fn wait(sub: Submission, event: H) Error!void {
+        try check(sub.s.d.cu.cuStreamWaitEvent(sub.s.raw, event, 0), "cuStreamWaitEvent", error.CommandBufferExecutionFailed);
+    }
+    fn launch(sub: Submission, item: *const Launch, failed: Error) Error!void {
+        try launchOne(&sub.s.d.cu, sub.s.raw, item, failed);
+    }
+    fn launchGraph(sub: Submission, exec: H, failed: Error) Error!void {
+        try check(sub.s.d.cu.cuGraphLaunch(exec, sub.s.raw), "cuGraphLaunch", failed);
     }
 };
 fn streamCreate(p: H) Error!H {
@@ -560,8 +595,7 @@ pub fn smCount(dev: device.Device) Error!u32 {
 }
 
 /// Stream-ordered device byte fill (`cuMemsetD8Async`) on `stream` into `dst` at `dst_offset`.
-/// Validates CUDA handles, device ownership, and buffer bounds through `Buffer.range`, and holds
-/// `Stream.submit_mu` so fills never interleave with another thread's command-buffer submission.
+/// Validates CUDA handles, device ownership, and buffer bounds through `Buffer.range`.
 /// Replaces out-of-backend `dlopen("libcuda.so.1")`.
 pub fn memsetD8(stream: device.Stream, dst: buffer.Buffer, dst_offset: usize, value: u8, bytes: usize) Error!void {
     try requireCuda(stream.vt, "memsetD8");
@@ -571,15 +605,15 @@ pub fn memsetD8(stream: device.Stream, dst: buffer.Buffer, dst_offset: usize, va
     if (bytes == 0) return;
     try s.d.push();
     defer s.d.pop();
-    _ = std.c.pthread_mutex_lock(&s.submit_mu);
-    defer _ = std.c.pthread_mutex_unlock(&s.submit_mu);
-    try check(s.d.cu.cuMemsetD8Async(addr, value, bytes, s.raw), "cuMemsetD8Async", error.CommandBufferExecutionFailed);
+    const sub = s.submit();
+    defer sub.end();
+    try sub.fill(addr, value, bytes);
 }
 
 /// Truly asynchronous Host-to-Device copy on `stream` into `dst` at `dst_offset` without
 /// host synchronization. Validates CUDA handles, device ownership, and buffer bounds through
-/// `Buffer.range`, and holds `Stream.submit_mu` so copies on a compute stream never interleave
-/// with another thread's command-buffer submission.
+/// `Buffer.range`. Pass pinned memory: the driver may block on other memory, and every commit on
+/// the stream waits meanwhile.
 /// Caller guarantees `src` remains valid until a recorded `GpuEvent` or `streamSynchronize` completes.
 pub fn copyH2DAsync(stream: device.Stream, dst: buffer.Buffer, dst_offset: usize, src: []const u8) Error!void {
     try requireCuda(stream.vt, "copyH2DAsync");
@@ -589,9 +623,9 @@ pub fn copyH2DAsync(stream: device.Stream, dst: buffer.Buffer, dst_offset: usize
     if (src.len == 0) return;
     try s.d.push();
     defer s.d.pop();
-    _ = std.c.pthread_mutex_lock(&s.submit_mu);
-    defer _ = std.c.pthread_mutex_unlock(&s.submit_mu);
-    try check(s.d.cu.cuMemcpyHtoDAsync_v2(addr, src.ptr, src.len, s.raw), "cuMemcpyHtoDAsync_v2", error.CommandBufferExecutionFailed);
+    const sub = s.submit();
+    defer sub.end();
+    try sub.copyIn(addr, src);
 }
 
 /// Synchronize the host thread until all work enqueued on `stream` completes.
@@ -663,7 +697,9 @@ pub const GpuEvent = struct {
         if (s.d != self.dev) return error.InvalidShape;
         try self.dev.push();
         defer self.dev.pop();
-        try check(self.dev.cu.cuEventRecord(self.raw, s.raw), "cuEventRecord", error.CommandBufferExecutionFailed);
+        const sub = s.submit();
+        defer sub.end();
+        try sub.record(self.raw, error.CommandBufferExecutionFailed);
     }
 
     pub fn waitOnStream(self: *const GpuEvent, stream: device.Stream) Error!void {
@@ -672,7 +708,9 @@ pub const GpuEvent = struct {
         if (s.d != self.dev) return error.InvalidShape;
         try self.dev.push();
         defer self.dev.pop();
-        try check(self.dev.cu.cuStreamWaitEvent(s.raw, self.raw, 0), "cuStreamWaitEvent", error.CommandBufferExecutionFailed);
+        const sub = s.submit();
+        defer sub.end();
+        try sub.wait(self.raw);
     }
 
     pub fn synchronize(self: *const GpuEvent) Error!void {
@@ -806,7 +844,11 @@ fn copyH2D(p: H, dst: H, _: ?[*]u8, dst_len: usize, off: usize, src: []const u8)
     if (src.len == 0) return;
     try s.d.push();
     defer s.d.pop();
-    try check(s.d.cu.cuMemcpyHtoDAsync_v2(addr,src.ptr,src.len,s.raw),"cuMemcpyHtoDAsync",error.CommandBufferExecutionFailed);
+    {
+        const sub = s.submit();
+        defer sub.end();
+        try sub.copyIn(addr,src);
+    }
     try s.sync();
 }
 fn copyD2H(p: H, dst: []u8, src: H, _: ?[*]const u8, src_len: usize, off: usize) Error!void {
@@ -816,7 +858,11 @@ fn copyD2H(p: H, dst: []u8, src: H, _: ?[*]const u8, src_len: usize, off: usize)
     if (dst.len == 0) return;
     try s.d.push();
     defer s.d.pop();
-    try check(s.d.cu.cuMemcpyDtoHAsync_v2(dst.ptr,addr,dst.len,s.raw),"cuMemcpyDtoHAsync",error.CommandBufferExecutionFailed);
+    {
+        const sub = s.submit();
+        defer sub.end();
+        try sub.copyOut(dst,addr);
+    }
     try s.sync();
 }
 
@@ -1713,7 +1759,7 @@ fn replayBatch(
     errdefer release(graph);
     try c.work.append(c.arena.allocator(), .{ .graph = graph });
 }
-fn submit(c: *Command) Error!void {
+fn enqueue(c: *Command, sub: Submission) Error!void {
     const s = c.stream;
     const cu = &s.d.cu;
     const failed = error.CommandBufferCommitFailed;
@@ -1724,18 +1770,16 @@ fn submit(c: *Command) Error!void {
         switch (w.*) {
             .launch => |*item| {
                 try ensureDynamicShared(cu, item, failed);
-                try launchOne(cu, s.raw, item, failed);
+                try sub.launch(item, failed);
             },
-            .graph => |g| {
-                try check(cu.cuGraphLaunch(g.exec, s.raw), "cuGraphLaunch", failed);
-            },
+            .graph => |g| try sub.launchGraph(g.exec, failed),
         }
     }
     var marker: H = undefined;
     // CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING: the completion thread sleeps while it waits.
     try check(cu.cuEventCreate(&marker,1|2),"cuEventCreate",failed);
     c.marker = marker;
-    try check(cu.cuEventRecord(marker,s.raw),"cuEventRecord",failed);
+    try sub.record(marker,failed);
 }
 fn commit(p: H) Error!void {
     const c = as(Command,p);
@@ -1743,9 +1787,9 @@ fn commit(p: H) Error!void {
     if (c.submitted) return error.CommandBufferCommitFailed;
     const s = c.stream;
     if (s.completer.onWorker()) return api.fail(error.CommandBufferCommitFailed,"a completion handler cannot commit on its own stream",.{});
-    _ = std.c.pthread_mutex_lock(&s.submit_mu);
-    defer _ = std.c.pthread_mutex_unlock(&s.submit_mu);
-    submit(c) catch |err| {
+    const sub = s.submit();
+    defer sub.end();
+    enqueue(c, sub) catch |err| {
         c.failure = err;
         return err;
     };
