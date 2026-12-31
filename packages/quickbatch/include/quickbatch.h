@@ -188,7 +188,7 @@ typedef struct QbSchedulerConfig {
     uint32_t page_size;                       // offset 12
     uint32_t max_prefill_chunk_tokens;        // offset 16
     uint32_t interleave_prefill_chunk_tokens; // offset 20
-    uint32_t interleave_decode_rounds;        // offset 24
+    uint32_t interleave_decode_rounds;        // offset 24 (at most max_interleave_decode_rounds)
     uint32_t max_interleave_decode_rounds;    // offset 28
     uint32_t boundary_max_tail;               // offset 32
     uint32_t priority_max_tail;               // offset 36
@@ -370,6 +370,8 @@ int32_t  qb_slot_rollback(QbSlotPool* handle, uint64_t slot_handle, uint32_t tar
 int32_t  qb_slot_rewind_speculative(QbSlotPool* handle, uint64_t slot_handle, uint32_t rejected_tokens, QbRollbackResult* out_rollback);
 int32_t  qb_slot_release(QbSlotPool* handle, uint64_t slot_handle);
 int32_t  qb_slot_info(const QbSlotPool* handle, uint64_t slot_handle, QbSlotInfo* out_info);
+// Both return how many slots there are, also if that is more than `max_handles`. Then the list is not complete: call again
+// with more room. Do not work through it part by part: the order changes when a slot ends, so one can be missing each time.
 uint32_t qb_slot_active_handles(const QbSlotPool* handle, uint64_t* out_handles, uint32_t max_handles);
 uint32_t qb_slot_decoding_handles(const QbSlotPool* handle, uint64_t* out_handles, uint32_t max_handles);
 int32_t  qb_slot_pool_stats(const QbSlotPool* handle, QbSlotPoolStats* out_stats);

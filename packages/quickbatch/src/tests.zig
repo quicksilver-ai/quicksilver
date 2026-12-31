@@ -2254,6 +2254,70 @@ test "quickbatch.scheduler: a rollback into cached pages is refused and changes 
     }
 }
 
+test "quickbatch.scheduler: more decode rounds than their upper bound are refused" {
+    for ([_]u32{ 8, 9 }) |rounds| {
+        var sched = qb.Scheduler.init(std.testing.allocator, .{ .bytes_per_page = 1024, .state_kinds = .attention_only, .interleave_decode_rounds = rounds }) catch |err| {
+            try std.testing.expectEqual(error.InvalidConfig, err);
+            try std.testing.expectEqual(@as(u32, 9), rounds);
+            continue;
+        };
+        sched.deinit();
+        try std.testing.expectEqual(@as(u32, 8), rounds);
+    }
+}
+
+/// A scheduler with 4 pages and 2 slots on a shared ledger. Request 1 is done, and its prompt of 2 pages is cached.
+fn schedulerWithCachedPrompt(ledger: *qc.Ledger) !qb.Scheduler {
+    var sched = try qb.Scheduler.initWithLedger(std.testing.allocator, .{ .max_batch_size = 2, .total_kv_pages = 4, .page_size = 4, .bytes_per_page = 1024, .state_kinds = .attention_only }, ledger);
+    errdefer sched.deinit();
+    sched.slot_pool.allow_host_commit = true;
+    try sched.submit(.{ .request_id = 1, .prompt_tokens = &@as([8]i32, @splat(5)), .max_new_tokens = 1 });
+    for (0..2) |_| try commitPlan(&sched, &try sched.planNextStep());
+    try std.testing.expectEqual(@as(usize, 0), sched.activeSlotCount());
+    try std.testing.expectEqual(@as(u32, 2), sched.stats().cached_pages);
+    return sched;
+}
+
+test "quickbatch.scheduler: a request waits for a sequence of a shared ledger and costs no cached page meanwhile" {
+    var ledger = try qc.Ledger.init(std.testing.allocator, .{ .max_slots = 2, .num_pages = 4, .page_size = 4, .bytes_per_page = 1024, .state_kinds = .attention_only });
+    defer ledger.deinit();
+    var sched = try schedulerWithCachedPrompt(&ledger);
+    defer sched.deinit();
+    const others = [_]qc.SeqHandle{ try ledger.open(), try ledger.open() };
+    // It needs all 4 pages, so the cached ones must go before it starts.
+    try sched.submit(.{ .request_id = 2, .prompt_tokens = &@as([12]i32, @splat(6)), .max_new_tokens = 4 });
+    try std.testing.expectEqual(qb.StepKind.idle, (try sched.planNextStep()).stepKind());
+    try std.testing.expectEqual(@as(u32, 2), sched.stats().cached_pages);
+    for (others) |seq| _ = try ledger.end(seq, 0, null);
+    try std.testing.expectEqual(@as(u64, 2), (try sched.planNextStep()).items[0].request_id);
+}
+
+test "quickbatch.scheduler: a request that cannot start for another reason gives an error that names it" {
+    {
+        var ledger = try qc.Ledger.init(std.testing.allocator, .{ .max_slots = 2, .num_pages = 4, .page_size = 4, .bytes_per_page = 1024, .state_kinds = .attention_only });
+        defer ledger.deinit();
+        var sched = try schedulerWithCachedPrompt(&ledger);
+        defer sched.deinit();
+        try ledger.abandonFaulted();
+        try sched.submit(.{ .request_id = 2, .prompt_tokens = &.{6}, .max_new_tokens = 1 });
+        try std.testing.expectError(error.InvalidPhase, sched.planNextStep());
+        try std.testing.expectEqual(@as(usize, 1), sched.pendingCount());
+    }
+    {
+        var ledger = try qc.Ledger.init(std.testing.allocator, .{ .max_slots = 2, .num_pages = 4, .page_size = 4, .bytes_per_page = 1024, .state_kinds = .attention_only });
+        defer ledger.deinit();
+        var sched = try schedulerWithCachedPrompt(&ledger);
+        defer sched.deinit();
+        // The cache still names a page that the ledger does not hold any more, so its prefix cannot be attached.
+        for (ledger.pages, 0..) |page, id| if (page.radix_refs > 0) try ledger.releaseRadixPage(@intCast(id));
+        try sched.submit(.{ .request_id = 2, .prompt_tokens = &@as([9]i32, @splat(5)), .max_new_tokens = 1 });
+        try std.testing.expectError(error.InvalidPhase, sched.planNextStep());
+        try std.testing.expectEqual(@as(usize, 1), sched.pendingCount());
+        try std.testing.expectEqual(@as(usize, 0), sched.activeSlotCount());
+        try std.testing.expectEqual(@as(usize, 0), sched.radix_cache.activePinCount());
+    }
+}
+
 test "quickbatch.slot_pool: a commit without memory takes neither the tokens nor the state handle" {
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     const a = failing.allocator();

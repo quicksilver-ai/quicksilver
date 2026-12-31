@@ -61,6 +61,19 @@ pub const Error = error{
     OutOfMemory,
 };
 
+fn fromSlotErr(err: slot_mod.Error) Error {
+    return switch (err) {
+        error.StaleHandle => Error.StaleHandle,
+        error.InvalidConfig => Error.InvalidConfig,
+        error.OutOfKvPages => Error.OutOfKvPages,
+        error.WrongThread => Error.WrongThread,
+        error.ActiveLease => Error.ActiveLease,
+        error.DuplicateStateHandle => Error.DuplicateStateHandle,
+        error.OutOfMemory => Error.OutOfMemory,
+        else => Error.InvalidPhase,
+    };
+}
+
 pub const Priority = enum(u8) {
     background = 0,
     normal = 1,
@@ -113,7 +126,8 @@ pub const SchedulerConfig = extern struct {
     interleave_prefill_chunk_tokens: u32 = 1024,
     /// Minimum decode batch rounds owed after each prefill chunk when decoders exist.
     interleave_decode_rounds: u32 = 1,
-    /// Upper bound on consecutive interleaved decode rounds between prefill chunks.
+    /// Upper bound on consecutive interleaved decode rounds between prefill chunks. `init` refuses a larger
+    /// `interleave_decode_rounds`.
     max_interleave_decode_rounds: u32 = 8,
     /// Small-tail boundary admission threshold (tokens).
     boundary_max_tail: u32 = 1024,
@@ -250,15 +264,6 @@ pub const Scheduler = struct {
     decode_spent_ns: u64 = 0,
 
     pub fn init(allocator: Allocator, cfg: SchedulerConfig) Error!Scheduler {
-        if (!cfg.state_kinds.isValid() or
-            cfg.max_batch_size == 0 or cfg.max_batch_size > MAX_BATCH_SIZE or
-            cfg.total_kv_pages == 0 or cfg.page_size == 0 or
-            cfg.max_prefill_chunk_tokens == 0 or cfg.interleave_prefill_chunk_tokens == 0 or
-            cfg.bytes_per_page == 0 or cfg.decode_share_bps > MAX_DECODE_SHARE_BPS)
-        {
-            return Error.InvalidConfig;
-        }
-
         const owned_ledger = allocator.create(quickcache.Ledger) catch return Error.OutOfMemory;
         errdefer allocator.destroy(owned_ledger);
 
@@ -288,6 +293,7 @@ pub const Scheduler = struct {
             cfg.max_batch_size == 0 or cfg.max_batch_size > MAX_BATCH_SIZE or
             cfg.total_kv_pages == 0 or cfg.page_size == 0 or
             cfg.max_prefill_chunk_tokens == 0 or cfg.interleave_prefill_chunk_tokens == 0 or
+            cfg.interleave_decode_rounds > cfg.max_interleave_decode_rounds or
             cfg.bytes_per_page == 0 or cfg.decode_share_bps > MAX_DECODE_SHARE_BPS)
         {
             return Error.InvalidConfig;
@@ -903,12 +909,7 @@ pub const Scheduler = struct {
                 req.max_new_tokens,
                 @intFromEnum(req.priority),
                 req.flags,
-            ) catch {
-                if (prefix_pin.isValid()) {
-                    self.radix_cache.unpinChain(prefix_pin) catch {};
-                }
-                break;
-            };
+            ) catch |err| return fromSlotErr(err);
 
             if (prefix_pin.isValid() and matched_page_count > 0) {
                 const mbuf = matched_pages_owned.?;
@@ -918,9 +919,9 @@ pub const Scheduler = struct {
                     matched_tokens,
                     prefix_pin,
                     matched_ssm,
-                ) catch {
+                ) catch |err| {
                     self.slot_pool.releaseImmediate(slot_handle) catch {};
-                    return Error.OutOfMemory;
+                    return fromSlotErr(err);
                 };
                 // Ownership of `prefix_pin` transferred to the slot.
                 prefix_pin = Handle.invalid;
@@ -1206,16 +1207,7 @@ pub const Scheduler = struct {
             }
         }
 
-        self.slot_pool.advancePrefill(slot_handle, tokens_processed, ssm_handle) catch |err| return switch (err) {
-            error.StaleHandle => Error.StaleHandle,
-            error.InvalidConfig => Error.InvalidConfig,
-            error.OutOfKvPages => Error.OutOfKvPages,
-            error.WrongThread => Error.WrongThread,
-            error.ActiveLease => Error.ActiveLease,
-            error.DuplicateStateHandle => Error.DuplicateStateHandle,
-            error.OutOfMemory => Error.OutOfMemory,
-            else => Error.InvalidPhase,
-        };
+        self.slot_pool.advancePrefill(slot_handle, tokens_processed, ssm_handle) catch |err| return fromSlotErr(err);
 
         if (s.prefilled_tokens >= s.prompt_len) {
             if ((s.flags & SUBMIT_FLAG_SKIP_PREFIX_CACHE) == 0) {
@@ -1259,16 +1251,7 @@ pub const Scheduler = struct {
             }
         }
 
-        self.slot_pool.appendDecodedTokens(slot_handle, accepted_tokens, ssm_handle) catch |err| return switch (err) {
-            error.StaleHandle => Error.StaleHandle,
-            error.InvalidConfig => Error.InvalidConfig,
-            error.OutOfKvPages => Error.OutOfKvPages,
-            error.WrongThread => Error.WrongThread,
-            error.ActiveLease => Error.ActiveLease,
-            error.DuplicateStateHandle => Error.DuplicateStateHandle,
-            error.OutOfMemory => Error.OutOfMemory,
-            else => Error.InvalidPhase,
-        };
+        self.slot_pool.appendDecodedTokens(slot_handle, accepted_tokens, ssm_handle) catch |err| return fromSlotErr(err);
 
         if (hit_eos or s.generated_tokens >= s.max_new_tokens) {
             const req_id = s.request_id;

@@ -52,6 +52,11 @@ const MockModel = struct {
     stale_handle_violations: std.atomic.Value(u32) = .init(0),
     trim_calls: std.atomic.Value(u32) = .init(0),
     trim_on_owner_calls: std.atomic.Value(u32) = .init(0),
+    /// Each trim asks for the next one, this many times.
+    more_trims: u32 = 0,
+    more_trims_handle: ?*anyopaque = null,
+    /// Each trim takes so long that the thread of the last one can queue the next.
+    slow_trims: bool = false,
     last_free_keep_len: std.atomic.Value(u32) = .init(0),
     last_free_slot_len: std.atomic.Value(u32) = .init(0),
     last_free_cache_key: std.atomic.Value(u64) = .init(0),
@@ -452,6 +457,11 @@ const MockModel = struct {
             _ = m.trim_on_owner_calls.fetchAdd(1, .monotonic);
         }
         _ = want_bytes;
+        if (m.slow_trims) for (0..200) |_| std.Thread.yield() catch {};
+        if (m.more_trims > 0) {
+            m.more_trims -= 1;
+            _ = qe.builtin_engine.trim.?(m.more_trims_handle.?, 1);
+        }
         const prev = m.cache_bytes.swap(0, .acq_rel);
         m.cached_len = 0;
         m.cached_key = 0;
@@ -1414,6 +1424,77 @@ test "T01: trim mid-prefill waits for step boundary and callback-originated trim
     eng.memory.?(handle, &mem_after);
     try std.testing.expectEqual(@as(u64, 0), mem_after.cache);
     try std.testing.expectEqual(@as(u32, 0), m.cross_thread_violations.load(.monotonic));
+}
+
+test "T01: trims that keep arriving do not stop a request" {
+    ensureMockRegistered();
+    const eng: *const abi.Engine = &qe.builtin_engine;
+    var th: TestHost = .{};
+    const host = th.host();
+    const o: abi.Open = .{
+        .model_dir = abi.Str.of("mock://nodraft"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 128,
+        .max_concurrent = 2,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    var info: abi.Info = undefined;
+    var v: abi.Verdict = .{};
+    const handle = eng.open.?(&o, &info, &v) orelse return error.OpenFailed;
+    defer eng.close.?(handle);
+    const m = MockModel.last_opened.load(.acquire) orelse return error.TestUnexpectedResult;
+    m.more_trims = 1000;
+    m.more_trims_handle = handle;
+
+    // The first token of the request starts the trims.
+    var col: CollectedReq = .{ .callback_trim_eng = eng.*, .callback_trim_handle = handle, .callback_trim_model = m };
+    const prompt = [_]u32{ 1, 2, 3, 4 };
+    const req: abi.Request = .{
+        .prompt = abi.span(u32, &prompt),
+        .max_tokens = 5,
+        .sampling = .{ .temperature = 0.0 },
+        .cache = .{ .cold = true, .keep = false },
+    };
+    try std.testing.expect(eng.submit.?(handle, 1, &req, col.sink()).isOk());
+    col.waitFinished();
+    try std.testing.expect(m.trim_calls.load(.acquire) < 1000);
+    try std.testing.expectEqual(@as(usize, 5), col.n_tokens);
+
+    // The same with two other threads that trim without a pause.
+    m.more_trims = 0;
+    m.slow_trims = true;
+    const TrimLoop = struct {
+        handle: *anyopaque,
+        stop: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            for (0..1000) |_| {
+                if (self.stop.load(.acquire)) return;
+                _ = qe.builtin_engine.trim.?(self.handle, 1);
+            }
+        }
+    };
+    var loop: TrimLoop = .{ .handle = handle };
+    const t1 = try std.Thread.spawn(.{}, TrimLoop.run, .{&loop});
+    const t2 = std.Thread.spawn(.{}, TrimLoop.run, .{&loop}) catch |err| {
+        loop.stop.store(true, .release);
+        t1.join();
+        return err;
+    };
+    var col2: CollectedReq = .{};
+    const before = m.trim_calls.load(.acquire);
+    const verdict = eng.submit.?(handle, 2, &req, col2.sink());
+    if (verdict.isOk()) col2.waitFinished();
+    const during = m.trim_calls.load(.acquire) - before;
+    loop.stop.store(true, .release);
+    t1.join();
+    t2.join();
+    try std.testing.expect(verdict.isOk());
+    try std.testing.expectEqual(@as(usize, 5), col2.n_tokens);
+    try std.testing.expect(during < 100);
 }
 
 test "E07: repetition-loop stop donates only keep_len up to loop_trim_start" {
