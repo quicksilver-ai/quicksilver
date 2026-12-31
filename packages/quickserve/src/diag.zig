@@ -511,6 +511,7 @@ pub const StartupInfo = struct {
     model_dir: []const u8,
     context_window: u32,
     max_concurrent: u32,
+    max_connections: u32 = 0,
     caps: qe.Caps,
     load_s: f64,
     footprint_bytes: ?u64,
@@ -568,8 +569,8 @@ pub fn formatStartupReport(w: *std.Io.Writer, info: StartupInfo) !void {
         .{ engine_tok, sha, info.abi_version, name_tok, ver_tok },
     );
     try w.print(
-        "qsrv: start model={s} context={d} max_concurrent={d} caps=",
-        .{ model_tok, info.context_window, info.max_concurrent },
+        "qsrv: start model={s} context={d} max_concurrent={d} max_connections={d} caps=",
+        .{ model_tok, info.context_window, info.max_concurrent, info.max_connections },
     );
     try writeCapsList(w, info.caps);
     try w.writeByte('\n');
