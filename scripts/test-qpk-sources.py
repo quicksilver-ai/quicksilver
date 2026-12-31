@@ -1525,6 +1525,14 @@ sys.exit(rc)
                     lock.write_text(text)
                     self.call("install")
                     self.call("verify")
+                    # Without the tag, the digest of the files decides.
+                    git("tag", "-d", "v1.0.0")
+                    lock.write_text(re.sub(r"(?m)^    resolution: .*$", "    resolution: null", text))
+                    self.call(command)
+                    self.assertEqual(lock.read_text(), text)
+                    lock.write_text(wrong)
+                    self.assertTrue(self.call(command, reject=True).stderr.endswith("\nerror: LockedCommitMismatch\n"))
+                    self.assertEqual(lock.read_text(), wrong)
 
     def test_install_accepts_the_files_of_another_umask(self):
         """The digest covers permissions, which come from the umask. A lock of a colleague with another one is right."""

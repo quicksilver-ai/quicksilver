@@ -798,8 +798,10 @@ def main() -> int:
                     re.sub(r"(prepared_sha256:\s*sha256-tree-v2:)[0-9a-f]{64}", rf"\g<1>{prep_r1}", lock_r2, count=1)
                 )
                 got, out = install_again(p_r2_tampered)
-                assert got == ["/r2.tar.gz"] and no_record in out, (got, out)
+                # Nothing confirms this lock (#2077), so its digests do not choose files, and the right one comes back.
+                assert got == ["/r2.tar.gz"] and "'up' has another digest than in quickpack.lock" in out, (got, out)
                 assert (p_r2_tampered / artifact).read_text() == "source-r2\n"
+                assert (p_r2_tampered / "quickpack.lock").read_text() == lock_r2
                 p_r2_honest = root / "raw-p3"
                 write_url_proj(p_r2_honest, "raw-app", "r2.tar.gz", sha_r2)
                 (p_r2_honest / "quickpack.lock").write_text(lock_r2)

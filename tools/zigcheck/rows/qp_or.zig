@@ -1514,7 +1514,7 @@ pub const rows = [_]Row{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "compareWithLock" },
                 .name = "catch",
                 .count = 2,
-                .reason = "without the network, or when the tag is gone, the commit is not compared: the answer is false, and the lock stays incomplete",
+                .reason = "without the network the answer is false, and the lock stays incomplete; when the tag is gone, the digest of the files decides",
                 .remover = "none: absence is an answer of the comparison",
             },
             .{

@@ -11330,14 +11330,18 @@ fn compareWithLock(
 ) !bool {
     var all = true;
     for (now) |*e| {
-        if (e.source == .path or e.source == .url) continue;
+        // The user can edit the files of a local folder at any time.
+        if (e.source == .path) continue;
         const old = was.findEntry(e.name) orelse continue;
-        const commit = e.commit orelse continue;
+        // The checksum of a URL is in the request, so the same request has the same files.
+        const same_url = e.source == .url and optStrEql(old.base_identity_sha256, e.base_identity_sha256);
+        if (e.source == .url and !same_url) continue;
+        const commit = e.commit orelse if (same_url) "" else continue;
         // The walk took another commit, so nothing of the old entry is in use.
-        if (!std.ascii.eqlIgnoreCase(old.commit orelse continue, commit)) continue;
+        if (!same_url and !std.ascii.eqlIgnoreCase(old.commit orelse continue, commit)) continue;
         noteReplacedField(old, e);
 
-        var confirmed = false;
+        var confirmed = same_url;
         for (e.edges.items) |*edge| {
             if (edge.revRef()) |rev| confirmed = confirmed or std.ascii.eqlIgnoreCase(rev, commit);
             const tag = edge.tag orelse continue;
@@ -11349,10 +11353,9 @@ fn compareWithLock(
                 all = false;
                 continue;
             };
-            // A tag that is gone confirms nothing, but it does not show a wrong commit either.
+            // A tag that is gone confirms nothing. The digest of the files decides then, as for a branch.
             var named = resolveGitRefFromListing(a, listing, ref, e.name, url) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                all = false;
                 continue;
             };
             defer named.deinit(a);
@@ -11366,7 +11369,7 @@ fn compareWithLock(
         if (derived != null and compared.onlyUmaskDiffers(derived.?)) {
             std.debug.print("qpk: '{s}' has the files that {s} names, but the lock was written under another umask; qpk writes the new digest\n", .{ e.name, manifest.LOCK_FILE });
         } else if (confirmed) {
-            std.debug.print("qpk: '{s}' has another digest than in {s}; its commit is right, so qpk writes the new one\n", .{ e.name, manifest.LOCK_FILE });
+            std.debug.print("qpk: '{s}' has another digest than in {s}; its source is right, so qpk writes the new one\n", .{ e.name, manifest.LOCK_FILE });
         } else if (locked != null and derived != null) {
             return refuseLockedCommit(e.name, commit, "the digest of its files");
         } else all = false;
@@ -11850,8 +11853,11 @@ pub fn installTransactional(
         working_lock.entries = .empty;
 
         if (complete and !may_seal) std.debug.print(
-            "qpk: {s} has entries that qpk cannot confirm, so the lock is not complete; to complete it, run {f}\n",
-            .{ manifest.LOCK_FILE, process_scope.here(&.{.{ .id = .install }}) },
+            "qpk: {s} has entries that qpk {s}, so the lock is not complete; to complete it, run {f}{s}\n",
+            .{
+                manifest.LOCK_FILE,                                if (keeps_entries) "cannot confirm" else "could not compare",
+                process_scope.here(&.{.{ .id = .install }}), if (keeps_entries) "" else " again when the network works",
+            },
         );
         new_section.resolution = if (complete and may_seal)
             try new_section.fingerprintOrder(allocator, m, new_section.buildMode().allowsBuilds(), options.inputs_digest, options.sort_lists)
@@ -15559,8 +15565,9 @@ test "error-path: compareWithLock, fitsUnderOtherUmask" {
                 .{ .digest = derived, .want = "rev:" ++ commit },
                 .{ .digest = derived, .want = "^1.0.0", .tag = "v1.0.0" },
                 .{ .want = "^2.0.0", .tag = "v2.0.0", .gives = error.LockedCommitMismatch },
-                // The tag is gone.
-                .{ .want = "^3.0.0", .tag = "v3.0.0", .gives = false },
+                // The tag is gone, so the files decide.
+                .{ .want = "^3.0.0", .tag = "v3.0.0" },
+                .{ .digest = derived, .want = "^3.0.0", .tag = "v3.0.0", .gives = error.LockedCommitMismatch },
             }) |row| {
                 const was = try section(a, locked, row.want, row.tag);
                 const now = try section(a, row.digest, row.want, row.tag);
