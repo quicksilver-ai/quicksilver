@@ -168,11 +168,7 @@ pub fn main(init: std.process.Init) !void {
 
     const cli_args = if (arg_list.items.len > 1) arg_list.items[1..] else &.{};
     const cmd = qs.cli.parseCommand(cli_args) catch |err| {
-        if (err == error.ApiKeyAndApiKeyFile) {
-            std.debug.print("qsrv: --api-key and --api-key-file cannot be used together\n\n{s}", .{qs.cli.USAGE});
-        } else {
-            std.debug.print("qsrv: {s}\n\n{s}", .{ @errorName(err), qs.cli.USAGE });
-        }
+        std.debug.print("qsrv: {s}\n\n{s}", .{ qs.cli.formatParseError(err), qs.cli.USAGE });
         std.process.exit(2);
     };
 
@@ -832,6 +828,7 @@ pub fn main(init: std.process.Init) !void {
                 .model_dir = resolved_model_dir,
                 .context_window = host.info.context_window,
                 .max_concurrent = host.info.max_concurrent,
+                .max_concurrent_auto_requested = (effective_max_concurrent == 0),
                 .max_connections = effective_max_connections,
                 .caps = host.info.caps,
                 .load_s = load_s,

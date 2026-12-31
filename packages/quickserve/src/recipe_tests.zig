@@ -232,7 +232,7 @@ test "S4 T1 & T2 & T9: recipe sets context on matching device only, flags beat r
     try std.testing.expect(std.mem.indexOf(u8, res_flags.options_json, "\"flash\":true") != null);
 }
 
-test "recipes (#1840, #1841): every spelling of serve gives the same values, and 0 never replaces a value" {
+test "recipes (#1840, #1841): every spelling of serve gives the same values; YAML 0 is unset and CLI --max-concurrent 0 beats recipe" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var apple10 = try makeApple10Profile(gpa, false);
@@ -250,12 +250,13 @@ test "recipes (#1840, #1841): every spelling of serve gives the same values, and
             .{ .path = "recipes/metal/apple10.yaml", .bytes = child },
         }, &.{}, "serve", null);
         defer rset.deinit(gpa);
-        for ([_]?u32{ null, 0 }) |flag| {
+        // YAML 0 never replaces parent values, and omitted flags keep recipe values.
+        {
             var res = try qs.recipes.resolveServeConfig(gpa, .{
                 .device = &apple10,
                 .backend = "metal",
                 .set = &rset,
-                .flags = .{ .context = flag, .max_concurrent = flag },
+                .flags = .{ .context = 0, .max_concurrent = null },
             }, null);
             defer res.deinit(gpa);
             try std.testing.expectEqual(@as(usize, 2), res.chain.len);
@@ -265,6 +266,22 @@ test "recipes (#1840, #1841): every spelling of serve gives the same values, and
             for (res.traces) |t| {
                 if (std.mem.eql(u8, t.key, "context") or std.mem.eql(u8, t.key, "max_concurrent"))
                     try std.testing.expectEqualStrings("metal/default", t.source);
+            }
+        }
+        // CLI `--max-concurrent 0` (auto) beats the recipe value.
+        {
+            var res = try qs.recipes.resolveServeConfig(gpa, .{
+                .device = &apple10,
+                .backend = "metal",
+                .set = &rset,
+                .flags = .{ .max_concurrent = 0 },
+            }, null);
+            defer res.deinit(gpa);
+            try std.testing.expectEqual(@as(u32, 32768), res.context);
+            try std.testing.expectEqual(@as(u32, 0), res.max_concurrent);
+            for (res.traces) |t| {
+                if (std.mem.eql(u8, t.key, "max_concurrent"))
+                    try std.testing.expectEqualStrings("flag", t.source);
             }
         }
 
@@ -2585,13 +2602,13 @@ test "#1028: qsrv memory budget precedence, narrow-only device alloc_ceiling cla
     }
 
     // 4. The hint for a model that does not fit names what set the limit, and an option only if raising it helps.
-    const machine = "This is the most that this machine can give a model. Use a smaller model or a smaller --context.";
+    const machine = "This is the most that this machine can give a model. Use a smaller model, a smaller --context, or a lower --max-concurrent.";
     for ([_]struct { set: *const qd.RecipeSet, env_mb: ?u64 = null, flag_mb: ?u64 = null, hint: []const u8 }{
         .{ .set = &empty_set, .hint = machine },
         .{ .set = &rset, .flag_mb = 500000, .hint = machine },
-        .{ .set = &rset, .env_mb = 32768, .flag_mb = 16384, .hint = "--memory-budget-mb set this limit. Raise it, or use a smaller model or a smaller --context." },
-        .{ .set = &rset, .env_mb = 32768, .hint = "QSRV_MEMORY_BUDGET_MB set this limit. Raise it, or use a smaller model or a smaller --context." },
-        .{ .set = &rset, .hint = "The recipe set this limit. Use a smaller model or a smaller --context." },
+        .{ .set = &rset, .env_mb = 32768, .flag_mb = 16384, .hint = "--memory-budget-mb set this limit. Raise it, or use a smaller model, a smaller --context, or a lower --max-concurrent." },
+        .{ .set = &rset, .env_mb = 32768, .hint = "QSRV_MEMORY_BUDGET_MB set this limit. Raise it, or use a smaller model, a smaller --context, or a lower --max-concurrent." },
+        .{ .set = &rset, .hint = "The recipe set this limit. Use a smaller model, a smaller --context, or a lower --max-concurrent." },
     }) |case| {
         var res = try qs.recipes.resolveServeConfig(gpa, .{
             .device = &mac512,
@@ -4734,4 +4751,65 @@ test "every qpk command that qsrv names reaches the packages it is about (#2090)
         }
     }
     try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
+test "conc-ux: --max-concurrent 0 beats recipe, recipe show says 0 = auto, memoryBudgetHint names --max-concurrent, and help mentions auto/memory" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var apple10 = try makeApple10Profile(gpa, false);
+    defer apple10.deinit(gpa);
+
+    var rset = try qd.loadRecipesWithBuffers(gpa, io, &.{
+        .{ .path = "recipes/metal/default.yaml", .bytes = METAL_DEFAULT_YAML },
+        .{ .path = "recipes/metal/apple10.yaml", .bytes = METAL_APPLE10_YAML },
+    }, &.{}, "serve", null);
+    defer rset.deinit(gpa);
+
+    // 1. CLI --max-concurrent 0 beats recipe's max_concurrent: 4.
+    var res_auto = try qs.recipes.resolveServeConfig(gpa, .{
+        .device = &apple10,
+        .backend = "metal",
+        .set = &rset,
+        .flags = .{ .max_concurrent = 0 },
+    }, null);
+    defer res_auto.deinit(gpa);
+
+    try std.testing.expectEqual(@as(u32, 0), res_auto.max_concurrent);
+    var saw_mc_trace = false;
+    for (res_auto.traces) |t| {
+        if (std.mem.eql(u8, t.key, "max_concurrent")) {
+            try std.testing.expectEqualStrings("0", t.effective_value);
+            try std.testing.expectEqualStrings("flag", t.source);
+            saw_mc_trace = true;
+        }
+    }
+    try std.testing.expect(saw_mc_trace);
+
+    // 2. `qsrv recipe show` text explains `0 = auto` on the max_concurrent line (both when 0 and when set by recipe).
+    {
+        var txt: std.Io.Writer.Allocating = .init(gpa);
+        defer txt.deinit();
+        try qs.recipes.formatRecipeShow(gpa, &txt.writer, &apple10, &res_auto, false);
+        try std.testing.expect(std.mem.indexOf(u8, txt.written(), "max_concurrent: 0 -> 0 from flag (0 = auto)\n") != null);
+    }
+    {
+        var res_recipe = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+        }, null);
+        defer res_recipe.deinit(gpa);
+        var txt: std.Io.Writer.Allocating = .init(gpa);
+        defer txt.deinit();
+        try qs.recipes.formatRecipeShow(gpa, &txt.writer, &apple10, &res_recipe, false);
+        try std.testing.expect(std.mem.indexOf(u8, txt.written(), "max_concurrent: 0 -> 4 from metal/default (0 = auto)\n") != null);
+    }
+
+    // 3. memoryBudgetHint names a lower --max-concurrent across all budget sources.
+    try std.testing.expect(std.mem.indexOf(u8, res_auto.memoryBudgetHint(), "--max-concurrent") != null);
+
+    // 4. --help documents `0 = auto` and that the engine may lower max_concurrent to fit memory.
+    try std.testing.expect(std.mem.indexOf(u8, qs.cli.USAGE, "0 = auto") != null);
+    try std.testing.expect(std.mem.indexOf(u8, qs.cli.USAGE, "fit memory") != null);
 }
