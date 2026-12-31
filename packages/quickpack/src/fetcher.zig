@@ -3829,7 +3829,7 @@ fn resolvedByteSource(
 ) FetchError!ByteSource {
     const slug = publisherSlug(dep) orelse return .unsigned_allowed;
     if (!(tiers.publishers.contains(slug) catch |err| return mapReleaseFetchErr(err))) return .unsigned_allowed;
-    if (tag == null) return refuseUnsignedSource(dep, slug, ref, commit, "is not a signed release. qpk takes a package of this publisher from a signed release, or, while it has none, from a commit that you name");
+    if (tag == null) return refuseUnsignedSource(dep, slug, ref, commit, "is not a signed release. qpk takes a package of this publisher from a signed release, which a version selects, or from a commit that you name");
     for (tiers.pins) |*pin| {
         const rev = pin.rev orelse continue;
         if (pin.version != null or !std.ascii.eqlIgnoreCase(rev, commit)) continue;
@@ -3997,6 +3997,36 @@ fn candidateTagsAlloc(
     out.owned_listing = try release_fetch.filterListingByPublicReleasesAlloc(a, out.listing, rels, out.scopes.items, out.allow_unscoped);
     if (out.owned_listing) |l| out.listing = l;
     return out;
+}
+
+/// The version of the newest public release of `dep`, as a range over its tags chooses it. Null if the publisher
+/// need not sign, or has no such release: a tag alone is not enough.
+pub fn newestReleaseAlloc(
+    a: Allocator,
+    io: std.Io,
+    dep: *const manifest.DepSpec,
+    publishers: *const release_fetch.KnownPublishers,
+    git_listings: *GitListingCache,
+    release_listings: *release_fetch.ReleaseListingCache,
+    github_api_url: ?[]const u8,
+    tool_env: tools.EnvLookup,
+) FetchError!?[]u8 {
+    const slug = publisherSlug(dep) orelse return null;
+    if (!(publishers.contains(slug) catch |err| return mapReleaseFetchErr(err))) return null;
+    const git_url = try depCloneUrlAlloc(a, dep);
+    defer a.free(git_url);
+    var candidates = try candidateTagsAlloc(a, io, .{
+        .source = dep.source,
+        .name = dep.name,
+        .subdir = dep.subdir,
+        .repo = dep.repo,
+        .git_url = git_url,
+    }, publishers, git_listings, release_listings, github_api_url, tool_env);
+    defer candidates.deinit(a);
+    if (candidates.owned_listing == null) return null;
+    var match = (try candidates.select(a, &.{">=0.0.0"}, null, &.{})) orelse return null;
+    defer match.deinit(a);
+    return try a.dupe(u8, match.version);
 }
 
 /// True when `range` asks for a quickpack release before 0.7.0. Nothing in those releases says that they
@@ -15207,6 +15237,60 @@ test "error-path: bindEdge, bindEdgeReplay, resolvedByteSource" {
             replay.deinit(alloc);
         }
     }.body, .{ io, .{ &tagged, &ranged, &pinned }, host, &empty, &listings, &no_hf });
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: newestReleaseAlloc" {
+    const runs = try @import("qsgate").run(struct {
+        fn body(a: Allocator, io: std.Io) !void {
+            const commit: [40]u8 = @splat('1');
+            var git: GitListingCache = .{};
+            defer git.deinit(a);
+            {
+                const key = try a.dupe(u8, "https://github.com/quicksilver-ai/pkg.git");
+                errdefer a.free(key);
+                const text = try a.dupe(u8, commit ++ "\trefs/heads/main\n" ++ commit ++ "\trefs/tags/v0.1.0\n" ++ commit ++ "\trefs/tags/v0.2.0\n" ++
+                    commit ++ "\trefs/tags/v0.3.0-rc.1\n" ++ commit ++ "\trefs/tags/v0.4.0\n" ++ commit ++ "\trefs/tags/tool-v0.8.10\n" ++ commit ++ "\trefs/tags/bare-v1.0.0\n");
+                errdefer a.free(text);
+                try git.entries.put(a, key, text);
+            }
+            var releases: release_fetch.ReleaseListingCache = .{};
+            defer releases.deinit(a);
+            {
+                // The newest tag, v0.4.0, has no release, and `bare` has only a tag.
+                var list: std.ArrayListUnmanaged(release_fetch.PublicRelease) = .empty;
+                errdefer {
+                    for (list.items) |*r| r.deinit(a);
+                    list.deinit(a);
+                }
+                for ([_][]const u8{ "v0.1.0", "v0.3.0-rc.1", "v0.2.0", "tool-v0.8.10" }) |tag| {
+                    try list.ensureUnusedCapacity(a, 1);
+                    list.appendAssumeCapacity(.{ .tag = try a.dupe(u8, tag) });
+                }
+                const key = try a.dupe(u8, "https://api.github.com\x00quicksilver-ai/pkg");
+                errdefer a.free(key);
+                try releases.entries.ensureUnusedCapacity(a, 1);
+                releases.entries.putAssumeCapacity(key, .{ .releases = try list.toOwnedSlice(a) });
+            }
+            const known: release_fetch.KnownPublishers = .{ .host = .{}, .load_error = null };
+            for ([_]struct { []const u8, ?[]const u8, ?[]const u8 }{
+                .{ "quicksilver-ai/pkg", null, "0.2.0" },
+                .{ "quicksilver-ai/pkg", "packages/tool", "0.8.10" },
+                .{ "quicksilver-ai/pkg", "packages/bare", null },
+                .{ "stranger/pkg", null, null },
+            }) |row| {
+                const dep: manifest.DepSpec = .{
+                    .name = @constCast(if (row[1]) |folder| std.fs.path.basename(folder) else "pkg"),
+                    .source = .github,
+                    .repo = @constCast(row[0]),
+                    .subdir = if (row[1]) |folder| @constCast(folder) else null,
+                };
+                const got = try newestReleaseAlloc(a, io, &dep, &known, &git, &releases, null, .{});
+                defer if (got) |version| a.free(version);
+                try std.testing.expectEqualDeep(row[2], @as(?[]const u8, got));
+            }
+        }
+    }.body, .{std.testing.io});
     try std.testing.expect(runs >= 2);
 }
 

@@ -268,7 +268,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         .unknown => {
             var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.add, process_scope.get()));
             defer lf.deinit();
-            continue :found try findPlainName(ctx, .add, &m, &lf, spec_str, explicit_name != null);
+            continue :found try findPlainName(ctx, .add, &m, &lf, spec_str, explicit_name != null, if (explicit_version == null and explicit_subdir == null) &publishers.known else null);
         },
         .declared => |name| {
             const pin = try m.findDepConst(name).?.formatSourceDisplayAlloc(allocator);
@@ -966,7 +966,7 @@ fn runInstallWithGen(
         found: switch (package_arg.resolve(m, arg)) {
             .declared => |name| try filter_names.append(allocator, name),
             .unknown => if (mode == .install)
-                continue :found try findPlainName(ctx, .install, m, &lf, arg, false)
+                continue :found try findPlainName(ctx, .install, m, &lf, arg, false, if (opts.from_source) null else opts.publishers)
             else
                 try filter_names.append(allocator, arg),
             .spec => |spec| if (takes_specs)
@@ -5472,6 +5472,8 @@ fn addressOf(ctx: *Ctx, command: cli_args.CommandId, name: []const u8) !package_
 /// What a name stands for that `package_arg.resolve` does not know: the declared package with the
 /// address that the registry gives, or else that address. A package that is here only for another one
 /// keeps its name, so the registry is not asked for it. `new_entry`: the user asks for an entry of its own.
+/// `publishers`: the address of one that must sign gets the range of its newest release, as the table gives
+/// one to `qsrv`. Null if the user chose something else.
 fn findPlainName(
     ctx: *Ctx,
     command: cli_args.CommandId,
@@ -5479,6 +5481,7 @@ fn findPlainName(
     lf: *const manifest.Lockfile,
     name: []const u8,
     new_entry: bool,
+    publishers: ?*const release_fetch.KnownPublishers,
 ) !package_arg.PackageArg {
     if (m.findDepConst(name) == null and lf.hasPackage(name)) {
         std.debug.print("qpk {t}: '{s}' is here only because another package needs it; for an entry of its own, give the address:\n  {f}\n", .{
@@ -5489,7 +5492,14 @@ fn findPlainName(
     const address = try addressOf(ctx, command, name);
     const a = ctx.plain_names.arena.allocator();
     if (!new_entry) if (package_arg.declaredAt(m, address)) |declared| return .{ .declared = try a.dupe(u8, declared) };
-    return .{ .spec = .{ .text = try std.fmt.allocPrint(a, "{f}", .{address}), .from_registry = true } };
+    const spec: package_arg.Spec = .{ .text = try std.fmt.allocPrint(a, "{f}", .{address}), .from_registry = true };
+    const known = publishers orelse return .{ .spec = spec };
+    const dep = try package_arg.parseSpec(a, spec, null, null, null);
+    var git: fetcher.GitListingCache = .{};
+    var releases: release_fetch.ReleaseListingCache = .{};
+    const newest = try fetcher.newestReleaseAlloc(a, ctx.io, &dep, known, &git, &releases, ctx.cli_env.cfg.get(.qpk_github_api_url), ctx.cli_env.toolEnv()) orelse return .{ .spec = spec };
+    std.debug.print("qpk: the newest release of {s} is {s}\n", .{ name, newest });
+    return .{ .spec = .{ .text = try std.fmt.allocPrint(a, "{f}@^{s}", .{ address, newest }), .from_registry = true } };
 }
 
 /// Makes the `quickpack.yaml` of the user before the first package, if the registry knows every plain
