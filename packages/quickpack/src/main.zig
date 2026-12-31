@@ -116,6 +116,11 @@ const Ctx = struct {
     plain_names: PlainNames,
 };
 
+/// The errors that `function` returns, for a variable that keeps the first one.
+fn ErrorsOf(comptime function: anytype) type {
+    return @typeInfo(@typeInfo(@TypeOf(function)).@"fn".return_type.?).error_union.error_set;
+}
+
 fn parseManifestText(allocator: std.mem.Allocator, text: []const u8) !manifest.Manifest {
     var where: qsyaml.Diagnostic = .{};
     return manifest.Manifest.parseFromYamlAt(allocator, text, &where) catch |err| {
@@ -3560,7 +3565,8 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         for (skipped.items) |s| allocator.free(s);
         skipped.deinit(allocator);
     }
-    var had_errors = false;
+    // Each package gets its own line. The command ends with the first error, whose advice helps.
+    var first_err: ?(ErrorsOf(validatePublishPackage) || publish_release.Error || error{InvalidManifest}) = null;
 
     // When `--package <name>` is supplied, first scan all manifests lightly to detect
     // duplicate publishable names/tags across the repo without failing on unrelated
@@ -3578,7 +3584,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
             const is_scoped = is_sub or is_monorepo;
             const ident_opt = publish_release.parseManifestIdentity(allocator, odb_root.fd, rel, is_scoped) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                had_errors = true;
+                if (first_err == null) first_err = err;
                 continue;
             };
             if (ident_opt) |ident_val| {
@@ -3593,11 +3599,11 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
                 if (!prev.publishable) continue;
                 if (std.mem.eql(u8, prev.name, cur.name)) {
                     std.debug.print("error: {s}: duplicate package name '{s}' (also in {s})\n", .{ cur.rel, cur.name, prev.rel });
-                    had_errors = true;
+                    if (first_err == null) first_err = error.InvalidManifest;
                 }
                 if (prev.tag != null and cur.tag != null and std.mem.eql(u8, prev.tag.?, cur.tag.?)) {
                     std.debug.print("error: {s}: duplicate tag '{s}' (also in {s})\n", .{ cur.rel, cur.tag.?, prev.rel });
-                    had_errors = true;
+                    if (first_err == null) first_err = error.InvalidManifest;
                 }
             }
         }
@@ -3655,7 +3661,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
             check_only,
         ) catch |err| {
             std.debug.print("error: {s}: qpk publish validation failed ({s})\n", .{ rel, @errorName(err) });
-            had_errors = true;
+            if (first_err == null) first_err = err;
             continue;
         };
         defer vres.deinit(allocator);
@@ -3669,11 +3675,11 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
             for (packages.items) |prev| {
                 if (std.mem.eql(u8, prev.name, vres.name)) {
                     std.debug.print("error: {s}: duplicate package name '{s}' (also in {s})\n", .{ rel, vres.name, prev.rel });
-                    had_errors = true;
+                    if (first_err == null) first_err = error.InvalidManifest;
                 }
                 if (std.mem.eql(u8, prev.tag, vres.tag.?)) {
                     std.debug.print("error: {s}: duplicate tag '{s}' (also in {s})\n", .{ rel, vres.tag.?, prev.rel });
-                    had_errors = true;
+                    if (first_err == null) first_err = error.InvalidManifest;
                 }
             }
         }
@@ -3688,7 +3694,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         });
     }
 
-    if (had_errors) return error.CommandFailed;
+    if (first_err) |err| return err;
     if (packages.items.len == 0) {
         std.debug.print("error: no publishable packages found\n", .{});
         return error.NotPublishable;
@@ -3738,7 +3744,6 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
 
     if (!check_only and !tag_only) {
         for (skipped.items) |s| try writeStdoutFmt(allocator, io, "skip {s} (publish: false)\n", .{s});
-        var publish_failed = false;
         for (packages.items) |p| {
             const pkg_tree = if (std.mem.eql(u8, p.rel, "."))
                 try allocator.dupe(u8, inspect_root)
@@ -3767,7 +3772,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
                 .tool_env = ctx.cli_env.toolEnv(),
             }) catch |err| {
                 std.debug.print("qpk publish: package '{s}' ({s}) failed ({s})\n", .{ p.name, p.tag, @errorName(err) });
-                publish_failed = true;
+                if (first_err == null) first_err = err;
                 continue;
             };
             try writeStdoutFmt(allocator, io, "published {s} -> {s} ({d} assets{s})\n", .{
@@ -3777,7 +3782,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
                 if (outcome.resumed_draft) ", resumed draft" else "",
             });
         }
-        if (publish_failed) return error.CommandFailed;
+        if (first_err) |err| return err;
         if (listing) |*l| {
             errdefer for (packages.items) |p| {
                 std.debug.print("qpk publish: public release: https://github.com/{s}/{s}/releases/tag/{s}\n", .{ l.org, l.repo, p.tag });
@@ -4990,8 +4995,7 @@ fn cmdKeyList(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     defer if (selected) |path| ctx.gpa.free(path);
 
     // A key that cannot be used does not hide the others, but the command fails.
-    const RowError = @typeInfo(@typeInfo(@TypeOf(printKeyRow)).@"fn".return_type.?).error_union.error_set;
-    var first_err: ?RowError = null;
+    var first_err: ?ErrorsOf(printKeyRow) = null;
     var selected_listed = false;
     for (names) |name| {
         const path = publisher_keys.findPath(ctx.gpa, home_env, name) catch |err| {

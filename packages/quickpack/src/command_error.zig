@@ -159,8 +159,8 @@ const rows = [_]Row{
             "InvalidAdapter",      "InvalidEndpoint",             "InvalidEntrypoint",
             "InvalidKind",         "InvalidLicensePolicy",        "InvalidLimits",
             "InvalidPatch",        "InvalidSha256",               "InvalidSource",
-            "InvalidSubdir",       "InvalidVersion",              "MissingSourceField",
-            "ReservedEnvKey",      "ReservedOutputKey",
+            "InvalidSubdir",       "InvalidVersion",              "InvalidRange",
+            "MissingSourceField",  "ReservedEnvKey",              "ReservedOutputKey",
         },
         .what = "an entry in quickpack.yaml has a value that is missing or not allowed",
         .tip = "correct it; docs/QUICKPACK-AUTHORING.md has the rules",
@@ -365,7 +365,7 @@ const rows = [_]Row{
     .{
         .names = &.{"SecurityScanFailed"},
         .what = "a package was refused, because of code that looks dangerous or files that it must not have",
-        .tip = "do not install it before you have read them",
+        .tip = "read them before you install or publish it",
     },
     .{
         .names = &.{"NotStandalonePackage"},
@@ -569,7 +569,7 @@ const rows = [_]Row{
     .{
         .names = &.{"NoBuildDefined"},
         .what = "the project has no build command",
-        .tip = "add `build:` to quickpack.yaml",
+        .tip = "set `build:` in quickpack.yaml, under `scripts:` or under `entrypoints:` for one backend, or add a build.zig",
     },
     .{
         .names = &.{"ScriptNotFound"},
@@ -585,7 +585,7 @@ const rows = [_]Row{
     },
     .{
         .names = &.{
-            "DisallowedDynamicLibPath", "DisallowedRpath", "InvalidBinary",     "InvalidBinaryHeader", "MinOsExceeded",
+            "DisallowedDynamicLibPath", "DisallowedRpath",   "InvalidBinary",   "InvalidBinaryHeader", "MinOsExceeded",
             "MissingCodeSignature",     "UnsupportedBinary", "WrongBinaryRole", "WrongOsOrArch",
         },
         .what = "a library or a program is damaged, or not made for the system that it is declared for",
@@ -640,8 +640,8 @@ const rows = [_]Row{
     },
     .{
         .names = &.{"GhNotAvailable"},
-        .what = "`gh` or `git` is not installed, or `gh` is not signed in",
-        .tip = "install them, then run `gh auth login`",
+        .what = "`gh` or `git` is not installed, or does not start",
+        .tip = "install both, and sign in with `gh auth login`",
     },
     .{
         .names = &.{ "ReleaseAlreadyPublished", "ReleaseAssetMismatch", "ReleaseTagMismatch" },
@@ -649,9 +649,15 @@ const rows = [_]Row{
         .tip = "raise the version in quickpack.yaml, or remove the unfinished release",
     },
     .{
-        .names = &.{ "TagMoved", "UnsignedTag" },
-        .what = "a tag names another commit than expected, or has no signature",
-        .tip = "do not use this version before its author has explained it",
+        // Only `qpk publish` returns these two.
+        .names = &.{"TagMoved"},
+        .what = "the tag of this version is there already, at another commit than the one to publish",
+        .tip = "raise the version in quickpack.yaml; move the tag only if nobody has used it yet",
+    },
+    .{
+        .names = &.{"UnsignedTag"},
+        .what = "the tag of this version has no signature, or GitHub could not confirm it",
+        .tip = "let git sign tags with a key that your GitHub account has as a signing key, then make the tag again",
     },
     .{
         .names = &.{ "InvalidAsset", "InvalidChecksums" },
