@@ -2,7 +2,7 @@
 
 //! `SlotPool` — Continuous Batching Slot Pool backed by a shared `*quickcache.Ledger`.
 //!
-//! Manages request slots for `B=1..64` (or configurable) continuous batching with:
+//! Manages request slots for continuous batching with:
 //! - Generation-tagged `qslifecycle.Handle`s backed by a growable `SlotTable(Slot)`: releasing a
 //!   slot ends its generation, so a stale handle is always refused with `Error.StaleHandle` even
 //!   after the underlying slot index is reused (#406). Retiring a slot at `maxInt(u32)` permanently
@@ -17,7 +17,7 @@
 //! - Failure-safe teardown (`B08`): `release` ends the sequence in `ledger` BEFORE removing or
 //!   retiring slot state and propagates ledger errors without swallowing them.
 //! - O(1) dense active-slot compaction (`activeSlots`, `prefillingSlots`, `decodingSlots`) via
-//!   index-tracked swap-remove storing full `Handle`s so `B=1..64` batched forwards pack cleanly.
+//!   index-tracked swap-remove storing full `Handle`s so batched forwards pack cleanly.
 
 const std = @import("std");
 const lifecycle = @import("qslifecycle");

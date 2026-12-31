@@ -11,7 +11,7 @@
 //!   SpecInfer Algorithm 1, Miao et al. 2024) over full-vocabulary rows with explicit
 //!   `ProposalKind` (`.point_mass` vs `.q_rows`) and fail-closed proposal row validation.
 //! - One shared EOS termination rule across greedy and stochastic verification.
-//! - Batched verification (`B = 1..64`) over ragged or padded packed groups, deriving each
+//! - Batched verification over ragged or padded packed groups, deriving each
 //!   stochastic slot's seed strictly from `(slot_handle, round)` (no zero default).
 
 const std = @import("std");
