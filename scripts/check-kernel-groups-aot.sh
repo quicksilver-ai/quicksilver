@@ -1538,11 +1538,11 @@ else
                 if [ "$TAG" = "w32" ] && { [ "$ARCH" = "gfx1151" ] || [ "$ARCH" = "gfx1201" ]; }; then
                     EXPECTED_KERNELS=0
                     case "$(basename "$KSRC")" in
-                        qs_formats_hint_rot.qk.hpp) EXPECTED_KERNELS=12 ;;
-                        qs_rdna_hint_gemv.qk.hpp) EXPECTED_KERNELS=26 ;;
-                        qs_rdna_hint_wmma_i8.qk.hpp) EXPECTED_KERNELS=13 ;;
-                        qs_rdna_hint_moe_dec.qk.hpp) EXPECTED_KERNELS=24 ;;
-                        qs_rdna_hint_moe_wmma_i8.qk.hpp) EXPECTED_KERNELS=38 ;;
+                        qs_formats_hint_rot.qk.hpp) EXPECTED_KERNELS=18 ;;
+                        qs_rdna_hint_gemv.qk.hpp) EXPECTED_KERNELS=39 ;;
+                        qs_rdna_hint_wmma_i8.qk.hpp) EXPECTED_KERNELS=21 ;;
+                        qs_rdna_hint_moe_dec.qk.hpp) EXPECTED_KERNELS=30 ;;
+                        qs_rdna_hint_moe_wmma_i8.qk.hpp) EXPECTED_KERNELS=45 ;;
                     esac
                     if [ "$EXPECTED_KERNELS" -gt 0 ]; then
                         ACTUAL_KERNELS="$(grep -c '^define .*amdgpu_kernel ' "$LL_HIP_O2" || true)"
