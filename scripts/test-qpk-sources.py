@@ -1201,10 +1201,11 @@ sys.exit(rc)
         self.env["QUICKSILVER_ENDPOINT"] = "bad name"
         self.assertIn("qpk: QUICKSILVER_ENDPOINT: 'bad name' is not", self.call("lock", reject=True).stderr)
         del self.env["QUICKSILVER_ENDPOINT"]
-        # A line break in a folder name does not become one in the message.
+        # A character that turns the direction of the text is shown as an escape.
         self.package("folders", self.declared("  kind: lib\n", "folders"))
-        self.manifest.write_text(self.manifest.read_text()+'libs:\n  folders:\n    source: path\n    path: ../folders\n    subdir: "a\\nerror: b"\n')
-        self.assertIn("has no folder 'a\\nerror: b'", self.call("lock", reject=True).stderr)
+        self.manifest.write_text(self.manifest.read_text()+"libs:\n  folders:\n    source: path\n    path: ../folders\n"
+                                 "    subdir: 'a\u202eb'\n", encoding="utf-8")
+        self.assertIn("has no folder 'a\\xe2\\x80\\xaeb'", self.call("lock", reject=True).stderr)
 
     def test_version_of_a_short_name(self):
         """`--version` replaces the range that qpk has for the short name. The user gave no other version."""
