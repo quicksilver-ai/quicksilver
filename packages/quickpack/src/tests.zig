@@ -3857,7 +3857,7 @@ test "quickpack.generation: P04 and P05 retain displaced history slot after post
     {
         var lf = manifest.Lockfile.init(alloc);
         defer lf.deinit();
-        _ = try fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{ .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" } });
+        _ = try fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{ .inputs_digest = try resolution_mod.prepare(&m), .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" } });
     }
 
     const Hooks = struct {
@@ -3881,7 +3881,7 @@ test "quickpack.generation: P04 and P05 retain displaced history slot after post
         defer activation.test_post_move_hook = null;
         try std.testing.expectError(
             error.SyncFailed,
-            fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{ .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" } }),
+            fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{ .inputs_digest = try resolution_mod.prepare(&m), .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" } }),
         );
     }
     const prev_p04 = try cwd.readFileAlloc(io, ".quickpack/.qpk-previous", alloc, .limited(128));
@@ -3912,6 +3912,7 @@ test "quickpack.generation: P04 and P05 retain displaced history slot after post
             error.SyncFailed,
             fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{
                 .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" },
+                .inputs_digest = try resolution_mod.prepare(&m),
                 .expected_fingerprint = exp_fp,
                 .expected_section_key = exp_sec_key,
             }),

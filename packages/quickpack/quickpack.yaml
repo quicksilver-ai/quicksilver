@@ -22,7 +22,7 @@ licenses:
       reason: "negative SPDX license-gate test fixtures (1 line(s))"
     - package: quickpack
       path: packages/quickpack/src/tests.zig
-      sha256: "f1fc1c3deba035a071aa28b6f8b5616216d532ac25913f0c80608cdf4f0ffcc0"
+      sha256: "3c33643a3635cf430281ab84d6ccdbf4f1b2c2886183bccbb56400dc894dbda5"
       reason: "negative SPDX license-gate test fixtures (16 line(s))"
 
 security:
@@ -52,7 +52,7 @@ security:
       sha256: "c0cc543c1f4b98bc95e3cb45d099eafb2ebe904df6c369d3b9c67d482c37c2ce"
       reason: "self-hosted scanner rules/docs/negative test fixtures (4 text finding(s))"
     - path: packages/quickpack/src/tests.zig
-      sha256: "f1fc1c3deba035a071aa28b6f8b5616216d532ac25913f0c80608cdf4f0ffcc0"
+      sha256: "3c33643a3635cf430281ab84d6ccdbf4f1b2c2886183bccbb56400dc894dbda5"
       reason: "self-hosted scanner rules/docs/negative test fixtures (10 text finding(s))"
     - path: scripts/install-qpk.sh
       sha256: "e3b98815118a5747cffb86b743e2cd1bd21466f1c2dcbb658569a635bdf700ad"

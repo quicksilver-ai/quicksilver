@@ -11201,6 +11201,30 @@ pub fn installTransactionalWithGen(
     return installTransactional(allocator, io, m, lf, filter, endpoint, opts);
 }
 
+/// Whether the entries of `sec` are as qpk wrote them, so that a new `resolution` may cover them. `gen`
+/// has quickpack.yaml as it was before this command.
+fn keptEntriesProven(
+    a: Allocator,
+    io: std.Io,
+    gen: *const activation.Generation,
+    lf: *const manifest.Lockfile,
+    sec_opt: ?*const manifest.LockSection,
+    tool_env: tools.EnvLookup,
+) !bool {
+    // Older locks have no `resolution` that still counts.
+    if (lf.isLegacy()) return lf.entries.items.len == 0;
+    const sec = sec_opt orelse return true;
+    if (sec.entries.items.len == 0) return true;
+    if (lf.v4_lock) return false;
+    const text = try gen.manifest() orelse return false;
+    var m = manifest.Manifest.parseFromYaml(a, text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    defer m.deinit();
+    return try @import("resolution.zig").proveSection(a, io, sec, &m, ".", tool_env) != .none;
+}
+
 pub fn installTransactional(
     allocator: Allocator,
     io: std.Io,
@@ -11261,6 +11285,11 @@ pub fn installTransactional(
         lf.sectionFor(triple)
     else
         null;
+
+    // A command that names packages keeps the other entries as they are, also when it has to walk them.
+    const keeps_entries = filter.len != 0 or options.remove_root != null or options.install_weight != null or options.remove_weight != null;
+    const may_seal = !keeps_entries or options.expected_fingerprint != null or options.request != null or
+        try keptEntriesProven(a, io, gen, lf, prior_sec_opt, options.tool_env);
 
     var working_lock = manifest.Lockfile.init(allocator);
     defer working_lock.deinit();
@@ -11662,7 +11691,11 @@ pub fn installTransactional(
         new_section.entries = working_lock.entries;
         working_lock.entries = .empty;
 
-        new_section.resolution = if (complete)
+        if (complete and !may_seal) std.debug.print(
+            "qpk: {s} has entries that qpk cannot confirm, so the lock is not complete; to complete it, run {f}\n",
+            .{ manifest.LOCK_FILE, process_scope.here(&.{.{ .id = .install }}) },
+        );
+        new_section.resolution = if (complete and may_seal)
             try new_section.fingerprintOrder(allocator, m, new_section.buildMode().allowsBuilds(), options.inputs_digest, options.sort_lists)
         else
             null;
@@ -11929,6 +11962,30 @@ pub fn rollback(
         null,
     );
     try afterCommit(reportRollback(a, present, &restored.lock, section), "rolled back, but could not check the result", process_scope.here(&.{.{ .id = .verify }}));
+    try afterCommit(unsealAfterRollback(a, &gen, &restored.lock), "rolled back, but could not compare the lock with quickpack.yaml", process_scope.here(&.{.{ .id = .install }}));
+}
+
+/// A rollback makes `quickpack.lock` equal to the lock of the installed store, so for the next command that
+/// is no proof of its entries. A section keeps its `resolution` only if it fits quickpack.yaml. The lock in
+/// the store stays: it belongs to the digest of that generation.
+fn unsealAfterRollback(a: Allocator, gen: *const activation.Generation, lf: *manifest.Lockfile) !void {
+    if (lf.isLegacy() or lf.v4_lock) return;
+    try checkpoint("enospc:rollback-unseal");
+    const text = try gen.currentManifestAlloc() orelse return;
+    defer gen.allocator.free(text);
+    var m = try manifest.Manifest.parseFromYaml(a, text);
+    defer m.deinit();
+    var changed = false;
+    for (lf.sections.items) |*sec| {
+        if (sec.resolution == null or try @import("resolution.zig").fitsProject(a, sec, &m, fsopen.CWD)) continue;
+        sec.resolution = null;
+        changed = true;
+    }
+    if (!changed) return;
+    try gen.writeLockOnly(try lf.serialize(a));
+    std.debug.print("qpk rollback: {s} does not fit {s}; to complete it, run {f}\n", .{
+        manifest.LOCK_FILE, manifest.MANIFEST_FILE, process_scope.here(&.{.{ .id = .install }}),
+    });
 }
 
 fn reportRollback(a: Allocator, before: ?[]const u8, after: *const manifest.Lockfile, section: InstalledSection) !void {
@@ -15236,6 +15293,55 @@ test "error-path: openGenerationWriteLinksLater, openGenerationWrite, openGenera
             try verifyFrozenSectionReleasePins(a, io_h, &empty_sec, .{ .os = "macos", .arch = "arm64", .backend = "cpu" }, false, null, .{});
         }
     }.runAll, .{io});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: keptEntriesProven, unsealAfterRollback" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const prev_cwd = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(prev_cwd);
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+    try tmp.dir.writeFile(io, .{ .sub_path = manifest.MANIFEST_FILE, .data = "package:\n  name: app\n" });
+    try fsopen.changeDirPath(gpa, tmp_abs);
+    defer fsopen.changeDirPath(gpa, prev_cwd) catch {};
+
+    const runs = try @import("qsgate").run(struct {
+        fn body(alloc: Allocator, io_h: std.Io) !void {
+            var arena: std.heap.ArenaAllocator = .init(alloc);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var gen = try openGenerationWrite(a, io_h, .{}, null);
+            defer gen.deinit();
+            var lf = manifest.Lockfile.init(a);
+            var sec = try manifest.LockSection.initCopy(a, "cpu/macos/arm64", "cpu", "macos", "arm64");
+            try std.testing.expect(try keptEntriesProven(a, io_h, &gen, &lf, null, .{}));
+            try std.testing.expect(try keptEntriesProven(a, io_h, &gen, &lf, &sec, .{}));
+            try sec.entries.append(a, .{
+                .name = try a.dupe(u8, "dep"),
+                .kind = .lib,
+                .source = .path,
+                .resolved = try a.dupe(u8, "path:../dep"),
+                .base_identity_sha256 = try a.dupe(u8, manifest.BASE_INPUTS_PREFIX ++ "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+                .sha256 = try a.dupe(u8, manifest.TREE_DIGEST_PREFIX ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            });
+            try sec.entries.items[0].addEdge(a, .{ .from = try a.dupe(u8, "root:app"), .want = try a.dupe(u8, "*") });
+            var m = try manifest.Manifest.parseFromYaml(a, "package:\n  name: app\n");
+            sec.resolution = try sec.fingerprint(a, &m, false, try manifest.LockSection.prepareInputsInDir(&m, fsopen.CWD));
+            try std.testing.expect(try keptEntriesProven(a, io_h, &gen, &lf, &sec, .{}));
+            try lf.upsertSection(try sec.clone(a));
+            try unsealAfterRollback(a, &gen, &lf);
+            try std.testing.expect(lf.sections.items[0].resolution != null);
+
+            lf.sections.items[0].resolution = @splat('0');
+            try std.testing.expect(!try keptEntriesProven(a, io_h, &gen, &lf, &lf.sections.items[0], .{}));
+            try unsealAfterRollback(a, &gen, &lf);
+            try std.testing.expect(lf.sections.items[0].resolution == null);
+        }
+    }.body, .{io});
     try std.testing.expect(runs >= 2);
 }
 

@@ -1465,6 +1465,64 @@ sys.exit(rc)
         self.call("add", "qsrv", "--version", "^2.0.0", reject=True)
         self.assertEqual(self.manifest.read_bytes(), before)
 
+    def test_only_confirmed_entries_get_a_resolution(self):
+        """A command that names a package keeps the other entries. It may confirm them only if qpk wrote them."""
+        for name in ("kept", "other", "extra"):
+            self.package(name, self.declared("  kind: lib\n", name))
+        self.manifest.write_text(self.manifest.read_text()+"libs:\n  kept:\n    source: path\n    path: ../kept\n"
+                                 "  other:\n    source: path\n    path: ../other\n")
+        self.call("install")
+        lock = self.project/"quickpack.lock"
+        start = {path: path.read_bytes() for path in (self.manifest, lock)}
+        commands = (["add", "../extra"], ["install", "other"], ["update", "other"], ["remove", "other"])
+        for edited in (False, True):
+            for command in commands:
+                with self.subTest(command=command, edited=edited):
+                    for path, data in start.items():
+                        path.write_bytes(data)
+                    self.call("install")
+                    # An edit of quickpack.yaml alone is the usual flow. It says nothing about the lock.
+                    text, count = re.subn(r"(?m)^  version: .*$", "  version: 9.9.9", self.manifest.read_text(), count=1)
+                    self.assertEqual(count, 1)
+                    self.manifest.write_text(text)
+                    if edited:
+                        text = lock.read_text()
+                        self.assertEqual(text.count("path:../kept"), 1)
+                        lock.write_text(text.replace("path:../kept", "path:../nowhere"))
+                    r = self.call(*command)
+                    if edited:
+                        self.assertIn("has entries that qpk cannot confirm", r.stderr)
+                        self.assertIn("resolution: null", lock.read_text())
+                        self.assertIn("incomplete resolution", self.call("verify", reject=True).stderr)
+                        self.call("install")
+                    else:
+                        self.assertNotIn("cannot confirm", r.stderr)
+                    self.assertNotIn("resolution: null", lock.read_text())
+                    self.call("verify")
+
+    def test_rollback_confirms_only_a_lock_that_fits(self):
+        """A rollback makes the lock and its copy in the store equal, so the copy confirms nothing after that."""
+        for name in ("kept", "extra"):
+            self.package(name, self.declared("  kind: lib\n", name))
+        lock = self.project/"quickpack.lock"
+        self.call("add", "../kept")
+        before = self.manifest.read_bytes()
+        self.call("add", "../extra")
+        after = self.manifest.read_bytes()
+        # quickpack.yaml still has `extra`, so the older lock does not fit.
+        self.assertIn("quickpack.lock does not fit quickpack.yaml", self.call("rollback").stderr)
+        self.assertIn("resolution: null", lock.read_text())
+        self.assertIn("incomplete resolution", self.call("verify", reject=True).stderr)
+        self.call("install")
+        self.call("verify")
+        self.assertEqual(self.manifest.read_bytes(), after)
+        # With the older quickpack.yaml it fits.
+        self.call("remove", "extra")
+        self.manifest.write_bytes(after)
+        self.assertNotIn("does not fit", self.call("rollback").stderr)
+        self.call("verify")
+        self.manifest.write_bytes(before)
+
     def test_add_says_what_it_replaces(self):
         for parent in ("x", "y"):
             (self.root/parent).mkdir()
