@@ -1019,7 +1019,7 @@ test "fsopen: flock shared/exclusive/try_exclusive, renameExclusiveAtZ, read-onl
     // Unsafe lock name refused.
     try std.testing.expectError(fsopen.Error.PathEscape, fsopen.openAndLockAt(a, root_dir.fd, "../.lock", .shared));
 
-    // 2. Populate staging tree, chmod read-only, syncTreeAt, renameExclusiveAtZ.
+    // 2. Populate staging tree, chmod read-only, flushAndMoveTreeAt, renameExclusiveAtZ.
     var stg_parent = try fsopen.createAndOpenDirAt(a, root_dir.fd, "staging", 0o700);
     defer stg_parent.close();
     var dst_parent = try fsopen.createAndOpenDirAt(a, root_dir.fd, "final", 0o700);
@@ -1034,13 +1034,12 @@ test "fsopen: flock shared/exclusive/try_exclusive, renameExclusiveAtZ, read-onl
     try fsopen.chmodAtZ(s1_sub.fd, "run.sh", 0o755);
     s1_sub.close();
     try fsopen.chmodTreeChildrenReadOnlyAt(a, s1.fd);
-    try fsopen.syncTreeAt(a, s1.fd);
     s1.close();
 
     // First exclusive rename publishes; lock down top directory after cross-parent move.
     try std.testing.expectEqual(
         fsopen.RenameExclOutcome.renamed,
-        try fsopen.renameExclusiveAtZ(stg_parent.fd, "tmp1", dst_parent.fd, "entryA"),
+        try fsopen.flushAndMoveTreeAt(a, stg_parent.fd, "tmp1", dst_parent.fd, "entryA", .put_new),
     );
     try fsopen.chmodDirNoFollowAtZ(dst_parent.fd, "entryA", 0o555);
 
@@ -1104,6 +1103,58 @@ test "fsopen: flock shared/exclusive/try_exclusive, renameExclusiveAtZ, read-onl
     // 5. removeTreeAt deletes read-only tree cleanly.
     try std.testing.expect(try fsopen.removeTreeAt(a, dst_parent.fd, "entryA"));
     try std.testing.expect(!(try fsopen.removeTreeAt(a, dst_parent.fd, "entryA")));
+}
+
+test "error-path: flushAndMoveTreeAt" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+    var root_dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+    const fd = root_dir.fd;
+
+    try tmp.dir.createDirPath(io, "new/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "new/sub/file", .data = "new" });
+    try tmp.dir.createDirPath(io, "old");
+    try tmp.dir.symLink(io, "new", "link", .{});
+
+    const Moves = struct {
+        fn expectNew(dir: fsopen.Fd, name: []const u8) !void {
+            var buf: [32]u8 = undefined;
+            try std.testing.expect(try fsopen.existsNoFollowAt(a, dir, try std.fmt.bufPrint(&buf, "{s}/sub", .{name})));
+        }
+        fn failFlush(_: fsopen.Fd, _: bool) fsopen.Error!void {
+            return fsopen.Error.NoSpace;
+        }
+    };
+
+    // The error of the flush keeps its name, and nothing moves.
+    fsopen.test_flush_hook = Moves.failFlush;
+    for ([_]fsopen.TreeMove{ .exchange, .put, .put_new }) |how| {
+        errdefer fsopen.test_flush_hook = null;
+        try std.testing.expectError(fsopen.Error.NoSpace, fsopen.flushAndMoveTreeAt(a, fd, "new", fd, "old", how));
+        try Moves.expectNew(fd, "new");
+    }
+    fsopen.test_flush_hook = null;
+
+    // A link is not followed, and only one name below each folder is taken.
+    try std.testing.expect(std.meta.isError(fsopen.flushAndMoveTreeAt(a, fd, "link", fd, "other", .put)));
+    try std.testing.expectError(fsopen.Error.PathEscape, fsopen.flushAndMoveTreeAt(a, fd, "new/sub", fd, "other", .put));
+    try std.testing.expectError(fsopen.Error.PathEscape, fsopen.flushAndMoveTreeAt(a, fd, "new", fd, "../other", .exchange));
+    try std.testing.expectError(fsopen.Error.NotFound, fsopen.flushAndMoveTreeAt(a, fd, "new", fd, "missing", .exchange));
+    try std.testing.expectError(error.OutOfMemory, fsopen.flushAndMoveTreeAt(std.testing.failing_allocator, fd, "new", fd, "other", .put));
+
+    try std.testing.expectEqual(fsopen.RenameExclOutcome.already_exists, try fsopen.flushAndMoveTreeAt(a, fd, "new", fd, "old", .put_new));
+    try Moves.expectNew(fd, "new");
+    _ = try fsopen.flushAndMoveTreeAt(a, fd, "new", fd, "old", .exchange);
+    try Moves.expectNew(fd, "old");
+    try std.testing.expect(try fsopen.existsNoFollowAt(a, fd, "new"));
+    _ = try fsopen.flushAndMoveTreeAt(a, fd, "old", fd, "new", .put);
+    try Moves.expectNew(fd, "new");
+    try std.testing.expect(!try fsopen.existsNoFollowAt(a, fd, "old"));
 }
 
 test "fsopen: deleteTreePath removes read-only folders and accepts a missing path" {
@@ -1220,9 +1271,10 @@ test "fsopen: tree walkers accept names with two dots inside and refuse a backsl
             defer a.free(got);
             try std.testing.expectEqualStrings(name, got);
         }
-        try fsopen.syncTreeAt(a, dst.fd);
         try fsopen.chmodTreeReadOnlyAt(a, dst.fd);
         try fsopen.chmodTreeWritableAt(a, dst.fd);
+        _ = try fsopen.flushAndMoveTreeAt(a, root_dir.fd, "dst", root_dir.fd, "dst..moved", .put);
+        _ = try fsopen.flushAndMoveTreeAt(a, root_dir.fd, "dst..moved", root_dir.fd, "dst", .put);
     }
     try std.testing.expect(try fsopen.removeTreeAt(a, root_dir.fd, "dst"));
 
