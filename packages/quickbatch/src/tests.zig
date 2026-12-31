@@ -2157,7 +2157,7 @@ test "quickbatch.scheduler: a short prompt goes before a long one that runs for 
     }
     try std.testing.expectEqual(qb.StepKind.prefill_chunk, plan.stepKind());
     try std.testing.expectEqual(@as(u64, 3), plan.items[0].request_id);
-    try std.testing.expectEqual(@as(u64, 2), plan.items[1].request_id);
+    try std.testing.expectEqual(@as(u32, 1), plan.item_count); // the 24 tokens that are left are too few for the long one
 }
 
 test "quickbatch.scheduler: long prompts of the same length finish in the order of arrival" {
@@ -2531,6 +2531,58 @@ test "quickbatch.scheduler: a plan that fails does not cost the items of the las
     const next = try sched.planNextStep();
     try std.testing.expectEqual(qb.StepKind.decode_batch, next.stepKind());
     try std.testing.expectEqualSlices(qb.StepItem, &.{copy}, plan.slice());
+}
+
+test "quickbatch.scheduler: the short rest of a prompt goes into the part before it" {
+    const prompt: [32_768]i32 = @splat(3);
+    // One request decodes and one prompt is in work, so a part may take the middle of the two pauses: 575 ms. By the
+    // measured step, those are 10240 tokens, and 1 s is more than the largest part.
+    const Row = struct { len: u32, max_pause_ms: u32 = 1000, decoding: bool = true, first: u32 };
+    for ([_]Row{
+        .{ .len = 10_240 + 2047, .first = 10_240 + 2047 },
+        .{ .len = 10_240 + 2048, .first = 10_240 },
+        // The rest would make the pause longer than the longest one: 575 ms, then 650 ms.
+        .{ .len = 10_240 + 2047, .max_pause_ms = 575, .first = 10_240 },
+        // 400 ms are 6144 tokens, and 650 ms are 11576.
+        .{ .len = 6144 + 100, .max_pause_ms = 650, .first = 6144 + 100 },
+        // Nobody decodes: the largest part, and the text of a request that runs alone does not change.
+        .{ .len = 16_384 + 100, .decoding = false, .first = 16_384 },
+    }) |row| {
+        var sched = try qb.Scheduler.init(std.testing.allocator, .{
+            .max_batch_size = 2,
+            .total_kv_pages = 2,
+            .page_size = 65_536,
+            .bytes_per_page = 1024,
+            .max_prefill_chunk_tokens = 16_384,
+            .interleave_prefill_chunk_tokens = 2048,
+            .interleave_min_pause_ms = if (row.max_pause_ms == 575) 575 else 150,
+            .interleave_max_pause_ms = row.max_pause_ms,
+            .state_kinds = .attention_only,
+        });
+        defer sched.deinit();
+        if (row.decoding) {
+            try submitMany(&sched, 1);
+            for (0..2) |_| {
+                const plan = try sched.planNextStep();
+                if (plan.stepKind() == .prefill_chunk) try sched.commitPrefill(plan.items[0].slot_handle, 4, 0) else _ = try sched.commitDecode(plan.items[0].slot_handle, &.{7}, false, 0);
+            }
+        }
+        sched.recordStepDuration(.prefill_chunk, 16_384, 920_000_000);
+        sched.decode_budget_ns = 0; // go on with the prompt at once
+        try sched.submit(.{ .request_id = 2, .prompt_tokens = prompt[0..row.len], .max_new_tokens = 4 });
+        const plan = try sched.planNextStep();
+        try std.testing.expectEqual(qb.StepKind.prefill_chunk, plan.stepKind());
+        try std.testing.expectEqual(row.first, plan.total_tokens);
+    }
+
+    // What is left over in a step goes to a prompt that it finishes, not to the start of a long one.
+    var sched = try qb.Scheduler.init(std.testing.allocator, .{ .max_batch_size = 3, .total_kv_pages = 3, .page_size = 65_536, .bytes_per_page = 1024, .max_prefill_chunk_tokens = 16_384, .interleave_prefill_chunk_tokens = 2048, .boundary_max_tail = 0, .state_kinds = .attention_only });
+    defer sched.deinit();
+    for ([_]u32{ 16_284, 5000, 60 }, 1..) |len, id| try sched.submit(.{ .request_id = id, .prompt_tokens = prompt[0..len], .max_new_tokens = 4 });
+    const plan = try sched.planNextStep();
+    try std.testing.expectEqual(@as(u32, 2), plan.item_count);
+    try std.testing.expectEqual(@as(u64, 1), plan.items[0].request_id);
+    try std.testing.expectEqual(@as(u64, 3), plan.items[1].request_id);
 }
 
 test "quickbatch.scheduler: only as many requests run as the engine has places for" {
