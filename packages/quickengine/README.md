@@ -40,7 +40,7 @@ The [package overview](../README.md#install-a-package-with-qpk) shows how to cho
 
 This engine repeats the prompt. It needs no GPU and no weights, but it has every function that a real model needs.
 
-You need Zig 0.17.1, [`qsrv`](../quickserve/README.md#build-from-source) and a `qpk` that is newer than 0.7.0. Until that release is out, [build `qpk` from source](../quickpack/README.md#build-from-source). Run this in an empty folder:
+You need Zig 0.17.1, [`qsrv`](../quickserve/README.md#build-from-source) and [`qpk`](../quickpack/README.md#install) 0.7.1 or newer. Run this in an empty folder:
 
 ```sh
 qpk init --template model-zig echo

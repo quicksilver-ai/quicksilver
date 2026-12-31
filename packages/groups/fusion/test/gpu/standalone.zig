@@ -1258,3 +1258,148 @@ test "gpu: rdna_qwen4_aux (all 16 portable Qwen4 Form A ops) parity" {
         try case.finish();
     }
 }
+
+test "gpu: rdna_qwen4_aux (#389) QSA llama.cpp RoPE parity at small and large positions" {
+    const allocator = std.testing.allocator;
+    const ref = @import("quickgroup_fusion").rdna_qwen4_aux_ref;
+    const msl = ref.standalone_msl.RDNA_QWEN4_AUX_MSL;
+
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+
+    const pso_qk_rope = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_qsa_qk_rope_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_iprep = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_qsa_iprep_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_pool = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_qsa_pool_f16", .msl_source = msl, .math_mode = .precise });
+
+    const norm256: [256]f32 = @splat(1.0);
+    const max_pos: u32 = 16384;
+
+    const qf = try allocator.alloc(f32, 8192);
+    defer allocator.free(qf);
+    @memset(qf, 0.0);
+    const ki = try allocator.alloc(f32, 512);
+    defer allocator.free(ki);
+    const vi = try allocator.alloc(f32, 512);
+    defer allocator.free(vi);
+    @memset(vi, 0.0);
+    for (0..16) |h| {
+        for (0..32) |i| {
+            qf[h * 512 + i] = 1.25;
+            qf[h * 512 + 32 + i] = -0.75;
+        }
+        for (64..256) |i| qf[h * 512 + i] = 0.5;
+    }
+    for (0..2) |h| {
+        for (0..32) |i| {
+            ki[h * 256 + i] = 1.25;
+            ki[h * 256 + 32 + i] = -0.75;
+        }
+        for (64..256) |i| ki[h * 256 + i] = 0.5;
+    }
+
+    const iqk = try allocator.alloc(f32, 4 * 640);
+    defer allocator.free(iqk);
+    for (0..4) |t| {
+        for (0..5) |h| {
+            for (0..32) |i| {
+                iqk[(t * 5 + h) * 128 + i] = 1.25;
+                iqk[(t * 5 + h) * 128 + 32 + i] = -0.75;
+            }
+            for (64..128) |i| iqk[(t * 5 + h) * 128 + i] = 0.5;
+        }
+    }
+
+    const zeros_kv = try allocator.alloc(f32, (max_pos + 1) * 512);
+    defer allocator.free(zeros_kv);
+    @memset(zeros_kv, 0.0);
+    const zeros_ik = try allocator.alloc(f32, (max_pos + 4) * 128);
+    defer allocator.free(zeros_ik);
+    @memset(zeros_ik, 0.0);
+    const zeros_ip = try allocator.alloc(u16, (max_pos / 4 + 1) * 128);
+    defer allocator.free(zeros_ip);
+    @memset(zeros_ip, 0);
+
+    var case = try test_operands.Case.init(&ctx, allocator, .{ .seed = 0x7264_0389 });
+    defer case.deinit();
+    const op_qf = try case.input("qf", .float32, &.{8192}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = qf } });
+    const op_ki = try case.input("ki", .float32, &.{512}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = ki } });
+    const op_vi = try case.input("vi", .float32, &.{512}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = vi } });
+    const op_n256 = try case.input("n256", .float32, &.{256}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &norm256 } });
+    const op_qo = try case.output("qo", .float32, &.{4096}, .{ .layout = .packed_no_contract });
+    const op_go = try case.output("go", .float32, &.{4096}, .{ .layout = .packed_no_contract });
+    const op_kc = try case.inout("kc", .float32, &.{@intCast(zeros_kv.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = zeros_kv } });
+    const op_vc = try case.inout("vc", .float32, &.{@intCast(zeros_kv.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = zeros_kv } });
+
+    const op_iqk = try case.input("iqk", .float32, &.{4 * 640}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = iqk } });
+    const op_iqo = try case.output("iqo", .float32, &.{4 * 512}, .{ .layout = .packed_no_contract });
+    const op_ikc = try case.inout("ikc", .float32, &.{@intCast(zeros_ik.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = zeros_ik } });
+    const op_ip16 = try case.inout("ip16", .uint16, &.{@intCast(zeros_ip.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = zeros_ip } });
+
+    const pqr: ref.QsaQkRopeParams = .{ .B = 1, .pos0 = max_pos, .rope_theta = ref.QSA_ROPE_THETA, .eps = 1.0e-6 };
+    const pip: ref.QsaIprepParams = .{ .B = 4, .pos0 = max_pos, .rope_theta = ref.QSA_ROPE_THETA, .eps = 1.0e-6 };
+    const ppl: ref.QsaPoolF16Params = .{ .first_block = max_pos / 4, .n_blocks = 1, .rope_theta = ref.QSA_ROPE_THETA, .eps = 1.0e-6 };
+
+    const tt = qs.op_contract.mintTestTicket();
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+
+    try enc.bindPipeline(tt, pso_qk_rope);
+    try enc.setTensor(op_qo.tensor, 0);
+    try enc.setTensor(op_go.tensor, 1);
+    try enc.setTensorReadOnly(op_qf.tensor, 2);
+    try enc.setTensorReadOnly(op_ki.tensor, 3);
+    try enc.setTensorReadOnly(op_vi.tensor, 4);
+    try enc.setTensor(op_kc.tensor, 5);
+    try enc.setTensor(op_vc.tensor, 6);
+    try enc.setTensorReadOnly(op_n256.tensor, 7);
+    try enc.setTensorReadOnly(op_n256.tensor, 8);
+    try enc.setValue(ref.QsaQkRopeParams, &pqr, 9);
+    try enc.launchThreadgroups(tt, .{ 18, 1, 1 }, .{ 256, 1, 1 });
+
+    try enc.bindPipeline(tt, pso_iprep);
+    try enc.setTensorReadOnly(op_iqk.tensor, 0);
+    try enc.setTensor(op_iqo.tensor, 1);
+    try enc.setTensor(op_ikc.tensor, 2);
+    try enc.setTensorReadOnly(op_n256.tensor, 3);
+    try enc.setValue(ref.QsaIprepParams, &pip, 4);
+    try enc.launchThreadgroups(tt, .{ 4 * 5, 1, 1 }, .{ 128, 1, 1 });
+    enc.memoryBarrierBuffers();
+
+    try enc.bindPipeline(tt, pso_pool);
+    try enc.setTensor(op_ip16.tensor, 0);
+    try enc.setTensorReadOnly(op_ikc.tensor, 1);
+    try enc.setTensorReadOnly(op_n256.tensor, 2);
+    try enc.setValue(ref.QsaPoolF16Params, &ppl, 3);
+    try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 128, 1, 1 });
+
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    const exp_qo = try allocator.alloc(f32, 4096);
+    defer allocator.free(exp_qo);
+    const exp_go = try allocator.alloc(f32, 4096);
+    defer allocator.free(exp_go);
+    const exp_kc = try allocator.dupe(f32, zeros_kv);
+    defer allocator.free(exp_kc);
+    const exp_vc = try allocator.dupe(f32, zeros_kv);
+    defer allocator.free(exp_vc);
+    try ref.qsaQkRopeRef(exp_qo, exp_go, qf, ki, vi, exp_kc, exp_vc, &norm256, &norm256, pqr);
+    try op_qo.expectEqual(f32, exp_qo);
+    try op_go.expectEqual(f32, exp_go);
+    try op_kc.expectEqual(f32, exp_kc);
+    try op_vc.expectEqual(f32, exp_vc);
+
+    const exp_iqo = try allocator.alloc(f32, 4 * 512);
+    defer allocator.free(exp_iqo);
+    const exp_ikc = try allocator.dupe(f32, zeros_ik);
+    defer allocator.free(exp_ikc);
+    const exp_ip16 = try allocator.dupe(u16, zeros_ip);
+    defer allocator.free(exp_ip16);
+    try ref.qsaIprepRef(iqk, exp_iqo, exp_ikc, &norm256, pip);
+    try ref.qsaPoolF16Ref(exp_ip16, exp_ikc, &norm256, ppl);
+    try op_iqo.expectEqual(f32, exp_iqo);
+    try op_ikc.expectEqual(f32, exp_ikc);
+    try op_ip16.expectEqual(u16, exp_ip16);
+
+    try case.finish();
+}

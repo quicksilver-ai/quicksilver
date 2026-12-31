@@ -519,12 +519,14 @@ pub const Buffer = struct {
     }
 
     /// Portable host-to-device copy (direct memcpy on unified memory; DMA copy on CUDA/HIP discrete VRAM).
+    /// Wait for the commands that use the buffer first: only CUDA runs the copy after commands committed before it.
     pub fn copyFromHost(self: Buffer, stream: device.Stream, dst_offset: usize, src: []const u8) Error!void {
         if (stream.vt != self.vt) return Error.UnsupportedOperation;
         return self.vt.copyH2D(stream.raw, self.raw, self.ptr, self.len, dst_offset, src);
     }
 
     /// Portable device-to-host copy (direct memcpy on unified memory; DMA copy on CUDA/HIP discrete VRAM).
+    /// Wait for the commands that write the buffer first, as for `copyFromHost`.
     pub fn copyToHost(self: Buffer, stream: device.Stream, dst: []u8, src_offset: usize) Error!void {
         if (stream.vt != self.vt) return Error.UnsupportedOperation;
         return self.vt.copyD2H(stream.raw, dst, self.raw, self.ptr, self.len, src_offset);

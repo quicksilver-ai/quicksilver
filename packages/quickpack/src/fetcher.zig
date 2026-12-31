@@ -4281,7 +4281,7 @@ pub fn bindEdge(
         if (short_names.releasedEntryFor(dep)) |entry| {
             if (try candidates.newerThanAlloc(allocator, m_tag.version)) |newer| {
                 defer allocator.free(newer);
-                std.debug.print("qpk: {s} {s} is out, but not in the range '{s}'; upgrade qpk to install it as '{s}'\n", .{ entry.package_name, newer, ver_range, entry.short_name });
+                std.debug.print("qpk: {f}\n", .{short_names.NewerRelease{ .entry = entry, .newer = newer, .range = ver_range }});
             }
         }
         const commit_l = try lowerHexAlloc(allocator, m_tag.commit_sha);
