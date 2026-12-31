@@ -25,14 +25,28 @@ const Handle = qb.Handle;
 
 // ── 2. Slot Pool & KV/SSM Page Manager Tests ─────────────────────────────────
 
+/// 16 pages of 4 tokens for a hybrid model. A pool with its own ledger takes no state handle, so these tests share one.
+fn hybridLedger(max_slots: u16) !qc.Ledger {
+    return qc.Ledger.init(std.testing.allocator, .{ .max_slots = max_slots, .num_pages = 16, .page_size = 4, .bytes_per_page = 1024, .state_kinds = .hybrid });
+}
+
+fn poolOnLedger(ledger: *qc.Ledger) !qb.SlotPool {
+    const cfg = ledger.config();
+    var pool = try qb.SlotPool.initWithLedger(std.testing.allocator, .{
+        .max_slots = @intCast(cfg.max_slots),
+        .total_pages = cfg.num_pages,
+        .page_size = cfg.page_size,
+        .bytes_per_page = cfg.bytes_per_page,
+        .state_kinds = cfg.state_kinds,
+    }, ledger);
+    pool.allow_host_commit = true;
+    return pool;
+}
+
 test "quickbatch.slot_pool: strict lifecycle, speculative rollback, SSM restore, and O(1) compaction" {
-    var pool = try qb.SlotPool.init(std.testing.allocator, .{
-        .max_slots = 4,
-        .total_pages = 16,
-        .page_size = 4,
-        .bytes_per_page = 1024,
-        .state_kinds = .hybrid,
-    });
+    var ledger = try hybridLedger(4);
+    defer ledger.deinit();
+    var pool = try poolOnLedger(&ledger);
     defer pool.deinit();
 
     const prompt = [_]i32{ 10, 20, 30, 40 }; // 1 full page
@@ -289,13 +303,14 @@ fn firstStepOfRepeatedPrompt(kinds: qc.StateKinds, prompt: []const i32) !qb.Step
         .state_kinds = kinds,
     });
     defer sched.deinit();
-    const ssm: u64 = if (kinds == .hybrid) 0xAA else 0;
+    const prompt_state: u64 = if (kinds == .hybrid) 0xAA else 0;
+    const answer_state: u64 = if (kinds == .hybrid) 0xAB else 0;
 
     try sched.submit(.{ .request_id = 1, .prompt_tokens = prompt, .max_new_tokens = 1 });
     const prefill = try sched.planNextStep();
-    try sched.commitPrefill(prefill.items[0].slot_handle, @intCast(prompt.len), ssm);
+    try sched.commitPrefill(prefill.items[0].slot_handle, @intCast(prompt.len), prompt_state);
     const decode = try sched.planNextStep();
-    try std.testing.expect(try sched.commitDecode(decode.items[0].slot_handle, &.{99}, true, ssm));
+    try std.testing.expect(try sched.commitDecode(decode.items[0].slot_handle, &.{99}, true, answer_state));
 
     try sched.submit(.{ .request_id = 2, .prompt_tokens = prompt, .max_new_tokens = 2 });
     return sched.planNextStep();
@@ -688,12 +703,12 @@ test "quickbatch.c_abi: end-to-end version, radix, slot pool, scheduler, stale h
     try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c_abi.qb_last_error()), "invalid state_kinds") != null);
 
     // Radix C ABI round-trip + stale node / double-unpin error diagnostics (#388, #389).
-    const rc = c_abi.qb_radix_create(4, 2048, 0, c_abi.QB_STATE_HYBRID) orelse return error.TestUnexpectedResult;
+    const rc = c_abi.qb_radix_create(4, 2048, 0, c_abi.QB_STATE_ATTENTION_ONLY) orelse return error.TestUnexpectedResult;
     defer c_abi.qb_radix_destroy(rc);
     const toks = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8 };
     const pids = [_]u32{ 10, 11 };
     var ins: c_abi.QbInsertResult = .{};
-    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_radix_insert(rc, &toks, 8, &pids, 2, 0xCAFE, &ins));
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_radix_insert(rc, &toks, 8, &pids, 2, 0, &ins));
     try std.testing.expectEqual(@as(u32, 2), ins.inserted_pages);
     try std.testing.expectEqual(@as(u64, 0), c_abi.qb_radix_reclaimable_for(rc, &toks, 8));
 
@@ -701,7 +716,6 @@ test "quickbatch.c_abi: end-to-end version, radix, slot pool, scheduler, stale h
     var m: c_abi.QbPrefixMatch = .{};
     try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_radix_match(rc, &toks, 8, &out_pages, 4, &m));
     try std.testing.expectEqual(@as(u32, 2), m.matched_pages);
-    try std.testing.expectEqual(@as(u64, 0xCAFE), m.ssm_checkpoint_id);
 
     var pin_h: u64 = c_abi.QB_HANDLE_INVALID;
     try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_radix_pin_match(rc, &m, &pin_h));
@@ -728,18 +742,17 @@ test "quickbatch.c_abi: end-to-end version, radix, slot pool, scheduler, stale h
     // Slot Pool C ABI round-trip + stale handle rejection (#406).
     try std.testing.expectEqual(@as(?*c_abi.QbSlotPool, null), c_abi.qb_slot_pool_create(8, 32, 4, 1024, 0));
     try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c_abi.qb_last_error()), "invalid state_kinds") != null);
-    const sp = c_abi.qb_slot_pool_create(8, 32, 4, 1024, c_abi.QB_STATE_HYBRID) orelse return error.TestUnexpectedResult;
+    const sp = c_abi.qb_slot_pool_create(8, 32, 4, 1024, c_abi.QB_STATE_ATTENTION_ONLY) orelse return error.TestUnexpectedResult;
     defer c_abi.qb_slot_pool_destroy(sp);
     var sh: u64 = c_abi.QB_HANDLE_INVALID;
     try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_acquire(sp, 77, &toks, 8, 8, 1, 0, &sh));
-    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_advance_prefill(sp, sh, 8, 0xBEEF));
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_advance_prefill(sp, sh, 8, 0));
     try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_transition(sp, sh, @backingInt(qb.SlotPhase.decoding)));
     const gen_toks = [_]i32{ 50, 51, 52 };
-    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_append_tokens(sp, sh, &gen_toks, 3, 0xDEAD));
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_append_tokens(sp, sh, &gen_toks, 3, 0));
     var rb: c_abi.QbRollbackResult = .{};
     try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_rewind_speculative(sp, sh, 3, &rb));
     try std.testing.expectEqual(@as(u32, 8), rb.new_kv_len);
-    try std.testing.expectEqual(@as(u64, 0xBEEF), rb.restored_ssm_handle);
     var dec_handles: [8]u64 = undefined;
     try std.testing.expectEqual(@as(u32, 1), c_abi.qb_slot_decoding_handles(sp, &dec_handles, 8));
     try std.testing.expectEqual(sh, dec_handles[0]);
@@ -1134,13 +1147,9 @@ test "quickbatch (#1023): hybrid mid-edge prefix hit truncates KV to SSM checkpo
 }
 
 test "quickbatch (#1023): hybrid rollback clamps KV length and pages to surviving SSM checkpoint" {
-    var pool = try qb.SlotPool.init(std.testing.allocator, .{
-        .max_slots = 4,
-        .total_pages = 16,
-        .page_size = 4,
-        .bytes_per_page = 1024,
-        .state_kinds = .hybrid,
-    });
+    var ledger = try hybridLedger(4);
+    defer ledger.deinit();
+    var pool = try poolOnLedger(&ledger);
     defer pool.deinit();
 
     const prompt = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8 }; // 2 pages
@@ -1172,7 +1181,7 @@ test "quickbatch (#1023): hybrid rollback clamps KV length and pages to survivin
     try pool.releaseImmediate(h);
 }
 
-test "quickbatch (#1023): pure restorePoint policy, zero-checkpoint hybrid miss, unpinned suffix, and C ABI v3 parity" {
+test "quickbatch (#1023): pure restorePoint policy, zero-checkpoint hybrid miss, and unpinned suffix" {
     // 1. Pure restorePoint policy (zero quickbatch types in signature).
     const cps = [_]qc.RecurrentCheckpoint{
         .{ .token_pos = 4, .state_handle = 0x11 },
@@ -1197,8 +1206,11 @@ test "quickbatch (#1023): pure restorePoint policy, zero-checkpoint hybrid miss,
 
     // 2. Hybrid prefix hit BEFORE the first SSM checkpoint -> restores 0 (never KV-ahead-of-SSM),
     //    and un-restored suffix stays unpinned & reclaimable.
+    var ledger = try hybridLedger(2);
+    defer ledger.deinit();
     var cache = try qc.RadixPrefixCache.initWithConfig(std.testing.allocator, 4, 1024, 0, .hybrid);
     defer cache.deinit();
+    cache.state_handles = &ledger.state_handles;
 
     const p_root = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8 }; // 2 pages, checkpoint at token 8 only
     _ = try cache.insertPrefixWithSsm(&p_root, &.{ 10, 11 }, 0xA001);
@@ -1231,13 +1243,7 @@ test "quickbatch (#1023): pure restorePoint policy, zero-checkpoint hybrid miss,
     try cache.unpinChain(pin_mid);
 
     // 3. Hybrid rollback clamping below `prompt_len` returns decoding slot cleanly to `.prefilling`.
-    var pool = try qb.SlotPool.init(std.testing.allocator, .{
-        .max_slots = 2,
-        .total_pages = 16,
-        .page_size = 4,
-        .bytes_per_page = 1024,
-        .state_kinds = .hybrid,
-    });
+    var pool = try poolOnLedger(&ledger);
     defer pool.deinit();
 
     const prompt10 = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
@@ -1257,19 +1263,6 @@ test "quickbatch (#1023): pure restorePoint policy, zero-checkpoint hybrid miss,
     try std.testing.expectEqual(@as(usize, 1), pool.prefillingSlots().len);
     try std.testing.expectEqual(@as(usize, 0), pool.decodingSlots().len);
     try pool.releaseImmediate(h);
-
-    // 4. C ABI v3 round-trip: declared hybrid cache clamps mid-edge prefix match via qb_radix_match.
-    const rc = c_abi.qb_radix_create(4, 1024, 0, c_abi.QB_STATE_HYBRID) orelse return error.TestUnexpectedResult;
-    defer c_abi.qb_radix_destroy(rc);
-    const pids_a = [_]u32{ 10, 11 };
-    const pids_b = [_]u32{ 10, 11, 12, 13 };
-    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_radix_insert(rc, &p_root, 8, &pids_a, 2, 0xA001, null));
-    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_radix_insert(rc, &p_ext, 16, &pids_b, 4, 0xB002, null));
-    var cm: c_abi.QbPrefixMatch = .{};
-    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_radix_match(rc, &q_mid, 16, &out_pages, 4, &cm));
-    try std.testing.expectEqual(@as(u32, 8), cm.matched_tokens);
-    try std.testing.expectEqual(@as(u32, 2), cm.matched_pages);
-    try std.testing.expectEqual(@as(u64, 0xA001), cm.ssm_checkpoint_id);
 }
 
 test "quickbatch.slot_pool: attachPrefixPages attaches all cached tokens or changes nothing" {
@@ -1383,13 +1376,9 @@ test "quickbatch (#1023): attention_only refuses non-zero SSM ids on all 4 entry
     try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_release(sp, csh));
 
     // 2. Hybrid attachPrefixPages refuses cached_tokens > 0 with ssm_checkpoint_handle == 0 (design test 4).
-    var hpool = try qb.SlotPool.init(a, .{
-        .max_slots = 2,
-        .total_pages = 16,
-        .page_size = 4,
-        .bytes_per_page = 1024,
-        .state_kinds = .hybrid,
-    });
+    var hledger = try hybridLedger(2);
+    defer hledger.deinit();
+    var hpool = try poolOnLedger(&hledger);
     defer hpool.deinit();
     const hseed = try hpool.acquire(98, &p4, 4, 1, 0);
     try hpool.advancePrefill(hseed, 4, 0xBEEF);
@@ -2265,11 +2254,170 @@ test "quickbatch.scheduler: a rollback into cached pages is refused and changes 
     }
 }
 
+test "quickbatch.slot_pool: a commit without memory takes neither the tokens nor the state handle" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const a = failing.allocator();
+    var failures: usize = 0;
+    for (0..20) |n| {
+        var ledger = try qc.Ledger.init(a, .{ .max_slots = 2, .num_pages = 16, .page_size = 4, .bytes_per_page = 1024, .state_kinds = .hybrid });
+        defer ledger.deinit();
+        var pool = try qb.SlotPool.initWithLedger(a, .{ .max_slots = 2, .total_pages = 16, .page_size = 4, .bytes_per_page = 1024, .state_kinds = .hybrid }, &ledger);
+        defer pool.deinit();
+        pool.allow_host_commit = true;
+        const h = try pool.acquire(1, &.{ 1, 2, 3, 4 }, 40, 1, 0);
+
+        // Allocation `n` of each commit fails. Then the same commit works.
+        for ([_]u32{ 4, 24 }, 1..) |end, state| {
+            failing.fail_index = failing.alloc_index + n;
+            const commit = if (state == 1) pool.advancePrefill(h, 4, state) else pool.appendDecodedTokens(h, &@as([20]i32, @splat(7)), state);
+            failing.fail_index = std.math.maxInt(usize);
+            if (commit) |_| {} else |err| {
+                failures += 1;
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                try std.testing.expectEqual(end - if (state == 1) @as(u32, 4) else 20, try pool.kvLen(h));
+                try std.testing.expect(!ledger.state_handles.isKnown(state));
+                if (state == 1) try pool.advancePrefill(h, 4, state) else try pool.appendDecodedTokens(h, &@as([20]i32, @splat(7)), state);
+            }
+            try std.testing.expectEqual(end, try pool.kvLen(h));
+            try std.testing.expect(ledger.state_handles.isKnown(state));
+            if (state == 1) try pool.transition(h, .decoding);
+        }
+        // The same for a handle that is refused.
+        try std.testing.expectError(error.DuplicateStateHandle, pool.appendDecodedTokens(h, &.{7}, 1));
+        try std.testing.expectEqual(@as(u32, 24), try pool.kvLen(h));
+        try pool.releaseImmediate(h);
+    }
+    // More than the two allocations for the handle itself.
+    try std.testing.expect(failures > 4);
+}
+
+test "quickbatch.c_abi: state handles come back once, a known one is refused, and an object on its own takes none" {
+    const p = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    var out: [4]u64 = undefined;
+    var cfg: c_abi.QbSchedulerConfig = undefined;
+    c_abi.qb_scheduler_config_default(&cfg);
+    cfg.total_kv_pages = 16;
+    cfg.page_size = 4;
+    cfg.bytes_per_page = 1024;
+    cfg.state_kinds = .hybrid;
+    const sched = c_abi.qb_scheduler_create(&cfg) orelse return error.TestUnexpectedResult;
+    defer c_abi.qb_scheduler_destroy(sched);
+    const req: c_abi.QbSubmitRequest = .{ .request_id = 1, .prompt_tokens = &p, .prompt_len = 8, .max_new_tokens = 4, .priority = 1, .flags = 0 };
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_submit(sched, &req));
+    var plan: c_abi.QbStepPlan = .{};
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_plan_step(sched, &plan));
+    const slot = plan.items[0].slot_handle.toU64();
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_commit_prefill(sched, slot, 8, 11));
+    try std.testing.expectEqual(c_abi.QB_ERR_DUPLICATE_ID, c_abi.qb_scheduler_commit_decode(sched, slot, &p, 1, false, 11, null));
+    try std.testing.expect(std.mem.span(c_abi.qb_last_error()).len > 0);
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_commit_decode(sched, slot, &p, 1, false, 12, null));
+
+    // The cache still keeps the state after the prompt. The one after the first answer token is free.
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_cancel(sched, 1));
+    try std.testing.expectEqual(@as(u32, 1), c_abi.qb_scheduler_take_released_states(sched, &out, 4));
+    try std.testing.expectEqual(@as(u64, 12), out[0]);
+    try std.testing.expectEqual(@as(u32, 0), c_abi.qb_scheduler_take_released_states(sched, &out, 4));
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_evict_cache(sched, 1, null));
+    try std.testing.expectEqual(@as(u32, 1), c_abi.qb_scheduler_take_released_states(sched, &out, 4));
+    try std.testing.expectEqual(@as(u64, 11), out[0]);
+    try std.testing.expectEqual(@as(u32, 0), c_abi.qb_scheduler_take_released_states(sched, null, 4));
+    try std.testing.expect(std.mem.span(c_abi.qb_last_error()).len > 0);
+
+    const rc = c_abi.qb_radix_create(4, 1024, 0, c_abi.QB_STATE_HYBRID) orelse return error.TestUnexpectedResult;
+    defer c_abi.qb_radix_destroy(rc);
+    try std.testing.expectEqual(c_abi.QB_ERR_INVALID_ARG, c_abi.qb_radix_insert(rc, &p, 8, &[_]u32{ 1, 2 }, 2, 13, null));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c_abi.qb_last_error()), "takes no state handle") != null);
+    const sp = c_abi.qb_slot_pool_create(2, 16, 4, 1024, c_abi.QB_STATE_HYBRID) orelse return error.TestUnexpectedResult;
+    defer c_abi.qb_slot_pool_destroy(sp);
+    var h: u64 = c_abi.QB_HANDLE_INVALID;
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_acquire(sp, 1, &p, 8, 4, 1, 0, &h));
+    try std.testing.expectEqual(c_abi.QB_ERR_INVALID_ARG, c_abi.qb_slot_advance_prefill(sp, h, 8, 13));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c_abi.qb_last_error()), "takes no state handle") != null);
+    var info: c_abi.QbSlotInfo = .{};
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_info(sp, h, &info));
+    try std.testing.expectEqual(@as(u32, 0), info.kv_len);
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_release(sp, h));
+}
+
+test "quickbatch.c_abi: after a scheduler is gone, its shared ledger gives the state handles back" {
+    const raw = c_abi.qb_ledger_create(4, 16, 4, 1024, c_abi.QB_STATE_HYBRID) orelse return error.TestUnexpectedResult;
+    defer std.debug.assert(c_abi.qb_ledger_destroy(raw) == c_abi.QB_OK);
+    const ledger = c_abi.unwrapLedgerForTest(raw);
+    var cfg: c_abi.QbSchedulerConfig = undefined;
+    c_abi.qb_scheduler_config_default(&cfg);
+    cfg.max_batch_size = 4;
+    cfg.total_kv_pages = 16;
+    cfg.page_size = 4;
+    cfg.bytes_per_page = 1024;
+    cfg.state_kinds = .hybrid;
+    const sched = c_abi.qb_scheduler_create_with_ledger(&cfg, raw) orelse return error.TestUnexpectedResult;
+    const p = [_]i32{ 1, 2, 3, 4 };
+    const req: c_abi.QbSubmitRequest = .{ .request_id = 1, .prompt_tokens = &p, .prompt_len = 4, .max_new_tokens = 4, .priority = 1, .flags = 0 };
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_submit(sched, &req));
+    var plan: c_abi.QbStepPlan = .{};
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_plan_step(sched, &plan));
+    const seq: qc.SeqHandle = for (ledger.slots) |s| {
+        if (s.state == .live) break .{ .slot = s.slot, .generation = s.generation };
+    } else return error.TestUnexpectedResult;
+    try ledger.complete(try ledger.bind(42, &.{.{ .seq = seq, .append = 4, .tokens = &p }}, .{}), .ok);
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_commit_prefill(sched, plan.items[0].slot_handle.toU64(), 4, 11));
+    c_abi.qb_scheduler_destroy(sched);
+
+    var out: [4]u64 = undefined;
+    try std.testing.expectEqual(@as(u32, 1), c_abi.qb_ledger_take_released_states(raw, &out, 4));
+    try std.testing.expectEqual(@as(u64, 11), out[0]);
+    try std.testing.expectEqual(@as(u32, 0), c_abi.qb_ledger_take_released_states(raw, &out, 4));
+}
+
+/// The copies of the recurrent state that an engine holds: those it gave to the scheduler and did not get back.
+const StateCopies = struct {
+    held: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    last: u64 = 0,
+
+    fn new(self: *StateCopies) !u64 {
+        self.last += 1;
+        try self.held.put(std.testing.allocator, self.last, {});
+        return self.last;
+    }
+
+    fn expectHeld(self: *const StateCopies, handle: u64) !void {
+        try std.testing.expect(handle == 0 or self.held.contains(handle));
+    }
+
+    /// Frees what the scheduler gives back. Then its table must be equal to a count over all places that keep a handle.
+    fn takeBack(self: *StateCopies, sched: *qb.Scheduler) !void {
+        var out: [3]u64 = undefined;
+        while (true) {
+            const n = try sched.takeReleasedStates(&out);
+            for (out[0..n]) |handle| try std.testing.expect(self.held.remove(handle));
+            if (n < out.len) break;
+        }
+        var places: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+        defer places.deinit(std.testing.allocator);
+        for (sched.ledger.slots) |seq| {
+            for (seq.recurrent_checkpoints.items) |cp| (try places.getOrPutValue(std.testing.allocator, cp.state_handle, 0)).value_ptr.* += 1;
+        }
+        var nodes = sched.radix_cache.nodes.liveIterator();
+        while (nodes.next()) |node| {
+            if (node.value.ssm_checkpoint_id != 0) (try places.getOrPutValue(std.testing.allocator, node.value.ssm_checkpoint_id, 0)).value_ptr.* += 1;
+        }
+        const table = &sched.ledger.state_handles.places;
+        try std.testing.expectEqual(places.count(), table.count());
+        try std.testing.expectEqual(places.count(), self.held.count());
+        var entries = table.iterator();
+        while (entries.next()) |entry| {
+            try self.expectHeld(entry.key_ptr.*);
+            try std.testing.expectEqual(places.get(entry.key_ptr.*), entry.value_ptr.*);
+        }
+    }
+};
+
 /// Plans one step and commits all of it, on a hybrid model with a checkpoint now and then, and with `rollbacks` also
 /// with rejected tokens. `held` is a new request that `checkAdmission` would hold. Returns false if there is nothing to do.
-fn runRandomStep(sched: *qb.Scheduler, rand: std.Random, rollbacks: bool, held: ?u64) !bool {
+fn runRandomStep(sched: *qb.Scheduler, rand: std.Random, copies: *StateCopies, rollbacks: bool, held: ?u64) !bool {
     const active = sched.activeSlotCount();
     const plan = try sched.planNextStep();
+    try copies.takeBack(sched);
     try expectMemoryCounts(sched);
     // It can only run if another request of the queue started in the same step, for example the old one before it.
     if (held) |id| if (sched.slotForRequest(id) != null) try std.testing.expect(sched.activeSlotCount() > active + 1);
@@ -2280,7 +2428,8 @@ fn runRandomStep(sched: *qb.Scheduler, rand: std.Random, rollbacks: bool, held: 
         try std.testing.expectEqual(qb.AdmissionVerdict.hold_for_memory, sched.checkAdmission(req.prompt_tokens, req.max_new_tokens, skip_cache, 0, null));
     };
     for (plan.slice()) |item| {
-        const state: u64 = if (sched.cfg.state_kinds == .hybrid and rand.boolean()) sched.step_counter else 0;
+        try copies.expectHeld(item.ssm_checkpoint_handle);
+        const state: u64 = if (sched.cfg.state_kinds == .hybrid and rand.boolean()) try copies.new() else 0;
         switch (plan.stepKind()) {
             .idle => unreachable,
             .prefill_chunk => try sched.commitPrefill(item.slot_handle, item.token_count, state),
@@ -2288,11 +2437,12 @@ fn runRandomStep(sched: *qb.Scheduler, rand: std.Random, rollbacks: bool, held: 
                 const rejected = rollbacks and rand.uintLessThan(u8, 4) == 0 and
                     (try sched.slot_pool.getConst(item.slot_handle)).remainingDecode() > 2;
                 if (rejected) {
-                    _ = try sched.commitDecode(item.slot_handle, &.{ 7, 7 }, false, 0);
-                    _ = try sched.rollbackSpeculative(item.slot_handle, 1);
+                    _ = try sched.commitDecode(item.slot_handle, &.{ 7, 7 }, false, state);
+                    try copies.expectHeld((try sched.rollbackSpeculative(item.slot_handle, 1)).restored_ssm_handle);
                 } else _ = try sched.commitDecode(item.slot_handle, &.{7}, false, state);
             },
         }
+        try copies.takeBack(sched);
         try expectMemoryCounts(sched);
     }
     return plan.stepKind() != .idle;
@@ -2333,6 +2483,8 @@ test "quickbatch.scheduler: every accepted request runs in the end" {
             .state_kinds = if (seed % 2 == 0) .attention_only else .hybrid,
         });
         defer sched.deinit();
+        var copies: StateCopies = .{};
+        defer copies.held.deinit(std.testing.allocator);
         for (1..80) |id| {
             // Few different tokens, so that many prompts share a prefix.
             var prompt: [48]i32 = @splat(rand.intRangeAtMost(i32, 1, 2));
@@ -2352,13 +2504,18 @@ test "quickbatch.scheduler: every accepted request runs in the end" {
                 if (err != error.RefusedMemory) return err;
                 try std.testing.expectEqual(qb.AdmissionVerdict.refuse, verdict);
             };
-            _ = try runRandomStep(&sched, rand, true, if (verdict == .hold_for_memory) id else null);
+            _ = try runRandomStep(&sched, rand, &copies, true, if (verdict == .hold_for_memory) id else null);
+            if (rand.uintLessThan(u8, 8) == 0) _ = try sched.evictFromCache(1);
         }
         var steps: usize = 0;
-        while (try runRandomStep(&sched, rand, false, null)) : (steps += 1) if (steps == 4000) break;
+        while (try runRandomStep(&sched, rand, &copies, false, null)) : (steps += 1) if (steps == 4000) break;
         try std.testing.expectEqual(@as(usize, 0), sched.pendingCount());
         try std.testing.expectEqual(@as(usize, 0), sched.activeSlotCount());
         try std.testing.expectEqual(@as(u64, 0), sched.stats().live_reserved_bytes);
+        // Without requests and without a cache, every copy comes back.
+        _ = try sched.evictFromCache(std.math.maxInt(u64));
+        try copies.takeBack(&sched);
+        try std.testing.expectEqual(@as(u32, 0), copies.held.count());
     }
 }
 

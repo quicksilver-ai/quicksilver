@@ -65,6 +65,7 @@ pub const exported_symbols: []const []const u8 = &.{
     "qb_version_string",
     "qb_ledger_create",
     "qb_ledger_destroy",
+    "qb_ledger_take_released_states",
     "qb_radix_create",
     "qb_radix_destroy",
     "qb_radix_insert",
@@ -103,6 +104,7 @@ pub const exported_symbols: []const []const u8 = &.{
     "qb_scheduler_record_step_ns",
     "qb_scheduler_cancel",
     "qb_scheduler_evict_cache",
+    "qb_scheduler_take_released_states",
     "qb_scheduler_stats",
 };
 
@@ -251,8 +253,14 @@ fn fromRadixErr(err: radix_mod.Error) ApiError {
     return switch (err) {
         error.InvalidConfig => error.InvalidArg,
         error.StaleHandle => error.StaleHandle,
+        error.StateHandleUnsupported => refuseStateHandle("prefix cache"),
         error.OutOfMemory => error.OutOfMemory,
     };
+}
+
+fn refuseStateHandle(comptime owner: []const u8) ApiError {
+    Err.setFmt("a " ++ owner ++ " on its own takes no state handle, because it could not give it back; pass 0, or use a scheduler or a shared ledger", .{});
+    return error.InvalidArg;
 }
 
 fn fromSlotErr(err: slot_mod.Error) ApiError {
@@ -261,6 +269,8 @@ fn fromSlotErr(err: slot_mod.Error) ApiError {
         error.StaleHandle => error.StaleHandle,
         error.InvalidTransition, error.DoubleFree, error.WrongThread, error.ActiveLease => error.InvalidState,
         error.PoolExhausted, error.OutOfKvPages => error.CapacityFull,
+        error.DuplicateStateHandle => error.DuplicateId,
+        error.StateHandleUnsupported => refuseStateHandle("slot pool"),
         error.OutOfMemory => error.OutOfMemory,
     };
 }
@@ -268,7 +278,7 @@ fn fromSlotErr(err: slot_mod.Error) ApiError {
 fn fromSchedErr(err: sched_mod.Error) ApiError {
     return switch (err) {
         error.InvalidConfig, error.InvalidRequest => error.InvalidArg,
-        error.DuplicateRequestId => error.DuplicateId,
+        error.DuplicateRequestId, error.DuplicateStateHandle => error.DuplicateId,
         error.RequestNotFound => error.NotFound,
         error.StaleHandle => error.StaleHandle,
         error.InvalidPhase, error.WrongThread, error.ActiveLease => error.InvalidState,
@@ -282,7 +292,7 @@ fn fromLedgerErr(err: quickcache.Error) ApiError {
     return switch (err) {
         error.InvalidConfig, error.InvalidArgument, error.InvalidRewind, error.SequenceTooLong, error.TokenMismatch, error.InvalidPage => error.InvalidArg,
         error.StaleHandle => error.StaleHandle,
-        error.DuplicateSequence => error.DuplicateId,
+        error.DuplicateSequence, error.DuplicateStateHandle => error.DuplicateId,
         error.InvalidState, error.ActiveLease, error.InvalidLease, error.WrongQueue, error.WrongThread => error.InvalidState,
         error.PoolExhausted, error.OutOfPages => error.CapacityFull,
         error.OutOfMemory => error.OutOfMemory,
@@ -457,6 +467,20 @@ fn ledgerDestroyImpl(handle: ?*QbLedger) ApiError!c_int {
     box.ledger.deinit();
     std.heap.c_allocator.destroy(box);
     return QB_OK;
+}
+
+fn ledgerTakeReleasedStatesImpl(handle: ?*QbLedger, out_handles: ?[*]u64, max_handles: u32) ApiError!u32 {
+    const box = try asLedgerBox(handle);
+    const out = out_handles orelse return error.InvalidArg;
+    const n = box.ledger.takeReleasedStates(out[0..max_handles]) catch |err| return fromLedgerErr(err);
+    return @intCast(n);
+}
+
+fn schedulerTakeReleasedStatesImpl(handle: ?*QbScheduler, out_handles: ?[*]u64, max_handles: u32) ApiError!u32 {
+    const sched = try asScheduler(handle);
+    const out = out_handles orelse return error.InvalidArg;
+    const n = sched.takeReleasedStates(out[0..max_handles]) catch |err| return fromSchedErr(err);
+    return @intCast(n);
 }
 
 fn radixCreateImpl(page_size: u32, bytes_per_page: u64, max_bytes: u64, raw_state_kinds: u32) ApiError!*QbRadixCache {
@@ -990,6 +1014,14 @@ pub export fn qb_ledger_destroy(handle: ?*QbLedger) callconv(.c) c_int {
     return Err.callStatus("qb_ledger_destroy", mapApiErr, ledgerDestroyImpl, .{handle});
 }
 
+pub export fn qb_ledger_take_released_states(handle: ?*QbLedger, out_handles: ?[*]u64, max_handles: u32) callconv(.c) u32 {
+    return Err.callOrDefault(u32, "qb_ledger_take_released_states", 0, ledgerTakeReleasedStatesImpl, .{
+        handle,
+        out_handles,
+        max_handles,
+    });
+}
+
 // ── Radix Prefix Cache Exports (`qb_radix_*`) ────────────────────────────────
 
 pub export fn qb_radix_create(page_size: u32, bytes_per_page: u64, max_bytes: u64, state_kinds: u32) callconv(.c) ?*QbRadixCache {
@@ -1377,6 +1409,14 @@ pub export fn qb_scheduler_evict_cache(
         handle,
         want_bytes,
         out_trim,
+    });
+}
+
+pub export fn qb_scheduler_take_released_states(handle: ?*QbScheduler, out_handles: ?[*]u64, max_handles: u32) callconv(.c) u32 {
+    return Err.callOrDefault(u32, "qb_scheduler_take_released_states", 0, schedulerTakeReleasedStatesImpl, .{
+        handle,
+        out_handles,
+        max_handles,
     });
 }
 

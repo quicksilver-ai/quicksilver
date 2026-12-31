@@ -57,6 +57,7 @@ pub const Error = error{
     OutOfKvPages,
     WrongThread,
     ActiveLease,
+    DuplicateStateHandle,
     OutOfMemory,
 };
 
@@ -306,7 +307,7 @@ pub const Scheduler = struct {
         };
         errdefer slot_pool.deinit();
 
-        const radix_cache = RadixPrefixCache.initWithConfig(
+        var radix_cache = RadixPrefixCache.initWithConfig(
             allocator,
             cfg.page_size,
             cfg.bytes_per_page,
@@ -316,6 +317,7 @@ pub const Scheduler = struct {
             error.OutOfMemory => Error.OutOfMemory,
             else => Error.InvalidConfig,
         };
+        radix_cache.state_handles = &ledger.state_handles;
 
         return .{
             .allocator = allocator,
@@ -433,6 +435,11 @@ pub const Scheduler = struct {
     fn fullBytes(self: *const Scheduler, prompt_len: usize, max_new_tokens: u32, transient_extra_bytes: u64) u64 {
         const tokens: u32 = @intCast(@min(prompt_len + @as(usize, max_new_tokens), std.math.maxInt(u32)));
         return (@as(u64, self.slot_pool.pagesForTokens(tokens)) *| self.cfg.bytes_per_page) +| transient_extra_bytes;
+    }
+
+    /// `Ledger.takeReleasedStates`: on a shared ledger, also the handles of its other users come out here.
+    pub fn takeReleasedStates(self: *Scheduler, out: []u64) Error!usize {
+        return self.ledger.takeReleasedStates(out) catch return Error.WrongThread;
     }
 
     /// Evict at least `want_bytes` from `radix_cache` and release radix refs in `self.ledger`
@@ -1205,6 +1212,7 @@ pub const Scheduler = struct {
             error.OutOfKvPages => Error.OutOfKvPages,
             error.WrongThread => Error.WrongThread,
             error.ActiveLease => Error.ActiveLease,
+            error.DuplicateStateHandle => Error.DuplicateStateHandle,
             error.OutOfMemory => Error.OutOfMemory,
             else => Error.InvalidPhase,
         };
@@ -1257,6 +1265,7 @@ pub const Scheduler = struct {
             error.OutOfKvPages => Error.OutOfKvPages,
             error.WrongThread => Error.WrongThread,
             error.ActiveLease => Error.ActiveLease,
+            error.DuplicateStateHandle => Error.DuplicateStateHandle,
             error.OutOfMemory => Error.OutOfMemory,
             else => Error.InvalidPhase,
         };

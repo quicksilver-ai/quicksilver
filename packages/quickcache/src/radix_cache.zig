@@ -28,6 +28,7 @@
 const std = @import("std");
 const lifecycle = @import("qslifecycle");
 const restore_point = @import("restore_point.zig");
+const StateHandles = @import("state_handles.zig").StateHandles;
 
 const Allocator = std.mem.Allocator;
 pub const Handle = lifecycle.Handle;
@@ -38,6 +39,8 @@ const RecurrentCheckpoint = restore_point.RecurrentCheckpoint;
 pub const Error = error{
     InvalidConfig,
     StaleHandle,
+    /// The cache has no `state_handles`, so it could not give the handle back.
+    StateHandleUnsupported,
     OutOfMemory,
 };
 
@@ -151,6 +154,9 @@ pub const RadixPrefixCache = struct {
     alive_nodes: u32 = 0,
     /// Declared model state kinds (no default; never inferred from cache entries).
     state_kinds: StateKinds,
+    /// Counts the state handles in the nodes: the table of the ledger that owns the pages. Without it, the cache
+    /// takes no state handle.
+    state_handles: ?*StateHandles = null,
 
     pub fn init(
         allocator: Allocator,
@@ -183,11 +189,22 @@ pub const RadixPrefixCache = struct {
     pub fn deinit(self: *RadixPrefixCache) void {
         var it = self.nodes.liveIterator();
         while (it.next()) |entry| {
+            self.setStateHandle(entry.value, 0);
             entry.value.deinitBuffers(self.allocator);
         }
         self.root_children.deinit(self.allocator);
         self.pins.deinit(self.allocator);
         self.nodes.deinit(self.allocator);
+    }
+
+    /// The only way to change the state handle of a node in the tree.
+    fn setStateHandle(self: *RadixPrefixCache, node: *Node, state_handle: u64) void {
+        const old = node.ssm_checkpoint_id;
+        node.ssm_checkpoint_id = state_handle;
+        if (self.state_handles) |table| {
+            table.keep(state_handle);
+            table.drop(old);
+        }
     }
 
     fn hashBlock(toks: []const i32) u64 {
@@ -498,7 +515,8 @@ pub const RadixPrefixCache = struct {
         return self.insertPrefixWithSsm(tokens, page_ids, 0);
     }
 
-    /// Same as `insertPrefix`, optionally attaching an SSM/GDN checkpoint handle to the leaf.
+    /// Same as `insertPrefix`, optionally attaching an SSM/GDN checkpoint handle to the leaf. Without `state_handles`
+    /// the cache refuses such a handle (`StateHandleUnsupported`).
     pub fn insertPrefixWithSsm(
         self: *RadixPrefixCache,
         tokens: []const i32,
@@ -510,6 +528,10 @@ pub const RadixPrefixCache = struct {
         }
         const ps: usize = self.page_size;
         const full_pages = @min(tokens.len / ps, page_ids.len);
+        if (ssm_checkpoint_id != 0) {
+            const table = self.state_handles orelse return Error.StateHandleUnsupported;
+            table.reserve(self.allocator) catch return Error.OutOfMemory;
+        }
         if (full_pages == 0) return .{};
 
         self.tick += 1;
@@ -567,8 +589,8 @@ pub const RadixPrefixCache = struct {
                 .pin_count = 0,
                 .bytes = edge_bytes,
                 .last_access_tick = now,
-                .ssm_checkpoint_id = ssm_checkpoint_id,
             }) catch return Error.OutOfMemory;
+            self.setStateHandle(self.nodes.resolve(new_handle).?, ssm_checkpoint_id);
 
             p_children.appendAssumeCapacity(new_handle);
 
@@ -588,7 +610,7 @@ pub const RadixPrefixCache = struct {
 
         // Entire sequence matched existing nodes.
         if (cur.isValid() and ssm_checkpoint_id != 0) {
-            self.nodes.resolve(cur).?.ssm_checkpoint_id = ssm_checkpoint_id;
+            self.setStateHandle(self.nodes.resolve(cur).?, ssm_checkpoint_id);
         }
         return .{
             .leaf_node = cur,
@@ -659,6 +681,7 @@ pub const RadixPrefixCache = struct {
         const vic = self.nodes.resolve(vic_handle) orelse return;
         std.debug.assert(vic.pin_count == 0);
         const parent_handle = vic.parent;
+        self.setStateHandle(vic, 0);
         vic.deinitBuffers(self.allocator);
         vic.* = .{};
 
@@ -733,7 +756,7 @@ pub const RadixPrefixCache = struct {
                 vic.tokens.shrinkRetainingCapacity(keep_pages * ps);
                 vic.pages.shrinkRetainingCapacity(keep_pages);
                 vic.bytes -= delta_bytes;
-                vic.ssm_checkpoint_id = 0;
+                self.setStateHandle(vic, 0);
             }
         }
         return res;
