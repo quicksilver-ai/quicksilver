@@ -245,8 +245,6 @@ fn computeFastReplayKey(
     }
     if (n_patches > 0) {
         for (patches.?[0..n_patches]) |pt| {
-            // Dual-source patches are invalid; bypass the fast cache so replayBatch refuses them.
-            if (pt.mtl_buf != null and pt.inline_ptr != null) return null;
             const pmeta = [_]u64{
                 if (pt.mtl_buf) |b| @intFromPtr(b) else 0,
                 pt.byte_offset,
@@ -1609,32 +1607,14 @@ fn replayBatch(
                     }
                     args[rb.slot] = pool[off .. off + len];
                 },
-                2 => { // patch tensor
-                    const p_arr = patches orelse return error.InvalidShape;
-                    if (rb.patch_id >= n_patches) return error.InvalidShape;
-                    const pt = p_arr[rb.patch_id];
-                    if (pt.mtl_buf != null and pt.inline_ptr != null) return error.InvalidShape;
-                    if (pt.mtl_buf) |raw_buf| {
-                        const buf = as(Buffer, raw_buf);
-                        const off = std.math.add(usize, pt.byte_offset, rb.offset_or_len) catch return error.InvalidShape;
-                        const addr = try buf.range(s, off, 1);
+                2 => switch (try hal.resolveReplayPatch(rb, patches, n_patches)) { // patch tensor
+                    .buffer => |b| {
+                        const buf = as(Buffer, b.raw);
+                        const addr = try buf.range(s, b.offset, 1);
                         args[rb.slot] = try ta.dupe(u8, std.mem.asBytes(&addr));
                         try seen_buffers.append(ta, buf);
-                    } else if (pt.inline_ptr) |iptr| {
-                        const delta = rb.offset_or_len;
-                        if (delta > pt.inline_len) return error.InvalidShape;
-                        var rem = pt.inline_len - delta;
-                        const span_len: usize = rb.bytes_pool_off;
-                        if (delta > 0 and span_len == 0) return error.InvalidShape;
-                        if (span_len > 0) {
-                            if (span_len > rem) return error.InvalidShape;
-                            rem = span_len;
-                        }
-                        if (rem == 0 or rem > types.MAX_INLINE_BYTES) return error.InvalidShape;
-                        args[rb.slot] = iptr[delta .. delta + rem];
-                    } else {
-                        return error.InvalidShape;
-                    }
+                    },
+                    .inline_bytes => |bytes| args[rb.slot] = bytes,
                 },
                 else => return error.InvalidShape,
             }
@@ -3030,6 +3010,59 @@ test "cuda: replayBatch resolves kind 0 static buffer, kind 1 inline bytes, and 
     bufferRelease(b_static.raw);
     bufferRelease(b_patch.raw);
     kernelRelease(k.raw);
+    streamRelease(s);
+    deviceRelease(d);
+    try FakeDriver.expectAllFreed();
+}
+
+test "cuda: replayBatch applies every patch rule of the backend header" {
+    const d = try FakeDriver.device();
+    const s = try streamCreate(d);
+    const cubin = fakeCubin(8);
+    const buf = try bufferAlloc(d, 256, .device_local); // addr = 0x1000
+    const table = hal.replay_patch_cases;
+    for (table.cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        FakeDriver.param_sizes = if (case.buffer_offset != null) &.{@sizeOf(u64)} else &.{table.VALUE_BYTES};
+        const k = try compile(d, .cubin, &cubin, "k_patch", .fast);
+        defer kernelRelease(k.raw);
+        const cmds = [_]hal.ReplayCmd{.{
+            .pso = k.raw,
+            .binding_start = 0,
+            .binding_count = 1,
+            .barrier_before = 0,
+            .use_threadgroups = 1,
+            .grid = .{ 1, 1, 1 },
+            .tg = .{ 32, 1, 1 },
+            .tgmem_len = 0,
+            .tgmem_idx = 0,
+        }};
+        const binds = [_]hal.ReplayBind{.{ .mtl_buf = null, .offset_or_len = case.offset, .bytes_pool_off = case.len, .patch_id = case.patch_id, .slot = 0, .kind = 2 }};
+        const patches = [_]hal.ReplayPatchTensor{case.patch(buf.raw)};
+        FakeDriver.clearOps();
+        const c = try cmdBegin(s, false);
+        const enc = try beginCompute(c);
+        const got = replayBatch(enc, &cmds, 1, &binds, 1, null, 0, &patches, 1, 0);
+        end(enc);
+        const want = case.want orelse {
+            defer cmdRelease(c);
+            try std.testing.expectError(error.InvalidShape, got);
+            continue;
+        };
+        got catch |err| {
+            cmdRelease(c);
+            return err;
+        };
+        _ = try commitWait(c, 0);
+        const launch_op = FakeDriver.op_log[0];
+        try std.testing.expectEqual(FakeDriver.OpKind.launch, launch_op.kind);
+        if (case.buffer_offset != null) {
+            try std.testing.expectEqual(0x1000 + @as(u64, want), std.mem.bytesToValue(u64, launch_op.param_bytes[0][0..8]));
+        } else {
+            try std.testing.expectEqualSlices(u8, table.source[want..][0..table.VALUE_BYTES], launch_op.param_bytes[0][0..table.VALUE_BYTES]);
+        }
+    }
+    bufferRelease(buf.raw);
     streamRelease(s);
     deviceRelease(d);
     try FakeDriver.expectAllFreed();
