@@ -120,13 +120,18 @@ print_last_err() {
   fi
 }
 
+tmp_raw="$(mktemp -d "${TMPDIR:-/tmp}/qs-run-test.XXXXXX")"
+if [ -z "$tmp_raw" ] || [ ! -d "$tmp_raw" ]; then
+  echo "run-test: failed to create temp directory" >&2
+  exit 1
+fi
+tmp_dir="$(cd "$tmp_raw" && pwd -P)"
+# The settings of the user, such as a signing key of qpk, never change the result of a test (#2090).
+# A test of the config folder itself sets or unsets this.
+mkdir "$tmp_dir/config"
+export XDG_CONFIG_HOME="$tmp_dir/config"
+
 if [ "$script_kind" = "sh" ]; then
-  tmp_raw="$(mktemp -d "${TMPDIR:-/tmp}/qs-run-test.XXXXXX")"
-  if [ -z "$tmp_raw" ] || [ ! -d "$tmp_raw" ]; then
-    echo "run-test: failed to create temp directory" >&2
-    exit 1
-  fi
-  tmp_dir="$(cd "$tmp_raw" && pwd -P)"
   done_file="$tmp_dir/done"
   err_file="$tmp_dir/err"
 

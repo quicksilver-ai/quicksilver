@@ -559,15 +559,21 @@ test "bench average: abba_summary's rule (prompt means skip a missing value; the
 
 // ---- whole runs against a stub server child
 
-/// The test's own HTTP server on loopback: /health answers ok; the chat request gets the mode's reply, its events sent
-/// at known delays (so the client's timing can be checked against them).
+/// The test's own HTTP server on loopback: /health answers ok; the chat request gets the mode's reply. In mode `ok` each
+/// token waits until the run has reached its phase, so no test depends on how fast the computer is.
 const Stub = struct {
     io: std.Io,
     server: std.Io.net.Server,
     mode: Mode,
     /// Chat requests to answer before it ends.
     chats: usize,
+    /// The run writes it, through `Timing.phase` or `Timing.mem_row`.
+    phase: std.atomic.Value(br.MemPhase) = .init(.load),
+    times: Times = .{},
     thread: std.Thread,
+
+    /// When the stub got the last chat request, sent its tokens, and saw that the client had read the first one.
+    const Times = struct { request_ns: u64 = 0, first_ns: u64 = 0, read_ns: u64 = 0, last_ns: u64 = 0 };
 
     const Mode = enum { ok, http500, error_event };
 
@@ -613,6 +619,15 @@ const Stub = struct {
         w.flush() catch {};
     }
 
+    /// A later phase counts too: the phase `end` of a failed request frees the stub.
+    fn waitPhase(self: *Stub, phase: br.MemPhase) void {
+        while (@intFromEnum(self.phase.load(.acquire)) < @intFromEnum(phase)) self.pause();
+    }
+
+    fn pause(self: *Stub) void {
+        self.io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+
     fn serve(self: *Stub) void {
         const gpa = std.heap.page_allocator;
         while (true) {
@@ -645,10 +660,16 @@ const Stub = struct {
                 .error_event => send(&w.interface, comptime "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" ++
                     outcomeStream("", "error", "0", true, "StreamedCallTooWide")),
                 .ok => {
+                    self.times.request_ns = awakeNs(self.io);
                     send(&w.interface, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
-                    self.io.sleep(std.Io.Duration.fromMilliseconds(200), .awake) catch {};
+                    self.waitPhase(.prompt);
+                    self.pause();
+                    self.times.first_ns = awakeNs(self.io);
                     send(&w.interface, ev("{\"choices\":[{\"delta\":{\"content\":\"a\"},\"finish_reason\":null}]}"));
-                    self.io.sleep(std.Io.Duration.fromMilliseconds(300), .awake) catch {};
+                    self.waitPhase(.decode);
+                    self.times.read_ns = awakeNs(self.io);
+                    self.pause();
+                    self.times.last_ns = awakeNs(self.io);
                     send(&w.interface, ev("{\"choices\":[{\"delta\":{\"content\":\"b\"},\"finish_reason\":\"stop\"}]}") ++
                         ev("{\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":3}}") ++ "data: [DONE]\n\n");
                 },
@@ -659,6 +680,10 @@ const Stub = struct {
     }
 };
 
+fn awakeNs(io: std.Io) u64 {
+    return @intCast(std.Io.Clock.awake.now(io).nanoseconds);
+}
+
 const Quiet = struct {
     pub fn state(_: Quiet, _: []const u8) void {}
 };
@@ -667,14 +692,14 @@ const STUB_TIMING: br.Timing = .{
     .health_polls = 40,
     .health_sleep_ms = 50,
     .health_poll_ms = 1000,
-    .request_idle_ms = 5000,
-    .stop_wait_ms = 3000,
+    .request_idle_ms = 30_000,
+    .stop_wait_ms = 30_000,
     .mem_interval_ms = 0,
 };
 
 /// One run of `runOne` with a `/bin/sh` child standing in for qsrv: it logs `listen_line` (and the request line when it
 /// gets SIGTERM, if `req_line` is set) and the test's own server answers the requests.
-fn stubRun(mode: Stub.Mode, comptime script_fmt: []const u8, req_line: []const u8, extra: struct { forbid: []const br.Pattern = &.{}, mem_interval_ms: i64 = 0 }) !br.RunOutcome {
+fn stubRun(mode: Stub.Mode, comptime script_fmt: []const u8, req_line: []const u8, extra: struct { forbid: []const br.Pattern = &.{}, sample_mem: bool = false, times: ?*Stub.Times = null }) !br.RunOutcome {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var stub: Stub = undefined;
@@ -682,7 +707,10 @@ fn stubRun(mode: Stub.Mode, comptime script_fmt: []const u8, req_line: []const u
     const script = try std.fmt.allocPrint(gpa, script_fmt, .{ stub.port(), req_line });
     defer gpa.free(script);
     var timing = STUB_TIMING;
-    timing.mem_interval_ms = extra.mem_interval_ms;
+    if (extra.sample_mem) {
+        timing.mem_interval_ms = 100;
+        timing.mem_row = &stub.phase;
+    } else timing.phase = &stub.phase;
     const out = br.runOne(io, gpa, .{
         .server_argv = &.{ "/bin/sh", "-c", script },
         .body = "{\"messages\":[],\"stream\":true}",
@@ -693,6 +721,7 @@ fn stubRun(mode: Stub.Mode, comptime script_fmt: []const u8, req_line: []const u
         .timing = timing,
     }, Quiet{});
     try stub.end();
+    if (extra.times) |t| t.* = stub.times;
     return out;
 }
 
@@ -709,21 +738,31 @@ fn stubLimit(io: std.Io, done: *std.atomic.Value(bool)) void {
 const SERVE_SCRIPT = "echo 'qsrv: start listening=127.0.0.1:{d}' >&2; trap 'echo \"{s}\" >&2; exit 0' TERM; while :; do sleep 0.05; done";
 const GOOD_REQ = "qsrv: req id=1 cached_tokens=0 prompt_tokens=9 completion_tokens=3 spec_mode=none rounds=3 drafted=0 accepted=0 peak_bytes=1073741824";
 
-test "bench run: a stub child, events at known delays: TTFT and the decode window as sent, the request line read" {
+test "bench run: a stub child: TTFT and the decode window as sent, the request line read" {
     const gpa = std.testing.allocator;
-    var out = try stubRun(.ok, SERVE_SCRIPT, GOOD_REQ, .{});
+    var times: Stub.Times = .{};
+    const start_ns = awakeNs(std.testing.io);
+    var out = try stubRun(.ok, SERVE_SCRIPT, GOOD_REQ, .{ .times = &times });
+    const end_ns = awakeNs(std.testing.io);
     defer out.deinit(gpa);
     if (out.stop) |s| std.debug.print("stop: {s}\nlog: {s}\n", .{ s, out.log });
     try std.testing.expect(out.stop == null);
     try std.testing.expect(out.invalid == null);
     const m = out.measured.?;
-    // Sent at 200 ms and 500 ms after the headers: each read takes what has arrived, so the client sees them then.
-    try std.testing.expect(m.result.ttft_s.? > 0.15 and m.result.ttft_s.? < 0.30);
-    const window = 2.0 / m.result.decode_tok_s.?; // (3 - 1) tokens over the window
-    try std.testing.expect(window > 0.22 and window < 0.40);
+    // The client read token 1 between first_ns and read_ns, and token 2 after last_ns.
+    const ttft_ns = m.result.ttft_s.? * 1e9;
+    const window_ns = 2.0 / m.result.decode_tok_s.? * 1e9; // (3 - 1) tokens over the window
+    try expectBetween(times.first_ns - times.request_ns, ttft_ns, times.read_ns - start_ns);
+    try expectBetween(times.last_ns - times.read_ns, window_ns, end_ns - times.first_ns);
     try std.testing.expectEqual(@as(u64, 3), m.result.completion_tokens);
     try std.testing.expectEqual(@as(?u64, 1073741824), m.req.peak_bytes);
     try std.testing.expect(std.mem.indexOf(u8, out.log, "qsrv: req id=1") != null);
+}
+
+fn expectBetween(low: u64, got: f64, high: u64) !void {
+    errdefer std.debug.print("{d} ns is not between {d} and {d}\n", .{ got, low, high });
+    const rounding = 1000;
+    try std.testing.expect(got + rounding >= @as(f64, @floatFromInt(low)) and got - rounding <= @as(f64, @floatFromInt(high)));
 }
 
 test "bench run: an HTTP error stops the cell; an error event marks the run not valid and the cell goes on" {
@@ -820,6 +859,8 @@ test "bench cell: a server with its own HOME uses the packages of the user (#209
         defer gpa.free(runs_dir);
         var stub: Stub = undefined;
         try stub.start(io, .ok, n_runs);
+        var timing = STUB_TIMING;
+        timing.phase = &stub.phase;
         // The stand-in looks for its engine where qsrv does, and its HOME must be the folder of the run.
         const script = try std.fmt.allocPrint(gpa, "case \"$HOME\" in */runs-{s}/*) ;; *) exit 4;; esac; " ++
             "[ -f \"${{QUICKPACK_HOME:-$HOME/.quickpack}}/global/engine\" ] || exit 3; " ++ SERVE_SCRIPT, .{ row.name, stub.port(), GOOD_REQ });
@@ -834,7 +875,7 @@ test "bench cell: a server with its own HOME uses the packages of the user (#209
             .runs_dir = runs_dir,
             .cool_gate = false,
             .box_wait = false,
-            .timing = STUB_TIMING,
+            .timing = timing,
         }, &out.writer, &progress.writer);
         try stub.end();
         errdefer std.debug.print("row {s}\n{s}\n", .{ row.name, progress.written() });
@@ -870,13 +911,15 @@ test "bench run: a server that dies, no request line, no drafted count, and a fo
 test "bench run: macOS memory timeline sampler writes memory.tsv and summarizes prompt/decode rows" {
     if (builtin.os.tag != .macos) return;
     const gpa = std.testing.allocator;
-    var out = try stubRun(.ok, SERVE_SCRIPT, GOOD_REQ, .{ .mem_interval_ms = 100 });
+    var out = try stubRun(.ok, SERVE_SCRIPT, GOOD_REQ, .{ .sample_mem = true });
     defer out.deinit(gpa);
     try std.testing.expect(out.stop == null);
     try std.testing.expect(out.invalid == null);
     const tsv = out.memory_tsv orelse return error.TestExpectedMemoryTsv;
     try std.testing.expect(std.mem.startsWith(u8, tsv, br.MEM_TSV_HEADER));
-    // The stub sleeps 200 ms before token 1 and 300 ms before token 2, so 100 ms sampling captures request rows.
+    // The stub sends each token after the sampler has written a row of that phase.
+    try std.testing.expect(std.mem.indexOf(u8, tsv, "\tprompt\t") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tsv, "\tdecode\t") != null);
     try std.testing.expect(out.mem_summary.free_min_gb != null);
     try std.testing.expect(out.mem_summary.pageouts != null);
     try std.testing.expect(out.mem_summary.physical_max_gb != null);

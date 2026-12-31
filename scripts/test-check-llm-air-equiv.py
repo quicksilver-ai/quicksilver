@@ -87,12 +87,13 @@ def _run_checker(
     env = os.environ.copy()
     if mock_bin is not None:
         env["PATH"] = f"{mock_bin}:{env.get('PATH', '')}"
-    return subprocess.run(
+    CheckLlmAirEquivTests.last_run = subprocess.run(
         [sys.executable, str(SCRIPT), *args],
         capture_output=True,
         text=True,
         env=env,
     )
+    return CheckLlmAirEquivTests.last_run
 
 
 def _build_dump(repo_dir: Path, prefix_dir: Path) -> Path:
@@ -144,6 +145,14 @@ def _copy_worktree_for_mutant(tmp_dir: Path, name: str) -> Path:
 class CheckLlmAirEquivTests(unittest.TestCase):
     _shared_td: tempfile.TemporaryDirectory[str]
     _shared_dump: Path
+    last_run: subprocess.CompletedProcess[str] | None = None
+
+    def _formatMessage(self, msg: str | None, standardMsg: str) -> str:
+        """Every failed assertion shows all that the checker wrote."""
+        text = super()._formatMessage(msg, standardMsg)
+        if self.last_run is None:
+            return text
+        return f"{text}\nchecker exit {self.last_run.returncode}\nstdout:\n{self.last_run.stdout}\nstderr:\n{self.last_run.stderr}"
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -156,6 +165,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
         cls._shared_td.cleanup()
 
     def setUp(self) -> None:
+        type(self).last_run = None
         self._td = tempfile.TemporaryDirectory(prefix="test-check-llm-air.")
         self.tmp = Path(self._td.name)
         self.mock_bin = self.tmp / "mock-bin"

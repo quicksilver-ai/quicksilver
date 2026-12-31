@@ -1151,7 +1151,7 @@ pub fn detectUserScopeGlobalDir(
     a: Allocator,
     home_env: home_env_mod.HomeEnv,
     explicit_global_dir: ?[]const u8,
-) anyerror!?[]u8 {
+) !?[]u8 {
     if (explicit_global_dir) |gd| {
         return try canonicalPathOrDup(a, gd);
     }
@@ -1254,7 +1254,7 @@ pub fn validateStagedGlobalBins(
     global_dir: []const u8,
     stage_root: []const u8,
     root_entries: []const RootBinTarget,
-) anyerror!void {
+) !void {
     const store_root = try store.storeRootPath(a, global_dir);
     defer a.free(store_root);
     const store_prefix = try std.fmt.allocPrint(a, "{s}/", .{store_root});
@@ -1346,7 +1346,7 @@ pub fn reconcileGlobalBins(
     home_env: home_env_mod.HomeEnv,
     global_dir: []const u8,
     root_entries: []const RootBinTarget,
-) anyerror!SyncResult {
+) !SyncResult {
     const store_root = try store.storeRootPath(a, global_dir);
     defer a.free(store_root);
     const store_prefix = try std.fmt.allocPrint(a, "{s}/", .{store_root});
@@ -1572,7 +1572,7 @@ fn linkAfterCommitImpl(
     root_entries: []const RootBinTarget,
     no_modify_path: bool,
     linked_out: *?SyncResult,
-) anyerror!void {
+) !void {
     const res = try reconcileGlobalBins(a, io, home_env, global_dir, root_entries);
     try clearBinsDirty(a, global_dir);
     linked_out.* = res;

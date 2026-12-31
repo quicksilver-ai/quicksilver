@@ -77,6 +77,8 @@ def finish(proc, fault=None):
     else:
         ok = code == (86 if fault else 0)
     require(ok, f"{proc.args} expected {fault or 'success'}, exit {code}\n{log}")
+    if fault == "NoSpaceLeft":
+        require("to free space, run: qpk gc" in log, f"{proc.args}: a full disk without the way to free space\n{log}")
     return log
 
 

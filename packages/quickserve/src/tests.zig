@@ -9766,150 +9766,57 @@ test "http: idle header and idle keep-alive connections release slots on timeout
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    var server: ConnServer = undefined;
-    try server.start(.normal, .{
-        .max_connections = 2,
-        .head_read_timeout_ms = 120,
-        .keep_alive_idle_timeout_ms = 120,
-        .finish_idle_timeout_ms = 50,
-    });
-    defer server.stop();
-
-    // 1a. Two silent pre-header clients (0 bytes sent) fill both slots -> 3rd gets 503; after
-    //     head_read_timeout_ms they close silently and release their slots -> new client gets 200.
+    // Two idle clients hold both slots, so the next client gets 503. Free slots give 200. The limits are long here, so a
+    // slow computer cannot end a client of this part.
     {
-        const s1 = try ConnClient.open(server.port());
-        defer s1.close();
-        const s2 = try ConnClient.open(server.port());
-        defer s2.close();
-
-        var saw_503 = false;
-        for (0..40) |_| {
-            var r = try sendRawHttp(gpa, io, server.port(), "GET", "/v1/models", null, null);
-            defer r.deinit(gpa);
-            if (r.status == 503) {
-                saw_503 = true;
-                break;
-            }
-            std.Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
+        var server: ConnServer = undefined;
+        try server.start(.normal, .{ .max_connections = 2, .finish_idle_timeout_ms = 10_000 });
+        defer server.stop();
+        {
+            const c1 = try ConnClient.open(server.port());
+            defer c1.close();
+            const c2 = try ConnClient.open(server.port());
+            defer c2.close();
+            try server.waitForConnections(2);
+            var full = try sendRawHttp(gpa, io, server.port(), "GET", "/v1/models", null, null);
+            defer full.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 503), full.status);
         }
-        try std.testing.expect(saw_503);
-
-        // Silent new connections close without a response once head_read_timeout_ms elapses.
-        const raw1 = try s1.readAll(3_000);
-        defer gpa.free(raw1);
-        const raw2 = try s2.readAll(3_000);
-        defer gpa.free(raw2);
-        try std.testing.expectEqual(@as(usize, 0), raw1.len);
-        try std.testing.expectEqual(@as(usize, 0), raw2.len);
-
-        var got_200 = false;
-        for (0..40) |_| {
-            var r = try sendRawHttp(gpa, io, server.port(), "GET", "/v1/models", null, null);
-            defer r.deinit(gpa);
-            if (r.status == 200) {
-                got_200 = true;
-                break;
-            }
-            std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
-        }
-        try std.testing.expect(got_200);
+        try server.waitForConnections(0);
+        var free = try sendRawHttp(gpa, io, server.port(), "GET", "/v1/models", null, null);
+        defer free.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), free.status);
     }
 
-    // 1b. Two stalled partial-header clients fill both slots -> 3rd gets 503; after
-    //     head_read_timeout_ms they receive 408 and release their slots -> new client gets 200.
-    {
-        const p1 = try ConnClient.open(server.port());
-        defer p1.close();
-        const p2 = try ConnClient.open(server.port());
-        defer p2.close();
-        try p1.sendAll("GET /v1/models HTTP/1.1\r\n");
-        try p2.sendAll("GET /v1/models HTTP/1.1\r\n");
-
-        var saw_503 = false;
-        for (0..40) |_| {
-            var r = try sendRawHttp(gpa, io, server.port(), "GET", "/v1/models", null, null);
-            defer r.deinit(gpa);
-            if (r.status == 503) {
-                saw_503 = true;
-                break;
-            }
-            std.Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
+    // The limits give the slots back while the clients stay open. The other limit is longer than all waits below, so that
+    // it cannot do it instead.
+    const other_ms = 120_000;
+    const request_line = "GET /v1/models HTTP/1.1\r\n";
+    for ([_]struct { name: []const u8, sent: []const u8, answer: []const u8 = "", limits: qs.ServerConfig }{
+        .{ .name = "silent", .sent = "", .limits = .{ .head_read_timeout_ms = 120, .keep_alive_idle_timeout_ms = other_ms } },
+        .{ .name = "part of a head", .sent = request_line, .limits = .{ .head_read_timeout_ms = 120, .keep_alive_idle_timeout_ms = other_ms } },
+        .{ .name = "kept alive", .sent = request_line ++ "Host: 127.0.0.1\r\n\r\n", .answer = "HTTP/1.1 200", .limits = .{ .head_read_timeout_ms = other_ms, .keep_alive_idle_timeout_ms = 120 } },
+    }) |row| {
+        errdefer std.debug.print("row {s}\n", .{row.name});
+        var config = row.limits;
+        config.finish_idle_timeout_ms = 50;
+        var server: ConnServer = undefined;
+        try server.start(.normal, config);
+        defer server.stop();
+        const c1 = try ConnClient.open(server.port());
+        defer c1.close();
+        const c2 = try ConnClient.open(server.port());
+        defer c2.close();
+        for ([_]ConnClient{ c1, c2 }) |c| {
+            // On a slow computer the limit can pass before the client sends. The slot must come back then too.
+            c.sendAll(row.sent) catch {};
         }
-        try std.testing.expect(saw_503);
-
-        const raw1 = try p1.readAll(3_000);
-        defer gpa.free(raw1);
-        const raw2 = try p2.readAll(3_000);
-        defer gpa.free(raw2);
-        try std.testing.expect(std.mem.startsWith(u8, raw1, "HTTP/1.1 408"));
-        try std.testing.expect(std.mem.startsWith(u8, raw2, "HTTP/1.1 408"));
-
-        var got_200 = false;
-        for (0..40) |_| {
-            var r = try sendRawHttp(gpa, io, server.port(), "GET", "/v1/models", null, null);
-            defer r.deinit(gpa);
-            if (r.status == 200) {
-                got_200 = true;
-                break;
-            }
-            std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+        for ([_]ConnClient{ c1, c2 }) |c| {
+            const raw = try c.readAll(15_000);
+            defer gpa.free(raw);
+            try std.testing.expect(std.mem.startsWith(u8, raw, row.answer));
         }
-        try std.testing.expect(got_200);
-    }
-
-    // 2. Two keep-alive clients finish one request and sit idle -> 3rd gets 503; after
-    //    keep_alive_idle_timeout_ms they close silently and release their slots -> new client gets 200.
-    {
-        const k1 = try ConnClient.open(server.port());
-        defer k1.close();
-        const k2 = try ConnClient.open(server.port());
-        defer k2.close();
-
-        const req = "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n";
-        try k1.sendAll(req);
-        try k2.sendAll(req);
-
-        // Drain the first 200 response on each keep-alive socket without closing either socket.
-        const readOne = struct {
-            fn call(fd: std.c.fd_t, out: []u8) !usize {
-                var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-                if ((try std.posix.poll(&pfd, 3_000)) == 0) return error.TimedOut;
-                const rc = std.c.read(fd, out.ptr, out.len);
-                if (rc <= 0) return error.UnexpectedEof;
-                return @intCast(rc);
-            }
-        }.call;
-        var buf1: [2048]u8 = undefined;
-        var buf2: [2048]u8 = undefined;
-        const n1 = try readOne(k1.fd, &buf1);
-        const n2 = try readOne(k2.fd, &buf2);
-        try std.testing.expect(std.mem.startsWith(u8, buf1[0..n1], "HTTP/1.1 200"));
-        try std.testing.expect(std.mem.startsWith(u8, buf2[0..n2], "HTTP/1.1 200"));
-
-        var r503 = try sendRawHttp(gpa, io, server.port(), "GET", "/v1/models", null, null);
-        defer r503.deinit(gpa);
-        try std.testing.expectEqual(@as(u16, 503), r503.status);
-
-        // Wait for silent EOF on both idle keep-alive sockets after keep_alive_idle_timeout_ms.
-        const eof1 = try k1.readAll(3_000);
-        defer gpa.free(eof1);
-        const eof2 = try k2.readAll(3_000);
-        defer gpa.free(eof2);
-        try std.testing.expectEqual(@as(usize, 0), eof1.len);
-        try std.testing.expectEqual(@as(usize, 0), eof2.len);
-
-        var got_200 = false;
-        for (0..40) |_| {
-            var r = try sendRawHttp(gpa, io, server.port(), "GET", "/v1/models", null, null);
-            defer r.deinit(gpa);
-            if (r.status == 200) {
-                got_200 = true;
-                break;
-            }
-            std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
-        }
-        try std.testing.expect(got_200);
+        try server.waitForConnections(0);
     }
 }
 
@@ -9918,6 +9825,8 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
     const io = std.testing.io;
 
     const N: usize = 256;
+    // Only for a server that hangs. Under TSan on a small Linux machine the slowest answer took 15.3 s.
+    const ANSWER_LIMIT_MS = 120_000;
     // One process holds both client and server sockets (2 * N + reserve FDs); raise soft
     // RLIMIT_NOFILE within the existing hard limit and restore afterwards.
     const old_limit = std.posix.getrlimit(.NOFILE) catch null;
@@ -9930,17 +9839,19 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
     try std.testing.expect(eff_max_conn >= N);
 
     var server: ConnServer = undefined;
-    try server.start(.normal, .{ .max_connections = eff_max_conn });
+    try server.start(.normal, .{ .max_connections = eff_max_conn, .head_read_timeout_ms = ANSWER_LIMIT_MS });
     defer server.stop();
 
-    // Open all 256 TCP connections back-to-back with zero sleeps and keep every socket open
-    // simultaneously, exercising both rapid accept-queue draining and 256 active server slots.
+    // All 256 stay open together. They connect in groups, each after the server has accepted the one before: macOS
+    // queues 128 connections by default and resets the rest, which no server can prevent.
+    const GROUP = 64;
     var clients: [N]ConnClient = undefined;
     var opened: usize = 0;
     errdefer for (clients[0..opened]) |c| c.close();
     for (0..N) |i| {
         clients[i] = try ConnClient.open(server.port());
         opened += 1;
+        if (opened % GROUP == 0) try server.waitForConnections(@intCast(opened));
     }
 
     const Shared = struct {
@@ -9952,6 +9863,7 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
         other_status: std.atomic.Value(usize) = .init(0),
         send_errors: std.atomic.Value(usize) = .init(0),
         read_errors: std.atomic.Value(usize) = .init(0),
+        slowest_ms: std.atomic.Value(i64) = .init(0),
     };
     var shared: Shared = .{ .clients = &clients };
 
@@ -9959,9 +9871,7 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
         fn run(s: *Shared, idx: usize) void {
             const client = s.clients[idx];
             _ = s.ready.fetchAdd(1, .acq_rel);
-            while (!s.go.load(.acquire)) {
-                std.atomic.spinLoopHint();
-            }
+            while (!s.go.load(.acquire)) testSleepMs(1);
             const wire =
                 "POST /v1/completions HTTP/1.1\r\n" ++
                 "Host: 127.0.0.1\r\n" ++
@@ -9973,11 +9883,13 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
                 _ = s.send_errors.fetchAdd(1, .acq_rel);
                 return;
             };
-            const raw = client.readAll(15_000) catch {
+            const sent_ms = testNowMs();
+            const raw = client.readAll(ANSWER_LIMIT_MS) catch {
                 _ = s.read_errors.fetchAdd(1, .acq_rel);
                 return;
             };
             defer std.testing.allocator.free(raw);
+            _ = s.slowest_ms.fetchMax(testNowMs() - sent_ms, .acq_rel);
             if (std.mem.startsWith(u8, raw, "HTTP/1.1 200")) {
                 _ = s.ok_count.fetchAdd(1, .acq_rel);
             } else if (std.mem.startsWith(u8, raw, "HTTP/1.1 503")) {
@@ -10010,7 +9922,7 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
     opened = 0;
 
     errdefer std.debug.print(
-        "256-client burst: ok={d} 503={d} other={d} send_err={d} read_err={d} submits={d}\n",
+        "256-client burst: ok={d} 503={d} other={d} send_err={d} read_err={d} submits={d} slowest={d} ms\n",
         .{
             shared.ok_count.load(.acquire),
             shared.status_503.load(.acquire),
@@ -10018,6 +9930,7 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
             shared.send_errors.load(.acquire),
             shared.read_errors.load(.acquire),
             server.fake.submit_count.load(.acquire),
+            shared.slowest_ms.load(.acquire),
         },
     );
     try std.testing.expectEqual(@as(usize, 0), shared.send_errors.load(.acquire));

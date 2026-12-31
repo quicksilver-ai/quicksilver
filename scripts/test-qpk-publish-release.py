@@ -1297,6 +1297,8 @@ def main():
         # ── T4: Multi-package isolation: pkg-a already public (fails), pkg-b succeeds completely ──
         r_multi = run_cmd([qpk, "publish", "--apply", "--yes"], cwd=repo_dir, env=base_env, check=False)
         assert r_multi.returncode != 0
+        # The command ends with the first error of a package, and with what helps against that one.
+        assert r_multi.stderr.endswith("\nerror: ReleaseAlreadyPublished\n"), r_multi.stderr
         assert "published pkg-b-v0.2.0" in r_multi.stdout, r_multi.stdout
         assert state.releases["pkg-b-v0.2.0"]["isDraft"] is False
         print("PASS T4: multi-package isolation — pkg-b published cleanly despite pkg-a/qpk already-public refusals")
@@ -1317,6 +1319,7 @@ def main():
         run_cmd(["git", "tag", "-d", "pkg-b-v0.2.1"], cwd=repo_dir)
         r_moved = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-b"], cwd=repo_dir, env=base_env, check=False)
         assert r_moved.returncode != 0 and "already points to" in r_moved.stderr
+        assert "raise the version in quickpack.yaml" in r_moved.stderr and r_moved.stderr.endswith("\nerror: TagMoved\n"), r_moved.stderr
         print("PASS T3d: moved remote tag refused")
 
         # ── T5: Publish -> Consumer install (`^` range ignores draft, locks tag+archive_sha256, --frozen) ──
@@ -1399,6 +1402,7 @@ def main():
         run_cmd(["git", "tag", "-a", "pkg-b-v0.2.2", "-m", "unsigned", t7_head], cwd=repo_dir)
         r_ua = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-b"], cwd=repo_dir, env=base_env, check=False)
         assert r_ua.returncode != 0 and "unsigned" in r_ua.stderr, r_ua.stderr
+        assert "let git sign tags" in r_ua.stderr and r_ua.stderr.endswith("\nerror: UnsignedTag\n"), r_ua.stderr
         assert "pkg-b-v0.2.2" not in state.releases
 
         # T7c: pre-existing unsigned remote tag (deleted locally) -> fetched & refused
@@ -3305,7 +3309,8 @@ def main():
             other = os.path.join(work, "t15l-kept-approve-new")
             t15l_write(other, "local-new", t15l_edge("pkg-three", 'version: "^0.1.0"'))
             r = t15l_run(project, known, "approve", f"path:{other}", refused=("needs the signed release",))
-            steps = re.findall(r"`(qpk [^`]+)`", r.stderr)
+            # The general advice of a failed command starts at its last message, `qpk approve: ...`.
+            steps = re.findall(r"`(qpk [^`]+)`", r.stderr.split("\nqpk approve: ")[0])
             assert steps == [f"qpk add --no-install path:{other}", "qpk lock", "qpk install"], r.stderr
             for step in steps:
                 t15l_run(project, known, *step.split()[1:])

@@ -298,8 +298,10 @@ def signed_release(folder: Path, key: Path, namespace: str = "qpk-release") -> P
 def refusal(work: Path, script: Path, release: Path, **env: str) -> str:
     """How an install of `release` ends. It never succeeds, and never leaves anything but its lock."""
     dest = work / "dest"
+    # The config folder is the one in HOME, where a test puts keys that must not count.
+    inherited = {name: value for name, value in os.environ.items() if name != "XDG_CONFIG_HOME"}
     r = subprocess.run(["/bin/sh", str(script), "--release-dir", str(release), "--version", "0.7.0", "--no-modify-path"],
-                       env={**os.environ, "HOME": str(work / "home"), "QPK_INSTALL_DIR": str(dest), **env},
+                       env={**inherited, "HOME": str(work / "home"), "QPK_INSTALL_DIR": str(dest), **env},
                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
     assert r.returncode == 1 and "Traceback" not in r.stderr, f"status {r.returncode}: {r.stderr}"
     left = {p.name for p in dest.iterdir()} - {".qpk-install.lock"} if dest.is_dir() else set()

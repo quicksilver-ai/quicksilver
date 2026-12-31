@@ -811,7 +811,7 @@ git_f "$R_ZON_ESC" add -A && git_f "$R_ZON_ESC" commit -qm "zon parent escape"
 rc_15a=0; out_15a="$(cd "$R_ZON_ESC" && "$QPK_BIN" publish --check 2>&1)" || rc_15a=$?
 if [ "$rc_15a" -ne 0 ] \
    && grep -Fq "build.zig.zon contains path escaping package directory ('../pkg-b')" <<< "$out_15a" \
-   && grep -Fq "NotStandalone" <<< "$out_15a" \
+   && [ "${out_15a##*$'\n'}" = "error: NotStandalone" ] \
    && assert_zero_tags "T15a zon ../ escape" "$R_ZON_ESC"; then
   pass "T15a standalone gate refuses ../ path in build.zig.zon"
 else
