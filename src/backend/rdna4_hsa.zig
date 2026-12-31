@@ -1504,6 +1504,8 @@ const Command = struct {
         }
         if (!c.not_terminal) return;
         if (c.stream.d.kfd) |kfd| kfd.markAbandonedUnfenced();
+        // The error text is kept per thread, and the completion thread may have found the timeout.
+        c.failure = c.reportNotTerminal();
         if (c.completed_fn) |f| f(c.completed_ctx, hal.CMD_STATUS_NOT_TERMINAL);
     }
 
@@ -5066,6 +5068,26 @@ const life = struct {
         }
     };
 
+    /// Handler of a command that must end without proof on the thread that gave it up.
+    const EndedHere = struct {
+        calls: std.atomic.Value(u32) = .init(0),
+        thread: std.atomic.Value(std.Thread.Id) = .init(0),
+        status: c_int = 0,
+        has_text: bool = false,
+        fn cb(raw: ?*anyopaque, status: c_int) callconv(.c) void {
+            const self: *EndedHere = @ptrCast(@alignCast(raw.?));
+            self.status = status;
+            self.has_text = std.mem.indexOf(u8, lastError(), "not proven done") != null;
+            self.thread.store(std.Thread.getCurrentId(), .release);
+            _ = self.calls.fetchAdd(1, .acq_rel);
+        }
+        fn expectOnce(self: *const EndedHere) !void {
+            try std.testing.expectEqual(@as(u32, 1), self.calls.load(.acquire));
+            try std.testing.expectEqual(std.Thread.getCurrentId(), self.thread.load(.acquire));
+            try std.testing.expectEqual(hal.CMD_STATUS_NOT_TERMINAL, self.status);
+        }
+    };
+
     fn commitWithHandler(stream: H, kern: H, fn_ptr: hal.CmdCompletedFn, ctx: *anyopaque) !H {
         const c = try cmdBegin(stream, false);
         errdefer cmdRelease(c);
@@ -5432,27 +5454,88 @@ test "rdna4_hsa command life L21: the caller and the completion thread share an 
 }
 
 test "rdna4_hsa command life L22: the handler of a command that was never committed runs on the releasing thread" {
-    const Rec = struct {
-        calls: std.atomic.Value(u32) = .init(0),
-        thread: std.atomic.Value(std.Thread.Id) = .init(0),
-        fn cb(raw: ?*anyopaque, _: c_int) callconv(.c) void {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            self.thread.store(std.Thread.getCurrentId(), .release);
-            _ = self.calls.fetchAdd(1, .acq_rel);
-        }
-    };
     // Either thread may find the timeout first, so one round proves little.
     for (0..20) |_| {
         var t: life.Aql = .{ .mock = life.stuck_signal };
         try t.init();
         defer t.deinit();
-        var rec: Rec = .{};
+        var here: life.EndedHere = .{};
         const c = try cmdBegin(t.stream, true);
-        try cmdAddCompletedHandler(c, Rec.cb, &rec);
+        try cmdAddCompletedHandler(c, life.EndedHere.cb, &here);
         try pm4EncodeDispatch(c, t.kern, 1);
         cmdRelease(c);
-        try std.testing.expectEqual(@as(u32, 1), rec.calls.load(.acquire));
-        try std.testing.expectEqual(std.Thread.getCurrentId(), rec.thread.load(.acquire));
+        try here.expectOnce();
+    }
+}
+
+test "rdna4_hsa command life L23: the handler of a failed commit without proof finds the error text on its thread" {
+    for (0..20) |_| {
+        var t: life.Aql = .{ .mock = life.stuck_signal };
+        try t.init();
+        defer t.deinit();
+        var here: life.EndedHere = .{};
+        const c = try cmdBegin(t.stream, true);
+        try cmdAddCompletedHandler(c, life.EndedHere.cb, &here);
+        try pm4EncodeDispatch(c, t.kern, 1);
+        encLaunchBlocks(c, .{ 0, 1, 1 }, .{ 32, 1, 1 });
+        hsa.clearError();
+        try cmdCommitAsync(c);
+        try here.expectOnce();
+        try std.testing.expect(here.has_text);
+        try std.testing.expectError(Error.InvalidShape, cmdWait(c, 0));
+    }
+}
+
+test "rdna4_hsa command life L24: a handler that releases an open command of its own stream ends it without proof and without a hang" {
+    const S = struct {
+        var caller: std.Thread.Id = 0;
+        var go: std.atomic.Value(bool) = .init(false);
+        /// Keeps the completion thread in its wait, so that the handler runs on the caller's thread,
+        /// which holds the submit lock of the open command.
+        fn onWait() void {
+            if (std.Thread.getCurrentId() == caller) return;
+            while (!go.load(.acquire)) std.atomic.spinLoopHint();
+        }
+        fn releaseRaw(raw: ?*anyopaque, _: c_int) callconv(.c) void {
+            const open: *H = @ptrCast(@alignCast(raw.?));
+            cmdRelease(open.*);
+        }
+        fn releaseCore(raw: ?*anyopaque, _: c_int) callconv(.c) void {
+            const cb: *life.encoder.CommandBuffer = @ptrCast(@alignCast(raw.?));
+            cb.release();
+        }
+    };
+    S.caller = std.Thread.getCurrentId();
+    for ([_]bool{ false, true }) |through_core| {
+        S.go.store(false, .release);
+        var t: life.Aql = .{ .mock = .{ .kernarg_size = 16, .on_wait = S.onWait } };
+        try t.init();
+        defer t.deinit();
+        defer S.go.store(true, .release);
+        const first = try cmdBegin(t.stream, false);
+        try pm4EncodeDispatch(first, t.kern, 1);
+        if (through_core) {
+            // The core holds one buffer for the open command.
+            var cb: life.encoder.CommandBuffer = undefined;
+            try cmdAddCompletedHandler(first, S.releaseCore, &cb);
+            try cmdCommitAsync(first);
+            cb = try t.core.begin(true);
+            try pm4EncodeDispatch(cb.raw.?, t.kern, 2);
+            _ = try cmdWait(first, 0);
+            try t.core.expectReserved();
+        } else {
+            var here: life.EndedHere = .{};
+            var open: H = undefined;
+            try cmdAddCompletedHandler(first, S.releaseRaw, @ptrCast(&open));
+            try cmdCommitAsync(first);
+            open = try cmdBegin(t.stream, true);
+            try cmdAddCompletedHandler(open, life.EndedHere.cb, &here);
+            try pm4EncodeDispatch(open, t.kern, 2);
+            _ = try cmdWait(first, 0);
+            try here.expectOnce();
+            try std.testing.expect(here.has_text);
+        }
+        try std.testing.expect(as(Device, t.dev).isLost());
     }
 }
 
