@@ -5041,7 +5041,7 @@ const life = struct {
         fn init(self: *Aql) !void {
             self.mock.reset();
             var info: hal.DeviceInfo = .{};
-            self.dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+            self.dev = try initWithRuntime(MockHsaState.runtime(), null, .{ .flags = hal.BACKEND_CONFIG_RDNA_TRANSPORT_AQL }, &info);
             as(Device, self.dev).dispatch_timeout_ns = 2 * std.time.ns_per_ms;
             self.stream = try streamCreate(self.dev);
             self.kern = (try kernelCompile(self.dev, .hsaco, "\x7fELF\x02\x01\x01\x40life", "k_life", .fast)).raw;
