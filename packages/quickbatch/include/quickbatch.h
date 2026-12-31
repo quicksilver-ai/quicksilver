@@ -387,6 +387,8 @@ QbScheduler* qb_scheduler_create(const QbSchedulerConfig* cfg);
 QbScheduler* qb_scheduler_create_with_ledger(const QbSchedulerConfig* cfg, QbLedger* ledger);
 void         qb_scheduler_destroy(QbScheduler* handle);
 
+// The answer for a request that would arrive now (`QbAdmissionVerdict`). It looks only at memory, not at free slots.
+// `QB_HOLD_FOR_MEMORY` is also the answer if the request fits, but an old request in the queue needs the memory.
 int32_t qb_scheduler_check_admission(
     const QbScheduler* handle,
     const int32_t* prompt_tokens,
@@ -398,8 +400,13 @@ int32_t qb_scheduler_check_admission(
 );
 
 int32_t qb_scheduler_submit(QbScheduler* handle, const QbSubmitRequest* req);
+// The first request of a planned prompt step has had its turn, so plan a step only to run it.
 int32_t qb_scheduler_plan_step(QbScheduler* handle, QbStepPlan* out_plan);
 
+// `ssm_handle` (here and in `qb_scheduler_commit_decode`) names your copy of the recurrent state after these tokens; 0 means
+// no copy. Keep the state behind a handle until a rollback goes back past it or the request ends. A rollback can return to
+// the last one at or before the end of the prompt at any time, so do not reuse that one earlier. As long as a prompt is
+// cached, a later request can get its handle too (`QbStepItem.ssm_checkpoint_handle`).
 int32_t qb_scheduler_commit_prefill(
     QbScheduler* handle,
     uint64_t slot_handle,

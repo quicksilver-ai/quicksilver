@@ -105,10 +105,14 @@ pub const Slot = struct {
     max_new_tokens: u32 = 0,
     cached_prefix_tokens: u32 = 0,
     shared_prefix_pages: u32 = 0,
+    /// The tokens before this position can be in the prefix cache, so `rollbackTo` refuses to go below it.
+    rollback_floor: u32 = 0,
     /// Per-holder radix pin handle owned by this slot (`Handle.invalid` when unpinned).
     prefix_pin: Handle = Handle.invalid,
     reserved_bytes: u64 = 0,
-    enqueued_step: u64 = 0,
+    /// The place of the request in the order of arrival, and the step in which it last went first (see `Scheduler.goesBefore`).
+    arrival: u64 = 0,
+    waiting_since_step: u64 = 0,
     /// When `Scheduler` admitted the request, and the memory of the whole request without credit for cached pages.
     admitted_step: u64 = 0,
     full_bytes: u64 = 0,
@@ -638,12 +642,17 @@ pub const SlotPool = struct {
 
     /// Roll back / truncate a slot's KV length, page table, token history, and SSM checkpoints
     /// via `Ledger.rewind` (which delegates to `restore_point.restorePoint` so KV and recurrent
-    /// state always land at the exact same position).
+    /// state always land at the exact same position). Below `Slot.rollback_floor` it changes nothing and
+    /// returns `Error.InvalidRollback`.
     pub fn rollbackTo(self: *SlotPool, handle: Handle, target_kv_len: u32) Error!RollbackResult {
         self.ledger.checkOwnerThread() catch return Error.WrongThread;
         const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase != .prefilling and s.phase != .decoding) return Error.InvalidTransition;
 
+        const checkpoints = self.ledger.seqRecurrentCheckpoints(s.seq) catch |err| return mapLedgerErr(err);
+        if (restore_point.restorePoint(self.cfg.state_kinds, target_kv_len, checkpoints).token_pos < s.rollback_floor) {
+            return Error.InvalidRollback;
+        }
         const rw = self.ledger.rewind(s.seq, target_kv_len) catch |err| return mapLedgerErr(err);
         const restored_pos = rw.new_len;
 
