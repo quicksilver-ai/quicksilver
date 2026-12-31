@@ -658,7 +658,6 @@ pub const quickserve = [_]root.Site{
     .{ .path = "packages/quickserve/src/recipes.zig", .decl = "yamlNodeToJsonValue" },
     .{ .path = "packages/quickserve/src/tokenizer.zig", .decl = "ChatTemplate.lastErrorAlloc" },
     .{ .path = "packages/quickserve/src/tokenizer.zig", .decl = "ChatTemplate.renderSpansAlloc" },
-    .{ .path = "packages/quickserve/src/tokenizer.zig", .decl = "Tokenizer.encodeAlloc" },
     .{ .path = "packages/quickserve/src/tokenizer.zig", .decl = "Tokenizer.encodeChatAlloc" },
     .{ .path = "packages/quickserve/src/tokenizer.zig", .decl = "Tokenizer.historyLen" },
     .{ .path = "packages/quickserve/src/tokenizer.zig", .decl = "Tokenizer.tokenBytesAlloc" },

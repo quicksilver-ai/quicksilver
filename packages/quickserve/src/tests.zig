@@ -1836,7 +1836,7 @@ test "http: max_connections returns 503, idle keep-alive and in-flight shutdown 
     }
 }
 
-test "tokenizer: encodeAlloc returns TokenizerOverflow cleanly without double-free" {
+test "tokenizer: encodePlainAlloc returns TokenizerOverflow cleanly without double-free" {
     const gpa = std.testing.allocator;
 
     var tok = makeMockTokenizer();
@@ -1846,7 +1846,7 @@ test "tokenizer: encodeAlloc returns TokenizerOverflow cleanly without double-fr
     defer gpa.free(oversized);
     @memset(oversized, 'a');
 
-    try std.testing.expectError(error.TokenizerOverflow, tok.encodeAlloc(gpa, oversized, qs.tokenizer.COMPLETIONS_ENCODE_OPTS));
+    try std.testing.expectError(error.TokenizerOverflow, tok.encodePlainAlloc(gpa, oversized, true));
 }
 
 test "stream_bridge: waitFinished gives the finish details" {
@@ -1876,16 +1876,17 @@ test "tokenizer: host owns encode policy (D5/D6), DecodeStream (P6), and EngineH
         }
     }
 
-    // D5/D6 explicit endpoint policies.
-    try std.testing.expect(qs.tokenizer.COMPLETIONS_ENCODE_OPTS.add_special_tokens);
-    try std.testing.expect(qs.tokenizer.COMPLETIONS_ENCODE_OPTS.encode_special_tokens);
-    try std.testing.expect(!qs.tokenizer.CHAT_ENCODE_OPTS.add_special_tokens);
-    try std.testing.expect(!qs.tokenizer.CHAT_ENCODE_OPTS.encode_special_tokens);
+    // Single-owner prompt encoder invariant: flat encodeAlloc and CHAT_ENCODE_OPTS are not public.
+    comptime {
+        if (@hasDecl(qs.tokenizer, "CHAT_ENCODE_OPTS") or @hasDecl(qs.Tokenizer, "encodeAlloc")) {
+            @compileError("CHAT_ENCODE_OPTS and flat Tokenizer.encodeAlloc must not be public outside tokenizer.zig");
+        }
+    }
 
     var tok = makeMockTokenizer();
     defer tok.deinit();
 
-    const ids = try tok.encodeAlloc(gpa, "Hi", qs.tokenizer.COMPLETIONS_ENCODE_OPTS);
+    const ids = try tok.encodePlainAlloc(gpa, "Hi", true);
     defer gpa.free(ids);
     try std.testing.expectEqualSlices(u32, &.{ 'H', 'i' }, ids);
 

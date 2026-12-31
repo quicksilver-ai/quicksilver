@@ -769,9 +769,8 @@ pub fn prepareChatWithClock(
     const t_after_template = clock.nowNs(io);
 
     // Encode rendered chat prompt with explicit D5/D6 policy + Origin enforcement (#1617):
-    // add_special_tokens=false (prevent double-BOS), encode_special_tokens=false (recognize
-    // control tokens ONLY in `.template`-origin spans; untrusted input encodes as plain text).
-    const prompt_tokens = tok.encodeChatAlloc(arena, &rendered_chat, tokenizer.CHAT_ENCODE_OPTS) catch |err| {
+    // control tokens are recognized ONLY in `.template`-origin spans; untrusted input encodes as plain text.
+    const prompt_tokens = tok.encodeChatAlloc(arena, &rendered_chat) catch |err| {
         return .{ .err = switch (err) {
             error.OutOfMemory => .{
                 .status = .internal_server_error,
@@ -900,7 +899,7 @@ pub fn handleChatCompletions(
             });
             return;
         };
-        const opener_text = (tokenizer.forcedToolOpenerAlloc(arena, src_bytes, ft) catch {
+        const opener_spans = (tokenizer.forcedToolOpenerSpansAlloc(arena, src_bytes, ft) catch {
             openai.respondError(req, arena, .{
                 .status = .internal_server_error,
                 .message = "out of memory building forced tool opener",
@@ -927,7 +926,8 @@ pub fn handleChatCompletions(
             });
             return;
         }
-        const opener_ids = tok.encodeAlloc(arena, opener_text, tokenizer.CHAT_ENCODE_OPTS) catch |err| {
+        const rendered_opener: tokenizer.RenderedChat = .{ .spans = opener_spans };
+        const opener_ids = tok.encodeChatAlloc(arena, &rendered_opener) catch |err| {
             if (err == error.OutOfMemory) {
                 openai.respondError(req, arena, .{
                     .status = .internal_server_error,

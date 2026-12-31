@@ -24,18 +24,10 @@ const Allocator = std.mem.Allocator;
 
 pub const EncodeOptions = qt.EncodeOptions;
 
-/// Explicit encoding policy for `POST /v1/completions` (D5/D6):
-/// - `add_special_tokens = true`: follow `tokenizer.json`'s post-processor (e.g. BOS).
-/// - `encode_special_tokens = true`: raw user prompt text cannot inject control token IDs.
-pub const COMPLETIONS_ENCODE_OPTS: EncodeOptions = .{
-    .add_special_tokens = true,
-    .encode_special_tokens = true,
-};
-
-/// Explicit encoding policy for `POST /v1/chat/completions` after template rendering (D5/D6):
+/// Private encoding policy for `encodeChatAlloc` (D5/D6, #1617):
 /// - `add_special_tokens = false`: template already emitted exact BOS (prevents double-BOS).
-/// - `encode_special_tokens = false`: recognize template-emitted control tokens as special IDs.
-pub const CHAT_ENCODE_OPTS: EncodeOptions = .{
+/// - `encode_special_tokens = false`: recognize control tokens ONLY in `.template`-origin spans.
+const CHAT_ENCODE_OPTS: EncodeOptions = .{
     .add_special_tokens = false,
     .encode_special_tokens = false,
 };
@@ -197,12 +189,18 @@ pub const Tokenizer = union(enum) {
         };
     }
 
-    pub fn encodeAlloc(
+    /// Encode raw untrusted request text as plain text (`encode_special_tokens = true`),
+    /// never recognizing control tokens inside request bytes.
+    pub fn encodePlainAlloc(
         self: *const Tokenizer,
         allocator: Allocator,
         text: []const u8,
-        opts: EncodeOptions,
+        add_special_tokens: bool,
     ) TokenizerError![]u32 {
+        const opts: EncodeOptions = .{
+            .add_special_tokens = add_special_tokens,
+            .encode_special_tokens = true,
+        };
         return switch (self.*) {
             .quicktok => |q| q.tok.encodeAlloc(allocator, text, opts) catch |err| switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
@@ -212,17 +210,16 @@ pub const Tokenizer = union(enum) {
         };
     }
 
-    /// Encode a rendered chat prompt preserving `Origin` spans on the `quicktok` path so
-    /// untrusted request text cannot inject special/control token IDs (#1617).
+    /// Encode origin-tagged chat or tool-opener spans (`RenderedChat`) on the `quicktok` path so
+    /// control tokens are recognized ONLY in `.template`-origin spans (#1617).
     pub fn encodeChatAlloc(
         self: *const Tokenizer,
         allocator: Allocator,
         rendered: *const RenderedChat,
-        opts: EncodeOptions,
     ) TokenizerError![]u32 {
         return switch (self.*) {
             .quicktok => |q| switch (rendered.*) {
-                .spans => |*s| q.tok.encodeSpansAlloc(allocator, s, opts) catch |err| switch (err) {
+                .spans => |*s| q.tok.encodeSpansAlloc(allocator, s, CHAT_ENCODE_OPTS) catch |err| switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
                     else => |e| mapQuicktokErr(e),
                 },
@@ -230,7 +227,7 @@ pub const Tokenizer = union(enum) {
                 // spans; refuse flat `.text` fail-closed so no caller can silently bypass #1617.
                 .text => error.InvalidArg,
             },
-            .mock => |m| m.encode_fn(m.ctx, allocator, rendered.bytes(), opts),
+            .mock => |m| m.encode_fn(m.ctx, allocator, rendered.bytes(), CHAT_ENCODE_OPTS),
         };
     }
 
@@ -302,7 +299,7 @@ pub const unsentContent = qt.unsentContent;
 pub const streamShouldBufferForTools = qt.streamShouldBufferForTools;
 pub const toolCallFinishReason = qt.toolCallFinishReason;
 pub const shouldParseToolCalls = qt.shouldParseToolCalls;
-pub const forcedToolOpenerAlloc = qt.forcedToolOpenerAlloc;
+pub const forcedToolOpenerSpansAlloc = qt.forcedToolOpenerSpansAlloc;
 
 pub const validateTemplateKwargs = qt.validateTemplateKwargs;
 pub const validateTools = qt.validateTools;
@@ -669,4 +666,31 @@ pub fn formatOpenModelDirErrorAlloc(
         "qsrv: failed to open tokenizer from '{s}' ({s}): {s}",
         .{ model_dir, @errorName(err), detail },
     );
+}
+
+test "error-path: Tokenizer.encodePlainAlloc" {
+    const qsgate = @import("qsgate");
+    const Mock = struct {
+        fn encode(_: ?*anyopaque, a: Allocator, text: []const u8, opts: EncodeOptions) TokenizerError![]u32 {
+            if (!opts.encode_special_tokens) return error.InvalidArg;
+            const out = try a.alloc(u32, text.len);
+            for (text, 0..) |b, i| out[i] = b;
+            return out;
+        }
+        fn tokenBytes(_: ?*anyopaque, _: u32) ?[]const u8 {
+            return null;
+        }
+    };
+    const tok: Tokenizer = .{ .mock = .{
+        .encode_fn = Mock.encode,
+        .token_bytes_fn = Mock.tokenBytes,
+    } };
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, t: *const Tokenizer) !void {
+            const ids = try t.encodePlainAlloc(a, "hi", true);
+            defer a.free(ids);
+            try std.testing.expectEqualSlices(u32, &.{ 'h', 'i' }, ids);
+        }
+    }.body, .{&tok});
+    try std.testing.expect(runs >= 2);
 }
