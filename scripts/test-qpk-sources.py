@@ -1173,7 +1173,22 @@ sys.exit(rc)
                 self.assertIn("because another package needs it", r.stderr)
                 self.assertIn(f"  qpk {command} <owner>/<repo>\n", r.stderr)
                 self.assertEqual(self.manifest.read_bytes(), before)
+        for command in ("lock", "update", "remove"):
+            with self.subTest(command=command):
+                self.assertIn("'child' is here only because another package needs it", self.call(command, "child", reject=True).stderr)
+                self.assertNotIn("another package needs it", self.call(command, "nothing", reject=True).stderr)
+                self.assertEqual(self.manifest.read_bytes(), before)
         self.assertEqual(asked, [])
+
+    def test_version_of_a_short_name(self):
+        """`--version` replaces the range that qpk has for the short name. The user gave no other version."""
+        self.call("add", "qsrv", "--version", "^0.0.7", "--no-install")
+        text = self.manifest.read_text()
+        self.assertRegex(text, r'version: "?\^0\.0\.7"?\n')
+        self.assertNotIn("rev:", text)
+        r = self.call("add", "quickdevice", "--version", "^0.0.7", "--no-install", reject=True)
+        self.assertIn("'quickdevice' has no versions of its own", r.stderr)
+        self.assertEqual(self.manifest.read_text(), text)
 
     def test_a_slot_name_is_not_a_plain_name(self):
         """Two packages need different `child` packages, so one gets a name with a suffix."""

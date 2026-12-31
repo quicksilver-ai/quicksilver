@@ -661,8 +661,9 @@ const rows = [_]Row{
     },
     .{
         .names = &.{"UnsignedTag"},
-        .what = "the tag of this version has no signature, or GitHub could not confirm it",
-        .tip = "let git sign tags with a key that your GitHub account has as a signing key, then make the tag again",
+        .what = "the tag of this version has no signature, or GitHub does not accept it",
+        .tip = "let git sign tags with a key that your GitHub account has as a signing key, remove the old tag " ++
+            "(`git tag -d <tag>`, and `git push <remote> :refs/tags/<tag>` if it is there too), then publish again",
     },
     .{
         .names = &.{ "InvalidAsset", "InvalidChecksums" },
