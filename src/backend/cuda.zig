@@ -2034,14 +2034,14 @@ const FakeDriver = struct {
         return 0;
     }
     fn memFree(_: u64) callconv(.c) c_int { device_frees += 1; device_live -= 1; return 0; }
-    fn memHostAlloc(out: *?*anyopaque, _: usize, _: u32) callconv(.c) c_int {
+    fn memHostAlloc(out: *?*anyopaque, bytes: usize, _: u32) callconv(.c) c_int {
         if (shouldInjectFault()) return 2;
-        out.* = &pinned_token;
+        out.* = std.c.malloc(bytes) orelse return 2;
         host_allocs += 1;
         pinned_live += 1;
         return 0;
     }
-    fn memFreeHost(_: *anyopaque) callconv(.c) c_int { host_frees += 1; pinned_live -= 1; return 0; }
+    fn memFreeHost(ptr: *anyopaque) callconv(.c) c_int { std.c.free(ptr); host_frees += 1; pinned_live -= 1; return 0; }
     fn memHostRegister(_: *anyopaque, _: usize, _: u32) callconv(.c) c_int {
         if (shouldInjectFault()) return 2;
         host_registers += 1;
@@ -3820,7 +3820,8 @@ pub const test_driver = if (builtin.is_test) struct {
         FakeDriver.fault_calls.store(0, .release);
     }
 
-    pub fn faultCount() u32 {
+    /// How many calls that can be made to fail ran since `setFailAtCall`.
+    pub fn countedCalls() u32 {
         return FakeDriver.fault_calls.load(.acquire);
     }
 
