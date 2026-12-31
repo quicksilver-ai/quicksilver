@@ -27,16 +27,22 @@ const Vendor = prof.Vendor;
 const Arch = prof.Arch;
 const Os = prof.Os;
 
+/// Where the caller found the user's device files. Neither field has a default, so a caller
+/// cannot load `./quickdevice.yaml` and silently miss the other two files (#2319).
+pub const OverlaySources = struct {
+    /// Home directory (`qsenv` `.home`) for `~/.quickdevice/device.yaml`.
+    home: ?[]const u8,
+    /// Environment overlay path (`qsenv` `.quickdevice_file`).
+    env_file: ?[]const u8,
+};
+
 pub const ProbeOptions = struct {
     /// On macOS, whether to invoke `MTLCreateSystemDefaultDevice()` via `qd_observe`.
     /// Headless unit tests set this to `false`.
     query_metal: bool = true,
-    /// Whether to apply declared overlays (`~/.quickdevice/device.yaml`, `./quickdevice.yaml`, `QUICKDEVICE_FILE`).
-    load_overlays: bool = true,
-    /// Optional home directory resolved once by the caller (`qsenv` `.home`) for `~/.quickdevice/device.yaml`.
-    home: ?[]const u8 = null,
-    /// Optional environment overlay path resolved once by the caller (`qsenv` `.quickdevice_file`).
-    overlay_path: ?[]const u8 = null,
+    /// Applies `~/.quickdevice/device.yaml`, `./quickdevice.yaml` and `QUICKDEVICE_FILE`;
+    /// `null` reads the hardware only.
+    overlays: ?OverlaySources,
     /// Optional explicit declared YAML path overlaid last (highest priority).
     explicit_overlay_path: ?[]const u8 = null,
     /// Optional out-parameter recording the failing overlay origin and path on probe error.
@@ -2316,12 +2322,12 @@ fn applyOverlaysToProfile(
     // In merge order: a later file wins.
     var slots = [_]Slot{ .{ .source = .user }, .{ .source = .project }, .{ .source = .environment }, .{ .source = .explicit } };
 
-    const user_path: ?[]u8 = if (options.load_overlays) try userOverlayPath(allocator, options.home) else null;
+    const user_path: ?[]u8 = if (options.overlays) |src| try userOverlayPath(allocator, src.home) else null;
     defer if (user_path) |p| allocator.free(p);
-    if (options.load_overlays) {
+    if (options.overlays) |src| {
         slots[0].path = user_path;
         slots[1].path = project_overlay_name;
-        if (options.overlay_path) |env_path| {
+        if (src.env_file) |env_path| {
             const trimmed = std.mem.trim(u8, env_path, " \t\r\n");
             if (trimmed.len > 0) slots[2].path = trimmed;
             // Check `QUICKDEVICE_FILE` leaf name BEFORE loading any overlay (#366/#687 Nit 3) so
