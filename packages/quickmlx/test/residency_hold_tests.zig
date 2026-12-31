@@ -1559,6 +1559,169 @@ test "residency #1667: the commit rule counts an array's data_size, as stock's s
     try std.testing.expectEqual(@as(u64, 30), try sa.runtimeNoteBindAndMarkUsedOpenStream0(rt, wide));
 }
 
+test "residency #2343: a writable host view waits for the GPU work that uses the array and never refuses (time-limited)" {
+    FakeBackend.reset();
+    quickmlx.mlx.shutdown();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+    defer quickmlx.mlx.shutdown();
+    defer FakeBackend.g_handler_status.store(0, .release);
+
+    const m = quickmlx.mlx;
+    const sa = m.slice_a_test;
+    const rt = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    const vals = [_]f32{ 3.0, 4.0 };
+    const arr = m.mlx_array_new_data(&vals, &[_]c_int{2}, 1, .float32);
+    try std.testing.expect(arr.ctx != null);
+    defer _ = m.mlx_array_free(arr);
+
+    const View = struct {
+        arr: m.mlx_array,
+        done: std.atomic.Value(bool) = .init(false),
+        ok: bool = false,
+        fn read(a: m.mlx_array) bool {
+            const p: [*]const f32 = @ptrCast(@alignCast(m.mlx_array_data_raw(a) orelse return false));
+            return p[0] == 3.0 and p[1] == 4.0;
+        }
+        fn run(self: *@This()) void {
+            self.ok = read(self.arr);
+            self.done.store(true, .release);
+        }
+    };
+
+    // 1. The view waits for epoch 1. Meanwhile this thread encodes epoch 2, which reads the array too and stays open.
+    FakeBackend.g_wait_delay_us.store(300_000, .release);
+    _ = try sa.runtimeOpenStream0Unflushed(rt);
+    try sa.runtimeUseOpenStream0(rt, arr);
+    {
+        var view: View = .{ .arr = arr };
+        const t = try std.Thread.spawn(.{}, View.run, .{&view});
+        var i: usize = 0;
+        while (i < HANG_LIMIT_S * 1000 and m.streamSubmittedEpochForTest() == 0) : (i += 1) _ = usleep(1_000);
+        const encoded = sa.runtimeOpenStream0Unflushed(rt);
+        const used = sa.runtimeUseOpenStream0(rt, arr);
+        const waited = !view.done.load(.acquire);
+        t.join();
+        try std.testing.expectEqual(@as(u64, 2), try encoded);
+        try used;
+        try std.testing.expect(waited);
+        try std.testing.expect(view.ok);
+        try std.testing.expect(sa.handledThrough(&rt.streams[0]) >= 1);
+        try std.testing.expectEqual(@as(u64, 1), m.streamSubmittedEpochForTest());
+    }
+    FakeBackend.g_wait_delay_us.store(0, .release);
+    try sa.runtimeFlushStream0(rt);
+    try sa.runtimeSyncAll(rt);
+
+    // 2. Another thread's native session uses the array: the view waits until the session has ended.
+    {
+        var ds = m.NativeDirectSession.init();
+        defer ds.deinit();
+        try ds.begin(null);
+        try sa.runtimeUseOpenStream0(rt, arr);
+        // The caller's own session cannot end while it waits.
+        try std.testing.expect(m.mlx_array_data_raw(arr) == null);
+        var view: View = .{ .arr = arr };
+        const t = try std.Thread.spawn(.{}, View.run, .{&view});
+        _ = usleep(20_000);
+        const waited = !view.done.load(.acquire);
+        const committed = ds.commitAsync();
+        t.join();
+        _ = try committed;
+        try std.testing.expect(waited);
+        try std.testing.expect(view.ok);
+    }
+
+    // 3. A command buffer outside the stream has a hold on the array, but no epoch.
+    {
+        const hold = sa.arrayOwnerHold(arr).?;
+        const ctx = try m.getContext();
+        FakeBackend.g_wait_delay_us.store(50_000, .release);
+        defer FakeBackend.g_wait_delay_us.store(0, .release);
+        var cb = try ctx.beginCommandBuffer(true);
+        defer cb.release();
+        try cb.addHold(hold);
+        try cb.commitAsync();
+        try std.testing.expectEqual(@as(u32, 1), hold.gpuCount());
+        try runBounded(View.read, .{arr});
+        try std.testing.expectEqual(@as(u32, 0), hold.gpuCount());
+    }
+
+    // 3b. The same while another thread keeps the array in use on the stream: only the outside command buffer counts.
+    {
+        const Busy = struct {
+            fn run(r: *sa.TestRuntime, a: m.mlx_array, stop: *std.atomic.Value(bool), ok: *bool) void {
+                while (!stop.load(.acquire)) {
+                    _ = sa.runtimeOpenStream0Unflushed(r) catch return;
+                    sa.runtimeUseOpenStream0(r, a) catch return;
+                    sa.runtimeFlushStream0(r) catch return;
+                }
+                ok.* = true;
+            }
+        };
+        // The hold of a committed outside command buffer that ends only when this test says so.
+        const hold = sa.arrayOwnerHold(arr).?;
+        hold.acquireOpen();
+        hold.promoteOpenToGpu();
+        FakeBackend.g_wait_delay_us.store(5_000, .release);
+        defer FakeBackend.g_wait_delay_us.store(0, .release);
+        var stop: std.atomic.Value(bool) = .init(false);
+        var busy_ok = false;
+        var view: View = .{ .arr = arr };
+        const busy = try std.Thread.spawn(.{}, Busy.run, .{ rt, arr, &stop, &busy_ok });
+        const t = std.Thread.spawn(.{}, View.run, .{&view}) catch |e| {
+            stop.store(true, .release);
+            busy.join();
+            return e;
+        };
+        // Long enough for the view to get past the stream's work that it waits for.
+        _ = usleep(300_000);
+        const waited = !view.done.load(.acquire);
+        _ = hold.releaseGpu();
+        hold.ctx.notifyDrops();
+        var i: usize = 0;
+        while (i < 5_000 and !view.done.load(.acquire)) : (i += 1) _ = usleep(1_000);
+        const ended = view.done.load(.acquire);
+        stop.store(true, .release);
+        busy.join();
+        t.join();
+        try std.testing.expect(waited);
+        try std.testing.expect(ended);
+        try std.testing.expect(view.ok);
+        try std.testing.expect(busy_ok);
+        try sa.runtimeSyncAll(rt);
+    }
+
+    // 3c. Nothing waits for an outside command buffer that is not committed.
+    {
+        const hold = sa.arrayOwnerHold(arr).?;
+        const ctx = try m.getContext();
+        var view: View = .{ .arr = arr };
+        var cb = try ctx.beginCommandBuffer(true);
+        errdefer cb.release();
+        try cb.addHold(hold);
+        const opened = hold.openCount();
+        const t = try std.Thread.spawn(.{}, View.run, .{&view});
+        var i: usize = 0;
+        while (i < 5_000 and !view.done.load(.acquire)) : (i += 1) _ = usleep(1_000);
+        const ended = view.done.load(.acquire);
+        // Ends a view that did wait for this command buffer, so that the test fails and does not hang.
+        cb.release();
+        hold.ctx.notifyDrops();
+        t.join();
+        try std.testing.expectEqual(@as(u32, 1), opened);
+        try std.testing.expect(ended);
+        try std.testing.expect(view.ok);
+    }
+
+    // 4. A failed reader did not change the array, so the view still works.
+    FakeBackend.g_handler_status.store(-1, .release);
+    _ = try sa.runtimeOpenStream0Unflushed(rt);
+    try sa.runtimeUseOpenStream0(rt, arr);
+    try runBounded(View.read, .{arr});
+    try std.testing.expect(sa.isFailed(&rt.streams[0], m.streamSubmittedEpochForTest()));
+}
+
 test "residency #1317 D7: waitForEpoch on saved runtime-1 tokens returns at once on runtime 2 (time-limited)" {
     FakeBackend.reset();
     quickmlx.mlx.shutdown();
