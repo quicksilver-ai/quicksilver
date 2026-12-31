@@ -753,7 +753,7 @@ QS_KERNEL qs_rdna_hint_moe_group_any(
     }
 }
 
-#define QS_DEFINE_MOE_WMMA_KERNELS(BITS, SUFFIX, BM) \
+#define QS_DEFINE_MOE_WMMA_GU_KERNEL(BITS, SUFFIX, BM) \
 QS_KERNEL qs_rdna_hint_moe_gu_wmma_b##BITS##SUFFIX( \
     QS_BUF_IN(qs_i8, x_q, 0), \
     QS_BUF_IN(float, x_s, 1), \
@@ -768,7 +768,9 @@ QS_KERNEL qs_rdna_hint_moe_gu_wmma_b##BITS##SUFFIX( \
     QS_METAL_TG1_TID_ATTRS \
 ) { \
     qs_rdna_moe_wmma::moe_wmma_i8_body<BITS##u, true, BM##u>(x_q, x_s, w_q, w_ms, w_s, tile_count, tiles, slot_tok, (QS_GLOBAL_CONST_PTR(float))0, y_out, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
-} \
+}
+
+#define QS_DEFINE_MOE_WMMA_DN_KERNEL(BITS, SUFFIX, BM) \
 QS_KERNEL qs_rdna_hint_moe_dn_wmma_b##BITS##SUFFIX( \
     QS_BUF_IN(qs_i8, x_q, 0), \
     QS_BUF_IN(float, x_s, 1), \
@@ -785,19 +787,20 @@ QS_KERNEL qs_rdna_hint_moe_dn_wmma_b##BITS##SUFFIX( \
     qs_rdna_moe_wmma::moe_wmma_i8_body<BITS##u, false, BM##u>(x_q, x_s, w_q, w_ms, w_s, tile_count, tiles, (QS_GLOBAL_CONST_PTR(qs_u32))0, slot_w, y_out, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
 }
 
+#define QS_DEFINE_MOE_WMMA_KERNELS(BITS, SUFFIX, BM) \
+QS_DEFINE_MOE_WMMA_GU_KERNEL(BITS, SUFFIX, BM) \
+QS_DEFINE_MOE_WMMA_DN_KERNEL(BITS, SUFFIX, BM)
+
 QS_DEFINE_MOE_WMMA_KERNELS(2, _i8_k256, 16)
 QS_DEFINE_MOE_WMMA_KERNELS(3, _i8_k256, 16)
 QS_DEFINE_MOE_WMMA_KERNELS(4, _i8_k256, 16)
 QS_DEFINE_MOE_WMMA_KERNELS(5, _i8_k256, 16)
 QS_DEFINE_MOE_WMMA_KERNELS(6, _i8_k256, 16)
 QS_DEFINE_MOE_WMMA_KERNELS(8, _i8_k256, 16)
-QS_DEFINE_MOE_WMMA_KERNELS(2, _i8_t32_k256, 32)
-QS_DEFINE_MOE_WMMA_KERNELS(3, _i8_t32_k256, 32)
-QS_DEFINE_MOE_WMMA_KERNELS(4, _i8_t32_k256, 32)
-QS_DEFINE_MOE_WMMA_KERNELS(5, _i8_t32_k256, 32)
-QS_DEFINE_MOE_WMMA_KERNELS(6, _i8_t32_k256, 32)
-QS_DEFINE_MOE_WMMA_KERNELS(8, _i8_t32_k256, 32)
+QS_DEFINE_MOE_WMMA_GU_KERNEL(4, _i8_t32_k256, 32)
 #undef QS_DEFINE_MOE_WMMA_KERNELS
+#undef QS_DEFINE_MOE_WMMA_DN_KERNEL
+#undef QS_DEFINE_MOE_WMMA_GU_KERNEL
 
 #define QS_DEFINE_MOE_WMMA_T64_N128(BITS) \
 QS_KERNEL qs_rdna_hint_moe_gu_wmma_b##BITS##_i8_t64_n128_k128( \
@@ -854,7 +857,7 @@ QS_DEFINE_MOE_WMMA_T64_N128(6)
 QS_DEFINE_MOE_WMMA_T64_N128(8)
 #undef QS_DEFINE_MOE_WMMA_T64_N128
 
-#define QS_DEFINE_MOE_WMMA_T128_N128(BITS) \
+#define QS_DEFINE_MOE_WMMA_GU_T128_N128(BITS) \
 QS_KERNEL qs_rdna_hint_moe_gu_wmma_b##BITS##_i8_t128_n128_k64( \
     QS_BUF_IN(qs_i8, x_q, 0), \
     QS_BUF_IN(float, x_s, 1), \
@@ -869,22 +872,9 @@ QS_KERNEL qs_rdna_hint_moe_gu_wmma_b##BITS##_i8_t128_n128_k64( \
     QS_METAL_TG1_TID_ATTRS \
 ) { \
     qs_rdna_moe_wmma::moe_wmma_t128_n128_k64_body<BITS##u, true, false>(x_q, x_s, w_q, w_ms, w_s, tile_count, tiles, slot_tok, (QS_GLOBAL_CONST_PTR(float))0, y_out, (QS_GLOBAL_PTR(__fp16))0, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
-} \
-QS_KERNEL qs_rdna_hint_moe_dn_wmma_b##BITS##_i8_t128_n128_k64( \
-    QS_BUF_IN(qs_i8, x_q, 0), \
-    QS_BUF_IN(float, x_s, 1), \
-    QS_BUF_IN(qs_u8, w_q, 2), \
-    QS_BUF_IN(qs_u8, w_ms, 3), \
-    QS_BUF_IN(float, w_s, 4), \
-    QS_BUF_IN(qs_u32, tile_count, 5), \
-    QS_BUF_IN(qs_u32, tiles, 6), \
-    QS_BUF_IN(float, slot_w, 7), \
-    QS_BUF_OUT(float, y_out, 8), \
-    QS_PARAM(QsRdnaHintMoeWmmaParams, p, 9) \
-    QS_METAL_TG1_TID_ATTRS \
-) { \
-    qs_rdna_moe_wmma::moe_wmma_t128_n128_k64_body<BITS##u, false, false>(x_q, x_s, w_q, w_ms, w_s, tile_count, tiles, (QS_GLOBAL_CONST_PTR(qs_u32))0, slot_w, y_out, (QS_GLOBAL_PTR(__fp16))0, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
-} \
+}
+
+#define QS_DEFINE_MOE_WMMA_DN_Y16_T128_N128(BITS) \
 QS_KERNEL qs_rdna_hint_moe_dn_wmma_b##BITS##_y16_t128_n128_k64( \
     QS_BUF_IN(qs_i8, x_q, 0), \
     QS_BUF_IN(float, x_s, 1), \
@@ -901,12 +891,10 @@ QS_KERNEL qs_rdna_hint_moe_dn_wmma_b##BITS##_y16_t128_n128_k64( \
     qs_rdna_moe_wmma::moe_wmma_t128_n128_k64_body<BITS##u, false, true>(x_q, x_s, w_q, w_ms, w_s, tile_count, tiles, (QS_GLOBAL_CONST_PTR(qs_u32))0, slot_w, (QS_GLOBAL_PTR(float))0, y_out_f16, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
 }
 
-QS_DEFINE_MOE_WMMA_T128_N128(2)
-QS_DEFINE_MOE_WMMA_T128_N128(3)
-QS_DEFINE_MOE_WMMA_T128_N128(4)
-QS_DEFINE_MOE_WMMA_T128_N128(5)
-QS_DEFINE_MOE_WMMA_T128_N128(6)
-QS_DEFINE_MOE_WMMA_T128_N128(8)
-#undef QS_DEFINE_MOE_WMMA_T128_N128
+QS_DEFINE_MOE_WMMA_GU_T128_N128(4)
+QS_DEFINE_MOE_WMMA_GU_T128_N128(8)
+QS_DEFINE_MOE_WMMA_DN_Y16_T128_N128(6)
+#undef QS_DEFINE_MOE_WMMA_DN_Y16_T128_N128
+#undef QS_DEFINE_MOE_WMMA_GU_T128_N128
 
 #endif // QS_RDNA_WMMA_I8

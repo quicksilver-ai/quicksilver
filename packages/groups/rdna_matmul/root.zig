@@ -158,8 +158,6 @@ pub const HintW256MatmulSpec = struct {
 /// Hand-written `gfx1151` wave-tile INT8 WMMA dense HINT2-8 kernels (`tg=256`, `BM=128, BN=128, BK=64`,
 /// 32 KiB double-buffered XOR-swizzled LDS -> 2 WGs/WGP, M2N L2/MALL swizzle, 0-ULP `I8-H256-B256F`).
 pub const HINT_W256_MATMUL_SPECS = [_]HintW256MatmulSpec{
-    .{ .entry = "qs_rdna_hint_gemm_wmma_b2_i8_w256", .bits = 2, .kernarg_bytes = 72, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_gemm_wmma_b2_i8_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_gemm_wmma_b2_i8_w256.s") },
-    .{ .entry = "qs_rdna_hint_gemm_wmma_b3_i8_w256", .bits = 3, .kernarg_bytes = 72, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_gemm_wmma_b3_i8_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_gemm_wmma_b3_i8_w256.s") },
     .{ .entry = "qs_rdna_hint_gemm_wmma_b4_i8_w256", .bits = 4, .kernarg_bytes = 72, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_gemm_wmma_b4_i8_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_gemm_wmma_b4_i8_w256.s") },
     .{ .entry = "qs_rdna_hint_gemm_wmma_b5_i8_w256", .bits = 5, .kernarg_bytes = 72, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_gemm_wmma_b5_i8_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_gemm_wmma_b5_i8_w256.s") },
     .{ .entry = "qs_rdna_hint_gemm_wmma_b6_i8_w256", .bits = 6, .kernarg_bytes = 72, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_gemm_wmma_b6_i8_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_gemm_wmma_b6_i8_w256.s") },

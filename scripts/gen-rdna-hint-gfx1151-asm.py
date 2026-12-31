@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Deterministic generator for hand-written gfx1151 (RDNA 3.5 / Strix Halo) ASM kernels:
-  - 6  Dense HINT2-8 INT8 WMMA wave-tile kernels (`packages/groups/rdna_matmul/kernels/gfx1151/`):
-       qs_rdna_hint_gemm_wmma_b{2,3,4,5,6,8}_i8_w256.s
-  - 18 MoE HINT2-8 INT8 WMMA wave-tile kernels (`packages/groups/rdna_moe/kernels/gfx1151/`):
-       qs_rdna_hint_moe_{gu,dn}_wmma_b{2,3,4,5,6,8}_i8_w256.s
+  - 12 Dense HINT4-8 INT8 WMMA wave-tile kernels (`packages/groups/rdna_matmul/kernels/gfx1151/`):
+       qs_rdna_hint_gemm_wmma_b{4,5,6,8}_i8_w256.s
+       qs_rdna_hint_gemm_wmma_b{4,5,6,8}_i8_n256.s
+       qs_rdna_hint_hc_up_mix_rn_b{4,5,6,8}_i8_w256.s
+       pf_gemm_bf16_ba_c2048.s
+  - 12 MoE HINT2-8 INT8 WMMA wave-tile kernels (`packages/groups/rdna_moe/kernels/gfx1151/`):
+       qs_rdna_hint_moe_gu_wmma_b{2,3,4,5,6,8}_i8_w256.s
        qs_rdna_hint_moe_dn_wmma_b{2,3,4,5,6,8}_y16_w256.s
   - 1  Fused GDN conv4+SiLU+scan+norm+gate kernel (`packages/groups/rdna_recurrent/kernels/gfx1151/`):
        pf_gdn_scan_h_hf_f32.s (verbatim HF-order f32-I/O port of pf_gdn_scan_h.s)
@@ -26,6 +29,7 @@ Design (Dense & MoE w256):
 """
 
 import argparse
+from fractions import Fraction
 import hashlib
 import math
 import os
@@ -68,11 +72,42 @@ def hex_to_f32(h):
     return struct.unpack("<f", struct.pack("<I", h))[0]
 
 
+def _round_fraction_to_f32(r):
+    """Exact single-rounding IEEE 754 binary32 round-to-nearest-even of a finite rational."""
+    if r == 0:
+        return 0.0
+    neg = r < 0
+    if neg:
+        r = -r
+    # Find floor(log2(r)) so 2**e <= r < 2**(e+1).
+    n, d = r.numerator, r.denominator
+    e = n.bit_length() - d.bit_length()
+    if (n << (-e) if e < 0 else n) < (d << e if e > 0 else d):
+        e -= 1
+    # Shift r so the 24-bit significand sits at integer units: scaled = r * 2**(23 - e).
+    # For subnormals (e < -126), fix shift at 149 (min subnormal = 2**-149).
+    shift = 23 - e if e >= -126 else 149
+    if shift >= 0:
+        sn, sd = n << shift, d
+    else:
+        sn, sd = n, d << (-shift)
+    q, rem = divmod(sn, sd)
+    twice_rem = rem << 1
+    if twice_rem > sd or (twice_rem == sd and (q & 1)):
+        q += 1
+    # q * 2**(-shift) is already an exact binary32 value (including overflow to inf if e > 127).
+    val = math.ldexp(float(q), -shift)
+    return f32(-val if neg else val)
+
+
 def fma_f32(a, b, c):
-    # Exact IEEE 754 binary32 FMA (Python 3.13 math.fma or exact float64->float32 since f32*f32+f32 fits in f64!)
+    # Exact IEEE 754 binary32 single-rounding FMA across all Python 3 versions:
+    # float64 does NOT hold every f32*f32+f32 without double-rounding, so when
+    # math.fma (Python 3.13+) is unavailable we compute the exact rational product+sum
+    # and round once to binary32.
     if hasattr(math, "fma"):
         return f32(math.fma(float(a), float(b), float(c)))
-    return f32(float(a) * float(b) + float(c))
+    return _round_fraction_to_f32(Fraction(a) * Fraction(b) + Fraction(c))
 
 
 def build_hint2_lut():
@@ -2470,7 +2505,7 @@ def main():
     ok = True
     shas = {}
 
-    for bits in (2, 3, 4, 5, 6, 8):
+    for bits in (4, 5, 6, 8):
         name, asm = gen_dense_w256(bits)
         rel = f"kernels/gfx1151/{name}.s"
         p = os.path.join(args.root, "packages/groups/rdna_matmul", rel)
@@ -2498,7 +2533,7 @@ def main():
     shas[("rdna_matmul", rel)] = (name, sha)
 
     for bits in (2, 3, 4, 5, 6, 8):
-        for kind in ("gu", "dn", "dn_y16"):
+        for kind in ("gu", "dn_y16"):
             name, asm = gen_moe_w256(bits, kind)
             rel = f"kernels/gfx1151/{name}.s"
             p = os.path.join(args.root, "packages/groups/rdna_moe", rel)

@@ -19,9 +19,6 @@
 // Launch geometry of a `BM x BN` tile: `tg_x = BM * BN / 32`, `grid_x = ceil(N / BN) * ceil(M / BM)`.
 //   - `*_i8`:           64x64, BK 64, 128 threads, 8.5 KiB LDS.
 //   - `*_i8_t128`:      128x128, BK 64, 512 threads, 17 KiB LDS; reads each weight and activation half as often.
-//   - `b4_i8_m128_k256`: 128x64, BK 256, 256 threads, 48.8 KiB LDS; HINT4 on `gfx1151` only. Loads of 64
-//     columns are 2x slower there when a row is a power of two long (1024 B for HINT4 with K = 2048).
-//     This tile reads whole 256-weight blocks. The other widths and `gfx1201` lose more by its large LDS.
 // AMDGPU compile requirement: `-fdenormal-fp-math=ieee` (`float_denorm_mode_16_64 == 3`).
 
 #include "qs_rdna_hint_wmma.h"
@@ -330,7 +327,6 @@ QS_DEFINE_WMMA_GEMM_KERNEL(qs_rdna_hint_gemm_wmma_b4_i8_t128, 4, 128, 128, 64)
 QS_DEFINE_WMMA_GEMM_KERNEL(qs_rdna_hint_gemm_wmma_b5_i8_t128, 5, 128, 128, 64)
 QS_DEFINE_WMMA_GEMM_KERNEL(qs_rdna_hint_gemm_wmma_b6_i8_t128, 6, 128, 128, 64)
 QS_DEFINE_WMMA_GEMM_KERNEL(qs_rdna_hint_gemm_wmma_b8_i8_t128, 8, 128, 128, 64)
-QS_DEFINE_WMMA_GEMM_KERNEL(qs_rdna_hint_gemm_wmma_b4_i8_m128_k256, 4, 128, 64, 256)
 #undef QS_DEFINE_WMMA_GEMM_KERNEL
 
 // ---------------------------------------------------------------------------

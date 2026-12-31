@@ -43,10 +43,10 @@ const HINT_ALL_KERNELS = [_][:0]const u8{
     "qs_rdna_hint_pack_lmh_s4_b6",             "qs_rdna_hint_lmh_draft_s4_m1",            "qs_rdna_hint_lmh_draft_s4_argmax_m1",
     "qs_rdna_hint_lmhead_argmax_b4",           "qs_rdna_hint_lmhead_argmax_b5",           "qs_rdna_hint_lmhead_argmax_b6",
     "qs_rdna_hint_lmhead_argmax_b8",           "qs_rdna_hint_lmhead_argmax_reduce",
-    // Dense WMMA + HC up-mix WMMA (17)
+    // Dense WMMA + HC up-mix WMMA (16)
     "qs_rdna_hint_gemm_wmma_b4_i8",            "qs_rdna_hint_gemm_wmma_b5_i8",            "qs_rdna_hint_gemm_wmma_b6_i8",
     "qs_rdna_hint_gemm_wmma_b8_i8",            "qs_rdna_hint_gemm_wmma_b4_i8_t128",       "qs_rdna_hint_gemm_wmma_b5_i8_t128",
-    "qs_rdna_hint_gemm_wmma_b6_i8_t128",       "qs_rdna_hint_gemm_wmma_b8_i8_t128",       "qs_rdna_hint_gemm_wmma_b4_i8_m128_k256",
+    "qs_rdna_hint_gemm_wmma_b6_i8_t128",       "qs_rdna_hint_gemm_wmma_b8_i8_t128",
     "qs_rdna_hint_hc_up_mix_b4_i8",            "qs_rdna_hint_hc_up_mix_b5_i8",            "qs_rdna_hint_hc_up_mix_b6_i8",
     "qs_rdna_hint_hc_up_mix_b8_i8",            "qs_rdna_hint_hc_up_mix_rn_b4_i8",         "qs_rdna_hint_hc_up_mix_rn_b5_i8",
     "qs_rdna_hint_hc_up_mix_rn_b6_i8",         "qs_rdna_hint_hc_up_mix_rn_b8_i8",
@@ -59,16 +59,13 @@ const HINT_ALL_KERNELS = [_][:0]const u8{
     "qs_rdna_hint_moe_gu_dedup_q8_b5_r4",      "qs_rdna_hint_moe_gu_dedup_q8_b6_r4",      "qs_rdna_hint_moe_gu_dedup_q8_b8_r4",
     "qs_rdna_hint_moe_dn_dedup_q8_b2_k32",     "qs_rdna_hint_moe_dn_dedup_q8_b3_k32",     "qs_rdna_hint_moe_dn_dedup_q8_b4_k32",
     "qs_rdna_hint_moe_dn_dedup_q8_b5_k32",     "qs_rdna_hint_moe_dn_dedup_q8_b6_k32",     "qs_rdna_hint_moe_dn_dedup_q8_b8_k32",
-    // MoE WMMA + group/tiles (62)
+    // MoE WMMA + group/tiles (36)
     "qs_rdna_hint_moe_tiles",                  "qs_rdna_hint_moe_group_any",
     "qs_rdna_hint_moe_gu_wmma_b2_i8_k256",     "qs_rdna_hint_moe_gu_wmma_b3_i8_k256",     "qs_rdna_hint_moe_gu_wmma_b4_i8_k256",
     "qs_rdna_hint_moe_gu_wmma_b5_i8_k256",     "qs_rdna_hint_moe_gu_wmma_b6_i8_k256",     "qs_rdna_hint_moe_gu_wmma_b8_i8_k256",
     "qs_rdna_hint_moe_dn_wmma_b2_i8_k256",     "qs_rdna_hint_moe_dn_wmma_b3_i8_k256",     "qs_rdna_hint_moe_dn_wmma_b4_i8_k256",
     "qs_rdna_hint_moe_dn_wmma_b5_i8_k256",     "qs_rdna_hint_moe_dn_wmma_b6_i8_k256",     "qs_rdna_hint_moe_dn_wmma_b8_i8_k256",
-    "qs_rdna_hint_moe_gu_wmma_b2_i8_t32_k256", "qs_rdna_hint_moe_gu_wmma_b3_i8_t32_k256", "qs_rdna_hint_moe_gu_wmma_b4_i8_t32_k256",
-    "qs_rdna_hint_moe_gu_wmma_b5_i8_t32_k256", "qs_rdna_hint_moe_gu_wmma_b6_i8_t32_k256", "qs_rdna_hint_moe_gu_wmma_b8_i8_t32_k256",
-    "qs_rdna_hint_moe_dn_wmma_b2_i8_t32_k256", "qs_rdna_hint_moe_dn_wmma_b3_i8_t32_k256", "qs_rdna_hint_moe_dn_wmma_b4_i8_t32_k256",
-    "qs_rdna_hint_moe_dn_wmma_b5_i8_t32_k256", "qs_rdna_hint_moe_dn_wmma_b6_i8_t32_k256", "qs_rdna_hint_moe_dn_wmma_b8_i8_t32_k256",
+    "qs_rdna_hint_moe_gu_wmma_b4_i8_t32_k256",
     "qs_rdna_hint_moe_gu_wmma_b2_i8_t64_n128_k128", "qs_rdna_hint_moe_gu_wmma_b3_i8_t64_n128_k128",
     "qs_rdna_hint_moe_gu_wmma_b4_i8_t64_n128_k128", "qs_rdna_hint_moe_gu_wmma_b5_i8_t64_n128_k128",
     "qs_rdna_hint_moe_gu_wmma_b6_i8_t64_n128_k128", "qs_rdna_hint_moe_gu_wmma_b8_i8_t64_n128_k128",
@@ -78,20 +75,13 @@ const HINT_ALL_KERNELS = [_][:0]const u8{
     "qs_rdna_hint_moe_dn_wmma_b2_y16_t64_n128_k128", "qs_rdna_hint_moe_dn_wmma_b3_y16_t64_n128_k128",
     "qs_rdna_hint_moe_dn_wmma_b4_y16_t64_n128_k128", "qs_rdna_hint_moe_dn_wmma_b5_y16_t64_n128_k128",
     "qs_rdna_hint_moe_dn_wmma_b6_y16_t64_n128_k128", "qs_rdna_hint_moe_dn_wmma_b8_y16_t64_n128_k128",
-    "qs_rdna_hint_moe_gu_wmma_b2_i8_t128_n128_k64", "qs_rdna_hint_moe_gu_wmma_b3_i8_t128_n128_k64",
-    "qs_rdna_hint_moe_gu_wmma_b4_i8_t128_n128_k64", "qs_rdna_hint_moe_gu_wmma_b5_i8_t128_n128_k64",
-    "qs_rdna_hint_moe_gu_wmma_b6_i8_t128_n128_k64", "qs_rdna_hint_moe_gu_wmma_b8_i8_t128_n128_k64",
-    "qs_rdna_hint_moe_dn_wmma_b2_i8_t128_n128_k64", "qs_rdna_hint_moe_dn_wmma_b3_i8_t128_n128_k64",
-    "qs_rdna_hint_moe_dn_wmma_b4_i8_t128_n128_k64", "qs_rdna_hint_moe_dn_wmma_b5_i8_t128_n128_k64",
-    "qs_rdna_hint_moe_dn_wmma_b6_i8_t128_n128_k64", "qs_rdna_hint_moe_dn_wmma_b8_i8_t128_n128_k64",
-    "qs_rdna_hint_moe_dn_wmma_b2_y16_t128_n128_k64", "qs_rdna_hint_moe_dn_wmma_b3_y16_t128_n128_k64",
-    "qs_rdna_hint_moe_dn_wmma_b4_y16_t128_n128_k64", "qs_rdna_hint_moe_dn_wmma_b5_y16_t128_n128_k64",
-    "qs_rdna_hint_moe_dn_wmma_b6_y16_t128_n128_k64", "qs_rdna_hint_moe_dn_wmma_b8_y16_t128_n128_k64",
+    "qs_rdna_hint_moe_gu_wmma_b4_i8_t128_n128_k64", "qs_rdna_hint_moe_gu_wmma_b8_i8_t128_n128_k64",
+    "qs_rdna_hint_moe_dn_wmma_b6_y16_t128_n128_k64",
     // HF GDN (5)
     "pf_gdn_scan_hf",                          "k_delta128_cb_hf",                        "k_delta128_b4_fast_hf",
     "pf_conv_c",                               "pf_gdn_scan_h_hf_f32",
-    // gfx1151 hand-written wave-tile `.s` dense, HC up-mix, BF16 BA & MoE kernels (33)
-    "qs_rdna_hint_gemm_wmma_b2_i8_w256",       "qs_rdna_hint_gemm_wmma_b3_i8_w256",       "qs_rdna_hint_gemm_wmma_b4_i8_w256",
+    // gfx1151 hand-written wave-tile `.s` dense, HC up-mix, BF16 BA & MoE kernels (25)
+    "qs_rdna_hint_gemm_wmma_b4_i8_w256",
     "qs_rdna_hint_gemm_wmma_b5_i8_w256",       "qs_rdna_hint_gemm_wmma_b6_i8_w256",       "qs_rdna_hint_gemm_wmma_b8_i8_w256",
     "qs_rdna_hint_gemm_wmma_b4_i8_n256",       "qs_rdna_hint_gemm_wmma_b5_i8_n256",       "qs_rdna_hint_gemm_wmma_b6_i8_n256",
     "qs_rdna_hint_gemm_wmma_b8_i8_n256",
@@ -99,8 +89,6 @@ const HINT_ALL_KERNELS = [_][:0]const u8{
     "qs_rdna_hint_hc_up_mix_rn_b8_i8_w256",    "pf_gemm_bf16_ba_c2048",
     "qs_rdna_hint_moe_gu_wmma_b2_i8_w256",     "qs_rdna_hint_moe_gu_wmma_b3_i8_w256",     "qs_rdna_hint_moe_gu_wmma_b4_i8_w256",
     "qs_rdna_hint_moe_gu_wmma_b5_i8_w256",     "qs_rdna_hint_moe_gu_wmma_b6_i8_w256",     "qs_rdna_hint_moe_gu_wmma_b8_i8_w256",
-    "qs_rdna_hint_moe_dn_wmma_b2_i8_w256",     "qs_rdna_hint_moe_dn_wmma_b3_i8_w256",     "qs_rdna_hint_moe_dn_wmma_b4_i8_w256",
-    "qs_rdna_hint_moe_dn_wmma_b5_i8_w256",     "qs_rdna_hint_moe_dn_wmma_b6_i8_w256",     "qs_rdna_hint_moe_dn_wmma_b8_i8_w256",
     "qs_rdna_hint_moe_dn_wmma_b2_y16_w256",    "qs_rdna_hint_moe_dn_wmma_b3_y16_w256",    "qs_rdna_hint_moe_dn_wmma_b4_y16_w256",
     "qs_rdna_hint_moe_dn_wmma_b5_y16_w256",    "qs_rdna_hint_moe_dn_wmma_b6_y16_w256",    "qs_rdna_hint_moe_dn_wmma_b8_y16_w256",
 };
@@ -309,7 +297,6 @@ const DenseTile = struct {
 const DENSE_TILES = [_]DenseTile{
     .{ .suffix = "", .bm = 64, .bn = 64 },
     .{ .suffix = "_t128", .bm = 128, .bn = 128 },
-    .{ .suffix = "_m128_k256", .bm = 128, .bn = 64, .only_bits = 4 },
 };
 
 /// Tile of a grouped MoE WMMA kernel: `bm` rows by `bn` columns, `threads` threads.
@@ -318,6 +305,12 @@ const MoeTile = struct {
     bm: usize,
     bn: usize,
     threads: u32 = 128,
+
+    fn has(self: MoeTile, is_gu: bool, bits: u8) bool {
+        if (std.mem.eql(u8, self.suffix, "_t32_k256")) return is_gu and bits == 4;
+        if (std.mem.eql(u8, self.suffix, "_t128_n128_k64")) return is_gu and (bits == 4 or bits == 8);
+        return true;
+    }
 
     fn maxTiles(self: MoeTile, n_experts: usize, n_slots: usize) usize {
         return n_experts + n_slots / self.bm;
@@ -2754,6 +2747,7 @@ fn testWmmaAll(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8, bu
                     }
                 }
                 for (MOE_TILES) |tile| {
+                    if (!tile.has(is_gu, bits)) continue;
                     var name_buf: [64]u8 = undefined;
                     const part = if (is_gu) "gu" else "dn";
                     const kname = try std.fmt.bufPrintSentinel(&name_buf, "qs_rdna_hint_moe_{s}_wmma_b{d}_i8{s}", .{ part, bits, tile.suffix }, 0);
@@ -3904,13 +3898,13 @@ fn testWave123PerfKernels(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []c
             }
             recordKernelVerified(kname);
 
-            // `moe_dn_wmma_b*_y16_{t64_n128_k128,t128_n128_k64}` == `@as(f16, @floatCast(f32_wmma))` 0-ULP!
+            // `moe_dn_wmma_b*_y16_t64_n128_k128` (all 6 widths) & `b6_y16_t128_n128_k64` == 0-ULP CPU ref!
             const n_slots: u32 = 8;
             var einfo = [_]u32{ 0, 4, 4, 4, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0 };
             var slot_w = [_]f32{ 0.25, 0.5, 0.125, 0.75, 0.3, 0.6, 0.2, 0.4 };
-            const y16_specs = [_]struct { sfx: []const u8, bm: u32, tg: u32 }{
-                .{ .sfx = "t64_n128_k128", .bm = 64, .tg = 256 },
-                .{ .sfx = "t128_n128_k64", .bm = 128, .tg = 512 },
+            const y16_specs = [_]struct { sfx: []const u8, bm: u32, tg: u32, has_f32: bool, only_bits: ?u8 }{
+                .{ .sfx = "t64_n128_k128", .bm = 64, .tg = 256, .has_f32 = true, .only_bits = null },
+                .{ .sfx = "t128_n128_k64", .bm = 128, .tg = 512, .has_f32 = false, .only_bits = 6 },
             };
             const xq_s = try alloc.alloc(i8, n_slots * K_gu);
             defer alloc.free(xq_s);
@@ -3919,12 +3913,15 @@ fn testWave123PerfKernels(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []c
             for (xq_s) |*v| v.* = @intCast(prng.random().intRangeAtMost(i32, -127, 127));
             for (xs_s) |*v| v.* = (prng.random().float(f32) - 0.5) * 0.05;
             for (y16_specs) |ys| {
+                if (ys.only_bits) |ob| {
+                    if (ob != bits) continue;
+                }
                 var nb_f32: [64]u8 = undefined;
                 var nb_y16: [64]u8 = undefined;
                 const kf32 = try std.fmt.bufPrintSentinel(&nb_f32, "qs_rdna_hint_moe_dn_wmma_b{d}_i8_{s}", .{ bits, ys.sfx }, 0);
                 const ky16 = try std.fmt.bufPrintSentinel(&nb_y16, "qs_rdna_hint_moe_dn_wmma_b{d}_y16_{s}", .{ bits, ys.sfx }, 0);
-                var pf32 = try ctx.dev.compileKernel(.hsaco, hsaco, kf32, .fast);
-                defer pf32.deinit();
+                var pf32: ?qs.Pipeline = if (ys.has_f32) try ctx.dev.compileKernel(.hsaco, hsaco, kf32, .fast) else null;
+                defer if (pf32) |*p| p.deinit();
                 var py16 = try ctx.dev.compileKernel(.hsaco, hsaco, ky16, .fast);
                 defer py16.deinit();
 
@@ -3953,9 +3950,9 @@ fn testWave123PerfKernels(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []c
                     try enc2.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 256, 1, 1 });
                     enc2.end();
                 }
-                {
+                if (pf32) |p32| {
                     var enc2 = try cb2.beginCompute();
-                    try enc2.bindPipeline(ticket, pf32);
+                    try enc2.bindPipeline(ticket, p32);
                     try enc2.setBuffer(bump.arena.buf.raw, d_xqs, 0);
                     try enc2.setBuffer(bump.arena.buf.raw, d_xss, 1);
                     try enc2.setBuffer(bump.arena.buf.raw, d_wq2, 2);
@@ -3990,7 +3987,7 @@ fn testWave123PerfKernels(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []c
                 defer alloc.free(yf32);
                 const yy16 = try alloc.alloc(f16, n_slots * N_gu);
                 defer alloc.free(yy16);
-                try bump.arena.buf.copyToHost(ctx.queue, std.mem.sliceAsBytes(yf32), d_yf32);
+                if (ys.has_f32) try bump.arena.buf.copyToHost(ctx.queue, std.mem.sliceAsBytes(yf32), d_yf32);
                 try bump.arena.buf.copyToHost(ctx.queue, std.mem.sliceAsBytes(yy16), d_yy16);
                 const slot_exp_y16 = [_]usize{ 0, 0, 0, 0, 1, 1, 1, 1 };
                 for (0..n_slots) |s| {
@@ -4008,7 +4005,7 @@ fn testWave123PerfKernels(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []c
                         const want32: f32 = y * slot_w[s];
                         // Single-rounding IEEE binary16 matching `v_fma_mixlo_f16(y, slot_w, 0)`.
                         const want16: f16 = @floatCast(@as(f64, y) * @as(f64, slot_w[s]));
-                        if (@as(u32, @bitCast(yf32[idx])) != @as(u32, @bitCast(want32))) {
+                        if (ys.has_f32 and @as(u32, @bitCast(yf32[idx])) != @as(u32, @bitCast(want32))) {
                             std.debug.print("FAIL 8.4 {s} idx={d}: got={e} want={e}\n", .{ kf32, idx, yf32[idx], want32 });
                             return error.ParityMismatch;
                         }
@@ -4090,9 +4087,10 @@ fn testGfx1151WaveTileAsm(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []c
     const ticket = (try validateHintContract(bump.cap)).ticket();
     const all_widths = [_]u8{ 2, 3, 4, 5, 6, 8 };
 
-    // 9.1 Dense `w256` (all 6 widths: HINT2..8)
+    // 9.1 Dense `w256` (served trunk widths: HINT4,5,6,8)
     {
         const tile: DenseTile = .{ .suffix = "_w256", .bm = 128, .bn = 128, .threads_override = 256 };
+        const dense_widths = [_]u8{ 4, 5, 6, 8 };
         const test_ms = [_]usize{ 1, 3, 8, 9, 15, 16, 17, 33, 64, 65, 127, 128, 129, 512, 513 };
         const N: usize = 137;
         const K: usize = 1024;
@@ -4100,7 +4098,7 @@ fn testGfx1151WaveTileAsm(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []c
         const nan_row: usize = 14;
         const zero_row: usize = 2;
 
-        for (all_widths) |bits| {
+        for (dense_widths) |bits| {
             const pw = try buildRandomPackedWeight(alloc, bits, N, K, 0x9100 + @as(u64, bits));
             defer pw.deinit(alloc);
             var prng = std.Random.DefaultPrng.init(0x9200 + @as(u64, bits));
@@ -4196,16 +4194,15 @@ fn testGfx1151WaveTileAsm(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []c
             }
             recordKernelVerified(kname);
         }
-        std.debug.print("  PASS 9.1 gfx1151 Dense w256 (6 kernels: HINT2..8, 15 M values, y_col_off/y_stride, NaN/-0/guards) 0-ULP!\n", .{});
+        std.debug.print("  PASS 9.1 gfx1151 Dense w256 (4 kernels: HINT4/5/6/8, 15 M values, y_col_off/y_stride, NaN/-0/guards) 0-ULP!\n", .{});
     }
 
-    // 9.2 MoE `w256` (all 18 kernels: gu_i8, dn_i8, dn_y16 x HINT2..8)
+    // 9.2 MoE `w256` (12 served kernels: gu_i8 & dn_y16 x HINT2..8)
+    // Covers BOTH non-power-of-two loop division (N=137, K=1024) AND served shift-division shapes
+    // (gu: N=1024, K=2048 -> 8 tiles >>3; dn_y16: N=2048, K=512 -> 16 tiles >>4).
     {
         const tile: MoeTile = .{ .suffix = "_w256", .bm = 128, .bn = 128, .threads = 256 };
         const E: usize = 8;
-        const N: usize = 137;
-        const K: usize = 1024;
-        const n_blk = K / 256;
         const cnts = [E]u32{ 1, 0, 3, 33, 7, 15, 16, 145 };
         const n_slots: usize = 1 + 3 + 33 + 7 + 15 + 16 + 145;
         const einfo = try alloc.alloc(u32, 512);
@@ -4232,43 +4229,36 @@ fn testGfx1151WaveTileAsm(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []c
         var p_tiles = try ctx.dev.compileKernel(.hsaco, hsaco, "qs_rdna_hint_moe_tiles", .fast);
         defer p_tiles.deinit();
 
-        for (all_widths) |bits| {
-            const pw = try buildRandomPackedWeight(alloc, bits, E * N, K, 0x9300 + @as(u64, bits));
-            defer pw.deinit(alloc);
-            var prng = std.Random.DefaultPrng.init(0x9400 + @as(u64, bits));
-            const ws = try alloc.alloc(f32, E * N * n_blk);
-            defer alloc.free(ws);
-            for (ws) |*s| s.* = (prng.random().float(f32) - 0.5) * 0.05;
-            const xq = try alloc.alloc(i8, n_slots * K);
-            defer alloc.free(xq);
-            const xs = try alloc.alloc(f32, n_slots * n_blk);
-            defer alloc.free(xs);
-            for (xq) |*v| v.* = @intCast(prng.random().intRangeAtMost(i32, -127, 127));
-            for (xs, 0..) |*v, idx| v.* = (prng.random().float(f32) - 0.5) * 0.04 * (if (idx % 2 == 1) @as(f32, 4096.0) else 1.0);
-            xs[2 * n_blk + 1] = std.math.nan(f32);
-            @memset(xq[4 * K ..][0..K], 0);
+        const ShapeCase = struct { is_gu: bool, N: usize, K: usize, tag: []const u8 };
+        const shape_cases = [_]ShapeCase{
+            .{ .is_gu = true, .N = 137, .K = 1024, .tag = "loop-div" },
+            .{ .is_gu = false, .N = 137, .K = 1024, .tag = "loop-div" },
+            .{ .is_gu = true, .N = 1024, .K = 2048, .tag = "served-shift8" },
+            .{ .is_gu = false, .N = 2048, .K = 512, .tag = "served-shift16" },
+        };
 
-            for ([_]bool{ true, false }) |is_gu| {
-                const want = try alloc.alloc(f32, n_slots * N);
-                defer alloc.free(want);
-                const want_y16 = try alloc.alloc(f16, n_slots * N);
-                defer alloc.free(want_y16);
-                for (slot_exp, 0..) |e, slot| {
-                    const row = if (is_gu) slot_tok[slot] else slot;
-                    for (0..N) |n| {
-                        const r_idx = e * N + n;
-                        const y = wmmaI8RowCpuRef(xq[row * K ..][0..K], xs[row * n_blk ..][0..n_blk], pw.decoded_i8[r_idx * K ..][0..K], ws[r_idx * n_blk ..][0..n_blk], K);
-                        want[slot * N + n] = if (is_gu) y else y * slot_w[slot];
-                        // Single-rounding IEEE binary16 matching `v_fma_mixlo_f16(y, slot_w, 0)` (exact f64 product -> f16).
-                        want_y16[slot * N + n] = @floatCast(@as(f64, y) * @as(f64, slot_w[slot]));
-                    }
-                }
-
-                var name_buf: [64]u8 = undefined;
-                const part = if (is_gu) "gu" else "dn";
-                const kname = try std.fmt.bufPrintSentinel(&name_buf, "qs_rdna_hint_moe_{s}_wmma_b{d}_i8_w256", .{ part, bits }, 0);
-                var pso = try ctx.dev.compileKernel(.hsaco, hsaco, kname, .fast);
-                defer pso.deinit();
+        for (shape_cases, 0..) |sc, sc_i| {
+            const N = sc.N;
+            const K = sc.K;
+            const n_blk = K / 256;
+            const is_gu = sc.is_gu;
+            const x_rows = if (is_gu) n_toks else n_slots;
+            for (all_widths) |bits| {
+                const seed_off: u64 = @as(u64, sc_i) * 0x100 + @as(u64, bits);
+                const pw = try buildRandomPackedWeight(alloc, bits, E * N, K, 0x9300 + seed_off);
+                defer pw.deinit(alloc);
+                var prng = std.Random.DefaultPrng.init(0x9400 + seed_off);
+                const ws = try alloc.alloc(f32, E * N * n_blk);
+                defer alloc.free(ws);
+                for (ws) |*s| s.* = (prng.random().float(f32) - 0.5) * 0.05;
+                const xq = try alloc.alloc(i8, x_rows * K);
+                defer alloc.free(xq);
+                const xs = try alloc.alloc(f32, x_rows * n_blk);
+                defer alloc.free(xs);
+                for (xq) |*v| v.* = @intCast(prng.random().intRangeAtMost(i32, -127, 127));
+                for (xs, 0..) |*v, idx| v.* = (prng.random().float(f32) - 0.5) * 0.04 * (if (idx % 2 == 1) @as(f32, 4096.0) else 1.0);
+                xs[2 * n_blk + 1] = std.math.nan(f32);
+                @memset(xq[4 * K ..][0..K], 0);
 
                 bump.reset();
                 const max_tiles = tile.maxTiles(E, n_slots);
@@ -4281,7 +4271,6 @@ fn testGfx1151WaveTileAsm(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []c
                 const d_slot = try bump.upload(ctx.queue, if (is_gu) std.mem.sliceAsBytes(slot_tok) else std.mem.sliceAsBytes(slot_w));
                 const d_count = try bump.allocGuarded(ctx.queue, alloc, 4);
                 const d_tiles = try bump.allocGuarded(ctx.queue, alloc, max_tiles * 16);
-                const d_y = try bump.allocGuarded(ctx.queue, alloc, n_slots * N * 4);
                 {
                     const tp: QsRdnaHintMoeTilesParams = .{ .n_experts = E, .bm = @intCast(tile.bm), .max_tiles = @intCast(max_tiles) };
                     var cb = try ctx.beginCommandBuffer(true);
@@ -4296,8 +4285,13 @@ fn testGfx1151WaveTileAsm(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []c
                     _ = try cb.commitAndWait();
                 }
 
-                const params: QsRdnaHintMoeWmmaParams = .{ .N = N, .K = K, .max_tiles = @intCast(max_tiles) };
-                {
+                const params: QsRdnaHintMoeWmmaParams = .{ .N = @intCast(N), .K = @intCast(K), .max_tiles = @intCast(max_tiles) };
+                if (is_gu) {
+                    var name_buf: [64]u8 = undefined;
+                    const kname = try std.fmt.bufPrintSentinel(&name_buf, "qs_rdna_hint_moe_gu_wmma_b{d}_i8_w256", .{bits}, 0);
+                    var pso = try ctx.dev.compileKernel(.hsaco, hsaco, kname, .fast);
+                    defer pso.deinit();
+                    const d_y = try bump.allocGuarded(ctx.queue, alloc, n_slots * N * 4);
                     var cb = try ctx.beginCommandBuffer(true);
                     var enc = try cb.beginCompute();
                     try enc.bindPipeline(ticket, pso);
@@ -4314,15 +4308,28 @@ fn testGfx1151WaveTileAsm(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []c
                     try enc.launchThreadgroups(ticket, .{ tile.groups(max_tiles, N), 1, 1 }, .{ tile.threads, 1, 1 });
                     enc.end();
                     _ = try cb.commitAndWait();
-                }
-                const got_b = try alloc.alignedAlloc(u8, .of(f32), n_slots * N * 4 + GUARD_BYTES);
-                defer alloc.free(got_b);
-                try bump.arena.buf.copyToHost(ctx.queue, got_b, d_y);
-                try checkGuard(got_b, n_slots * N * 4, kname);
-                try expectF32BitsEqOrNan(std.mem.bytesAsSlice(f32, got_b[0 .. n_slots * N * 4]), want, kname);
 
-                // Also verify `dn_wmma_b{B}_y16_w256` bit-exact u16 match vs `@floatCast(f16, want)`!
-                if (!is_gu) {
+                    const got_b = try alloc.alignedAlloc(u8, .of(f32), n_slots * N * 4 + GUARD_BYTES);
+                    defer alloc.free(got_b);
+                    try bump.arena.buf.copyToHost(ctx.queue, got_b, d_y);
+                    try checkGuard(got_b, n_slots * N * 4, kname);
+                    const got = std.mem.bytesAsSlice(f32, got_b[0 .. n_slots * N * 4]);
+                    for (slot_exp, 0..) |e, slot| {
+                        const row = slot_tok[slot];
+                        for (0..N) |n| {
+                            const r_idx = e * N + n;
+                            const want = wmmaI8RowCpuRef(xq[row * K ..][0..K], xs[row * n_blk ..][0..n_blk], pw.decoded_i8[r_idx * K ..][0..K], ws[r_idx * n_blk ..][0..n_blk], K);
+                            const g = got[slot * N + n];
+                            if (std.math.isNan(want)) {
+                                if (!std.math.isNan(g)) return error.ParityMismatch;
+                            } else if (@as(u32, @bitCast(g)) != @as(u32, @bitCast(want))) {
+                                std.debug.print("FAIL 9.2 {s} ({s}) slot={d} n={d}: got=0x{x} want=0x{x}\n", .{ kname, sc.tag, slot, n, @as(u32, @bitCast(g)), @as(u32, @bitCast(want)) });
+                                return error.ParityMismatch;
+                            }
+                        }
+                    }
+                    recordKernelVerified(kname);
+                } else {
                     var y16_buf: [64]u8 = undefined;
                     const ky16 = try std.fmt.bufPrintSentinel(&y16_buf, "qs_rdna_hint_moe_dn_wmma_b{d}_y16_w256", .{bits}, 0);
                     var py16 = try ctx.dev.compileKernel(.hsaco, hsaco, ky16, .fast);
@@ -4350,22 +4357,25 @@ fn testGfx1151WaveTileAsm(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []c
                     try bump.arena.buf.copyToHost(ctx.queue, got16_b, d_y16);
                     try checkGuard(got16_b, n_slots * N * 2, ky16);
                     const got16 = std.mem.bytesAsSlice(f16, got16_b[0 .. n_slots * N * 2]);
-                    for (got16, want_y16, 0..) |g16, w16, idx| {
-                        if (std.math.isNan(w16)) {
-                            if (!std.math.isNan(g16)) return error.ParityMismatch;
-                        } else {
-                            if (@as(u16, @bitCast(g16)) != @as(u16, @bitCast(w16))) {
-                                std.debug.print("FAIL 9.2 {s} idx={d}: got=0x{x} want=0x{x}\n", .{ ky16, idx, @as(u16, @bitCast(g16)), @as(u16, @bitCast(w16)) });
+                    for (slot_exp, 0..) |e, slot| {
+                        for (0..N) |n| {
+                            const r_idx = e * N + n;
+                            const y = wmmaI8RowCpuRef(xq[slot * K ..][0..K], xs[slot * n_blk ..][0..n_blk], pw.decoded_i8[r_idx * K ..][0..K], ws[r_idx * n_blk ..][0..n_blk], K);
+                            const w16: f16 = @floatCast(@as(f64, y) * @as(f64, slot_w[slot]));
+                            const g16 = got16[slot * N + n];
+                            if (std.math.isNan(w16)) {
+                                if (!std.math.isNan(g16)) return error.ParityMismatch;
+                            } else if (@as(u16, @bitCast(g16)) != @as(u16, @bitCast(w16))) {
+                                std.debug.print("FAIL 9.2 {s} ({s}) slot={d} n={d}: got=0x{x} want=0x{x}\n", .{ ky16, sc.tag, slot, n, @as(u16, @bitCast(g16)), @as(u16, @bitCast(w16)) });
                                 return error.ParityMismatch;
                             }
                         }
                     }
                     recordKernelVerified(ky16);
                 }
-                recordKernelVerified(kname);
             }
         }
-        std.debug.print("  PASS 9.2 gfx1151 MoE w256 (18 kernels: gu_i8/dn_i8/dn_y16 x HINT2..8, NaN/-0/guards) 0-ULP!\n", .{});
+        std.debug.print("  PASS 9.2 gfx1151 MoE w256 (12 kernels: gu_i8 & dn_y16 x HINT2..8, loop N=137 + served shift gu N=1024/K=2048 & dn N=2048/K=512, NaN/-0/guards) 0-ULP!\n", .{});
     }
 
     // 9.3 Fused GDN `pf_gdn_scan_h_hf_f32` vs GPU `pf_conv_c(0) + pf_gdn_scan_hf` + RMSNorm*sigmoid(z) (n_tok=37, non-zero conv_st!)
@@ -4934,6 +4944,7 @@ fn runMoeSpeedGate(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8
                 if (M > max_m) continue;
                 const rpe: f64 = @as(f64, @floatFromInt(M * 8)) / @as(f64, @floatFromInt(E));
                 for (MOE_TILES) |tile| {
+                    if (!tile.has(!op.is_dn, @intCast(bits))) continue;
                     if (M >= 4096 and tile.bm < 64) continue;
                     const t = try timeMoeOp(alloc, ctx, hsaco, bump, p_tiles, tile, bits, op.part, op.is_dn, op.N, op.K, M);
                     const flops = 2.0 * @as(f64, @floatFromInt(M * 8 * op.N * op.K));
