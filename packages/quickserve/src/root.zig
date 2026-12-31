@@ -24,6 +24,7 @@ pub const browser_guard = @import("browser_guard.zig");
 pub const http_server = @import("http_server.zig");
 pub const recipes = @import("recipes.zig");
 pub const check_abi = @import("check_abi.zig");
+pub const api_key = @import("api_key.zig");
 pub const cli = @import("cli.zig");
 
 pub const EngineHost = engine_host.EngineHost;
@@ -41,6 +42,7 @@ pub const ServerConfig = http_server.ServerConfig;
 pub const CliArgs = cli.CliArgs;
 
 test {
+    _ = api_key;
     _ = bench;
     _ = bench_run;
     _ = browser_guard;
@@ -49,4 +51,5 @@ test {
     _ = engine_host;
     _ = kl_eval;
     _ = recipes;
+    _ = tokenizer;
 }

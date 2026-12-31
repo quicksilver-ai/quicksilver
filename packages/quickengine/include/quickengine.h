@@ -297,6 +297,7 @@ typedef struct QsRequest {
     const QsThink* think;
     const QsToolGate* tool_gate;
     QsCacheHint cache;
+    /* No effect in the built-in runtime: it serves all requests in the order of arrival. */
     bool background;
     /* A JSON object, or empty. submit refuses text that is not valid, an unknown name and a wrong type. */
     QsStr options_json;

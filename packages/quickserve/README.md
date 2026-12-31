@@ -61,7 +61,7 @@ qsrv --engine ./zig-out/lib/libecho.dylib --model ./model --api-key secret
 `qsrv` prints several lines. These two matter:
 
 ```text
-qsrv: start model=./model context=256 max_concurrent=1 caps=penalties,logit_bias,logprobs
+qsrv: start model=./model context=256 max_concurrent=1 caps=penalties,logit_bias,logprobs,tool_gate
 qsrv: start listening=127.0.0.1:8080
 ```
 
@@ -83,7 +83,7 @@ The reply is one line. It is wrapped here, and `created` will differ:
 
 With `"stream": true`, the reply arrives as server-sent events and ends with `data: [DONE]`. Press Ctrl-C to stop the server.
 
-`--api-key` is optional. With it, each request except `/health` must send `Authorization: Bearer <key>`. Without `--api-key`, `qsrv` refuses (`403`) a request from a browser page whose origin is not listed with `--allow-origin`, and a request whose `Host` is a name other than `localhost` or an IP address. Requests without an `Origin` header (`curl`, SDKs) to an IP address or `localhost` work as before. To allow a web UI, a webview or a host name such as `host.docker.internal`, pass `--allow-origin <origin|host>` or set `--api-key`. `--allow-origin '*'` turns both checks off.
+An API key is optional. Prefer `--api-key-file <path>`, which reads the key from the first line of a regular file readable only by its owner (`chmod 600`); `--api-key <secret>` also remains available (the two options cannot be used together). With a key set, each request except `/health` must send `Authorization: Bearer <key>`. Without a key, `qsrv` refuses (`403`) a request from a browser page whose origin is not listed with `--allow-origin`, and a request whose `Host` is a name other than `localhost` or an IP address. Requests without an `Origin` header (`curl`, SDKs) to an IP address or `localhost` work as before. `--allow-origin <origin|host>` only stops the `403` refusal (for example for a host name such as `host.docker.internal` or a webview); `qsrv` sends no CORS headers, so a page from another origin still cannot read the answer and a web UI needs a proxy with the same origin. `--allow-origin null` allows every page without a real origin. Setting a key (`--api-key-file` or `--api-key`) or passing `--allow-origin '*'` turns both checks off.
 
 ### With a real model
 
@@ -104,7 +104,7 @@ qpk add github:quicksilver-ai/qwen4@0.1.0
 | Command | What it does |
 | --- | --- |
 | `qsrv` | Starts the server, by default on `127.0.0.1:8080`. |
-| `qsrv recipe show` | Prints the detected device and every setting with its source. It loads no model. `--json` prints JSON. |
+| `qsrv recipe show` | Prints the detected device and every setting with its source. It loads no model. `--json` prints JSON. On a machine with several GPUs of the chosen maker, it exits with status 1 and the multi-GPU message below. |
 | `qsrv recipe help` | Lists the engine's own options, with the value that each one has now. It loads the engine library, but no model. `--json` prints JSON. |
 | `qsrv check-abi [--engine <pkg\|path>] [--json]` | For authors of model engines. Checks that `qsrv` can use the engine library: its functions, option list and recipes, and that it refuses a model folder without a model and bad options with a reason. It needs no weights and starts no server. A plugin that crashes or hangs is a failed check. The exit code is 0 if no check failed, 1 if one failed and 2 for wrong usage. It generates no tokens, so it does not test requests. It does not show whether the engine used the GPU before it refused, or that bad options were the reason for a refusal. With a library path it skips the recipes, because it does not know the package. |
 | `qsrv bench [--prompts <dir>] [--json <file>]` | Runs the shared test harness's standard cell on the model, by the harness's method: a fresh server for each run, one unmeasured run per prompt, then each prompt twice after the machine cools to 40 °C. It prints prefill, decode, TTFT, wall time, hit rate and peak memory for each prompt and their average, and writes every run to `bench.json`. The built-in prompts are the harness's three standard prompts (`src/bench_prompts/`). A folder of your own needs `order.txt`, `SHA256SUMS` and one JSON chat request per file. macOS only for now. Compare `qsrv bench` numbers only with each other: on the same build its first token came about 22 ms later than under the shared harness, so prefill reads about 2.4 % lower for a prompt of about 17.7K tokens (#1763); speed decisions use the harness. |
@@ -191,6 +191,7 @@ When the server does not start:
 | `unknown engine option "…"; the engine accepts: …`, `engine option "…" must be …` | Correct the option. The end of the message says which recipe or option set it. |
 | `engine '…' has an invalid option list …` | The engine library is faulty. Report it to its author. |
 | `qs_engine_v2: unsupported Open.options_json key` | The engine has no option of that name. Remove it from `--engine-options`, or from `engine_options` in the recipe. |
+| `found N <maker> GPUs for backend '…' (…); qsrv cannot yet choose between multiple <maker> GPUs …` | `qsrv` does not yet pick among several GPUs of the same maker. Turn off or remove the other cards of that maker, or choose another backend (for example `QUICKSILVER_ENDPOINT=cpu`). Visibility variables such as `CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES` and `ROCR_VISIBLE_DEVICES` do not help here because device probing reads `/sys` and `/proc` directly. |
 
 When a request fails, the body contains an `error` object with a message:
 
@@ -198,7 +199,7 @@ When a request fails, the body contains an `error` object with a message:
 | --- | --- |
 | 400 | The `model` field is missing, a parameter is wrong, `n` is not 1, the `response_format` of a chat is not text, or the request has more tokens than the context holds. Also a malformed request line, header or chunked body, or a body that ends before its `Content-Length`. For these HTTP faults, `qsrv` closes the connection. |
 | 401 | The API key is missing or wrong. |
-| 403 | Without `--api-key`: the request's `Origin` or `Host` is not allowed. See `--allow-origin`. |
+| 403 | Without a key (`--api-key-file` or `--api-key`): the request's `Origin` or `Host` is not allowed. See `--allow-origin`. |
 | 404 | The `model` field does not name the loaded model, or the route does not exist. |
 | 405 | The route does not accept this HTTP method. |
 | 408 | The request line and headers were not complete 30 seconds after their first byte arrived, the body stopped for more than 60 seconds, or the whole body took more than 10 minutes. `qsrv` closes the connection. A new connection that sends nothing for 30 seconds, or a kept-alive connection that sends no next request for 60 seconds, is closed without a response. |

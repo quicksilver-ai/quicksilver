@@ -98,6 +98,7 @@ pub const streamShouldBufferForTools = tools.streamShouldBufferForTools;
 pub const toolCallFinishReason = tools.toolCallFinishReason;
 pub const shouldParseToolCalls = tools.shouldParseToolCalls;
 pub const forcedToolOpenerAlloc = tools.forcedToolOpenerAlloc;
+pub const forcedToolOpenerSpansAlloc = tools.forcedToolOpenerSpansAlloc;
 
 pub fn validateToolChoice(val: std.json.Value) Error!ToolChoice {
     diag.clear();

@@ -45,6 +45,9 @@ pub const Error = error{
     DoubleFree,
     WrongThread,
     ActiveLease,
+    DuplicateStateHandle,
+    /// A pool with its own ledger has no call that gives a state handle back.
+    StateHandleUnsupported,
     OutOfMemory,
 };
 
@@ -105,10 +108,14 @@ pub const Slot = struct {
     max_new_tokens: u32 = 0,
     cached_prefix_tokens: u32 = 0,
     shared_prefix_pages: u32 = 0,
+    /// The tokens before this position can be in the prefix cache, so `rollbackTo` refuses to go below it.
+    rollback_floor: u32 = 0,
     /// Per-holder radix pin handle owned by this slot (`Handle.invalid` when unpinned).
     prefix_pin: Handle = Handle.invalid,
     reserved_bytes: u64 = 0,
-    enqueued_step: u64 = 0,
+    /// The place of the request in the order of arrival, and the step in which it last went first (see `Scheduler.goesBefore`).
+    arrival: u64 = 0,
+    waiting_since_step: u64 = 0,
     /// When `Scheduler` admitted the request, and the memory of the whole request without credit for cached pages.
     admitted_step: u64 = 0,
     full_bytes: u64 = 0,
@@ -154,6 +161,7 @@ fn mapLedgerErr(err: quickcache.Error) Error {
         error.InvalidPage => Error.InvalidPage,
         error.InvalidState, error.InvalidLease, error.DuplicateSequence, error.WrongQueue => Error.InvalidTransition,
         error.ActiveLease => Error.ActiveLease,
+        error.DuplicateStateHandle => Error.DuplicateStateHandle,
         error.PoolExhausted => Error.PoolExhausted,
         error.OutOfPages => Error.OutOfKvPages,
         error.InvalidRewind => Error.InvalidRollback,
@@ -393,6 +401,20 @@ pub const SlotPool = struct {
         self.ledger.complete(tok, .ok) catch |err| return mapLedgerErr(err);
     }
 
+    /// Everything that can refuse `state_handle`, before the tokens up to `token_pos` are counted. So a commit takes
+    /// the tokens and the handle, or nothing.
+    fn prepareStateHandle(self: *SlotPool, seq: SeqHandle, token_pos: u32, state_handle: u64) Error!void {
+        if (state_handle == 0) return;
+        if (!self.cfg.state_kinds.hasRecurrent()) return Error.InvalidConfig;
+        if (self.owns_ledger) return Error.StateHandleUnsupported;
+        self.ledger.prepareRecurrentCheckpoint(seq, token_pos, state_handle) catch |err| return mapLedgerErr(err);
+    }
+
+    fn recordStateHandle(self: *SlotPool, seq: SeqHandle, token_pos: u32, state_handle: u64) void {
+        if (state_handle == 0) return;
+        self.ledger.recordRecurrentCheckpoint(seq, token_pos, state_handle) catch unreachable; // `prepareStateHandle`
+    }
+
     // ── Slot Lifecycle (`free -> prefilling -> decoding -> finishing -> free`) ─
 
     pub fn acquire(
@@ -540,6 +562,8 @@ pub const SlotPool = struct {
             return Error.InvalidConfig;
         }
 
+        if (self.owns_ledger and ssm_checkpoint_handle != 0) return Error.StateHandleUnsupported;
+
         const cp: ?SsmCheckpoint = if (ssm_checkpoint_handle != 0)
             .{ .token_pos = cached_tokens, .state_handle = ssm_checkpoint_handle }
         else
@@ -565,10 +589,10 @@ pub const SlotPool = struct {
         self.ledger.checkOwnerThread() catch return Error.WrongThread;
         const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase != .prefilling) return Error.InvalidTransition;
-        if (!self.cfg.state_kinds.hasRecurrent() and ssm_handle != 0) return Error.InvalidConfig;
 
         const cur_len = self.ledger.seqLen(s.seq) catch |err| return mapLedgerErr(err);
         const new_pre = @min(s.prompt_len, s.prefilled_tokens +| tokens_processed);
+        try self.prepareStateHandle(s.seq, new_pre, ssm_handle);
 
         if (cur_len < new_pre) {
             // Borrowed shared ledger: only the GPU executor may bind/commit KV writes; host
@@ -585,9 +609,7 @@ pub const SlotPool = struct {
             return Error.InvalidTransition;
         }
 
-        if (ssm_handle != 0) {
-            self.ledger.recordRecurrentCheckpoint(s.seq, new_pre, ssm_handle) catch |err| return mapLedgerErr(err);
-        }
+        self.recordStateHandle(s.seq, new_pre, ssm_handle);
         s.prefilled_tokens = new_pre;
     }
 
@@ -603,11 +625,11 @@ pub const SlotPool = struct {
         self.ledger.checkOwnerThread() catch return Error.WrongThread;
         const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase != .decoding) return Error.InvalidTransition;
-        if (!self.cfg.state_kinds.hasRecurrent() and ssm_handle != 0) return Error.InvalidConfig;
 
         const expected_prev = s.prompt_len +| s.generated_tokens;
         const expected_new = expected_prev +| @as(u32, @intCast(new_tokens.len));
         const cur_len = self.ledger.seqLen(s.seq) catch |err| return mapLedgerErr(err);
+        try self.prepareStateHandle(s.seq, expected_new, ssm_handle);
 
         // Reserve CPU token buffer before mutating the ledger so OOM is atomic.
         s.tokens.ensureUnusedCapacity(self.allocator, new_tokens.len) catch return Error.OutOfMemory;
@@ -629,21 +651,24 @@ pub const SlotPool = struct {
             return Error.InvalidTransition;
         }
 
-        if (ssm_handle != 0) {
-            self.ledger.recordRecurrentCheckpoint(s.seq, expected_new, ssm_handle) catch |err| return mapLedgerErr(err);
-        }
+        self.recordStateHandle(s.seq, expected_new, ssm_handle);
         s.tokens.appendSliceAssumeCapacity(new_tokens);
         s.generated_tokens +|= @intCast(new_tokens.len);
     }
 
     /// Roll back / truncate a slot's KV length, page table, token history, and SSM checkpoints
     /// via `Ledger.rewind` (which delegates to `restore_point.restorePoint` so KV and recurrent
-    /// state always land at the exact same position).
+    /// state always land at the exact same position). Below `Slot.rollback_floor` it changes nothing and
+    /// returns `Error.InvalidRollback`.
     pub fn rollbackTo(self: *SlotPool, handle: Handle, target_kv_len: u32) Error!RollbackResult {
         self.ledger.checkOwnerThread() catch return Error.WrongThread;
         const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase != .prefilling and s.phase != .decoding) return Error.InvalidTransition;
 
+        const checkpoints = self.ledger.seqRecurrentCheckpoints(s.seq) catch |err| return mapLedgerErr(err);
+        if (restore_point.restorePoint(self.cfg.state_kinds, target_kv_len, checkpoints).token_pos < s.rollback_floor) {
+            return Error.InvalidRollback;
+        }
         const rw = self.ledger.rewind(s.seq, target_kv_len) catch |err| return mapLedgerErr(err);
         const restored_pos = rw.new_len;
 
@@ -710,8 +735,10 @@ pub const SlotPool = struct {
         return self.decoding_slots[0..self.decoding_count];
     }
 
+    /// How many requests `acquire` can take now. A shared ledger can have fewer free sequences than this pool has slots:
+    /// others use it, and a cancelled request keeps its sequence until its step is done.
     pub fn freeSlotCount(self: *const SlotPool) u16 {
-        return @intCast(self.cfg.max_slots - self.active_count);
+        return @intCast(@min(self.cfg.max_slots - self.active_count, self.ledger.free_slot_top));
     }
 
     pub fn stats(self: *const SlotPool) SlotPoolStats {

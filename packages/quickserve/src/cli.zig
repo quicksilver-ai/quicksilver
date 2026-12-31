@@ -40,7 +40,8 @@ pub const OPTIONS = [_]Option{
     .{ .flag = "--chat-template-variant", .value = "<n>", .text = "Optional named chat template variant (e.g. tool_use)" },
     .{ .flag = "--use-generation-config", .recipe = true, .text = "Load default sampling params from <model>/generation_config.json" },
     .{ .flag = "--api-key", .value = "<secret>", .bench = false, .text = "Optional Bearer API key; every route except /health then needs it" },
-    .{ .flag = "--allow-origin", .value = "<origin|host>", .bench = false, .text = "Allow a browser Origin (scheme://host[:port]), Host name, 'null', or '*' when no --api-key is set (repeatable or comma-separated)" },
+    .{ .flag = "--api-key-file", .value = "<path>", .bench = false, .text = "Read the optional Bearer API key from the first line of a private regular file (recommended)" },
+    .{ .flag = "--allow-origin", .value = "<origin|host>", .bench = false, .text = "Stop the keyless 403 refusal for an Origin (scheme://host[:port]), Host name, 'null', or '*' (repeatable or comma-separated). Sends no CORS headers, so a web UI from another origin needs a same-origin proxy. 'null' allows every page without a real origin" },
     .{ .flag = "--prompt-logits-dump", .value = "<path>", .bench = false, .text = "diagnostic: writes the logits of every echoed prompt (non-streaming echo+logprobs) to disk; forces max_concurrent=1; engines without Caps.prompt_logprobs are refused at startup and last-row-only engines on first request (default: off)" },
 };
 
@@ -188,7 +189,8 @@ pub const CliArgs = struct {
     chat_template_variant: ?[]const u8 = null,
     use_generation_config: bool = false,
     api_key: ?[]const u8 = null,
-    allow_origins_buf: [browser_guard.MAX_ALLOW_ORIGIN_ARGS][]const u8 = undefined,
+    api_key_file: ?[]const u8 = null,
+    allow_origins_buf: [browser_guard.MAX_ALLOW_ORIGIN_ARGS][]const u8 = @splat(""),
     allow_origins_len: usize = 0,
     prompt_logits_dump: ?[]const u8 = null,
     help: bool = false,
@@ -360,6 +362,7 @@ pub const ParseError = error{
     UnexpectedPositional,
     DuplicateFlag,
     ConflictingFlags,
+    ApiKeyAndApiKeyFile,
     UnknownSubcommand,
 };
 
@@ -562,6 +565,7 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
     var seen_template_variant = false;
     var seen_gen_config = false;
     var seen_api_key = false;
+    var seen_api_key_file = false;
     var seen_prompt_logits_dump = false;
 
     var i: usize = 0;
@@ -719,6 +723,11 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
             if (next_val.len == 0) return error.InvalidValue;
             seen_api_key = true;
             out.serve.api_key = next_val;
+        } else if (mode == .serve and std.mem.eql(u8, arg, "--api-key-file")) {
+            if (seen_api_key_file) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            seen_api_key_file = true;
+            out.serve.api_key_file = next_val;
         } else if (mode == .serve and std.mem.eql(u8, arg, "--allow-origin")) {
             try browser_guard.validateFlagValue(next_val);
             if (out.serve.allow_origins_len >= out.serve.allow_origins_buf.len) return error.InvalidValue;
@@ -735,5 +744,6 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
     }
 
     if (seen_template and seen_template_variant) return error.ConflictingFlags;
+    if (seen_api_key and seen_api_key_file) return error.ApiKeyAndApiKeyFile;
     return out;
 }

@@ -611,3 +611,137 @@ t9_rc=0
 [ "$t9_rc" -eq 1 ] || t9_fail "a relative QUICKPACK_HOME gives rc=$t9_rc, not 1"
 grep -Fq "cannot find your own packages" "$tmp/t9.err" || t9_fail "a relative QUICKPACK_HOME has no message"
 echo "PASS test 9: outside a project, qsrv uses the user's packages and names their folder"
+
+# Test 10: --api-key-file served end-to-end (0600 enforced as 401/200, 0644 refused without leaking key, conflict with --api-key).
+t10_secret="qsrv-stdio-file-key-7a6b5c"
+t10_key="$tmp/api.key"
+t10_err="$tmp/t10.err"
+t10_out="$tmp/t10.out"
+printf '%s\nignored-second-line\n' "$t10_secret" > "$t10_key"
+chmod 600 "$t10_key"
+
+(
+  cd "$tmp/empty"
+  exec env -u QPK_DEVICE -u QSRV_RECIPE \
+    QUICKDEVICE_FILE="$tmp/device.yaml" \
+    QUICKSILVER_ENDPOINT=metal \
+    "$qsrv_bin" --engine "$sig_lib" --model "$sig_dir/model" --host 127.0.0.1 --port 0 --api-key-file "$t10_key"
+) >"$t10_out" 2>"$t10_err" &
+t10_pid=$!
+
+t10_port=""
+for _ in $(seq 1 100); do
+  if ! kill -0 "$t10_pid" 2>/dev/null; then
+    echo "FAIL test 10a: qsrv exited before listening:" >&2
+    cat "$t10_err" >&2
+    exit 1
+  fi
+  t10_port="$(sed -n 's/.*listening=127\.0\.0\.1:\([0-9][0-9]*\).*/\1/p' "$t10_err" | head -n 1)"
+  if [ -n "$t10_port" ]; then break; fi
+  sleep 0.05
+done
+if [ -z "$t10_port" ]; then
+  kill -KILL "$t10_pid" 2>/dev/null || true
+  echo "FAIL test 10a: qsrv did not print listening port:" >&2
+  cat "$t10_err" >&2
+  exit 1
+fi
+
+t10_http_rc=0
+qs_run_python_block python3 - "$t10_port" "$t10_secret" <<'PY' || t10_http_rc=$?
+import http.client, sys
+port = int(sys.argv[1])
+secret = sys.argv[2]
+
+c1 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+c1.request("GET", "/v1/models")
+r1 = c1.getresponse()
+b1 = r1.read().decode("utf-8", "replace")
+c1.close()
+assert r1.status == 401, f"expected 401 without Authorization, got {r1.status}: {b1}"
+assert secret not in b1, "key leaked in 401 body"
+
+c2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+c2.request("GET", "/v1/models", headers={"Authorization": f"Bearer {secret}"})
+r2 = c2.getresponse()
+b2 = r2.read().decode("utf-8", "replace")
+c2.close()
+assert r2.status == 200, f"expected 200 with valid Bearer, got {r2.status}: {b2}"
+
+# Key from --api-key-file counts as a key for the Origin/Host guard:
+# foreign Origin/Host without key -> 401 (not 403); with right key -> 200.
+c3 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+c3.request("GET", "/v1/models", headers={"Host": "other.test:8080", "Origin": "https://other.test"})
+r3 = c3.getresponse()
+b3 = r3.read().decode("utf-8", "replace")
+c3.close()
+assert r3.status == 401, f"expected 401 (not 403) with foreign Origin/Host and no key, got {r3.status}: {b3}"
+assert secret not in b3, "key leaked in 401 body"
+
+c4 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+c4.request(
+    "GET",
+    "/v1/models",
+    headers={
+        "Host": "other.test:8080",
+        "Origin": "https://other.test",
+        "Authorization": f"Bearer {secret}",
+    },
+)
+r4 = c4.getresponse()
+b4 = r4.read().decode("utf-8", "replace")
+c4.close()
+assert r4.status == 200, f"expected 200 with foreign Origin/Host and valid Bearer, got {r4.status}: {b4}"
+PY
+kill -TERM "$t10_pid" 2>/dev/null || true
+wait "$t10_pid" 2>/dev/null || true
+if [ "$t10_http_rc" -ne 0 ]; then
+  echo "FAIL test 10a: --api-key-file HTTP check failed:" >&2
+  cat "$t10_err" >&2
+  exit 1
+fi
+if grep -Fq "$t10_secret" "$t10_err"; then
+  echo "FAIL test 10a: key leaked into stderr log" >&2
+  exit 1
+fi
+
+chmod 644 "$t10_key"
+t10_rc=0
+(
+  cd "$tmp/empty"
+  env -u QPK_DEVICE -u QSRV_RECIPE \
+    QUICKDEVICE_FILE="$tmp/device.yaml" \
+    QUICKSILVER_ENDPOINT=metal \
+    "$qsrv_bin" --engine "$sig_lib" --model "$sig_dir/model" --host 127.0.0.1 --port 0 --api-key-file "$t10_key"
+) >"$t10_out" 2>"$t10_err" || t10_rc=$?
+if [ "$t10_rc" -ne 1 ]; then
+  echo "FAIL test 10b: expected exit 1 for 0644 key file, got $t10_rc" >&2
+  cat "$t10_err" >&2
+  exit 1
+fi
+if ! grep -Fq "$t10_key" "$t10_err"; then
+  echo "FAIL test 10b: stderr does not name key file '$t10_key':" >&2
+  cat "$t10_err" >&2
+  exit 1
+fi
+if grep -Fq "$t10_secret" "$t10_err"; then
+  echo "FAIL test 10b: key leaked into stderr on 0644 refusal" >&2
+  exit 1
+fi
+
+t10_rc=0
+(
+  cd "$tmp/empty"
+  "$qsrv_bin" --api-key x --api-key-file "$t10_key"
+) >"$t10_out" 2>"$t10_err" || t10_rc=$?
+if [ "$t10_rc" -ne 2 ]; then
+  echo "FAIL test 10c: expected exit 2 when combining --api-key and --api-key-file, got $t10_rc" >&2
+  cat "$t10_err" >&2
+  exit 1
+fi
+if ! grep -Fq -- "--api-key and --api-key-file cannot be used together" "$t10_err"; then
+  echo "FAIL test 10c: stderr does not print the exact conflict sentence:" >&2
+  cat "$t10_err" >&2
+  exit 1
+fi
+echo "PASS test 10: --api-key-file enforces 401/200 when served, refuses 0644 without leaking key, and refuses --api-key conflict"

@@ -365,6 +365,7 @@ pub const Request = extern struct {
     think: ?*const Think = null,
     tool_gate: ?*const ToolGate = null,
     cache: CacheHint = .{},
+    /// No effect in the built-in runtime: it serves all requests in the order of arrival.
     background: bool = false,
     options_json: Str = .{},
     no_drafts: bool = false,
