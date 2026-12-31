@@ -29,9 +29,9 @@ This page covers qpk 0.7.1 and Quickdevice 0.1.2, the versions of the release `q
 
 | Target | Acceptance artifact ID | Release archive SHA-256 |
 | --- | --- | --- |
-| darwin-arm64 | 18252533580 | `57a546071dd222ddfb472d8d26d39cca8e0db0967bddac69c0140e7d594d144a` |
-| linux-x86_64 | 18252441065 | `e9d1558915006b471adaa57b927fa400e76ffa0aed75a805da6ac46501240bfc` |
-| linux-arm64 | 18251593084 | `b08d447f9d1bee1b7dcb3be48331b4742c757dfafb70fb4292a3a98655e934ff` |
+| darwin-arm64 | 18307723897 | `06775c4f45a51f908bf1628b83708ae988e584ea4631fc226ef2f106df1c5634` |
+| linux-x86_64 | 18307808205 | `7e8e332d5cb7e6bdf75f0c01f65d4e49765766e7ebd2a81c32af54fda2298d8e` |
+| linux-arm64 | 18308204134 | `677a9cdbda8592d4572de7e8b828482abdac2aa158397a0a4c6326bd2a1f7ff0` |
 
 The release workflow, [release-qpk.yml](../.github/workflows/release-qpk.yml), prepares the releases of two packages: `qpk`, with the tag `qpk-v<version>`, and `qsrv`, with the tag `qsrv-v<version>`. It has no signing key and publishes nothing. A maintainer signs and publishes the prepared files on their own computer. These rules apply:
 
