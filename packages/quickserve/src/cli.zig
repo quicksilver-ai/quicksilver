@@ -41,7 +41,7 @@ pub const OPTIONS = [_]Option{
     .{ .flag = "--use-generation-config", .recipe = true, .text = "Load default sampling params from <model>/generation_config.json" },
     .{ .flag = "--api-key", .value = "<secret>", .bench = false, .text = "Optional Bearer API key; every route except /health then needs it" },
     .{ .flag = "--api-key-file", .value = "<path>", .bench = false, .text = "Read the optional Bearer API key from the first line of a private regular file (recommended)" },
-    .{ .flag = "--allow-origin", .value = "<origin|host>", .bench = false, .text = "Allow a browser Origin (scheme://host[:port]), Host name, 'null', or '*' when no API key is set (repeatable or comma-separated)" },
+    .{ .flag = "--allow-origin", .value = "<origin|host>", .bench = false, .text = "Stop the keyless 403 refusal for an Origin (scheme://host[:port]), Host name, 'null', or '*' (repeatable or comma-separated). Sends no CORS headers, so a web UI from another origin needs a same-origin proxy. 'null' allows every page without a real origin" },
     .{ .flag = "--prompt-logits-dump", .value = "<path>", .bench = false, .text = "diagnostic: writes the logits of every echoed prompt (non-streaming echo+logprobs) to disk; forces max_concurrent=1; engines without Caps.prompt_logprobs are refused at startup and last-row-only engines on first request (default: off)" },
 };
 
@@ -190,7 +190,7 @@ pub const CliArgs = struct {
     use_generation_config: bool = false,
     api_key: ?[]const u8 = null,
     api_key_file: ?[]const u8 = null,
-    allow_origins_buf: [browser_guard.MAX_ALLOW_ORIGIN_ARGS][]const u8 = undefined,
+    allow_origins_buf: [browser_guard.MAX_ALLOW_ORIGIN_ARGS][]const u8 = @splat(""),
     allow_origins_len: usize = 0,
     prompt_logits_dump: ?[]const u8 = null,
     help: bool = false,

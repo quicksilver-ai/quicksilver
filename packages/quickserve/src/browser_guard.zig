@@ -58,12 +58,12 @@ pub const AllowEntry = union(enum) {
 /// Returns the `403 Forbidden` message for a guard refusal (always names `--allow-origin`).
 pub fn denyMessage(reason: Reason) []const u8 {
     return switch (reason) {
-        .missing_host => "missing Host header; send a Host header, set --api-key, or pass --allow-origin '*'",
-        .duplicate_host => "duplicate Host header; set --api-key or pass --allow-origin '*'",
-        .disallowed_host => "request Host is not allowed without --api-key; pass --allow-origin <host> or set --api-key",
-        .duplicate_origin => "duplicate Origin header; set --api-key or pass --allow-origin '*'",
-        .disallowed_origin => "request Origin is not allowed without --api-key; pass --allow-origin <origin> or set --api-key",
-        .disallowed_sec_fetch_site => "browser request is not allowed without --api-key; pass --allow-origin <origin> or set --api-key",
+        .missing_host => "missing Host header; send a Host header, set an API key (--api-key-file or --api-key), or pass --allow-origin '*'",
+        .duplicate_host => "duplicate Host header; set an API key (--api-key-file or --api-key) or pass --allow-origin '*'",
+        .disallowed_host => "request Host is not allowed without an API key; pass --allow-origin <host> or set --api-key-file / --api-key",
+        .duplicate_origin => "duplicate Origin header; set an API key (--api-key-file or --api-key) or pass --allow-origin '*'",
+        .disallowed_origin => "request Origin is not allowed without an API key; pass --allow-origin <origin> or set --api-key-file / --api-key",
+        .disallowed_sec_fetch_site => "browser request is not allowed without an API key; pass --allow-origin <origin> or set --api-key-file / --api-key",
     };
 }
 
