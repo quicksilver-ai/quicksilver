@@ -61,7 +61,7 @@ qsrv --engine ./zig-out/lib/libecho.dylib --model ./model --api-key secret
 `qsrv` prints several lines. These two matter:
 
 ```text
-qsrv: start model=./model context=256 max_concurrent=1 caps=penalties,logit_bias,logprobs
+qsrv: start model=./model context=256 max_concurrent=1 caps=penalties,logit_bias,logprobs,tool_gate
 qsrv: start listening=127.0.0.1:8080
 ```
 
