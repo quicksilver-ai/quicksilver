@@ -450,6 +450,160 @@ test "quickdraft.planner: IRLS calibration, StepCosts, compute-knee protection, 
     try std.testing.expect(topo_flat.nodes_per_depth[1] >= topo_sharp.nodes_per_depth[1]);
 }
 
+/// Two requests that draft 0 to 3 tokens each. A round of `w` rows takes `times[w]` ms, and each next draft is right
+/// with `chance`: as a fraction that adds up over the rounds, or drawn.
+const GroupSim = struct {
+    planner: qd.SplashGroupPlanner = .{},
+    chance: f32,
+    random: ?std.Random = null,
+    width: u8 = 0,
+    rounds: u32 = 0,
+    ms: f64 = 0.0,
+    tokens: f64 = 0.0,
+    left_over: f64 = 0.0,
+    /// The rounds that were not plain, counted from the start.
+    tries: [2048]u32 = undefined,
+    n_tries: usize = 0,
+
+    const times = [_]f32{ 0.0, 6.9, 12.5, 14.6, 16.5 };
+
+    fn patient(chance: f32) GroupSim {
+        return .{ .chance = chance, .planner = .{ .max_reprobe_wait = 512, .step_costs = .{ .warmup_samples = 0 } } };
+    }
+
+    fn accepted(self: *GroupSim, w: u8) u32 {
+        if (self.random) |random| {
+            var sum: u32 = 2;
+            for (0..2) |_| {
+                for (1..w) |_| {
+                    if (random.float(f32) >= self.chance) break;
+                    sum += 1;
+                }
+            }
+            return sum;
+        }
+        var each: f64 = 0.0;
+        for (0..w) |i| each += std.math.pow(f64, self.chance, @floatFromInt(i));
+        const exact = 2.0 * each + self.left_over;
+        self.left_over = exact - @floor(exact);
+        return @intFromFloat(@floor(exact));
+    }
+
+    fn run(self: *GroupSim, n: usize) void {
+        for (0..n) |_| {
+            self.width = self.planner.chooseWidthInRange(2, self.width, 1, 4);
+            if (self.width > 1) {
+                self.tries[self.n_tries] = self.rounds;
+                self.n_tries += 1;
+            }
+            const got = self.accepted(self.width);
+            self.rounds += 1;
+            self.ms += times[self.width];
+            self.tokens += @floatFromInt(got);
+            self.planner.recordRound(2, self.width, times[self.width], got, false);
+        }
+    }
+
+    fn againstPlain(self: *const GroupSim) f64 {
+        return self.tokens / self.ms / (2.0 / times[1]) - 1.0;
+    }
+};
+
+test "quickdraft.planner: a group tries another width every 64 rounds, or waits twice as long after each lost try" {
+    var today: GroupSim = .{ .chance = 0.0 };
+    today.run(1024);
+    // 5 rounds for each of 4 widths, and then a try after every 64 plain rounds.
+    try std.testing.expectEqual(@as(usize, 15 + 15), today.n_tries);
+    for (today.tries[15..today.n_tries], 0..) |at, i| {
+        try std.testing.expectEqual(@as(u32, @intCast(20 + 64 + 65 * i)), at);
+    }
+
+    var patient: GroupSim = .patient(0.0);
+    patient.run(2048);
+    // 3 rounds for each width, and waits of 64, 128, 256, 512 and 512 rounds.
+    try std.testing.expectEqualSlices(u32, &.{ 76, 205, 462, 975, 1488, 2001 }, patient.tries[9..patient.n_tries]);
+
+    // A limit below the first wait changes nothing.
+    var low: GroupSim = .{ .chance = 0.0, .planner = .{ .max_reprobe_wait = 0 } };
+    low.run(1024);
+    try std.testing.expectEqualSlices(u32, today.tries[0..today.n_tries], low.tries[0..low.n_tries]);
+}
+
+test "quickdraft.planner: a group waits 64 rounds again after a won try or a near miss, not after a clear loss" {
+    var sim: GroupSim = .patient(0.0);
+    sim.run(1000);
+    const lane = sim.planner.laneStateConst(2).?;
+    try std.testing.expectEqual(@as(u32, 512), lane.reprobe_wait);
+    // Drafts are always right from now on: the next try wins and stays.
+    sim.chance = 1.0;
+    while (lane.reprobe_wait != 64) {
+        try std.testing.expect(sim.rounds < 1000 + 512 + 3);
+        sim.run(1);
+    }
+    sim.run(1);
+    try std.testing.expect(sim.width > 1);
+
+    var gp: qd.SplashGroupPlanner = .{ .max_reprobe_wait = 512, .step_costs = .{ .warmup_samples = 0 } };
+    const plainRounds = struct {
+        fn run(p: *qd.SplashGroupPlanner, n: usize) !void {
+            for (0..n) |_| {
+                try std.testing.expectEqual(@as(u8, 1), p.chooseWidthInRange(2, 1, 1, 2));
+                p.recordRound(2, 1, 6.9, 2, false);
+            }
+        }
+    }.run;
+    for (0..3) |_| gp.recordRound(2, 1, 6.9, 2, false);
+    for (0..3) |_| gp.recordRound(2, 2, 12.5, 2, false);
+    // The first round of this try looks good, the two after it do not: a clear loss.
+    try plainRounds(&gp, 64);
+    for ([_]u32{ 4, 2, 2 }) |got| {
+        try std.testing.expectEqual(@as(u8, 2), gp.chooseWidthInRange(2, 1, 1, 2));
+        gp.recordRound(2, 2, 12.5, got, false);
+    }
+    try std.testing.expectEqual(@as(u32, 128), gp.laneStateConst(2).?.reprobe_wait);
+
+    // One round at 83 % of the present rate: a near miss, and plain steps go on.
+    try plainRounds(&gp, 128);
+    try std.testing.expectEqual(@as(u8, 2), gp.chooseWidthInRange(2, 1, 1, 2));
+    gp.recordRound(2, 2, 12.5, 3, false);
+    try std.testing.expectEqual(@as(u32, 64), gp.laneStateConst(2).?.reprobe_wait);
+    try std.testing.expectEqual(@as(u8, 1), gp.chooseWidthInRange(2, 2, 1, 2));
+}
+
+test "quickdraft.planner: a reset of the group planner keeps its settings and forgets its rounds" {
+    var gp: qd.SplashGroupPlanner = .{
+        .max_reprobe_wait = 512,
+        .hysteresis = 0.1,
+        .knee = .{ .max_pooled_width = 3 },
+        .step_costs = .{ .warmup_samples = 0 },
+    };
+    const fresh = gp;
+    gp.recordRound(2, 1, 6.9, 2, false);
+    try std.testing.expect(gp.laneStateConst(2) != null);
+    gp.reset();
+    try std.testing.expectEqualDeep(fresh, gp);
+}
+
+test "quickdraft.planner: longer waits and no throw-away rounds halve the cost of poor drafts and keep the good ones" {
+    // 1,024 rounds of a fresh planner with drawn drafts: the mean against plain steps.
+    const mean = struct {
+        fn of(start: GroupSim) f64 {
+            var sum: f64 = 0.0;
+            for (0..100) |seed| {
+                var prng = std.Random.DefaultPrng.init(seed);
+                var sim = start;
+                sim.random = prng.random();
+                sim.run(1024);
+                sum += sim.againstPlain();
+            }
+            return sum / 100.0;
+        }
+    }.of;
+    try std.testing.expect(mean(.{ .chance = 0.3 }) < -0.02);
+    try std.testing.expect(mean(.patient(0.3)) > -0.0125);
+    try std.testing.expect(mean(.patient(0.765)) > mean(.{ .chance = 0.765 }) - 0.01);
+}
+
 // ── 4. Drafter Backends (DFlash2, MTP, N-gram) & B=64 Pool ───────────────────
 
 test "quickdraft.drafters: DFlash2 mask block, lattice tree, sliding-window eviction, and MTP tree pruning" {
