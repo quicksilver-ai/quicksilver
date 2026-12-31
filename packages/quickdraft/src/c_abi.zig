@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Pinned C ABI v4 for `quickdraft` (`libquickdraft`).
+//! Pinned C ABI v5 for `quickdraft` (`libquickdraft`).
 //!
 //! Exports deterministic `extern struct` layouts and `callconv(.c)` entrypoints routed through
 //! `cabi_error.Slot` so failing calls always leave a non-empty diagnostic readable via
@@ -10,7 +10,7 @@
 //! - `qd_verify_*` (target-match greedy/sample-and-compare, full-vocab SpecInfer with `QdProposalKind`, Philox PRNG)
 //! - `qd_planner_*` (EV width optimizer, IRLS VerifyBudget, StepCosts, Splash-Tree allocator, Handle-keyed stats)
 //! - `qd_ngram_*` (variable-order suffix prompt-lookup handle backed by `SuffixIndex.lookupTail`)
-//! - `qd_batch_pool_*` (`B=1..64` generation-tagged handle + round pack/commit/abort/KV-rewind coordinator)
+//! - `qd_batch_pool_*` (generation-tagged handle + round pack/commit/abort/KV-rewind coordinator)
 
 const std = @import("std");
 const cabi_error = @import("cabi_error");
@@ -28,7 +28,7 @@ const Handle = lifecycle.Handle;
 const QuickdraftErrorTag = struct {};
 const Err = cabi_error.Slot(QuickdraftErrorTag, 1024);
 
-pub const QD_ABI_VERSION: u32 = 4;
+pub const QD_ABI_VERSION: u32 = 5;
 pub const QD_VERSION_PACKED: u32 = (0 << 16) | (4 << 8) | 0; // 0.4.0
 pub const QD_VERSION_STR: [:0]const u8 = "0.4.0";
 
@@ -161,9 +161,9 @@ pub const QdVerifyResult = extern struct {
     stopped_on_eos: u8 = 0,
     accepted_nodes: [tree_mod.MAX_TREE_NODES]u16 = @splat(0),
     emitted_tokens: [tree_mod.MAX_TREE_NODES]i32 = @splat(0),
-    /// Generation-tagged slot handle copied from `QdPackedBatchInfo.slot_handles[i]`.
+    /// Generation-tagged slot handle copied from `QdPackedSlot.slot_handle`.
     slot_handle: u64 = QD_HANDLE_INVALID,
-    /// Per-slot round token copied from `QdPackedBatchInfo.slot_rounds[i]`.
+    /// Per-slot round token copied from `QdPackedSlot.round`.
     round: u32 = 0,
     _pad_end: u32 = 0,
 };
@@ -180,7 +180,7 @@ pub const QdPlannerConfig = extern struct {
     max_pooled_width: u8 = planner_defaults.knee.max_pooled_width,
     max_solo_width: u8 = planner_defaults.knee.max_solo_width,
     _pad: [2]u8 = @splat(0),
-    /// Must equal `QD_ABI_VERSION` (4); older or zero versions are refused.
+    /// Must equal `QD_ABI_VERSION` (5); older or zero versions are refused.
     abi_version: u32 = QD_ABI_VERSION,
 };
 
@@ -214,17 +214,16 @@ pub const QdSlotConfig = extern struct {
     anchor_token: i32 = 0,
     drafter_kind: u8 = @backingInt(drafters_mod.DrafterKind.ngram),
     _pad: [3]u8 = @splat(0),
-    /// Must equal `QD_ABI_VERSION` (4); older or zero versions are refused.
+    /// Must equal `QD_ABI_VERSION` (5); older or zero versions are refused.
     abi_version: u32 = QD_ABI_VERSION,
 };
 
+pub const QdPackedSlot = drafters_mod.PackedSlot;
+
 pub const QdPackedBatchInfo = extern struct {
-    slot_handles: [drafters_mod.MAX_POOL_SLOTS]u64 = @splat(QD_HANDLE_INVALID),
-    slot_rounds: [drafters_mod.MAX_POOL_SLOTS]u32 = @splat(0),
-    slot_count: u32 = 0,
     total_tokens: u32 = 0,
     uniform_width: u16 = 0,
-    _pad: [6]u8 = @splat(0),
+    _pad: [2]u8 = @splat(0),
 };
 
 pub const QdSlotKvOp = extern struct {
@@ -344,9 +343,12 @@ comptime {
     if (@offsetOf(QdSlotConfig, "drafter_kind") != 12) @compileError("QdSlotConfig.drafter_kind offset drift");
     if (@offsetOf(QdSlotConfig, "abi_version") != 16) @compileError("QdSlotConfig.abi_version offset drift");
 
-    if (@sizeOf(QdPackedBatchInfo) != 784) @compileError("QdPackedBatchInfo ABI size drift");
-    if (@offsetOf(QdPackedBatchInfo, "slot_rounds") != 512) @compileError("QdPackedBatchInfo.slot_rounds offset drift");
-    if (@offsetOf(QdPackedBatchInfo, "slot_count") != 768) @compileError("QdPackedBatchInfo.slot_count offset drift");
+    if (@sizeOf(QdPackedSlot) != 24) @compileError("QdPackedSlot ABI size drift");
+    if (@offsetOf(QdPackedSlot, "round") != 8) @compileError("QdPackedSlot.round offset drift");
+    if (@offsetOf(QdPackedSlot, "width") != 16) @compileError("QdPackedSlot.width offset drift");
+    if (@sizeOf(QdPackedBatchInfo) != 8) @compileError("QdPackedBatchInfo ABI size drift");
+    // `batchPoolPackTreesImpl` reads the caller's `uint64_t` handles in place.
+    if (@as(u64, @bitCast(Handle{ .slot = 1, .generation = 2 })) != (Handle{ .slot = 1, .generation = 2 }).toU64()) @compileError("Handle is not its uint64_t");
 
     if (@sizeOf(QdSlotKvOp) != 1056) @compileError("QdSlotKvOp ABI size drift");
     if (@offsetOf(QdSlotKvOp, "slot_handle") != 0) @compileError("QdSlotKvOp.slot_handle offset drift");
@@ -994,25 +996,23 @@ fn batchPoolPackTreesImpl(
     out_tokens: ?[*]i32,
     out_positions: ?[*]i32,
     out_parents: ?[*]i32,
-    out_slot_offsets: ?[*]u32,
-    out_slot_widths: ?[*]u16,
     out_cap: usize,
+    out_slots: ?[*]QdPackedSlot,
     out_info: ?*QdPackedBatchInfo,
 ) ApiError!c_int {
     const pool: *drafters_mod.BatchDraftPool = @ptrCast(@alignCast(raw orelse return error.InvalidArg));
-    if (num_slots > drafters_mod.MAX_POOL_SLOTS) return error.InvalidShape;
+    if (num_slots > pool.max_slots) return error.InvalidShape;
     const sh_raw = slot_handles orelse return error.InvalidArg;
     const tptrs = trees orelse return error.InvalidArg;
     const ot = out_tokens orelse return error.InvalidArg;
     const op = out_positions orelse return error.InvalidArg;
+    const os = out_slots orelse return error.InvalidArg;
 
-    var handles: [drafters_mod.MAX_POOL_SLOTS]Handle = undefined;
-    var tree_refs: [drafters_mod.MAX_POOL_SLOTS]*const tree_mod.TreeDraft = undefined;
-    for (0..num_slots) |i| {
-        handles[i] = Handle.fromU64(sh_raw[i]);
-        const raw_t = tptrs[i] orelse return error.InvalidArg;
-        tree_refs[i] = @ptrCast(@alignCast(raw_t));
+    for (tptrs[0..num_slots]) |t| {
+        if (t == null) return error.InvalidArg;
     }
+    const handles: [*]const Handle = @ptrCast(sh_raw);
+    const tree_refs: [*]const *const tree_mod.TreeDraft = @ptrCast(tptrs); // none is null
 
     const parents_slice: ?[]i32 = if (out_parents) |par| par[0..out_cap] else null;
     const batch = pool.packTrees(
@@ -1022,20 +1022,14 @@ fn batchPoolPackTreesImpl(
         ot[0..out_cap],
         op[0..out_cap],
         parents_slice,
+        os[0..num_slots],
     ) catch |err| return fromDrafterErr(err);
 
-    if (out_slot_offsets) |so| @memcpy(so[0..batch.slot_count], batch.slot_offsets[0..batch.slot_count]);
-    if (out_slot_widths) |sw| @memcpy(sw[0..batch.slot_count], batch.slot_widths[0..batch.slot_count]);
     if (out_info) |info| {
         info.* = .{
-            .slot_count = @intCast(batch.slot_count),
             .total_tokens = @intCast(batch.total_tokens),
             .uniform_width = batch.uniform_width,
         };
-        for (0..batch.slot_count) |i| {
-            info.slot_handles[i] = batch.slot_handles[i].toU64();
-            info.slot_rounds[i] = batch.slot_rounds[i];
-        }
     }
     return QD_OK;
 }
@@ -1831,9 +1825,8 @@ pub export fn qd_batch_pool_pack_trees(
     out_tokens: ?[*]i32,
     out_positions: ?[*]i32,
     out_parents: ?[*]i32,
-    out_slot_offsets: ?[*]u32,
-    out_slot_widths: ?[*]u16,
     out_cap: usize,
+    out_slots: ?[*]QdPackedSlot,
     out_info: ?*QdPackedBatchInfo,
 ) callconv(.c) c_int {
     return Err.callStatus("qd_batch_pool_pack_trees", mapApiErr, batchPoolPackTreesImpl, .{
@@ -1845,9 +1838,8 @@ pub export fn qd_batch_pool_pack_trees(
         out_tokens,
         out_positions,
         out_parents,
-        out_slot_offsets,
-        out_slot_widths,
         out_cap,
+        out_slots,
         out_info,
     });
 }
