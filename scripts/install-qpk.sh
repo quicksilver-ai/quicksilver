@@ -1243,7 +1243,14 @@ except Exception as exc:
 lines += [f'qpk: updated shell profile: {path}' for path in updated_files]
 lines += late_notes + env_notes + profile_notes
 if not already_in_path:
-    lines += ['To use qpk in this shell, run:', f'  {active_cmd}']
+    if updated_files:
+        lines += [
+            'Note: new shells have qpk on PATH automatically. To use qpk in this shell now, run:',
+            f'  {active_cmd}',
+        ]
+    else:
+        lines += ['To use qpk in this shell, run:', f'  {active_cmd}']
+lines += ["Note: run 'qpk --help' for available commands and usage."]
 try:
     sys.stdout.reconfigure(errors='backslashreplace')
     print('\n'.join(lines), flush=True)
