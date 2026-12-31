@@ -1029,13 +1029,13 @@ pub const Scheduler = struct {
     pub fn planNextStep(self: *Scheduler) Error!StepPlan {
         self.ledger.checkOwnerThread() catch return Error.WrongThread;
         self.step_counter += 1;
-        self.plan_turn +%= 1;
 
         var plan: StepPlan = .{
             .step_id = @intCast(@min(self.step_counter, std.math.maxInt(u32))),
         };
 
         try self.admitPending(&plan.evicted_pages, &plan.evicted_bytes);
+        self.plan_turn +%= 1; // only for a plan that comes out: the last one has to stay valid after an error
 
         const has_prefill = self.slot_pool.prefilling_count > 0;
         const has_decode = self.slot_pool.decoding_count > 0;

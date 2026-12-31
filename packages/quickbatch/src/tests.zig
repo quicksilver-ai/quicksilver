@@ -2401,6 +2401,26 @@ test "quickbatch.scheduler: the items of a plan stay as they are while the next 
     try std.testing.expectEqualSlices(u32, &.{ 1, 3, 3 }, &kinds);
 }
 
+test "quickbatch.scheduler: a plan that fails does not cost the items of the last one" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var sched = try qb.Scheduler.init(failing.allocator(), .{ .max_batch_size = 2, .total_kv_pages = 8, .page_size = 8, .bytes_per_page = 1024, .state_kinds = .attention_only });
+    defer sched.deinit();
+    try submitMany(&sched, 1);
+    const plan = try sched.planNextStep();
+    const copy = plan.items[0];
+    try sched.commitPrefill(copy.slot_handle, copy.token_count, 0);
+    try sched.submit(.{ .request_id = 2, .prompt_tokens = &.{ 5, 6 }, .max_new_tokens = 1 });
+
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, sched.planNextStep());
+    try std.testing.expect(failing.has_induced_failure);
+    failing.fail_index = std.math.maxInt(usize);
+
+    const next = try sched.planNextStep();
+    try std.testing.expectEqual(qb.StepKind.decode_batch, next.stepKind());
+    try std.testing.expectEqualSlices(qb.StepItem, &.{copy}, plan.slice());
+}
+
 test "quickbatch.scheduler: only as many requests run as the engine has places for" {
     var ledger = try qc.Ledger.init(std.testing.allocator, .{ .max_slots = 8, .num_pages = 8, .page_size = 8, .bytes_per_page = 1024, .state_kinds = .attention_only });
     defer ledger.deinit();
