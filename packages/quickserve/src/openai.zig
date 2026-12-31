@@ -1250,7 +1250,7 @@ pub const ActiveGeneration = struct {
                 return switch (err) {
                     error.ServerShuttingDown => blk: {
                         if (diag_ctx.sink) |sink| {
-                            sink.writeRefusal(io, diag_ctx.clock.nowNs(io), 503, "server_shutting_down", host.status());
+                            sink.writeRefusal(io, diag_ctx.clock.nowNs(io), 503, "server_shutting_down", host);
                         }
                         break :blk .{ .err = .{
                             .status = .service_unavailable,
@@ -1276,7 +1276,7 @@ pub const ActiveGeneration = struct {
             if (lp_ring_opt) |r| gpa.destroy(r);
             if (submit_verdict.code == .busy) {
                 if (diag_ctx.sink) |sink| {
-                    sink.writeRefusal(io, diag_ctx.clock.nowNs(io), 429, "engine_busy", host.status());
+                    sink.writeRefusal(io, diag_ctx.clock.nowNs(io), 429, "engine_busy", host);
                 }
             }
             return .{ .err = mapVerdictError(submit_verdict) };

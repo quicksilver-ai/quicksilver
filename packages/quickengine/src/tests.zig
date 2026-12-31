@@ -4029,7 +4029,7 @@ test "cancel of waiting request emits finished outside inbox lock (re-entrant st
     try std.testing.expect(rctx.resubmit_ok);
 }
 
-test "conc-ux: Open.max_concurrent = 0 takes 1 and says so in Info.startup" {
+test "conc-ux: Open.max_concurrent = 0 uses model-reported max_concurrent (> 1)" {
     ensureMockRegistered();
 
     const eng: *const abi.Engine = &qe.builtin_engine;
@@ -4051,7 +4051,7 @@ test "conc-ux: Open.max_concurrent = 0 takes 1 and says so in Info.startup" {
     const handle = eng.open.?(&o, &info, &v) orelse return error.OpenFailed;
     defer eng.close.?(handle);
 
-    try std.testing.expectEqual(@as(u32, 1), info.max_concurrent);
-    try std.testing.expect(std.mem.indexOf(u8, info.startupSlice(), "auto") != null);
-    try std.testing.expect(std.mem.indexOf(u8, info.startupSlice(), "1") != null);
+    // Mock model reports QsModelInfo.max_concurrent = 4; Open.max_concurrent = 0 (auto)
+    // must preserve the model's auto-chosen slot count rather than clamping it to 1.
+    try std.testing.expectEqual(@as(u32, 4), info.max_concurrent);
 }

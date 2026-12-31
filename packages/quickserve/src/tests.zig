@@ -84,6 +84,7 @@ const FakeEngineState = struct {
     burst_write_delay_ns: u64 = 0,
     reader_delay_ns: u64 = 0,
     reader_delay_calls: std.atomic.Value(u32) = .init(0),
+    status_calls: std.atomic.Value(u32) = .init(0),
     status_running_override: std.atomic.Value(u32) = .init(std.math.maxInt(u32)),
     status_waiting_override: std.atomic.Value(u32) = .init(std.math.maxInt(u32)),
 
@@ -870,6 +871,7 @@ fn fakeCancel(e: *anyopaque, id: u64) callconv(.c) void {
 
 fn fakeStatus(e: *anyopaque, out: *qe.Status) callconv(.c) void {
     const st: *FakeEngineState = @ptrCast(@alignCast(e));
+    _ = st.status_calls.fetchAdd(1, .acq_rel);
     const ov_r = st.status_running_override.load(.acquire);
     const ov_w = st.status_waiting_override.load(.acquire);
     if (ov_r != std.math.maxInt(u32) or ov_w != std.math.maxInt(u32)) {
@@ -10067,9 +10069,9 @@ test "conc-ux: CLI allows --max-concurrent 0 and refuses --context 0 and --memor
     try std.testing.expect(std.mem.indexOf(u8, qs.cli.formatParseError(error.ZeroMemoryBudget), "--memory-budget-mb") != null);
 }
 
-test "conc-ux: formatStartupReport notes auto fallback only when engine_says lacks auto" {
+test "conc-ux: formatStartupReport notes max_concurrent=0 (auto) running 1 without substring hiding" {
     const gpa = std.testing.allocator;
-    // Engine without auto note -> startup report notes fallback to 1.
+    // Neutral note emitted whenever auto was requested and engine runs 1, even if engine_says contains "auto".
     {
         var aw: std.Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
@@ -10085,27 +10087,46 @@ test "conc-ux: formatStartupReport notes auto fallback only when engine_says lac
             .caps = .{},
             .load_s = 0.1,
             .footprint_bytes = null,
-            .engine_says = "loaded 1 slot",
+            .engine_says = "autoregressive model loaded",
         });
-        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start note=max_concurrent=0 (auto) unsupported by engine; using 1\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start note=max_concurrent=0 (auto): the engine runs 1\n") != null);
     }
-    // Engine already reports auto in engine_says -> no duplicate note.
+    // Not emitted when engine runs > 1 or when auto was not requested.
     {
         var aw: std.Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
         try qs.diag.formatStartupReport(&aw.writer, .{
-            .engine = "builtin",
+            .engine = "ext",
             .abi_version = 2,
-            .name = "builtin",
+            .name = "ext",
             .version = "1.0",
             .model_dir = "/m",
             .context_window = 4096,
-            .max_concurrent = 1,
+            .max_concurrent = 4,
             .max_concurrent_auto_requested = true,
             .caps = .{},
             .load_s = 0.1,
             .footprint_bytes = null,
-            .engine_says = "quickengine(demo): 1 slots x 4096 ctx (no auto concurrency; using 1)",
+            .engine_says = "loaded 4 slots",
+        });
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start note=") == null);
+    }
+    {
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try qs.diag.formatStartupReport(&aw.writer, .{
+            .engine = "ext",
+            .abi_version = 2,
+            .name = "ext",
+            .version = "1.0",
+            .model_dir = "/m",
+            .context_window = 4096,
+            .max_concurrent = 1,
+            .max_concurrent_auto_requested = false,
+            .caps = .{},
+            .load_s = 0.1,
+            .footprint_bytes = null,
+            .engine_says = "loaded 1 slot",
         });
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start note=") == null);
     }
@@ -10183,13 +10204,14 @@ test "conc-ux: 429 engine_busy sends Retry-After: 1 and logs rate-limited refusa
         try std.testing.expectEqual(@as(u16, 429), r.status);
         try std.testing.expect(containsIgnoreCase(r.headers, "retry-after: 1"));
     }
-    // Snapshot: exactly one refused line so far.
+    // Snapshot: exactly one refused line so far, and host.status() was called only once (not on suppressed refusal).
     {
         sink.mu.lockUncancelable(io);
         defer sink.mu.unlock(io);
         try std.testing.expect(std.mem.indexOf(u8, log_cap.buf.items, "qsrv: refused status=429 code=engine_busy running=2 waiting=5\n") != null);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, log_cap.buf.items, "qsrv: refused "));
     }
+    try std.testing.expectEqual(@as(u32, 1), fake.status_calls.load(.acquire));
     // 3. Advance clock by 11 s -> next 429 logs again with suppressed=1.
     clk.ns.store(12_000_000_000, .release);
     {
@@ -10204,6 +10226,7 @@ test "conc-ux: 429 engine_busy sends Retry-After: 1 and logs rate-limited refusa
         try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log_cap.buf.items, "qsrv: refused "));
         try std.testing.expect(std.mem.indexOf(u8, log_cap.buf.items, "qsrv: refused status=429 code=engine_busy running=2 waiting=5 suppressed=1\n") != null);
     }
+    try std.testing.expectEqual(@as(u32, 2), fake.status_calls.load(.acquire));
 }
 
 test "conc-ux: 503 overload emits rate-limited refusal log and qsrv: req includes running= and waiting=" {
@@ -10296,7 +10319,8 @@ test "conc-ux: 503 overload emits rate-limited refusal log and qsrv: req include
     const got = try sr.interface.peekGreedy(12);
     try std.testing.expect(std.mem.indexOf(u8, got, "200 OK") != null);
 
-    // First 503 logs immediately; second at same clock time is suppressed.
+    // First 503 logs immediately; second at same clock time is suppressed without calling host.status().
+    const status_before_503 = fake.status_calls.load(.acquire);
     {
         var r1 = try sendRawHttp(gpa, io, port, "GET", "/health", null, null);
         defer r1.deinit(gpa);
@@ -10311,6 +10335,7 @@ test "conc-ux: 503 overload emits rate-limited refusal log and qsrv: req include
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, log_cap.buf.items, "qsrv: refused "));
         try std.testing.expect(std.mem.indexOf(u8, log_cap.buf.items, "qsrv: refused status=503 code=server_busy running=3 waiting=4\n") != null);
     }
+    try std.testing.expectEqual(status_before_503 + 1, fake.status_calls.load(.acquire));
 
     // Advance clock by 11 s -> next 503 logs with suppressed=1.
     clk.ns.store(13_000_000_000, .release);
@@ -10324,5 +10349,180 @@ test "conc-ux: 503 overload emits rate-limited refusal log and qsrv: req include
         defer sink.mu.unlock(io);
         try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log_cap.buf.items, "qsrv: refused "));
         try std.testing.expect(std.mem.indexOf(u8, log_cap.buf.items, "qsrv: refused status=503 code=server_busy running=3 waiting=4 suppressed=1\n") != null);
+    }
+    try std.testing.expectEqual(status_before_503 + 2, fake.status_calls.load(.acquire));
+}
+
+test "conc-ux: server_shutting_down refusal logs (ActiveGeneration + HttpServer) and writeRefusal clock rollback" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const LogCapture = struct {
+        gpa: Allocator,
+        buf: std.ArrayList(u8) = .empty,
+        fn write(ctx: ?*anyopaque, bytes: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.buf.appendSlice(self.gpa, bytes) catch {};
+        }
+    };
+
+    // 1. writeRefusal: suppressed call does not invoke host.status(); clock rollback (now_ns < last) logs again.
+    {
+        const StubHost = struct {
+            calls: u32 = 0,
+            pub fn status(self: *@This()) qe.Status {
+                self.calls += 1;
+                return .{ .running = 1, .waiting = 2 };
+            }
+        };
+        var stub: StubHost = .{};
+        var log_cap: LogCapture = .{ .gpa = gpa };
+        defer log_cap.buf.deinit(gpa);
+        var sink: qs.diag.LogSink = .{
+            .write_ctx = @ptrCast(&log_cap),
+            .write_fn = LogCapture.write,
+        };
+
+        sink.writeRefusal(io, 10_000_000_000, 429, "engine_busy", &stub);
+        try std.testing.expectEqual(@as(u32, 1), stub.calls);
+
+        // Within interval -> suppressed, status() not called.
+        sink.writeRefusal(io, 15_000_000_000, 429, "engine_busy", &stub);
+        try std.testing.expectEqual(@as(u32, 1), stub.calls);
+
+        // Clock moves backwards (now_ns < last) -> emits immediately with suppressed=1.
+        sink.writeRefusal(io, 5_000_000_000, 429, "engine_busy", &stub);
+        try std.testing.expectEqual(@as(u32, 2), stub.calls);
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log_cap.buf.items, "qsrv: refused "));
+        try std.testing.expect(std.mem.indexOf(u8, log_cap.buf.items, "qsrv: refused status=429 code=engine_busy running=1 waiting=2 suppressed=1\n") != null);
+    }
+
+    // 2. ActiveGeneration.start logs server_shutting_down when InflightTracker rejects with ServerShuttingDown.
+    {
+        var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+        fake.status_running_override.store(1, .release);
+        fake.status_waiting_override.store(3, .release);
+        g_fake_state = &fake;
+        defer g_fake_state = null;
+
+        var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m" }, 1700000000, null);
+        defer host.close();
+
+        var log_cap: LogCapture = .{ .gpa = gpa };
+        defer log_cap.buf.deinit(gpa);
+        var sink: qs.diag.LogSink = .{
+            .write_ctx = @ptrCast(&log_cap),
+            .write_fn = LogCapture.write,
+        };
+
+        const ShuttingDownTracker = struct {
+            var dummy: u8 = 0;
+            fn reg(_: *anyopaque, _: u64) qs.openai.InflightTracker.RegisterError!void {
+                return error.ServerShuttingDown;
+            }
+            fn noop(_: *anyopaque, _: u64) void {}
+        };
+        const tracker: qs.openai.InflightTracker = .{
+            .ctx = @ptrCast(&ShuttingDownTracker.dummy),
+            .register_fn = ShuttingDownTracker.reg,
+            .confirm_submitted_fn = ShuttingDownTracker.noop,
+            .unregister_fn = ShuttingDownTracker.noop,
+        };
+        const prompt = [_]u32{ 1, 2 };
+        const res = qs.openai.ActiveGeneration.start(io, gpa, &host, tracker, &prompt, 4, .{}, 0, .{ .sink = &sink });
+        switch (res) {
+            .ok => return error.TestUnexpectedResult,
+            .err => |e| try std.testing.expectEqual(std.http.Status.service_unavailable, e.status),
+        }
+        try std.testing.expect(std.mem.indexOf(u8, log_cap.buf.items, "qsrv: refused status=503 code=server_shutting_down running=1 waiting=3\n") != null);
+    }
+
+    // 3. HttpServer.handleRequest logs server_shutting_down on non-/health requests arriving during drain.
+    {
+        var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+        fake.status_running_override.store(2, .release);
+        fake.status_waiting_override.store(1, .release);
+        g_fake_state = &fake;
+        defer g_fake_state = null;
+
+        var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+            .model_dir = "m",
+            .served_model_name = "drain-model",
+        }, 1700000000, null);
+        defer host.close();
+        var tok = makeMockTokenizer();
+        defer tok.deinit();
+
+        var log_cap: LogCapture = .{ .gpa = gpa };
+        defer log_cap.buf.deinit(gpa);
+        var sink: qs.diag.LogSink = .{
+            .write_ctx = @ptrCast(&log_cap),
+            .write_fn = LogCapture.write,
+        };
+
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .diag_sink = &sink,
+        });
+        const port = srv.boundPort();
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.shutting_down.store(false, .release);
+            srv.stop();
+            srv_thread.join();
+            srv.deinit();
+        }
+
+        // Open a keep-alive connection and complete /health so the worker parks in receiveHead().
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        const ka = try addr.connect(io, .{ .mode = .stream });
+        defer ka.close(io);
+        var wbuf: [256]u8 = undefined;
+        var sw = ka.writer(io, &wbuf);
+        try sw.interface.print("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: keep-alive\r\n\r\n", .{port});
+        try sw.interface.flush();
+
+        var tmp: [256]u8 = undefined;
+        var got_health: std.ArrayList(u8) = .empty;
+        defer got_health.deinit(gpa);
+        while (std.mem.indexOf(u8, got_health.items, "{\"status\":\"ok\"}\n") == null) {
+            const rc = std.c.read(ka.socket.handle, &tmp, tmp.len);
+            if (rc < 0 and std.posix.errno(rc) == .INTR) continue;
+            if (rc <= 0) return error.TestUnexpectedResult;
+            try got_health.appendSlice(gpa, tmp[0..@intCast(rc)]);
+        }
+
+        // Wait until the worker loops past the `shutting_down` check and parks in `receiveHead()` (`reading == true`).
+        {
+            var waited: usize = 0;
+            while (waited < 500) : (waited += 1) {
+                srv.mu.lockUncancelable(io);
+                const parked = srv.live_sockets.items.len == 1 and srv.live_sockets.items[0].reading;
+                srv.mu.unlock(io);
+                if (parked) break;
+                io.sleep(std.Io.Duration.fromMilliseconds(2), .awake) catch {};
+            }
+        }
+
+        // Enter shutting_down while the worker is already parked in receiveHead(), then send /v1/models.
+        srv.shutting_down.store(true, .release);
+        try sw.interface.print("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\n\r\n", .{port});
+        try sw.interface.flush();
+
+        var got_503: std.ArrayList(u8) = .empty;
+        defer got_503.deinit(gpa);
+        while (true) {
+            const rc = std.c.read(ka.socket.handle, &tmp, tmp.len);
+            if (rc < 0 and std.posix.errno(rc) == .INTR) continue;
+            if (rc <= 0) break;
+            try got_503.appendSlice(gpa, tmp[0..@intCast(rc)]);
+        }
+        try std.testing.expect(std.mem.startsWith(u8, got_503.items, "HTTP/1.1 503"));
+        {
+            sink.mu.lockUncancelable(io);
+            defer sink.mu.unlock(io);
+            try std.testing.expect(std.mem.indexOf(u8, log_cap.buf.items, "qsrv: refused status=503 code=server_shutting_down running=2 waiting=1\n") != null);
+        }
     }
 }

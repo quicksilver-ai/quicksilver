@@ -574,7 +574,7 @@ pub const HttpServer = struct {
     /// client. Beyond `MAX_FINISHING_REFUSALS` the connection closes right after the answer, as an overload limit.
     fn refuse(self: *HttpServer, fd: std.posix.fd_t, reason: []const u8) void {
         const code = if (self.shutting_down.load(.acquire)) "server_shutting_down" else "server_busy";
-        self.logSink().writeRefusal(self.io, self.config.diag_clock.nowNs(self.io), 503, code, self.host.status());
+        self.logSink().writeRefusal(self.io, self.config.diag_clock.nowNs(self.io), 503, code, self.host);
         if (self.admitRefusal(fd)) {
             if (std.Thread.spawn(.{}, refusalThreadMain, .{ self, fd, reason })) |t| {
                 t.detach();
@@ -865,7 +865,7 @@ pub const HttpServer = struct {
         }
 
         if (self.shutting_down.load(.acquire)) {
-            self.logSink().writeRefusal(self.io, self.config.diag_clock.nowNs(self.io), 503, "server_shutting_down", self.host.status());
+            self.logSink().writeRefusal(self.io, self.config.diag_clock.nowNs(self.io), 503, "server_shutting_down", self.host);
             openai.respondError(req, arena, .{
                 .status = .service_unavailable,
                 .message = "server is shutting down",

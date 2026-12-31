@@ -194,7 +194,7 @@ typedef struct QsOpen {
     QsStr model_type;
     QsStr config_json;
     uint32_t context;
-    uint32_t max_concurrent;
+    uint32_t max_concurrent; /* 0 = auto (as many as memory allows); an engine without auto takes 1 and says so in Info.startup. */
     uint64_t memory_budget; /* bytes; 0 = no budget. An engine that needs more must refuse to open. */
     QsStr settings_json;
     QsStr options_json;

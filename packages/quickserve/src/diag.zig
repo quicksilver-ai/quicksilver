@@ -601,8 +601,8 @@ pub fn formatStartupReport(w: *std.Io.Writer, info: StartupInfo) !void {
         try w.writeByte('\n');
     }
 
-    if (info.max_concurrent_auto_requested and info.max_concurrent == 1 and std.mem.indexOf(u8, info.engine_says, "auto") == null) {
-        try w.writeAll("qsrv: start note=max_concurrent=0 (auto) unsupported by engine; using 1\n");
+    if (info.max_concurrent_auto_requested and info.max_concurrent == 1) {
+        try w.writeAll("qsrv: start note=max_concurrent=0 (auto): the engine runs 1\n");
     }
 }
 
@@ -797,8 +797,9 @@ pub const LogSink = struct {
 
     /// Emit a rate-limited diagnostic line when a request is refused (`429` or `503`).
     /// At most one line is emitted per `refusal_interval_ns`; suppressed refusals are counted
-    /// and reported on the next emitted line.
-    pub fn writeRefusal(self: *LogSink, io: std.Io, now_ns: i128, status_code: u16, code: []const u8, st: qe.Status) void {
+    /// and reported on the next emitted line. `host.status()` is queried only when a line is
+    /// actually emitted, so suppressed floods do not call into the engine.
+    pub fn writeRefusal(self: *LogSink, io: std.Io, now_ns: i128, status_code: u16, code: []const u8, host: anytype) void {
         self.refusal_mu.lockUncancelable(io);
         if (self.last_refusal_log_ns) |last| {
             if (now_ns >= last and now_ns - last < self.refusal_interval_ns) {
@@ -812,6 +813,7 @@ pub const LogSink = struct {
         self.last_refusal_log_ns = now_ns;
         self.refusal_mu.unlock(io);
 
+        const st: qe.Status = host.status();
         var buf: [512]u8 = undefined;
         var w = std.Io.Writer.fixed(&buf);
         const ok = blk: {
