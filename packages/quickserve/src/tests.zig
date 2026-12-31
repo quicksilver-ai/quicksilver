@@ -8699,7 +8699,11 @@ const ConnServer = struct {
     }
 
     fn waitForConnections(self: *ConnServer, want: u32) !void {
-        return waitForConnectionCount(&self.srv, want);
+        return waitForConnectionCountWithin(&self.srv, want, 5_000);
+    }
+
+    fn waitForConnectionsWithin(self: *ConnServer, want: u32, limit_ms: i64) !void {
+        return waitForConnectionCountWithin(&self.srv, want, limit_ms);
     }
 
     fn waitHealthy(self: *ConnServer, limit_ms: i64) !void {
@@ -8720,7 +8724,11 @@ fn connectionCount(srv: *qs.HttpServer) u32 {
 }
 
 fn waitForConnectionCount(srv: *qs.HttpServer, want: u32) !void {
-    const deadline_ms = testNowMs() + 5_000;
+    return waitForConnectionCountWithin(srv, want, 5_000);
+}
+
+fn waitForConnectionCountWithin(srv: *qs.HttpServer, want: u32, limit_ms: i64) !void {
+    const deadline_ms = testNowMs() + limit_ms;
     while (connectionCount(srv) != want) {
         if (testNowMs() >= deadline_ms) return error.TestUnexpectedResult;
         testSleepMs(2);
@@ -8763,6 +8771,33 @@ const ConnClient = struct {
     /// Reads until the server closes or `timeout_ms` has passed.
     fn readAll(self: ConnClient, timeout_ms: i32) ![]u8 {
         return readWithPollTimeout(std.testing.allocator, self.fd, timeout_ms);
+    }
+
+    const ReadOutcome = union(enum) {
+        eof: []u8,
+        timed_out: []u8,
+    };
+
+    /// Reads until clean EOF or `timeout_ms`, distinguishing timeouts from empty EOF and read errors.
+    fn readAllDetailed(self: ConnClient, timeout_ms: i32) !ReadOutcome {
+        const gpa = std.testing.allocator;
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(gpa);
+        var buf: [2048]u8 = undefined;
+        const deadline_ms = testNowMs() + timeout_ms;
+        while (true) {
+            const rem: i32 = @intCast(@max(@as(i64, 0), deadline_ms - testNowMs()));
+            var pfd = [_]std.posix.pollfd{.{ .fd = self.fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            const ready = std.posix.poll(&pfd, rem) catch return error.ClientReadFailed;
+            if (ready == 0) return .{ .timed_out = try out.toOwnedSlice(gpa) };
+            const n = std.c.read(self.fd, &buf, buf.len);
+            if (n == 0) return .{ .eof = try out.toOwnedSlice(gpa) };
+            if (n < 0) {
+                if (std.posix.errno(n) == .INTR) continue;
+                return error.ClientReadFailed;
+            }
+            try out.appendSlice(gpa, buf[0..@intCast(n)]);
+        }
     }
 
     /// Reads at most 16 KiB each `pause_ms` until the server closes.
@@ -9851,27 +9886,58 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
     for (0..N) |i| {
         clients[i] = try ConnClient.open(server.port());
         opened += 1;
-        if (opened % GROUP == 0) try server.waitForConnections(@intCast(opened));
+        if (opened % GROUP == 0) try server.waitForConnectionsWithin(@intCast(opened), ANSWER_LIMIT_MS);
     }
 
     const Shared = struct {
+        io: std.Io,
         clients: []const ConnClient,
-        ready: std.atomic.Value(usize) = .init(0),
-        go: std.atomic.Value(bool) = .init(false),
+        gate_mu: std.Io.Mutex = .init,
+        gate_cond: std.Io.Condition = .init,
+        ready: usize = 0,
+        go: bool = false,
         ok_count: std.atomic.Value(usize) = .init(0),
         status_503: std.atomic.Value(usize) = .init(0),
         other_status: std.atomic.Value(usize) = .init(0),
         send_errors: std.atomic.Value(usize) = .init(0),
         read_errors: std.atomic.Value(usize) = .init(0),
+        read_timeouts: std.atomic.Value(usize) = .init(0),
         slowest_ms: std.atomic.Value(i64) = .init(0),
+        unexpected_mu: std.Io.Mutex = .init,
+        unexpected_set: bool = false,
+        unexpected_len: usize = 0,
+        unexpected_buf: [160]u8 = @splat(0),
+
+        fn recordUnexpected(self: *@This(), label: []const u8) void {
+            self.unexpected_mu.lockUncancelable(self.io);
+            defer self.unexpected_mu.unlock(self.io);
+            if (self.unexpected_set) return;
+            self.unexpected_set = true;
+            const n = @min(label.len, self.unexpected_buf.len);
+            @memcpy(self.unexpected_buf[0..n], label[0..n]);
+            self.unexpected_len = n;
+        }
+
+        fn firstLine(raw: []const u8, empty_label: []const u8) []const u8 {
+            if (raw.len == 0) return empty_label;
+            const end = std.mem.indexOfAny(u8, raw, "\r\n") orelse raw.len;
+            return raw[0..end];
+        }
     };
-    var shared: Shared = .{ .clients = &clients };
+    var shared: Shared = .{ .io = io, .clients = &clients };
 
     const Worker = struct {
         fn run(s: *Shared, idx: usize) void {
             const client = s.clients[idx];
-            _ = s.ready.fetchAdd(1, .acq_rel);
-            while (!s.go.load(.acquire)) testSleepMs(1);
+            // Park on the condition variable without burning CPU while the other threads start.
+            s.gate_mu.lockUncancelable(s.io);
+            s.ready += 1;
+            if (s.ready == N) s.gate_cond.broadcast(s.io);
+            while (!s.go) {
+                s.gate_cond.waitUncancelable(s.io, &s.gate_mu);
+            }
+            s.gate_mu.unlock(s.io);
+
             const wire =
                 "POST /v1/completions HTTP/1.1\r\n" ++
                 "Host: 127.0.0.1\r\n" ++
@@ -9884,9 +9950,19 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
                 return;
             };
             const sent_ms = testNowMs();
-            const raw = client.readAll(ANSWER_LIMIT_MS) catch {
+            const outcome = client.readAllDetailed(ANSWER_LIMIT_MS) catch {
                 _ = s.read_errors.fetchAdd(1, .acq_rel);
                 return;
+            };
+            const raw = switch (outcome) {
+                .eof => |buf| buf,
+                .timed_out => |buf| {
+                    defer std.testing.allocator.free(buf);
+                    _ = s.slowest_ms.fetchMax(testNowMs() - sent_ms, .acq_rel);
+                    _ = s.read_timeouts.fetchAdd(1, .acq_rel);
+                    s.recordUnexpected(Shared.firstLine(buf, "<timed out, 0 bytes>"));
+                    return;
+                },
             };
             defer std.testing.allocator.free(raw);
             _ = s.slowest_ms.fetchMax(testNowMs() - sent_ms, .acq_rel);
@@ -9896,6 +9972,7 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
                 _ = s.status_503.fetchAdd(1, .acq_rel);
             } else {
                 _ = s.other_status.fetchAdd(1, .acq_rel);
+                s.recordUnexpected(Shared.firstLine(raw, "<empty EOF>"));
             }
         }
     };
@@ -9903,18 +9980,24 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
     var threads: [N]std.Thread = undefined;
     var spawned: usize = 0;
     errdefer {
-        shared.go.store(true, .release);
+        shared.gate_mu.lockUncancelable(io);
+        shared.go = true;
+        shared.gate_cond.broadcast(io);
+        shared.gate_mu.unlock(io);
         for (threads[0..spawned]) |t| t.join();
     }
     for (0..N) |i| {
         threads[i] = try std.Thread.spawn(.{}, Worker.run, .{ &shared, i });
         spawned += 1;
     }
-    // Wait until all 256 worker threads are ready at the starting line, then fire together.
-    while (shared.ready.load(.acquire) < N) {
-        std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
+    // Wait until all 256 worker threads are parked at the starting line, then release them together.
+    shared.gate_mu.lockUncancelable(io);
+    while (shared.ready < N) {
+        shared.gate_cond.waitUncancelable(io, &shared.gate_mu);
     }
-    shared.go.store(true, .release);
+    shared.go = true;
+    shared.gate_cond.broadcast(io);
+    shared.gate_mu.unlock(io);
 
     for (threads[0..spawned]) |t| t.join();
     spawned = 0;
@@ -9922,19 +10005,22 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
     opened = 0;
 
     errdefer std.debug.print(
-        "256-client burst: ok={d} 503={d} other={d} send_err={d} read_err={d} submits={d} slowest={d} ms\n",
+        "256-client burst: ok={d} 503={d} other={d} send_err={d} read_err={d} timeouts={d} submits={d} slowest={d} ms first_unexpected=\"{s}\"\n",
         .{
             shared.ok_count.load(.acquire),
             shared.status_503.load(.acquire),
             shared.other_status.load(.acquire),
             shared.send_errors.load(.acquire),
             shared.read_errors.load(.acquire),
+            shared.read_timeouts.load(.acquire),
             server.fake.submit_count.load(.acquire),
             shared.slowest_ms.load(.acquire),
+            shared.unexpected_buf[0..shared.unexpected_len],
         },
     );
     try std.testing.expectEqual(@as(usize, 0), shared.send_errors.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), shared.read_errors.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), shared.read_timeouts.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), shared.status_503.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), shared.other_status.load(.acquire));
     try std.testing.expectEqual(N, shared.ok_count.load(.acquire));
