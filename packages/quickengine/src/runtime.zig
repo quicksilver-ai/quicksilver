@@ -931,7 +931,8 @@ pub const EngineRuntime = struct {
         const ctx_win: u32 = if (m_info.context_window > 0) m_info.context_window else quickplan.contextLength(o.context, 0);
 
         const model_conc: u32 = @max(m_info.max_concurrent, 1);
-        const requested_conc: u32 = if (o.max_concurrent > 0) @min(o.max_concurrent, model_conc) else model_conc;
+        const requested_conc: u32 = if (o.max_concurrent > 0) @min(o.max_concurrent, model_conc) else 1;
+        const auto_fallback = (o.max_concurrent == 0 and self.prompt_logits_dump_path == null);
         // Diagnostic prompt-logits dump forces one active request at a time so prefill chunks
         // from concurrent requests never interleave in the dump file.
         const eff_conc: u32 = if (self.prompt_logits_dump_path != null) 1 else requested_conc;
@@ -994,14 +995,34 @@ pub const EngineRuntime = struct {
 
         const raw_startup = m_info.startupSlice();
         if (raw_startup.len > 0) {
-            self.startup_len = @min(raw_startup.len, self.startup_buf.len);
-            @memcpy(self.startup_buf[0..self.startup_len], raw_startup[0..self.startup_len]);
+            if (auto_fallback and std.mem.indexOf(u8, raw_startup, "auto") == null) {
+                const formatted = std.fmt.bufPrint(
+                    &self.startup_buf,
+                    "{s} (no auto concurrency; using 1)",
+                    .{raw_startup},
+                ) catch blk: {
+                    const keep = @min(raw_startup.len, self.startup_buf.len);
+                    @memcpy(self.startup_buf[0..keep], raw_startup[0..keep]);
+                    break :blk self.startup_buf[0..keep];
+                };
+                self.startup_len = formatted.len;
+            } else {
+                self.startup_len = @min(raw_startup.len, self.startup_buf.len);
+                @memcpy(self.startup_buf[0..self.startup_len], raw_startup[0..self.startup_len]);
+            }
         } else {
-            const formatted = std.fmt.bufPrint(
-                &self.startup_buf,
-                "quickengine({s}): {d} slots x {d} ctx, chunk={d}, draft={d}",
-                .{ self.name_buf[0..self.name_len], eff_conc, ctx_win, chunk_sz, draft_cap },
-            ) catch "";
+            const formatted = if (auto_fallback)
+                std.fmt.bufPrint(
+                    &self.startup_buf,
+                    "quickengine({s}): {d} slots x {d} ctx, chunk={d}, draft={d} (no auto concurrency; using 1)",
+                    .{ self.name_buf[0..self.name_len], eff_conc, ctx_win, chunk_sz, draft_cap },
+                ) catch ""
+            else
+                std.fmt.bufPrint(
+                    &self.startup_buf,
+                    "quickengine({s}): {d} slots x {d} ctx, chunk={d}, draft={d}",
+                    .{ self.name_buf[0..self.name_len], eff_conc, ctx_win, chunk_sz, draft_cap },
+                ) catch "";
             self.startup_len = formatted.len;
         }
 

@@ -208,6 +208,8 @@ pub const Open = extern struct {
     model_type: Str,
     config_json: Str,
     context: u32,
+    /// Requested max concurrent sequences. 0 means auto (as many as memory allows);
+    /// an engine without auto takes 1 and says so in `Info.startup`.
     max_concurrent: u32,
     /// Memory budget in bytes. An engine that needs more must refuse to open (#1028). 0 means "no budget"; turn it into
     /// `quickplan`'s optional budget with `quickplan.budgetFromOpen`, where 0 means "nothing left".

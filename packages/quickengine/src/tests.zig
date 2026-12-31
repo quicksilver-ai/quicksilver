@@ -4028,3 +4028,30 @@ test "cancel of waiting request emits finished outside inbox lock (re-entrant st
     try std.testing.expectEqual(@as(u32, 0), rctx.seen_waiting);
     try std.testing.expect(rctx.resubmit_ok);
 }
+
+test "conc-ux: Open.max_concurrent = 0 takes 1 and says so in Info.startup" {
+    ensureMockRegistered();
+
+    const eng: *const abi.Engine = &qe.builtin_engine;
+    var th: TestHost = .{};
+    const host = th.host();
+    const o: abi.Open = .{
+        .model_dir = abi.Str.of("mock://nodraft"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 128,
+        .max_concurrent = 0,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    var info: abi.Info = undefined;
+    var v: abi.Verdict = .{};
+    const handle = eng.open.?(&o, &info, &v) orelse return error.OpenFailed;
+    defer eng.close.?(handle);
+
+    try std.testing.expectEqual(@as(u32, 1), info.max_concurrent);
+    try std.testing.expect(std.mem.indexOf(u8, info.startupSlice(), "auto") != null);
+    try std.testing.expect(std.mem.indexOf(u8, info.startupSlice(), "1") != null);
+}
