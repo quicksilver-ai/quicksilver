@@ -48,6 +48,8 @@ pub const default_fallback_base_ms: f32 = 9.0;
 pub const default_fallback_step_ms: f32 = 1.4;
 pub const default_hysteresis_margin: f32 = 0.05;
 pub const reprobe_interval: u32 = 64;
+/// A try that reaches this share of the present rate may have lost by chance, so it is no reason to wait longer.
+pub const reprobe_near_miss: f32 = 0.75;
 pub const outlier_clamp_ratio: f32 = 2.5;
 pub const mad_to_sigma: f32 = 1.4826;
 pub const low_n_cushion: f32 = 0.10;
@@ -526,13 +528,16 @@ pub const StepCostEntry = struct {
 pub const StepCosts = struct {
     entries: [step_cost_table_cap]StepCostEntry = @splat(.{}),
     seq: u64 = 0,
+    /// The first rounds of each shape that do not count, because its kernels may still be compiled.
+    /// `0` is for a caller that compiles them before the first round.
+    warmup_samples: u32 = step_cost_warmup_samples,
 
     pub fn init() StepCosts {
         return .{};
     }
 
     pub fn reset(self: *StepCosts) void {
-        self.* = .{};
+        self.* = .{ .warmup_samples = self.warmup_samples };
     }
 
     pub fn entryFor(self: *const StepCosts, active_lanes: u16, physical_w: u8) ?*const StepCostEntry {
@@ -604,7 +609,7 @@ pub const StepCosts = struct {
             return false;
         }
 
-        if (ent.warmup_seen < step_cost_warmup_samples) {
+        if (ent.warmup_seen < self.warmup_samples) {
             ent.warmup_seen += 1;
             return false;
         }
@@ -1052,8 +1057,21 @@ pub const SplashLaneState = struct {
     widths: [MAX_GROUP_WIDTH]WidthStats = @splat(.{}),
     total_rounds: u64 = 0,
     rounds_since_reprobe: u32 = 0,
+    /// The rounds to wait before the next try of another width.
+    reprobe_wait: u32 = reprobe_interval,
     last_chosen_w: u8 = 0,
     reprobe: ReprobeState = .{},
+
+    /// End the try of `tried_w`, which reached `rate`.
+    fn endReprobe(self: *SplashLaneState, tried_w: u8, rate: f32, planner: *const SplashGroupPlanner) void {
+        const incumbent_rate = self.reprobe.incumbent_rate;
+        self.reprobe = .{ .last_rejected_w = if (planner.wins(rate, incumbent_rate)) 0 else tried_w };
+        self.rounds_since_reprobe = 0;
+        self.reprobe_wait = if (rate >= incumbent_rate * reprobe_near_miss)
+            reprobe_interval
+        else
+            @min(self.reprobe_wait *| 2, @max(planner.max_reprobe_wait, reprobe_interval));
+    }
 };
 
 /// Exact-`(active_lanes, realized_w)` conservative group planner supporting `W in 1..8`
@@ -1063,6 +1081,9 @@ pub const SplashGroupPlanner = struct {
     step_costs: StepCosts = StepCosts.init(),
     knee: ComputeKneeConfig = .{},
     hysteresis: f32 = default_hysteresis_margin,
+    /// Each try of another width that clearly loses doubles the wait for the next one, from `reprobe_interval` up to
+    /// this number of rounds. A win or a near miss (`reprobe_near_miss`) starts at `reprobe_interval` again.
+    max_reprobe_wait: u32 = reprobe_interval,
     seq: u64 = 0,
 
     pub fn init() SplashGroupPlanner {
@@ -1070,9 +1091,9 @@ pub const SplashGroupPlanner = struct {
     }
 
     pub fn reset(self: *SplashGroupPlanner) void {
-        const knee = self.knee;
-        const hyst = self.hysteresis;
-        self.* = .{ .knee = knee, .hysteresis = hyst };
+        self.lanes = @splat(.{});
+        self.step_costs.reset();
+        self.seq = 0;
     }
 
     pub fn laneStateConst(self: *const SplashGroupPlanner, active_lanes: u16) ?*const SplashLaneState {
@@ -1131,6 +1152,10 @@ pub const SplashGroupPlanner = struct {
         return ws.ewma_accepted / denom;
     }
 
+    fn wins(self: *const SplashGroupPlanner, rate: f32, incumbent_rate: f32) bool {
+        return rate > incumbent_rate * (1.0 + self.hysteresis);
+    }
+
     pub fn recordRound(
         self: *SplashGroupPlanner,
         active_lanes: u16,
@@ -1158,13 +1183,9 @@ pub const SplashGroupPlanner = struct {
             const rp = &ls.reprobe;
             if (rp.samples == 0) {
                 const instant_rate = acc_per_lane / round_ms;
-                if (instant_rate <= rp.incumbent_rate * (1.0 + self.hysteresis)) {
+                if (!self.wins(instant_rate, rp.incumbent_rate)) {
                     ls.widths[idx].observe(round_ms, acc_per_lane, ls.total_rounds);
-                    rp.active = false;
-                    rp.target_w = 0;
-                    rp.samples = 0;
-                    rp.last_rejected_w = realized_w;
-                    ls.rounds_since_reprobe = 0;
+                    ls.endReprobe(realized_w, instant_rate, self);
                     return;
                 }
             }
@@ -1176,12 +1197,7 @@ pub const SplashGroupPlanner = struct {
 
             if (rp.samples >= min_samples) {
                 ls.widths[idx].applyConfirmedReprobe(rp.ms_buf, rp.acc_buf, ls.total_rounds);
-                const confirmed_rate = self.conservativeRateFromState(ls, idx, realized_w);
-                rp.last_rejected_w = if (confirmed_rate <= rp.incumbent_rate * (1.0 + self.hysteresis)) realized_w else 0;
-                rp.active = false;
-                rp.target_w = 0;
-                rp.samples = 0;
-                ls.rounds_since_reprobe = 0;
+                ls.endReprobe(realized_w, self.conservativeRateFromState(ls, idx, realized_w), self);
             }
             return;
         }
@@ -1261,8 +1277,8 @@ pub const SplashGroupPlanner = struct {
         }
         ls.last_chosen_w = chosen_w;
 
-        // 4. Periodic re-probe every 64 steady-state rounds.
-        if (hi > lo and ls.rounds_since_reprobe >= reprobe_interval) {
+        // 4. Periodic re-probe after `reprobe_wait` steady-state rounds.
+        if (hi > lo and ls.rounds_since_reprobe >= ls.reprobe_wait) {
             var stale_w: u8 = 0;
             var oldest_round: u64 = std.math.maxInt(u64);
             cand_w = lo;
