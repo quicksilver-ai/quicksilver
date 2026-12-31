@@ -63,7 +63,7 @@ const HINT_ALL_KERNELS = [_][:0]const u8{
     "qs_rdna_hint_moe_gu_dedup_q8_b5_r4",      "qs_rdna_hint_moe_gu_dedup_q8_b6_r4",      "qs_rdna_hint_moe_gu_dedup_q8_b8_r4",
     "qs_rdna_hint_moe_dn_dedup_q8_b2_k32",     "qs_rdna_hint_moe_dn_dedup_q8_b3_k32",     "qs_rdna_hint_moe_dn_dedup_q8_b4_k32",
     "qs_rdna_hint_moe_dn_dedup_q8_b5_k32",     "qs_rdna_hint_moe_dn_dedup_q8_b6_k32",     "qs_rdna_hint_moe_dn_dedup_q8_b8_k32",
-    // MoE WMMA + group/tiles + FP16 combine (45)
+    // MoE WMMA + group/tiles + FP16 combine (63)
     "qs_rdna_hint_moe_tiles",                  "qs_rdna_hint_moe_group_any",              "qs_rdna_hint_moe_combine_f16",
     "qs_rdna_hint_moe_gu_wmma_b2_i8_k256",     "qs_rdna_hint_moe_gu_wmma_b3_i8_k256",     "qs_rdna_hint_moe_gu_wmma_b4_i8_k256",
     "qs_rdna_hint_moe_gu_wmma_b5_i8_k256",     "qs_rdna_hint_moe_gu_wmma_b6_i8_k256",     "qs_rdna_hint_moe_gu_wmma_b8_i8_k256",
@@ -82,6 +82,15 @@ const HINT_ALL_KERNELS = [_][:0]const u8{
     "qs_rdna_hint_moe_dn_wmma_b2_y16_t64_n128_k128", "qs_rdna_hint_moe_dn_wmma_b3_y16_t64_n128_k128",
     "qs_rdna_hint_moe_dn_wmma_b4_y16_t64_n128_k128", "qs_rdna_hint_moe_dn_wmma_b5_y16_t64_n128_k128",
     "qs_rdna_hint_moe_dn_wmma_b6_y16_t64_n128_k128", "qs_rdna_hint_moe_dn_wmma_b8_y16_t64_n128_k128",
+    "qs_rdna_hint_moe_gu_wmma_b2_i8_t128_n128_k64", "qs_rdna_hint_moe_gu_wmma_b3_i8_t128_n128_k64",
+    "qs_rdna_hint_moe_gu_wmma_b4_i8_t128_n128_k64", "qs_rdna_hint_moe_gu_wmma_b5_i8_t128_n128_k64",
+    "qs_rdna_hint_moe_gu_wmma_b6_i8_t128_n128_k64", "qs_rdna_hint_moe_gu_wmma_b8_i8_t128_n128_k64",
+    "qs_rdna_hint_moe_dn_wmma_b2_i8_t128_n128_k64", "qs_rdna_hint_moe_dn_wmma_b3_i8_t128_n128_k64",
+    "qs_rdna_hint_moe_dn_wmma_b4_i8_t128_n128_k64", "qs_rdna_hint_moe_dn_wmma_b5_i8_t128_n128_k64",
+    "qs_rdna_hint_moe_dn_wmma_b6_i8_t128_n128_k64", "qs_rdna_hint_moe_dn_wmma_b8_i8_t128_n128_k64",
+    "qs_rdna_hint_moe_dn_wmma_b2_y16_t128_n128_k64", "qs_rdna_hint_moe_dn_wmma_b3_y16_t128_n128_k64",
+    "qs_rdna_hint_moe_dn_wmma_b4_y16_t128_n128_k64", "qs_rdna_hint_moe_dn_wmma_b5_y16_t128_n128_k64",
+    "qs_rdna_hint_moe_dn_wmma_b6_y16_t128_n128_k64", "qs_rdna_hint_moe_dn_wmma_b8_y16_t128_n128_k64",
     // HF GDN (3)
     "pf_gdn_scan_hf",                          "k_delta128_cb_hf",                        "k_delta128_b4_fast_hf",
 };
@@ -292,6 +301,7 @@ const MOE_TILES = [_]MoeTile{
     .{ .suffix = "_k256", .bm = 16, .bn = 64, .threads = 128 },
     .{ .suffix = "_t32_k256", .bm = 32, .bn = 64, .threads = 128 },
     .{ .suffix = "_t64_n128_k128", .bm = 64, .bn = 128, .threads = 256 },
+    .{ .suffix = "_t128_n128_k64", .bm = 128, .bn = 128, .threads = 512 },
 };
 
 fn splitmix64Sign(k: u64) f32 {
@@ -2614,8 +2624,8 @@ fn testWmmaAll(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8, bu
         const N: usize = 137;
         const K: usize = 1024;
         const n_blk = K / 256;
-        const cnts = [E]u32{ 1, 0, 3, 33, 7, 15, 16, 80 };
-        const n_slots: usize = 1 + 3 + 33 + 7 + 15 + 16 + 80;
+        const cnts = [E]u32{ 1, 0, 3, 33, 7, 15, 16, 145 };
+        const n_slots: usize = 1 + 3 + 33 + 7 + 15 + 16 + 145;
         const einfo = try alloc.alloc(u32, 0x10000 / 4);
         defer alloc.free(einfo);
         @memset(einfo, 0xFFFF_FFFF);
@@ -2761,9 +2771,9 @@ fn testWmmaAll(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8, bu
                 }
             }
         }
-        std.debug.print("  PASS MoE WMMA + group/tiles (38 kernels: HINT2..8 x k256/t32_k256/t64_n128_k128, NaN/-0/guards) 0-ULP!\n", .{});
+        std.debug.print("  PASS MoE WMMA + group/tiles (50 kernels: HINT2..8 x k256/t32_k256/t64_n128_k128/t128_n128_k64, NaN/-0/guards) 0-ULP!\n", .{});
     }
-    std.debug.print("PASS [6/7] ALL 47 WMMA dense + grouped MoE + group_any + moe_tiles kernels 0-ULP!\n", .{});
+    std.debug.print("PASS [6/7] ALL 59 WMMA dense + grouped MoE + group_any + moe_tiles kernels 0-ULP!\n", .{});
 }
 
 fn expectMoeTiles(
@@ -3658,94 +3668,100 @@ fn testWave123PerfKernels(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []c
                 }
             }
 
-            // `moe_dn_wmma_b*_y16_t64_n128_k128` == `@as(f16, @floatCast(f32_wmma))` 0-ULP!
+            // `moe_dn_wmma_b*_y16_{t64_n128_k128,t128_n128_k64}` == `@as(f16, @floatCast(f32_wmma))` 0-ULP!
             const n_slots: u32 = 8;
             var einfo = [_]u32{ 0, 4, 4, 4, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0 };
             var slot_w = [_]f32{ 0.25, 0.5, 0.125, 0.75, 0.3, 0.6, 0.2, 0.4 };
-            var nb_f32: [64]u8 = undefined;
-            var nb_y16: [64]u8 = undefined;
-            const kf32 = try std.fmt.bufPrintSentinel(&nb_f32, "qs_rdna_hint_moe_dn_wmma_b{d}_i8_t64_n128_k128", .{bits}, 0);
-            const ky16 = try std.fmt.bufPrintSentinel(&nb_y16, "qs_rdna_hint_moe_dn_wmma_b{d}_y16_t64_n128_k128", .{bits}, 0);
-            var pf32 = try ctx.dev.compileKernel(.hsaco, hsaco, kf32, .fast);
-            defer pf32.deinit();
-            var py16 = try ctx.dev.compileKernel(.hsaco, hsaco, ky16, .fast);
-            defer py16.deinit();
-
+            const y16_specs = [_]struct { sfx: []const u8, bm: u32, tg: u32 }{
+                .{ .sfx = "t64_n128_k128", .bm = 64, .tg = 256 },
+                .{ .sfx = "t128_n128_k64", .bm = 128, .tg = 512 },
+            };
             const xq_s = try alloc.alloc(i8, n_slots * K_gu);
             defer alloc.free(xq_s);
             const xs_s = try alloc.alloc(f32, n_slots * n_blk_gu);
             defer alloc.free(xs_s);
             for (xq_s) |*v| v.* = @intCast(prng.random().intRangeAtMost(i32, -127, 127));
             for (xs_s) |*v| v.* = (prng.random().float(f32) - 0.5) * 0.05;
-            bump.reset();
-            const d_xqs = try bump.upload(ctx.queue, std.mem.sliceAsBytes(xq_s));
-            const d_xss = try bump.upload(ctx.queue, std.mem.sliceAsBytes(xs_s));
-            const d_wq2 = try bump.upload(ctx.queue, pw.codes);
-            const d_wm2 = try bump.upload(ctx.queue, pw.mscales);
-            const d_ws2 = try bump.upload(ctx.queue, std.mem.sliceAsBytes(ws));
-            const d_ei = try bump.upload(ctx.queue, std.mem.sliceAsBytes(&einfo));
-            const d_tc = try bump.alloc(4);
-            const d_tl = try bump.alloc(16 * 16);
-            const d_sw = try bump.upload(ctx.queue, std.mem.sliceAsBytes(&slot_w));
-            const d_yf32 = try bump.alloc(n_slots * N_gu * 4);
-            const d_yy16 = try bump.alloc(n_slots * N_gu * 2);
-            const tp: QsRdnaHintMoeTilesParams = .{ .n_experts = E, .bm = 64, .max_tiles = 16 };
-            const wp: QsRdnaHintMoeWmmaParams = .{ .N = N_gu, .K = K_gu, .max_tiles = 16 };
-            var cb2 = try ctx.beginCommandBuffer(true);
-            {
-                var enc2 = try cb2.beginCompute();
-                try enc2.bindPipeline(ticket, p_tiles);
-                try enc2.setBuffer(bump.arena.buf.raw, d_ei, 0);
-                try enc2.setBuffer(bump.arena.buf.raw, d_tc, 1);
-                try enc2.setBuffer(bump.arena.buf.raw, d_tl, 2);
-                try enc2.setBytes(@ptrCast(&tp), @sizeOf(QsRdnaHintMoeTilesParams), 3);
-                try enc2.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 256, 1, 1 });
-                enc2.end();
-            }
-            {
-                var enc2 = try cb2.beginCompute();
-                try enc2.bindPipeline(ticket, pf32);
-                try enc2.setBuffer(bump.arena.buf.raw, d_xqs, 0);
-                try enc2.setBuffer(bump.arena.buf.raw, d_xss, 1);
-                try enc2.setBuffer(bump.arena.buf.raw, d_wq2, 2);
-                try enc2.setBuffer(bump.arena.buf.raw, d_wm2, 3);
-                try enc2.setBuffer(bump.arena.buf.raw, d_ws2, 4);
-                try enc2.setBuffer(bump.arena.buf.raw, d_tc, 5);
-                try enc2.setBuffer(bump.arena.buf.raw, d_tl, 6);
-                try enc2.setBuffer(bump.arena.buf.raw, d_sw, 7);
-                try enc2.setBuffer(bump.arena.buf.raw, d_yf32, 8);
-                try enc2.setBytes(@ptrCast(&wp), @sizeOf(QsRdnaHintMoeWmmaParams), 9);
-                try enc2.launchThreadgroups(ticket, .{ 16 * (N_gu / 128), 1, 1 }, .{ 256, 1, 1 });
-                enc2.end();
-            }
-            {
-                var enc2 = try cb2.beginCompute();
-                try enc2.bindPipeline(ticket, py16);
-                try enc2.setBuffer(bump.arena.buf.raw, d_xqs, 0);
-                try enc2.setBuffer(bump.arena.buf.raw, d_xss, 1);
-                try enc2.setBuffer(bump.arena.buf.raw, d_wq2, 2);
-                try enc2.setBuffer(bump.arena.buf.raw, d_wm2, 3);
-                try enc2.setBuffer(bump.arena.buf.raw, d_ws2, 4);
-                try enc2.setBuffer(bump.arena.buf.raw, d_tc, 5);
-                try enc2.setBuffer(bump.arena.buf.raw, d_tl, 6);
-                try enc2.setBuffer(bump.arena.buf.raw, d_sw, 7);
-                try enc2.setBuffer(bump.arena.buf.raw, d_yy16, 8);
-                try enc2.setBytes(@ptrCast(&wp), @sizeOf(QsRdnaHintMoeWmmaParams), 9);
-                try enc2.launchThreadgroups(ticket, .{ 16 * (N_gu / 128), 1, 1 }, .{ 256, 1, 1 });
-                enc2.end();
-            }
-            _ = try cb2.commitAndWait();
-            const yf32 = try alloc.alloc(f32, n_slots * N_gu);
-            defer alloc.free(yf32);
-            const yy16 = try alloc.alloc(f16, n_slots * N_gu);
-            defer alloc.free(yy16);
-            try bump.arena.buf.copyToHost(ctx.queue, std.mem.sliceAsBytes(yf32), d_yf32);
-            try bump.arena.buf.copyToHost(ctx.queue, std.mem.sliceAsBytes(yy16), d_yy16);
-            for (yf32, yy16, 0..) |v32, v16, idx| {
-                const want16: f16 = @floatCast(v32);
-                if (@as(u16, @bitCast(v16)) != @as(u16, @bitCast(want16))) {
-                    std.debug.print("FAIL 8.4 {s} idx={d}: got=0x{x} want=0x{x}\n", .{ ky16, idx, @as(u16, @bitCast(v16)), @as(u16, @bitCast(want16)) });
-                    return error.ParityMismatch;
+            for (y16_specs) |ys| {
+                var nb_f32: [64]u8 = undefined;
+                var nb_y16: [64]u8 = undefined;
+                const kf32 = try std.fmt.bufPrintSentinel(&nb_f32, "qs_rdna_hint_moe_dn_wmma_b{d}_i8_{s}", .{ bits, ys.sfx }, 0);
+                const ky16 = try std.fmt.bufPrintSentinel(&nb_y16, "qs_rdna_hint_moe_dn_wmma_b{d}_y16_{s}", .{ bits, ys.sfx }, 0);
+                var pf32 = try ctx.dev.compileKernel(.hsaco, hsaco, kf32, .fast);
+                defer pf32.deinit();
+                var py16 = try ctx.dev.compileKernel(.hsaco, hsaco, ky16, .fast);
+                defer py16.deinit();
+
+                bump.reset();
+                const d_xqs = try bump.upload(ctx.queue, std.mem.sliceAsBytes(xq_s));
+                const d_xss = try bump.upload(ctx.queue, std.mem.sliceAsBytes(xs_s));
+                const d_wq2 = try bump.upload(ctx.queue, pw.codes);
+                const d_wm2 = try bump.upload(ctx.queue, pw.mscales);
+                const d_ws2 = try bump.upload(ctx.queue, std.mem.sliceAsBytes(ws));
+                const d_ei = try bump.upload(ctx.queue, std.mem.sliceAsBytes(&einfo));
+                const d_tc = try bump.alloc(4);
+                const d_tl = try bump.alloc(16 * 16);
+                const d_sw = try bump.upload(ctx.queue, std.mem.sliceAsBytes(&slot_w));
+                const d_yf32 = try bump.alloc(n_slots * N_gu * 4);
+                const d_yy16 = try bump.alloc(n_slots * N_gu * 2);
+                const tp: QsRdnaHintMoeTilesParams = .{ .n_experts = E, .bm = ys.bm, .max_tiles = 16 };
+                const wp: QsRdnaHintMoeWmmaParams = .{ .N = N_gu, .K = K_gu, .max_tiles = 16 };
+                var cb2 = try ctx.beginCommandBuffer(true);
+                {
+                    var enc2 = try cb2.beginCompute();
+                    try enc2.bindPipeline(ticket, p_tiles);
+                    try enc2.setBuffer(bump.arena.buf.raw, d_ei, 0);
+                    try enc2.setBuffer(bump.arena.buf.raw, d_tc, 1);
+                    try enc2.setBuffer(bump.arena.buf.raw, d_tl, 2);
+                    try enc2.setBytes(@ptrCast(&tp), @sizeOf(QsRdnaHintMoeTilesParams), 3);
+                    try enc2.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+                    enc2.end();
+                }
+                {
+                    var enc2 = try cb2.beginCompute();
+                    try enc2.bindPipeline(ticket, pf32);
+                    try enc2.setBuffer(bump.arena.buf.raw, d_xqs, 0);
+                    try enc2.setBuffer(bump.arena.buf.raw, d_xss, 1);
+                    try enc2.setBuffer(bump.arena.buf.raw, d_wq2, 2);
+                    try enc2.setBuffer(bump.arena.buf.raw, d_wm2, 3);
+                    try enc2.setBuffer(bump.arena.buf.raw, d_ws2, 4);
+                    try enc2.setBuffer(bump.arena.buf.raw, d_tc, 5);
+                    try enc2.setBuffer(bump.arena.buf.raw, d_tl, 6);
+                    try enc2.setBuffer(bump.arena.buf.raw, d_sw, 7);
+                    try enc2.setBuffer(bump.arena.buf.raw, d_yf32, 8);
+                    try enc2.setBytes(@ptrCast(&wp), @sizeOf(QsRdnaHintMoeWmmaParams), 9);
+                    try enc2.launchThreadgroups(ticket, .{ 16 * (N_gu / 128), 1, 1 }, .{ ys.tg, 1, 1 });
+                    enc2.end();
+                }
+                {
+                    var enc2 = try cb2.beginCompute();
+                    try enc2.bindPipeline(ticket, py16);
+                    try enc2.setBuffer(bump.arena.buf.raw, d_xqs, 0);
+                    try enc2.setBuffer(bump.arena.buf.raw, d_xss, 1);
+                    try enc2.setBuffer(bump.arena.buf.raw, d_wq2, 2);
+                    try enc2.setBuffer(bump.arena.buf.raw, d_wm2, 3);
+                    try enc2.setBuffer(bump.arena.buf.raw, d_ws2, 4);
+                    try enc2.setBuffer(bump.arena.buf.raw, d_tc, 5);
+                    try enc2.setBuffer(bump.arena.buf.raw, d_tl, 6);
+                    try enc2.setBuffer(bump.arena.buf.raw, d_sw, 7);
+                    try enc2.setBuffer(bump.arena.buf.raw, d_yy16, 8);
+                    try enc2.setBytes(@ptrCast(&wp), @sizeOf(QsRdnaHintMoeWmmaParams), 9);
+                    try enc2.launchThreadgroups(ticket, .{ 16 * (N_gu / 128), 1, 1 }, .{ ys.tg, 1, 1 });
+                    enc2.end();
+                }
+                _ = try cb2.commitAndWait();
+                const yf32 = try alloc.alloc(f32, n_slots * N_gu);
+                defer alloc.free(yf32);
+                const yy16 = try alloc.alloc(f16, n_slots * N_gu);
+                defer alloc.free(yy16);
+                try bump.arena.buf.copyToHost(ctx.queue, std.mem.sliceAsBytes(yf32), d_yf32);
+                try bump.arena.buf.copyToHost(ctx.queue, std.mem.sliceAsBytes(yy16), d_yy16);
+                for (yf32, yy16, 0..) |v32, v16, idx| {
+                    const want16: f16 = @floatCast(v32);
+                    if (@as(u16, @bitCast(v16)) != @as(u16, @bitCast(want16))) {
+                        std.debug.print("FAIL 8.4 {s} idx={d}: got=0x{x} want=0x{x}\n", .{ ky16, idx, @as(u16, @bitCast(v16)), @as(u16, @bitCast(want16)) });
+                        return error.ParityMismatch;
+                    }
                 }
             }
         }
@@ -3869,6 +3885,14 @@ fn runSpeedGate(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8, b
         const gemv_name = try std.fmt.bufPrintSentinel(&gemv_nb, "qs_rdna_hint_gemv_q8_b{d}_f32", .{bits}, 0);
         var p_gemv = try ctx.dev.compileKernel(.hsaco, hsaco, gemv_name, .fast);
         defer p_gemv.deinit();
+        var k64_nb: [64]u8 = undefined;
+        const k64_name = try std.fmt.bufPrintSentinel(&k64_nb, "qs_rdna_hint_gemv_q8_b{d}_k64", .{bits}, 0);
+        var p_k64 = try ctx.dev.compileKernel(.hsaco, hsaco, k64_name, .fast);
+        defer p_k64.deinit();
+        var r4_nb: [64]u8 = undefined;
+        const r4_name = try std.fmt.bufPrintSentinel(&r4_nb, "qs_rdna_hint_gemv_q8_b{d}_r4", .{bits}, 0);
+        var p_r4 = try ctx.dev.compileKernel(.hsaco, hsaco, r4_name, .fast);
+        defer p_r4.deinit();
 
         bump.reset();
         const c_bytes: usize = N * n_blk * (if (bits == 8) @as(usize, 256) else @as(usize, bits) * 32);
@@ -3885,13 +3909,25 @@ fn runSpeedGate(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8, b
         for (ms_all) |M| {
             if (M > max_m) continue;
             var gemv_us: f64 = -1.0;
+            var k64_us: f64 = -1.0;
+            var r4_us: f64 = -1.0;
             if (M <= 16) {
                 const gp: QsRdnaHintGemvParams = .{ .M = @intCast(M), .N = N, .K = K, .x_stride = K, .y_stride = N, .y_col_off = 0 };
                 gemv_us = try timeLaunch(ctx, bump, ticket, p_gemv, &.{ d_x_q, d_x_s, d_wq, d_wm, d_ws, d_y }, gp, N / 8, 128);
+                if (M <= 8) {
+                    k64_us = try timeLaunch(ctx, bump, ticket, p_k64, &.{ d_x_q, d_x_s, d_wq, d_wm, d_ws, d_y }, gp, N, 64);
+                    if (M <= 4) {
+                        r4_us = try timeLaunch(ctx, bump, ticket, p_r4, &.{ d_x_q, d_x_s, d_wq, d_wm, d_ws, d_y }, gp, N / 4, 128);
+                    }
+                }
             }
             const flops = 2.0 * @as(f64, @floatFromInt(M)) * @as(f64, @floatFromInt(N)) * @as(f64, @floatFromInt(K));
             const wp: QsRdnaHintWmmaParams = .{ .M = @intCast(M), .N = N, .K = K, .y_stride = N, .y_col_off = 0 };
-            std.debug.print("    M={d:4}: gemv_q8={d:7.1}us\n", .{ M, gemv_us });
+            if (M <= 8) {
+                std.debug.print("    M={d:4}: gemv_f32={d:7.1}us  gemv_k64={d:7.1}us  gemv_r4={d:7.1}us\n", .{ M, gemv_us, k64_us, r4_us });
+            } else {
+                std.debug.print("    M={d:4}: gemv_q8={d:7.1}us\n", .{ M, gemv_us });
+            }
             for (DENSE_TILES) |tile| {
                 if (!tile.has(bits)) continue;
                 var name_buf: [64]u8 = undefined;
@@ -3921,13 +3957,14 @@ fn runMoeSpeedGate(alloc: std.mem.Allocator, ctx: *qs.Context, hsaco: []const u8
     for (ops) |op| {
         std.debug.print("\n=== SPEED GATE: MoE {s} [{d}, {d}, {d}], top 8, even routing ===\n", .{ op.name, E, op.N, op.K });
         for ([_]usize{ 2, 3, 4, 5, 6, 8 }) |bits| {
-            for ([_]usize{ 16, 64, 128, 256, 512, 768, 1024, 1280, 1536, 2048 }) |M| {
+            for ([_]usize{ 16, 64, 128, 256, 512, 768, 1024, 1280, 1536, 2048, 4096, 8192 }) |M| {
                 if (M > max_m) continue;
                 const rpe: f64 = @as(f64, @floatFromInt(M * 8)) / @as(f64, @floatFromInt(E));
                 for (MOE_TILES) |tile| {
+                    if (M >= 4096 and tile.bm < 64) continue;
                     const t = try timeMoeOp(alloc, ctx, hsaco, bump, p_tiles, tile, bits, op.part, op.is_dn, op.N, op.K, M);
                     const flops = 2.0 * @as(f64, @floatFromInt(M * 8 * op.N * op.K));
-                    std.debug.print("  HINT{d} {s} M={d:4} ({d:5.1} rows/exp), BM={d:2}, _i8{s:<14}: {d:7.1}us ({d:.2} TOPS), worklist {d:.1}us\n", .{
+                    std.debug.print("  HINT{d} {s} M={d:4} ({d:5.1} rows/exp), BM={d:3}, _i8{s:<14}: {d:7.1}us ({d:.2} TOPS), worklist {d:.1}us\n", .{
                         bits, op.part, M, rpe, tile.bm, tile.suffix, t.gemm_us, flops / t.gemm_us / 1.0e6, t.list_us,
                     });
                 }
@@ -4045,7 +4082,7 @@ pub fn main(init: std.process.Init) !void {
     var ctx = try qs.Context.initBackend(alloc, .rdna4_hsa);
     defer ctx.deinit();
 
-    const arena_bytes: usize = if (do_bench) 768 * 1024 * 1024 else 512 * 1024 * 1024;
+    const arena_bytes: usize = if (do_bench and max_m > 2048) 1536 * 1024 * 1024 else if (do_bench) 768 * 1024 * 1024 else 512 * 1024 * 1024;
     var arena = try ctx.createArena(arena_bytes);
     defer arena.deinit();
     var bump: ArenaBump = .{ .arena = &arena, .cap = arena_bytes };
@@ -4062,5 +4099,5 @@ pub fn main(init: std.process.Init) !void {
     if (do_bench) {
         try runSpeedGate(alloc, &ctx, hsaco, &bump, max_m);
     }
-    std.debug.print("\nALL RDNA HINT2-8 HARDWARE GATES PASSED (152/152 kernels verified)!\n", .{});
+    std.debug.print("\nALL RDNA HINT2-8 HARDWARE GATES PASSED ({d}/{d} kernels verified)!\n", .{ HINT_ALL_KERNELS.len, HINT_ALL_KERNELS.len });
 }

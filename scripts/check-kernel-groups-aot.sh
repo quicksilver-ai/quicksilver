@@ -1542,7 +1542,7 @@ else
                         qs_rdna_hint_gemv.qk.hpp) EXPECTED_KERNELS=39 ;;
                         qs_rdna_hint_wmma_i8.qk.hpp) EXPECTED_KERNELS=21 ;;
                         qs_rdna_hint_moe_dec.qk.hpp) EXPECTED_KERNELS=30 ;;
-                        qs_rdna_hint_moe_wmma_i8.qk.hpp) EXPECTED_KERNELS=45 ;;
+                        qs_rdna_hint_moe_wmma_i8.qk.hpp) EXPECTED_KERNELS=63 ;;
                     esac
                     if [ "$EXPECTED_KERNELS" -gt 0 ]; then
                         ACTUAL_KERNELS="$(grep -c '^define .*amdgpu_kernel ' "$LL_HIP_O2" || true)"

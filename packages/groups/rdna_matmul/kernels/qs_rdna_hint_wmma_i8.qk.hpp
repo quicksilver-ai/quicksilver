@@ -56,7 +56,8 @@ QS_FUNC QS_FORCEINLINE void gemm_wmma_i8_body(
 ) {
     constexpr qs_u32 kWavesN = BN / 32u;
     constexpr qs_u32 kThreads = (BM / 32u) * kWavesN * 32u;
-    constexpr qs_u32 kLdsRowU32 = LdsRow<BK>::kU32;
+    typedef typename LdsTile<BK>::Elem LdsElem;
+    constexpr qs_u32 kLdsRowElems = LdsTile<BK>::kRowElems;
     constexpr qs_u32 kSubs = BK / 16u; // groups of 16 columns per row
     constexpr qs_u32 kPassesA = BM * kSubs / kThreads;
     constexpr qs_u32 kUnrollA = kPassesA < 4u ? kPassesA : 4u;
@@ -70,7 +71,7 @@ QS_FUNC QS_FORCEINLINE void gemm_wmma_i8_body(
     if (tgid >= n_tiles * m_tiles) return;
 
     qs_u32 tm, tn;
-    if (BM == 64u && n_tiles >= 4u && m_tiles >= 4u) {
+    if ((BM == 64u || BM == 128u) && n_tiles >= 4u && m_tiles >= 4u) {
         const qs_u32 kGroupN = 4u;
         const qs_u32 group_size = m_tiles * kGroupN;
         const qs_u32 g_idx = tgid / group_size;
@@ -96,13 +97,13 @@ QS_FUNC QS_FORCEINLINE void gemm_wmma_i8_body(
     // The 64-row tiles have no such test: with it, the 64x64 HINT8 kernel spills on gfx1151.
     const bool live = BM == 64u || (tile_m + wm < p.M && tile_n + wn < p.N);
 
-    // Single-buffered LDS across all tiles (`128x128 BK=64`: 17.4 KiB <= 32 KiB -> 2 WGs/CU!)
+    // Single-buffered bank-conflict-free LDS (`128x128 BK=64`: 20.0 KiB on gfx1151, 18.0 KiB on gfx1201 -> 2 WGs/CU!)
     // For `128x128 BK=64` (`kPassesA == 1`, `kPassesB == 1`), prefetch next tile into 8 VGPRs
     // BEFORE running the 16 WMMAs so global loads + HINT unpack overlap 100% with WMMA compute!
-    constexpr qs_u32 kLdsASize = BM * kLdsRowU32;
-    constexpr qs_u32 kLdsBSize = BN * kLdsRowU32;
-    QS_SHARED(qs_u32, lds_a_mem, kLdsASize);
-    QS_SHARED(qs_u32, lds_b_mem, kLdsBSize);
+    constexpr qs_u32 kLdsASize = BM * kLdsRowElems;
+    constexpr qs_u32 kLdsBSize = BN * kLdsRowElems;
+    QS_SHARED(LdsElem, lds_a_mem, kLdsASize);
+    QS_SHARED(LdsElem, lds_b_mem, kLdsBSize);
 
     // 4 tiles (2x2 of 16x16) x 8 elems per lane = 32 f32 running accumulators.
     float acc00[8], acc01[8], acc10[8], acc11[8];
@@ -120,7 +121,7 @@ QS_FUNC QS_FORCEINLINE void gemm_wmma_i8_body(
     const qs_u32 a_sub = tid % kSubs;
     const qs_u32 a_r0 = tid / kSubs;
 
-    auto load_a_buf = [&](qs_u32* lds_a, qs_u32 g_idx, qs_u32 part_idx) {
+    auto load_a_buf = [&](LdsElem* lds_a, qs_u32 g_idx, qs_u32 part_idx) {
         const qs_u32 k_byte = g_idx * 256u + part_idx * BK + a_sub * 16u;
         for (qs_u32 pass0 = 0u; pass0 < kPassesA; pass0 += kUnrollA) {
 #if defined(__clang__)
@@ -129,33 +130,26 @@ QS_FUNC QS_FORCEINLINE void gemm_wmma_i8_body(
             for (qs_u32 u = 0u; u < kUnrollA; ++u) {
                 const qs_u32 lr = a_r0 + (pass0 + u) * (kThreads / kSubs);
                 const qs_u32 gm = tile_m + lr;
-                const qs_u32 dst = lr * kLdsRowU32 + a_sub * 4u;
                 if (gm < p.M) {
                     const qs_u4 v = *reinterpret_cast<const qs_u4*>(
                         x_q + (qs_u64)gm * (qs_u64)p.K + (qs_u64)k_byte
                     );
-                    lds_a[dst + 0u] = v[0];
-                    lds_a[dst + 1u] = v[1];
-                    lds_a[dst + 2u] = v[2];
-                    lds_a[dst + 3u] = v[3];
+                    const qs_u32 tmp[4] = { v[0], v[1], v[2], v[3] };
+                    LdsTile<BK>::store16(lds_a, lr, a_sub, tmp);
                 } else {
-                    lds_a[dst + 0u] = 0u;
-                    lds_a[dst + 1u] = 0u;
-                    lds_a[dst + 2u] = 0u;
-                    lds_a[dst + 3u] = 0u;
+                    LdsTile<BK>::store16_zero(lds_a, lr, a_sub);
                 }
             }
         }
     };
 
     if (BM == 128u && BN == 128u && BK == 64u) {
-        // Software-pipelined 128x128 (`17.4 KiB` LDS -> 2 WGs/CU!):
+        // Software-pipelined 128x128 (`20.0 KiB` LDS on gfx1151, `18.0 KiB` on gfx1201 -> 2 WGs/CU!):
         // Prefetch next tile (16B A + 16B B = 8 VGPRs) BEFORE running the 16 WMMAs!
         const qs_u64 c_stride = row_bytes_codes<Bits>(p.K);
         const qs_u64 m_stride = row_bytes_mscales<Bits>(p.K);
         const qs_u32 gm_p = tile_m + a_r0;
         const qs_u32 gn_p = tile_n + a_r0;
-        const qs_u32 dst_p = a_r0 * kLdsRowU32 + a_sub * 4u;
 
         auto prefetch_ab = [&](qs_u32 g_idx, qs_u32 part_idx, qs_u32 (&pa)[4], qs_u32 (&pb)[4]) {
             const qs_u32 sub_in_256 = part_idx * 4u + a_sub;
@@ -168,16 +162,7 @@ QS_FUNC QS_FORCEINLINE void gemm_wmma_i8_body(
                 pa[0] = 0u; pa[1] = 0u; pa[2] = 0u; pa[3] = 0u;
             }
             if (gn_p < p.N) {
-                if (Bits == 8u) {
-                    const qs_u4 vb = *reinterpret_cast<const qs_u4*>(
-                        w_q + (qs_u64)gn_p * c_stride + (qs_u64)(g_idx * 256u + sub_in_256 * 16u)
-                    );
-                    pb[0] = vb[0]; pb[1] = vb[1]; pb[2] = vb[2]; pb[3] = vb[3];
-                } else {
-                    const qs_u64 c_off = (qs_u64)gn_p * c_stride + (qs_u64)g_idx * (qs_u64)(Bits * 32u);
-                    const qs_u64 m_off = (qs_u64)gn_p * m_stride + (qs_u64)g_idx * (qs_u64)((Bits == 2u) ? 20u : 16u);
-                    qs_hint_v2::unpack16_i8<Bits>(w_q + c_off, w_ms + m_off, sub_in_256, pb);
-                }
+                LoadB16<Bits>::unpack(w_q, w_ms, gn_p, c_stride, m_stride, g_idx, sub_in_256, pb);
             } else {
                 pb[0] = 0u; pb[1] = 0u; pb[2] = 0u; pb[3] = 0u;
             }
@@ -185,10 +170,8 @@ QS_FUNC QS_FORCEINLINE void gemm_wmma_i8_body(
 
         qs_u32 cur_a[4], cur_b[4];
         prefetch_ab(0u, 0u, cur_a, cur_b);
-        lds_a_mem[dst_p + 0u] = cur_a[0]; lds_a_mem[dst_p + 1u] = cur_a[1];
-        lds_a_mem[dst_p + 2u] = cur_a[2]; lds_a_mem[dst_p + 3u] = cur_a[3];
-        lds_b_mem[dst_p + 0u] = cur_b[0]; lds_b_mem[dst_p + 1u] = cur_b[1];
-        lds_b_mem[dst_p + 2u] = cur_b[2]; lds_b_mem[dst_p + 3u] = cur_b[3];
+        LdsTile<BK>::store16(lds_a_mem, a_r0, a_sub, cur_a);
+        LdsTile<BK>::store16(lds_b_mem, a_r0, a_sub, cur_b);
         QS_BARRIER_TG();
 
         for (qs_u32 g = 0u; g < n_blk; ++g) {
@@ -211,16 +194,13 @@ QS_FUNC QS_FORCEINLINE void gemm_wmma_i8_body(
 #pragma clang loop unroll_count(2)
 #endif
                     for (qs_u32 ks = 0u; ks < 4u; ++ks) {
-                        const qs_u32 k0_u32 = ks * 4u;
-                        wmma_2x2_k16<BK>(lds_a_mem, lds_b_mem, wm, wn, k0_u32, k0_u32, lane, c00, c01, c10, c11);
+                        wmma_2x2_k16<BK>(lds_a_mem, lds_b_mem, wm, wn, ks, ks, lane, c00, c01, c10, c11);
                     }
                 }
                 if (has_next) {
                     QS_BARRIER_TG();
-                    lds_a_mem[dst_p + 0u] = nxt_a[0]; lds_a_mem[dst_p + 1u] = nxt_a[1];
-                    lds_a_mem[dst_p + 2u] = nxt_a[2]; lds_a_mem[dst_p + 3u] = nxt_a[3];
-                    lds_b_mem[dst_p + 0u] = nxt_b[0]; lds_b_mem[dst_p + 1u] = nxt_b[1];
-                    lds_b_mem[dst_p + 2u] = nxt_b[2]; lds_b_mem[dst_p + 3u] = nxt_b[3];
+                    LdsTile<BK>::store16(lds_a_mem, a_r0, a_sub, nxt_a);
+                    LdsTile<BK>::store16(lds_b_mem, a_r0, a_sub, nxt_b);
                     QS_BARRIER_TG();
                 }
             }
@@ -269,8 +249,8 @@ QS_FUNC QS_FORCEINLINE void gemm_wmma_i8_body(
 #pragma clang loop unroll(disable)
 #endif
                         for (qs_u32 ks = 0u; ks < 4u; ++ks) {
-                            const qs_u32 k0_u32 = k64 * 16u + ks * 4u;
-                            wmma_2x2_k16<BK>(lds_a_mem, lds_b_mem, wm, wn, k0_u32, k0_u32, lane, c00, c01, c10, c11);
+                            const qs_u32 sub = k64 * 4u + ks;
+                            wmma_2x2_k16<BK>(lds_a_mem, lds_b_mem, wm, wn, sub, sub, lane, c00, c01, c10, c11);
                         }
                     }
                 }
@@ -391,8 +371,10 @@ QS_FUNC QS_FORCEINLINE void hc_up_mix_wmma_body(
     constexpr qs_u32 BN = 64u;
     constexpr qs_u32 BK_B = 64u;
     constexpr qs_u32 kThreads = 128u;
-    constexpr qs_u32 kLdsAStride = LdsRow<256u>::kU32; // 65 u32 -> 16.6 KiB: load x_q[64, 256] ONCE for all 4 streams!
-    constexpr qs_u32 kLdsBStride = LdsRow<BK_B>::kU32; // 17 u32 -> 4.3 KiB x 2 double-buffered = 8.7 KiB (25.6 KiB total -> 2 WGs/CU!)
+    typedef typename LdsTile<256u>::Elem LdsAElem;
+    typedef typename LdsTile<BK_B>::Elem LdsBElem;
+    constexpr qs_u32 kLdsAStride = LdsTile<256u>::kRowElems;
+    constexpr qs_u32 kLdsBStride = LdsTile<BK_B>::kRowElems;
 
     if (p.M == 0u || p.dim == 0u) return;
     const qs_u32 n_tiles = (p.dim + BN - 1u) / BN;
@@ -411,8 +393,8 @@ QS_FUNC QS_FORCEINLINE void hc_up_mix_wmma_body(
     const qs_u32 wm = (wave >> 1u) * 32u;
     const qs_u32 wn = (wave & 1u) * 32u;
 
-    QS_SHARED(qs_u32, lds_a, BM * kLdsAStride);
-    QS_SHARED(qs_u32, lds_b_mem, 2u * BN * kLdsBStride);
+    QS_SHARED(LdsAElem, lds_a, BM * kLdsAStride);
+    QS_SHARED(LdsBElem, lds_b_mem, 2u * BN * kLdsBStride);
     QS_SHARED(float, lds_xs, BM);
 
     if (tid < BM) {
@@ -430,20 +412,14 @@ QS_FUNC QS_FORCEINLINE void hc_up_mix_wmma_body(
         for (qs_u32 pass = 0u; pass < 8u; ++pass) {
             const qs_u32 lr = a_r0 + pass * 8u;
             const qs_u32 gm = tile_m + lr;
-            const qs_u32 dst = lr * kLdsAStride + a_sub * 4u;
             if (gm < p.M) {
                 const qs_u4 v = *reinterpret_cast<const qs_u4*>(
                     x_q + (qs_u64)gm * 256ull + (qs_u64)(a_sub * 16u)
                 );
-                lds_a[dst + 0u] = v[0];
-                lds_a[dst + 1u] = v[1];
-                lds_a[dst + 2u] = v[2];
-                lds_a[dst + 3u] = v[3];
+                const qs_u32 tmp[4] = { v[0], v[1], v[2], v[3] };
+                LdsTile<256u>::store16(lds_a, lr, a_sub, tmp);
             } else {
-                lds_a[dst + 0u] = 0u;
-                lds_a[dst + 1u] = 0u;
-                lds_a[dst + 2u] = 0u;
-                lds_a[dst + 3u] = 0u;
+                LdsTile<256u>::store16_zero(lds_a, lr, a_sub);
             }
         }
     }
@@ -477,7 +453,7 @@ QS_FUNC QS_FORCEINLINE void hc_up_mix_wmma_body(
 #pragma clang loop unroll(disable)
 #endif
         for (qs_u32 part = 0u; part < 4u; ++part) {
-            const qs_u32* lb_cur = lds_b_mem + cur_buf * kLdsBSize;
+            const LdsBElem* lb_cur = lds_b_mem + cur_buf * kLdsBSize;
             const qs_u32 next_buf = cur_buf ^ 1u;
             const bool has_next = (part + 1u < 4u) || (c + 1u < 4u);
             const qs_u32 nc = (part + 1u < 4u) ? c : (c + 1u);
@@ -487,9 +463,7 @@ QS_FUNC QS_FORCEINLINE void hc_up_mix_wmma_body(
 #pragma clang loop unroll_count(2)
 #endif
             for (qs_u32 ks = 0u; ks < 4u; ++ks) {
-                const qs_u32 k0_a = part * 16u + ks * 4u;
-                const qs_u32 k0_b = ks * 4u;
-                wmma_2x2_k16<256u, BK_B>(lds_a, lb_cur, wm, wn, k0_a, k0_b, lane, c00, c01, c10, c11);
+                wmma_2x2_k16<256u, BK_B>(lds_a, lb_cur, wm, wn, part * 4u + ks, ks, lane, c00, c01, c10, c11);
             }
             if (has_next) {
                 load_b_tile<Bits, BN, BK_B, kThreads>(lds_b_mem + next_buf * kLdsBSize, w_q, w_ms, nc * p.dim + tile_n, N_total, 256u, 0u, np, tid);
