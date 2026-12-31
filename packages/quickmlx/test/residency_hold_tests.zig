@@ -1647,6 +1647,73 @@ test "residency #2343: a writable host view waits for the GPU work that uses the
         try std.testing.expectEqual(@as(u32, 0), hold.gpuCount());
     }
 
+    // 3b. The same while another thread keeps the array in use on the stream: only the outside command buffer counts.
+    {
+        const Busy = struct {
+            fn run(r: *sa.TestRuntime, a: m.mlx_array, stop: *std.atomic.Value(bool), ok: *bool) void {
+                while (!stop.load(.acquire)) {
+                    _ = sa.runtimeOpenStream0Unflushed(r) catch return;
+                    sa.runtimeUseOpenStream0(r, a) catch return;
+                    sa.runtimeFlushStream0(r) catch return;
+                }
+                ok.* = true;
+            }
+        };
+        // The hold of a committed outside command buffer that ends only when this test says so.
+        const hold = sa.arrayOwnerHold(arr).?;
+        hold.acquireOpen();
+        hold.promoteOpenToGpu();
+        FakeBackend.g_wait_delay_us.store(5_000, .release);
+        defer FakeBackend.g_wait_delay_us.store(0, .release);
+        var stop: std.atomic.Value(bool) = .init(false);
+        var busy_ok = false;
+        var view: View = .{ .arr = arr };
+        const busy = try std.Thread.spawn(.{}, Busy.run, .{ rt, arr, &stop, &busy_ok });
+        const t = std.Thread.spawn(.{}, View.run, .{&view}) catch |e| {
+            stop.store(true, .release);
+            busy.join();
+            return e;
+        };
+        // Long enough for the view to get past the stream's work that it waits for.
+        _ = usleep(300_000);
+        const waited = !view.done.load(.acquire);
+        _ = hold.releaseGpu();
+        hold.ctx.notifyDrops();
+        var i: usize = 0;
+        while (i < 5_000 and !view.done.load(.acquire)) : (i += 1) _ = usleep(1_000);
+        const ended = view.done.load(.acquire);
+        stop.store(true, .release);
+        busy.join();
+        t.join();
+        try std.testing.expect(waited);
+        try std.testing.expect(ended);
+        try std.testing.expect(view.ok);
+        try std.testing.expect(busy_ok);
+        try sa.runtimeSyncAll(rt);
+    }
+
+    // 3c. Nothing waits for an outside command buffer that is not committed.
+    {
+        const hold = sa.arrayOwnerHold(arr).?;
+        const ctx = try m.getContext();
+        var view: View = .{ .arr = arr };
+        var cb = try ctx.beginCommandBuffer(true);
+        errdefer cb.release();
+        try cb.addHold(hold);
+        const opened = hold.openCount();
+        const t = try std.Thread.spawn(.{}, View.run, .{&view});
+        var i: usize = 0;
+        while (i < 5_000 and !view.done.load(.acquire)) : (i += 1) _ = usleep(1_000);
+        const ended = view.done.load(.acquire);
+        // Ends a view that did wait for this command buffer, so that the test fails and does not hang.
+        cb.release();
+        hold.ctx.notifyDrops();
+        t.join();
+        try std.testing.expectEqual(@as(u32, 1), opened);
+        try std.testing.expect(ended);
+        try std.testing.expect(view.ok);
+    }
+
     // 4. A failed reader did not change the array, so the view still works.
     FakeBackend.g_handler_status.store(-1, .release);
     _ = try sa.runtimeOpenStream0Unflushed(rt);

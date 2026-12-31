@@ -5117,7 +5117,8 @@ fn ensureHostReadable(box: *ArrayBox) ext.Error!void {
 }
 
 /// Gate mutable host access (`mlx_array_data_raw`) so callers cannot overwrite a buffer while
-/// GPU work encoded before this call still reads or writes it.
+/// GPU work encoded before this call still reads or writes it. A command buffer outside the stream
+/// that is not committed yet is not covered: its owner may be this thread, so waiting could deadlock.
 fn ensureHostWritableRaw(box: *ArrayBox) ext.Error!void {
     try ensureHostReadableRaw(box);
     const rb = box.rootBox();
@@ -5131,7 +5132,7 @@ fn ensureHostWritableRaw(box: *ArrayBox) ext.Error!void {
         try lease.rt.streams[0].waitForUse(rb.use_epochs[0].load(.acquire));
     }
     // Command buffers outside the stream have no epoch, only a hold.
-    if (owner.foreignCount() > 0) try owner.ctx.waitGpuHoldsZero(owner);
+    if (owner.foreignCount() > 0) try owner.ctx.waitForeignGpuHoldsZero(owner);
 }
 
 fn wrapPooledBox(
