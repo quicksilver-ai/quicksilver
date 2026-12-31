@@ -484,7 +484,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         if (build_path) |p| tool_env.path_override = p;
         var publishers = try CliPublishers.init(ctx, parsed);
         defer publishers.deinit(ctx.gpa);
-        _ = fetcher.installTransactionalWithGen(allocator, io, &gen, &m, lock, &.{}, triple.backend, .{
+        _ = try fetcher.installTransactionalWithGen(allocator, io, &gen, &m, lock, &.{}, triple.backend, .{
             .remove_root = if (has_current_sec) effective_name else null,
             .preserve_section_build_mode = has_current_sec,
             .allow_resolution = !has_current_sec,
@@ -501,10 +501,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
             .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, publishers.overrides, false),
             .publishers = &publishers.known,
             .explicit_global_dir = ctx.global_dir,
-        }) catch |err| {
-            if (err == error.NoSpace) sayHowToFreeSpace();
-            return err;
-        };
+        });
         try fetcher.checkpoint("crash:before-manifest");
         try fetcher.checkpoint("enospc:manifest-write");
     } else if (user_scope_gdir) |gdir| {
@@ -655,7 +652,7 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
 
     var publishers = try CliPublishers.init(ctx, parsed);
     defer publishers.deinit(ctx.gpa);
-    _ = fetcher.installTransactionalWithGen(allocator, io, &gen, &m, lock, &.{}, triple.backend, .{
+    _ = try fetcher.installTransactionalWithGen(allocator, io, &gen, &m, lock, &.{}, triple.backend, .{
         .remove_weight = weight_name,
         .preserve_section_build_mode = true,
         .allow_resolution = false,
@@ -671,10 +668,7 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
         .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, publishers.overrides, false),
         .publishers = &publishers.known,
-    }) catch |err| {
-        if (err == error.NoSpace) sayHowToFreeSpace();
-        return err;
-    };
+    });
 
     var free_space = process_scope.here(&.{ .{ .id = .uninstall, .args = &.{ "--weight", weight_name } }, .{ .id = .store_gc } });
     // Not `&&`: if no older version is left, the uninstall fails, and the shared store still has to be cleared.
@@ -687,11 +681,6 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const what = try std.fmt.allocPrint(allocator, "uninstalled weight '{s}', but older copies may still use disk space", .{weight_name});
     defer allocator.free(what);
     try fetcher.afterCommit(freeWeightSpace(ctx, weight_name, prepared_hex_opt), what, free_space);
-}
-
-/// Every change, also a removal, builds a new generation first, so that a failure changes nothing. That needs space.
-fn sayHowToFreeSpace() void {
-    std.debug.print("qpk: no space left on the disk, and every change, also a removal, needs some first; to free space, run: {f}\n", .{process_scope.here(&.{ .{ .id = .gc }, .{ .id = .store_gc } }).bare()});
 }
 
 fn freeWeightSpace(ctx: *Ctx, weight_name: []const u8, prepared_hex_opt: ?[64]u8) !void {
@@ -1194,7 +1183,7 @@ fn runInstallWithGen(
     };
     defer allocator.free(take_signed_files);
 
-    const installed = fetcher.installTransactionalWithGen(
+    const installed = try fetcher.installTransactionalWithGen(
         allocator,
         io,
         gen,
@@ -1240,10 +1229,7 @@ fn runInstallWithGen(
             .explicit_global_dir = ctx.global_dir,
             .no_modify_path = opts.no_modify_path,
         },
-    ) catch |err| {
-        if (err == error.NoSpace) sayHowToFreeSpace();
-        return err;
-    };
+    );
 
     if (request == null) {
         if (preloaded_proposed orelse inline_proposed) |proposed| {

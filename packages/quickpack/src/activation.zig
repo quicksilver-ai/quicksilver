@@ -168,10 +168,23 @@ pub fn writeFileDurable(a: Allocator, io: std.Io, path: []const u8, data: []cons
     }
 }
 
+const MoveError = error{ NoSpace, PublishFailed, SwapFailed };
+
+/// `failed`, but a full disk keeps its name: its message says how to free space.
+fn moveErr(err: fsopen.Error, failed: MoveError) MoveError {
+    return if (err == fsopen.Error.NoSpace) error.NoSpace else failed;
+}
+
+test "a full disk keeps its name when a store moves or a folder is made" {
+    try std.testing.expectEqual(error.NoSpace, moveErr(fsopen.Error.NoSpace, error.SwapFailed));
+    try std.testing.expectEqual(error.SwapFailed, moveErr(fsopen.Error.Io, error.SwapFailed));
+    try std.testing.expectEqual(error.NoSpace, mapDirOpenErr(fsopen.Error.NoSpace));
+}
+
 /// Moves a file of the journal, or a lock file. Refuses a folder: only `StorePlace` moves a store.
 fn moveFileDurable(a: Allocator, from: [:0]const u8, to: [:0]const u8) !void {
     if (try fsopen.statOptional(a, fsopen.CWD, from, .{ .source = .typed, .max_bytes = 0 }, .file) == null) return error.PublishFailed;
-    fsopen.renameAtZ(fsopen.CWD, from, fsopen.CWD, to) catch return error.PublishFailed;
+    fsopen.renameAtZ(fsopen.CWD, from, fsopen.CWD, to) catch |err| return moveErr(err, error.PublishFailed);
     if (test_post_move_hook) |f| try f(from, to);
     if (std.mem.endsWith(u8, from, "/pending")) try checkpoint("fail:after-commit");
     try syncParents(a, from, to);
@@ -432,7 +445,7 @@ fn swapStoreFolders(a: Allocator, stage: [:0]const u8, live: [:0]const u8) !void
     if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.UnsupportedPlatform;
     try syncDir(stage);
     try syncDir(live);
-    fsopen.exchangeZ(stage, live) catch return error.SwapFailed;
+    fsopen.exchangeZ(stage, live) catch |err| return moveErr(err, error.SwapFailed);
     if (test_post_exchange_hook) |f| try f(stage, live);
     try checkpoint("fail:after-exchange");
     try syncParents(a, stage, live);
@@ -441,7 +454,7 @@ fn swapStoreFolders(a: Allocator, stage: [:0]const u8, live: [:0]const u8) !void
 /// Moves a store folder on disk. Only `StorePlace` calls it.
 fn moveStoreFolder(a: Allocator, from: [:0]const u8, to: [:0]const u8) !void {
     try syncDir(from);
-    fsopen.renameAtZ(fsopen.CWD, from, fsopen.CWD, to) catch return error.PublishFailed;
+    fsopen.renameAtZ(fsopen.CWD, from, fsopen.CWD, to) catch |err| return moveErr(err, error.PublishFailed);
     if (test_post_move_hook) |f| try f(from, to);
     try syncParents(a, from, to);
 }
@@ -1002,7 +1015,7 @@ fn checkFilePresence(a: Allocator, dir_fd: fsopen.Fd, name: []const u8) FilePres
 fn mapDirOpenErr(err: fsopen.Error) (fsopen.Error || error{IoFailed}) {
     return switch (err) {
         fsopen.Error.IsSymlink, fsopen.Error.NotDir, fsopen.Error.PathEscape => error.PathEscape,
-        fsopen.Error.AccessDenied, fsopen.Error.ReadOnlyFs, fsopen.Error.NoSpace, fsopen.Error.FileSizeLimit, fsopen.Error.Io => error.IoFailed,
+        fsopen.Error.AccessDenied, fsopen.Error.ReadOnlyFs, fsopen.Error.FileSizeLimit, fsopen.Error.Io => error.IoFailed,
         else => err,
     };
 }

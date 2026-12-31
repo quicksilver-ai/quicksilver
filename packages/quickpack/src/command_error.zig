@@ -15,6 +15,8 @@ const Row = struct {
     what: []const u8,
     /// Commands that help. `-g` is added for the packages of the user.
     next: []const command_text.Command = &.{},
+    /// For an error with one certain answer: these words, then `next`, whatever the lines above say.
+    lead: []const u8 = "",
     tip: []const u8 = "",
     exit_code: u8 = 1,
 };
@@ -81,10 +83,11 @@ const rows = [_]Row{
         .tip = "check the program or the file that takes it",
     },
     .{
-        .names = &.{ "DiskQuota", "FileSizeLimit", "NoSpace", "NoSpaceLeft" },
-        .what = "the disk is full, or you may not use more of it",
-        .next = &.{.{ .id = .gc }},
-        .tip = "or make space in another way, then run the command again",
+        // A change builds the new files first, so that a failure changes nothing.
+        .names = &.{ "DiskQuota", "NoSpace", "NoSpaceLeft" },
+        .what = "no space left on the disk, and every change, also a removal, needs some first",
+        .lead = "to free space, run: ",
+        .next = &.{ .{ .id = .gc }, .{ .id = .store_gc } },
     },
     .{
         .names = &.{ "AccessDenied", "PermissionDenied" },
@@ -117,8 +120,8 @@ const rows = [_]Row{
         .tip = "use a shorter path",
     },
     .{
-        .names = &.{ "ArchiveTooLarge", "FileTooBig", "LockTooLarge", "OutputTooLarge", "StreamTooLong", "TooLarge" },
-        .what = "a file, an archive or an answer is larger than qpk allows",
+        .names = &.{ "ArchiveTooLarge", "FileSizeLimit", "FileTooBig", "LockTooLarge", "OutputTooLarge", "StreamTooLong", "TooLarge" },
+        .what = "a file, an archive or an answer is larger than qpk or this system allows",
         .tip = "for an archive that you trust, set `limits:` for its package in quickpack.yaml",
     },
     .{
@@ -689,7 +692,9 @@ fn write(w: *std.Io.Writer, command: ?cli_args.CommandId, name: []const u8, row:
         try w.print("{f}: ", .{command_text.text(scope, &.{.{ .id = id }}).bare()});
     } else try w.writeAll("qpk: ");
     try w.writeAll(row.what);
-    if (row.next.len > 0 or row.tip.len > 0) {
+    if (row.lead.len > 0) {
+        try w.print("; {s}{f}", .{ row.lead, process_scope.here(row.next).bare() });
+    } else if (row.next.len > 0 or row.tip.len > 0) {
         // The place of the failure knows more, so its advice comes first.
         try w.writeAll("\n  If no line above says what to do: ");
         if (row.next.len > 0) try w.print("run {f}", .{process_scope.here(row.next)});
