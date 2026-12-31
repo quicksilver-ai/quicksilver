@@ -169,117 +169,6 @@ QS_FUNC QS_FORCEINLINE void moe_dn_q8_w1_body(
     }
 }
 
-// Zero-LDS, zero-barrier deduplicated `M = 1..4` MoE Gate+Up (`tg_x = 32`, `grid_x = (M * top_k) * N`):
-// 0-ULP bit-identical `M=1 == M=2 == M=3 == M=4`!
-template <qs_u32 Bits>
-QS_FUNC QS_FORCEINLINE void moe_gu_dedup_q8_k32_body(
-    QS_GLOBAL_CONST_PTR(qs_i8) x_q,
-    QS_GLOBAL_CONST_PTR(float) x_s,
-    QS_GLOBAL_CONST_PTR(qs_u32) uniq_ids,
-    QS_GLOBAL_CONST_PTR(qs_u32) uniq_mask,
-    QS_GLOBAL_CONST_PTR(qs_u32) uniq_slots,
-    QS_GLOBAL_CONST_PTR(qs_u32) uniq_count,
-    QS_GLOBAL_CONST_PTR(qs_u8) w_q,
-    QS_GLOBAL_CONST_PTR(qs_u8) w_ms,
-    QS_GLOBAL_CONST_PTR(float) w_s,
-    QS_GLOBAL_PTR(float) y_out,
-    const QsRdnaHintMoeDecParams& p,
-    qs_u32 tgid,
-    qs_u32 tid
-) {
-    if (p.N == 0u || p.M == 0u || p.M > 4u || p.K == 0u || p.top_k == 0u) return;
-    const qs_u32 u = tgid / p.N;
-    const qs_u32 n = tgid - u * p.N;
-    if (u >= uniq_count[0]) return;
-
-    const qs_u32 exp_id = uniq_ids[u];
-    const qs_u32 mask = uniq_mask[u];
-    const qs_u32 slots_nib = uniq_slots[u];
-    if (mask == 0u) return;
-
-    const qs_u32 half = (tid >> 4u) ^ (n & 1u);
-    const qs_u32 lk = tid & 15u;
-    const qs_u32 n_blk = p.K >> 8u;
-    const qs_u64 c_stride = row_bytes_codes<Bits>(p.K);
-    const qs_u64 m_stride = row_bytes_mscales<Bits>(p.K);
-    const qs_u64 row_idx = (qs_u64)exp_id * (qs_u64)p.N + (qs_u64)n;
-
-    QS_GLOBAL_CONST_PTR(qs_u8) w_row = w_q + row_idx * c_stride;
-    QS_GLOBAL_CONST_PTR(qs_u8) ms_row = (Bits == 8u) ? (QS_GLOBAL_CONST_PTR(qs_u8))0
-        : (w_ms + row_idx * m_stride);
-    QS_GLOBAL_CONST_PTR(float) s_row = w_s + row_idx * (qs_u64)n_blk;
-
-    if ((mask & (mask - 1u)) == 0u) {
-        const qs_u32 t = (mask == 1u) ? 0u : ((mask == 2u) ? 1u : ((mask == 4u) ? 2u : 3u));
-        const qs_u64 x_base = (qs_u64)t * (qs_u64)p.x_stride;
-        const qs_u64 xs_base = (qs_u64)t * (qs_u64)n_blk;
-        float acc = 0.0f;
-        for (qs_u32 g = half; g < n_blk; g += 2u) {
-            qs_u32 w4[4];
-            LoadPack16<Bits>::run(w_row, ms_row, g, lk, w4);
-            const qs_i32 dot = reduce16_i32(sdot4_16(w4, x_q + x_base + (qs_u64)(g * 256u + lk * 16u)));
-            if (lk == 0u) {
-                acc = qs_fma((float)dot, x_s[xs_base + g] * s_row[g], acc);
-            }
-        }
-        const float other = QS_SHFL_XOR_F32(acc, 16u);
-        if (tid == 0u) {
-            const qs_u32 slot = t * p.top_k + ((slots_nib >> (t * 4u)) & 0xFu);
-            y_out[(qs_u64)slot * (qs_u64)p.y_stride + (qs_u64)n] = acc + other;
-        }
-    } else {
-        const bool m0 = (mask & 1u) != 0u;
-        const bool m1 = (mask & 2u) != 0u;
-        const bool m2 = (mask & 4u) != 0u;
-        const bool m3 = (mask & 8u) != 0u;
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-
-        for (qs_u32 g = half; g < n_blk; g += 2u) {
-            qs_u32 w4[4];
-            LoadPack16<Bits>::run(w_row, ms_row, g, lk, w4);
-            const qs_u64 col = (qs_u64)(g * 256u + lk * 16u);
-            const qs_u4 xv0 = m0 ? *reinterpret_cast<const qs_u4*>(x_q + 0ull * (qs_u64)p.x_stride + col) : qs_u4{0u,0u,0u,0u};
-            const qs_u4 xv1 = m1 ? *reinterpret_cast<const qs_u4*>(x_q + 1ull * (qs_u64)p.x_stride + col) : qs_u4{0u,0u,0u,0u};
-            const qs_u4 xv2 = m2 ? *reinterpret_cast<const qs_u4*>(x_q + 2ull * (qs_u64)p.x_stride + col) : qs_u4{0u,0u,0u,0u};
-            const qs_u4 xv3 = m3 ? *reinterpret_cast<const qs_u4*>(x_q + 3ull * (qs_u64)p.x_stride + col) : qs_u4{0u,0u,0u,0u};
-            qs_i32 d0 = m0 ? sdot4_16_vec(w4, xv0) : 0;
-            qs_i32 d1 = m1 ? sdot4_16_vec(w4, xv1) : 0;
-            qs_i32 d2 = m2 ? sdot4_16_vec(w4, xv2) : 0;
-            qs_i32 d3 = m3 ? sdot4_16_vec(w4, xv3) : 0;
-            reduce16_i32_x4(d0, d1, d2, d3);
-            if (lk == 0u) {
-                const float ws = s_row[g];
-                if (m0) a0 = qs_fma((float)d0, x_s[0ull * (qs_u64)n_blk + (qs_u64)g] * ws, a0);
-                if (m1) a1 = qs_fma((float)d1, x_s[1ull * (qs_u64)n_blk + (qs_u64)g] * ws, a1);
-                if (m2) a2 = qs_fma((float)d2, x_s[2ull * (qs_u64)n_blk + (qs_u64)g] * ws, a2);
-                if (m3) a3 = qs_fma((float)d3, x_s[3ull * (qs_u64)n_blk + (qs_u64)g] * ws, a3);
-            }
-        }
-        const float o0 = QS_SHFL_XOR_F32(a0, 16u);
-        const float o1 = QS_SHFL_XOR_F32(a1, 16u);
-        const float o2 = QS_SHFL_XOR_F32(a2, 16u);
-        const float o3 = QS_SHFL_XOR_F32(a3, 16u);
-        if (tid == 0u) {
-            if (m0) {
-                const qs_u32 s0 = 0u * p.top_k + (slots_nib & 0xFu);
-                y_out[(qs_u64)s0 * (qs_u64)p.y_stride + (qs_u64)n] = a0 + o0;
-            }
-            if (m1) {
-                const qs_u32 s1 = 1u * p.top_k + ((slots_nib >> 4u) & 0xFu);
-                y_out[(qs_u64)s1 * (qs_u64)p.y_stride + (qs_u64)n] = a1 + o1;
-            }
-            if (m2) {
-                const qs_u32 s2 = 2u * p.top_k + ((slots_nib >> 8u) & 0xFu);
-                y_out[(qs_u64)s2 * (qs_u64)p.y_stride + (qs_u64)n] = a2 + o2;
-            }
-            if (m3) {
-                const qs_u32 s3 = 3u * p.top_k + ((slots_nib >> 12u) & 0xFu);
-                y_out[(qs_u64)s3 * (qs_u64)p.y_stride + (qs_u64)n] = a3 + o3;
-            }
-        }
-    }
-}
-
 // Zero-LDS, zero-barrier deduplicated `M = 1..4` MoE Down + Weighted Combine (`K == 512`, `tg_x = 32`, `grid_x = N`):
 // 0-ULP bit-identical `M=1 == M=2 == M=3 == M=4`!
 template <qs_u32 Bits>
@@ -481,7 +370,7 @@ QS_FUNC QS_FORCEINLINE void moe_gu_dedup_q8_r4_body(
     const qs_u32 n = tn * 4u + wave;
     if (n >= p.N) return;
 
-    const qs_u32 grp = ((lane >> 3u) + n) & 3u; // 4 x 8-lane stripes per wave32!
+    const qs_u32 grp = lane >> 3u; // 4 x 8-lane stripes per wave32 (fixed stripe order for 0-ULP M=1..4 row invariance)
     const qs_u32 lk8 = lane & 7u;
     const qs_u32 sub0 = lk8 * 2u;
     const qs_u32 sub1 = sub0 + 1u;
@@ -621,22 +510,6 @@ QS_KERNEL qs_rdna_hint_moe_dn_q8_b##BITS##_w1( \
     QS_METAL_TG1_TID_ATTRS \
 ) { \
     qs_rdna_hint_moe_q8::moe_dn_q8_w1_body<BITS##u>(x_mid_q, x_mid_s, topk_ids, topk_w, w_q, w_ms, w_s, y_out, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
-} \
-QS_KERNEL qs_rdna_hint_moe_gu_dedup_q8_b##BITS##_k32( \
-    QS_BUF_IN(qs_i8, x_q, 0), \
-    QS_BUF_IN(float, x_s, 1), \
-    QS_BUF_IN(qs_u32, uniq_ids, 2), \
-    QS_BUF_IN(qs_u32, uniq_mask, 3), \
-    QS_BUF_IN(qs_u32, uniq_slots, 4), \
-    QS_BUF_IN(qs_u32, uniq_count, 5), \
-    QS_BUF_IN(qs_u8, w_q, 6), \
-    QS_BUF_IN(qs_u8, w_ms, 7), \
-    QS_BUF_IN(float, w_s, 8), \
-    QS_BUF_OUT(float, y_out, 9), \
-    QS_PARAM(QsRdnaHintMoeDecParams, p, 10) \
-    QS_METAL_TG1_TID_ATTRS \
-) { \
-    qs_rdna_hint_moe_q8::moe_gu_dedup_q8_k32_body<BITS##u>(x_q, x_s, uniq_ids, uniq_mask, uniq_slots, uniq_count, w_q, w_ms, w_s, y_out, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
 } \
 QS_KERNEL qs_rdna_hint_moe_dn_dedup_q8_b##BITS##_k32( \
     QS_BUF_IN(qs_i8, x_mid_q, 0), \

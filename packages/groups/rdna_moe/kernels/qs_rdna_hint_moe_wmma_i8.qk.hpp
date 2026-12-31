@@ -846,42 +846,6 @@ QS_KERNEL qs_rdna_hint_moe_dn_wmma_b##BITS##_y16_t64_n128_k128( \
     qs_rdna_moe_wmma::moe_wmma_t64_n128_body<BITS##u, false, true>(x_q, x_s, w_q, w_ms, w_s, tile_count, tiles, (QS_GLOBAL_CONST_PTR(qs_u32))0, slot_w, (QS_GLOBAL_PTR(float))0, y_out_f16, p, QS_TG1_IDX(), QS_THREAD_IDX_FLAT()); \
 }
 
-// Portable FP16 `moe_ypair` combine (`grid_x = C`, `tg_x = 256`, `H = 2048`, `K = 8`):
-// Halves `moe_ypair` DRAM traffic (`128 MiB` vs `256 MiB` per layer!) on BOTH gfx1151 & gfx1201.
-QS_KERNEL qs_rdna_hint_moe_combine_f16(
-    QS_BUF_OUT(float, block_out, 0),
-    QS_BUF_IN(__fp16, moe_ypair_f16, 1),
-    QS_BUF_IN(qs_u32, tok_slot, 2)
-    QS_METAL_TG1_TID_ATTRS
-) {
-    const qs_u32 tok = QS_TG1_IDX();
-    const qs_u32 tid = QS_THREAD_IDX_FLAT();
-    if (tid >= 256u) return;
-    const qs_u32 col0 = tid * 8u;
-    const qs_u32 slots[8] = {
-        tok_slot[tok * 8u + 0u], tok_slot[tok * 8u + 1u],
-        tok_slot[tok * 8u + 2u], tok_slot[tok * 8u + 3u],
-        tok_slot[tok * 8u + 4u], tok_slot[tok * 8u + 5u],
-        tok_slot[tok * 8u + 6u], tok_slot[tok * 8u + 7u]
-    };
-    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-#if defined(__clang__)
-#pragma clang loop unroll(full)
-#endif
-    for (qs_u32 k = 0u; k < 8u; ++k) {
-        typedef __fp16 qs_h8 __attribute__((ext_vector_type(8)));
-        const qs_h8 hv = *reinterpret_cast<const qs_h8*>(moe_ypair_f16 + (qs_u64)slots[k] * 2048ull + (qs_u64)col0);
-        acc[0] += (float)hv[0]; acc[1] += (float)hv[1];
-        acc[2] += (float)hv[2]; acc[3] += (float)hv[3];
-        acc[4] += (float)hv[4]; acc[5] += (float)hv[5];
-        acc[6] += (float)hv[6]; acc[7] += (float)hv[7];
-    }
-    typedef float qs_f4_loc __attribute__((ext_vector_type(4)));
-    const qs_u64 dst = (qs_u64)tok * 2048ull + (qs_u64)col0;
-    *reinterpret_cast<qs_f4_loc*>(block_out + dst + 0u) = qs_f4_loc{ acc[0], acc[1], acc[2], acc[3] };
-    *reinterpret_cast<qs_f4_loc*>(block_out + dst + 4u) = qs_f4_loc{ acc[4], acc[5], acc[6], acc[7] };
-}
-
 QS_DEFINE_MOE_WMMA_T64_N128(2)
 QS_DEFINE_MOE_WMMA_T64_N128(3)
 QS_DEFINE_MOE_WMMA_T64_N128(4)
