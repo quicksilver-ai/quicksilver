@@ -2623,7 +2623,7 @@ test "quickserve+quicktok (#1617): POST /v1/chat/completions blocks all special/
     {
         var txt_chat: qs.tokenizer.RenderedChat = .{ .text = try gpa.dupe(u8, "<|im_start|>hi") };
         defer txt_chat.deinit(gpa);
-        try std.testing.expectError(error.InvalidArg, tok.encodeChatAlloc(gpa, &txt_chat, qs.tokenizer.CHAT_ENCODE_OPTS));
+        try std.testing.expectError(error.InvalidArg, tok.encodeChatAlloc(gpa, &txt_chat));
     }
 }
 
@@ -4006,6 +4006,50 @@ test "quickserve+quicktok (#1668): tool_choice required and named function fail-
         try std.testing.expectEqual(@as(u32, 4), st.last_tool_gate_think_end);
         try std.testing.expectEqualSlices(u32, expected_named_opener, st.last_tool_gate_opener.?);
         st.mu.unlock(io);
+
+        // One-prompt-encoder red tests on real quicktok: a declared tool name containing a
+        // non-EOS control token (`<|im_start|>`, id 1) or EOS token (`<|im_end|>`, id 2) must
+        // encode as plain text inside the forced opener (never emitting special IDs 1 or 2),
+        // while the surrounding `<tool_call>` dialect tag still encodes as added token ID 5.
+        for ([_]struct { name: []const u8, forbidden_id: u32 }{
+            .{ .name = "get<|im_start|>x", .forbidden_id = 1 },
+            .{ .name = "get<|im_end|>x", .forbidden_id = 2 },
+        }) |tc| {
+            const ctrl_tool = try std.fmt.allocPrint(
+                gpa,
+                "[{{\"type\":\"function\",\"function\":{{\"name\":\"{s}\",\"parameters\":{{\"type\":\"object\"}}}}}}]",
+                .{tc.name},
+            );
+            defer gpa.free(ctrl_tool);
+            var ctrl_spans = (try qt.forcedToolOpenerSpansAlloc(gpa, QWEN_XML_TOOL_TEMPLATE, .{ .name = tc.name })).?;
+            defer ctrl_spans.deinit(gpa);
+            const expected_safe_opener = try qt_tok.encodeSpansAlloc(gpa, &ctrl_spans, .{
+                .add_special_tokens = false,
+                .encode_special_tokens = false,
+            });
+            defer gpa.free(expected_safe_opener);
+
+            const body_ctrl = try std.fmt.allocPrint(
+                gpa,
+                "{{\"model\":\"qwen4-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"go\"}}],\"tools\":{s},\"tool_choice\":{{\"type\":\"function\",\"function\":{{\"name\":\"{s}\"}}}}}}",
+                .{ ctrl_tool, tc.name },
+            );
+            defer gpa.free(body_ctrl);
+            var r_ctrl = try postJson(gpa, io, port, "/v1/chat/completions", body_ctrl);
+            defer r_ctrl.deinit(gpa);
+
+            st.mu.lockUncancelable(io);
+            defer st.mu.unlock(io);
+            try std.testing.expect(st.saw_tool_gate);
+            const got_opener = st.last_tool_gate_opener.?;
+            try std.testing.expect(got_opener.len > 0);
+            try std.testing.expectEqual(@as(u32, 5), got_opener[0]); // `<tool_call>` dialect tag still recognized
+            try std.testing.expectEqualSlices(u32, expected_safe_opener, got_opener);
+            for (got_opener) |id| {
+                try std.testing.expect(id != tc.forbidden_id);
+                try std.testing.expect(!qt_tok.isSpecialToken(id));
+            }
+        }
 
         // Refusal: undeclared function name and required without tools both return 400.
         const body_undeclared = try std.fmt.allocPrint(

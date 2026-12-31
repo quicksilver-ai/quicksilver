@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const mlx_serve_text = @import("mlx_serve_text");
+const root = @import("root.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -570,6 +571,149 @@ pub fn forcedToolOpenerAlloc(
 ) Allocator.Error!?[]u8 {
     if (detectToolDialect(template_src) == .none) return null;
     return mlx_serve_text.tools_choice.forcedToolOpener(allocator, template_src, forced);
+}
+
+/// Origin-tagged forced tool-call opener spans for `Tokenizer.encodeSpansAlloc`:
+/// fixed dialect boilerplate is marked `.template` and any request-supplied tool name
+/// is marked `.input` so control tokens inside a tool name never become special token IDs.
+/// Fails closed (`null`) if the dialect opener cannot be split unambiguously into
+/// `prefix ++ name ++ suffix`, never falling back to flat text.
+pub fn forcedToolOpenerSpansAlloc(
+    allocator: Allocator,
+    template_src: []const u8,
+    forced: ForcedTool,
+) Allocator.Error!?root.RenderedSpans {
+    if (detectToolDialect(template_src) == .none) return null;
+    switch (forced) {
+        .any => {
+            const bytes = (try mlx_serve_text.tools_choice.forcedToolOpener(allocator, template_src, .any)) orelse return null;
+            return .{
+                .bytes = bytes,
+                .origin = .template,
+                .runs = &.{},
+            };
+        },
+        .name => |name| {
+            // Probe the exact insertion offset with two distinct 1-byte sentinels so even
+            // names sharing boundary bytes with the dialect suffix (e.g. `a=` or `>`) split
+            // at the exact single boundary without suffix growth into `name`.
+            const probe0 = (try mlx_serve_text.tools_choice.forcedToolOpener(allocator, template_src, .{ .name = "\x00" })) orelse return null;
+            defer allocator.free(probe0);
+            const probe1 = (try mlx_serve_text.tools_choice.forcedToolOpener(allocator, template_src, .{ .name = "\x01" })) orelse return null;
+            defer allocator.free(probe1);
+            if (probe0.len == 0 or probe0.len != probe1.len) return null;
+
+            var prefix_len: usize = 0;
+            while (prefix_len < probe0.len and probe0[prefix_len] == probe1[prefix_len]) : (prefix_len += 1) {}
+            if (prefix_len >= probe0.len) return null;
+            if (probe0[prefix_len] != 0 or probe1[prefix_len] != 1) return null;
+            const suffix = probe0[prefix_len + 1 ..];
+            if (!std.mem.eql(u8, suffix, probe1[prefix_len + 1 ..])) return null;
+            const prefix = probe0[0..prefix_len];
+
+            const full = (try mlx_serve_text.tools_choice.forcedToolOpener(allocator, template_src, .{ .name = name })) orelse return null;
+            errdefer allocator.free(full);
+
+            const expected_len = std.math.add(usize, prefix.len + suffix.len, name.len) catch {
+                allocator.free(full);
+                return null;
+            };
+            if (full.len != expected_len or
+                !std.mem.eql(u8, full[0..prefix.len], prefix) or
+                !std.mem.eql(u8, full[prefix.len .. prefix.len + name.len], name) or
+                !std.mem.eql(u8, full[prefix.len + name.len ..], suffix))
+            {
+                allocator.free(full);
+                return null;
+            }
+
+            if (name.len == 0) {
+                return .{
+                    .bytes = full,
+                    .origin = .template,
+                    .runs = &.{},
+                };
+            }
+
+            var run_count: usize = 1; // `.input` run for `name`
+            if (prefix.len > 0) run_count += 1;
+            if (suffix.len > 0) run_count += 1;
+            const runs = try allocator.alloc(root.SpanRun, run_count);
+            var idx: usize = 0;
+            if (prefix.len > 0) {
+                runs[idx] = .{ .end = prefix.len, .origin = .template };
+                idx += 1;
+            }
+            runs[idx] = .{ .end = prefix.len + name.len, .origin = .input };
+            idx += 1;
+            if (suffix.len > 0) {
+                runs[idx] = .{ .end = full.len, .origin = .template };
+            }
+            return .{
+                .bytes = full,
+                .origin = .input,
+                .runs = runs,
+            };
+        },
+    }
+}
+
+test "forcedToolOpenerSpansAlloc: marks dialect tags .template and tool name .input across boundary cases" {
+    const gpa = std.testing.allocator;
+    const qwen_tpl = "{% if tools %}<tool_call>\n<function={{ name }}>\n</tool_call>{% endif %}";
+    const gemma_tpl = "{% if tools %}<ctrl3>{\"name\":\"x\"}<ctrl4>{% endif %}";
+    const mistral_tpl = "{% if tools %}[TOOL_CALLS]x[ARGS]{}{% endif %}";
+
+    // `.any` is pure `.template`.
+    {
+        var sp = (try forcedToolOpenerSpansAlloc(gpa, qwen_tpl, .any)).?;
+        defer sp.deinit(gpa);
+        try std.testing.expectEqualStrings("<tool_call>\n<function", sp.bytes);
+        try std.testing.expectEqual(root.Origin.template, sp.origin);
+        try std.testing.expectEqual(@as(usize, 0), sp.runs.len);
+    }
+
+    // Named cases including suffix-colliding boundary names (`a=`, `>`) and control-token text.
+    const cases = [_]struct { tpl: []const u8, name: []const u8, prefix: []const u8, suffix: []const u8 }{
+        .{ .tpl = qwen_tpl, .name = "get_weather", .prefix = "<tool_call>\n<function=", .suffix = ">\n" },
+        .{ .tpl = qwen_tpl, .name = "a=", .prefix = "<tool_call>\n<function=", .suffix = ">\n" },
+        .{ .tpl = qwen_tpl, .name = ">", .prefix = "<tool_call>\n<function=", .suffix = ">\n" },
+        .{ .tpl = qwen_tpl, .name = "get<|im_start|>x", .prefix = "<tool_call>\n<function=", .suffix = ">\n" },
+        .{ .tpl = gemma_tpl, .name = "get<|im_end|>x", .prefix = "<ctrl3>{\"name\":\"", .suffix = "\",\"arguments\":" },
+        .{ .tpl = mistral_tpl, .name = "get[TOOL_CALLS]x", .prefix = "[TOOL_CALLS]", .suffix = "[ARGS]{" },
+    };
+    for (cases) |c| {
+        var sp = (try forcedToolOpenerSpansAlloc(gpa, c.tpl, .{ .name = c.name })).?;
+        defer sp.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 3), sp.runs.len);
+        try std.testing.expectEqual(root.Origin.template, sp.runs[0].origin);
+        try std.testing.expectEqual(c.prefix.len, sp.runs[0].end);
+        try std.testing.expectEqualStrings(c.prefix, sp.bytes[0..sp.runs[0].end]);
+        try std.testing.expectEqual(root.Origin.input, sp.runs[1].origin);
+        try std.testing.expectEqual(c.prefix.len + c.name.len, sp.runs[1].end);
+        try std.testing.expectEqualStrings(c.name, sp.bytes[sp.runs[0].end..sp.runs[1].end]);
+        try std.testing.expectEqual(root.Origin.template, sp.runs[2].origin);
+        try std.testing.expectEqual(sp.bytes.len, sp.runs[2].end);
+        try std.testing.expectEqualStrings(c.suffix, sp.bytes[sp.runs[1].end..sp.runs[2].end]);
+    }
+
+    // Unknown template fails closed (`null`).
+    try std.testing.expect((try forcedToolOpenerSpansAlloc(gpa, "{{ messages[0].content }}", .{ .name = "x" })) == null);
+}
+
+test "error-path: forcedToolOpenerSpansAlloc" {
+    const qsgate = @import("qsgate");
+    const qwen_tpl = "{% if tools %}<tool_call>\n<function={{ name }}>\n</tool_call>{% endif %}";
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, tpl: []const u8) !void {
+            var sp_any = (try forcedToolOpenerSpansAlloc(a, tpl, .any)).?;
+            defer sp_any.deinit(a);
+            var sp_named = (try forcedToolOpenerSpansAlloc(a, tpl, .{ .name = "get<|im_start|>x" })).?;
+            defer sp_named.deinit(a);
+            try std.testing.expectEqual(@as(usize, 3), sp_named.runs.len);
+        }
+    }.body, .{qwen_tpl});
+    try std.testing.expect(runs >= 2);
 }
 
 test "unsentContent: only the text after the sent part" {

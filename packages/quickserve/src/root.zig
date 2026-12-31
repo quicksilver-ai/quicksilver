@@ -51,4 +51,5 @@ test {
     _ = engine_host;
     _ = kl_eval;
     _ = recipes;
+    _ = tokenizer;
 }

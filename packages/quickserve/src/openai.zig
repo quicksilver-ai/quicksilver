@@ -2062,10 +2062,7 @@ pub fn handleTokenize(
         }
     }
 
-    const ids = tok.encodeAlloc(arena, content, .{
-        .add_special_tokens = add_special,
-        .encode_special_tokens = true,
-    }) catch |err| {
+    const ids = tok.encodePlainAlloc(arena, content, add_special) catch |err| {
         switch (err) {
             error.TokenizerOverflow => respondError(req, arena, .{
                 .status = .bad_request,
@@ -2355,9 +2352,9 @@ pub fn handleCompletions(
         }
     }
 
-    // Tokenize raw completion prompt with explicit D5/D6 policy (or use pre-tokenized IDs).
+    // Tokenize raw completion prompt as plain text (add_special_tokens=true, never recognizing control tokens).
     const prompt_tokens: []const u32 = switch (comp_req.prompt) {
-        .text => |prompt_str| tok.encodeAlloc(arena, prompt_str, tokenizer.COMPLETIONS_ENCODE_OPTS) catch |err| {
+        .text => |prompt_str| tok.encodePlainAlloc(arena, prompt_str, true) catch |err| {
             switch (err) {
                 error.TokenizerOverflow => respondError(req, arena, .{
                     .status = .bad_request,
