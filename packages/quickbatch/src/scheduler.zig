@@ -5,8 +5,9 @@
 //! Integrates `RadixPrefixCache` and `SlotPool` into a deterministic, zero-stub serving scheduler:
 //! - Memory admission controller with `Bill.fits()` / `Bill.fitsAfterEviction()` crediting ONLY
 //!   provably `reclaimable` cache bytes (never pinned residency or the prompt's own matched prefix).
-//! - Priority (`background` / `normal` / `high`) + anti-starvation aging + exclusive single-flight
-//!   admission without head-of-line blocking + memory-hold drain guard.
+//! - One order of requests (`goesBefore`) for slots and for prompt parts: a long wait, then short prompts, then
+//!   priority (`background` / `normal` / `high`), then arrival.
+//! - Exclusive single-flight admission without head-of-line blocking + memory-hold drain guard.
 //! - Chunked prefill budgeting with deterministic count- and wall-time-weighted decode interleaving
 //!   (`decode_share_bps`) plus chunk-boundary preemption for small / high-priority prompts.
 //! - Generation-tagged slot handles (`qslifecycle.Handle`) carried in `StepItem.slot_handle` and
@@ -231,7 +232,8 @@ const PendingRequest = struct {
     priority: Priority,
     flags: u8,
     transient_extra_bytes: u64,
-    enqueued_step: u64,
+    arrival: u64,
+    waiting_since_step: u64,
     held_since_step: ?u64 = null,
 };
 
@@ -251,6 +253,7 @@ pub const Scheduler = struct {
     // Memory & fairness state.
     live_reserved_bytes: u64 = 0,
     step_counter: u64 = 0,
+    next_arrival: u64 = 0,
     starvation_age_steps: u64 = 32,
     held_drain_steps: u64 = 16,
 
@@ -534,8 +537,10 @@ pub const Scheduler = struct {
             .priority = req.priority,
             .flags = flags,
             .transient_extra_bytes = req.transient_extra_bytes,
-            .enqueued_step = self.step_counter,
+            .arrival = self.next_arrival,
+            .waiting_since_step = self.step_counter,
         }) catch return Error.OutOfMemory;
+        self.next_arrival += 1;
     }
 
     /// Cancel a pending or active request cleanly (idempotent: returns `false` if unknown).
@@ -665,22 +670,56 @@ pub const Scheduler = struct {
         return false;
     }
 
-    /// True if the request has waited so long, for a slot or for memory, that it goes before every newer one.
-    fn waitedLong(self: *const Scheduler, req: *const PendingRequest) bool {
-        return self.step_counter -| req.enqueued_step >= self.starvation_age_steps;
+    /// A request that can get work now: a slot, or a part of its prompt.
+    const Candidate = struct {
+        arrival: u64,
+        overdue: bool,
+        short: bool,
+        priority: u8,
+    };
+
+    /// The only order of requests, for slots and for prompt parts. `earliest` is the first arrival among the
+    /// candidates. If it is overdue, it goes first. The others go by short prompt, then priority, then arrival.
+    /// Only the earliest one can go first for its wait, so that long prompts do not take turns.
+    fn goesBefore(earliest: u64, a: Candidate, b: Candidate) bool {
+        const a_first = a.overdue and a.arrival == earliest;
+        if (a_first != (b.overdue and b.arrival == earliest)) return a_first;
+        if (a.short != b.short) return a.short;
+        if (a.priority != b.priority) return a.priority > b.priority;
+        return a.arrival < b.arrival;
     }
 
-    /// The order of two requests that both fit. Those that waited long go first, in the order of their arrival.
-    /// The others go by boundary, then priority, then arrival.
-    fn goesBefore(self: *const Scheduler, a: *const PendingRequest, b: *const PendingRequest) bool {
-        const a_long = self.waitedLong(a);
-        if (a_long != self.waitedLong(b)) return a_long;
-        if (!a_long) {
-            const a_boundary = self.isBoundaryCandidate(a);
-            if (a_boundary != self.isBoundaryCandidate(b)) return a_boundary;
-            if (a.priority != b.priority) return @intFromEnum(a.priority) > @intFromEnum(b.priority);
-        }
-        return a.enqueued_step < b.enqueued_step;
+    /// The wait counts from the last step in which the request went first, not from its arrival. Otherwise each prompt
+    /// that needs more steps than the limit would stop all short ones.
+    fn waitedLong(self: *const Scheduler, waiting_since_step: u64) bool {
+        return self.step_counter -| waiting_since_step >= self.starvation_age_steps;
+    }
+
+    /// A short prompt goes before others while a prompt is being processed. `tail` is what is left of it to process.
+    fn isShort(self: *const Scheduler, tail: u32, priority: u8, flags: u8) bool {
+        if (self.slot_pool.prefilling_count == 0) return false;
+        if ((flags & SUBMIT_FLAG_EXCLUSIVE) != 0) return false;
+        if (tail <= self.cfg.boundary_max_tail) return true;
+        return priority == @intFromEnum(Priority.high) and tail <= self.cfg.priority_max_tail;
+    }
+
+    fn pendingCandidate(self: *const Scheduler, req: *const PendingRequest) Candidate {
+        const priority = @intFromEnum(req.priority);
+        return .{
+            .arrival = req.arrival,
+            .overdue = self.waitedLong(req.waiting_since_step) or self.oldSince(req) != null,
+            .short = self.isShort(self.uncachedTailFor(req), priority, req.flags),
+            .priority = priority,
+        };
+    }
+
+    fn slotCandidate(self: *const Scheduler, s: *const Slot) Candidate {
+        return .{
+            .arrival = s.arrival,
+            .overdue = self.waitedLong(s.waiting_since_step),
+            .short = self.isShort(s.remainingPrefill(), s.priority, s.flags),
+            .priority = s.priority,
+        };
     }
 
     fn uncachedTailFor(self: *const Scheduler, req: *const PendingRequest) u32 {
@@ -690,16 +729,13 @@ pub const Scheduler = struct {
         return total -| peek.matched_tokens;
     }
 
-    fn isBoundaryCandidate(self: *const Scheduler, req: *const PendingRequest) bool {
-        if (self.slot_pool.prefilling_count == 0) return false;
-        if ((req.flags & SUBMIT_FLAG_EXCLUSIVE) != 0) return false;
-        const tail = self.uncachedTailFor(req);
-        if (tail <= self.cfg.boundary_max_tail) return true;
-        return req.priority == .high and tail <= self.cfg.priority_max_tail;
-    }
-
     fn pendingBytes(self: *const Scheduler, req: *const PendingRequest) u64 {
         return self.fullBytes(req.prompt_tokens.len, req.max_new_tokens, req.transient_extra_bytes);
+    }
+
+    /// Memory keeps the request waiting. From the first such step on, it becomes old.
+    fn hold(self: *const Scheduler, req: *PendingRequest) void {
+        if (req.held_since_step == null) req.held_since_step = self.step_counter;
     }
 
     /// The step from which a held request counts as old, or null if it is not old yet.
@@ -746,6 +782,9 @@ pub const Scheduler = struct {
             var old_before: OldDemand = .{};
 
             const active_excl = self.hasActiveExclusive();
+            // The queue is in the order of arrival, so the first request that can run is the earliest.
+            var earliest: u64 = undefined;
+            var best: Candidate = undefined;
             var best_idx: ?usize = null;
             var best_bill: Bill = .{};
 
@@ -765,9 +804,7 @@ pub const Scheduler = struct {
                     req.transient_extra_bytes,
                 );
                 if (!bill.fits() and !bill.fitsAfterEviction()) {
-                    if (req.held_since_step == null) {
-                        req.held_since_step = self.step_counter;
-                    }
+                    self.hold(req);
                     continue;
                 }
 
@@ -776,28 +813,20 @@ pub const Scheduler = struct {
                 const prompt_new_pages = self.slot_pool.pagesForTokens(@intCast(req.prompt_tokens.len)) -| peek.matched_pages;
                 const reclaim_pages: u32 = @intCast(@min(bill.reclaimable / self.cfg.bytes_per_page, std.math.maxInt(u32)));
                 if (self.slot_pool.freePageCount() +| reclaim_pages < prompt_new_pages) {
-                    if (req.held_since_step == null) {
-                        req.held_since_step = self.step_counter;
-                    }
+                    self.hold(req);
                     continue;
                 }
 
                 // Behind an old request. It counts as held too, so it becomes old itself and cannot wait forever.
                 if (!demand.allows(self, req)) {
-                    if (req.held_since_step == null) {
-                        req.held_since_step = self.step_counter;
-                    }
+                    self.hold(req);
                     continue;
                 }
 
-                // An old request that fits goes first.
-                if (is_old) {
-                    best_idx = idx;
-                    best_bill = bill;
-                    break;
-                }
-
-                if (best_idx == null or self.goesBefore(req, &self.pending.items[best_idx.?])) {
+                const candidate = self.pendingCandidate(req);
+                if (best_idx == null) earliest = candidate.arrival;
+                if (best_idx == null or goesBefore(earliest, candidate, best)) {
+                    best = candidate;
                     best_idx = idx;
                     best_bill = bill;
                 }
@@ -849,7 +878,7 @@ pub const Scheduler = struct {
                         self.radix_cache.unpinChain(prefix_pin) catch {};
                         prefix_pin = Handle.invalid;
                     }
-                    if (req.held_since_step == null) self.pending.items[chosen_idx].held_since_step = self.step_counter;
+                    self.hold(&self.pending.items[chosen_idx]);
                     break;
                 }
             }
@@ -865,7 +894,7 @@ pub const Scheduler = struct {
                         self.radix_cache.unpinChain(prefix_pin) catch {};
                         prefix_pin = Handle.invalid;
                     }
-                    if (req.held_since_step == null) self.pending.items[chosen_idx].held_since_step = self.step_counter;
+                    self.hold(&self.pending.items[chosen_idx]);
                     break;
                 }
             }
@@ -903,7 +932,8 @@ pub const Scheduler = struct {
             // Step D: Record reservation and map request_id -> slot_handle. The slot stays `.prefilling`:
             // at least the last prompt token still has to run (`restorable`).
             const s = self.slot_pool.get(slot_handle) catch unreachable;
-            s.enqueued_step = req.enqueued_step;
+            s.arrival = req.arrival;
+            s.waiting_since_step = self.step_counter;
             s.admitted_step = self.step_counter;
             s.full_bytes = self.pendingBytes(&req);
             s.reserved_bytes = best_bill.needed;
@@ -1006,7 +1036,7 @@ pub const Scheduler = struct {
         return plan;
     }
 
-    fn fillPrefillChunkPlan(self: *const Scheduler, plan: *StepPlan, decoders_active: bool) void {
+    fn fillPrefillChunkPlan(self: *Scheduler, plan: *StepPlan, decoders_active: bool) void {
         plan.kind = @intFromEnum(StepKind.prefill_chunk);
 
         const pre_slots = self.slot_pool.prefillingSlots();
@@ -1019,31 +1049,21 @@ pub const Scheduler = struct {
         var ordered: [MAX_BATCH_SIZE]Handle = undefined;
         @memcpy(ordered[0..count], pre_slots[0..count]);
 
-        const SortCtx = struct {
-            pool: *const SlotPool,
-            boundary_max_tail: u32,
-            priority_max_tail: u32,
-            fn isSmall(ctx: @This(), s: *const Slot) bool {
-                const rem = s.remainingPrefill();
-                if (rem <= ctx.boundary_max_tail) return true;
-                return s.priority >= @intFromEnum(Priority.high) and rem <= ctx.priority_max_tail;
-            }
+        var earliest: u64 = std.math.maxInt(u64);
+        for (ordered[0..count]) |sh| {
+            const s = self.slot_pool.getConst(sh) catch unreachable;
+            earliest = @min(earliest, s.arrival);
+        }
+        const Order = struct {
+            sched: *const Scheduler,
+            earliest: u64,
             fn lessThan(ctx: @This(), a: Handle, b: Handle) bool {
-                const sa = ctx.pool.getConst(a) catch return a.slot < b.slot;
-                const sb = ctx.pool.getConst(b) catch return a.slot < b.slot;
-                if (sa.priority != sb.priority) return sa.priority > sb.priority;
-                const a_small = ctx.isSmall(sa);
-                const b_small = ctx.isSmall(sb);
-                if (a_small != b_small) return a_small;
-                if (sa.enqueued_step != sb.enqueued_step) return sa.enqueued_step < sb.enqueued_step;
-                return a.slot < b.slot;
+                const sa = ctx.sched.slot_pool.getConst(a) catch unreachable;
+                const sb = ctx.sched.slot_pool.getConst(b) catch unreachable;
+                return goesBefore(ctx.earliest, ctx.sched.slotCandidate(sa), ctx.sched.slotCandidate(sb));
             }
         };
-        std.sort.insertion(Handle, ordered[0..count], SortCtx{
-            .pool = &self.slot_pool,
-            .boundary_max_tail = self.cfg.boundary_max_tail,
-            .priority_max_tail = self.cfg.priority_max_tail,
-        }, SortCtx.lessThan);
+        std.sort.insertion(Handle, ordered[0..count], Order{ .sched = self, .earliest = earliest }, Order.lessThan);
 
         var budget: u32 = if (decoders_active)
             @min(self.cfg.max_prefill_chunk_tokens, self.cfg.interleave_prefill_chunk_tokens)
@@ -1054,10 +1074,12 @@ pub const Scheduler = struct {
         var total_toks: u32 = 0;
         for (ordered[0..count]) |sh| {
             if (budget == 0 or item_idx >= self.cfg.max_batch_size) break;
-            const s = self.slot_pool.getConst(sh) catch continue;
+            const s = self.slot_pool.get(sh) catch continue;
             const rem = s.remainingPrefill();
             if (rem == 0) continue;
             const take = @min(rem, budget);
+            // What an earlier one in this step leaves over is no turn: it can be a single token.
+            if (item_idx == 0) s.waiting_since_step = self.step_counter;
 
             var flags: u8 = 0;
             if (s.cached_prefix_tokens > 0) flags |= STEP_ITEM_FLAG_PREFIX_RESTORED;

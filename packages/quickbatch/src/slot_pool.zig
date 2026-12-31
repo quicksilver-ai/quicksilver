@@ -108,7 +108,9 @@ pub const Slot = struct {
     /// Per-holder radix pin handle owned by this slot (`Handle.invalid` when unpinned).
     prefix_pin: Handle = Handle.invalid,
     reserved_bytes: u64 = 0,
-    enqueued_step: u64 = 0,
+    /// The place of the request in the order of arrival, and the step in which it last went first (see `Scheduler.goesBefore`).
+    arrival: u64 = 0,
+    waiting_since_step: u64 = 0,
     /// When `Scheduler` admitted the request, and the memory of the whole request without credit for cached pages.
     admitted_step: u64 = 0,
     full_bytes: u64 = 0,

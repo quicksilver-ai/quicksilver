@@ -1972,6 +1972,132 @@ test "quickbatch.scheduler: a stream of short prompts does not keep a long one w
     try std.testing.expect(sched.slotForRequest(steps + 3) != null);
 }
 
+/// Commits all of `plan`, with one new token for each request that decodes.
+fn commitPlan(sched: *qb.Scheduler, plan: *const qb.StepPlan) !void {
+    for (plan.slice()) |item| switch (plan.stepKind()) {
+        .idle => unreachable,
+        .prefill_chunk => try sched.commitPrefill(item.slot_handle, item.token_count, 0),
+        .decode_batch => _ = try sched.commitDecode(item.slot_handle, &.{7}, false, 0),
+    };
+}
+
+const stream_prompt: [131_072]i32 = @splat(5);
+
+const Stream = struct {
+    prompt_len: usize,
+    priority: qb.Priority = .normal,
+    /// The prompts of the stream that are not done yet. One that is done is replaced before the next step.
+    waiting: usize,
+
+    fn refill(self: Stream, sched: *qb.Scheduler, others_in_prompt: usize, next_id: *u64) !void {
+        while (sched.pendingCount() + sched.slot_pool.prefilling_count < self.waiting + others_in_prompt) : (next_id.* += 1) {
+            try sched.submit(.{ .request_id = next_id.*, .prompt_tokens = stream_prompt[0..self.prompt_len], .max_new_tokens = 1, .priority = self.priority, .skip_prefix_cache = true });
+        }
+    }
+};
+
+/// Request 2, a prompt of 20000 tokens, runs against a stream of others. It has to go first again and again.
+fn expectLongPromptGoesOn(stream: Stream, long_priority: qb.Priority, with_decoder: bool) !void {
+    var sched = try qb.Scheduler.init(std.testing.allocator, .{
+        .max_batch_size = 8,
+        .total_kv_pages = 8192,
+        .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
+    });
+    defer sched.deinit();
+    if (with_decoder) {
+        try sched.submit(.{ .request_id = 1, .prompt_tokens = stream_prompt[0..16], .max_new_tokens = 10_000, .skip_prefix_cache = true });
+        try commitPlan(&sched, &try sched.planNextStep());
+    }
+    try sched.submit(.{ .request_id = 2, .prompt_tokens = stream_prompt[0..20_000], .max_new_tokens = 100, .priority = long_priority, .skip_prefix_cache = true });
+
+    const limit = sched.starvation_age_steps + @max(sched.cfg.interleave_decode_rounds, sched.cfg.max_interleave_decode_rounds);
+    var next_id: u64 = 3;
+    var steps_since_first: u64 = 0;
+    var stream_steps: usize = 0;
+    while (true) {
+        try stream.refill(&sched, 1, &next_id);
+        const plan = try sched.planNextStep();
+        steps_since_first += 1;
+        if (plan.stepKind() == .prefill_chunk) {
+            if (plan.items[0].request_id == 2) {
+                steps_since_first = 0;
+                if ((plan.items[0].flags & qb.scheduler.STEP_ITEM_FLAG_LAST_PREFILL_CHUNK) != 0) break;
+            } else stream_steps += 1;
+        }
+        try std.testing.expect(steps_since_first <= limit);
+        try commitPlan(&sched, &plan);
+    }
+    // The stream had most of the turns.
+    try std.testing.expect(stream_steps > 100);
+}
+
+test "quickbatch.scheduler: a stream of short prompts does not stop a long one" {
+    try expectLongPromptGoesOn(.{ .prompt_len = 1024, .waiting = 1 }, .normal, true);
+    try expectLongPromptGoesOn(.{ .prompt_len = 1024, .waiting = 2 }, .normal, false);
+}
+
+test "quickbatch.scheduler: one leftover token per step does not count as a turn" {
+    try expectLongPromptGoesOn(.{ .prompt_len = 1023, .waiting = 1 }, .normal, true);
+}
+
+test "quickbatch.scheduler: a stream of a higher priority does not stop a prompt" {
+    try expectLongPromptGoesOn(.{ .prompt_len = 1024, .waiting = 1, .priority = .high }, .normal, true);
+    try expectLongPromptGoesOn(.{ .prompt_len = 1024, .waiting = 1, .priority = .normal }, .background, true);
+}
+
+test "quickbatch.scheduler: a request that waits for the memory of a long prompt runs in the end" {
+    var sched = try qb.Scheduler.init(std.testing.allocator, .{ .bytes_per_page = 1024, .state_kinds = .attention_only });
+    defer sched.deinit();
+    // 1257 and 3132 of 4096 pages.
+    try sched.submit(.{ .request_id = 1, .prompt_tokens = stream_prompt[0..20_000], .max_new_tokens = 100, .skip_prefix_cache = true });
+    try commitPlan(&sched, &try sched.planNextStep());
+    try sched.submit(.{ .request_id = 2, .prompt_tokens = stream_prompt[0..50_000], .max_new_tokens = 100, .skip_prefix_cache = true });
+    var next_id: u64 = 3;
+    var steps: usize = 0;
+    while (sched.slotForRequest(2) == null) : (steps += 1) {
+        try std.testing.expect(steps < 2000);
+        // Requests 1 and 2 count as prompts as long as request 1 has a prompt to do.
+        const first = sched.slotForRequest(1);
+        const in_prompt = if (first) |h| (try sched.slot_pool.getConst(h)).phase == .prefilling else false;
+        try (Stream{ .prompt_len = 1024, .waiting = 2 }).refill(&sched, 1 + @as(usize, @intFromBool(in_prompt)), &next_id);
+        try commitPlan(&sched, &try sched.planNextStep());
+    }
+}
+
+test "quickbatch.scheduler: a short prompt goes before a long one that runs for many steps" {
+    var sched = try qb.Scheduler.init(std.testing.allocator, .{ .total_kv_pages = 16_384, .bytes_per_page = 1024, .state_kinds = .attention_only });
+    defer sched.deinit();
+    try sched.submit(.{ .request_id = 1, .prompt_tokens = stream_prompt[0..16], .max_new_tokens = 10_000, .skip_prefix_cache = true });
+    try commitPlan(&sched, &try sched.planNextStep());
+    try sched.submit(.{ .request_id = 2, .prompt_tokens = &stream_prompt, .max_new_tokens = 100, .skip_prefix_cache = true });
+    for (0..100) |_| try commitPlan(&sched, &try sched.planNextStep());
+    try sched.submit(.{ .request_id = 3, .prompt_tokens = stream_prompt[0..1000], .max_new_tokens = 100, .skip_prefix_cache = true });
+    var plan = try sched.planNextStep();
+    if (plan.stepKind() == .decode_batch) {
+        try commitPlan(&sched, &plan);
+        plan = try sched.planNextStep();
+    }
+    try std.testing.expectEqual(qb.StepKind.prefill_chunk, plan.stepKind());
+    try std.testing.expectEqual(@as(u64, 3), plan.items[0].request_id);
+    try std.testing.expectEqual(@as(u64, 2), plan.items[1].request_id);
+}
+
+test "quickbatch.scheduler: long prompts of the same length finish in the order of arrival" {
+    var sched = try qb.Scheduler.init(std.testing.allocator, .{ .max_batch_size = 16, .total_kv_pages = 16_384, .bytes_per_page = 1024, .state_kinds = .attention_only });
+    defer sched.deinit();
+    for (1..17) |id| try sched.submit(.{ .request_id = id, .prompt_tokens = stream_prompt[0..8192], .max_new_tokens = 1000, .skip_prefix_cache = true });
+    var next_done: u64 = 1;
+    while (next_done < 17) {
+        const plan = try sched.planNextStep();
+        if (plan.stepKind() == .prefill_chunk) for (plan.slice()) |item| {
+            try std.testing.expectEqual(next_done, item.request_id);
+            if ((item.flags & qb.scheduler.STEP_ITEM_FLAG_LAST_PREFILL_CHUNK) != 0) next_done += 1;
+        };
+        try commitPlan(&sched, &plan);
+    }
+}
+
 test "quickbatch.scheduler: pages that a running step still uses are not free" {
     const a = std.testing.allocator;
     var ledger = try qc.Ledger.init(a, .{ .max_slots = 4, .num_pages = 8, .page_size = 4, .bytes_per_page = 1024, .state_kinds = .attention_only });
@@ -2020,11 +2146,7 @@ test "quickbatch.scheduler: pages that a running step still uses are not free" {
 /// Plans one step and commits all of it. Returns false if there is nothing to do.
 fn runOneStep(sched: *qb.Scheduler) !bool {
     const plan = try sched.planNextStep();
-    for (plan.slice()) |item| switch (plan.stepKind()) {
-        .idle => unreachable,
-        .prefill_chunk => try sched.commitPrefill(item.slot_handle, item.token_count, 0),
-        .decode_batch => _ = try sched.commitDecode(item.slot_handle, &.{7}, false, 0),
-    };
+    try commitPlan(sched, &plan);
     return plan.stepKind() != .idle;
 }
 
