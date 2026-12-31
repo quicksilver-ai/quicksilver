@@ -254,6 +254,8 @@ class InitTemplate(unittest.TestCase):
             return run.stdout
 
         git("init", "-q")
+        # Else `git fetch` leaves a process behind that writes here while the folder is deleted.
+        git("config", "maintenance.auto", "false")
         git("remote", "add", "origin", "https://github.com/quicksilver-ai/quicksilver")
         tags = re.findall(r"refs/tags/qpk-v(\d+)\.(\d+)\.(\d+)$", git("ls-remote", "--tags", "origin"), re.M)
         previous = "refs/tags/qpk-v{}.{}.{}".format(*max(t for t in (tuple(map(int, tag)) for tag in tags) if t < own))
