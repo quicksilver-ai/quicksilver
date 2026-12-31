@@ -3055,7 +3055,7 @@ test "quickserve+quicktok (#1796): a client that leaves while it only gets keep-
             defer client.close(io);
             var wbuf: [1024]u8 = undefined;
             var sw = client.writer(io, &wbuf);
-            try sw.interface.print("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+            try sw.interface.print("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
             try sw.interface.flush();
             var rbuf: [1024]u8 = undefined;
             var sr = client.reader(io, &rbuf);

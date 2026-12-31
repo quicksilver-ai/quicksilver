@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const bench_run = @import("bench_run.zig");
+const browser_guard = @import("browser_guard.zig");
 const http_server = @import("http_server.zig");
 const check_abi = @import("check_abi.zig");
 const kl_eval = @import("kl_eval.zig");
@@ -39,6 +40,7 @@ pub const OPTIONS = [_]Option{
     .{ .flag = "--chat-template-variant", .value = "<n>", .text = "Optional named chat template variant (e.g. tool_use)" },
     .{ .flag = "--use-generation-config", .recipe = true, .text = "Load default sampling params from <model>/generation_config.json" },
     .{ .flag = "--api-key", .value = "<secret>", .bench = false, .text = "Optional Bearer API key; every route except /health then needs it" },
+    .{ .flag = "--allow-origin", .value = "<origin|host>", .bench = false, .text = "Allow a browser Origin (scheme://host[:port]), Host name, 'null', or '*' when no --api-key is set (repeatable or comma-separated)" },
     .{ .flag = "--prompt-logits-dump", .value = "<path>", .bench = false, .text = "diagnostic: writes the logits of every echoed prompt (non-streaming echo+logprobs) to disk; forces max_concurrent=1; engines without Caps.prompt_logprobs are refused at startup and last-row-only engines on first request (default: off)" },
 };
 
@@ -186,8 +188,14 @@ pub const CliArgs = struct {
     chat_template_variant: ?[]const u8 = null,
     use_generation_config: bool = false,
     api_key: ?[]const u8 = null,
+    allow_origins_buf: [browser_guard.MAX_ALLOW_ORIGIN_ARGS][]const u8 = undefined,
+    allow_origins_len: usize = 0,
     prompt_logits_dump: ?[]const u8 = null,
     help: bool = false,
+
+    pub fn allowOrigins(self: *const CliArgs) []const []const u8 {
+        return self.allow_origins_buf[0..self.allow_origins_len];
+    }
 };
 
 pub const BenchArgs = struct {
@@ -711,6 +719,11 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
             if (next_val.len == 0) return error.InvalidValue;
             seen_api_key = true;
             out.serve.api_key = next_val;
+        } else if (mode == .serve and std.mem.eql(u8, arg, "--allow-origin")) {
+            try browser_guard.validateFlagValue(next_val);
+            if (out.serve.allow_origins_len >= out.serve.allow_origins_buf.len) return error.InvalidValue;
+            out.serve.allow_origins_buf[out.serve.allow_origins_len] = next_val;
+            out.serve.allow_origins_len += 1;
         } else if (mode == .serve and std.mem.eql(u8, arg, "--prompt-logits-dump")) {
             if (seen_prompt_logits_dump) return error.DuplicateFlag;
             if (next_val.len == 0) return error.InvalidValue;
