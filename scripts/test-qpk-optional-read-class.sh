@@ -568,7 +568,7 @@ os.mkdir("empty")
 os.rename(os.path.basename(project), "project", src_dir_fd=source, dst_dir_fd=os.open(".", os.O_RDONLY))
 here = os.open(".", os.O_RDONLY)
 for folder, args in [("project", ["install"]), ("project", ["verify"]), ("project", ["scan"]), ("project", ["scan", "."]),
-                     ("project", ["remove", "longdep"]), ("empty", ["init"])]:
+                     ("project", ["remove", "longdep"]), ("project", ["clean"]), ("empty", ["init"])]:
     os.fchdir(here)
     os.chdir(folder)
     before = sorted(os.listdir("."))

@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const declaration = @import("declaration.zig");
 const tools = @import("tools.zig");
 const fetcher = @import("fetcher.zig");
+const home_env = @import("home_env.zig");
 const manifest = @import("manifest.zig");
 const runner = @import("runner.zig");
 const publish_odb = @import("publish_odb.zig");
@@ -83,8 +84,8 @@ fn containsKeyPrefix(haystack: []const u8, prefix: []const u8) bool {
     return false;
 }
 
-fn makeAbsTmpPath(alloc: Allocator, io: std.Io, tmp_sub: []const u8) ![]u8 {
-    const cwd = try std.process.currentPathAlloc(io, alloc);
+fn makeAbsTmpPath(alloc: Allocator, tmp_sub: []const u8) ![]u8 {
+    const cwd = try home_env.currentFolder(alloc);
     defer alloc.free(cwd);
     return std.fmt.allocPrint(alloc, "{s}/.zig-cache/tmp/{s}", .{ cwd, tmp_sub });
 }
@@ -146,7 +147,7 @@ test "tools (T1, T2, #504): HF fetch passes HF_TOKEN only via -K - stdin, never 
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    const abs_root = try makeAbsTmpPath(alloc, &tmp.sub_path);
     defer alloc.free(abs_root);
 
     try tmp.dir.createDirPath(io, "fakebin");
@@ -338,7 +339,7 @@ test "tools (#504): real curl sends HF_TOKEN via -K - stdin to loopback HTTP ser
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    const abs_root = try makeAbsTmpPath(alloc, &tmp.sub_path);
     defer alloc.free(abs_root);
 
     const commit_sha = "2222222222222222222222222222222222222222";
@@ -500,7 +501,7 @@ test "tools (T3, I2): untrusted git rows enforce -c flags, GIT_TERMINAL_PROMPT=0
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    const abs_root = try makeAbsTmpPath(alloc, &tmp.sub_path);
     defer alloc.free(abs_root);
 
     try tmp.dir.createDirPath(io, "fakebin");
@@ -585,7 +586,7 @@ test "tools (T5, T7): Exited(3), Signaled(SIGTERM), ToolNotFound, OutputTooLarge
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    const abs_root = try makeAbsTmpPath(alloc, &tmp.sub_path);
     defer alloc.free(abs_root);
 
     try tmp.dir.createDirPath(io, "fakebin");
@@ -752,7 +753,7 @@ test "a git fetch that gets no data, or gets it too slowly, ends, also its helpe
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    const root = try makeAbsTmpPath(alloc, &tmp.sub_path);
     defer alloc.free(root);
     try tools.runVoid(alloc, io, .git_untrusted_meta, .{ .git_args = &.{ "init", "-q", root }, .ceiling_dir = root });
 
@@ -803,7 +804,7 @@ test "a stop signal while qpk ends a silent git stops qpk, without a second try"
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    const root = try makeAbsTmpPath(alloc, &tmp.sub_path);
     defer alloc.free(root);
     try tmp.dir.createDirPath(io, "bin");
     // The helper keeps `wait` waiting, which a signal interrupts at once.
@@ -867,7 +868,7 @@ test "git that still moves has no limit, and git that got no data, or got it too
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    const root = try makeAbsTmpPath(alloc, &tmp.sub_path);
     defer alloc.free(root);
     try tmp.dir.createDirPath(io, "bin");
     try tmp.dir.createDirPath(io, ".git/objects/pack");
@@ -904,7 +905,7 @@ test "tools (T6): streaming tar_list accepts 1,000,000 entries (>16 MiB) and ref
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    const abs_root = try makeAbsTmpPath(alloc, &tmp.sub_path);
     defer alloc.free(abs_root);
 
     try tmp.dir.createDirPath(io, "fakebin");
@@ -991,7 +992,7 @@ test "tools (#2090): tar reads an archive in UTF-8, without the language setting
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    const abs_root = try makeAbsTmpPath(alloc, &tmp.sub_path);
     defer alloc.free(abs_root);
 
     try tmp.dir.createDirPath(io, "fakebin");
@@ -1030,7 +1031,7 @@ test "tools (git-meta I2, #516): build_dep appends git hardening after user GIT_
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    const abs_root = try makeAbsTmpPath(alloc, &tmp.sub_path);
     defer alloc.free(abs_root);
 
     try tmp.dir.createDirPath(io, "install_parent/bare_pkg/objects");
@@ -1147,7 +1148,7 @@ test "tools (B1): failure prints last 8 KiB tail of stderr (20 KiB + FINAL-ERROR
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    const abs_root = try makeAbsTmpPath(alloc, &tmp.sub_path);
     defer alloc.free(abs_root);
 
     try tmp.dir.createDirPath(io, "fakebin");
@@ -1278,7 +1279,7 @@ test "tools (TL-2): deadline timeout kills child process group including backgro
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    const abs_root = try makeAbsTmpPath(alloc, &tmp.sub_path);
     defer alloc.free(abs_root);
 
     try tmp.dir.createDirPath(io, "fakebin");
@@ -1424,7 +1425,7 @@ test "a stop signal to qpk ends the program of every kind of row, and a time lim
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    const root = try makeAbsTmpPath(alloc, &tmp.sub_path);
     defer alloc.free(root);
     try tmp.dir.createDirPath(io, "bin");
     const bin = try tmp.dir.openDir(io, "bin", .{});
@@ -1603,7 +1604,7 @@ test "tools (TL-2): git_publish hardening and openBatch truncated/garbled refusa
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    const abs_root = try makeAbsTmpPath(alloc, &tmp.sub_path);
     defer alloc.free(abs_root);
 
     try tmp.dir.createDirPath(io, "fakebin");
@@ -1805,7 +1806,7 @@ test "tools (TL-2): openBatch deinit without finish kills child and background g
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    const abs_root = try makeAbsTmpPath(alloc, &tmp.sub_path);
     defer alloc.free(abs_root);
 
     try tmp.dir.createDirPath(io, "fakebin");
@@ -1888,7 +1889,7 @@ test "tools (TL-2): build_dep sets GIT_TERMINAL_PROMPT=0" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    const abs_root = try makeAbsTmpPath(alloc, &tmp.sub_path);
     defer alloc.free(abs_root);
 
     try tmp.dir.createDirPath(io, "scratch");
@@ -1919,7 +1920,7 @@ test "tools: curl download rejects non-200/206 HTTP status even when curl exits 
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    const abs_root = try makeAbsTmpPath(alloc, &tmp.sub_path);
     defer alloc.free(abs_root);
 
     try tmp.dir.createDirPath(io, "fakebin");
@@ -2062,7 +2063,7 @@ test "fetcher (B2, R1 #1595): fake-curl cut-200 preserves .part and resumes with
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const abs_root = try makeAbsTmpPath(a, io, &tmp.sub_path);
+    const abs_root = try makeAbsTmpPath(a, &tmp.sub_path);
     defer a.free(abs_root);
 
     try tmp.dir.createDirPath(io, "fakebin");
@@ -2354,7 +2355,7 @@ test "tools (#1549): github_api GH_TOKEN wins over GITHUB_TOKEN, empty GH_TOKEN 
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const abs_root = try makeAbsTmpPath(a, io, &tmp.sub_path);
+    const abs_root = try makeAbsTmpPath(a, &tmp.sub_path);
     defer a.free(abs_root);
 
     try tmp.dir.createDirPath(io, "fakebin");

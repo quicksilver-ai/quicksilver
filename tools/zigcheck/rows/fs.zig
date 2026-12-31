@@ -130,10 +130,11 @@ pub const ALLOWED_STD_PATHS = [_]root.StdPathEntry{
     .{ .path = "testing.refAllDecls", .kind = .member },
     .{ .path = "testing.checkAllAllocationFailures", .kind = .member },
 
-    // std.process (mixed root: exit/currentPathAlloc/Init + D4 Child/run/spawn/replace;
-    // setCurrentPath/currentPath/unlisted env APIs stay denied; Environ/env APIs governed by ENV-1a/1b).
+    // std.process (mixed root: exit/Init + D4 Child/run/spawn/replace;
+    // setCurrentPath/unlisted env APIs stay denied; Environ/env APIs governed by ENV-1a/1b).
+    // currentPath and currentPathAlloc are denied too: in qpk, only `home_env.currentFolder` gives the
+    // current folder, because it says why when there is no usable path (#2090).
     .{ .path = "process.exit", .kind = .member },
-    .{ .path = "process.currentPathAlloc", .kind = .member },
     .{ .path = "process.run", .kind = .member },
     .{ .path = "process.spawn", .kind = .member },
     .{ .path = "process.replace", .kind = .member },
