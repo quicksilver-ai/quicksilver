@@ -1,0 +1,58 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    // All programs here run on this computer. Only the Metal source is for the GPU.
+    const target = b.graph.host;
+    const quicksilver = b.dependency("quicksilver", .{
+        .target = target,
+        // Quicksilver then does not compile its own kernels, and `zig build` needs no Metal compiler.
+        .@"precompile-metal" = false,
+    });
+    const imports: []const std.Build.Module.Import = &.{
+        .{ .name = "quicksilver", .module = quicksilver.module("quicksilver") },
+        .{ .name = "quickgroup_fusion", .module = quicksilver.module("quickgroup_fusion") },
+        .{ .name = "metal_cli", .module = quicksilver.module("metal_cli") },
+    };
+
+    // src/gen.zig writes the Metal source. It contains these C++ files.
+    const gen = b.addExecutable(.{
+        .name = "gen",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/gen.zig"), .target = target, .imports = imports }),
+    });
+    for ([_]struct { []const u8, std.Build.LazyPath }{
+        .{ "fusion/map_core.qkh.hpp", quicksilver.path("packages/groups/fusion/kernels/map_core.qkh.hpp") },
+        .{ "fusion/smoke_bf16_hooks.qkh.hpp", quicksilver.path("packages/groups/fusion/kernels/smoke_bf16_hooks.qkh.hpp") },
+        .{ "kernels/scale.qkh.hpp", b.path("kernels/scale.qkh.hpp") },
+    }) |file| gen.root_module.addAnonymousImport(file[0], .{ .root_source_file = file[1] });
+    const metal_source = b.addRunArtifact(gen).addOutputFileArg("scale.metal");
+    b.getInstallStep().dependOn(&b.addInstallFile(metal_source, "kernels/scale.metal").step);
+
+    const tests = b.addTest(.{
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/graph.zig"), .target = target, .imports = imports }),
+    });
+    const check = b.addRunArtifact(b.addExecutable(.{
+        .name = "check",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/check.zig"), .target = target, .imports = imports }),
+    }));
+    check.addFileArg(metal_source);
+    _ = check.addOutputFileArg("scale.ll");
+    check.has_side_effects = true; // It runs each time, so its answer is always in the output.
+    const test_step = b.step("test", "Test the calculation, and check the Metal shader on a Mac");
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+    test_step.dependOn(&check.step);
+
+    const gpu_step = b.step("gpu-test", "Run the kernel on the GPU of this Mac");
+    if (target.result.os.tag != .macos) {
+        gpu_step.dependOn(&b.addFail("The GPU test did NOT run: it needs a Mac with Apple silicon.").step);
+        return;
+    }
+    const gpu_tests = b.addTest(.{
+        .name = "gpu-test",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/gpu_test.zig"), .target = target, .imports = imports }),
+    });
+    gpu_tests.root_module.addAnonymousImport("scale.metal", .{ .root_source_file = metal_source });
+    test_step.dependOn(&gpu_tests.step); // `zig build test` compiles the GPU test and does not run it.
+    const run_gpu_tests = b.addRunArtifact(gpu_tests);
+    run_gpu_tests.has_side_effects = true;
+    gpu_step.dependOn(&run_gpu_tests.step);
+}

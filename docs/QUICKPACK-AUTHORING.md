@@ -175,6 +175,20 @@ Contract rules:
 
 After `qpk build`, run `qsrv check-abi` in the package folder. It loads the engine the way the server does, without weights, and names each check that fails. The exit code is 0 if no check failed, so CI can use it. `--json` prints the report as JSON (`qsrv.check_abi.v1`). See [what it does not test](../packages/quickserve/README.md#commands).
 
+### Metal Kernel Package (`kind: kernel`)
+
+To start a new one, use a `qpk` that is newer than 0.7.0 and run this in an empty folder:
+
+```sh
+qpk init --template kernel-kgdag my-kernel
+zig build test
+```
+
+The kernel multiplies BF16 values by a number. `zig build` writes its Metal source to `zig-out/kernels/scale.metal`. To make it your own, change the C++ code in `kernels/scale.qkh.hpp` and the same calculation in Zig in `src/graph.zig`. That file also describes the operands. The loop, and the code that reads and writes the values, come from Quicksilver.
+
+- `zig build test` tests the calculation in Zig, and stops if the parts of the kernel do not fit together. On a Mac it also compiles the Metal source with Xcode, and finds a function that is not inlined or a local array that is not in registers. On Linux it says that this check did not run.
+- `zig build gpu-test` runs the kernel on the GPU of a Mac and compares each bit with the calculation in Zig. `zig build test` does not run the kernel, so use both.
+
 ### GPU Backend Plugin (`kind: backend`)
 
 ```yaml

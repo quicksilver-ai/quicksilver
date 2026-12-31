@@ -1,5 +1,4 @@
 //! Device info, the QS_REQUIRE_NAX policy, and Metal 4.0 NAX (MPP matmul2d, accumulator boundaries, Wave 22/23 NAX kernels).
-//! New tests go in the matching src/gpu_tests/<area>.zig file.
 
 const std = @import("std");
 const qs = @import("quicksilver");

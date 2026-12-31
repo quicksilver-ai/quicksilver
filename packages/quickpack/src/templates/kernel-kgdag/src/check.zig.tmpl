@@ -1,0 +1,58 @@
+//! Compiles the kernel with Apple's Metal compiler and looks for two faults that make a kernel slow:
+//! a function that the compiler did not inline, and a local array that it could not keep in registers.
+//! `zig build test` runs it. Only a Mac has the Metal compiler.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const metal_cli = @import("metal_cli");
+const qs = @import("quicksilver");
+const kernel = @import("graph.zig");
+
+pub fn main(init: std.process.Init) !void {
+    if (builtin.os.tag != .macos) {
+        std.debug.print("The check of the Metal shader did NOT run: it needs a Mac.\n", .{});
+        return;
+    }
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+    const source_path = args[1];
+    const ir_path = args[2];
+
+    const metal_std = kernel.root.map.metal_std;
+    const done = try metal_cli.runMetalCompile(arena, init.io, .{
+        .metal_bin = try ask(init, &.{ "/usr/bin/xcrun", "-sdk", "macosx", "--find", "metal" }),
+        .flags = .{
+            .sdk_path = try metal_cli.resolveSdkPath(arena, init.io, try ask(init, &.{ "/usr/bin/xcode-select", "-p" })),
+            .std_flag = metal_std.stdFlag(),
+            .math_flags = (try qs.math_mode.spec(kernel.math_mode, .metal_cli)).cli_flags,
+        },
+        .output_kind = .llvm_ir,
+        .src_path = source_path,
+        .out_path = ir_path,
+    }, null);
+    if (done.exit_code != 0) {
+        std.debug.print("{s}\nThe Metal compiler refused {s}\n", .{ done.stderr, source_path });
+        std.process.exit(1);
+    }
+
+    const ir = try std.Io.Dir.cwd().readFileAlloc(init.io, ir_path, arena, .limited(64 << 20));
+    metal_cli.checkAirHygiene(ir, kernel.function_name, metal_std == .metal4_0) catch |err| {
+        std.debug.print("{s} in {s}: {s}\n", .{ @errorName(err), kernel.function_name, switch (err) {
+            error.OutlinedHelperCallDetected => "a function is not inlined. Mark it QS_FORCEINLINE",
+            error.UnexpectedAllocaInMetalAir => "a local array is not in registers. Do not index it with a value that is known only at run time",
+            else => "the compiled shader is not as expected",
+        } });
+        std.process.exit(1);
+    };
+    std.debug.print("The Metal shader of {s} compiles, and the check passed.\n", .{kernel.function_name});
+}
+
+/// The answer of one of Apple's programs, which is one line.
+fn ask(init: std.process.Init, argv: []const []const u8) ![]const u8 {
+    const done = try std.process.run(init.arena.allocator(), init.io, .{ .argv = argv });
+    if (done.term != .exited or done.term.exited != 0) {
+        std.debug.print("{s}\nThe Metal compiler is missing. Install Xcode, then run: xcodebuild -downloadComponent MetalToolchain\n", .{done.stderr});
+        std.process.exit(1);
+    }
+    return std.mem.trim(u8, done.stdout, " \n");
+}
