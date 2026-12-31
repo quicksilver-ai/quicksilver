@@ -452,7 +452,7 @@ pub const rows = [_]Row{
                 .remover = "none: scanner target error mapping",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/resolution.zig", .decl = "proveSection" },
+                .site = .{ .path = "packages/quickpack/src/resolution.zig", .decl = "fitsProject" },
                 .name = "NotFound",
                 .count = 1,
                 .reason = "a recipe file that is gone on disk is an edit since the last commit, which is checked next",
@@ -1493,7 +1493,28 @@ pub const rows = [_]Row{
                 .site = .{ .path = "packages/quickpack/src/resolution.zig", .decl = "proveSection" },
                 .name = "switch_arm",
                 .count = 2,
-                .reason = "a recipe file that is gone on disk sends the check to the last commit, and without a commit the answer is Proof.none",
+                .reason = "without a commit the answer is Proof.none; the other arm returns the error, narrowed by a capture",
+                .remover = "none: absence is an answer of the proof",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/resolution.zig", .decl = "fitsProject" },
+                .name = "switch_arm",
+                .count = 2,
+                .reason = "a recipe file that is gone on disk does not fit; the other arm returns the error, narrowed by a capture",
+                .remover = "none: absence is an answer of the proof",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/resolution.zig", .decl = "isInstalled" },
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "an installed lock that cannot be read proves nothing",
+                .remover = "none: absence is an answer of the proof",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "keptEntriesProven" },
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "a quickpack.yaml that cannot be parsed proves nothing",
                 .remover = "none: absence is an answer of the proof",
             },
             .{
