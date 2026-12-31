@@ -1055,14 +1055,14 @@ expect_message "check the network, the proxy and the clock of this computer"
 
 # 7b4. If GitHub refuses the list of releases, --version works without it. A refused file has no such advice.
 printf '403' > "$dl_state/mode"
-case_name=release-list-403
+case_name='release-list-403'
 expect_refusal env -u QPK_INSTALL_DIR \
   HOME="$work/dl403-home" PATH="$dl_fake_bin:/usr/bin:/bin" \
   DL_MODE_FILE="$dl_state/mode" \
   sh -s -- --no-modify-path < scripts/install-qpk.sh
 expect_message "GitHub releases page 1: HTTP 403 (https://api.github.com/"
 expect_message "run the installer with --version X.Y.Z"
-case_name=release-file-403
+case_name='release-file-403'
 expect_refusal env -u QPK_INSTALL_DIR \
   HOME="$work/dl403-home" PATH="$dl_fake_bin:/usr/bin:/bin" \
   DL_MODE_FILE="$dl_state/mode" \
@@ -1072,7 +1072,7 @@ if grep -Fq -- "--version X.Y.Z" <<< "$refusal"; then wrong_messages+=" $case_na
 
 # 7b5. A release that lacks one file is not called unknown.
 printf 'only_sums' > "$dl_state/mode"
-case_name=release-lacks-a-file
+case_name='release-lacks-a-file'
 expect_refusal env -u QPK_INSTALL_DIR \
   HOME="$work/dl-lacks-home" PATH="$dl_fake_bin:/usr/bin:/bin" \
   DL_MODE_FILE="$dl_state/mode" DL_RELEASE_DIR="$release" \
