@@ -2648,6 +2648,24 @@ const ActiveStream = struct {
         _ = try self.waitForEpochSucceededWithTiming(target_epoch);
     }
 
+    /// Waits until the work of epoch `used` has ended, also if it failed. It does not hold `mu` while the GPU works, so
+    /// other threads go on encoding; it does not wait for what they add.
+    fn waitForUse(self: *ActiveStream, used: RuntimeEpoch) ext.Error!void {
+        const ep = self.openRuntimeEpoch(used);
+        if (self.isEpochTerminal(ep)) return;
+        {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            if (ep > self.submitted_epoch.load(.acquire)) {
+                try self.waitWhileOtherThreadHoldsExternalLocked();
+                try self.flushEagerLocked();
+                // Only the caller's own open session can still hold `ep` back.
+                if (ep > self.submitted_epoch.load(.acquire)) return ext.Error.Busy;
+            }
+        }
+        self.waitUntilHandled(ep);
+    }
+
     /// Wait ONLY on an already-committed GPU epoch (`target_epoch <= submitted_epoch`), without
     /// ever flushing an open CB. Used by `MemPool` memory backpressure.
     fn waitForCommittedEpoch(self: *ActiveStream, target_epoch: u64) void {
@@ -5099,22 +5117,21 @@ fn ensureHostReadable(box: *ArrayBox) ext.Error!void {
 }
 
 /// Gate mutable host access (`mlx_array_data_raw`) so callers cannot overwrite a buffer while
-/// any GPU command buffer is still reading or writing it.
+/// GPU work encoded before this call still reads or writes it.
 fn ensureHostWritableRaw(box: *ArrayBox) ext.Error!void {
     try ensureHostReadableRaw(box);
-    if (tls_session) |sess| {
-        if (sess.record_only) return;
-    }
     const rb = box.rootBox();
-    if (rb._tensor_raw.owner) |owner| {
-        if (owner.openCount() > 0 and tls_session == null) {
-            if (RuntimeOwner.tryAcquireExisting()) |lease| {
-                defer lease.release();
-                lease.rt.streams[0].flushAsync() catch {};
-            }
-        }
-        try owner.waitForReuse();
+    const owner = rb._tensor_raw.owner orelse return;
+    if (tls_session) |sess| {
+        if (!sess.record_only) try owner.waitForReuse();
+        return;
     }
+    if (RuntimeOwner.tryAcquireExisting()) |lease| {
+        defer lease.release();
+        try lease.rt.streams[0].waitForUse(rb.use_epochs[0].load(.acquire));
+    }
+    // Command buffers outside the stream have no epoch, only a hold.
+    if (owner.foreignCount() > 0) try owner.ctx.waitGpuHoldsZero(owner);
 }
 
 fn wrapPooledBox(
@@ -16432,7 +16449,7 @@ pub fn arrayBackingCapacityForTest(arr: mlx_array) usize {
 /// Option 0 host-writable staging contract (Epic #464 Rev 2.8 §4.5):
 /// Outside a Zig `tls_session`, `mlx_empty` acquires a GPU-idle pooled slab (condition (b):
 /// `open_holds == 0 and gpu_holds == 0`). Host scatter callers MUST obtain the writable pointer
-/// via `mlx_array_data_raw` (which calls `ensureHostWritable` -> `Hold.waitForReuse()`) and MUST
+/// via `mlx_array_data_raw` (which calls `ensureHostWritable`) and MUST
 /// NEVER cast a read-only typed accessor such as `mlx_array_data_uint8`. Warm bucket hits return
 /// previous bytes verbatim (unspecified contents); callers must write every byte later read by GPU.
 pub fn mlx_empty(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
@@ -36964,6 +36981,25 @@ pub const slice_a_test = struct {
         st.noteBindLocked(box, ep);
         box.markUsed(ep);
         return st.pending_elems;
+    }
+
+    /// Lets stream 0's open command buffer use `arr`, as an operation that reads it does.
+    pub fn runtimeUseOpenStream0(rt: *Runtime, arr: mlx_array) ext.Error!void {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        const box = deviceBoxFromArr("runtimeUseOpenStream0", arr) orelse return ext.Error.InvalidShape;
+        const st = &rt.streams[0];
+        _ = std.c.pthread_mutex_lock(&st.mu);
+        defer _ = std.c.pthread_mutex_unlock(&st.mu);
+        const ep = st.openRuntimeEpochLocked();
+        if (ep.isNone()) return ext.Error.UnsupportedOperation;
+        box.markUsed(ep);
+        try st.activeEncoderLocked().addHold(box.rootBox().ownerHold().?);
+    }
+
+    pub fn arrayOwnerHold(arr: mlx_array) ?*ext.Hold {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        const box = deviceBoxFromArr("arrayOwnerHold", arr) orelse return null;
+        return box.rootBox().ownerHold();
     }
 
     pub fn runtimeSetMlxFlushRuleForTest(rt: *Runtime) void {

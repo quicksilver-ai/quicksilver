@@ -4150,6 +4150,37 @@ test "gpu: #1484 two threads that work on one stream at once both get right valu
     try std.testing.expectEqual([2]usize{ 200, 200 }, right);
 }
 
+test "gpu: #2343 a writable host view of an array works while another thread keeps reading the array on the GPU" {
+    const m = quickmlx.mlx;
+    const Reader = struct {
+        fn run(s: m.mlx_stream, x: m.mlx_array, stop: *std.atomic.Value(bool), right: *bool) void {
+            while (!stop.load(.acquire)) {
+                var y = m.mlx_array_new();
+                defer _ = m.mlx_array_free(y);
+                for (0..8) |_| if (m.mlx_add(&y, x, x, s) != 0) return;
+                if (m.mlx_array_eval(y) != 0) return;
+                const got = m.mlx_array_data_float32(y) orelse return;
+                for (0..3) |j| if (got[j] != @as(f32, @floatFromInt(2 * (j + 1)))) return;
+            }
+            right.* = true;
+        }
+    };
+    const s = m.mlx_stream_new_device(m.mlx_device_new_type(.gpu, 0));
+    const x = test_operands.mlxValues(&.{ 1, 2, 3 }, &.{3}, .float32);
+    defer _ = m.mlx_array_free(x);
+    var stop: std.atomic.Value(bool) = .init(false);
+    var right = false;
+    const t = try std.Thread.spawn(.{}, Reader.run, .{ s, x, &stop, &right });
+    var refused: usize = 0;
+    for (0..2000) |_| {
+        if (m.arrayDataRaw(x, true) == null) refused += 1;
+    }
+    stop.store(true, .release);
+    t.join();
+    try std.testing.expectEqual(@as(usize, 0), refused);
+    try std.testing.expect(right);
+}
+
 test "gpu: mlx_save_safetensors + mlx_map_string_to_string roundtrip, key sort, padding, overwrite, and empty/zero-byte refusal" {
     const m = quickmlx.mlx;
     defer m.shutdown();
