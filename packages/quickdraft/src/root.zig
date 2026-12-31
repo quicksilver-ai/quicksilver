@@ -79,6 +79,7 @@ pub const verifyBatchStochasticFullVocab = verify.verifyBatchStochasticFullVocab
 pub const PlannerError = planner.PlannerError;
 pub const AcceptanceTracker = planner.AcceptanceTracker;
 pub const VerifyBudget = planner.VerifyBudget;
+pub const AcceptancePrior = planner.AcceptancePrior;
 pub const StepCosts = planner.StepCosts;
 pub const ComputeKneeConfig = planner.ComputeKneeConfig;
 pub const AdaptiveWidthPlan = planner.AdaptiveWidthPlan;

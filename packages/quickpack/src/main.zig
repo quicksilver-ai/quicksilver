@@ -215,13 +215,34 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     };
 }
 
+/// The value of `--kind`.
+fn kindOf(command: []const u8, value: []const u8) error{InvalidKind}!manifest.DepKind {
+    if (manifest.DepKind.fromString(value)) |kind| return kind;
+    std.debug.print("qpk {s}: --kind '{f}' is not a kind; take one of:", .{ command, manifest.ScreenText{ .text = value } });
+    for (std.enums.values(manifest.DepKind)) |kind| std.debug.print(" {t}", .{kind});
+    std.debug.print("\n", .{});
+    return error.InvalidKind;
+}
+
+/// Says what is wrong with an address on the command line.
+fn reportBadSpec(command: []const u8, spec: []const u8, err: anyerror) void {
+    const text: manifest.ScreenText = .{ .text = spec };
+    switch (err) {
+        error.UnsupportedBackendRdna => std.debug.print("qpk {s}: AMD backends are excluded from this release\n", .{command}),
+        error.InvalidSubdir => std.debug.print("qpk {s}: invalid monorepo subdir in '{f}' (path traversal, absolute path, backslash, NUL, or .git rejected)\n", .{ command, text }),
+        error.InvalidKind => std.debug.print("qpk {s}: backend:* shorthand requires --kind backend\n", .{command}),
+        error.InvalidVersion => std.debug.print("qpk {s}: invalid SemVer version range in '{f}'\n", .{ command, text }),
+        else => {},
+    }
+}
+
 fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const allocator = ctx.gpa;
     const io = ctx.io;
     const spec_str = parsed.positional(0).?;
     const explicit_name = parsed.get("--name");
     const explicit_kind: ?manifest.DepKind = if (parsed.get("--kind")) |k|
-        manifest.DepKind.fromString(k) orelse return error.InvalidKind
+        try kindOf("add", k)
     else
         null;
     const explicit_subdir = parsed.get("--subdir");
@@ -290,15 +311,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         }
     }
     var dep = package_arg.parseSpec(allocator, spec, explicit_name, explicit_kind, explicit_subdir) catch |err| {
-        if (err == error.UnsupportedBackendRdna) {
-            std.debug.print("qpk add: AMD backends are excluded from this release\n", .{});
-        } else if (err == error.InvalidSubdir) {
-            std.debug.print("qpk add: invalid monorepo subdir in '{s}' (path traversal, absolute path, backslash, NUL, or .git rejected)\n", .{spec_str});
-        } else if (err == error.InvalidKind) {
-            std.debug.print("qpk add: backend:* shorthand requires --kind backend\n", .{});
-        } else if (err == error.InvalidVersion) {
-            std.debug.print("qpk add: invalid SemVer version range in '{s}'\n", .{spec_str});
-        }
+        reportBadSpec("add", spec_str, err);
         return err;
     };
     var dep_owned = true;
@@ -464,8 +477,8 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         }
         var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.remove, process_scope.get()));
         defer lf.deinit();
-        if (lf.hasPackage(dep_name)) {
-            std.debug.print("qpk: '{s}' is here only because another package needs it; it goes when that package is removed\n", .{dep_name});
+        if (lf.hasPackage(effective_name)) {
+            std.debug.print("qpk: '{s}' is here only because another package needs it; it goes when that package is removed\n", .{effective_name});
         } else std.debug.print("qpk: dependency '{s}' not found\n", .{dep_name});
         return error.NotFound;
     };
@@ -994,9 +1007,7 @@ fn runInstallWithGen(
         for (inline_specs.items) |spec| {
             if (spec.requiresZig()) needs_zig_preflight = true;
             var dep = package_arg.parseSpec(allocator, spec, null, null, null) catch |err| {
-                if (err == error.UnsupportedBackendRdna) {
-                    std.debug.print("qpk install: AMD backends are excluded from this release\n", .{});
-                }
+                reportBadSpec("install", if (spec.short) |entry| entry.short_name else spec.text, err);
                 return err;
             };
             errdefer dep.deinit(allocator);
@@ -1297,7 +1308,7 @@ fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const target_dir = parsed.positional(0);
     const explicit_name = parsed.get("--name");
     const explicit_kind: manifest.DepKind = if (parsed.get("--kind")) |k|
-        manifest.DepKind.fromString(k) orelse return error.InvalidKind
+        try kindOf("adapt", k)
     else
         .lib;
     const overlay_path = parsed.get("--overlay");
@@ -1307,7 +1318,10 @@ fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     var loaded_ov: ?adapter.AdapterOverlay = null;
     defer if (loaded_ov) |*ov| ov.deinit(allocator);
     if (overlay_path) |op| {
-        loaded_ov = try adapter.AdapterOverlay.loadTypedOverlayFile(allocator, op);
+        loaded_ov = adapter.AdapterOverlay.loadTypedOverlayFile(allocator, op) catch |err| {
+            std.debug.print("qpk adapt: cannot use '{f}', the file of --overlay ({s})\n", .{ manifest.ScreenText{ .text = op }, @errorName(err) });
+            return err;
+        };
     }
 
     var adapted = try adapter.detectAndSynthesize(

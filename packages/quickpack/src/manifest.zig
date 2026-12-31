@@ -5033,8 +5033,10 @@ pub const LockSection = struct {
 
     /// Computes the per-section Lock v4 resolution fingerprint (`"qpk-resolution-v4"`),
     /// binding the serialized manifest (including canonical `target:` predicates), `section_key`,
-    /// build mode, recipe/adapter digests, and this section's canonical package graph.
+    /// build mode, recipe/adapter digests, and this section's canonical package graph. For tests: a command
+    /// takes `fingerprintOrder`, whose callers zigcheck row QPK-LOCK-4 lists.
     pub fn fingerprint(self: *const LockSection, a: Allocator, m: *const Manifest, builds: bool, recipes: [32]u8) ![64]u8 {
+        if (!@import("builtin").is_test) @compileError("only tests may call LockSection.fingerprint");
         return self.fingerprintOrder(a, m, builds, recipes, true);
     }
 

@@ -1180,6 +1180,28 @@ sys.exit(rc)
                 self.assertEqual(self.manifest.read_bytes(), before)
         self.assertEqual(asked, [])
 
+    def test_a_bad_value_is_named_with_its_flag(self):
+        """The user did not write it into quickpack.yaml, so the message names the flag, the variable or the file."""
+        (self.root/"broken.yaml").write_text("kind: [\n")
+        for args, said, error in (
+            (("add", "../x", "--kind", "bogus"), "qpk add: --kind 'bogus' is not a kind; take one of: ", "InvalidKind"),
+            (("adapt", "--kind", "bo\ngus"), "qpk adapt: --kind 'bo\\ngus' is not a kind", "InvalidKind"),
+            (("lock", "--endpoint", "bad name"), "qpk: --endpoint: 'bad name' is not the name of a backend", "InvalidEndpoint"),
+            (("adapt", "--overlay", str(self.root/"broken.yaml")), "broken.yaml', the file of --overlay (", None),
+            (("adapt", "--overlay", str(self.root/"gone.yaml")), "gone.yaml', the file of --overlay (", None),
+            (("install", "github:o/r@^bad"), "qpk install: invalid SemVer version range in 'github:o/r@^bad'", "InvalidVersion"),
+            (("add", "github:o/r@^bad"), "qpk add: invalid SemVer version range in 'github:o/r@^bad'", "InvalidVersion"),
+        ):
+            with self.subTest(args=args):
+                r = self.call(*args, reject=True)
+                self.assertIn(said, r.stderr)
+                self.assertNotIn("an entry in quickpack.yaml", r.stderr)
+                if error:
+                    self.assertTrue(r.stderr.endswith(f"\nerror: {error}\n"), r.stderr)
+        self.env["QUICKSILVER_ENDPOINT"] = "bad name"
+        self.assertIn("qpk: QUICKSILVER_ENDPOINT: 'bad name' is not", self.call("lock", reject=True).stderr)
+        del self.env["QUICKSILVER_ENDPOINT"]
+
     def test_version_of_a_short_name(self):
         """`--version` replaces the range that qpk has for the short name. The user gave no other version."""
         self.call("add", "qsrv", "--version", "^0.0.7", "--no-install")
@@ -1464,6 +1486,64 @@ sys.exit(rc)
         # A flag that would change the entry is refused, not ignored.
         self.call("add", "qsrv", "--version", "^2.0.0", reject=True)
         self.assertEqual(self.manifest.read_bytes(), before)
+
+    def test_only_confirmed_entries_get_a_resolution(self):
+        """A command that names a package keeps the other entries. It may confirm them only if qpk wrote them."""
+        for name in ("kept", "other", "extra"):
+            self.package(name, self.declared("  kind: lib\n", name))
+        self.manifest.write_text(self.manifest.read_text()+"libs:\n  kept:\n    source: path\n    path: ../kept\n"
+                                 "  other:\n    source: path\n    path: ../other\n")
+        self.call("install")
+        lock = self.project/"quickpack.lock"
+        start = {path: path.read_bytes() for path in (self.manifest, lock)}
+        commands = (["add", "../extra"], ["install", "other"], ["update", "other"], ["remove", "other"])
+        for edited in (False, True):
+            for command in commands:
+                with self.subTest(command=command, edited=edited):
+                    for path, data in start.items():
+                        path.write_bytes(data)
+                    self.call("install")
+                    # An edit of quickpack.yaml alone is the usual flow. It says nothing about the lock.
+                    text, count = re.subn(r"(?m)^  version: .*$", "  version: 9.9.9", self.manifest.read_text(), count=1)
+                    self.assertEqual(count, 1)
+                    self.manifest.write_text(text)
+                    if edited:
+                        text = lock.read_text()
+                        self.assertEqual(text.count("path:../kept"), 1)
+                        lock.write_text(text.replace("path:../kept", "path:../nowhere"))
+                    r = self.call(*command)
+                    if edited:
+                        self.assertIn("has entries that qpk cannot confirm", r.stderr)
+                        self.assertIn("resolution: null", lock.read_text())
+                        self.assertIn("incomplete resolution", self.call("verify", reject=True).stderr)
+                        self.call("install")
+                    else:
+                        self.assertNotIn("cannot confirm", r.stderr)
+                    self.assertNotIn("resolution: null", lock.read_text())
+                    self.call("verify")
+
+    def test_rollback_confirms_only_a_lock_that_fits(self):
+        """A rollback makes the lock and its copy in the store equal, so the copy confirms nothing after that."""
+        for name in ("kept", "extra"):
+            self.package(name, self.declared("  kind: lib\n", name))
+        lock = self.project/"quickpack.lock"
+        self.call("add", "../kept")
+        before = self.manifest.read_bytes()
+        self.call("add", "../extra")
+        after = self.manifest.read_bytes()
+        # quickpack.yaml still has `extra`, so the older lock does not fit.
+        self.assertIn("quickpack.lock does not fit quickpack.yaml", self.call("rollback").stderr)
+        self.assertIn("resolution: null", lock.read_text())
+        self.assertIn("incomplete resolution", self.call("verify", reject=True).stderr)
+        self.call("install")
+        self.call("verify")
+        self.assertEqual(self.manifest.read_bytes(), after)
+        # With the older quickpack.yaml it fits.
+        self.call("remove", "extra")
+        self.manifest.write_bytes(after)
+        self.assertNotIn("does not fit", self.call("rollback").stderr)
+        self.call("verify")
+        self.manifest.write_bytes(before)
 
     def test_add_says_what_it_replaces(self):
         for parent in ("x", "y"):

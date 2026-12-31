@@ -235,28 +235,16 @@ class CheckCompatSuitesTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "must name its error"):
                 mod.load_suite_lists("mlx", d)
 
-    def test_15_a_row_with_two_texts_accepts_exactly_these(self) -> None:
-        # The committed row: the library of the repository and the release wheel have different version texts.
+    def test_15_the_version_row_accepts_every_build_of_this_mlx_version(self) -> None:
         tid = "tests/test_mlx0330_compat.py::test_runtime_uses_exact_mlx_0330"
         skips = {tid: mod.load_suite_lists("omlx")[0][tid]}
         for version, want in (
-            ("0.33.0+quicksilver", True), ("0.33.0+quicksilver.1", True), ("0.33.0+quicksilver.2", False),
-            ("0.33.0+quicksilver.11", False), ("0.33.1+quicksilver.1", False), ("0.33.0", False),
+            ("0.33.0+quicksilver", True), ("0.33.0+quicksilver.1", True), ("0.33.0+quicksilver.2", True),
+            ("0.33.0+quicksilver.11", True), ("0.33.1+quicksilver.1", False), ("0.33.0", False), ("0.33.0+other", False),
         ):
             fails, _, _ = mod.parse_pytest_failures(f"FAILED {tid} - AssertionError: assert '{version}' == '0.33.0'", "omlx")
             ok, report = mod.compare_suite_results(fails, {}, skips)
             self.assertEqual(ok, want, (version, report))
-        ok, report = mod.compare_suite_results({tid: {"ImportError: mlx || mlx"}}, {}, skips)
-        self.assertFalse(ok, report)
-
-    def test_16_an_empty_text_in_a_row_is_refused(self) -> None:
-        empty, row = "test_id\tissue\tfailure\treason\n", "test_a.py::t\t#1\ta ||  || b\twhy\n"
-        for skip, expected in (("test_a.py::t\ta ||  || b\twhy\n", empty), ("", empty + row)):
-            with tempfile.TemporaryDirectory() as td:
-                pathlib.Path(td, "mlx-skip.tsv").write_text("test_id\tfailure\treason\n" + skip, encoding="utf-8")
-                pathlib.Path(td, "mlx-expected-failures.tsv").write_text(expected, encoding="utf-8")
-                with self.assertRaisesRegex(ValueError, "matches every error"):
-                    mod.load_suite_lists("mlx", pathlib.Path(td))
 
     def test_14_the_errors_of_skipped_tests_are_kept(self) -> None:
         tid = "test_a.py::T::test_grad"

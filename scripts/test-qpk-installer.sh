@@ -925,6 +925,33 @@ case "$mode" in
     printf '200'
     exit 18
     ;;
+  offline)
+    echo x >> "$DL_COUNT_FILE"
+    echo 'curl: (6) Could not resolve host: api.github.com' >&2
+    printf '000'
+    exit 6
+    ;;
+  redirect_offline)
+    echo 'curl: (7) Failed to connect to release-assets.githubusercontent.com port 443' >&2
+    printf '302'
+    exit 7
+    ;;
+  bad_certificate)
+    printf 'curl: (60) SSL certificate problem: certificate is not yet valid\nMore details here: https://curl.se/docs/sslcerts.html\n\nTo learn more, visit the web page.\n' >&2
+    printf '000'
+    exit 60
+    ;;
+  403)
+    echo 'curl: (22) The requested URL returned error: 403' >&2
+    printf '403'
+    exit 22
+    ;;
+  only_sums)
+    case "$url" in
+      */SHA256SUMS) cp "$DL_RELEASE_DIR/SHA256SUMS" "$out_file"; printf '200' ;;
+      *) printf '404'; exit 22 ;;
+    esac
+    ;;
   503_then_200)
     count=0
     if [ -f "$DL_COUNT_FILE" ]; then count="$(cat "$DL_COUNT_FILE")"; fi
@@ -969,6 +996,7 @@ expect_refusal env -u QPK_INSTALL_DIR \
   DL_MODE_FILE="$dl_state/mode" \
   sh -s -- --version "$version" --no-modify-path < scripts/install-qpk.sh
 expect_message "HTTP 404"
+expect_message "there is no qpk release $version; https://github.com/quicksilver-ai/quicksilver/releases lists the versions"
 if grep -Fq "checksum" <<< "$refusal"; then
   echo "HTTP 404 must not turn into a checksum error: $refusal" >&2
   exit 1
@@ -996,7 +1024,63 @@ expect_refusal env -u QPK_INSTALL_DIR \
   sh -s -- --version "$version" --no-modify-path < scripts/install-qpk.sh
 expect_message "curl exited 28"
 
-# 7b3. Ctrl-C ends the run in one line, with the usual status 130.
+# 7b3. Without a connection, the message has the reason that curl gives, and what to check.
+printf 'offline' > "$dl_state/mode"
+case_name=download-offline
+expect_refusal env -u QPK_INSTALL_DIR \
+  HOME="$work/dl-offline-home" PATH="$dl_fake_bin:/usr/bin:/bin" \
+  DL_MODE_FILE="$dl_state/mode" DL_COUNT_FILE="$dl_state/tries" \
+  sh -s -- --no-modify-path < scripts/install-qpk.sh
+expect_message "curl exited 6: Could not resolve host: api.github.com (https://api.github.com/"
+expect_message "check the network, the proxy and the clock of this computer, then run the installer again"
+if [[ $(wc -l < "$dl_state/tries") -ne 3 ]]; then wrong_messages+=" $case_name(not 3 tries)"; fi
+
+printf 'redirect_offline' > "$dl_state/mode"
+case_name=download-redirect-offline
+expect_refusal env -u QPK_INSTALL_DIR \
+  HOME="$work/dl-redirect-home" PATH="$dl_fake_bin:/usr/bin:/bin" \
+  DL_MODE_FILE="$dl_state/mode" \
+  sh -s -- --version "$version" --no-modify-path < scripts/install-qpk.sh
+expect_message "curl exited 7: Failed to connect to release-assets.githubusercontent.com port 443 (https://github.com/"
+expect_message "check the network, the proxy and the clock of this computer"
+
+printf 'bad_certificate' > "$dl_state/mode"
+case_name=download-bad-certificate
+expect_refusal env -u QPK_INSTALL_DIR \
+  HOME="$work/dl-certificate-home" PATH="$dl_fake_bin:/usr/bin:/bin" \
+  DL_MODE_FILE="$dl_state/mode" \
+  sh -s -- --version "$version" --no-modify-path < scripts/install-qpk.sh
+expect_message "curl exited 60: SSL certificate problem: certificate is not yet valid (https://github.com/"
+expect_message "check the network, the proxy and the clock of this computer"
+
+# 7b4. If GitHub refuses the list of releases, --version works without it. A refused file has no such advice.
+printf '403' > "$dl_state/mode"
+case_name='release-list-403'
+expect_refusal env -u QPK_INSTALL_DIR \
+  HOME="$work/dl403-home" PATH="$dl_fake_bin:/usr/bin:/bin" \
+  DL_MODE_FILE="$dl_state/mode" \
+  sh -s -- --no-modify-path < scripts/install-qpk.sh
+expect_message "GitHub releases page 1: HTTP 403 (https://api.github.com/"
+expect_message "run the installer with --version X.Y.Z"
+case_name='release-file-403'
+expect_refusal env -u QPK_INSTALL_DIR \
+  HOME="$work/dl403-home" PATH="$dl_fake_bin:/usr/bin:/bin" \
+  DL_MODE_FILE="$dl_state/mode" \
+  sh -s -- --version "$version" --no-modify-path < scripts/install-qpk.sh
+expect_message "SHA256SUMS: HTTP 403 (https://github.com/"
+if grep -Fq -- "--version X.Y.Z" <<< "$refusal"; then wrong_messages+=" $case_name(names --version)"; fi
+
+# 7b5. A release that lacks one file is not called unknown.
+printf 'only_sums' > "$dl_state/mode"
+case_name='release-lacks-a-file'
+expect_refusal env -u QPK_INSTALL_DIR \
+  HOME="$work/dl-lacks-home" PATH="$dl_fake_bin:/usr/bin:/bin" \
+  DL_MODE_FILE="$dl_state/mode" DL_RELEASE_DIR="$release" \
+  sh -s -- --version "$version" --no-modify-path < scripts/install-qpk.sh
+expect_message "SHA256SUMS.sig: HTTP 404 (https://github.com/"
+if grep -Fq "there is no qpk release" <<< "$refusal"; then wrong_messages+=" $case_name(calls it unknown)"; fi
+
+# 7b6. Ctrl-C ends the run in one line, with the usual status 130.
 printf 'ctrl_c' > "$dl_state/mode"
 case_name=ctrl-c
 expect_refusal env -u QPK_INSTALL_DIR \

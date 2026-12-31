@@ -45,7 +45,7 @@ chain:
   - metal/default [project] (./recipes/metal/default.yaml): matched device
 values:
   context: 0 -> 8192 from metal/default
-  max_concurrent: 0 -> 2 from metal/default
+  max_concurrent: 0 -> 2 from metal/default (0 = auto)
 ```
 
 `chain` lists the recipes that apply, in order. The number before the arrow is the value without recipes.
@@ -180,7 +180,7 @@ A command option replaces the value from a recipe. `--engine-options` and `--def
 | `engine_options` | `--engine-options '{"name":value}'` |
 | `defaults` | `--defaults '{"temperature":0}'` |
 
-To see the result, add the same options to `qsrv recipe show`. For the memory limit, the option wins over the environment variable, and that wins over the recipe. For `context`, `max_concurrent` and `memory_budget_mb`, the value 0 means "not set": it never replaces another value.
+To see the result, add the same options to `qsrv recipe show`. For the memory limit, the option wins over the environment variable, and that wins over the recipe. On the command line, `--max-concurrent 0` means auto (as many as memory allows) and replaces the recipe value; `--context 0` and `--memory-budget-mb 0` are refused. In a recipe file, `0` still means "not set" so a child recipe does not clear its parent.
 
 ## Put recipes in an engine package
 

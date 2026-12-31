@@ -200,7 +200,7 @@ pub const ResolvedServe = struct {
 
     /// For a model that does not fit: what set the budget, and what helps. `formatStartupLine` names the recipe.
     pub fn memoryBudgetHint(self: *const ResolvedServe) []const u8 {
-        const smaller = "a smaller model or a smaller --context.";
+        const smaller = "a smaller model, a smaller --context, or a lower --max-concurrent.";
         const src = self.memory_budget_source;
         if (self.memory_budget_clamped_from_mb != null or std.mem.eql(u8, src, "device-alloc-ceiling"))
             return "This is the most that this machine can give a model. Use " ++ smaller;
@@ -1160,7 +1160,7 @@ pub fn resolveServeConfig(
         var ov = try parseServeBlock(allocator, r.payload_raw, r.path, diag);
         defer ov.deinit(allocator);
 
-        // 0 means "not set" for these three, here and for the flags below.
+        // In recipe YAML, 0 means "not set" so a child omits a knob without clearing its parent.
         if (ov.context) |v| {
             if (v > 0) {
                 ctx_val = v;
@@ -1237,10 +1237,8 @@ pub fn resolveServeConfig(
         }
     }
     if (input.flags.max_concurrent) |v| {
-        if (v > 0) {
-            mc_val = v;
-            mc_src = "flag";
-        }
+        mc_val = v;
+        mc_src = "flag";
     }
     if (input.flags.memory_budget_mb) |v| {
         if (v > 0) {
@@ -1618,12 +1616,21 @@ pub fn formatRecipeShow(
         }
         try writer.writeAll("values:\n");
         for (resolved.traces) |t| {
-            try writer.print("  {s}: {s} -> {s} from {s}\n", .{
-                t.key,
-                t.default_value,
-                t.effective_value,
-                t.source,
-            });
+            if (std.mem.eql(u8, t.key, "max_concurrent")) {
+                try writer.print("  {s}: {s} -> {s} from {s} (0 = auto)\n", .{
+                    t.key,
+                    t.default_value,
+                    t.effective_value,
+                    t.source,
+                });
+            } else {
+                try writer.print("  {s}: {s} -> {s} from {s}\n", .{
+                    t.key,
+                    t.default_value,
+                    t.effective_value,
+                    t.source,
+                });
+            }
         }
         return;
     }

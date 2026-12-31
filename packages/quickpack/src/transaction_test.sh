@@ -190,9 +190,10 @@ if "$qpk" rollback >log 2>&1; then exit 1; fi
 grep HashMismatch log
 test ! -e "$wired"
 cp "$saved/example/libquickmetal.$suffix" "$saved/libquickmetal.$suffix"
+# The lock keeps its resolution only if it fits quickpack.yaml at the time of the rollback.
+cp native.yaml quickpack.yaml
 "$qpk" rollback
 cmp "$original" "$wired"
-cp native.yaml quickpack.yaml
 "$qpk" verify --endpoint cpu
 # Two packages cannot silently overwrite the same runtime library.
 cp -R nested second
