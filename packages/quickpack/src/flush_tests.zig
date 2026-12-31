@@ -296,7 +296,7 @@ test "quickpack.flush: a tree is on the disk before it is reachable, and a faile
     };
     try std.testing.expectEqual(@as(c_int, 0), c.mkfifo(pipe.ptr, 0o600));
     Watch.failing_size = "old".len;
-    try std.testing.expectError(error.SwapFailed, Generation.recover(a, io, project.config()));
+    try std.testing.expectError(error.RecoveryRequired, Generation.recover(a, io, project.config()));
     try project.expectStore(a, "new");
     try project.expectJournal(a, true);
     Watch.failing_size = null;

@@ -1386,7 +1386,13 @@ fn recoverTransaction(
             // If the store does not go back, the lock stays as it is, like the store.
             switch (place.trade(.swap)) {
                 .done => {},
-                .not_durable, .not_done, .unknown => |err| return err,
+                .not_done => |err| {
+                    // The next recovery would fail in the same way, so say what to do instead.
+                    if (err != error.SwapFailed) return err;
+                    reportRecoveryRequired(cfg, history_path, stage_z, "its files cannot be written to the disk and moved back, see above");
+                    return error.RecoveryRequired;
+                },
+                .not_durable, .unknown => |err| return err,
             }
             try checkpoint("crash:restore-exchanged");
             if (restore_to) |ext_z| try moveFileDurable(a, restore_tmp, ext_z);

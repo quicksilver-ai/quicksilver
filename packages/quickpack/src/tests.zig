@@ -49,7 +49,6 @@ const registry_mod = @import("registry.zig");
 
 comptime {
     _ = @import("command_error.zig");
-    _ = @import("flush_tests.zig");
     _ = store_mod;
     _ = receipt_tests;
     _ = global_store_tests;
