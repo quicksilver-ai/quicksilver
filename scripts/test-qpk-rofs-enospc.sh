@@ -608,5 +608,53 @@ done
 [[ "$full_failed" -eq 0 ]] || exit 1
 echo "PASS 8: gc and clean free space on a full APFS volume, store gc on APFS and HFS+"
 
-echo "test-qpk-rofs-enospc: ALL 8 REAL-VOLUME CHECKS PASSED"
+# ── Test 9: a package on an APFS volume needs its bytes only once ──
+once_pack="$work/once-pack"
+once_small="$work/once-small"
+once_home="$work/once-home"
+mkdir -p "$once_pack" "$once_small"
+for dir in "$once_pack" "$once_small"; do
+  cp "$build_pkg/LICENSE" "$dir/"
+  printf 'package:\n  name: %s\n  version: 0.1.0\n  license: Apache-2.0\n' "$(basename "$dir")" > "$dir/quickpack.yaml"
+done
+dd if=/dev/urandom of="$once_pack/pack.bin" bs=1048576 count=24 2>/dev/null
+once_vol="$work/mnt-once"
+mkdir -p "$once_vol"
+hdiutil create -quiet -size 44m -fs APFS -volname qpkonce "$work/once.dmg"
+hdiutil attach -quiet -nobrowse -mountpoint "$once_vol" "$work/once.dmg"
+mounts+=("$once_vol")
+free_mib() { df -m "$1" | awk 'NR == 2 { print $4 }'; }
+once_app="$once_vol/app"
+mkdir -p "$once_app"
+printf 'package:\n  name: once-app\n  version: 0.1.0\n  license: Apache-2.0\n' > "$once_app/quickpack.yaml"
+[[ "$(free_mib "$once_vol")" -ge 26 && "$(free_mib "$once_vol")" -lt 48 ]] || { echo "FAIL 9-setup: $(free_mib "$once_vol") MiB free" >&2; exit 1; }
+prepare "$once_app" "$once_home" add "path:$once_pack" --endpoint cpu
+[[ "$(free_mib "$once_vol")" -lt 24 ]] || { echo "FAIL 9-setup: a second copy of the pack fits" >&2; exit 1; }
+# Each of the next commands starts from the installed files.
+prepare "$once_app" "$once_home" add "path:$once_small" --endpoint cpu
+prepare "$once_app" "$once_home" remove once-small --endpoint cpu
+prepare "$once_app" "$once_home" verify --endpoint cpu
+cmp "$once_pack/pack.bin" "$once_app/.quickpack/libs/once-pack/pack.bin"
+prepare "$once_app" "$once_home" remove once-pack --endpoint cpu
+[[ ! -e "$once_app/.quickpack/libs/once-pack" ]] || { echo "FAIL 9: the pack is still installed" >&2; exit 1; }
+echo "PASS 9: add and remove work without space for a second copy of a pack"
+
+# The shared store is on another disk, so its files are copied, and here they do not fit.
+once_app2="$once_vol/app2"
+once_seed="$work/once-seed"
+mkdir -p "$once_app2" "$once_seed"
+printf 'package:\n  name: once-app\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  once-pack:\n    source: path\n    path: %s\n' "$once_pack" > "$once_seed/quickpack.yaml"
+prepare "$once_seed" "$once_home" install --endpoint cpu --no-build
+cp "$once_seed/quickpack.yaml" "$once_seed/quickpack.lock" "$once_app2/"
+[[ "$(free_mib "$once_vol")" -lt 24 ]] || { echo "FAIL 9b-setup: the pack fits" >&2; exit 1; }
+once_rc=0
+once_out=$(HOME="$work/seed-user-home" QUICKPACK_HOME="$once_home" env -C "$once_app2" "$qpk" install --offline --endpoint cpu --no-build 2>&1) || once_rc=$?
+if [[ "$once_rc" -eq 0 ]] || ! grep -Fq "to free space, run: qpk gc && qpk store gc" <<<"$once_out"; then
+  printf 'FAIL 9b: install on a full disk (exit %s):\n%s\n' "$once_rc" "$once_out" >&2
+  exit 1
+fi
+[[ -z "$(ls -A "$once_app2/.quickpack")" && "$(count_slots "$once_app2")" -eq 0 ]] || { echo "FAIL 9b: a failed install left files" >&2; exit 1; }
+echo "PASS 9b: an install without enough space says how to free some"
+
+echo "test-qpk-rofs-enospc: ALL 9 REAL-VOLUME CHECKS PASSED"
 fi

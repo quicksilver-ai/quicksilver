@@ -180,7 +180,7 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const pkg_name = try project_init.resolvePackageNameAlloc(arena, io, parsed.positional(0));
+    const pkg_name = try project_init.resolvePackageNameAlloc(arena, parsed.positional(0));
     const files: []const project_init.ProjectFile = if (template) |t| blk: {
         var random: [4]u8 = undefined;
         io.random(&random);
@@ -690,9 +690,9 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     try fetcher.afterCommit(freeWeightSpace(ctx, weight_name, prepared_hex_opt), what, free_space);
 }
 
-/// A removal builds a new generation first, so that a failure changes nothing. That needs space.
+/// Every change, also a removal, builds a new generation first, so that a failure changes nothing. That needs space.
 fn sayHowToFreeSpace() void {
-    std.debug.print("qpk: no space left on the disk, and a removal needs some first; to free space, run: {f}\n", .{process_scope.here(&.{ .{ .id = .gc }, .{ .id = .store_gc } }).bare()});
+    std.debug.print("qpk: no space left on the disk, and every change, also a removal, needs some first; to free space, run: {f}\n", .{process_scope.here(&.{ .{ .id = .gc }, .{ .id = .store_gc } }).bare()});
 }
 
 fn freeWeightSpace(ctx: *Ctx, weight_name: []const u8, prepared_hex_opt: ?[64]u8) !void {
@@ -1195,7 +1195,7 @@ fn runInstallWithGen(
     };
     defer allocator.free(take_signed_files);
 
-    const installed = try fetcher.installTransactionalWithGen(
+    const installed = fetcher.installTransactionalWithGen(
         allocator,
         io,
         gen,
@@ -1241,7 +1241,10 @@ fn runInstallWithGen(
             .explicit_global_dir = ctx.global_dir,
             .no_modify_path = opts.no_modify_path,
         },
-    );
+    ) catch |err| {
+        if (err == error.NoSpace) sayHowToFreeSpace();
+        return err;
+    };
 
     if (request == null) {
         if (preloaded_proposed orelse inline_proposed) |proposed| {
@@ -4100,29 +4103,29 @@ fn resolveScanTarget(allocator: std.mem.Allocator, cwd_real: []const u8, raw_arg
         if (st.kind == .symlink) {
             const parent_in = std.fs.path.dirname(clean) orelse ".";
             const leaf = std.fs.path.basename(clean);
-            if (fetcher.realpathAlloc(allocator, parent_in)) |parent_real| {
+            if (try fsopen.canonicalPathBestEffort(allocator, parent_in)) |parent_real| {
                 defer allocator.free(parent_real);
                 return .{ .path = try joinAbsPath(allocator, parent_real, leaf), .is_symlink = true };
-            } else |_| {}
+            }
             const fallback = if (clean[0] == '/')
                 try allocator.dupe(u8, clean)
             else
                 try joinAbsPath(allocator, cwd_real, clean);
             return .{ .path = fallback, .is_symlink = true };
         }
-        if (fetcher.realpathAlloc(allocator, clean)) |real| {
+        if (try fsopen.canonicalPathBestEffort(allocator, clean)) |real| {
             return .{ .path = real, .is_symlink = false };
-        } else |_| {}
+        }
     } else |_| {
         // Target missing or unreadable: still resolve parent so store-root identity stays consistent
         // after `chdir(project_root)` (e.g. `./.quickpack` before any install).
         const parent_in = std.fs.path.dirname(clean) orelse ".";
         const leaf = std.fs.path.basename(clean);
         if (leaf.len > 0 and !std.mem.eql(u8, leaf, ".") and !std.mem.eql(u8, leaf, "..")) {
-            if (fetcher.realpathAlloc(allocator, parent_in)) |parent_real| {
+            if (try fsopen.canonicalPathBestEffort(allocator, parent_in)) |parent_real| {
                 defer allocator.free(parent_real);
                 return .{ .path = try joinAbsPath(allocator, parent_real, leaf), .is_symlink = false };
-            } else |_| {}
+            }
         }
     }
     const fallback = if (clean[0] == '/')
@@ -4352,7 +4355,7 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const targets = parsed.positionals.items;
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
-    const cwd_real = try fetcher.realpathAlloc(gpa, ".");
+    const cwd_real = try home_env_mod.currentFolder(gpa);
     defer gpa.free(cwd_real);
 
     const proj = try findScanProjectRoot(gpa, cwd_real);
@@ -5391,7 +5394,7 @@ fn enterGlobalProjectIfRequested(
             const split_idx = std.mem.indexOf(u8, rest, "//");
             const path_part = if (split_idx) |idx| rest[0..idx] else rest;
             const subdir_suffix = if (split_idx) |idx| rest[idx..] else "";
-            const cwd_abs = try std.process.currentPathAlloc(ctx.io, gpa);
+            const cwd_abs = try home_env_mod.currentFolder(gpa);
             defer gpa.free(cwd_abs);
             const abs_path = try std.fs.path.resolve(gpa, &.{ cwd_abs, path_part });
             defer gpa.free(abs_path);
