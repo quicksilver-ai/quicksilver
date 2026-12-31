@@ -1180,6 +1180,28 @@ sys.exit(rc)
                 self.assertEqual(self.manifest.read_bytes(), before)
         self.assertEqual(asked, [])
 
+    def test_a_bad_value_is_named_with_its_flag(self):
+        """The user did not write it into quickpack.yaml, so the message names the flag, the variable or the file."""
+        (self.root/"broken.yaml").write_text("kind: [\n")
+        for args, said, error in (
+            (("add", "../x", "--kind", "bogus"), "qpk add: --kind 'bogus' is not a kind; take one of: ", "InvalidKind"),
+            (("adapt", "--kind", "bo\ngus"), "qpk adapt: --kind 'bo\\ngus' is not a kind", "InvalidKind"),
+            (("lock", "--endpoint", "bad name"), "qpk: --endpoint: 'bad name' is not the name of a backend", "InvalidEndpoint"),
+            (("adapt", "--overlay", str(self.root/"broken.yaml")), "broken.yaml', the file of --overlay (", None),
+            (("adapt", "--overlay", str(self.root/"gone.yaml")), "gone.yaml', the file of --overlay (", None),
+            (("install", "github:o/r@^bad"), "qpk install: invalid SemVer version range in 'github:o/r@^bad'", "InvalidVersion"),
+            (("add", "github:o/r@^bad"), "qpk add: invalid SemVer version range in 'github:o/r@^bad'", "InvalidVersion"),
+        ):
+            with self.subTest(args=args):
+                r = self.call(*args, reject=True)
+                self.assertIn(said, r.stderr)
+                self.assertNotIn("an entry in quickpack.yaml", r.stderr)
+                if error:
+                    self.assertTrue(r.stderr.endswith(f"\nerror: {error}\n"), r.stderr)
+        self.env["QUICKSILVER_ENDPOINT"] = "bad name"
+        self.assertIn("qpk: QUICKSILVER_ENDPOINT: 'bad name' is not", self.call("lock", reject=True).stderr)
+        del self.env["QUICKSILVER_ENDPOINT"]
+
     def test_version_of_a_short_name(self):
         """`--version` replaces the range that qpk has for the short name. The user gave no other version."""
         self.call("add", "qsrv", "--version", "^0.0.7", "--no-install")

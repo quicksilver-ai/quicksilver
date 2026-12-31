@@ -238,6 +238,14 @@ pub fn lexicalAbsPath(allocator: Allocator, cwd: []const u8, raw: []const u8) Al
     return std.fmt.allocPrint(allocator, "{s}/{s}", .{ base, raw });
 }
 
+/// `origin` is the flag or the variable that has the value `raw`.
+fn endpointFrom(allocator: Allocator, origin: []const u8, raw: []const u8) ![]u8 {
+    return manifest.normalizeEndpointAlloc(allocator, raw) catch |err| {
+        if (err == error.InvalidEndpoint) std.debug.print("qpk: {s}: '{f}' is not the name of a backend\n", .{ origin, manifest.ScreenText{ .text = raw } });
+        return err;
+    };
+}
+
 /// Classifies CLI flags and environment variables into one raw `Declaration`.
 ///
 /// Precedence:
@@ -256,10 +264,10 @@ pub fn classify(
     // 1. Explicit endpoint (flag > env > none).
     if (flags.endpoint) |ep| {
         if (ep.len > 0) {
-            decl.endpoint = try manifest.normalizeEndpointAlloc(allocator, ep);
+            decl.endpoint = try endpointFrom(allocator, "--endpoint", ep);
         }
     } else if (nonEmptyOpt(env_input.endpoint)) |ep| {
-        decl.endpoint = try manifest.normalizeEndpointAlloc(allocator, ep);
+        decl.endpoint = try endpointFrom(allocator, ENDPOINT_VAR, ep);
     }
 
     // 2. Device (flag > env).
@@ -417,4 +425,19 @@ test "declaration (D1 name parity): TARGET_VARS, RESERVED_KEYS, and output keys 
             try std.testing.expect(isReservedKey(row.name));
         }
     }
+}
+
+test "error-path: endpointFrom" {
+    const runs = try @import("qsgate").run(struct {
+        fn body(a: std.mem.Allocator) !void {
+            const name = try endpointFrom(a, "--endpoint", " Metal ");
+            defer a.free(name);
+            try std.testing.expectEqualStrings("metal", name);
+            if (endpointFrom(a, ENDPOINT_VAR, "bad name")) |bad| {
+                a.free(bad);
+                return error.TestUnexpectedResult;
+            } else |err| if (err != error.InvalidEndpoint) return err;
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
 }

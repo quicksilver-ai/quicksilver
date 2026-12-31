@@ -162,8 +162,8 @@ const rows = [_]Row{
             "InvalidSubdir",       "InvalidVersion",              "InvalidRange",
             "MissingSourceField",  "ReservedEnvKey",              "ReservedOutputKey",
         },
-        .what = "an entry in quickpack.yaml has a value that is missing or not allowed",
-        .tip = "correct it; docs/QUICKPACK-AUTHORING.md has the rules",
+        .what = "a value is missing or not allowed, in quickpack.yaml or in the command",
+        .tip = "correct it; docs/QUICKPACK-AUTHORING.md has the rules for quickpack.yaml",
     },
     .{
         .names = &.{"UnsupportedBackendRdna"},
