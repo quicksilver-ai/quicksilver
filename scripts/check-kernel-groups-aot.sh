@@ -1540,9 +1540,9 @@ else
                     case "$(basename "$KSRC")" in
                         qs_formats_hint_rot.qk.hpp) EXPECTED_KERNELS=17 ;;
                         qs_rdna_hint_gemv.qk.hpp) EXPECTED_KERNELS=35 ;;
-                        qs_rdna_hint_wmma_i8.qk.hpp) EXPECTED_KERNELS=17 ;;
+                        qs_rdna_hint_wmma_i8.qk.hpp) EXPECTED_KERNELS=16 ;;
                         qs_rdna_hint_moe_dec.qk.hpp) EXPECTED_KERNELS=24 ;;
-                        qs_rdna_hint_moe_wmma_i8.qk.hpp) EXPECTED_KERNELS=62 ;;
+                        qs_rdna_hint_moe_wmma_i8.qk.hpp) EXPECTED_KERNELS=36 ;;
                     esac
                     if [ "$EXPECTED_KERNELS" -gt 0 ]; then
                         ACTUAL_KERNELS="$(grep -c '^define .*amdgpu_kernel ' "$LL_HIP_O2" || true)"

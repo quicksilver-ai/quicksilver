@@ -22,7 +22,7 @@ pub const NOTICE_TEXT: []const u8 = @embedFile("NOTICE");
 
 pub const PIN_PLASM_PR104: []const u8 = "03a86340fd07f29eeaeb0d4f21139b60143998b2";
 pub const PIN_PLASM_63FD4BB: []const u8 = "63fd4bb1407148209e4ceb8939e872fa95b6218f";
-pub const PIN_QUICKSILVER_HINT_W256: []const u8 = "f3fd5bf4b244f0250add91c52fb022a7e2746088";
+pub const PIN_QUICKSILVER_HINT_W256: []const u8 = "d4229ddb4a6b5c787eeac2c3598e42c1f1968d0e";
 pub const MAX_PREFILL_CHUNK: u32 = 512;
 pub const MAX_PREFILL_MOE_CHUNK: u32 = 8192;
 pub const MAX_PREFILL_MOE_ROUTE_CHUNK: u32 = 16384;
@@ -991,7 +991,7 @@ test "quickgroup-rdna-moe: manifests, 41 contracts (30 dual-chip + 6 plasm63 h16
     try std.testing.expectEqual(@as(usize, 8), DECODE_MOE_SPECS.len);
     try std.testing.expectEqual(@as(usize, 6), PREFILL_MOE_H16_SPECS.len);
     try std.testing.expectEqual(@as(usize, 5), PREFILL_MOE_ROUTE_SPECS.len);
-    try std.testing.expectEqual(@as(usize, 18), HINT_W256_MOE_SPECS.len);
+    try std.testing.expectEqual(@as(usize, 12), HINT_W256_MOE_SPECS.len);
 
     var blobs: [(PREFILL_MOE_SPECS.len + DECODE_MOE_SPECS.len) * 2 + PREFILL_MOE_H16_SPECS.len + PREFILL_MOE_ROUTE_SPECS.len + HINT_W256_MOE_SPECS.len]hsaco.ProvenanceBlob = undefined;
     var idx: usize = 0;

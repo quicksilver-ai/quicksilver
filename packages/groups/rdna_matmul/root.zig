@@ -19,7 +19,7 @@ pub const NOTICE_TEXT: []const u8 = @embedFile("NOTICE");
 
 pub const PIN_PLASM_PR104: []const u8 = "03a86340fd07f29eeaeb0d4f21139b60143998b2";
 pub const PIN_PLASM_63FD4BB: []const u8 = "63fd4bb1407148209e4ceb8939e872fa95b6218f";
-pub const PIN_QUICKSILVER_HINT_W256: []const u8 = "f3fd5bf4b244f0250add91c52fb022a7e2746088";
+pub const PIN_QUICKSILVER_HINT_W256: []const u8 = "d4229ddb4a6b5c787eeac2c3598e42c1f1968d0e";
 pub const MAX_PREFILL_CHUNK: u32 = 512;
 pub const MAX_PREFILL_CHUNK_C2048: u32 = 2048;
 pub const WORKGROUP_SIZE: u16 = 128;
@@ -1367,7 +1367,7 @@ test "quickgroup-rdna-matmul: manifests, 109 contracts (74 dual-chip + 20 pf + 1
     try std.testing.expectEqual(@as(usize, 14), DECODE_MATMUL_SPECS.len);
     try std.testing.expectEqual(@as(usize, 21), PREFILL_MATMUL_PLASM63_SPECS.len);
     try std.testing.expectEqual(@as(usize, 15), DECODE_MATMUL_PLASM63_SPECS.len);
-    try std.testing.expectEqual(@as(usize, 14), HINT_W256_MATMUL_SPECS.len);
+    try std.testing.expectEqual(@as(usize, 12), HINT_W256_MATMUL_SPECS.len);
 
     var blobs: [(PREFILL_MATMUL_SPECS.len + DECODE_MATMUL_SPECS.len) * 2 + PREFILL_MATMUL_PLASM63_SPECS.len + DECODE_MATMUL_PLASM63_SPECS.len + HINT_W256_MATMUL_SPECS.len]hsaco.ProvenanceBlob = undefined;
     var idx: usize = 0;
