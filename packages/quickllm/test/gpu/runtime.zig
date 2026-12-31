@@ -1082,6 +1082,7 @@ test "gpu: qs_encoder_replay_batch applies every patch rule of the backend heade
     const table = qs.backend.replay_patch_cases;
     var case_op = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x2315_0001 });
     defer case_op.deinit();
+    _ = try case_op.dimsAllow(.{ .ONE = 1 }, .{ .one = &.{.ONE} });
     var words: [64]u32 = undefined;
     @memcpy(std.mem.asBytes(&words), table.source[0..@sizeOf(@TypeOf(words))]);
     const patch_op = try case_op.input("patch", .uint32, &.{words.len}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = &words } });
