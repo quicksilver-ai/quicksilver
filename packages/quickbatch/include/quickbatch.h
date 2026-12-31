@@ -455,6 +455,13 @@ int32_t qb_scheduler_rollback(
 );
 
 int32_t qb_scheduler_record_step_ns(QbScheduler* handle, uint8_t step_kind, uint64_t elapsed_ns);
+// For an engine that gets the memory of its slots bit by bit: how many requests may run at once now, 0..max_batch_size.
+// It is the total, not a difference; after create it is `max_batch_size`. The requests above it wait in the queue as for
+// a free slot. The next plan uses the new number.
+// A request that was cancelled or is done counts until the last step that uses it has completed in the ledger.
+// A lower number ends no request. So lower it before you free the memory of a slot, and free only what no request uses.
+// The number of a slot handle does not tell where the memory of the request is: keep your own map.
+int32_t qb_scheduler_set_ready_places(QbScheduler* handle, uint32_t places);
 int32_t qb_scheduler_cancel(QbScheduler* handle, uint64_t request_id);
 int32_t qb_scheduler_evict_cache(QbScheduler* handle, uint64_t want_bytes, QbTrimResult* out_trim);
 // Writes up to `max_handles` state handles that nobody needs any more and returns how many. Each one comes out once.

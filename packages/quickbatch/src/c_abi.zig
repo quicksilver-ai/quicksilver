@@ -102,6 +102,7 @@ pub const exported_symbols: []const []const u8 = &.{
     "qb_scheduler_commit_decode",
     "qb_scheduler_rollback",
     "qb_scheduler_record_step_ns",
+    "qb_scheduler_set_ready_places",
     "qb_scheduler_cancel",
     "qb_scheduler_evict_cache",
     "qb_scheduler_take_released_states",
@@ -958,6 +959,12 @@ fn schedulerRecordStepNsImpl(handle: ?*QbScheduler, step_kind: u8, elapsed_ns: u
     return QB_OK;
 }
 
+fn schedulerSetReadyPlacesImpl(handle: ?*QbScheduler, places: u32) ApiError!c_int {
+    const sched = try asScheduler(handle);
+    sched.setReadyPlaces(places) catch |err| return fromSchedErr(err);
+    return QB_OK;
+}
+
 fn schedulerCancelImpl(handle: ?*QbScheduler, request_id: u64) ApiError!c_int {
     const sched = try asScheduler(handle);
     const cancelled = sched.cancel(request_id) catch |err| return fromSchedErr(err);
@@ -1399,6 +1406,10 @@ pub export fn qb_scheduler_record_step_ns(handle: ?*QbScheduler, step_kind: u8, 
         step_kind,
         elapsed_ns,
     });
+}
+
+pub export fn qb_scheduler_set_ready_places(handle: ?*QbScheduler, places: u32) callconv(.c) c_int {
+    return Err.callStatus("qb_scheduler_set_ready_places", mapApiErr, schedulerSetReadyPlacesImpl, .{ handle, places });
 }
 
 pub export fn qb_scheduler_cancel(handle: ?*QbScheduler, request_id: u64) callconv(.c) c_int {

@@ -2376,6 +2376,57 @@ test "quickbatch.scheduler: with one page as the whole memory of a request, the 
     try std.testing.expectEqual(slot, sched.slotForRequest(73).?.slot);
 }
 
+test "quickbatch.scheduler: only as many requests run as the engine has places for" {
+    var ledger = try qc.Ledger.init(std.testing.allocator, .{ .max_slots = 8, .num_pages = 8, .page_size = 8, .bytes_per_page = 1024, .state_kinds = .attention_only });
+    defer ledger.deinit();
+    var sched = try qb.Scheduler.initWithLedger(std.testing.allocator, .{ .max_batch_size = 8, .total_kv_pages = 8, .page_size = 8, .bytes_per_page = 1024, .state_kinds = .attention_only }, &ledger);
+    defer sched.deinit();
+    try std.testing.expectError(error.InvalidConfig, sched.setReadyPlaces(9));
+
+    try sched.setReadyPlaces(0);
+    try submitMany(&sched, 8);
+    for (0..100) |_| try std.testing.expectEqual(qb.StepKind.idle, (try sched.planNextStep()).stepKind());
+
+    // The requests start in the order of their arrival, as many as there are places.
+    try sched.setReadyPlaces(1);
+    const first = (try sched.planNextStep()).items[0];
+    try std.testing.expectEqual(@as(u64, 1), first.request_id);
+    try std.testing.expectEqual(@as(usize, 1), sched.activeSlotCount());
+    try sched.setReadyPlaces(4);
+    _ = try sched.planNextStep();
+    try std.testing.expectEqual(@as(usize, 4), sched.activeSlotCount());
+    try std.testing.expect(sched.slotForRequest(4) != null);
+
+    // A lower number ends no request, and nothing new starts until fewer run.
+    try sched.setReadyPlaces(3);
+    _ = try sched.planNextStep();
+    try std.testing.expectEqual(@as(usize, 4), sched.activeSlotCount());
+    try std.testing.expect(try sched.cancel(4));
+    _ = try sched.planNextStep();
+    try std.testing.expectEqual(@as(usize, 3), sched.activeSlotCount());
+
+    // A cancelled request has its place until its step is done.
+    const seq = try sched.slot_pool.seqHandle(first.slot_handle);
+    const lease = try ledger.bind(42, &.{.{ .seq = seq, .append = 4, .tokens = &.{ 1, 0, 0, 0 } }}, .{});
+    try std.testing.expect(try sched.cancel(1));
+    _ = try sched.planNextStep();
+    try std.testing.expectEqual(@as(usize, 2), sched.activeSlotCount());
+    try ledger.complete(lease, .ok);
+    _ = try sched.planNextStep();
+    try std.testing.expectEqual(@as(usize, 3), sched.activeSlotCount());
+    try std.testing.expect(sched.slotForRequest(5) != null);
+
+    var cfg: c_abi.QbSchedulerConfig = undefined;
+    c_abi.qb_scheduler_config_default(&cfg);
+    cfg.bytes_per_page = 1024;
+    cfg.state_kinds = .attention_only;
+    const c_sched = c_abi.qb_scheduler_create(&cfg) orelse return error.TestUnexpectedResult;
+    defer c_abi.qb_scheduler_destroy(c_sched);
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_set_ready_places(c_sched, 64));
+    try std.testing.expectEqual(c_abi.QB_ERR_INVALID_ARG, c_abi.qb_scheduler_set_ready_places(c_sched, 65));
+    try std.testing.expect(std.mem.span(c_abi.qb_last_error()).len > 0);
+}
+
 test "quickbatch.scheduler: a create without memory gives everything back" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
         fn run(a: std.mem.Allocator) !void {

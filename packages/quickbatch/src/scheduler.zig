@@ -254,6 +254,8 @@ pub const Scheduler = struct {
     /// The items of the last plan, and the slots in the order of the plan. One place for each slot.
     plan_items: []StepItem,
     plan_order: []Handle,
+    /// How many requests may run now: the slots whose memory the engine has (`setReadyPlaces`).
+    ready_places: u32,
 
     pending: std.ArrayListUnmanaged(PendingRequest) = .empty,
     /// Maps active `request_id -> slot_handle` in O(1).
@@ -341,6 +343,7 @@ pub const Scheduler = struct {
             .radix_cache = .initForLedger(allocator, ledger, cfg.radix_max_bytes),
             .plan_items = plan_items,
             .plan_order = plan_order,
+            .ready_places = cfg.max_batch_size,
         };
     }
 
@@ -823,10 +826,25 @@ pub const Scheduler = struct {
         return self.fit(req.prompt_tokens, req.max_new_tokens, skip_cache, req.transient_extra_bytes, demand);
     }
 
+    /// The engine has the memory for `places` requests now, at most `max_batch_size`. The others wait as for a free slot.
+    /// A lower number ends no request.
+    pub fn setReadyPlaces(self: *Scheduler, places: u32) Error!void {
+        self.ledger.checkOwnerThread() catch return Error.WrongThread;
+        if (places > self.cfg.max_batch_size) return Error.InvalidConfig;
+        self.ready_places = places;
+    }
+
+    /// How many more requests can start. One that ended still has its place while a step that uses it runs.
+    fn freePlaces(self: *const Scheduler) usize {
+        const l = self.ledger.stats();
+        const used = l.live_slots + l.failed_slots + l.ending_slots;
+        return @min(self.slot_pool.freeSlotCount(), self.ready_places -| used);
+    }
+
     /// Admit eligible pending requests into free slots, in the order of `goesBefore`, respecting
     /// exclusive single-flight and memory admission (`fit`).
     fn admitPending(self: *Scheduler, evicted_pages: *u32, evicted_bytes: *u64) Error!void {
-        while (self.pending.items.len > 0 and self.slot_pool.freeSlotCount() > 0) {
+        while (self.pending.items.len > 0 and self.freePlaces() > 0) {
             // A request that is not old respects every old one. An old one respects the old ones before it in the queue.
             const all_old: OldDemand = .ofQueue(self);
             var old_before: OldDemand = .{};
