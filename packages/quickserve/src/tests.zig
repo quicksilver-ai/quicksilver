@@ -6267,7 +6267,7 @@ test "http (#1913): stop() lets a running stream write its cancelled event and c
         defer idle.close(io);
         var idle_wbuf: [128]u8 = undefined;
         var idle_w = idle.writer(io, &idle_wbuf);
-        try idle_w.interface.writeAll("GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+        try idle_w.interface.writeAll("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         try idle_w.interface.flush();
         var idle_rbuf: [512]u8 = undefined;
         var idle_r = idle.reader(io, &idle_rbuf);
@@ -6277,7 +6277,7 @@ test "http (#1913): stop() lets a running stream write its cancelled event and c
         defer conn.close(io);
         var wbuf: [1024]u8 = undefined;
         var sw = conn.writer(io, &wbuf);
-        try sw.interface.print("POST {s} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ c.path, c.body.len, c.body });
+        try sw.interface.print("POST {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ c.path, c.body.len, c.body });
         try sw.interface.flush();
         var rbuf: [2048]u8 = undefined;
         var sr = conn.reader(io, &rbuf);
@@ -6337,7 +6337,7 @@ test "http (#1913): a client that does not read holds up stop() only for the dra
     defer conn.close(io);
 
     // Send requests and never read. When the server takes no more bytes, it is blocked in the write of an answer.
-    const one = "GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n";
+    const one = "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
     const fd = conn.socket.handle;
     var sent: usize = 0;
     while (true) {
@@ -7105,7 +7105,7 @@ test "http: a cancel reaches the engine as a cancel, so it does not keep the pre
             const body = "{\"model\":\"gate-model\",\"prompt\":[2,5,3],\"max_tokens\":40,\"temperature\":0,\"stream\":true}";
             var wbuf: [512]u8 = undefined;
             var sw = client.writer(io, &wbuf);
-            try sw.interface.print("POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+            try sw.interface.print("POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
             try sw.interface.flush();
             var rbuf: [1024]u8 = undefined;
             var sr = client.reader(io, &rbuf);
@@ -7362,11 +7362,11 @@ test "http (#1825): malformed request heads return 400 JSON error while incomple
     }
 
     const bad_heads = [_][]const u8{
-        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: abc\r\n\r\n",
-        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 99999999999999999999999999\r\n\r\n",
-        "FOO /health HTTP/1.1\r\nHost: x\r\n\r\n",
-        "GET /health HTTP/2.0\r\nHost: x\r\n\r\n",
-        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}",
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: abc\r\n\r\n",
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 99999999999999999999999999\r\n\r\n",
+        "FOO /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        "GET /health HTTP/2.0\r\nHost: 127.0.0.1\r\n\r\n",
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}",
     };
     for (bad_heads) |head| {
         const raw = try Raw.send(gpa, io, port, head, false);
@@ -7377,7 +7377,7 @@ test "http (#1825): malformed request heads return 400 JSON error while incomple
 
     // Incomplete head followed by EOF stays silent and keeps the server alive.
     {
-        const raw = try Raw.send(gpa, io, port, "GET /health HTTP/1.1\r\nHost: x", true);
+        const raw = try Raw.send(gpa, io, port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1", true);
         defer gpa.free(raw);
         try std.testing.expectEqual(@as(usize, 0), raw.len);
     }
@@ -7431,17 +7431,17 @@ test "http (#1824): bounded request body framing rejects invalid and oversize re
 
     // 1. Overflowing and oversize chunk sizes must return 413 (never panic or wrap).
     const oversize_chunks = [_][]const u8{
-        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\nffffffffffffffff\r\n{",
-        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\nfffffffffffffffe\r\n{",
-        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n10000000000000000\r\n{",
-        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n2ffffffffffffffff\r\n{",
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\nffffffffffffffff\r\n{",
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\nfffffffffffffffe\r\n{",
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n10000000000000000\r\n{",
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n2ffffffffffffffff\r\n{",
         // 0x41 == 65 == max_body_bytes + 1
-        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n41\r\n{",
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n41\r\n{",
         // Multi-chunk sum: 32 + 33 = 65 > 64
-        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n20\r\n01234567890123456789012345678901\r\n21\r\n012345678901234567890123456789012\r\n0\r\n\r\n",
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n20\r\n01234567890123456789012345678901\r\n21\r\n012345678901234567890123456789012\r\n0\r\n\r\n",
         // Content-Length boundaries: 65 and maxInt(u64)
-        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 65\r\nContent-Type: application/json\r\n\r\n{",
-        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 18446744073709551615\r\nContent-Type: application/json\r\n\r\n{",
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 65\r\nContent-Type: application/json\r\n\r\n{",
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 18446744073709551615\r\nContent-Type: application/json\r\n\r\n{",
     };
     for (oversize_chunks) |req_bytes| {
         const raw = try Raw.send(gpa, io, port, req_bytes);
@@ -7452,13 +7452,13 @@ test "http (#1824): bounded request body framing rejects invalid and oversize re
 
     // 2. Malformed chunk framing and conflicting TE+CL return 400 (never panic or misparse).
     const bad_chunks = [_][]const u8{
-        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\ng\r\n0123456789abcdef\r\n0\r\n\r\n",
-        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n\r\n",
-        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\nzzzz\r\n",
-        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\nffffffffffffffffz\r\n",
-        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n2\r\n{}XX0\r\n\r\n",
-        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\nContent-Type: application/json\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
-        "GET /health HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n{",
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\ng\r\n0123456789abcdef\r\n0\r\n\r\n",
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n\r\n",
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\nzzzz\r\n",
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\nffffffffffffffffz\r\n",
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n2\r\n{}XX0\r\n\r\n",
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\nContent-Type: application/json\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n{",
     };
     for (bad_chunks) |req_bytes| {
         const raw = try Raw.send(gpa, io, port, req_bytes);
@@ -7477,8 +7477,8 @@ test "http (#1824): bounded request body framing rejects invalid and oversize re
         const body_p1 = "{\"model\":\"test-model\",";
         const body_p2 = "\"prompt\":\"hi\",\"max_tokens\":1}";
         try sw.interface.print(
-            "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n{x};ext=1\r\n{s}\r\n{x}\r\n{s}\r\n0\r\n\r\n" ++
-                "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n{x};ext=1\r\n{s}\r\n{x}\r\n{s}\r\n0\r\n\r\n" ++
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
             .{ body_p1.len, body_p1, body_p2.len, body_p2 },
         );
         try sw.interface.flush();
@@ -7529,7 +7529,7 @@ test "http (#1824): 401 auth refusal with chunked request closes safely" {
     var wbuf: [4096]u8 = undefined;
     var sw = stream.writer(io, &wbuf);
     try sw.interface.writeAll(
-        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\nffffffffffffffff\r\n{",
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\nffffffffffffffff\r\n{",
     );
     try sw.interface.flush();
     const raw = try readWithPollTimeout(gpa, stream.socket.handle, 1500);
@@ -7615,7 +7615,7 @@ test "http (#1839): read timeouts enforce head total, body pause, silent idle ke
         var wbuf: [256]u8 = undefined;
         var sw = stream.writer(io, &wbuf);
         try sw.interface.writeAll(
-            "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{\"model\":",
+            "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{\"model\":",
         );
         try sw.interface.flush();
         const raw = try readWithPollTimeout(gpa, stream.socket.handle, 1500);
@@ -7632,7 +7632,7 @@ test "http (#1839): read timeouts enforce head total, body pause, silent idle ke
         var wbuf: [256]u8 = undefined;
         var sw = stream.writer(io, &wbuf);
         try sw.interface.writeAll(
-            "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n{\"model\":\r\n",
+            "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n{\"model\":\r\n",
         );
         try sw.interface.flush();
         const raw = try readWithPollTimeout(gpa, stream.socket.handle, 1500);
@@ -7648,7 +7648,7 @@ test "http (#1839): read timeouts enforce head total, body pause, silent idle ke
         defer stream.close(io);
         var wbuf: [256]u8 = undefined;
         var sw = stream.writer(io, &wbuf);
-        try sw.interface.writeAll("GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+        try sw.interface.writeAll("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         try sw.interface.flush();
         const raw = try readWithPollTimeout(gpa, stream.socket.handle, 1500);
         defer gpa.free(raw);
@@ -7862,28 +7862,28 @@ test "http (#1876): zero-length bodyless requests and Expect headers keep connec
         second_body_marker: []const u8,
     }{
         .{
-            .wire = "HEAD /health HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n" ++
-                "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            .wire = "HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n" ++
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
             .second_body_marker = "\"status\":\"ok\"",
         },
         .{
-            .wire = "HEAD /v1/models HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n" ++
-                "GET /v1/models HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            .wire = "HEAD /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n" ++
+                "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
             .second_body_marker = "\"object\":\"list\"",
         },
         .{
-            .wire = "HEAD /v1/models/test-model HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n" ++
-                "GET /v1/models/test-model HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            .wire = "HEAD /v1/models/test-model HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n" ++
+                "GET /v1/models/test-model HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
             .second_body_marker = "\"id\":\"test-model\"",
         },
         .{
-            .wire = "GET /health HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n" ++
-                "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            .wire = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n" ++
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
             .second_body_marker = "\"status\":\"ok\"",
         },
         .{
-            .wire = "HEAD /health HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n" ++
-                "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            .wire = "HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n" ++
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
             .second_body_marker = "\"status\":\"ok\"",
         },
     };
@@ -7901,8 +7901,8 @@ test "http (#1876): zero-length bodyless requests and Expect headers keep connec
 
     // 2. Unsupported Expect on GET/HEAD must return 417 Expectation Failed (never silent close).
     for ([_][]const u8{
-        "GET /health HTTP/1.1\r\nHost: x\r\nExpect: bogus\r\nConnection: close\r\n\r\n",
-        "HEAD /health HTTP/1.1\r\nHost: x\r\nExpect: bogus\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: bogus\r\nConnection: close\r\n\r\n",
+        "HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: bogus\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     }) |wire| {
         const raw = try Exchange.runRaw(gpa, io, port, wire);
         defer gpa.free(raw);
@@ -7912,7 +7912,7 @@ test "http (#1876): zero-length bodyless requests and Expect headers keep connec
     // 3. POST without a body, with or without Content-Length: 0, answers 400 (invalid JSON).
     for ([_][]const u8{ "Content-Length: 0\r\n", "" }) |header| {
         for ([_][]const u8{ "/v1/completions", "/tokenize" }) |path| {
-            const wire = try std.fmt.allocPrint(gpa, "POST {s} HTTP/1.1\r\nHost: x\r\n{s}Connection: close\r\n\r\n", .{ path, header });
+            const wire = try std.fmt.allocPrint(gpa, "POST {s} HTTP/1.1\r\nHost: 127.0.0.1\r\n{s}Connection: close\r\n\r\n", .{ path, header });
             defer gpa.free(wire);
             const raw = try Exchange.runRaw(gpa, io, port, wire);
             defer gpa.free(raw);
@@ -7986,7 +7986,7 @@ test "sse (#1826): SseStream reuses frame and scratch buffers with O(1) memory o
 
     const kinds = [_]qs.openai.SseKind{ .completions, .chat };
     for (kinds) |kind| {
-        const head_wire = "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n";
+        const head_wire = "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n";
         var in_r = std.Io.Reader.fixed(head_wire);
         var out_aw: std.Io.Writer.Allocating = .init(gpa);
         defer out_aw.deinit();
@@ -8076,7 +8076,7 @@ test "sse (#1826): SseStream.deinit fails closed with error event and end mark i
     var tok = makeMockTokenizerFor(&fake);
     defer tok.deinit();
 
-    const head_wire = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n";
+    const head_wire = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n";
     var in_r = std.Io.Reader.fixed(head_wire);
     var out_aw: std.Io.Writer.Allocating = .init(gpa);
     defer out_aw.deinit();
@@ -8126,7 +8126,7 @@ test "sse (#1796): a keep-alive comment that cannot be written cancels the engin
     var tok = makeMockTokenizerFor(&fake);
     defer tok.deinit();
 
-    var in_r = std.Io.Reader.fixed("POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n");
+    var in_r = std.Io.Reader.fixed("POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n");
     // Room for the head and some comments, then every write fails.
     var out_buf: [512]u8 = undefined;
     var out_w = std.Io.Writer.fixed(&out_buf);
@@ -8242,7 +8242,7 @@ test "sse (#1826): rows 10, 11, 12 OOM during echo/role, drain, and logprobs emi
         /// for a refusal before HTTP 200, and `error.NoFailure` when no allocation failed.
         fn run(self: *@This(), route: Route, target: Target, trigger: Trigger) !?usize {
             const a = std.testing.allocator;
-            var in_r = std.Io.Reader.fixed("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n");
+            var in_r = std.Io.Reader.fixed("POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n");
             var out_aw: std.Io.Writer.Allocating = .init(a);
             defer out_aw.deinit();
             var srv = std.http.Server.init(&in_r, &out_aw.writer);
@@ -8433,7 +8433,7 @@ test "sse (#1826): rows 11, 13, 14 tool holdback, post-drain tool parse, and flu
         var saw_success = false;
         var fi: usize = 0;
         while (fi < 200) : (fi += 1) {
-            const head_wire = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n";
+            const head_wire = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n";
             var in_r = std.Io.Reader.fixed(head_wire);
             var out_aw: std.Io.Writer.Allocating = .init(gpa);
             defer out_aw.deinit();
@@ -8498,7 +8498,7 @@ test "sse (#1826): rows 11, 13, 14 tool holdback, post-drain tool parse, and flu
         var saw_success = false;
         var fi: usize = 0;
         while (fi < 200) : (fi += 1) {
-            const head_wire = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n";
+            const head_wire = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n";
             var in_r = std.Io.Reader.fixed(head_wire);
             var out_aw: std.Io.Writer.Allocating = .init(gpa);
             defer out_aw.deinit();
@@ -8799,7 +8799,7 @@ test "connection (#1969): a client that sends its whole body first gets every re
         const client = try ConnClient.open(server.port());
         defer client.close();
         var head_buf: [256]u8 = undefined;
-        try client.sendAll(try std.fmt.bufPrint(&head_buf, "POST {s} HTTP/1.1\r\nHost: x\r\n{s}Content-Length: {d}\r\n\r\n", .{ c.target, c.auth, c.len }));
+        try client.sendAll(try std.fmt.bufPrint(&head_buf, "POST {s} HTTP/1.1\r\nHost: 127.0.0.1\r\n{s}Content-Length: {d}\r\n\r\n", .{ c.target, c.auth, c.len }));
         try client.sendAll(body[0..c.len]);
         const raw = try client.readAll(5_000);
         defer gpa.free(raw);
@@ -8825,7 +8825,7 @@ test "connection (#1969): a client over the connection limit that sends its whol
         const client = try ConnClient.open(server.port());
         defer client.close();
         var head_buf: [128]u8 = undefined;
-        try client.sendAll(try std.fmt.bufPrint(&head_buf, "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {d}\r\n\r\n", .{body.len}));
+        try client.sendAll(try std.fmt.bufPrint(&head_buf, "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {d}\r\n\r\n", .{body.len}));
         try client.sendAll(body);
         const raw = try client.readAll(5_000);
         defer gpa.free(raw);
@@ -8883,7 +8883,7 @@ test "connection (#1969): a client that does not read loses its slot at the writ
         const client = try ConnClient.open(server.port());
         defer client.close();
         try server.waitForConnections(1);
-        try client.sendAll("GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n");
+        try client.sendAll("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         const deadline_ms = testNowMs() + 10_000;
         while (server.liveConnections() != 0) : (testSleepMs(10)) {
             if (testNowMs() >= deadline_ms) return error.TestUnexpectedResult;
@@ -8904,7 +8904,7 @@ test "connection (#1969): the next request in the buffer does not run when its c
         defer client.close();
         try server.waitForConnections(1);
         const body = "{\"model\":\"conn-model\",\"prompt\":\"go\",\"stream\":" ++ stream ++ "}";
-        const one = std.fmt.comptimePrint("POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+        const one = std.fmt.comptimePrint("POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
         // One send, so that the server reads the second request together with the first one.
         try client.sendAll(one ++ one);
         try server.fake.waitRunning();
@@ -9038,7 +9038,7 @@ test "connection (#1969): a stream that its client does not read is cancelled af
 
     const client = try ConnClient.open(server.port());
     defer client.close();
-    const request = try std.fmt.allocPrint(gpa, "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {d}\r\n\r\n{{\"model\":\"{s}\",\"prompt\":\"go\",\"stream\":true}}", .{
+    const request = try std.fmt.allocPrint(gpa, "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {d}\r\n\r\n{{\"model\":\"{s}\",\"prompt\":\"go\",\"stream\":true}}", .{
         "{\"model\":\"\",\"prompt\":\"go\",\"stream\":true}".len + model_name.len,
         model_name,
     });
@@ -9077,7 +9077,7 @@ test "connection (#1969): a client that reads slowly for longer than every limit
 
     const client = try ConnClient.open(server.port());
     defer client.close();
-    try client.sendAll("GET /v1/models HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    try client.sendAll("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
     const t0_ms = testNowMs();
     const raw = try client.readSlowly(15);
     defer gpa.free(raw);
@@ -9107,7 +9107,7 @@ test "connection (#1969): a body that sends one byte before each pause limit end
 
     const client = try ConnClient.open(server.port());
     defer client.close();
-    try client.sendAll("POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n");
+    try client.sendAll("POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1000\r\n\r\n");
     var answered = false;
     for (0..60) |_| {
         try client.sendAll("x");
@@ -9176,7 +9176,7 @@ test "connection (#1969): stop() during the error answer to a body does not lose
     const client = try ConnClient.open(server.port());
     defer client.close();
     var head_buf: [128]u8 = undefined;
-    try client.sendAll(try std.fmt.bufPrint(&head_buf, "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {d}\r\n\r\n", .{body.len}));
+    try client.sendAll(try std.fmt.bufPrint(&head_buf, "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {d}\r\n\r\n", .{body.len}));
     var pfd = [_]std.posix.pollfd{.{ .fd = client.fd, .events = std.posix.POLL.IN, .revents = 0 }};
     try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&pfd, 5_000));
     server.srv.stop();
@@ -9185,4 +9185,319 @@ test "connection (#1969): stop() during the error answer to a body does not lose
     defer gpa.free(raw);
     try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 413"));
     try std.testing.expect(std.mem.endsWith(u8, raw, "}}\n"));
+}
+
+test "cli: --allow-origin parses valid entries and rejects malformed values" {
+    const ok = try qs.cli.parseArgs(&.{
+        "--allow-origin", "https://ui.example.test,host.docker.internal",
+        "--allow-origin", "http://[::1]:3000",
+        "--allow-origin", "vscode-webview://ext-1",
+        "--allow-origin", "null",
+        "--allow-origin", "*",
+    });
+    try std.testing.expectEqual(@as(usize, 5), ok.allowOrigins().len);
+    try std.testing.expect(qs.browser_guard.hasWildcard(ok.allowOrigins()));
+
+    // Subcommands that do not start a public HTTP server refuse --allow-origin.
+    try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "bench", "--allow-origin", "https://ui.example.test" }));
+    try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "recipe", "show", "--allow-origin", "https://ui.example.test" }));
+
+    const bad_values = [_][]const u8{
+        "",
+        ",https://ui.example.test",
+        "https://ui.example.test,",
+        "https://a.test,,https://b.test",
+        "https://ui.example.test/",
+        "https://ui.example.test/v1",
+        "https://ui.example.test?a=1",
+        "https://ui.example.test#frag",
+        "*.example.test",
+        "https://*.example.test",
+        "https://user@ui.example.test",
+        " https://ui.example.test",
+        "https://ui.example.test ",
+        "localhost.",
+        "https://ui.example.test.",
+        "https://ui.example.test:0",
+        "https://ui.example.test:080",
+        "https://ui.example.test:99999",
+        "host.docker.internal:8080",
+        "2130706433",
+        "0x7f.1",
+        "http://2130706433",
+        "http://0x7f.1",
+        "http://[fe80::1%25en0]",
+        "http://[fe80::1%en0]",
+        "://missing-scheme",
+        "1http://bad-scheme.test",
+    };
+    for (bad_values) |bad| {
+        errdefer std.debug.print("unexpectedly accepted --allow-origin '{s}'\n", .{bad});
+        try std.testing.expectError(error.InvalidValue, qs.cli.parseArgs(&.{ "--allow-origin", bad }));
+    }
+}
+
+test "http: keyless origin and host guard returns 403 before body read" {
+    const gpa = std.testing.allocator;
+    var server: ConnServer = undefined;
+    try server.start(.normal, .{});
+    defer server.stop();
+
+    const sendRaw = struct {
+        fn call(port: u16, wire: []const u8) ![]u8 {
+            const client = try ConnClient.open(port);
+            defer client.close();
+            try client.sendAll(wire);
+            return client.readAll(5_000);
+        }
+    }.call;
+
+    // 1a. Complete valid text/plain POST with unlisted Origin -> 403, Connection: close, 0 submits.
+    //     Without the Origin check this request succeeds with 200 and 1 submit.
+    {
+        const raw = try sendRaw(
+            server.port(),
+            "POST /v1/completions HTTP/1.1\r\n" ++
+                "Host: 127.0.0.1:8080\r\n" ++
+                "Origin: https://other.test\r\n" ++
+                "Content-Type: text/plain\r\n" ++
+                "Content-Length: 36\r\n\r\n" ++
+                "{\"model\":\"conn-model\",\"prompt\":\"hi\"}",
+        );
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 403"));
+        try std.testing.expect(containsIgnoreCase(raw, "connection: close"));
+        try std.testing.expect(std.mem.indexOf(u8, raw, "--allow-origin") != null);
+        try std.testing.expect(!containsIgnoreCase(raw, "access-control-"));
+        try std.testing.expectEqual(@as(u32, 0), server.fake.submit_count.load(.acquire));
+    }
+
+    // 1b. Unlisted Origin with declared 1 MiB body never sent -> immediate 403 (body never read).
+    {
+        const raw = try sendRaw(
+            server.port(),
+            "POST /v1/chat/completions HTTP/1.1\r\n" ++
+                "Host: 127.0.0.1:8080\r\n" ++
+                "Origin: https://other.test\r\n" ++
+                "Content-Type: text/plain\r\n" ++
+                "Content-Length: 1048576\r\n\r\n",
+        );
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 403"));
+        try std.testing.expect(containsIgnoreCase(raw, "connection: close"));
+        try std.testing.expect(std.mem.indexOf(u8, raw, "--allow-origin") != null);
+        try std.testing.expect(!containsIgnoreCase(raw, "access-control-"));
+        try std.testing.expectEqual(@as(u32, 0), server.fake.submit_count.load(.acquire));
+    }
+
+    // 2. Unlisted DNS Host on GET /v1/models and POST /v1/completions -> 403, 0 submits.
+    {
+        const get_raw = try sendRaw(server.port(), "GET /v1/models HTTP/1.1\r\nHost: other.test:8080\r\n\r\n");
+        defer gpa.free(get_raw);
+        try std.testing.expect(std.mem.startsWith(u8, get_raw, "HTTP/1.1 403"));
+        try std.testing.expect(std.mem.indexOf(u8, get_raw, "--allow-origin") != null);
+
+        const post_raw = try sendRaw(
+            server.port(),
+            "POST /v1/completions HTTP/1.1\r\nHost: other.test:8080\r\nContent-Length: 36\r\n\r\n{\"model\":\"conn-model\",\"prompt\":\"hi\"}",
+        );
+        defer gpa.free(post_raw);
+        try std.testing.expect(std.mem.startsWith(u8, post_raw, "HTTP/1.1 403"));
+        try std.testing.expectEqual(@as(u32, 0), server.fake.submit_count.load(.acquire));
+    }
+
+    // 3. Edge refusals (all 403, Connection: close, no Access-Control headers, 0 submits).
+    const refused = [_][]const u8{
+        // Missing Host on HTTP/1.1
+        "GET /v1/models HTTP/1.1\r\n\r\n",
+        // Duplicate Host
+        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: 127.0.0.1\r\n\r\n",
+        // Duplicate Origin
+        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://a.test\r\nOrigin: https://b.test\r\n\r\n",
+        // Origin: null (unlisted)
+        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: null\r\n\r\n",
+        // Strict listed-only: another local port Origin is refused when unlisted
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:3000\r\nContent-Length: 2\r\n\r\n{}",
+        // Substring and trailing-dot traps
+        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost.other.test\r\n\r\n",
+        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1.nip.io\r\n\r\n",
+        "GET /v1/models HTTP/1.1\r\nHost: localhost.\r\n\r\n",
+        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1.\r\n\r\n",
+        // Non-dotted IPv4 and IPv6 zone IDs in Host
+        "GET /v1/models HTTP/1.1\r\nHost: 2130706433\r\n\r\n",
+        "GET /v1/models HTTP/1.1\r\nHost: 0x7f.1\r\n\r\n",
+        "GET /v1/models HTTP/1.1\r\nHost: [fe80::1%25en0]\r\n\r\n",
+        "GET /v1/models HTTP/1.1\r\nHost: [fe80::1%en0]\r\n\r\n",
+        // Sec-Fetch-Site cross-site and same-site on both GET and POST (no Origin)
+        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nSec-Fetch-Site: cross-site\r\n\r\n",
+        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nSec-Fetch-Site: same-site\r\n\r\n",
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nSec-Fetch-Site: cross-site\r\nContent-Length: 2\r\n\r\n{}",
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nSec-Fetch-Site: same-site\r\nContent-Length: 2\r\n\r\n{}",
+        // OPTIONS and /health are also gated
+        "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://other.test\r\n\r\n",
+        "GET /health HTTP/1.1\r\nHost: other.test\r\n\r\n",
+    };
+    for (refused) |wire| {
+        errdefer std.debug.print("expected 403 for wire:\n{s}\n", .{wire});
+        const raw = try sendRaw(server.port(), wire);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 403"));
+        try std.testing.expect(containsIgnoreCase(raw, "connection: close"));
+        try std.testing.expect(!containsIgnoreCase(raw, "access-control-"));
+    }
+    try std.testing.expectEqual(@as(u32, 0), server.fake.submit_count.load(.acquire));
+
+    // 4. Absolute-form target never reaches a handler (404, 0 submits).
+    {
+        const raw = try sendRaw(
+            server.port(),
+            "POST http://other.test/v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 404"));
+        try std.testing.expectEqual(@as(u32, 0), server.fake.submit_count.load(.acquire));
+    }
+
+    // 5. Allowed local requests: IPv4, localhost, IPv6, LAN IP literal, and HTTP/1.0 without Host.
+    const allowed = [_][]const u8{
+        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nConnection: close\r\n\r\n",
+        "GET /v1/models HTTP/1.1\r\nHost: LOCALHOST:8080\r\nConnection: close\r\n\r\n",
+        "GET /v1/models HTTP/1.1\r\nHost: [::1]:8080\r\nConnection: close\r\n\r\n",
+        "GET /v1/models HTTP/1.1\r\nHost: 192.168.1.50:8080\r\nConnection: close\r\n\r\n",
+        "GET /v1/models HTTP/1.0\r\n\r\n",
+    };
+    for (allowed) |wire| {
+        errdefer std.debug.print("expected 200 for wire:\n{s}\n", .{wire});
+        const raw = try sendRaw(server.port(), wire);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200") or std.mem.startsWith(u8, raw, "HTTP/1.0 200"));
+    }
+}
+
+test "http: --allow-origin entries, wildcard startup warning, and --api-key interaction" {
+    const gpa = std.testing.allocator;
+
+    const sendRaw = struct {
+        fn call(port: u16, wire: []const u8) ![]u8 {
+            const client = try ConnClient.open(port);
+            defer client.close();
+            try client.sendAll(wire);
+            return client.readAll(5_000);
+        }
+    }.call;
+
+    // 1. Explicit allow-list entries (origin, bare host, non-HTTP scheme, null); guard-only (no CORS echo).
+    {
+        const entries = [_][]const u8{
+            "https://ui.example.test,host.docker.internal",
+            "vscode-webview://ext-1",
+            "null",
+        };
+        var server: ConnServer = undefined;
+        try server.start(.normal, .{ .allow_origins = &entries });
+        defer server.stop();
+
+        // Exact origin allowed (even when browser sends Sec-Fetch-Site: cross-site); zero ACAO header.
+        const ok_origin = try sendRaw(
+            server.port(),
+            "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://ui.example.test\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n",
+        );
+        defer gpa.free(ok_origin);
+        try std.testing.expect(std.mem.startsWith(u8, ok_origin, "HTTP/1.1 200"));
+        try std.testing.expect(!containsIgnoreCase(ok_origin, "access-control-"));
+
+        // Origin's host also allowed in Host; bare host allowed in Host only (refused as Origin).
+        const ok_origin_host = try sendRaw(server.port(), "GET /v1/models HTTP/1.1\r\nHost: ui.example.test:8080\r\nConnection: close\r\n\r\n");
+        defer gpa.free(ok_origin_host);
+        try std.testing.expect(std.mem.startsWith(u8, ok_origin_host, "HTTP/1.1 200"));
+
+        const ok_bare_host = try sendRaw(server.port(), "GET /v1/models HTTP/1.1\r\nHost: host.docker.internal:8080\r\nConnection: close\r\n\r\n");
+        defer gpa.free(ok_bare_host);
+        try std.testing.expect(std.mem.startsWith(u8, ok_bare_host, "HTTP/1.1 200"));
+
+        const bad_bare_origin = try sendRaw(
+            server.port(),
+            "GET /v1/models HTTP/1.1\r\nHost: host.docker.internal:8080\r\nOrigin: http://host.docker.internal\r\nConnection: close\r\n\r\n",
+        );
+        defer gpa.free(bad_bare_origin);
+        try std.testing.expect(std.mem.startsWith(u8, bad_bare_origin, "HTTP/1.1 403"));
+
+        // Non-HTTP scheme and literal null allowed when listed; OPTIONS keeps existing 405 behavior (no 204/ACAO).
+        const ok_wv = try sendRaw(server.port(), "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: vscode-webview://ext-1\r\nConnection: close\r\n\r\n");
+        defer gpa.free(ok_wv);
+        try std.testing.expect(std.mem.startsWith(u8, ok_wv, "HTTP/1.1 200"));
+
+        const ok_null = try sendRaw(server.port(), "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: null\r\nConnection: close\r\n\r\n");
+        defer gpa.free(ok_null);
+        try std.testing.expect(std.mem.startsWith(u8, ok_null, "HTTP/1.1 200"));
+
+        const opt_resp = try sendRaw(
+            server.port(),
+            "OPTIONS /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://ui.example.test\r\nConnection: close\r\n\r\n",
+        );
+        defer gpa.free(opt_resp);
+        try std.testing.expect(std.mem.startsWith(u8, opt_resp, "HTTP/1.1 405"));
+        try std.testing.expect(!containsIgnoreCase(opt_resp, "access-control-"));
+    }
+
+    // 2. Wildcard --allow-origin '*' logs startup warning and disables both checks.
+    {
+        var cap: CaptureLogBuf = .{ .gpa = gpa };
+        defer cap.deinit();
+        var sink: qs.diag.LogSink = .{ .write_ctx = @ptrCast(&cap), .write_fn = CaptureLogBuf.writeCb };
+        const star = [_][]const u8{"*"};
+        var server: ConnServer = undefined;
+        try server.start(.normal, .{ .allow_origins = &star, .diag_sink = &sink });
+        defer server.stop();
+
+        try std.testing.expect(std.mem.indexOf(u8, cap.buf.items, qs.browser_guard.WILDCARD_WARNING_LINE) != null);
+        const ok_star = try sendRaw(
+            server.port(),
+            "GET /v1/models HTTP/1.1\r\nHost: other.test\r\nOrigin: https://other.test\r\nConnection: close\r\n\r\n",
+        );
+        defer gpa.free(ok_star);
+        try std.testing.expect(std.mem.startsWith(u8, ok_star, "HTTP/1.1 200"));
+    }
+
+    // 3. Keyed server (--api-key): skips guard inside checkBrowserAccess; valid key serves, missing key gets 401 and 0 submits.
+    {
+        var server: ConnServer = undefined;
+        try server.start(.normal, .{ .api_key = "secret-key" });
+        defer server.stop();
+
+        const no_key = try sendRaw(
+            server.port(),
+            "POST /v1/completions HTTP/1.1\r\nHost: other.test:8080\r\nOrigin: https://other.test\r\nContent-Length: 36\r\n\r\n{\"model\":\"conn-model\",\"prompt\":\"hi\"}",
+        );
+        defer gpa.free(no_key);
+        try std.testing.expect(std.mem.startsWith(u8, no_key, "HTTP/1.1 401"));
+        try std.testing.expectEqual(@as(u32, 0), server.fake.submit_count.load(.acquire));
+
+        const with_key = try sendRaw(
+            server.port(),
+            "GET /v1/models HTTP/1.1\r\nHost: other.test:8080\r\nOrigin: https://other.test\r\nAuthorization: Bearer secret-key\r\nConnection: close\r\n\r\n",
+        );
+        defer gpa.free(with_key);
+        try std.testing.expect(std.mem.startsWith(u8, with_key, "HTTP/1.1 200"));
+    }
+}
+
+test "browser_guard: GET/HEAD read-only route invariant" {
+    const gpa = std.testing.allocator;
+
+    // Route-table invariant: no side-effecting route accepts GET or HEAD.
+    var server: ConnServer = undefined;
+    try server.start(.normal, .{});
+    defer server.stop();
+
+    const routes = [_][]const u8{ "/v1/chat/completions", "/v1/completions", "/tokenize" };
+    const methods = [_][]const u8{ "GET", "HEAD" };
+    for (routes) |route| {
+        for (methods) |method| {
+            var r = try sendRawHttp(gpa, std.testing.io, server.port(), method, route, null, null);
+            defer r.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 405), r.status);
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 0), server.fake.submit_count.load(.acquire));
 }
