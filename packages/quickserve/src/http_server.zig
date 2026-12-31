@@ -18,6 +18,7 @@ const diag = @import("diag.zig");
 const tokenizer = @import("tokenizer.zig");
 const openai = @import("openai.zig");
 const chat_completions = @import("chat_completions.zig");
+const browser_guard = @import("browser_guard.zig");
 const connection = @import("connection.zig");
 
 const Connection = connection.Connection;
@@ -62,6 +63,7 @@ pub const ServerConfig = struct {
     sse_keep_alive_ms: u32 = openai.DEFAULT_SSE_KEEP_ALIVE_MS,
     shutdown_drain_ms: u32 = DEFAULT_SHUTDOWN_DRAIN_MS,
     api_key: ?[]const u8 = null,
+    allow_origins: []const []const u8 = &.{},
     sampling_defaults: qe.Sampling = .{},
     chat_template: tokenizer.TemplateStatus = .unavailable,
     diag_clock: diag.Clock = diag.Clock.monotonic(),
@@ -147,7 +149,7 @@ pub const HttpServer = struct {
             .ip4 => |a| a.port,
             .ip6 => |a| a.port,
         };
-        return .{
+        var server: HttpServer = .{
             .allocator = allocator,
             .io = io,
             .host = host,
@@ -157,6 +159,10 @@ pub const HttpServer = struct {
             .bound_port = port,
             .wake_fds = wake_fds,
         };
+        if (browser_guard.hasWildcard(config.allow_origins)) {
+            server.logSink().writeAllLocked(io, browser_guard.WILDCARD_WARNING_LINE);
+        }
+        return server;
     }
 
     fn setFdCloexec(fd: std.posix.fd_t) void {
@@ -682,6 +688,21 @@ pub const HttpServer = struct {
             return;
         };
         const path = stripQuery(raw_target);
+
+        // Enforce Origin/Host access rules before Expect, body framing, /health, and auth.
+        // Single owner: `checkBrowserAccess` itself skips when `--api-key` is configured.
+        switch (browser_guard.checkBrowserAccess(req, self.config.api_key, self.config.allow_origins)) {
+            .allow => {},
+            .deny => |reason| {
+                openai.respondError(req, arena, .{
+                    .status = .forbidden,
+                    .message = browser_guard.denyMessage(reason),
+                    .err_type = "invalid_request_error",
+                    .code = "forbidden_origin",
+                });
+                return;
+            },
+        }
 
         // Reject unsupported Expect values across all methods/routes before responding so
         // bodyless GET/HEAD routes return 417 instead of dropping the connection in
