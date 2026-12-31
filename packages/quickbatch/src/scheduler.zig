@@ -124,8 +124,9 @@ pub const SchedulerConfig = extern struct {
     total_kv_pages: u32 = 4096,
     page_size: u32 = 16,
     max_prefill_chunk_tokens: u32 = 2048,
-    /// The smallest prefill chunk while other slots decode; `promptPiece` picks a multiple of it. Without a measured
-    /// step, and with `interleave_max_pause_ms = 0`, it is the only size.
+    /// The smallest prefill chunk while other slots decode. The others are multiples of it, except the largest one and
+    /// one with the short rest of a prompt. Without a measured step, and with `interleave_max_pause_ms = 0`, it is the
+    /// only size. It wins over `interleave_max_pause_ms`: an engine that needs a firm limit sets it smaller.
     interleave_prefill_chunk_tokens: u32 = 1024,
     /// Minimum decode batch rounds owed after each prefill chunk when decoders exist.
     interleave_decode_rounds: u32 = 1,

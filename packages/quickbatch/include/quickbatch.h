@@ -188,7 +188,9 @@ typedef struct QbSchedulerConfig {
     uint32_t total_kv_pages;                  // offset 8
     uint32_t page_size;                       // offset 12
     uint32_t max_prefill_chunk_tokens;        // offset 16 (the largest prefill chunk; always used if nobody decodes)
-    uint32_t interleave_prefill_chunk_tokens; // offset 20 (the smallest one while others decode; larger ones are a multiple)
+    // The smallest prefill chunk while others decode. The others are multiples of it, except the largest one and one with
+    // the short rest of a prompt. The scheduler does not go below it to keep `interleave_max_pause_ms`.
+    uint32_t interleave_prefill_chunk_tokens; // offset 20
     uint32_t interleave_decode_rounds;        // offset 24 (at most max_interleave_decode_rounds)
     uint32_t max_interleave_decode_rounds;    // offset 28
     uint32_t boundary_max_tail;               // offset 32
@@ -200,6 +202,8 @@ typedef struct QbSchedulerConfig {
     uint32_t abi_version;                     // offset 68 (must equal QB_ABI_VERSION=7)
     // How long a prefill chunk should stop the requests that decode. Many prompts and few that decode: near the longest
     // pause. Few prompts and many that decode: near the shortest one. With 0 for both, every chunk is the smallest.
+    // If the smallest chunk takes longer than the longest pause, the pause is that long. For a firm limit, set a smaller
+    // `interleave_prefill_chunk_tokens`.
     uint32_t interleave_min_pause_ms;         // offset 72 (default 150)
     uint32_t interleave_max_pause_ms;         // offset 76 (default 1000)
 } QbSchedulerConfig;                          // size 80

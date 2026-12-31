@@ -7,7 +7,7 @@
 //! - `qb_ledger_*`    (shared single-owner KV page ledger handle passed to `qb_slot_pool_create_with_ledger` / `qb_scheduler_create_with_ledger`)
 //! - `qb_radix_*`     (compressed-edge radix prefix cache with generation-tagged node & pin handles)
 //! - `qb_slot_*`      (KV/SSM slot pool & page manager with generation-tagged slot handles)
-//! - `qb_scheduler_*` (continuous batching, admission control & handle-checked B=1..64 step planner)
+//! - `qb_scheduler_*` (continuous batching, admission control & handle-checked step planner)
 //!
 //! Every exported C symbol routes through `cabi_error.Slot` so failing calls always leave a
 //! non-empty thread-local diagnostic readable via `qb_last_error()`, and successful calls clear it.
@@ -39,9 +39,9 @@ const Err = cabi_error.Slot(QuickbatchErrorTag, 1024);
 
 pub const QB_ABI_VERSION: u32 = 7;
 pub const QB_VERSION_MAJOR: u32 = 0;
-pub const QB_VERSION_MINOR: u32 = 5;
+pub const QB_VERSION_MINOR: u32 = 6;
 pub const QB_VERSION_PATCH: u32 = 0;
-pub const QB_VERSION_STRING: [:0]const u8 = "0.5.0";
+pub const QB_VERSION_STRING: [:0]const u8 = "0.6.0";
 
 pub const QB_STATE_ATTENTION_ONLY: u32 = @backingInt(StateKinds.attention_only);
 pub const QB_STATE_HYBRID: u32 = @backingInt(StateKinds.hybrid);

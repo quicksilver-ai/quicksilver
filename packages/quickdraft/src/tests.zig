@@ -1030,7 +1030,7 @@ test "quickdraft.c_abi: extern struct size/offset pins, end-to-end qd_* FFI v4, 
     // Version exports and old-ABI refusal (v4 and 0 refused; v5 accepted).
     try std.testing.expectEqual(@as(u32, 5), c.qd_abi_version());
     try std.testing.expectEqual(c.QD_VERSION_PACKED, c.qd_version());
-    try std.testing.expectEqualStrings("0.4.0", std.mem.span(c.qd_version_string()));
+    try std.testing.expectEqualStrings("0.5.0", std.mem.span(c.qd_version_string()));
     try std.testing.expectEqual(c.QD_ERR_INVALID_ARG, c.qd_check_abi(4));
     try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c.qd_last_error()), "QD_ABI_VERSION=5") != null);
     try std.testing.expectEqual(c.QD_ERR_INVALID_ARG, c.qd_check_abi(0));
