@@ -58,6 +58,7 @@ pub const Error = error{
     WrongThread,
     ActiveLease,
     DuplicateStateHandle,
+    LedgerHasScheduler,
     OutOfMemory,
 };
 
@@ -286,8 +287,8 @@ pub const Scheduler = struct {
     }
 
     /// Initialize a `Scheduler` sharing an externally owned `*quickcache.Ledger` (`#409` Step 3).
-    /// Refuses configuration drift against `ledger.config()` (`InvalidConfig`) and wrong-thread
-    /// calls (`WrongThread`).
+    /// Refuses configuration drift against `ledger.config()` (`InvalidConfig`), wrong-thread
+    /// calls (`WrongThread`) and a ledger that another scheduler uses (`LedgerHasScheduler`).
     pub fn initWithLedger(allocator: Allocator, cfg: SchedulerConfig, ledger: *quickcache.Ledger) Error!Scheduler {
         if (!cfg.state_kinds.isValid() or
             cfg.max_batch_size == 0 or cfg.max_batch_size > MAX_BATCH_SIZE or
@@ -299,6 +300,7 @@ pub const Scheduler = struct {
             return Error.InvalidConfig;
         }
         ledger.checkOwnerThread() catch return Error.WrongThread;
+        if (ledger.has_scheduler) return Error.LedgerHasScheduler;
 
         var slot_pool = SlotPool.initWithLedger(allocator, .{
             .max_slots = cfg.max_batch_size,
@@ -324,6 +326,7 @@ pub const Scheduler = struct {
             else => Error.InvalidConfig,
         };
         radix_cache.state_handles = &ledger.state_handles;
+        ledger.has_scheduler = true;
 
         return .{
             .allocator = allocator,
@@ -361,6 +364,7 @@ pub const Scheduler = struct {
         self.active_map.deinit(self.allocator);
         self.slot_pool.deinit();
         self.radix_cache.deinit();
+        self.ledger.has_scheduler = false;
         if (self.owns_ledger) {
             self.ledger.deinit();
             self.allocator.destroy(self.ledger);

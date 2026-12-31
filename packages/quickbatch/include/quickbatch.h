@@ -280,6 +280,9 @@ const char* qb_version_string(void);
 // `qb_scheduler_create_with_ledger`, borrower mutation, and `qb_ledger_destroy` call must
 // run on that creator thread.
 //
+// A ledger has at most one `QbScheduler` at a time: `qb_scheduler_create_with_ledger` returns NULL for a second one. Two
+// would not see each other's waiting requests. After `qb_scheduler_destroy`, the ledger can get a new one.
+//
 // Lifetime: all borrowing `QbSlotPool` and `QbScheduler` handles must be destroyed before
 // `qb_ledger_destroy`. Calling `qb_ledger_destroy` while borrowers remain live (or from a
 // non-owner thread, or while leases are active) returns `QB_ERR_INVALID_STATE`, sets

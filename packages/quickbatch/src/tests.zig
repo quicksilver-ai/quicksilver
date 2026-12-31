@@ -2433,6 +2433,32 @@ test "quickbatch.c_abi: after a scheduler is gone, its shared ledger gives the s
     try std.testing.expectEqual(@as(u32, 0), c_abi.qb_ledger_take_released_states(raw, &out, 4));
 }
 
+test "quickbatch.c_abi: a ledger has one scheduler at a time" {
+    const ledger = c_abi.qb_ledger_create(4, 16, 4, 1024, c_abi.QB_STATE_ATTENTION_ONLY) orelse return error.TestUnexpectedResult;
+    defer std.debug.assert(c_abi.qb_ledger_destroy(ledger) == c_abi.QB_OK);
+    var cfg: c_abi.QbSchedulerConfig = undefined;
+    c_abi.qb_scheduler_config_default(&cfg);
+    cfg.max_batch_size = 4;
+    cfg.total_kv_pages = 16;
+    cfg.page_size = 4;
+    cfg.bytes_per_page = 1024;
+    cfg.state_kinds = .attention_only;
+    for (0..2) |_| {
+        const first = c_abi.qb_scheduler_create_with_ledger(&cfg, ledger) orelse return error.TestUnexpectedResult;
+        defer c_abi.qb_scheduler_destroy(first);
+        for (0..2) |_| {
+            try std.testing.expectEqual(@as(?*c_abi.QbScheduler, null), c_abi.qb_scheduler_create_with_ledger(&cfg, ledger));
+            try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c_abi.qb_last_error()), "another scheduler uses this ledger") != null);
+        }
+        // The refused ones changed nothing.
+        const req: c_abi.QbSubmitRequest = .{ .request_id = 1, .prompt_tokens = &[_]i32{ 1, 2 }, .prompt_len = 2, .max_new_tokens = 1, .priority = 1, .flags = 0 };
+        try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_submit(first, &req));
+        var plan: c_abi.QbStepPlan = .{};
+        try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_plan_step(first, &plan));
+        try std.testing.expectEqual(@as(u8, 1), plan.item_count);
+    }
+}
+
 /// The copies of the recurrent state that an engine holds: those it gave to the scheduler and did not get back.
 const StateCopies = struct {
     held: std.AutoHashMapUnmanaged(u64, void) = .empty,
