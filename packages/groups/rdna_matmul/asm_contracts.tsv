@@ -117,3 +117,12 @@ kernels/gfx1151/qs_rdna_hint_gemm_wmma_b4_i8_w256.s	gfx1151	qs_rdna_hint_gemm_wm
 kernels/gfx1151/qs_rdna_hint_gemm_wmma_b5_i8_w256.s	gfx1151	qs_rdna_hint_gemm_wmma_b5_i8_w256	32768	72	216	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1151/qs_rdna_hint_gemm_wmma_b6_i8_w256.s	gfx1151	qs_rdna_hint_gemm_wmma_b6_i8_w256	32768	72	216	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1151/qs_rdna_hint_gemm_wmma_b8_i8_w256.s	gfx1151	qs_rdna_hint_gemm_wmma_b8_i8_w256	32768	72	216	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/qs_rdna_hint_gemm_wmma_b4_i8_n256.s	gfx1151	qs_rdna_hint_gemm_wmma_b4_i8_n256	36864	72	160	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/qs_rdna_hint_gemm_wmma_b5_i8_n256.s	gfx1151	qs_rdna_hint_gemm_wmma_b5_i8_n256	36864	72	160	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/qs_rdna_hint_gemm_wmma_b6_i8_n256.s	gfx1151	qs_rdna_hint_gemm_wmma_b6_i8_n256	36864	72	160	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/qs_rdna_hint_gemm_wmma_b8_i8_n256.s	gfx1151	qs_rdna_hint_gemm_wmma_b8_i8_n256	36864	72	160	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/qs_rdna_hint_hc_up_mix_rn_b4_i8_w256.s	gfx1151	qs_rdna_hint_hc_up_mix_rn_b4_i8_w256	32768	80	160	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/qs_rdna_hint_hc_up_mix_rn_b5_i8_w256.s	gfx1151	qs_rdna_hint_hc_up_mix_rn_b5_i8_w256	32768	80	160	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/qs_rdna_hint_hc_up_mix_rn_b6_i8_w256.s	gfx1151	qs_rdna_hint_hc_up_mix_rn_b6_i8_w256	32768	80	160	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/qs_rdna_hint_hc_up_mix_rn_b8_i8_w256.s	gfx1151	qs_rdna_hint_hc_up_mix_rn_b8_i8_w256	32768	80	160	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_bf16_ba_c2048.s	gfx1151	pf_gemm_bf16_ba_c2048	34816	32	155	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x

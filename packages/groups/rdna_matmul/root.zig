@@ -135,6 +135,7 @@ pub const PREFILL_MATMUL_PLASM63_SPECS = [_]PrefillMatmulSingleChipSpec{
     .{ .entry = "pf_gemm_hc_dn_c2048", .k = 8192, .weight_fmt = .gguf_q8_0, .n_segs = 1, .seg_n = .{ 260, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 640, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_hc_dn_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_hc_dn_c2048.s") },
     .{ .entry = "pf_gemm_hc_upmix_c2048", .k = 256, .weight_fmt = .gguf_q8_0, .n_segs = 1, .seg_n = .{ 2048, 0, 0 }, .ldy_elems = 0, .epilogue = .hc_upmix_f32_q8_1, .kernarg_bytes = 64, .grid_wg = 4096, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_hc_upmix_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_hc_upmix_c2048.s") },
     .{ .entry = "pf_gemm_bf16_router_c2048", .k = 2048, .weight_fmt = .bf16, .n_segs = 1, .seg_n = .{ 256, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 256, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_bf16_router_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_bf16_router_c2048.s") },
+    .{ .entry = "pf_gemm_bf16_ba_c2048", .k = 2048, .weight_fmt = .bf16, .n_segs = 1, .seg_n = .{ 64, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 64, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_bf16_ba_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_bf16_ba_c2048.s") },
     .{ .entry = "pf_gemm_bf16_ple_c2048", .k = 2048, .weight_fmt = .bf16, .n_segs = 2, .seg_n = .{ 8192, 2048, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 48, .grid_wg = 10240, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_bf16_ple_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_bf16_ple_c2048.s") },
     .{ .entry = "pf_gemm_bf16_indexer_c2048", .k = 2048, .weight_fmt = .bf16, .n_segs = 2, .seg_n = .{ 512, 128, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 48, .grid_wg = 640, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_bf16_indexer_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_bf16_indexer_c2048.s") },
     // Upstream blk.40 MTP Q5_K c2048 (gfx1151, Wave 2C)
@@ -163,6 +164,14 @@ pub const HINT_W256_MATMUL_SPECS = [_]HintW256MatmulSpec{
     .{ .entry = "qs_rdna_hint_gemm_wmma_b5_i8_w256", .bits = 5, .kernarg_bytes = 72, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_gemm_wmma_b5_i8_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_gemm_wmma_b5_i8_w256.s") },
     .{ .entry = "qs_rdna_hint_gemm_wmma_b6_i8_w256", .bits = 6, .kernarg_bytes = 72, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_gemm_wmma_b6_i8_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_gemm_wmma_b6_i8_w256.s") },
     .{ .entry = "qs_rdna_hint_gemm_wmma_b8_i8_w256", .bits = 8, .kernarg_bytes = 72, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_gemm_wmma_b8_i8_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_gemm_wmma_b8_i8_w256.s") },
+    .{ .entry = "qs_rdna_hint_gemm_wmma_b4_i8_n256", .bits = 4, .kernarg_bytes = 72, .lds_bytes = 36864, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_gemm_wmma_b4_i8_n256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_gemm_wmma_b4_i8_n256.s") },
+    .{ .entry = "qs_rdna_hint_gemm_wmma_b5_i8_n256", .bits = 5, .kernarg_bytes = 72, .lds_bytes = 36864, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_gemm_wmma_b5_i8_n256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_gemm_wmma_b5_i8_n256.s") },
+    .{ .entry = "qs_rdna_hint_gemm_wmma_b6_i8_n256", .bits = 6, .kernarg_bytes = 72, .lds_bytes = 36864, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_gemm_wmma_b6_i8_n256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_gemm_wmma_b6_i8_n256.s") },
+    .{ .entry = "qs_rdna_hint_gemm_wmma_b8_i8_n256", .bits = 8, .kernarg_bytes = 72, .lds_bytes = 36864, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_gemm_wmma_b8_i8_n256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_gemm_wmma_b8_i8_n256.s") },
+    .{ .entry = "qs_rdna_hint_hc_up_mix_rn_b4_i8_w256", .bits = 4, .kernarg_bytes = 80, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_hc_up_mix_rn_b4_i8_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_hc_up_mix_rn_b4_i8_w256.s") },
+    .{ .entry = "qs_rdna_hint_hc_up_mix_rn_b5_i8_w256", .bits = 5, .kernarg_bytes = 80, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_hc_up_mix_rn_b5_i8_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_hc_up_mix_rn_b5_i8_w256.s") },
+    .{ .entry = "qs_rdna_hint_hc_up_mix_rn_b6_i8_w256", .bits = 6, .kernarg_bytes = 80, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_hc_up_mix_rn_b6_i8_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_hc_up_mix_rn_b6_i8_w256.s") },
+    .{ .entry = "qs_rdna_hint_hc_up_mix_rn_b8_i8_w256", .bits = 8, .kernarg_bytes = 80, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_hc_up_mix_rn_b8_i8_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_hc_up_mix_rn_b8_i8_w256.s") },
 };
 
 pub const PrefillMatmulSpec = struct {
@@ -1358,9 +1367,9 @@ test "quickgroup-rdna-matmul: manifests, 109 contracts (74 dual-chip + 20 pf + 1
     const a = std.testing.allocator;
     try std.testing.expectEqual(@as(usize, 23), PREFILL_MATMUL_SPECS.len);
     try std.testing.expectEqual(@as(usize, 14), DECODE_MATMUL_SPECS.len);
-    try std.testing.expectEqual(@as(usize, 20), PREFILL_MATMUL_PLASM63_SPECS.len);
+    try std.testing.expectEqual(@as(usize, 21), PREFILL_MATMUL_PLASM63_SPECS.len);
     try std.testing.expectEqual(@as(usize, 15), DECODE_MATMUL_PLASM63_SPECS.len);
-    try std.testing.expectEqual(@as(usize, 6), HINT_W256_MATMUL_SPECS.len);
+    try std.testing.expectEqual(@as(usize, 14), HINT_W256_MATMUL_SPECS.len);
 
     var blobs: [(PREFILL_MATMUL_SPECS.len + DECODE_MATMUL_SPECS.len) * 2 + PREFILL_MATMUL_PLASM63_SPECS.len + DECODE_MATMUL_PLASM63_SPECS.len + HINT_W256_MATMUL_SPECS.len]hsaco.ProvenanceBlob = undefined;
     var idx: usize = 0;
