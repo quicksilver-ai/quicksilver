@@ -147,16 +147,16 @@ fn loadQuickdeviceEnv() AbiError!qsenv.Config {
 /// `QUICKDEVICE_FILE` are not used so the once-per-image env load is intentionally skipped.
 fn implProbe(flags: u32) AbiError!*QsDeviceHandle {
     const alloc = std.heap.c_allocator;
-    const load_overlays = (flags & PROBE_NO_OVERLAY) == 0;
-    const env_cfg = if (load_overlays) try loadQuickdeviceEnv() else qsenv.Config.defaults;
+    const overlays: ?probe.OverlaySources = if ((flags & PROBE_NO_OVERLAY) == 0) blk: {
+        const env_cfg = try loadQuickdeviceEnv();
+        break :blk .{ .home = env_cfg.get(.home), .env_file = env_cfg.get(.quickdevice_file) };
+    } else null;
     var failed: probe.FailedOverlay = .{};
     defer failed.deinit(alloc);
     const opts: probe.ProbeOptions = .{
         .failed_overlay = &failed,
         .query_metal = (flags & PROBE_NO_METAL) == 0,
-        .load_overlays = load_overlays,
-        .home = if (load_overlays) env_cfg.get(.home) else null,
-        .overlay_path = if (load_overlays) env_cfg.get(.quickdevice_file) else null,
+        .overlays = overlays,
     };
     const p = probe.probeHost(alloc, opts) catch |err| {
         if (failed.err != null) {

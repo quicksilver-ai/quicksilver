@@ -2188,7 +2188,7 @@ pub const ResolveProjectBackendOptions = struct {
     builtin_backends: []const []const u8 = &qd.backend_catalog.ALL_BACKEND_SHORTHANDS,
     explicit_endpoint: ?[]const u8 = null,
     env_endpoint: ?[]const u8 = null,
-    probe_options: qd.ProbeOptions = .{},
+    probe_options: qd.ProbeOptions = .{ .overlays = null },
     synthetic_host: ?*const qd.HostProbe = null,
     picker: ?PickerIo = null,
     diag: ?*Diagnostic = null,

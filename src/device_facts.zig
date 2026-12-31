@@ -12,6 +12,7 @@ const builtin = @import("builtin");
 const quickdevice = @import("quickdevice");
 const qs_image_opts = @import("qs_image_opts");
 const types = @import("types.zig");
+const config = @import("config.zig");
 const hal = @import("backend/backend.zig");
 const cuda_api = @import("backend/cuda_api.zig");
 
@@ -828,12 +829,12 @@ pub fn formatBuiltInJoinKey(buf: []u8, info: *const hal.DeviceInfo) ?[]const u8 
 }
 
 /// Probes the host with its device files. A failure names the file and the key in the join message.
-fn probeWithOverlays(info: *const hal.DeviceInfo, comptime what: []const u8) Error!quickdevice.probe.HostProbe {
+pub fn probeWithOverlays(info: *const hal.DeviceInfo, comptime what: []const u8) Error!quickdevice.probe.HostProbe {
     var failed: quickdevice.probe.FailedOverlay = .{};
     defer failed.deinit(std.heap.c_allocator);
     return quickdevice.probeHostDevices(std.heap.c_allocator, .{
         .query_metal = (builtin.os.tag == .macos and info.backend == .metal),
-        .load_overlays = true,
+        .overlays = try config.overlaySources(),
         .failed_overlay = &failed,
     }) catch |err| {
         if (failed.err != null) {

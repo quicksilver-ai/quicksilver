@@ -4976,7 +4976,7 @@ test "recipes.resolveProjectBackend: bad env endpoint and overlay file name vari
             qs.recipes.resolveProjectBackend(gpa, io, .{
                 .project_dir = proj_path,
                 .env_endpoint = "bogus",
-                .probe_options = .{ .load_overlays = false, .query_metal = false },
+                .probe_options = .{ .overlays = null, .query_metal = false },
                 .diag = &diag_out,
             }),
         );
@@ -4994,7 +4994,7 @@ test "recipes.resolveProjectBackend: bad env endpoint and overlay file name vari
             error.FileNotFound,
             qs.recipes.resolveProjectBackend(gpa, io, .{
                 .project_dir = proj_path,
-                .probe_options = .{ .overlay_path = "/nope.yaml", .query_metal = false },
+                .probe_options = .{ .overlays = .{ .home = null, .env_file = "/nope.yaml" }, .query_metal = false },
                 .diag = &diag_out,
             }),
         );

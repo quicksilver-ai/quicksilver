@@ -2532,6 +2532,80 @@ test "ENV-O (#740): registry reads QUICKSILVER_BACKEND_PATH directly from config
     try std.testing.expect(std.mem.indexOf(u8, reg.lastDiscoveryError(), dir_path) != null);
 }
 
+/// The limits that a `Device` gets from this host's GPU with the current `config`.
+fn probedLimits(info: *const qs.DeviceInfo) !struct { info: qs.DeviceInfo, wired_ceiling: u64 } {
+    var host = try qs.device_facts.probeWithOverlays(info, "");
+    defer host.deinit(std.heap.c_allocator);
+    if (host.gpus.len == 0) return error.SkipZigTest;
+    var prof = try qs.device_facts.matchBuiltInProfile(std.testing.allocator, &host, host.gpus[0].id, .{});
+    defer prof.deinit(std.testing.allocator);
+    const facts = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(facts);
+    var joined = info.*;
+    facts.applyToDeviceInfo(&joined);
+    return .{ .info = joined, .wired_ceiling = facts.ledger.budgetBytes() };
+}
+
+test "device files: a low memory limit in the user file or in the environment file lowers the ledger ceiling and DeviceInfo" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    defer qs.config.resetForTest();
+    const info: qs.DeviceInfo = .{ .backend = if (@import("builtin").os.tag == .macos) .metal else .cuda };
+
+    try qs.config.setForTest(.{});
+    const hardware = try probedLimits(&info);
+    if (hardware.wired_ceiling == 0) return error.SkipZigTest;
+    const limit = hardware.wired_ceiling / 2;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.quickdevice");
+    const text = try std.fmt.allocPrint(a, "recommended_working_set_bytes: {d}\n", .{limit});
+    defer a.free(text);
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.quickdevice/device.yaml", .data = text });
+    try tmp.dir.writeFile(io, .{ .sub_path = "env.yaml", .data = text });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
+    defer a.free(home);
+    const env_file = try std.fmt.allocPrint(a, "{s}/env.yaml", .{root});
+    defer a.free(env_file);
+
+    for ([_]qs.EnvConfig{
+        (qs.EnvConfig{}).withOverride(.home, home),
+        (qs.EnvConfig{}).withOverride(.quickdevice_file, env_file),
+    }) |cfg| {
+        try qs.config.setForTest(cfg);
+        const limited = try probedLimits(&info);
+        try std.testing.expectEqual(limit, limited.wired_ceiling);
+        try std.testing.expectEqual(limit, limited.info.recommended_working_set_bytes);
+    }
+}
+
+test "device files: joinForDevice refuses a bad user file and a missing environment file, and names each" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    defer qs.config.resetForTest();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.quickdevice");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.quickdevice/device.yaml", .data = "memory_gb: 64\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
+    defer a.free(home);
+    const info: qs.DeviceInfo = .{ .backend = .cuda };
+
+    try qs.config.setForTest((qs.EnvConfig{}).withOverride(.home, home));
+    try std.testing.expectError(qs.Error.DeviceProfileMismatch, qs.device_facts.joinForDevice(&info, true, .{}));
+    try std.testing.expect(std.mem.indexOf(u8, qs.device_facts.lastJoinError(), "/home/.quickdevice/device.yaml") != null);
+    try std.testing.expect(std.mem.indexOf(u8, qs.device_facts.lastJoinError(), "memory_gb") != null);
+
+    try qs.config.setForTest((qs.EnvConfig{}).withOverride(.quickdevice_file, "/nope.yaml"));
+    try std.testing.expectError(qs.Error.DeviceProfileMismatch, qs.device_facts.joinForDevice(&info, true, .{}));
+    try std.testing.expect(std.mem.indexOf(u8, qs.device_facts.lastJoinError(), "='/nope.yaml' not found") != null);
+}
+
 test "pool: half-step sizeClassFor (4 KiB..1 GiB) & unpooled >1 GiB exactness" {
     const MiB: usize = 1024 * 1024;
     // Strictly ascending & exact self-mapping across all 37 classes.

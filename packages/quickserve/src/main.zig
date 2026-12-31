@@ -210,10 +210,10 @@ pub fn main(init: std.process.Init) !void {
                 .engine_arg = show_args.engine,
                 .engine_explicit = show_args.engine_set,
                 .env_endpoint = env_cfg.get(.endpoint),
-                .probe_options = .{
+                .probe_options = .{ .overlays = .{
                     .home = env_cfg.get(.home),
-                    .overlay_path = env_cfg.get(.quickdevice_file),
-                },
+                    .env_file = env_cfg.get(.quickdevice_file),
+                } },
                 .picker = picker_io,
                 .diag = &backend_diag,
                 .require_built_engine = false,
@@ -381,10 +381,10 @@ pub fn main(init: std.process.Init) !void {
                     .engine_arg = c.engine orelse qs.cli.DEFAULT_ENGINE,
                     .engine_explicit = c.engine != null,
                     .env_endpoint = env_cfg.get(.endpoint),
-                    .probe_options = .{
+                    .probe_options = .{ .overlays = .{
                         .home = env_cfg.get(.home),
-                        .overlay_path = env_cfg.get(.quickdevice_file),
-                    },
+                        .env_file = env_cfg.get(.quickdevice_file),
+                    } },
                     .picker = picker_io,
                     .diag = &backend_diag,
                 }) catch |err| {
@@ -534,10 +534,10 @@ pub fn main(init: std.process.Init) !void {
                 .engine_arg = parsed.engine,
                 .engine_explicit = parsed.engine_set,
                 .env_endpoint = env_cfg.get(.endpoint),
-                .probe_options = .{
+                .probe_options = .{ .overlays = .{
                     .home = env_cfg.get(.home),
-                    .overlay_path = env_cfg.get(.quickdevice_file),
-                },
+                    .env_file = env_cfg.get(.quickdevice_file),
+                } },
                 .picker = picker_io,
                 .diag = &backend_diag,
             }) catch |err| {

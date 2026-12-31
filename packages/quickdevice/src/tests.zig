@@ -301,7 +301,7 @@ test "quickdevice.probe: Linux /proc + AMD KFD RDNA4 parsers, catalog lookup, an
     try std.testing.expectEqualStrings("nvidia-rtx-pro-6000", rtx6000_pci.device_id);
 
     // Live headless host probe (no Metal GPU call, no overlays).
-    var host = try qd.probeHost(alloc, .{ .query_metal = false, .load_overlays = false });
+    var host = try qd.probeHost(alloc, .{ .query_metal = false, .overlays = null });
     defer host.deinit(alloc);
     try std.testing.expectEqual(@as(u32, 1), host.schema_version);
     try std.testing.expect(host.hasEndpoint("cpu"));
@@ -1209,7 +1209,7 @@ test "T3.8a all Origin variants are recorded on profiles and emitted in JSON" {
     try std.testing.expect(std.mem.indexOf(u8, json_declared, "\"gpu_family\":\"declared\"") != null);
 
     // probeHost with no overlays and no Metal stamps the probed host fields with `.host`.
-    var host = try qd.probeHost(a, .{ .query_metal = false, .load_overlays = false });
+    var host = try qd.probeHost(a, .{ .query_metal = false, .overlays = null });
     defer host.deinit(a);
     if (host.arch != .unknown) try std.testing.expect(host.provenance.arch == .host);
     if (host.os != .unknown) try std.testing.expect(host.provenance.os == .host);
@@ -1318,7 +1318,7 @@ test "T3.8a probeHost marks values from an explicit overlay with the explicit or
 
     var prof = try qd.probeHost(a, .{
         .query_metal = false,
-        .load_overlays = false,
+        .overlays = null,
         .explicit_overlay_path = overlay_path,
     });
     defer prof.deinit(a);
@@ -2515,13 +2515,12 @@ test "c_abi last_error: qs_device_probe clears on success and qs_device_load_fil
     // Explicit overlay and env overlay failure checks pass ProbeOptions directly (zero setenv).
     try std.testing.expectError(error.FileNotFound, qd.probeHost(std.testing.allocator, .{
         .query_metal = false,
-        .load_overlays = false,
+        .overlays = null,
         .explicit_overlay_path = missing,
     }));
     try std.testing.expectError(error.FileNotFound, qd.probeHost(std.testing.allocator, .{
         .query_metal = false,
-        .load_overlays = true,
-        .overlay_path = missing,
+        .overlays = .{ .home = null, .env_file = missing },
     }));
 
     // Whitespace-padded QUICKDEVICE_FILE env overlay path is trimmed before opening (#740).
@@ -2532,8 +2531,7 @@ test "c_abi last_error: qs_device_probe clears on success and qs_device_load_fil
     defer std.testing.allocator.free(padded_overlay);
     var trimmed_prof = try qd.probeHost(std.testing.allocator, .{
         .query_metal = false,
-        .load_overlays = true,
-        .overlay_path = padded_overlay,
+        .overlays = .{ .home = null, .env_file = padded_overlay },
     });
     defer trimmed_prof.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("Trimmed Env Host", trimmed_prof.name);
@@ -3966,7 +3964,7 @@ test "#415 (Guard Test 7): checkPresence and serializeYaml refuse inconsistent l
 
 test "#415 (Guard Test 9): probeHost without metal or overlays satisfies checkPresence cleanly" {
     const a = std.testing.allocator;
-    var host = try qd.probeHost(a, .{ .query_metal = false, .load_overlays = false });
+    var host = try qd.probeHost(a, .{ .query_metal = false, .overlays = null });
     defer host.deinit(a);
     try host.checkPresence();
     const y = try qd.serializeYaml(a, &host);
@@ -6836,7 +6834,7 @@ test "resolveDevice (#1817): bad env endpoint and overlay path populate choice_o
         var failed_ov: qd.probe.FailedOverlay = .{};
         defer failed_ov.deinit(a);
         try std.testing.expectError(error.FileNotFound, qd.probe.probeHostDevices(a, .{
-            .overlay_path = "/nope.yaml",
+            .overlays = .{ .home = null, .env_file = "/nope.yaml" },
             .query_metal = false,
             .failed_overlay = &failed_ov,
         }));
@@ -6848,7 +6846,7 @@ test "resolveDevice (#1817): bad env endpoint and overlay path populate choice_o
         var prompt: qd.BackendChoicePrompt = .{};
         defer prompt.deinit(a);
         try std.testing.expectError(error.FileNotFound, qd.resolveDevice(a, io, .{
-            .probe_options = .{ .overlay_path = "/nope.yaml", .query_metal = false },
+            .probe_options = .{ .overlays = .{ .home = null, .env_file = "/nope.yaml" }, .query_metal = false },
         }, &prompt));
         try std.testing.expect(std.mem.indexOf(u8, prompt.message, qd.devmatch.quickdevice_file_env_name) != null);
         try std.testing.expect(std.mem.indexOf(u8, prompt.message, "/nope.yaml") != null);
@@ -6858,7 +6856,7 @@ test "resolveDevice (#1817): bad env endpoint and overlay path populate choice_o
         var prompt: qd.BackendChoicePrompt = .{};
         defer prompt.deinit(a);
         try std.testing.expectError(error.ProjectOverlayNotCompleteProfile, qd.resolveDevice(a, io, .{
-            .probe_options = .{ .overlay_path = "/tmp/quickdevice.yaml", .query_metal = false },
+            .probe_options = .{ .overlays = .{ .home = null, .env_file = "/tmp/quickdevice.yaml" }, .query_metal = false },
         }, &prompt));
         try std.testing.expect(std.mem.indexOf(u8, prompt.message, qd.devmatch.quickdevice_file_env_name) != null);
         try std.testing.expect(std.mem.indexOf(u8, prompt.message, "/tmp/quickdevice.yaml") != null);
@@ -6906,8 +6904,7 @@ test "#2021: a key that is not read is refused in each overlay file, and the mes
             const is_env = std.mem.eql(u8, file.sub_path, "env.yaml");
             if (qd.resolveDevice(a, io, .{ .probe_options = .{
                 .query_metal = false,
-                .home = home,
-                .overlay_path = if (is_env) env_file else null,
+                .overlays = .{ .home = home, .env_file = if (is_env) env_file else null },
             } }, &prompt)) |res| {
                 var r = res;
                 r.deinit(a);
