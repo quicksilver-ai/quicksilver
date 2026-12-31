@@ -2373,6 +2373,13 @@ pub fn treeMode(mode: u32, is_dir: bool, use: TreeModeUse) u32 {
     };
 }
 
+/// The bits that the digest covers for a file or folder that git or a download makes under `umask`. Only
+/// whether the owner can execute it comes from the package.
+pub fn freshTreeMode(mode: u32, is_dir: bool, umask: u32) u32 {
+    const all: u32 = if (is_dir or mode & 0o100 != 0) 0o777 else 0o666;
+    return treeMode(all & ~umask, is_dir, .digest);
+}
+
 fn cloneOrCopyFileAt(
     src_dir_fd: Fd,
     dst_dir_fd: Fd,

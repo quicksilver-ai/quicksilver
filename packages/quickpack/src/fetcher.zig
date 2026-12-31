@@ -1273,6 +1273,11 @@ pub const InstallOptions = struct {
     clone_mode_reported: ?*?fsopen.CloneMode = null,
     /// Internal: built entries to refresh in `store/built/` after releasing `LOCK_SH` (`--rebuild`).
     rebuilt_refreshes: ?*std.ArrayListUnmanaged(RebuiltRefresh) = null,
+    /// Internal: nothing confirms the lock, so its digests do not choose files. `compareWithLock` compares them
+    /// with the files of the commit.
+    compare_lock: ?*ComparedFiles = null,
+    /// Internal: with `compare_lock`, the locked digest of the files before patches.
+    compare_source_sha256: ?[64]u8 = null,
     /// Internal: locked `prepared_sha256` from snapshot for pre-fetch `store/src/` lookup.
     locked_prepared_sha256: ?[64]u8 = null,
     /// Internal: locked `source_sha256` from snapshot paired with `locked_prepared_sha256`.
@@ -1640,20 +1645,45 @@ fn parallelHashWorker(ctx: *ParallelHashCtx) void {
 /// identical to the path-based walk: rel, kind, mode (`fsopen.treeMode`), content hash or
 /// link text.
 pub fn hashTreeFd(allocator: Allocator, root_fd: std.posix.fd_t) FetchError![64]u8 {
-    return hashTreeFdMode(allocator, root_fd, false, PARALLEL_HASH_MIN_BYTES);
+    return hashTreeFdMode(allocator, root_fd, .{ .as_is = .digest }, PARALLEL_HASH_MIN_BYTES);
 }
 
 /// Variant of `hashTreeFd` for immutable read-only shared-store entries (`0o444`/`0o555`)
 /// that restores owner-write (`0o200`) when computing the canonical `sha256-tree-v2` digest
 /// so verified read-only store trees match writable materialized project trees bit-for-bit.
 pub fn hashTreeFdRestoreOwnerWrite(allocator: Allocator, root_fd: std.posix.fd_t) FetchError![64]u8 {
-    return hashTreeFdMode(allocator, root_fd, true, PARALLEL_HASH_MIN_BYTES);
+    return hashTreeFdMode(allocator, root_fd, .{ .as_is = .digest_of_stored }, PARALLEL_HASH_MIN_BYTES);
 }
+
+/// Whether the tree has the digest `want` when the same files are fetched under another usual umask. The
+/// umask 002 gives the digest of 022, because no digest covers group-write.
+fn fitsUnderOtherUmask(allocator: Allocator, tree: []const u8, want: *const [64]u8) FetchError!bool {
+    var dir = store.Dir.openPath(allocator, tree) catch |err| return hashMapErr(err);
+    defer dir.close();
+    for ([_]u32{ 0o022, 0o027, 0o077 }) |umask| {
+        const digest = try hashTreeFdMode(allocator, dir.fd, .{ .under_umask = umask }, PARALLEL_HASH_MIN_BYTES);
+        if (std.mem.eql(u8, &digest, want)) return true;
+    }
+    return false;
+}
+
+/// Which permission bits a digest covers.
+const HashedModes = union(enum) {
+    as_is: fsopen.TreeModeUse,
+    under_umask: u32,
+
+    fn of(self: HashedModes, mode: u32, is_dir: bool) u32 {
+        return switch (self) {
+            .as_is => |use| fsopen.treeMode(mode, is_dir, use),
+            .under_umask => |umask| fsopen.freshTreeMode(mode, is_dir, umask),
+        };
+    }
+};
 
 fn hashTreeFdMode(
     allocator: Allocator,
     root_fd: std.posix.fd_t,
-    restore_owner_write: bool,
+    modes: HashedModes,
     parallel_min_bytes: u64,
 ) FetchError![64]u8 {
     var entries: std.ArrayListUnmanaged(TreeEntry) = .empty;
@@ -1739,7 +1769,6 @@ fn hashTreeFdMode(
         }
     }
 
-    const mode_use: fsopen.TreeModeUse = if (restore_owner_write) .digest_of_stored else .digest;
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     var file_cursor: usize = 0;
     for (entries.items) |entry| {
@@ -1751,7 +1780,7 @@ fn hashTreeFdMode(
                     break :blk r;
                 } else try hashRelFile(allocator, root_fd, entry.rel);
                 // The mode is the one fstat gives on the opened fd.
-                const norm_mode = fsopen.treeMode(rf.mode, false, mode_use);
+                const norm_mode = modes.of(rf.mode, false);
                 var mbuf: [16]u8 = undefined;
                 const mstr = std.fmt.bufPrint(&mbuf, "{o}", .{norm_mode}) catch unreachable;
                 h.update("F\x00");
@@ -1772,7 +1801,7 @@ fn hashTreeFdMode(
                 h.update("\n");
             },
             .dir => {
-                const norm_mode = fsopen.treeMode(entry.mode, true, mode_use);
+                const norm_mode = modes.of(entry.mode, true);
                 var mbuf: [16]u8 = undefined;
                 const mstr = std.fmt.bufPrint(&mbuf, "{o}", .{norm_mode}) catch unreachable;
                 h.update("D\x00");
@@ -5610,7 +5639,7 @@ pub fn installDepWithOptions(
                             if (options.allow_resolution or options.locked_tag != null or options.locked_archive_sha256 != null) {
                                 resolved_tag = try allocator.dupe(u8, sel.tag);
                                 // A replay without a locked entry has new patches, so the locked kind may be wrong.
-                                if (options.allow_resolution or options.locked_entry == null) {
+                                if (options.allow_resolution or (options.locked_entry == null and options.compare_lock == null)) {
                                     // Derive `archive_kind` purely from lock policy (`--from-source` or
                                     // manifest patches/adapter), NEVER from whether this machine happened
                                     // to match a prebuilt, so locks written on Device A and Device C are
@@ -5894,6 +5923,10 @@ pub fn installDepWithOptions(
     // Verify SHA-256 BEFORE executing any `build_cmd` or wiring `.dylib`/`.so` plugins!
     // URL downloads have already been checked against their raw bytes.
     const pre_digest = computed_pre_digest orelse try sha256Path(allocator, install_rel);
+    if (options.compare_lock) |compared| if (options.compare_source_sha256) |*locked| {
+        if (!std.mem.eql(u8, locked, &pre_digest) and try fitsUnderOtherUmask(allocator, install_rel, locked))
+            try compared.other_umask.append(compared.allocator, pre_digest);
+    };
     if (dep.sha256) |expected| {
         const expected_hex = if (std.mem.startsWith(u8, expected, manifest.TREE_DIGEST_PREFIX))
             expected[manifest.TREE_DIGEST_PREFIX.len..]
@@ -7696,6 +7729,7 @@ const GraphResolver = struct {
             .declared_by_package = declared_by_package,
             .bound = bound,
             .publishers = self.knownPublishers(),
+            .compare_lock = self.options.compare_lock,
             .allow_update = self.options.allow_update,
             .allow_resolution = self.options.allow_resolution and self.options.expected_fingerprint == null,
             .expected_fingerprint = self.options.expected_fingerprint,
@@ -8005,6 +8039,7 @@ const GraphResolver = struct {
         var locked_archive_kind: ?manifest.ArchiveKind = null;
         var locked_archive_sha: ?[]const u8 = null;
         var locked_built: ?bool = null;
+        var compare_source: ?[64]u8 = null;
         // If the patches changed, only the release of the locked commit still holds: its tag and archive.
         const same_patches = std.mem.eql(u8, commit_id, base_id);
         const locked_key = manifest.slotKeyDigest(commit_id, bound.commit);
@@ -8016,6 +8051,18 @@ const GraphResolver = struct {
                 locked_tag = se.tag;
                 locked_archive_sha = se.archive_sha256;
                 if (!same_patches) break;
+                if (self.options.compare_lock != null) {
+                    // Which archive the user chose. `matchesLockedArchive` compares its digest.
+                    locked_archive_name = se.archive_name;
+                    locked_archive_kind = se.archive_kind;
+                    if (lockedSourceDigest(se)) |digest| {
+                        if (std.mem.startsWith(u8, digest, manifest.TREE_DIGEST_PREFIX)) {
+                            const hex = digest[manifest.TREE_DIGEST_PREFIX.len..];
+                            if (manifest.validDigest(hex)) compare_source = hex[0..64].*;
+                        }
+                    }
+                    break;
+                }
                 if (se.prepared_sha256) |pstr| {
                     if (std.mem.startsWith(u8, pstr, manifest.TREE_DIGEST_PREFIX)) {
                         const hex = pstr[manifest.TREE_DIGEST_PREFIX.len..];
@@ -8088,6 +8135,7 @@ const GraphResolver = struct {
                 var options = self.cacheFetchOptions(&bound, cache_root, slot_key_hex, key, is_transitive);
                 options.reuse_builds = reuse_builds;
                 options.stage_receipt = &self.walk_cache_receipt.?;
+                options.compare_source_sha256 = compare_source;
                 options.locked_prepared_sha256 = locked_prep;
                 options.locked_source_sha256 = locked_src;
                 options.locked_entry = locked_entry;
@@ -8204,6 +8252,8 @@ const GraphResolver = struct {
                     .stage_receipt = self.options.stage_receipt,
                     .clone_mode_reported = self.options.clone_mode_reported,
                     .rebuilt_refreshes = self.options.rebuilt_refreshes,
+                    .compare_lock = self.options.compare_lock,
+                    .compare_source_sha256 = compare_source,
                     .locked_prepared_sha256 = locked_prep,
                     .locked_source_sha256 = locked_src,
                     .locked_entry = locked_entry,
@@ -11225,6 +11275,90 @@ fn keptEntriesProven(
     return try @import("resolution.zig").proveSection(a, io, sec, &m, ".", tool_env) != .none;
 }
 
+/// What the walk found while it compared files with a lock that nothing confirms. `allocator` is an arena.
+pub const ComparedFiles = struct {
+    allocator: Allocator,
+    /// Digests of fetched files that fit the lock except for the umask of the person who wrote it.
+    other_umask: std.ArrayListUnmanaged([64]u8) = .empty,
+
+    fn onlyUmaskDiffers(self: *const ComparedFiles, digest: []const u8) bool {
+        for (self.other_umask.items) |*hex| if (std.mem.endsWith(u8, digest, hex)) return true;
+        return false;
+    }
+};
+
+/// The digest of the files at the commit of `e`, before patches. Null if the entry does not hold it.
+fn lockedSourceDigest(e: *const manifest.LockEntry) ?[]const u8 {
+    if (e.source_sha256) |digest| return digest;
+    return if (e.patches.items.len == 0 and e.adapter == null) e.prepared_sha256 else null;
+}
+
+fn refuseLockedCommit(name: []const u8, commit: []const u8, why: []const u8) error{LockedCommitMismatch} {
+    std.debug.print("qpk: {s}: the commit {s} of '{s}' does not fit {s}; restore {s}, for example from Git, or take a new version with {f}\n", .{
+        manifest.LOCK_FILE, commit, name, why, manifest.LOCK_FILE, process_scope.here(&.{.{ .id = .update, .args = &.{name} }}),
+    });
+    return error.LockedCommitMismatch;
+}
+
+/// Compares the entries `now`, which a full walk derived, with the section `was` that nothing confirms. A tag
+/// must still name the locked commit. Without a tag or a full commit in the request, only the digest of the
+/// files can show that somebody changed the commit. False: something could not be compared. `a` is an arena,
+/// and `git` belongs to `gpa`.
+fn compareWithLock(
+    a: Allocator,
+    gpa: Allocator,
+    io: std.Io,
+    was: *const manifest.LockSection,
+    now: []const manifest.LockEntry,
+    compared: *const ComparedFiles,
+    git: *GitListingCache,
+    tool_env: tools.EnvLookup,
+) !bool {
+    var all = true;
+    for (now) |*e| {
+        if (e.source == .path or e.source == .url) continue;
+        const old = was.findEntry(e.name) orelse continue;
+        const commit = e.commit orelse continue;
+        // The walk took another commit, so nothing of the old entry is in use.
+        if (!std.ascii.eqlIgnoreCase(old.commit orelse continue, commit)) continue;
+
+        var confirmed = false;
+        for (e.edges.items) |*edge| {
+            if (edge.revRef()) |rev| confirmed = confirmed or std.ascii.eqlIgnoreCase(rev, commit);
+            const tag = edge.tag orelse continue;
+            const url = if (std.mem.startsWith(u8, e.resolved, "git+")) e.resolved["git+".len..] else e.resolved;
+            const ref = try std.fmt.allocPrint(a, "refs/tags/{s}", .{tag});
+            const listing = git.getOrFetch(gpa, io, url, tool_env) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                std.debug.print("qpk: could not compare the commit of '{s}' with its tag {s} ({s})\n", .{ e.name, tag, @errorName(err) });
+                all = false;
+                continue;
+            };
+            // A tag that is gone confirms nothing, but it does not show a wrong commit either.
+            var named = resolveGitRefFromListing(a, listing, ref, e.name, url) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                all = false;
+                continue;
+            };
+            defer named.deinit(a);
+            if (!std.ascii.eqlIgnoreCase(named.expected.slice(), commit)) return refuseLockedCommit(e.name, commit, "its tag");
+            confirmed = true;
+        }
+
+        const locked = lockedSourceDigest(old);
+        const derived = lockedSourceDigest(e);
+        if (locked != null and derived != null and std.mem.eql(u8, locked.?, derived.?)) continue;
+        if (derived != null and compared.onlyUmaskDiffers(derived.?)) {
+            std.debug.print("qpk: '{s}' has the files that {s} names, but the lock was written under another umask; qpk writes the new digest\n", .{ e.name, manifest.LOCK_FILE });
+        } else if (confirmed) {
+            std.debug.print("qpk: '{s}' has another digest than in {s}; its commit is right, so qpk writes the new one\n", .{ e.name, manifest.LOCK_FILE });
+        } else if (locked != null and derived != null) {
+            return refuseLockedCommit(e.name, commit, "the digest of its files");
+        } else all = false;
+    }
+    return all;
+}
+
 pub fn installTransactional(
     allocator: Allocator,
     io: std.Io,
@@ -11288,8 +11422,11 @@ pub fn installTransactional(
 
     // A command that names packages keeps the other entries as they are, also when it has to walk them.
     const keeps_entries = filter.len != 0 or options.remove_root != null or options.install_weight != null or options.remove_weight != null;
-    const may_seal = !keeps_entries or options.expected_fingerprint != null or options.request != null or
+    const proven = options.expected_fingerprint != null or options.request != null or
         try keptEntriesProven(a, io, gen, lf, prior_sec_opt, options.tool_env);
+    var may_seal = !keeps_entries or proven;
+    // Every other command walks all entries, so it can compare those that nothing confirms.
+    const compare_lock = !keeps_entries and !proven and !lf.isLegacy() and !lf.v4_lock;
 
     var working_lock = manifest.Lockfile.init(allocator);
     defer working_lock.deinit();
@@ -11407,6 +11544,8 @@ pub fn installTransactional(
     var any_ran_build_flag = false;
     var opts = options;
     opts.store_root = stage;
+    var compared: ComparedFiles = .{ .allocator = a };
+    if (compare_lock) opts.compare_lock = &compared;
     opts.hf_partial_dir = HF_PARTIAL_ROOT;
     // The name makes a later run remove what a child of a build leaves here (`sweepTrash`).
     opts.build_dir = try std.fmt.allocPrint(a, "{s}/.trash-build-{s}", .{ HISTORY_DIR, try activation.finishedName(a, slot) });
@@ -11531,6 +11670,10 @@ pub fn installTransactional(
         }
         return count;
     }
+
+    if (compare_lock) if (prior_sec_opt) |was| {
+        may_seal = try compareWithLock(a, allocator, io, was, working_lock.entries.items, &compared, opts.git_listings.?, options.tool_env);
+    };
 
     // Promote `no_build` -> `build` BEFORE receipt pruning whenever a full default-build
     // `qpk install` executed at least one build (#1271), and stamp root edges with `"build"`.
@@ -14275,7 +14418,7 @@ test "error-path: hashTreeFdRestoreOwnerWrite" {
     const runs = try qsgate.run(struct {
         fn runHash(a: Allocator, fd: fsopen.Fd) !void {
             _ = try hashTreeFdRestoreOwnerWrite(a, fd);
-            _ = try hashTreeFdMode(a, fd, true, 0);
+            _ = try hashTreeFdMode(a, fd, .{ .as_is = .digest_of_stored }, 0);
         }
     }.runHash, .{dir.fd});
     try std.testing.expect(runs >= 1);
@@ -14325,14 +14468,14 @@ test "quickpack.fetcher: hashTreeFdMode parallel parity and worker read-error pr
     defer dir.close();
 
     // 1. Bit-identical sha256-tree-v2 between serial and parallel paths for both modes.
-    const serial_rw = try hashTreeFdMode(gpa, dir.fd, false, std.math.maxInt(u64));
-    const parallel_rw = try hashTreeFdMode(gpa, dir.fd, false, PARALLEL_HASH_MIN_BYTES);
+    const serial_rw = try hashTreeFdMode(gpa, dir.fd, .{ .as_is = .digest }, std.math.maxInt(u64));
+    const parallel_rw = try hashTreeFdMode(gpa, dir.fd, .{ .as_is = .digest }, PARALLEL_HASH_MIN_BYTES);
     const public_rw = try hashTreeFd(gpa, dir.fd);
     try std.testing.expectEqualStrings(&serial_rw, &parallel_rw);
     try std.testing.expectEqualStrings(&serial_rw, &public_rw);
 
-    const serial_ro = try hashTreeFdMode(gpa, dir.fd, true, std.math.maxInt(u64));
-    const parallel_ro = try hashTreeFdMode(gpa, dir.fd, true, PARALLEL_HASH_MIN_BYTES);
+    const serial_ro = try hashTreeFdMode(gpa, dir.fd, .{ .as_is = .digest_of_stored }, std.math.maxInt(u64));
+    const parallel_ro = try hashTreeFdMode(gpa, dir.fd, .{ .as_is = .digest_of_stored }, PARALLEL_HASH_MIN_BYTES);
     const public_ro = try hashTreeFdRestoreOwnerWrite(gpa, dir.fd);
     try std.testing.expectEqualStrings(&serial_ro, &parallel_ro);
     try std.testing.expectEqualStrings(&serial_ro, &public_ro);
@@ -14341,8 +14484,8 @@ test "quickpack.fetcher: hashTreeFdMode parallel parity and worker read-error pr
     if (std.c.geteuid() != 0) {
         try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(c_path_z.ptr, 0o000));
         defer _ = std.c.chmod(c_path_z.ptr, 0o600);
-        try std.testing.expectError(FetchError.IoFailed, hashTreeFdMode(gpa, dir.fd, false, 0));
-        try std.testing.expectError(FetchError.IoFailed, hashTreeFdMode(gpa, dir.fd, true, PARALLEL_HASH_MIN_BYTES));
+        try std.testing.expectError(FetchError.IoFailed, hashTreeFdMode(gpa, dir.fd, .{ .as_is = .digest }, 0));
+        try std.testing.expectError(FetchError.IoFailed, hashTreeFdMode(gpa, dir.fd, .{ .as_is = .digest_of_stored }, PARALLEL_HASH_MIN_BYTES));
     }
 }
 

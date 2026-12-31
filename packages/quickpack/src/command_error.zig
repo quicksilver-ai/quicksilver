@@ -208,6 +208,11 @@ const rows = [_]Row{
         .next = &.{ .{ .id = .lock }, .{ .id = .install } },
     },
     .{
+        .names = &.{"LockedCommitMismatch"},
+        .what = "quickpack.lock names a commit that its package does not have under that tag or with those files",
+        .tip = "somebody changed the lock by hand, or a merge mixed two locks",
+    },
+    .{
         .names = &.{"NoSectionForBackend"},
         .what = "quickpack.lock does not cover this kind of computer",
         .next = &.{ .{ .id = .lock }, .{ .id = .install } },
