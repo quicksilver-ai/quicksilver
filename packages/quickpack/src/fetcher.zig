@@ -11293,6 +11293,20 @@ fn lockedSourceDigest(e: *const manifest.LockEntry) ?[]const u8 {
     return if (e.patches.items.len == 0 and e.adapter == null) e.prepared_sha256 else null;
 }
 
+/// Names a field of the lock that somebody edited. The request is the same, so quickpack.yaml did not change it.
+fn noteReplacedField(old: *const manifest.LockEntry, e: *const manifest.LockEntry) void {
+    if (!optStrEql(old.base_identity_sha256, e.base_identity_sha256)) return;
+    const field = if (!std.mem.eql(u8, old.resolved, e.resolved))
+        "resolved"
+    else if (!optStrEql(old.subdir, e.subdir))
+        "subdir"
+    else if (!optStrEql(old.adapter, e.adapter))
+        "adapter"
+    else
+        return;
+    std.debug.print("qpk: {s}: `{s}` of '{s}' was not what qpk derives, so qpk writes the right value\n", .{ manifest.LOCK_FILE, field, e.name });
+}
+
 fn refuseLockedCommit(name: []const u8, commit: []const u8, why: []const u8) error{LockedCommitMismatch} {
     std.debug.print("qpk: {s}: the commit {s} of '{s}' does not fit {s}; restore {s}, for example from Git, or take a new version with {f}\n", .{
         manifest.LOCK_FILE, commit, name, why, manifest.LOCK_FILE, process_scope.here(&.{.{ .id = .update, .args = &.{name} }}),
@@ -11321,6 +11335,7 @@ fn compareWithLock(
         const commit = e.commit orelse continue;
         // The walk took another commit, so nothing of the old entry is in use.
         if (!std.ascii.eqlIgnoreCase(old.commit orelse continue, commit)) continue;
+        noteReplacedField(old, e);
 
         var confirmed = false;
         for (e.edges.items) |*edge| {
@@ -11426,7 +11441,7 @@ pub fn installTransactional(
         try keptEntriesProven(a, io, gen, lf, prior_sec_opt, options.tool_env);
     var may_seal = !keeps_entries or proven;
     // Every other command walks all entries, so it can compare those that nothing confirms.
-    const compare_lock = !keeps_entries and !proven and !lf.isLegacy() and !lf.v4_lock;
+    const compare_lock = !keeps_entries and !proven and !lf.isLegacy();
 
     var working_lock = manifest.Lockfile.init(allocator);
     defer working_lock.deinit();
@@ -15485,6 +15500,81 @@ test "error-path: keptEntriesProven, unsealAfterRollback" {
             try std.testing.expect(lf.sections.items[0].resolution == null);
         }
     }.body, .{io});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: compareWithLock, fitsUnderOtherUmask" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "tree");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tree/data", .data = "x\n" });
+    const tree = try tmp.dir.realPathFileAlloc(io, "tree", gpa);
+    defer gpa.free(tree);
+
+    const runs = try @import("qsgate").run(struct {
+        const commit = "abababababababababababababababababababab";
+        const locked = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const derived = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const url = "https://fixture.local/dep.git";
+
+        fn section(a: Allocator, digest: []const u8, want: []const u8, tag: ?[]const u8) !manifest.LockSection {
+            var sec = try manifest.LockSection.initCopy(a, "cpu/macos/arm64", "cpu", "macos", "arm64");
+            try sec.entries.append(a, .{
+                .name = try a.dupe(u8, "dep"),
+                .kind = .lib,
+                .source = .git,
+                .resolved = try a.dupe(u8, "git+" ++ url),
+                .commit = try a.dupe(u8, commit),
+                .sha256 = try a.dupe(u8, digest),
+                .prepared_sha256 = try std.fmt.allocPrint(a, "{s}{s}", .{ manifest.TREE_DIGEST_PREFIX, digest }),
+            });
+            try sec.entries.items[0].addEdge(a, .{
+                .from = try a.dupe(u8, "root:app"),
+                .want = try a.dupe(u8, want),
+                .tag = if (tag) |t| try a.dupe(u8, t) else null,
+            });
+            return sec;
+        }
+
+        fn body(alloc: Allocator, io_h: std.Io, dir: []const u8) !void {
+            var arena: std.heap.ArenaAllocator = .init(alloc);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var git: GitListingCache = .{};
+            defer git.deinit(alloc);
+            {
+                const key = try alloc.dupe(u8, url);
+                errdefer alloc.free(key);
+                const text = try alloc.dupe(u8, commit ++ "\trefs/tags/v1.0.0\n1111111111111111111111111111111111111111\trefs/tags/v2.0.0\n");
+                errdefer alloc.free(text);
+                try git.entries.put(alloc, key, text);
+            }
+            const Row = struct { digest: []const u8 = locked, want: []const u8 = "rev:main", tag: ?[]const u8 = null, umask: bool = false, gives: error{LockedCommitMismatch}!bool = true };
+            for ([_]Row{
+                .{},
+                .{ .digest = derived, .gives = error.LockedCommitMismatch },
+                .{ .digest = derived, .umask = true },
+                .{ .digest = derived, .want = "rev:" ++ commit },
+                .{ .digest = derived, .want = "^1.0.0", .tag = "v1.0.0" },
+                .{ .want = "^2.0.0", .tag = "v2.0.0", .gives = error.LockedCommitMismatch },
+                // The tag is gone.
+                .{ .want = "^3.0.0", .tag = "v3.0.0", .gives = false },
+            }) |row| {
+                const was = try section(a, locked, row.want, row.tag);
+                const now = try section(a, row.digest, row.want, row.tag);
+                var compared: ComparedFiles = .{ .allocator = a };
+                if (row.umask) try compared.other_umask.append(a, derived.*);
+                const got: anyerror!bool = compareWithLock(a, alloc, io_h, &was, now.entries.items, &compared, &git, .{});
+                if (got) |_| {} else |err| if (err == error.OutOfMemory) return err;
+                try std.testing.expectEqual(@as(anyerror!bool, row.gives), got);
+            }
+            const own = try sha256Path(alloc, dir);
+            try std.testing.expect(try fitsUnderOtherUmask(alloc, dir, &own));
+            try std.testing.expect(!try fitsUnderOtherUmask(alloc, dir, locked));
+        }
+    }.body, .{ io, tree });
     try std.testing.expect(runs >= 2);
 }
 
