@@ -2329,6 +2329,9 @@ pub const CloneOptions = struct {
     force_copy_fallback: bool = false,
     /// When true, recreates relative symlinks verbatim via `symlinkat` (still refusing absolute targets).
     preserve_relative_symlinks: bool = false,
+    /// The modes of the copies. `.digest` keeps the digest of an installed package, which may hold
+    /// read-only files and folders.
+    mode_use: TreeModeUse = .copy,
 };
 
 fn copyFileHandleStream(src_fd: Fd, dst_fd: Fd) Error!void {
@@ -2377,12 +2380,12 @@ fn cloneOrCopyFileAt(
     src_mode: u32,
     opts: CloneOptions,
 ) Error!CloneMode {
-    const writable_mode = treeMode(src_mode, false, .copy);
+    const dst_mode = treeMode(src_mode, false, opts.mode_use);
 
     if (!opts.force_copy_fallback and builtin.os.tag == .macos) {
         const rc = darwin_sys.clonefileat(src_dir_fd, name_z.ptr, dst_dir_fd, name_z.ptr, darwin_sys.CLONE_NOFOLLOW);
         if (rc == 0) {
-            const ch_rc = c_sys.fchmodat(dst_dir_fd, name_z.ptr, @intCast(writable_mode), std.c.AT.SYMLINK_NOFOLLOW);
+            const ch_rc = c_sys.fchmodat(dst_dir_fd, name_z.ptr, @intCast(dst_mode), std.c.AT.SYMLINK_NOFOLLOW);
             if (ch_rc != 0) return mapErrno(std.posix.errno(ch_rc));
             return .clonefile;
         }
@@ -2411,7 +2414,7 @@ fn cloneOrCopyFileAt(
         .EXCL = true,
         .NOFOLLOW = true,
         .CLOEXEC = true,
-    }, @intCast(writable_mode));
+    }, @intCast(dst_mode));
     defer _ = std.c.close(dst_fd);
 
     if (!opts.force_copy_fallback and builtin.os.tag == .linux) {
@@ -2420,7 +2423,7 @@ fn cloneOrCopyFileAt(
         const ioctl_rc = std.os.linux.syscall3(.ioctl, dst_u, LINUX_FICLONE, src_u);
         const e = std.os.linux.errno(ioctl_rc);
         if (e == .SUCCESS) {
-            try chmodFd(dst_fd, writable_mode);
+            try chmodFd(dst_fd, dst_mode);
             return .ficlone;
         }
         switch (e) {
@@ -2430,7 +2433,7 @@ fn cloneOrCopyFileAt(
     }
 
     try copyFileHandleStream(src_fd, dst_fd);
-    try chmodFd(dst_fd, writable_mode);
+    try chmodFd(dst_fd, dst_mode);
     return .copy;
 }
 
@@ -2451,15 +2454,15 @@ fn cloneOrCopyTreeRec(
         defer allocator.free(name_z);
         switch (ent.kind) {
             .directory => {
-                const dir_mode = treeMode(ent.stat.mode, true, .copy);
-                const mk_rc = c_sys.mkdirat(dst_dir_fd, name_z.ptr, @intCast(dir_mode));
+                const mk_rc = c_sys.mkdirat(dst_dir_fd, name_z.ptr, 0o700);
                 if (mk_rc != 0) return mapErrno(std.posix.errno(mk_rc));
                 const sub_src = std.posix.openatZ(src_dir_fd, name_z.ptr, DIR_NOFOLLOW_FLAGS, 0) catch |err| return mapPosixOpenErr(err);
                 defer _ = std.c.close(sub_src);
                 const sub_dst = std.posix.openatZ(dst_dir_fd, name_z.ptr, DIR_NOFOLLOW_FLAGS, 0) catch |err| return mapPosixOpenErr(err);
                 defer _ = std.c.close(sub_dst);
-                try chmodFd(sub_dst, dir_mode);
                 try cloneOrCopyTreeRec(allocator, sub_src, sub_dst, opts, depth + 1, used_mode);
+                // Last: a read-only folder takes no new entries.
+                try chmodFd(sub_dst, treeMode(ent.stat.mode, true, opts.mode_use));
             },
             .file => {
                 const m = try cloneOrCopyFileAt(src_dir_fd, dst_dir_fd, name_z, ent.stat.mode, opts);
@@ -2489,7 +2492,7 @@ fn cloneOrCopyTreeRec(
 /// absolute symlinks; by default refuses all symlinks, or recreates relative symlinks verbatim
 /// when `opts.preserve_relative_symlinks` is true (callers verify tree containment separately
 /// via `admitTree`, `checkNoEscapingSymlinksRec`, and digest checks). Destination files and
-/// directories get the mode that `treeMode` gives for `.copy`.
+/// directories get the mode that `treeMode` gives for `opts.mode_use`.
 pub fn cloneOrCopyTreeAt(
     allocator: Allocator,
     src_dir_fd: Fd,

@@ -98,6 +98,7 @@ pub const FetchError = error{
     StoreMiss,
     InvalidReceipt,
     ResolutionDrift,
+    NoSpace,
     IoFailed,
     OutOfMemory,
 };
@@ -107,7 +108,8 @@ fn mapGlobalStoreErr(err: global_store.Error) FetchError {
         error.OutOfMemory => FetchError.OutOfMemory,
         error.PathEscape => FetchError.PathEscape,
         error.StoreCorrupted => FetchError.StoreCorrupted,
-        error.InvalidHome, error.ReadOnlyStore, error.NoSpace, error.AccessDenied, error.IoFailed => FetchError.IoFailed,
+        error.NoSpace => FetchError.NoSpace,
+        error.InvalidHome, error.ReadOnlyStore, error.AccessDenied, error.IoFailed => FetchError.IoFailed,
     };
 }
 
@@ -1564,6 +1566,7 @@ fn hashMapFsErr(err: fsopen.Error) FetchError {
     return switch (err) {
         fsopen.Error.OutOfMemory => FetchError.OutOfMemory,
         fsopen.Error.IsSymlink, fsopen.Error.NotDir, fsopen.Error.PathEscape, fsopen.Error.NotRegular, fsopen.Error.Changed => FetchError.PathEscape,
+        fsopen.Error.NoSpace => FetchError.NoSpace,
         else => FetchError.IoFailed,
     };
 }
@@ -8567,11 +8570,13 @@ const GraphResolver = struct {
 
             cwd.createDirPath(self.io, parent_dir) catch return FetchError.IoFailed;
             try deleteRelTreeFsopen(a, dst_dir);
-            try tools.runVoid(a, self.io, .copy_fs, .{
-                .copy_mode = .recursive_no_deref,
-                .copy_src = src_dir,
-                .copy_dst = dst_dir,
-            });
+            var src = store.Dir.openPath(a, src_dir) catch |err| return hashMapErr(err);
+            defer src.close();
+            var parent = store.Dir.openPath(a, parent_dir) catch |err| return hashMapErr(err);
+            defer parent.close();
+            var dst = fsopen.createAndOpenDirAt(a, parent.fd, std.fs.path.basename(dst_dir), 0o755) catch |err| return hashMapFsErr(err);
+            defer dst.close();
+            _ = fsopen.cloneOrCopyTreeAt(a, src.fd, dst.fd, .{ .preserve_relative_symlinks = true, .mode_use = .digest }) catch |err| return hashMapFsErr(err);
             if (self.options.stage_receipt) |dst_rec| {
                 if (self.walk_cache_receipt) |*wrec| {
                     if (wrec.find(node.kind, &slot_key_hex_arr)) |re| {
@@ -10679,18 +10684,14 @@ fn pruneWeight(a: Allocator, lf: *manifest.Lockfile, project: []const u8, weight
 
 /// Copies the live `.quickpack/` store into `stage` using native CoW cloning (`clonefile`/`FICLONE`)
 /// for package directories while preserving any top-level `runtime` symlink and optionally skipping
-/// `weights/<skip_weight>` so multi-GiB weight installs/uninstalls avoid full byte copies.
+/// `weights/<skip_weight>`, so that a change of one package needs no space for the bytes of the others.
 fn cloneStoreToStage(
     a: Allocator,
     io: std.Io,
     dst_stage: []const u8,
     skip_weight: ?[]const u8,
 ) !void {
-    var dst_dir = fsopen.makeDirBeneath(a, fsopen.CWD, dst_stage, .{ .source = .project, .max_bytes = 0 }) catch |err| switch (err) {
-        fsopen.Error.OutOfMemory => return error.OutOfMemory,
-        fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
-        else => return error.IoFailed,
-    };
+    var dst_dir = fsopen.makeDirBeneath(a, fsopen.CWD, dst_stage, .{ .source = .project, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
     defer dst_dir.close();
 
     var opened_live = try store.Store.openOptional(a, ".", .live);
@@ -10730,11 +10731,7 @@ fn cloneStoreToStage(
                     else => return error.IoFailed,
                 };
                 defer sub_src.close();
-                var sub_dst = fsopen.createAndOpenDirAt(a, dst_dir.fd, ent.name, 0o755) catch |err| switch (err) {
-                    fsopen.Error.OutOfMemory => return error.OutOfMemory,
-                    fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
-                    else => return error.IoFailed,
-                };
+                var sub_dst = fsopen.createAndOpenDirAt(a, dst_dir.fd, ent.name, 0o755) catch |err| return hashMapFsErr(err);
                 defer sub_dst.close();
                 if (skip_weight != null and std.mem.eql(u8, ent.name, manifest.DepKind.weight.sectionPrefix())) {
                     var wit = fsopen.iterate(a, sub_src.fd) catch |err| switch (err) {
@@ -10754,17 +10751,9 @@ fn cloneStoreToStage(
                                 else => return error.IoFailed,
                             };
                             defer w_src.close();
-                            var w_dst = fsopen.createAndOpenDirAt(a, sub_dst.fd, went.name, 0o755) catch |err| switch (err) {
-                                fsopen.Error.OutOfMemory => return error.OutOfMemory,
-                                fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
-                                else => return error.IoFailed,
-                            };
+                            var w_dst = fsopen.createAndOpenDirAt(a, sub_dst.fd, went.name, 0o755) catch |err| return hashMapFsErr(err);
                             defer w_dst.close();
-                            _ = fsopen.cloneOrCopyTreeAt(a, w_src.fd, w_dst.fd, .{ .preserve_relative_symlinks = true }) catch |err| switch (err) {
-                                fsopen.Error.OutOfMemory => return error.OutOfMemory,
-                                fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
-                                else => return error.IoFailed,
-                            };
+                            _ = fsopen.cloneOrCopyTreeAt(a, w_src.fd, w_dst.fd, .{ .preserve_relative_symlinks = true, .mode_use = .digest }) catch |err| return hashMapFsErr(err);
                         } else {
                             const src_p = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ live_st.root_path, ent.name, went.name });
                             defer a.free(src_p);
@@ -10778,11 +10767,7 @@ fn cloneStoreToStage(
                         }
                     }
                 } else {
-                    _ = fsopen.cloneOrCopyTreeAt(a, sub_src.fd, sub_dst.fd, .{ .preserve_relative_symlinks = true }) catch |err| switch (err) {
-                        fsopen.Error.OutOfMemory => return error.OutOfMemory,
-                        fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
-                        else => return error.IoFailed,
-                    };
+                    _ = fsopen.cloneOrCopyTreeAt(a, sub_src.fd, sub_dst.fd, .{ .preserve_relative_symlinks = true, .mode_use = .digest }) catch |err| return hashMapFsErr(err);
                 }
             },
             else => {},
@@ -11269,15 +11254,7 @@ pub fn installTransactional(
     var stage_receipt = receipt_mod.Receipt.init(allocator);
     defer stage_receipt.deinit();
     if (is_partial or ((options.remove_root != null or is_weight_remove) and !use_clean_remove)) {
-        if (is_weight_install or is_weight_remove) {
-            try cloneStoreToStage(a, io, stage, options.remove_weight);
-        } else {
-            try tools.runVoid(a, io, .copy_fs, .{
-                .copy_mode = .recursive_no_deref,
-                .copy_src = manifest.STORE_DIR,
-                .copy_dst = stage,
-            });
-        }
+        try cloneStoreToStage(a, io, stage, options.remove_weight);
         // Preserve existing per-generation receipt entries for unvisited built packages.
         var opened_live_rec = try store.Store.openOptional(a, ".", .live);
         defer opened_live_rec.deinit(a);
