@@ -2775,10 +2775,29 @@ pub fn removeTreeViaStagingAt(
     staging_fd: Fd,
     expect: RemoveExpect,
 ) Error!bool {
+    const moved = try moveToStagingAt(allocator, parent_fd, name, staging_fd, expect) orelse return false;
+    defer allocator.free(moved);
+    errdefer deleteTreeBestEffortAt(allocator, staging_fd, moved);
+    switch (expect) {
+        .any => _ = try removeTreeAt(allocator, staging_fd, moved),
+        .seen => deleteTreeBestEffortAt(allocator, staging_fd, moved),
+    }
+    return true;
+}
+
+/// The first half of `removeTreeViaStagingAt`: the entry stays whole below `staging_fd`, for a process
+/// that still reads it. Returns its name there, or null where `removeTreeViaStagingAt` returns `false`.
+pub fn moveToStagingAt(
+    allocator: Allocator,
+    parent_fd: Fd,
+    name: []const u8,
+    staging_fd: Fd,
+    expect: RemoveExpect,
+) Error!?[:0]u8 {
     if (!isTreeEntryName(name)) return Error.PathEscape;
     const name_z = try allocator.dupeSentinel(u8, name, 0);
     defer allocator.free(name_z);
-    if (!try matchesRemoveExpect(parent_fd, name_z, expect)) return false;
+    if (!try matchesRemoveExpect(parent_fd, name_z, expect)) return null;
 
     // A directory must be writable itself to change its parent directory.
     switch (expect) {
@@ -2786,22 +2805,18 @@ pub fn removeTreeViaStagingAt(
         .seen => |seen| if (seen) |fd| try chmodFd(fd, 0o700),
     }
     const moved = moveAsideAt(allocator, parent_fd, name_z, staging_fd, "rm-") catch |err| {
-        if (!try matchesRemoveExpect(parent_fd, name_z, expect)) return false;
+        if (!try matchesRemoveExpect(parent_fd, name_z, expect)) return null;
         return err;
     };
-    defer allocator.free(moved);
+    errdefer allocator.free(moved);
     if (!try matchesRemoveExpect(staging_fd, moved, expect)) {
         // Another process replaced the entry between the check and the move: put its entry back. If
         // that fails or there is a third one by now, it stays in staging: somebody may still read it.
         _ = try renameExclusiveAtZ(staging_fd, moved, parent_fd, name_z);
-        return false;
+        allocator.free(moved);
+        return null;
     }
-    errdefer deleteTreeBestEffortAt(allocator, staging_fd, moved);
-    switch (expect) {
-        .any => _ = try removeTreeAt(allocator, staging_fd, moved),
-        .seen => deleteTreeBestEffortAt(allocator, staging_fd, moved),
-    }
-    return true;
+    return moved;
 }
 
 /// Opens or creates directory `path` without following symlinks at the target leaf

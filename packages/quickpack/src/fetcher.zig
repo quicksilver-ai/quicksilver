@@ -2887,6 +2887,15 @@ const LockIdentity = struct {
     }
 };
 
+/// What `detectAndSynthesize` made the files of `dep` from. Null if it did not, or if anything else also
+/// changed them: patches or an adapter of the project, or the rest of a closure.
+fn originOf(dep: *const manifest.DepSpec, source_sha256: *const [64]u8, adapter_kind: ?[]const u8) ?global_store.Origin {
+    const kind = adapter_kind orelse return null;
+    if (dep.patches.items.len > 0 or dep.effectiveAdapter() != .none) return null;
+    if (std.mem.eql(u8, kind, adapter.AdapterKind.monorepo_closure.asString())) return null;
+    return .{ .source_sha256 = source_sha256, .adapter = kind, .package = dep.name };
+}
+
 /// The package folder of a git source whose `files:` also list what its build reads from the same
 /// commit. Such a tree keeps the folders of the repository. Null for every other source, and when
 /// no listed path holds the folder.
@@ -5128,8 +5137,9 @@ pub fn installDepWithOptions(
 
     // Pre-fetch shared-store source hit (#1272, #1398):
     // - On normal installs: for pinned remote dependencies with no local patches or explicit
-    //   adapter overlay (`locked_src == locked_prep`), reuse `store/src/<prepared_sha256>`
-    //   directly via handle-based CoW clone without touching the network.
+    //   adapter overlay, reuse `store/src/<prepared_sha256>` directly via handle-based CoW clone
+    //   without touching the network, if `locked_src == locked_prep` or the record of the store
+    //   says that this source and adapter gave the tree (`global_store.Origin`).
     // - On `--offline` installs: `resolution.preflight` has already verified the lock section
     //   fingerprint and all locked patch files, so `store/src/<prepared_sha256>` holds the
     //   exact verified prepared tree for any source kind (including patched/adapted/path deps).
@@ -5173,18 +5183,27 @@ pub fn installDepWithOptions(
                     options.locked_tag != null and
                     options.locked_archive_kind != .source and
                     api_enabled;
+                const online_ok = mayServe(facts, need) != .not_signed and
+                    !may_use_prebuilt and
+                    dep.source != .path and
+                    !options.allow_update and
+                    !archive_mode_changed and
+                    !has_local_mutations;
+                // Set if qpk made the locked tree with an adapter. The tree then proves only the prepared
+                // digest of the lock, and the record of the store must confirm the rest.
+                const adapted_from = originOf(dep, &locked_src, options.lockedAdapter());
                 const eligible = if (options.offline)
                     true // Offline never resolves, so the lock names the commit and the digest.
-                else
-                    (mayServe(facts, need) != .not_signed and
-                        !may_use_prebuilt and
-                        std.mem.eql(u8, &locked_src, &locked_prep) and
-                        options.lockedAdapter() == null and
-                        dep.source != .path and
-                        !options.allow_update and
-                        !archive_mode_changed and
-                        dep.patches.items.len == 0 and
-                        dep.effectiveAdapter() == .none);
+                else if (!online_ok)
+                    false
+                else if (adapted_from) |*origin| switch (try gs.srcOrigin(&locked_prep, origin)) {
+                    .same => true,
+                    .no_entry => false,
+                    .unknown => blk_unknown: {
+                        std.debug.print("qpk: the shared store does not say that its copy of '{s}' comes from this source; downloading it again\n", .{options.store_name orelse dep.name});
+                        break :blk_unknown false;
+                    },
+                } else std.mem.eql(u8, &locked_src, &locked_prep) and options.lockedAdapter() == null;
                 if (eligible) {
                     try deleteRelTreeFsopen(allocator, install_rel);
                     var pdir_dst = store.Dir.openPath(allocator, parentDirOf(install_rel)) catch |err| return hashMapErr(err);
@@ -5204,13 +5223,14 @@ pub fn installDepWithOptions(
                                 return FetchError.IoFailed;
                             }
                             cloned_from_src_store = true;
-                            cloned_prepared_tree = options.offline;
+                            cloned_prepared_tree = options.offline or adapted_from != null;
                             if (options.clone_mode_reported) |slot| {
                                 if (slot.* == null) slot.* = h.clone_mode;
                             }
                             // Offline materialization trusts the lock's source digest (same trust boundary
                             // as warm replay: the shared store holds the prepared tree, verified above).
-                            computed_pre_digest = if (options.offline) locked_src else cloned_digest;
+                            // Online, the record of the store has confirmed it.
+                            computed_pre_digest = if (cloned_prepared_tree) locked_src else cloned_digest;
                             resolved = try depNormalizedLocationAlloc(allocator, dep);
                             if (eff_commit) |c| resolved_commit = try lowerHexAlloc(allocator, c);
                             if (options.locked_tag) |lt| resolved_tag = try allocator.dupe(u8, lt);
@@ -6086,11 +6106,14 @@ pub fn installDepWithOptions(
             var keep_src_tmp = false;
             defer if (!keep_src_tmp) fsopen.deleteRelTreeBestEffort(allocator, src_tmp);
             var src_tmp_dir = store.Dir.openPath(allocator, src_tmp) catch |err| return hashMapErr(err);
-            const src_lookup = gs.cloneOrDropDamaged(.src, &prepared, &prepared, src_tmp_dir.fd, options.store_name orelse dep.name, options.offline) catch |err| {
-                src_tmp_dir.close();
-                return mapGlobalStoreErr(err);
-            };
-            src_tmp_dir.close();
+            defer src_tmp_dir.close();
+            const origin = originOf(dep, &pre_digest, resolved_adapter);
+            const has_origin = if (origin) |*o| try gs.srcOrigin(&prepared, o) == .same else true;
+            // This install has fetched the source, so it can store the tree with its record.
+            const src_lookup: global_store.LookupOutcome = if (has_origin)
+                gs.cloneOrDropDamaged(.src, &prepared, &prepared, src_tmp_dir.fd, options.store_name orelse dep.name, options.offline) catch |err| return mapGlobalStoreErr(err)
+            else
+                .miss;
             switch (src_lookup) {
                 .hit => |h| {
                     if (options.clone_mode_reported) |slot| {
@@ -6102,7 +6125,7 @@ pub fn installDepWithOptions(
                 .miss => {
                     var prep_dir = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
                     defer prep_dir.close();
-                    const pub_out = gs.tryPublishSrc(&prepared, prep_dir.fd, options.store_name orelse dep.name) catch |err| return mapGlobalStoreErr(err);
+                    const pub_out = gs.tryPublishSrc(&prepared, prep_dir.fd, options.store_name orelse dep.name, if (origin) |*o| o else null) catch |err| return mapGlobalStoreErr(err);
                     switch (pub_out) {
                         .published => {},
                         .blocked => |sb| {

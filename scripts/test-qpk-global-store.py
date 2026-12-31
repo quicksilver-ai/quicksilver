@@ -701,10 +701,84 @@ def main() -> int:
                 assert (src_v1 / "tree" / "src.txt").read_text() == "source-v1\n"
                 assert (p_v1 / "quickpack.lock").read_text() == lock_v1
                 run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_v1, b1_env)
+
+                # ── 12b. #2287: a package without a quickpack.yaml is downloaded once ──
+                def raw_tar_gz(dest: Path, src_text: str) -> str:
+                    with tarfile.open(dest, "w:gz") as tf:
+                        for rel, content in (("pkg/LICENSE", MIT_LICENSE.encode()), ("pkg/src.txt", src_text.encode())):
+                            ti = tarfile.TarInfo(name=rel)
+                            ti.size = len(content)
+                            ti.mode = 0o644
+                            tf.addfile(ti, io.BytesIO(content))
+                    return hashlib.sha256(dest.read_bytes()).hexdigest()
+
+                raw_home = root / "home-raw"
+                raw_env = make_env(raw_home)
+                sha_r1 = raw_tar_gz(served / "r1.tar.gz", "source-r1\n")
+                sha_r2 = raw_tar_gz(served / "r2.tar.gz", "source-r2\n")
+                no_record = "does not say that its copy of 'up' comes from this source"
+                artifact = ".quickpack/libs/up/out/artifact.txt"
+
+                def install_again(project: Path, *flags: str) -> tuple[list[str], str]:
+                    """The downloads and the output of an install into an empty project."""
+                    run_qpk(qpk, ["clean"], project, raw_env)
+                    requested.clear()
+                    r = run_qpk(qpk, ["install", *flags, "--endpoint", "cpu"], project, raw_env)
+                    run_qpk(qpk, ["verify", "--endpoint", "cpu"], project, raw_env)
+                    return list(requested), r.stdout + r.stderr
+
+                p_r1 = root / "raw-p1"
+                write_url_proj(p_r1, "raw-app", "r1.tar.gz", sha_r1)
+                run_qpk(qpk, ["approve", "up", "--endpoint", "cpu"], p_r1, raw_env)
+                run_qpk(qpk, ["install", "--endpoint", "cpu"], p_r1, raw_env)
+                lock_r1 = (p_r1 / "quickpack.lock").read_text()
+                assert "adapter: raw_asset" in lock_r1, lock_r1
+                prep_r1 = re.search(r"prepared_sha256:\s*sha256-tree-v2:([0-9a-f]{64})", lock_r1).group(1)
+                for flags in ([], ["--frozen"], ["--offline"]):
+                    got, _ = install_again(p_r1, *flags)
+                    assert got == [], (flags, got)
+                    assert (p_r1 / artifact).read_text() == "source-r1\n"
+                    assert (p_r1 / "quickpack.lock").read_text() == lock_r1
+
+                # A lock that names the source r2 and the prepared files of r1 gets nothing from the store.
+                p_r2_tampered = root / "raw-p2"
+                write_url_proj(p_r2_tampered, "raw-app", "r2.tar.gz", sha_r2)
+                run_qpk(qpk, ["lock", "--endpoint", "cpu"], p_r2_tampered, raw_env)
+                run_qpk(qpk, ["approve", "up", "--endpoint", "cpu"], p_r2_tampered, raw_env)
+                lock_r2 = (p_r2_tampered / "quickpack.lock").read_text()
+                (p_r2_tampered / "quickpack.lock").write_text(
+                    re.sub(r"(prepared_sha256:\s*sha256-tree-v2:)[0-9a-f]{64}", rf"\g<1>{prep_r1}", lock_r2, count=1)
+                )
+                got, out = install_again(p_r2_tampered)
+                assert got == ["/r2.tar.gz"] and no_record in out, (got, out)
+                assert (p_r2_tampered / artifact).read_text() == "source-r2\n"
+                p_r2_honest = root / "raw-p3"
+                write_url_proj(p_r2_honest, "raw-app", "r2.tar.gz", sha_r2)
+                (p_r2_honest / "quickpack.lock").write_text(lock_r2)
+                got, _ = install_again(p_r2_honest)
+                assert got == [], got
+                assert (p_r2_honest / artifact).read_text() == "source-r2\n"
+
+                # Without a good record, a stored package is downloaded once more, and offline it is used as before.
+                entry = raw_home / "store" / "src" / prep_r1
+                for text in (None, "format=v1\n", "\0" * 5000):
+                    entry.chmod(0o755)
+                    (entry / "origin").chmod(0o644)
+                    (entry / "origin").unlink()
+                    if text is not None:
+                        (entry / "origin").write_text(text)
+                    got, _ = install_again(p_r1, "--offline")
+                    assert got == [], got
+                    got, out = install_again(p_r1, "--frozen")
+                    assert got == ["/r1.tar.gz"] and no_record in out, (text, got, out)
+                    got, out = install_again(p_r1, "--frozen")
+                    assert got == [] and no_record not in out, (text, got, out)
+                assert not list((raw_home / "store" / ".staging").iterdir())
             finally:
                 server.shutdown()
                 srv_thread.join()
         print("PASS 12: B1 tampered lockfile cannot poison store/built via pre-fetch store/src hit")
+        print("PASS 12b: an adapted package is downloaded once, and only a matching record of the store saves the download")
 
         # ── 13. B2: forged .qpk-receipt entry cannot override lock for non-built package ──
         plain_pkg = root / "pkg-plain"
