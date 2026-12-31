@@ -125,13 +125,15 @@ prefill step: 1, requests: 1, tokens: 3
 | --- | --- |
 | [`Scheduler`](src/scheduler.zig) | Takes requests (`submit`), makes plans (`planNextStep`) and records results (`commitPrefill`, `commitDecode`). `cancel` removes a request. |
 | [`SchedulerConfig`](src/scheduler.zig) | Batch size, number and size of cache pages, and length of a prompt part. |
-| [`StepPlan`, `StepItem`](src/scheduler.zig) | One step: idle, prompt parts, or one decode step for up to 64 requests. |
+| [`StepPlan`, `StepItem`](src/scheduler.zig) | One step: idle, prompt parts, or one decode step for all requests that decode. The plan is valid until the next one. |
 | [`Bill`](src/scheduler.zig) | The memory that a request needs, compared with what is free. |
 | [`SlotPool`](src/slot_pool.zig) | The slots and cache pages behind the scheduler. |
 
 ## How it works
 
 - A request waits until a slot and enough cache pages are free. Requests with a higher priority usually go first. While another prompt is being processed, a short prompt can go before them. The oldest request that can run goes before both if it has not gone first for 32 steps.
+- As many requests run at once as fit into the memory, at most `max_batch_size`. If that is more than one GPU step takes, run the items of a decode plan in several groups.
+- Does your engine give each request one fixed block of memory for its whole context? Then make that block the page: `page_size` is the context, `bytes_per_page` is the whole block, and `total_kv_pages` and `max_batch_size` are the budget divided by `bytes_per_page`.
 - Prompts are processed in parts, in the same order. So a long prompt goes on, also while short prompts or prompts with a higher priority keep arriving. Between two parts, the scheduler gives running requests decode steps, so they do not stall.
 - When a request ends, its full cache pages stay available until the memory is needed. A later request with the same start reuses them and has less prompt work. A model with recurrent state can reuse them only where you recorded a checkpoint. Free your copy of that state only after `takeReleasedStates` returned its handle and no GPU command can read it any more.
 
@@ -141,7 +143,7 @@ The page rules come from [quickcache](../quickcache/README.md).
 
 | Error | Cause |
 | --- | --- |
-| `InvalidConfig` | `bytes_per_page` or `state_kinds` is missing, a size is 0, `bytes_per_page` is above 4 GiB, the batch size is above 64, or `decode_share_bps` is above 9000. |
+| `InvalidConfig` | `bytes_per_page` or `state_kinds` is missing, a size is 0, the bytes of all pages together do not fit into 64 bits, all pages together hold more than 2147483647 tokens, the batch size is above 65534, or `decode_share_bps` is above 9000. |
 | `RefusedMemory` | The request does not fit, even in an empty pool. Shorten it, add pages, or raise `memory_budget_bytes` if you set it. A budget of 0 means that the weights left no memory, so every request is refused. |
 | `DuplicateRequestId` | A request with this number is waiting or running. |
 | `StaleHandle` | The plan is old: the request ended or was cancelled. |

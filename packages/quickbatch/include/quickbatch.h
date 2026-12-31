@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Quickbatch Public C ABI v5 — Continuous Batching Scheduler, KV/SSM Slot Pool & Radix Prefix Cache.
+// Quickbatch Public C ABI v6 — Continuous Batching Scheduler, KV/SSM Slot Pool & Radix Prefix Cache.
 // Pinned `extern "C"` ABI with fixed-width layouts for C, C++, Rust, Swift, Python, and Go FFI.
 //
 // Handle & Error Contract:
@@ -21,8 +21,9 @@ extern "C" {
 
 // ── Version, Constants & Status Codes ────────────────────────────────────────
 
-#define QB_ABI_VERSION          5u
-#define QB_MAX_BATCH_SIZE       64u
+#define QB_ABI_VERSION          6u
+// The largest `max_batch_size`. It is no size for an array: memory is meant to be the limit.
+#define QB_MAX_BATCH_SIZE       65534u
 #define QB_MAX_DECODE_SHARE_BPS 9000u
 #define QB_HANDLE_INVALID       UINT64_C(0x00000000FFFFFFFF)
 
@@ -180,7 +181,7 @@ typedef struct QbSlotPoolStats {
 } QbSlotPoolStats;             // size 32
 
 typedef struct QbSchedulerConfig {
-    uint16_t max_batch_size;                  // offset 0
+    uint16_t max_batch_size;                  // offset 0 (most requests at once: 1..QB_MAX_BATCH_SIZE)
     uint16_t max_draft_tokens;                // offset 2
     uint16_t batch_spec_max_slots;            // offset 4
     uint16_t decode_share_bps;                // offset 6
@@ -192,11 +193,11 @@ typedef struct QbSchedulerConfig {
     uint32_t max_interleave_decode_rounds;    // offset 28
     uint32_t boundary_max_tail;               // offset 32
     uint32_t priority_max_tail;               // offset 36
-    uint64_t bytes_per_page;                  // offset 40
+    uint64_t bytes_per_page;                  // offset 40 (all memory that comes with a page; see `qb_scheduler_create`)
     uint64_t memory_budget_bytes;             // offset 48 (0 = nothing left; QB_MEMORY_BUDGET_NOT_SET = no budget)
     uint64_t radix_max_bytes;                 // offset 56
     uint32_t state_kinds;                     // offset 64 (QB_STATE_ATTENTION_ONLY=1 or QB_STATE_HYBRID=2; 0 invalid)
-    uint32_t abi_version;                     // offset 68 (must equal QB_ABI_VERSION=5)
+    uint32_t abi_version;                     // offset 68 (must equal QB_ABI_VERSION=6)
 } QbSchedulerConfig;                          // size 72
 
 typedef struct QbSubmitRequest {
@@ -227,16 +228,20 @@ typedef struct QbStepItem {
 
 // The first item of a request is always a prefill chunk, also if its whole prompt is cached: the last
 // prompt token always runs, because its logits give the first new token.
+//
+// A decode plan has one item for each request that decodes. If that is more than one GPU step takes, run the items in
+// several groups; each request can be committed as soon as its group is done.
 typedef struct QbStepPlan {
-    uint8_t    kind;                       // offset 0 (QbStepKind)
-    uint8_t    item_count;                 // offset 1 (0..64)
-    uint8_t    _pad0[2];                   // offset 2
-    uint32_t   step_id;                    // offset 4
-    uint32_t   total_tokens;               // offset 8
-    uint32_t   evicted_pages;              // offset 12
-    uint64_t   evicted_bytes;              // offset 16
-    QbStepItem items[QB_MAX_BATCH_SIZE];   // offset 24 (64 * 48 = 3072)
-} QbStepPlan;                              // size 3096
+    uint8_t           kind;          // offset 0 (QbStepKind)
+    uint8_t           _pad0[3];      // offset 1
+    uint32_t          step_id;       // offset 4
+    uint32_t          item_count;    // offset 8 (0..max_batch_size)
+    uint32_t          total_tokens;  // offset 12
+    uint32_t          evicted_pages; // offset 16
+    uint32_t          _pad1;         // offset 20
+    uint64_t          evicted_bytes; // offset 24
+    const QbStepItem* items;         // offset 32 (the scheduler's; valid until its next plan or its destroy)
+} QbStepPlan;                        // size 40 (64-bit)
 
 typedef struct QbSchedulerStats {
     uint32_t pending_count;           // offset 0
@@ -264,7 +269,6 @@ _Static_assert(sizeof(QbSlotInfo) == 56, "QbSlotInfo ABI size");
 _Static_assert(sizeof(QbSlotPoolStats) == 32, "QbSlotPoolStats ABI size");
 _Static_assert(sizeof(QbSchedulerConfig) == 72, "QbSchedulerConfig ABI size");
 _Static_assert(sizeof(QbStepItem) == 48, "QbStepItem ABI size");
-_Static_assert(sizeof(QbStepPlan) == 3096, "QbStepPlan ABI size");
 _Static_assert(sizeof(QbSchedulerStats) == 64, "QbSchedulerStats ABI size");
 #endif
 
@@ -384,6 +388,12 @@ int32_t  qb_slot_pool_stats(const QbSlotPool* handle, QbSlotPoolStats* out_stats
 // `bytes_per_page = 0` and `state_kinds = 0`; callers must populate both before
 // `qb_scheduler_create` (passing `NULL`, `abi_version != QB_ABI_VERSION`,
 // `bytes_per_page == 0`, or invalid `state_kinds` returns `NULL`).
+//
+// How many requests run at once: as many as fit into `memory_budget_bytes`, at most `max_batch_size`. The others wait.
+// If your engine gives each request one fixed block of memory for its whole context, make that block the page:
+// `page_size` = the context, `bytes_per_page` = the whole block with all its state, `total_kv_pages` = `max_batch_size`
+// = the budget divided by `bytes_per_page`. Then a request costs exactly one block. A block that already exists when the
+// scheduler starts is part of the budget, not of the weights.
 
 void         qb_scheduler_config_default(QbSchedulerConfig* out_cfg);
 // Narrow `cfg->memory_budget_bytes` to the post-weight remaining budget:

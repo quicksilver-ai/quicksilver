@@ -15,7 +15,7 @@
 //!   reused slots are always refused with `Error.StaleHandle` (#406).
 //! - Per-holder radix pin handles (`Slot.prefix_pin`) so prefix unpinning on teardown/re-pinning
 //!   never double-unpins a shared ancestor (#388, #389).
-//! - Zero-allocation `B=1..64` `StepPlan` output (`.idle` | `.prefill_chunk` | `.decode_batch`).
+//! - Zero-allocation `StepPlan` output for any number of requests (`.idle` | `.prefill_chunk` | `.decode_batch`).
 
 const std = @import("std");
 const lifecycle = @import("qslifecycle");
@@ -35,7 +35,8 @@ pub const Slot = slot_mod.Slot;
 pub const SlotPhase = slot_mod.SlotPhase;
 pub const RollbackResult = slot_mod.RollbackResult;
 
-pub const MAX_BATCH_SIZE: usize = 64;
+/// The largest `max_batch_size`: what the slot index can name. Memory is meant to be the limit, so size no array with it.
+pub const MAX_BATCH_SIZE: usize = slot_mod.INVALID_POS - 1;
 pub const MAX_DECODE_SHARE_BPS: u16 = 9000; // 90% max decode share (mirrors PREFILL_DECODE_SHARE_MAX)
 
 pub const SUBMIT_FLAG_EXCLUSIVE: u8 = 1 << 0;
@@ -189,15 +190,19 @@ pub const StepItem = extern struct {
     ssm_checkpoint_handle: u64 = 0,
 };
 
+/// One step. `items` belong to the scheduler and are valid until its next plan or its `deinit`.
 pub const StepPlan = extern struct {
     kind: u8 = @intFromEnum(StepKind.idle),
-    item_count: u8 = 0,
-    _pad0: [2]u8 = .{ 0, 0 },
+    _pad0: [3]u8 = .{ 0, 0, 0 },
     step_id: u32 = 0,
+    item_count: u32 = 0,
     total_tokens: u32 = 0,
     evicted_pages: u32 = 0,
+    _pad1: u32 = 0,
     evicted_bytes: u64 = 0,
-    items: [MAX_BATCH_SIZE]StepItem = @splat(.{}),
+    items: [*]const StepItem = &no_items,
+
+    const no_items: [0]StepItem = .{};
 
     pub fn stepKind(self: *const StepPlan) StepKind {
         return switch (self.kind) {
@@ -246,6 +251,9 @@ pub const Scheduler = struct {
     owns_ledger: bool,
     slot_pool: SlotPool,
     radix_cache: RadixPrefixCache,
+    /// The items of the last plan, and the slots in the order of the plan. One place for each slot.
+    plan_items: []StepItem,
+    plan_order: []Handle,
 
     pending: std.ArrayListUnmanaged(PendingRequest) = .empty,
     /// Maps active `request_id -> slot_handle` in O(1).
@@ -319,27 +327,20 @@ pub const Scheduler = struct {
             else => Error.InvalidConfig,
         };
         errdefer slot_pool.deinit();
+        const plan_items = allocator.alloc(StepItem, cfg.max_batch_size) catch return Error.OutOfMemory;
+        errdefer allocator.free(plan_items);
+        const plan_order = allocator.alloc(Handle, cfg.max_batch_size) catch return Error.OutOfMemory;
 
-        var radix_cache = RadixPrefixCache.initWithConfig(
-            allocator,
-            cfg.page_size,
-            cfg.bytes_per_page,
-            cfg.radix_max_bytes,
-            cfg.state_kinds,
-        ) catch |err| return switch (err) {
-            error.OutOfMemory => Error.OutOfMemory,
-            else => Error.InvalidConfig,
-        };
-        radix_cache.state_handles = &ledger.state_handles;
         ledger.has_scheduler = true;
-
         return .{
             .allocator = allocator,
             .cfg = cfg,
             .ledger = ledger,
             .owns_ledger = false,
             .slot_pool = slot_pool,
-            .radix_cache = radix_cache,
+            .radix_cache = .initForLedger(allocator, ledger, cfg.radix_max_bytes),
+            .plan_items = plan_items,
+            .plan_order = plan_order,
         };
     }
 
@@ -367,6 +368,8 @@ pub const Scheduler = struct {
         }
         self.pending.deinit(self.allocator);
         self.active_map.deinit(self.allocator);
+        self.allocator.free(self.plan_items);
+        self.allocator.free(self.plan_order);
         self.slot_pool.deinit();
         self.radix_cache.deinit();
         self.ledger.has_scheduler = false;
@@ -997,10 +1000,10 @@ pub const Scheduler = struct {
         return false;
     }
 
-    // ── B=1..64 Pooled Step Planner ──────────────────────────────────────────
+    // ── Pooled Step Planner ──────────────────────────────────────────────────
 
     /// Admit eligible pending requests and form the next deterministic `StepPlan`
-    /// (`.idle`, `.prefill_chunk`, or `.decode_batch`, up to `B=64` slots, zero heap allocs).
+    /// (`.idle`, `.prefill_chunk`, or `.decode_batch`). The plan before it is not valid any more.
     pub fn planNextStep(self: *Scheduler) Error!StepPlan {
         self.ledger.checkOwnerThread() catch return Error.WrongThread;
         self.step_counter += 1;
@@ -1050,17 +1053,16 @@ pub const Scheduler = struct {
         plan.kind = @intFromEnum(StepKind.prefill_chunk);
 
         const pre_slots = self.slot_pool.prefillingSlots();
-        const count = @min(pre_slots.len, MAX_BATCH_SIZE);
-        if (count == 0) {
+        if (pre_slots.len == 0) {
             plan.kind = @intFromEnum(StepKind.idle);
             return;
         }
 
-        var ordered: [MAX_BATCH_SIZE]Handle = undefined;
-        @memcpy(ordered[0..count], pre_slots[0..count]);
+        const ordered = self.plan_order[0..pre_slots.len];
+        @memcpy(ordered, pre_slots);
 
         var earliest: u64 = std.math.maxInt(u64);
-        for (ordered[0..count]) |sh| {
+        for (ordered) |sh| {
             const s = self.slot_pool.getConst(sh) catch unreachable;
             earliest = @min(earliest, s.arrival);
         }
@@ -1073,7 +1075,7 @@ pub const Scheduler = struct {
                 return goesBefore(ctx.earliest, ctx.sched.slotCandidate(sa), ctx.sched.slotCandidate(sb));
             }
         };
-        std.sort.insertion(Handle, ordered[0..count], Order{ .sched = self, .earliest = earliest }, Order.lessThan);
+        std.sort.pdq(Handle, ordered, Order{ .sched = self, .earliest = earliest }, Order.lessThan);
 
         var budget: u32 = if (decoders_active)
             @min(self.cfg.max_prefill_chunk_tokens, self.cfg.interleave_prefill_chunk_tokens)
@@ -1082,8 +1084,8 @@ pub const Scheduler = struct {
 
         var item_idx: usize = 0;
         var total_toks: u32 = 0;
-        for (ordered[0..count]) |sh| {
-            if (budget == 0 or item_idx >= self.cfg.max_batch_size) break;
+        for (ordered) |sh| {
+            if (budget == 0) break;
             const s = self.slot_pool.get(sh) catch continue;
             const rem = s.remainingPrefill();
             if (rem == 0) continue;
@@ -1098,7 +1100,7 @@ pub const Scheduler = struct {
 
             const klen = self.slot_pool.kvLen(sh) catch 0;
             const ssm_h = self.slot_pool.ssmStateHandle(sh) catch 0;
-            plan.items[item_idx] = .{
+            self.plan_items[item_idx] = .{
                 .request_id = s.request_id,
                 .slot_handle = s.handle,
                 .priority = s.priority,
@@ -1115,23 +1117,23 @@ pub const Scheduler = struct {
             total_toks += take;
         }
 
+        plan.items = self.plan_items.ptr;
         plan.item_count = @intCast(item_idx);
         plan.total_tokens = total_toks;
         if (item_idx == 0) plan.kind = @intFromEnum(StepKind.idle);
     }
 
-    fn fillDecodeBatchPlan(self: *const Scheduler, plan: *StepPlan) void {
+    fn fillDecodeBatchPlan(self: *Scheduler, plan: *StepPlan) void {
         plan.kind = @intFromEnum(StepKind.decode_batch);
 
         const dec_slots = self.slot_pool.decodingSlots();
-        const count = @min(dec_slots.len, @min(self.cfg.max_batch_size, MAX_BATCH_SIZE));
-        if (count == 0) {
+        if (dec_slots.len == 0) {
             plan.kind = @intFromEnum(StepKind.idle);
             return;
         }
 
-        var ordered: [MAX_BATCH_SIZE]Handle = undefined;
-        @memcpy(ordered[0..count], dec_slots[0..count]);
+        const ordered = self.plan_order[0..dec_slots.len];
+        @memcpy(ordered, dec_slots);
 
         // Deterministic ascending table slot order for bit-for-bit reproducible batched forwards.
         const asc = struct {
@@ -1139,13 +1141,13 @@ pub const Scheduler = struct {
                 return a.slot < b.slot;
             }
         };
-        std.sort.insertion(Handle, ordered[0..count], {}, asc.lessThan);
+        std.sort.pdq(Handle, ordered, {}, asc.lessThan);
 
-        const batch_allows_spec = count <= self.cfg.batch_spec_max_slots;
+        const batch_allows_spec = ordered.len <= self.cfg.batch_spec_max_slots;
         var item_idx: usize = 0;
         var total_toks: u32 = 0;
 
-        for (ordered[0..count]) |sh| {
+        for (ordered) |sh| {
             const s = self.slot_pool.getConst(sh) catch continue;
             const rem = s.remainingDecode();
             if (rem == 0) continue;
@@ -1166,7 +1168,7 @@ pub const Scheduler = struct {
 
             const klen = self.slot_pool.kvLen(sh) catch 0;
             const ssm_h = self.slot_pool.ssmStateHandle(sh) catch 0;
-            plan.items[item_idx] = .{
+            self.plan_items[item_idx] = .{
                 .request_id = s.request_id,
                 .slot_handle = s.handle,
                 .priority = s.priority,
@@ -1182,6 +1184,7 @@ pub const Scheduler = struct {
             total_toks += tok_count;
         }
 
+        plan.items = self.plan_items.ptr;
         plan.item_count = @intCast(item_idx);
         plan.total_tokens = total_toks;
         if (item_idx == 0) plan.kind = @intFromEnum(StepKind.idle);

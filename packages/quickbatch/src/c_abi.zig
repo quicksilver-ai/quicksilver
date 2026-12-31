@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Pinned C ABI v5 for `quickbatch` (`libquickbatch` / any FFI consumer: C, C++, Rust, Swift, Python, Go).
+//! Pinned C ABI v6 for `quickbatch` (`libquickbatch` / any FFI consumer: C, C++, Rust, Swift, Python, Go).
 //!
 //! Exports:
 //! - `qb_last_error`, `qb_version`, `qb_version_string`
@@ -37,7 +37,7 @@ const Err = cabi_error.Slot(QuickbatchErrorTag, 1024);
 
 // ── ABI Version, Constants & Status Codes ────────────────────────────────────
 
-pub const QB_ABI_VERSION: u32 = 5;
+pub const QB_ABI_VERSION: u32 = 6;
 pub const QB_VERSION_MAJOR: u32 = 0;
 pub const QB_VERSION_MINOR: u32 = 5;
 pub const QB_VERSION_PATCH: u32 = 0;
@@ -210,14 +210,15 @@ comptime {
     if (@offsetOf(QbStepItem, "token_offset") != 20) @compileError("QbStepItem.token_offset offset mismatch");
     if (@offsetOf(QbStepItem, "ssm_checkpoint_handle") != 40) @compileError("QbStepItem.ssm_checkpoint_handle offset mismatch");
 
-    if (@sizeOf(QbStepPlan) != 3096) @compileError("QbStepPlan ABI size mismatch");
-    if (@offsetOf(QbStepPlan, "evicted_bytes") != 16) @compileError("QbStepPlan.evicted_bytes offset mismatch");
-    if (@offsetOf(QbStepPlan, "items") != 24) @compileError("QbStepPlan.items offset mismatch");
+    if (@offsetOf(QbStepPlan, "item_count") != 8) @compileError("QbStepPlan.item_count offset mismatch");
+    if (@offsetOf(QbStepPlan, "evicted_bytes") != 24) @compileError("QbStepPlan.evicted_bytes offset mismatch");
+    if (@offsetOf(QbStepPlan, "items") != 32) @compileError("QbStepPlan.items offset mismatch");
 
     if (@sizeOf(QbSchedulerStats) != 64) @compileError("QbSchedulerStats ABI size mismatch");
     if (@offsetOf(QbSchedulerStats, "available_memory_bytes") != 56) @compileError("QbSchedulerStats.available_memory_bytes offset mismatch");
 
     if (@sizeOf(usize) == 8) {
+        if (@sizeOf(QbStepPlan) != 40) @compileError("QbStepPlan ABI size mismatch");
         if (@sizeOf(QbSubmitRequest) != 40) @compileError("QbSubmitRequest ABI size mismatch");
         if (@offsetOf(QbSubmitRequest, "transient_extra_bytes") != 32) @compileError("QbSubmitRequest.transient_extra_bytes offset mismatch");
     }
