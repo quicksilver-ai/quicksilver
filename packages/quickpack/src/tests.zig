@@ -13367,6 +13367,8 @@ test "two weight packs from Hugging Face share one table: one download, and it g
     const pack_b = "  pack-b:\n    source: hf://org/pack-b@" ++ commit ++ "\n";
     const steps = [_]struct {
         new_project: ?[]const u8 = null,
+        /// The new project has the lock of the one before.
+        with_lock: bool = false,
         yaml: []const u8,
         add: ?[]const u8 = null,
         remove: ?[]const u8 = null,
@@ -13382,6 +13384,8 @@ test "two weight packs from Hugging Face share one table: one download, and it g
         .{ .yaml = none, .remove = "pack-b", .installed = &.{} },
         // The lock of a new project has no digest to find the table in the shared store (#1968).
         .{ .new_project = "other", .yaml = only_a, .add = "pack-a", .installed = &.{ "NGRAM-TABLE", "pack-a" }, .table_downloads = 2 },
+        // With a lock it finds the table there, although qpk adapted it (#2287).
+        .{ .new_project = "locked", .with_lock = true, .yaml = only_a, .installed = &.{ "NGRAM-TABLE", "pack-a" }, .table_downloads = 2 },
     };
     var lf = manifest.Lockfile.init(gpa);
     defer lf.deinit();
@@ -13389,8 +13393,13 @@ test "two weight packs from Hugging Face share one table: one download, and it g
         if (step.new_project) |dir| {
             try tmp.dir.createDirPath(io, dir);
             try fsopen.changeDirPath(a, try std.fmt.allocPrint(a, "{s}/{s}", .{ root, dir }));
-            lf.deinit();
-            lf = manifest.Lockfile.init(gpa);
+            if (step.with_lock) {
+                try std.testing.expectEqualStrings("raw_asset", lf.sectionFor(triple).?.findEntry("NGRAM-TABLE").?.adapter.?);
+                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest.LOCK_FILE, .data = try lf.serialize(a) });
+            } else {
+                lf.deinit();
+                lf = manifest.Lockfile.init(gpa);
+            }
         }
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest.MANIFEST_FILE, .data = step.yaml });
         var m = try manifest.Manifest.parseFromYaml(gpa, step.yaml);
