@@ -272,8 +272,8 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installTransactional" },
                 .name = "STORE_DIR",
-                .count = 3,
-                .reason = "writer transaction target for live dir ensure, runtime copy, and partial copy",
+                .count = 2,
+                .reason = "writer transaction target for live dir ensure and runtime copy",
                 .remover = "none: transaction publish writer",
             },
             .{
