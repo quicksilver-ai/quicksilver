@@ -545,7 +545,9 @@ zsh_out1=$(
     sh -s -- --release-dir "$release" < "$TEST_INSTALLER"
 )
 grep -Fq "qpk: updated shell profile: $zsh_home/.zshenv" <<< "$zsh_out1"
+grep -Fq "Note: new shells have qpk on PATH automatically. To use qpk in this shell now, run:" <<< "$zsh_out1"
 grep -Fq "$expected_posix_line" <<< "$zsh_out1"
+grep -Fq "Note: run 'qpk --help' for available commands and usage." <<< "$zsh_out1"
 test "$(grep -Fxc "$expected_posix_line" "$zsh_home/.zshenv")" = 1
 if command -v zsh >/dev/null 2>&1; then
   zsh_ver=$(env HOME="$zsh_home" PATH="/usr/bin:/bin" zsh -c 'qpk --version' 2>&1)
@@ -643,14 +645,23 @@ if grep -Fq "qpk: updated shell profile:" <<< "$inpath_out"; then
   echo "already-in-PATH run unexpectedly updated profile" >&2
   exit 1
 fi
+grep -Fq "Note: run 'qpk --help' for available commands and usage." <<< "$inpath_out"
 
 # 6f. --no-modify-path and QPK_NO_MODIFY_PATH=1 leave start files untouched.
 nomod_home="$work/nomod-home"
 mkdir -p "$nomod_home"
-env -u QPK_INSTALL_DIR -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
-  HOME="$nomod_home" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
-  sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER" >/dev/null
+nomod_out=$(
+  env -u QPK_INSTALL_DIR -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+    HOME="$nomod_home" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
+    sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER"
+)
 test ! -e "$nomod_home/.zshenv"
+grep -Fq "To use qpk in this shell, run:" <<< "$nomod_out"
+if grep -Fq "new shells have qpk on PATH automatically" <<< "$nomod_out"; then
+  echo "--no-modify-path unexpectedly claimed new shells have qpk on PATH automatically" >&2
+  exit 1
+fi
+grep -Fq "Note: run 'qpk --help' for available commands and usage." <<< "$nomod_out"
 
 nomod_env_home="$work/nomod-env-home"
 mkdir -p "$nomod_env_home"

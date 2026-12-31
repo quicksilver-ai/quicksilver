@@ -135,9 +135,9 @@ pub fn deriveDefaultPackageNameAlloc(allocator: Allocator, cwd_path: []const u8)
 
 /// Resolve the package name for `qpk init`: explicit positional wins verbatim (validated later),
 /// otherwise derive from the current working directory basename.
-pub fn resolvePackageNameAlloc(allocator: Allocator, io: std.Io, explicit_opt: ?[]const u8) ![]u8 {
+pub fn resolvePackageNameAlloc(allocator: Allocator, explicit_opt: ?[]const u8) ![]u8 {
     if (explicit_opt) |explicit| return allocator.dupe(u8, explicit);
-    const cwd = try std.process.currentPathAlloc(io, allocator);
+    const cwd = try @import("home_env.zig").currentFolder(allocator);
     defer allocator.free(cwd);
     return deriveDefaultPackageNameAlloc(allocator, cwd);
 }
@@ -831,6 +831,28 @@ test "project_init: a write that fails at any target leaves no quickpack.yaml, a
     }
 }
 
+test "a folder whose full path is too long (#2090)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const home_env = @import("home_env.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var orig = try fsopen.openDir(a, fsopen.CWD, ".", .{ .source = .typed, .max_bytes = 0 });
+    defer orig.close();
+    defer fsopen.changeDirFd(orig.fd) catch @panic("cannot go back to the first folder");
+    try fsopen.changeDirFd(tmp.dir.handle);
+    // Each step down is short.
+    const step: [200]u8 = @splat('d');
+    for (0..std.fs.max_path_bytes / step.len + 1) |_| {
+        try std.Io.Dir.cwd().createDir(io, &step, .default_dir);
+        try fsopen.changeDirPath(a, &step);
+    }
+    try std.testing.expectError(error.PathTooLong, home_env.currentFolder(a));
+    try std.testing.expectError(error.PathTooLong, home_env.refuseQpkHomeAsProject(a, .{}));
+    try std.testing.expectError(error.PathTooLong, resolvePackageNameAlloc(a, null));
+    try std.testing.expectError(error.PathTooLong, @import("target_context.zig").resolveTargetContext(a, io, .{}, null, "cpu", null));
+}
+
 test "error-path: deriveDefaultPackageNameAlloc, resolvePackageNameAlloc, renderInitManifestAlloc, mergeExistingGitignoreAlloc, prepareGitignore, commitGitignore" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -846,14 +868,14 @@ test "error-path: deriveDefaultPackageNameAlloc, resolvePackageNameAlloc, render
     defer dir.close();
 
     const runs = try qsgate.run(struct {
-        fn body(fa: Allocator, io_arg: std.Io, dir_fd: fsopen.Fd) !void {
+        fn body(fa: Allocator, dir_fd: fsopen.Fd) !void {
             const d1 = try deriveDefaultPackageNameAlloc(fa, "/tmp/My Cool App");
             defer fa.free(d1);
 
-            const r1 = try resolvePackageNameAlloc(fa, io_arg, "explicit-app");
+            const r1 = try resolvePackageNameAlloc(fa, "explicit-app");
             defer fa.free(r1);
 
-            const r2 = try resolvePackageNameAlloc(fa, io_arg, null);
+            const r2 = try resolvePackageNameAlloc(fa, null);
             defer fa.free(r2);
 
             const y = try renderInitManifestAlloc(fa, "oom-app");
@@ -867,6 +889,6 @@ test "error-path: deriveDefaultPackageNameAlloc, resolvePackageNameAlloc, render
             defer plan.deinit(fa);
             _ = try commitGitignore(fa, dir_fd, &plan);
         }
-    }.body, .{ io, dir.fd });
+    }.body, .{dir.fd});
     try std.testing.expect(runs >= 4);
 }
