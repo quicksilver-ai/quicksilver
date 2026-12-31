@@ -901,7 +901,7 @@ pub const MtpController = struct {
     }
 };
 
-// ── 3. Batched Pooled Drafter Coordinator (`B = 1..64`) ──────────────────────
+// ── 3. Batched Pooled Drafter Coordinator ────────────────────────────────────
 
 pub const PoolSlot = struct {
     state: SlotState = .free,

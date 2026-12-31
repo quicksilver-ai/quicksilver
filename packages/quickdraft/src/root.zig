@@ -7,12 +7,12 @@
 //! - `tree`: 512-node `TreeDraft`, topological & preorder flattening, causal attention masks (`u8`/`bool`/bitset/`f32`),
 //!   ancestor path tables, path extraction, and longest-accepted-path + bonus-token resolution
 //! - `verify`: Target-match (`verifyGreedy`) & exact Leviathan/SpecInfer stochastic rejection sampling with `Philox4x32`
-//!   (4x32-10) PRNG, explicit `ProposalKind` (`.point_mass` / `.q_rows`), one shared EOS rule, and batched `B=1..64`
+//!   (4x32-10) PRNG, explicit `ProposalKind` (`.point_mass` / `.q_rows`), one shared EOS rule, and batched
 //!   verification deriving stochastic seeds from `(Handle, round)`
 //! - `planner`: Online EMA `AcceptanceTracker` (keyed by full `Handle`), IRLS `VerifyBudget`, exact-shape `StepCosts`,
 //!   compute-knee guard, `AdaptiveWidthPlan`, `SplashGroupPlanner`, and best-first marginal-EV `allocateSplashTreeBudget`
 //! - `drafters`: `Drafter` interface + `DFlash2Controller`, `MtpController`,
-//!   and heap-owned `BatchDraftPool` (`B=1..64` generation-tagged slot state machine, round tokens, `abort`,
+//!   and heap-owned `BatchDraftPool` (generation-tagged slot state machine, round tokens, `abort`,
 //!   validate-then-mutate pack/unpack/commit, and controller `ext` hooks)
 //! - `lookup`: Single-owner `SuffixIndex` (lossless 4-gram `u128` hash + 8-candidate chain, `STRONG_SUFFIX`,
 //!   committed-only `tailAgreement`, deferred prompt indexing, linked-list `copyAheadTree`) and stateless PLD helpers

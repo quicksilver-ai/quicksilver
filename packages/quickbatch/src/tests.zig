@@ -698,7 +698,7 @@ test "quickbatch.c_abi: end-to-end version, radix, slot pool, scheduler, stale h
     var ver: c_abi.QbVersion = .{};
     try std.testing.expectEqual(c_abi.QB_ABI_VERSION, c_abi.qb_version(&ver));
     try std.testing.expectEqual(@as(u32, 7), ver.abi_version);
-    try std.testing.expectEqualStrings("0.5.0", std.mem.span(c_abi.qb_version_string()));
+    try std.testing.expectEqualStrings("0.6.0", std.mem.span(c_abi.qb_version_string()));
     try std.testing.expectEqualStrings("", std.mem.span(c_abi.qb_last_error()));
 
     // Invalid state_kinds (0 or unknown) MUST be refused on radix/slot_pool create with clear diagnostic.
