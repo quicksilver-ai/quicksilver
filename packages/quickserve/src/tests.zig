@@ -9825,6 +9825,8 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
     const io = std.testing.io;
 
     const N: usize = 256;
+    // Only for a server that hangs. Under TSan all answers come close together at the end, after many seconds.
+    const ANSWER_LIMIT_MS = 120_000;
     // One process holds both client and server sockets (2 * N + reserve FDs); raise soft
     // RLIMIT_NOFILE within the existing hard limit and restore afterwards.
     const old_limit = std.posix.getrlimit(.NOFILE) catch null;
@@ -9837,7 +9839,7 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
     try std.testing.expect(eff_max_conn >= N);
 
     var server: ConnServer = undefined;
-    try server.start(.normal, .{ .max_connections = eff_max_conn });
+    try server.start(.normal, .{ .max_connections = eff_max_conn, .head_read_timeout_ms = ANSWER_LIMIT_MS });
     defer server.stop();
 
     // All 256 stay open together. They connect in groups, each after the server has accepted the one before: macOS
@@ -9861,6 +9863,7 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
         other_status: std.atomic.Value(usize) = .init(0),
         send_errors: std.atomic.Value(usize) = .init(0),
         read_errors: std.atomic.Value(usize) = .init(0),
+        slowest_ms: std.atomic.Value(i64) = .init(0),
     };
     var shared: Shared = .{ .clients = &clients };
 
@@ -9868,9 +9871,7 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
         fn run(s: *Shared, idx: usize) void {
             const client = s.clients[idx];
             _ = s.ready.fetchAdd(1, .acq_rel);
-            while (!s.go.load(.acquire)) {
-                std.atomic.spinLoopHint();
-            }
+            while (!s.go.load(.acquire)) testSleepMs(1);
             const wire =
                 "POST /v1/completions HTTP/1.1\r\n" ++
                 "Host: 127.0.0.1\r\n" ++
@@ -9882,11 +9883,13 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
                 _ = s.send_errors.fetchAdd(1, .acq_rel);
                 return;
             };
-            const raw = client.readAll(15_000) catch {
+            const sent_ms = testNowMs();
+            const raw = client.readAll(ANSWER_LIMIT_MS) catch {
                 _ = s.read_errors.fetchAdd(1, .acq_rel);
                 return;
             };
             defer std.testing.allocator.free(raw);
+            _ = s.slowest_ms.fetchMax(testNowMs() - sent_ms, .acq_rel);
             if (std.mem.startsWith(u8, raw, "HTTP/1.1 200")) {
                 _ = s.ok_count.fetchAdd(1, .acq_rel);
             } else if (std.mem.startsWith(u8, raw, "HTTP/1.1 503")) {
@@ -9918,8 +9921,9 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
     for (clients[0..opened]) |c| c.close();
     opened = 0;
 
+    std.debug.print("DEBUG 256 clients: slowest answer {d} ms\n", .{shared.slowest_ms.load(.acquire)});
     errdefer std.debug.print(
-        "256-client burst: ok={d} 503={d} other={d} send_err={d} read_err={d} submits={d}\n",
+        "256-client burst: ok={d} 503={d} other={d} send_err={d} read_err={d} submits={d} slowest={d} ms\n",
         .{
             shared.ok_count.load(.acquire),
             shared.status_503.load(.acquire),
@@ -9927,6 +9931,7 @@ test "http: 256 simultaneous clients connect and complete with zero 503s or rese
             shared.send_errors.load(.acquire),
             shared.read_errors.load(.acquire),
             server.fake.submit_count.load(.acquire),
+            shared.slowest_ms.load(.acquire),
         },
     );
     try std.testing.expectEqual(@as(usize, 0), shared.send_errors.load(.acquire));
