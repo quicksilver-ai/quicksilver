@@ -175,7 +175,7 @@ def case_clients_that_never_read(qsrv, work):
     server = Server(qsrv, work, "never-read", "--max-connections", str(slots))
     clients = []
     try:
-        request = b"GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n" * 1000
+        request = b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n" * 1000
         for _ in range(slots):
             client = socket.create_connection(("127.0.0.1", server.port), timeout=10)
             clients.append(client)
@@ -199,7 +199,7 @@ def case_stop_with_a_hung_engine(qsrv, work):
     server = Server(qsrv, work, "hung-engine")
     try:
         body = b'{"model":"hang","prompt":"a","max_tokens":4}'
-        head = f"POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+        head = f"POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {len(body)}\r\n\r\n".encode()
         with socket.create_connection(("127.0.0.1", server.port), timeout=10) as client:
             client.sendall(head + body)
             server.wait_log("engine: submitted")

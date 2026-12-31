@@ -51,6 +51,7 @@ const Device = struct {
     major: u32,
     minor: u32,
     warp: u32,
+    sm_count: u32,
     modules_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     /// The loaded cubin files, each referenced by its kernels only. Guarded by `modules_mu`.
     modules: std.ArrayList(*Module) = .empty,
@@ -77,6 +78,9 @@ fn attribute(cu: *const api.Driver, ordinal: c_int, id: c_int) Error!u32 {
 }
 fn init(cfg: hal.BackendConfig, info: *hal.DeviceInfo) Error!H {
     try hal.validateBackendConfig(cfg);
+    if (comptime builtin.is_test) {
+        if (test_driver_installed) return FakeDriver.initBackend(info);
+    }
     const lib = try api.open(&.{"libcuda.so.1"});
     errdefer api.close(lib);
     const cu = try api.bind(api.Driver,lib);
@@ -87,6 +91,7 @@ fn init(cfg: hal.BackendConfig, info: *hal.DeviceInfo) Error!H {
     var mem: usize = 0;
     const major = try attribute(&cu, ordinal, 75);
     const minor = try attribute(&cu, ordinal, 76);
+    const sm_count = try attribute(&cu, ordinal, 16);
     try check(cu.cuDriverGetVersion(&version),"cuDriverGetVersion",error.DeviceInfoFailed);
     try check(cu.cuDeviceTotalMem_v2(&mem,ordinal),"cuDeviceTotalMem",error.DeviceInfoFailed);
     info.* = .{
@@ -108,7 +113,7 @@ fn init(cfg: hal.BackendConfig, info: *hal.DeviceInfo) Error!H {
     errdefer alloc.destroy(d);
     var ctx: H = undefined;
     try check(cu.cuDevicePrimaryCtxRetain(&ctx,ordinal),"cuDevicePrimaryCtxRetain",error.BackendUnavailable);
-    d.* = .{.driver=lib,.cu=cu,.ctx=ctx,.ordinal=ordinal,.major=major,.minor=minor,.warp=info.warp_size};
+    d.* = .{.driver=lib,.cu=cu,.ctx=ctx,.ordinal=ordinal,.major=major,.minor=minor,.warp=info.warp_size,.sm_count=sm_count};
     return d;
 }
 fn deviceRelease(p: H) void { release(as(Device,p)); }
@@ -529,6 +534,43 @@ pub fn memGetInfo(dev: device.Device) Error!MemInfo {
     var total_b: usize = 0;
     try check(d.cu.cuMemGetInfo_v2(&free_b, &total_b), "cuMemGetInfo_v2", error.DeviceInfoFailed);
     return .{ .free_bytes = free_b, .total_bytes = total_b };
+}
+
+/// CUDA compute capability (`major.minor`) reported by the opened CUDA device.
+pub const ComputeCap = struct {
+    major: u32,
+    minor: u32,
+};
+
+/// Returns the compute capability (`major.minor`) of an opened CUDA device without reopening `libcuda`.
+pub fn computeCap(dev: device.Device) Error!ComputeCap {
+    try requireCuda(dev.vt, "computeCap");
+    const d = as(Device, dev.raw);
+    return .{ .major = d.major, .minor = d.minor };
+}
+
+/// Returns the hardware SM count (`CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT`) of an opened CUDA device.
+pub fn smCount(dev: device.Device) Error!u32 {
+    try requireCuda(dev.vt, "smCount");
+    const d = as(Device, dev.raw);
+    return d.sm_count;
+}
+
+/// Stream-ordered device byte fill (`cuMemsetD8Async`) on `stream` into `dst` at `dst_offset`.
+/// Validates CUDA handles, device ownership, and buffer bounds through `Buffer.range`, and holds
+/// `Stream.submit_mu` so fills never interleave with another thread's command-buffer submission.
+/// Replaces out-of-backend `dlopen("libcuda.so.1")`.
+pub fn memsetD8(stream: device.Stream, dst: buffer.Buffer, dst_offset: usize, value: u8, bytes: usize) Error!void {
+    try requireCuda(stream.vt, "memsetD8");
+    try requireCuda(dst.vt, "memsetD8");
+    const s = as(Stream, stream.raw);
+    const addr = try as(Buffer, dst.raw).range(s, dst_offset, bytes);
+    if (bytes == 0) return;
+    try s.d.push();
+    defer s.d.pop();
+    _ = std.c.pthread_mutex_lock(&s.submit_mu);
+    defer _ = std.c.pthread_mutex_unlock(&s.submit_mu);
+    try check(s.d.cu.cuMemsetD8Async(addr, value, bytes, s.raw), "cuMemsetD8Async", error.CommandBufferExecutionFailed);
 }
 
 /// Truly asynchronous Host-to-Device copy on `stream` into `dst` at `dst_offset` without
@@ -1764,6 +1806,8 @@ pub const vtable: hal.VTable = .{
     .lastError=api.lastError,
 };
 
+var test_driver_installed: bool = false;
+
 // A driver without a GPU: `cuEventSynchronize` blocks until the test opens the gate.
 const FakeDriver = struct {
     var gate: std.atomic.Value(bool) = .init(true);
@@ -1785,6 +1829,22 @@ const FakeDriver = struct {
     var streams: std.atomic.Value(i32) = .init(0);
     var contexts_released: std.atomic.Value(u32) = .init(0);
     var stream_syncs: u32 = 0;
+    var memset_calls: u32 = 0;
+    var last_memset_addr: u64 = 0;
+    var last_memset_val: u8 = 0;
+    var last_memset_len: usize = 0;
+    var accept_all_kernels: bool = false;
+    var fail_at_call: ?u32 = null;
+    var fault_calls: std.atomic.Value(u32) = .init(0);
+    var fake_major: u32 = 12;
+    var fake_minor: u32 = 0;
+    var fake_sm_count: u32 = 170;
+
+    fn shouldInjectFault() bool {
+        const idx = fault_calls.fetchAdd(1, .acq_rel);
+        if (fail_at_call) |target| return idx == target;
+        return false;
+    }
     var token: u8 = 0;
     var stream_tokens: [32]u8 = @splat(0);
     var next_stream_id: std.atomic.Value(usize) = .init(0);
@@ -1859,11 +1919,18 @@ const FakeDriver = struct {
         }
     }
 
-    fn loadModule(out: *H,_: [*]const u8) callconv(.c) c_int { out.* = &token; modules += 1; module_loads += 1; return 0; }
+    fn loadModule(out: *H,_: [*]const u8) callconv(.c) c_int {
+        if (shouldInjectFault()) return 2;
+        out.* = &token;
+        modules += 1;
+        module_loads += 1;
+        return 0;
+    }
     fn unloadModule(_: H) callconv(.c) c_int { modules -= 1; return 0; }
-    /// Knows the kernels whose name starts with `k`.
+    /// Knows the kernels whose name starts with `k` (or all names when `accept_all_kernels` is set).
     fn getFunction(out: *H,_: H,name: [*:0]const u8) callconv(.c) c_int {
-        if (name[0] != 'k') return 500;
+        if (shouldInjectFault()) return 500;
+        if (!accept_all_kernels and name[0] != 'k') return 500;
         const idx = next_func_id % func_tokens.len;
         next_func_id += 1;
         out.* = &func_tokens[idx];
@@ -1877,35 +1944,72 @@ const FakeDriver = struct {
         return 0;
     }
     fn memAlloc(out: *u64, bytes: usize) callconv(.c) c_int {
+        if (shouldInjectFault()) return 2;
         out.* = 0x1000 * @as(u64, device_allocs + 1);
         mem_free_bytes -|= bytes;
         device_allocs += 1;
         device_live += 1;
         return 0;
     }
-    fn memAllocManaged(out: *u64, _: usize, _: u32) callconv(.c) c_int { out.* = @intFromPtr(&pinned_token); device_allocs += 1; device_live += 1; return 0; }
+    fn memAllocManaged(out: *u64, _: usize, _: u32) callconv(.c) c_int {
+        if (shouldInjectFault()) return 2;
+        out.* = @intFromPtr(&pinned_token);
+        device_allocs += 1;
+        device_live += 1;
+        return 0;
+    }
     fn memFree(_: u64) callconv(.c) c_int { device_frees += 1; device_live -= 1; return 0; }
-    fn memHostAlloc(out: *?*anyopaque, _: usize, _: u32) callconv(.c) c_int { out.* = &pinned_token; host_allocs += 1; pinned_live += 1; return 0; }
+    fn memHostAlloc(out: *?*anyopaque, _: usize, _: u32) callconv(.c) c_int {
+        if (shouldInjectFault()) return 2;
+        out.* = &pinned_token;
+        host_allocs += 1;
+        pinned_live += 1;
+        return 0;
+    }
     fn memFreeHost(_: *anyopaque) callconv(.c) c_int { host_frees += 1; pinned_live -= 1; return 0; }
-    fn memHostRegister(_: *anyopaque, _: usize, _: u32) callconv(.c) c_int { host_registers += 1; registered_live += 1; return 0; }
+    fn memHostRegister(_: *anyopaque, _: usize, _: u32) callconv(.c) c_int {
+        if (shouldInjectFault()) return 2;
+        host_registers += 1;
+        registered_live += 1;
+        return 0;
+    }
     fn memHostUnregister(_: *anyopaque) callconv(.c) c_int { host_unregisters += 1; registered_live -= 1; return 0; }
     fn memHostGetDevicePointer(out: *u64, ptr: *anyopaque, _: u32) callconv(.c) c_int {
         if (get_dev_ptr_status != 0) return get_dev_ptr_status;
+        if (shouldInjectFault()) return 1;
         out.* = @intFromPtr(ptr);
         return 0;
     }
     fn beginCapture(_: H, _: c_int) callconv(.c) c_int { graph_captures += 1; return 0; }
     fn endCapture(_: H, out: *H) callconv(.c) c_int {
+        if (shouldInjectFault()) return 901;
         graph_end_captures += 1;
         out.* = &token;
         _ = graphs_live.fetchAdd(1, .acq_rel);
         return 0;
     }
-    fn graphInstantiate(out: *H, _: H, _: u64) callconv(.c) c_int { out.* = &token; _ = graph_execs_live.fetchAdd(1, .acq_rel); return 0; }
-    fn graphUpload(_: H, _: H) callconv(.c) c_int { graph_uploads += 1; return 0; }
+    fn graphInstantiate(out: *H, _: H, _: u64) callconv(.c) c_int {
+        if (shouldInjectFault()) return 2;
+        out.* = &token;
+        _ = graph_execs_live.fetchAdd(1, .acq_rel);
+        return 0;
+    }
+    fn graphUpload(_: H, _: H) callconv(.c) c_int {
+        if (shouldInjectFault()) return 2;
+        graph_uploads += 1;
+        return 0;
+    }
     fn graphLaunch(_: H, _: H) callconv(.c) c_int { graph_launches += 1; return 0; }
     fn graphDestroy(_: H) callconv(.c) c_int { graph_destroys += 1; _ = graphs_live.fetchSub(1, .acq_rel); return 0; }
     fn graphExecDestroy(_: H) callconv(.c) c_int { _ = graph_execs_live.fetchSub(1, .acq_rel); return 0; }
+    fn memsetD8AsyncFake(addr: u64, val: u8, bytes: usize, _: H) callconv(.c) c_int {
+        if (shouldInjectFault()) return 2;
+        memset_calls += 1;
+        last_memset_addr = addr;
+        last_memset_val = val;
+        last_memset_len = bytes;
+        return 0;
+    }
 
     fn reset() void {
         next_stream_id.store(0, .release);
@@ -1957,6 +2061,16 @@ const FakeDriver = struct {
         last_tmap_swizzle = -1;
         last_tmap_l2 = -1;
         stream_syncs = 0;
+        memset_calls = 0;
+        last_memset_addr = 0;
+        last_memset_val = 0;
+        last_memset_len = 0;
+        accept_all_kernels = false;
+        fail_at_call = null;
+        fault_calls.store(0, .release);
+        fake_major = 12;
+        fake_minor = 0;
+        fake_sm_count = 170;
         contexts_released.store(0,.release);
     }
     fn push(_: H) callconv(.c) c_int { return 0; }
@@ -1968,6 +2082,7 @@ const FakeDriver = struct {
     fn popCtx(out: *H) callconv(.c) c_int { out.* = &token; return 0; }
     fn ctxRelease(_: c_int) callconv(.c) c_int { _ = contexts_released.fetchAdd(1,.acq_rel); return 0; }
     fn newStream(out: *H,_: u32) callconv(.c) c_int {
+        if (shouldInjectFault()) return 2;
         const idx = next_stream_id.fetchAdd(1, .acq_rel) % stream_tokens.len;
         out.* = &stream_tokens[idx];
         _ = streams.fetchAdd(1,.acq_rel);
@@ -1981,6 +2096,7 @@ const FakeDriver = struct {
         return 0;
     }
     fn memcpyH2D(dst: u64, _: [*]const u8, len: usize, _: H) callconv(.c) c_int {
+        if (shouldInjectFault()) return 2;
         h2d_calls += 1;
         last_h2d_addr = dst;
         last_h2d_len = len;
@@ -1988,6 +2104,7 @@ const FakeDriver = struct {
     }
     fn memcpyD2H(_: [*]u8, _: u64, _: usize, _: H) callconv(.c) c_int { return 0; }
     fn newEvent(out: *H,_: u32) callconv(.c) c_int {
+        if (shouldInjectFault()) return 2;
         const idx = next_event_id.fetchAdd(1, .acq_rel) % event_tokens.len;
         out.* = &event_tokens[idx];
         _ = events.fetchAdd(1,.acq_rel);
@@ -2058,8 +2175,7 @@ const FakeDriver = struct {
         out.opaque_words[0] = addr;
         return 0;
     }
-    fn device() !*Device {
-        reset();
+    fn makeDevice() !*Device {
         var cu: api.Driver = undefined;
         cu.cuCtxPushCurrent_v2 = push;
         cu.cuGetErrorName = errorName;
@@ -2071,6 +2187,7 @@ const FakeDriver = struct {
         cu.cuMemGetInfo_v2 = memGetInfoFake;
         cu.cuMemcpyHtoDAsync_v2 = memcpyH2D;
         cu.cuMemcpyDtoHAsync_v2 = memcpyD2H;
+        cu.cuMemsetD8Async = memsetD8AsyncFake;
         cu.cuEventCreate = newEvent;
         cu.cuEventDestroy_v2 = freeEvent;
         cu.cuEventRecord = record;
@@ -2102,7 +2219,31 @@ const FakeDriver = struct {
         cu.cuMemHostUnregister = memHostUnregister;
         cu.cuMemHostGetDevicePointer_v2 = memHostGetDevicePointer;
         const d = try alloc.create(Device);
-        d.* = .{.driver=null,.cu=cu,.ordinal=0,.ctx=&token,.major=12,.minor=1,.warp=32};
+        d.* = .{.driver=null,.cu=cu,.ordinal=0,.ctx=&token,.major=fake_major,.minor=fake_minor,.warp=32,.sm_count=fake_sm_count};
+        return d;
+    }
+    fn device() !*Device {
+        reset();
+        return makeDevice();
+    }
+    fn initBackend(info: *hal.DeviceInfo) Error!H {
+        const d = makeDevice() catch return error.OutOfMemory;
+        info.* = .{
+            .backend = .cuda,
+            .api_version = 12 * 65536 + 8,
+            .memory_size_bytes = mem_total_bytes,
+            .max_threads_per_block = 1024,
+            .shared_mem_per_block_bytes = 49152,
+            .warp_size = 32,
+            .matrix_accel = .nvidia_wmma,
+            .has_unified_memory = false,
+        };
+        const name_s = "fake-cuda-device";
+        @memcpy(info.name_buf[0..name_s.len], name_s);
+        info.name_len = name_s.len;
+        const pci_s = "0000:01:00.0";
+        @memcpy(info.pci_bus_id_buf[0..pci_s.len], pci_s);
+        info.pci_bus_id_len = pci_s.len;
         return d;
     }
     /// One launch of a kernel without arguments.
@@ -2436,6 +2577,13 @@ fn fakeBuffer(vt: *const hal.VTable, raw: H, len: usize) buffer.Buffer {
         .ptr = null,
         .len = len,
         .domain = .device_local,
+    };
+}
+
+fn fakeStream(vt: *const hal.VTable, raw: H) device.Stream {
+    return .{
+        .vt = vt,
+        .raw = raw,
     };
 }
 
@@ -3396,4 +3544,169 @@ test "cuda: memGetInfo, checked copyH2DAsync, streamSynchronize, GpuEvent, and R
     streamRelease(s1_raw);
     deviceRelease(d1);
     try FakeDriver.expectAllFreed();
+}
+
+/// Test-only CUDA driver injection hook (compiled out of non-test builds).
+/// Lets downstream repositories (such as `qwen4`) run full init & runtime unwind failure-index
+/// sweeps against `quicksilver`'s CUDA backend on host without a physical NVIDIA GPU.
+pub const test_driver = if (builtin.is_test) struct {
+    pub const LiveCounts = struct {
+        device_live: i32,
+        pinned_live: i32,
+        registered_live: i32,
+        modules_live: i32,
+        streams_live: i32,
+        events_live: i32,
+        graphs_live: i32,
+        graph_execs_live: i32,
+    };
+
+    pub fn install() void {
+        FakeDriver.reset();
+        FakeDriver.accept_all_kernels = true;
+        test_driver_installed = true;
+    }
+
+    pub fn uninstall() void {
+        test_driver_installed = false;
+        FakeDriver.reset();
+    }
+
+    pub fn reset() void {
+        FakeDriver.reset();
+        FakeDriver.accept_all_kernels = true;
+    }
+
+    pub fn setDeviceProps(major: u32, minor: u32, sms: u32, total_bytes: usize, free_bytes: usize) void {
+        FakeDriver.fake_major = major;
+        FakeDriver.fake_minor = minor;
+        FakeDriver.fake_sm_count = sms;
+        FakeDriver.mem_total_bytes = total_bytes;
+        FakeDriver.mem_free_bytes = free_bytes;
+    }
+
+    pub fn setFailAtCall(index: ?u32) void {
+        FakeDriver.fail_at_call = index;
+        FakeDriver.fault_calls.store(0, .release);
+    }
+
+    pub fn faultCount() u32 {
+        return FakeDriver.fault_calls.load(.acquire);
+    }
+
+    pub fn liveCounts() LiveCounts {
+        return .{
+            .device_live = FakeDriver.device_live,
+            .pinned_live = FakeDriver.pinned_live,
+            .registered_live = FakeDriver.registered_live,
+            .modules_live = FakeDriver.modules,
+            .streams_live = FakeDriver.streams.load(.acquire),
+            .events_live = FakeDriver.events.load(.acquire),
+            .graphs_live = FakeDriver.graphs_live.load(.acquire),
+            .graph_execs_live = FakeDriver.graph_execs_live.load(.acquire),
+        };
+    }
+
+    pub fn expectAllFreed() !void {
+        try FakeDriver.expectAllFreed();
+        try std.testing.expectEqual(@as(i32, 0), FakeDriver.modules);
+    }
+} else struct {};
+
+test "cuda: computeCap, smCount, memsetD8, and test_driver failure-index sweep" {
+    const d1 = try FakeDriver.device();
+    const dev1 = fakeDevice(&vtable, d1);
+
+    var non_cuda_vt = vtable;
+    non_cuda_vt.kind = .metal;
+    var dummy_non_cuda: u8 = 0;
+    const bad_dev = fakeDevice(&non_cuda_vt, &dummy_non_cuda);
+
+    const cap = try computeCap(dev1);
+    try std.testing.expectEqual(@as(u32, 12), cap.major);
+    try std.testing.expectEqual(@as(u32, 0), cap.minor);
+    try std.testing.expectEqual(@as(u32, 170), try smCount(dev1));
+    try std.testing.expectError(error.UnsupportedOperation, computeCap(bad_dev));
+    try std.testing.expectError(error.UnsupportedOperation, smCount(bad_dev));
+
+    const s1_raw = try streamCreate(d1);
+    const s1 = fakeStream(&vtable, s1_raw);
+    const b1_res = try bufferAlloc(d1, 4096, .device_local);
+    const b1 = fakeBuffer(&vtable, b1_res.raw, 4096);
+    const bad_stream = fakeStream(&non_cuda_vt, &dummy_non_cuda);
+    const bad_buf = fakeBuffer(&non_cuda_vt, &dummy_non_cuda, 4096);
+
+    try memsetD8(s1, b1, 0, 0, 0);
+    try std.testing.expectEqual(@as(u32, 0), FakeDriver.memset_calls);
+    try memsetD8(s1, b1, 16, 0xAB, 4080);
+    try std.testing.expectEqual(@as(u32, 1), FakeDriver.memset_calls);
+    try std.testing.expectEqual((try bufferDeviceAddress(b1)) + 16, FakeDriver.last_memset_addr);
+    try std.testing.expectEqual(@as(u8, 0xAB), FakeDriver.last_memset_val);
+    try std.testing.expectEqual(@as(usize, 4080), FakeDriver.last_memset_len);
+    // Out-of-bounds and non-CUDA handle checks
+    try std.testing.expectError(error.InvalidShape, memsetD8(s1, b1, 16, 0, 4081));
+    try std.testing.expectError(error.UnsupportedOperation, memsetD8(bad_stream, b1, 0, 0, 64));
+    try std.testing.expectError(error.UnsupportedOperation, memsetD8(s1, bad_buf, 0, 0, 64));
+
+    // Cross-device ownership check (and verifying second initBackend does NOT wipe live counters)
+    test_driver_installed = true;
+    defer test_driver_installed = false;
+    var info2: hal.DeviceInfo = .{};
+    const d2 = try init(.{}, &info2);
+    const s2_raw = try streamCreate(d2);
+    const s2 = fakeStream(&vtable, s2_raw);
+    try std.testing.expectError(error.InvalidShape, memsetD8(s2, b1, 0, 0, 64));
+    try std.testing.expectEqual(@as(i32, 1), FakeDriver.device_live);
+    streamRelease(s2_raw);
+    deviceRelease(d2);
+
+    bufferRelease(b1_res.raw);
+    streamRelease(s1_raw);
+    deviceRelease(d1);
+    try FakeDriver.expectAllFreed();
+
+    test_driver.install();
+    defer test_driver.uninstall();
+
+    // Failure-index sweep through public `test_driver` hook (including cuModuleGetFunction)
+    const Step = struct {
+        fn run(raw: H, dev: device.Device) Error!void {
+            const s_raw = try streamCreate(raw);
+            errdefer streamRelease(s_raw);
+            const s = fakeStream(&vtable, s_raw);
+            const b_res = try bufferAlloc(raw, 256, .device_local);
+            errdefer bufferRelease(b_res.raw);
+            const b = fakeBuffer(&vtable, b_res.raw, 256);
+            var ev = try GpuEvent.init(dev);
+            errdefer ev.deinit();
+            var host_buf: [64]u8 = @splat(0);
+            var reg = try HostRegistration.init(dev, &host_buf, host_buf.len);
+            errdefer reg.deinit();
+            const cubin = fakeCubin(16);
+            const k = try loadCubin(as(Device, raw), &cubin, "k_sweep");
+            errdefer kernelRelease(k.raw);
+            try memsetD8(s, b, 0, 0, 256);
+            kernelRelease(k.raw);
+            reg.deinit();
+            ev.deinit();
+            bufferRelease(b_res.raw);
+            streamRelease(s_raw);
+        }
+    };
+    var idx: u32 = 0;
+    while (idx < 32) : (idx += 1) {
+        test_driver.reset();
+        test_driver.setFailAtCall(idx);
+        var info: hal.DeviceInfo = .{};
+        const raw = try init(.{}, &info);
+        const dev = fakeDevice(&vtable, raw);
+        const succeeded = blk: {
+            Step.run(raw, dev) catch break :blk false;
+            break :blk true;
+        };
+        deviceRelease(raw);
+        try test_driver.expectAllFreed();
+        if (succeeded) break;
+    }
+    try std.testing.expect(idx > 0 and idx < 32);
 }

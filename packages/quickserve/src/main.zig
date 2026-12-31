@@ -841,6 +841,7 @@ pub fn main(init: std.process.Init) !void {
                 .max_connections = parsed.max_connections,
                 .max_body_bytes = parsed.max_body_bytes,
                 .api_key = parsed.api_key,
+                .allow_origins = parsed.allowOrigins(),
                 .sampling_defaults = sampling_defaults,
                 .chat_template = template_status,
                 .diag_clock = diag_clock,

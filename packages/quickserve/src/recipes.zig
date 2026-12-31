@@ -2086,6 +2086,71 @@ test "error-path: resolveEffectiveProjectDir" {
     try std.testing.expect(runs >= 2);
 }
 
+test "error-path: enforceSingleGpuForVendor, checkPromptOnlyAmbiguousVendor" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+
+    var nv0 = try qd.testProfile(gpa, .{
+        .name = "nv0",
+        .vendor = qd.Vendor.nvidia,
+        .arch = qd.Arch.x86_64,
+        .os = qd.Os.linux,
+        .chip = "NVIDIA RTX 5090 A",
+        .gpu_family = "sm120",
+        .vram_gb = @as(u32, 32),
+        .endpoints = @as([]const []const u8, &.{"cuda"}),
+    }, .host);
+    defer nv0.deinit(gpa);
+
+    var nv1 = try qd.testProfile(gpa, .{
+        .name = "nv1",
+        .vendor = qd.Vendor.nvidia,
+        .arch = qd.Arch.x86_64,
+        .os = qd.Os.linux,
+        .chip = "NVIDIA RTX 5090 B",
+        .gpu_family = "sm120",
+        .vram_gb = @as(u32, 32),
+        .endpoints = @as([]const []const u8, &.{"cuda"}),
+    }, .host);
+    defer nv1.deinit(gpa);
+
+    var gpus = [_]qd.ProbedGpu{
+        .{ .id = "0000:01:00.0", .profile = nv0, .endpoints = &.{"cuda"} },
+        .{ .id = "0000:02:00.0", .profile = nv1, .endpoints = &.{"cuda"} },
+    };
+    const res: qd.DeviceResolution = .{
+        .profile = nv0,
+        .devices = &gpus,
+        .device_id = "0000:01:00.0",
+        .backend = "cuda",
+    };
+    const cuda_only = [_][]const u8{"cuda"};
+    const choices = [_]qd.devmatch.DeviceChoice{
+        .{ .device_id = "0000:01:00.0", .chip = "NVIDIA RTX 5090 A", .backends = &cuda_only },
+        .{ .device_id = "0000:02:00.0", .chip = "NVIDIA RTX 5090 B", .backends = &cuda_only },
+    };
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, r: *const qd.DeviceResolution, ch: []const qd.devmatch.DeviceChoice) !void {
+            var d1: Diagnostic = .{};
+            if (enforceSingleGpuForVendor(a, r, &d1)) |_| {
+                return error.TestUnexpectedResult;
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.MultipleGpusOfSameVendor => {},
+            }
+            var d2: Diagnostic = .{};
+            if (checkPromptOnlyAmbiguousVendor(a, ch, &d2)) |_| {
+                return error.TestUnexpectedResult;
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.MultipleGpusOfSameVendor => {},
+            }
+        }
+    }.body, .{ &res, &choices });
+    try std.testing.expect(runs >= 2);
+}
+
 /// Says that the user's own packages are used, and where they are. `qsrv` prints it before anything
 /// that depends on them.
 pub fn writeUserPackagesLine(w: *std.Io.Writer, res: *const ProjectBackendResolution) std.Io.Writer.Error!void {
@@ -2500,6 +2565,138 @@ fn resolveInstalledEnginePackage(
     }
 }
 
+fn vendorForBackend(backend: []const u8) qd.Vendor {
+    const canon = qd.backend_catalog.canonicalBackendName(backend) orelse backend;
+    const entry = qd.backend_catalog.byShorthand(canon) orelse return .unknown;
+    return switch (entry.kind) {
+        .metal => .apple,
+        .cuda => .nvidia,
+        .hip, .rdna4_hsa => .amd,
+    };
+}
+
+fn formatCardLabel(w: *std.Io.Writer, chip: []const u8, id: []const u8) !void {
+    if (chip.len > 0 and !std.mem.eql(u8, chip, id)) {
+        try w.print("{s} ({s})", .{ chip, id });
+    } else if (id.len > 0) {
+        try w.writeAll(id);
+    } else {
+        try w.writeAll(chip);
+    }
+}
+
+/// Fails closed when the chosen GPU backend has two or more GPUs of the same maker on this host
+/// (#2200): `qsrv` cannot yet pass a chosen card to the engine, so opening the engine could use
+/// a different card than the one whose recipe and memory budget were selected.
+///
+/// Single owner for AMD, NVIDIA, and Apple alike:
+/// - `cpu` backend is unaffected (never opens a GPU).
+/// - Hosts with one GPU per maker (e.g. 1 NVIDIA + 1 AMD) are unaffected.
+/// - Hosts with 2+ GPUs of the chosen backend's maker return `error.MultipleGpusOfSameVendor`,
+///   naming every card of that maker in `diag_out`.
+pub fn enforceSingleGpuForVendor(
+    allocator: Allocator,
+    resolution: *const qd.DeviceResolution,
+    diag_out: ?*Diagnostic,
+) error{ MultipleGpusOfSameVendor, OutOfMemory }!void {
+    if (std.ascii.eqlIgnoreCase(resolution.backend, "cpu")) return;
+
+    var chosen_vendor = vendorForBackend(resolution.backend);
+    if (chosen_vendor == .unknown and resolution.profile.vendor != .unknown) {
+        chosen_vendor = resolution.profile.vendor;
+    }
+    if (chosen_vendor == .unknown) {
+        for (resolution.devices) |g| {
+            if (std.ascii.eqlIgnoreCase(g.id, resolution.device_id) and g.profile.vendor != .unknown) {
+                chosen_vendor = g.profile.vendor;
+                break;
+            }
+        }
+    }
+
+    var count: usize = 0;
+    for (resolution.devices) |g| {
+        const matches = if (chosen_vendor != .unknown)
+            (g.profile.vendor == chosen_vendor or (g.profile.vendor == .unknown and g.supportsBackend(resolution.backend)))
+        else
+            g.supportsBackend(resolution.backend);
+        if (matches) count += 1;
+    }
+    if (count < 2) return;
+
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    var written: usize = 0;
+    for (resolution.devices) |g| {
+        const matches = if (chosen_vendor != .unknown)
+            (g.profile.vendor == chosen_vendor or (g.profile.vendor == .unknown and g.supportsBackend(resolution.backend)))
+        else
+            g.supportsBackend(resolution.backend);
+        if (!matches) continue;
+        if (written > 0) aw.writer.writeAll(", ") catch return error.OutOfMemory;
+        formatCardLabel(&aw.writer, g.profile.chip, g.id) catch return error.OutOfMemory;
+        written += 1;
+    }
+
+    if (chosen_vendor != .unknown) {
+        const vname = chosen_vendor.asString();
+        setDiag(
+            diag_out,
+            "found {d} {s} GPUs for backend '{s}' ({s}); qsrv cannot yet choose between multiple {s} GPUs — expose one {s} GPU or choose another backend (for example QUICKSILVER_ENDPOINT=cpu)",
+            .{ count, vname, resolution.backend, aw.written(), vname, vname },
+        );
+    } else {
+        setDiag(
+            diag_out,
+            "found {d} GPUs for backend '{s}' ({s}); qsrv cannot yet choose between multiple GPUs of one maker — expose one GPU or choose another backend (for example QUICKSILVER_ENDPOINT=cpu)",
+            .{ count, resolution.backend, aw.written() },
+        );
+    }
+    return error.MultipleGpusOfSameVendor;
+}
+
+/// If every candidate choice in `BackendChoicePrompt` belongs to the same GPU maker across 2+
+/// distinct cards (so no interactive pick can resolve to a single-card maker), fail closed right
+/// away naming all cards instead of offering a misleading prompt (#2200).
+fn checkPromptOnlyAmbiguousVendor(
+    allocator: Allocator,
+    choices: []const qd.devmatch.DeviceChoice,
+    diag_out: ?*Diagnostic,
+) error{ MultipleGpusOfSameVendor, OutOfMemory }!void {
+    if (choices.len < 2) return;
+
+    var only_vendor: ?qd.Vendor = null;
+    var first_backend: []const u8 = "";
+    for (choices) |dc| {
+        if (dc.backends.len == 0) return;
+        for (dc.backends) |b| {
+            const v = vendorForBackend(b);
+            if (v == .unknown) return;
+            if (only_vendor) |prev| {
+                if (prev != v) return;
+            } else {
+                only_vendor = v;
+                first_backend = b;
+            }
+        }
+    }
+    const vendor = only_vendor orelse return;
+
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    for (choices, 0..) |dc, idx| {
+        if (idx > 0) aw.writer.writeAll(", ") catch return error.OutOfMemory;
+        formatCardLabel(&aw.writer, dc.chip, dc.device_id) catch return error.OutOfMemory;
+    }
+    const vname = vendor.asString();
+    setDiag(
+        diag_out,
+        "found {d} {s} GPUs for backend '{s}' ({s}); qsrv cannot yet choose between multiple {s} GPUs — expose one {s} GPU or choose another backend (for example QUICKSILVER_ENDPOINT=cpu)",
+        .{ choices.len, vname, first_backend, aw.written(), vname, vname },
+    );
+    return error.MultipleGpusOfSameVendor;
+}
+
 /// Resolve host device + backend via `quickpack_lookup` (when in a qpk project with `quickpack.lock`)
 /// and `quickdevice.resolveDevice`. Handles `BackendChoiceNeeded` through `quickterm.readChoice` and
 /// persists the chosen backend through `quickdevice.saveBackendChoice`.
@@ -2562,8 +2759,21 @@ pub fn resolveProjectBackend(
         .synthetic_host = opts.synthetic_host,
     };
 
+    const PickedChoice = struct {
+        device_id: []u8,
+        backend: []u8,
+        writer: *std.Io.Writer,
+    };
+    var picked_to_save: ?PickedChoice = null;
+    defer if (picked_to_save) |p| {
+        allocator.free(p.device_id);
+        allocator.free(p.backend);
+    };
+
     var res = opts.resolve_device_fn(allocator, io, base_resolve_opts, &prompt_out) catch |err| switch (err) {
         error.BackendChoiceNeeded => blk: {
+            try checkPromptOnlyAmbiguousVendor(allocator, prompt_out.choices, opts.diag);
+
             const pk = opts.picker orelse {
                 if (prompt_out.message.len > 0) setDiag(opts.diag, "{s}", .{prompt_out.message});
                 return error.BackendChoiceNeeded;
@@ -2605,23 +2815,28 @@ pub fn resolveProjectBackend(
             };
             const picked = try readPick(pk, "Choose a device and backend", &sections, 0, opts.diag);
             const chosen = pairs.items[picked.item_index];
-            if (opts.home_dir) |hd| {
-                if (hd.len > 0) {
-                    qd.saveBackendChoice(allocator, io, hd, active_project_dir, chosen.device_id, chosen.backend) catch |save_err| {
-                        pk.writer.print("qsrv: warning: could not save backend choice ({s})\n", .{@errorName(save_err)}) catch {};
-                        pk.writer.flush() catch {};
-                    };
-                }
-            }
             var retry_prompt: qd.BackendChoicePrompt = .{};
             defer retry_prompt.deinit(allocator);
             var retry_opts = base_resolve_opts;
             retry_opts.warn_malformed_choice = false;
             retry_opts.selected_choice = .{ .device_id = chosen.device_id, .backend = chosen.backend };
-            break :blk opts.resolve_device_fn(allocator, io, retry_opts, &retry_prompt) catch |retry_err| {
+            const resolved_pick = opts.resolve_device_fn(allocator, io, retry_opts, &retry_prompt) catch |retry_err| {
                 if (retry_prompt.message.len > 0) setDiag(opts.diag, "{s}", .{retry_prompt.message});
                 return retry_err;
             };
+            if (opts.home_dir) |hd| {
+                if (hd.len > 0) {
+                    const owned_dev = try allocator.dupe(u8, chosen.device_id);
+                    errdefer allocator.free(owned_dev);
+                    const owned_be = try allocator.dupe(u8, chosen.backend);
+                    picked_to_save = .{
+                        .device_id = owned_dev,
+                        .backend = owned_be,
+                        .writer = pk.writer,
+                    };
+                }
+            }
+            break :blk resolved_pick;
         },
         else => {
             if (prompt_out.message.len > 0) setDiag(opts.diag, "{s}", .{prompt_out.message});
@@ -2629,6 +2844,17 @@ pub fn resolveProjectBackend(
         },
     };
     errdefer res.deinit(allocator);
+
+    try enforceSingleGpuForVendor(allocator, &res, opts.diag);
+
+    if (picked_to_save) |p| {
+        if (opts.home_dir) |hd| {
+            qd.saveBackendChoice(allocator, io, hd, active_project_dir, p.device_id, p.backend) catch |save_err| {
+                p.writer.print("qsrv: warning: could not save backend choice ({s})\n", .{@errorName(save_err)}) catch {};
+                p.writer.flush() catch {};
+            };
+        }
+    }
 
     if (in_qpk_project) {
         const lock_triple = try qpl.tripleFor(res.backend, res.profile.os.asString(), res.profile.arch.asString());

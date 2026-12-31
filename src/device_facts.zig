@@ -845,6 +845,23 @@ fn probeWithOverlays(info: *const hal.DeviceInfo, comptime what: []const u8) Err
     };
 }
 
+var g_test_join_override: ?*DeviceFacts = null;
+
+/// Test-only hook redirecting `joinForDevice` to a caller-owned `DeviceFacts` so host tests
+/// running `Device.initBackend(.cuda)` with `cuda.test_driver` never touch host PCI/sysfs probes.
+/// Compile error outside `builtin.is_test`.
+pub fn setTestJoinOverride(facts: ?*DeviceFacts) void {
+    comptime {
+        if (qs_image_opts.is_plugin) {
+            @compileError("backend plugin dylibs must never access the host DeviceFacts registry");
+        }
+        if (!builtin.is_test) {
+            @compileError("device_facts.setTestJoinOverride may only be called in test builds");
+        }
+    }
+    g_test_join_override = facts;
+}
+
 /// Joins an opened `DeviceInfo` (built-in or dynamic plugin) to its cached `DeviceFacts` entry.
 /// Runs `quickdevice.probeHostDevices` OUTSIDE `g_mu` on cache miss; failed probes are never cached.
 pub fn joinForDevice(
@@ -856,6 +873,9 @@ pub fn joinForDevice(
         @compileError("backend plugin dylibs must never access the host DeviceFacts registry");
     }
     clearJoinDiag();
+    if (comptime builtin.is_test) {
+        if (g_test_join_override) |override| return override;
+    }
 
     if (!is_dynamic_plugin) {
         var key_buf: [64]u8 = undefined;

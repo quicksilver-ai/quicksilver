@@ -850,6 +850,7 @@ test "a folder whose full path is too long (#2090)" {
     try std.testing.expectError(error.PathTooLong, home_env.currentFolder(a));
     try std.testing.expectError(error.PathTooLong, home_env.refuseQpkHomeAsProject(a, .{}));
     try std.testing.expectError(error.PathTooLong, resolvePackageNameAlloc(a, null));
+    try std.testing.expectError(error.PathTooLong, @import("bin_links.zig").detectUserScopeGlobalDir(a, .{}, null));
     try std.testing.expectError(error.PathTooLong, @import("target_context.zig").resolveTargetContext(a, io, .{}, null, "cpu", null));
 }
 
