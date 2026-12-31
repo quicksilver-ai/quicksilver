@@ -964,6 +964,7 @@ fn printGithubApiProcessFailure(context: []const u8, url: []const u8, status: to
     if (trimmed.len > 0) {
         std.debug.print("{s}\n", .{trimmed});
     }
+    if (tools.failureAdvice("curl", status, stderr_bytes)) |advice| std.debug.print("{s}\n", .{advice});
 }
 
 /// Runs a `.github_api` `curl` request and always reports the context, URL, failure
@@ -1941,6 +1942,7 @@ fn buildSelectedArchiveAlloc(
 fn fetchOptionalReleaseFileAlloc(
     a: Allocator,
     io: std.Io,
+    repo_slug: []const u8,
     context: []const u8,
     url: []const u8,
     tool_env: tools.EnvLookup,
@@ -1951,7 +1953,7 @@ fn fetchOptionalReleaseFileAlloc(
     const http = try parseHttpResponse(res.stdout);
     if (http.status_code == 404) return null;
     if (http.status_code != 200) {
-        reportApiHttpFailure(context, http);
+        reportApiHttpFailure(repo_slug, http);
         return error.CommandFailed;
     }
     return try a.dupe(u8, http.body);
@@ -2011,7 +2013,7 @@ pub fn resolveVerifiedArchiveForRelease(
     defer meta_res.deinit(a);
     const meta_http = try parseHttpResponse(meta_res.stdout);
     if (meta_http.status_code != 200) {
-        reportApiHttpFailure(release.tag, meta_http);
+        reportApiHttpFailure(repo_slug, meta_http);
         return error.CommandFailed;
     }
 
@@ -2019,7 +2021,7 @@ pub fn resolveVerifiedArchiveForRelease(
     defer sums_res.deinit(a);
     const sums_http = try parseHttpResponse(sums_res.stdout);
     if (sums_http.status_code != 200) {
-        reportApiHttpFailure(release.tag, sums_http);
+        reportApiHttpFailure(repo_slug, sums_http);
         return error.CommandFailed;
     }
 
@@ -2052,12 +2054,12 @@ pub fn resolveVerifiedArchiveForRelease(
     var sig_bytes: ?[]u8 = null;
     defer if (sig_bytes) |b| a.free(b);
     if (release.findAsset("SHA256SUMS.sig")) |sig_as| {
-        sig_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub SHA256SUMS.sig fetch", sig_as.download_url, tool_env);
+        sig_bytes = try fetchOptionalReleaseFileAlloc(a, io, repo_slug, "GitHub SHA256SUMS.sig fetch", sig_as.download_url, tool_env);
     }
     var pub_bytes: ?[]u8 = null;
     defer if (pub_bytes) |b| a.free(b);
     if (release.findAsset("release.pub")) |pub_as| {
-        pub_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub release.pub fetch", pub_as.download_url, tool_env);
+        pub_bytes = try fetchOptionalReleaseFileAlloc(a, io, repo_slug, "GitHub release.pub fetch", pub_as.download_url, tool_env);
     }
     const auth = try authorizeReleaseArchive(
         a,
@@ -2176,7 +2178,7 @@ pub fn resolveVerifiedArchiveDirect(
 
     const sig_url = try std.fmt.allocPrint(a, "{s}/{s}/SHA256SUMS.sig", .{ dl_base, tag });
     defer a.free(sig_url);
-    const sig_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub SHA256SUMS.sig fetch", sig_url, tool_env);
+    const sig_bytes = try fetchOptionalReleaseFileAlloc(a, io, slug, "GitHub SHA256SUMS.sig fetch", sig_url, tool_env);
     defer if (sig_bytes) |b| a.free(b);
 
     var pub_bytes: ?[]u8 = null;
@@ -2184,7 +2186,7 @@ pub fn resolveVerifiedArchiveDirect(
     if (!trust.isOfficialRepoSlug(slug)) {
         const pub_url = try std.fmt.allocPrint(a, "{s}/{s}/release.pub", .{ dl_base, tag });
         defer a.free(pub_url);
-        pub_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub release.pub fetch", pub_url, tool_env);
+        pub_bytes = try fetchOptionalReleaseFileAlloc(a, io, slug, "GitHub release.pub fetch", pub_url, tool_env);
     }
 
     const auth = try authorizeReleaseArchive(

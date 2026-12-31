@@ -844,6 +844,31 @@ test "a stop signal while qpk ends a silent git stops qpk, without a second try"
     try std.testing.expectEqual(1, std.mem.count(u8, runs, "\n"));
 }
 
+test "a failed download says to check the network only when there was no connection" {
+    const Case = struct { tool: []const u8, code: u8, stderr: []const u8 = "", want: ?[]const u8 };
+    for ([_]Case{
+        .{ .tool = "curl", .code = 6, .want = "check the network" },
+        .{ .tool = "curl", .code = 7, .want = "check the network" },
+        .{ .tool = "curl", .code = 22, .want = null },
+        .{ .tool = "curl", .code = 23, .want = null },
+        .{ .tool = "git", .code = 128, .stderr = "fatal: unable to access 'https://x/': Could not resolve host: x", .want = "check the network" },
+        .{ .tool = "git", .code = 128, .stderr = "ssh: connect to host x port 22: Connection refused", .want = "check the network" },
+        .{ .tool = "git", .code = 128, .stderr = "fatal: unable to access 'https://x/': The requested URL returned error: 403", .want = null },
+        .{ .tool = "git", .code = 128, .stderr = "fatal: repository 'https://x/' not found", .want = null },
+        .{ .tool = "git", .code = 1, .stderr = "xcode-select: note: No developer tools were found, requesting install.", .want = "xcode-select --install" },
+        .{ .tool = "tar", .code = 6, .stderr = "Could not resolve host", .want = null },
+    }) |case| {
+        errdefer std.debug.print("case: {s} {d} {s}\n", .{ case.tool, case.code, case.stderr });
+        const advice = tools.failureAdvice(case.tool, .{ .exited = case.code }, case.stderr);
+        const want = case.want orelse {
+            try std.testing.expectEqual(null, advice);
+            continue;
+        };
+        try std.testing.expect(std.mem.indexOf(u8, advice.?, want) != null);
+    }
+    try std.testing.expectEqual(null, tools.failureAdvice("curl", .timed_out, ""));
+}
+
 test "git that still moves has no limit, and git that got no data, or got it too slowly, has a second try" {
     // The shell text of a stand-in for git, how often it must run, and whether the command must fail.
     const id = "0123456789abcdef0123456789abcdef01234567";

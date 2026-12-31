@@ -40,7 +40,7 @@ security:
       sha256: "a06424aba2deee2b8222a31780c60cc7a049841abd0fb0e8e0d7193f4c2a3bc7"
       reason: "self-hosted scanner rules/docs/negative test fixtures (2 text finding(s))"
     - path: packages/quickpack/src/release_fetch.zig
-      sha256: "e0aaf7b665f19140e8850b5a6175421137ed7d7774aafb4ffb060aab97150f4d"
+      sha256: "ef755767542ec79a1e2643e3297330053dd226e18a9f153edb3708087a1b9559"
       reason: "test string for the scan of a release archive (1 text finding(s))"
     - path: packages/quickpack/src/scanner.zig
       sha256: "a17cd06d0318998aabec5c075b7cc92593919388cc2f59ef2350586ddaafd794"

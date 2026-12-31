@@ -8,9 +8,9 @@
 //   4. `qs_fusion_scale_silu_q8_f32`   : silu(0.25 * x) -> Q8_1 (HC bottleneck)
 //   5. `qs_fusion_conv4_silu_f32`      : GDN causal depthwise conv1d (k=4, hist=3) + SiLU + B=1..8 ckpts
 //   6. `qs_fusion_ple_gate_f32`        : PLE Layer-1 signed-sqrt-sigmoid gate
-//   7. `qs_fusion_qsa_qk_rope_f32`     : Q/gate split + QK RMSNorm (D=256) + partial NeoX RoPE (64) + KV append
-//   8. `qs_fusion_qsa_iprep_f32`       : QSA indexer Q RMSNorm (D=128) + partial RoPE (64) + raw K cache append
-//   9. `qs_fusion_qsa_pool_f16`        : QSA indexer 4-key mean -> RMSNorm (D=128) -> partial RoPE (64) -> f16 bits
+//   7. `qs_fusion_qsa_qk_rope_f32`     : Q/gate split + QK RMSNorm (D=256) + partial NeoX RoPE (64, llama.cpp theta=1e7) + KV append
+//   8. `qs_fusion_qsa_iprep_f32`       : QSA indexer Q RMSNorm (D=128) + partial RoPE (64, llama.cpp theta=1e7) + raw K cache append
+//   9. `qs_fusion_qsa_pool_f16`        : QSA indexer 4-key mean -> RMSNorm (D=128) -> partial RoPE (64, llama.cpp theta=1e7) -> f16 bits
 //  10. `qs_fusion_moe_router_f32`      : softmax[256] + deterministic top-8 + weight renorm
 //  11. `qs_fusion_swiglu_q8_f32`       : silu(gate) * up -> f32 or Q8_1
 //  12. `qs_fusion_rowdot_f32`          : row dot product [B, K] . w[K] -> out[B] (shared expert gate)
@@ -105,6 +105,137 @@ QS_FUNC QS_FORCEINLINE QsAuxSinCos qs_aux_sincos_f32(float x) {
         res.c = s;
     }
     return res;
+}
+
+// ---------------------------------------------------------------------------
+// Single-owner llama.cpp RoPE helper (#389)
+// Reference: llama.cpp ggml-cuda/rope.cu (`theta_scale = powf(1e7, -2/rope_dim)`,
+// `freq[i] = powf(theta_scale, i)`, `angle = (float)pos * freq[i]`, FMA NeoX rotation),
+// matching `packages/groups/rdna_attn/kernels/gfx1151/qsa_qk_rope_kv16.s`.
+// Callers must refuse any `rope_theta != 1e7` by name (`Error.UnsupportedRopeTheta`).
+// Parameterized by `ROPE_DIM` so DFlash2 (`ROPE_DIM=128`) can join once #388 is settled.
+// ---------------------------------------------------------------------------
+
+struct QsAuxTwoSum {
+    float s;
+    float e;
+};
+
+QS_FUNC QS_FORCEINLINE QsAuxTwoSum qs_aux_two_sum_f32(float a, float b) {
+    QsAuxTwoSum r;
+    const float s = a + b;
+    const float v = s - a;
+    r.s = s;
+    r.e = (a - (s - v)) + (b - v);
+    return r;
+}
+
+// Freestanding double-float FMA Cody-Waite sincos (0 double, 0 libcalls, 0 spills,
+// <= 1 ULP vs libm sinf/cosf across |x| <= 16M, 0-ULP portable across Metal/CUDA/HIP/CPU).
+QS_FUNC QS_FORCEINLINE QsAuxSinCos qs_aux_sincos_df_fma_f32(float x) {
+    const float inv_hi = qs_bits_to_f32(0x3f22f983u); // hi(2/pi)
+    const float inv_lo = qs_bits_to_f32(0x32dc9c88u); // lo(2/pi)
+    const float c1 = qs_bits_to_f32(0x3fc90fdbu);     // hi(pi/2)
+    const float c2 = qs_bits_to_f32(0xb33bbd2eu);     // mid(pi/2)
+    const float c3 = qs_bits_to_f32(0xa6f72cedu);     // lo(pi/2)
+
+    const float q_hi = x * inv_hi;
+    const float k0 = qs_rint_rne(q_hi);
+    const float q_lo = qs_fma(x, inv_hi, -q_hi);
+    const float rem = (q_hi - k0) + qs_fma(x, inv_lo, q_lo);
+    const float dk = qs_rint_rne(rem);
+    const float kf = k0 + dk;
+    const qs_i32 q = (qs_i32)kf;
+
+    const float p1_hi = kf * c1;
+    const float p1_lo = qs_fma(kf, c1, -p1_hi);
+    const QsAuxTwoSum ts1 = qs_aux_two_sum_f32(x, -p1_hi);
+    const QsAuxTwoSum ts2 = qs_aux_two_sum_f32(ts1.s, -p1_lo);
+    float e = ts1.e + ts2.e;
+
+    const float p2_hi = kf * c2;
+    const float p2_lo = qs_fma(kf, c2, -p2_hi);
+    const QsAuxTwoSum ts3 = qs_aux_two_sum_f32(ts2.s, -p2_hi);
+    e = e + (ts3.e - p2_lo);
+
+    const QsAuxTwoSum ts4 = qs_aux_two_sum_f32(ts3.s, -(kf * c3));
+    e = e + ts4.e;
+
+    const QsAuxTwoSum tsr = qs_aux_two_sum_f32(ts4.s, e);
+    const float r = tsr.s;
+    const float dr = tsr.e;
+    const float r2 = r * r;
+
+    float sp = qs_bits_to_f32(0xb2d7322bu);           // -1/11!
+    sp = qs_fma(sp, r2, qs_bits_to_f32(0x3638ef1du)); // +1/9!
+    sp = qs_fma(sp, r2, qs_bits_to_f32(0xb9500d01u)); // -1/7!
+    sp = qs_fma(sp, r2, qs_bits_to_f32(0x3c088889u)); // +1/5!
+    sp = qs_fma(sp, r2, qs_bits_to_f32(0xbe2aaaabu)); // -1/3!
+    const float s = qs_fma(r * r2, sp, r);
+
+    float cp = qs_bits_to_f32(0xb493f27eu);           // -1/10!
+    cp = qs_fma(cp, r2, qs_bits_to_f32(0x37d00d01u)); // +1/8!
+    cp = qs_fma(cp, r2, qs_bits_to_f32(0xbab60b61u)); // -1/6!
+    cp = qs_fma(cp, r2, qs_bits_to_f32(0x3d2aaaabu)); // +1/4!
+    cp = qs_fma(cp, r2, qs_bits_to_f32(0xbf000000u)); // -1/2!
+    const float c = qs_fma(r2, cp, 1.0f);
+
+    const float s_out = qs_fma(dr, c, s);
+    const float c_out = qs_fma(-dr, s, c);
+
+    QsAuxSinCos res;
+    const qs_u32 quad = (qs_u32)q & 3u;
+    if (quad == 0u) {
+        res.s = s_out;
+        res.c = c_out;
+    } else if (quad == 1u) {
+        res.s = c_out;
+        res.c = -s_out;
+    } else if (quad == 2u) {
+        res.s = -s_out;
+        res.c = -c_out;
+    } else {
+        res.s = -c_out;
+        res.c = s_out;
+    }
+    return res;
+}
+
+// Exact bits of powf(powf(1e7, -2/64), i) for i = 0..31 (matches qsa_qk_rope_kv16.s .Ltab).
+#if defined(__METAL_VERSION__)
+QS_UNUSED constant qs_u32 qs_aux_llama_rope_freq_bits_d64[32] = {
+#elif defined(__CUDACC_RTC__)
+static __constant__ const qs_u32 qs_aux_llama_rope_freq_bits_d64[32] = {
+#elif defined(__CUDA__) || (defined(__HIP__) && defined(__AMDGCN__))
+QS_UNUSED __attribute__((constant)) static const qs_u32 qs_aux_llama_rope_freq_bits_d64[32] = {
+#else
+QS_UNUSED static constexpr qs_u32 qs_aux_llama_rope_freq_bits_d64[32] = {
+#endif
+    0x3f800000u, 0x3f1ab32bu, 0x3ebaf81au, 0x3e61f835u,
+    0x3e088d77u, 0x3da50956u, 0x3d47763eu, 0x3cf11175u,
+    0x3c91ad38u, 0x3c301051u, 0x3bd4ca13u, 0x3b80967du,
+    0x3b1b690cu, 0x3abbd3ebu, 0x3a6301e0u, 0x3a092e01u,
+    0x39a5cb5eu, 0x394860bfu, 0x38f22ce1u, 0x3892587du,
+    0x3830df50u, 0x37d5c440u, 0x37812daau, 0x371c1fc2u,
+    0x36bcb0bfu, 0x36640cc4u, 0x3609cf49u, 0x35a68e4au,
+    0x35494c54u, 0x34f34999u, 0x3493048cu, 0x3431af42u
+};
+
+template <qs_u32 ROPE_DIM>
+QS_FUNC QS_FORCEINLINE float qs_aux_llama_rope_freq_f32(qs_u32 pair) {
+    QS_STATIC_ASSERT(ROPE_DIM == 64u, "unsupported rope_dim for llama.cpp 1e7 frequency table");
+    return qs_bits_to_f32(qs_aux_llama_rope_freq_bits_d64[pair]);
+}
+
+template <qs_u32 ROPE_DIM>
+QS_FUNC QS_FORCEINLINE float qs_aux_llama_rope_rotate_neox_f32(qs_u32 pos, qs_u32 d, float a, float b) {
+    const qs_u32 half_dim = ROPE_DIM >> 1u;
+    const qs_u32 pair = (d < half_dim) ? d : (d - half_dim);
+    const float angle = (float)pos * qs_aux_llama_rope_freq_f32<ROPE_DIM>(pair);
+    const QsAuxSinCos sc = qs_aux_sincos_df_fma_f32(angle);
+    return (d < half_dim)
+        ? qs_fma(a, sc.c, -(b * sc.s))
+        : qs_fma(a, sc.s, b * sc.c);
 }
 
 
@@ -363,6 +494,8 @@ QS_KERNEL qs_fusion_ple_gate_f32(
 // ---------------------------------------------------------------------------
 // 7. QSA Q/Gate Split + QK RMSNorm (D=256) + Partial NeoX RoPE (64) + KV Store
 //    (`qs_fusion_qsa_qk_rope_f32`)
+//    Reference: llama.cpp ggml-cuda/rope.cu (`theta = 1e7`, `rope_dim = 64`),
+//    matching `k_qsa_qk_rope_kv16.s`. Callers must refuse `rope_theta != 1e7`.
 //    Grid: (B * 18, 1, 1), TG: (256, 1, 1).
 // ---------------------------------------------------------------------------
 QS_KERNEL qs_fusion_qsa_qk_rope_f32(
@@ -415,14 +548,7 @@ QS_KERNEL qs_fusion_qsa_qk_rope_f32(
     float out_v = yn;
     if (d < 64u) {
         const qs_u32 pair = (d < 32u) ? d : (d - 32u);
-        const float freq = qs_exp_freestanding_f32(-((float)pair * (2.0f / 64.0f)) * qs_aux_log_f32(p.rope_theta));
-        const float angle = (float)pos * freq;
-        const QsAuxSinCos sc = qs_aux_sincos_f32(angle);
-        const float sv = sc.s;
-        const float cv = sc.c;
-        const float a = s_normed[pair];
-        const float b = s_normed[pair + 32u];
-        out_v = (d < 32u) ? (a * cv - b * sv) : (a * sv + b * cv);
+        out_v = qs_aux_llama_rope_rotate_neox_f32<64u>(pos, d, s_normed[pair], s_normed[pair + 32u]);
     }
 
     if (wg < 16u) {
@@ -436,6 +562,8 @@ QS_KERNEL qs_fusion_qsa_qk_rope_f32(
 // ---------------------------------------------------------------------------
 // 8. QSA Indexer Q RMSNorm (D=128) + Partial RoPE (64) + Raw K Cache Append
 //    (`qs_fusion_qsa_iprep_f32`)
+//    Reference: llama.cpp ggml-cuda/rope.cu (`theta = 1e7`, `rope_dim = 64`),
+//    matching `k_qsa_qk_rope_kv16.s`. Callers must refuse `rope_theta != 1e7`.
 //    Query heads 0..3: RMSNorm(q_norm) -> partial NeoX RoPE(64) at `pos = p.pos0 + tok`.
 //    Key head 4: store raw (pre-norm, pre-RoPE) key to `ik_cache[pos]`; norm and
 //    RoPE run once per 4-token block in `qs_fusion_qsa_pool_f16` after averaging.
@@ -477,14 +605,7 @@ QS_KERNEL qs_fusion_qsa_iprep_f32(
     float out_v = yn;
     if (d < 64u) {
         const qs_u32 pair = (d < 32u) ? d : (d - 32u);
-        const float freq = qs_exp_freestanding_f32(-((float)pair * (2.0f / 64.0f)) * qs_aux_log_f32(p.rope_theta));
-        const float angle = (float)pos * freq;
-        const QsAuxSinCos sc = qs_aux_sincos_f32(angle);
-        const float sv = sc.s;
-        const float cv = sc.c;
-        const float a = s_normed[pair];
-        const float b = s_normed[pair + 32u];
-        out_v = (d < 32u) ? (a * cv - b * sv) : (a * sv + b * cv);
+        out_v = qs_aux_llama_rope_rotate_neox_f32<64u>(pos, d, s_normed[pair], s_normed[pair + 32u]);
     }
 
     iq_out[((qs_u64)tok * 4u + (qs_u64)h) * 128u + (qs_u64)d] = out_v;
@@ -493,6 +614,8 @@ QS_KERNEL qs_fusion_qsa_iprep_f32(
 // ---------------------------------------------------------------------------
 // 9. QSA Indexer 4-Key Mean -> RMSNorm (D=128) -> Partial RoPE (64) -> F16 Bits
 //    (`qs_fusion_qsa_pool_f16`)
+//    Reference: llama.cpp ggml-cuda/rope.cu (`theta = 1e7`, `rope_dim = 64`),
+//    matching `k_qsa_qk_rope_kv16.s`. Callers must refuse `rope_theta != 1e7`.
 //    Matches HF / llama.cpp / mlx-serve / Metal order: mean 4 raw keys in block `blk`,
 //    RMSNorm once with `k_norm`, then partial NeoX RoPE(64) at first member `4 * blk`.
 //    Grid: (n_blocks, 1, 1), TG: (128, 1, 1)
@@ -526,14 +649,7 @@ QS_KERNEL qs_fusion_qsa_pool_f16(
     float out_v = yn;
     if (d < 64u) {
         const qs_u32 pair = (d < 32u) ? d : (d - 32u);
-        const float freq = qs_exp_freestanding_f32(-((float)pair * (2.0f / 64.0f)) * qs_aux_log_f32(p.rope_theta));
-        const float angle = (float)t0 * freq;
-        const QsAuxSinCos sc = qs_aux_sincos_f32(angle);
-        const float sv = sc.s;
-        const float cv = sc.c;
-        const float a = s_normed[pair];
-        const float b = s_normed[pair + 32u];
-        out_v = (d < 32u) ? (a * cv - b * sv) : (a * sv + b * cv);
+        out_v = qs_aux_llama_rope_rotate_neox_f32<64u>((qs_u32)t0, d, s_normed[pair], s_normed[pair + 32u]);
     }
 
     ip_f16[(qs_u64)blk * 128u + (qs_u64)d] = qs_aux_f32_to_f16_bits(out_v);
