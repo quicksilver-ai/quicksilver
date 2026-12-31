@@ -2433,7 +2433,7 @@ test "error-path: refuseHomeContents, refuseHomeFolder, putBackIfHome, StorePlac
             test_post_exchange_hook = makeHomeAfterSwapAndFail;
             defer test_post_exchange_hook = null;
             const swap = try self.publish(a, .{});
-            try std.testing.expectEqual(@as(?anyerror,error.QpkHomeInProject), swap.err);
+            try std.testing.expectEqual(@as(?anyerror, error.QpkHomeInProject), swap.err);
             try std.testing.expectEqual(Generation.Outcome.not_started, swap.outcome);
             try std.testing.expect(try self.has(a, ".quickpack/store"));
             try std.testing.expect(!try self.has(a, ".qpk-history/pending"));
@@ -2446,7 +2446,7 @@ test "error-path: refuseHomeContents, refuseHomeFolder, putBackIfHome, StorePlac
             test_post_exchange_hook = makeHomeAfterSwapAndFail;
             defer test_post_exchange_hook = null;
             const swap = gen.publishWithHooks(try self.stage(a), .{ .keep = null }, .{});
-            try std.testing.expectEqual(@as(?anyerror,error.QpkHomeInProject), swap.err);
+            try std.testing.expectEqual(@as(?anyerror, error.QpkHomeInProject), swap.err);
             try std.testing.expectEqual(Generation.Outcome.not_started, swap.outcome);
             try std.testing.expect(try self.has(a, ".quickpack/store"));
         }
@@ -2584,7 +2584,7 @@ test "error-path: refuseHomeContents, refuseHomeFolder, putBackIfHome, StorePlac
             try project.write(a, dir, "token");
 
             const swap = try project.publish(a, .{});
-            try std.testing.expectEqual(@as(?anyerror,error.QpkHomeInProject), swap.err);
+            try std.testing.expectEqual(@as(?anyerror, error.QpkHomeInProject), swap.err);
             try std.testing.expectEqual(Generation.Outcome.not_started, swap.outcome);
             try std.testing.expect(try project.has(a, file));
 
@@ -2605,7 +2605,7 @@ test "error-path: refuseHomeContents, refuseHomeFolder, putBackIfHome, StorePlac
         test_post_exchange_hook = HomeGuardProject.makeHomeAfterSwap;
         defer test_post_exchange_hook = null;
         const swap = try project.publish(a, .{});
-        try std.testing.expectEqual(@as(?anyerror,error.QpkHomeInProject), swap.err);
+        try std.testing.expectEqual(@as(?anyerror, error.QpkHomeInProject), swap.err);
         try std.testing.expectEqual(Generation.Outcome.not_started, swap.outcome);
         try std.testing.expect(try project.has(a, ".quickpack/store"));
         try std.testing.expect(try project.has(a, ".quickpack/old"));

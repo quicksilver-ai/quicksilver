@@ -392,7 +392,7 @@ const rows = [_]Row{
     .{
         .names = &.{ "ZigToolchainMissing", "ZigVersionMismatch" },
         .what = "the package needs another Zig to build than the one in PATH",
-        .tip = "install Zig 0.17.1",
+        .tip = "install the version that a line above names",
     },
     .{
         .names = &.{"XcodeMissing"},

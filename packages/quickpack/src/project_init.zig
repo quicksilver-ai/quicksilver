@@ -376,17 +376,24 @@ pub const Plan = struct {
         }
     }
 
-    fn writeTargets(self: *Plan, allocator: Allocator, dir_fd: fsopen.Fd) Error!GitignoreAction {
-        for (STORE_DIRS) |path| {
+    fn makeFolder(self: *Plan, allocator: Allocator, dir_fd: fsopen.Fd, path: []const u8) Error!void {
+        var dir = fsopen.makeDirBeneath(allocator, dir_fd, path, .{ .source = .project, .max_bytes = 0 }) catch |err| {
+            // What is in the way can be a folder above `path`. The check stops at it and names it.
+            try self.checkFolder(allocator, dir_fd, path, false);
             self.at = path;
-            var dir = try fsopen.makeDirBeneath(allocator, dir_fd, path, .{ .source = .project, .max_bytes = 0 });
-            dir.close();
-        }
+            return err;
+        };
+        dir.close();
+    }
+
+    fn writeTargets(self: *Plan, allocator: Allocator, dir_fd: fsopen.Fd) Error!GitignoreAction {
+        for (STORE_DIRS) |path| try self.makeFolder(allocator, dir_fd, path);
         self.at = GITIGNORE_FILE;
         var gitignore = try prepareGitignore(allocator, dir_fd);
         defer gitignore.deinit(allocator);
         const action = try commitGitignore(allocator, dir_fd, &gitignore);
         for (self.files) |f| {
+            if (std.fs.path.dirname(f.path)) |parent| try self.makeFolder(allocator, dir_fd, parent);
             self.at = f.path;
             try writeProjectFile(allocator, dir_fd, f, self.force);
         }
@@ -828,6 +835,23 @@ test "project_init: a write that fails at any target leaves no quickpack.yaml, a
         for (files) |f| {
             try std.testing.expectEqualStrings(f.text, try fsopen.readAlloc(arena, dir.fd, f.path, .{ .source = .project, .max_bytes = f.text.len }));
         }
+    }
+}
+
+test "project_init: a folder that is in the way after the check is named itself (#2090)" {
+    const a = std.testing.allocator;
+    const files = [_]ProjectFile{ .{ .path = "src/deep/engine.zig", .text = "x\n" }, .{ .path = manifest.MANIFEST_FILE, .text = "y\n" } };
+    for ([_][]const u8{ "src", manifest.STORE_DIR }) |in_the_way| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var dir = try fsopen.openDir(a, tmp.dir.handle, ".", .{ .source = .typed, .max_bytes = 0 });
+        defer dir.close();
+        var plan = testPlan(&files, false);
+        try plan.check(a, dir.fd);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = in_the_way, .data = "" });
+        try std.testing.expectError(error.NotDir, plan.writeProject(a, dir.fd));
+        try std.testing.expectEqualStrings(in_the_way, plan.at);
+        try std.testing.expect(!try fsopen.existsNoFollowAt(a, dir.fd, manifest.MANIFEST_FILE));
     }
 }
 

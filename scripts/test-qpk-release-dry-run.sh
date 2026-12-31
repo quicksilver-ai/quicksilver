@@ -296,6 +296,16 @@ grep -Fq "scripts/install-qpk.sh" "$waiver_out"
 grep -Fq "licenses:" "$waiver_out"
 grep -Fq "security:" "$waiver_out"
 grep -Fq "pipe-to-shell" "$waiver_out"
+# A scan that did not finish is not a clean tree.
+printf '#!/bin/sh\necho "qpk scan: cannot read a file" >&2\nexit 1\n' > "$work/failing-qpk"
+chmod +x "$work/failing-qpk"
+if scripts/prepare-qpk-release.sh --print-waivers --qpk "$work/failing-qpk" > "$waiver_out" 2> "$work/waivers.err"; then
+  echo "FAIL: --print-waivers succeeded although the scan failed" >&2
+  exit 1
+fi
+grep -Fq "qpk scan failed (exit 1)" "$work/waivers.err"
+grep -Fq "cannot read a file" "$work/waivers.err"
+[[ ! -s "$waiver_out" ]] || { echo "FAIL: --print-waivers printed waivers of a failed scan" >&2; exit 1; }
 echo "PASS 3b: prepare-qpk-release.sh --print-waivers reports archive-relative findings and pins without modifying quickpack.yaml"
 
 # 3c. publish-qpk-release.sh takes only the files of a finished release run of this commit on main. The
