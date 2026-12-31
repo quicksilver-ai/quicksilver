@@ -61,7 +61,7 @@ qsrv --engine ./zig-out/lib/libecho.dylib --model ./model --api-key secret
 `qsrv` prints several lines. These two matter:
 
 ```text
-qsrv: start model=./model context=256 max_concurrent=1 caps=penalties,logit_bias,logprobs
+qsrv: start model=./model context=256 max_concurrent=1 caps=penalties,logit_bias,logprobs,tool_gate
 qsrv: start listening=127.0.0.1:8080
 ```
 
@@ -104,7 +104,7 @@ qpk add github:quicksilver-ai/qwen4@0.1.0
 | Command | What it does |
 | --- | --- |
 | `qsrv` | Starts the server, by default on `127.0.0.1:8080`. |
-| `qsrv recipe show` | Prints the detected device and every setting with its source. It loads no model. `--json` prints JSON. |
+| `qsrv recipe show` | Prints the detected device and every setting with its source. It loads no model. `--json` prints JSON. On a machine with several GPUs of the chosen maker, it exits with status 1 and the multi-GPU message below. |
 | `qsrv recipe help` | Lists the engine's own options, with the value that each one has now. It loads the engine library, but no model. `--json` prints JSON. |
 | `qsrv check-abi [--engine <pkg\|path>] [--json]` | For authors of model engines. Checks that `qsrv` can use the engine library: its functions, option list and recipes, and that it refuses a model folder without a model and bad options with a reason. It needs no weights and starts no server. A plugin that crashes or hangs is a failed check. The exit code is 0 if no check failed, 1 if one failed and 2 for wrong usage. It generates no tokens, so it does not test requests. It does not show whether the engine used the GPU before it refused, or that bad options were the reason for a refusal. With a library path it skips the recipes, because it does not know the package. |
 | `qsrv bench [--prompts <dir>] [--json <file>]` | Runs the shared test harness's standard cell on the model, by the harness's method: a fresh server for each run, one unmeasured run per prompt, then each prompt twice after the machine cools to 40 °C. It prints prefill, decode, TTFT, wall time, hit rate and peak memory for each prompt and their average, and writes every run to `bench.json`. The built-in prompts are the harness's three standard prompts (`src/bench_prompts/`). A folder of your own needs `order.txt`, `SHA256SUMS` and one JSON chat request per file. macOS only for now. Compare `qsrv bench` numbers only with each other: on the same build its first token came about 22 ms later than under the shared harness, so prefill reads about 2.4 % lower for a prompt of about 17.7K tokens (#1763); speed decisions use the harness. |
@@ -191,6 +191,7 @@ When the server does not start:
 | `unknown engine option "…"; the engine accepts: …`, `engine option "…" must be …` | Correct the option. The end of the message says which recipe or option set it. |
 | `engine '…' has an invalid option list …` | The engine library is faulty. Report it to its author. |
 | `qs_engine_v2: unsupported Open.options_json key` | The engine has no option of that name. Remove it from `--engine-options`, or from `engine_options` in the recipe. |
+| `found N <maker> GPUs for backend '…' (…); qsrv cannot yet choose between multiple <maker> GPUs …` | `qsrv` does not yet pick among several GPUs of the same maker. Turn off or remove the other cards of that maker, or choose another backend (for example `QUICKSILVER_ENDPOINT=cpu`). Visibility variables such as `CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES` and `ROCR_VISIBLE_DEVICES` do not help here because device probing reads `/sys` and `/proc` directly. |
 
 When a request fails, the body contains an `error` object with a message:
 
