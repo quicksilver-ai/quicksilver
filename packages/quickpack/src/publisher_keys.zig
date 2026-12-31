@@ -245,7 +245,10 @@ test "error-path: mapFs, flush, generate, findPath, readPublicKey, listNames" {
             const io = std.testing.io;
             const tool_env: tools.EnvLookup = .{ .path_override = "/nonexistent" };
             if (mapFs(error.NotDir) != error.IoFailed) return error.TestUnexpectedResult;
-            try flush(dir.handle);
+            // Not `dir.handle`: on Linux, std opens that folder with O_PATH, and fsync refuses such a handle.
+            var folder = try fsopen.openDir(alloc, fsopen.CWD, home_env.home.?, .{ .source = .home_config, .max_bytes = 0 });
+            defer folder.close();
+            try flush(folder.fd);
             if (flush(-1)) |_| return error.TestUnexpectedResult else |err| if (err != error.IoFailed) return err;
             if (generate(alloc, io, home_env, "new", tool_env)) |_| return error.TestUnexpectedResult else |err| {
                 if (err != error.SshKeygenNotFound) return err;
