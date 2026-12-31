@@ -690,9 +690,9 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     try fetcher.afterCommit(freeWeightSpace(ctx, weight_name, prepared_hex_opt), what, free_space);
 }
 
-/// A removal builds a new generation first, so that a failure changes nothing. That needs space.
+/// Every change, also a removal, builds a new generation first, so that a failure changes nothing. That needs space.
 fn sayHowToFreeSpace() void {
-    std.debug.print("qpk: no space left on the disk, and a removal needs some first; to free space, run: {f}\n", .{process_scope.here(&.{ .{ .id = .gc }, .{ .id = .store_gc } }).bare()});
+    std.debug.print("qpk: no space left on the disk, and every change, also a removal, needs some first; to free space, run: {f}\n", .{process_scope.here(&.{ .{ .id = .gc }, .{ .id = .store_gc } }).bare()});
 }
 
 fn freeWeightSpace(ctx: *Ctx, weight_name: []const u8, prepared_hex_opt: ?[64]u8) !void {
@@ -1195,7 +1195,7 @@ fn runInstallWithGen(
     };
     defer allocator.free(take_signed_files);
 
-    const installed = try fetcher.installTransactionalWithGen(
+    const installed = fetcher.installTransactionalWithGen(
         allocator,
         io,
         gen,
@@ -1241,7 +1241,10 @@ fn runInstallWithGen(
             .explicit_global_dir = ctx.global_dir,
             .no_modify_path = opts.no_modify_path,
         },
-    );
+    ) catch |err| {
+        if (err == error.NoSpace) sayHowToFreeSpace();
+        return err;
+    };
 
     if (request == null) {
         if (preloaded_proposed orelse inline_proposed) |proposed| {
