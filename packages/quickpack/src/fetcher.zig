@@ -10098,7 +10098,7 @@ pub fn reconcileUserScopeFromLiveStore(
     force_reconcile: bool,
 ) !bool {
     const bin_links = @import("bin_links.zig");
-    const gdir_opt = try bin_links.detectUserScopeGlobalDir(a, io, home_env, explicit_global_dir);
+    const gdir_opt = try bin_links.detectUserScopeGlobalDir(a, home_env, explicit_global_dir);
     const gdir = gdir_opt orelse return false;
     defer a.free(gdir);
 
@@ -10247,7 +10247,7 @@ pub fn publishGeneration(
     retain_out: ?*bool,
 ) anyerror!PublishGenerationResult {
     const bin_links = @import("bin_links.zig");
-    const gdir_opt = try bin_links.detectUserScopeGlobalDir(allocator, io, home_env, explicit_global_dir);
+    const gdir_opt = try bin_links.detectUserScopeGlobalDir(allocator, home_env, explicit_global_dir);
     defer if (gdir_opt) |g| allocator.free(g);
 
     var was_dirty = false;
@@ -11374,7 +11374,7 @@ pub fn installTransactional(
     // A removal in a project runs no build of the packages that stay; like `add` and `update` it
     // reuses them. In user scope it does build, because the linked commands need the files.
     if (use_clean_remove and section_mode == .build and
-        try @import("bin_links.zig").detectUserScopeGlobalDir(a, io, options.home_env, options.explicit_global_dir) != null)
+        try @import("bin_links.zig").detectUserScopeGlobalDir(a, options.home_env, options.explicit_global_dir) != null)
     {
         opts.run_builds = true;
         opts.prompt_approval = false;

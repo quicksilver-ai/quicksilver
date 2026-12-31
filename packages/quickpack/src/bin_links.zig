@@ -1149,16 +1149,13 @@ pub fn ensureBinDirOnPath(
 /// or when CWD already holds `.qpk-bin-links.tsv` or `.qpk-bins-dirty`.
 pub fn detectUserScopeGlobalDir(
     a: Allocator,
-    io: std.Io,
     home_env: home_env_mod.HomeEnv,
     explicit_global_dir: ?[]const u8,
 ) anyerror!?[]u8 {
     if (explicit_global_dir) |gd| {
         return try canonicalPathOrDup(a, gd);
     }
-    const cwd_raw = try std.process.currentPathAlloc(io, a);
-    defer a.free(cwd_raw);
-    const cwd_canon = try canonicalPathOrDup(a, cwd_raw);
+    const cwd_canon = try home_env_mod.currentFolder(a);
     errdefer a.free(cwd_canon);
 
     if (try home_env_mod.quickpackHomeOptional(a, home_env)) |qhome| {
@@ -1853,7 +1850,7 @@ test "error-path: syncPackageBins, validateStagedGlobalBins, reconcileGlobalBins
     try std.testing.expect(!try hasBinsDirty(a, global_dir));
     const empty_rec = try reconcileGlobalBins(a, io, he, global_dir, &.{});
     try std.testing.expectEqual(@as(usize, 0), empty_rec.linked);
-    const det_explicit = try detectUserScopeGlobalDir(a, io, he, global_dir);
+    const det_explicit = try detectUserScopeGlobalDir(a, he, global_dir);
     try std.testing.expect(det_explicit != null);
     a.free(det_explicit.?);
     const empty_roots = try extractRootEntriesAlloc(a, &.{});
@@ -1907,7 +1904,7 @@ test "error-path: syncPackageBins, validateStagedGlobalBins, reconcileGlobalBins
             try markBinsDirty(alloc, gdir);
             _ = try hasBinsDirty(alloc, gdir);
             try clearBinsDirty(alloc, gdir);
-            if (try detectUserScopeGlobalDir(alloc, io_arg, env_arg, gdir)) |dg| alloc.free(dg);
+            if (try detectUserScopeGlobalDir(alloc, env_arg, gdir)) |dg| alloc.free(dg);
             const roots = try extractRootEntriesAlloc(alloc, &.{});
             alloc.free(roots);
             try validateStagedGlobalBins(alloc, io_arg, env_arg, gdir, gdir, &.{});

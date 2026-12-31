@@ -9,6 +9,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 const declaration = @import("declaration.zig");
+const home_env = @import("home_env.zig");
 const program = @import("program.zig");
 
 const Allocator = std.mem.Allocator;
@@ -765,17 +766,11 @@ fn resolveCeilingDirAlloc(allocator: Allocator, raw: []const u8) Error![]u8 {
 /// `ZIG_LOCAL_PKG_DIR` is absolute (#1548), while accepting a path relative to the build root.
 pub fn resolveRelativeBuildPathAlloc(
     allocator: Allocator,
-    io: std.Io,
     cwd: Cwd,
     base_dir: []const u8,
     leaf: []const u8,
 ) Error![]u8 {
-    const proc_cwd = std.process.currentPathAlloc(io, allocator) catch |err| switch (err) {
-        error.OutOfMemory => return Error.OutOfMemory,
-        else => return Error.IoFailed,
-    };
-    defer allocator.free(proc_cwd);
-    const proc_canon = (try fsopen.canonicalPathBestEffort(allocator, proc_cwd)) orelse try allocator.dupe(u8, proc_cwd);
+    const proc_canon = home_env.currentFolder(allocator) catch |err| return if (err == error.OutOfMemory) Error.OutOfMemory else Error.IoFailed;
     defer allocator.free(proc_canon);
 
     const cwd_abs: []u8 = switch (cwd) {
@@ -1034,7 +1029,7 @@ fn isReservedGitConfigEnvKey(key: []const u8) bool {
 
 /// The environment of a build. Every value of the user's shell comes from `BuildShell`, which the build
 /// key covers. The rest is from qpk itself or from the adapter, which the key covers too.
-fn buildEnv(allocator: Allocator, io: std.Io, args: Args) Error!std.process.Environ.Map {
+fn buildEnv(allocator: Allocator, args: Args) Error!std.process.Environ.Map {
     var env = std.process.Environ.Map.init(allocator);
     errdefer env.deinit();
     var user = try BuildShell.read(allocator, args.env_lookup);
@@ -1069,7 +1064,7 @@ fn buildEnv(allocator: Allocator, io: std.Io, args: Args) Error!std.process.Envi
         const local_cache = try std.fmt.allocPrint(allocator, "{s}/zig-local-cache", .{h});
         defer allocator.free(local_cache);
         try env.put("ZIG_LOCAL_CACHE_DIR", local_cache);
-        const local_pkg = try resolveRelativeBuildPathAlloc(allocator, io, args.cwd, h, "zig-local-pkg");
+        const local_pkg = try resolveRelativeBuildPathAlloc(allocator, args.cwd, h, "zig-local-pkg");
         defer allocator.free(local_pkg);
         try env.put("ZIG_LOCAL_PKG_DIR", local_pkg);
     }
@@ -1082,11 +1077,11 @@ fn buildEnv(allocator: Allocator, io: std.Io, args: Args) Error!std.process.Envi
 test "error-path: buildEnv" {
     const qsgate = @import("qsgate");
     const runs = try qsgate.run(struct {
-        fn body(a: Allocator, io: std.Io) !void {
+        fn body(a: Allocator) !void {
             var map: std.StringHashMapUnmanaged([]const u8) = .empty;
             defer map.deinit(a);
             for ([_][2][]const u8{ .{ "PATH", "/opt/bin" }, .{ "HOME", "/home/me" }, .{ "CC", "evil" } }) |kv| try map.put(a, kv[0], kv[1]);
-            var env = try buildEnv(a, io, .{
+            var env = try buildEnv(a, .{
                 .env_lookup = .fromMap(&map),
                 .build_home = "/scratch",
                 .extra_env = &.{.{ .key = "MODE", .value = "fast" }},
@@ -1097,13 +1092,12 @@ test "error-path: buildEnv" {
             try std.testing.expectEqualStrings("fast", env.get("MODE").?);
             try std.testing.expect(env.get("CC") == null);
         }
-    }.body, .{std.testing.io});
+    }.body, .{});
     try std.testing.expect(runs >= 2);
 }
 
 fn buildChildEnv(
     allocator: Allocator,
-    io: std.Io,
     spec: PurposeSpec,
     args: Args,
 ) Error!std.process.Environ.Map {
@@ -1114,7 +1108,7 @@ fn buildChildEnv(
         const senv = args.script_env orelse return Error.IoFailed;
         return try senv.clone(allocator);
     }
-    if (spec.env_policy == .build) return buildEnv(allocator, io, args);
+    if (spec.env_policy == .build) return buildEnv(allocator, args);
 
     var env = std.process.Environ.Map.init(allocator);
     errdefer env.deinit();
@@ -1805,7 +1799,7 @@ pub fn openBatch(allocator: Allocator, io: std.Io, comptime purpose: Purpose, ar
         @compileError("tools.openBatch only supports Purpose.git_publish_batch");
     }
     const spec = SPEC_TABLE.get(purpose);
-    var child_env = try buildChildEnv(allocator, io, spec, args);
+    var child_env = try buildChildEnv(allocator, spec, args);
     defer child_env.deinit();
 
     const effective_tool = switch (purpose) {
@@ -1951,7 +1945,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
         }
     }
 
-    var child_env = try buildChildEnv(allocator, io, spec, args);
+    var child_env = try buildChildEnv(allocator, spec, args);
     defer child_env.deinit();
 
     const effective_tool = switch (purpose) {
@@ -2343,11 +2337,9 @@ test "error-path: resolveExecutableAlloc" {
 test "error-path: resolveRelativeBuildPathAlloc" {
     const qsgate = @import("qsgate");
     const a = std.testing.allocator;
-    const io = std.testing.io;
 
     const rel = try resolveRelativeBuildPathAlloc(
         a,
-        io,
         .{ .path = "/tmp/a/b/pkg" },
         "/tmp/a/scratch",
         "zig-local-pkg",
@@ -2356,24 +2348,23 @@ test "error-path: resolveRelativeBuildPathAlloc" {
     try std.testing.expect(!std.fs.path.isAbsolute(rel));
     try std.testing.expectEqualStrings("../../scratch/zig-local-pkg", rel);
 
-    const rel_inherit = try resolveRelativeBuildPathAlloc(a, io, .inherit, ".", "zig-local-pkg");
+    const rel_inherit = try resolveRelativeBuildPathAlloc(a, .inherit, ".", "zig-local-pkg");
     defer a.free(rel_inherit);
     try std.testing.expectEqualStrings("zig-local-pkg", rel_inherit);
 
     const runs = try qsgate.run(struct {
-        fn body(alloc: Allocator, io_arg: std.Io) !void {
+        fn body(alloc: Allocator) !void {
             const p1 = try resolveRelativeBuildPathAlloc(
                 alloc,
-                io_arg,
                 .{ .path = "/tmp/a/b/pkg" },
                 "/tmp/a/scratch",
                 "zig-local-pkg",
             );
             alloc.free(p1);
-            const p2 = try resolveRelativeBuildPathAlloc(alloc, io_arg, .inherit, ".", "zig-local-pkg");
+            const p2 = try resolveRelativeBuildPathAlloc(alloc, .inherit, ".", "zig-local-pkg");
             alloc.free(p2);
         }
-    }.body, .{io});
+    }.body, .{});
     try std.testing.expect(runs >= 2);
 }
 
