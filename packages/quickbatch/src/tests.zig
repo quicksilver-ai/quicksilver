@@ -2266,6 +2266,24 @@ test "quickbatch.scheduler: more decode rounds than their upper bound are refuse
     }
 }
 
+test "quickbatch.scheduler: a wrong configuration is refused before anything is allocated" {
+    const good: qb.SchedulerConfig = .{ .bytes_per_page = 1024, .state_kinds = .attention_only };
+    var bad: [4]qb.SchedulerConfig = @splat(good);
+    bad[0].max_batch_size = 65;
+    bad[1].max_prefill_chunk_tokens = 0;
+    bad[2].decode_share_bps = 9001;
+    bad[3].interleave_decode_rounds = 9;
+    for (bad) |cfg| try std.testing.expectError(error.InvalidConfig, qb.Scheduler.init(std.testing.failing_allocator, cfg));
+
+    var cfg: c_abi.QbSchedulerConfig = undefined;
+    c_abi.qb_scheduler_config_default(&cfg);
+    cfg.bytes_per_page = 1024;
+    cfg.state_kinds = .attention_only;
+    cfg.max_batch_size = 65;
+    try std.testing.expectEqual(@as(?*c_abi.QbScheduler, null), c_abi.qb_scheduler_create(&cfg));
+    try std.testing.expect(std.mem.span(c_abi.qb_last_error()).len > 0);
+}
+
 /// A scheduler with 4 pages and 2 slots on a shared ledger. Request 1 is done, and its prompt of 2 pages is cached.
 fn schedulerWithCachedPrompt(ledger: *qc.Ledger) !qb.Scheduler {
     var sched = try qb.Scheduler.initWithLedger(std.testing.allocator, .{ .max_batch_size = 2, .total_kv_pages = 4, .page_size = 4, .bytes_per_page = 1024, .state_kinds = .attention_only }, ledger);

@@ -265,6 +265,7 @@ pub const Scheduler = struct {
     decode_spent_ns: u64 = 0,
 
     pub fn init(allocator: Allocator, cfg: SchedulerConfig) Error!Scheduler {
+        try validateConfig(cfg); // before anything is allocated
         const owned_ledger = allocator.create(quickcache.Ledger) catch return Error.OutOfMemory;
         errdefer allocator.destroy(owned_ledger);
 
@@ -286,10 +287,7 @@ pub const Scheduler = struct {
         return sched;
     }
 
-    /// Initialize a `Scheduler` sharing an externally owned `*quickcache.Ledger` (`#409` Step 3).
-    /// Refuses configuration drift against `ledger.config()` (`InvalidConfig`), wrong-thread
-    /// calls (`WrongThread`) and a ledger that another scheduler uses (`LedgerHasScheduler`).
-    pub fn initWithLedger(allocator: Allocator, cfg: SchedulerConfig, ledger: *quickcache.Ledger) Error!Scheduler {
+    fn validateConfig(cfg: SchedulerConfig) Error!void {
         if (!cfg.state_kinds.isValid() or
             cfg.max_batch_size == 0 or cfg.max_batch_size > MAX_BATCH_SIZE or
             cfg.total_kv_pages == 0 or cfg.page_size == 0 or
@@ -299,6 +297,13 @@ pub const Scheduler = struct {
         {
             return Error.InvalidConfig;
         }
+    }
+
+    /// Initialize a `Scheduler` sharing an externally owned `*quickcache.Ledger` (`#409` Step 3).
+    /// Refuses configuration drift against `ledger.config()` (`InvalidConfig`), wrong-thread
+    /// calls (`WrongThread`) and a ledger that another scheduler uses (`LedgerHasScheduler`).
+    pub fn initWithLedger(allocator: Allocator, cfg: SchedulerConfig, ledger: *quickcache.Ledger) Error!Scheduler {
+        try validateConfig(cfg);
         ledger.checkOwnerThread() catch return Error.WrongThread;
         if (ledger.has_scheduler) return Error.LedgerHasScheduler;
 
@@ -907,6 +912,8 @@ pub const Scheduler = struct {
             }
 
             // Step C: Acquire slot from `slot_pool` and attach the pinned prefix pages.
+            // An error here fails the whole plan, and the request stays in the queue. That is right for the only known
+            // cause, no memory. A cause that lies in the request must end the request, not the plan.
             const slot_handle = self.slot_pool.acquire(
                 req.request_id,
                 req.prompt_tokens,
