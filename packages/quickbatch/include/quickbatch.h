@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Quickbatch Public C ABI v6 — Continuous Batching Scheduler, KV/SSM Slot Pool & Radix Prefix Cache.
+// Quickbatch Public C ABI v7 — Continuous Batching Scheduler, KV/SSM Slot Pool & Radix Prefix Cache.
 // Pinned `extern "C"` ABI with fixed-width layouts for C, C++, Rust, Swift, Python, and Go FFI.
 //
 // Handle & Error Contract:
@@ -21,7 +21,7 @@ extern "C" {
 
 // ── Version, Constants & Status Codes ────────────────────────────────────────
 
-#define QB_ABI_VERSION          6u
+#define QB_ABI_VERSION          7u
 // The largest `max_batch_size`. It is no size for an array: memory is meant to be the limit.
 #define QB_MAX_BATCH_SIZE       65534u
 #define QB_MAX_DECODE_SHARE_BPS 9000u
@@ -187,8 +187,8 @@ typedef struct QbSchedulerConfig {
     uint16_t decode_share_bps;                // offset 6
     uint32_t total_kv_pages;                  // offset 8
     uint32_t page_size;                       // offset 12
-    uint32_t max_prefill_chunk_tokens;        // offset 16
-    uint32_t interleave_prefill_chunk_tokens; // offset 20
+    uint32_t max_prefill_chunk_tokens;        // offset 16 (the largest prefill chunk; always used if nobody decodes)
+    uint32_t interleave_prefill_chunk_tokens; // offset 20 (the smallest one while others decode; larger ones are a multiple)
     uint32_t interleave_decode_rounds;        // offset 24 (at most max_interleave_decode_rounds)
     uint32_t max_interleave_decode_rounds;    // offset 28
     uint32_t boundary_max_tail;               // offset 32
@@ -197,8 +197,12 @@ typedef struct QbSchedulerConfig {
     uint64_t memory_budget_bytes;             // offset 48 (0 = nothing left; QB_MEMORY_BUDGET_NOT_SET = no budget)
     uint64_t radix_max_bytes;                 // offset 56
     uint32_t state_kinds;                     // offset 64 (QB_STATE_ATTENTION_ONLY=1 or QB_STATE_HYBRID=2; 0 invalid)
-    uint32_t abi_version;                     // offset 68 (must equal QB_ABI_VERSION=6)
-} QbSchedulerConfig;                          // size 72
+    uint32_t abi_version;                     // offset 68 (must equal QB_ABI_VERSION=7)
+    // How long a prefill chunk should stop the requests that decode. Many prompts and few that decode: near the longest
+    // pause. Few prompts and many that decode: near the shortest one. With 0 for both, every chunk is the smallest.
+    uint32_t interleave_min_pause_ms;         // offset 72 (default 150)
+    uint32_t interleave_max_pause_ms;         // offset 76 (default 1000)
+} QbSchedulerConfig;                          // size 80
 
 typedef struct QbSubmitRequest {
     uint64_t       request_id;            // offset 0
@@ -269,7 +273,7 @@ _Static_assert(sizeof(QbRadixStats) == 48, "QbRadixStats ABI size");
 _Static_assert(sizeof(QbRollbackResult) == 24, "QbRollbackResult ABI size");
 _Static_assert(sizeof(QbSlotInfo) == 56, "QbSlotInfo ABI size");
 _Static_assert(sizeof(QbSlotPoolStats) == 32, "QbSlotPoolStats ABI size");
-_Static_assert(sizeof(QbSchedulerConfig) == 72, "QbSchedulerConfig ABI size");
+_Static_assert(sizeof(QbSchedulerConfig) == 80, "QbSchedulerConfig ABI size");
 _Static_assert(sizeof(QbStepItem) == 48, "QbStepItem ABI size");
 _Static_assert(sizeof(QbSchedulerStats) == 64, "QbSchedulerStats ABI size");
 #endif
@@ -456,7 +460,11 @@ int32_t qb_scheduler_rollback(
     QbRollbackResult* out_rollback
 );
 
-int32_t qb_scheduler_record_step_ns(QbScheduler* handle, uint8_t step_kind, uint64_t elapsed_ns);
+// Tells the scheduler how long a step took. `total_tokens` is the one of its plan. From it come the size of the prefill
+// chunks while others decode, and how many decode steps run between two chunks. Before the first prefill step is
+// recorded, a chunk beside others that decode has the smallest size. A pause can be a little longer than the plan: the
+// time for a token is measured on the chunks before.
+int32_t qb_scheduler_record_step(QbScheduler* handle, uint8_t step_kind, uint32_t total_tokens, uint64_t elapsed_ns);
 // For an engine that gets the memory of its slots bit by bit: how many requests may run at once now, 0..max_batch_size.
 // It is the total, not a difference; after create it is `max_batch_size`. The requests above it wait in the queue as for
 // a free slot. The next plan uses the new number.

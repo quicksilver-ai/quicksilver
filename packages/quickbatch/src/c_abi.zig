@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Pinned C ABI v6 for `quickbatch` (`libquickbatch` / any FFI consumer: C, C++, Rust, Swift, Python, Go).
+//! Pinned C ABI v7 for `quickbatch` (`libquickbatch` / any FFI consumer: C, C++, Rust, Swift, Python, Go).
 //!
 //! Exports:
 //! - `qb_last_error`, `qb_version`, `qb_version_string`
@@ -37,7 +37,7 @@ const Err = cabi_error.Slot(QuickbatchErrorTag, 1024);
 
 // ── ABI Version, Constants & Status Codes ────────────────────────────────────
 
-pub const QB_ABI_VERSION: u32 = 6;
+pub const QB_ABI_VERSION: u32 = 7;
 pub const QB_VERSION_MAJOR: u32 = 0;
 pub const QB_VERSION_MINOR: u32 = 5;
 pub const QB_VERSION_PATCH: u32 = 0;
@@ -101,7 +101,7 @@ pub const exported_symbols: []const []const u8 = &.{
     "qb_scheduler_commit_prefill",
     "qb_scheduler_commit_decode",
     "qb_scheduler_rollback",
-    "qb_scheduler_record_step_ns",
+    "qb_scheduler_record_step",
     "qb_scheduler_set_ready_places",
     "qb_scheduler_cancel",
     "qb_scheduler_evict_cache",
@@ -200,11 +200,12 @@ comptime {
     if (@sizeOf(QbSlotPoolStats) != 32) @compileError("QbSlotPoolStats ABI size mismatch");
     if (@offsetOf(QbSlotPoolStats, "page_size") != 24) @compileError("QbSlotPoolStats.page_size offset mismatch");
 
-    if (@sizeOf(QbSchedulerConfig) != 72) @compileError("QbSchedulerConfig ABI size mismatch");
+    if (@sizeOf(QbSchedulerConfig) != 80) @compileError("QbSchedulerConfig ABI size mismatch");
     if (@offsetOf(QbSchedulerConfig, "bytes_per_page") != 40) @compileError("QbSchedulerConfig.bytes_per_page offset mismatch");
     if (@offsetOf(QbSchedulerConfig, "radix_max_bytes") != 56) @compileError("QbSchedulerConfig.radix_max_bytes offset mismatch");
     if (@offsetOf(QbSchedulerConfig, "state_kinds") != 64) @compileError("QbSchedulerConfig.state_kinds offset mismatch");
     if (@offsetOf(QbSchedulerConfig, "abi_version") != 68) @compileError("QbSchedulerConfig.abi_version offset mismatch");
+    if (@offsetOf(QbSchedulerConfig, "interleave_max_pause_ms") != 76) @compileError("QbSchedulerConfig.interleave_max_pause_ms offset mismatch");
 
     if (@sizeOf(QbStepItem) != 48) @compileError("QbStepItem ABI size mismatch");
     if (@offsetOf(QbStepItem, "slot_handle") != 8) @compileError("QbStepItem.slot_handle offset mismatch");
@@ -801,14 +802,14 @@ fn schedulerConfigApplyPostWeightBudgetImpl(
 
 fn schedulerCreateImpl(cfg_ptr: ?*const QbSchedulerConfig) ApiError!*QbScheduler {
     const p = cfg_ptr orelse return error.InvalidArg;
-    const cfg: QbSchedulerConfig = p.*;
-    if (cfg.abi_version != QB_ABI_VERSION) {
+    if (p.abi_version != QB_ABI_VERSION) { // before the copy: the struct of an old caller can be shorter
         Err.setFmt(
             "qb_scheduler_create: ABI version mismatch (got {d}, expected QB_ABI_VERSION={d}; rebuild caller against quickbatch.h v{d})",
-            .{ cfg.abi_version, QB_ABI_VERSION, QB_ABI_VERSION },
+            .{ p.abi_version, QB_ABI_VERSION, QB_ABI_VERSION },
         );
         return error.InvalidArg;
     }
+    const cfg: QbSchedulerConfig = p.*;
     if (!cfg.state_kinds.isValid()) {
         Err.setFmt(
             "qb_scheduler_create: invalid state_kinds ({d}); must declare QB_STATE_ATTENTION_ONLY ({d}) or QB_STATE_HYBRID ({d})",
@@ -833,14 +834,14 @@ fn schedulerCreateWithLedgerImpl(
 ) ApiError!*QbScheduler {
     const p = cfg_ptr orelse return error.InvalidArg;
     const ledger_box = try asLedgerBox(ledger_ptr);
-    const cfg: QbSchedulerConfig = p.*;
-    if (cfg.abi_version != QB_ABI_VERSION) {
+    if (p.abi_version != QB_ABI_VERSION) { // before the copy: the struct of an old caller can be shorter
         Err.setFmt(
             "qb_scheduler_create_with_ledger: ABI version mismatch (got {d}, expected QB_ABI_VERSION={d}; rebuild caller against quickbatch.h v{d})",
-            .{ cfg.abi_version, QB_ABI_VERSION, QB_ABI_VERSION },
+            .{ p.abi_version, QB_ABI_VERSION, QB_ABI_VERSION },
         );
         return error.InvalidArg;
     }
+    const cfg: QbSchedulerConfig = p.*;
     if (!cfg.state_kinds.isValid()) {
         Err.setFmt(
             "qb_scheduler_create_with_ledger: invalid state_kinds ({d}); must declare QB_STATE_ATTENTION_ONLY ({d}) or QB_STATE_HYBRID ({d})",
@@ -952,10 +953,10 @@ fn schedulerRollbackImpl(
     return QB_OK;
 }
 
-fn schedulerRecordStepNsImpl(handle: ?*QbScheduler, step_kind: u8, elapsed_ns: u64) ApiError!c_int {
+fn schedulerRecordStepImpl(handle: ?*QbScheduler, step_kind: u8, total_tokens: u32, elapsed_ns: u64) ApiError!c_int {
     const sched = try asScheduler(handle);
     const kind = try decodeStepKind(step_kind);
-    sched.recordStepDuration(kind, elapsed_ns);
+    sched.recordStepDuration(kind, total_tokens, elapsed_ns);
     return QB_OK;
 }
 
@@ -1400,10 +1401,11 @@ pub export fn qb_scheduler_rollback(
     });
 }
 
-pub export fn qb_scheduler_record_step_ns(handle: ?*QbScheduler, step_kind: u8, elapsed_ns: u64) callconv(.c) c_int {
-    return Err.callStatus("qb_scheduler_record_step_ns", mapApiErr, schedulerRecordStepNsImpl, .{
+pub export fn qb_scheduler_record_step(handle: ?*QbScheduler, step_kind: u8, total_tokens: u32, elapsed_ns: u64) callconv(.c) c_int {
+    return Err.callStatus("qb_scheduler_record_step", mapApiErr, schedulerRecordStepImpl, .{
         handle,
         step_kind,
+        total_tokens,
         elapsed_ns,
     });
 }
