@@ -1621,5 +1621,28 @@ else
   fail "T9e failing Python gate" "rc=${rc_9e} out=${out_9e}"
 fi
 
+# T10: no test sees the settings of the user (#2090). The probe fails if the config folder has anything in it.
+mkdir -p "$TMP/user-config/qpk" "$TMP/t10-tmp"
+echo "publish:" > "$TMP/user-config/qpk/config.yaml"
+cat > "$TMP/t10_config.sh" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+source "$TEST_LIB"
+[ -d "\$XDG_CONFIG_HOME" ] && [ -z "\$(ls -A "\$XDG_CONFIG_HOME")" ]
+SH
+cat > "$TMP/t10_config.py" <<'PY'
+import os
+assert os.listdir(os.environ["XDG_CONFIG_HOME"]) == []
+PY
+for t10 in t10_config.sh t10_config.py; do
+  rc_10=0
+  out_10="$(XDG_CONFIG_HOME="$TMP/user-config" TMPDIR="$TMP/t10-tmp" /bin/bash "$RUN_TEST" "$TMP/$t10" 2>&1)" || rc_10=$?
+  if [ "$rc_10" -eq 0 ] && [ -z "$(ls -A "$TMP/t10-tmp")" ]; then
+    pass "T10 $t10 gets an empty config folder, and nothing of it stays"
+  else
+    fail "T10 $t10 config folder" "rc=${rc_10} out=${out_10}"
+  fi
+done
+
 echo "run-test suite: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]

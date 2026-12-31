@@ -24,7 +24,16 @@ fn mapFs(err: fsopen.Error) Error {
     return if (err == error.OutOfMemory) error.OutOfMemory else error.IoFailed;
 }
 
-/// Makes an Ed25519 key without a passphrase and returns the path of its file.
+/// Called before each flush, so that a test sees the order of flush and rename.
+var test_flush_hook: ?*const fn () void = null;
+
+fn flush(fd: fsopen.Fd) Error!void {
+    if (test_flush_hook) |hook| hook();
+    _ = fsopen.syncFd(fd) catch |err| return mapFs(err);
+}
+
+/// Makes an Ed25519 key without a passphrase and returns the path of its file. The key is on the disk
+/// before it gets its name, so a power cut never leaves an empty key.
 pub fn generate(
     a: Allocator,
     io: std.Io,
@@ -72,10 +81,19 @@ pub fn generate(
     defer a.free(name_z);
     var stage_dir = fsopen.openDirBeneath(a, keys.fd, stage) catch |err| return mapFs(err);
     defer stage_dir.close();
-    return switch (fsopen.renameExclusiveAtZ(stage_dir.fd, "key", keys.fd, name_z) catch |err| return mapFs(err)) {
-        .renamed => path,
-        .already_exists => error.KeyExists,
-    };
+    {
+        var key = fsopen.openFile(a, stage_dir.fd, "key", .{ .source = .project, .max_bytes = 64 * 1024 }) catch |err| return mapFs(err);
+        defer key.close();
+        try flush(key.fd);
+    }
+    switch (fsopen.renameExclusiveAtZ(stage_dir.fd, "key", keys.fd, name_z) catch |err| return mapFs(err)) {
+        .renamed => {},
+        .already_exists => return error.KeyExists,
+    }
+    // The name of the key, and the name of the keys folder, which can be new.
+    try flush(keys.fd);
+    try flush(config_dir.fd);
+    return path;
 }
 
 /// The absolute path of the key file that `spec` names: a path if it has a `/`, else a name in the
@@ -185,7 +203,36 @@ test "publisher_keys: a generated key signs, keeps its name, and is found by nam
     try std.testing.expectError(error.HomeNotSet, findPath(a, .{}, "other"));
 }
 
-test "error-path: mapFs, generate, findPath, readPublicKey, listNames" {
+test "publisher_keys: a new key is flushed before it gets its name, and its folders after that" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(home);
+
+    const Seen = struct {
+        var dir: std.Io.Dir = undefined;
+        var named: [4]bool = undefined;
+        var count: usize = 0;
+
+        fn look() void {
+            if (count < named.len) named[count] = if (dir.access(std.testing.io, ".config/qpk/keys/work", .{})) true else |_| false;
+            count += 1;
+        }
+    };
+    Seen.dir = tmp.dir;
+    Seen.count = 0;
+    test_flush_hook = Seen.look;
+    defer test_flush_hook = null;
+
+    const path = try generate(a, io, .{ .home = home }, "work", .{ .path_override = "/usr/bin:/bin" });
+    defer a.free(path);
+    try std.testing.expectEqual(@as(usize, 3), Seen.count);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, true }, Seen.named[0..3]);
+}
+
+test "error-path: mapFs, flush, generate, findPath, readPublicKey, listNames" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -198,6 +245,11 @@ test "error-path: mapFs, generate, findPath, readPublicKey, listNames" {
             const io = std.testing.io;
             const tool_env: tools.EnvLookup = .{ .path_override = "/nonexistent" };
             if (mapFs(error.NotDir) != error.IoFailed) return error.TestUnexpectedResult;
+            // Not `dir.handle`: on Linux, std opens that folder with O_PATH, and fsync refuses such a handle.
+            var folder = try fsopen.openDir(alloc, fsopen.CWD, home_env.home.?, .{ .source = .home_config, .max_bytes = 0 });
+            defer folder.close();
+            try flush(folder.fd);
+            if (flush(-1)) |_| return error.TestUnexpectedResult else |err| if (err != error.IoFailed) return err;
             if (generate(alloc, io, home_env, "new", tool_env)) |_| return error.TestUnexpectedResult else |err| {
                 if (err != error.SshKeygenNotFound) return err;
             }

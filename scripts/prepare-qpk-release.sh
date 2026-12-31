@@ -114,6 +114,10 @@ def sha256_file(p: str) -> str:
 # 1. Collect raw HIGH text findings from `qpk scan <unpacked_archive>`.
 scan_proc = subprocess.run([qpk_bin, "scan", scan_root], capture_output=True, text=True)
 scan_out = (scan_proc.stdout or "") + "\n" + (scan_proc.stderr or "")
+# 0: nothing found. 2: HIGH findings. Everything else is a scan that did not finish.
+if scan_proc.returncode not in (0, 2):
+    print(scan_out.strip(), file=sys.stderr)
+    sys.exit(f"prepare-qpk-release: qpk scan failed (exit {scan_proc.returncode}), so there is no list of waivers")
 sec_findings: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
 non_waivable: list[str] = []
 line_re = re.compile(r"^\[HIGH\]\s+(.+?):(\d+)\s+\(([^)]+)\):\s*(.*)$")
