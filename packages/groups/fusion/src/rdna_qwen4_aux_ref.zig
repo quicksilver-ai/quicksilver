@@ -10,6 +10,22 @@ pub const standalone_msl = @import("quickgroup_fusion_standalone_msl");
 pub const Error = error{
     InvalidShape,
     OutputTooSmall,
+    UnsupportedRopeTheta,
+};
+
+pub const QSA_ROPE_THETA: f32 = 10_000_000.0;
+
+/// Single-owner llama.cpp RoPE frequency table (`theta = 1e7`, `rope_dim = 64`),
+/// `powf(powf(1e7, -2/64), i)` for `i = 0..31` (bit-identical to `qsa_qk_rope_kv16.s` `.Ltab`).
+pub const QSA_LLAMA_ROPE_FREQ_BITS_D64 = [32]u32{
+    0x3f800000, 0x3f1ab32b, 0x3ebaf81a, 0x3e61f835,
+    0x3e088d77, 0x3da50956, 0x3d47763e, 0x3cf11175,
+    0x3c91ad38, 0x3c301051, 0x3bd4ca13, 0x3b80967d,
+    0x3b1b690c, 0x3abbd3eb, 0x3a6301e0, 0x3a092e01,
+    0x39a5cb5e, 0x394860bf, 0x38f22ce1, 0x3892587d,
+    0x3830df50, 0x37d5c440, 0x37812daa, 0x371c1fc2,
+    0x36bcb0bf, 0x36640cc4, 0x3609cf49, 0x35a68e4a,
+    0x35494c54, 0x34f34999, 0x3493048c, 0x3431af42,
 };
 
 // ── Single-source ABI parameter structs (`packages/groups/fusion/qs_rdna_qwen4_aux_abi.zig`, #519 D1) ──
@@ -141,6 +157,90 @@ pub fn auxSinCosF32(x: f32) struct { s: f32, c: f32 } {
         2 => .{ .s = -s, .c = -c },
         else => .{ .s = -c, .c = s },
     };
+}
+
+fn auxTwoSumF32(a: f32, b: f32) struct { s: f32, e: f32 } {
+    const s = a + b;
+    const v = s - a;
+    return .{ .s = s, .e = (a - (s - v)) + (b - v) };
+}
+
+/// Bit-identical mirror of `qs_aux_sincos_df_fma_f32` in `qs_fusion_rdna_qwen4_aux.qk.hpp`.
+pub fn auxSinCosDfFmaF32(x: f32) struct { s: f32, c: f32 } {
+    const inv_hi: f32 = @bitCast(@as(u32, 0x3f22f983));
+    const inv_lo: f32 = @bitCast(@as(u32, 0x32dc9c88));
+    const c1: f32 = @bitCast(@as(u32, 0x3fc90fdb));
+    const c2: f32 = @bitCast(@as(u32, 0xb33bbd2e));
+    const c3: f32 = @bitCast(@as(u32, 0xa6f72ced));
+
+    const q_hi = x * inv_hi;
+    const k0 = rintRne(q_hi);
+    const q_lo = @mulAdd(f32, x, inv_hi, -q_hi);
+    const rem = (q_hi - k0) + @mulAdd(f32, x, inv_lo, q_lo);
+    const dk = rintRne(rem);
+    const kf = k0 + dk;
+    const q: i32 = @intFromFloat(kf);
+
+    const p1_hi = kf * c1;
+    const p1_lo = @mulAdd(f32, kf, c1, -p1_hi);
+    const ts1 = auxTwoSumF32(x, -p1_hi);
+    const ts2 = auxTwoSumF32(ts1.s, -p1_lo);
+    var e = ts1.e + ts2.e;
+
+    const p2_hi = kf * c2;
+    const p2_lo = @mulAdd(f32, kf, c2, -p2_hi);
+    const ts3 = auxTwoSumF32(ts2.s, -p2_hi);
+    e = e + (ts3.e - p2_lo);
+
+    const ts4 = auxTwoSumF32(ts3.s, -(kf * c3));
+    e = e + ts4.e;
+
+    const tsr = auxTwoSumF32(ts4.s, e);
+    const r = tsr.s;
+    const dr = tsr.e;
+    const r2 = r * r;
+
+    var sp: f32 = @bitCast(@as(u32, 0xb2d7322b));
+    sp = @mulAdd(f32, sp, r2, @as(f32, @bitCast(@as(u32, 0x3638ef1d))));
+    sp = @mulAdd(f32, sp, r2, @as(f32, @bitCast(@as(u32, 0xb9500d01))));
+    sp = @mulAdd(f32, sp, r2, @as(f32, @bitCast(@as(u32, 0x3c088889))));
+    sp = @mulAdd(f32, sp, r2, @as(f32, @bitCast(@as(u32, 0xbe2aaaab))));
+    const s = @mulAdd(f32, r * r2, sp, r);
+
+    var cp: f32 = @bitCast(@as(u32, 0xb493f27e));
+    cp = @mulAdd(f32, cp, r2, @as(f32, @bitCast(@as(u32, 0x37d00d01))));
+    cp = @mulAdd(f32, cp, r2, @as(f32, @bitCast(@as(u32, 0xbab60b61))));
+    cp = @mulAdd(f32, cp, r2, @as(f32, @bitCast(@as(u32, 0x3d2aaaab))));
+    cp = @mulAdd(f32, cp, r2, @as(f32, @bitCast(@as(u32, 0xbf000000))));
+    const c = @mulAdd(f32, r2, cp, 1.0);
+
+    const s_out = @mulAdd(f32, dr, c, s);
+    const c_out = @mulAdd(f32, -dr, s, c);
+
+    return switch (@as(u32, @bitCast(q)) & 3) {
+        0 => .{ .s = s_out, .c = c_out },
+        1 => .{ .s = c_out, .c = -s_out },
+        2 => .{ .s = -s_out, .c = -c_out },
+        else => .{ .s = -c_out, .c = s_out },
+    };
+}
+
+pub fn auxLlamaRopeFreqF32(comptime rope_dim: u32, pair: usize) f32 {
+    comptime {
+        if (rope_dim != 64) @compileError("unsupported rope_dim for llama.cpp 1e7 frequency table");
+    }
+    return @bitCast(QSA_LLAMA_ROPE_FREQ_BITS_D64[pair]);
+}
+
+pub fn auxLlamaRopeRotateNeoXF32(comptime rope_dim: u32, pos: u32, d: usize, a: f32, b: f32) f32 {
+    const half_dim: usize = rope_dim >> 1;
+    const pair = if (d < half_dim) d else d - half_dim;
+    const angle = @as(f32, @floatFromInt(pos)) * auxLlamaRopeFreqF32(rope_dim, pair);
+    const sc = auxSinCosDfFmaF32(angle);
+    return if (d < half_dim)
+        @mulAdd(f32, a, sc.c, -(b * sc.s))
+    else
+        @mulAdd(f32, a, sc.s, b * sc.c);
 }
 
 pub fn auxSigmoidF32(x: f32) f32 {
@@ -321,12 +421,12 @@ pub fn qsaQkRopeRef(
     p: QsaQkRopeParams,
 ) Error!void {
     if (p.B == 0 or q_norm.len < 256 or k_norm.len < 256) return Error.InvalidShape;
+    if (p.rope_theta != QSA_ROPE_THETA) return Error.UnsupportedRopeTheta;
     const end_pos = @as(usize, p.pos0) + p.B;
     if (q_out.len < @as(usize, p.B) * 4096 or gate_out.len < @as(usize, p.B) * 4096 or q_full.len < @as(usize, p.B) * 8192) return Error.InvalidShape;
     if (k_in.len < @as(usize, p.B) * 512 or v_in.len < @as(usize, p.B) * 512) return Error.InvalidShape;
     if (k_cache.len < end_pos * 512 or v_cache.len < end_pos * 512) return Error.OutputTooSmall;
 
-    const log_theta = auxLogF32(p.rope_theta);
     for (0..p.B) |tok| {
         const pos = p.pos0 + @as(u32, @intCast(tok));
         for (0..18) |wg| {
@@ -356,11 +456,7 @@ pub fn qsaQkRopeRef(
             for (0..256) |d| {
                 if (d < 64) {
                     const pair = if (d < 32) d else d - 32;
-                    const freq = auxExpF32(-(@as(f32, @floatFromInt(pair)) * (2.0 / 64.0)) * log_theta);
-                    const sc = auxSinCosF32(@as(f32, @floatFromInt(pos)) * freq);
-                    const a = normed[pair];
-                    const b = normed[pair + 32];
-                    dst[d] = if (d < 32) (a * sc.c - b * sc.s) else (a * sc.s + b * sc.c);
+                    dst[d] = auxLlamaRopeRotateNeoXF32(64, pos, d, normed[pair], normed[pair + 32]);
                 } else {
                     dst[d] = normed[d];
                 }
@@ -377,9 +473,9 @@ pub fn qsaIprepRef(
     p: QsaIprepParams,
 ) Error!void {
     if (p.B == 0 or q_norm.len < 128) return Error.InvalidShape;
+    if (p.rope_theta != QSA_ROPE_THETA) return Error.UnsupportedRopeTheta;
     const end_pos = @as(usize, p.pos0) + p.B;
     if (iqk_in.len < @as(usize, p.B) * 640 or iq_out.len < @as(usize, p.B) * 512 or ik_cache.len < end_pos * 128) return Error.InvalidShape;
-    const log_theta = auxLogF32(p.rope_theta);
     for (0..p.B) |tok| {
         const pos = p.pos0 + @as(u32, @intCast(tok));
         for (0..4) |h| {
@@ -396,11 +492,7 @@ pub fn qsaIprepRef(
             for (0..128) |d| {
                 if (d < 64) {
                     const pair = if (d < 32) d else d - 32;
-                    const freq = auxExpF32(-(@as(f32, @floatFromInt(pair)) * (2.0 / 64.0)) * log_theta);
-                    const sc = auxSinCosF32(@as(f32, @floatFromInt(pos)) * freq);
-                    const a = normed[pair];
-                    const b = normed[pair + 32];
-                    dst[d] = if (d < 32) (a * sc.c - b * sc.s) else (a * sc.s + b * sc.c);
+                    dst[d] = auxLlamaRopeRotateNeoXF32(64, pos, d, normed[pair], normed[pair + 32]);
                 } else {
                     dst[d] = normed[d];
                 }
@@ -414,9 +506,9 @@ pub fn qsaIprepRef(
 
 pub fn qsaPoolF16Ref(ip_f16: []u16, ik_cache: []const f32, k_norm: []const f32, p: QsaPoolF16Params) Error!void {
     if (k_norm.len < 128) return Error.InvalidShape;
+    if (p.rope_theta != QSA_ROPE_THETA) return Error.UnsupportedRopeTheta;
     const end_blk = @as(usize, p.first_block) + p.n_blocks;
     if (ip_f16.len < end_blk * 128 or ik_cache.len < end_blk * 4 * 128) return Error.InvalidShape;
-    const log_theta = auxLogF32(p.rope_theta);
     for (0..p.n_blocks) |bi| {
         const blk = @as(usize, p.first_block) + bi;
         const t0 = blk * 4;
@@ -435,11 +527,7 @@ pub fn qsaPoolF16Ref(ip_f16: []u16, ik_cache: []const f32, k_norm: []const f32, 
         for (0..128) |d| {
             const out_v: f32 = if (d < 64) blk_rope: {
                 const pair = if (d < 32) d else d - 32;
-                const freq = auxExpF32(-(@as(f32, @floatFromInt(pair)) * (2.0 / 64.0)) * log_theta);
-                const sc = auxSinCosF32(@as(f32, @floatFromInt(t0)) * freq);
-                const a = normed[pair];
-                const b = normed[pair + 32];
-                break :blk_rope if (d < 32) (a * sc.c - b * sc.s) else (a * sc.s + b * sc.c);
+                break :blk_rope auxLlamaRopeRotateNeoXF32(64, @intCast(t0), d, normed[pair], normed[pair + 32]);
             } else normed[d];
             ip_f16[blk * 128 + d] = auxF32ToF16Bits(out_v);
         }
@@ -1257,5 +1345,300 @@ test "rdna_qwen4_aux (#186): QSA pooled keys and top-512 picked blocks match f64
         // Compare against straight chunked prefill of 0..2056 (already in ip_pf[0..514*128] from 8190).
         try std.testing.expectEqualSlices(f32, iq_pf[0 .. n_rew * 512], iq_rew);
         try std.testing.expectEqualSlices(u16, ip_pf[0 .. nv_rew * 128], ip_rew);
+    }
+}
+
+test "rdna_qwen4_aux (#389): QSA rotary kernels match recorded llama.cpp rotated outputs at small and large positions" {
+    const a = std.testing.allocator;
+    const RecordedPair = struct { pair: usize, y0: u32, y1: u32, y0_f16: u16, y1_f16: u16 };
+    const RecordedPos = struct { pos: u32, pairs: [4]RecordedPair };
+
+    // Recorded from llama.cpp ggml-cuda/rope.cu (1.0f / sqrtf RMSNorm + theta_scale =
+    // powf(1e7, -2/64) = 0x3f1ab32b, freq[i] = powf(theta_scale, i), cosf/sinf, FMA rotation)
+    // on inputs x[0..32]=1.25, x[32..64]=-0.75, x[64..D]=0.5, norm_w=1.0, eps=1e-6.
+    const d128_recorded = [_]RecordedPos{
+        .{ .pos = 16, .pairs = .{
+            .{ .pair = 0, .y0 = 0xbfdf4373, .y1 = 0x3ee27f0f, .y0_f16 = 0xbefa, .y1_f16 = 0x3714 },
+            .{ .pair = 3, .y0 = 0xbfe3b3f1, .y1 = 0x3e8acf20, .y0_f16 = 0xbf1e, .y1_f16 = 0x3456 },
+            .{ .pair = 30, .y0 = 0x3fc58236, .y1 = 0xbf6d020e, .y0_f16 = 0x3e2c, .y1_f16 = 0xbb68 },
+            .{ .pair = 31, .y0 = 0x3fc58229, .y1 = 0xbf6d023a, .y0_f16 = 0x3e2c, .y1_f16 = 0xbb68 },
+        } },
+        .{ .pos = 17, .pairs = .{
+            .{ .pair = 0, .y0 = 0xbfa846fc, .y1 = 0xbf9d468e, .y0_f16 = 0xbd42, .y1_f16 = 0xbcea },
+            .{ .pair = 3, .y0 = 0xbfe5c6ec, .y1 = 0xbdffaf99, .y0_f16 = 0xbf2e, .y1_f16 = 0xaffd },
+            .{ .pair = 30, .y0 = 0x3fc58238, .y1 = 0xbf6d0206, .y0_f16 = 0x3e2c, .y1_f16 = 0xbb68 },
+            .{ .pair = 31, .y0 = 0x3fc5822a, .y1 = 0xbf6d0236, .y0_f16 = 0x3e2c, .y1_f16 = 0xbb68 },
+        } },
+        .{ .pos = 2048, .pairs = .{
+            .{ .pair = 0, .y0 = 0x3f967b41, .y1 = 0xbfae6124, .y0_f16 = 0x3cb4, .y1_f16 = 0xbd73 },
+            .{ .pair = 3, .y0 = 0x3f7c837b, .y1 = 0xbfc0a51d, .y0_f16 = 0x3be4, .y1_f16 = 0xbe05 },
+            .{ .pair = 30, .y0 = 0x3fc59315, .y1 = 0xbf6cc9c5, .y0_f16 = 0x3e2d, .y1_f16 = 0xbb66 },
+            .{ .pair = 31, .y0 = 0x3fc58c5b, .y1 = 0xbf6ce038, .y0_f16 = 0x3e2c, .y1_f16 = 0xbb67 },
+        } },
+        .{ .pos = 16384, .pairs = .{
+            .{ .pair = 0, .y0 = 0xbfe5ff67, .y1 = 0xbdc6834e, .y0_f16 = 0xbf30, .y1_f16 = 0xae34 },
+            .{ .pair = 3, .y0 = 0xbf78a7e4, .y1 = 0x3fc1e53a, .y0_f16 = 0xbbc5, .y1_f16 = 0x3e0f },
+            .{ .pair = 30, .y0 = 0x3fc609ae, .y1 = 0xbf6b3c2f, .y0_f16 = 0x3e30, .y1_f16 = 0xbb5a },
+            .{ .pair = 31, .y0 = 0x3fc5d425, .y1 = 0xbf6bf01a, .y0_f16 = 0x3e2f, .y1_f16 = 0xbb60 },
+        } },
+    };
+    const d256_recorded = [_]RecordedPos{
+        .{ .pos = 17, .pairs = .{
+            .{ .pair = 0, .y0 = 0xbfca831a, .y1 = 0xbfbd45b1, .y0_f16 = 0xbe54, .y1_f16 = 0xbdea },
+            .{ .pair = 3, .y0 = 0xc00a4304, .y1 = 0xbe19da09, .y0_f16 = 0xc052, .y1_f16 = 0xb0cf },
+            .{ .pair = 30, .y0 = 0x3fedb0c0, .y1 = 0xbf8e9cdd, .y0_f16 = 0x3f6e, .y1_f16 = 0xbc75 },
+            .{ .pair = 31, .y0 = 0x3fedb0ae, .y1 = 0xbf8e9cfa, .y0_f16 = 0x3f6e, .y1_f16 = 0xbc75 },
+        } },
+        .{ .pos = 16384, .pairs = .{
+            .{ .pair = 0, .y0 = 0xc00a6501, .y1 = 0xbdeee620, .y0_f16 = 0xc053, .y1_f16 = 0xaf77 },
+            .{ .pair = 3, .y0 = 0xbf959f1e, .y1 = 0x3fe95792, .y0_f16 = 0xbcad, .y1_f16 = 0x3f4b },
+            .{ .pair = 30, .y0 = 0x3fee53c4, .y1 = 0xbf8d8bc7, .y0_f16 = 0x3f73, .y1_f16 = 0xbc6c },
+            .{ .pair = 31, .y0 = 0x3fee1357, .y1 = 0xbf8df809, .y0_f16 = 0x3f71, .y1_f16 = 0xbc70 },
+        } },
+    };
+
+    const norm128: [128]f32 = @splat(1.0);
+    const norm256: [256]f32 = @splat(1.0);
+
+    // 1. qsaIprepRef & qsaPoolF16Ref at pos = 16, 17, 2048, 16384
+    const max_pos: usize = 16384;
+    const iqk_one = try a.alloc(f32, 640);
+    defer a.free(iqk_one);
+    for (0..5) |h| {
+        for (0..32) |i| {
+            iqk_one[h * 128 + i] = 1.25;
+            iqk_one[h * 128 + 32 + i] = -0.75;
+        }
+        for (64..128) |i| iqk_one[h * 128 + i] = 0.5;
+    }
+    const iq_one = try a.alloc(f32, 512);
+    defer a.free(iq_one);
+    const ik_cache = try a.alloc(f32, (max_pos + 4) * 128);
+    defer a.free(ik_cache);
+    @memset(ik_cache, 0.0);
+    const ip_f16 = try a.alloc(u16, (max_pos / 4 + 1) * 128);
+    defer a.free(ip_f16);
+    @memset(ip_f16, 0);
+
+    for (d128_recorded) |rec| {
+        try qsaIprepRef(iqk_one, iq_one, ik_cache, &norm128, .{
+            .B = 1,
+            .pos0 = rec.pos,
+            .rope_theta = 10_000_000.0,
+            .eps = 1.0e-6,
+        });
+        for (rec.pairs) |rp| {
+            const want0: f32 = @bitCast(rp.y0);
+            const want1: f32 = @bitCast(rp.y1);
+            try std.testing.expectApproxEqAbs(want0, iq_one[rp.pair], 2.0e-7);
+            try std.testing.expectApproxEqAbs(want1, iq_one[rp.pair + 32], 2.0e-7);
+        }
+        if ((rec.pos & 3) == 0) {
+            const blk: u32 = rec.pos / 4;
+            for (0..4) |m| @memcpy(ik_cache[(rec.pos + m) * 128 ..][0..128], iqk_one[0..128]);
+            try qsaPoolF16Ref(ip_f16, ik_cache, &norm128, .{
+                .first_block = blk,
+                .n_blocks = 1,
+                .rope_theta = 10_000_000.0,
+                .eps = 1.0e-6,
+            });
+            // Single-owner invariant: pooled key F16 matches iprep F32 rounded to F16 bit-for-bit,
+            // and matches recorded llama.cpp F16 bits.
+            for (0..128) |d| {
+                try std.testing.expectEqual(auxF32ToF16Bits(iq_one[d]), ip_f16[@as(usize, blk) * 128 + d]);
+            }
+            for (rec.pairs) |rp| {
+                try std.testing.expectEqual(rp.y0_f16, ip_f16[@as(usize, blk) * 128 + rp.pair]);
+                try std.testing.expectEqual(rp.y1_f16, ip_f16[@as(usize, blk) * 128 + rp.pair + 32]);
+            }
+        }
+    }
+
+    // 2. qsaQkRopeRef at pos = 17, 16384
+    const q_full = try a.alloc(f32, 8192);
+    defer a.free(q_full);
+    @memset(q_full, 0.0);
+    const k_in = try a.alloc(f32, 512);
+    defer a.free(k_in);
+    const v_in = try a.alloc(f32, 512);
+    defer a.free(v_in);
+    @memset(v_in, 0.0);
+    for (0..16) |h| {
+        for (0..32) |i| {
+            q_full[h * 512 + i] = 1.25;
+            q_full[h * 512 + 32 + i] = -0.75;
+        }
+        for (64..256) |i| q_full[h * 512 + i] = 0.5;
+    }
+    for (0..2) |h| {
+        for (0..32) |i| {
+            k_in[h * 256 + i] = 1.25;
+            k_in[h * 256 + 32 + i] = -0.75;
+        }
+        for (64..256) |i| k_in[h * 256 + i] = 0.5;
+    }
+    const q_out = try a.alloc(f32, 4096);
+    defer a.free(q_out);
+    const gate_out = try a.alloc(f32, 4096);
+    defer a.free(gate_out);
+    const k_cache = try a.alloc(f32, (max_pos + 1) * 512);
+    defer a.free(k_cache);
+    const v_cache = try a.alloc(f32, (max_pos + 1) * 512);
+    defer a.free(v_cache);
+    @memset(k_cache, 0.0);
+    @memset(v_cache, 0.0);
+
+    for (d256_recorded) |rec| {
+        try qsaQkRopeRef(q_out, gate_out, q_full, k_in, v_in, k_cache, v_cache, &norm256, &norm256, .{
+            .B = 1,
+            .pos0 = rec.pos,
+            .rope_theta = 10_000_000.0,
+            .eps = 1.0e-6,
+        });
+        for (rec.pairs) |rp| {
+            const want0: f32 = @bitCast(rp.y0);
+            const want1: f32 = @bitCast(rp.y1);
+            try std.testing.expectApproxEqAbs(want0, q_out[rp.pair], 2.0e-7);
+            try std.testing.expectApproxEqAbs(want1, q_out[rp.pair + 32], 2.0e-7);
+            try std.testing.expectEqual(q_out[rp.pair], k_cache[@as(usize, rec.pos) * 512 + rp.pair]);
+            try std.testing.expectEqual(q_out[rp.pair + 32], k_cache[@as(usize, rec.pos) * 512 + rp.pair + 32]);
+        }
+    }
+}
+
+test "rdna_qwen4_aux (#389): QSA rotary kernels refuse rope_theta other than 1e7 by name" {
+    const a = std.testing.allocator;
+    const norm128: [128]f32 = @splat(1.0);
+    const norm256: [256]f32 = @splat(1.0);
+    const q_full = try a.alloc(f32, 8192);
+    defer a.free(q_full);
+    const q_out = try a.alloc(f32, 4096);
+    defer a.free(q_out);
+    const gate_out = try a.alloc(f32, 4096);
+    defer a.free(gate_out);
+    const k_in = try a.alloc(f32, 512);
+    defer a.free(k_in);
+    const v_in = try a.alloc(f32, 512);
+    defer a.free(v_in);
+    const k_cache = try a.alloc(f32, 512);
+    defer a.free(k_cache);
+    const v_cache = try a.alloc(f32, 512);
+    defer a.free(v_cache);
+    const iqk = try a.alloc(f32, 640);
+    defer a.free(iqk);
+    const iq_out = try a.alloc(f32, 512);
+    defer a.free(iq_out);
+    const ik_cache = try a.alloc(f32, 512);
+    defer a.free(ik_cache);
+    var ip_f16: [128]u16 = undefined;
+    @memset(q_full, 0.0);
+    @memset(k_in, 0.0);
+    @memset(v_in, 0.0);
+    @memset(iqk, 0.0);
+    @memset(ik_cache, 0.0);
+
+    const bad_thetas = [_]f32{
+        1_000_000.0,
+        9_999_999.0,
+        10_000_001.0,
+        0.0,
+        -10_000_000.0,
+        std.math.nan(f32),
+        std.math.inf(f32),
+    };
+    for (bad_thetas) |theta| {
+        try std.testing.expectError(Error.UnsupportedRopeTheta, qsaQkRopeRef(
+            q_out,
+            gate_out,
+            q_full,
+            k_in,
+            v_in,
+            k_cache,
+            v_cache,
+            &norm256,
+            &norm256,
+            .{ .B = 1, .pos0 = 0, .rope_theta = theta, .eps = 1.0e-6 },
+        ));
+        try std.testing.expectError(Error.UnsupportedRopeTheta, qsaIprepRef(
+            iqk,
+            iq_out,
+            ik_cache,
+            &norm128,
+            .{ .B = 1, .pos0 = 0, .rope_theta = theta, .eps = 1.0e-6 },
+        ));
+        try std.testing.expectError(Error.UnsupportedRopeTheta, qsaPoolF16Ref(
+            &ip_f16,
+            ik_cache,
+            &norm128,
+            .{ .first_block = 0, .n_blocks = 1, .rope_theta = theta, .eps = 1.0e-6 },
+        ));
+    }
+}
+
+test "rdna_qwen4_aux (#389): double-float FMA sincos <= 1 ULP up to 4M, 1M rotation matches llama.cpp, and QSA kernels share one helper" {
+    const ulpDiff = struct {
+        fn call(a: f32, b: f32) u32 {
+            const ba: u32 = @bitCast(a);
+            const bb: u32 = @bitCast(b);
+            if ((ba & 0x7FFF_FFFF) == 0 and (bb & 0x7FFF_FFFF) == 0) return 0;
+            const oa: i64 = if ((ba & 0x8000_0000) == 0) @as(i64, ba) else @as(i64, 0x8000_0000) - @as(i64, ba);
+            const ob: i64 = if ((bb & 0x8000_0000) == 0) @as(i64, bb) else @as(i64, 0x8000_0000) - @as(i64, bb);
+            return @intCast(@abs(oa - ob));
+        }
+    }.call;
+
+    const angles = [_]f32{
+        -1000.0, -3.1415927, -1.5707964, 0.0, 1.0, 16.0, 17.0, 355.0,
+        2048.0, 16384.0, 103993.0, 131072.0, 312689.0, 833719.0, 1048576.0,
+        1146408.0, 4193000.0, 4194304.0,
+    };
+    for (angles) |x| {
+        const sc = auxSinCosDfFmaF32(x);
+        const s_ref: f32 = @floatCast(@sin(@as(f64, x)));
+        const c_ref: f32 = @floatCast(@cos(@as(f64, x)));
+        try std.testing.expect(ulpDiff(sc.s, s_ref) <= 1);
+        try std.testing.expect(ulpDiff(sc.c, c_ref) <= 1);
+    }
+
+    // 1M context (pos = 1_048_576) recorded llama.cpp rotated outputs (D=128 unit-norm vector, f32 sqrtf).
+    const mean_128: f32 = (32.0 * 1.5625 + 32.0 * 0.5625 + 64.0 * 0.25) * (1.0 / 128.0) + 1.0e-6;
+    const inv_rms_128: f32 = 1.0 / @sqrt(mean_128);
+    const a128 = 1.25 * inv_rms_128;
+    const b128 = -0.75 * inv_rms_128;
+    const rec_1m = [_]struct { pair: usize, y0: u32, y1: u32, y0_f16: u16, y1_f16: u16 }{
+        .{ .pair = 0, .y0 = 0x3fe1932a, .y1 = 0xbeba4883, .y0_f16 = 0x3f0d, .y1_f16 = 0xb5d2 },
+        .{ .pair = 3, .y0 = 0x3e8838ea, .y1 = 0x3fe3ccef, .y0_f16 = 0x3442, .y1_f16 = 0x3f1e },
+        .{ .pair = 30, .y0 = 0x3fdefbd7, .y1 = 0xbee6dcec, .y0_f16 = 0x3ef8, .y1_f16 = 0xb737 },
+        .{ .pair = 31, .y0 = 0x3fd7008a, .y1 = 0xbf254034, .y0_f16 = 0x3eb8, .y1_f16 = 0xb92a },
+    };
+    for (rec_1m) |rp| {
+        const y0 = auxLlamaRopeRotateNeoXF32(64, 1_048_576, rp.pair, a128, b128);
+        const y1 = auxLlamaRopeRotateNeoXF32(64, 1_048_576, rp.pair + 32, a128, b128);
+        try std.testing.expectEqual(rp.y0, @as(u32, @bitCast(y0)));
+        try std.testing.expectEqual(rp.y1, @as(u32, @bitCast(y1)));
+        try std.testing.expectEqual(rp.y0_f16, auxF32ToF16Bits(y0));
+        try std.testing.expectEqual(rp.y1_f16, auxF32ToF16Bits(y1));
+    }
+
+    // Source-ownership check: all 3 QSA rotary kernels call the single shared helper and never compute frequencies inline.
+    const src = standalone_msl.RDNA_QWEN4_AUX_SOURCE;
+    for (QSA_LLAMA_ROPE_FREQ_BITS_D64) |bits| {
+        var hex_buf: [12]u8 = undefined;
+        const tok = std.fmt.bufPrint(&hex_buf, "0x{x:0>8}u", .{bits}) catch unreachable;
+        try std.testing.expect(std.mem.indexOf(u8, src, tok) != null);
+    }
+    const qsa_kernels = [_][]const u8{
+        "QS_KERNEL qs_fusion_qsa_qk_rope_f32(",
+        "QS_KERNEL qs_fusion_qsa_iprep_f32(",
+        "QS_KERNEL qs_fusion_qsa_pool_f16(",
+    };
+    for (qsa_kernels) |hdr| {
+        const start = std.mem.indexOf(u8, src, hdr) orelse return error.TestUnexpectedResult;
+        const next = std.mem.indexOfPos(u8, src, start + hdr.len, "QS_KERNEL ") orelse src.len;
+        const body = src[start..next];
+        try std.testing.expect(std.mem.indexOf(u8, body, "qs_aux_llama_rope_rotate_neox_f32<64u>(") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "qs_aux_log_f32") == null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "qs_exp_freestanding_f32") == null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "qs_aux_sincos_f32(") == null);
     }
 }
