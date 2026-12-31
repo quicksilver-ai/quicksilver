@@ -607,6 +607,9 @@ pub const VTable = struct {
     /// dispatch hooks; only Quicksilver's internal `raw_encoder_vtable` exemption unwraps this.
     _raw_enc_vt: *const OpaqueEncoderVTable,
     cmdAddCompletedHandler: *const fn (cmd: *anyopaque, fn_ptr: CmdCompletedFn, ctx: ?*anyopaque) Error!void,
+    /// An error means that nothing of the command buffer can still run on the GPU; its handler is
+    /// never called. If launches are in the queue and the GPU cannot be proven done with them, the
+    /// commit succeeds, the handler gets `CMD_STATUS_NOT_TERMINAL` and `cmdWait` returns the error.
     cmdCommitAsync: *const fn (cmd: *anyopaque) Error!void,
     /// Polls for at most `spin_ns` before it blocks; 0 blocks at once. The caller owns the policy
     /// (`CommandBuffer.wait_spin_ns`); a backend may ignore it.
@@ -615,6 +618,9 @@ pub const VTable = struct {
     /// so every committed command buffer completes through the mandatory completion hook).
     /// Retained for C ABI v2 `QsBackendVTable` layout stability.
     cmdCommitAndWait: *const fn (cmd: *anyopaque, spin_ns: u64) Error!Timing,
+    /// A command buffer that was never committed calls its handler only if its launches are in the
+    /// queue and the GPU cannot be proven done with them: before this returns, on the calling thread,
+    /// with `CMD_STATUS_NOT_TERMINAL`.
     cmdRelease: *const fn (cmd: *anyopaque) void,
 
     lastError: *const fn () []const u8,

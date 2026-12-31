@@ -1297,7 +1297,8 @@ pub const HoldList = struct {
         }
     }
 
-    /// Called ONLY from the completion trampoline on `CMD_STATUS_NOT_TERMINAL` (`-2`): leaves
+    /// Called ONLY when a command buffer ends with `CMD_STATUS_NOT_TERMINAL` (`-2`), in the completion
+    /// trampoline or in the release of a command buffer that was never committed: leaves
     /// every hold's `refs` and `gpu_holds` untouched (deliberate safe leak because GPU completion
     /// is unproven), marks `faulted = true` and broadcasts `cv` on `hc` and every distinct
     /// `h.ctx` in the hold list (unbounded, no cap), then frees only the overflow list buffer.
