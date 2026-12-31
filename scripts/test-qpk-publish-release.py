@@ -586,6 +586,14 @@ def registry_time(seconds: int) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + seconds))
 
 
+def assert_no_private_key(keys: Path, texts: list[str]):
+    """No line of a private key in the folder `keys` is in one of `texts`."""
+    lines = [line for key in keys.iterdir() for line in key.read_text().splitlines() if not line.startswith("-----")]
+    assert len(lines) >= 5, lines
+    for text in texts:
+        assert not any(line in text for line in lines), "a private key left its file"
+
+
 def test_publish_register(qpk: str, work: str, ssh_key: str, allowed_signers: str, base_env: dict[str, str]):
     """T30: `qpk publish --register` lists the repository after the release, and only then."""
     remote_dir, repo_dir, bin_dir, home = (os.path.join(work, d) for d in ("remote.git", "repo", "bin", "home"))
@@ -597,6 +605,7 @@ def test_publish_register(qpk: str, work: str, ssh_key: str, allowed_signers: st
     org: dict = {"_id": "demo", "repos": [], "principals": []}
     asked: list[dict] = []
     down: list[str] = []
+    texts: list[str] = []  # what qpk sent to the registry and said
     nonce = "0123456789abcdef" * 3
 
     class Registry(http.server.BaseHTTPRequestHandler):
@@ -614,7 +623,8 @@ def test_publish_register(qpk: str, work: str, ssh_key: str, allowed_signers: st
             self.answer(200, [org])
 
         def do_POST(self):
-            got = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            texts.append(self.rfile.read(int(self.headers["Content-Length"])).decode())
+            got = json.loads(texts[-1])
             if self.path in down:
                 self.answer(502, {"error": "down"})
             elif self.path == "/api/challenge":
@@ -644,6 +654,7 @@ def test_publish_register(qpk: str, work: str, ssh_key: str, allowed_signers: st
 
     def publish(*args: str, message: str | None = None):
         r = run_cmd([qpk, "publish", *args, "--register"], cwd=repo_dir, env=env, check=message is None)
+        texts.append(r.stdout + r.stderr)
         if message is not None:
             assert r.returncode != 0 and message in r.stderr, f"{args}: rc {r.returncode}\n{r.stdout}\n{r.stderr}"
         return r
@@ -678,9 +689,40 @@ def test_publish_register(qpk: str, work: str, ssh_key: str, allowed_signers: st
     commit("1.1.0")
     assert "added demo/monorepo\n" in publish(*apply).stdout
     assert [(a["action"], a["repo"], "v1.1.0" in a["public"]) for a in asked] == [("add", "monorepo", True)], asked
+
+    # A new user finds the repository in the listing, trusts the key of the publisher, and gets exactly this version.
+    user, project = Path(work, "user"), Path(work, "project")
+    user.mkdir()
+    project.mkdir()
+    (project / "quickpack.yaml").write_text("package:\n  name: app\n  version: 0.1.0\n  license: Apache-2.0\n")
+    user_env = env | {
+        "HOME": str(user),
+        "QUICKPACK_HOME": str(user / "qpk-home"),
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": f"url.file://{remote_dir}.insteadOf",
+        "GIT_CONFIG_VALUE_0": "https://github.com/demo/monorepo.git",
+    }
+
+    def as_user(*args: str) -> subprocess.CompletedProcess:
+        return run_cmd([qpk, *args], cwd=project, env=user_env)
+
+    shown = as_user("registry", "show", "demo").stdout
+    listed = shown.split("repository: ")[1].splitlines()[0]
+    allowed = user / ".config/qpk/allowed_signers"
+    assert listed == "demo/monorepo" and not allowed.exists(), shown
+    as_user("trust", "add", "demo", run_cmd([qpk, "key", "export"], cwd=repo_dir, env=env).stdout.strip())
+    trusted = allowed.read_text()
+    as_user("add", "--endpoint", "cpu", "--kind", "lib", "--name", "one", f"github:{listed}@^1.1.0")
+    as_user("verify", "--endpoint", "cpu")
+    assert "tag: v1.1.0\n" in (project / "quickpack.lock").read_text()
+    assert "version: 1.1.0\n" in (project / ".quickpack/libs/one/quickpack.yaml").read_text()
+    assert allowed.read_text() == trusted
+
     commit("1.2.0")
     assert "lists demo/monorepo already" in publish(*apply).stderr and len(asked) == 1, asked
     assert state.releases["v1.2.0"]["isDraft"] is False
+    published = [data.decode("latin-1") for tag in state.releases for data in assets_of(state, tag).values()]
+    assert_no_private_key(Path(home, ".config/qpk/keys"), texts + published + [Path(work, "gh.jsonl").read_text()])
     github.shutdown()
     server.shutdown()
     print("PASS T30: qpk publish --register lists the repository after the release, and only then")
@@ -808,6 +850,8 @@ def test_registry_changes(qpk: str, work: str, base_env: dict[str, str]):
     asked: dict = {}
     made: list[str] = []
     lie: dict = {}
+    sent: list[tuple[str, str]] = []  # each POST: its path and its body
+    said: list[str] = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
@@ -821,9 +865,13 @@ def test_registry_changes(qpk: str, work: str, base_env: dict[str, str]):
             self.wfile.write(body)
 
         def do_POST(self):
-            got = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            text = self.rfile.read(int(self.headers["Content-Length"])).decode()
+            sent.append((self.path, text))
+            got = json.loads(text)
             status = 200
-            if self.path == "/api/challenge":
+            if lie.get("refuse") == self.path:
+                status, answer = lie["status"], {"error": "refused by the test"}
+            elif self.path == "/api/challenge":
                 asked.clear()
                 asked.update(got)
                 action = lie.get("action", got["action"])
@@ -842,12 +890,18 @@ def test_registry_changes(qpk: str, work: str, base_env: dict[str, str]):
             else:
                 assert self.path == "/api/confirm" and got["nonce"] == nonce, (self.path, got)
                 Path(work, "sig").write_text(got["signature"])
-                check = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(signers), "-I", "owner", "-n", "qsrv.ai-registry-v1",
-                                        "-s", os.path.join(work, "sig")], input=asked["message"], capture_output=True, text=True)
-                if check.returncode != 0 or "status" in lie:
-                    status, answer = 410, {"error": "used" if "status" in lie else check.stderr}
+                # The signature is for the registry only: it can never pass for the signature of a release.
+                check, as_release = (subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(signers), "-I", "owner", "-n", namespace,
+                                                     "-s", os.path.join(work, "sig")], input=asked["message"], capture_output=True, text=True)
+                                     for namespace in ("qsrv.ai-registry-v1", "qpk-release"))
+                assert as_release.returncode != 0, as_release.stdout
+                if check.returncode != 0:
+                    status, answer = 403, {"error": check.stderr}
                 else:
                     made.append(asked["message"].rsplit("|", 2)[0])
+                    if "lost" in lie:
+                        self.close_connection = True
+                        return
                     answer = {"org": asked["org"], "repo": asked.get("repo", ""), "action": asked["action"]}
             body = json.dumps(answer).encode()
             self.send_response(status)
@@ -861,6 +915,7 @@ def test_registry_changes(qpk: str, work: str, base_env: dict[str, str]):
 
         def registry(*args: str, refused: str | None = None) -> str:
             r = run_cmd([qpk, "registry", *args], cwd=work, env=env, check=refused is None)
+            said.append(r.stdout + r.stderr)
             if refused is not None:
                 assert r.returncode != 0 and refused in r.stderr, f"registry {args}: rc {r.returncode}\n{r.stdout}\n{r.stderr}"
             return r.stdout
@@ -952,12 +1007,33 @@ def test_registry_changes(qpk: str, work: str, base_env: dict[str, str]):
         lie["action"] = "remove"
         registry("add", "acme/tool", refused="qpk does not sign this text")
         lie.clear()
-        lie["status"] = "410"
-        registry("add", "acme/tool", refused="qpk registry history acme")
         run_cmd([qpk, "key", "generate", "other"], cwd=work, env=env)
-        lie.clear()
         registry("add", "acme/tool", "--key", "other", refused="wants a signature of the key")
+        # An alias that its owner changed names nobody any more.
+        members[1]["alias"] = "Anna"
+        registry("revoke", "acme", "ann", refused="'ann' is not a member")
+
+        # The registry decides who may do what. qpk asks once, says what it answers, and never says that a change is made.
+        # 403: no right, or the member was removed after the challenge. 409: somebody else changed it. 410: used or too old.
+        for path, status in [("/api/challenge", 403), *(("/api/confirm", status) for status in (403, 409, 410, 429, 503))]:
+            lie.update(refuse=path, status=status)
+            sent.clear()
+            assert registry("remove", "acme/tool", refused=f"HTTP {status}): {{\"error\": \"refused by the test\"}}") == ""
+            assert ("qpk registry history acme" in said[-1]) == (path == "/api/confirm"), said[-1]
+            assert [p for p, _ in sent] == ["/api/challenge", "/api/confirm"][:1 + (path == "/api/confirm")], sent
+        lie.clear()
         assert len(made) == done and not Path(work, "executed").exists(), made
+        # The change is made, but the answer gets lost. qpk does not try again by itself.
+        lie["lost"] = True
+        sent.clear()
+        assert registry("add", "acme/tool", refused="qpk registry history acme") == ""
+        assert len(made) == done + 1 and [p for p, _ in sent] == ["/api/challenge", "/api/confirm"], (made, sent)
+
+        # A listing or a role makes no key trusted, and a private key stays in its file.
+        config = Path(work, ".config", "qpk")
+        assert not (config / "allowed_signers").exists() and run_cmd([qpk, "trust", "list"], cwd=work, env=env).stdout == run_cmd(
+            [qpk, "trust", "list"], cwd=work, env=env | {"HOME": os.path.join(work, "nobody")}).stdout
+        assert_no_private_key(config / "keys", said + [text for _, text in sent])
         server.shutdown()
     print("PASS T28: qpk registry registers, adds and removes, and signs no other text")
 
