@@ -400,6 +400,7 @@ int32_t qb_scheduler_check_admission(
 );
 
 int32_t qb_scheduler_submit(QbScheduler* handle, const QbSubmitRequest* req);
+// The first request of a planned prompt step has had its turn, so plan a step only to run it.
 int32_t qb_scheduler_plan_step(QbScheduler* handle, QbStepPlan* out_plan);
 
 // `ssm_handle` (here and in `qb_scheduler_commit_decode`) names your copy of the recurrent state after these tokens; 0 means
