@@ -530,9 +530,9 @@ const MemSampler = struct {
             if (formatMemRow(&rbuf, hms, ph, s)) |row| {
                 if (self.tsv.items.len + row.len <= MAX_TSV_BYTES) {
                     self.tsv.appendSlice(self.gpa, row) catch {};
+                    if (self.last_row) |r| r.store(ph, .release);
                 }
             } else |_| {}
-            if (self.last_row) |r| r.store(ph, .release);
             var waited: i64 = 0;
             while (waited < self.interval_ms and !self.done.load(.acquire) and !self.sink.isClosed()) {
                 const step = @min(@as(i64, 100), self.interval_ms - waited);
