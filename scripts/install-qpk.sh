@@ -100,6 +100,7 @@ except OSError as exc:
         ) from None
     raise SystemExit(f'install-qpk.sh: cannot use install folder {raw_dest}: {exc.strerror or exc}') from None
 repo = 'quicksilver-ai/quicksilver'
+releases_page = f'https://github.com/{repo}/releases'
 tools = ('qpk', 'quickdevice')
 zig_version = '0.17.1'
 env_no_modify_path = os.getenv('QPK_NO_MODIFY_PATH', '').strip().lower() not in ('', '0', 'false', 'no')
@@ -196,7 +197,11 @@ def select_latest_qpk_version(pages):
 curl_flags = ['-q', '-fsS', '-g', '-L', '--connect-timeout', '30', '--speed-limit', '1024', '--speed-time', '60']
 curl_header_flags = ['-i', '--suppress-connect-headers']
 
-def curl_download(url, out_path, label, headers=(), include_headers=False):
+def one_line(output):
+    return ' '.join(re.sub(rb'[^ -~]', b' ', output).decode('ascii').split())
+
+def curl_download(url, out_path, label, headers=(), include_headers=False, http_advice={}):
+    # http_advice: what to do about an HTTP status, for example {'404': '...'}.
     # Do NOT pass `--retry` to curl: curl 8.14.1 (macOS 27.3) swallows non-retryable
     # transfer errors (18 truncated body, 22 HTTP 404/4xx, 33, 63) and exits 0.
     cmd = ['curl', *curl_flags, '--proto', '=https', '-w', '%{http_code}']
@@ -206,23 +211,32 @@ def curl_download(url, out_path, label, headers=(), include_headers=False):
         cmd.extend(['-H', h])
     cmd.extend(['-o', str(out_path), url])
     transient_curl_rcs = (6, 7, 28, 35, 52, 56)
+    network_curl_rcs = (*transient_curl_rcs, 5, 60)  # 5: the proxy has no address, 60: the certificate is not valid
     transient_http_codes = ('429', '500', '502', '503', '504')
     last_err = ''
     for attempt in range(3):
         if out_path.exists():
             out_path.unlink()
         res = run_tool(f'cannot download {label}', cmd, check=False,
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        http_code = res.stdout.strip()
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        http_code = one_line(res.stdout)
         if res.returncode == 0 and http_code == '200':
             return
         if out_path.exists():
             out_path.unlink()
-        if re.fullmatch(r'[0-9]{3}', http_code) and http_code not in ('200', '000'):
+        # After a redirect to a host that curl cannot reach, the status is still that of the redirect.
+        if re.fullmatch(r'[45][0-9]{2}', http_code):
             last_err = f'failed to download {label}: HTTP {http_code} ({url})'
+            if http_code in http_advice:
+                last_err += '; ' + http_advice[http_code]
             retryable = http_code in transient_http_codes
         elif res.returncode != 0:
-            last_err = f'failed to download {label}: curl exited {res.returncode} ({url})'
+            # More lines can follow the reason, for example about certificates.
+            reason = re.search(rb'^curl: \([0-9]+\) (.+)', res.stderr, re.M)
+            said = f': {one_line(reason[1])}' if reason else ''
+            last_err = f'failed to download {label}: curl exited {res.returncode}{said} ({url})'
+            if res.returncode in network_curl_rcs:
+                last_err += '; check the network, the proxy and the clock of this computer, then run the installer again'
             retryable = res.returncode in transient_curl_rcs
         else:
             last_err = f'failed to download {label}: unexpected HTTP status {http_code or "000"} ({url})'
@@ -300,12 +314,16 @@ def resolve_latest_version():
         else:
             def fetch_page(page_num, url):
                 page_file = tmp_root / f'page-{page_num}.http'
+                limited = ('GitHub limits how often one network address may ask for this list. Try again later, or run '
+                           f'the installer with --version X.Y.Z, which does not need it: {releases_page} lists the '
+                           'versions (after a pipe: sh -s -- --version X.Y.Z)')
                 curl_download(
                     url,
                     page_file,
                     f'GitHub releases page {page_num}',
                     headers=('Accept: application/vnd.github+json', 'User-Agent: qpk-installer'),
                     include_headers=True,
+                    http_advice={'403': limited, '429': limited},
                 )
                 return page_file.read_text(encoding='utf-8')
 
@@ -358,16 +376,18 @@ def check_signature(sums, signature):
                        check=False, stdin=signed, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if res.returncode != 0:
         # ssh-keygen also fails for other reasons, for example in a container whose user has no name.
-        said = ' '.join(re.sub(rb'[^ -~]', b' ', res.stdout).decode('ascii').split())
-        raise SystemExit(f'install-qpk.sh: SHA256SUMS is not signed by a key of quicksilver-ai (ssh-keygen: {said})')
+        raise SystemExit('install-qpk.sh: SHA256SUMS is not signed by a key of quicksilver-ai '
+                         f'(ssh-keygen: {one_line(res.stdout)})')
 
 def fetch(name):
     path = stage/name
     if args.release_dir:
         shutil.copyfile(args.release_dir/name, path)
     else:
-        url = f'https://github.com/{repo}/releases/download/{tag}/{name}'
-        curl_download(url, path, name)
+        unknown = {}
+        if args.version and name == 'SHA256SUMS':  # Every release has this file.
+            unknown['404'] = f'there is no qpk release {version}; {releases_page} lists the versions'
+        curl_download(f'{releases_page}/download/{tag}/{name}', path, name, http_advice=unknown)
     return path
 
 def verified(name):
