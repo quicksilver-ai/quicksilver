@@ -63,7 +63,7 @@ Key conventions:
 
 ### Model Engine Package with Optional Weights & Recipes (`kind: model`)
 
-To start a new one, use a `qpk` that is newer than 0.7.0 (until that release is out, [build it from source](../packages/quickpack/README.md#build-from-source)) and run this in an empty folder:
+To start a new one, use qpk 0.7.1 or newer and run this in an empty folder:
 
 ```sh
 qpk init --template model-zig my-model
@@ -177,7 +177,7 @@ After `qpk build`, run `qsrv check-abi` in the package folder. It loads the engi
 
 ### Metal Kernel Package (`kind: kernel`)
 
-To start a new one, use a `qpk` that is newer than 0.7.0 and run this in an empty folder:
+To start a new one, use qpk 0.7.1 or newer and run this in an empty folder:
 
 ```sh
 qpk init --template kernel-kgdag my-kernel

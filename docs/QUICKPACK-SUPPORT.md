@@ -23,9 +23,9 @@ This page tells you which platforms the Quickpack release supports and how to ch
 
 ## Support matrix
 
-This page covers qpk 0.7.0 (`packages/quickpack/quickpack.yaml`) and Quickdevice 0.1.1 (`packages/quickdevice/quickpack.yaml`). The release workflow builds both with Zig 0.17.1 (`scripts/ci/pins.tsv`).
+This page covers qpk 0.7.1 and Quickdevice 0.1.2, the versions of the release `qpk-v0.7.1`. The release workflow builds both with Zig 0.17.1 (`scripts/ci/pins.tsv`).
 
-[Release run 52768321501](https://github.com/quicksilver-ai/quicksilver/actions/runs/52768321501) prepared the release [qpk-v0.7.0](https://github.com/quicksilver-ai/quicksilver/releases/tag/qpk-v0.7.0) at commit `eff0c6db606f41be3a8571762e14dd2681e3d314`. Each host passed binary and source installation, version checks, device probe, frozen and offline replay, and project rollback. A receipt is the `receipt.json` file that `scripts/test-qpk-acceptance.sh` writes on each host. The `qualify` job matched all three archives to their native receipts. The release holds the archives that this run tested. Before you trust a release, check its key as [Publisher key verification](#publisher-key-verification) describes.
+[Release run 52909783688](https://github.com/quicksilver-ai/quicksilver/actions/runs/52909783688) prepared the release [qpk-v0.7.1](https://github.com/quicksilver-ai/quicksilver/releases/tag/qpk-v0.7.1) at commit `cc685c8e5d19a8d61ccf641e34b36bde0d19429d`. Each host passed binary and source installation, version checks, device probe, frozen and offline replay, and project rollback. A receipt is the `receipt.json` file that `scripts/test-qpk-acceptance.sh` writes on each host. The `qualify` job matched all three archives to their native receipts. The release holds the archives that this run tested. Before you trust a release, check its key as [Publisher key verification](#publisher-key-verification) describes.
 
 | Target | Acceptance artifact ID | Release archive SHA-256 |
 | --- | --- | --- |

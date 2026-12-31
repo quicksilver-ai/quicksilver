@@ -12,7 +12,7 @@ It is not a general package manager for Zig or C libraries. It installs files an
 
 ## Install
 
-This section installs the released commands `qpk` and [`quickdevice`](../quickdevice/README.md). The latest release is qpk 0.7.0, with quickdevice 0.1.1. It works on macOS (`darwin-arm64`) and Linux (`linux-x86_64`, `linux-arm64`). Use one of the two ways below.
+This section installs the released commands `qpk` and [`quickdevice`](../quickdevice/README.md). The latest release is qpk 0.7.1, with quickdevice 0.1.2. It works on macOS (`darwin-arm64`) and Linux (`linux-x86_64`, `linux-arm64`). Use one of the two ways below.
 
 With Homebrew:
 
@@ -100,7 +100,7 @@ The line about the device names your own computer. Later outputs on this page le
 | `https://host/file.tar.gz#sha256=…` | A file or an archive. The SHA-256 is required, and `http://` is refused. |
 | `path:../folder` | A package on your computer. `qpk` copies it. |
 
-Add `//folder` for a package inside a larger repository. Add `@version` for one version or a range of versions. `hf://` accepts only one revision. `https:`, `path:` and plain names accept neither. `qpk --help` shows every form. Plain names and `owner/repo` need a `qpk` newer than 0.7.0.
+Add `//folder` for a package inside a larger repository. Add `@version` for one version or a range of versions. `hf://` accepts only one revision. `https:`, `path:` and plain names accept neither. `qpk --help` shows every form. Plain names and `owner/repo` need qpk 0.7.1 or newer.
 
 In a project, `qpk add` only downloads. If a package has a build command, run `qpk install` afterwards to build it. Every `backend:` package has one. For [your user](#install-for-your-user), `qpk add` also builds, and asks for the approval as `qpk install` does.
 
@@ -332,7 +332,7 @@ Some packages of Quicksilver have a short name, for example `qsrv` in `qpk insta
 
 `qpk` keeps files in `~/.quickpack/store`, so that several projects can reuse them. If the file system can clone files, as APFS on macOS does, they also share the disk space. Set `QUICKPACK_HOME` to use another folder in place of `~/.quickpack`.
 
-`qpk` reuses a build until the source or the build command of the package changes. A `qpk` newer than 0.7.0 also builds again after a change of Zig or Xcode. It does not see a change of another compiler, such as gcc, nvcc or ROCm. After such a change, run `qpk install --rebuild`. It builds every package of the project again. To build only one package and the packages it needs again, run `qpk install <name> --rebuild`.
+`qpk` reuses a build until the source or the build command of the package changes. From 0.7.1 on, `qpk` also builds again after a change of Zig or Xcode. It does not see a change of another compiler, such as gcc, nvcc or ROCm. After such a change, run `qpk install --rebuild`. It builds every package of the project again. To build only one package and the packages it needs again, run `qpk install <name> --rebuild`.
 
 `qpk install --offline` uses only `.quickpack/` and this store. It does not build, and stops with `StoreMiss` if something is missing.
 
