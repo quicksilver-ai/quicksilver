@@ -304,7 +304,6 @@ test "error-path: cleanHomePath, realPathOfMaybeNew, homeIsIn, statFolder, refus
 
 test "error-path: currentFolder" {
     const a = std.testing.allocator;
-    const io = std.testing.io;
     const start = try currentFolder(a);
     defer a.free(start);
     const runs = try qsgate.run(struct {
@@ -312,24 +311,8 @@ test "error-path: currentFolder" {
             gate.free(try currentFolder(gate));
         }
     }.body, .{});
+    // project_init.zig tests a path that is too long: this file is a part of qsrv, the callers are not.
     try std.testing.expect(runs >= 1);
-
-    // A folder whose full path is too long. Each step down is short.
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var orig = try fsopen.openDir(a, fsopen.CWD, ".", .{ .source = .typed, .max_bytes = 0 });
-    defer orig.close();
-    defer fsopen.changeDirFd(orig.fd) catch @panic("cannot go back to the first folder");
-    try fsopen.changeDirFd(tmp.dir.handle);
-    const step: [200]u8 = @splat('d');
-    for (0..std.fs.max_path_bytes / step.len + 1) |_| {
-        try std.Io.Dir.cwd().createDir(io, &step, .default_dir);
-        try fsopen.changeDirPath(a, &step);
-    }
-    try std.testing.expectError(error.PathTooLong, currentFolder(a));
-    try std.testing.expectError(error.PathTooLong, refuseQpkHomeAsProject(a, .{}));
-    try std.testing.expectError(error.PathTooLong, @import("project_init.zig").resolvePackageNameAlloc(a, null));
-    try std.testing.expectError(error.PathTooLong, @import("target_context.zig").resolveTargetContext(a, io, .{}, null, "cpu", null));
 }
 
 test "error-path: projectFolder, hasManifest" {

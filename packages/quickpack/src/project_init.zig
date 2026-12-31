@@ -814,6 +814,28 @@ test "project_init: a write that fails at any target leaves no quickpack.yaml, a
     }
 }
 
+test "a folder whose full path is too long (#2090)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const home_env = @import("home_env.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var orig = try fsopen.openDir(a, fsopen.CWD, ".", .{ .source = .typed, .max_bytes = 0 });
+    defer orig.close();
+    defer fsopen.changeDirFd(orig.fd) catch @panic("cannot go back to the first folder");
+    try fsopen.changeDirFd(tmp.dir.handle);
+    // Each step down is short.
+    const step: [200]u8 = @splat('d');
+    for (0..std.fs.max_path_bytes / step.len + 1) |_| {
+        try std.Io.Dir.cwd().createDir(io, &step, .default_dir);
+        try fsopen.changeDirPath(a, &step);
+    }
+    try std.testing.expectError(error.PathTooLong, home_env.currentFolder(a));
+    try std.testing.expectError(error.PathTooLong, home_env.refuseQpkHomeAsProject(a, .{}));
+    try std.testing.expectError(error.PathTooLong, resolvePackageNameAlloc(a, null));
+    try std.testing.expectError(error.PathTooLong, @import("target_context.zig").resolveTargetContext(a, io, .{}, null, "cpu", null));
+}
+
 test "error-path: deriveDefaultPackageNameAlloc, resolvePackageNameAlloc, renderInitManifestAlloc, mergeExistingGitignoreAlloc, prepareGitignore, commitGitignore" {
     const a = std.testing.allocator;
     const io = std.testing.io;
