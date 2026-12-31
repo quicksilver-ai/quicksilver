@@ -851,7 +851,7 @@ def test_registry_changes(qpk: str, work: str, base_env: dict[str, str]):
     made: list[str] = []
     lie: dict = {}
     sent: list[tuple[str, str]] = []  # each POST: its path and its body
-    said: list[str] = []
+    printed: list[str] = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
@@ -915,7 +915,7 @@ def test_registry_changes(qpk: str, work: str, base_env: dict[str, str]):
 
         def registry(*args: str, refused: str | None = None) -> str:
             r = run_cmd([qpk, "registry", *args], cwd=work, env=env, check=refused is None)
-            said.append(r.stdout + r.stderr)
+            printed.append(r.stdout + r.stderr)
             if refused is not None:
                 assert r.returncode != 0 and refused in r.stderr, f"registry {args}: rc {r.returncode}\n{r.stdout}\n{r.stderr}"
             return r.stdout
@@ -1017,23 +1017,23 @@ def test_registry_changes(qpk: str, work: str, base_env: dict[str, str]):
         # 403: no right, or the member was removed after the challenge. 409: somebody else changed it. 410: used or too old.
         for path, status in [("/api/challenge", 403), *(("/api/confirm", status) for status in (403, 409, 410, 429, 503))]:
             lie.update(refuse=path, status=status)
-            sent.clear()
+            before = len(sent)
             assert registry("remove", "acme/tool", refused=f"HTTP {status}): {{\"error\": \"refused by the test\"}}") == ""
-            assert ("qpk registry history acme" in said[-1]) == (path == "/api/confirm"), said[-1]
-            assert [p for p, _ in sent] == ["/api/challenge", "/api/confirm"][:1 + (path == "/api/confirm")], sent
+            assert ("qpk registry history acme" in printed[-1]) == (path == "/api/confirm"), printed[-1]
+            assert [p for p, _ in sent[before:]] == ["/api/challenge", "/api/confirm"][:1 + (path == "/api/confirm")], sent[before:]
         lie.clear()
         assert len(made) == done and not Path(work, "executed").exists(), made
         # The change is made, but the answer gets lost. qpk does not try again by itself.
         lie["lost"] = True
-        sent.clear()
+        before = len(sent)
         assert registry("add", "acme/tool", refused="qpk registry history acme") == ""
-        assert len(made) == done + 1 and [p for p, _ in sent] == ["/api/challenge", "/api/confirm"], (made, sent)
+        assert len(made) == done + 1 and [p for p, _ in sent[before:]] == ["/api/challenge", "/api/confirm"], (made, sent[before:])
 
         # A listing or a role makes no key trusted, and a private key stays in its file.
         config = Path(work, ".config", "qpk")
         assert not (config / "allowed_signers").exists() and run_cmd([qpk, "trust", "list"], cwd=work, env=env).stdout == run_cmd(
             [qpk, "trust", "list"], cwd=work, env=env | {"HOME": os.path.join(work, "nobody")}).stdout
-        assert_no_private_key(config / "keys", said + [text for _, text in sent])
+        assert_no_private_key(config / "keys", printed + [text for _, text in sent])
         server.shutdown()
     print("PASS T28: qpk registry registers, adds and removes, and signs no other text")
 
