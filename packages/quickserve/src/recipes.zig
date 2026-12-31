@@ -2086,6 +2086,71 @@ test "error-path: resolveEffectiveProjectDir" {
     try std.testing.expect(runs >= 2);
 }
 
+test "error-path: enforceSingleGpuForVendor, checkPromptOnlyAmbiguousVendor" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+
+    var nv0 = try qd.testProfile(gpa, .{
+        .name = "nv0",
+        .vendor = qd.Vendor.nvidia,
+        .arch = qd.Arch.x86_64,
+        .os = qd.Os.linux,
+        .chip = "NVIDIA RTX 5090 A",
+        .gpu_family = "sm120",
+        .vram_gb = @as(u32, 32),
+        .endpoints = @as([]const []const u8, &.{"cuda"}),
+    }, .host);
+    defer nv0.deinit(gpa);
+
+    var nv1 = try qd.testProfile(gpa, .{
+        .name = "nv1",
+        .vendor = qd.Vendor.nvidia,
+        .arch = qd.Arch.x86_64,
+        .os = qd.Os.linux,
+        .chip = "NVIDIA RTX 5090 B",
+        .gpu_family = "sm120",
+        .vram_gb = @as(u32, 32),
+        .endpoints = @as([]const []const u8, &.{"cuda"}),
+    }, .host);
+    defer nv1.deinit(gpa);
+
+    var gpus = [_]qd.ProbedGpu{
+        .{ .id = "0000:01:00.0", .profile = nv0, .endpoints = &.{"cuda"} },
+        .{ .id = "0000:02:00.0", .profile = nv1, .endpoints = &.{"cuda"} },
+    };
+    const res: qd.DeviceResolution = .{
+        .profile = nv0,
+        .devices = &gpus,
+        .device_id = "0000:01:00.0",
+        .backend = "cuda",
+    };
+    const cuda_only = [_][]const u8{"cuda"};
+    const choices = [_]qd.devmatch.DeviceChoice{
+        .{ .device_id = "0000:01:00.0", .chip = "NVIDIA RTX 5090 A", .backends = &cuda_only },
+        .{ .device_id = "0000:02:00.0", .chip = "NVIDIA RTX 5090 B", .backends = &cuda_only },
+    };
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, r: *const qd.DeviceResolution, ch: []const qd.devmatch.DeviceChoice) !void {
+            var d1: Diagnostic = .{};
+            if (enforceSingleGpuForVendor(a, r, &d1)) |_| {
+                return error.TestUnexpectedResult;
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.MultipleGpusOfSameVendor => {},
+            }
+            var d2: Diagnostic = .{};
+            if (checkPromptOnlyAmbiguousVendor(a, ch, &d2)) |_| {
+                return error.TestUnexpectedResult;
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.MultipleGpusOfSameVendor => {},
+            }
+        }
+    }.body, .{ &res, &choices });
+    try std.testing.expect(runs >= 2);
+}
+
 /// Says that the user's own packages are used, and where they are. `qsrv` prints it before anything
 /// that depends on them.
 pub fn writeUserPackagesLine(w: *std.Io.Writer, res: *const ProjectBackendResolution) std.Io.Writer.Error!void {
