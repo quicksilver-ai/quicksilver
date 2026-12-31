@@ -536,6 +536,12 @@ test "quickdraft.planner: a tree labels each row under the target's path, siblin
     for (budget.sampled.labels[0..4]) |label| caps += label.cap;
     try std.testing.expectApproxEqAbs(@as(f32, 1.0 + 0.45 + 0.7 + 1.0), caps, 1e-6);
 
+    // A probability that was written past `addChild` and is none gives no label.
+    for ([_]f32{ -1.0, 1.5, std.math.nan(f32) }, 0..) |prob, i| {
+        tree.nodes[try tree.addChild(4, @intCast(19 + i), 0.5)].draft_prob = prob;
+    }
+    try std.testing.expectEqual(@as(usize, 4), greedy.recordTree(&tree, &.{ 11, 14, 16 }));
+
     // A chain gives the same labels through both entries.
     const probs = [_]f32{ 0.9, 0.6, 0.8 };
     const chain = try qd.TreeDraft.fromLinearDraftProbs(1, &.{ 2, 3, 4 }, &probs);

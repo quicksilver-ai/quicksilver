@@ -256,7 +256,7 @@ pub const CalibParams = struct {
 };
 
 /// What a budget assumes before it has labels, and how many labels it takes to move it.
-/// The default takes a draft probability as the chance itself.
+/// The default takes a draft probability as the chance itself. Both precisions must be above 0.
 pub const AcceptancePrior = struct {
     slope: f32 = 1.0,
     bias: [MAX_TRACKED_DEPTH]f32 = @splat(0.0),
@@ -395,7 +395,8 @@ pub const CalibStream = struct {
 
     /// Label every row of `tree` whose parent the target reached, siblings included: accepted if it holds the
     /// target's token after its parent. `target_tokens` are the target's tokens from the anchor on, as in
-    /// `VerifyResult.emittedTokens()`. A row with a cap outside `[0, 1]` gets no label. Returns the number of labels.
+    /// `VerifyResult.emittedTokens()`. A row with a cap or a probability outside `[0, 1]` gets no label.
+    /// Returns the number of labels.
     pub fn recordTree(self: *CalibStream, tree: *const tree_mod.TreeDraft, target_tokens: []const i32) usize {
         var on_path: [MAX_TREE_NODES]bool = @splat(false);
         on_path[0] = true;
@@ -407,6 +408,7 @@ pub const CalibStream = struct {
             const accepted = node.token_id == target_tokens[at];
             on_path[row] = accepted;
             if (!(node.accept_cap >= 0.0 and node.accept_cap <= 1.0)) continue;
+            if (!(node.draft_prob >= 0.0 and node.draft_prob <= 1.0)) continue;
             self.append(.{
                 .raw_logit = @floatCast(logitF64(node.draft_prob)),
                 .pos = @intCast(@min(at, MAX_TRACKED_DEPTH - 1)),
