@@ -2610,7 +2610,7 @@ test "cuda: pinned and wrapped host buffers return host pointers, unwind on fail
 
     // Host-pinned buffer exposes non-null host_ptr and calls cuMemFreeHost on release.
     const pinned = try bufferAlloc(d, 64, .host_pinned);
-    try std.testing.expectEqual(@as(?[*]u8, @ptrCast(&FakeDriver.pinned_token)), pinned.host_ptr);
+    try std.testing.expect(pinned.host_ptr != null);
     try std.testing.expectEqual(@as(i32, 1), FakeDriver.pinned_live);
 
     // Wrapped host memory registers in place and calls cuMemHostUnregister on release.
@@ -2642,6 +2642,26 @@ test "cuda: pinned and wrapped host buffers return host pointers, unwind on fail
 
     deviceRelease(d);
     try FakeDriver.expectAllFreed();
+}
+
+test "cuda: test_driver gives every pinned buffer its own memory" {
+    test_driver.install();
+    defer test_driver.uninstall();
+    var info: hal.DeviceInfo = .{};
+    const d = try init(.{}, &info);
+    const len = 1 << 20;
+    const a = try bufferAlloc(d, len, .host_pinned);
+    const b = try bufferAlloc(d, len, .host_pinned);
+    const at_a = @intFromPtr(a.host_ptr.?);
+    const at_b = @intFromPtr(b.host_ptr.?);
+    try std.testing.expect(@max(at_a, at_b) - @min(at_a, at_b) >= len);
+    @memset(a.host_ptr.?[0..len], 0xA5);
+    @memset(b.host_ptr.?[0..len], 0x5A);
+    try std.testing.expect(std.mem.allEqual(u8, a.host_ptr.?[0..len], 0xA5));
+    bufferRelease(a.raw);
+    bufferRelease(b.raw);
+    deviceRelease(d);
+    try test_driver.expectAllFreed();
 }
 
 fn fakePipeline(vt: *const hal.VTable, raw: H) device.Pipeline {
