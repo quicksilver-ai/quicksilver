@@ -1511,10 +1511,10 @@ pub const rows = [_]Row{
                 .remover = "none: absence is an answer of the proof",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "compareWithLock" },
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "confirmCommit" },
                 .name = "catch",
-                .count = 2,
-                .reason = "without the network the answer is false, and the lock stays incomplete; when the tag is gone, the digest of the files decides",
+                .count = 1,
+                .reason = "without the network the answer is not_compared, and the lock stays incomplete",
                 .remover = "none: absence is an answer of the comparison",
             },
             .{

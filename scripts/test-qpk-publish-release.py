@@ -2061,6 +2061,30 @@ def main():
             assert archive != unproven
             r_archive, got = t14_install(archive, check=False)
             assert r_archive.returncode != 0 and "digest mismatch" in r_archive.stderr and got == archive, r_archive.stderr
+        # Without the release, nothing can compare the archive, so the lock stays incomplete.
+        t14_env["QPK_GITHUB_API_URL"] = "off"
+        r_off, got = t14_install(unproven)
+        t14_env["QPK_GITHUB_API_URL"] = c_env["QPK_GITHUB_API_URL"]
+        assert "could not compare its archive" in r_off.stderr and "resolution: null" in got, f"{r_off.stderr}\n{got}"
+        # A patch that is new since the lock changes the kind of the archive, whether the lock is confirmed or not.
+        t14_yaml = os.path.join(consumer_t14, "quickpack.yaml")
+        t14_text = open(t14_yaml).read()
+        with open(os.path.join(consumer_t14, "fix.txt"), "w") as f:
+            f.write("patched\n")
+        patched = []
+        for text in (live_lock_pb, re.sub(r"(?m)^    resolution: .*$", "    resolution: null", live_lock_pb)):
+            with open(t14_yaml, "w") as f:
+                f.write(t14_text)
+            t14_install(live_lock_pb)
+            with open(os.path.join(consumer_t14, "quickpack.lock"), "w") as f:
+                f.write(text)
+            with open(t14_yaml, "w") as f:
+                f.write(t14_text + "    patches:\n      - replace: origin.txt\n        path: fix.txt\n")
+            run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_env)
+            patched.append(open(os.path.join(consumer_t14, "quickpack.lock")).read())
+        assert patched[0] == patched[1] and "archive_kind: source" in patched[1], "\n".join(patched)
+        with open(t14_yaml, "w") as f:
+            f.write(t14_text)
         with open(os.path.join(consumer_t14, "quickpack.lock"), "w") as f:
             f.write(live_lock_pb)
         print("PASS T14: D3 platform-independent lock remembers --from-source vs prebuilt, refuses contradicting flags, and preserves old-lock compatibility")

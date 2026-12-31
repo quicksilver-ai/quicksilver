@@ -1549,6 +1549,50 @@ sys.exit(rc)
                     self.assertTrue(self.call(command, reject=True).stderr.endswith("\nerror: LockedCommitMismatch\n"))
                     self.assertEqual(lock.read_text(), wrong)
 
+    def test_a_wrong_commit_is_refused_before_its_build(self):
+        """A tag, and an entry without a digest, are checked before the fetch; the digest of the files before the build."""
+        patch = "    patches:\n      - replace: src.txt\n        path: fix.txt\n"
+        for selector, extra, drop_digest, fetched in (
+            ("version: ^1.0.0", "", False, False),
+            ("rev: main", "", False, True),
+            ("rev: main", patch, True, False),
+            ("rev: main", patch, False, True),
+        ):
+            with self.subTest(selector=selector, patched=bool(extra), drop_digest=drop_digest):
+                for path in (self.root/"dep", self.project, self.root/"qpk-home"):
+                    shutil.rmtree(path, ignore_errors=True)
+                self.project.mkdir()
+                self.call("init", "demo")
+                (self.project/"fix.txt").write_text("patched\n")
+                self.git_package("dep", self.declared("  kind: lib\n", "dep", self.BUILD))
+                def git(*args):
+                    ident = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false")
+                    return subprocess.check_output(["git", *ident, *args], cwd=self.root/"dep", text=True).strip()
+                git("branch", "-M", "main")
+                git("tag", "v1.0.0")
+                good = git("rev-parse", "HEAD")
+                self.manifest.write_text(self.manifest.read_text()+"libs:\n  dep:\n    source: git\n"
+                                         f"    url: https://fixture.local/dep.git\n    {selector}\n{extra}")
+                self.call("lock")
+                (self.root/"dep/other.txt").write_text("another commit\n")
+                git("add", "-A")
+                git("commit", "-qm", "next")
+                lock = self.project/"quickpack.lock"
+                wrong = lock.read_text().replace(good, git("rev-parse", "HEAD"))
+                if drop_digest:
+                    wrong, n = re.subn(r"(?m)^ +source_sha256: .*\n", "", wrong)
+                    self.assertEqual(n, 1)
+                lock.write_text(wrong)
+                # The second run finds what the first one left.
+                for _ in range(2):
+                    r = self.call("install", reject=True)
+                    self.assertTrue(r.stderr.endswith("\nerror: LockedCommitMismatch\n"), r.stderr[-600:])
+                    self.assertNotIn("approve", r.stderr)
+                    self.assertEqual(lock.read_text(), wrong)
+                    self.assertEqual(list((self.root/"qpk-home").rglob("other.txt")), [])
+                self.assertFalse((self.project/".quickpack/libs/dep").exists())
+                self.assertEqual("does not fit the digest of its files" in r.stderr, fetched, r.stderr[-600:])
+
     def test_install_accepts_the_files_of_another_umask(self):
         """The digest covers permissions, which come from the umask. A lock of a colleague with another one is right."""
         self.git_package("dep", self.declared("  kind: lib\n", "dep"))
@@ -1575,6 +1619,10 @@ sys.exit(rc)
                 lock.write_text(re.sub(r"(?m)^    resolution: .*$", "    resolution: null", locks[theirs]))
                 self.assertIn("under another umask", with_umask(mine, "install").stderr)
                 self.assertEqual(lock.read_text(), locks[mine])
+        # An update looks up every commit again, so it needs no confirmation and refuses nothing.
+        lock.write_text(re.sub(r"(?m)^    resolution: .*$", "    resolution: null", locks[0o077]))
+        with_umask(0o022, "update")
+        self.assertEqual(lock.read_text(), locks[0o022])
         # Other files are refused, whatever the umask.
         digest = re.search(r"prepared_sha256: .*:([0-9a-f]{64})", locks[0o022])[1]
         wrong = re.sub(r"(?m)^    resolution: .*$", "    resolution: null", locks[0o022]).replace(digest, "0"*64)
