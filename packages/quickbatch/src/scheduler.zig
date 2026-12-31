@@ -124,7 +124,8 @@ pub const SchedulerConfig = extern struct {
     total_kv_pages: u32 = 4096,
     page_size: u32 = 16,
     max_prefill_chunk_tokens: u32 = 2048,
-    /// Prefill chunk cap while other slots are actively decoding (smooths ITL).
+    /// The smallest prefill chunk while other slots decode; `promptPiece` picks a multiple of it. Without a measured
+    /// step, and with `interleave_max_pause_ms = 0`, it is the only size.
     interleave_prefill_chunk_tokens: u32 = 1024,
     /// Minimum decode batch rounds owed after each prefill chunk when decoders exist.
     interleave_decode_rounds: u32 = 1,
@@ -146,6 +147,10 @@ pub const SchedulerConfig = extern struct {
     state_kinds: StateKinds,
     /// Pinned C ABI version (populated by `qb_scheduler_config_default` and checked once in `c_abi.zig`).
     abi_version: u32 = 0,
+    /// How long a prefill chunk should stop the slots that decode: near the first value if many decode and few prompts
+    /// are in work, near the second one if many prompts are in work and few decode.
+    interleave_min_pause_ms: u32 = 150,
+    interleave_max_pause_ms: u32 = 1000,
 
     /// Narrow `memory_budget_bytes` to what the weights and the scratch memory leave (`quickplan.budgetAfter`, `#1028`).
     /// `total_budget_bytes` is `Open.memory_budget`, so 0 is "no total budget" and changes nothing. Never widens.
@@ -275,6 +280,10 @@ pub const Scheduler = struct {
     interleave_decode_streak: u32 = 0,
     decode_budget_ns: u64 = 0,
     decode_spent_ns: u64 = 0,
+    /// The measured time and tokens of the prefill steps. Each new step halves the weight of those before. Both are
+    /// sums, so a short rest of a prompt, which is slow per token, counts little.
+    prompt_ns: u64 = 0,
+    prompt_tokens: u64 = 0,
 
     pub fn init(allocator: Allocator, cfg: SchedulerConfig) Error!Scheduler {
         try validateConfig(cfg); // before anything is allocated
@@ -305,6 +314,7 @@ pub const Scheduler = struct {
             cfg.total_kv_pages == 0 or cfg.page_size == 0 or
             cfg.max_prefill_chunk_tokens == 0 or cfg.interleave_prefill_chunk_tokens == 0 or
             cfg.interleave_decode_rounds > cfg.max_interleave_decode_rounds or
+            cfg.interleave_min_pause_ms > cfg.interleave_max_pause_ms or
             cfg.bytes_per_page == 0 or cfg.decode_share_bps > MAX_DECODE_SHARE_BPS)
         {
             return Error.InvalidConfig;
@@ -428,17 +438,13 @@ pub const Scheduler = struct {
             self.radix_cache.reclaimableBytes()
         else
             self.radix_cache.reclaimableBytesFor(restorable(prompt_tokens));
-        const chunk: u64 = if (self.slot_pool.decoding_count > 0)
-            @min(self.cfg.max_prefill_chunk_tokens, self.cfg.interleave_prefill_chunk_tokens)
-        else
-            self.cfg.max_prefill_chunk_tokens;
 
         return .{
             .needed = needed,
             .available = self.availableMemoryBytes(),
             .evictable = evictable,
             .reclaimable = reclaimable,
-            .chunk = chunk,
+            .chunk = self.promptPiece(),
         };
     }
 
@@ -987,12 +993,17 @@ pub const Scheduler = struct {
 
     // ── Wall-Time Interleave Feedback ────────────────────────────────────────
 
-    /// Feed back measured step wall-clock duration (ns) so decode-share interleaving can schedule
-    /// `chunk_ns * share / (1 - share)` of decode work between prefill chunks.
-    pub fn recordStepDuration(self: *Scheduler, kind: StepKind, elapsed_ns: u64) void {
+    /// Feed back the measured duration of a step and its `StepPlan.total_tokens`. The scheduler needs it for the size
+    /// of the prefill chunks (`promptPiece`), and to schedule `chunk_ns * share / (1 - share)` of decode work between
+    /// them.
+    pub fn recordStepDuration(self: *Scheduler, kind: StepKind, total_tokens: u32, elapsed_ns: u64) void {
         if (elapsed_ns == 0) return;
         switch (kind) {
             .prefill_chunk => {
+                if (total_tokens > 0) {
+                    self.prompt_ns = self.prompt_ns / 2 +| elapsed_ns;
+                    self.prompt_tokens = self.prompt_tokens / 2 + total_tokens;
+                }
                 if (self.cfg.decode_share_bps == 0) {
                     self.decode_budget_ns = 0;
                 } else {
@@ -1008,6 +1019,27 @@ pub const Scheduler = struct {
             },
             .idle => {},
         }
+    }
+
+    /// The only owner of the size of a prefill chunk: how many prompt tokens the next prefill step takes, for all its
+    /// prompts together. If nobody decodes, it is the largest size. Otherwise the chunk stops the slots that decode,
+    /// and the pause that it may take follows the share of the prompts among all slots. Requests in the queue do not
+    /// count: they wait for the ones that run, and larger chunks would only slow those down.
+    fn promptPiece(self: *const Scheduler) u32 {
+        const largest = self.cfg.max_prefill_chunk_tokens;
+        const decoding: u128 = self.slot_pool.decoding_count;
+        if (decoding == 0) return largest;
+        const smallest = @min(largest, self.cfg.interleave_prefill_chunk_tokens);
+        if (self.prompt_tokens == 0) return smallest;
+
+        const prompts: u128 = @max(1, self.slot_pool.prefilling_count);
+        const min_ms: u128 = self.cfg.interleave_min_pause_ms;
+        const more_ms: u128 = self.cfg.interleave_max_pause_ms - self.cfg.interleave_min_pause_ms;
+        const pause_ns = (min_ms * (prompts + decoding) + more_ms * prompts) * std.time.ns_per_ms / (prompts + decoding);
+        const fitting = pause_ns * self.prompt_tokens / self.prompt_ns;
+        if (fitting >= largest) return largest;
+        const tokens: u32 = @intCast(fitting);
+        return @max(smallest, tokens - tokens % smallest);
     }
 
     fn shouldInterleaveDecode(self: *const Scheduler) bool {
@@ -1066,13 +1098,13 @@ pub const Scheduler = struct {
             self.decode_spent_ns = 0;
             self.decode_budget_ns = 0;
             self.owed_decode_rounds = self.cfg.interleave_decode_rounds;
-            self.fillPrefillChunkPlan(&plan, has_decode);
+            self.fillPrefillChunkPlan(&plan);
         }
 
         return plan;
     }
 
-    fn fillPrefillChunkPlan(self: *Scheduler, plan: *StepPlan, decoders_active: bool) void {
+    fn fillPrefillChunkPlan(self: *Scheduler, plan: *StepPlan) void {
         plan.kind = @intFromEnum(StepKind.prefill_chunk);
 
         const pre_slots = self.slot_pool.prefillingSlots();
@@ -1100,10 +1132,7 @@ pub const Scheduler = struct {
         };
         std.sort.pdq(Handle, ordered, Order{ .sched = self, .earliest = earliest }, Order.lessThan);
 
-        var budget: u32 = if (decoders_active)
-            @min(self.cfg.max_prefill_chunk_tokens, self.cfg.interleave_prefill_chunk_tokens)
-        else
-            self.cfg.max_prefill_chunk_tokens;
+        var budget = self.promptPiece();
 
         const items = self.plan_items[self.plan_turn];
         var item_idx: usize = 0;
