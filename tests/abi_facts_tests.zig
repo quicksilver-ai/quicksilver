@@ -1206,7 +1206,7 @@ test "abi-facts (#409 K30-K36): C headers and kernel source match single Zig own
     try std.testing.expectEqual(@as(u64, qb.scheduler.STEP_ITEM_FLAG_LAST_PREFILL_CHUNK), @as(u64, c_qb.QB_STEP_FLAG_LAST_PREFILL_CHUNK));
     try std.testing.expectEqual(@as(u64, qb.scheduler.STEP_ITEM_FLAG_SPECULATIVE), @as(u64, c_qb.QB_STEP_FLAG_SPECULATIVE));
 
-    // 2. quickdraft.h <-> packages/quickdraft (and shared B=64 slot ceiling with quickbatch)
+    // 2. quickdraft.h <-> packages/quickdraft (and the same largest number of requests as quickbatch)
     try std.testing.expectEqual(@as(u64, qd.c_abi.QD_ABI_VERSION), @as(u64, c_qd.QD_ABI_VERSION));
     try std.testing.expectEqual(@as(u64, qd.c_abi.QD_EMIT_NO_LIMIT), @as(u64, c_qd.QD_EMIT_NO_LIMIT));
     try std.testing.expectEqual(@as(u64, qd.c_abi.QD_PROPOSAL_POINT_MASS), @as(u64, c_qd.QD_PROPOSAL_POINT_MASS));

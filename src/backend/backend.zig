@@ -820,7 +820,7 @@ fn resolveDefaultKindUncached(
         .warn_malformed_choice = false,
         .probe_options = .{
             .query_metal = (builtin.os.tag == .macos),
-            .load_overlays = false,
+            .overlays = null,
         },
         .synthetic_host = synthetic_host,
     }, &choice) catch |err| switch (err) {

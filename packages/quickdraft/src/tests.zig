@@ -6,7 +6,7 @@
 //!    path extraction, cycle/disconnected error detection, and longest-accepted-path resolution.
 //! 2. Greedy & stochastic verification (linear & branching), EOS guards, token budget caps,
 //!    `Philox4x32` determinism, residual fallback safety, and statistical distribution invariance.
-//! 3. Batched verification (`B = 1..64`, ragged & uniform-padded).
+//! 3. Batched verification (ragged & uniform-padded).
 //! 4. Adaptive EV width planning (`AcceptanceTracker`, IRLS `VerifyBudget`, `StepCosts`,
 //!    `ComputeKneeConfig`, `AdaptiveWidthPlan`, `SplashGroupPlanner`, `allocateSplashTreeBudget`).
 //! 5. Drafter backends (`DFlash2Controller`, `MtpController`, `SuffixIndex` lookup/PLD, `RoundController`)
@@ -17,6 +17,10 @@ const std = @import("std");
 const cabi_error = @import("cabi_error");
 const qd = @import("quickdraft");
 const Handle = qd.Handle;
+
+/// The list of the last packed group and its results, for the tests that have only one group at a time.
+var packed_slots: [64]qd.PackedSlot = undefined;
+var verified_slots: [64]qd.VerifiedSlot = undefined;
 
 // ── 1. Tree Representation, Topology, Flattening & Masks ─────────────────────
 
@@ -330,7 +334,7 @@ test "quickdraft.verify (#465): ProposalKind validation and batch seed derived f
     }};
     try std.testing.expectError(
         qd.VerifyError.InvalidSeed,
-        qd.verifyBatchStochasticFullVocab(&bad_handle_slot, V, &t_rows, null, .point_mass, &.{}, null),
+        qd.verifyBatchStochasticFullVocab(&bad_handle_slot, V, &t_rows, null, .point_mass, &.{}, null, &verified_slots),
     );
     const zero_round_slot = [_]qd.BatchVerifySlot{.{
         .slot_handle = .{ .slot = 0, .generation = 1 },
@@ -339,7 +343,7 @@ test "quickdraft.verify (#465): ProposalKind validation and batch seed derived f
     }};
     try std.testing.expectError(
         qd.VerifyError.InvalidSeed,
-        qd.verifyBatchStochasticFullVocab(&zero_round_slot, V, &t_rows, null, .point_mass, &.{}, null),
+        qd.verifyBatchStochasticFullVocab(&zero_round_slot, V, &t_rows, null, .point_mass, &.{}, null, &verified_slots),
     );
 
     const h: qd.Handle = .{ .slot = 3, .generation = 5 };
@@ -348,7 +352,7 @@ test "quickdraft.verify (#465): ProposalKind validation and batch seed derived f
         .round = 9,
         .tree = &tree,
     }};
-    const bvr = try qd.verifyBatchStochasticFullVocab(&good_slot, V, &t_rows, &q_good, .q_rows, &.{}, null);
+    const bvr = try qd.verifyBatchStochasticFullVocab(&good_slot, V, &t_rows, &q_good, .q_rows, &.{}, null, &verified_slots);
     const direct = try qd.verifyStochasticFullVocab(
         &tree,
         V,
@@ -359,8 +363,8 @@ test "quickdraft.verify (#465): ProposalKind validation and batch seed derived f
         .{},
         null,
     );
-    try std.testing.expectEqualSlices(i32, direct.emittedTokens(), bvr.results[0].emittedTokens());
-    try std.testing.expectEqualSlices(u16, direct.acceptedNodes(), bvr.results[0].acceptedNodes());
+    try std.testing.expectEqualSlices(i32, direct.emittedTokens(), bvr.slots[0].result.emittedTokens());
+    try std.testing.expectEqualSlices(u16, direct.acceptedNodes(), bvr.slots[0].result.acceptedNodes());
 }
 
 // ── 3. Adaptive EV Width & Splash-Tree Planner ───────────────────────────────
@@ -492,10 +496,10 @@ test "quickdraft.drafters: DFlash2 mask block, lattice tree, sliding-window evic
     // 3 accepted drafts -> n_commit = 4 -> kv_pos: 14 -> 18, sliding_window=16 evicts 2!
     var p_toks: [16]i32 = undefined;
     var p_pos: [16]i32 = undefined;
-    const pb = try pool.packTrees(&.{h}, &.{&df_tree}, false, &p_toks, &p_pos, null);
+    const pb = try pool.packTrees(&.{h}, &.{&df_tree}, false, &p_toks, &p_pos, null, &packed_slots);
     const target_argmax = [_]i32{ 101, 201, 301, 404, 0, 0, 0, 0 };
     const vr = try qd.verifyGreedy(&df_tree, &target_argmax);
-    const op = try pool.commitSingleSlot(h, pb.slot_rounds[0], &vr);
+    const op = try pool.commitSingleSlot(h, pb.slots[0].round, &vr);
     try std.testing.expectEqual(@as(u32, 14), op.kv_anchor_pos);
     try std.testing.expectEqual(@as(u32, 18), op.kv_new_pos);
     try std.testing.expectEqual(@as(u32, 22), op.kv_rewind_from); // 14 + tree len 8
@@ -505,7 +509,7 @@ test "quickdraft.drafters: DFlash2 mask block, lattice tree, sliding-window evic
     try std.testing.expectEqual(@as(u32, 2), op.cond_window_start);
 
     // D09: double commit with same round MUST be refused and window/counters MUST advance only once!
-    try std.testing.expectError(error.InvalidState, pool.commitSingleSlot(h, pb.slot_rounds[0], &vr));
+    try std.testing.expectError(error.InvalidState, pool.commitSingleSlot(h, pb.slots[0].round, &vr));
     const st_after = pool.slotState(h).?;
     try std.testing.expectEqual(@as(u32, 18), st_after.kv_pos);
     try std.testing.expectEqual(@as(u64, 1), st_after.ext.dflash2.total_rounds);
@@ -553,10 +557,10 @@ test "quickdraft.drafters: DFlash2 mask block, lattice tree, sliding-window evic
         .slot_handle = Handle.invalid,
         .anchor_token = 50,
     }, &dummy_tree));
-    const pb_m = try pool.packTrees(&.{hm}, &.{&mtp_seq}, false, &p_toks, &p_pos, null);
+    const pb_m = try pool.packTrees(&.{hm}, &.{&mtp_seq}, false, &p_toks, &p_pos, null, &packed_slots);
     const vr_m = try qd.verifyGreedy(&mtp_seq, &.{ 51, 52, 99 });
-    _ = try pool.commitSingleSlot(hm, pb_m.slot_rounds[0], &vr_m);
-    try std.testing.expectError(error.InvalidState, pool.commitSingleSlot(hm, pb_m.slot_rounds[0], &vr_m));
+    _ = try pool.commitSingleSlot(hm, pb_m.slots[0].round, &vr_m);
+    try std.testing.expectError(error.InvalidState, pool.commitSingleSlot(hm, pb_m.slots[0].round, &vr_m));
     try std.testing.expectError(error.StaleSlot, pool.commitSingleSlot(Handle.invalid, 1, &vr_m));
     try std.testing.expectEqual(@as(u32, 23), pool.slotState(hm).?.kv_pos);
     try std.testing.expectEqual(@as(u64, 1), pool.slotState(hm).?.ext.mtp.total_rounds);
@@ -675,10 +679,10 @@ test "quickdraft.drafters: B=64 BatchDraftPool ragged & padded pack, batch verif
     var pad_toks: [B * 6]i32 = undefined;
     var pad_pos: [B * 6]i32 = undefined;
     var pad_par: [B * 6]i32 = undefined;
-    const packed_batch = try pool.packTrees(&slot_handles, &tree_ptrs, true, &pad_toks, &pad_pos, &pad_par);
-    try std.testing.expectEqual(@as(usize, 64), packed_batch.slot_count);
+    const packed_batch = try pool.packTrees(&slot_handles, &tree_ptrs, true, &pad_toks, &pad_pos, &pad_par, &packed_slots);
+    try std.testing.expectEqual(B, packed_batch.slots.len);
     try std.testing.expectEqual(@as(u16, 6), packed_batch.uniform_width);
-    try std.testing.expectEqual(@as(usize, 384), packed_batch.total_tokens);
+    try std.testing.expectEqual(B * 6, packed_batch.total_tokens);
 
     // 2. Build target argmax predictions across all 384 packed rows:
     //    Even slots accept 2 drafts (10, 20) + bonus 901 -> 3 emitted, rewind from kv+4 to kv+3.
@@ -686,10 +690,10 @@ test "quickdraft.drafters: B=64 BatchDraftPool ragged & padded pack, batch verif
     var target_argmax: [B * 6]i32 = @splat(999);
     var v_slots: [B]qd.BatchVerifySlot = undefined;
     for (0..B) |i| {
-        const off = packed_batch.slot_offsets[i];
+        const off = packed_batch.slots[i].offset;
         v_slots[i] = .{
-            .slot_handle = packed_batch.slot_handles[i],
-            .round = packed_batch.slot_rounds[i],
+            .slot_handle = packed_batch.slots[i].slot_handle,
+            .round = packed_batch.slots[i].round,
             .tree = tree_ptrs[i],
             .row_offset = off,
         };
@@ -708,8 +712,8 @@ test "quickdraft.drafters: B=64 BatchDraftPool ragged & padded pack, batch verif
         }
     }
 
-    const batch_vr = try qd.verifyBatchGreedy(&v_slots, &target_argmax, &.{});
-    try std.testing.expectEqual(@as(usize, 64), batch_vr.count);
+    const batch_vr = try qd.verifyBatchGreedy(&v_slots, &target_argmax, &.{}, &verified_slots);
+    try std.testing.expectEqual(B, batch_vr.slots.len);
     // 32 even * 2 + 32 odd * 5 = 64 + 160 = 224 accepted drafts; +64 bonus = 288 emitted tokens.
     try std.testing.expectEqual(@as(usize, 224), batch_vr.total_accepted_drafts);
     try std.testing.expectEqual(@as(usize, 288), batch_vr.total_emitted_tokens);
@@ -738,6 +742,84 @@ test "quickdraft.drafters: B=64 BatchDraftPool ragged & padded pack, batch verif
 
 // ── 5. Area 6a State-Machine, Atomicity, Round Token & Planner Tests ─────────
 
+test "quickdraft.drafters: a pool of far more than 64 requests, with several groups packed at the same time" {
+    const a = std.testing.allocator;
+    const n = 1000;
+    const per_group = 400; // groups of 400, 400 and 200
+    const pool = try qd.BatchDraftPool.create(a, n);
+    defer pool.destroy();
+    try std.testing.expectError(error.InvalidConfig, qd.BatchDraftPool.create(a, std.math.maxInt(u16)));
+
+    const handles = try a.alloc(Handle, n);
+    defer a.free(handles);
+    const trees = try a.alloc(qd.TreeDraft, n);
+    defer a.free(trees);
+    const tree_refs = try a.alloc(*const qd.TreeDraft, n);
+    defer a.free(tree_refs);
+    const slots = try a.alloc(qd.PackedSlot, n);
+    defer a.free(slots);
+    const verified = try a.alloc(qd.VerifiedSlot, n);
+    defer a.free(verified);
+    const kv_ops = try a.alloc(qd.SlotKvOp, per_group);
+    defer a.free(kv_ops);
+    const toks = try a.alloc(i32, 3 * n);
+    defer a.free(toks);
+    const pos = try a.alloc(i32, 3 * n);
+    defer a.free(pos);
+    for (handles, trees, tree_refs, 0..) |*h, *t, *r, i| {
+        h.* = try pool.registerSlot(@intCast(i), 100, @intCast(i), .ngram);
+        t.* = try qd.TreeDraft.fromLinearDraft(@intCast(i), if (i % 2 == 0) &.{7} else &.{ 7, 8 });
+        r.* = t;
+    }
+    try std.testing.expectError(error.PoolFull, pool.registerSlot(0, 100, 0, .ngram));
+
+    // A list that is too short changes nothing.
+    try std.testing.expectError(error.BufferTooSmall, pool.packTrees(handles[0..2], tree_refs[0..2], false, toks, pos, null, slots[0..1]));
+    try std.testing.expectEqual(qd.SlotState.ready, pool.slotState(handles[0]).?.state);
+
+    var groups: [3]qd.PackedDraftBatch = undefined;
+    for (&groups, 0..) |*g, k| {
+        const from = k * per_group;
+        const to = @min(n, from + per_group);
+        g.* = try pool.packTrees(handles[from..to], tree_refs[from..to], false, toks[3 * from ..], pos[3 * from ..], null, slots[from..]);
+        try std.testing.expectEqual((to - from) / 2 * 5, g.total_tokens);
+    }
+    // The last group is done first. Its results come in the reverse order.
+    for (0..3) |back| {
+        const k = 2 - back;
+        const from = k * per_group;
+        const g = &groups[k];
+        const argmax = try a.alloc(i32, g.total_tokens);
+        defer a.free(argmax);
+        const checks = try a.alloc(qd.BatchVerifySlot, g.slots.len);
+        defer a.free(checks);
+        for (g.slots, 0..) |s, i| {
+            try std.testing.expect(Handle.eql(handles[from + i], s.slot_handle));
+            try std.testing.expectEqual(@as(u16, if (i % 2 == 0) 2 else 3), s.width);
+            argmax[s.offset] = 7;
+            argmax[s.offset + 1] = if (s.width == 3) 8 else 9;
+            if (s.width == 3) argmax[s.offset + 2] = 9;
+            checks[g.slots.len - 1 - i] = .{ .slot_handle = s.slot_handle, .round = s.round, .tree = tree_refs[from + i], .row_offset = s.offset };
+        }
+        try std.testing.expectError(error.BatchTooLarge, qd.verifyBatchGreedy(checks, argmax, &.{}, verified[0 .. checks.len - 1]));
+        const results = try qd.verifyBatchGreedy(checks, argmax, &.{}, verified);
+        const sum = try pool.unpackAndCommit(g, &results, kv_ops);
+        try std.testing.expectEqual(g.slots.len / 2 * 3, sum.total_accepted_drafts);
+        try std.testing.expectEqual(g.slots.len / 2 * 5, sum.total_emitted_tokens);
+        for (kv_ops[0..g.slots.len], from..) |op, i| {
+            try std.testing.expect(Handle.eql(handles[i], op.slot_handle));
+            try std.testing.expectEqual(@as(u32, @intCast(i + 2 + i % 2)), op.kv_new_pos);
+        }
+        // The groups before it are still open.
+        if (k > 0) try std.testing.expectEqual(qd.SlotState.@"packed", pool.slotState(handles[0]).?.state);
+    }
+
+    pool.reset();
+    try std.testing.expectEqual(@as(u16, 0), pool.activeCount());
+    for (handles) |h| try std.testing.expectError(error.StaleSlot, pool.removeSlot(h));
+    _ = try pool.registerSlot(0, 100, 0, .ngram);
+}
+
 test "quickdraft.drafters (#384/#385/D03/D05/D07/D08/D13): full state-event table, atomicity, abort, reset, and table growth" {
     const pool = try qd.BatchDraftPool.create(std.testing.allocator, 2);
     defer pool.destroy();
@@ -762,7 +844,7 @@ test "quickdraft.drafters (#384/#385/D03/D05/D07/D08/D13): full state-event tabl
     // 3. #384 / D13: packTrees failing on 2nd slot (stale handle or buffer too small) leaves h1 UNCHANGED!
     try std.testing.expectError(
         error.StaleSlot,
-        pool.packTrees(&.{ h1, Handle.invalid }, &.{ &t1, &t2 }, false, &toks, &pos, null),
+        pool.packTrees(&.{ h1, Handle.invalid }, &.{ &t1, &t2 }, false, &toks, &pos, null, &packed_slots),
     );
     try std.testing.expectEqual(qd.SlotState.ready, pool.slotState(h1).?.state);
     try std.testing.expectEqual(@as(u16, 0), pool.slotState(h1).?.pending_width);
@@ -771,7 +853,7 @@ test "quickdraft.drafters (#384/#385/D03/D05/D07/D08/D13): full state-event tabl
     var tiny: [2]i32 = undefined;
     try std.testing.expectError(
         error.BufferTooSmall,
-        pool.packTrees(&.{ h1, h2 }, &.{ &t1, &t2 }, false, &tiny, &tiny, null),
+        pool.packTrees(&.{ h1, h2 }, &.{ &t1, &t2 }, false, &tiny, &tiny, null, &packed_slots),
     );
     try std.testing.expectEqual(qd.SlotState.ready, pool.slotState(h1).?.state);
     try std.testing.expectEqual(qd.SlotState.ready, pool.slotState(h2).?.state);
@@ -779,18 +861,18 @@ test "quickdraft.drafters (#384/#385/D03/D05/D07/D08/D13): full state-event tabl
     // 4. D05: duplicate handle {h1, h1} in packTrees -> InvalidState, nothing mutated!
     try std.testing.expectError(
         error.InvalidState,
-        pool.packTrees(&.{ h1, h1 }, &.{ &t1, &t1 }, false, &toks, &pos, null),
+        pool.packTrees(&.{ h1, h1 }, &.{ &t1, &t1 }, false, &toks, &pos, null, &packed_slots),
     );
     try std.testing.expectEqual(qd.SlotState.ready, pool.slotState(h1).?.state);
 
     // 5. Pack h1 at round r1, then abort(h1, r1) -> ready; second abort refused; r1 commit refused!
-    const pb_r1 = try pool.packTrees(&.{h1}, &.{&t1}, false, &toks, &pos, null);
-    const r1 = pb_r1.slot_rounds[0];
+    const pb_r1 = try pool.packTrees(&.{h1}, &.{&t1}, false, &toks, &pos, null, &packed_slots);
+    const r1 = pb_r1.slots[0].round;
     try std.testing.expectEqual(qd.SlotState.@"packed", pool.slotState(h1).?.state);
     // Already-packed slot cannot be re-packed.
     try std.testing.expectError(
         error.InvalidState,
-        pool.packTrees(&.{h1}, &.{&t1}, false, &toks, &pos, null),
+        pool.packTrees(&.{h1}, &.{&t1}, false, &toks, &pos, null, &packed_slots),
     );
     // Wrong round abort/commit refused.
     try std.testing.expectError(error.InvalidState, pool.abort(h1, r1 + 99));
@@ -803,17 +885,17 @@ test "quickdraft.drafters (#384/#385/D03/D05/D07/D08/D13): full state-event tabl
     try std.testing.expectError(error.InvalidState, pool.commitSingleSlot(h1, r1, &vr_ok));
 
     // 6. Re-pack h1 and h2 at round r2 -> D03: stale r1 commit refused even while h1 is packed at r2!
-    const pb_r2 = try pool.packTrees(&.{ h1, h2 }, &.{ &t1, &t2 }, false, &toks, &pos, null);
-    try std.testing.expect(pb_r2.slot_rounds[0] != r1);
+    const pb_r2 = try pool.packTrees(&.{ h1, h2 }, &.{ &t1, &t2 }, false, &toks, &pos, null, &packed_slots);
+    try std.testing.expect(pb_r2.slots[0].round != r1);
     try std.testing.expectError(error.InvalidState, pool.commitSingleSlot(h1, r1, &vr_ok));
 
     // 7. D08 & Change 11: unpackAndCommit with stale round r1 paired with r2 packed batch commits NOTHING!
     const argmax_swap = [_]i32{ 11, 12, 99, 21, 88, 77 }; // h1=3 emitted, h2=2 emitted
     const bad_vslots = [_]qd.BatchVerifySlot{
-        .{ .slot_handle = h2, .round = pb_r2.slot_rounds[1], .tree = &t2, .row_offset = pb_r2.slot_offsets[1] },
-        .{ .slot_handle = h1, .round = r1, .tree = &t1, .row_offset = pb_r2.slot_offsets[0] }, // STALE round!
+        .{ .slot_handle = h2, .round = pb_r2.slots[1].round, .tree = &t2, .row_offset = pb_r2.slots[1].offset },
+        .{ .slot_handle = h1, .round = r1, .tree = &t1, .row_offset = pb_r2.slots[0].offset }, // STALE round!
     };
-    const bad_bvr = try qd.verifyBatchGreedy(&bad_vslots, &argmax_swap, &.{});
+    const bad_bvr = try qd.verifyBatchGreedy(&bad_vslots, &argmax_swap, &.{}, &verified_slots);
     var ops: [2]qd.SlotKvOp = undefined;
     try std.testing.expectError(error.InvalidState, pool.unpackAndCommit(&pb_r2, &bad_bvr, &ops));
     try std.testing.expectEqual(@as(u32, 100), pool.slotState(h1).?.kv_pos);
@@ -823,10 +905,10 @@ test "quickdraft.drafters (#384/#385/D03/D05/D07/D08/D13): full state-event tabl
 
     // 8. D07: Swapped verify result order with matching (handle, round) commits h1 -> 103 and h2 -> 202 (finished)!
     const good_vslots = [_]qd.BatchVerifySlot{
-        .{ .slot_handle = h2, .round = pb_r2.slot_rounds[1], .tree = &t2, .row_offset = pb_r2.slot_offsets[1] },
-        .{ .slot_handle = h1, .round = pb_r2.slot_rounds[0], .tree = &t1, .row_offset = pb_r2.slot_offsets[0] },
+        .{ .slot_handle = h2, .round = pb_r2.slots[1].round, .tree = &t2, .row_offset = pb_r2.slots[1].offset },
+        .{ .slot_handle = h1, .round = pb_r2.slots[0].round, .tree = &t1, .row_offset = pb_r2.slots[0].offset },
     };
-    const good_bvr = try qd.verifyBatchGreedy(&good_vslots, &argmax_swap, &.{});
+    const good_bvr = try qd.verifyBatchGreedy(&good_vslots, &argmax_swap, &.{}, &verified_slots);
     _ = try pool.unpackAndCommit(&pb_r2, &good_bvr, &ops);
     try std.testing.expectEqual(@as(u32, 103), pool.slotState(h1).?.kv_pos);
     try std.testing.expectEqual(@as(u32, 202), pool.slotState(h2).?.kv_pos);
@@ -834,18 +916,18 @@ test "quickdraft.drafters (#384/#385/D03/D05/D07/D08/D13): full state-event tabl
     try std.testing.expectEqual(qd.SlotState.finished, pool.slotState(h2).?.state);
 
     // 9. finished + pack / commit / abort -> InvalidState (#385).
-    try std.testing.expectError(error.InvalidState, pool.packTrees(&.{h2}, &.{&t2}, false, &toks, &pos, null));
-    try std.testing.expectError(error.InvalidState, pool.commitSingleSlot(h2, pb_r2.slot_rounds[1], &vr_ok));
-    try std.testing.expectError(error.InvalidState, pool.abort(h2, pb_r2.slot_rounds[1]));
+    try std.testing.expectError(error.InvalidState, pool.packTrees(&.{h2}, &.{&t2}, false, &toks, &pos, null, &packed_slots));
+    try std.testing.expectError(error.InvalidState, pool.commitSingleSlot(h2, pb_r2.slots[1].round, &vr_ok));
+    try std.testing.expectError(error.InvalidState, pool.abort(h2, pb_r2.slots[1].round));
 
     // 10. R3: reset() ends all live generations so pre-reset handles are StaleSlot even after re-register!
     pool.reset();
     try std.testing.expectEqual(@as(u16, 0), pool.activeCount());
     try std.testing.expectError(error.StaleSlot, pool.removeSlot(h1));
-    try std.testing.expectError(error.StaleSlot, pool.commitSingleSlot(h1, pb_r2.slot_rounds[0], &vr_ok));
+    try std.testing.expectError(error.StaleSlot, pool.commitSingleSlot(h1, pb_r2.slots[0].round, &vr_ok));
     const h1_new = try pool.registerSlot(500, 10, 10, .ngram);
     try std.testing.expect(!Handle.eql(h1, h1_new));
-    try std.testing.expectError(error.StaleSlot, pool.commitSingleSlot(h1, pb_r2.slot_rounds[0], &vr_ok));
+    try std.testing.expectError(error.StaleSlot, pool.commitSingleSlot(h1, pb_r2.slots[0].round, &vr_ok));
     try std.testing.expectEqual(@as(u32, 500), pool.slotState(h1_new).?.kv_pos);
 
     // 11. R7: retiring slots at maxInt(u32) grows SlotTable past max_slots without losing capacity.
@@ -940,16 +1022,17 @@ test "quickdraft.c_abi: extern struct size/offset pins, end-to-end qd_* FFI v4, 
     try std.testing.expectEqual(@as(usize, 6184), @sizeOf(c.QdSplashBudgetResult));
     try std.testing.expectEqual(@as(usize, 20), @sizeOf(c.QdSlotConfig));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(c.QdSlotConfig, "abi_version"));
-    try std.testing.expectEqual(@as(usize, 784), @sizeOf(c.QdPackedBatchInfo));
+    try std.testing.expectEqual(@as(usize, 24), @sizeOf(c.QdPackedSlot));
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(c.QdPackedBatchInfo));
     try std.testing.expectEqual(@as(usize, 1056), @sizeOf(c.QdSlotKvOp));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(c.QdSlotKvOp, "compact_src_rows"));
 
-    // Version exports and old-ABI refusal (v3 and 0 refused; v4 accepted).
-    try std.testing.expectEqual(@as(u32, 4), c.qd_abi_version());
+    // Version exports and old-ABI refusal (v4 and 0 refused; v5 accepted).
+    try std.testing.expectEqual(@as(u32, 5), c.qd_abi_version());
     try std.testing.expectEqual(c.QD_VERSION_PACKED, c.qd_version());
     try std.testing.expectEqualStrings("0.4.0", std.mem.span(c.qd_version_string()));
-    try std.testing.expectEqual(c.QD_ERR_INVALID_ARG, c.qd_check_abi(3));
-    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c.qd_last_error()), "QD_ABI_VERSION=4") != null);
+    try std.testing.expectEqual(c.QD_ERR_INVALID_ARG, c.qd_check_abi(4));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c.qd_last_error()), "QD_ABI_VERSION=5") != null);
     try std.testing.expectEqual(c.QD_ERR_INVALID_ARG, c.qd_check_abi(0));
     try std.testing.expectEqual(c.QD_OK, c.qd_check_abi(c.QD_ABI_VERSION));
     try std.testing.expectEqualStrings("", std.mem.span(c.qd_last_error()));
@@ -958,7 +1041,7 @@ test "quickdraft.c_abi: extern struct size/offset pins, end-to-end qd_* FFI v4, 
     var bad_planner_cfg: c.QdPlannerConfig = .{};
     bad_planner_cfg.abi_version = 2;
     try std.testing.expectEqual(@as(?*c.QdPlanner, null), c.qd_planner_create(&bad_planner_cfg));
-    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c.qd_last_error()), "QD_ABI_VERSION=4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c.qd_last_error()), "QD_ABI_VERSION=5") != null);
 
     // Tree + Verify via C ABI (greedy + stochastic vocab with QdProposalKind).
     const t = c.qd_tree_create() orelse return error.UnexpectedNull;
@@ -1031,7 +1114,7 @@ test "quickdraft.c_abi: extern struct size/offset pins, end-to-end qd_* FFI v4, 
     };
     var slot_h: u64 = c.QD_HANDLE_INVALID;
     try std.testing.expectEqual(c.QD_ERR_INVALID_ARG, c.qd_batch_pool_register_slot(pool, &old_abi_slot_cfg, &slot_h));
-    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c.qd_last_error()), "QD_ABI_VERSION=4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c.qd_last_error()), "QD_ABI_VERSION=5") != null);
 
     // Registering controller-backed kind without an attached controller returns QD_ERR_INVALID_STATE.
     const bad_cfg = c.QdSlotConfig{
@@ -1061,26 +1144,26 @@ test "quickdraft.c_abi: extern struct size/offset pins, end-to-end qd_* FFI v4, 
     var p_toks: [8]i32 = undefined;
     var p_pos: [8]i32 = undefined;
     var p_par: [8]i32 = undefined;
-    var p_off: [1]u32 = undefined;
-    var p_wid: [1]u16 = undefined;
-    var p_info1: c.QdPackedBatchInfo = .{};
+    var p_slots1: [1]c.QdPackedSlot = undefined;
     try std.testing.expectEqual(
         c.QD_OK,
-        c.qd_batch_pool_pack_trees(pool, &shs, &tptrs, 1, false, &p_toks, &p_pos, &p_par, &p_off, &p_wid, 8, &p_info1),
+        c.qd_batch_pool_pack_trees(pool, &shs, &tptrs, 1, false, &p_toks, &p_pos, &p_par, 8, &p_slots1, null),
     );
-    const r1 = p_info1.slot_rounds[0];
+    const r1 = p_slots1[0].round;
     try std.testing.expectEqual(c.QD_OK, c.qd_batch_pool_abort_slot(pool, slot_h, r1));
     try std.testing.expectEqual(c.QD_ERR_INVALID_STATE, c.qd_batch_pool_abort_slot(pool, slot_h, r1));
     try std.testing.expect(std.mem.span(c.qd_last_error()).len > 0);
 
     // Pack round r2.
     var p_info2: c.QdPackedBatchInfo = .{};
+    var p_slots2: [1]c.QdPackedSlot = undefined;
     try std.testing.expectEqual(
         c.QD_OK,
-        c.qd_batch_pool_pack_trees(pool, &shs, &tptrs, 1, false, &p_toks, &p_pos, &p_par, &p_off, &p_wid, 8, &p_info2),
+        c.qd_batch_pool_pack_trees(pool, &shs, &tptrs, 1, false, &p_toks, &p_pos, &p_par, 8, &p_slots2, &p_info2),
     );
     try std.testing.expectEqual(@as(u32, 3), p_info2.total_tokens);
-    const r2 = p_info2.slot_rounds[0];
+    try std.testing.expectEqual(@as(u16, 3), p_slots2[0].width);
+    const r2 = p_slots2[0].round;
     try std.testing.expect(r2 != r1);
 
     // Zero slot_handle (forgot to copy) MUST be refused with QD_ERR_STALE_SLOT.
@@ -1100,7 +1183,7 @@ test "quickdraft.c_abi: extern struct size/offset pins, end-to-end qd_* FFI v4, 
 
     // Matching (slot_handle, r2) commits cleanly and clears qd_last_error!
     var vres_r2 = vres;
-    vres_r2.slot_handle = p_info2.slot_handles[0];
+    vres_r2.slot_handle = p_slots2[0].slot_handle.toU64();
     vres_r2.round = r2;
     try std.testing.expectEqual(c.QD_OK, c.qd_batch_pool_commit_slot(pool, &vres_r2, &kv_op));
     try std.testing.expectEqualStrings("", std.mem.span(c.qd_last_error()));
@@ -1171,7 +1254,7 @@ test "quickdraft.pool: packTrees refuses kv_pos + depth i32 overflow without mut
     // Single slot at INT32_MAX with depth-1 tree -> InvalidShape, slot stays .ready with active_round == 0.
     try std.testing.expectError(
         qd.DrafterError.InvalidShape,
-        pool.packTrees(&.{h_max}, &.{&t2}, false, &toks, &pos, &par),
+        pool.packTrees(&.{h_max}, &.{&t2}, false, &toks, &pos, &par, &packed_slots),
     );
     try std.testing.expectEqual(qd.SlotState.ready, pool.slotState(h_max).?.state);
     try std.testing.expectEqual(@as(u32, 0), pool.slotState(h_max).?.active_round);
@@ -1179,7 +1262,7 @@ test "quickdraft.pool: packTrees refuses kv_pos + depth i32 overflow without mut
     // Multi-slot batch [h_ok, h_max] (padded) -> InvalidShape, zero partial mutation on h_ok or h_max.
     try std.testing.expectError(
         qd.DrafterError.InvalidShape,
-        pool.packTrees(&.{ h_ok, h_max }, &.{ &t3, &t2 }, true, &toks, &pos, &par),
+        pool.packTrees(&.{ h_ok, h_max }, &.{ &t3, &t2 }, true, &toks, &pos, &par, &packed_slots),
     );
     try std.testing.expectEqual(qd.SlotState.ready, pool.slotState(h_ok).?.state);
     try std.testing.expectEqual(@as(u32, 0), pool.slotState(h_ok).?.active_round);
@@ -1189,14 +1272,14 @@ test "quickdraft.pool: packTrees refuses kv_pos + depth i32 overflow without mut
     // kv_pos = 2^31 (cannot fit in i32 even at depth 0) -> InvalidShape, slot stays .ready.
     try std.testing.expectError(
         qd.DrafterError.InvalidShape,
-        pool.packTrees(&.{h_hi}, &.{&t1}, false, &toks, &pos, &par),
+        pool.packTrees(&.{h_hi}, &.{&t1}, false, &toks, &pos, &par, &packed_slots),
     );
     try std.testing.expectEqual(qd.SlotState.ready, pool.slotState(h_hi).?.state);
     try std.testing.expectEqual(@as(u32, 0), pool.slotState(h_hi).?.active_round);
 
     // Exact boundary control: kv_pos = INT32_MAX - 1 with depth-1 tree (padded to width 3) succeeds.
-    const packed_ok = try pool.packTrees(&.{ h_ok, h_fit }, &.{ &t3, &t2 }, true, &toks, &pos, &par);
-    try std.testing.expectEqual(@as(usize, 2), packed_ok.slot_count);
+    const packed_ok = try pool.packTrees(&.{ h_ok, h_fit }, &.{ &t3, &t2 }, true, &toks, &pos, &par, &packed_slots);
+    try std.testing.expectEqual(@as(usize, 2), packed_ok.slots.len);
     try std.testing.expectEqual(@as(i32, std.math.maxInt(i32) - 1), pos[3]);
     try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), pos[4]);
     try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), pos[5]); // pad_pos = base_pos + max_depth
@@ -1234,21 +1317,20 @@ test "quickdraft.pool: packTrees refuses kv_pos + depth i32 overflow without mut
     };
     try std.testing.expectEqual(c.QD_OK, c.qd_batch_pool_register_slot(cpool, &cfg_hi, &ch_hi));
 
-    var p_off: [1]u32 = undefined;
-    var p_wid: [1]u16 = undefined;
+    var p_slots: [1]c.QdPackedSlot = undefined;
     var p_info: c.QdPackedBatchInfo = .{};
 
     // INT32_MAX + depth 1 -> QD_ERR_INVALID_SHAPE and non-empty qd_last_error.
     try std.testing.expectEqual(
         c.QD_ERR_INVALID_SHAPE,
-        c.qd_batch_pool_pack_trees(cpool, &[_]u64{ch_max}, &[_]?*const c.QdTree{ct2}, 1, false, &toks, &pos, &par, &p_off, &p_wid, toks.len, &p_info),
+        c.qd_batch_pool_pack_trees(cpool, &[_]u64{ch_max}, &[_]?*const c.QdTree{ct2}, 1, false, &toks, &pos, &par, toks.len, &p_slots, &p_info),
     );
     try std.testing.expect(std.mem.span(c.qd_last_error()).len > 0);
 
     // 2^31 + depth 0 -> QD_ERR_INVALID_SHAPE.
     try std.testing.expectEqual(
         c.QD_ERR_INVALID_SHAPE,
-        c.qd_batch_pool_pack_trees(cpool, &[_]u64{ch_hi}, &[_]?*const c.QdTree{ct1}, 1, false, &toks, &pos, &par, &p_off, &p_wid, toks.len, &p_info),
+        c.qd_batch_pool_pack_trees(cpool, &[_]u64{ch_hi}, &[_]?*const c.QdTree{ct1}, 1, false, &toks, &pos, &par, toks.len, &p_slots, &p_info),
     );
     try std.testing.expect(std.mem.span(c.qd_last_error()).len > 0);
 
@@ -1258,9 +1340,9 @@ test "quickdraft.pool: packTrees refuses kv_pos + depth i32 overflow without mut
     try std.testing.expectEqual(c.QD_OK, c.qd_tree_reset(ct0, 20));
     try std.testing.expectEqual(
         c.QD_OK,
-        c.qd_batch_pool_pack_trees(cpool, &[_]u64{ch_max}, &[_]?*const c.QdTree{ct0}, 1, false, &toks, &pos, &par, &p_off, &p_wid, toks.len, &p_info),
+        c.qd_batch_pool_pack_trees(cpool, &[_]u64{ch_max}, &[_]?*const c.QdTree{ct0}, 1, false, &toks, &pos, &par, toks.len, &p_slots, &p_info),
     );
-    try std.testing.expectEqual(@as(u32, 1), p_info.slot_rounds[0]);
+    try std.testing.expectEqual(@as(u32, 1), p_slots[0].round);
     try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), pos[0]);
 }
 
@@ -1279,7 +1361,7 @@ test "quickdraft.pool (#1100 PR1): closed pool, 0-emit/malformed verify, capped 
 
         try std.testing.expectError(
             qd.DrafterError.InvalidState,
-            pool.packTrees(&.{ h1, h2 }, &.{ &t1_ok, &t2_bad }, false, &toks, &pos, null),
+            pool.packTrees(&.{ h1, h2 }, &.{ &t1_ok, &t2_bad }, false, &toks, &pos, null, &packed_slots),
         );
         // Zero partial mutation on h1 or h2.
         try std.testing.expectEqual(qd.SlotState.ready, pool.slotState(h1).?.state);
@@ -1298,12 +1380,11 @@ test "quickdraft.pool (#1100 PR1): closed pool, 0-emit/malformed verify, capped 
         var ch: u64 = c.QD_HANDLE_INVALID;
         const scfg = c.QdSlotConfig{ .initial_kv_pos = 10, .max_new_tokens = 8, .anchor_token = 100, .drafter_kind = 2 };
         try std.testing.expectEqual(c.QD_OK, c.qd_batch_pool_register_slot(cpool, &scfg, &ch));
-        var p_off: [1]u32 = undefined;
-        var p_wid: [1]u16 = undefined;
+        var p_slots: [1]c.QdPackedSlot = undefined;
         var p_info: c.QdPackedBatchInfo = .{};
         try std.testing.expectEqual(
             c.QD_ERR_INVALID_STATE,
-            c.qd_batch_pool_pack_trees(cpool, &[_]u64{ch}, &[_]?*const c.QdTree{ct_bad}, 1, false, &toks, &pos, null, &p_off, &p_wid, toks.len, &p_info),
+            c.qd_batch_pool_pack_trees(cpool, &[_]u64{ch}, &[_]?*const c.QdTree{ct_bad}, 1, false, &toks, &pos, null, toks.len, &p_slots, &p_info),
         );
         try std.testing.expect(std.mem.span(c.qd_last_error()).len > 0);
     }
@@ -1320,7 +1401,7 @@ test "quickdraft.pool (#1100 PR1): closed pool, 0-emit/malformed verify, capped 
         var pos: [16]i32 = undefined;
 
         // Pack padded to uniform_width = 5.
-        const pb = try pool.packTrees(&.{ h1, h2 }, &.{ &t1, &t2 }, true, &toks, &pos, null);
+        const pb = try pool.packTrees(&.{ h1, h2 }, &.{ &t1, &t2 }, true, &toks, &pos, null, &packed_slots);
         try std.testing.expectEqual(@as(u16, 5), pb.uniform_width);
 
         // 2a. max_emit_tokens == 0 is refused directly by verify (InvalidShape), AND a synthetic
@@ -1333,7 +1414,7 @@ test "quickdraft.pool (#1100 PR1): closed pool, 0-emit/malformed verify, capped 
         vr_zero_budget.accepted_nodes[0] = 0;
         try std.testing.expectError(
             qd.DrafterError.InvalidShape,
-            pool.commitSingleSlot(h1, pb.slot_rounds[0], &vr_zero_budget),
+            pool.commitSingleSlot(h1, pb.slots[0].round, &vr_zero_budget),
         );
         try std.testing.expectEqual(qd.SlotState.@"packed", pool.slotState(h1).?.state);
         try std.testing.expectEqual(@as(u32, 50), pool.slotState(h1).?.kv_pos);
@@ -1341,7 +1422,7 @@ test "quickdraft.pool (#1100 PR1): closed pool, 0-emit/malformed verify, capped 
 
         // 2b. Zeroed VerifyResult refused.
         const vr_empty: qd.VerifyResult = .{};
-        try std.testing.expectError(qd.DrafterError.InvalidShape, pool.commitSingleSlot(h1, pb.slot_rounds[0], &vr_empty));
+        try std.testing.expectError(qd.DrafterError.InvalidShape, pool.commitSingleSlot(h1, pb.slots[0].round, &vr_empty));
 
         // 2c. Accepted node pointing at a padding row (index 3 >= logical pending_width 3, even though stride is 5) refused!
         var vr_pad_oob: qd.VerifyResult = .{
@@ -1353,21 +1434,18 @@ test "quickdraft.pool (#1100 PR1): closed pool, 0-emit/malformed verify, capped 
         vr_pad_oob.accepted_nodes[1] = 1;
         vr_pad_oob.accepted_nodes[2] = 2;
         vr_pad_oob.accepted_nodes[3] = 3; // padding row!
-        try std.testing.expectError(qd.DrafterError.InvalidShape, pool.commitSingleSlot(h1, pb.slot_rounds[0], &vr_pad_oob));
+        try std.testing.expectError(qd.DrafterError.InvalidShape, pool.commitSingleSlot(h1, pb.slots[0].round, &vr_pad_oob));
 
         // 2d. accepted_nodes[0] != 0 or non-monotonic accepted_nodes refused.
         var vr_bad_root = try qd.verifyGreedy(&t1, &.{ 11, 99, 88 });
         vr_bad_root.accepted_nodes[0] = 1;
-        try std.testing.expectError(qd.DrafterError.InvalidShape, pool.commitSingleSlot(h1, pb.slot_rounds[0], &vr_bad_root));
+        try std.testing.expectError(qd.DrafterError.InvalidShape, pool.commitSingleSlot(h1, pb.slots[0].round, &vr_bad_root));
 
         // 2e. unpackAndCommit with one valid slot (h2) and one 0-emit slot (h1) fails atomically with ZERO mutation!
-        var bvr: qd.BatchVerifyResult = .{ .count = 2 };
-        bvr.slot_handles[0] = h2;
-        bvr.slot_rounds[0] = pb.slot_rounds[1];
-        bvr.results[0] = try qd.verifyGreedy(&t2, &.{ 21, 22, 99, 88, 77 });
-        bvr.slot_handles[1] = h1;
-        bvr.slot_rounds[1] = pb.slot_rounds[0];
-        bvr.results[1] = vr_zero_budget;
+        const bvr: qd.BatchVerifyResult = .{ .slots = &.{
+            .{ .slot_handle = h2, .round = pb.slots[1].round, .result = try qd.verifyGreedy(&t2, &.{ 21, 22, 99, 88, 77 }) },
+            .{ .slot_handle = h1, .round = pb.slots[0].round, .result = vr_zero_budget },
+        } };
         var ops: [2]qd.SlotKvOp = undefined;
         try std.testing.expectError(qd.DrafterError.InvalidShape, pool.unpackAndCommit(&pb, &bvr, &ops));
         try std.testing.expectEqual(qd.SlotState.@"packed", pool.slotState(h2).?.state);
@@ -1375,7 +1453,7 @@ test "quickdraft.pool (#1100 PR1): closed pool, 0-emit/malformed verify, capped 
 
         // 2f. Valid padded commit on h1 rewinds from kv_anchor + uniform_width (50 + 5 = 55), not 50 + 3 = 53!
         const vr_valid = try qd.verifyGreedy(&t1, &.{ 11, 99, 88 }); // 1 draft accepted + bonus 99 -> 2 committed
-        const op1 = try pool.commitSingleSlot(h1, pb.slot_rounds[0], &vr_valid);
+        const op1 = try pool.commitSingleSlot(h1, pb.slots[0].round, &vr_valid);
         try std.testing.expectEqual(@as(u32, 50), op1.kv_anchor_pos);
         try std.testing.expectEqual(@as(u32, 52), op1.kv_new_pos);
         try std.testing.expectEqual(@as(u32, 55), op1.kv_rewind_from);
@@ -1391,14 +1469,13 @@ test "quickdraft.pool (#1100 PR1): closed pool, 0-emit/malformed verify, capped 
         var ch_h: u64 = c.QD_HANDLE_INVALID;
         const scfg = c.QdSlotConfig{ .initial_kv_pos = 12, .max_new_tokens = 8, .anchor_token = 10, .drafter_kind = 2 };
         try std.testing.expectEqual(c.QD_OK, c.qd_batch_pool_register_slot(cpool, &scfg, &ch_h));
-        var p_off: [1]u32 = undefined;
-        var p_wid: [1]u16 = undefined;
+        var p_slots: [1]c.QdPackedSlot = undefined;
         var p_info: c.QdPackedBatchInfo = .{};
         try std.testing.expectEqual(
             c.QD_OK,
-            c.qd_batch_pool_pack_trees(cpool, &[_]u64{ch_h}, &[_]?*const c.QdTree{ct}, 1, false, &toks, &pos, null, &p_off, &p_wid, toks.len, &p_info),
+            c.qd_batch_pool_pack_trees(cpool, &[_]u64{ch_h}, &[_]?*const c.QdTree{ct}, 1, false, &toks, &pos, null, toks.len, &p_slots, &p_info),
         );
-        var zero_cvr: c.QdVerifyResult = .{ .slot_handle = ch_h, .round = p_info.slot_rounds[0] };
+        var zero_cvr: c.QdVerifyResult = .{ .slot_handle = ch_h, .round = p_slots[0].round };
         var c_op: c.QdSlotKvOp = .{};
         try std.testing.expectEqual(c.QD_ERR_INVALID_SHAPE, c.qd_batch_pool_commit_slot(cpool, &zero_cvr, &c_op));
         try std.testing.expect(std.mem.span(c.qd_last_error()).len > 0);
@@ -1429,8 +1506,8 @@ test "quickdraft.pool (#1100 PR1): closed pool, 0-emit/malformed verify, capped 
         const h_df = try pool.registerSlot(10, 1, 100, .dflash2);
         var toks: [8]i32 = undefined;
         var pos: [8]i32 = undefined;
-        const pb_df = try pool.packTrees(&.{h_df}, &.{&branch}, false, &toks, &pos, null);
-        const op_df = try pool.commitSingleSlot(h_df, pb_df.slot_rounds[0], &vr_branch);
+        const pb_df = try pool.packTrees(&.{h_df}, &.{&branch}, false, &toks, &pos, null, &packed_slots);
+        const op_df = try pool.commitSingleSlot(h_df, pb_df.slots[0].round, &vr_branch);
         try std.testing.expectEqual(@as(u32, 11), op_df.kv_new_pos);
         try std.testing.expectEqual(@as(u16, 1), op_df.emitted_len);
         try std.testing.expectEqual(@as(u16, 0), op_df.accepted_drafts);
@@ -1446,8 +1523,8 @@ test "quickdraft.pool (#1100 PR1): closed pool, 0-emit/malformed verify, capped 
 
         // 3b. MTP slot with max_new_tokens = 2 -> truncates [0, 2, 3] to [0, 2] (still non-contiguous -> compact_needed == true, 1 draft!).
         const h_mtp = try pool.registerSlot(20, 2, 100, .mtp);
-        const pb_mtp = try pool.packTrees(&.{h_mtp}, &.{&branch}, false, &toks, &pos, null);
-        const op_mtp = try pool.commitSingleSlot(h_mtp, pb_mtp.slot_rounds[0], &vr_branch);
+        const pb_mtp = try pool.packTrees(&.{h_mtp}, &.{&branch}, false, &toks, &pos, null, &packed_slots);
+        const op_mtp = try pool.commitSingleSlot(h_mtp, pb_mtp.slots[0].round, &vr_branch);
         try std.testing.expectEqual(@as(u32, 22), op_mtp.kv_new_pos);
         try std.testing.expectEqual(@as(u16, 2), op_mtp.emitted_len);
         try std.testing.expectEqual(@as(u16, 1), op_mtp.accepted_drafts);
@@ -1471,12 +1548,9 @@ test "quickdraft.pool (#1100 PR1): closed pool, 0-emit/malformed verify, capped 
         const t = try qd.TreeDraft.fromLinearDraft(55, &.{ 56, 57 });
         var toks: [8]i32 = undefined;
         var pos: [8]i32 = undefined;
-        const pb = try pool.packTrees(&.{h}, &.{&t}, false, &toks, &pos, null);
+        const pb = try pool.packTrees(&.{h}, &.{&t}, false, &toks, &pos, null, &packed_slots);
         const vr = try qd.verifyGreedy(&t, &.{ 56, 57, 99 });
-        var bvr: qd.BatchVerifyResult = .{ .count = 1 };
-        bvr.slot_handles[0] = h;
-        bvr.slot_rounds[0] = pb.slot_rounds[0];
-        bvr.results[0] = vr;
+        const bvr: qd.BatchVerifyResult = .{ .slots = &.{.{ .slot_handle = h, .round = pb.slots[0].round, .result = vr }} };
         var ops: [1]qd.SlotKvOp = undefined;
 
         // Simulate release-mode closed state (borrowed destroy() marks closed=true without freeing).
@@ -1485,9 +1559,9 @@ test "quickdraft.pool (#1100 PR1): closed pool, 0-emit/malformed verify, capped 
         try std.testing.expectEqual(@as(?*const qd.PoolSlot, null), pool.slotState(h));
         try std.testing.expectError(qd.DrafterError.InvalidState, pool.registerSlot(0, 8, 1, .ngram));
         try std.testing.expectError(qd.DrafterError.InvalidState, pool.beginDraft(h, .ngram));
-        try std.testing.expectError(qd.DrafterError.InvalidState, pool.packTrees(&.{h}, &.{&t}, false, &toks, &pos, null));
-        try std.testing.expectError(qd.DrafterError.InvalidState, pool.abort(h, pb.slot_rounds[0]));
-        try std.testing.expectError(qd.DrafterError.InvalidState, pool.commitSingleSlot(h, pb.slot_rounds[0], &vr));
+        try std.testing.expectError(qd.DrafterError.InvalidState, pool.packTrees(&.{h}, &.{&t}, false, &toks, &pos, null, &packed_slots));
+        try std.testing.expectError(qd.DrafterError.InvalidState, pool.abort(h, pb.slots[0].round));
+        try std.testing.expectError(qd.DrafterError.InvalidState, pool.commitSingleSlot(h, pb.slots[0].round, &vr));
         try std.testing.expectError(qd.DrafterError.InvalidState, pool.unpackAndCommit(&pb, &bvr, &ops));
         try std.testing.expectError(qd.DrafterError.InvalidState, pool.removeSlot(h));
         pool.reset(); // no-op when closed
@@ -1855,7 +1929,7 @@ test "quickdraft.drafters: expandBestFirstTree end-to-end roundtrip with BatchDr
     var p_toks: [8]i32 = undefined;
     var p_pos: [8]i32 = undefined;
     var p_par: [8]i32 = undefined;
-    const pb = try pool.packTrees(&.{h}, &.{&tree}, false, &p_toks, &p_pos, &p_par);
+    const pb = try pool.packTrees(&.{h}, &.{&tree}, false, &p_toks, &p_pos, &p_par, &packed_slots);
     try std.testing.expectEqual(@as(usize, 5), pb.total_tokens);
     try std.testing.expectEqualSlices(i32, &.{ 100, 201, 202, 301, 302 }, p_toks[0..5]);
     try std.testing.expectEqualSlices(i32, &.{ 20, 21, 21, 22, 22 }, p_pos[0..5]);
@@ -1870,7 +1944,7 @@ test "quickdraft.drafters: expandBestFirstTree end-to-end roundtrip with BatchDr
     try std.testing.expect(vr.stopped_on_eos);
 
     // Commit through BatchDraftPool.
-    const op = try pool.commitSingleSlot(h, pb.slot_rounds[0], &vr);
+    const op = try pool.commitSingleSlot(h, pb.slots[0].round, &vr);
     try std.testing.expectEqual(@as(u32, 20), op.kv_anchor_pos);
     try std.testing.expectEqual(@as(u32, 23), op.kv_new_pos);
     try std.testing.expectEqual(@as(u32, 25), op.kv_rewind_from);
@@ -3033,8 +3107,8 @@ test "quickdraft.c_abi: max_emit 0 is refused by both verify calls" {
 test "quickdraft.c_abi (PR 5): additive ABI v3 layout pins, controllers, pool reset, GDN, SuffixIndex & RoundSession" {
     const c = qd.c_abi;
 
-    // 1. Additive ABI v3 struct pins (v4 did not change them).
-    try std.testing.expectEqual(@as(u32, 4), c.qd_abi_version());
+    // 1. Additive ABI v3 struct pins (v4 and v5 did not change them).
+    try std.testing.expectEqual(@as(u32, 5), c.qd_abi_version());
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(c.QdDFlash2Config));
     try std.testing.expectEqual(@as(usize, 28), @offsetOf(c.QdDFlash2Config, "abi_version"));
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(c.QdMtpConfig));

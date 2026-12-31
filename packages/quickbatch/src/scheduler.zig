@@ -15,7 +15,7 @@
 //!   reused slots are always refused with `Error.StaleHandle` (#406).
 //! - Per-holder radix pin handles (`Slot.prefix_pin`) so prefix unpinning on teardown/re-pinning
 //!   never double-unpins a shared ancestor (#388, #389).
-//! - Zero-allocation `B=1..64` `StepPlan` output (`.idle` | `.prefill_chunk` | `.decode_batch`).
+//! - Zero-allocation `StepPlan` output for any number of requests (`.idle` | `.prefill_chunk` | `.decode_batch`).
 
 const std = @import("std");
 const lifecycle = @import("qslifecycle");
@@ -35,7 +35,8 @@ pub const Slot = slot_mod.Slot;
 pub const SlotPhase = slot_mod.SlotPhase;
 pub const RollbackResult = slot_mod.RollbackResult;
 
-pub const MAX_BATCH_SIZE: usize = 64;
+/// The largest `max_batch_size`: what the slot index can name. Memory is meant to be the limit, so size no array with it.
+pub const MAX_BATCH_SIZE: usize = slot_mod.INVALID_POS - 1;
 pub const MAX_DECODE_SHARE_BPS: u16 = 9000; // 90% max decode share (mirrors PREFILL_DECODE_SHARE_MAX)
 
 pub const SUBMIT_FLAG_EXCLUSIVE: u8 = 1 << 0;
@@ -123,7 +124,8 @@ pub const SchedulerConfig = extern struct {
     total_kv_pages: u32 = 4096,
     page_size: u32 = 16,
     max_prefill_chunk_tokens: u32 = 2048,
-    /// Prefill chunk cap while other slots are actively decoding (smooths ITL).
+    /// The smallest prefill chunk while other slots decode; `promptPiece` picks a multiple of it. Without a measured
+    /// step, and with `interleave_max_pause_ms = 0`, it is the only size.
     interleave_prefill_chunk_tokens: u32 = 1024,
     /// Minimum decode batch rounds owed after each prefill chunk when decoders exist.
     interleave_decode_rounds: u32 = 1,
@@ -145,6 +147,10 @@ pub const SchedulerConfig = extern struct {
     state_kinds: StateKinds,
     /// Pinned C ABI version (populated by `qb_scheduler_config_default` and checked once in `c_abi.zig`).
     abi_version: u32 = 0,
+    /// How long a prefill chunk should stop the slots that decode: near the first value if many decode and few prompts
+    /// are in work, near the second one if many prompts are in work and few decode.
+    interleave_min_pause_ms: u32 = 150,
+    interleave_max_pause_ms: u32 = 1000,
 
     /// Narrow `memory_budget_bytes` to what the weights and the scratch memory leave (`quickplan.budgetAfter`, `#1028`).
     /// `total_budget_bytes` is `Open.memory_budget`, so 0 is "no total budget" and changes nothing. Never widens.
@@ -189,15 +195,20 @@ pub const StepItem = extern struct {
     ssm_checkpoint_handle: u64 = 0,
 };
 
+/// One step. `items` belong to the scheduler and are valid until the plan after the next one, or its `deinit`. So an
+/// engine can plan and submit the next step before it hands out the tokens of this one.
 pub const StepPlan = extern struct {
     kind: u8 = @intFromEnum(StepKind.idle),
-    item_count: u8 = 0,
-    _pad0: [2]u8 = .{ 0, 0 },
+    _pad0: [3]u8 = .{ 0, 0, 0 },
     step_id: u32 = 0,
+    item_count: u32 = 0,
     total_tokens: u32 = 0,
     evicted_pages: u32 = 0,
+    _pad1: u32 = 0,
     evicted_bytes: u64 = 0,
-    items: [MAX_BATCH_SIZE]StepItem = @splat(.{}),
+    items: [*]const StepItem = &no_items,
+
+    const no_items: [0]StepItem = .{};
 
     pub fn stepKind(self: *const StepPlan) StepKind {
         return switch (self.kind) {
@@ -246,6 +257,12 @@ pub const Scheduler = struct {
     owns_ledger: bool,
     slot_pool: SlotPool,
     radix_cache: RadixPrefixCache,
+    /// The items of the last two plans, used in turn, and the slots in the order of the plan. One place for each slot.
+    plan_items: [2][]StepItem,
+    plan_turn: u1 = 0,
+    plan_order: []Handle,
+    /// How many requests may run now: the slots whose memory the engine has (`setReadyPlaces`).
+    ready_places: u32,
 
     pending: std.ArrayListUnmanaged(PendingRequest) = .empty,
     /// Maps active `request_id -> slot_handle` in O(1).
@@ -263,6 +280,10 @@ pub const Scheduler = struct {
     interleave_decode_streak: u32 = 0,
     decode_budget_ns: u64 = 0,
     decode_spent_ns: u64 = 0,
+    /// The measured time and tokens of the prefill steps. Each new step halves the weight of those before. Both are
+    /// sums, so a short rest of a prompt, which is slow per token, counts little.
+    prompt_ns: u64 = 0,
+    prompt_tokens: u64 = 0,
 
     pub fn init(allocator: Allocator, cfg: SchedulerConfig) Error!Scheduler {
         try validateConfig(cfg); // before anything is allocated
@@ -293,6 +314,7 @@ pub const Scheduler = struct {
             cfg.total_kv_pages == 0 or cfg.page_size == 0 or
             cfg.max_prefill_chunk_tokens == 0 or cfg.interleave_prefill_chunk_tokens == 0 or
             cfg.interleave_decode_rounds > cfg.max_interleave_decode_rounds or
+            cfg.interleave_min_pause_ms > cfg.interleave_max_pause_ms or
             cfg.bytes_per_page == 0 or cfg.decode_share_bps > MAX_DECODE_SHARE_BPS)
         {
             return Error.InvalidConfig;
@@ -319,27 +341,23 @@ pub const Scheduler = struct {
             else => Error.InvalidConfig,
         };
         errdefer slot_pool.deinit();
+        const items_a = allocator.alloc(StepItem, cfg.max_batch_size) catch return Error.OutOfMemory;
+        errdefer allocator.free(items_a);
+        const items_b = allocator.alloc(StepItem, cfg.max_batch_size) catch return Error.OutOfMemory;
+        errdefer allocator.free(items_b);
+        const plan_order = allocator.alloc(Handle, cfg.max_batch_size) catch return Error.OutOfMemory;
 
-        var radix_cache = RadixPrefixCache.initWithConfig(
-            allocator,
-            cfg.page_size,
-            cfg.bytes_per_page,
-            cfg.radix_max_bytes,
-            cfg.state_kinds,
-        ) catch |err| return switch (err) {
-            error.OutOfMemory => Error.OutOfMemory,
-            else => Error.InvalidConfig,
-        };
-        radix_cache.state_handles = &ledger.state_handles;
         ledger.has_scheduler = true;
-
         return .{
             .allocator = allocator,
             .cfg = cfg,
             .ledger = ledger,
             .owns_ledger = false,
             .slot_pool = slot_pool,
-            .radix_cache = radix_cache,
+            .radix_cache = .initForLedger(allocator, ledger, cfg.radix_max_bytes),
+            .plan_items = .{ items_a, items_b },
+            .plan_order = plan_order,
+            .ready_places = cfg.max_batch_size,
         };
     }
 
@@ -367,6 +385,8 @@ pub const Scheduler = struct {
         }
         self.pending.deinit(self.allocator);
         self.active_map.deinit(self.allocator);
+        for (self.plan_items) |items| self.allocator.free(items);
+        self.allocator.free(self.plan_order);
         self.slot_pool.deinit();
         self.radix_cache.deinit();
         self.ledger.has_scheduler = false;
@@ -418,17 +438,13 @@ pub const Scheduler = struct {
             self.radix_cache.reclaimableBytes()
         else
             self.radix_cache.reclaimableBytesFor(restorable(prompt_tokens));
-        const chunk: u64 = if (self.slot_pool.decoding_count > 0)
-            @min(self.cfg.max_prefill_chunk_tokens, self.cfg.interleave_prefill_chunk_tokens)
-        else
-            self.cfg.max_prefill_chunk_tokens;
 
         return .{
             .needed = needed,
             .available = self.availableMemoryBytes(),
             .evictable = evictable,
             .reclaimable = reclaimable,
-            .chunk = chunk,
+            .chunk = self.promptPiece().tokens,
         };
     }
 
@@ -820,10 +836,25 @@ pub const Scheduler = struct {
         return self.fit(req.prompt_tokens, req.max_new_tokens, skip_cache, req.transient_extra_bytes, demand);
     }
 
+    /// The engine has the memory for `places` requests now, at most `max_batch_size`. The others wait as for a free slot.
+    /// A lower number ends no request.
+    pub fn setReadyPlaces(self: *Scheduler, places: u32) Error!void {
+        self.ledger.checkOwnerThread() catch return Error.WrongThread;
+        if (places > self.cfg.max_batch_size) return Error.InvalidConfig;
+        self.ready_places = places;
+    }
+
+    /// How many more requests can start. One that ended still has its place while a step that uses it runs.
+    fn freePlaces(self: *const Scheduler) usize {
+        const l = self.ledger.stats();
+        const used = l.live_slots + l.failed_slots + l.ending_slots;
+        return @min(self.slot_pool.freeSlotCount(), self.ready_places -| used);
+    }
+
     /// Admit eligible pending requests into free slots, in the order of `goesBefore`, respecting
     /// exclusive single-flight and memory admission (`fit`).
     fn admitPending(self: *Scheduler, evicted_pages: *u32, evicted_bytes: *u64) Error!void {
-        while (self.pending.items.len > 0 and self.slot_pool.freeSlotCount() > 0) {
+        while (self.pending.items.len > 0 and self.freePlaces() > 0) {
             // A request that is not old respects every old one. An old one respects the old ones before it in the queue.
             const all_old: OldDemand = .ofQueue(self);
             var old_before: OldDemand = .{};
@@ -962,12 +993,17 @@ pub const Scheduler = struct {
 
     // ── Wall-Time Interleave Feedback ────────────────────────────────────────
 
-    /// Feed back measured step wall-clock duration (ns) so decode-share interleaving can schedule
-    /// `chunk_ns * share / (1 - share)` of decode work between prefill chunks.
-    pub fn recordStepDuration(self: *Scheduler, kind: StepKind, elapsed_ns: u64) void {
+    /// Feed back the measured duration of a step and its `StepPlan.total_tokens`. The scheduler needs it for the size
+    /// of the prefill chunks (`promptPiece`), and to schedule `chunk_ns * share / (1 - share)` of decode work between
+    /// them.
+    pub fn recordStepDuration(self: *Scheduler, kind: StepKind, total_tokens: u32, elapsed_ns: u64) void {
         if (elapsed_ns == 0) return;
         switch (kind) {
             .prefill_chunk => {
+                if (total_tokens > 0) {
+                    self.prompt_ns = self.prompt_ns / 2 +| elapsed_ns;
+                    self.prompt_tokens = self.prompt_tokens / 2 + total_tokens;
+                }
                 if (self.cfg.decode_share_bps == 0) {
                     self.decode_budget_ns = 0;
                 } else {
@@ -985,6 +1021,40 @@ pub const Scheduler = struct {
         }
     }
 
+    const PromptPiece = struct {
+        tokens: u32,
+        /// With the short rest of a prompt, it may have up to this many.
+        most: u32,
+    };
+
+    fn smallestPiece(self: *const Scheduler) u32 {
+        return @min(self.cfg.max_prefill_chunk_tokens, self.cfg.interleave_prefill_chunk_tokens);
+    }
+
+    /// How many prompt tokens a step of `pause_ms` takes, by the measured steps.
+    fn tokensIn(self: *const Scheduler, pause_ms: u128) u32 {
+        return @intCast(@min(pause_ms * std.time.ns_per_ms * self.prompt_tokens / self.prompt_ns, self.cfg.max_prefill_chunk_tokens));
+    }
+
+    /// The only owner of the size of a prefill chunk: how many prompt tokens the next prefill step takes, for all its
+    /// prompts together. If nobody decodes, it is the largest size. Otherwise the chunk stops the slots that decode,
+    /// and the pause that it may take follows the share of the prompts among all slots. Requests in the queue do not
+    /// count: they wait for the ones that run, and larger chunks would only slow those down.
+    fn promptPiece(self: *const Scheduler) PromptPiece {
+        const largest = self.cfg.max_prefill_chunk_tokens;
+        const decoding: u128 = self.slot_pool.decoding_count;
+        if (decoding == 0) return .{ .tokens = largest, .most = largest };
+        const smallest = self.smallestPiece();
+        if (self.prompt_tokens == 0) return .{ .tokens = smallest, .most = smallest };
+
+        const prompts: u128 = @max(1, self.slot_pool.prefilling_count);
+        const min_ms: u128 = self.cfg.interleave_min_pause_ms;
+        const more_ms: u128 = self.cfg.interleave_max_pause_ms - self.cfg.interleave_min_pause_ms;
+        const fitting = self.tokensIn(min_ms + more_ms * prompts / (prompts + decoding));
+        const tokens = if (fitting == largest) largest else @max(smallest, fitting - fitting % smallest);
+        return .{ .tokens = tokens, .most = @max(tokens, self.tokensIn(self.cfg.interleave_max_pause_ms)) };
+    }
+
     fn shouldInterleaveDecode(self: *const Scheduler) bool {
         if (self.slot_pool.decoding_count == 0) return false;
         if (self.owed_decode_rounds > 0) return true;
@@ -997,10 +1067,10 @@ pub const Scheduler = struct {
         return false;
     }
 
-    // ── B=1..64 Pooled Step Planner ──────────────────────────────────────────
+    // ── Pooled Step Planner ──────────────────────────────────────────────────
 
     /// Admit eligible pending requests and form the next deterministic `StepPlan`
-    /// (`.idle`, `.prefill_chunk`, or `.decode_batch`, up to `B=64` slots, zero heap allocs).
+    /// (`.idle`, `.prefill_chunk`, or `.decode_batch`). The items of the last plan stay valid, those before it do not.
     pub fn planNextStep(self: *Scheduler) Error!StepPlan {
         self.ledger.checkOwnerThread() catch return Error.WrongThread;
         self.step_counter += 1;
@@ -1010,6 +1080,7 @@ pub const Scheduler = struct {
         };
 
         try self.admitPending(&plan.evicted_pages, &plan.evicted_bytes);
+        self.plan_turn +%= 1; // only for a plan that comes out: the last one has to stay valid after an error
 
         const has_prefill = self.slot_pool.prefilling_count > 0;
         const has_decode = self.slot_pool.decoding_count > 0;
@@ -1040,27 +1111,26 @@ pub const Scheduler = struct {
             self.decode_spent_ns = 0;
             self.decode_budget_ns = 0;
             self.owed_decode_rounds = self.cfg.interleave_decode_rounds;
-            self.fillPrefillChunkPlan(&plan, has_decode);
+            self.fillPrefillChunkPlan(&plan);
         }
 
         return plan;
     }
 
-    fn fillPrefillChunkPlan(self: *Scheduler, plan: *StepPlan, decoders_active: bool) void {
+    fn fillPrefillChunkPlan(self: *Scheduler, plan: *StepPlan) void {
         plan.kind = @intFromEnum(StepKind.prefill_chunk);
 
         const pre_slots = self.slot_pool.prefillingSlots();
-        const count = @min(pre_slots.len, MAX_BATCH_SIZE);
-        if (count == 0) {
+        if (pre_slots.len == 0) {
             plan.kind = @intFromEnum(StepKind.idle);
             return;
         }
 
-        var ordered: [MAX_BATCH_SIZE]Handle = undefined;
-        @memcpy(ordered[0..count], pre_slots[0..count]);
+        const ordered = self.plan_order[0..pre_slots.len];
+        @memcpy(ordered, pre_slots);
 
         var earliest: u64 = std.math.maxInt(u64);
-        for (ordered[0..count]) |sh| {
+        for (ordered) |sh| {
             const s = self.slot_pool.getConst(sh) catch unreachable;
             earliest = @min(earliest, s.arrival);
         }
@@ -1073,21 +1143,25 @@ pub const Scheduler = struct {
                 return goesBefore(ctx.earliest, ctx.sched.slotCandidate(sa), ctx.sched.slotCandidate(sb));
             }
         };
-        std.sort.insertion(Handle, ordered[0..count], Order{ .sched = self, .earliest = earliest }, Order.lessThan);
+        std.sort.pdq(Handle, ordered, Order{ .sched = self, .earliest = earliest }, Order.lessThan);
 
-        var budget: u32 = if (decoders_active)
-            @min(self.cfg.max_prefill_chunk_tokens, self.cfg.interleave_prefill_chunk_tokens)
-        else
-            self.cfg.max_prefill_chunk_tokens;
+        const piece = self.promptPiece();
+        const smallest = self.smallestPiece();
+        var budget = piece.tokens;
 
+        const items = self.plan_items[self.plan_turn];
         var item_idx: usize = 0;
         var total_toks: u32 = 0;
-        for (ordered[0..count]) |sh| {
-            if (budget == 0 or item_idx >= self.cfg.max_batch_size) break;
+        for (ordered) |sh| {
+            if (budget == 0) break;
             const s = self.slot_pool.get(sh) catch continue;
             const rem = s.remainingPrefill();
             if (rem == 0) continue;
-            const take = @min(rem, budget);
+            // Every part has a fixed cost, so a short one is slow for each token. The short rest of a prompt goes into
+            // the part before it, and the few tokens that others leave over are only for a prompt that they finish.
+            const with_rest = rem > budget and rem - budget < smallest and rem <= piece.most - total_toks;
+            const take = if (with_rest) rem else @min(rem, budget);
+            if (item_idx > 0 and take < rem and take < smallest) continue;
             // What an earlier one in this step leaves over is no turn: it can be a single token.
             if (item_idx == 0) s.waiting_since_step = self.step_counter;
 
@@ -1098,7 +1172,7 @@ pub const Scheduler = struct {
 
             const klen = self.slot_pool.kvLen(sh) catch 0;
             const ssm_h = self.slot_pool.ssmStateHandle(sh) catch 0;
-            plan.items[item_idx] = .{
+            items[item_idx] = .{
                 .request_id = s.request_id,
                 .slot_handle = s.handle,
                 .priority = s.priority,
@@ -1111,27 +1185,27 @@ pub const Scheduler = struct {
                 .ssm_checkpoint_handle = ssm_h,
             };
             item_idx += 1;
-            budget -= take;
+            budget -|= take;
             total_toks += take;
         }
 
+        plan.items = items.ptr;
         plan.item_count = @intCast(item_idx);
         plan.total_tokens = total_toks;
         if (item_idx == 0) plan.kind = @intFromEnum(StepKind.idle);
     }
 
-    fn fillDecodeBatchPlan(self: *const Scheduler, plan: *StepPlan) void {
+    fn fillDecodeBatchPlan(self: *Scheduler, plan: *StepPlan) void {
         plan.kind = @intFromEnum(StepKind.decode_batch);
 
         const dec_slots = self.slot_pool.decodingSlots();
-        const count = @min(dec_slots.len, @min(self.cfg.max_batch_size, MAX_BATCH_SIZE));
-        if (count == 0) {
+        if (dec_slots.len == 0) {
             plan.kind = @intFromEnum(StepKind.idle);
             return;
         }
 
-        var ordered: [MAX_BATCH_SIZE]Handle = undefined;
-        @memcpy(ordered[0..count], dec_slots[0..count]);
+        const ordered = self.plan_order[0..dec_slots.len];
+        @memcpy(ordered, dec_slots);
 
         // Deterministic ascending table slot order for bit-for-bit reproducible batched forwards.
         const asc = struct {
@@ -1139,13 +1213,14 @@ pub const Scheduler = struct {
                 return a.slot < b.slot;
             }
         };
-        std.sort.insertion(Handle, ordered[0..count], {}, asc.lessThan);
+        std.sort.pdq(Handle, ordered, {}, asc.lessThan);
 
-        const batch_allows_spec = count <= self.cfg.batch_spec_max_slots;
+        const batch_allows_spec = ordered.len <= self.cfg.batch_spec_max_slots;
+        const items = self.plan_items[self.plan_turn];
         var item_idx: usize = 0;
         var total_toks: u32 = 0;
 
-        for (ordered[0..count]) |sh| {
+        for (ordered) |sh| {
             const s = self.slot_pool.getConst(sh) catch continue;
             const rem = s.remainingDecode();
             if (rem == 0) continue;
@@ -1166,7 +1241,7 @@ pub const Scheduler = struct {
 
             const klen = self.slot_pool.kvLen(sh) catch 0;
             const ssm_h = self.slot_pool.ssmStateHandle(sh) catch 0;
-            plan.items[item_idx] = .{
+            items[item_idx] = .{
                 .request_id = s.request_id,
                 .slot_handle = s.handle,
                 .priority = s.priority,
@@ -1182,6 +1257,7 @@ pub const Scheduler = struct {
             total_toks += tok_count;
         }
 
+        plan.items = items.ptr;
         plan.item_count = @intCast(item_idx);
         plan.total_tokens = total_toks;
         if (item_idx == 0) plan.kind = @intFromEnum(StepKind.idle);

@@ -290,9 +290,9 @@ test "quickbatch.scheduler (#406): stale slot handle rejected even after cancel 
     try std.testing.expectError(error.StaleHandle, sched.commitDecode(live_h, &.{101}, false, 0));
 }
 
-/// Runs `prompt` as request 1 to its end, so that its full pages are cached. Then gives the first step of the same
-/// prompt as request 2.
-fn firstStepOfRepeatedPrompt(kinds: qc.StateKinds, prompt: []const i32) !qb.StepPlan {
+/// Runs `prompt` as request 1 to its end, so that its full pages are cached. Then gives the first prompt part of the
+/// same prompt as request 2.
+fn firstPartOfRepeatedPrompt(kinds: qc.StateKinds, prompt: []const i32) !qb.StepItem {
     var sched = try qb.Scheduler.init(std.testing.allocator, .{
         .max_batch_size = 4,
         .total_kv_pages = 64,
@@ -313,7 +313,10 @@ fn firstStepOfRepeatedPrompt(kinds: qc.StateKinds, prompt: []const i32) !qb.Step
     try std.testing.expect(try sched.commitDecode(decode.items[0].slot_handle, &.{99}, true, answer_state));
 
     try sched.submit(.{ .request_id = 2, .prompt_tokens = prompt, .max_new_tokens = 2 });
-    return sched.planNextStep();
+    const again = try sched.planNextStep();
+    try std.testing.expectEqual(qb.StepKind.prefill_chunk, again.stepKind());
+    try std.testing.expectEqual(@as(u32, 1), again.item_count);
+    return again.items[0];
 }
 
 test "quickbatch.scheduler: a cached prompt still runs its last token" {
@@ -321,18 +324,16 @@ test "quickbatch.scheduler: a cached prompt still runs its last token" {
 
     // The whole prompt of 8 tokens is cached (2 pages of 4). The first new token needs the logits of the last
     // prompt token, so that token must run.
-    const plan = try firstStepOfRepeatedPrompt(.attention_only, prompt[0..8]);
-    try std.testing.expectEqual(qb.StepKind.prefill_chunk, plan.stepKind());
-    try std.testing.expectEqual(@as(u32, 4), plan.items[0].token_offset);
-    try std.testing.expectEqual(@as(u32, 4), plan.items[0].token_count);
-    try std.testing.expectEqual(@as(u32, 4), plan.items[0].cache_restore_offset);
+    const part = try firstPartOfRepeatedPrompt(.attention_only, prompt[0..8]);
+    try std.testing.expectEqual(@as(u32, 4), part.token_offset);
+    try std.testing.expectEqual(@as(u32, 4), part.token_count);
+    try std.testing.expectEqual(@as(u32, 4), part.cache_restore_offset);
 
     for ([_]qc.StateKinds{ .attention_only, .hybrid }) |kinds| {
         for (1..prompt.len + 1) |len| {
-            const p = try firstStepOfRepeatedPrompt(kinds, prompt[0..len]);
-            try std.testing.expectEqual(qb.StepKind.prefill_chunk, p.stepKind());
-            try std.testing.expect(p.items[0].token_count > 0);
-            try std.testing.expectEqual(@as(u32, @intCast(len)), p.items[0].token_offset + p.items[0].token_count);
+            const p = try firstPartOfRepeatedPrompt(kinds, prompt[0..len]);
+            try std.testing.expect(p.token_count > 0);
+            try std.testing.expectEqual(@as(u32, @intCast(len)), p.token_offset + p.token_count);
         }
     }
 }
@@ -381,6 +382,8 @@ test "quickbatch.scheduler: chunked prefill + decode interleaving (count & wall-
         .interleave_decode_rounds = 1,
         .max_interleave_decode_rounds = 4,
         .decode_share_bps = 5000, // 50% decode share -> decode_budget_ns == chunk_ns!
+        .interleave_min_pause_ms = 0, // every chunk beside a decoding slot has the smallest size
+        .interleave_max_pause_ms = 0,
         .max_draft_tokens = 4,
         .batch_spec_max_slots = 1,
         .state_kinds = .attention_only,
@@ -417,7 +420,7 @@ test "quickbatch.scheduler: chunked prefill + decode interleaving (count & wall-
     try std.testing.expectEqual(@as(u32, 512), p1.items[0].token_count);
     try sched.commitPrefill(p1.items[0].slot_handle, 512, 0);
     // Report chunk took 10ms -> at 50% share, decode_budget_ns = 10ms!
-    sched.recordStepDuration(.prefill_chunk, 10_000_000);
+    sched.recordStepDuration(.prefill_chunk, 512, 10_000_000);
 
     // Step 2: Interleaved decode_batch for Req 2 (B=1 -> speculative draft_width = 4!).
     const p2 = try sched.planNextStep();
@@ -428,13 +431,13 @@ test "quickbatch.scheduler: chunked prefill + decode interleaving (count & wall-
     try std.testing.expectEqual(@as(u32, 5), p2.items[0].token_count);
     _ = try sched.commitDecode(p2.items[0].slot_handle, &.{101}, false, 0);
     // Decode tick took 4ms (< 10ms budget) -> wall-time share owes ANOTHER decode round!
-    sched.recordStepDuration(.decode_batch, 4_000_000);
+    sched.recordStepDuration(.decode_batch, 5, 4_000_000);
 
     // Step 3: Second interleaved decode round (4ms + 7ms = 11ms >= 10ms budget -> satisfies share!).
     const p3 = try sched.planNextStep();
     try std.testing.expectEqual(qb.StepKind.decode_batch, p3.stepKind());
     _ = try sched.commitDecode(p3.items[0].slot_handle, &.{102}, false, 0);
-    sched.recordStepDuration(.decode_batch, 7_000_000);
+    sched.recordStepDuration(.decode_batch, 5, 7_000_000);
 
     // Step 4: Next prefill chunk of Req 3 (tokens 512..1024).
     const p4 = try sched.planNextStep();
@@ -536,7 +539,7 @@ test "quickbatch.scheduler: B=64 saturated batch packing, deterministic order, c
     // Plan prefill chunk: admits 64 slots, leaves 6 pending, packs all 64 * 16 = 1024 tokens in one chunk!
     const pre_plan = try sched.planNextStep();
     try std.testing.expectEqual(qb.StepKind.prefill_chunk, pre_plan.stepKind());
-    try std.testing.expectEqual(@as(u8, 64), pre_plan.item_count);
+    try std.testing.expectEqual(@as(u32, 64), pre_plan.item_count);
     try std.testing.expectEqual(@as(u32, 1024), pre_plan.total_tokens);
     try std.testing.expectEqual(@as(usize, 6), sched.pendingCount());
     try std.testing.expectEqual(@as(usize, 64), sched.activeSlotCount());
@@ -548,7 +551,7 @@ test "quickbatch.scheduler: B=64 saturated batch packing, deterministic order, c
     // Saturated B=64 decode_batch: ascending `slot_handle.slot`, speculation automatically yielded (`draft_width == 0`)!
     const dec_plan = try sched.planNextStep();
     try std.testing.expectEqual(qb.StepKind.decode_batch, dec_plan.stepKind());
-    try std.testing.expectEqual(@as(u8, 64), dec_plan.item_count);
+    try std.testing.expectEqual(@as(u32, 64), dec_plan.item_count);
     try std.testing.expectEqual(@as(u32, 64), dec_plan.total_tokens);
     for (dec_plan.slice(), 0..) |item, idx| {
         try std.testing.expectEqual(@as(u32, @intCast(idx)), item.slot_handle.slot);
@@ -665,25 +668,27 @@ test "quickbatch.c_abi: pinned extern struct sizes and offsets match include/qui
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(c_abi.QbSlotPoolStats));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(c_abi.QbSlotPoolStats, "page_size"));
 
-    try std.testing.expectEqual(@as(usize, 72), @sizeOf(c_abi.QbSchedulerConfig));
+    try std.testing.expectEqual(@as(usize, 80), @sizeOf(c_abi.QbSchedulerConfig));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(c_abi.QbSchedulerConfig, "bytes_per_page"));
     try std.testing.expectEqual(@as(usize, 56), @offsetOf(c_abi.QbSchedulerConfig, "radix_max_bytes"));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(c_abi.QbSchedulerConfig, "state_kinds"));
     try std.testing.expectEqual(@as(usize, 68), @offsetOf(c_abi.QbSchedulerConfig, "abi_version"));
+    try std.testing.expectEqual(@as(usize, 76), @offsetOf(c_abi.QbSchedulerConfig, "interleave_max_pause_ms"));
 
     try std.testing.expectEqual(@as(usize, 48), @sizeOf(c_abi.QbStepItem));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(c_abi.QbStepItem, "slot_handle"));
     try std.testing.expectEqual(@as(usize, 20), @offsetOf(c_abi.QbStepItem, "token_offset"));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(c_abi.QbStepItem, "ssm_checkpoint_handle"));
 
-    try std.testing.expectEqual(@as(usize, 3096), @sizeOf(c_abi.QbStepPlan));
-    try std.testing.expectEqual(@as(usize, 16), @offsetOf(c_abi.QbStepPlan, "evicted_bytes"));
-    try std.testing.expectEqual(@as(usize, 24), @offsetOf(c_abi.QbStepPlan, "items"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(c_abi.QbStepPlan, "item_count"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(c_abi.QbStepPlan, "evicted_bytes"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(c_abi.QbStepPlan, "items"));
 
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(c_abi.QbSchedulerStats));
     try std.testing.expectEqual(@as(usize, 56), @offsetOf(c_abi.QbSchedulerStats, "available_memory_bytes"));
 
     if (@sizeOf(usize) == 8) {
+        try std.testing.expectEqual(@as(usize, 40), @sizeOf(c_abi.QbStepPlan));
         try std.testing.expectEqual(@as(usize, 40), @sizeOf(c_abi.QbSubmitRequest));
         try std.testing.expectEqual(@as(usize, 32), @offsetOf(c_abi.QbSubmitRequest, "transient_extra_bytes"));
     }
@@ -692,7 +697,7 @@ test "quickbatch.c_abi: pinned extern struct sizes and offsets match include/qui
 test "quickbatch.c_abi: end-to-end version, radix, slot pool, scheduler, stale handles, and qb_last_error" {
     var ver: c_abi.QbVersion = .{};
     try std.testing.expectEqual(c_abi.QB_ABI_VERSION, c_abi.qb_version(&ver));
-    try std.testing.expectEqual(@as(u32, 5), ver.abi_version);
+    try std.testing.expectEqual(@as(u32, 7), ver.abi_version);
     try std.testing.expectEqualStrings("0.5.0", std.mem.span(c_abi.qb_version_string()));
     try std.testing.expectEqualStrings("", std.mem.span(c_abi.qb_last_error()));
 
@@ -782,7 +787,7 @@ test "quickbatch.c_abi: end-to-end version, radix, slot pool, scheduler, stale h
     cfg.abi_version = 4;
     try std.testing.expectEqual(@as(?*c_abi.QbScheduler, null), c_abi.qb_scheduler_create(&cfg));
     try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c_abi.qb_last_error()), "ABI version mismatch") != null);
-    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c_abi.qb_last_error()), "QB_ABI_VERSION=5") != null);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c_abi.qb_last_error()), "QB_ABI_VERSION=7") != null);
     cfg.abi_version = c_abi.QB_ABI_VERSION;
     // bytes_per_page defaults to 0 and must be explicitly supplied (#306 P60).
     cfg.bytes_per_page = 0;
@@ -1665,7 +1670,7 @@ test "quickbatch.c_abi (#225 Lane C): shared QbLedger, *_create_with_ledger, and
     try std.testing.expectEqual(@as(?*c_abi.QbScheduler, null), c_abi.qb_scheduler_create_with_ledger(&cfg, null));
     cfg.abi_version = 4;
     try std.testing.expectEqual(@as(?*c_abi.QbScheduler, null), c_abi.qb_scheduler_create_with_ledger(&cfg, led));
-    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c_abi.qb_last_error()), "QB_ABI_VERSION=5") != null);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c_abi.qb_last_error()), "QB_ABI_VERSION=7") != null);
     cfg.abi_version = c_abi.QB_ABI_VERSION;
     cfg.total_kv_pages = 32; // mismatch vs ledger's 16 pages
     try std.testing.expectEqual(@as(?*c_abi.QbScheduler, null), c_abi.qb_scheduler_create_with_ledger(&cfg, led));
@@ -2152,7 +2157,7 @@ test "quickbatch.scheduler: a short prompt goes before a long one that runs for 
     }
     try std.testing.expectEqual(qb.StepKind.prefill_chunk, plan.stepKind());
     try std.testing.expectEqual(@as(u64, 3), plan.items[0].request_id);
-    try std.testing.expectEqual(@as(u64, 2), plan.items[1].request_id);
+    try std.testing.expectEqual(@as(u32, 1), plan.item_count); // the 24 tokens that are left are too few for the long one
 }
 
 test "quickbatch.scheduler: long prompts of the same length finish in the order of arrival" {
@@ -2269,7 +2274,7 @@ test "quickbatch.scheduler: more decode rounds than their upper bound are refuse
 test "quickbatch.scheduler: a wrong configuration is refused before anything is allocated" {
     const good: qb.SchedulerConfig = .{ .bytes_per_page = 1024, .state_kinds = .attention_only };
     var bad: [4]qb.SchedulerConfig = @splat(good);
-    bad[0].max_batch_size = 65;
+    bad[0].max_batch_size = 65535;
     bad[1].max_prefill_chunk_tokens = 0;
     bad[2].decode_share_bps = 9001;
     bad[3].interleave_decode_rounds = 9;
@@ -2279,9 +2284,373 @@ test "quickbatch.scheduler: a wrong configuration is refused before anything is 
     c_abi.qb_scheduler_config_default(&cfg);
     cfg.bytes_per_page = 1024;
     cfg.state_kinds = .attention_only;
-    cfg.max_batch_size = 65;
+    cfg.max_batch_size = 65535;
     try std.testing.expectEqual(@as(?*c_abi.QbScheduler, null), c_abi.qb_scheduler_create(&cfg));
     try std.testing.expect(std.mem.span(c_abi.qb_last_error()).len > 0);
+}
+
+/// Submits `n` requests with the numbers 1..n. Each has its own prompt of 4 tokens and wants 4 more.
+fn submitMany(sched: *qb.Scheduler, n: usize) !void {
+    for (1..n + 1) |id| {
+        const token: i32 = @intCast(id);
+        try sched.submit(.{ .request_id = id, .prompt_tokens = &.{ token, 0, 0, 0 }, .max_new_tokens = 4, .speculative_enabled = true });
+    }
+}
+
+test "quickbatch.scheduler: one plan holds every running request, also far more than 64" {
+    const n = 1000;
+    var sched = try qb.Scheduler.init(std.testing.allocator, .{
+        .max_batch_size = n,
+        .total_kv_pages = n,
+        .page_size = 8,
+        .bytes_per_page = 1024,
+        .max_prefill_chunk_tokens = 4 * n,
+        .max_draft_tokens = 2,
+        .batch_spec_max_slots = n,
+        .state_kinds = .attention_only,
+    });
+    defer sched.deinit();
+    try submitMany(&sched, n + 1);
+
+    const prompts = try sched.planNextStep();
+    try std.testing.expectEqual(qb.StepKind.prefill_chunk, prompts.stepKind());
+    try std.testing.expectEqual(@as(u32, n), prompts.item_count);
+    try std.testing.expectEqual(@as(u32, 4 * n), prompts.total_tokens);
+    try std.testing.expectEqual(@as(usize, 1), sched.pendingCount());
+    for (prompts.slice(), 1..) |item, id| {
+        try std.testing.expectEqual(@as(u64, id), item.request_id);
+        try sched.commitPrefill(item.slot_handle, item.token_count, 0);
+    }
+
+    const answers = try sched.planNextStep();
+    try std.testing.expectEqual(qb.StepKind.decode_batch, answers.stepKind());
+    try std.testing.expectEqual(@as(u32, n), answers.item_count);
+    try std.testing.expectEqual(@as(u32, 3 * n), answers.total_tokens);
+    // A commit does not change the plan, also if it ends the request. So an engine can run the plan in groups.
+    var groups = std.mem.window(qb.StepItem, answers.slice(), 16, 16);
+    var slot: u32 = 0;
+    while (groups.next()) |group| {
+        for (group) |item| {
+            try std.testing.expectEqual(slot, item.slot_handle.slot);
+            try std.testing.expectEqual(@as(u16, 2), item.draft_width);
+            try std.testing.expect(try sched.commitDecode(item.slot_handle, &.{7}, true, 0));
+            slot += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(u32, n), slot);
+    try std.testing.expectEqual(@as(usize, 0), sched.activeSlotCount());
+    try std.testing.expectEqual(@as(u64, n + 1), (try sched.planNextStep()).items[0].request_id);
+}
+
+test "quickbatch.scheduler: with one page as the whole memory of a request, the budget alone decides how many run" {
+    // The memory of one slot of a large model with a context of 256K: more than 4 GiB.
+    const slot_bytes: u64 = 5_688_000_000;
+    var ledger = try qc.Ledger.init(std.testing.allocator, .{
+        .max_slots = 1000,
+        .num_pages = 1000,
+        .page_size = 262_144,
+        .bytes_per_page = slot_bytes,
+        .state_kinds = .hybrid,
+        .contiguous_mode = true,
+    });
+    defer ledger.deinit();
+    var sched = try qb.Scheduler.initWithLedger(std.testing.allocator, .{
+        .max_batch_size = 1000,
+        .total_kv_pages = 1000,
+        .page_size = 262_144,
+        .bytes_per_page = slot_bytes,
+        .memory_budget_bytes = 72 * slot_bytes + slot_bytes / 2,
+        .state_kinds = .hybrid,
+    }, &ledger);
+    defer sched.deinit();
+    sched.slot_pool.allow_host_commit = true;
+    try submitMany(&sched, 100);
+
+    const plan = try sched.planNextStep();
+    try std.testing.expectEqual(@as(u32, 72), plan.item_count);
+    try std.testing.expectEqual(@as(usize, 28), sched.pendingCount());
+    try std.testing.expectEqual(slot_bytes / 2, sched.availableMemoryBytes());
+
+    // The memory of a request that ends goes to the next one, in the same slot.
+    const slot = plan.items[5].slot_handle.slot;
+    try std.testing.expect(try sched.cancel(plan.items[5].request_id));
+    _ = try sched.planNextStep();
+    try std.testing.expectEqual(@as(usize, 27), sched.pendingCount());
+    try std.testing.expectEqual(slot, sched.slotForRequest(73).?.slot);
+}
+
+const Replay = struct { last_first_token_s: f64, longest_pause_s: f64 };
+
+/// Runs `n` prompts of 16K that arrive together, with the step times of a 35B model on an M5 Ultra instead of the
+/// model. A prefill step takes 62 ms and 52.4 us for each token, a decode step 4.5 ms and 1.2 ms for each request.
+/// The times for prefill come from the measured runs with 1 and 8 requests.
+fn replay(n: u32, max_pause_ms: u32) !Replay {
+    const prompt_len = 16_384;
+    const context = 32_768;
+    var sched = try qb.Scheduler.init(std.testing.allocator, .{
+        .max_batch_size = @intCast(n),
+        .total_kv_pages = n,
+        .page_size = context,
+        .bytes_per_page = 1024,
+        .max_prefill_chunk_tokens = 16_384,
+        .interleave_prefill_chunk_tokens = 2048,
+        .interleave_min_pause_ms = @min(150, max_pause_ms),
+        .interleave_max_pause_ms = max_pause_ms,
+        .state_kinds = .attention_only,
+    });
+    defer sched.deinit();
+    const prompt = try std.testing.allocator.alloc(i32, prompt_len);
+    defer std.testing.allocator.free(prompt);
+    @memset(prompt, 3);
+    for (1..n + 1) |id| try sched.submit(.{ .request_id = id, .prompt_tokens = prompt, .max_new_tokens = 1024 });
+
+    var out: Replay = .{ .last_first_token_s = 0, .longest_pause_s = 0 };
+    var clock_s: f64 = 0;
+    while (true) {
+        const plan = try sched.planNextStep();
+        const decoding = sched.stats().decoding_slots;
+        const seconds: f64 = switch (plan.stepKind()) {
+            .idle => return out,
+            .prefill_chunk => 0.062 + 52.4e-6 * @as(f64, @floatFromInt(plan.total_tokens)),
+            .decode_batch => 0.0045 + 0.0012 * @as(f64, @floatFromInt(plan.item_count)),
+        };
+        clock_s += seconds;
+        for (plan.slice()) |item| switch (plan.stepKind()) {
+            .prefill_chunk => {
+                try sched.commitPrefill(item.slot_handle, item.token_count, 0);
+                if ((item.flags & qb.scheduler.STEP_ITEM_FLAG_LAST_PREFILL_CHUNK) != 0) out.last_first_token_s = clock_s;
+                if (decoding > 0) out.longest_pause_s = @max(out.longest_pause_s, seconds);
+            },
+            else => _ = try sched.commitDecode(item.slot_handle, &.{7}, false, 0),
+        };
+        sched.recordStepDuration(plan.stepKind(), plan.total_tokens, @intFromFloat(seconds * 1e9));
+    }
+}
+
+test "quickbatch.scheduler: prompts that arrive together get larger parts while few requests decode" {
+    // With only the smallest parts, the replay gives the times that were measured with the model.
+    for ([_]u32{ 1, 2, 4, 8, 16 }, [_]f64{ 0.92, 2.70, 6.42, 13.73, 28.98 }) |n, measured_s| {
+        const smallest = try replay(n, 0);
+        try std.testing.expectApproxEqRel(measured_s, smallest.last_first_token_s, 0.03);
+        const by_rule = try replay(n, 1000);
+        if (n == 1) try std.testing.expectEqual(smallest, by_rule) else {
+            try std.testing.expect(by_rule.last_first_token_s < 0.8 * smallest.last_first_token_s);
+        }
+        if (n == 8) try std.testing.expect(by_rule.last_first_token_s <= 10);
+        try std.testing.expect(by_rule.longest_pause_s <= 1);
+    }
+}
+
+test "quickbatch.scheduler: the size of a prompt part follows the slots, and a short rest does not make it small" {
+    const largest = 16_384;
+    const smallest = 2048;
+    var bad: qb.SchedulerConfig = .{ .bytes_per_page = 1024, .state_kinds = .attention_only, .interleave_min_pause_ms = 1001 };
+    try std.testing.expectError(error.InvalidConfig, qb.Scheduler.init(std.testing.allocator, bad));
+    bad.interleave_max_pause_ms = 1001;
+    var good = try qb.Scheduler.init(std.testing.allocator, bad);
+    good.deinit();
+
+    for ([_]u32{ 0, 1, 15 }) |decoding| {
+        var sched = try qb.Scheduler.init(std.testing.allocator, .{
+            .max_batch_size = 16,
+            .total_kv_pages = 16,
+            .page_size = 8,
+            .bytes_per_page = 1024,
+            .max_prefill_chunk_tokens = largest,
+            .interleave_prefill_chunk_tokens = smallest,
+            .state_kinds = .attention_only,
+        });
+        defer sched.deinit();
+        try submitMany(&sched, 100);
+        const plan = try sched.planNextStep();
+        for (plan.slice()[0..decoding]) |item| try sched.commitPrefill(item.slot_handle, item.token_count, 0);
+        const size = struct {
+            fn of(s: *const qb.Scheduler) u64 {
+                var bill: qb.Bill = .{};
+                _ = s.checkAdmission(&.{1}, 1, true, 0, &bill);
+                return bill.chunk;
+            }
+        }.of;
+
+        // Nothing is measured yet.
+        try std.testing.expectEqual(@as(u64, if (decoding == 0) largest else smallest), size(&sched));
+        sched.recordStepDuration(.prefill_chunk, largest, 920_000_000);
+        // The 84 requests in the queue do not count.
+        try std.testing.expectEqual(@as(u64, if (decoding == 15) smallest else largest), size(&sched));
+        // The rest of a prompt: 670 us for a token, but it is only 100 tokens.
+        sched.recordStepDuration(.prefill_chunk, 100, 67_000_000);
+        try std.testing.expectEqual(@as(u64, ([_]u32{ largest, 7 * smallest, smallest })[@min(decoding, 2)]), size(&sched));
+        // A machine that is ten times slower gets there in a few steps.
+        for (0..4) |_| sched.recordStepDuration(.prefill_chunk, largest, 9_200_000_000);
+        try std.testing.expectEqual(@as(u64, if (decoding == 0) largest else smallest), size(&sched));
+        sched.recordStepDuration(.prefill_chunk, std.math.maxInt(u32), std.math.maxInt(u64));
+        try std.testing.expectEqual(@as(u64, if (decoding == 0) largest else smallest), size(&sched));
+    }
+}
+
+test "quickbatch.scheduler: the items of a plan stay as they are while the next step is planned" {
+    var sched = try qb.Scheduler.init(std.testing.allocator, .{ .max_batch_size = 2, .total_kv_pages = 8, .page_size = 8, .bytes_per_page = 1024, .state_kinds = .attention_only });
+    defer sched.deinit();
+    try submitMany(&sched, 6);
+    var last: ?qb.StepPlan = null;
+    var last_items: [2]qb.StepItem = undefined;
+    var kinds: [3]u32 = @splat(0);
+    while (true) {
+        const plan = try sched.planNextStep();
+        // The tokens of the last step go out now: its items still name its requests, although those are done and others
+        // have their slots.
+        if (last) |l| try std.testing.expectEqualSlices(qb.StepItem, last_items[0..l.item_count], l.slice());
+        kinds[plan.kind] += 1;
+        if (plan.stepKind() == .idle) break;
+        @memcpy(last_items[0..plan.item_count], plan.slice());
+        last = plan;
+        for (plan.slice()) |item| switch (plan.stepKind()) {
+            .prefill_chunk => try sched.commitPrefill(item.slot_handle, item.token_count, 0),
+            .decode_batch => _ = try sched.commitDecode(item.slot_handle, &.{7}, true, 0),
+            .idle => unreachable,
+        };
+    }
+    try std.testing.expectEqualSlices(u32, &.{ 1, 3, 3 }, &kinds);
+}
+
+test "quickbatch.scheduler: a plan that fails does not cost the items of the last one" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var sched = try qb.Scheduler.init(failing.allocator(), .{ .max_batch_size = 2, .total_kv_pages = 8, .page_size = 8, .bytes_per_page = 1024, .state_kinds = .attention_only });
+    defer sched.deinit();
+    try submitMany(&sched, 1);
+    const plan = try sched.planNextStep();
+    const copy = plan.items[0];
+    try sched.commitPrefill(copy.slot_handle, copy.token_count, 0);
+    try sched.submit(.{ .request_id = 2, .prompt_tokens = &.{ 5, 6 }, .max_new_tokens = 1 });
+
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, sched.planNextStep());
+    try std.testing.expect(failing.has_induced_failure);
+    failing.fail_index = std.math.maxInt(usize);
+
+    const next = try sched.planNextStep();
+    try std.testing.expectEqual(qb.StepKind.decode_batch, next.stepKind());
+    try std.testing.expectEqualSlices(qb.StepItem, &.{copy}, plan.slice());
+}
+
+test "quickbatch.scheduler: the short rest of a prompt goes into the part before it" {
+    const prompt: [32_768]i32 = @splat(3);
+    // One request decodes and one prompt is in work, so a part may take the middle of the two pauses: 575 ms. By the
+    // measured step, those are 10240 tokens, and 1 s is more than the largest part.
+    const Row = struct { len: u32, max_pause_ms: u32 = 1000, decoding: bool = true, first: u32 };
+    for ([_]Row{
+        .{ .len = 10_240 + 2047, .first = 10_240 + 2047 },
+        .{ .len = 10_240 + 2048, .first = 10_240 },
+        // The rest would make the pause longer than the longest one: 575 ms, then 650 ms.
+        .{ .len = 10_240 + 2047, .max_pause_ms = 575, .first = 10_240 },
+        // 400 ms are 6144 tokens, and 650 ms are 11576.
+        .{ .len = 6144 + 100, .max_pause_ms = 650, .first = 6144 + 100 },
+        // Nobody decodes: the largest part, and the text of a request that runs alone does not change.
+        .{ .len = 16_384 + 100, .decoding = false, .first = 16_384 },
+    }) |row| {
+        var sched = try qb.Scheduler.init(std.testing.allocator, .{
+            .max_batch_size = 2,
+            .total_kv_pages = 2,
+            .page_size = 65_536,
+            .bytes_per_page = 1024,
+            .max_prefill_chunk_tokens = 16_384,
+            .interleave_prefill_chunk_tokens = 2048,
+            .interleave_min_pause_ms = if (row.max_pause_ms == 575) 575 else 150,
+            .interleave_max_pause_ms = row.max_pause_ms,
+            .state_kinds = .attention_only,
+        });
+        defer sched.deinit();
+        if (row.decoding) {
+            try submitMany(&sched, 1);
+            for (0..2) |_| {
+                const plan = try sched.planNextStep();
+                if (plan.stepKind() == .prefill_chunk) try sched.commitPrefill(plan.items[0].slot_handle, 4, 0) else _ = try sched.commitDecode(plan.items[0].slot_handle, &.{7}, false, 0);
+            }
+        }
+        sched.recordStepDuration(.prefill_chunk, 16_384, 920_000_000);
+        sched.decode_budget_ns = 0; // go on with the prompt at once
+        try sched.submit(.{ .request_id = 2, .prompt_tokens = prompt[0..row.len], .max_new_tokens = 4 });
+        const plan = try sched.planNextStep();
+        try std.testing.expectEqual(qb.StepKind.prefill_chunk, plan.stepKind());
+        try std.testing.expectEqual(row.first, plan.total_tokens);
+    }
+
+    // What is left over in a step goes to a prompt that it finishes, not to the start of a long one.
+    var sched = try qb.Scheduler.init(std.testing.allocator, .{ .max_batch_size = 3, .total_kv_pages = 3, .page_size = 65_536, .bytes_per_page = 1024, .max_prefill_chunk_tokens = 16_384, .interleave_prefill_chunk_tokens = 2048, .boundary_max_tail = 0, .state_kinds = .attention_only });
+    defer sched.deinit();
+    for ([_]u32{ 16_284, 5000, 60 }, 1..) |len, id| try sched.submit(.{ .request_id = id, .prompt_tokens = prompt[0..len], .max_new_tokens = 4 });
+    const plan = try sched.planNextStep();
+    try std.testing.expectEqual(@as(u32, 2), plan.item_count);
+    try std.testing.expectEqual(@as(u64, 1), plan.items[0].request_id);
+    try std.testing.expectEqual(@as(u64, 3), plan.items[1].request_id);
+}
+
+test "quickbatch.scheduler: only as many requests run as the engine has places for" {
+    var ledger = try qc.Ledger.init(std.testing.allocator, .{ .max_slots = 8, .num_pages = 8, .page_size = 8, .bytes_per_page = 1024, .state_kinds = .attention_only });
+    defer ledger.deinit();
+    var sched = try qb.Scheduler.initWithLedger(std.testing.allocator, .{ .max_batch_size = 8, .total_kv_pages = 8, .page_size = 8, .bytes_per_page = 1024, .state_kinds = .attention_only }, &ledger);
+    defer sched.deinit();
+    try std.testing.expectError(error.InvalidConfig, sched.setReadyPlaces(9));
+
+    try sched.setReadyPlaces(0);
+    try submitMany(&sched, 8);
+    for (0..100) |_| try std.testing.expectEqual(qb.StepKind.idle, (try sched.planNextStep()).stepKind());
+
+    // The requests start in the order of their arrival, as many as there are places.
+    try sched.setReadyPlaces(1);
+    const first = (try sched.planNextStep()).items[0];
+    try std.testing.expectEqual(@as(u64, 1), first.request_id);
+    try std.testing.expectEqual(@as(usize, 1), sched.activeSlotCount());
+    try sched.setReadyPlaces(4);
+    _ = try sched.planNextStep();
+    try std.testing.expectEqual(@as(usize, 4), sched.activeSlotCount());
+    try std.testing.expect(sched.slotForRequest(4) != null);
+
+    // A lower number ends no request, and nothing new starts until fewer run.
+    try sched.setReadyPlaces(3);
+    _ = try sched.planNextStep();
+    try std.testing.expectEqual(@as(usize, 4), sched.activeSlotCount());
+    try std.testing.expect(try sched.cancel(4));
+    _ = try sched.planNextStep();
+    try std.testing.expectEqual(@as(usize, 3), sched.activeSlotCount());
+
+    // A cancelled request has its place until its step is done.
+    const seq = try sched.slot_pool.seqHandle(first.slot_handle);
+    const lease = try ledger.bind(42, &.{.{ .seq = seq, .append = 4, .tokens = &.{ 1, 0, 0, 0 } }}, .{});
+    try std.testing.expect(try sched.cancel(1));
+    _ = try sched.planNextStep();
+    try std.testing.expectEqual(@as(usize, 2), sched.activeSlotCount());
+    try ledger.complete(lease, .ok);
+    _ = try sched.planNextStep();
+    try std.testing.expectEqual(@as(usize, 3), sched.activeSlotCount());
+    try std.testing.expect(sched.slotForRequest(5) != null);
+
+    var cfg: c_abi.QbSchedulerConfig = undefined;
+    c_abi.qb_scheduler_config_default(&cfg);
+    cfg.bytes_per_page = 1024;
+    cfg.state_kinds = .attention_only;
+    const c_sched = c_abi.qb_scheduler_create(&cfg) orelse return error.TestUnexpectedResult;
+    defer c_abi.qb_scheduler_destroy(c_sched);
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_set_ready_places(c_sched, 64));
+    try std.testing.expectEqual(c_abi.QB_ERR_INVALID_ARG, c_abi.qb_scheduler_set_ready_places(c_sched, 65));
+    try std.testing.expect(std.mem.span(c_abi.qb_last_error()).len > 0);
+}
+
+test "quickbatch.scheduler: a create without memory gives everything back" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(a: std.mem.Allocator) !void {
+            var ledger = try qc.Ledger.init(a, .{ .max_slots = 2, .num_pages = 4, .page_size = 4, .bytes_per_page = 1024, .state_kinds = .attention_only });
+            defer ledger.deinit();
+            const cfg: qb.SchedulerConfig = .{ .max_batch_size = 2, .total_kv_pages = 4, .page_size = 4, .bytes_per_page = 1024, .state_kinds = .attention_only };
+            var sched = qb.Scheduler.initWithLedger(a, cfg, &ledger) catch |err| {
+                try std.testing.expect(!ledger.has_scheduler);
+                return err;
+            };
+            sched.deinit();
+            var own = try qb.Scheduler.init(a, cfg);
+            own.deinit();
+        }
+    }.run, .{});
 }
 
 /// A scheduler with 4 pages and 2 slots on a shared ledger. Request 1 is done, and its prompt of 2 pages is cached.

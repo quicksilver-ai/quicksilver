@@ -1525,7 +1525,7 @@ test "S4 vocab-bound: validateResolvedAgainstVocab refuses resolved top_k above 
     }
 }
 
-test "S4 probe-options: resolveProjectBackend forwards probe_options (overlay_path and home ~/.quickdevice/device.yaml)" {
+test "S4 probe-options: resolveProjectBackend forwards probe_options (env_file and home ~/.quickdevice/device.yaml)" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1559,7 +1559,7 @@ test "S4 probe-options: resolveProjectBackend forwards probe_options (overlay_pa
     const overlay_path = try tmp.dir.realPathFileAlloc(io, "env-overlay.yaml", gpa);
     defer gpa.free(overlay_path);
 
-    // 1. QUICKDEVICE_FILE (`overlay_path`) is applied through resolveProjectBackend -> resolveDevice.
+    // 1. QUICKDEVICE_FILE (`env_file`) is applied through resolveProjectBackend -> resolveDevice.
     {
         var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
             .project_dir = proj_dir,
@@ -1567,9 +1567,7 @@ test "S4 probe-options: resolveProjectBackend forwards probe_options (overlay_pa
             .explicit_endpoint = "cpu",
             .probe_options = .{
                 .query_metal = false,
-                .load_overlays = true,
-                .home = home_dir,
-                .overlay_path = overlay_path,
+                .overlays = .{ .home = home_dir, .env_file = overlay_path },
             },
         });
         defer res.deinit(gpa);
@@ -1577,7 +1575,7 @@ test "S4 probe-options: resolveProjectBackend forwards probe_options (overlay_pa
         try std.testing.expectEqual(.environment, res.resolution.profile.provenance.memory_bandwidth_gbs);
     }
 
-    // 2. `~/.quickdevice/device.yaml` (`home`) is applied when `overlay_path` is unset.
+    // 2. `~/.quickdevice/device.yaml` (`home`) is applied when `env_file` is unset.
     {
         var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
             .project_dir = proj_dir,
@@ -1585,9 +1583,7 @@ test "S4 probe-options: resolveProjectBackend forwards probe_options (overlay_pa
             .explicit_endpoint = "cpu",
             .probe_options = .{
                 .query_metal = false,
-                .load_overlays = true,
-                .home = home_dir,
-                .overlay_path = null,
+                .overlays = .{ .home = home_dir, .env_file = null },
             },
         });
         defer res.deinit(gpa);
@@ -1595,7 +1591,7 @@ test "S4 probe-options: resolveProjectBackend forwards probe_options (overlay_pa
         try std.testing.expectEqual(.user, res.resolution.profile.provenance.memory_bandwidth_gbs);
     }
 
-    // 3. Retry after BackendChoiceNeeded + picker ALSO forwards `probe_options` (`overlay_path`).
+    // 3. Retry after BackendChoiceNeeded + picker ALSO forwards `probe_options` (`env_file`).
     {
         const RetryHook = struct {
             const ChoiceElem = std.meta.Elem(@FieldType(qd.BackendChoicePrompt, "choices"));
@@ -1636,9 +1632,7 @@ test "S4 probe-options: resolveProjectBackend forwards probe_options (overlay_pa
             .home_dir = home_dir,
             .probe_options = .{
                 .query_metal = false,
-                .load_overlays = true,
-                .home = home_dir,
-                .overlay_path = overlay_path,
+                .overlays = .{ .home = home_dir, .env_file = overlay_path },
             },
             .picker = .{
                 .reader = &in_r,

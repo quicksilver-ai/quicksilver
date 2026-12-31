@@ -29,6 +29,7 @@ const std = @import("std");
 const lifecycle = @import("qslifecycle");
 const restore_point = @import("restore_point.zig");
 const StateHandles = @import("state_handles.zig").StateHandles;
+const Ledger = @import("ledger.zig").Ledger;
 
 const Allocator = std.mem.Allocator;
 pub const Handle = lifecycle.Handle;
@@ -165,6 +166,20 @@ pub const RadixPrefixCache = struct {
         state_kinds: StateKinds,
     ) Error!RadixPrefixCache {
         return initWithConfig(allocator, page_size, bytes_per_page, 0, state_kinds);
+    }
+
+    /// A cache for the pages of `ledger`. It cannot hold more pages than the ledger has, and `Ledger.init` checked that
+    /// the bytes of all of them fit into u64. So a page can be as large as the ledger allows.
+    pub fn initForLedger(allocator: Allocator, ledger: *Ledger, max_bytes: u64) RadixPrefixCache {
+        const cfg = ledger.config();
+        return .{
+            .allocator = allocator,
+            .page_size = cfg.page_size,
+            .bytes_per_page = cfg.bytes_per_page,
+            .max_bytes = max_bytes,
+            .state_kinds = cfg.state_kinds,
+            .state_handles = &ledger.state_handles,
+        };
     }
 
     pub fn initWithConfig(

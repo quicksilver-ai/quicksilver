@@ -34,7 +34,7 @@ pub const OPTIONS = [_]Option{
     .{ .flag = "--defaults", .value = "<json>", .recipe = true, .text = "Sampling defaults JSON object (beats recipe)" },
     .{ .flag = "--recipe", .value = "<name>", .recipe = true, .text = "Force a named serving recipe (or set QSRV_RECIPE)" },
     .{ .flag = "--variant", .value = "<name>", .recipe = true, .text = "Select a @<variant> serving recipe" },
-    .{ .flag = "--max-connections", .value = "<u32>", .bench = false, .text = std.fmt.comptimePrint("Max concurrent HTTP connections (default: {d})", .{http_server.DEFAULT_MAX_CONNECTIONS}) },
+    .{ .flag = "--max-connections", .value = "<u32>", .bench = false, .text = std.fmt.comptimePrint("Max concurrent HTTP connections (default: at least {d}, or max_concurrent + {d}, clamped to RLIMIT_NOFILE)", .{ http_server.DEFAULT_MAX_CONNECTIONS, http_server.DEFAULT_CONNECTION_HEADROOM }) },
     .{ .flag = "--max-body-bytes", .value = "<usize>", .text = std.fmt.comptimePrint("Max HTTP request body bytes (default: {d})", .{http_server.DEFAULT_MAX_BODY_BYTES}) },
     .{ .flag = "--chat-template", .value = "<path>", .text = "Optional Jinja chat template file override" },
     .{ .flag = "--chat-template-variant", .value = "<n>", .text = "Optional named chat template variant (e.g. tool_use)" },
@@ -184,6 +184,7 @@ pub const CliArgs = struct {
     recipe: ?[]const u8 = null,
     variant: ?[]const u8 = null,
     max_connections: u32 = http_server.DEFAULT_MAX_CONNECTIONS,
+    max_connections_set: bool = false,
     max_body_bytes: usize = http_server.DEFAULT_MAX_BODY_BYTES,
     chat_template_path: ?[]const u8 = null,
     chat_template_variant: ?[]const u8 = null,
@@ -702,6 +703,7 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
             const n = std.fmt.parseInt(u32, next_val, 10) catch return error.InvalidValue;
             if (n == 0) return error.InvalidValue;
             out.serve.max_connections = n;
+            out.serve.max_connections_set = true;
         } else if (std.mem.eql(u8, arg, "--max-body-bytes")) {
             if (seen_max_body) return error.DuplicateFlag;
             seen_max_body = true;

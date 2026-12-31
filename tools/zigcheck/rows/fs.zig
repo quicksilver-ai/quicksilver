@@ -2697,6 +2697,20 @@ pub const rows = [_]Row{
                 .remover = "none: network socket transport",
             },
             .{
+                .site = .{ .path = "packages/quickserve/src/http_server.zig", .decl = "raiseNofileForConnections" },
+                .name = "std.posix.getrlimit",
+                .count = 2,
+                .reason = "read process RLIMIT_NOFILE before/after raising soft limit to size default --max-connections",
+                .remover = "none: process fd limit query",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/http_server.zig", .decl = "raiseNofileForConnections" },
+                .name = "std.posix.setrlimit",
+                .count = 2,
+                .reason = "raise process soft RLIMIT_NOFILE within existing hard limit for high-concurrency HTTP sockets",
+                .remover = "none: process fd limit adjustment",
+            },
+            .{
                 .site = .{ .path = "packages/quickserve/src/browser_guard.zig", .decl = "parseStrictIpv4" },
                 .name = "std.Io.net.IpAddress.parse",
                 .count = 1,

@@ -450,7 +450,7 @@ pub fn loadDeviceProfileFile(
         .provided = provided,
         .probe_options = .{
             .query_metal = (builtin.os.tag == .macos),
-            .load_overlays = false,
+            .overlays = null,
         },
     }, &choice) catch |err| switch (err) {
         error.BackendChoiceNeeded, error.UnsupportedEndpoint, error.InvalidEndpoint, error.NoUsableBackend, error.UnknownDeviceId => {
@@ -648,8 +648,8 @@ pub fn resolveDeclarationWithEnvAlloc(
     const catalog_id: ?[]const u8 = if (decl.device == .id) decl.device.id else null;
     const probe_opts: quickdevice.ProbeOptions = .{
         .query_metal = (builtin.os.tag == .macos),
-        .load_overlays = (catalog_id == null),
-        .home = home_dir,
+        // `qpk` takes a device file from `--device` or `QPK_DEVICE`, not from the environment overlay.
+        .overlays = if (catalog_id == null) .{ .home = home_dir, .env_file = null } else null,
     };
     const base_opts: quickdevice.ResolveOptions = .{
         .explicit_endpoint = decl.endpoint,

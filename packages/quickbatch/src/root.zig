@@ -2,7 +2,7 @@
 
 //! `quickbatch` — Production Continuous Batching Scheduler & Slot Pool.
 //!
-//! Standalone serving scheduler package with zero GPU/runtime dependencies and a pinned C ABI v5
+//! Standalone serving scheduler package with zero GPU/runtime dependencies and a pinned C ABI v7
 //! (`include/quickbatch.h`) backed by `qslifecycle` (`Handle` / `SlotTable`), `quickcache`
 //! (`Ledger` / `RadixPrefixCache` / `restorePoint` / `StateKinds`), and `cabi_error`:
 //! - `slot_pool`: strict `free -> prefilling -> decoding -> finishing -> free` slot lifecycle
