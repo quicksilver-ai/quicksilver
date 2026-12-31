@@ -1377,7 +1377,7 @@ test "a stop signal to qpk ends the program of every kind of row, and a time lim
 
         /// Waits for a file that a script writes in one step, and takes it away.
         fn take(a: Allocator, io_: std.Io, dir: std.Io.Dir, name: []const u8) ![]u8 {
-            for (0..1000) |_| {
+            for (0..6000) |_| {
                 const text = dir.readFileAlloc(io_, name, a, .limited(64)) catch {
                     try std.Io.sleep(io_, .fromMilliseconds(10), .awake);
                     continue;
@@ -1389,12 +1389,19 @@ test "a stop signal to qpk ends the program of every kind of row, and a time lim
             return error.ToolNeverStarted;
         }
 
+        fn waitFor(io_: std.Io, dir: std.Io.Dir, name: []const u8) !void {
+            for (0..6000) |_| {
+                if (dir.access(io_, name, .{})) |_| return else |_| try std.Io.sleep(io_, .fromMilliseconds(10), .awake);
+            }
+            return error.ToolNeverStarted;
+        }
+
         fn expectGone(io_: std.Io, pids: []const u8) !void {
             var left: usize = 0;
             var numbers = std.mem.tokenizeAny(u8, pids, " \n");
             while (numbers.next()) |number| {
                 const pid = try std.fmt.parseInt(std.posix.pid_t, number, 10);
-                for (0..50) |_| {
+                for (0..1000) |_| {
                     if (std.posix.errno(std.posix.system.kill(pid, .CONT)) == .SRCH) break;
                     try std.Io.sleep(io_, .fromMilliseconds(10), .awake);
                 } else {
@@ -1487,15 +1494,28 @@ test "a stop signal to qpk ends the program of every kind of row, and a time lim
     try Row.expectEndedByTerm(try Row.wait(held, 0));
 
     // A git that gets no data and does not listen is killed with its helper.
-    const deaf = try std.mem.replaceOwned(u8, alloc, script, "#!/bin/sh\n", "#!/bin/sh\ntrap '' TERM\n");
+    const deaf = try std.fmt.allocPrint(alloc, "#!/bin/sh\ntrap '' TERM\n{s}echo x >> '{s}/runs'\nwait\n", .{
+        script["#!/bin/sh\n".len .. script.len - "wait\n".len], root,
+    });
     defer alloc.free(deaf);
     try writeExecScript(bin, io, "git", deaf);
-    try std.testing.expectError(tools.Error.Stalled, tools.run(alloc, io, .git_untrusted_fetch, .{
-        .git_dir = root,
-        .git_args = &.{ "fetch", "origin" },
-        .env_lookup = env,
-        .test_stall_ms = 500,
-    }));
+    // Its last line before `wait` starts the limit.
+    try tmp.dir.writeFile(io, .{ .sub_path = "runs", .data = "" });
+    var git: SteppedGit = .{ .tmp = &tmp, .io = io };
+    {
+        const follower = try std.Thread.spawn(.{}, SteppedGit.follow, .{&git});
+        defer {
+            git.stop.store(true, .release);
+            follower.join();
+        }
+        try std.testing.expectError(tools.Error.Stalled, tools.run(alloc, io, .git_untrusted_fetch, .{
+            .git_dir = root,
+            .git_args = &.{ "fetch", "origin" },
+            .env_lookup = env,
+            .test_stall_ms = 500,
+            .test_stall_gate = &git.started,
+        }));
+    }
     const deaf_pids = try Row.take(alloc, io, tmp.dir, "pids");
     defer alloc.free(deaf_pids);
     try Row.expectGone(io, deaf_pids);
@@ -1510,28 +1530,33 @@ test "a stop signal to qpk ends the program of every kind of row, and a time lim
     try writeExecScript(silent, io, "git", quiet);
     const silent_path = try std.fmt.allocPrint(alloc, "{s}/silent:/usr/bin:/bin", .{root});
     defer alloc.free(silent_path);
+    // Shared with the process below: its limit counts only after it has stopped.
+    const shared = try std.posix.mmap(null, std.heap.page_size_min, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(shared);
+    const limit_counts: *std.atomic.Value(u32) = @ptrCast(shared.ptr);
     const paused = try Row.start(alloc, io, .git_untrusted_fetch, .{
         .git_dir = root,
         .git_args = &.{ "fetch", "origin" },
         .env_lookup = .{ .path_override = silent_path },
         .test_stall_ms = 4500,
+        .test_stall_gate = limit_counts,
     });
-    for (0..1000) |_| {
-        if (tmp.dir.access(io, "quiet-runs", .{})) |_| break else |_| try std.Io.sleep(io, .fromMilliseconds(10), .awake);
-    }
+    try Row.waitFor(io, tmp.dir, "quiet-runs");
     _ = std.posix.system.kill(paused, .STOP);
+    try std.testing.expect(std.posix.W.IFSTOPPED(try Row.wait(paused, std.posix.W.UNTRACED)));
+    limit_counts.store(1, .release);
 
-    const short = try std.fmt.allocPrint(alloc, "#!/bin/sh\ntouch '{s}/started'\nsleep 1\n", .{root});
+    // The first output starts the limit.
+    const short = try std.fmt.allocPrint(alloc, "#!/bin/sh\necho x\ntouch '{s}/started'\nsleep 1\n", .{root});
     defer alloc.free(short);
     try writeExecScript(bin, io, "git", short);
     const pid = try Row.start(alloc, io, .git_untrusted_meta, .{
         .git_args = &.{"status"},
         .env_lookup = env,
         .test_deadline_ms = 4000,
+        .test_deadline_after_stdout = true,
     });
-    for (0..1000) |_| {
-        if (tmp.dir.access(io, "started", .{})) |_| break else |_| try std.Io.sleep(io, .fromMilliseconds(10), .awake);
-    }
+    try Row.waitFor(io, tmp.dir, "started");
     _ = std.posix.system.kill(pid, .TSTP);
     const stopped = try Row.wait(pid, std.posix.W.UNTRACED);
     try std.testing.expect(std.posix.W.IFSTOPPED(stopped));
