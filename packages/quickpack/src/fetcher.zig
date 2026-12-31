@@ -98,6 +98,7 @@ pub const FetchError = error{
     StoreMiss,
     InvalidReceipt,
     ResolutionDrift,
+    NoSpace,
     IoFailed,
     OutOfMemory,
 };
@@ -107,7 +108,8 @@ fn mapGlobalStoreErr(err: global_store.Error) FetchError {
         error.OutOfMemory => FetchError.OutOfMemory,
         error.PathEscape => FetchError.PathEscape,
         error.StoreCorrupted => FetchError.StoreCorrupted,
-        error.InvalidHome, error.ReadOnlyStore, error.NoSpace, error.AccessDenied, error.IoFailed => FetchError.IoFailed,
+        error.NoSpace => FetchError.NoSpace,
+        error.InvalidHome, error.ReadOnlyStore, error.AccessDenied, error.IoFailed => FetchError.IoFailed,
     };
 }
 
@@ -1564,6 +1566,7 @@ fn hashMapFsErr(err: fsopen.Error) FetchError {
     return switch (err) {
         fsopen.Error.OutOfMemory => FetchError.OutOfMemory,
         fsopen.Error.IsSymlink, fsopen.Error.NotDir, fsopen.Error.PathEscape, fsopen.Error.NotRegular, fsopen.Error.Changed => FetchError.PathEscape,
+        fsopen.Error.NoSpace => FetchError.NoSpace,
         else => FetchError.IoFailed,
     };
 }
@@ -2883,6 +2886,15 @@ const LockIdentity = struct {
         };
     }
 };
+
+/// What `detectAndSynthesize` made the files of `dep` from. Null if it did not, or if anything else also
+/// changed them: patches or an adapter of the project, or the rest of a closure.
+fn originOf(dep: *const manifest.DepSpec, source_sha256: *const [64]u8, adapter_kind: ?[]const u8) ?global_store.Origin {
+    const kind = adapter_kind orelse return null;
+    if (dep.patches.items.len > 0 or dep.effectiveAdapter() != .none) return null;
+    if (std.mem.eql(u8, kind, adapter.AdapterKind.monorepo_closure.asString())) return null;
+    return .{ .source_sha256 = source_sha256, .adapter = kind, .package = dep.name };
+}
 
 /// The package folder of a git source whose `files:` also list what its build reads from the same
 /// commit. Such a tree keeps the folders of the repository. Null for every other source, and when
@@ -5125,8 +5137,9 @@ pub fn installDepWithOptions(
 
     // Pre-fetch shared-store source hit (#1272, #1398):
     // - On normal installs: for pinned remote dependencies with no local patches or explicit
-    //   adapter overlay (`locked_src == locked_prep`), reuse `store/src/<prepared_sha256>`
-    //   directly via handle-based CoW clone without touching the network.
+    //   adapter overlay, reuse `store/src/<prepared_sha256>` directly via handle-based CoW clone
+    //   without touching the network, if `locked_src == locked_prep` or the record of the store
+    //   says that this source and adapter gave the tree (`global_store.Origin`).
     // - On `--offline` installs: `resolution.preflight` has already verified the lock section
     //   fingerprint and all locked patch files, so `store/src/<prepared_sha256>` holds the
     //   exact verified prepared tree for any source kind (including patched/adapted/path deps).
@@ -5170,18 +5183,27 @@ pub fn installDepWithOptions(
                     options.locked_tag != null and
                     options.locked_archive_kind != .source and
                     api_enabled;
+                const online_ok = mayServe(facts, need) != .not_signed and
+                    !may_use_prebuilt and
+                    dep.source != .path and
+                    !options.allow_update and
+                    !archive_mode_changed and
+                    !has_local_mutations;
+                // Set if qpk made the locked tree with an adapter. The tree then proves only the prepared
+                // digest of the lock, and the record of the store must confirm the rest.
+                const adapted_from = originOf(dep, &locked_src, options.lockedAdapter());
                 const eligible = if (options.offline)
                     true // Offline never resolves, so the lock names the commit and the digest.
-                else
-                    (mayServe(facts, need) != .not_signed and
-                        !may_use_prebuilt and
-                        std.mem.eql(u8, &locked_src, &locked_prep) and
-                        options.lockedAdapter() == null and
-                        dep.source != .path and
-                        !options.allow_update and
-                        !archive_mode_changed and
-                        dep.patches.items.len == 0 and
-                        dep.effectiveAdapter() == .none);
+                else if (!online_ok)
+                    false
+                else if (adapted_from) |*origin| switch (try gs.srcOrigin(&locked_prep, origin)) {
+                    .same => true,
+                    .no_entry => false,
+                    .unknown => blk_unknown: {
+                        std.debug.print("qpk: the shared store does not say that its copy of '{s}' comes from this source; downloading it again\n", .{options.store_name orelse dep.name});
+                        break :blk_unknown false;
+                    },
+                } else std.mem.eql(u8, &locked_src, &locked_prep) and options.lockedAdapter() == null;
                 if (eligible) {
                     try deleteRelTreeFsopen(allocator, install_rel);
                     var pdir_dst = store.Dir.openPath(allocator, parentDirOf(install_rel)) catch |err| return hashMapErr(err);
@@ -5201,13 +5223,14 @@ pub fn installDepWithOptions(
                                 return FetchError.IoFailed;
                             }
                             cloned_from_src_store = true;
-                            cloned_prepared_tree = options.offline;
+                            cloned_prepared_tree = options.offline or adapted_from != null;
                             if (options.clone_mode_reported) |slot| {
                                 if (slot.* == null) slot.* = h.clone_mode;
                             }
                             // Offline materialization trusts the lock's source digest (same trust boundary
                             // as warm replay: the shared store holds the prepared tree, verified above).
-                            computed_pre_digest = if (options.offline) locked_src else cloned_digest;
+                            // Online, the record of the store has confirmed it.
+                            computed_pre_digest = if (cloned_prepared_tree) locked_src else cloned_digest;
                             resolved = try depNormalizedLocationAlloc(allocator, dep);
                             if (eff_commit) |c| resolved_commit = try lowerHexAlloc(allocator, c);
                             if (options.locked_tag) |lt| resolved_tag = try allocator.dupe(u8, lt);
@@ -6083,11 +6106,14 @@ pub fn installDepWithOptions(
             var keep_src_tmp = false;
             defer if (!keep_src_tmp) fsopen.deleteRelTreeBestEffort(allocator, src_tmp);
             var src_tmp_dir = store.Dir.openPath(allocator, src_tmp) catch |err| return hashMapErr(err);
-            const src_lookup = gs.cloneOrDropDamaged(.src, &prepared, &prepared, src_tmp_dir.fd, options.store_name orelse dep.name, options.offline) catch |err| {
-                src_tmp_dir.close();
-                return mapGlobalStoreErr(err);
-            };
-            src_tmp_dir.close();
+            defer src_tmp_dir.close();
+            const origin = originOf(dep, &pre_digest, resolved_adapter);
+            const has_origin = if (origin) |*o| try gs.srcOrigin(&prepared, o) == .same else true;
+            // This install has fetched the source, so it can store the tree with its record.
+            const src_lookup: global_store.LookupOutcome = if (has_origin)
+                gs.cloneOrDropDamaged(.src, &prepared, &prepared, src_tmp_dir.fd, options.store_name orelse dep.name, options.offline) catch |err| return mapGlobalStoreErr(err)
+            else
+                .miss;
             switch (src_lookup) {
                 .hit => |h| {
                     if (options.clone_mode_reported) |slot| {
@@ -6099,7 +6125,7 @@ pub fn installDepWithOptions(
                 .miss => {
                     var prep_dir = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
                     defer prep_dir.close();
-                    const pub_out = gs.tryPublishSrc(&prepared, prep_dir.fd, options.store_name orelse dep.name) catch |err| return mapGlobalStoreErr(err);
+                    const pub_out = gs.tryPublishSrc(&prepared, prep_dir.fd, options.store_name orelse dep.name, if (origin) |*o| o else null) catch |err| return mapGlobalStoreErr(err);
                     switch (pub_out) {
                         .published => {},
                         .blocked => |sb| {
@@ -8567,11 +8593,13 @@ const GraphResolver = struct {
 
             cwd.createDirPath(self.io, parent_dir) catch return FetchError.IoFailed;
             try deleteRelTreeFsopen(a, dst_dir);
-            try tools.runVoid(a, self.io, .copy_fs, .{
-                .copy_mode = .recursive_no_deref,
-                .copy_src = src_dir,
-                .copy_dst = dst_dir,
-            });
+            var src = store.Dir.openPath(a, src_dir) catch |err| return hashMapErr(err);
+            defer src.close();
+            var parent = store.Dir.openPath(a, parent_dir) catch |err| return hashMapErr(err);
+            defer parent.close();
+            var dst = fsopen.createAndOpenDirAt(a, parent.fd, std.fs.path.basename(dst_dir), 0o755) catch |err| return hashMapFsErr(err);
+            defer dst.close();
+            _ = fsopen.cloneOrCopyTreeAt(a, src.fd, dst.fd, .{ .preserve_relative_symlinks = true, .mode_use = .digest }) catch |err| return hashMapFsErr(err);
             if (self.options.stage_receipt) |dst_rec| {
                 if (self.walk_cache_receipt) |*wrec| {
                     if (wrec.find(node.kind, &slot_key_hex_arr)) |re| {
@@ -10679,18 +10707,14 @@ fn pruneWeight(a: Allocator, lf: *manifest.Lockfile, project: []const u8, weight
 
 /// Copies the live `.quickpack/` store into `stage` using native CoW cloning (`clonefile`/`FICLONE`)
 /// for package directories while preserving any top-level `runtime` symlink and optionally skipping
-/// `weights/<skip_weight>` so multi-GiB weight installs/uninstalls avoid full byte copies.
+/// `weights/<skip_weight>`, so that a change of one package needs no space for the bytes of the others.
 fn cloneStoreToStage(
     a: Allocator,
     io: std.Io,
     dst_stage: []const u8,
     skip_weight: ?[]const u8,
 ) !void {
-    var dst_dir = fsopen.makeDirBeneath(a, fsopen.CWD, dst_stage, .{ .source = .project, .max_bytes = 0 }) catch |err| switch (err) {
-        fsopen.Error.OutOfMemory => return error.OutOfMemory,
-        fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
-        else => return error.IoFailed,
-    };
+    var dst_dir = fsopen.makeDirBeneath(a, fsopen.CWD, dst_stage, .{ .source = .project, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
     defer dst_dir.close();
 
     var opened_live = try store.Store.openOptional(a, ".", .live);
@@ -10730,11 +10754,7 @@ fn cloneStoreToStage(
                     else => return error.IoFailed,
                 };
                 defer sub_src.close();
-                var sub_dst = fsopen.createAndOpenDirAt(a, dst_dir.fd, ent.name, 0o755) catch |err| switch (err) {
-                    fsopen.Error.OutOfMemory => return error.OutOfMemory,
-                    fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
-                    else => return error.IoFailed,
-                };
+                var sub_dst = fsopen.createAndOpenDirAt(a, dst_dir.fd, ent.name, 0o755) catch |err| return hashMapFsErr(err);
                 defer sub_dst.close();
                 if (skip_weight != null and std.mem.eql(u8, ent.name, manifest.DepKind.weight.sectionPrefix())) {
                     var wit = fsopen.iterate(a, sub_src.fd) catch |err| switch (err) {
@@ -10754,17 +10774,9 @@ fn cloneStoreToStage(
                                 else => return error.IoFailed,
                             };
                             defer w_src.close();
-                            var w_dst = fsopen.createAndOpenDirAt(a, sub_dst.fd, went.name, 0o755) catch |err| switch (err) {
-                                fsopen.Error.OutOfMemory => return error.OutOfMemory,
-                                fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
-                                else => return error.IoFailed,
-                            };
+                            var w_dst = fsopen.createAndOpenDirAt(a, sub_dst.fd, went.name, 0o755) catch |err| return hashMapFsErr(err);
                             defer w_dst.close();
-                            _ = fsopen.cloneOrCopyTreeAt(a, w_src.fd, w_dst.fd, .{ .preserve_relative_symlinks = true }) catch |err| switch (err) {
-                                fsopen.Error.OutOfMemory => return error.OutOfMemory,
-                                fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
-                                else => return error.IoFailed,
-                            };
+                            _ = fsopen.cloneOrCopyTreeAt(a, w_src.fd, w_dst.fd, .{ .preserve_relative_symlinks = true, .mode_use = .digest }) catch |err| return hashMapFsErr(err);
                         } else {
                             const src_p = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ live_st.root_path, ent.name, went.name });
                             defer a.free(src_p);
@@ -10778,11 +10790,7 @@ fn cloneStoreToStage(
                         }
                     }
                 } else {
-                    _ = fsopen.cloneOrCopyTreeAt(a, sub_src.fd, sub_dst.fd, .{ .preserve_relative_symlinks = true }) catch |err| switch (err) {
-                        fsopen.Error.OutOfMemory => return error.OutOfMemory,
-                        fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
-                        else => return error.IoFailed,
-                    };
+                    _ = fsopen.cloneOrCopyTreeAt(a, sub_src.fd, sub_dst.fd, .{ .preserve_relative_symlinks = true, .mode_use = .digest }) catch |err| return hashMapFsErr(err);
                 }
             },
             else => {},
@@ -11269,15 +11277,7 @@ pub fn installTransactional(
     var stage_receipt = receipt_mod.Receipt.init(allocator);
     defer stage_receipt.deinit();
     if (is_partial or ((options.remove_root != null or is_weight_remove) and !use_clean_remove)) {
-        if (is_weight_install or is_weight_remove) {
-            try cloneStoreToStage(a, io, stage, options.remove_weight);
-        } else {
-            try tools.runVoid(a, io, .copy_fs, .{
-                .copy_mode = .recursive_no_deref,
-                .copy_src = manifest.STORE_DIR,
-                .copy_dst = stage,
-            });
-        }
+        try cloneStoreToStage(a, io, stage, options.remove_weight);
         // Preserve existing per-generation receipt entries for unvisited built packages.
         var opened_live_rec = try store.Store.openOptional(a, ".", .live);
         defer opened_live_rec.deinit(a);

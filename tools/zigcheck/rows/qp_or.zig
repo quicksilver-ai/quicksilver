@@ -1188,6 +1188,20 @@ pub const rows = [_]Row{
                 .remover = "none: single owner of damaged store entries",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/global_store.zig", .decl = "GlobalStore.srcOrigin" },
+                .name = "catch",
+                .count = 1,
+                .reason = "#2287: a record that cannot be read confirms nothing, so the package is downloaded again; OutOfMemory propagates",
+                .remover = "none: a record only saves a download",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/global_store.zig", .decl = "GlobalStore.hasOrigin" },
+                .name = "catch",
+                .count = 1,
+                .reason = "#2287: a record that cannot be read confirms nothing, so the package is downloaded again; OutOfMemory propagates",
+                .remover = "none: a record only saves a download",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/global_store.zig", .decl = "GlobalStore.openOptionalOnStorageBlock" },
                 .name = "catch",
                 .count = 1,

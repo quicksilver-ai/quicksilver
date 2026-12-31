@@ -1159,6 +1159,38 @@ test "fsopen: treeMode gives a stored tree the digest of the copy that was store
     try std.testing.expectEqual(@as(u32, 0o555), tm(0o775, true, .stored));
 }
 
+test "fsopen: a tree copy with the modes of the digest keeps read-only files and folders" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+    var root_dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+    try tmp.dir.createDirPath(io, "src/locked");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/locked/data", .data = "x" });
+    const modes = [_]struct { [:0]const u8, u32 }{ .{ "locked/data", 0o444 }, .{ "locked", 0o555 } };
+    var src = try fsopen.openDirBeneath(a, root_dir.fd, "src");
+    defer src.close();
+    for (modes) |m| try fsopen.chmodAtZ(src.fd, m[0], m[1]);
+    defer fsopen.chmodTreeWritableAt(a, src.fd) catch {};
+
+    for ([_]bool{ false, true }) |force_copy| {
+        for ([_]fsopen.TreeModeUse{ .digest, .copy }) |use| {
+            var dst = try fsopen.createAndOpenDirAt(a, root_dir.fd, "dst", 0o755);
+            defer dst.close();
+            _ = try fsopen.cloneOrCopyTreeAt(a, src.fd, dst.fd, .{ .force_copy_fallback = force_copy, .mode_use = use });
+            for (modes) |m| {
+                const st = try fsopen.statNoFollow(a, dst.fd, m[0]);
+                try std.testing.expectEqual(fsopen.treeMode(m[1], st.kind == .directory, use), st.mode & 0o7777);
+            }
+            try fsopen.chmodTreeWritableAt(a, dst.fd);
+            try std.testing.expect(try fsopen.removeTreeAt(a, root_dir.fd, "dst"));
+        }
+    }
+}
+
 test "fsopen: tree walkers accept names with two dots inside and refuse a backslash" {
     const a = std.testing.allocator;
     const io = std.testing.io;

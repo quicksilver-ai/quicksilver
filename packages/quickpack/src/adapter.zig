@@ -26,6 +26,9 @@ const Allocator = std.mem.Allocator;
 
 pub const adapter_max_bytes: usize = 2 * 1024 * 1024;
 pub const ADAPTER_SCHEMA_VERSION: u32 = 1;
+/// Raise it when `detectAndSynthesize` writes another file for the same source. The shared store then
+/// does not reuse what an older one wrote.
+pub const ADAPTER_REVISION: u32 = 1;
 
 const ADAPTER_KEYS = [_][]const u8{
     "schema",
@@ -1601,6 +1604,43 @@ pub fn writeStandaloneManifest(allocator: Allocator, pkg_dir: []const u8, yaml: 
     var d = try fsopen.openDir(allocator, fsopen.CWD, clean_dir, .{ .source = .typed, .max_bytes = 0 });
     defer d.close();
     return fsopen.createNewFile(allocator, d.fd, manifest.MANIFEST_FILE, yaml);
+}
+
+test "ADAPTER_REVISION: a change of what an adapter writes needs a new revision" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    // One marker file for each adapter. If a digest changes, raise ADAPTER_REVISION and write the new one here.
+    var all = std.crypto.hash.sha2.Sha256.init(.{});
+    for ([_]struct { AdapterKind, []const []const u8 }{
+        .{ .raw_asset, &.{"table.bin"} },
+        .{ .hf_model, &.{ "config.json", "tokenizer.json" } },
+        .{ .cargo, &.{"Cargo.toml"} },
+        .{ .cmake, &.{"CMakeLists.txt"} },
+        .{ .zig_pkg, &.{"build.zig"} },
+        .{ .make, &.{"Makefile"} },
+    }) |case| {
+        const name = case[0].asString();
+        try tmp.dir.createDirPath(io, name);
+        for (case[1]) |file| {
+            const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ name, file });
+            defer a.free(path);
+            try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "\n" });
+        }
+        const dir = try std.fmt.allocPrint(a, "{s}/{s}", .{ root, name });
+        defer a.free(dir);
+        var adapted = try detectAndSynthesize(a, io, dir, "pkg", .lib, null);
+        defer adapted.deinit(a);
+        try std.testing.expectEqual(case[0], adapted.kind);
+        all.update(adapted.synthesized_yaml.?);
+    }
+    var digest: [32]u8 = undefined;
+    all.final(&digest);
+    try std.testing.expectEqual(@as(u32, 1), ADAPTER_REVISION);
+    try std.testing.expectEqualStrings("a68d33d5d73df8622cb4e33f9474dec59d3bcfa4583851cb4097c25d04e6f84a", &std.fmt.bytesToHex(digest, .lower));
 }
 
 test "external adapter rejects device recipes and malformed wrappers" {
