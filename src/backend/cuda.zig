@@ -412,6 +412,9 @@ fn streamCreate(p: H) Error!H {
     const completer = try Completer.start();
     retain(d);
     s.* = .{.d=d,.raw=raw,.completer=completer};
+    if (comptime builtin.is_test) {
+        if (d.driver == null) as(FakeDriver.FakeStream,raw).lock = &s.submit_mu;
+    }
     return s;
 }
 fn streamRelease(p: H) void { release(as(Stream,p)); }
@@ -1846,8 +1849,36 @@ const FakeDriver = struct {
         return false;
     }
     var token: u8 = 0;
-    var stream_tokens: [32]u8 = @splat(0);
-    var next_stream_id: std.atomic.Value(usize) = .init(0);
+    /// Closed, it holds every launch inside the driver.
+    var launch_gate: std.atomic.Value(bool) = .init(true);
+    var launches_entered: std.atomic.Value(u32) = .init(0);
+
+    /// What a stream handle of this driver points to.
+    const FakeStream = struct {
+        /// `Stream.submit_mu` of the stream behind the handle. Null for the streams of a graph capture.
+        lock: ?*std.c.pthread_mutex_t = null,
+
+        fn lockIsFree(st: *FakeStream) bool {
+            const mu = st.lock orelse return false;
+            if (std.c.pthread_mutex_trylock(mu) != .SUCCESS) return false;
+            _ = std.c.pthread_mutex_unlock(mu);
+            return true;
+        }
+        /// Another thread may hold the lock for the moment of a commit; the caller itself never lets go.
+        fn lockStaysHeld(st: *FakeStream) bool {
+            if (st.lock == null) return false;
+            for (0..1_000_000) |_| {
+                if (st.lockIsFree()) return false;
+                std.Thread.yield() catch {};
+            }
+            return true;
+        }
+    };
+    /// CUDA_ERROR_UNKNOWN: the backend broke the rule of `Stream.submit_mu`.
+    const lock_rule_broken: c_int = 999;
+    fn putsWorkOn(st: H) c_int {
+        return if (as(FakeStream, st).lockIsFree()) lock_rule_broken else 0;
+    }
     var event_tokens: [64]u8 = @splat(0);
     var next_event_id: std.atomic.Value(usize) = .init(0);
     var func_tokens: [32]u8 = @splat(0);
@@ -1883,7 +1914,7 @@ const FakeDriver = struct {
     var last_h2d_len: usize = 0;
     var event_query_status: c_int = 0;
 
-    const OpKind = enum { launch, launch_ex, event_record, stream_wait };
+    const OpKind = enum { launch, launch_ex, event_record, stream_wait, copy_in, copy_out, fill };
     const OpEntry = struct {
         kind: OpKind,
         stream: H,
@@ -1999,20 +2030,22 @@ const FakeDriver = struct {
         graph_uploads += 1;
         return 0;
     }
-    fn graphLaunch(_: H, _: H) callconv(.c) c_int { graph_launches += 1; return 0; }
+    fn graphLaunch(_: H, st: H) callconv(.c) c_int { graph_launches += 1; return putsWorkOn(st); }
     fn graphDestroy(_: H) callconv(.c) c_int { graph_destroys += 1; _ = graphs_live.fetchSub(1, .acq_rel); return 0; }
     fn graphExecDestroy(_: H) callconv(.c) c_int { _ = graph_execs_live.fetchSub(1, .acq_rel); return 0; }
-    fn memsetD8AsyncFake(addr: u64, val: u8, bytes: usize, _: H) callconv(.c) c_int {
+    fn memsetD8AsyncFake(addr: u64, val: u8, bytes: usize, st: H) callconv(.c) c_int {
         if (shouldInjectFault()) return 2;
         memset_calls += 1;
         last_memset_addr = addr;
         last_memset_val = val;
         last_memset_len = bytes;
-        return 0;
+        logOp(.{ .kind = .fill, .stream = st, .handle = &token });
+        return putsWorkOn(st);
     }
 
     fn reset() void {
-        next_stream_id.store(0, .release);
+        launch_gate.store(true, .release);
+        launches_entered.store(0, .release);
         next_event_id.store(0, .release);
         next_func_id = 0;
         param_sizes = &.{};
@@ -2083,26 +2116,38 @@ const FakeDriver = struct {
     fn ctxRelease(_: c_int) callconv(.c) c_int { _ = contexts_released.fetchAdd(1,.acq_rel); return 0; }
     fn newStream(out: *H,_: u32) callconv(.c) c_int {
         if (shouldInjectFault()) return 2;
-        const idx = next_stream_id.fetchAdd(1, .acq_rel) % stream_tokens.len;
-        out.* = &stream_tokens[idx];
+        const st = alloc.create(FakeStream) catch return 2;
+        st.* = .{};
+        out.* = st;
         _ = streams.fetchAdd(1,.acq_rel);
         return 0;
     }
-    fn freeStream(_: H) callconv(.c) c_int { _ = streams.fetchSub(1,.acq_rel); return 0; }
-    fn syncStream(_: H) callconv(.c) c_int { stream_syncs += 1; return 0; }
+    fn freeStream(st: H) callconv(.c) c_int {
+        alloc.destroy(as(FakeStream, st));
+        _ = streams.fetchSub(1,.acq_rel);
+        return 0;
+    }
+    fn syncStream(st: H) callconv(.c) c_int {
+        stream_syncs += 1;
+        return if (as(FakeStream, st).lockStaysHeld()) lock_rule_broken else 0;
+    }
     fn memGetInfoFake(free_out: *usize, total_out: *usize) callconv(.c) c_int {
         free_out.* = mem_free_bytes;
         total_out.* = mem_total_bytes;
         return 0;
     }
-    fn memcpyH2D(dst: u64, _: [*]const u8, len: usize, _: H) callconv(.c) c_int {
+    fn memcpyH2D(dst: u64, _: [*]const u8, len: usize, st: H) callconv(.c) c_int {
         if (shouldInjectFault()) return 2;
         h2d_calls += 1;
         last_h2d_addr = dst;
         last_h2d_len = len;
-        return 0;
+        logOp(.{ .kind = .copy_in, .stream = st, .handle = &token });
+        return putsWorkOn(st);
     }
-    fn memcpyD2H(_: [*]u8, _: u64, _: usize, _: H) callconv(.c) c_int { return 0; }
+    fn memcpyD2H(_: [*]u8, _: u64, _: usize, st: H) callconv(.c) c_int {
+        logOp(.{ .kind = .copy_out, .stream = st, .handle = &token });
+        return putsWorkOn(st);
+    }
     fn newEvent(out: *H,_: u32) callconv(.c) c_int {
         if (shouldInjectFault()) return 2;
         const idx = next_event_id.fetchAdd(1, .acq_rel) % event_tokens.len;
@@ -2114,12 +2159,12 @@ const FakeDriver = struct {
     fn record(ev: H, st: H) callconv(.c) c_int {
         event_records += 1;
         logOp(.{ .kind = .event_record, .stream = st, .handle = ev });
-        return 0;
+        return putsWorkOn(st);
     }
     fn streamWaitEvent(st: H, ev: H, _: u32) callconv(.c) c_int {
         stream_waits += 1;
         logOp(.{ .kind = .stream_wait, .stream = st, .handle = ev });
-        return 0;
+        return putsWorkOn(st);
     }
     fn queryEvent(_: H) callconv(.c) c_int { return event_query_status; }
     fn syncEvent(_: H) callconv(.c) c_int {
@@ -2137,8 +2182,14 @@ const FakeDriver = struct {
         var entry: OpEntry = .{ .kind = .launch, .stream = st, .handle = func, .pdl = 0 };
         recordParams(&entry, params);
         logOp(entry);
+        return finishLaunch(st);
+    }
+    fn finishLaunch(st: H) c_int {
+        _ = launches_entered.fetchAdd(1, .acq_rel);
+        while (!launch_gate.load(.acquire)) std.Thread.yield() catch {};
         if (fail_launch_on_call != 0 and launches + launches_ex == fail_launch_on_call) return 1;
-        return launch_status;
+        if (launch_status != 0) return launch_status;
+        return putsWorkOn(st);
     }
     fn launchKernelEx(cfg: *const api.LaunchConfig, func: H, params: [*]const *const anyopaque, _: ?H) callconv(.c) c_int {
         launches_ex += 1;
@@ -2163,8 +2214,7 @@ const FakeDriver = struct {
         };
         recordParams(&entry, params);
         logOp(entry);
-        if (fail_launch_on_call != 0 and launches + launches_ex == fail_launch_on_call) return 1;
-        return launch_status;
+        return finishLaunch(cfg.stream);
     }
     fn encodeTensorMapTiled(out: *api.TensorMap, _: c_int, _: u32, addr: u64, _: [*]const u64, _: [*]const u64, _: [*]const u32, _: [*]const u32, _: c_int, swizzle: c_int, l2_promo: c_int, _: c_int) callconv(.c) c_int {
         tmap_calls += 1;
@@ -3543,6 +3593,122 @@ test "cuda: memGetInfo, checked copyH2DAsync, streamSynchronize, GpuEvent, and R
     bufferRelease(rb1.raw);
     streamRelease(s1_raw);
     deviceRelease(d1);
+    try FakeDriver.expectAllFreed();
+}
+
+/// Every public call that puts work on a compute stream, except a commit.
+const StreamCall = enum {
+    copyFromHost,
+    copyToHost,
+    copyH2DAsync,
+    memsetD8,
+    record,
+    waitOnStream,
+
+    const Target = struct { stream: device.Stream, buf: buffer.Buffer, event: *const GpuEvent };
+
+    fn run(call: StreamCall, t: Target) Error!void {
+        var host: [16]u8 = @splat(0);
+        switch (call) {
+            .copyFromHost => try t.buf.copyFromHost(t.stream, 0, &host),
+            .copyToHost => try t.buf.copyToHost(t.stream, &host, 0),
+            .copyH2DAsync => try copyH2DAsync(t.stream, t.buf, 0, &host),
+            .memsetD8 => try memsetD8(t.stream, t.buf, 0, 0, host.len),
+            .record => try t.event.record(t.stream),
+            .waitOnStream => try t.event.waitOnStream(t.stream),
+        }
+    }
+    fn logged(call: StreamCall) FakeDriver.OpKind {
+        return switch (call) {
+            .copyFromHost, .copyH2DAsync => .copy_in,
+            .copyToHost => .copy_out,
+            .memsetD8 => .fill,
+            .record => .event_record,
+            .waitOnStream => .stream_wait,
+        };
+    }
+};
+
+test "cuda: every call that puts work on a stream holds the stream's lock, and no synchronize does" {
+    const d = try FakeDriver.device();
+    const s = try streamCreate(d);
+    const rb = try bufferAlloc(d, 64, .device_local);
+    var ev = try GpuEvent.init(fakeDevice(&vtable, d));
+    const target: StreamCall.Target = .{ .stream = fakeStream(&vtable, s), .buf = fakeBuffer(&vtable, rb.raw, rb.len), .event = &ev };
+
+    var names: [256]u8 = undefined;
+    var broken: std.Io.Writer = .fixed(&names);
+    for (std.enums.values(StreamCall)) |call| {
+        call.run(target) catch |err| try broken.print("{s}: {s}\n", .{ @tagName(call), @errorName(err) });
+    }
+    try std.testing.expectEqualStrings("", broken.buffered());
+    try std.testing.expectEqual(@as(u32, 2), FakeDriver.stream_syncs);
+
+    ev.deinit();
+    bufferRelease(rb.raw);
+    streamRelease(s);
+    deviceRelease(d);
+    try FakeDriver.expectAllFreed();
+}
+
+test "cuda: work of another thread never lands inside a command that is being committed" {
+    const Committer = struct {
+        fn run(c: H, result: *Error!void) void {
+            result.* = commit(c);
+        }
+    };
+    const Rival = struct {
+        fn run(call: StreamCall, target: StreamCall.Target, result: *Error!void) void {
+            result.* = call.run(target);
+        }
+    };
+    const d = try FakeDriver.device();
+    const s = try streamCreate(d);
+    const rb = try bufferAlloc(d, 64, .device_local);
+    var ev = try GpuEvent.init(fakeDevice(&vtable, d));
+    const target: StreamCall.Target = .{ .stream = fakeStream(&vtable, s), .buf = fakeBuffer(&vtable, rb.raw, rb.len), .event = &ev };
+
+    var names: [256]u8 = undefined;
+    var intruders: std.Io.Writer = .fixed(&names);
+    for (std.enums.values(StreamCall)) |call| {
+        const c = try cmdBegin(s, false);
+        for (0..2) |_| try FakeDriver.stageLaunch(as(Command, c));
+        FakeDriver.clearOps();
+        FakeDriver.launches_entered.store(0, .release);
+        FakeDriver.launch_gate.store(false, .release);
+
+        var committed: Error!void = {};
+        var called: Error!void = {};
+        {
+            const committer = try std.Thread.spawn(.{}, Committer.run, .{ c, &committed });
+            defer committer.join();
+            defer FakeDriver.launch_gate.store(true, .release);
+            while (FakeDriver.launches_entered.load(.acquire) == 0) std.Thread.yield() catch {};
+            const rival = try std.Thread.spawn(.{}, Rival.run, .{ call, target, &called });
+            defer rival.join();
+            // The first launch is still inside the driver. A rival that ignores the lock gets in now.
+            const pause: std.c.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+            _ = std.c.nanosleep(&pause, null);
+            FakeDriver.launch_gate.store(true, .release);
+        }
+        try committed;
+        try called;
+        _ = try wait(c, 0);
+
+        const want = [_]FakeDriver.OpKind{ .launch, .launch, .event_record, call.logged() };
+        try std.testing.expectEqual(want.len, FakeDriver.op_log_len);
+        for (want, FakeDriver.op_log[0..want.len]) |kind, op| {
+            if (op.kind == kind) continue;
+            try intruders.print("{s}\n", .{@tagName(call)});
+            break;
+        }
+    }
+    try std.testing.expectEqualStrings("", intruders.buffered());
+
+    ev.deinit();
+    bufferRelease(rb.raw);
+    streamRelease(s);
+    deviceRelease(d);
     try FakeDriver.expectAllFreed();
 }
 
