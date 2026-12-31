@@ -16,6 +16,39 @@ const store = @import("store.zig");
 
 const Allocator = std.mem.Allocator;
 
+/// What can stop a change of the store. In `qpk` it is not `anyerror`, so that `command_error.zig` sees
+/// every name. The hooks of the tests return errors of their own.
+pub const StoreError = if (builtin.is_test) anyerror else fsopen.Error || store.OpenError || error{
+    InvalidHome,
+    InvalidJournal,
+    InvalidPath,
+    InvalidSlot,
+    LockTooLarge,
+    PublishFailed,
+    PublishNotCommitted,
+    QpkHomeInProject,
+    RecoveryRequired,
+    StagingFailed,
+    SwapFailed,
+    // `deleteFileDurable`.
+    BadPathName,
+    Canceled,
+    FileBusy,
+    FileNotFound,
+    FileSystem,
+    IsDir,
+    NameTooLong,
+    NetworkNotFound,
+    PermissionDenied,
+    ReadOnlyFileSystem,
+    SymLinkLoop,
+    SystemResources,
+    Unexpected,
+    // The failpoints of `fault_cli.zig`.
+    NoSpaceLeft,
+    SyncFailed,
+};
+
 pub const SyncKind = enum { file, dir };
 pub const SyncMethod = enum { fullfsync, fsync };
 
@@ -24,12 +57,12 @@ pub var sync_observer: ?*const fn (SyncKind, SyncMethod, []const u8) void = null
 
 /// Optional test-only hooks invoked between a rename/unlink and its trailing fsync
 /// so unit tests can exercise post-rename durability failures (P02, P03, P04, P05).
-pub var test_post_exchange_hook: ?*const fn (from: []const u8, to: []const u8) anyerror!void = null;
-pub var test_post_move_hook: ?*const fn (from: []const u8, to: []const u8) anyerror!void = null;
-pub var test_post_delete_hook: ?*const fn (path: []const u8) anyerror!void = null;
+pub var test_post_exchange_hook: ?*const fn (from: []const u8, to: []const u8) StoreError!void = null;
+pub var test_post_move_hook: ?*const fn (from: []const u8, to: []const u8) StoreError!void = null;
+pub var test_post_delete_hook: ?*const fn (path: []const u8) StoreError!void = null;
 
 /// Makes the next look at a store fail, before it reads anything.
-var test_look_error: ?anyerror = null;
+var test_look_error: ?StoreError = null;
 
 pub fn checkpoint(point: []const u8) !void {
     const root = @import("root");
@@ -135,10 +168,23 @@ pub fn writeFileDurable(a: Allocator, io: std.Io, path: []const u8, data: []cons
     }
 }
 
+const MoveError = error{ NoSpace, PublishFailed, SwapFailed };
+
+/// `failed`, but a full disk keeps its name: its message says how to free space.
+fn moveErr(err: fsopen.Error, failed: MoveError) MoveError {
+    return if (err == fsopen.Error.NoSpace) error.NoSpace else failed;
+}
+
+test "a full disk keeps its name when a store moves or a folder is made" {
+    try std.testing.expectEqual(error.NoSpace, moveErr(fsopen.Error.NoSpace, error.SwapFailed));
+    try std.testing.expectEqual(error.SwapFailed, moveErr(fsopen.Error.Io, error.SwapFailed));
+    try std.testing.expectEqual(error.NoSpace, mapDirOpenErr(fsopen.Error.NoSpace));
+}
+
 /// Moves a file of the journal, or a lock file. Refuses a folder: only `StorePlace` moves a store.
 fn moveFileDurable(a: Allocator, from: [:0]const u8, to: [:0]const u8) !void {
     if (try fsopen.statOptional(a, fsopen.CWD, from, .{ .source = .typed, .max_bytes = 0 }, .file) == null) return error.PublishFailed;
-    fsopen.renameAtZ(fsopen.CWD, from, fsopen.CWD, to) catch return error.PublishFailed;
+    fsopen.renameAtZ(fsopen.CWD, from, fsopen.CWD, to) catch |err| return moveErr(err, error.PublishFailed);
     if (test_post_move_hook) |f| try f(from, to);
     if (std.mem.endsWith(u8, from, "/pending")) try checkpoint("fail:after-commit");
     try syncParents(a, from, to);
@@ -178,7 +224,7 @@ fn symlinkOutcomeFromFs(
     dst_dir_fd: fsopen.Fd,
     dst_name: []const u8,
     target: []const u8,
-    post_err: ?anyerror,
+    post_err: ?StoreError,
 ) Generation.PublishResult {
     const actual = fsopen.readLinkAt(a, dst_dir_fd, dst_name) catch |err| {
         return .{ .outcome = .not_started, .err = post_err orelse err };
@@ -240,7 +286,7 @@ fn replaceSymlinkDurable(
     const to_display = joinPathZ(a, dst_dir_display, dst_name) catch |err|
         return symlinkOutcomeFromFs(a, dst_dir_fd, dst_name, target, err);
 
-    const durability_err: ?anyerror = blk_sync: {
+    const durability_err: ?StoreError = blk_sync: {
         if (test_post_move_hook) |f| {
             f(from_display, to_display) catch |err| break :blk_sync err;
         }
@@ -399,7 +445,7 @@ fn swapStoreFolders(a: Allocator, stage: [:0]const u8, live: [:0]const u8) !void
     if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.UnsupportedPlatform;
     try syncDir(stage);
     try syncDir(live);
-    fsopen.exchangeZ(stage, live) catch return error.SwapFailed;
+    fsopen.exchangeZ(stage, live) catch |err| return moveErr(err, error.SwapFailed);
     if (test_post_exchange_hook) |f| try f(stage, live);
     try checkpoint("fail:after-exchange");
     try syncParents(a, stage, live);
@@ -408,7 +454,7 @@ fn swapStoreFolders(a: Allocator, stage: [:0]const u8, live: [:0]const u8) !void
 /// Moves a store folder on disk. Only `StorePlace` calls it.
 fn moveStoreFolder(a: Allocator, from: [:0]const u8, to: [:0]const u8) !void {
     try syncDir(from);
-    fsopen.renameAtZ(fsopen.CWD, from, fsopen.CWD, to) catch return error.PublishFailed;
+    fsopen.renameAtZ(fsopen.CWD, from, fsopen.CWD, to) catch |err| return moveErr(err, error.PublishFailed);
     if (test_post_move_hook) |f| try f(from, to);
     try syncParents(a, from, to);
 }
@@ -438,18 +484,18 @@ const StorePlace = struct {
     const Result = union(enum) {
         done,
         /// Done, but a sync failed, so a power cut can undo it.
-        not_durable: anyerror,
+        not_durable: StoreError,
         /// Both folders are where they were before.
-        not_done: anyerror,
+        not_done: StoreError,
         /// It is not known where the folders are, so the journal has to stay.
-        unknown: anyerror,
+        unknown: StoreError,
     };
 
     fn trade(self: StorePlace, how: Trade) Result {
         if (how != .put) refuseHomeFolder(self.a, self.cfg, self.live) catch |refusal| return .{ .not_done = refusal };
         const before = self.storeNow();
         const wanted: DirInodeState = if (how == .take) .absent else self.stageNow();
-        var after_move: ?anyerror = null;
+        var after_move: ?StoreError = null;
         (if (how == .swap)
             swapStoreFolders(self.a, self.stage, self.live)
         else if (how == .put)
@@ -660,7 +706,7 @@ fn trashForgottenStores(allocator: Allocator, history_fd: fsopen.Fd) !void {
 /// without ever following or modifying symlink targets.
 /// A `kept-*` folder goes too, unless it holds a qpk home.
 pub fn sweepTrash(allocator: Allocator, history_fd: fsopen.Fd) !usize {
-    var first_err: ?anyerror = null;
+    var first_err: ?StoreError = null;
     trashForgottenStores(allocator, history_fd) catch |err| {
         first_err = err;
     };
@@ -796,12 +842,12 @@ pub const JournalConfig = struct {
 };
 
 pub const PublishHooks = struct {
-    on_enospc_draft: ?*const fn () anyerror!void = null,
-    on_crash_draft: ?*const fn () anyerror!void = null,
-    on_crash_pending: ?*const fn () anyerror!void = null,
-    on_crash_exchanged: ?*const fn () anyerror!void = null,
-    on_enospc_publish: ?*const fn () anyerror!void = null,
-    on_crash_published: ?*const fn () anyerror!void = null,
+    on_enospc_draft: ?*const fn () StoreError!void = null,
+    on_crash_draft: ?*const fn () StoreError!void = null,
+    on_crash_pending: ?*const fn () StoreError!void = null,
+    on_crash_exchanged: ?*const fn () StoreError!void = null,
+    on_enospc_publish: ?*const fn () StoreError!void = null,
+    on_crash_published: ?*const fn () StoreError!void = null,
 };
 
 const JournalMeta = struct {
@@ -966,10 +1012,10 @@ fn checkFilePresence(a: Allocator, dir_fd: fsopen.Fd, name: []const u8) FilePres
     return if (st_opt != null) .present else .absent;
 }
 
-fn mapDirOpenErr(err: fsopen.Error) anyerror {
+fn mapDirOpenErr(err: fsopen.Error) (fsopen.Error || error{IoFailed}) {
     return switch (err) {
         fsopen.Error.IsSymlink, fsopen.Error.NotDir, fsopen.Error.PathEscape => error.PathEscape,
-        fsopen.Error.AccessDenied, fsopen.Error.ReadOnlyFs, fsopen.Error.NoSpace, fsopen.Error.FileSizeLimit, fsopen.Error.Io => error.IoFailed,
+        fsopen.Error.AccessDenied, fsopen.Error.ReadOnlyFs, fsopen.Error.FileSizeLimit, fsopen.Error.Io => error.IoFailed,
         else => err,
     };
 }
@@ -1380,7 +1426,7 @@ fn openCommon(
             allow_refused_live: bool,
         };
 
-        fn readManifestAndLock(a: Allocator, c: JournalConfig, live_p: []const u8, allow_refused: bool) anyerror!OpenedState {
+        fn readManifestAndLock(a: Allocator, c: JournalConfig, live_p: []const u8, allow_refused: bool) StoreError!OpenedState {
             const live_probe = try probeLiveDir(a, c.anchor_fd, c.live_rel, live_p);
             if (!allow_refused) {
                 switch (live_probe) {
@@ -1431,7 +1477,7 @@ fn openCommon(
             return state;
         }
 
-        fn readCallback(rc: ReadCtx, a: Allocator) anyerror!OpenedState {
+        fn readCallback(rc: ReadCtx, a: Allocator) StoreError!OpenedState {
             return readManifestAndLock(a, rc.cfg, rc.live_path, rc.allow_refused_live);
         }
 
@@ -1444,7 +1490,7 @@ fn openCommon(
         var held_lock: ?fsopen.FileLock = null;
         var state = try project_lock.readScoped(
             OpenedState,
-            anyerror,
+            StoreError,
             allocator,
             cfg.anchor_fd,
             cfg.history_rel,
@@ -1553,7 +1599,7 @@ pub const Generation = struct {
 
     pub const PublishResult = struct {
         outcome: Outcome,
-        err: ?anyerror = null,
+        err: ?StoreError = null,
     };
 
     allocator: Allocator,
@@ -1853,7 +1899,7 @@ pub const Generation = struct {
             return .{ .outcome = .recovery_required, .err = err };
 
         const commit_target: ?[]const u8 = if (keep_external) null else if (external_path) |ep| ep else null;
-        const commit_res: anyerror!void = blk: {
+        const commit_res: StoreError!void = blk: {
             if (hooks.on_enospc_publish) |f| f() catch |err| break :blk err;
             commitExternal(a, io, pending, commit_target) catch |err| break :blk err;
             break :blk {};
@@ -2387,7 +2433,7 @@ test "error-path: refuseHomeContents, refuseHomeFolder, putBackIfHome, StorePlac
             test_post_exchange_hook = makeHomeAfterSwapAndFail;
             defer test_post_exchange_hook = null;
             const swap = try self.publish(a, .{});
-            try std.testing.expectEqual(@as(?anyerror, error.QpkHomeInProject), swap.err);
+            try std.testing.expectEqual(@as(?anyerror,error.QpkHomeInProject), swap.err);
             try std.testing.expectEqual(Generation.Outcome.not_started, swap.outcome);
             try std.testing.expect(try self.has(a, ".quickpack/store"));
             try std.testing.expect(!try self.has(a, ".qpk-history/pending"));
@@ -2400,7 +2446,7 @@ test "error-path: refuseHomeContents, refuseHomeFolder, putBackIfHome, StorePlac
             test_post_exchange_hook = makeHomeAfterSwapAndFail;
             defer test_post_exchange_hook = null;
             const swap = gen.publishWithHooks(try self.stage(a), .{ .keep = null }, .{});
-            try std.testing.expectEqual(@as(?anyerror, error.QpkHomeInProject), swap.err);
+            try std.testing.expectEqual(@as(?anyerror,error.QpkHomeInProject), swap.err);
             try std.testing.expectEqual(Generation.Outcome.not_started, swap.outcome);
             try std.testing.expect(try self.has(a, ".quickpack/store"));
         }
@@ -2538,7 +2584,7 @@ test "error-path: refuseHomeContents, refuseHomeFolder, putBackIfHome, StorePlac
             try project.write(a, dir, "token");
 
             const swap = try project.publish(a, .{});
-            try std.testing.expectEqual(@as(?anyerror, error.QpkHomeInProject), swap.err);
+            try std.testing.expectEqual(@as(?anyerror,error.QpkHomeInProject), swap.err);
             try std.testing.expectEqual(Generation.Outcome.not_started, swap.outcome);
             try std.testing.expect(try project.has(a, file));
 
@@ -2559,7 +2605,7 @@ test "error-path: refuseHomeContents, refuseHomeFolder, putBackIfHome, StorePlac
         test_post_exchange_hook = HomeGuardProject.makeHomeAfterSwap;
         defer test_post_exchange_hook = null;
         const swap = try project.publish(a, .{});
-        try std.testing.expectEqual(@as(?anyerror, error.QpkHomeInProject), swap.err);
+        try std.testing.expectEqual(@as(?anyerror,error.QpkHomeInProject), swap.err);
         try std.testing.expectEqual(Generation.Outcome.not_started, swap.outcome);
         try std.testing.expect(try project.has(a, ".quickpack/store"));
         try std.testing.expect(try project.has(a, ".quickpack/old"));

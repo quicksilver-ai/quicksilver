@@ -2009,7 +2009,9 @@ if "$qpk" lock >conflict418rev.log 2>&1; then
   exit 1
 fi
 grep -q "DependencyVersionConflict" conflict418rev.log
-grep -q "pin an explicit version" conflict418rev.log
+grep -q "all must agree on one" conflict418rev.log
+# A pin does not overrule the packages that ask.
+if grep -q "pin an explicit version" conflict418rev.log; then exit 1; fi
 
 # nongit-418: path is keyed by base inputs alone (one path = one slot); compatible range shares,
 # incompatible range fails closed (M26).

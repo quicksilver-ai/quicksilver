@@ -447,7 +447,7 @@ fn renameRelAt(allocator: Allocator, dir_fd: fsopen.Fd, src_rel: []const u8, dst
     defer allocator.free(src_z);
     const dst_z = try allocator.dupeSentinel(u8, dst_rel, 0);
     defer allocator.free(dst_z);
-    fsopen.renameAtZ(dir_fd, src_z, dir_fd, dst_z) catch return FetchError.IoFailed;
+    fsopen.renameAtZ(dir_fd, src_z, dir_fd, dst_z) catch |err| return ioErr(err);
 }
 
 fn extractHfTreeItem(dep_name: []const u8, rel_dest: []const u8, fpath: []const u8, item_obj: std.json.ObjectMap) FetchError!HfTreeItem {
@@ -820,7 +820,7 @@ fn movePartialTreeToInstall(allocator: Allocator, partial_dir_fd: fsopen.Fd, dst
     defer dst_pdir.close();
     const dst_leaf_z = try allocator.dupeSentinel(u8, dst_leaf, 0);
     defer allocator.free(dst_leaf_z);
-    fsopen.renameAtZ(partial_dir_fd, "tree", dst_pdir.fd, dst_leaf_z) catch return FetchError.IoFailed;
+    fsopen.renameAtZ(partial_dir_fd, "tree", dst_pdir.fd, dst_leaf_z) catch |err| return ioErr(err);
 }
 
 fn replaceDirFromStaging(allocator: Allocator, src_rel: []const u8, dst_rel: []const u8) FetchError!void {
@@ -829,7 +829,7 @@ fn replaceDirFromStaging(allocator: Allocator, src_rel: []const u8, dst_rel: []c
     defer allocator.free(src_z);
     const dst_z = try allocator.dupeSentinel(u8, dst_rel, 0);
     defer allocator.free(dst_z);
-    fsopen.renameAtZ(fsopen.CWD, src_z, fsopen.CWD, dst_z) catch return FetchError.IoFailed;
+    fsopen.renameAtZ(fsopen.CWD, src_z, fsopen.CWD, dst_z) catch |err| return ioErr(err);
 }
 
 const CommitOutcome = enum { moved, exchanged };
@@ -850,7 +850,7 @@ fn commitStagedInstall(allocator: Allocator, staged_rel: []const u8, final_rel: 
     defer staged_parent.close();
     const staged_base_z = try allocator.dupeSentinel(u8, std.fs.path.basename(staged_rel), 0);
     defer allocator.free(staged_base_z);
-    fsopen.chmodDirNoFollowAtZ(staged_parent.fd, staged_base_z, 0o755) catch return FetchError.IoFailed;
+    fsopen.chmodDirNoFollowAtZ(staged_parent.fd, staged_base_z, 0o755) catch |err| return ioErr(err);
 
     const final_parent_rel = parentDirOf(final_rel);
     var final_parent = store.Dir.openPath(allocator, final_parent_rel) catch |err| return hashMapErr(err);
@@ -864,10 +864,10 @@ fn commitStagedInstall(allocator: Allocator, staged_rel: []const u8, final_rel: 
     defer allocator.free(final_z);
 
     if (existing != null) {
-        fsopen.exchangeZ(staged_z, final_z) catch return FetchError.IoFailed;
+        fsopen.exchangeZ(staged_z, final_z) catch |err| return ioErr(err);
         return .exchanged;
     }
-    fsopen.renameAtZ(fsopen.CWD, staged_z, fsopen.CWD, final_z) catch return FetchError.IoFailed;
+    fsopen.renameAtZ(fsopen.CWD, staged_z, fsopen.CWD, final_z) catch |err| return ioErr(err);
     return .moved;
 }
 
@@ -1320,8 +1320,23 @@ pub const InstallOptions = struct {
     }
 };
 
-fn machineErr(err: anyerror) FetchError {
-    return if (err == error.OutOfMemory) FetchError.OutOfMemory else FetchError.IoFailed;
+/// Keeps the two errors that have an answer of their own: no memory, and a full disk.
+fn ioErr(err: anyerror) FetchError {
+    return switch (err) {
+        error.OutOfMemory => FetchError.OutOfMemory,
+        error.NoSpace, error.NoSpaceLeft, error.DiskQuota => FetchError.NoSpace,
+        else => FetchError.IoFailed,
+    };
+}
+
+test "a full disk keeps its name on the way to the message" {
+    for ([_]anyerror{ error.NoSpace, error.NoSpaceLeft, error.DiskQuota }) |full| {
+        try std.testing.expectEqual(FetchError.NoSpace, ioErr(full));
+    }
+    try std.testing.expectEqual(FetchError.OutOfMemory, ioErr(error.OutOfMemory));
+    try std.testing.expectEqual(FetchError.IoFailed, ioErr(error.AccessDenied));
+    try std.testing.expectEqual(FetchError.NoSpace, hashMapFsErr(fsopen.Error.NoSpace));
+    try std.testing.expectEqual(FetchError.NoSpace, mapGlobalStoreErr(error.NoSpace));
 }
 
 fn parentDirOf(path: []const u8) []const u8 {
@@ -1397,7 +1412,7 @@ const AdmitChild = struct {
 };
 
 fn unlinkatWithWritableParent(dir_fd: fsopen.Fd, name_z: [:0]const u8, remove_dir: bool) FetchError!void {
-    fsopen.unlinkWithWritableParentAtZ(dir_fd, name_z, remove_dir) catch return FetchError.IoFailed;
+    fsopen.unlinkWithWritableParentAtZ(dir_fd, name_z, remove_dir) catch |err| return ioErr(err);
 }
 
 fn removeEntryAt(
@@ -1419,7 +1434,7 @@ fn removeEntryAt(
             // Confirm entry is still a non-symlink directory before relaxing mode to remove it.
             const st = fsopen.statNoFollow(allocator, dir_fd, name) catch |e| return hashMapFsErr(e);
             if (st.kind != .directory) return FetchError.PathEscape;
-            fsopen.chmodAtZ(dir_fd, name_z, 0o700) catch return FetchError.IoFailed;
+            fsopen.chmodAtZ(dir_fd, name_z, 0o700) catch |chmod_err| return ioErr(chmod_err);
             break :blk_chmod fsopen.openDirBeneath(allocator, dir_fd, name) catch |e| return hashMapFsErr(e);
         },
         else => return hashMapFsErr(err),
@@ -1543,7 +1558,7 @@ pub fn sha256Path(allocator: Allocator, path: []const u8) FetchError![64]u8 {
             .max_bytes = std.math.maxInt(usize),
         }) catch |err| return hashMapFsErr(err);
         defer f.close();
-        return fsopen.sha256StreamHex(&f) catch return FetchError.IoFailed;
+        return fsopen.sha256StreamHex(&f) catch |err| return ioErr(err);
     }
     if (meta.ftype == std.c.S.IFLNK) {
         const target = store.readlinkAt(allocator, pdir.fd, base) catch |err| return hashMapErr(err);
@@ -1912,7 +1927,7 @@ fn hashRelFile(allocator: Allocator, root_fd: std.posix.fd_t, rel: []const u8) F
         .max_bytes = std.math.maxInt(usize),
     }) catch |err| return hashMapFsErr(err);
     defer f.close();
-    const hash = fsopen.sha256StreamHex(&f) catch return FetchError.IoFailed;
+    const hash = fsopen.sha256StreamHex(&f) catch |err| return ioErr(err);
     return .{ .hash = hash, .mode = f.mode };
 }
 
@@ -2084,7 +2099,7 @@ pub fn checkNoEscapingSymlinksDir(
                 return FetchError.PathEscape;
             }
         } else if (ent.kind == .directory) {
-            var sub = dir.openSubdir(name) catch return FetchError.IoFailed;
+            var sub = dir.openSubdir(name) catch |err| return ioErr(err);
             defer sub.close();
             try checkNoEscapingSymlinksDir(allocator, &sub, real_subdir_root, rel_child, depth + 1);
         }
@@ -2527,7 +2542,7 @@ pub fn makeUniqueStagingDirIn(
     dep_name: []const u8,
 ) FetchError![]u8 {
     const cwd = std.Io.Dir.cwd();
-    cwd.createDirPath(io, staging_parent) catch return FetchError.IoFailed;
+    cwd.createDirPath(io, staging_parent) catch |err| return ioErr(err);
     try restrictStagingMode(allocator, staging_parent);
 
     const seq = staging_counter;
@@ -2535,7 +2550,7 @@ pub fn makeUniqueStagingDirIn(
     const dir = try std.fmt.allocPrint(allocator, "{s}/{s}-{s}-{d}", .{ staging_parent, prefix, dep_name, seq });
     errdefer allocator.free(dir);
     try deleteRelTreeFsopen(allocator, dir);
-    cwd.createDirPath(io, dir) catch return FetchError.IoFailed;
+    cwd.createDirPath(io, dir) catch |err| return ioErr(err);
     errdefer fsopen.deleteRelTreeBestEffort(allocator, dir);
     try restrictStagingMode(allocator, dir);
     return dir;
@@ -2561,7 +2576,7 @@ pub fn extractSubdirClean(
 
     const cwd = std.Io.Dir.cwd();
     if (std.mem.lastIndexOfScalar(u8, install_rel, '/')) |slash| {
-        cwd.createDirPath(io, install_rel[0..slash]) catch return FetchError.IoFailed;
+        cwd.createDirPath(io, install_rel[0..slash]) catch |err| return ioErr(err);
     }
     try deleteRelTreeFsopen(allocator, install_rel);
     errdefer fsopen.deleteRelTreeBestEffort(allocator, install_rel);
@@ -2576,7 +2591,7 @@ pub fn extractSubdirClean(
     try runParanoidScan(allocator, install_rel, dep_name, null);
 
     // Always preserve monorepo root `LICENSE` & `NOTICE` attribution files when not shipped in subdir.
-    license.preserveMonorepoAttribution(allocator, io, staging_root, install_rel) catch return FetchError.IoFailed;
+    license.preserveMonorepoAttribution(allocator, io, staging_root, install_rel) catch |err| return ioErr(err);
 
     return try sha256Path(allocator, install_rel);
 }
@@ -4647,6 +4662,24 @@ fn urlWithoutUser(url: []const u8) []const u8 {
     return url[host + user_end + 1 ..];
 }
 
+/// Returns `err`. For `SubdirNotFound` it first names the folder or the files that `dep` takes, and the
+/// source that does not have them.
+fn takeFailed(dep: *const manifest.DepSpec, err: FetchError) FetchError {
+    if (err != FetchError.SubdirNotFound) return err;
+    const source = switch (dep.source) {
+        .github, .hf => dep.repo,
+        .git, .url => if (dep.url) |url| urlWithoutUser(url) else null,
+        .path => dep.path,
+    } orelse dep.name;
+    if (dep.files.items.len == 0) {
+        std.debug.print("qpk: '{s}': '{s}' has no folder '{s}'\n", .{ dep.name, source, dep.subdir orelse "." });
+        return err;
+    }
+    std.debug.print("qpk: '{s}': '{s}' does not have all of these `files:`:\n", .{ dep.name, source });
+    for (dep.files.items) |path| std.debug.print("  {f}\n", .{manifest.ScreenText{ .text = path }});
+    return err;
+}
+
 test "a message names a repository without the user" {
     try std.testing.expectEqualStrings("example.org/a/b@c.git", urlWithoutUser("https://me:key@example.org/a/b@c.git"));
     try std.testing.expectEqualStrings("example.org/a.git", urlWithoutUser("https://example.org/a.git"));
@@ -4747,7 +4780,7 @@ fn copyWholeCheckout(
 ) FetchError!void {
     const cwd = std.Io.Dir.cwd();
     if (std.mem.lastIndexOfScalar(u8, install_rel, '/')) |slash| {
-        cwd.createDirPath(io, install_rel[0..slash]) catch return FetchError.IoFailed;
+        cwd.createDirPath(io, install_rel[0..slash]) catch |err| return ioErr(err);
     }
     try deleteRelTreeFsopen(allocator, install_rel);
     try admitTree(allocator, verified.dir);
@@ -4763,7 +4796,7 @@ fn copyWholeCheckout(
 pub fn copySelection(a: Allocator, io: std.Io, src: []const u8, dst: []const u8, paths: []const []u8) FetchError!void {
     const cwd = std.Io.Dir.cwd();
     try deleteRelTreeFsopen(a, dst);
-    cwd.createDirPath(io, dst) catch return FetchError.IoFailed;
+    cwd.createDirPath(io, dst) catch |err| return ioErr(err);
     for (paths) |rel| {
         patcher.validateTargetContained(a, src, rel) catch return FetchError.PathEscape;
         const from = try childPath(a, src, rel);
@@ -4773,14 +4806,14 @@ pub fn copySelection(a: Allocator, io: std.Io, src: []const u8, dst: []const u8,
         const to = try childPath(a, dst, rel);
         defer a.free(to);
         const parent = to[0..std.mem.lastIndexOfScalar(u8, to, '/').?];
-        cwd.createDirPath(io, parent) catch return FetchError.IoFailed;
+        cwd.createDirPath(io, parent) catch |err| return ioErr(err);
         try tools.runVoid(a, io, .copy_fs, .{
             .copy_mode = .recursive_no_deref,
             .copy_src = from,
             .copy_dst = to,
         });
     }
-    license.preserveMonorepoAttribution(a, io, src, dst) catch return FetchError.IoFailed;
+    license.preserveMonorepoAttribution(a, io, src, dst) catch |err| return ioErr(err);
 }
 
 /// Installs one dependency into `<store_root>/<kind>/<name>` with optional lockfile pinning / update controls.
@@ -5102,10 +5135,10 @@ pub fn installDepWithOptions(
     defer allocator.free(staging_parent);
     defer pruneEmptyDir(allocator, staging_parent);
 
-    cwd.createDirPath(io, parent_dir) catch return FetchError.IoFailed;
-    cwd.createDirPath(io, backends_dir) catch return FetchError.IoFailed;
-    cwd.createDirPath(io, plugins_dir) catch return FetchError.IoFailed;
-    cwd.createDirPath(io, bin_dir) catch return FetchError.IoFailed;
+    cwd.createDirPath(io, parent_dir) catch |err| return ioErr(err);
+    cwd.createDirPath(io, backends_dir) catch |err| return ioErr(err);
+    cwd.createDirPath(io, plugins_dir) catch |err| return ioErr(err);
+    cwd.createDirPath(io, bin_dir) catch |err| return ioErr(err);
 
     // Stage into a private sibling directory under `.staging/` so any failure leaves an
     // existing `final_install_rel` (and any wired plugins/backends) untouched (#53).
@@ -5282,16 +5315,16 @@ pub fn installDepWithOptions(
                 return FetchError.GitMetadataPath;
             }
             if (dep.files.items.len > 0) {
-                try copySelection(allocator, io, src_p, install_rel, dep.files.items);
+                copySelection(allocator, io, src_p, install_rel, dep.files.items) catch |err| return takeFailed(dep, err);
             } else if (dep.subdir) |subdir| {
-                computed_pre_digest = try extractSubdirClean(allocator, io, src_p, subdir, install_rel, dep.name);
+                computed_pre_digest = extractSubdirClean(allocator, io, src_p, subdir, install_rel, dep.name) catch |err| return takeFailed(dep, err);
             } else {
                 const parent_real = try realpathAlloc(allocator, parent_dir);
                 defer allocator.free(parent_real);
                 if (std.mem.eql(u8, source_real, parent_real) or isStrictlyInside(parent_real, source_real)) return FetchError.PathEscape;
                 try deleteRelTreeFsopen(allocator, install_rel);
                 if (fkind == .file) {
-                    cwd.createDirPath(io, install_rel) catch return FetchError.IoFailed;
+                    cwd.createDirPath(io, install_rel) catch |err| return ioErr(err);
                     const dest = try childPath(allocator, install_rel, std.fs.path.basename(src_p));
                     defer allocator.free(dest);
                     try tools.runVoid(allocator, io, .copy_fs, .{
@@ -5333,10 +5366,10 @@ pub fn installDepWithOptions(
                 const archive_file = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dl_stage, base_name });
                 defer allocator.free(archive_file);
                 try downloadVerified(allocator, io, url, archive_file, expected, options.tool_env);
-                computed_pre_digest = try extractArchiveSubdirInStagingWithLimits(allocator, io, archive_file, subdir, install_rel, dep.name, staging_parent, archiveLimitsFor(dep));
+                computed_pre_digest = extractArchiveSubdirInStagingWithLimits(allocator, io, archive_file, subdir, install_rel, dep.name, staging_parent, archiveLimitsFor(dep)) catch |err| return takeFailed(dep, err);
             } else {
                 try deleteRelTreeFsopen(allocator, install_rel);
-                cwd.createDirPath(io, install_rel) catch return FetchError.IoFailed;
+                cwd.createDirPath(io, install_rel) catch |err| return ioErr(err);
                 const dest_file = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, base_name });
                 url_dest_file = dest_file;
                 try downloadVerified(allocator, io, url, dest_file, expected, options.tool_env);
@@ -5554,7 +5587,7 @@ pub fn installDepWithOptions(
                                         const pkg_only = try makeUniqueStagingDirIn(allocator, io, staging_parent, "clpkg", dep.name);
                                         defer allocator.free(pkg_only);
                                         defer fsopen.deleteRelTreeBestEffort(allocator, pkg_only);
-                                        computed_pre_digest = try extractSubdirClean(allocator, io, install_rel, cs, pkg_only, dep.name);
+                                        computed_pre_digest = extractSubdirClean(allocator, io, install_rel, cs, pkg_only, dep.name) catch |err| return takeFailed(dep, err);
                                         try replaceDirFromStaging(allocator, pkg_only, install_rel);
                                         src_layout_res.deinit(allocator);
                                     } else {
@@ -5640,10 +5673,10 @@ pub fn installDepWithOptions(
 
                 if (!package_only) {
                     if (verified.own_files) |own| noteDroppedFiles(dep, own);
-                    try copyCheckoutSelection(allocator, io, verified, install_rel, verified.own_files orelse dep.files.items);
+                    copyCheckoutSelection(allocator, io, verified, install_rel, verified.own_files orelse dep.files.items) catch |err| return takeFailed(dep, err);
                     if (closureSubdir(dep)) |sub| closure_subdir = try allocator.dupe(u8, sub);
                 } else if (dep.subdir) |sd| {
-                    computed_pre_digest = try extractCheckoutSubdir(allocator, io, verified, sd, install_rel, dep.name);
+                    computed_pre_digest = extractCheckoutSubdir(allocator, io, verified, sd, install_rel, dep.name) catch |err| return takeFailed(dep, err);
                 } else {
                     try copyWholeCheckout(allocator, io, verified, install_rel);
                 }
@@ -5824,7 +5857,7 @@ pub fn installDepWithOptions(
                         try downloadHfFileResumable(allocator, io, dep.name, partial_dir, partial_dir_handle.fd, rel_dest, dl_url, info.lfs_oid, info.max_filesize, info.max_filesize, options.tool_env, options.lock_fd);
                     }
                     if (matched_files == 0) {
-                        return if (dep.subdir != null) FetchError.SubdirNotFound else FetchError.IoFailed;
+                        return if (dep.subdir != null) takeFailed(dep, FetchError.SubdirNotFound) else FetchError.IoFailed;
                     }
                 }
 
@@ -5986,7 +6019,7 @@ pub fn installDepWithOptions(
             if (!manifest.isSafeName(shim_base)) return FetchError.InvalidAdapter;
             const shim_dir = try std.fmt.allocPrint(allocator, "{s}/" ++ SHIM_DIR, .{install_rel});
             defer allocator.free(shim_dir);
-            cwd.createDirPath(io, shim_dir) catch return FetchError.IoFailed;
+            cwd.createDirPath(io, shim_dir) catch |err| return ioErr(err);
             var shim_dir_h = fsopen.openDir(allocator, fsopen.CWD, shim_dir, .{ .source = .typed, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
             defer shim_dir_h.close();
             fsopen.replaceFile(allocator, shim_dir_h.fd, shim_base, shim_res.bytes, .{ .source = .project, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
@@ -5996,7 +6029,7 @@ pub fn installDepWithOptions(
         }
 
         if (adapted.kind != .native_quickpack) {
-            adapter.writeAdaptedManifest(allocator, io, install_rel, adapted) catch return FetchError.IoFailed;
+            adapter.writeAdaptedManifest(allocator, io, install_rel, adapted) catch |err| return ioErr(err);
             wrote_adapter_files = true;
             resolved_adapter = adapted.kind.asString();
         }
@@ -6251,7 +6284,7 @@ pub fn installDepWithOptions(
         const sec_key = options.section_key orelse fallback_sec;
         // Single build-key owner (#1271 + #1272 + #1274).
         if (!skip_build_prebuilt) if (options.machine) |source| {
-            key_machine = source.forPackage(allocator, dep.kind, slot_name) catch |err| return machineErr(err);
+            key_machine = source.forPackage(allocator, dep.kind, slot_name) catch |err| return ioErr(err);
         };
         const token = approval.digestCommand(options.build_path, slot_name, bcmd, &pre_digest, &prepared, &id, active_endpoint, sec_key, overlay_ptr, applied_patches.items, &key_machine);
         computed_build_key = token;
@@ -6330,7 +6363,7 @@ pub fn installDepWithOptions(
                     return FetchError.StoreMiss;
                 }
                 if (options.machine) |source| {
-                    if (source.goneXcode() catch |err| return machineErr(err)) |xcode| {
+                    if (source.goneXcode() catch |err| return ioErr(err)) |xcode| {
                         std.debug.print(
                             "qpk: '{s}' must be built, but the Xcode of this project's builds is gone (it was: {f}); install Xcode or the Command Line Tools, or let DEVELOPER_DIR name its folder, then run the command again\n",
                             .{ slot_name, manifest.ScreenText{ .text = xcode } },
@@ -8591,7 +8624,7 @@ const GraphResolver = struct {
             const parent_dir = try store.kindPath(a, store_root, node.kind);
             defer a.free(parent_dir);
 
-            cwd.createDirPath(self.io, parent_dir) catch return FetchError.IoFailed;
+            cwd.createDirPath(self.io, parent_dir) catch |err| return ioErr(err);
             try deleteRelTreeFsopen(a, dst_dir);
             var src = store.Dir.openPath(a, src_dir) catch |err| return hashMapErr(err);
             defer src.close();
@@ -8793,7 +8826,6 @@ const GraphResolver = struct {
                 std.debug.print("  - '{s}' requires '{s}'\n", .{ manifest.displayFrom(cr.requester), cr.want });
                 self.printChain(cr.requester);
             }
-            std.debug.print("qpk: pin an explicit version or commit in {s} to resolve this conflict\n", .{manifest.MANIFEST_FILE});
             return FetchError.DependencyVersionConflict;
         }
 
@@ -10245,7 +10277,7 @@ pub fn publishGeneration(
     root_entries: []const @import("bin_links.zig").RootBinTarget,
     no_modify_path: bool,
     retain_out: ?*bool,
-) anyerror!PublishGenerationResult {
+) !PublishGenerationResult {
     const bin_links = @import("bin_links.zig");
     const gdir_opt = try bin_links.detectUserScopeGlobalDir(allocator, home_env, explicit_global_dir);
     defer if (gdir_opt) |g| allocator.free(g);
@@ -10293,27 +10325,27 @@ pub fn checkpoint(comptime point: []const u8) !void {
     if (@hasDecl(root, "inject")) try root.inject(point);
 }
 
-fn hookEnospcDraft() anyerror!void {
+fn hookEnospcDraft() activation.StoreError!void {
     try checkpoint("enospc:draft");
 }
 
-fn hookCrashDraft() anyerror!void {
+fn hookCrashDraft() activation.StoreError!void {
     try checkpoint("crash:draft");
 }
 
-fn hookCrashPending() anyerror!void {
+fn hookCrashPending() activation.StoreError!void {
     try checkpoint("crash:pending");
 }
 
-fn hookCrashExchanged() anyerror!void {
+fn hookCrashExchanged() activation.StoreError!void {
     try checkpoint("crash:exchanged");
 }
 
-fn hookEnospcPublish() anyerror!void {
+fn hookEnospcPublish() activation.StoreError!void {
     try checkpoint("enospc:publish");
 }
 
-fn hookCrashPublished() anyerror!void {
+fn hookCrashPublished() activation.StoreError!void {
     try checkpoint("crash:published");
 }
 
@@ -10325,14 +10357,6 @@ fn pkgPublishHooks() activation.PublishHooks {
         .on_crash_exchanged = hookCrashExchanged,
         .on_enospc_publish = hookEnospcPublish,
         .on_crash_published = hookCrashPublished,
-    };
-}
-
-fn storeErr(err: store.OpenError) anyerror {
-    return switch (err) {
-        error.NotInstalled => error.NotInstalled,
-        error.PathEscape => error.PathEscape,
-        error.IoFailed => error.IoFailed,
     };
 }
 
@@ -10540,7 +10564,7 @@ fn runtimeLibrariesImpl(
                 if (cmd_prefix) |cmd| {
                     std.debug.print("{s}: store folder is not readable ({s})\n", .{ cmd, flat_dir.path });
                 }
-                return storeErr(err);
+                return err;
             }
             if (write_io) |io| {
                 for (stale.items) |path| try std.Io.Dir.cwd().deleteFile(io, path);
@@ -11586,7 +11610,7 @@ pub fn installTransactional(
         };
         for ([_][:0]const u8{ license.NOTICES_FILE, license.CITATIONS_FILE }) |stale_name| {
             const stale_attr = fsopen.statOptional(a, stage_store.fd, stale_name, .{ .source = .project, .max_bytes = 0 }, .file) catch {
-                return storeErr(store.OpenError.IoFailed);
+                return error.IoFailed;
             };
             if (stale_attr != null) {
                 try unlinkatWithWritableParent(stage_store.fd, stale_name, false);
@@ -11821,7 +11845,7 @@ fn runPostPublishStoreMaintenance(
     home_env: home_env_mod.HomeEnv,
     use_shared_store: bool,
     rebuilt_refreshes: []const RebuiltRefresh,
-) anyerror!void {
+) !void {
     try checkpoint("enospc:post-publish-store");
     if (rebuilt_refreshes.len > 0) {
         var opened_live = try store.Store.openOptional(a, ".", .live);

@@ -9,6 +9,7 @@ const qsyaml = @import("qsyaml");
 const qsenv = @import("qsenv");
 const quickdevice = @import("quickdevice");
 const quickterm = @import("quickterm");
+const command_error = @import("command_error.zig");
 const command_text = @import("command_text.zig");
 const process_scope = @import("process_scope.zig");
 const declaration = @import("declaration.zig");
@@ -115,8 +116,6 @@ const Ctx = struct {
     plain_names: PlainNames,
 };
 
-const Handler = *const fn (*Ctx, *const cli_args.Parsed) anyerror!void;
-
 fn parseManifestText(allocator: std.mem.Allocator, text: []const u8) !manifest.Manifest {
     var where: qsyaml.Diagnostic = .{};
     return manifest.Manifest.parseFromYamlAt(allocator, text, &where) catch |err| {
@@ -162,7 +161,7 @@ fn parseManifestFromGen(allocator: std.mem.Allocator, gen: *const activation.Gen
     };
 }
 
-fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const allocator = ctx.gpa;
     const io = ctx.io;
     if (parsed.has("--list-templates")) {
@@ -211,7 +210,7 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     };
 }
 
-fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const allocator = ctx.gpa;
     const io = ctx.io;
     const spec_str = parsed.positional(0).?;
@@ -410,7 +409,7 @@ fn declaredNameInProject(ctx: *Ctx, arg: []const u8) ![]const u8 {
     return package_arg.declaredName(if (m_opt) |*m| m else null, arg);
 }
 
-fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     if (parsed.get("--weight") != null) {
         if (parsed.positionals.items.len > 0) {
             std.debug.print("qpk remove: --weight cannot be combined with a positional dependency name\n", .{});
@@ -485,7 +484,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         if (build_path) |p| tool_env.path_override = p;
         var publishers = try CliPublishers.init(ctx, parsed);
         defer publishers.deinit(ctx.gpa);
-        _ = fetcher.installTransactionalWithGen(allocator, io, &gen, &m, lock, &.{}, triple.backend, .{
+        _ = try fetcher.installTransactionalWithGen(allocator, io, &gen, &m, lock, &.{}, triple.backend, .{
             .remove_root = if (has_current_sec) effective_name else null,
             .preserve_section_build_mode = has_current_sec,
             .allow_resolution = !has_current_sec,
@@ -502,10 +501,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, publishers.overrides, false),
             .publishers = &publishers.known,
             .explicit_global_dir = ctx.global_dir,
-        }) catch |err| {
-            if (err == error.NoSpace) sayHowToFreeSpace();
-            return err;
-        };
+        });
         try fetcher.checkpoint("crash:before-manifest");
         try fetcher.checkpoint("enospc:manifest-write");
     } else if (user_scope_gdir) |gdir| {
@@ -526,7 +522,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
 }
 
-fn cmdUninstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdUninstall(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     if (parsed.get("--weight") != null) {
         if (parsed.positionals.items.len > 0) {
             std.debug.print("qpk uninstall: --weight cannot be combined with a positional package name\n", .{});
@@ -541,7 +537,7 @@ fn cmdUninstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     return error.InvalidArgs;
 }
 
-fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const allocator = ctx.gpa;
     const io = ctx.io;
     const cmd: []const u8 = if (parsed.spec.id == .remove) "remove" else "uninstall";
@@ -656,7 +652,7 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
     var publishers = try CliPublishers.init(ctx, parsed);
     defer publishers.deinit(ctx.gpa);
-    _ = fetcher.installTransactionalWithGen(allocator, io, &gen, &m, lock, &.{}, triple.backend, .{
+    _ = try fetcher.installTransactionalWithGen(allocator, io, &gen, &m, lock, &.{}, triple.backend, .{
         .remove_weight = weight_name,
         .preserve_section_build_mode = true,
         .allow_resolution = false,
@@ -672,10 +668,7 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
         .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, publishers.overrides, false),
         .publishers = &publishers.known,
-    }) catch |err| {
-        if (err == error.NoSpace) sayHowToFreeSpace();
-        return err;
-    };
+    });
 
     var free_space = process_scope.here(&.{ .{ .id = .uninstall, .args = &.{ "--weight", weight_name } }, .{ .id = .store_gc } });
     // Not `&&`: if no older version is left, the uninstall fails, and the shared store still has to be cleared.
@@ -688,11 +681,6 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const what = try std.fmt.allocPrint(allocator, "uninstalled weight '{s}', but older copies may still use disk space", .{weight_name});
     defer allocator.free(what);
     try fetcher.afterCommit(freeWeightSpace(ctx, weight_name, prepared_hex_opt), what, free_space);
-}
-
-/// Every change, also a removal, builds a new generation first, so that a failure changes nothing. That needs space.
-fn sayHowToFreeSpace() void {
-    std.debug.print("qpk: no space left on the disk, and every change, also a removal, needs some first; to free space, run: {f}\n", .{process_scope.here(&.{ .{ .id = .gc }, .{ .id = .store_gc } }).bare()});
 }
 
 fn freeWeightSpace(ctx: *Ctx, weight_name: []const u8, prepared_hex_opt: ?[64]u8) !void {
@@ -768,7 +756,7 @@ const CliPublishers = struct {
     }
 };
 
-fn cmdInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     var publishers = try CliPublishers.init(ctx, parsed);
     defer publishers.deinit(ctx.gpa);
     // With these, qpk takes no new package.
@@ -794,7 +782,7 @@ fn cmdInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     });
 }
 
-fn cmdLock(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdLock(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     var publishers = try CliPublishers.init(ctx, parsed);
     defer publishers.deinit(ctx.gpa);
     return runInstall(ctx, .{
@@ -809,7 +797,7 @@ fn cmdLock(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     });
 }
 
-fn cmdUpdate(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdUpdate(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     var publishers = try CliPublishers.init(ctx, parsed);
     defer publishers.deinit(ctx.gpa);
     return runInstall(ctx, .{
@@ -826,7 +814,7 @@ fn cmdUpdate(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     });
 }
 
-fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const arg = parsed.positional(0).?;
     const is_update = parsed.has("--update");
     var publishers = try CliPublishers.init(ctx, parsed);
@@ -865,7 +853,7 @@ fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     });
 }
 
-fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
+fn runInstall(ctx: *Ctx, opts: InstallOptions) !void {
     var gen = try fetcher.openGenerationWrite(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ctx.global_dir);
     defer gen.deinit();
     return runInstallWithGen(ctx, &gen, null, null, opts);
@@ -877,7 +865,7 @@ fn runInstallWithGen(
     preloaded_m: ?*manifest.Manifest,
     preloaded_proposed: ?[]const u8,
     opts: InstallOptions,
-) anyerror!void {
+) !void {
     const allocator = ctx.gpa;
     const io = ctx.io;
     const mode = opts.mode;
@@ -1195,7 +1183,7 @@ fn runInstallWithGen(
     };
     defer allocator.free(take_signed_files);
 
-    const installed = fetcher.installTransactionalWithGen(
+    const installed = try fetcher.installTransactionalWithGen(
         allocator,
         io,
         gen,
@@ -1241,10 +1229,7 @@ fn runInstallWithGen(
             .explicit_global_dir = ctx.global_dir,
             .no_modify_path = opts.no_modify_path,
         },
-    ) catch |err| {
-        if (err == error.NoSpace) sayHowToFreeSpace();
-        return err;
-    };
+    );
 
     if (request == null) {
         if (preloaded_proposed orelse inline_proposed) |proposed| {
@@ -1286,7 +1271,7 @@ fn printNativeManifest(dir: []const u8) void {
     std.debug.print("qpk adapt: '{s}' already has a native '{s}'\n", .{ dir, manifest.MANIFEST_FILE });
 }
 
-fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const allocator = ctx.gpa;
     const io = ctx.io;
     const target_dir = parsed.positional(0);
@@ -1367,7 +1352,7 @@ fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
 }
 
-fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const allocator = ctx.gpa;
     const io = ctx.io;
     const dep_opt = parsed.positional(0);
@@ -1599,7 +1584,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     try std.Io.File.stdout().writeStreamingAll(io, out);
 }
 
-fn cmdInspect(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdInspect(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const allocator = ctx.gpa;
     const io = ctx.io;
     const target_opt = parsed.positional(0);
@@ -1933,7 +1918,7 @@ fn cmdInspect(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     try std.Io.File.stdout().writeStreamingAll(io, out);
 }
 
-fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const allocator = ctx.gpa;
     const io = ctx.io;
     const explicit_ep = parsed.get("--endpoint");
@@ -2263,7 +2248,7 @@ fn printTransitiveTree(
     }
 }
 
-fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const allocator = ctx.gpa;
     const io = ctx.io;
     const write_notices = parsed.has("--write-notices");
@@ -2368,7 +2353,7 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
 }
 
-fn cmdNotices(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdNotices(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const allocator = ctx.gpa;
     const io = ctx.io;
     const write_file = parsed.has("--write");
@@ -2452,7 +2437,7 @@ fn cmdNotices(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
 }
 
-fn cmdCitations(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdCitations(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const allocator = ctx.gpa;
     const io = ctx.io;
     const write_file = parsed.has("--write");
@@ -3353,7 +3338,7 @@ const RegistryListing = struct {
 };
 
 /// Only reads. Null when the repository is on the list already; fails when the registry would refuse to list it.
-fn planRegistryListing(ctx: *Ctx, top: []const u8, remote: []const u8, sign_key: ?[]const u8) anyerror!?RegistryListing {
+fn planRegistryListing(ctx: *Ctx, top: []const u8, remote: []const u8, sign_key: ?[]const u8) !?RegistryListing {
     const tool_env = ctx.cli_env.toolEnv();
     const key_path = sign_key orelse {
         std.debug.print("qpk publish: --register needs a signed release; pass `--sign-key <path>`, or set publish.sign to true\n", .{});
@@ -3390,7 +3375,7 @@ fn planRegistryListing(ctx: *Ctx, top: []const u8, remote: []const u8, sign_key:
     return .{ .base_url = base_url, .org = org, .repo = repo, .key_path = key_path, .key = key };
 }
 
-fn addRegistryListing(ctx: *Ctx, listing: *const RegistryListing) anyerror!void {
+fn addRegistryListing(ctx: *Ctx, listing: *const RegistryListing) !void {
     const name = try std.fmt.allocPrint(ctx.gpa, "{s}/{s}", .{ listing.org, listing.repo });
     defer ctx.gpa.free(name);
     errdefer std.debug.print("qpk publish: the release is public, but maybe not listed; to list it, run {f} with the same key\n", .{
@@ -3404,7 +3389,7 @@ fn addRegistryListing(ctx: *Ctx, listing: *const RegistryListing) anyerror!void 
     try writeStdoutFmt(ctx.gpa, ctx.io, "added {s}\n", .{name});
 }
 
-fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const allocator = ctx.gpa;
     const io = ctx.io;
     const env_map = ctx.env;
@@ -3916,7 +3901,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
 }
 
-fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const allocator = ctx.gpa;
     const io = ctx.io;
     const explicit_ep = parsed.get("--endpoint");
@@ -4349,7 +4334,7 @@ fn buildScanTrust(
     return out;
 }
 
-fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const gpa = ctx.gpa;
     const io = ctx.io;
     const targets = parsed.positionals.items;
@@ -4495,12 +4480,12 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     if (had_error) std.process.exit(1);
 }
 
-fn cmdHelp(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdHelp(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     _ = parsed;
     cli_args.printGlobalUsage(ctx.gpa);
 }
 
-fn cmdVersion(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdVersion(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     _ = parsed;
     const key_tag: []const u8 = if (trust.HAS_TEST_RELEASE_KEY) " [test-key]" else "";
     std.debug.print("qpk {s} ({s}){s} (quickpack for Quicksilver)\n", .{
@@ -4511,7 +4496,7 @@ fn cmdVersion(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     try bin_links.warnIfDualInstall(ctx.gpa, ctx.cli_env.homeEnv(), ctx.cli_env.buildPath());
 }
 
-fn cmdGc(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdGc(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const dry = parsed.has("--dry-run");
     const report = try history.collect(ctx.gpa, ctx.io, dry, ctx.cli_env.homeEnv(), ctx.global_dir);
     if (report.leftovers > 0) {
@@ -4520,12 +4505,12 @@ fn cmdGc(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     std.debug.print("qpk gc: eligible={d} removed={d} kept={d}\n", .{ report.eligible, report.removed, report.kept });
 }
 
-fn cmdRollback(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdRollback(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     _ = parsed;
     return fetcher.rollback(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ctx.global_dir);
 }
 
-fn cmdRecover(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdRecover(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     _ = parsed;
     const recovered = try fetcher.recoverProject(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ctx.global_dir);
     if (recovered) {
@@ -4535,20 +4520,20 @@ fn cmdRecover(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
 }
 
-fn cmdTree(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdTree(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     _ = parsed;
     return graph.run(ctx.gpa, ctx.io, .tree, null, null, ctx.cli_env.targetEnv(), null);
 }
 
-fn cmdWhy(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdWhy(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     return graph.run(ctx.gpa, ctx.io, .why, try declaredNameInProject(ctx, parsed.positional(0).?), null, ctx.cli_env.targetEnv(), null);
 }
 
-fn cmdPath(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdPath(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     return graph.run(ctx.gpa, ctx.io, .path, try declaredNameInProject(ctx, parsed.positional(0).?), parsed.get("--from"), ctx.cli_env.targetEnv(), ctx.global_dir);
 }
 
-fn cmdStorePath(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdStorePath(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     _ = parsed;
     const p = try global_store.storeRootPath(ctx.gpa, ctx.cli_env.homeEnv());
     defer ctx.gpa.free(p);
@@ -4556,7 +4541,7 @@ fn cmdStorePath(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     try std.Io.File.stdout().writeStreamingAll(ctx.io, "\n");
 }
 
-fn cmdStoreGc(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdStoreGc(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const dry_run = parsed.has("--dry-run");
     const remove_all = parsed.has("--all");
     const rep = global_store.gcStore(ctx.gpa, ctx.cli_env.homeEnv(), dry_run, remove_all) catch |err| {
@@ -4572,7 +4557,7 @@ fn cmdStoreGc(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     );
 }
 
-fn runPatchOp(ctx: *Ctx, op: patch_command.Op, parsed: *const cli_args.Parsed) anyerror!void {
+fn runPatchOp(ctx: *Ctx, op: patch_command.Op, parsed: *const cli_args.Parsed) !void {
     const dep_arg = parsed.positional(0).?;
     const target_or_path = parsed.positional(1);
     if (!manifest.isSafeName(dep_arg)) return error.InvalidArgs;
@@ -4600,30 +4585,30 @@ fn runPatchOp(ctx: *Ctx, op: patch_command.Op, parsed: *const cli_args.Parsed) a
     }
 }
 
-fn cmdPatchEdit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdPatchEdit(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     return runPatchOp(ctx, .edit, parsed);
 }
 
-fn cmdPatchAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdPatchAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     return runPatchOp(ctx, .add, parsed);
 }
 
-fn cmdPatchList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdPatchList(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     return runPatchOp(ctx, .list, parsed);
 }
 
-fn cmdPatchRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdPatchRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     return runPatchOp(ctx, .remove, parsed);
 }
 
-fn cmdSkillList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdSkillList(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     _ = parsed;
     const text = try skills.formatListAlloc(ctx.gpa);
     defer ctx.gpa.free(text);
     try std.Io.File.stdout().writeStreamingAll(ctx.io, text);
 }
 
-fn cmdSkillPrint(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdSkillPrint(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const name = parsed.positional(0) orelse skills.DEFAULT_SKILL_NAME;
     const skill = skills.lookup(name) orelse {
         std.debug.print("qpk skill: unknown skill '{s}' (run {f} to see available skills)\n", .{ name, process_scope.here(&.{.{ .id = .skill_list }}) });
@@ -4632,7 +4617,7 @@ fn cmdSkillPrint(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     try std.Io.File.stdout().writeStreamingAll(ctx.io, skill.content);
 }
 
-fn cmdSkillInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdSkillInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const gpa = ctx.gpa;
     const local = parsed.has("--local");
     const install_all = parsed.has("--all");
@@ -4683,7 +4668,7 @@ fn cmdSkillInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
 }
 
-fn cmdClean(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdClean(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     _ = parsed;
     const user_scope_gdir = try bin_links.detectUserScopeGlobalDir(ctx.gpa, ctx.cli_env.homeEnv(), ctx.global_dir);
     defer if (user_scope_gdir) |g| ctx.gpa.free(g);
@@ -4715,7 +4700,7 @@ fn cmdClean(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     std.debug.print("qpk: removed '{s}/'\n", .{manifest.STORE_DIR});
 }
 
-fn cmdBuild(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdBuild(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const gpa = ctx.gpa;
     const io = ctx.io;
     const explicit_ep = parsed.get("--endpoint");
@@ -4754,7 +4739,7 @@ fn cmdBuild(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     if (exit_code != 0) std.process.exit(exit_code);
 }
 
-fn cmdRun(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdRun(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const gpa = ctx.gpa;
     const io = ctx.io;
     const script_name = parsed.positional(0).?;
@@ -4783,7 +4768,7 @@ fn cmdRun(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     if (exit_code != 0) std.process.exit(exit_code);
 }
 
-fn cmdConfigGet(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdConfigGet(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const key_name = parsed.positional(0).?;
     const key = config.ConfigKey.parse(key_name) orelse {
         std.debug.print("qpk config: unknown key '{s}' (supported: publish.signing_key, publish.sign)\n", .{key_name});
@@ -4809,7 +4794,7 @@ fn cmdConfigGet(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
 }
 
-fn cmdConfigSet(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdConfigSet(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const scope: config.ConfigScope = if (parsed.has("--local")) .local else .global;
     const key_name = parsed.positional(0).?;
     const val = parsed.positional(1).?;
@@ -4825,7 +4810,7 @@ fn cmdConfigSet(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     };
 }
 
-fn cmdConfigUnset(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdConfigUnset(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const scope: config.ConfigScope = if (parsed.has("--local")) .local else .global;
     const key_name = parsed.positional(0).?;
     _ = config.unsetKey(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ".", scope, key_name, ctx.cli_env.toolEnv()) catch |err| {
@@ -4839,7 +4824,7 @@ fn cmdConfigUnset(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     };
 }
 
-fn cmdConfigList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdConfigList(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     _ = parsed;
     var eff = try config.resolveEffectivePublishConfig(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ".", ctx.cli_env.toolEnv());
     defer eff.deinit(ctx.gpa);
@@ -4851,7 +4836,7 @@ fn cmdConfigList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
 }
 
-fn cmdTrustAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdTrustAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const publisher = parsed.positional(0).?;
     const key_arg = parsed.positional(1).?;
     var res = trust.addTrustedPublisher(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), publisher, key_arg, ctx.cli_env.toolEnv()) catch |err| {
@@ -4876,7 +4861,7 @@ fn cmdTrustAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     });
 }
 
-fn cmdTrustList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdTrustList(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     _ = parsed;
     const entries = trust.listTrustedPublishers(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ctx.cli_env.toolEnv()) catch |err| {
         if (err == trust.Error.SshKeygenNotFound) {
@@ -4892,7 +4877,7 @@ fn cmdTrustList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
 }
 
-fn cmdTrustRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdTrustRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const publisher = parsed.positional(0).?;
     const fp_opt = parsed.get("--fingerprint");
     const removed = trust.removeTrustedPublisher(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), publisher, fp_opt, ctx.cli_env.toolEnv()) catch |err| {
@@ -4930,7 +4915,7 @@ fn printKeyError(spec: []const u8, err: publisher_keys.Error) void {
     }
 }
 
-fn cmdKeyGenerate(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdKeyGenerate(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const name = parsed.positional(0).?;
     const tool_env = ctx.cli_env.toolEnv();
     const path = publisher_keys.generate(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), name, tool_env) catch |err| {
@@ -4944,7 +4929,7 @@ fn cmdKeyGenerate(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     });
 }
 
-fn printKey(ctx: *Ctx, path: []const u8) anyerror!void {
+fn printKey(ctx: *Ctx, path: []const u8) !void {
     var key = publisher_keys.readPublicKey(ctx.gpa, ctx.io, path, ctx.cli_env.toolEnv()) catch |err| {
         printKeyError(path, err);
         return err;
@@ -4953,7 +4938,7 @@ fn printKey(ctx: *Ctx, path: []const u8) anyerror!void {
     try writeStdoutFmt(ctx.gpa, ctx.io, "file: {s}\ntype: {s}\nfingerprint: {s}\n", .{ path, key.key_type, key.fingerprint });
 }
 
-fn cmdKeySelect(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdKeySelect(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const spec = parsed.positional(0).?;
     const scope: config.ConfigScope = if (parsed.has("--local")) .local else .global;
     const home_env = ctx.cli_env.homeEnv();
@@ -4987,7 +4972,7 @@ fn cmdKeySelect(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
 }
 
-fn cmdKeyList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdKeyList(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     _ = parsed;
     const home_env = ctx.cli_env.homeEnv();
     const tool_env = ctx.cli_env.toolEnv();
@@ -5005,7 +4990,8 @@ fn cmdKeyList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer if (selected) |path| ctx.gpa.free(path);
 
     // A key that cannot be used does not hide the others, but the command fails.
-    var first_err: ?anyerror = null;
+    const RowError = @typeInfo(@typeInfo(@TypeOf(printKeyRow)).@"fn".return_type.?).error_union.error_set;
+    var first_err: ?RowError = null;
     var selected_listed = false;
     for (names) |name| {
         const path = publisher_keys.findPath(ctx.gpa, home_env, name) catch |err| {
@@ -5026,7 +5012,7 @@ fn cmdKeyList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 }
 
 /// One line of `qpk key list`.
-fn printKeyRow(ctx: *Ctx, name: []const u8, path: []const u8, selected: ?config.ConfigScope) anyerror!void {
+fn printKeyRow(ctx: *Ctx, name: []const u8, path: []const u8, selected: ?config.ConfigScope) !void {
     var key = publisher_keys.readPublicKey(ctx.gpa, ctx.io, path, ctx.cli_env.toolEnv()) catch |err| {
         printKeyError(path, err);
         return err;
@@ -5044,7 +5030,7 @@ fn printKeyRow(ctx: *Ctx, name: []const u8, path: []const u8, selected: ?config.
 }
 
 /// The path of the key that the command names, or of the selected key.
-fn keyArgPath(ctx: *Ctx, named: ?[]const u8) anyerror![]u8 {
+fn keyArgPath(ctx: *Ctx, named: ?[]const u8) ![]u8 {
     const home_env = ctx.cli_env.homeEnv();
     if (named) |spec| {
         return publisher_keys.findPath(ctx.gpa, home_env, spec) catch |err| {
@@ -5063,13 +5049,13 @@ fn keyArgPath(ctx: *Ctx, named: ?[]const u8) anyerror![]u8 {
     return ctx.gpa.dupe(u8, path);
 }
 
-fn cmdKeyShow(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdKeyShow(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const path = try keyArgPath(ctx, parsed.positional(0));
     defer ctx.gpa.free(path);
     try printKey(ctx, path);
 }
 
-fn cmdKeyExport(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdKeyExport(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const path = try keyArgPath(ctx, parsed.positional(0));
     defer ctx.gpa.free(path);
     var key = publisher_keys.readPublicKey(ctx.gpa, ctx.io, path, ctx.cli_env.toolEnv()) catch |err| {
@@ -5085,11 +5071,11 @@ fn screen(text: []const u8) manifest.ScreenText {
 }
 
 /// Only ASCII: no text of the registry reaches the terminal as it is.
-fn printRegistryJson(ctx: *Ctx, value: anytype) anyerror!void {
+fn printRegistryJson(ctx: *Ctx, value: anytype) !void {
     try writeStdoutFmt(ctx.gpa, ctx.io, "{f}\n", .{std.json.fmt(value, .{ .whitespace = .indent_2, .escape_unicode = true })});
 }
 
-fn cmdRegistryOrgs(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdRegistryOrgs(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const base_url = try registry.baseUrlAlloc(ctx.gpa, ctx.cli_env.cfg.get(.qpk_registry_url));
     defer ctx.gpa.free(base_url);
     const orgs = try registry.orgs(ctx.gpa, ctx.io, base_url, ctx.cli_env.toolEnv());
@@ -5100,7 +5086,7 @@ fn cmdRegistryOrgs(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
 }
 
-fn cmdRegistryShow(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdRegistryShow(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const name = try registry.orgNameAlloc(ctx.gpa, parsed.positional(0).?);
     defer ctx.gpa.free(name);
     const base_url = try registry.baseUrlAlloc(ctx.gpa, ctx.cli_env.cfg.get(.qpk_registry_url));
@@ -5116,7 +5102,7 @@ fn cmdRegistryShow(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
 }
 
-fn cmdRegistryHistory(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdRegistryHistory(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const name = try registry.orgNameAlloc(ctx.gpa, parsed.positional(0).?);
     defer ctx.gpa.free(name);
     const base_url = try registry.baseUrlAlloc(ctx.gpa, ctx.cli_env.cfg.get(.qpk_registry_url));
@@ -5137,7 +5123,7 @@ fn cmdRegistryHistory(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 }
 
 /// The public key at `path`, of the only type that the registry takes.
-fn readRegistryKey(ctx: *Ctx, path: []const u8) anyerror!trust.SshPublicKeyInfo {
+fn readRegistryKey(ctx: *Ctx, path: []const u8) !trust.SshPublicKeyInfo {
     var key = publisher_keys.readPublicKey(ctx.gpa, ctx.io, path, ctx.cli_env.toolEnv()) catch |err| {
         printKeyError(path, err);
         return err;
@@ -5151,7 +5137,7 @@ fn readRegistryKey(ctx: *Ctx, path: []const u8) anyerror!trust.SshPublicKeyInfo 
 }
 
 /// Returns only when the user typed the name of the organization.
-fn confirmRegistryDelete(io: std.Io, base_url: []const u8, org: []const u8) anyerror!void {
+fn confirmRegistryDelete(io: std.Io, base_url: []const u8, org: []const u8) !void {
     if (!quickterm.stdinIsTty() or !quickterm.isTty(std.Io.File.stderr().handle)) {
         std.debug.print("qpk registry: delete is forever; without a terminal it needs --yes\n", .{});
         return error.InvalidArgs;
@@ -5170,7 +5156,7 @@ fn confirmRegistryDelete(io: std.Io, base_url: []const u8, org: []const u8) anye
 }
 
 /// Every command that changes the registry. It has the name of its action.
-fn cmdRegistryChange(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+fn cmdRegistryChange(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const action = std.meta.stringToEnum(registry.Action, parsed.spec.name).?;
     const target = parsed.positional(0).?;
     const has_repo = action == .add or action == .remove;
@@ -5241,61 +5227,62 @@ fn cmdRegistryChange(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     try writeStdoutFmt(ctx.gpa, ctx.io, "{s} {s}{s}{s}\n", .{ done, org, if (repo == null) "" else "/", repo orelse "" });
 }
 
-fn handlerFor(id: cli_args.CommandId) Handler {
-    return switch (id) {
-        .help => cmdHelp,
-        .version => cmdVersion,
-        .tree => cmdTree,
-        .why => cmdWhy,
-        .path => cmdPath,
-        .patch_edit => cmdPatchEdit,
-        .patch_add => cmdPatchAdd,
-        .patch_list => cmdPatchList,
-        .patch_remove => cmdPatchRemove,
-        .init => cmdInit,
-        .add => cmdAdd,
-        .remove => cmdRemove,
-        .uninstall => cmdUninstall,
-        .approve => cmdApprove,
-        .lock => cmdLock,
-        .install => cmdInstall,
-        .build => cmdBuild,
-        .update => cmdUpdate,
-        .adapt => cmdAdapt,
-        .resolve => cmdResolve,
-        .inspect => cmdInspect,
-        .verify => cmdVerify,
-        .scan => cmdScan,
-        .licenses => cmdLicenses,
-        .notices => cmdNotices,
-        .citations => cmdCitations,
-        .publish => cmdPublish,
-        .skill_list => cmdSkillList,
-        .skill_print => cmdSkillPrint,
-        .skill_install => cmdSkillInstall,
-        .list => cmdList,
-        .run => cmdRun,
-        .rollback => cmdRollback,
-        .recover => cmdRecover,
-        .gc => cmdGc,
-        .clean => cmdClean,
-        .store_gc => cmdStoreGc,
-        .store_path => cmdStorePath,
-        .config_get => cmdConfigGet,
-        .config_set => cmdConfigSet,
-        .config_unset => cmdConfigUnset,
-        .config_list => cmdConfigList,
-        .trust_add => cmdTrustAdd,
-        .trust_list => cmdTrustList,
-        .trust_remove => cmdTrustRemove,
-        .key_generate => cmdKeyGenerate,
-        .key_select => cmdKeySelect,
-        .key_list => cmdKeyList,
-        .key_show => cmdKeyShow,
-        .key_export => cmdKeyExport,
-        .registry_orgs => cmdRegistryOrgs,
-        .registry_show => cmdRegistryShow,
-        .registry_history => cmdRegistryHistory,
+/// The error set is inferred: `command_error.report` sees every name that a command can return.
+fn runCommand(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
+    return switch (parsed.spec.id) {
+        .help => cmdHelp(ctx, parsed),
+        .version => cmdVersion(ctx, parsed),
+        .tree => cmdTree(ctx, parsed),
+        .why => cmdWhy(ctx, parsed),
+        .path => cmdPath(ctx, parsed),
+        .patch_edit => cmdPatchEdit(ctx, parsed),
+        .patch_add => cmdPatchAdd(ctx, parsed),
+        .patch_list => cmdPatchList(ctx, parsed),
+        .patch_remove => cmdPatchRemove(ctx, parsed),
+        .init => cmdInit(ctx, parsed),
+        .add => cmdAdd(ctx, parsed),
+        .remove => cmdRemove(ctx, parsed),
+        .uninstall => cmdUninstall(ctx, parsed),
+        .approve => cmdApprove(ctx, parsed),
+        .lock => cmdLock(ctx, parsed),
+        .install => cmdInstall(ctx, parsed),
+        .build => cmdBuild(ctx, parsed),
+        .update => cmdUpdate(ctx, parsed),
+        .adapt => cmdAdapt(ctx, parsed),
+        .resolve => cmdResolve(ctx, parsed),
+        .inspect => cmdInspect(ctx, parsed),
+        .verify => cmdVerify(ctx, parsed),
+        .scan => cmdScan(ctx, parsed),
+        .licenses => cmdLicenses(ctx, parsed),
+        .notices => cmdNotices(ctx, parsed),
+        .citations => cmdCitations(ctx, parsed),
+        .publish => cmdPublish(ctx, parsed),
+        .skill_list => cmdSkillList(ctx, parsed),
+        .skill_print => cmdSkillPrint(ctx, parsed),
+        .skill_install => cmdSkillInstall(ctx, parsed),
+        .list => cmdList(ctx, parsed),
+        .run => cmdRun(ctx, parsed),
+        .rollback => cmdRollback(ctx, parsed),
+        .recover => cmdRecover(ctx, parsed),
+        .gc => cmdGc(ctx, parsed),
+        .clean => cmdClean(ctx, parsed),
+        .store_gc => cmdStoreGc(ctx, parsed),
+        .store_path => cmdStorePath(ctx, parsed),
+        .config_get => cmdConfigGet(ctx, parsed),
+        .config_set => cmdConfigSet(ctx, parsed),
+        .config_unset => cmdConfigUnset(ctx, parsed),
+        .config_list => cmdConfigList(ctx, parsed),
+        .trust_add => cmdTrustAdd(ctx, parsed),
+        .trust_list => cmdTrustList(ctx, parsed),
+        .trust_remove => cmdTrustRemove(ctx, parsed),
+        .key_generate => cmdKeyGenerate(ctx, parsed),
+        .key_select => cmdKeySelect(ctx, parsed),
+        .key_list => cmdKeyList(ctx, parsed),
+        .key_show => cmdKeyShow(ctx, parsed),
+        .key_export => cmdKeyExport(ctx, parsed),
+        .registry_orgs => cmdRegistryOrgs(ctx, parsed),
+        .registry_show => cmdRegistryShow(ctx, parsed),
+        .registry_history => cmdRegistryHistory(ctx, parsed),
         .registry_register,
         .registry_add,
         .registry_remove,
@@ -5308,8 +5295,8 @@ fn handlerFor(id: cli_args.CommandId) Handler {
         .registry_alias,
         .registry_describe,
         .registry_delete,
-        => cmdRegistryChange,
-        .script_shorthand => cmdRun,
+        => cmdRegistryChange(ctx, parsed),
+        .script_shorthand => cmdRun(ctx, parsed),
         .patch_group, .skill_group, .store_group, .config_group, .trust_group, .key_group, .registry_group => unreachable,
     };
 }
@@ -5483,7 +5470,14 @@ fn startUserPackages(ctx: *Ctx, command: cli_args.CommandId, args: []const []con
     ctx.gpa.free(try global_store.ensureGlobalProjectDir(ctx.gpa, ctx.cli_env.homeEnv(), true));
 }
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) u8 {
+    var command: ?cli_args.CommandId = null;
+    run(init, &command) catch |err| return command_error.report(command, err);
+    return 0;
+}
+
+/// `command` becomes the command of the user as soon as it is known.
+fn run(init: std.process.Init, command: *?cli_args.CommandId) !void {
     const gpa = init.gpa;
     const io = init.io;
     var env_diag: qsenv.ParseDiagnostic = .{};
@@ -5540,6 +5534,7 @@ pub fn main(init: std.process.Init) !void {
             return err;
         };
         defer parsed.deinit(gpa);
+        command.* = parsed.spec.id;
         if (parsed.help) {
             cli_args.printUsage(gpa, parsed.parent, parsed.spec);
             return;
@@ -5552,12 +5547,7 @@ pub fn main(init: std.process.Init) !void {
         const gdir_owned = try enterGlobalProjectIfRequested(&ctx, &parsed, &rewritten_specs);
         defer if (gdir_owned) |g| gpa.free(g);
         try process_scope.setProcessScope(.of(gdir_owned != null, null));
-        const handler: Handler = handlerFor(parsed.spec.id);
-        handler(&ctx, &parsed) catch |err| {
-            if (err == error.UnknownTargetTriple) std.process.exit(2);
-            return err;
-        };
-        return;
+        return runCommand(&ctx, &parsed);
     }
 
     try process_scope.setProcessScope(.project);
@@ -5578,12 +5568,8 @@ pub fn main(init: std.process.Init) !void {
                 return err;
             };
             defer parsed.deinit(gpa);
-            const handler: Handler = handlerFor(parsed.spec.id);
-            handler(&ctx, &parsed) catch |err| {
-                if (err == error.UnknownTargetTriple) std.process.exit(2);
-                return err;
-            };
-            return;
+            command.* = parsed.spec.id;
+            return runCommand(&ctx, &parsed);
         }
     }
 

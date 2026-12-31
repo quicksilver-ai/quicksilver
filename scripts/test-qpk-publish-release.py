@@ -3305,7 +3305,8 @@ def main():
             other = os.path.join(work, "t15l-kept-approve-new")
             t15l_write(other, "local-new", t15l_edge("pkg-three", 'version: "^0.1.0"'))
             r = t15l_run(project, known, "approve", f"path:{other}", refused=("needs the signed release",))
-            steps = re.findall(r"`(qpk [^`]+)`", r.stderr)
+            # The general advice of a failed command starts at its last message, `qpk approve: ...`.
+            steps = re.findall(r"`(qpk [^`]+)`", r.stderr.split("\nqpk approve: ")[0])
             assert steps == [f"qpk add --no-install path:{other}", "qpk lock", "qpk install"], r.stderr
             for step in steps:
                 t15l_run(project, known, *step.split()[1:])

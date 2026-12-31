@@ -48,6 +48,7 @@ const skills_mod = @import("skills.zig");
 const registry_mod = @import("registry.zig");
 
 comptime {
+    _ = @import("command_error.zig");
     _ = store_mod;
     _ = receipt_tests;
     _ = global_store_tests;
