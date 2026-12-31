@@ -11,6 +11,8 @@ description: >-
 
 Use this skill to split monolithic GPU shaders into compile-time-checked **Kernel Group DAGs (KGDAGs)** with Quicksilver's `quickgroup_fusion` package (`packages/groups/fusion`).
 
+For a kernel package outside the Quicksilver repository, start with `qpk init --template kernel-kgdag <name>` in an empty folder. It makes one small Metal kernel with its graph, a check of the compiled shader and a GPU test.
+
 ## 1. Core Architectural Invariants
 
 1. **One KGDAG structure per block across quant formats. Swap only the decoder and epilogue hooks.**

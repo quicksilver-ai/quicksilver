@@ -1,0 +1,103 @@
+//! The description of the kernel. It reads BF16 values, calls `Scale` for each one, and writes BF16 values.
+//! BF16 is a 16-bit float: the upper half of a 32-bit float.
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const fusion = @import("quickgroup_fusion");
+
+const contract = fusion.contract;
+const tree = fusion.tree;
+const shared = fusion.graphs;
+
+/// How the Metal compiler may change calculations. `mlx_safe` keeps NaN and -0.0 correct. `fast` does not.
+/// The check of the shader and the GPU test use this value. Compile the kernel with the same one in your program.
+pub const math_mode: contract.MathMode = .mlx_safe;
+
+const f32_type: contract.ValueType = .{ .dtype = .float32 };
+
+/// Your part: the C++ code in `kernels/scale.qkh.hpp`, and what it takes and returns.
+const scale: tree.KernelNode = .{
+    .id = "scale",
+    .contract = .{
+        .role = .hook_prologue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &shared.TILE_1x64x16,
+        .type_pairs = &.{.{ .in = f32_type, .out = f32_type }},
+        .width_ratio = shared.RATIO_1_1,
+        .output_transform = .none,
+        // Each operand is a parameter of the kernel. The C++ code reads it as `ctx.qs__op_<name>`.
+        .operands = &.{
+            .{ .name = "scale", .spec = .scalar_f32, .required = true },
+        },
+        .needs_context = contract.ContextMask.empty,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "Scale",
+        .cpp_header = "kernels/scale.qkh.hpp",
+    },
+    .cpu_ref = scaleOnCpu,
+    .impls = shared.METAL_ONLY_BACKEND,
+    // This part runs first. It reads the BF16 value and makes a 32-bit float of it.
+    .prologue = &shared.node_bf16_elem_loader,
+    .epilogue = null,
+};
+
+/// The same calculation in Zig. The GPU test compares the kernel with it.
+fn scaleOnCpu(ctx: *tree.CpuRefContext) anyerror!void {
+    for (ctx.values) |*value| value.* *= ctx.aux[0];
+}
+
+/// The kernel: a loop over all values from Quicksilver, with your part in it.
+pub const graph: tree.Graph = graph: {
+    var g = shared.graph_smoke_map_identity;
+    const map = &g.single.map;
+    map.id = "scale";
+    map.slots.in = &scale;
+    // To write the result in another way, describe your own store as above, with the role `.hook_epilogue`:
+    //   map.slots.store = &my_store;
+    // To use your own loop, name its C++ struct and file, and add the file to build.zig and src/gen.zig:
+    //   map.contract.cpp_symbol = "MyLoop";
+    //   map.contract.cpp_header = "kernels/my_loop.qkh.hpp";
+    break :graph g;
+};
+
+pub const root = graph.single;
+pub const function_name = "qs_fus__" ++ root.id();
+/// The parameters of the kernel, in the order of the generated Metal code.
+pub const Params = fusion.params.HostParamsType(root);
+/// The buffer numbers of the kernel.
+pub const abi = fusion.params.deriveRootAbiLayout(root, .metal);
+
+comptime {
+    // This stops the build if the parts do not fit together.
+    _ = tree.assertValidGraph(graph, .fast_lossless, .metal);
+}
+
+/// What the kernel must write for `input`.
+pub fn expected(comptime n: usize, input: [n]u16, factor: f32) ![n]u16 {
+    var values: [n]f32 = undefined;
+    for (&values, input) |*value, bits| value.* = qs.bf16ToF32(bits);
+    var ctx: tree.CpuRefContext = .{
+        .trace = null,
+        .allocator = null,
+        .values = &values,
+        .aux = &.{factor},
+        .weights = &.{},
+        .rows = 1,
+        .cols = n,
+        .math_order = .fast_lossless,
+    };
+    try tree.runComposedCpuRef(graph, &ctx);
+    var out: [n]u16 = undefined;
+    for (&out, values) |*bits, value| bits.* = qs.f32ToBf16(value);
+    return out;
+}
+
+test "the calculation in Zig" {
+    // 1, -2, -0.0 and NaN, each times 1.5
+    const got = try expected(4, .{ 0x3f80, 0xc000, 0x8000, 0x7fc0 }, 1.5);
+    try std.testing.expectEqual([4]u16{ 0x3fc0, 0xc040, 0x8000, 0x7fc0 }, got);
+}

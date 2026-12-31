@@ -377,14 +377,14 @@ pub const rows = [_]Row{
                 .remover = "none: build audit tool outside quickpack",
             },
             .{
-                .site = .{ .path = "src/registry_lifecycle_tests.zig", .decl = "fork" },
+                .site = .{ .path = "packages/quickweights/test/registry_lifecycle_tests.zig", .decl = "fork" },
                 .name = "fork",
                 .count = 1,
                 .reason = "test-only extern fork declaration for post-fork lifecycle safety test",
                 .remover = "none: test-only helper in *_tests.zig",
             },
             .{
-                .site = .{ .path = "src/registry_lifecycle_tests.zig", .decl = "compileSharedCExtra" },
+                .site = .{ .path = "packages/quickweights/test/registry_lifecycle_tests.zig", .decl = "compileSharedCExtra" },
                 .name = "argv",
                 .count = 1,
                 .reason = "test-only fixture compiler invokes zig cc to build test shared libraries",

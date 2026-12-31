@@ -31,11 +31,13 @@ A package from `quicksilver-ai` without a signed release needs a full commit has
 ### Install an engine and serve a model
 
 ```sh
-qpk i github:quicksilver-ai/qwen4@<full commit hash>
-qsrv --model <model folder>
+qpk add github:quicksilver-ai/qwen4@0.1.0
+qsrv --variant hint8 --model <model folder>
 ```
 
-On a terminal, `qpk i` asks once whether it may build the engine. In a script, approve first:
+`@0.1.0`, without a `v`, installs the signed, ready-built release, so nothing is built. qpk 0.7.0 finds a version only with `qpk add`; a newer qpk also takes `qpk i`. The [qwen4 README](https://github.com/quicksilver-ai/qwen4/blob/v0.1.0/README.md#get-a-model-pack) names the model packs and the `--variant` of each.
+
+A package without a signed release is built from source. On a terminal, `qpk i` asks once whether it may build it. In a script, approve first:
 
 ```sh
 qpk approve github:quicksilver-ai/qwen4@<full commit hash>

@@ -3052,7 +3052,7 @@ fn buildRuntimeMetalUnitSpecs(a: std.mem.Allocator) ![]MetalUnitSpec {
 
 fn usage() noreturn {
     std.debug.print(
-        "usage: kernel-groups-check --repo <repo_root> --gen-dev <gen_dev_dir> [--imports <imports.tsv>] [--zig <zig_exe>] [--root-steps <file>] [--group <name> <u1,u2,...>]...\n",
+        "usage: kernel-groups-check --repo <repo_root> --gen-dev <gen_dev_dir> [--imports <imports.tsv>] [--zig <zig_exe>] [--root-steps <file>] [--unconfigured <path>]... [--group <name> <u1,u2,...>]...\n",
         .{},
     );
     std.process.exit(2);
@@ -3071,6 +3071,8 @@ pub fn main(init: std.process.Init) !void {
     var zig_exe_path: ?[]const u8 = null;
     var zig_cache_path: ?[]const u8 = null;
     var root_steps_path: ?[]const u8 = null;
+    var unconfigured: std.ArrayList([]const u8) = .empty;
+    defer unconfigured.deinit(a);
     var groups: std.ArrayList(GroupUnitList) = .empty;
     defer {
         for (groups.items) |g| a.free(g.units);
@@ -3110,6 +3112,10 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--root-steps")) {
             if (i + 1 >= args.len) usage();
             root_steps_path = args[i + 1];
+            i += 2;
+        } else if (std.mem.eql(u8, args[i], "--unconfigured")) {
+            if (i + 1 >= args.len) usage();
+            try unconfigured.append(a, args[i + 1]);
             i += 2;
         } else if (std.mem.eql(u8, args[i], "--group")) {
             if (i + 2 >= args.len) usage();
@@ -3202,6 +3208,7 @@ pub fn main(init: std.process.Init) !void {
             .zig_exe = zig_exe_path,
             .zig_cache_dir = zig_cache_path,
             .root_steps = root_steps,
+            .unconfigured_paths = unconfigured.items,
             .repo_abs_path = repo_abs_path orelse rpath,
         }) catch |err| {
             std.debug.print("[package-deps-check] FAILED: {s}\n", .{@errorName(err)});

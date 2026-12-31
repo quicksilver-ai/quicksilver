@@ -11,8 +11,9 @@
 #
 # usage: scripts/publish-qpk-release.sh --run <run id> --tag <qpk-vX.Y.Z|qsrv-vX.Y.Z> --sign-key <file> [--dry-run | --yes]
 #
-# It shows the files and asks before `qpk publish --apply`, which makes the signed tag, uploads the files and
-# publishes. --dry-run stops there. --yes does not ask; without a terminal, publishing needs it.
+# It shows the files, and --dry-run stops there. Then it checks the private key and Zig, and asks before
+# `qpk publish --apply`, which makes the signed tag, uploads the files and publishes. --yes does not ask;
+# without a terminal, publishing needs it.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -128,11 +129,6 @@ if [[ "$dry_run" -eq 1 ]]; then
   echo "publish-qpk-release: --dry-run, nothing is signed or published"
   exit 0
 fi
-if [[ "$yes" -eq 0 ]]; then
-  answer=""
-  read -r -p "A published version cannot be changed. Type $tag to publish it: " answer || true
-  [[ "$answer" == "$tag" ]] || fail "not confirmed, nothing is signed or published"
-fi
 # A .pub file proves nothing about the key that signs. A release signed by another key cannot be repaired:
 # every qpk refuses it, and its version is used up.
 [[ "$sign_key" != *.pub ]] || fail "--sign-key must be the private key to publish"
@@ -141,4 +137,10 @@ grep -Fxq "$signing_key" <<< "$release_keys" || fail "$sign_key signs with anoth
 # `qpk publish` builds the source archive once, to check it.
 zig_version=$(jq -r .zig "$dist/provenance.json")
 [[ "$(zig version)" == "$zig_version" ]] || fail "Zig $zig_version must be on PATH"
+# The question comes last: after the answer only `qpk publish` can still fail.
+if [[ "$yes" -eq 0 ]]; then
+  answer=""
+  read -r -p "A published version cannot be changed. Type $tag to publish it: " answer || true
+  [[ "$answer" == "$tag" ]] || fail "not confirmed, nothing is signed or published"
+fi
 "$work/bin/qpk" publish --apply --yes "${publish_args[@]}" --sign-key "$sign_key"

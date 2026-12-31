@@ -1281,6 +1281,10 @@ pub const InstallOptions = struct {
     github_api_url: ?[]const u8 = null,
     /// When true (`--from-source`), skip ready-built release archives and build from source (#1549).
     from_source: bool = false,
+    /// Only the manifest of the package counts, and its kind is not known yet. A ready-built archive
+    /// matches only with the right kind, so this takes the source archive, which every release has,
+    /// and leaves the choice for this machine, and the lines about it, to the install that follows.
+    manifest_only: bool = false,
     /// Optional host-match snapshot for `#1641` ready-built release selection & signature checks.
     prebuilt_host: ?release_fetch.PrebuiltHost = null,
     /// Internal: locked release `tag` from snapshot (`LockEntry.tag`, #1549).
@@ -5135,7 +5139,7 @@ pub fn installDepWithOptions(
     // mutations are applied to the source tree and `prepared_sha256` is platform-independent
     // across machines (never hashing a patched prebuilt tree).
     const has_local_mutations = dep.patches.items.len > 0 or dep.effectiveAdapter() != .none;
-    const force_source = options.from_source or has_local_mutations;
+    const force_source = options.from_source or options.manifest_only or has_local_mutations;
     if (!options.allow_resolution and options.from_source and options.locked_archive_kind == .prebuilt) {
         const aname = options.locked_archive_name orelse "prebuilt archive";
         std.debug.print(
@@ -5379,7 +5383,7 @@ pub fn installDepWithOptions(
                             facts.verified_release = sel.signature_verified;
                             if (mayServe(facts, need) == .not_signed)
                                 return refuseUnsignedSource(dep, slug, tag_s, bound_sha, "has a release whose signature was not verified");
-                            if (sel.selection_note.len > 0) {
+                            if (sel.selection_note.len > 0 and !options.manifest_only) {
                                 std.debug.print("qpk: {s}: {s}\n", .{ dep.name, sel.selection_note });
                             }
                             if (!options.allow_resolution) {
@@ -5513,7 +5517,7 @@ pub fn installDepWithOptions(
                                     release_fetch.Error.IoFailed => FetchError.IoFailed,
                                     else => FetchError.SecurityScanFailed,
                                 };
-                                try noteFilesNotInRelease(allocator, dep, install_rel);
+                                if (!options.manifest_only) try noteFilesNotInRelease(allocator, dep, install_rel);
                                 computed_pre_digest = extracted_digest;
                                 if (src_layout_res.closure_subdir) |cs| {
                                     if (dep.effectiveAdapter() != .none) {

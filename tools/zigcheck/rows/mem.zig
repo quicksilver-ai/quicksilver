@@ -22,14 +22,14 @@ pub const rows = [_]Row{
         },
         .allow = &.{
             .{
-                .site = .{ .path = "src/memory_budget_owner_tests.zig", .decl = "makeUnifiedProfile" },
+                .site = .{ .path = "packages/quickweights/test/memory_budget_owner_tests.zig", .decl = "makeUnifiedProfile" },
                 .name = "recommended_working_set_bytes",
                 .count = 1,
                 .reason = "headless test profile fixture helper",
                 .remover = "none: test harness fixture",
             },
             .{
-                .site = .{ .path = "src/pagesize_slice_b_tests.zig", .decl = "makeProfile" },
+                .site = .{ .path = "packages/quickweights/test/pagesize_slice_b_tests.zig", .decl = "makeProfile" },
                 .name = "recommended_working_set_bytes",
                 .count = 1,
                 .reason = "headless test profile fixture helper",
