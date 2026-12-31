@@ -8,7 +8,7 @@
 //! - `slot_pool`: strict `free -> prefilling -> decoding -> finishing -> free` slot lifecycle
 //!   backed by generation-tagged `Handle`s (`SlotTable(Slot)`), ref-counted physical KV page
 //!   allocator, SSM/GDN checkpoint rollback, and O(1) active-slot compaction for `B=1..64`.
-//! - `scheduler`: memory admission controller (`Bill.fitsAfterEviction`), priority/background
+//! - `scheduler`: memory admission controller (`Scheduler.fit`), priority/background
 //!   fair scheduling with anti-starvation, exclusive single-flight without head-of-line blocking,
 //!   chunked prefill + decode interleaving, handle-checked commits, and zero-allocation `B=1..64`
 //!   `StepPlan` formation.

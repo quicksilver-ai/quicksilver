@@ -3,8 +3,8 @@
 //! `Scheduler` — Continuous Batching, Memory Admission & Chunked Prefill-Interleave Planner.
 //!
 //! Integrates `RadixPrefixCache` and `SlotPool` into a deterministic, zero-stub serving scheduler:
-//! - Memory admission controller with `Bill.fits()` / `Bill.fitsAfterEviction()` crediting ONLY
-//!   provably `reclaimable` cache bytes (never pinned residency or the prompt's own matched prefix).
+//! - One answer to "does it fit" (`fit`), crediting ONLY provably `reclaimable` cache bytes (never pinned
+//!   residency or the prompt's own matched prefix).
 //! - One order of requests (`goesBefore`) for slots and for prompt parts: a long wait, then short prompts, then
 //!   priority (`background` / `normal` / `high`), then arrival.
 //! - Exclusive single-flight admission without head-of-line blocking + memory-hold drain guard.
@@ -85,29 +85,14 @@ pub const AdmissionVerdict = enum(i32) {
 /// - `evictable`: total resident cache bytes (pinned + unpinned).
 /// - `reclaimable`: bytes provably freeable right now (excluding pinned nodes AND any unpinned
 ///   prefix that this prompt itself will match and pin upon restore).
-/// - `fitsAfterEviction()` credits ONLY `reclaimable`, NEVER `evictable`.
+///
+/// Only `Scheduler.fit` decides from it. It credits ONLY `reclaimable`, NEVER `evictable`.
 pub const Bill = extern struct {
     needed: u64 = 0,
     available: u64 = 0,
     evictable: u64 = 0,
     reclaimable: u64 = 0,
     chunk: u64 = 0,
-
-    pub fn fits(self: Bill) bool {
-        return self.needed <= self.available;
-    }
-
-    pub fn evictionCredit(self: Bill) u64 {
-        return self.reclaimable;
-    }
-
-    pub fn fitsAfterEviction(self: Bill) bool {
-        return self.needed <= self.available +| self.evictionCredit();
-    }
-
-    pub fn pinnedResidentBytes(self: Bill) u64 {
-        return self.evictable -| self.evictionCredit();
-    }
 };
 
 /// The value of `SchedulerConfig.memory_budget_bytes` for "no budget": only the page pool limits the memory.
@@ -430,7 +415,7 @@ pub const Scheduler = struct {
         };
     }
 
-    /// Evaluate admission verdict for a candidate request using `Bill.fits()` / `Bill.fitsAfterEviction()`.
+    /// The answer of `fit` for a request that would arrive now, behind the old requests in the queue.
     pub fn checkAdmission(
         self: *const Scheduler,
         prompt_tokens: []const i32,
@@ -439,24 +424,15 @@ pub const Scheduler = struct {
         transient_extra_bytes: u64,
         out_bill: ?*Bill,
     ) AdmissionVerdict {
-        const bill = self.computeBill(prompt_tokens, max_new_tokens, skip_prefix_cache, transient_extra_bytes);
-        if (out_bill) |b| b.* = bill;
-        if (!self.canEverFit(prompt_tokens.len, max_new_tokens, transient_extra_bytes)) return .refuse;
-        if (bill.fits()) return .admit;
-        if (bill.fitsAfterEviction()) return .evict_and_admit;
-        return .hold_for_memory;
+        const answer = self.fit(prompt_tokens, max_new_tokens, skip_prefix_cache, transient_extra_bytes, .ofQueue(self));
+        if (out_bill) |b| b.* = answer.bill;
+        return answer.verdict;
     }
 
     /// The memory of a whole request, without credit for cached pages: they stay in memory while it runs.
     fn fullBytes(self: *const Scheduler, prompt_len: usize, max_new_tokens: u32, transient_extra_bytes: u64) u64 {
         const tokens: u32 = @intCast(@min(prompt_len + @as(usize, max_new_tokens), std.math.maxInt(u32)));
         return (@as(u64, self.slot_pool.pagesForTokens(tokens)) *| self.cfg.bytes_per_page) +| transient_extra_bytes;
-    }
-
-    /// The only reason to refuse a request for its memory. The answer never changes for a request, so `submit` asks
-    /// once, and every request in the queue can run when the others are done.
-    fn canEverFit(self: *const Scheduler, prompt_len: usize, max_new_tokens: u32, transient_extra_bytes: u64) bool {
-        return self.fullBytes(prompt_len, max_new_tokens, transient_extra_bytes) <= self.effectiveMemoryBudget();
     }
 
     /// Evict at least `want_bytes` from `radix_cache` and release radix refs in `self.ledger`
@@ -568,7 +544,7 @@ pub const Scheduler = struct {
     fn teardownSlot(self: *Scheduler, slot_handle: Handle, commit_prefix: bool) Error!void {
         const s = self.slot_pool.get(slot_handle) catch return Error.StaleHandle;
         if (commit_prefix and (s.flags & SUBMIT_FLAG_SKIP_PREFIX_CACHE) == 0) {
-            self.commitSlotPrefixToCache(slot_handle);
+            self.commitSlotPrefixToCache(slot_handle, std.math.maxInt(u32));
         }
         const pin_to_release = s.prefix_pin;
         const reserved = s.reserved_bytes;
@@ -593,14 +569,14 @@ pub const Scheduler = struct {
     /// Commit any full uncommitted KV pages on `slot_handle` into `radix_cache`, retaining radix
     /// refs and authoritative `committed_tokens` in `self.ledger` via `retainCommittedPages`
     /// (`#409` B03/B11), releasing extra refs for already-cached prefix pages, and transferring
-    /// the slot's per-holder pin.
-    fn commitSlotPrefixToCache(self: *Scheduler, slot_handle: Handle) void {
+    /// the slot's per-holder pin. Only the first `max_tokens` tokens go into the cache.
+    fn commitSlotPrefixToCache(self: *Scheduler, slot_handle: Handle, max_tokens: u32) void {
         const s = self.slot_pool.get(slot_handle) catch return;
         const seq = self.slot_pool.seqHandle(slot_handle) catch return;
         const ps: usize = self.cfg.page_size;
         const cur_len = self.slot_pool.kvLen(slot_handle) catch return;
         const pages = self.slot_pool.pageTable(slot_handle) catch return;
-        const committed_tokens = @min(@as(usize, cur_len), s.tokens.items.len);
+        const committed_tokens = @min(@as(usize, @min(cur_len, max_tokens)), s.tokens.items.len);
         const full_pages = @min(committed_tokens / ps, pages.len);
         if (full_pages == 0) return;
 
@@ -733,6 +709,14 @@ pub const Scheduler = struct {
         return self.fullBytes(req.prompt_tokens.len, req.max_new_tokens, req.transient_extra_bytes);
     }
 
+    /// The most memory that a request of `full_bytes` can keep from others while it runs. Another request can cache the
+    /// same prompt first. Then this one has its own pages and also pins the cached ones: at most one copy of each full
+    /// prompt page, because running requests cache only their prompts and hold one pin.
+    pub fn heldBytes(self: *const Scheduler, full_bytes: u64, prompt_len: usize, skip_prefix_cache: bool) u64 {
+        if (skip_prefix_cache) return full_bytes;
+        return full_bytes +| @as(u64, prompt_len / self.cfg.page_size) *| self.cfg.bytes_per_page;
+    }
+
     /// Memory keeps the request waiting. From the first such step on, it becomes old.
     fn hold(self: *const Scheduler, req: *PendingRequest) void {
         if (req.held_since_step == null) req.held_since_step = self.step_counter;
@@ -756,29 +740,70 @@ pub const Scheduler = struct {
         fn add(self: *OldDemand, sched: *const Scheduler, req: *const PendingRequest) void {
             const since = sched.oldSince(req) orelse return;
             var bytes = sched.pendingBytes(req);
-            std.debug.assert(bytes <= sched.effectiveMemoryBudget()); // canEverFit
+            std.debug.assert(bytes <= sched.effectiveMemoryBudget()); // `submit` refused all others
             for (sched.slot_pool.activeSlots()) |sh| {
                 const s = sched.slot_pool.getConst(sh) catch continue;
-                if (s.admitted_step >= since) bytes +|= s.full_bytes;
+                const skip_cache = (s.flags & SUBMIT_FLAG_SKIP_PREFIX_CACHE) != 0;
+                if (s.admitted_step >= since) bytes +|= sched.heldBytes(s.full_bytes, s.prompt_len, skip_cache);
             }
             self.bytes = @max(self.bytes, bytes);
             if ((req.flags & SUBMIT_FLAG_EXCLUSIVE) != 0) self.exclusive = true;
         }
 
-        fn allows(self: OldDemand, sched: *const Scheduler, req: *const PendingRequest) bool {
-            if (self.bytes == 0) return true;
-            if (self.exclusive and (req.flags & SUBMIT_FLAG_EXCLUSIVE) != 0) return false;
-            return self.bytes +| sched.pendingBytes(req) <= sched.effectiveMemoryBudget();
+        fn ofQueue(sched: *const Scheduler) OldDemand {
+            var self: OldDemand = .{};
+            for (sched.pending.items) |*req| self.add(sched, req);
+            return self;
         }
     };
 
-    /// Admit eligible pending requests into free slots, respecting priority, anti-starvation,
-    /// exclusive single-flight, and memory admission (`Bill.fitsAfterEviction`).
+    const Fit = struct {
+        verdict: AdmissionVerdict,
+        bill: Bill,
+        /// For `.evict_and_admit`: how much of the cache has to go.
+        evict_bytes: u64 = 0,
+    };
+
+    /// The only answer to "does it fit": never, not now, after an eviction, or now. It checks the memory budget, the
+    /// free pages and the memory that the old requests in `demand` need. Slots and exclusive requests are not its concern.
+    fn fit(
+        self: *const Scheduler,
+        prompt_tokens: []const i32,
+        max_new_tokens: u32,
+        skip_prefix_cache: bool,
+        transient_extra_bytes: u64,
+        demand: OldDemand,
+    ) Fit {
+        const bill = self.computeBill(prompt_tokens, max_new_tokens, skip_prefix_cache, transient_extra_bytes);
+        const full = self.fullBytes(prompt_tokens.len, max_new_tokens, transient_extra_bytes);
+        const budget = self.effectiveMemoryBudget();
+        // Never changes for a request: every request in the queue can run when the others are done.
+        if (full > budget) return .{ .verdict = .refuse, .bill = bill };
+        if (demand.bytes > 0 and demand.bytes +| self.heldBytes(full, prompt_tokens.len, skip_prefix_cache) > budget) {
+            return .{ .verdict = .hold_for_memory, .bill = bill };
+        }
+        const peek = if (skip_prefix_cache) radix_mod.PeekResult{} else self.radix_cache.peekPrefix(restorable(prompt_tokens));
+        const new_pages = self.slot_pool.pagesForTokens(@intCast(prompt_tokens.len)) -| peek.matched_pages;
+        const missing_pages = new_pages -| self.slot_pool.freePageCount();
+        const evict_bytes = @max(bill.needed -| bill.available, @as(u64, missing_pages) *| self.cfg.bytes_per_page);
+        return .{
+            .verdict = if (evict_bytes == 0) .admit else if (evict_bytes <= bill.reclaimable) .evict_and_admit else .hold_for_memory,
+            .bill = bill,
+            .evict_bytes = evict_bytes,
+        };
+    }
+
+    fn fitPending(self: *const Scheduler, req: *const PendingRequest, demand: OldDemand) Fit {
+        const skip_cache = (req.flags & SUBMIT_FLAG_SKIP_PREFIX_CACHE) != 0;
+        return self.fit(req.prompt_tokens, req.max_new_tokens, skip_cache, req.transient_extra_bytes, demand);
+    }
+
+    /// Admit eligible pending requests into free slots, in the order of `goesBefore`, respecting
+    /// exclusive single-flight and memory admission (`fit`).
     fn admitPending(self: *Scheduler, evicted_pages: *u32, evicted_bytes: *u64) Error!void {
         while (self.pending.items.len > 0 and self.slot_pool.freeSlotCount() > 0) {
             // A request that is not old respects every old one. An old one respects the old ones before it in the queue.
-            var all_old: OldDemand = .{};
-            for (self.pending.items) |*req| all_old.add(self, req);
+            const all_old: OldDemand = .ofQueue(self);
             var old_before: OldDemand = .{};
 
             const active_excl = self.hasActiveExclusive();
@@ -786,7 +811,7 @@ pub const Scheduler = struct {
             var earliest: u64 = undefined;
             var best: Candidate = undefined;
             var best_idx: ?usize = null;
-            var best_bill: Bill = .{};
+            var best_demand: OldDemand = undefined;
 
             for (self.pending.items, 0..) |*req, idx| {
                 const is_old = self.oldSince(req) != null;
@@ -796,39 +821,20 @@ pub const Scheduler = struct {
                 const is_excl = (req.flags & SUBMIT_FLAG_EXCLUSIVE) != 0;
                 if (is_excl and active_excl) continue;
 
-                const skip_cache = (req.flags & SUBMIT_FLAG_SKIP_PREFIX_CACHE) != 0;
-                const bill = self.computeBill(
-                    req.prompt_tokens,
-                    req.max_new_tokens,
-                    skip_cache,
-                    req.transient_extra_bytes,
-                );
-                if (!bill.fits() and !bill.fitsAfterEviction()) {
+                // Behind an old request, it counts as held too, so it becomes old itself and cannot wait forever.
+                const verdict = self.fitPending(req, demand).verdict;
+                if ((is_excl and demand.exclusive) or verdict == .hold_for_memory) {
                     self.hold(req);
                     continue;
                 }
-
-                // Also verify physical pages can cover the prompt's uncached pages after eviction.
-                const peek = if (skip_cache) radix_mod.PeekResult{} else self.radix_cache.peekPrefix(restorable(req.prompt_tokens));
-                const prompt_new_pages = self.slot_pool.pagesForTokens(@intCast(req.prompt_tokens.len)) -| peek.matched_pages;
-                const reclaim_pages: u32 = @intCast(@min(bill.reclaimable / self.cfg.bytes_per_page, std.math.maxInt(u32)));
-                if (self.slot_pool.freePageCount() +| reclaim_pages < prompt_new_pages) {
-                    self.hold(req);
-                    continue;
-                }
-
-                // Behind an old request. It counts as held too, so it becomes old itself and cannot wait forever.
-                if (!demand.allows(self, req)) {
-                    self.hold(req);
-                    continue;
-                }
+                std.debug.assert(verdict != .refuse); // `submit` refused it
 
                 const candidate = self.pendingCandidate(req);
                 if (best_idx == null) earliest = candidate.arrival;
                 if (best_idx == null or goesBefore(earliest, candidate, best)) {
                     best = candidate;
                     best_idx = idx;
-                    best_bill = bill;
+                    best_demand = demand;
                 }
             }
 
@@ -854,12 +860,10 @@ pub const Scheduler = struct {
 
                     const m = self.radix_cache.matchPrefix(restore_tokens, matched_buf);
                     if (m.matched_pages > 0) {
-                        prefix_pin = self.radix_cache.pinMatch(m) catch Handle.invalid;
-                        if (prefix_pin.isValid()) {
-                            matched_tokens = m.matched_tokens;
-                            matched_page_count = m.matched_pages;
-                            matched_ssm = m.ssm_checkpoint_id;
-                        }
+                        prefix_pin = self.radix_cache.pinMatch(m) catch return Error.OutOfMemory;
+                        matched_tokens = m.matched_tokens;
+                        matched_page_count = m.matched_pages;
+                        matched_ssm = m.ssm_checkpoint_id;
                     }
                 }
             }
@@ -868,35 +872,21 @@ pub const Scheduler = struct {
             };
 
             // Step B: Evict ONLY unpinned reclaimable cache bytes needed for memory & physical pages.
-            if (!best_bill.fits()) {
-                const deficit = best_bill.needed - best_bill.available;
-                const trim_res = try self.evictFromCache(deficit);
+            var now = self.fitPending(&req, best_demand);
+            if (now.verdict == .evict_and_admit) {
+                const trim_res = try self.evictFromCache(now.evict_bytes);
                 evicted_pages.* += trim_res.freed_pages;
                 evicted_bytes.* += trim_res.freed_bytes;
-                if (best_bill.needed > self.availableMemoryBytes()) {
-                    if (prefix_pin.isValid()) {
-                        self.radix_cache.unpinChain(prefix_pin) catch {};
-                        prefix_pin = Handle.invalid;
-                    }
-                    self.hold(&self.pending.items[chosen_idx]);
-                    break;
-                }
+                // A running step can still use the evicted pages. Then they are not free yet.
+                now = self.fitPending(&req, best_demand);
             }
-
-            const prompt_new_pages = self.slot_pool.pagesForTokens(@intCast(req.prompt_tokens.len)) -| @as(u32, @intCast(matched_page_count));
-            if (self.slot_pool.freePageCount() < prompt_new_pages) {
-                const page_deficit = prompt_new_pages - self.slot_pool.freePageCount();
-                const trim_res = try self.evictFromCache(@as(u64, page_deficit) * self.cfg.bytes_per_page);
-                evicted_pages.* += trim_res.freed_pages;
-                evicted_bytes.* += trim_res.freed_bytes;
-                if (self.slot_pool.freePageCount() < prompt_new_pages) {
-                    if (prefix_pin.isValid()) {
-                        self.radix_cache.unpinChain(prefix_pin) catch {};
-                        prefix_pin = Handle.invalid;
-                    }
-                    self.hold(&self.pending.items[chosen_idx]);
-                    break;
+            if (now.verdict != .admit) {
+                if (prefix_pin.isValid()) {
+                    self.radix_cache.unpinChain(prefix_pin) catch {};
+                    prefix_pin = Handle.invalid;
                 }
+                self.hold(&self.pending.items[chosen_idx]);
+                break;
             }
 
             // Step C: Acquire slot from `slot_pool` and attach the pinned prefix pages.
@@ -936,8 +926,9 @@ pub const Scheduler = struct {
             s.waiting_since_step = self.step_counter;
             s.admitted_step = self.step_counter;
             s.full_bytes = self.pendingBytes(&req);
-            s.reserved_bytes = best_bill.needed;
-            self.live_reserved_bytes += best_bill.needed;
+            s.rollback_floor = matched_tokens;
+            s.reserved_bytes = now.bill.needed;
+            self.live_reserved_bytes += now.bill.needed;
 
             self.active_map.put(self.allocator, req.request_id, slot_handle) catch {
                 self.teardownSlot(slot_handle, false) catch {};
@@ -1220,7 +1211,11 @@ pub const Scheduler = struct {
 
         if (s.prefilled_tokens >= s.prompt_len) {
             if ((s.flags & SUBMIT_FLAG_SKIP_PREFIX_CACHE) == 0) {
-                self.commitSlotPrefixToCache(slot_handle);
+                // A rollback goes back to the last checkpoint and processes the rest of the prompt again. Those pages
+                // stay with the request: in the cache, another one could pin them, and the pool could have no others.
+                const checkpoints = self.ledger.seqRecurrentCheckpoints(s.seq) catch return Error.StaleHandle;
+                s.rollback_floor = restore_point.restorePoint(self.cfg.state_kinds, s.prompt_len, checkpoints).token_pos;
+                self.commitSlotPrefixToCache(slot_handle, s.rollback_floor);
             }
             self.slot_pool.transition(slot_handle, .decoding) catch return Error.InvalidPhase;
             _ = self.enforceRadixCap();
