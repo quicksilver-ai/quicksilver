@@ -168,3 +168,83 @@ pub const Completer = struct {
         q.lock();
     }
 };
+
+const TestCommand = struct {
+    q: *Completer,
+    entry: Completer.Entry = .{ .vt = &vt },
+    refs: std.atomic.Value(i32) = .init(1),
+    /// The completion thread finds no proof, and only after this is set.
+    worker_may_return: std.atomic.Value(bool) = .init(false),
+    worker_waits: std.atomic.Value(bool) = .init(false),
+    calls: u32 = 0,
+    proven: bool = false,
+    ran_on: std.Thread.Id = 0,
+    in_handler: bool = false,
+
+    const vt: Completer.Entry.VTable = .{ .awaitGpu = awaitGpu, .complete = complete, .retain = retain, .release = release };
+
+    fn from(e: *Completer.Entry) *TestCommand {
+        return @fieldParentPtr("entry", e);
+    }
+    fn awaitGpu(e: *Completer.Entry, _: u64) bool {
+        const c = from(e);
+        if (std.Thread.getCurrentId() != c.q.worker_id.load(.acquire)) return true;
+        c.worker_waits.store(true, .release);
+        while (!c.worker_may_return.load(.acquire)) std.atomic.spinLoopHint();
+        return false;
+    }
+    fn complete(e: *Completer.Entry, proven: bool) void {
+        const c = from(e);
+        c.calls += 1;
+        c.proven = proven;
+        c.ran_on = std.Thread.getCurrentId();
+        c.in_handler = c.q.inHandler();
+    }
+    fn retain(e: *Completer.Entry) void {
+        _ = from(e).refs.fetchAdd(1, .monotonic);
+    }
+    fn release(e: *Completer.Entry) void {
+        _ = from(e).refs.fetchSub(1, .acq_rel);
+    }
+};
+
+test "completer: a caller completes the command on its own thread, and the late result of the completion thread counts for nothing" {
+    const q = try Completer.start();
+    var c: TestCommand = .{ .q = q };
+    q.push(&c.entry);
+    while (!c.worker_waits.load(.acquire)) std.atomic.spinLoopHint();
+    q.helpUntilDone(&c.entry, 0);
+    try std.testing.expect(q.isDone(&c.entry));
+    // The pin of the completion thread keeps the command alive while it still waits.
+    try std.testing.expectEqual(@as(i32, 1), c.refs.load(.acquire));
+    c.worker_may_return.store(true, .release);
+    q.stop();
+    try std.testing.expectEqual(@as(i32, 0), c.refs.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), c.calls);
+    try std.testing.expect(c.proven);
+    try std.testing.expectEqual(std.Thread.getCurrentId(), c.ran_on);
+    try std.testing.expect(c.in_handler);
+    try std.testing.expect(!q.inHandler());
+
+    // Without a thread the push itself ends the command.
+    var late: TestCommand = .{ .q = q };
+    q.push(&late.entry);
+    try std.testing.expectEqual(@as(u32, 1), late.calls);
+    try std.testing.expectEqual(@as(i32, 0), late.refs.load(.acquire));
+    q.unref();
+}
+
+test "completer: commands end in the order of their push, on the completion thread, without a caller" {
+    const q = try Completer.start();
+    var cmds: [8]TestCommand = undefined;
+    for (&cmds) |*c| c.* = .{ .q = q, .worker_may_return = .init(true) };
+    for (&cmds) |*c| q.push(&c.entry);
+    q.stop();
+    for (&cmds, 0..) |*c, i| {
+        try std.testing.expectEqual(@as(u32, 1), c.calls);
+        try std.testing.expect(!c.proven);
+        try std.testing.expect(c.in_handler);
+        if (i > 0) try std.testing.expect(c.entry.head_ns >= cmds[i - 1].entry.head_ns);
+    }
+    q.unref();
+}
