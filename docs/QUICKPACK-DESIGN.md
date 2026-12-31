@@ -118,11 +118,11 @@ A successful install moves the download into the stage and deletes older partial
 One `Generation` owner in [activation.zig](../packages/quickpack/src/activation.zig) manages crash recovery, publication and manifest writes. A publish runs in this order:
 
 1. Write a journal that names the stage.
-2. Swap the stage into the live store.
+2. Flush every file and folder of the stage to the disk, then swap the stage into the live store.
 3. Commit the project lock.
 4. Clear the journal.
 
-qpk flushes files and parent directories at each step. It writes `quickpack.yaml` through a temporary file and a rename, and never after a publish that did not commit.
+qpk flushes files and parent directories at each step, so a power cut after the swap cannot leave empty or missing files in the store. If the flush fails, qpk swaps nothing and the installed store stays. The shared store and a recovery that puts the earlier store back follow the same rule. `flushAndMoveTreeAt` in [fsopen.zig](../packages/fsopen/src/fsopen.zig) does both steps for all of them, and the `zigcheck` rule QPK-STORE-5 lists every other rename in qpk with its reason. qpk writes `quickpack.yaml` through a temporary file and a rename, and never after a publish that did not commit.
 
 `qpk add`, `remove`, `patch` and `install <spec>` change only the lines of the dependency that they are about ([manifest_edit.zig](../packages/quickpack/src/manifest_edit.zig)). Comments, the order and the quotes of all other lines stay. A comment inside the lines that qpk writes again is lost, for example behind an entry of `patches:` when `qpk patch` adds another patch. If only the version of a package changes, its settings such as `patches:` stay too. qpk reads the new text back before it writes it. If the text does not mean exactly the old manifest with this one change, the command stops and the file stays as it is. If a section or the whole file stands on one line, for example `libs: {a: ../a, b: ../b}`, qpk does not change it and stops. Write the section over several lines, or edit the file by hand. A new version of a package whose `files:` pins its own files by checksum also stops: change the version and the checksums by hand.
 
