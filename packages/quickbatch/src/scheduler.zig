@@ -1040,7 +1040,8 @@ pub const Scheduler = struct {
 
     /// The only owner of the size of a prefill chunk: how many prompt tokens the next prefill step takes, for all its
     /// prompts together. If nobody decodes, it is the largest size. Otherwise the chunk stops the slots that decode,
-    /// and the pause that it may take follows the share of active and queued prompts against decoding slots.
+    /// and the pause that it may take follows the share of the prompts among all slots. Requests in the queue do not
+    /// count: they wait for the ones that run, and larger chunks would only slow those down.
     fn promptPiece(self: *const Scheduler) PromptPiece {
         const largest = self.cfg.max_prefill_chunk_tokens;
         const decoding: u128 = self.slot_pool.decoding_count;
@@ -1048,19 +1049,21 @@ pub const Scheduler = struct {
         const smallest = self.smallestPiece();
         if (self.prompt_tokens == 0) return .{ .tokens = smallest, .most = smallest };
 
-        const prompts: u128 = @max(1, self.slot_pool.prefilling_count + self.pending.items.len);
+        const prompts: u128 = @max(1, self.slot_pool.prefilling_count);
         const min_ms: u128 = self.cfg.interleave_min_pause_ms;
         const more_ms: u128 = self.cfg.interleave_max_pause_ms - self.cfg.interleave_min_pause_ms;
         const fitting = self.tokensIn(min_ms + more_ms * prompts / (prompts + decoding));
+        const max_tokens = self.tokensIn(self.cfg.interleave_max_pause_ms);
         const tokens: u32 = if (fitting == largest)
             largest
         else blk: {
             const rem = fitting % smallest;
             const base = fitting - rem;
-            const rounded = if (rem >= smallest - rem) base +| smallest else base;
+            const up = base +| smallest;
+            const rounded = if (rem >= smallest - rem and up <= max_tokens) up else base;
             break :blk std.math.clamp(rounded, smallest, largest);
         };
-        return .{ .tokens = tokens, .most = @max(tokens, self.tokensIn(self.cfg.interleave_max_pause_ms)) };
+        return .{ .tokens = tokens, .most = @max(tokens, max_tokens) };
     }
 
     fn shouldInterleaveDecode(self: *const Scheduler) bool {
