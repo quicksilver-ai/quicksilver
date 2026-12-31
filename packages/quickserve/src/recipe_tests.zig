@@ -674,7 +674,7 @@ test "recipes: Enter picks no recipe when only recipes for other devices exist, 
     try std.testing.expectEqualStrings(startup[0], startup[1]);
 }
 
-test "S4 T10: resolveProjectBackend falls back to builtin backends outside qpk project, prompts+saves on BackendChoiceNeeded, and preserves chosen device_id on 2 same-backend GPUs" {
+test "S4 T10: resolveProjectBackend falls back to builtin backends outside qpk project, prompts+saves across makers, and refuses 2 same-maker GPUs (#2200)" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -778,8 +778,8 @@ test "S4 T10: resolveProjectBackend falls back to builtin backends outside qpk p
         try std.testing.expectEqualStrings("0000:02:00.0", res2.resolution.device_id);
     }
 
-    // Two GPUs sharing the same backend (`cuda`): picking GPU #2 MUST resolve to GPU #2
-    // (not GPU #1), both with `home_dir = null` and with `home_dir` set!
+    // Two GPUs of the same maker (`nvidia`, both `cuda`): qsrv refuses to start and names both
+    // cards rather than selecting one card's budget while the engine opens the other (#2200).
     {
         try tmp.dir.createDirPath(io, "proj2");
         const proj2_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/proj2", .{&tmp.sub_path});
@@ -805,40 +805,213 @@ test "S4 T10: resolveProjectBackend falls back to builtin backends outside qpk p
             .gpus = &same_gpus,
         };
 
-        // (a) HOME unset: selected_choice still resolves GPU #2 cleanly.
+        // (a) TTY refuses immediately without prompting and names both cards.
         {
             var r = std.Io.Reader.fixed("2\n");
             var aw: std.Io.Writer.Allocating = .init(gpa);
             defer aw.deinit();
-            var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
-                .project_dir = proj2_dir,
-                .home_dir = null,
-                .engine_arg = "builtin",
-                .builtin_backends = &.{"cuda"},
-                .synthetic_host = &same_host,
-                .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
-            });
-            defer res.deinit(gpa);
-            try std.testing.expectEqualStrings("0000:02:00.0", res.resolution.device_id);
-            try std.testing.expectEqualStrings("cuda", res.resolution.backend);
-        }
-
-        // (b) HOME set: selected_choice resolves GPU #2 AND persists it for next run.
-        {
-            var r = std.Io.Reader.fixed("2\n");
-            var aw: std.Io.Writer.Allocating = .init(gpa);
-            defer aw.deinit();
-            var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+            var diag_out: qs.recipes.Diagnostic = .{};
+            try std.testing.expectError(error.MultipleGpusOfSameVendor, qs.recipes.resolveProjectBackend(gpa, io, .{
                 .project_dir = proj2_dir,
                 .home_dir = home_dir,
                 .engine_arg = "builtin",
                 .builtin_backends = &.{"cuda"},
                 .synthetic_host = &same_host,
                 .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
+                .diag = &diag_out,
+            }));
+            try std.testing.expect(std.mem.indexOf(u8, diag_out.message(), "0000:01:00.0") != null);
+            try std.testing.expect(std.mem.indexOf(u8, diag_out.message(), "0000:02:00.0") != null);
+            try std.testing.expectEqual(@as(usize, 0), aw.written().len);
+            // No saved choice written for the refused multi-GPU project.
+            try std.testing.expectEqual(@as(?qd.resolve.SavedChoice, null), try qd.loadBackendChoice(gpa, io, home_dir, proj2_dir, false));
+        }
+
+        // (b) Explicit QUICKSILVER_ENDPOINT=cuda also refuses and names both cards.
+        {
+            var diag_out: qs.recipes.Diagnostic = .{};
+            try std.testing.expectError(error.MultipleGpusOfSameVendor, qs.recipes.resolveProjectBackend(gpa, io, .{
+                .project_dir = proj2_dir,
+                .home_dir = home_dir,
+                .env_endpoint = "cuda",
+                .engine_arg = "builtin",
+                .builtin_backends = &.{ "cuda", "cpu" },
+                .synthetic_host = &same_host,
+                .diag = &diag_out,
+            }));
+            try std.testing.expect(std.mem.indexOf(u8, diag_out.message(), "0000:01:00.0") != null);
+            try std.testing.expect(std.mem.indexOf(u8, diag_out.message(), "0000:02:00.0") != null);
+        }
+
+        // (c) Explicit cpu backend stays allowed on a multi-GPU host.
+        {
+            var res_cpu = try qs.recipes.resolveProjectBackend(gpa, io, .{
+                .project_dir = proj2_dir,
+                .home_dir = home_dir,
+                .env_endpoint = "cpu",
+                .engine_arg = "builtin",
+                .builtin_backends = &.{ "cuda", "cpu" },
+                .synthetic_host = &same_host,
+            });
+            defer res_cpu.deinit(gpa);
+            try std.testing.expectEqualStrings("cpu", res_cpu.resolution.backend);
+        }
+    }
+}
+
+test "resolveProjectBackend (#2200): refuses 2 AMD GPUs even when only one matches rdna4, and allows single-maker pick on 2 NVIDIA + 1 AMD" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj-amd");
+    try tmp.dir.createDirPath(io, "proj-mix");
+    try tmp.dir.createDirPath(io, "home");
+    const proj_amd = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/proj-amd", .{&tmp.sub_path});
+    defer gpa.free(proj_amd);
+    const proj_mix = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/proj-mix", .{&tmp.sub_path});
+    defer gpa.free(proj_mix);
+    const home_dir = try tmp.dir.realPathFileAlloc(io, "home", gpa);
+    defer gpa.free(home_dir);
+
+    // 1. Two AMD GPUs (e.g. integrated + discrete) where only the discrete card provides rdna4:
+    //    devmatch auto-picks the single rdna4 card, and qsrv still refuses naming both AMD cards.
+    {
+        var amd_igpu = try qd.testProfile(gpa, .{
+            .name = "amd-igpu",
+            .vendor = qd.Vendor.amd,
+            .arch = qd.Arch.x86_64,
+            .os = qd.Os.linux,
+            .chip = "AMD Raphael iGPU",
+            .gpu_family = "gfx1036",
+            .vram_gb = @as(u32, 4),
+            .endpoints = @as([]const []const u8, &.{"hip"}),
+        }, .host);
+        defer amd_igpu.deinit(gpa);
+
+        var amd_dgpu = try qd.testProfile(gpa, .{
+            .name = "amd-rx9070",
+            .vendor = qd.Vendor.amd,
+            .arch = qd.Arch.x86_64,
+            .os = qd.Os.linux,
+            .chip = "AMD Radeon RX 9070 XT",
+            .gpu_family = "gfx1201",
+            .vram_gb = @as(u32, 16),
+            .endpoints = @as([]const []const u8, &.{"rdna4"}),
+        }, .host);
+        defer amd_dgpu.deinit(gpa);
+
+        var amd_gpus = [_]qd.ProbedGpu{
+            .{ .id = "0000:0c:00.0", .profile = amd_igpu, .endpoints = &.{"hip"} },
+            .{ .id = "0000:03:00.0", .profile = amd_dgpu, .endpoints = &.{"rdna4"} },
+        };
+        const amd_host: qd.HostProbe = .{
+            .host_profile = amd_dgpu,
+            .gpus = &amd_gpus,
+        };
+
+        var diag_out: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.MultipleGpusOfSameVendor, qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = proj_amd,
+            .home_dir = home_dir,
+            .engine_arg = "builtin",
+            .builtin_backends = &.{"rdna4"},
+            .synthetic_host = &amd_host,
+            .diag = &diag_out,
+        }));
+        try std.testing.expect(std.mem.indexOf(u8, diag_out.message(), "0000:0c:00.0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag_out.message(), "0000:03:00.0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag_out.message(), "AMD Raphael iGPU") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag_out.message(), "AMD Radeon RX 9070 XT") != null);
+    }
+
+    // 2. Mixed host (2 NVIDIA + 1 AMD): picking NVIDIA refuses naming both NVIDIA cards without
+    //    saving a choice; picking the single AMD card succeeds and saves the choice.
+    {
+        var nv0 = try qd.testProfile(gpa, .{
+            .name = "nvidia-0",
+            .vendor = qd.Vendor.nvidia,
+            .arch = qd.Arch.x86_64,
+            .os = qd.Os.linux,
+            .chip = "NVIDIA RTX 5090 A",
+            .gpu_family = "sm120",
+            .vram_gb = @as(u32, 32),
+            .endpoints = @as([]const []const u8, &.{"cuda"}),
+        }, .host);
+        defer nv0.deinit(gpa);
+
+        var nv1 = try qd.testProfile(gpa, .{
+            .name = "nvidia-1",
+            .vendor = qd.Vendor.nvidia,
+            .arch = qd.Arch.x86_64,
+            .os = qd.Os.linux,
+            .chip = "NVIDIA RTX 5090 B",
+            .gpu_family = "sm120",
+            .vram_gb = @as(u32, 32),
+            .endpoints = @as([]const []const u8, &.{"cuda"}),
+        }, .host);
+        defer nv1.deinit(gpa);
+
+        var amd0 = try qd.testProfile(gpa, .{
+            .name = "amd-0",
+            .vendor = qd.Vendor.amd,
+            .arch = qd.Arch.x86_64,
+            .os = qd.Os.linux,
+            .chip = "AMD RX 9070 XT",
+            .gpu_family = "gfx1201",
+            .vram_gb = @as(u32, 16),
+            .endpoints = @as([]const []const u8, &.{"rdna4"}),
+        }, .host);
+        defer amd0.deinit(gpa);
+
+        var mix_gpus = [_]qd.ProbedGpu{
+            .{ .id = "0000:01:00.0", .profile = nv0, .endpoints = &.{"cuda"} },
+            .{ .id = "0000:02:00.0", .profile = nv1, .endpoints = &.{"cuda"} },
+            .{ .id = "0000:03:00.0", .profile = amd0, .endpoints = &.{"rdna4"} },
+        };
+        const mix_host: qd.HostProbe = .{
+            .host_profile = nv0,
+            .gpus = &mix_gpus,
+        };
+
+        // Pick choice #2 (second NVIDIA GPU) -> refused, names both NVIDIA cards, does not save.
+        {
+            var r = std.Io.Reader.fixed("2\n");
+            var aw: std.Io.Writer.Allocating = .init(gpa);
+            defer aw.deinit();
+            var diag_out: qs.recipes.Diagnostic = .{};
+            try std.testing.expectError(error.MultipleGpusOfSameVendor, qs.recipes.resolveProjectBackend(gpa, io, .{
+                .project_dir = proj_mix,
+                .home_dir = home_dir,
+                .engine_arg = "builtin",
+                .builtin_backends = &.{ "cuda", "rdna4" },
+                .synthetic_host = &mix_host,
+                .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
+                .diag = &diag_out,
+            }));
+            try std.testing.expect(std.mem.indexOf(u8, diag_out.message(), "0000:01:00.0") != null);
+            try std.testing.expect(std.mem.indexOf(u8, diag_out.message(), "0000:02:00.0") != null);
+            try std.testing.expect(std.mem.indexOf(u8, diag_out.message(), "0000:03:00.0") == null);
+            try std.testing.expectEqual(@as(?qd.resolve.SavedChoice, null), try qd.loadBackendChoice(gpa, io, home_dir, proj_mix, false));
+        }
+
+        // Pick choice #3 (single AMD GPU) -> succeeds and saves the choice.
+        {
+            var r = std.Io.Reader.fixed("3\n");
+            var aw: std.Io.Writer.Allocating = .init(gpa);
+            defer aw.deinit();
+            var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+                .project_dir = proj_mix,
+                .home_dir = home_dir,
+                .engine_arg = "builtin",
+                .builtin_backends = &.{ "cuda", "rdna4" },
+                .synthetic_host = &mix_host,
+                .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
             });
             defer res.deinit(gpa);
-            try std.testing.expectEqualStrings("0000:02:00.0", res.resolution.device_id);
-            try std.testing.expectEqualStrings("cuda", res.resolution.backend);
+            try std.testing.expectEqualStrings("rdna4", res.resolution.backend);
+            try std.testing.expectEqualStrings("0000:03:00.0", res.resolution.device_id);
         }
     }
 }
