@@ -133,7 +133,7 @@ prefill step: 1, requests: 1, tokens: 3
 
 - A request waits until a slot and enough cache pages are free. Requests with a higher priority usually go first. While another prompt is being processed, a short prompt can go before them. The oldest request that can run goes before both if it has not gone first for 32 steps.
 - Prompts are processed in parts, in the same order. So a long prompt goes on, also while short prompts or prompts with a higher priority keep arriving. Between two parts, the scheduler gives running requests decode steps, so they do not stall.
-- When a request ends, its full cache pages stay available until the memory is needed. A later request with the same start reuses them and has less prompt work. A model with recurrent state can reuse them only where you recorded a checkpoint.
+- When a request ends, its full cache pages stay available until the memory is needed. A later request with the same start reuses them and has less prompt work. A model with recurrent state can reuse them only where you recorded a checkpoint. Free your copy of that state only after `takeReleasedStates` returned its handle and no GPU command can read it any more.
 
 The page rules come from [quickcache](../quickcache/README.md).
 

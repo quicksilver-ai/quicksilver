@@ -6,6 +6,7 @@
 //! - Declared `StateKinds` (`.attention_only` or `.hybrid`; no default, never inferred)
 //! - Per-sequence committed `len`, `pending_len`, open leases in bind order, page list,
 //!   token history `[0, len)`, and monotonic recurrent checkpoints (`RecurrentCheckpoint`)
+//! - When the engine may free a copy of its recurrent state (`StateHandles`, `takeReleasedStates`)
 //! - Unified restore position (`restorePoint`) shared across prefix attach and sequence rewind
 //! - Per-page reference count (`refs`, `radix_refs`), GPU `pins`, lifecycle (`free`/`held`/`draining`),
 //!   and committed full-page token records for verified prefix reuse
@@ -17,6 +18,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const restore_point = @import("restore_point.zig");
+const StateHandles = @import("state_handles.zig").StateHandles;
 
 const Allocator = std.mem.Allocator;
 pub const StateKinds = restore_point.StateKinds;
@@ -54,6 +56,7 @@ pub const Error = error{
     OutOfPages,
     InvalidRewind,
     DuplicateSequence,
+    DuplicateStateHandle,
     SequenceTooLong,
     TokenMismatch,
     InvalidPage,
@@ -341,6 +344,9 @@ pub const Ledger = struct {
     next_lease_id: LeaseId = 1,
     active_leases: std.ArrayListUnmanaged(LeaseRecord) = .empty,
 
+    /// The handles in all `recurrent_checkpoints`, and in the prefix cache that points here.
+    state_handles: StateHandles = .{},
+
     // Maintained counters for O(1) stats & atomic snapshots.
     live_slots: u32 = 0,
     failed_slots: u32 = 0,
@@ -400,6 +406,7 @@ pub const Ledger = struct {
         std.debug.assert(self.active_leases.items.len == 0);
         for (self.active_leases.items) |*l| l.deinit(self.allocator);
         self.active_leases.deinit(self.allocator);
+        self.state_handles.deinit(self.allocator);
         for (self.slots) |*s| s.deinit(self.allocator);
         for (self.pages) |*p| {
             if (p.committed_tokens) |toks| self.allocator.free(toks);
@@ -916,8 +923,37 @@ pub const Ledger = struct {
     }
 
     /// Record (or update) a recurrent (SSM/GDN) checkpoint at committed `token_pos` (`<= seq.len`)
-    /// for a `.hybrid` ledger. Refused with `InvalidConfig` on `.attention_only` ledgers.
+    /// for a `.hybrid` ledger. Refused with `InvalidConfig` on `.attention_only` ledgers, and with
+    /// `DuplicateStateHandle` if the ledger still knows the handle from another place.
     pub fn recordRecurrentCheckpoint(
+        self: *Ledger,
+        handle: SeqHandle,
+        token_pos: u32,
+        state_handle: u64,
+    ) Error!void {
+        try self.prepareRecurrentCheckpoint(handle, token_pos, state_handle);
+        const seq = try self.resolveLiveSeq(handle);
+        if (token_pos > seq.len) return Error.InvalidArgument;
+
+        var i: usize = seq.recurrent_checkpoints.items.len;
+        while (i > 0 and seq.recurrent_checkpoints.items[i - 1].token_pos > token_pos) i -= 1;
+        if (i > 0 and seq.recurrent_checkpoints.items[i - 1].token_pos == token_pos) {
+            const checkpoint = &seq.recurrent_checkpoints.items[i - 1];
+            const old = checkpoint.state_handle;
+            if (old == state_handle) return;
+            self.state_handles.keep(state_handle);
+            checkpoint.state_handle = state_handle;
+            self.state_handles.drop(old);
+        } else {
+            self.state_handles.keep(state_handle);
+            seq.recurrent_checkpoints.insertAssumeCapacity(i, .{ .token_pos = token_pos, .state_handle = state_handle });
+        }
+        seq.recurrent_handle = seq.recurrent_checkpoints.items[seq.recurrent_checkpoints.items.len - 1].state_handle;
+    }
+
+    /// All that can refuse a `recordRecurrentCheckpoint` at `token_pos`, except a position after the end. After a
+    /// success, that call cannot fail. So a caller that first adds the tokens can ask before it changes anything.
+    pub fn prepareRecurrentCheckpoint(
         self: *Ledger,
         handle: SeqHandle,
         token_pos: u32,
@@ -929,30 +965,22 @@ pub const Ledger = struct {
         if (state_handle == 0) return Error.InvalidArgument;
         const seq = try self.resolveLiveSeq(handle);
         if (seq.open_leases.items.len != 0) return Error.ActiveLease;
-        if (token_pos > seq.len) return Error.InvalidArgument;
-
-        var i: usize = seq.recurrent_checkpoints.items.len;
-        while (i > 0) {
-            i -= 1;
-            if (seq.recurrent_checkpoints.items[i].token_pos == token_pos) {
-                seq.recurrent_checkpoints.items[i].state_handle = state_handle;
-                seq.recurrent_handle = seq.recurrent_checkpoints.items[seq.recurrent_checkpoints.items.len - 1].state_handle;
-                return;
+        if (self.state_handles.isKnown(state_handle)) {
+            for (seq.recurrent_checkpoints.items) |cp| {
+                if (cp.token_pos == token_pos and cp.state_handle == state_handle) return;
             }
-            if (seq.recurrent_checkpoints.items[i].token_pos < token_pos) {
-                seq.recurrent_checkpoints.insert(self.allocator, i + 1, .{
-                    .token_pos = token_pos,
-                    .state_handle = state_handle,
-                }) catch return Error.OutOfMemory;
-                seq.recurrent_handle = seq.recurrent_checkpoints.items[seq.recurrent_checkpoints.items.len - 1].state_handle;
-                return;
-            }
+            return Error.DuplicateStateHandle;
         }
-        seq.recurrent_checkpoints.insert(self.allocator, 0, .{
-            .token_pos = token_pos,
-            .state_handle = state_handle,
-        }) catch return Error.OutOfMemory;
-        seq.recurrent_handle = seq.recurrent_checkpoints.items[seq.recurrent_checkpoints.items.len - 1].state_handle;
+        self.state_handles.reserve(self.allocator) catch return Error.OutOfMemory;
+        seq.recurrent_checkpoints.ensureUnusedCapacity(self.allocator, 1) catch return Error.OutOfMemory;
+    }
+
+    /// Gives back state handles that no sequence and no cache entry keeps any more, and returns how many. Each one
+    /// comes out once. After `abandonFaulted` none comes out: nobody knows when the GPU stops using the copies.
+    pub fn takeReleasedStates(self: *Ledger, out: []u64) Error!usize {
+        try self.checkOwnerThread();
+        if (self.faulted) return 0;
+        return self.state_handles.take(out);
     }
 
     /// Shrink-only rewind of a live sequence (also serves speculative reject and restore, S05).
@@ -998,7 +1026,7 @@ pub const Ledger = struct {
         while (seq.recurrent_checkpoints.items.len > 0 and
             seq.recurrent_checkpoints.items[seq.recurrent_checkpoints.items.len - 1].token_pos > restored_len)
         {
-            _ = seq.recurrent_checkpoints.pop();
+            self.state_handles.drop(seq.recurrent_checkpoints.pop().?.state_handle);
         }
         seq.recurrent_handle = rp.recurrent_handle;
         self.publishAtomicStats();
@@ -1100,6 +1128,7 @@ pub const Ledger = struct {
         seq.tokens.ensureTotalCapacity(self.allocator, rp.token_pos) catch return Error.OutOfMemory;
         if (rp.recurrent_handle != 0) {
             seq.recurrent_checkpoints.ensureUnusedCapacity(self.allocator, 1) catch return Error.OutOfMemory;
+            self.state_handles.reserve(self.allocator) catch return Error.OutOfMemory;
         }
 
         for (page_ids[0..attach_pages]) |pid| {
@@ -1114,6 +1143,7 @@ pub const Ledger = struct {
                 .token_pos = rp.token_pos,
                 .state_handle = rp.recurrent_handle,
             });
+            self.state_handles.keep(rp.recurrent_handle);
             seq.recurrent_handle = rp.recurrent_handle;
         }
         self.publishAtomicStats();
@@ -1546,6 +1576,7 @@ pub const Ledger = struct {
         seq.len = 0;
         seq.pending_len = 0;
         seq.tokens.clearRetainingCapacity();
+        for (seq.recurrent_checkpoints.items) |cp| self.state_handles.drop(cp.state_handle);
         seq.recurrent_checkpoints.clearRetainingCapacity();
         seq.recurrent_handle = 0;
 

@@ -497,8 +497,11 @@ test "quickcache.ledger: out-of-order recordRecurrentCheckpoint maintains sorted
 // ── 1. Radix Prefix Cache Tests ──────────────────────────────────────────────
 
 test "quickcache.radix_cache: compressed insert, mid-edge split, handle stability, and SSM checkpoints" {
+    var handles: qc.StateHandles = .{};
+    defer handles.deinit(std.testing.allocator);
     var cache = try qc.RadixPrefixCache.initWithConfig(std.testing.allocator, 4, 1024, 0, .hybrid);
     defer cache.deinit();
+    cache.state_handles = &handles;
 
     // Insert a 3-page compressed edge [1..12] -> pages [10, 11, 12] with SSM handle 0xA001.
     const p1 = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
@@ -753,14 +756,116 @@ test "quickcache (#1023): unrelated SSM entry in cache must never alter another 
     _ = try hyb_alone.insertPrefix(&p12, &.{ 10, 11, 12 });
     const mh_alone = hyb_alone.matchPrefix(&p12, &out_a);
 
+    var handles: qc.StateHandles = .{};
+    defer handles.deinit(std.testing.allocator);
     var hyb_with_ssm = try qc.RadixPrefixCache.initWithConfig(std.testing.allocator, 4, 1024, 0, .hybrid);
     defer hyb_with_ssm.deinit();
+    hyb_with_ssm.state_handles = &handles;
     _ = try hyb_with_ssm.insertPrefix(&p12, &.{ 10, 11, 12 });
     _ = try hyb_with_ssm.insertPrefixWithSsm(&unrelated, &.{20}, 77);
     const mh_with_ssm = hyb_with_ssm.matchPrefix(&p12, &out_b);
 
     try std.testing.expectEqual(@as(u32, 0), mh_alone.matched_tokens);
     try std.testing.expectEqual(mh_alone.matched_tokens, mh_with_ssm.matched_tokens);
+}
+
+fn expectReleased(ledger: *qc.Ledger, expected: []const u64) !void {
+    var out: [8]u64 = undefined;
+    const n = try ledger.takeReleasedStates(&out);
+    std.mem.sort(u64, out[0..n], {}, std.sort.asc(u64));
+    try std.testing.expectEqualSlices(u64, expected, out[0..n]);
+}
+
+fn hybridLedger() !qc.Ledger {
+    return qc.Ledger.init(std.testing.allocator, .{ .max_slots = 4, .num_pages = 16, .page_size = 4, .bytes_per_page = 1024, .state_kinds = .hybrid });
+}
+
+const twelve = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+
+fn sequenceOfTwelve(ledger: *qc.Ledger) !qc.SeqHandle {
+    const seq = try ledger.open();
+    try ledger.complete(try ledger.bind(1, &.{.{ .seq = seq, .append = 12, .tokens = &twelve }}, .{}), .ok);
+    return seq;
+}
+
+test "quickcache.ledger: each way in which a sequence forgets a state handle gives it back" {
+    var ledger = try hybridLedger();
+    defer ledger.deinit();
+    const first = try sequenceOfTwelve(&ledger);
+    try ledger.recordRecurrentCheckpoint(first, 4, 1);
+    try ledger.recordRecurrentCheckpoint(first, 12, 3);
+    try ledger.recordRecurrentCheckpoint(first, 8, 2);
+    try expectReleased(&ledger, &.{});
+
+    // Another copy at the same position. The same one again changes nothing.
+    try ledger.recordRecurrentCheckpoint(first, 12, 4);
+    try ledger.recordRecurrentCheckpoint(first, 12, 4);
+    try expectReleased(&ledger, &.{3});
+    // A known handle at another position or in another sequence is refused, and so is one that waits here.
+    const other = try sequenceOfTwelve(&ledger);
+    try std.testing.expectError(error.DuplicateStateHandle, ledger.recordRecurrentCheckpoint(first, 8, 4));
+    try std.testing.expectError(error.DuplicateStateHandle, ledger.recordRecurrentCheckpoint(other, 12, 4));
+    _ = try ledger.rewind(first, 11);
+    try std.testing.expectError(error.DuplicateStateHandle, ledger.recordRecurrentCheckpoint(other, 12, 4));
+    try expectReleased(&ledger, &.{4});
+    try ledger.recordRecurrentCheckpoint(other, 12, 4);
+
+    // A restored request keeps the handle too, after the first request is gone.
+    var pages: [2]u32 = undefined;
+    _ = try ledger.end(first, 8, &pages);
+    try expectReleased(&ledger, &.{ 1, 2 });
+    const restored = try ledger.open();
+    _ = try ledger.attachWholePrefix(restored, &pages, twelve[0..8], .{ .token_pos = 8, .state_handle = 5 });
+    try expectReleased(&ledger, &.{});
+    _ = try ledger.end(restored, 0, null);
+    _ = try ledger.end(other, 0, null);
+    try expectReleased(&ledger, &.{ 4, 5 });
+    for (pages) |page| try ledger.releaseRadixPage(page);
+}
+
+test "quickcache.ledger: a state handle comes back when the step that can read it is done, and not after a fault" {
+    for ([_]bool{ false, true }) |fault| {
+        var ledger = try hybridLedger();
+        defer ledger.deinit();
+        const seq = try sequenceOfTwelve(&ledger);
+        try ledger.recordRecurrentCheckpoint(seq, 12, 1);
+        const step = try ledger.bind(1, &.{.{ .seq = seq, .append = 0 }}, .{});
+        _ = try ledger.end(seq, 0, null);
+        try expectReleased(&ledger, &.{});
+        if (fault) try ledger.abandonFaulted() else try ledger.complete(step, .ok);
+        try expectReleased(&ledger, if (fault) &.{} else &.{1});
+    }
+}
+
+test "quickcache.radix_cache: each way in which the cache forgets a state handle gives it back" {
+    var ledger = try hybridLedger();
+    defer ledger.deinit();
+    {
+        var cache = try qc.RadixPrefixCache.initWithConfig(std.testing.allocator, 4, 1024, 0, .hybrid);
+        defer cache.deinit();
+        try std.testing.expectError(error.StateHandleUnsupported, cache.insertPrefixWithSsm(&twelve, &.{ 1, 2, 3 }, 1));
+        try std.testing.expectEqual(@as(usize, 0), cache.cachedPageCount());
+        cache.state_handles = &ledger.state_handles;
+
+        _ = try cache.insertPrefixWithSsm(&twelve, &.{ 1, 2, 3 }, 1);
+        _ = try cache.insertPrefixWithSsm(&twelve, &.{ 1, 2, 3 }, 1);
+        _ = try cache.insertPrefix(&twelve, &.{ 1, 2, 3 });
+        try expectReleased(&ledger, &.{});
+        // A newer copy for the same prompt, then a split, which moves the handle with the end of the prompt.
+        _ = try cache.insertPrefixWithSsm(&twelve, &.{ 1, 2, 3 }, 2);
+        try expectReleased(&ledger, &.{1});
+        _ = try cache.insertPrefixWithSsm(twelve[0..4], &.{1}, 3);
+        try expectReleased(&ledger, &.{});
+        // The last page goes, then the rest of that entry, then the first entry.
+        _ = cache.trim(1024);
+        try expectReleased(&ledger, &.{2});
+        _ = cache.trim(1024);
+        try expectReleased(&ledger, &.{});
+        _ = cache.trim(1024);
+        try expectReleased(&ledger, &.{3});
+        _ = try cache.insertPrefixWithSsm(&twelve, &.{ 1, 2, 3 }, 4);
+    }
+    try expectReleased(&ledger, &.{4});
 }
 
 test "Ledger (#409 K11): single-pool binding checkBindPool and bindPool" {

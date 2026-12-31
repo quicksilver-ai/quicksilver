@@ -14,6 +14,9 @@
 //!
 //! There is one device buffer, so `beginCapture` ends the life of the previous snapshot. Anything
 //! that goes wrong ends in "no snapshot". All calls come from the thread that owns the slots.
+//!
+//! It makes its own handle numbers, and `Ledger.takeReleasedStates` does not know them. So an engine uses either this
+//! type or a `Ledger` with recurrent checkpoints, not both.
 
 const std = @import("std");
 const ledger = @import("ledger.zig");

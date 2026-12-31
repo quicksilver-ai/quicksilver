@@ -293,6 +293,9 @@ QbLedger* qb_ledger_create(
     uint32_t state_kinds
 );
 int32_t qb_ledger_destroy(QbLedger* handle);
+// `qb_scheduler_take_released_states` for all users of the ledger together. After `qb_ledger_destroy`, free every copy
+// that you did not get back.
+uint32_t qb_ledger_take_released_states(QbLedger* handle, uint64_t* out_handles, uint32_t max_handles);
 
 // ── Radix Prefix Cache API (`qb_radix_*`) ────────────────────────────────────
 
@@ -304,6 +307,7 @@ QbRadixCache* qb_radix_create(
 );
 void          qb_radix_destroy(QbRadixCache* handle);
 
+// `ssm_checkpoint_id` must be 0: a cache on its own could not give the handle back. Use a scheduler for state handles.
 int32_t qb_radix_insert(
     QbRadixCache* handle,
     const int32_t* tokens,
@@ -358,6 +362,8 @@ int32_t qb_slot_acquire(
 );
 
 int32_t  qb_slot_transition(QbSlotPool* handle, uint64_t slot_handle, uint8_t new_phase);
+// `ssm_handle` (here and in `qb_slot_append_tokens`) follows the rule at `qb_scheduler_commit_prefill`, with
+// `qb_ledger_take_released_states`. A pool from `qb_slot_pool_create` could not give it back, so there it must be 0.
 int32_t  qb_slot_advance_prefill(QbSlotPool* handle, uint64_t slot_handle, uint32_t tokens_processed, uint64_t ssm_handle);
 int32_t  qb_slot_append_tokens(QbSlotPool* handle, uint64_t slot_handle, const int32_t* tokens, uint32_t num_tokens, uint64_t ssm_handle);
 int32_t  qb_slot_rollback(QbSlotPool* handle, uint64_t slot_handle, uint32_t target_kv_len, QbRollbackResult* out_rollback);
@@ -404,9 +410,10 @@ int32_t qb_scheduler_submit(QbScheduler* handle, const QbSubmitRequest* req);
 int32_t qb_scheduler_plan_step(QbScheduler* handle, QbStepPlan* out_plan);
 
 // `ssm_handle` (here and in `qb_scheduler_commit_decode`) names your copy of the recurrent state after these tokens; 0 means
-// no copy. Keep the state behind a handle until a rollback goes back past it or the request ends. A rollback can return to
-// the last one at or before the end of the prompt at any time, so do not reuse that one earlier. As long as a prompt is
-// cached, a later request can get its handle too (`QbStepItem.ssm_checkpoint_handle`).
+// no copy. After a commit that succeeds, keep the copy until `qb_scheduler_take_released_states` returns its handle: a
+// rollback can go back to it, and a later request with the same prompt can get it (`QbStepItem.ssm_checkpoint_handle`).
+// If the commit fails, the handle is still yours. A handle names one copy at one position. Another copy needs another
+// number, and a number that was not returned yet is refused (`QB_ERR_DUPLICATE_ID`).
 int32_t qb_scheduler_commit_prefill(
     QbScheduler* handle,
     uint64_t slot_handle,
@@ -434,6 +441,11 @@ int32_t qb_scheduler_rollback(
 int32_t qb_scheduler_record_step_ns(QbScheduler* handle, uint8_t step_kind, uint64_t elapsed_ns);
 int32_t qb_scheduler_cancel(QbScheduler* handle, uint64_t request_id);
 int32_t qb_scheduler_evict_cache(QbScheduler* handle, uint64_t want_bytes, QbTrimResult* out_trim);
+// Writes up to `max_handles` state handles that nobody needs any more and returns how many. Each one comes out once.
+// Free a returned copy only after every GPU command that may read it has completed. After `qb_scheduler_destroy`, free
+// every copy that you did not get back; with a shared ledger, take the rest from `qb_ledger_take_released_states`.
+// Returns 0 with `qb_last_error()` set if the call fails.
+uint32_t qb_scheduler_take_released_states(QbScheduler* handle, uint64_t* out_handles, uint32_t max_handles);
 int32_t qb_scheduler_stats(const QbScheduler* handle, QbSchedulerStats* out_stats);
 
 #ifdef __cplusplus
