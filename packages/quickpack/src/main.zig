@@ -435,7 +435,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer gen.deinit();
     var m = try parseManifestFromGen(allocator, &gen);
     defer m.deinit();
-    const user_scope_gdir = try bin_links.detectUserScopeGlobalDir(allocator, io, ctx.cli_env.homeEnv(), ctx.global_dir);
+    const user_scope_gdir = try bin_links.detectUserScopeGlobalDir(allocator, ctx.cli_env.homeEnv(), ctx.global_dir);
     defer if (user_scope_gdir) |g| allocator.free(g);
     const effective_name = package_arg.declaredName(&m, dep_name);
     const removed_kind: manifest.DepKind = if (m.findDepConst(effective_name)) |d| d.kind else {
@@ -1052,7 +1052,7 @@ fn runInstallWithGen(
             return error.UnsupportedEndpoint;
         }
     }
-    const user_scope_gdir = try bin_links.detectUserScopeGlobalDir(allocator, io, ctx.cli_env.homeEnv(), ctx.global_dir);
+    const user_scope_gdir = try bin_links.detectUserScopeGlobalDir(allocator, ctx.cli_env.homeEnv(), ctx.global_dir);
     defer if (user_scope_gdir) |g| allocator.free(g);
     const is_user_scope = user_scope_gdir != null;
     const mode_allows_builds = (mode == .install) or (is_user_scope and (mode == .resolve_add or (mode == .update and filter_names.items.len > 0)));
@@ -4682,7 +4682,7 @@ fn cmdSkillInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
 fn cmdClean(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     _ = parsed;
-    const user_scope_gdir = try bin_links.detectUserScopeGlobalDir(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ctx.global_dir);
+    const user_scope_gdir = try bin_links.detectUserScopeGlobalDir(ctx.gpa, ctx.cli_env.homeEnv(), ctx.global_dir);
     defer if (user_scope_gdir) |g| ctx.gpa.free(g);
     try home_env_mod.refuseQpkHomeAsProject(ctx.gpa, ctx.cli_env.homeEnv());
     if (user_scope_gdir == null and !try fsopen.existsNoFollowAt(ctx.gpa, fsopen.CWD, manifest.MANIFEST_FILE)) {
