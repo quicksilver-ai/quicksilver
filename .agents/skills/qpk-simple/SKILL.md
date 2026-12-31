@@ -35,7 +35,7 @@ qpk add github:quicksilver-ai/qwen4@0.1.0
 qsrv --variant hint8 --model <model folder>
 ```
 
-`@0.1.0`, without a `v`, installs the signed, ready-built release, so nothing is built. qpk 0.7.0 finds a version only with `qpk add`; a newer qpk also takes `qpk i`. The [qwen4 README](https://github.com/quicksilver-ai/qwen4/blob/v0.1.0/README.md#get-a-model-pack) names the model packs and the `--variant` of each.
+`@0.1.0` installs the signed, ready-built release, so nothing is built. qpk 0.7.0 finds a version only with `qpk add`; a newer qpk also takes `qpk i`. The [qwen4 README](https://github.com/quicksilver-ai/qwen4/blob/v0.1.0/README.md#get-a-model-pack) names the model packs and the `--variant` of each.
 
 A package without a signed release is built from source. On a terminal, `qpk i` asks once whether it may build it. In a script, approve first:
 
