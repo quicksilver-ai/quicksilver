@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Row family `qpk` (QPK-1, QPK-4, QPK-TARGET-1, QPK-LOCK-1, QPK-LOCK-2, QPK-LOCK-3, QPK-STORE-1, QPK-STORE-2, QPK-STORE-3, QPK-STORE-4, QPK-STORE-5, QPK-REUSE-1, QPK-ARGV-1, QPK-BUILD-ENV-1, QPK-CMD-1, QPK-MANIFEST-1, QPK-MANIFEST-2, QPK-MANIFEST-3, QPK-MANIFEST-4, QPK-PKG-MANIFEST-1, QPK-PKG-MANIFEST-2) and its tests.
+//! Row family `qpk` (QPK-1, QPK-4, QPK-TARGET-1, QPK-LOCK-1, QPK-LOCK-2, QPK-LOCK-3, QPK-LOCK-4, QPK-STORE-1, QPK-STORE-2, QPK-STORE-3, QPK-STORE-4, QPK-STORE-5, QPK-REUSE-1, QPK-ARGV-1, QPK-BUILD-ENV-1, QPK-CMD-1, QPK-MANIFEST-1, QPK-MANIFEST-2, QPK-MANIFEST-3, QPK-MANIFEST-4, QPK-PKG-MANIFEST-1, QPK-PKG-MANIFEST-2) and its tests.
 
 const root = @import("../root.zig");
 const Row = root.Row;
@@ -249,6 +249,22 @@ pub const rows = [_]Row{
                 },
             },
         },
+    },
+    // #2077: a `resolution` says that qpk confirms the entries of a lock section. Only the end of an install
+    // computes one, because it knows whether the entries that it keeps are proven.
+    .{
+        .id = "QPK-LOCK-4",
+        .added_by = "lock-seal-owner-2077",
+        .scope = &.{"packages/quickpack/"},
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/manifest.zig" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installTransactional" },
+            // The digest of one request, over no entries.
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "requestDigest" },
+            .{ .path = "packages/quickpack/src/lookup.zig", .decl = "testMakeSection" },
+        },
+        .include_tests = false,
+        .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "fingerprintOrder" }} } },
     },
     // #976 / #1086: live store directory access and classification are owned by `store.zig`
     // (`store.Store.open*`) and `manifest.zig` (`STORE_DIR`). Any new caller touching `STORE_DIR`
@@ -1452,6 +1468,31 @@ test "QPK-MANIFEST-4: only qpk init writes whole project files" {
         var r = try zc.checkSource(a, case[0], case[1], &single, th.NO_ALLOW);
         defer r.deinit(a);
         try std.testing.expectEqual(case[2], th.countFindings(&r, row.id));
+    }
+}
+
+test "live row QPK-LOCK-4 (#2077): only the end of an install computes a resolution" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const a = std.testing.allocator;
+    const row = [_]zc.Row{th.findLiveRow("QPK-LOCK-4") orelse return error.MissingRow};
+    const Case = struct { path: []const u8, decl: []const u8, findings: usize };
+    for ([_]Case{
+        .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installTransactional", .findings = 0 },
+        .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "rollback", .findings = 1 },
+        .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdRemove", .findings = 1 },
+        .{ .path = "packages/quickpack/src/resolution.zig", .decl = "fitsProject", .findings = 1 },
+    }) |case| {
+        const planted = try std.fmt.allocPrint(a, "pub fn {s}(s: anytype) !void {{ s.resolution = try s.fingerprintOrder(); }}\n", .{case.decl});
+        defer a.free(planted);
+        try th.expectCleanParse(a, planted);
+        var r = try zc.checkSource(a, case.path, planted, &row, th.NO_ALLOW);
+        defer r.deinit(a);
+        // Without the other owners in the planted file, the check also reports them as stale.
+        var found: usize = 0;
+        for (r.findings.items) |f| found += @intFromBool(std.mem.eql(u8, f.row_id, "QPK-LOCK-4"));
+        try std.testing.expectEqual(case.findings, found);
     }
 }
 

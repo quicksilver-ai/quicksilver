@@ -326,7 +326,7 @@ Some packages of Quicksilver have a short name, for example `qsrv` in `qpk insta
 
 ### Go back
 
-`qpk rollback` restores `.quickpack/` and `quickpack.lock` from before the last change. It does not restore `quickpack.yaml`. If you had also changed that file, restore it yourself, for example from Git. Otherwise `qpk verify`, `qpk run` and `qpk install --frozen` stop with `ResolutionDrift`, and a plain `qpk install` can undo the rollback.
+`qpk rollback` restores `.quickpack/` and `quickpack.lock` from before the last change. It does not restore `quickpack.yaml`. If you had also changed that file, restore it yourself before the rollback, for example from Git. Otherwise the lock does not fit it: `qpk verify`, `qpk run` and `qpk install --frozen` stop with `IncompleteResolution` until the next `qpk install`, and that install can undo the rollback. If you restore the file after the rollback, run `qpk install` once.
 
 ### Shared store
 
@@ -345,6 +345,7 @@ When a command fails, the last line is `error: <Name>`. The lines above it say w
 | `BuildApprovalRequired` | Read the build command, then run `qpk approve <name>`. Use the same `--endpoint`, `--device` and `PATH` as for the install. |
 | `HashMismatch` | A file is not the expected one. The message names it. For an installed package, run `qpk clean`, then `qpk install --frozen`. For a patch file, restore that file. For a download, correct its SHA-256. |
 | `ResolutionDrift` | `quickpack.yaml` and the lock do not agree. Run `qpk lock`, then `qpk install`. |
+| `IncompleteResolution` | The lock is not complete, or has entries that `qpk` cannot confirm. Run `qpk install`. |
 | `NoSectionForBackend` | The lock does not cover this kind of computer. See [Share a project](#share-a-project). |
 | `SecurityScanFailed` | The scan found suspicious code, or a build did not produce the library that the package declares. The line above the error says which. |
 | `UnboundEdge` | `quickpack.yaml` names a package that is not in the lock. Run `qpk lock`, then `qpk install`. |
