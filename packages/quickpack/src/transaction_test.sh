@@ -242,6 +242,7 @@ done
     for data in .qpk-history/qpk-*/store/libs/part/data; do echo changed > "$data"; done
     if "$qpk" rollback >reason.log 2>&1; then exit 1; fi
     grep -qF 'qpk rollback: files are not the ones that were expected' reason.log
+    # shellcheck disable=SC2016 # the backticks are part of the message
     grep -qF 'run `qpk clean && qpk install --frozen`' reason.log
     test "$(tail -n 1 reason.log)" = 'error: HashMismatch'
 )
