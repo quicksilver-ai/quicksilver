@@ -120,7 +120,7 @@ $ zig cc main.c -I ~/quickdraft/include ~/quickdraft/lib/libquickdraft.a -o demo
 | [`RoundSession`](src/session.zig) | Runs the bookkeeping of one request. It plans each step, counts the tokens, and stops at the end of the text or at a limit. |
 | [`SpecPlanner`](src/planner.zig) | Decides how many tokens to guess, from past hits and step times. |
 | [`RoundController`](src/rounds.zig) | Picks a normal step, a copy of earlier text or a draft from the model, whichever gives the most tokens per millisecond. |
-| [`BatchDraftPool`](src/drafters.zig) | Keeps the state of up to 64 requests that share one model step. |
+| [`BatchDraftPool`](src/drafters.zig) | Keeps the state of the requests that share a model step. If they do not all fit into one, pack them in several groups, each with its own list. |
 
 ## How it works
 
@@ -144,12 +144,12 @@ If a draft is a tree, the accepted rows in the cache may not be next to each oth
 | `InvalidShape` | You passed fewer predictions than the draft has nodes. | Pass one per node, including the first. |
 | `InvalidProposal` | The probabilities of the draft model are missing, negative or not a number. Or they do not add up to 1, or are 0 for a guessed token. Or you passed probabilities with `.point_mass`. | Pass the probabilities that the guesses came from, with `.q_rows`. |
 | `ScratchTooSmall` | The vocabulary has more than 4,096 tokens and no buffer, or the buffer is too small. | Pass a buffer with one `f32` per token. |
-| `InvalidConfig` | A setting is out of range. | Use 1 to 512 nodes for a draft, 2 to 512 for `block_size`, and 1 to 64 requests for a pool. |
+| `InvalidConfig` | A setting is out of range. | Use 1 to 512 nodes for a draft, 2 to 512 for `block_size`, and 1 to 65534 requests for a pool. |
 | `StaleSlot` | The request has left the pool. | Add the request again with `registerSlot`. Use the handle that it returns, which is the new ID of the request. |
 | `InvalidState` | The pool got a call in the wrong order, or a draft whose first node is not the last certain token of the request. | For each request, call `packTrees`, verify, then `commitSingleSlot`. Attach the `DFlash2Controller` or `MtpController` before you add its requests. Remove a request when its commit result has `finished` set. |
 | `InvalidState` from `RoundSession` | You commit a step that `planRound` did not return, or the request has ended. | Commit each plan once, and do not change it. To drop a plan, call `clearPendingPlan`, then commit a normal step. |
 
-A draft holds at most 512 nodes, and a pool at most 64 requests.
+A draft holds at most 512 nodes, and a pool at most 65534 requests.
 
 ## Test and dependents
 
