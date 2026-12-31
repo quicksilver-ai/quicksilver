@@ -9199,6 +9199,22 @@ test "cli: --allow-origin parses valid entries and rejects malformed values" {
     try std.testing.expectEqual(@as(usize, 5), ok.allowOrigins().len);
     try std.testing.expect(qs.browser_guard.hasWildcard(ok.allowOrigins()));
 
+    // Unused allow_origins_buf slots are initialized (not undefined), so expectEqualDeep is safe.
+    for (ok.allow_origins_buf[ok.allow_origins_len..]) |unused_slot| {
+        try std.testing.expectEqualStrings("", unused_slot);
+    }
+    const ok_again = try qs.cli.parseArgs(&.{
+        "--allow-origin", "https://ui.example.test,host.docker.internal",
+        "--allow-origin", "http://[::1]:3000",
+        "--allow-origin", "vscode-webview://ext-1",
+        "--allow-origin", "null",
+        "--allow-origin", "*",
+    });
+    try std.testing.expectEqualDeep(ok, ok_again);
+    const default_a = try qs.cli.parseArgs(&.{});
+    const default_b = qs.cli.CliArgs{};
+    try std.testing.expectEqualDeep(default_a, default_b);
+
     // Subcommands that do not start a public HTTP server refuse --allow-origin.
     try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "bench", "--allow-origin", "https://ui.example.test" }));
     try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "recipe", "show", "--allow-origin", "https://ui.example.test" }));
