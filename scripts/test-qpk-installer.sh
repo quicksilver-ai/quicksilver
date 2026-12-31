@@ -931,6 +931,11 @@ case "$mode" in
     printf '000'
     exit 6
     ;;
+  redirect_offline)
+    echo 'curl: (7) Failed to connect to release-assets.githubusercontent.com port 443' >&2
+    printf '302'
+    exit 7
+    ;;
   bad_certificate)
     printf 'curl: (60) SSL certificate problem: certificate is not yet valid\nMore details here: https://curl.se/docs/sslcerts.html\n\nTo learn more, visit the web page.\n' >&2
     printf '000'
@@ -1029,6 +1034,15 @@ expect_refusal env -u QPK_INSTALL_DIR \
 expect_message "curl exited 6: Could not resolve host: api.github.com (https://api.github.com/"
 expect_message "check the network, the proxy and the clock of this computer, then run the installer again"
 if [[ $(wc -l < "$dl_state/tries") -ne 3 ]]; then wrong_messages+=" $case_name(not 3 tries)"; fi
+
+printf 'redirect_offline' > "$dl_state/mode"
+case_name=download-redirect-offline
+expect_refusal env -u QPK_INSTALL_DIR \
+  HOME="$work/dl-redirect-home" PATH="$dl_fake_bin:/usr/bin:/bin" \
+  DL_MODE_FILE="$dl_state/mode" \
+  sh -s -- --version "$version" --no-modify-path < scripts/install-qpk.sh
+expect_message "curl exited 7: Failed to connect to release-assets.githubusercontent.com port 443 (https://github.com/"
+expect_message "check the network, the proxy and the clock of this computer"
 
 printf 'bad_certificate' > "$dl_state/mode"
 case_name=download-bad-certificate
