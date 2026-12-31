@@ -2376,6 +2376,31 @@ test "quickbatch.scheduler: with one page as the whole memory of a request, the 
     try std.testing.expectEqual(slot, sched.slotForRequest(73).?.slot);
 }
 
+test "quickbatch.scheduler: the items of a plan stay as they are while the next step is planned" {
+    var sched = try qb.Scheduler.init(std.testing.allocator, .{ .max_batch_size = 2, .total_kv_pages = 8, .page_size = 8, .bytes_per_page = 1024, .state_kinds = .attention_only });
+    defer sched.deinit();
+    try submitMany(&sched, 6);
+    var last: ?qb.StepPlan = null;
+    var last_items: [2]qb.StepItem = undefined;
+    var kinds: [3]u32 = @splat(0);
+    while (true) {
+        const plan = try sched.planNextStep();
+        // The tokens of the last step go out now: its items still name its requests, although those are done and others
+        // have their slots.
+        if (last) |l| try std.testing.expectEqualSlices(qb.StepItem, last_items[0..l.item_count], l.slice());
+        kinds[plan.kind] += 1;
+        if (plan.stepKind() == .idle) break;
+        @memcpy(last_items[0..plan.item_count], plan.slice());
+        last = plan;
+        for (plan.slice()) |item| switch (plan.stepKind()) {
+            .prefill_chunk => try sched.commitPrefill(item.slot_handle, item.token_count, 0),
+            .decode_batch => _ = try sched.commitDecode(item.slot_handle, &.{7}, true, 0),
+            .idle => unreachable,
+        };
+    }
+    try std.testing.expectEqualSlices(u32, &.{ 1, 3, 3 }, &kinds);
+}
+
 test "quickbatch.scheduler: only as many requests run as the engine has places for" {
     var ledger = try qc.Ledger.init(std.testing.allocator, .{ .max_slots = 8, .num_pages = 8, .page_size = 8, .bytes_per_page = 1024, .state_kinds = .attention_only });
     defer ledger.deinit();

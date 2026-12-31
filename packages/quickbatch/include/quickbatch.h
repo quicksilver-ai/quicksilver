@@ -231,6 +231,8 @@ typedef struct QbStepItem {
 //
 // A decode plan has one item for each request that decodes. If that is more than one GPU step takes, run the items in
 // several groups; each request can be committed as soon as its group is done.
+// The items belong to the scheduler and stay as they are until the plan after the next one. So you can plan and submit
+// step k + 1 before you hand out the tokens of step k. An idle plan counts too.
 typedef struct QbStepPlan {
     uint8_t           kind;          // offset 0 (QbStepKind)
     uint8_t           _pad0[3];      // offset 1
@@ -240,7 +242,7 @@ typedef struct QbStepPlan {
     uint32_t          evicted_pages; // offset 16
     uint32_t          _pad1;         // offset 20
     uint64_t          evicted_bytes; // offset 24
-    const QbStepItem* items;         // offset 32 (the scheduler's; valid until its next plan or its destroy)
+    const QbStepItem* items;         // offset 32 (valid until the plan after the next one, or the destroy)
 } QbStepPlan;                        // size 40 (64-bit)
 
 typedef struct QbSchedulerStats {

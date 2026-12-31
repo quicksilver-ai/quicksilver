@@ -125,7 +125,7 @@ prefill step: 1, requests: 1, tokens: 3
 | --- | --- |
 | [`Scheduler`](src/scheduler.zig) | Takes requests (`submit`), makes plans (`planNextStep`) and records results (`commitPrefill`, `commitDecode`). `cancel` removes a request. |
 | [`SchedulerConfig`](src/scheduler.zig) | Batch size, number and size of cache pages, and length of a prompt part. |
-| [`StepPlan`, `StepItem`](src/scheduler.zig) | One step: idle, prompt parts, or one decode step for all requests that decode. The plan is valid until the next one. |
+| [`StepPlan`, `StepItem`](src/scheduler.zig) | One step: idle, prompt parts, or one decode step for all requests that decode. Its items are valid until the plan after the next one. |
 | [`Bill`](src/scheduler.zig) | The memory that a request needs, compared with what is free. |
 | [`SlotPool`](src/slot_pool.zig) | The slots and cache pages behind the scheduler. |
 
