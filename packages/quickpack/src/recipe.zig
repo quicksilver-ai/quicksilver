@@ -775,7 +775,7 @@ pub fn detectHostProbeWithManifestAlloc(
     target_env: TargetEnv,
     m_opt: ?*const manifest.Manifest,
 ) !OwnedHostProbe {
-    const cwd_opt = if (io_opt) |io| try std.process.currentPathAlloc(io, allocator) else null;
+    const cwd_opt = if (io_opt != null) try @import("home_env.zig").currentFolder(allocator) else null;
     defer if (cwd_opt) |c| allocator.free(c);
     var decl = try declaration.classify(allocator, .{
         .endpoint = explicit_endpoint,
