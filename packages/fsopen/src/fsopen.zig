@@ -702,8 +702,9 @@ pub fn iterate(allocator: Allocator, dir_fd: Fd) Error!Iterator {
 extern "c" fn realpath(path: [*:0]const u8, resolved_path: ?[*]u8) ?[*:0]u8;
 
 /// Resolves `path` to its canonical absolute path via POSIX `realpath(3)`.
+/// `error.PathTooLong`: the folder or file can exist, but its full path has more than `std.fs.max_path_bytes`.
 /// Caller owns the returned slice.
-pub fn canonicalPath(allocator: Allocator, path: []const u8) Error![]u8 {
+pub fn canonicalPath(allocator: Allocator, path: []const u8) (Error || error{PathTooLong})![]u8 {
     if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return Error.PathEscape;
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
@@ -713,6 +714,8 @@ pub fn canonicalPath(allocator: Allocator, path: []const u8) Error![]u8 {
             .NOENT => Error.NotFound,
             .NOTDIR => Error.NotDir,
             .ACCES, .PERM => Error.AccessDenied,
+            // RANGE: `getcwd`, for a relative path.
+            .NAMETOOLONG, .RANGE => error.PathTooLong,
             else => Error.Io,
         };
     };
@@ -724,7 +727,8 @@ pub fn canonicalPath(allocator: Allocator, path: []const u8) Error![]u8 {
 pub fn canonicalPathOptional(allocator: Allocator, path: []const u8) Error!?[]u8 {
     return canonicalPath(allocator, path) catch |err| switch (err) {
         Error.NotFound => null,
-        else => return err,
+        error.PathTooLong => Error.Io,
+        else => |e| return e,
     };
 }
 

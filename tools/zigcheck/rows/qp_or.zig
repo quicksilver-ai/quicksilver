@@ -1302,8 +1302,8 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "resolveScanTarget" },
                 .name = "else_err",
-                .count = 4,
-                .reason = "falls back through realpath strategies for scan target path normalization",
+                .count = 1,
+                .reason = "a target without a stat keeps the real path of its folder; the scanner reports the target",
                 .remover = "none: scan target path normalization",
             },
             .{

@@ -236,7 +236,7 @@ fn runScriptImpl(
     try declaration.stripInheritedOutputs(allocator, &env);
     _ = env.swapRemove(declaration.QPK_RUNTIME_LIB_VAR);
 
-    const cwd_path = try std.process.currentPathAlloc(io, allocator);
+    const cwd_path = try home_env_mod.currentFolder(allocator);
     defer allocator.free(cwd_path);
 
     const qp_root = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ cwd_path, manifest.STORE_DIR });

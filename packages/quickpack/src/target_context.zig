@@ -21,6 +21,7 @@ const backend_catalog = @import("backend_catalog");
 const quickdevice = @import("quickdevice");
 const quickterm = @import("quickterm");
 const declaration = @import("declaration.zig");
+const home_env = @import("home_env.zig");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
 const process_scope = @import("process_scope.zig");
@@ -605,7 +606,7 @@ pub fn resolveTargetContext(
     explicit_ep: ?[]const u8,
     explicit_device: ?[]const u8,
 ) !TargetContext {
-    const cwd_path = try std.process.currentPathAlloc(io, allocator);
+    const cwd_path = try home_env.currentFolder(allocator);
     defer allocator.free(cwd_path);
     var decl = try declaration.classify(allocator, .{
         .endpoint = explicit_ep,
