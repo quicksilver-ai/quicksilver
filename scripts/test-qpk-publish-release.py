@@ -3121,6 +3121,7 @@ def main():
 
         # A plain name has no version. From a publisher that must sign, it takes the newest public release, as a range.
         plain = {"pkg-prebuilt": "packages/pkg-prebuilt", "pkg-tagonly": "packages/pkg-tagonly", "root": ""}
+        plain_yaml = "package:\n  name: consumer\n  version: 0.1.0\n  license: Apache-2.0\n"
 
         class PlainNames(http.server.BaseHTTPRequestHandler):
             def log_message(self, fmt, *args):
@@ -3144,11 +3145,12 @@ def main():
             threading.Thread(target=names_server.serve_forever, daemon=True).start()
 
             def t15k_plain(case, *args, check=True, **more):
-                env = {**t15k_env("known", home=f"plain-{case}"), "QPK_REGISTRY_URL": f"http://127.0.0.1:{names_server.server_port}", **more}
+                env = {**t15k_env("known", home=f"plain-{case}"), "QPK_REGISTRY_URL": f"http://127.0.0.1:{names_server.server_port}",
+                       "QPK_INSTALL_DIR": os.path.join(work, f"t15k-plain-{case}-commands"), **more}
                 project = os.path.join(work, f"consumer-t15k-plain-{case}")
                 if not os.path.exists(project):
                     os.makedirs(project)
-                    Path(project, "quickpack.yaml").write_text("package:\n  name: consumer\n  version: 0.1.0\n  license: Apache-2.0\n")
+                    Path(project, "quickpack.yaml").write_text(plain_yaml)
                 r = run_cmd([qpk, *args, "--endpoint", "cpu"], cwd=project, env=env, check=check)
                 return r, Path(env["QUICKPACK_HOME"], "global") if "-g" in args else Path(project)
 
@@ -3168,7 +3170,7 @@ def main():
             ):
                 r, scope = t15k_plain(case, "install", *args, check=False, **more)
                 assert r.returncode != 0 and said in r.stderr and not (scope / "quickpack.lock").exists(), (case, r.stderr)
-                assert "libs:" not in (scope / "quickpack.yaml").read_text(), case
+                assert (scope / "quickpack.yaml").read_text() == plain_yaml, case
             names_server.shutdown()
         for name in extra_tags:
             state.releases.pop(name)
