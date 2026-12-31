@@ -370,7 +370,6 @@ QS_FUNC QS_FORCEINLINE void hc_up_mix_wmma_body(
     constexpr qs_u32 BM = 64u;
     constexpr qs_u32 BN = 64u;
     constexpr qs_u32 BK_B = 64u;
-    constexpr qs_u32 kThreads = 128u;
     typedef typename LdsTile<256u>::Elem LdsAElem;
     typedef typename LdsTile<BK_B>::Elem LdsBElem;
     constexpr qs_u32 kLdsAStride = LdsTile<256u>::kRowElems;
