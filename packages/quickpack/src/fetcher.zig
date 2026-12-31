@@ -11302,6 +11302,8 @@ fn noteReplacedField(old: *const manifest.LockEntry, e: *const manifest.LockEntr
         "subdir"
     else if (!optStrEql(old.adapter, e.adapter))
         "adapter"
+    else if (optStrEql(lockedSourceDigest(old), lockedSourceDigest(e)) and !optStrEql(old.prepared_sha256, e.prepared_sha256))
+        "prepared_sha256"
     else
         return;
     std.debug.print("qpk: {s}: `{s}` of '{s}' was not what qpk derives, so qpk writes the right value\n", .{ manifest.LOCK_FILE, field, e.name });

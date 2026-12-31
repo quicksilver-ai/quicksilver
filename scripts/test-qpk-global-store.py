@@ -799,7 +799,7 @@ def main() -> int:
                 )
                 got, out = install_again(p_r2_tampered)
                 # Nothing confirms this lock (#2077), so its digests do not choose files, and the right one comes back.
-                assert got == ["/r2.tar.gz"] and "'up' has another digest than in quickpack.lock" in out, (got, out)
+                assert got == ["/r2.tar.gz"] and "`prepared_sha256` of 'up' was not what qpk derives" in out, (got, out)
                 assert (p_r2_tampered / artifact).read_text() == "source-r2\n"
                 assert (p_r2_tampered / "quickpack.lock").read_text() == lock_r2
                 p_r2_honest = root / "raw-p3"
