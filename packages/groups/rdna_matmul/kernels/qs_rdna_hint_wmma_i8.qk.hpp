@@ -434,10 +434,39 @@ QS_FUNC QS_FORCEINLINE void hc_up_mix_wmma_body(
     const qs_u32 gn0_local = tile_n + wn + l16;
     const qs_u32 gn1_local = tile_n + wn + 16u + l16;
     constexpr qs_u32 kLdsBSize = BN * kLdsBStride;
+    const qs_u64 c_stride_b = qs_rdna_wmma::row_bytes_codes<Bits>(256u);
+    const qs_u64 m_stride_b = qs_rdna_wmma::row_bytes_mscales<Bits>(256u);
+    const qs_u32 b_sub = tid & 3u;
+    const qs_u32 b_r0 = tid >> 2u; // 0..31 (2 passes of 32 rows = 64 rows!)
+
+    auto fetch_b_vgpr = [&](qs_u32 c_idx, qs_u32 part_idx, qs_u32 (&p0)[4], qs_u32 (&p1)[4]) {
+        const qs_u32 sub_in_256 = part_idx * 4u + b_sub;
+        const qs_u32 gn0_b = c_idx * p.dim + tile_n + b_r0;
+        const qs_u32 gn1_b = gn0_b + 32u;
+        if (gn0_b < N_total) {
+            qs_rdna_wmma::LoadB16<Bits>::unpack(w_q, w_ms, gn0_b, c_stride_b, m_stride_b, 0u, sub_in_256, p0);
+        } else {
+            p0[0] = 0u; p0[1] = 0u; p0[2] = 0u; p0[3] = 0u;
+        }
+        if (gn1_b < N_total) {
+            qs_rdna_wmma::LoadB16<Bits>::unpack(w_q, w_ms, gn1_b, c_stride_b, m_stride_b, 0u, sub_in_256, p1);
+        } else {
+            p1[0] = 0u; p1[1] = 0u; p1[2] = 0u; p1[3] = 0u;
+        }
+    };
+
+    auto store_b_lds = [&](LdsBElem* dst_b, const qs_u32 (&p0)[4], const qs_u32 (&p1)[4]) {
+        LdsTile<BK_B>::store16(dst_b, b_r0,       b_sub, p0);
+        LdsTile<BK_B>::store16(dst_b, b_r0 + 32u, b_sub, p1);
+    };
 
     // Preload stream 0, part 0 into buf 0.
     qs_u32 cur_buf = 0u;
-    load_b_tile<Bits, BN, BK_B, kThreads>(lds_b_mem, w_q, w_ms, tile_n, N_total, 256u, 0u, 0u, tid);
+    {
+        qs_u32 b0[4], b1[4];
+        fetch_b_vgpr(0u, 0u, b0, b1);
+        store_b_lds(lds_b_mem, b0, b1);
+    }
     QS_BARRIER_TG();
 
 #if defined(__clang__)
@@ -459,14 +488,20 @@ QS_FUNC QS_FORCEINLINE void hc_up_mix_wmma_body(
             const qs_u32 nc = (part + 1u < 4u) ? c : (c + 1u);
             const qs_u32 np = (part + 1u < 4u) ? (part + 1u) : 0u;
 
+            // Software-pipeline: prefetch next B tile into VGPRs BEFORE WMMAs to hide VMEM latency!
+            qs_u32 nb0[4], nb1[4];
+            if (has_next) {
+                fetch_b_vgpr(nc, np, nb0, nb1);
+            }
+
 #if defined(__clang__)
-#pragma clang loop unroll_count(2)
+#pragma clang loop unroll(full)
 #endif
             for (qs_u32 ks = 0u; ks < 4u; ++ks) {
                 wmma_2x2_k16<256u, BK_B>(lds_a, lb_cur, wm, wn, part * 4u + ks, ks, lane, c00, c01, c10, c11);
             }
             if (has_next) {
-                load_b_tile<Bits, BN, BK_B, kThreads>(lds_b_mem + next_buf * kLdsBSize, w_q, w_ms, nc * p.dim + tile_n, N_total, 256u, 0u, np, tid);
+                store_b_lds(lds_b_mem + next_buf * kLdsBSize, nb0, nb1);
                 QS_BARRIER_TG();
             }
             cur_buf = next_buf;

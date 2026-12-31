@@ -19,6 +19,7 @@ pub const NOTICE_TEXT: []const u8 = @embedFile("NOTICE");
 
 pub const PIN_PLASM_PR104: []const u8 = "03a86340fd07f29eeaeb0d4f21139b60143998b2";
 pub const PIN_PLASM_63FD4BB: []const u8 = "63fd4bb1407148209e4ceb8939e872fa95b6218f";
+pub const PIN_QUICKSILVER_HINT_W256: []const u8 = "f3fd5bf4b244f0250add91c52fb022a7e2746088";
 pub const MAX_PREFILL_CHUNK: u32 = 512;
 pub const MAX_PREFILL_CHUNK_C2048: u32 = 2048;
 pub const WORKGROUP_SIZE: u16 = 128;
@@ -141,6 +142,27 @@ pub const PREFILL_MATMUL_PLASM63_SPECS = [_]PrefillMatmulSingleChipSpec{
     .{ .entry = "pf_gemm_mtp_hc_dn_c2048", .k = 8192, .weight_fmt = .gguf_q5_k, .n_segs = 1, .seg_n = .{ 260, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 320, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_mtp_hc_dn_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_mtp_hc_dn_c2048.s") },
     .{ .entry = "pf_gemm_mtp_hc_up_c2048", .k = 256, .weight_fmt = .gguf_q5_k, .n_segs = 1, .seg_n = .{ 8192, 0, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 32, .grid_wg = 4096, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_mtp_hc_up_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_mtp_hc_up_c2048.s") },
     .{ .entry = "pf_gemm_mtp_kv_c2048", .k = 2048, .weight_fmt = .gguf_q5_k, .n_segs = 2, .seg_n = .{ 512, 512, 0 }, .ldy_elems = 0, .epilogue = .f32_linear, .kernarg_bytes = 48, .grid_wg = 512, .max_chunk = 2048, .rel_path = "kernels/gfx1151/pf_gemm_mtp_kv_c2048.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_mtp_kv_c2048.s") },
+};
+
+pub const HintW256MatmulSpec = struct {
+    entry: []const u8,
+    bits: u8,
+    kernarg_bytes: u32,
+    lds_bytes: u32,
+    workgroup_size: u16,
+    rel_path: []const u8,
+    asm_src: []const u8,
+};
+
+/// Hand-written `gfx1151` wave-tile INT8 WMMA dense HINT2-8 kernels (`tg=256`, `BM=128, BN=128, BK=64`,
+/// 32 KiB double-buffered XOR-swizzled LDS -> 2 WGs/WGP, M2N L2/MALL swizzle, 0-ULP `I8-H256-B256F`).
+pub const HINT_W256_MATMUL_SPECS = [_]HintW256MatmulSpec{
+    .{ .entry = "qs_rdna_hint_gemm_wmma_b2_i8_w256", .bits = 2, .kernarg_bytes = 72, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_gemm_wmma_b2_i8_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_gemm_wmma_b2_i8_w256.s") },
+    .{ .entry = "qs_rdna_hint_gemm_wmma_b3_i8_w256", .bits = 3, .kernarg_bytes = 72, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_gemm_wmma_b3_i8_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_gemm_wmma_b3_i8_w256.s") },
+    .{ .entry = "qs_rdna_hint_gemm_wmma_b4_i8_w256", .bits = 4, .kernarg_bytes = 72, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_gemm_wmma_b4_i8_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_gemm_wmma_b4_i8_w256.s") },
+    .{ .entry = "qs_rdna_hint_gemm_wmma_b5_i8_w256", .bits = 5, .kernarg_bytes = 72, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_gemm_wmma_b5_i8_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_gemm_wmma_b5_i8_w256.s") },
+    .{ .entry = "qs_rdna_hint_gemm_wmma_b6_i8_w256", .bits = 6, .kernarg_bytes = 72, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_gemm_wmma_b6_i8_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_gemm_wmma_b6_i8_w256.s") },
+    .{ .entry = "qs_rdna_hint_gemm_wmma_b8_i8_w256", .bits = 8, .kernarg_bytes = 72, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_gemm_wmma_b8_i8_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_gemm_wmma_b8_i8_w256.s") },
 };
 
 pub const PrefillMatmulSpec = struct {
@@ -787,6 +809,13 @@ comptime {
         if (c.lds_bytes != spec.lds_bytes) @compileError("plasm63 decode asm_contracts.tsv lds_bytes mismatch");
         if (!c.fp_mode.isPreciseCompatible()) @compileError("plasm63 decode asm_contracts.tsv fp_mode is not precise-compatible");
     }
+    for (HINT_W256_MATMUL_SPECS) |spec| {
+        const c = hsaco.findAsmContractComptime(all_contracts, spec.rel_path);
+        if (!std.mem.eql(u8, c.entry, spec.entry)) @compileError("hint w256 asm_contracts.tsv entry mismatch");
+        if (c.kernarg_bytes != spec.kernarg_bytes) @compileError("hint w256 asm_contracts.tsv kernarg_bytes mismatch");
+        if (c.lds_bytes != spec.lds_bytes) @compileError("hint w256 asm_contracts.tsv lds_bytes mismatch");
+        if (!c.fp_mode.isPreciseCompatible()) @compileError("hint w256 asm_contracts.tsv fp_mode is not precise-compatible");
+    }
 }
 
 /// Self-inverse 4-column permutation (`c0 c2 c1 c3`) used by FP16 WMMA `h16_shexp_gu` / `h16a_shexp_dn`.
@@ -1331,8 +1360,9 @@ test "quickgroup-rdna-matmul: manifests, 109 contracts (74 dual-chip + 20 pf + 1
     try std.testing.expectEqual(@as(usize, 14), DECODE_MATMUL_SPECS.len);
     try std.testing.expectEqual(@as(usize, 20), PREFILL_MATMUL_PLASM63_SPECS.len);
     try std.testing.expectEqual(@as(usize, 15), DECODE_MATMUL_PLASM63_SPECS.len);
+    try std.testing.expectEqual(@as(usize, 6), HINT_W256_MATMUL_SPECS.len);
 
-    var blobs: [(PREFILL_MATMUL_SPECS.len + DECODE_MATMUL_SPECS.len) * 2 + PREFILL_MATMUL_PLASM63_SPECS.len + DECODE_MATMUL_PLASM63_SPECS.len]hsaco.ProvenanceBlob = undefined;
+    var blobs: [(PREFILL_MATMUL_SPECS.len + DECODE_MATMUL_SPECS.len) * 2 + PREFILL_MATMUL_PLASM63_SPECS.len + DECODE_MATMUL_PLASM63_SPECS.len + HINT_W256_MATMUL_SPECS.len]hsaco.ProvenanceBlob = undefined;
     var idx: usize = 0;
     for (PREFILL_MATMUL_SPECS) |spec| {
         try std.testing.expectEqual(
@@ -1378,10 +1408,19 @@ test "quickgroup-rdna-matmul: manifests, 109 contracts (74 dual-chip + 20 pf + 1
         blobs[idx] = .{ .local_path = spec.rel_path, .bytes = spec.asm_src };
         idx += 1;
     }
+    for (HINT_W256_MATMUL_SPECS) |spec| {
+        try std.testing.expectEqual(
+            common_header.backends_tsv.UnitMathMode.precise,
+            try common_header.backends_tsv.lookupMathMode(BACKENDS_MANIFEST, spec.rel_path),
+        );
+        blobs[idx] = .{ .local_path = spec.rel_path, .bytes = spec.asm_src };
+        idx += 1;
+    }
 
     const pins = [_]hsaco.ProvenancePin{
         .{ .source_repo = "ROCm/plasm", .commit_sha = PIN_PLASM_PR104 },
         .{ .source_repo = "ROCm/plasm", .commit_sha = PIN_PLASM_63FD4BB },
+        .{ .source_repo = "quicksilver-ai/quicksilver", .commit_sha = PIN_QUICKSILVER_HINT_W256 },
     };
     try hsaco.verifyProvenanceTsv(&blobs, &pins, PROVENANCE_MANIFEST);
 
