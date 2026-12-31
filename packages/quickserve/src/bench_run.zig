@@ -529,8 +529,9 @@ const MemSampler = struct {
             var rbuf: [256]u8 = undefined;
             if (formatMemRow(&rbuf, hms, ph, s)) |row| {
                 if (self.tsv.items.len + row.len <= MAX_TSV_BYTES) {
-                    self.tsv.appendSlice(self.gpa, row) catch {};
-                    if (self.last_row) |r| r.store(ph, .release);
+                    if (self.tsv.appendSlice(self.gpa, row)) |_| {
+                        if (self.last_row) |r| r.store(ph, .release);
+                    } else |_| {}
                 }
             } else |_| {}
             var waited: i64 = 0;
