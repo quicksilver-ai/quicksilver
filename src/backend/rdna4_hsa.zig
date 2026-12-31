@@ -1387,7 +1387,7 @@ const Command = struct {
     } = .none,
     /// `cmdCommitAsync` has seen this command.
     submitted: bool = false,
-    /// The commit was accepted: a proven end signals the events and calls the handler.
+    /// The commit was accepted: the completer calls the handler, after a proven end also the events.
     committed: bool = false,
     /// The completer ends this command.
     queued: bool = false,
@@ -1488,7 +1488,8 @@ const Command = struct {
     }
 
     /// Ends an open streaming command that has packets in the queue but no accepted commit, and gives
-    /// up `submit_mu`. `not_terminal` tells the result.
+    /// up `submit_mu`. `not_terminal` tells the result. Its handler runs here and not in `complete`,
+    /// because the caller must get it on its own thread.
     fn endUncommitted(c: *Command) void {
         c.publishEnd(c.stream_last_idx);
         const q = c.stream.completer;
@@ -1496,11 +1497,14 @@ const Command = struct {
             // A wait for the older commands would never end here, so there is no proof.
             complete(&c.entry, false);
             c.unlockStreamIfHeld();
-            return;
+        } else {
+            c.enqueue();
+            c.unlockStreamIfHeld();
+            q.helpUntilDone(&c.entry, DRAIN_SPIN_NS);
         }
-        c.enqueue();
-        c.unlockStreamIfHeld();
-        q.helpUntilDone(&c.entry, DRAIN_SPIN_NS);
+        if (!c.not_terminal) return;
+        if (c.stream.d.kfd) |kfd| kfd.markAbandonedUnfenced();
+        if (c.completed_fn) |f| f(c.completed_ctx, hal.CMD_STATUS_NOT_TERMINAL);
     }
 
     fn reportNotTerminal(c: *const Command) Error {
@@ -1559,18 +1563,19 @@ const Command = struct {
     fn complete(e: *Completer.Entry, proven: bool) void {
         const c = fromEntry(e);
         c.end_ns = monotonicNs();
-        if (!proven) {
+        if (proven) {
+            // The signal goes back in `destroy`: another thread may still wait for it.
+            c.releaseSlabs();
+        } else {
             c.not_terminal = true;
             c.failure = c.reportNotTerminal();
             c.stream.d.markLost();
-            if (c.completed_fn) |f| f(c.completed_ctx, hal.CMD_STATUS_NOT_TERMINAL);
-            return;
         }
-        // The signal goes back in `destroy`: another thread may still wait for it.
-        c.releaseSlabs();
         if (!c.committed) return;
-        for (c.signals.items) |sig| eventSignalCpu(sig.event, sig.value);
-        if (c.completed_fn) |f| f(c.completed_ctx, 0);
+        if (proven) {
+            for (c.signals.items) |sig| eventSignalCpu(sig.event, sig.value);
+        }
+        if (c.completed_fn) |f| f(c.completed_ctx, if (proven) 0 else hal.CMD_STATUS_NOT_TERMINAL);
     }
 };
 
@@ -5424,6 +5429,31 @@ test "rdna4_hsa command life L21: the caller and the completion thread share an 
         try std.testing.expectEqual(@as(u32, @intCast(i + 1)), fired.count.load(.acquire));
     }
     try std.testing.expectEqual(@as(c_int, 0), fired.status.load(.acquire));
+}
+
+test "rdna4_hsa command life L22: the handler of a command that was never committed runs on the releasing thread" {
+    const Rec = struct {
+        calls: std.atomic.Value(u32) = .init(0),
+        thread: std.atomic.Value(std.Thread.Id) = .init(0),
+        fn cb(raw: ?*anyopaque, _: c_int) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.thread.store(std.Thread.getCurrentId(), .release);
+            _ = self.calls.fetchAdd(1, .acq_rel);
+        }
+    };
+    // Either thread may find the timeout first, so one round proves little.
+    for (0..20) |_| {
+        var t: life.Aql = .{ .mock = life.stuck_signal };
+        try t.init();
+        defer t.deinit();
+        var rec: Rec = .{};
+        const c = try cmdBegin(t.stream, true);
+        try cmdAddCompletedHandler(c, Rec.cb, &rec);
+        try pm4EncodeDispatch(c, t.kern, 1);
+        cmdRelease(c);
+        try std.testing.expectEqual(@as(u32, 1), rec.calls.load(.acquire));
+        try std.testing.expectEqual(std.Thread.getCurrentId(), rec.thread.load(.acquire));
+    }
 }
 
 test "rdna4_hsa command life L12: more commits than the in-flight limit return without a wait" {
