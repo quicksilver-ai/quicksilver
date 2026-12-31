@@ -9684,11 +9684,14 @@ test "cli and api_key: --api-key-file parses, enforces permissions/type/symlink/
         try std.testing.expect(std.mem.indexOf(u8, d.message(), secret) == null);
     }
 
-    // 6. Refusal: readable by group (0640) or others (0604, 0644), never leaking key bytes.
+    // 6. Refusal: readable or writable by group (0640, 0620) or others (0604, 0644, 0602, 0622), never leaking key bytes.
     for ([_]struct { name: []const u8, mode: std.c.mode_t }{
         .{ .name = "k640", .mode = 0o640 },
         .{ .name = "k604", .mode = 0o604 },
         .{ .name = "k644", .mode = 0o644 },
+        .{ .name = "k620", .mode = 0o620 },
+        .{ .name = "k602", .mode = 0o602 },
+        .{ .name = "k622", .mode = 0o622 },
     }) |row| {
         const p = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ base_dir, row.name });
         defer gpa.free(p);
@@ -9697,11 +9700,12 @@ test "cli and api_key: --api-key-file parses, enforces permissions/type/symlink/
         var d: qs.api_key.Diagnostic = .{};
         try std.testing.expectError(error.ApiKeyFileInsecurePermissions, qs.api_key.loadFileAlloc(gpa, p, &d));
         try std.testing.expect(std.mem.indexOf(u8, d.message(), row.name) != null);
-        try std.testing.expect(std.mem.indexOf(u8, d.message(), "readable by group or others") != null);
+        try std.testing.expect(std.mem.indexOf(u8, d.message(), "readable or writable by group or others") != null);
+        try std.testing.expect(std.mem.indexOf(u8, d.message(), "chmod 600") != null);
         try std.testing.expect(std.mem.indexOf(u8, d.message(), secret) == null);
     }
 
-    // 7. Refusal: empty file or empty first line.
+    // 7. Refusal: empty file, empty first line, or file exceeding MAX_API_KEY_FILE_BYTES.
     for ([_]struct { name: []const u8, data: []const u8 }{
         .{ .name = "kempty", .data = "" },
         .{ .name = "knl", .data = "\n" ++ secret ++ "\n" },
@@ -9715,5 +9719,17 @@ test "cli and api_key: --api-key-file parses, enforces permissions/type/symlink/
         try std.testing.expectError(error.ApiKeyFileEmpty, qs.api_key.loadFileAlloc(gpa, p, &d));
         try std.testing.expect(std.mem.indexOf(u8, d.message(), row.name) != null);
         try std.testing.expect(std.mem.indexOf(u8, d.message(), secret) == null);
+    }
+    {
+        const big = try gpa.alloc(u8, qs.api_key.MAX_API_KEY_FILE_BYTES + 1);
+        defer gpa.free(big);
+        @memset(big, 'k');
+        const p = try std.fmt.allocPrint(gpa, "{s}/kbig", .{base_dir});
+        defer gpa.free(p);
+        try tmp.dir.writeFile(io, .{ .sub_path = "kbig", .data = big });
+        try chmodPath(gpa, p, 0o600);
+        var d: qs.api_key.Diagnostic = .{};
+        try std.testing.expectError(error.ApiKeyFileTooLarge, qs.api_key.loadFileAlloc(gpa, p, &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.message(), "kbig") != null);
     }
 }

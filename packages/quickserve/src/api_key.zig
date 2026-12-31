@@ -5,7 +5,7 @@
 //! Single owner for reading the Bearer API key from a file via `fsopen`:
 //! - Opens the file via `fsopen.openFile` (`Source.output`: follows parent dirs, refuses
 //!   symlink leaves via `O_NOFOLLOW`, enforces regular file and size bound on the opened fd).
-//! - Verifies on the opened fd's `fstat` mode that the file is not readable by group or others.
+//! - Verifies on the opened fd's `fstat` mode that the file is not readable or writable by group or others.
 //! - Returns the first line without trailing `\n` or `\r\n`, refusing empty first lines.
 //! - Never places key bytes in any diagnostic or error message.
 
@@ -80,11 +80,11 @@ pub fn loadFileAlloc(allocator: Allocator, path: []const u8, diag_out: ?*Diagnos
     };
     defer file.close();
 
-    // Check permissions on the opened file descriptor's fstat mode: refuse if readable by group or others.
-    if ((file.mode & 0o044) != 0) {
+    // Check permissions on the opened file descriptor's fstat mode: refuse if readable or writable by group or others.
+    if ((file.mode & 0o066) != 0) {
         Diagnostic.set(
             diag_out,
-            "--api-key-file '{s}' is readable by group or others (mode 0o{o:0>3}); run chmod 600 '{s}'",
+            "--api-key-file '{s}' is readable or writable by group or others (mode 0o{o:0>3}); run chmod 600 '{s}'",
             .{ path, file.mode & 0o777, path },
         );
         return error.ApiKeyFileInsecurePermissions;
