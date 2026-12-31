@@ -236,7 +236,6 @@ const Req = struct {
     logprobs: u8,
     prompt_logprobs: bool = false,
     no_drafts: bool,
-    background: bool,
     loop_cfg: sampler.LoopDetectorConfig,
 
     cancelled: std.atomic.Value(bool) = .init(false),
@@ -479,7 +478,6 @@ const RequestInbox = struct {
             .logprobs = r.logprobs,
             .prompt_logprobs = r.prompt_logprobs,
             .no_drafts = r.no_drafts,
-            .background = r.background,
             .loop_cfg = .{
                 .enabled = opts.detect_repetition_loop,
                 .min_period = opts.loop_min_period,
@@ -1213,19 +1211,24 @@ pub const EngineRuntime = struct {
         self.inbox.complete(req, reason, verdict);
     }
 
+    /// Runs the trims that are queued now. Those that arrive meanwhile wait for the next loop of the worker, so they
+    /// cannot stop the requests.
     fn processPendingTrims(self: *EngineRuntime) void {
+        self.inbox.mu.lockUncancelable(io);
+        const deferred = self.inbox.deferred_trim_bytes;
+        self.inbox.deferred_trim_bytes = 0;
+        const last = self.inbox.trim_tail;
+        self.inbox.mu.unlock(io);
+
+        if (deferred > 0) {
+            if (self.vtable.trim) |f| _ = f(self.model_handle, deferred);
+            self.refreshMemorySnapshot();
+        }
+        if (last == null) return;
         while (true) {
             self.inbox.mu.lockUncancelable(io);
-            const deferred = self.inbox.deferred_trim_bytes;
-            self.inbox.deferred_trim_bytes = 0;
-            const req = if (deferred == 0) self.inbox.popTrimLocked() else null;
+            const req = self.inbox.popTrimLocked();
             self.inbox.mu.unlock(io);
-
-            if (deferred > 0) {
-                if (self.vtable.trim) |f| _ = f(self.model_handle, deferred);
-                self.refreshMemorySnapshot();
-                continue;
-            }
             const t = req orelse return;
 
             const freed: u64 = if (self.vtable.trim) |f| f(self.model_handle, t.want_bytes) else 0;
@@ -1236,6 +1239,8 @@ pub const EngineRuntime = struct {
             t.done = true;
             self.inbox.trim_cond.broadcast(io);
             self.inbox.mu.unlock(io);
+            // `t` is gone now: the thread that waited for it can go on.
+            if (t == last) return;
         }
     }
 

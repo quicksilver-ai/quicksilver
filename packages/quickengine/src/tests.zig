@@ -52,6 +52,11 @@ const MockModel = struct {
     stale_handle_violations: std.atomic.Value(u32) = .init(0),
     trim_calls: std.atomic.Value(u32) = .init(0),
     trim_on_owner_calls: std.atomic.Value(u32) = .init(0),
+    /// Each trim asks for the next one, this many times.
+    more_trims: std.atomic.Value(u32) = .init(0),
+    more_trims_handle: ?*anyopaque = null,
+    /// Each trim takes so long that the thread of the last one can queue the next.
+    slow_trims: bool = false,
     last_free_keep_len: std.atomic.Value(u32) = .init(0),
     last_free_slot_len: std.atomic.Value(u32) = .init(0),
     last_free_cache_key: std.atomic.Value(u64) = .init(0),
@@ -452,6 +457,11 @@ const MockModel = struct {
             _ = m.trim_on_owner_calls.fetchAdd(1, .monotonic);
         }
         _ = want_bytes;
+        if (m.slow_trims) for (0..200) |_| std.Thread.yield() catch {};
+        if (m.more_trims.load(.acquire) > 0) {
+            _ = m.more_trims.fetchSub(1, .acq_rel);
+            _ = qe.builtin_engine.trim.?(m.more_trims_handle.?, 1);
+        }
         const prev = m.cache_bytes.swap(0, .acq_rel);
         m.cached_len = 0;
         m.cached_key = 0;
@@ -577,6 +587,9 @@ const CollectedReq = struct {
     callback_trim_done: std.atomic.Value(bool) = .init(false),
     callback_trim_ret: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
     callback_trim_calls_during: std.atomic.Value(u32) = .init(0),
+    /// `trim_calls` of `callback_trim_model` when the request finished. The worker goes on with
+    /// trims after that, so a count read after `waitFinished` can be higher.
+    trim_calls_at_finish: u32 = 0,
 
     fn sink(self: *CollectedReq) abi.Sink {
         return .{ .ctx = self, .event = onEvent };
@@ -629,6 +642,11 @@ const CollectedReq = struct {
                 c.n_logprobs += ev.logprobsSlice().len;
             },
             .finished => {
+                if (c.callback_trim_model) |mm| {
+                    c.trim_calls_at_finish = mm.trim_calls.load(.acquire);
+                    // On the worker, as each trim is, so no trim is between its check and its subtraction.
+                    mm.more_trims.store(0, .release);
+                }
                 c.finished_count += 1;
                 c.reason = ev.reason;
                 c.verdict = ev.verdict;
@@ -1414,6 +1432,86 @@ test "T01: trim mid-prefill waits for step boundary and callback-originated trim
     eng.memory.?(handle, &mem_after);
     try std.testing.expectEqual(@as(u64, 0), mem_after.cache);
     try std.testing.expectEqual(@as(u32, 0), m.cross_thread_violations.load(.monotonic));
+}
+
+test "T01: trims that keep arriving do not stop a request" {
+    ensureMockRegistered();
+    const eng: *const abi.Engine = &qe.builtin_engine;
+    var th: TestHost = .{};
+    const host = th.host();
+    const o: abi.Open = .{
+        .model_dir = abi.Str.of("mock://nodraft"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 128,
+        .max_concurrent = 2,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    var info: abi.Info = undefined;
+    var v: abi.Verdict = .{};
+    const handle = eng.open.?(&o, &info, &v) orelse return error.OpenFailed;
+    defer eng.close.?(handle);
+    const m = MockModel.last_opened.load(.acquire) orelse return error.TestUnexpectedResult;
+    m.more_trims_handle = handle;
+    m.more_trims.store(1000, .release);
+
+    // The first token of the request starts the trims.
+    var col: CollectedReq = .{ .callback_trim_eng = eng.*, .callback_trim_handle = handle, .callback_trim_model = m };
+    const prompt = [_]u32{ 1, 2, 3, 4 };
+    const req: abi.Request = .{
+        .prompt = abi.span(u32, &prompt),
+        .max_tokens = 5,
+        .sampling = .{ .temperature = 0.0 },
+        .cache = .{ .cold = true, .keep = false },
+    };
+    try std.testing.expect(eng.submit.?(handle, 1, &req, col.sink()).isOk());
+    col.waitFinished();
+    try std.testing.expect(col.trim_calls_at_finish > 0);
+    try std.testing.expect(col.trim_calls_at_finish < 1000);
+    try std.testing.expectEqual(@as(usize, 5), col.n_tokens);
+
+    // The same with two other threads that trim without a pause. They start while the first token
+    // holds the worker, so no trim runs before the count starts.
+    const TrimLoop = struct {
+        handle: *anyopaque,
+        started: std.atomic.Value(u32) = .init(0),
+        stop: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            _ = self.started.fetchAdd(1, .acq_rel);
+            for (0..1000) |_| {
+                if (self.stop.load(.acquire)) return;
+                _ = qe.builtin_engine.trim.?(self.handle, 1);
+            }
+        }
+        fn end(self: *@This(), gate_release: *std.atomic.Value(bool), thread: std.Thread) void {
+            self.stop.store(true, .release);
+            gate_release.store(true, .release);
+            thread.join();
+        }
+    };
+    var col2: CollectedReq = .{ .gate_callback = true, .callback_trim_model = m };
+    defer col2.gate_release.store(true, .release);
+    try std.testing.expect(eng.submit.?(handle, 2, &req, col2.sink()).isOk());
+    while (!col2.gate_hit.load(.acquire)) std.atomic.spinLoopHint();
+    const before = m.trim_calls.load(.acquire);
+    m.slow_trims = true;
+
+    var loop: TrimLoop = .{ .handle = handle };
+    const t1 = try std.Thread.spawn(.{}, TrimLoop.run, .{&loop});
+    defer loop.end(&col2.gate_release, t1);
+    const t2 = try std.Thread.spawn(.{}, TrimLoop.run, .{&loop});
+    defer loop.end(&col2.gate_release, t2);
+    while (loop.started.load(.acquire) < 2) std.atomic.spinLoopHint();
+    // Time for both to queue their first trim. If one is late, the count is only lower.
+    for (0..64) |_| std.Thread.yield() catch {};
+    col2.gate_release.store(true, .release);
+    col2.waitFinished();
+
+    try std.testing.expectEqual(@as(usize, 5), col2.n_tokens);
+    try std.testing.expect(col2.trim_calls_at_finish - before < 100);
 }
 
 test "E07: repetition-loop stop donates only keep_len up to loop_trim_start" {

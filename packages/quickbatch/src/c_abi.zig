@@ -284,6 +284,10 @@ fn fromSchedErr(err: sched_mod.Error) ApiError {
         error.InvalidPhase, error.WrongThread, error.ActiveLease => error.InvalidState,
         error.RefusedMemory => error.RefusedMemory,
         error.OutOfKvPages => error.CapacityFull,
+        error.LedgerHasScheduler => {
+            Err.setFmt("another scheduler uses this ledger; destroy it first, or use another ledger", .{});
+            return error.InvalidState;
+        },
         error.OutOfMemory => error.OutOfMemory,
     };
 }

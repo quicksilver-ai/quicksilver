@@ -735,8 +735,10 @@ pub const SlotPool = struct {
         return self.decoding_slots[0..self.decoding_count];
     }
 
+    /// How many requests `acquire` can take now. A shared ledger can have fewer free sequences than this pool has slots:
+    /// others use it, and a cancelled request keeps its sequence until its step is done.
     pub fn freeSlotCount(self: *const SlotPool) u16 {
-        return @intCast(self.cfg.max_slots - self.active_count);
+        return @intCast(@min(self.cfg.max_slots - self.active_count, self.ledger.free_slot_top));
     }
 
     pub fn stats(self: *const SlotPool) SlotPoolStats {

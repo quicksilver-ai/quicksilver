@@ -2254,6 +2254,88 @@ test "quickbatch.scheduler: a rollback into cached pages is refused and changes 
     }
 }
 
+test "quickbatch.scheduler: more decode rounds than their upper bound are refused" {
+    for ([_]u32{ 8, 9 }) |rounds| {
+        var sched = qb.Scheduler.init(std.testing.allocator, .{ .bytes_per_page = 1024, .state_kinds = .attention_only, .interleave_decode_rounds = rounds }) catch |err| {
+            try std.testing.expectEqual(error.InvalidConfig, err);
+            try std.testing.expectEqual(@as(u32, 9), rounds);
+            continue;
+        };
+        sched.deinit();
+        try std.testing.expectEqual(@as(u32, 8), rounds);
+    }
+}
+
+test "quickbatch.scheduler: a wrong configuration is refused before anything is allocated" {
+    const good: qb.SchedulerConfig = .{ .bytes_per_page = 1024, .state_kinds = .attention_only };
+    var bad: [4]qb.SchedulerConfig = @splat(good);
+    bad[0].max_batch_size = 65;
+    bad[1].max_prefill_chunk_tokens = 0;
+    bad[2].decode_share_bps = 9001;
+    bad[3].interleave_decode_rounds = 9;
+    for (bad) |cfg| try std.testing.expectError(error.InvalidConfig, qb.Scheduler.init(std.testing.failing_allocator, cfg));
+
+    var cfg: c_abi.QbSchedulerConfig = undefined;
+    c_abi.qb_scheduler_config_default(&cfg);
+    cfg.bytes_per_page = 1024;
+    cfg.state_kinds = .attention_only;
+    cfg.max_batch_size = 65;
+    try std.testing.expectEqual(@as(?*c_abi.QbScheduler, null), c_abi.qb_scheduler_create(&cfg));
+    try std.testing.expect(std.mem.span(c_abi.qb_last_error()).len > 0);
+}
+
+/// A scheduler with 4 pages and 2 slots on a shared ledger. Request 1 is done, and its prompt of 2 pages is cached.
+fn schedulerWithCachedPrompt(ledger: *qc.Ledger) !qb.Scheduler {
+    var sched = try qb.Scheduler.initWithLedger(std.testing.allocator, .{ .max_batch_size = 2, .total_kv_pages = 4, .page_size = 4, .bytes_per_page = 1024, .state_kinds = .attention_only }, ledger);
+    errdefer sched.deinit();
+    sched.slot_pool.allow_host_commit = true;
+    try sched.submit(.{ .request_id = 1, .prompt_tokens = &@as([8]i32, @splat(5)), .max_new_tokens = 1 });
+    for (0..2) |_| try commitPlan(&sched, &try sched.planNextStep());
+    try std.testing.expectEqual(@as(usize, 0), sched.activeSlotCount());
+    try std.testing.expectEqual(@as(u32, 2), sched.stats().cached_pages);
+    return sched;
+}
+
+test "quickbatch.scheduler: a request waits for a sequence of a shared ledger and costs no cached page meanwhile" {
+    var ledger = try qc.Ledger.init(std.testing.allocator, .{ .max_slots = 2, .num_pages = 4, .page_size = 4, .bytes_per_page = 1024, .state_kinds = .attention_only });
+    defer ledger.deinit();
+    var sched = try schedulerWithCachedPrompt(&ledger);
+    defer sched.deinit();
+    const others = [_]qc.SeqHandle{ try ledger.open(), try ledger.open() };
+    // It needs all 4 pages, so the cached ones must go before it starts.
+    try sched.submit(.{ .request_id = 2, .prompt_tokens = &@as([12]i32, @splat(6)), .max_new_tokens = 4 });
+    try std.testing.expectEqual(qb.StepKind.idle, (try sched.planNextStep()).stepKind());
+    try std.testing.expectEqual(@as(u32, 2), sched.stats().cached_pages);
+    for (others) |seq| _ = try ledger.end(seq, 0, null);
+    try std.testing.expectEqual(@as(u64, 2), (try sched.planNextStep()).items[0].request_id);
+}
+
+test "quickbatch.scheduler: a request that cannot start for another reason gives an error that names it" {
+    {
+        var ledger = try qc.Ledger.init(std.testing.allocator, .{ .max_slots = 2, .num_pages = 4, .page_size = 4, .bytes_per_page = 1024, .state_kinds = .attention_only });
+        defer ledger.deinit();
+        var sched = try schedulerWithCachedPrompt(&ledger);
+        defer sched.deinit();
+        try ledger.abandonFaulted();
+        try sched.submit(.{ .request_id = 2, .prompt_tokens = &.{6}, .max_new_tokens = 1 });
+        try std.testing.expectError(error.InvalidPhase, sched.planNextStep());
+        try std.testing.expectEqual(@as(usize, 1), sched.pendingCount());
+    }
+    {
+        var ledger = try qc.Ledger.init(std.testing.allocator, .{ .max_slots = 2, .num_pages = 4, .page_size = 4, .bytes_per_page = 1024, .state_kinds = .attention_only });
+        defer ledger.deinit();
+        var sched = try schedulerWithCachedPrompt(&ledger);
+        defer sched.deinit();
+        // The cache still names a page that the ledger does not hold any more, so its prefix cannot be attached.
+        for (ledger.pages, 0..) |page, id| if (page.radix_refs > 0) try ledger.releaseRadixPage(@intCast(id));
+        try sched.submit(.{ .request_id = 2, .prompt_tokens = &@as([9]i32, @splat(5)), .max_new_tokens = 1 });
+        try std.testing.expectError(error.InvalidPhase, sched.planNextStep());
+        try std.testing.expectEqual(@as(usize, 1), sched.pendingCount());
+        try std.testing.expectEqual(@as(usize, 0), sched.activeSlotCount());
+        try std.testing.expectEqual(@as(usize, 0), sched.radix_cache.activePinCount());
+    }
+}
+
 test "quickbatch.slot_pool: a commit without memory takes neither the tokens nor the state handle" {
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     const a = failing.allocator();
@@ -2367,6 +2449,32 @@ test "quickbatch.c_abi: after a scheduler is gone, its shared ledger gives the s
     try std.testing.expectEqual(@as(u32, 1), c_abi.qb_ledger_take_released_states(raw, &out, 4));
     try std.testing.expectEqual(@as(u64, 11), out[0]);
     try std.testing.expectEqual(@as(u32, 0), c_abi.qb_ledger_take_released_states(raw, &out, 4));
+}
+
+test "quickbatch.c_abi: a ledger has one scheduler at a time" {
+    const ledger = c_abi.qb_ledger_create(4, 16, 4, 1024, c_abi.QB_STATE_ATTENTION_ONLY) orelse return error.TestUnexpectedResult;
+    defer std.debug.assert(c_abi.qb_ledger_destroy(ledger) == c_abi.QB_OK);
+    var cfg: c_abi.QbSchedulerConfig = undefined;
+    c_abi.qb_scheduler_config_default(&cfg);
+    cfg.max_batch_size = 4;
+    cfg.total_kv_pages = 16;
+    cfg.page_size = 4;
+    cfg.bytes_per_page = 1024;
+    cfg.state_kinds = .attention_only;
+    for (0..2) |_| {
+        const first = c_abi.qb_scheduler_create_with_ledger(&cfg, ledger) orelse return error.TestUnexpectedResult;
+        defer c_abi.qb_scheduler_destroy(first);
+        for (0..2) |_| {
+            try std.testing.expectEqual(@as(?*c_abi.QbScheduler, null), c_abi.qb_scheduler_create_with_ledger(&cfg, ledger));
+            try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c_abi.qb_last_error()), "another scheduler uses this ledger") != null);
+        }
+        // The refused ones changed nothing.
+        const req: c_abi.QbSubmitRequest = .{ .request_id = 1, .prompt_tokens = &[_]i32{ 1, 2 }, .prompt_len = 2, .max_new_tokens = 1, .priority = 1, .flags = 0 };
+        try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_submit(first, &req));
+        var plan: c_abi.QbStepPlan = .{};
+        try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_plan_step(first, &plan));
+        try std.testing.expectEqual(@as(u8, 1), plan.item_count);
+    }
 }
 
 /// The copies of the recurrent state that an engine holds: those it gave to the scheduler and did not get back.

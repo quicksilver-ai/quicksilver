@@ -330,6 +330,9 @@ pub const Ledger = struct {
     bound_queue_id: u64 = 0,
     pool_bound: bool = false,
     bound_pool_id: u64 = 0,
+    /// A scheduler uses this ledger. It protects an old waiting request only from its own newcomers, so a second one
+    /// could take the memory again and again.
+    has_scheduler: bool = false,
     closed: bool = false,
     faulted: bool = false,
 
