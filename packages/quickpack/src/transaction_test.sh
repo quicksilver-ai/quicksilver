@@ -219,6 +219,33 @@ for rb_case in initialized empty; do
     )
 done
 
+# No error ends as a bare name: a line above it says what failed and what helps.
+(
+    mkdir -p "$work/reason/source/sub"
+    cd "$work/reason"
+    echo 1 > source/sub/data
+    project() {
+        printf 'package:\n  name: reason\n  version: 0.1.0\nlibs:\n  part:\n    source: path\n    path: source\n    subdir: %s\n' "$1" > quickpack.yaml
+    }
+    project missing
+    if "$qpk" install >reason.log 2>&1; then exit 1; fi
+    grep -qF "qpk: 'part': 'source' has no folder 'missing'" reason.log
+    grep -q '^qpk install: the source of a package does not have the folder' reason.log
+    test "$(tail -n 1 reason.log)" = 'error: SubdirNotFound'
+
+    # A changed earlier installation.
+    project sub
+    "$qpk" install
+    echo 2 > source/sub/data
+    "$qpk" update
+    chmod -R u+w .qpk-history
+    for data in .qpk-history/qpk-*/store/libs/part/data; do echo changed > "$data"; done
+    if "$qpk" rollback >reason.log 2>&1; then exit 1; fi
+    grep -qF 'qpk rollback: files are not the ones that were expected' reason.log
+    grep -qF 'run `qpk clean && qpk install --frozen`' reason.log
+    test "$(tail -n 1 reason.log)" = 'error: HashMismatch'
+)
+
 # qpk init must refuse to overwrite an existing quickpack.yaml unless --force (#441).
 init_dir="$work/init-guard"
 mkdir -p "$init_dir"

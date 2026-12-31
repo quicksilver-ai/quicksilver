@@ -530,7 +530,7 @@ pub const rows = [_]Row{
         .added_by = "qpk-argv",
         .scope = &.{"packages/quickpack/"},
         .owners = &.{
-            .{ .path = "packages/quickpack/src/main.zig", .decl = "main" },
+            .{ .path = "packages/quickpack/src/main.zig", .decl = "run" },
         },
         .allow = &.{
             .{
@@ -729,14 +729,14 @@ pub const rows = [_]Row{
             .contains = &COMMAND_TEXTS,
         } },
     },
-    // #2090: only `main` of `qpk` says the scope of the process. `QPK-CMD-3` is in `import_closure.zig`.
+    // #2090: only `run` in `main.zig` says the scope of the process. `QPK-CMD-3` is in `import_closure.zig`.
     .{
         .id = "QPK-CMD-4",
         .added_by = "command-text-2090",
         .scope = &.{ "packages/quickpack/src/", "packages/quickserve/src/" },
         .owners = &.{
             .{ .path = "packages/quickpack/src/process_scope.zig" },
-            .{ .path = "packages/quickpack/src/main.zig", .decl = "main" },
+            .{ .path = "packages/quickpack/src/main.zig", .decl = "run" },
         },
         .include_tests = false,
         .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "setProcessScope" }} } },

@@ -153,6 +153,8 @@ A package can contain a build command, and that command can do anything that you
 ```sh
 $ qpk install
 qpk: unapproved build for my-kernel. Run interactively on a TTY or run `qpk approve my-kernel` with the same target.
+qpk install: a package wants to run a build command that you have not approved
+  If no line above says what to do: run `qpk approve <name>`; but read the command first
 error: BuildApprovalRequired
 
 $ qpk approve my-kernel
@@ -248,7 +250,7 @@ For a trusted publisher, `qpk` checks the signature when it downloads a release,
 
 #### When a signature check fails
 
-If a check fails, `qpk` stops with `InvalidReleaseSignature`. The line before the error names the cause:
+If a check fails, `qpk` stops with `InvalidReleaseSignature`. A line above the error names the cause:
 
 - `missing SHA256SUMS.sig`, `SHA256SUMS.sig is not an SSH signature`, `SHA256SUMS.sig verification failed for trusted publisher`, or `signed release.pub digest mismatch`: ask the publisher through its own channel. Do not change your trusted keys, unless the publisher announced on its own channel that it stopped signing. Then run `qpk trust remove <publisher>`.
 - `signed with unrecognized key`: see [When a publisher's key changes](#when-a-publishers-key-changes).
@@ -336,6 +338,8 @@ Some packages of Quicksilver have a short name, for example `qsrv` in `qpk insta
 
 ## Errors and limits
 
+When a command fails, the last line is `error: <Name>`. The lines above it say what failed and what helps.
+
 | Error | What to do |
 | --- | --- |
 | `BuildApprovalRequired` | Read the build command, then run `qpk approve <name>`. Use the same `--endpoint`, `--device` and `PATH` as for the install. |
@@ -350,7 +354,7 @@ Some packages of Quicksilver have a short name, for example `qsrv` in `qpk insta
 | `XcodeMissing` | A package must be built, but the Xcode that built the installed packages is gone. Install Xcode or the Command Line Tools, or let `DEVELOPER_DIR` name its folder. |
 | `ForeignCommandExists` | `~/.local/bin` already has a command with this name that belongs to something else. The message names it. Remove or rename it. |
 | `GitHub API rate limit reached` | GitHub accepts no more requests from you for now. Set `GH_TOKEN` to a GitHub token, or try again later. |
-| `InvalidReleaseSignature` | A signature check failed. The line before the error names the cause. See [When a signature check fails](#when-a-signature-check-fails). |
+| `InvalidReleaseSignature` | A signature check failed. A line above the error names the cause. See [When a signature check fails](#when-a-signature-check-fails). |
 | `ManifestNotFound` | The current folder has no `quickpack.yaml`. Go to the main folder of your project, or run `qpk init`. |
 | `InvalidSpec` | `qpk` does not know this form, for example `backend:hip`. See [What you can add](#what-you-can-add). |
 | `spdx=MISSING` from `qpk licenses` | A package has no license. For your own project, add `license:` under `package:`. |
