@@ -9,6 +9,10 @@ on:
       packages_ref:
         description: Commit or branch with the packages
         default: feat/1291-joined
+      public_releases:
+        description: Also test the public releases
+        type: boolean
+        default: false
       accept_built_qsrv:
         description: Early look only, no proof. The scan of qpk lets the built qsrv through, so the steps after it can be seen.
         type: boolean
@@ -25,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        packages: [public, branch]
+        packages: ${{ fromJSON(inputs.public_releases && '["public", "branch"]' || '["branch"]') }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
