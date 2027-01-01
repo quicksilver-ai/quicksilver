@@ -318,6 +318,21 @@ YAML
 git_f "$R_M1" add -A && git_f "$R_M1" commit -qm "non-apache"
 expect_validation_refused "T06d official quicksilver-ai/* non-Apache license refused with exact message and zero tags" "$R_M1" "package.license must be Apache-2.0 for official quicksilver-ai/* packages"
 
+# A package with code from MLX says so, and may be published.
+cat > "$R_M1/packages/pkg-a/quickpack.yaml" <<'YAML'
+package:
+  name: pkg-a
+  version: 0.1.0
+  license: Apache-2.0 AND MIT
+YAML
+git_f "$R_M1" add -A && git_f "$R_M1" commit -qm "apache and mit"
+rc_m1=0; out_m1="$(cd "$R_M1" && "$QPK_BIN" publish --check 2>&1)" || rc_m1=$?
+if [ "$rc_m1" -eq 0 ]; then
+  pass "T06d an official package may declare 'Apache-2.0 AND MIT'"
+else
+  fail "T06d 'Apache-2.0 AND MIT'" "rc=$rc_m1 out=$out_m1"
+fi
+
 R_M2="$TMP/val-missing-lic"
 make_monorepo "$R_M2"
 cat > "$R_M2/packages/pkg-a/quickpack.yaml" <<'YAML'
