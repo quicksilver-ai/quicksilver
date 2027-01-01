@@ -335,6 +335,17 @@ fn writeDescription(w: *std.Io.Writer, info: PromptInfo, token: *const [64]u8) !
     try w.writeByte('\n');
 }
 
+fn permitState(a: Allocator, home_env: home_env_mod.HomeEnv, token: *const [64]u8) !enum { valid, damaged, missing } {
+    const home = try home_env_mod.quickpackHome(a, home_env);
+    defer a.free(home);
+    if (!std.fs.path.isAbsolute(home)) return error.InvalidHome;
+    const path = try std.fmt.allocPrint(a, "{s}/approvals/{s}", .{ home, token });
+    defer a.free(path);
+    const got = try fsopen.readOptional(a, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 65 }) orelse return .missing;
+    defer a.free(got);
+    return if (std.mem.eql(u8, got, token)) .valid else .damaged;
+}
+
 /// Verifies a valid permit exists for `token`, or (when `prompt_info` is non-null on an
 /// interactive TTY) prompts once and persists the permit on approval. Fails closed with
 /// `error.BuildApprovalRequired` on non-TTY, decline, or missing permit.
@@ -345,15 +356,10 @@ pub fn ensureApproved(
     token: [64]u8,
     prompt_info: ?PromptInfo,
 ) !void {
-    const home = try home_env_mod.quickpackHome(a, home_env);
-    defer a.free(home);
-    if (!std.fs.path.isAbsolute(home)) return error.InvalidHome;
-    const path = try std.fmt.allocPrint(a, "{s}/approvals/{s}", .{ home, &token });
-    defer a.free(path);
-    if (try fsopen.readOptional(a, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 65 })) |got| {
-        defer a.free(got);
-        if (std.mem.eql(u8, got, &token)) return;
-        return error.InvalidPermit;
+    switch (try permitState(a, home_env, &token)) {
+        .valid => return,
+        .damaged => return error.InvalidPermit,
+        .missing => {},
     }
     if (prompt_info) |info| {
         if (try promptBuildOnTty(io, info, &token)) {
@@ -446,11 +452,8 @@ pub fn ensureAllApproved(a: Allocator, io: std.Io, home_env: home_env_mod.HomeEn
     var missing: std.ArrayListUnmanaged(Build) = .empty;
     defer missing.deinit(a);
     for (builds) |build| {
-        ensureApproved(a, io, home_env, build.token, null) catch |err| switch (err) {
-            // A yes replaces a damaged permit.
-            error.BuildApprovalRequired, error.InvalidPermit => try missing.append(a, build),
-            else => return err,
-        };
+        // A yes replaces a damaged permit.
+        if (try permitState(a, home_env, &build.token) != .valid) try missing.append(a, build);
     }
     if (missing.items.len == 0) return;
     if (may_ask and quickterm.stdinIsTty() and quickterm.isTty(std.Io.File.stderr().handle)) {
@@ -504,7 +507,7 @@ test "approval: askForBuilds lists every build and asks once" {
     }
 }
 
-test "error-path: ensureAllApproved, Build.of" {
+test "error-path: ensureAllApproved, permitState, Build.of" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -524,6 +527,8 @@ test "error-path: ensureAllApproved, Build.of" {
             defer one.deinit(a);
             const other = try Build.of(a, info, &@splat('2'));
             defer other.deinit(a);
+            try std.testing.expect(try permitState(a, home_env, ok) == .valid);
+            try std.testing.expect(try permitState(a, home_env, &other.token) == .missing);
             try ensureAllApproved(a, io_h, home_env, &.{}, false);
             try ensureAllApproved(a, io_h, home_env, &.{ one, one }, false);
             ensureAllApproved(a, io_h, home_env, &.{ one, other }, false) catch |err| switch (err) {

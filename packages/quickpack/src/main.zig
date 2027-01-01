@@ -846,10 +846,23 @@ fn cmdUpdate(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
 }
 
 fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
-    const arg = parsed.positional(0).?;
     const is_update = parsed.has("--update");
     var publishers = try CliPublishers.init(ctx, parsed);
     defer publishers.deinit(ctx.gpa);
+    const arg = parsed.positional(0) orelse {
+        if (is_update) {
+            std.debug.print("qpk approve: --update needs the name of a dependency\n", .{});
+            return error.InvalidArgs;
+        }
+        return runInstall(ctx, .{
+            .mode = .install,
+            .explicit_ep = parsed.get("--endpoint"),
+            .explicit_dev = parsed.get("--device"),
+            .publishers = &publishers.known,
+            .allow_tty_trust_prompt = true,
+            .request = .{ .name = "", .include_transitive = true },
+        });
+    };
     if (is_update) {
         if (!manifest.isSafeName(arg)) {
             std.debug.print("qpk approve: invalid dependency name '{s}'\n", .{arg});
@@ -1284,7 +1297,10 @@ fn runInstallWithGen(
         return;
     }
     if (request != null) {
-        std.debug.print("qpk: approved {s}. No builds executed or packages activated.\n", .{request.?.name});
+        const name = request.?.name;
+        if (request.?.recordedSlice().len == 0) {
+            std.debug.print("qpk: no package here has a build that needs an approval\n", .{});
+        } else std.debug.print("qpk: approved {s}. No builds executed or packages activated.\n", .{if (name.len > 0) name else "the builds above"});
         return;
     }
     if (mode == .lock) {
@@ -5429,7 +5445,7 @@ fn enterGlobalProjectIfRequested(
 
     // Auto-init `$QUICKPACK_HOME/global/quickpack.yaml` when approving an inline spec or a known
     // first-party short name. `add` and `install` do it in `startUserPackages`.
-    const auto_init = parsed.spec.id == .approve and package_arg.resolve(null, parsed.positional(0).?) == .spec;
+    const auto_init = if (parsed.positional(0)) |arg| parsed.spec.id == .approve and package_arg.resolve(null, arg) == .spec else false;
     const gdir = try global_store.ensureGlobalProjectDir(gpa, ctx.cli_env.homeEnv(), auto_init);
     errdefer gpa.free(gdir);
 
