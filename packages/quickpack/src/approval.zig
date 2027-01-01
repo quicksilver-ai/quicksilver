@@ -410,6 +410,133 @@ pub fn promptBuildOnTty(
     return promptBuildApproval(&stdin_r.interface, &stderr_w.interface, true, info, token);
 }
 
+/// One build of a tree, kept for the question about the whole tree.
+pub const Build = struct {
+    token: [64]u8,
+    name: []u8,
+    /// The package, its source and its command with the variables, safe to print.
+    text: []u8,
+
+    pub fn of(a: Allocator, info: PromptInfo, token: *const [64]u8) Allocator.Error!Build {
+        const name = try a.dupe(u8, info.name);
+        errdefer a.free(name);
+        var aw: std.Io.Writer.Allocating = .init(a);
+        defer aw.deinit();
+        writeBuild(&aw.writer, info, token) catch return error.OutOfMemory;
+        return .{ .token = token.*, .name = name, .text = try aw.toOwnedSlice() };
+    }
+
+    pub fn deinit(self: Build, a: Allocator) void {
+        a.free(self.name);
+        a.free(self.text);
+    }
+
+    fn writeBuild(w: *std.Io.Writer, info: PromptInfo, token: *const [64]u8) !void {
+        try w.print("qpk: first-time build for '{f}' (target {f})\n  source:  {f}\n  command: {f}", .{
+            onScreen(info.name), onScreen(info.section_key), onScreen(info.source_digest[0..@min(info.source_digest.len, 16)]), info.command,
+        });
+        try writeEnv(w, info.env);
+        try w.print("\n  permit:  {s}\n", .{token[0..16]});
+    }
+};
+
+/// Asks one question for all of `builds` that have no permit, and saves their permits after a yes.
+/// Without a yes, or when `may_ask` is false or there is no terminal, it saves none and names them all.
+pub fn ensureAllApproved(a: Allocator, io: std.Io, home_env: home_env_mod.HomeEnv, builds: []const Build, may_ask: bool) !void {
+    var missing: std.ArrayListUnmanaged(Build) = .empty;
+    defer missing.deinit(a);
+    for (builds) |build| {
+        ensureApproved(a, io, home_env, build.token, null) catch |err| switch (err) {
+            // A yes replaces a damaged permit.
+            error.BuildApprovalRequired, error.InvalidPermit => try missing.append(a, build),
+            else => return err,
+        };
+    }
+    if (missing.items.len == 0) return;
+    if (may_ask and quickterm.stdinIsTty() and quickterm.isTty(std.Io.File.stderr().handle)) {
+        var in_buf: [256]u8 = undefined;
+        var out_buf: [1024]u8 = undefined;
+        var stdin_r = std.Io.File.stdin().reader(io, &in_buf);
+        var stderr_w = std.Io.File.stderr().writerStreaming(io, &out_buf);
+        if (try askForBuilds(&stdin_r.interface, &stderr_w.interface, missing.items)) {
+            for (missing.items) |build| try check(a, io, home_env, build.token, true);
+            return;
+        }
+    } else for (missing.items) |build| std.debug.print("{s}", .{build.text});
+    for (missing.items) |build| std.debug.print("qpk: unapproved build for {f}\n", .{onScreen(build.name)});
+    return error.BuildApprovalRequired;
+}
+
+fn askForBuilds(r: *std.Io.Reader, w: *std.Io.Writer, builds: []const Build) !bool {
+    for (builds) |build| try w.writeAll(build.text);
+    if (builds.len == 1)
+        try w.writeAll("Approve and run this build? [y/N] ")
+    else
+        try w.print("Approve and run these {d} builds? [y/N] ", .{builds.len});
+    try w.flush();
+    return parseYesNoAnswer((try r.takeDelimiter('\n')) orelse return false);
+}
+
+test "approval: askForBuilds lists every build and asks once" {
+    const a = std.testing.allocator;
+    const commands = [_][]const u8{ "make lib", "make app #\r\x1b[2K" };
+    var builds: [2]Build = undefined;
+    var made: usize = 0;
+    defer for (builds[0..made]) |build| build.deinit(a);
+    for ([_][]const u8{ "lib", "app" }, commands, &builds) |name, command, *build| {
+        build.* = try Build.of(a, .{ .name = name, .section_key = "cpu/linux/x86_64", .source_digest = "abc1234567890def99", .command = .{ .shell = command } }, &@as([64]u8, @splat(name[0])));
+        made += 1;
+    }
+    const lib = "qpk: first-time build for 'lib' (target cpu/linux/x86_64)\n  source:  abc1234567890def\n  command: make lib\n  permit:  llllllllllllllll\n";
+    const app = "qpk: first-time build for 'app' (target cpu/linux/x86_64)\n  source:  abc1234567890def\n  command: make app #\\r\\x1b[2K\n  permit:  aaaaaaaaaaaaaaaa\n";
+    for ([_]struct { []const u8, usize, bool, []const u8 }{
+        .{ "y\n", 2, true, lib ++ app ++ "Approve and run these 2 builds? [y/N] " },
+        .{ "y\n", 1, true, lib ++ "Approve and run this build? [y/N] " },
+        .{ "\n", 2, false, lib ++ app ++ "Approve and run these 2 builds? [y/N] " },
+        .{ "", 2, false, lib ++ app ++ "Approve and run these 2 builds? [y/N] " },
+    }) |case| {
+        const answer, const count, const yes, const screen = case;
+        var r = std.Io.Reader.fixed(answer);
+        var buf: [1024]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        try std.testing.expectEqual(yes, try askForBuilds(&r, &w, builds[0..count]));
+        try std.testing.expectEqualStrings(screen, w.buffered());
+    }
+}
+
+test "error-path: ensureAllApproved, Build.of" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd_path = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(cwd_path);
+    const home = try std.fmt.allocPrint(gpa, "{s}/.zig-cache/tmp/{s}/qpk-home", .{ cwd_path, &tmp.sub_path });
+    defer gpa.free(home);
+    const env: home_env_mod.HomeEnv = .{ .quickpack_home = home };
+    const approved: [64]u8 = @splat('1');
+    try check(gpa, io, env, approved, true);
+
+    const runs = try @import("qsgate").run(struct {
+        fn body(a: Allocator, io_h: std.Io, home_env: home_env_mod.HomeEnv, ok: *const [64]u8) !void {
+            const info: PromptInfo = .{ .name = "dep", .section_key = "cpu/linux/x86_64", .source_digest = "abc", .command = .{ .shell = "make" } };
+            const one = try Build.of(a, info, ok);
+            defer one.deinit(a);
+            const other = try Build.of(a, info, &@splat('2'));
+            defer other.deinit(a);
+            try ensureAllApproved(a, io_h, home_env, &.{}, false);
+            try ensureAllApproved(a, io_h, home_env, &.{ one, one }, false);
+            ensureAllApproved(a, io_h, home_env, &.{ one, other }, false) catch |err| switch (err) {
+                error.BuildApprovalRequired => return,
+                else => return err,
+            };
+            return error.BuildWithoutPermit;
+        }
+    }.body, .{ io, env, &approved });
+    try std.testing.expect(runs >= 2);
+    try std.testing.expectError(error.BuildApprovalRequired, ensureApproved(gpa, io, env, @splat('2'), null));
+}
+
 test "approval: parseYesNoAnswer and promptBuildApproval fail closed on non-TTY or decline" {
     try std.testing.expect(parseYesNoAnswer("y"));
     try std.testing.expect(parseYesNoAnswer("Y\n"));
