@@ -9069,10 +9069,17 @@ const GraphResolver = struct {
             if (named == node) return true;
             for (needs) |i| if (&nodes[i] == named) return true;
             for (try needsOf(a, nodes, named)) |i| {
-                if (&nodes[i] == node or std.mem.indexOfScalar(usize, needs, i) != null) return true;
+                if (&nodes[i] == node) return true;
+                if (std.mem.indexOfScalar(usize, needs, i) != null and self.isChanged(nodes[i].entry)) return true;
             }
         }
         return false;
+    }
+
+    /// Whether this run takes other files for the package than the lock had.
+    fn isChanged(self: *const GraphResolver, e: *const manifest.LockEntry) bool {
+        const was = self.snapshot.findEntry(e.name) orelse return true;
+        return !optStrEql(e.commit, was.commit) or !optStrEql(e.prepared_sha256, was.prepared_sha256);
     }
 
     /// Whether the weight `dep`, or a package that the lock has below it, can have a build.

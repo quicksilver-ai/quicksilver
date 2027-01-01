@@ -713,6 +713,10 @@ def approval_of_an_update_covers_its_builds(p: Project) -> None:
         q = Project(p.root / f"case{count}", p.qpk)
         copy = "cp data marker"
         folders = {name: q.depend(name, copy) for name in ("left", "right", "apart")}
+        shared = q.depend("shared")
+        for name in ("left", "apart"):
+            text = folders[name] / "quickpack.yaml"
+            text.write_text(text.read_text() + f"libs:\n  shared:\n    source: path\n    path: {shared}\n")
         top = q.depend("top", "cat .quickpack/libs/left/data .quickpack/libs/right/data > marker")
         manifest = top / "quickpack.yaml"
         # With the same folder and build as in the project, so that both name one installed package.
@@ -730,7 +734,7 @@ def approval_of_an_update_covers_its_builds(p: Project) -> None:
         lines = r.stderr.splitlines()
         remedy = lines[lines.index("qpk: run interactively on a TTY, or run:") + 1].strip()
         approve, update = (step.split()[1:] for step in remedy.split(" && "))
-        # `apart` has nothing to do with the update, so the update does not approve it.
+        # `apart` only shares a package with `left` that does not change, so the update does not approve it.
         r = q.run(*approve)
         assert r.returncode == 0 and "qpk: top build" in r.stderr and "qpk: apart build" not in r.stderr, f"{names}: {r.stderr[-600:]}"
         q.ok("approve", "-g")
@@ -739,6 +743,8 @@ def approval_of_an_update_covers_its_builds(p: Project) -> None:
         want = "v2\n" + ("v2\n" if "right" in names else "v1\n")
         got = (home / ".quickpack/libs/top/marker").read_text()
         assert got == want, f"{names}: top was built from {got!r}"
+        q.ok("verify", "-g")
+        q.ok("install", "-g", "--frozen")
 
 
 def approval_by_name_has_the_key_of_the_install(p: Project) -> None:
