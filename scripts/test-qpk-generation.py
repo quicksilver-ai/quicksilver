@@ -707,6 +707,40 @@ def changed_dependency_builds_again(p: Project) -> None:
     assert p.file("top", "marker").read_text() == "v2\nv2\n"
 
 
+def approval_of_an_update_covers_its_builds(p: Project) -> None:
+    """The printed commands are enough, also for a build on top of the updated packages."""
+    for count, names in enumerate((["left"], ["left", "right"])):
+        q = Project(p.root / f"case{count}", p.qpk)
+        repo = Monorepo(q)
+        for name in ("left", "right", "apart"):
+            repo.package(f"packages/{name}")
+        repo.package("packages/top", repo.need("packages/left") + repo.need("packages/right"))
+        repo.release("packages/left", "packages/right", "packages/apart", "packages/top")
+        for name in ("left", "right", "apart", "top"):
+            build = "cat ../left/data ../right/data > marker" if name == "top" else "cp data marker"
+            repo.depend(f"packages/{name}", build)
+        home = q.root / "home/global"
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "quickpack.yaml").write_text((q.dir / "quickpack.yaml").read_text())
+        q.ok("install", "-g", "--no-build")
+        for name in names:
+            repo.package(f"packages/{name}", version="0.1.1", data="v2")
+        repo.release(*(f"packages/{name}" for name in names), version="0.1.1")
+        r = q.run("update", "-g", *names)
+        assert r.returncode != 0 and r.stderr.strip().endswith("error: BuildApprovalRequired"), f"{names}: {r.stderr[-400:]}"
+        lines = r.stderr.splitlines()
+        remedy = lines[lines.index("qpk: run interactively on a TTY, or run:") + 1].strip()
+        approve, update = (step.split()[1:] for step in remedy.split(" && "))
+        # `apart` has nothing to do with the update, so the update does not approve it.
+        r = q.run(*approve)
+        assert r.returncode == 0 and "qpk: top build" in r.stderr and "qpk: apart build" not in r.stderr, f"{names}: {r.stderr[-600:]}"
+        q.ok("approve", "-g")
+        q.ok(*update)
+        want = "v2\n" + ("v2\n" if "right" in names else "v1\n")
+        got = (home / ".quickpack/libs/top/marker").read_text()
+        assert got == want, f"{names}: top was built from {got!r}"
+
+
 def build_with_another_repository(p: Project) -> None:
     """A package from another repository lies in .quickpack/ at the top of the build folder."""
     other = commit_on_github(p, p.package("other"), "other")
@@ -1460,6 +1494,7 @@ CASES = (
     build_finds_what_it_needs,
     no_build_before_all_permits,
     changed_dependency_builds_again,
+    approval_of_an_update_covers_its_builds,
     build_with_another_repository,
     package_at_the_top_keeps_only_its_files,
     builds_in_a_circle,

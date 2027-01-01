@@ -848,6 +848,11 @@ fn cmdUpdate(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
 
 fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const is_update = parsed.has("--update");
+    const names = parsed.positionals.items;
+    if (names.len > 1 and !is_update) {
+        std.debug.print("qpk approve: give one package, or none for the whole project; only --update takes more\n", .{});
+        return error.InvalidArgs;
+    }
     var publishers = try CliPublishers.init(ctx, parsed);
     defer publishers.deinit(ctx.gpa);
     const arg = parsed.positional(0) orelse {
@@ -865,17 +870,19 @@ fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         });
     };
     if (is_update) {
-        if (!manifest.isSafeName(arg)) {
-            std.debug.print("qpk approve: invalid dependency name '{s}'\n", .{arg});
+        for (names) |name| if (!manifest.isSafeName(name)) {
+            std.debug.print("qpk approve: invalid dependency name '{s}'\n", .{name});
             return error.InvalidArgs;
-        }
+        };
         return runInstall(ctx, .{
             .mode = .update,
             .explicit_ep = parsed.get("--endpoint"),
             .explicit_dev = parsed.get("--device"),
             .publishers = &publishers.known,
             .allow_tty_trust_prompt = true,
-            .request = .{ .name = arg },
+            .request = .{ .name = arg, .include_transitive = names.len > 1 },
+            // One name can also be a package that is only here for another one.
+            .positionals = if (names.len > 1) names else &.{},
         });
     }
     if (package_arg.resolve(null, arg) == .unknown and !manifest.isSafeName(arg)) {
@@ -944,7 +951,7 @@ fn runInstallWithGen(
         return error.InvalidArgs;
     }
     if (mode == .lock and (frozen or offline or request != null)) return error.InvalidArgs;
-    if (request != null and (allow_builds or frozen or offline or (has_args and mode != .resolve_add))) return error.InvalidArgs;
+    if (request != null and (allow_builds or frozen or offline or (has_args and mode == .install))) return error.InvalidArgs;
     if (opts.weight_name) |wname| {
         if (mode != .install or frozen or request != null or has_args) {
             std.debug.print("qpk install --weight: cannot be combined with positional packages or --frozen\n", .{});
@@ -1208,16 +1215,9 @@ fn runInstallWithGen(
     var approval_remedy_owned: ?[]u8 = null;
     defer if (approval_remedy_owned) |r| allocator.free(r);
     if (mode == .update and filter_names.items.len > 0) {
-        const words = try allocator.alloc([2][]const u8, filter_names.items.len);
+        const words = try std.mem.concat(allocator, []const u8, &.{ &.{"--update"}, filter_names.items });
         defer allocator.free(words);
-        const steps = try allocator.alloc(command_text.Command, words.len + 1);
-        defer allocator.free(steps);
-        for (filter_names.items, words, steps[0..words.len]) |name, *word, *step| {
-            word.* = .{ "--update", name };
-            step.* = .{ .id = .approve, .args = word };
-        }
-        steps[words.len] = .{ .id = .update, .args = filter_names.items };
-        approval_remedy_owned = try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(steps).bare()});
+        approval_remedy_owned = try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(&.{ .{ .id = .approve, .args = words }, .{ .id = .update, .args = filter_names.items } }).bare()});
     } else if (opts.source_spec) |sspec| {
         approval_remedy_owned = try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(&.{ .{ .id = .approve, .args = &.{sspec} }, .{ .id = .install, .args = &.{sspec} } }).bare()});
     } else if (inline_specs.items.len == 1 and opts.positionals.len == 1) {
@@ -1309,7 +1309,7 @@ fn runInstallWithGen(
         const name = request.?.name;
         if (request.?.recordedSlice().len == 0) {
             std.debug.print("qpk: no package here has a build that needs an approval\n", .{});
-        } else std.debug.print("qpk: approved {s}. No builds executed or packages activated.\n", .{if (name.len > 0) name else "the builds above"});
+        } else std.debug.print("qpk: approved {s}. No builds executed or packages activated.\n", .{if (name.len > 0 and opts.positionals.len < 2) name else "the builds above"});
         return;
     }
     if (mode == .lock) {

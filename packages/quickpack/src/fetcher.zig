@@ -6411,19 +6411,19 @@ const PackageBuild = struct {
 
 /// Asks one question for all of `builds` that have no permit. Without a yes, it says how to approve them.
 fn requirePermits(allocator: Allocator, io: std.Io, options: *const InstallOptions, builds: []const approval.Build) FetchError!void {
-    approval.ensureAllApproved(allocator, io, options.home_env, builds, options.prompt_approval) catch |err| switch (err) {
-        error.OutOfMemory => return FetchError.OutOfMemory,
-        else => {
-            if (options.approval_remedy) |remedy| {
-                std.debug.print("qpk: run interactively on a TTY, or run:\n  {s}\n", .{remedy});
-                // The remedy names only the packages of this command.
-                if (builds.len > 1) std.debug.print("qpk: for the packages that the project already has, run {f} first\n", .{process_scope.here(&.{.{ .id = .approve }})});
-            } else {
-                std.debug.print("qpk: run interactively on a TTY, or run {f} with the same target\n", .{process_scope.here(&.{.{ .id = .approve }})});
-            }
-            return FetchError.BuildApprovalRequired;
-        },
+    const missing = approval.askForPermits(allocator, io, options.home_env, builds, options.prompt_approval) catch |err| {
+        if (err != error.OutOfMemory) std.debug.print("qpk: cannot read or save the approvals of the builds ({t})\n", .{err});
+        return ioErr(err);
     };
+    if (missing == 0) return;
+    if (options.approval_remedy) |remedy| {
+        std.debug.print("qpk: run interactively on a TTY, or run:\n  {s}\n", .{remedy});
+        // The remedy names only the packages of this command.
+        if (missing > 1) std.debug.print("qpk: for the packages that the project already has, run {f} first\n", .{process_scope.here(&.{.{ .id = .approve }})});
+    } else {
+        std.debug.print("qpk: run interactively on a TTY, or run {f} with the same target\n", .{process_scope.here(&.{.{ .id = .approve }})});
+    }
+    return FetchError.BuildApprovalRequired;
 }
 
 /// Builds that a walk has found and not run, by slot key. They stay over a walk that starts again,
@@ -7993,8 +7993,10 @@ const GraphResolver = struct {
         }
         if (is_transitive) try dep_manifest.checkDeclaredByPackage(dep, requester_from);
         // Weights can be very large, and the install that follows downloads them.
-        const skips_weights = self.options.look_only or (if (self.options.request) |request| request.ofProject() else false);
-        if (skips_weights and dep.kind == .weight) return;
+        if (dep.kind == .weight) {
+            if (self.options.look_only) return;
+            if (self.options.request) |request| if (request.ofProject() and !self.weightMayBuild(dep)) return;
+        }
         if (dep.subdir) |sd| {
             if (!manifest.isSafeSubdir(sd)) return FetchError.InvalidSubdir;
         }
@@ -8989,13 +8991,19 @@ const GraphResolver = struct {
             return FetchError.InvalidTransitiveManifest;
         }
 
+        const is_first_build = order.items.len > 0 and self.walk_filter.len > 0 and self.options.section_build_mode == .no_build;
         if (self.options.request) |request| {
-            // The caller keeps the keys, so they cannot be in the arena.
-            for (order.items) |node| try node.build.recordRequest(self.allocator, &self.options, request, &node.key.?);
+            // The update covers the whole project then, and builds on top of the updated packages get new keys.
+            if (is_first_build and self.update_filter.len > 0) return false;
+            for (order.items) |node| {
+                if (self.update_filter.len > 0 and !try self.updateReaches(a, nodes, node)) continue;
+                // The caller keeps the keys, so they cannot be in the arena.
+                try node.build.recordRequest(self.allocator, &self.options, request, &node.key.?);
+            }
             return true;
         }
         if (self.options.enforce_approval and self.options.run_builds) {
-            if (order.items.len > 0 and self.walk_filter.len > 0 and self.options.section_build_mode == .no_build) if (self.options.any_ran_build) |flag| {
+            if (is_first_build) if (self.options.any_ran_build) |flag| {
                 // The first build of a section makes the run cover the whole project, and the one question
                 // must name the builds of all of it.
                 flag.* = true;
@@ -9037,6 +9045,41 @@ const GraphResolver = struct {
             }
         }
         return list.items;
+    }
+
+    /// Whether the update of the named packages can change the build of `node`: it is one of them or comes with
+    /// one, or it needs such a package.
+    fn updateReaches(self: *const GraphResolver, a: Allocator, nodes: []const BuildNode, node: *const BuildNode) Allocator.Error!bool {
+        const needs = try needsOf(a, nodes, node);
+        for (nodes) |*named| {
+            for (self.update_filter) |name| {
+                if (std.mem.eql(u8, name, named.entry.name)) break;
+            } else continue;
+            if (named == node) return true;
+            for (needs) |i| if (&nodes[i] == named) return true;
+            for (try needsOf(a, nodes, named)) |i| {
+                if (&nodes[i] == node or std.mem.indexOfScalar(usize, needs, i) != null) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Whether the weight `dep`, or a package that the lock has below it, can have a build.
+    fn weightMayBuild(self: *const GraphResolver, dep: *const manifest.DepSpec) bool {
+        if (manifest.resolveBuildCommand(.{
+            .mode = .install,
+            .dep = dep,
+            .endpoint = self.active_endpoint,
+            .target_os = self.options.target_triple.os,
+        }) != null) return true;
+        for (self.snapshot.entries.items) |*e| {
+            if (e.kind == .weight) {
+                if (e.built and std.mem.eql(u8, e.name, dep.name)) return true;
+                continue;
+            }
+            for (e.edges.items) |*edge| if (std.mem.eql(u8, edge.from, dep.name)) return true;
+        }
+        return false;
     }
 
     /// Reads from the installed files what the build needs, and sets its key.
