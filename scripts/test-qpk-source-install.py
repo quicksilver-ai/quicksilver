@@ -66,7 +66,7 @@ class User:
         say(f"[{self.name}] $ {command}")
         r = subprocess.run(["/bin/bash", "-o", "pipefail", "-c", command], cwd=self.project, env=self.env, timeout=limit,
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-        for line in r.stdout.splitlines()[-60:]:
+        for line in r.stdout.splitlines()[-400:]:
             print("          | " + line[:400], flush=True)
         return r.returncode, r.stdout
 

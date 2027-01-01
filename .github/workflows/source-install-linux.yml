@@ -54,6 +54,9 @@ jobs:
           file=qpk-source/packages/quickpack/src/fetcher.zig
           [ "$(grep -c '^    if (rep.high_count > 0) {' "$file")" = 1 ]
           sed -i 's/^    if (rep.high_count > 0) {/    if (false and rep.high_count > 0) {/' "$file"
+          # childPath returns [:0]u8, and own_work frees it as []u8: the wrong length.
+          [ "$(grep -c '^ *const own_work = .*try childPath(allocator, build_work, own_place);' "$file")" = 1 ]
+          sed -i '/^ *const own_work = /s/try childPath(allocator, build_work, own_place)/try std.fmt.allocPrint(allocator, "{s}\/{s}", .{ build_work, own_place })/' "$file"
           git -C qpk-source diff
       - name: Install from source in an empty home folder
         env:
