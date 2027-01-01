@@ -5846,6 +5846,9 @@ test "quickserve+quicktok: #2415 vision host pipeline e2e (PNG+JPEG decode, medi
             try std.testing.expect(st.captured_cache.cold);
             try std.testing.expect(!st.captured_cache.keep);
             try std.testing.expectEqual(@as(u32, 0), st.captured_cache.history_len);
+
+            // Global decoded media budget is released immediately after submit.
+            try std.testing.expectEqual(@as(usize, 0), qs.media.global_budget.currentUsed());
         }
 
         // 2. Remote URL refused (SSRF defense) with 400 unsupported_image_uri.
@@ -5872,6 +5875,43 @@ test "quickserve+quicktok: #2415 vision host pipeline e2e (PNG+JPEG decode, medi
             defer r.deinit(gpa);
             try std.testing.expectEqual(@as(u16, 400), r.status);
             try std.testing.expect(std.mem.indexOf(u8, r.body, "invalid_image") != null);
+            try std.testing.expectEqual(@as(usize, 0), qs.media.global_budget.currentUsed());
+        }
+
+        // 3b. More than 8 images in a single request fails closed with 400 image_too_large.
+        {
+            var body_buf: std.ArrayList(u8) = .empty;
+            defer body_buf.deinit(gpa);
+            try body_buf.appendSlice(gpa, "{\"model\":\"vlm-test\",\"messages\":[{\"role\":\"user\",\"content\":[");
+            for (0..9) |i| {
+                if (i > 0) try body_buf.append(gpa, ',');
+                try body_buf.appendSlice(gpa, "{\"type\":\"image_url\",\"image_url\":{\"url\":\"");
+                try body_buf.appendSlice(gpa, png_1x1_red);
+                try body_buf.appendSlice(gpa, "\"}}");
+            }
+            try body_buf.appendSlice(gpa, "]}]}");
+            var r = try postJson(gpa, io, port, "/v1/chat/completions", body_buf.items);
+            defer r.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 400), r.status);
+            try std.testing.expect(std.mem.indexOf(u8, r.body, "image_too_large") != null);
+        }
+
+        // 3c. B4: Exhausted process-wide decoded media memory budget fails closed with 429 server_busy.
+        {
+            const saved_limit = qs.media.global_budget.limit;
+            qs.media.global_budget.limit = 2;
+            defer qs.media.global_budget.limit = saved_limit;
+            const body = try std.fmt.allocPrint(
+                gpa,
+                "{{\"model\":\"vlm-test\",\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{s}\"}}}}]}}]}}",
+                .{png_1x1_red},
+            );
+            defer gpa.free(body);
+            var r = try postJson(gpa, io, port, "/v1/chat/completions", body);
+            defer r.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 429), r.status);
+            try std.testing.expect(std.mem.indexOf(u8, r.body, "server_busy") != null);
+            try std.testing.expectEqual(@as(usize, 0), qs.media.global_budget.currentUsed());
         }
     }
 

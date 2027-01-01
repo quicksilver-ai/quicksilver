@@ -22,9 +22,14 @@ const qe = @import("quickengine");
 const Allocator = std.mem.Allocator;
 
 pub const MAX_IMAGES_PER_REQUEST: usize = 8;
+/// Per-image decoded binary cap (applies when `--max-body-bytes` is raised above `http_server.DEFAULT_MAX_BODY_BYTES`).
 pub const MAX_ENCODED_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_IMAGE_DIM: u32 = 4096;
 pub const MAX_IMAGE_PIXELS: u64 = 16_777_216;
+/// Maximum total decoded pixels across all images in one request (48 MiB RGB888).
+pub const MAX_REQUEST_PIXELS: u64 = MAX_IMAGE_PIXELS;
+/// Process-wide concurrent budget for decoded RGB888 bytes held during decode + engine submit.
+pub const DEFAULT_GLOBAL_MEDIA_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_EXPANDED_PROMPT_TOKENS: usize = 1_048_576;
 
 pub const IMAGE_PLACEHOLDER_CANDIDATES = [_][]const u8{
@@ -40,7 +45,47 @@ pub const MediaError = error{
     UnsupportedImageFormat,
     ImageTooLarge,
     InvalidImageData,
+    MediaBudgetExhausted,
     OutOfMemory,
+};
+
+pub const MediaMemoryBudget = struct {
+    limit: usize,
+    used: std.atomic.Value(usize) = .init(0),
+
+    pub fn init(limit: usize) MediaMemoryBudget {
+        return .{ .limit = limit };
+    }
+
+    pub fn tryReserve(self: *MediaMemoryBudget, bytes: usize) bool {
+        if (bytes == 0) return true;
+        var cur = self.used.load(.acquire);
+        while (true) {
+            const next = std.math.add(usize, cur, bytes) catch return false;
+            if (next > self.limit) return false;
+            if (self.used.cmpxchgWeak(cur, next, .acq_rel, .acquire)) |actual| {
+                cur = actual;
+            } else {
+                return true;
+            }
+        }
+    }
+
+    pub fn release(self: *MediaMemoryBudget, bytes: usize) void {
+        if (bytes == 0) return;
+        _ = self.used.fetchSub(bytes, .release);
+    }
+
+    pub fn currentUsed(self: *const MediaMemoryBudget) usize {
+        return self.used.load(.acquire);
+    }
+};
+
+pub var global_budget: MediaMemoryBudget = MediaMemoryBudget.init(DEFAULT_GLOBAL_MEDIA_BUDGET_BYTES);
+
+pub const DecodeOptions = struct {
+    budget: ?*MediaMemoryBudget = null,
+    max_remaining_pixels: u64 = MAX_REQUEST_PIXELS,
 };
 
 pub const ExpandError = error{
@@ -90,9 +135,13 @@ pub const DecodedImage = struct {
     sha256: [32]u8,
     /// First 8 little-endian bytes of `sha256` for `quickengine.Media.hash`.
     hash64: u64,
+    /// Optional budget reservation released automatically on `deinit`.
+    budget: ?*MediaMemoryBudget = null,
+    reserved_bytes: usize = 0,
 
     pub fn deinit(self: *DecodedImage, allocator: Allocator) void {
         allocator.free(self.rgb);
+        if (self.budget) |b| b.release(self.reserved_bytes);
         self.* = undefined;
     }
 };
@@ -117,7 +166,12 @@ fn asciiEqlIgnoreCase(a: []const u8, b: []const u8) bool {
     return std.ascii.eqlIgnoreCase(a, b);
 }
 
-fn validateDimensions(width: u32, height: u32, diag: ?*Diagnostic) MediaError!void {
+fn validateAndReservePixels(
+    width: u32,
+    height: u32,
+    opts: DecodeOptions,
+    diag: ?*Diagnostic,
+) MediaError!usize {
     if (width == 0 or height == 0) {
         setDiag(diag, "image dimensions must be >= 1x1");
         return error.InvalidImageData;
@@ -131,12 +185,34 @@ fn validateDimensions(width: u32, height: u32, diag: ?*Diagnostic) MediaError!vo
         setDiagFmt(diag, "image pixel count {d} exceeds maximum {d}", .{ pixels, MAX_IMAGE_PIXELS });
         return error.ImageTooLarge;
     }
+    if (pixels > opts.max_remaining_pixels) {
+        setDiagFmt(diag, "total request image pixels exceed maximum {d}", .{MAX_REQUEST_PIXELS});
+        return error.ImageTooLarge;
+    }
+    const rgb_bytes: usize = @intCast(pixels * 3);
+    if (opts.budget) |b| {
+        if (!b.tryReserve(rgb_bytes)) {
+            setDiag(diag, "decoded media memory budget exhausted; retry shortly");
+            return error.MediaBudgetExhausted;
+        }
+    }
+    return rgb_bytes;
 }
 
 /// Decode a `data:image/<png|jpeg>;base64,...` URI into contiguous RGB888 pixels.
 pub fn decodeDataUriImageAlloc(
     allocator: Allocator,
     uri: []const u8,
+    diag: ?*Diagnostic,
+) MediaError!DecodedImage {
+    return decodeDataUriImageWithOptionsAlloc(allocator, uri, .{}, diag);
+}
+
+/// Decode a `data:image/<png|jpeg>;base64,...` URI with per-request pixel and global memory bounds.
+pub fn decodeDataUriImageWithOptionsAlloc(
+    allocator: Allocator,
+    uri: []const u8,
+    opts: DecodeOptions,
     diag: ?*Diagnostic,
 ) MediaError!DecodedImage {
     if (uri.len < 5 or !asciiEqlIgnoreCase(uri[0..5], "data:")) {
@@ -231,8 +307,8 @@ pub fn decodeDataUriImageAlloc(
     };
 
     return switch (expected_fmt) {
-        .png => decodePngAlloc(allocator, encoded, diag),
-        .jpeg => decodeJpegAlloc(allocator, encoded, diag),
+        .png => decodePngWithOptionsAlloc(allocator, encoded, opts, diag),
+        .jpeg => decodeJpegWithOptionsAlloc(allocator, encoded, opts, diag),
     };
 }
 
@@ -299,19 +375,11 @@ fn pngRowToRgb(
 ) bool {
     const w: usize = width;
     switch (color_type) {
-        0 => { // Grayscale (1, 2, 4, 8, 16)
+        0 => { // Grayscale (1, 2, 4, 8; 16-bit refused at IHDR to avoid Pillow I;16 mismatch)
             switch (bit_depth) {
                 8 => {
                     for (0..w) |x| {
                         const v = row[x];
-                        rgb_row[x * 3] = v;
-                        rgb_row[x * 3 + 1] = v;
-                        rgb_row[x * 3 + 2] = v;
-                    }
-                },
-                16 => {
-                    for (0..w) |x| {
-                        const v = row[x * 2];
                         rgb_row[x * 3] = v;
                         rgb_row[x * 3 + 1] = v;
                         rgb_row[x * 3 + 2] = v;
@@ -368,17 +436,10 @@ fn pngRowToRgb(
             }
             return true;
         },
-        4 => { // Grayscale + Alpha (8, 16) — drop alpha to match Pillow convert("RGB")
+        4 => { // Grayscale + Alpha (8; 16-bit refused at IHDR) — drop alpha to match Pillow convert("RGB")
             if (bit_depth == 8) {
                 for (0..w) |x| {
                     const v = row[x * 2];
-                    rgb_row[x * 3] = v;
-                    rgb_row[x * 3 + 1] = v;
-                    rgb_row[x * 3 + 2] = v;
-                }
-            } else if (bit_depth == 16) {
-                for (0..w) |x| {
-                    const v = row[x * 4];
                     rgb_row[x * 3] = v;
                     rgb_row[x * 3 + 1] = v;
                     rgb_row[x * 3 + 2] = v;
@@ -409,6 +470,15 @@ fn pngRowToRgb(
 pub fn decodePngAlloc(
     allocator: Allocator,
     bytes: []const u8,
+    diag: ?*Diagnostic,
+) MediaError!DecodedImage {
+    return decodePngWithOptionsAlloc(allocator, bytes, .{}, diag);
+}
+
+pub fn decodePngWithOptionsAlloc(
+    allocator: Allocator,
+    bytes: []const u8,
+    opts: DecodeOptions,
     diag: ?*Diagnostic,
 ) MediaError!DecodedImage {
     if (bytes.len < PNG_SIG.len or !std.mem.eql(u8, bytes[0..PNG_SIG.len], &PNG_SIG)) {
@@ -464,7 +534,20 @@ pub fn decodePngAlloc(
             const filter_method = chunk_data[11];
             const interlace = chunk_data[12];
 
-            try validateDimensions(width, height, diag);
+            // Validate dimensions and limits before scanning or allocating IDAT/RGB buffers.
+            if (width == 0 or height == 0) {
+                setDiag(diag, "image dimensions must be >= 1x1");
+                return error.InvalidImageData;
+            }
+            if (width > MAX_IMAGE_DIM or height > MAX_IMAGE_DIM) {
+                setDiagFmt(diag, "image dimensions {d}x{d} exceed maximum {d}x{d}", .{ width, height, MAX_IMAGE_DIM, MAX_IMAGE_DIM });
+                return error.ImageTooLarge;
+            }
+            const pixels: u64 = @as(u64, width) * @as(u64, height);
+            if (pixels > MAX_IMAGE_PIXELS or pixels > opts.max_remaining_pixels) {
+                setDiagFmt(diag, "image pixel count {d} exceeds maximum", .{pixels});
+                return error.ImageTooLarge;
+            }
             if (compression != 0 or filter_method != 0) {
                 setDiag(diag, "unsupported PNG compression or filter method");
                 return error.InvalidImageData;
@@ -473,10 +556,15 @@ pub fn decodePngAlloc(
                 setDiag(diag, "interlaced PNG images are not supported");
                 return error.UnsupportedImageFormat;
             }
+            if ((color_type == 0 or color_type == 4) and bit_depth == 16) {
+                setDiag(diag, "16-bit grayscale PNG is not supported; convert to 8-bit PNG");
+                return error.UnsupportedImageFormat;
+            }
             const valid_combo = switch (color_type) {
-                0 => bit_depth == 1 or bit_depth == 2 or bit_depth == 4 or bit_depth == 8 or bit_depth == 16,
-                2, 4, 6 => bit_depth == 8 or bit_depth == 16,
+                0 => bit_depth == 1 or bit_depth == 2 or bit_depth == 4 or bit_depth == 8,
+                2, 6 => bit_depth == 8 or bit_depth == 16,
                 3 => bit_depth == 1 or bit_depth == 2 or bit_depth == 4 or bit_depth == 8,
+                4 => bit_depth == 8,
                 else => false,
             };
             if (!valid_combo) {
@@ -518,6 +606,9 @@ pub fn decodePngAlloc(
         return error.InvalidImageData;
     }
 
+    const rgb_len = try validateAndReservePixels(width, height, opts, diag);
+    errdefer if (opts.budget) |b| b.release(rgb_len);
+
     const channels: usize = switch (color_type) {
         0, 3 => 1,
         2 => 3,
@@ -537,7 +628,6 @@ pub fn decodePngAlloc(
     var curr_row = try allocator.alloc(u8, row_bytes);
     defer allocator.free(curr_row);
 
-    const rgb_len: usize = @as(usize, width) * @as(usize, height) * 3;
     const rgb = try allocator.alloc(u8, rgb_len);
     errdefer allocator.free(rgb);
 
@@ -585,6 +675,8 @@ pub fn decodePngAlloc(
         .rgb = rgb,
         .sha256 = digest,
         .hash64 = sha256ToU64(digest),
+        .budget = opts.budget,
+        .reserved_bytes = if (opts.budget != null) rgb_len else 0,
     };
 }
 
@@ -776,15 +868,19 @@ fn decodeJpegBlock(
 ) bool {
     var block: [64]i32 = @splat(0);
 
-    // DC coefficient
+    // DC coefficient (overflow-safe: bound |dc_pred| <= 32768 and check i64 product).
     const dc_len = br.decodeHuff(dc_tbl) orelse return false;
     if (dc_len > 11) return false;
     const dc_diff: i32 = if (dc_len > 0) blk: {
         const raw = br.readBits(@intCast(dc_len)) orelse return false;
         break :blk jpegExtend(raw, @intCast(dc_len));
     } else 0;
-    dc_pred.* += dc_diff;
-    block[0] = dc_pred.* * @as(i32, qtable[0]);
+    const next_dc: i64 = @as(i64, dc_pred.*) + @as(i64, dc_diff);
+    if (next_dc < -32768 or next_dc > 32768) return false;
+    dc_pred.* = @intCast(next_dc);
+    const dc_prod: i64 = next_dc * @as(i64, qtable[0]);
+    if (dc_prod < std.math.minInt(i32) or dc_prod > std.math.maxInt(i32)) return false;
+    block[0] = @intCast(dc_prod);
 
     // AC coefficients
     var k: usize = 1;
@@ -803,7 +899,9 @@ fn decodeJpegBlock(
         if (k >= 64) return false;
         const raw = br.readBits(size) orelse return false;
         const val = jpegExtend(raw, size);
-        block[JPEG_ZIGZAG[k]] = val * @as(i32, qtable[k]);
+        const ac_prod: i64 = @as(i64, val) * @as(i64, qtable[k]);
+        if (ac_prod < std.math.minInt(i32) or ac_prod > std.math.maxInt(i32)) return false;
+        block[JPEG_ZIGZAG[k]] = @intCast(ac_prod);
         k += 1;
     }
 
@@ -814,6 +912,15 @@ fn decodeJpegBlock(
 pub fn decodeJpegAlloc(
     allocator: Allocator,
     bytes: []const u8,
+    diag: ?*Diagnostic,
+) MediaError!DecodedImage {
+    return decodeJpegWithOptionsAlloc(allocator, bytes, .{}, diag);
+}
+
+pub fn decodeJpegWithOptionsAlloc(
+    allocator: Allocator,
+    bytes: []const u8,
+    opts: DecodeOptions,
     diag: ?*Diagnostic,
 ) MediaError!DecodedImage {
     if (bytes.len < 4 or bytes[0] != 0xFF or bytes[1] != 0xD8) {
@@ -955,7 +1062,19 @@ pub fn decodeJpegAlloc(
                 }
                 height = std.mem.readInt(u16, seg[1..3], .big);
                 width = std.mem.readInt(u16, seg[3..5], .big);
-                try validateDimensions(width, height, diag);
+                if (width == 0 or height == 0) {
+                    setDiag(diag, "image dimensions must be >= 1x1");
+                    return error.InvalidImageData;
+                }
+                if (width > MAX_IMAGE_DIM or height > MAX_IMAGE_DIM) {
+                    setDiagFmt(diag, "image dimensions {d}x{d} exceed maximum {d}x{d}", .{ width, height, MAX_IMAGE_DIM, MAX_IMAGE_DIM });
+                    return error.ImageTooLarge;
+                }
+                const pixels: u64 = @as(u64, width) * @as(u64, height);
+                if (pixels > MAX_IMAGE_PIXELS or pixels > opts.max_remaining_pixels) {
+                    setDiagFmt(diag, "image pixel count {d} exceeds maximum", .{pixels});
+                    return error.ImageTooLarge;
+                }
                 num_comp = seg[5];
                 if ((num_comp != 1 and num_comp != 3) or seg.len != 6 + num_comp * 3) {
                     setDiag(diag, "only 1-channel grayscale or 3-channel RGB/YCbCr JPEG is supported");
@@ -980,9 +1099,13 @@ pub fn decodeJpegAlloc(
                             return error.InvalidImageData;
                         }
                     }
-                    comps[ci] = .{ .id = cid, .h_samp = h, .v_samp = v, .q_id = qid };
-                    if (h > max_h) max_h = h;
-                    if (v > max_v) max_v = v;
+                    // ITU-T T.81 Annex A.2.2: a single-component scan is non-interleaved;
+                    // each MCU is strictly one 8x8 block in raster order regardless of SOF H/V.
+                    const eff_h: u8 = if (num_comp == 1) 1 else h;
+                    const eff_v: u8 = if (num_comp == 1) 1 else v;
+                    comps[ci] = .{ .id = cid, .h_samp = eff_h, .v_samp = eff_v, .q_id = qid };
+                    if (eff_h > max_h) max_h = eff_h;
+                    if (eff_v > max_v) max_v = eff_v;
                 }
                 seen_sof = true;
             },
@@ -1001,6 +1124,7 @@ pub fn decodeJpegAlloc(
                     return error.UnsupportedImageFormat;
                 }
                 var comp_order: [3]usize = undefined;
+                var comp_seen: [3]bool = @splat(false);
                 for (0..ns) |si| {
                     const cs = seg[1 + si * 2];
                     const td_ta = seg[2 + si * 2];
@@ -1021,6 +1145,11 @@ pub fn decodeJpegAlloc(
                         setDiag(diag, "JPEG SOS references unknown component id");
                         return error.InvalidImageData;
                     };
+                    if (comp_seen[ci]) {
+                        setDiag(diag, "duplicate JPEG component selector in SOS");
+                        return error.InvalidImageData;
+                    }
+                    comp_seen[ci] = true;
                     comps[ci].dc_id = td;
                     comps[ci].ac_id = ta;
                     comp_order[si] = ci;
@@ -1042,7 +1171,9 @@ pub fn decodeJpegAlloc(
                     }
                 }
 
-                const rgb_len: usize = @as(usize, width) * @as(usize, height) * 3;
+                const rgb_len = try validateAndReservePixels(width, height, opts, diag);
+                errdefer if (opts.budget) |b| b.release(rgb_len);
+
                 const rgb = try allocator.alloc(u8, rgb_len);
                 errdefer allocator.free(rgb);
 
@@ -1059,7 +1190,7 @@ pub fn decodeJpegAlloc(
                 var rst_expected: u3 = 0;
 
                 // Per-MCU decoded blocks: up to 3 components x 4 blocks (2x2 max sampling) x 64 pixels.
-                var mcu_blocks: [3][4][64]u8 = undefined;
+                var mcu_blocks: [3][4][64]u8 = @splat(@splat(@splat(0)));
 
                 for (0..mcu_rows) |my| {
                     for (0..mcu_cols) |mx| {
@@ -1143,6 +1274,8 @@ pub fn decodeJpegAlloc(
                     .rgb = rgb,
                     .sha256 = digest,
                     .hash64 = sha256ToU64(digest),
+                    .budget = opts.budget,
+                    .reserved_bytes = if (opts.budget != null) rgb_len else 0,
                 };
             },
             else => {
@@ -1245,17 +1378,37 @@ test "error-path: decodeDataUriImageAlloc, decodePngAlloc, decodeJpegAlloc" {
     const runs = try qsgate.run(struct {
         fn body(a: Allocator) !void {
             var d: Diagnostic = .{};
-            var png_img = try decodeDataUriImageAlloc(a, TEST_1X1_RED_PNG_URI, &d);
+            var budget = MediaMemoryBudget.init(1024);
+            var png_img = try decodeDataUriImageWithOptionsAlloc(a, TEST_1X1_RED_PNG_URI, .{ .budget = &budget }, &d);
             defer png_img.deinit(a);
             try std.testing.expectEqual(@as(u32, 1), png_img.width);
             try std.testing.expectEqual(@as(u32, 1), png_img.height);
             try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0 }, png_img.rgb);
+            try std.testing.expectEqual(@as(usize, 3), budget.currentUsed());
 
-            var jpeg_img = try decodeDataUriImageAlloc(a, TEST_1X1_WHITE_JPEG_URI, &d);
+            var jpeg_img = try decodeDataUriImageWithOptionsAlloc(a, TEST_1X1_WHITE_JPEG_URI, .{ .budget = &budget }, &d);
             defer jpeg_img.deinit(a);
             try std.testing.expectEqual(@as(u32, 1), jpeg_img.width);
             try std.testing.expectEqual(@as(u32, 1), jpeg_img.height);
             try std.testing.expectEqual(@as(usize, 3), jpeg_img.rgb.len);
+            try std.testing.expectEqual(@as(usize, 6), budget.currentUsed());
+
+            // Cover convenience wrappers for EP-1 as well.
+            var png2 = try decodeDataUriImageAlloc(a, TEST_1X1_RED_PNG_URI, &d);
+            defer png2.deinit(a);
+            const png_raw = try std.base64.standard.Decoder.calcSizeForSlice(TEST_1X1_RED_PNG_URI["data:image/png;base64,".len..]);
+            const png_bytes = try a.alloc(u8, png_raw);
+            defer a.free(png_bytes);
+            try std.base64.standard.Decoder.decode(png_bytes, TEST_1X1_RED_PNG_URI["data:image/png;base64,".len..]);
+            var png3 = try decodePngAlloc(a, png_bytes, &d);
+            defer png3.deinit(a);
+
+            const jpg_raw = try std.base64.standard.Decoder.calcSizeForSlice(TEST_1X1_WHITE_JPEG_URI["data:image/jpeg;base64,".len..]);
+            const jpg_bytes = try a.alloc(u8, jpg_raw);
+            defer a.free(jpg_bytes);
+            try std.base64.standard.Decoder.decode(jpg_bytes, TEST_1X1_WHITE_JPEG_URI["data:image/jpeg;base64,".len..]);
+            var jpg3 = try decodeJpegAlloc(a, jpg_bytes, &d);
+            defer jpg3.deinit(a);
         }
     }.body, .{});
     try std.testing.expect(runs >= 2);
@@ -1413,4 +1566,134 @@ test "media: JPEG 4:2:0 YCbCr decode, header bomb, and SSRF URI refusal" {
     try std.testing.expectError(error.UnsupportedImageUri, decodeDataUriImageAlloc(gpa, "file:///etc/passwd", &d));
     try std.testing.expectError(error.UnsupportedImageFormat, decodeDataUriImageAlloc(gpa, "data:image/svg+xml;base64,PHN2Zz4=", &d));
     try std.testing.expectError(error.UnsupportedImageFormat, decodeDataUriImageAlloc(gpa, "data:image/png,raw", &d));
+}
+
+test "media: B1-B4 security fixes, S2 16-bit gray refusal, and negative format rows" {
+    const gpa = std.testing.allocator;
+    var d: Diagnostic = .{};
+
+    // B1: 16-bit DQT (q[0]=65535) + repeated +2047 DC diffs fails closed (no i32 overflow panic/UB).
+    try std.testing.expectError(
+        error.InvalidImageData,
+        decodeDataUriImageAlloc(
+            gpa,
+            "data:image/jpeg;base64,/9j/2wCDEP///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////8AACwgACACgAQERAP/EACYAAQAAAAAAAAAAAAAAAAAAAAsQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8Af/P/AJ/8/wDn/wA/+f8Az/5/8/8An/z/AOf/AD/5/wDP/n/z/wCf/P8A7//Z",
+            &d,
+        ),
+    );
+
+    // B2: duplicate SOS component selectors (1, 1, 2) refused (no uninitialized stack pixels).
+    try std.testing.expectError(
+        error.InvalidImageData,
+        decodeDataUriImageAlloc(
+            gpa,
+            "data:image/jpeg;base64,/9j/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAARCAAIAAgDAREAAhEAAxEA/8QAJgABAAAAAAAAAAAAAAAAAAAAABABAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQABAAIAAD8AAAD/2Q==",
+            &d,
+        ),
+    );
+
+    // B3: 32x16 1-component grayscale JPEG with SOF sampling 2x2 decodes as raster 8x8 MCUs (T.81 A.2.2).
+    {
+        var img = try decodeDataUriImageAlloc(
+            gpa,
+            "data:image/jpeg;base64,/9j/2wBDAFABAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAALCAAQACABASIA/8QAJwABAQAAAAAAAAAAAAAAAAAAAAEQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AKqqqq//Z",
+            &d,
+        );
+        defer img.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 32), img.width);
+        try std.testing.expectEqual(@as(u32, 16), img.height);
+        const expected = [2][4]u8{
+            .{ 128, 138, 148, 158 },
+            .{ 168, 178, 188, 198 },
+        };
+        for (0..2) |by| {
+            for (0..4) |bx| {
+                const off = ((by * 8) * 32 + (bx * 8)) * 3;
+                try std.testing.expectEqual(expected[by][bx], img.rgb[off]);
+                try std.testing.expectEqual(expected[by][bx], img.rgb[off + 1]);
+                try std.testing.expectEqual(expected[by][bx], img.rgb[off + 2]);
+            }
+        }
+    }
+
+    // DRI / RST0 restart marker resets DC predictor between MCUs (138, 138 rather than 138, 148).
+    {
+        var img = try decodeDataUriImageAlloc(
+            gpa,
+            "data:image/jpeg;base64,/9j/2wBDAFABAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/3QAEAAH/wAALCAAIABABAREA/8QAJwABAQAAAAAAAAAAAAAAAAAAAAEQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8Ar//Qr//Z",
+            &d,
+        );
+        defer img.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 16), img.width);
+        try std.testing.expectEqual(@as(u32, 8), img.height);
+        try std.testing.expectEqual(@as(u8, 138), img.rgb[0]);
+        try std.testing.expectEqual(@as(u8, 138), img.rgb[8 * 3]);
+    }
+
+    // 4:2:2 YCbCr JPEG (16x8, Y 2x1, Cb/Cr 1x1) -> left 123, right 133.
+    {
+        var img = try decodeDataUriImageAlloc(
+            gpa,
+            "data:image/jpeg;base64,/9j/2wBDACgBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAARCAAIABADASEAAhEAAxEA/8QAKAABAQEAAAAAAAAAAAAAAAAAAAECEAEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIAAwAAPwCNA//Z",
+            &d,
+        );
+        defer img.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 16), img.width);
+        try std.testing.expectEqual(@as(u32, 8), img.height);
+        try std.testing.expectEqual(@as(u8, 123), img.rgb[0]);
+        try std.testing.expectEqual(@as(u8, 133), img.rgb[8 * 3]);
+    }
+
+    // B4: MediaMemoryBudget exhaustion + release on deinit and on decode error + per-request pixel cap.
+    {
+        var tight = MediaMemoryBudget.init(3);
+        var img1 = try decodeDataUriImageWithOptionsAlloc(gpa, TEST_1X1_RED_PNG_URI, .{ .budget = &tight }, &d);
+        try std.testing.expectEqual(@as(usize, 3), tight.currentUsed());
+        try std.testing.expectError(
+            error.MediaBudgetExhausted,
+            decodeDataUriImageWithOptionsAlloc(gpa, TEST_1X1_RED_PNG_URI, .{ .budget = &tight }, &d),
+        );
+        img1.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), tight.currentUsed());
+
+        // Per-request remaining pixel cap enforced before allocation.
+        try std.testing.expectError(
+            error.ImageTooLarge,
+            decodeDataUriImageWithOptionsAlloc(gpa, TEST_1X1_RED_PNG_URI, .{ .budget = &tight, .max_remaining_pixels = 0 }, &d),
+        );
+        try std.testing.expectEqual(@as(usize, 0), tight.currentUsed());
+    }
+
+    // S2: 16-bit grayscale PNG refused cleanly.
+    try std.testing.expectError(
+        error.UnsupportedImageFormat,
+        decodeDataUriImageAlloc(gpa, "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABEAAAAABq7kcWAAAAC0lEQVR4nGNoYAAAAQMAgT5MxZMAAAAASUVORK5CYII=", &d),
+    );
+
+    // Additional negative format rows: interlaced PNG, bad palette index, truncated PNG,
+    // SOF2 progressive JPEG, CMYK JPEG, truncated JPEG.
+    try std.testing.expectError(
+        error.UnsupportedImageFormat,
+        decodeDataUriImageAlloc(gpa, "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAAHncGNIAAAADElEQVR4nGNgZGIGAAAOAAfXb+R4AAAAAElFTkSuQmCC", &d),
+    );
+    try std.testing.expectError(
+        error.InvalidImageData,
+        decodeDataUriImageAlloc(gpa, "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAMAAAAoyzS7AAAABlBMVEUBAgMEBQaVU29IAAAACklEQVR4nGNgBQAABwAGgM1iigAAAABJRU5ErkJggg==", &d),
+    );
+    try std.testing.expectError(
+        error.InvalidImageData,
+        decodeDataUriImageAlloc(gpa, "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgZGIGAAAOAAfXb+R4AAA=", &d),
+    );
+    try std.testing.expectError(
+        error.UnsupportedImageFormat,
+        decodeDataUriImageAlloc(gpa, "data:image/jpeg;base64,/9j/wgALCAAIAAgBAREA/9k=", &d),
+    );
+    try std.testing.expectError(
+        error.UnsupportedImageFormat,
+        decodeDataUriImageAlloc(gpa, "data:image/jpeg;base64,/9j/wAAUCAAIAAgEAREAAhEAAxEABBEA/9k=", &d),
+    );
+    try std.testing.expectError(
+        error.InvalidImageData,
+        decodeDataUriImageAlloc(gpa, "data:image/jpeg;base64,/9j/2wBDAFABAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAALCAAQACABASIA/8QAJwABAQAAAAAAAAAAAAAAAAAAAAEQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AKqo=", &d),
+    );
 }

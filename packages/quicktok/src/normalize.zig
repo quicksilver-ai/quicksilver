@@ -10,8 +10,10 @@
 //! Rules:
 //! - Refuses `continue_final_message: true` and non-null `documents` (`UnsupportedFeature`).
 //! - Validates `messages` is a non-empty array of objects, each with a non-empty string `role`.
-//! - `content`: string kept, `null` kept as JSON `null`, array flattened from
-//!   `{"type":"text","text":"..."}` parts (any other part -> `UnsupportedContentPart`).
+//! - `content`: string kept, `null` kept as JSON `null`, array of text parts flattened to string.
+//!   When `NormalizeOptions.allow_images` is `true`, `image_url` and `image` parts are accepted,
+//!   multimodal `content` arrays are preserved as `{"type":"text","text":...}` / `{"type":"image"}`,
+//!   and image URIs are returned in message order (any other part -> `UnsupportedContentPart`).
 //! - `tool_calls`: parses JSON-string `arguments` into key-order-preserving JSON objects.
 //! - Keeps the top-level `enable_thinking` and `reasoning_effort`; `fitTemplate` gives them to the template.
 //! - Strips non-template OpenAI fields (`model`, `temperature`, `max_tokens`, `stream`, ...).
