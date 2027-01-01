@@ -14,11 +14,11 @@ A Safetensors file whose tensor byte ranges overlap, have gaps, start after byte
 
 ## Install with qpk
 
-`qpk` does not install this package on its own: it is an internal part of this repository. Use a copy of the repository, as this page shows.
+quickweights has no release yet. Use a copy of this repository. The [package overview](../README.md#use-a-package-from-your-project) shows both build files in full.
 
 ## Example: convert a weight
 
-quickweights has no `build.zig.zon`, so depend on the whole repository. The [package overview](../README.md#use-a-package-that-has-no-buildzigzon) shows how. The module name is `quickweights`.
+The package has two modules: `quickweights`, and `quicksilver` for the types of the runtime. Take both from this package. A `quicksilver` from elsewhere can be a second copy of the runtime, and then the types do not fit.
 
 ```zig
 const std = @import("std");
@@ -113,6 +113,6 @@ All of them are in [src/root.zig](src/root.zig).
 
 ## Test and dependents
 
-Run `zig build quickweights-test -Dprecompile-metal=false` in the repository root. It also checks that wrong layouts do not compile.
+Run `zig build quickweights-test -Dprecompile-metal=false` in the repository root. It also checks that wrong layouts do not compile. `zig build test` in this folder runs only the tests in `src`.
 
-quickweights needs [quickformats](../quickformats/README.md), [fsopen](../fsopen/README.md) and the Quicksilver runtime. [quickquant](../quickquant/README.md) uses it.
+quickweights needs the Quicksilver runtime in `packages/quicksilver-core`, [quickgroup-catalog](../quickgroup-catalog/README.md), [quickformats](../quickformats/README.md), [fsopen](../fsopen/README.md) and [qsyaml](../qsyaml/README.md). [quickquant](../quickquant/README.md) uses it.

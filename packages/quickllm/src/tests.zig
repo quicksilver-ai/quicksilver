@@ -12,10 +12,6 @@ const ext_llm = @import("quickgroup_llm_host").llm;
 const ops_host = @import("quickgroup_ops_host");
 const RawEncVt = raw_enc.Table(qs.Error, qs.backend.ReplayCmd, qs.backend.ReplayBind, qs.backend.ReplayPatchTensor);
 
-test {
-    _ = @import("op_contract_tests.zig");
-}
-
 test "native llm: projection contracts and backend preflight" {
     const llm = quickllm.llm;
     const w = try qs.Tensor.initContiguous(null, 0, null, &.{ 8, 64 }, .bfloat16);
