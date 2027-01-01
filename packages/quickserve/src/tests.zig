@@ -1519,6 +1519,26 @@ test "http: capability refusal, busy 429, and Bearer api-key auth" {
         defer r.deinit(gpa);
         try std.testing.expectEqual(@as(u16, 400), r.status);
         try std.testing.expect(std.mem.indexOf(u8, r.body, "unsupported_capability") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"message\":\"the loaded model does not support presence_penalty; leave it out or set it to 0\",\"type\":\"invalid_request_error\",\"param\":\"presence_penalty\"") != null);
+    }
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"gated-model\",\"prompt\":\"hi\",\"repetition_penalty\":1.2}", "top-secret-key");
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"param\":\"repetition_penalty\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "set it to 1") != null);
+    }
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"gated-model\",\"prompt\":\"hi\",\"logit_bias\":{\"0\":5}}", "top-secret-key");
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"param\":\"logit_bias\"") != null);
+    }
+    // A logit_bias whose biases are all 0 is neutral, so it needs no capability.
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"gated-model\",\"prompt\":\"hi\",\"logit_bias\":{\"0\":0,\"1\":0.0}}", "top-secret-key");
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
     }
 
     // Capability refusal: logprobs unsupported -> 400
@@ -1527,6 +1547,7 @@ test "http: capability refusal, busy 429, and Bearer api-key auth" {
         defer r.deinit(gpa);
         try std.testing.expectEqual(@as(u16, 400), r.status);
         try std.testing.expect(std.mem.indexOf(u8, r.body, "unsupported_capability") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"param\":\"logprobs\"") != null);
     }
 
     // Engine busy -> 429
@@ -2618,6 +2639,10 @@ test "generation_config: --use-generation-config CLI flag, fsopen loader, bounds
         // Capability check against engine Caps
         try std.testing.expect(qs.openai.checkDefaultsAgainstCaps(.{ .penalties = false }, .{ .repeat_penalty = 1.1 }) != null);
         try std.testing.expect(qs.openai.checkDefaultsAgainstCaps(.{ .penalties = true }, .{ .repeat_penalty = 1.1 }) == null);
+        try std.testing.expectEqualStrings(
+            "the loaded model does not support frequency_penalty; leave it out or set it to 0",
+            qs.openai.checkDefaultsAgainstCaps(.{ .penalties = false }, .{ .frequency_penalty = 0.5 }).?.message,
+        );
     }
 
     // 3. fsopen loader from temp model directory (valid, missing, symlink, dangling symlink)

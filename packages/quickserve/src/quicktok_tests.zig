@@ -4007,6 +4007,20 @@ test "quickserve+quicktok (#1668): tool_choice required and named function fail-
         try std.testing.expectEqualSlices(u32, expected_named_opener, st.last_tool_gate_opener.?);
         st.mu.unlock(io);
 
+        // A max_tokens below the length of the forced opener gets a 400 that names max_tokens (#2090).
+        try std.testing.expect(expected_named_opener.len > 1);
+        const body_named_short = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"max_tokens\":1,\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s},\"tool_choice\":{{\"type\":\"function\",\"function\":{{\"name\":\"get_weather\"}}}}}}",
+            .{two_tools},
+        );
+        defer gpa.free(body_named_short);
+        var r_named_short = try postJson(gpa, io, port, "/v1/chat/completions", body_named_short);
+        defer r_named_short.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), r_named_short.status);
+        try std.testing.expect(std.mem.indexOf(u8, r_named_short.body, "\"param\":\"max_tokens\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r_named_short.body, "raise max_tokens") != null);
+
         // One-prompt-encoder red tests on real quicktok: a declared tool name containing a
         // non-EOS control token (`<|im_start|>`, id 1) or EOS token (`<|im_end|>`, id 2) must
         // encode as plain text inside the forced opener (never emitting special IDs 1 or 2),

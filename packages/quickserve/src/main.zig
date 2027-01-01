@@ -852,8 +852,8 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             }
 
-            if (qs.openai.checkDefaultsAgainstCaps(host.info.caps, sampling_defaults)) |cap_verdict| {
-                std.debug.print("qsrv: resolved sampling defaults require unsupported engine capability: {s}\n", .{cap_verdict.whySlice()});
+            if (qs.openai.checkDefaultsAgainstCaps(host.info.caps, sampling_defaults)) |refused| {
+                std.debug.print("qsrv: the sampling defaults (from --defaults, the recipe or generation_config.json) are refused: {s}\n", .{refused.message});
                 std.process.exit(1);
             }
 
