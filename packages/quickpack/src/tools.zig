@@ -1277,7 +1277,7 @@ const StderrTail = struct {
             @memcpy(raw[0..first], self.buf[self.head..STDERR_TAIL_CAP]);
             @memcpy(raw[first..self.len], self.buf[0..self.head]);
             // The first word can be the rest of an address whose start is gone.
-            from = std.mem.indexOfAny(u8, raw[0..self.len], " \t\r\n") orelse 0;
+            from = std.mem.indexOfAny(u8, raw[0..self.len], " \t\r\n") orelse self.len;
         }
         var w: std.Io.Writer = .fixed(flat);
         // The text only gets shorter, so it fits.
@@ -1320,6 +1320,15 @@ test "what a tool printed is kept without logins" {
     const cut = try tail.toOwnedSlice(a);
     defer a.free(cut);
     try std.testing.expect(std.mem.startsWith(u8, cut, " failed..."));
+
+    // Without any space, all of it can be the rest of that address.
+    tail = .{};
+    tail.append("https://me:k");
+    tail.append("ey@host/failed.");
+    tail.append(&dots);
+    const no_space = try tail.toOwnedSlice(a);
+    defer a.free(no_space);
+    try std.testing.expectEqualStrings("", no_space);
 }
 
 fn printFailureStderr(tool: []const u8, stderr_tail: *const StderrTail, status: Status) void {

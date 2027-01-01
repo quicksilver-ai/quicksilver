@@ -161,7 +161,7 @@ qpk refuses an address with a login, such as `https://user:password@host/` or `h
   files.example.org:8443 me another-password
   ```
 
-  Only you may read this file, so run `chmod 600 ~/.config/qpk/logins`. qpk sends a login only to exactly that host and port, and only over HTTPS. After a redirect, another host or port does not get it. The first line for a host counts.
+  Only you may read this file, so run `chmod 600 ~/.config/qpk/logins`. qpk sends a login only to exactly that host and port, and only over HTTPS. After a redirect, another host or port does not get it. A curl older than 7.83.0 without the fix for CVE-2022-27776 can send it to another port of the same host. The first line for a host counts.
 
 Do not write a token into the query of an address, such as `?token=...`. qpk cannot tell it from a normal query, and the address goes into `quickpack.lock`.
 
