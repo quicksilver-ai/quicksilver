@@ -64,7 +64,7 @@ static inline void qs_sim_s_barrier() {}
 #define __builtin_amdgcn_workgroup_size_y()     qs_sim_workgroup_size_y()
 #define __builtin_amdgcn_workgroup_size_z()     1u
 #define __builtin_amdgcn_ds_bpermute(addr, val) qs_sim_ds_bpermute((addr), (val))
-#define __builtin_amdgcn_fence(ord, scope)      qs_sim_fence((ord), (scope))
+#define __builtin_amdgcn_fence(ord, scope, ...) qs_sim_fence((ord), (scope))
 #define __builtin_amdgcn_s_barrier()            qs_sim_s_barrier()
 
 // Strip GPU-only address-space qualifiers for host execution while keeping `always_inline`.

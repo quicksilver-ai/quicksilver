@@ -13,6 +13,8 @@
         "packages/fsopen",
         "packages/groups",
         "packages/mlx_stock_metal",
+        "packages/op_contract",
+        "packages/qs_nonfinite",
         "packages/qs_test_support",
         "packages/qsenv",
         "packages/qsgate",
@@ -45,7 +47,8 @@
     },
     .dependencies = .{
         .fsopen = .{ .path = "packages/fsopen" },
-        .op_contract = .{ .path = "src/op_contract" },
+        .op_contract = .{ .path = "packages/op_contract" },
+        .qs_nonfinite = .{ .path = "packages/qs_nonfinite" },
         .qsenv = .{ .path = "packages/qsenv" },
         .qsgate = .{ .path = "packages/qsgate" },
         .qslifecycle = .{ .path = "packages/qslifecycle" },

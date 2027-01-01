@@ -1877,6 +1877,66 @@ pub fn formatHumanSizeAlloc(a: Allocator, bytes: u64) Allocator.Error![]u8 {
     return std.fmt.allocPrint(a, "{d} B", .{bytes});
 }
 
+fn parseAsciiU64(digits: []const u8) ?u64 {
+    if (digits.len == 0) return null;
+    var acc: u128 = 0;
+    for (digits) |c| {
+        if (!std.ascii.isDigit(c)) return null;
+        acc = acc * 10 + (c - '0');
+        if (acc > std.math.maxInt(u64)) return null;
+    }
+    return @intCast(acc);
+}
+
+/// Parses a human-readable size display (such as `"24 GiB"`, `"36.8 GB"`, `"512 MiB"`, `"100 B"`)
+/// into bytes. Returns `null` if the string is not a recognized positive size or overflows `u64`.
+pub fn parseHumanSizeBytes(raw: []const u8) ?u64 {
+    const s = std.mem.trim(u8, raw, " \t");
+    if (s.len == 0) return null;
+    var i: usize = 0;
+    while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {}
+    if (i == 0) return null;
+    const whole = parseAsciiU64(s[0..i]) orelse return null;
+    var frac_num: u64 = 0;
+    var frac_den: u64 = 1;
+    if (i < s.len and s[i] == '.') {
+        i += 1;
+        const frac_start = i;
+        while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {}
+        const frac_len = i - frac_start;
+        if (frac_len == 0 or frac_len > 9) return null;
+        frac_num = parseAsciiU64(s[frac_start..i]) orelse return null;
+        var k: usize = 0;
+        while (k < frac_len) : (k += 1) frac_den *= 10;
+    }
+    const unit = std.mem.trim(u8, s[i..], " \t");
+    const scale: u64 = if (unit.len == 0 or std.ascii.eqlIgnoreCase(unit, "B"))
+        1
+    else if (std.ascii.eqlIgnoreCase(unit, "KiB"))
+        1024
+    else if (std.ascii.eqlIgnoreCase(unit, "MiB"))
+        1024 * 1024
+    else if (std.ascii.eqlIgnoreCase(unit, "GiB"))
+        1024 * 1024 * 1024
+    else if (std.ascii.eqlIgnoreCase(unit, "TiB"))
+        1024 * 1024 * 1024 * 1024
+    else if (std.ascii.eqlIgnoreCase(unit, "KB"))
+        1000
+    else if (std.ascii.eqlIgnoreCase(unit, "MB"))
+        1000 * 1000
+    else if (std.ascii.eqlIgnoreCase(unit, "GB"))
+        1000 * 1000 * 1000
+    else if (std.ascii.eqlIgnoreCase(unit, "TB"))
+        1000 * 1000 * 1000 * 1000
+    else
+        return null;
+    const whole_bytes: u128 = @as(u128, whole) * @as(u128, scale);
+    const frac_bytes: u128 = (@as(u128, frac_num) * @as(u128, scale) + @as(u128, frac_den) / 2) / @as(u128, frac_den);
+    const total: u128 = whole_bytes + frac_bytes;
+    if (total == 0 or total > std.math.maxInt(u64)) return null;
+    return @intCast(total);
+}
+
 fn isValidSizeDisplay(s: []const u8) bool {
     if (s.len == 0 or s.len > 64) return false;
     var has_non_space = false;

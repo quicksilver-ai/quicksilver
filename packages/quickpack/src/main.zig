@@ -352,20 +352,21 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         existing_lock.deinit();
     }
 
-    const declared = explicit_kind == null and manifest_edit.startFromDeclaredKind(&m, &dep);
-    // The kind of a short name is in its table, but not the kind of another folder.
-    const in_table = spec.short != null and explicit_subdir == null;
-    if (explicit_kind == null and !in_table and !(no_install and declared)) {
-        if (no_install and package_arg.kindNeedsFetch(&dep)) {
-            std.debug.print(
-                "qpk add: --no-install does not download '{s}', so its kind is not known; added as '{s}' (pass --kind to change it)\n",
-                .{ dep.name, dep.kind.sectionPrefix() },
-            );
-        } else try applyDeclaredKind(ctx, &gen, &m, &dep, .{
+    if (explicit_kind == null) {
+        _ = manifest_edit.startFromDeclaredKind(&m, &dep);
+        // The kind of a short name is in its table, but not the kind of another folder.
+        const in_table = spec.short != null and explicit_subdir == null;
+        if (!in_table) applyDeclaredKind(ctx, &gen, &m, &dep, .{
             .mode = .resolve_add,
             .explicit_ep = explicit_ep,
             .publishers = &publishers.known,
-        });
+        }) catch |err| {
+            if (no_install) std.debug.print(
+                "qpk add: cannot read the kind of '{s}' from its package, so nothing was added; pass --kind to add it without reading the package\n",
+                .{dep.name},
+            );
+            return err;
+        };
     }
 
     const dep_name = try allocator.dupe(u8, dep.name);
@@ -3007,8 +3008,10 @@ fn validatePublishPackage(
     } else try publish_gate.validateStandalonePackage(allocator, pkg_dir_h.fd, &m, &neighbours);
 
     const scan_target_dir = unpacked_archive_path orelse validate_dir;
-    const sec_policy_opt: ?*const scanner.SecurityPolicy = if (m.security_policy) |*sp| sp else null;
-    try fetcher.runParanoidScanWithWaivers(allocator, scan_target_dir, m.name, sec_policy_opt);
+    var scan_report: ?scanner.ScanReport = null;
+    defer if (scan_report) |*rep| rep.deinit();
+    try fetcher.scanPackage(allocator, scan_target_dir, m.name, null, &scan_report);
+    scan_report.?.printWarningCount(m.name);
     try release_fetch.verifySourceReleaseTreeHasNoBinaries(allocator, scan_target_dir, m.name);
 
     const lock_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ validate_dir, manifest.LOCK_FILE });
@@ -4415,7 +4418,8 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     var total_files: usize = 0;
     var total_bytes: u64 = 0;
     var total_high: usize = 0;
-    var total_medium: usize = 0;
+    var total_warnings: usize = 0;
+    var total_notes: usize = 0;
     var had_error = false;
     var printed_uncovered = false;
 
@@ -4477,7 +4481,8 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         total_files += rep.files_scanned;
         total_bytes +|= rep.bytes_scanned;
         total_high += rep.high_count;
-        total_medium += rep.medium_count;
+        total_warnings += rep.warning_count;
+        total_notes += rep.note_count;
 
         // Fail-closed store digest check for the target section (security scan only; no license gate per D1):
         // single owner (`scanLockedEntries`) for both store-root and project-root scans.
@@ -4506,11 +4511,12 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         }
     }
 
-    std.debug.print("qpk scan: {d} files ({d} bytes) -> {d} HIGH, {d} MED heuristic findings (pattern scan only; does not prove safety against obfuscated or dynamic code)\n", .{
+    std.debug.print("qpk scan: {d} files ({d} bytes) -> {d} HIGH (refused), {d} WARN, {d} NOTE (words to look at; finding none does not prove that the code is safe)\n", .{
         total_files,
         total_bytes,
         total_high,
-        total_medium,
+        total_warnings,
+        total_notes,
     });
     if (total_high > 0) std.process.exit(2);
     if (had_error) std.process.exit(1);

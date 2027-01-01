@@ -461,10 +461,12 @@ QS_FUNC QS_FORCEINLINE qs_u32 qs_atomic_max_u32(QS_GLOBAL_PTR(qs_u32) addr, qs_u
 #define QS_HW_LANE_ID()       (QS_THREAD_IDX_FLAT() & (QS_HW_WARP_SIZE - 1u))
 #define QS_HW_WARP_ID()       (QS_THREAD_IDX_FLAT() / QS_HW_WARP_SIZE)
 
-// Release/acquire fences wrap s_barrier so LDS/device stores cannot reorder past the barrier.
-#define QS_FENCE_TG()         __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup")
+// Release/acquire fences wrap s_barrier so LDS stores cannot reorder past the barrier.
+// Use `"local"` scope on workgroup barriers (matching Metal's `mem_flags::mem_threadgroup`)
+// so LDS synchronization never emits `buffer_gl0_inv` (gfx11) or `global_inv scope:SCOPE_SE` (gfx12).
+#define QS_FENCE_TG()         __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup", "local")
 #define QS_FENCE_DEV()        __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "agent")
-#define QS_BARRIER_TG()       do { __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup"); __builtin_amdgcn_s_barrier(); __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup"); } while (0)
+#define QS_BARRIER_TG()       do { __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); __builtin_amdgcn_s_barrier(); __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); } while (0)
 #define QS_BARRIER_DEV()      do { __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent"); __builtin_amdgcn_s_barrier(); __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent"); } while (0)
 
 // Raw hardware-lane bpermute plus mode-coherent sub-group / wave shuffle helpers.

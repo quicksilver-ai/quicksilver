@@ -81,6 +81,8 @@ pub const OUTSIDE_READS = [_]OutsideRead{
 /// A row that neither the core nor another row imports is stale and fails.
 pub const CORE_DEPS = [_][]const u8{
     "packages/fsopen",
+    "packages/op_contract",
+    "packages/qs_nonfinite",
     "packages/qsenv",
     "packages/qslifecycle",
     "packages/qsyaml",

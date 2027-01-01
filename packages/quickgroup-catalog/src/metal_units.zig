@@ -56,7 +56,7 @@ pub const INDEXING_JIT_PREAMBLE_MSL: []const u8 = gen_units.INDEXING_JIT_PREAMBL
 /// Flattened MLX v0.33.0 operator headers for the kernels of `mlx_compile` (#1351).
 pub const COMPILED_JIT_PREAMBLE_MSL: []const u8 = gen_units.COMPILED_JIT_PREAMBLE_MSL;
 
-/// Single-owner non-finite propagation header (`src/metal/qs_nonfinite.h`), shared via `quickgroup_common_header`.
+/// Single-owner non-finite propagation header (`packages/qs_nonfinite/qs_nonfinite.h`), shared via `quickgroup_common_header`.
 pub const QS_NONFINITE_HEADER: []const u8 = @import("quickgroup_common_header").QS_NONFINITE_HEADER;
 
 pub const HeaderInput = kg_llm.HeaderInput;

@@ -16,7 +16,7 @@ A fast `.qkh.hpp` kernel is only half the job. Many real bugs come from wiring: 
 
 Every KGDAG dispatch wrapper (`packages/groups/<family>/src/`, for example `nax_int8/src/dispatch.zig`) validates its inputs through `qs.op_contract` before it touches the encoder.
 
-1. **Declare an `Arg` enum, a `Dims` struct and an `OpContract(Arg, Route, Scalars, Dims)`** (`src/op_contract/root.zig:572`).
+1. **Declare an `Arg` enum, a `Dims` struct and an `OpContract(Arg, Route, Scalars, Dims)`** (`packages/op_contract/root.zig:572`).
    - Every `ArgContract` gives `.role` (`.buffer_ro`, `.buffer_wo`, `.buffer_rw`), `.rank` (`Rank.exact(N)`), `.dtypes` (`DTypeSet.only(...)`), a per-route `.layout` (`.row_contiguous`, `.inner_unit`, `.strided`), `.extent` (`.exact` or `.at_least`) and `.in_place_with`.
    - `.in_place_with = null` means the written argument must not alias any other argument. Only a `.buffer_rw` may name a `.buffer_ro` input it may overwrite in place.
    - Check dimensions with `op_contract.checkedPosDimU32` and `op_contract.checkedMulU64` so integer overflow fails closed.

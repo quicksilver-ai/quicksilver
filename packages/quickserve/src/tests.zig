@@ -1137,7 +1137,31 @@ test "cli: parses valid flags and rejects invalid/duplicate/missing flags" {
     try std.testing.expectError(error.InvalidValue, qs.cli.parseArgs(&.{ "--model", "m", "--port", "abc" }));
     try std.testing.expectError(error.InvalidValue, qs.cli.parseArgs(&.{ "--model", "m", "--max-connections", "0" }));
     try std.testing.expectError(error.DuplicateFlag, qs.cli.parseArgs(&.{ "--model", "a", "--model", "b" }));
-    try std.testing.expectError(error.UnexpectedPositional, qs.cli.parseArgs(&.{"pos"}));
+
+    // `qsrv <engine>` is `qsrv --engine <engine>`, before and after the options.
+    for ([_][]const []const u8{ &.{ "qwen4", "--port", "9090" }, &.{ "--port", "9090", "qwen4" }, &.{ "--port", "9090", "--engine", "qwen4" } }) |args| {
+        const named = (try qs.cli.parseCommand(args)).serve;
+        try std.testing.expect(named.engine_set);
+        try std.testing.expectEqualStrings("qwen4", named.engine);
+        try std.testing.expectEqual(@as(u16, 9090), named.port);
+        try std.testing.expect(!named.model_set);
+    }
+    for ([_][]const []const u8{
+        &.{ "qwen4", "extra" },
+        &.{ "--engine", "other", "qwen4" },
+        &.{"./local"},
+        &.{"a/b"},
+        &.{"libx.dylib"},
+        &.{"libx.so"},
+        &.{"-x"},
+        &.{".."},
+        &.{""},
+    }) |args| {
+        errdefer std.debug.print("accepted: {s}\n", .{args[args.len - 1]});
+        try std.testing.expectError(error.UnexpectedPositional, qs.cli.parseArgs(args));
+    }
+    try std.testing.expectError(error.DuplicateFlag, qs.cli.parseArgs(&.{ "qwen4", "--engine", "other" }));
+    try std.testing.expectError(error.UnexpectedPositional, qs.cli.parseCommand(&.{ "bench", "qwen4" }));
 }
 
 test "engine_host: rejects invalid ABI version and size" {

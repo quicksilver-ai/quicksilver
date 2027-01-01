@@ -265,10 +265,15 @@ typedef struct QsBackendReplayPatchTensor {
 // Invocation contract (required for every backend plugin):
 // - If `cmd_add_completed_handler` returned 0 AND `cmd_commit_async` returned 0, the backend MUST
 //   invoke `fn(ctx, status)` EXACTLY ONCE, on any thread (possibly before `cmd_commit_async` returns).
-// - If `cmd_commit_async` returned non-zero (failed commit) or the command buffer is released
-//   uncommitted via `cmd_release`, the backend MUST NEVER invoke `fn`. The runtime frees `ctx`
-//   immediately on commit failure and on uncommitted release; invoking a pending handler on either
-//   path causes a use-after-free and double-completes the stream epoch.
+// - If `cmd_commit_async` returned non-zero (failed commit), nothing of the command buffer can still
+//   run on the GPU, and the backend MUST NEVER invoke `fn`. The runtime frees `ctx` immediately on
+//   commit failure; invoking a pending handler causes a use-after-free and double-completes the
+//   stream epoch. If launches are in the queue and the GPU cannot be proven done with them, the
+//   commit MUST return 0, `fn` gets QS_BACKEND_CMD_STATUS_NOT_TERMINAL and `cmd_wait` the error.
+// - If a command buffer that was never committed is released via `cmd_release`, the backend invokes
+//   `fn` only if its launches are in the queue and the GPU cannot be proven done with them: before
+//   `cmd_release` returns, on the calling thread, with QS_BACKEND_CMD_STATUS_NOT_TERMINAL. The
+//   runtime frees the memory of the command buffer after `cmd_release` in every other case.
 typedef void (*QsBackendCmdCompletedFn)(void* ctx, int status);
 
 typedef struct QsBackendVTable {
@@ -413,7 +418,8 @@ typedef struct QsBackendVTable {
     // Mandatory for all backend kinds (NULL is refused at plugin load with PluginAbiMismatch).
     // Returns 0 on success; see `QsBackendCmdCompletedFn` for the exact-once invocation contract
     // (runs once per CB whose `cmd_commit_async` returned 0, possibly before commit returns, on any
-    // thread; never runs on a failed `cmd_commit_async` or uncommitted `cmd_release`).
+    // thread; never runs on a failed `cmd_commit_async`, and on an uncommitted `cmd_release` only if
+    // the GPU cannot be proven done with launches that are already in the queue).
     int (*cmd_add_completed_handler)(void* cmd, QsBackendCmdCompletedFn fn, void* ctx);
     int (*cmd_commit_async)(void* cmd);
     // `cmd_wait` MUST return 0 only when the completion handler's terminal `status` is 0

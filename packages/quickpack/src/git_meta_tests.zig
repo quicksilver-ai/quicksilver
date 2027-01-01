@@ -804,24 +804,24 @@ test "git-meta #11: project-root scan scans .GIT/hooks/x and .git/modules/m/hook
 
     var rep_u = try scanner.scanPath(alloc, upper, .project);
     defer rep_u.deinit();
-    try std.testing.expect(hasFindingAt(&rep_u, "/.GIT/hooks/x", .high));
-    try std.testing.expect(hasFindingAt(&rep_u, "/.GIT/config", .high));
-    try std.testing.expect(hasFindingAt(&rep_u, "/.GIT/config.worktree", .high));
+    try std.testing.expect(hasFindingAt(&rep_u, "/.GIT/hooks/x", .warning));
+    try std.testing.expect(hasFindingAt(&rep_u, "/.GIT/config", .warning));
+    try std.testing.expect(hasFindingAt(&rep_u, "/.GIT/config.worktree", .warning));
     try std.testing.expect(hasFindingAt(&rep_u, "/vendor/.git/objects/libnested.dylib", .high));
-    try std.testing.expect(!hasFindingAt(&rep_u, "/.GIT/objects/blob", .high));
+    try std.testing.expect(!hasFindingAt(&rep_u, "/.GIT/objects/blob", .warning));
     try std.testing.expect(!hasFindingAt(&rep_u, "/.GIT/objects/libhidden.dylib", .high));
 
     var rep_l = try scanner.scanPath(alloc, lower, .project);
     defer rep_l.deinit();
-    try std.testing.expect(hasFindingAt(&rep_l, "/.git/modules/m/hooks/x", .high));
-    try std.testing.expect(hasFindingAt(&rep_l, "/.git/modules/m/config", .high));
-    try std.testing.expect(hasFindingAt(&rep_l, "/.git/worktrees/w/config", .high));
-    try std.testing.expect(!hasFindingAt(&rep_l, "/.git/modules/m/objects/blob", .high));
+    try std.testing.expect(hasFindingAt(&rep_l, "/.git/modules/m/hooks/x", .warning));
+    try std.testing.expect(hasFindingAt(&rep_l, "/.git/modules/m/config", .warning));
+    try std.testing.expect(hasFindingAt(&rep_l, "/.git/worktrees/w/config", .warning));
+    try std.testing.expect(!hasFindingAt(&rep_l, "/.git/modules/m/objects/blob", .warning));
 
     // Package-tree mode skips nothing: hidden dylib and blob under `.GIT/objects` are both flagged.
     var rep_pkg = try scanner.scanPath(alloc, upper, .package);
     defer rep_pkg.deinit();
-    try std.testing.expect(hasFindingAt(&rep_pkg, "/.GIT/objects/blob", .high));
+    try std.testing.expect(hasFindingAt(&rep_pkg, "/.GIT/objects/blob", .warning));
     try std.testing.expect(hasFindingAt(&rep_pkg, "/.GIT/objects/libhidden.dylib", .high));
 }
 
