@@ -205,6 +205,7 @@ jobs:
           scripts/ci/run-test --isolated scripts/test-mlx-wheel.py -v
           scripts/ci/run-test --isolated scripts/test-release-qpk-run.py -v
           python3 scripts/abi/gen_layout_cases.py --check
+          python3 scripts/gen-rdna-hint-gfx1151-asm.py --check
           python3 scripts/abi/parity.py --check
           python3 scripts/abi/parity.py --selftest
           if [ "${CI_DOCS_ONLY:-false}" = "true" ]; then
@@ -776,6 +777,7 @@ jobs:
           scripts/ci/run-test --isolated scripts/test-mlx-wheel.py -v
           scripts/ci/run-test --isolated scripts/test-release-qpk-run.py -v
           python3 scripts/abi/gen_layout_cases.py --check
+          python3 scripts/gen-rdna-hint-gfx1151-asm.py --check
           python3 scripts/abi/parity.py --check
           python3 scripts/abi/parity.py --selftest
           scripts/ci/run-test scripts/test-vl-d-c04.sh

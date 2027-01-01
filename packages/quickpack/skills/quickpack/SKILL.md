@@ -77,7 +77,7 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
   - Supports inline `adapter:` maps (fields: `kind`, `language`, `build`, `library`, `symbol`, `shutdown_symbol`, `include`, `header`, `shim`, `env:`, `entrypoints:`, `extra_deps:`) or external adapter overlay files (`adapter: adapters/mlx-serve-primitives.yaml`), plus `endpoints: [cuda, hip]` filtering so platform-specific external deps are skipped cleanly on non-matching endpoints.
   - Synthesizes `.quickpack-adapted.yaml` (read automatically by `qpk resolve`, `qpk list`, `qpk run`, `qpk verify`, and transitive resolution) and records `adapter:` in `quickpack.lock`.
   - Use `qpk adapt <dir> [--write]` to inspect and emit a synthesized `quickpack.yaml` for any upstream repository.
-  - Paranoid scanner (`qpk scan` & install gate) flags hostile Cargo `build.rs` (network/shell/env exfil), `CMakeLists.txt` (`file(DOWNLOAD)` / `execute_process` with curl/wget/sh), and `Makefile` (`curl`/`wget`/`bash -c`) BEFORE any adapter `build:` executes.
+  - The scanner (`qpk scan` and every install) warns about hostile Cargo `build.rs` (network/shell/env exfil), `CMakeLists.txt` (`file(DOWNLOAD)` / `execute_process` with curl/wget/sh), and `Makefile` (`curl`/`wget`/`bash -c`) BEFORE any adapter `build:` executes.
 - **License Policy and Attribution (`licenses:` / `qpk licenses` / `qpk notices` / `qpk publish`)**:
   - Only `qpk licenses` and `qpk publish` apply the license policy, the top-level `licenses:` block of `quickpack.yaml` (alias `license_policy:`). They fail when the policy blocks the project or a locked package. `qpk install`, `add`, `update`, `adapt` and `scan` apply no license policy. The [design page](https://github.com/quicksilver-ai/quicksilver/blob/main/docs/QUICKPACK-DESIGN.md#fetch-scan-and-build) owns the keys, the blocking rules and the lock section that each command checks.
   - Detects SPDX from `package.license`, `LICENSE*`/`COPYING*`/`UNLICENSE*` fingerprinting, `Cargo.toml`/`package.json`/`pyproject.toml`, AND per-file `SPDX-License-Identifier` source headers (catches GPL-infected files inside an otherwise MIT repo!), and the `license:` key in the YAML front matter of a root `README.md`. A README license ranks below every other source; `qpk licenses` marks it `(from README.md)`.
@@ -155,8 +155,8 @@ An agent MUST NEVER blindly download, compile (`build: ...`), `dlopen`, or execu
 qpk scan .quickpack
 qpk verify
 ```
-- **Hard stop** on ANY `HIGH` severity finding returned by `qpk scan` (exit code non-zero).
-- **Never ignore** `MEDIUM` findings — read every flagged file and line in full before deciding.
+- **Hard stop** on ANY `HIGH` finding (exit code 2): the package has a file that it may not have.
+- **Never ignore** `WARN` and `NOTE` findings. They are suspicious words, they refuse nothing, and the exit code does not show them. Read every flagged file and line in full before deciding.
 
 ### Gate 3 — Unsafe Serialization & Unexpected Binary Ban
 - **Weight files**: ONLY allow **`.safetensors`** and **`.gguf`** (plus plain JSON/tokenizer configs).

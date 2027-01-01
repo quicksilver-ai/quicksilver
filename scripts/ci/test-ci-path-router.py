@@ -403,7 +403,7 @@ class CiPathRouterTests(unittest.TestCase):
         # The release dry run: with the label, and only for a change to qpk or to a release file.
         for path, want in (
             ("packages/quickpack/src/publish_release.zig", True),
-            ("scripts/qpk-paths.tsv", True),
+            ("packages/quickpack/qpk-paths.tsv", True),
             ("scripts/install-qpk.sh", True),
             ("scripts/prepare-qpk-release.sh", True),
             ("scripts/rehearse-qpk-release.py", True),

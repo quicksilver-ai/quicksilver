@@ -98,6 +98,10 @@ pub const FetchError = error{
     StoreMiss,
     InvalidReceipt,
     ResolutionDrift,
+    InvalidBinEntry,
+    BinTargetNotFound,
+    BinTargetNotRegular,
+    BinTargetNotExecutable,
     NoSpace,
     IoFailed,
     OutOfMemory,
@@ -2160,33 +2164,6 @@ pub fn validateSubdirContained(
     return cur;
 }
 
-/// Runs the paranoid static supply-chain security scanner in package mode (skips nothing)
-/// over `target_path` and fails closed on any HIGH finding. Findings that do not refuse the package
-/// go to `warnings`; null leaves them to a later scan of the same tree.
-pub fn runParanoidScan(
-    allocator: Allocator,
-    target_path: []const u8,
-    dep_name: []const u8,
-    warnings: ?*scanner.WarningPrinter,
-) FetchError!void {
-    return scanPackage(allocator, target_path, dep_name, null, null, warnings);
-}
-
-/// Runs the paranoid security scanner for `qpk publish` on the root package tree, applying
-/// content-pinned root-only `security.waive:` entries to text-heuristic findings only.
-/// Structural, symlink, special-file, unexpected-binary, bidi, unsafe/spoofed-weight,
-/// and unreadable findings are never waived.
-pub fn runParanoidScanWithWaivers(
-    allocator: Allocator,
-    target_path: []const u8,
-    pkg_name: []const u8,
-    security_policy: ?*const scanner.SecurityPolicy,
-) FetchError!void {
-    var warnings: scanner.WarningPrinter = .{ .allocator = allocator };
-    defer warnings.deinit();
-    return scanPackage(allocator, target_path, pkg_name, null, security_policy, &warnings);
-}
-
 // At most the single declared entrypoint shared library produced by an approved build
 // (any package kind) is exempted from `unexpected-native-binary`, and only after
 // `verifyBuiltSharedLibrary` confirms it exists as a regular file whose header identifies
@@ -2278,127 +2255,39 @@ fn verifyBuiltSharedLibrary(
     return true;
 }
 
-fn relativeScanPath(target_path: []const u8, finding_path: []const u8) ?[]const u8 {
-    const trimmed_root = std.mem.trimEnd(u8, target_path, "/");
-    if (trimmed_root.len == 0) return null;
-    if (!std.mem.startsWith(u8, finding_path, trimmed_root)) return null;
-    const rest = finding_path[trimmed_root.len..];
-    if (rest.len < 2 or rest[0] != '/') return null;
-    return rest[1..];
-}
-
-fn scanPackage(
+/// Scans the package at `target_path` and refuses it if a file check fails. The warnings of the word
+/// search go to `last`, in place of those of the scan before: a package is scanned again after each
+/// change. `built_library` is the one native file that an approved build may have made.
+pub fn scanPackage(
     allocator: Allocator,
     target_path: []const u8,
     dep_name: []const u8,
     built_library: ?[]const u8,
-    security_policy: ?*const scanner.SecurityPolicy,
-    warnings: ?*scanner.WarningPrinter,
+    last: ?*?scanner.ScanReport,
 ) FetchError!void {
     var rep = scanner.scanPath(allocator, target_path, .package) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
         else => return FetchError.SecurityScanFailed,
     };
     defer rep.deinit();
-    if (warnings) |w| _ = try w.print(&rep, dep_name);
 
-    var waived_flags = try allocator.alloc(bool, rep.findings.items.len);
-    defer allocator.free(waived_flags);
-    @memset(waived_flags, false);
-
-    if (built_library) |expected| {
-        for (rep.findings.items, 0..) |f, i| {
-            if (f.severity == .high and std.mem.eql(u8, f.rule, "unexpected-native-binary") and
-                std.mem.eql(u8, f.path, expected))
-            {
-                rep.high_count -= 1;
-                waived_flags[i] = true;
-                break;
-            }
+    var refused: usize = 0;
+    for (rep.findings.items) |f| {
+        if (f.severity != .high) continue;
+        if (built_library) |expected| {
+            if (std.mem.eql(u8, f.rule, "unexpected-native-binary") and std.mem.eql(u8, f.path, expected)) continue;
         }
+        refused += 1;
+        std.debug.print("qpk: [HIGH] {s} ({s}): {s}\n", .{ f.path, f.rule, f.detail });
     }
-
-    if (security_policy) |pol| {
-        if (pol.waive.items.len > 0) {
-            const waiver_counts = try allocator.alloc(usize, pol.waive.items.len);
-            defer allocator.free(waiver_counts);
-            @memset(waiver_counts, 0);
-
-            if (rep.high_count > 0) {
-                var root_dir = store.Dir.openPath(allocator, target_path) catch return FetchError.SecurityScanFailed;
-                defer root_dir.close();
-
-                var digest_cache: std.StringHashMapUnmanaged(?[64]u8) = .empty;
-                defer {
-                    var cit = digest_cache.keyIterator();
-                    while (cit.next()) |k| allocator.free(k.*);
-                    digest_cache.deinit(allocator);
-                }
-
-                for (rep.findings.items, 0..) |f, i| {
-                    if (waived_flags[i] or f.severity != .high or !f.waivable) continue;
-                    const rel = relativeScanPath(target_path, f.path) orelse continue;
-                    if (!pol.hasWaiverForPath(rel)) continue;
-
-                    const sha_opt: ?[64]u8 = if (digest_cache.get(rel)) |cached|
-                        cached
-                    else blk_hash: {
-                        const bytes_opt = fsopen.readOptional(allocator, root_dir.fd, rel, .{
-                            .source = .project,
-                            .max_bytes = 64 * 1024 * 1024,
-                        }) catch |err| switch (err) {
-                            fsopen.Error.OutOfMemory => return FetchError.OutOfMemory,
-                            else => return FetchError.SecurityScanFailed,
-                        };
-                        const computed: ?[64]u8 = if (bytes_opt) |bytes| blk_c: {
-                            defer allocator.free(bytes);
-                            var digest: [32]u8 = undefined;
-                            std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
-                            break :blk_c std.fmt.bytesToHex(digest, .lower);
-                        } else null;
-                        const key_dup = try allocator.dupe(u8, rel);
-                        errdefer allocator.free(key_dup);
-                        try digest_cache.put(allocator, key_dup, computed);
-                        break :blk_hash computed;
-                    };
-                    const sha_hex = sha_opt orelse continue;
-                    for (pol.waive.items, 0..) |*wv, wi| {
-                        if (std.mem.eql(u8, wv.path, rel) and std.ascii.eqlIgnoreCase(wv.sha256, &sha_hex)) {
-                            waived_flags[i] = true;
-                            rep.high_count -= 1;
-                            waiver_counts[wi] += 1;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            for (pol.waive.items, 0..) |*wv, wi| {
-                if (waiver_counts[wi] > 0) {
-                    std.debug.print(
-                        "qpk: [SECURITY WAIVED] {s}:{s} (sha256={s}, {d} text finding(s)): {s}\n",
-                        .{ dep_name, wv.path, wv.sha256[0..@min(wv.sha256.len, 12)], waiver_counts[wi], wv.reason },
-                    );
-                } else {
-                    std.debug.print("qpk: [SECURITY NOTE] unused waiver {s}\n", .{wv.path});
-                }
-            }
-        }
-    }
-
-    if (rep.high_count > 0) {
-        for (rep.findings.items, 0..) |f, i| {
-            if (waived_flags[i]) continue;
-            if (f.severity == .high) {
-                if (f.line > 0) {
-                    std.debug.print("qpk: [HIGH] {s}:{d} ({s}): {s}\n", .{ f.path, f.line, f.rule, f.detail });
-                } else {
-                    std.debug.print("qpk: [HIGH] {s} ({s}): {s}\n", .{ f.path, f.rule, f.detail });
-                }
-            }
-        }
-        std.debug.print("qpk: paranoid security scan blocked '{s}' ({d} HIGH finding(s))\n", .{ dep_name, rep.high_count });
+    if (refused > 0) {
+        std.debug.print("qpk: paranoid security scan blocked '{s}' ({d} HIGH finding(s))\n", .{ dep_name, refused });
         return FetchError.SecurityScanFailed;
+    }
+    if (last) |slot| {
+        const before = slot.* orelse scanner.ScanReport.init(allocator);
+        slot.* = rep;
+        rep = before;
     }
 }
 
@@ -2589,7 +2478,7 @@ pub fn extractSubdirClean(
 
     // Invariant I1 point (a): strip any git metadata at any depth BEFORE scan and hash.
     try admitTree(allocator, install_rel);
-    try runParanoidScan(allocator, install_rel, dep_name, null);
+    try scanPackage(allocator, install_rel, dep_name, null, null);
 
     // Always preserve monorepo root `LICENSE` & `NOTICE` attribution files when not shipped in subdir.
     license.preserveMonorepoAttribution(allocator, io, staging_root, install_rel) catch |err| return ioErr(err);
@@ -2943,7 +2832,7 @@ fn noteDroppedFiles(dep: *const manifest.DepSpec, own: []const []u8) void {
         for (list.compiled) |known| if (std.mem.eql(u8, known, path)) continue :next;
         std.debug.print(
             "qpk: {s}: '{s}' under files: is not installed; the commit has its own list of paths ({s})\n",
-            .{ dep.name, path, manifest.QPK_PATHS_FILE },
+            .{ dep.name, path, std.fs.path.basename(manifest.QPK_PATHS_FILE) },
         );
     }
 }
@@ -3373,7 +3262,7 @@ fn extractArchiveRootInStagingWithLimitsAndEnv(
     });
     try admitTree(allocator, install_rel);
     if (!skip_paranoid_scan) {
-        try runParanoidScan(allocator, install_rel, dep_name, null);
+        try scanPackage(allocator, install_rel, dep_name, null, null);
     }
     return try sha256Path(allocator, install_rel);
 }
@@ -4556,13 +4445,19 @@ fn stageSelection(
     defer listing.deinit(a);
     var names_res = try tools.run(a, io, .git_untrusted_meta, .{ .git_dir = stage_dir, .git_args = &.{ "ls-tree", "-z", "--name-only", "HEAD" }, .ceiling_dir = ceil, .env_lookup = tool_env });
     defer names_res.deinit(a);
+    var table: ?[]const u8 = null;
     const own_files: ?[][]u8 = if (selection.own_list) |own| blk: {
+        for (manifest.QPK_PATHS_PLACES) |place| {
+            var found = try tools.run(a, io, .git_untrusted_meta, .{ .git_dir = stage_dir, .git_args = &.{ "ls-tree", "-z", "--name-only", "HEAD", "--", place }, .ceiling_dir = ceil, .env_lookup = tool_env });
+            defer found.deinit(a);
+            if (found.stdout.len == 0) continue;
+            table = place;
+            break;
+        }
         // The table goes into the staging folder only; the install copies the listed paths.
-        var found = try tools.run(a, io, .git_untrusted_meta, .{ .git_dir = stage_dir, .git_args = &.{ "ls-tree", "-z", "--name-only", "HEAD", "--", manifest.QPK_PATHS_FILE }, .ceiling_dir = ceil, .env_lookup = tool_env });
-        defer found.deinit(a);
-        if (found.stdout.len == 0) break :blk null;
-        try fetchContent(a, io, stage_dir, ceil, address, listing.stdout, &.{manifest.QPK_PATHS_FILE}, tool_env);
-        try tools.runVoid(a, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "--literal-pathspecs", "checkout", "HEAD", "--", manifest.QPK_PATHS_FILE }, .no_download = true, .ceiling_dir = ceil, .env_lookup = tool_env });
+        const place = table orelse break :blk null;
+        try fetchContent(a, io, stage_dir, ceil, address, listing.stdout, &.{place}, tool_env);
+        try tools.runVoid(a, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "--literal-pathspecs", "checkout", "HEAD", "--", place }, .no_download = true, .ceiling_dir = ceil, .env_lookup = tool_env });
         break :blk try commitFileListAlloc(a, stage_dir, own.section, own.required);
     } else null;
     errdefer if (own_files) |list| manifest.freePathList(a, list);
@@ -4576,7 +4471,7 @@ fn stageSelection(
     }
     try fetchContent(a, io, stage_dir, ceil, address, listing.stdout, args.items[4..], tool_env);
     try tools.runVoid(a, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = args.items, .no_download = true, .ceiling_dir = ceil, .env_lookup = tool_env });
-    if (selection.own_list != null) try args.append(a, manifest.QPK_PATHS_FILE);
+    if (table) |place| try args.append(a, place);
     try checkCheckout(a, io, stage_dir, ceil, args.items[4..], "", tool_env);
     if (own_files) |list| {
         const own = selection.own_list.?;
@@ -4605,7 +4500,7 @@ fn requireListedPackage(
         defer found.deinit();
         if (std.mem.eql(u8, found.name, name)) return;
     }
-    std.debug.print("qpk: {s} in the fetched commit: section '{s}' has no folder whose quickpack.yaml names '{s}'\n", .{ manifest.QPK_PATHS_FILE, section, name });
+    std.debug.print("qpk: {s} in the fetched commit: section '{s}' has no folder whose quickpack.yaml names '{s}'\n", .{ std.fs.path.basename(manifest.QPK_PATHS_FILE), section, name });
     return FetchError.InvalidSubdir;
 }
 
@@ -4659,27 +4554,30 @@ fn checkCheckout(
 pub fn commitFileListAlloc(a: Allocator, stage_dir: []const u8, section: []const u8, required: []const []const u8) FetchError!?[][]u8 {
     var dir = store.Dir.openPath(a, stage_dir) catch |err| return hashMapErr(err);
     defer dir.close();
-    const text = (fsopen.readOptional(a, dir.fd, manifest.QPK_PATHS_FILE, .{
-        .source = .project,
-        .max_bytes = 4 * 1024 * 1024,
-    }) catch |err| return hashMapFsErr(err)) orelse return null;
+    const table, const text = for (manifest.QPK_PATHS_PLACES) |place| {
+        const bytes = (fsopen.readOptional(a, dir.fd, place, .{
+            .source = .project,
+            .max_bytes = 4 * 1024 * 1024,
+        }) catch |err| return hashMapFsErr(err)) orelse continue;
+        break .{ place, bytes };
+    } else return null;
     defer a.free(text);
     const list = (manifest.sectionPathsAlloc(a, text, section) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
         error.InvalidQpkPaths => {
-            std.debug.print("qpk: {s} in the fetched commit: section '{s}' is not valid\n", .{ manifest.QPK_PATHS_FILE, section });
+            std.debug.print("qpk: {s} in the fetched commit: section '{s}' is not valid\n", .{ table, section });
             return FetchError.InvalidSubdir;
         },
     }) orelse return null;
     errdefer manifest.freePathList(a, list);
     if (firstBadPath(list)) |bad| {
         const reason = if (bad.err == FetchError.PathEscape) "has an unsafe path" else "lists a path twice, or inside another one:";
-        std.debug.print("qpk: {s} in the fetched commit: section '{s}' {s} '{f}'\n", .{ manifest.QPK_PATHS_FILE, section, reason, manifest.ScreenText{ .text = bad.path } });
+        std.debug.print("qpk: {s} in the fetched commit: section '{s}' {s} '{f}'\n", .{ table, section, reason, manifest.ScreenText{ .text = bad.path } });
         return bad.err;
     }
     for (required) |path| {
         if (fileListHolds(list, path)) continue;
-        std.debug.print("qpk: {s} in the fetched commit: section '{s}' does not list '{s}'\n", .{ manifest.QPK_PATHS_FILE, section, path });
+        std.debug.print("qpk: {s} in the fetched commit: section '{s}' does not list '{s}'\n", .{ table, section, path });
         return FetchError.InvalidSubdir;
     }
     return list;
@@ -5916,10 +5814,11 @@ pub fn installDepWithOptions(
     const real_install = try realpathAlloc(allocator, install_rel);
     defer allocator.free(real_install);
     try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
-    var scan_warnings: scanner.WarningPrinter = .{ .allocator = allocator };
-    defer scan_warnings.deinit();
+    var last_scan: ?scanner.ScanReport = null;
+    defer if (last_scan) |*rep| rep.deinit();
+    var warnings_shown: usize = 0;
     if (!cloned_from_src_store and !skip_build_prebuilt) {
-        try runParanoidScan(allocator, install_rel, dep.name, &scan_warnings);
+        try scanPackage(allocator, install_rel, dep.name, null, &last_scan);
     }
 
     // Verify SHA-256 BEFORE executing any `build_cmd` or wiring `.dylib`/`.so` plugins!
@@ -5980,7 +5879,7 @@ pub fn installDepWithOptions(
             try applied_patches.append(allocator, .{ .path = p_path_dup, .sha256 = p_sha_dup });
         }
         // Re-run paranoid scan on the patched dependency directory!
-        if (!cloned_prepared_tree) try runParanoidScan(allocator, install_rel, dep.name, &scan_warnings);
+        if (!cloned_prepared_tree) try scanPackage(allocator, install_rel, dep.name, null, &last_scan);
     }
 
     // Package Adapter Layer (Tier 1 native -> Tier 2 explicit overlay/recipe -> Tier 3 auto-detection).
@@ -6054,8 +5953,8 @@ pub fn installDepWithOptions(
             var shim_dir_h = fsopen.openDir(allocator, fsopen.CWD, shim_dir, .{ .source = .typed, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
             defer shim_dir_h.close();
             fsopen.replaceFile(allocator, shim_dir_h.fd, shim_base, shim_res.bytes, .{ .source = .project, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
-            // The scan of the whole package below prints its warnings.
-            try runParanoidScan(allocator, shim_dir, dep.name, null);
+            // The scan of the whole package below finds its warnings.
+            try scanPackage(allocator, shim_dir, dep.name, null, null);
             wrote_adapter_files = true;
         }
 
@@ -6122,12 +6021,15 @@ pub fn installDepWithOptions(
     if (wrote_adapter_files) {
         // The scan after the fetch covers the untouched download; this one covers what qpk wrote since.
         try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
-        try runParanoidScan(allocator, install_rel, dep.name, &scan_warnings);
+        try scanPackage(allocator, install_rel, dep.name, null, &last_scan);
     }
 
+    // Another dependency can want the same package built, so the walk decides about `source_only` at its end.
+    var build_dep = dep.*;
+    if (options.pending_builds != null) build_dep.source_only = false;
     const effective_build = manifest.resolveBuildCommand(.{
         .mode = .install,
-        .dep = dep,
+        .dep = &build_dep,
         .pkg = effective_pkg_manifest,
         .endpoint = active_endpoint,
         .target_os = options.target_triple.os,
@@ -6250,18 +6152,8 @@ pub fn installDepWithOptions(
 
     const effective_section_mode: manifest.BuildMode = if (options.section_build_mode == .build or options.run_builds) .build else .no_build;
     const derived_built = manifest.deriveEntryBuilt(effective_section_mode, effective_build != null, false);
-    if (options.expected_fingerprint != null) {
-        if (options.locked_built) |lb| {
-            if (lb != derived_built) {
-                const sec_disp = options.section_key orelse options.target_triple.backend;
-                const sname = options.store_name orelse dep.name;
-                std.debug.print(
-                    "qpk: lockfile section '{s}' is out of date for '{s}' (built={}, expected built={}); run {f} to refresh {s}\n",
-                    .{ sec_disp, sname, lb, derived_built, process_scope.here(&.{.{ .id = .lock }}), manifest.LOCK_FILE },
-                );
-                return FetchError.ResolutionDrift;
-            }
-        }
+    if (options.pending_builds == null and options.expected_fingerprint != null) {
+        if (options.locked_built) |lb| try checkLockedBuilt(&options, options.store_name orelse dep.name, lb, derived_built);
     }
 
     if (effective_build == null and !skip_build_prebuilt) {
@@ -6293,7 +6185,7 @@ pub fn installDepWithOptions(
                 .{ dep.name, process_scope.here(&.{.{ .id = .lock, .args = &.{"--from-source"} }}) },
             );
         }
-        if (!options.run_builds and !skip_build_prebuilt and options.report_skipped_builds and options.request == null) {
+        if (!options.run_builds and !dep.source_only and !skip_build_prebuilt and options.report_skipped_builds and options.request == null) {
             std.debug.print("qpk: note: skipped build for '{s}' (--no-build); run {f} to build\n", .{ dep.name, process_scope.here(&.{.{ .id = .install }}) });
         }
     }
@@ -6321,8 +6213,14 @@ pub fn installDepWithOptions(
         .prepared = prepared,
         .id = id,
         .patches = applied_patches.items,
-        .warnings = &scan_warnings,
+        .warnings_shown = &warnings_shown,
     } else null;
+    // A question, or the scan after the build, says how many warnings there are.
+    const says_it_later = build != null and !dep.source_only and if (options.request) |request| build.?.isAskedBy(request) else options.run_builds;
+    if (!says_it_later) if (last_scan) |*rep| {
+        rep.printWarningCount(dep.name);
+        warnings_shown = rep.warning_count;
+    };
     if (build) |*b| {
         if (options.pending_builds) |pending| {
             try pending.put(allocator, b);
@@ -6381,6 +6279,16 @@ pub fn installDepWithOptions(
     });
 }
 
+/// The lock says of each package whether it is built here. Another answer means that the lock is old.
+fn checkLockedBuilt(options: *const InstallOptions, name: []const u8, locked: bool, now: bool) FetchError!void {
+    if (locked == now) return;
+    std.debug.print(
+        "qpk: lockfile section '{s}' is out of date for '{s}' (built={}, expected built={}); run {f} to refresh {s}\n",
+        .{ options.section_key orelse options.target_triple.backend, name, locked, now, process_scope.here(&.{.{ .id = .lock }}), manifest.LOCK_FILE },
+    );
+    return FetchError.ResolutionDrift;
+}
+
 /// A package that a build finds beside its own, at `place` in the build folder.
 const BuildInput = struct {
     place: []const u8,
@@ -6411,7 +6319,8 @@ const PackageBuild = struct {
     /// The slot key of the package.
     id: [32]u8,
     patches: []const manifest.LockedPatch,
-    warnings: *scanner.WarningPrinter,
+    /// How many warnings of the word search a question has shown.
+    warnings_shown: *usize,
 
     /// Single build-key owner (#1271 + #1272 + #1274). `inputs` are sorted. A package without them keeps
     /// the key that it always had.
@@ -6448,31 +6357,56 @@ const PackageBuild = struct {
         return manifest.formatSectionKeyAlloc(allocator, t.backend, t.os, t.arch);
     }
 
-    fn promptInfo(self: *const PackageBuild, section_key: []const u8) approval.PromptInfo {
+    fn promptInfo(self: *const PackageBuild, section_key: []const u8, warnings: []const u8) approval.PromptInfo {
         return .{
             .name = self.name,
             .section_key = section_key,
             .source_digest = &self.source,
             .command = self.command,
             .env = if (self.overlay) |ov| &ov.env else null,
+            .warnings = warnings,
         };
+    }
+
+    /// Scans the files that the build gets, and returns what the question says about them.
+    fn warningsAlloc(self: *const PackageBuild, allocator: Allocator, count: *usize) FetchError![]u8 {
+        var scan: ?scanner.ScanReport = null;
+        defer if (scan) |*rep| rep.deinit();
+        try scanPackage(allocator, self.tree, self.dep.name, null, &scan);
+        var text: std.Io.Writer.Allocating = .init(allocator);
+        defer text.deinit();
+        const command = try std.fmt.allocPrint(allocator, "{f}", .{self.command});
+        defer allocator.free(command);
+        scan.?.writeWarnings(&text.writer, self.tree, command) catch return FetchError.OutOfMemory;
+        count.* = scan.?.warning_count;
+        return text.toOwnedSlice();
+    }
+
+    fn isAskedBy(self: *const PackageBuild, request: *const approval.Request) bool {
+        return request.include_transitive or std.mem.eql(u8, request.name, self.name);
     }
 
     /// For `qpk approve`: shows the build and notes its key, if the command asks for this package.
     fn recordRequest(self: *const PackageBuild, allocator: Allocator, options: *const InstallOptions, request: *approval.Request, token: *const [64]u8) FetchError!void {
-        if (!request.include_transitive and !std.mem.eql(u8, request.name, self.name)) return;
-        try request.record(allocator, token.*);
+        if (!self.isAskedBy(request)) return;
         const sec_key = try sectionKeyAlloc(allocator, options);
         defer allocator.free(sec_key);
-        const text = try approval.describeAlloc(allocator, self.promptInfo(sec_key), token);
+        const warnings = try self.warningsAlloc(allocator, self.warnings_shown);
+        defer allocator.free(warnings);
+        try request.record(allocator, token.*);
+        const text = try approval.describeAlloc(allocator, self.promptInfo(sec_key, warnings), token);
         defer allocator.free(text);
         std.debug.print("{s}", .{text});
     }
 
+    /// Only a build without a permit is in the question, so only its files are scanned for it.
     fn toApprove(self: *const PackageBuild, allocator: Allocator, options: *const InstallOptions, token: *const [64]u8) FetchError!approval.Build {
         const sec_key = try sectionKeyAlloc(allocator, options);
         defer allocator.free(sec_key);
-        return approval.Build.of(allocator, self.promptInfo(sec_key), token);
+        const permitted = try hasPermit(allocator, options.home_env, token.*);
+        const warnings = if (permitted) try allocator.dupe(u8, "") else try self.warningsAlloc(allocator, self.warnings_shown);
+        defer allocator.free(warnings);
+        return approval.Build.of(allocator, self.promptInfo(sec_key, warnings), token);
     }
 };
 
@@ -6503,17 +6437,15 @@ pub const PendingBuilds = struct {
         source: [64]u8,
         prepared: [64]u8,
         patches: std.ArrayListUnmanaged(manifest.LockedPatch),
-        warnings: scanner.WarningPrinter,
+        warnings_shown: usize,
 
         fn deinit(self: *Entry, a: Allocator) void {
             self.dep.deinit(a);
             for (self.patches.items) |*p| p.deinit(a);
             self.patches.deinit(a);
-            self.warnings.deinit();
         }
     };
 
-    /// Takes over the warnings that were printed already, so that the scan after the build repeats none.
     fn put(self: *PendingBuilds, a: Allocator, build: *const PackageBuild) Allocator.Error!void {
         try self.map.ensureUnusedCapacity(a, 1);
         var dep = try build.dep.clone(a);
@@ -6538,9 +6470,8 @@ pub const PendingBuilds = struct {
             .source = build.source,
             .prepared = build.prepared,
             .patches = patches,
-            .warnings = build.warnings.*,
+            .warnings_shown = build.warnings_shown.*,
         });
-        build.warnings.* = .{ .allocator = a };
     }
 
     fn deinit(self: *PendingBuilds, a: Allocator) void {
@@ -6686,7 +6617,7 @@ fn runPackageBuild(
                 defer allocator.free(build_work);
                 defer fsopen.deleteRelTreeBestEffort(allocator, build_work);
                 try layOutBuild(allocator, build_work, slot_name, install_rel, own_place, inputs);
-                const own_work = if (own_place.len == 0) try allocator.dupe(u8, build_work) else try childPath(allocator, build_work, own_place);
+                const own_work = if (own_place.len == 0) try allocator.dupeSentinel(u8, build_work, 0) else try childPath(allocator, build_work, own_place);
                 defer allocator.free(own_work);
 
                 const scratch = try makeUniqueStagingDirIn(allocator, io, build_parent, "build", dep.name);
@@ -6772,11 +6703,21 @@ fn runPackageBuild(
                 built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, rel });
             }
         }
-        try scanPackage(allocator, install_rel, dep.name, built_library, null, build.warnings);
+        var last_scan: ?scanner.ScanReport = null;
+        defer if (last_scan) |*rep| rep.deinit();
+        try scanPackage(allocator, install_rel, dep.name, built_library, &last_scan);
+        if (last_scan.?.warning_count != build.warnings_shown.*) last_scan.?.printWarningCount(dep.name);
     }
     if (dep.kind == .backend) {
         try validateBackendLibraries(allocator, install_rel, dep, build.pkg, active_endpoint, options.target_triple.os);
     }
+    if (build.pkg) |pkg| if (pkg.bin.count() > 0) {
+        var dir = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
+        defer dir.close();
+        for (pkg.bin.keys(), pkg.bin.values()) |command, program| {
+            try @import("bin_links.zig").checkProgram(allocator, dir.fd, install_rel, slot_name, command, program);
+        }
+    };
 
     // Publish built tree to shared store and record per-generation `.qpk-receipt` (#1272).
     {
@@ -6889,6 +6830,10 @@ const ResolvedNode = struct {
     kind: manifest.DepKind,
     source: manifest.SourceKind,
     kept: bool = false,
+    /// True while every dependency on it has `source_only`.
+    source_only: bool = false,
+    /// True if a dependency on it brings a `build:`. That is part of `base_id`, so all of them do.
+    consumer_build: bool = false,
     /// Declared package manifest SemVer string, used ONLY for non-git (`path`/`url`/`hf`)
     /// post-fetch M26 range checks — never for git/github slot identity or sharing.
     non_git_declared_version: ?[]u8 = null,
@@ -8172,9 +8117,13 @@ const GraphResolver = struct {
                     // A kept package was there before this run, so find out what is asked about it.
                     const kept_entry = self.walk_lock.findEntry(key) orelse return FetchError.IoFailed;
                     var kept_m = try slotManifest(a, self.options.store_root, key, kept_entry, dep);
-                    if (kept_m) |*m| {
-                        defer m.deinit();
-                        existing.facts.internal = !m.standalone;
+                    defer if (kept_m) |*m| m.deinit();
+                    if (kept_m) |*m| existing.facts.internal = !m.standalone;
+                    // Only the full run knows everyone who uses the package, and so if it is built.
+                    const wants_build = self.buildCommandFor(dep, if (kept_m) |*m| m else null) != null;
+                    if (self.options.run_builds and kept_entry.built != wants_build) {
+                        self.needs_escalation = true;
+                        return;
                     }
                     if (mayServe(existing.facts, need) == .not_signed) {
                         // The signed release must hold the same files: a partial run never changes the
@@ -8203,6 +8152,7 @@ const GraphResolver = struct {
                     .not_standalone => return refuseInternal(dep.name),
                 }
             }
+            if (!dep.source_only) existing.source_only = false;
             try existing.appendRequirement(a, requester_from, want);
             const locked = self.walk_lock.findEntryMut(key) orelse return FetchError.IoFailed;
             const edge_from = try a.dupe(u8, requester_from);
@@ -8530,6 +8480,8 @@ const GraphResolver = struct {
                 .kind = dep.kind,
                 .source = dep.source,
                 .kept = false,
+                .source_only = dep.source_only,
+                .consumer_build = self.buildCommandFor(dep, null) != null,
                 .non_git_declared_version = non_git_ver,
                 .facts = facts,
             };
@@ -8924,11 +8876,50 @@ const GraphResolver = struct {
         return adapter.AdapterKind.fromString(kind) == .monorepo_closure;
     }
 
+    fn buildCommandFor(self: *const GraphResolver, dep: *const manifest.DepSpec, pkg: ?*const manifest.Manifest) ?manifest.BuildCommandView {
+        return manifest.resolveBuildCommand(.{
+            .mode = .install,
+            .dep = dep,
+            .pkg = pkg,
+            .endpoint = self.active_endpoint,
+            .target_os = self.options.target_triple.os,
+        });
+    }
+
+    /// Takes back the builds of packages that are only used as source. The finished walk is the first to
+    /// know everyone who uses a package. False: a package that stays as it is lost one of them, so the run
+    /// must cover the whole project.
+    fn settleBuilds(self: *GraphResolver) FetchError!bool {
+        for (self.walk_lock.entries.items) |*e| {
+            const node = self.resolved_nodes.getPtr(e.name) orelse continue;
+            const was = self.snapshot.findEntry(e.name);
+            if (node.kept) {
+                const before = was orelse continue;
+                if (e.built and e.edges.items.len > 0 and e.edges.items.len < before.edges.items.len) return false;
+                continue;
+            }
+            const unwanted = node.source_only and !node.consumer_build;
+            if (unwanted) e.built = false;
+            if (self.pending_builds.map.getPtr(node.slot_key)) |pending| {
+                pending.dep.source_only = node.source_only;
+                if (unwanted) {
+                    pending.deinit(self.allocator);
+                    _ = self.pending_builds.map.remove(node.slot_key);
+                }
+            }
+            if (self.options.expected_fingerprint != null) if (was) |before| {
+                try checkLockedBuilt(&self.options, e.name, before.built, e.built);
+            };
+        }
+        return true;
+    }
+
     /// Runs the builds of the finished walk, each after the builds of everything that it needs. All keys are
     /// known, and all permits are there, before the first one runs. False: a package that stays as it is was
     /// built with one that this run replaced, or this is the first build, so the run must cover the whole
     /// project.
     fn buildPackages(self: *GraphResolver) FetchError!bool {
+        if (!try self.settleBuilds()) return false;
         if (self.options.look_only) return true;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
@@ -9068,13 +9059,7 @@ const GraphResolver = struct {
         };
         const tree = try store.packagePath(a, self.options.store_root, node.entry.kind, name);
         // The fetch found a command in the same files.
-        const command = manifest.resolveBuildCommand(.{
-            .mode = .install,
-            .dep = dep,
-            .pkg = pkg_ptr,
-            .endpoint = self.active_endpoint,
-            .target_os = self.options.target_triple.os,
-        }) orelse return FetchError.InvalidTransitiveManifest;
+        const command = self.buildCommandFor(dep, pkg_ptr) orelse return FetchError.InvalidTransitiveManifest;
         const id = node.entry.slotKey() orelse return FetchError.InvalidTransitiveManifest;
         node.build = .{
             .dep = dep,
@@ -9089,7 +9074,7 @@ const GraphResolver = struct {
             .prepared = pending.prepared,
             .id = id,
             .patches = pending.patches.items,
-            .warnings = &pending.warnings,
+            .warnings_shown = &pending.warnings_shown,
         };
         node.key = try node.build.keyAlloc(a, self.active_endpoint, &self.options, node.inputs, &node.machine);
     }
@@ -13096,9 +13081,19 @@ test "error-path: commitFileListAlloc, checkFileList" {
     const stage = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     defer gpa.free(stage);
     try std.testing.expect((try commitFileListAlloc(gpa, stage, "demo_files", &.{"packages/demo"})) == null);
+    // An older commit has the table in its former place only.
     try tmp.dir.createDirPath(io, "scripts");
-    try tmp.dir.writeFile(io, .{ .sub_path = manifest.QPK_PATHS_FILE, .data = "demo_files\tLICENSE\ndemo_files\tpackages/demo\n" ++
+    try tmp.dir.writeFile(io, .{ .sub_path = "scripts/qpk-paths.tsv", .data = "demo_files\tpackages/demo\n" });
+    {
+        const old = (try commitFileListAlloc(gpa, stage, "demo_files", &.{"packages/demo"})).?;
+        defer manifest.freePathList(gpa, old);
+        try std.testing.expectEqual(@as(usize, 1), old.len);
+    }
+    // The current place counts before the former one, also when it has no such section.
+    try tmp.dir.createDirPath(io, "packages/quickpack");
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/quickpack/qpk-paths.tsv", .data = "demo_files\tLICENSE\ndemo_files\tpackages/demo\n" ++
         "unsafe_files\t../x\ntwice_files\tpackages\ntwice_files\tpackages/demo\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "scripts/qpk-paths.tsv", .data = "no_files\tpackages/demo\ndemo_files\tpackages/demo\n" });
 
     const runs = try qsgate.run(struct {
         fn body(a: Allocator, dir: []const u8) !void {
@@ -14943,24 +14938,40 @@ test "error-path: verifyBuiltSharedLibrary, selectExpectedBuiltLibraryAlloc" {
     try std.testing.expect(runs >= 2);
 }
 
-test "error-path: runParanoidScanWithWaivers" {
+test "error-path: scanPackage" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "clean.txt", .data = "hello\n" });
-    const clean_rel = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
-    defer gpa.free(clean_rel);
+    try tmp.dir.writeFile(io, .{ .sub_path = "run.sh", .data = "sudo x\n" });
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(root);
 
-    try std.testing.expectError(FetchError.SecurityScanFailed, runParanoidScanWithWaivers(gpa, ".zig-cache/tmp/nonexistent-waiver-dir-xyz", "demo", null));
+    try std.testing.expectError(FetchError.SecurityScanFailed, scanPackage(gpa, ".zig-cache/tmp/no-such-dir-xyz", "demo", null, null));
     const runs = try qsgate.run(struct {
         fn check(a: Allocator, path: []const u8) !void {
-            try runParanoidScanWithWaivers(a, path, "demo", null);
+            var last: ?scanner.ScanReport = null;
+            defer if (last) |*rep| rep.deinit();
+            // The second scan replaces the first.
+            for (0..2) |_| {
+                try scanPackage(a, path, "demo", null, &last);
+                try std.testing.expectEqual(@as(usize, 1), last.?.warning_count);
+            }
         }
-    }.check, .{clean_rel});
+    }.check, .{root});
     try std.testing.expect(runs >= 2);
+
+    // A build may make its one declared library, and no other native file.
+    const elf = "\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+    try tmp.dir.writeFile(io, .{ .sub_path = "liba.so", .data = elf });
+    const lib = try std.fmt.allocPrint(gpa, "{s}/liba.so", .{root});
+    defer gpa.free(lib);
+    try scanPackage(gpa, root, "demo", lib, null);
+    try std.testing.expectError(FetchError.SecurityScanFailed, scanPackage(gpa, root, "demo", null, null));
+    try tmp.dir.writeFile(io, .{ .sub_path = "libb.so", .data = elf });
+    try std.testing.expectError(FetchError.SecurityScanFailed, scanPackage(gpa, root, "demo", lib, null));
 }
 
 test "error-path: lookForTakenNames" {

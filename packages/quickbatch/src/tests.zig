@@ -2428,10 +2428,16 @@ fn replay(n: u32, max_pause_ms: u32) !Replay {
 }
 
 test "quickbatch.scheduler: prompts that arrive together get larger parts while few requests decode" {
-    // With only the smallest parts, the replay gives the times that were measured with the model.
+    // With only the smallest parts, the replay tracks the pre-fix measured times (1fb492f2).
+    // At n=16, fixing the decode-budget overshoot trims replay below 28.98 s (~27.99 s), so assert
+    // no slower than measured within the same 3% tolerance (until updated from post-fix server cell).
     for ([_]u32{ 1, 2, 4, 8, 16 }, [_]f64{ 0.92, 2.70, 6.42, 13.73, 28.98 }) |n, measured_s| {
         const smallest = try replay(n, 0);
-        try std.testing.expectApproxEqRel(measured_s, smallest.last_first_token_s, 0.03);
+        if (n == 16) {
+            try std.testing.expect(smallest.last_first_token_s <= measured_s * 1.03);
+        } else {
+            try std.testing.expectApproxEqRel(measured_s, smallest.last_first_token_s, 0.03);
+        }
         const by_rule = try replay(n, 1000);
         if (n == 1) try std.testing.expectEqual(smallest, by_rule) else {
             try std.testing.expect(by_rule.last_first_token_s < 0.8 * smallest.last_first_token_s);
@@ -2475,11 +2481,11 @@ test "quickbatch.scheduler: the size of a prompt part follows the slots, and a s
         // Nothing is measured yet.
         try std.testing.expectEqual(@as(u64, if (decoding == 0) largest else smallest), size(&sched));
         sched.recordStepDuration(.prefill_chunk, largest, 920_000_000);
-        // The 84 requests in the queue do not count.
-        try std.testing.expectEqual(@as(u64, if (decoding == 15) smallest else largest), size(&sched));
+        // The 84 requests in the queue do not count: decoding=15 -> pause=203 ms -> fitting=3615 -> nearest multiple 4096 (<= max_tokens 16384).
+        try std.testing.expectEqual(@as(u64, if (decoding == 15) 2 * smallest else largest), size(&sched));
         // The rest of a prompt: 670 us for a token, but it is only 100 tokens.
         sched.recordStepDuration(.prefill_chunk, 100, 67_000_000);
-        try std.testing.expectEqual(@as(u64, ([_]u32{ largest, 7 * smallest, smallest })[@min(decoding, 2)]), size(&sched));
+        try std.testing.expectEqual(@as(u64, ([_]u32{ largest, 7 * smallest, 2 * smallest })[@min(decoding, 2)]), size(&sched));
         // A machine that is ten times slower gets there in a few steps.
         for (0..4) |_| sched.recordStepDuration(.prefill_chunk, largest, 9_200_000_000);
         try std.testing.expectEqual(@as(u64, if (decoding == 0) largest else smallest), size(&sched));
@@ -3024,4 +3030,239 @@ test "#1028: SchedulerConfig.withPostWeightBudget narrows KV budget by weights +
     try std.testing.expectEqual(@as(u64, 8192), c_cfg.memory_budget_bytes);
     const sched = c_abi.qb_scheduler_create(&c_cfg) orelse return error.TestUnexpectedResult;
     defer c_abi.qb_scheduler_destroy(sched);
+}
+
+test "quickbatch.scheduler: decode interleave half-step guard prevents budget overshoot and honors decode_share_bps=0" {
+    // Case A: B=15 decoding, 1 prefilling. Prefill chunk takes 144 ms at 25% decode_share_bps
+    // -> decode_budget_ns = 48 ms. Each B=15 decode step takes 23 ms.
+    // Step 1 (mandatory): spent=23 ms -> 23 + 11.5 = 34.5 < 48 -> grant step 2.
+    // Step 2: spent=46 ms -> 46 + 11.5 = 57.5 >= 48 -> STOP (do NOT launch 3rd step at 69 ms!).
+    var sched = try qb.Scheduler.init(std.testing.allocator, .{
+        .max_batch_size = 16,
+        .total_kv_pages = 2048,
+        .page_size = 16,
+        .bytes_per_page = 1024,
+        .max_prefill_chunk_tokens = 16_384,
+        .interleave_prefill_chunk_tokens = 2048,
+        .interleave_decode_rounds = 1,
+        .max_interleave_decode_rounds = 8,
+        .decode_share_bps = 2500,
+        .interleave_min_pause_ms = 0,
+        .interleave_max_pause_ms = 0,
+        .state_kinds = .attention_only,
+    });
+    defer sched.deinit();
+
+    const short_p: [16]i32 = @splat(1);
+    for (1..16) |id| {
+        try sched.submit(.{ .request_id = id, .prompt_tokens = &short_p, .max_new_tokens = 64, .skip_prefix_cache = true });
+    }
+    const seed_pre = try sched.planNextStep();
+    try std.testing.expectEqual(@as(u32, 15), seed_pre.item_count);
+    for (seed_pre.slice()) |item| try sched.commitPrefill(item.slot_handle, item.token_count, 0);
+    const seed_dec = try sched.planNextStep();
+    try std.testing.expectEqual(qb.StepKind.decode_batch, seed_dec.stepKind());
+    for (seed_dec.slice()) |item| _ = try sched.commitDecode(item.slot_handle, &.{7}, false, 0);
+
+    const long_p: [16_384]i32 = @splat(2);
+    try sched.submit(.{ .request_id = 16, .prompt_tokens = &long_p, .max_new_tokens = 4, .skip_prefix_cache = true });
+
+    // Chunk 1 -> 144 ms -> decode_budget_ns = 48 ms.
+    const c1 = try sched.planNextStep();
+    try std.testing.expectEqual(qb.StepKind.prefill_chunk, c1.stepKind());
+    try sched.commitPrefill(c1.items[0].slot_handle, c1.items[0].token_count, 0);
+    sched.recordStepDuration(.prefill_chunk, c1.total_tokens, 144_000_000);
+
+    // 2 decode steps of 23 ms each (46 ms spent); 3rd step would overshoot to 69 ms (+44%).
+    for (0..2) |_| {
+        const d = try sched.planNextStep();
+        try std.testing.expectEqual(qb.StepKind.decode_batch, d.stepKind());
+        for (d.slice()) |item| _ = try sched.commitDecode(item.slot_handle, &.{7}, false, 0);
+        sched.recordStepDuration(.decode_batch, d.total_tokens, 23_000_000);
+    }
+
+    // Must return to prefill_chunk after 2 decode rounds, not overshoot into a 3rd.
+    const c2 = try sched.planNextStep();
+    try std.testing.expectEqual(qb.StepKind.prefill_chunk, c2.stepKind());
+    try sched.commitPrefill(c2.items[0].slot_handle, c2.items[0].token_count, 0);
+
+    // Case B: When half-step fits (16 ms steps into 48 ms budget), runs 3 steps (48 ms exact), then stops.
+    sched.recordStepDuration(.prefill_chunk, c2.total_tokens, 144_000_000);
+    for (0..3) |_| {
+        const d = try sched.planNextStep();
+        try std.testing.expectEqual(qb.StepKind.decode_batch, d.stepKind());
+        for (d.slice()) |item| _ = try sched.commitDecode(item.slot_handle, &.{7}, false, 0);
+        sched.recordStepDuration(.decode_batch, d.total_tokens, 16_000_000);
+    }
+    const c3 = try sched.planNextStep();
+    try std.testing.expectEqual(qb.StepKind.prefill_chunk, c3.stepKind());
+    try sched.commitPrefill(c3.items[0].slot_handle, c3.items[0].token_count, 0);
+
+    // Case C: Mandatory interleave_decode_rounds (1) still runs even if budget (10 ms) < last_step (23 ms).
+    sched.recordStepDuration(.prefill_chunk, c3.total_tokens, 30_000_000); // 10 ms budget
+    const d_mand = try sched.planNextStep();
+    try std.testing.expectEqual(qb.StepKind.decode_batch, d_mand.stepKind());
+    for (d_mand.slice()) |item| _ = try sched.commitDecode(item.slot_handle, &.{7}, false, 0);
+    sched.recordStepDuration(.decode_batch, d_mand.total_tokens, 23_000_000);
+    const c4 = try sched.planNextStep();
+    try std.testing.expectEqual(qb.StepKind.prefill_chunk, c4.stepKind());
+
+    // Case D: decode_share_bps == 0 NEVER runs more than interleave_decode_rounds rounds.
+    for ([_]u32{ 0, 1, 2 }) |rounds| {
+        var zero_sched = try qb.Scheduler.init(std.testing.allocator, .{
+            .max_batch_size = 4,
+            .total_kv_pages = 2048,
+            .page_size = 16,
+            .bytes_per_page = 1024,
+            .max_prefill_chunk_tokens = 16_384,
+            .interleave_prefill_chunk_tokens = 2048,
+            .interleave_decode_rounds = rounds,
+            .max_interleave_decode_rounds = 8,
+            .decode_share_bps = 0,
+            .interleave_min_pause_ms = 0,
+            .interleave_max_pause_ms = 0,
+            .state_kinds = .attention_only,
+        });
+        defer zero_sched.deinit();
+
+        try zero_sched.submit(.{ .request_id = 1, .prompt_tokens = &short_p, .max_new_tokens = 32, .skip_prefix_cache = true });
+        const s_pre = try zero_sched.planNextStep();
+        try zero_sched.commitPrefill(s_pre.items[0].slot_handle, s_pre.items[0].token_count, 0);
+        const s_dec = try zero_sched.planNextStep();
+        try std.testing.expectEqual(qb.StepKind.decode_batch, s_dec.stepKind());
+        _ = try zero_sched.commitDecode(s_dec.items[0].slot_handle, &.{7}, false, 0);
+        try zero_sched.submit(.{ .request_id = 2, .prompt_tokens = &long_p, .max_new_tokens = 4, .skip_prefix_cache = true });
+
+        const p_step = try zero_sched.planNextStep();
+        try std.testing.expectEqual(qb.StepKind.prefill_chunk, p_step.stepKind());
+        try zero_sched.commitPrefill(p_step.items[0].slot_handle, p_step.items[0].token_count, 0);
+        zero_sched.recordStepDuration(.prefill_chunk, p_step.total_tokens, 1_000_000_000);
+
+        var dec_rounds: u32 = 0;
+        while (true) {
+            const nxt = try zero_sched.planNextStep();
+            if (nxt.stepKind() != .decode_batch) {
+                try std.testing.expectEqual(qb.StepKind.prefill_chunk, nxt.stepKind());
+                break;
+            }
+            dec_rounds += 1;
+            for (nxt.slice()) |item| _ = try zero_sched.commitDecode(item.slot_handle, &.{7}, false, 0);
+            zero_sched.recordStepDuration(.decode_batch, nxt.total_tokens, 1_000_000);
+        }
+        try std.testing.expectEqual(rounds, dec_rounds);
+    }
+}
+
+test "quickbatch.scheduler: promptPiece rounds fitting tokens to nearest multiple of smallest" {
+    const chunkSize = struct {
+        fn of(s: *const qb.Scheduler) u64 {
+            var bill: qb.Bill = .{};
+            _ = s.checkAdmission(&.{1}, 1, true, 0, &bill);
+            return bill.chunk;
+        }
+    }.of;
+
+    var sched = try qb.Scheduler.init(std.testing.allocator, .{
+        .max_batch_size = 16,
+        .total_kv_pages = 16,
+        .page_size = 8,
+        .bytes_per_page = 1024,
+        .max_prefill_chunk_tokens = 16_384,
+        .interleave_prefill_chunk_tokens = 2048,
+        .interleave_min_pause_ms = 150,
+        .interleave_max_pause_ms = 1000,
+        .state_kinds = .attention_only,
+    });
+    defer sched.deinit();
+
+    // 16 active slots: 15 decoding, 1 prefilling, 0 pending -> pause_ms = 150 + 850 * 1 / 16 = 203 ms.
+    try submitMany(&sched, 16);
+    const plan = try sched.planNextStep();
+    for (plan.slice()[0..15]) |item| try sched.commitPrefill(item.slot_handle, item.token_count, 0);
+
+    // Rate such that tokensIn(203 ms) == 3938 -> nearest multiple of 2048 is 4096 (NOT floored 2048).
+    sched.recordStepDuration(.prefill_chunk, 16_384, 844_570_000);
+    try std.testing.expectEqual(@as(u64, 4096), chunkSize(&sched));
+
+    // Exact midpoint (fitting = 3072 = 2048 + 1024) rounds up to 4096 when max_pause permits (max_tokens >= 4096);
+    // below midpoint (3071) rounds down to 2048; rounding up NEVER exceeds tokensIn(interleave_max_pause_ms).
+    var mid = try qb.Scheduler.init(std.testing.allocator, .{
+        .max_batch_size = 2,
+        .total_kv_pages = 2,
+        .page_size = 8,
+        .bytes_per_page = 1024,
+        .max_prefill_chunk_tokens = 16_384,
+        .interleave_prefill_chunk_tokens = 2048,
+        .interleave_min_pause_ms = 500,
+        .interleave_max_pause_ms = 1000,
+        .state_kinds = .attention_only,
+    });
+    defer mid.deinit();
+    try submitMany(&mid, 2);
+    const mp = try mid.planNextStep();
+    try mid.commitPrefill(mp.items[0].slot_handle, mp.items[0].token_count, 0);
+    // 1 prefill + 1 decode -> pause = 750 ms; at 4095 tok/s -> fitting = 3071, max_tokens(1000ms) = 4095 -> rounds down to 2048.
+    mid.recordStepDuration(.prefill_chunk, 4095, 1_000_000_000);
+    try std.testing.expectEqual(@as(u64, 2048), chunkSize(&mid));
+
+    var mid_up = try qb.Scheduler.init(std.testing.allocator, .{
+        .max_batch_size = 2,
+        .total_kv_pages = 2,
+        .page_size = 8,
+        .bytes_per_page = 1024,
+        .max_prefill_chunk_tokens = 16_384,
+        .interleave_prefill_chunk_tokens = 2048,
+        .interleave_min_pause_ms = 500,
+        .interleave_max_pause_ms = 1000,
+        .state_kinds = .attention_only,
+    });
+    defer mid_up.deinit();
+    try submitMany(&mid_up, 2);
+    const mup = try mid_up.planNextStep();
+    try mid_up.commitPrefill(mup.items[0].slot_handle, mup.items[0].token_count, 0);
+    // 1 prefill + 1 decode -> pause = 750 ms; at 4096 tok/s -> fitting = 3072, max_tokens(1000ms) = 4096 -> rounds up to 4096.
+    mid_up.recordStepDuration(.prefill_chunk, 4096, 1_000_000_000);
+    try std.testing.expectEqual(@as(u64, 4096), chunkSize(&mid_up));
+
+    // Just above a half piece where rounding up would pass interleave_max_pause_ms: MUST take the floor.
+    // Example: max_pause_ms = 500, 16384 tokens / 920 ms -> tokensIn(500ms) = 8904.
+    // Even if fitting = 9300 (above midpoint 9216 = 8192 + 1024) or fitting = 3600 with max_tokens = 3800 (< 4096),
+    // rounding up to 4096 would exceed max_tokens, so promptPiece takes the floor (2048).
+    var cap_floor = try qb.Scheduler.init(std.testing.allocator, .{
+        .max_batch_size = 2,
+        .total_kv_pages = 2,
+        .page_size = 8,
+        .bytes_per_page = 1024,
+        .max_prefill_chunk_tokens = 16_384,
+        .interleave_prefill_chunk_tokens = 2048,
+        .interleave_min_pause_ms = 500,
+        .interleave_max_pause_ms = 500,
+        .state_kinds = .attention_only,
+    });
+    defer cap_floor.deinit();
+    try submitMany(&cap_floor, 2);
+    const cfp = try cap_floor.planNextStep();
+    try cap_floor.commitPrefill(cfp.items[0].slot_handle, cfp.items[0].token_count, 0);
+    // Record 18,600 tokens / 1000 ms -> tokensIn(500ms) = 9300 (rem = 1108 >= 1024, up = 10240 > 9300) -> MUST floor to 8192!
+    cap_floor.recordStepDuration(.prefill_chunk, 18_600, 1_000_000_000);
+    try std.testing.expectEqual(@as(u64, 8192), chunkSize(&cap_floor));
+
+    // Also verify 3600 tokens at max_pause_ms = 500 (up = 4096 > 3600) floors to 2048 rather than exceeding 500 ms.
+    var cap_small = try qb.Scheduler.init(std.testing.allocator, .{
+        .max_batch_size = 2,
+        .total_kv_pages = 2,
+        .page_size = 8,
+        .bytes_per_page = 1024,
+        .max_prefill_chunk_tokens = 16_384,
+        .interleave_prefill_chunk_tokens = 2048,
+        .interleave_min_pause_ms = 500,
+        .interleave_max_pause_ms = 500,
+        .state_kinds = .attention_only,
+    });
+    defer cap_small.deinit();
+    try submitMany(&cap_small, 2);
+    const csp = try cap_small.planNextStep();
+    try cap_small.commitPrefill(csp.items[0].slot_handle, csp.items[0].token_count, 0);
+    cap_small.recordStepDuration(.prefill_chunk, 7200, 1_000_000_000);
+    try std.testing.expectEqual(@as(u64, 2048), chunkSize(&cap_small));
 }

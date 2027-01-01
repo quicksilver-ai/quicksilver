@@ -398,10 +398,10 @@ pub const rows = [_]Row{
                 .remover = "none: in-process OS worker threads",
             },
             .{
-                .site = .{ .path = "src/backend/cuda.zig", .decl = "Completer.start" },
+                .site = .{ .path = "src/backend/completer.zig", .decl = "Completer.start" },
                 .name = "spawn",
                 .count = 1,
-                .reason = "std.Thread.spawn for the completion thread of one CUDA stream (#309), not a child process",
+                .reason = "std.Thread.spawn for the completion thread of one CUDA or RDNA stream (#309, #2099), not a child process",
                 .remover = "none: in-process OS worker thread",
             },
         },

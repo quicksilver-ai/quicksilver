@@ -1039,8 +1039,10 @@ pub fn resolveDepEntrypointPtrWithSource(
 
 /// Single owner for build-command resolution across `qpk install` and `qpk build` / `qpk run build` (#1274):
 /// - `.install`: preserves canonical `#786` consumer/package entrypoint precedence, resolving
-///   each `BuildSpec` for `target_os`, and never executes a third-party package's `scripts.build`
-///   or implicit `build.zig`.
+///   each `BuildSpec` for `target_os`. Without an entrypoint and a `build:` of the consumer, a package
+///   that brings commands (`bin:`) is built with its `scripts.build` (#2380). It never runs another
+///   script, the `scripts.build` of a package without commands, or an implicit `build.zig`.
+///   A dependency with `source_only` wants the files as they are, so only its own `build:` counts.
 /// - `.local`: `entrypoints.<ep>.build` -> `entrypoints.default.build` -> `scripts.build` ->
 ///   implicit `["zig", "build"]` when `has_build_zig` is true.
 pub fn resolveBuildCommand(input: BuildResolveInput) ?BuildCommandView {
@@ -1050,8 +1052,14 @@ pub fn resolveBuildCommand(input: BuildResolveInput) ?BuildCommandView {
                 if (dep.build_cmd) |*bc| bc.resolveForOs(input.target_os) else null
             else
                 null;
-            const resolved = resolveDepEntrypointPtrWithSource(input.dep, input.pkg, input.endpoint) orelse
-                return dep_cmd;
+            const only_source = if (input.dep) |dep| dep.source_only else false;
+            const pkg_opt = if (only_source) null else input.pkg;
+            const resolved = resolveDepEntrypointPtrWithSource(input.dep, pkg_opt, input.endpoint) orelse {
+                if (dep_cmd != null) return dep_cmd;
+                const pkg = pkg_opt orelse return null;
+                if (pkg.bin.count() == 0 or pkg.entrypoints.count() > 0) return null;
+                return if (pkg.build_script) |*bs| bs.resolveForOs(input.target_os) else null;
+            };
             const ep_cmd: ?BuildCommandView = if (resolved.spec.build) |*b| b.resolveForOs(input.target_os) else null;
             return switch (resolved.source) {
                 .consumer_specific, .package_specific, .consumer_default => ep_cmd orelse dep_cmd,
@@ -1867,6 +1875,66 @@ pub fn formatHumanSizeAlloc(a: Allocator, bytes: u64) Allocator.Error![]u8 {
         }
     }
     return std.fmt.allocPrint(a, "{d} B", .{bytes});
+}
+
+fn parseAsciiU64(digits: []const u8) ?u64 {
+    if (digits.len == 0) return null;
+    var acc: u128 = 0;
+    for (digits) |c| {
+        if (!std.ascii.isDigit(c)) return null;
+        acc = acc * 10 + (c - '0');
+        if (acc > std.math.maxInt(u64)) return null;
+    }
+    return @intCast(acc);
+}
+
+/// Parses a human-readable size display (such as `"24 GiB"`, `"36.8 GB"`, `"512 MiB"`, `"100 B"`)
+/// into bytes. Returns `null` if the string is not a recognized positive size or overflows `u64`.
+pub fn parseHumanSizeBytes(raw: []const u8) ?u64 {
+    const s = std.mem.trim(u8, raw, " \t");
+    if (s.len == 0) return null;
+    var i: usize = 0;
+    while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {}
+    if (i == 0) return null;
+    const whole = parseAsciiU64(s[0..i]) orelse return null;
+    var frac_num: u64 = 0;
+    var frac_den: u64 = 1;
+    if (i < s.len and s[i] == '.') {
+        i += 1;
+        const frac_start = i;
+        while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {}
+        const frac_len = i - frac_start;
+        if (frac_len == 0 or frac_len > 9) return null;
+        frac_num = parseAsciiU64(s[frac_start..i]) orelse return null;
+        var k: usize = 0;
+        while (k < frac_len) : (k += 1) frac_den *= 10;
+    }
+    const unit = std.mem.trim(u8, s[i..], " \t");
+    const scale: u64 = if (unit.len == 0 or std.ascii.eqlIgnoreCase(unit, "B"))
+        1
+    else if (std.ascii.eqlIgnoreCase(unit, "KiB"))
+        1024
+    else if (std.ascii.eqlIgnoreCase(unit, "MiB"))
+        1024 * 1024
+    else if (std.ascii.eqlIgnoreCase(unit, "GiB"))
+        1024 * 1024 * 1024
+    else if (std.ascii.eqlIgnoreCase(unit, "TiB"))
+        1024 * 1024 * 1024 * 1024
+    else if (std.ascii.eqlIgnoreCase(unit, "KB"))
+        1000
+    else if (std.ascii.eqlIgnoreCase(unit, "MB"))
+        1000 * 1000
+    else if (std.ascii.eqlIgnoreCase(unit, "GB"))
+        1000 * 1000 * 1000
+    else if (std.ascii.eqlIgnoreCase(unit, "TB"))
+        1000 * 1000 * 1000 * 1000
+    else
+        return null;
+    const whole_bytes: u128 = @as(u128, whole) * @as(u128, scale);
+    const frac_bytes: u128 = (@as(u128, frac_num) * @as(u128, scale) + @as(u128, frac_den) / 2) / @as(u128, frac_den);
+    const total: u128 = whole_bytes + frac_bytes;
+    if (total == 0 or total > std.math.maxInt(u64)) return null;
+    return @intCast(total);
 }
 
 fn isValidSizeDisplay(s: []const u8) bool {
@@ -3086,7 +3154,7 @@ fn isBackendFilesSection(section: []const u8) bool {
     return false;
 }
 
-/// The one list of the sections in `scripts/qpk-paths.tsv`. The build of qpk refuses a table with
+/// The one list of the sections in `packages/quickpack/qpk-paths.tsv`. The build of qpk refuses a table with
 /// any other section; the shell scripts read only the sections that they use.
 pub fn isKnownQpkPathsSection(section: []const u8) bool {
     if (isBackendFilesSection(section)) return true;
@@ -3143,7 +3211,7 @@ fn validateQpkPathsSectionCount(raw: []const u8, section: []const u8) ?usize {
     return count;
 }
 
-/// Validates one section of `scripts/qpk-paths.tsv` (`section<TAB>path` rows):
+/// Validates one section of `packages/quickpack/qpk-paths.tsv` (`section<TAB>path` rows):
 /// rejects malformed lines, unknown sections, unsafe paths, unsorted/duplicate entries,
 /// strictly nested entries, `packages/quickpack` inside backend `*_files` sections, and empty sections.
 pub fn validateQpkPathsSection(raw: []const u8, section: []const u8) error{InvalidQpkPaths}!usize {
@@ -3153,11 +3221,11 @@ pub fn validateQpkPathsSection(raw: []const u8, section: []const u8) error{Inval
 fn parseQpkPathsSectionComptime(comptime raw: []const u8, comptime section: []const u8) [
     blk: {
         @setEvalBranchQuota(1_000_000);
-        break :blk validateQpkPathsSectionCount(raw, section) orelse @compileError("invalid scripts/qpk-paths.tsv section: " ++ section);
+        break :blk validateQpkPathsSectionCount(raw, section) orelse @compileError("invalid packages/quickpack/qpk-paths.tsv section: " ++ section);
     }
 ][]const u8 {
     @setEvalBranchQuota(1_000_000);
-    const n = validateQpkPathsSectionCount(raw, section) orelse @compileError("invalid scripts/qpk-paths.tsv section: " ++ section);
+    const n = validateQpkPathsSectionCount(raw, section) orelse @compileError("invalid packages/quickpack/qpk-paths.tsv section: " ++ section);
     var out: [n][]const u8 = undefined;
     var idx: usize = 0;
     var it = std.mem.splitScalar(u8, raw, '\n');
@@ -3172,7 +3240,9 @@ fn parseQpkPathsSectionComptime(comptime raw: []const u8, comptime section: []co
     return out;
 }
 
-pub const QPK_PATHS_FILE = "scripts/qpk-paths.tsv";
+pub const QPK_PATHS_FILE = "packages/quickpack/qpk-paths.tsv";
+/// The places of this table in the commits of the repository, the current one first. Commits up to qpk 0.7.2 have it in `scripts/`.
+pub const QPK_PATHS_PLACES = [_][]const u8{ QPK_PATHS_FILE, "scripts/qpk-paths.tsv" };
 
 pub fn freePathList(a: Allocator, paths: [][]u8) void {
     for (paths) |p| a.free(p);
@@ -3247,7 +3317,7 @@ test "error-path: sectionPathsAlloc" {
 /// Minimal repository file subsets required to build each modular backend plugin from source
 /// (`zig build quick<backend> -Doptimize=ReleaseFast`) without importing unrelated packages
 /// or the root `quickpack.yaml`.
-/// Single owner: `scripts/qpk-paths.tsv` (generated by
+/// Single owner: `packages/quickpack/qpk-paths.tsv` (generated by
 /// `zig build qpk-paths-gen -Dtarget=aarch64-macos -Dprecompile-metal=true -Doptimize=ReleaseFast`).
 pub const metal_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "metal_files");
 pub const cuda_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "cuda_files");

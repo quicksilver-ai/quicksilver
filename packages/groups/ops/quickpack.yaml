@@ -14,11 +14,23 @@ endpoints:
 scripts:
   test: zig build quickgroup-ops-test
 
+libs:
+  qsenv:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/qsenv
+    version: "^0.1.0"
+
 dependencies:
   mlx-stock-metal:
     source: github
     repo: quicksilver-ai/quicksilver
     subdir: packages/mlx_stock_metal
+    version: "^0.1.0"
+  op_contract:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/op_contract
     version: "^0.1.0"
   quickgroup-common:
     source: github

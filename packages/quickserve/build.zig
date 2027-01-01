@@ -20,7 +20,7 @@ pub fn build(b: *std.Build) void {
     const adapter_dir = b.option(
         []const u8,
         "quicktok-mlx-serve-dir",
-        "Path to materialized mlx_serve_text adapter directory",
+        "Path to materialized mlx_serve_text adapter directory, absolute or relative to packages/quicktok",
     ) orelse quicktok_build.INSTALLED_DIR;
 
     const test_step = b.step("test", "Run headless CPU unit and loopback HTTP tests for quickserve");
@@ -28,8 +28,11 @@ pub fn build(b: *std.Build) void {
     const qt_test_step = b.step("quicktok-test", "Run quickserve HTTP tests backed by pure-Zig quicktok");
     const qt_tsan_step = b.step("quicktok-tsan-test", "Run quickserve HTTP tests backed by pure-Zig quicktok under ThreadSanitizer");
 
-    var adapter_err: []const u8 = quicktok_build.MISSING_ADAPTER_MSG;
-    const mlx_serve_mod = quicktok_build.createMlxServeTextModule(b, adapter_dir, "../quicktok/quickpack.lock", target, optimize, false, &adapter_err) orelse {
+    const qt_dep = b.dependency("quicktok", .{ .target = target, .optimize = optimize, .@"quicktok-mlx-serve-dir" = adapter_dir });
+    const qt_mod = qt_dep.builder.modules.get("quicktok") orelse {
+        // quicktok has no module without the tokenizer code. Ask it for the reason, in its own folder.
+        var adapter_err: []const u8 = quicktok_build.MISSING_ADAPTER_MSG;
+        _ = quicktok_build.createMlxServeTextModule(qt_dep.builder, adapter_dir, "quickpack.lock", target, optimize, null, &adapter_err);
         const fail = b.addFail(adapter_err);
         b.getInstallStep().dependOn(&fail.step);
         test_step.dependOn(&fail.step);
@@ -38,77 +41,28 @@ pub fn build(b: *std.Build) void {
         qt_tsan_step.dependOn(&fail.step);
         return;
     };
-    const mlx_serve_tsan_mod = quicktok_build.createMlxServeTextModule(b, adapter_dir, "../quicktok/quickpack.lock", target, optimize, true, null).?;
 
     const fsopen_dep = b.dependency("fsopen", .{ .target = target, .optimize = optimize });
     const qsyaml_dep = b.dependency("qsyaml", .{ .target = target, .optimize = optimize });
     const qsenv_dep = b.dependency("qsenv", .{ .target = target, .optimize = optimize });
     const qsgate_dep = b.dependency("qsgate", .{ .target = target, .optimize = optimize });
-    const qslifecycle_dep = b.dependency("qslifecycle", .{ .target = target, .optimize = optimize });
-    const quickcache_dep = b.dependency("quickcache", .{ .target = target, .optimize = optimize });
     const qdev_dep = b.dependency("quickdevice", .{ .target = target, .optimize = optimize });
+    const qe_dep = b.dependency("quickengine", .{ .target = target, .optimize = optimize });
     const qpk_dep = b.dependency("quickpack", .{ .target = target, .optimize = optimize });
-    const quickplan_dep = b.dependency("quickplan", .{ .target = target, .optimize = optimize });
+    const qst_dep = b.dependency("quickstream", .{ .target = target, .optimize = optimize });
     const qterm_dep = b.dependency("quickterm", .{ .target = target, .optimize = optimize });
 
     const fsopen_mod = fsopen_dep.module("fsopen");
     const plugin_boundary_mod = fsopen_dep.module("plugin_boundary");
     const qsyaml_mod = qsyaml_dep.module("qsyaml");
     const qsenv_mod = qsenv_dep.module("qsenv");
-    const qslifecycle_mod = qslifecycle_dep.module("qslifecycle");
-    const quickcache_mod = quickcache_dep.module("quickcache");
     const qdev_mod = qdev_dep.module("quickdevice");
+    const qe_mod = qe_dep.module("quickengine");
     const qpl_mod = qpk_dep.module("quickpack_lookup");
-    const quickplan_mod = quickplan_dep.module("quickplan");
+    const qst_mod = qst_dep.module("quickstream");
     const qterm_mod = qterm_dep.module("quickterm");
 
-    const builtin_recipes_mod = quickdevice_build.addBuiltinRecipesModule(b, "../../recipes", target, optimize);
-
-    const qe_mod = b.createModule(.{
-        .root_source_file = b.path("../quickengine/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "fsopen", .module = fsopen_mod },
-            .{ .name = "plugin_boundary", .module = plugin_boundary_mod },
-            .{ .name = "qslifecycle", .module = qslifecycle_mod },
-            .{ .name = "qsyaml", .module = qsyaml_mod },
-            .{ .name = "quickplan", .module = quickplan_mod },
-            .{ .name = "quickcache", .module = quickcache_mod },
-        },
-    });
-    const qst_mod = b.createModule(.{
-        .root_source_file = b.path("../quickstream/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "fsopen", .module = fsopen_mod },
-        },
-    });
-    const qf_mod = b.createModule(.{
-        .root_source_file = b.path("../quickformats/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "fsopen", .module = fsopen_mod },
-            .{ .name = "qsyaml", .module = qsyaml_mod },
-        },
-    });
-    const qt_mod = b.createModule(.{
-        .root_source_file = b.path("../quicktok/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "fsopen", .module = fsopen_mod },
-            .{ .name = "qsyaml", .module = qsyaml_mod },
-            .{ .name = "quickformats", .module = qf_mod },
-            .{ .name = "mlx_serve_text", .module = mlx_serve_mod },
-        },
-    });
+    const builtin_recipes_mod = quickdevice_build.addBuiltinRecipesModule(b, "recipes", target, optimize);
 
     const qs_serve_mod = b.addModule("quickserve", .{
         .root_source_file = b.path("src/root.zig"),
@@ -200,67 +154,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
     test_step.dependOn(&b.addRunArtifact(suite_tests).step);
 
-    // Leaf dependencies (`fsopen`, `qslifecycle`, `qsyaml`, `qsenv`, `quickdevice`,
-    // `quickpack_lookup`, `quickterm`) leave `sanitize_thread = null` so they inherit
-    // TSan from the TSan test roots without duplicating `fsopen.zig` across two modules.
-    const tsan_qe_mod = b.createModule(.{
-        .root_source_file = b.path("../quickengine/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .sanitize_thread = true,
-        .imports = &.{
-            .{ .name = "fsopen", .module = fsopen_mod },
-            .{ .name = "plugin_boundary", .module = plugin_boundary_mod },
-            .{ .name = "qslifecycle", .module = qslifecycle_mod },
-            .{ .name = "qsyaml", .module = qsyaml_mod },
-            .{ .name = "quickplan", .module = quickplan_mod },
-            .{ .name = "quickcache", .module = quickcache_mod },
-        },
-    });
-    const tsan_qst_mod = b.createModule(.{
-        .root_source_file = b.path("../quickstream/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .sanitize_thread = true,
-        .imports = &.{
-            .{ .name = "fsopen", .module = fsopen_mod },
-        },
-    });
-    const tsan_qt_mod = b.createModule(.{
-        .root_source_file = b.path("../quicktok/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .sanitize_thread = true,
-        .imports = &.{
-            .{ .name = "fsopen", .module = fsopen_mod },
-            .{ .name = "qsyaml", .module = qsyaml_mod },
-            .{ .name = "quickformats", .module = qf_mod },
-            .{ .name = "mlx_serve_text", .module = mlx_serve_tsan_mod },
-        },
-    });
-    const tsan_serve_mod = b.createModule(.{
-        .root_source_file = b.path("src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .sanitize_thread = true,
-        .imports = &.{
-            .{ .name = "fsopen", .module = fsopen_mod },
-            .{ .name = "plugin_boundary", .module = plugin_boundary_mod },
-            .{ .name = "qsyaml", .module = qsyaml_mod },
-            .{ .name = "qsenv", .module = qsenv_mod },
-            .{ .name = "quickengine", .module = tsan_qe_mod },
-            .{ .name = "quickstream", .module = tsan_qst_mod },
-            .{ .name = "quicktok", .module = tsan_qt_mod },
-            .{ .name = "quickdevice", .module = qdev_mod },
-            .{ .name = "quickpack_lookup", .module = qpl_mod },
-            .{ .name = "quickterm", .module = qterm_mod },
-            .{ .name = "builtin_recipes", .module = builtin_recipes_mod },
-        },
-    });
+    // Every other module leaves `sanitize_thread` unset and takes it from the root of the test, so the suites under
+    // ThreadSanitizer use the same modules, and no file belongs to two of them.
     const tsan_suite_mod = b.createModule(.{
         .root_source_file = b.path("src/tests.zig"),
         .target = target,
@@ -268,10 +163,10 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .sanitize_thread = true,
         .imports = &.{
-            .{ .name = "quickserve", .module = tsan_serve_mod },
-            .{ .name = "quickengine", .module = tsan_qe_mod },
-            .{ .name = "quickstream", .module = tsan_qst_mod },
-            .{ .name = "quicktok", .module = tsan_qt_mod },
+            .{ .name = "quickserve", .module = qs_serve_mod },
+            .{ .name = "quickengine", .module = qe_mod },
+            .{ .name = "quickstream", .module = qst_mod },
+            .{ .name = "quicktok", .module = qt_mod },
             .{ .name = "quickdevice", .module = qdev_mod },
             .{ .name = "quickpack_lookup", .module = qpl_mod },
             .{ .name = "quickterm", .module = qterm_mod },
@@ -312,9 +207,9 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .sanitize_thread = true,
         .imports = &.{
-            .{ .name = "quickserve", .module = tsan_serve_mod },
-            .{ .name = "quickengine", .module = tsan_qe_mod },
-            .{ .name = "quicktok", .module = tsan_qt_mod },
+            .{ .name = "quickserve", .module = qs_serve_mod },
+            .{ .name = "quickengine", .module = qe_mod },
+            .{ .name = "quicktok", .module = qt_mod },
         },
     });
     const qt_tsan_tests = b.addTest(.{

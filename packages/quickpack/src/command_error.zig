@@ -364,7 +364,7 @@ const rows = [_]Row{
     // Trust, scans and builds.
     .{
         .names = &.{"SecurityScanFailed"},
-        .what = "a package was refused, because of code that looks dangerous or files that it must not have",
+        .what = "a package was refused, because it has files that it must not have",
         .tip = "read them before you install or publish it",
     },
     .{
@@ -622,6 +622,11 @@ const rows = [_]Row{
         .names = &.{"NotStandalone"},
         .what = "the package needs files outside its own folder, so nobody could install it alone",
         .tip = "move them into the folder, or declare the package that has them",
+    },
+    .{
+        .names = &.{"DependencyNotReady"},
+        .what = "the package needs another one of its repository that nobody could install as it is",
+        .tip = "correct its version, the range or `publish:`, or publish that one first",
     },
     .{
         .names = &.{"ConfirmationRequired"},

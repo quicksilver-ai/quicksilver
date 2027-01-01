@@ -10,6 +10,8 @@ metal_files	packages/backends/quickmetal
 metal_files	packages/fsopen
 metal_files	packages/groups
 metal_files	packages/mlx_stock_metal
+metal_files	packages/op_contract
+metal_files	packages/qs_nonfinite
 metal_files	packages/qsenv
 metal_files	packages/qsgate
 metal_files	packages/qslifecycle
@@ -36,6 +38,8 @@ cuda_files	packages/backends/quickcuda
 cuda_files	packages/fsopen
 cuda_files	packages/groups
 cuda_files	packages/mlx_stock_metal
+cuda_files	packages/op_contract
+cuda_files	packages/qs_nonfinite
 cuda_files	packages/qsenv
 cuda_files	packages/qsgate
 cuda_files	packages/qslifecycle
@@ -62,6 +66,8 @@ rdna4_files	packages/backends/quickrdna4
 rdna4_files	packages/fsopen
 rdna4_files	packages/groups
 rdna4_files	packages/mlx_stock_metal
+rdna4_files	packages/op_contract
+rdna4_files	packages/qs_nonfinite
 rdna4_files	packages/qsenv
 rdna4_files	packages/qsgate
 rdna4_files	packages/qslifecycle
@@ -88,6 +94,8 @@ hip_files	packages/backends/quickhip
 hip_files	packages/fsopen
 hip_files	packages/groups
 hip_files	packages/mlx_stock_metal
+hip_files	packages/op_contract
+hip_files	packages/qs_nonfinite
 hip_files	packages/qsenv
 hip_files	packages/qsgate
 hip_files	packages/qslifecycle
@@ -124,7 +132,6 @@ qpk_archive	packages/quickdevice
 qpk_archive	packages/quickpack
 qpk_archive	packages/quickterm
 qpk_archive	scripts/install-qpk.sh
-qpk_archive	scripts/qpk-paths.tsv
 quickdevice_files	LICENSE
 quickdevice_files	THIRD-PARTY-MLX.txt
 quickdevice_files	packages/fsopen
@@ -145,6 +152,7 @@ qsrv_files	packages/quickengine
 qsrv_files	packages/quickformats
 qsrv_files	packages/quickpack/build.zig
 qsrv_files	packages/quickpack/build.zig.zon
+qsrv_files	packages/quickpack/qpk-paths.tsv
 qsrv_files	packages/quickpack/quickpack.yaml
 qsrv_files	packages/quickpack/release-keys.pub
 qsrv_files	packages/quickpack/src/adapter.zig
@@ -173,5 +181,3 @@ qsrv_files	packages/quickserve
 qsrv_files	packages/quickstream
 qsrv_files	packages/quickterm
 qsrv_files	packages/quicktok
-qsrv_files	recipes
-qsrv_files	scripts/qpk-paths.tsv

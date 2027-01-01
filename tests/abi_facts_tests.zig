@@ -203,6 +203,14 @@ test "package versions agree with quickpack.yaml" {
             .source = .{ .exempt = "verbatim Stock MLX 0.33.0 Metal preamble package pinned by MANIFEST.sha256; no Zig/C package semver constant" },
         },
         .{
+            .manifest_rel = "packages/op_contract/quickpack.yaml",
+            .source = .{ .exempt = "no package semver constant in code" },
+        },
+        .{
+            .manifest_rel = "packages/qs_nonfinite/quickpack.yaml",
+            .source = .{ .exempt = "no package semver constant in code" },
+        },
+        .{
             .manifest_rel = "packages/quicktok/quickpack.yaml",
             .source = .{ .exempt = "pure-Zig tokenizer/template host package declaring pinned mlx_serve_text vendor adapter; no Zig/C package semver constant" },
         },
@@ -235,6 +243,13 @@ test "package versions agree with quickpack.yaml" {
             .manifest_rel = "packages/quickdevice/quickpack.yaml",
             .source = .{ .version_module = .{ .label = "quickdevice", .version = quickdevice_version.VERSION } },
         },
+        .{ .manifest_rel = "packages/fsopen/quickpack.yaml", .source = .{ .exempt = "no package semver constant in code" } },
+        .{ .manifest_rel = "packages/qsenv/quickpack.yaml", .source = .{ .exempt = "no package semver constant in code" } },
+        .{ .manifest_rel = "packages/qsgate/quickpack.yaml", .source = .{ .exempt = "no package semver constant in code" } },
+        .{ .manifest_rel = "packages/qslifecycle/quickpack.yaml", .source = .{ .exempt = "no package semver constant in code" } },
+        .{ .manifest_rel = "packages/qsyaml/quickpack.yaml", .source = .{ .exempt = "no package semver constant in code" } },
+        .{ .manifest_rel = "packages/quickcache/quickpack.yaml", .source = .{ .exempt = "no package semver constant in code" } },
+        .{ .manifest_rel = "packages/quickplan/quickpack.yaml", .source = .{ .exempt = "no package semver constant in code" } },
         .{ .manifest_rel = "packages/quickdraft/quickpack.yaml", .source = .quickdraft_live },
         .{
             .manifest_rel = "packages/quickengine/quickpack.yaml",

@@ -909,5 +909,85 @@ else
   fail "T15d valid standalone build" "rc=$rc_15d out=$out_15d"
 fi
 
+# T16 (#1291): packages that need each other are published from one commit, without a lock.
+# pkg-a builds with pkg-b, and pkg-b with pkg-c.
+R_ONE="$TMP/repo-one-commit"
+make_monorepo "$R_ONE"
+git_f "$R_ONE" remote add origin "https://github.com/quicksilver-ai/quicksilver.git"
+# zig_lib <folder> <name> <version> <root.zig> [<dependency> <path in build.zig.zon>]
+zig_lib() {
+  local dir="$R_ONE/$1" id="${2//-/_}" dep="${5:-}" path="${6:-}" fingerprint import="" entry=""
+  mkdir -p "$dir"
+  # The upper half of a fingerprint is the checksum of the name.
+  fingerprint="$(python3 -c 'import sys, zlib; print(hex(zlib.crc32(sys.argv[1].encode()) << 32 | 0x2ce8f2de))' "$id")"
+  printf '%s\n' "$4" > "$dir/root.zig"
+  if [ -n "$dep" ]; then
+    entry=".${dep//-/_} = .{ .path = \"$path\" },"
+    import="mod.addImport(\"$dep\", b.dependency(\"${dep//-/_}\", .{}).module(\"$dep\"));"
+  fi
+  cat > "$dir/build.zig" <<ZIG
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const mod = b.addModule("$2", .{ .root_source_file = b.path("root.zig"), .target = b.graph.host });
+    $import
+    b.installArtifact(b.addLibrary(.{ .name = "$id", .linkage = .static, .root_module = mod }));
+}
+ZIG
+  cat > "$dir/build.zig.zon" <<ZON
+.{
+    .name = .$id,
+    .version = "$3",
+    .fingerprint = $fingerprint,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{""},
+    .dependencies = .{ $entry },
+}
+ZON
+}
+# manifest_of <folder> <name> <version> <more package fields> [<dependency> <its folder> <range>]
+manifest_of() {
+  {
+    printf 'package:\n  name: %s\n  version: %s\n  license: Apache-2.0\n%s' "$2" "$3" "$4"
+    if [ -n "${5:-}" ]; then
+      printf 'libs:\n  %s:\n    source: github\n    repo: quicksilver-ai/quicksilver\n    subdir: %s\n    version: "%s"\n' "$5" "$6" "$7"
+    fi
+  } > "$R_ONE/$1/quickpack.yaml"
+}
+A=packages/pkg-a B=packages/backends/pkg-b C=packages/pkg-c
+zig_lib "$C" pkg-c 0.3.1 'pub const number: u32 = 40;'
+zig_lib "$B" pkg-b 0.2.0 'pub const number: u32 = @import("pkg-c").number + 1;' pkg-c ../../pkg-c
+zig_lib "$A" pkg-a 0.1.0 'export fn answer() u32 { return @import("pkg-b").number + 1; }' pkg-b ../backends/pkg-b
+cp "$R_ONE/LICENSE" "$R_ONE/$C/LICENSE"
+manifest_of "$C" pkg-c 0.3.1 ""
+manifest_of "$B" pkg-b 0.2.0 "" pkg-c "$C" "^0.3.0"
+manifest_of "$A" pkg-a 0.1.0 "" pkg-b "$B" "^0.2.0"
+git_f "$R_ONE" add -A && git_f "$R_ONE" commit -qm "packages that need each other"
+# The working folder of a neighbour does not count.
+printf 'this is not zig\n' > "$R_ONE/$C/root.zig"
+rc_16=0; out_16="$(cd "$R_ONE" && "$QPK_BIN" publish --check 2>&1)" || rc_16=$?
+if [ "$rc_16" -eq 0 ] && grep -Fq "3 package manifest(s) valid" <<< "$out_16" && assert_zero_tags "T16a" "$R_ONE"; then
+  pass "T16a packages that need each other pass from one commit, without a lock and from its files only"
+else
+  fail "T16a one commit" "rc=$rc_16 out=$out_16"
+fi
+# The same broken file in the commit stops the packages that need it: the build really uses it.
+git_f "$R_ONE" add -A && git_f "$R_ONE" commit -qm "broken pkg-c"
+rc_16=0; out_16="$(cd "$R_ONE" && "$QPK_BIN" publish --check --package pkg-a 2>&1)" || rc_16=$?
+if [ "$rc_16" -ne 0 ] && grep -Fq "pkg-a: isolated standalone 'zig build' failed" <<< "$out_16"; then
+  pass "T16b the test build compiles the neighbours of the commit"
+else
+  fail "T16b broken neighbour" "rc=$rc_16 out=$out_16"
+fi
+git_f "$R_ONE" revert --no-edit HEAD > /dev/null
+
+manifest_of "$B" pkg-b 0.2.0 "" pkg-c "$C" "^0.4.0"
+git_f "$R_ONE" add -A && git_f "$R_ONE" commit -qm "range"
+expect_validation_refused "T16c a neighbour outside the range is refused, also two levels down" "$R_ONE" "pkg-a: 'pkg-b' needs 'pkg-c' ^0.4.0, but this commit has 0.3.1"
+
+manifest_of "$B" pkg-b 0.2.0 "" pkg-c "$C" "^0.3.0"
+manifest_of "$C" pkg-c 0.3.1 $'  publish: false\n'
+git_f "$R_ONE" add -A && git_f "$R_ONE" commit -qm "not public"
+expect_validation_refused "T16d a neighbour with publish: false is refused" "$R_ONE" "pkg-b: 'pkg-b' needs 'pkg-c', but '$C/quickpack.yaml' has publish: false"
+
 echo "tag-qpk-packages tests: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]

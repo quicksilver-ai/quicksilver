@@ -38,6 +38,7 @@ pub const K_DELTA128_CB_HF_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201
 
 // Modern ROCm/plasm 63fd4bb Wave 1B fused prefill recurrent / HC / PLE auxiliary kernels.
 pub const PF_GDN_SCAN_H_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_gdn_scan_h.s");
+pub const PF_GDN_SCAN_H_HF_F32_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_gdn_scan_h_hf_f32.s");
 pub const PF_CONV_C_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_conv_c.s");
 pub const PF_HC_CN_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_hc_cn.s");
 pub const PF_HC_SILU_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_hc_silu.s");
@@ -373,6 +374,8 @@ pub const PF_GDN_SCAN_GFX1201_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/pf_gdn_scan.s");
 pub const PF_GDN_SCAN_HF_GFX1151_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/pf_gdn_scan_hf.s");
+pub const PF_GDN_SCAN_H_HF_F32_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/pf_gdn_scan_h_hf_f32.s");
 pub const PF_GDN_SCAN_HF_GFX1201_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/pf_gdn_scan_hf.s");
 pub const DELTA128_B8_FAST_GFX1151_CONTRACT: hsaco.AsmKernelContract =
@@ -884,6 +887,7 @@ test "quickgroup-rdna-recurrent: manifests, dual-chip contracts (gfx1151 + gfx12
         "kernels/gfx1151/k_delta128_cb.s",
         "kernels/gfx1201/k_delta128_cb.s",
         "kernels/gfx1151/pf_gdn_scan_h.s",
+        "kernels/gfx1151/pf_gdn_scan_h_hf_f32.s",
         "kernels/gfx1151/pf_conv_c.s",
         "kernels/gfx1151/pf_hc_cn.s",
         "kernels/gfx1151/pf_hc_silu.s",
@@ -920,6 +924,9 @@ test "quickgroup-rdna-recurrent: manifests, dual-chip contracts (gfx1151 + gfx12
     try std.testing.expectEqualStrings("pf_gdn_scan_h", PF_GDN_SCAN_H_GFX1151_CONTRACT.entry);
     try std.testing.expectEqual(@as(u32, 41472), PF_GDN_SCAN_H_GFX1151_CONTRACT.lds_bytes);
     try std.testing.expectEqual(@as(u32, 96), PF_GDN_SCAN_H_GFX1151_CONTRACT.kernarg_bytes);
+    try std.testing.expectEqualStrings("pf_gdn_scan_h_hf_f32", PF_GDN_SCAN_H_HF_F32_GFX1151_CONTRACT.entry);
+    try std.testing.expectEqual(@as(u32, 41472), PF_GDN_SCAN_H_HF_F32_GFX1151_CONTRACT.lds_bytes);
+    try std.testing.expectEqual(@as(u32, 96), PF_GDN_SCAN_H_HF_F32_GFX1151_CONTRACT.kernarg_bytes);
     try std.testing.expectEqualStrings("pf_hc_cn", PF_HC_CN_GFX1151_CONTRACT.entry);
     try std.testing.expectEqual(@as(u32, 1024), PF_HC_CN_GFX1151_CONTRACT.lds_bytes);
     try std.testing.expectEqualStrings("pf_conv_c", PF_CONV_C_GFX1201_CONTRACT.entry);
@@ -968,6 +975,7 @@ test "quickgroup-rdna-recurrent: manifests, dual-chip contracts (gfx1151 + gfx12
         .{ .local_path = "kernels/gfx1201/k_hc_norm.s", .bytes = K_HC_NORM_GFX1201_ASM },
         .{ .local_path = "kernels/gfx1201/pf_misc_mtp_pack.s", .bytes = PF_MISC_MTP_PACK_GFX1201_ASM },
         .{ .local_path = "kernels/gfx1151/pf_gdn_scan_hf.s", .bytes = PF_GDN_SCAN_HF_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1151/pf_gdn_scan_h_hf_f32.s", .bytes = PF_GDN_SCAN_H_HF_F32_GFX1151_ASM },
         .{ .local_path = "kernels/gfx1201/pf_gdn_scan_hf.s", .bytes = PF_GDN_SCAN_HF_GFX1201_ASM },
         .{ .local_path = "kernels/gfx1151/k_delta128_cb_hf.s", .bytes = K_DELTA128_CB_HF_GFX1151_ASM },
         .{ .local_path = "kernels/gfx1201/k_delta128_cb_hf.s", .bytes = K_DELTA128_CB_HF_GFX1201_ASM },

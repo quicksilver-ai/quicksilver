@@ -655,15 +655,14 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     else
         b.createModule(math_mode_create);
 
-    const qs_nonfinite_lint_create: std.Build.Module.CreateOptions = .{
-        .root_source_file = b.path("src/metal/nonfinite_lint.zig"),
+    const qs_nonfinite_dep = b.dependency("qs_nonfinite", .{
         .target = opts.target,
         .optimize = opts.optimize,
-    };
-    const qs_nonfinite_lint_mod = if (opts.export_modules)
-        b.addModule("qs_nonfinite_lint", qs_nonfinite_lint_create)
-    else
-        b.createModule(qs_nonfinite_lint_create);
+    });
+    const qs_nonfinite_lint_mod = qs_nonfinite_dep.module("qs_nonfinite_lint");
+    if (opts.export_modules) {
+        b.modules.put(b.allocator, b.dupe("qs_nonfinite_lint"), qs_nonfinite_lint_mod) catch @panic("OOM");
+    }
 
     const metal_units_create: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("packages/quickgroup-catalog/src/metal_units.zig"),
@@ -2918,7 +2917,7 @@ pub fn build(b: *std.Build) void {
     // and for AOT scripts via `zig build qs-kernel-h`.
     const qs_kernel_h_flat: []const u8 = nonfinite_splice.flattenComptime(
         @embedFile("packages/groups/common/include/qs_kernel.h"),
-        @embedFile("src/metal/qs_nonfinite.h"),
+        @embedFile("packages/qs_nonfinite/qs_nonfinite.h"),
     );
     const qs_kernel_h_wf = b.addWriteFiles();
     const qs_kernel_h_lp = qs_kernel_h_wf.add("qs_kernel.h", qs_kernel_h_flat);
@@ -4221,7 +4220,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(quickterm_test_step);
 
     const qsenv_gen_docs_mod = b.createModule(.{
-        .root_source_file = b.path("packages/qsenv/src/gen_docs.zig"),
+        .root_source_file = b.path("tools/qsenv_gen_docs.zig"),
         .target = b.graph.host,
         .optimize = optimize,
         .link_libc = true,
@@ -4509,6 +4508,13 @@ pub fn build(b: *std.Build) void {
             }));
             run_qsrv_kl_eval.has_side_effects = true;
             qs_serve_test_step.dependOn(&run_qsrv_kl_eval.step);
+
+            // Not a part of `test`: no CI machine has the packs.
+            const run_kl_eval_packs = b.addSystemCommand(&.{ "scripts/ci/run-test", "scripts/test-qsrv-kl-eval.py" });
+            run_kl_eval_packs.addArtifactArg(qsrv_exe);
+            run_kl_eval_packs.addArg("--packs");
+            run_kl_eval_packs.has_side_effects = true;
+            b.step("qsrv-kl-eval-packs-test", "Compare two real packs with qsrv kl-eval (KL_TEST_ENGINE, KL_TEST_REF_PACK, KL_TEST_PACK)").dependOn(&run_kl_eval_packs.step);
         }
         test_step.dependOn(qs_serve_test_step);
 
@@ -5074,15 +5080,15 @@ pub fn build(b: *std.Build) void {
         const nonfinite_lint_tests = addQsTest(b, "nonfinite-lint-unit-test", core_host.qs_nonfinite_lint, filters);
         const run_nonfinite_lint_tests = b.addRunArtifact(nonfinite_lint_tests);
 
-        // Host C++14 bit-exact tests for `src/metal/qs_nonfinite.h` under both strict IEEE and aggressive FP flags.
+        // Host C++14 bit-exact tests for `packages/qs_nonfinite/qs_nonfinite.h` under both strict IEEE and aggressive FP flags.
         const nf_host_safe_mod = b.createModule(.{
             .target = b.graph.host,
             .optimize = optimize,
             .link_libcpp = true,
         });
-        nf_host_safe_mod.addIncludePath(b.path("src/metal"));
+        nf_host_safe_mod.addIncludePath(b.path("packages/qs_nonfinite"));
         nf_host_safe_mod.addCSourceFile(.{
-            .file = b.path("src/metal/qs_nonfinite_host_test.cpp"),
+            .file = b.path("packages/qs_nonfinite/qs_nonfinite_host_test.cpp"),
             .flags = &.{ "-std=c++14", "-O2", "-Wall", "-Wextra", "-Werror" },
         });
         const run_nf_host_safe = b.addRunArtifact(b.addExecutable(.{
@@ -5095,9 +5101,9 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .link_libcpp = true,
         });
-        nf_host_fast_mod.addIncludePath(b.path("src/metal"));
+        nf_host_fast_mod.addIncludePath(b.path("packages/qs_nonfinite"));
         nf_host_fast_mod.addCSourceFile(.{
-            .file = b.path("src/metal/qs_nonfinite_host_test.cpp"),
+            .file = b.path("packages/qs_nonfinite/qs_nonfinite_host_test.cpp"),
             .flags = &.{ "-std=c++14", "-O2", "-fno-honor-nans", "-fno-honor-infinities", "-fassociative-math", "-freciprocal-math", "-Wall", "-Wextra", "-Werror" },
         });
         const run_nf_host_fast = b.addRunArtifact(b.addExecutable(.{
@@ -7636,7 +7642,7 @@ pub fn build(b: *std.Build) void {
     }
 }
 
-/// Embeds schema-2 serving recipes under top-level `recipes/<backend>/*.{yaml,yml}`
+/// Embeds schema-2 serving recipes under `packages/quickserve/recipes/<backend>/*.{yaml,yml}`
 /// into a generated Zig module so `qsrv` with `--engine builtin` finds Quicksilver's
 /// own package recipes even when invoked outside a source checkout (#824, #1591).
 fn addBuiltinRecipesModule(
@@ -7644,5 +7650,5 @@ fn addBuiltinRecipesModule(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Module {
-    return quickdevice_build.addBuiltinRecipesModule(b, "recipes", target, optimize);
+    return quickdevice_build.addBuiltinRecipesModule(b, "packages/quickserve/recipes", target, optimize);
 }

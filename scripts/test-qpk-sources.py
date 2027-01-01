@@ -636,9 +636,9 @@ class Inputs(unittest.TestCase):
             return subprocess.run([qpk, "add", f"github:fixture/monorepo//packages/{name}@^0.1.0"], cwd=self.project,
                                   env=env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 
-        refused = add("quickformats")
+        refused = add("quickmlx")
         self.assertNotEqual(refused.returncode, 0)
-        self.assertIn("'quickformats' is an internal package", refused.stderr)
+        self.assertIn("'quickmlx' is an internal package", refused.stderr)
         installed = add("quickserve")
         self.assertEqual(installed.returncode, 0, installed.stderr[-800:])
         for name in ("quickserve", "quicktok", "quickformats"):
@@ -649,7 +649,7 @@ class Inputs(unittest.TestCase):
         source = Path(__file__).resolve().parent.parent
         repo = self.project.parent / "monorepo-no-tags"
         repo.mkdir()
-        archive = subprocess.run(["git", "archive", "HEAD", "LICENSE", "THIRD-PARTY-MLX.txt", "recipes", "packages", "scripts/qpk-paths.tsv"], cwd=source, check=True,
+        archive = subprocess.run(["git", "archive", "HEAD", "LICENSE", "THIRD-PARTY-MLX.txt", "packages"], cwd=source, check=True,
                                  capture_output=True).stdout
         subprocess.run(["tar", "-xf", "-", "-C", repo], input=archive, check=True)
         for manifest in repo.glob("packages/**/quickpack.yaml"):
@@ -694,7 +694,7 @@ class Inputs(unittest.TestCase):
         for module in ("lookup", "program"):
             self.assertTrue((packages / f"quickpack/src/{module}.zig").is_file(), module)
         self.assertFalse((packages / "quickpack/src/scanner.zig").exists())
-        self.assertTrue((packages.parent / "recipes").is_dir(), "quickserve embeds ../../recipes")
+        self.assertTrue((packages / "quickserve/recipes").is_dir(), "quickserve embeds its recipes")
 
         # An install cannot run its build, and says how to build it by hand.
         note = "'quickserve' has no build that an install can run"
@@ -1447,18 +1447,45 @@ sys.exit(rc)
                 self.assertEqual(self.manifest.read_bytes(), before)
                 self.assertFalse((self.project/"quickpack.lock").exists())
 
-    def test_add_without_install_says_kind_is_unknown(self):
-        r = self.call("add", self.git_package("unread", self.declared("  kind: lib\n", "unread")), "--no-install")
-        self.assertIn("--kind", r.stderr)
+    def test_add_without_install_reads_kind(self):
+        """#2380: `add --no-install` wrote each package from git under `kernels:`."""
+        spec = self.git_package("later", self.declared("  kind: lib\n", "later"))
+        self.call("add", spec, "--no-install")
+        added = self.manifest.read_text()
+        self.assertIn("libs:\n  later:\n", added)
+        self.assertFalse((self.project/"quickpack.lock").exists())
+        self.assertEqual([p for p in (self.project/".quickpack").rglob("*") if p.name in ("later", "src.txt")], [])
+        # The wrong section that an older qpk wrote is corrected.
+        self.manifest.write_text(added.replace("libs:\n  later:", "kernels:\n  later:"))
+        self.call("add", spec, "--no-install")
+        text = self.manifest.read_text()
+        self.assertIn("libs:\n  later:\n", text)
+        self.assertNotIn("kernels:\n", text)
+        self.call("lock")
+        self.call("install")
+        self.assert_installed("libs", "later")
+
+    def test_add_without_install_stops_without_a_kind(self):
+        broken = self.git_package("broken", "package: [\n")
+        gone = self.git_package("gone", self.declared("  kind: lib\n", "gone"))
+        shutil.rmtree(self.root/"gone")
+        before = self.manifest.read_bytes()
+        for spec in (broken, gone):
+            with self.subTest(spec=spec):
+                self.assertIn("pass --kind", self.call("add", spec, "--no-install", reject=True).stderr)
+                self.assertEqual(self.manifest.read_bytes(), before)
+        self.call("add", gone, "--no-install", "--kind", "lib")
+        self.assertIn("libs:\n  gone:\n", self.manifest.read_text())
 
     def test_short_name_with_another_folder(self):
-        """The table knows the kind of `quickdevice`, not of another folder; a declared kind stays."""
+        """The table knows the kind of `quickdevice`, not of another folder; `--kind` needs no download."""
         base = self.manifest.read_text()
         add = ("add", "quickdevice", "--subdir", "packages/fsopen", "--name", "part", "--no-install")
-        self.assertIn("its kind is not known", self.call(*add).stderr)
+        self.assertIn("pass --kind", self.call(*add, reject=True).stderr)
+        self.assertEqual(self.manifest.read_text(), base)
         self.manifest.write_text(base+"kernels:\n  part:\n    repo: quicksilver-ai/quicksilver\n"
                                  "    subdir: packages/fsopen\n    rev: old\n    size: 1 KiB   # mine\n")
-        self.assertNotIn("its kind is not known", self.call(*add).stderr)
+        self.call(*add, "--kind", "kernel")
         text = self.manifest.read_text()
         self.assertIn("kernels:\n  part:\n", text)
         self.assertIn("    size: 1 KiB   # mine\n", text)

@@ -416,7 +416,7 @@ def main():
         if r_chk.returncode != 0:
             sys.stderr.write(r_chk.stdout)
             sys.stderr.write(r_chk.stderr)
-            if "SecurityScanFailed" in r_chk.stderr or "LicenseCheckFailed" in r_chk.stderr:
+            if "LicenseCheckFailed" in r_chk.stderr:
                 sys.stderr.write(
                     "\nrehearse-qpk-release: waiver pins in packages/quickpack/quickpack.yaml may be stale.\n"
                     "Run `scripts/prepare-qpk-release.sh --print-waivers` to inspect covered findings and refreshed pins.\n"
@@ -457,7 +457,7 @@ def main():
         if r_pub.returncode != 0:
             sys.stderr.write(r_pub.stdout)
             sys.stderr.write(r_pub.stderr)
-            if "SecurityScanFailed" in r_pub.stderr or "LicenseCheckFailed" in r_pub.stderr:
+            if "LicenseCheckFailed" in r_pub.stderr:
                 sys.stderr.write(
                     "\nrehearse-qpk-release: waiver pins in packages/quickpack/quickpack.yaml may be stale.\n"
                     "Run `scripts/prepare-qpk-release.sh --print-waivers` to inspect covered findings and refreshed pins.\n"

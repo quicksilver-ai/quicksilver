@@ -643,6 +643,7 @@ class Monorepo:
         name, body = self.need(subdir, build).split(":\n", 1)
         self.p.deps["libs"][name.strip()] = body
         self.p.write()
+        self.p.ok("lock")
 
 
 MID_BUILD = "cat ../base/data > marker"
@@ -735,8 +736,9 @@ def builds_in_a_circle(p: Project) -> None:
     repo.package("packages/one", repo.need("packages/two", BUILD))
     repo.package("packages/two", repo.need("packages/one", BUILD))
     repo.release("packages/one", "packages/two")
-    repo.depend("packages/one", BUILD)
-    r = p.run("install")
+    p.deps["libs"]["one"] = repo.need("packages/one", BUILD).split(":\n", 1)[1]
+    p.write()
+    r = p.run("lock")
     assert r.returncode != 0 and "these packages need each other for their builds" in r.stderr, r.stderr[-400:]
 
 
@@ -751,6 +753,60 @@ def nested_packages_in_one_build(p: Project) -> None:
     r = p.run("install")
     assert r.returncode != 0 and "one of these folders holds the other" in r.stderr, r.stderr[-400:]
     assert not p.file("top", "data").exists(), "a failed install left files"
+
+
+def program_from_source(p: Project) -> None:
+    """A package that brings a command is built with its own `scripts.build`, and must then have the program."""
+    dep = p.depend("dep")
+    manifest = dep / "quickpack.yaml"
+    plain = manifest.read_text()
+    script = "scripts:\n  build: mkdir -p out && echo '#!/bin/sh' > out/tool && chmod 755 out/tool\n"
+    manifest.write_text(plain + script)
+    p.ok("install")
+    assert not p.file("dep", "out").exists(), "the script of a package without a command ran"
+    manifest.write_text(plain + "bin:\n  tool: out/tool\n" + script)
+    r = p.run("install")
+    assert r.returncode != 0 and r.stderr.strip().endswith("error: BuildApprovalRequired"), r.stderr[-400:]
+    p.ok("approve", "dep")
+    p.ok("install")
+    assert p.file("dep", "out/tool").exists(), "the program was not built"
+    p.ok("verify")
+    manifest.write_text(plain + "bin:\n  tool: out/other\n" + script)
+    p.ok("approve", "dep")
+    r = p.run("install")
+    assert r.returncode != 0 and r.stderr.strip().endswith("error: BinTargetNotFound"), r.stderr[-400:]
+    assert p.file("dep", "out/tool").exists(), "a failed install changed the project"
+
+
+def source_only_is_not_built(p: Project) -> None:
+    """A package that is only used as source is not built. It is, as soon as one dependency wants it built."""
+    repo = Monorepo(p)
+    repo.package("packages/tool")
+    manifest = repo.dir / "packages/tool/quickpack.yaml"
+    manifest.write_text(manifest.read_text() + "bin:\n  tool: marker\nscripts:\n  build: cp data marker && chmod 755 marker\n")
+    repo.package("packages/top", repo.need("packages/tool") + "    source_only: true\n")
+    repo.package("packages/user", repo.need("packages/tool"))
+    repo.release("packages/tool", "packages/top", "packages/user")
+    repo.depend("packages/top", "cp ../tool/data marker")
+    p.install_built("top")
+    assert not p.file("tool", "marker").exists(), "a package that is only used as source was built"
+    p.ok("verify")
+    p.ok("install", "--frozen")
+
+    repo.depend("packages/user")
+    r = p.run("install")
+    assert r.returncode != 0 and r.stderr.strip().endswith("error: BuildApprovalRequired"), r.stderr[-400:]
+    p.install_built("tool", "top")
+    assert p.file("tool", "marker").exists(), "a package that one dependency wants built was not built"
+    p.ok("verify")
+    p.ok("install", "--frozen")
+
+    del p.deps["libs"]["user"]
+    p.write()
+    p.ok("lock")
+    p.install_built("top")
+    assert not p.file("tool", "marker").exists(), "the build stayed without a dependency that wants it"
+    p.ok("verify")
 
 
 def failed_build_leaves_nothing(p: Project) -> None:
@@ -1409,6 +1465,8 @@ CASES = (
     builds_in_a_circle,
     nested_packages_in_one_build,
     failed_build_leaves_nothing,
+    program_from_source,
+    source_only_is_not_built,
     lock_of_an_older_qpk_stays,
     unusual_lock_of_an_older_qpk_stays,
     rewrite_stays_readable,

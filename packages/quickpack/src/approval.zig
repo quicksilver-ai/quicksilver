@@ -313,6 +313,8 @@ pub const PromptInfo = struct {
     command: manifest.BuildCommandView,
     /// The variables that the adapter sets for the build. The permit covers them.
     env: ?*const std.StringArrayHashMapUnmanaged([]u8) = null,
+    /// Lines of `ScanReport.writeWarnings`.
+    warnings: []const u8 = "",
 };
 
 fn writeEnv(w: *std.Io.Writer, env_opt: ?*const std.StringArrayHashMapUnmanaged([]u8)) !void {
@@ -337,7 +339,7 @@ pub fn describeAlloc(a: Allocator, info: PromptInfo, token: *const [64]u8) Alloc
 fn writeDescription(w: *std.Io.Writer, info: PromptInfo, token: *const [64]u8) !void {
     try w.print("qpk: {f} build {f} ({s})", .{ onScreen(info.name), info.command, token });
     try writeEnv(w, info.env);
-    try w.writeByte('\n');
+    try w.print("{s}\n", .{info.warnings});
 }
 
 /// False without a permit, and for a damaged one: a new approval replaces it.
@@ -385,7 +387,7 @@ pub const Build = struct {
             onScreen(info.name), onScreen(info.section_key), onScreen(info.source_digest[0..@min(info.source_digest.len, 16)]), info.command,
         });
         try writeEnv(w, info.env);
-        try w.print("\n  permit:  {s}\n", .{token[0..16]});
+        try w.print("\n  permit:  {s}{s}\n", .{ token[0..16], info.warnings });
     }
 };
 
@@ -506,14 +508,15 @@ test "error-path: describeAlloc" {
             var env: std.StringArrayHashMapUnmanaged([]u8) = .empty;
             defer env.deinit(a);
             try env.put(a, "MODE", @constCast("fast\r"));
-            const info: PromptInfo = .{ .name = "dep", .section_key = "cpu/linux/x86_64", .source_digest = "abc", .command = .{ .shell = "make\x1b" }, .env = &env };
+            const info: PromptInfo = .{ .name = "dep", .section_key = "cpu/linux/x86_64", .source_digest = "abc", .command = .{ .shell = "make\x1b" }, .env = &env, .warnings = "\n  one place" };
             const text = try describeAlloc(a, info, token);
             defer a.free(text);
-            const want = "qpk: dep build make\\x1b (" ++ @as([64]u8, @splat('a')) ++ ")\n  env:     MODE=fast\\r\n";
+            const want = "qpk: dep build make\\x1b (" ++ @as([64]u8, @splat('a')) ++ ")\n  env:     MODE=fast\\r\n  one place\n";
             try std.testing.expectEqualStrings(want, text);
             const build = try Build.of(a, info, token);
             defer build.deinit(a);
             try std.testing.expect(std.mem.indexOf(u8, build.text, "\n  env:     MODE=fast\\r\n") != null);
+            try std.testing.expect(std.mem.endsWith(u8, build.text, "\n  one place\n"));
         }
     }.body, .{&tok});
     try std.testing.expect(runs >= 2);

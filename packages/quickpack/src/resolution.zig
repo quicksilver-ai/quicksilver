@@ -306,8 +306,10 @@ fn buildInputs(
     var owned_parent_m: ?manifest.Manifest = null;
     defer if (owned_parent_m) |*pm| pm.deinit();
     var dep_opt: ?*const manifest.DepSpec = if (m_opt) |m| m.findDepConst(e.name) else null;
-    if (dep_opt == null) {
+    if (dep_opt == null or dep_opt.?.source_only) {
+        // They all name the same content. Only `source_only` can differ: the package is built if one does not say it.
         for (e.edges.items) |edge| {
+            if (dep_opt) |dep| if (!dep.source_only) break;
             if (manifest.isRootFrom(edge.from)) continue;
             const parent_entry = sec.findEntry(edge.from) orelse continue;
             var opened_parent = try st.openPackage(parent_entry.kind, parent_entry.name);
@@ -340,11 +342,12 @@ fn buildInputs(
                         }
                     }
                 }
-                if (matched_idx) |idx| {
+                if (matched_idx) |idx| if (dep_opt == null or !pm.deps.items[idx].source_only) {
+                    if (owned_parent_m) |*earlier| earlier.deinit();
                     owned_parent_m = pm.*;
                     dep_opt = &owned_parent_m.?.deps.items[idx];
-                    break;
-                }
+                    continue;
+                };
                 pm.deinit();
             }
         }
