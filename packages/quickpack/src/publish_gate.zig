@@ -993,15 +993,23 @@ test "error-path: readCommitDeps" {
         defer locked.deinit();
         neighbours.keepLocked(&locked);
         try std.testing.expectEqual(@as(usize, if (case.pkg_more.len > 0) 1 else 0), locked.deps.items.len);
-
-        const runs = try qsgate.run(struct {
-            fn body(al: Allocator, fd: fsopen.Fd, n: *const Neighbours) !void {
-                var got = try readCommitDeps(al, fd, "pkg", n);
-                got.deinit();
-            }
-        }.body, .{ dir.fd, &neighbours });
-        try std.testing.expect(runs >= 2);
     }
+
+    // The files of the last case are still there.
+    const near_lib = try std.fmt.allocPrint(gpa, lib, .{ "near", "near", "^0.2.0" });
+    defer gpa.free(near_lib);
+    const own = try std.mem.concat(gpa, u8, &.{ "package:\n  name: pkg\n  version: 1.0.0\nlibs:\n", near_lib });
+    defer gpa.free(own);
+    var m = try manifest.Manifest.parseFromYaml(gpa, own);
+    defer m.deinit();
+    const neighbours: Neighbours = .{ .repo = "acme/mono", .pkg_rel = "packages/pkg", .deps = m.deps.items };
+    const runs = try qsgate.run(struct {
+        fn body(al: Allocator, fd: fsopen.Fd, n: *const Neighbours) !void {
+            var got = try readCommitDeps(al, fd, "pkg", n);
+            got.deinit();
+        }
+    }.body, .{ dir.fd, &neighbours });
+    try std.testing.expect(runs >= 2);
 }
 
 /// The licenses that a package of an official repository may declare. MIT is for the parts that come from MLX.
