@@ -23,6 +23,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import shlex
 import shutil
@@ -41,6 +42,7 @@ record, say = t.record, t.say
 
 E4P4, NGRAM, DFLASH2, OQ4E = "Qwen4-35B-A3B-HINT8-E4-P4", "Qwen4-35B-A3B-NGRAM-HINT4", "Qwen4-35B-A3B-Dflash2", "Qwen4-35B-A3B-oQ4e-mtp"
 SMALL = 64 << 20
+BENCH_LIMIT = 1800    # seconds for three runs, each on a fresh server
 
 
 def curl(url, *more):
@@ -139,7 +141,16 @@ class Serve:
         words = ["bench", *options, "--prompts", str(self.prompts), "--json", str(result), "--runs", str(self.out / f"{name}-runs"), "--drafter", drafter]
         say(f"$ qsrv {shlex.join(words)}")
         with log.open("w") as out:
-            rc = subprocess.run([f"{env['HOME']}/.local/bin/qsrv", *words], cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT).returncode
+            bench = subprocess.Popen([f"{env['HOME']}/.local/bin/qsrv", *words], cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                rc = bench.wait(BENCH_LIMIT)
+            except subprocess.TimeoutExpired:
+                rc = f"none after {BENCH_LIMIT} s"
+            finally:
+                # The group, because the server of a run is a child of qsrv bench.
+                if bench.poll() is None:
+                    os.killpg(bench.pid, signal.SIGKILL)
+                    bench.wait()
         text = log.read_text(errors="replace")
         runs = [[cell.strip() for cell in line.strip("| ").split("|")] for line in text.partition("\nRuns:\n")[2].partition("\n\n")[0].splitlines()[2:]]
         valid, texts = [run for run in runs if len(run) > 2 and run[2] == "yes"], {run[-1] for run in runs}

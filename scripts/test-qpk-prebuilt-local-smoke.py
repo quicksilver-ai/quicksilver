@@ -169,10 +169,11 @@ def make_signed_bare_repo(
 
 
 def ask_github(url: str) -> tuple[int, bytes]:
-    """Status and body of GitHub's own answer. No answer counts as 502."""
+    """Status and body of GitHub's own answer. No answer counts as 502. Uses the same token as qpk, if one is set."""
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     got = subprocess.run(
-        ["curl", "-sSL", "--max-time", "300", "-w", "\n%{http_code}", url],
-        stdin=subprocess.DEVNULL,
+        ["curl", "-sSL", "--max-time", "300", "-w", "\n%{http_code}", "-K", "-", url],
+        input=f'header = "Authorization: Bearer {token}"\n'.encode() if token else b"",
         capture_output=True,
     )
     body, _, code = got.stdout.rpartition(b"\n")
@@ -190,6 +191,8 @@ def start_local_release_server(
     `public` maps a repository to GitHub's own list of its releases. With it, the server lists those after the
     staged ones, and asks GitHub for everything that it does not have. Without it, nothing leaves this machine.
     """
+    # GitHub allows 60 API requests an hour without a token, so the same question goes there only once.
+    answers: dict[str, tuple[int, bytes]] = {}
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
@@ -199,7 +202,9 @@ def start_local_release_server(
             if public is None:
                 self._send_json(404, {"message": "Not Found"})
                 return
-            code, body = ask_github(url)
+            code, body = answers.get(url) or ask_github(url)
+            if code == 200 and url.startswith("https://api.github.com/"):
+                answers[url] = code, body
             self.send_response(code)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()

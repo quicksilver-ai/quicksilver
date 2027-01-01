@@ -18,7 +18,8 @@ What differs from the real release:
   - With --mlx-wheels, the MLX wheel comes from this machine, and three addresses in the requirements of omlx differ.
   - It does not test `brew install zeromlx` and `brew audit --online`.
 
-It needs the network, the Command Line Tools, the pinned Zig on PATH, Python 3.11 to 3.13 for omlx, and 50 GB. It
+It needs the network, the Command Line Tools, the pinned Zig on PATH, Python 3.11 to 3.13 for omlx, and 50 GB. Without
+GH_TOKEN, GitHub allows 60 API requests an hour. If they run out, the output says so. It
 loads no model: scripts/test-release-serve.py does that afterwards, with the home folders that this test leaves.
 It writes only into --work and removes nothing. At the end it compares the packages, commands, shell files and
 Homebrew of the real user with their state before. Another program that changes them meanwhile makes that check fail.
@@ -107,6 +108,12 @@ def user_env(home, path):
     """Nothing of the real user's settings, and no Xcode."""
     return {"HOME": str(home), "USER": os.environ.get("USER", "user"), "SHELL": "/bin/zsh", "LANG": "en_US.UTF-8", "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
             "PATH": path, "DEVELOPER_DIR": h.COMMAND_LINE_TOOLS, "GIT_TERMINAL_PROMPT": "0"}
+
+
+def requests_left():
+    """How many API requests GitHub still allows this hour. This question does not count."""
+    code, body = h.ask_github("https://api.github.com/rate_limit")
+    return json.loads(body)["resources"]["core"]["remaining"] if code == 200 else 0
 
 
 def number(version):
@@ -325,7 +332,8 @@ class User:
         for tool in ("zig", "cc", "gcc", "clang", "xcodebuild"):
             (trap / tool).write_text(f'#!/bin/sh\necho "{tool} $*" >> "{self.mark}"\nexit 99\n')
             (trap / tool).chmod(0o755)
-        self.env = c.before({**user_env(self.home, f"{trap}:{SYSTEM_PATH}"), "ZEROMLX_PYTHON": c.args.python})
+        tokens = {name: os.environ[name] for name in ("GH_TOKEN", "GITHUB_TOKEN") if os.environ.get(name)}
+        self.env = c.before({**user_env(self.home, f"{trap}:{SYSTEM_PATH}"), **tokens, "ZEROMLX_PYTHON": c.args.python})
 
     def sh(self, step, command, cwd=None, want=(), forbid=(), fails=False, **env):
         """Runs one command line in a new shell. Every text in `want` must be in its output and none of `forbid`. Returns (ok, output)."""
@@ -523,6 +531,10 @@ def main():
         together(*(lambda name=name, work=work: guarded(name, lambda: work(c)) for name, work in (("new", new_user), ("update", updating_user), ("homebrew", homebrew))))
         ref = c.commits.get("qwen4", f"v{c.version('qwen4')}")
         (args.work / "tested.json").write_text(json.dumps({"qwen4_ref": ref, "versions": {name: c.version(name) for name in PACKAGES}}, indent=2) + "\n")
+        left = requests_left()
+        say(f"GitHub allows {left} more API requests this hour")
+        if left == 0:
+            say("NOTE GitHub refused requests, so a FAIL above can come from that. Run it again later, or set GH_TOKEN")
     after = user_state()
     changed = sorted(p for p in {*before, *after} if before.get(p) != after.get(p))
     record("the real user's packages, commands, shell files and Homebrew are as before", not changed, " ".join(changed[:10]))
