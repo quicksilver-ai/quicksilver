@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+package:
+  name: quickplan
+  version: 0.1.0
+  kind: lib
+  license: Apache-2.0
+  description: "Zig library that adds up the memory of a language model before it loads"
+
+scripts:
+  test: zig build test

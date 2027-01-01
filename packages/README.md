@@ -128,7 +128,7 @@ If you change `.name`, the build stops and prints a new fingerprint. Copy it int
 
 ### Use a package that has no build.zig.zon
 
-quicktok, quickformats, quickllm, quickmlx, quickquant, quickweights and mlx_stock_metal have no `build.zig.zon`. Depend on the whole repository instead and take the module from it. Start from the two files above.
+quickllm, quickmlx, quickquant, quickweights and mlx_stock_metal have no `build.zig.zon`. Depend on the whole repository instead and take the module from it. This also works for quicktok, where the repository finds the tokenizer code. Start from the two files above.
 
 In `build.zig.zon`, replace the `.qsyaml` line with this one:
 
@@ -136,7 +136,7 @@ In `build.zig.zon`, replace the `.qsyaml` line with this one:
 .quicksilver = .{ .path = "../quicksilver" },
 ```
 
-Use this `build.zig`. For another package, replace `quickformats` in both places.
+Use this `build.zig`. For another package, replace `quickweights` in both places.
 
 ```zig
 // build.zig
@@ -153,7 +153,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("main.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "quickformats", .module = quicksilver.module("quickformats") }},
+            .imports = &.{.{ .name = "quickweights", .module = quicksilver.module("quickweights") }},
         }),
     });
     b.installArtifact(exe);
@@ -165,24 +165,20 @@ pub fn build(b: *std.Build) void {
 
 ## How the packages depend on each other
 
-An arrow points to a package that is needed. Solid arrows come from the `build.zig.zon` files. Dotted arrows are packages that the build file includes by path.
+An arrow points to a package that is needed. The arrows come from the `build.zig.zon` files.
 
 ```mermaid
 flowchart LR
     quickserve --> quickpack
     quickserve --> quickdevice
-    quickserve --> qslifecycle
     quickserve --> fsopen
     quickserve --> qsyaml
     quickserve --> qsenv
     quickserve --> qsgate
-    quickserve --> quickcache
     quickserve --> quickterm
-    quickserve --> quickplan
     quickserve --> quicktok
-    quickserve -.-> quickengine
-    quickserve -.-> quickstream
-    quickserve -.-> quickformats
+    quickserve --> quickengine
+    quickserve --> quickstream
     quickpack --> quickdevice
     quickpack --> fsopen
     quickpack --> qsyaml
@@ -206,9 +202,13 @@ flowchart LR
     quickdraft --> quickdevice
     quickdraft --> qslifecycle
     quickstream --> fsopen
-    quicktok -.-> fsopen
-    quicktok -.-> qsyaml
-    quicktok -.-> quickformats
+    quicktok --> fsopen
+    quicktok --> qsyaml
+    quicktok --> qsgate
+    quicktok --> quickformats
+    quickformats --> fsopen
+    quickformats --> qsyaml
+    quickformats --> qsgate
     qsyaml --> qsgate
 ```
 

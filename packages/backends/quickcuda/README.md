@@ -68,4 +68,4 @@ Two operations already have a CUDA kernel: `rmsNorm` in [packages/quickgroup-ops
 
 `zig build cuda-driver-test` checks memory, copies, compilation and kernel runs. It needs an NVIDIA GPU and the CUDA Toolkit on Linux. CI builds and loads the plugin and compiles kernels, but it has no NVIDIA GPU.
 
-It needs the Quicksilver runtime. The recipe [sm86-rtx-3090.yaml](../../../recipes/cuda/sm86-rtx-3090.yaml) matches the RTX 3090.
+It needs the Quicksilver runtime. The recipe [sm86-rtx-3090.yaml](../../quickserve/recipes/cuda/sm86-rtx-3090.yaml) matches the RTX 3090.

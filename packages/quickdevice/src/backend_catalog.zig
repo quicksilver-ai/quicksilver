@@ -91,7 +91,7 @@ pub const Entry = struct {
     legacy_stem: []const u8,
     /// The library that a build of the repository makes, as `backend:<shorthand>` writes it.
     built_library: []const u8,
-    /// Section of `scripts/qpk-paths.tsv` with the paths that a build of this backend reads.
+    /// Section of `packages/quickpack/qpk-paths.tsv` with the paths that a build of this backend reads.
     paths_section: []const u8,
     /// Repo-relative plugin entry source file (`"packages/backends/" ++ lib_name ++ "/src/plugin.zig"`).
     plugin_src: []const u8,
