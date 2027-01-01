@@ -2799,8 +2799,10 @@ const PublishValidation = struct {
     version: ?[]u8 = null,
     package_kind: ?manifest.DepKind = null,
     tag_prefix: ?[]u8 = null,
+    commit_deps: ?publish_gate.CommitDeps = null,
 
     fn deinit(self: *PublishValidation, allocator: std.mem.Allocator) void {
+        if (self.commit_deps) |*deps| deps.deinit();
         allocator.free(self.name);
         if (self.tag) |s| allocator.free(s);
         if (self.version) |v| allocator.free(v);
@@ -2932,6 +2934,14 @@ fn validatePublishPackage(
         return error.NotStandalone;
     };
 
+    // A supplied archive brings the packages of its repository itself.
+    var commit_deps: ?publish_gate.CommitDeps = if (source_archive_path == null) blk: {
+        var commit_tree = try publish_release.openTypedDir(allocator, odb_tree_root, false);
+        defer commit_tree.close();
+        break :blk try publish_gate.readCommitDeps(allocator, commit_tree.fd, m.name, &neighbours);
+    } else null;
+    errdefer if (commit_deps) |*deps| deps.deinit();
+
     const has_build_zig = if (source_archive_path) |arch_path| blk_sa: {
         try publish_release.verifySuppliedSourceArchive(
             allocator,
@@ -3035,17 +3045,20 @@ fn validatePublishPackage(
         );
         pub_entries = sel.entries;
         pub_section_key = sel.section_key;
-        try fetcher.validatePublishLockSection(allocator, &m, &lf, pub_entries);
+        var needs_lock = try manifest.Manifest.parseFromYaml(allocator, mtext);
+        defer needs_lock.deinit();
+        if (commit_deps != null and !neighbours.inLock(pub_entries)) neighbours.keepLocked(&needs_lock);
+        try fetcher.validatePublishLockSection(allocator, &needs_lock, &lf, pub_entries);
         // The same check as for `qpk install --frozen`, on the files of the commit.
-        if (m.deps.items.len > 0) if (sel.section_key) |key| {
+        if (needs_lock.deps.items.len > 0) if (sel.section_key) |key| {
             const sec = lf.findSection(key) orelse return error.NoSectionForBackend;
             const triple: manifest.TargetTriple = .{ .backend = sec.backend, .os = sec.os, .arch = sec.arch };
-            const fm = resolution.checkFingerprintInDir(&lf, &m, triple, null, "qpk publish", pkg_dir_h.fd) catch |err| {
+            const fm = resolution.checkFingerprintInDir(&lf, &needs_lock, triple, null, "qpk publish", pkg_dir_h.fd) catch |err| {
                 if (err == error.ResolutionDrift)
                     std.debug.print("qpk publish: quickpack.yaml changed after quickpack.lock was written; run {f} and commit the lock\n", .{process_scope.here(&.{.{ .id = .lock }})});
                 return err;
             };
-            try resolution.preflightProject(&lf, fm.section, &m, triple, fm.expected, pkg_dir_h.fd);
+            try resolution.preflightProject(&lf, fm.section, &needs_lock, triple, fm.expected, pkg_dir_h.fd);
         };
     }
 
@@ -3175,10 +3188,12 @@ fn validatePublishPackage(
         defer allocator.free(iso_root);
         const iso_home = try activation.temporary(allocator, iso_root);
         defer allocator.free(iso_home);
+        // A package with neighbours keeps its place in the repository, as in the build of an install.
+        const in_place = is_subdir and source_archive_path == null;
         const iso_rel = if (closure_entry) |entry|
             try store.lockInstallPath(allocator, entry.kind, m.name)
         else
-            try allocator.dupe(u8, "pkg");
+            try allocator.dupe(u8, if (in_place) pkg_rel else "pkg");
         defer allocator.free(iso_rel);
         const iso_pkg = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ iso_root, iso_rel });
         defer allocator.free(iso_pkg);
@@ -3200,6 +3215,26 @@ fn validatePublishPackage(
         if (closure_entry != null) {
             try publish_release.completeInstallLayout(allocator, io, iso_root, iso_rel, pkg_rel, m.name, tools.EnvLookup.fromEnvironMap(env_map));
         }
+        // From the files of the commit, never from the working folder.
+        if (in_place) if (commit_deps) |*deps| for (deps.items) |dep| {
+            const from = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ odb_tree_root, dep.folder });
+            defer allocator.free(from);
+            const to = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ iso_root, dep.folder });
+            defer allocator.free(to);
+            var to_parent = try publish_release.openTypedDir(allocator, std.fs.path.dirname(to).?, true);
+            to_parent.close();
+            var cp_dep = try tools.run(allocator, io, .copy_fs, .{
+                .copy_mode = .recursive_no_deref,
+                .copy_src = from,
+                .copy_dst = to,
+                .env_lookup = tools.EnvLookup.fromEnvironMap(env_map),
+            });
+            defer cp_dep.deinit(allocator);
+            if (cp_dep.status != .exited or cp_dep.status.exited != 0) {
+                std.debug.print("qpk publish: {s}: failed to copy '{s}' for the isolated standalone build\n", .{ m.name, dep.folder });
+                return error.NotStandalone;
+            }
+        };
 
         const iso_build_dir = if (unpacked_archive_path != null and pkg_rel.len > 0 and !std.mem.eql(u8, pkg_rel, "."))
             try std.fmt.allocPrint(allocator, "{s}/{s}", .{ iso_pkg, pkg_rel })
@@ -3207,8 +3242,10 @@ fn validatePublishPackage(
             try allocator.dupe(u8, iso_pkg);
         defer allocator.free(iso_build_dir);
 
-        if (pst) |st| {
-            const iso_store = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ iso_build_dir, std.fs.path.basename(st.root_path) });
+        // An install puts packages from elsewhere at the top of the build folder.
+        if (pst) |st| for ([_][]const u8{ iso_build_dir, iso_root }, 0..) |holder, i| {
+            if (i > 0 and !in_place) break;
+            const iso_store = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ holder, std.fs.path.basename(st.root_path) });
             defer allocator.free(iso_store);
             var cp_st = try tools.run(allocator, io, .copy_fs, .{
                 .copy_mode = .recursive_no_deref,
@@ -3221,7 +3258,7 @@ fn validatePublishPackage(
                 std.debug.print("qpk publish: {s}: failed to copy locked store for isolated standalone build\n", .{m.name});
                 return error.NotStandalone;
             }
-        }
+        };
 
         var b_res = tools.run(allocator, io, .zig_build_runtime, .{
             .cwd = .{ .path = iso_build_dir },
@@ -3253,6 +3290,7 @@ fn validatePublishPackage(
         .version = ver_dup,
         .package_kind = m.package_kind,
         .tag_prefix = tp_dup,
+        .commit_deps = commit_deps,
     };
 }
 
@@ -3274,8 +3312,10 @@ const AllPkgEntry = struct {
     package_kind: ?manifest.DepKind = null,
     tag_prefix: ?[]u8 = null,
     skip_existing: bool = false,
+    commit_deps: ?publish_gate.CommitDeps = null,
 
     fn deinit(self: *AllPkgEntry, allocator: std.mem.Allocator) void {
+        if (self.commit_deps) |*deps| deps.deinit();
         allocator.free(self.rel);
         allocator.free(self.name);
         allocator.free(self.tag);
@@ -3726,6 +3766,8 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
             .package_kind = vres.package_kind,
             .tag_prefix = if (vres.tag_prefix) |tp| try allocator.dupe(u8, tp) else null,
         });
+        packages.items[packages.items.len - 1].commit_deps = vres.commit_deps;
+        vres.commit_deps = null;
     }
 
     if (first_err) |err| return err;
@@ -3795,6 +3837,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
                 .repo_root_tree = inspect_root,
                 .package_kind = p.package_kind,
                 .tag_prefix = p.tag_prefix,
+                .commit_deps = if (p.commit_deps) |*deps| deps.items else &.{},
             }, .{
                 .worktree_top = wt.top,
                 .stage_dir = stage_dir,

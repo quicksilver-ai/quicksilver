@@ -624,6 +624,11 @@ const rows = [_]Row{
         .tip = "move them into the folder, or declare the package that has them",
     },
     .{
+        .names = &.{"DependencyNotReady"},
+        .what = "the package needs another one of its repository that nobody could install as it is",
+        .tip = "correct its version, the range or `publish:`, or publish that one first",
+    },
+    .{
         .names = &.{"ConfirmationRequired"},
         .what = "the command needs your answer, and there is no terminal",
         .tip = "add `--yes`",
