@@ -86,15 +86,14 @@ diff "$work/pins-before" "$work/pins-after"
 echo "PASS 4: qpk builds the library, and the lock pins the same source"
 
 # A later commit needs one more package and has lost one of the old paths. The project still has the
-# list of the first commit in quickpack.yaml; the list in the new commit counts. The table lies in scripts/,
-# as in the commits up to qpk 0.7.2. test-qpk-backend-list.sh has its current place.
-mkdir "$source_repo/scripts"
+# list of the first commit in quickpack.yaml; the list in the new commit counts.
+table=packages/quickpack/qpk-paths.tsv
 {
   printf 'section_of_a_newer_qpk\tpackages/unknown\n'
   for path in LICENSE packages/fsopen packages/qsenv packages/qsgate packages/qslifecycle packages/qsyaml packages/quickdevice; do
     printf 'quickdevice_files\t%s\n' "$path"
   done
-} > "$source_repo/scripts/qpk-paths.tsv"
+} > "$source_repo/$table"
 rm "$source_repo/THIRD-PARTY-MLX.txt"
 git -C "$source_repo" add -A
 git -C "$source_repo" -c user.email=test@example.invalid -c user.name=fixture commit -q --no-gpg-sign -m later
@@ -117,7 +116,7 @@ fi
 "$qpk" verify
 echo "PASS 5: a later commit brings its own list"
 
-printf 'quickdevice_files\tpackages/fsopen\n' > "$source_repo/scripts/qpk-paths.tsv"
+printf 'quickdevice_files\tpackages/fsopen\n' > "$source_repo/$table"
 git -C "$source_repo" add -A
 git -C "$source_repo" -c user.email=test@example.invalid -c user.name=fixture commit -q --no-gpg-sign -m broken
 broken=$(git -C "$source_repo" rev-parse HEAD)

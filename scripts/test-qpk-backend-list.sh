@@ -241,7 +241,7 @@ check() {
 
 check moved_cuda "backend:cuda takes the folder that the commit lists"
 check former_table "backend:cuda finds the list of an older commit in scripts/"
-check moved_metal"backend:metal@<commit> takes the folder that the commit lists"
+check moved_metal "backend:metal@<commit> takes the folder that the commit lists"
 check second_machine "a second machine installs the same files from the lock"
 check old_project "an old list in quickpack.yaml does not matter, and a path of the user gets a note"
 check without_build_file "a list without build.zig is refused"
