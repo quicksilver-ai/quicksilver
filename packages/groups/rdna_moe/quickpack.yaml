@@ -14,7 +14,7 @@ endpoints:
   - rdna4
 
 scripts:
-  test: zig build quickgroup-rdna-moe-test
+  test: zig build test
 
 dependencies:
   quickgroup-common:

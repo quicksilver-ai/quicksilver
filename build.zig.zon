@@ -67,6 +67,12 @@
         .quickgroup_nax_bf16 = .{ .path = "packages/groups/nax_bf16" },
         .quickgroup_nax_int8 = .{ .path = "packages/groups/nax_int8" },
         .quickgroup_ops = .{ .path = "packages/groups/ops" },
+        .quickgroup_rdna_attn = .{ .path = "packages/groups/rdna_attn" },
+        .quickgroup_rdna_drafter = .{ .path = "packages/groups/rdna_drafter" },
+        .quickgroup_rdna_matmul = .{ .path = "packages/groups/rdna_matmul" },
+        .quickgroup_rdna_moe = .{ .path = "packages/groups/rdna_moe" },
+        .quickgroup_rdna_recurrent = .{ .path = "packages/groups/rdna_recurrent" },
+        .quickgroup_rdna_sampling = .{ .path = "packages/groups/rdna_sampling" },
         .quickpack = .{ .path = "packages/quickpack", .lazy = true },
     },
 }

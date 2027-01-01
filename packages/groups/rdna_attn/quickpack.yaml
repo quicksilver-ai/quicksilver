@@ -13,7 +13,7 @@ endpoints:
   - rdna4
 
 scripts:
-  test: zig build quickgroup-rdna-attn-test
+  test: zig build test
 
 dependencies:
   quickgroup-common:

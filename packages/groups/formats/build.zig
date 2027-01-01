@@ -41,6 +41,7 @@ pub fn addGroup(
 
 pub fn build(b: *std.Build) void {
     const args = .{ .target = b.standardTargetOptions(.{}), .optimize = b.standardOptimizeOption(.{}) };
+    b.addNamedLazyPath("kernels", b.path("kernels"));
     const common = b.dependency("quickgroup_common", args);
     const msl = addMsl(b, b, common.module("quickgroup_common_header"));
     const quickformats = b.dependency("quickformats", args).module("quickformats");

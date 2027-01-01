@@ -39,6 +39,7 @@ pub fn addGraphs(b: *std.Build, pkg: *std.Build, fusion: *std.Build.Module) *std
 
 pub fn build(b: *std.Build) void {
     const args = .{ .target = b.standardTargetOptions(.{}), .optimize = b.standardOptimizeOption(.{}) };
+    b.addNamedLazyPath("kernels", b.path("kernels"));
     const group = addGroup(b, b, b.dependency("quickgroup_common", args).module("quickgroup_common_header"));
     const graphs = addGraphs(b, b, b.dependency("quickgroup_fusion", args).module("quickgroup_fusion"));
     b.modules.put(b.allocator, b.dupe("quickgroup_llm"), group) catch @panic("OOM");

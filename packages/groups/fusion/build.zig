@@ -50,6 +50,7 @@ pub fn addFusion(
 
 pub fn build(b: *std.Build) void {
     const args = .{ .target = b.standardTargetOptions(.{}), .optimize = b.standardOptimizeOption(.{}) };
+    b.addNamedLazyPath("kernels", b.path("kernels"));
     // A core without a kernel catalog: enough for the graphs and the generator. A program with precompiled kernels
     // calls `addFusion` with the core of its catalog.
     const quicksilver = b.dependency("quicksilver_core", args).module("quicksilver");

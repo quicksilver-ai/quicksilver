@@ -1,0 +1,10 @@
+.{
+    .name = .quickgroup_rdna_recurrent,
+    .version = "0.1.0",
+    .fingerprint = 0x16d4c628e4255bc3,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{""},
+    .dependencies = .{
+        .quickgroup_common = .{ .path = "../common" },
+    },
+}
