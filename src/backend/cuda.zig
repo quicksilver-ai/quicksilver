@@ -1779,7 +1779,10 @@ const FakeDriver = struct {
     var gate: std.atomic.Value(bool) = .init(true);
     var sync_status: c_int = 0;
     var stream_sync_status: c_int = 0;
-    var push_status_after_launch: c_int = 0;
+    /// The completion thread reads it too.
+    var push_status: std.atomic.Value(c_int) = .init(0);
+    /// `push_status` from the launch on that `fail_launch_on_call` names.
+    var push_status_after_failed_launch: c_int = 0;
     var launch_status: c_int = 0;
     var launches: u32 = 0;
     var launches_ex: u32 = 0;
@@ -2046,7 +2049,8 @@ const FakeDriver = struct {
         gate.store(true,.release);
         sync_status = 0;
         stream_sync_status = 0;
-        push_status_after_launch = 0;
+        push_status.store(0, .release);
+        push_status_after_failed_launch = 0;
         launch_status = 0;
         launches = 0;
         launches_ex = 0;
@@ -2073,7 +2077,7 @@ const FakeDriver = struct {
         fake_sm_count = 170;
         contexts_released.store(0,.release);
     }
-    fn push(_: H) callconv(.c) c_int { return if (launches != 0) push_status_after_launch else 0; }
+    fn push(_: H) callconv(.c) c_int { return push_status.load(.acquire); }
     fn errorName(code: c_int,out: *?[*:0]const u8) callconv(.c) c_int {
         if (code != 700) return 1;
         out.* = "CUDA_ERROR_ILLEGAL_ADDRESS";
@@ -2154,7 +2158,10 @@ const FakeDriver = struct {
     fn finishLaunch(st: H) c_int {
         _ = launches_entered.fetchAdd(1, .acq_rel);
         while (!launch_gate.load(.acquire)) std.Thread.yield() catch {};
-        if (fail_launch_on_call != 0 and launches + launches_ex == fail_launch_on_call) return 1;
+        if (fail_launch_on_call != 0 and launches + launches_ex == fail_launch_on_call) {
+            push_status.store(push_status_after_failed_launch, .release);
+            return 1;
+        }
         if (launch_status != 0) return launch_status;
         return putsWorkOn(st);
     }
@@ -2399,7 +2406,7 @@ test "cuda: a commit that fails part way without proof from the GPU ends as not 
         FakeDriver.fail_launch_on_call = 2;
         switch (refused) {
             .sync => FakeDriver.stream_sync_status = 700,
-            .push => FakeDriver.push_status_after_launch = 700,
+            .push => FakeDriver.push_status_after_failed_launch = 700,
         }
         const c = try cmdBegin(s,false);
         setBuffer(c,b,0,0);
@@ -2418,7 +2425,7 @@ test "cuda: a commit that fails part way without proof from the GPU ends as not 
         try std.testing.expectError(error.UnsupportedOperation,waitEvent(later,ev,3));
         cmdRelease(later);
 
-        FakeDriver.push_status_after_launch = 0;
+        FakeDriver.push_status.store(0, .release);
         bufferRelease(b);
         eventRelease(ev);
         streamRelease(s);
