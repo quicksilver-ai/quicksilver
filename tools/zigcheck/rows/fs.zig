@@ -2180,6 +2180,14 @@ pub const rows = [_]Row{
             },
             .{
                 .site = .{ .path = "packages/quickpack/build.zig", .decl = "createQpkModule" },
+                .name = "std.Build.Module.CreateOptions",
+                .count = 1,
+                .allow_type = true,
+                .reason = "Zig build script type signature",
+                .remover = "none: build.zig build graph",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/build.zig", .decl = "createQpkModule" },
                 .name = "std.Build.ResolvedTarget",
                 .count = 1,
                 .allow_type = true,
