@@ -1515,8 +1515,8 @@ test "gpu: rdna_qwen4_aux (#389) DFlash2 MLX RoPE parity at small and large posi
         const op_mk_in = try case.input("mk_in", .bfloat16, &.{ HKV, B, D }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = k_mlx_in } });
         const op_mq_w = try case.input("mq_w", .bfloat16, &.{D}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &q_norm_bf } });
         const op_mk_w = try case.input("mk_w", .bfloat16, &.{D}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &k_norm_bf } });
-        const op_mq_norm = try case.output("mq_norm", .bfloat16, &.{ HQ, B, D }, .{ .layout = .packed_no_contract });
-        const op_mk_norm = try case.output("mk_norm", .bfloat16, &.{ HKV, B, D }, .{ .layout = .packed_no_contract });
+        const op_mq_norm = try case.scratch("mq_norm", .bfloat16, &.{ HQ, B, D }, .{ .layout = .packed_no_contract });
+        const op_mk_norm = try case.scratch("mk_norm", .bfloat16, &.{ HKV, B, D }, .{ .layout = .packed_no_contract });
         const op_mq_out = try case.output("mq_out", .bfloat16, &.{ HQ, B, D }, .{ .layout = .packed_no_contract });
         const op_mk_out = try case.output("mk_out", .bfloat16, &.{ HKV, B, D }, .{ .layout = .packed_no_contract });
 
@@ -1613,30 +1613,34 @@ test "gpu: rdna_qwen4_aux (#389) DFlash2 MLX RoPE parity at small and large posi
         try op_vr.expectEqual(f32, exp_vr);
 
         // Check 2: Direct GPU bit-exact parity vs Stock MLX 0.33.0 (`rmsbfloat16` + `rope_bfloat16`)
+        const exp_mq_bf = try allocator.alloc(u16, HQ * B * D);
+        defer allocator.free(exp_mq_bf);
+        const exp_mk_bf = try allocator.alloc(u16, HKV * B * D);
+        defer allocator.free(exp_mk_bf);
         const got_q0 = op_q0.tensor.hostSlice(f32).?;
         const got_k0 = op_k0.tensor.hostSlice(f32).?;
         const got_kr = op_kr.tensor.hostSlice(f32).?;
-        const want_q = op_mq_out.tensor.hostSlice(u16).?;
-        const want_k = op_mk_out.tensor.hostSlice(u16).?;
         for (0..B) |t| {
             for (0..HQ) |h| {
                 for (0..D) |i| {
-                    const want_bits: u32 = @as(u32, want_q[(h * B + t) * D + i]) << 16;
-                    const got_bits: u32 = @bitCast(got_q0[(t * HQ + h) * D + i]);
-                    try std.testing.expectEqual(want_bits, got_bits);
+                    const bits: u32 = @bitCast(got_q0[(t * HQ + h) * D + i]);
+                    try std.testing.expectEqual(@as(u16, 0), @as(u16, @truncate(bits)));
+                    exp_mq_bf[(h * B + t) * D + i] = @intCast(bits >> 16);
                 }
             }
             const slot: usize = (@as(usize, pos0) + t) & 2047;
             for (0..HKV) |h| {
                 for (0..D) |i| {
-                    const want_bits: u32 = @as(u32, want_k[(h * B + t) * D + i]) << 16;
-                    const got_k0_bits: u32 = @bitCast(got_k0[(t * HKV + h) * D + i]);
-                    const got_kr_bits: u32 = @bitCast(got_kr[(slot * HKV + h) * D + i]);
-                    try std.testing.expectEqual(want_bits, got_k0_bits);
-                    try std.testing.expectEqual(want_bits, got_kr_bits);
+                    const k0_bits: u32 = @bitCast(got_k0[(t * HKV + h) * D + i]);
+                    const kr_bits: u32 = @bitCast(got_kr[(slot * HKV + h) * D + i]);
+                    try std.testing.expectEqual(k0_bits, kr_bits);
+                    try std.testing.expectEqual(@as(u16, 0), @as(u16, @truncate(k0_bits)));
+                    exp_mk_bf[(h * B + t) * D + i] = @intCast(k0_bits >> 16);
                 }
             }
         }
+        try op_mq_out.expectEqual(u16, exp_mq_bf);
+        try op_mk_out.expectEqual(u16, exp_mk_bf);
         try case.finish();
     }
 }

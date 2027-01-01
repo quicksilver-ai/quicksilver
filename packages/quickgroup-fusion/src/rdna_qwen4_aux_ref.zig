@@ -29,24 +29,25 @@ pub const QSA_LLAMA_ROPE_FREQ_BITS_D64 = [32]u32{
 };
 
 /// Single-owner MLX 0.33.0 RoPE frequency table (`theta = 1e7`, `rope_dim = 128`),
-/// `exp2f(-(i / 64) * log2f(1e7))` for `i = 0..63` (matches `rope.metal` & Metal `#388`).
+/// exact Apple Silicon `metal::exp2(-(i / 64) * log2(1e7))` bits for `i = 0..63`
+/// (matches stock MLX `rope_bfloat16` & Metal `#388`; 25 entries are +1 ULP vs IEEE `exp2f`).
 pub const DF_MLX_ROPE_FREQ_BITS_D128 = [64]u32{
-    0x3f800000, 0x3f470165, 0x3f1ab32b, 0x3ef0843c,
+    0x3f800000, 0x3f470165, 0x3f1ab32b, 0x3ef0843d,
     0x3ebaf81b, 0x3e9157e2, 0x3e61f836, 0x3e2fa92d,
-    0x3e088d77, 0x3dd44d6d, 0x3da50958, 0x3d804b2a,
+    0x3e088d78, 0x3dd44d6d, 0x3da50958, 0x3d804b2a,
     0x3d47763f, 0x3d1b0e03, 0x3cf11177, 0x3cbb65e6,
-    0x3c91ad3a, 0x3c627ce4, 0x3c301053, 0x3c08dda5,
-    0x3bd4ca17, 0x3ba56a3f, 0x3b80967f, 0x3b47eb63,
-    0x3b1b690c, 0x3af19f05, 0x3abbd3f0, 0x3a9202c1,
-    0x3a6301e3, 0x3a3077b6, 0x3a092e06, 0x39d54706,
-    0x39a5cb61, 0x3980e201, 0x394860bf, 0x391bc44e,
-    0x38f22ce7, 0x38bc423c, 0x3892587e, 0x38638730,
-    0x3830df56, 0x38097e8e, 0x37d5c443, 0x37a62cbc,
-    0x37812db0, 0x3748d669, 0x371c1fcd, 0x36f2bb1c,
-    0x36bcb0c0, 0x3692ae74, 0x36640ccb, 0x3631472a,
-    0x3609cf51, 0x35d641c9, 0x35a68e49, 0x3581798a,
-    0x35494c58, 0x351c7b6c, 0x34f349a5, 0x34bd1f8d,
-    0x34930496, 0x346492b5, 0x3431af44, 0x340a203d,
+    0x3c91ad3a, 0x3c627ce4, 0x3c301054, 0x3c08dda5,
+    0x3bd4ca17, 0x3ba56a40, 0x3b809680, 0x3b47eb64,
+    0x3b1b690c, 0x3af19f06, 0x3abbd3f1, 0x3a9202c2,
+    0x3a6301e3, 0x3a3077b6, 0x3a092e07, 0x39d54706,
+    0x39a5cb62, 0x3980e202, 0x394860c0, 0x391bc44f,
+    0x38f22ce7, 0x38bc423c, 0x3892587f, 0x38638730,
+    0x3830df56, 0x38097e8e, 0x37d5c443, 0x37a62cbd,
+    0x37812db0, 0x3748d66a, 0x371c1fcd, 0x36f2bb1d,
+    0x36bcb0c0, 0x3692ae75, 0x36640ccb, 0x3631472b,
+    0x3609cf51, 0x35d641ca, 0x35a68e4a, 0x3581798b,
+    0x35494c59, 0x351c7b6d, 0x34f349a5, 0x34bd1f8d,
+    0x34930497, 0x346492b5, 0x3431af44, 0x340a203d,
 };
 
 // ── Single-source ABI parameter structs (`packages/quickgroup-fusion/qs_rdna_qwen4_aux_abi.zig`, #519 D1) ──
@@ -1665,14 +1666,18 @@ test "rdna_qwen4_aux (#389): double-float FMA sincos <= 1 ULP up to 16M, 1M rota
 test "rdna_qwen4_aux (#389): DFlash2 rotary kernel matches recorded MLX 0.33.0 reference outputs and refuses rope_theta != 1e7" {
     const a = std.testing.allocator;
 
-    // 1. Verify all 64 frequency table entries match MLX 0.33.0 `exp2(-(i/64) * log2(1e7))`.
+    // 1. Verify all 64 frequency table entries match Apple Silicon `exp2(-(i/64) * log2(1e7))`
+    // (identical to stock MLX `rope_bfloat16`; the 25 bits in `APPLE_EXP2_PLUS1_MASK` are +1 ULP vs IEEE `exp2f`).
     const log2_theta: f32 = @log2(QSA_ROPE_THETA);
     try std.testing.expectEqual(@as(u32, 0x41ba0729), @as(u32, @bitCast(log2_theta)));
+    const APPLE_EXP2_PLUS1_MASK: u64 = 0x13ea_a84f_4ae4_0108;
     for (0..64) |pair| {
         const d: f32 = @as(f32, @floatFromInt(pair)) / 64.0;
-        const want: f32 = @exp2(-d * log2_theta);
+        const x: f32 = -d * log2_theta;
+        const ieee_bits: u32 = @bitCast(@as(f32, @floatCast(@exp2(@as(f64, x)))));
+        const plus1: u32 = @intCast((APPLE_EXP2_PLUS1_MASK >> @intCast(pair)) & 1);
         const got = auxMlxRopeFreqF32(128, pair);
-        try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
+        try std.testing.expectEqual(ieee_bits + plus1, @as(u32, @bitCast(got)));
     }
 
     // 2. Recorded MLX 0.33.0 `rmsbfloat16` + `rope_bfloat16` outputs (4-contiguous sum, BF16 norm
@@ -1701,25 +1706,25 @@ test "rdna_qwen4_aux (#389): DFlash2 rotary kernel matches recorded MLX 0.33.0 r
         } },
         .{ .pos = 17720, .pairs = .{
             .{ .pair = 0, .y0_bf16 = 0x3f67, .y1_bf16 = 0x3f8b },
-            .{ .pair = 3, .y0_bf16 = 0xbdb7, .y1_bf16 = 0xbfb4 },
+            .{ .pair = 3, .y0_bf16 = 0xbdb4, .y1_bf16 = 0xbfb4 },
             .{ .pair = 31, .y0_bf16 = 0x3fa8, .y1_bf16 = 0x3f08 },
             .{ .pair = 63, .y0_bf16 = 0x3f9b, .y1_bf16 = 0xbf39 },
         } },
         .{ .pos = 131072, .pairs = .{
             .{ .pair = 0, .y0_bf16 = 0xbf2d, .y1_bf16 = 0xbf9f },
-            .{ .pair = 3, .y0_bf16 = 0xbfa8, .y1_bf16 = 0x3f06 },
+            .{ .pair = 3, .y0_bf16 = 0xbfa8, .y1_bf16 = 0x3f05 },
             .{ .pair = 31, .y0_bf16 = 0xbf92, .y1_bf16 = 0x3f54 },
             .{ .pair = 63, .y0_bf16 = 0x3f9d, .y1_bf16 = 0xbf35 },
         } },
         .{ .pos = 262000, .pairs = .{
             .{ .pair = 0, .y0_bf16 = 0xbfb4, .y1_bf16 = 0xbda5 },
-            .{ .pair = 3, .y0_bf16 = 0x3ee7, .y1_bf16 = 0x3fab },
+            .{ .pair = 3, .y0_bf16 = 0x3ee1, .y1_bf16 = 0x3fac },
             .{ .pair = 31, .y0_bf16 = 0x3f81, .y1_bf16 = 0xbf7d },
             .{ .pair = 63, .y0_bf16 = 0x3f9e, .y1_bf16 = 0xbf2f },
         } },
         .{ .pos = 1048576, .pairs = .{
             .{ .pair = 0, .y0_bf16 = 0x3fb1, .y1_bf16 = 0xbe92 },
-            .{ .pair = 3, .y0_bf16 = 0x3f86, .y1_bf16 = 0x3f74 },
+            .{ .pair = 3, .y0_bf16 = 0x3f82, .y1_bf16 = 0x3f7c },
             .{ .pair = 31, .y0_bf16 = 0x3ee9, .y1_bf16 = 0xbfab },
             .{ .pair = 63, .y0_bf16 = 0x3fa6, .y1_bf16 = 0xbf0f },
         } },
