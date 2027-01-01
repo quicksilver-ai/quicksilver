@@ -86,7 +86,7 @@ fn us(ns: u64) f64 {
 
 /// The mask before every byte of the document. A run begins with an empty cache only if the table is new.
 fn measure(io: std.Io, gpa: Allocator, out: *std.Io.Writer, table: *const quickgrammar.TokenTable, case: Case, mask: []bool, round: []const u8) !void {
-    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, case.schema, .{});
+    const parsed = try quicktok.json.parseFromSlice(std.json.Value, gpa, case.schema, .{});
     defer parsed.deinit();
     const t0 = nowNs(io);
     var schema = try json_schema.parse(gpa, parsed.value);

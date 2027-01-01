@@ -799,25 +799,24 @@ inline fn probeToken(grammar: *Grammar, snap: *const Grammar.Snapshot, bytes: []
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
-const testing = std.testing;
 const schema_mod = @import("json_schema.zig");
 
 fn parseSchema(gpa: std.mem.Allocator, src: []const u8) !grammar_mod.Schema {
-    const v = try std.json.parseFromSlice(std.json.Value, gpa, src, .{});
+    const v = try @import("quicktok").json.parseFromSlice(std.json.Value, gpa, src, .{});
     defer v.deinit();
     return schema_mod.parse(gpa, v.value);
 }
 
 test "buildMask: only valid first bytes are allowed for object schema" {
-    var schema = try parseSchema(testing.allocator,
+    var schema = try parseSchema(std.testing.allocator,
         \\{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}
     );
     defer schema.deinit();
 
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
 
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     const a = arena.allocator();
 
     // Vocab: 0={, 1=[, 2="hello", 3=" ", 4=EOS
@@ -834,28 +833,28 @@ test "buildMask: only valid first bytes are allowed for object schema" {
     var mask: [5]bool = undefined;
     const count = (buildMask(&g, &tb, &mask)).allowed;
 
-    try testing.expect(mask[0]); // `{` is the start of the object
-    try testing.expect(!mask[1]); // `[` not allowed
-    try testing.expect(!mask[2]); // `"hello"` not allowed (string, but root is object)
-    try testing.expect(!mask[3]); // no whitespace before value
-    try testing.expect(!mask[4]); // EOS not allowed; grammar is incomplete
-    try testing.expectEqual(@as(u32, 1), count);
+    try std.testing.expect(mask[0]); // `{` is the start of the object
+    try std.testing.expect(!mask[1]); // `[` not allowed
+    try std.testing.expect(!mask[2]); // `"hello"` not allowed (string, but root is object)
+    try std.testing.expect(!mask[3]); // no whitespace before value
+    try std.testing.expect(!mask[4]); // EOS not allowed; grammar is incomplete
+    try std.testing.expectEqual(@as(u32, 1), count);
 }
 
 test "buildMask: EOS is allowed when grammar is complete" {
-    var schema = try parseSchema(testing.allocator, "{\"type\":\"boolean\"}");
+    var schema = try parseSchema(std.testing.allocator, "{\"type\":\"boolean\"}");
     defer schema.deinit();
 
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
 
     _ = g.acceptByte('t');
     _ = g.acceptByte('r');
     _ = g.acceptByte('u');
     _ = g.acceptByte('e');
-    try testing.expect(g.isComplete());
+    try std.testing.expect(g.isComplete());
 
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     const a = arena.allocator();
 
     const vocab: [3]?[]const u8 = .{
@@ -869,22 +868,22 @@ test "buildMask: EOS is allowed when grammar is complete" {
     var mask: [3]bool = undefined;
     _ = buildMask(&g, &tb, &mask);
 
-    try testing.expect(!mask[0]); // garbage byte rejected
-    try testing.expect(!mask[1]); // no trailing whitespace
-    try testing.expect(mask[2]); // EOS allowed because root is accepted
+    try std.testing.expect(!mask[0]); // garbage byte rejected
+    try std.testing.expect(!mask[1]); // no trailing whitespace
+    try std.testing.expect(mask[2]); // EOS allowed because root is accepted
 }
 
 test "buildMask: rejects multi-byte tokens that violate schema" {
-    var schema = try parseSchema(testing.allocator,
+    var schema = try parseSchema(std.testing.allocator,
         \\{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}
     );
     defer schema.deinit();
 
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
     _ = g.acceptByte('{');
 
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     const a = arena.allocator();
 
     const vocab: [3]?[]const u8 = .{
@@ -898,22 +897,22 @@ test "buildMask: rejects multi-byte tokens that violate schema" {
     var mask: [3]bool = undefined;
     _ = buildMask(&g, &tb, &mask);
 
-    try testing.expect(mask[0]);
-    try testing.expect(!mask[1]);
-    try testing.expect(!mask[2]);
+    try std.testing.expect(mask[0]);
+    try std.testing.expect(!mask[1]);
+    try std.testing.expect(!mask[2]);
 }
 
 test "buildMask: dead grammar permits everything (graceful fallback)" {
-    var schema = try parseSchema(testing.allocator, "{\"type\":\"boolean\"}");
+    var schema = try parseSchema(std.testing.allocator, "{\"type\":\"boolean\"}");
     defer schema.deinit();
 
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
 
     // Force a dead state by feeding garbage that doesn't match.
     g.dead = true;
 
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     const a = arena.allocator();
 
     const vocab: [3]?[]const u8 = .{
@@ -927,10 +926,10 @@ test "buildMask: dead grammar permits everything (graceful fallback)" {
     var mask: [3]bool = undefined;
     const count = (buildMask(&g, &tb, &mask)).allowed;
 
-    try testing.expect(mask[0]);
-    try testing.expect(mask[1]);
-    try testing.expect(mask[2]);
-    try testing.expectEqual(@as(u32, 3), count);
+    try std.testing.expect(mask[0]);
+    try std.testing.expect(mask[1]);
+    try std.testing.expect(mask[2]);
+    try std.testing.expectEqual(@as(u32, 3), count);
 }
 
 /// Reference: the naive full-vocabulary walk the fast path must agree with.
@@ -989,24 +988,24 @@ fn syntheticVocab(a: std.mem.Allocator) ![]?[]const u8 {
 }
 
 test "buildMask: the fast path agrees with the full walk at every byte of a document" {
-    var schema = try parseSchema(testing.allocator,
+    var schema = try parseSchema(std.testing.allocator,
         \\{"type":"object","properties":{"name":{"type":"string","maxLength":12},"age":{"type":"integer"},
         \\ "tags":{"type":"array","items":{"type":"string"}},"color":{"enum":["red","blue"]}},
         \\ "required":["name","age","tags","color"],"additionalProperties":false}
     );
     defer schema.deinit();
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
 
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     const vocab = try syntheticVocab(arena.allocator());
     var tb = try TokenBytes.init(arena, vocab, @intCast(vocab.len - 1));
     defer tb.deinit();
 
-    const fast = try testing.allocator.alloc(bool, vocab.len);
-    defer testing.allocator.free(fast);
-    const brute = try testing.allocator.alloc(bool, vocab.len);
-    defer testing.allocator.free(brute);
+    const fast = try std.testing.allocator.alloc(bool, vocab.len);
+    defer std.testing.allocator.free(fast);
+    const brute = try std.testing.allocator.alloc(bool, vocab.len);
+    defer std.testing.allocator.free(brute);
 
     const doc = "{\"name\":\"a\\\"b \\u00e9\",\"age\":-12,\"tags\":[\"x\",\"日本\"],\"color\":\"blue\"}";
     for (doc, 0..) |byte, i| {
@@ -1018,51 +1017,51 @@ test "buildMask: the fast path agrees with the full walk at every byte of a docu
                 return error.MaskMismatch;
             }
         }
-        try testing.expect(g.acceptByte(byte));
+        try std.testing.expect(g.acceptByte(byte));
     }
-    try testing.expect(g.isComplete());
+    try std.testing.expect(g.isComplete());
 }
 
 test "buildMask: a step walks only tokens that can start in the current state" {
-    var schema = try parseSchema(testing.allocator,
+    var schema = try parseSchema(std.testing.allocator,
         \\{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}
     );
     defer schema.deinit();
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
 
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     const vocab = try syntheticVocab(arena.allocator());
     var tb = try TokenBytes.init(arena, vocab, @intCast(vocab.len - 1));
     defer tb.deinit();
-    const mask = try testing.allocator.alloc(bool, vocab.len);
-    defer testing.allocator.free(mask);
+    const mask = try std.testing.allocator.alloc(bool, vocab.len);
+    defer std.testing.allocator.free(mask);
 
     // Structural state: only `{` can start a token.
     var r = buildMask(&g, &tb, mask);
-    try testing.expect(r.probed < 64);
+    try std.testing.expect(r.probed < 64);
     // String body: the quote-free majority is admitted without a walk.
-    for ("{\"name\":\"he") |b| try testing.expect(g.acceptByte(b));
+    for ("{\"name\":\"he") |b| try std.testing.expect(g.acceptByte(b));
     r = buildMask(&g, &tb, mask);
-    try testing.expect(r.probed <= tb.string_body_noquote.len + tb.string_body_quote.len);
-    try testing.expect(r.allowed > tb.string_plain.len);
+    try std.testing.expect(r.probed <= tb.string_body_noquote.len + tb.string_body_quote.len);
+    try std.testing.expect(r.allowed > tb.string_plain.len);
 }
 
 // `maxLength` counts characters, so the string fast path admits a quote-free token by its character count.
 test "buildMask: a multi-byte token fits a string's room by characters, and agrees with the full walk" {
-    var schema = try parseSchema(testing.allocator, "{\"type\":\"string\",\"maxLength\":3}");
+    var schema = try parseSchema(std.testing.allocator, "{\"type\":\"string\",\"maxLength\":3}");
     defer schema.deinit();
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
 
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     const vocab = try syntheticVocab(arena.allocator());
     var tb = try TokenBytes.init(arena, vocab, @intCast(vocab.len - 1));
     defer tb.deinit();
-    const fast = try testing.allocator.alloc(bool, vocab.len);
-    defer testing.allocator.free(fast);
-    const brute = try testing.allocator.alloc(bool, vocab.len);
-    defer testing.allocator.free(brute);
+    const fast = try std.testing.allocator.alloc(bool, vocab.len);
+    defer std.testing.allocator.free(fast);
+    const brute = try std.testing.allocator.alloc(bool, vocab.len);
+    defer std.testing.allocator.free(brute);
 
     var nihon: ?usize = null;
     for (vocab, 0..) |t, id| if (t != null and std.mem.eql(u8, t.?, "日本")) {
@@ -1072,20 +1071,20 @@ test "buildMask: a multi-byte token fits a string's room by characters, and agre
     for (doc, 0..) |byte, i| {
         _ = buildMask(&g, &tb, fast);
         try bruteMask(&g, &tb, brute);
-        try testing.expectEqualSlices(bool, brute, fast);
-        if (i == 1) try testing.expect(fast[nihon.?]);
-        try testing.expect(g.acceptByte(byte));
+        try std.testing.expectEqualSlices(bool, brute, fast);
+        if (i == 1) try std.testing.expect(fast[nihon.?]);
+        try std.testing.expect(g.acceptByte(byte));
     }
-    try testing.expect(g.isComplete());
+    try std.testing.expect(g.isComplete());
 }
 
 test "buildMask: maxLength: 0 rejects continuation-byte tokens and agrees with bruteMask" {
-    var schema = try parseSchema(testing.allocator, "{\"type\":\"string\",\"maxLength\":0}");
+    var schema = try parseSchema(std.testing.allocator, "{\"type\":\"string\",\"maxLength\":0}");
     defer schema.deinit();
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
 
-    var tb_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var tb_arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     const a = tb_arena.allocator();
     const pieces = try a.alloc(?[]const u8, 5);
     pieces[0] = try a.dupe(u8, "\"");
@@ -1096,17 +1095,17 @@ test "buildMask: maxLength: 0 rejects continuation-byte tokens and agrees with b
     var tb = try TokenBytes.init(tb_arena, pieces, 4);
     defer tb.deinit();
 
-    try testing.expect(g.acceptByte('"'));
+    try std.testing.expect(g.acceptByte('"'));
     var mask: [5]bool = undefined;
     var brute: [5]bool = undefined;
     _ = buildMask(&g, &tb, &mask);
     try bruteMask(&g, &tb, &brute);
 
-    try testing.expectEqualSlices(bool, &brute, &mask);
-    try testing.expect(mask[0]);
-    try testing.expect(!mask[1]);
-    try testing.expect(!mask[2]);
-    try testing.expect(!mask[3]);
+    try std.testing.expectEqualSlices(bool, &brute, &mask);
+    try std.testing.expect(mask[0]);
+    try std.testing.expect(!mask[1]);
+    try std.testing.expect(!mask[2]);
+    try std.testing.expect(!mask[3]);
 }
 
 fn isStringPlainScalarRef(b: []const u8) bool {
@@ -1130,8 +1129,8 @@ test "isStringPlain: SIMD parity across lengths, UTF-8, and forbidden bytes at e
         c.* = if (ch == '"' or ch == '\\') 'a' else ch;
     }
     for (lengths) |len| {
-        try testing.expectEqual(isStringPlainScalarRef(buf[0..len]), isStringPlain(buf[0..len]));
-        try testing.expect(isStringPlain(buf[0..len]));
+        try std.testing.expectEqual(isStringPlainScalarRef(buf[0..len]), isStringPlain(buf[0..len]));
+        try std.testing.expect(isStringPlain(buf[0..len]));
     }
 
     // 2. Non-ASCII valid UTF-8 (2/3/4-byte) must remain plain; invalid UTF-8 must be rejected.
@@ -1140,26 +1139,26 @@ test "isStringPlain: SIMD parity across lengths, UTF-8, and forbidden bytes at e
         for (0..16) |lane| {
             @memset(&buf, 'a');
             @memcpy(buf[lane .. lane + seq.len], seq);
-            try testing.expectEqual(isStringPlainScalarRef(buf[0 .. lane + seq.len]), isStringPlain(buf[0 .. lane + seq.len]));
-            try testing.expect(isStringPlain(buf[0 .. lane + seq.len]));
-            try testing.expectEqual(isStringPlainScalarRef(buf[0..33]), isStringPlain(buf[0..33]));
-            try testing.expect(isStringPlain(buf[0..33]));
+            try std.testing.expectEqual(isStringPlainScalarRef(buf[0 .. lane + seq.len]), isStringPlain(buf[0 .. lane + seq.len]));
+            try std.testing.expect(isStringPlain(buf[0 .. lane + seq.len]));
+            try std.testing.expectEqual(isStringPlainScalarRef(buf[0..33]), isStringPlain(buf[0..33]));
+            try std.testing.expect(isStringPlain(buf[0..33]));
 
             @memset(&buf, 'a');
             @memcpy(buf[16 + lane .. 16 + lane + seq.len], seq);
-            try testing.expectEqual(isStringPlainScalarRef(buf[0..36]), isStringPlain(buf[0..36]));
-            try testing.expect(isStringPlain(buf[0..36]));
+            try std.testing.expectEqual(isStringPlainScalarRef(buf[0..36]), isStringPlain(buf[0..36]));
+            try std.testing.expect(isStringPlain(buf[0..36]));
         }
         // Invalid continuation/truncated lead at every lane and in tail.
         for (0..16) |lane| {
             @memset(&buf, 'a');
             buf[lane] = 0x80;
-            try testing.expectEqual(isStringPlainScalarRef(buf[0..33]), isStringPlain(buf[0..33]));
-            try testing.expect(!isStringPlain(buf[0..33]));
+            try std.testing.expectEqual(isStringPlainScalarRef(buf[0..33]), isStringPlain(buf[0..33]));
+            try std.testing.expect(!isStringPlain(buf[0..33]));
             @memset(&buf, 'a');
             buf[16 + lane] = seq[0];
-            try testing.expectEqual(isStringPlainScalarRef(buf[0..33]), isStringPlain(buf[0..33]));
-            try testing.expect(!isStringPlain(buf[0..33]));
+            try std.testing.expectEqual(isStringPlainScalarRef(buf[0..33]), isStringPlain(buf[0..33]));
+            try std.testing.expect(!isStringPlain(buf[0..33]));
         }
     }
 
@@ -1173,24 +1172,24 @@ test "isStringPlain: SIMD parity across lengths, UTF-8, and forbidden bytes at e
         for (0..16) |lane| {
             @memset(&buf, 'p');
             buf[lane] = bad;
-            try testing.expectEqual(isStringPlainScalarRef(buf[0 .. lane + 1]), isStringPlain(buf[0 .. lane + 1]));
-            try testing.expect(!isStringPlain(buf[0 .. lane + 1]));
-            try testing.expectEqual(isStringPlainScalarRef(buf[0..16]), isStringPlain(buf[0..16]));
-            try testing.expect(!isStringPlain(buf[0..16]));
-            try testing.expectEqual(isStringPlainScalarRef(buf[0..33]), isStringPlain(buf[0..33]));
-            try testing.expect(!isStringPlain(buf[0..33]));
+            try std.testing.expectEqual(isStringPlainScalarRef(buf[0 .. lane + 1]), isStringPlain(buf[0 .. lane + 1]));
+            try std.testing.expect(!isStringPlain(buf[0 .. lane + 1]));
+            try std.testing.expectEqual(isStringPlainScalarRef(buf[0..16]), isStringPlain(buf[0..16]));
+            try std.testing.expect(!isStringPlain(buf[0..16]));
+            try std.testing.expectEqual(isStringPlainScalarRef(buf[0..33]), isStringPlain(buf[0..33]));
+            try std.testing.expect(!isStringPlain(buf[0..33]));
 
             @memset(&buf, 'p');
             buf[16 + lane] = bad;
-            try testing.expectEqual(isStringPlainScalarRef(buf[0..33]), isStringPlain(buf[0..33]));
-            try testing.expect(!isStringPlain(buf[0..33]));
+            try std.testing.expectEqual(isStringPlainScalarRef(buf[0..33]), isStringPlain(buf[0..33]));
+            try std.testing.expect(!isStringPlain(buf[0..33]));
         }
         for (lengths) |len| {
             if (len == 0) continue;
             @memset(buf[0..len], 'q');
             buf[len - 1] = bad;
-            try testing.expectEqual(isStringPlainScalarRef(buf[0..len]), isStringPlain(buf[0..len]));
-            try testing.expect(!isStringPlain(buf[0..len]));
+            try std.testing.expectEqual(isStringPlainScalarRef(buf[0..len]), isStringPlain(buf[0..len]));
+            try std.testing.expect(!isStringPlain(buf[0..len]));
         }
     }
 }
@@ -1202,12 +1201,12 @@ test "charCount: SIMD parity across lengths, multi-byte UTF-8, and chunk boundar
     // 1. Pure ASCII across all required lengths + every short length 0..15.
     for (&buf, 0..) |*b, idx| b.* = @intCast('a' + (idx % 26));
     for (0..16) |len| {
-        try testing.expectEqual(len, charCount(buf[0..len]));
-        try testing.expectEqual(charCountScalarRef(buf[0..len]), charCount(buf[0..len]));
+        try std.testing.expectEqual(len, charCount(buf[0..len]));
+        try std.testing.expectEqual(charCountScalarRef(buf[0..len]), charCount(buf[0..len]));
     }
     for (lengths) |len| {
-        try testing.expectEqual(len, charCount(buf[0..len]));
-        try testing.expectEqual(charCountScalarRef(buf[0..len]), charCount(buf[0..len]));
+        try std.testing.expectEqual(len, charCount(buf[0..len]));
+        try std.testing.expectEqual(charCountScalarRef(buf[0..len]), charCount(buf[0..len]));
     }
 
     // 2. Repeated 2/3/4-byte UTF-8 sequences across all lengths (exercises continuations across 8/16/32 boundaries).
@@ -1220,26 +1219,26 @@ test "charCount: SIMD parity across lengths, multi-byte UTF-8, and chunk boundar
             pos += take;
         }
         for (lengths) |len| {
-            try testing.expectEqual(charCountScalarRef(buf[0..len]), charCount(buf[0..len]));
+            try std.testing.expectEqual(charCountScalarRef(buf[0..len]), charCount(buf[0..len]));
         }
         // Straddle 8-byte and 16-byte boundaries at every lane offset.
         for (0..16) |lane| {
             @memset(&buf, 'a');
             @memcpy(buf[lane .. lane + seq.len], seq);
-            try testing.expectEqual(charCountScalarRef(buf[0..20]), charCount(buf[0..20]));
-            try testing.expectEqual(charCountScalarRef(buf[0..33]), charCount(buf[0..33]));
+            try std.testing.expectEqual(charCountScalarRef(buf[0..20]), charCount(buf[0..20]));
+            try std.testing.expectEqual(charCountScalarRef(buf[0..33]), charCount(buf[0..33]));
         }
     }
 
     // 3. All-continuation bytes and full 0x00..0xFF byte sweep across all required lengths.
     @memset(&buf, 0x80);
     for (lengths) |len| {
-        try testing.expectEqual(@as(usize, 0), charCount(buf[0..len]));
-        try testing.expectEqual(charCountScalarRef(buf[0..len]), charCount(buf[0..len]));
+        try std.testing.expectEqual(@as(usize, 0), charCount(buf[0..len]));
+        try std.testing.expectEqual(charCountScalarRef(buf[0..len]), charCount(buf[0..len]));
     }
     for (&buf, 0..) |*b, idx| b.* = @intCast(idx & 0xFF);
     for (lengths) |len| {
-        try testing.expectEqual(charCountScalarRef(buf[0..len]), charCount(buf[0..len]));
+        try std.testing.expectEqual(charCountScalarRef(buf[0..len]), charCount(buf[0..len]));
     }
 }
 
@@ -1323,57 +1322,57 @@ fn utf8RichVocab(a: std.mem.Allocator) ![]?[]const u8 {
 
 test "TokenBytes.string_plain SoA: items(.id), items(.chars), and max_plain_chars invariants" {
     for ([_]bool{ false, true }) |use_synth| {
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         const vocab = if (use_synth) try syntheticVocab(arena.allocator()) else try utf8RichVocab(arena.allocator());
         var tb = try TokenBytes.init(arena, vocab, @intCast(vocab.len - 1));
         defer tb.deinit();
 
         const ids = tb.string_plain.items(.id);
         const chars = tb.string_plain.items(.chars);
-        try testing.expectEqual(tb.string_plain.len, ids.len);
-        try testing.expectEqual(tb.string_plain.len, chars.len);
-        try testing.expect(ids.len > 0);
+        try std.testing.expectEqual(tb.string_plain.len, ids.len);
+        try std.testing.expectEqual(tb.string_plain.len, chars.len);
+        try std.testing.expect(ids.len > 0);
 
         var expected_max: u32 = 0;
         for (ids, chars) |id, ch| {
             const b = tb.bytes[id].?;
-            try testing.expect(isStringPlain(b));
-            try testing.expect(ch > 0);
-            try testing.expectEqual(@as(u32, @intCast(charCount(b))), ch);
+            try std.testing.expect(isStringPlain(b));
+            try std.testing.expect(ch > 0);
+            try std.testing.expectEqual(@as(u32, @intCast(charCount(b))), ch);
             if (ch > expected_max) expected_max = ch;
         }
-        try testing.expectEqual(expected_max, tb.max_plain_chars);
+        try std.testing.expectEqual(expected_max, tb.max_plain_chars);
     }
 }
 
 test "buildMask: SoA parity with naive charCount rule for unbounded and bounded maxLength strings" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     const vocab = try utf8RichVocab(arena.allocator());
     var tb = try TokenBytes.init(arena, vocab, @intCast(vocab.len - 1));
     defer tb.deinit();
 
-    const fast = try testing.allocator.alloc(bool, vocab.len);
-    defer testing.allocator.free(fast);
-    const naive = try testing.allocator.alloc(bool, vocab.len);
-    defer testing.allocator.free(naive);
-    const brute = try testing.allocator.alloc(bool, vocab.len);
-    defer testing.allocator.free(brute);
+    const fast = try std.testing.allocator.alloc(bool, vocab.len);
+    defer std.testing.allocator.free(fast);
+    const naive = try std.testing.allocator.alloc(bool, vocab.len);
+    defer std.testing.allocator.free(naive);
+    const brute = try std.testing.allocator.alloc(bool, vocab.len);
+    defer std.testing.allocator.free(brute);
 
     // 1. Unbounded string (`maxLength` unset => room == maxInt(u32) >= max_plain_chars).
     {
-        var schema = try parseSchema(testing.allocator, "{\"type\":\"string\"}");
+        var schema = try parseSchema(std.testing.allocator, "{\"type\":\"string\"}");
         defer schema.deinit();
-        var g = try Grammar.init(testing.allocator, &schema);
+        var g = try Grammar.init(std.testing.allocator, &schema);
         defer g.deinit();
-        try testing.expect(g.acceptByte('"'));
-        try testing.expectEqual(@as(?u32, std.math.maxInt(u32)), g.stringBodyRoom());
+        try std.testing.expect(g.acceptByte('"'));
+        try std.testing.expectEqual(@as(?u32, std.math.maxInt(u32)), g.stringBodyRoom());
 
         const res = buildMask(&g, &tb, fast);
         const naive_allowed = try naiveStringBodyMask(&g, &tb, naive);
         try bruteMask(&g, &tb, brute);
-        try testing.expectEqualSlices(bool, naive, fast);
-        try testing.expectEqualSlices(bool, brute, fast);
-        try testing.expectEqual(naive_allowed, res.allowed);
+        try std.testing.expectEqualSlices(bool, naive, fast);
+        try std.testing.expectEqualSlices(bool, brute, fast);
+        try std.testing.expectEqual(naive_allowed, res.allowed);
     }
 
     // 2. Bounded strings across maxLength = 1, 2, 3, 4, 8, 16, 17 (= max_plain_chars), 20 (> max_plain_chars),
@@ -1383,24 +1382,24 @@ test "buildMask: SoA parity with naive charCount rule for unbounded and bounded 
     for (max_lengths) |max_len| {
         var schema_buf: [64]u8 = undefined;
         const schema_src = try std.fmt.bufPrint(&schema_buf, "{{\"type\":\"string\",\"maxLength\":{d}}}", .{max_len});
-        var schema = try parseSchema(testing.allocator, schema_src);
+        var schema = try parseSchema(std.testing.allocator, schema_src);
         defer schema.deinit();
-        var g = try Grammar.init(testing.allocator, &schema);
+        var g = try Grammar.init(std.testing.allocator, &schema);
         defer g.deinit();
-        try testing.expect(g.acceptByte('"'));
+        try std.testing.expect(g.acceptByte('"'));
 
         // Walk room from max_len down to 0 by feeding single ASCII characters.
         var step: u32 = 0;
         while (step <= max_len) : (step += 1) {
             const room = g.stringBodyRoom().?;
-            try testing.expectEqual(max_len - step, room);
+            try std.testing.expectEqual(max_len - step, room);
 
             const res = buildMask(&g, &tb, fast);
             const naive_allowed = try naiveStringBodyMask(&g, &tb, naive);
             try bruteMask(&g, &tb, brute);
-            try testing.expectEqualSlices(bool, naive, fast);
-            try testing.expectEqualSlices(bool, brute, fast);
-            try testing.expectEqual(naive_allowed, res.allowed);
+            try std.testing.expectEqualSlices(bool, naive, fast);
+            try std.testing.expectEqualSlices(bool, brute, fast);
+            try std.testing.expectEqual(naive_allowed, res.allowed);
 
             // Spot-check multi-byte UTF-8 where bytes.len > room but charCount <= room.
             for (vocab, 0..) |maybe, id| {
@@ -1408,21 +1407,21 @@ test "buildMask: SoA parity with naive charCount rule for unbounded and bounded 
                 if (!isStringPlain(b)) continue;
                 const ch = charCount(b);
                 if (b.len > room and ch <= room) {
-                    try testing.expect(fast[id]);
+                    try std.testing.expect(fast[id]);
                 } else if (ch > room) {
-                    try testing.expect(!fast[id]);
+                    try std.testing.expect(!fast[id]);
                 }
             }
 
             if (step < max_len) {
-                try testing.expect(g.acceptByte('x'));
+                try std.testing.expect(g.acceptByte('x'));
             }
         }
     }
 }
 
 test "buildMask: empty string_plain has max_plain_chars == 0 and matches bruteMask" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     const a = arena.allocator();
     const vocab = try a.alloc(?[]const u8, 6);
     vocab[0] = try a.dupe(u8, "\"");
@@ -1435,10 +1434,10 @@ test "buildMask: empty string_plain has max_plain_chars == 0 and matches bruteMa
     var tb = try TokenBytes.init(arena, vocab, 5);
     defer tb.deinit();
 
-    try testing.expectEqual(@as(usize, 0), tb.string_plain.len);
-    try testing.expectEqual(@as(u32, 0), tb.max_plain_chars);
-    try testing.expectEqual(@as(usize, 0), tb.string_plain.items(.id).len);
-    try testing.expectEqual(@as(usize, 0), tb.string_plain.items(.chars).len);
+    try std.testing.expectEqual(@as(usize, 0), tb.string_plain.len);
+    try std.testing.expectEqual(@as(u32, 0), tb.max_plain_chars);
+    try std.testing.expectEqual(@as(usize, 0), tb.string_plain.items(.id).len);
+    try std.testing.expectEqual(@as(usize, 0), tb.string_plain.items(.chars).len);
 
     const schemas = [_][]const u8{
         "{\"type\":\"string\"}",
@@ -1449,18 +1448,18 @@ test "buildMask: empty string_plain has max_plain_chars == 0 and matches bruteMa
     var naive: [6]bool = undefined;
     var brute: [6]bool = undefined;
     for (schemas) |src| {
-        var schema = try parseSchema(testing.allocator, src);
+        var schema = try parseSchema(std.testing.allocator, src);
         defer schema.deinit();
-        var g = try Grammar.init(testing.allocator, &schema);
+        var g = try Grammar.init(std.testing.allocator, &schema);
         defer g.deinit();
-        try testing.expect(g.acceptByte('"'));
+        try std.testing.expect(g.acceptByte('"'));
 
         const res = buildMask(&g, &tb, &fast);
         const naive_allowed = try naiveStringBodyMask(&g, &tb, &naive);
         try bruteMask(&g, &tb, &brute);
-        try testing.expectEqualSlices(bool, &naive, &fast);
-        try testing.expectEqualSlices(bool, &brute, &fast);
-        try testing.expectEqual(naive_allowed, res.allowed);
+        try std.testing.expectEqualSlices(bool, &naive, &fast);
+        try std.testing.expectEqualSlices(bool, &brute, &fast);
+        try std.testing.expectEqual(naive_allowed, res.allowed);
     }
 }
 
@@ -1482,25 +1481,25 @@ fn verifyProbeSoAInvariants(tb: *const TokenBytes) !void {
     const q_ids = tb.string_body_quote.items(.id);
     const q_offs = tb.string_body_quote.items(.off);
     const q_lens = tb.string_body_quote.items(.len);
-    try testing.expectEqual(expected_body_other, tb.string_body_noquote.len + tb.string_body_quote.len);
+    try std.testing.expectEqual(expected_body_other, tb.string_body_noquote.len + tb.string_body_quote.len);
     for (nq_ids, nq_offs, nq_lens) |id, off, len| {
         const tok = tb.bytes[id].?;
-        try testing.expect(!isStringPlain(tok));
-        try testing.expect(canStartInStringBody(tok));
-        try testing.expect(std.mem.indexOfScalar(u8, tok, '"') == null);
-        try testing.expectEqual(cursor, off);
-        try testing.expectEqual(@as(u32, @intCast(tok.len)), len);
-        try testing.expectEqualSlices(u8, tok, tb.probe_bytes[off..][0..len]);
+        try std.testing.expect(!isStringPlain(tok));
+        try std.testing.expect(canStartInStringBody(tok));
+        try std.testing.expect(std.mem.indexOfScalar(u8, tok, '"') == null);
+        try std.testing.expectEqual(cursor, off);
+        try std.testing.expectEqual(@as(u32, @intCast(tok.len)), len);
+        try std.testing.expectEqualSlices(u8, tok, tb.probe_bytes[off..][0..len]);
         cursor += len;
     }
     for (q_ids, q_offs, q_lens) |id, off, len| {
         const tok = tb.bytes[id].?;
-        try testing.expect(!isStringPlain(tok));
-        try testing.expect(canStartInStringBody(tok));
-        try testing.expect(std.mem.indexOfScalar(u8, tok, '"') != null);
-        try testing.expectEqual(cursor, off);
-        try testing.expectEqual(@as(u32, @intCast(tok.len)), len);
-        try testing.expectEqualSlices(u8, tok, tb.probe_bytes[off..][0..len]);
+        try std.testing.expect(!isStringPlain(tok));
+        try std.testing.expect(canStartInStringBody(tok));
+        try std.testing.expect(std.mem.indexOfScalar(u8, tok, '"') != null);
+        try std.testing.expectEqual(cursor, off);
+        try std.testing.expectEqual(@as(u32, @intCast(tok.len)), len);
+        try std.testing.expectEqualSlices(u8, tok, tb.probe_bytes[off..][0..len]);
         cursor += len;
     }
 
@@ -1509,75 +1508,75 @@ fn verifyProbeSoAInvariants(tb: *const TokenBytes) !void {
     const plain_chars = tb.string_plain.items(.chars);
     var prev_chars: u32 = 0;
     for (plain_ids, plain_chars) |id, ch| {
-        try testing.expect(ch >= prev_chars);
-        try testing.expect(tb.string_plain_mask[id]);
+        try std.testing.expect(ch >= prev_chars);
+        try std.testing.expect(tb.string_plain_mask[id]);
         prev_chars = ch;
     }
-    try testing.expectEqual(@as(usize, tb.max_plain_chars) + 1, tb.plain_chars_off.len);
-    try testing.expectEqual(@as(u32, 0), tb.plain_chars_off[0]);
-    try testing.expectEqual(@as(u32, @intCast(tb.string_plain.len)), tb.plain_chars_off[tb.max_plain_chars]);
+    try std.testing.expectEqual(@as(usize, tb.max_plain_chars) + 1, tb.plain_chars_off.len);
+    try std.testing.expectEqual(@as(u32, 0), tb.plain_chars_off[0]);
+    try std.testing.expectEqual(@as(u32, @intCast(tb.string_plain.len)), tb.plain_chars_off[tb.max_plain_chars]);
     for (0..tb.plain_chars_off.len) |r| {
         const limit = tb.plain_chars_off[r];
-        for (plain_chars[0..limit]) |ch| try testing.expect(ch <= r);
-        for (plain_chars[limit..]) |ch| try testing.expect(ch > r);
+        for (plain_chars[0..limit]) |ch| try std.testing.expect(ch <= r);
+        for (plain_chars[limit..]) |ch| try std.testing.expect(ch > r);
     }
-    try testing.expectEqual(tb.bytes.len, tb.string_plain_mask.len);
+    try std.testing.expectEqual(tb.bytes.len, tb.string_plain_mask.len);
     var mask_true_count: usize = 0;
     for (tb.string_plain_mask) |v| mask_true_count += @intFromBool(v);
-    try testing.expectEqual(tb.string_plain.len, mask_true_count);
+    try std.testing.expectEqual(tb.string_plain.len, mask_true_count);
 
     // 2. by_first_single and by_first_multi (in `(b, c)` walk order).
     var bucket_total: usize = 0;
     for (0..256) |b| {
         for (tb.by_first_single[b]) |id| {
             const tok = tb.bytes[id].?;
-            try testing.expectEqual(@as(usize, 1), tok.len);
-            try testing.expectEqual(@as(u8, @intCast(b)), tok[0]);
+            try std.testing.expectEqual(@as(usize, 1), tok.len);
+            try std.testing.expectEqual(@as(u8, @intCast(b)), tok[0]);
             bucket_total += 1;
         }
         const multi = tb.by_first_multi[b];
         const offs_table = tb.second_off[b];
         const two_ends = tb.second_two_end[b];
-        try testing.expectEqual(@as(u32, 0), offs_table[0]);
-        try testing.expectEqual(@as(u32, @intCast(multi.len)), offs_table[SECOND_BYTES]);
+        try std.testing.expectEqual(@as(u32, 0), offs_table[0]);
+        try std.testing.expectEqual(@as(u32, @intCast(multi.len)), offs_table[SECOND_BYTES]);
         const ids = multi.items(.id);
         const offs = multi.items(.off);
         const lens = multi.items(.len);
-        try testing.expectEqual(multi.len, ids.len);
-        try testing.expectEqual(multi.len, offs.len);
-        try testing.expectEqual(multi.len, lens.len);
+        try std.testing.expectEqual(multi.len, ids.len);
+        try std.testing.expectEqual(multi.len, offs.len);
+        try std.testing.expectEqual(multi.len, lens.len);
         for (0..SECOND_BYTES) |c| {
             const lo = offs_table[c];
             const two_end = two_ends[c];
             const hi = offs_table[c + 1];
-            try testing.expect(lo <= two_end and two_end <= hi);
+            try std.testing.expect(lo <= two_end and two_end <= hi);
             for (ids[lo..two_end], offs[lo..two_end], lens[lo..two_end]) |id, off, len| {
                 const tok = tb.bytes[id].?;
-                try testing.expectEqual(@as(usize, 2), tok.len);
-                try testing.expectEqual(@as(u8, @intCast(b)), tok[0]);
-                try testing.expectEqual(@as(u8, @intCast(c)), tok[1]);
-                try testing.expectEqual(cursor, off);
-                try testing.expectEqual(@as(u32, 2), len);
-                try testing.expectEqualSlices(u8, tok, tb.probe_bytes[off..][0..len]);
+                try std.testing.expectEqual(@as(usize, 2), tok.len);
+                try std.testing.expectEqual(@as(u8, @intCast(b)), tok[0]);
+                try std.testing.expectEqual(@as(u8, @intCast(c)), tok[1]);
+                try std.testing.expectEqual(cursor, off);
+                try std.testing.expectEqual(@as(u32, 2), len);
+                try std.testing.expectEqualSlices(u8, tok, tb.probe_bytes[off..][0..len]);
                 cursor += len;
                 bucket_total += 1;
             }
             for (ids[two_end..hi], offs[two_end..hi], lens[two_end..hi]) |id, off, len| {
                 const tok = tb.bytes[id].?;
-                try testing.expect(tok.len >= 3);
-                try testing.expectEqual(@as(u8, @intCast(b)), tok[0]);
-                try testing.expectEqual(@as(u8, @intCast(c)), tok[1]);
-                try testing.expectEqual(cursor, off);
-                try testing.expectEqual(@as(u32, @intCast(tok.len)), len);
-                try testing.expectEqualSlices(u8, tok, tb.probe_bytes[off..][0..len]);
+                try std.testing.expect(tok.len >= 3);
+                try std.testing.expectEqual(@as(u8, @intCast(b)), tok[0]);
+                try std.testing.expectEqual(@as(u8, @intCast(c)), tok[1]);
+                try std.testing.expectEqual(cursor, off);
+                try std.testing.expectEqual(@as(u32, @intCast(tok.len)), len);
+                try std.testing.expectEqualSlices(u8, tok, tb.probe_bytes[off..][0..len]);
                 cursor += len;
                 bucket_total += 1;
             }
         }
     }
 
-    try testing.expectEqual(tb.probe_bytes.len, @as(usize, cursor));
-    try testing.expectEqual(expected_probeable, bucket_total);
+    try std.testing.expectEqual(tb.probe_bytes.len, @as(usize, cursor));
+    try std.testing.expectEqual(expected_probeable, bucket_total);
 }
 
 fn countMaskTrue(mask: []const bool) u32 {
@@ -1676,7 +1675,7 @@ fn comprehensiveProbeVocab(a: std.mem.Allocator) ![]?[]const u8 {
 test "TokenBytes ProbeToken SoA: probe_bytes layout, second_off ranges, and byte invariants" {
     // 1. Synthetic vocab
     {
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         const vocab = try syntheticVocab(arena.allocator());
         var tb = try TokenBytes.init(arena, vocab, @intCast(vocab.len - 1));
         defer tb.deinit();
@@ -1684,7 +1683,7 @@ test "TokenBytes ProbeToken SoA: probe_bytes layout, second_off ranges, and byte
     }
     // 2. UTF-8 rich vocab
     {
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         const vocab = try utf8RichVocab(arena.allocator());
         var tb = try TokenBytes.init(arena, vocab, @intCast(vocab.len - 1));
         defer tb.deinit();
@@ -1692,7 +1691,7 @@ test "TokenBytes ProbeToken SoA: probe_bytes layout, second_off ranges, and byte
     }
     // 3. Comprehensive vocab with all 256 second-byte classes and duplicates
     {
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         const vocab = try comprehensiveProbeVocab(arena.allocator());
         var tb = try TokenBytes.init(arena, vocab, @intCast(vocab.len - 1));
         defer tb.deinit();
@@ -1700,7 +1699,7 @@ test "TokenBytes ProbeToken SoA: probe_bytes layout, second_off ranges, and byte
     }
     // 4. Completely empty / non-probeable vocab
     {
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         const a = arena.allocator();
         const vocab = try a.alloc(?[]const u8, 3);
         vocab[0] = try a.dupe(u8, "");
@@ -1709,14 +1708,14 @@ test "TokenBytes ProbeToken SoA: probe_bytes layout, second_off ranges, and byte
         var tb = try TokenBytes.init(arena, vocab, 2);
         defer tb.deinit();
         try verifyProbeSoAInvariants(&tb);
-        try testing.expectEqual(@as(usize, 0), tb.probe_bytes.len);
-        try testing.expectEqual(@as(usize, 0), tb.string_body_noquote.len + tb.string_body_quote.len);
-        try testing.expectEqual(@as(usize, 0), tb.string_plain.len);
+        try std.testing.expectEqual(@as(usize, 0), tb.probe_bytes.len);
+        try std.testing.expectEqual(@as(usize, 0), tb.string_body_noquote.len + tb.string_body_quote.len);
+        try std.testing.expectEqual(@as(usize, 0), tb.string_plain.len);
     }
 }
 
 test "buildMask: ProbeToken SoA bit-exact parity across JSON states, second classes, duplicates, and string_other" {
-    var schema = try parseSchema(testing.allocator,
+    var schema = try parseSchema(std.testing.allocator,
         \\{"type":"object","properties":{
         \\  "ok":{"type":"boolean"},
         \\  "num":{"type":"number"},
@@ -1727,46 +1726,46 @@ test "buildMask: ProbeToken SoA bit-exact parity across JSON states, second clas
         \\},"required":["ok","num","arr","mode","text","nested"],"additionalProperties":false}
     );
     defer schema.deinit();
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
 
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     const vocab = try comprehensiveProbeVocab(arena.allocator());
     var tb = try TokenBytes.init(arena, vocab, @intCast(vocab.len - 1));
     defer tb.deinit();
 
-    const fast = try testing.allocator.alloc(bool, vocab.len);
-    defer testing.allocator.free(fast);
-    const brute = try testing.allocator.alloc(bool, vocab.len);
-    defer testing.allocator.free(brute);
+    const fast = try std.testing.allocator.alloc(bool, vocab.len);
+    defer std.testing.allocator.free(fast);
+    const brute = try std.testing.allocator.alloc(bool, vocab.len);
+    defer std.testing.allocator.free(brute);
 
     const doc = "{\"ok\":false,\"num\":-12.5e+2,\"arr\":[0,1,23],\"mode\":\"fast\",\"text\":\"a\\\"b\\\\\\n\\u00e9日本\",\"nested\":{\"flag\":true}}";
     for (doc) |byte| {
         const res = buildMask(&g, &tb, fast);
         try bruteMask(&g, &tb, brute);
-        try testing.expectEqualSlices(bool, brute, fast);
-        try testing.expectEqual(countMaskTrue(brute), res.allowed);
-        try testing.expect(g.acceptByte(byte));
+        try std.testing.expectEqualSlices(bool, brute, fast);
+        try std.testing.expectEqual(countMaskTrue(brute), res.allowed);
+        try std.testing.expect(g.acceptByte(byte));
     }
-    try testing.expect(g.isComplete());
+    try std.testing.expect(g.isComplete());
 
     // Final complete state (EOS allowed, trailing structural rejected).
     const final_res = buildMask(&g, &tb, fast);
     try bruteMask(&g, &tb, brute);
-    try testing.expectEqualSlices(bool, brute, fast);
-    try testing.expectEqual(countMaskTrue(brute), final_res.allowed);
-    try testing.expect(fast[vocab.len - 1]);
+    try std.testing.expectEqualSlices(bool, brute, fast);
+    try std.testing.expectEqual(countMaskTrue(brute), final_res.allowed);
+    try std.testing.expect(fast[vocab.len - 1]);
 }
 
 test "buildMask: empty buckets, single-only buckets, multi-only buckets, and duplicates match bruteMask" {
-    var schema = try parseSchema(testing.allocator,
+    var schema = try parseSchema(std.testing.allocator,
         \\{"type":"object","properties":{"a":{"type":"string","maxLength":4},"b":{"type":"boolean"}},"required":["a","b"],"additionalProperties":false}
     );
     defer schema.deinit();
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
 
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     const a = arena.allocator();
     const pieces = [_]?[]const u8{
         "{", // single-only bucket '{' (duplicated below)
@@ -1796,12 +1795,12 @@ test "buildMask: empty buckets, single-only buckets, multi-only buckets, and dup
     try verifyProbeSoAInvariants(&tb);
 
     // Verify expected bucket shapes: empty, single-only, multi-only.
-    try testing.expectEqual(@as(usize, 0), tb.by_first_single['z'].len);
-    try testing.expectEqual(@as(usize, 0), tb.by_first_multi['z'].len);
-    try testing.expectEqual(@as(usize, 2), tb.by_first_single['{'].len);
-    try testing.expectEqual(@as(usize, 0), tb.by_first_multi['{'].len);
-    try testing.expectEqual(@as(usize, 0), tb.by_first_single['t'].len);
-    try testing.expectEqual(@as(usize, 3), tb.by_first_multi['t'].len);
+    try std.testing.expectEqual(@as(usize, 0), tb.by_first_single['z'].len);
+    try std.testing.expectEqual(@as(usize, 0), tb.by_first_multi['z'].len);
+    try std.testing.expectEqual(@as(usize, 2), tb.by_first_single['{'].len);
+    try std.testing.expectEqual(@as(usize, 0), tb.by_first_multi['{'].len);
+    try std.testing.expectEqual(@as(usize, 0), tb.by_first_single['t'].len);
+    try std.testing.expectEqual(@as(usize, 3), tb.by_first_multi['t'].len);
 
     var fast: [pieces.len]bool = undefined;
     var brute: [pieces.len]bool = undefined;
@@ -1810,14 +1809,14 @@ test "buildMask: empty buckets, single-only buckets, multi-only buckets, and dup
     for (doc) |byte| {
         const res = buildMask(&g, &tb, &fast);
         try bruteMask(&g, &tb, &brute);
-        try testing.expectEqualSlices(bool, &brute, &fast);
-        try testing.expectEqual(countMaskTrue(&brute), res.allowed);
-        try testing.expect(g.acceptByte(byte));
+        try std.testing.expectEqualSlices(bool, &brute, &fast);
+        try std.testing.expectEqual(countMaskTrue(&brute), res.allowed);
+        try std.testing.expect(g.acceptByte(byte));
     }
     const final_res = buildMask(&g, &tb, &fast);
     try bruteMask(&g, &tb, &brute);
-    try testing.expectEqualSlices(bool, &brute, &fast);
-    try testing.expectEqual(countMaskTrue(&brute), final_res.allowed);
+    try std.testing.expectEqualSlices(bool, &brute, &fast);
+    try std.testing.expectEqual(countMaskTrue(&brute), final_res.allowed);
 }
 
 fn applyPlainCharBoundScalarRef(mask: []bool, ids: []const u32, chars: []const u32, room: u32) u32 {
@@ -1831,7 +1830,7 @@ fn applyPlainCharBoundScalarRef(mask: []bool, ids: []const u32, chars: []const u
 }
 
 test "applyPlainCharBound: SIMD parity across lengths, all 4-lane masks, tails, and room boundaries" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     const vocab_size: usize = 300;
     const ref_mask = try a.alloc(bool, vocab_size);
     defer a.free(ref_mask);
@@ -1853,8 +1852,8 @@ test "applyPlainCharBound: SIMD parity across lengths, all 4-lane masks, tails, 
                 @memset(got_mask, false);
                 const want_cnt = applyPlainCharBoundScalarRef(ref_mask, ids[0..len], chars[0..len], room);
                 const got_cnt = applyPlainCharBound(got_mask, ids[0..len], chars[0..len], room);
-                try testing.expectEqual(want_cnt, got_cnt);
-                try testing.expectEqualSlices(bool, ref_mask, got_mask);
+                try std.testing.expectEqual(want_cnt, got_cnt);
+                try std.testing.expectEqualSlices(bool, ref_mask, got_mask);
             }
         }
     }
@@ -1884,8 +1883,8 @@ test "applyPlainCharBound: SIMD parity across lengths, all 4-lane masks, tails, 
             @memset(got_mask, false);
             const want_cnt = applyPlainCharBoundScalarRef(ref_mask, ids257[0..l], chars257[0..l], room);
             const got_cnt = applyPlainCharBound(got_mask, ids257[0..l], chars257[0..l], room);
-            try testing.expectEqual(want_cnt, got_cnt);
-            try testing.expectEqualSlices(bool, ref_mask, got_mask);
+            try std.testing.expectEqual(want_cnt, got_cnt);
+            try std.testing.expectEqualSlices(bool, ref_mask, got_mask);
         }
     }
 }
@@ -1909,7 +1908,7 @@ test "canStartInStringBody & buildMask: prefilter drops provably-dead tokens, ke
         "\xF0\x9F\x98", // truncated 4-byte UTF-8
         "abc\xF4", // valid ASCII ending in truncated 4-byte lead
     }) |keep| {
-        try testing.expect(canStartInStringBody(keep));
+        try std.testing.expect(canStartInStringBody(keep));
     }
     for ([_][]const u8{
         "\n",
@@ -1931,164 +1930,164 @@ test "canStartInStringBody & buildMask: prefilter drops provably-dead tokens, ke
         "\\uD83Da",
         "\\uD83D\"",
     }) |drop| {
-        try testing.expect(!canStartInStringBody(drop));
+        try std.testing.expect(!canStartInStringBody(drop));
     }
 
     // 2. Full byte-by-byte bruteMask parity on `additionalProperties: true` (exercises 2-level @ctz walk,
     // len==2 direct mark, and bc_snap for len>=3) + unbounded string body with truncated UTF-8 tokens.
-    var schema = try parseSchema(testing.allocator,
+    var schema = try parseSchema(std.testing.allocator,
         \\{"type":"object","properties":{"k":{"type":"string"}},"additionalProperties":true}
     );
     defer schema.deinit();
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
 
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     const vocab = try comprehensiveProbeVocab(arena.allocator());
     var tb = try TokenBytes.init(arena, vocab, @intCast(vocab.len - 1));
     defer tb.deinit();
 
-    const fast = try testing.allocator.alloc(bool, vocab.len);
-    defer testing.allocator.free(fast);
-    const brute = try testing.allocator.alloc(bool, vocab.len);
-    defer testing.allocator.free(brute);
+    const fast = try std.testing.allocator.alloc(bool, vocab.len);
+    defer std.testing.allocator.free(fast);
+    const brute = try std.testing.allocator.alloc(bool, vocab.len);
+    defer std.testing.allocator.free(brute);
 
     const doc = "{\"\\u006b\":\"hi\\n\\u00e9日本\",\"free\":[1,true,null]}";
     for (doc) |byte| {
         const res = buildMask(&g, &tb, fast);
         try bruteMask(&g, &tb, brute);
-        try testing.expectEqualSlices(bool, brute, fast);
-        try testing.expectEqual(countMaskTrue(brute), res.allowed);
-        try testing.expect(g.acceptByte(byte));
+        try std.testing.expectEqualSlices(bool, brute, fast);
+        try std.testing.expectEqual(countMaskTrue(brute), res.allowed);
+        try std.testing.expect(g.acceptByte(byte));
     }
     const final_res = buildMask(&g, &tb, fast);
     try bruteMask(&g, &tb, brute);
-    try testing.expectEqualSlices(bool, brute, fast);
-    try testing.expectEqual(countMaskTrue(brute), final_res.allowed);
-    try testing.expect(fast[vocab.len - 1]); // EOS allowed on complete root
+    try std.testing.expectEqualSlices(bool, brute, fast);
+    try std.testing.expectEqual(countMaskTrue(brute), final_res.allowed);
+    try std.testing.expect(fast[vocab.len - 1]); // EOS allowed on complete root
 }
 
 test "buildMask: a bounded string body reuses the probed set for a room it already filled" {
-    var schema = try parseSchema(testing.allocator, "{\"type\":\"string\",\"maxLength\":6}");
+    var schema = try parseSchema(std.testing.allocator, "{\"type\":\"string\",\"maxLength\":6}");
     defer schema.deinit();
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
 
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     const vocab = try syntheticVocab(arena.allocator());
     var tb = try TokenBytes.init(arena, vocab, @intCast(vocab.len - 1));
     defer tb.deinit();
     const n_other: u32 = @intCast(tb.string_body_noquote.len + tb.string_body_quote.len);
     const quotes: u32 = @intCast(tb.string_body_quote.len);
-    try testing.expect(n_other > 0);
-    try testing.expect(quotes > 0 and quotes < n_other);
+    try std.testing.expect(n_other > 0);
+    try std.testing.expect(quotes > 0 and quotes < n_other);
 
-    const fast = try testing.allocator.alloc(bool, vocab.len);
-    defer testing.allocator.free(fast);
-    const brute = try testing.allocator.alloc(bool, vocab.len);
-    defer testing.allocator.free(brute);
+    const fast = try std.testing.allocator.alloc(bool, vocab.len);
+    defer std.testing.allocator.free(fast);
+    const brute = try std.testing.allocator.alloc(bool, vocab.len);
+    defer std.testing.allocator.free(brute);
 
-    try testing.expect(g.acceptByte('"'));
-    try testing.expectEqual(@as(?u32, 6), g.stringBodyRoom());
+    try std.testing.expect(g.acceptByte('"'));
+    try std.testing.expectEqual(@as(?u32, 6), g.stringBodyRoom());
     const cold = buildMask(&g, &tb, fast);
-    try testing.expectEqual(n_other, cold.probed);
+    try std.testing.expectEqual(n_other, cold.probed);
     const warm = buildMask(&g, &tb, fast);
-    try testing.expectEqual(quotes, warm.probed);
-    try testing.expectEqual(cold.allowed, warm.allowed);
+    try std.testing.expectEqual(quotes, warm.probed);
+    try std.testing.expectEqual(cold.allowed, warm.allowed);
     try bruteMask(&g, &tb, brute);
-    try testing.expectEqualSlices(bool, brute, fast);
+    try std.testing.expectEqualSlices(bool, brute, fast);
 
     // A second room fills a new slot and agrees with the full walk again.
-    try testing.expect(g.acceptByte('a'));
-    try testing.expectEqual(@as(?u32, 5), g.stringBodyRoom());
+    try std.testing.expect(g.acceptByte('a'));
+    try std.testing.expectEqual(@as(?u32, 5), g.stringBodyRoom());
     const room5 = buildMask(&g, &tb, fast);
-    try testing.expectEqual(n_other, room5.probed);
+    try std.testing.expectEqual(n_other, room5.probed);
     try bruteMask(&g, &tb, brute);
-    try testing.expectEqualSlices(bool, brute, fast);
-    try testing.expectEqual(quotes, buildMask(&g, &tb, fast).probed);
+    try std.testing.expectEqualSlices(bool, brute, fast);
+    try std.testing.expectEqual(quotes, buildMask(&g, &tb, fast).probed);
     const hit = tb.string_body_cache.lookup(5) orelse return error.TestExpectedEqual;
     hit.release();
 }
 
 test "buildMask: an unbounded string body caches under its own room and a minLength quote is still probed" {
-    var schema = try parseSchema(testing.allocator, "{\"type\":\"string\",\"minLength\":2}");
+    var schema = try parseSchema(std.testing.allocator, "{\"type\":\"string\",\"minLength\":2}");
     defer schema.deinit();
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
 
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     const vocab = try syntheticVocab(arena.allocator());
     var tb = try TokenBytes.init(arena, vocab, @intCast(vocab.len - 1));
     defer tb.deinit();
-    const fast = try testing.allocator.alloc(bool, vocab.len);
-    defer testing.allocator.free(fast);
-    const brute = try testing.allocator.alloc(bool, vocab.len);
-    defer testing.allocator.free(brute);
+    const fast = try std.testing.allocator.alloc(bool, vocab.len);
+    defer std.testing.allocator.free(fast);
+    const brute = try std.testing.allocator.alloc(bool, vocab.len);
+    defer std.testing.allocator.free(brute);
 
     const quotes: u32 = @intCast(tb.string_body_quote.len);
     const n_other: u32 = @intCast(tb.string_body_noquote.len + tb.string_body_quote.len);
 
-    try testing.expect(g.acceptByte('"'));
-    try testing.expectEqual(@as(?u32, std.math.maxInt(u32)), g.stringBodyRoom());
-    try testing.expectEqual(n_other, buildMask(&g, &tb, fast).probed);
-    try testing.expectEqual(quotes, buildMask(&g, &tb, fast).probed);
+    try std.testing.expect(g.acceptByte('"'));
+    try std.testing.expectEqual(@as(?u32, std.math.maxInt(u32)), g.stringBodyRoom());
+    try std.testing.expectEqual(n_other, buildMask(&g, &tb, fast).probed);
+    try std.testing.expectEqual(quotes, buildMask(&g, &tb, fast).probed);
     try bruteMask(&g, &tb, brute);
-    try testing.expectEqualSlices(bool, brute, fast);
+    try std.testing.expectEqualSlices(bool, brute, fast);
     const hit = tb.string_body_cache.lookup(std.math.maxInt(u32)) orelse return error.TestExpectedEqual;
     hit.release();
 }
 
 test "buildMask: the room-keyed cache replaces old entries instead of wedging, and is shared across schemas" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     const vocab = try syntheticVocab(arena.allocator());
     var tb = try TokenBytes.init(arena, vocab, @intCast(vocab.len - 1));
     defer tb.deinit();
-    const fast = try testing.allocator.alloc(bool, vocab.len);
-    defer testing.allocator.free(fast);
-    const brute = try testing.allocator.alloc(bool, vocab.len);
-    defer testing.allocator.free(brute);
+    const fast = try std.testing.allocator.alloc(bool, vocab.len);
+    defer std.testing.allocator.free(fast);
+    const brute = try std.testing.allocator.alloc(bool, vocab.len);
+    defer std.testing.allocator.free(brute);
     const quotes: u32 = @intCast(tb.string_body_quote.len);
 
     // Far more distinct rooms than slots: every step must still fill (and agree with the full walk).
-    var schema = try parseSchema(testing.allocator, "{\"type\":\"string\",\"maxLength\":200}");
+    var schema = try parseSchema(std.testing.allocator, "{\"type\":\"string\",\"maxLength\":200}");
     defer schema.deinit();
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
-    try testing.expect(g.acceptByte('"'));
+    try std.testing.expect(g.acceptByte('"'));
     for (0..StringBodyCache.slots * 3) |_| {
         const res = buildMask(&g, &tb, fast);
-        try testing.expect(res.probed > quotes);
+        try std.testing.expect(res.probed > quotes);
         try bruteMask(&g, &tb, brute);
-        try testing.expectEqualSlices(bool, brute, fast);
-        try testing.expect(g.acceptByte('a'));
+        try std.testing.expectEqualSlices(bool, brute, fast);
+        try std.testing.expect(g.acceptByte('a'));
     }
     // A different schema with the same room reuses the entry the first one left behind.
     _ = buildMask(&g, &tb, fast);
     const room = g.stringBodyRoom().?;
-    var other = try parseSchema(testing.allocator, "{\"type\":\"string\",\"maxLength\":200}");
+    var other = try parseSchema(std.testing.allocator, "{\"type\":\"string\",\"maxLength\":200}");
     defer other.deinit();
-    var g2 = try Grammar.init(testing.allocator, &other);
+    var g2 = try Grammar.init(std.testing.allocator, &other);
     defer g2.deinit();
-    try testing.expect(g2.acceptByte('"'));
-    for (0..StringBodyCache.slots * 3) |_| try testing.expect(g2.acceptByte('a'));
-    try testing.expectEqual(@as(?u32, room), g2.stringBodyRoom());
+    try std.testing.expect(g2.acceptByte('"'));
+    for (0..StringBodyCache.slots * 3) |_| try std.testing.expect(g2.acceptByte('a'));
+    try std.testing.expectEqual(@as(?u32, room), g2.stringBodyRoom());
     const shared = tb.string_body_cache.lookup(room) orelse return error.TestExpectedEqual;
     shared.release();
-    try testing.expectEqual(quotes, buildMask(&g2, &tb, fast).probed);
+    try std.testing.expectEqual(quotes, buildMask(&g2, &tb, fast).probed);
     try bruteMask(&g2, &tb, brute);
-    try testing.expectEqualSlices(bool, brute, fast);
+    try std.testing.expectEqualSlices(bool, brute, fast);
 }
 
 test "StringBodyCache: a pinned slot is never rewritten, and a collision after release replaces it" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     const vocab = try syntheticVocab(arena.allocator());
     var tb = try TokenBytes.init(arena, vocab, @intCast(vocab.len - 1));
     defer tb.deinit();
-    var schema = try parseSchema(testing.allocator, "{\"type\":\"string\"}");
+    var schema = try parseSchema(std.testing.allocator, "{\"type\":\"string\"}");
     defer schema.deinit();
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
-    try testing.expect(g.acceptByte('"'));
+    try std.testing.expect(g.acceptByte('"'));
     var snap: Grammar.Snapshot = undefined;
     g.snapshotIntoSlot(0, &snap);
 
@@ -2099,20 +2098,20 @@ test "StringBodyCache: a pinned slot is never rewritten, and a collision after r
     const first = cache.fill(3, offs, lens, tb.probe_bytes, &g, &snap, &probed).?;
     // Same slot (3 + slots), pinned by `first`: the filler must back off and leave room 3 intact.
     const clash: u32 = 3 + StringBodyCache.slots;
-    try testing.expect(cache.fill(clash, offs, lens, tb.probe_bytes, &g, &snap, &probed) == null);
+    try std.testing.expect(cache.fill(clash, offs, lens, tb.probe_bytes, &g, &snap, &probed) == null);
     first.release();
-    try testing.expect(cache.lookup(clash) == null);
+    try std.testing.expect(cache.lookup(clash) == null);
     const hit3 = cache.lookup(3) orelse return error.TestExpectedEqual;
     hit3.release();
     const second = cache.fill(clash, offs, lens, tb.probe_bytes, &g, &snap, &probed).?;
     second.release();
-    try testing.expect(cache.lookup(3) == null);
+    try std.testing.expect(cache.lookup(3) == null);
     const hit = cache.lookup(clash) orelse return error.TestExpectedEqual;
     hit.release();
 }
 
 test "buildMask: deep recursive seen_heap (> 8 words) and padded-vocab mask preserve tail and match bruteMask" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     const vocab = try syntheticVocab(arena.allocator());
     var tb = try TokenBytes.init(arena, vocab, @intCast(vocab.len - 1));
@@ -2122,7 +2121,7 @@ test "buildMask: deep recursive seen_heap (> 8 words) and padded-vocab mask pres
     defer schema.deinit();
     var g = try Grammar.init(a, &schema);
     defer g.deinit();
-    try testing.expect(g.seen_heap != null);
+    try std.testing.expect(g.seen_heap != null);
 
     // Allocate padded mask longer than tb.bytes.len with pre-zeroed tail.
     const pad_len = vocab.len + 17;
@@ -2134,22 +2133,22 @@ test "buildMask: deep recursive seen_heap (> 8 words) and padded-vocab mask pres
 
     // Descend 12 levels deep (12 seen words > 8 inline cap) so all 3 snapshot slots exercise seen_heap.
     for (0..12) |_| {
-        for ("{\"a\":") |ch| try testing.expect(g.acceptByte(ch));
+        for ("{\"a\":") |ch| try std.testing.expect(g.acceptByte(ch));
     }
-    try testing.expect(g.seen_len == 12);
+    try std.testing.expect(g.seen_len == 12);
 
     // Probe non-string and string-body states at depth 12.
     for ("{\"b\":\"hi\"}") |ch| {
         _ = buildMask(&g, &tb, padded);
         try bruteMask(&g, &tb, brute);
-        try testing.expectEqualSlices(bool, brute, padded[0..vocab.len]);
-        for (padded[vocab.len..]) |tail_bit| try testing.expect(!tail_bit);
-        try testing.expect(g.acceptByte(ch));
+        try std.testing.expectEqualSlices(bool, brute, padded[0..vocab.len]);
+        for (padded[vocab.len..]) |tail_bit| try std.testing.expect(!tail_bit);
+        try std.testing.expect(g.acceptByte(ch));
     }
 }
 
 test "StringBodyCache partial last word (len % 64 != 0) and second_two_end all-2 / all-3+ / mixed / empty buckets" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
 
     // 1. Construct vocabs with string_body_noquote.len in {0, 1, 63, 64, 65, 127, 129} to hammer @ctz bitset tail!
     for ([_]usize{ 0, 1, 63, 64, 65, 127, 129 }) |n_nq| {
@@ -2180,7 +2179,7 @@ test "StringBodyCache partial last word (len % 64 != 0) and second_two_end all-2
 
         var tb = try TokenBytes.init(arena, vocab.items, @intCast(vocab.items.len - 1));
         defer tb.deinit();
-        try testing.expectEqual(n_nq, tb.string_body_noquote.len);
+        try std.testing.expectEqual(n_nq, tb.string_body_noquote.len);
 
         // Verify second_two_end invariants across all (b, c).
         for (0..256) |b| {
@@ -2188,10 +2187,10 @@ test "StringBodyCache partial last word (len % 64 != 0) and second_two_end all-2
                 const lo = tb.second_off[b][c];
                 const two_end = tb.second_two_end[b][c];
                 const hi = tb.second_off[b][c + 1];
-                try testing.expect(lo <= two_end and two_end <= hi);
+                try std.testing.expect(lo <= two_end and two_end <= hi);
                 const lens = tb.by_first_multi[b].items(.len);
-                for (lo..two_end) |idx| try testing.expectEqual(@as(u32, 2), lens[idx]);
-                for (two_end..hi) |idx| try testing.expect(lens[idx] >= 3);
+                for (lo..two_end) |idx| try std.testing.expectEqual(@as(u32, 2), lens[idx]);
+                for (two_end..hi) |idx| try std.testing.expect(lens[idx] >= 3);
             }
         }
 
@@ -2211,22 +2210,22 @@ test "StringBodyCache partial last word (len % 64 != 0) and second_two_end all-2
             for (0..2) |_| {
                 const res = buildMask(&g, &tb, fast);
                 try bruteMask(&g, &tb, brute);
-                try testing.expectEqualSlices(bool, brute, fast);
+                try std.testing.expectEqualSlices(bool, brute, fast);
                 var want_allowed: u32 = 0;
                 for (brute) |ok| want_allowed += @intFromBool(ok);
-                try testing.expectEqual(want_allowed, res.allowed);
+                try std.testing.expectEqual(want_allowed, res.allowed);
             }
-            try testing.expect(g.acceptByte(ch));
+            try std.testing.expect(g.acceptByte(ch));
         }
         // Also check complete state (EOS allowed).
         _ = buildMask(&g, &tb, fast);
         try bruteMask(&g, &tb, brute);
-        try testing.expectEqualSlices(bool, brute, fast);
+        try std.testing.expectEqualSlices(bool, brute, fast);
     }
 }
 
 test "token_mask: TokenBytes.initInto writes in-place with exact parity and cleans up arena on OOM" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     const vocab = [_]?[]const u8{
         "{",     "}",    "a",    "ab",  "abc",
         "ac",    "acd",  "a\"b", "\\n", "\"end",
@@ -2252,25 +2251,25 @@ test "token_mask: TokenBytes.initInto writes in-place with exact parity and clea
         const ids = slice.items(.id);
         const offs = slice.items(.off);
         const lens = slice.items(.len);
-        try testing.expectEqual(box.second_off[b][SECOND_BYTES], @as(u32, @intCast(ids.len)));
+        try std.testing.expectEqual(box.second_off[b][SECOND_BYTES], @as(u32, @intCast(ids.len)));
         for (0..SECOND_BYTES) |c| {
             const s = box.second_off[b][c];
             const m = box.second_two_end[b][c];
             const e = box.second_off[b][c + 1];
-            try testing.expect(s <= m and m <= e);
+            try std.testing.expect(s <= m and m <= e);
             for (s..m) |k| {
                 const tok = vocab[ids[k]].?;
-                try testing.expectEqual(@as(usize, 2), tok.len);
-                try testing.expectEqual(@as(u8, @intCast(b)), tok[0]);
-                try testing.expectEqual(@as(u8, @intCast(c)), tok[1]);
-                try testing.expectEqualStrings(tok, box.probe_bytes[offs[k]..][0..lens[k]]);
+                try std.testing.expectEqual(@as(usize, 2), tok.len);
+                try std.testing.expectEqual(@as(u8, @intCast(b)), tok[0]);
+                try std.testing.expectEqual(@as(u8, @intCast(c)), tok[1]);
+                try std.testing.expectEqualStrings(tok, box.probe_bytes[offs[k]..][0..lens[k]]);
             }
             for (m..e) |k| {
                 const tok = vocab[ids[k]].?;
-                try testing.expect(tok.len >= 3);
-                try testing.expectEqual(@as(u8, @intCast(b)), tok[0]);
-                try testing.expectEqual(@as(u8, @intCast(c)), tok[1]);
-                try testing.expectEqualStrings(tok, box.probe_bytes[offs[k]..][0..lens[k]]);
+                try std.testing.expect(tok.len >= 3);
+                try std.testing.expectEqual(@as(u8, @intCast(b)), tok[0]);
+                try std.testing.expectEqual(@as(u8, @intCast(c)), tok[1]);
+                try std.testing.expectEqualStrings(tok, box.probe_bytes[offs[k]..][0..lens[k]]);
             }
         }
     }
@@ -2278,7 +2277,7 @@ test "token_mask: TokenBytes.initInto writes in-place with exact parity and clea
     // Verify OOM during initInto frees the passed arena without leaking.
     var fail_index: usize = 0;
     while (fail_index < 32) : (fail_index += 1) {
-        var failing = testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
         const oom_box = try a.create(TokenBytes);
         defer a.destroy(oom_box);
         const oom_arena = std.heap.ArenaAllocator.init(failing.allocator());
@@ -2286,7 +2285,7 @@ test "token_mask: TokenBytes.initInto writes in-place with exact parity and clea
             oom_box.deinit();
             break;
         } else |err| {
-            try testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(error.OutOfMemory, err);
         }
     }
 }

@@ -9,7 +9,6 @@
 //!   * minLength / maxLength
 //!   * minItems / maxItems
 //!   * minimum / maximum / exclusiveMinimum / exclusiveMaximum
-//!   * pattern (regex; see regex.zig)
 //!   * $ref to a local JSON pointer (`#`, `#/$defs/Name`, `#/definitions/Name`),
 //!     recursive refs included; any other ref relaxes to `any` and is named in `Schema.relaxed`
 //!   * the boolean schemas `true` (any value) and `false` (no value)
@@ -18,10 +17,9 @@
 //! A schema no value can meet, or a count past u32, is refused by name (`Detail`), never relaxed.
 //!
 //! A `Schema` owns an arena allocator; freeing the schema frees every node, string,
-//! property name, and compiled regex in one shot.
+//! and property name in one shot.
 
 const std = @import("std");
-const regex = @import("regex.zig");
 const tokenizer_types = @import("tokenizer_types.zig");
 
 pub const Kind = enum {
@@ -51,7 +49,6 @@ pub const Node = struct {
     // string
     str_min_len: ?u32 = null,
     str_max_len: ?u32 = null,
-    str_pattern: ?*const regex.Nfa = null,
 
     // number / integer
     num_min: ?f64 = null,
@@ -96,7 +93,6 @@ pub const Schema = struct {
     /// Upper bound on simultaneous `seen` u64 words across all open objects up to depth `max_schema_depth`.
     max_seen_words: u32 = 0,
     /// The first construct the parser relaxed to `any` (an unresolved `$ref`), named; null when there is none.
-    /// The grammar's own best-effort constructs (anyOf, pattern, numeric bounds) are not counted here.
     relaxed: ?[]const u8 = null,
 
     pub fn deinit(self: *Schema) void {
@@ -110,10 +106,6 @@ pub const max_schema_depth: usize = tokenizer_types.max_schema_depth;
 pub const max_schema_visits: usize = tokenizer_types.max_schema_visits;
 /// Maximum raw entries accepted in a `"type": [...]` list before deduplication.
 pub const max_type_list_len: usize = tokenizer_types.max_type_list_len;
-/// Maximum compiled regex `pattern` constraints per schema.
-pub const max_schema_patterns: usize = 64;
-/// Maximum cumulative compiled NFA states across all `pattern`s in one schema.
-pub const max_schema_regex_states: usize = 8192;
 
 /// Shared global node-visit budget for JSON Schema traversal (`json_schema.zig` and `tool_schema.zig`).
 /// Caps total visited schema nodes across branching (`anyOf`/`oneOf`/`allOf`), `$ref` hops,
@@ -124,7 +116,6 @@ pub const ParseError = error{
     InvalidSchema,
     UnsupportedConstruct,
     OutOfMemory,
-    InvalidPattern,
 };
 
 /// What `parseExplained` could not enforce, in words a client can act on.
@@ -174,8 +165,6 @@ const Ctx = struct {
     track_unsettled: bool = false,
     hit_unsettled: bool = false,
     budget: SchemaVisitBudget = .{},
-    pattern_count: usize = 0,
-    regex_states_used: usize = 0,
     detail: ?*Detail = null,
     relaxed: ?[]const u8 = null,
 
@@ -532,7 +521,6 @@ fn parseAnyOf(ctx: *Ctx, key: []const u8, v: std.json.Value, depth: usize) Parse
 }
 
 fn parseSingleType(ctx: *Ctx, obj: std.json.ObjectMap, t: []const u8, depth: usize) ParseError!*const Node {
-    const arena = ctx.arena;
     const node = try ctx.allocNode(.{ .kind = .any });
 
     if (std.mem.eql(u8, t, "null")) {
@@ -548,28 +536,10 @@ fn parseSingleType(ctx: *Ctx, obj: std.json.ObjectMap, t: []const u8, depth: usi
             .num_excl_max = readF64(obj, "exclusiveMaximum"),
         };
     } else if (std.mem.eql(u8, t, "string")) {
-        var pattern_nfa: ?*const regex.Nfa = null;
-        if (obj.get("pattern")) |pv| {
-            if (pv != .string) return ctx.invalid("'pattern' must be a string", .{});
-            if (ctx.pattern_count >= max_schema_patterns) {
-                return ctx.refuse(error.InvalidPattern, "schema exceeds maximum of {d} string 'pattern' constraints", .{max_schema_patterns});
-            }
-            const remaining = max_schema_regex_states -| ctx.regex_states_used;
-            if (remaining == 0) {
-                return ctx.refuse(error.InvalidPattern, "schema exceeds maximum compiled 'pattern' state budget ({d})", .{max_schema_regex_states});
-            }
-            pattern_nfa = regex.compileWithStateLimit(arena, pv.string, remaining) catch |err| return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.RegexTooDeep => ctx.refuse(error.InvalidPattern, "string 'pattern' nesting exceeds maximum depth {d}", .{regex.max_parse_depth}),
-                else => ctx.refuse(error.InvalidPattern, "string 'pattern' {s} does not compile or exceeds state budget", .{pv.string[0..@min(pv.string.len, 48)]}),
-            };
-            ctx.pattern_count += 1;
-            ctx.regex_states_used += pattern_nfa.?.stateCount();
-        }
         const min = try readCount(ctx, obj, "minLength");
         const max = try readCount(ctx, obj, "maxLength");
         if (min != null and max != null and min.? > max.?) return ctx.invalid("'minLength' {d} exceeds 'maxLength' {d}", .{ min.?, max.? });
-        node.* = .{ .kind = .string, .str_min_len = min, .str_max_len = max, .str_pattern = pattern_nfa };
+        node.* = .{ .kind = .string, .str_min_len = min, .str_max_len = max };
     } else if (std.mem.eql(u8, t, "array")) {
         const min = try readCount(ctx, obj, "minItems");
         var max = try readCount(ctx, obj, "maxItems");
@@ -711,7 +681,6 @@ const EnumSiblings = struct {
     types: EnumTypeMask,
     str_min: ?u32 = null,
     str_max: ?u32 = null,
-    str_pattern: ?*const regex.Nfa = null,
     arr_min: ?u32 = null,
     arr_max: ?u32 = null,
     arr_items: ?*const Node = null,
@@ -748,13 +717,6 @@ const EnumSiblings = struct {
                     const cp_len = std.unicode.utf8CountCodepoints(s) catch break :blk false;
                     if (self.str_min) |lo| if (cp_len < lo) break :blk false;
                     if (self.str_max) |hi| if (cp_len > hi) break :blk false;
-                }
-                if (self.str_pattern) |nfa| {
-                    const matched = regex.search(ctx.arena, nfa, s) catch |err| return switch (err) {
-                        error.OutOfMemory => error.OutOfMemory,
-                        else => false,
-                    };
-                    if (!matched) break :blk false;
                 }
                 break :blk true;
             },
@@ -843,13 +805,6 @@ fn nodeMatchesValue(ctx: *Ctx, node: *const Node, v: std.json.Value, depth: usiz
                     const cp_len = std.unicode.utf8CountCodepoints(s) catch break :blk false;
                     if (node.str_min_len) |lo| if (cp_len < lo) break :blk false;
                     if (node.str_max_len) |hi| if (cp_len > hi) break :blk false;
-                }
-                if (node.str_pattern) |nfa| {
-                    const matched = regex.search(ctx.arena, nfa, s) catch |err| return switch (err) {
-                        error.OutOfMemory => error.OutOfMemory,
-                        else => false,
-                    };
-                    if (!matched) break :blk false;
                 }
                 break :blk true;
             },
@@ -1001,24 +956,6 @@ fn parseEnumSiblings(ctx: *Ctx, obj: std.json.ObjectMap, depth: usize) ParseErro
     var out: EnumSiblings = .{ .types = types };
 
     if (types.string) {
-        if (obj.get("pattern")) |pv| {
-            if (pv != .string) return ctx.invalid("'pattern' must be a string", .{});
-            if (ctx.pattern_count >= max_schema_patterns) {
-                return ctx.refuse(error.InvalidPattern, "schema exceeds maximum of {d} string 'pattern' constraints", .{max_schema_patterns});
-            }
-            const remaining = max_schema_regex_states -| ctx.regex_states_used;
-            if (remaining == 0) {
-                return ctx.refuse(error.InvalidPattern, "schema exceeds maximum compiled 'pattern' state budget ({d})", .{max_schema_regex_states});
-            }
-            const pattern_nfa = regex.compileWithStateLimit(ctx.arena, pv.string, remaining) catch |err| return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.RegexTooDeep => ctx.refuse(error.InvalidPattern, "string 'pattern' nesting exceeds maximum depth {d}", .{regex.max_parse_depth}),
-                else => ctx.refuse(error.InvalidPattern, "string 'pattern' {s} does not compile or exceeds state budget", .{pv.string[0..@min(pv.string.len, 48)]}),
-            };
-            ctx.pattern_count += 1;
-            ctx.regex_states_used += pattern_nfa.stateCount();
-            out.str_pattern = pattern_nfa;
-        }
         out.str_min = try readCount(ctx, obj, "minLength");
         out.str_max = try readCount(ctx, obj, "maxLength");
         if (out.str_min != null and out.str_max != null and out.str_min.? > out.str_max.?) {
@@ -1355,121 +1292,119 @@ fn readF64(obj: std.json.ObjectMap, key: []const u8) ?f64 {
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
-const testing = std.testing;
-
 fn parseStr(gpa: std.mem.Allocator, src: []const u8) !Schema {
-    const v = try std.json.parseFromSlice(std.json.Value, gpa, src, .{});
+    const v = try @import("quicktok").json.parseFromSlice(std.json.Value, gpa, src, .{});
     defer v.deinit();
     return parse(gpa, v.value);
 }
 
 test "parse simple object schema with required" {
-    var s = try parseStr(testing.allocator,
+    var s = try parseStr(std.testing.allocator,
         \\{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}
     );
     defer s.deinit();
-    try testing.expectEqual(Kind.object, s.root.kind);
-    try testing.expectEqual(@as(usize, 1), s.root.obj_properties.len);
-    try testing.expectEqualStrings("name", s.root.obj_properties[0].name);
-    try testing.expect(s.root.obj_properties[0].required);
-    try testing.expectEqual(Kind.string, s.root.obj_properties[0].schema.kind);
-    try testing.expect(!s.root.obj_additional);
+    try std.testing.expectEqual(Kind.object, s.root.kind);
+    try std.testing.expectEqual(@as(usize, 1), s.root.obj_properties.len);
+    try std.testing.expectEqualStrings("name", s.root.obj_properties[0].name);
+    try std.testing.expect(s.root.obj_properties[0].required);
+    try std.testing.expectEqual(Kind.string, s.root.obj_properties[0].schema.kind);
+    try std.testing.expect(!s.root.obj_additional);
 }
 
 test "additionalProperties defaults to false (OpenAI strict)" {
-    var s = try parseStr(testing.allocator, "{\"type\":\"object\"}");
+    var s = try parseStr(std.testing.allocator, "{\"type\":\"object\"}");
     defer s.deinit();
-    try testing.expect(!s.root.obj_additional);
+    try std.testing.expect(!s.root.obj_additional);
 }
 
 test "additionalProperties:true is honored" {
-    var s = try parseStr(testing.allocator, "{\"type\":\"object\",\"additionalProperties\":true}");
+    var s = try parseStr(std.testing.allocator, "{\"type\":\"object\",\"additionalProperties\":true}");
     defer s.deinit();
-    try testing.expect(s.root.obj_additional);
+    try std.testing.expect(s.root.obj_additional);
 }
 
 test "anyOf becomes any_of node" {
-    var s = try parseStr(testing.allocator,
+    var s = try parseStr(std.testing.allocator,
         \\{"anyOf":[{"type":"string"},{"type":"null"}]}
     );
     defer s.deinit();
-    try testing.expectEqual(Kind.any_of, s.root.kind);
-    try testing.expectEqual(@as(usize, 2), s.root.any_of_options.len);
-    try testing.expectEqual(Kind.string, s.root.any_of_options[0].kind);
-    try testing.expectEqual(Kind.null_, s.root.any_of_options[1].kind);
+    try std.testing.expectEqual(Kind.any_of, s.root.kind);
+    try std.testing.expectEqual(@as(usize, 2), s.root.any_of_options.len);
+    try std.testing.expectEqual(Kind.string, s.root.any_of_options[0].kind);
+    try std.testing.expectEqual(Kind.null_, s.root.any_of_options[1].kind);
 }
 
 test "type as array compiles to any_of" {
-    var s = try parseStr(testing.allocator,
+    var s = try parseStr(std.testing.allocator,
         \\{"type":["string","null"]}
     );
     defer s.deinit();
-    try testing.expectEqual(Kind.any_of, s.root.kind);
-    try testing.expectEqual(@as(usize, 2), s.root.any_of_options.len);
+    try std.testing.expectEqual(Kind.any_of, s.root.kind);
+    try std.testing.expectEqual(@as(usize, 2), s.root.any_of_options.len);
 }
 
 test "enum strings stay decoded and the other values render to canonical JSON, each sorted" {
-    var s = try parseStr(testing.allocator,
+    var s = try parseStr(std.testing.allocator,
         \\{"enum":["text","cruise_cards",42,true,null,"\u00e9",{"b":1,"a":[2]}]}
     );
     defer s.deinit();
-    try testing.expectEqual(Kind.enum_, s.root.kind);
+    try std.testing.expectEqual(Kind.enum_, s.root.kind);
     const strings = [_][]const u8{ "cruise_cards", "text", "\u{e9}" };
-    try testing.expectEqual(strings.len, s.root.enum_strings.len);
-    for (strings, s.root.enum_strings) |want, got| try testing.expectEqualStrings(want, got);
+    try std.testing.expectEqual(strings.len, s.root.enum_strings.len);
+    for (strings, s.root.enum_strings) |want, got| try std.testing.expectEqualStrings(want, got);
     const literals = [_][]const u8{ "42", "null", "true", "{\"a\":[2],\"b\":1}" };
-    try testing.expectEqual(literals.len, s.root.enum_literals.len);
-    for (literals, s.root.enum_literals) |want, got| try testing.expectEqualStrings(want, got);
+    try std.testing.expectEqual(literals.len, s.root.enum_literals.len);
+    for (literals, s.root.enum_literals) |want, got| try std.testing.expectEqualStrings(want, got);
 }
 
 test "const collapses to single-element enum" {
-    var s = try parseStr(testing.allocator, "{\"const\":\"hello\"}");
+    var s = try parseStr(std.testing.allocator, "{\"const\":\"hello\"}");
     defer s.deinit();
-    try testing.expectEqual(Kind.enum_, s.root.kind);
-    try testing.expectEqual(@as(usize, 1), s.root.enum_strings.len);
-    try testing.expectEqualStrings("hello", s.root.enum_strings[0]);
-    try testing.expectEqual(@as(usize, 0), s.root.enum_literals.len);
+    try std.testing.expectEqual(Kind.enum_, s.root.kind);
+    try std.testing.expectEqual(@as(usize, 1), s.root.enum_strings.len);
+    try std.testing.expectEqualStrings("hello", s.root.enum_strings[0]);
+    try std.testing.expectEqual(@as(usize, 0), s.root.enum_literals.len);
 }
 
 test "string constraints are captured" {
-    var s = try parseStr(testing.allocator,
+    var s = try parseStr(std.testing.allocator,
         \\{"type":"string","minLength":2,"maxLength":10}
     );
     defer s.deinit();
-    try testing.expectEqual(@as(?u32, 2), s.root.str_min_len);
-    try testing.expectEqual(@as(?u32, 10), s.root.str_max_len);
+    try std.testing.expectEqual(@as(?u32, 2), s.root.str_min_len);
+    try std.testing.expectEqual(@as(?u32, 10), s.root.str_max_len);
 }
 
 test "number constraints are captured" {
-    var s = try parseStr(testing.allocator,
+    var s = try parseStr(std.testing.allocator,
         \\{"type":"number","minimum":0,"exclusiveMaximum":1}
     );
     defer s.deinit();
-    try testing.expectEqual(@as(?f64, 0), s.root.num_min);
-    try testing.expectEqual(@as(?f64, 1), s.root.num_excl_max);
+    try std.testing.expectEqual(@as(?f64, 0), s.root.num_min);
+    try std.testing.expectEqual(@as(?f64, 1), s.root.num_excl_max);
 }
 
 test "array with items schema" {
-    var s = try parseStr(testing.allocator,
+    var s = try parseStr(std.testing.allocator,
         \\{"type":"array","items":{"type":"integer"},"minItems":1,"maxItems":3}
     );
     defer s.deinit();
-    try testing.expectEqual(Kind.array, s.root.kind);
-    try testing.expect(s.root.arr_items != null);
-    try testing.expectEqual(Kind.integer, s.root.arr_items.?.kind);
-    try testing.expectEqual(@as(?u32, 1), s.root.arr_min_items);
-    try testing.expectEqual(@as(?u32, 3), s.root.arr_max_items);
+    try std.testing.expectEqual(Kind.array, s.root.kind);
+    try std.testing.expect(s.root.arr_items != null);
+    try std.testing.expectEqual(Kind.integer, s.root.arr_items.?.kind);
+    try std.testing.expectEqual(@as(?u32, 1), s.root.arr_min_items);
+    try std.testing.expectEqual(@as(?u32, 3), s.root.arr_max_items);
 }
 
 test "properties are sorted alphabetically" {
-    var s = try parseStr(testing.allocator,
+    var s = try parseStr(std.testing.allocator,
         \\{"type":"object","properties":{"z":{"type":"string"},"a":{"type":"number"},"m":{"type":"boolean"}}}
     );
     defer s.deinit();
-    try testing.expectEqual(@as(usize, 3), s.root.obj_properties.len);
-    try testing.expectEqualStrings("a", s.root.obj_properties[0].name);
-    try testing.expectEqualStrings("m", s.root.obj_properties[1].name);
-    try testing.expectEqualStrings("z", s.root.obj_properties[2].name);
+    try std.testing.expectEqual(@as(usize, 3), s.root.obj_properties.len);
+    try std.testing.expectEqualStrings("a", s.root.obj_properties[0].name);
+    try std.testing.expectEqualStrings("m", s.root.obj_properties[1].name);
+    try std.testing.expectEqualStrings("z", s.root.obj_properties[2].name);
 }
 
 test "nested cruise-app-style schema" {
@@ -1490,42 +1425,42 @@ test "nested cruise-app-style schema" {
         \\  "additionalProperties":false
         \\}
     ;
-    var s = try parseStr(testing.allocator, src);
+    var s = try parseStr(std.testing.allocator, src);
     defer s.deinit();
-    try testing.expectEqual(Kind.object, s.root.kind);
-    try testing.expectEqual(@as(usize, 1), s.root.obj_properties.len);
+    try std.testing.expectEqual(Kind.object, s.root.kind);
+    try std.testing.expectEqual(@as(usize, 1), s.root.obj_properties.len);
     const blocks = s.root.obj_properties[0].schema;
-    try testing.expectEqual(Kind.array, blocks.kind);
+    try std.testing.expectEqual(Kind.array, blocks.kind);
     const item = blocks.arr_items.?;
-    try testing.expectEqual(Kind.any_of, item.kind);
-    try testing.expectEqual(@as(usize, 1), item.any_of_options.len);
+    try std.testing.expectEqual(Kind.any_of, item.kind);
+    try std.testing.expectEqual(@as(usize, 1), item.any_of_options.len);
     const text_opt = item.any_of_options[0];
-    try testing.expectEqual(Kind.object, text_opt.kind);
+    try std.testing.expectEqual(Kind.object, text_opt.kind);
     // Type discriminator should be an enum
     var found_type = false;
     for (text_opt.obj_properties) |p| {
         if (std.mem.eql(u8, p.name, "type")) {
             found_type = true;
-            try testing.expectEqual(Kind.enum_, p.schema.kind);
-            try testing.expectEqualStrings("text", p.schema.enum_strings[0]);
+            try std.testing.expectEqual(Kind.enum_, p.schema.kind);
+            try std.testing.expectEqualStrings("text", p.schema.enum_strings[0]);
         }
     }
-    try testing.expect(found_type);
+    try std.testing.expect(found_type);
 }
 
 test "boolean schema true => any" {
-    const v = try std.json.parseFromSlice(std.json.Value, testing.allocator, "true", .{});
+    const v = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "true", .{});
     defer v.deinit();
-    var s = try parse(testing.allocator, v.value);
+    var s = try parse(std.testing.allocator, v.value);
     defer s.deinit();
-    try testing.expectEqual(Kind.any, s.root.kind);
+    try std.testing.expectEqual(Kind.any, s.root.kind);
 }
 
 test "unsupported tuple-form items returns error" {
-    const result = parseStr(testing.allocator,
+    const result = parseStr(std.testing.allocator,
         \\{"type":"array","items":[{"type":"string"},{"type":"number"}]}
     );
-    try testing.expectError(error.UnsupportedConstruct, result);
+    try std.testing.expectError(error.UnsupportedConstruct, result);
 }
 
 test "a schema the parser refuses names the construct" {
@@ -1533,26 +1468,25 @@ test "a schema the parser refuses names the construct" {
     const cases = [_]Case{
         .{ .schema = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"nonsense\"}}}", .err = error.UnsupportedConstruct, .names = "type 'nonsense'" },
         .{ .schema = "{\"type\":\"array\",\"items\":[{\"type\":\"string\"}]}", .err = error.UnsupportedConstruct, .names = "tuple" },
-        .{ .schema = "{\"type\":\"string\",\"pattern\":\"(\"}", .err = error.InvalidPattern, .names = "pattern" },
     };
     for (cases) |c| {
-        const v = try std.json.parseFromSlice(std.json.Value, testing.allocator, c.schema, .{});
+        const v = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, c.schema, .{});
         defer v.deinit();
         var detail: Detail = .{};
-        try testing.expectError(c.err, parseExplained(testing.allocator, v.value, &detail));
-        try testing.expect(std.mem.indexOf(u8, detail.text(), c.names) != null);
+        try std.testing.expectError(c.err, parseExplained(std.testing.allocator, v.value, &detail));
+        try std.testing.expect(std.mem.indexOf(u8, detail.text(), c.names) != null);
     }
 }
 
 test "schema nesting beyond the depth limit is refused, ordinary depth parses" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     const deep = max_schema_depth + 8;
     var src: std.ArrayListUnmanaged(u8) = .empty;
     defer src.deinit(a);
     for (0..deep) |_| try src.appendSlice(a, "{\"type\":\"array\",\"items\":");
     try src.appendSlice(a, "{\"type\":\"string\"}");
     for (0..deep) |_| try src.append(a, '}');
-    try testing.expectError(error.InvalidSchema, parseStr(a, src.items));
+    try std.testing.expectError(error.InvalidSchema, parseStr(a, src.items));
 
     var ok: std.ArrayListUnmanaged(u8) = .empty;
     defer ok.deinit(a);
@@ -1564,7 +1498,7 @@ test "schema nesting beyond the depth limit is refused, ordinary depth parses" {
 }
 
 test "$ref resolves through $defs and definitions; a recursive ref points back at its target" {
-    var s = try parseStr(testing.allocator,
+    var s = try parseStr(std.testing.allocator,
         \\{"type":"object","properties":{
         \\  "a":{"$ref":"#/$defs/A"},"b":{"$ref":"#/definitions/B"},"self":{"$ref":"#"},
         \\  "remote":{"$ref":"https://example.com/x.json"}},
@@ -1572,58 +1506,58 @@ test "$ref resolves through $defs and definitions; a recursive ref points back a
     );
     defer s.deinit();
     const props = s.root.obj_properties; // sorted: a, b, remote, self
-    try testing.expectEqual(Kind.string, props[0].schema.kind);
-    try testing.expectEqual(Kind.integer, props[1].schema.kind);
-    try testing.expectEqual(Kind.any, props[2].schema.kind);
-    try testing.expectEqual(s.root, props[3].schema);
-    try testing.expect(std.mem.indexOf(u8, s.relaxed.?, "https://example.com/x.json") != null);
+    try std.testing.expectEqual(Kind.string, props[0].schema.kind);
+    try std.testing.expectEqual(Kind.integer, props[1].schema.kind);
+    try std.testing.expectEqual(Kind.any, props[2].schema.kind);
+    try std.testing.expectEqual(s.root, props[3].schema);
+    try std.testing.expect(std.mem.indexOf(u8, s.relaxed.?, "https://example.com/x.json") != null);
 }
 
 test "a $ref chain that never reaches a schema relaxes to any" {
-    var s = try parseStr(testing.allocator,
+    var s = try parseStr(std.testing.allocator,
         \\{"type":"object","properties":{"loop":{"$ref":"#/$defs/A"}},"$defs":{"A":{"$ref":"#/$defs/A"}}}
     );
     defer s.deinit();
-    try testing.expectEqual(Kind.any, s.root.obj_properties[0].schema.kind);
-    try testing.expect(std.mem.indexOf(u8, s.relaxed.?, "never reaches a schema") != null);
+    try std.testing.expectEqual(Kind.any, s.root.obj_properties[0].schema.kind);
+    try std.testing.expect(std.mem.indexOf(u8, s.relaxed.?, "never reaches a schema") != null);
 }
 
 test "a JSON pointer keeps an unknown ~ escape and decodes ~0 and ~1" {
-    var s = try parseStr(testing.allocator,
+    var s = try parseStr(std.testing.allocator,
         \\{"type":"object","properties":{"a":{"$ref":"#/$defs/a~1b"},"c":{"$ref":"#/$defs/t~0"},"d":{"$ref":"#/$defs/x~2"}},
         \\ "$defs":{"a/b":{"type":"string"},"t~":{"type":"integer"},"x~2":{"type":"boolean"}}}
     );
     defer s.deinit();
-    try testing.expectEqual(Kind.string, s.root.obj_properties[0].schema.kind);
-    try testing.expectEqual(Kind.integer, s.root.obj_properties[1].schema.kind);
-    try testing.expectEqual(Kind.boolean, s.root.obj_properties[2].schema.kind);
-    try testing.expectEqual(@as(?[]const u8, null), s.relaxed);
+    try std.testing.expectEqual(Kind.string, s.root.obj_properties[0].schema.kind);
+    try std.testing.expectEqual(Kind.integer, s.root.obj_properties[1].schema.kind);
+    try std.testing.expectEqual(Kind.boolean, s.root.obj_properties[2].schema.kind);
+    try std.testing.expectEqual(@as(?[]const u8, null), s.relaxed);
 }
 
 test "a JSON pointer enforces RFC 6901 leading slash and preserves empty-string keys" {
     // "#/" addresses the empty-string key at root, "#//a" addresses root[""]["a"], "#/a/" addresses root["a"][""],
     // and "~01" decodes in RFC 6901 order to "~1" rather than "/".
-    var ok = try parseStr(testing.allocator,
+    var ok = try parseStr(std.testing.allocator,
         \\{"type":"object","properties":{"empty_root":{"$ref":"#/"},"nested_empty":{"$ref":"#//a"},"trailing_empty":{"$ref":"#/a/"},"tilde_order":{"$ref":"#/$defs/~01"}},
         \\ "":{"type":"string","a":{"type":"integer"}},
         \\ "a":{"":{"type":"boolean"}},
         \\ "$defs":{"~1":{"type":"number"},"/":{"type":"string"}}}
     );
     defer ok.deinit();
-    try testing.expectEqual(Kind.string, ok.root.obj_properties[0].schema.kind);
-    try testing.expectEqual(Kind.integer, ok.root.obj_properties[1].schema.kind);
-    try testing.expectEqual(Kind.number, ok.root.obj_properties[2].schema.kind);
-    try testing.expectEqual(Kind.boolean, ok.root.obj_properties[3].schema.kind);
-    try testing.expectEqual(@as(?[]const u8, null), ok.relaxed);
+    try std.testing.expectEqual(Kind.string, ok.root.obj_properties[0].schema.kind);
+    try std.testing.expectEqual(Kind.integer, ok.root.obj_properties[1].schema.kind);
+    try std.testing.expectEqual(Kind.number, ok.root.obj_properties[2].schema.kind);
+    try std.testing.expectEqual(Kind.boolean, ok.root.obj_properties[3].schema.kind);
+    try std.testing.expectEqual(@as(?[]const u8, null), ok.relaxed);
 
     // "#foo" lacks the leading '/' required by RFC 6901 and must not resolve root["foo"].
-    var bad = try parseStr(testing.allocator,
+    var bad = try parseStr(std.testing.allocator,
         \\{"type":"object","properties":{"x":{"$ref":"#foo"}},"foo":{"type":"string"}}
     );
     defer bad.deinit();
-    try testing.expectEqual(Kind.any, bad.root.obj_properties[0].schema.kind);
-    try testing.expect(bad.relaxed != null);
-    try testing.expect(std.mem.indexOf(u8, bad.relaxed.?, "#foo") != null);
+    try std.testing.expectEqual(Kind.any, bad.root.obj_properties[0].schema.kind);
+    try std.testing.expect(bad.relaxed != null);
+    try std.testing.expect(std.mem.indexOf(u8, bad.relaxed.?, "#foo") != null);
 }
 
 // A schema no value can meet, or a bound past what the IR holds, is refused by name: the grammar would otherwise
@@ -1648,33 +1582,33 @@ test "a schema no value meets, or a bound out of range, is refused by name" {
         .{ .schema = "{\"type\":[]}", .names = "'type'" },
     };
     for (cases) |c| {
-        const v = try std.json.parseFromSlice(std.json.Value, testing.allocator, c.schema, .{});
+        const v = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, c.schema, .{});
         defer v.deinit();
         var detail: Detail = .{};
-        const got = parseExplained(testing.allocator, v.value, &detail);
+        const got = parseExplained(std.testing.allocator, v.value, &detail);
         if (got) |s| {
             var owned = s;
             owned.deinit();
         } else |_| {}
         errdefer std.debug.print("\nschema {s}: detail '{s}'\n", .{ c.schema, detail.text() });
-        try testing.expect(std.meta.isError(got));
-        try testing.expect(std.mem.indexOf(u8, detail.text(), c.names) != null);
+        try std.testing.expect(std.meta.isError(got));
+        try std.testing.expect(std.mem.indexOf(u8, detail.text(), c.names) != null);
     }
 }
 
 test "a bound spelled as a whole float or as the client's digits is read" {
     for ([_]std.json.ParseOptions{ .{}, .{ .parse_numbers = false } }) |opts| {
-        const v = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"type\":\"string\",\"minLength\":1.0,\"maxLength\":4294967295}", opts);
+        const v = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"type\":\"string\",\"minLength\":1.0,\"maxLength\":4294967295}", opts);
         defer v.deinit();
-        var s = try parse(testing.allocator, v.value);
+        var s = try parse(std.testing.allocator, v.value);
         defer s.deinit();
-        try testing.expectEqual(@as(?u32, 1), s.root.str_min_len);
-        try testing.expectEqual(@as(?u32, std.math.maxInt(u32)), s.root.str_max_len);
+        try std.testing.expectEqual(@as(?u32, 1), s.root.str_min_len);
+        try std.testing.expectEqual(@as(?u32, std.math.maxInt(u32)), s.root.str_max_len);
     }
 }
 
 test "25-level nested duplicate type array parses in bounded time and memory (M-43)" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     // Exact 25-level nested {"type":["object","object"],"properties":{"a":...}} (~1.3 KiB)
     // previously exploded to 2^25 (~33.5M) parses and ~9 GiB RAM.
     var src: std.ArrayListUnmanaged(u8) = .empty;
@@ -1694,92 +1628,25 @@ test "25-level nested duplicate type array parses in bounded time and memory (M-
     defer a.free(cap_buf);
     var fba = std.heap.FixedBufferAllocator.init(cap_buf);
 
-    const t0 = std.Io.Clock.awake.now(testing.io);
+    const t0 = std.Io.Clock.awake.now(std.testing.io);
     var s = try parse(fba.allocator(), parsed.value);
     defer s.deinit();
-    const elapsed_ns = t0.durationTo(std.Io.Clock.awake.now(testing.io)).toNanoseconds();
+    const elapsed_ns = t0.durationTo(std.Io.Clock.awake.now(std.testing.io)).toNanoseconds();
 
-    try testing.expect(elapsed_ns < 5 * std.time.ns_per_ms);
-    try testing.expect(fba.end_index < 64 * 1024);
+    try std.testing.expect(elapsed_ns < 5 * std.time.ns_per_ms);
+    try std.testing.expect(fba.end_index < 64 * 1024);
     // Deduplicating ["object","object"] collapses to a single object node chain of depth 25.
     var cur = s.root;
     for (0..levels) |_| {
-        try testing.expectEqual(Kind.object, cur.kind);
-        try testing.expectEqual(@as(usize, 1), cur.obj_properties.len);
+        try std.testing.expectEqual(Kind.object, cur.kind);
+        try std.testing.expectEqual(@as(usize, 1), cur.obj_properties.len);
         cur = cur.obj_properties[0].schema;
     }
-    try testing.expectEqual(Kind.string, cur.kind);
-}
-
-test "schema pattern count, cumulative regex state budget, and deep regex nesting are refused (M-88, M-05)" {
-    const a = testing.allocator;
-
-    // 1. Pattern count cap: 65 distinct properties each with a tiny pattern.
-    {
-        var src: std.ArrayListUnmanaged(u8) = .empty;
-        defer src.deinit(a);
-        try src.appendSlice(a, "{\"type\":\"object\",\"properties\":{");
-        for (0..65) |i| {
-            if (i > 0) try src.append(a, ',');
-            try src.print(a, "\"p{d}\":{{\"type\":\"string\",\"pattern\":\"[a-z]+\"}}", .{i});
-        }
-        try src.appendSlice(a, "}}");
-        const v = try std.json.parseFromSlice(std.json.Value, a, src.items, .{});
-        defer v.deinit();
-        var detail: Detail = .{};
-        try testing.expectError(error.InvalidPattern, parseExplained(a, v.value, &detail));
-        try testing.expect(std.mem.indexOf(u8, detail.text(), "pattern") != null);
-    }
-
-    // 2. Cumulative regex state budget across patterns: 5 * a{1000} = 10,000 states > 8,192.
-    {
-        var src: std.ArrayListUnmanaged(u8) = .empty;
-        defer src.deinit(a);
-        try src.appendSlice(a, "{\"type\":\"object\",\"properties\":{");
-        for (0..5) |i| {
-            if (i > 0) try src.append(a, ',');
-            try src.print(a, "\"p{d}\":{{\"type\":\"string\",\"pattern\":\"a{{1000}}\"}}", .{i});
-        }
-        try src.appendSlice(a, "}}");
-        const v = try std.json.parseFromSlice(std.json.Value, a, src.items, .{});
-        defer v.deinit();
-        var detail: Detail = .{};
-        try testing.expectError(error.InvalidPattern, parseExplained(a, v.value, &detail));
-        try testing.expect(std.mem.indexOf(u8, detail.text(), "pattern") != null);
-    }
-
-    // 3. Deeply nested regex pattern inside schema is refused cleanly as InvalidPattern.
-    {
-        var src: std.ArrayListUnmanaged(u8) = .empty;
-        defer src.deinit(a);
-        try src.appendSlice(a, "{\"type\":\"string\",\"pattern\":\"");
-        for (0..1000) |_| try src.append(a, '(');
-        try src.appendSlice(a, "\"}");
-        const v = try std.json.parseFromSlice(std.json.Value, a, src.items, .{});
-        defer v.deinit();
-        var detail: Detail = .{};
-        try testing.expectError(error.InvalidPattern, parseExplained(a, v.value, &detail));
-        try testing.expect(std.mem.indexOf(u8, detail.text(), "pattern") != null);
-    }
-
-    // 4. Anchored/hex/unicode patterns compile cleanly; unsupported backreferences are refused (M-03).
-    {
-        var ok_schema = try parseStr(a, "{\"type\":\"string\",\"pattern\":\"^[\\\\x41-\\\\x5a]\\\\u00e9+$\"}");
-        defer ok_schema.deinit();
-        try testing.expect(ok_schema.root.str_pattern != null);
-        try testing.expect(try regex.match(a, ok_schema.root.str_pattern.?, "A\xc3\xa9\xc3\xa9"));
-        try testing.expect(!try regex.match(a, ok_schema.root.str_pattern.?, "a\xc3\xa9"));
-
-        const bad_v = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"string\",\"pattern\":\"(a)\\\\1\"}", .{});
-        defer bad_v.deinit();
-        var detail: Detail = .{};
-        try testing.expectError(error.InvalidPattern, parseExplained(a, bad_v.value, &detail));
-        try testing.expect(std.mem.indexOf(u8, detail.text(), "pattern") != null);
-    }
+    try std.testing.expectEqual(Kind.string, cur.kind);
 }
 
 test "type list length cap and global SchemaVisitBudget refuse adversarial branching schemas (M-43)" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
 
     // Raw type array exceeding max_type_list_len is refused even if entries are valid strings.
     {
@@ -1794,8 +1661,8 @@ test "type list length cap and global SchemaVisitBudget refuse adversarial branc
         const v = try std.json.parseFromSlice(std.json.Value, a, src.items, .{});
         defer v.deinit();
         var detail: Detail = .{};
-        try testing.expectError(error.InvalidSchema, parseExplained(a, v.value, &detail));
-        try testing.expect(std.mem.indexOf(u8, detail.text(), "'type'") != null);
+        try std.testing.expectError(error.InvalidSchema, parseExplained(a, v.value, &detail));
+        try std.testing.expect(std.mem.indexOf(u8, detail.text(), "'type'") != null);
     }
 
     // Wide schema exceeding max_schema_visits is refused cleanly by SchemaVisitBudget.
@@ -1811,11 +1678,11 @@ test "type list length cap and global SchemaVisitBudget refuse adversarial branc
         const v = try std.json.parseFromSlice(std.json.Value, a, src.items, .{});
         defer v.deinit();
         var detail: Detail = .{};
-        const t0 = std.Io.Clock.awake.now(testing.io);
-        try testing.expectError(error.InvalidSchema, parseExplained(a, v.value, &detail));
-        const elapsed_ns = t0.durationTo(std.Io.Clock.awake.now(testing.io)).toNanoseconds();
-        try testing.expect(elapsed_ns < 50 * std.time.ns_per_ms);
-        try testing.expect(std.mem.indexOf(u8, detail.text(), "budget") != null);
+        const t0 = std.Io.Clock.awake.now(std.testing.io);
+        try std.testing.expectError(error.InvalidSchema, parseExplained(a, v.value, &detail));
+        const elapsed_ns = t0.durationTo(std.Io.Clock.awake.now(std.testing.io)).toNanoseconds();
+        try std.testing.expect(elapsed_ns < 50 * std.time.ns_per_ms);
+        try std.testing.expect(std.mem.indexOf(u8, detail.text(), "budget") != null);
     }
 
     // Large object inside `const`/`enum` fails budget pre-check BEFORE allocating/sorting all keys.
@@ -1835,8 +1702,8 @@ test "type list length cap and global SchemaVisitBudget refuse adversarial branc
         var small_buf: [4 * 1024]u8 = undefined;
         var fba = std.heap.FixedBufferAllocator.init(&small_buf);
         var detail: Detail = .{};
-        try testing.expectError(error.InvalidSchema, parseExplained(fba.allocator(), v.value, &detail));
-        try testing.expect(std.mem.indexOf(u8, detail.text(), "budget") != null);
+        try std.testing.expectError(error.InvalidSchema, parseExplained(fba.allocator(), v.value, &detail));
+        try std.testing.expect(std.mem.indexOf(u8, detail.text(), "budget") != null);
     }
 
     // Unsatisfiable recursive container cycles requiring > max_schema_depth frames are refused at parse time.
@@ -1853,14 +1720,14 @@ test "type list length cap and global SchemaVisitBudget refuse adversarial branc
                 var owned = s;
                 owned.deinit();
             } else |_| {}
-            try testing.expectError(error.InvalidSchema, got);
-            try testing.expect(std.mem.indexOf(u8, detail.text(), "nesting") != null);
+            try std.testing.expectError(error.InvalidSchema, got);
+            try std.testing.expect(std.mem.indexOf(u8, detail.text(), "nesting") != null);
         }
     }
 }
 
 test "R5C-05: computeMinDepths tracks container depth through anyOf/oneOf and rejects unsatisfiable recursive unions" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     // 1. Unsatisfiable recursive anyOf cycle must be rejected at parse time just like direct object/array cycles.
     {
         const bad = "{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"c\":{\"$ref\":\"#\"}},\"required\":[\"c\"]}]}";
@@ -1873,7 +1740,7 @@ test "R5C-05: computeMinDepths tracks container depth through anyOf/oneOf and re
             owned.deinit();
             return error.UnsatisfiableAnyOfAccepted;
         } else |err| {
-            try testing.expectEqual(error.InvalidSchema, err);
+            try std.testing.expectEqual(error.InvalidSchema, err);
         }
     }
     // 2. Container-only anyOf (`object` | `array`) must report min_depth >= 1 (so a parent requiring it has min_depth >= 2).
@@ -1883,18 +1750,18 @@ test "R5C-05: computeMinDepths tracks container depth through anyOf/oneOf and re
         ;
         var s = try parseStr(a, s_str);
         defer s.deinit();
-        try testing.expect(s.root.min_depth >= 2);
+        try std.testing.expect(s.root.min_depth >= 2);
     }
 }
 
 test "writeCanonical normalizes negative zero and rejects non-finite floats" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var ctx: Ctx = .{ .arena = arena.allocator(), .root = .null };
-    try testing.expectEqualStrings("0", try canonicalJson(&ctx, .{ .float = -0.0 }));
-    try testing.expectEqualStrings("0", try canonicalJson(&ctx, .{ .float = 0.0 }));
+    try std.testing.expectEqualStrings("0", try canonicalJson(&ctx, .{ .float = -0.0 }));
+    try std.testing.expectEqualStrings("0", try canonicalJson(&ctx, .{ .float = 0.0 }));
     for ([_]f64{ std.math.inf(f64), -std.math.inf(f64), std.math.nan(f64) }) |bad| {
-        try testing.expectEqual(error.InvalidSchema, blk: {
+        try std.testing.expectEqual(error.InvalidSchema, blk: {
             if (canonicalJson(&ctx, .{ .float = bad })) |_| break :blk error.TestExpectedError else |err| break :blk err;
         });
     }

@@ -4436,6 +4436,10 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{.{ .name = "quicktok", .module = quicktok_mod }},
         });
+        const quickgrammar_test_step = b.step("quickgrammar-test", "Run the unit tests of the JSON token mask");
+        quickgrammar_test_step.dependOn(&b.addRunArtifact(addQsTest(b, "quickgrammar-test", quickgrammar_mod, filters)).step);
+        test_step.dependOn(quickgrammar_test_step);
+
         const quickgrammar_bench_exe = b.addExecutable(.{
             .name = "quickgrammar-bench",
             .root_module = b.createModule(.{
@@ -6822,6 +6826,7 @@ pub fn build(b: *std.Build) void {
         if (quicktok_mod_opt == null) {
             unconfigured_test_paths.appendSlice(b.allocator, &.{
                 "packages/quicktok/src/",
+                "packages/quickgrammar/src/",
                 "packages/quickserve/src/",
             }) catch @panic("OOM");
         }

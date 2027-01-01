@@ -22,21 +22,11 @@
 //!   * `enum` / `const`: a string member by its decoded value, any other by its canonical JSON text
 //!   * `minItems` / `maxItems`
 //!   * `minLength` / `maxLength` on strings, in characters (code points), as JSON Schema counts them
-//!   * `$ref` to a local pointer (resolved in json_schema.zig; others relax to any)
+//!   * `$ref` to a local pointer (resolved in json_schema.zig)
+//!   * `anyOf` / `oneOf` whose options differ in their first byte
 //! An object key is matched by its decoded value too, so `"\u0061"` names property `a`.
-//! Best-effort (relaxed) — accept any valid JSON value, rely on prompt for shape:
-//!   * `anyOf` / `oneOf` — treated as "any JSON value" inside the union
-//!   * `pattern`, `minimum`, `maximum`, `exclusiveMinimum/Maximum` — soft prompt-only
 //!
-//! Why anyOf is relaxed
-//! --------------------
-//! Tagged-union anyOf (e.g., `{type:"text",content}` vs `{type:"cruise_cards",query}`)
-//! requires multi-config parallel parsing or eager discriminator resolution. Either
-//! adds significant complexity and is the most common cause of grammar bugs. We
-//! accept the relaxation: the model still sees the schema in its system prompt and
-//! produces structurally-valid JSON for the union; the grammar guarantees the
-//! surrounding object/array is well-formed and that all *non-anyOf* parts of the
-//! response strictly conform.
+//! Everything else is refused by `schema_check.zig`, before a grammar is made of the schema.
 
 const std = @import("std");
 const schema_mod = @import("json_schema.zig");
@@ -303,9 +293,7 @@ pub const Grammar = struct {
             .seen_heap = seen_heap,
             .seen_cap = seen_cap,
         };
-        // anyOf at the root is relaxed to "any JSON" (see header doc).
-        const root = if (schema.root.kind == .any_of) anyNode() else schema.root;
-        g.stack_buf[0] = .{ .schema = root, .sub = .expect_value };
+        g.stack_buf[0] = .{ .schema = schema.root, .sub = .expect_value };
         g.stack_len = 1;
         return g;
     }
@@ -787,13 +775,23 @@ fn stepExpectValue(g: *Grammar, byte: u8) StepResult {
         .enum_ => startEnum(g, byte),
         // The parser keeps `false` only where it forbids a key, so no value is ever asked of it.
         .never => .reject,
-        .any, .any_of => blk: {
-            // Relaxed: accept any valid JSON value here. A parsed `any` node allows
-            // no extra keys, so swap in the free-form one and re-dispatch.
+        .any => blk: {
+            // A parsed `any` node allows no extra keys, so swap in the free-form one and re-dispatch.
             g.top().schema = anyNode();
             break :blk startAnyValue(g, byte);
         },
+        // `schema_check.zig` lets only unions pass in which the first byte decides the option.
+        .any_of => for (schema.any_of_options) |option| {
+            if (!allowedExpectValue(option, g.stack_len).contains(byte)) continue;
+            g.top().schema = option;
+            break stepExpectValue(g, byte);
+        } else .reject,
     };
+}
+
+/// The bytes that a value of `schema` can start with.
+pub fn startBytes(schema: *const Node) ByteMask {
+    return allowedExpectValue(schema, 1);
 }
 
 fn startAnyValue(g: *Grammar, byte: u8) StepResult {
@@ -1336,7 +1334,8 @@ fn allowedExpectValue(schema: *const Node, stack_len: usize) ByteMask {
             }
         },
         .never => {},
-        .any, .any_of => {
+        .any_of => for (schema.any_of_options) |option| m.merge(allowedExpectValue(option, stack_len)),
+        .any => {
             m.merge(mask_any_scalar_start);
             if (stack_len + 1 <= MAX_STACK) {
                 m.add('{');
@@ -1681,10 +1680,8 @@ fn anyNode() *const Node {
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
-const testing = std.testing;
-
 fn parseSchema(gpa: std.mem.Allocator, src: []const u8) !Schema {
-    const v = try std.json.parseFromSlice(std.json.Value, gpa, src, .{});
+    const v = try @import("quicktok").json.parseFromSlice(std.json.Value, gpa, src, .{});
     defer v.deinit();
     return schema_mod.parse(gpa, v.value);
 }
@@ -1697,212 +1694,225 @@ fn feed(g: *Grammar, input: []const u8) !void {
 }
 
 test "grammar accepts simple object matching schema" {
-    var schema = try parseSchema(testing.allocator,
+    var schema = try parseSchema(std.testing.allocator,
         \\{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}
     );
     defer schema.deinit();
 
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
 
     try feed(&g, "{\"name\":\"alice\"}");
-    try testing.expect(g.isComplete());
+    try std.testing.expect(g.isComplete());
 }
 
 test "grammar rejects missing required" {
-    var schema = try parseSchema(testing.allocator,
+    var schema = try parseSchema(std.testing.allocator,
         \\{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}
     );
     defer schema.deinit();
 
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
 
     // Empty object is missing required `name`
-    try testing.expectError(error.GrammarRejected, feed(&g, "{}"));
+    try std.testing.expectError(error.GrammarRejected, feed(&g, "{}"));
 }
 
 test "grammar rejects unknown property when additional=false" {
-    var schema = try parseSchema(testing.allocator,
+    var schema = try parseSchema(std.testing.allocator,
         \\{"type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false}
     );
     defer schema.deinit();
 
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
 
     // After typing "age" through the prefix-match phase, `e"` tries to close the key — but `age`
     // isn't a known property and additional is false, so it should reject when matching.
     // (Our grammar rejects sooner — when the second char doesn't extend `name`.)
-    try testing.expectError(error.GrammarRejected, feed(&g, "{\"a"));
+    try std.testing.expectError(error.GrammarRejected, feed(&g, "{\"a"));
 }
 
 test "grammar enforces enum values" {
-    var schema = try parseSchema(testing.allocator,
+    var schema = try parseSchema(std.testing.allocator,
         \\{"type":"object","properties":{"role":{"enum":["admin","user"]}},"required":["role"]}
     );
     defer schema.deinit();
 
     {
-        var g = try Grammar.init(testing.allocator, &schema);
+        var g = try Grammar.init(std.testing.allocator, &schema);
         defer g.deinit();
         try feed(&g, "{\"role\":\"admin\"}");
-        try testing.expect(g.isComplete());
+        try std.testing.expect(g.isComplete());
     }
     {
-        var g = try Grammar.init(testing.allocator, &schema);
+        var g = try Grammar.init(std.testing.allocator, &schema);
         defer g.deinit();
-        try testing.expectError(error.GrammarRejected, feed(&g, "{\"role\":\"guest"));
+        try std.testing.expectError(error.GrammarRejected, feed(&g, "{\"role\":\"guest"));
     }
 }
 
 test "grammar accepts array of integers" {
-    var schema = try parseSchema(testing.allocator,
+    var schema = try parseSchema(std.testing.allocator,
         \\{"type":"array","items":{"type":"integer"}}
     );
     defer schema.deinit();
 
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
 
     try feed(&g, "[1, 2, 30, -7]");
-    try testing.expect(g.isComplete());
+    try std.testing.expect(g.isComplete());
 }
 
 test "grammar rejects float in integer array" {
-    var schema = try parseSchema(testing.allocator,
+    var schema = try parseSchema(std.testing.allocator,
         \\{"type":"array","items":{"type":"integer"}}
     );
     defer schema.deinit();
 
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
 
-    try testing.expectError(error.GrammarRejected, feed(&g, "[1.5"));
+    try std.testing.expectError(error.GrammarRejected, feed(&g, "[1.5"));
 }
 
 test "grammar handles string escapes and unicode" {
-    var schema = try parseSchema(testing.allocator, "{\"type\":\"string\"}");
+    var schema = try parseSchema(std.testing.allocator, "{\"type\":\"string\"}");
     defer schema.deinit();
 
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
     try feed(&g, "\"hi\\n\\u00e9!\"");
-    try testing.expect(g.isComplete());
+    try std.testing.expect(g.isComplete());
 }
 
 test "grammar rejects unescaped control char in string" {
-    var schema = try parseSchema(testing.allocator, "{\"type\":\"string\"}");
+    var schema = try parseSchema(std.testing.allocator, "{\"type\":\"string\"}");
     defer schema.deinit();
 
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
-    try testing.expectError(error.GrammarRejected, feed(&g, "\"hi\nthere\""));
+    try std.testing.expectError(error.GrammarRejected, feed(&g, "\"hi\nthere\""));
 }
 
 test "grammar respects minLength and maxLength" {
-    var schema = try parseSchema(testing.allocator,
+    var schema = try parseSchema(std.testing.allocator,
         \\{"type":"string","minLength":2,"maxLength":3}
     );
     defer schema.deinit();
     {
-        var g = try Grammar.init(testing.allocator, &schema);
+        var g = try Grammar.init(std.testing.allocator, &schema);
         defer g.deinit();
-        try testing.expectError(error.GrammarRejected, feed(&g, "\"a\""));
+        try std.testing.expectError(error.GrammarRejected, feed(&g, "\"a\""));
     }
     {
-        var g = try Grammar.init(testing.allocator, &schema);
+        var g = try Grammar.init(std.testing.allocator, &schema);
         defer g.deinit();
         try feed(&g, "\"abc\"");
-        try testing.expect(g.isComplete());
+        try std.testing.expect(g.isComplete());
     }
     {
-        var g = try Grammar.init(testing.allocator, &schema);
+        var g = try Grammar.init(std.testing.allocator, &schema);
         defer g.deinit();
-        try testing.expectError(error.GrammarRejected, feed(&g, "\"abcd"));
+        try std.testing.expectError(error.GrammarRejected, feed(&g, "\"abcd"));
     }
 }
 
 test "grammar respects minItems and maxItems" {
-    var schema = try parseSchema(testing.allocator,
+    var schema = try parseSchema(std.testing.allocator,
         \\{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":3}
     );
     defer schema.deinit();
     {
-        var g = try Grammar.init(testing.allocator, &schema);
+        var g = try Grammar.init(std.testing.allocator, &schema);
         defer g.deinit();
-        try testing.expectError(error.GrammarRejected, feed(&g, "[1]"));
+        try std.testing.expectError(error.GrammarRejected, feed(&g, "[1]"));
     }
     {
-        var g = try Grammar.init(testing.allocator, &schema);
+        var g = try Grammar.init(std.testing.allocator, &schema);
         defer g.deinit();
         try feed(&g, "[1,2,3]");
-        try testing.expect(g.isComplete());
+        try std.testing.expect(g.isComplete());
     }
     {
-        var g = try Grammar.init(testing.allocator, &schema);
+        var g = try Grammar.init(std.testing.allocator, &schema);
         defer g.deinit();
-        try testing.expectError(error.GrammarRejected, feed(&g, "[1,2,3,4"));
+        try std.testing.expectError(error.GrammarRejected, feed(&g, "[1,2,3,4"));
     }
 }
 
 // The model keeps its own layout inside the root; outside it nothing is admitted.
 test "grammar admits free whitespace inside the root value only" {
-    var schema = try parseSchema(testing.allocator,
+    var schema = try parseSchema(std.testing.allocator,
         \\{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}
     );
     defer schema.deinit();
 
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
-    for (" \t\n\r") |ws| try testing.expect(!g.allowedBytes().contains(ws));
-    try testing.expect(!g.acceptByte('\n'));
+    for (" \t\n\r") |ws| try std.testing.expect(!g.allowedBytes().contains(ws));
+    try std.testing.expect(!g.acceptByte('\n'));
     try feed(&g, "{\n  \"x\" : 42\n}");
-    try testing.expect(g.isComplete());
-    for (" \t\n\r") |ws| try testing.expect(!g.allowedBytes().contains(ws));
-    try testing.expect(!g.acceptByte(' '));
+    try std.testing.expect(g.isComplete());
+    for (" \t\n\r") |ws| try std.testing.expect(!g.allowedBytes().contains(ws));
+    try std.testing.expect(!g.acceptByte(' '));
 }
 
-test "grammar relaxes anyOf to any-json" {
-    var schema = try parseSchema(testing.allocator,
-        \\{"anyOf":[{"type":"string"},{"type":"object"}]}
+test "the first byte selects the option of a union, and the option is enforced" {
+    var schema = try parseSchema(std.testing.allocator,
+        \\{"type":"object","properties":{"a":{"anyOf":[{"type":"string","maxLength":2},{"type":"null"},
+        \\ {"type":"object","properties":{"b":{"type":["integer","null"]}},"required":["b"]}]}},"required":["a"]}
     );
     defer schema.deinit();
 
-    var g = try Grammar.init(testing.allocator, &schema);
-    defer g.deinit();
-    try feed(&g, "[1,2,3]"); // an array — also accepted under "any"
-    try testing.expect(g.isComplete());
+    for ([_][]const u8{ "{\"a\":\"xy\"}", "{\"a\":null}", "{\"a\":{\"b\":7}}", "{\"a\":{\"b\":null}}" }) |doc| {
+        var g = try Grammar.init(std.testing.allocator, &schema);
+        defer g.deinit();
+        for (doc) |byte| {
+            try std.testing.expect(g.allowedBytes().contains(byte));
+            try std.testing.expect(g.acceptByte(byte));
+        }
+        try std.testing.expect(g.isComplete());
+    }
+    for ([_][]const u8{ "{\"a\":[", "{\"a\":1", "{\"a\":t", "{\"a\":\"xyz", "{\"a\":{}", "{\"a\":{\"b\":\"" }) |doc| {
+        var g = try Grammar.init(std.testing.allocator, &schema);
+        defer g.deinit();
+        try feed(&g, doc[0 .. doc.len - 1]);
+        try std.testing.expect(!g.allowedBytes().contains(doc[doc.len - 1]));
+        try std.testing.expect(!g.acceptByte(doc[doc.len - 1]));
+    }
 }
 
 test "allowedBytes initial returns object opener" {
-    var schema = try parseSchema(testing.allocator,
+    var schema = try parseSchema(std.testing.allocator,
         \\{"type":"object","properties":{"name":{"type":"string"}}}
     );
     defer schema.deinit();
 
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
     const mask = g.allowedBytes();
-    try testing.expect(mask.contains('{'));
-    try testing.expect(!mask.contains('['));
-    try testing.expect(!mask.contains('"'));
+    try std.testing.expect(mask.contains('{'));
+    try std.testing.expect(!mask.contains('['));
+    try std.testing.expect(!mask.contains('"'));
 }
 
 test "allowedBytes after { restricts to property prefixes" {
-    var schema = try parseSchema(testing.allocator,
+    var schema = try parseSchema(std.testing.allocator,
         \\{"type":"object","properties":{"name":{"type":"string"},"age":{"type":"integer"}},"additionalProperties":false}
     );
     defer schema.deinit();
 
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
     _ = g.acceptByte('{');
     _ = g.acceptByte('"');
     const mask = g.allowedBytes();
-    try testing.expect(mask.contains('n')); // start of "name"
-    try testing.expect(mask.contains('a')); // start of "age"
-    try testing.expect(!mask.contains('z'));
+    try std.testing.expect(mask.contains('n')); // start of "name"
+    try std.testing.expect(mask.contains('a')); // start of "age"
+    try std.testing.expect(!mask.contains('z'));
 }
 
 test "no comma after the last property when additionalProperties is false" {
@@ -1913,44 +1923,44 @@ test "no comma after the last property when additionalProperties is false" {
     // argmax over an all-(-inf) row picks id 0, and the resulting byte kills
     // the grammar (live 2026-08-11: `"!__employee_id__"` spliced into an
     // otherwise conforming object once enforcement switched off).
-    var schema = try parseSchema(testing.allocator,
+    var schema = try parseSchema(std.testing.allocator,
         \\{"type":"object","properties":{"name":{"type":"string"},"age":{"type":"integer"}},"required":["name","age"],"additionalProperties":false}
     );
     defer schema.deinit();
 
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
-    for ("{\"name\":\"a\",\"age\":1") |b| try testing.expect(g.acceptByte(b));
+    for ("{\"name\":\"a\",\"age\":1") |b| try std.testing.expect(g.acceptByte(b));
 
     const mask = g.allowedBytes();
-    try testing.expect(mask.contains('}'));
-    try testing.expect(!mask.contains(','));
-    try testing.expect(!g.acceptByte(','));
+    try std.testing.expect(mask.contains('}'));
+    try std.testing.expect(!mask.contains(','));
+    try std.testing.expect(!g.acceptByte(','));
 }
 
 test "comma still allowed while a property remains unseen" {
-    var schema = try parseSchema(testing.allocator,
+    var schema = try parseSchema(std.testing.allocator,
         \\{"type":"object","properties":{"name":{"type":"string"},"age":{"type":"integer"}},"required":["name","age"],"additionalProperties":false}
     );
     defer schema.deinit();
 
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
-    for ("{\"name\":\"a\"") |b| try testing.expect(g.acceptByte(b));
+    for ("{\"name\":\"a\"") |b| try std.testing.expect(g.acceptByte(b));
 
     const mask = g.allowedBytes();
-    try testing.expect(mask.contains(','));
+    try std.testing.expect(mask.contains(','));
     // `}` is not: `age` is required and still unseen.
-    try testing.expect(!mask.contains('}'));
+    try std.testing.expect(!mask.contains('}'));
 }
 
 test "snapshot/restore roundtrip" {
-    var schema = try parseSchema(testing.allocator,
+    var schema = try parseSchema(std.testing.allocator,
         \\{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}
     );
     defer schema.deinit();
 
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
 
     _ = g.acceptByte('{');
@@ -1965,8 +1975,8 @@ test "snapshot/restore roundtrip" {
     // After restore we're back at expect_first_key_or_close. `"` is allowed
     // (start the required key); `}` is NOT allowed because required `a` is unseen.
     const mask = g.allowedBytes();
-    try testing.expect(mask.contains('"'));
-    try testing.expect(!mask.contains('}'));
+    try std.testing.expect(mask.contains('"'));
+    try std.testing.expect(!mask.contains('}'));
 }
 
 test "cruise-app-style nested schema parses sample response" {
@@ -1987,93 +1997,93 @@ test "cruise-app-style nested schema parses sample response" {
         \\  "additionalProperties":false
         \\}
     ;
-    var schema = try parseSchema(testing.allocator, src);
+    var schema = try parseSchema(std.testing.allocator, src);
     defer schema.deinit();
 
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
 
     try feed(&g, "{\"blocks\":[{\"type\":\"text\",\"content\":\"hi\"}]}");
-    try testing.expect(g.isComplete());
+    try std.testing.expect(g.isComplete());
 }
 
 // A masked model whose real argmax is off-schema falls back to whitespace,
 // which the grammar admitted forever; the bar is that a free-whitespace run
 // ends and structure is forced.
 test "free whitespace is capped so a masked model cannot idle forever" {
-    var schema = try parseSchema(testing.allocator,
+    var schema = try parseSchema(std.testing.allocator,
         \\{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}
     );
     defer schema.deinit();
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
 
-    try testing.expect(g.acceptByte('{'));
+    try std.testing.expect(g.acceptByte('{'));
     var i: usize = 0;
-    while (i < MAX_FREE_WS) : (i += 1) try testing.expect(g.acceptByte('\n'));
-    try testing.expect(!g.acceptByte('\n'));
+    while (i < MAX_FREE_WS) : (i += 1) try std.testing.expect(g.acceptByte('\n'));
+    try std.testing.expect(!g.acceptByte('\n'));
     const capped = g.allowedBytes();
-    try testing.expect(!capped.contains(' '));
-    try testing.expect(capped.contains('"'));
+    try std.testing.expect(!capped.contains(' '));
+    try std.testing.expect(capped.contains('"'));
 
     // A snapshot carries the run; a structural byte resets it.
     const snap = try g.snapshot();
     defer g.discardSnapshot(snap);
     try feed(&g, "\"x\":");
-    try testing.expect(g.acceptByte(' '));
+    try std.testing.expect(g.acceptByte(' '));
     g.restoreFrom(snap);
-    try testing.expect(!g.acceptByte(' '));
+    try std.testing.expect(!g.acceptByte(' '));
 
     try feed(&g, "\"x\":1}");
-    try testing.expect(g.isComplete());
+    try std.testing.expect(g.isComplete());
 }
 
 fn expectLegal(g: *Grammar, byte: u8, legal: bool) !void {
     const mask = g.allowedBytes();
-    try testing.expectEqual(legal, mask.contains(byte));
+    try std.testing.expectEqual(legal, mask.contains(byte));
 }
 
 // A number has no closing byte: its end is the stream's end, so a terminable
 // root number must accept EOS or the mask leaves only more digits.
 test "a terminable root number is complete" {
-    var integer = try parseSchema(testing.allocator, "{\"type\":\"integer\"}");
+    var integer = try parseSchema(std.testing.allocator, "{\"type\":\"integer\"}");
     defer integer.deinit();
-    var g = try Grammar.init(testing.allocator, &integer);
+    var g = try Grammar.init(std.testing.allocator, &integer);
     defer g.deinit();
-    try testing.expect(!g.isComplete());
+    try std.testing.expect(!g.isComplete());
     try feed(&g, "-");
-    try testing.expect(!g.isComplete());
+    try std.testing.expect(!g.isComplete());
     try feed(&g, "4");
-    try testing.expect(g.isComplete());
+    try std.testing.expect(g.isComplete());
     try feed(&g, "2");
-    try testing.expect(g.isComplete());
+    try std.testing.expect(g.isComplete());
     try expectLegal(&g, '.', false);
 
-    var number = try parseSchema(testing.allocator, "{\"type\":\"number\"}");
+    var number = try parseSchema(std.testing.allocator, "{\"type\":\"number\"}");
     defer number.deinit();
     inline for (.{ "0", "12", "1.5", "-1.5e3", "2E+10" }) |text| {
-        var n = try Grammar.init(testing.allocator, &number);
+        var n = try Grammar.init(std.testing.allocator, &number);
         defer n.deinit();
         try feed(&n, text);
-        try testing.expect(n.isComplete());
+        try std.testing.expect(n.isComplete());
     }
     inline for (.{ "-", "1.", "1e", "1e+" }) |text| {
-        var n = try Grammar.init(testing.allocator, &number);
+        var n = try Grammar.init(std.testing.allocator, &number);
         defer n.deinit();
         try feed(&n, text);
-        try testing.expect(!n.isComplete());
+        try std.testing.expect(!n.isComplete());
     }
 }
 
 test "a nested number is not complete before its parent closes" {
-    var schema = try parseSchema(testing.allocator, "{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}");
+    var schema = try parseSchema(std.testing.allocator, "{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}");
     defer schema.deinit();
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
     try feed(&g, "[42");
-    try testing.expect(!g.isComplete());
+    try std.testing.expect(!g.isComplete());
     try feed(&g, "]");
-    try testing.expect(g.isComplete());
+    try std.testing.expect(g.isComplete());
 }
 
 test "root keyword and string values complete on their last byte" {
@@ -2083,51 +2093,51 @@ test "root keyword and string values complete on their last byte" {
         .{ "{\"type\":\"null\"}", "null" },
         .{ "{\"type\":\"string\"}", "\"hi\"" },
     }) |case| {
-        var schema = try parseSchema(testing.allocator, case[0]);
+        var schema = try parseSchema(std.testing.allocator, case[0]);
         defer schema.deinit();
-        var g = try Grammar.init(testing.allocator, &schema);
+        var g = try Grammar.init(std.testing.allocator, &schema);
         defer g.deinit();
         try feed(&g, case[1]);
-        try testing.expect(g.isComplete());
+        try std.testing.expect(g.isComplete());
     }
 }
 
 test "a full array offers only its closing bracket" {
-    var schema = try parseSchema(testing.allocator,
+    var schema = try parseSchema(std.testing.allocator,
         \\{"type":"array","items":{"type":"integer"},"maxItems":3}
     );
     defer schema.deinit();
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
     try feed(&g, "[1,2,3");
     try expectLegal(&g, ',', false);
     try feed(&g, "]");
-    try testing.expect(g.isComplete());
+    try std.testing.expect(g.isComplete());
 }
 
 test "an object with no admissible key offers only its closing brace" {
-    var schema = try parseSchema(testing.allocator, "{\"type\":\"object\"}");
+    var schema = try parseSchema(std.testing.allocator, "{\"type\":\"object\"}");
     defer schema.deinit();
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
     try feed(&g, "{");
     try expectLegal(&g, '"', false);
     try feed(&g, "}");
-    try testing.expect(g.isComplete());
+    try std.testing.expect(g.isComplete());
 }
 
 test "a string at maxLength offers only its closing quote" {
-    var schema = try parseSchema(testing.allocator,
+    var schema = try parseSchema(std.testing.allocator,
         \\{"type":"string","maxLength":2}
     );
     defer schema.deinit();
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
     try feed(&g, "\"a\\n");
     try expectLegal(&g, '\\', false);
     try expectLegal(&g, 'b', false);
     try feed(&g, "\"");
-    try testing.expect(g.isComplete());
+    try std.testing.expect(g.isComplete());
 }
 
 // Every state the grammar can reach has a legal byte or is a finished root.
@@ -2158,14 +2168,14 @@ test "no reachable grammar state is a dead end" {
         "{\"type\":\"object\",\"properties\":{\"c\":{\"$ref\":\"#\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\"},\"minItems\":1}},\"additionalProperties\":false}",
     };
     for (schemas) |src| {
-        var schema = try parseSchema(testing.allocator, src);
+        var schema = try parseSchema(std.testing.allocator, src);
         defer schema.deinit();
         // A random walk samples the states: 12 walks a schema, each up to 300 bytes deep.
         var seed: u64 = 0;
         while (seed < 12) : (seed += 1) {
             var prng = std.Random.DefaultPrng.init(seed);
             const rnd = prng.random();
-            var g = try Grammar.init(testing.allocator, &schema);
+            var g = try Grammar.init(std.testing.allocator, &schema);
             defer g.deinit();
             var steps: usize = 0;
             while (steps < 300 and !g.isComplete()) : (steps += 1) {
@@ -2182,26 +2192,26 @@ test "no reachable grammar state is a dead end" {
                     std.debug.print("dead end: schema {s} seed {d} step {d}\n", .{ src, seed, steps });
                     return error.GrammarDeadEnd;
                 }
-                try testing.expect(g.acceptByte(legal[rnd.uintLessThan(usize, n)]));
+                try std.testing.expect(g.acceptByte(legal[rnd.uintLessThan(usize, n)]));
             }
         }
     }
 }
 
 test "a value whose schema names no type accepts any object" {
-    var schema = try parseSchema(testing.allocator,
+    var schema = try parseSchema(std.testing.allocator,
         \\{"type":"object","required":["meta"],"properties":{"meta":{"description":"free-form"}}}
     );
     defer schema.deinit();
 
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
     try feed(&g, "{\"meta\":{\"k\":[1,{\"x\":null}]}}");
-    try testing.expect(g.isComplete());
+    try std.testing.expect(g.isComplete());
 }
 
 test "grammar enforces a $ref into $defs like the inlined schema" {
-    var schema = try parseSchema(testing.allocator,
+    var schema = try parseSchema(std.testing.allocator,
         \\{"type":"object","additionalProperties":false,"required":["facts"],
         \\ "properties":{"facts":{"type":"array","items":{"$ref":"#/$defs/Fact"}}},
         \\ "$defs":{"Fact":{"type":"object","additionalProperties":false,"required":["kind"],
@@ -2209,31 +2219,31 @@ test "grammar enforces a $ref into $defs like the inlined schema" {
     );
     defer schema.deinit();
 
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
     try feed(&g, "{\"facts\":[{\"kind\":\"fact\"}]}");
-    try testing.expect(g.isComplete());
+    try std.testing.expect(g.isComplete());
 
-    var bad = try Grammar.init(testing.allocator, &schema);
+    var bad = try Grammar.init(std.testing.allocator, &schema);
     defer bad.deinit();
-    try testing.expectError(error.GrammarRejected, feed(&bad, "{\"facts\":[false"));
+    try std.testing.expectError(error.GrammarRejected, feed(&bad, "{\"facts\":[false"));
 }
 
 test "grammar enforces a recursive $ref at every depth" {
-    var schema = try parseSchema(testing.allocator,
+    var schema = try parseSchema(std.testing.allocator,
         \\{"type":"object","additionalProperties":false,"required":["name"],
         \\ "properties":{"name":{"type":"string"},"children":{"type":"array","items":{"$ref":"#"}}}}
     );
     defer schema.deinit();
 
-    var g = try Grammar.init(testing.allocator, &schema);
+    var g = try Grammar.init(std.testing.allocator, &schema);
     defer g.deinit();
     try feed(&g, "{\"name\":\"a\",\"children\":[{\"name\":\"b\",\"children\":[{\"name\":\"c\"}]}]}");
-    try testing.expect(g.isComplete());
+    try std.testing.expect(g.isComplete());
 
-    var bad = try Grammar.init(testing.allocator, &schema);
+    var bad = try Grammar.init(std.testing.allocator, &schema);
     defer bad.deinit();
-    try testing.expectError(error.GrammarRejected, feed(&bad, "{\"name\":\"a\",\"children\":[{\"x"));
+    try std.testing.expectError(error.GrammarRejected, feed(&bad, "{\"name\":\"a\",\"children\":[{\"x"));
 }
 
 /// Whether the grammar takes `doc` whole as a finished value of `schema_src`.
@@ -2291,23 +2301,23 @@ test "the grammar admits exactly the documents the schema accepts" {
         .{ .schema = "{\"type\":\"array\",\"items\":{\"enum\":[1,10]}}", .doc = "[10,1]", .valid = true },
     };
     for (cases) |c| {
-        const got = try conforms(testing.allocator, c.schema, c.doc);
+        const got = try conforms(std.testing.allocator, c.schema, c.doc);
         errdefer std.debug.print("\nschema {s}\ndoc {s}: admitted={}\n", .{ c.schema, c.doc, got });
-        try testing.expectEqual(c.valid, got);
+        try std.testing.expectEqual(c.valid, got);
     }
 }
 
 // A schema's size is no limit: every enum member and every property stays reachable and required.
 test "the grammar enforces enums and objects past 64 members and names past 256 bytes" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     var src: std.ArrayListUnmanaged(u8) = .empty;
     defer src.deinit(a);
     try src.appendSlice(a, "{\"enum\":[");
     for (0..200) |i| try src.print(a, "{s}\"v{d}\"", .{ if (i > 0) "," else "", i });
     try src.appendSlice(a, "]}");
-    try testing.expect(try conforms(a, src.items, "\"v64\""));
-    try testing.expect(try conforms(a, src.items, "\"v199\""));
-    try testing.expect(!try conforms(a, src.items, "\"v200\""));
+    try std.testing.expect(try conforms(a, src.items, "\"v64\""));
+    try std.testing.expect(try conforms(a, src.items, "\"v199\""));
+    try std.testing.expect(!try conforms(a, src.items, "\"v200\""));
 
     src.clearRetainingCapacity();
     try src.appendSlice(a, "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{");
@@ -2321,18 +2331,18 @@ test "the grammar enforces enums and objects past 64 members and names past 256 
     for (0..64) |i| try doc.print(a, "{s}\"p{d:0>3}\":0", .{ if (i > 0) "," else "", i });
     const missing_last = doc.items.len;
     try doc.append(a, '}');
-    try testing.expect(!try conforms(a, src.items, doc.items));
+    try std.testing.expect(!try conforms(a, src.items, doc.items));
     doc.shrinkRetainingCapacity(missing_last);
     try doc.appendSlice(a, ",\"p064\":0}");
-    try testing.expect(try conforms(a, src.items, doc.items));
+    try std.testing.expect(try conforms(a, src.items, doc.items));
 
     const long: [300]u8 = @splat('k');
     const long_schema = "{\"type\":\"object\",\"properties\":{\"" ++ long ++ "\":{\"type\":\"null\"}},\"required\":[\"" ++ long ++ "\"]}";
-    try testing.expect(try conforms(a, long_schema, "{\"" ++ long ++ "\":null}"));
+    try std.testing.expect(try conforms(a, long_schema, "{\"" ++ long ++ "\":null}"));
 }
 
 test "nesting at MAX_STACK - 1 masks { and [ so constraints stay alive through closing (M-01)" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
 
     // 1. Free-form JSON (`{}` -> any): 63 nested `[`s leave only scalar values and `]`.
     {
@@ -2341,26 +2351,26 @@ test "nesting at MAX_STACK - 1 masks { and [ so constraints stay alive through c
         var g = try Grammar.init(a, &schema);
         defer g.deinit();
 
-        for (0..MAX_STACK - 1) |_| try testing.expect(g.acceptByte('['));
-        try testing.expectEqual(@as(usize, MAX_STACK - 1), @as(usize, g.stack_len));
-        try testing.expect(!g.isDead());
+        for (0..MAX_STACK - 1) |_| try std.testing.expect(g.acceptByte('['));
+        try std.testing.expectEqual(@as(usize, MAX_STACK - 1), @as(usize, g.stack_len));
+        try std.testing.expect(!g.isDead());
 
         const mask = g.allowedBytes();
-        try testing.expect(!mask.contains('['));
-        try testing.expect(!mask.contains('{'));
-        try testing.expect(mask.contains(']'));
-        try testing.expect(mask.contains('1'));
-        try testing.expect(mask.contains('"'));
-        try testing.expect(mask.contains('t'));
+        try std.testing.expect(!mask.contains('['));
+        try std.testing.expect(!mask.contains('{'));
+        try std.testing.expect(mask.contains(']'));
+        try std.testing.expect(mask.contains('1'));
+        try std.testing.expect(mask.contains('"'));
+        try std.testing.expect(mask.contains('t'));
 
-        try testing.expect(!g.acceptByte('['));
-        try testing.expect(!g.acceptByte('{'));
-        try testing.expect(!g.isDead());
+        try std.testing.expect(!g.acceptByte('['));
+        try std.testing.expect(!g.acceptByte('{'));
+        try std.testing.expect(!g.isDead());
 
         try feed(&g, "1");
-        for (0..MAX_STACK - 1) |_| try testing.expect(g.acceptByte(']'));
-        try testing.expect(!g.isDead());
-        try testing.expect(g.isComplete());
+        for (0..MAX_STACK - 1) |_| try std.testing.expect(g.acceptByte(']'));
+        try std.testing.expect(!g.isDead());
+        try std.testing.expect(g.isComplete());
     }
 
     // 2. Free-form object (`additionalProperties: true`): 63 nested `{"a":` masks `{`/`[` before frame 64.
@@ -2371,24 +2381,24 @@ test "nesting at MAX_STACK - 1 masks { and [ so constraints stay alive through c
         defer g.deinit();
 
         for (0..MAX_STACK - 1) |_| try feed(&g, "{\"a\":");
-        try testing.expectEqual(@as(usize, MAX_STACK - 1), @as(usize, g.stack_len));
-        try testing.expect(!g.isDead());
+        try std.testing.expectEqual(@as(usize, MAX_STACK - 1), @as(usize, g.stack_len));
+        try std.testing.expect(!g.isDead());
 
         const mask = g.allowedBytes();
-        try testing.expect(!mask.contains('{'));
-        try testing.expect(!mask.contains('['));
-        try testing.expect(mask.contains('t'));
-        try testing.expect(mask.contains('"'));
-        try testing.expect(mask.contains('1'));
+        try std.testing.expect(!mask.contains('{'));
+        try std.testing.expect(!mask.contains('['));
+        try std.testing.expect(mask.contains('t'));
+        try std.testing.expect(mask.contains('"'));
+        try std.testing.expect(mask.contains('1'));
 
-        try testing.expect(!g.acceptByte('{'));
-        try testing.expect(!g.acceptByte('['));
-        try testing.expect(!g.isDead());
+        try std.testing.expect(!g.acceptByte('{'));
+        try std.testing.expect(!g.acceptByte('['));
+        try std.testing.expect(!g.isDead());
 
         try feed(&g, "true");
-        for (0..MAX_STACK - 1) |_| try testing.expect(g.acceptByte('}'));
-        try testing.expect(!g.isDead());
-        try testing.expect(g.isComplete());
+        for (0..MAX_STACK - 1) |_| try std.testing.expect(g.acceptByte('}'));
+        try std.testing.expect(!g.isDead());
+        try std.testing.expect(g.isComplete());
     }
 
     // 3. Recursive typed array and object schemas stay dead-end-free at depth 63.
@@ -2398,14 +2408,14 @@ test "nesting at MAX_STACK - 1 masks { and [ so constraints stay alive through c
         var g = try Grammar.init(a, &arr_schema);
         defer g.deinit();
 
-        for (0..MAX_STACK - 1) |_| try testing.expect(g.acceptByte('['));
+        for (0..MAX_STACK - 1) |_| try std.testing.expect(g.acceptByte('['));
         const mask = g.allowedBytes();
-        try testing.expect(!mask.contains('['));
-        try testing.expect(!mask.contains('{'));
-        try testing.expect(mask.contains(']'));
-        for (0..MAX_STACK - 1) |_| try testing.expect(g.acceptByte(']'));
-        try testing.expect(!g.isDead());
-        try testing.expect(g.isComplete());
+        try std.testing.expect(!mask.contains('['));
+        try std.testing.expect(!mask.contains('{'));
+        try std.testing.expect(mask.contains(']'));
+        for (0..MAX_STACK - 1) |_| try std.testing.expect(g.acceptByte(']'));
+        try std.testing.expect(!g.isDead());
+        try std.testing.expect(g.isComplete());
     }
     {
         var obj_schema = try parseSchema(
@@ -2417,26 +2427,26 @@ test "nesting at MAX_STACK - 1 masks { and [ so constraints stay alive through c
         defer g.deinit();
 
         for (0..MAX_STACK - 2) |_| try feed(&g, "{\"c\":");
-        try testing.expect(g.acceptByte('{'));
-        try testing.expectEqual(@as(usize, MAX_STACK - 1), @as(usize, g.stack_len));
+        try std.testing.expect(g.acceptByte('{'));
+        try std.testing.expectEqual(@as(usize, MAX_STACK - 1), @as(usize, g.stack_len));
         // At depth 63, `"c"` requires a nested object at frame 64 and must be masked out; only `"v"` is eligible.
-        try testing.expect(g.acceptByte('"'));
+        try std.testing.expect(g.acceptByte('"'));
         const key_mask = g.allowedBytes();
-        try testing.expect(key_mask.contains('v'));
-        try testing.expect(!key_mask.contains('c'));
+        try std.testing.expect(key_mask.contains('v'));
+        try std.testing.expect(!key_mask.contains('c'));
         try feed(&g, "v\":1");
         const after_mask = g.allowedBytes();
-        try testing.expect(!after_mask.contains(','));
-        try testing.expect(after_mask.contains('}'));
-        try testing.expect(g.acceptByte('}'));
+        try std.testing.expect(!after_mask.contains(','));
+        try std.testing.expect(after_mask.contains('}'));
+        try std.testing.expect(g.acceptByte('}'));
         for (0..MAX_STACK - 2) |_| try feed(&g, ",\"v\":1}");
-        try testing.expect(!g.isDead());
-        try testing.expect(g.isComplete());
+        try std.testing.expect(!g.isDead());
+        try std.testing.expect(g.isComplete());
     }
 }
 
 test "required nested container and minItems>=1 container array stay dead-end-free via min_depth (M-01)" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
 
     // Repro 1: recursive object with a required nested object property (`meta`, min_depth=1 -> root min_depth=2).
     // At frame 62 (`len == MAX_STACK - 2`), `"c"` (min_depth=2 -> 63+2 > 64) must be masked out while `"meta"` fits.
@@ -2450,22 +2460,22 @@ test "required nested container and minItems>=1 container array stay dead-end-fr
         defer g.deinit();
 
         for (0..MAX_STACK - 3) |_| try feed(&g, "{\"c\":");
-        try testing.expect(g.acceptByte('{'));
-        try testing.expectEqual(@as(usize, MAX_STACK - 2), @as(usize, g.stack_len));
+        try std.testing.expect(g.acceptByte('{'));
+        try std.testing.expectEqual(@as(usize, MAX_STACK - 2), @as(usize, g.stack_len));
 
-        try testing.expect(g.acceptByte('"'));
+        try std.testing.expect(g.acceptByte('"'));
         const key_mask = g.allowedBytes();
-        try testing.expect(key_mask.contains('m'));
-        try testing.expect(!key_mask.contains('c'));
+        try std.testing.expect(key_mask.contains('m'));
+        try std.testing.expect(!key_mask.contains('c'));
 
         try feed(&g, "meta\":{}");
         const after_mask = g.allowedBytes();
-        try testing.expect(!after_mask.contains(','));
-        try testing.expect(after_mask.contains('}'));
-        try testing.expect(g.acceptByte('}'));
+        try std.testing.expect(!after_mask.contains(','));
+        try std.testing.expect(after_mask.contains('}'));
+        try std.testing.expect(g.acceptByte('}'));
         for (0..MAX_STACK - 3) |_| try feed(&g, ",\"meta\":{}}");
-        try testing.expect(!g.isDead());
-        try testing.expect(g.isComplete());
+        try std.testing.expect(!g.isDead());
+        try std.testing.expect(g.isComplete());
     }
 
     // Repro 2: recursive object with optional `items` array (`minItems:1`, `items:{type:object}`, min_depth=2).
@@ -2480,43 +2490,43 @@ test "required nested container and minItems>=1 container array stay dead-end-fr
         defer g.deinit();
 
         for (0..MAX_STACK - 3) |_| try feed(&g, "{\"c\":");
-        try testing.expect(g.acceptByte('{'));
-        try testing.expectEqual(@as(usize, MAX_STACK - 2), @as(usize, g.stack_len));
+        try std.testing.expect(g.acceptByte('{'));
+        try std.testing.expectEqual(@as(usize, MAX_STACK - 2), @as(usize, g.stack_len));
 
-        try testing.expect(g.acceptByte('"'));
+        try std.testing.expect(g.acceptByte('"'));
         const key_mask = g.allowedBytes();
-        try testing.expect(key_mask.contains('c'));
-        try testing.expect(!key_mask.contains('i'));
+        try std.testing.expect(key_mask.contains('c'));
+        try std.testing.expect(!key_mask.contains('i'));
         try feed(&g, "c\":{}");
-        try testing.expect(g.acceptByte('}'));
-        for (0..MAX_STACK - 3) |_| try testing.expect(g.acceptByte('}'));
-        try testing.expect(!g.isDead());
-        try testing.expect(g.isComplete());
+        try std.testing.expect(g.acceptByte('}'));
+        for (0..MAX_STACK - 3) |_| try std.testing.expect(g.acceptByte('}'));
+        try std.testing.expect(!g.isDead());
+        try std.testing.expect(g.isComplete());
     }
 }
 
 test "maxLength: 0 rejects raw UTF-8 continuation bytes" {
-    try testing.expect(!try conforms(testing.allocator, "{\"type\":\"string\",\"maxLength\":0}", "\"\x80\x80\x80\x80\x80\x80\x80\x80\""));
-    try testing.expect(try conforms(testing.allocator, "{\"type\":\"string\",\"maxLength\":0}", "\"\""));
+    try std.testing.expect(!try conforms(std.testing.allocator, "{\"type\":\"string\",\"maxLength\":0}", "\"\x80\x80\x80\x80\x80\x80\x80\x80\""));
+    try std.testing.expect(try conforms(std.testing.allocator, "{\"type\":\"string\",\"maxLength\":0}", "\"\""));
 }
 
 test "maxLength: 1 rejects stray continuation bytes, truncated leads, and invalid UTF-8 sequences" {
     const schema = "{\"type\":\"string\",\"maxLength\":1}";
-    try testing.expect(!try conforms(testing.allocator, schema, "\"a\x80\x80\x80\""));
-    try testing.expect(!try conforms(testing.allocator, schema, "\"\xF0\""));
-    try testing.expect(!try conforms(testing.allocator, schema, "\"\xC0\xAF\""));
-    try testing.expect(!try conforms(testing.allocator, schema, "\"\xE0\x80\xAF\""));
-    try testing.expect(!try conforms(testing.allocator, schema, "\"\xED\xA0\x80\""));
-    try testing.expect(!try conforms(testing.allocator, schema, "\"\xF4\x90\x80\x80\""));
-    try testing.expect(!try conforms(testing.allocator, schema, "\"\xF5\x80\x80\x80\""));
-    try testing.expect(try conforms(testing.allocator, schema, "\"😀\""));
+    try std.testing.expect(!try conforms(std.testing.allocator, schema, "\"a\x80\x80\x80\""));
+    try std.testing.expect(!try conforms(std.testing.allocator, schema, "\"\xF0\""));
+    try std.testing.expect(!try conforms(std.testing.allocator, schema, "\"\xC0\xAF\""));
+    try std.testing.expect(!try conforms(std.testing.allocator, schema, "\"\xE0\x80\xAF\""));
+    try std.testing.expect(!try conforms(std.testing.allocator, schema, "\"\xED\xA0\x80\""));
+    try std.testing.expect(!try conforms(std.testing.allocator, schema, "\"\xF4\x90\x80\x80\""));
+    try std.testing.expect(!try conforms(std.testing.allocator, schema, "\"\xF5\x80\x80\x80\""));
+    try std.testing.expect(try conforms(std.testing.allocator, schema, "\"😀\""));
 }
 
 test "R5C-10: JSON grammar must reject invalid lone UTF-16 surrogate escapes that fail strict std.json parsing" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     const schema = "{\"type\":\"object\",\"properties\":{\"s\":{\"type\":\"string\"}},\"required\":[\"s\"],\"additionalProperties\":false}";
     // Valid surrogate pair (U+1F600) must still be accepted.
-    try testing.expect(try conforms(a, schema, "{\"s\":\"\\uD83D\\uDE00\"}"));
+    try std.testing.expect(try conforms(a, schema, "{\"s\":\"\\uD83D\\uDE00\"}"));
     // Invalid lone high surrogate, lone low surrogate, and high surrogate followed by non-low surrogate
     // are all rejected by std.json.parseFromSlice and must NOT be admitted by the constrained grammar.
     for ([_][]const u8{
@@ -2526,21 +2536,21 @@ test "R5C-10: JSON grammar must reject invalid lone UTF-16 surrogate escapes tha
         "{\"s\":\"\\uD83D\\u0041\"}",
         "{\"s\":\"\\uD83D\\n\"}",
     }) |bad_json| {
-        try testing.expectError(error.SyntaxError, std.json.parseFromSlice(std.json.Value, a, bad_json, .{}));
-        try testing.expect(!try conforms(a, schema, bad_json));
+        try std.testing.expectError(error.SyntaxError, std.json.parseFromSlice(std.json.Value, a, bad_json, .{}));
+        try std.testing.expect(!try conforms(a, schema, bad_json));
     }
 
     // Free-mode object keys (`additionalProperties: true`) must enforce the same UTF-16 surrogate pairing.
     const free_obj = "{\"type\":\"object\",\"additionalProperties\":true}";
-    try testing.expect(try conforms(a, free_obj, "{\"\\uD83D\\uDE00\":1}"));
+    try std.testing.expect(try conforms(a, free_obj, "{\"\\uD83D\\uDE00\":1}"));
     for ([_][]const u8{
         "{\"\\uD83D\":1}",
         "{\"\\uDC00\":1}",
         "{\"\\uD83Da\":1}",
         "{\"\\uD83D\\u0041\":1}",
     }) |bad_key_json| {
-        try testing.expectError(error.SyntaxError, std.json.parseFromSlice(std.json.Value, a, bad_key_json, .{}));
-        try testing.expect(!try conforms(a, free_obj, bad_key_json));
+        try std.testing.expectError(error.SyntaxError, std.json.parseFromSlice(std.json.Value, a, bad_key_json, .{}));
+        try std.testing.expect(!try conforms(a, free_obj, bad_key_json));
     }
 }
 
@@ -2560,7 +2570,7 @@ fn bruteAllowedBytes(g: *Grammar) !ByteMask {
 }
 
 test "allowedBytes: analytical bit-exact parity with 256-byte trial across schemas, escapes, surrogates, and depth limits" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     const Case = struct { schema: []const u8, doc: []const u8 };
     const cases = [_]Case{
         // Declared keys with \uXXXX escapes, surrogates, control chars, quotes, and multi-byte UTF-8
@@ -2600,12 +2610,12 @@ test "allowedBytes: analytical bit-exact parity with 256-byte trial across schem
         for (c.doc) |byte| {
             const fast = g.allowedBytes();
             const brute = try bruteAllowedBytes(&g);
-            try testing.expectEqual(brute.bits, fast.bits);
-            try testing.expect(g.acceptByte(byte));
+            try std.testing.expectEqual(brute.bits, fast.bits);
+            try std.testing.expect(g.acceptByte(byte));
         }
         const fast_end = g.allowedBytes();
         const brute_end = try bruteAllowedBytes(&g);
-        try testing.expectEqual(brute_end.bits, fast_end.bits);
+        try std.testing.expectEqual(brute_end.bits, fast_end.bits);
     }
 
     // Heap-fallback Snapshot test (> 512 properties so seen_len > 8 inline words) + allowedBytes parity.
@@ -2621,8 +2631,8 @@ test "allowedBytes: analytical bit-exact parity with 256-byte trial across schem
     for ("{\"p000\":1,\"p599\":2}") |byte| {
         const fast = big_g.allowedBytes();
         const brute = try bruteAllowedBytes(&big_g);
-        try testing.expectEqual(brute.bits, fast.bits);
-        try testing.expect(big_g.acceptByte(byte));
+        try std.testing.expectEqual(brute.bits, fast.bits);
+        try std.testing.expect(big_g.acceptByte(byte));
     }
 
     // MAX_STACK - 1 nesting boundary parity.
@@ -2631,25 +2641,25 @@ test "allowedBytes: analytical bit-exact parity with 256-byte trial across schem
         defer schema.deinit();
         var g = try Grammar.init(a, &schema);
         defer g.deinit();
-        for (0..MAX_STACK - 1) |_| try testing.expect(g.acceptByte('['));
+        for (0..MAX_STACK - 1) |_| try std.testing.expect(g.acceptByte('['));
         const fast = g.allowedBytes();
         const brute = try bruteAllowedBytes(&g);
-        try testing.expectEqual(brute.bits, fast.bits);
+        try std.testing.expectEqual(brute.bits, fast.bits);
     }
 }
 
 test "Grammar infallibility: zero heap allocs for inline seen, pre-allocated seen_heap for deep recursive nesting" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     // 1. Non-recursive schema with <= 8 seen words: Grammar.init succeeds even with failing_allocator!
     {
         var schema = try parseSchema(a, "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"object\",\"properties\":{\"c\":{\"type\":\"string\"}}}},\"required\":[\"a\"]}");
         defer schema.deinit();
-        try testing.expect(schema.max_seen_words <= Grammar.seen_inline_cap);
-        var g = try Grammar.init(testing.failing_allocator, &schema);
+        try std.testing.expect(schema.max_seen_words <= Grammar.seen_inline_cap);
+        var g = try Grammar.init(std.testing.failing_allocator, &schema);
         defer g.deinit();
-        try testing.expect(g.seen_heap == null);
+        try std.testing.expect(g.seen_heap == null);
         try feed(&g, "{\"a\":1,\"b\":{\"c\":\"ok\"}}");
-        try testing.expect(g.isComplete());
+        try std.testing.expect(g.isComplete());
     }
 
     // 2. Deep recursive object schema (> 8 simultaneous seen words across 20 nested objects):
@@ -2658,40 +2668,40 @@ test "Grammar infallibility: zero heap allocs for inline seen, pre-allocated see
     {
         var schema = try parseSchema(a, "{\"type\":\"object\",\"properties\":{\"n\":{\"$ref\":\"#\"},\"v\":{\"type\":\"integer\"}},\"additionalProperties\":false}");
         defer schema.deinit();
-        try testing.expect(schema.max_seen_words > Grammar.seen_inline_cap);
+        try std.testing.expect(schema.max_seen_words > Grammar.seen_inline_cap);
         var g = try Grammar.init(a, &schema);
         defer g.deinit();
-        try testing.expect(g.seen_heap != null);
+        try std.testing.expect(g.seen_heap != null);
 
         // Open 20 nested objects (20 seen words > 8 inline cap) and verify snapshotIntoSlot 0/1/2 + restoreFromPtr.
         for (0..20) |_| try feed(&g, "{\"n\":");
-        try testing.expect(g.seen_len == 20);
+        try std.testing.expect(g.seen_len == 20);
         var s0: Grammar.Snapshot = undefined;
         var s1: Grammar.Snapshot = undefined;
         var s2: Grammar.Snapshot = undefined;
         g.snapshotIntoSlot(0, &s0);
-        try testing.expect(g.acceptByteFast('{'));
+        try std.testing.expect(g.acceptByteFast('{'));
         g.snapshotIntoSlot(1, &s1);
-        try testing.expect(g.acceptByteFast('"'));
+        try std.testing.expect(g.acceptByteFast('"'));
         g.snapshotIntoSlot(2, &s2);
-        try testing.expect(g.acceptByteFast('v'));
+        try std.testing.expect(g.acceptByteFast('v'));
         // Restore out of order and confirm exact state parity.
         g.restoreFromPtr(&s2);
-        try testing.expect(g.allowedBytes().contains('v'));
+        try std.testing.expect(g.allowedBytes().contains('v'));
         g.restoreFromPtr(&s1);
-        try testing.expect(g.allowedBytes().contains('"'));
+        try std.testing.expect(g.allowedBytes().contains('"'));
         g.restoreFromPtr(&s0);
-        try testing.expectEqual(@as(u32, 20), g.seen_len);
+        try std.testing.expectEqual(@as(u32, 20), g.seen_len);
         // Close all 20 objects cleanly.
         try feed(&g, "{}");
-        for (0..20) |_| try testing.expect(g.acceptByte('}'));
-        try testing.expect(g.isComplete());
-        try testing.expectEqual(@as(u32, 0), g.seen_len);
+        for (0..20) |_| try std.testing.expect(g.acceptByte('}'));
+        try std.testing.expect(g.isComplete());
+        try std.testing.expectEqual(@as(u32, 0), g.seen_len);
     }
 }
 
 test "Grammar: MAX_STACK deep recursive multi-word seen, 512/513 boundary, mutual $ref, and acceptByte slot-0 isolation" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
 
     // 1. Recursive object with 130 properties (3 seen words per frame) descended all the way to MAX_STACK=64!
     {
@@ -2706,28 +2716,28 @@ test "Grammar: MAX_STACK deep recursive multi-word seen, 512/513 boundary, mutua
         var schema = try parseSchema(a, sb.items);
         defer schema.deinit();
         // 130 properties -> ceil(130/64) = 3 seen words per object frame; max depth = 64 -> 192 words.
-        try testing.expectEqual(@as(u32, 3 * MAX_STACK), schema.max_seen_words);
+        try std.testing.expectEqual(@as(u32, 3 * MAX_STACK), schema.max_seen_words);
 
         var g = try Grammar.init(a, &schema);
         defer g.deinit();
-        try testing.expect(g.seen_heap != null);
-        try testing.expectEqual(@as(u32, 3 * MAX_STACK), g.seen_cap);
+        try std.testing.expect(g.seen_heap != null);
+        try std.testing.expectEqual(@as(u32, 3 * MAX_STACK), g.seen_cap);
 
         // Open 62 nested objects via "rec": (frames 0..61 open; child frame 62 is pushed when '{' arrives).
         for (0..MAX_STACK - 2) |_| {
             try feed(&g, "{\"rec\":");
         }
-        try testing.expectEqual(@as(u8, MAX_STACK - 2), g.stack_len);
-        try testing.expectEqual(@as(u32, 3 * (MAX_STACK - 2)), g.seen_len);
+        try std.testing.expectEqual(@as(u8, MAX_STACK - 2), g.stack_len);
+        try std.testing.expectEqual(@as(u32, 3 * (MAX_STACK - 2)), g.seen_len);
 
         // Open the 63rd (deepest legal) object: pushes frame 62 (stack_len == 63) and uses words [186..189).
-        try testing.expect(g.acceptByte('{'));
-        try testing.expectEqual(@as(u8, MAX_STACK - 1), g.stack_len);
-        try testing.expectEqual(@as(u32, 3 * (MAX_STACK - 1)), g.seen_len);
+        try std.testing.expect(g.acceptByte('{'));
+        try std.testing.expectEqual(@as(u8, MAX_STACK - 1), g.stack_len);
+        try std.testing.expectEqual(@as(u32, 3 * (MAX_STACK - 1)), g.seen_len);
 
         // At depth 63, "rec" cannot open a 64th object (63 + 1 + 1 > 64),
         // so opening "rec" must be rejected cleanly without overflowing stack or seen!
-        try testing.expect(!g.allowedBytes().contains('{'));
+        try std.testing.expect(!g.allowedBytes().contains('{'));
         try feed(&g, "\"p000\":1,\"p064\":2,\"p128\":3");
 
         // Exercise all 3 public scratch snapshot slots at max legal seen_len == 189 with distinct
@@ -2745,12 +2755,12 @@ test "Grammar: MAX_STACK deep recursive multi-word seen, 512/513 boundary, mutua
         // Verify out-of-order restores preserve exact seen bits across all 3 words of frame 62
         // even after acceptByte() ran while s0/s1/s2 were live.
         g.restoreFromPtr(&s0);
-        try testing.expectEqual(@as(u32, 3 * (MAX_STACK - 1)), g.seen_len);
+        try std.testing.expectEqual(@as(u32, 3 * (MAX_STACK - 1)), g.seen_len);
         // p001, p065, p127 must all be unseen again in s0!
         try feed(&g, ",\"p001\":1,\"p065\":2,\"p127\":3}");
         g.restoreFromPtr(&s2);
         // In s2, p001 and p065 were seen, p127 was NOT seen yet!
-        try testing.expect(!g.acceptByte('x'));
+        try std.testing.expect(!g.acceptByte('x'));
         try feed(&g, ",\"p127\":3}");
         g.restoreFromPtr(&s2);
         // Duplicate p065 must be rejected in s2!
@@ -2762,16 +2772,16 @@ test "Grammar: MAX_STACK deep recursive multi-word seen, 512/513 boundary, mutua
                     break;
                 }
             }
-            try testing.expect(rejected);
+            try std.testing.expect(rejected);
         }
         g.restoreFromPtr(&s1);
         // In s1, p001 seen, p065 unseen!
         try feed(&g, ",\"p065\":9}");
         // Close all 63 objects cleanly from s0.
         g.restoreFromPtr(&s0);
-        for (0..MAX_STACK - 1) |_| try testing.expect(g.acceptByte('}'));
-        try testing.expect(g.isComplete());
-        try testing.expectEqual(@as(u32, 0), g.seen_len);
+        for (0..MAX_STACK - 1) |_| try std.testing.expect(g.acceptByte('}'));
+        try std.testing.expect(g.isComplete());
+        try std.testing.expectEqual(@as(u32, 0), g.seen_len);
     }
 
     // 2. Exact inline/heap boundary: 512 props (8 words -> inline!) vs 513 props (9 words -> heap!)
@@ -2787,27 +2797,27 @@ test "Grammar: MAX_STACK deep recursive multi-word seen, 512/513 boundary, mutua
         var schema = try parseSchema(a, sb.items);
         defer schema.deinit();
         const want_words: u32 = @intCast((nprops + 63) / 64);
-        try testing.expectEqual(want_words, schema.max_seen_words);
+        try std.testing.expectEqual(want_words, schema.max_seen_words);
 
         var g = try Grammar.init(a, &schema);
         defer g.deinit();
-        try testing.expectEqual(nprops > 512, g.seen_heap != null);
+        try std.testing.expectEqual(nprops > 512, g.seen_heap != null);
 
         var buf: [32]u8 = undefined;
         const last_key = try std.fmt.bufPrint(&buf, "{{\"k{d:0>4}\":1", .{nprops - 1});
         try feed(&g, last_key);
-        try testing.expectEqual(want_words, g.seen_len);
+        try std.testing.expectEqual(want_words, g.seen_len);
 
         // Snapshot into slot 0, slot 1, slot 2, plus heap-owned snapshot().
         var s0: Grammar.Snapshot = undefined;
         g.snapshotIntoSlot(0, &s0);
         const owned = try g.snapshot();
         defer g.discardSnapshot(owned);
-        for (",\"k0000\":2}") |ch| try testing.expect(g.acceptByteFast(ch));
-        try testing.expect(g.isComplete());
+        for (",\"k0000\":2}") |ch| try std.testing.expect(g.acceptByteFast(ch));
+        try std.testing.expect(g.isComplete());
 
         g.restoreFromPtr(&s0);
-        try testing.expectEqual(want_words, g.seen_len);
+        try std.testing.expectEqual(want_words, g.seen_len);
         // Last key was already seen in s0, so repeating it must fail.
         var dup_buf: [32]u8 = undefined;
         const dup_key = try std.fmt.bufPrint(&dup_buf, ",\"k{d:0>4}\"", .{nprops - 1});
@@ -2818,11 +2828,11 @@ test "Grammar: MAX_STACK deep recursive multi-word seen, 512/513 boundary, mutua
                 break;
             }
         }
-        try testing.expect(dup_rej);
+        try std.testing.expect(dup_rej);
 
         g.restoreFrom(owned);
-        try testing.expect(g.acceptByte('}'));
-        try testing.expect(g.isComplete());
+        try std.testing.expect(g.acceptByte('}'));
+        try std.testing.expect(g.isComplete());
     }
 
     // 3. Mutually recursive $ref through array & additionalProperties to full MAX_STACK=64!
@@ -2854,23 +2864,23 @@ test "Grammar: MAX_STACK deep recursive multi-word seen, 512/513 boundary, mutua
             depth += 2;
         }
         try feed(&g, "{\"x\":{}");
-        try testing.expect(g.acceptByte('}'));
+        try std.testing.expect(g.acceptByte('}'));
         while (close_len > 0) {
             close_len -= 1;
-            try testing.expect(g.acceptByte(close_stack[close_len]));
+            try std.testing.expect(g.acceptByte(close_stack[close_len]));
         }
-        try testing.expect(g.isComplete());
-        try testing.expectEqual(@as(u32, 0), g.seen_len);
+        try std.testing.expect(g.isComplete());
+        try std.testing.expectEqual(@as(u32, 0), g.seen_len);
     }
 }
 
 test "repro: enum and const honor sibling type, length, item, and numeric constraints" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
 
     // Codepoint maxLength filters out "éé" while keeping "é".
     const s1 = "{\"type\":\"string\",\"enum\":[\"é\",\"éé\"],\"maxLength\":1}";
-    try testing.expect(try conforms(a, s1, "\"é\""));
-    try testing.expect(!try conforms(a, s1, "\"éé\""));
+    try std.testing.expect(try conforms(a, s1, "\"é\""));
+    try std.testing.expect(!try conforms(a, s1, "\"éé\""));
 
     // Impossible const + maxLength collapses to `.never` (refused as false schema at root, pruned inside anyOf,
     // and disallowed as an optional object property).
@@ -2880,37 +2890,37 @@ test "repro: enum and const honor sibling type, length, item, and numeric constr
         s.deinit();
         return error.TestExpectedError;
     } else |err| {
-        try testing.expectEqual(error.InvalidSchema, err);
+        try std.testing.expectEqual(error.InvalidSchema, err);
     }
     const s2_any = "{\"anyOf\":[{\"type\":\"string\",\"const\":\"éé\",\"maxLength\":1},{\"type\":\"null\"}]}";
     var any_schema = try parseSchema(a, s2_any);
     defer any_schema.deinit();
-    try testing.expectEqual(@as(usize, 1), any_schema.root.any_of_options.len);
-    try testing.expectEqual(.null_, any_schema.root.any_of_options[0].kind);
+    try std.testing.expectEqual(@as(usize, 1), any_schema.root.any_of_options.len);
+    try std.testing.expectEqual(.null_, any_schema.root.any_of_options[0].kind);
     const s2_obj = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"const\":\"éé\",\"maxLength\":1}},\"additionalProperties\":false}";
-    try testing.expect(try conforms(a, s2_obj, "{}"));
-    try testing.expect(!try conforms(a, s2_obj, "{\"a\":\"éé\"}"));
+    try std.testing.expect(try conforms(a, s2_obj, "{}"));
+    try std.testing.expect(!try conforms(a, s2_obj, "{\"a\":\"éé\"}"));
 
     // Sibling type filters out non-integer enum entries.
     const s3 = "{\"type\":\"integer\",\"enum\":[1,\"bad\",1.5]}";
-    try testing.expect(try conforms(a, s3, "1"));
-    try testing.expect(!try conforms(a, s3, "\"bad\""));
-    try testing.expect(!try conforms(a, s3, "1.5"));
+    try std.testing.expect(try conforms(a, s3, "1"));
+    try std.testing.expect(!try conforms(a, s3, "\"bad\""));
+    try std.testing.expect(!try conforms(a, s3, "1.5"));
 
     // Sibling array item bounds and numeric bounds filter enum entries.
     const s4 = "{\"type\":\"array\",\"enum\":[[1],[1,2]],\"maxItems\":1}";
-    try testing.expect(try conforms(a, s4, "[1]"));
-    try testing.expect(!try conforms(a, s4, "[1,2]"));
+    try std.testing.expect(try conforms(a, s4, "[1]"));
+    try std.testing.expect(!try conforms(a, s4, "[1,2]"));
 
     const s5 = "{\"type\":\"number\",\"enum\":[0,5,10],\"minimum\":1,\"maximum\":9}";
-    try testing.expect(try conforms(a, s5, "5"));
-    try testing.expect(!try conforms(a, s5, "0"));
-    try testing.expect(!try conforms(a, s5, "10"));
+    try std.testing.expect(try conforms(a, s5, "5"));
+    try std.testing.expect(!try conforms(a, s5, "0"));
+    try std.testing.expect(!try conforms(a, s5, "10"));
 
     // Non-string enum schemas ignore inapplicable string keywords (matching `parseSingleType`).
     const s6 = "{\"type\":\"integer\",\"enum\":[1,2],\"pattern\":\"(unclosed\",\"minLength\":5,\"maxLength\":1}";
-    try testing.expect(try conforms(a, s6, "1"));
-    try testing.expect(!try conforms(a, s6, "3"));
+    try std.testing.expect(try conforms(a, s6, "1"));
+    try std.testing.expect(!try conforms(a, s6, "3"));
 
     // Disjoint const+enum still validates sibling keywords rather than masking invalid schema types.
     if (parseSchema(a, "{\"const\":\"a\",\"enum\":[\"b\"],\"type\":\"bogus\"}")) |ok| {
@@ -2918,46 +2928,46 @@ test "repro: enum and const honor sibling type, length, item, and numeric constr
         s.deinit();
         return error.TestExpectedError;
     } else |err| {
-        try testing.expectEqual(error.UnsupportedConstruct, err);
+        try std.testing.expectEqual(error.UnsupportedConstruct, err);
     }
 
     // Sibling array `items` and object `required`/`properties`/`additionalProperties` filter enum entries.
     const s7 = "{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"enum\":[[1],[\"bad\"],[1,2]]}";
-    try testing.expect(try conforms(a, s7, "[1]"));
-    try testing.expect(try conforms(a, s7, "[1,2]"));
-    try testing.expect(!try conforms(a, s7, "[\"bad\"]"));
+    try std.testing.expect(try conforms(a, s7, "[1]"));
+    try std.testing.expect(try conforms(a, s7, "[1,2]"));
+    try std.testing.expect(!try conforms(a, s7, "[\"bad\"]"));
 
     const s8 = "{\"type\":\"object\",\"required\":[\"a\"],\"properties\":{\"a\":{\"type\":\"integer\"}},\"enum\":[{},{\"a\":\"bad\"},{\"a\":1},{\"a\":1,\"b\":2}]}";
-    try testing.expect(!try conforms(a, s8, "{}"));
-    try testing.expect(!try conforms(a, s8, "{\"a\":\"bad\"}"));
-    try testing.expect(try conforms(a, s8, "{\"a\":1}"));
-    try testing.expect(try conforms(a, s8, "{\"a\":1,\"b\":2}"));
+    try std.testing.expect(!try conforms(a, s8, "{}"));
+    try std.testing.expect(!try conforms(a, s8, "{\"a\":\"bad\"}"));
+    try std.testing.expect(try conforms(a, s8, "{\"a\":1}"));
+    try std.testing.expect(try conforms(a, s8, "{\"a\":1,\"b\":2}"));
 
     const s9 = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"additionalProperties\":false,\"enum\":[{\"a\":1},{\"a\":1,\"b\":2}]}";
-    try testing.expect(try conforms(a, s9, "{\"a\":1}"));
-    try testing.expect(!try conforms(a, s9, "{\"a\":1,\"b\":2}"));
+    try std.testing.expect(try conforms(a, s9, "{\"a\":1}"));
+    try std.testing.expect(!try conforms(a, s9, "{\"a\":1,\"b\":2}"));
 
     const s10 = "{\"type\":\"object\",\"enum\":[{\"a\":1}]}";
-    try testing.expect(try conforms(a, s10, "{\"a\":1}"));
+    try std.testing.expect(try conforms(a, s10, "{\"a\":1}"));
 }
 
 test "repro: a1-long-local-ref resolves $defs $ref segments longer than 256 bytes" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
 
     const long_name: [257]u8 = @splat('x');
     const schema_plain = "{\"$defs\":{\"" ++ long_name ++ "\":{\"type\":\"boolean\"}},\"$ref\":\"#/$defs/" ++ long_name ++ "\"}";
-    try testing.expect(try conforms(a, schema_plain, "true"));
-    try testing.expect(!try conforms(a, schema_plain, "null"));
+    try std.testing.expect(try conforms(a, schema_plain, "true"));
+    try std.testing.expect(!try conforms(a, schema_plain, "null"));
 
     // Escaped pointer segment (~1 -> '/') > 256 bytes.
     const esc_prefix: [256]u8 = @splat('y');
     const schema_esc = "{\"$defs\":{\"" ++ esc_prefix ++ "/z\":{\"type\":\"boolean\"}},\"$ref\":\"#/$defs/" ++ esc_prefix ++ "~1z\"}";
-    try testing.expect(try conforms(a, schema_esc, "false"));
-    try testing.expect(!try conforms(a, schema_esc, "null"));
+    try std.testing.expect(try conforms(a, schema_esc, "false"));
+    try std.testing.expect(!try conforms(a, schema_esc, "null"));
 }
 
 test "repro: cyclic $ref in enum siblings respects visit budget and re-filters resolved refs" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
 
     // 1. Self-referential 2-branch anyOf $ref + enum must fail fast on visit budget (never hang).
     {
@@ -2973,8 +2983,8 @@ test "repro: cyclic $ref in enum siblings respects visit budget and re-filters r
             owned.deinit();
             return error.TestExpectedError;
         } else |err| {
-            try testing.expectEqual(error.InvalidSchema, err);
-            try testing.expect(std.mem.indexOf(u8, detail.text(), "budget") != null);
+            try std.testing.expectEqual(error.InvalidSchema, err);
+            try std.testing.expect(std.mem.indexOf(u8, detail.text(), "budget") != null);
         }
     }
 
@@ -2986,16 +2996,16 @@ test "repro: cyclic $ref in enum siblings respects visit budget and re-filters r
             owned.deinit();
             return error.TestExpectedError;
         } else |err| {
-            try testing.expectEqual(error.InvalidSchema, err);
+            try std.testing.expectEqual(error.InvalidSchema, err);
         }
     }
 
     // 3. Self-referential array enum with a valid base case keeps conforming values and rejects invalid ones.
     {
         const self_arr_ok = "{\"type\":\"array\",\"items\":{\"$ref\":\"#\"},\"enum\":[[],[123],[[]]]}";
-        try testing.expect(try conforms(a, self_arr_ok, "[]"));
-        try testing.expect(try conforms(a, self_arr_ok, "[[]]"));
-        try testing.expect(!try conforms(a, self_arr_ok, "[123]"));
+        try std.testing.expect(try conforms(a, self_arr_ok, "[]"));
+        try std.testing.expect(try conforms(a, self_arr_ok, "[[]]"));
+        try std.testing.expect(!try conforms(a, self_arr_ok, "[123]"));
     }
 
     // 4. Mutually-recursive object property enum rejects values violating the resolved root ref.
@@ -3003,8 +3013,8 @@ test "repro: cyclic $ref in enum siblings respects visit budget and re-filters r
         const mutual_obj =
             \\{"type":"object","properties":{"x":{"type":"object","properties":{"back":{"$ref":"#"}},"enum":[{"back":42}]}}}
         ;
-        try testing.expect(try conforms(a, mutual_obj, "{}"));
-        try testing.expect(!try conforms(a, mutual_obj, "{\"x\":{\"back\":42}}"));
+        try std.testing.expect(try conforms(a, mutual_obj, "{}"));
+        try std.testing.expect(!try conforms(a, mutual_obj, "{\"x\":{\"back\":42}}"));
     }
 
     // 5. const+enum intersection enforces visit budget upfront and sets detail on deep nesting.
@@ -3025,19 +3035,19 @@ test "repro: cyclic $ref in enum siblings respects visit budget and re-filters r
             owned.deinit();
             return error.TestExpectedError;
         } else |err| {
-            try testing.expectEqual(error.InvalidSchema, err);
-            try testing.expect(detail.text().len > 0);
+            try std.testing.expectEqual(error.InvalidSchema, err);
+            try std.testing.expect(detail.text().len > 0);
         }
     }
 }
 
 test "numeric equivalence treats negative zero and zero as identical in const and enum" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     const s1 = "{\"const\":0,\"enum\":[-0.0]}";
-    try testing.expect(try conforms(a, s1, "0"));
-    try testing.expect(!try conforms(a, s1, "1"));
+    try std.testing.expect(try conforms(a, s1, "0"));
+    try std.testing.expect(!try conforms(a, s1, "1"));
 
     const s2 = "{\"const\":-0.0,\"enum\":[0]}";
-    try testing.expect(try conforms(a, s2, "0"));
-    try testing.expect(!try conforms(a, s2, "1"));
+    try std.testing.expect(try conforms(a, s2, "0"));
+    try std.testing.expect(!try conforms(a, s2, "1"));
 }
