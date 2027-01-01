@@ -619,6 +619,8 @@ class Inputs(unittest.TestCase):
             text = (source / manifest).read_text().split("  mlx_serve_text:\n")[0]
             text = text.replace("quicksilver-ai/quicksilver", "fixture/monorepo")
             package = (repo / manifest).parent
+            if package.name == "quickmlx":  # Plays the internal package below; quickserve does not need it.
+                text = text.replace("  kind: lib\n", "  standalone: false\n  kind: lib\n", 1)
             package.mkdir(parents=True)
             (package / "quickpack.yaml").write_text(text)
             (package / "LICENSE").write_bytes((source / "LICENSE").read_bytes())
