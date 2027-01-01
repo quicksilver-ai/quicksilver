@@ -5,7 +5,7 @@
 //!   - Multi-backend GPU selection (`BackendKind`: `.metal`, `.cuda`, `.hip`, `.rdna4_hsa`)
 //!   - Static 256-byte-aligned bump scratch `Arena` (`mark` / `restore` / `reset`)
 //!   - Zero-allocation `ReplayGraph` with automatic `Encoder` capture & patchable I/O slots
-//!   - GPU timeline `Event` (`MTLSharedEvent` / `CUevent` / `hipEvent_t`) with external pointer bridge
+//!   - GPU timeline `Event`; on Metal it can also bridge an external `MTLSharedEvent`
 //!   - 16 KB zero-copy `WrapCache` (`wrapTensor`, `wrapReadOnlyInline`, draining `invalidateRange`)
 //!   - Multi-target `KernelBundle` (`.msl`, `.cuda_c`, `.hip_c`, `.hsaco`) & `PipelineCache`
 pub const backend = @import("../backend/backend.zig");

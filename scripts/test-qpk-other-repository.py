@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""A project in another repository installs each of our libraries with qpk, builds a small program with it, and runs it (#1291).
+
+`qpk publish --check` looks at a package inside our repository, where its neighbours are always there. Here
+each library comes from a local release that a test key signs, with the files of the last commit and no
+ready-built archive. The project uses only `qpk lock`, `qpk approve`, `qpk install` and `zig build`.
+Usage: test-qpk-other-repository.py [package ...]
+Needs Zig (also to build a qpk that knows the test key), git, and the network for the code that quicktok
+takes from another repository.
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+import importlib.util
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import zlib
+
+ROOT = Path(__file__).resolve().parent.parent
+SLUG = "quicksilver-ai/quicksilver"
+# The commands have install tests of their own: test-qpk-installer.sh and test-qsrv-install.py.
+COMMANDS = {"quickpack", "quickserve"}
+# The module of a package, if it does not have the name of the package.
+MODULES = {
+    "quicksilver-core": "quicksilver",
+    "qs_nonfinite": "qs_nonfinite_lint",
+    "quickgroup-common": "quickgroup_common_header",
+}
+# Packages that do not build there yet, with a part of the message of `zig build`. Such a package must fail
+# with this message: remove the row when it is repaired.
+BROKEN = {
+    "quicksilver-core": "no module named 'quickdevice'",
+    "quicktok": 'unable to find module "quicktok"',
+    "quickgroup-common": 'failed to open ".quickpack/qs_nonfinite"',
+}
+SECTIONS = {"lib": "libs", "kernel": "kernels"}
+
+MAIN = """const std = @import("std");
+const package = @import("package");
+
+/// The compiler reads the type of every public declaration.
+pub fn main() void {
+    @setEvalBranchQuota(100_000);
+    const names = @typeInfo(package).@"struct".decl_names;
+    inline for (names) |name| _ = @TypeOf(@field(package, name));
+    std.debug.print("{d} public declarations\\n", .{names.len});
+}
+"""
+BUILD = """const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const exe = b.addExecutable(.{ .name = "app", .root_module = b.createModule(.{
+        .root_source_file = b.path("main.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    const dep = b.dependency("package", .{ .target = target, .optimize = optimize });
+    exe.root_module.addImport("package", dep.module("MODULE"));
+    b.installArtifact(exe);
+}
+"""
+
+
+def load_helpers():
+    """The local release server and the signing of test-qpk-prebuilt-local-smoke.py."""
+    spec = importlib.util.spec_from_file_location("local_smoke", ROOT / "scripts/test-qpk-prebuilt-local-smoke.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class Package:
+    def __init__(self, text: str, folder: str):
+        section = re.search(r"^package:\n((?:[ #].*\n|\n)+)", text, re.M)
+        assert section, f"{folder}/quickpack.yaml has no package: section"
+        fields = dict(re.findall(r"^  (\w+): *\"?([^\"#\n]*[^\"#\s])", section[1], re.M))
+        self.folder, self.name, self.version = folder, fields["name"], fields.get("version", "")
+        self.kind = fields.get("kind", "lib")
+        self.tag = f"{fields.get('tag_prefix', self.name)}-v{self.version}"
+        self.published = fields.get("publish") != "false"
+        self.standalone = fields.get("standalone") != "false"
+
+
+def read_packages(h) -> list[Package]:
+    names = h.run_cmd(["git", "ls-tree", "-r", "--name-only", "HEAD", "packages", "src"], cwd=ROOT).stdout.splitlines()
+    found = []
+    for name in names:
+        if name.endswith("/quickpack.yaml"):
+            package = Package(h.run_cmd(["git", "show", f"HEAD:{name}"], cwd=ROOT).stdout, name.rsplit("/", 1)[0])
+            if package.published and package.name not in COMMANDS:
+                found.append(package)
+    return found
+
+
+def make_releases(h, work: Path, packages: list[Package]) -> tuple[Path, list[dict]]:
+    """A copy of this repository with a signed tag for each package, and the folders of the releases."""
+    key, bare = str(work / "key"), work / "quicksilver.git"
+    h.run_cmd(["git", "clone", "-q", "--bare", "--no-tags", str(ROOT), str(bare)])
+    commit = h.run_cmd(["git", "rev-parse", "HEAD"], cwd=ROOT).stdout.strip()
+    for name, value in (("user.name", "fixture"), ("user.email", "fixture@example.invalid"), ("gpg.format", "ssh"), ("user.signingkey", key)):
+        h.run_cmd(["git", "config", name, value], cwd=bare)
+    releases = []
+    for p in packages:
+        h.run_cmd(["git", "tag", "-s", "-m", p.tag, p.tag, commit], cwd=bare)
+        # As `qpk publish` packs it: the folder of the package, with the license of the repository.
+        stage, folder = work / "stage" / p.name, work / "releases" / p.tag
+        stage.mkdir(parents=True)
+        folder.mkdir(parents=True)
+        h.run_cmd(["git", "archive", "-o", f"{stage}.tar", f"HEAD:{p.folder}"], cwd=ROOT)
+        h.run_cmd(["tar", "-xf", f"{stage}.tar", "-C", str(stage)])
+        shutil.copyfile(ROOT / "LICENSE", stage / "LICENSE")
+        source = f"{p.name}-{p.version}-source.tar.gz"
+        h.pack_deterministic_tar_gz(str(stage), str(folder / source))
+        h.sign_release_dir(str(folder), key, {
+            "schema": 1, "package": p.name, "version": p.version, "tag": p.tag, "commit": commit,
+            "source_archive": source, "source_layout": "package_root",
+            "assets": [{"name": source, "sha256": h.sha256_file(str(folder / source)), "kind": "source"}],
+        })
+        releases.append({"tag": p.tag, "commit": commit, "dir": str(folder)})
+    return bare, releases
+
+
+def write_project(app: Path, p: Package) -> None:
+    app.mkdir(parents=True)
+    section = SECTIONS[p.kind]
+    shutil.copy(ROOT / "LICENSE", app / "LICENSE")
+    (app / "quickpack.yaml").write_text(
+        f"package:\n  name: app\n  version: 0.1.0\n  license: Apache-2.0\n{section}:\n  {p.name}:\n    source: github\n    repo: {SLUG}\n"
+        f"    subdir: {p.folder}\n    version: \"^{p.version}\"\n"
+        # qpk gives a package with `standalone: false` only as source.
+        + ("" if p.standalone else "    source_only: true\n")
+    )
+    fingerprint = zlib.crc32(b"app") << 32 | 1
+    (app / "build.zig.zon").write_text(
+        f'.{{\n    .name = .app,\n    .version = "0.1.0",\n    .fingerprint = 0x{fingerprint:x},\n    .minimum_zig_version = "0.17.1",\n'
+        f'    .paths = .{{""}},\n    .dependencies = .{{ .package = .{{ .path = ".quickpack/{section}/{p.name}" }} }},\n}}\n'
+    )
+    (app / "build.zig").write_text(BUILD.replace("MODULE", MODULES.get(p.name, p.name)))
+    (app / "main.zig").write_text(MAIN)
+
+
+def check(qpk: str, bare: Path, port: int, work: Path, p: Package) -> tuple[bool, str]:
+    app, home = work / "users" / p.name / "app", work / "users" / p.name / "home"
+    home.mkdir(parents=True)
+    write_project(app, p)
+    drop = ("QUICKSILVER_ENDPOINT", "QPK_ENDPOINT", "GH_TOKEN", "GITHUB_TOKEN")
+    env = {k: v for k, v in os.environ.items() if k not in drop}
+    env.setdefault("ZIG_GLOBAL_CACHE_DIR", str(Path(env.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "zig"))
+    env.update(
+        HOME=str(home), QUICKPACK_HOME=str(home), QPK_GITHUB_API_URL=f"http://127.0.0.1:{port}",
+        GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=f"url.file://{bare}.insteadOf", GIT_CONFIG_VALUE_0=f"https://github.com/{SLUG}.git",
+    )
+    endpoint = ("--endpoint", "metal" if p.kind == "kernel" else "cpu")
+    steps = [[qpk, *step, *endpoint] for step in (("lock",), ("approve",), ("install",), ("install", "--frozen"))]
+    for cmd in [*steps, ["zig", "build"], [str(app / "zig-out/bin/app")]]:
+        r = subprocess.run(cmd, cwd=app, env=env, capture_output=True, text=True, timeout=900)
+        if r.returncode == 0:
+            continue
+        text = (r.stdout + r.stderr).strip()
+        known = BROKEN.get(p.name)
+        if known and cmd[0] == "zig" and known in text:
+            return True, f"KNOWN: {p.name} does not build in another repository yet: {known}"
+        lines = "\n".join("    " + line for line in text.splitlines()[-30:])
+        return False, f"FAIL: {p.name}: {Path(cmd[0]).name} {' '.join(cmd[1:])}: exit {r.returncode}\n{lines}"
+    if p.name in BROKEN:
+        return False, f"FAIL: {p.name} builds now. Remove its row in BROKEN"
+    return True, f"PASS: {p.name} {p.version}: {r.stderr.strip()}"
+
+
+def main() -> int:
+    h = load_helpers()
+    # The user's git config (hooks, signing program) must not reach the test's repositories.
+    os.environ["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
+    packages, wanted = read_packages(h), sys.argv[1:]
+    unknown = (set(wanted) | set(BROKEN) | set(MODULES)) - {p.name for p in packages}
+    assert not unknown, f"no published library has the name: {', '.join(sorted(unknown))}"
+    work = Path(tempfile.mkdtemp(prefix="qpk-other-repository.")).resolve()
+    srv = None
+    try:
+        h.run_cmd(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(work / "key")])
+        h.run_cmd(["zig", "build", "qpk", "-Dprecompile-metal=false", f"-Dtest-release-key={h.public_key(str(work / 'key'))}",
+                   "--prefix", str(work / "tk")], cwd=ROOT)
+        bare, releases = make_releases(h, work, packages)
+        srv = h.start_local_release_server(str(work / "releases"), {SLUG: releases}, {SLUG: str(bare)})
+        # Metal kernels need a Mac.
+        tested = [p for p in packages if (not wanted or p.name in wanted) and (p.kind != "kernel" or platform.system() == "Darwin")]
+        assert tested, "no package to test"
+        # At most three at a time, because each one starts a build.
+        with ThreadPoolExecutor(3) as pool:
+            results = list(pool.map(lambda p: check(str(work / "tk/bin/qpk"), bare, srv.server_port, work, p), tested))
+    finally:
+        if srv is not None:
+            srv.shutdown()
+            srv.server_close()
+        subprocess.run(["chmod", "-R", "u+rwx", str(work)], check=False, stderr=subprocess.DEVNULL)
+        shutil.rmtree(work, ignore_errors=True)
+    for _, line in sorted(results, key=lambda result: not result[0]):
+        print(line)
+    failed = sum(not ok for ok, _ in results)
+    print(f"test-qpk-other-repository: {len(results)} packages, {failed} failed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

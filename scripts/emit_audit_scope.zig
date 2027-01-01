@@ -223,7 +223,6 @@ fn run(init: std.process.Init) EmitError!void {
                     "[emit-audit-scope] ERROR: module '{s}' file '{s}/{s}' produces owned stem '{s}' whose first segment '{s}' collides with Zig lib/std top-level entry; rename the file (keep any pub const alias if needed)\n",
                     .{ m.label, dir_path, ent.path, stem, first_seg },
                 );
-                gpa.free(stem);
                 return error.ReportedFailure;
             }
 

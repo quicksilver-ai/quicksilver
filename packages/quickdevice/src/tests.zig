@@ -13,6 +13,10 @@ const std = @import("std");
 const qd = @import("quickdevice");
 const cabi_error = @import("cabi_error");
 
+test {
+    _ = @import("device_file_tests.zig");
+}
+
 const M5_ULTRA_YAML =
     \\# Host hardware profile for qualification-host-1
     \\schema_version: 1

@@ -692,14 +692,14 @@ fn collectFilesRecursive(
         errdefer allocator.free(rel);
 
         if (entry.kind == .directory) {
-            defer allocator.free(rel);
             try collectFilesRecursive(allocator, io, root_dir, rel, out);
+            allocator.free(rel);
         } else if (entry.kind == .file or entry.kind == .sym_link) {
             const full = try std.fs.path.join(allocator, &.{ root_dir, rel });
             defer allocator.free(full);
             if (dirExists(io, full)) {
-                defer allocator.free(rel);
                 try collectFilesRecursive(allocator, io, root_dir, rel, out);
+                allocator.free(rel);
             } else {
                 try out.append(allocator, rel);
             }
@@ -2884,6 +2884,32 @@ test "qs_aot: --identity-hash appends its line after earlier output on the same 
     const want = try std.fmt.allocPrint(allocator, "earlier output\n{s}\n", .{&digest});
     defer allocator.free(want);
     try std.testing.expectEqualStrings(want, got);
+}
+
+test "qs_aot: collectFilesRecursive frees each path once when a subfolder fails" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "inc/sub/deep");
+    try tmp.dir.writeFile(io, .{ .sub_path = "inc/a.h", .data = "a\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "inc/sub/deep/b.h", .data = "b\n" });
+    try tmp.dir.createDirPath(io, "other");
+    try tmp.dir.writeFile(io, .{ .sub_path = "other/c.h", .data = "c\n" });
+    try tmp.dir.symLink(io, "../other", "inc/linked", .{});
+    const root = try tmp.dir.realPathFileAlloc(io, "inc", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn body(a: std.mem.Allocator, io_arg: std.Io, dir: []const u8) !void {
+            var rels: std.ArrayListUnmanaged([]u8) = .empty;
+            defer {
+                for (rels.items) |r| a.free(r);
+                rels.deinit(a);
+            }
+            try collectFilesRecursive(a, io_arg, dir, "", &rels);
+            try std.testing.expectEqual(@as(usize, 3), rels.items.len);
+        }
+    }.body, .{ io, root });
 }
 
 test "qs_aot: parseVerifyStdout conforms to metal_verify_record single-owner rules" {
