@@ -10,6 +10,7 @@
 #
 # Usage:
 #   scripts/package-library.sh [--out-dir <dir>] <package> [darwin-arm64|linux-arm64|linux-x86_64]
+#   scripts/package-library.sh --list      the packages that get such an archive, one in each line
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -19,9 +20,31 @@ source "$repo_root/scripts/package-lib.sh"
 
 fail() { echo "package-library: $*" >&2; exit 1; }
 usage() {
-  echo "usage: scripts/package-library.sh [--out-dir <dir>] <package> [darwin-arm64|linux-arm64|linux-x86_64]" >&2
+  echo "usage: scripts/package-library.sh --list | [--out-dir <dir>] <package> [darwin-arm64|linux-arm64|linux-x86_64]" >&2
   exit 2
 }
+
+# package_field <key>, default_entry <key>: a value of `package:` in $manifest, and of `entrypoints.default`.
+package_field() {
+  awk -v key="$1:" '/^[^ #]/ {top = $1} top == "package:" && /^  [^ #]/ && $1 == key {gsub(/"/, "", $2); print $2; exit}' "$manifest"
+}
+default_entry() {
+  awk -v key="$1:" '
+    /^[^ #]/ {top = $1}
+    /^  [^ #]/ {entry = $1}
+    top == "entrypoints:" && entry == "default:" && /^    [^ #]/ && $1 == key {
+      sub(/^ *[a-z]+: */, ""); gsub(/^"|"$/, ""); print; exit
+    }' "$manifest"
+}
+
+if [[ "${1:-}" == --list ]]; then
+  [[ $# -eq 1 ]] || usage
+  for manifest in packages/*/quickpack.yaml; do
+    [[ "$(package_field kind)" == lib && "$(package_field publish)" != false && -n "$(default_entry library)" ]] || continue
+    package_field name
+  done
+  exit 0
+fi
 
 zig="${ZIG:-zig}"
 out_dir="$repo_root/zig-out/packages/libraries"
@@ -50,16 +73,17 @@ case "$(uname -s)-$(uname -m)" in
   *) host=other ;;
 esac
 target="${target:-$host}"
-# The same lowest macOS and the same triples as scripts/package-qsrv.sh.
+# The same lowest macOS as scripts/package-qsrv.sh. glibc 2.31 is that of Ubuntu 20.04 and Debian 11.
 macos_min="15.0"
+glibc_max="2.31"
 ext=".so"
 case "$target" in
   darwin-arm64)
     # The checks of the library need otool and codesign.
     [[ "$host" == darwin-arm64 ]] || fail "darwin-arm64 needs a Mac with Apple silicon"
     os_name=macos arch_name=arm64 triple="aarch64-macos.$macos_min" ext=".dylib" ;;
-  linux-arm64) os_name=linux arch_name=arm64 triple=aarch64-linux-gnu ;;
-  linux-x86_64) os_name=linux arch_name=x86_64 triple=x86_64-linux-gnu ;;
+  linux-arm64) os_name=linux arch_name=arm64 triple="aarch64-linux-gnu.$glibc_max" ;;
+  linux-x86_64) os_name=linux arch_name=x86_64 triple="x86_64-linux-gnu.$glibc_max" ;;
   *) fail "unsupported target '$target'" ;;
 esac
 
@@ -68,18 +92,6 @@ folder="packages/$package"
 manifest="$folder/quickpack.yaml"
 [[ -f "$manifest" ]] || fail "missing $manifest"
 
-# package_field <key>, default_entry <key>: a value of `package:`, and of `entrypoints.default`.
-package_field() {
-  awk -v key="$1:" '/^[^ #]/ {top = $1} top == "package:" && /^  [^ #]/ && $1 == key {gsub(/"/, "", $2); print $2; exit}' "$manifest"
-}
-default_entry() {
-  awk -v key="$1:" '
-    /^[^ #]/ {top = $1}
-    /^  [^ #]/ {entry = $1}
-    top == "entrypoints:" && entry == "default:" && /^    [^ #]/ && $1 == key {
-      sub(/^ *[a-z]+: */, ""); gsub(/^"|"$/, ""); print; exit
-    }' "$manifest"
-}
 name=$(package_field name)
 version=$(package_field version)
 prefix=$(package_field tag_prefix)
@@ -129,6 +141,18 @@ if [[ "$target" == darwin-arm64 ]]; then
   qs_pkg_verify_macho_dylib_hygiene package-library "$name" "$staged" "@rpath/$(basename "$library")" le "$macos_min"
 else
   qs_pkg_verify_binary_header package-library "$staged" "$target"
+  # The names of the versions stand as text in the library.
+  python3 -I - "$staged" "$glibc_max" <<'PY'
+import re
+import sys
+
+with open(sys.argv[1], "rb") as f:
+    found = {tuple(map(int, v.split(b"."))) for v in re.findall(rb"GLIBC_(\d+(?:\.\d+)+)", f.read())}
+needs = ".".join(map(str, max(found, default=())))
+if found and max(found) > tuple(map(int, sys.argv[2].split("."))):
+    sys.exit(f"package-library: {sys.argv[1]} needs glibc {needs}, which is newer than {sys.argv[2]}")
+print(f"needs glibc {needs or 'of any version'}")
+PY
 fi
 
 archive="${prefix:-$name}-${version}-${target}.tar.gz"

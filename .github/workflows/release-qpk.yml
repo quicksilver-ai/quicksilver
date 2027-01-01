@@ -158,6 +158,13 @@ jobs:
           digests=$(cd "$packed" && shasum -a 256 qpk-*/* qsrv-*/*)
           echo "$digests"
           { echo "${{ matrix.target }}<<DIGESTS"; echo "$digests"; echo DIGESTS; } >> "$GITHUB_OUTPUT"
+      - name: Pack the ready-built libraries
+        run: |
+          packages=$(scripts/package-library.sh --list)
+          test -n "$packages"
+          for package in $packages; do
+            scripts/package-library.sh --out-dir "$RUNNER_TEMP/packed/libraries-${{ matrix.target }}" "$package" ${{ matrix.target }}
+          done
       - name: Check the licenses of all files and the source of every package
         run: scripts/ci/run-test scripts/test-qpk-own-archives.sh
       - name: Build each package in a project of another repository
@@ -203,6 +210,12 @@ jobs:
         with:
           name: qsrv-${{ matrix.target }}
           path: ${{ runner.temp }}/packed/qsrv-${{ matrix.target }}
+          if-no-files-found: error
+      # For `qpk publish --asset` of each library. They belong to no release of this workflow.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: libraries-${{ matrix.target }}
+          path: ${{ runner.temp }}/packed/libraries-${{ matrix.target }}
           if-no-files-found: error
       - name: Verify gate-runner receipts
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:release-qpk.yml:stage --event "${{ github.event_name }}"
