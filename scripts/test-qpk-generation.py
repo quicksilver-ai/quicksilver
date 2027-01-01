@@ -668,7 +668,7 @@ def build_finds_what_it_needs(p: Project) -> None:
     assert p.file("mid", "marker").read_text() == "v1\n"
     assert p.file("top", "marker").read_text() == "v1\nv1\n"
     files = sorted(f.name for f in p.file("top", "").iterdir())
-    assert files == ["data", "marker", "quickpack.yaml"], f"top holds {files}"
+    assert files == ["LICENSE", "data", "marker", "quickpack.yaml"], f"top holds {files}"
     p.ok("verify")
     p.ok("clean")
     p.ok("install", "--frozen")

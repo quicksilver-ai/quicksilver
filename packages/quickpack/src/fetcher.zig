@@ -2840,13 +2840,11 @@ fn noteDroppedFiles(dep: *const manifest.DepSpec, own: []const []u8) void {
 /// Names the paths under `files:` that a release does not hold. `tree` is its unpacked source archive.
 fn noteFilesNotInRelease(a: Allocator, dep: *const manifest.DepSpec, tree: []const u8) FetchError!void {
     const package = closureSubdir(dep) orelse return;
-    const known: []const []const u8 = if (short_names.closureEntryFor(dep)) |entry| entry.closure_files else &.{};
     var dir = store.Dir.openPath(a, tree) catch |err| return hashMapErr(err);
     defer dir.close();
-    next: for (dep.files.items) |rel| {
+    for (dep.files.items) |rel| {
         const path = manifest.normalizeRelativeSubdir(rel) orelse continue;
         if (isSameOrInside(package, path)) continue;
-        for (known) |file| if (std.mem.eql(u8, file, path)) continue :next;
         const held = fsopen.statAnyOptional(a, dir.fd, path, .{ .source = .project, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
         if (held == null) std.debug.print("qpk: {s}: '{s}' under files: is not installed; the archive of the release does not hold it\n", .{ dep.name, path });
     }
@@ -6290,11 +6288,12 @@ fn checkLockedBuilt(options: *const InstallOptions, name: []const u8, locked: bo
 }
 
 /// A package that a build finds beside its own, at `place` in the build folder.
-const BuildInput = struct {
+pub const BuildInput = struct {
     place: []const u8,
-    /// The installed files of that package.
+    /// The installed files of that package, or for `qpk publish` those of the commit.
     tree: []const u8,
-    key: [64]u8,
+    /// `qpk publish` stores no build, so it has no key.
+    key: [64]u8 = @splat('0'),
 
     fn lessThan(_: void, a: BuildInput, b: BuildInput) bool {
         return std.mem.lessThan(u8, a.place, b.place);
@@ -6483,7 +6482,7 @@ pub const PendingBuilds = struct {
 
 /// Puts the package at `own_place` and every input at its place into the empty folder `root`, as they
 /// lie in their repository. Two packages at one place, or one inside another, are refused.
-fn layOutBuild(allocator: Allocator, root: []const u8, name: []const u8, tree: []const u8, own_place: []const u8, inputs: []const BuildInput) FetchError!void {
+pub fn layOutBuild(allocator: Allocator, root: []const u8, name: []const u8, tree: []const u8, own_place: []const u8, inputs: []const BuildInput) FetchError!void {
     for (inputs, 0..) |*input, i| {
         const clash: ?[]const u8 = if (own_place.len > 0 and (isSameOrInside(own_place, input.place) or isSameOrInside(input.place, own_place)))
             own_place
