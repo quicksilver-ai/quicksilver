@@ -454,6 +454,8 @@ The section [Signed releases](../packages/quickpack/README.md#signed-releases) o
 qpk publish --apply
 ```
 
+In a repository with several packages, this publishes the package in the top folder and every package under `packages/`. `--package <name>` takes only one of them. To publish a package in another folder, name the folder: `qpk publish --apply --folder src`. Write the path from the top folder of the repository.
+
 Without `--asset`, the release has only your source archive. `qpk` still signs it, but users build it from source. In a script, add `--yes`. A published version cannot change, so raise the version to correct a mistake.
 
 If your package is in a subfolder of the repository, its release does not get the `CITATIONS.md` of the top folder. If you want one in the release, put a `CITATIONS.md` in the package's own folder.

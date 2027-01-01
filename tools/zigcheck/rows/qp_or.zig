@@ -272,8 +272,8 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdPublish" },
                 .name = "ManifestNotFound",
-                .count = 1,
-                .reason = "emits domain ManifestNotFound when publish target has no quickpack.yaml",
+                .count = 2,
+                .reason = "emits domain ManifestNotFound when the repository or the --folder has no quickpack.yaml",
                 .remover = "none: domain absent error producer",
             },
             .{

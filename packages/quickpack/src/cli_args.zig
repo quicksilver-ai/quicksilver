@@ -721,9 +721,11 @@ pub const COMMANDS = [_]Spec{
             .{ .name = "--no-sign", .value = .none },
             .{ .name = "--register", .value = .none },
             .{ .name = "--package", .value = .required, .value_hint = "<name>" },
+            .{ .name = "--folder", .value = .required, .value_hint = "<path>" },
             .{ .name = "--remote", .value = .required, .value_hint = "<remote>" },
         }),
         .conflicts = &.{
+            .{ "--package", "--folder" },
             .{ "--check", "--apply" },
             .{ "--sign-key", "--no-sign" },
             .{ "--register", "--no-sign" },

@@ -701,26 +701,24 @@ package:
   license: Apache-2.0
 YAML
 git_f "$R_ROOTTAG" add -A && git_f "$R_ROOTTAG" commit -qm "publishable root in monorepo"
-FAIL_LS_BIN="$TMP/fail-ls-packages"
+FAIL_LS_BIN="$TMP/fail-ls-tree"
 mkdir -p "$FAIL_LS_BIN"
+# It prints the root manifest first: a list that stops early must not make the root the only package.
 cat > "$FAIL_LS_BIN/git" <<SH
 #!/bin/sh
-prev=""
-is_ls=0
 for a in "\$@"; do
-  if [ "\$a" = "ls-tree" ]; then is_ls=1; fi
-  if [ "\$is_ls" -eq 1 ] && [ "\$prev" = "--" ] && [ "\$a" = "packages" ]; then
-    echo "simulated ls-tree -- packages failure" >&2
+  if [ "\$a" = "ls-tree" ]; then
+    printf '100644 blob %s\tquickpack.yaml\0' "$(git -C "$R_ROOTTAG" rev-parse HEAD:quickpack.yaml)"
+    echo "simulated ls-tree failure" >&2
     exit 1
   fi
-  prev="\$a"
 done
 exec "$REAL_GIT" "\$@"
 SH
 chmod 755 "$FAIL_LS_BIN/git"
 rc_s4=0
 out_s4="$(cd "$R_ROOTTAG" && PATH="$FAIL_LS_BIN:/usr/bin:/bin" "$QPK_BIN" publish --apply --tag-only 2>&1)" || rc_s4=$?
-if [ "$rc_s4" -ne 0 ] && grep -Fq "root tag scope" <<< "$out_s4" \
+if [ "$rc_s4" -ne 0 ] && grep -Fq "git ls-tree failed for commit" <<< "$out_s4" \
    && assert_zero_tags "T11 root tag scope fail closed" "$R_ROOTTAG"; then
   pass "T11 design#4: root tag-name check git failure refuses run with zero tags (no unscoped v1.0.0)"
 else
@@ -988,6 +986,57 @@ manifest_of "$B" pkg-b 0.2.0 "" pkg-c "$C" "^0.3.0"
 manifest_of "$C" pkg-c 0.3.1 $'  publish: false\n'
 git_f "$R_ONE" add -A && git_f "$R_ONE" commit -qm "not public"
 expect_validation_refused "T16d a neighbour with publish: false is refused" "$R_ONE" "pkg-b: 'pkg-b' needs 'pkg-c', but '$C/quickpack.yaml' has publish: false"
+
+# T17 (#1291): a package outside packages/ is published only when --folder names its folder. The root here is a
+# package too, and there is no packages/, so its tag has no name in it.
+R_DIR="$TMP/repo-folder"
+mkdir -p "$R_DIR/src" "$R_DIR/tests/fixture"
+printf '%s\n' "$APACHE_TEXT" | tee "$R_DIR/LICENSE" "$R_DIR/src/LICENSE" > "$R_DIR/tests/fixture/LICENSE"
+printf 'package:\n  name: whole\n  version: 1.0.0\n  license: Apache-2.0\n' > "$R_DIR/quickpack.yaml"
+printf 'package:\n  name: core\n  version: 0.3.0\n  license: Apache-2.0\n' > "$R_DIR/src/quickpack.yaml"
+printf 'package:\n  name: stray\n  version: 0.1.0\n  license: Apache-2.0\n' > "$R_DIR/tests/fixture/quickpack.yaml"
+git_f "$R_DIR" init -q -b main
+git_f "$R_DIR" add -A
+git_f "$R_DIR" commit -qm "init"
+rc_17=0; out_17="$(cd "$R_DIR" && "$QPK_BIN" publish --check 2>&1)" || rc_17=$?
+if [ "$rc_17" -eq 0 ] && grep -Fq "ok v1.0.0 (.)" <<< "$out_17" && grep -Fq "1 package manifest(s) valid" <<< "$out_17"; then
+  pass "T17a without --folder, src/ and a fixture are no packages, and the tag of the root stays"
+else
+  fail "T17a without --folder" "rc=$rc_17 out=$out_17"
+fi
+rc_17=0; out_17="$(cd "$R_DIR" && "$QPK_BIN" publish --check --folder src 2>&1)" || rc_17=$?
+if [ "$rc_17" -eq 0 ] && grep -Fq "ok core-v0.3.0 (src)" <<< "$out_17" && grep -Fq "1 package manifest(s) valid" <<< "$out_17" \
+   && assert_zero_tags "T17b" "$R_DIR"; then
+  pass "T17b --folder checks the package in that folder, and no other one"
+else
+  fail "T17b --folder src" "rc=$rc_17 out=$out_17"
+fi
+# refused_folder <folder> <text> [<argument>...]
+refused_folder() {
+  local folder="$1" text="$2" rc=0 out
+  shift 2
+  out="$(cd "$R_DIR" && "$QPK_BIN" publish --apply --tag-only --folder "$folder" "$@" 2>&1)" || rc=$?
+  if [ "$rc" -ne 0 ] && grep -Fq -- "$text" <<< "$out" && assert_zero_tags "T17c" "$R_DIR"; then
+    pass "T17c --folder $folder $* is refused"
+  else
+    fail "T17c --folder $folder $*" "rc=$rc out=$out"
+  fi
+}
+ln -s src "$R_DIR/link"
+git_f "$R_DIR" add -A && git_f "$R_DIR" commit -qm "link"
+mkdir "$R_DIR/new"
+cp "$R_DIR/src/quickpack.yaml" "$R_DIR/new/quickpack.yaml"
+for folder in ../repo-folder/src "$R_DIR/src" src/../src ./src src/ .; do
+  refused_folder "$folder" "must be a folder inside the repository"
+done
+for folder in tests link new; do refused_folder "$folder" "no quickpack.yaml in folder '$folder' of the commit"; done
+refused_folder src "--package" --package core
+rc_17=0; out_17="$(cd "$R_DIR" && "$QPK_BIN" publish --apply --tag-only --folder src 2>&1)" || rc_17=$?
+if [ "$rc_17" -eq 0 ] && [ "$(git -C "$R_DIR" tag -l)" = "core-v0.3.0" ]; then
+  pass "T17d --folder tags only the package in that folder, with its name in the tag"
+else
+  fail "T17d --folder tag" "rc=$rc_17 tags=$(git -C "$R_DIR" tag -l) out=$out_17"
+fi
 
 echo "tag-qpk-packages tests: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]

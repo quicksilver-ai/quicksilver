@@ -88,7 +88,6 @@ pub const quickpack = [_]root.Site{
     .{ .path = "packages/quickpack/src/lookup.zig", .decl = "testMakePathEntry" },
     .{ .path = "packages/quickpack/src/lookup.zig", .decl = "testMakeSection" },
     .{ .path = "packages/quickpack/src/main.zig", .decl = "buildScanTrust" },
-    .{ .path = "packages/quickpack/src/main.zig", .decl = "commitHasMonorepoPackages" },
     .{ .path = "packages/quickpack/src/main.zig", .decl = "createAnnotatedTagObject" },
     .{ .path = "packages/quickpack/src/main.zig", .decl = "findScanProjectRoot" },
     .{ .path = "packages/quickpack/src/main.zig", .decl = "joinAbsPath" },

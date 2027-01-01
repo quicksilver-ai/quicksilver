@@ -1804,7 +1804,7 @@ test "tools (TL-2): git_publish hardening and openBatch truncated/garbled refusa
     }
     try std.testing.expectError(
         error.EndOfStream,
-        publish_odb.extractCommitTreeFromOdb(alloc, io, tools.EnvLookup.fromMap(&env_map), abs_root, commit_sha, trunc_dest, &trunc_manifests, &gitlinks),
+        publish_odb.extractCommitTreeFromOdb(alloc, io, tools.EnvLookup.fromMap(&env_map), abs_root, commit_sha, trunc_dest, null, &trunc_manifests, &gitlinks),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "out_trunc", .{}));
 
@@ -1819,7 +1819,7 @@ test "tools (TL-2): git_publish hardening and openBatch truncated/garbled refusa
     }
     try std.testing.expectError(
         error.CommandFailed,
-        publish_odb.extractCommitTreeFromOdb(alloc, io, tools.EnvLookup.fromMap(&env_map), abs_root, commit_sha, garb_dest, &garb_manifests, &gitlinks),
+        publish_odb.extractCommitTreeFromOdb(alloc, io, tools.EnvLookup.fromMap(&env_map), abs_root, commit_sha, garb_dest, null, &garb_manifests, &gitlinks),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "out_garb", .{}));
 
@@ -1832,7 +1832,7 @@ test "tools (TL-2): git_publish hardening and openBatch truncated/garbled refusa
         for (ok_manifests.items) |p| alloc.free(p);
         ok_manifests.deinit(alloc);
     }
-    try publish_odb.extractCommitTreeFromOdb(alloc, io, tools.EnvLookup.fromMap(&env_map), abs_root, commit_sha, ok_dest, &ok_manifests, &gitlinks);
+    try publish_odb.extractCommitTreeFromOdb(alloc, io, tools.EnvLookup.fromMap(&env_map), abs_root, commit_sha, ok_dest, null, &ok_manifests, &gitlinks);
     try std.testing.expectEqual(@as(usize, 1), ok_manifests.items.len);
     try std.testing.expectEqual(@as(usize, 0), gitlinks.items.len);
     const st_big = try tmp.dir.statFile(io, "out_ok/big.bin", .{});
