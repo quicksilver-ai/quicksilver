@@ -19,6 +19,7 @@ description: >-
 | Command | What it does |
 | --- | --- |
 | `qsrv` | Start the OpenAI server on `127.0.0.1:8080` using auto-discovered engine, weights, and recipe |
+| `qsrv <engine>` | Start the installed engine of that name (short for `--engine <engine>`), for example `qsrv qwen4` |
 | `qsrv --model <dir\|name> [--engine <name\|path>] [--host <ip>] [--port <n>]` | Start with explicit model/engine/bind settings (add `--api-key-file <path>` if exposed behind TLS) |
 | `qsrv recipe show [--json]` | Print detected device profile and every resolved serving setting with its source (loads no model) |
 | `qsrv recipe help [--json]` | Load the engine library (no weights) and list all engine-declared options with current values |

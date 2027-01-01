@@ -1518,7 +1518,7 @@ pub const rows = [_]Row{
                 .remover = "none: absence is an answer of the proof",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "classifyFile" },
+                .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "checkFile" },
                 .name = "catch",
                 .count = 1,
                 .reason = "records HIGH finding on unreadable file and continues scanning before non-zero exit",

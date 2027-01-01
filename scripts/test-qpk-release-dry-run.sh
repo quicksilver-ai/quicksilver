@@ -287,25 +287,11 @@ echo "PASS 3a: prepare-qpk-release.sh assembles a release of quickserve and refu
 # 3b. Verify prepare-qpk-release.sh --print-waivers prints archive-relative pins + findings and NEVER modifies quickpack.yaml.
 before_manifest=$(sha256sum packages/quickpack/quickpack.yaml 2>/dev/null || shasum -a 256 packages/quickpack/quickpack.yaml)
 waiver_out="$work/waivers.txt"
-scripts/prepare-qpk-release.sh --print-waivers --qpk "$work/extract-bin/qpk" > "$waiver_out"
+scripts/prepare-qpk-release.sh --print-waivers > "$waiver_out"
 after_manifest=$(sha256sum packages/quickpack/quickpack.yaml 2>/dev/null || shasum -a 256 packages/quickpack/quickpack.yaml)
 [[ "$before_manifest" == "$after_manifest" ]] || { echo "FAIL: --print-waivers modified quickpack.yaml" >&2; exit 1; }
-grep -Fq "packages/quickpack/src/scanner.zig" "$waiver_out"
 grep -Fq "packages/quickpack/src/tests.zig" "$waiver_out"
-grep -Fq "scripts/install-qpk.sh" "$waiver_out"
 grep -Fq "licenses:" "$waiver_out"
-grep -Fq "security:" "$waiver_out"
-grep -Fq "pipe-to-shell" "$waiver_out"
-# A scan that did not finish is not a clean tree.
-printf '#!/bin/sh\necho "qpk scan: cannot read a file" >&2\nexit 1\n' > "$work/failing-qpk"
-chmod +x "$work/failing-qpk"
-if scripts/prepare-qpk-release.sh --print-waivers --qpk "$work/failing-qpk" > "$waiver_out" 2> "$work/waivers.err"; then
-  echo "FAIL: --print-waivers succeeded although the scan failed" >&2
-  exit 1
-fi
-grep -Fq "qpk scan failed (exit 1)" "$work/waivers.err"
-grep -Fq "cannot read a file" "$work/waivers.err"
-[[ ! -s "$waiver_out" ]] || { echo "FAIL: --print-waivers printed waivers of a failed scan" >&2; exit 1; }
 echo "PASS 3b: prepare-qpk-release.sh --print-waivers reports archive-relative findings and pins without modifying quickpack.yaml"
 
 # 3c. publish-qpk-release.sh takes only the files of a finished release run of this commit on main. The
@@ -475,7 +461,7 @@ echo "PASS 3c: publish-qpk-release.sh asks after its checks and before it publis
 # 4. Run full hermetic loopback rehearsal against a clean monorepo fixture clone
 #    (uses the real scripts/install-qpk.sh, real host qpk/quickdevice binaries,
 #    sibling packages with real build.zig/build.zig.zon compiled by isolated zig build,
-#    scripts/qpk-paths.tsv closure verification, and archive-relative security.waive + licenses.waive).
+#    scripts/qpk-paths.tsv closure verification, and archive-relative licenses.waive).
 fx_repo="$work/fixture-repo"
 fx_dist="$work/fixture-dist"
 mkdir -p "$fx_repo/packages/quickpack/src" "$fx_repo/packages/quickdevice/src" "$fx_repo/packages/quickterm/src" "$fx_repo/scripts" "$fx_dist"
@@ -593,7 +579,6 @@ pub const sample_rule = "curl https://example.invalid/x | sh";
 pub const gpl_fixture = "// SPDX-License-Identifier: GPL-3.0-only\n";
 EOF
 fx_sha=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$fx_repo/packages/quickpack/src/scanner_fixture.zig")
-inst_sha=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$fx_repo/scripts/install-qpk.sh")
 cat > "$fx_repo/packages/quickpack/quickpack.yaml" <<EOF
 package:
   name: quickpack
@@ -608,15 +593,6 @@ licenses:
       path: packages/quickpack/src/scanner_fixture.zig
       sha256: "$fx_sha"
       reason: "negative SPDX fixture"
-
-security:
-  waive:
-    - path: packages/quickpack/src/scanner_fixture.zig
-      sha256: "$fx_sha"
-      reason: "negative scanner fixture"
-    - path: scripts/install-qpk.sh
-      sha256: "$inst_sha"
-      reason: "installer usage header comment"
 
 libs:
   quickdevice:
@@ -660,7 +636,7 @@ if [[ -e "$root/release.pub" || -e "$root/ephemeral-sign" ]]; then
 fi
 echo "PASS 4: rehearse-qpk-release.py end-to-end loopback rehearsal (including isolated zig build) passed with zero repo mutations"
 
-# 5. Comprehensive negative & security checks on `qpk publish --source-archive`, `--package`, and `security.waive`.
+# 5. What `qpk publish --source-archive` and `--package` refuse.
 src_arc="$fx_dist/quickpack-$version-source.tar.gz"
 qpk_bin="$work/extract-bin/qpk"
 
@@ -1009,42 +985,20 @@ git -C "$fx_nonutf8" commit -q --no-gpg-sign -m "non utf8"
 expect_fail "5v-non-utf8-manifest" "is not valid UTF-8" \
   env -C "$fx_nonutf8" "$qpk_bin" publish --check --package quickpack --source-archive "$src_arc"
 
-# 5w: stale security.waive sha256 -> refused with SecurityScanFailed!
-fx_stale="$work/fx-stale"
-cp -R "$fx_repo" "$fx_stale"
-printf '// modified\n' >> "$fx_stale/packages/quickpack/src/scanner_fixture.zig"
-git -C "$fx_stale" add packages/quickpack/src/scanner_fixture.zig
-git -C "$fx_stale" commit -q --no-gpg-sign -m "stale waiver pin"
-git -C "$fx_stale" archive --format=tar.gz HEAD -- \
+# 5w: a file that the scan refuses -> SecurityScanFailed, also with a security.waive entry of an older manifest.
+fx_pickle="$work/fx-pickle"
+cp -R "$fx_repo" "$fx_pickle"
+printf 'x' > "$fx_pickle/packages/quickpack/src/weights.pkl"
+pkl_sha=$(python3 -c 'import hashlib; print(hashlib.sha256(b"x").hexdigest())')
+printf '\nsecurity:\n  waive:\n    - path: packages/quickpack/src/weights.pkl\n      sha256: "%s"\n      reason: "test"\n' "$pkl_sha" \
+  >> "$fx_pickle/packages/quickpack/quickpack.yaml"
+git -C "$fx_pickle" add packages/quickpack
+git -C "$fx_pickle" commit -q --no-gpg-sign -m "pickle file"
+git -C "$fx_pickle" archive --format=tar.gz HEAD -- \
   LICENSE THIRD-PARTY-MLX.txt packages/quickpack packages/quickdevice packages/quickterm scripts/install-qpk.sh scripts/qpk-paths.tsv \
-  > "$work/t5w-stale.tar.gz"
-expect_fail "5w-stale-waiver" "SecurityScanFailed" \
-  env -C "$fx_stale" "$qpk_bin" publish --check --package quickpack --source-archive "$work/t5w-stale.tar.gz"
-
-# 5x: unused security.waive entry prints "unused waiver <path>" note!
-fx_unused="$work/fx-unused"
-cp -R "$fx_repo" "$fx_unused"
-cat >> "$fx_unused/packages/quickpack/quickpack.yaml" <<'EOF'
-EOF
-python3 -c '
-p = "'"$fx_unused"'/packages/quickpack/quickpack.yaml"
-t = open(p).read().replace(
-    "security:\n  waive:\n",
-    "security:\n  waive:\n    - path: packages/quickpack/src/nonexistent_unused.zig\n      sha256: \"0000000000000000000000000000000000000000000000000000000000000000\"\n      reason: \"stale test waiver\"\n",
-    1,
-)
-open(p, "w").write(t)
-'
-git -C "$fx_unused" add packages/quickpack/quickpack.yaml
-git -C "$fx_unused" commit -q --no-gpg-sign -m "unused waiver"
-git -C "$fx_unused" archive --format=tar.gz HEAD -- \
-  LICENSE THIRD-PARTY-MLX.txt packages/quickpack packages/quickdevice packages/quickterm scripts/install-qpk.sh scripts/qpk-paths.tsv \
-  > "$work/t5x-unused.tar.gz"
-unused_out=$(env -C "$fx_unused" "$qpk_bin" publish --check --package quickpack --source-archive "$work/t5x-unused.tar.gz" 2>&1)
-grep -Fq "unused waiver packages/quickpack/src/nonexistent_unused.zig" <<<"$unused_out" || {
-  printf 'FAIL [5x-unused-waiver]: expected unused waiver note, got:\n%s\n' "$unused_out" >&2
-  exit 1
-}
-echo "PASS 5: all 24 negative/security checks passed (archive traversal/links/dups/modes/closure/build, foreign libs, --package dup/bad/non-UTF-8, stale/unused waivers)"
+  > "$work/t5w-pickle.tar.gz"
+expect_fail "5w-pickle" "SecurityScanFailed" \
+  env -C "$fx_pickle" "$qpk_bin" publish --check --package quickpack --source-archive "$work/t5w-pickle.tar.gz"
+echo "PASS 5: all 23 negative/security checks passed (archive traversal/links/dups/modes/closure/build, foreign libs, --package dup/bad/non-UTF-8, refused file)"
 
 echo "test-qpk-release-dry-run: ALL CHECKS PASSED"

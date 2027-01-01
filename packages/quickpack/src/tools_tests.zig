@@ -212,6 +212,8 @@ test "tools (T1, T2, #504): HF fetch passes HF_TOKEN only via -K - stdin, never 
     try env_map.put(alloc, "PATH", fake_path);
     try env_map.put(alloc, declaration.HF_TOKEN_VAR, secret_tok);
     try env_map.put(alloc, "https_proxy", "http://proxy.internal:3128");
+    try env_map.put(alloc, "all_proxy", "socks5h://lower.internal:1080");
+    try env_map.put(alloc, "ALL_PROXY", "socks5h://upper.internal:1080");
     try env_map.put(alloc, "SSL_CERT_FILE", "/etc/ssl/cert.pem");
     try env_map.put(alloc, "UNRELATED_SECRET", "must_not_leak");
 
@@ -262,6 +264,8 @@ test "tools (T1, T2, #504): HF fetch passes HF_TOKEN only via -K - stdin, never 
 
         // Proxy and CA vars allowlisted.
         try std.testing.expect(containsLine(env_txt, "https_proxy=http://proxy.internal:3128"));
+        try std.testing.expect(containsLine(env_txt, "all_proxy=socks5h://lower.internal:1080"));
+        try std.testing.expect(containsLine(env_txt, "ALL_PROXY=socks5h://upper.internal:1080"));
         try std.testing.expect(containsLine(env_txt, "SSL_CERT_FILE=/etc/ssl/cert.pem"));
 
         // T2 hardening flags on every call (`-q` first).
