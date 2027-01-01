@@ -6288,11 +6288,12 @@ fn checkLockedBuilt(options: *const InstallOptions, name: []const u8, locked: bo
 }
 
 /// A package that a build finds beside its own, at `place` in the build folder.
-const BuildInput = struct {
+pub const BuildInput = struct {
     place: []const u8,
-    /// The installed files of that package.
+    /// The installed files of that package, or for `qpk publish` those of the commit.
     tree: []const u8,
-    key: [64]u8,
+    /// `qpk publish` stores no build, so it has no key.
+    key: [64]u8 = @splat('0'),
 
     fn lessThan(_: void, a: BuildInput, b: BuildInput) bool {
         return std.mem.lessThan(u8, a.place, b.place);
@@ -6481,7 +6482,7 @@ pub const PendingBuilds = struct {
 
 /// Puts the package at `own_place` and every input at its place into the empty folder `root`, as they
 /// lie in their repository. Two packages at one place, or one inside another, are refused.
-fn layOutBuild(allocator: Allocator, root: []const u8, name: []const u8, tree: []const u8, own_place: []const u8, inputs: []const BuildInput) FetchError!void {
+pub fn layOutBuild(allocator: Allocator, root: []const u8, name: []const u8, tree: []const u8, own_place: []const u8, inputs: []const BuildInput) FetchError!void {
     for (inputs, 0..) |*input, i| {
         const clash: ?[]const u8 = if (own_place.len > 0 and (isSameOrInside(own_place, input.place) or isSameOrInside(input.place, own_place)))
             own_place

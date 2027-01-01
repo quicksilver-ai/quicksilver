@@ -837,6 +837,8 @@ pub const CommitDep = struct {
     version: []const u8,
     tag: []const u8,
     folder: []const u8,
+    /// It names a package that is not taken from the commit, so its own lock counts too.
+    needs_lock: bool = false,
 };
 
 /// Everything that a package takes from its own commit, over all levels.
@@ -848,10 +850,6 @@ pub const CommitDeps = struct {
         self.arena.deinit();
     }
 };
-
-fn sameOrInside(path: []const u8, folder: []const u8) bool {
-    return std.mem.startsWith(u8, path, folder) and (path.len == folder.len or path[folder.len] == '/');
-}
 
 /// Reads what `name` takes from its own commit, whose files are in `commit_fd`. Each package must be one
 /// that an install accepts later: it may be published, and its version fits every range that names it.
@@ -873,14 +871,8 @@ pub fn readCommitDeps(
     while (true) {
         for (from.deps) |*dep| {
             const folder = from.byCommit(dep) orelse {
-                if (at == 0 or dep.optional or dep.endpoints.items.len > 0 or dep.kind == .weight) continue;
-                // The test build needs it, and only the lock of the published package can bring it.
-                const named = for (neighbours.deps) |*own| {
-                    if (std.mem.eql(u8, own.name, dep.name) and neighbours.byCommit(own) == null) break true;
-                } else false;
-                if (named) continue;
-                std.debug.print("qpk publish: {s}: '{s}' needs '{s}', which is not taken from this commit; name '{s}' in the quickpack.yaml of '{s}' too, and lock it\n", .{ name, user, dep.name, dep.name, name });
-                return error.DependencyNotReady;
+                if (at > 0) items.items[at - 1].needs_lock = true;
+                continue;
             };
             if (std.mem.eql(u8, folder, neighbours.pkg_rel)) continue;
             const known: ?CommitDep = for (items.items) |item| {
@@ -907,14 +899,6 @@ pub fn readCommitDeps(
                     return error.InvalidVersion;
                 };
                 const version = try parsed.formatAlloc(a);
-                if (sameOrInside(folder, neighbours.pkg_rel) or sameOrInside(neighbours.pkg_rel, folder)) {
-                    std.debug.print("qpk publish: {s}: the folders '{s}' and '{s}' must not hold each other\n", .{ name, neighbours.pkg_rel, folder });
-                    return error.NotStandalone;
-                }
-                for (items.items) |other| if (sameOrInside(folder, other.folder) or sameOrInside(other.folder, folder)) {
-                    std.debug.print("qpk publish: {s}: the folders '{s}' and '{s}' must not hold each other\n", .{ name, other.folder, folder });
-                    return error.NotStandalone;
-                };
                 const tag = try semver.formatPublishTagAlloc(a, m.name, m.tag_prefix, version, true);
                 const added: CommitDep = .{ .name = m.name, .version = version, .tag = tag, .folder = try a.dupe(u8, folder) };
                 try items.append(a, added);
@@ -970,9 +954,9 @@ test "error-path: readCommitDeps" {
         .{ .base = "^0.2.0", .err = error.DependencyNotReady },
         .{ .base_package = "package:\n  name: base\n  version: 0.1.4\n  publish: false\n", .err = error.DependencyNotReady },
         .{ .base_package = "package:\n  name: base\n", .err = error.InvalidVersion },
-        // From another repository: the published package must name and lock it.
-        .{ .near_more = outside, .err = error.DependencyNotReady },
-        .{ .near_more = outside, .pkg_more = outside },
+        // From another repository: the lock of the package that names it counts.
+        .{ .near_more = outside },
+        .{ .pkg_more = outside },
     }, 0..) |case, i| {
         errdefer std.debug.print("case {d}\n", .{i});
         try tmp.dir.createDirPath(io, "packages/near");
@@ -1000,6 +984,8 @@ test "error-path: readCommitDeps" {
         try std.testing.expectEqualStrings("near-v0.2.0", deps.items[0].tag);
         try std.testing.expectEqualStrings("b-v0.1.4", deps.items[1].tag);
         try std.testing.expectEqualStrings("packages/base", deps.items[1].folder);
+        try std.testing.expectEqual(case.near_more.len > 0, deps.items[0].needs_lock);
+        try std.testing.expect(!deps.items[1].needs_lock);
 
         // Only the dependency from elsewhere is left for the lock.
         try std.testing.expect(!neighbours.inLock(&.{}));
