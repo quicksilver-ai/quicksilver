@@ -1167,10 +1167,12 @@ test "cli: parses valid flags and rejects invalid/duplicate/missing flags" {
 test "engine_host: rejects invalid ABI version and size" {
     var bad_ver = fake_engine_table;
     bad_ver.version = 99;
+    var verdict: qe.Verdict = .{};
     try std.testing.expectError(
         error.InvalidEngineAbi,
-        qs.EngineHost.open(std.testing.allocator, &bad_ver, .{ .model_dir = "x" }, 0, null),
+        qs.EngineHost.open(std.testing.allocator, &bad_ver, .{ .model_dir = "x" }, 0, &verdict),
     );
+    try std.testing.expect(std.mem.indexOf(u8, verdict.whySlice(), "wrong size or version") != null);
 
     var bad_sz = fake_engine_table;
     bad_sz.size = 8;
@@ -2845,7 +2847,7 @@ test "Q05 + engine_host: openDynamic copies verdict.why into host memory, prefli
     // 1b. #896 negative checks:
     //   - Legacy `qs_engine_v1`-only plugin is refused by presence-only check (InvalidEngineAbi)
     //     WITHOUT running any plugin function.
-    //   - `qs_engine_plugin_init_v2` with wrong ABI version -> InvalidEngineAbi + verdict cleared.
+    //   - `qs_engine_plugin_init_v2` with wrong ABI version -> InvalidEngineAbi, the verdict names the versions.
     //   - `qs_engine_plugin_init_v2` with a writable-data vtable slot -> InvalidEngineAbi via acceptCode.
     const legacy_qs_src =
         \\#include <stdint.h>
@@ -2892,8 +2894,10 @@ test "Q05 + engine_host: openDynamic copies verdict.why into host memory, prefli
         error.InvalidEngineAbi,
         qs.EngineHost.openDynamic(gpa, bad_abi_path, .{ .model_dir = fail_dir }, 0, &verdict),
     );
-    try std.testing.expectEqual(qe.Verdict.ok.code, verdict.code);
-    try std.testing.expectEqual(@as(usize, 0), verdict.whySlice().len);
+    try std.testing.expectEqual(qe.Verdict.Code.unsupported, verdict.code);
+    const bad_abi_why = try std.fmt.allocPrint(gpa, " and version {d}; qsrv needs ", .{qe.version + 99});
+    defer gpa.free(bad_abi_why);
+    try std.testing.expect(std.mem.indexOf(u8, verdict.whySlice(), bad_abi_why) != null);
 
     const data_slot_src = try std.fmt.allocPrint(gpa,
         \\#include <stdint.h>
@@ -2928,7 +2932,7 @@ test "Q05 + engine_host: openDynamic copies verdict.why into host memory, prefli
         qs.EngineHost.openDynamic(gpa, data_slot_path, .{ .model_dir = fail_dir }, 0, &verdict),
     );
 
-    // Pre-dlopen (EngineLoadFailed) and missing symbol (EngineSymbolNotFound) clear verdict.
+    // Pre-dlopen (EngineLoadFailed) clears the verdict; a missing symbol (EngineSymbolNotFound) names it.
     try std.testing.expectError(
         error.EngineOpenFailed,
         qs.EngineHost.openDynamic(gpa, fail_path, .{ .model_dir = fail_dir }, 0, &verdict),
@@ -2954,8 +2958,8 @@ test "Q05 + engine_host: openDynamic copies verdict.why into host memory, prefli
         error.EngineSymbolNotFound,
         qs.EngineHost.openDynamic(gpa, nosym_path, .{ .model_dir = fail_dir }, 0, &verdict),
     );
-    try std.testing.expectEqual(qe.Verdict.ok.code, verdict.code);
-    try std.testing.expectEqual(@as(usize, 0), verdict.whySlice().len);
+    try std.testing.expectEqual(qe.Verdict.Code.unsupported, verdict.code);
+    try std.testing.expectEqualStrings("the library does not export " ++ qe.init_symbol, verdict.whySlice());
 
     // 2. Successful copy-out v2 openDynamic + close() must NOT dlclose the plugin (process-lifetime residency)
     //    and openDynamic must refuse FIFOs / directories / @rpath / bare names via plugin_boundary.open.
