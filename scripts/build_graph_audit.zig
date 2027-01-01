@@ -2251,7 +2251,7 @@ fn addModuleFiles(col: *QpkPathsCollector, start_rel: []const u8, set: *std.Stri
 
 /// The path in `packages/quicktok/build.zig` that exists only where `qpk` installed the package, so the repository has no file to list.
 fn isInstalledTreePath(path: []const u8) bool {
-    return std.mem.eql(u8, path, "../../../mlx_serve_text");
+    return std.mem.eql(u8, path, "../../.quickpack/libs/mlx_serve_text");
 }
 
 /// Derives the complete same-commit repository file closure for a standalone package

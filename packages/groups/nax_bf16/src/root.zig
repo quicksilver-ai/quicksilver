@@ -35,7 +35,6 @@ pub const graph_gemm_q4_g64_silu_bf16 = graphs.graph_nax_bf16_gemm_q4_g64_silu_b
 pub const graph_narrow_nt_residual_bf16 = graphs.graph_nax_bf16_narrow_nt_residual_bf16;
 pub const graph_narrow_q4_g64_silu_bf16 = graphs.graph_nax_bf16_narrow_q4_g64_silu_bf16;
 pub const NaxBf16GemmParams = graphs.NaxBf16GemmParams;
-pub const dispatch = @import("dispatch.zig");
 
 comptime {
     if (@sizeOf(NaxBf16GemmParams) != 12) @compileError("NaxBf16GemmParams ABI size mismatch");
@@ -202,5 +201,4 @@ test "quickgroup-nax-bf16: all 6 Step.linear graphs validate Metal-only, derive 
 
 test {
     _ = graphs;
-    _ = dispatch;
 }

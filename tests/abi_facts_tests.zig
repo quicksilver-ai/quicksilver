@@ -260,6 +260,22 @@ test "package versions agree with quickpack.yaml" {
             .source = .{ .exempt = "no package semver constant in code" },
         },
         .{
+            .manifest_rel = "packages/quickgroup-llm-host/quickpack.yaml",
+            .source = .{ .exempt = "no package semver constant in code" },
+        },
+        .{
+            .manifest_rel = "packages/quickgroup-nax-bf16-host/quickpack.yaml",
+            .source = .{ .exempt = "no package semver constant in code" },
+        },
+        .{
+            .manifest_rel = "packages/quickgroup-nax-int8-host/quickpack.yaml",
+            .source = .{ .exempt = "no package semver constant in code" },
+        },
+        .{
+            .manifest_rel = "packages/quickgroup-ops-host/quickpack.yaml",
+            .source = .{ .exempt = "no package semver constant in code" },
+        },
+        .{
             .manifest_rel = "packages/quickllm/quickpack.yaml",
             .source = .{ .exempt = "no package semver constant in code" },
         },

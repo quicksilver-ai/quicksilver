@@ -605,8 +605,8 @@ pub const COMMANDS = [_]Spec{
         .id = .approve,
         .name = "approve",
         .flags = &APPROVE_FLAGS,
-        .positionals = .{ .names = &.{"<name|spec>"}, .min = 1, .max = 1 },
-        .summary = "Grant a local permit for these exact build inputs",
+        .positionals = .{ .names = &.{"[name|spec...]"}, .min = 0, .max = null },
+        .summary = "Grant a local permit for these exact build inputs (without a name: every build of the project)",
     },
     .{
         .id = .lock,

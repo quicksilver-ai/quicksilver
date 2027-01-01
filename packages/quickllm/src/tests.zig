@@ -969,7 +969,7 @@ test "llm preflight: every capability_only built-in is a subset of its launcher 
                         // Public Metal attention paths (#225 Lane A):
                         // 1. Dense GQA launcher `ext.llm.denseGqaAttention` (`dense_gqa_attn_contract`).
                         // 2. Named unmigrated launcher exception: `ops.sdpa` (bfloat16).
-                        // 3. Ledger-backed paged GQA attention via `quickllm.kv_pool.KvPool` + `Step.pagedAttention` (`packages/groups/llm/src/kv.zig`).
+                        // 3. Ledger-backed paged GQA attention via `quickllm.kv_pool.KvPool` + `Step.pagedAttention` (`packages/quickgroup-llm-host/src/kv.zig`).
                         try std.testing.expect(ext_llm.dense_gqa_attn_contract.kernels.get(.metal).len > 0);
                         try expectSubset(caps.dtypes, ext_llm.dense_gqa_attn_contract.args.get(.q).dtypes);
                         // State modes: dense, contiguous KV, and Ledger-backed paged KV; recurrent is forbidden.
@@ -979,7 +979,7 @@ test "llm preflight: every capability_only built-in is a subset of its launcher 
                     .append_kv => {
                         // Public Metal KV append paths (#225 Lane A):
                         // 1. Contiguous KV launcher `ops.kvAppendPairBf16` (`kv_append_pair_contract`).
-                        // 2. Ledger-backed paged KV append via `quickllm.kv_pool.KvPool` + `Step.{pagedAppend,ropePagedAppend}` (`packages/groups/llm/src/kv.zig`).
+                        // 2. Ledger-backed paged KV append via `quickllm.kv_pool.KvPool` + `Step.{pagedAppend,ropePagedAppend}` (`packages/quickgroup-llm-host/src/kv.zig`).
                         try std.testing.expect(ops_mod.kv_append_pair_contract.kernels.get(.fused).len > 0);
                         try std.testing.expect(ops_mod.kv_append_pair_contract.kernels.get(.split).len > 0);
                         try expectSubset(caps.dtypes, ops_mod.kv_append_pair_contract.args.get(.k_src).dtypes);

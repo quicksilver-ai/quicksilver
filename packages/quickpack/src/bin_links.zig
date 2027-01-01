@@ -37,16 +37,19 @@ const LEDGER_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// The lock entry of a package whose commands qpk links. The entry says which manifest counts (#2061).
 pub const RootBinTarget = *const manifest.LockEntry;
 
-pub const Error = error{
+pub const ProgramError = error{
     OutOfMemory,
-    InvalidHome,
     InvalidBinEntry,
     BinTargetNotFound,
     BinTargetNotRegular,
     BinTargetNotExecutable,
-    ForeignCommandExists,
     IoFailed,
     NoSpace,
+};
+
+pub const Error = ProgramError || error{
+    InvalidHome,
+    ForeignCommandExists,
 };
 
 pub const SyncResult = struct {
@@ -118,7 +121,7 @@ const BinAnchor = struct {
     }
 };
 
-fn mapFsErr(err: fsopen.Error, context_path: []const u8) Error {
+fn mapFsErr(err: fsopen.Error, context_path: []const u8) error{ OutOfMemory, NoSpace, IoFailed } {
     if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
     std.debug.print("qpk: failed to access '{s}' ({s})\n", .{ context_path, @errorName(err) });
     return if (err == fsopen.Error.NoSpace) error.NoSpace else error.IoFailed;
@@ -454,6 +457,61 @@ fn removeRecordedStaleLinksForPackage(
     return removed;
 }
 
+/// Refuses a command of `bin:` whose program the package does not have, or that cannot run.
+pub fn checkProgram(a: Allocator, pkg_fd: fsopen.Fd, pkg_root: []const u8, pkg_name: []const u8, cmd_name: []const u8, rel_target: []const u8) ProgramError!void {
+    if (!manifest.isSafeName(cmd_name) or manifest.isReservedBinName(cmd_name) or !manifest.isSafeRelPath(rel_target)) {
+        std.debug.print("qpk: invalid or reserved bin entry '{s}: {s}' in package '{s}'\n", .{ cmd_name, rel_target, pkg_name });
+        return error.InvalidBinEntry;
+    }
+
+    const st_opt = fsopen.statOptional(a, pkg_fd, rel_target, .{
+        .source = .project,
+        .max_bytes = 0,
+    }, .file) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        fsopen.Error.NotRegular, fsopen.Error.IsSymlink => {
+            std.debug.print("qpk: bin '{s}' target '{s}' in package '{s}' is not a regular file\n", .{ cmd_name, rel_target, pkg_name });
+            return error.BinTargetNotRegular;
+        },
+        else => return mapFsErr(err, pkg_root),
+    };
+    const st = st_opt orelse {
+        std.debug.print("qpk: bin '{s}' target '{s}' does not exist in package '{s}'\n", .{ cmd_name, rel_target, pkg_name });
+        return error.BinTargetNotFound;
+    };
+    if ((st.mode & 0o111) == 0) {
+        std.debug.print("qpk: bin '{s}' target '{s}' in package '{s}' is not executable\n", .{ cmd_name, rel_target, pkg_name });
+        return error.BinTargetNotExecutable;
+    }
+}
+
+test "error-path: checkProgram" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "tool", .data = "x", .flags = .{ .permissions = .fromMode(0o755) } });
+    try tmp.dir.writeFile(io, .{ .sub_path = "text", .data = "x", .flags = .{ .permissions = .fromMode(0o644) } });
+    try tmp.dir.createDirPath(io, "folder");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var dir = try store.Dir.openPath(gpa, root);
+    defer dir.close();
+    for ([_]struct { []const u8, []const u8, Error }{
+        .{ "tool", "absent", error.BinTargetNotFound },
+        .{ "tool", "text", error.BinTargetNotExecutable },
+        .{ "tool", "folder", error.BinTargetNotRegular },
+        .{ "tool", "../tool", error.InvalidBinEntry },
+        .{ "env", "tool", error.InvalidBinEntry },
+    }) |case| try std.testing.expectError(case[2], checkProgram(gpa, dir.fd, root, "demo", case[0], case[1]));
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, fd: fsopen.Fd, path: []const u8) !void {
+            try checkProgram(a, fd, path, "demo", "tool", "tool");
+        }
+    }.body, .{ dir.fd, root });
+    try std.testing.expect(runs >= 1);
+}
+
 fn validatePackageBinsInRoot(
     a: Allocator,
     anchor_opt: ?*const BinAnchor,
@@ -475,31 +533,7 @@ fn validatePackageBinsInRoot(
     var bit = pm.bin.iterator();
     while (bit.next()) |kv| {
         const cmd_name = kv.key_ptr.*;
-        const rel_target = kv.value_ptr.*;
-        if (!manifest.isSafeName(cmd_name) or manifest.isReservedBinName(cmd_name) or !manifest.isSafeRelPath(rel_target)) {
-            std.debug.print("qpk: invalid or reserved bin entry '{s}: {s}' in package '{s}'\n", .{ cmd_name, rel_target, pkg_name });
-            return error.InvalidBinEntry;
-        }
-
-        const st_opt = fsopen.statOptional(a, pkg_dir.fd, rel_target, .{
-            .source = .project,
-            .max_bytes = 0,
-        }, .file) catch |err| switch (err) {
-            fsopen.Error.OutOfMemory => return error.OutOfMemory,
-            fsopen.Error.NotRegular, fsopen.Error.IsSymlink => {
-                std.debug.print("qpk: bin '{s}' target '{s}' in package '{s}' is not a regular file\n", .{ cmd_name, rel_target, pkg_name });
-                return error.BinTargetNotRegular;
-            },
-            else => return mapFsErr(err, pkg_root),
-        };
-        const st = st_opt orelse {
-            std.debug.print("qpk: bin '{s}' target '{s}' does not exist in package '{s}'\n", .{ cmd_name, rel_target, pkg_name });
-            return error.BinTargetNotFound;
-        };
-        if ((st.mode & 0o111) == 0) {
-            std.debug.print("qpk: bin '{s}' target '{s}' in package '{s}' is not executable\n", .{ cmd_name, rel_target, pkg_name });
-            return error.BinTargetNotExecutable;
-        }
+        try checkProgram(a, pkg_dir.fd, pkg_root, pkg_name, cmd_name, kv.value_ptr.*);
 
         if (anchor_opt) |anchor| {
             const recorded_owner = ledger.ownerOf(anchor.canon_bin_path, cmd_name);

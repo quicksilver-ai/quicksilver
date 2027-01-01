@@ -783,7 +783,7 @@ pub const rows = [_]Row{
                 .remover = "none: heuristic metadata parser",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/approval.zig", .decl = "check" },
+                .site = .{ .path = "packages/quickpack/src/approval.zig", .decl = "isPermit" },
                 .name = "switch_arm",
                 .count = 1,
                 .reason = "treats oversized corrupt permit (fsopen.Error.TooLarge) as invalid so grant atomically replaces it",

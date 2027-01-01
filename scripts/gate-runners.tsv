@@ -96,7 +96,6 @@ scripts/test-qpk-release-dry-run.sh	ci:ci.yml:quickpack-release-linux,ci:release
 scripts/test-qpk-rofs-enospc.sh	ci:ci.yml:macos-ci:cpu	always	quickpack	-
 scripts/test-qpk-s3-no-recipes.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:source	always	quickpack	-
 scripts/test-qpk-selection.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:source	always	quickpack	-
-scripts/test-qpk-source-closure.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:source	always	quickpack	-
 scripts/test-qpk-sources.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:source	always	quickpack	-
 scripts/test-qpk-stop.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:source	always	quickpack	-
 scripts/test-qpk-target-lock-v4.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:source	always	quickpack	-

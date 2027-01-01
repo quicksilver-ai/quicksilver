@@ -113,13 +113,13 @@ scripts/prepare-qpk-release.sh \
   --publish-args "$work/publish-args.txt" \
   --summary "$summary"
 
-# expect_args <file> <dir> <package> <asset>...: the exact arguments for `qpk publish`, the source archive first.
+# expect_args <file> <dir> <package> <source archive or ""> <asset>...: the exact arguments for `qpk publish`.
 expect_args() {
-  local file="$1" dir="$2" package="$3" name
-  shift 3
+  local file="$1" dir="$2" package="$3" source="$4" name
+  shift 4
   {
-    printf '%s\n' --package "$package" --source-archive "$dir/$1"
-    shift
+    printf '%s\n' --package "$package"
+    if [[ -n "$source" ]]; then printf '%s\n' --source-archive "$dir/$source"; fi
     for name in "$@"; do printf '%s\n' --asset "$dir/$name"; done
   } > "$work/want-args.txt"
   diff "$work/want-args.txt" "$file"
@@ -232,7 +232,8 @@ prepare_qsrv() {
     --bin-dir "$work/extract-bin-qsrv" --host-target "$host_target" "$@"
 }
 prepare_qsrv "$qsrv_dist" --tag "qsrv-v$qsrv_version" --publish-args "$work/qsrv-args.txt"
-expect_args "$work/qsrv-args.txt" "$qsrv_dist" quickserve "quickserve-$qsrv_version-source.tar.gz" \
+# `qpk publish` packs the source of quickserve itself.
+expect_args "$work/qsrv-args.txt" "$qsrv_dist" quickserve "" \
   "qsrv-$qsrv_version-darwin-arm64.tar.gz" "qsrv-$qsrv_version-linux-arm64.tar.gz" "qsrv-$qsrv_version-linux-x86_64.tar.gz" \
   provenance.json
 test -x "$work/extract-bin-qsrv/qpk"
@@ -775,16 +776,6 @@ tar -C "$work/t5f2-bad" -czf "$work/t5f2-bad.tar.gz" .
 expect_fail "5f2-non-qpk-missing-sibling-file" "packages/quickdevice/src/lib.zig" \
   env -C "$fx_extra" "$qpk_bin" publish --check --package quickserve --source-archive "$work/t5f2-bad.tar.gz"
 
-# 5f3: a package with its own file list needs --source-archive. The automatic archive would hold only its folder.
-fx_listed="$work/fx-listed"
-cp -R "$fx_repo" "$fx_listed"
-mkdir -p "$fx_listed/packages/quickserve"
-printf 'package:\n  name: quickserve\n  version: 0.1.0\n  license: Apache-2.0\n' > "$fx_listed/packages/quickserve/quickpack.yaml"
-git -C "$fx_listed" add packages/quickserve
-git -C "$fx_listed" commit -q --no-gpg-sign -m "add a package with its own file list"
-expect_fail "5f3-no-source-archive" "use --source-archive with the files of 'qsrv_files'" \
-  env -C "$fx_listed" "$work/extract-bin/qpk" publish --check --package quickserve
-
 # 5g: missing packages/quickpack/qpk-paths.tsv closure file (THIRD-PARTY-MLX.txt) -> refused!
 mkdir -p "$work/t5g" && tar -xzf "$src_arc" -C "$work/t5g"
 rm -f "$work/t5g/THIRD-PARTY-MLX.txt"
@@ -998,6 +989,6 @@ git -C "$fx_pickle" archive --format=tar.gz HEAD -- \
   > "$work/t5w-pickle.tar.gz"
 expect_fail "5w-pickle" "SecurityScanFailed" \
   env -C "$fx_pickle" "$qpk_bin" publish --check --package quickpack --source-archive "$work/t5w-pickle.tar.gz"
-echo "PASS 5: all 23 negative/security checks passed (archive traversal/links/dups/modes/closure/build, foreign libs, --package dup/bad/non-UTF-8, refused file)"
+echo "PASS 5: all 22 negative/security checks passed (archive traversal/links/dups/modes/closure/build, foreign libs, --package dup/bad/non-UTF-8, refused file)"
 
 echo "test-qpk-release-dry-run: ALL CHECKS PASSED"

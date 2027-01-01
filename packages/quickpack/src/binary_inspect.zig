@@ -102,6 +102,8 @@ pub const InspectPolicy = struct {
     max_minos: ?VersionTriple = null,
     /// Under D1, macOS `arm64` Mach-O binaries require an embedded `LC_CODE_SIGNATURE`.
     require_code_signature_on_macos_arm64: bool = true,
+    /// For a program that was built on this machine: it may use every library that this machine has.
+    local_libraries: bool = false,
 };
 
 pub const InspectResult = struct {
@@ -478,14 +480,14 @@ fn inspectMachoThinSlice(
                 const name_off = std.mem.readInt(u32, hdr_buf[off + 8 ..][0..4], hdr.endian);
                 if (name_off < 24 or name_off >= cmdsize) return error.InvalidBinaryHeader;
                 const path = extractCStringInSlice(hdr_buf[off .. off + cmdsize], name_off) orelse return error.InvalidBinaryHeader;
-                if (!isAllowedMachoLoadDylib(path)) return error.DisallowedDynamicLibPath;
+                if (!policy.local_libraries and !isAllowedMachoLoadDylib(path)) return error.DisallowedDynamicLibPath;
             },
             LC_RPATH => {
                 if (cmdsize < 12) return error.InvalidBinaryHeader;
                 const path_off = std.mem.readInt(u32, hdr_buf[off + 8 ..][0..4], hdr.endian);
                 if (path_off < 12 or path_off >= cmdsize) return error.InvalidBinaryHeader;
                 const path = extractCStringInSlice(hdr_buf[off .. off + cmdsize], path_off) orelse return error.InvalidBinaryHeader;
-                if (!isAllowedMachoRpath(path)) return error.DisallowedRpath;
+                if (!policy.local_libraries and !isAllowedMachoRpath(path)) return error.DisallowedRpath;
             },
             else => if (try macho.decodeBuildVersion(hdr_buf, lc, hdr.endian)) |v| {
                 build = .forMacos(build, v);
@@ -654,7 +656,7 @@ fn inspectElfSource(a: Allocator, src: Source, policy: InspectPolicy) Error!Insp
             const str_buf = try a.alloc(u8, @intCast(ss));
             defer a.free(str_buf);
             try src.readExact(soff, str_buf);
-            try validateElfDynamicSection(dyn_buf, str_buf);
+            if (!policy.local_libraries) try validateElfDynamicSection(dyn_buf, str_buf);
         } else if (has_strtab_dependent) {
             // DT_NEEDED / DT_RPATH / DT_RUNPATH present without DT_STRTAB/DT_STRSZ: fail closed.
             return error.InvalidBinaryHeader;

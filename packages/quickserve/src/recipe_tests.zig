@@ -533,7 +533,7 @@ test "S4 T4 & T5 & T6: --variant long-context, VariantNotFound lists variants, p
     try std.testing.expectEqual(@as(usize, 0), empty_set.recipes.len);
 }
 
-test "S4 T7 & T8: forced recipe enforces attested nax, interactive 2-section picker asks every time with compatible first and incompatible second, and non-TTY auto-selects without blocking" {
+test "S4 T7 & T8: forced recipe enforces attested nax, TTY skips menu on plain match, and unknown machine prompts every time" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -593,11 +593,10 @@ test "S4 T7 & T8: forced recipe enforces attested nax, interactive 2-section pic
         try std.testing.expectEqual(@as(usize, 0), aw.written().len);
     }
 
-    // T8b: TTY shows Section 1 (Compatible recipes: plain default + @long-context) first and Section 2
-    // (Incompatible recipes: cuda/sm90 with first mismatch + metal/apple10-nax marked unavailable with reason);
-    // selecting choice 2 picks @long-context. Calling a second time asks again (never persists recipe choice).
-    for (0..2) |_| {
-        var r = std.Io.Reader.fixed("2\n");
+    // T8b: TTY with a plain match takes the deepest plain match directly without prompting,
+    // and formatStartupLine names the matched recipe plus --recipe <name> and `qsrv recipe show`.
+    {
+        var r = std.Io.Reader.fixed("");
         var aw: std.Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
         var res = try qs.recipes.resolveServeConfig(gpa, .{
@@ -607,32 +606,50 @@ test "S4 T7 & T8: forced recipe enforces attested nax, interactive 2-section pic
             .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
         }, null);
         defer res.deinit(gpa);
-        try std.testing.expectEqual(@as(u32, 131072), res.context);
-        const menu = aw.written();
-        const compat_pos = std.mem.indexOf(u8, menu, "Compatible recipes:") orelse return error.TestUnexpectedResult;
-        const incompat_pos = std.mem.indexOf(u8, menu, "Incompatible recipes:") orelse return error.TestUnexpectedResult;
-        try std.testing.expect(compat_pos < incompat_pos);
-        try std.testing.expect(std.mem.indexOf(u8, menu, "[1] metal/apple10 (default)") != null);
-        try std.testing.expect(std.mem.indexOf(u8, menu, "[2] metal/apple10@long-context") != null);
-        try std.testing.expect(std.mem.indexOf(u8, menu, "cuda/sm90") != null);
-        try std.testing.expect(std.mem.indexOf(u8, menu, "[-] metal/apple10-nax [unavailable:") != null);
+        try std.testing.expectEqual(@as(u32, 32768), res.context);
+        try std.testing.expectEqual(qd.ChainRule.matched, res.chain_rule);
+        try std.testing.expectEqual(@as(usize, 0), aw.written().len);
+
+        var line: std.Io.Writer.Allocating = .init(gpa);
+        defer line.deinit();
+        try qs.recipes.formatStartupLine(gpa, &line.writer, &res);
+        try std.testing.expect(std.mem.indexOf(u8, line.written(), "metal/apple10") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line.written(), "--recipe <name>") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line.written(), "`qsrv recipe show`") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line.written(), "--variant long-context") != null);
     }
 
-    // T8c: Picking a selectable incompatible recipe (cuda/sm90) behaves like `--recipe cuda/sm90`
-    // while unavailable choice 4 (missing attested nax) is rejected and re-prompted.
-    {
-        var r = std.Io.Reader.fixed("4\n3\n");
+    // T8c: Unknown machine (no plain recipe matches) shows the TTY recipe picker every time (never persists);
+    // sorted by file path, index 2 is metal/apple10-nax.yaml ('-' < '.' in apple10.yaml), unavailable for
+    // missing attested nax_bf16 and rejected/re-prompted, while index 1 (cuda/sm90) acts like `--recipe cuda/sm90`.
+    var unknown_rdna4 = try qd.testProfile(gpa, .{
+        .name = "amd-rx9070",
+        .vendor = qd.Vendor.amd,
+        .arch = qd.Arch.x86_64,
+        .os = qd.Os.linux,
+        .gpu_family = "gfx1201",
+        .endpoints = @as([]const []const u8, &.{"rdna4"}),
+    }, .host);
+    defer unknown_rdna4.deinit(gpa);
+
+    for (0..2) |_| {
+        var r = std.Io.Reader.fixed("2\n1\n");
         var aw: std.Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
         var res = try qs.recipes.resolveServeConfig(gpa, .{
-            .device = &apple10_no_nax,
-            .backend = "metal",
+            .device = &unknown_rdna4,
+            .backend = "rdna4",
             .set = &rset,
             .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
         }, null);
         defer res.deinit(gpa);
         try std.testing.expectEqual(@as(u32, 16384), res.context);
         try std.testing.expectEqual(qd.ChainRule.forced, res.chain_rule);
+        const menu = aw.written();
+        try std.testing.expect(std.mem.indexOf(u8, menu, "Incompatible recipes:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, menu, "[1] cuda/sm90") != null);
+        try std.testing.expect(std.mem.indexOf(u8, menu, "[-] metal/apple10-nax [unavailable:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, menu, "Choice 2 (metal/apple10-nax) is unavailable:") != null);
     }
 }
 
@@ -3975,25 +3992,35 @@ test "recipes: interactive recipe picker cancels on EOF and shows inherited serv
     }, .host);
     defer dev.deinit(gpa);
 
-    // 1. Ctrl-D / EOF on TTY recipe picker MUST cancel with EndOfStream instead of silently serving default.
+    // 1. Ctrl-D / EOF on TTY recipe picker for an unknown machine MUST cancel with EndOfStream.
     {
+        var unknown_dev = try qd.testProfile(gpa, .{
+            .name = "amd-rx9070",
+            .vendor = qd.Vendor.amd,
+            .os = qd.Os.linux,
+            .arch = qd.Arch.x86_64,
+            .gpu_family = "gfx1201",
+            .endpoints = @as([]const []const u8, &.{"rdna4"}),
+        }, .host);
+        defer unknown_dev.deinit(gpa);
+
         var eof_r = std.Io.Reader.fixed("");
         var aw: std.Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
         var diag: qs.recipes.Diagnostic = .{};
         try std.testing.expectError(error.EndOfStream, qs.recipes.resolveServeConfig(gpa, .{
-            .device = &dev,
-            .backend = "metal",
+            .device = &unknown_dev,
+            .backend = "rdna4",
             .set = &rset,
             .picker = .{ .reader = &eof_r, .writer = &aw.writer, .is_tty = true },
         }, &diag));
         try std.testing.expectEqualStrings("selection cancelled", diag.message());
     }
 
-    // 2. Picking item 2 (`apple10-ultra@hint8`) displays inherited weight `Qwen4-35B-A3B-HINT4L`
-    //    and `Qwen4-35B-A3B-oQ4e-mtp` in the interactive picker menu.
+    // 2. Matched Apple10 machine on a TTY takes the plain match directly without prompting,
+    //    and --variant hint8 / --variant oq4e inherit serve.weight cleanly.
     {
-        var r = std.Io.Reader.fixed("2\n");
+        var r = std.Io.Reader.fixed("");
         var aw: std.Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
         var res = try qs.recipes.resolveServeConfig(gpa, .{
@@ -4003,9 +4030,29 @@ test "recipes: interactive recipe picker cancels on EOF and shows inherited serv
             .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
         }, null);
         defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 8192), res.context);
+        try std.testing.expectEqual(@as(usize, 0), aw.written().len);
+    }
+    {
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &dev,
+            .backend = "metal",
+            .set = &rset,
+            .variant = "hint8",
+        }, null);
+        defer res.deinit(gpa);
         try std.testing.expectEqualStrings("Qwen4-35B-A3B-HINT4L", res.weight.?);
-        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "weight: Qwen4-35B-A3B-HINT4L") != null);
-        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "weight: Qwen4-35B-A3B-oQ4e-mtp") != null);
+        try std.testing.expectEqual(@as(u32, 65536), res.context);
+    }
+    {
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &dev,
+            .backend = "metal",
+            .set = &rset,
+            .variant = "oq4e",
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqualStrings("Qwen4-35B-A3B-oQ4e-mtp", res.weight.?);
     }
 }
 
@@ -5240,5 +5287,178 @@ test "qsrv <engine>: the word chooses the engine and its pack is offered; a miss
             .diag = &diag,
         }));
         try std.testing.expectEqualStrings(row.message, diag.message());
+    }
+}
+
+test "recipes: unknown recipe keys and newer schema versions suggest upgrading qsrv" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const expected_hint = "if this recipe comes from an engine package, it needs a newer qsrv: run `qpk update -g qsrv`";
+
+    // 1. Unknown key in recipe `serve:` block mentions the conditional upgrade hint + `qpk update -g qsrv`.
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(
+            error.UnknownServeKey,
+            qs.recipes.parseServeBlock(gpa, "serve:\n  future_key: 1\n", "", &diag),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "disallowed key 'future_key' in serve: block") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), expected_hint) != null);
+    }
+
+    // 2. Unknown key in recipe `serve.defaults` also suggests upgrading qsrv.
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(
+            error.UnknownServeKey,
+            qs.recipes.parseServeBlock(gpa, "serve:\n  defaults:\n    future_param: 1\n", "", &diag),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "unknown key 'future_param' in serve.defaults") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), expected_hint) != null);
+    }
+
+    // 3. Unknown key passed via CLI `--defaults` does NOT tell the user to upgrade qsrv.
+    {
+        var apple10 = try qd.testProfile(gpa, .{
+            .vendor = qd.Vendor.apple,
+            .os = qd.Os.macos,
+            .arch = qd.Arch.arm64,
+            .gpu_family = "apple10",
+            .vram_gb = 128,
+            .total_memory_bytes = @as(u64, 128) * 1024 * 1024 * 1024,
+            .unified_memory = true,
+            .endpoints = @as([]const []const u8, &.{"metal"}),
+        }, .metal);
+        defer apple10.deinit(gpa);
+
+        var empty_set: qd.RecipeSet = .{};
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(
+            error.UnknownServeKey,
+            qs.recipes.resolveServeConfig(gpa, .{
+                .device = &apple10,
+                .backend = "metal",
+                .set = &empty_set,
+                .flags = .{ .defaults_json = "{\"bogus\":1}" },
+            }, &diag),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "unknown key 'bogus' in --defaults") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "newer qsrv") == null);
+    }
+
+    // 4. formatRecipeLoadFailure appends the upgrade hint on unknown recipe keys & unsupported schema, and omits it otherwise.
+    {
+        const upgrade_errs = [_]qd.recipes.LoadError{
+            error.UnknownRootKey,
+            error.UnknownRecipeKey,
+            error.UnknownPredicateKey,
+            error.UnsupportedRecipeSchema,
+        };
+        for (upgrade_errs) |e| {
+            var buf: [1024]u8 = undefined;
+            const msg_with = qs.recipes.formatRecipeLoadFailure(&buf, e, "metal/default.yaml: unknown key");
+            try std.testing.expect(std.mem.indexOf(u8, msg_with, expected_hint) != null);
+            const msg_no = qs.recipes.formatRecipeLoadFailure(&buf, e, null);
+            try std.testing.expect(std.mem.indexOf(u8, msg_no, expected_hint) != null);
+        }
+
+        const other_errs = [_]qd.recipes.LoadError{
+            error.MissingTargetSection,
+            error.InvalidYaml,
+            error.FolderEndpointMismatch,
+        };
+        for (other_errs) |e| {
+            var buf: [1024]u8 = undefined;
+            const msg = qs.recipes.formatRecipeLoadFailure(&buf, e, "metal/default.yaml");
+            try std.testing.expect(std.mem.indexOf(u8, msg, "newer qsrv") == null);
+        }
+    }
+
+    // 5. Real engine-package recipe with an unknown top-level key surfaces UnknownRootKey + conditional hint.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "pkg/recipes/metal");
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "pkg/recipes/metal/default.yaml",
+            .data =
+            \\recipe:
+            \\  schema: 2
+            \\target:
+            \\  vendor: apple
+            \\  os: macos
+            \\  arch: arm64
+            \\future_section:
+            \\  enabled: true
+            \\serve:
+            \\  context: 8192
+            \\
+            ,
+        });
+        const pkg_dir = try tmp.dir.realPathFileAlloc(io, "pkg", gpa);
+        defer gpa.free(pkg_dir);
+
+        var detail: ?[]u8 = null;
+        defer if (detail) |d| gpa.free(d);
+        const res = qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, &.{}, pkg_dir, null, null, &detail, null);
+        try std.testing.expectError(error.UnknownRootKey, res);
+        var buf: [1024]u8 = undefined;
+        const line = qs.recipes.formatRecipeLoadFailure(&buf, error.UnknownRootKey, detail);
+        try std.testing.expect(std.mem.indexOf(u8, line, "UnknownRootKey") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line, expected_hint) != null);
+    }
+
+    // 6. User/project recipe with a misspelled serve key keeps neutral conditional wording (never blames the engine unconditionally).
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "proj/recipes/metal");
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "proj/quickpack.yaml",
+            .data = "package:\n  name: demo\n  version: 0.1.0\n",
+        });
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "proj/recipes/metal/default.yaml",
+            .data =
+            \\recipe:
+            \\  schema: 2
+            \\target:
+            \\  vendor: apple
+            \\  os: macos
+            \\  arch: arm64
+            \\serve:
+            \\  contxt: 4096
+            \\
+            ,
+        });
+        const proj_dir = try tmp.dir.realPathFileAlloc(io, "proj", gpa);
+        defer gpa.free(proj_dir);
+
+        var rset = try qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, &.{}, null, proj_dir, null, null, null);
+        defer rset.deinit(gpa);
+
+        var apple10 = try qd.testProfile(gpa, .{
+            .vendor = qd.Vendor.apple,
+            .os = qd.Os.macos,
+            .arch = qd.Arch.arm64,
+            .gpu_family = "apple10",
+            .vram_gb = 128,
+            .total_memory_bytes = @as(u64, 128) * 1024 * 1024 * 1024,
+            .unified_memory = true,
+            .endpoints = @as([]const []const u8, &.{"metal"}),
+        }, .metal);
+        defer apple10.deinit(gpa);
+
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(
+            error.UnknownServeKey,
+            qs.recipes.resolveServeConfig(gpa, .{
+                .device = &apple10,
+                .backend = "metal",
+                .set = &rset,
+            }, &diag),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "disallowed key 'contxt' in serve: block") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), expected_hint) != null);
     }
 }

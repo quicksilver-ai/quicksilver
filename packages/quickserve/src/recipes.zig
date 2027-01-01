@@ -78,6 +78,60 @@ pub const ServeError = error{
     OutOfMemory,
 };
 
+/// Prefix of the upgrade hint appended when a recipe uses a key or schema version this `qsrv` does not know.
+pub const NEWER_QSRV_HINT_PREFIX = "if this recipe comes from an engine package, it needs a newer qsrv: run ";
+
+const UPGRADE_QSRV_CMD = qpl.commandText(.user, &.{.{ .id = .update, .args = &.{"qsrv"} }});
+
+/// Returns true when a recipe load failure indicates an unknown recipe key or newer schema version.
+pub fn isUnknownRecipeKeyOrSchemaError(err: qd.recipes.LoadError) bool {
+    return switch (err) {
+        error.UnknownRootKey,
+        error.UnknownRecipeKey,
+        error.UnknownPredicateKey,
+        error.UnsupportedRecipeSchema,
+        => true,
+        else => false,
+    };
+}
+
+/// Formats a one-line `qsrv: failed to load serving recipes ...` message, appending
+/// the upgrade hint whenever the failure is an unknown recipe key or newer schema version.
+pub fn formatRecipeLoadFailure(
+    buf: []u8,
+    err: qd.recipes.LoadError,
+    detail: ?[]const u8,
+) []const u8 {
+    if (isUnknownRecipeKeyOrSchemaError(err)) {
+        const res = if (detail) |d|
+            std.fmt.bufPrint(buf, "qsrv: failed to load serving recipes ({s}): {s}; {s}{f}", .{
+                @errorName(err),
+                d,
+                NEWER_QSRV_HINT_PREFIX,
+                UPGRADE_QSRV_CMD,
+            })
+        else
+            std.fmt.bufPrint(buf, "qsrv: failed to load serving recipes ({s}); {s}{f}", .{
+                @errorName(err),
+                NEWER_QSRV_HINT_PREFIX,
+                UPGRADE_QSRV_CMD,
+            });
+        return res catch std.fmt.bufPrint(buf, "qsrv: failed to load serving recipes; {s}{f}", .{
+            NEWER_QSRV_HINT_PREFIX,
+            UPGRADE_QSRV_CMD,
+        }) catch "qsrv: failed to load serving recipes";
+    }
+    if (detail) |d| {
+        return std.fmt.bufPrint(buf, "qsrv: failed to load serving recipes ({s}): {s}", .{
+            @errorName(err),
+            d,
+        }) catch "qsrv: failed to load serving recipes";
+    }
+    return std.fmt.bufPrint(buf, "qsrv: failed to load serving recipes ({s})", .{
+        @errorName(err),
+    }) catch "qsrv: failed to load serving recipes";
+}
+
 pub const ServeOverlay = struct {
     context: ?u32 = null,
     max_concurrent: ?u32 = null,
@@ -468,6 +522,7 @@ fn yamlNodeToJsonValue(
 fn validateSamplingDefaultsObject(
     obj: std.json.ObjectMap,
     out: *PartialSamplingDefaults,
+    from_recipe: bool,
     diag: ?*Diagnostic,
 ) ServeError!void {
     // Reject unknown keys in defaults.
@@ -481,7 +536,13 @@ fn validateSamplingDefaultsObject(
             }
         }
         if (!allowed) {
-            if (diag) |d| d.set("unknown key '{s}' in serve.defaults", .{kv.key_ptr.*});
+            if (diag) |d| {
+                if (from_recipe) {
+                    d.set("unknown key '{s}' in serve.defaults; {s}{f}", .{ kv.key_ptr.*, NEWER_QSRV_HINT_PREFIX, UPGRADE_QSRV_CMD });
+                } else {
+                    d.set("unknown key '{s}' in --defaults", .{kv.key_ptr.*});
+                }
+            }
             return error.UnknownServeKey;
         }
     }
@@ -552,7 +613,7 @@ pub fn parseServeBlock(
 
     // Strict closed allowlist: refuse api_key, host, port, model, engine, settings_json, unknown keys.
     serve_map.expectOnly(&SERVE_ALLOWED_KEYS, &ydiag) catch {
-        if (diag) |d| d.set("disallowed key '{s}' in serve: block", .{ydiag.keyName() orelse "<unknown>"});
+        if (diag) |d| d.set("disallowed key '{s}' in serve: block; {s}{f}", .{ ydiag.keyName() orelse "<unknown>", NEWER_QSRV_HINT_PREFIX, UPGRADE_QSRV_CMD });
         return error.UnknownServeKey;
     };
 
@@ -658,7 +719,7 @@ pub fn parseServeBlock(
                 return error.InvalidDefaults;
             };
             const jval = try yamlNodeToJsonValue(aa, n, "", diag);
-            try validateSamplingDefaultsObject(jval.object, &out.defaults, diag);
+            try validateSamplingDefaultsObject(jval.object, &out.defaults, true, diag);
         }
     }
 
@@ -1015,7 +1076,8 @@ pub fn resolveServeConfig(
     var owned_picked_variant: ?[]u8 = null;
     defer if (owned_picked_variant) |s| allocator.free(s);
 
-    // Interactive picker when no --recipe / QSRV_RECIPE / --variant was provided.
+    // Interactive picker only when no --recipe / QSRV_RECIPE / --variant was provided AND
+    // no plain recipe matches this machine (a matched machine starts directly without prompting).
     if (effective_forced == null and effective_variant == null) {
         if (input.picker) |pk| {
             var plain_probe = qd.selectChain(allocator, input.set, input.device, input.backend, null, null, null) catch |err| switch (err) {
@@ -1024,12 +1086,14 @@ pub fn resolveServeConfig(
             };
             defer plain_probe.deinit(allocator);
 
-            const picked_opt = try buildInteractiveChoice(allocator, input.set, input.device, input.backend, &plain_probe, all_variants, pk, diag);
-            if (picked_opt) |picked| {
-                owned_picked_forced = if (picked.forced_name) |s| @constCast(s) else null;
-                owned_picked_variant = if (picked.variant_name) |s| @constCast(s) else null;
-                effective_forced = picked.forced_name;
-                effective_variant = picked.variant_name;
+            if (plain_probe.chain.len == 0) {
+                const picked_opt = try buildInteractiveChoice(allocator, input.set, input.device, input.backend, &plain_probe, all_variants, pk, diag);
+                if (picked_opt) |picked| {
+                    owned_picked_forced = if (picked.forced_name) |s| @constCast(s) else null;
+                    owned_picked_variant = if (picked.variant_name) |s| @constCast(s) else null;
+                    effective_forced = picked.forced_name;
+                    effective_variant = picked.variant_name;
+                }
             }
         }
     }
@@ -1365,7 +1429,7 @@ pub fn resolveServeConfig(
             return error.InvalidDefaults;
         }
         var fdef: PartialSamplingDefaults = .{};
-        try validateSamplingDefaultsObject(parsed.object, &fdef, diag);
+        try validateSamplingDefaultsObject(parsed.object, &fdef, false, diag);
         if (fdef.temperature) |v| {
             sd.temperature = v;
             sd_temp_src = "flag";
@@ -1633,9 +1697,9 @@ pub fn formatStartupLine(
     const detail_str: []const u8 = if (resolved.chain.len == 0)
         "chain=none"
     else if (from_project)
-        "source=project"
+        "source=project; change with --recipe <name> (see `qsrv recipe show`)"
     else
-        "source=package";
+        "source=package; change with --recipe <name> (see `qsrv recipe show`)";
 
     try qterm.formatStatusLine(writer, .{
         .tool = "qsrv",

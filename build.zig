@@ -1941,7 +1941,7 @@ fn quickweightsOptions(
     };
 }
 
-/// Module options of the host code of `packages/groups/ops` on `quicksilver`, which must be a root of `core`: both
+/// Module options of `packages/quickgroup-ops-host` on `quicksilver`, which must be a root of `core`: both
 /// share the leaf modules, because one file may belong to one module only.
 fn opsHostOptions(
     b: *std.Build,
@@ -1953,7 +1953,7 @@ fn opsHostOptions(
 ) std.Build.Module.CreateOptions {
     const on_test_root = quicksilver == core.test_root;
     return .{
-        .root_source_file = b.path("packages/groups/ops/src/host.zig"),
+        .root_source_file = b.path("packages/quickgroup-ops-host/src/host.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -1970,7 +1970,7 @@ fn opsHostOptions(
     };
 }
 
-/// Module options of the host code of `packages/groups/llm` on `quicksilver`, which must be a root of `core`: both
+/// Module options of `packages/quickgroup-llm-host` on `quicksilver`, which must be a root of `core`: both
 /// share the leaf modules, because one file may belong to one module only.
 fn llmHostOptions(
     b: *std.Build,
@@ -1983,7 +1983,7 @@ fn llmHostOptions(
 ) std.Build.Module.CreateOptions {
     const on_test_root = quicksilver == core.test_root;
     return .{
-        .root_source_file = b.path("packages/groups/llm/src/host.zig"),
+        .root_source_file = b.path("packages/quickgroup-llm-host/src/host.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -2046,7 +2046,7 @@ fn quickmlxOptions(
 ) std.Build.Module.CreateOptions {
     const on_test_root = quicksilver == core.test_root;
     const ops_mlx_abi = b.createModule(.{
-        .root_source_file = b.path("packages/groups/ops/src/mlx_abi.zig"),
+        .root_source_file = b.path("packages/quickgroup-ops-host/src/mlx_abi.zig"),
         .imports = &.{.{ .name = "quickgroup_ops_host", .module = ops_host }},
     });
     return .{
@@ -5147,8 +5147,8 @@ pub fn build(b: *std.Build) void {
     });
     const kg_llm_tests = addQsTest(b, "quickgroup-llm-test", kg_llm_test_mod, filters);
     const run_kg_llm = b.addRunArtifact(kg_llm_tests);
-    // The tests inside the host code files.
     const run_kg_llm_host = b.addRunArtifact(addQsTest(b, "quickgroup-llm-host-test", llm_host_test_mod, filters));
+    b.step("quickgroup-llm-host-test", "Run the tests inside the quickgroup-llm-host files").dependOn(&run_kg_llm_host.step);
     const kg_llm_step = b.step("quickgroup-llm-test", "Run quickgroup-llm portable .qk.hpp ABI, host code and CPU reference tests");
     kg_llm_step.dependOn(&run_kg_llm.step);
     kg_llm_step.dependOn(&run_kg_llm_host.step);
@@ -5181,8 +5181,8 @@ pub fn build(b: *std.Build) void {
     });
     const kg_ops_tests = addQsTest(b, "quickgroup-ops-test", kg_ops_test_mod, filters);
     const run_kg_ops = b.addRunArtifact(kg_ops_tests);
-    // The tests inside the host code files.
     const run_kg_ops_host = b.addRunArtifact(addQsTest(b, "quickgroup-ops-host-test", ops_host_test_mod, filters));
+    b.step("quickgroup-ops-host-test", "Run the tests inside the quickgroup-ops-host files").dependOn(&run_kg_ops_host.step);
     const kg_ops_step = b.step("quickgroup-ops-test", "Run quickgroup-ops manifest, entry conformance and host code tests");
     kg_ops_step.dependOn(&run_kg_ops.step);
     kg_ops_step.dependOn(&run_kg_ops_host.step);
@@ -5495,15 +5495,33 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{.{ .name = "quickgroup_fusion", .module = kg_fusion_pkg_mod }},
+    });
+    const kg_nax_int8_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/nax_int8/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod }},
+    });
+    for ([_]*std.Build.Module{ kg_nax_int8_mod, kg_nax_int8_test_mod }) |m| {
+        addKernelGroupUnitImports(b, "nax_int8", m);
+    }
+    _ = b.addModule("quickgroup_nax_int8_host", .{
+        .root_source_file = b.path("packages/quickgroup-nax-int8-host/src/dispatch.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_catalog", .module = core.quickgroup_catalog.? },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_pkg_mod },
+            .{ .name = "quickgroup_nax_int8", .module = kg_nax_int8_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_pkg_mod },
         },
     });
-    const kg_nax_int8_test_mod = b.createModule(.{
-        .root_source_file = b.path("packages/groups/nax_int8/src/root.zig"),
+    const kg_nax_int8_host_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickgroup-nax-int8-host/src/dispatch.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -5511,16 +5529,17 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickgroup_catalog", .module = core.test_quickgroup_catalog.? },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+            .{ .name = "quickgroup_nax_int8", .module = kg_nax_int8_test_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
         },
     });
-    for ([_]*std.Build.Module{ kg_nax_int8_mod, kg_nax_int8_test_mod }) |m| {
-        addKernelGroupUnitImports(b, "nax_int8", m);
-    }
     const kg_nax_int8_tests = addQsTest(b, "quickgroup-nax-int8-test", kg_nax_int8_test_mod, filters);
     const run_kg_nax_int8 = b.addRunArtifact(kg_nax_int8_tests);
-    const kg_nax_int8_step = b.step("quickgroup-nax-int8-test", "Run quickgroup-nax-int8 composable NAX INT8 contract and header tests");
+    const run_kg_nax_int8_host = b.addRunArtifact(addQsTest(b, "quickgroup-nax-int8-host-test", kg_nax_int8_host_test_mod, filters));
+    b.step("quickgroup-nax-int8-host-test", "Run the tests inside the quickgroup-nax-int8-host files").dependOn(&run_kg_nax_int8_host.step);
+    const kg_nax_int8_step = b.step("quickgroup-nax-int8-test", "Run quickgroup-nax-int8 composable NAX INT8 contract, header and host code tests");
     kg_nax_int8_step.dependOn(&run_kg_nax_int8.step);
+    kg_nax_int8_step.dependOn(&run_kg_nax_int8_host.step);
     test_step.dependOn(kg_nax_int8_step);
 
     // Composable Apple Metal 4.0 NAX BF16 MatmulCore kernel group.
@@ -5529,15 +5548,33 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{.{ .name = "quickgroup_fusion", .module = kg_fusion_pkg_mod }},
+    });
+    const kg_nax_bf16_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/nax_bf16/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod }},
+    });
+    for ([_]*std.Build.Module{ kg_nax_bf16_mod, kg_nax_bf16_test_mod }) |m| {
+        addKernelGroupUnitImports(b, "nax_bf16", m);
+    }
+    _ = b.addModule("quickgroup_nax_bf16_host", .{
+        .root_source_file = b.path("packages/quickgroup-nax-bf16-host/src/dispatch.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_catalog", .module = core.quickgroup_catalog.? },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_pkg_mod },
+            .{ .name = "quickgroup_nax_bf16", .module = kg_nax_bf16_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_pkg_mod },
         },
     });
-    const kg_nax_bf16_test_mod = b.createModule(.{
-        .root_source_file = b.path("packages/groups/nax_bf16/src/root.zig"),
+    const kg_nax_bf16_host_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickgroup-nax-bf16-host/src/dispatch.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -5546,16 +5583,17 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_catalog", .module = core.test_quickgroup_catalog.? },
             .{ .name = "backend_plugin_export", .module = core.backend_plugin_export_test },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+            .{ .name = "quickgroup_nax_bf16", .module = kg_nax_bf16_test_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
         },
     });
-    for ([_]*std.Build.Module{ kg_nax_bf16_mod, kg_nax_bf16_test_mod }) |m| {
-        addKernelGroupUnitImports(b, "nax_bf16", m);
-    }
     const kg_nax_bf16_tests = addQsTest(b, "quickgroup-nax-bf16-test", kg_nax_bf16_test_mod, filters);
     const run_kg_nax_bf16 = b.addRunArtifact(kg_nax_bf16_tests);
-    const kg_nax_bf16_step = b.step("quickgroup-nax-bf16-test", "Run quickgroup-nax-bf16 composable NAX BF16 MatmulCore contract and ABI tests");
+    const run_kg_nax_bf16_host = b.addRunArtifact(addQsTest(b, "quickgroup-nax-bf16-host-test", kg_nax_bf16_host_test_mod, filters));
+    b.step("quickgroup-nax-bf16-host-test", "Run the tests inside the quickgroup-nax-bf16-host files").dependOn(&run_kg_nax_bf16_host.step);
+    const kg_nax_bf16_step = b.step("quickgroup-nax-bf16-test", "Run quickgroup-nax-bf16 composable NAX BF16 MatmulCore contract, ABI and host code tests");
     kg_nax_bf16_step.dependOn(&run_kg_nax_bf16.step);
+    kg_nax_bf16_step.dependOn(&run_kg_nax_bf16_host.step);
     test_step.dependOn(kg_nax_bf16_step);
 
     // Test-only helpers (GPU kernel test operands, GPU test helpers, counting mock backend).
@@ -5631,6 +5669,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_formats", .module = kg_formats_mod },
             .{ .name = "quickgroup_nax_bf16", .module = kg_nax_bf16_test_mod },
             .{ .name = "quickgroup_nax_int8", .module = kg_nax_int8_test_mod },
+            .{ .name = "quickgroup_nax_bf16_host", .module = kg_nax_bf16_host_test_mod },
+            .{ .name = "quickgroup_nax_int8_host", .module = kg_nax_int8_host_test_mod },
             .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
@@ -6503,7 +6543,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "backend_plugin_export", .module = core_plugin.backend_plugin_export },
             },
         });
-        if (spec.kind == .cuda) bmod.addAnonymousImport("rmsnorm.cu", .{ .root_source_file = b.path("packages/groups/ops/src/rmsnorm.cu") });
+        if (spec.kind == .cuda) bmod.addAnonymousImport("rmsnorm.cu", .{ .root_source_file = b.path("packages/quickgroup-ops-host/src/rmsnorm.cu") });
         if (spec.kind == .metal) bmod.addImport("quickgroup_catalog", core_plugin.quickgroup_catalog.?);
         const blib = b.addLibrary(.{
             .name = spec.lib_name,
