@@ -911,6 +911,7 @@ fi
 # pkg-a builds with pkg-b, and pkg-b with pkg-c.
 R_ONE="$TMP/repo-one-commit"
 make_monorepo "$R_ONE"
+rm -r "$R_ONE/packages/backends/pkg-b" # It is in packages/ here.
 git_f "$R_ONE" remote add origin "https://github.com/quicksilver-ai/quicksilver.git"
 # zig_lib <folder> <name> <version> <root.zig> [<dependency> <path in build.zig.zon>]
 zig_lib() {
