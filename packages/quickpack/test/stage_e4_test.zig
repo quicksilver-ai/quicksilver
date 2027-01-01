@@ -24,9 +24,9 @@ test "E4 (#905): staged backend:metal and all manifest files: stages build from 
 
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const package_dir = std.fs.path.dirname(e4_opts.qpk_paths_file) orelse return error.InvalidRepoRoot;
-    const packages_dir = std.fs.path.dirname(package_dir) orelse return error.InvalidRepoRoot;
-    const repo_root = std.fs.path.dirname(packages_dir) orelse return error.InvalidRepoRoot;
+    const package_dir = std.fs.path.dirname(e4_opts.qpk_paths_file) orelse ".";
+    const repo_root = try std.fs.path.join(a, &.{ package_dir, "../.." });
+    defer a.free(repo_root);
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
