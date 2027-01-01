@@ -29,4 +29,4 @@ It runs on Apple GPUs only. On CUDA and AMD, `groupedLinear` returns `Unsupporte
 
 Run `zig build quickgroup-elem-test -Dprecompile-metal=false` in the repository root. It checks the list of kernels without a GPU. `zig build gpu-test -Dprecompile-metal=false` runs them.
 
-It needs [common](../common/README.md). The Quicksilver runtime uses it.
+It needs [common](../common/README.md), [fusion](../fusion/README.md) and [op_contract](../../op_contract/README.md). The Quicksilver runtime uses it.

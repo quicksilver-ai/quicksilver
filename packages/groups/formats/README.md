@@ -44,4 +44,4 @@ The header `qs_hint_v2_decode.h` decodes HINT blocks. The unpack kernels include
 
 Run `zig build quickgroup-formats-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test -Dprecompile-metal=false` runs the kernel and compares it with quickformats.
 
-It needs [common](../common/README.md) and [quickformats](../../quickformats/README.md).
+It needs [common](../common/README.md), [op_contract](../../op_contract/README.md) and [quickformats](../../quickformats/README.md).
