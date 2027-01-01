@@ -3849,7 +3849,7 @@ fn registryBanFor(a: Allocator, rules: []const registry.Ban, slug: []const u8, e
     return null;
 }
 
-test "error-path: registry ban registryBanFor" {
+test "error-path: registryBanFor" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -3857,7 +3857,8 @@ test "error-path: registry ban registryBanFor" {
     try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = "package:\n  name: inner\n  version: 1.2.3\n  license: MIT\n  standalone: false\n" });
     const tree = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(tree);
-    _ = try @import("qsgate").run(struct {
+    const qsgate = @import("qsgate");
+    _ = try qsgate.run(struct {
         fn body(alloc: Allocator, path: []const u8) !void {
             var entry: manifest.LockEntry = .{
                 .name = @constCast("alias"),

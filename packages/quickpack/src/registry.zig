@@ -862,7 +862,7 @@ pub const BanCheck = struct {
     }
 };
 
-test "error-path: registry ban BanCheck.load" {
+test "error-path: BanCheck.load" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -885,7 +885,8 @@ test "error-path: registry ban BanCheck.load" {
         ,
         .flags = .{ .permissions = .executable_file },
     });
-    _ = try @import("qsgate").run(struct {
+    const qsgate = @import("qsgate");
+    _ = try qsgate.run(struct {
         fn body(alloc: Allocator, io_arg: std.Io, path: []const u8) !void {
             var check: BanCheck = .{ .env = .{ .path_override = path } };
             defer check.deinit();
