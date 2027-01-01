@@ -849,10 +849,6 @@ pub const CommitDeps = struct {
     }
 };
 
-fn sameOrInside(path: []const u8, folder: []const u8) bool {
-    return std.mem.startsWith(u8, path, folder) and (path.len == folder.len or path[folder.len] == '/');
-}
-
 /// Reads what `name` takes from its own commit, whose files are in `commit_fd`. Each package must be one
 /// that an install accepts later: it may be published, and its version fits every range that names it.
 pub fn readCommitDeps(
@@ -907,14 +903,6 @@ pub fn readCommitDeps(
                     return error.InvalidVersion;
                 };
                 const version = try parsed.formatAlloc(a);
-                if (sameOrInside(folder, neighbours.pkg_rel) or sameOrInside(neighbours.pkg_rel, folder)) {
-                    std.debug.print("qpk publish: {s}: the folders '{s}' and '{s}' must not hold each other\n", .{ name, neighbours.pkg_rel, folder });
-                    return error.NotStandalone;
-                }
-                for (items.items) |other| if (sameOrInside(folder, other.folder) or sameOrInside(other.folder, folder)) {
-                    std.debug.print("qpk publish: {s}: the folders '{s}' and '{s}' must not hold each other\n", .{ name, other.folder, folder });
-                    return error.NotStandalone;
-                };
                 const tag = try semver.formatPublishTagAlloc(a, m.name, m.tag_prefix, version, true);
                 const added: CommitDep = .{ .name = m.name, .version = version, .tag = tag, .folder = try a.dupe(u8, folder) };
                 try items.append(a, added);

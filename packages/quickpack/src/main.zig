@@ -3194,44 +3194,38 @@ fn validatePublishPackage(
         defer allocator.free(iso_rel);
         const iso_pkg = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ iso_root, iso_rel });
         defer allocator.free(iso_pkg);
-        var iso_parent = try publish_release.openTypedDir(allocator, std.fs.path.dirname(iso_pkg).?, true);
-        iso_parent.close();
+        if (in_place) {
+            // From the files of the commit, never from the working folder.
+            const deps: []const publish_gate.CommitDep = if (commit_deps) |*found| found.items else &.{};
+            const inputs = try allocator.alloc(fetcher.BuildInput, deps.len);
+            defer allocator.free(inputs);
+            var laid: usize = 0;
+            defer for (inputs[0..laid]) |*input| allocator.free(input.tree);
+            for (deps, inputs) |dep, *input| {
+                input.* = .{ .place = dep.folder, .tree = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ odb_tree_root, dep.folder }) };
+                laid += 1;
+            }
+            try fetcher.layOutBuild(allocator, iso_root, m.name, validate_dir, pkg_rel, inputs);
+        } else {
+            var iso_parent = try publish_release.openTypedDir(allocator, std.fs.path.dirname(iso_pkg).?, true);
+            iso_parent.close();
 
-        const iso_copy_src = unpacked_archive_path orelse validate_dir;
-        var cp_res = try tools.run(allocator, io, .copy_fs, .{
-            .copy_mode = .recursive_no_deref,
-            .copy_src = iso_copy_src,
-            .copy_dst = iso_pkg,
-            .env_lookup = tools.EnvLookup.fromEnvironMap(env_map),
-        });
-        defer cp_res.deinit(allocator);
-        if (cp_res.status != .exited or cp_res.status.exited != 0) {
-            std.debug.print("qpk publish: {s}: failed to stage isolated standalone build copy\n", .{m.name});
-            return error.NotStandalone;
+            const iso_copy_src = unpacked_archive_path orelse validate_dir;
+            var cp_res = try tools.run(allocator, io, .copy_fs, .{
+                .copy_mode = .recursive_no_deref,
+                .copy_src = iso_copy_src,
+                .copy_dst = iso_pkg,
+                .env_lookup = tools.EnvLookup.fromEnvironMap(env_map),
+            });
+            defer cp_res.deinit(allocator);
+            if (cp_res.status != .exited or cp_res.status.exited != 0) {
+                std.debug.print("qpk publish: {s}: failed to stage isolated standalone build copy\n", .{m.name});
+                return error.NotStandalone;
+            }
         }
         if (closure_entry != null) {
             try publish_release.completeInstallLayout(allocator, io, iso_root, iso_rel, pkg_rel, m.name, tools.EnvLookup.fromEnvironMap(env_map));
         }
-        // From the files of the commit, never from the working folder.
-        if (in_place) if (commit_deps) |*deps| for (deps.items) |dep| {
-            const from = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ odb_tree_root, dep.folder });
-            defer allocator.free(from);
-            const to = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ iso_root, dep.folder });
-            defer allocator.free(to);
-            var to_parent = try publish_release.openTypedDir(allocator, std.fs.path.dirname(to).?, true);
-            to_parent.close();
-            var cp_dep = try tools.run(allocator, io, .copy_fs, .{
-                .copy_mode = .recursive_no_deref,
-                .copy_src = from,
-                .copy_dst = to,
-                .env_lookup = tools.EnvLookup.fromEnvironMap(env_map),
-            });
-            defer cp_dep.deinit(allocator);
-            if (cp_dep.status != .exited or cp_dep.status.exited != 0) {
-                std.debug.print("qpk publish: {s}: failed to copy '{s}' for the isolated standalone build\n", .{ m.name, dep.folder });
-                return error.NotStandalone;
-            }
-        };
 
         const iso_build_dir = if (unpacked_archive_path != null and pkg_rel.len > 0 and !std.mem.eql(u8, pkg_rel, "."))
             try std.fmt.allocPrint(allocator, "{s}/{s}", .{ iso_pkg, pkg_rel })
