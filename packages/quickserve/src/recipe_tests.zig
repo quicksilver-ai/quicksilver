@@ -5246,3 +5246,586 @@ test "qsrv <engine>: the word chooses the engine and its pack is offered; a miss
         try std.testing.expectEqualStrings(row.message, diag.message());
     }
 }
+
+test "serve.tokenizer: parse, inheritance, override, empty-string clear, invalid values, and recipe show trace" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var apple10 = try makeApple10Profile(gpa, false);
+    defer apple10.deinit(gpa);
+
+    const parent_yaml =
+        \\recipe:
+        \\  schema: 2
+        \\target:
+        \\  vendor: apple
+        \\  os: macos
+        \\  arch: arm64
+        \\serve:
+        \\  context: 8192
+        \\  tokenizer: Qwen4-35B-A3B-Tokenizer
+        \\
+    ;
+    const child_inherit_yaml =
+        \\recipe:
+        \\  schema: 2
+        \\  extends: default
+        \\target:
+        \\  vendor: apple
+        \\  os: macos
+        \\  arch: arm64
+        \\  gpu_family: apple10
+        \\serve:
+        \\  context: 32768
+        \\
+    ;
+    const child_override_yaml =
+        \\recipe:
+        \\  schema: 2
+        \\  extends: apple10
+        \\target:
+        \\  vendor: apple
+        \\  os: macos
+        \\  arch: arm64
+        \\  gpu_family: apple10
+        \\serve:
+        \\  tokenizer: Qwen4-35B-A3B-Tokenizer-V2
+        \\
+    ;
+    const child_clear_yaml =
+        \\recipe:
+        \\  schema: 2
+        \\  extends: apple10
+        \\target:
+        \\  vendor: apple
+        \\  os: macos
+        \\  arch: arm64
+        \\  gpu_family: apple10
+        \\serve:
+        \\  tokenizer: ""
+        \\
+    ;
+
+    var rset = try qd.loadRecipesWithBuffers(gpa, io, &.{
+        .{ .path = "recipes/metal/default.yaml", .bytes = parent_yaml },
+        .{ .path = "recipes/metal/apple10.yaml", .bytes = child_inherit_yaml },
+        .{ .path = "recipes/metal/apple10@v2.yaml", .bytes = child_override_yaml },
+        .{ .path = "recipes/metal/apple10@local.yaml", .bytes = child_clear_yaml },
+    }, &.{}, "serve", null);
+    defer rset.deinit(gpa);
+
+    // 1. Child inherits parent serve.tokenizer and emits trace row in `recipe show`.
+    {
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqualStrings("Qwen4-35B-A3B-Tokenizer", res.tokenizer.?);
+
+        var txt: std.Io.Writer.Allocating = .init(gpa);
+        defer txt.deinit();
+        try qs.recipes.formatRecipeShow(gpa, &txt.writer, &apple10, &res, false);
+        try std.testing.expect(std.mem.indexOf(u8, txt.written(), "tokenizer: (unset) -> Qwen4-35B-A3B-Tokenizer from metal/default\n") != null);
+    }
+
+    // 2. Variant child overrides serve.tokenizer.
+    {
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+            .variant = "v2",
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqualStrings("Qwen4-35B-A3B-Tokenizer-V2", res.tokenizer.?);
+
+        var txt: std.Io.Writer.Allocating = .init(gpa);
+        defer txt.deinit();
+        try qs.recipes.formatRecipeShow(gpa, &txt.writer, &apple10, &res, false);
+        try std.testing.expect(std.mem.indexOf(u8, txt.written(), "tokenizer: (unset) -> Qwen4-35B-A3B-Tokenizer-V2 from metal/apple10@v2\n") != null);
+    }
+
+    // 3. Variant child with `tokenizer: ""` clears inherited serve.tokenizer back to unset (model folder).
+    {
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+            .variant = "local",
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expect(res.tokenizer == null);
+
+        var txt: std.Io.Writer.Allocating = .init(gpa);
+        defer txt.deinit();
+        try qs.recipes.formatRecipeShow(gpa, &txt.writer, &apple10, &res, false);
+        try std.testing.expect(std.mem.indexOf(u8, txt.written(), "tokenizer:") == null);
+    }
+
+    // 4. Invalid serve.tokenizer values fail closed.
+    for ([_][]const u8{
+        "serve:\n  tokenizer: ../escape\n",
+        "serve:\n  tokenizer: [a, b]\n",
+        "serve:\n  tokenizer: 123\n",
+    }) |bad_yaml| {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.InvalidServeValue, qs.recipes.parseServeBlock(gpa, bad_yaml, "", &diag));
+        try std.testing.expect(diag.message().len > 0);
+    }
+}
+
+test "serve.tokenizer: combined weight + tokenizer offer, single TTY prompt, chained command, and fail-closed preflight" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_abs);
+
+    try tmp.dir.createDirPath(io, "proj");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/quickpack.yaml",
+        .data =
+        \\package:
+        \\  name: tok-demo
+        \\  version: 0.1.0
+        \\weights:
+        \\  Qwen4-35B-A3B-NVFP4:
+        \\    source: hf://org/Qwen4-35B-A3B-NVFP4@1111111111111111111111111111111111111111
+        \\    optional: true
+        \\    endpoints: [cuda]
+        \\    size: 20 GiB
+        \\  Qwen4-35B-A3B-Tokenizer:
+        \\    source: hf://org/Qwen4-35B-A3B-Tokenizer@2222222222222222222222222222222222222222
+        \\    optional: true
+        \\    size: 12 MiB
+        \\  Metal-Only-Tokenizer:
+        \\    source: hf://org/Metal-Only-Tokenizer@3333333333333333333333333333333333333333
+        \\    optional: true
+        \\    endpoints: [metal]
+        \\    size: 12 MiB
+        \\
+        ,
+    });
+    const proj_dir = try std.fs.path.join(gpa, &.{ root_abs, "proj" });
+    defer gpa.free(proj_dir);
+
+    const FakeInstaller = struct {
+        var calls: usize = 0;
+        var names: [4][64]u8 = undefined;
+        var name_lens: [4]usize = .{ 0, 0, 0, 0 };
+        var also_install_tok: bool = false;
+
+        fn reset() void {
+            calls = 0;
+            name_lens = .{ 0, 0, 0, 0 };
+            also_install_tok = false;
+        }
+
+        fn install(alloc: Allocator, io_in: std.Io, _: qpl.Scope, pdir: []const u8, wname: []const u8, _: ?[]const u8) anyerror!void {
+            if (calls < 4) {
+                const n = @min(wname.len, 64);
+                @memcpy(names[calls][0..n], wname[0..n]);
+                name_lens[calls] = n;
+            }
+            calls += 1;
+            const wdir = try std.fs.path.join(alloc, &.{ pdir, ".quickpack/weights", wname });
+            defer alloc.free(wdir);
+            try std.Io.Dir.cwd().createDirPath(io_in, wdir);
+            if (also_install_tok and std.mem.eql(u8, wname, "Qwen4-35B-A3B-NVFP4")) {
+                const tdir = try std.fs.path.join(alloc, &.{ pdir, ".quickpack/weights", "Qwen4-35B-A3B-Tokenizer" });
+                defer alloc.free(tdir);
+                try std.Io.Dir.cwd().createDirPath(io_in, tdir);
+            }
+        }
+    };
+
+    // 1. Off-TTY (both .project and .user scope): names both packs and the chained qpk install command.
+    for ([_]struct { scope: qpl.Scope, cmd: []const u8 }{
+        .{ .scope = .project, .cmd = "`qpk install --weight Qwen4-35B-A3B-NVFP4 && qpk install --weight Qwen4-35B-A3B-Tokenizer`" },
+        .{ .scope = .user, .cmd = "`qpk install -g --weight Qwen4-35B-A3B-NVFP4 && qpk install -g --weight Qwen4-35B-A3B-Tokenizer`" },
+    }) |row| {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = row.scope,
+            .project_dir = proj_dir,
+            .recipe_weight = "Qwen4-35B-A3B-NVFP4",
+            .recipe_tokenizer = "Qwen4-35B-A3B-Tokenizer",
+            .recipe_label = "cuda/sm120",
+            .endpoint = "cuda",
+            .picker = null,
+            .install_weight_fn = FakeInstaller.install,
+        }, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "Qwen4-35B-A3B-NVFP4") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "Qwen4-35B-A3B-Tokenizer") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), row.cmd) != null);
+    }
+
+    // 2. Undeclared or endpoint-mismatched serve.tokenizer fails closed BEFORE prompting or downloading the weight.
+    for ([_]struct { tok: []const u8, needle: []const u8 }{
+        .{ .tok = "Missing-Tokenizer", .needle = "neither installed nor declared" },
+        .{ .tok = "Metal-Only-Tokenizer", .needle = "does not support endpoint 'cuda'" },
+    }) |row| {
+        FakeInstaller.reset();
+        var r = std.Io.Reader.fixed("y\n");
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
+            .project_dir = proj_dir,
+            .recipe_weight = "Qwen4-35B-A3B-NVFP4",
+            .recipe_tokenizer = row.tok,
+            .recipe_label = "cuda/sm120",
+            .endpoint = "cuda",
+            .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
+            .install_weight_fn = FakeInstaller.install,
+        }, &diag));
+        try std.testing.expectEqual(@as(usize, 0), FakeInstaller.calls);
+        try std.testing.expectEqual(@as(usize, 0), aw.written().len);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), row.needle) != null);
+    }
+
+    // 3. On TTY: declining [y/N] installs neither pack.
+    {
+        FakeInstaller.reset();
+        var r = std.Io.Reader.fixed("n\n");
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.WeightInstallDeclined, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
+            .project_dir = proj_dir,
+            .recipe_weight = "Qwen4-35B-A3B-NVFP4",
+            .recipe_tokenizer = "Qwen4-35B-A3B-Tokenizer",
+            .recipe_label = "cuda/sm120",
+            .endpoint = "cuda",
+            .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
+            .install_weight_fn = FakeInstaller.install,
+        }, &diag));
+        try std.testing.expectEqual(@as(usize, 0), FakeInstaller.calls);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "Qwen4-35B-A3B-NVFP4") != null);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "Qwen4-35B-A3B-Tokenizer") != null);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, aw.written(), "[y/N]"));
+    }
+
+    // 4. On TTY: accepting ONE [y/N] prompt installs both weight and tokenizer and returns both dirs.
+    {
+        FakeInstaller.reset();
+        var r = std.Io.Reader.fixed("y\n");
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var diag: qs.recipes.Diagnostic = .{};
+        var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
+            .project_dir = proj_dir,
+            .recipe_weight = "Qwen4-35B-A3B-NVFP4",
+            .recipe_tokenizer = "Qwen4-35B-A3B-Tokenizer",
+            .recipe_label = "cuda/sm120",
+            .endpoint = "cuda",
+            .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
+            .install_weight_fn = FakeInstaller.install,
+        }, &diag);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, aw.written(), "[y/N]"));
+        try std.testing.expectEqual(@as(usize, 2), FakeInstaller.calls);
+        try std.testing.expectEqualStrings("Qwen4-35B-A3B-NVFP4", FakeInstaller.names[0][0..FakeInstaller.name_lens[0]]);
+        try std.testing.expectEqualStrings("Qwen4-35B-A3B-Tokenizer", FakeInstaller.names[1][0..FakeInstaller.name_lens[1]]);
+        try std.testing.expectEqualStrings("Qwen4-35B-A3B-NVFP4", res.package_name.?);
+        try std.testing.expectEqualStrings("Qwen4-35B-A3B-Tokenizer", res.tokenizer_package_name.?);
+        try std.testing.expect(std.mem.endsWith(u8, res.model_dir, "/.quickpack/weights/Qwen4-35B-A3B-NVFP4"));
+        try std.testing.expect(std.mem.endsWith(u8, res.tokenizer_dir.?, "/.quickpack/weights/Qwen4-35B-A3B-Tokenizer"));
+        try std.testing.expectEqualStrings(res.tokenizer_dir.?, res.effectiveTokenizerDir());
+    }
+
+    // 5. If installing the weight already installs the tokenizer (e.g. via `needs:`), do not invoke install twice.
+    {
+        try tmp.dir.deleteTree(io, "proj/.quickpack");
+        FakeInstaller.reset();
+        FakeInstaller.also_install_tok = true;
+        var r = std.Io.Reader.fixed("y\n");
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
+            .project_dir = proj_dir,
+            .recipe_weight = "Qwen4-35B-A3B-NVFP4",
+            .recipe_tokenizer = "Qwen4-35B-A3B-Tokenizer",
+            .recipe_label = "cuda/sm120",
+            .endpoint = "cuda",
+            .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
+            .install_weight_fn = FakeInstaller.install,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), FakeInstaller.calls);
+        try std.testing.expectEqualStrings("Qwen4-35B-A3B-Tokenizer", res.tokenizer_package_name.?);
+    }
+}
+
+test "serve.tokenizer: second start excludes tokenizer from model picker, handles --model dir, and require_tokenizer=false" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_abs);
+
+    try tmp.dir.createDirPath(io, "proj/.quickpack/weights/Qwen4-35B-A3B-NVFP4");
+    try tmp.dir.createDirPath(io, "proj/.quickpack/weights/Qwen4-35B-A3B-Tokenizer");
+    try tmp.dir.createDirPath(io, "local_weights");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/quickpack.yaml",
+        .data =
+        \\package:
+        \\  name: tok-second
+        \\  version: 0.1.0
+        \\weights:
+        \\  Qwen4-35B-A3B-NVFP4:
+        \\    source: hf://org/Qwen4-35B-A3B-NVFP4@1111111111111111111111111111111111111111
+        \\    optional: true
+        \\    size: 20 GiB
+        \\  Qwen4-35B-A3B-Tokenizer:
+        \\    source: hf://org/Qwen4-35B-A3B-Tokenizer@2222222222222222222222222222222222222222
+        \\    optional: true
+        \\    size: 12 MiB
+        \\
+        ,
+    });
+    const proj_dir = try std.fs.path.join(gpa, &.{ root_abs, "proj" });
+    defer gpa.free(proj_dir);
+    const local_dir = try std.fs.path.join(gpa, &.{ root_abs, "local_weights" });
+    defer gpa.free(local_dir);
+
+    // 1. Second start with both model and tokenizer packs installed and NO serve.weight:
+    //    tokenizer pack is excluded from model auto-discovery, so the model auto-selects (no ModelChoiceNeeded)
+    //    and tokenizer_dir points to the companion tokenizer pack.
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
+            .project_dir = proj_dir,
+            .recipe_tokenizer = "Qwen4-35B-A3B-Tokenizer",
+            .picker = null,
+        }, &diag);
+        defer res.deinit(gpa);
+        try std.testing.expectEqualStrings("Qwen4-35B-A3B-NVFP4", res.package_name.?);
+        try std.testing.expectEqualStrings("Qwen4-35B-A3B-Tokenizer", res.tokenizer_package_name.?);
+        try std.testing.expect(std.mem.endsWith(u8, res.tokenizer_dir.?, "/.quickpack/weights/Qwen4-35B-A3B-Tokenizer"));
+    }
+
+    // 2. Explicit `--model <local_dir>` with serve.tokenizer unset leaves tokenizer_dir null (effective = model_dir).
+    {
+        var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
+            .project_dir = proj_dir,
+            .model_arg = local_dir,
+            .recipe_tokenizer = null,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expect(res.tokenizer_dir == null);
+        try std.testing.expectEqualStrings(local_dir, res.effectiveTokenizerDir());
+    }
+
+    // 3. Explicit `--model <local_dir>` with uninstalled serve.tokenizer fails closed off-TTY naming `qpk install --weight <tok>`,
+    //    prompts/installs tokenizer alone on TTY, and succeeds without it when `require_tokenizer = false`.
+    try tmp.dir.deleteTree(io, "proj/.quickpack/weights/Qwen4-35B-A3B-Tokenizer");
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .user,
+            .project_dir = proj_dir,
+            .model_arg = local_dir,
+            .recipe_tokenizer = "Qwen4-35B-A3B-Tokenizer",
+            .recipe_label = "cuda/sm120",
+            .picker = null,
+        }, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "`qpk install -g --weight Qwen4-35B-A3B-Tokenizer`") != null);
+    }
+    {
+        var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
+            .project_dir = proj_dir,
+            .model_arg = local_dir,
+            .recipe_tokenizer = "Qwen4-35B-A3B-Tokenizer",
+            .require_tokenizer = false,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqualStrings(local_dir, res.model_dir);
+        try std.testing.expect(res.tokenizer_dir == null);
+    }
+    {
+        const TokInstaller = struct {
+            var calls: usize = 0;
+            fn install(alloc: Allocator, io_in: std.Io, _: qpl.Scope, pdir: []const u8, wname: []const u8, _: ?[]const u8) anyerror!void {
+                calls += 1;
+                const wdir = try std.fs.path.join(alloc, &.{ pdir, ".quickpack/weights", wname });
+                defer alloc.free(wdir);
+                try std.Io.Dir.cwd().createDirPath(io_in, wdir);
+            }
+        };
+        TokInstaller.calls = 0;
+        var r_no = std.Io.Reader.fixed("n\n");
+        var aw_no: std.Io.Writer.Allocating = .init(gpa);
+        defer aw_no.deinit();
+        try std.testing.expectError(error.WeightInstallDeclined, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
+            .project_dir = proj_dir,
+            .model_arg = local_dir,
+            .recipe_tokenizer = "Qwen4-35B-A3B-Tokenizer",
+            .recipe_label = "cuda/sm120",
+            .picker = .{ .reader = &r_no, .writer = &aw_no.writer, .is_tty = true },
+            .install_weight_fn = TokInstaller.install,
+        }, null));
+        try std.testing.expectEqual(@as(usize, 0), TokInstaller.calls);
+
+        var r_yes = std.Io.Reader.fixed("y\n");
+        var aw_yes: std.Io.Writer.Allocating = .init(gpa);
+        defer aw_yes.deinit();
+        var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
+            .project_dir = proj_dir,
+            .model_arg = local_dir,
+            .recipe_tokenizer = "Qwen4-35B-A3B-Tokenizer",
+            .recipe_label = "cuda/sm120",
+            .picker = .{ .reader = &r_yes, .writer = &aw_yes.writer, .is_tty = true },
+            .install_weight_fn = TokInstaller.install,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), TokInstaller.calls);
+        try std.testing.expectEqualStrings(local_dir, res.model_dir);
+        try std.testing.expectEqualStrings("Qwen4-35B-A3B-Tokenizer", res.tokenizer_package_name.?);
+        try std.testing.expect(std.mem.endsWith(u8, res.tokenizer_dir.?, "/.quickpack/weights/Qwen4-35B-A3B-Tokenizer"));
+    }
+
+    // 4. Only tokenizer installed (model removed): tokenizer is excluded from model discovery AND optional-weight list.
+    try tmp.dir.deleteTree(io, "proj/.quickpack/weights/Qwen4-35B-A3B-NVFP4");
+    try tmp.dir.createDirPath(io, "proj/.quickpack/weights/Qwen4-35B-A3B-Tokenizer");
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .project,
+            .project_dir = proj_dir,
+            .recipe_tokenizer = "Qwen4-35B-A3B-Tokenizer",
+            .picker = null,
+        }, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "Qwen4-35B-A3B-NVFP4") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "Qwen4-35B-A3B-Tokenizer") == null);
+    }
+}
+
+test "serve.tokenizer: checkEngineOptions requires tokenizer_dir in schema and buildEffectiveOptionsJsonAlloc sets it once" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var apple10 = try makeApple10Profile(gpa, false);
+    defer apple10.deinit(gpa);
+
+    const tok_recipe =
+        \\recipe:
+        \\  schema: 2
+        \\target:
+        \\  vendor: apple
+        \\  os: macos
+        \\  arch: arm64
+        \\serve:
+        \\  tokenizer: Qwen4-35B-A3B-Tokenizer
+        \\  engine_options:
+        \\    draft_tokens: 4
+        \\
+    ;
+    var rset = try qd.loadRecipesWithBuffers(gpa, io, &.{
+        .{ .path = "recipes/metal/default.yaml", .bytes = tok_recipe },
+    }, &.{}, "serve", null);
+    defer rset.deinit(gpa);
+
+    var resolved = try qs.recipes.resolveServeConfig(gpa, .{
+        .device = &apple10,
+        .backend = "metal",
+        .set = &rset,
+    }, null);
+    defer resolved.deinit(gpa);
+
+    // 1. Engine schema missing `tokenizer_dir` fails closed before model/weight download.
+    {
+        const specs = [_]qe.OptionSpec{
+            .{ .name = "draft_tokens", .kind = .integer, .default_json = "0", .help = "Draft tokens" },
+        };
+        const json = try qe.formatOptionsSchemaJsonAlloc(gpa, &specs);
+        defer gpa.free(json);
+        var od: qe.OptionsDiagnostic = .{};
+        var schema = try qe.parseOptionsSchemaJson(gpa, json, &od);
+        defer schema.deinit();
+
+        var notes: std.Io.Writer.Allocating = .init(gpa);
+        defer notes.deinit();
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.InvalidEngineOptions, qs.recipes.checkEngineOptions(gpa, &schema, &resolved, &notes.writer, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "serve.tokenizer") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "tokenizer_dir") != null);
+    }
+
+    // 2. Engine schema declaring `tokenizer_dir` with wrong type (`integer`) fails closed.
+    {
+        const specs = [_]qe.OptionSpec{
+            .{ .name = "draft_tokens", .kind = .integer, .default_json = "0", .help = "Draft tokens" },
+            .{ .name = "tokenizer_dir", .kind = .integer, .default_json = "0", .help = "Wrong type" },
+        };
+        const json = try qe.formatOptionsSchemaJsonAlloc(gpa, &specs);
+        defer gpa.free(json);
+        var od: qe.OptionsDiagnostic = .{};
+        var schema = try qe.parseOptionsSchemaJson(gpa, json, &od);
+        defer schema.deinit();
+
+        var notes: std.Io.Writer.Allocating = .init(gpa);
+        defer notes.deinit();
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.InvalidEngineOptions, qs.recipes.checkEngineOptions(gpa, &schema, &resolved, &notes.writer, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "instead of path/string") != null);
+    }
+
+    // 3. Engine schema declaring `tokenizer_dir` as `.path` passes.
+    {
+        const specs = [_]qe.OptionSpec{
+            .{ .name = "draft_tokens", .kind = .integer, .default_json = "0", .help = "Draft tokens" },
+            .{ .name = "tokenizer_dir", .kind = .path, .default_json = "\"\"", .help = "Companion tokenizer directory" },
+        };
+        const json = try qe.formatOptionsSchemaJsonAlloc(gpa, &specs);
+        defer gpa.free(json);
+        var od: qe.OptionsDiagnostic = .{};
+        var schema = try qe.parseOptionsSchemaJson(gpa, json, &od);
+        defer schema.deinit();
+
+        var notes: std.Io.Writer.Allocating = .init(gpa);
+        defer notes.deinit();
+        var diag: qs.recipes.Diagnostic = .{};
+        try qs.recipes.checkEngineOptions(gpa, &schema, &resolved, &notes.writer, &diag);
+    }
+
+    // 4. buildEffectiveOptionsJsonAlloc leaves options untouched when tokenizer_dir is null,
+    //    and injects tokenizer_dir (and optional prompt_logits_dump) cleanly when set.
+    {
+        const untouched = try qs.recipes.buildEffectiveOptionsJsonAlloc(gpa, resolved.options_json, null, null);
+        defer gpa.free(untouched);
+        try std.testing.expectEqualStrings(resolved.options_json, untouched);
+
+        const with_tok = try qs.recipes.buildEffectiveOptionsJsonAlloc(gpa, resolved.options_json, "/packs/Qwen4-35B-A3B-Tokenizer", null);
+        defer gpa.free(with_tok);
+        const Parsed = struct { draft_tokens: i64, tokenizer_dir: []const u8 };
+        const p = try std.json.parseFromSlice(Parsed, gpa, with_tok, .{});
+        defer p.deinit();
+        try std.testing.expectEqual(@as(i64, 4), p.value.draft_tokens);
+        try std.testing.expectEqualStrings("/packs/Qwen4-35B-A3B-Tokenizer", p.value.tokenizer_dir);
+
+        const with_both = try qs.recipes.buildEffectiveOptionsJsonAlloc(gpa, "", "/packs/tok", "/tmp/logits.bin");
+        defer gpa.free(with_both);
+        const ParsedBoth = struct { tokenizer_dir: []const u8, prompt_logits_dump: []const u8 };
+        const pb = try std.json.parseFromSlice(ParsedBoth, gpa, with_both, .{});
+        defer pb.deinit();
+        try std.testing.expectEqualStrings("/packs/tok", pb.value.tokenizer_dir);
+        try std.testing.expectEqualStrings("/tmp/logits.bin", pb.value.prompt_logits_dump);
+    }
+}
