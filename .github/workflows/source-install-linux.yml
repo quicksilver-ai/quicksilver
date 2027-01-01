@@ -29,10 +29,76 @@ on:
         description: Version of the public qpk for ready_built
         default: 0.7.5
 
+      library_archives:
+        description: Only pack the libraries of packages_ref and test releases with these archives
+        type: boolean
+        default: false
+      new_qpk:
+        description: For library_archives, also test with the qpk of qpk_ref
+        type: boolean
+        default: false
+
 permissions:
   contents: read
 
 jobs:
+  library-archives:
+    if: inputs.library_archives
+    name: library archives, ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, target: linux-x86_64 }
+          - { runner: ubuntu-24.04-arm, target: linux-arm64 }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.packages_ref }}
+          path: packages-source
+          fetch-depth: 0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: inputs.new_qpk
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.qpk_ref }}
+          path: qpk-source
+      - name: Zig, and network namespaces without root
+        run: |
+          bash scripts/ci/install-zig.sh ${{ matrix.target }}
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Pack the libraries
+        working-directory: packages-source
+        run: |
+          bash -n scripts/package-library.sh
+          red=0
+          for name in quickdevice quickengine quickbatch quickdraft; do
+            bash scripts/package-library.sh --out-dir "$RUNNER_TEMP/archives" "$name" ${{ matrix.target }} || { echo "FAIL: $name is not packed"; red=1; }
+          done
+          ls -l "$RUNNER_TEMP/archives"
+          for file in "$RUNNER_TEMP"/archives/*.tar.gz; do echo "$file"; tar -tzf "$file"; done
+          exit "$red"
+      - name: Releases with these archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEW_QPK: ${{ inputs.new_qpk }}
+          VERSION: ${{ inputs.public_qpk }}
+        run: |
+          args=(--packages packages-source --archives "$RUNNER_TEMP/archives" --zig "$(command -v zig)" --old-qpk "$VERSION")
+          if [ "$NEW_QPK" = true ]; then args+=(--qpk-source qpk-source); fi
+          python3 scripts/test-qpk-library-archives.py "${args[@]}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: libraries-${{ matrix.target }}
+          path: ${{ runner.temp }}/archives
+
+
   ready-built:
     if: inputs.ready_built
     name: ready-built, ${{ matrix.target }}
@@ -129,7 +195,7 @@ jobs:
         run: python3 scripts/test-qpk-source-install.py --zig "$(command -v zig)" --qpk-version 0.7.4 --notes
 
   source-install:
-    if: ${{ !inputs.other_repository && !inputs.notes && !inputs.ready_built }}
+    if: ${{ !inputs.other_repository && !inputs.notes && !inputs.ready_built && !inputs.library_archives }}
     name: ${{ matrix.packages }} packages
     runs-on: ubuntu-24.04
     timeout-minutes: 90

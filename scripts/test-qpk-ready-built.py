@@ -39,19 +39,22 @@ def record(step, ok, note=""):
 
 
 class User:
-    def __init__(self, work, name, version):
+    """With the public qpk of this version, or with another one in the folder `path`. With `zig`, compilers work."""
+
+    def __init__(self, work, name, version="", path="", env=None, zig=""):
         self.name, self.mark = name, work / name / "compiler-was-called"
         home, traps, self.project = work / name / "home", work / name / "traps", work / name / "project"
         for folder in (home, traps, self.project):
             folder.mkdir(parents=True)
-        for tool in COMPILERS:
+        for tool in () if zig else COMPILERS:
             (traps / tool).write_text(f"#!/bin/sh\necho \"{tool} $*\" >> '{self.mark}'\nexit 99\n")
             (traps / tool).chmod(0o755)
+        folders = [os.path.dirname(zig) if zig else str(traps), str(path), f"{home}/.local/bin", "/usr/bin", "/bin"]
         self.env = {
             "HOME": str(home), "USER": "user", "SHELL": "/bin/bash", "LANG": "C.UTF-8", "GIT_TERMINAL_PROMPT": "0",
-            "PATH": f"{traps}:{home}/.local/bin:/usr/bin:/bin", "GH_TOKEN": os.environ.get("GH_TOKEN", ""),
+            "PATH": ":".join(filter(None, folders)), "GH_TOKEN": os.environ.get("GH_TOKEN", ""), **(env or {}),
         }
-        self.ready = self.check(f"curl -fsSL {INSTALLER} | sh -s -- --version {version}") and self.check("qpk --version")
+        self.ready = (not version or self.check(f"curl -fsSL {INSTALLER} | sh -s -- --version {version}")) and self.check("qpk --version")
 
     def run(self, command):
         print(f"{time.monotonic() - start:7.1f}s [{self.name}] $ {command}", flush=True)
@@ -115,8 +118,16 @@ def main():
             if second.ready and second.install("qpk install --frozen", package):
                 second.use(package)
     finally:
-        subprocess.run(["chmod", "-R", "u+rwX", str(work)], check=False, stderr=subprocess.DEVNULL)
-        shutil.rmtree(work, ignore_errors=True)
+        clean(work)
+    finish()
+
+
+def clean(work):
+    subprocess.run(["chmod", "-R", "u+rwX", str(work)], check=False, stderr=subprocess.DEVNULL)
+    shutil.rmtree(work, ignore_errors=True)
+
+
+def finish():
     for step in failed:
         print(f"FAIL {step}")
     print(f"RESULT {'FAIL' if failed else 'PASS'} {count} checks, {len(failed)} failed", flush=True)
