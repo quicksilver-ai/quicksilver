@@ -91,7 +91,7 @@ pub const rows = [_]Row{
         .added_by = "1644-pr12",
         .scope = &.{""},
         .except = &.{
-            .{ .path = "build.zig", .names = &.{"aot_hook_impl"}, .reason = "it wires the module" },
+            .{ .path = "src/build.zig", .names = &.{"aot_hook_impl"}, .reason = "it wires the module; everybody else calls setKernelCatalog" },
             .{ .path = "tools/package_deps_check.zig", .names = &.{"aot_hook_impl"}, .reason = "A5 lets src/aot_hook.zig import it (CORE_HOOKS)" },
         },
         .owners = &.{

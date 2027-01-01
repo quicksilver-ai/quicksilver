@@ -275,7 +275,8 @@ pub const rows = [_]Row{
         .added_by = "ENV-Z",
         .scope = &.{""},
         .except = &.{
-            .{ .path = "build.zig", .names = &.{"qsenv"}, .reason = "it creates the module" },
+            .{ .path = "build.zig", .names = &.{"qsenv"}, .reason = "it exports the module" },
+            .{ .path = "src/build.zig", .names = &.{"qsenv"}, .reason = "it gives the module to the core" },
             .{ .path = "tests/consumer/main.zig", .names = &.{"qsenv"}, .reason = root.Except.consumer_test },
         },
         .owners = &.{

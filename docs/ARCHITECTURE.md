@@ -88,6 +88,8 @@ Extension op plugins get opaque handles. `include/quicksilver_ext.h` states that
 
 #### Metal kernels are build outputs
 
+The core in `src/` is a package of its own, and it does not depend on the kernels. The build plugs the kernel catalog, `packages/quickgroup-catalog/`, into the core (`setKernelCatalog` in `src/build.zig`).
+
 On macOS, the build precompiles the Metal kernels ahead of time (AOT). `-Dprecompile-metal` defaults to `true` on macOS and `false` on other targets. Each standalone kernel file in a group's `kernels/` has a `.unit` sidecar file next to it. The sidecar declares the unit's id, backends, math modes and Metal language version. The build generates the static units from the sidecars (`scripts/metal_flatten.zig`) and fails if a kernel file has no sidecar. `packages/quickgroup-catalog/src/metal_units.zig` joins the static units and the generated fusion units into one list ([KERNEL-GROUPS.md](KERNEL-GROUPS.md#the-build-flow)). The precompiler and the runtime both read it. The build embeds the `.metallib` files in the binary, and the Metal backend prefers them to run-time compiles. A sidecar can also list `prewarm` modes. After the first Metal command buffer commits, one background thread builds the pipelines for those modes, so the first request does not wait for them (`packages/quickmlx/src/prewarm.zig`). `QS_NO_PREWARM=1` turns this off, and builds with `-Dprecompile-metal=false` never prewarm ([ENVIRONMENT.md](ENVIRONMENT.md)).
 
 <details>

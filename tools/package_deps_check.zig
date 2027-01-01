@@ -97,6 +97,13 @@ pub const CORE_HOOKS = [_]CoreHook{
     .{ .name = "aot_hook_impl", .file = "src/aot_hook.zig" },
 };
 
+fn isCoreHook(name: []const u8) bool {
+    for (CORE_HOOKS) |h| {
+        if (std.mem.eql(u8, h.name, name)) return true;
+    }
+    return false;
+}
+
 /// The core tests that use the shared helpers in `packages/qs_test_support`. Some helpers there import `quickmlx`, so a new test in
 /// `src/` does not get a row: move it to the package that it needs. The rows go when the helpers that need only the core are apart (#1644).
 pub const CORE_TEST_HELPERS = [_]CoreHook{
@@ -412,6 +419,8 @@ pub const ImportMap = struct {
             const acc = kv.value_ptr.*;
             // `units` keeps R4's group-local rule.
             if (std.mem.eql(u8, name, "units")) continue;
+            // The module of a core hook comes from the core or from the package above it; A5 checks who imports it.
+            if (isCoreHook(name)) continue;
 
             const distinct_targets: usize = acc.dirs.items.len +
                 @as(usize, if (acc.has_options) 1 else 0) +

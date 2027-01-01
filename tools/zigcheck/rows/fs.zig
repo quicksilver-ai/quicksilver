@@ -1606,6 +1606,7 @@ pub const rows = [_]Row{
                 .names = &.{ "std.Io.Dir", "std.Io.File", "std.c.getpid", "std.posix.Stat", "std.posix.system.fstat", "std.process.RunResult" },
                 .reason = root.Except.build_program,
             },
+            .{ .path = "src/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
             .{ .path = "tests/consumer/build.zig", .names = &.{"std.Build"}, .reason = root.Except.consumer_test },
         },
         .owners = &.{
