@@ -5374,6 +5374,26 @@ test "serve.tokenizer: parse, inheritance, override, empty-string clear, invalid
         try std.testing.expectError(error.InvalidServeValue, qs.recipes.parseServeBlock(gpa, bad_yaml, "", &diag));
         try std.testing.expect(diag.message().len > 0);
     }
+
+    // 5. Setting `tokenizer_dir` directly in `serve.engine_options` or `--engine-options` is refused
+    //    so `quickserve` remains the single owner via `serve.tokenizer`.
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(
+            error.InvalidEngineOptions,
+            qs.recipes.parseServeBlock(gpa, "serve:\n  engine_options:\n    tokenizer_dir: /other\n", "", &diag),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "serve.tokenizer") != null);
+
+        var rdiag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.InvalidEngineOptions, qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+            .flags = .{ .engine_options_json = "{\"tokenizer_dir\":\"/other\"}" },
+        }, &rdiag));
+        try std.testing.expect(std.mem.indexOf(u8, rdiag.message(), "serve.tokenizer") != null);
+    }
 }
 
 test "serve.tokenizer: combined weight + tokenizer offer, single TTY prompt, chained command, and fail-closed preflight" {

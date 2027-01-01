@@ -618,6 +618,12 @@ pub fn main(init: std.process.Init) !void {
                         std.process.exit(1);
                     };
                     try stderr_writer.interface.flush();
+                } else if (resolved.tokenizer) |tok_name| {
+                    std.debug.print(
+                        "qsrv: recipe sets serve.tokenizer ('{s}'), but engine '{s}' does not declare an options schema with 'tokenizer_dir' (update the engine or omit serve.tokenizer)\n",
+                        .{ tok_name, lib_p },
+                    );
+                    std.process.exit(1);
                 }
             }
             const t_after_options = diag_clock.nowNs(io);

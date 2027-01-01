@@ -674,6 +674,10 @@ pub fn parseServeBlock(
                 if (diag) |d| d.set("serve.engine_options option 'cuda_rms_threads' is not supported", .{});
                 return error.InvalidEngineOptions;
             }
+            if (eo_map.get("tokenizer_dir") != null) {
+                if (diag) |d| d.set("serve.engine_options option 'tokenizer_dir' is managed by serve.tokenizer; set serve.tokenizer instead", .{});
+                return error.InvalidEngineOptions;
+            }
             const jval = try yamlNodeToJsonValue(aa, n, recipe_path, diag);
             out.engine_options_json = try std.json.Stringify.valueAlloc(allocator, jval, .{});
         }
@@ -762,7 +766,7 @@ pub fn mergeEngineOptionStringAlloc(
     try w.writeByte('}');
     const overlay = aw.written();
     const base = if (base_options_json.len > 0) base_options_json else "{}";
-    return mergeJsonObjectsAlloc(allocator, base, overlay, null);
+    return mergeJsonObjectsAlloc(allocator, base, overlay, true, null);
 }
 
 /// Build the effective `Open.options_json` passed to the engine by layering host-owned
@@ -790,10 +794,24 @@ pub fn buildEffectiveOptionsJsonAlloc(
     return current;
 }
 
+test "error-path: buildEffectiveOptionsJsonAlloc" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator) !void {
+            const out = try buildEffectiveOptionsJsonAlloc(a, "{\"draft_tokens\":4}", "/packs/tok", "/tmp/logits.bin");
+            defer a.free(out);
+            try std.testing.expect(std.mem.indexOf(u8, out, "\"tokenizer_dir\":\"/packs/tok\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, out, "\"prompt_logits_dump\":\"/tmp/logits.bin\"") != null);
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
+}
+
 fn mergeJsonObjectsAlloc(
     allocator: Allocator,
     base_json: []const u8,
     overlay_json: []const u8,
+    allow_host_managed: bool,
     diag: ?*Diagnostic,
 ) ServeError![]u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -842,6 +860,10 @@ fn mergeJsonObjectsAlloc(
         while (it.next()) |kv| {
             if (std.mem.eql(u8, kv.key_ptr.*, "cuda_rms_threads")) {
                 if (diag) |d| d.set("engine_options option 'cuda_rms_threads' is not supported", .{});
+                return error.InvalidEngineOptions;
+            }
+            if (!allow_host_managed and std.mem.eql(u8, kv.key_ptr.*, "tokenizer_dir")) {
+                if (diag) |d| d.set("engine_options option 'tokenizer_dir' is managed by serve.tokenizer; set serve.tokenizer instead", .{});
                 return error.InvalidEngineOptions;
             }
             try merged.put(aa, kv.key_ptr.*, kv.value_ptr.*);
@@ -1342,7 +1364,7 @@ pub fn resolveServeConfig(
             tokenizer_src = "default";
         }
         if (ov.engine_options_json) |eo| {
-            const next = try mergeJsonObjectsAlloc(allocator, opt_json, eo, diag);
+            const next = try mergeJsonObjectsAlloc(allocator, opt_json, eo, false, diag);
             allocator.free(opt_json);
             opt_json = next;
             try recordOptionKeys(allocator, &opt_key_traces, eo, r.name);
@@ -1409,7 +1431,7 @@ pub fn resolveServeConfig(
         mb_val = device_ceiling_mb;
     }
     if (input.flags.engine_options_json) |eo| {
-        const next = try mergeJsonObjectsAlloc(allocator, opt_json, eo, diag);
+        const next = try mergeJsonObjectsAlloc(allocator, opt_json, eo, false, diag);
         allocator.free(opt_json);
         opt_json = next;
         try recordOptionKeys(allocator, &opt_key_traces, eo, "flag");
@@ -2660,7 +2682,6 @@ fn findDeclaredRecipeTokenizer(
             meta,
             opts.endpoint orelse "active",
         });
-        decl.deinit(allocator);
         return error.ModelPackMissing;
     }
     return decl;
@@ -3935,4 +3956,92 @@ fn resolveProjectModelCore(
         .package_name = name_copy,
         .from_qpk = true,
     };
+}
+
+test "error-path: resolveProjectModel" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj");
+    try tmp.dir.createDirPath(io, "local_weights");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/quickpack.yaml",
+        .data =
+        \\package:
+        \\  name: ep-tok
+        \\  version: 0.1.0
+        \\weights:
+        \\  w-pack:
+        \\    source: hf://org/w-pack@1111111111111111111111111111111111111111
+        \\    optional: true
+        \\    endpoints: [cuda]
+        \\    size: 20 GiB
+        \\  tok-pack:
+        \\    source: hf://org/tok-pack@2222222222222222222222222222222222222222
+        \\    optional: true
+        \\    size: 12 MiB
+        \\
+        ,
+    });
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_abs);
+    const proj_dir = try std.fs.path.join(gpa, &.{ root_abs, "proj" });
+    defer gpa.free(proj_dir);
+    const local_dir = try std.fs.path.join(gpa, &.{ root_abs, "local_weights" });
+    defer gpa.free(local_dir);
+    const tok_dir_path = try std.fs.path.join(gpa, &.{ proj_dir, ".quickpack/weights/tok-pack" });
+    defer gpa.free(tok_dir_path);
+
+    const Installer = struct {
+        var target_dir: []const u8 = "";
+        fn install(_: Allocator, io_in: std.Io, _: qpl.Scope, _: []const u8, _: []const u8, _: ?[]const u8) anyerror!void {
+            try std.Io.Dir.cwd().createDirPath(io_in, target_dir);
+        }
+    };
+    Installer.target_dir = tok_dir_path;
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, pdir: []const u8, ldir: []const u8, tdir: []const u8) !void {
+            defer std.Io.Dir.cwd().deleteTree(std.testing.io, tdir) catch {};
+            var diag: Diagnostic = .{};
+            // 1. Off-TTY combined weight + tokenizer refusal path.
+            if (resolveProjectModel(a, std.testing.io, .{
+                .scope = .project,
+                .project_dir = pdir,
+                .recipe_weight = "w-pack",
+                .recipe_tokenizer = "tok-pack",
+                .recipe_label = "cuda/sm120",
+                .endpoint = "cuda",
+                .picker = null,
+            }, &diag)) |res_val| {
+                var res = res_val;
+                res.deinit(a);
+                return error.TestUnexpectedResult;
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.ModelPackMissing => {},
+                else => return err,
+            }
+
+            // 2. TTY tokenizer-only install path via attachRecipeTokenizer + installAndResolvePack.
+            var r = std.Io.Reader.fixed("y\n");
+            var out_buf: [2048]u8 = undefined;
+            var w = std.Io.Writer.fixed(&out_buf);
+            var res = try resolveProjectModel(a, std.testing.io, .{
+                .scope = .project,
+                .project_dir = pdir,
+                .model_arg = ldir,
+                .recipe_tokenizer = "tok-pack",
+                .recipe_label = "cuda/sm120",
+                .picker = .{ .reader = &r, .writer = &w, .is_tty = true },
+                .install_weight_fn = Installer.install,
+            }, &diag);
+            defer res.deinit(a);
+            try std.testing.expectEqualStrings("tok-pack", res.tokenizer_package_name.?);
+        }
+    }.body, .{ proj_dir, local_dir, tok_dir_path });
+    try std.testing.expect(runs >= 2);
 }
