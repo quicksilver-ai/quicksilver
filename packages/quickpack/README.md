@@ -35,8 +35,7 @@ Check the install:
 
 ```sh
 qpk --version
-quickdevice init     # writes ~/.quickdevice/device.yaml
-quickdevice probe
+quickdevice probe    # shows what is detected on this computer
 ```
 
 Then `qpk install qsrv` installs the ready-built, signed [`qsrv`](../quickserve/README.md). It needs qpk 0.7.0 or newer.

@@ -8,6 +8,7 @@
 pub const profile = @import("profile.zig");
 pub const yaml = @import("yaml.zig");
 pub const probe = @import("probe.zig");
+pub const device_file = @import("device_file.zig");
 pub const devmatch = @import("devmatch.zig");
 pub const matcher = @import("matcher.zig");
 pub const resolve = @import("resolve.zig");
@@ -66,7 +67,6 @@ pub const parseOverlayYaml = yaml.parseOverlayYaml;
 pub const mergeDeclared = yaml.mergeDeclared;
 pub const mergeDeclaredYaml = yaml.mergeDeclaredYaml;
 pub const serializeYaml = yaml.serializeYaml;
-pub const serializeProjectOverlayTemplate = yaml.serializeProjectOverlayTemplate;
 pub const toJson = yaml.toJson;
 
 pub const project_overlay_name = probe.project_overlay_name;
@@ -147,6 +147,7 @@ test {
     _ = profile;
     _ = yaml;
     _ = probe;
+    _ = device_file;
     _ = devmatch;
     _ = matcher;
     _ = resolve;
