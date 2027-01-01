@@ -1,7 +1,7 @@
 .{
     .name = .mlx_stock_metal,
     .version = "0.1.0",
-    .fingerprint = 0x5b1d3c7e9a2f4681,
+    .fingerprint = 0x5626194cf236a976,
     .minimum_zig_version = "0.17.1",
     .paths = .{
         "NOTICE",
