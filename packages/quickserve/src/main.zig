@@ -247,6 +247,7 @@ pub fn main(init: std.process.Init) !void {
                     .defaults_json = show_args.defaults,
                 },
                 .picker = null,
+                .no_engine_package = backend_res.is_builtin_engine and !show_args.engine_set,
             }, &rdiag) catch |err| {
                 std.debug.print("qsrv: recipe resolution failed ({s}): {s}\n", .{ @errorName(err), rdiag.message() });
                 std.process.exit(1);
@@ -573,6 +574,7 @@ pub fn main(init: std.process.Init) !void {
                     .defaults_json = parsed.defaults,
                 },
                 .picker = picker_io,
+                .no_engine_package = backend_res.is_builtin_engine and !parsed.engine_set,
             }, &rdiag) catch |err| {
                 if (err == error.EndOfStream) {
                     std.debug.print("qsrv: {s}\n", .{rdiag.message()});

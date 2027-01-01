@@ -956,6 +956,8 @@ pub const ResolveServeInput = struct {
     env_memory_budget_mb: ?u64 = null,
     flags: FlagOverrides = .{},
     picker: ?PickerIo = null,
+    /// No `--engine` was given and no engine package was found, so the built-in engine serves.
+    no_engine_package: bool = false,
 };
 
 fn effectiveChainWeight(aa: Allocator, set: *const qd.RecipeSet, chain: []const usize) ?[]const u8 {
@@ -1198,7 +1200,9 @@ pub fn resolveServeConfig(
         },
         error.VariantNotFound => {
             if (diag) |d| {
-                if (all_variants.len == 0) {
+                if (all_variants.len == 0 and input.no_engine_package) {
+                    d.set("variant '{s}' not found: no engine package was found in this folder or in your packages; start qsrv in the folder of the project that has the engine package, or pass --engine <name or library path>", .{effective_variant orelse ""});
+                } else if (all_variants.len == 0) {
                     d.set("variant '{s}' not found (no variants available for this device)", .{effective_variant orelse ""});
                 } else {
                     var aw: std.Io.Writer.Allocating = .init(allocator);
