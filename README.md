@@ -11,6 +11,20 @@ Quicksilver is a multi-backend GPU compute runtime for large language model (LLM
 
 Start with the [roadmap](docs/EPIC.md). [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) describes the code on main: the runtime layers, the [backend status](docs/ARCHITECTURE.md#backend-status), the C ABI, the packages and the build commands. [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) lists the environment variables. [docs/DESIGN.md](docs/DESIGN.md) records the original design of 2026-12-14 and its reasons; it does not describe main today. The [Qwen4 port](docs/QWEN4-PORT.md) covers the Qwen4 plugin and its Metal-only fallback policy.
 
+## Serve Qwen4
+
+On a Mac with an M5-family chip and macOS 27.2 or newer, these commands install `qpk`, the server `qsrv` and the Qwen4 engine for your user, and start the server:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh
+sh install-qpk.sh
+qpk install -g qsrv
+qpk install -g qwen4
+qsrv qwen4
+```
+
+`qsrv` 0.1.3 first lists the serving recipes: press Enter to take the one for your Mac. At the first start, it then offers the largest Qwen4 weight pack that fits the memory of your Mac: answer `y`, and it downloads the pack from Hugging Face. The [quickpack README](packages/quickpack/README.md#install) explains the first two commands, and the [quickserve README](packages/quickserve/README.md#with-a-real-model) the last three.
+
 ## Quickstart (`qpk`, `quickdevice`, and `qsrv`)
 
 To install the released `qpk` and `quickdevice`, see [Install](packages/quickpack/README.md#install) in the quickpack README. Then `qpk install qsrv` installs the ready-built, signed `qsrv`. It needs qpk 0.7.0 or newer.
