@@ -148,18 +148,23 @@ flowchart LR
 
 ### Builds need your approval
 
-A package can contain a build command, and that command can do anything that you can do on your computer. So `qpk` runs it only after you approved it. On a terminal, `qpk install` shows the commands of all packages and asks once, before the first build. A package without a build command is not in the question. In a script `qpk install` stops. This is the output for a package `my-kernel` that has a build command. [QUICKPACK-AUTHORING.md](../../docs/QUICKPACK-AUTHORING.md) shows how to write one:
+A package can contain a build command, and that command can do anything that you can do on your computer. So `qpk` runs it only after you approved it. On a terminal, `qpk install` shows the commands of all packages and asks once, before the first build. A package without a build command is not in the question. In a script `qpk install` stops and prints the same list. This is the output for a package `my-kernel` that has a build command, with the checksums shortened to `...`. [QUICKPACK-AUTHORING.md](../../docs/QUICKPACK-AUTHORING.md) shows how to write one:
 
 ```sh
 $ qpk install
-qpk: unapproved build for my-kernel. Run interactively on a TTY or run `qpk approve my-kernel` with the same target.
+qpk: first-time build for 'my-kernel' (target metal/macos/arm64)
+  source:  ...
+  command: zig cc -shared -o libmy-kernel.dylib my-kernel.c
+  permit:  ...
+qpk: unapproved build for my-kernel
+qpk: run interactively on a TTY, or run `qpk approve` with the same target
 qpk install: a package wants to run a build command that you have not approved
-  If no line above says what to do: run `qpk approve <name>`; but read the command first
+  If no line above says what to do: run `qpk approve`; but read the commands first
 error: BuildApprovalRequired
 
-$ qpk approve my-kernel
-qpk: my-kernel build zig cc -shared -o libmy-kernel.dylib my-kernel.c (b6466cf39d9bcd1567fffde02d5c2590d31e5068d836491aabc571eeb8a5d0ec)
-qpk: approved my-kernel. No builds executed or packages activated.
+$ qpk approve
+qpk: my-kernel build zig cc -shared -o libmy-kernel.dylib my-kernel.c (...)
+qpk: approved the builds above. No builds executed or packages activated.
 
 $ qpk install
 qpk: done (2 package(s) installed, wrote quickpack.lock)
