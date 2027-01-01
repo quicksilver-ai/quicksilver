@@ -1,7 +1,6 @@
 package:
   name: quickgroup-common
   version: 0.1.0
-  standalone: false
   kind: lib
   license: Apache-2.0
   language: zig

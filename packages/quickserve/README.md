@@ -22,10 +22,11 @@ First [install `qpk`](../quickpack/README.md#install) 0.7.0 or newer. Then insta
 
 ```sh
 qpk install qsrv
+. "$HOME/.local/bin/qpk-env"
 qsrv --help
 ```
 
-The release runs on macOS (Apple silicon) and Linux (x86-64 and arm64), and you do not need Zig for it. `qpk` checks the signature and the archive before it unpacks anything. Outside a project, it links the commands `qsrv` and `qslv` into `~/.local/bin`. They are two names for the same program.
+The release runs on macOS (Apple silicon) and Linux (x86-64 and arm64), and you do not need Zig for it. `qpk` checks the signature and the archive before it unpacks anything. Outside a project, it links the commands `qsrv` and `qslv` into `~/.local/bin`. They are two names for the same program. The second command puts `~/.local/bin` on `PATH` in this terminal, if it is not there yet; new terminals have it already. In fish, run `source "$HOME/.local/bin/qpk-env.fish"` instead.
 
 A `qpk` built from `main` can also download the source of one commit into your project, and you build it there. For this you need that `qpk`, Zig 0.17.1 and a project that `qpk init` made. Replace `<commit>` with a full commit of the branch `main` that is not older than this page. `qpk` also downloads the tokenizer code. It does not run the build for you.
 
@@ -91,11 +92,12 @@ Install an engine for your user with [`qpk`](../quickpack/README.md), then start
 
 ```sh
 qpk install -g qsrv
+. "$HOME/.local/bin/qpk-env"
 qpk install -g qwen4
 qsrv qwen4
 ```
 
-This needs `qpk` 0.7.3, `qsrv` 0.1.3 and `qwen4` 0.2.0 or newer. `qwen4` 0.2.0 does not start with an older `qsrv`, so install `qsrv` first, as shown. If you already have an older `qsrv`, run `qpk update -g qsrv` first. If you have `qwen4` 0.1.x, `qpk update` stays below 0.2.0, so run `qpk add -g github:quicksilver-ai/qwen4@^0.2.0` once. `qpk install -g qwen4` installs the signed, ready-built engine. `qsrv qwen4` starts it with the recipe for your computer. On a terminal, `qsrv` 0.1.3 first lists the serving recipes of the engine, at every start. Press Enter to take the first one, which is the recipe for your computer.
+This needs `qpk` 0.7.3, `qsrv` 0.1.3 and `qwen4` 0.2.0 or newer. `qwen4` 0.2.0 does not start with an older `qsrv`, so install `qsrv` first, as shown. If you already have an older `qsrv`, run `qpk update -g qsrv` first. If you have `qwen4` 0.1.x, `qpk update` stays below 0.2.0, so run `qpk add -g github:quicksilver-ai/qwen4@^0.2.0` once. The second command puts `~/.local/bin`, where `qpk` links `qsrv`, on `PATH` in this terminal. `qpk install -g qwen4` installs the signed, ready-built engine. `qsrv qwen4` starts it with the recipe for your computer. On a terminal, `qsrv` 0.1.3 first lists the serving recipes of the engine, at every start. Press Enter to take the first one, which is the recipe for your computer.
 
 The engine names its weight packs, from the largest to the smallest. If none of them is installed, `qsrv` offers the first one that fits the memory of your computer, with its size. If you answer `y`, it runs `qpk install -g --weight <pack>` and then starts. Without a terminal, it prints that command and stops. If no pack fits, it stops and says how much memory the smallest pack needs. The next start finds the pack and does not ask for it again. To use another pack, pass `--model <pack>`. The [qwen4 README](https://github.com/quicksilver-ai/qwen4#get-a-model-pack) describes the packs.
 
