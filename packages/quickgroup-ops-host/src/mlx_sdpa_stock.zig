@@ -772,6 +772,16 @@ pub const PlanOpts = struct {
     is_gpu_stream: bool = true,
 };
 
+pub const FullNaxPad96Params = struct {
+    pad_to: u32 = 96,
+    bq: u32 = 64,
+    bk: u32 = 32,
+    wm: u32 = 4,
+    wn: u32 = 1,
+};
+
+pub const FULL_NAX_PAD96_PARAMS: FullNaxPad96Params = .{};
+
 pub const StockSdpaPlan = union(enum) {
     refuse_force_fused: []const u8,
     /// Intended: Stock MLX's own `ScaledDotProductAttention::use_fallback` selected unfused attention.
@@ -788,7 +798,7 @@ pub const StockSdpaPlan = union(enum) {
         use_gqa_p1: bool,
     },
     full_nax: FullNaxParams,
-    full_nax_pad96,
+    full_nax_pad96: FullNaxPad96Params,
     full_steel: FullSteelParams,
     /// Fail-closed: Stock MLX chose a kernel that is not available; caller must fail naming it.
     unavailable: StockSdpaChoice,
@@ -924,7 +934,7 @@ pub fn plan(
     if ((shape.D == 72 or shape.D == 80) and !opts.output_logsumexp and nax and
         (shape.dtype == .float16 or shape.dtype == .bfloat16) and pad_default)
     {
-        return if (shape.D == shape.V_D) .full_nax_pad96 else .{ .unavailable = .full_nax_pad96 };
+        return if (shape.D == shape.V_D) .{ .full_nax_pad96 = FULL_NAX_PAD96_PARAMS } else .{ .unavailable = .full_nax_pad96 };
     }
 
     if (!is_float_dt or (opts.is_causal and !opts.has_arr_mask and shape.qL > shape.kL)) {
@@ -971,16 +981,17 @@ pub fn scratchForSplit(B: u32, HQ: u32, SQ: u32, blocks: u32, D: u32) Error![3]S
 /// `[2] = v_pad [B, HKV, SK, 96]`, `[3] = o_pad [B, HQ, SQ, 96]`.
 pub fn scratchForPad96(dt: types.DType, B: u32, HQ: u32, HKV: u32, SQ: u32, SK: u32) Error![4]ScratchSpec {
     if (dt != .bfloat16 and dt != .float16) return Error.InvalidDType;
+    const pad_i32: i32 = @intCast(FULL_NAX_PAD96_PARAMS.pad_to);
     const b_i32 = std.math.cast(i32, B) orelse return Error.InvalidShape;
     const hq_i32 = std.math.cast(i32, HQ) orelse return Error.InvalidShape;
     const hkv_i32 = std.math.cast(i32, HKV) orelse return Error.InvalidShape;
     const sq_i32 = std.math.cast(i32, SQ) orelse return Error.InvalidShape;
     const sk_i32 = std.math.cast(i32, SK) orelse return Error.InvalidShape;
     return .{
-        .{ .dims = .{ b_i32, hq_i32, sq_i32, 96, 0 }, .ndim = 4, .dtype = dt },
-        .{ .dims = .{ b_i32, hkv_i32, sk_i32, 96, 0 }, .ndim = 4, .dtype = dt },
-        .{ .dims = .{ b_i32, hkv_i32, sk_i32, 96, 0 }, .ndim = 4, .dtype = dt },
-        .{ .dims = .{ b_i32, hq_i32, sq_i32, 96, 0 }, .ndim = 4, .dtype = dt },
+        .{ .dims = .{ b_i32, hq_i32, sq_i32, pad_i32, 0 }, .ndim = 4, .dtype = dt },
+        .{ .dims = .{ b_i32, hkv_i32, sk_i32, pad_i32, 0 }, .ndim = 4, .dtype = dt },
+        .{ .dims = .{ b_i32, hkv_i32, sk_i32, pad_i32, 0 }, .ndim = 4, .dtype = dt },
+        .{ .dims = .{ b_i32, hq_i32, sq_i32, pad_i32, 0 }, .ndim = 4, .dtype = dt },
     };
 }
 
@@ -2642,7 +2653,25 @@ pub fn dispatchFullPad96(
     window_size: i32,
     caller: MathCaller,
 ) Error!void {
+    return dispatchFullPad96WithParams(dev, cache, enc, q, k, v, o, scale, pad96_scratch, window_size, FULL_NAX_PAD96_PARAMS, caller);
+}
+
+fn dispatchFullPad96WithParams(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    o: Tensor,
+    scale: f32,
+    pad96_scratch: [4]Tensor,
+    window_size: i32,
+    p96: FullNaxPad96Params,
+    caller: MathCaller,
+) Error!void {
     if (dev.vt.kind != .metal or !dev.info.supportsNax()) return Error.UnsupportedOperation;
+    if (p96.pad_to != FULL_NAX_PAD96_PARAMS.pad_to) return Error.InvalidShape;
     if (window_size == 0 or window_size < -1) return Error.InvalidShape;
     if (q.dtype != .bfloat16 and q.dtype != .float16) return Error.InvalidDType;
     if (k.dtype != q.dtype or v.dtype != q.dtype or o.dtype != q.dtype) return Error.InvalidDType;
@@ -2700,34 +2729,36 @@ pub fn dispatchFullPad96(
 
     if (B == 0 or SQ == 0 or SK == 0) return;
 
+    const pad_i64: i64 = @intCast(p96.pad_to);
+
     // 1. Zero-fill q_pad, k_pad, v_pad (0x0000 is exact +0.0 for both bf16 and f16).
-    try ops.fillBf16(dev, cache, enc, try reinterpretAsContigBf16(q_pad), 0.0);
-    try ops.fillBf16(dev, cache, enc, try reinterpretAsContigBf16(k_pad), 0.0);
-    try ops.fillBf16(dev, cache, enc, try reinterpretAsContigBf16(v_pad), 0.0);
+    try ops.fillBf16WithCaller(dev, cache, enc, try reinterpretAsContigBf16(q_pad), 0.0, caller);
+    try ops.fillBf16WithCaller(dev, cache, enc, try reinterpretAsContigBf16(k_pad), 0.0, caller);
+    try ops.fillBf16WithCaller(dev, cache, enc, try reinterpretAsContigBf16(v_pad), 0.0, caller);
     if (enc.recorder == null) enc.memoryBarrierBuffers();
 
     // 2. Place q, k, v into [..., 0..D) of q_pad, k_pad, v_pad.
-    try ops.placeLastDimU16(dev, cache, enc, q, q_pad);
-    try ops.placeLastDimU16(dev, cache, enc, k, k_pad);
-    try ops.placeLastDimU16(dev, cache, enc, v, v_pad);
+    try ops.placeLastDimU16WithCaller(dev, cache, enc, q, q_pad, caller);
+    try ops.placeLastDimU16WithCaller(dev, cache, enc, k, k_pad, caller);
+    try ops.placeLastDimU16WithCaller(dev, cache, enc, v, v_pad, caller);
     if (enc.recorder == null) enc.memoryBarrierBuffers();
 
-    // 3. Run Stock MLX NAX Flash Attention at D=96 with original `scale = 1/sqrt(D)`.
+    // 3. Run Stock MLX NAX Flash Attention at D=pad_to with original `scale = 1/sqrt(D)`.
     var o_pad_sdpa = o_pad;
     if (o_transposed) {
-        o_pad_sdpa.strides[0] = @as(i64, HQ) * @as(i64, SQ) * 96;
-        o_pad_sdpa.strides[1] = 96;
-        o_pad_sdpa.strides[2] = @as(i64, HQ) * 96;
+        o_pad_sdpa.strides[0] = @as(i64, HQ) * @as(i64, SQ) * pad_i64;
+        o_pad_sdpa.strides[1] = pad_i64;
+        o_pad_sdpa.strides[2] = @as(i64, HQ) * pad_i64;
         o_pad_sdpa.strides[3] = 1;
     }
-    try dispatchFull(dev, cache, enc, q_pad, k_pad, v_pad, null, .{ 0, 0, 0 }, null, o_pad_sdpa, scale, false, window_size, true, 64, 32, 4, 1, caller);
+    try dispatchFull(dev, cache, enc, q_pad, k_pad, v_pad, null, .{ 0, 0, 0 }, null, o_pad_sdpa, scale, false, window_size, true, p96.bq, p96.bk, p96.wm, p96.wn, caller);
     if (enc.recorder == null) enc.memoryBarrierBuffers();
 
     // 4. Slice [..., 0..D) of o_pad into o (identical 2D row layout for both contiguous and head-inner transposed o).
     const total_rows = @as(u64, B) * @as(u64, HQ) * @as(u64, SQ);
-    const o_pad_2d = try view2dRows(o_pad, total_rows, D, 96);
+    const o_pad_2d = try view2dRows(o_pad, total_rows, D, pad_i64);
     const o_2d = try view2dRows(o, total_rows, D, @as(i64, D));
-    try ops.copyStrided(dev, cache, enc, o_pad_2d, o_2d);
+    try ops.copyStridedWithCaller(dev, cache, enc, o_pad_2d, o_2d, caller);
 }
 
 /// Single fused Metal dispatcher for any plan returned by `plan(...)` (`#1302`).
@@ -2751,13 +2782,13 @@ pub fn dispatchFused(
     if (dev.vt.kind != .metal) return Error.UnsupportedOperation;
     switch (p) {
         .refuse_force_fused, .unfused, .full_blocked_d512, .unavailable => return Error.UnsupportedOperation,
-        .full_nax_pad96 => {
+        .full_nax_pad96 => |p96| {
             if (opts.is_causal or opts.mask != null or opts.sinks != null) return Error.UnsupportedOperation;
             const q_pad = opts.pad96_scratch[0] orelse return Error.InvalidShape;
             const k_pad = opts.pad96_scratch[1] orelse return Error.InvalidShape;
             const v_pad = opts.pad96_scratch[2] orelse return Error.InvalidShape;
             const o_pad = opts.pad96_scratch[3] orelse return Error.InvalidShape;
-            return dispatchFullPad96(dev, cache, enc, q, k, v, o, scale, .{ q_pad, k_pad, v_pad, o_pad }, opts.window_size, opts.caller);
+            return dispatchFullPad96WithParams(dev, cache, enc, q, k, v, o, scale, .{ q_pad, k_pad, v_pad, o_pad }, opts.window_size, p96, opts.caller);
         },
         .vector_1pass => |v1| {
             if (q.ndim != 4 or v.ndim != 4 or q.shape[3] <= 0 or v.shape[3] <= 0) return Error.InvalidShape;
