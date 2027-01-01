@@ -338,7 +338,13 @@ Some packages of Quicksilver have a short name, for example `qsrv` in `qpk insta
 
 ## Errors and limits
 
-When a command fails, the last line is `error: <Name>`. The lines above it say what failed and what helps.
+When a command stops with an error, the last line is `error: <Name>`. The lines above it say what failed and what helps. These cases print no `error:` line and give only an exit code:
+
+- `qpk scan` exits with 2 if it finds a HIGH finding, and with 1 if it cannot scan a path. `qpk licenses` exits with 2 if a check fails. The lines above list the findings or the failed check.
+- `qpk resolve` exits with 1 if the dependency name is not valid or no entrypoint matches the endpoint. The line above says which.
+- `qpk run` and `qpk build` exit with the code of the command that they started.
+- `qpk config get` prints nothing and exits with 1 if the key has no value.
+- `qpk` exits with 2 if an environment variable has a value that it does not accept. The message names the variable.
 
 | Error | What to do |
 | --- | --- |
