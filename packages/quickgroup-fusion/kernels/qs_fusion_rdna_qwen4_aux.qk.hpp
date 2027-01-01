@@ -170,7 +170,8 @@ QS_FUNC QS_FORCEINLINE float qs_aux_llama_rope_rotate_neox_f32(qs_u32 pos, qs_u3
 }
 
 
-// Exact bits of exp2f(-((float)i / 64.0f) * log2f(1e7)) for i = 0..63 (matches MLX 0.33.0 RoPE).
+// Exact bits of Apple Silicon exp2(-((float)i / 64.0f) * log2f(1e7)) for i = 0..63
+// (matches MLX 0.33.0 RoPE; 25 entries are +1 ULP vs IEEE-754 exp2f).
 #if defined(__METAL_VERSION__)
 QS_UNUSED constant qs_u32 qs_aux_mlx_rope_freq_bits_d128[64] = {
 #elif defined(__CUDACC_RTC__)
@@ -180,22 +181,22 @@ QS_UNUSED __attribute__((constant)) static const qs_u32 qs_aux_mlx_rope_freq_bit
 #else
 QS_UNUSED static constexpr qs_u32 qs_aux_mlx_rope_freq_bits_d128[64] = {
 #endif
-    0x3f800000u, 0x3f470165u, 0x3f1ab32bu, 0x3ef0843cu,
+    0x3f800000u, 0x3f470165u, 0x3f1ab32bu, 0x3ef0843du,
     0x3ebaf81bu, 0x3e9157e2u, 0x3e61f836u, 0x3e2fa92du,
-    0x3e088d77u, 0x3dd44d6du, 0x3da50958u, 0x3d804b2au,
+    0x3e088d78u, 0x3dd44d6du, 0x3da50958u, 0x3d804b2au,
     0x3d47763fu, 0x3d1b0e03u, 0x3cf11177u, 0x3cbb65e6u,
-    0x3c91ad3au, 0x3c627ce4u, 0x3c301053u, 0x3c08dda5u,
-    0x3bd4ca17u, 0x3ba56a3fu, 0x3b80967fu, 0x3b47eb63u,
-    0x3b1b690cu, 0x3af19f05u, 0x3abbd3f0u, 0x3a9202c1u,
-    0x3a6301e3u, 0x3a3077b6u, 0x3a092e06u, 0x39d54706u,
-    0x39a5cb61u, 0x3980e201u, 0x394860bfu, 0x391bc44eu,
-    0x38f22ce7u, 0x38bc423cu, 0x3892587eu, 0x38638730u,
-    0x3830df56u, 0x38097e8eu, 0x37d5c443u, 0x37a62cbcu,
-    0x37812db0u, 0x3748d669u, 0x371c1fcdu, 0x36f2bb1cu,
-    0x36bcb0c0u, 0x3692ae74u, 0x36640ccbu, 0x3631472au,
-    0x3609cf51u, 0x35d641c9u, 0x35a68e49u, 0x3581798au,
-    0x35494c58u, 0x351c7b6cu, 0x34f349a5u, 0x34bd1f8du,
-    0x34930496u, 0x346492b5u, 0x3431af44u, 0x340a203du
+    0x3c91ad3au, 0x3c627ce4u, 0x3c301054u, 0x3c08dda5u,
+    0x3bd4ca17u, 0x3ba56a40u, 0x3b809680u, 0x3b47eb64u,
+    0x3b1b690cu, 0x3af19f06u, 0x3abbd3f1u, 0x3a9202c2u,
+    0x3a6301e3u, 0x3a3077b6u, 0x3a092e07u, 0x39d54706u,
+    0x39a5cb62u, 0x3980e202u, 0x394860c0u, 0x391bc44fu,
+    0x38f22ce7u, 0x38bc423cu, 0x3892587fu, 0x38638730u,
+    0x3830df56u, 0x38097e8eu, 0x37d5c443u, 0x37a62cbdu,
+    0x37812db0u, 0x3748d66au, 0x371c1fcdu, 0x36f2bb1du,
+    0x36bcb0c0u, 0x3692ae75u, 0x36640ccbu, 0x3631472bu,
+    0x3609cf51u, 0x35d641cau, 0x35a68e4au, 0x3581798bu,
+    0x35494c59u, 0x351c7b6du, 0x34f349a5u, 0x34bd1f8du,
+    0x34930497u, 0x346492b5u, 0x3431af44u, 0x340a203du
 };
 
 template <qs_u32 ROPE_DIM>
