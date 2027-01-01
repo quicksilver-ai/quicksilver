@@ -9,6 +9,7 @@ All cases run, also after a failure. Usage: test-qpk-generation.py <path-to-qpk>
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import sys
@@ -850,6 +851,11 @@ def program_from_source(p: Project) -> None:
 
 def compiled_program_from_source(p: Project) -> None:
     """A build may make the native programs of `bin:`, and no other native file. The running qpk is the program here."""
+    if sys.platform == "linux":
+        # The program must fit the target, so the target is this machine and not the Mac of the other cases.
+        arm = platform.machine() == "aarch64"
+        p.env.update(QPK_DEVICE="nvidia-gb10" if arm else "nvidia-rtx-3090",
+                     QPK_TARGET_OS="linux", QPK_TARGET_ARCH="arm64" if arm else "x86_64")
     dep = p.depend("dep")
     manifest = dep / "quickpack.yaml"
     plain = manifest.read_text() + "bin:\n  tool: out/tool\n"
