@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 package:
   name: qsenv
-  version: 0.1.1
+  version: 0.1.2
   kind: lib
   license: Apache-2.0
   description: "Zig library that reads and checks the environment variables of the Quicksilver programs"
