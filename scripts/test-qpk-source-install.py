@@ -176,6 +176,7 @@ def main():
     parser.add_argument("--qpk-version")
     parser.add_argument("--qpk-source", type=os.path.abspath)
     parser.add_argument("--packages", type=os.path.abspath)
+    parser.add_argument("--notes", action="store_true", help="only the four commands of the notes of qpk 0.7.4, in an empty folder")
     args = parser.parse_args()
     if bool(args.qpk_source) != bool(args.packages) or bool(args.packages) == bool(args.qpk_version):
         parser.error("give --qpk-version, or --qpk-source and --packages")
@@ -199,7 +200,12 @@ def main():
         return user, (args.packages or user.check(install)) and ok and user.check("qpk --version")
 
     first, ok = new_user("first")
-    if ok and all(first.check(c) for c in ("qpk init", "qpk add --no-install qsrv", "qpk lock --from-source")):
+    if args.notes:
+        if ok and all(first.check(c) for c in ("qpk add --no-install qsrv", "qpk lock --from-source", "qpk approve", "qpk install")):
+            check_lock(first.project / "quickpack.lock")
+            first.check("qpk verify")
+            first.program_runs()
+    elif ok and all(first.check(c) for c in ("qpk init", "qpk add --no-install qsrv", "qpk lock --from-source")):
         check_lock(first.project / "quickpack.lock")
         if first.install():
             first.check("qpk verify")

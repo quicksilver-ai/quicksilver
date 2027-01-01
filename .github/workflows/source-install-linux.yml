@@ -17,6 +17,10 @@ on:
         description: Only run scripts/test-qpk-other-repository.py of qpk_ref, on both Linux hosts of a release
         type: boolean
         default: false
+      notes:
+        description: Only type the four commands of the notes against the public releases, on both Linux hosts
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -64,8 +68,32 @@ jobs:
         if: ${{ !cancelled() }}
         run: cat "$RUNNER_TEMP/zig-calls.log"
 
+  notes:
+    if: inputs.notes
+    name: the commands of the notes, ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, target: linux-x86_64 }
+          - { runner: ubuntu-24.04-arm, target: linux-arm64 }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Zig, and network namespaces without root
+        run: |
+          bash scripts/ci/install-zig.sh ${{ matrix.target }}
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Type the four commands in an empty folder
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/test-qpk-source-install.py --zig "$(command -v zig)" --qpk-version 0.7.4 --notes
+
   source-install:
-    if: ${{ !inputs.other_repository }}
+    if: ${{ !inputs.other_repository && !inputs.notes }}
     name: ${{ matrix.packages }} packages
     runs-on: ubuntu-24.04
     timeout-minutes: 90
