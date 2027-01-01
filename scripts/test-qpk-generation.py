@@ -649,7 +649,7 @@ class Monorepo:
 
 
 MID_BUILD = "cat ../base/data > marker"
-TOP_BUILD = "cat ../../mid/marker ../../base/data > marker"
+TOP_BUILD = "cat ../mid/marker ../base/data > marker"
 
 
 def three_levels(p: Project) -> Monorepo:
@@ -664,7 +664,7 @@ def three_levels(p: Project) -> Monorepo:
 
 
 def build_finds_what_it_needs(p: Project) -> None:
-    """A build runs after those of its dependencies, and finds them where they are in the repository."""
+    """A build runs after those of its dependencies, and finds them beside itself, as in the project."""
     three_levels(p)
     p.install_built("mid", "top")
     assert p.file("mid", "marker").read_text() == "v1\n"
@@ -779,12 +779,12 @@ def approval_of_the_project_and_weights(p: Project) -> None:
 
 
 def build_with_another_repository(p: Project) -> None:
-    """A package from another repository lies in .quickpack/ at the top of the build folder."""
+    """A package from another repository lies beside the package too."""
     other = commit_on_github(p, p.package("other"), "other")
     repo = Monorepo(p)
     repo.package("packages/nested/top", "  other:\n" + other)
     repo.release("packages/nested/top")
-    repo.depend("packages/nested/top", "cat ../../../.quickpack/libs/other/data > marker")
+    repo.depend("packages/nested/top", "cat ../other/data > marker")
     p.install_built("top")
     assert p.file("top", "marker").read_text() == "v1\n"
 
@@ -814,16 +814,15 @@ def builds_in_a_circle(p: Project) -> None:
 
 
 def nested_packages_in_one_build(p: Project) -> None:
+    """Two packages lie side by side in a build, also if one holds the other in their repository."""
     repo = Monorepo(p)
     repo.package("packages/in")
     repo.package("packages/in/side")
     repo.package("packages/top", repo.need("packages/in") + repo.need("packages/in/side"))
     repo.release("packages/in", "packages/in/side", "packages/top")
-    repo.depend("packages/top", BUILD)
-    p.ok("approve", "top")
-    r = p.run("install")
-    assert r.returncode != 0 and "one of these folders holds the other" in r.stderr, r.stderr[-400:]
-    assert not p.file("top", "data").exists(), "a failed install left files"
+    repo.depend("packages/top", "cat ../in/data ../side/data > marker")
+    p.install_built("top")
+    assert p.file("top", "marker").read_text() == "v1\nv1\n"
 
 
 def program_from_source(p: Project) -> None:

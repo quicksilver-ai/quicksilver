@@ -6694,7 +6694,7 @@ pub const PendingBuilds = struct {
 };
 
 /// Puts the package at `own_place` and every input at its place into the empty folder `root`, as they
-/// lie in their repository. Two packages at one place, or one inside another, are refused.
+/// lie in a project. Two packages at one place, or one inside another, are refused.
 pub fn layOutBuild(allocator: Allocator, root: []const u8, name: []const u8, tree: []const u8, own_place: []const u8, inputs: []const BuildInput) FetchError!void {
     for (inputs, 0..) |*input, i| {
         const clash: ?[]const u8 = if (own_place.len > 0 and (isSameOrInside(own_place, input.place) or isSameOrInside(input.place, own_place)))
@@ -6703,7 +6703,10 @@ pub fn layOutBuild(allocator: Allocator, root: []const u8, name: []const u8, tre
             if (isSameOrInside(other.place, input.place) or isSameOrInside(input.place, other.place)) break other.place;
         } else null;
         if (clash) |place| {
-            std.debug.print("qpk: cannot build '{s}': it needs one package in '{s}' and one in '{s}', and one of these folders holds the other\n", .{ name, place, input.place });
+            if (std.mem.eql(u8, place, input.place))
+                std.debug.print("qpk: cannot build '{s}': it needs two different packages with the name '{s}', and both would lie in '{s}'\n", .{ name, std.fs.path.basename(place), place })
+            else
+                std.debug.print("qpk: cannot build '{s}': it needs one package in '{s}' and one in '{s}', and one of these folders holds the other\n", .{ name, place, input.place });
             return FetchError.DuplicateDependency;
         }
     }
@@ -9123,14 +9126,18 @@ const GraphResolver = struct {
         build: PackageBuild = undefined,
         machine: approval.Machine = .{},
 
-        /// Where the package lies in the build folder of `user`.
-        fn placeFor(self: *const BuildNode, a: Allocator, user: *const manifest.LockEntry) FetchError![]const u8 {
+        /// Where the package lies in the build folder of every user: where a project has it.
+        fn place(self: *const BuildNode, a: Allocator) FetchError![]const u8 {
+            return store.lockInstallPath(a, self.entry.kind, manifest.packageBaseName(self.entry.name));
+        }
+
+        /// Where the package lies in its own build folder. One from a folder of its repository lies beside
+        /// the others, as in a project, so `../<name>` is right in both. One at the top of its repository
+        /// has them below itself, as when its author builds it.
+        fn ownPlace(self: *const BuildNode, a: Allocator) FetchError![]const u8 {
             const e = self.entry;
-            const from_git = e.source == .github or e.source == .git;
-            if (from_git and e.source == user.source and std.ascii.eqlIgnoreCase(e.resolved, user.resolved)) {
-                if (e.subdir) |sub| return manifest.normalizeRelativeSubdir(sub) orelse FetchError.InvalidSubdir;
-            }
-            return store.lockInstallPath(a, e.kind, manifest.packageBaseName(e.name));
+            if (self.inputs.len == 0 or e.subdir == null or (e.source != .github and e.source != .git)) return "";
+            return self.place(a);
         }
     };
 
@@ -9237,7 +9244,7 @@ const GraphResolver = struct {
                 const inputs = try a.alloc(BuildInput, needs.len);
                 for (needs, inputs) |i, *input| {
                     const key = nodes[i].key orelse continue :next;
-                    const place = try nodes[i].placeFor(a, node.entry);
+                    const place = try nodes[i].place(a);
                     input.* = .{ .place = place, .tree = nodes[i].tree, .key = key };
                 }
                 std.mem.sort(BuildInput, inputs, {}, BuildInput.lessThan);
@@ -9280,15 +9287,10 @@ const GraphResolver = struct {
             try requirePermits(a, self.io, &self.options, builds);
         }
         for (order.items) |node| {
-            const own_place = if (node.inputs.len == 0) "" else try ownPlace(node.entry);
+            const own_place = try node.ownPlace(a);
             try runPackageBuild(self.allocator, self.io, &node.build, self.active_endpoint, &self.options, node.key.?, &node.machine, own_place, node.inputs);
         }
         return true;
-    }
-
-    fn ownPlace(e: *const manifest.LockEntry) FetchError![]const u8 {
-        if (e.source != .github and e.source != .git) return "";
-        return manifest.normalizeRelativeSubdir(e.subdir orelse return "") orelse FetchError.InvalidSubdir;
     }
 
     /// What stands for a package without a pending build in the keys of the builds that use it.

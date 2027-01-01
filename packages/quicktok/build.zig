@@ -17,10 +17,12 @@ const NOT_INSTALLED_MSG = "mlx_serve_text is not installed; run `qpk install` in
 
 pub const VERIFIED_LOCK_STAMP = ".verified.lock";
 const STAGED_LIB_SUFFIX = ".quickpack/libs/mlx_serve_text";
-/// Where `qpk` puts the tokenizer code in the folder in which it builds the packages of this repository.
+/// Where `qpk` puts the tokenizer code, in a project and in the folder in which it builds: beside this package.
 /// The layout belongs to `layOutBuild` in `packages/quickpack/src/fetcher.zig`.
 /// A build inside `packages/<name>` of a checkout sets `-Dquicktok-mlx-serve-dir` to the copy of `fetch-adapter.sh`.
-pub const INSTALLED_DIR = "../../.quickpack/libs/mlx_serve_text";
+pub const INSTALLED_DIR = "../mlx_serve_text";
+/// Where qpk 0.7.4 and 0.7.5 put it when they build `qsrv` from source. `createMlxServeTextModule` looks here last.
+const OLDER_INSTALLED_DIR = "../../.quickpack/libs/mlx_serve_text";
 
 pub const AdapterExport = struct {
     name: []const u8,
@@ -60,7 +62,7 @@ const ADAPTER_ENTRY_SOURCE = blk: {
 /// missing or out of date.
 pub fn createMlxServeTextModule(
     b: *std.Build,
-    dir_path: []const u8,
+    asked_dir: []const u8,
     lock_path: []const u8,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
@@ -95,6 +97,9 @@ pub fn createMlxServeTextModule(
         }
     };
 
+    const is_installed = std.mem.eql(u8, asked_dir, INSTALLED_DIR);
+    const dir_path = if (is_installed and !Helpers.fileExists(b, INSTALLED_DIR ++ "/" ++ ADAPTER_EXPORTS[0].rel_path) and
+        Helpers.fileExists(b, OLDER_INSTALLED_DIR ++ "/" ++ ADAPTER_EXPORTS[0].rel_path)) OLDER_INSTALLED_DIR else asked_dir;
     const sentinel = std.fs.path.join(b.allocator, &.{ dir_path, ADAPTER_EXPORTS[0].rel_path }) catch {
         b.graph.poisonCache();
         if (out_err) |e| e.* = MISSING_ADAPTER_MSG;
@@ -102,7 +107,7 @@ pub fn createMlxServeTextModule(
     };
     if (!Helpers.fileExists(b, sentinel)) {
         b.graph.poisonCache();
-        if (out_err) |e| e.* = if (std.mem.eql(u8, dir_path, INSTALLED_DIR)) NOT_INSTALLED_MSG else MISSING_ADAPTER_MSG;
+        if (out_err) |e| e.* = if (is_installed) NOT_INSTALLED_MSG else MISSING_ADAPTER_MSG;
         return null;
     }
 
@@ -122,7 +127,7 @@ pub fn createMlxServeTextModule(
 
     const trimmed_dir = std.mem.trimEnd(u8, dir_path, "/\\");
     // In an installed tree the lock of the user has checked the files, and there is no stamp.
-    if (!std.mem.eql(u8, dir_path, INSTALLED_DIR) and std.mem.endsWith(u8, trimmed_dir, STAGED_LIB_SUFFIX)) {
+    if (!is_installed and std.mem.endsWith(u8, trimmed_dir, STAGED_LIB_SUFFIX)) {
         const prefix_raw = trimmed_dir[0 .. trimmed_dir.len - STAGED_LIB_SUFFIX.len];
         const staging_dir = std.mem.trimEnd(u8, prefix_raw, "/\\");
         const stamp_path = if (staging_dir.len == 0)
