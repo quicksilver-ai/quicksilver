@@ -951,10 +951,10 @@ manifest_of() {
     fi
   } > "$R_ONE/$1/quickpack.yaml"
 }
-A=packages/pkg-a B=packages/backends/pkg-b C=packages/pkg-c
+A=packages/pkg-a B=packages/pkg-b C=packages/pkg-c D=packages/backends/pkg-d
 zig_lib "$C" pkg-c 0.3.1 'pub const number: u32 = 40;'
-zig_lib "$B" pkg-b 0.2.0 'pub const number: u32 = @import("pkg-c").number + 1;' pkg-c ../../pkg-c
-zig_lib "$A" pkg-a 0.1.0 'export fn answer() u32 { return @import("pkg-b").number + 1; }' pkg-b ../backends/pkg-b
+zig_lib "$B" pkg-b 0.2.0 'pub const number: u32 = @import("pkg-c").number + 1;' pkg-c ../pkg-c
+zig_lib "$A" pkg-a 0.1.0 'export fn answer() u32 { return @import("pkg-b").number + 1; }' pkg-b ../pkg-b
 cp "$R_ONE/LICENSE" "$R_ONE/$C/LICENSE"
 manifest_of "$C" pkg-c 0.3.1 ""
 manifest_of "$B" pkg-b 0.2.0 "" pkg-c "$C" "^0.3.0"
@@ -986,6 +986,13 @@ manifest_of "$B" pkg-b 0.2.0 "" pkg-c "$C" "^0.3.0"
 manifest_of "$C" pkg-c 0.3.1 $'  publish: false\n'
 git_f "$R_ONE" add -A && git_f "$R_ONE" commit -qm "not public"
 expect_validation_refused "T16d a neighbour with publish: false is refused" "$R_ONE" "pkg-b: 'pkg-b' needs 'pkg-c', but '$C/quickpack.yaml' has publish: false"
+
+# In a user's project every package lies beside the others, so the path to a neighbour must be ../<its name>.
+manifest_of "$C" pkg-c 0.3.1 ""
+zig_lib "$D" pkg-d 0.1.0 'pub const number: u32 = @import("pkg-c").number;' pkg-c ../../pkg-c
+manifest_of "$D" pkg-d 0.1.0 "" pkg-c "$C" "^0.3.0"
+git_f "$R_ONE" add -A && git_f "$R_ONE" commit -qm "another depth"
+expect_validation_refused "T16e a path to a neighbour that only works in the repository is refused" "$R_ONE" "write ../pkg-c in build.zig.zon"
 
 # T17 (#1291): a package outside packages/ is published only when --folder names its folder. The root here is a
 # package too, and there is no packages/, so its tag has no name in it.

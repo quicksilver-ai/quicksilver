@@ -781,6 +781,8 @@ pub const Neighbours = struct {
     repo: ?[]const u8,
     /// Folder of the package in the repository.
     pkg_rel: []const u8,
+    /// `package.kind`. It decides the folder of the package in a project.
+    kind: manifest.DepKind = .lib,
     deps: []const manifest.DepSpec,
 
     fn isOwn(self: *const Neighbours, dep: *const manifest.DepSpec) bool {
@@ -825,24 +827,63 @@ pub const Neighbours = struct {
         m.deps.items.len = kept;
     }
 
-    /// True if `literal`, in a file in folder `dir_rel` of the package, is the folder where a build finds
-    /// a dependency. A package of this repository keeps its place there, and only build.zig.zon may name it.
-    /// Every other one lies in `.quickpack/` at the top; it may have no build.zig, so build.zig may name it too.
+    /// True if `literal`, in a file in folder `dir_rel` of the package, is the folder of a dependency in a
+    /// project, which is also where every build of qpk has it. For a package of this repository it must be
+    /// right here too, and only build.zig.zon may name it. Every other one may have no build.zig, so build.zig
+    /// may name it. For those, the place at the top of the repository is allowed as well: qpk 0.7.4 and 0.7.5
+    /// put them there.
     fn holds(self: *const Neighbours, allocator: Allocator, dir_rel: []const u8, literal: []const u8, in_zon: bool) Allocator.Error!bool {
-        const dir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ self.pkg_rel, dir_rel });
-        defer allocator.free(dir);
-        const resolved = (try resolveRelativeInsideArchiveAlloc(allocator, dir, literal)) orelse return false;
-        defer allocator.free(resolved);
+        const here = try resolveFrom(allocator, self.pkg_rel, dir_rel, literal);
+        defer if (here) |path| allocator.free(path);
+        const in_project = try self.resolveInProject(allocator, dir_rel, literal);
+        defer if (in_project) |path| allocator.free(path);
         for (self.deps) |*dep| {
-            if (self.isOwn(dep)) {
-                if (in_zon and std.mem.eql(u8, self.folderOf(dep) orelse continue, resolved)) return true;
-                continue;
-            }
             const installed = try store.lockInstallPath(allocator, dep.kind, dep.name);
             defer allocator.free(installed);
-            if (std.mem.eql(u8, installed, resolved)) return true;
+            const right_in_project = eqlOptional(in_project, installed);
+            if (!self.isOwn(dep)) {
+                if (right_in_project or eqlOptional(here, installed)) return true;
+            } else if (in_zon and right_in_project and eqlOptional(here, self.folderOf(dep) orelse continue)) return true;
         }
         return false;
+    }
+
+    fn resolveInProject(self: *const Neighbours, allocator: Allocator, dir_rel: []const u8, literal: []const u8) Allocator.Error!?[]u8 {
+        // A package at the top of its repository has the others below itself.
+        if (self.pkg_rel.len == 0 or std.mem.eql(u8, self.pkg_rel, ".")) return null;
+        const place = try store.lockInstallPath(allocator, self.kind, std.fs.path.basename(self.pkg_rel));
+        defer allocator.free(place);
+        return resolveFrom(allocator, place, dir_rel, literal);
+    }
+
+    fn resolveFrom(allocator: Allocator, top: []const u8, dir_rel: []const u8, literal: []const u8) Allocator.Error!?[]u8 {
+        const dir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ top, dir_rel });
+        defer allocator.free(dir);
+        return resolveRelativeInsideArchiveAlloc(allocator, dir, literal);
+    }
+
+    fn eqlOptional(path: ?[]const u8, want: []const u8) bool {
+        return std.mem.eql(u8, path orelse return false, want);
+    }
+
+    /// If `literal` leads to a dependency in this repository and nowhere in a project, says what is right in both.
+    fn explain(self: *const Neighbours, allocator: Allocator, pkg_name: []const u8, dir_rel: []const u8, literal: []const u8) Allocator.Error!void {
+        const here = (try resolveFrom(allocator, self.pkg_rel, dir_rel, literal)) orelse return;
+        defer allocator.free(here);
+        for (self.deps) |*dep| {
+            if (!self.isOwn(dep) or !eqlOptional(here, self.folderOf(dep) orelse continue)) continue;
+            const installed = try store.lockInstallPath(allocator, dep.kind, dep.name);
+            defer allocator.free(installed);
+            const in_project = try self.resolveInProject(allocator, dir_rel, literal);
+            defer if (in_project) |path| allocator.free(path);
+            // The path is right, but not in build.zig.
+            if (eqlOptional(in_project, installed)) return;
+            std.debug.print(
+                "qpk publish: {s}: a user's project has '{s}' in another place, so this path works only in your repository. Put both packages side by side, each in a folder with its name in quickpack.yaml and with the same kind:, and write ../{s} in build.zig.zon\n",
+                .{ pkg_name, dep.name, dep.name },
+            );
+            return;
+        }
     }
 };
 
@@ -852,6 +893,8 @@ pub const CommitDep = struct {
     version: []const u8,
     tag: []const u8,
     folder: []const u8,
+    /// Where a project, and every build of qpk, has it.
+    place: []const u8,
     /// It names a package that is not taken from the commit, so its own lock counts too.
     needs_lock: bool = false,
     /// False with `publish: false`. It then has no release, so `version` and `tag` are empty.
@@ -901,7 +944,8 @@ pub fn readCommitDeps(
                 if (std.mem.eql(u8, item.folder, folder)) break item;
             } else null;
             const found = known orelse blk: {
-                const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ folder, manifest.MANIFEST_FILE });
+                const place = try store.lockInstallPath(a, dep.kind, dep.name);
+                const path =try std.fmt.allocPrint(a, "{s}/{s}", .{ folder, manifest.MANIFEST_FILE });
                 const text = (try fsopen.readOptional(a, commit_fd, path, .{
                     .source = .project,
                     .max_bytes = 4 * 1024 * 1024,
@@ -912,7 +956,7 @@ pub fn readCommitDeps(
                 const m = try a.create(manifest.Manifest);
                 m.* = try manifest.Manifest.parseFromYaml(a, text);
                 if (!m.publishable) {
-                    const internal: CommitDep = .{ .name = m.name, .version = "", .tag = "", .folder = try a.dupe(u8, folder), .published = false };
+                    const internal: CommitDep = .{ .name = m.name, .version = "", .tag = "", .folder = try a.dupe(u8, folder), .place = place, .published = false };
                     try items.append(a, internal);
                     try deps_of.append(a, m.deps.items);
                     break :blk internal;
@@ -924,7 +968,7 @@ pub fn readCommitDeps(
                 };
                 const version = try parsed.formatAlloc(a);
                 const tag = try semver.formatPublishTagAlloc(a, m.name, m.tag_prefix, version, true);
-                const added: CommitDep = .{ .name = m.name, .version = version, .tag = tag, .folder = try a.dupe(u8, folder) };
+                const added: CommitDep = .{ .name = m.name, .version = version, .tag = tag, .folder = try a.dupe(u8, folder), .place = place };
                 try items.append(a, added);
                 try deps_of.append(a, m.deps.items);
                 break :blk added;
@@ -1107,6 +1151,7 @@ fn checkZigFileForEscapingPaths(
                 if (neighbours) |n| if (hasParentEscapeSegment(decoded) and try n.holds(allocator, "", decoded, is_zon)) continue;
                 if (hasParentEscapeSegment(decoded) or (is_zon and isAbsolutePath(decoded))) {
                     std.debug.print("qpk publish: {s}: {s} contains path escaping package directory ('{s}')\n", .{ pkg_name, file_name, decoded });
+                    if (neighbours) |n| try n.explain(allocator, pkg_name, "", decoded);
                     return error.NotStandalone;
                 }
             },
@@ -1236,6 +1281,7 @@ fn checkArchiveRelativeLiteral(
     if (neighbours) |n| if (try n.holds(allocator, file_dir_rel, literal, is_zon)) return;
     const resolved = (try resolveRelativeInsideArchiveAlloc(allocator, file_dir_rel, literal)) orelse {
         std.debug.print("qpk publish: {s}: {s} contains path escaping source archive ('{s}')\n", .{ pkg_name, file_rel, literal });
+        if (neighbours) |n| try n.explain(allocator, pkg_name, file_dir_rel, literal);
         return error.NotStandalone;
     };
     defer allocator.free(resolved);
@@ -1458,6 +1504,7 @@ test "a package may name the folder of a dependency, and no other path outside (
     const Case = struct {
         yaml: []const u8 = own,
         pkg_rel: []const u8 = "packages/pkg",
+        kind: manifest.DepKind = .lib,
         repo: ?[]const u8 = repo,
         path: []const u8 = "../sib",
         /// The path is in build.zig, not in build.zig.zon.
@@ -1467,7 +1514,10 @@ test "a package may name the folder of a dependency, and no other path outside (
     for ([_]Case{
         .{ .ok = true },
         .{ .path = "../sib/", .ok = true },
-        .{ .pkg_rel = "packages/groups/pkg", .path = "../../sib", .ok = true },
+        // Right here, but not in a project: another depth, another kind, another name.
+        .{ .pkg_rel = "packages/groups/pkg", .path = "../../sib" },
+        .{ .kind = .kernel },
+        .{ .yaml = head ++ "libs:\n  other:\n    source: github\n    repo: Acme/Mono\n    subdir: packages/sib\n    version: \"^0.1.0\"\n" },
         // Another package, a part of the dependency, a folder above it, another depth.
         .{ .path = "../other" },
         .{ .path = "../sib/src" },
@@ -1475,13 +1525,18 @@ test "a package may name the folder of a dependency, and no other path outside (
         .{ .path = "../../../sib" },
         .{ .pkg_rel = "packages/groups/pkg", .path = "../sib" },
         .{ .in_build = true },
-        .{ .repo = "acme/fork" },
-        .{ .repo = null },
         .{ .yaml = head },
         // qpk does not install the folder as it is.
         .{ .yaml = own ++ "    files:\n      - packages/sib/src\n" },
         .{ .yaml = own ++ "    patches:\n      - fix.patch\n" },
-        // A dependency from another repository lies in `.quickpack/`, for both build files.
+        // A dependency from another repository lies beside the package in a project, for both build files.
+        .{ .repo = "acme/fork", .ok = true },
+        .{ .repo = null, .ok = true },
+        .{ .repo = "acme/fork", .in_build = true, .ok = true },
+        .{ .repo = "acme/fork", .pkg_rel = "packages/groups/pkg", .in_build = true, .ok = true },
+        .{ .repo = "acme/fork", .kind = .kernel, .in_build = true },
+        .{ .repo = "acme/fork", .kind = .kernel, .path = "../../libs/sib", .in_build = true, .ok = true },
+        // An older qpk has it at the top of the repository.
         .{ .repo = "acme/fork", .path = installed, .ok = true },
         .{ .repo = "acme/fork", .path = installed, .in_build = true, .ok = true },
         .{ .repo = "acme/fork", .path = installed ++ "/src", .in_build = true },
@@ -1496,7 +1551,7 @@ test "a package may name the folder of a dependency, and no other path outside (
         try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = if (case.in_build) ".{}\n" else text });
         var m = try manifest.Manifest.parseFromYaml(gpa, case.yaml);
         defer m.deinit();
-        const neighbours: Neighbours = .{ .repo = case.repo, .pkg_rel = case.pkg_rel, .deps = m.deps.items };
+        const neighbours: Neighbours = .{ .repo = case.repo, .pkg_rel = case.pkg_rel, .kind = case.kind, .deps = m.deps.items };
         const folder = validateStandalonePackage(gpa, dir.fd, &m, &neighbours);
         const archive = validateStandaloneArchive(gpa, dir.fd, "pkg", &neighbours);
         if (case.ok) {

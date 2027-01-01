@@ -36,7 +36,6 @@ MODULES = {
 # with this message: remove the row when it is repaired.
 BROKEN = {
     "quicksilver-core": "no module named 'quickdevice'",
-    "quicktok": 'unable to find module "quicktok"',
     "quickgroup-common": 'failed to open ".quickpack/qs_nonfinite"',
 }
 SECTIONS = {"lib": "libs", "kernel": "kernels"}

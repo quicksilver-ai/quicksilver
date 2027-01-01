@@ -3318,7 +3318,7 @@ test "error-path: formatReleaseJsonAlloc, formatSha256SumsAlloc, parseSha256Sums
             try std.testing.expect(std.mem.indexOf(u8, j, "\"dependencies\"") == null);
 
             var with_dep = p;
-            with_dep.commit_deps = &.{.{ .name = "near", .version = "0.2.0", .tag = "near-v0.2.0", .folder = "packages/near" }};
+            with_dep.commit_deps = &.{.{ .name = "near", .version = "0.2.0", .tag = "near-v0.2.0", .folder = "packages/near", .place = ".quickpack/libs/near" }};
             with_dep.dep_commits = &.{"fedcba9876543210fedcba9876543210fedcba98"};
             const jd = try formatReleaseJsonAlloc(alloc, with_dep, "demo-0.1.0-source.tar.gz", as_slice);
             defer alloc.free(jd);
