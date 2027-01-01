@@ -74,7 +74,7 @@ pub const Machine = struct {
             if (value) |v| try out.putFmt(a, name, "{s}", .{v});
         }
         for (user.git.items) |setting| {
-            // qpk's git hardening comes last in the build environment, so the user's value never reaches a build.
+            // qpk's git hardening comes after these in the build environment, so the user's value never decides a build.
             if (isHardenedGitSetting(setting.key)) continue;
             const clean = try tools.cleanGitSettingAlloc(a, setting);
             defer clean.deinit(a);

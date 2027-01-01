@@ -154,6 +154,9 @@ def run_tool(problem, cmd, check=True, **options):
             signal.pthread_sigmask(signal.SIG_UNBLOCK, handlers)
         res = subprocess.CompletedProcess(cmd, running.returncode, out, err)
     except FileNotFoundError:
+        if os.path.exists(cmd[0]):
+            # The file is there, so what is missing is the program loader that it names (musl without glibc).
+            raise SystemExit(f'install-qpk.sh: {problem}: {name} cannot start: the program loader that it needs is missing') from None
         raise SystemExit(f'install-qpk.sh: {problem}: {name} was not found') from None
     except OSError as exc:
         raise SystemExit(f'install-qpk.sh: {problem}: cannot start {name} ({exc.strerror or exc})') from None

@@ -1581,8 +1581,8 @@ fn printAbsoluteLinks(allocator: Allocator, dir_fd: fsopen.Fd, rel_prefix: []con
         const target = fsopen.readLinkAt(allocator, dir_fd, ent.name) catch |err| return hashMapFsErr(err);
         defer allocator.free(target);
         if (target.len == 0 or target[0] == '/') std.debug.print(
-            "qpk: [HIGH] {s} (symlink-detected): the build of '{s}' left a link to '{s}'; a package may keep only links with a relative target inside it\n",
-            .{ child_rel, dep_name, target },
+            "qpk: [HIGH] {f} (symlink-detected): the build of '{s}' left a link to '{f}'; a package may keep only links with a relative target inside it\n",
+            .{ manifest.ScreenText{ .text = child_rel }, dep_name, manifest.ScreenText{ .text = target } },
         );
     }
 }
@@ -7947,12 +7947,10 @@ const GraphResolver = struct {
         if (isMultiSlotKind(dep.kind) and !self.snapshot.isLegacy() and !(self.options.allow_update and self.update_filter.len == 0)) {
             if (self.snapshot.findEntry(dep.name)) |snap_holder| {
                 if (snap_holder.slotKey()) |holder_key| {
-                    if (!std.mem.eql(u8, &holder_key, &slot_key)) {
+                    // A name too long for a suffix takes the plain name: if the old version is still needed, its
+                    // requester meets the refusal of a second version.
+                    if (!std.mem.eql(u8, &holder_key, &slot_key) and dep.name.len <= manifest.MAX_SUFFIXED_BASE_NAME_LEN) {
                         // Yield plain name to the lock's existing holder so partial and full runs agree (M17).
-                        if (dep.name.len > manifest.MAX_SUFFIXED_BASE_NAME_LEN) {
-                            const holder = if (snap_holder.edges.items.len > 0) snap_holder.edges.items[0].from else snap_holder.name;
-                            return refuseLongSlotName(dep, holder, requester);
-                        }
                         const suffixed = manifest.formatSuffixedSlotName(buf, dep.name, slot_key) catch return FetchError.MissingSourceField;
                         if (!self.resolved_nodes.contains(suffixed)) return .{ .use = suffixed };
                     }
