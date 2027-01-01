@@ -10797,6 +10797,10 @@ pub fn completeGenerationDigest(a: Allocator, store_root: []const u8) !?[64]u8 {
         if (!read.wasPresent()) return null;
         break :blk read.lock;
     };
+    // A store of qpk before 0.7.0 is not damaged, but no rollback can restore it.
+    if (lf.isLegacy()) for (lf.entries.items) |*e| {
+        if (manifest.isV1TreeDigest(e.sha256)) return null;
+    };
     _ = installedSection(a, store_root, &lf, false) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
@@ -12618,7 +12622,12 @@ pub fn rollback(
         .source = .walk,
         .max_bytes = manifest.lock_max_bytes,
     });
-    const expected_hex = try manifest.requireTreeDigestV2(std.mem.trim(u8, digest, " \t\r\n"), slot, process_scope.get());
+    const saved = std.mem.trim(u8, digest, " \t\r\n");
+    if (manifest.isV1TreeDigest(saved)) {
+        std.debug.print("qpk rollback: {s}: this slot predates qpk 0.7.0 and cannot be restored\n", .{slot});
+        return error.NoPreviousInstallation;
+    }
+    const expected_hex = try manifest.requireTreeDigestV2(saved, slot, process_scope.get());
     const actual = try sha256Path(allocator, stage);
     if (!std.ascii.eqlIgnoreCase(expected_hex, &actual)) {
         std.debug.print("qpk rollback: the files in {s} changed after they were saved: their digest is {s}, not {s}. Run {f} to install {s} again; then {f} removes that folder\n", .{

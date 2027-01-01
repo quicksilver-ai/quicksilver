@@ -4022,6 +4022,12 @@ pub fn parseTreeDigest(raw: []const u8, scope: ?command_text.Scope) error{ Unsup
     return .{ .algo = .v1_legacy, .hex = raw };
 }
 
+/// Whether `raw` is a tree digest of the v1 form, which qpk before 0.7.0 wrote.
+pub fn isV1TreeDigest(raw: []const u8) bool {
+    const prefix = "sha256-tree-v1:";
+    return validDigest(raw) or (std.mem.startsWith(u8, raw, prefix) and validDigest(raw[prefix.len..]));
+}
+
 pub fn formatTreeDigestV2(a: Allocator, hex: []const u8) ![]u8 {
     return std.fmt.allocPrint(a, "{s}{s}", .{ TREE_DIGEST_PREFIX, hex });
 }
