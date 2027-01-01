@@ -127,6 +127,8 @@ In a project folder, install the engine without `-g`, and run `qsrv` in that fol
 | `POST /tokenize` | Returns the token ids of the text in `content` as `{"tokens":[…]}`. `add_special` (default `true`) adds the special tokens of the tokenizer. |
 | `GET /health` | Returns `{"status":"ok"}`, or status 503 while the server stops. It never asks for the API key. |
 
+A `/v1/completions` request with `"echo": true` and `"logprobs"` of 1 or more lists the prompt tokens first in `logprobs`. If the `caps=` of the start line names `prompt_logprobs`, `qsrv` 0.1.5 and newer give them their `token_logprobs` and `top_logprobs`, except the first prompt token. Otherwise, and for the first token, these values are `null`.
+
 A chat request can name how much the model thinks: `"reasoning_effort"` (for example `"low"`, `"high"` or `"none"`) and `"enable_thinking"` (`true` or `false`). `qsrv` gives them to the chat template in the words that it knows. They win over the same names in `chat_template_kwargs`, which go to the template as they are. Without any of them, the template decides. A request that names no effort gets the template's default, also with `"enable_thinking": true`. For Qwen3.8 and Muse 1.5 this is their highest effort, and `"reasoning_effort"` shortens it.
 
 ### Compare two models
