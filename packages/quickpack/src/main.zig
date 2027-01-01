@@ -3247,15 +3247,13 @@ fn validatePublishPackage(
                 const dep_worktree = try std.fmt.allocPrint(a, "{s}/{s}", .{ worktree_top, dep.folder });
                 var dep_store = try store.Store.openOptional(a, dep_worktree, .live);
                 defer dep_store.deinit(a);
-                const dep_st: *const store.Store = switch (dep_store) {
+                // The gate says what to do about a store that is not there.
+                const dep_st: ?*const store.Store = switch (dep_store) {
                     .ok => |*s| s,
-                    else => {
-                        std.debug.print("qpk publish: {s}: '{s}' needs packages from elsewhere, and they are not installed in '{s}'\n", .{ m.name, dep.name, dep_worktree });
-                        return error.NotInstalled;
-                    },
+                    else => null,
                 };
                 const dep_view: store.Dir = .{ .allocator = a, .fd = dep_dir.fd, .path = dep_tree };
-                var dep_gate = try publish_gate.publishLicenseGate(a, io, .{
+                var dep_gate = publish_gate.publishLicenseGate(a, io, .{
                     .project_name = dep.name,
                     .project_version = dep.version,
                     .project_dir = &dep_view,
@@ -3265,7 +3263,10 @@ fn validatePublishPackage(
                     .policy = if (dep_m.license_policy) |*lp| lp else null,
                     .manifest_opt = &dep_m,
                     .mode = .publish,
-                });
+                }) catch |err| {
+                    std.debug.print("qpk publish: {s}: that is about '{s}', in '{s}'\n", .{ m.name, dep.name, dep_worktree });
+                    return err;
+                };
                 defer dep_gate.deinit();
                 if (dep_gate.isBlocked()) {
                     dep_gate.print(.publish);
@@ -3282,7 +3283,7 @@ fn validatePublishPackage(
                         return error.DependencyNotReady;
                     }
                     try outside.append(a, .{ .name = place, .sha256 = try a.dupe(u8, e.sha256) });
-                    try inputs.append(a, .{ .place = place, .tree = try store.packagePath(a, dep_st.root_path, e.kind, e.name) });
+                    try inputs.append(a, .{ .place = place, .tree = try store.packagePath(a, dep_st.?.root_path, e.kind, e.name) });
                 }
             };
             try fetcher.layOutBuild(allocator, iso_root, m.name, validate_dir, pkg_rel, inputs.items);
