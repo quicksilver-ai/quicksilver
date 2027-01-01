@@ -1,7 +1,7 @@
 package:
   name: quickpack
   tag_prefix: qpk
-  version: 0.7.3
+  version: 0.7.4
   license: Apache-2.0
   kind: lib
   description: "YAML-configured Package Manager, Per-Endpoint Module Resolver, Script Runner & Supply-Chain Scanner (qpk) for Quicksilver"
