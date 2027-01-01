@@ -20,7 +20,7 @@ This document is the authoritative development guide for contributors and coding
 | `packages/quickbatch/`, `quickcache/`, `quickdraft/`, `quickstream/`, `quicktok/` | Companion inference packages (scheduler, KV page ledger, speculative drafting, streaming, tokenizer bridge) |
 | `packages/fsopen/`, `qsgate/`, `qsyaml/`, `qsenv/`, `qslifecycle/`, `quickplan/`, `quickterm/` | Shared infrastructure (path-safe `O_NOFOLLOW` I/O, OOM fault injection, strict YAML 1.2, env allowlist, handles, memory planning, TTY helpers) |
 | `packages/groups/` | Composable GPU kernel groups (`quickgroup-*`) and dispatchers (`ops/src/ops.zig`, `llm/src/llm.zig`) |
-| `recipes/` | Schema-2 serving recipes (`recipes/<backend>/<device>.yaml`) |
+| `packages/quickserve/recipes/` | Schema-2 serving recipes built into `qsrv` (`recipes/<backend>/<device>.yaml`) |
 | `adapters/` | External upstream repository adapter overlays (`qpk adapt`) |
 | `.agents/skills/` | Repo-local byte-exact mirrors of Quicksilver's bundled development skills for automatic agent discovery |
 | `docs/` | Architecture, Quickpack design/authoring/support, backend epics, and environment reference |
@@ -67,7 +67,7 @@ Quicksilver pins **Zig 0.17.1** (in `build.zig.zon`). `zig build test` also need
 ## 3. Core Engineering Invariants
 
 1. **Single owner for every policy and manifest**:
-   - **Build-graph paths (`scripts/qpk-paths.tsv`)**: never edit by hand; regenerate via `zig build qpk-paths-gen -Dtarget=aarch64-macos -Dprecompile-metal=true -Doptimize=ReleaseFast` whenever build-graph inputs change.
+   - **Build-graph paths (`packages/quickpack/qpk-paths.tsv`)**: never edit by hand; regenerate via `zig build qpk-paths-gen -Dtarget=aarch64-macos -Dprecompile-metal=true -Doptimize=ReleaseFast` whenever build-graph inputs change.
    - **Environment variables (`packages/qsenv`)**: declare every environment variable once in `packages/qsenv/src/qsenv.zig`, keep [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) in sync, and pass `zig build qsenv-test -Dprecompile-metal=false`.
    - **Serving dispatch, prewarm, and scratch sizing**: drive runtime dispatch, load-time function-constant/pipeline prewarm (`rt_jit == 0`), and scratch sizing from one shared policy owner with unit tests pinning every regime boundary. Fail closed on missing preconditions — never silently fall back to a retired or wrong-regime kernel.
 2. **Safe file I/O (`fsopen`)**:

@@ -18,8 +18,23 @@ scripts:
   test: zig build test
 
 libs:
+  qslifecycle:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/qslifecycle
+    version: "^0.1.0"
+  quickcache:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickcache
+    version: "^0.1.0"
   quickdevice:
     source: github
     repo: quicksilver-ai/quicksilver
     subdir: packages/quickdevice
+    version: "^0.1.0"
+  quickplan:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickplan
     version: "^0.1.0"

@@ -157,9 +157,9 @@ A recipe is a YAML file with settings for one kind of device. Its `target` secti
 
 ```sh
 $ quickdevice check --file packages/quickdevice/src/fixtures/apple10.yaml \
-    --recipe recipes/metal/default.yaml --recipe recipes/metal/apple10.yaml
-MATCH device=apple-m5 recipe=recipes/metal/default.yaml name=metal/default
-SELECTED MATCH device=apple-m5 recipe=recipes/metal/apple10.yaml name=metal/apple10
+    --recipe packages/quickserve/recipes/metal/default.yaml --recipe packages/quickserve/recipes/metal/apple10.yaml
+MATCH device=apple-m5 recipe=packages/quickserve/recipes/metal/default.yaml name=metal/default
+SELECTED MATCH device=apple-m5 recipe=packages/quickserve/recipes/metal/apple10.yaml name=metal/apple10
 ```
 
 You get this output on a Mac that itself reports `metal4`, `nax_int8` and `nax_bf16`, such as one with an M5 Max. On other computers, `default.yaml` is selected, because a file cannot supply these three features.

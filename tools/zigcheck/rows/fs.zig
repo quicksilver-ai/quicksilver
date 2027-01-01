@@ -2892,6 +2892,14 @@ pub const rows = [_]Row{
                 .remover = "none: test-only helper",
             },
             .{
+                .site = .{ .path = "packages/quickformats/build.zig", .decl = "build" },
+                .name = "std.Build",
+                .count = 1,
+                .allow_type = true,
+                .reason = "Zig build script type signature",
+                .remover = "none: build.zig build graph",
+            },
+            .{
                 .site = .{ .path = "packages/quickstream/build.zig", .decl = "build" },
                 .name = "std.Build",
                 .count = 1,

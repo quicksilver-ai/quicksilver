@@ -9,7 +9,6 @@ bindings	source
 docs	other
 include	source
 packages	package
-recipes	other
 scripts	source
 src	source
 tests	source

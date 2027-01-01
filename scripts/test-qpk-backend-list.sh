@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# #1785: `backend:<name>` installs the paths that scripts/qpk-paths.tsv lists in the fetched commit.
+# #1785: `backend:<name>` installs the paths that packages/quickpack/qpk-paths.tsv lists in the fetched commit.
 # The list compiled into qpk, which `qpk add` writes under `files:`, may be older than that commit.
 # No network, no build and no GPU. Every case runs, also after a failure.
 set -euo pipefail
@@ -15,7 +15,7 @@ qpk=${1:-$repo_root/zig-out/bin/qpk}
 work=$(mktemp -d "${TMPDIR:-/tmp}/qpk-backend-list.XXXXXX")
 trap 'chmod -R u+rwx "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
 
-table=scripts/qpk-paths.tsv
+table=packages/quickpack/qpk-paths.tsv
 source_repo=$work/source
 mkdir -p "$source_repo"
 git -C "$source_repo" init -q -b main
@@ -46,17 +46,23 @@ done
 no_table=$(commit_all "the layout of the compiled list, without a table")
 
 # The backends move, and only the table of the new commit names their new folders.
-mkdir -p "$source_repo/scripts"
+mkdir -p "$(dirname "$source_repo/$table")"
 grep -E '^(metal|cuda)_files' "$repo_root/$table" | sed 's|packages/backends/|packages/|' > "$source_repo/$table"
 for name in quickmetal quickcuda; do
   git -C "$source_repo" mv "packages/backends/$name" "packages/$name"
 done
 moved=$(commit_all "moved backends")
 
+# Commits up to qpk 0.7.2 have the table in scripts/.
+old_table=scripts/qpk-paths.tsv
+mkdir -p "$source_repo/scripts"
+git -C "$source_repo" mv "$table" "$old_table"
+moved_old_table=$(commit_all "the same list in its former place")
+
 # Broken tables. Every path that the compiled list needs is there, so only the table can be the reason.
 broken_commit() {
   git -C "$source_repo" checkout -q --detach "$no_table"
-  mkdir -p "$source_repo/scripts"
+  mkdir -p "$(dirname "$source_repo/$table")"
   printf 'cuda_files\t%s\n' "$@" > "$source_repo/$table"
   commit_all "$*"
 }
@@ -121,6 +127,17 @@ moved_cuda() {
   test -f .quickpack/backends/quickcuda/packages/quickcuda/quickpack.yaml
   test -f .quickpack/backends/quickcuda/build.zig
   test ! -e .quickpack/backends/quickcuda/packages/quickmetal
+  "$qpk" verify --endpoint cuda
+}
+
+former_table() {
+  new_project former-table
+  use_cuda
+  "$qpk" add "backend:cuda@$moved_old_table" --endpoint cuda
+  install_cuda
+  test -f .quickpack/backends/quickcuda/packages/quickcuda/quickpack.yaml
+  test ! -e .quickpack/backends/quickcuda/packages/quickmetal
+  test ! -e ".quickpack/backends/quickcuda/$old_table"
   "$qpk" verify --endpoint cuda
 }
 
@@ -223,6 +240,7 @@ check() {
 }
 
 check moved_cuda "backend:cuda takes the folder that the commit lists"
+check former_table "backend:cuda finds the list of an older commit in scripts/"
 check moved_metal "backend:metal@<commit> takes the folder that the commit lists"
 check second_machine "a second machine installs the same files from the lock"
 check old_project "an old list in quickpack.yaml does not matter, and a path of the user gets a note"

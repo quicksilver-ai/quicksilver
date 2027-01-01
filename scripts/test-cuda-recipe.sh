@@ -4,7 +4,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=scripts/ci/test-lib.sh
 source "$root/scripts/ci/test-lib.sh"
 
-recipe="$root/recipes/cuda/sm86-rtx-3090.yaml"
+recipe="$root/packages/quickserve/recipes/cuda/sm86-rtx-3090.yaml"
 test -f "$recipe" || { echo "missing schema-2 CUDA recipe: $recipe" >&2; exit 1; }
 grep -Fq 'schema: 2' "$recipe" || { echo "expected schema: 2 in $recipe" >&2; exit 1; }
 if grep -Fq 'cuda_rms_threads' "$recipe"; then

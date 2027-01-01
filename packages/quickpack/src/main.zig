@@ -2928,7 +2928,7 @@ fn validatePublishPackage(
     const neighbours: publish_gate.Neighbours = .{ .repo = origin_slug, .pkg_rel = pkg_rel, .deps = m.deps.items };
     // The automatic archive holds one package folder, not the files that an installation gets.
     if (closure_entry) |entry| if (source_archive_path == null) {
-        std.debug.print("qpk publish: {s}: use --source-archive with the files of '{s}' in scripts/qpk-paths.tsv\n", .{ m.name, entry.closure_section.? });
+        std.debug.print("qpk publish: {s}: use --source-archive with the files of '{s}' in packages/quickpack/qpk-paths.tsv\n", .{ m.name, entry.closure_section.? });
         return error.NotStandalone;
     };
 

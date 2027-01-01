@@ -243,6 +243,13 @@ test "package versions agree with quickpack.yaml" {
             .manifest_rel = "packages/quickdevice/quickpack.yaml",
             .source = .{ .version_module = .{ .label = "quickdevice", .version = quickdevice_version.VERSION } },
         },
+        .{ .manifest_rel = "packages/fsopen/quickpack.yaml", .source = .{ .exempt = "no package semver constant in code" } },
+        .{ .manifest_rel = "packages/qsenv/quickpack.yaml", .source = .{ .exempt = "no package semver constant in code" } },
+        .{ .manifest_rel = "packages/qsgate/quickpack.yaml", .source = .{ .exempt = "no package semver constant in code" } },
+        .{ .manifest_rel = "packages/qslifecycle/quickpack.yaml", .source = .{ .exempt = "no package semver constant in code" } },
+        .{ .manifest_rel = "packages/qsyaml/quickpack.yaml", .source = .{ .exempt = "no package semver constant in code" } },
+        .{ .manifest_rel = "packages/quickcache/quickpack.yaml", .source = .{ .exempt = "no package semver constant in code" } },
+        .{ .manifest_rel = "packages/quickplan/quickpack.yaml", .source = .{ .exempt = "no package semver constant in code" } },
         .{ .manifest_rel = "packages/quickdraft/quickpack.yaml", .source = .quickdraft_live },
         .{
             .manifest_rel = "packages/quickengine/quickpack.yaml",

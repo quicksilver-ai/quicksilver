@@ -6699,7 +6699,7 @@ test "#787 PR 2b: backend:cuda shorthand populates files and entrypoints and roo
         try std.testing.expectEqualStrings("zig-out/lib/libquickcuda.dylib", built_rel);
     } else return error.TestUnexpectedResult;
 
-    // 2. All 4 backend file subsets from single-owner `scripts/qpk-paths.tsv` include `build.zig`
+    // 2. All 4 backend file subsets from single-owner `packages/quickpack/qpk-paths.tsv` include `build.zig`
     //    and their own `packages/backends/quick<x>`, exclude `packages/quickpack`, and exclude
     //    other backends' plugin directories.
     const backend_catalog = @import("backend_catalog");

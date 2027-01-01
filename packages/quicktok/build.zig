@@ -54,7 +54,7 @@ const ADAPTER_ENTRY_SOURCE = blk: {
 };
 
 /// Single-owner builder for the `qpk`-materialized `mlx_serve_text` vendor adapter,
-/// shared by root `build.zig`, `packages/quicktok/build.zig`, and `packages/quickserve/build.zig`.
+/// shared by root `build.zig` and `packages/quicktok/build.zig`. `packages/quickserve/build.zig` asks it why a module is missing.
 /// Verifies required source files and (when pointing at a `.quickpack/quicktok` staging tree)
 /// compares `.verified.lock` against `lock_path`, reporting an actionable refresh message when
 /// missing or out of date.
@@ -64,7 +64,8 @@ pub fn createMlxServeTextModule(
     lock_path: []const u8,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
-    sanitize_thread: bool,
+    /// Null: the module takes it from the root of the build that uses it.
+    sanitize_thread: ?bool,
     out_err: ?*[]const u8,
 ) ?*std.Build.Module {
     const Helpers = struct {
@@ -120,7 +121,8 @@ pub fn createMlxServeTextModule(
     }
 
     const trimmed_dir = std.mem.trimEnd(u8, dir_path, "/\\");
-    if (std.mem.endsWith(u8, trimmed_dir, STAGED_LIB_SUFFIX)) {
+    // In an installed tree the lock of the user has checked the files, and there is no stamp.
+    if (!std.mem.eql(u8, dir_path, INSTALLED_DIR) and std.mem.endsWith(u8, trimmed_dir, STAGED_LIB_SUFFIX)) {
         const prefix_raw = trimmed_dir[0 .. trimmed_dir.len - STAGED_LIB_SUFFIX.len];
         const staging_dir = std.mem.trimEnd(u8, prefix_raw, "/\\");
         const stamp_path = if (staging_dir.len == 0)
@@ -188,7 +190,7 @@ pub fn build(b: *std.Build) void {
     const golden_step = b.step("golden-test", "Replay real-model golden_manifest.json through pure-Zig quicktok (requires -Dquicktok-golden-manifest)");
 
     var adapter_err: []const u8 = MISSING_ADAPTER_MSG;
-    const mlx_serve_mod = createMlxServeTextModule(b, adapter_dir, "quickpack.lock", target, optimize, false, &adapter_err) orelse {
+    const mlx_serve_mod = createMlxServeTextModule(b, adapter_dir, "quickpack.lock", target, optimize, null, &adapter_err) orelse {
         const fail = b.addFail(adapter_err);
         test_step.dependOn(&fail.step);
         tsan_step.dependOn(&fail.step);
@@ -196,29 +198,11 @@ pub fn build(b: *std.Build) void {
         golden_step.dependOn(&fail.step);
         return;
     };
-    const mlx_serve_tsan_mod = createMlxServeTextModule(b, adapter_dir, "quickpack.lock", target, optimize, true, null).?;
 
-    const fsopen_mod = b.createModule(.{
-        .root_source_file = b.path("../fsopen/src/fsopen.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    const qsyaml_mod = b.createModule(.{
-        .root_source_file = b.path("../qsyaml/src/qsyaml.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const quickformats_mod = b.createModule(.{
-        .root_source_file = b.path("../quickformats/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "fsopen", .module = fsopen_mod },
-            .{ .name = "qsyaml", .module = qsyaml_mod },
-        },
-    });
+    const fsopen_mod = b.dependency("fsopen", .{ .target = target, .optimize = optimize }).module("fsopen");
+    const qsgate_mod = b.dependency("qsgate", .{ .target = target, .optimize = optimize }).module("qsgate");
+    const qsyaml_mod = b.dependency("qsyaml", .{ .target = target, .optimize = optimize }).module("qsyaml");
+    const quickformats_mod = b.dependency("quickformats", .{ .target = target, .optimize = optimize }).module("quickformats");
 
     const quicktok_mod = b.addModule("quicktok", .{
         .root_source_file = b.path("src/root.zig"),
@@ -227,6 +211,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "qsgate", .module = qsgate_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "quickformats", .module = quickformats_mod },
             .{ .name = "mlx_serve_text", .module = mlx_serve_mod },
@@ -249,43 +234,7 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
 
-    const tsan_fsopen_mod = b.createModule(.{
-        .root_source_file = b.path("../fsopen/src/fsopen.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .sanitize_thread = true,
-    });
-    const tsan_qsyaml_mod = b.createModule(.{
-        .root_source_file = b.path("../qsyaml/src/qsyaml.zig"),
-        .target = target,
-        .optimize = optimize,
-        .sanitize_thread = true,
-    });
-    const tsan_quickformats_mod = b.createModule(.{
-        .root_source_file = b.path("../quickformats/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .sanitize_thread = true,
-        .imports = &.{
-            .{ .name = "fsopen", .module = tsan_fsopen_mod },
-            .{ .name = "qsyaml", .module = tsan_qsyaml_mod },
-        },
-    });
-    const tsan_quicktok_mod = b.createModule(.{
-        .root_source_file = b.path("src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .sanitize_thread = true,
-        .imports = &.{
-            .{ .name = "fsopen", .module = tsan_fsopen_mod },
-            .{ .name = "qsyaml", .module = tsan_qsyaml_mod },
-            .{ .name = "quickformats", .module = tsan_quickformats_mod },
-            .{ .name = "mlx_serve_text", .module = mlx_serve_tsan_mod },
-        },
-    });
+    // All modules leave `sanitize_thread` unset, so they take it from the root of the test.
     const tsan_mod = b.createModule(.{
         .root_source_file = b.path("src/tests.zig"),
         .target = target,
@@ -293,8 +242,8 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .sanitize_thread = true,
         .imports = &.{
-            .{ .name = "quicktok", .module = tsan_quicktok_mod },
-            .{ .name = "quickformats", .module = tsan_quickformats_mod },
+            .{ .name = "quicktok", .module = quicktok_mod },
+            .{ .name = "quickformats", .module = quickformats_mod },
         },
     });
     const tsan_tests = b.addTest(.{

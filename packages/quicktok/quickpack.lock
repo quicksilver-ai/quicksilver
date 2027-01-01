@@ -6,7 +6,7 @@ sections:
     os: linux
     arch: arm64
     build_mode: no-build
-    resolution: "fae00d22d1f91c628f06e5f222ab9d9bb549dc96703dbafb5009f68691f99e23"
+    resolution: "a90f58eae9dc0b8f5ab965dc13f476e0c3ff73eb256c01142e0ef0a1c17ef2eb"
     packages:
       mlx_serve_text:
         kind: libs
@@ -27,7 +27,7 @@ sections:
     os: linux
     arch: x86_64
     build_mode: no-build
-    resolution: "f52997d4d1be2afe132c927a50c6406d86d00549f100f21cb9e1de31a121dee7"
+    resolution: "2a534cd7cc4694d0edc97a40e4968045fe1453605e6bc3dffff16f5a5c4e4467"
     packages:
       mlx_serve_text:
         kind: libs
@@ -48,7 +48,7 @@ sections:
     os: macos
     arch: arm64
     build_mode: no-build
-    resolution: "40c864fc8ff5dc462e54ac49eae6aa1b07e95bb361ca0137698fe25aa34d7126"
+    resolution: "a9bae5f63f3a936196eb92359b63e36f28222b7747eb4112ce466c943fb4541c"
     packages:
       mlx_serve_text:
         kind: libs
@@ -69,7 +69,7 @@ sections:
     os: linux
     arch: arm64
     build_mode: no-build
-    resolution: "6fe5b56a9fe3d645a0731627e9458ca6ddabcb4c13d73127a1ca029f41effbef"
+    resolution: "fb95d6da58dc6d68eec282ad7322f96dda53ab0dff59ac0e8ca605486ffdf5a4"
     packages:
       mlx_serve_text:
         kind: libs
@@ -90,7 +90,7 @@ sections:
     os: linux
     arch: x86_64
     build_mode: no-build
-    resolution: "148390a702adcc62e356c5f27e512c0de05ed64240338f9b3e2ebfb6301f346a"
+    resolution: "c21a4f5e5bd0528d9da20d6913a751c9c182917188c594a61756d5a210f33a64"
     packages:
       mlx_serve_text:
         kind: libs
@@ -111,7 +111,7 @@ sections:
     os: linux
     arch: x86_64
     build_mode: no-build
-    resolution: "d3af79f528e67f1fdefbab4ab870c4632a448b727db3209e72d2e1b71601f406"
+    resolution: "8343547d326c219ce60d1066422727c5942c82ffc7f7b51a8950e153fead6874"
     packages:
       mlx_serve_text:
         kind: libs
@@ -132,7 +132,7 @@ sections:
     os: macos
     arch: arm64
     build_mode: no-build
-    resolution: "42ad75f8ab25ab95247e0f113a6e3fbfd7fc79aba6df4278f1224017d803e837"
+    resolution: "b67fe9fda345266423be2ddfc9b7c0f6d055bbb62b7687b318003add70ec824d"
     packages:
       mlx_serve_text:
         kind: libs
@@ -153,7 +153,7 @@ sections:
     os: linux
     arch: x86_64
     build_mode: no-build
-    resolution: "5395014e8dc7f065c97125dfb0ed7ca45f3fd514e1ae56a0d949bb40effbf3a4"
+    resolution: "9a032150990257566b17e4519781b00a29b2d629c35acfe49b2574e04714cc06"
     packages:
       mlx_serve_text:
         kind: libs

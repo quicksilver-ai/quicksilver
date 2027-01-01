@@ -1038,15 +1038,13 @@ test "S4 B1b: every build-time embedded builtin recipe loads through quickdevice
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    const repo_root: []const u8 = blk: {
-        if (std.Io.Dir.cwd().statFile(io, "recipes/metal/default.yaml", .{})) |_| {
-            break :blk ".";
-        } else |_| {}
-        if (std.Io.Dir.cwd().statFile(io, "../../recipes/metal/default.yaml", .{})) |_| {
-            break :blk "../..";
-        } else |_| {}
-        return error.FileNotFound;
-    };
+    // The test runs in the folder of this package or in the root of the repository.
+    const package_root: []const u8 = for ([_][]const u8{ ".", "packages/quickserve" }, [_][]const u8{
+        "recipes/metal/default.yaml", "packages/quickserve/recipes/metal/default.yaml",
+    }) |dir, probe| {
+        _ = std.Io.Dir.cwd().statFile(io, probe, .{}) catch continue;
+        break dir;
+    } else return error.FileNotFound;
 
     // Walk shipped `recipes/<backend>/*.{yaml,yml}` on disk and prove every shipped file is
     // present in the build-time embedded table (catches `addBuiltinRecipesModule`'s `catch continue`
@@ -1057,7 +1055,7 @@ test "S4 B1b: every build-time embedded builtin recipe loads through quickdevice
         disk_paths.deinit(gpa);
     }
     for (qd.backend_catalog.ALL_BACKEND_SHORTHANDS) |be| {
-        const sub = try std.fmt.allocPrint(gpa, "{s}/recipes/{s}", .{ repo_root, be });
+        const sub = try std.fmt.allocPrint(gpa, "{s}/recipes/{s}", .{ package_root, be });
         defer gpa.free(sub);
         var dir = std.Io.Dir.cwd().openDir(io, sub, .{ .iterate = true }) catch continue;
         defer dir.close(io);
@@ -1073,7 +1071,7 @@ test "S4 B1b: every build-time embedded builtin recipe loads through quickdevice
     const embedded = qs.recipes.builtinRecipeBuffers();
     try std.testing.expectEqual(disk_paths.items.len, embedded.len);
     for (disk_paths.items) |rel| {
-        const full = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ repo_root, rel });
+        const full = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ package_root, rel });
         defer gpa.free(full);
         const on_disk = try std.Io.Dir.cwd().readFileAlloc(io, full, gpa, .limited(2 * 1024 * 1024));
         defer gpa.free(on_disk);
@@ -1949,18 +1947,16 @@ test "S5 (#825): every shipped recipe in recipes/<backend>/ loads in qsrv with p
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    const repo_root: []const u8 = blk: {
-        if (std.Io.Dir.cwd().statFile(io, "recipes/metal/default.yaml", .{})) |_| {
-            break :blk ".";
-        } else |_| {}
-        if (std.Io.Dir.cwd().statFile(io, "../../recipes/metal/default.yaml", .{})) |_| {
-            break :blk "../..";
-        } else |_| {}
-        return error.FileNotFound;
-    };
+    // The test runs in the folder of this package or in the root of the repository.
+    const package_root: []const u8 = for ([_][]const u8{ ".", "packages/quickserve" }, [_][]const u8{
+        "recipes/metal/default.yaml", "packages/quickserve/recipes/metal/default.yaml",
+    }) |dir, probe| {
+        _ = std.Io.Dir.cwd().statFile(io, probe, .{}) catch continue;
+        break dir;
+    } else return error.FileNotFound;
 
     var conflict: qd.devmatch.SealConflict = undefined;
-    var rset = try qs.recipes.loadServeRecipeSet(gpa, io, null, repo_root, &conflict);
+    var rset = try qs.recipes.loadServeRecipeSet(gpa, io, null, package_root, &conflict);
     defer rset.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 9), rset.recipes.len);
     // All legacy top-level schema-1 files and recipes/adapters/ are moved away -> 0 skipped entries.
