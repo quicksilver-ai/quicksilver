@@ -616,6 +616,9 @@ const ActiveLane = struct {
     dump_active: bool = false,
     dump_start_size: u64 = 0,
     dump_complete: bool = false,
+    /// Per-request all-rows prefill buffer allocated lazily ONLY when `req.prompt_logprobs` is
+    /// requested without open-time `prompt_logits_dump` (freed as soon as prefill finishes).
+    prefill_logits_scratch: []f32 = &.{},
     tool_gate_pos: usize = 0,
     tool_gate_armed: bool = false,
 
@@ -646,6 +649,7 @@ const ActiveLane = struct {
     fn deinit(self: *ActiveLane, gpa: Allocator) void {
         self.history.deinit(gpa);
         if (self.top_buf.len > 0) gpa.free(self.top_buf);
+        if (self.prefill_logits_scratch.len > 0) gpa.free(self.prefill_logits_scratch);
     }
 };
 
@@ -949,7 +953,7 @@ pub const EngineRuntime = struct {
             .batches = eff_conc > 1,
             .drafts = can_draft,
             .prefix_cache = m_info.hasPrefixCache(),
-            .prompt_logprobs = self.prompt_logits_dump_path != null,
+            .prompt_logprobs = m_info.supportsPromptLogprobs() or (self.prompt_logits_dump_path != null),
         };
 
         const eos_owned = self.gpa.dupe(u32, m_info.eosSlice()) catch {
@@ -1443,7 +1447,7 @@ pub const EngineRuntime = struct {
         }
 
         const top_buf: []abi.Bias = if (req.logprobs > 0)
-            self.gpa.alloc(abi.Bias, req.logprobs) catch {
+            self.gpa.alloc(abi.Bias, @min(@as(usize, req.logprobs), abi.MAX_TOP_LOGPROBS)) catch {
                 self.vtable.free_slot.?(self.model_handle, slot, 0, req.cache.key);
                 self.refreshMemorySnapshot();
                 self.inbox.complete(req, .failed, abi.Verdict.refuse(.failed, "out of memory"));
@@ -1451,6 +1455,24 @@ pub const EngineRuntime = struct {
             }
         else
             &.{};
+
+        const prefill_logits_scratch: []f32 = if (req.prompt_logprobs and !dump_active) blk_pl: {
+            const need_rows: usize = @min(prompt_len, self.prefill_chunk_size);
+            const need_elems = std.math.mul(usize, need_rows, @as(usize, self.vocab_size)) catch {
+                if (top_buf.len > 0) self.gpa.free(top_buf);
+                self.vtable.free_slot.?(self.model_handle, slot, 0, req.cache.key);
+                self.refreshMemorySnapshot();
+                self.inbox.complete(req, .failed, abi.Verdict.refuse(.failed, "prefill logits buffer overflow"));
+                return;
+            };
+            break :blk_pl self.gpa.alloc(f32, need_elems) catch {
+                if (top_buf.len > 0) self.gpa.free(top_buf);
+                self.vtable.free_slot.?(self.model_handle, slot, 0, req.cache.key);
+                self.refreshMemorySnapshot();
+                self.inbox.complete(req, .failed, abi.Verdict.refuse(.failed, "out of memory"));
+                return;
+            };
+        } else &.{};
 
         const todo = prompt_len - eff_cached;
         var lane: ActiveLane = .{
@@ -1465,6 +1487,7 @@ pub const EngineRuntime = struct {
             .progress_todo = todo,
             .dump_active = dump_active,
             .dump_start_size = dump_start_size,
+            .prefill_logits_scratch = prefill_logits_scratch,
             .tool_gate_armed = req.tool_gate_opener.len > 0 and req.tool_gate_think_end == abi.no_token,
         };
         if (todo > 0) {
@@ -1506,14 +1529,19 @@ pub const EngineRuntime = struct {
         const is_last = (start + step_len) >= prompt_len;
         const chunk = req.prompt[start .. start + step_len];
 
+        const all_rows_active = req.prompt_logprobs;
         const dump_active = (self.prompt_logits_dump_path != null and req.prompt_logprobs);
         var logits_written: usize = 0;
-        if (dump_active) {
+        var trailing_plp: [abi.MAX_EVENT_TOKENS]abi.Logprob = undefined;
+        var trailing_plp_len: usize = 0;
+
+        if (all_rows_active) {
+            const all_rows_buf = if (dump_active) prefill_logits_flat else lane.prefill_logits_scratch;
             const want_elems = std.math.mul(usize, @as(usize, step_len), @as(usize, self.vocab_size)) catch {
                 self.finishLane(lanes, idx, .failed, abi.Verdict.refuse(.failed, "prefill logits buffer overflow"));
                 return true;
             };
-            if (want_elems > prefill_logits_flat.len) {
+            if (want_elems > all_rows_buf.len) {
                 self.finishLane(lanes, idx, .failed, abi.Verdict.refuse(.failed, "prefill logits buffer too small"));
                 return true;
             }
@@ -1523,7 +1551,7 @@ pub const EngineRuntime = struct {
                 abi.span(u32, chunk),
                 start,
                 is_last,
-                prefill_logits_flat.ptr,
+                all_rows_buf.ptr,
                 want_elems,
                 &logits_written,
             ));
@@ -1534,38 +1562,85 @@ pub const EngineRuntime = struct {
             if (logits_written != want_elems) {
                 var msg_buf: [256]u8 = undefined;
                 const eng_name = self.name_buf[0..self.name_len];
+                const mode_name: []const u8 = if (dump_active) "prompt_logits_dump" else "prompt_logprobs";
                 const msg = if (logits_written == self.vocab_size or logits_written == 0)
                     std.fmt.bufPrint(
                         &msg_buf,
-                        "engine '{s}' prefill returns only the last row (got {d} floats, need {d} for {d} chunk tokens); prompt_logits_dump requires all-rows prefill",
-                        .{ eng_name, logits_written, want_elems, step_len },
-                    ) catch "engine prefill returns only the last row; prompt_logits_dump requires all-rows prefill"
+                        "engine '{s}' prefill returns only the last row (got {d} floats, need {d} for {d} chunk tokens); {s} requires all-rows prefill",
+                        .{ eng_name, logits_written, want_elems, step_len, mode_name },
+                    ) catch "engine prefill returns only the last row; prompt_logprobs requires all-rows prefill"
                 else
                     std.fmt.bufPrint(
                         &msg_buf,
-                        "engine '{s}' prefill returned {d} floats (need {d} for {d} chunk tokens); prompt_logits_dump requires all-rows prefill",
-                        .{ eng_name, logits_written, want_elems, step_len },
+                        "engine '{s}' prefill returned {d} floats (need {d} for {d} chunk tokens); {s} requires all-rows prefill",
+                        .{ eng_name, logits_written, want_elems, step_len, mode_name },
                     ) catch "engine prefill did not return all chunk logit rows";
                 self.finishLane(lanes, idx, .failed, abi.Verdict.named(.failed, msg));
                 return true;
             }
-            _ = logits_dump.appendPrefillChunk(
-                self.gpa,
-                self.prompt_logits_dump_path.?,
-                prompt_len,
-                start,
-                step_len,
-                self.vocab_size,
-                prefill_logits_flat[0..want_elems],
-            ) catch {
-                self.finishLane(lanes, idx, .failed, abi.Verdict.refuse(.failed, "failed writing prompt logits dump"));
-                return true;
-            };
+            if (dump_active) {
+                _ = logits_dump.appendPrefillChunk(
+                    self.gpa,
+                    self.prompt_logits_dump_path.?,
+                    prompt_len,
+                    start,
+                    step_len,
+                    self.vocab_size,
+                    all_rows_buf[0..want_elems],
+                ) catch {
+                    self.finishLane(lanes, idx, .failed, abi.Verdict.refuse(.failed, "failed writing prompt logits dump"));
+                    return true;
+                };
+            }
+
+            // Compute prompt-token logprobs for every position in this chunk that predicts a next
+            // prompt token (`pos + 1 < prompt_len`). Flush full chunks of `MAX_EVENT_TOKENS` via
+            // `.prefilled` events (`prompt_tokens = 0`); trailing entries on the final chunk ride
+            // on the terminal `.prefilled` event below.
+            const vocab: usize = self.vocab_size;
+            for (0..step_len) |j| {
+                const pos: u32 = start + @as(u32, @intCast(j));
+                if (pos + 1 >= prompt_len) break;
+                const row_j = all_rows_buf[j * vocab .. (j + 1) * vocab];
+                const target_tok = req.prompt[pos + 1];
+                trailing_plp[trailing_plp_len] = sampler.computeLogprob(row_j, target_tok, lane.top_buf);
+                trailing_plp_len += 1;
+                if (trailing_plp_len == abi.MAX_EVENT_TOKENS) {
+                    var chunk_ev: abi.Event = .{
+                        .kind = .prefilled,
+                        .cached = lane.cached,
+                        .prompt_tokens = 0,
+                    };
+                    chunk_ev.setLogprobs(trailing_plp[0..trailing_plp_len]);
+                    trailing_plp_len = 0;
+                    if (req.sink.event(req.sink.ctx, req.id, &chunk_ev) == .stop) {
+                        self.finishLane(lanes, idx, .stop, .{});
+                        return true;
+                    }
+                }
+            }
+
             if (is_last) {
-                lane.dump_complete = true;
-                const last_off = (@as(usize, step_len) - 1) * @as(usize, self.vocab_size);
-                @memcpy(logits_work[0..self.vocab_size], prefill_logits_flat[last_off .. last_off + self.vocab_size]);
-                logits_written = self.vocab_size;
+                if (dump_active) lane.dump_complete = true;
+                const last_off = (@as(usize, step_len) - 1) * vocab;
+                @memcpy(logits_work[0..vocab], all_rows_buf[last_off .. last_off + vocab]);
+                logits_written = vocab;
+                if (lane.prefill_logits_scratch.len > 0) {
+                    self.gpa.free(lane.prefill_logits_scratch);
+                    lane.prefill_logits_scratch = &.{};
+                }
+            } else if (trailing_plp_len > 0) {
+                var chunk_ev: abi.Event = .{
+                    .kind = .prefilled,
+                    .cached = lane.cached,
+                    .prompt_tokens = 0,
+                };
+                chunk_ev.setLogprobs(trailing_plp[0..trailing_plp_len]);
+                trailing_plp_len = 0;
+                if (req.sink.event(req.sink.ctx, req.id, &chunk_ev) == .stop) {
+                    self.finishLane(lanes, idx, .stop, .{});
+                    return true;
+                }
             }
         } else {
             const pv = abi.Verdict.accept(self.vtable.prefill.?(
@@ -1603,11 +1678,14 @@ pub const EngineRuntime = struct {
         req.stats.prefill_ns = req.prefill_end_ns -| req.t0_ns;
         req.did_prefill = true;
 
-        const pre_ev: abi.Event = .{
+        var pre_ev: abi.Event = .{
             .kind = .prefilled,
             .cached = lane.cached,
             .prompt_tokens = prompt_len,
         };
+        if (trailing_plp_len > 0) {
+            pre_ev.setLogprobs(trailing_plp[0..trailing_plp_len]);
+        }
         if (req.sink.event(req.sink.ctx, req.id, &pre_ev) == .stop) {
             self.finishLane(lanes, idx, .stop, .{});
             return true;

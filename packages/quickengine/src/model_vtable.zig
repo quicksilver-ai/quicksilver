@@ -41,7 +41,8 @@ pub const QsModelInfo = extern struct {
     has_prefix_cache: u8 = 0,
     owns_tokenizer: u8 = 0,
     owns_template: u8 = 0,
-    _pad: [5]u8 = @splat(0),
+    supports_prompt_logprobs: u8 = 0,
+    _pad: [4]u8 = @splat(0),
 
     pub fn hasPrefixCache(self: *const QsModelInfo) bool {
         return self.has_prefix_cache != 0;
@@ -53,6 +54,10 @@ pub const QsModelInfo = extern struct {
 
     pub fn ownsTemplate(self: *const QsModelInfo) bool {
         return self.owns_template != 0;
+    }
+
+    pub fn supportsPromptLogprobs(self: *const QsModelInfo) bool {
+        return self.supports_prompt_logprobs != 0;
     }
 
     pub fn nameSlice(self: *const QsModelInfo) []const u8 {
@@ -82,7 +87,7 @@ pub const QsModelInfo = extern struct {
     pub fn validate(self: *const QsModelInfo) bool {
         if (self.size != @sizeOf(QsModelInfo)) return false;
         if (self.eos_len > MAX_MODEL_EOS) return false;
-        if (self.has_prefix_cache > 1 or self.owns_tokenizer > 1 or self.owns_template > 1) return false;
+        if (self.has_prefix_cache > 1 or self.owns_tokenizer > 1 or self.owns_template > 1 or self.supports_prompt_logprobs > 1) return false;
         _ = pb.acceptStr(&self.name) catch return false;
         _ = pb.acceptStr(&self.version) catch return false;
         _ = pb.acceptStr(&self.startup) catch return false;
@@ -269,6 +274,7 @@ comptime {
         if (@offsetOf(QsModelInfo, "has_prefix_cache") != 512) @compileError("QsModelInfo.has_prefix_cache offset mismatch");
         if (@offsetOf(QsModelInfo, "owns_tokenizer") != 513) @compileError("QsModelInfo.owns_tokenizer offset mismatch");
         if (@offsetOf(QsModelInfo, "owns_template") != 514) @compileError("QsModelInfo.owns_template offset mismatch");
+        if (@offsetOf(QsModelInfo, "supports_prompt_logprobs") != 515) @compileError("QsModelInfo.supports_prompt_logprobs offset mismatch");
 
         if (@sizeOf(QsModelVtable) != 248) @compileError("QsModelVtable v3 ABI size mismatch");
         if (@offsetOf(QsModelVtable, "size") != 0) @compileError("QsModelVtable.size offset mismatch");
