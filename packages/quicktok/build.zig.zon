@@ -9,6 +9,7 @@
         "src",
         "quickpack.lock",
         "quickpack.yaml",
+        "CITATIONS.md",
         "THIRD_PARTY_NOTICES.md",
     },
     .dependencies = .{
