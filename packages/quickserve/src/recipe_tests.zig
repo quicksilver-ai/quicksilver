@@ -3206,10 +3206,10 @@ test "serve.weight (#1456): schema parsing, inheritance across recipe chains, in
 
 const FAKE_QPK_EXE = "/opt/qpk/bin/qpk";
 
-fn fakeQpkVersion(allocator: Allocator, stdout: []const u8) anyerror!qs.recipes.QpkVersionOutput {
+fn fakeQpkVersion(allocator: Allocator, answer: []const u8) anyerror!qs.recipes.QpkVersionOutput {
     const exe = try allocator.dupe(u8, FAKE_QPK_EXE);
     errdefer allocator.free(exe);
-    return .{ .exe = exe, .stdout = try allocator.dupe(u8, stdout) };
+    return .{ .exe = exe, .answer = try allocator.dupe(u8, answer) };
 }
 
 /// A qpk that installs model packs.
@@ -3599,8 +3599,9 @@ test "qsrv reads the version of qpk before it installs a model pack, and names t
         errdefer std.debug.print("{s}\n", .{diag.message()});
         try std.testing.expectError(error.FileNotFound, Qpk.resolve(proj_dir, eng_dir, Qpk.versionFails, &diag));
         try std.testing.expectEqual(@as(usize, 0), Qpk.installs);
-        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "cannot read the version of qpk (FileNotFound)") != null);
-        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "`brew upgrade qpk`") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "found no qpk beside it or on PATH") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "`brew install quicksilver-ai/tap/qpk`") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "brew upgrade") == null);
     }
 
     // 4. Without the version callback qsrv installs nothing, and names the command instead.

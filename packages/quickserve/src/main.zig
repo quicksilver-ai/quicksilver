@@ -45,33 +45,40 @@ fn runQpkInstallWeight(
     }
 }
 
+const QPK_VERSION_TIMEOUT_S = 10;
+
 fn readQpkVersion(allocator: std.mem.Allocator, io: std.Io) anyerror!qs.recipes.QpkVersionOutput {
     const qpk_exe = try qs.diag.findSiblingExeAlloc(allocator, g_argv0, "qpk");
     errdefer allocator.free(qpk_exe);
 
+    // qpk prints its version on stderr.
     var qpk = try Program.start(io, .work, .{
         .argv = &.{ qpk_exe, "--version" },
         .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .ignore,
+        .stdout = .ignore,
+        .stderr = .pipe,
     });
     defer qpk.deinit();
-    const stdout = qpk.process.stdout.?.handle;
+    const deadline = qpk.now() + QPK_VERSION_TIMEOUT_S * std.time.ns_per_s;
+    const stderr = qpk.process.stderr.?.handle;
     var buf: [256]u8 = undefined;
     var len: usize = 0;
     while (len < buf.len) {
+        const left_ms = @divTrunc(deadline - qpk.now(), std.time.ns_per_ms);
+        if (left_ms <= 0) return error.QpkVersionFailed;
         var fds: [2]std.posix.pollfd = undefined;
-        fds[0] = .{ .fd = stdout, .events = std.posix.POLL.IN, .revents = 0 };
-        if (qpk.poll(&fds, null) == 0) continue;
-        const n = try std.posix.read(stdout, buf[len..]);
+        fds[0] = .{ .fd = stderr, .events = std.posix.POLL.IN, .revents = 0 };
+        if (qpk.poll(&fds, left_ms) == 0) continue;
+        const n = try std.posix.read(stderr, buf[len..]);
         if (n == 0) break;
         len += n;
     }
-    switch (try qpk.wait(null)) {
+    const term = qpk.wait(deadline) catch return error.QpkVersionFailed;
+    switch (term) {
         .exited => |code| if (code != 0) return error.QpkVersionFailed,
         else => return error.QpkVersionFailed,
     }
-    return .{ .exe = qpk_exe, .stdout = try allocator.dupe(u8, buf[0..len]) };
+    return .{ .exe = qpk_exe, .answer = try allocator.dupe(u8, buf[0..len]) };
 }
 
 fn leafRecipeLabel(resolved: *const qs.recipes.ResolvedServe) ?[]const u8 {

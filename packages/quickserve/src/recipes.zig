@@ -2577,20 +2577,21 @@ pub const QPK_MIN_VERSION = "0.7.3";
 /// The answer of `qpk --version`, from the qpk that `WeightInstallFn` runs. Both slices belong to the caller.
 pub const QpkVersionOutput = struct {
     exe: []u8,
-    stdout: []u8,
+    answer: []u8,
 
     pub fn deinit(self: *QpkVersionOutput, allocator: Allocator) void {
         allocator.free(self.exe);
-        allocator.free(self.stdout);
+        allocator.free(self.answer);
         self.* = undefined;
     }
 };
 
 pub const QpkVersionFn = *const fn (allocator: Allocator, io: std.Io) anyerror!QpkVersionOutput;
 
-const QPK_UPDATE_HINT = "qsrv needs qpk " ++ QPK_MIN_VERSION ++ " or newer to install a model pack, so it did not start the install. " ++
-    "Update qpk with `brew upgrade qpk`, or run the install script again: " ++
-    "`curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh`";
+const QPK_INSTALL_SCRIPT = "`curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh`";
+const QPK_NEEDED = "qsrv needs qpk " ++ QPK_MIN_VERSION ++ " or newer to install a model pack, so it did not start the install. ";
+const QPK_UPDATE_HINT = QPK_NEEDED ++ "Update qpk with `brew upgrade qpk`, or run the install script again: " ++ QPK_INSTALL_SCRIPT;
+const QPK_INSTALL_HINT = QPK_NEEDED ++ "Install qpk with `brew install quicksilver-ai/tap/qpk`, or with the install script: " ++ QPK_INSTALL_SCRIPT;
 
 /// Reads `X.Y.Z` as three numbers.
 fn parseVersionNumbers(text: []const u8) ?[3]u32 {
@@ -2604,11 +2605,15 @@ fn parseVersionNumbers(text: []const u8) ?[3]u32 {
 /// version cannot be read. Reads `qpk X.Y.Z` as the install script does: the first two words.
 fn requireQpkVersion(allocator: Allocator, io: std.Io, version_fn: QpkVersionFn, diag: ?*Diagnostic) !void {
     var out = version_fn(allocator, io) catch |err| {
-        setDiag(diag, "qsrv cannot read the version of qpk ({s}). " ++ QPK_UPDATE_HINT, .{@errorName(err)});
+        if (err == error.FileNotFound) {
+            setDiag(diag, "qsrv found no qpk beside it or on PATH. " ++ QPK_INSTALL_HINT, .{});
+        } else {
+            setDiag(diag, "qsrv cannot read the version of qpk ({s}). " ++ QPK_UPDATE_HINT, .{@errorName(err)});
+        }
         return err;
     };
     defer out.deinit(allocator);
-    var words = std.mem.tokenizeAny(u8, out.stdout, " \t\r\n");
+    var words = std.mem.tokenizeAny(u8, out.answer, " \t\r\n");
     const name = words.next() orelse "";
     const version = words.next() orelse "";
     const have = (if (std.mem.eql(u8, name, "qpk")) parseVersionNumbers(version) else null) orelse {
@@ -4136,7 +4141,7 @@ test "error-path: resolveProjectModel" {
         fn qpkVersion(a: Allocator, _: std.Io) anyerror!QpkVersionOutput {
             const exe = try a.dupe(u8, "qpk");
             errdefer a.free(exe);
-            return .{ .exe = exe, .stdout = try a.dupe(u8, "qpk " ++ QPK_MIN_VERSION ++ "\n") };
+            return .{ .exe = exe, .answer = try a.dupe(u8, "qpk " ++ QPK_MIN_VERSION ++ "\n") };
         }
     };
     Installer.target_dir = tok_dir_path;
