@@ -168,16 +168,42 @@ def make_signed_bare_repo(
     return bare, commit_sha
 
 
+def ask_github(url: str) -> tuple[int, bytes]:
+    """Status and body of GitHub's own answer. No answer counts as 502."""
+    got = subprocess.run(
+        ["curl", "-sSL", "--max-time", "300", "-w", "\n%{http_code}", url],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+    )
+    body, _, code = got.stdout.rpartition(b"\n")
+    return (int(code) if got.returncode == 0 else 502), body
+
+
 def start_local_release_server(
     release_root: str,
     repo_releases: dict[str, list[dict]],
     bare_repos: dict[str, str],
+    public: dict[str, list[dict]] | None = None,
 ):
-    """Serve staged local-release directories + signed tag metadata over 127.0.0.1 HTTP."""
+    """Serve staged local-release directories + signed tag metadata over 127.0.0.1 HTTP.
+
+    `public` maps a repository to GitHub's own list of its releases. With it, the server lists those after the
+    staged ones, and asks GitHub for everything that it does not have. Without it, nothing leaves this machine.
+    """
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             pass
+
+        def _not_staged(self, url: str):
+            if public is None:
+                self._send_json(404, {"message": "Not Found"})
+                return
+            code, body = ask_github(url)
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
         def _send_json(self, code: int, obj):
             body = json.dumps(obj).encode("utf-8")
@@ -191,16 +217,18 @@ def start_local_release_server(
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             base_url = f"http://127.0.0.1:{self.server.server_port}"
+            api_url = f"https://api.github.com{self.path}"
 
             m = re.match(r"^/repos/([^/]+/[^/]+)/releases$", path)
             if m:
                 slug = m.group(1)
                 rels = repo_releases.get(slug)
-                if rels is None:
-                    self._send_json(404, {"message": "Not Found"})
+                listed = (public or {}).get(slug)
+                if rels is None and listed is None:
+                    self._not_staged(api_url)
                     return
                 out = []
-                for rel in rels:
+                for rel in rels or []:
                     tag = rel["tag"]
                     rel_dir = rel["dir"]
                     assets = []
@@ -221,7 +249,7 @@ def start_local_release_server(
                         "target_commitish": rel["commit"],
                         "assets": assets,
                     })
-                self._send_json(200, out)
+                self._send_json(200, out + (listed or []))
                 return
 
             mt = re.match(r"^/repos/([^/]+/[^/]+)/git/tags/([0-9a-f]{40})$", path)
@@ -229,7 +257,7 @@ def start_local_release_server(
                 slug, tag_sha = mt.group(1), mt.group(2)
                 bare = bare_repos.get(slug)
                 if not bare:
-                    self._send_json(404, {"message": "Not Found"})
+                    self._not_staged(api_url)
                     return
                 cat = subprocess.run(
                     ["git", "--git-dir", bare, "cat-file", "tag", tag_sha],
@@ -238,7 +266,7 @@ def start_local_release_server(
                     text=True,
                 )
                 if cat.returncode != 0:
-                    self._send_json(404, {"message": "Not Found"})
+                    self._not_staged(api_url)
                     return
                 obj_sha = ""
                 obj_type = ""
@@ -295,10 +323,16 @@ def start_local_release_server(
                         self.end_headers()
                         self.wfile.write(data)
                         return
+                # qpk loads a locked release from /download/<tag>/<file>, without the name of the repository.
+                tag, _, aname = tail.partition("/")
+                for slug, listed in (public or {}).items():
+                    if any(rel["tag_name"] == urllib.parse.unquote(tag) for rel in listed):
+                        self._not_staged(f"https://github.com/{slug}/releases/download/{tag}/{aname}")
+                        return
                 self.send_error(404)
                 return
 
-            self.send_error(404)
+            self._not_staged(api_url)
 
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
