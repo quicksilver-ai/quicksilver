@@ -4144,7 +4144,7 @@ test "error-path: sourceLayoutForPublish, buildAndVerifyAutoSourceArchive" {
             if (verifySuppliedSourceArchive(alloc, io_h, odb_p, "packages/demo", "demo", "0.1.0", "demo-v0.1.0", true, &.{}, st_p, tar_p, .{ .path_override = "/nonexistent" })) |_| {} else |err| {
                 if (err == error.OutOfMemory) return err;
             }
-            const neighbours: publish_gate.Neighbours = .{ .repo = null, .pkg_rel = "packages/demo", .deps = &.{} };
+            const neighbours: publish_gate.Neighbours = .{ .repo = null, .pkg_rel = "packages/demo", .name = "demo", .deps = &.{} };
             if (buildAndVerifyAutoSourceArchive(alloc, io_h, odb_p, odb_p, "packages/demo", "demo", &neighbours, "0123456789abcdef0123456789abcdef01234567", &.{}, st_p, .{ .path_override = "/nonexistent" })) |_| {} else |err| {
                 if (err == error.OutOfMemory) return err;
             }

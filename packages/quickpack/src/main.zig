@@ -2928,7 +2928,7 @@ fn validatePublishPackage(
     const tool_env = tools.EnvLookup.fromEnvironMap(env_map);
     const origin_slug = try publish_release.resolveRemoteRepoSlugAlloc(allocator, io, worktree_top, remote, tool_env);
     defer if (origin_slug) |s| allocator.free(s);
-    const neighbours: publish_gate.Neighbours = .{ .repo = origin_slug, .pkg_rel = pkg_rel, .kind = m.package_kind orelse .lib, .deps = m.deps.items };
+    const neighbours: publish_gate.Neighbours = .{ .repo = origin_slug, .pkg_rel = pkg_rel, .kind = m.package_kind orelse .lib, .name = m.name, .deps = m.deps.items };
 
     // A supplied archive brings the packages of its repository itself.
     var commit_deps: ?publish_gate.CommitDeps = if (source_archive_path == null) blk: {
@@ -3226,7 +3226,7 @@ fn validatePublishPackage(
                 defer dep_dir.close();
                 const dep_text = try fsopen.readAlloc(a, dep_dir.fd, manifest.MANIFEST_FILE, .{ .source = .project, .max_bytes = 4 * 1024 * 1024 });
                 const dep_m = try manifest.Manifest.parseFromYaml(a, dep_text);
-                const dep_neighbours: publish_gate.Neighbours = .{ .repo = origin_slug, .pkg_rel = dep.folder, .deps = dep_m.deps.items };
+                const dep_neighbours: publish_gate.Neighbours = .{ .repo = origin_slug, .pkg_rel = dep.folder, .kind = dep_m.package_kind orelse .lib, .name = dep_m.name, .deps = dep_m.deps.items };
                 const dep_lock_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dep_tree, manifest.LOCK_FILE });
                 const dep_lf = try resolution.loadReader(a, io, dep_lock_path, lock_reader.policyFor(.publish, process_scope.get()));
                 const dep_sel = try selectTargetLockSection(a, io, target_env, &dep_m, explicit_ep, explicit_dev, &dep_lf, "qpk publish", false);

@@ -781,8 +781,9 @@ pub const Neighbours = struct {
     repo: ?[]const u8,
     /// Folder of the package in the repository.
     pkg_rel: []const u8,
-    /// `package.kind`. It decides the folder of the package in a project.
+    /// `package.kind` and `package.name`. They decide the folder of the package in a project.
     kind: manifest.DepKind = .lib,
+    name: []const u8,
     deps: []const manifest.DepSpec,
 
     fn isOwn(self: *const Neighbours, dep: *const manifest.DepSpec) bool {
@@ -843,7 +844,7 @@ pub const Neighbours = struct {
             const right_in_project = eqlOptional(in_project, installed);
             if (!self.isOwn(dep)) {
                 if (right_in_project or eqlOptional(here, installed)) return true;
-            } else if (in_zon and right_in_project and eqlOptional(here, self.folderOf(dep) orelse continue)) return true;
+            } else if (in_zon and right_in_project and (self.isAtTop() or eqlOptional(here, self.folderOf(dep) orelse continue))) return true;
         }
         return false;
     }
@@ -855,8 +856,8 @@ pub const Neighbours = struct {
             defer allocator.free(path);
             for (self.deps) |*dep| if (try self.isPlaceOf(allocator, dep, path)) return;
         }
-        // A package at the top of its repository has one place for them, and that one stays.
-        if (self.pkg_rel.len == 0 or std.mem.eql(u8, self.pkg_rel, ".")) return;
+        // A build of a package at the top of its repository has them there in every qpk.
+        if (self.isAtTop()) return;
         const here = (try resolveFrom(allocator, self.pkg_rel, dir_rel, literal)) orelse return;
         defer allocator.free(here);
         for (self.deps) |*dep| {
@@ -868,7 +869,10 @@ pub const Neighbours = struct {
                 if (t.tag != .string_literal) continue;
                 const other = std.zig.string_literal.parseAlloc(allocator, src[t.loc.start..t.loc.end]) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => continue,
+                    else => {
+                        std.debug.print("qpk publish: {s}: a build file has an invalid string literal\n", .{pkg_name});
+                        return error.NotStandalone;
+                    },
                 };
                 defer allocator.free(other);
                 const path = (try self.resolveInProject(allocator, dir_rel, other)) orelse continue;
@@ -883,6 +887,12 @@ pub const Neighbours = struct {
         }
     }
 
+    /// The package is at the top of its repository. Its own build has the others below it, in `.quickpack/`. In a
+    /// project they lie beside it, so its build.zig.zon may name both places and build.zig takes the one that is there.
+    fn isAtTop(self: *const Neighbours) bool {
+        return self.pkg_rel.len == 0 or std.mem.eql(u8, self.pkg_rel, ".");
+    }
+
     fn isPlaceOf(_: *const Neighbours, allocator: Allocator, dep: *const manifest.DepSpec, path: []const u8) Allocator.Error!bool {
         const installed = try store.lockInstallPath(allocator, dep.kind, dep.name);
         defer allocator.free(installed);
@@ -890,9 +900,7 @@ pub const Neighbours = struct {
     }
 
     fn resolveInProject(self: *const Neighbours, allocator: Allocator, dir_rel: []const u8, literal: []const u8) Allocator.Error!?[]u8 {
-        // A package at the top of its repository has the others below itself.
-        if (self.pkg_rel.len == 0 or std.mem.eql(u8, self.pkg_rel, ".")) return null;
-        const place = try store.lockInstallPath(allocator, self.kind, std.fs.path.basename(self.pkg_rel));
+        const place = try store.lockInstallPath(allocator, self.kind, self.name);
         defer allocator.free(place);
         return resolveFrom(allocator, place, dir_rel, literal);
     }
@@ -1026,7 +1034,7 @@ pub fn readCommitDeps(
         }
         if (at == items.items.len) break;
         user = items.items[at].name;
-        from = .{ .repo = neighbours.repo, .pkg_rel = items.items[at].folder, .deps = deps_of.items[at] };
+        from = .{ .repo = neighbours.repo, .pkg_rel = items.items[at].folder, .name = user, .deps = deps_of.items[at] };
         at += 1;
     }
     var released: std.ArrayListUnmanaged(CommitDep) = .empty;
@@ -1100,7 +1108,7 @@ test "error-path: readCommitDeps" {
         defer gpa.free(own);
         var m = try manifest.Manifest.parseFromYaml(gpa, own);
         defer m.deinit();
-        const neighbours: Neighbours = .{ .repo = "acme/mono", .pkg_rel = "packages/pkg", .deps = m.deps.items };
+        const neighbours: Neighbours = .{ .repo = "acme/mono", .pkg_rel = "packages/pkg", .name = "pkg", .deps = m.deps.items };
         if (case.err) |want| {
             try std.testing.expectError(want, readCommitDeps(gpa, dir.fd, "pkg", &neighbours, case.ready_built));
             continue;
@@ -1133,7 +1141,7 @@ test "error-path: readCommitDeps" {
     defer gpa.free(own);
     var m = try manifest.Manifest.parseFromYaml(gpa, own);
     defer m.deinit();
-    const neighbours: Neighbours = .{ .repo = "acme/mono", .pkg_rel = "packages/pkg", .deps = m.deps.items };
+    const neighbours: Neighbours = .{ .repo = "acme/mono", .pkg_rel = "packages/pkg", .name = "pkg", .deps = m.deps.items };
     const runs = try qsgate.run(struct {
         fn body(al: Allocator, fd: fsopen.Fd, n: *const Neighbours) !void {
             var got = try readCommitDeps(al, fd, "pkg", n, false);
@@ -1526,7 +1534,7 @@ pub fn validateStandaloneArchive(
     try validateArchiveDirRecursive(allocator, archive_root_fd, archive_root_fd, "", pkg_name, null, neighbours);
 }
 
-const no_neighbours: Neighbours = .{ .repo = null, .pkg_rel = "packages/pkg", .deps = &.{} };
+const no_neighbours: Neighbours = .{ .repo = null, .pkg_rel = "packages/pkg", .name = "pkg", .deps = &.{} };
 
 test "a package may name the folder of a dependency, and no other path outside (#1291)" {
     const qsgate = @import("qsgate");
@@ -1581,6 +1589,13 @@ test "a package may name the folder of a dependency, and no other path outside (
         .{ .repo = "acme/fork", .pkg_rel = "packages/groups/pkg", .in_build = true, .ok = true },
         .{ .repo = "acme/fork", .kind = .kernel, .in_build = true },
         .{ .repo = "acme/fork", .kind = .kernel, .path = "../../libs/sib", .in_build = true, .ok = true },
+        // A package at the top of its repository may name the place in a project, of its own packages too.
+        .{ .repo = "acme/fork", .pkg_rel = ".", .ok = true },
+        .{ .repo = "acme/fork", .pkg_rel = "", .in_build = true, .ok = true },
+        .{ .pkg_rel = ".", .ok = true },
+        .{ .pkg_rel = ".", .in_build = true },
+        .{ .repo = "acme/fork", .pkg_rel = ".", .path = "../other" },
+        .{ .repo = "acme/fork", .pkg_rel = ".", .path = "../../sib" },
         // An older qpk has it at the top of the repository. That place alone is not enough.
         .{ .repo = "acme/fork", .path = installed },
         .{ .repo = "acme/fork", .path = installed, .in_build = true },
@@ -1599,7 +1614,7 @@ test "a package may name the folder of a dependency, and no other path outside (
         try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = if (case.in_build) ".{}\n" else text });
         var m = try manifest.Manifest.parseFromYaml(gpa, case.yaml);
         defer m.deinit();
-        const neighbours: Neighbours = .{ .repo = case.repo, .pkg_rel = case.pkg_rel, .kind = case.kind, .deps = m.deps.items };
+        const neighbours: Neighbours = .{ .repo = case.repo, .pkg_rel = case.pkg_rel, .kind = case.kind, .name = "pkg", .deps = m.deps.items };
         const folder = validateStandalonePackage(gpa, dir.fd, &m, &neighbours);
         const archive = validateStandaloneArchive(gpa, dir.fd, "pkg", &neighbours);
         if (case.ok) {
@@ -1618,7 +1633,7 @@ test "a package may name the folder of a dependency, and no other path outside (
     try tmp.dir.writeFile(io, .{ .sub_path = "tools/build.zig.zon", .data = ".{ .p = \"../../sib\" }\n" });
     var m = try manifest.Manifest.parseFromYaml(gpa, own);
     defer m.deinit();
-    const neighbours: Neighbours = .{ .repo = repo, .pkg_rel = "packages/pkg", .deps = m.deps.items };
+    const neighbours: Neighbours = .{ .repo = repo, .pkg_rel = "packages/pkg", .name = "pkg", .deps = m.deps.items };
     const runs = try qsgate.run(struct {
         fn body(a: Allocator, fd: fsopen.Fd, mf: *const manifest.Manifest, n: *const Neighbours) !void {
             try std.testing.expect(try validateStandalonePackage(a, fd, mf, n));
