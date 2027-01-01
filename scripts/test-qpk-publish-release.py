@@ -2834,6 +2834,15 @@ def main():
             ep_failures.append(f"mixed: expected a build section with two marked entries:\n{lock_text}")
         if not os.path.isfile(os.path.join(project, ".quickpack/libs/local/marker")):
             ep_failures.append("mixed: the local package was not built")
+
+        # A native program in a source is refused. Only the ready-built package above may have one.
+        shutil.copy(os.path.join(ep_stage, "zig-out/bin/pkg-ep-cli"), os.path.join(local_pkg, "tool"))
+        for step in (["approve", "local"], ["approve", "--update", "local"]):
+            r = run_cmd([qpk, *step, "--endpoint", "cpu"], cwd=project, env=env, check=False)
+            if r.returncode == 0 or "tool (unexpected-native-binary)" not in r.stderr:
+                ep_failures.append(f"mixed: qpk {' '.join(step)} took a source with a native program: rc {r.returncode}: {r.stderr.strip()[-300:]}")
+        if open(os.path.join(project, "quickpack.lock")).read() != lock_text:
+            ep_failures.append("mixed: a refused approval changed the lock file")
         assert not ep_failures, "\n".join(ep_failures)
         print("PASS T18 (#1836): install of a ready-built package with a build command, alone and beside a built package")
 
