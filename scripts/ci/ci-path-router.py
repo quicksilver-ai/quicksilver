@@ -483,6 +483,8 @@ OP_ZIG_EXACT: dict[str, tuple[str, ...]] = {
     "packages/quickgroup-ops-host/src/mlx_sdpa_stock.zig": ("sdpa",),
     "packages/quickgroup-ops-host/src/mlx_nax_gemm.zig": ("matmul",),
     "packages/quickgroup-ops-host/src/mlx_nax_qmm.zig": ("quant",),
+    "packages/quickgroup-nax-bf16-host/src/dispatch.zig": ("fusion",),
+    "packages/quickgroup-nax-int8-host/src/dispatch.zig": ("fusion",),
     "packages/quickmlx/src/mlx_mxfp.zig": ("quant",),
     "packages/quickmlx/test/quant_admit_rows.zig": ("quant",),
     "packages/qs_test_support/src/rms_reference.zig": ("norm",),
@@ -548,11 +550,10 @@ GROUP_SCAFFOLD_DEFAULTS: dict[str, tuple[str, ...]] = {
     "nax_int8": ("fusion",),
     "ops": ("sdpa", "matmul", "quant", "norm", "reduce", "rope", "movement"),
 }
-# Host code is no scaffold: tests of several families dispatch it, so a change runs the full set. The files of the ops
-# group that belong to one family are in OP_ZIG_EXACT, and ops.zig is a hub file.
+# The host code in packages/quickgroup-*-host is no scaffold: tests of several families dispatch it, so a change runs the
+# full set. Its files that belong to one family are in OP_ZIG_EXACT, and ops.zig is a hub file.
 GROUP_SCAFFOLD_RE = re.compile(
-    r"^(?!packages/groups/(?:llm/src/(?:host|kv|llm)|ops/src/(?:host|cuda_tuning))\.zig$)"
-    r"packages/groups/(elem|formats|fusion|gather|llm|nax|nax_bf16|nax_int8|ops)/"
+    r"^packages/groups/(elem|formats|fusion|gather|llm|nax|nax_bf16|nax_int8|ops)/"
     r"(backends\.tsv|root\.zig|msl\.zig|quickpack\.yaml|NOTICE|src/.*\.zig|test/.*\.zig)$"
 )
 
@@ -572,6 +573,8 @@ NON_GPU_GLOBS: tuple[str, ...] = (
     "packages/quickquant/**",
     "packages/quickweights/**",
     "packages/quickkv/**",
+    "packages/quickgroup-*-host/NOTICE",
+    "packages/quickgroup-*-host/quickpack.yaml",
     "packages/quickllm/quickpack.yaml",
     "packages/quickllm/src/op_contract_tests.zig",
     "packages/quickllm/src/residency_hold_tests.zig",
