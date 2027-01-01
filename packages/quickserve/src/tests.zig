@@ -10550,3 +10550,308 @@ test "conc-ux: server_shutting_down refusal logs (ActiveGeneration + HttpServer)
         }
     }
 }
+
+var http_prompt_lp_model_registered: std.atomic.Value(bool) = .init(false);
+
+const HttpPromptLpMockModel = struct {
+    const vocab_size: usize = HttpDumpMockModel.vocab_size;
+    const chunk_size: u32 = 4;
+
+    slot_tokens: [128]u32 = @splat(0),
+    slot_len: u32 = 0,
+
+    fn probe(model_dir: qe.Str, _: qe.Str, out_v: *qe.Verdict) callconv(.c) bool {
+        if (std.mem.eql(u8, qe.items(u8, model_dir), "http-prompt-lp://model")) {
+            out_v.* = qe.Verdict.ok;
+            return true;
+        }
+        return false;
+    }
+
+    fn loadBytes(_: *const qe.Open, out_bytes: *u64) callconv(.c) qe.Verdict {
+        out_bytes.* = 1024;
+        return qe.Verdict.ok;
+    }
+
+    fn open(_: *const qe.Open, out_info: *qe.QsModelInfo, out_v: *qe.Verdict) callconv(.c) ?*anyopaque {
+        const m = std.heap.smp_allocator.create(HttpPromptLpMockModel) catch {
+            out_v.* = qe.Verdict.refuse(.failed, "oom");
+            return null;
+        };
+        m.* = .{};
+        out_info.* = .{
+            .vocab_size = vocab_size,
+            .context_window = 64,
+            .max_concurrent = 2,
+            .prefill_chunk_size = chunk_size,
+            .supports_prompt_logprobs = 1,
+        };
+        const eos = [_]u32{vocab_size - 1};
+        out_info.setEos(&eos);
+        out_v.* = qe.Verdict.ok;
+        return @ptrCast(m);
+    }
+
+    fn close(h: *anyopaque) callconv(.c) void {
+        const m: *HttpPromptLpMockModel = @ptrCast(@alignCast(h));
+        std.heap.smp_allocator.destroy(m);
+    }
+
+    fn allocSlot(h: *anyopaque, _: u64, _: qe.Span(u32), _: *const qe.CacheHint, out_slot: *u64, out_cached: *u32) callconv(.c) qe.Verdict {
+        const m: *HttpPromptLpMockModel = @ptrCast(@alignCast(h));
+        m.slot_len = 0;
+        out_slot.* = 1;
+        out_cached.* = 0;
+        return qe.Verdict.ok;
+    }
+
+    fn freeSlot(_: *anyopaque, _: u64, _: u32, _: u64) callconv(.c) void {}
+
+    fn rewindSlot(_: *anyopaque, _: u64, _: u32) callconv(.c) qe.Verdict {
+        return qe.Verdict.ok;
+    }
+
+    fn prefill(
+        h: *anyopaque,
+        _: u64,
+        tokens: qe.Span(u32),
+        start_pos: u32,
+        last: bool,
+        out_logits: ?[*]f32,
+        logits_cap: usize,
+        out_written: *usize,
+    ) callconv(.c) qe.Verdict {
+        const m: *HttpPromptLpMockModel = @ptrCast(@alignCast(h));
+        const toks = qe.items(u32, tokens);
+        for (toks, 0..) |t, i| {
+            m.slot_tokens[start_pos + i] = t;
+        }
+        m.slot_len = start_pos + @as(u32, @intCast(toks.len));
+        if (out_logits) |ptr| {
+            const want_all = toks.len * vocab_size;
+            if (logits_cap >= want_all) {
+                for (0..toks.len) |i| {
+                    const prefix_end = start_pos + i + 1;
+                    HttpDumpMockModel.fillRow(m.slot_tokens[0..prefix_end], ptr[i * vocab_size .. (i + 1) * vocab_size]);
+                }
+                out_written.* = want_all;
+                return qe.Verdict.ok;
+            }
+            if (last and logits_cap >= vocab_size) {
+                HttpDumpMockModel.fillRow(m.slot_tokens[0..m.slot_len], ptr[0..vocab_size]);
+                out_written.* = vocab_size;
+                return qe.Verdict.ok;
+            }
+        }
+        out_written.* = 0;
+        return qe.Verdict.ok;
+    }
+
+    fn decodeStep(
+        h: *anyopaque,
+        _: qe.Span(u64),
+        tokens: qe.Span(u32),
+        out_logits: [*]f32,
+        logits_cap: usize,
+        out_written: *usize,
+    ) callconv(.c) qe.Verdict {
+        const m: *HttpPromptLpMockModel = @ptrCast(@alignCast(h));
+        const toks = qe.items(u32, tokens);
+        if (logits_cap < toks.len * vocab_size) return qe.Verdict.refuse(.failed, "small");
+        m.slot_tokens[m.slot_len] = toks[0];
+        m.slot_len += 1;
+        HttpDumpMockModel.fillRow(m.slot_tokens[0..m.slot_len], out_logits[0..vocab_size]);
+        out_written.* = vocab_size;
+        return qe.Verdict.ok;
+    }
+
+    fn memoryStats(_: *anyopaque, out: *qe.Memory) callconv(.c) void {
+        out.* = .{};
+    }
+
+    fn vtable() qe.QsModelVtable {
+        return .{
+            .probe = probe,
+            .load_bytes = loadBytes,
+            .open = open,
+            .close = close,
+            .alloc_slot = allocSlot,
+            .free_slot = freeSlot,
+            .rewind_slot = rewindSlot,
+            .prefill = prefill,
+            .decode_step = decodeStep,
+            .memory_stats = memoryStats,
+        };
+    }
+};
+
+test "http: /v1/completions echo+logprobs returns real prompt token_logprobs and top_logprobs without --prompt-logits-dump" {
+    if (!http_prompt_lp_model_registered.swap(true, .acq_rel)) {
+        const vt = HttpPromptLpMockModel.vtable();
+        try std.testing.expectEqual(qe.QS_ENGINE_OK, qe.qs_engine_register_model(&vt));
+    }
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var verdict: qe.Verdict = .{};
+    var host = try qs.EngineHost.open(gpa, &qe.builtin_engine, .{
+        .model_dir = "http-prompt-lp://model",
+        .served_model_name = "prompt-lp-model",
+        .max_concurrent = 2,
+    }, 1700000000, &verdict);
+    defer host.close();
+    try std.testing.expect(host.info.caps.prompt_logprobs);
+    try std.testing.expectEqual(@as(u32, 2), host.info.max_concurrent);
+
+    const SmallTok = struct {
+        fn enc(_: ?*anyopaque, a: Allocator, text: []const u8, _: qs.EncodeOptions) qs.TokenizerError![]u32 {
+            const out = try a.alloc(u32, text.len);
+            for (text, out) |c, *id| id.* = c % 15;
+            return out;
+        }
+        fn bytes(_: ?*anyopaque, id: u32) ?[]const u8 {
+            const tbl = [_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "<eos>" };
+            return if (id < tbl.len) tbl[id] else "";
+        }
+    };
+    var tok = qs.Tokenizer.initMock(.{
+        .encode_fn = SmallTok.enc,
+        .token_bytes_fn = SmallTok.bytes,
+    });
+
+    var quiet_sink = qs.diag.LogSink.discard();
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .diag_sink = &quiet_sink,
+        .prompt_logits_dump_enabled = false,
+    });
+    defer srv.deinit();
+    const port = srv.bound_port;
+
+    const th = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        th.join();
+    }
+
+    const prompt_ids = [_]u32{ 2, 5, 1, 9, 4, 7 };
+
+    // 1. Non-streaming echo+logprobs: index 0 is null; indices 1..5 match exact prompt logprobs & top-2.
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions",
+            \\{"model":"prompt-lp-model","prompt":[2,5,1,9,4,7],"max_tokens":1,"temperature":0,"echo":true,"logprobs":2,"stream":false}
+        , null);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, r.body, .{});
+        defer parsed.deinit();
+        const lps = parsed.value.object.get("choices").?.array.items[0].object.get("logprobs").?.object;
+        const tok_lps = lps.get("token_logprobs").?.array.items;
+        const top_lps = lps.get("top_logprobs").?.array.items;
+        try std.testing.expectEqual(@as(usize, prompt_ids.len + 1), tok_lps.len);
+        try std.testing.expectEqual(@as(usize, prompt_ids.len + 1), top_lps.len);
+        try std.testing.expect(tok_lps[0] == .null);
+        try std.testing.expect(top_lps[0] == .null);
+
+        var row_buf: [HttpPromptLpMockModel.vocab_size]f32 = undefined;
+        var top_buf: [2]qe.Bias = undefined;
+        for (0..prompt_ids.len - 1) |pos| {
+            HttpDumpMockModel.fillRow(prompt_ids[0 .. pos + 1], &row_buf);
+            const want = qe.sampler.computeLogprob(&row_buf, prompt_ids[pos + 1], &top_buf);
+            const got_lp: f64 = switch (tok_lps[pos + 1]) {
+                .float => |f| f,
+                .integer => |iv| @floatFromInt(iv),
+                else => return error.TestUnexpectedResult,
+            };
+            try std.testing.expectApproxEqAbs(@as(f64, want.logprob), got_lp, 1e-4);
+
+            const top_obj = top_lps[pos + 1].object;
+            try std.testing.expectEqual(@as(usize, 2), top_obj.count());
+            for (0..2) |j| {
+                const key = SmallTok.bytes(null, want.top[j].token).?;
+                const tv = top_obj.get(key) orelse return error.TestUnexpectedResult;
+                const got_top: f64 = switch (tv) {
+                    .float => |f| f,
+                    .integer => |iv| @floatFromInt(iv),
+                    else => return error.TestUnexpectedResult,
+                };
+                try std.testing.expectApproxEqAbs(@as(f64, want.top[j].bias), got_top, 1e-4);
+            }
+        }
+        // Generated token at index 6 is also populated (non-null).
+        try std.testing.expect(tok_lps[prompt_ids.len] != .null);
+        try std.testing.expect(top_lps[prompt_ids.len] == .object);
+    }
+
+    // 2. Streaming echo+logprobs: echoed prompt SSE chunk carries real prompt logprobs (not all-null).
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions",
+            \\{"model":"prompt-lp-model","prompt":[2,5,1,9,4,7],"max_tokens":1,"temperature":0,"echo":true,"logprobs":2,"stream":true}
+        , null);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"token_logprobs\":[null,-") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"top_logprobs\":[null,{") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "data: [DONE]") != null);
+    }
+
+    // 3. RequestBridge fails closed if an engine emits more prompt_logprobs than prompt_len - 1.
+    {
+        var plp_buf: [2]qs.stream_bridge.LogprobSnapshot = undefined;
+        var bridge = qs.stream_bridge.RequestBridge.initWithPromptLogprobs(io, null, &plp_buf);
+        const s = bridge.sink();
+        var ev: qe.Event = .{ .kind = .prefilled, .prompt_tokens = 3 };
+        const three = [_]qe.Logprob{
+            .{ .token = 1, .logprob = -0.1 },
+            .{ .token = 2, .logprob = -0.2 },
+            .{ .token = 3, .logprob = -0.3 },
+        };
+        ev.setLogprobs(&three);
+        try std.testing.expectEqual(qe.Action.stop, s.event(s.ctx, 99, &ev));
+        const fin: qe.Event = .{ .kind = .finished, .reason = .stop };
+        _ = s.event(s.ctx, 99, &fin);
+        const term = bridge.waitFinished();
+        try std.testing.expectEqual(qe.Reason.failed, term.reason);
+        try std.testing.expect(std.mem.indexOf(u8, term.verdict.whySlice(), "more prompt_logprobs than prompt tokens") != null);
+    }
+
+    // 4. Short prompt_logprobs delivery (engine declares Caps.prompt_logprobs=true but emits 0 prompt logprobs)
+    //    fails closed with HTTP 500 instead of silently padding prompt logprobs with nulls.
+    {
+        var short_fake: FakeEngineState = .{
+            .gpa = gpa,
+            .io = io,
+            .caps = .{ .logprobs = true, .prompt_logprobs = true },
+        };
+        g_fake_state = &short_fake;
+        defer g_fake_state = null;
+
+        var sv: qe.Verdict = .{};
+        var shost = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+            .model_dir = "/models/short-plp",
+            .served_model_name = "short-plp-model",
+        }, 1700000000, &sv);
+        defer shost.close();
+
+        var ssrv = try qs.HttpServer.bind(gpa, io, &shost, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .diag_sink = &quiet_sink,
+        });
+        defer ssrv.deinit();
+        const sth = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&ssrv});
+        defer {
+            ssrv.stop();
+            sth.join();
+        }
+        var r_short = try sendRawHttp(gpa, io, ssrv.bound_port, "POST", "/v1/completions",
+            \\{"model":"short-plp-model","prompt":[2,5,1],"max_tokens":1,"echo":true,"logprobs":1,"stream":false}
+        , null);
+        defer r_short.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 500), r_short.status);
+        try std.testing.expect(std.mem.indexOf(u8, r_short.body, "incomplete prompt logprobs") != null);
+    }
+}
