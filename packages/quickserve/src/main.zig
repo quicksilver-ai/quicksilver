@@ -45,6 +45,35 @@ fn runQpkInstallWeight(
     }
 }
 
+fn readQpkVersion(allocator: std.mem.Allocator, io: std.Io) anyerror!qs.recipes.QpkVersionOutput {
+    const qpk_exe = try qs.diag.findSiblingExeAlloc(allocator, g_argv0, "qpk");
+    errdefer allocator.free(qpk_exe);
+
+    var qpk = try Program.start(io, .work, .{
+        .argv = &.{ qpk_exe, "--version" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer qpk.deinit();
+    const stdout = qpk.process.stdout.?.handle;
+    var buf: [256]u8 = undefined;
+    var len: usize = 0;
+    while (len < buf.len) {
+        var fds: [2]std.posix.pollfd = undefined;
+        fds[0] = .{ .fd = stdout, .events = std.posix.POLL.IN, .revents = 0 };
+        if (qpk.poll(&fds, null) == 0) continue;
+        const n = try std.posix.read(stdout, buf[len..]);
+        if (n == 0) break;
+        len += n;
+    }
+    switch (try qpk.wait(null)) {
+        .exited => |code| if (code != 0) return error.QpkVersionFailed,
+        else => return error.QpkVersionFailed,
+    }
+    return .{ .exe = qpk_exe, .stdout = try allocator.dupe(u8, buf[0..len]) };
+}
+
 fn leafRecipeLabel(resolved: *const qs.recipes.ResolvedServe) ?[]const u8 {
     if (resolved.chain.len == 0) return null;
     return resolved.chain[resolved.chain.len - 1].name;
@@ -639,6 +668,7 @@ pub fn main(init: std.process.Init) !void {
                 .endpoint = backend_res.resolution.backend,
                 .picker = picker_io,
                 .install_weight_fn = runQpkInstallWeight,
+                .qpk_version_fn = readQpkVersion,
             }, &model_diag) catch |err| {
                 if (model_diag.message().len > 0) {
                     std.debug.print("qsrv: {s}\n", .{model_diag.message()});

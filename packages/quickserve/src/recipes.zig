@@ -2571,6 +2571,57 @@ pub fn buildQpkInstallWeightArgv(
     return buf[0..argc];
 }
 
+/// The oldest qpk that installs a model pack for this qsrv: qpk 0.7.2 refuses every model pack.
+pub const QPK_MIN_VERSION = "0.7.3";
+
+/// The answer of `qpk --version`, from the qpk that `WeightInstallFn` runs. Both slices belong to the caller.
+pub const QpkVersionOutput = struct {
+    exe: []u8,
+    stdout: []u8,
+
+    pub fn deinit(self: *QpkVersionOutput, allocator: Allocator) void {
+        allocator.free(self.exe);
+        allocator.free(self.stdout);
+        self.* = undefined;
+    }
+};
+
+pub const QpkVersionFn = *const fn (allocator: Allocator, io: std.Io) anyerror!QpkVersionOutput;
+
+const QPK_UPDATE_HINT = "qsrv needs qpk " ++ QPK_MIN_VERSION ++ " or newer to install a model pack, so it did not start the install. " ++
+    "Update qpk with `brew upgrade qpk`, or run the install script again: " ++
+    "`curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh`";
+
+/// Reads `X.Y.Z` as three numbers.
+fn parseVersionNumbers(text: []const u8) ?[3]u32 {
+    var numbers: [3]u32 = undefined;
+    var parts = std.mem.splitScalar(u8, text, '.');
+    for (&numbers) |*n| n.* = std.fmt.parseInt(u32, parts.next() orelse return null, 10) catch return null;
+    return if (parts.next() == null) numbers else null;
+}
+
+/// Refuses an install when the qpk that would run it is older than `QPK_MIN_VERSION`, or when its
+/// version cannot be read. Reads `qpk X.Y.Z` as the install script does: the first two words.
+fn requireQpkVersion(allocator: Allocator, io: std.Io, version_fn: QpkVersionFn, diag: ?*Diagnostic) !void {
+    var out = version_fn(allocator, io) catch |err| {
+        setDiag(diag, "qsrv cannot read the version of qpk ({s}). " ++ QPK_UPDATE_HINT, .{@errorName(err)});
+        return err;
+    };
+    defer out.deinit(allocator);
+    var words = std.mem.tokenizeAny(u8, out.stdout, " \t\r\n");
+    const name = words.next() orelse "";
+    const version = words.next() orelse "";
+    const have = (if (std.mem.eql(u8, name, "qpk")) parseVersionNumbers(version) else null) orelse {
+        setDiag(diag, "qsrv cannot read the version of {s}: its answer to --version is not qpk X.Y.Z. " ++ QPK_UPDATE_HINT, .{out.exe});
+        return error.QpkVersionUnreadable;
+    };
+    const need = comptime parseVersionNumbers(QPK_MIN_VERSION).?;
+    if (std.mem.order(u32, &have, &need) == .lt) {
+        setDiag(diag, "{s} is qpk {s}. " ++ QPK_UPDATE_HINT, .{ out.exe, version });
+        return error.QpkTooOld;
+    }
+}
+
 pub const ResolveProjectModelOptions = struct {
     project_dir: []const u8 = ".",
     model_arg: ?[]const u8 = null,
@@ -2599,6 +2650,9 @@ pub const ResolveProjectModelOptions = struct {
     picker: ?PickerIo = null,
     /// Callback invoked ONLY after explicit interactive `y`/`yes` confirmation on a TTY (#1456).
     install_weight_fn: ?WeightInstallFn = null,
+    /// Reads the version of the qpk that `install_weight_fn` runs, before each install. An install needs
+    /// both callbacks: without this one qsrv installs nothing and names the qpk command instead.
+    qpk_version_fn: ?QpkVersionFn = null,
     /// Whose packages `project_dir` has. Every `qpk` command in a message depends on it.
     scope: qpl.Scope,
 };
@@ -2670,13 +2724,15 @@ fn formatOptionalWeightList(buf: []u8, weights: []const qpl.OptionalWeight) []co
 const TtyInstall = struct {
     picker: PickerIo,
     install_fn: WeightInstallFn,
+    qpk_version_fn: QpkVersionFn,
 };
 
 fn ttyInstallReady(opts: ResolveProjectModelOptions) ?TtyInstall {
     const pk = opts.picker orelse return null;
     if (!pk.is_tty) return null;
     const install_fn = opts.install_weight_fn orelse return null;
-    return .{ .picker = pk, .install_fn = install_fn };
+    const qpk_version_fn = opts.qpk_version_fn orelse return null;
+    return .{ .picker = pk, .install_fn = install_fn, .qpk_version_fn = qpk_version_fn };
 }
 
 fn formatRecipeRequiresPrefix(buf: *[160]u8, recipe_label: ?[]const u8) []const u8 {
@@ -2690,14 +2746,17 @@ fn installAndResolvePack(
     allocator: Allocator,
     io: std.Io,
     opts: ResolveProjectModelOptions,
-    install_fn: WeightInstallFn,
+    tty: TtyInstall,
     kind_label: []const u8,
     pack_name: []const u8,
     diag: ?*Diagnostic,
 ) !qpl.InstalledPackage {
-    const cmd = qpl.commandText(opts.scope, &.{.{ .id = .install, .args = &.{ "--weight", pack_name } }});
-    install_fn(allocator, io, opts.scope, opts.project_dir, pack_name, opts.endpoint) catch |err| {
-        setDiag(diag, "{f} failed ({s}); run it again yourself", .{ cmd, @errorName(err) });
+    try requireQpkVersion(allocator, io, tty.qpk_version_fn, diag);
+    const endpoint = opts.endpoint orelse "";
+    const endpoint_flag: []const u8 = if (endpoint.len > 0) "--endpoint" else "";
+    const cmd = qpl.commandText(opts.scope, &.{.{ .id = .install, .args = &.{ "--weight", pack_name, endpoint_flag, endpoint } }});
+    tty.install_fn(allocator, io, opts.scope, opts.project_dir, pack_name, opts.endpoint) catch |err| {
+        setDiag(diag, "{f} failed ({s}); the lines above, from qpk, say why. Repair that, then start qsrv again", .{ cmd, @errorName(err) });
         return err;
     };
     return qpl.resolvePackage(allocator, io, opts.project_dir, .weight, pack_name) catch |err| {
@@ -2848,12 +2907,12 @@ fn promptAndInstallDeclaredWeight(
             return error.WeightInstallDeclined;
         }
 
-        var pkg = try installAndResolvePack(allocator, io, opts, tty.install_fn, "weight", w.name, diag);
+        var pkg = try installAndResolvePack(allocator, io, opts, tty, "weight", w.name, diag);
         defer pkg.deinit(allocator);
 
         // If `w` declared `tok` in its own `needs:`, the first install already brought `tok` in.
         var tok_pkg = qpl.resolvePackage(allocator, io, opts.project_dir, .weight, tok.name) catch |err| switch (err) {
-            error.StoreMissing, error.NotInstalled => try installAndResolvePack(allocator, io, opts, tty.install_fn, "tokenizer", tok.name, diag),
+            error.StoreMissing, error.NotInstalled => try installAndResolvePack(allocator, io, opts, tty, "tokenizer", tok.name, diag),
             else => {
                 setDiag(diag, "failed to open recipe tokenizer pack '{s}' ({s}): {f}", .{
                     tok.name,
@@ -2904,7 +2963,7 @@ fn promptAndInstallDeclaredWeight(
         return error.WeightInstallDeclined;
     }
 
-    var pkg = try installAndResolvePack(allocator, io, opts, tty.install_fn, "weight", w.name, diag);
+    var pkg = try installAndResolvePack(allocator, io, opts, tty, "weight", w.name, diag);
     defer pkg.deinit(allocator);
     const dir_copy = try allocator.dupe(u8, pkg.root_path);
     errdefer allocator.free(dir_copy);
@@ -2957,7 +3016,7 @@ fn attachRecipeTokenizer(
                 setDiag(diag, "declined installing tokenizer pack '{s}'; run {f}", .{ decl.name, tok_cmd });
                 return error.WeightInstallDeclined;
             }
-            break :blk_inst try installAndResolvePack(allocator, io, opts, tty.install_fn, "tokenizer", decl.name, diag);
+            break :blk_inst try installAndResolvePack(allocator, io, opts, tty, "tokenizer", decl.name, diag);
         },
         else => {
             setDiag(diag, "failed to open recipe tokenizer pack '{s}' ({s}): {f}", .{
@@ -3928,7 +3987,7 @@ fn resolveProjectModelCore(
                 setDiag(diag, "no weight packs installed (available optional weights: {s}); run {f} or pass --model <dir>", .{ avail, qpl.commandText(opts.scope, &.{.{ .id = .install, .args = &.{ "--weight", "<name>" } }}) });
                 return error.ModelPackMissing;
             };
-            if (!pk.is_tty or opts.install_weight_fn == null) {
+            if (ttyInstallReady(opts) == null) {
                 setDiag(diag, "no weight packs installed (available optional weights: {s}); run {f} or pass --model <dir>", .{ avail, qpl.commandText(opts.scope, &.{.{ .id = .install, .args = &.{ "--weight", "<name>" } }}) });
                 return error.ModelPackMissing;
             }
@@ -4068,6 +4127,11 @@ test "error-path: resolveProjectModel" {
         fn install(_: Allocator, io_in: std.Io, _: qpl.Scope, _: []const u8, _: []const u8, _: ?[]const u8) anyerror!void {
             try std.Io.Dir.cwd().createDirPath(io_in, target_dir);
         }
+        fn qpkVersion(a: Allocator, _: std.Io) anyerror!QpkVersionOutput {
+            const exe = try a.dupe(u8, "qpk");
+            errdefer a.free(exe);
+            return .{ .exe = exe, .stdout = try a.dupe(u8, "qpk " ++ QPK_MIN_VERSION ++ "\n") };
+        }
     };
     Installer.target_dir = tok_dir_path;
 
@@ -4106,6 +4170,7 @@ test "error-path: resolveProjectModel" {
                 .recipe_label = "cuda/sm120",
                 .picker = .{ .reader = &r, .writer = &w, .is_tty = true },
                 .install_weight_fn = Installer.install,
+                .qpk_version_fn = Installer.qpkVersion,
             }, &diag);
             defer res.deinit(a);
             try std.testing.expectEqualStrings("tok-pack", res.tokenizer_package_name.?);

@@ -3204,6 +3204,19 @@ test "serve.weight (#1456): schema parsing, inheritance across recipe chains, in
     }
 }
 
+const FAKE_QPK_EXE = "/opt/qpk/bin/qpk";
+
+fn fakeQpkVersion(allocator: Allocator, stdout: []const u8) anyerror!qs.recipes.QpkVersionOutput {
+    const exe = try allocator.dupe(u8, FAKE_QPK_EXE);
+    errdefer allocator.free(exe);
+    return .{ .exe = exe, .stdout = try allocator.dupe(u8, stdout) };
+}
+
+/// A qpk that installs model packs.
+fn currentQpk(allocator: Allocator, _: std.Io) anyerror!qs.recipes.QpkVersionOutput {
+    return fakeQpkVersion(allocator, "qpk " ++ qs.recipes.QPK_MIN_VERSION ++ "\n");
+}
+
 test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts with size on TTY, refuses non-TTY, and picks from optional catalog" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -3282,6 +3295,7 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
             .endpoint = "metal",
             .picker = null,
             .install_weight_fn = FakeInstaller.install,
+            .qpk_version_fn = currentQpk,
         }, &diag));
         try std.testing.expectEqual(@as(usize, 0), FakeInstaller.call_count);
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "24 GiB") != null);
@@ -3304,6 +3318,7 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
             .endpoint = "metal",
             .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
             .install_weight_fn = FakeInstaller.install,
+            .qpk_version_fn = currentQpk,
         }, &diag));
         try std.testing.expectEqual(@as(usize, 0), FakeInstaller.call_count);
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "24 GiB") != null);
@@ -3322,6 +3337,7 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
             .endpoint = "metal",
             .picker = null,
             .install_weight_fn = FakeInstaller.install,
+            .qpk_version_fn = currentQpk,
         }, &diag));
         try std.testing.expectEqual(@as(usize, 0), FakeInstaller.call_count);
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qwen4-hint8 (24 GiB)") != null);
@@ -3341,6 +3357,7 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
             .endpoint = "metal",
             .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
             .install_weight_fn = FakeInstaller.install,
+            .qpk_version_fn = currentQpk,
         }, &diag));
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "Available optional weight packs") != null);
         try std.testing.expectEqualStrings("selection cancelled", diag.message());
@@ -3357,6 +3374,7 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
             .endpoint = "metal",
             .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
             .install_weight_fn = FakeInstaller.install,
+            .qpk_version_fn = currentQpk,
         }, null);
         defer res.deinit(gpa);
         try std.testing.expectEqual(@as(usize, 1), FakeInstaller.call_count);
@@ -3382,6 +3400,7 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
             .endpoint = "metal",
             .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
             .install_weight_fn = FakeInstaller.install,
+            .qpk_version_fn = currentQpk,
         }, null);
         defer res.deinit(gpa);
         try std.testing.expectEqual(@as(usize, 1), FakeInstaller.call_count);
@@ -3400,6 +3419,7 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
             .engine_package_dir = eng_dir,
             .picker = null,
             .install_weight_fn = FakeInstaller.install,
+            .qpk_version_fn = currentQpk,
         }, null);
         defer res.deinit(gpa);
         try std.testing.expectEqual(@as(usize, 0), FakeInstaller.call_count);
@@ -3414,6 +3434,7 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
             .engine_package_dir = eng_dir,
             .picker = null,
             .install_weight_fn = FakeInstaller.install,
+            .qpk_version_fn = currentQpk,
         }, null);
         defer res.deinit(gpa);
         try std.testing.expectEqualStrings("qwen4-oq4e", res.package_name.?);
@@ -3454,11 +3475,139 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
             .endpoint = "metal",
             .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
             .install_weight_fn = FakeInstaller.install,
+            .qpk_version_fn = currentQpk,
         }, null);
         defer res.deinit(gpa);
         try std.testing.expectEqual(@as(usize, 1), FakeInstaller.call_count);
         try std.testing.expectEqual(qpl.Scope.user, FakeInstaller.last_scope);
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qpk install -g --weight qwen4-hint8") != null);
+    }
+}
+
+test "qsrv reads the version of qpk before it installs a model pack, and names the install command that ran (#2090)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/.quickpack/models/qwen4");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/quickpack.yaml",
+        .data = "package:\n  name: app\n  version: 0.1.0\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/.quickpack/models/qwen4/quickpack.yaml",
+        .data =
+        \\package:
+        \\  name: qwen4
+        \\  kind: model
+        \\  version: 0.1.0
+        \\weights:
+        \\  qwen4-hint8:
+        \\    source: hf://org/qwen4-hint8@rev1
+        \\    optional: true
+        \\    size: 24 GiB
+        \\
+        ,
+    });
+    const proj_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/proj", .{&tmp.sub_path});
+    defer gpa.free(proj_dir);
+    const eng_dir = try std.fmt.allocPrint(gpa, "{s}/.quickpack/models/qwen4", .{proj_dir});
+    defer gpa.free(eng_dir);
+
+    const Qpk = struct {
+        var answer: []const u8 = "";
+        var installs: usize = 0;
+
+        fn version(a: Allocator, _: std.Io) anyerror!qs.recipes.QpkVersionOutput {
+            return fakeQpkVersion(a, answer);
+        }
+
+        fn versionFails(_: Allocator, _: std.Io) anyerror!qs.recipes.QpkVersionOutput {
+            return error.FileNotFound;
+        }
+
+        /// Fails as qpk does when it refuses the pack, so no pack is left for the next run.
+        fn install(_: Allocator, _: std.Io, _: qpl.Scope, _: []const u8, _: []const u8, _: ?[]const u8) anyerror!void {
+            installs += 1;
+            return error.WeightInstallFailed;
+        }
+
+        /// Answers `y` to the offer of the pack.
+        fn resolve(proj: []const u8, eng: []const u8, version_fn: ?qs.recipes.QpkVersionFn, diag: *qs.recipes.Diagnostic) !void {
+            installs = 0;
+            var r = std.Io.Reader.fixed("y\n");
+            var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+            defer aw.deinit();
+            var res = try qs.recipes.resolveProjectModel(std.testing.allocator, std.testing.io, .{
+                .scope = .project,
+                .project_dir = proj,
+                .recipe_weight = "qwen4-hint8",
+                .engine_package_dir = eng,
+                .endpoint = "metal",
+                .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
+                .install_weight_fn = install,
+                .qpk_version_fn = version_fn,
+            }, diag);
+            res.deinit(std.testing.allocator);
+            return error.TestUnexpectedResult;
+        }
+    };
+
+    // 1. An older qpk: nothing runs, and one message names the qpk, both versions and how to update.
+    {
+        Qpk.answer = "qpk 0.7.2\n";
+        var diag: qs.recipes.Diagnostic = .{};
+        errdefer std.debug.print("{s}\n", .{diag.message()});
+        try std.testing.expectError(error.QpkTooOld, Qpk.resolve(proj_dir, eng_dir, Qpk.version, &diag));
+        try std.testing.expectEqual(@as(usize, 0), Qpk.installs);
+        for ([_][]const u8{
+            FAKE_QPK_EXE ++ " is qpk 0.7.2",
+            "qpk " ++ qs.recipes.QPK_MIN_VERSION ++ " or newer",
+            "`brew upgrade qpk`",
+            "`curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh`",
+        }) |want| try std.testing.expect(std.mem.indexOf(u8, diag.message(), want) != null);
+    }
+
+    // 2. The needed qpk and a newer one (0.10.0: numbers, not text): the install runs, and its failure names
+    //    the command that ran.
+    for ([_][]const u8{ "qpk " ++ qs.recipes.QPK_MIN_VERSION ++ "\n", "qpk 0.10.0\n" }) |answer| {
+        Qpk.answer = answer;
+        var diag: qs.recipes.Diagnostic = .{};
+        errdefer std.debug.print("{s}: {s}\n", .{ answer, diag.message() });
+        try std.testing.expectError(error.WeightInstallFailed, Qpk.resolve(proj_dir, eng_dir, Qpk.version, &diag));
+        try std.testing.expectEqual(@as(usize, 1), Qpk.installs);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "`qpk install --weight qwen4-hint8 --endpoint metal` failed (WeightInstallFailed)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "the lines above, from qpk, say why") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "run it again yourself") == null);
+    }
+
+    // 3. An answer that is not `qpk X.Y.Z`, or a qpk that does not start: refused, and the message says so.
+    for ([_][]const u8{ "garbage\n", "qpk 0.7\n", "qpk 0.7.3.1\n", "qpk\n", "" }) |answer| {
+        Qpk.answer = answer;
+        var diag: qs.recipes.Diagnostic = .{};
+        errdefer std.debug.print("{s}: {s}\n", .{ answer, diag.message() });
+        try std.testing.expectError(error.QpkVersionUnreadable, Qpk.resolve(proj_dir, eng_dir, Qpk.version, &diag));
+        try std.testing.expectEqual(@as(usize, 0), Qpk.installs);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "cannot read the version of " ++ FAKE_QPK_EXE) != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "`brew upgrade qpk`") != null);
+    }
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        errdefer std.debug.print("{s}\n", .{diag.message()});
+        try std.testing.expectError(error.FileNotFound, Qpk.resolve(proj_dir, eng_dir, Qpk.versionFails, &diag));
+        try std.testing.expectEqual(@as(usize, 0), Qpk.installs);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "cannot read the version of qpk (FileNotFound)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "`brew upgrade qpk`") != null);
+    }
+
+    // 4. Without the version callback qsrv installs nothing, and names the command instead.
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        errdefer std.debug.print("{s}\n", .{diag.message()});
+        try std.testing.expectError(error.ModelPackMissing, Qpk.resolve(proj_dir, eng_dir, null, &diag));
+        try std.testing.expectEqual(@as(usize, 0), Qpk.installs);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "run `qpk install --weight qwen4-hint8`") != null);
     }
 }
 
@@ -3587,6 +3736,7 @@ test "serve.weight list and quickplan memory-fit offer (#482): picks first fitti
             .endpoint = "metal",
             .picker = null,
             .install_weight_fn = FakeInstaller.install,
+            .qpk_version_fn = currentQpk,
         }, &diag));
         try std.testing.expectEqual(@as(usize, 0), FakeInstaller.call_count);
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qpk install -g --weight Qwen4-35B-A3B-HINT8-E4-P4") != null);
@@ -3606,6 +3756,7 @@ test "serve.weight list and quickplan memory-fit offer (#482): picks first fitti
             .endpoint = "metal",
             .picker = null,
             .install_weight_fn = FakeInstaller.install,
+            .qpk_version_fn = currentQpk,
         }, &diag));
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qpk install -g --weight Qwen4-35B-A3B-HINT5-E3-P4") != null);
     }
@@ -3623,6 +3774,7 @@ test "serve.weight list and quickplan memory-fit offer (#482): picks first fitti
             .endpoint = "metal",
             .picker = null,
             .install_weight_fn = FakeInstaller.install,
+            .qpk_version_fn = currentQpk,
         }, &diag));
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qpk install -g --weight Qwen4-35B-A3B-HINT4-E2-P4") != null);
     }
@@ -3641,6 +3793,7 @@ test "serve.weight list and quickplan memory-fit offer (#482): picks first fitti
             .endpoint = "metal",
             .picker = null,
             .install_weight_fn = FakeInstaller.install,
+            .qpk_version_fn = currentQpk,
         }, &diag));
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "Qwen4-35B-A3B-HINT4-E2-P4") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "20.00 GiB") != null);
@@ -3662,6 +3815,7 @@ test "serve.weight list and quickplan memory-fit offer (#482): picks first fitti
             .endpoint = "metal",
             .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
             .install_weight_fn = FakeInstaller.install,
+            .qpk_version_fn = currentQpk,
         }, null);
         defer res.deinit(gpa);
         try std.testing.expectEqual(@as(usize, 1), FakeInstaller.call_count);
@@ -3682,6 +3836,7 @@ test "serve.weight list and quickplan memory-fit offer (#482): picks first fitti
             .endpoint = "metal",
             .picker = null,
             .install_weight_fn = FakeInstaller.install,
+            .qpk_version_fn = currentQpk,
         }, null);
         defer res.deinit(gpa);
         try std.testing.expectEqual(@as(usize, 0), FakeInstaller.call_count);
@@ -3704,6 +3859,7 @@ test "serve.weight list and quickplan memory-fit offer (#482): picks first fitti
             .endpoint = "metal",
             .picker = null,
             .install_weight_fn = FakeInstaller.install,
+            .qpk_version_fn = currentQpk,
         }, null);
         defer res.deinit(gpa);
         try std.testing.expectEqual(@as(usize, 0), FakeInstaller.call_count);
@@ -4171,6 +4327,7 @@ test "resolveProjectModel: filters optional weights by active endpoint and refus
             .endpoint = "metal",
             .picker = null,
             .install_weight_fn = FakeInstaller.install,
+            .qpk_version_fn = currentQpk,
         }, &diag));
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "metal-pack") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "shared-pack") != null);
@@ -4190,6 +4347,7 @@ test "resolveProjectModel: filters optional weights by active endpoint and refus
             .endpoint = "metal",
             .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
             .install_weight_fn = FakeInstaller.install,
+            .qpk_version_fn = currentQpk,
         }, &diag));
         try std.testing.expectEqual(@as(usize, 0), FakeInstaller.calls);
         try std.testing.expectEqual(@as(usize, 0), aw.written().len);
@@ -5694,6 +5852,7 @@ test "serve.tokenizer: combined weight + tokenizer offer, single TTY prompt, cha
             .endpoint = "cuda",
             .picker = null,
             .install_weight_fn = FakeInstaller.install,
+            .qpk_version_fn = currentQpk,
         }, &diag));
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "Qwen4-35B-A3B-NVFP4") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "Qwen4-35B-A3B-Tokenizer") != null);
@@ -5719,6 +5878,7 @@ test "serve.tokenizer: combined weight + tokenizer offer, single TTY prompt, cha
             .endpoint = "cuda",
             .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
             .install_weight_fn = FakeInstaller.install,
+            .qpk_version_fn = currentQpk,
         }, &diag));
         try std.testing.expectEqual(@as(usize, 0), FakeInstaller.calls);
         try std.testing.expectEqual(@as(usize, 0), aw.written().len);
@@ -5741,6 +5901,7 @@ test "serve.tokenizer: combined weight + tokenizer offer, single TTY prompt, cha
             .endpoint = "cuda",
             .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
             .install_weight_fn = FakeInstaller.install,
+            .qpk_version_fn = currentQpk,
         }, &diag));
         try std.testing.expectEqual(@as(usize, 0), FakeInstaller.calls);
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "Qwen4-35B-A3B-NVFP4") != null);
@@ -5764,6 +5925,7 @@ test "serve.tokenizer: combined weight + tokenizer offer, single TTY prompt, cha
             .endpoint = "cuda",
             .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
             .install_weight_fn = FakeInstaller.install,
+            .qpk_version_fn = currentQpk,
         }, &diag);
         defer res.deinit(gpa);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, aw.written(), "[y/N]"));
@@ -5794,6 +5956,7 @@ test "serve.tokenizer: combined weight + tokenizer offer, single TTY prompt, cha
             .endpoint = "cuda",
             .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
             .install_weight_fn = FakeInstaller.install,
+            .qpk_version_fn = currentQpk,
         }, null);
         defer res.deinit(gpa);
         try std.testing.expectEqual(@as(usize, 1), FakeInstaller.calls);
@@ -5915,6 +6078,7 @@ test "serve.tokenizer: second start excludes tokenizer from model picker, handle
             .recipe_label = "cuda/sm120",
             .picker = .{ .reader = &r_no, .writer = &aw_no.writer, .is_tty = true },
             .install_weight_fn = TokInstaller.install,
+            .qpk_version_fn = currentQpk,
         }, null));
         try std.testing.expectEqual(@as(usize, 0), TokInstaller.calls);
 
@@ -5929,6 +6093,7 @@ test "serve.tokenizer: second start excludes tokenizer from model picker, handle
             .recipe_label = "cuda/sm120",
             .picker = .{ .reader = &r_yes, .writer = &aw_yes.writer, .is_tty = true },
             .install_weight_fn = TokInstaller.install,
+            .qpk_version_fn = currentQpk,
         }, null);
         defer res.deinit(gpa);
         try std.testing.expectEqual(@as(usize, 1), TokInstaller.calls);
