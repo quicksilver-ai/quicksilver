@@ -114,6 +114,7 @@ An install builds the new [generation](#terms) in a new [stage](#terms) and writ
 - qpk accepts only HTTP 200, or 206 on a resume, even when curl exits 0.
 - A new download keeps its partial file only when the server answered 200 or 206 before the transfer failed. The error then says `partial kept; rerun to resume`.
 - The next install skips the files it already verified and resumes kept partial files (`curl -C -`). A file without a SHA-256 pin is never resumed.
+- Weight files (`.safetensors`, `.gguf`) come last. qpk runs the [file checks](#fetch-scan-and-build) on the other files first, and refuses a pickle file by its name before every download. A refusal keeps the verified files, so a second try does not load them again.
 
 A successful install moves the download into the stage and deletes older partial downloads of the same repository. `qpk gc` deletes all partial downloads ([fetcher.zig](../packages/quickpack/src/fetcher.zig), [history.zig](../packages/quickpack/src/history.zig)).
 

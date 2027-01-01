@@ -13867,9 +13867,9 @@ test "quickpack.fetcher: HF resumable downloads (Range resume, mid-pack skip, 41
     defer m.deinit();
     const dep = &m.deps.items[0];
 
-    // 1. Mid-pack interruption: `model.safetensors` succeeds, `config.json` fails with 404.
-    //    Second run skips `model.safetensors` (0 HTTP requests for it!) and completes pack,
-    //    downloading extra `tokenizer.json` beside weights and ignoring `unpinned_extra.bin`.
+    // 1. `config.json` fails with 404 before `model.safetensors` is asked for, because weights come last.
+    //    Second run completes the pack, downloading extra `tokenizer.json` beside weights and
+    //    ignoring `unpinned_extra.bin`.
     {
         const store_a = try std.fmt.allocPrint(alloc, "{s}/store_a", .{root2});
         defer alloc.free(store_a);
@@ -13889,7 +13889,13 @@ test "quickpack.fetcher: HF resumable downloads (Range resume, mid-pack skip, 41
             }),
         );
 
-        // Now allow `config.json` and clear request log; resume must NOT re-download `model.safetensors`.
+        const u_log = try std.fmt.allocPrint(alloc, "{s}/__log__", .{base_url});
+        defer alloc.free(u_log);
+        const failed_log = try httpGet(alloc, io, u_log);
+        defer alloc.free(failed_log);
+        try std.testing.expect(std.mem.indexOf(u8, failed_log, "model.safetensors") == null);
+
+        // Now allow `config.json` and clear request log.
         const u_ok = try std.fmt.allocPrint(alloc, "{s}/__set__/ok_cfg", .{base_url});
         defer alloc.free(u_ok);
         alloc.free(try httpGet(alloc, io, u_ok));
@@ -13904,12 +13910,9 @@ test "quickpack.fetcher: HF resumable downloads (Range resume, mid-pack skip, 41
         });
         defer le.deinit(alloc);
 
-        const u_log = try std.fmt.allocPrint(alloc, "{s}/__log__", .{base_url});
-        defer alloc.free(u_log);
         const log_json = try httpGet(alloc, io, u_log);
         defer alloc.free(log_json);
-        // `model.safetensors` was already SHA-256 verified in `.partial/` -> zero HTTP requests!
-        try std.testing.expect(std.mem.indexOf(u8, log_json, "model.safetensors") == null);
+        try std.testing.expect(std.mem.indexOf(u8, log_json, "model.safetensors") != null);
         try std.testing.expect(std.mem.indexOf(u8, log_json, "config.json") != null);
         try std.testing.expect(std.mem.indexOf(u8, log_json, "tokenizer.json") != null);
         try std.testing.expect(std.mem.indexOf(u8, log_json, "unpinned_extra.bin") == null);
@@ -15563,7 +15566,7 @@ test "#1523 item 7: pinned foo.part + foo coexist without collision and case-ali
     try std.testing.expectEqualStrings(part_bytes, got_part);
 }
 
-test "hf file list: every page is read, and a file name with URL characters fetches that file" {
+test "hf files: every page is read, names with URL characters work, and a refused package costs no second download" {
     // A stand-in for the Hugging Face API that returns its file list in pages of two entries.
     const HfPages = struct {
         root: []const u8,
@@ -15581,6 +15584,9 @@ test "hf file list: every page is read, and a file name with URL characters fetc
             \\    "foreign": {"a.json": b"a", "b.json": b"b"},
             \\    "endless": {"a.json": b"a"},
             \\    "joined": {"Data.json": b"1", "data.json": b"2", "Sub/a.json": b"3", "sub/b.json": b"4"},
+            \\    "program": {"a.safetensors": b"{}", "z.bin": b"\x7fELF" + bytes(60)},
+            \\    "spoofed": {"a.safetensors": b"no header", "z.bin": b"data"},
+            \\    "pickled": {"a.json": b"{}", "z.pt": b"pickle"},
             \\    # "a" and "aA.json" are what an unescaped name asks for.
             \\    "odd": {**{n: b"right bytes of " + n.encode() for n in ODD}, "a": b"WRONG", "aA.json": b"WRONG"},
             \\}
@@ -15605,6 +15611,7 @@ test "hf file list: every page is read, and a file name with URL characters fetc
             \\            if repo == "foreign": link = f"http://127.0.0.1:1{u.path}?cursor=2"
             \\            if repo == "endless": link = f"{me}{u.path}?recursive=true&cursor=0"
             \\            return self.answer(200, json.dumps(items).encode(), link)
+            \\        with open(sys.argv[1] + ".log", "a") as log: log.write(u.path + "\n")
             \\        body = REPOS[parts[2]].get(unquote(u.path.split(f"/resolve/{REV}/", 1)[-1]))
             \\        self.answer(404, b"") if body is None else self.answer(200, body)
             \\s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
@@ -15716,6 +15723,27 @@ test "hf file list: every page is read, and a file name with URL characters fetc
         }
     }
     try std.testing.expectEqual(@as(usize, 0), failed);
+
+    // Each refused package is installed twice (#2377). A native program stops the install before the
+    // weights, a pickle file before every download, and nothing is loaded a second time.
+    const elf = "\x7fELF" ++ @as([60]u8, @splat(0));
+    const Refused = struct { repo: []const u8, weights: ?[]const u8, other: []const u8, other_body: []const u8, weight_requests: usize, other_requests: usize };
+    for ([_]Refused{
+        .{ .repo = "program", .weights = "{}", .other = "z.bin", .other_body = elf, .weight_requests = 0, .other_requests = 1 },
+        .{ .repo = "spoofed", .weights = "no header", .other = "z.bin", .other_body = "data", .weight_requests = 1, .other_requests = 1 },
+        .{ .repo = "pickled", .weights = null, .other = "z.pt", .other_body = "pickle", .weight_requests = 0, .other_requests = 0 },
+    }) |r| {
+        const weight_pin = if (r.weights) |body| try HfPages.pinLine(a, "a.safetensors", body) else "";
+        const pins = try std.mem.concat(a, u8, &.{ weight_pin, try HfPages.pinLine(a, r.other, r.other_body) });
+        for (0..2) |_| {
+            try std.testing.expectError(fetcher.FetchError.SecurityScanFailed, hf.install(a, io, r.repo, "pin", pins));
+        }
+        const log = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/port.txt.log", .{hf.root}), a, .limited(64 * 1024));
+        errdefer std.debug.print("{s}:\n{s}\n", .{ r.repo, log });
+        const base = try std.fmt.allocPrint(a, "/org/{s}/resolve/{s}/", .{ r.repo, HfPages.REV });
+        try std.testing.expectEqual(r.weight_requests, std.mem.count(u8, log, try std.mem.concat(a, u8, &.{ base, "a.safetensors" })));
+        try std.testing.expectEqual(r.other_requests, std.mem.count(u8, log, try std.mem.concat(a, u8, &.{ base, r.other })));
+    }
 }
 
 test "#1523 item 8: exact HF max_filesize cap post-download rejects +1 byte overshoot and chunked overshoot" {

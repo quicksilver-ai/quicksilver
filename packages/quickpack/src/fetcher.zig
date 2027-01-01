@@ -491,6 +491,15 @@ fn extractHfTreeItem(dep_name: []const u8, rel_dest: []const u8, fpath: []const 
     };
 }
 
+/// One file to load with `downloadHfFileResumable`. Only `url` is owned.
+const HfDownload = struct {
+    dest: []const u8,
+    url: []u8,
+    sha256: ?[]const u8,
+    expected_size: ?u64,
+    max_filesize: ?u64,
+};
+
 /// Hugging Face lists the files of a repository in pages.
 const MAX_HF_LIST_PAGES: usize = 100;
 
@@ -5663,9 +5672,14 @@ pub fn installDepWithOptions(
 
                 var hf_paths: one_tree.PathSet = .init(allocator);
                 defer hf_paths.deinit();
+                var list: HfFileList = .{};
+                defer list.deinit(allocator);
+                var downloads: std.ArrayListUnmanaged(HfDownload) = .empty;
+                defer {
+                    for (downloads.items) |d| allocator.free(d.url);
+                    downloads.deinit(allocator);
+                }
                 if (dep.pinned_files.items.len > 0) {
-                    var list: HfFileList = .{};
-                    defer list.deinit(allocator);
                     var tree_map: std.StringHashMapUnmanaged(HfTreeItem) = .empty;
                     defer tree_map.deinit(allocator);
 
@@ -5721,24 +5735,32 @@ pub fn installDepWithOptions(
                         }
                     }
 
-                    for (dep.pinned_files.items) |pf| {
+                    try downloads.ensureTotalCapacity(allocator, dep.pinned_files.items.len);
+                    for (dep.pinned_files.items) |*pf| {
                         if (pf.source_repo) |sr| {
                             const srev = pf.source_rev orelse return FetchError.MissingSourceField;
-                            const spath = pf.source_path orelse pf.dest;
-                            const dl_url = try hfFileUrlAlloc(allocator, hf_base, sr, srev, spath);
-                            defer allocator.free(dl_url);
-                            try downloadHfFileResumable(allocator, io, dep.name, partial_dir, partial_dir_handle.fd, pf.dest, dl_url, &pf.sha256, null, HF_EXTRA_FILE_MAX_BYTES, options.tool_env, options.lock_fd);
+                            downloads.appendAssumeCapacity(.{
+                                .dest = pf.dest,
+                                .url = try hfFileUrlAlloc(allocator, hf_base, sr, srev, pf.source_path orelse pf.dest),
+                                .sha256 = &pf.sha256,
+                                .expected_size = null,
+                                .max_filesize = HF_EXTRA_FILE_MAX_BYTES,
+                            });
                         } else {
                             const entry = tree_map.get(pf.dest).?;
-                            const dl_url = try hfFileUrlAlloc(allocator, hf_base, repo, rev, entry.fpath);
-                            defer allocator.free(dl_url);
-                            try downloadHfFileResumable(allocator, io, dep.name, partial_dir, partial_dir_handle.fd, pf.dest, dl_url, &pf.sha256, entry.max_filesize, entry.max_filesize, options.tool_env, options.lock_fd);
+                            downloads.appendAssumeCapacity(.{
+                                .dest = pf.dest,
+                                .url = try hfFileUrlAlloc(allocator, hf_base, repo, rev, entry.fpath),
+                                .sha256 = &pf.sha256,
+                                .expected_size = entry.max_filesize,
+                                .max_filesize = entry.max_filesize,
+                            });
                         }
                     }
                 } else {
                     // Query Hugging Face recursive tree API for the file list at the immutable commit `rev`.
-                    var list = try fetchHfFileList(allocator, io, hf_base, repo, rev, options.tool_env);
-                    defer list.deinit(allocator);
+                    list = try fetchHfFileList(allocator, io, hf_base, repo, rev, options.tool_env);
+                    try downloads.ensureTotalCapacity(allocator, list.items.items.len);
 
                     var matched_files: usize = 0;
                     for (list.items.items) |item| {
@@ -5762,10 +5784,13 @@ pub fn installDepWithOptions(
                         try hf_paths.add(rel_dest);
 
                         const info = try extractHfTreeItem(dep.name, rel_dest, fpath, item.object);
-                        const dl_url = try hfFileUrlAlloc(allocator, hf_base, repo, rev, info.fpath);
-                        defer allocator.free(dl_url);
-
-                        try downloadHfFileResumable(allocator, io, dep.name, partial_dir, partial_dir_handle.fd, rel_dest, dl_url, info.lfs_oid, info.max_filesize, info.max_filesize, options.tool_env, options.lock_fd);
+                        downloads.appendAssumeCapacity(.{
+                            .dest = rel_dest,
+                            .url = try hfFileUrlAlloc(allocator, hf_base, repo, rev, info.fpath),
+                            .sha256 = info.lfs_oid,
+                            .expected_size = info.max_filesize,
+                            .max_filesize = info.max_filesize,
+                        });
                     }
                     if (matched_files == 0) {
                         return if (dep.subdir != null) takeFailed(dep, FetchError.SubdirNotFound) else FetchError.IoFailed;
@@ -5774,6 +5799,20 @@ pub fn installDepWithOptions(
 
                 const partial_tree = try std.fmt.allocPrint(allocator, "{s}/tree", .{partial_dir});
                 defer allocator.free(partial_tree);
+                for (downloads.items) |d| {
+                    if (!scanner.isUnsafeWeightExt(d.dest)) continue;
+                    std.debug.print("qpk: refused '{s}' before the download: '{s}' is a model format that can run code; use .safetensors or .gguf\n", .{ dep.name, d.dest });
+                    return FetchError.SecurityScanFailed;
+                }
+                // The weights come last, so that a refused package does not cost their download. They are
+                // scanned before the move below: a refusal keeps the files for a second try.
+                for ([_]bool{ false, true }) |weights| {
+                    for (downloads.items) |d| {
+                        if (scanner.isWeightFile(d.dest) != weights) continue;
+                        try downloadHfFileResumable(allocator, io, dep.name, partial_dir, partial_dir_handle.fd, d.dest, d.url, d.sha256, d.expected_size, d.max_filesize, options.tool_env, options.lock_fd);
+                    }
+                    try scanPackage(allocator, partial_tree, dep.name, null, null);
+                }
                 try one_tree.checkUnpacked(allocator, partial_tree, .files, hf_paths.count());
 
                 // Atomically move verified `tree/` out of the partial dir into `install_rel`

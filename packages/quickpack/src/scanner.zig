@@ -302,11 +302,16 @@ const CUT_OVERLAP: usize = 1024;
 const CUT_MARGIN: usize = CUT_OVERLAP / 2;
 const MAX_SCAN_DEPTH: usize = 64;
 
-fn isUnsafeWeightExt(path: []const u8) bool {
+pub fn isUnsafeWeightExt(path: []const u8) bool {
     for (UNSAFE_WEIGHT_EXTS) |ext| {
         if (std.ascii.endsWithIgnoreCase(path, ext)) return true;
     }
     return false;
+}
+
+/// A weight file by its ending. `checkFile` looks at its header.
+pub fn isWeightFile(path: []const u8) bool {
+    return std.ascii.endsWithIgnoreCase(path, ".gguf") or std.ascii.endsWithIgnoreCase(path, ".safetensors");
 }
 
 fn pathBasename(path: []const u8) []const u8 {
