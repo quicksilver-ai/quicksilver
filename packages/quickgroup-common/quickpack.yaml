@@ -37,4 +37,4 @@ libs:
     source: github
     repo: quicksilver-ai/quicksilver
     subdir: packages/qs_nonfinite
-    version: "^0.1.0"
+    version: "^0.1.1"
