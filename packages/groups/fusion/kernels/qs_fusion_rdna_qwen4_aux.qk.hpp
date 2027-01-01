@@ -37,7 +37,7 @@
 // Single-owner RoPE helpers (#389)
 // - QSA (`ROPE_DIM=64`): llama.cpp ggml-cuda/rope.cu (`theta_scale = powf(1e7, -2/64)`,
 //   `freq[i] = powf(theta_scale, i)`), matching `packages/groups/rdna_attn/kernels/gfx1151/qsa_qk_rope_kv16.s`.
-// - DFlash2 (`ROPE_DIM=128`): MLX 0.33.0 `rope.metal` (`inv_freq[i] = exp2(-(i/64) * log2(1e7))`,
+// - DFlash2 (`ROPE_DIM=128`): MLX 0.33.0 RoPE (`inv_freq[i] = exp2(-(i/64) * log2(1e7))`,
 //   NeoX order `a*c - b*s` and `a*s + b*c`), matching Metal `#388`.
 // Both share `qs_aux_sincos_df_fma_f32` and refuse any `rope_theta != 1e7` at callers (`Error.UnsupportedRopeTheta`).
 // ---------------------------------------------------------------------------
@@ -170,7 +170,7 @@ QS_FUNC QS_FORCEINLINE float qs_aux_llama_rope_rotate_neox_f32(qs_u32 pos, qs_u3
 }
 
 
-// Exact bits of exp2f(-((float)i / 64.0f) * log2f(1e7)) for i = 0..63 (matches MLX 0.33.0 rope.metal).
+// Exact bits of exp2f(-((float)i / 64.0f) * log2f(1e7)) for i = 0..63 (matches MLX 0.33.0 RoPE).
 #if defined(__METAL_VERSION__)
 QS_UNUSED constant qs_u32 qs_aux_mlx_rope_freq_bits_d128[64] = {
 #elif defined(__CUDACC_RTC__)
@@ -911,7 +911,7 @@ QS_KERNEL qs_fusion_df_qk_norm_rope_f32(
         }
     }
 
-    // MLX 0.33.0 rms_norm.metal sum order (N_READS=4 contiguous FMA per lane, 32-lane pairwise tree).
+    // MLX 0.33.0 RMSNorm sum order (4-contiguous FMA per lane, 32-lane pairwise tree).
     s_red[d] = x;
     QS_BARRIER_TG();
     float lane_acc = 0.0f;
