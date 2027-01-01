@@ -4430,6 +4430,27 @@ pub fn build(b: *std.Build) void {
         });
         quicktok_driver_step.dependOn(&b.addInstallArtifact(quicktok_driver_exe, .{}).step);
 
+        const quickgrammar_mod = b.addModule("quickgrammar", .{
+            .root_source_file = b.path("packages/quickgrammar/src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "quicktok", .module = quicktok_mod }},
+        });
+        const quickgrammar_bench_exe = b.addExecutable(.{
+            .name = "quickgrammar-bench",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("packages/quickgrammar/src/bench.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "quickgrammar", .module = quickgrammar_mod },
+                    .{ .name = "quicktok", .module = quicktok_mod },
+                },
+            }),
+        });
+        b.step("quickgrammar-bench", "Build and install the program that measures the JSON token mask")
+            .dependOn(&b.addInstallArtifact(quickgrammar_bench_exe, .{}).step);
+
         if (quickserve_mod_opt) |quickserve_mod| {
             const qs_serve_qt_test_mod = b.createModule(.{
                 .root_source_file = b.path("packages/quickserve/src/quicktok_tests.zig"),

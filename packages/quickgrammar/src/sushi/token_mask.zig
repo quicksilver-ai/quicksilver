@@ -17,8 +17,6 @@
 
 const std = @import("std");
 const grammar_mod = @import("json_grammar.zig");
-const Tokenizer = @import("tokenizer.zig").Tokenizer;
-const tokenizer_types = @import("tokenizer_types.zig");
 
 pub const Grammar = grammar_mod.Grammar;
 
@@ -577,75 +575,7 @@ fn canStartInStringBody(b: []const u8) bool {
 
 pub const BuildError = error{OutOfMemory};
 
-/// Precompute the byte sequence for every token id in `tokenizer` directly into `out`.
-///
-/// This reverses the GPT-2 byte→unicode mapping. Special tokens
-/// (BOS/EOS/PAD/chat-template tags) decode to `null`.
-pub fn buildInto(out: *TokenBytes, gpa: std.mem.Allocator, tokenizer: *const Tokenizer) BuildError!void {
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    var arena_owned = true;
-    errdefer if (arena_owned) arena.deinit();
-    const a = arena.allocator();
-
-    if (tokenizer.tekken) |*tk| {
-        const bytes = try a.alloc(?[]const u8, tk.tokens.len);
-        @memset(bytes, null);
-        for (tk.control.len..tk.tokens.len) |i| {
-            bytes[i] = try a.dupe(u8, tk.tokens[i]);
-        }
-        arena_owned = false;
-        return TokenBytes.initInto(out, arena, bytes, tokenizer.eos_id);
-    }
-
-    // Vocab size = max id + 1 (id_to_token may have gaps; treat missing ids as null).
-    var max_id: u32 = 0;
-    var it = tokenizer.id_to_token.iterator();
-    while (it.next()) |entry| {
-        if (entry.key_ptr.* > max_id) max_id = entry.key_ptr.*;
-    }
-    var sit = tokenizer.special_tokens.iterator();
-    while (sit.next()) |entry| {
-        if (entry.value_ptr.* > max_id) max_id = entry.value_ptr.*;
-    }
-    const vocab_size: usize = @as(usize, max_id) + 1;
-
-    var bytes = try a.alloc(?[]const u8, vocab_size);
-    @memset(bytes, null);
-
-    // Build a set of special-token ids (always null bytes).
-    var special_ids: std.AutoHashMapUnmanaged(u32, void) = .empty;
-    defer special_ids.deinit(gpa);
-    var sit2 = tokenizer.special_tokens.iterator();
-    while (sit2.next()) |entry| {
-        try special_ids.put(gpa, entry.value_ptr.*, {});
-    }
-
-    var tit = tokenizer.id_to_token.iterator();
-    while (tit.next()) |entry| {
-        const id = entry.key_ptr.*;
-        if (special_ids.contains(id)) continue;
-        const decoded = decodeSingle(a, tokenizer, id) catch continue;
-        bytes[id] = decoded;
-    }
-
-    arena_owned = false;
-    return TokenBytes.initInto(out, arena, bytes, tokenizer.eos_id);
-}
-
-/// Precompute the byte sequence for every token id in `tokenizer`.
-pub fn build(gpa: std.mem.Allocator, tokenizer: *const Tokenizer) BuildError!TokenBytes {
-    var self: TokenBytes = undefined;
-    try buildInto(&self, gpa, tokenizer);
-    return self;
-}
-
-fn decodeSingle(arena: std.mem.Allocator, tokenizer: *const Tokenizer, id: u32) ![]const u8 {
-    const ids: [1]u32 = .{id};
-    // The tokenizer's existing decode reverses the byte-level unicode→byte mapping.
-    return try tokenizer.decode(arena, &ids);
-}
-
-pub const MaskResult = tokenizer_types.MaskResult;
+pub const MaskResult = struct { allowed: u32, probed: u32 };
 
 /// Build the mask of allowed token ids given the grammar's current state.
 ///
@@ -2293,58 +2223,6 @@ test "StringBodyCache partial last word (len % 64 != 0) and second_two_end all-2
         try bruteMask(&g, &tb, brute);
         try testing.expectEqualSlices(bool, brute, fast);
     }
-}
-
-test "token_mask.build decodes normal Tekken BPE tokens and leaves specials null" {
-    const a = testing.allocator;
-    const io = testing.io;
-    const tokenizer_mod = @import("tokenizer.zig");
-    const tekken_mod = @import("tokenizer_tekken.zig");
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(a);
-    try buf.appendSlice(a, "{\"config\":{\"version\":\"v15\",\"default_vocab_size\":260,\"default_num_special_tokens\":3,\"pattern\":\"");
-    for (tekken_mod.pattern) |ch| {
-        if (ch == '\\' or ch == '"') try buf.append(a, '\\');
-        try buf.append(a, ch);
-    }
-    try buf.appendSlice(a, "\"},\"special_tokens\":[{\"rank\":0,\"token_str\":\"<unk>\",\"is_control\":true},{\"rank\":1,\"token_str\":\"<s>\",\"is_control\":true},{\"rank\":2,\"token_str\":\"</s>\",\"is_control\":true}],\"vocab\":[");
-    const encoder = std.base64.standard.Encoder;
-    var b64_buf: [8]u8 = undefined;
-    for (0..256) |b| {
-        if (b > 0) try buf.append(a, ',');
-        const one = [1]u8{@intCast(b)};
-        const enc = encoder.encode(&b64_buf, &one);
-        const row = try std.fmt.allocPrint(a, "{{\"rank\":{d},\"token_bytes\":\"{s}\"}}", .{ b, enc });
-        defer a.free(row);
-        try buf.appendSlice(a, row);
-    }
-    const multi_enc = encoder.encode(&b64_buf, "{\"a\":");
-    const extra = try std.fmt.allocPrint(a, ",{{\"rank\":256,\"token_bytes\":\"{s}\"}}]", .{multi_enc});
-    defer a.free(extra);
-    try buf.appendSlice(a, extra);
-    try buf.append(a, '}');
-
-    try tmp.dir.writeFile(io, .{ .sub_path = "tekken.json", .data = buf.items });
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir_len = try tmp.dir.realPath(io, &path_buf);
-
-    var tok = try tokenizer_mod.loadTokenizer(io, a, path_buf[0..dir_len]);
-    defer tok.deinit();
-
-    var tb = try build(a, &tok);
-    defer tb.deinit();
-
-    try testing.expectEqual(@as(usize, 260), tb.bytes.len);
-    try testing.expectEqual(@as(?u32, 2), tb.eos_id);
-    try testing.expect(tb.bytes[0] == null);
-    try testing.expect(tb.bytes[1] == null);
-    try testing.expect(tb.bytes[2] == null);
-    try testing.expectEqualStrings("{", tb.bytes[3 + '{'].?);
-    try testing.expectEqualStrings("{\"a\":", tb.bytes[259].?);
 }
 
 test "token_mask: TokenBytes.initInto writes in-place with exact parity and cleans up arena on OOM" {
