@@ -2925,6 +2925,7 @@ fn validatePublishPackage(
     const origin_slug = try publish_release.resolveRemoteRepoSlugAlloc(allocator, io, worktree_top, remote, tool_env);
     defer if (origin_slug) |s| allocator.free(s);
     const closure_entry = if (origin_slug) |s| short_names.closureEntryAt(s, pkg_rel) else null;
+    const neighbours: publish_gate.Neighbours = .{ .repo = origin_slug, .pkg_rel = pkg_rel, .deps = m.deps.items };
     // The automatic archive holds one package folder, not the files that an installation gets.
     if (closure_entry) |entry| if (source_archive_path == null) {
         std.debug.print("qpk publish: {s}: use --source-archive with the files of '{s}' in scripts/qpk-paths.tsv\n", .{ m.name, entry.closure_section.? });
@@ -3004,7 +3005,7 @@ fn validatePublishPackage(
             return error.NotStandalone;
         }
         break :blk_sa (bz_st != null);
-    } else try publish_gate.validateStandalonePackage(allocator, pkg_dir_h.fd, &m);
+    } else try publish_gate.validateStandalonePackage(allocator, pkg_dir_h.fd, &m, &neighbours);
 
     const scan_target_dir = unpacked_archive_path orelse validate_dir;
     const sec_policy_opt: ?*const scanner.SecurityPolicy = if (m.security_policy) |*sp| sp else null;
@@ -3142,8 +3143,8 @@ fn validatePublishPackage(
     const lic_s = std.mem.trim(u8, m.license orelse "", " \t\r\n");
     const is_official_repo = if (origin_slug) |s| trust.isOfficialRepoSlug(s) else false;
     if (is_official_repo) {
-        if (!std.mem.eql(u8, lic_s, "Apache-2.0")) {
-            std.debug.print("qpk publish: package.license must be Apache-2.0 for official quicksilver-ai/* packages (found '{s}')\n", .{lic_s});
+        if (!publish_gate.isOfficialLicense(lic_s)) {
+            std.debug.print("qpk publish: package.license must be Apache-2.0 for official quicksilver-ai/* packages, or 'Apache-2.0 AND MIT' with code from MLX (found '{s}')\n", .{lic_s});
             return error.InvalidLicensePolicy;
         }
     } else if (lic_s.len == 0 or license.classifySpdx(lic_s) == .unknown_or_missing) {
@@ -3159,6 +3160,7 @@ fn validatePublishPackage(
             odb_tree_root,
             pkg_rel,
             m.name,
+            &neighbours,
             commit_sha,
             gitlinks,
             stage_dir,
