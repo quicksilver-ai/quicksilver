@@ -22,14 +22,15 @@ brew install quicksilver-ai/tap/qpk
 
 With the full name, Homebrew trusts only this formula, and it can ask you to confirm. If Homebrew later refuses to load the formula because the tap is not trusted, run `brew trust --formula quicksilver-ai/tap/qpk` and try again.
 
-With the signed installer script. First download the script, then run it:
+With the signed installer script. Download the script, run it, and then put `~/.local/bin` on `PATH` in this terminal:
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh
 sh install-qpk.sh
+. "$HOME/.local/bin/qpk-env"
 ```
 
-The script installs the latest signed release of `qpk` and `quickdevice` into `~/.local/bin`. It checks the release signature before it unpacks anything. It needs Python 3 and `ssh-keygen` from OpenSSH 8.2 or later. To check the publisher key yourself before you run the script, see [Publisher key verification](../../docs/QUICKPACK-SUPPORT.md#publisher-key-verification). That section also lists the options of the script. For upgrades and rollback, see [Upgrade and recover](../../docs/QUICKPACK-SUPPORT.md#upgrade-and-recover).
+The script installs the latest signed release of `qpk` and `quickdevice` into `~/.local/bin`. It also adds `~/.local/bin` to `PATH` in your shell start file, so new terminals find `qpk`; the last command does this for the terminal that you are in. In fish, run `source "$HOME/.local/bin/qpk-env.fish"` instead. The script checks the release signature before it unpacks anything. It needs Python 3 and `ssh-keygen` from OpenSSH 8.2 or later. To check the publisher key yourself before you run the script, see [Publisher key verification](../../docs/QUICKPACK-SUPPORT.md#publisher-key-verification). That section also lists the options of the script. For upgrades and rollback, see [Upgrade and recover](../../docs/QUICKPACK-SUPPORT.md#upgrade-and-recover).
 
 Check the install:
 

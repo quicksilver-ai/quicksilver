@@ -12,16 +12,22 @@ Use it when a program must behave differently on different GPUs, for example on 
 
 ## Install with qpk
 
-First [install `qpk`](../quickpack/README.md#install). Then run this in a [`qpk` project](../quickpack/README.md#example):
+First [install `qpk`](../quickpack/README.md#install).
+
+This package needs [fsopen](../fsopen/README.md), [qsenv](../qsenv/README.md), [qsgate](../qsgate/README.md) and [qsyaml](../qsyaml/README.md). Add them first. Run this in a [`qpk` project](../quickpack/README.md#example):
 
 ```sh
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/fsopen
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsenv
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsgate
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsyaml
 qpk add --kind lib github:quicksilver-ai/quicksilver//packages/quickdevice
 ```
 
-`qpk` also takes the packages that quickdevice needs, from the same commit, and keeps the folders of the repository. Use this path in your `build.zig.zon`:
+Then use the installed folder in your `build.zig.zon`:
 
 ```zig
-.quickdevice = .{ .path = ".quickpack/libs/quickdevice/packages/quickdevice" },
+.quickdevice = .{ .path = ".quickpack/libs/quickdevice" },
 ```
 
 The [package overview](../README.md#install-a-package-with-qpk) shows how to choose a version, and how to install on another computer.
