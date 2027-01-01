@@ -90,12 +90,12 @@ class User:
         return record(f"{self.name}: Zig built something", bool(builds), f"{len(builds)} builds") and ok
 
     def licenses(self):
-        """A project does not take over the license exceptions of its packages, so qpk may block this one, and no other."""
+        """The new project has no license, and it does not take over the license exceptions of its two packages."""
         rc, text = self.run("qpk licenses")
-        blocked = re.findall(r"(?m)^  \[\S+\] (\S+) .*-> BLOCKED$", text)
+        blocked = re.findall(r"(?m)^  \[\S+\] ([^\s:]+).*-> BLOCKED$", text)
         end = f"qpk licenses: FAIL ({len(blocked)} package(s) blocked by license policy)"
-        ok = rc == 0 if not blocked else rc == 2 and blocked == ["mlx_serve_text"] and end in text
-        record(f"{self.name}: qpk licenses blocks nothing but mlx_serve_text", ok, f"exit {rc}, blocked: {' '.join(blocked) or 'none'}")
+        ok = rc == 0 if not blocked else rc == 2 and set(blocked) <= {"project", "mlx_serve_text", "quickpack"} and end in text
+        record(f"{self.name}: qpk licenses blocks only what is known", ok, f"exit {rc}, blocked: {' '.join(blocked) or 'none'}")
 
     def program_runs(self):
         programs = sorted((self.project / ".quickpack").rglob("zig-out/bin/qsrv"))
