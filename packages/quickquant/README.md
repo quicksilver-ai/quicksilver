@@ -13,11 +13,11 @@ Read the limits first if you want a file that another program loads:
 
 ## Install with qpk
 
-`qpk` does not install this package on its own: it is an internal part of this repository. Use a copy of the repository, as this page shows.
+quickquant has no release yet. Use a copy of this repository. The [package overview](../README.md#use-a-package-from-your-project) shows both build files in full.
 
 ## Use it from Zig
 
-quickquant has no `build.zig.zon`, so depend on the whole repository. The [package overview](../README.md#use-a-package-that-has-no-buildzigzon) shows how. The module name is `quickquant`.
+The module name is `quickquant`. Set the option `precompile-metal` to false: quickquant runs on the CPU and does not need the Metal kernels.
 
 ```zig
 const std = @import("std");
@@ -117,6 +117,6 @@ The formats themselves come from [quickformats](../quickformats/README.md).
 
 ## Test and dependents
 
-Run `zig build quickquant-test -Dprecompile-metal=false` in the repository root.
+Run `zig build quickquant-test -Dprecompile-metal=false` in the repository root. `zig build test` in this folder runs the tests in `src`, without the test of the command.
 
-quickquant needs [quickformats](../quickformats/README.md), [quickweights](../quickweights/README.md), [fsopen](../fsopen/README.md) and the Quicksilver runtime. No other package needs it.
+quickquant needs the Quicksilver runtime in `packages/quicksilver-core`, [quickgroup-catalog](../quickgroup-catalog/README.md), [quickformats](../quickformats/README.md), [quickweights](../quickweights/README.md) and [fsopen](../fsopen/README.md). No other package needs it.

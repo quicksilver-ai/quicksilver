@@ -15,6 +15,7 @@ const kg_common_build = @import("quickgroup_common");
 const quickdevice_build = @import("quickdevice");
 const quickllm_build = @import("quickllm");
 const quickmlx_build = @import("quickmlx");
+const quickquant_build = @import("quickquant");
 const quickweights_build = @import("quickweights");
 const build_graph_audit = @import("scripts/build_graph_audit.zig");
 const math_mode = @import("packages/quicksilver-core/backend/math_mode.zig");
@@ -2114,30 +2115,9 @@ pub fn build(b: *std.Build) void {
     const qmlx_mod = exported(b, "quickmlx", addQuickmlx(b, ops_host_mod));
     const stock_metal_mod = exported(b, "mlx_stock_metal", core_build.importOf(qmlx_mod, "mlx_stock_metal"));
     const qmlx_test_pkg_mod = addQuickmlx(b, ops_host_test_mod);
-    const qq_mod = b.addModule("quickquant", .{
-        .root_source_file = b.path("packages/quickquant/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "fsopen", .module = fsopen_mod },
-            .{ .name = "quicksilver", .module = qs_mod },
-            .{ .name = "quickformats", .module = qf_mod },
-            .{ .name = "quickweights", .module = qw_mod },
-        },
-    });
-    const qq_test_pkg_mod = b.createModule(.{
-        .root_source_file = b.path("packages/quickquant/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "fsopen", .module = fsopen_mod },
-            .{ .name = "quicksilver", .module = qs_test_mod },
-            .{ .name = "quickformats", .module = qf_mod },
-            .{ .name = "quickweights", .module = qw_test_pkg_mod },
-        },
-    });
+    const qq_pkg = b.dependency("quickquant", .{}).builder;
+    const qq_mod = exported(b, "quickquant", quickquant_build.addQuickquant(b, qq_pkg, qw_mod));
+    const qq_test_pkg_mod = quickquant_build.addQuickquant(b, qq_pkg, qw_test_pkg_mod);
     const qst_serve_mod = b.addModule("quickstream", .{
         .root_source_file = b.path("packages/quickstream/src/root.zig"),
         .target = target,
@@ -3087,19 +3067,7 @@ pub fn build(b: *std.Build) void {
     qsgate_test_step.dependOn(&run_qsgate_cap.step);
     test_portable_step.dependOn(qsgate_test_step);
 
-    const qq_test_mod = b.createModule(.{
-        .root_source_file = b.path("packages/quickquant/src/tests.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "quicksilver", .module = qs_test_mod },
-            .{ .name = "quickformats", .module = qf_mod },
-            .{ .name = "quickweights", .module = qw_test_pkg_mod },
-            .{ .name = "quickquant", .module = qq_test_pkg_mod },
-        },
-    });
-    const qq_tests = addQsTest(b, "quickquant-test", qq_test_mod, filters);
+    const qq_tests = addQsTest(b, "quickquant-test", quickquant_build.addTestModule(b, qq_pkg, qq_test_pkg_mod), filters);
     const run_quant = b.addRunArtifact(qq_tests);
     const qq_test_step = b.step("quickquant-test", "Run QuickQuant headless tests");
     qq_test_step.dependOn(&run_quant.step);
@@ -5447,23 +5415,7 @@ pub fn build(b: *std.Build) void {
     metal_plugin_abi_guard_step.dependOn(&b.addInstallArtifact(metal_plugin_abi_guard_exe, .{}).step);
 
     // Quickquant (`qquant`) CLI binary (`zig build qquant` -> `zig-out/bin/qquant`).
-    const qquant_mod = b.createModule(.{
-        .root_source_file = b.path("packages/quickquant/src/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "fsopen", .module = fsopen_mod },
-            .{ .name = "quicksilver", .module = qs_mod },
-            .{ .name = "quickformats", .module = qf_mod },
-            .{ .name = "quickweights", .module = qw_mod },
-            .{ .name = "quickquant", .module = qq_mod },
-        },
-    });
-    const qquant_exe = b.addExecutable(.{
-        .name = "qquant",
-        .root_module = qquant_mod,
-    });
+    const qquant_exe = quickquant_build.addQquant(b, qq_pkg, qq_mod);
     const qquant_step = b.step("qquant", "Build the Quickquant (`qquant`) quantization & conversion CLI");
     qquant_step.dependOn(&b.addInstallArtifact(qquant_exe, .{}).step);
     const run_qquant_cli = b.addSystemCommand(&.{ "scripts/ci/run-test", "scripts/test-qquant-cli.sh" });

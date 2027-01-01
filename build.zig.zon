@@ -94,6 +94,7 @@
         .quickllm = .{ .path = "packages/quickllm" },
         .quickmlx = .{ .path = "packages/quickmlx" },
         .quickpack = .{ .path = "packages/quickpack", .lazy = true },
+        .quickquant = .{ .path = "packages/quickquant" },
         .quickweights = .{ .path = "packages/quickweights" },
     },
 }
