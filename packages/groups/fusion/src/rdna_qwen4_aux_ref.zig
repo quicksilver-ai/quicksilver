@@ -238,6 +238,21 @@ pub fn auxSiluF32(x: f32) f32 {
     return x * auxSigmoidF32(x);
 }
 
+pub fn auxF32ToBf16Rne(v: f32) u16 {
+    const u: u32 = @bitCast(v);
+    if ((u & 0x7FFF_FFFF) > 0x7F80_0000) return @intCast((u >> 16) | 0x0040);
+    const lsb: u32 = (u >> 16) & 1;
+    return @intCast((u +% 0x7FFF +% lsb) >> 16);
+}
+
+pub fn auxBf16ToF32(b: u16) f32 {
+    return @bitCast(@as(u32, b) << 16);
+}
+
+fn auxRoundBf16F32(v: f32) f32 {
+    return auxBf16ToF32(auxF32ToBf16Rne(v));
+}
+
 pub fn auxF32ToF16Bits(v: f32) u16 {
     const h: f16 = @floatCast(v);
     return @bitCast(h);
@@ -677,7 +692,7 @@ pub fn dfQkNormRopeRef(
         for (0..n_h) |h| {
             const is_q = (p.mode == 0 and h < 16);
             const kvh = if (is_q) 0 else if (p.mode == 0) h - 16 else h;
-            var s_red: [128]f32 = undefined;
+            var raw: [128]f32 = undefined;
             var normed: [128]f32 = undefined;
             for (0..128) |d| {
                 const x = if (is_q) q_io[(tok * 16 + h) * 128 + d] else k_io[(tok * 2 + kvh) * 128 + d];
@@ -685,18 +700,38 @@ pub fn dfQkNormRopeRef(
                     const slot = pos & 2047;
                     v_ring[(slot * 2 + kvh) * 128 + d] = v_in[(tok * 2 + kvh) * 128 + d];
                 }
-                s_red[d] = x * x;
-                normed[d] = x;
+                raw[d] = x;
             }
-            const inv_rms = 1.0 / @sqrt(treeSum(&s_red) * (1.0 / 128.0) + p.eps);
+            var s32: [32]f32 = undefined;
+            for (0..32) |lane| {
+                const base = lane * 4;
+                var acc: f32 = 0.0;
+                acc = @mulAdd(f32, raw[base + 0], raw[base + 0], acc);
+                acc = @mulAdd(f32, raw[base + 1], raw[base + 1], acc);
+                acc = @mulAdd(f32, raw[base + 2], raw[base + 2], acc);
+                acc = @mulAdd(f32, raw[base + 3], raw[base + 3], acc);
+                s32[lane] = acc;
+            }
+            var s16: [16]f32 = undefined;
+            for (0..16) |i| s16[i] = s32[2 * i] + s32[2 * i + 1];
+            var s8: [8]f32 = undefined;
+            for (0..8) |i| s8[i] = s16[2 * i] + s16[2 * i + 1];
+            var s4: [4]f32 = undefined;
+            for (0..4) |i| s4[i] = s8[2 * i] + s8[2 * i + 1];
+            const sum_sq = (s4[0] + s4[1]) + (s4[2] + s4[3]);
+            const inv_rms = 1.0 / @sqrt(sum_sq * (1.0 / 128.0) + p.eps);
             const nw = if (is_q) q_norm else k_norm;
-            for (0..128) |d| normed[d] = (normed[d] * inv_rms) * nw[d];
+            for (0..128) |d| {
+                const x_scaled_bf = auxRoundBf16F32(raw[d] * inv_rms);
+                const w_bf = auxRoundBf16F32(nw[d]);
+                normed[d] = auxRoundBf16F32(w_bf * x_scaled_bf);
+            }
 
             for (0..128) |d| {
                 const pair = if (d < 64) d else d - 64;
                 const a = normed[pair];
                 const b = normed[pair + 64];
-                const out_v = auxMlxRopeRotateNeoXF32(128, pos, d, a, b);
+                const out_v = auxRoundBf16F32(auxMlxRopeRotateNeoXF32(128, pos, d, a, b));
                 if (is_q) {
                     q_io[(tok * 16 + h) * 128 + d] = out_v;
                 } else if (p.mode == 0) {
@@ -1640,52 +1675,53 @@ test "rdna_qwen4_aux (#389): DFlash2 rotary kernel matches recorded MLX 0.33.0 r
         try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
     }
 
-    // 2. Recorded MLX 0.33.0 `rope.metal` outputs (`exp2(-(i/64)*log2(1e7))`, NeoX `a*c-b*s` & `a*s+b*c`)
+    // 2. Recorded MLX 0.33.0 `rmsbfloat16` + `rope_bfloat16` outputs (4-contiguous sum, BF16 norm
+    // round `w * bfloat(x * inv_rms)`, `exp2(-(i/64)*log2(1e7))`, NeoX `a*c-b*s` & `a*s+b*c`)
     // on x[0..64]=1.25, x[64..128]=-0.75, norm_w=1.0, eps=1e-6 at pos = 0..1,048,576.
-    const RecordedPair = struct { pair: usize, y0: u32, y1: u32 };
+    const RecordedPair = struct { pair: usize, y0_bf16: u16, y1_bf16: u16 };
     const RecordedPos = struct { pos: u32, pairs: [4]RecordedPair };
     const df_recorded = [_]RecordedPos{
         .{ .pos = 0, .pairs = .{
-            .{ .pair = 0, .y0 = 0x3f9b3905, .y1 = 0xbf3a446c },
-            .{ .pair = 3, .y0 = 0x3f9b3905, .y1 = 0xbf3a446c },
-            .{ .pair = 31, .y0 = 0x3f9b3905, .y1 = 0xbf3a446c },
-            .{ .pair = 63, .y0 = 0x3f9b3905, .y1 = 0xbf3a446c },
+            .{ .pair = 0, .y0_bf16 = 0x3f9b, .y1_bf16 = 0xbf3a },
+            .{ .pair = 3, .y0_bf16 = 0x3f9b, .y1_bf16 = 0xbf3a },
+            .{ .pair = 31, .y0_bf16 = 0x3f9b, .y1_bf16 = 0xbf3a },
+            .{ .pair = 63, .y0_bf16 = 0x3f9b, .y1_bf16 = 0xbf3a },
         } },
         .{ .pos = 17, .pairs = .{
-            .{ .pair = 0, .y0 = 0xbf844003, .y1 = 0xbf773522 },
-            .{ .pair = 3, .y0 = 0x3f0fd055, .y1 = 0x3fa61fe3 },
-            .{ .pair = 31, .y0 = 0x3f9bdcf3, .y1 = 0xbf381daf },
-            .{ .pair = 63, .y0 = 0x3f9b3912, .y1 = 0xbf3a4440 },
+            .{ .pair = 0, .y0_bf16 = 0xbf84, .y1_bf16 = 0xbf77 },
+            .{ .pair = 3, .y0_bf16 = 0x3f10, .y1_bf16 = 0x3fa6 },
+            .{ .pair = 31, .y0_bf16 = 0x3f9c, .y1_bf16 = 0xbf38 },
+            .{ .pair = 63, .y0_bf16 = 0x3f9b, .y1_bf16 = 0xbf3a },
         } },
         .{ .pos = 1023, .pairs = .{
-            .{ .pair = 0, .y0 = 0xbe3a0c28, .y1 = 0xbfb384e8 },
-            .{ .pair = 3, .y0 = 0xbf911c80, .y1 = 0x3f586e85 },
-            .{ .pair = 31, .y0 = 0x3fb39f93, .y1 = 0xbe337f60 },
-            .{ .pair = 63, .y0 = 0x3f9b3c28, .y1 = 0xbf3a39f7 },
+            .{ .pair = 0, .y0_bf16 = 0xbe3a, .y1_bf16 = 0xbfb3 },
+            .{ .pair = 3, .y0_bf16 = 0xbf91, .y1_bf16 = 0x3f58 },
+            .{ .pair = 31, .y0_bf16 = 0x3fb3, .y1_bf16 = 0xbe33 },
+            .{ .pair = 63, .y0_bf16 = 0x3f9b, .y1_bf16 = 0xbf3a },
         } },
         .{ .pos = 17720, .pairs = .{
-            .{ .pair = 0, .y0 = 0x3f67815f, .y1 = 0x3f8b2c71 },
-            .{ .pair = 3, .y0 = 0xbdb6ee41, .y1 = 0xbfb4a868 },
-            .{ .pair = 31, .y0 = 0x3fa7c84f, .y1 = 0x3f07e5b4 },
-            .{ .pair = 63, .y0 = 0x3f9b6f43, .y1 = 0xbf398f23 },
+            .{ .pair = 0, .y0_bf16 = 0x3f67, .y1_bf16 = 0x3f8b },
+            .{ .pair = 3, .y0_bf16 = 0xbdb7, .y1_bf16 = 0xbfb4 },
+            .{ .pair = 31, .y0_bf16 = 0x3fa8, .y1_bf16 = 0x3f08 },
+            .{ .pair = 63, .y0_bf16 = 0x3f9b, .y1_bf16 = 0xbf39 },
         } },
         .{ .pos = 131072, .pairs = .{
-            .{ .pair = 0, .y0 = 0xbf2d0909, .y1 = 0xbf9f0158 },
-            .{ .pair = 3, .y0 = 0xbfa8133c, .y1 = 0x3f067161 },
-            .{ .pair = 31, .y0 = 0xbf927794, .y1 = 0x3f54bf53 },
-            .{ .pair = 63, .y0 = 0x3f9cc55b, .y1 = 0xbf3501b1 },
+            .{ .pair = 0, .y0_bf16 = 0xbf2d, .y1_bf16 = 0xbf9f },
+            .{ .pair = 3, .y0_bf16 = 0xbfa8, .y1_bf16 = 0x3f06 },
+            .{ .pair = 31, .y0_bf16 = 0xbf92, .y1_bf16 = 0x3f54 },
+            .{ .pair = 63, .y0_bf16 = 0x3f9d, .y1_bf16 = 0xbf35 },
         } },
         .{ .pos = 262000, .pairs = .{
-            .{ .pair = 0, .y0 = 0xbfb4b98a, .y1 = 0xbda52460 },
-            .{ .pair = 3, .y0 = 0x3ee6ffa0, .y1 = 0x3fab8f73 },
-            .{ .pair = 31, .y0 = 0x3f816565, .y1 = 0xbf7d2d45 },
-            .{ .pair = 63, .y0 = 0x3f9e45df, .y1 = 0xbf2fb349 },
+            .{ .pair = 0, .y0_bf16 = 0xbfb4, .y1_bf16 = 0xbda5 },
+            .{ .pair = 3, .y0_bf16 = 0x3ee7, .y1_bf16 = 0x3fab },
+            .{ .pair = 31, .y0_bf16 = 0x3f81, .y1_bf16 = 0xbf7d },
+            .{ .pair = 63, .y0_bf16 = 0x3f9e, .y1_bf16 = 0xbf2f },
         } },
         .{ .pos = 1048576, .pairs = .{
-            .{ .pair = 0, .y0 = 0x3fb147d2, .y1 = 0xbe9266aa },
-            .{ .pair = 3, .y0 = 0x3f85c518, .y1 = 0x3f73ea25 },
-            .{ .pair = 31, .y0 = 0x3ee9b46c, .y1 = 0xbfab54c4 },
-            .{ .pair = 63, .y0 = 0x3fa6565c, .y1 = 0xbf0ed39b },
+            .{ .pair = 0, .y0_bf16 = 0x3fb1, .y1_bf16 = 0xbe92 },
+            .{ .pair = 3, .y0_bf16 = 0x3f86, .y1_bf16 = 0x3f74 },
+            .{ .pair = 31, .y0_bf16 = 0x3ee9, .y1_bf16 = 0xbfab },
+            .{ .pair = 63, .y0_bf16 = 0x3fa6, .y1_bf16 = 0xbf0f },
         } },
     };
 
@@ -1738,10 +1774,8 @@ test "rdna_qwen4_aux (#389): DFlash2 rotary kernel matches recorded MLX 0.33.0 r
             try std.testing.expectEqual(df_q[d], df_kr[(slot * 2) * 128 + d]);
         }
         for (rec.pairs) |rp| {
-            const want0: f32 = @bitCast(rp.y0);
-            const want1: f32 = @bitCast(rp.y1);
-            try std.testing.expectApproxEqAbs(want0, df_q[rp.pair], 2.0e-7);
-            try std.testing.expectApproxEqAbs(want1, df_q[rp.pair + 64], 2.0e-7);
+            try std.testing.expectEqual(@as(u32, rp.y0_bf16) << 16, @as(u32, @bitCast(df_q[rp.pair])));
+            try std.testing.expectEqual(@as(u32, rp.y1_bf16) << 16, @as(u32, @bitCast(df_q[rp.pair + 64])));
         }
     }
 

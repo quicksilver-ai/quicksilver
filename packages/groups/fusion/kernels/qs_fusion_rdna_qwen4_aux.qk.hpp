@@ -911,16 +911,48 @@ QS_KERNEL qs_fusion_df_qk_norm_rope_f32(
         }
     }
 
-    const float sum_sq = qs_tg_reduce_sum_f32(s_red, d, 128u, x * x);
+    // MLX 0.33.0 rms_norm.metal sum order (N_READS=4 contiguous FMA per lane, 32-lane pairwise tree).
+    s_red[d] = x;
+    QS_BARRIER_TG();
+    float lane_acc = 0.0f;
+    if (d < 32u) {
+        const qs_u32 base = d << 2u;
+        const float x0 = s_red[base + 0u];
+        const float x1 = s_red[base + 1u];
+        const float x2 = s_red[base + 2u];
+        const float x3 = s_red[base + 3u];
+        lane_acc = qs_fma(x0, x0, lane_acc);
+        lane_acc = qs_fma(x1, x1, lane_acc);
+        lane_acc = qs_fma(x2, x2, lane_acc);
+        lane_acc = qs_fma(x3, x3, lane_acc);
+    }
+    QS_BARRIER_TG();
+    if (d < 32u) s_red[d] = lane_acc;
+    QS_BARRIER_TG();
+    if (d < 16u) s_red[32u + d] = s_red[d * 2u] + s_red[d * 2u + 1u];
+    QS_BARRIER_TG();
+    if (d < 8u) s_red[d] = s_red[32u + d * 2u] + s_red[32u + d * 2u + 1u];
+    QS_BARRIER_TG();
+    if (d < 4u) s_red[32u + d] = s_red[d * 2u] + s_red[d * 2u + 1u];
+    QS_BARRIER_TG();
+    if (d < 2u) s_red[d] = s_red[32u + d * 2u] + s_red[32u + d * 2u + 1u];
+    QS_BARRIER_TG();
+    if (d == 0u) s_red[0] = s_red[0] + s_red[1];
+    QS_BARRIER_TG();
+
+    const float sum_sq = s_red[0];
     const float inv_rms = qs_rsqrt_precise(sum_sq * (1.0f / 128.0f) + p.eps);
-    const float yn = (x * inv_rms) * w;
+    // MLX 0.33.0 rmsbfloat16: round normed Q/K to BF16 (`w * bfloat(x * inv_rms)`) before rotation.
+    const float x_scaled_bf = qs_bf16_to_f32(qs_f32_to_bf16_rne(x * inv_rms));
+    const float w_bf = qs_bf16_to_f32(qs_f32_to_bf16_rne(w));
+    const float yn = qs_bf16_to_f32(qs_f32_to_bf16_rne(w_bf * x_scaled_bf));
     s_normed[d] = yn;
     QS_BARRIER_TG();
 
     const qs_u32 pair = (d < 64u) ? d : (d - 64u);
     const float a = s_normed[pair];
     const float b = s_normed[pair + 64u];
-    const float out_v = qs_aux_mlx_rope_rotate_neox_f32<128u>(pos, d, a, b);
+    const float out_v = qs_bf16_to_f32(qs_f32_to_bf16_rne(qs_aux_mlx_rope_rotate_neox_f32<128u>(pos, d, a, b)));
 
     if (is_q) {
         q_io[((qs_u64)tok * 16u + (qs_u64)h) * 128u + (qs_u64)d] = out_v;
