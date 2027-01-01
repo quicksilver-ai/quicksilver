@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+package:
+  name: qslifecycle
+  version: 0.1.0
+  kind: lib
+  license: Apache-2.0
+  description: "Zig library for objects that other code refers to by number, with a safe close while other threads use them"
+
+scripts:
+  test: zig build test

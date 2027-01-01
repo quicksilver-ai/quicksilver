@@ -53,7 +53,7 @@ Output is a BF16 tile.
 - Graph tile: `BM = 64, BN = 64, BK = 32, NSG = 4, WM = 2, WN = 2` dense, `BM = 16` narrow.
 - Threadgroup memory: the core's `smem_bytes<Binding>()` with `tgp_stride(32) = 40`; for `NaxBf16MatmulCore` that is `2 * BN * tgp_stride(FG) * 2` = 10,240 bytes.
 - Chips: Apple GPU with Metal 4.0 NAX matrix units; `METAL_ONLY_BACKEND`.
-- Zig dispatch: `WeightFormat.mlx_q4_g64` in `selectGraph` and `encode` in `packages/groups/nax_bf16/src/dispatch.zig`; kernel symbols `qs_fus__nax_bf16_gemm_q4_g64_residual_bf16`, `qs_fus__nax_bf16_gemm_q4_g64_silu_bf16`, and `qs_fus__nax_bf16_narrow_q4_g64_silu_bf16`.
+- Zig dispatch: `WeightFormat.mlx_q4_g64` in `selectGraph` and `encode` in `packages/quickgroup-nax-bf16-host/src/dispatch.zig`; kernel symbols `qs_fus__nax_bf16_gemm_q4_g64_residual_bf16`, `qs_fus__nax_bf16_gemm_q4_g64_silu_bf16`, and `qs_fus__nax_bf16_narrow_q4_g64_silu_bf16`.
 
 ## Exactness
 

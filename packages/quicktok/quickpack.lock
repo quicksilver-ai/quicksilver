@@ -6,7 +6,7 @@ sections:
     os: linux
     arch: arm64
     build_mode: no-build
-    resolution: "fae00d22d1f91c628f06e5f222ab9d9bb549dc96703dbafb5009f68691f99e23"
+    resolution: "717893120f95252b305b783b6dcabd16e0341aed0139b37f904f1f8f2e57c2d9"
     packages:
       mlx_serve_text:
         kind: libs
@@ -21,13 +21,13 @@ sections:
         edges:
           - from: root:quicktok
             want: rev:e45223b83778aacd67d76ff76902c55cf9a2e864
-            request_sha256: 8697e871a2fcb5d5d1968a34a076ac0a5080793e44e2faefda898036e797a744
+            request_sha256: 5628dffa0a5cd19b515196bea75b6949b768989091c302ba8aa8f67f5672c285
   cpu/linux/x86_64:
     backend: cpu
     os: linux
     arch: x86_64
     build_mode: no-build
-    resolution: "f52997d4d1be2afe132c927a50c6406d86d00549f100f21cb9e1de31a121dee7"
+    resolution: "087854cacbcc866bd7dee1709c94a3cb1c9d1680d2342d4539c83692a27b6186"
     packages:
       mlx_serve_text:
         kind: libs
@@ -42,13 +42,13 @@ sections:
         edges:
           - from: root:quicktok
             want: rev:e45223b83778aacd67d76ff76902c55cf9a2e864
-            request_sha256: 965cfcf45beca4795e357d80916f4cf1f34082f2f7a5e18c7857a69803512444
+            request_sha256: cb684ed50b074a9f4556d48f39869bbd3745733a6ad0a9da79de8139ca181488
   cpu/macos/arm64:
     backend: cpu
     os: macos
     arch: arm64
     build_mode: no-build
-    resolution: "40c864fc8ff5dc462e54ac49eae6aa1b07e95bb361ca0137698fe25aa34d7126"
+    resolution: "af47c586b1e7f44323b58d1e76bccb0195f0c7cfad99f8ce7eb979e8a491cc39"
     packages:
       mlx_serve_text:
         kind: libs
@@ -63,13 +63,13 @@ sections:
         edges:
           - from: root:quicktok
             want: rev:e45223b83778aacd67d76ff76902c55cf9a2e864
-            request_sha256: 261d4d716061432cba6c00e685a85b382e908119d61b875a5554faa86da25775
+            request_sha256: 1b05a99e440cbebe8c968ea81f94f75c61d685ce8b1cc9782edc18310c523c28
   cuda/linux/arm64:
     backend: cuda
     os: linux
     arch: arm64
     build_mode: no-build
-    resolution: "6fe5b56a9fe3d645a0731627e9458ca6ddabcb4c13d73127a1ca029f41effbef"
+    resolution: "115ba553ee3a64709c153ccd41b8ff25ad62cc82e19e40adf4306e70124ef1ff"
     packages:
       mlx_serve_text:
         kind: libs
@@ -84,13 +84,13 @@ sections:
         edges:
           - from: root:quicktok
             want: rev:e45223b83778aacd67d76ff76902c55cf9a2e864
-            request_sha256: f6c3e0b701bdaf1d6bf68d6987bbced280b15a5bdb5713341553163e8b695321
+            request_sha256: 6e0fc32cfac5f07bf5e8c97cc1f577fc2a380fe38b1fefa146d35fcc89e3ea93
   cuda/linux/x86_64:
     backend: cuda
     os: linux
     arch: x86_64
     build_mode: no-build
-    resolution: "148390a702adcc62e356c5f27e512c0de05ed64240338f9b3e2ebfb6301f346a"
+    resolution: "04dc9e69165a218c385b13553a2aafd1c384a38d52938fcb84ecce28019110c8"
     packages:
       mlx_serve_text:
         kind: libs
@@ -105,13 +105,13 @@ sections:
         edges:
           - from: root:quicktok
             want: rev:e45223b83778aacd67d76ff76902c55cf9a2e864
-            request_sha256: e0170d7941b57151cbf434ace59860936bca7aa8ed1ef9761d0b99364187cd39
+            request_sha256: eb964ae5606cb6ab984caf57872ef87a3b85b8f1055826f0429d19f7a3837713
   hip/linux/x86_64:
     backend: hip
     os: linux
     arch: x86_64
     build_mode: no-build
-    resolution: "d3af79f528e67f1fdefbab4ab870c4632a448b727db3209e72d2e1b71601f406"
+    resolution: "ed60f4adaae9147b55493f7462d71ce072cb11e2be98e8dc0551252878dfcee9"
     packages:
       mlx_serve_text:
         kind: libs
@@ -126,13 +126,13 @@ sections:
         edges:
           - from: root:quicktok
             want: rev:e45223b83778aacd67d76ff76902c55cf9a2e864
-            request_sha256: c820bc7bd4f990a20e09c79284b6735f372273606e0801ab9fa4206921e3a3f3
+            request_sha256: 45a7c539bcc899dd0ec13bd28e59bc8bc89280625006efefb29cda9caeda12b1
   metal/macos/arm64:
     backend: metal
     os: macos
     arch: arm64
     build_mode: no-build
-    resolution: "42ad75f8ab25ab95247e0f113a6e3fbfd7fc79aba6df4278f1224017d803e837"
+    resolution: "3a0ea1539960f7f17eed8f748e264e84248679e301e89148c6d3eaf2f4565844"
     packages:
       mlx_serve_text:
         kind: libs
@@ -147,13 +147,13 @@ sections:
         edges:
           - from: root:quicktok
             want: rev:e45223b83778aacd67d76ff76902c55cf9a2e864
-            request_sha256: f276727e1fb9efe7ef4c4cede2bc253e108165ec36de05451ce07d9004bae271
+            request_sha256: cea902b1e996889c790ba13d95ac94e4e01aaf274a68b0841c57d020d216cff7
   rdna4/linux/x86_64:
     backend: rdna4
     os: linux
     arch: x86_64
     build_mode: no-build
-    resolution: "5395014e8dc7f065c97125dfb0ed7ca45f3fd514e1ae56a0d949bb40effbf3a4"
+    resolution: "98aae60ef5843836caa4666888b4c4b9bd93a4f6d52302a0de1bf02597d15566"
     packages:
       mlx_serve_text:
         kind: libs
@@ -168,4 +168,4 @@ sections:
         edges:
           - from: root:quicktok
             want: rev:e45223b83778aacd67d76ff76902c55cf9a2e864
-            request_sha256: 6d67efc8234b6933c5bf63edcc086464226ead963761c8daefe60a6737b72917
+            request_sha256: 5b4597795ad4d4640418cfbcf7918e99d0c95a0360e06150f7c1d02228ca5155

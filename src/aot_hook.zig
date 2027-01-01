@@ -5,8 +5,8 @@
 //! and every `quickgroup_*` package while preserving zero-overhead direct registration in
 //! `Device.initWithVTable` and zero-hash build-time SHA hints in `src/backend/metal.zig`.
 //!
-//! Build wiring (`selectAotHookImpl` in `build.zig`) passes either:
-//! - `src/aot_hook_noop.zig` for core-only builds and `qs-fusion-gen` bootstrap; or
+//! `src/build.zig` starts a core with `aot_hook_noop.zig`, or with `aot_hook_missing.zig` if it needs a catalog.
+//! `setKernelCatalog` replaces that with
 //! - the shared `packages/quickgroup-catalog/src/aot_hook.zig` module instance (also passed as
 //!   `aot_hook` to `quickgroup_catalog`, checked at comptime via `qs.aot_hook.Impl == aot_hook`).
 

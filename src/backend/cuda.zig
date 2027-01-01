@@ -295,6 +295,7 @@ const Stream = struct {
         return .{ .s = s };
     }
     /// Waits for the GPU, so never call it with an open `Submission`: that would block every commit on the stream.
+    /// Only a commit that failed part way waits with its `Submission` open, in `Command.waitGpu`.
     fn sync(s: *Stream) Error!void {
         try check(s.d.cu.cuStreamSynchronize(s.raw),"cuStreamSynchronize",error.CommandBufferExecutionFailed);
     }
@@ -1158,31 +1159,29 @@ const Command = struct {
                 c.stream.d.pop();
             } else |_| {}
         }
-        for (c.work.items) |item| switch (item) {
-            .graph => |g| release(g),
-            .launch => {},
-        };
-        for (c.kernels.items) |k| release(k);
-        for (c.buffers.items) |b| release(b);
+        // After an end without proof the GPU may still use all of this.
+        if (c.status != hal.CMD_STATUS_NOT_TERMINAL) {
+            for (c.work.items) |item| switch (item) {
+                .graph => |g| release(g),
+                .launch => {},
+            };
+            for (c.kernels.items) |k| release(k);
+            for (c.buffers.items) |b| release(b);
+        }
         for (c.signals.items) |signal| release(signal.event);
         c.arena.deinit();
         release(c.stream);
     }
-    /// Waits for launches of a commit that failed part way. The completion thread never saw it.
-    /// If the context cannot be made current, here or in `waitMarker`, nothing shows that the GPU
-    /// stopped, and an unretained command still gives back its buffers.
-    fn drainFailedCommit(c: *Command) void {
-        const s = c.stream;
-        s.d.push() catch return;
-        defer s.d.pop();
-        s.sync() catch {};
-    }
-    /// Returns the CUDA error, 0 for none.
-    fn waitMarker(c: *Command) c_int {
+    /// A commit that failed part way has no marker behind its launches, so this waits for the whole
+    /// stream then. Its `Submission` stays open meanwhile: no later work joins that wait, and the command
+    /// keeps its place in the completion queue. The GPU never waits for the host here, so this ends.
+    /// Returns the CUDA error, 0 if the GPU is proven done with the command.
+    fn waitGpu(c: *Command) c_int {
         const d = c.stream.d;
         const pushed = d.cu.cuCtxPushCurrent_v2(d.ctx);
         if (pushed != 0) return pushed;
         defer d.pop();
+        if (c.failure != null) return d.cu.cuStreamSynchronize(c.stream.raw);
         return d.cu.cuEventSynchronize(c.marker.?);
     }
     fn failed(c: *Command) Error!void {
@@ -1204,7 +1203,8 @@ const Command = struct {
     /// Completion thread only: `wait` sleeps until `entry.done`.
     fn awaitGpu(e: *Completer.Entry, _: u64) bool {
         const c = fromEntry(e);
-        c.result = c.waitMarker();
+        // A commit that failed part way has its result already.
+        if (c.result == 0) c.result = c.waitGpu();
         return c.result == 0;
     }
     fn complete(e: *Completer.Entry, proven: bool) void {
@@ -1706,11 +1706,15 @@ fn commit(p: H) Error!void {
     if (s.completer.inHandler()) return api.fail(error.CommandBufferCommitFailed,"a completion handler cannot commit on its own stream",.{});
     const sub = s.submit();
     defer sub.end();
-    enqueue(c, sub) catch |err| {
+    if (enqueue(c, sub)) |_| {
+        for (c.signals.items) |signal| _ = signal.event.submitted.fetchMax(signal.value,.release);
+    } else |err| {
         c.failure = err;
-        return err;
-    };
-    for (c.signals.items) |signal| _ = signal.event.submitted.fetchMax(signal.value,.release);
+        if (c.submitted) c.result = c.waitGpu();
+        if (c.result == 0) return err;
+        // Not proven done: the commit succeeds and the command ends as `CMD_STATUS_NOT_TERMINAL`. Its
+        // signals stay unsubmitted, so no later command can depend on them.
+    }
     c.queued = true;
     retain(c);
     s.completer.push(&c.entry);
@@ -1730,11 +1734,7 @@ fn wait(p: H, _: u64) Error!hal.Timing {
     if (c.status != 0) try c.failed();
     return .{};
 }
-fn cmdRelease(p: H) void {
-    const c = as(Command,p);
-    if (c.submitted and !c.queued) c.drainFailedCommit();
-    release(c);
-}
+fn cmdRelease(p: H) void { release(as(Command,p)); }
 fn commitWait(p: H, spin_ns: u64) Error!hal.Timing {
     commit(p) catch |err| { cmdRelease(p); return err; };
     return wait(p, spin_ns);
@@ -1776,6 +1776,11 @@ var test_driver_installed: bool = false;
 const FakeDriver = struct {
     var gate: std.atomic.Value(bool) = .init(true);
     var sync_status: c_int = 0;
+    var stream_sync_status: c_int = 0;
+    /// The completion thread reads it too.
+    var push_status: std.atomic.Value(c_int) = .init(0);
+    /// `push_status` from the first failed launch on.
+    var push_status_after_failed_launch: c_int = 0;
     var launch_status: c_int = 0;
     var launches: u32 = 0;
     var launches_ex: u32 = 0;
@@ -1818,6 +1823,8 @@ const FakeDriver = struct {
     const FakeStream = struct {
         /// `Stream.submit_mu` of the stream behind the handle. Null for the streams of a graph capture.
         lock: ?*std.c.pthread_mutex_t = null,
+        /// The next synchronize is the one of the failed commit, which must still hold the lock.
+        launch_failed: bool = false,
 
         fn lockIsFree(st: *FakeStream) bool {
             const mu = st.lock orelse return false;
@@ -2041,6 +2048,9 @@ const FakeDriver = struct {
         event_query_status = 0;
         gate.store(true,.release);
         sync_status = 0;
+        stream_sync_status = 0;
+        push_status.store(0, .release);
+        push_status_after_failed_launch = 0;
         launch_status = 0;
         launches = 0;
         launches_ex = 0;
@@ -2067,7 +2077,7 @@ const FakeDriver = struct {
         fake_sm_count = 170;
         contexts_released.store(0,.release);
     }
-    fn push(_: H) callconv(.c) c_int { return 0; }
+    fn push(_: H) callconv(.c) c_int { return push_status.load(.acquire); }
     fn errorName(code: c_int,out: *?[*:0]const u8) callconv(.c) c_int {
         if (code != 700) return 1;
         out.* = "CUDA_ERROR_ILLEGAL_ADDRESS";
@@ -2090,7 +2100,9 @@ const FakeDriver = struct {
     }
     fn syncStream(st: H) callconv(.c) c_int {
         stream_syncs += 1;
-        return if (as(FakeStream, st).lockStaysHeld()) lock_rule_broken else 0;
+        const fs = as(FakeStream, st);
+        const broken = if (fs.launch_failed) fs.lockIsFree() else fs.lockStaysHeld();
+        return if (broken) lock_rule_broken else stream_sync_status;
     }
     fn memGetInfoFake(free_out: *usize, total_out: *usize) callconv(.c) c_int {
         free_out.* = mem_free_bytes;
@@ -2148,9 +2160,12 @@ const FakeDriver = struct {
     fn finishLaunch(st: H) c_int {
         _ = launches_entered.fetchAdd(1, .acq_rel);
         while (!launch_gate.load(.acquire)) std.Thread.yield() catch {};
-        if (fail_launch_on_call != 0 and launches + launches_ex == fail_launch_on_call) return 1;
-        if (launch_status != 0) return launch_status;
-        return putsWorkOn(st);
+        const planned = fail_launch_on_call != 0 and launches + launches_ex == fail_launch_on_call;
+        const status = if (planned) 1 else launch_status;
+        if (status == 0) return putsWorkOn(st);
+        as(FakeStream, st).launch_failed = true;
+        push_status.store(push_status_after_failed_launch, .release);
+        return status;
     }
     fn launchKernelEx(cfg: *const api.LaunchConfig, func: H, params: [*]const *const anyopaque, _: ?H) callconv(.c) c_int {
         launches_ex += 1;
@@ -2373,12 +2388,59 @@ test "cuda: a failed launch refuses the commit, never runs the handler and drain
     try FakeDriver.stageLaunch(as(Command,c));
     try addCompletedHandler(c,HandlerLog.cb,&log);
     try std.testing.expectError(error.CommandBufferCommitFailed,commit(c));
+    // The error says that nothing runs any more, so the wait comes before it.
+    try std.testing.expectEqual(@as(u32,1),FakeDriver.stream_syncs);
     cmdRelease(c);
     try std.testing.expectEqual(@as(u32,1),FakeDriver.stream_syncs);
     try std.testing.expectEqual(@as(u32,0),log.calls.load(.acquire));
     streamRelease(s);
     deviceRelease(d);
     try FakeDriver.expectAllFreed();
+}
+
+test "cuda: a commit that fails part way without proof from the GPU ends as not terminal and keeps its buffers" {
+    for ([_]enum { sync, push }{ .sync, .push }) |refused| {
+        const d = try FakeDriver.device();
+        const s = try streamCreate(d);
+        const ev = try eventCreate(d);
+        const b = (try bufferAlloc(d,64,.device_local)).raw;
+        var log: HandlerLog = .{};
+        FakeDriver.fail_launch_on_call = 2;
+        switch (refused) {
+            .sync => FakeDriver.stream_sync_status = 700,
+            .push => FakeDriver.push_status_after_failed_launch = 700,
+        }
+        const c = try cmdBegin(s,false);
+        setBuffer(c,b,0,0);
+        try FakeDriver.stageLaunch(as(Command,c));
+        try FakeDriver.stageLaunch(as(Command,c));
+        try signalEvent(c,ev,3);
+        try addCompletedHandler(c,HandlerLog.cb,&log);
+        try commit(c);
+        try std.testing.expectEqual(@as(u32,2),FakeDriver.launches);
+        try std.testing.expectError(error.CommandBufferExecutionFailed,wait(c,0));
+        try std.testing.expect(std.mem.indexOf(u8,api.lastError(),"CUDA_ERROR_ILLEGAL_ADDRESS (700)") != null);
+        try std.testing.expectEqual(@as(u32,1),log.calls.load(.acquire));
+        try std.testing.expectEqual(hal.CMD_STATUS_NOT_TERMINAL,log.status);
+        try std.testing.expectEqual(@as(u64,0),eventValue(ev));
+        const later = try cmdBegin(s,false);
+        try std.testing.expectError(error.UnsupportedOperation,waitEvent(later,ev,3));
+        cmdRelease(later);
+
+        FakeDriver.push_status.store(0, .release);
+        bufferRelease(b);
+        eventRelease(ev);
+        streamRelease(s);
+        deviceRelease(d);
+        // The stream goes with the last reference to the command.
+        var n: u32 = 0;
+        while (FakeDriver.streams.load(.acquire) != 0) : (n += 1) {
+            if (n > 50_000_000) return error.TestUnexpectedResult;
+            std.Thread.yield() catch {};
+        }
+        try std.testing.expectEqual(@as(u32,0),FakeDriver.device_frees);
+        try std.testing.expectEqual(@as(u32,0),FakeDriver.contexts_released.load(.acquire));
+    }
 }
 
 test "cuda: a completion handler cannot wait or commit on its own stream, and has no rival" {

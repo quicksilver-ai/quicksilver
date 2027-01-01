@@ -121,7 +121,7 @@ const Flattener = struct {
 /// `qs_mlx_compiled_extra.metal`) carry Quicksilver's SPDX header and/or define new `struct`
 /// functors absent from vendored MLX headers, so they return `false` and stay under `MU-2`.
 fn isVendoredStockMlxSource(raw_src: []const u8, vendor_bytes: []const u8) bool {
-    if (std.mem.indexOf(u8, raw_src, "SPDX-License-Identifier:") != null) return false;
+    if (std.mem.indexOf(u8, raw_src, "SPDX-License-Identifier" ++ ":") != null) return false;
     if (std.mem.indexOf(u8, raw_src, "Apple Inc.") == null) return false;
 
     var lines = std.mem.splitScalar(u8, raw_src, '\n');

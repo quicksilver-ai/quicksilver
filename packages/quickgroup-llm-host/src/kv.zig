@@ -850,6 +850,6 @@ comptime {
     for (op_contract.LEDGER_GOVERNED_KERNELS) |k| {
         for (owned) |name| {
             if (std.mem.eql(u8, k.name, name)) break;
-        } else @compileError("op_contract.LEDGER_GOVERNED_KERNELS has '" ++ k.name ++ "', which packages/groups/llm/src/kv.zig does not own");
+        } else @compileError("op_contract.LEDGER_GOVERNED_KERNELS has '" ++ k.name ++ "', which packages/quickgroup-llm-host/src/kv.zig does not own");
     }
 }

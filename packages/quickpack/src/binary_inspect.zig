@@ -102,6 +102,8 @@ pub const InspectPolicy = struct {
     max_minos: ?VersionTriple = null,
     /// Under D1, macOS `arm64` Mach-O binaries require an embedded `LC_CODE_SIGNATURE`.
     require_code_signature_on_macos_arm64: bool = true,
+    /// For a program that was built on this machine: it may use every library that this machine has.
+    local_libraries: bool = false,
 };
 
 pub const InspectResult = struct {
@@ -478,14 +480,14 @@ fn inspectMachoThinSlice(
                 const name_off = std.mem.readInt(u32, hdr_buf[off + 8 ..][0..4], hdr.endian);
                 if (name_off < 24 or name_off >= cmdsize) return error.InvalidBinaryHeader;
                 const path = extractCStringInSlice(hdr_buf[off .. off + cmdsize], name_off) orelse return error.InvalidBinaryHeader;
-                if (!isAllowedMachoLoadDylib(path)) return error.DisallowedDynamicLibPath;
+                if (!policy.local_libraries and !isAllowedMachoLoadDylib(path)) return error.DisallowedDynamicLibPath;
             },
             LC_RPATH => {
                 if (cmdsize < 12) return error.InvalidBinaryHeader;
                 const path_off = std.mem.readInt(u32, hdr_buf[off + 8 ..][0..4], hdr.endian);
                 if (path_off < 12 or path_off >= cmdsize) return error.InvalidBinaryHeader;
                 const path = extractCStringInSlice(hdr_buf[off .. off + cmdsize], path_off) orelse return error.InvalidBinaryHeader;
-                if (!isAllowedMachoRpath(path)) return error.DisallowedRpath;
+                if (!policy.local_libraries and !isAllowedMachoRpath(path)) return error.DisallowedRpath;
             },
             else => if (try macho.decodeBuildVersion(hdr_buf, lc, hdr.endian)) |v| {
                 build = .forMacos(build, v);
@@ -548,7 +550,8 @@ fn vaddrToFileOffset(loads: []const ElfLoadSeg, vaddr: u64, size: u64) ?u64 {
     return null;
 }
 
-fn validateElfDynamicSection(dyn_bytes: []const u8, strtab: []const u8) Error!void {
+/// With `local_libraries` every library and folder may be named, but the table must still be valid.
+fn validateElfDynamicSection(dyn_bytes: []const u8, strtab: []const u8, local_libraries: bool) Error!void {
     const count = @min(dyn_bytes.len / 16, MAX_ELF_DYN_ENTRIES);
     var i: usize = 0;
     while (i < count) : (i += 1) {
@@ -558,10 +561,11 @@ fn validateElfDynamicSection(dyn_bytes: []const u8, strtab: []const u8) Error!vo
         if (tag == DT_NEEDED) {
             const off: usize = std.math.cast(usize, val) orelse return error.InvalidBinaryHeader;
             const name = extractCStringInSlice(strtab, off) orelse return error.InvalidBinaryHeader;
-            if (!isAllowedElfNeeded(name)) return error.DisallowedDynamicLibPath;
+            if (!local_libraries and !isAllowedElfNeeded(name)) return error.DisallowedDynamicLibPath;
         } else if (tag == DT_RPATH or tag == DT_RUNPATH) {
             const off: usize = std.math.cast(usize, val) orelse return error.InvalidBinaryHeader;
             const raw = extractCStringInSlice(strtab, off) orelse return error.InvalidBinaryHeader;
+            if (local_libraries) continue;
             if (raw.len == 0) return error.DisallowedRpath;
             var it = std.mem.splitScalar(u8, raw, ':');
             while (it.next()) |ent| {
@@ -654,7 +658,7 @@ fn inspectElfSource(a: Allocator, src: Source, policy: InspectPolicy) Error!Insp
             const str_buf = try a.alloc(u8, @intCast(ss));
             defer a.free(str_buf);
             try src.readExact(soff, str_buf);
-            try validateElfDynamicSection(dyn_buf, str_buf);
+            try validateElfDynamicSection(dyn_buf, str_buf, policy.local_libraries);
         } else if (has_strtab_dependent) {
             // DT_NEEDED / DT_RPATH / DT_RUNPATH present without DT_STRTAB/DT_STRSZ: fail closed.
             return error.InvalidBinaryHeader;
@@ -1242,6 +1246,16 @@ test "binary_inspect: inspectBinaryFile validates ELF64 role, DT_NEEDED, DT_RUNP
         .expected_arch = "x86_64",
         .role = .shared_library,
     }));
+
+    // Both are fine for a program that was built on this machine.
+    for ([_][]const u8{ bad_needed, bad_runpath }) |local| {
+        _ = try TestBuilders.writeAndInspect(a, dir_fd, "local.so", local, .{
+            .expected_os = "linux",
+            .expected_arch = "x86_64",
+            .role = .shared_library,
+            .local_libraries = true,
+        });
+    }
 
     // Empty rpath entry (`$ORIGIN:` -> POSIX CWD `.`) must be refused!
     const empty_seg_rp = try TestBuilders.buildSyntheticElfAlloc(a, ET_DYN, EM_X86_64, false, &.{"libc.so.6"}, "$ORIGIN:");
