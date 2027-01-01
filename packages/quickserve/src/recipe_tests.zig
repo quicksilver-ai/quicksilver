@@ -6047,6 +6047,8 @@ test "serve.tokenizer: second start excludes tokenizer from model picker, handle
             .picker = null,
         }, &diag));
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "`qpk install -g --weight Qwen4-35B-A3B-Tokenizer`") != null);
+        try std.testing.expect(std.mem.startsWith(u8, diag.message(), "the tokenizer pack 'Qwen4-35B-A3B-Tokenizer' ("));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), ") of recipe 'cuda/sm120' is not installed; run ") != null);
     }
     {
         var res = try qs.recipes.resolveProjectModel(gpa, io, .{

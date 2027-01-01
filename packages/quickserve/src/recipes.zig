@@ -3004,11 +3004,13 @@ fn attachRecipeTokenizer(
             var meta_buf: [512]u8 = undefined;
             const meta = formatWeightMeta(&meta_buf, &decl);
             const tok_cmd = qpl.commandText(opts.scope, &.{.{ .id = .install, .args = &.{ "--weight", decl.name } }});
+            var recipe_buf: [160]u8 = undefined;
+            const of_recipe = formatOfRecipe(&recipe_buf, opts.recipe_label);
             const tty = ttyInstallReady(opts) orelse {
-                setDiag(diag, "{s}tokenizer pack '{s}' ({s}) is not installed; run {f}", .{
-                    ctx_prefix,
+                setDiag(diag, "the tokenizer pack '{s}' ({s}){s} is not installed; run {f}", .{
                     decl.name,
                     meta,
+                    of_recipe,
                     tok_cmd,
                 });
                 return error.ModelPackMissing;
@@ -3017,8 +3019,8 @@ fn attachRecipeTokenizer(
             var prompt_buf: [1024]u8 = undefined;
             const prompt = std.fmt.bufPrint(
                 &prompt_buf,
-                "{s}tokenizer pack '{s}' ({s}) is not installed.\nInstall via {f} now? [y/N] ",
-                .{ ctx_prefix, decl.name, meta, tok_cmd },
+                "the tokenizer pack '{s}' ({s}){s} is not installed.\nInstall via {f} now? [y/N] ",
+                .{ decl.name, meta, of_recipe, tok_cmd },
             ) catch "Install tokenizer pack now? [y/N] ";
 
             if (!try confirmYesNo(tty.picker.reader, tty.picker.writer, prompt)) {
