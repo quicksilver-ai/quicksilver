@@ -2170,6 +2170,15 @@ fn addAotHookNegChecks(
         if (v.precompile and !v.catalog) obj.expect_errors = .{ .contains = "this quicksilver needs a kernel catalog, but the build gives it none; call setKernelCatalog, or build without precompile-metal" };
         step.dependOn(&obj.step);
     }
+
+    // 4. Two cores in one program are found, also when one of them comes through another module.
+    const mixed_mod = b.createModule(.{ .imports = &.{
+        .{ .name = "quicksilver", .module = core_host.root },
+        .{ .name = "quickgroup_catalog", .module = core.quickgroup_catalog.? },
+    } });
+    if (core_build.coreCount(b.allocator, mixed_mod) != 2 or core_build.coreCount(b.allocator, ok_mod) != 1) {
+        step.dependOn(&b.addFail("coreCount must find 2 cores in a mixed program and 1 in a matched one").step);
+    }
     return .{ .step = step, .neg_modules = .{ bad_catalog, bad_aot_hook } };
 }
 
