@@ -10817,4 +10817,41 @@ test "http: /v1/completions echo+logprobs returns real prompt token_logprobs and
         try std.testing.expectEqual(qe.Reason.failed, term.reason);
         try std.testing.expect(std.mem.indexOf(u8, term.verdict.whySlice(), "more prompt_logprobs than prompt tokens") != null);
     }
+
+    // 4. Short prompt_logprobs delivery (engine declares Caps.prompt_logprobs=true but emits 0 prompt logprobs)
+    //    fails closed with HTTP 500 instead of silently padding prompt logprobs with nulls.
+    {
+        var short_fake: FakeEngineState = .{
+            .gpa = gpa,
+            .io = io,
+            .caps = .{ .logprobs = true, .prompt_logprobs = true },
+        };
+        g_fake_state = &short_fake;
+        defer g_fake_state = null;
+
+        var sv: qe.Verdict = .{};
+        var shost = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+            .model_dir = "/models/short-plp",
+            .served_model_name = "short-plp-model",
+        }, 1700000000, &sv);
+        defer shost.close();
+
+        var ssrv = try qs.HttpServer.bind(gpa, io, &shost, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .diag_sink = &quiet_sink,
+        });
+        defer ssrv.deinit();
+        const sth = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&ssrv});
+        defer {
+            ssrv.stop();
+            sth.join();
+        }
+        var r_short = try sendRawHttp(gpa, io, ssrv.bound_port, "POST", "/v1/completions",
+            \\{"model":"short-plp-model","prompt":[2,5,1],"max_tokens":1,"echo":true,"logprobs":1,"stream":false}
+        , null);
+        defer r_short.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 500), r_short.status);
+        try std.testing.expect(std.mem.indexOf(u8, r_short.body, "incomplete prompt logprobs") != null);
+    }
 }

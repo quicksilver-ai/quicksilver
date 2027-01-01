@@ -600,6 +600,11 @@ const RequestInbox = struct {
 
 const LanePhase = enum(u8) { prefilling, decoding };
 
+/// Hard cap on per-request lazy host scratch for HTTP `prompt_logprobs` without `--prompt-logits-dump`
+/// (64 MiB). Larger chunks are automatically sub-chunked to `max(1, cap / (vocab * 4))` rows per
+/// prefill call so an API client cannot force unbounded host allocation.
+pub const MAX_PROMPT_LOGPROBS_SCRATCH_BYTES: usize = 64 * 1024 * 1024;
+
 const ActiveLane = struct {
     req: *Req,
     slot: u64,
@@ -619,6 +624,7 @@ const ActiveLane = struct {
     /// Per-request all-rows prefill buffer allocated lazily ONLY when `req.prompt_logprobs` is
     /// requested without open-time `prompt_logits_dump` (freed as soon as prefill finishes).
     prefill_logits_scratch: []f32 = &.{},
+    prefill_scratch_max_rows: u32 = 0,
     tool_gate_pos: usize = 0,
     tool_gate_armed: bool = false,
 
@@ -1456,8 +1462,20 @@ pub const EngineRuntime = struct {
         else
             &.{};
 
+        var prefill_scratch_max_rows: u32 = 0;
         const prefill_logits_scratch: []f32 = if (req.prompt_logprobs and !dump_active) blk_pl: {
-            const need_rows: usize = @min(prompt_len, self.prefill_chunk_size);
+            const row_bytes = std.math.mul(usize, @as(usize, self.vocab_size), @sizeOf(f32)) catch {
+                if (top_buf.len > 0) self.gpa.free(top_buf);
+                self.vtable.free_slot.?(self.model_handle, slot, 0, req.cache.key);
+                self.refreshMemorySnapshot();
+                self.inbox.complete(req, .failed, abi.Verdict.refuse(.failed, "prefill logits buffer overflow"));
+                return;
+            };
+            const cap_rows_usize: usize = @max(@as(usize, 1), MAX_PROMPT_LOGPROBS_SCRATCH_BYTES / @max(row_bytes, 1));
+            const cap_rows: u32 = @intCast(@min(cap_rows_usize, std.math.maxInt(u32)));
+            const eff_max_rows: u32 = @min(self.prefill_chunk_size, cap_rows);
+            prefill_scratch_max_rows = eff_max_rows;
+            const need_rows: usize = @min(prompt_len, eff_max_rows);
             const need_elems = std.math.mul(usize, need_rows, @as(usize, self.vocab_size)) catch {
                 if (top_buf.len > 0) self.gpa.free(top_buf);
                 self.vtable.free_slot.?(self.model_handle, slot, 0, req.cache.key);
@@ -1488,6 +1506,7 @@ pub const EngineRuntime = struct {
             .dump_active = dump_active,
             .dump_start_size = dump_start_size,
             .prefill_logits_scratch = prefill_logits_scratch,
+            .prefill_scratch_max_rows = prefill_scratch_max_rows,
             .tool_gate_armed = req.tool_gate_opener.len > 0 and req.tool_gate_think_end == abi.no_token,
         };
         if (todo > 0) {
@@ -1525,7 +1544,11 @@ pub const EngineRuntime = struct {
         const prompt_len: u32 = @intCast(req.prompt.len);
         const start = lane.prefill_pos;
         const rem = prompt_len - start;
-        const step_len: u32 = @min(rem, self.prefill_chunk_size);
+        const row_cap: u32 = if (lane.prefill_scratch_max_rows > 0)
+            @min(self.prefill_chunk_size, lane.prefill_scratch_max_rows)
+        else
+            self.prefill_chunk_size;
+        const step_len: u32 = @min(rem, row_cap);
         const is_last = (start + step_len) >= prompt_len;
         const chunk = req.prompt[start .. start + step_len];
 

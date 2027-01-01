@@ -2590,7 +2590,16 @@ pub fn handleCompletions(
                         return;
                     },
                 }
-                emitCompletionEchoDelta(&stream, tok, echo_text, prompt_tokens, gen.promptLogprobs()) catch |err| {
+                const echo_prompt_lps = gen.promptLogprobs();
+                if (prompt_tokens.len > 1 and echo_prompt_lps.len != prompt_tokens.len - 1) {
+                    const term = gen.cancelAndDrain();
+                    stream.finish(.{ .failed = .{
+                        .diag_kind = .failed,
+                        .terminal = term,
+                    } });
+                    return;
+                }
+                emitCompletionEchoDelta(&stream, tok, echo_text, prompt_tokens, echo_prompt_lps) catch |err| {
                     stream.finish(if (err == error.WriteFailed)
                         .{ .disconnected = null }
                     else
@@ -2651,6 +2660,15 @@ pub fn handleCompletions(
             return;
         },
     };
+
+    if (want_prompt_logprobs and prompt_tokens.len > 1 and gen.promptLogprobs().len != prompt_tokens.len - 1) {
+        respondError(req, arena, .{
+            .status = .internal_server_error,
+            .message = "engine returned incomplete prompt logprobs",
+            .err_type = "server_error",
+        });
+        return;
+    }
 
     var aw: std.Io.Writer.Allocating = .init(arena);
     const w = &aw.writer;
