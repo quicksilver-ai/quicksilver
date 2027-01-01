@@ -61,8 +61,10 @@ fn createQpkModule(
     quickterm_mod: *std.Build.Module,
     build_opts_mod: *std.Build.Module,
     include_skill: bool,
+    /// Under this name other packages can take the module.
+    public_name: ?[]const u8,
 ) *std.Build.Module {
-    const mod = b.createModule(.{
+    const create: std.Build.Module.CreateOptions = .{
         .root_source_file = root_source_file,
         .target = target,
         .optimize = optimize,
@@ -77,7 +79,8 @@ fn createQpkModule(
             .{ .name = "quickterm", .module = quickterm_mod },
             .{ .name = "qpk_build_opts", .module = build_opts_mod },
         },
-    });
+    };
+    const mod = if (public_name) |name| b.addModule(name, create) else b.createModule(create);
     if (include_skill) {
         mod.addAnonymousImport("skill_quickpack", .{ .root_source_file = b.path("skills/quickpack/SKILL.md") });
         mod.addAnonymousImport("skill_qpk-simple", .{ .root_source_file = b.path("skills/qpk-simple/SKILL.md") });
@@ -162,31 +165,31 @@ pub fn build(b: *std.Build) void {
     trust_opts.addOption([]const u8, "test_release_key", test_release_key);
     const trust_opts_mod = trust_opts.createModule();
 
-    const qpk_mod = createQpkModule(b, b.path("src/main.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, qsgate_mod, quickterm_mod, build_opts_mod, true);
+    const qpk_mod = createQpkModule(b, b.path("src/main.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, qsgate_mod, quickterm_mod, build_opts_mod, true, null);
     const qpk_exe = b.addExecutable(.{
         .name = "qpk",
         .root_module = qpk_mod,
     });
 
-    const qpk_patch_probe_mod = createQpkModule(b, b.path("src/patch_probe.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, qsgate_mod, quickterm_mod, build_opts_mod, false);
+    const qpk_patch_probe_mod = createQpkModule(b, b.path("src/patch_probe.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, qsgate_mod, quickterm_mod, build_opts_mod, false, null);
     const qpk_patch_probe_exe = b.addExecutable(.{
         .name = "qpk-patch-probe",
         .root_module = qpk_patch_probe_mod,
     });
 
-    const qpk_release_sums_mod = createQpkModule(b, b.path("src/release_sums_cli.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, qsgate_mod, quickterm_mod, build_opts_mod, false);
+    const qpk_release_sums_mod = createQpkModule(b, b.path("src/release_sums_cli.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, qsgate_mod, quickterm_mod, build_opts_mod, false, null);
     const qpk_release_sums_exe = b.addExecutable(.{
         .name = "qpk-release-sums",
         .root_module = qpk_release_sums_mod,
     });
 
-    const qpk_short_names_scan_mod = createQpkModule(b, b.path("src/short_names_scan.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, qsgate_mod, quickterm_mod, build_opts_mod, false);
+    const qpk_short_names_scan_mod = createQpkModule(b, b.path("src/short_names_scan.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, qsgate_mod, quickterm_mod, build_opts_mod, false, null);
     const qpk_short_names_scan_exe = b.addExecutable(.{
         .name = "qpk-short-names-scan",
         .root_module = qpk_short_names_scan_mod,
     });
 
-    const qpk_fault_mod = createQpkModule(b, b.path("src/fault_cli.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, qsgate_mod, quickterm_mod, build_opts_mod, true);
+    const qpk_fault_mod = createQpkModule(b, b.path("src/fault_cli.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, qsgate_mod, quickterm_mod, build_opts_mod, true, null);
     const qpk_fault_exe = b.addExecutable(.{
         .name = "qpk-fault-cli",
         .root_module = qpk_fault_mod,
@@ -211,8 +214,7 @@ pub fn build(b: *std.Build) void {
     qpk_lookup_mod.addAnonymousImport("qpk_paths_tsv", .{
         .root_source_file = b.path("qpk-paths.tsv"),
     });
-    const qpk_scanner_mod = createQpkModule(b, b.path("src/scanner.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, qsgate_mod, quickterm_mod, build_opts_mod, false);
-    b.modules.put(b.allocator, b.dupe("quickpack_scanner"), qpk_scanner_mod) catch @panic("OOM");
+    const qpk_scanner_mod = createQpkModule(b, b.path("src/scanner.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, qsgate_mod, quickterm_mod, build_opts_mod, false, "quickpack_scanner");
     // For `qsrv`, which starts `qpk install`.
     _ = b.addModule("quickpack_program", .{
         .root_source_file = b.path("src/program.zig"),
