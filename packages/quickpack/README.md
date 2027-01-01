@@ -100,7 +100,7 @@ The line about the device names your own computer. Later outputs on this page le
 | `https://host/file.tar.gz#sha256=…` | A file or an archive. The SHA-256 is required, and `http://` is refused. |
 | `path:../folder` | A package on your computer. `qpk` copies it. |
 
-Add `//folder` for a package inside a larger repository. Add `@version` for one version or a range of versions. `hf://` accepts only one revision. `https:`, `path:` and plain names accept neither. `qpk --help` shows every form. Plain names and `owner/repo` need qpk 0.7.1 or newer. A plain name of a publisher that must sign, such as `qwen4`, needs qpk 0.7.2 or newer.
+Add `//folder` for a package inside a larger repository. Add `@version` for one version or a range of versions. `hf://` accepts only one revision. `https:` and `path:` accept `//folder` but no `@version`. Plain names accept neither. `qpk --help` shows every form. Plain names and `owner/repo` need qpk 0.7.1 or newer. A plain name of a publisher that must sign, such as `qwen4`, needs qpk 0.7.2 or newer.
 
 In a project, `qpk add` only downloads. If a package has a build command, run `qpk install` afterwards to build it. Every `backend:` package has one. For [your user](#install-for-your-user), `qpk add` also builds, and asks for the approval as `qpk install` does.
 
