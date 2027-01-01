@@ -30941,7 +30941,7 @@ fn runUnfusedSdpaCore(
     defer _ = mlx_array_free(probs);
     if (mlx_softmax_axis(&probs, scores, -1, true, s) != 0) return failErr("mlx_fast_sdpa: unfused softmax failed");
     // Each score-sized array is released after its last use, so that the next one can take its buffer.
-    _ = mlx_array_set(&scores, .{ .ctx = null });
+    if (mlx_array_set(&scores, .{ .ctx = null }) != 0) return failErr("mlx_fast_sdpa: unfused score release failed");
 
     const zero_arr = makeSdpaScalarArrayMlx(dt, 0.0);
     if (zero_arr.ctx == null) return failErr("mlx_fast_sdpa: unfused zero scalar allocation failed");
