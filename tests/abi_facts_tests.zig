@@ -296,6 +296,10 @@ test "package versions agree with quickpack.yaml" {
             .source = .{ .exempt = "no package semver constant in code" },
         },
         .{
+            .manifest_rel = "packages/quicksilver-core/quickpack.yaml",
+            .source = .{ .exempt = "no package semver constant in code" },
+        },
+        .{
             .manifest_rel = "packages/quickstream/quickpack.yaml",
             .source = .{ .exempt = "no package semver constant in code" },
         },

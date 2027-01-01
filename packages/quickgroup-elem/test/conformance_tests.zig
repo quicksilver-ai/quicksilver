@@ -27,7 +27,7 @@ fn expectParamsMatch(comptime HostT: type, comptime GenT: type) !void {
 test "quickgroup-elem: KGDAG entries, AOT modes, ABI layout, and legacy retirement" {
     try std.testing.expect(!@hasDecl(kg_elem, "INDEX_SORT_QUANT_MSL"));
     try std.testing.expect(std.mem.indexOf(u8, kg_elem.PACKAGE_MANIFEST, "name: quickgroup-elem") != null);
-    try std.testing.expect(std.mem.indexOf(u8, kg_elem.PACKAGE_MANIFEST, "test: zig build quickgroup-elem-test") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_elem.PACKAGE_MANIFEST, "test: zig build test") != null);
     try std.testing.expectEqual(@as(usize, 2), kg_elem.GATHER_MM_ENTRIES.len);
 
     var sig_buf: [160]u8 = undefined;
