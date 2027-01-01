@@ -6415,6 +6415,8 @@ fn requirePermits(allocator: Allocator, io: std.Io, options: *const InstallOptio
         else => {
             if (options.approval_remedy) |remedy| {
                 std.debug.print("qpk: run interactively on a TTY, or run:\n  {s}\n", .{remedy});
+                // The remedy names only the packages of this command.
+                if (builds.len > 1) std.debug.print("qpk: for the packages that the project already has, run {f} first\n", .{process_scope.here(&.{.{ .id = .approve }})});
             } else {
                 std.debug.print("qpk: run interactively on a TTY, or run {f} with the same target\n", .{process_scope.here(&.{.{ .id = .approve }})});
             }
