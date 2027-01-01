@@ -93,6 +93,9 @@ build=$(default_entry build)
 [[ -n "$symbol" ]] || fail "$manifest has no entrypoints.default.symbol"
 [[ "$build" == "zig build "* ]] || fail "entrypoints.default.build of $manifest is '$build'"
 library="${library%"{ext}"}$ext"
+# For a release with a ready-built archive, qpk leaves these dependencies out on every machine. A project that
+# compiles the package would not find them.
+! grep -Eq '^ +source_only: *true' "$manifest" || fail "$manifest has a dependency with source_only: true"
 
 # The source comes from the commit and the build from the folders, so both must be the same.
 [[ -z "$(git status --porcelain -- packages LICENSE)" ]] || fail "packages/ or LICENSE has changes that are not committed"
