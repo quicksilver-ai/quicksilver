@@ -6228,7 +6228,7 @@ pub fn installDepWithOptions(
                     const text = try approval.describeAlloc(allocator, build_info, &token);
                     defer allocator.free(text);
                     std.debug.print("{s}", .{text});
-                    warnings_shown = last_scan.?.warning_count;
+                    if (last_scan) |s| warnings_shown = s.warning_count;
                 }
             } else {
                 const asked = approval.ensureApproved(allocator, io, options.home_env, token, if (options.prompt_approval) build_info else null) catch |err| switch (err) {
@@ -6244,7 +6244,9 @@ pub fn installDepWithOptions(
                         return FetchError.BuildApprovalRequired;
                     },
                 };
-                if (asked) warnings_shown = last_scan.?.warning_count;
+                if (asked) if (last_scan) |s| {
+                    warnings_shown = s.warning_count;
+                };
             }
         }
         const look_up_build = if (effective_run_dep_build)
