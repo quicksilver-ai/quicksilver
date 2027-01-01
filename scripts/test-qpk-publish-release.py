@@ -2029,6 +2029,22 @@ def main():
         assert f"prebuilt_asset: pkg-prebuilt-0.1.0-{host_plat}.tar.gz" in t14_receipt, t14_receipt
         run_cmd([qpk, "verify", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_env)
 
+        # #2090: the last dependency is taken out of quickpack.yaml by hand, and the old lock is committed with it.
+        no_deps = os.path.join(work, "consumer-t14-no-deps")
+        os.makedirs(no_deps)
+        shutil.copyfile(os.path.join(consumer_t14, "quickpack.lock"), os.path.join(no_deps, "quickpack.lock"))
+        Path(no_deps, "quickpack.yaml").write_text(Path(consumer_t14, "quickpack.yaml").read_text().split("libs:\n")[0])
+        Path(no_deps, "LICENSE").write_text(APACHE_TEXT)
+        run_cmd(["git", "init", "-q", "-b", "main"], cwd=no_deps)
+        run_cmd(["git", "add", "-A"], cwd=no_deps)
+        run_cmd(["git", "-c", "user.name=T", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+                 "commit", "-q", "-m", "no dependencies"], cwd=no_deps)
+        run_cmd(["git", "remote", "add", "origin", "https://github.com/demo/consumer.git"], cwd=no_deps)
+        r_no_deps = run_cmd([qpk, "publish", "--check", "--endpoint", "cpu"], cwd=no_deps, env=t14_env, check=False)
+        assert r_no_deps.returncode != 0, r_no_deps.stdout + r_no_deps.stderr
+        assert "still has dependency 'pkg-prebuilt'" in r_no_deps.stderr and "qpk lock" in r_no_deps.stderr, r_no_deps.stderr
+        assert "error: ResolutionDrift" in r_no_deps.stderr, r_no_deps.stderr
+
         # Verify `toolchain` was stripped from emitted release.json if present (and verify T15a adds one).
         pub_rj_text = open(state.releases["pkg-prebuilt-v0.1.0"]["assets"]["release.json"]).read()
         assert '"toolchain"' not in pub_rj_text, pub_rj_text

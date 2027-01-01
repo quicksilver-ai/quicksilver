@@ -3044,6 +3044,15 @@ fn validatePublishPackage(
         defer needs_lock.deinit();
         if (commit_deps != null and !neighbours.inLock(pub_entries)) neighbours.keepLocked(&needs_lock);
         try fetcher.validatePublishLockSection(allocator, &needs_lock, &lf, pub_entries);
+        if (needs_lock.deps.items.len == 0) for (pub_entries) |*e| if (e.rootEdge() != null) {
+            std.debug.print("qpk publish: {s} still has dependency '{s}', which {s} no longer declares; run {f} and commit the lock\n", .{
+                manifest.LOCK_FILE,
+                e.name,
+                manifest.MANIFEST_FILE,
+                process_scope.here(&.{.{ .id = .lock }}),
+            });
+            return error.ResolutionDrift;
+        };
         // The same check as for `qpk install --frozen`, on the files of the commit.
         if (needs_lock.deps.items.len > 0) if (sel.section_key) |key| {
             const sec = lf.findSection(key) orelse return error.NoSectionForBackend;
