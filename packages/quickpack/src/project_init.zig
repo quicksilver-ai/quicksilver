@@ -257,8 +257,8 @@ pub const TEMPLATES = [_]Template{
 /// The quicksilver archive that the templates build with. A commit cannot name its own hash, so this is an older
 /// commit. `scripts/test-qpk-init-template.py` builds each template with it, and requires that it contains the
 /// previous qpk release. So the pull request with a new qpk version moves it.
-const TEMPLATE_QUICKSILVER_COMMIT = "1cc99aa25dde36101fcaae2ab32712d5b0e398c4";
-const TEMPLATE_QUICKSILVER_HASH = "quicksilver-0.1.0-v3PSMwWjkQPSdCrH6yctlZk87AAbovcYRkV6CPF_RkDG";
+const TEMPLATE_QUICKSILVER_COMMIT = "48efb88bc6c2a5e6b6ee8f450dd93f7a365a7d5e";
+const TEMPLATE_QUICKSILVER_HASH = "quicksilver-0.1.0-v3PSM3OxlAO_iskd2abXiKA-oDHY_SeiiyEHW5rGCJyJ";
 
 pub fn findTemplate(name: []const u8) ?*const Template {
     for (&TEMPLATES) |*t| {
