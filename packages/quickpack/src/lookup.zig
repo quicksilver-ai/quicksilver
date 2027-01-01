@@ -39,6 +39,7 @@ pub const Scope = command_text.Scope;
 pub const commandText = command_text.text;
 
 pub const DepKind = manifest.DepKind;
+pub const isSafeName = manifest.isSafeName;
 pub const Dir = store.Dir;
 pub const TargetTriple = manifest.TargetTriple;
 
