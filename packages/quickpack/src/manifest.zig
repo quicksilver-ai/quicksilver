@@ -3236,8 +3236,7 @@ fn isBackendFilesSection(section: []const u8) bool {
 /// any other section; the shell scripts read only the sections that they use.
 pub fn isKnownQpkPathsSection(section: []const u8) bool {
     if (isBackendFilesSection(section)) return true;
-    return std.mem.eql(u8, section, "qpk_packages") or std.mem.eql(u8, section, "qpk_archive") or
-        std.mem.eql(u8, section, "quickdevice_files") or std.mem.eql(u8, section, "qsrv_files");
+    return std.mem.eql(u8, section, "qpk_packages") or std.mem.eql(u8, section, "qpk_archive");
 }
 
 fn validateQpkPathsSectionCount(raw: []const u8, section: []const u8) ?usize {
@@ -3401,10 +3400,6 @@ pub const metal_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_pat
 pub const cuda_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "cuda_files");
 pub const hip_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "hip_files");
 pub const rdna4_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "rdna4_files");
-
-/// Files that build a command package from source at one commit, in the same generated table.
-pub const quickdevice_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "quickdevice_files");
-pub const qsrv_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "qsrv_files");
 
 pub fn backendFilesForKind(kind: backend_catalog.Kind) []const []const u8 {
     return switch (kind) {
