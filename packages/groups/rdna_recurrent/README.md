@@ -35,6 +35,10 @@ This group holds Gated DeltaNet (GDN, `head_dim = 128`, 32 V-heads grouped 2:1 o
 | `k_delta128_b8_fast` | `gfx1151`, `gfx1201` | 0 B | 128 B | 32 | Batch-8 speculative-verify GDN step with per-token state checkpoints. |
 | `k_delta128_b8_sparse` | `gfx1151`, `gfx1201` | 0 B | 128 B | 32 | Batch-8 sparse-checkpoint GDN step with rollback replay. |
 | `k_delta128_cb` | `gfx1151`, `gfx1201` | 0 B | 128 B | 32 | Continuous-batching multi-slot GDN decode step. |
+| `pf_gdn_scan_hf` | `gfx1151`, `gfx1201` | 20,736 B | 72 B | 32 | `pf_gdn_scan` for the Hugging Face head order of SafeTensors HINT packs (Q/K head `hv >> 1` instead of `hv & 15`). |
+| `k_delta128_cb_hf` | `gfx1151`, `gfx1201` | 0 B | 128 B | 32 | `k_delta128_cb` in the Hugging Face head order. |
+| `k_delta128_b4_fast_hf` | `gfx1151`, `gfx1201` | 0 B | 96 B | 32 | `k_delta128_b4_fast` in the Hugging Face head order. |
+| `pf_gdn_scan_h_hf_f32` | `gfx1151` | 41,472 B | 96 B | 32 | `pf_gdn_scan_h` in the Hugging Face head order, with F32 inputs and outputs. `scripts/gen-rdna-hint-gfx1151-asm.py` writes it from `pf_gdn_scan_h.s`. |
 
 ## Limits
 
@@ -44,10 +48,11 @@ This group holds Gated DeltaNet (GDN, `head_dim = 128`, 32 V-heads grouped 2:1 o
 
 ## Verification
 
-- `zig build quickgroup-rdna-recurrent-test -Dprecompile-metal=false` checks all 29 `asm_contracts.tsv` rows, `PROVENANCE.tsv` SHA-256 digests and mutant checks, launch validator bounds, and kernel-order CPU references without a GPU.
+- `zig build quickgroup-rdna-recurrent-test -Dprecompile-metal=false` checks all 36 `asm_contracts.tsv` rows, `PROVENANCE.tsv` SHA-256 digests and mutant checks, launch validator bounds, and kernel-order CPU references without a GPU.
 - `python3 scripts/gen-rdna-plasm63-pf-aux.py --plasm-dir <plasm-63fd4bb> --check` regenerates and byte-compares all 20 Wave 1B + MTP-pack `.s` files (`rdna_recurrent` + `rdna_attn`).
 - `python3 scripts/gen-rdna-plasm63-gfx1201-dec.py --plasm-dir <plasm-63fd4bb> --check` verifies assembled `.text` identity for `gfx1201` decode kernels against `ROCm/plasm@63fd4bb`, and `scripts/run-rdna-plasm63-gfx1201-parity.sh` runs live R9700 (`gfx1201`) parity and `#204` row-identity tests.
 - `scripts/run-rdna-plasm63-pf-aux-hsa-parity.sh` runs live Strix Halo (`gfx1151`) direct-ROCr HSA parity on all 11 `gfx1151` Wave 1B kernels at `N=2048`, `N=2011`, and short-tail chunks (`N=1, 2` for GDN/conv; `N=1, 8` for PLE conv) with OOB output-tail guards and planted late-row negative checks.
+- `qs-rdna-hint-verify` ([rdna_matmul](../rdna_matmul/README.md#verification)) runs the four `_hf` kernels in the Hugging Face head order. It compares `pf_gdn_scan_hf`, `k_delta128_cb_hf` and `k_delta128_b4_fast_hf` with CPU references or with each other, and checks that a CPU reference in the GGUF head order does not match the GPU output. It compares `pf_gdn_scan_h_hf_f32` with `pf_conv_c` followed by `pf_gdn_scan_hf` on the GPU. There `pf_conv_c` only builds the reference; its own CPU check is in the Wave 1B parity script. `pf_conv_c` and `pf_gdn_scan_h_hf_f32` run only on `gfx1151`.
 - `qs-kg-validate hsaco` checks assembled and linked code objects under pinned LLVM 19.1.1.
 
 Depends on [common](../common/README.md). Exact source hashes are recorded in [PROVENANCE.tsv](PROVENANCE.tsv); see [NOTICE](NOTICE) for upstream license notices.
