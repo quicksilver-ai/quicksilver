@@ -111,6 +111,15 @@ def pack_deterministic_tar_gz(src_dir: str, out_path: str) -> None:
                 tf.addfile(ti, f)
 
 
+def pack_package_source(repo: str, package: str, stage: str, out_path: str) -> None:
+    """The source archive as `qpk publish` packs it: the folder of the package at HEAD, with the license of the repository."""
+    os.makedirs(stage)
+    run_cmd(["git", "archive", "-o", f"{stage}.tar", f"HEAD:packages/{package}"], cwd=repo)
+    run_cmd(["tar", "-xf", f"{stage}.tar", "-C", stage])
+    shutil.copyfile(f"{repo}/LICENSE", f"{stage}/LICENSE")
+    pack_deterministic_tar_gz(stage, out_path)
+
+
 def public_key(ssh_key: str) -> str:
     """'ssh-ed25519 <key>' of a private key, without the comment."""
     with open(ssh_key + ".pub", encoding="utf-8") as f:
