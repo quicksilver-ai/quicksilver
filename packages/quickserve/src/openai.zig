@@ -2661,13 +2661,20 @@ pub fn handleCompletions(
         },
     };
 
-    if (want_prompt_logprobs and prompt_tokens.len > 1 and gen.promptLogprobs().len != prompt_tokens.len - 1) {
-        respondError(req, arena, .{
-            .status = .internal_server_error,
-            .message = "engine returned incomplete prompt logprobs",
-            .err_type = "server_error",
-        });
-        return;
+    if (want_prompt_logprobs and prompt_tokens.len > 1) {
+        const got_plps = gen.promptLogprobs().len;
+        // Legacy dump-only engines (e.g. --prompt-logits-dump without inline .prefilled logprobs)
+        // emit 0 prompt logprobs; keep 200 + null prompt entries in dump mode, while still failing
+        // closed on any partial count (and on 0 when dump mode is off).
+        const allow_zero_dump_only = prompt_logits_dump_enabled and got_plps == 0;
+        if (!allow_zero_dump_only and got_plps != prompt_tokens.len - 1) {
+            respondError(req, arena, .{
+                .status = .internal_server_error,
+                .message = "engine returned incomplete prompt logprobs",
+                .err_type = "server_error",
+            });
+            return;
+        }
     }
 
     var aw: std.Io.Writer.Allocating = .init(arena);
