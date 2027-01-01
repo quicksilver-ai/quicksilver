@@ -1241,6 +1241,57 @@ sys.exit(rc)
         self.call("add", "git+ssh://git@fixture.local/a.git@v1", "--name", "legal", "--kind", "lib", "--no-install")
         self.assertIn(https, self.call("run", "show", "--", https).stdout)
 
+    def test_a_lock_with_a_login_in_an_address(self):
+        """`qpk lock` and `qpk install` take it out and keep the versions; other commands stop and do not show it."""
+        secret = "Zx9token"
+        spec = self.git_package("dep", self.declared("  kind: lib\n", "dep"))
+        self.call("install", spec)
+        lock, installed = self.project/"quickpack.lock", self.project/".quickpack/.qpk-lock"
+        good, commit = lock.read_text(), spec.rpartition("@")[2]
+        address = "git+https://fixture.local/dep.git"
+        self.assertEqual(good.count(address), 1)
+        # The same entry for another kind of computer, and the login in both.
+        here = re.search(r"(?m)^  (\S+/\S+/\S+):\n", good)
+        other = good[here.start():].replace(here[1], "cuda/linux/x86_64", 1)
+        backend, system, arch = here[1].split("/")
+        for key, was, now in (("backend", backend, "cuda"), ("os", system, "linux"), ("arch", arch, "x86_64")):
+            other = other.replace(f"    {key}: {was}\n", f"    {key}: {now}\n", 1)
+        bad = (good+other).replace(address, f"git+https://me:{secret}@fixture.local/dep.git")
+        self.assertEqual(bad.count(secret), 2)
+        for command in (("install", "--frozen"), ("verify",)):
+            with self.subTest(command=command):
+                lock.write_text(bad)
+                r = self.call(*command, reject=True)
+                self.assertIn("the address of 'dep' holds a login", r.stderr)
+                self.assertNotIn(secret, r.stdout+r.stderr)
+                self.assertEqual(lock.read_text(), bad)
+        for command in (("notices",), ("citations",)):
+            with self.subTest(command=command):
+                r = self.call(*command)
+                self.assertIn(address, r.stdout)
+                self.assertNotIn(secret, r.stdout+r.stderr)
+        for command in ("install", "lock"):
+            with self.subTest(command=command):
+                lock.write_text(bad)
+                r = self.call(command)
+                self.assertNotIn(secret, r.stdout+r.stderr)
+                text = lock.read_text()
+                self.assertNotIn(secret, text)
+                self.assertEqual(text.count(f"commit: {commit}"), 2)
+                self.assertEqual(text.count("resolution: null"), 1)
+                self.call("install", "--frozen")
+        # The store has a copy of the lock. The next version of the store has a clean one, and rollback does not
+        # bring the old one back.
+        installed.write_text(installed.read_text().replace(address, f"git+https://{secret}@fixture.local/dep.git"))
+        self.call("install", self.git_package("more", self.declared("  kind: lib\n", "more")))
+        self.assertNotIn(secret, installed.read_text())
+        self.assertNotIn(secret, lock.read_text())
+        before = lock.read_bytes()
+        r = self.call("rollback", reject=True)
+        self.assertIn("the address of 'dep' holds a login, so qpk does not go back to it", r.stderr)
+        self.assertNotIn(secret, r.stdout+r.stderr)
+        self.assertEqual(lock.read_bytes(), before)
+
     def test_version_of_a_short_name(self):
         """`--version` replaces the range that qpk has for the short name. The user gave no other version."""
         self.call("add", "qsrv", "--version", "^0.0.7", "--no-install")

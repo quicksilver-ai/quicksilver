@@ -909,13 +909,13 @@ pub fn cleanGitSettingAlloc(a: Allocator, setting: ExtraEnvPair) Allocator.Error
     const last = lastPartOf(setting.key);
     const first = setting.key[0 .. std.mem.indexOfScalar(u8, setting.key, '.') orelse 0];
     const between = setting.key[first.len .. setting.key.len - last.len];
-    const url: address.WithoutLogins = .{ .text = std.mem.trimEnd(u8, between, "."), .query = .drop };
+    const url: address.WithoutLogins = .{ .text = std.mem.trimEnd(u8, between, "."), .strict = true };
     const name = try std.fmt.allocPrint(a, "{s}{f}{s}{s}", .{ first, url, if (between.len > 0) "." else "", last });
     errdefer a.free(name);
     _ = std.ascii.lowerString(name[0..first.len], first);
     _ = std.ascii.lowerString(name[name.len - last.len ..], last);
     if (isCredentialSetting(setting.key)) return .{ .name = name, .value = null };
-    const value: address.WithoutLogins = .{ .text = setting.value, .query = .drop, .bare_host = std.ascii.eqlIgnoreCase(last, "proxy") };
+    const value: address.WithoutLogins = .{ .text = setting.value, .strict = true, .bare_host = std.ascii.eqlIgnoreCase(last, "proxy") };
     return .{ .name = name, .value = try std.fmt.allocPrint(a, "{f}", .{value}) };
 }
 

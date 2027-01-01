@@ -11687,6 +11687,11 @@ pub fn installTransactional(
         try lf.upsertSection(new_section);
     }
 
+    const cleaned = try lf.removeLogins();
+    if (cleaned > 0) std.debug.print(
+        "qpk: {s} had addresses with a login; they are written without it now, and {d} section(s) are not complete; to complete one, run {f} on a computer of its kind\n",
+        .{ manifest.LOCK_FILE, cleaned, process_scope.here(&.{.{ .id = .install }}) },
+    );
     const lock = try lf.serialize(a);
     if (options.lock_only) {
         // `qpk lock` writes `quickpack.lock` durably under `LOCK_EX` and deletes staging
@@ -11863,6 +11868,10 @@ pub fn rollback(
     var restored = try lock_reader.read(a, stage_dir.fd, ".qpk-lock", try childPath(a, stage, ".qpk-lock"), lock_reader.policyFor(.rollback, process_scope.get()));
     defer restored.deinit(a);
     if (!restored.wasPresent()) return error.NoPreviousInstallation;
+    if (restored.lock.entryWithLogin()) |entry| {
+        std.debug.print("qpk rollback: in the version in {s}, the address of '{s}' holds a login, so qpk does not go back to it\n", .{ slot, entry.name });
+        return error.AddressHoldsLogin;
+    }
     const section = try installedSection(a, stage, &restored.lock, true);
 
     // Recovery puts the present lock back if the crash leaves a broken generation. The slot's own

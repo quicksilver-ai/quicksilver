@@ -4015,6 +4015,33 @@ pub const LockDiagnostic = struct {
     }
 };
 
+test "error-path: Lockfile.removeLogins" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator) !void {
+            var lf = Lockfile.init(a);
+            defer lf.deinit();
+            for ([_][2][]const u8{ .{ "linux", "git+https://key@host/a.git" }, .{ "macos", "git+ssh://git@host/a.git" } }) |row| {
+                var sec = try LockSection.initCopy(a, row[0], "cpu", row[0], "arm64");
+                errdefer sec.deinit(a);
+                sec.resolution = @splat('0');
+                const entry: LockEntry = .{ .name = @constCast("a"), .kind = .lib, .source = .git, .resolved = @constCast(row[1]), .sha256 = @constCast("") };
+                try sec.entries.ensureTotalCapacity(a, 1);
+                sec.entries.appendAssumeCapacity(try entry.clone(a));
+                try lf.sections.append(a, sec);
+            }
+            try std.testing.expectEqualStrings("a", lf.entryWithLogin().?.name);
+            try std.testing.expectEqual(1, try lf.removeLogins());
+            try std.testing.expect(lf.entryWithLogin() == null);
+            try std.testing.expectEqualStrings("git+https://host/a.git", lf.sections.items[0].entries.items[0].resolved);
+            try std.testing.expect(lf.sections.items[0].resolution == null);
+            try std.testing.expectEqualStrings("git+ssh://git@host/a.git", lf.sections.items[1].entries.items[0].resolved);
+            try std.testing.expect(lf.sections.items[1].resolution != null);
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 4);
+}
+
 const VALUE_NOT_ALLOWED = "this value is not allowed";
 
 /// Makes `diag` point at `key` in `tbl`.
@@ -5421,6 +5448,34 @@ pub const Lockfile = struct {
             }
         }
         try self.sections.append(self.allocator, section);
+    }
+
+    /// The first entry whose address holds a login, or null. An older qpk took such an address. Reading the
+    /// lock does not refuse it, because then also `qpk lock` could not keep the other versions.
+    pub fn entryWithLogin(self: *const Lockfile) ?*const LockEntry {
+        for (self.entries.items) |*e| if (address.holdsLogin(e.resolved)) return e;
+        for (self.sections.items) |*sec| for (sec.entries.items) |*e| if (address.holdsLogin(e.resolved)) return e;
+        return null;
+    }
+
+    /// Takes the logins out of all addresses. A section that changes is no longer complete, because its
+    /// `resolution` covered the old address. Returns the number of changed sections.
+    pub fn removeLogins(self: *Lockfile) Allocator.Error!usize {
+        var changed: usize = 0;
+        for (self.sections.items) |*sec| {
+            var found = false;
+            for (sec.entries.items) |*e| {
+                if (!address.holdsLogin(e.resolved)) continue;
+                const clean = try std.fmt.allocPrint(self.allocator, "{f}", .{address.WithoutLogins{ .text = e.resolved }});
+                self.allocator.free(e.resolved);
+                e.resolved = clean;
+                found = true;
+            }
+            if (!found) continue;
+            sec.resolution = null;
+            changed += 1;
+        }
+        return changed;
     }
 
     /// Single selector for Lock v4 sections: exact `(backend, os, arch)` triple match (#953).

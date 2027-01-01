@@ -10,11 +10,15 @@ pub fn holdsLogin(text: []const u8) bool {
     var from: usize = 0;
     while (std.mem.indexOfPos(u8, text, from, "://")) |at| {
         from = at + 3;
-        const len = loginLen(text[from..]) orelse continue;
-        if (!isAccountScheme(text[0..at])) return true;
-        if (std.mem.indexOfScalar(u8, text[from..][0..len], ':') != null) return true;
+        if (loginLen(text[0..at], text[from..]) != null) return true;
     }
     return false;
+}
+
+/// The length of the login at the start of `rest`, the text after `<before>://`, with its `@`.
+fn loginLen(before: []const u8, rest: []const u8) ?usize {
+    const len = userLen(rest) orelse return null;
+    return if (isAccountScheme(before) and std.mem.indexOfScalar(u8, rest[0..len], ':') == null) null else len;
 }
 
 /// Whether `before` ends in `ssh` or `git`, as in `git+ssh`.
@@ -25,8 +29,8 @@ fn isAccountScheme(before: []const u8) bool {
     return std.ascii.eqlIgnoreCase(scheme, "ssh") or std.ascii.eqlIgnoreCase(scheme, "git");
 }
 
-/// The length of the login at the start of `rest`, the text after `://`, with its `@`.
-fn loginLen(rest: []const u8) ?usize {
+/// The length of the user part at the start of `rest`, the text after `://`, with its `@`.
+fn userLen(rest: []const u8) ?usize {
     const host_end = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
     if (std.mem.lastIndexOfScalar(u8, rest[0..host_end], '@')) |at| return at + 1;
     // A password can hold `/`, `?` or `#`. Then the part before it looks like a host with a port that is no number.
@@ -42,8 +46,9 @@ fn loginLen(rest: []const u8) ?usize {
 /// Prints `text` without the login of each address in it.
 pub const WithoutLogins = struct {
     text: []const u8,
-    /// `.drop` also leaves out the part after `?` or `#`, which can hold a token.
-    query: enum { keep, drop } = .keep,
+    /// Also leaves out every other user name, and the part after `?` or `#`, which can hold a token. The
+    /// result is no longer an address that works. Build keys hold this form of the git settings.
+    strict: bool = false,
     /// A proxy can have no `scheme://`: each word counts as an address.
     bare_host: bool = false,
 
@@ -59,18 +64,19 @@ pub const WithoutLogins = struct {
         const has_scheme = std.mem.indexOf(u8, word, "://") != null;
         if (!has_scheme and !self.bare_host) return w.writeAll(word);
         var rest = word;
-        if (!has_scheme) rest = rest[loginLen(rest) orelse 0 ..];
+        if (!has_scheme) rest = rest[userLen(rest) orelse 0 ..];
         while (std.mem.indexOf(u8, rest, "://")) |scheme| {
-            if (self.cut(rest[0..scheme])) |end| return w.writeAll(rest[0..end]);
+            const before = rest[0..scheme];
+            if (self.cut(before)) |end| return w.writeAll(before[0..end]);
             try w.writeAll(rest[0 .. scheme + 3]);
-            rest = rest[scheme + 3 ..];
-            rest = rest[loginLen(rest) orelse 0 ..];
+            const after = rest[scheme + 3 ..];
+            rest = after[(if (self.strict) userLen(after) else loginLen(before, after)) orelse 0 ..];
         }
         try w.writeAll(rest[0 .. self.cut(rest) orelse rest.len]);
     }
 
     fn cut(self: WithoutLogins, part: []const u8) ?usize {
-        return if (self.query == .drop) std.mem.indexOfAny(u8, part, "?#") else null;
+        return if (self.strict) std.mem.indexOfAny(u8, part, "?#") else null;
     }
 };
 
@@ -123,8 +129,11 @@ test "address: text without logins" {
         .{ .{ .text = "fatal: 'https://key@host/a?x=1': 404\n" }, "fatal: 'https://host/a?x=1': 404\n" },
         .{ .{ .text = "https://me:k/e?y@host/a https://key@two" }, "https://host/a https://two" },
         .{ .{ .text = "https://host/a?next=https://key@two/#b" }, "https://host/a?next=https://two/#b" },
-        .{ .{ .text = "https://key@host/a?token=key#b", .query = .drop }, "https://host/a" },
-        .{ .{ .text = "https://host/a?next=https://key@two/", .query = .drop }, "https://host/a" },
+        .{ .{ .text = "git+ssh://git@host/a.git" }, "git+ssh://git@host/a.git" },
+        .{ .{ .text = "ssh://git:key@host/a.git" }, "ssh://host/a.git" },
+        .{ .{ .text = "ssh://git@host/a.git", .strict = true }, "ssh://host/a.git" },
+        .{ .{ .text = "https://key@host/a?token=key#b", .strict = true }, "https://host/a" },
+        .{ .{ .text = "https://host/a?next=https://key@two/", .strict = true }, "https://host/a" },
         .{ .{ .text = "me:key@proxy:3128" }, "me:key@proxy:3128" },
         .{ .{ .text = "me:key@proxy:3128", .bare_host = true }, "proxy:3128" },
         .{ .{ .text = "proxy:3128", .bare_host = true }, "proxy:3128" },
