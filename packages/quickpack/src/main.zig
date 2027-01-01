@@ -2947,7 +2947,6 @@ fn validatePublishPackage(
             target_ver,
             git_tag,
             is_scoped,
-            null,
             gitlinks,
             stage_dir,
             arch_path,
