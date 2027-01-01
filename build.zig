@@ -24,10 +24,12 @@ const elem_build = @import("quickgroup_elem");
 const formats_build = @import("quickgroup_formats");
 const fusion_build = @import("quickgroup_fusion");
 const llm_build = @import("quickgroup_llm");
+const llm_host_build = @import("quickgroup_llm_host");
 const nax_bf16_build = @import("quickgroup_nax_bf16");
 const nax_int8_build = @import("quickgroup_nax_int8");
 const nax_build = @import("quickgroup_nax");
 const ops_build = @import("quickgroup_ops");
+const ops_host_build = @import("quickgroup_ops_host");
 const rdna_attn_build = @import("quickgroup_rdna_attn");
 const rdna_drafter_build = @import("quickgroup_rdna_drafter");
 const rdna_matmul_build = @import("quickgroup_rdna_matmul");
@@ -1350,64 +1352,12 @@ fn quickweightsOptions(
     };
 }
 
-/// Module options of `packages/quickgroup-ops-host` on `quicksilver`, which must be a root of `core`: both
-/// share the leaf modules, because one file may belong to one module only.
-fn opsHostOptions(
-    b: *std.Build,
-    core: CoreModules,
-    quicksilver: *std.Build.Module,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    sanitize_thread: ?bool,
-) std.Build.Module.CreateOptions {
-    const on_test_root = quicksilver == core.test_root;
-    return .{
-        .root_source_file = b.path("packages/quickgroup-ops-host/src/host.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .sanitize_thread = sanitize_thread,
-        .imports = b.allocator.dupe(std.Build.Module.Import, &.{
-            .{ .name = "quicksilver", .module = quicksilver },
-            .{ .name = "qsenv", .module = core.qsenv },
-            .{ .name = "quickgroup_ops", .module = core.quickgroup_ops },
-            .{ .name = "quickgroup_nax", .module = core.quickgroup_nax },
-            .{ .name = "op_contract", .module = core.op_contract },
-            .{ .name = "metal_units", .module = if (on_test_root) core.test_metal_units else core.metal_units },
-            .{ .name = "quickgroup_catalog", .module = if (on_test_root) core.test_quickgroup_catalog.? else core.quickgroup_catalog.? },
-        }) catch @panic("OOM"),
-    };
+fn addOpsHost(b: *std.Build, catalog: *std.Build.Module) *std.Build.Module {
+    return ops_host_build.addOpsHost(b, groupPkg(b, "ops_host"), catalog);
 }
 
-/// Module options of `packages/quickgroup-llm-host` on `quicksilver`, which must be a root of `core`: both
-/// share the leaf modules, because one file may belong to one module only.
-fn llmHostOptions(
-    b: *std.Build,
-    core: CoreModules,
-    quicksilver: *std.Build.Module,
-    ops_host: *std.Build.Module,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    sanitize_thread: ?bool,
-) std.Build.Module.CreateOptions {
-    const on_test_root = quicksilver == core.test_root;
-    return .{
-        .root_source_file = b.path("packages/quickgroup-llm-host/src/host.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .sanitize_thread = sanitize_thread,
-        .imports = b.allocator.dupe(std.Build.Module.Import, &.{
-            .{ .name = "quicksilver", .module = quicksilver },
-            .{ .name = "quickcache", .module = core.quickcache },
-            .{ .name = "quickgroup_elem", .module = core.quickgroup_elem },
-            .{ .name = "quickgroup_llm", .module = core.quickgroup_llm },
-            .{ .name = "quickgroup_ops_host", .module = ops_host },
-            .{ .name = "op_contract", .module = core.op_contract },
-            .{ .name = "metal_units", .module = if (on_test_root) core.test_metal_units else core.metal_units },
-            .{ .name = "quickgroup_catalog", .module = if (on_test_root) core.test_quickgroup_catalog.? else core.quickgroup_catalog.? },
-        }) catch @panic("OOM"),
-    };
+fn addLlmHost(b: *std.Build, core: CoreModules, ops_host: *std.Build.Module) *std.Build.Module {
+    return llm_host_build.addLlmHost(b, groupPkg(b, "llm_host"), ops_host, core.quickcache);
 }
 
 /// Module options of `packages/quickllm` on `quicksilver`, which must be a root of `core`: both
@@ -1454,10 +1404,7 @@ fn quickmlxOptions(
     sanitize_thread: ?bool,
 ) std.Build.Module.CreateOptions {
     const on_test_root = quicksilver == core.test_root;
-    const ops_mlx_abi = b.createModule(.{
-        .root_source_file = b.path("packages/quickgroup-ops-host/src/mlx_abi.zig"),
-        .imports = &.{.{ .name = "quickgroup_ops_host", .module = ops_host }},
-    });
+    const ops_mlx_abi = ops_host_build.addOpsMlxAbi(b, groupPkg(b, "ops_host"), ops_host);
     return .{
         .root_source_file = b.path("packages/quickmlx/src/root.zig"),
         .target = target,
@@ -2243,10 +2190,10 @@ pub fn build(b: *std.Build) void {
     });
     const qw_mod = b.addModule("quickweights", quickweightsOptions(b, core, qs_mod, target, optimize, null));
     const qw_test_pkg_mod = b.createModule(quickweightsOptions(b, core, qs_test_mod, target, optimize, null));
-    const ops_host_mod = b.addModule("quickgroup_ops_host", opsHostOptions(b, core, qs_mod, target, optimize, null));
-    const ops_host_test_mod = b.createModule(opsHostOptions(b, core, qs_test_mod, target, optimize, null));
-    const llm_host_mod = b.addModule("quickgroup_llm_host", llmHostOptions(b, core, qs_mod, ops_host_mod, target, optimize, null));
-    const llm_host_test_mod = b.createModule(llmHostOptions(b, core, qs_test_mod, ops_host_test_mod, target, optimize, null));
+    const ops_host_mod = exported(b, "quickgroup_ops_host", addOpsHost(b, core.quickgroup_catalog.?));
+    const ops_host_test_mod = addOpsHost(b, core.test_quickgroup_catalog.?);
+    const llm_host_mod = exported(b, "quickgroup_llm_host", addLlmHost(b, core, ops_host_mod));
+    const llm_host_test_mod = addLlmHost(b, core, ops_host_test_mod);
     const qllm_mod = b.addModule("quickllm", quickllmOptions(b, core, qs_mod, ops_host_mod, llm_host_mod, target, optimize, null));
     const qllm_test_pkg_mod = b.createModule(quickllmOptions(b, core, qs_test_mod, ops_host_test_mod, llm_host_test_mod, target, optimize, null));
     const qmlx_mod = b.addModule("quickmlx", quickmlxOptions(b, core, qs_mod, ops_host_mod, target, optimize, null));
@@ -2816,7 +2763,7 @@ pub fn build(b: *std.Build) void {
         .fusion_metal_units = fusion_metal_units_lp,
         .verify_readonly_inputs = verify_readonly_inputs,
     });
-    const ops_host_compile_groups_mod = b.createModule(opsHostOptions(b, core_compile_groups, core_compile_groups.root, target, compile_groups_optimize, null));
+    const ops_host_compile_groups_mod = addOpsHost(b, core_compile_groups.quickgroup_catalog.?);
     const compile_groups_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickmlx/src/compile_groups_test.zig"),
         .target = target,
@@ -2904,7 +2851,7 @@ pub fn build(b: *std.Build) void {
     });
     const qs_tsan_mod = core_tsan.root;
     const qw_tsan_mod = b.createModule(quickweightsOptions(b, core_tsan, qs_tsan_mod, target, optimize, true));
-    const ops_host_tsan_mod = b.createModule(opsHostOptions(b, core_tsan, qs_tsan_mod, target, optimize, true));
+    const ops_host_tsan_mod = addOpsHost(b, core_tsan.quickgroup_catalog.?);
     const qmlx_tsan_mod = b.createModule(quickmlxOptions(b, core_tsan, qs_tsan_mod, ops_host_tsan_mod, target, optimize, true));
     const registry_tsan_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickweights/test/registry_lifecycle_tests.zig"),
@@ -2971,7 +2918,7 @@ pub fn build(b: *std.Build) void {
     const residency_tsan_tests = addQsTest(b, "residency-hold-tsan-test", residency_tsan_mod, filters);
     const run_residency_tsan = b.addRunArtifact(residency_tsan_tests);
     run_residency_tsan.has_side_effects = true;
-    const llm_host_tsan_mod = b.createModule(llmHostOptions(b, core_tsan, qs_tsan_mod, ops_host_tsan_mod, target, optimize, true));
+    const llm_host_tsan_mod = addLlmHost(b, core_tsan, ops_host_tsan_mod);
     const llm_residency_tsan_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickllm/src/residency_hold_tests.zig"),
         .target = target,

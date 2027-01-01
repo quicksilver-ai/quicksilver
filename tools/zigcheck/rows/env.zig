@@ -276,6 +276,7 @@ pub const rows = [_]Row{
         .scope = &.{""},
         .except = &.{
             .{ .path = "build.zig", .names = &.{"qsenv"}, .reason = "it exports the module" },
+            .{ .path = "packages/quickgroup-catalog/build.zig", .names = &.{"qsenv"}, .reason = "it hands out the module of the core" },
             .{ .path = "packages/quicksilver-core/build.zig", .names = &.{"qsenv"}, .reason = "it gives the module to the core" },
             .{ .path = "tests/consumer/main.zig", .names = &.{"qsenv"}, .reason = root.Except.consumer_test },
         },

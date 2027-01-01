@@ -103,6 +103,11 @@ pub const D8AllowEntry = struct {
 /// `imports.tsv` and must NOT appear here (stale entries fail closed).
 pub const OWNED_AUX_MODULES = [_]OwnedAuxModule{
     .{ .mod = "qs_fusion_generated", .pkg = "quickgroup-fusion" },
+    // The precompiler also reads the toolchain script of quickgroup-common, but only where it runs: a row wins over `imports.tsv`.
+    .{ .mod = "precompiled_metallibs", .pkg = "quickgroup-catalog" },
+    .{ .mod = "fc_probe_metallib", .pkg = "quickgroup-catalog" },
+    .{ .mod = "generated_metal_units", .pkg = "quickgroup-catalog" },
+    .{ .mod = "quickgroup_fusion_msl", .pkg = "quickgroup-catalog" },
 };
 
 /// D8 allowlist for A2 store-model entries pending user decision. Empty on clean main after
@@ -1000,7 +1005,13 @@ fn scanPackageZigFiles(
                 }
             }
 
-            if (import_map.entries.get(mod_name)) |resolved| {
+            const aux_row: ?usize = for (opts.owned_aux_modules, 0..) |aux, ai| {
+                if (std.mem.eql(u8, mod_name, aux.mod)) break ai;
+            } else null;
+            if (aux_row) |ai| {
+                aux_hits[ai] += 1;
+                try rec.recordRef(a, opts.owned_aux_modules[ai].pkg, full_rel, is_test_import);
+            } else if (import_map.entries.get(mod_name)) |resolved| {
                 switch (resolved) {
                     .options => {},
                     .external => {
@@ -1017,23 +1028,12 @@ fn scanPackageZigFiles(
                         }
                     },
                     .multi_generated => {
-                        var found_aux = false;
-                        for (opts.owned_aux_modules, 0..) |aux, ai| {
-                            if (std.mem.eql(u8, mod_name, aux.mod)) {
-                                aux_hits[ai] += 1;
-                                try rec.recordRef(a, aux.pkg, full_rel, is_test_import);
-                                found_aux = true;
-                                break;
-                            }
-                        }
-                        if (!found_aux) {
-                            logFail(
-                                opts.quiet,
-                                "[package-deps-check] A1 FAIL {s}: multi-package generated @import(\"{s}\") has no OWNED_AUX_MODULES row\n",
-                                .{ full_rel, mod_name },
-                            );
-                            recordErr(first_err, error.UnknownZigImport);
-                        }
+                        logFail(
+                            opts.quiet,
+                            "[package-deps-check] A1 FAIL {s}: multi-package generated @import(\"{s}\") has no OWNED_AUX_MODULES row\n",
+                            .{ full_rel, mod_name },
+                        );
+                        recordErr(first_err, error.UnknownZigImport);
                     },
                 }
             } else if (!(is_core and isUnconfigured(opts.unconfigured_paths, full_rel))) {

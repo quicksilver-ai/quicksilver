@@ -23,6 +23,11 @@ dependencies:
     repo: quicksilver-ai/quicksilver
     subdir: packages/op_contract
     version: "^0.1.0"
+  quickgroup-catalog:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-catalog
+    version: "^0.1.0"
   quickgroup-llm:
     source: github
     repo: quicksilver-ai/quicksilver

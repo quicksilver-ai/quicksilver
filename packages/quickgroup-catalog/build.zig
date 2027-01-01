@@ -84,7 +84,7 @@ pub fn addKernelUnits(b: *std.Build, pkg: *std.Build) KernelUnits {
 
     const run = b.addRunArtifact(flatten);
     run.setName("metal-flatten (kernel units)");
-    run.addDirectoryArg(pkg.dependency("mlx_stock_metal", .{}).path("."));
+    run.addDirectoryArg(pkg.dependency("mlx_stock_metal", .{}).builder.path("."));
     const dir = run.addOutputDirectoryArg("kernel_units");
     _ = run.addDepFileOutputArg("kernel_units.d");
     run.addArg("--preamble");
@@ -117,10 +117,20 @@ pub const Groups = struct {
     generated_units: *std.Build.Module,
 
     /// For the audit of the build graph.
-    pub fn modules(self: Groups) [std.meta.fields(Groups).len]*std.Build.Module {
-        var out: [std.meta.fields(Groups).len]*std.Build.Module = undefined;
-        inline for (std.meta.fields(Groups), &out) |field, *m| m.* = @field(self, field.name);
-        return out;
+    pub fn modules(self: Groups) [@typeInfo(Groups).@"struct".field_names.len]*std.Build.Module {
+        return .{
+            self.header,
+            self.op_contract,
+            self.math_mode,
+            self.smoke_msl,
+            self.formats_msl,
+            self.fusion_standalone_msl,
+            self.elem,
+            self.llm,
+            self.nax,
+            self.ops,
+            self.generated_units,
+        };
     }
 };
 
@@ -486,21 +496,60 @@ pub fn addTests(
     return mod;
 }
 
+/// The options of this package, and of each package that has the catalog in it. Null: the user did not give it.
+const Options = struct {
+    precompile_metal: ?bool,
+    export_mlx_abi: ?bool,
+    verify_readonly_inputs: ?bool,
+
+    fn read(b: *std.Build) Options {
+        return .{
+            .precompile_metal = b.option(
+                bool,
+                "precompile-metal",
+                "Compile the Metal kernels at build time and embed them (default: true for macOS; stops if the Metal toolchain is not a known one)",
+            ),
+            .export_mlx_abi = b.option(bool, "export-mlx-abi", "Include the generated kernels of the mlx_* functions (default: false)"),
+            .verify_readonly_inputs = b.option(
+                bool,
+                "verify-readonly-inputs",
+                "Check that custom Metal kernels do not change their read-only inputs (default: false)",
+            ),
+        };
+    }
+};
+
+pub const DependencyArgs = struct {
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    @"precompile-metal": ?bool,
+    @"export-mlx-abi": ?bool,
+    @"verify-readonly-inputs": ?bool,
+};
+
+/// What a package gives to `b.dependency` for the catalog, or for a package that has the catalog in it. Gives the package of `b`
+/// the options of the catalog and hands on only what the user gave. Zig shares one catalog between all who ask with
+/// the same options, and a default that one package writes out and another does not makes two.
+/// Call it once in a `build`, and take the rest with `importOf`.
+pub fn dependencyArgs(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) DependencyArgs {
+    const options = Options.read(b);
+    return .{
+        .target = target,
+        .optimize = optimize,
+        .@"precompile-metal" = options.precompile_metal,
+        .@"export-mlx-abi" = options.export_mlx_abi,
+        .@"verify-readonly-inputs" = options.verify_readonly_inputs,
+    };
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const on_mac = target.result.os.tag == .macos;
-    const precompile = b.option(
-        bool,
-        "precompile-metal",
-        "Compile the Metal kernels at build time and embed them (default: true for macOS; stops if the Metal toolchain is not a known one)",
-    ) orelse on_mac;
-    const with_mlx_kernels = b.option(bool, "export-mlx-abi", "Include the generated kernels of the mlx_* functions (default: false)") orelse false;
-    const verify_readonly_inputs = b.option(
-        bool,
-        "verify-readonly-inputs",
-        "Check that custom Metal kernels do not change their read-only inputs (default: false)",
-    ) orelse false;
+    const options = Options.read(b);
+    const precompile = options.precompile_metal orelse on_mac;
+    const with_mlx_kernels = options.export_mlx_abi orelse false;
+    const verify_readonly_inputs = options.verify_readonly_inputs orelse false;
 
     const units = addKernelUnits(b, b);
     const host_core = b.dependency("quicksilver_core", .{ .target = b.graph.host, .optimize = optimize }).module("quicksilver");
@@ -563,7 +612,8 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run the tests of the catalog, the generator and the precompiler. They need no GPU and no Metal toolchain");
     for ([_]struct { []const u8, *std.Build.Module }{
         .{ "quickgroup-catalog-test", test_mod },
-        .{ "qs-fusion-gen-unit-test", generator.exe.root_module },
+        // A generator of its own: the test gets Apple's math, and the one that makes the kernels stays as it is.
+        .{ "qs-fusion-gen-unit-test", addGenerator(b, b, units, host_core, host_groups, with_mlx_kernels).exe.root_module },
         .{ "qs-aot-unit-test", precompiler.root_module },
     }) |row| {
         const tests = b.addTest(.{ .name = row[0], .root_module = row[1] });

@@ -30,9 +30,9 @@ pub fn build(b: *std.Build) void {
     const args = .{ .target = b.standardTargetOptions(.{}), .optimize = b.standardOptimizeOption(.{}) };
     b.addNamedLazyPath("kernels", b.path("kernels"));
     const common = b.dependency("quickgroup_common", args).module("quickgroup_common");
-    const group = addGroup(b, b, common, b.dependency("quickgroup_fusion", args).module("quickgroup_fusion"));
-    b.modules.put(b.allocator, b.dupe("quickgroup_rdna_moe"), group) catch @panic("OOM");
+    const fusion = b.dependency("quickgroup_fusion", args).module("quickgroup_fusion");
+    b.modules.put(b.allocator, b.dupe("quickgroup_rdna_moe"), addGroup(b, b, common, fusion)) catch @panic("OOM");
 
-    const unit_tests = fusion_build.addTest(b, b.dependency("quickgroup_fusion", args).builder, "quickgroup-rdna-moe-unit-test", group);
+    const unit_tests = fusion_build.addTest(b, b.dependency("quickgroup_fusion", args).builder, "quickgroup-rdna-moe-unit-test", addGroup(b, b, common, fusion));
     b.step("test", "Run the tests of the group").dependOn(&b.addRunArtifact(unit_tests).step);
 }

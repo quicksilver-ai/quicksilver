@@ -40,11 +40,11 @@ pub fn build(b: *std.Build) void {
     const args = .{ .target = b.standardTargetOptions(.{}), .optimize = b.standardOptimizeOption(.{}) };
     b.addNamedLazyPath("kernels", b.path("kernels"));
     const group = addGroup(b, b, b.dependency("quickgroup_common", args).module("quickgroup_common_header"));
-    const graphs = addGraphs(b, b, b.dependency("quickgroup_fusion", args).module("quickgroup_fusion"));
+    const fusion = b.dependency("quickgroup_fusion", args).module("quickgroup_fusion");
     b.modules.put(b.allocator, b.dupe("quickgroup_nax"), group) catch @panic("OOM");
-    b.modules.put(b.allocator, b.dupe("nax_graphs"), graphs) catch @panic("OOM");
+    b.modules.put(b.allocator, b.dupe("nax_graphs"), addGraphs(b, b, fusion)) catch @panic("OOM");
 
     const test_step = b.step("test", "Compile the modules of the group and run the tests inside them");
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "quickgroup-nax-unit-test", .root_module = group })).step);
-    test_step.dependOn(&b.addRunArtifact(fusion_build.addTest(b, b.dependency("quickgroup_fusion", args).builder, "nax-graphs-unit-test", graphs)).step);
+    test_step.dependOn(&b.addRunArtifact(fusion_build.addTest(b, b.dependency("quickgroup_fusion", args).builder, "nax-graphs-unit-test", addGraphs(b, b, fusion))).step);
 }

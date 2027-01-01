@@ -198,8 +198,11 @@ pub fn requireOneCore(program: *const std.Build.Step.Compile) void {
 
 /// Gives a test program on macOS the math of Apple's `libSystem`, as the shipped library has it (#1484). Otherwise Zig's `compiler_rt`
 /// hides it, and the last bit of `exp2`, `sin` and others can differ. Every test program with a core in it needs this.
-/// `core` is the builder of this package.
+/// `core` is the builder of this package. `program` must have a root module that nothing else uses, because the module gets a library.
 pub fn useSystemMath(core: *std.Build, program: *std.Build.Step.Compile) void {
+    for (program.step.owner.modules.keys(), program.step.owner.modules.values()) |name, public| {
+        if (public == program.root_module) std.debug.panic("the test '{s}' would change the public module '{s}'; make a second module for the test", .{ program.name, name });
+    }
     const target = program.root_module.resolved_target orelse return;
     if (target.result.os.tag != .macos) return;
     program.bundle_compiler_rt = false;

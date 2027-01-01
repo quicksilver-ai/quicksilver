@@ -67,6 +67,8 @@ pub const OwnedAuxModule = struct {
 
 pub const OWNED_AUX_MODULES = [_]OwnedAuxModule{
     .{ .mod = "qs_fusion_generated", .pkg = "quickgroup-fusion" },
+    .{ .mod = "precompiled_metallibs", .pkg = "quickgroup-catalog" },
+    .{ .mod = "fc_probe_metallib", .pkg = "quickgroup-catalog" },
 };
 
 /// Explicit allowlist of synthetic `build.zig` option modules that are not packages.
@@ -750,6 +752,13 @@ pub fn resolveZigImportPackage(
             return .ignore;
         }
     }
+    // Before the import map: which packages a generated module reads can depend on the platform, its owner cannot.
+    for (allowlist.owned_aux_modules, 0..) |aux, idx| {
+        if (std.mem.eql(u8, mod_name, aux.mod)) {
+            if (hits) |h| h.owned_aux_modules[idx] += 1;
+            return .{ .package = aux.pkg };
+        }
+    }
     if (allowlist.import_map) |imap| {
         if (imap.entries.get(mod_name)) |resolved| {
             switch (resolved) {
@@ -772,12 +781,6 @@ pub fn resolveZigImportPackage(
                 },
                 .multi_generated => {},
             }
-        }
-    }
-    for (allowlist.owned_aux_modules, 0..) |aux, idx| {
-        if (std.mem.eql(u8, mod_name, aux.mod)) {
-            if (hits) |h| h.owned_aux_modules[idx] += 1;
-            return .{ .package = aux.pkg };
         }
     }
 
@@ -804,10 +807,21 @@ pub fn resolveZigImportPackage(
         while (dirs.next()) |dir| {
             const parent = repo_roots.packageRootOf(dir.*) orelse continue;
             const name = dir.*[parent.len + 1 ..];
-            if (std.mem.eql(u8, name, mod_name)) return .{ .package = name };
+            if (!isZonNameOf(name, mod_name)) continue;
+            return if (std.mem.eql(u8, dir.*, pkg_deps.CORE)) .ignore else .{ .package = name };
         }
     }
     return .unknown;
+}
+
+/// Whether `zon_name` is the name that a build.zig.zon gives to the package in `folder`: `_` stands for `-`.
+fn isZonNameOf(folder: []const u8, zon_name: []const u8) bool {
+    if (folder.len != zon_name.len) return false;
+    for (folder, zon_name) |f, z| {
+        const want = if (f == '-') '_' else f;
+        if (z != want) return false;
+    }
+    return true;
 }
 
 /// Resolve a standalone header prefix (`quickformats` or a kernel-group dir) to its package.
@@ -4523,6 +4537,14 @@ test "kernel-groups-check (#1708): R4 ignores Zig-only internal packages without
     const r_nf = resolveZigImportPackage(&.{}, &.{}, "common", "qs_nonfinite", cfg, null);
     try std.testing.expectEqualStrings("qs_nonfinite", r_nf.package);
     try std.testing.expect(resolveZigImportPackage(&.{}, &.{}, "common", "qs_nonfinit", cfg, null) == .unknown);
+
+    // The folder has `-` where the name in build.zig.zon has `_`. The core needs no entry in a manifest.
+    try tpm.put(a, "packages/quickgroup-catalog", {});
+    const r_catalog = resolveZigImportPackage(&.{}, &.{}, "ops", "quickgroup_catalog", cfg, null);
+    try std.testing.expectEqualStrings("quickgroup-catalog", r_catalog.package);
+    try std.testing.expect(resolveZigImportPackage(&.{}, &.{}, "ops", "quickgroup-catalog", cfg, null) == .unknown);
+    try tpm.put(a, pkg_deps.CORE, {});
+    try std.testing.expect(resolveZigImportPackage(&.{}, &.{}, "ops", "quicksilver_core", cfg, null) == .ignore);
 }
 
 test "kernel-groups-check: R7 refuses raw disk packages/quickgroup-common/include/qs_kernel.h reads" {
