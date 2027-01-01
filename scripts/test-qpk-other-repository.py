@@ -86,6 +86,7 @@ class Package:
         self.kind = fields.get("kind", "lib")
         self.tag = f"{fields.get('tag_prefix', self.name)}-v{self.version}"
         self.published = fields.get("publish") != "false"
+        self.standalone = fields.get("standalone") != "false"
 
 
 def read_packages(h) -> list[Package]:
@@ -134,6 +135,8 @@ def write_project(app: Path, p: Package) -> None:
     (app / "quickpack.yaml").write_text(
         f"package:\n  name: app\n  version: 0.1.0\n  license: Apache-2.0\n{section}:\n  {p.name}:\n    source: github\n    repo: {SLUG}\n"
         f"    subdir: {p.folder}\n    version: \"^{p.version}\"\n"
+        # qpk gives a package with `standalone: false` only as source.
+        + ("" if p.standalone else "    source_only: true\n")
     )
     fingerprint = zlib.crc32(b"app") << 32 | 1
     (app / "build.zig.zon").write_text(
@@ -156,8 +159,8 @@ def check(qpk: str, bare: Path, port: int, work: Path, p: Package) -> tuple[bool
         GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=f"url.file://{bare}.insteadOf", GIT_CONFIG_VALUE_0=f"https://github.com/{SLUG}.git",
     )
     endpoint = ("--endpoint", "metal" if p.kind == "kernel" else "cpu")
-    steps = [[qpk, step, *endpoint] for step in ("lock", "approve", "install")] + [["zig", "build"], [str(app / "zig-out/bin/app")]]
-    for cmd in steps:
+    steps = [[qpk, *step, *endpoint] for step in (("lock",), ("approve",), ("install",), ("install", "--frozen"))]
+    for cmd in [*steps, ["zig", "build"], [str(app / "zig-out/bin/app")]]:
         r = subprocess.run(cmd, cwd=app, env=env, capture_output=True, text=True, timeout=900)
         if r.returncode == 0:
             continue
