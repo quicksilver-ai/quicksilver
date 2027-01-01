@@ -8,6 +8,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
+const address = @import("address.zig");
 const declaration = @import("declaration.zig");
 const home_env = @import("home_env.zig");
 const program = @import("program.zig");
@@ -616,7 +617,7 @@ pub const UrlProto = enum {
 };
 
 /// Enforces HTTPS-only for curl, except loopback host `127.0.0.1` (optional valid port)
-/// used by local test fixtures. Rejects userinfo (`127.0.0.1@evil`), lookalike hosts
+/// used by local test fixtures. Rejects `http://` with userinfo (`127.0.0.1@evil`), lookalike hosts
 /// (`127.0.0.1.evil`), non-loopback `http://`, and all other schemes.
 pub fn classifyCurlUrl(url: []const u8) Error!UrlProto {
     if (std.mem.startsWith(u8, url, "https://")) {
@@ -881,14 +882,14 @@ pub fn cleanGitSettingAlloc(a: Allocator, setting: ExtraEnvPair) Allocator.Error
     const last = lastPartOf(setting.key);
     const first = setting.key[0 .. std.mem.indexOfScalar(u8, setting.key, '.') orelse 0];
     const between = setting.key[first.len .. setting.key.len - last.len];
-    const url = try withoutCredentialsAlloc(a, std.mem.trimEnd(u8, between, "."), false);
-    defer a.free(url);
-    const name = try std.mem.concat(a, u8, &.{ first, url, if (between.len > 0) "." else "", last });
+    const url: address.WithoutLogins = .{ .text = std.mem.trimEnd(u8, between, "."), .query = .drop };
+    const name = try std.fmt.allocPrint(a, "{s}{f}{s}{s}", .{ first, url, if (between.len > 0) "." else "", last });
     errdefer a.free(name);
     _ = std.ascii.lowerString(name[0..first.len], first);
     _ = std.ascii.lowerString(name[name.len - last.len ..], last);
     if (isCredentialSetting(setting.key)) return .{ .name = name, .value = null };
-    return .{ .name = name, .value = try withoutCredentialsAlloc(a, setting.value, std.ascii.eqlIgnoreCase(last, "proxy")) };
+    const value: address.WithoutLogins = .{ .text = setting.value, .query = .drop, .bare_host = std.ascii.eqlIgnoreCase(last, "proxy") };
+    return .{ .name = name, .value = try std.fmt.allocPrint(a, "{f}", .{value}) };
 }
 
 fn lastPartOf(name: []const u8) []const u8 {
@@ -904,42 +905,6 @@ fn isCredentialSetting(name: []const u8) bool {
         if (std.ascii.eqlIgnoreCase(last, secret)) return true;
     }
     return false;
-}
-
-/// Copies `text` without the user, the password and the part after `?` or `#` of each URL in it. A proxy may
-/// have no `scheme://`: with `bare_host`, each word counts as a URL.
-fn withoutCredentialsAlloc(a: Allocator, text: []const u8, bare_host: bool) Allocator.Error![]u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer out.deinit(a);
-    var words = std.mem.splitAny(u8, text, " \t\r\n");
-    while (words.next()) |word| {
-        if (words.index) |next| {
-            try appendWithoutCredentials(a, &out, word, bare_host);
-            try out.append(a, text[next - 1]);
-        } else try appendWithoutCredentials(a, &out, word, bare_host);
-    }
-    return out.toOwnedSlice(a);
-}
-
-fn appendWithoutCredentials(a: Allocator, out: *std.ArrayListUnmanaged(u8), word: []const u8, bare_host: bool) Allocator.Error!void {
-    const has_scheme = std.mem.indexOf(u8, word, "://") != null;
-    if (!has_scheme and !bare_host) return out.appendSlice(a, word);
-    // Users and passwords may hold any character here, so they go first.
-    var rest = word;
-    var at_host = !has_scheme;
-    while (true) {
-        if (!at_host) {
-            const scheme = std.mem.indexOf(u8, rest, "://") orelse break;
-            const before = rest[0 .. scheme + 3];
-            if (std.mem.indexOfAny(u8, before, "?#")) |cut| return out.appendSlice(a, before[0..cut]);
-            try out.appendSlice(a, before);
-            rest = rest[scheme + 3 ..];
-        }
-        at_host = false;
-        const end = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
-        if (std.mem.lastIndexOfScalar(u8, rest[0..end], '@')) |at| rest = rest[at + 1 ..];
-    }
-    try out.appendSlice(a, rest[0 .. std.mem.indexOfAny(u8, rest, "?#") orelse rest.len]);
 }
 
 test "error-path: BuildShell.read" {
@@ -972,7 +937,7 @@ test "error-path: BuildShell.read" {
     try std.testing.expect(runs >= 2);
 }
 
-test "error-path: cleanGitSettingAlloc, withoutCredentialsAlloc, appendWithoutCredentials" {
+test "error-path: cleanGitSettingAlloc" {
     const qsgate = @import("qsgate");
     const runs = try qsgate.run(struct {
         fn body(a: Allocator) !void {
@@ -998,13 +963,6 @@ test "error-path: cleanGitSettingAlloc, withoutCredentialsAlloc, appendWithoutCr
                     try std.testing.expectEqualStrings(want, got.value orelse return error.ValueDropped);
                 } else try std.testing.expect(got.value == null);
             }
-            const two = try withoutCredentialsAlloc(a, "https://me:SECRET@one http://SECRET@two/x", false);
-            defer a.free(two);
-            try std.testing.expectEqualStrings("https://one http://two/x", two);
-            var out: std.ArrayListUnmanaged(u8) = .empty;
-            defer out.deinit(a);
-            try appendWithoutCredentials(a, &out, "me:SECRET@proxy", true);
-            try std.testing.expectEqualStrings("proxy", out.items);
         }
     }.body, .{});
     try std.testing.expect(runs >= 2);
@@ -1277,27 +1235,27 @@ const StderrTail = struct {
     }
 
     fn toOwnedSlice(self: *const StderrTail, allocator: Allocator) Allocator.Error![]u8 {
-        const out = try allocator.alloc(u8, self.len);
-        if (self.len == 0) return out;
-        if (!self.truncated) {
-            @memcpy(out, self.buf[0..self.len]);
-        } else {
-            const first = STDERR_TAIL_CAP - self.head;
-            @memcpy(out[0..first], self.buf[self.head..STDERR_TAIL_CAP]);
-            @memcpy(out[first..], self.buf[0..self.head]);
-        }
-        return out;
+        var flat: [STDERR_TAIL_CAP]u8 = undefined;
+        return allocator.dupe(u8, self.flatten(&flat));
     }
 
+    /// The text in order, without logins in its addresses. Every reader of the tail goes through here.
     fn flatten(self: *const StderrTail, flat: *[STDERR_TAIL_CAP]u8) []const u8 {
+        var raw: [STDERR_TAIL_CAP]u8 = undefined;
+        var from: usize = 0;
         if (!self.truncated) {
-            @memcpy(flat[0..self.len], self.buf[0..self.len]);
+            @memcpy(raw[0..self.len], self.buf[0..self.len]);
         } else {
             const first = STDERR_TAIL_CAP - self.head;
-            @memcpy(flat[0..first], self.buf[self.head..STDERR_TAIL_CAP]);
-            @memcpy(flat[first..self.len], self.buf[0..self.head]);
+            @memcpy(raw[0..first], self.buf[self.head..STDERR_TAIL_CAP]);
+            @memcpy(raw[first..self.len], self.buf[0..self.head]);
+            // The first word can be the rest of an address whose start is gone.
+            from = std.mem.indexOfAny(u8, raw[0..self.len], " \t\r\n") orelse 0;
         }
-        return flat[0..self.len];
+        var w: std.Io.Writer = .fixed(flat);
+        // The text only gets shorter, so it fits.
+        w.print("{f}", .{address.WithoutLogins{ .text = raw[from..self.len] }}) catch unreachable;
+        return w.buffered();
     }
 
     fn printTail(self: *const StderrTail) void {
@@ -1316,6 +1274,26 @@ const StderrTail = struct {
         }
     }
 };
+
+test "what a tool printed is kept without logins" {
+    const a = std.testing.allocator;
+    var tail: StderrTail = .{};
+    tail.append("fatal: unable to access 'https://key@host/a.git/': 403\n");
+    const whole = try tail.toOwnedSlice(a);
+    defer a.free(whole);
+    try std.testing.expectEqualStrings("fatal: unable to access 'https://host/a.git/': 403\n", whole);
+
+    // The buffer starts inside the login.
+    tail = .{};
+    tail.append("https://me:k");
+    const rest = "ey@host/ failed";
+    tail.append(rest);
+    const dots: [STDERR_TAIL_CAP - rest.len]u8 = @splat('.');
+    tail.append(&dots);
+    const cut = try tail.toOwnedSlice(a);
+    defer a.free(cut);
+    try std.testing.expect(std.mem.startsWith(u8, cut, " failed..."));
+}
 
 fn printFailureStderr(tool: []const u8, stderr_tail: *const StderrTail, status: Status) void {
     switch (status) {

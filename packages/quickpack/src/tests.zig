@@ -49,6 +49,7 @@ const registry_mod = @import("registry.zig");
 
 comptime {
     _ = @import("command_error.zig");
+    _ = @import("address.zig");
     _ = store_mod;
     _ = receipt_tests;
     _ = global_store_tests;
@@ -6187,7 +6188,36 @@ test "quickpack.env (ENV-D3 V8): QUICKSILVER_ENDPOINT wins over inherited QPK_EN
     }
 }
 
-test "quickpack.release: 36-case matrix and 17 oracle extras via releaseInputError" {
+test "a manifest with a login in an address is refused, whatever key holds it" {
+    const a = std.testing.allocator;
+    const head = "package:\n  name: demo\nlibs:\n  dep:";
+    for ([_]struct { text: []const u8, line: usize }{
+        .{ .text = head ++ " https://key@host/a.tar.gz\n", .line = 4 },
+        .{ .text = head ++ " git+ssh://git:key@host/a.git@v1\n", .line = 4 },
+        .{ .text = head ++ "\n    source: git+https://me:key@host/a.git@v1\n", .line = 5 },
+        .{ .text = head ++ "\n    source: HTTPS://key@host/a\n", .line = 5 },
+        .{ .text = head ++ "\n    source: git\n    url: https://user@github.com/o/r.git\n", .line = 6 },
+        .{ .text = head ++ "\n    repo: https://key@github.com/o/r\n", .line = 5 },
+        .{ .text = head ++ "\n    path: https://key@host/a\n", .line = 5 },
+        .{ .text = head ++ "\n    url: https://key@host/a\n    unknown: 1\n", .line = 5 },
+    }) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.text});
+        var where: qsyaml.Diagnostic = .{};
+        try std.testing.expectError(error.AddressHoldsLogin, manifest.Manifest.parseFromYamlAt(a, case.text, &where));
+        try std.testing.expectEqual(case.line, where.line);
+    }
+    for ([_][]const u8{
+        "extra_deps:\n  dep: https://key@host/a.tar.gz\n",
+        "extra_deps:\n  dep:\n    source: git\n    url: https://key@host/a.git\n    rev: v1\n",
+    }) |text| {
+        errdefer std.debug.print("case: {s}\n", .{text});
+        try std.testing.expectError(error.AddressHoldsLogin, adapter.AdapterOverlay.parseFromYaml(a, text));
+    }
+    var legal = try manifest.Manifest.parseFromYaml(a, head ++ "\n    source: git\n    url: ssh://git@host/a.git\n    rev: v1\n");
+    legal.deinit();
+}
+
+test "quickpack.release: 35-case matrix and 17 oracle extras via releaseInputError" {
     const alloc = std.testing.allocator;
     const Case = struct { id: []const u8, expect_accept: bool, text: []const u8 };
     const cases = [_]Case{
@@ -6197,7 +6227,6 @@ test "quickpack.release: 36-case matrix and 17 oracle extras via releaseInputErr
         .{ .id = "U04", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: git@github.com:quicksilver-ai/quicksilver.git\n    rev: \"main\"\n" },
         .{ .id = "U05", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com/quicksilver-ai/quicksilver.git/\n    rev: \"main\"\n" },
         .{ .id = "U06", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com/Quicksilver-AI/QuickSilver\n    rev: \"main\"\n" },
-        .{ .id = "U07", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://user@github.com/quicksilver-ai/quicksilver.git\n    rev: \"main\"\n" },
         .{ .id = "U08", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com:443/quicksilver-ai/quicksilver.git\n    rev: \"main\"\n" },
         .{ .id = "U09", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: ssh://git@ssh.github.com:443/quicksilver-ai/quicksilver.git\n    rev: \"main\"\n" },
         .{ .id = "U10", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://www.github.com/quicksilver-ai/quicksilver.git\n    rev: \"main\"\n" },

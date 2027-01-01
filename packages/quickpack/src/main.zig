@@ -9,6 +9,7 @@ const qsyaml = @import("qsyaml");
 const qsenv = @import("qsenv");
 const quickdevice = @import("quickdevice");
 const quickterm = @import("quickterm");
+const address_mod = @import("address.zig");
 const command_error = @import("command_error.zig");
 const command_text = @import("command_text.zig");
 const process_scope = @import("process_scope.zig");
@@ -5527,6 +5528,23 @@ pub fn main(init: std.process.Init) u8 {
     return 0;
 }
 
+/// Refuses an address with a login on the command line or in a variable of qpk, before any other code can
+/// show it. The words after `--` are for a script, and a word with a space is a command, not an address.
+fn refuseLogins(raw_args: []const []const u8, cli_env: CliEnv) error{AddressHoldsLogin}!void {
+    for (raw_args, 0..) |word, i| {
+        if (std.mem.eql(u8, word, "--")) break;
+        if (std.mem.indexOfScalar(u8, word, ' ') != null or !address_mod.holdsLogin(word)) continue;
+        std.debug.print("qpk: argument {d} is an address with a login, which qpk does not take from there\n", .{i});
+        return error.AddressHoldsLogin;
+    }
+    inline for (.{ .qpk_registry_url, .qpk_github_api_url }) |variable| {
+        if (address_mod.holdsLogin(cli_env.cfg.get(variable) orelse "")) {
+            std.debug.print("qpk: {s} is an address with a login, which qpk does not take from there\n", .{qsenv.name(variable)});
+            return error.AddressHoldsLogin;
+        }
+    }
+}
+
 /// `command` becomes the command of the user as soon as it is known.
 fn run(init: std.process.Init, command: *?cli_args.CommandId) !void {
     const gpa = init.gpa;
@@ -5556,6 +5574,7 @@ fn run(init: std.process.Init, command: *?cli_args.CommandId) !void {
     }
 
     const raw_args = arg_list.items;
+    try refuseLogins(raw_args, cli_env);
     if (raw_args.len < 2) {
         cli_args.printGlobalUsage(gpa);
         return;

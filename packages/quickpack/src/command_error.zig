@@ -34,6 +34,12 @@ const rows = [_]Row{
         .tip = "write for example `github:<owner>/<repo>@<version>` or `path:<folder>`",
     },
     .{
+        .names = &.{"AddressHoldsLogin"},
+        .what = "an address holds a login: a user name, a password or a token",
+        .tip = "write the address without it; for git, use ssh or a credential helper of git; for a direct download, " ++
+            "use ~/.config/qpk/logins. If others could see the address, make a new password or token",
+    },
+    .{
         .names = &.{"InvalidName"},
         .what = "a name is not allowed",
         .tip = "use letters, digits, `-`, `_` and `.`",

@@ -18,6 +18,7 @@ const semver = @import("semver.zig");
 const store = @import("store.zig");
 const tools = @import("tools.zig");
 const tree_walk = @import("tree_walk.zig");
+const address = @import("address.zig");
 const trust = @import("trust.zig");
 
 const Allocator = std.mem.Allocator;
@@ -656,7 +657,7 @@ fn isLowerHex64(s: []const u8) bool {
 }
 
 pub fn validateGithubApiBase(base: []const u8) Error!void {
-    if (base.len == 0) return error.InsecureUrl;
+    if (base.len == 0 or address.holdsLogin(base)) return error.InsecureUrl;
     if (std.mem.startsWith(u8, base, "https://")) return;
     if (std.mem.startsWith(u8, base, "http://127.0.0.1:") or
         std.mem.startsWith(u8, base, "http://127.0.0.1/") or

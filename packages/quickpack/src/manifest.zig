@@ -6,6 +6,7 @@ const fsopen = @import("fsopen");
 const backend_catalog = @import("backend_catalog");
 const qsyaml = @import("qsyaml");
 const qpk_build_opts = @import("qpk_build_opts");
+const address = @import("address.zig");
 const command_text = @import("command_text.zig");
 const semver = @import("semver.zig");
 const manifest_schema = @import("manifest_schema.zig");
@@ -2720,6 +2721,24 @@ fn setOptDup(a: Allocator, slot: *?[]u8, value: []const u8) !void {
     slot.* = dup;
 }
 
+/// Refuses `text`, the address of the dependency `name`, if it holds a login. The message does not show it.
+fn refuseLogin(name: ?[]const u8, text: []const u8) error{AddressHoldsLogin}!void {
+    if (!address.holdsLogin(text)) return;
+    if (name) |n| std.debug.print("qpk: the address of dependency '{f}' holds a login, which qpk does not take from there\n", .{ScreenText{ .text = n }});
+    return error.AddressHoldsLogin;
+}
+
+/// The same for every key of a dependency that can hold an address. Call this before any value is split or shown.
+pub fn refuseLoginIn(name: []const u8, entries: *const qsyaml.Map, where: ?*qsyaml.Diagnostic) error{AddressHoldsLogin}!void {
+    for ([_][]const u8{ "source", "repo", "url", "path" }) |key| {
+        const node = entries.get(key) orelse continue;
+        if (node.* == .scalar) refuseLogin(name, node.scalar.text) catch |err| {
+            if (where) |diag| notePlace(diag, entries, key, "");
+            return err;
+        };
+    }
+}
+
 fn parseDepFromMap(
     a: Allocator,
     name: []const u8,
@@ -2733,6 +2752,7 @@ fn parseDepFromMap(
         return error.GitMetadataPath;
     }
     if (!isSafeName(name)) return error.InvalidName;
+    try refuseLoginIn(name, entries, where);
     entries.expectOnly(allowed_keys, where) catch return error.InvalidManifest;
     if (entries.get("target") != null) {
         std.debug.print(
@@ -3021,6 +3041,7 @@ fn parsePinnedFilesMap(a: Allocator, fmap: *const qsyaml.Map, dst: *std.ArrayLis
             .map => |*em| {
                 em.expectOnly(&PINNED_FILE_EXTRA_KEYS, where) catch return error.InvalidManifest;
                 const src_raw = em.getString("source", where) catch return error.InvalidManifest;
+                try refuseLogin(null, src_raw);
                 const sha_raw = em.getString("sha256", where) catch return error.InvalidManifest;
                 const sha_lo = parseLowerSha256(sha_raw) catch return error.InvalidSha256;
                 const src_path_opt = em.getOptionalString("path", where) catch return error.InvalidManifest;
@@ -3341,6 +3362,7 @@ pub fn parseShorthandSpec(
     explicit_name: ?[]const u8,
     explicit_kind: ?DepKind,
 ) !DepSpec {
+    try refuseLogin(explicit_name, spec_in);
     var spec = spec_in;
     var sha_opt: ?[]const u8 = null;
     if (std.mem.indexOf(u8, spec, "#sha256=")) |hash_idx| {
