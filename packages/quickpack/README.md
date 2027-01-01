@@ -104,6 +104,19 @@ Add `//folder` for a package inside a larger repository. Add `@version` for one 
 
 In a project, `qpk add` only downloads. If a package has a build command, run `qpk install` afterwards to build it. Every `backend:` package has one. For [your user](#install-for-your-user), `qpk add` also builds, and asks for the approval as `qpk install` does.
 
+### Registry bans
+
+Before running package builds, qpk checks resolved GitHub dependencies against
+`GET /api/bans` from the configured registry. This request sends no dependency
+names. A rule can block a repository, one package in it, or an exact version.
+For version bans, qpk checks indexed commits and the installed manifest. If
+the package has a version restriction and no readable version, qpk stops.
+
+When offline or the ban service is unavailable, qpk warns and continues.
+A new plain name still needs a registry lookup to find its address. An explicit
+refusal or malformed ban response stops the operation. The check does not
+remove previously installed files or replace signature verification.
+
 ## Commands
 
 | Command | What it does |
