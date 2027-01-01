@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Build of `quickgroup-nax-bf16`, and the one place that makes its modules.
+
+const std = @import("std");
+
+pub const KERNEL_UNITS = @import("units.zig").KERNEL_UNITS;
+
+/// `b` owns the new module. `pkg` is the builder of this package, which finds its files.
+pub fn addGroup(b: *std.Build, pkg: *std.Build, fusion: *std.Build.Module) *std.Build.Module {
+    const group = b.createModule(.{
+        .root_source_file = pkg.path("src/root.zig"),
+        .target = fusion.resolved_target,
+        .optimize = fusion.optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = fusion },
+            .{ .name = "units", .module = b.createModule(.{ .root_source_file = pkg.path("units.zig") }) },
+        },
+    });
+    for (KERNEL_UNITS) |unit| {
+        group.addAnonymousImport(unit, .{ .root_source_file = pkg.path(b.fmt("kernels/{s}", .{unit})) });
+    }
+    return group;
+}
+
+/// The kernel graphs alone, for the generator and for tests.
+pub fn addGraphs(b: *std.Build, pkg: *std.Build, fusion: *std.Build.Module) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = pkg.path("src/graphs.zig"),
+        .target = fusion.resolved_target,
+        .optimize = fusion.optimize,
+        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion }},
+    });
+}
+
+pub fn build(b: *std.Build) void {
+    const args = .{ .target = b.standardTargetOptions(.{}), .optimize = b.standardOptimizeOption(.{}) };
+    const fusion = b.dependency("quickgroup_fusion", args).module("quickgroup_fusion");
+    const group = addGroup(b, b, fusion);
+    b.modules.put(b.allocator, b.dupe("quickgroup_nax_bf16"), group) catch @panic("OOM");
+    b.modules.put(b.allocator, b.dupe("nax_bf16_graphs"), addGraphs(b, b, fusion)) catch @panic("OOM");
+
+    const unit_tests = b.addTest(.{ .name = "quickgroup-nax-bf16-unit-test", .root_module = group });
+    b.step("test", "Run the tests of the group").dependOn(&b.addRunArtifact(unit_tests).step);
+}
