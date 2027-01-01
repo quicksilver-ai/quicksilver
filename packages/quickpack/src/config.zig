@@ -346,8 +346,9 @@ pub fn resolveEffectivePublishConfig(
             var ldata = try loadConfigFile(a, lpath);
             defer ldata.deinit(a);
             if (ldata.signing_key) |sk| {
+                const local_key = try a.dupe(u8, sk);
                 if (eff.signing_key_raw) |old| a.free(old);
-                eff.signing_key_raw = try a.dupe(u8, sk);
+                eff.signing_key_raw = local_key;
                 eff.signing_key_scope = .local;
             }
             if (ldata.sign) |sv| {
@@ -447,6 +448,16 @@ test "error-path: expandTildeAlloc, globalConfigPathAlloc, localConfigPathOption
         }
     }.body, .{ io, home_env, gpath, repo_dir });
     try std.testing.expect(runs >= 4);
+
+    // Both files set a signing key, so the key of the repository replaces the global one.
+    const both_runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, io_arg: std.Io, he: home_env_mod.HomeEnv, rdir: []const u8, env: tools.EnvLookup) !void {
+            var eff = try resolveEffectivePublishConfig(alloc, io_arg, he, rdir, env);
+            defer eff.deinit(alloc);
+            try std.testing.expectEqualStrings("/opt/keys/repo_key", eff.signing_key_raw.?);
+        }
+    }.body, .{ io, home_env, repo_dir, tool_env });
+    try std.testing.expect(both_runs >= 4);
 }
 
 test "qpk config set and unset wait for a command that changes the same file" {
