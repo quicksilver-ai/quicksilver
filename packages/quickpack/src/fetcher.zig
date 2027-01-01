@@ -7995,7 +7995,10 @@ const GraphResolver = struct {
         // Weights can be very large, and the install that follows downloads them.
         if (dep.kind == .weight) {
             if (self.options.look_only) return;
-            if (self.options.request) |request| if (request.ofProject() and !self.weightMayBuild(dep)) return;
+            if (self.options.request) |request| {
+                const is_named = std.mem.eql(u8, request.name, dep.name) or selected(self.update_filter, dep.name);
+                if (self.walk_filter.len == 0 and !is_named and !self.weightMayBuild(dep)) return;
+            }
         }
         if (dep.subdir) |sd| {
             if (!manifest.isSafeSubdir(sd)) return FetchError.InvalidSubdir;
@@ -8123,8 +8126,8 @@ const GraphResolver = struct {
                     // Only the full run knows everyone who uses the package, and so if it is built.
                     const wants_build = self.buildCommandFor(dep, if (kept_m) |*m| m else null) != null;
                     // An approval covers what the same command builds.
-                    const builds = self.options.run_builds or self.options.request != null;
-                    if (builds and kept_entry.built != wants_build) {
+                    const builds = self.options.section_build_mode == .build or self.options.run_builds or self.options.request != null;
+                    if (kept_entry.built != manifest.deriveEntryBuilt(if (builds) .build else .no_build, wants_build, false)) {
                         self.needs_escalation = true;
                         return;
                     }
@@ -8994,11 +8997,16 @@ const GraphResolver = struct {
         }
 
         const builds_now = self.options.enforce_approval and self.options.run_builds;
-        // The first build of a section makes the run cover the whole project, and the one question must name the
-        // builds of all of it. The approval of an update takes the same way: builds on top of the updated
-        // packages get new keys.
-        if (order.items.len > 0 and self.walk_filter.len > 0 and self.options.section_build_mode == .no_build) {
-            if (if (self.options.request != null) self.update_filter.len > 0 else builds_now) return false;
+        // An approval covers the whole project whenever the install does, or it would have other keys.
+        if (self.walk_filter.len > 0 and (builds_now or self.options.request != null)) {
+            // The first build of a section builds the whole project, and the one question must name all of it.
+            if (order.items.len > 0 and self.options.section_build_mode == .no_build) return false;
+            // The named package itself stays as it is, because another one needs it too.
+            if (order.items.len == 0 and self.options.request != null) return false;
+            // A package that stays and is not built yet has no key for the builds that need it.
+            if (self.options.stage_receipt) |rec| for (order.items) |node| for (try needsOf(a, nodes, node)) |i| {
+                if (nodes[i].pending == null and entries[i].built and rec.find(entries[i].kind, entries[i].name) == null) return false;
+            };
         }
         if (self.options.request) |request| {
             for (order.items) |node| {

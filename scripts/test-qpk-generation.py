@@ -741,6 +741,35 @@ def approval_of_an_update_covers_its_builds(p: Project) -> None:
         assert got == want, f"{names}: top was built from {got!r}"
 
 
+def approval_by_name_has_the_key_of_the_install(p: Project) -> None:
+    """Also in a project without builds so far, where the package that `top` needs is not built yet."""
+    repo = Monorepo(p)
+    repo.package("packages/base")
+    repo.package("packages/top", repo.need("packages/base", MID_BUILD.replace("../base/", "")))
+    repo.release("packages/base", "packages/top")
+    repo.depend("packages/base", MID_BUILD.replace("../base/", ""))
+    repo.depend("packages/top", "cat ../base/marker > marker")
+    p.ok("install", "--no-build")
+    p.install_built("base", "top")
+    assert p.file("top", "marker").read_text() == "v1\n"
+    p.ok("verify")
+
+
+def approval_of_the_project_and_weights(p: Project) -> None:
+    """`qpk approve` leaves out weights, which can be very large, but not one that has a build."""
+    entry = f"    source: path\n    path: {p.package('w')}\n"
+    p.deps["weights"]["w"] = entry
+    p.depend("a", BUILD)
+    r = p.run("approve")
+    assert r.returncode == 0 and "qpk: a build" in r.stderr and "[weights] w" not in r.stderr, r.stderr[-600:]
+    p.deps["weights"]["w"] = entry + f'    build: "{BUILD}"\n'
+    p.write()
+    r = p.run("install")
+    assert r.returncode != 0 and "qpk: unapproved build for w" in r.stderr, r.stderr[-600:]
+    p.ok("approve")
+    p.ok("install")
+
+
 def build_with_another_repository(p: Project) -> None:
     """A package from another repository lies in .quickpack/ at the top of the build folder."""
     other = commit_on_github(p, p.package("other"), "other")
@@ -841,6 +870,41 @@ def source_only_is_not_built(p: Project) -> None:
     p.install_built("top")
     assert not p.file("tool", "marker").exists(), "the build stayed without a dependency that wants it"
     p.ok("verify")
+
+
+def source_only_after_add_and_named_update(p: Project) -> None:
+    """`add` and `update <name>` also write into the lock whether a package that stays is built."""
+    def tool_project(name: str) -> tuple[Project, Monorepo]:
+        q = Project(p.root / name, p.qpk)
+        repo = Monorepo(q)
+        repo.package("packages/tool")
+        manifest = repo.dir / "packages/tool/quickpack.yaml"
+        manifest.write_text(manifest.read_text() + "bin:\n  tool: marker\nscripts:\n  build: cp data marker && chmod 755 marker\n")
+        return q, repo
+
+    q, repo = tool_project("add")
+    repo.package("packages/top", repo.need("packages/tool") + "    source_only: true\n")
+    repo.package("packages/user", repo.need("packages/tool"))
+    repo.release("packages/tool", "packages/top", "packages/user")
+    repo.depend("packages/top", "cp ../tool/data marker")
+    q.install_built("top")
+    q.ok("add", "github:acme/mono//packages/user@^0.1.0")
+    r = q.run("install")
+    assert r.returncode != 0 and "qpk: unapproved build for tool" in r.stderr, f"after add: {r.stderr[-600:]}"
+    q.install_built("tool", "top")
+    q.ok("verify")
+
+    q, repo = tool_project("update")
+    repo.package("packages/top", repo.need("packages/tool"))
+    repo.release("packages/tool", "packages/top")
+    repo.depend("packages/top", "cp ../tool/data marker")
+    q.install_built("tool", "top")
+    repo.package("packages/top", repo.need("packages/tool") + "    source_only: true\n", version="0.1.1")
+    repo.release("packages/top", version="0.1.1")
+    q.ok("update", "top")
+    q.install_built("top")
+    assert not q.file("tool", "marker").exists(), "after update: the build stayed, but only the source is used"
+    q.ok("verify")
 
 
 def failed_build_leaves_nothing(p: Project) -> None:
@@ -1495,6 +1559,8 @@ CASES = (
     no_build_before_all_permits,
     changed_dependency_builds_again,
     approval_of_an_update_covers_its_builds,
+    approval_by_name_has_the_key_of_the_install,
+    approval_of_the_project_and_weights,
     build_with_another_repository,
     package_at_the_top_keeps_only_its_files,
     builds_in_a_circle,
@@ -1502,6 +1568,7 @@ CASES = (
     failed_build_leaves_nothing,
     program_from_source,
     source_only_is_not_built,
+    source_only_after_add_and_named_update,
     lock_of_an_older_qpk_stays,
     unusual_lock_of_an_older_qpk_stays,
     rewrite_stays_readable,
