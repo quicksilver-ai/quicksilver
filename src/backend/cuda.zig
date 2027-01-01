@@ -10,6 +10,7 @@ const hal = @import("backend.zig");
 const raw_enc = @import("raw_encoder_vtable");
 const RawEncVt = raw_enc.Table(Error, hal.ReplayCmd, hal.ReplayBind, hal.ReplayPatchTensor);
 const api = @import("cuda_api.zig");
+const Completer = @import("completer.zig").Completer;
 const check = api.check;
 const Error = types.Error;
 const H = *anyopaque;
@@ -117,90 +118,6 @@ fn init(cfg: hal.BackendConfig, info: *hal.DeviceInfo) Error!H {
     return d;
 }
 fn deviceRelease(p: H) void { release(as(Device,p)); }
-
-/// Completes the committed command buffers of one stream, in commit order, on its own thread.
-/// CUDA forbids driver calls inside `cuLaunchHostFunc` callbacks, and the completion handler
-/// releases GPU buffers, so the handler runs here and not in a CUDA callback.
-const Completer = struct {
-    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
-    work: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
-    finished: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
-    head: ?*Command = null,
-    tail: ?*Command = null,
-    stop: bool = false,
-    thread: std.Thread = undefined,
-    worker_id: std.atomic.Value(std.Thread.Id) = .init(0),
-    /// Written and read on the worker only: the worker dropped the last stream reference itself.
-    owns_itself: bool = false,
-
-    fn start() Error!*Completer {
-        const q = try alloc.create(Completer);
-        errdefer alloc.destroy(q);
-        q.* = .{};
-        q.thread = std.Thread.spawn(.{}, run, .{q}) catch
-            return api.fail(error.QueueCreateFailed, "cannot start the CUDA completion thread", .{});
-        return q;
-    }
-    /// The queue is empty here: every queued command holds a reference to the stream.
-    fn shutdown(q: *Completer) void {
-        _ = std.c.pthread_mutex_lock(&q.mu);
-        q.stop = true;
-        _ = std.c.pthread_cond_signal(&q.work);
-        _ = std.c.pthread_mutex_unlock(&q.mu);
-        if (q.onWorker()) {
-            q.owns_itself = true;
-            q.thread.detach();
-        } else {
-            q.thread.join();
-            q.free();
-        }
-    }
-    fn free(q: *Completer) void {
-        _ = std.c.pthread_cond_destroy(&q.finished);
-        _ = std.c.pthread_cond_destroy(&q.work);
-        _ = std.c.pthread_mutex_destroy(&q.mu);
-        alloc.destroy(q);
-    }
-    fn push(q: *Completer, c: *Command) void {
-        _ = std.c.pthread_mutex_lock(&q.mu);
-        defer _ = std.c.pthread_mutex_unlock(&q.mu);
-        if (q.tail) |t| t.next = c else q.head = c;
-        q.tail = c;
-        _ = std.c.pthread_cond_signal(&q.work);
-    }
-    fn pop(q: *Completer) ?*Command {
-        _ = std.c.pthread_mutex_lock(&q.mu);
-        defer _ = std.c.pthread_mutex_unlock(&q.mu);
-        while (q.head == null) {
-            if (q.stop) return null;
-            _ = std.c.pthread_cond_wait(&q.work, &q.mu);
-        }
-        const c = q.head.?;
-        q.head = c.next;
-        if (q.head == null) q.tail = null;
-        return c;
-    }
-    fn markDone(q: *Completer, c: *Command) void {
-        _ = std.c.pthread_mutex_lock(&q.mu);
-        defer _ = std.c.pthread_mutex_unlock(&q.mu);
-        c.done = true;
-        _ = std.c.pthread_cond_broadcast(&q.finished);
-    }
-    /// True inside a completion handler of this stream. Waiting for the stream there would never end.
-    fn onWorker(q: *Completer) bool {
-        return q.worker_id.load(.acquire) == std.Thread.getCurrentId();
-    }
-    fn waitDone(q: *Completer, c: *Command) void {
-        _ = std.c.pthread_mutex_lock(&q.mu);
-        defer _ = std.c.pthread_mutex_unlock(&q.mu);
-        while (!c.done) _ = std.c.pthread_cond_wait(&q.finished, &q.mu);
-    }
-    fn run(q: *Completer) void {
-        q.worker_id.store(std.Thread.getCurrentId(), .release);
-        while (q.pop()) |c| c.complete();
-        if (q.owns_itself) q.free();
-    }
-};
 
 /// Maximum number of captured CUDA Graphs cached per stream before FIFO eviction.
 /// Each cached graph retains every kernel and buffer it references until evicted or the stream
@@ -359,6 +276,8 @@ const Stream = struct {
     refs: Ref = .init(1),
     d: *Device,
     raw: H,
+    /// CUDA forbids driver calls inside `cuLaunchHostFunc` callbacks, and the completion handler
+    /// releases GPU buffers, so the handler runs here and not in a CUDA callback.
     completer: *Completer,
     /// Held by an open `Submission`.
     submit_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
@@ -381,7 +300,9 @@ const Stream = struct {
     }
     fn destroy(s: *Stream) void {
         defer release(s.d);
-        s.completer.shutdown();
+        // The queue is empty here: every queued command holds a reference to the stream.
+        s.completer.stop();
+        s.completer.unref();
         if (s.next_lanes.len > 0) alloc.free(s.next_lanes);
         for (s.graphs.items) |g| release(g);
         s.graphs.deinit(graphAlloc());
@@ -442,7 +363,10 @@ fn streamCreate(p: H) Error!H {
     var raw: H = undefined;
     try check(d.cu.cuStreamCreate(&raw,1),"cuStreamCreate",error.QueueCreateFailed);
     errdefer _ = d.cu.cuStreamDestroy_v2(raw);
-    const completer = try Completer.start();
+    const completer = Completer.start() catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ThreadStartFailed => return api.fail(error.QueueCreateFailed,"cannot start the CUDA completion thread",.{}),
+    };
     retain(d);
     s.* = .{.d=d,.raw=raw,.completer=completer};
     if (comptime builtin.is_test) {
@@ -1214,9 +1138,8 @@ const Command = struct {
     marker: ?H = null,
     /// The completion thread owns the completion from here on.
     queued: bool = false,
-    next: ?*Command = null,
-    /// `done` is guarded by `Completer.mu`; `status` is written before it.
-    done: bool = false,
+    entry: Completer.Entry = .{ .vt = &entry_vt },
+    /// Written before `entry.done`.
     status: c_int = 0,
     /// The CUDA error behind a status other than 0.
     result: c_int = 0,
@@ -1267,12 +1190,28 @@ const Command = struct {
         _ = c.stream.d.cu.cuGetErrorName(c.result,&name);
         return api.fail(error.CommandBufferExecutionFailed,"the GPU did not finish this command buffer: {s} ({d})",.{name orelse "unknown CUDA error",c.result});
     }
-    /// Completion thread only. The handler runs before `done`, so `cmdWait` returns after it.
-    fn complete(c: *Command) void {
+    const entry_vt: Completer.Entry.VTable = .{
+        .awaitGpu = awaitGpu,
+        .complete = complete,
+        .retain = retainEntry,
+        .release = releaseEntry,
+    };
+    fn fromEntry(e: *Completer.Entry) *Command {
+        return @fieldParentPtr("entry",e);
+    }
+    fn retainEntry(e: *Completer.Entry) void { retain(fromEntry(e)); }
+    fn releaseEntry(e: *Completer.Entry) void { release(fromEntry(e)); }
+    /// Completion thread only: `wait` sleeps until `entry.done`.
+    fn awaitGpu(e: *Completer.Entry, _: u64) bool {
+        const c = fromEntry(e);
+        c.result = c.waitMarker();
+        return c.result == 0;
+    }
+    fn complete(e: *Completer.Entry, proven: bool) void {
+        const c = fromEntry(e);
         // After an error CUDA refuses all further work in the context, so it cannot show that the
         // GPU stopped. Report the context as lost; the buffers of this command stay held.
-        c.result = c.waitMarker();
-        if (c.result != 0) {
+        if (!proven) {
             c.status = hal.CMD_STATUS_NOT_TERMINAL;
             c.failed() catch {}; // The handler reads the message on this thread.
         }
@@ -1280,8 +1219,6 @@ const Command = struct {
             for (c.signals.items) |signal| signalCpu(signal.event,signal.value);
         }
         if (c.completed_fn) |f| f(c.completed_ctx,c.status);
-        c.stream.completer.markDone(c);
-        release(c);
     }
 };
 fn cmdBegin(p: H, _: bool) Error!H {
@@ -1766,7 +1703,7 @@ fn commit(p: H) Error!void {
     if (c.failure) |err| return err;
     if (c.submitted) return error.CommandBufferCommitFailed;
     const s = c.stream;
-    if (s.completer.onWorker()) return api.fail(error.CommandBufferCommitFailed,"a completion handler cannot commit on its own stream",.{});
+    if (s.completer.inHandler()) return api.fail(error.CommandBufferCommitFailed,"a completion handler cannot commit on its own stream",.{});
     const sub = s.submit();
     defer sub.end();
     enqueue(c, sub) catch |err| {
@@ -1776,7 +1713,7 @@ fn commit(p: H) Error!void {
     for (c.signals.items) |signal| _ = signal.event.submitted.fetchMax(signal.value,.release);
     c.queued = true;
     retain(c);
-    s.completer.push(c);
+    s.completer.push(&c.entry);
 }
 fn addCompletedHandler(p: H,fn_ptr: hal.CmdCompletedFn,ctx: ?H) Error!void {
     const c = as(Command,p);
@@ -1788,8 +1725,8 @@ fn wait(p: H, _: u64) Error!hal.Timing {
     const c = as(Command,p);
     defer cmdRelease(p);
     if (!c.queued) return c.failure orelse error.CommandBufferExecutionFailed;
-    if (c.stream.completer.onWorker()) return api.fail(error.CommandBufferExecutionFailed,"a completion handler cannot wait on its own stream",.{});
-    c.stream.completer.waitDone(c);
+    if (c.stream.completer.inHandler()) return api.fail(error.CommandBufferExecutionFailed,"a completion handler cannot wait on its own stream",.{});
+    c.stream.completer.waitDone(&c.entry);
     if (c.status != 0) try c.failed();
     return .{};
 }
