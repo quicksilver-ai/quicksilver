@@ -124,7 +124,6 @@ qpk_archive	packages/quickdevice
 qpk_archive	packages/quickpack
 qpk_archive	packages/quickterm
 qpk_archive	scripts/install-qpk.sh
-qpk_archive	scripts/qpk-paths.tsv
 quickdevice_files	LICENSE
 quickdevice_files	THIRD-PARTY-MLX.txt
 quickdevice_files	packages/fsopen
@@ -145,6 +144,7 @@ qsrv_files	packages/quickengine
 qsrv_files	packages/quickformats
 qsrv_files	packages/quickpack/build.zig
 qsrv_files	packages/quickpack/build.zig.zon
+qsrv_files	packages/quickpack/qpk-paths.tsv
 qsrv_files	packages/quickpack/quickpack.yaml
 qsrv_files	packages/quickpack/release-keys.pub
 qsrv_files	packages/quickpack/src/adapter.zig
@@ -173,5 +173,3 @@ qsrv_files	packages/quickserve
 qsrv_files	packages/quickstream
 qsrv_files	packages/quickterm
 qsrv_files	packages/quicktok
-qsrv_files	recipes
-qsrv_files	scripts/qpk-paths.tsv

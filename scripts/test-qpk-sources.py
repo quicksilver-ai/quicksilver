@@ -636,9 +636,9 @@ class Inputs(unittest.TestCase):
             return subprocess.run([qpk, "add", f"github:fixture/monorepo//packages/{name}@^0.1.0"], cwd=self.project,
                                   env=env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
 
-        refused = add("quickformats")
+        refused = add("quickmlx")
         self.assertNotEqual(refused.returncode, 0)
-        self.assertIn("'quickformats' is an internal package", refused.stderr)
+        self.assertIn("'quickmlx' is an internal package", refused.stderr)
         installed = add("quickserve")
         self.assertEqual(installed.returncode, 0, installed.stderr[-800:])
         for name in ("quickserve", "quicktok", "quickformats"):
@@ -649,7 +649,7 @@ class Inputs(unittest.TestCase):
         source = Path(__file__).resolve().parent.parent
         repo = self.project.parent / "monorepo-no-tags"
         repo.mkdir()
-        archive = subprocess.run(["git", "archive", "HEAD", "LICENSE", "THIRD-PARTY-MLX.txt", "recipes", "packages", "scripts/qpk-paths.tsv"], cwd=source, check=True,
+        archive = subprocess.run(["git", "archive", "HEAD", "LICENSE", "THIRD-PARTY-MLX.txt", "packages"], cwd=source, check=True,
                                  capture_output=True).stdout
         subprocess.run(["tar", "-xf", "-", "-C", repo], input=archive, check=True)
         for manifest in repo.glob("packages/**/quickpack.yaml"):
@@ -694,7 +694,7 @@ class Inputs(unittest.TestCase):
         for module in ("lookup", "program"):
             self.assertTrue((packages / f"quickpack/src/{module}.zig").is_file(), module)
         self.assertFalse((packages / "quickpack/src/scanner.zig").exists())
-        self.assertTrue((packages.parent / "recipes").is_dir(), "quickserve embeds ../../recipes")
+        self.assertTrue((packages / "quickserve/recipes").is_dir(), "quickserve embeds its recipes")
 
         # An install cannot run its build, and says how to build it by hand.
         note = "'quickserve' has no build that an install can run"

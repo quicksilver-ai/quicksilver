@@ -1,0 +1,20 @@
+.{
+    .name = .quicktok,
+    .version = "0.1.0",
+    .fingerprint = 0xcd3b9dd2ff9e93ce,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "quickpack.lock",
+        "quickpack.yaml",
+        "THIRD_PARTY_NOTICES.md",
+    },
+    .dependencies = .{
+        .fsopen = .{ .path = "../fsopen" },
+        .qsgate = .{ .path = "../qsgate" },
+        .qsyaml = .{ .path = "../qsyaml" },
+        .quickformats = .{ .path = "../quickformats" },
+    },
+}

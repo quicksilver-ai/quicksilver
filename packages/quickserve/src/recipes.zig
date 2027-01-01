@@ -38,7 +38,7 @@ const builtin_recipe_buffers: [builtin_recipes_embed.entries.len]qd.RecipeBuffer
     break :blk arr;
 };
 
-/// Build-time embedded schema-2 serving recipes from Quicksilver's top-level `recipes/<backend>/`.
+/// Build-time embedded schema-2 serving recipes from `recipes/<backend>/` of this package.
 pub fn builtinRecipeBuffers() []const qd.RecipeBuffer {
     return &builtin_recipe_buffers;
 }

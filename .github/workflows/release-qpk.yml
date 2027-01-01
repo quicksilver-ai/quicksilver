@@ -20,7 +20,7 @@ name: Release Quickpack
       - 'packages/quickterm/**'
       - 'packages/quickserve/**'
       - 'packages/quicktok/**'
-      - 'scripts/qpk-paths.tsv'
+      - 'packages/quickpack/qpk-paths.tsv'
       - 'scripts/*qpk*'
       - 'scripts/*qsrv*'
       - 'scripts/test-adapters.sh'

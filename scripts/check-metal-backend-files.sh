@@ -2,10 +2,10 @@
 # Copyright 2026 Quicksilver AI
 # SPDX-License-Identifier: Apache-2.0
 #
-# Single-owner check for scripts/qpk-paths.tsv (#1114, #787):
+# Single-owner check for packages/quickpack/qpk-paths.tsv (#1114, #787):
 # 1. Regenerates the <backend>_files / qpk_packages / qpk_archive lists from the live build graph
-#    and build.zig.zon closures and fails closed on any byte diff vs scripts/qpk-paths.tsv.
-# 2. Verifies .github/workflows/release-qpk.yml on.push.paths matches scripts/qpk-paths.tsv.
+#    and build.zig.zon closures and fails closed on any byte diff vs packages/quickpack/qpk-paths.tsv.
+# 2. Verifies .github/workflows/release-qpk.yml on.push.paths matches packages/quickpack/qpk-paths.tsv.
 # 3. Stages ONLY each backend's *_files subset (+ root LICENSE) into a clean temporary directory
 #    and configures it with real target flags to prove build.zig top-level imports and eager
 #    .zon deps resolve.
@@ -16,13 +16,13 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 source "$root/scripts/ci/test-lib.sh"
 
 ZIG="${ZIG:-zig}"
-paths_tsv="$root/scripts/qpk-paths.tsv"
+paths_tsv="$root/packages/quickpack/qpk-paths.tsv"
 [[ -f "$paths_tsv" ]] || { echo "check-metal-backend-files: missing $paths_tsv" >&2; exit 1; }
 
-# 1. Regenerate and diff against scripts/qpk-paths.tsv (error message names exact regen command).
+# 1. Regenerate and diff against packages/quickpack/qpk-paths.tsv (error message names exact regen command).
 (cd "$root" && "$ZIG" build qpk-paths-check -Dtarget=aarch64-macos -Dprecompile-metal=true -Doptimize=ReleaseFast)
 
-# 2. Verify release-qpk.yml on.push.paths matches scripts/qpk-paths.tsv.
+# 2. Verify release-qpk.yml on.push.paths matches packages/quickpack/qpk-paths.tsv.
 "$root/scripts/qpk-source-archive.sh" --check-workflow
 
 # 3. Stage ONLY each backend's *_files subset (+ LICENSE) into a clean directory and configure

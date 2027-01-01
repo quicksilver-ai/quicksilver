@@ -1500,9 +1500,9 @@ fn verifyOdbPathPresentInArchive(
     try required.verifyPresent(a, archive_root_fd, archive_label);
 }
 
-/// If `scripts/qpk-paths.tsv` exists at the tagged commit and lists `pkg_rel` under
+/// If `packages/quickpack/qpk-paths.tsv` exists at the tagged commit and lists `pkg_rel` under
 /// `qpk_packages`, verifies that EVERY `qpk_archive` path (file or full directory tree)
-/// from `scripts/qpk-paths.tsv` is present in `archive_root_fd`.
+/// from `packages/quickpack/qpk-paths.tsv` is present in `archive_root_fd`.
 fn verifyQpkPathsClosurePresentInArchive(
     a: Allocator,
     odb_root_fd: fsopen.Fd,
@@ -1510,7 +1510,7 @@ fn verifyQpkPathsClosurePresentInArchive(
     pkg_rel: []const u8,
     gitlinks: []const []const u8,
 ) Error!void {
-    const tsv_bytes = (fsopen.readOptional(a, odb_root_fd, "scripts/qpk-paths.tsv", .{
+    const tsv_bytes = (fsopen.readOptional(a, odb_root_fd, manifest.QPK_PATHS_FILE, .{
         .source = .project,
         .max_bytes = 1024 * 1024,
     }) catch |err| return mapFsErr(err)) orelse return;
@@ -1525,13 +1525,13 @@ fn verifyQpkPathsClosurePresentInArchive(
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0 or line[0] == '#') continue;
         const tab = std.mem.indexOfScalar(u8, line, '\t') orelse {
-            std.debug.print("qpk publish: malformed row in scripts/qpk-paths.tsv: '{s}'\n", .{line});
+            std.debug.print("qpk publish: malformed row in packages/quickpack/qpk-paths.tsv: '{s}'\n", .{line});
             return error.InvalidAsset;
         };
         const sec = line[0..tab];
         const rel = line[tab + 1 ..];
         if (rel.len == 0 or std.mem.indexOfScalar(u8, rel, '\t') != null) {
-            std.debug.print("qpk publish: malformed row in scripts/qpk-paths.tsv: '{s}'\n", .{line});
+            std.debug.print("qpk publish: malformed row in packages/quickpack/qpk-paths.tsv: '{s}'\n", .{line});
             return error.InvalidAsset;
         }
         if (std.mem.eql(u8, sec, "qpk_packages")) {
@@ -1539,7 +1539,7 @@ fn verifyQpkPathsClosurePresentInArchive(
         } else if (std.mem.eql(u8, sec, "qpk_archive")) {
             try archive_entries.append(a, rel);
         } else if (!manifest.isKnownQpkPathsSection(sec)) {
-            std.debug.print("qpk publish: unknown section '{s}' in scripts/qpk-paths.tsv\n", .{sec});
+            std.debug.print("qpk publish: unknown section '{s}' in packages/quickpack/qpk-paths.tsv\n", .{sec});
             return error.InvalidAsset;
         }
     }
@@ -1720,7 +1720,7 @@ pub fn buildAndVerifyAutoSourceArchive(
 ///    and owner exec mode (and no setuid/setgid bits).
 /// 3. Checks every file of `pkg_rel`, every `../` sibling directory referenced by `build.zig` /
 ///    `build.zig.zon`, and (for `qpk_packages`) every `qpk_archive` closure entry from
-///    `scripts/qpk-paths.tsv` is present in the archive. A committed symlink or gitlink there is refused.
+///    `packages/quickpack/qpk-paths.tsv` is present in the archive. A committed symlink or gitlink there is refused.
 /// 4. Checks `<pkg_rel>/quickpack.yaml` in the archive matches `pkg_name`, `pkg_version`, and `expected_tag`.
 /// 5. Runs `publish_gate.validateStandaloneArchiveCollectRefs` (root `LICENSE` present; every `../`
 ///    in every `build.zig` / `build.zig.zon` resolves inside the archive and exists there).
@@ -1857,7 +1857,7 @@ fn verifySuppliedSourceArchiveWithLimits(
     }
 
     // 4. Standalone check moved onto the unpacked archive (root LICENSE + all ../ inside archive),
-    //    and every referenced ../ sibling plus any scripts/qpk-paths.tsv closure entry must be
+    //    and every referenced ../ sibling plus any packages/quickpack/qpk-paths.tsv closure entry must be
     //    complete against the tagged commit ODB tree.
     var ref_paths: std.ArrayListUnmanaged([]u8) = .empty;
     defer {
@@ -3515,10 +3515,10 @@ test "verifySuppliedSourceArchive accepts valid closure and rejects manifest mis
         ),
     );
 
-    // Unknown section in scripts/qpk-paths.tsv fails closed with error.InvalidAsset.
-    try tmp.dir.createDirPath(io, "odb/scripts");
+    // Unknown section in packages/quickpack/qpk-paths.tsv fails closed with error.InvalidAsset.
+    try tmp.dir.createDirPath(io, "odb/packages/quickpack");
     try tmp.dir.writeFile(io, .{
-        .sub_path = "odb/scripts/qpk-paths.tsv",
+        .sub_path = "odb/packages/quickpack/qpk-paths.tsv",
         .data = "qpk_packages\tpackages/demo\nbogus_section\tLICENSE\n",
     });
     var odb_d = try openTypedDir(a, odb_abs, false);
@@ -3530,7 +3530,7 @@ test "verifySuppliedSourceArchive accepts valid closure and rejects manifest mis
         verifyQpkPathsClosurePresentInArchive(a, odb_d.fd, ok_d.fd, "packages/demo", &.{}),
     );
     // Every section of this repository's own table is known.
-    try tmp.dir.writeFile(io, .{ .sub_path = "odb/scripts/qpk-paths.tsv", .data = @embedFile("qpk_paths_tsv") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "odb/packages/quickpack/qpk-paths.tsv", .data = @embedFile("qpk_paths_tsv") });
     try verifyQpkPathsClosurePresentInArchive(a, odb_d.fd, ok_d.fd, "packages/demo", &.{});
 
     // Directory inheriting setgid (common under Linux setgid TMPDIR) is allowed in post-extract comparison.
@@ -3555,14 +3555,14 @@ test "verifySuppliedSourceArchive compares a package that has its own list with 
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_][]const u8{ "odb/packages/demo", "odb/packages/near/src", "odb/scripts" }) |dir| try tmp.dir.createDirPath(io, dir);
+    for ([_][]const u8{ "odb/packages/demo", "odb/packages/near/src", "odb/packages/quickpack" }) |dir| try tmp.dir.createDirPath(io, dir);
     for ([_][2][]const u8{
         .{ "odb/LICENSE", "Apache-2.0\n" },
         .{ "odb/packages/demo/quickpack.yaml", "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\n" },
         .{ "odb/packages/demo/build.zig", "pub const near = \"../near/src/used.zig\";\npub const dir = \"../near\";\n" },
         .{ "odb/packages/near/src/used.zig", "pub const used = 1;\n" },
         .{ "odb/packages/near/src/unused.zig", "pub const unused = 1;\n" },
-        .{ "odb/scripts/qpk-paths.tsv", "qsrv_files\tLICENSE\nqsrv_files\tpackages/demo\nqsrv_files\tpackages/near/src/used.zig\n" },
+        .{ "odb/packages/quickpack/qpk-paths.tsv", "qsrv_files\tLICENSE\nqsrv_files\tpackages/demo\nqsrv_files\tpackages/near/src/used.zig\n" },
     }) |file| try tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(root);

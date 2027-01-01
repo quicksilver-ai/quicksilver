@@ -86,7 +86,8 @@ diff "$work/pins-before" "$work/pins-after"
 echo "PASS 4: qpk builds the library, and the lock pins the same source"
 
 # A later commit needs one more package and has lost one of the old paths. The project still has the
-# list of the first commit in quickpack.yaml; the list in the new commit counts.
+# list of the first commit in quickpack.yaml; the list in the new commit counts. The table lies in scripts/,
+# as in the commits up to qpk 0.7.2. test-qpk-backend-list.sh has its current place.
 mkdir "$source_repo/scripts"
 {
   printf 'section_of_a_newer_qpk\tpackages/unknown\n'

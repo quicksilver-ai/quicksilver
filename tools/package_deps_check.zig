@@ -66,14 +66,10 @@ pub const OutsideRead = struct {
     path: []const u8,
 };
 
-/// Known outside reads. Each package here declares other neighbours, so nobody takes it for one that builds alone. Declare a new
-/// neighbour and use it with `b.dependency`; do not add it here. A stale row fails.
+/// Known outside reads. A neighbour does not belong here: declare it and use it with `b.dependency`. A stale row fails.
 pub const OUTSIDE_READS = [_]OutsideRead{
-    .{ .build_rel = "packages/quickpack/build.zig", .path = "../../scripts/qpk-paths.tsv" },
-    .{ .build_rel = "packages/quickserve/build.zig", .path = "../../recipes" },
-    .{ .build_rel = "packages/quickserve/build.zig", .path = "../quickengine/src/root.zig" },
-    .{ .build_rel = "packages/quickserve/build.zig", .path = "../quickformats/src/root.zig" },
-    .{ .build_rel = "packages/quickserve/build.zig", .path = "../quickstream/src/root.zig" },
+    // Source of another repository without a `build.zig`. `quickpack.yaml` names it, and qpk puts it there.
+    .{ .build_rel = "packages/quicktok/build.zig", .path = "../../.quickpack/libs/mlx_serve_text" },
 };
 
 /// A5 (#1644): the folders below the core, the only ones outside `src/` that a file in `src/` may import. Outside its tests, each imports

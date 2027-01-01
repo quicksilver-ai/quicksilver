@@ -2926,7 +2926,7 @@ fn validatePublishPackage(
     const closure_entry = if (origin_slug) |s| short_names.closureEntryAt(s, pkg_rel) else null;
     // The automatic archive holds one package folder, not the files that an installation gets.
     if (closure_entry) |entry| if (source_archive_path == null) {
-        std.debug.print("qpk publish: {s}: use --source-archive with the files of '{s}' in scripts/qpk-paths.tsv\n", .{ m.name, entry.closure_section.? });
+        std.debug.print("qpk publish: {s}: use --source-archive with the files of '{s}' in packages/quickpack/qpk-paths.tsv\n", .{ m.name, entry.closure_section.? });
         return error.NotStandalone;
     };
 

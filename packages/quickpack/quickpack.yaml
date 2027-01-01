@@ -10,7 +10,7 @@ licenses:
   waive:
     - package: quickpack
       path: build.zig
-      sha256: "94735910b454b8c681f01f79204be9b29d1d3dd569c4e4b62f2b23068511b7bb"
+      sha256: "ab89bbbf78ef48cc98523e7f52a0d3b844de94d95d219b865331c575e41f119d"
       reason: "umbrella header SPDX generator string literal (1 line(s))"
     - package: quickpack
       path: packages/quickpack/src/git_meta_tests.zig
@@ -22,7 +22,7 @@ licenses:
       reason: "negative SPDX license-gate test fixtures (1 line(s))"
     - package: quickpack
       path: packages/quickpack/src/tests.zig
-      sha256: "3c33643a3635cf430281ab84d6ccdbf4f1b2c2886183bccbb56400dc894dbda5"
+      sha256: "2d2336fcfd73b5e8a3cb150a9afd66738cfe1109783c43eeef956665a121aba5"
       reason: "negative SPDX license-gate test fixtures (16 line(s))"
 
 security:
@@ -52,7 +52,7 @@ security:
       sha256: "c0cc543c1f4b98bc95e3cb45d099eafb2ebe904df6c369d3b9c67d482c37c2ce"
       reason: "self-hosted scanner rules/docs/negative test fixtures (4 text finding(s))"
     - path: packages/quickpack/src/tests.zig
-      sha256: "3c33643a3635cf430281ab84d6ccdbf4f1b2c2886183bccbb56400dc894dbda5"
+      sha256: "2d2336fcfd73b5e8a3cb150a9afd66738cfe1109783c43eeef956665a121aba5"
       reason: "self-hosted scanner rules/docs/negative test fixtures (10 text finding(s))"
     - path: scripts/install-qpk.sh
       sha256: "e3b98815118a5747cffb86b743e2cd1bd21466f1c2dcbb658569a635bdf700ad"
@@ -65,6 +65,30 @@ scripts:
   test: zig build test
 
 libs:
+  fsopen:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/fsopen
+    version: "^0.1.0"
+    source_only: true
+  qsenv:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/qsenv
+    version: "^0.1.0"
+    source_only: true
+  qsgate:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/qsgate
+    version: "^0.1.0"
+    source_only: true
+  qsyaml:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/qsyaml
+    version: "^0.1.0"
+    source_only: true
   quickdevice:
     source: github
     repo: quicksilver-ai/quicksilver

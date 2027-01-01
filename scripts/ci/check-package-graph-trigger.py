@@ -9,7 +9,7 @@ Triggers E1-E4 when ANY of the following holds:
      - `**/build.zig.zon` (or root `build.zig.zon`)
      - `**/.paths` (or root `.paths`)
      - `scripts/qpk-source-archive.sh`
-     - `scripts/qpk-paths.tsv`
+     - `packages/quickpack/qpk-paths.tsv`
      - `scripts/install-qpk.sh`
      - `scripts/check-package-graph.sh`
      - `scripts/test-consumer-fixture.sh`
@@ -43,7 +43,7 @@ EXACT_FILES = {
     "build.zig.zon",
     ".paths",
     "scripts/qpk-source-archive.sh",
-    "scripts/qpk-paths.tsv",
+    "packages/quickpack/qpk-paths.tsv",
     "scripts/install-qpk.sh",
     "scripts/check-package-graph.sh",
     "scripts/test-consumer-fixture.sh",

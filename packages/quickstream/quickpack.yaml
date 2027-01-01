@@ -1,7 +1,6 @@
 package:
   name: quickstream
   version: 0.1.0
-  publish: false
   kind: lib
   license: Apache-2.0
   description: "Weight Streaming, Host DMA Staging Transfer Ring & Lock-Free Token/SSE Output Streaming for Quicksilver"
@@ -9,3 +8,11 @@ package:
 scripts:
   build: zig build -Doptimize=ReleaseFast
   test: zig build test
+
+libs:
+  fsopen:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/fsopen
+    version: "^0.1.0"
+    source_only: true

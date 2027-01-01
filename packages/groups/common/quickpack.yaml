@@ -16,3 +16,10 @@ endpoints:
 
 scripts:
   test: zig build test
+
+libs:
+  qsyaml:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/qsyaml
+    version: "^0.1.0"

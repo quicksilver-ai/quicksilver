@@ -2942,7 +2942,7 @@ fn noteDroppedFiles(dep: *const manifest.DepSpec, own: []const []u8) void {
         for (list.compiled) |known| if (std.mem.eql(u8, known, path)) continue :next;
         std.debug.print(
             "qpk: {s}: '{s}' under files: is not installed; the commit has its own list of paths ({s})\n",
-            .{ dep.name, path, manifest.QPK_PATHS_FILE },
+            .{ dep.name, path, std.fs.path.basename(manifest.QPK_PATHS_FILE) },
         );
     }
 }
@@ -4555,13 +4555,19 @@ fn stageSelection(
     defer listing.deinit(a);
     var names_res = try tools.run(a, io, .git_untrusted_meta, .{ .git_dir = stage_dir, .git_args = &.{ "ls-tree", "-z", "--name-only", "HEAD" }, .ceiling_dir = ceil, .env_lookup = tool_env });
     defer names_res.deinit(a);
+    var table: ?[]const u8 = null;
     const own_files: ?[][]u8 = if (selection.own_list) |own| blk: {
+        for (manifest.QPK_PATHS_PLACES) |place| {
+            var found = try tools.run(a, io, .git_untrusted_meta, .{ .git_dir = stage_dir, .git_args = &.{ "ls-tree", "-z", "--name-only", "HEAD", "--", place }, .ceiling_dir = ceil, .env_lookup = tool_env });
+            defer found.deinit(a);
+            if (found.stdout.len == 0) continue;
+            table = place;
+            break;
+        }
         // The table goes into the staging folder only; the install copies the listed paths.
-        var found = try tools.run(a, io, .git_untrusted_meta, .{ .git_dir = stage_dir, .git_args = &.{ "ls-tree", "-z", "--name-only", "HEAD", "--", manifest.QPK_PATHS_FILE }, .ceiling_dir = ceil, .env_lookup = tool_env });
-        defer found.deinit(a);
-        if (found.stdout.len == 0) break :blk null;
-        try fetchContent(a, io, stage_dir, ceil, address, listing.stdout, &.{manifest.QPK_PATHS_FILE}, tool_env);
-        try tools.runVoid(a, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "--literal-pathspecs", "checkout", "HEAD", "--", manifest.QPK_PATHS_FILE }, .no_download = true, .ceiling_dir = ceil, .env_lookup = tool_env });
+        const place = table orelse break :blk null;
+        try fetchContent(a, io, stage_dir, ceil, address, listing.stdout, &.{place}, tool_env);
+        try tools.runVoid(a, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "--literal-pathspecs", "checkout", "HEAD", "--", place }, .no_download = true, .ceiling_dir = ceil, .env_lookup = tool_env });
         break :blk try commitFileListAlloc(a, stage_dir, own.section, own.required);
     } else null;
     errdefer if (own_files) |list| manifest.freePathList(a, list);
@@ -4575,7 +4581,7 @@ fn stageSelection(
     }
     try fetchContent(a, io, stage_dir, ceil, address, listing.stdout, args.items[4..], tool_env);
     try tools.runVoid(a, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = args.items, .no_download = true, .ceiling_dir = ceil, .env_lookup = tool_env });
-    if (selection.own_list != null) try args.append(a, manifest.QPK_PATHS_FILE);
+    if (table) |place| try args.append(a, place);
     try checkCheckout(a, io, stage_dir, ceil, args.items[4..], "", tool_env);
     if (own_files) |list| {
         const own = selection.own_list.?;
@@ -4604,7 +4610,7 @@ fn requireListedPackage(
         defer found.deinit();
         if (std.mem.eql(u8, found.name, name)) return;
     }
-    std.debug.print("qpk: {s} in the fetched commit: section '{s}' has no folder whose quickpack.yaml names '{s}'\n", .{ manifest.QPK_PATHS_FILE, section, name });
+    std.debug.print("qpk: {s} in the fetched commit: section '{s}' has no folder whose quickpack.yaml names '{s}'\n", .{ std.fs.path.basename(manifest.QPK_PATHS_FILE), section, name });
     return FetchError.InvalidSubdir;
 }
 
@@ -4658,27 +4664,30 @@ fn checkCheckout(
 pub fn commitFileListAlloc(a: Allocator, stage_dir: []const u8, section: []const u8, required: []const []const u8) FetchError!?[][]u8 {
     var dir = store.Dir.openPath(a, stage_dir) catch |err| return hashMapErr(err);
     defer dir.close();
-    const text = (fsopen.readOptional(a, dir.fd, manifest.QPK_PATHS_FILE, .{
-        .source = .project,
-        .max_bytes = 4 * 1024 * 1024,
-    }) catch |err| return hashMapFsErr(err)) orelse return null;
+    const table, const text = for (manifest.QPK_PATHS_PLACES) |place| {
+        const bytes = (fsopen.readOptional(a, dir.fd, place, .{
+            .source = .project,
+            .max_bytes = 4 * 1024 * 1024,
+        }) catch |err| return hashMapFsErr(err)) orelse continue;
+        break .{ place, bytes };
+    } else return null;
     defer a.free(text);
     const list = (manifest.sectionPathsAlloc(a, text, section) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
         error.InvalidQpkPaths => {
-            std.debug.print("qpk: {s} in the fetched commit: section '{s}' is not valid\n", .{ manifest.QPK_PATHS_FILE, section });
+            std.debug.print("qpk: {s} in the fetched commit: section '{s}' is not valid\n", .{ table, section });
             return FetchError.InvalidSubdir;
         },
     }) orelse return null;
     errdefer manifest.freePathList(a, list);
     if (firstBadPath(list)) |bad| {
         const reason = if (bad.err == FetchError.PathEscape) "has an unsafe path" else "lists a path twice, or inside another one:";
-        std.debug.print("qpk: {s} in the fetched commit: section '{s}' {s} '{f}'\n", .{ manifest.QPK_PATHS_FILE, section, reason, manifest.ScreenText{ .text = bad.path } });
+        std.debug.print("qpk: {s} in the fetched commit: section '{s}' {s} '{f}'\n", .{ table, section, reason,manifest.ScreenText{ .text = bad.path } });
         return bad.err;
     }
     for (required) |path| {
         if (fileListHolds(list, path)) continue;
-        std.debug.print("qpk: {s} in the fetched commit: section '{s}' does not list '{s}'\n", .{ manifest.QPK_PATHS_FILE, section, path });
+        std.debug.print("qpk: {s} in the fetched commit: section '{s}' does not list '{s}'\n", .{ table, section, path });
         return FetchError.InvalidSubdir;
     }
     return list;
@@ -12685,9 +12694,19 @@ test "error-path: commitFileListAlloc, checkFileList" {
     const stage = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     defer gpa.free(stage);
     try std.testing.expect((try commitFileListAlloc(gpa, stage, "demo_files", &.{"packages/demo"})) == null);
+    // An older commit has the table in its former place only.
     try tmp.dir.createDirPath(io, "scripts");
-    try tmp.dir.writeFile(io, .{ .sub_path = manifest.QPK_PATHS_FILE, .data = "demo_files\tLICENSE\ndemo_files\tpackages/demo\n" ++
+    try tmp.dir.writeFile(io, .{ .sub_path = "scripts/qpk-paths.tsv", .data = "demo_files\tpackages/demo\n" });
+    {
+        const old = (try commitFileListAlloc(gpa, stage, "demo_files", &.{"packages/demo"})).?;
+        defer manifest.freePathList(gpa, old);
+        try std.testing.expectEqual(@as(usize, 1), old.len);
+    }
+    // The current place counts before the former one, also when it has no such section.
+    try tmp.dir.createDirPath(io, "packages/quickpack");
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/quickpack/qpk-paths.tsv", .data = "demo_files\tLICENSE\ndemo_files\tpackages/demo\n" ++
         "unsafe_files\t../x\ntwice_files\tpackages\ntwice_files\tpackages/demo\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "scripts/qpk-paths.tsv", .data = "no_files\tpackages/demo\ndemo_files\tpackages/demo\n" });
 
     const runs = try qsgate.run(struct {
         fn body(a: Allocator, dir: []const u8) !void {
