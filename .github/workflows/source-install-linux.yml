@@ -9,6 +9,10 @@ on:
       packages_ref:
         description: Commit or branch with the packages
         default: feat/library-packages
+      without_word_scan:
+        description: Early look only, for a qpk without the change of batch 102, which refuses its own source. Found words refuse nothing.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -44,6 +48,13 @@ jobs:
           bash scripts/ci/fetch-pinned.sh zig "$RUNNER_TEMP/zig.tar.xz"
           tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Early look only, found words refuse nothing
+        if: matrix.packages == 'branch' && inputs.without_word_scan
+        run: |
+          file=qpk-source/packages/quickpack/src/fetcher.zig
+          [ "$(grep -c '^    if (rep.high_count > 0) {' "$file")" = 1 ]
+          sed -i 's/^    if (rep.high_count > 0) {/    if (false and rep.high_count > 0) {/' "$file"
+          git -C qpk-source diff
       - name: Install from source in an empty home folder
         env:
           PACKAGES: ${{ matrix.packages }}
