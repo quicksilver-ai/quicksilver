@@ -1403,3 +1403,241 @@ test "gpu: rdna_qwen4_aux (#389) QSA llama.cpp RoPE parity at small and large po
 
     try case.finish();
 }
+
+test "gpu: rdna_qwen4_aux (#389) DFlash2 MLX RoPE parity at small and large positions" {
+    const allocator = std.testing.allocator;
+    const ref = @import("quickgroup_fusion").rdna_qwen4_aux_ref;
+    const msl = ref.standalone_msl.RDNA_QWEN4_AUX_MSL;
+
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+
+    const pso_df_rope = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+        .fn_name_z = "qs_fusion_df_qk_norm_rope_f32",
+        .msl_source = msl,
+        .math_mode = .precise,
+    });
+
+    // Live MLX 0.33.0 reference kernels (`rmsbfloat16` -> `rope_bfloat16`) on the same GPU
+    // so parity is anchored against stock MLX, never against our own CPU reference alone.
+    var rope_fc: qs.FnConstants = .none;
+    try rope_fc.putBool(1, true); // forward
+    try rope_fc.putBool(2, false); // traditional
+    try rope_fc.putBool(3, false); // hs_transpose
+    const pso_mlx_rms = try catalog.precompiled_catalog.compileUnitFc(
+        &ctx.pipelines,
+        ctx.dev,
+        .msl,
+        catalog.metal_units.get(.kg_ops_rms_norm_mlx).source,
+        "rmsbfloat16",
+        .mlx_stock,
+        &.none,
+    );
+    const pso_mlx_rope = try catalog.precompiled_catalog.compileUnitFc(
+        &ctx.pipelines,
+        ctx.dev,
+        .msl,
+        catalog.metal_units.get(.kg_ops_rope_mlx).source,
+        "rope_bfloat16",
+        .mlx_stock,
+        &rope_fc,
+    );
+
+    const B: u32 = 8;
+    const D: u32 = 128;
+    const HQ: u32 = 16;
+    const HKV: u32 = 2;
+    const eps: f32 = 1.0e-6;
+    const log2_theta: f32 = @log2(ref.QSA_ROPE_THETA);
+
+    var prng = std.Random.DefaultPrng.init(0xdf20_0389_5153);
+    const rng = prng.random();
+
+    var q_norm_bf: [D]u16 = undefined;
+    var k_norm_bf: [D]u16 = undefined;
+    var q_norm_f32: [D]f32 = undefined;
+    var k_norm_f32: [D]f32 = undefined;
+    for (0..D) |i| {
+        q_norm_bf[i] = ref.auxF32ToBf16Rne(0.25 + 1.75 * rng.float(f32));
+        k_norm_bf[i] = ref.auxF32ToBf16Rne(0.25 + 1.75 * rng.float(f32));
+        q_norm_f32[i] = ref.auxBf16ToF32(q_norm_bf[i]);
+        k_norm_f32[i] = ref.auxBf16ToF32(k_norm_bf[i]);
+    }
+
+    const q_in_f32 = try allocator.alloc(f32, B * HQ * D);
+    defer allocator.free(q_in_f32);
+    const k_in_f32 = try allocator.alloc(f32, B * HKV * D);
+    defer allocator.free(k_in_f32);
+    const v_in_f32 = try allocator.alloc(f32, B * HKV * D);
+    defer allocator.free(v_in_f32);
+    // MLX expects [heads, B, D] BF16 layout for `rmsbfloat16` + `rope_bfloat16`.
+    const q_mlx_in = try allocator.alloc(u16, HQ * B * D);
+    defer allocator.free(q_mlx_in);
+    const k_mlx_in = try allocator.alloc(u16, HKV * B * D);
+    defer allocator.free(k_mlx_in);
+
+    for (0..B) |t| {
+        for (0..HQ) |h| {
+            for (0..D) |i| {
+                const bf = ref.auxF32ToBf16Rne(-4.0 + 8.0 * rng.float(f32));
+                q_in_f32[(t * HQ + h) * D + i] = ref.auxBf16ToF32(bf);
+                q_mlx_in[(h * B + t) * D + i] = bf;
+            }
+        }
+        for (0..HKV) |h| {
+            for (0..D) |i| {
+                const bf = ref.auxF32ToBf16Rne(-4.0 + 8.0 * rng.float(f32));
+                k_in_f32[(t * HKV + h) * D + i] = ref.auxBf16ToF32(bf);
+                k_mlx_in[(h * B + t) * D + i] = bf;
+                v_in_f32[(t * HKV + h) * D + i] = -1.0 + 2.0 * rng.float(f32);
+            }
+        }
+    }
+
+    const zeros_ring = try allocator.alloc(f32, 2048 * HKV * D);
+    defer allocator.free(zeros_ring);
+    @memset(zeros_ring, 0.0);
+
+    const tt = qs.op_contract.mintTestTicket();
+    for ([_]u32{ 0, 17, 1023, 17_720, 131_072, 262_000, 1_048_576 }) |pos0| {
+        var case = try test_operands.Case.init(&ctx, allocator, .{ .seed = 0xdf20_0389 +% pos0 });
+        defer case.deinit();
+        const op_q0 = try case.inout("q0", .float32, &.{B * HQ * D}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = q_in_f32 } });
+        const op_k0 = try case.inout("k0", .float32, &.{B * HKV * D}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = k_in_f32 } });
+        const op_q1 = try case.input("q1", .float32, &.{B * HQ * D}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = q_in_f32 } });
+        const op_k1 = try case.input("k1", .float32, &.{B * HKV * D}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = k_in_f32 } });
+        const op_v = try case.input("v", .float32, &.{B * HKV * D}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = v_in_f32 } });
+        const op_kr = try case.inout("kr", .float32, &.{@intCast(zeros_ring.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = zeros_ring } });
+        const op_vr = try case.inout("vr", .float32, &.{@intCast(zeros_ring.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = zeros_ring } });
+        const op_qn = try case.input("qn", .float32, &.{D}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &q_norm_f32 } });
+        const op_kn = try case.input("kn", .float32, &.{D}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &k_norm_f32 } });
+
+        const op_mq_in = try case.input("mq_in", .bfloat16, &.{ HQ, B, D }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = q_mlx_in } });
+        const op_mk_in = try case.input("mk_in", .bfloat16, &.{ HKV, B, D }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = k_mlx_in } });
+        const op_mq_w = try case.input("mq_w", .bfloat16, &.{D}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &q_norm_bf } });
+        const op_mk_w = try case.input("mk_w", .bfloat16, &.{D}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &k_norm_bf } });
+        const op_mq_norm = try case.output("mq_norm", .bfloat16, &.{ HQ, B, D }, .{ .layout = .packed_no_contract });
+        const op_mk_norm = try case.output("mk_norm", .bfloat16, &.{ HKV, B, D }, .{ .layout = .packed_no_contract });
+        const op_mq_out = try case.output("mq_out", .bfloat16, &.{ HQ, B, D }, .{ .layout = .packed_no_contract });
+        const op_mk_out = try case.output("mk_out", .bfloat16, &.{ HKV, B, D }, .{ .layout = .packed_no_contract });
+
+        const pm0: ref.DfQkNormRopeParams = .{ .B = B, .pos0 = pos0, .mode = 0, .rope_theta = ref.QSA_ROPE_THETA, .eps = eps };
+        const pm1: ref.DfQkNormRopeParams = .{ .B = B, .pos0 = pos0, .mode = 1, .rope_theta = ref.QSA_ROPE_THETA, .eps = eps };
+        const offset: i32 = @intCast(pos0);
+        const strides = [3]i64{ @as(i64, B) * D, D, 1 };
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+
+        // 1. Our kernel: mode=0 (draft Q/K) and mode=1 (context K/V -> ring)
+        try enc.bindPipeline(tt, pso_df_rope);
+        try enc.setTensor(op_q0.tensor, 0);
+        try enc.setTensor(op_k0.tensor, 1);
+        try enc.setTensorReadOnly(op_v.tensor, 2);
+        try enc.setTensor(op_kr.tensor, 3);
+        try enc.setTensor(op_vr.tensor, 4);
+        try enc.setTensorReadOnly(op_qn.tensor, 5);
+        try enc.setTensorReadOnly(op_kn.tensor, 6);
+        try enc.setValue(ref.DfQkNormRopeParams, &pm0, 7);
+        try enc.launchThreadgroups(tt, .{ B * (HQ + HKV), 1, 1 }, .{ D, 1, 1 });
+        enc.memoryBarrierBuffers();
+
+        try enc.setTensorReadOnly(op_q1.tensor, 0);
+        try enc.setTensorReadOnly(op_k1.tensor, 1);
+        try enc.setTensorReadOnly(op_v.tensor, 2);
+        try enc.setTensor(op_kr.tensor, 3);
+        try enc.setTensor(op_vr.tensor, 4);
+        try enc.setTensorReadOnly(op_qn.tensor, 5);
+        try enc.setTensorReadOnly(op_kn.tensor, 6);
+        try enc.setValue(ref.DfQkNormRopeParams, &pm1, 7);
+        try enc.launchThreadgroups(tt, .{ B * HKV, 1, 1 }, .{ D, 1, 1 });
+
+        // 2. Stock MLX 0.33.0: rmsbfloat16 -> rope_bfloat16 for both Q (16 heads) and K (2 heads)
+        try enc.bindPipeline(tt, pso_mlx_rms);
+        try enc.setTensorReadOnly(op_mq_in.tensor, 0);
+        try enc.setTensorReadOnly(op_mq_w.tensor, 1);
+        try enc.setTensor(op_mq_norm.tensor, 2);
+        try enc.setValue(f32, &eps, 3);
+        try enc.setValue(u32, &D, 4);
+        try enc.setValue(u32, &@as(u32, 1), 5);
+        try enc.launchThreadgroups(tt, .{ HQ * B, 1, 1 }, .{ 32, 1, 1 });
+
+        try enc.setTensorReadOnly(op_mk_in.tensor, 0);
+        try enc.setTensorReadOnly(op_mk_w.tensor, 1);
+        try enc.setTensor(op_mk_norm.tensor, 2);
+        try enc.setValue(f32, &eps, 3);
+        try enc.setValue(u32, &D, 4);
+        try enc.setValue(u32, &@as(u32, 1), 5);
+        try enc.launchThreadgroups(tt, .{ HKV * B, 1, 1 }, .{ 32, 1, 1 });
+        enc.memoryBarrierBuffers();
+
+        try enc.bindSpecializedPipeline(tt, pso_mlx_rope, &rope_fc);
+        try enc.setTensorReadOnly(op_mq_norm.tensor, 0);
+        try enc.setTensor(op_mq_out.tensor, 1);
+        try enc.setValue(i32, &offset, 2);
+        try enc.setValue(f32, &@as(f32, 1.0), 3);
+        try enc.setValue([3]i64, &strides, 4);
+        try enc.setValue([3]i64, &strides, 5);
+        try enc.setValue(i64, &@as(i64, 0), 6);
+        try enc.setValue(i32, &@as(i32, @intCast(HQ)), 7);
+        try enc.setValue(f32, &log2_theta, 10);
+        try enc.launchThreads(tt, .{ D / 2, B, (HQ + 3) / 4 }, .{ 32, 8, 1 });
+
+        try enc.setTensorReadOnly(op_mk_norm.tensor, 0);
+        try enc.setTensor(op_mk_out.tensor, 1);
+        try enc.setValue(i32, &offset, 2);
+        try enc.setValue(f32, &@as(f32, 1.0), 3);
+        try enc.setValue([3]i64, &strides, 4);
+        try enc.setValue([3]i64, &strides, 5);
+        try enc.setValue(i64, &@as(i64, 0), 6);
+        try enc.setValue(i32, &@as(i32, @intCast(HKV)), 7);
+        try enc.setValue(f32, &log2_theta, 10);
+        try enc.launchThreads(tt, .{ D / 2, B, (HKV + 3) / 4 }, .{ 32, 8, 1 });
+
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        // Check 1: 0-ULP bit-exact parity vs CPU reference
+        const exp_q0 = try allocator.dupe(f32, q_in_f32);
+        defer allocator.free(exp_q0);
+        const exp_k0 = try allocator.dupe(f32, k_in_f32);
+        defer allocator.free(exp_k0);
+        const exp_kr = try allocator.dupe(f32, zeros_ring);
+        defer allocator.free(exp_kr);
+        const exp_vr = try allocator.dupe(f32, zeros_ring);
+        defer allocator.free(exp_vr);
+        try ref.dfQkNormRopeRef(exp_q0, exp_k0, v_in_f32, exp_kr, exp_vr, &q_norm_f32, &k_norm_f32, pm0);
+        try ref.dfQkNormRopeRef(q_in_f32, k_in_f32, v_in_f32, exp_kr, exp_vr, &q_norm_f32, &k_norm_f32, pm1);
+        try op_q0.expectEqual(f32, exp_q0);
+        try op_k0.expectEqual(f32, exp_k0);
+        try op_kr.expectEqual(f32, exp_kr);
+        try op_vr.expectEqual(f32, exp_vr);
+
+        // Check 2: Direct GPU bit-exact parity vs Stock MLX 0.33.0 (`rmsbfloat16` + `rope_bfloat16`)
+        const got_q0 = op_q0.tensor.hostSlice(f32).?;
+        const got_k0 = op_k0.tensor.hostSlice(f32).?;
+        const got_kr = op_kr.tensor.hostSlice(f32).?;
+        const want_q = op_mq_out.tensor.hostSlice(u16).?;
+        const want_k = op_mk_out.tensor.hostSlice(u16).?;
+        for (0..B) |t| {
+            for (0..HQ) |h| {
+                for (0..D) |i| {
+                    const want_bits: u32 = @as(u32, want_q[(h * B + t) * D + i]) << 16;
+                    const got_bits: u32 = @bitCast(got_q0[(t * HQ + h) * D + i]);
+                    try std.testing.expectEqual(want_bits, got_bits);
+                }
+            }
+            const slot: usize = (@as(usize, pos0) + t) & 2047;
+            for (0..HKV) |h| {
+                for (0..D) |i| {
+                    const want_bits: u32 = @as(u32, want_k[(h * B + t) * D + i]) << 16;
+                    const got_k0_bits: u32 = @bitCast(got_k0[(t * HKV + h) * D + i]);
+                    const got_kr_bits: u32 = @bitCast(got_kr[(slot * HKV + h) * D + i]);
+                    try std.testing.expectEqual(want_bits, got_k0_bits);
+                    try std.testing.expectEqual(want_bits, got_kr_bits);
+                }
+            }
+        }
+        try case.finish();
+    }
+}
