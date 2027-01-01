@@ -3038,7 +3038,7 @@ fn validatePublishPackage(
     const scan_target_dir = unpacked_archive_path orelse validate_dir;
     var scan_report: ?scanner.ScanReport = null;
     defer if (scan_report) |*rep| rep.deinit();
-    try fetcher.scanPackage(allocator, scan_target_dir, m.name, null, &scan_report);
+    try fetcher.scanPackage(allocator, scan_target_dir, m.name, &.{}, &scan_report);
     scan_report.?.printWarningCount(m.name);
     try release_fetch.verifySourceReleaseTreeHasNoBinaries(allocator, scan_target_dir, m.name);
 

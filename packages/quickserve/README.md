@@ -94,10 +94,10 @@ For example, the Qwen4 engine runs on a Mac with an M5-family chip and macOS 27.
 ```sh
 mkdir qwen4-serve && cd qwen4-serve
 qpk init
-qpk add github:quicksilver-ai/qwen4@0.1.0
+qpk install qwen4
 ```
 
-`@0.1.0` installs its signed, ready-built release. Its weight packs come from Hugging Face. The [qwen4 README](https://github.com/quicksilver-ai/qwen4/blob/v0.1.0/README.md#get-a-model-pack) says which pack to download and how to start `qsrv` with it.
+This needs `qpk` 0.7.2 or newer, and installs the signed, ready-built `qwen4` release 0.1.1. Its weight packs come from Hugging Face. The [qwen4 README](https://github.com/quicksilver-ai/qwen4/blob/v0.1.1/README.md#get-a-model-pack) says which pack to download and how to start `qsrv` with it.
 
 ## Commands
 

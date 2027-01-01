@@ -9,6 +9,7 @@ All cases run, also after a failure. Usage: test-qpk-generation.py <path-to-qpk>
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -847,6 +848,60 @@ def program_from_source(p: Project) -> None:
     assert p.file("dep", "out/tool").exists(), "a failed install changed the project"
 
 
+def compiled_program_from_source(p: Project) -> None:
+    """A build may make the native programs of `bin:`, and no other native file. The running qpk is the program here."""
+    dep = p.depend("dep")
+    manifest = dep / "quickpack.yaml"
+    plain = manifest.read_text() + "bin:\n  tool: out/tool\n"
+    build = f"mkdir -p out && cp '{p.qpk}' out/tool"
+    manifest.write_text(plain + f'scripts:\n  build: "{build}"\n')
+    p.ok("approve", "dep")
+    p.ok("install")
+    assert p.file("dep", "out/tool").exists(), "the program was not built"
+    p.ok("verify")
+    p.ok("scan", ".")
+    p.ok("clean")
+    p.ok("install", "--frozen")
+
+    manifest.write_text(plain + f"scripts:\n  build: \"{build} && cp '{p.qpk}' out/second\"\n")
+    p.ok("approve", "dep")
+    r = p.run("install")
+    assert r.returncode != 0 and "out/second (unexpected-native-binary)" in r.stderr, r.stderr[-400:]
+    assert "out/tool (unexpected" not in r.stderr, r.stderr[-400:]
+
+    # The same program in the source itself is refused, also where `bin:` names it.
+    (dep / "out").mkdir()
+    shutil.copy(p.qpk, dep / "out/tool")
+    for text in (plain, plain + 'scripts:\n  build: "true"\n'):
+        manifest.write_text(text)
+        r = p.run("install")
+        assert r.returncode != 0 and "out/tool (unexpected-native-binary)" in r.stderr, r.stderr[-400:]
+
+
+def partial_runs_keep_the_rule_of_source_only(p: Project) -> None:
+    """`qpk add` and `qpk update <name>` change who needs a package built. The lock must say so at once."""
+    repo = Monorepo(p)
+    repo.package("packages/tool")
+    manifest = repo.dir / "packages/tool/quickpack.yaml"
+    manifest.write_text(manifest.read_text() + "bin:\n  tool: marker\nscripts:\n  build: cp data marker && chmod 755 marker\n")
+    source = repo.need("packages/tool") + "    source_only: true\n"
+    repo.package("packages/side", source)
+    repo.package("packages/top", repo.need("packages/tool"))
+    repo.release("packages/tool", "packages/side", "packages/top")
+    repo.depend("packages/side", "cp ../tool/data marker")
+    p.install_built("side")
+    p.ok("add", "github:acme/mono//packages/top@^0.1.0")
+    p.install_built("tool", "side")
+    p.ok("verify")
+
+    repo.package("packages/top", source, version="0.1.1")
+    repo.release("packages/top", version="0.1.1")
+    p.ok("update", "top")
+    p.install_built("side")
+    assert not p.file("tool", "marker").exists(), "the build stayed without a dependency that wants it"
+    p.ok("verify")
+
+
 def source_only_is_not_built(p: Project) -> None:
     """A package that is only used as source is not built. It is, as soon as one dependency wants it built."""
     repo = Monorepo(p)
@@ -876,41 +931,6 @@ def source_only_is_not_built(p: Project) -> None:
     p.install_built("top")
     assert not p.file("tool", "marker").exists(), "the build stayed without a dependency that wants it"
     p.ok("verify")
-
-
-def source_only_after_add_and_named_update(p: Project) -> None:
-    """`add` and `update <name>` also write into the lock whether a package that stays is built."""
-    def tool_project(name: str) -> tuple[Project, Monorepo]:
-        q = Project(p.root / name, p.qpk)
-        repo = Monorepo(q)
-        repo.package("packages/tool")
-        manifest = repo.dir / "packages/tool/quickpack.yaml"
-        manifest.write_text(manifest.read_text() + "bin:\n  tool: marker\nscripts:\n  build: cp data marker && chmod 755 marker\n")
-        return q, repo
-
-    q, repo = tool_project("add")
-    repo.package("packages/top", repo.need("packages/tool") + "    source_only: true\n")
-    repo.package("packages/user", repo.need("packages/tool"))
-    repo.release("packages/tool", "packages/top", "packages/user")
-    repo.depend("packages/top", "cp ../tool/data marker")
-    q.install_built("top")
-    q.ok("add", "github:acme/mono//packages/user@^0.1.0")
-    r = q.run("install")
-    assert r.returncode != 0 and "qpk: unapproved build for tool" in r.stderr, f"after add: {r.stderr[-600:]}"
-    q.install_built("tool", "top")
-    q.ok("verify")
-
-    q, repo = tool_project("update")
-    repo.package("packages/top", repo.need("packages/tool"))
-    repo.release("packages/tool", "packages/top")
-    repo.depend("packages/top", "cp ../tool/data marker")
-    q.install_built("tool", "top")
-    repo.package("packages/top", repo.need("packages/tool") + "    source_only: true\n", version="0.1.1")
-    repo.release("packages/top", version="0.1.1")
-    q.ok("update", "top")
-    q.install_built("top")
-    assert not q.file("tool", "marker").exists(), "after update: the build stayed, but only the source is used"
-    q.ok("verify")
 
 
 def failed_build_leaves_nothing(p: Project) -> None:
@@ -1573,8 +1593,9 @@ CASES = (
     nested_packages_in_one_build,
     failed_build_leaves_nothing,
     program_from_source,
+    compiled_program_from_source,
     source_only_is_not_built,
-    source_only_after_add_and_named_update,
+    partial_runs_keep_the_rule_of_source_only,
     lock_of_an_older_qpk_stays,
     unusual_lock_of_an_older_qpk_stays,
     rewrite_stays_readable,
