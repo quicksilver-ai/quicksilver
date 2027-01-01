@@ -223,6 +223,8 @@ pub const GraphLaneSpan = struct {
     disable_pdl: bool = false,
     /// Disable programmatic dependent launch on `start_cmd` (the first command after `cuStreamWaitEvent`).
     first_plain: bool = true,
+    /// Ask the GPU to prefer this span over other work that is ready. A hint: it never changes the order of dependent work.
+    high_priority: bool = false,
 };
 
 fn validateGraphLanes(lanes: []const GraphLaneSpan, n_cmds: usize) Error!void {
@@ -285,11 +287,17 @@ const Stream = struct {
     graphs_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     capture_stream: ?H = null,
     capture_side_streams: [MAX_GRAPH_LANES]?H = @splat(null),
+    /// The same lanes for spans with `high_priority`.
+    capture_priority_streams: [MAX_GRAPH_LANES]?H = @splat(null),
     capture_fork_ev: ?H = null,
     capture_extra_evs: [MAX_GRAPH_LANES]?H = @splat(null),
     capture_join_evs: [MAX_GRAPH_LANES]?H = @splat(null),
     next_lanes: []GraphLaneSpan = &.{},
     graphs: std.ArrayList(*CapturedGraph) = .empty,
+    fn sideStream(s: *Stream, span: GraphLaneSpan) *?H {
+        const streams = if (span.high_priority) &s.capture_priority_streams else &s.capture_side_streams;
+        return &streams[span.lane - 1];
+    }
     /// Waits until no other thread puts work on the stream. The caller ends the submission.
     fn submit(s: *Stream) Submission {
         _ = std.c.pthread_mutex_lock(&s.submit_mu);
@@ -319,7 +327,7 @@ const Stream = struct {
         for (s.capture_join_evs) |ev_opt| {
             if (ev_opt) |ev| _ = s.d.cu.cuEventDestroy_v2(ev);
         }
-        for (s.capture_side_streams) |st_opt| {
+        for (s.capture_side_streams ++ s.capture_priority_streams) |st_opt| {
             if (st_opt) |st| _ = s.d.cu.cuStreamDestroy_v2(st);
         }
         if (s.capture_stream) |cap| _ = s.d.cu.cuStreamDestroy_v2(cap);
@@ -1409,6 +1417,7 @@ fn captureGraph(
         try check(cu.cuStreamCreate(&cap, 1), "cuStreamCreate(capture)", failed);
         s.capture_stream = cap;
     }
+    var instantiate_flags: u64 = 0;
     if (lanes.len > 0) {
         if (s.capture_fork_ev == null) {
             var ev: H = undefined;
@@ -1417,10 +1426,19 @@ fn captureGraph(
         }
         for (lanes) |sp| {
             const idx: usize = sp.lane - 1;
-            if (s.capture_side_streams[idx] == null) {
+            if (sp.high_priority) instantiate_flags = api.CU_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY;
+            const side = s.sideStream(sp);
+            if (side.* == null) {
                 var st: H = undefined;
-                try check(cu.cuStreamCreate(&st, 1), "cuStreamCreate(side)", failed);
-                s.capture_side_streams[idx] = st;
+                if (sp.high_priority) {
+                    var least: c_int = 0;
+                    var greatest: c_int = 0;
+                    try check(cu.cuCtxGetStreamPriorityRange(&least, &greatest), "cuCtxGetStreamPriorityRange", failed);
+                    try check(cu.cuStreamCreateWithPriority(&st, 1, greatest), "cuStreamCreateWithPriority(side)", failed);
+                } else {
+                    try check(cu.cuStreamCreate(&st, 1), "cuStreamCreate(side)", failed);
+                }
+                side.* = st;
             }
             if (s.capture_join_evs[idx] == null) {
                 var ev: H = undefined;
@@ -1468,7 +1486,7 @@ fn captureGraph(
                 try check(cu.cuEventRecord(s.capture_fork_ev.?, cap_stream), "cuEventRecord(fork)", failed);
                 for (lanes) |sp| {
                     if (sp.fork_before_cmd == i) {
-                        try check(cu.cuStreamWaitEvent(s.capture_side_streams[sp.lane - 1].?, s.capture_fork_ev.?, 0), "cuStreamWaitEvent(fork)", failed);
+                        try check(cu.cuStreamWaitEvent(s.sideStream(sp).*.?, s.capture_fork_ev.?, 0), "cuStreamWaitEvent(fork)", failed);
                     }
                 }
             }
@@ -1479,7 +1497,7 @@ fn captureGraph(
             for (lanes) |sp| {
                 if (i >= sp.start_cmd and i < sp.end_cmd) {
                     const lidx: usize = sp.lane - 1;
-                    target_stream = s.capture_side_streams[lidx].?;
+                    target_stream = s.sideStream(sp).*.?;
                     if (sp.extra_wait_before_cmd == i) {
                         try check(cu.cuStreamWaitEvent(target_stream, s.capture_extra_evs[lidx].?, 0), "cuStreamWaitEvent(extra)", failed);
                     }
@@ -1500,7 +1518,7 @@ fn captureGraph(
             // 5. Record join event at the end of a side lane span.
             if (ending_lane != 0) {
                 const lidx: usize = ending_lane - 1;
-                try check(cu.cuEventRecord(s.capture_join_evs[lidx].?, s.capture_side_streams[lidx].?), "cuEventRecord(join)", failed);
+                try check(cu.cuEventRecord(s.capture_join_evs[lidx].?, target_stream), "cuEventRecord(join)", failed);
             }
         }
         // Join any side lanes terminating at the end of the graph.
@@ -1516,7 +1534,7 @@ fn captureGraph(
     try check(cu.cuStreamEndCapture(cap_stream, &raw_graph), "cuStreamEndCapture", failed);
     defer _ = cu.cuGraphDestroy(raw_graph);
     var exec: H = undefined;
-    try check(cu.cuGraphInstantiateWithFlags(&exec, raw_graph, 0), "cuGraphInstantiateWithFlags", failed);
+    try check(cu.cuGraphInstantiateWithFlags(&exec, raw_graph, instantiate_flags), "cuGraphInstantiateWithFlags", failed);
     errdefer _ = cu.cuGraphExecDestroy(exec);
     try check(cu.cuGraphUpload(exec, cap_stream), "cuGraphUpload", failed);
     try check(cu.cuStreamSynchronize(cap_stream), "cuStreamSynchronize(capture)", failed);
@@ -1878,6 +1896,7 @@ const FakeDriver = struct {
         lock: ?*std.c.pthread_mutex_t = null,
         /// The next synchronize is the one of the failed commit, which must still hold the lock.
         launch_failed: bool = false,
+        priority: c_int = 0,
 
         fn lockIsFree(st: *FakeStream) bool {
             const mu = st.lock orelse return false;
@@ -1923,6 +1942,7 @@ const FakeDriver = struct {
     var graph_end_captures: u32 = 0;
     var graph_destroys: u32 = 0;
     var graph_uploads: u32 = 0;
+    var last_instantiate_flags: u64 = 0;
     var graph_launches: u32 = 0;
     var event_records: u32 = 0;
     var stream_waits: u32 = 0;
@@ -2040,8 +2060,9 @@ const FakeDriver = struct {
         _ = graphs_live.fetchAdd(1, .acq_rel);
         return 0;
     }
-    fn graphInstantiate(out: *H, _: H, _: u64) callconv(.c) c_int {
+    fn graphInstantiate(out: *H, _: H, flags: u64) callconv(.c) c_int {
         if (shouldInjectFault()) return 2;
+        last_instantiate_flags = flags;
         out.* = &token;
         _ = graph_execs_live.fetchAdd(1, .acq_rel);
         return 0;
@@ -2088,6 +2109,7 @@ const FakeDriver = struct {
         graph_end_captures = 0;
         graph_destroys = 0;
         graph_uploads = 0;
+        last_instantiate_flags = 0;
         graph_launches = 0;
         event_records = 0;
         stream_waits = 0;
@@ -2145,6 +2167,16 @@ const FakeDriver = struct {
         out.* = st;
         _ = streams.fetchAdd(1,.acq_rel);
         return 0;
+    }
+    fn priorityRange(least: *c_int, greatest: *c_int) callconv(.c) c_int {
+        least.* = 0;
+        greatest.* = -5;
+        return 0;
+    }
+    fn newPriorityStream(out: *H, flags: u32, priority: c_int) callconv(.c) c_int {
+        const rc = newStream(out, flags);
+        if (rc == 0) as(FakeStream, out.*).priority = priority;
+        return rc;
     }
     fn freeStream(st: H) callconv(.c) c_int {
         alloc.destroy(as(FakeStream, st));
@@ -2261,6 +2293,8 @@ const FakeDriver = struct {
         cu.cuCtxPopCurrent_v2 = popCtx;
         cu.cuDevicePrimaryCtxRelease_v2 = ctxRelease;
         cu.cuStreamCreate = newStream;
+        cu.cuStreamCreateWithPriority = newPriorityStream;
+        cu.cuCtxGetStreamPriorityRange = priorityRange;
         cu.cuStreamDestroy_v2 = freeStream;
         cu.cuStreamSynchronize = syncStream;
         cu.cuMemGetInfo_v2 = memGetInfoFake;
@@ -3506,6 +3540,53 @@ test "cuda: replayBatch multi-stream op_log verifies exact fork/extra/join strea
     }
 
     for (ks) |k_item| kernelRelease(k_item.raw);
+    streamRelease(s);
+    deviceRelease(d);
+    try FakeDriver.expectAllFreed();
+}
+
+test "cuda: only spans with high_priority run on a priority stream, and only their graph uses node priorities" {
+    const d = try FakeDriver.device();
+    const s = try streamCreate(d);
+    const cubin = fakeCubin(8);
+    const k = try compile(d, .cubin, &cubin, "k_prio", .fast);
+    const cmd: hal.ReplayCmd = .{ .pso = k.raw, .binding_start = 0, .binding_count = 0, .barrier_before = 0, .use_threadgroups = 1, .grid = .{ 1, 1, 1 }, .tg = .{ 32, 1, 1 }, .tgmem_len = 0, .tgmem_idx = 0 };
+    const cmds = [_]hal.ReplayCmd{ cmd, cmd, cmd };
+    const no_binds: [1]hal.ReplayBind = undefined;
+
+    for ([_]bool{ false, true }) |high| {
+        // Both spans use lane 1, one after the other.
+        try setNextReplayGraphLanes(fakeStream(&vtable, s), &.{
+            .{ .fork_before_cmd = 0, .start_cmd = 0, .end_cmd = 1, .join_before_cmd = 1, .lane = 1 },
+            .{ .fork_before_cmd = 1, .start_cmd = 1, .end_cmd = 2, .join_before_cmd = 2, .lane = 1, .high_priority = high },
+        });
+        FakeDriver.clearOps();
+        const c = try cmdBegin(s, false);
+        try replayBatch(try beginCompute(c), &cmds, cmds.len, &no_binds, 0, null, 0, null, 0, 0);
+        _ = try commitWait(c, 0);
+
+        try std.testing.expectEqual(@as(u64, if (high) 8 else 0), FakeDriver.last_instantiate_flags);
+        try std.testing.expectEqual(high, as(Stream, s).capture_priority_streams[0] != null);
+        var launched: [3]c_int = undefined;
+        var joined: [2]c_int = undefined;
+        var n_launched: usize = 0;
+        var n_joined: usize = 0;
+        for (FakeDriver.op_log[0..FakeDriver.op_log_len]) |op| {
+            const priority = as(FakeDriver.FakeStream, op.stream).priority;
+            if (op.kind == .launch) {
+                launched[n_launched] = priority;
+                n_launched += 1;
+            } else if (op.kind == .event_record and op.handle == as(Stream, s).capture_join_evs[0].?) {
+                joined[n_joined] = priority;
+                n_joined += 1;
+            }
+        }
+        const want: c_int = if (high) -5 else 0;
+        try std.testing.expectEqual([3]c_int{ 0, want, 0 }, launched);
+        try std.testing.expectEqual([2]c_int{ 0, want }, joined);
+    }
+
+    kernelRelease(k.raw);
     streamRelease(s);
     deviceRelease(d);
     try FakeDriver.expectAllFreed();
