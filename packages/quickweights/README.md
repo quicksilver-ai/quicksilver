@@ -20,6 +20,8 @@ Add `quickweights` to your `qpk` project as the [package overview](../README.md#
 
 The package has two modules: `quickweights`, and `quicksilver` for the types of the runtime. Take both from this package. A `quicksilver` from elsewhere can be a second copy of the runtime, and then the types do not fit.
 
+On a Mac, the build also compiles all Metal kernels, because it takes the runtime together with them. Set the option `precompile-metal` to false if you do not want that: your program then compiles a kernel when it first uses it.
+
 ```zig
 const std = @import("std");
 const quickweights = @import("quickweights");
@@ -113,6 +115,6 @@ All of them are in [src/root.zig](src/root.zig).
 
 ## Test and dependents
 
-Run `zig build quickweights-test -Dprecompile-metal=false` in the repository root. It also checks that wrong layouts do not compile. `zig build test` in this folder runs only the tests in `src`.
+Run `zig build quickweights-test -Dprecompile-metal=false` in the repository root. It also checks that wrong layouts do not compile. `zig build test -Dprecompile-metal=false` in this folder runs only the tests in `src`.
 
 quickweights needs the Quicksilver runtime in `packages/quicksilver-core`, [quickgroup-catalog](../quickgroup-catalog/README.md), [quickformats](../quickformats/README.md), [fsopen](../fsopen/README.md) and [qsyaml](../qsyaml/README.md). [quickquant](../quickquant/README.md) uses it.
