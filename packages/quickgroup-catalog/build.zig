@@ -567,6 +567,7 @@ pub fn build(b: *std.Build) void {
         .{ "qs-aot-unit-test", precompiler.root_module },
     }) |row| {
         const tests = b.addTest(.{ .name = row[0], .root_module = row[1] });
+        if (core_build.coreCount(b.allocator, row[1]) > 0) core_build.useSystemMath(b.dependency("quicksilver_core", .{}).builder, tests);
         core_build.requireOneCore(tests);
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
