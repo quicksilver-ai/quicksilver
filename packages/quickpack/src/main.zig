@@ -3006,8 +3006,10 @@ fn validatePublishPackage(
     } else try publish_gate.validateStandalonePackage(allocator, pkg_dir_h.fd, &m);
 
     const scan_target_dir = unpacked_archive_path orelse validate_dir;
-    const sec_policy_opt: ?*const scanner.SecurityPolicy = if (m.security_policy) |*sp| sp else null;
-    try fetcher.runParanoidScanWithWaivers(allocator, scan_target_dir, m.name, sec_policy_opt);
+    var scan_report: ?scanner.ScanReport = null;
+    defer if (scan_report) |*rep| rep.deinit();
+    try fetcher.scanPackage(allocator, scan_target_dir, m.name, null, &scan_report);
+    scan_report.?.printWarningCount(m.name);
     try release_fetch.verifySourceReleaseTreeHasNoBinaries(allocator, scan_target_dir, m.name);
 
     const lock_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ validate_dir, manifest.LOCK_FILE });
@@ -4413,7 +4415,8 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     var total_files: usize = 0;
     var total_bytes: u64 = 0;
     var total_high: usize = 0;
-    var total_medium: usize = 0;
+    var total_warnings: usize = 0;
+    var total_notes: usize = 0;
     var had_error = false;
     var printed_uncovered = false;
 
@@ -4475,7 +4478,8 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         total_files += rep.files_scanned;
         total_bytes +|= rep.bytes_scanned;
         total_high += rep.high_count;
-        total_medium += rep.medium_count;
+        total_warnings += rep.warning_count;
+        total_notes += rep.note_count;
 
         // Fail-closed store digest check for the target section (security scan only; no license gate per D1):
         // single owner (`scanLockedEntries`) for both store-root and project-root scans.
@@ -4504,11 +4508,12 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         }
     }
 
-    std.debug.print("qpk scan: {d} files ({d} bytes) -> {d} HIGH, {d} MED heuristic findings (pattern scan only; does not prove safety against obfuscated or dynamic code)\n", .{
+    std.debug.print("qpk scan: {d} files ({d} bytes) -> {d} HIGH (refused), {d} WARN, {d} NOTE (words to look at; finding none does not prove that the code is safe)\n", .{
         total_files,
         total_bytes,
         total_high,
-        total_medium,
+        total_warnings,
+        total_notes,
     });
     if (total_high > 0) std.process.exit(2);
     if (had_error) std.process.exit(1);
