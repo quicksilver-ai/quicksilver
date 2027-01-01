@@ -160,6 +160,8 @@ jobs:
           { echo "${{ matrix.target }}<<DIGESTS"; echo "$digests"; echo DIGESTS; } >> "$GITHUB_OUTPUT"
       - name: Check the licenses of all files and the source of every package
         run: scripts/ci/run-test scripts/test-qpk-own-archives.sh
+      - name: Build each package in a project of another repository
+        run: scripts/ci/run-test scripts/test-qpk-other-repository.py
       - name: Rehearse binary and source installation
         run: |
           scripts/ci/run-test scripts/test-qpk-installer.sh "$QPK_VERSION" ${{ matrix.target }}

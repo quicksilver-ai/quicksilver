@@ -1031,6 +1031,7 @@ pub fn handleChatCompletions(
     var gen = switch (openai.ActiveGeneration.startConstrained(
         io,
         gpa,
+        arena,
         host,
         tracker,
         prompt_tokens,

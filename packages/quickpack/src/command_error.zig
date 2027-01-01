@@ -34,6 +34,17 @@ const rows = [_]Row{
         .tip = "write for example `github:<owner>/<repo>@<version>` or `path:<folder>`",
     },
     .{
+        .names = &.{ "InvalidLoginFile", "LoginFileReadableByOthers" },
+        .what = "the file with the logins for downloads cannot be used",
+        .tip = "each line of ~/.config/qpk/logins is `<host> <user> <password>`, and only you may read the file (`chmod 600`)",
+    },
+    .{
+        .names = &.{"AddressHoldsLogin"},
+        .what = "an address holds a login: a user name, a password or a token",
+        .tip = "write the address without it; for git, use ssh or a credential helper of git; for a direct download, " ++
+            "use ~/.config/qpk/logins. If others could see the address, make a new password or token",
+    },
+    .{
         .names = &.{"InvalidName"},
         .what = "a name is not allowed",
         .tip = "use letters, digits, `-`, `_` and `.`",
@@ -206,6 +217,11 @@ const rows = [_]Row{
         .names = &.{ "ResolutionDrift", "UnboundEdge" },
         .what = "quickpack.yaml and quickpack.lock do not agree",
         .next = &.{ .{ .id = .lock }, .{ .id = .install } },
+    },
+    .{
+        .names = &.{"LockedCommitMismatch"},
+        .what = "quickpack.lock names a commit that its package does not have under that tag or with those files",
+        .tip = "somebody changed the lock by hand, or a merge mixed two locks",
     },
     .{
         .names = &.{"NoSectionForBackend"},

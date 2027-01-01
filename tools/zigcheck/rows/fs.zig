@@ -998,17 +998,24 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
-                .site = .{ .path = "packages/quickdevice/src/main.zig", .decl = "cmdDeclare" },
+                .site = .{ .path = "packages/quickdevice/src/device_file.zig", .decl = "writeComplete" },
                 .name = "output",
                 .count = 1,
-                .reason = "CLI explicit output profile/overlay write (follows parent dirs, refuses symlink leaf, #366/#687)",
+                .reason = "`quickdevice declare --file` writes the path of the user (follows parent dirs, refuses symlink leaf, #366/#687)",
                 .remover = "none: audited output source",
             },
             .{
-                .site = .{ .path = "packages/quickdevice/src/main.zig", .decl = "cmdInit" },
+                .site = .{ .path = "packages/quickdevice/src/device_file.zig", .decl = "statOrNull" },
+                .name = "statFollow",
+                .count = 1,
+                .reason = "tells whether `declare --file` names the user's device file through a link (#2362)",
+                .remover = "none: compares two files, opens nothing",
+            },
+            .{
+                .site = .{ .path = "packages/quickdevice/src/device_file.zig", .decl = "writeOverlay" },
                 .name = "output",
                 .count = 1,
-                .reason = "CLI explicit -o output profile/overlay write (follows parent dirs, refuses symlink leaf, #366/#687)",
+                .reason = "`quickdevice init` and `declare` write ~/.quickdevice/device.yaml or --out (follows parent dirs, refuses symlink leaf, #366/#687)",
                 .remover = "none: audited output source",
             },
             .{
@@ -1564,6 +1571,7 @@ pub const rows = [_]Row{
                     .{ .name = "checkLoadable", .arg_index = 2 },
                     .{ .name = "checkLoadableInDir", .arg_index = 3 },
                     .{ .name = "replaceFile", .arg_index = 4 },
+                    .{ .name = "replaceVerifiedFile", .arg_index = 4 },
                     .{ .name = "replaceFileTracked", .arg_index = 4 },
                     .{ .name = "replaceFileChunks", .arg_index = 4 },
                     .{ .name = "appendChunks", .arg_index = 5 },
@@ -4411,7 +4419,7 @@ test "FS-D literal_arg: enforces literal Policy, catches escapes/aliases/@field,
         .literal_arg => |s| s,
         else => return error.UnexpectedRuleKind,
     };
-    try std.testing.expectEqual(@as(usize, 14), live_spec.callees.len);
+    try std.testing.expectEqual(@as(usize, 15), live_spec.callees.len);
     try std.testing.expectEqual(@as(usize, 1), live_spec.audited_callees.len);
     try std.testing.expectEqualStrings("statFollow", live_spec.audited_callees[0]);
 

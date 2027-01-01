@@ -244,7 +244,6 @@ const c_sys = struct {
     extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
     extern "c" fn symlinkat(target: [*:0]const u8, newdirfd: c_int, linkpath: [*:0]const u8) c_int;
     extern "c" fn unlinkat(dirfd: c_int, pathname: [*:0]const u8, flags: c_int) c_int;
-    extern "c" fn umask(mask: std.c.mode_t) std.c.mode_t;
     extern "c" fn getpid() c_int;
 };
 
@@ -1323,6 +1322,9 @@ fn replaceInParent(
     var tmp_name_z: [:0]u8 = undefined;
     var created = false;
 
+    // The system applies the umask to a new file. The program must not read it: it would have to set another
+    // one for a moment, for all threads. A file that exists keeps its mode, and is private until it has it.
+    const first_mode: std.posix.mode_t = if (existing_mode == null) 0o666 else 0o600;
     const pid: u32 = @bitCast(c_sys.getpid());
     var attempt: u32 = 0;
     while (attempt < 8) : (attempt += 1) {
@@ -1340,7 +1342,7 @@ fn replaceInParent(
             .EXCL = true,
             .NOFOLLOW = true,
             .CLOEXEC = true,
-        }, 0o600);
+        }, first_mode);
         if (open_res) |fd_opt| {
             if (fd_opt) |fd| {
                 // Hold an exclusive advisory lock on `tmp_fd` across write, sync, and rename so
@@ -1394,15 +1396,8 @@ fn replaceInParent(
     // Best-effort cleanup of abandoned (unlocked) crash-leftover temps for this leaf.
     _ = sweepUnlockedStaleTemps(allocator, parent_fd, leaf, tmp_name_z) catch 0;
 
-    const target_mode: std.c.mode_t = if (existing_mode) |m|
-        @intCast(m & 0o7777)
-    else blk_umask: {
-        const old_mask = c_sys.umask(0o077);
-        _ = c_sys.umask(old_mask);
-        break :blk_umask @intCast((@as(u32, 0o666) & ~@as(u32, @intCast(old_mask))) & 0o7777);
-    };
-    if (c_sys.fchmod(tmp_fd, target_mode) != 0) {
-        return mapErrno(std.posix.errno(@as(c_int, -1)));
+    if (existing_mode) |m| {
+        if (c_sys.fchmod(tmp_fd, @intCast(m & 0o7777)) != 0) return mapErrno(std.posix.errno(@as(c_int, -1)));
     }
 
     for (chunks) |chunk| {
@@ -1415,7 +1410,7 @@ fn replaceInParent(
         out.* = switch (outcome) {
             .renamed => true,
             .already_exists => false,
-            .unsupported => try writeNewInPlace(parent_fd, leaf_z, chunks, target_mode),
+            .unsupported => try writeNewInPlace(parent_fd, leaf_z, chunks, first_mode),
         };
         if (outcome != .renamed) _ = c_sys.unlinkat(parent_fd, tmp_name_z.ptr, 0);
     } else {
@@ -1478,6 +1473,22 @@ pub fn replaceFile(
 ) Error!void {
     const chunks = [_][]const u8{bytes};
     return replaceFileChunksTracked(allocator, anchor_fd, path, &chunks, policy, null);
+}
+
+/// `replaceFile` for a file that the program reads again later. `check.verify(allocator, bytes)` reads
+/// the new text with the reader of that file and compares the result with what the caller meant. If it
+/// fails, nothing changes. `policy.max_bytes` is the limit of the same reader.
+pub fn replaceVerifiedFile(
+    allocator: Allocator,
+    anchor_fd: Fd,
+    path: []const u8,
+    bytes: []const u8,
+    policy: Policy,
+    check: anytype,
+) !void {
+    if (bytes.len > policy.max_bytes) return Error.TooLarge;
+    try check.verify(allocator, bytes);
+    return replaceFile(allocator, anchor_fd, path, bytes, policy);
 }
 
 /// Same as `replaceFile`, and sets `renamed_out.* = true` immediately after `renameat` commits
@@ -2397,6 +2408,13 @@ pub fn treeMode(mode: u32, is_dir: bool, use: TreeModeUse) u32 {
         .copy => kept | @as(u32, if (is_dir) 0o700 else 0o600),
         .stored => (kept & ~@as(u32, 0o200)) | @as(u32, if (is_dir) 0o500 else 0o400),
     };
+}
+
+/// The bits that the digest covers for a file or folder that git or a download makes under `umask`. Only
+/// whether the owner can execute it comes from the package.
+pub fn freshTreeMode(mode: u32, is_dir: bool, umask: u32) u32 {
+    const all: u32 = if (is_dir or mode & 0o100 != 0) 0o777 else 0o666;
+    return treeMode(all & ~umask, is_dir, .digest);
 }
 
 fn cloneOrCopyFileAt(

@@ -1,6 +1,6 @@
 package:
   name: quickengine
-  version: 0.4.0
+  version: 0.5.0
   kind: lib
   license: Apache-2.0
   header: include/quickengine.h
@@ -10,7 +10,8 @@ entrypoints:
   default:
     library: zig-out/lib/libquickengine{ext}
     symbol: qs_engine_plugin_init_v2
-    build: zig build -Doptimize=ReleaseFast
+    # Only the shared library: qpk refuses a built file that the package does not declare.
+    build: zig build shared -Doptimize=ReleaseFast
 
 scripts:
   test: zig build test
