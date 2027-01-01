@@ -8122,7 +8122,9 @@ const GraphResolver = struct {
                     if (kept_m) |*m| existing.facts.internal = !m.standalone;
                     // Only the full run knows everyone who uses the package, and so if it is built.
                     const wants_build = self.buildCommandFor(dep, if (kept_m) |*m| m else null) != null;
-                    if (self.options.run_builds and kept_entry.built != wants_build) {
+                    // An approval covers what the same command builds.
+                    const builds = self.options.run_builds or self.options.request != null;
+                    if (builds and kept_entry.built != wants_build) {
                         self.needs_escalation = true;
                         return;
                     }
@@ -8991,24 +8993,22 @@ const GraphResolver = struct {
             return FetchError.InvalidTransitiveManifest;
         }
 
-        const is_first_build = order.items.len > 0 and self.walk_filter.len > 0 and self.options.section_build_mode == .no_build;
+        const builds_now = self.options.enforce_approval and self.options.run_builds;
+        // The first build of a section makes the run cover the whole project, and the one question must name the
+        // builds of all of it. The approval of an update takes the same way: builds on top of the updated
+        // packages get new keys.
+        if (order.items.len > 0 and self.walk_filter.len > 0 and self.options.section_build_mode == .no_build) {
+            if (if (self.options.request != null) self.update_filter.len > 0 else builds_now) return false;
+        }
         if (self.options.request) |request| {
-            // The update covers the whole project then, and builds on top of the updated packages get new keys.
-            if (is_first_build and self.update_filter.len > 0) return false;
             for (order.items) |node| {
-                if (self.update_filter.len > 0 and !try self.updateReaches(a, nodes, node)) continue;
+                if (!try self.isAsked(a, nodes, node, request)) continue;
                 // The caller keeps the keys, so they cannot be in the arena.
                 try node.build.recordRequest(self.allocator, &self.options, request, &node.key.?);
             }
             return true;
         }
-        if (self.options.enforce_approval and self.options.run_builds) {
-            if (is_first_build) if (self.options.any_ran_build) |flag| {
-                // The first build of a section makes the run cover the whole project, and the one question
-                // must name the builds of all of it.
-                flag.* = true;
-                return false;
-            };
+        if (builds_now) {
             const builds = try a.alloc(approval.Build, order.items.len);
             for (order.items, builds) |node, *build| build.* = try node.build.toApprove(a, &self.options, &node.key.?);
             try requirePermits(a, self.io, &self.options, builds);
@@ -9047,12 +9047,15 @@ const GraphResolver = struct {
         return list.items;
     }
 
-    /// Whether the update of the named packages can change the build of `node`: it is one of them or comes with
-    /// one, or it needs such a package.
-    fn updateReaches(self: *const GraphResolver, a: Allocator, nodes: []const BuildNode, node: *const BuildNode) Allocator.Error!bool {
-        const needs = try needsOf(a, nodes, node);
+    /// Whether `request` is about the build of `node`: of a package that the command names, or of one that comes
+    /// with it. An update can also give a new build to a package that needs one of these.
+    fn isAsked(self: *const GraphResolver, a: Allocator, nodes: []const BuildNode, node: *const BuildNode, request: *const approval.Request) Allocator.Error!bool {
+        if (request.ofProject() or !request.include_transitive) return node.build.isAskedBy(request);
+        const is_update = self.update_filter.len > 0;
+        const names: []const []const u8 = if (is_update) self.update_filter else &.{request.name};
+        const needs = if (is_update) try needsOf(a, nodes, node) else &.{};
         for (nodes) |*named| {
-            for (self.update_filter) |name| {
+            for (names) |name| {
                 if (std.mem.eql(u8, name, named.entry.name)) break;
             } else continue;
             if (named == node) return true;
@@ -11864,7 +11867,7 @@ pub fn installTransactional(
         };
         break :blk_mode null;
     };
-    const preserve_mode = (is_partial or options.preserve_section_build_mode or options.lock_only or prior_mode_opt == .build) and prior_mode_opt != null;
+    var preserve_mode = (is_partial or options.preserve_section_build_mode or options.lock_only or prior_mode_opt == .build) and prior_mode_opt != null;
     var section_mode: manifest.BuildMode = if (preserve_mode)
         prior_mode_opt.?
     else if (options.explicit_allow_builds)
@@ -11961,6 +11964,8 @@ pub fn installTransactional(
             opts.section_build_mode = .build;
         }
         did_full_walk = true;
+        // The run covers the whole section now, so its first build changes the mode, as in a full install.
+        if (!options.preserve_section_build_mode and section_mode == .no_build) preserve_mode = false;
         if (is_weight_install) {
             opts.install_weight_full_walk = true;
             if (section_mode == .build) {

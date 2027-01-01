@@ -711,21 +711,20 @@ def approval_of_an_update_covers_its_builds(p: Project) -> None:
     """The printed commands are enough, also for a build on top of the updated packages."""
     for count, names in enumerate((["left"], ["left", "right"])):
         q = Project(p.root / f"case{count}", p.qpk)
-        repo = Monorepo(q)
-        for name in ("left", "right", "apart"):
-            repo.package(f"packages/{name}")
-        repo.package("packages/top", repo.need("packages/left") + repo.need("packages/right"))
-        repo.release("packages/left", "packages/right", "packages/apart", "packages/top")
-        for name in ("left", "right", "apart", "top"):
-            build = "cat ../left/data ../right/data > marker" if name == "top" else "cp data marker"
-            repo.depend(f"packages/{name}", build)
+        copy = "cp data marker"
+        folders = {name: q.depend(name, copy) for name in ("left", "right", "apart")}
+        top = q.depend("top", "cat .quickpack/libs/left/data .quickpack/libs/right/data > marker")
+        manifest = top / "quickpack.yaml"
+        # With the same folder and build as in the project, so that both name one installed package.
+        manifest.write_text(manifest.read_text() + "libs:\n" + "".join(
+            f'  {name}:\n    source: path\n    path: {folders[name]}\n    build: "{copy}"\n' for name in ("left", "right")))
         home = q.root / "home/global"
         home.mkdir(parents=True, exist_ok=True)
         (home / "quickpack.yaml").write_text((q.dir / "quickpack.yaml").read_text())
+        q.ok("lock", "-g")
         q.ok("install", "-g", "--no-build")
         for name in names:
-            repo.package(f"packages/{name}", version="0.1.1", data="v2")
-        repo.release(*(f"packages/{name}" for name in names), version="0.1.1")
+            (folders[name] / "data").write_text("v2\n")
         r = q.run("update", "-g", *names)
         assert r.returncode != 0 and r.stderr.strip().endswith("error: BuildApprovalRequired"), f"{names}: {r.stderr[-400:]}"
         lines = r.stderr.splitlines()
@@ -735,7 +734,8 @@ def approval_of_an_update_covers_its_builds(p: Project) -> None:
         r = q.run(*approve)
         assert r.returncode == 0 and "qpk: top build" in r.stderr and "qpk: apart build" not in r.stderr, f"{names}: {r.stderr[-600:]}"
         q.ok("approve", "-g")
-        q.ok(*update)
+        r = q.run(*update)
+        assert r.returncode == 0, f"{names}: the printed update says: {r.stderr[-2500:]}"
         want = "v2\n" + ("v2\n" if "right" in names else "v1\n")
         got = (home / ".quickpack/libs/top/marker").read_text()
         assert got == want, f"{names}: top was built from {got!r}"
