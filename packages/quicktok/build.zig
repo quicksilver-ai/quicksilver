@@ -282,6 +282,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .imports = &.{
                 .{ .name = "fsopen", .module = fsopen_mod },
+                .{ .name = "quickformats", .module = quickformats_mod },
                 .{ .name = "quicktok", .module = quicktok_mod },
                 .{ .name = "quicktok_golden_opts", .module = golden_opts.createModule() },
             },

@@ -68,6 +68,7 @@ To read a file from disk, use `GgufFile.open(gpa, path)`. It maps the file into 
 | [`parseHeader`](src/containers/safetensors_meta.zig) | Reads the names, types, shapes and positions of the tensors in a Safetensors file. |
 | [`config_json`](src/containers/config_json.zig) | Reads how a model was quantized from its `config.json`. |
 | [`tiktoken`](src/containers/tiktoken.zig) | Turns a `tiktoken.model` and its `tokenizer_config.json` into the text of a `tokenizer.json`. |
+| [`tokenizer_json`](src/containers/tokenizer_json.zig) | Gives the text of each token of a `tokenizer.json` with the decoder ByteLevel. It does not encode text; [quicktok](../quicktok/README.md) does. |
 | [`detectGguf`, `detectSafetensors`](src/detect.zig) | Find the format of every tensor in a model. |
 | [`WeightPlan`](src/decode_cpu.zig) | Decodes the rows of one weight matrix to BF16 or INT8. |
 | [`fwht256`](src/transforms/hadamard.zig) | The Hadamard transform, which the HINT formats need. |
