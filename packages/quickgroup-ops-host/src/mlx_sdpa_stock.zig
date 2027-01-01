@@ -966,6 +966,24 @@ pub fn scratchForSplit(B: u32, HQ: u32, SQ: u32, blocks: u32, D: u32) Error![3]S
     return scratchFor2Pass(.float32, B, HQ, SQ, blocks, D);
 }
 
+/// Scratch buffers required for `.full_nax_pad96` (`D in {72, 80}` padded to `96` on NAX):
+/// `[0] = q_pad [B, HQ, SQ, 96]`, `[1] = k_pad [B, HKV, SK, 96]`,
+/// `[2] = v_pad [B, HKV, SK, 96]`, `[3] = o_pad [B, HQ, SQ, 96]`.
+pub fn scratchForPad96(dt: types.DType, B: u32, HQ: u32, HKV: u32, SQ: u32, SK: u32) Error![4]ScratchSpec {
+    if (dt != .bfloat16 and dt != .float16) return Error.InvalidDType;
+    const b_i32 = std.math.cast(i32, B) orelse return Error.InvalidShape;
+    const hq_i32 = std.math.cast(i32, HQ) orelse return Error.InvalidShape;
+    const hkv_i32 = std.math.cast(i32, HKV) orelse return Error.InvalidShape;
+    const sq_i32 = std.math.cast(i32, SQ) orelse return Error.InvalidShape;
+    const sk_i32 = std.math.cast(i32, SK) orelse return Error.InvalidShape;
+    return .{
+        .{ .dims = .{ b_i32, hq_i32, sq_i32, 96, 0 }, .ndim = 4, .dtype = dt },
+        .{ .dims = .{ b_i32, hkv_i32, sk_i32, 96, 0 }, .ndim = 4, .dtype = dt },
+        .{ .dims = .{ b_i32, hkv_i32, sk_i32, 96, 0 }, .ndim = 4, .dtype = dt },
+        .{ .dims = .{ b_i32, hq_i32, sq_i32, 96, 0 }, .ndim = 4, .dtype = dt },
+    };
+}
+
 /// Single owner of the scratch buffers needed for `p` (`null` for single-pass / full / non-fused plans).
 pub fn scratch(p: StockSdpaPlan, shape: StockSdpaShape) Error!?[3]ScratchSpec {
     return switch (p) {
@@ -2556,6 +2574,8 @@ pub const DispatchFusedOpts = struct {
     vector_mask_strides: VectorMaskStrides = .{},
     sinks: ?Tensor = null,
     scratch: [3]?Tensor = .{ null, null, null },
+    /// For `.full_nax_pad96`: `{ q_pad, k_pad, v_pad, o_pad }` sized by `scratchForPad96`.
+    pad96_scratch: [4]?Tensor = .{ null, null, null, null },
     is_causal: bool = false,
     window_size: i32 = -1,
     k_avail_bytes: u64 = 0,
@@ -2563,12 +2583,159 @@ pub const DispatchFusedOpts = struct {
     caller: MathCaller = .mlx_abi,
 };
 
+fn tensorsOverlapBytes(a: Tensor, b: Tensor) bool {
+    const ab = a.mtlBuf() orelse return false;
+    const bb = b.mtlBuf() orelse return false;
+    if (ab != bb) return false;
+    const a_len = a.nbytes();
+    const b_len = b.nbytes();
+    if (a_len == 0 or b_len == 0) return false;
+    const a_off = a.byteOffset();
+    const b_off = b.byteOffset();
+    const a_end = std.math.add(usize, a_off, a_len) catch return true;
+    const b_end = std.math.add(usize, b_off, b_len) catch return true;
+    return a_off < b_end and b_off < a_end;
+}
+
+fn reinterpretAsContigBf16(t: Tensor) Error!Tensor {
+    const n = t.elemCount();
+    const n_i32 = std.math.cast(i32, n) orelse return Error.InvalidShape;
+    var view = t;
+    view.dtype = .bfloat16;
+    view.ndim = 1;
+    view.shape = @splat(0);
+    view.strides = @splat(0);
+    view.shape[0] = n_i32;
+    view.strides[0] = 1;
+    return view;
+}
+
+fn view2dRows(t: Tensor, rows: u64, cols: u32, row_stride: i64) Error!Tensor {
+    const r_i32 = std.math.cast(i32, rows) orelse return Error.InvalidShape;
+    const c_i32 = std.math.cast(i32, cols) orelse return Error.InvalidShape;
+    var view = t;
+    view.ndim = 2;
+    view.shape = @splat(0);
+    view.strides = @splat(0);
+    view.shape[0] = r_i32;
+    view.shape[1] = c_i32;
+    view.strides[0] = row_stride;
+    view.strides[1] = 1;
+    return view;
+}
+
+/// Dispatches Stock MLX's `.full_nax_pad96` attention path (`D in {72, 80}`, `bf16`/`f16`,
+/// non-causal, unmasked, no sinks, NAX Metal 4.0) inside one command encoder using caller-supplied
+/// `pad96_scratch` (`{ q_pad, k_pad, v_pad, o_pad }` from `scratchForPad96`).
+/// Accepts contiguous `q, k, v` and either contiguous `[B, HQ, SQ, D]` or head-inner transposed
+/// (`{HQ*SQ*D, D, HQ*D, 1}`) output `o`.
+pub fn dispatchFullPad96(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    o: Tensor,
+    scale: f32,
+    pad96_scratch: [4]Tensor,
+    window_size: i32,
+    caller: MathCaller,
+) Error!void {
+    if (dev.vt.kind != .metal or !dev.info.supportsNax()) return Error.UnsupportedOperation;
+    if (window_size == 0 or window_size < -1) return Error.InvalidShape;
+    if (q.dtype != .bfloat16 and q.dtype != .float16) return Error.InvalidDType;
+    if (k.dtype != q.dtype or v.dtype != q.dtype or o.dtype != q.dtype) return Error.InvalidDType;
+    if (q.ndim != 4 or k.ndim != 4 or v.ndim != 4 or o.ndim != 4) return Error.InvalidShape;
+
+    const B = std.math.cast(u32, q.shape[0]) orelse return Error.InvalidShape;
+    const HQ = std.math.cast(u32, q.shape[1]) orelse return Error.InvalidShape;
+    const SQ = std.math.cast(u32, q.shape[2]) orelse return Error.InvalidShape;
+    const D = std.math.cast(u32, q.shape[3]) orelse return Error.InvalidShape;
+    const HKV = std.math.cast(u32, k.shape[1]) orelse return Error.InvalidShape;
+    const SK = std.math.cast(u32, k.shape[2]) orelse return Error.InvalidShape;
+    if (D != 72 and D != 80) return Error.InvalidShape;
+    if (HQ == 0 or HKV == 0 or (HQ % HKV) != 0) return Error.InvalidShape;
+    if (k.shape[0] != q.shape[0] or k.shape[3] != q.shape[3]) return Error.InvalidShape;
+    if (v.shape[0] != q.shape[0] or v.shape[1] != k.shape[1] or v.shape[2] != k.shape[2] or v.shape[3] != q.shape[3]) return Error.InvalidShape;
+    if (o.shape[0] != q.shape[0] or o.shape[1] != q.shape[1] or o.shape[2] != q.shape[2] or o.shape[3] != q.shape[3]) return Error.InvalidShape;
+    if (!q.isRowContiguous() or !k.isRowContiguous() or !v.isRowContiguous()) return Error.InvalidShape;
+
+    const o_contig = o.isRowContiguous();
+    const o_transposed = !o_contig and o.strides[3] == 1 and
+        o.strides[1] == @as(i64, D) and
+        o.strides[2] == @as(i64, HQ) * @as(i64, D) and
+        o.strides[0] == @as(i64, HQ) * @as(i64, SQ) * @as(i64, D);
+    if (!o_contig and !o_transposed) return Error.InvalidShape;
+
+    const io_bufs = [_]Tensor{ q, k, v, o };
+    for (io_bufs) |io| {
+        if (!op_contract.isByteOffsetAligned(io.facts(), 2)) return Error.InvalidShape;
+    }
+
+    const q_pad = pad96_scratch[0];
+    const k_pad = pad96_scratch[1];
+    const v_pad = pad96_scratch[2];
+    const o_pad = pad96_scratch[3];
+    const expected = try scratchForPad96(q.dtype, B, HQ, HKV, SQ, SK);
+    for (pad96_scratch, expected) |s, exp| {
+        if (s.dtype != exp.dtype or s.ndim != 4 or !s.isRowContiguous()) return Error.InvalidShape;
+        if (!op_contract.isByteOffsetAligned(s.facts(), 2)) return Error.InvalidShape;
+        for (0..4) |d_idx| {
+            if (s.shape[d_idx] != exp.dims[d_idx]) return Error.InvalidShape;
+        }
+    }
+
+    // Fail-closed aliasing check: scratch buffers must be pairwise disjoint and disjoint from q, k, v, o;
+    // output `o` must not overlap `q, k, v`.
+    for (0..4) |i| {
+        for (i + 1..4) |j| {
+            if (tensorsOverlapBytes(pad96_scratch[i], pad96_scratch[j])) return Error.InvalidShape;
+        }
+        for (io_bufs) |io| {
+            if (tensorsOverlapBytes(pad96_scratch[i], io)) return Error.InvalidShape;
+        }
+    }
+    if (tensorsOverlapBytes(o, q) or tensorsOverlapBytes(o, k) or tensorsOverlapBytes(o, v)) return Error.InvalidShape;
+
+    if (B == 0 or SQ == 0 or SK == 0) return;
+
+    // 1. Zero-fill q_pad, k_pad, v_pad (0x0000 is exact +0.0 for both bf16 and f16).
+    try ops.fillBf16(dev, cache, enc, try reinterpretAsContigBf16(q_pad), 0.0);
+    try ops.fillBf16(dev, cache, enc, try reinterpretAsContigBf16(k_pad), 0.0);
+    try ops.fillBf16(dev, cache, enc, try reinterpretAsContigBf16(v_pad), 0.0);
+    if (enc.recorder == null) enc.memoryBarrierBuffers();
+
+    // 2. Place q, k, v into [..., 0..D) of q_pad, k_pad, v_pad.
+    try ops.placeLastDimU16(dev, cache, enc, q, q_pad);
+    try ops.placeLastDimU16(dev, cache, enc, k, k_pad);
+    try ops.placeLastDimU16(dev, cache, enc, v, v_pad);
+    if (enc.recorder == null) enc.memoryBarrierBuffers();
+
+    // 3. Run Stock MLX NAX Flash Attention at D=96 with original `scale = 1/sqrt(D)`.
+    var o_pad_sdpa = o_pad;
+    if (o_transposed) {
+        o_pad_sdpa.strides[0] = @as(i64, HQ) * @as(i64, SQ) * 96;
+        o_pad_sdpa.strides[1] = 96;
+        o_pad_sdpa.strides[2] = @as(i64, HQ) * 96;
+        o_pad_sdpa.strides[3] = 1;
+    }
+    try dispatchFull(dev, cache, enc, q_pad, k_pad, v_pad, null, .{ 0, 0, 0 }, null, o_pad_sdpa, scale, false, window_size, true, 64, 32, 4, 1, caller);
+    if (enc.recorder == null) enc.memoryBarrierBuffers();
+
+    // 4. Slice [..., 0..D) of o_pad into o (identical 2D row layout for both contiguous and head-inner transposed o).
+    const total_rows = @as(u64, B) * @as(u64, HQ) * @as(u64, SQ);
+    const o_pad_2d = try view2dRows(o_pad, total_rows, D, 96);
+    const o_2d = try view2dRows(o, total_rows, D, @as(i64, D));
+    try ops.copyStrided(dev, cache, enc, o_pad_2d, o_2d);
+}
+
 /// Single fused Metal dispatcher for any plan returned by `plan(...)` (`#1302`).
 /// Shared by stand-in hooks and tests so every fused Stock MLX variant runs through the exact same
 /// vendored kernels as `mlx_fast_scaled_dot_product_attention`.
-/// Refuses multi-op / non-fused plans (`.unfused`, `.full_blocked_d512`, `.full_nax_pad96`,
-/// `.refuse_force_fused`, `.unavailable`) with `Error.UnsupportedOperation`; the single unfused
-/// and multi-op graph implementations stay in `packages/quickmlx/src/mlx.zig`.
+/// Refuses multi-op / non-fused plans (`.unfused`, `.full_blocked_d512`, `.refuse_force_fused`,
+/// `.unavailable`) with `Error.UnsupportedOperation`; `.full_nax_pad96` dispatches through
+/// `dispatchFullPad96` when `opts.pad96_scratch` is supplied.
 pub fn dispatchFused(
     dev: Device,
     cache: *PipelineCache,
@@ -2583,7 +2750,15 @@ pub fn dispatchFused(
 ) Error!void {
     if (dev.vt.kind != .metal) return Error.UnsupportedOperation;
     switch (p) {
-        .refuse_force_fused, .unfused, .full_blocked_d512, .full_nax_pad96, .unavailable => return Error.UnsupportedOperation,
+        .refuse_force_fused, .unfused, .full_blocked_d512, .unavailable => return Error.UnsupportedOperation,
+        .full_nax_pad96 => {
+            if (opts.is_causal or opts.mask != null or opts.sinks != null) return Error.UnsupportedOperation;
+            const q_pad = opts.pad96_scratch[0] orelse return Error.InvalidShape;
+            const k_pad = opts.pad96_scratch[1] orelse return Error.InvalidShape;
+            const v_pad = opts.pad96_scratch[2] orelse return Error.InvalidShape;
+            const o_pad = opts.pad96_scratch[3] orelse return Error.InvalidShape;
+            return dispatchFullPad96(dev, cache, enc, q, k, v, o, scale, .{ q_pad, k_pad, v_pad, o_pad }, opts.window_size, opts.caller);
+        },
         .vector_1pass => |v1| {
             if (q.ndim != 4 or v.ndim != 4 or q.shape[3] <= 0 or v.shape[3] <= 0) return Error.InvalidShape;
             const has_mask = (opts.mask != null);

@@ -60,4 +60,19 @@ pub const OPS_NORM_REDUCE = [_][:0]const u8{
     "qs_fus__ops_softmax_axis_f32",
 };
 
-pub const USED_KERNELS = OPS_MATMUL ++ NAX_OPS ++ OPS_NORM_REDUCE;
+pub const OPS_GELU = [_][:0]const u8{
+    "qs_fus__mlx_u1_gelu_v_bf16",
+    "qs_fus__mlx_u1_gelu_vn_bf16",
+    "qs_fus__mlx_u1_gelu_v_f16",
+    "qs_fus__mlx_u1_gelu_vn_f16",
+    "qs_fus__mlx_u1_gelu_v_f32",
+    "qs_fus__mlx_u1_gelu_vn_f32",
+    "qs_fus__mlx_u1_gelu_approx_v_bf16",
+    "qs_fus__mlx_u1_gelu_approx_vn_bf16",
+    "qs_fus__mlx_u1_gelu_approx_v_f16",
+    "qs_fus__mlx_u1_gelu_approx_vn_f16",
+    "qs_fus__mlx_u1_gelu_approx_v_f32",
+    "qs_fus__mlx_u1_gelu_approx_vn_f32",
+};
+
+pub const USED_KERNELS = OPS_MATMUL ++ NAX_OPS ++ OPS_NORM_REDUCE ++ OPS_GELU;
