@@ -295,6 +295,7 @@ const Stream = struct {
         return .{ .s = s };
     }
     /// Waits for the GPU, so never call it with an open `Submission`: that would block every commit on the stream.
+    /// Only a commit that failed part way waits with its `Submission` open, in `Command.waitGpu`.
     fn sync(s: *Stream) Error!void {
         try check(s.d.cu.cuStreamSynchronize(s.raw),"cuStreamSynchronize",error.CommandBufferExecutionFailed);
     }
@@ -1171,8 +1172,9 @@ const Command = struct {
         c.arena.deinit();
         release(c.stream);
     }
-    /// Waits for the GPU without an open `Submission`, see `Stream.sync`. A commit that failed part way
-    /// has no marker behind its launches, so this waits for the whole stream then.
+    /// A commit that failed part way has no marker behind its launches, so this waits for the whole
+    /// stream then. Its `Submission` stays open meanwhile: no later work joins that wait, and the command
+    /// keeps its place in the completion queue. The GPU never waits for the host here, so this ends.
     /// Returns the CUDA error, 0 if the GPU is proven done with the command.
     fn waitGpu(c: *Command) c_int {
         const d = c.stream.d;
@@ -1181,11 +1183,6 @@ const Command = struct {
         defer d.pop();
         if (c.failure != null) return d.cu.cuStreamSynchronize(c.stream.raw);
         return d.cu.cuEventSynchronize(c.marker.?);
-    }
-    fn queue(c: *Command) void {
-        c.queued = true;
-        retain(c);
-        c.stream.completer.push(&c.entry);
     }
     fn failed(c: *Command) Error!void {
         var name: ?[*:0]const u8 = null;
@@ -1707,19 +1704,20 @@ fn commit(p: H) Error!void {
     if (c.submitted) return error.CommandBufferCommitFailed;
     const s = c.stream;
     if (s.completer.inHandler()) return api.fail(error.CommandBufferCommitFailed,"a completion handler cannot commit on its own stream",.{});
-    {
-        const sub = s.submit();
-        defer sub.end();
-        if (enqueue(c, sub)) |_| {
-            for (c.signals.items) |signal| _ = signal.event.submitted.fetchMax(signal.value,.release);
-            return c.queue();
-        } else |err| c.failure = err;
+    const sub = s.submit();
+    defer sub.end();
+    if (enqueue(c, sub)) |_| {
+        for (c.signals.items) |signal| _ = signal.event.submitted.fetchMax(signal.value,.release);
+    } else |err| {
+        c.failure = err;
+        if (c.submitted) c.result = c.waitGpu();
+        if (c.result == 0) return err;
+        // Not proven done: the commit succeeds and the command ends as `CMD_STATUS_NOT_TERMINAL`. Its
+        // signals stay unsubmitted, so no later command can depend on them.
     }
-    if (c.submitted) c.result = c.waitGpu();
-    if (c.result == 0) return c.failure.?;
-    // Not proven done: the commit succeeds and the command ends as `CMD_STATUS_NOT_TERMINAL`. Its
-    // signals stay unsubmitted, so no later command can depend on them.
-    c.queue();
+    c.queued = true;
+    retain(c);
+    s.completer.push(&c.entry);
 }
 fn addCompletedHandler(p: H,fn_ptr: hal.CmdCompletedFn,ctx: ?H) Error!void {
     const c = as(Command,p);
