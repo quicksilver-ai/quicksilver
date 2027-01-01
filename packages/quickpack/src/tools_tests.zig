@@ -500,6 +500,99 @@ test "tools (#504): real curl sends HF_TOKEN via -K - stdin to loopback HTTP ser
     try std.testing.expectEqual(@as(u32, 4), ctx.authed_requests.load(.acquire));
 }
 
+test "a login for a download goes to its host and port, and not on to another one" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try makeAbsTmpPath(a, &tmp.sub_path);
+    defer a.free(root);
+
+    // Answers `/end` with a file, and every other path with a redirect to `next`.
+    const Site = struct {
+        server: std.Io.net.Server,
+        io_ctx: std.Io,
+        next: []const u8 = "",
+        stop: std.atomic.Value(bool) = .init(false),
+        started_with_login: u32 = 0,
+        ended: u32 = 0,
+        ended_with_login: u32 = 0,
+
+        fn port(self: *const @This()) u16 {
+            return self.server.socket.address.getPort();
+        }
+
+        fn serve(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                var pfd = [_]std.posix.pollfd{.{ .fd = self.server.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+                if ((std.posix.poll(&pfd, 50) catch return) == 0) continue;
+                var stream = self.server.accept(self.io_ctx) catch return;
+                defer stream.close(self.io_ctx);
+                var buf: [4096]u8 = undefined;
+                var len: usize = 0;
+                while (std.mem.indexOf(u8, buf[0..len], "\r\n\r\n") == null) {
+                    const rc = std.c.read(stream.socket.handle, buf[len..].ptr, buf.len - len);
+                    if (rc <= 0) return;
+                    len += @intCast(rc);
+                }
+                // The base64 form of `me:p"a\ss`.
+                const login = std.mem.indexOf(u8, buf[0..len], "\r\nAuthorization: Basic bWU6cCJhXHNz\r\n") != null;
+                const any_login = std.mem.indexOf(u8, buf[0..len], "\r\nAuthorization:") != null;
+                var out: [256]u8 = undefined;
+                const answer = if (std.mem.startsWith(u8, &buf, "GET /end ")) blk: {
+                    self.ended += 1;
+                    if (any_login) self.ended_with_login += 1;
+                    break :blk "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                } else blk: {
+                    if (login) self.started_with_login += 1;
+                    break :blk std.fmt.bufPrint(&out, "HTTP/1.1 302 Found\r\nLocation: {s}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{self.next}) catch return;
+                };
+                if (std.c.write(stream.socket.handle, answer.ptr, answer.len) < 0) return;
+            }
+        }
+    };
+    const any: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var first: Site = .{ .server = try any.listen(io, .{}), .io_ctx = io };
+    defer first.server.deinit(io);
+    var second: Site = .{ .server = try any.listen(io, .{}), .io_ctx = io };
+    defer second.server.deinit(io);
+
+    var user = "me".*;
+    var password = "p\"a\\ss".*;
+    for ([_]struct { host: []const u8, to: *Site }{
+        .{ .host = "127.0.0.1", .to = &second },
+        .{ .host = "localhost", .to = &first },
+    }) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.host});
+        var next_buf: [64]u8 = undefined;
+        first.next = try std.fmt.bufPrint(&next_buf, "http://{s}:{d}/end", .{ case.host, case.to.port() });
+        for ([_]*Site{ &first, &second }) |site| {
+            site.stop.store(false, .release);
+            site.started_with_login = 0;
+            site.ended = 0;
+            site.ended_with_login = 0;
+        }
+        const one = try std.Thread.spawn(.{}, Site.serve, .{&first});
+        const two = std.Thread.spawn(.{}, Site.serve, .{&second}) catch |err| {
+            first.stop.store(true, .release);
+            one.join();
+            return err;
+        };
+        const out_path = try std.fmt.allocPrint(a, "{s}/got", .{root});
+        defer a.free(out_path);
+        const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/start", .{first.port()});
+        defer a.free(url);
+        const got = tools.runVoid(a, io, .url_download, .{ .url = url, .out_path = out_path, .login = .{ .user = &user, .password = &password } });
+        for ([_]*Site{ &first, &second }) |site| site.stop.store(true, .release);
+        one.join();
+        two.join();
+        try got;
+        try std.testing.expectEqual(1, first.started_with_login);
+        try std.testing.expectEqual(1, case.to.ended);
+        try std.testing.expectEqual(0, case.to.ended_with_login);
+    }
+}
+
 test "tools (T3, I2): untrusted git rows enforce -c flags, GIT_TERMINAL_PROMPT=0, GIT_CEILING_DIRECTORIES, and per-tool env allowlist" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;

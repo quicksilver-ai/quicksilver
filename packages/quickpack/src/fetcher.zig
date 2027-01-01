@@ -25,6 +25,8 @@ const license = @import("license.zig");
 const one_tree = @import("one_tree.zig");
 const approval = @import("approval.zig");
 const home_env_mod = @import("home_env.zig");
+const address_mod = @import("address.zig");
+const logins = @import("logins.zig");
 const patcher = @import("patcher.zig");
 const patchsrc = @import("patchsrc.zig");
 const short_names = @import("short_names.zig");
@@ -72,6 +74,8 @@ pub const FetchError = error{
     WantsTerminal,
     InsecureUrl,
     InvalidSecret,
+    InvalidLoginFile,
+    LoginFileReadableByOthers,
     ReservedEnvKey,
     HashMismatch,
     LockFlagConflict,
@@ -364,18 +368,19 @@ pub fn formatDownloadFailureAlloc(
     defer allocator.free(status_str);
 
     const resume_note = if (preserved_part) " (partial kept; rerun to resume)" else "";
+    const shown: address_mod.WithoutLogins = .{ .text = label };
     const tail = stderrTailLine(stderr_raw);
     if (tail.len > 0) {
         return std.fmt.allocPrint(
             allocator,
-            "qpk: download of '{s}' failed: HTTP {s} ({s}){s}: {s}",
-            .{ label, code_str, status_str, resume_note, tail },
+            "qpk: download of '{f}' failed: HTTP {s} ({s}){s}: {s}",
+            .{ shown, code_str, status_str, resume_note, tail },
         );
     }
     return std.fmt.allocPrint(
         allocator,
-        "qpk: download of '{s}' failed: HTTP {s} ({s}){s}",
-        .{ label, code_str, status_str, resume_note },
+        "qpk: download of '{f}' failed: HTTP {s} ({s}){s}",
+        .{ shown, code_str, status_str, resume_note },
     );
 }
 
@@ -1132,8 +1137,8 @@ pub fn resolveGitRefFromListing(
         return FetchError.ShortCommitSha;
     } else {
         std.debug.print(
-            "qpk: git rev '{s}' for '{s}' not found in HEAD, refs/heads/*, or refs/tags/* of '{s}'\n",
-            .{ requested_ref, dep_name, git_url },
+            "qpk: git rev '{s}' for '{s}' not found in HEAD, refs/heads/*, or refs/tags/* of '{f}'\n",
+            .{ requested_ref, dep_name, address_mod.WithoutLogins{ .text = git_url } },
         );
     }
     return FetchError.VersionResolutionFailed;
@@ -1346,12 +1351,14 @@ fn parentDirOf(path: []const u8) []const u8 {
     return ".";
 }
 
-fn downloadVerified(a: Allocator, io: std.Io, url: []const u8, path: []const u8, expected: []const u8, tool_env: tools.EnvLookup) FetchError!void {
+/// `login` is only for an address that the user or a package wrote, never for one that a server named.
+fn downloadVerified(a: Allocator, io: std.Io, url: []const u8, login: ?tools.CurlLogin, path: []const u8, expected: []const u8, tool_env: tools.EnvLookup) FetchError!void {
     var attempt: u8 = 0;
     while (attempt < DOWNLOAD_MAX_ATTEMPTS) : (attempt += 1) {
         var dl_status: tools.Status = .{ .unknown = 0 };
         var dl_res = try tools.run(a, io, .url_download, .{
             .url = url,
+            .login = login,
             .out_path = path,
             .out_status = &dl_status,
             .env_lookup = tool_env,
@@ -4214,8 +4221,8 @@ pub fn bindEdge(
         };
     }
 
-    std.debug.print("qpk: no git tag in '{s}' satisfies SemVer range '{s}' for '{s}'\n", .{
-        git_url,
+    std.debug.print("qpk: no git tag in '{f}' satisfies SemVer range '{s}' for '{s}'\n", .{
+        address_mod.WithoutLogins{ .text = git_url },
         ver_range,
         dep.name,
     });
@@ -4569,36 +4576,23 @@ pub fn commitFileListAlloc(a: Allocator, stage_dir: []const u8, section: []const
     return list;
 }
 
-/// `url` for a message: the host and the path, without a user name or a password.
-fn urlWithoutUser(url: []const u8) []const u8 {
-    const host = if (std.mem.indexOf(u8, url, "://")) |i| i + 3 else return url;
-    const host_end = std.mem.indexOfScalarPos(u8, url, host, '/') orelse url.len;
-    const user_end = std.mem.lastIndexOfScalar(u8, url[host..host_end], '@') orelse return url[host..];
-    return url[host + user_end + 1 ..];
-}
-
 /// Returns `err`. For `SubdirNotFound` it first names the folder or the files that `dep` takes, and the
 /// source that does not have them.
 fn takeFailed(dep: *const manifest.DepSpec, err: FetchError) FetchError {
     if (err != FetchError.SubdirNotFound) return err;
     const source = switch (dep.source) {
         .github, .hf => dep.repo,
-        .git, .url => if (dep.url) |url| urlWithoutUser(url) else null,
+        .git, .url => dep.url,
         .path => dep.path,
     } orelse dep.name;
+    const shown: address_mod.WithoutLogins = .{ .text = source };
     if (dep.files.items.len == 0) {
-        std.debug.print("qpk: '{s}': '{s}' has no folder '{s}'\n", .{ dep.name, source, dep.subdir orelse "." });
+        std.debug.print("qpk: '{s}': '{f}' has no folder '{s}'\n", .{ dep.name, shown, dep.subdir orelse "." });
         return err;
     }
-    std.debug.print("qpk: '{s}': '{s}' does not have all of these `files:`:\n", .{ dep.name, source });
+    std.debug.print("qpk: '{s}': '{f}' does not have all of these `files:`:\n", .{ dep.name, shown });
     for (dep.files.items) |path| std.debug.print("  {f}\n", .{manifest.ScreenText{ .text = path }});
     return err;
-}
-
-test "a message names a repository without the user" {
-    try std.testing.expectEqualStrings("example.org/a/b@c.git", urlWithoutUser("https://me:key@example.org/a/b@c.git"));
-    try std.testing.expectEqualStrings("example.org/a.git", urlWithoutUser("https://example.org/a.git"));
-    try std.testing.expectEqualStrings("git@example.org:a.git", urlWithoutUser("git@example.org:a.git"));
 }
 
 /// Single entry and exit for all untrusted git dependency fetches (full, subdir sparse/non-sparse,
@@ -4630,7 +4624,8 @@ fn fetchCheckout(
 
     // A package that is a part of the repository starts as a clone without file content. When that
     // fails, the install fails: a download of the whole commit would take the longest just there.
-    const address = urlWithoutUser(git_url);
+    const address = try std.fmt.allocPrint(allocator, "{f}", .{address_mod.WithoutLogins{ .text = git_url }});
+    defer allocator.free(address);
     if (shape == .full) {
         try tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_args = &.{ "clone", "--depth", "1", "--", git_url, stage_dir }, .git_address = address, .ceiling_dir = stage_ceil, .env_lookup = tool_env });
     } else {
@@ -5265,9 +5260,11 @@ pub fn installDepWithOptions(
                 return FetchError.MissingSourceField;
             }
             _ = tools.classifyCurlUrl(url) catch |err| {
-                std.debug.print("qpk: refusing non-HTTPS url dependency '{s}': {s} (only https:// URLs are allowed)\n", .{ dep.name, url });
+                std.debug.print("qpk: refusing non-HTTPS url dependency '{s}': {f} (only https:// URLs are allowed)\n", .{ dep.name, address_mod.WithoutLogins{ .text = url } });
                 return err;
             };
+            var login = try logins.findAlloc(allocator, options.home_env, url);
+            defer if (login) |*l| l.deinit(allocator);
             const url_no_q = if (std.mem.indexOfAny(u8, url, "?#")) |q| url[0..q] else url;
             const raw_base = if (std.mem.lastIndexOfScalar(u8, url_no_q, '/')) |i| url_no_q[i + 1 ..] else "asset.bin";
             const base_name = if (manifest.isSafeName(raw_base)) raw_base else "asset.bin";
@@ -5280,14 +5277,14 @@ pub fn installDepWithOptions(
 
                 const archive_file = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dl_stage, base_name });
                 defer allocator.free(archive_file);
-                try downloadVerified(allocator, io, url, archive_file, expected, options.tool_env);
+                try downloadVerified(allocator, io, url, login, archive_file, expected, options.tool_env);
                 computed_pre_digest = extractArchiveSubdirInStagingWithLimits(allocator, io, archive_file, subdir, install_rel, dep.name, staging_parent, archiveLimitsFor(dep)) catch |err| return takeFailed(dep, err);
             } else {
                 try deleteRelTreeFsopen(allocator, install_rel);
                 cwd.createDirPath(io, install_rel) catch |err| return ioErr(err);
                 const dest_file = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, base_name });
                 url_dest_file = dest_file;
-                try downloadVerified(allocator, io, url, dest_file, expected, options.tool_env);
+                try downloadVerified(allocator, io, url, login, dest_file, expected, options.tool_env);
             }
             resolved = try depNormalizedLocationAlloc(allocator, dep);
         },
@@ -5387,7 +5384,7 @@ pub fn installDepWithOptions(
                             defer fsopen.deleteRelTreeBestEffort(allocator, dl_stage);
                             const archive_file = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dl_stage, sel.asset_name });
                             defer allocator.free(archive_file);
-                            try downloadVerified(allocator, io, sel.download_url, archive_file, &sel.sha256, options.tool_env);
+                            try downloadVerified(allocator, io, sel.download_url, null, archive_file, &sel.sha256, options.tool_env);
                             const extracted_digest = try extractArchiveRootInStagingWithLimitsAndEnv(
                                 allocator,
                                 io,
@@ -5465,7 +5462,7 @@ pub fn installDepWithOptions(
                                 if (identity_opt == null) {
                                     const src_file = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dl_stage, sel.source_asset_name });
                                     defer allocator.free(src_file);
-                                    try downloadVerified(allocator, io, sel.source_download_url, src_file, &sel.source_sha256, options.tool_env);
+                                    try downloadVerified(allocator, io, sel.source_download_url, null, src_file, &sel.source_sha256, options.tool_env);
                                     const src_extract = try makeUniqueStagingDirIn(allocator, io, staging_parent, "relsrc", dep.name);
                                     defer allocator.free(src_extract);
                                     defer fsopen.deleteRelTreeBestEffort(allocator, src_extract);
@@ -5579,8 +5576,8 @@ pub fn installDepWithOptions(
                     options.tool_env,
                 ) catch |err| {
                     if (err == error.Stalled) std.debug.print(
-                        "qpk: cannot fetch '{s}': the connection to {s} brings no data, or is too slow. Check the network and run the command again.\n",
-                        .{ dep.name, urlWithoutUser(git_url) },
+                        "qpk: cannot fetch '{s}': the connection to {f} brings no data, or is too slow. Check the network and run the command again.\n",
+                        .{ dep.name, address_mod.WithoutLogins{ .text = git_url } },
                     );
                     return err;
                 };

@@ -34,6 +34,11 @@ const rows = [_]Row{
         .tip = "write for example `github:<owner>/<repo>@<version>` or `path:<folder>`",
     },
     .{
+        .names = &.{ "InvalidLoginFile", "LoginFileReadableByOthers" },
+        .what = "the file with the logins for downloads cannot be used",
+        .tip = "each line of ~/.config/qpk/logins is `<host> <user> <password>`, and only you may read the file (`chmod 600`)",
+    },
+    .{
         .names = &.{"AddressHoldsLogin"},
         .what = "an address holds a login: a user name, a password or a token",
         .tip = "write the address without it; for git, use ssh or a credential helper of git; for a direct download, " ++

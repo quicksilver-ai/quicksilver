@@ -533,6 +533,8 @@ pub const Args = struct {
     out_status: ?*Status = null,
     /// Curl URL (`hf_api`, `hf_download`, `url_download`, `github_api`, `registry_api`).
     url: ?[]const u8 = null,
+    /// The login for the host of `url` (`url_download` only). It reaches curl on stdin.
+    login: ?CurlLogin = null,
     /// Put the response headers before the body in stdout (`hf_api`).
     include_headers: bool = false,
     /// Output file path (`hf_download`, `url_download`).
@@ -647,30 +649,55 @@ pub fn classifyCurlUrl(url: []const u8) Error!UrlProto {
 /// Returns `null` when `raw_token` is empty.
 pub fn buildCurlAuthConfig(allocator: Allocator, raw_token: []const u8) Error!?[]u8 {
     if (raw_token.len == 0) return null;
-    if (raw_token.len > MAX_HF_TOKEN_BYTES) return Error.InvalidSecret;
-    var extra: usize = 0;
-    for (raw_token) |c| {
-        if (c < 0x20 or c == 0x7f) return Error.InvalidSecret;
-        if (c == '"' or c == '\\') extra += 1;
-    }
-    const prefix = "header = \"Authorization: Bearer ";
-    const suffix = "\"\n";
-    const out = try allocator.alloc(u8, prefix.len + raw_token.len + extra + suffix.len);
-    errdefer allocator.free(out);
-    var pos: usize = 0;
-    @memcpy(out[pos .. pos + prefix.len], prefix);
-    pos += prefix.len;
-    for (raw_token) |c| {
-        if (c == '"' or c == '\\') {
-            out[pos] = '\\';
-            pos += 1;
-        }
-        out[pos] = c;
-        pos += 1;
-    }
-    @memcpy(out[pos .. pos + suffix.len], suffix);
-    return out;
+    return try curlConfigLineAlloc(allocator, "header = \"Authorization: Bearer ", &.{raw_token});
 }
+
+/// `head`, the parts of the secret with the quoting of curl, and the closing quote. One allocation of the
+/// exact size, so that no copy of the secret stays in freed memory.
+fn curlConfigLineAlloc(allocator: Allocator, head: []const u8, secret: []const []const u8) Error![]u8 {
+    const tail = "\"\n";
+    var len = head.len + tail.len;
+    for (secret) |part| {
+        if (part.len > MAX_HF_TOKEN_BYTES) return Error.InvalidSecret;
+        for (part) |c| {
+            if (c < 0x20 or c == 0x7f) return Error.InvalidSecret;
+            len += if (c == '"' or c == '\\') 2 else 1;
+        }
+    }
+    var out: std.ArrayListUnmanaged(u8) = try .initCapacity(allocator, len);
+    out.appendSliceAssumeCapacity(head);
+    for (secret) |part| for (part) |c| {
+        if (c == '"' or c == '\\') out.appendAssumeCapacity('\\');
+        out.appendAssumeCapacity(c);
+    };
+    out.appendSliceAssumeCapacity(tail);
+    return out.allocatedSlice();
+}
+
+test "error-path: curlConfigLineAlloc" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator) !void {
+            const line = try curlConfigLineAlloc(a, "user = \"", &.{ "me", ":", "p\"a\\ss" });
+            defer a.free(line);
+            try std.testing.expectEqualStrings("user = \"me:p\\\"a\\\\ss\"\n", line);
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
+    try std.testing.expectError(Error.InvalidSecret, curlConfigLineAlloc(std.testing.allocator, "user = \"", &.{"a\nurl = b"}));
+}
+
+/// A login for the host of one address (`logins.zig`). curl does not pass it on to another host or port.
+pub const CurlLogin = struct {
+    user: []u8,
+    password: []u8,
+
+    pub fn deinit(self: *CurlLogin, a: Allocator) void {
+        @memset(self.password, 0);
+        a.free(self.user);
+        a.free(self.password);
+    }
+};
 
 const MINIMAL_ALLOW_KEYS = [_][:0]const u8{
     "PATH",
@@ -1952,6 +1979,8 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
         if (args.env_lookup.effectiveGithubToken()) |tok| {
             auth_cfg = try buildCurlAuthConfig(allocator, tok);
         }
+    } else if (purpose == .url_download) {
+        if (args.login) |login| auth_cfg = try curlConfigLineAlloc(allocator, "user = \"", &.{ login.user, ":", login.password });
     }
 
     var child_env = try buildChildEnv(allocator, spec, args);
@@ -1988,7 +2017,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
         .hf_api, .hf_download, .url_download, .github_api, .registry_api => {
             const url = args.url orelse return Error.InsecureUrl;
             const proto = classifyCurlUrl(url) catch |err| {
-                std.debug.print("qpk: refusing non-HTTPS URL '{s}' (only https:// and 127.0.0.1 loopback URLs are permitted)\n", .{url});
+                std.debug.print("qpk: refusing non-HTTPS URL '{f}' (only https:// and 127.0.0.1 loopback URLs are permitted)\n", .{address.WithoutLogins{ .text = url }});
                 return err;
             };
             // `-q` MUST be first so curl disables ~/.curlrc.

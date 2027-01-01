@@ -750,7 +750,7 @@ YAML
         exit 1
       fi
       if [ "$variant" = "sparse-clone-fail" ]; then
-        grep -Fq "qpk: cannot clone github.com/fixture/m13.git" failed.log || { cat failed.log >&2; exit 1; }
+        grep -Fq "qpk: cannot clone https://github.com/fixture/m13.git" failed.log || { cat failed.log >&2; exit 1; }
       else
         test "$(wc -l < "$tmp/m13-sparse-co-fail.count" | tr -d ' ')" -eq 1
       fi
