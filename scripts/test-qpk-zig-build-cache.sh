@@ -491,7 +491,7 @@ z6_install() { # <case> <number of warnings> <places that `qpk scan` lists>...
   "$qpk" verify --endpoint cpu
   "$qpk" scan --endpoint cpu >"$log" 2>&1 || { echo "FAIL Z6 $name: scan is red" >&2; cat "$log" >&2; exit 1; }
   for want in "$@"; do
-    grep -F '[WARN]' "$log" | grep -Fq "$want" || { echo "FAIL Z6 $name: scan does not list '$want'" >&2; cat "$log" >&2; exit 1; }
+    grep -Fq "$want" <<<"$(grep -F '[WARN]' "$log")" || { echo "FAIL Z6 $name: scan does not list '$want'" >&2; cat "$log" >&2; exit 1; }
   done
 }
 notes='data/notes.bin:1 (priv-escalation)'
