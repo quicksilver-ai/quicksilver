@@ -172,6 +172,7 @@ fn validateAndReservePixels(
     opts: DecodeOptions,
     diag: ?*Diagnostic,
 ) MediaError!usize {
+    @setRuntimeSafety(true);
     if (width == 0 or height == 0) {
         setDiag(diag, "image dimensions must be >= 1x1");
         return error.InvalidImageData;
@@ -215,6 +216,7 @@ pub fn decodeDataUriImageWithOptionsAlloc(
     opts: DecodeOptions,
     diag: ?*Diagnostic,
 ) MediaError!DecodedImage {
+    @setRuntimeSafety(true);
     if (uri.len < 5 or !asciiEqlIgnoreCase(uri[0..5], "data:")) {
         setDiag(diag, "only base64 data:image/png or data:image/jpeg URIs are supported; remote URLs are refused");
         return error.UnsupportedImageUri;
@@ -317,6 +319,7 @@ pub fn decodeDataUriImageWithOptionsAlloc(
 const PNG_SIG = [_]u8{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
 
 fn paethPredictor(a: u8, b: u8, c: u8) u8 {
+    @setRuntimeSafety(true);
     const ia: i32 = a;
     const ib: i32 = b;
     const ic: i32 = c;
@@ -330,6 +333,7 @@ fn paethPredictor(a: u8, b: u8, c: u8) u8 {
 }
 
 fn unfilterPngRow(filter_type: u8, curr: []u8, prev: []const u8, bpp: usize) bool {
+    @setRuntimeSafety(true);
     switch (filter_type) {
         0 => return true,
         1 => {
@@ -373,6 +377,7 @@ fn pngRowToRgb(
     color_type: u8,
     palette: ?[]const u8,
 ) bool {
+    @setRuntimeSafety(true);
     const w: usize = width;
     switch (color_type) {
         0 => { // Grayscale (1, 2, 4, 8; 16-bit refused at IHDR to avoid Pillow I;16 mismatch)
@@ -481,6 +486,7 @@ pub fn decodePngWithOptionsAlloc(
     opts: DecodeOptions,
     diag: ?*Diagnostic,
 ) MediaError!DecodedImage {
+    @setRuntimeSafety(true);
     if (bytes.len < PNG_SIG.len or !std.mem.eql(u8, bytes[0..PNG_SIG.len], &PNG_SIG)) {
         setDiag(diag, "invalid PNG signature");
         return error.InvalidImageData;
@@ -702,6 +708,7 @@ const HuffTable = struct {
     num_vals: u16 = 0,
 
     fn build(bits: *const [16]u8, values: []const u8) ?HuffTable {
+        @setRuntimeSafety(true);
         var tbl: HuffTable = .{};
         if (values.len > 256) return null;
         if (values.len > 0) @memcpy(tbl.vals[0..values.len], values);
@@ -736,6 +743,7 @@ const JpegBitReader = struct {
     bit_count: u6 = 0,
 
     fn readBit(self: *JpegBitReader) ?u1 {
+        @setRuntimeSafety(true);
         if (self.bit_count == 0) {
             if (self.pos >= self.data.len) return null;
             const b = self.data[self.pos];
@@ -758,6 +766,7 @@ const JpegBitReader = struct {
     }
 
     fn readBits(self: *JpegBitReader, n: u5) ?u16 {
+        @setRuntimeSafety(true);
         var acc: u16 = 0;
         for (0..n) |_| {
             const bit = self.readBit() orelse return null;
@@ -767,6 +776,7 @@ const JpegBitReader = struct {
     }
 
     fn decodeHuff(self: *JpegBitReader, tbl: *const HuffTable) ?u8 {
+        @setRuntimeSafety(true);
         var code: i32 = 0;
         for (1..17) |len| {
             const bit = self.readBit() orelse return null;
@@ -781,6 +791,7 @@ const JpegBitReader = struct {
     }
 
     fn consumeRestartMarker(self: *JpegBitReader, expected_rst: u3) bool {
+        @setRuntimeSafety(true);
         self.bit_buf = 0;
         self.bit_count = 0;
         while (self.pos < self.data.len and self.data[self.pos] == 0xFF) {
@@ -796,6 +807,7 @@ const JpegBitReader = struct {
 };
 
 fn jpegExtend(v: u16, nbits: u5) i32 {
+    @setRuntimeSafety(true);
     if (nbits == 0) return 0;
     const half: u16 = @as(u16, 1) << @intCast(nbits - 1);
     if (v < half) {
@@ -804,48 +816,323 @@ fn jpegExtend(v: u16, nbits: u5) i32 {
     return @as(i32, v);
 }
 
-const IDCT_COS = blk: {
-    @setEvalBranchQuota(10_000);
-    var m: [8][8]f32 = undefined;
-    for (0..8) |u| {
-        const cu: f64 = if (u == 0) 1.0 / @sqrt(2.0) else 1.0;
-        for (0..8) |x| {
-            const angle = (@as(f64, @floatFromInt(2 * x + 1)) * @as(f64, @floatFromInt(u)) * std.math.pi) / 16.0;
-            m[u][x] = @floatCast(0.5 * cu * @cos(angle));
-        }
-    }
-    break :blk m;
-};
+inline fn descaleI64(x: i64, comptime n: u6) i64 {
+    @setRuntimeSafety(true);
+    return (x + (@as(i64, 1) << (n - 1))) >> n;
+}
 
+inline fn clampByteI64(v: i64) u8 {
+    @setRuntimeSafety(true);
+    if (v <= 0) return 0;
+    if (v >= 255) return 255;
+    return @intCast(v);
+}
+
+/// Exact IJG / libjpeg-turbo ISLOW integer 8x8 IDCT (`jidctint.c`, 13-bit fixed point),
+/// evaluated in `i64` intermediates so even adversarial 16-bit DQT inputs cannot overflow.
 fn idct8x8(coeffs: *const [64]i32, out: *[64]u8) void {
-    var tmp: [64]f32 = undefined;
-    // 1D IDCT on rows
-    for (0..8) |y| {
-        const row_off = y * 8;
-        for (0..8) |x| {
-            var sum: f32 = 0.0;
-            for (0..8) |u| {
-                sum += @as(f32, @floatFromInt(coeffs[row_off + u])) * IDCT_COS[u][x];
-            }
-            tmp[row_off + x] = sum;
+    @setRuntimeSafety(true);
+    const FIX_0_298631336: i64 = 2446;
+    const FIX_0_390180644: i64 = 3196;
+    const FIX_0_541196100: i64 = 4433;
+    const FIX_0_765366865: i64 = 6270;
+    const FIX_0_899976223: i64 = 7373;
+    const FIX_1_175875602: i64 = 9633;
+    const FIX_1_501321110: i64 = 12299;
+    const FIX_1_847759065: i64 = 15137;
+    const FIX_1_961570560: i64 = 16069;
+    const FIX_2_053119869: i64 = 16819;
+    const FIX_2_562915447: i64 = 20995;
+    const FIX_3_072711026: i64 = 25172;
+
+    var ws: [64]i64 = undefined;
+
+    // Pass 1: process columns -> workspace (scaled by PASS1_BITS = 2).
+    for (0..8) |col| {
+        const i0: i64 = coeffs[0 * 8 + col];
+        const i1: i64 = coeffs[1 * 8 + col];
+        const i2: i64 = coeffs[2 * 8 + col];
+        const i3: i64 = coeffs[3 * 8 + col];
+        const i4: i64 = coeffs[4 * 8 + col];
+        const i5: i64 = coeffs[5 * 8 + col];
+        const i6: i64 = coeffs[6 * 8 + col];
+        const i7: i64 = coeffs[7 * 8 + col];
+
+        if (i1 == 0 and i2 == 0 and i3 == 0 and i4 == 0 and i5 == 0 and i6 == 0 and i7 == 0) {
+            const dcval = i0 << 2;
+            for (0..8) |row| ws[row * 8 + col] = dcval;
+            continue;
         }
+
+        const z1_e = (i2 + i6) * FIX_0_541196100;
+        const tmp2_e = z1_e + i6 * (-FIX_1_847759065);
+        const tmp3_e = z1_e + i2 * FIX_0_765366865;
+        const tmp0_e = (i0 + i4) << 13;
+        const tmp1_e = (i0 - i4) << 13;
+        const tmp10 = tmp0_e + tmp3_e;
+        const tmp13 = tmp0_e - tmp3_e;
+        const tmp11 = tmp1_e + tmp2_e;
+        const tmp12 = tmp1_e - tmp2_e;
+
+        var tmp0 = i7;
+        var tmp1 = i5;
+        var tmp2 = i3;
+        var tmp3 = i1;
+        var z1 = tmp0 + tmp3;
+        var z2 = tmp1 + tmp2;
+        var z3 = tmp0 + tmp2;
+        var z4 = tmp1 + tmp3;
+        const z5 = (z3 + z4) * FIX_1_175875602;
+        tmp0 *= FIX_0_298631336;
+        tmp1 *= FIX_2_053119869;
+        tmp2 *= FIX_3_072711026;
+        tmp3 *= FIX_1_501321110;
+        z1 *= -FIX_0_899976223;
+        z2 *= -FIX_2_562915447;
+        z3 *= -FIX_1_961570560;
+        z4 *= -FIX_0_390180644;
+        z3 += z5;
+        z4 += z5;
+        tmp0 += z1 + z3;
+        tmp1 += z2 + z4;
+        tmp2 += z2 + z3;
+        tmp3 += z1 + z4;
+
+        ws[0 * 8 + col] = descaleI64(tmp10 + tmp3, 11);
+        ws[7 * 8 + col] = descaleI64(tmp10 - tmp3, 11);
+        ws[1 * 8 + col] = descaleI64(tmp11 + tmp2, 11);
+        ws[6 * 8 + col] = descaleI64(tmp11 - tmp2, 11);
+        ws[2 * 8 + col] = descaleI64(tmp12 + tmp1, 11);
+        ws[5 * 8 + col] = descaleI64(tmp12 - tmp1, 11);
+        ws[3 * 8 + col] = descaleI64(tmp13 + tmp0, 11);
+        ws[4 * 8 + col] = descaleI64(tmp13 - tmp0, 11);
     }
-    // 1D IDCT on columns + level shift (+128) + clamp
-    for (0..8) |x| {
-        for (0..8) |y| {
-            var sum: f32 = 0.0;
-            for (0..8) |v| {
-                sum += tmp[v * 8 + x] * IDCT_COS[v][y];
-            }
-            const shifted = @round(sum + 128.0);
-            const clamped = std.math.clamp(shifted, 0.0, 255.0);
-            out[y * 8 + x] = @intFromFloat(clamped);
+
+    // Pass 2: process rows -> clamped 8-bit samples (+128 level shift).
+    for (0..8) |row| {
+        const off = row * 8;
+        const w0 = ws[off + 0];
+        const w1 = ws[off + 1];
+        const w2 = ws[off + 2];
+        const w3 = ws[off + 3];
+        const w4 = ws[off + 4];
+        const w5 = ws[off + 5];
+        const w6 = ws[off + 6];
+        const w7 = ws[off + 7];
+
+        if (w1 == 0 and w2 == 0 and w3 == 0 and w4 == 0 and w5 == 0 and w6 == 0 and w7 == 0) {
+            const dcval = clampByteI64(descaleI64(w0, 5) + 128);
+            @memset(out[off .. off + 8], dcval);
+            continue;
         }
+
+        const z1_e = (w2 + w6) * FIX_0_541196100;
+        const tmp2_e = z1_e + w6 * (-FIX_1_847759065);
+        const tmp3_e = z1_e + w2 * FIX_0_765366865;
+        const tmp0_e = (w0 + w4) << 13;
+        const tmp1_e = (w0 - w4) << 13;
+        const tmp10 = tmp0_e + tmp3_e;
+        const tmp13 = tmp0_e - tmp3_e;
+        const tmp11 = tmp1_e + tmp2_e;
+        const tmp12 = tmp1_e - tmp2_e;
+
+        var tmp0 = w7;
+        var tmp1 = w5;
+        var tmp2 = w3;
+        var tmp3 = w1;
+        var z1 = tmp0 + tmp3;
+        var z2 = tmp1 + tmp2;
+        var z3 = tmp0 + tmp2;
+        var z4 = tmp1 + tmp3;
+        const z5 = (z3 + z4) * FIX_1_175875602;
+        tmp0 *= FIX_0_298631336;
+        tmp1 *= FIX_2_053119869;
+        tmp2 *= FIX_3_072711026;
+        tmp3 *= FIX_1_501321110;
+        z1 *= -FIX_0_899976223;
+        z2 *= -FIX_2_562915447;
+        z3 *= -FIX_1_961570560;
+        z4 *= -FIX_0_390180644;
+        z3 += z5;
+        z4 += z5;
+        tmp0 += z1 + z3;
+        tmp1 += z2 + z4;
+        tmp2 += z2 + z3;
+        tmp3 += z1 + z4;
+
+        out[off + 0] = clampByteI64(descaleI64(tmp10 + tmp3, 18) + 128);
+        out[off + 7] = clampByteI64(descaleI64(tmp10 - tmp3, 18) + 128);
+        out[off + 1] = clampByteI64(descaleI64(tmp11 + tmp2, 18) + 128);
+        out[off + 6] = clampByteI64(descaleI64(tmp11 - tmp2, 18) + 128);
+        out[off + 2] = clampByteI64(descaleI64(tmp12 + tmp1, 18) + 128);
+        out[off + 5] = clampByteI64(descaleI64(tmp12 - tmp1, 18) + 128);
+        out[off + 3] = clampByteI64(descaleI64(tmp13 + tmp0, 18) + 128);
+        out[off + 4] = clampByteI64(descaleI64(tmp13 - tmp0, 18) + 128);
     }
 }
 
-fn clampByte(v: f32) u8 {
-    return @intFromFloat(std.math.clamp(@round(v), 0.0, 255.0));
+/// Exact libjpeg-turbo 16-bit fixed-point YCbCr -> RGB conversion (`jdcolor.c`).
+inline fn ycbcrToRgb(y_u8: u8, cb_u8: u8, cr_u8: u8, dst: *[3]u8) void {
+    @setRuntimeSafety(true);
+    const y: i64 = y_u8;
+    const cb: i64 = @as(i64, cb_u8) - 128;
+    const cr: i64 = @as(i64, cr_u8) - 128;
+    dst[0] = clampByteI64(y + ((91881 * cr + 32768) >> 16));
+    dst[1] = clampByteI64(y + ((-22554 * cb - 46802 * cr + 32768) >> 16));
+    dst[2] = clampByteI64(y + ((116130 * cb + 32768) >> 16));
+}
+
+/// Exact libjpeg-turbo fancy triangle chroma upsampling (`jdsample.c`) for one output scanline.
+fn upsampleComponentLine(
+    c: JpegComponent,
+    max_h: u8,
+    max_v: u8,
+    width: usize,
+    height: usize,
+    my: usize,
+    dy: usize,
+    stride: usize,
+    curr_plane: []const u8,
+    above_line: ?[]const u8,
+    below_line: ?[]const u8,
+    out_line: []u8,
+) void {
+    @setRuntimeSafety(true);
+    const comp_h: usize = @as(usize, c.v_samp) * 8;
+    const valid_cw: usize = (width * c.h_samp + max_h - 1) / max_h;
+    const valid_ch: usize = (height * c.v_samp + max_v - 1) / max_v;
+
+    if (c.h_samp == max_h and c.v_samp == max_v) {
+        const src = curr_plane[dy * stride .. dy * stride + width];
+        @memcpy(out_line[0..width], src);
+        return;
+    }
+
+    if (c.h_samp * 2 == max_h and c.v_samp == max_v) {
+        // h2v1_fancy_upsample (4:2:2)
+        const src = curr_plane[dy * stride .. dy * stride + valid_cw];
+        for (0..valid_cw) |x| {
+            const cur: u32 = src[x];
+            const v0: u8 = if (x == 0)
+                src[0]
+            else
+                @intCast((3 * cur + @as(u32, src[x - 1]) + 1) >> 2);
+            const v1: u8 = if (x + 1 >= valid_cw)
+                src[x]
+            else
+                @intCast((3 * cur + @as(u32, src[x + 1]) + 2) >> 2);
+            if (2 * x < width) out_line[2 * x] = v0;
+            if (2 * x + 1 < width) out_line[2 * x + 1] = v1;
+        }
+        return;
+    }
+
+    const local_cy = dy / 2;
+    const global_cy = my * comp_h + local_cy;
+    const half = dy & 1;
+    const curr_l = curr_plane[local_cy * stride .. local_cy * stride + valid_cw];
+    const neigh_l: []const u8 = if (half == 0) blk: {
+        if (local_cy > 0) break :blk curr_plane[(local_cy - 1) * stride .. (local_cy - 1) * stride + valid_cw];
+        if (above_line) |ab| break :blk ab[0..valid_cw];
+        break :blk curr_l;
+    } else blk: {
+        if (global_cy + 1 >= valid_ch) break :blk curr_l;
+        if (local_cy + 1 < comp_h) break :blk curr_plane[(local_cy + 1) * stride .. (local_cy + 1) * stride + valid_cw];
+        if (below_line) |bl| break :blk bl[0..valid_cw];
+        break :blk curr_l;
+    };
+
+    if (c.h_samp == max_h and c.v_samp * 2 == max_v) {
+        // h1v2 fancy upsample (4:4:0)
+        const bias: u32 = if (half == 0) 1 else 2;
+        for (0..width) |x| {
+            out_line[x] = @intCast((3 * @as(u32, curr_l[x]) + @as(u32, neigh_l[x]) + bias) >> 2);
+        }
+        return;
+    }
+
+    // h2v2_fancy_upsample (4:2:0)
+    for (0..valid_cw) |x| {
+        const cs_cur: u32 = 3 * @as(u32, curr_l[x]) + @as(u32, neigh_l[x]);
+        const v0: u8 = if (x == 0)
+            @intCast((4 * cs_cur + 8) >> 4)
+        else blk: {
+            const cs_prev: u32 = 3 * @as(u32, curr_l[x - 1]) + @as(u32, neigh_l[x - 1]);
+            break :blk @intCast((3 * cs_cur + cs_prev + 8) >> 4);
+        };
+        const v1: u8 = if (x + 1 >= valid_cw)
+            @intCast((4 * cs_cur + 7) >> 4)
+        else blk: {
+            const cs_next: u32 = 3 * @as(u32, curr_l[x + 1]) + @as(u32, neigh_l[x + 1]);
+            break :blk @intCast((3 * cs_cur + cs_next + 7) >> 4);
+        };
+        if (2 * x < width) out_line[2 * x] = v0;
+        if (2 * x + 1 < width) out_line[2 * x + 1] = v1;
+    }
+}
+
+fn emitJpegMcuRow(
+    my: usize,
+    width: usize,
+    height: usize,
+    num_comp: usize,
+    comps: *const [3]JpegComponent,
+    max_h: u8,
+    max_v: u8,
+    is_rgb: bool,
+    strides: *const [3]usize,
+    curr_planes: *const [3][]u8,
+    above_lines: *const [3]?[]const u8,
+    below_lines: *const [3]?[]const u8,
+    up_lines: *[3][]u8,
+    rgb: []u8,
+) void {
+    @setRuntimeSafety(true);
+    const mcu_h: usize = @as(usize, max_v) * 8;
+    const base_y = my * mcu_h;
+    const end_y = @min(base_y + mcu_h, height);
+
+    for (base_y..end_y) |py| {
+        const dy = py - base_y;
+        const row_off = py * width * 3;
+        if (num_comp == 1) {
+            const src = curr_planes[0][dy * strides[0] .. dy * strides[0] + width];
+            for (0..width) |px| {
+                const v = src[px];
+                rgb[row_off + px * 3] = v;
+                rgb[row_off + px * 3 + 1] = v;
+                rgb[row_off + px * 3 + 2] = v;
+            }
+            continue;
+        }
+        for (0..3) |ci| {
+            upsampleComponentLine(
+                comps[ci],
+                max_h,
+                max_v,
+                width,
+                height,
+                my,
+                dy,
+                strides[ci],
+                curr_planes[ci],
+                above_lines[ci],
+                below_lines[ci],
+                up_lines[ci],
+            );
+        }
+        if (is_rgb) {
+            for (0..width) |px| {
+                rgb[row_off + px * 3] = up_lines[0][px];
+                rgb[row_off + px * 3 + 1] = up_lines[1][px];
+                rgb[row_off + px * 3 + 2] = up_lines[2][px];
+            }
+        } else {
+            for (0..width) |px| {
+                ycbcrToRgb(up_lines[0][px], up_lines[1][px], up_lines[2][px], rgb[row_off + px * 3 ..][0..3]);
+            }
+        }
+    }
 }
 
 const JpegComponent = struct {
@@ -866,6 +1153,7 @@ fn decodeJpegBlock(
     dc_pred: *i32,
     out_pixels: *[64]u8,
 ) bool {
+    @setRuntimeSafety(true);
     var block: [64]i32 = @splat(0);
 
     // DC coefficient (overflow-safe: bound |dc_pred| <= 32768 and check i64 product).
@@ -923,6 +1211,7 @@ pub fn decodeJpegWithOptionsAlloc(
     opts: DecodeOptions,
     diag: ?*Diagnostic,
 ) MediaError!DecodedImage {
+    @setRuntimeSafety(true);
     if (bytes.len < 4 or bytes[0] != 0xFF or bytes[1] != 0xD8) {
         setDiag(diag, "invalid JPEG SOI marker");
         return error.InvalidImageData;
@@ -1189,10 +1478,42 @@ pub fn decodeJpegWithOptionsAlloc(
                 var mcu_idx: usize = 0;
                 var rst_expected: u3 = 0;
 
-                // Per-MCU decoded blocks: up to 3 components x 4 blocks (2x2 max sampling) x 64 pixels.
-                var mcu_blocks: [3][4][64]u8 = @splat(@splat(@splat(0)));
+                // Two-MCU-row sliding window (< 0.4 MiB even at 4096x4096) so cross-MCU-seam
+                // fancy triangle chroma upsampling (`h2v2`/`h2v1`/`h1v2`) matches libjpeg-turbo
+                // byte-for-byte without allocating full-image chroma planes.
+                var strides: [3]usize = @splat(0);
+                var row_heights: [3]usize = @splat(0);
+                var row_a: [3][]u8 = .{ &.{}, &.{}, &.{} };
+                var row_b: [3][]u8 = .{ &.{}, &.{}, &.{} };
+                var prev_last: [3][]u8 = .{ &.{}, &.{}, &.{} };
+                var up_lines: [3][]u8 = .{ &.{}, &.{}, &.{} };
+                defer {
+                    for (0..3) |ci| {
+                        if (row_a[ci].len > 0) allocator.free(row_a[ci]);
+                        if (row_b[ci].len > 0) allocator.free(row_b[ci]);
+                        if (prev_last[ci].len > 0) allocator.free(prev_last[ci]);
+                        if (up_lines[ci].len > 0) allocator.free(up_lines[ci]);
+                    }
+                }
+                for (0..num_comp) |ci| {
+                    strides[ci] = mcu_cols * @as(usize, comps[ci].h_samp) * 8;
+                    row_heights[ci] = @as(usize, comps[ci].v_samp) * 8;
+                    row_a[ci] = try allocator.alloc(u8, strides[ci] * row_heights[ci]);
+                    if (mcu_rows > 1) {
+                        row_b[ci] = try allocator.alloc(u8, strides[ci] * row_heights[ci]);
+                        prev_last[ci] = try allocator.alloc(u8, strides[ci]);
+                    }
+                    if (num_comp == 3) {
+                        up_lines[ci] = try allocator.alloc(u8, @as(usize, width));
+                    }
+                }
+
+                var curr_planes: [3][]u8 = row_a;
+                var next_planes: [3][]u8 = row_b;
+                var block_px: [64]u8 = @splat(0);
 
                 for (0..mcu_rows) |my| {
+                    const target_planes = if (my == 0) &curr_planes else &next_planes;
                     for (0..mcu_cols) |mx| {
                         if (restart_interval > 0 and mcu_idx > 0 and (mcu_idx % restart_interval) == 0) {
                             if (!br.consumeRestartMarker(rst_expected)) {
@@ -1206,65 +1527,86 @@ pub fn decodeJpegWithOptionsAlloc(
                         for (0..ns) |si| {
                             const ci = comp_order[si];
                             const c = &comps[ci];
-                            const nblocks: usize = @as(usize, c.h_samp) * @as(usize, c.v_samp);
-                            for (0..nblocks) |bi| {
-                                if (!decodeJpegBlock(
-                                    &br,
-                                    &dc_huff[c.dc_id],
-                                    &ac_huff[c.ac_id],
-                                    &quant_tables[c.q_id],
-                                    &c.dc_pred,
-                                    &mcu_blocks[ci][bi],
-                                )) {
-                                    setDiag(diag, "corrupt JPEG entropy-coded block");
-                                    return error.InvalidImageData;
-                                }
-                            }
-                        }
-
-                        const base_y = my * mcu_h;
-                        const base_x = mx * mcu_w;
-                        const end_y = @min(base_y + mcu_h, @as(usize, height));
-                        const end_x = @min(base_x + mcu_w, @as(usize, width));
-                        for (base_y..end_y) |py| {
-                            const dy = py - base_y;
-                            const row_off = py * @as(usize, width) * 3;
-                            for (base_x..end_x) |px| {
-                                const dx = px - base_x;
-                                if (num_comp == 1) {
-                                    const bx = dx / 8;
-                                    const by = dy / 8;
-                                    const bi = by * comps[0].h_samp + bx;
-                                    const v = mcu_blocks[0][bi][(dy % 8) * 8 + (dx % 8)];
-                                    rgb[row_off + px * 3] = v;
-                                    rgb[row_off + px * 3 + 1] = v;
-                                    rgb[row_off + px * 3 + 2] = v;
-                                } else {
-                                    var samples: [3]u8 = undefined;
-                                    for (0..3) |ci| {
-                                        const c = comps[ci];
-                                        const sx = (dx * c.h_samp) / max_h;
-                                        const sy = (dy * c.v_samp) / max_v;
-                                        const bi = (sy / 8) * c.h_samp + (sx / 8);
-                                        samples[ci] = mcu_blocks[ci][bi][(sy % 8) * 8 + (sx % 8)];
+                            const st = strides[ci];
+                            for (0..c.v_samp) |by| {
+                                for (0..c.h_samp) |bx| {
+                                    if (!decodeJpegBlock(
+                                        &br,
+                                        &dc_huff[c.dc_id],
+                                        &ac_huff[c.ac_id],
+                                        &quant_tables[c.q_id],
+                                        &c.dc_pred,
+                                        &block_px,
+                                    )) {
+                                        setDiag(diag, "corrupt JPEG entropy-coded block");
+                                        return error.InvalidImageData;
                                     }
-                                    if (is_rgb) {
-                                        rgb[row_off + px * 3] = samples[0];
-                                        rgb[row_off + px * 3 + 1] = samples[1];
-                                        rgb[row_off + px * 3 + 2] = samples[2];
-                                    } else {
-                                        const y_f: f32 = @floatFromInt(samples[0]);
-                                        const cb_f: f32 = @as(f32, @floatFromInt(samples[1])) - 128.0;
-                                        const cr_f: f32 = @as(f32, @floatFromInt(samples[2])) - 128.0;
-                                        rgb[row_off + px * 3] = clampByte(y_f + 1.402 * cr_f);
-                                        rgb[row_off + px * 3 + 1] = clampByte(y_f - 0.344136 * cb_f - 0.714136 * cr_f);
-                                        rgb[row_off + px * 3 + 2] = clampByte(y_f + 1.772 * cb_f);
+                                    const ox = (mx * c.h_samp + bx) * 8;
+                                    const oy = by * 8;
+                                    for (0..8) |r| {
+                                        const dst_off = (oy + r) * st + ox;
+                                        @memcpy(target_planes[ci][dst_off .. dst_off + 8], block_px[r * 8 .. r * 8 + 8]);
                                     }
                                 }
                             }
                         }
                         mcu_idx += 1;
                     }
+
+                    if (my > 0) {
+                        var above_opt: [3]?[]const u8 = .{ null, null, null };
+                        var below_opt: [3]?[]const u8 = .{ null, null, null };
+                        for (0..num_comp) |ci| {
+                            if (my > 1) above_opt[ci] = prev_last[ci];
+                            below_opt[ci] = next_planes[ci][0..strides[ci]];
+                        }
+                        emitJpegMcuRow(
+                            my - 1,
+                            width,
+                            height,
+                            num_comp,
+                            &comps,
+                            max_h,
+                            max_v,
+                            is_rgb,
+                            &strides,
+                            &curr_planes,
+                            &above_opt,
+                            &below_opt,
+                            &up_lines,
+                            rgb,
+                        );
+                        for (0..num_comp) |ci| {
+                            const last_off = (row_heights[ci] - 1) * strides[ci];
+                            @memcpy(prev_last[ci], curr_planes[ci][last_off .. last_off + strides[ci]]);
+                        }
+                        std.mem.swap([3][]u8, &curr_planes, &next_planes);
+                    }
+                }
+
+                // Emit final MCU row (my = mcu_rows - 1).
+                {
+                    var above_opt: [3]?[]const u8 = .{ null, null, null };
+                    const below_opt: [3]?[]const u8 = .{ null, null, null };
+                    if (mcu_rows > 1) {
+                        for (0..num_comp) |ci| above_opt[ci] = prev_last[ci];
+                    }
+                    emitJpegMcuRow(
+                        mcu_rows - 1,
+                        width,
+                        height,
+                        num_comp,
+                        &comps,
+                        max_h,
+                        max_v,
+                        is_rgb,
+                        &strides,
+                        &curr_planes,
+                        &above_opt,
+                        &below_opt,
+                        &up_lines,
+                        rgb,
+                    );
                 }
 
                 const digest = computeImageSha256(width, height, rgb);
@@ -1696,4 +2038,153 @@ test "media: B1-B4 security fixes, S2 16-bit gray refusal, and negative format r
         error.InvalidImageData,
         decodeDataUriImageAlloc(gpa, "data:image/jpeg;base64,/9j/2wBDAFABAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAALCAAQACABASIA/8QAJwABAQAAAAAAAAAAAAAAAAAAAAEQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AKqo=", &d),
     );
+}
+
+const PILLOW_PNG_17X17_B64 =
+    "iVBORw0KGgoAAAANSUhEUgAAABEAAAARCAYAAAA7bUf6AAAB1ElEQVR4nJ2TQUjbYBiGv9Vsr2yLoVMQBIOwMdzBDRn0IC1IhZbRntZL7MDLcokXdzCjtjDYDq1QdhoYBoVeVIpQmDCFgvSgDqTCZM7LxmAS0IsoBARhQxmpbZpPbcEdXvj/l5eH/A/kxr7cT0QkXsyk6RElghMjtCj+fRe8tLPjISJcGa/oxAgtIrH58uodEYSWEALmH8xB+6XV7v8BWerMI3444QCvDVnvzCNyprsAzSFNnfilFPMy7Xl9fQi5xVqvkOibbf6cntGnkAjV0FYG8mCmcbfFbqnQBhdA1Eps/c3lt5CC72vjc8BSeQzx4CdX1wIiFVOg2AcGWC8qiMSWWXfzTRkzsR/Ol9oJFO+JglxMwVI/QnKNv+eew6+uMMB07gky6m/WBXJ3sa16IJh6ngHMbBQD+iobG9lHSOh7rItmb2FNbxftc8MJAVYyBDm9wcbzyfvQ0gese5EkfE53OPcGRBuGZHzlYrVexA2LdePaH8wZXfZZrPfnYpUhUGGHi1W6ESmcsG5KOcZMoYd1j5VvEGRlCFbpJxcb9sJfOuViw0fIlPrqXdVFILyJ7dIIBLOyC8nlxfTdwUClDeS93RDrO0Ki8pD9R1HfF6xVnlW7f7INgo3D1CBdAAAAAElFTkSuQmCC";
+const PILLOW_PNG_17X17_RGB_B64 =
+    "5h4o5h4o5h4o5h4o5h4o5h4oWgAqaQAxeAA4hwA/HkbwGcgyGcgyGcgyGcgyGcgyGcgy5h4o5h4o5h4o5h4o5h4o5h4oWhE3aRE+eBFFHkbwlhFTGcgyGcgyGcgyGcgyGcgyGcgy5h4o5h4o5h4o5h4o5h4o5h4oWiJEaSJLHkbwhyJZliJgGcgyGcgyGcgyGcgyGcgyGcgy5h4o5h4o5h4o5h4o5h4o5h4oWjNRHkbweDNfhzNmljNtGcgyGcgyGcgyGcgyGcgyGcgy5h4o5h4o5h4o5h4o5h4o5h4oHkbwaURleERsh0RzlkR6GcgyGcgyGcgyGcgyGcgyGcgy5h4o5h4o5h4o5h4o5h4o5h4oWlVraVVyeFV5h1WAHkbwGcgyGcgyGcgyGcgyGcgyGcgy5h4o5h4o5h4o5h4o5h4o5h4oWmZ4aWZ/eGaGHkbwlmaUGcgyGcgyGcgyGcgyGcgyGcgyAHdbD3diHndpHkbwPHd3S3d+WneFaXeMHkbwh3ealnehGcgyGcgyGcgyGcgyGcgyGcgyAIhoD4hvHkbwLYh9PIiES4iLWoiSHkbweIigh4inloiuGcgyGcgyGcgyGcgyGcgyGcgyAJl1HkbwHpmDLZmKPJmRS5mYHkbwaZmmeJmth5m0lpm7HkbwtJnJw5nQ0pnX4ZneHkbwHkbwD6qJHqqQLaqXPKqeHkbwWqqsaaqzeKq6h6rBHkbwparPtKrWw6rd0qrkHkbw8KryALuPD7uWHrudLbukHkbwS7uyWru5abvAeLvHHkbwlrvVpbvctLvjw7vqHkbw4bv48Lv/AMycD8yjHsyqHkbwPMy4S8y/WszGaczNHkbwh8zblszipczptMzwHkbw0sz+4cwF8MwMAN2pD92wHkbwLd2+PN3FS93MWt3THkbweN3hh93olt3vpd32Hkbww90E0t0L4d0S8N0ZAO62HkbwHu7ELe7LPO7SS+7ZHkbwae7neO7uh+71lu78HkbwtO4Kw+4R0u4Y4e4fHkbwHkbwD//KHv/RLf/YPP/fHkbwWv/taf/0eP/7h/8CHkbwpf8QtP8Xw/8e0v8lHkbw8P8zABDQDxDXHhDeLRDlHkbwSxDzWhD6aRABeBAIHkbwlhAWpRAdtBAkwxArHkbw4RA58BBA";
+
+const PILLOW_JPG_444_17X17_B64 =
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAARABEDAREAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDxHUtFHiWwlsFXzVlKEheeAwP9K+fyPA1aeNpVsXSmqV5aqNrtR2Tasnqk3ry3T5Xon/VXFnFuT1skr/2bjqNSp7tlGpGT+ON3aMruyu7K2263XpHww0QaD4baBEKxPMZIzjCspVRlfbg89+vOcnk8QFVjmlOFayappcqvaC5p+55NbvVu7fO+fmP86fEzE0sXm9GrTu70o3k95vnn736LRJJJRSgonXV+ZH5GWfDPwwt5LOCbyJbjTZpBHbxxqGm1aUgkBBwDHhSc8KVUsSsSkv8A2VCFWNXpGrFeajQin83z3fnKMn9qvL3Po8ozuSl7OppJfEukF2fn0a1abs7zbS9NsvAMVobyC5ktTexR+Zqt+drWmjQqpby1Mg2mXad2XHAPmSAL5ULfmfE/EfDmUKgqmGWLrVG4UaUYxlVqyUnD32ruEPaJ07RvLmUoU4ynGrOP7dlU8LmsvaYqlCWiXNOMZWitdOZNdW+3V3Vk5P8AhXvw+/6Ffxn/AOAmvf8Axuvk/wDXTF/9CjL/APwryz/I+v8A7C4S/wCgX/ynVPzP8P8A/Iu330H/AKA9f6E8U/8AIgzD/rxW/wDSGacNf7/h/R/+lQOt8Pf6+H/rlF/6AtfxpD/kcf8Acp/7on9D5V/yJ4f9hcP/AFPR21fBH9On/9k=";
+const PILLOW_JPG_444_17X17_RGB_B64 =
+    "4yAe5CIq4yIR5Ro34SEw6B4UWQYicQA+dQM3gwBMJ0bvFcovIcYsHcAzEtFGHsYpGsgz6hY83yEr4hwp5hoz6xs92CchZghEURw4fApGJVPvhQ5ODM8pGMsxH8dAHMg4FcwaGsgz4SUc7Bwq8hUk7hwb5CQf6honXx1BdSFDH0ruhRVFnSloHr42GccwH8cyG8hIE8c/Gsgz7B4q6SAW4B8g0iQ74SQq5hsuVjNRG0b3cDdiiDVpjDJmK8ZGD8s5GswgFsUqKsY3Gsgz5hwy4x8j3yEh8Rcn4CYa5xo7GkjmeENxf0NpiEdylD+CF8wfFsNFI8o0E8srHMIyGsgz6B4q6x0y6yEX7Bgv4yAo4CAvVVJnaFdpf059jVeLJUbtEsQuHs0wIMhBGLs6Gcs3Gsgz4h4f5SAq5x8p5Bwe5B416SYsYmBuYGp2Y2qYJUnolWSRCMchIcgwHscmDNEsH8c+GsgzBnJiBnxZHHFuHVL6OHBnUXF8ZXSJX32VHkXriHqRoHSnG8w9FsY9GMkxGco+IcQpGsgzAIFvDYxxH0bpKIp7RYmKSYuXXIOIGUj6d4qZj4W6mYWoF80rFMY0JMcuGck2EMwvG8c1Cpp5IEvlEZiKOJmOMJWNSpmUJEjnaZ+hb5WojZTClZnGFE7dv5bczZHXy5zk6ZnOHEbyDk3oAKOLIrGfMKWSP6ymID3zU7KqaKe2eLeukai2JTrrpLDas6nbtqzhzbLTIDz48arsDL2TG7qcK7SaMrqUEkb0Ub67Tb64cbe/dq3WKEbclMbPlrXRuL/pybfnJ0jr47f/77z/AsufCs2lG8WqIUj7RNSwP8ezacnIa8rGHUn0h8ztgdDXpsvottP1ITzvzsLy3tgK8csOANyzC9mpHFH/LtfAQNi/OOjTWdnaKkf6eeTshM7ZkPH6s9H/GEPdzeAUwecA3toZ8tsZDOqxGU7oD++7H+3HU/DbSOrfGETrXvDdhODfhfH7m+X+GEz3ru0AvugY1/EW5+kuHUbsF0T3E/3CJf/bM/zYSPfYFEjzYv/saP71c///jPwAEE/qrPkJtP4rwP8b3fwiGkTm7v81ABDSDxHVIA7gLBHpHUbuTg/2VxH9axAAdxALHEfrmw4XoBMbtQ4gwxAtGkbv4xE47xA/";
+
+const PILLOW_JPG_422_17X17_B64 =
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAARABEDASEAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDxHUtFHiWwlsFXzVlKEheeAwP9K9I+GGiDQfDbQIhWJ5jJGcYVlKqMr7cHnv15zk/M4rD1cPw5WVSDi3Uje6aumk4pdbPVu+nurW+/v+POd4HNMIo4GvGtDlptOElKKfPO7bTaulZLraT6M66ivy0/hgs+GfhhbyWcE3kS3GmzSCO3jjUNNq0pBICDgGPCk54UqpYlYlJf02y8AxWhvILmS1N7FH5mq352taaNCqlvLUyDaZdp3ZccA+ZIAvlQt/UnEGYYDKcvnXzOkqijtTsm5S5ox5YRd38bhSTjdJKTP1rhHH08eo4fERjJdVJJxTW907q0XdLo2tyT/hXvw+/6Ffxn/wCAmvf/ABuivy3/AF0xf/Qoy/8A8K8s/wAj9m/sLhL/AKBf/KdU/M/w/wD8i7ffQf8AoD11vh7/AF8P/XKL/wBAWv6k8UP+Rjgf8dP85n6PwH/Crf8AXup/6TTO2or+XD+4T//Z";
+const PILLOW_JPG_422_17X17_RGB_B64 =
+    "5R0o6SAq6Bwl6B0j6B8n0iMycwAWagAnggA5YQxHMFl5L6iVIb1aFsMzIM4xHMcpGskw3iIj3yIm3h8k4h8l6yAk0iY2cAgtTxdUOiN1UU+OLz09XpxbLMA4Fs8pHMorG8YsG8gx7hZF7Bk65B4f5CEd5iErzCY8dRYuXihaYTmaQix+UlRRYpdTL7lAGMk7F8tGFcZAGMg56CUT4yMW3SEf3SMo5CItvCtMWSxvTkCNajdvdEJbV1U+aqFdM7ZCHcY3FMQxHM03GMkz5B4v5hwq6hsh7Bsh6h0swSlQaDOFX0aigj2AgktrVmdUTqRdI74/F9A3E8svFMcuGMkx5x4w6x0y7Bsx7Bkq5yAdwy8td0RVYlhzcFd1amqGHmF0LaWMIsRXGsw4FMEqH8kzG8cz2yId3iQn3SI33Rwx5yEiyTU1elZgV2mRV2q5M1OMTo9vP6VCLcMwHccoH8UzIMc7G8c1AHhcDXRxI2WVMlqVQ2WBU3CCV3qOXnqpN0efbH7Ia5SQV6ZkLrlEG8Y5GMs7E8k4GMg1AIZYEIl6CGOPNHi3SoGoU4KuVHvILlCYcIupdZqSaKd6RqxWI705GssyGcoyGccyG8czJn6+CmaVJYuZM5qWNJONRpimHlqWaZTZcZC8g5fMiJf2QEKnq57jvZnW1Jndy5//MkDUAGKsHIq7KaupLKSlSJ/UFFWXaKLHbaS4eLS+erDMJkuSnK39sqnevKjlwa3/VDOc5q38AcORDcKXILqYNbOyAGOTWLHpWbbHZLrRaK7zI1SjornvpavbuLz5t7r/PUukw8L/4sD/A8qhGsG5PqndC2WjTsjVRMK+Xc3Oa8XfG1ubkcL/lsLloMzxpdP/KU2Bx9Ky1Mtk58sqAOOhC9a4AHmfTr7wSdHPU9rWY876CmqafeLuedTZoOj/qtrwN1FGws+KydY+2dwb7N4bQL//AHegKN/LKum+SffSVuLjAGCcgtL/fN3/iev/jeT/HmRwrd1TyOQV3esi1ON6Lk6ZAGm3Pdr/Kf/dLP/fUub/AGuqaPz/a//Xhf+oe+t9IGszqOGQt/k9vP9AuPagMWEV4v5cAg7UDhHaHg7gKBTlPjP7OSHPXh+iTQlwQhdzbzR2hhQtphAZsRAiqxhEjiJ4niWC1hhW";
+
+const PILLOW_JPG_420_17X17_B64 =
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAARABEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDxHUtFHiWwlsFXzVlKEheeAwP9K9I+GGiDQfDbQIhWJ5jJGcYVlKqMr7cHnv15zk9v4Z+GFvJZwTeRLcabNII7eONQ02rSkEgIOAY8KTnhSqliViUl/TbLwDFaG8guZLU3sUfmarfna1po0KqW8tTINpl2ndlxwD5kgC+VC15rkmGwGS1aFbEKnHmUnKXlyq1ldt3tZJNptRs5u0fl+JeOanipRVGUY0XaKsrte65Prs9bPtbVqzR5TRXrX/Cvfh9/0K/jP/wE17/43RX5b/Z+Vf8AQVV/8JMR/wDIn5//AMQ2xf8A0GUf/An/AJH5n+H/APkXb76D/wBAeut8Pf6+H/rlF/6AtFFf2b4of8jHA/46f5zP6n4D/hVv+vdT/wBJpnbUUUV/Lh/cJ//Z";
+const PILLOW_JPG_420_17X17_RGB_B64 =
+    "1CYn3iUr6Bov6hoq5CIiyCktagAgUwQ9WQtXRBhXQVJsS6B2Kb86EskfGc88E8g7GMg52iMl3yIp6Bkr6hoq6CIjyiswagovWBRPXBZfbUR+LDxMUJ9wLb4/Gs0rF8s4FMc4GMg35SEl6B8n6xgn7Rso7CAjxyo1ZhlDVCtnbzh8UCxaTFZVVpljMrdEH8c2G8s6Fck2GMkz7B8m6xwm7Bgn7Rso7B8mxik8aidaWj19Zjh4ZUdtRlpPXKZpMrdEHsY1FMUvG841Gsgx7Rsm7Bon7Bkq6hoq6h4qxCpGcjJvY0iPckWAbFR0RW1kRKdnJ7w+Hs4uF8kpFccpG8gx0Ckw0So00Cc6ziU60SY4szFNcUB3YVKVcFKSbmaLK2FTO6ZiKsRCHcwvFMEnH8kyG8czkEM9k0RHlT9YljlWpDtMmEdYbFl3XWSYY2WwPFCDUox2PaJSLb9DHcQ2IsI8I8U8HcY1T1FMVVRZWlFsX0xoc1Ngd2FtaHGQYXiqOEmPaIS2YZmOUKhsNrJSL7lKNLlOLrdNJb1QI212MXaFH1x4QXmQUoSFWYWQVn6yMk+Rd4S4fJCza5ytVJqQTJ1yTqdnTKdiQ6drN6mFF4ydAHCAIY2aNZekN5CYSZWsHlyPaZbPd463g5q8faTLKld0jbe2jrqtj8S0jsnFIF1wAHODEZabLaudM6KcTKDEEVqHXanDZae/fa3RhqjWLUuBnbHkqq/XrbLaqr7zOEeCx735E7K1HrSzK7GqOrC0AWOGWrPbWrXHZ7rMcK/YJ1aKnLv0nq3mu7zyvrzrSk120Mfk7MbTCMWvGMG+MbHYAG6aSMvVQcPFW8vhZ8XrFl+Sjcb9lcDzpsj2tdL6OU1UzNSb08to4MhOEdDBG8rNAHyjPsbsQNXTTdzWWdXxBm2Whdv+hMvrqOL/qtrwK1ZMstOcwdRh09dE4dxEL83oAICSJN7ZLePXVO3rWd/rAGuNb+H8f+Ldl+3inefwJ2VQqtlzud9UyOpizOl1SVwLAGK3Us3/TuT/UeX/adz/BGGck+L/meD/qvDyl8/GNlhawM+y39py6eFk4OaOUFAc9d7OABy9ACK/ACa8CCzAJkXbIzG4QDCbLxlsKyVjV0JrZCQ1gSIekSQNkSwgejRQiDZksixP";
+
+const PILLOW_JPG_GRAY_17X17_B64 =
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/wAALCAARABEBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9oACAEBAAA/APEdS0UeJbCWwVfNWUoSF54DA/0r0j4YaINB8NtAiFYnmMkZxhWUqoyvtwee/XnOT11WfDPwwt5LOCbyJbjTZpBHbxxqGm1aUgkBBwDHhSc8KVUsSsSkv6bZeAYrQ3kFzJam9ij8zVb87WtNGhVS3lqZBtMu07suOAfMkAXyoWk/4V78Pv8AoV/Gf/gJr3/xuvzP8P8A/Iu330H/AKA9db4e/wBfD/1yi/8AQFrtq//Z";
+const PILLOW_JPG_GRAY_17X17_RGB_B64 =
+    "WlpaXV1dWlpaWlpaXFxcWVlZIiIiIiIiKysrLCwsUFBQgoKCg4ODf39/iIiIgoKCg4ODWlpaW1tbWVlZWlpaXV1dW1tbKysrLy8vMzMzV1dXOTk5goKChISEhYWFhISEgYGBg4ODXFxcXFxcWVlZW1tbXV1dWlpaNTU1Pj4+UFBQPDw8U1NTf39/goKChISEhoaGgoKCg4ODXV1dW1tbWVlZW1tbXV1dWlpaQUFBTU1NTU1NVFRUU1NTiYmJgoKCg4ODf39/h4eHg4ODW1tbWlpaWlpaWlpaXFxcW1tbTExMWFhYWVlZX19fYGBggoKCgYGBh4eHgoKCgICAg4ODXFxcXV1dXFxcWlpaW1tbW1tbVVVVXl5eYmJibW1tT09Pfn5+h4eHhoaGfHx8hYWFg4ODWVlZXFxcXFxcWFhYXFxcYWFhYmJiaGhobW1tUFBQeHh4e3t7hYWFgoKCg4ODhYWFg4ODUFBQVVVVV1dXVVVVXl5eaWlpcnJyd3d3TExMgYGBh4eHh4eHgoKCg4ODhYWFgoKCg4ODWFhYY2NjTU1Na2trdXV1eXl5eHh4Tk5OhoaGjo6Oj4+PhISEgICAhYWFhISEgoKCg4ODa2trUFBQbm5ue3t7dnZ2gYGBT09Pj4+PjIyMl5eXnZ2dTU1Nqqqqq6ursrKyt7e3TU1NTExMb29vhISEgICAi4uLSUlJlZWVlpaWo6Ojo6OjSEhIsbGxsrKytbW1vr6+SUlJx8fHg4ODh4eHiIiIjY2NSkpKnZ2dnJyco6OjoaGhTk5OuLi4r6+vwsLCwsLCUVFRzc3N09PTioqKjo6Oj4+PUVFRpaWlnJycrKysra2tT09Pu7u7ubm5w8PDzs7OSEhIy8vLwsLCwcHBlZWVlpaWVVVVoqKiqKiosbGxs7OzU1NTxcXFubm51dXVzs7OSEhIw8PDwcHBxcXFzMzMoaGhUFBQpqamq6urv7+/uLi4SkpKwsLCxMTE0tLS0tLSUFBQv7+/xMTE0NDQ09PTTU1NS0tLsLCwu7u7vLy8v7+/TExM0dHR0NDQ29vbvb29Tk5Ox8fH0NDQ1dXV2traSkpK4+PjISEhJycnKysrMjIyTU1NPDw8QUFBKSkpLi4uTU1NOTk5Pj4+QkJCSUlJTExMVFRUWFhY";
+
+test "media: Pillow 13.0.0 (libjpeg-turbo) 17x17 bit-exact parity (PNG RGBA, JPEG 4:4:4, 4:2:2, 4:2:0, gray)" {
+    const gpa = std.testing.allocator;
+    const Case = struct {
+        prefix: []const u8,
+        enc_b64: []const u8,
+        rgb_b64: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .prefix = "data:image/png;base64,", .enc_b64 = PILLOW_PNG_17X17_B64, .rgb_b64 = PILLOW_PNG_17X17_RGB_B64 },
+        .{ .prefix = "data:image/jpeg;base64,", .enc_b64 = PILLOW_JPG_444_17X17_B64, .rgb_b64 = PILLOW_JPG_444_17X17_RGB_B64 },
+        .{ .prefix = "data:image/jpeg;base64,", .enc_b64 = PILLOW_JPG_422_17X17_B64, .rgb_b64 = PILLOW_JPG_422_17X17_RGB_B64 },
+        .{ .prefix = "data:image/jpeg;base64,", .enc_b64 = PILLOW_JPG_420_17X17_B64, .rgb_b64 = PILLOW_JPG_420_17X17_RGB_B64 },
+        .{ .prefix = "data:image/jpeg;base64,", .enc_b64 = PILLOW_JPG_GRAY_17X17_B64, .rgb_b64 = PILLOW_JPG_GRAY_17X17_RGB_B64 },
+    };
+
+    var budget = MediaMemoryBudget.init(1024 * 1024);
+    for (cases) |c| {
+        const uri = try std.mem.concat(gpa, u8, &.{ c.prefix, c.enc_b64 });
+        defer gpa.free(uri);
+        const exp_len = try std.base64.standard.Decoder.calcSizeForSlice(c.rgb_b64);
+        const expected_rgb = try gpa.alloc(u8, exp_len);
+        defer gpa.free(expected_rgb);
+        try std.base64.standard.Decoder.decode(expected_rgb, c.rgb_b64);
+
+        var d: Diagnostic = .{};
+        var img = try decodeDataUriImageWithOptionsAlloc(gpa, uri, .{ .budget = &budget }, &d);
+        defer img.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 17), img.width);
+        try std.testing.expectEqual(@as(u32, 17), img.height);
+        try std.testing.expectEqualSlices(u8, expected_rgb, img.rgb);
+    }
+    try std.testing.expectEqual(@as(usize, 0), budget.currentUsed());
+}
+
+test "media: broken-file truncation and fixed-seed PRNG mutation resilience (budget returns to 0)" {
+    const gpa = std.testing.allocator;
+    const Fixture = struct {
+        is_png: bool,
+        b64: []const u8,
+    };
+    const fixtures = [_]Fixture{
+        .{ .is_png = true, .b64 = PILLOW_PNG_17X17_B64 },
+        .{ .is_png = true, .b64 = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAMAAADD/I+4AAAABlBMVEULFiEsN0IBDNx5AAAAC0lEQVR4nGNgZAAAAAUAAtFmM3gAAAAASUVORK5CYII=" },
+        .{ .is_png = false, .b64 = PILLOW_JPG_444_17X17_B64 },
+        .{ .is_png = false, .b64 = PILLOW_JPG_422_17X17_B64 },
+        .{ .is_png = false, .b64 = PILLOW_JPG_420_17X17_B64 },
+        .{ .is_png = false, .b64 = PILLOW_JPG_GRAY_17X17_B64 },
+    };
+
+    var budget = MediaMemoryBudget.init(4 * 1024 * 1024);
+    var prng = std.Random.DefaultPrng.init(0x5EED_2424);
+    const rng = prng.random();
+
+    for (fixtures) |fx| {
+        const raw_len = try std.base64.standard.Decoder.calcSizeForSlice(fx.b64);
+        const raw = try gpa.alloc(u8, raw_len);
+        defer gpa.free(raw);
+        try std.base64.standard.Decoder.decode(raw, fx.b64);
+
+        // 1. Cut at every length up to 64, then strided cuts across the rest of the file.
+        var cut: usize = 0;
+        while (cut < raw.len) {
+            var d: Diagnostic = .{};
+            const res = if (fx.is_png)
+                decodePngWithOptionsAlloc(gpa, raw[0..cut], .{ .budget = &budget }, &d)
+            else
+                decodeJpegWithOptionsAlloc(gpa, raw[0..cut], .{ .budget = &budget }, &d);
+            if (res) |*img_val| {
+                var img = img_val.*;
+                try std.testing.expectEqual(@as(usize, img.width) * @as(usize, img.height) * 3, img.rgb.len);
+                img.deinit(gpa);
+            } else |err| switch (err) {
+                error.OutOfMemory => return err,
+                error.UnsupportedImageUri,
+                error.UnsupportedImageFormat,
+                error.ImageTooLarge,
+                error.InvalidImageData,
+                error.MediaBudgetExhausted,
+                => {},
+            }
+            try std.testing.expectEqual(@as(usize, 0), budget.currentUsed());
+            cut += if (cut < 64) 1 else @max(@as(usize, 1), raw.len / 32);
+        }
+
+        // 2. Fixed-seed deterministic byte mutations (single/multi-byte flips and 0xFF marker injections).
+        const mutated = try gpa.alloc(u8, raw.len);
+        defer gpa.free(mutated);
+        for (0..96) |_| {
+            @memcpy(mutated, raw);
+            const flips = 1 + rng.uintLessThan(usize, 4);
+            for (0..flips) |_| {
+                const idx = rng.uintLessThan(usize, mutated.len);
+                const mode = rng.uintLessThan(u8, 3);
+                mutated[idx] = switch (mode) {
+                    0 => mutated[idx] ^ (@as(u8, 1) << rng.uintLessThan(u3, 8)),
+                    1 => 0xFF,
+                    else => rng.int(u8),
+                };
+            }
+            var d: Diagnostic = .{};
+            const res = if (fx.is_png)
+                decodePngWithOptionsAlloc(gpa, mutated, .{ .budget = &budget }, &d)
+            else
+                decodeJpegWithOptionsAlloc(gpa, mutated, .{ .budget = &budget }, &d);
+            if (res) |*img_val| {
+                var img = img_val.*;
+                try std.testing.expect(img.width >= 1 and img.width <= MAX_IMAGE_DIM);
+                try std.testing.expect(img.height >= 1 and img.height <= MAX_IMAGE_DIM);
+                try std.testing.expectEqual(@as(usize, img.width) * @as(usize, img.height) * 3, img.rgb.len);
+                img.deinit(gpa);
+            } else |err| switch (err) {
+                error.OutOfMemory => return err,
+                error.UnsupportedImageUri,
+                error.UnsupportedImageFormat,
+                error.ImageTooLarge,
+                error.InvalidImageData,
+                error.MediaBudgetExhausted,
+                => {},
+            }
+            try std.testing.expectEqual(@as(usize, 0), budget.currentUsed());
+        }
+    }
 }
