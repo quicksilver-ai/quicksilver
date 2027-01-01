@@ -533,7 +533,7 @@ test "S4 T4 & T5 & T6: --variant long-context, VariantNotFound lists variants, p
     try std.testing.expectEqual(@as(usize, 0), empty_set.recipes.len);
 }
 
-test "S4 T7 & T8: forced recipe enforces attested nax, interactive 2-section picker asks every time with compatible first and incompatible second, and non-TTY auto-selects without blocking" {
+test "S4 T7 & T8: forced recipe enforces attested nax, TTY skips menu on plain match, and unknown machine prompts every time" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -593,11 +593,10 @@ test "S4 T7 & T8: forced recipe enforces attested nax, interactive 2-section pic
         try std.testing.expectEqual(@as(usize, 0), aw.written().len);
     }
 
-    // T8b: TTY shows Section 1 (Compatible recipes: plain default + @long-context) first and Section 2
-    // (Incompatible recipes: cuda/sm90 with first mismatch + metal/apple10-nax marked unavailable with reason);
-    // selecting choice 2 picks @long-context. Calling a second time asks again (never persists recipe choice).
-    for (0..2) |_| {
-        var r = std.Io.Reader.fixed("2\n");
+    // T8b: TTY with a plain match takes the deepest plain match directly without prompting,
+    // and formatStartupLine names the matched recipe plus --recipe and `qsrv recipe`.
+    {
+        var r = std.Io.Reader.fixed("");
         var aw: std.Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
         var res = try qs.recipes.resolveServeConfig(gpa, .{
@@ -607,32 +606,49 @@ test "S4 T7 & T8: forced recipe enforces attested nax, interactive 2-section pic
             .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
         }, null);
         defer res.deinit(gpa);
-        try std.testing.expectEqual(@as(u32, 131072), res.context);
-        const menu = aw.written();
-        const compat_pos = std.mem.indexOf(u8, menu, "Compatible recipes:") orelse return error.TestUnexpectedResult;
-        const incompat_pos = std.mem.indexOf(u8, menu, "Incompatible recipes:") orelse return error.TestUnexpectedResult;
-        try std.testing.expect(compat_pos < incompat_pos);
-        try std.testing.expect(std.mem.indexOf(u8, menu, "[1] metal/apple10 (default)") != null);
-        try std.testing.expect(std.mem.indexOf(u8, menu, "[2] metal/apple10@long-context") != null);
-        try std.testing.expect(std.mem.indexOf(u8, menu, "cuda/sm90") != null);
-        try std.testing.expect(std.mem.indexOf(u8, menu, "[-] metal/apple10-nax [unavailable:") != null);
+        try std.testing.expectEqual(@as(u32, 32768), res.context);
+        try std.testing.expectEqual(qd.ChainRule.matched, res.chain_rule);
+        try std.testing.expectEqual(@as(usize, 0), aw.written().len);
+
+        var line: std.Io.Writer.Allocating = .init(gpa);
+        defer line.deinit();
+        try qs.recipes.formatStartupLine(gpa, &line.writer, &res);
+        try std.testing.expect(std.mem.indexOf(u8, line.written(), "metal/apple10") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line.written(), "--recipe") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line.written(), "`qsrv recipe`") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line.written(), "--variant long-context") != null);
     }
 
-    // T8c: Picking a selectable incompatible recipe (cuda/sm90) behaves like `--recipe cuda/sm90`
-    // while unavailable choice 4 (missing attested nax) is rejected and re-prompted.
-    {
-        var r = std.Io.Reader.fixed("4\n3\n");
+    // T8c: Unknown machine (no plain recipe matches) shows the TTY recipe picker every time (never persists);
+    // unavailable choice 3 (metal/apple10-nax, missing attested nax_bf16) is rejected and re-prompted,
+    // while picking selectable incompatible choice 1 (cuda/sm90) behaves like `--recipe cuda/sm90`.
+    var unknown_rdna4 = try qd.testProfile(gpa, .{
+        .name = "amd-rx9070",
+        .vendor = qd.Vendor.amd,
+        .arch = qd.Arch.x86_64,
+        .os = qd.Os.linux,
+        .gpu_family = "gfx1201",
+        .endpoints = @as([]const []const u8, &.{"rdna4"}),
+    }, .host);
+    defer unknown_rdna4.deinit(gpa);
+
+    for (0..2) |_| {
+        var r = std.Io.Reader.fixed("3\n1\n");
         var aw: std.Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
         var res = try qs.recipes.resolveServeConfig(gpa, .{
-            .device = &apple10_no_nax,
-            .backend = "metal",
+            .device = &unknown_rdna4,
+            .backend = "rdna4",
             .set = &rset,
             .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
         }, null);
         defer res.deinit(gpa);
         try std.testing.expectEqual(@as(u32, 16384), res.context);
         try std.testing.expectEqual(qd.ChainRule.forced, res.chain_rule);
+        const menu = aw.written();
+        try std.testing.expect(std.mem.indexOf(u8, menu, "Incompatible recipes:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, menu, "[1] cuda/sm90") != null);
+        try std.testing.expect(std.mem.indexOf(u8, menu, "[-] metal/apple10-nax [unavailable:") != null);
     }
 }
 
@@ -3979,25 +3995,35 @@ test "recipes: interactive recipe picker cancels on EOF and shows inherited serv
     }, .host);
     defer dev.deinit(gpa);
 
-    // 1. Ctrl-D / EOF on TTY recipe picker MUST cancel with EndOfStream instead of silently serving default.
+    // 1. Ctrl-D / EOF on TTY recipe picker for an unknown machine MUST cancel with EndOfStream.
     {
+        var unknown_dev = try qd.testProfile(gpa, .{
+            .name = "amd-rx9070",
+            .vendor = qd.Vendor.amd,
+            .os = qd.Os.linux,
+            .arch = qd.Arch.x86_64,
+            .gpu_family = "gfx1201",
+            .endpoints = @as([]const []const u8, &.{"rdna4"}),
+        }, .host);
+        defer unknown_dev.deinit(gpa);
+
         var eof_r = std.Io.Reader.fixed("");
         var aw: std.Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
         var diag: qs.recipes.Diagnostic = .{};
         try std.testing.expectError(error.EndOfStream, qs.recipes.resolveServeConfig(gpa, .{
-            .device = &dev,
-            .backend = "metal",
+            .device = &unknown_dev,
+            .backend = "rdna4",
             .set = &rset,
             .picker = .{ .reader = &eof_r, .writer = &aw.writer, .is_tty = true },
         }, &diag));
         try std.testing.expectEqualStrings("selection cancelled", diag.message());
     }
 
-    // 2. Picking item 2 (`apple10-ultra@hint8`) displays inherited weight `Qwen4-35B-A3B-HINT4L`
-    //    and `Qwen4-35B-A3B-oQ4e-mtp` in the interactive picker menu.
+    // 2. Matched Apple10 machine on a TTY takes the plain match directly without prompting,
+    //    and --variant hint8 / --variant oq4e inherit serve.weight cleanly.
     {
-        var r = std.Io.Reader.fixed("2\n");
+        var r = std.Io.Reader.fixed("");
         var aw: std.Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
         var res = try qs.recipes.resolveServeConfig(gpa, .{
@@ -4007,9 +4033,29 @@ test "recipes: interactive recipe picker cancels on EOF and shows inherited serv
             .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
         }, null);
         defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 8192), res.context);
+        try std.testing.expectEqual(@as(usize, 0), aw.written().len);
+    }
+    {
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &dev,
+            .backend = "metal",
+            .set = &rset,
+            .variant = "hint8",
+        }, null);
+        defer res.deinit(gpa);
         try std.testing.expectEqualStrings("Qwen4-35B-A3B-HINT4L", res.weight.?);
-        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "weight: Qwen4-35B-A3B-HINT4L") != null);
-        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "weight: Qwen4-35B-A3B-oQ4e-mtp") != null);
+        try std.testing.expectEqual(@as(u32, 65536), res.context);
+    }
+    {
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &dev,
+            .backend = "metal",
+            .set = &rset,
+            .variant = "oq4e",
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqualStrings("Qwen4-35B-A3B-oQ4e-mtp", res.weight.?);
     }
 }
 

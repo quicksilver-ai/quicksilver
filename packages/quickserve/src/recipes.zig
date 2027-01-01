@@ -1015,7 +1015,8 @@ pub fn resolveServeConfig(
     var owned_picked_variant: ?[]u8 = null;
     defer if (owned_picked_variant) |s| allocator.free(s);
 
-    // Interactive picker when no --recipe / QSRV_RECIPE / --variant was provided.
+    // Interactive picker only when no --recipe / QSRV_RECIPE / --variant was provided AND
+    // no plain recipe matches this machine (a matched machine starts directly without prompting).
     if (effective_forced == null and effective_variant == null) {
         if (input.picker) |pk| {
             var plain_probe = qd.selectChain(allocator, input.set, input.device, input.backend, null, null, null) catch |err| switch (err) {
@@ -1024,12 +1025,14 @@ pub fn resolveServeConfig(
             };
             defer plain_probe.deinit(allocator);
 
-            const picked_opt = try buildInteractiveChoice(allocator, input.set, input.device, input.backend, &plain_probe, all_variants, pk, diag);
-            if (picked_opt) |picked| {
-                owned_picked_forced = if (picked.forced_name) |s| @constCast(s) else null;
-                owned_picked_variant = if (picked.variant_name) |s| @constCast(s) else null;
-                effective_forced = picked.forced_name;
-                effective_variant = picked.variant_name;
+            if (plain_probe.chain.len == 0) {
+                const picked_opt = try buildInteractiveChoice(allocator, input.set, input.device, input.backend, &plain_probe, all_variants, pk, diag);
+                if (picked_opt) |picked| {
+                    owned_picked_forced = if (picked.forced_name) |s| @constCast(s) else null;
+                    owned_picked_variant = if (picked.variant_name) |s| @constCast(s) else null;
+                    effective_forced = picked.forced_name;
+                    effective_variant = picked.variant_name;
+                }
             }
         }
     }
@@ -1633,9 +1636,9 @@ pub fn formatStartupLine(
     const detail_str: []const u8 = if (resolved.chain.len == 0)
         "chain=none"
     else if (from_project)
-        "source=project"
+        "source=project; change with --recipe or `qsrv recipe`"
     else
-        "source=package";
+        "source=package; change with --recipe or `qsrv recipe`";
 
     try qterm.formatStatusLine(writer, .{
         .tool = "qsrv",
