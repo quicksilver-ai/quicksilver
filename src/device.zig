@@ -370,13 +370,18 @@ pub const Event = struct {
     raw: *anyopaque,
     owned: bool,
 
-    /// Bridge an external native event handle (e.g., `HostGpu.event_metal` `id<MTLSharedEvent>` on stock
-    /// `mlx-serve`, or an external `CUevent` / `hipEvent_t`). Does NOT take ownership.
-    pub fn fromExternal(mtl_or_native_event_ptr: usize) Error!Event {
-        return fromExternalWithVTable(try hal.defaultVTableChecked(), mtl_or_native_event_ptr);
+    /// Bridge an external `id<MTLSharedEvent>` (e.g., `HostGpu.event_metal` on stock `mlx-serve`).
+    /// Does NOT take ownership. Returns `UnsupportedOperation` on every backend except Metal.
+    pub fn fromExternal(mtl_shared_event_ptr: usize) Error!Event {
+        return fromExternalWithVTable(try hal.defaultVTableChecked(), mtl_shared_event_ptr);
     }
 
     pub fn fromExternalWithVTable(vt: *const hal.VTable, ptr: usize) Error!Event {
+        switch (vt.kind) {
+            .metal => {},
+            // Their event slots take only what their own `eventCreate` returned, not a `CUevent` or `hipEvent_t`.
+            .cuda, .hip, .rdna4_hsa => return Error.UnsupportedOperation,
+        }
         if (ptr == 0) return Error.SharedEventOpFailed;
         return .{
             .vt = vt,
