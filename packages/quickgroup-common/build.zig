@@ -192,6 +192,9 @@ pub fn build(b: *std.Build) void {
     const hdr_mod = addHeader(b, b, target, optimize);
     b.modules.put(b.allocator, b.dupe("quickgroup_common_header"), hdr_mod) catch @panic("OOM");
     b.addNamedLazyPath("qs_kernel_h", b.addWriteFiles().add("qs_kernel.h", QS_KERNEL_H));
+    // The script reads the table beside it, so a step that runs the script also needs the table as a file input.
+    b.addNamedLazyPath("metal_toolchain_sh", b.path("metal_toolchain.sh"));
+    b.addNamedLazyPath("metal_toolchain_tsv", b.path("metal_toolchain.tsv"));
     const metal_cli_mod = b.addModule("metal_cli", .{
         .root_source_file = b.path("src/metal_cli.zig"),
         .target = target,

@@ -9,7 +9,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=scripts/ci/test-lib.sh
 source "$ROOT/scripts/ci/test-lib.sh"
 
-FETCH_PINNED="$ROOT/scripts/ci/fetch-pinned.sh"
+METAL_TOOLCHAIN_SH="$ROOT/packages/quickgroup-common/metal_toolchain.sh"
 ZIG_BIN="$(command -v zig)"
 REUSE_METALLIBS_DIR=""
 while [ "$#" -gt 0 ]; do
@@ -276,7 +276,7 @@ env -u CI -u QS_REQUIRE_METAL_AOT \
   SDKROOT="/tmp/poison-sdkroot" \
   TOOLCHAINS="com.example.poison" \
   TMPDIR="$TMP/caller-tmp" \
-  "$QS_AOT" --identity "$TMP/b1_id.txt" "$FETCH_PINNED" \
+  "$QS_AOT" --identity "$TMP/b1_id.txt" "$METAL_TOOLCHAIN_SH" \
   >"$TMP/b1.out" 2>"$TMP/b1.err" || b1_rc=$?
 
 # Run 2: steady-state rebuild MUST hit Zig cache (zero metal compiles; probes & metallibs cached).
@@ -393,7 +393,7 @@ k3_rc=0
   DEVELOPER_DIR="$fake_dev" \
   "$ZIG_BIN" build precompile-metallibs --cache-dir "$zcache" --prefix "$k1_prefix") \
   >"$TMP/k3.out" 2>"$TMP/k3.err" || k3_rc=$?
-if [ "$k3_warm_hits" -eq 0 ] && [ "$k3_rc" -ne 0 ] && grep -Fq "not in admitted pins.tsv list" "$TMP/k3.err"; then
+if [ "$k3_warm_hits" -eq 0 ] && [ "$k3_rc" -ne 0 ] && grep -Fq "not in admitted metal_toolchain.tsv list" "$TMP/k3.err"; then
   pass "K3 real build.zig warm cache + unadmitted version fails closed (step 1 verifies every build)"
 else
   fail "K3 real build.zig warm cache unadmitted" "warm_hits=$k3_warm_hits rc=$k3_rc err=$(cat "$TMP/k3.err")"
@@ -410,16 +410,16 @@ printf '6\n' > "$state/patch_ver"
 # ---------------------------------------------------------------------------
 mkdir -p "$TMP/k4"
 env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$fake_dev" \
-  "$QS_AOT" --identity "$TMP/k4/base.txt" "$FETCH_PINNED" >"$TMP/k4/id.out" 2>"$TMP/k4/id.err"
+  "$QS_AOT" --identity "$TMP/k4/base.txt" "$METAL_TOOLCHAIN_SH" >"$TMP/k4/id.out" 2>"$TMP/k4/id.err"
 
 printf 'crash_fmetal\n' > "$state/fault_mode"
 k4a_rc=0
-"$QS_AOT" --probe "$TMP/k4/pr_crash.txt" "$TMP/k4/base.txt" "$FETCH_PINNED" --need-metal4=0 \
+"$QS_AOT" --probe "$TMP/k4/pr_crash.txt" "$TMP/k4/base.txt" "$METAL_TOOLCHAIN_SH" --need-metal4=0 \
   >"$TMP/k4/a.out" 2>"$TMP/k4/a.err" || k4a_rc=$?
 
 printf 'unknown_diag_fmetal\n' > "$state/fault_mode"
 k4b_rc=0
-"$QS_AOT" --probe "$TMP/k4/pr_unk.txt" "$TMP/k4/base.txt" "$FETCH_PINNED" --need-metal4=0 \
+"$QS_AOT" --probe "$TMP/k4/pr_unk.txt" "$TMP/k4/base.txt" "$METAL_TOOLCHAIN_SH" --need-metal4=0 \
   >"$TMP/k4/b.out" 2>"$TMP/k4/b.err" || k4b_rc=$?
 printf 'ok\n' > "$state/fault_mode"
 
@@ -436,13 +436,12 @@ fi
 # ---------------------------------------------------------------------------
 k6_ci="$TMP/k6-ci"
 k6_apps="$k6_ci/apps"
-mkdir -p "$k6_ci/scripts/ci" "$k6_apps/Xcode_Test.app/Contents"
+mkdir -p "$k6_apps/Xcode_Test.app/Contents"
 ln -s "$fake_dev" "$k6_apps/Xcode_Test.app/Contents/Developer"
 fake_dev_real="$(cd "$fake_dev" && pwd -P)"
-cp "$FETCH_PINNED" "$k6_ci/scripts/ci/fetch-pinned.sh"
-chmod 755 "$k6_ci/scripts/ci/fetch-pinned.sh"
+cp "$METAL_TOOLCHAIN_SH" "$k6_ci/metal_toolchain.sh"
 awk -F'\t' -v OFS='\t' -v d="$k6_apps" '$3 == "xcode-metal-toolchain" { $4 = d } { print }' \
-  "$ROOT/scripts/ci/pins.tsv" > "$k6_ci/scripts/ci/pins.tsv"
+  "${METAL_TOOLCHAIN_SH%.sh}.tsv" > "$k6_ci/metal_toolchain.tsv"
 cat > "$TMP/k6_sample.metal" <<'MSL'
 #include <metal_stdlib>
 using namespace metal;
@@ -454,7 +453,7 @@ reset_hits
 k6_rc=0
 env -u DEVELOPER_DIR -u QS_REQUIRE_METAL_AOT CI=1 \
   bash -c 'set -e; "$1" --identity "$2/id.txt" "$3"; "$1" --probe "$2/pr.txt" "$2/id.txt" "$3" --need-metal4=0; "$1" "$2/out" --identity-file "$2/id.txt" --probe-file "$2/pr.txt" --test-unit "u.metal:precise:metal3.2:$4"' _ \
-  "$QS_AOT" "$k6_ci/work" "$k6_ci/scripts/ci/fetch-pinned.sh" "$TMP/k6_sample.metal" \
+  "$QS_AOT" "$k6_ci/work" "$k6_ci/metal_toolchain.sh" "$TMP/k6_sample.metal" \
   >"$TMP/k6.out" 2>"$TMP/k6.err" || k6_rc=$?
 if [ "$k6_rc" -eq 0 ] \
    && grep -Fq "developer_dir=$fake_dev_real" "$k6_ci/work/id.txt" \
@@ -466,14 +465,14 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# K7: metallib at another version fails fetch-pinned.sh --verify-only.
+# K7: metallib at another version fails metal_toolchain.sh --verify-only.
 # ---------------------------------------------------------------------------
 printf '32023.922.1\n' > "$state/metallib_ver_override"
 k7_rc=0
-env -u CI DEVELOPER_DIR="$fake_dev" "$FETCH_PINNED" --verify-only metal-toolchain >"$TMP/k7.out" 2>"$TMP/k7.err" || k7_rc=$?
+env -u CI DEVELOPER_DIR="$fake_dev" bash "$METAL_TOOLCHAIN_SH" --verify-only metal-toolchain >"$TMP/k7.out" 2>"$TMP/k7.err" || k7_rc=$?
 rm -f "$state/metallib_ver_override"
 if [ "$k7_rc" -eq 1 ] && grep -Fq "sibling metallib version '32023.922.1' does not match metal version '32023.921'" "$TMP/k7.err"; then
-  pass "K7 metallib at another version fails fetch-pinned verification"
+  pass "K7 metallib at another version fails the Metal toolchain check"
 else
   fail "K7 metallib version mismatch" "rc=$k7_rc err=$(cat "$TMP/k7.err")"
 fi
@@ -483,12 +482,12 @@ fi
 # ---------------------------------------------------------------------------
 mkdir -p "$TMP/k8"
 env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$fake_dev" \
-  "$QS_AOT" --identity "$TMP/k8/cold.txt" "$FETCH_PINNED" --hash-cache "$TMP/k8/hc_none.tsv" >"$TMP/k8/c.out" 2>"$TMP/k8/c.err"
+  "$QS_AOT" --identity "$TMP/k8/cold.txt" "$METAL_TOOLCHAIN_SH" --hash-cache "$TMP/k8/hc_none.tsv" >"$TMP/k8/c.out" 2>"$TMP/k8/c.err"
 rm -f "$TMP/k8/hc_warm.tsv"
 env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$fake_dev" \
-  "$QS_AOT" --identity "$TMP/k8/warm1.txt" "$FETCH_PINNED" --hash-cache "$TMP/k8/hc_warm.tsv" >"$TMP/k8/w1.out" 2>"$TMP/k8/w1.err"
+  "$QS_AOT" --identity "$TMP/k8/warm1.txt" "$METAL_TOOLCHAIN_SH" --hash-cache "$TMP/k8/hc_warm.tsv" >"$TMP/k8/w1.out" 2>"$TMP/k8/w1.err"
 env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$fake_dev" \
-  "$QS_AOT" --identity "$TMP/k8/warm2.txt" "$FETCH_PINNED" --hash-cache "$TMP/k8/hc_warm.tsv" >"$TMP/k8/w2.out" 2>"$TMP/k8/w2.err"
+  "$QS_AOT" --identity "$TMP/k8/warm2.txt" "$METAL_TOOLCHAIN_SH" --hash-cache "$TMP/k8/hc_warm.tsv" >"$TMP/k8/w2.out" 2>"$TMP/k8/w2.err"
 if cmp -s "$TMP/k8/cold.txt" "$TMP/k8/warm1.txt" \
    && cmp -s "$TMP/k8/warm1.txt" "$TMP/k8/warm2.txt" \
    && [ -s "$TMP/k8/hc_warm.tsv" ] \
@@ -543,10 +542,10 @@ if k9_parse_verify_file "$k9_dir/bad_empty_inst.raw" "$k9_dir/bad1.err" \
 elif k9_parse_verify_file "$k9_dir/bad_7fields.raw" "$k9_dir/bad2.err" \
      || ! grep -Fq "WrongFieldCount" "$k9_dir/bad2.err"; then
   k9_err="K9 reader failed to refuse 7-field record via parse-verify ($(cat "$k9_dir/bad2.err" 2>/dev/null))"
-elif ! "$FETCH_PINNED" --verify-only metal-toolchain >"$k9_dir/verify.raw" 2>"$k9_dir/fetch.err"; then
-  k9_err="fetch-pinned --verify-only failed (err=$(cat "$k9_dir/fetch.err" 2>/dev/null))"
+elif ! bash "$METAL_TOOLCHAIN_SH" --verify-only metal-toolchain >"$k9_dir/verify.raw" 2>"$k9_dir/verify.err"; then
+  k9_err="metal_toolchain.sh --verify-only failed (err=$(cat "$k9_dir/verify.err" 2>/dev/null))"
 elif ! k9_parse_verify_file "$k9_dir/verify.raw" "$k9_dir/parse.err"; then
-  k9_err="qs-kg-validate parse-verify rejected fetch-pinned output ($(cat "$k9_dir/parse.err" 2>/dev/null))"
+  k9_err="qs-kg-validate parse-verify rejected the record of metal_toolchain.sh ($(cat "$k9_dir/parse.err" 2>/dev/null))"
 elif [ ! -x "$k9_metal_bin" ] || [ ! -x "$k9_metallib_bin" ]; then
   k9_err="verified metal or metallib is not executable (metal='$k9_metal_bin' metallib='$k9_metallib_bin')"
 fi
@@ -586,9 +585,9 @@ if [ -z "$k9_err" ]; then
       k9_id_file="$k9_dir/live_id.txt"
       k9_pr_file="$k9_dir/live_probe.txt"
       k9_live_hash=""
-      if ! DEVELOPER_DIR="$k9_dev" "$QS_AOT" --identity "$k9_id_file" "$FETCH_PINNED" >"$k9_dir/live_id.out" 2>"$k9_dir/live_id.err"; then
+      if ! DEVELOPER_DIR="$k9_dev" "$QS_AOT" --identity "$k9_id_file" "$METAL_TOOLCHAIN_SH" >"$k9_dir/live_id.out" 2>"$k9_dir/live_id.err"; then
         k9_err="qs-aot --identity failed for K9 live digest: $(cat "$k9_dir/live_id.err")"
-      elif ! "$QS_AOT" --probe "$k9_pr_file" "$k9_id_file" "$FETCH_PINNED" --need-metal4=1 >"$k9_dir/live_pr.out" 2>"$k9_dir/live_pr.err"; then
+      elif ! "$QS_AOT" --probe "$k9_pr_file" "$k9_id_file" "$METAL_TOOLCHAIN_SH" --need-metal4=1 >"$k9_dir/live_pr.out" 2>"$k9_dir/live_pr.err"; then
         k9_err="qs-aot --probe failed for K9 live digest: $(cat "$k9_dir/live_pr.err")"
       elif ! k9_live_hash="$("$QS_AOT" --identity-hash "$k9_id_file" "$k9_pr_file" 2>"$k9_dir/live_hash.err")"; then
         k9_err="qs-aot --identity-hash failed: $(cat "$k9_dir/live_hash.err")"
@@ -733,9 +732,9 @@ kernel void _qs_k10_dummy(device int* p [[buffer(0)]]) { p[0] = 7; }
 MSL
   k10_base="$k10_dir/base_record.txt"
   k10_probe="$k10_dir/probe_record.txt"
-  if ! DEVELOPER_DIR="$k9_dev" "$QS_AOT" --identity "$k10_base" "$FETCH_PINNED" >"$k10_dir/id.out" 2>"$k10_dir/id.err"; then
+  if ! DEVELOPER_DIR="$k9_dev" "$QS_AOT" --identity "$k10_base" "$METAL_TOOLCHAIN_SH" >"$k10_dir/id.out" 2>"$k10_dir/id.err"; then
     k10_err="qs-aot --identity failed: $(cat "$k10_dir/id.err")"
-  elif ! "$QS_AOT" --probe "$k10_probe" "$k10_base" "$FETCH_PINNED" --need-metal4=0 >"$k10_dir/pr.out" 2>"$k10_dir/pr.err"; then
+  elif ! "$QS_AOT" --probe "$k10_probe" "$k10_base" "$METAL_TOOLCHAIN_SH" --need-metal4=0 >"$k10_dir/pr.out" 2>"$k10_dir/pr.err"; then
     k10_err="qs-aot --probe failed: $(cat "$k10_dir/pr.err")"
   elif ! "$QS_AOT" "$k10_dir/out_a" --no-cache --identity-file "$k10_base" --probe-file "$k10_probe" \
         --test-unit "alpha:mlx_safe:metal3.2:$k10_dir/fc_unit.metal" >"$k10_dir/a.out" 2>"$k10_dir/a.err"; then
@@ -818,8 +817,8 @@ MSL
 
 k11_id1="$k11_dir/id1.txt"
 k11_pr1="$k11_dir/pr1.txt"
-env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$fake_dev" "$QS_AOT" --identity "$k11_id1" "$FETCH_PINNED" >"$k11_dir/id1.out" 2>"$k11_dir/id1.err"
-"$QS_AOT" --probe "$k11_pr1" "$k11_id1" "$FETCH_PINNED" --need-metal4=1 >"$k11_dir/pr1.out" 2>"$k11_dir/pr1.err"
+env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$fake_dev" "$QS_AOT" --identity "$k11_id1" "$METAL_TOOLCHAIN_SH" >"$k11_dir/id1.out" 2>"$k11_dir/id1.err"
+"$QS_AOT" --probe "$k11_pr1" "$k11_id1" "$METAL_TOOLCHAIN_SH" --need-metal4=1 >"$k11_dir/pr1.out" 2>"$k11_dir/pr1.err"
 
 # K11a: Cold compile (1 hit) -> warm hit into a completely different out_dir (0 compiles, byte-equal).
 reset_hits
@@ -840,14 +839,14 @@ fi
 # K11b: Toolchain identity change (SDK build bump + system metal_stdlib header edit) busts cache.
 printf '26B777\n' > "$state/sdk_build"
 k11_id2="$k11_dir/id2.txt"
-env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$fake_dev" "$QS_AOT" --identity "$k11_id2" "$FETCH_PINNED" >"$k11_dir/id2.out" 2>"$k11_dir/id2.err"
+env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$fake_dev" "$QS_AOT" --identity "$k11_id2" "$METAL_TOOLCHAIN_SH" >"$k11_dir/id2.out" 2>"$k11_dir/id2.err"
 reset_hits
 "$QS_AOT" "$k11_dir/out_tc_sdk" --cache-dir "$k11_cache" --identity-file "$k11_id2" --probe-file "$k11_pr1" \
   --test-unit "alpha:mlx_safe:metal3.2:$k11_dir/unit_v1.metal" >"$k11_dir/r_sdk.out" 2>"$k11_dir/r_sdk.err"
 k11b_h_sdk="$(hit_count)"
 printf '// metal_stdlib k11 v2\n' > "$fake_inc_dir/metal/metal_stdlib"
 k11_id3="$k11_dir/id3.txt"
-env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$fake_dev" "$QS_AOT" --identity "$k11_id3" "$FETCH_PINNED" >"$k11_dir/id3.out" 2>"$k11_dir/id3.err"
+env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$fake_dev" "$QS_AOT" --identity "$k11_id3" "$METAL_TOOLCHAIN_SH" >"$k11_dir/id3.out" 2>"$k11_dir/id3.err"
 reset_hits
 "$QS_AOT" "$k11_dir/out_tc_hdr" --cache-dir "$k11_cache" --identity-file "$k11_id3" --probe-file "$k11_pr1" \
   --test-unit "alpha:mlx_safe:metal3.2:$k11_dir/unit_v1.metal" >"$k11_dir/r_hdr.out" 2>"$k11_dir/r_hdr.err"

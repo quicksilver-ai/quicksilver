@@ -159,6 +159,10 @@ test "package versions agree with quickpack.yaml" {
             .source = .{ .version_module = .{ .label = "quickrdna4", .version = quickrdna4_version.VERSION } },
         },
         .{
+            .manifest_rel = "packages/quickgroup-catalog/quickpack.yaml",
+            .source = .{ .exempt = "no package semver constant in code" },
+        },
+        .{
             .manifest_rel = "packages/quickgroup-common/quickpack.yaml",
             .source = .{ .exempt = "header-only kernel group primitives; no Zig/C package semver constant" },
         },

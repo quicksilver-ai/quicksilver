@@ -16,8 +16,7 @@ const quickdevice_build = @import("quickdevice");
 const stock_metal_build = @import("mlx_stock_metal");
 const build_graph_audit = @import("scripts/build_graph_audit.zig");
 const math_mode = @import("packages/quicksilver-core/backend/math_mode.zig");
-const llm_linear_kernels = @import("packages/quickgroup-catalog/src/llm_linear_kernels.zig");
-const compiled_kernels = @import("packages/quickgroup-catalog/src/compiled_kernels.zig");
+const catalog_build = @import("quickgroup_catalog");
 pub const DepRootOverride = build_graph_audit.DepRootOverride;
 pub const ConsumerAuditOptions = build_graph_audit.ConsumerAuditOptions;
 pub const addGraphAuditStep = build_graph_audit.addConsumerGraphAudit;
@@ -36,49 +35,7 @@ const rdna_moe_build = @import("quickgroup_rdna_moe");
 const rdna_recurrent_build = @import("quickgroup_rdna_recurrent");
 const rdna_sampling_build = @import("quickgroup_rdna_sampling");
 
-const KernelGroupUnits = struct {
-    name: []const u8,
-    units: []const []const u8,
-};
-
-const KERNEL_GROUPS = [_]KernelGroupUnits{
-    .{ .name = "elem", .units = &elem_build.KERNEL_UNITS },
-    .{ .name = "fusion", .units = &fusion_build.KERNEL_UNITS },
-    .{ .name = "llm", .units = &llm_build.KERNEL_UNITS },
-    .{ .name = "nax_int8", .units = &nax_int8_build.KERNEL_UNITS },
-    .{ .name = "nax_bf16", .units = &nax_bf16_build.KERNEL_UNITS },
-    .{ .name = "nax", .units = &nax_build.KERNEL_UNITS },
-    .{ .name = "ops", .units = &ops_build.KERNEL_UNITS },
-};
-
-/// Every kernel group but `common`, in the order of the generated catalog.
-const KERNEL_GROUP_NAMES = [_][]const u8{
-    "elem",
-    "formats",
-    "fusion",
-    "gather",
-    "llm",
-    "nax",
-    "nax_bf16",
-    "nax_int8",
-    "ops",
-    "rdna_attn",
-    "rdna_drafter",
-    "rdna_matmul",
-    "rdna_moe",
-    "rdna_recurrent",
-    "rdna_sampling",
-};
-
-/// The package of a kernel group. A group name has underscores, its folder has dashes.
-fn groupFolder(comptime name: []const u8) []const u8 {
-    comptime {
-        var dashed: [name.len]u8 = name[0..name.len].*;
-        std.mem.replaceScalar(u8, &dashed, '_', '-');
-        const folder = dashed;
-        return "packages/quickgroup-" ++ folder;
-    }
-}
+const KERNEL_GROUPS = catalog_build.KERNEL_GROUPS;
 
 /// The builder of a kernel group package. It only finds the files of the group: target and optimize mode of a module come from the
 /// module that goes into `addGroup`, `addGraphs` or `addFusion`.
@@ -91,61 +48,6 @@ fn exported(b: *std.Build, name: []const u8, module: *std.Build.Module) *std.Bui
     return module;
 }
 
-/// Gives `qs-fusion-gen` the composable headers of every group.
-fn addComposableArgs(b: *std.Build, run: *std.Build.Step.Run) void {
-    inline for (KERNEL_GROUPS) |kg| {
-        const folder = comptime groupFolder(kg.name);
-        run.addArgs(&.{ "--group", kg.name });
-        run.addDirectoryArg(b.path(folder));
-        for (kg.units) |unit| run.addFileArg(b.path(b.fmt("{s}/kernels/{s}", .{ folder, unit })));
-    }
-}
-
-const KernelUnitsGen = struct {
-    out_dir: std.Build.LazyPath,
-    flatten_mod: *std.Build.Module,
-};
-
-fn addKernelUnitsGen(b: *std.Build) KernelUnitsGen {
-    const common_pkg = b.dependency("quickgroup_common", .{}).builder;
-    const metal_flatten_exe = kg_common_build.addFlatten(b, common_pkg);
-
-    const run_flatten = b.addRunArtifact(metal_flatten_exe);
-    run_flatten.setName("metal-flatten (kernel units)");
-    run_flatten.addDirectoryArg(b.dependency("mlx_stock_metal", .{}).path("."));
-    const out_dir = run_flatten.addOutputDirectoryArg("kernel_units");
-    _ = run_flatten.addDepFileOutputArg("kernel_units.d");
-    run_flatten.addArg("--preamble");
-    run_flatten.addFileArg(b.path("packages/quickgroup-catalog/src/indexing_jit_preamble.metal"));
-    run_flatten.addArg("--preamble");
-    run_flatten.addFileArg(b.path("packages/quickgroup-catalog/src/compiled_jit_preamble.metal"));
-    const mlx_preludes = b.addWriteFiles();
-    inline for (MLX_PRELUDES) |pre| {
-        comptime var src: []const u8 = "";
-        inline for (pre.headers) |h| src = src ++ "#include \"mlx/backend/metal/kernels/" ++ h ++ "\"\n";
-        run_flatten.addArg("--preamble");
-        run_flatten.addFileArg(mlx_preludes.add(pre.name ++ ".metal", src));
-    }
-    kg_common_build.smokeGroup(common_pkg).addUnitArgs(run_flatten);
-    inline for (KERNEL_GROUP_NAMES) |name| {
-        kg_common_build.kernelGroup(name, b, comptime groupFolder(name)).addUnitArgs(run_flatten);
-    }
-    return .{
-        .out_dir = out_dir,
-        .flatten_mod = metal_flatten_exe.root_module,
-    };
-}
-
-/// Vendored MLX headers in front of the fusion units that call MLX's functions (`fusion/src/mlx_references.zig`).
-const MLX_PRELUDES = [_]struct { name: []const u8, headers: []const []const u8 }{
-    .{ .name = "mlx_prelude_quantized", .headers = &.{
-        "utils.h", "steel/gemm/gemm.h", "quantized_utils.h", "quantized.h", "unary_ops.h", "binary_ops.h",
-    } },
-    .{ .name = "mlx_prelude_quantized_nax", .headers = &.{
-        "utils.h", "steel/gemm/gemm.h", "steel/gemm/nax.h", "steel/gemm/loader.h", "quantized_nax.h", "unary_ops.h", "binary_ops.h",
-    } },
-};
-
 const CoreModulesOpts = struct {
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
@@ -157,8 +59,7 @@ const CoreModulesOpts = struct {
     /// Reuse an already-built `precompiled_metallibs` module (e.g. for `core_plugin`) so
     /// `qs-aot` and metallib compilation are never duplicated across image instances.
     shared_precompiled: ?*std.Build.Module = null,
-    /// Generated kernel-unit catalog & flattened MSL output directory from `packages/quickgroup-common/metal_flatten.zig` (#1424).
-    kernel_units_gen: KernelUnitsGen,
+    kernel_units: catalog_build.KernelUnits,
     /// Generated `fusion_metal_units.zig` from `qs-fusion-gen --device-msl` (#851).
     /// `null` only for the bootstrap host `core_host` used to compile `qs-fusion-gen` itself.
     fusion_metal_units: ?std.Build.LazyPath = null,
@@ -227,21 +128,20 @@ const CoreModules = struct {
     metal_flatten: *std.Build.Module,
     math_mode: *std.Build.Module,
     qs_nonfinite_lint: *std.Build.Module,
+    /// The same groups as in the fields above, as the catalog takes them.
+    kernel_groups: catalog_build.Groups,
     metal_units: *std.Build.Module,
-    metal_units_host: ?*std.Build.Module,
     test_quickgroup_fusion_msl: *std.Build.Module,
     test_metal_units: *std.Build.Module,
     test_metal_units_host: ?*std.Build.Module,
     test_qs_image_opts: *std.Build.Module,
     test_precompiled_metallibs: *std.Build.Module,
-    test_qs_aot_modules: []const *std.Build.Module,
     quickgroup_common_header_host: ?*std.Build.Module,
     qs_aot_exe: ?*std.Build.Step.Compile,
     qs_aot_modules: []const *std.Build.Module,
     precompile_step: ?*std.Build.Step,
     precompile_out_dir: ?std.Build.LazyPath,
-    precompile_base_record: ?std.Build.LazyPath,
-    precompile_probe_record: ?std.Build.LazyPath,
+    toolchain: ?catalog_build.ToolchainRecords,
     qs_metal_c: *std.Build.Module,
     qs_metal_tc: *std.Build.Step.TranslateC,
     qs_rdna_kfd_c: *std.Build.Module,
@@ -318,7 +218,6 @@ const CoreModules = struct {
             }
         }
         modules.appendSlice(allocator, self.qs_aot_modules) catch @panic("OOM");
-        modules.appendSlice(allocator, self.test_qs_aot_modules) catch @panic("OOM");
         if (self.test_quickgroup_fusion_msl != self.quickgroup_fusion_msl) modules.append(allocator, self.test_quickgroup_fusion_msl) catch @panic("OOM");
         if (self.test_metal_units != self.metal_units) modules.append(allocator, self.test_metal_units) catch @panic("OOM");
         if (self.test_qs_image_opts != self.qs_image_opts) modules.append(allocator, self.test_qs_image_opts) catch @panic("OOM");
@@ -331,27 +230,6 @@ const CoreModules = struct {
         if (self.test_qs_metal_tc) |tc| tcs.append(allocator, tc) catch @panic("OOM");
     }
 };
-
-/// The hook of the kernel catalog, bound to `precompiled_mod`. `core_build.setKernelCatalog` gives it to the core, and
-/// `quickgroup_catalog` gets the same module (checked at comptime via `qs.aot_hook.Impl == aot_hook`, #1644 PR 12).
-fn catalogAotHook(
-    b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    sanitize_thread: ?bool,
-    precompiled_mod: *std.Build.Module,
-) *std.Build.Module {
-    return b.createModule(.{
-        .root_source_file = b.path("packages/quickgroup-catalog/src/aot_hook.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .sanitize_thread = sanitize_thread,
-        .imports = &.{
-            .{ .name = "precompiled_metallibs", .module = precompiled_mod },
-        },
-    });
-}
 
 /// Single authoritative owner of the Quicksilver module graph.
 /// Every core target (R0, TSan, host fusion, negative compile checks) and every external
@@ -434,358 +312,68 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         b.modules.put(b.allocator, b.dupe("metal_cli"), metal_cli_mod) catch @panic("OOM");
         b.modules.put(b.allocator, b.dupe("metal_verify_record"), metal_verify_record_mod) catch @panic("OOM");
     }
-    const kg_formats_msl_mod = formats_build.addMsl(b, groupPkg(b, "formats"), kg_common_hdr_mod);
-
-    const gen_units_dir = opts.kernel_units_gen.out_dir;
-    const metal_flatten_mod = opts.kernel_units_gen.flatten_mod;
-
-    const kg_elem_mod = elem_build.addGroup(b, groupPkg(b, "elem"), kg_common_hdr_mod);
-    const kg_llm_mod = llm_build.addGroup(b, groupPkg(b, "llm"), kg_common_hdr_mod);
-    const kg_ops_mod = ops_build.addGroup(b, groupPkg(b, "ops"), kg_common_hdr_mod);
-    const kg_nax_mod = nax_build.addGroup(b, groupPkg(b, "nax"), kg_common_hdr_mod);
-    if (opts.export_modules) {
-        _ = exported(b, "quickgroup_elem", kg_elem_mod);
-        _ = exported(b, "quickgroup_llm", kg_llm_mod);
-        _ = exported(b, "quickgroup_ops", kg_ops_mod);
-        _ = exported(b, "quickgroup_nax", kg_nax_mod);
-    }
-
+    const catalog_pkg = b.dependency("quickgroup_catalog", .{}).builder;
+    const groups = catalog_build.addGroups(b, catalog_pkg, parts.math_mode, opts.kernel_units);
     const mlx_stock_metal_mod = stock_metal_build.addStockMetal(b, b.dependency("mlx_stock_metal", .{}).builder, opts.target, opts.optimize);
-    if (opts.export_modules) b.modules.put(b.allocator, b.dupe("mlx_stock_metal"), mlx_stock_metal_mod) catch @panic("OOM");
-
-    const fusion_msl_root_lp: std.Build.LazyPath = opts.fusion_metal_units orelse blk: {
-        const stub_wf = b.addWriteFiles();
-        break :blk stub_wf.add("fusion_metal_units_stub.zig",
-            \\pub const MathMode = enum { fast, precise, mlx_safe, mlx_stock };
-            \\pub const MetalStd = enum { metal3_2, metal4_0 };
-            \\pub const BufferSlot = struct {
-            \\    name: []const u8,
-            \\    index: u32,
-            \\};
-            \\pub const UnitSpec = struct {
-            \\    name: []const u8,
-            \\    fn_name: [:0]const u8,
-            \\    source: []const u8,
-            \\    modes: []const MathMode,
-            \\    metal_std: MetalStd,
-            \\    buffers: []const BufferSlot = &.{},
-            \\    params_buffer_index: ?u32 = null,
-            \\};
-            \\pub const units = [_]UnitSpec{};
-            \\pub fn ParamsType(comptime unit_name: []const u8) type {
-            \\    @compileError("bootstrap fusion_metal_units_stub has no ParamsType for '" ++ unit_name ++ "'");
-            \\}
-            \\
-        );
-    };
-    const kg_fusion_msl_mod = b.createModule(.{
-        .root_source_file = fusion_msl_root_lp,
-        .target = opts.target,
-        .optimize = opts.optimize,
-        .imports = &.{
-            .{ .name = "op_contract", .module = op_contract_mod },
-            .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
-        },
-    });
-    const kg_fusion_standalone_msl_mod = fusion_build.addStandaloneMsl(b, groupPkg(b, "fusion"), kg_common_hdr_mod);
-
-    const generated_metal_units_root = gen_units_dir.path(b, "generated_units.zig");
-    const generated_metal_units_mod = b.createModule(.{
-        .root_source_file = generated_metal_units_root,
-        .target = opts.target,
-        .optimize = opts.optimize,
-    });
-
+    const units = catalog_build.addMetalUnits(b, catalog_pkg, groups, opts.fusion_metal_units);
+    const has_test_units = opts.build_test_root and opts.test_fusion_metal_units != null;
+    const test_units = if (has_test_units) catalog_build.addMetalUnits(b, catalog_pkg, groups, opts.test_fusion_metal_units) else units;
     if (opts.export_modules) {
-        b.modules.put(b.allocator, b.dupe("math_mode"), parts.math_mode) catch @panic("OOM");
-        b.modules.put(b.allocator, b.dupe("qs_nonfinite_lint"), parts.qs_nonfinite_lint) catch @panic("OOM");
+        _ = exported(b, "quickgroup_elem", groups.elem);
+        _ = exported(b, "quickgroup_llm", groups.llm);
+        _ = exported(b, "quickgroup_ops", groups.ops);
+        _ = exported(b, "quickgroup_nax", groups.nax);
+        _ = exported(b, "mlx_stock_metal", mlx_stock_metal_mod);
+        _ = exported(b, "math_mode", parts.math_mode);
+        _ = exported(b, "qs_nonfinite_lint", parts.qs_nonfinite_lint);
+        _ = exported(b, "metal_units", units.metal_units);
     }
-
-    const metal_units_create: std.Build.Module.CreateOptions = .{
-        .root_source_file = b.path("packages/quickgroup-catalog/src/metal_units.zig"),
-        .target = opts.target,
-        .optimize = opts.optimize,
-        .imports = &.{
-            .{ .name = "math_mode", .module = parts.math_mode },
-            .{ .name = "generated_metal_units", .module = generated_metal_units_mod },
-            .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
-            .{ .name = "quickgroup_elem", .module = kg_elem_mod },
-            .{ .name = "quickgroup_llm", .module = kg_llm_mod },
-            .{ .name = "quickgroup_ops", .module = kg_ops_mod },
-            .{ .name = "quickgroup_nax", .module = kg_nax_mod },
-            .{ .name = "quickgroup_common_smoke_msl", .module = kg_common_smoke_msl_mod },
-            .{ .name = "quickgroup_formats_msl", .module = kg_formats_msl_mod },
-            .{ .name = "quickgroup_fusion_msl", .module = kg_fusion_msl_mod },
-            .{ .name = "quickgroup_fusion_standalone_msl", .module = kg_fusion_standalone_msl_mod },
-        },
-    };
-    const metal_units_mod = if (opts.export_modules)
-        b.addModule("metal_units", metal_units_create)
-    else
-        b.createModule(metal_units_create);
 
     const want_precompile = opts.shared_precompiled == null and opts.precompile and opts.target.result.os.tag == .macos;
-    var qs_aot_modules: []const *std.Build.Module = &.{};
-    var test_qs_aot_modules: []const *std.Build.Module = &.{};
-    var metal_units_host_opt: ?*std.Build.Module = null;
-    var test_metal_units_host_opt: ?*std.Build.Module = null;
-    var test_qs_aot_exe_opt: ?*std.Build.Step.Compile = null;
-    var kg_hdr_host_opt: ?*std.Build.Module = null;
-    const qs_aot_exe_opt: ?*std.Build.Step.Compile = if (want_precompile or opts.build_qs_aot) blk: {
-        const host = b.graph.host;
-        const kg_common_host_dep = b.dependency("quickgroup_common", .{
-            .target = host,
-            .optimize = .ReleaseFast,
-        });
-        const kg_hdr_host = kg_common_host_dep.module("quickgroup_common_header");
-        // Taken from the header module: a second `b.dependency` call can return another instance.
-        const op_contract_host = kg_hdr_host.import_table.get("op_contract").?;
-        kg_hdr_host_opt = kg_hdr_host;
-        const kg_smoke_host = kg_common_host_dep.module("quickgroup_common_smoke_msl");
-        const metal_verify_host = kg_common_host_dep.module("metal_verify_record");
-        const kg_formats_host = formats_build.addMsl(b, groupPkg(b, "formats"), kg_hdr_host);
-        const kg_elem_host = elem_build.addGroup(b, groupPkg(b, "elem"), kg_hdr_host);
-        const kg_llm_host = llm_build.addGroup(b, groupPkg(b, "llm"), kg_hdr_host);
-        const kg_ops_host = ops_build.addGroup(b, groupPkg(b, "ops"), kg_hdr_host);
-        const kg_nax_host = nax_build.addGroup(b, groupPkg(b, "nax"), kg_hdr_host);
-        const kg_fusion_msl_host = b.createModule(.{
-            .root_source_file = fusion_msl_root_lp,
-            .target = host,
-            .optimize = .ReleaseFast,
-            .imports = &.{
-                .{ .name = "op_contract", .module = op_contract_host },
-                .{ .name = "quickgroup_common_header", .module = kg_hdr_host },
-            },
-        });
-        const kg_fusion_standalone_msl_host = fusion_build.addStandaloneMsl(b, groupPkg(b, "fusion"), kg_hdr_host);
-        const generated_metal_units_host = b.createModule(.{
-            .root_source_file = generated_metal_units_root,
-            .target = host,
-            .optimize = .ReleaseFast,
-        });
-        const math_mode_host = b.createModule(.{
-            .root_source_file = core_pkg.path("backend/math_mode.zig"),
-            .target = host,
-            .optimize = .ReleaseFast,
-        });
-        const metal_units_host = b.createModule(.{
-            .root_source_file = b.path("packages/quickgroup-catalog/src/metal_units.zig"),
-            .target = host,
-            .optimize = .ReleaseFast,
-            .imports = &.{
-                .{ .name = "math_mode", .module = math_mode_host },
-                .{ .name = "generated_metal_units", .module = generated_metal_units_host },
-                .{ .name = "quickgroup_common_header", .module = kg_hdr_host },
-                .{ .name = "quickgroup_elem", .module = kg_elem_host },
-                .{ .name = "quickgroup_llm", .module = kg_llm_host },
-                .{ .name = "quickgroup_ops", .module = kg_ops_host },
-                .{ .name = "quickgroup_nax", .module = kg_nax_host },
-                .{ .name = "quickgroup_common_smoke_msl", .module = kg_smoke_host },
-                .{ .name = "quickgroup_formats_msl", .module = kg_formats_host },
-                .{ .name = "quickgroup_fusion_msl", .module = kg_fusion_msl_host },
-                .{ .name = "quickgroup_fusion_standalone_msl", .module = kg_fusion_standalone_msl_host },
-            },
-        });
-        metal_units_host_opt = metal_units_host;
-        const aot_mod = b.createModule(.{
-            .root_source_file = b.path("packages/quickgroup-catalog/src/qs_aot.zig"),
-            .target = host,
-            .optimize = .ReleaseFast,
-            .imports = &.{
-                .{ .name = "metal_units", .module = metal_units_host },
-                .{ .name = "metal_verify_record", .module = metal_verify_host },
-            },
-        });
-        if (opts.test_fusion_metal_units) |test_fmu_lp| {
-            const kg_fusion_msl_test_host = b.createModule(.{
-                .root_source_file = test_fmu_lp,
-                .target = host,
-                .optimize = .ReleaseFast,
-                .imports = &.{
-                    .{ .name = "op_contract", .module = op_contract_host },
-                    .{ .name = "quickgroup_common_header", .module = kg_hdr_host },
-                },
-            });
-            const metal_units_test_host = b.createModule(.{
-                .root_source_file = b.path("packages/quickgroup-catalog/src/metal_units.zig"),
-                .target = host,
-                .optimize = .ReleaseFast,
-                .imports = &.{
-                    .{ .name = "math_mode", .module = math_mode_host },
-                    .{ .name = "generated_metal_units", .module = generated_metal_units_host },
-                    .{ .name = "quickgroup_common_header", .module = kg_hdr_host },
-                    .{ .name = "quickgroup_elem", .module = kg_elem_host },
-                    .{ .name = "quickgroup_llm", .module = kg_llm_host },
-                    .{ .name = "quickgroup_ops", .module = kg_ops_host },
-                    .{ .name = "quickgroup_nax", .module = kg_nax_host },
-                    .{ .name = "quickgroup_common_smoke_msl", .module = kg_smoke_host },
-                    .{ .name = "quickgroup_formats_msl", .module = kg_formats_host },
-                    .{ .name = "quickgroup_fusion_msl", .module = kg_fusion_msl_test_host },
-                    .{ .name = "quickgroup_fusion_standalone_msl", .module = kg_fusion_standalone_msl_host },
-                },
-            });
-            test_metal_units_host_opt = metal_units_test_host;
-            const aot_test_mod = b.createModule(.{
-                .root_source_file = b.path("packages/quickgroup-catalog/src/qs_aot.zig"),
-                .target = host,
-                .optimize = .ReleaseFast,
-                .imports = &.{
-                    .{ .name = "metal_units", .module = metal_units_test_host },
-                    .{ .name = "metal_verify_record", .module = metal_verify_host },
-                },
-            });
-            test_qs_aot_modules = b.allocator.dupe(*std.Build.Module, &.{
-                kg_fusion_msl_test_host,
-                metal_units_test_host,
-                aot_test_mod,
-            }) catch @panic("OOM");
-            test_qs_aot_exe_opt = b.addExecutable(.{
-                .name = "qs-aot-test",
-                .root_module = aot_test_mod,
-            });
-        } else {
-            test_metal_units_host_opt = metal_units_host;
-        }
-        qs_aot_modules = b.allocator.dupe(*std.Build.Module, &.{
-            op_contract_host,
-            kg_hdr_host,
-            kg_smoke_host,
-            metal_verify_host,
-            kg_formats_host,
-            kg_elem_host,
-            kg_llm_host,
-            kg_ops_host,
-            kg_nax_host,
-            kg_fusion_msl_host,
-            kg_fusion_standalone_msl_host,
-            generated_metal_units_host,
-            math_mode_host,
-            metal_units_host,
-            aot_mod,
+    var qs_aot_modules: std.ArrayList(*std.Build.Module) = .empty;
+    var qs_aot_exe: ?*std.Build.Step.Compile = null;
+    var test_qs_aot_exe: ?*std.Build.Step.Compile = null;
+    var test_metal_units_host: ?*std.Build.Module = null;
+    var kg_hdr_host: ?*std.Build.Module = null;
+    if (want_precompile or opts.build_qs_aot) {
+        const aot_groups = catalog_build.addPrecompilerGroups(b, catalog_pkg, opts.kernel_units);
+        const aot_units = catalog_build.addMetalUnits(b, catalog_pkg, aot_groups, opts.fusion_metal_units);
+        const exe = catalog_build.addPrecompiler(b, catalog_pkg, "qs-aot", aot_units.metal_units);
+        qs_aot_modules.appendSlice(b.allocator, &aot_groups.modules()) catch @panic("OOM");
+        qs_aot_modules.appendSlice(b.allocator, &.{
+            core_build.importOf(exe.root_module, "metal_verify_record"),
+            aot_units.fusion_msl,
+            aot_units.metal_units,
+            exe.root_module,
         }) catch @panic("OOM");
-        break :blk b.addExecutable(.{
-            .name = "qs-aot",
-            .root_module = aot_mod,
-        });
-    } else null;
+        qs_aot_exe = exe;
+        kg_hdr_host = aot_groups.header;
+        test_metal_units_host = aot_units.metal_units;
+        if (opts.test_fusion_metal_units) |lp| {
+            const aot_test_units = catalog_build.addMetalUnits(b, catalog_pkg, aot_groups, lp);
+            const test_exe = catalog_build.addPrecompiler(b, catalog_pkg, "qs-aot-test", aot_test_units.metal_units);
+            qs_aot_modules.appendSlice(b.allocator, &.{ aot_test_units.fusion_msl, aot_test_units.metal_units, test_exe.root_module }) catch @panic("OOM");
+            test_qs_aot_exe = test_exe;
+            test_metal_units_host = aot_test_units.metal_units;
+        }
+    }
 
-    var precompile_step_opt: ?*std.Build.Step = null;
-    var precompile_out_dir_opt: ?std.Build.LazyPath = null;
-    var precompile_base_record_opt: ?std.Build.LazyPath = null;
-    var precompile_probe_record_opt: ?std.Build.LazyPath = null;
-    const precompiled_mod = if (opts.shared_precompiled) |shared| shared else if (want_precompile) blk: {
-        const qs_aot_exe = qs_aot_exe_opt.?;
-
-        // Step 1: always-run fail-closed toolchain identity (verifies even on cache hits;
-        // writes deterministic base_record.txt using separate (dev,ino,size,ctime) hash cache).
-        const run_id = b.addRunArtifact(qs_aot_exe);
-        run_id.setName("precompile-identity");
-        run_id.has_side_effects = true;
-        run_id.addArg("--identity");
-        const base_record = run_id.addOutputFileArg("base_record.txt");
-        run_id.addFileArg(b.path("scripts/ci/fetch-pinned.sh"));
-        run_id.addFileInput(b.path("scripts/ci/pins.tsv"));
-        run_id.addPrefixedDirectoryArg("--hash-cache-dir=", .cache_root);
-
-        // Step 2: compiler flag/std probes, cached on base_record.txt + fetch-pinned.sh + pins.tsv.
-        const run_probe = b.addRunArtifact(qs_aot_exe);
-        run_probe.setName("precompile-probes");
-        run_probe.addArg("--probe");
-        const probe_record = run_probe.addOutputFileArg("probe_record.txt");
-        run_probe.addFileArg(base_record);
-        run_probe.addFileArg(b.path("scripts/ci/fetch-pinned.sh"));
-        run_probe.addFileInput(b.path("scripts/ci/pins.tsv"));
-
-        precompile_base_record_opt = base_record;
-        precompile_probe_record_opt = probe_record;
-
-        // Step 3: compile metallibs using ONLY base_record.txt + probe_record.txt (zero xcrun/PATH).
-        const run_aot = b.addRunArtifact(qs_aot_exe);
-        run_aot.setName("precompile-metallibs");
-        const out_dir = run_aot.addOutputDirectoryArg("precompiled_metallibs");
-        run_aot.addArg("--identity-file");
-        run_aot.addFileArg(base_record);
-        run_aot.addArg("--probe-file");
-        run_aot.addFileArg(probe_record);
-        precompile_step_opt = &run_aot.step;
-        precompile_out_dir_opt = out_dir;
-        break :blk b.createModule(.{
-            .root_source_file = out_dir.path(b, "precompiled_metallibs.zig"),
-            .target = opts.target,
-            .optimize = opts.optimize,
-        });
-    } else blk: {
-        const wf = b.addWriteFiles();
-        const stub = wf.add("precompiled_metallibs.zig",
-            \\pub const Entry = struct {
-            \\    name: []const u8,
-            \\    source_sha256: [32]u8,
-            \\    lang_ver: u32,
-            \\    math_mode: c_int,
-            \\    prewarm: bool = false,
-            \\    metallib: []const u8,
-            \\};
-            \\pub const precompile_enabled: bool = false;
-            \\pub const toolchain_identity_sha256: [64]u8 = @splat('0');
-            \\pub const entries: []const Entry = &.{};
-            \\
-        );
-        break :blk b.createModule(.{
-            .root_source_file = stub,
-            .target = opts.target,
-            .optimize = opts.optimize,
-        });
-    };
-
-    const test_kg_fusion_msl_mod: *std.Build.Module = if (opts.build_test_root and opts.test_fusion_metal_units != null)
-        b.createModule(.{
-            .root_source_file = opts.test_fusion_metal_units.?,
-            .target = opts.target,
-            .optimize = opts.optimize,
-            .imports = &.{
-                .{ .name = "op_contract", .module = op_contract_mod },
-                .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
-            },
-        })
-    else
-        kg_fusion_msl_mod;
-
-    const test_metal_units_mod: *std.Build.Module = if (opts.build_test_root and opts.test_fusion_metal_units != null)
-        b.createModule(.{
-            .root_source_file = b.path("packages/quickgroup-catalog/src/metal_units.zig"),
-            .target = opts.target,
-            .optimize = opts.optimize,
-            .imports = &.{
-                .{ .name = "math_mode", .module = parts.math_mode },
-                .{ .name = "generated_metal_units", .module = generated_metal_units_mod },
-                .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
-                .{ .name = "quickgroup_elem", .module = kg_elem_mod },
-                .{ .name = "quickgroup_llm", .module = kg_llm_mod },
-                .{ .name = "quickgroup_ops", .module = kg_ops_mod },
-                .{ .name = "quickgroup_nax", .module = kg_nax_mod },
-                .{ .name = "quickgroup_common_smoke_msl", .module = kg_common_smoke_msl_mod },
-                .{ .name = "quickgroup_formats_msl", .module = kg_formats_msl_mod },
-                .{ .name = "quickgroup_fusion_msl", .module = test_kg_fusion_msl_mod },
-                .{ .name = "quickgroup_fusion_standalone_msl", .module = kg_fusion_standalone_msl_mod },
-            },
-        })
-    else
-        metal_units_mod;
-
-    const test_precompiled_mod: *std.Build.Module = if (opts.build_test_root and opts.test_fusion_metal_units != null and want_precompile) blk: {
-        const run_aot_test = b.addRunArtifact(test_qs_aot_exe_opt.?);
-        run_aot_test.setName("precompile-metallibs-test");
-        const out_dir_test = run_aot_test.addOutputDirectoryArg("precompiled_metallibs_test");
-        run_aot_test.addArg("--identity-file");
-        run_aot_test.addFileArg(precompile_base_record_opt.?);
-        run_aot_test.addArg("--probe-file");
-        run_aot_test.addFileArg(precompile_probe_record_opt.?);
-        break :blk b.createModule(.{
-            .root_source_file = out_dir_test.path(b, "precompiled_metallibs.zig"),
-            .target = opts.target,
-            .optimize = opts.optimize,
-        });
-    } else precompiled_mod;
+    const toolchain: ?catalog_build.ToolchainRecords = if (want_precompile) catalog_build.addToolchainRecords(b, catalog_pkg, qs_aot_exe.?) else null;
+    var precompile_step: ?*std.Build.Step = null;
+    var precompile_out_dir: ?std.Build.LazyPath = null;
+    if (toolchain) |records| {
+        const metallibs = catalog_build.addMetallibs(b, qs_aot_exe.?, records, "precompile-metallibs", "precompiled_metallibs");
+        precompile_step = &metallibs.step.step;
+        precompile_out_dir = metallibs.dir;
+    }
+    const precompiled_mod = opts.shared_precompiled orelse
+        catalog_build.addPrecompiledModule(b, precompile_out_dir, opts.target, opts.optimize);
+    const test_precompiled_mod = if (has_test_units and want_precompile) catalog_build.addPrecompiledModule(
+        b,
+        catalog_build.addMetallibs(b, test_qs_aot_exe.?, toolchain.?, "precompile-metallibs-test", "precompiled_metallibs_test").dir,
+        opts.target,
+        opts.optimize,
+    ) else precompiled_mod;
 
     const core = core_build.addCore(b, core_pkg, parts, .{
         .sanitize_thread = opts.sanitize_thread,
@@ -809,51 +397,20 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     const aot_hook_mod = if (opts.use_noop_aot_hook)
         core.default_aot_hook
     else
-        catalogAotHook(b, opts.target, opts.optimize, opts.sanitize_thread, precompiled_mod);
+        catalog_build.addAotHook(b, catalog_pkg, precompiled_mod, opts.sanitize_thread);
     const test_aot_hook_mod = if (test_precompiled_mod != precompiled_mod)
-        catalogAotHook(b, opts.target, opts.optimize, null, test_precompiled_mod)
+        catalog_build.addAotHook(b, catalog_pkg, test_precompiled_mod, null)
     else
         aot_hook_mod;
-    if (!opts.use_noop_aot_hook) {
-        core_build.setKernelCatalog(root_mod, aot_hook_mod);
-        if (test_root_mod != root_mod) core_build.setKernelCatalog(test_root_mod, test_aot_hook_mod);
-    }
-
-    const catalog_mod_opt: ?*std.Build.Module = if (!opts.use_noop_aot_hook) blk: {
-        const catalog_create: std.Build.Module.CreateOptions = .{
-            .root_source_file = b.path("packages/quickgroup-catalog/src/root.zig"),
-            .target = opts.target,
-            .optimize = opts.optimize,
-            .link_libc = true,
-            .sanitize_thread = opts.sanitize_thread,
-            .imports = &.{
-                .{ .name = "quicksilver", .module = root_mod },
-                .{ .name = "metal_units", .module = metal_units_mod },
-                .{ .name = "precompiled_metallibs", .module = precompiled_mod },
-                .{ .name = "aot_hook", .module = aot_hook_mod },
-            },
-        };
-        break :blk if (opts.export_modules)
-            b.addModule("quickgroup_catalog", catalog_create)
-        else
-            b.createModule(catalog_create);
-    } else null;
-
+    const catalog_mod_opt: ?*std.Build.Module = if (opts.use_noop_aot_hook)
+        null
+    else
+        catalog_build.addCatalog(b, catalog_pkg, root_mod, units.metal_units, aot_hook_mod);
     const test_catalog_mod_opt: ?*std.Build.Module = if (opts.build_test_root and !opts.use_noop_aot_hook)
-        b.createModule(.{
-            .root_source_file = b.path("packages/quickgroup-catalog/src/root.zig"),
-            .target = opts.target,
-            .optimize = opts.optimize,
-            .link_libc = true,
-            .imports = &.{
-                .{ .name = "quicksilver", .module = test_root_mod },
-                .{ .name = "metal_units", .module = test_metal_units_mod },
-                .{ .name = "precompiled_metallibs", .module = test_precompiled_mod },
-                .{ .name = "aot_hook", .module = test_aot_hook_mod },
-            },
-        })
+        catalog_build.addCatalog(b, catalog_pkg, test_root_mod, test_units.metal_units, test_aot_hook_mod)
     else
         catalog_mod_opt;
+    if (opts.export_modules) _ = exported(b, "quickgroup_catalog", catalog_mod_opt.?);
 
     // Non-exported internal C ABI backend plugin exporter (#1747 PR 2, B1).
     // NEVER exposed via `b.addModule` or `packages/quicksilver-core/root.zig`; wired strictly into the 4 standalone
@@ -895,33 +452,31 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .quickgroup_common_smoke_msl = kg_common_smoke_msl_mod,
         .metal_cli = metal_cli_mod,
         .metal_verify_record = metal_verify_record_mod,
-        .quickgroup_formats_msl = kg_formats_msl_mod,
-        .quickgroup_fusion_msl = kg_fusion_msl_mod,
-        .quickgroup_fusion_standalone_msl = kg_fusion_standalone_msl_mod,
-        .quickgroup_elem = kg_elem_mod,
-        .quickgroup_llm = kg_llm_mod,
-        .quickgroup_ops = kg_ops_mod,
-        .quickgroup_nax = kg_nax_mod,
+        .quickgroup_formats_msl = groups.formats_msl,
+        .quickgroup_fusion_msl = units.fusion_msl,
+        .quickgroup_fusion_standalone_msl = groups.fusion_standalone_msl,
+        .quickgroup_elem = groups.elem,
+        .quickgroup_llm = groups.llm,
+        .quickgroup_ops = groups.ops,
+        .quickgroup_nax = groups.nax,
         .mlx_stock_metal = mlx_stock_metal_mod,
-        .generated_metal_units = generated_metal_units_mod,
-        .metal_flatten = metal_flatten_mod,
+        .generated_metal_units = groups.generated_units,
+        .metal_flatten = opts.kernel_units.flatten,
         .math_mode = parts.math_mode,
         .qs_nonfinite_lint = parts.qs_nonfinite_lint,
-        .metal_units = metal_units_mod,
-        .metal_units_host = metal_units_host_opt,
-        .test_quickgroup_fusion_msl = test_kg_fusion_msl_mod,
-        .test_metal_units = test_metal_units_mod,
-        .test_metal_units_host = test_metal_units_host_opt,
+        .kernel_groups = groups,
+        .metal_units = units.metal_units,
+        .test_quickgroup_fusion_msl = test_units.fusion_msl,
+        .test_metal_units = test_units.metal_units,
+        .test_metal_units_host = test_metal_units_host,
         .test_qs_image_opts = if (test_core_opt) |t| t.qs_image_opts else core.qs_image_opts,
         .test_precompiled_metallibs = test_precompiled_mod,
-        .test_qs_aot_modules = test_qs_aot_modules,
-        .quickgroup_common_header_host = kg_hdr_host_opt,
-        .qs_aot_exe = qs_aot_exe_opt,
-        .qs_aot_modules = qs_aot_modules,
-        .precompile_step = precompile_step_opt,
-        .precompile_out_dir = precompile_out_dir_opt,
-        .precompile_base_record = precompile_base_record_opt,
-        .precompile_probe_record = precompile_probe_record_opt,
+        .quickgroup_common_header_host = kg_hdr_host,
+        .qs_aot_exe = qs_aot_exe,
+        .qs_aot_modules = qs_aot_modules.items,
+        .precompile_step = precompile_step,
+        .precompile_out_dir = precompile_out_dir,
+        .toolchain = toolchain,
         .qs_metal_c = core.qs_metal_c,
         .qs_metal_tc = core.qs_metal_tc,
         .qs_rdna_kfd_c = parts.qs_rdna_kfd_c,
@@ -1952,7 +1507,7 @@ fn addAotHookNegChecks(
     );
 
     // 1. Red-first: mis-wired build (quicksilver gets aot_hook_noop, quickgroup_catalog gets catalog aot_hook).
-    const bad_aot_hook = catalogAotHook(b, b.graph.host, optimize, null, core_host.precompiled_metallibs);
+    const bad_aot_hook = catalog_build.addAotHook(b, b.dependency("quickgroup_catalog", .{}).builder, core_host.precompiled_metallibs, null);
     const bad_catalog = b.createModule(.{
         .root_source_file = b.path("packages/quickgroup-catalog/src/root.zig"),
         .target = b.graph.host,
@@ -2565,8 +2120,8 @@ pub fn build(b: *std.Build) void {
     b.step("qs-kernel-h", "Install the single-owner flattened qs_kernel.h artifact to zig-out/include/qs_kernel.h").dependOn(&install_qs_kernel_h.step);
 
     // Single-owner build-time kernel-unit catalog & Stock MLX include flattener (#1424).
-    const kernel_units_gen = addKernelUnitsGen(b);
-    const gen_units_dir = kernel_units_gen.out_dir;
+    const kernel_units = catalog_build.addKernelUnits(b, b.dependency("quickgroup_catalog", .{}).builder);
+    const gen_units_dir = kernel_units.dir;
 
     // Host bootstrap instance (precompile = false, fusion_metal_units = null, use_noop_aot_hook = true)
     // builds `qs-fusion-gen` first so generated fusion Metal units flow directly into the single `metal_units` table (#851).
@@ -2575,95 +2130,28 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .test_probes = false,
         .precompile = false,
-        .kernel_units_gen = kernel_units_gen,
+        .kernel_units = kernel_units,
         .use_noop_aot_hook = true,
     });
-    const qs_host_types_mod = core_host.root;
     const qsgate_host_mod = core_host.qsgate;
     const kg_hdr_host_mod = core_host.quickgroup_common_header;
 
-    const kg_fusion_host_mod = fusion_build.addFusion(b, groupPkg(b, "fusion"), qs_host_types_mod, core_host.quickgroup_fusion_standalone_msl);
-    const kg_nax_int8_graphs_host_mod = nax_int8_build.addGraphs(b, groupPkg(b, "nax_int8"), kg_fusion_host_mod);
-    const kg_nax_bf16_graphs_host_mod = nax_bf16_build.addGraphs(b, groupPkg(b, "nax_bf16"), kg_fusion_host_mod);
-    const kg_nax_graphs_host_mod = nax_build.addGraphs(b, groupPkg(b, "nax"), kg_fusion_host_mod);
-    const kg_ops_graphs_host_mod = ops_build.addGraphs(b, groupPkg(b, "ops"), kg_fusion_host_mod);
-    const kg_llm_graphs_host_mod = llm_build.addGraphs(b, groupPkg(b, "llm"), kg_fusion_host_mod);
-    const kg_elem_graphs_host_mod = elem_build.addGraphs(b, groupPkg(b, "elem"), kg_fusion_host_mod);
-
-    const kg_fusion_gen_mod = b.createModule(.{
-        .root_source_file = b.path("packages/quickgroup-catalog/src/fusion_gen_main.zig"),
-        .target = b.graph.host,
-        .optimize = .debug, // it runs for seconds, once: in release mode the compile takes longer than it saves
-        .imports = &.{
-            .{ .name = "quickgroup_common_header", .module = kg_hdr_host_mod },
-            .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
-            .{ .name = "nax_int8_graphs", .module = kg_nax_int8_graphs_host_mod },
-            .{ .name = "nax_bf16_graphs", .module = kg_nax_bf16_graphs_host_mod },
-            .{ .name = "nax_graphs", .module = kg_nax_graphs_host_mod },
-            .{ .name = "ops_graphs", .module = kg_ops_graphs_host_mod },
-            .{ .name = "quickgroup_ops", .module = core_host.quickgroup_ops },
-            .{ .name = "llm_graphs", .module = kg_llm_graphs_host_mod },
-            .{ .name = "elem_graphs", .module = kg_elem_graphs_host_mod },
-            .{ .name = "qsgate", .module = qsgate_host_mod },
-        },
-    });
-    kg_fusion_gen_mod.addAnonymousImport("mlx_compiled_prelude", .{
-        .root_source_file = kernel_units_gen.out_dir.path(b, "compiled_jit_preamble.metal"),
-    });
-    inline for (MLX_PRELUDES) |pre| {
-        kg_fusion_gen_mod.addAnonymousImport(pre.name, .{
-            .root_source_file = kernel_units_gen.out_dir.path(b, pre.name ++ ".metal"),
-        });
-    }
-    const kg_fusion_gen = b.addExecutable(.{
-        .name = "qs-fusion-gen",
-        .root_module = kg_fusion_gen_mod,
-    });
     const export_mlx_abi = b.option(bool, "export-mlx-abi", "Export drop-in mlx_* C ABI symbols alongside qs_ext_* (default false)") orelse false;
     const strip_lib = b.option(bool, "strip", "Strip debug symbols from libquicksilver (default unset)");
 
-    // Production subset manifest assembled directly from each runtime owner's zero-import
-    // `*_kernels.zig` file (zero copied lists in build.zig). Plain builds emit only the 32
-    // core runtime kernels; `-Dexport-mlx-abi=true` adds the declared `mlx_*` fusion subset.
-    const prod_only_list_lp = blk: {
-        var list_buf: std.ArrayList(u8) = .empty;
-        for (ops_build.USED_KERNELS) |k| {
-            list_buf.appendSlice(b.allocator, k) catch @panic("OOM");
-            list_buf.append(b.allocator, '\n') catch @panic("OOM");
-        }
-        for (llm_linear_kernels.USED_KERNELS) |k| {
-            list_buf.appendSlice(b.allocator, k) catch @panic("OOM");
-            list_buf.append(b.allocator, '\n') catch @panic("OOM");
-        }
-        for (llm_build.USED_KERNELS) |k| {
-            list_buf.appendSlice(b.allocator, k) catch @panic("OOM");
-            list_buf.append(b.allocator, '\n') catch @panic("OOM");
-        }
-        if (export_mlx_abi) {
-            for (compiled_kernels.USED_KERNELS) |k| {
-                list_buf.appendSlice(b.allocator, k) catch @panic("OOM");
-                list_buf.append(b.allocator, '\n') catch @panic("OOM");
-            }
-        }
-        const wf = b.addWriteFiles();
-        break :blk wf.add("prod_used_kernels.txt", list_buf.items);
-    };
-
-    const run_gen_dev_prod = b.addRunArtifact(kg_fusion_gen);
-    run_gen_dev_prod.addArg("--device-msl");
-    const gen_dev_prod_dir = run_gen_dev_prod.addOutputDirectoryArg("fusion_device_prod");
-    run_gen_dev_prod.addArg("--backend");
-    run_gen_dev_prod.addArg("metal");
-    run_gen_dev_prod.addArg("--only-file");
-    run_gen_dev_prod.addFileArg(prod_only_list_lp);
-    addComposableArgs(b, run_gen_dev_prod);
-    const fusion_metal_units_prod_lp = gen_dev_prod_dir.path(b, "fusion_metal_units.zig");
-
-    const run_gen_dev = b.addRunArtifact(kg_fusion_gen);
-    run_gen_dev.addArg("--device-msl");
-    const gen_dev_dir = run_gen_dev.addOutputDirectoryArg("fusion_device");
-    addComposableArgs(b, run_gen_dev);
-    const fusion_metal_units_lp = gen_dev_dir.path(b, "fusion_metal_units.zig");
+    const generator = catalog_build.addGenerator(
+        b,
+        b.dependency("quickgroup_catalog", .{}).builder,
+        kernel_units,
+        core_host.root,
+        core_host.kernel_groups,
+        export_mlx_abi,
+    );
+    const kg_fusion_gen = generator.exe;
+    const kg_fusion_host_mod = generator.fusion;
+    const gen_dev_dir = generator.all_dir;
+    const fusion_metal_units_prod_lp = generator.used_units;
+    const fusion_metal_units_lp = generator.all_units;
 
     // Single owner for R0 (`quicksilver` and all its shared leaves):
     // - `core` (test_probes = false): exported public modules, `libquicksilver`, `qquant`, dynamic backends.
@@ -2677,7 +2165,7 @@ pub fn build(b: *std.Build) void {
         .build_test_root = true,
         .build_qs_aot = true,
         .precompile = precompile_metal,
-        .kernel_units_gen = kernel_units_gen,
+        .kernel_units = kernel_units,
         .fusion_metal_units = fusion_metal_units_prod_lp,
         .test_fusion_metal_units = fusion_metal_units_lp,
         .include_mlx_fusions = export_mlx_abi,
@@ -3064,20 +2552,12 @@ pub fn build(b: *std.Build) void {
     b.step("core-noop-test", "Run core quicksilver unit tests with aot_hook_noop and zero catalog packages").dependOn(&run_core_noop_unit.step);
 
     // Precompiled catalog package tests + red-first comptime mis-wire check (#1644 PR 12).
-    const kg_catalog_test_mod = b.createModule(.{
-        .root_source_file = b.path("packages/quickgroup-catalog/test/catalog_tests.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "quicksilver", .module = qs_test_mod },
-            .{ .name = "quickgroup_catalog", .module = core.test_quickgroup_catalog.? },
-            .{ .name = "raw_encoder_vtable", .module = core.raw_encoder_vtable },
-            .{ .name = "precompiled_metallibs", .module = core.test_precompiled_metallibs },
-            .{ .name = "quickgroup_fusion_msl", .module = core.test_quickgroup_fusion_msl },
-            .{ .name = "quickgroup_fusion_standalone_msl", .module = core.quickgroup_fusion_standalone_msl },
-        },
-    });
+    const kg_catalog_test_mod = catalog_build.addTests(
+        b,
+        b.dependency("quickgroup_catalog", .{}).builder,
+        core.test_quickgroup_catalog.?,
+        core.raw_encoder_vtable,
+    );
     const run_kg_catalog = b.addRunArtifact(addQsTest(b, "quickgroup-catalog-test", kg_catalog_test_mod, filters));
     run_kg_catalog.has_side_effects = true;
     const aot_hook_neg = addAotHookNegChecks(b, core, core_host, target, optimize);
@@ -3332,7 +2812,7 @@ pub fn build(b: *std.Build) void {
         .optimize = compile_groups_optimize,
         .test_probes = false,
         .precompile = false,
-        .kernel_units_gen = kernel_units_gen,
+        .kernel_units = kernel_units,
         .fusion_metal_units = fusion_metal_units_lp,
         .verify_readonly_inputs = verify_readonly_inputs,
     });
@@ -3418,7 +2898,7 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = true,
         .test_probes = true,
         .precompile = false,
-        .kernel_units_gen = kernel_units_gen,
+        .kernel_units = kernel_units,
         .fusion_metal_units = fusion_metal_units_lp,
         .verify_readonly_inputs = verify_readonly_inputs,
     });
@@ -4555,7 +4035,7 @@ pub fn build(b: *std.Build) void {
     });
     kg_common_host_mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = kg_ptx_out });
 
-    const run_kg_fusion_gen_unit = b.addRunArtifact(addQsTest(b, "qs-fusion-gen-unit-test", kg_fusion_gen_mod, filters));
+    const run_kg_fusion_gen_unit = b.addRunArtifact(addQsTest(b, "qs-fusion-gen-unit-test", kg_fusion_gen.root_module, filters));
     const install_kg_fusion_gen = b.addInstallArtifact(kg_fusion_gen, .{});
     const kg_fusion_gen_step = b.step("qs-fusion-gen", "Build the quickgroup-fusion C++14 host/device generator");
     kg_fusion_gen_step.dependOn(&install_kg_fusion_gen.step);
@@ -4734,12 +4214,12 @@ pub fn build(b: *std.Build) void {
             .{ .name = "math_mode", .module = core_host.math_mode },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
             .{ .name = "quickgroup_common", .module = kg_common_host_mod },
-            .{ .name = "nax_int8_graphs", .module = kg_nax_int8_graphs_host_mod },
-            .{ .name = "nax_bf16_graphs", .module = kg_nax_bf16_graphs_host_mod },
-            .{ .name = "nax_graphs", .module = kg_nax_graphs_host_mod },
-            .{ .name = "ops_graphs", .module = kg_ops_graphs_host_mod },
-            .{ .name = "llm_graphs", .module = kg_llm_graphs_host_mod },
-            .{ .name = "elem_graphs", .module = kg_elem_graphs_host_mod },
+            .{ .name = "nax_int8_graphs", .module = generator.nax_int8_graphs },
+            .{ .name = "nax_bf16_graphs", .module = generator.nax_bf16_graphs },
+            .{ .name = "nax_graphs", .module = generator.nax_graphs },
+            .{ .name = "ops_graphs", .module = generator.ops_graphs },
+            .{ .name = "llm_graphs", .module = generator.llm_graphs },
+            .{ .name = "elem_graphs", .module = generator.elem_graphs },
             .{ .name = "nax_bf16_air_proofs", .module = kg_nax_bf16_air_proofs_mod },
             .{ .name = "nax_int8_air_proofs", .module = kg_nax_int8_air_proofs_mod },
             .{ .name = "qsgate", .module = qsgate_host_mod },
@@ -4774,9 +4254,9 @@ pub fn build(b: *std.Build) void {
     // `<group>/kernels/<unit>`, as `tools/fusion_neg_matrix_hook_mismatch.cpp` includes them.
     const kg_headers_wf = b.addWriteFiles();
     inline for (KERNEL_GROUPS) |kg| {
-        const kernels_dir = comptime groupFolder(kg.name) ++ "/kernels";
+        const kernels_dir = groupPkg(b, kg.name).path("kernels");
         for (kg.units) |unit| {
-            _ = kg_headers_wf.addCopyFile(b.path(b.fmt("{s}/{s}", .{ kernels_dir, unit })), b.fmt("{s}/kernels/{s}", .{ kg.name, unit }));
+            _ = kg_headers_wf.addCopyFile(kernels_dir.path(b, unit), b.fmt("{s}/kernels/{s}", .{ kg.name, unit }));
         }
         comptime var umbrella_src: []const u8 = "// SPDX-License-Identifier: Apache-2.0\n" ++
             "// AUTO-GENERATED umbrella header for " ++ kg.name ++ ".\n#pragma once\n";
@@ -4784,7 +4264,7 @@ pub fn build(b: *std.Build) void {
             umbrella_src = umbrella_src ++ "#include \"" ++ unit ++ "\"\n";
         }
         _ = kg_umbrellas_wf.add(kg.name ++ "_all_units.h", umbrella_src);
-        kg_fusion_cpp_mod.addIncludePath(b.path(kernels_dir));
+        kg_fusion_cpp_mod.addIncludePath(kernels_dir);
     }
     kg_fusion_cpp_mod.addIncludePath(kg_umbrellas_wf.getDirectory());
     kg_fusion_cpp_mod.addCSourceFile(.{
@@ -5265,14 +4745,14 @@ pub fn build(b: *std.Build) void {
 
     // Test-only precompiled `.metallib` fixture for fc-specialize GPU tests (T3-T5),
     // built through the existing `qs-aot --test-unit` pipeline (never linked into production).
-    const fc_probe_metallib_mod: *std.Build.Module = if (core.precompile_base_record != null and core.precompile_probe_record != null and core.qs_aot_exe != null) blk: {
+    const fc_probe_metallib_mod: *std.Build.Module = if (core.toolchain) |records| blk: {
         const run_fc_aot = b.addRunArtifact(core.qs_aot_exe.?);
         run_fc_aot.setName("precompile-fc-probe-metallib");
         const fc_out_dir = run_fc_aot.addOutputDirectoryArg("fc_probe_metallib");
         run_fc_aot.addArg("--identity-file");
-        run_fc_aot.addFileArg(core.precompile_base_record.?);
+        run_fc_aot.addFileArg(records.base);
         run_fc_aot.addArg("--probe-file");
-        run_fc_aot.addFileArg(core.precompile_probe_record.?);
+        run_fc_aot.addFileArg(records.probe);
         run_fc_aot.addArg("--test-unit");
         run_fc_aot.addPrefixedFileArg("fc_probe.metal:fast:metal3_2:", b.path("packages/quickgroup-catalog/test/gpu/fixtures/fc_probe.metal"));
         break :blk b.createModule(.{
@@ -6160,7 +5640,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .precompile = false,
         .shared_precompiled = core.precompiled_metallibs,
-        .kernel_units_gen = kernel_units_gen,
+        .kernel_units = kernel_units,
         .fusion_metal_units = fusion_metal_units_prod_lp,
         .include_mlx_fusions = export_mlx_abi,
         .is_plugin = true,

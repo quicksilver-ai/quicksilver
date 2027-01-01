@@ -11,8 +11,21 @@ This package holds the list of the Metal kernels that the build precompiles, and
 | `src/llm_linear_kernels.zig` | The generated kernels of `Step.linear` that the library contains. |
 | `src/compiled_kernels.zig` | The generated kernels of the `mlx_*` functions. Only builds with `-Dexport-mlx-abi=true` contain them. |
 
-Run the tests in the repository root:
+## Use the package
 
-```sh
-zig build quickgroup-catalog-test
+A program that runs Metal kernels takes the core of Quicksilver from this package, not from `quicksilver-core`. Only this core has the kernels. One program can have only one core.
+
+```zig
+const catalog = b.dependency("quickgroup_catalog", .{ .target = target, .optimize = optimize });
+const quicksilver = catalog.module("quicksilver");
 ```
+
+The package also hands out the modules that must belong to the same core: `quickgroup_catalog`, `metal_units`, `quickgroup_elem`, `quickgroup_fusion`, `quickgroup_llm`, `quickgroup_nax`, `quickgroup_ops`, `fsopen`, `op_contract`, `quickformats` and others. The end of [build.zig](build.zig) has the full list.
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `precompile-metal` | `true` for macOS | Compiles the Metal kernels at build time. It needs Xcode with a Metal toolchain that Quicksilver knows, and stops if it finds another one. With `false`, the kernels are compiled at run time. |
+| `export-mlx-abi` | `false` | Adds the generated kernels of the `mlx_*` functions. |
+| `verify-readonly-inputs` | `false` | Checks that custom Metal kernels do not change their read-only inputs. |
+
+Run `zig build test` in this folder. The tests need no GPU and no Metal toolchain. In the repository root, `zig build quickgroup-catalog-test` also checks that a program with the wrong core does not compile.

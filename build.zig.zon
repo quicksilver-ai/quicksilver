@@ -73,6 +73,7 @@
         .quickcache = .{ .path = "packages/quickcache" },
         .quickdevice = .{ .path = "packages/quickdevice" },
         .quickterm = .{ .path = "packages/quickterm" },
+        .quickgroup_catalog = .{ .path = "packages/quickgroup-catalog" },
         .quickgroup_common = .{ .path = "packages/quickgroup-common" },
         .quickgroup_elem = .{ .path = "packages/quickgroup-elem" },
         .quickgroup_formats = .{ .path = "packages/quickgroup-formats" },

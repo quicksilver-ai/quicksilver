@@ -1622,6 +1622,7 @@ pub const rows = [_]Row{
                 .reason = root.Except.build_program,
             },
             .{ .path = "packages/mlx_stock_metal/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
+            .{ .path = "packages/quickgroup-catalog/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
             .{ .path = "packages/quickgroup-common/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
             .{ .path = "packages/quickgroup-elem/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
             .{ .path = "packages/quickgroup-formats/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },

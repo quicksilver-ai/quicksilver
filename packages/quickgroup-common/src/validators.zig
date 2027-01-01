@@ -2,9 +2,9 @@
 //! Single-owner Apple Metal toolchain metallib reader for Kernel Groups (#221, #249 / VL-E1)
 //! and G-AIR:
 //!   - Resolves and verifies Apple's Metal toolchain strictly through the build-configured
-//!     `scripts/ci/fetch-pinned.sh --verify metal-toolchain` (the single owner of `pins.tsv`,
-//!     admitted compiler versions, and sibling binary checks). Keeps no `xcrun` or version
-//!     parsing of its own.
+//!     `scripts/ci/fetch-pinned.sh --verify metal-toolchain`. It runs `metal_toolchain.sh`, the single
+//!     owner of the admitted compiler versions and the sibling binary checks. Keeps no `xcrun` or
+//!     version parsing of its own.
 //!   - `validateMetallibFile`: hashes the file before and after tool invocations, verifies
 //!     `Format: MetalLib`, `MagicWord: MTLB`, and exact `FileSize` via `metal-readobj --file-headers`,
 //!     lists exact defined symbols via `metal-nm --defined-only -j`, and rejects duplicates,

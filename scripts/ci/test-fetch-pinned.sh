@@ -5,6 +5,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # shellcheck source=scripts/ci/test-lib.sh
 source "$ROOT/scripts/ci/test-lib.sh"
 FETCH="$ROOT/scripts/ci/fetch-pinned.sh"
+METAL_PKG="$ROOT/packages/quickgroup-common"
 CHECKER="$ROOT/scripts/check-workflow-pipefail.rb"
 HOST_KEY="$(uname -s)-$(uname -m)"
 unset RUNNER_TOOL_CACHE
@@ -125,10 +126,22 @@ for _ in $(seq 1 50); do
 done
 test -n "$PORT"
 
-TEST_CI_DIR="$TMP/test-ci"
-mkdir -p "$TEST_CI_DIR"
-cp "$FETCH" "$TEST_CI_DIR/fetch-pinned.sh"
-chmod 755 "$TEST_CI_DIR/fetch-pinned.sh"
+# Copies fetch-pinned.sh, the Metal check and both tables to a new folder with the layout of the repository.
+# Prints the scripts/ci folder of the copy.
+make_pins_fixture() {
+  local fdir="$TMP/pins-fx-$1"
+  mkdir -p "$fdir/scripts/ci" "$fdir/packages/quickgroup-common"
+  cp "$FETCH" "$ROOT/scripts/ci/pins.tsv" "$fdir/scripts/ci/"
+  cp "$METAL_PKG/metal_toolchain.sh" "$METAL_PKG/metal_toolchain.tsv" "$fdir/packages/quickgroup-common/"
+  printf '%s' "$fdir/scripts/ci"
+}
+
+# The Metal table of a folder that make_pins_fixture printed.
+metal_table() {
+  printf '%s' "$1/../../packages/quickgroup-common/metal_toolchain.tsv"
+}
+
+TEST_CI_DIR="$(make_pins_fixture test-ci)"
 TEST_FETCH="$TEST_CI_DIR/fetch-pinned.sh"
 TEST_PINS="$TEST_CI_DIR/pins.tsv"
 cat > "$TEST_PINS" <<TSV
@@ -207,15 +220,6 @@ else
   fail "F02 wrong SHA256 fails closed and leaves no output or temp file" "rc=$rc files=$(ls -A "$BAD_DIR") log=$(cat "$TMP/t2.log")"
 fi
 
-make_pins_fixture() {
-  local name="$1"
-  local fdir="$TMP/pins-fx-$name"
-  mkdir -p "$fdir"
-  cp "$FETCH" "$fdir/fetch-pinned.sh"
-  chmod 755 "$fdir/fetch-pinned.sh"
-  printf '%s' "$fdir"
-}
-
 expect_fetch_refused() {
   local label="$1" fetch_script="$2" needle="$3"
   shift 3
@@ -248,6 +252,10 @@ PINS_DUP="$FX_DUP/pins.tsv"
 printf 'name\thost\tkind\tsource\tpin\ngood\t%s\tarchive\thttps://127.0.0.1:%s/good.bin\t%s\ngood\t%s\tarchive\thttps://127.0.0.1:%s/good.bin\t%s\n' \
   "$HOST_KEY" "$PORT" "$GOOD_SHA" "$HOST_KEY" "$PORT" "$GOOD_SHA" > "$PINS_DUP"
 expect_fetch_refused "F03g duplicate (name, host) row in pins.tsv refused" "$FX_DUP/fetch-pinned.sh" "duplicate (name, host)" good "$BAD_DIR/x.bin"
+
+FX_DUP2="$(make_pins_fixture dup-two-files)"
+printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\tDarwin-arm64\tarchive\thttps://127.0.0.1:%s/good.bin\t%s\n' "$PORT" "$GOOD_SHA" > "$FX_DUP2/pins.tsv"
+expect_fetch_refused "F03g2 (name, host) row in both pins.tsv and metal_toolchain.tsv refused" "$FX_DUP2/fetch-pinned.sh" "duplicate (name, host)" --list
 
 ln -s "$TMP/target" "$BAD_DIR/link.bin"
 expect_fetch_refused "F03h symlink output path refused" "$TEST_FETCH" "invalid output path" good "$BAD_DIR/link.bin"
@@ -484,10 +492,7 @@ else
 fi
 
 # F06g3: cache hit against an unreachable URL serves verified cached wheel with zero network traffic.
-FX_UNREACH="$TMP/fx-unreach"
-mkdir -p "$FX_UNREACH"
-cp "$FETCH" "$FX_UNREACH/fetch-pinned.sh"
-chmod 755 "$FX_UNREACH/fetch-pinned.sh"
+FX_UNREACH="$(make_pins_fixture unreach)"
 printf 'name\thost\tkind\tsource\tpin\nmlx-metal\t%s\tarchive\thttps://127.0.0.1:1/mlx_metal-0.33.0-py3-none-macosx_26_0_arm64.whl\t%s\n' \
   "$HOST_KEY" "$GOOD_SHA" > "$FX_UNREACH/pins.tsv"
 UNREACH_CACHE="$TMP/unreach-cache"
@@ -842,24 +847,32 @@ expect_fetch_refused "F07a1 unknown pin kind refused by fetch-pinned.sh" "$FX_BA
 check_wf_fail "F07a2 unknown pin kind refused by workflow checker" "$d_good_linux" "unknown pin kind" "$FX_BAD_KIND/pins.tsv"
 
 FX_BAD_MSRC="$(make_pins_fixture bad-metal-src)"
-printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t/Applications/Xcode_26.3.app/Contents/Developer#MetalToolchain\t32023.921@27.2\n' "$HOST_KEY" > "$FX_BAD_MSRC/pins.tsv"
+printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t/Applications/Xcode_26.3.app/Contents/Developer#MetalToolchain\t32023.921@27.2\n' "$HOST_KEY" > "$(metal_table "$FX_BAD_MSRC")"
 expect_fetch_refused "F07b1 sub-format # in xcode-metal-toolchain source refused" "$FX_BAD_MSRC/fetch-pinned.sh" "plain absolute search dir" --list
 
 FX_BAD_MAPP="$(make_pins_fixture bad-metal-app-path)"
-printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t/Applications/Xcode_27.2.app/Contents/Developer\t32023.921@27.2\n' "$HOST_KEY" > "$FX_BAD_MAPP/pins.tsv"
+printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t/Applications/Xcode_27.2.app/Contents/Developer\t32023.921@27.2\n' "$HOST_KEY" > "$(metal_table "$FX_BAD_MAPP")"
 expect_fetch_refused "F07b2 fixed .app bundle path in xcode-metal-toolchain source refused" "$FX_BAD_MAPP/fetch-pinned.sh" "plain absolute search dir" --list
 
 FX_BAD_MPIN1="$(make_pins_fixture bad-metal-pin-wild)"
-printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t/Applications\t32023.9xx@27.2\n' "$HOST_KEY" > "$FX_BAD_MPIN1/pins.tsv"
+printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t/Applications\t32023.9xx@27.2\n' "$HOST_KEY" > "$(metal_table "$FX_BAD_MPIN1")"
 expect_fetch_refused "F07c1 prefix/wildcard in xcode-metal-toolchain pin refused" "$FX_BAD_MPIN1/fetch-pinned.sh" "exact N.M@S.T pairs" --list
-check_wf_fail "F07c2 prefix/wildcard in xcode-metal-toolchain pin refused by checker" "$d_good_linux" "exact N.M@S.T pairs" "$FX_BAD_MPIN1/pins.tsv"
+
+# Each table takes only its own kinds, so a row has one place.
+FX_METAL_IN_PINS="$(make_pins_fixture metal-row-in-pins)"
+printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t/Applications\t32023.921@27.2\n' "$HOST_KEY" > "$FX_METAL_IN_PINS/pins.tsv"
+expect_fetch_refused "F07c2a Metal row in pins.tsv refused by fetch-pinned.sh" "$FX_METAL_IN_PINS/fetch-pinned.sh" "unknown pin kind 'xcode-metal-toolchain'" --list
+check_wf_fail "F07c2b Metal row in pins.tsv refused by workflow checker" "$d_good_linux" "unknown pin kind 'xcode-metal-toolchain'" "$FX_METAL_IN_PINS/pins.tsv"
+FX_CI_IN_METAL="$(make_pins_fixture ci-row-in-metal)"
+printf 'name\thost\tkind\tsource\tpin\ngood\t%s\tarchive\thttps://127.0.0.1:%s/good.bin\t%s\n' "$HOST_KEY" "$PORT" "$GOOD_SHA" > "$(metal_table "$FX_CI_IN_METAL")"
+expect_fetch_refused "F07c2c archive row in metal_toolchain.tsv refused" "$FX_CI_IN_METAL/fetch-pinned.sh" "unknown pin kind 'archive'" --list
 
 FX_BAD_MPIN2="$(make_pins_fixture bad-metal-pin-dup)"
-printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t/Applications\t32023.921@27.2,32023.921@27.2\n' "$HOST_KEY" > "$FX_BAD_MPIN2/pins.tsv"
+printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t/Applications\t32023.921@27.2,32023.921@27.2\n' "$HOST_KEY" > "$(metal_table "$FX_BAD_MPIN2")"
 expect_fetch_refused "F07c3 duplicate pair in xcode-metal-toolchain pin refused" "$FX_BAD_MPIN2/fetch-pinned.sh" "exact N.M@S.T pairs" --list
 
 FX_BAD_MPIN3="$(make_pins_fixture bad-metal-pin-nosdk)"
-printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t/Applications\t32023.921\n' "$HOST_KEY" > "$FX_BAD_MPIN3/pins.tsv"
+printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t/Applications\t32023.921\n' "$HOST_KEY" > "$(metal_table "$FX_BAD_MPIN3")"
 expect_fetch_refused "F07c4 bare version without @SDK in xcode-metal-toolchain pin refused" "$FX_BAD_MPIN3/fetch-pinned.sh" "exact N.M@S.T pairs" --list
 
 FX_BAD_RLABEL="$(make_pins_fixture bad-runner-label)"
@@ -952,7 +965,7 @@ if [ "$HOST_KEY" = "Darwin-arm64" ]; then
 
   rc7e=0
   out7e="$(env -u CI PATH="$METAL_MOCK:/usr/bin:/bin" MOCK_METAL_VER="32023.1" bash "$FETCH" --verify metal-toolchain 2>&1)" || rc7e=$?
-  if [ "$rc7e" -eq 1 ] && grep -Fq "not in admitted pins.tsv list" <<< "$out7e"; then
+  if [ "$rc7e" -eq 1 ] && grep -Fq "not in admitted metal_toolchain.tsv list" <<< "$out7e"; then
     pass "F07e --verify metal-toolchain refuses unadmitted version 32023.1 (rc=1)"
   else
     fail "F07e --verify metal-toolchain refuses unadmitted version" "rc=$rc7e out=$out7e"
@@ -1076,7 +1089,7 @@ SH
   P1_X_REAL="$(cd "$P1_APPS/Xcode_X.app/Contents/Developer" && pwd -P)"
   FX_P1="$(make_pins_fixture p1-disc)"
   printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t%s\t32023.921@27.2,32023.922@27.2\n' \
-    "$HOST_KEY" "$P1_APPS" > "$FX_P1/pins.tsv"
+    "$HOST_KEY" "$P1_APPS" > "$(metal_table "$FX_P1")"
   P1_GH_ENV="$TMP/p1-gh-env"
   : > "$P1_GH_ENV"
   rm -f "$XB_SENTINEL"
@@ -1106,7 +1119,7 @@ SH
   make_fake_xcode "$P2_APPS" "Xcode_BadSdk.app" "32023.921" "26.0"
   FX_P2="$(make_pins_fixture p2-disc)"
   printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t%s\t32023.921@27.2,32023.922@27.2\n' \
-    "$HOST_KEY" "$P2_APPS" > "$FX_P2/pins.tsv"
+    "$HOST_KEY" "$P2_APPS" > "$(metal_table "$FX_P2")"
   P2_GH_ENV="$TMP/p2-gh-env"
   : > "$P2_GH_ENV"
   rm -f "$XB_SENTINEL"
@@ -1123,7 +1136,7 @@ SH
   printf '26.0\n' > "$P2B_APPS/Xcode_AbsentBadSdk.app/Contents/Developer/mock_sdk_ver"
   FX_P2B="$(make_pins_fixture p2b-disc)"
   printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t%s\t32023.921@27.2,32023.922@27.2\n' \
-    "$HOST_KEY" "$P2B_APPS" > "$FX_P2B/pins.tsv"
+    "$HOST_KEY" "$P2B_APPS" > "$(metal_table "$FX_P2B")"
   P2B_GH_ENV="$TMP/p2b-gh-env"
   : > "$P2B_GH_ENV"
   rm -f "$XB_SENTINEL"
@@ -1141,7 +1154,7 @@ SH
   rm -f "$P2C_APPS/Xcode_BrokenSib.app/Contents/Developer/mock-tools/metal-objcopy"
   FX_P2C="$(make_pins_fixture p2c-disc)"
   printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t%s\t32023.921@27.2,32023.922@27.2\n' \
-    "$HOST_KEY" "$P2C_APPS" > "$FX_P2C/pins.tsv"
+    "$HOST_KEY" "$P2C_APPS" > "$(metal_table "$FX_P2C")"
   P2C_GH_ENV="$TMP/p2c-gh-env"
   : > "$P2C_GH_ENV"
   p2c_rc=0
@@ -1161,7 +1174,7 @@ SH
   P3_WIN_REAL="$(cd "$P3_APPS/Xcode-beta.app/Contents/Developer" && pwd -P)"
   FX_P3="$(make_pins_fixture p3-disc)"
   printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t%s\t32023.921@27.2,32023.922@27.2\n' \
-    "$HOST_KEY" "$P3_APPS" > "$FX_P3/pins.tsv"
+    "$HOST_KEY" "$P3_APPS" > "$(metal_table "$FX_P3")"
   P3_GH_ENV="$TMP/p3-gh-env"
   P3_VO_GH_ENV="$TMP/p3-vo-gh-env"
   : > "$P3_GH_ENV"
@@ -1204,7 +1217,7 @@ SH
   FAKE_XCODE_DEV_REAL="$(cd "$FAKE_XCODE_DEV" && pwd -P)"
   FX_PRESENT_XCODE="$(make_pins_fixture present-xcode)"
   printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t%s\t32023.921@27.2,32023.922@27.2\n' \
-    "$HOST_KEY" "$DL_APPS" > "$FX_PRESENT_XCODE/pins.tsv"
+    "$HOST_KEY" "$DL_APPS" > "$(metal_table "$FX_PRESENT_XCODE")"
   DL_BIN="$TMP/metal-dl-bin"
   DL_STATE="$TMP/metal-dl-installed"
   GH_ENV_FILE="$TMP/github-env"
@@ -1262,7 +1275,7 @@ SH
   # Host with no xcode-metal-toolchain row must return exit 3 (absent), not exit 2.
   FX_OTHER_HOST="$(make_pins_fixture other-metal-host)"
   printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\tOtherOS-other\txcode-metal-toolchain\t/Applications\t32023.921@27.2,32023.922@27.2\n' \
-    > "$FX_OTHER_HOST/pins.tsv"
+    > "$(metal_table "$FX_OTHER_HOST")"
   rc7l=0
   out7l="$(env -u CI PATH="$METAL_MOCK:/usr/bin:/bin" bash "$FX_OTHER_HOST/fetch-pinned.sh" --verify metal-toolchain 2>&1)" || rc7l=$?
   if [ "$rc7l" -eq 3 ]; then
@@ -1277,6 +1290,38 @@ SH
   else
     fail "F07l2 --verify-only host without Metal row must return rc=3" "rc=$rc7l2 out=$out7l2"
   fi
+
+  # F07q: the two files of the package work in a folder without the repository, and give the same result as fetch-pinned.sh.
+  METAL_ALONE="$TMP/metal-alone"
+  mkdir -p "$METAL_ALONE"
+  cp "$METAL_PKG/metal_toolchain.sh" "$METAL_PKG/metal_toolchain.tsv" "$METAL_ALONE/"
+  alone_failed=""
+  while IFS='|' read -r a_rc a_env a_mode a_name; do
+    a_got=0
+    env -u CI PATH="$METAL_MOCK:/usr/bin:/bin" "$a_env" bash "$METAL_ALONE/metal_toolchain.sh" "$a_mode" "$a_name" >"$TMP/t7q.out" 2>"$TMP/t7q.err" || a_got=$?
+    f_got=0
+    env -u CI PATH="$METAL_MOCK:/usr/bin:/bin" "$a_env" bash "$FETCH" "$a_mode" "$a_name" >"$TMP/t7q-f.out" 2>"$TMP/t7q-f.err" || f_got=$?
+    if [ "$a_got" -ne "$a_rc" ] || [ "$f_got" -ne "$a_rc" ] \
+       || ! cmp -s "$TMP/t7q.out" "$TMP/t7q-f.out" || ! cmp -s "$TMP/t7q.err" "$TMP/t7q-f.err"; then
+      alone_failed="${alone_failed}${a_mode} ${a_name} ${a_env} (rc=${a_got}, fetch rc=${f_got}, want ${a_rc}: $(cat "$TMP/t7q.err")) "
+    fi
+  done <<'EOF'
+0|MOCK_METAL_VER=32023.921|--verify|metal-toolchain
+0|MOCK_METAL_VER=32023.922|--verify-only|metal-toolchain
+1|MOCK_METAL_VER=32023.1|--verify-only|metal-toolchain
+3|MOCK_ABSENT=1|--verify-only|metal-toolchain
+0|MOCK_METAL_VER=32023.921|--probe-rejects|metal-probe-rejects-32023.922
+2|MOCK_METAL_VER=32023.921|--probe-rejects|metal-toolchain
+2|MOCK_METAL_VER=32023.921|--verify|metal-probe-rejects-32023.921
+2|MOCK_METAL_VER=32023.921|--verify|Bad_Name
+EOF
+  if [ -z "$alone_failed" ]; then
+    pass "F07q1 metal_toolchain.sh alone gives the same output and exit codes as fetch-pinned.sh"
+  else
+    fail "F07q1 metal_toolchain.sh alone" "$alone_failed"
+  fi
+  expect_fetch_refused "F07q2 metal_toolchain.sh has no download mode" "$METAL_ALONE/metal_toolchain.sh" "usage:" metal-toolchain
+  expect_fetch_refused "F07q3 metal_toolchain.sh has no rows of pins.tsv" "$METAL_ALONE/metal_toolchain.sh" "no pin entry" --verify zig
 
   # Tool path containing a tab or newline must be refused (rc 1) before printing tab-separated fields.
   TAB_MOCK="$TMP/metal-tab-mock"

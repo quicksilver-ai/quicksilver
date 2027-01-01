@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Single owner of the 6-field TSV record emitted by `scripts/ci/fetch-pinned.sh --verify`
-//! (`--verify-only`) for `metal-toolchain`:
+//! Single owner of the 6-field TSV record that `metal_toolchain.sh --verify` (`--verify-only`)
+//! prints for `metal-toolchain`. `scripts/ci/fetch-pinned.sh` prints the same record:
 //!
 //!   `<metal_bin>\t<metallib_bin>\t<admitted_ver>\t<full_ver>\t<installed_dir>\t<developer_dir>\n`
 //!
@@ -39,7 +39,7 @@ pub const MetalVerifyRecord = struct {
     }
 };
 
-/// Parse and validate a single-line 6-field TSV record from `fetch-pinned.sh --verify` / `--verify-only`.
+/// Parse and validate a single-line 6-field TSV record from `metal_toolchain.sh --verify` / `--verify-only`.
 ///
 /// Rules (enforced identically for every reader):
 /// 1. Strips at most one trailing `\n` (and preceding `\r` if `\r\n`).

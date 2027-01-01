@@ -290,7 +290,7 @@ pub const KnownReject = struct {
 };
 
 /// Default admitted reject class for bare `-std=<std>` min-OS probes when a caller does not
-/// supply a custom `pins.tsv` reject list: only explicit min-OS / deployment-target rejections
+/// supply a custom `metal_toolchain.tsv` reject list: only explicit min-OS / deployment-target rejections
 /// may fall back to `-mmacosx-version-min=...`; crashes, syntax errors, and unknown diagnostics
 /// fail closed.
 pub const DEFAULT_MIN_OS_REJECTS = [_]KnownReject{

@@ -2,16 +2,16 @@
 //! Host AOT Metal precompiler (`qs-aot`) and single-owner toolchain identity record.
 //!
 //! Three-step architecture (r2.1 approved toolchain-identity design):
-//!   Step 1 (`--identity <base_record_out> <fetch_pinned_sh> [--hash-cache <cache_file>]`):
+//!   Step 1 (`--identity <base_record_out> <metal_toolchain_sh> [--hash-cache <cache_file>]`):
 //!     Runs every build (fail-closed verification even on cache hits), fixes DEVELOPER_DIR
-//!     from `fetch-pinned.sh --verify-only`, queries SDK path/version/build under an allow-listed
+//!     from `metal_toolchain.sh --verify-only` (`packages/quickgroup-common`), queries SDK path/version/build under an allow-listed
 //!     environment, and hashes `metallib`, every executable in `InstalledDir`, and every file
 //!     under the toolchain include directory (reusing file hashes via a separate `(dev,ino,size,ctime)`
 //!     cache file so the record stays strictly deterministic).
-//!   Step 2 (`--probe <probe_record_out> <base_record_in> <pins_tsv> [--need-metal4=0|1]`):
-//!     Cached by Zig on the base record + `pins.tsv`. Runs the compiler flag/std probes using
+//!   Step 2 (`--probe <probe_record_out> <base_record_in> <metal_toolchain_sh> [--need-metal4=0|1]`):
+//!     Cached by Zig on the base record + `metal_toolchain.tsv`. Runs the compiler flag/std probes using
 //!     ONLY the base record and allow-listed env. A probe must exit 0 or match an admitted
-//!     `(exit_code, diagnostic_class)` known-reject listed in `pins.tsv` for the admitted version;
+//!     `(exit_code, diagnostic_class)` known-reject listed in `metal_toolchain.tsv` for the admitted version;
 //!     any crash, signal, I/O error, or unknown diagnostic fails closed with no output written.
 //!   Step 3 (`<out_dir> --identity-file <base_record> --probe-file <probe_record> [--test-unit ...]`):
 //!     Cached by Zig on both records + unit sources. Compiles every `.precompiled` `(unit, mode)`
@@ -499,13 +499,13 @@ fn parseVerifyStdout(allocator: std.mem.Allocator, stdout: []const u8) !Verified
 fn verifyToolchain(
     allocator: std.mem.Allocator,
     io: std.Io,
-    fetch_pinned_path: []const u8,
+    toolchain_script: []const u8,
     env_map: *const std.process.Environ.Map,
 ) !VerifiedToolchain {
     const res = try runProcess(
         allocator,
         io,
-        &.{ "/bin/bash", fetch_pinned_path, "--verify-only", "metal-toolchain" },
+        &.{ "/bin/bash", toolchain_script, "--verify-only", "metal-toolchain" },
         env_map,
     );
     defer allocator.free(res.stdout);
@@ -523,7 +523,7 @@ fn verifyToolchain(
             }
             if (code != 0) {
                 std.debug.print(
-                    "[qs-aot] ERROR: Metal toolchain verification failed (rc={d}; pass -Dprecompile-metal=false to build without AOT precompilation, or add the version to scripts/ci/pins.tsv in a reviewed PR)\n",
+                    "[qs-aot] ERROR: Metal toolchain verification failed (rc={d}; pass -Dprecompile-metal=false to build without AOT precompilation, or add the version to packages/quickgroup-common/metal_toolchain.tsv in a reviewed PR)\n",
                     .{code},
                 );
                 if (res.stderr.len > 0) std.debug.print("{s}", .{res.stderr});
@@ -531,7 +531,7 @@ fn verifyToolchain(
             }
         },
         else => {
-            std.debug.print("[qs-aot] ERROR: fetch-pinned.sh terminated abnormally\n", .{});
+            std.debug.print("[qs-aot] ERROR: metal_toolchain.sh terminated abnormally\n", .{});
             if (res.stderr.len > 0) std.debug.print("{s}", .{res.stderr});
             return error.ToolchainVerificationFailed;
         },
@@ -539,7 +539,7 @@ fn verifyToolchain(
 
     return parseVerifyStdout(allocator, res.stdout) catch |err| {
         if (err == error.ToolchainVerificationFailed) {
-            std.debug.print("[qs-aot] ERROR: fetch-pinned.sh --verify-only returned a malformed 6-field record\n", .{});
+            std.debug.print("[qs-aot] ERROR: metal_toolchain.sh --verify-only returned a malformed 6-field record\n", .{});
         }
         return err;
     };
@@ -999,7 +999,7 @@ fn runIdentityMode(
     io: std.Io,
     init: std.process.Init,
     record_out_path: []const u8,
-    fetch_pinned_path: []const u8,
+    toolchain_script: []const u8,
     hash_cache_path: ?[]const u8,
 ) !void {
     errdefer deleteFileQuiet(io, record_out_path);
@@ -1017,7 +1017,7 @@ fn runIdentityMode(
     const tmp_abs = try std.fs.path.join(gpa, &.{ parent_path, tmp_rel });
     defer gpa.free(tmp_abs);
 
-    // 1. Fail-closed verification via fetch-pinned.sh --verify-only under strict allow-list env (B1):
+    // 1. Fail-closed verification via metal_toolchain.sh --verify-only under strict allow-list env (B1):
     //    never inherit caller PATH, TOOLCHAINS, SDKROOT, CPATH, CCC_OVERRIDE_OPTIONS, or TMPDIR.
     var verify_env = std.process.Environ.Map.init(gpa);
     defer verify_env.deinit();
@@ -1028,7 +1028,7 @@ fn runIdentityMode(
     if (init.environ_map.get("DEVELOPER_DIR")) |v| try verify_env.put("DEVELOPER_DIR", v);
     if (init.environ_map.get("QS_REQUIRE_METAL_AOT")) |v| try verify_env.put("QS_REQUIRE_METAL_AOT", v);
 
-    const verified = verifyToolchain(gpa, io, fetch_pinned_path, &verify_env) catch {
+    const verified = verifyToolchain(gpa, io, toolchain_script, &verify_env) catch {
         return error.ReportedFailure;
     };
     defer verified.deinit(gpa);
@@ -1107,20 +1107,19 @@ fn runIdentityMode(
 // Step 2: Probes (`--probe`)
 // ---------------------------------------------------------------------------
 
-// Single owner of pins.tsv parsing (S5): query fetch-pinned.sh --probe-rejects
-// (which enforces host filtering and format validation) instead of re-parsing pins.tsv.
-fn loadKnownRejectsFromFetchPinned(
+// The script owns the format of metal_toolchain.tsv (S5): ask it, do not parse the table here.
+fn loadKnownRejects(
     allocator: std.mem.Allocator,
     io: std.Io,
     clean_env: *const std.process.Environ.Map,
-    fetch_pinned_path: []const u8,
+    toolchain_script: []const u8,
     admitted_version: []const u8,
 ) !std.ArrayListUnmanaged(KnownReject) {
     const pin_name = try std.fmt.allocPrint(allocator, "metal-probe-rejects-{s}", .{admitted_version});
     defer allocator.free(pin_name);
 
-    const res = runProcess(allocator, io, &.{ fetch_pinned_path, "--probe-rejects", pin_name }, clean_env) catch |err| {
-        std.debug.print("[qs-aot] ERROR: failed to spawn '{s} --probe-rejects {s}': {}\n", .{ fetch_pinned_path, pin_name, err });
+    const res = runProcess(allocator, io, &.{ "/bin/bash", toolchain_script, "--probe-rejects", pin_name }, clean_env) catch |err| {
+        std.debug.print("[qs-aot] ERROR: failed to spawn '{s} --probe-rejects {s}': {}\n", .{ toolchain_script, pin_name, err });
         return error.ReportedFailure;
     };
     defer allocator.free(res.stdout);
@@ -1133,7 +1132,7 @@ fn loadKnownRejectsFromFetchPinned(
     if (!ok) {
         std.debug.print(
             "[qs-aot] ERROR: '{s} --probe-rejects {s}' failed:\n{s}\n",
-            .{ fetch_pinned_path, pin_name, res.stderr },
+            .{ toolchain_script, pin_name, res.stderr },
         );
         return error.ReportedFailure;
     }
@@ -1359,7 +1358,7 @@ fn runProbeMode(
     io: std.Io,
     probe_out_path: []const u8,
     base_record_path: []const u8,
-    fetch_pinned_path: []const u8,
+    toolchain_script: []const u8,
     need_metal4: bool,
 ) !void {
     errdefer deleteFileQuiet(io, probe_out_path);
@@ -1392,7 +1391,7 @@ fn runProbeMode(
     var clean_env = try buildAllowListedEnv(gpa, id.developer_dir, tmp_abs, tmp_abs);
     defer clean_env.deinit();
 
-    var rejects = try loadKnownRejectsFromFetchPinned(gpa, io, &clean_env, fetch_pinned_path, id.admitted_version);
+    var rejects = try loadKnownRejects(gpa, io, &clean_env, toolchain_script, id.admitted_version);
     defer {
         for (rejects.items) |r| gpa.free(r.diag_class);
         rejects.deinit(gpa);
@@ -2458,10 +2457,10 @@ fn runMain(init: std.process.Init) !void {
         return writeIdentityHashLine(io, std.Io.File.stdout(), &digest_hex);
     }
 
-    // Step 1: --identity <base_record_out> <fetch_pinned_sh> [--hash-cache <cache_file>]
+    // Step 1: --identity <base_record_out> <metal_toolchain_sh> [--hash-cache <cache_file>]
     if (args.items.len >= 2 and std.mem.eql(u8, args.items[1], "--identity")) {
         if (args.items.len < 4) {
-            std.debug.print("usage: qs-aot --identity <base_record_out> <fetch_pinned_sh> [--hash-cache <cache_file>]\n", .{});
+            std.debug.print("usage: qs-aot --identity <base_record_out> <metal_toolchain_sh> [--hash-cache <cache_file>]\n", .{});
             return error.UsageFailure;
         }
         const rec_out = args.items[2];
@@ -2489,15 +2488,15 @@ fn runMain(init: std.process.Init) !void {
         return runIdentityMode(gpa, io, init, rec_out, fp_sh, hash_cache_path);
     }
 
-    // Step 2: --probe <probe_record_out> <base_record_in> <fetch_pinned_sh> [--need-metal4=0|1]
+    // Step 2: --probe <probe_record_out> <base_record_in> <metal_toolchain_sh> [--need-metal4=0|1]
     if (args.items.len >= 2 and std.mem.eql(u8, args.items[1], "--probe")) {
         if (args.items.len < 5) {
-            std.debug.print("usage: qs-aot --probe <probe_record_out> <base_record_in> <fetch_pinned_sh> [--need-metal4=0|1]\n", .{});
+            std.debug.print("usage: qs-aot --probe <probe_record_out> <base_record_in> <metal_toolchain_sh> [--need-metal4=0|1]\n", .{});
             return error.UsageFailure;
         }
         const probe_out = args.items[2];
         const base_in = args.items[3];
-        const fetch_pinned_in = args.items[4];
+        const script_in = args.items[4];
         var need_m4 = tableNeedsMetal4();
         var ai: usize = 5;
         while (ai < args.items.len) : (ai += 1) {
@@ -2510,7 +2509,7 @@ fn runMain(init: std.process.Init) !void {
                 return error.UsageFailure;
             }
         }
-        return runProbeMode(gpa, io, probe_out, base_in, fetch_pinned_in, need_m4);
+        return runProbeMode(gpa, io, probe_out, base_in, script_in, need_m4);
     }
 
     // Step 3: <out_dir> --identity-file <base_record> --probe-file <probe_record> [--cache-dir <dir>|--no-cache] [--cache-max-bytes <N>] [--test-unit ...]

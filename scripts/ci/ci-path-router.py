@@ -1724,6 +1724,9 @@ LINUX_CORE_ALL_GLOBS: tuple[str, ...] = (
     "build.zig.zon",
     "quickpack.yaml",
     "scripts/ci/**",
+    # scripts/ci/fetch-pinned.sh sources the script and reads the table, so each CI download depends on them.
+    "packages/quickgroup-common/metal_toolchain.sh",
+    "packages/quickgroup-common/metal_toolchain.tsv",
     "scripts/check-*.py",
     "scripts/check-*.sh",
     "scripts/test-check-*.py",

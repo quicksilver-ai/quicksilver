@@ -13,6 +13,8 @@
         "math_mode_args.zig",
         "math-mode-args.tsv",
         "metal_flatten.zig",
+        "metal_toolchain.sh",
+        "metal_toolchain.tsv",
         "nonfinite_splice.zig",
         "qs_smoke_abi.zig",
         "shared_abi.zig",

@@ -65,6 +65,7 @@ These commands only compile the kernel. CUDA can load the `.ptx` file. For Metal
 | [header.zig](header.zig) | Joins a kernel and its headers into one source. |
 | [kernel_abi.zig](kernel_abi.zig) | Writes the parameter structs of a kernel in Metal and C++, from their declaration in Zig. |
 | `qs-kg-validate` ([src/validate_cli.zig](src/validate_cli.zig)) | A command that checks compiled Metal and AMD kernels. `zig build qs-kg-validate` builds it. |
+| [metal_toolchain.sh](metal_toolchain.sh) | Checks that the Metal compiler of this Mac is one that [metal_toolchain.tsv](metal_toolchain.tsv) lists: `metal_toolchain.sh --verify-only metal-toolchain`. To allow a new compiler, add its version and its probe rejects to the table. |
 
 ## Limits
 

@@ -1,0 +1,6 @@
+# The Metal compilers that a build may use, and the known probe rejects of each. metal_toolchain.sh reads this file.
+# Columns: name	host	kind	source	pin
+name	host	kind	source	pin
+metal-toolchain	Darwin-arm64	xcode-metal-toolchain	/Applications	32023.921@27.2,32023.922@27.2
+metal-probe-rejects-32023.921	Darwin-arm64	metal-probe-rejects	32023.921	1:unknown_flag,1:unsupported_std,1:min_os_required
+metal-probe-rejects-32023.922	Darwin-arm64	metal-probe-rejects	32023.922	1:unknown_flag,1:unsupported_std,1:min_os_required

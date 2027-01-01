@@ -18,6 +18,8 @@ name: Quicktok
       - 'tools/zigcheck/vendored_json.zig'
       - 'scripts/ci/pins.tsv'
       - 'scripts/ci/fetch-pinned.sh'
+      - 'packages/quickgroup-common/metal_toolchain.sh'
+      - 'packages/quickgroup-common/metal_toolchain.tsv'
       - '.github/workflows/quicktok.yml'
   workflow_dispatch: {}
   # ci.yml calls this for every full run. Only then does the Mac target run; pull requests and main use Linux.
