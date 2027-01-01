@@ -215,7 +215,7 @@ Most directories under `packages/` are one package. A package that has a `quickp
 | Package | Role |
 | :--- | :--- |
 | `quickpack` (`qpk`) | YAML package manager (`quickpack.yaml`, `quickpack.lock`). It installs dependencies, backend plugins and vendored packages from external repositories, applies patches and checks licenses. |
-| `quickdevice` | Probes the hardware, writes the device profile `~/.quickdevice/device.yaml`, loads and selects serving recipes, and exposes a C ABI (`packages/quickdevice/include/quickdevice.h`). |
+| `quickdevice` | Probes the hardware, applies what the user declares in `~/.quickdevice/device.yaml`, loads and selects serving recipes, and exposes a C ABI (`packages/quickdevice/include/quickdevice.h`). |
 | `quickserve` (`qsrv`) | OpenAI-compatible HTTP server. It uses the serving recipe that `quickdevice` selects, and `qsrv recipe show` prints it. |
 | `quickengine` | A C ABI engine (`qs_engine_plugin_init_v2`) with no `libmlx` dependency. Model backends implement `QsModelVtable` (`packages/quickengine/src/model_vtable.zig`). The Qwen4 model vtable is bound outside this repository, in the `qwen4_hint8` plugin ([CommunityServe/plugins](https://github.com/CommunityServe/plugins)) and in the standalone [`quicksilver-ai/qwen4`](https://github.com/quicksilver-ai/qwen4) repository. |
 

@@ -1518,6 +1518,13 @@ pub const rows = [_]Row{
                 .remover = "none: absence is an answer of the proof",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "confirmCommit" },
+                .name = "catch",
+                .count = 1,
+                .reason = "without the network the answer is not_compared, and the lock stays incomplete",
+                .remover = "none: absence is an answer of the comparison",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "keptEntriesProven" },
                 .name = "switch_arm",
                 .count = 1,
@@ -1649,6 +1656,13 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "tries a git command that got no data once more, and returns the error of the second try",
                 .remover = "none: second try",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "StderrTail.flatten" },
+                .name = "catch",
+                .count = 1,
+                .reason = "text without its logins is never longer than the text, and the buffer holds the whole text",
+                .remover = "none: the write cannot fail",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "Stall.packBytes" },

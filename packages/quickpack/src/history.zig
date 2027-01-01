@@ -113,6 +113,7 @@ fn isInstalled(a: Allocator) !bool {
 
 /// Why `rollback` cannot go back to a store.
 const Refusal = error{
+    AddressHoldsLogin,
     OutOfMemory,
     PreviousDamaged,
     /// An older qpk wrote it in a form that this one does not check any more.
@@ -143,6 +144,10 @@ fn ownLock(a: Allocator, store: []const u8, why: *[]const u8) Refusal!?lock_read
     if (hasOldPins(&read.lock)) {
         why.* = "its lock has checksums or commits in the form of an older qpk";
         return error.PreviousTooOld;
+    }
+    if (read.lock.entryWithLogin()) |entry| {
+        why.* = try std.fmt.allocPrint(a, "the address of '{s}' in its lock holds a login", .{entry.name});
+        return error.AddressHoldsLogin;
     }
     return read;
 }
@@ -227,7 +232,7 @@ fn firstFit(a: Allocator, store: []const u8, gone: *const std.StringArrayHashMap
             var why: []const u8 = "";
             if (slotFit(a, slot, &why)) |_| return id else |err| switch (err) {
                 error.OutOfMemory => return err,
-                error.PreviousDamaged, error.PreviousTooOld => printRefused(slot, why),
+                error.AddressHoldsLogin, error.PreviousDamaged, error.PreviousTooOld => printRefused(slot, why),
             }
         }
         at = try child(a, slot, "store");
@@ -255,7 +260,7 @@ pub fn displaced(gpa: Allocator, io: std.Io, stage: []const u8, slot: []const u8
     var why: []const u8 = "";
     const installed = installedDigest(a, &why) catch |err| switch (err) {
         error.OutOfMemory => return err,
-        error.PreviousDamaged, error.PreviousTooOld => blk: {
+        error.AddressHoldsLogin, error.PreviousDamaged, error.PreviousTooOld => blk: {
             printRefused("the version that is replaced now", why);
             break :blk null;
         },
@@ -264,11 +269,21 @@ pub fn displaced(gpa: Allocator, io: std.Io, stage: []const u8, slot: []const u8
         try activation.writeFileDurable(a, io, try child(a, slot, "digest"), try manifest.formatTreeDigestV2(a, &digest));
         break :blk try activation.finishedName(a, slot);
     } else try firstFit(a, live, &.empty);
+    try writePointer(a, io, stage, before);
+}
+
+/// The same for a publish that replaces the installed store with the same files: the way back stays as it
+/// is, and the caller removes the replaced store with `discard`.
+pub fn passOn(a: Allocator, io: std.Io, stage: []const u8) !void {
+    try writePointer(a, io, stage, try firstFit(a, live, &.empty));
+}
+
+fn writePointer(a: Allocator, io: std.Io, stage: []const u8, before: ?[]const u8) !void {
     const path = try child(a, stage, pointer_name);
     if (before) |id| {
         try activation.writeFileDurable(a, io, path, id);
     } else {
-        // A partial install starts with a copy of the installed store, pointer included.
+        // `stage` can be a copy of the installed store, pointer included.
         _ = try fsopen.unlinkOptionalAtZ(fsopen.CWD, path, false);
     }
 }
@@ -289,7 +304,12 @@ pub fn discardIfEmpty(gpa: Allocator, slot: []const u8) !void {
             if (try it.next() != null) return;
         }
     }
-    var dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .project, .max_bytes = 0 });
+    try discard(a, slot);
+}
+
+/// Removes `slot`, which no pointer names.
+pub fn discard(a: Allocator, slot: []const u8) !void {
+    var dir =try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .project, .max_bytes = 0 });
     defer dir.close();
     try activation.trashSlot(a, dir.fd, std.fs.path.basename(slot), dir.fd);
     sweepTrashNonFatal(a, dir.fd);
@@ -412,7 +432,7 @@ fn inspect(a: Allocator, path: [:0]const u8) !Slot {
         if (recorded(a, path, &why)) |_| {} else |err| switch (err) {
             error.OutOfMemory => return err,
             error.PreviousTooOld => slot.too_old = why,
-            error.PreviousDamaged => {},
+            error.AddressHoldsLogin, error.PreviousDamaged => {},
         }
     }
     // Any entry in `<slot>/` other than `store`, `lock`, or `digest` — including
@@ -675,7 +695,7 @@ test "install, gc and rollback agree on the slots that are too old or damaged" {
     try std.testing.expect(!pinsFit(&.{old_pin}));
 }
 
-test "error-path: isPublished, head, isInstalled, ownLock, ownSection, digestOf, recorded, slotFit, firstFit, installedDigest, displaced, discardIfEmpty, next, drop, movePointerFirst, collectLocked" {
+test "error-path: isPublished, head, isInstalled, ownLock, ownSection, digestOf, recorded, slotFit, firstFit, installedDigest, displaced, passOn, writePointer, discardIfEmpty, discard, next, drop, movePointerFirst, collectLocked" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -770,6 +790,13 @@ test "error-path: isPublished, head, isInstalled, ownLock, ownSection, digestOf,
                 _ = try slotFit(b, old_slot, &why);
                 try std.testing.expect(try installedDigest(b, &why) != null);
                 try std.testing.expectEqualStrings("qpk-OLD001", (try firstFit(b, live, &.empty)).?);
+                try passOn(b, io_in, "stage");
+                try Project.expectPointer(io_in, dir, "stage/" ++ pointer_name, "qpk-OLD001");
+                try writePointer(b, io_in, "stage", null);
+                try Project.expectPointer(io_in, dir, "stage/" ++ pointer_name, null);
+                try dir.createDirPath(io_in, root ++ "/qpk-GONE01/store/x");
+                try discard(b, root ++ "/qpk-GONE01");
+                try std.testing.expectEqual(@as(?fsopen.Kind, null), try kind(b, root ++ "/qpk-GONE01"));
             }
             try displaced(a, io_in, "stage", Project.unfinished);
             try Project.expectPointer(io_in, dir, "stage/" ++ pointer_name, "qpk-SLOT01");

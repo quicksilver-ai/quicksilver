@@ -750,7 +750,7 @@ YAML
         exit 1
       fi
       if [ "$variant" = "sparse-clone-fail" ]; then
-        grep -Fq "qpk: cannot clone github.com/fixture/m13.git" failed.log || { cat failed.log >&2; exit 1; }
+        grep -Fq "qpk: cannot clone https://github.com/fixture/m13.git" failed.log || { cat failed.log >&2; exit 1; }
       else
         test "$(wc -l < "$tmp/m13-sparse-co-fail.count" | tr -d ' ')" -eq 1
       fi
@@ -1191,7 +1191,7 @@ YAML
 rc=0
 QUICKPACK_HOME="$tmp/slow-home" PATH="$tmp/slow-bin:$PATH" "$qpk" lock > slow.log 2>&1 || rc=$?
 if [ "$rc" -eq 0 ] || [ "$(wc -l < "$tmp/slow.count")" -ne 2 ] ||
-  [ "$(grep -Fc "qpk: cannot fetch 'slow_pkg': the connection to github.com/fixture/unborn-head.git brings no data, or is too slow. Check the network and run the command again." slow.log)" -ne 1 ]; then
+  [ "$(grep -Fc "qpk: cannot fetch 'slow_pkg': the connection to https://github.com/fixture/unborn-head.git brings no data, or is too slow. Check the network and run the command again." slow.log)" -ne 1 ]; then
   echo "a git download that is too slow did not end with its message after two tries (exit $rc)" >&2
   cat slow.log "$tmp/slow.count" >&2
   exit 1

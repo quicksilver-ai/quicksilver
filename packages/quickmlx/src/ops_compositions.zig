@@ -1855,7 +1855,10 @@ pub fn mlx_einsum(
 
         const can_dot_step = (st.in_len == 2) and ((st.in_subs[0].mask & ~st.out_sub.mask) != 0);
         var step_res = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(step_res);
+        var step_ok = false;
+        defer if (!step_ok) {
+            _ = mlx.mlx_array_free(step_res);
+        };
 
         if (can_dot_step) {
             const in_a = st.in_subs[0];
@@ -1930,7 +1933,9 @@ pub fn mlx_einsum(
         } else {
             var step_arrs: [32]mlx_array = undefined;
             for (0..st.in_len) |i| step_arrs[i] = active[st.pos[i]];
-            step_res = einsumNaive(st.in_subs[0..st.in_len], &st.out_sub, step_arrs[0..st.in_len], s) catch |err_val| return mlx.failOpErr("mlx_einsum", err_val, &.{});
+            const naive = einsumNaive(st.in_subs[0..st.in_len], &st.out_sub, step_arrs[0..st.in_len], s) catch |err_val| return mlx.failOpErr("mlx_einsum", err_val, &.{});
+            _ = mlx.mlx_array_free(step_res);
+            step_res = naive;
         }
 
         // Remove used positions (sorted increasing) and append step_res.
@@ -1950,6 +1955,7 @@ pub fn mlx_einsum(
                 write += 1;
             }
         }
+        step_ok = true;
         active[write] = step_res;
         active_len = write + 1;
     }

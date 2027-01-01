@@ -4634,3 +4634,42 @@ test "gpu: #1302 CPU stream f16/bf16/f32 SDPA routes unfused without Metal fused
     }
     try case.finish();
 }
+
+test "gpu: #2346 unfused SDPA releases each score matrix after its last use" {
+    const m = quickmlx.mlx;
+    const ok = std.testing.expectEqual;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const none = m.mlx_array_new();
+    defer _ = m.mlx_array_free(none);
+
+    // D=512 with 128 rows has no fused kernel, so this call composes the attention.
+    const heads = 8;
+    const rows = 128;
+    const keys = 2048;
+    const score_bytes: usize = heads * rows * keys * 2;
+    var q = m.mlx_array_new();
+    defer _ = m.mlx_array_free(q);
+    var kv = m.mlx_array_new();
+    defer _ = m.mlx_array_free(kv);
+    try ok(@as(c_int, 0), m.mlx_ones(&q, &[_]c_int{ 1, heads, rows, 512 }, 4, .bfloat16, s));
+    try ok(@as(c_int, 0), m.mlx_ones(&kv, &[_]c_int{ 1, 2, keys, 512 }, 4, .bfloat16, s));
+    try ok(@as(c_int, 0), m.mlx_array_eval(q));
+    try ok(@as(c_int, 0), m.mlx_array_eval(kv));
+    try ok(@as(c_int, 0), m.mlx_synchronize(s));
+    try ok(@as(c_int, 0), m.mlx_clear_cache());
+
+    var base: usize = 0;
+    try ok(@as(c_int, 0), m.mlx_get_active_memory(&base));
+    try ok(@as(c_int, 0), m.mlx_reset_peak_memory());
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try ok(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&out, q, kv, kv, 0.044, "causal", none, none, false, s));
+    try ok(@as(c_int, 0), m.mlx_array_eval(out));
+    var peak: usize = 0;
+    try ok(@as(c_int, 0), m.mlx_get_peak_memory(&peak));
+    // Clearing NaN rows needs two score matrices and a bool mask of half that size. The scaled
+    // queries and the causal mask fit in the other half.
+    errdefer std.debug.print("peak {d} bytes, one score matrix {d} bytes\n", .{ peak - base, score_bytes });
+    try std.testing.expect(peak - base <= 3 * score_bytes);
+}

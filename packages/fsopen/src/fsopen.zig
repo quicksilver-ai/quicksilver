@@ -1480,6 +1480,22 @@ pub fn replaceFile(
     return replaceFileChunksTracked(allocator, anchor_fd, path, &chunks, policy, null);
 }
 
+/// `replaceFile` for a file that the program reads again later. `check.verify(allocator, bytes)` reads
+/// the new text with the reader of that file and compares the result with what the caller meant. If it
+/// fails, nothing changes. `policy.max_bytes` is the limit of the same reader.
+pub fn replaceVerifiedFile(
+    allocator: Allocator,
+    anchor_fd: Fd,
+    path: []const u8,
+    bytes: []const u8,
+    policy: Policy,
+    check: anytype,
+) !void {
+    if (bytes.len > policy.max_bytes) return Error.TooLarge;
+    try check.verify(allocator, bytes);
+    return replaceFile(allocator, anchor_fd, path, bytes, policy);
+}
+
 /// Same as `replaceFile`, and sets `renamed_out.* = true` immediately after `renameat` commits
 /// the replacement and before the trailing parent-directory `syncFd` (#1402).
 pub fn replaceFileTracked(
@@ -2397,6 +2413,13 @@ pub fn treeMode(mode: u32, is_dir: bool, use: TreeModeUse) u32 {
         .copy => kept | @as(u32, if (is_dir) 0o700 else 0o600),
         .stored => (kept & ~@as(u32, 0o200)) | @as(u32, if (is_dir) 0o500 else 0o400),
     };
+}
+
+/// The bits that the digest covers for a file or folder that git or a download makes under `umask`. Only
+/// whether the owner can execute it comes from the package.
+pub fn freshTreeMode(mode: u32, is_dir: bool, umask: u32) u32 {
+    const all: u32 = if (is_dir or mode & 0o100 != 0) 0o777 else 0o666;
+    return treeMode(all & ~umask, is_dir, .digest);
 }
 
 fn cloneOrCopyFileAt(

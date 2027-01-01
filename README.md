@@ -43,7 +43,7 @@ Then set up a project in a new folder outside the repository, because the reposi
 `backend:metal` uses the commit of the Git clone that you built `qpk` in, so that commit must be on GitHub. If you built `qpk` from a download without Git, it uses the branch `main`.
 
 ```sh
-quickdevice init                           # Probe this machine -> ~/.quickdevice/device.yaml (re-run with --force after OS/driver upgrades)
+quickdevice probe                          # Show what is detected on this machine. qpk does the same by itself
 mkdir ../my-llm-app && cd ../my-llm-app
 qpk init my-llm-app
 qpk add backend:metal                      # Stage quickmetal (no build yet)

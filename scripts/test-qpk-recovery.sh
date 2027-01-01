@@ -288,6 +288,17 @@ def corrupt_exchanged_restores_prior(root):
         require(upgraded[0] == b"new\n" and upgraded[1] != old[1], "retry after corrupt restore failed")
         consistent(upgraded)
         print(f"PASS corrupt-exchanged-{mode}", flush=True)
+    # A warm `--frozen` whose files are good passes, also if it cannot renew the old lock in the store.
+    seed(root, "refresh-without-space")
+    run()
+    store_lock = Path(".quickpack/.qpk-lock")
+    frozen, old_copy = ("install", "--frozen", "--no-build"), b"version: 4\nsections: {}\n"
+    store_lock.write_bytes(old_copy)
+    log = finish(start(frozen, "enospc:refresh"))
+    require("could not be written again (NoSpaceLeft)" in log and store_lock.read_bytes() == old_copy, f"no note:\n{log}")
+    run(frozen)
+    require(store_lock.read_bytes() == lock.read_bytes(), "the next --frozen did not renew the lock in the store")
+    print("PASS refresh-without-space", flush=True)
     # The same during a rollback: recovery returns to the generation and lock from before it (#1801).
     seed(root, "corrupt-exchanged-rollback")
     run()

@@ -370,13 +370,18 @@ pub const Event = struct {
     raw: *anyopaque,
     owned: bool,
 
-    /// Bridge an external native event handle (e.g., `HostGpu.event_metal` `id<MTLSharedEvent>` on stock
-    /// `mlx-serve`, or an external `CUevent` / `hipEvent_t`). Does NOT take ownership.
-    pub fn fromExternal(mtl_or_native_event_ptr: usize) Error!Event {
-        return fromExternalWithVTable(try hal.defaultVTableChecked(), mtl_or_native_event_ptr);
+    /// Bridge an external `id<MTLSharedEvent>` (e.g., `HostGpu.event_metal` on stock `mlx-serve`).
+    /// Does NOT take ownership. Returns `UnsupportedOperation` on every backend except Metal.
+    pub fn fromExternal(mtl_shared_event_ptr: usize) Error!Event {
+        return fromExternalWithVTable(try hal.defaultVTableChecked(), mtl_shared_event_ptr);
     }
 
     pub fn fromExternalWithVTable(vt: *const hal.VTable, ptr: usize) Error!Event {
+        switch (vt.kind) {
+            .metal => {},
+            // Their event slots take only what their own `eventCreate` returned, not a `CUevent` or `hipEvent_t`.
+            .cuda, .hip, .rdna4_hsa => return Error.UnsupportedOperation,
+        }
         if (ptr == 0) return Error.SharedEventOpFailed;
         return .{
             .vt = vt,
@@ -1009,3 +1014,14 @@ pub const PipelineCache = struct {
         return self.map.count();
     }
 };
+
+test "Event.fromExternal (#2363): only Metal takes a native event" {
+    const native: usize = 0x1000;
+    for ([_]*const hal.VTable{ &hal.cuda.vtable, &hal.hip.vtable, &hal.rdna4_hsa.vtable }) |vt| {
+        try std.testing.expectError(error.UnsupportedOperation, Event.fromExternalWithVTable(vt, native));
+    }
+    const ev = try Event.fromExternalWithVTable(&hal.metal.vtable, native);
+    try std.testing.expectEqual(native, @intFromPtr(ev.raw));
+    try std.testing.expect(!ev.owned);
+    try std.testing.expectError(error.SharedEventOpFailed, Event.fromExternalWithVTable(&hal.metal.vtable, 0));
+}

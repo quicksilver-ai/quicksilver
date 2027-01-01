@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const fsopen = @import("fsopen");
+const address = @import("address.zig");
 const process_scope = @import("process_scope.zig");
 const cli_args = @import("cli_args.zig");
 const fetcher = @import("fetcher.zig");
@@ -258,6 +259,20 @@ pub const GateReport = struct {
 /// Why a generated file at HEAD is refused, and the command that writes it again.
 fn staleFileReason(allocator: Allocator, why: []const u8, id: cli_args.CommandId) error{OutOfMemory}![]u8 {
     return std.fmt.allocPrint(allocator, "{s} {f} and commit", .{ why, process_scope.here(&.{.{ .id = id, .args = &.{"--write"} }}) });
+}
+
+/// The same for a file that is there and differs. A line with a login comes first: writing the file again
+/// does not take it out of the history of the repository.
+fn differentFileReason(allocator: Allocator, file: []const u8, committed: []const u8, why: []const u8, id: cli_args.CommandId) error{OutOfMemory}![]u8 {
+    var lines = std.mem.splitScalar(u8, committed, '\n');
+    var number: usize = 1;
+    while (lines.next()) |line| : (number += 1) {
+        if (!address.holdsLogin(line)) continue;
+        return std.fmt.allocPrint(allocator, "{s} at HEAD, line {d}, has an address with a login — make a new password or token, run {f} and commit", .{
+            file, number, process_scope.here(&.{.{ .id = id, .args = &.{"--write"} }}),
+        });
+    }
+    return staleFileReason(allocator, why, id);
 }
 
 const LoadedStoreLock = struct {
@@ -644,7 +659,7 @@ pub fn publishLicenseGate(
                     defer allocator.free(expected_empty);
                     if (!std.mem.eql(u8, committed, expected_empty)) {
                         gate.notices_mismatch = true;
-                        gate.notices_reason = try staleFileReason(allocator, "THIRD_PARTY_NOTICES.md at HEAD is out of date for 0 locked dependencies — remove it or run", .notices);
+                        gate.notices_reason = try differentFileReason(allocator, license.NOTICES_FILE, committed, "THIRD_PARTY_NOTICES.md at HEAD is out of date for 0 locked dependencies — remove it or run", .notices);
                     }
                 }
             } else {
@@ -661,7 +676,7 @@ pub fn publishLicenseGate(
                 if (committed_opt) |committed| {
                     if (!std.mem.eql(u8, committed, expected_notices)) {
                         gate.notices_mismatch = true;
-                        gate.notices_reason = try staleFileReason(allocator, "THIRD_PARTY_NOTICES.md at HEAD does not match locked dependencies — run", .notices);
+                        gate.notices_reason = try differentFileReason(allocator, license.NOTICES_FILE, committed, "THIRD_PARTY_NOTICES.md at HEAD does not match locked dependencies — run", .notices);
                     }
                 } else {
                     gate.notices_mismatch = true;
@@ -693,7 +708,7 @@ pub fn publishLicenseGate(
                     defer allocator.free(expected_empty);
                     if (!std.mem.eql(u8, committed, expected_empty)) {
                         gate.citations_mismatch = true;
-                        gate.citations_reason = try staleFileReason(allocator, "CITATIONS.md at HEAD is out of date for 0 locked dependencies — remove it or run", .citations);
+                        gate.citations_reason = try differentFileReason(allocator, license.CITATIONS_FILE, committed, "CITATIONS.md at HEAD is out of date for 0 locked dependencies — remove it or run", .citations);
                     }
                 }
             } else {
@@ -711,7 +726,7 @@ pub fn publishLicenseGate(
                 if (committed_cit_opt) |committed| {
                     if (!std.mem.eql(u8, committed, expected_citations)) {
                         gate.citations_mismatch = true;
-                        gate.citations_reason = try staleFileReason(allocator, "CITATIONS.md at HEAD does not match locked dependencies — run", .citations);
+                        gate.citations_reason = try differentFileReason(allocator, license.CITATIONS_FILE, committed, "CITATIONS.md at HEAD does not match locked dependencies — run", .citations);
                     }
                 } else {
                     gate.citations_mismatch = true;
@@ -1369,20 +1384,7 @@ pub fn validateStandaloneArchiveCollectRefs(
     try validateArchiveDirRecursive(allocator, archive_root_fd, archive_root_fd, "", pkg_name, referenced_paths, null);
 }
 
-/// The same path check for a source archive at `tree_rel` of a project, as an install lays it out:
-/// a path may leave the archive, but not the project, and must exist.
-pub fn validateInstalledTree(
-    allocator: Allocator,
-    project_fd: fsopen.Fd,
-    tree_rel: []const u8,
-    pkg_name: []const u8,
-) !void {
-    var tree = try fsopen.openDir(allocator, project_fd, tree_rel, .{ .source = .walk, .max_bytes = 0 });
-    defer tree.close();
-    try validateArchiveDirRecursive(allocator, project_fd, tree.fd, tree_rel, pkg_name, null, null);
-}
-
-pub fn requireRootLicense(allocator: Allocator, archive_root_fd: fsopen.Fd, pkg_name: []const u8) !void {
+fn requireRootLicense(allocator: Allocator, archive_root_fd: fsopen.Fd, pkg_name: []const u8) !void {
     const lic_names = [_][]const u8{ "LICENSE", "LICENSE.md", "LICENSE.txt" };
     var has_license = false;
     for (lic_names) |ln| {
@@ -1400,35 +1402,20 @@ pub fn requireRootLicense(allocator: Allocator, archive_root_fd: fsopen.Fd, pkg_
     }
 }
 
-test "error-path: validateInstalledTree, requireRootLicense" {
+test "error-path: requireRootLicense" {
     const qsgate = @import("qsgate");
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "libs/demo/packages/demo");
-    try tmp.dir.createDirPath(io, "libs/outside");
+    try tmp.dir.createDirPath(io, "libs/demo");
     try tmp.dir.writeFile(io, .{ .sub_path = "libs/demo/LICENSE", .data = "Apache-2.0\n" });
     const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     var project = try fsopen.openDir(std.testing.allocator, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
     defer project.close();
 
-    for ([_]struct { []const u8, bool }{
-        .{ "../../../outside", true },
-        .{ "../../../absent", false },
-        .{ "../../../../../elsewhere", false },
-    }) |case| {
-        const text = try std.fmt.allocPrint(std.testing.allocator, "const p = \"{s}\";\n", .{case[0]});
-        defer std.testing.allocator.free(text);
-        try tmp.dir.writeFile(io, .{ .sub_path = "libs/demo/packages/demo/build.zig", .data = text });
-        const got = validateInstalledTree(std.testing.allocator, project.fd, "libs/demo", "demo");
-        if (case[1]) try got else try std.testing.expectError(error.NotStandalone, got);
-    }
-
-    try tmp.dir.writeFile(io, .{ .sub_path = "libs/demo/packages/demo/build.zig", .data = "const p = \"../../../outside\";\n" });
     const runs = try qsgate.run(struct {
         fn body(a: Allocator, fd: fsopen.Fd) !void {
-            try validateInstalledTree(a, fd, "libs/demo", "demo");
             var tree = try fsopen.openDir(a, fd, "libs/demo", .{ .source = .walk, .max_bytes = 0 });
             defer tree.close();
             try requireRootLicense(a, tree.fd, "demo");
@@ -1903,6 +1890,14 @@ test "error-path: publishLicenseGate" {
         try std.testing.expect(drift_cit.isBlocked());
         try std.testing.expect(!drift_cit.notices_mismatch);
         try std.testing.expect(drift_cit.citations_mismatch);
+    }
+    // An address with a login in it is named with its line.
+    try tmp.dir.writeFile(io, .{ .sub_path = "CITATIONS.md", .data = "# Citations\n\n- Source: `git+https://key@host/a.git`\n" });
+    {
+        var with_login = try publishLicenseGate(gpa, io, opts);
+        defer with_login.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, with_login.citations_reason.?, "line 3, has an address with a login") != null);
+        try std.testing.expect(std.mem.indexOf(u8, with_login.citations_reason.?, "key") == null);
     }
     // Restore valid CITATIONS.md for OOM gate loop below.
     try tmp.dir.writeFile(io, .{ .sub_path = "CITATIONS.md", .data = citations });
