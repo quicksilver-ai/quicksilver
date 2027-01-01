@@ -1435,7 +1435,8 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     var resolved_opt: ?manifest.EntrypointSpec = null;
     defer if (resolved_opt) |*ep_clean| ep_clean.deinit(allocator);
 
-    if (dep_opt) |dep_name| {
+    if (dep_opt) |dep_arg| {
+        const dep_name = try declaredNameInProject(ctx, dep_arg);
         if (!manifest.isSafeName(dep_name)) {
             std.debug.print("qpk resolve: invalid dependency name '{s}'\n", .{dep_name});
             std.process.exit(1);
