@@ -3937,8 +3937,8 @@ test "gpu: #225 Lane B KvPool.replay (full batch, padded B/S inert rows, live GP
 }
 
 test "gpu: Step.linear KGDAG prologue/epilogue dispatch (nax_bf16 & nax_int8) bit-exact vs direct dispatch and fail-closed refusals" {
-    const nax_bf16 = @import("quickgroup_nax_bf16");
-    const nax_int8 = @import("quickgroup_nax_int8");
+    const nax_bf16_host = @import("quickgroup_nax_bf16_host");
+    const nax_int8_host = @import("quickgroup_nax_int8_host");
 
     // 0. Bind every row of `quickllm.llm.KGDAG_LINEAR_KERNELS` (all 13 reachable rows) directly to the
     //    owning kernel groups' `planDispatch` / `planGemvDispatch` tile geometry (B2c).
@@ -3946,19 +3946,19 @@ test "gpu: Step.linear KGDAG prologue/epilogue dispatch (nax_bf16 & nax_int8) bi
     for (quickllm.llm.KGDAG_LINEAR_KERNELS) |row| {
         switch (row.group) {
             .nax_bf16 => {
-                const core: nax_bf16.dispatch.CoreKind = if (row.narrow) .narrow_bm16 else .matmul_bm64;
-                const wf: nax_bf16.dispatch.WeightFormat = switch (row.format) {
+                const core: nax_bf16_host.CoreKind = if (row.narrow) .narrow_bm16 else .matmul_bm64;
+                const wf: nax_bf16_host.WeightFormat = switch (row.format) {
                     .bf16_nt => .dense_bf16_nt,
                     .q4_g64_affine => .mlx_q4_g64,
                     else => return error.TestUnexpectedResult,
                 };
-                const epi: nax_bf16.dispatch.EpilogueKind = switch (row.epilogue) {
+                const epi: nax_bf16_host.EpilogueKind = switch (row.epilogue) {
                     .residual_add => .residual_add,
                     .bias_add => .bias_add,
                     .silu => .silu,
                     else => return error.TestUnexpectedResult,
                 };
-                const plan = try nax_bf16.dispatch.planDispatch(core, wf, epi, 64, 128, 256);
+                const plan = try nax_bf16_host.planDispatch(core, wf, epi, 64, 128, 256);
                 try std.testing.expectEqualStrings(plan.selection.kernel_symbol, row.fn_name);
                 try std.testing.expectEqual(plan.selection.tile.bm, row.bm);
                 try std.testing.expectEqual(plan.selection.tile.bn, row.bn);
@@ -3969,21 +3969,21 @@ test "gpu: Step.linear KGDAG prologue/epilogue dispatch (nax_bf16 & nax_int8) bi
                 try std.testing.expectEqual([3]u32{ 32, row.nsg, 1 }, plan.tg);
             },
             .nax_int8 => {
-                const epi: nax_int8.dispatch.EpilogueKind = switch (row.epilogue) {
+                const epi: nax_int8_host.EpilogueKind = switch (row.epilogue) {
                     .none => .none,
                     .residual_add => .residual_add,
                     .bias_add => .bias_add,
                     .silu => return error.TestUnexpectedResult,
                 };
                 const plan = if (row.format == .hint4l_g16_h256 and row.prologue == .none)
-                    try nax_int8.dispatch.planGemvDispatch(.hint4l_g16_h256, .m1, epi, 4, 128, 256)
+                    try nax_int8_host.planGemvDispatch(.hint4l_g16_h256, .m1, epi, 4, 128, 256)
                 else blk: {
-                    const wf: nax_int8.dispatch.WeightFormat = switch (row.format) {
+                    const wf: nax_int8_host.WeightFormat = switch (row.format) {
                         .int8_b256f => if (row.prologue == .none) .w8a16_b256f else .b256f,
                         .hint4l_g16_h256 => .hint4l_g16_h256,
                         else => return error.TestUnexpectedResult,
                     };
-                    break :blk try nax_int8.dispatch.planDispatch(wf, epi, 64, 128, 256);
+                    break :blk try nax_int8_host.planDispatch(wf, epi, 64, 128, 256);
                 };
                 try std.testing.expectEqualStrings(plan.selection.kernel_symbol, row.fn_name);
                 try std.testing.expectEqual(plan.selection.tile.bm, row.bm);
@@ -4079,20 +4079,20 @@ test "gpu: Step.linear KGDAG prologue/epilogue dispatch (nax_bf16 & nax_int8) bi
     {
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        _ = try nax_bf16.dispatch.encode(ctx.dev, &ctx.pipelines, &enc, .narrow_bm16, x_sm.tensor, .{ .dense_bf16_nt = .{ .weight = w_nt.tensor } }, .{ .residual_add = .{ .residual = res_sm.tensor } }, ref_nt_res_sm.tensor);
-        _ = try nax_bf16.dispatch.encode(ctx.dev, &ctx.pipelines, &enc, .matmul_bm64, x_bg.tensor, .{ .dense_bf16_nt = .{ .weight = w_nt.tensor } }, .{ .residual_add = .{ .residual = res_bg.tensor } }, ref_nt_res_bg.tensor);
-        _ = try nax_bf16.dispatch.encode(ctx.dev, &ctx.pipelines, &enc, .matmul_bm64, x_bg.tensor, .{ .dense_bf16_nt = .{ .weight = w_nt.tensor } }, .{ .bias_add = .{ .bias = bias.tensor } }, ref_nt_bias_bg.tensor);
-        _ = try nax_bf16.dispatch.encode(ctx.dev, &ctx.pipelines, &enc, .matmul_bm64, x_bg.tensor, .{ .mlx_q4_g64 = .{ .qweight = q4_c.tensor, .scales = q4_s.tensor, .biases = q4_b.tensor } }, .{ .residual_add = .{ .residual = res_bg.tensor } }, ref_q4_res_bg.tensor);
-        _ = try nax_bf16.dispatch.encode(ctx.dev, &ctx.pipelines, &enc, .narrow_bm16, x_sm.tensor, .{ .mlx_q4_g64 = .{ .qweight = q4_c.tensor, .scales = q4_s.tensor, .biases = q4_b.tensor } }, .silu, ref_q4_silu_sm.tensor);
-        _ = try nax_bf16.dispatch.encode(ctx.dev, &ctx.pipelines, &enc, .matmul_bm64, x_bg.tensor, .{ .mlx_q4_g64 = .{ .qweight = q4_c.tensor, .scales = q4_s.tensor, .biases = q4_b.tensor } }, .silu, ref_q4_silu_bg.tensor);
+        _ = try nax_bf16_host.encode(ctx.dev, &ctx.pipelines, &enc, .narrow_bm16, x_sm.tensor, .{ .dense_bf16_nt = .{ .weight = w_nt.tensor } }, .{ .residual_add = .{ .residual = res_sm.tensor } }, ref_nt_res_sm.tensor);
+        _ = try nax_bf16_host.encode(ctx.dev, &ctx.pipelines, &enc, .matmul_bm64, x_bg.tensor, .{ .dense_bf16_nt = .{ .weight = w_nt.tensor } }, .{ .residual_add = .{ .residual = res_bg.tensor } }, ref_nt_res_bg.tensor);
+        _ = try nax_bf16_host.encode(ctx.dev, &ctx.pipelines, &enc, .matmul_bm64, x_bg.tensor, .{ .dense_bf16_nt = .{ .weight = w_nt.tensor } }, .{ .bias_add = .{ .bias = bias.tensor } }, ref_nt_bias_bg.tensor);
+        _ = try nax_bf16_host.encode(ctx.dev, &ctx.pipelines, &enc, .matmul_bm64, x_bg.tensor, .{ .mlx_q4_g64 = .{ .qweight = q4_c.tensor, .scales = q4_s.tensor, .biases = q4_b.tensor } }, .{ .residual_add = .{ .residual = res_bg.tensor } }, ref_q4_res_bg.tensor);
+        _ = try nax_bf16_host.encode(ctx.dev, &ctx.pipelines, &enc, .narrow_bm16, x_sm.tensor, .{ .mlx_q4_g64 = .{ .qweight = q4_c.tensor, .scales = q4_s.tensor, .biases = q4_b.tensor } }, .silu, ref_q4_silu_sm.tensor);
+        _ = try nax_bf16_host.encode(ctx.dev, &ctx.pipelines, &enc, .matmul_bm64, x_bg.tensor, .{ .mlx_q4_g64 = .{ .qweight = q4_c.tensor, .scales = q4_s.tensor, .biases = q4_b.tensor } }, .silu, ref_q4_silu_bg.tensor);
 
-        _ = try nax_int8.dispatch.encode(ctx.dev, &ctx.pipelines, &enc, .{ .int8_b256f = .{ .q = x_i8.tensor, .scales = x_i8_s.tensor } }, .{ .b256f = .{ .qweight = w_i8_q.tensor, .scales = w_i8_s.tensor } }, .none, ref_i8_b256f.tensor);
-        _ = try nax_int8.dispatch.encode(ctx.dev, &ctx.pipelines, &enc, .{ .int8_b256f = .{ .q = x_i8.tensor, .scales = x_i8_s.tensor } }, .{ .b256f = .{ .qweight = w_i8_q.tensor, .scales = w_i8_s.tensor } }, .{ .bias_add = .{ .bias = bias.tensor } }, ref_i8_bias.tensor);
-        _ = try nax_int8.dispatch.encode(ctx.dev, &ctx.pipelines, &enc, .{ .bf16 = .{ .data = x_sm.tensor } }, .{ .w8a16_b256f = .{ .qweight = w_i8_q.tensor, .scales = w_i8_s.tensor } }, .none, ref_w8a16.tensor);
-        _ = try nax_int8.dispatch.encode(ctx.dev, &ctx.pipelines, &enc, .{ .int8_b256f = .{ .q = x_i8.tensor, .scales = x_i8_s.tensor } }, .{ .hint4l_g16_h256 = .{ .packed_nibbles = w_h4_p.tensor, .mscales = w_h4_m.tensor, .scales = w_i8_s.tensor } }, .none, ref_h4_gemm.tensor);
-        _ = try nax_int8.dispatch.encode(ctx.dev, &ctx.pipelines, &enc, .{ .int8_b256f = .{ .q = x_i8.tensor, .scales = x_i8_s.tensor } }, .{ .hint4l_g16_h256 = .{ .packed_nibbles = w_h4_p.tensor, .mscales = w_h4_m.tensor, .scales = w_i8_s.tensor } }, .{ .residual_add = .{ .residual = res_bg.tensor } }, ref_h4_res_gemm.tensor);
-        _ = try nax_int8.dispatch.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, .{ .data = x_sm.tensor }, .{ .hint4l_g16_h256 = .{ .packed_nibbles = w_h4_p.tensor, .mscales = w_h4_m.tensor, .scales = w_i8_s.tensor } }, .none, ref_h4_gemv.tensor);
-        _ = try nax_int8.dispatch.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, .{ .data = x_sm.tensor }, .{ .hint4l_g16_h256 = .{ .packed_nibbles = w_h4_p.tensor, .mscales = w_h4_m.tensor, .scales = w_i8_s.tensor } }, .{ .residual_add = .{ .residual = res_sm.tensor } }, ref_h4_res_gemv.tensor);
+        _ = try nax_int8_host.encode(ctx.dev, &ctx.pipelines, &enc, .{ .int8_b256f = .{ .q = x_i8.tensor, .scales = x_i8_s.tensor } }, .{ .b256f = .{ .qweight = w_i8_q.tensor, .scales = w_i8_s.tensor } }, .none, ref_i8_b256f.tensor);
+        _ = try nax_int8_host.encode(ctx.dev, &ctx.pipelines, &enc, .{ .int8_b256f = .{ .q = x_i8.tensor, .scales = x_i8_s.tensor } }, .{ .b256f = .{ .qweight = w_i8_q.tensor, .scales = w_i8_s.tensor } }, .{ .bias_add = .{ .bias = bias.tensor } }, ref_i8_bias.tensor);
+        _ = try nax_int8_host.encode(ctx.dev, &ctx.pipelines, &enc, .{ .bf16 = .{ .data = x_sm.tensor } }, .{ .w8a16_b256f = .{ .qweight = w_i8_q.tensor, .scales = w_i8_s.tensor } }, .none, ref_w8a16.tensor);
+        _ = try nax_int8_host.encode(ctx.dev, &ctx.pipelines, &enc, .{ .int8_b256f = .{ .q = x_i8.tensor, .scales = x_i8_s.tensor } }, .{ .hint4l_g16_h256 = .{ .packed_nibbles = w_h4_p.tensor, .mscales = w_h4_m.tensor, .scales = w_i8_s.tensor } }, .none, ref_h4_gemm.tensor);
+        _ = try nax_int8_host.encode(ctx.dev, &ctx.pipelines, &enc, .{ .int8_b256f = .{ .q = x_i8.tensor, .scales = x_i8_s.tensor } }, .{ .hint4l_g16_h256 = .{ .packed_nibbles = w_h4_p.tensor, .mscales = w_h4_m.tensor, .scales = w_i8_s.tensor } }, .{ .residual_add = .{ .residual = res_bg.tensor } }, ref_h4_res_gemm.tensor);
+        _ = try nax_int8_host.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, .{ .data = x_sm.tensor }, .{ .hint4l_g16_h256 = .{ .packed_nibbles = w_h4_p.tensor, .mscales = w_h4_m.tensor, .scales = w_i8_s.tensor } }, .none, ref_h4_gemv.tensor);
+        _ = try nax_int8_host.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, .{ .data = x_sm.tensor }, .{ .hint4l_g16_h256 = .{ .packed_nibbles = w_h4_p.tensor, .mscales = w_h4_m.tensor, .scales = w_i8_s.tensor } }, .{ .residual_add = .{ .residual = res_sm.tensor } }, ref_h4_res_gemv.tensor);
         enc.end();
         _ = try cb.commitAndWait();
     }

@@ -218,11 +218,8 @@ pub fn main(init: std.process.Init) !void {
                 &.{};
             var rset = qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, embedded_recipes, backend_res.engine_package_dir, backend_res.effective_project_dir, &conflict, &load_detail, &stderr_writer.interface) catch |err| {
                 stderr_writer.interface.flush() catch {};
-                if (load_detail) |detail| {
-                    std.debug.print("qsrv: failed to load serving recipes ({s}): {s}\n", .{ @errorName(err), detail });
-                } else {
-                    std.debug.print("qsrv: failed to load serving recipes ({s})\n", .{@errorName(err)});
-                }
+                var err_buf: [1024]u8 = undefined;
+                std.debug.print("{s}\n", .{qs.recipes.formatRecipeLoadFailure(&err_buf, err, load_detail)});
                 std.process.exit(1);
             };
             stderr_writer.interface.flush() catch {};
@@ -264,6 +261,8 @@ pub fn main(init: std.process.Init) !void {
                     .model_arg = if (show_args.model_set) show_args.model_dir else null,
                     .recipe_weight = resolved.weight,
                     .recipe_weight_candidates = resolved.weight_candidates,
+                    .recipe_tokenizer = resolved.tokenizer,
+                    .require_tokenizer = false,
                     .memory_budget_bytes = resolved.memoryBudgetBytes(),
                     .memory_budget_hint = resolved.memoryBudgetHint(),
                     .recipe_label = leafRecipeLabel(&resolved),
@@ -545,11 +544,8 @@ pub fn main(init: std.process.Init) !void {
                 &.{};
             var rset = qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, embedded_recipes, backend_res.engine_package_dir, backend_res.effective_project_dir, &conflict, &load_detail, &stderr_writer.interface) catch |err| {
                 stderr_writer.interface.flush() catch {};
-                if (load_detail) |detail| {
-                    std.debug.print("qsrv: failed to load serving recipes ({s}): {s}\n", .{ @errorName(err), detail });
-                } else {
-                    std.debug.print("qsrv: failed to load serving recipes ({s})\n", .{@errorName(err)});
-                }
+                var err_buf: [1024]u8 = undefined;
+                std.debug.print("{s}\n", .{qs.recipes.formatRecipeLoadFailure(&err_buf, err, load_detail)});
                 std.process.exit(1);
             };
             stderr_writer.interface.flush() catch {};
@@ -616,6 +612,12 @@ pub fn main(init: std.process.Init) !void {
                         std.process.exit(1);
                     };
                     try stderr_writer.interface.flush();
+                } else if (resolved.tokenizer) |tok_name| {
+                    std.debug.print(
+                        "qsrv: recipe sets serve.tokenizer ('{s}'), but engine '{s}' does not declare an options schema with 'tokenizer_dir' (update the engine or omit serve.tokenizer)\n",
+                        .{ tok_name, lib_p },
+                    );
+                    std.process.exit(1);
                 }
             }
             const t_after_options = diag_clock.nowNs(io);
@@ -627,6 +629,7 @@ pub fn main(init: std.process.Init) !void {
                 .model_arg = if (parsed.model_set) parsed.model_dir else null,
                 .recipe_weight = resolved.weight,
                 .recipe_weight_candidates = resolved.weight_candidates,
+                .recipe_tokenizer = resolved.tokenizer,
                 .memory_budget_bytes = resolved.memoryBudgetBytes(),
                 .memory_budget_hint = resolved.memoryBudgetHint(),
                 .recipe_label = leafRecipeLabel(&resolved),
@@ -686,16 +689,21 @@ pub fn main(init: std.process.Init) !void {
             stderr_writer.interface.flush() catch {};
             const t_after_model = diag_clock.nowNs(io);
 
+            const resolved_tokenizer_dir = model_res.effectiveTokenizerDir();
+            if (model_res.tokenizer_package_name) |tok_pkg| {
+                std.debug.print("qsrv: tokenizer pack: {s} ({s})\n", .{ tok_pkg, resolved_tokenizer_dir });
+            }
+
             // Load single-owner pure-Zig host tokenizer/template runtime before opening the engine (D7).
-            var qt_tok = qt.Tokenizer.openModelDir(io, gpa, resolved_model_dir) catch |err| {
+            var qt_tok = qt.Tokenizer.openModelDir(io, gpa, resolved_tokenizer_dir) catch |err| {
                 const detail = qt.lastErrorAlloc(gpa) catch "";
                 defer if (detail.len > 0) gpa.free(detail);
-                const msg = qs.tokenizer.formatOpenModelDirErrorAlloc(gpa, resolved_model_dir, err, detail) catch null;
+                const msg = qs.tokenizer.formatOpenModelDirErrorAlloc(gpa, resolved_tokenizer_dir, err, detail) catch null;
                 defer if (msg) |m| gpa.free(m);
                 if (msg) |m| {
                     std.debug.print("{s}\n", .{m});
                 } else {
-                    std.debug.print("qsrv: failed to open tokenizer from '{s}' ({s}): {s}\n", .{ resolved_model_dir, @errorName(err), detail });
+                    std.debug.print("qsrv: failed to open tokenizer from '{s}' ({s}): {s}\n", .{ resolved_tokenizer_dir, @errorName(err), detail });
                 }
                 std.process.exit(1);
             };
@@ -703,7 +711,7 @@ pub fn main(init: std.process.Init) !void {
             const t_after_tok = diag_clock.nowNs(io);
 
             const template_places: qs.tokenizer.ChatTemplates.Places = .{
-                .model_dir = resolved_model_dir,
+                .model_dir = resolved_tokenizer_dir,
                 .engine_dir = backend_res.engine_package_dir,
                 .file = parsed.chat_template_path,
                 .variant = parsed.chat_template_variant,
@@ -726,16 +734,15 @@ pub fn main(init: std.process.Init) !void {
 
             const t_after_tpl = diag_clock.nowNs(io);
 
-            const effective_options_json: []u8 = if (parsed.prompt_logits_dump) |dump_path|
-                qs.recipes.mergeEngineOptionStringAlloc(gpa, resolved.options_json, "prompt_logits_dump", dump_path) catch |err| {
-                    std.debug.print("qsrv: failed to encode --prompt-logits-dump option ({s})\n", .{@errorName(err)});
-                    std.process.exit(1);
-                }
-            else
-                gpa.dupe(u8, resolved.options_json) catch |err| {
-                    std.debug.print("qsrv: out of memory ({s})\n", .{@errorName(err)});
-                    std.process.exit(1);
-                };
+            const effective_options_json: []u8 = qs.recipes.buildEffectiveOptionsJsonAlloc(
+                gpa,
+                resolved.options_json,
+                model_res.tokenizer_dir,
+                parsed.prompt_logits_dump,
+            ) catch |err| {
+                std.debug.print("qsrv: failed to encode engine options ({s})\n", .{@errorName(err)});
+                std.process.exit(1);
+            };
             defer gpa.free(effective_options_json);
 
             const effective_max_concurrent: u32 = if (parsed.prompt_logits_dump) |dump_path| blk_mc: {

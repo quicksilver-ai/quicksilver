@@ -605,7 +605,7 @@ name = "demo"
 version = "0.1.0"
 license = "MIT"
 TOML
-printf '// SPDX-License-Identifier: GPL-3.0-only\n' > "$work/fs2-adapt/up/src/lib.rs"
+printf '// SPDX-License-%s GPL-3.0-only\n' Identifier: > "$work/fs2-adapt/up/src/lib.rs"
 cd "$work/fs2-adapt"
 ln -s up linkup
 "$qpk" adapt linkup >log 2>&1

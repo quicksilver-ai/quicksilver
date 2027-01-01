@@ -375,8 +375,8 @@ const rows = [_]Row{
     .{
         .names = &.{"BuildApprovalRequired"},
         .what = "a package wants to run a build command that you have not approved",
-        .next = &.{.{ .id = .approve, .args = &.{"<name>"} }},
-        .tip = "but read the command first",
+        .next = &.{.{ .id = .approve }},
+        .tip = "but read the commands first",
     },
     .{
         .names = &.{"InvalidReleaseSignature"},
@@ -559,7 +559,7 @@ const rows = [_]Row{
     .{
         .names = &.{"InvalidPermit"},
         .what = "the record that you approved a build is damaged",
-        .next = &.{.{ .id = .approve, .args = &.{"<name>"} }},
+        .next = &.{.{ .id = .approve }},
     },
     .{
         .names = &.{"NoMatchingBuild"},
@@ -622,6 +622,11 @@ const rows = [_]Row{
         .names = &.{"NotStandalone"},
         .what = "the package needs files outside its own folder, so nobody could install it alone",
         .tip = "move them into the folder, or declare the package that has them",
+    },
+    .{
+        .names = &.{"DependencyNotReady"},
+        .what = "the package needs another one of its repository that nobody could install as it is",
+        .tip = "correct its version, the range or `publish:`, or publish that one first",
     },
     .{
         .names = &.{"ConfirmationRequired"},

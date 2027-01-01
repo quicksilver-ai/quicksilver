@@ -31,7 +31,7 @@ pub const MANIFEST_ROOT_KEYS = [_][]const u8{
 pub const PACKAGE_KEYS = [_][]const u8{
     "name",     "version", "description", "license", "publish",    "standalone",
     "kind",     "header",  "language",    "cli",     "tag_prefix", "citation",
-    "bibtex",
+    "bibtex",   "tags",
 };
 pub const ENTRYPOINT_KEYS = [_][]const u8{ "library", "symbol", "shutdown_symbol", "build", "target", "arch" };
 pub const DEP_KEYS = [_][]const u8{
@@ -175,6 +175,27 @@ pub fn envIdent(a: Allocator, name: []const u8) Allocator.Error![]u8 {
 fn sameEnvIdent(x: []const u8, y: []const u8) bool {
     if (x.len != y.len) return false;
     for (x, y) |cx, cy| if (envIdentByte(cx) != envIdentByte(cy)) return false;
+    return true;
+}
+
+/// Most `package.tags` entries that a manifest may have. The registry at qsrv.ai checks the same
+/// rule, so the numbers here and there must agree.
+pub const MAX_PACKAGE_TAGS: usize = 10;
+/// Most characters in one `package.tags` entry.
+pub const MAX_PACKAGE_TAG_LEN: usize = 24;
+/// The `package.tags` rule as the error message says it.
+pub const PACKAGE_TAG_RULES = std.fmt.comptimePrint(
+    "allowed: at most {d} tags, each 1..{d} characters of [a-z0-9-] that starts with a letter or digit, no duplicates",
+    .{ MAX_PACKAGE_TAGS, MAX_PACKAGE_TAG_LEN },
+);
+
+/// True if `tag` is one valid `package.tags` entry: 1..`MAX_PACKAGE_TAG_LEN` characters of
+/// `[a-z0-9-]` that starts with a letter or digit. The count and duplicates are checked by the parser.
+pub fn isValidPackageTag(tag: []const u8) bool {
+    if (tag.len == 0 or tag.len > MAX_PACKAGE_TAG_LEN or tag[0] == '-') return false;
+    for (tag) |c| {
+        if (!(std.ascii.isLower(c) or std.ascii.isDigit(c) or c == '-')) return false;
+    }
     return true;
 }
 
@@ -1039,8 +1060,10 @@ pub fn resolveDepEntrypointPtrWithSource(
 
 /// Single owner for build-command resolution across `qpk install` and `qpk build` / `qpk run build` (#1274):
 /// - `.install`: preserves canonical `#786` consumer/package entrypoint precedence, resolving
-///   each `BuildSpec` for `target_os`, and never executes a third-party package's `scripts.build`
-///   or implicit `build.zig`.
+///   each `BuildSpec` for `target_os`. Without an entrypoint and a `build:` of the consumer, a package
+///   that brings commands (`bin:`) is built with its `scripts.build` (#2380). It never runs another
+///   script, the `scripts.build` of a package without commands, or an implicit `build.zig`.
+///   A dependency with `source_only` wants the files as they are, so only its own `build:` counts.
 /// - `.local`: `entrypoints.<ep>.build` -> `entrypoints.default.build` -> `scripts.build` ->
 ///   implicit `["zig", "build"]` when `has_build_zig` is true.
 pub fn resolveBuildCommand(input: BuildResolveInput) ?BuildCommandView {
@@ -1050,8 +1073,14 @@ pub fn resolveBuildCommand(input: BuildResolveInput) ?BuildCommandView {
                 if (dep.build_cmd) |*bc| bc.resolveForOs(input.target_os) else null
             else
                 null;
-            const resolved = resolveDepEntrypointPtrWithSource(input.dep, input.pkg, input.endpoint) orelse
-                return dep_cmd;
+            const only_source = if (input.dep) |dep| dep.source_only else false;
+            const pkg_opt = if (only_source) null else input.pkg;
+            const resolved = resolveDepEntrypointPtrWithSource(input.dep, pkg_opt, input.endpoint) orelse {
+                if (dep_cmd != null) return dep_cmd;
+                const pkg = pkg_opt orelse return null;
+                if (pkg.bin.count() == 0 or pkg.entrypoints.count() > 0) return null;
+                return if (pkg.build_script) |*bs| bs.resolveForOs(input.target_os) else null;
+            };
             const ep_cmd: ?BuildCommandView = if (resolved.spec.build) |*b| b.resolveForOs(input.target_os) else null;
             return switch (resolved.source) {
                 .consumer_specific, .package_specific, .consumer_default => ep_cmd orelse dep_cmd,
@@ -1983,6 +2012,9 @@ pub const Manifest = struct {
     license: ?[]u8 = null,
     citation: ?[]u8 = null,
     bibtex: ?[]u8 = null,
+    /// `package.tags`, in the order written. Only for search on the registry: qpk checks them
+    /// and writes them back, and they change nothing else.
+    package_tags: std.ArrayListUnmanaged([]u8) = .empty,
     license_policy: ?license.LicensePolicy = null,
     security_policy: ?SecurityPolicy = null,
     endpoints: std.ArrayListUnmanaged([]u8) = .empty,
@@ -2015,6 +2047,8 @@ pub const Manifest = struct {
         if (self.license) |l| a.free(l);
         if (self.citation) |c| a.free(c);
         if (self.bibtex) |b| a.free(b);
+        for (self.package_tags.items) |t| a.free(t);
+        self.package_tags.deinit(a);
         if (self.license_policy) |*lp| lp.deinit(a);
         if (self.security_policy) |*sp| sp.deinit(a);
         for (self.endpoints.items) |ep| a.free(ep);
@@ -2219,6 +2253,29 @@ pub const Manifest = struct {
             }
             if (pm.getOptionalString("cli", where) catch return error.InvalidManifest) |cli| {
                 m.package_cli = try allocator.dupe(u8, cli);
+            }
+            if (pm.getOptionalList("tags", where) catch return error.InvalidManifest) |tag_items| {
+                notePlace(where, pm, "tags", VALUE_NOT_ALLOWED);
+                if (tag_items.len > MAX_PACKAGE_TAGS) {
+                    std.debug.print("qpk: package.tags has {d} tags ({s})\n", .{ tag_items.len, PACKAGE_TAG_RULES });
+                    return error.InvalidManifest;
+                }
+                for (tag_items) |item| {
+                    const tag = item.asString("tags", where) catch return error.InvalidManifest;
+                    if (!isValidPackageTag(tag)) {
+                        std.debug.print("qpk: invalid package.tags entry '{f}' ({s})\n", .{ ScreenText{ .text = tag }, PACKAGE_TAG_RULES });
+                        return error.InvalidManifest;
+                    }
+                    for (m.package_tags.items) |seen| {
+                        if (std.mem.eql(u8, seen, tag)) {
+                            std.debug.print("qpk: duplicate package.tags entry '{f}' ({s})\n", .{ ScreenText{ .text = tag }, PACKAGE_TAG_RULES });
+                            return error.InvalidManifest;
+                        }
+                    }
+                    const dup_tag = try allocator.dupe(u8, tag);
+                    errdefer allocator.free(dup_tag);
+                    try m.package_tags.append(allocator, dup_tag);
+                }
             }
             break :blk_pm pm;
         } else root_map;
@@ -2446,6 +2503,14 @@ pub const Manifest = struct {
                 try w.print("  {s}: ", .{field[0]});
                 try qsyaml.writeScalar(w, value);
                 try w.writeByte('\n');
+            }
+            if (self.package_tags.items.len > 0) {
+                try w.writeAll("  tags: [");
+                for (self.package_tags.items, 0..) |tag, i| {
+                    if (i > 0) try w.writeAll(", ");
+                    try qsyaml.writeFlowScalar(w, tag);
+                }
+                try w.writeAll("]\n");
             }
             if (!self.publishable) try w.writeAll("  publish: false\n");
             if (!self.standalone) try w.writeAll("  standalone: false\n");
@@ -3146,7 +3211,7 @@ fn isBackendFilesSection(section: []const u8) bool {
     return false;
 }
 
-/// The one list of the sections in `scripts/qpk-paths.tsv`. The build of qpk refuses a table with
+/// The one list of the sections in `packages/quickpack/qpk-paths.tsv`. The build of qpk refuses a table with
 /// any other section; the shell scripts read only the sections that they use.
 pub fn isKnownQpkPathsSection(section: []const u8) bool {
     if (isBackendFilesSection(section)) return true;
@@ -3203,7 +3268,7 @@ fn validateQpkPathsSectionCount(raw: []const u8, section: []const u8) ?usize {
     return count;
 }
 
-/// Validates one section of `scripts/qpk-paths.tsv` (`section<TAB>path` rows):
+/// Validates one section of `packages/quickpack/qpk-paths.tsv` (`section<TAB>path` rows):
 /// rejects malformed lines, unknown sections, unsafe paths, unsorted/duplicate entries,
 /// strictly nested entries, `packages/quickpack` inside backend `*_files` sections, and empty sections.
 pub fn validateQpkPathsSection(raw: []const u8, section: []const u8) error{InvalidQpkPaths}!usize {
@@ -3213,11 +3278,11 @@ pub fn validateQpkPathsSection(raw: []const u8, section: []const u8) error{Inval
 fn parseQpkPathsSectionComptime(comptime raw: []const u8, comptime section: []const u8) [
     blk: {
         @setEvalBranchQuota(1_000_000);
-        break :blk validateQpkPathsSectionCount(raw, section) orelse @compileError("invalid scripts/qpk-paths.tsv section: " ++ section);
+        break :blk validateQpkPathsSectionCount(raw, section) orelse @compileError("invalid packages/quickpack/qpk-paths.tsv section: " ++ section);
     }
 ][]const u8 {
     @setEvalBranchQuota(1_000_000);
-    const n = validateQpkPathsSectionCount(raw, section) orelse @compileError("invalid scripts/qpk-paths.tsv section: " ++ section);
+    const n = validateQpkPathsSectionCount(raw, section) orelse @compileError("invalid packages/quickpack/qpk-paths.tsv section: " ++ section);
     var out: [n][]const u8 = undefined;
     var idx: usize = 0;
     var it = std.mem.splitScalar(u8, raw, '\n');
@@ -3232,7 +3297,9 @@ fn parseQpkPathsSectionComptime(comptime raw: []const u8, comptime section: []co
     return out;
 }
 
-pub const QPK_PATHS_FILE = "scripts/qpk-paths.tsv";
+pub const QPK_PATHS_FILE = "packages/quickpack/qpk-paths.tsv";
+/// The places of this table in the commits of the repository, the current one first. Commits up to qpk 0.7.2 have it in `scripts/`.
+pub const QPK_PATHS_PLACES = [_][]const u8{ QPK_PATHS_FILE, "scripts/qpk-paths.tsv" };
 
 pub fn freePathList(a: Allocator, paths: [][]u8) void {
     for (paths) |p| a.free(p);
@@ -3307,7 +3374,7 @@ test "error-path: sectionPathsAlloc" {
 /// Minimal repository file subsets required to build each modular backend plugin from source
 /// (`zig build quick<backend> -Doptimize=ReleaseFast`) without importing unrelated packages
 /// or the root `quickpack.yaml`.
-/// Single owner: `scripts/qpk-paths.tsv` (generated by
+/// Single owner: `packages/quickpack/qpk-paths.tsv` (generated by
 /// `zig build qpk-paths-gen -Dtarget=aarch64-macos -Dprecompile-metal=true -Doptimize=ReleaseFast`).
 pub const metal_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "metal_files");
 pub const cuda_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "cuda_files");
@@ -5751,6 +5818,73 @@ test "an error in a manifest names the line and the key (#2090)" {
     }
 }
 
+test "package.tags: a valid list is kept; a list that breaks the rule is refused at the key" {
+    const a = std.testing.allocator;
+    const head = "package:\n  name: demo\n";
+    const ten = "  tags: [t1, t2, t3, t4, t5, t6, t7, t8, t9, t10]\n";
+    const len25 = "abcdefghij-klmnopqrst-123";
+    comptime std.debug.assert(len25.len == MAX_PACKAGE_TAG_LEN + 1);
+    const max_len = len25[0..MAX_PACKAGE_TAG_LEN];
+
+    for ([_]struct { []const u8, []const []const u8 }{
+        .{ head ++ "  tags: [llm, text-gen, 3d, \"123\", x]\n", &.{ "llm", "text-gen", "3d", "123", "x" } },
+        .{ head ++ "  tags:\n    - cuda\n    - metal\n", &.{ "cuda", "metal" } },
+        .{ head ++ ten, &.{ "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10" } },
+        .{ head ++ "  tags: [" ++ max_len ++ "]\n", &.{max_len} },
+        .{ head, &.{} },
+    }) |case| {
+        errdefer std.debug.print("manifest:\n{s}", .{case[0]});
+        var m = try Manifest.parseFromYaml(a, case[0]);
+        defer m.deinit();
+        try std.testing.expectEqual(case[1].len, m.package_tags.items.len);
+        for (case[1], m.package_tags.items) |want, got| try std.testing.expectEqualStrings(want, got);
+        // The tags change nothing that a lock covers.
+        var untagged = try Manifest.parseFromYaml(a, head);
+        defer untagged.deinit();
+        const covered = try m.serializeForFingerprint(a, true);
+        defer a.free(covered);
+        const covered_untagged = try untagged.serializeForFingerprint(a, true);
+        defer a.free(covered_untagged);
+        try std.testing.expectEqualStrings(covered_untagged, covered);
+        // A command that rewrites the file keeps them.
+        const file = try m.fileTextAlloc(a);
+        defer a.free(file);
+        var back = try Manifest.parseFromYaml(a, file);
+        defer back.deinit();
+        try std.testing.expectEqual(case[1].len, back.package_tags.items.len);
+        for (case[1], back.package_tags.items) |want, got| try std.testing.expectEqualStrings(want, got);
+    }
+
+    const at_tags = ": line 3, key 'tags': this value is not allowed";
+    for ([_][2][]const u8{
+        .{ head ++ "  tags: [t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11]\n", at_tags },
+        .{ head ++ "  tags: [llm, LLM]\n", at_tags },
+        .{ head ++ "  tags: [Llm]\n", at_tags },
+        .{ head ++ "  tags: [" ++ len25 ++ "]\n", at_tags },
+        .{ head ++ "  tags: [\"-llm\"]\n", at_tags },
+        .{ head ++ "  tags:\n    - -llm\n", at_tags },
+        .{ head ++ "  tags: [\"\"]\n", at_tags },
+        .{ head ++ "  tags: [text_gen]\n", at_tags },
+        .{ head ++ "  tags: [\"text gen\"]\n", at_tags },
+        .{ head ++ "  tags: [llm, cuda, llm]\n", at_tags },
+        .{ head ++ "  tags: [llm, 7]\n", ": line 3, key 'tags': typed plain scalar must be quoted in string field" },
+        .{ head ++ "  tags: [[llm]]\n", ": line 3, key 'tags': expected string scalar" },
+        .{ head ++ "  tags: [{llm: x}]\n", ": line 3, key 'tags': expected string scalar" },
+        .{ head ++ "  tags: llm\n", ": line 3, key 'tags': expected sequence" },
+        // Only under `package:`.
+        .{ "tags: [llm]\n", ": line 1, key 'tags': unknown key" },
+    }) |case| {
+        errdefer std.debug.print("manifest:\n{s}", .{case[0]});
+        var where: qsyaml.Diagnostic = .{};
+        if (Manifest.parseFromYamlAt(a, case[0], &where)) |m| {
+            var got = m;
+            got.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectEqual(error.InvalidManifest, err);
+        try std.testing.expectFmt(case[1], "{f}", .{ManifestPlace{ .at = &where }});
+    }
+}
+
 test "a lock entry whose fields do not belong together is refused (#2077)" {
     const a = std.testing.allocator;
     const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -6432,6 +6566,9 @@ test "error-path: Manifest.parseFromYaml, Manifest.parseFromYamlAt, Manifest.par
             defer again.deinit();
             var plain = try Manifest.parseFromYamlAt(a, "package:\n  name: app\nlibs:\n  dep: github:acme/dep\n", &where);
             defer plain.deinit();
+            var tagged = try Manifest.parseFromYaml(a, "package:\n  name: app\n  tags: [llm, cuda, text-gen]\n");
+            defer tagged.deinit();
+            try std.testing.expectEqual(@as(usize, 3), tagged.package_tags.items.len);
 
             // One dependency for each way to name a source.
             var all = try Manifest.parseFromYaml(a,
@@ -6530,6 +6667,7 @@ test "error-path: Manifest.serialize, Manifest.serializeForFingerprint, Manifest
         \\  cli: oom
         \\  citation: "OOM Authors (2026). OOM App."
         \\  bibtex: "@software{oom_app, title={OOM App}}"
+        \\  tags: [llm, "123", text-gen]
         \\  publish: false
         \\  standalone: false
         \\endpoints: [metal, cuda]
@@ -6557,6 +6695,8 @@ test "error-path: Manifest.serialize, Manifest.serializeForFingerprint, Manifest
     var back = try Manifest.parseFromYaml(gpa, file);
     defer back.deinit();
     try std.testing.expect(!back.publishable and !back.standalone and back.package_kind.? == .lib);
+    try std.testing.expectEqual(@as(usize, 3), back.package_tags.items.len);
+    for ([_][]const u8{ "llm", "123", "text-gen" }, back.package_tags.items) |want, got| try std.testing.expectEqualStrings(want, got);
     try std.testing.expectEqual(@as(usize, 2), back.endpoints.items.len);
     try std.testing.expectEqualStrings("Dep Authors (2026). Dep Lib.", back.deps.items[0].citation.?);
     try std.testing.expectEqualStrings("@misc{dep2026, title={Dep Lib}}", back.deps.items[0].bibtex.?);

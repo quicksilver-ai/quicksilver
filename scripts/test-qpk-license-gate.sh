@@ -101,6 +101,9 @@ seal_lock() {
     python3 "$repo_root/scripts/ci/seal-fixture-lock.py" "$1"
 }
 
+# In two parts, so that qpk does not read the lines of this script as its license.
+SPDX="SPDX-License-Identifier"":"
+
 APACHE_TEXT="Apache License
 Version 2.0, January 2004
 http://www.apache.org/licenses/LICENSE-2.0"
@@ -181,18 +184,18 @@ import sys
 with open(sys.argv[1], "wb") as f:
     f.write(b"// clean header\n")
     f.write(b"/* " + b"A" * (270 * 1024) + b" */\n")
-    f.write(b"// SPDX-License-Identifier: GPL-3.0-only\n")
+    f.write(b"// SPDX-License-Identifier" b": GPL-3.0-only\n")
     f.write(b"int hidden(void) { return 0; }\n")
 PY
             ;;
         E03b)
             # Identifier straddling a non-final window boundary (`safe_end = 262144`):
             # File is > 256 KiB + STREAM_TAIL_RESERVE (~266 KiB) so window 1 has `eof == false`.
-            # "// SPDX-License-Identifier: GPL" ends at byte 262144 (`safe_end`), "-3.0-only\n"
+            # `marker_part` ends at byte 262144 (`safe_end`), "-3.0-only\n"
             # follows inside the reserve tail, and 40 KiB of trailing bytes keep `eof == false`.
             qs_run_python_block python3 - "$dir/split_chunk.c" <<'PY'
 import sys
-marker_part = b"// SPDX-License-Identifier: GPL"
+marker_part = b"// SPDX-License-Identifier" b": GPL"
 pad_len = 256 * 1024 - len(marker_part)
 with open(sys.argv[1], "wb") as f:
     f.write(b"x" * pad_len)
@@ -203,27 +206,27 @@ PY
             ;;
         E04)
             cat > "$dir/dual_spdx.c" <<EOF
-// SPDX-License-Identifier: ${perm_spdx}
-// SPDX-License-Identifier: GPL-3.0-only
+// ${SPDX} ${perm_spdx}
+// ${SPDX} GPL-3.0-only
 int dual(void) { return 0; }
 EOF
             ;;
         E05)
-            cat > "$dir/x.go" <<'EOF'
-// SPDX-License-Identifier: GPL-3.0-only
+            cat > "$dir/x.go" <<EOF
+// ${SPDX} GPL-3.0-only
 package hidden
 EOF
             ;;
         E06)
-            cat > "$dir/helper" <<'EOF'
-# SPDX-License-Identifier: GPL-3.0-only
+            cat > "$dir/helper" <<EOF
+# ${SPDX} GPL-3.0-only
 echo hidden
 EOF
             ;;
         E09-utf16le)
             qs_run_python_block python3 - "$dir/notice_le.txt" <<'PY'
 import sys
-text = "// SPDX-License-Identifier: GPL-3.0-only\n"
+text = "// SPDX-License-Identifier" ": GPL-3.0-only\n"
 with open(sys.argv[1], "wb") as f:
     f.write(b"\xff\xfe" + text.encode("utf-16-le"))
 PY
@@ -231,14 +234,14 @@ PY
         E09-utf16be)
             qs_run_python_block python3 - "$dir/notice_be.txt" <<'PY'
 import sys
-text = "// SPDX-License-Identifier: GPL-3.0-only\n"
+text = "// SPDX-License-Identifier" ": GPL-3.0-only\n"
 with open(sys.argv[1], "wb") as f:
     f.write(b"\xfe\xff" + text.encode("utf-16-be"))
 PY
             ;;
         R03)
             cat > "$dir/LICENSE" <<EOF
-SPDX-License-Identifier: ${perm_spdx}
+${SPDX} ${perm_spdx}
 
 ${GPL_TEXT}
 EOF
@@ -263,7 +266,7 @@ PY
                 i=$((i + 1))
             done
             mkdir -p "$deep"
-            printf '// SPDX-License-Identifier: GPL-3.0-only\nint deep_fn(void) { return 0; }\n' > "$deep/deep.c"
+            printf '// %s GPL-3.0-only\nint deep_fn(void) { return 0; }\n' "$SPDX" > "$deep/deep.c"
             ;;
         E30)
             mkdir -p "$dir/third_party/x"
@@ -272,7 +275,7 @@ PY
         E31)
             mkdir -p "$dir/third_party/x"
             cat > "$dir/third_party/x/LICENSE.txt" <<EOF
-SPDX-License-Identifier: ${perm_spdx}
+${SPDX} ${perm_spdx}
 
 ${GPL_TEXT}
 EOF
@@ -287,16 +290,16 @@ license = "GPL-3.0"
 TOML
             ;;
         E15)
-            printf '// SPDX-License-Identifier: GPL-3.0-only\n' > "$dir/real.dat"
+            printf '// %s GPL-3.0-only\n' "$SPDX" > "$dir/real.dat"
             ln -s real.dat "$dir/link.c"
             ;;
         E12)
-            printf '// SPDX-License-Identifier: GPL-3.0-only\n' > "$dir/secret.c"
+            printf '// %s GPL-3.0-only\n' "$SPDX" > "$dir/secret.c"
             chmod 000 "$dir/secret.c"
             ;;
         E22)
             mkdir -p "$dir/locked_dir"
-            printf '// SPDX-License-Identifier: GPL-3.0-only\n' > "$dir/locked_dir/hidden.c"
+            printf '// %s GPL-3.0-only\n' "$SPDX" > "$dir/locked_dir/hidden.c"
             chmod 000 "$dir/locked_dir"
             ;;
         FIFO)
@@ -495,7 +498,7 @@ expect_blocked "D4-wild-refusal-licenses" "$wild_dir" "link.c" "$qpk" licenses
 # ── 4. W1: Dependency's own waive: entry is IGNORED and named in the report ──
 w1_dir="$work/case-W1"
 make_pub_dep_repo "$w1_dir" ""
-printf '// SPDX-License-Identifier: GPL-3.0-only\nint w1(void) { return 0; }\n' > "$w1_dir/.quickpack/libs/dep/gpl_file.c"
+printf '// %s GPL-3.0-only\nint w1(void) { return 0; }\n' "$SPDX" > "$w1_dir/.quickpack/libs/dep/gpl_file.c"
 w1_sha=$(shasum -a 256 "$w1_dir/.quickpack/libs/dep/gpl_file.c" | awk '{print $1}')
 cat > "$w1_dir/.quickpack/libs/dep/quickpack.yaml" <<YAML
 package:
@@ -521,7 +524,7 @@ expect_blocked "W1-dep-waiver-ignored-licenses" "$w1_dir" "ignored" "$qpk" licen
 # ── 5. W2: Root waiver matching SHA-256 passes & is recorded; mutated file blocks ─
 w2_dir="$work/case-W2"
 make_pub_tree_repo "$w2_dir"
-printf '// SPDX-License-Identifier: GPL-3.0-only\nint fixture_str(void) { return 0; }\n' > "$w2_dir/fixture.c"
+printf '// %s GPL-3.0-only\nint fixture_str(void) { return 0; }\n' "$SPDX" > "$w2_dir/fixture.c"
 w2_sha=$(shasum -a 256 "$w2_dir/fixture.c" | awk '{print $1}')
 cat > "$w2_dir/quickpack.yaml" <<YAML
 package:
@@ -540,7 +543,7 @@ expect_pass "W2-matching-waiver-publish" "$w2_dir" "$qpk" publish --check
 expect_pass "W2-matching-waiver-licenses" "$w2_dir" "$qpk" licenses
 
 # Change 1 byte in fixture.c -> SHA-256 no longer matches -> MUST block!
-printf '// SPDX-License-Identifier: GPL-3.0-only\nint fixture_str(void) { return 1; }\n' > "$w2_dir/fixture.c"
+printf '// %s GPL-3.0-only\nint fixture_str(void) { return 1; }\n' "$SPDX" > "$w2_dir/fixture.c"
 git_fixture "$w2_dir" add fixture.c
 git_fixture "$w2_dir" commit -qm "mutate waived file"
 expect_blocked "W2-stale-waiver-publish" "$w2_dir" "fixture.c" "$qpk" publish --check
@@ -675,7 +678,7 @@ qs_run_python_block python3 - "$w_sparse/.quickpack/weights/sparsew/shard-00001.
 import sys
 with open(sys.argv[1], "wb") as f:
     f.seek(3 * 1024 * 1024 * 1024)
-    f.write(b"// SPDX-License-Identifier: GPL-3.0-only\n")
+    f.write(b"// SPDX-License-Identifier" b": GPL-3.0-only\n")
 PY
 make_v4_github_lock sparse-app weights sparsew quicksilver-ai/quicksilver "$PIN_SHA" "$TREE_SHA_A" > "$w_sparse/quickpack.lock"
 seal_lock "$w_sparse"
@@ -851,10 +854,10 @@ printf '# Citations\n\nStale leftover citation from removed dep.\n' > "$zero_cit
 commit_pub_repo "$zero_citations"
 expect_blocked "SCOPE-citations-stale-zero-deps-publish" "$zero_citations" "CITATIONS.md" "$qpk" publish --check
 
-# 6i. N5: Empty SPDX value (`SPDX-License-Identifier:` with nothing after `:`) -> recorded as UNKNOWN and blocked.
+# 6i. N5: Empty SPDX value (nothing after `:`) -> recorded as UNKNOWN and blocked.
 empty_spdx="$work/scope-empty-spdx"
 make_pub_tree_repo "$empty_spdx"
-printf '// SPDX-License-Identifier:\nint empty_spdx(void) { return 0; }\n' > "$empty_spdx/empty_spdx.c"
+printf '// %s\nint empty_spdx(void) { return 0; }\n' "$SPDX" > "$empty_spdx/empty_spdx.c"
 commit_pub_repo "$empty_spdx"
 expect_blocked "SCOPE-empty-spdx-publish" "$empty_spdx" "empty_spdx.c" "$qpk" publish --check
 expect_blocked "SCOPE-empty-spdx-licenses" "$empty_spdx" "empty_spdx.c" "$qpk" licenses

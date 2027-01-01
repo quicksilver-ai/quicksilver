@@ -469,8 +469,8 @@ YAML
     test ! -e quickpack.lock
     test ! -e .quickpack/libs/fixture
   )
-  reject_device_recipe apple-nax "$root/recipes/metal/apple10.yaml"
-  reject_device_recipe rdna4-gfx1201 "$root/recipes/rdna4/gfx1201.yaml"
+  reject_device_recipe apple-nax "$root/packages/quickserve/recipes/metal/apple10.yaml"
+  reject_device_recipe rdna4-gfx1201 "$root/packages/quickserve/recipes/rdna4/gfx1201.yaml"
 fi
 
 # Endpoint-filtered dependencies: one manifest serves several endpoints.

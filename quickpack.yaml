@@ -18,6 +18,7 @@ licenses:
     - Zlib
     - 0BSD
     - Unlicense
+    - PSF-2.0
   deny:
     - GPL-2.0
     - GPL-3.0

@@ -242,12 +242,6 @@ pub fn parseSpec(
         if (dep.subdir) |old| a.free(old);
         dep.subdir = dup;
     }
-    if (dep.files.items.len == 0) {
-        if (short_names.closureEntryFor(&dep)) |entry| {
-            try dep.files.ensureTotalCapacity(a, entry.closure_files.len);
-            for (entry.closure_files) |rel| dep.files.appendAssumeCapacity(try a.dupe(u8, rel));
-        }
-    }
     return dep;
 }
 
@@ -374,27 +368,23 @@ test "package_arg: owner/name is a package on GitHub" {
     try std.testing.expect(!resolve(null, "./acme/tool").spec.isGithub());
 }
 
-test "package_arg (#1784): every way to name a first-party package takes its neighbours too" {
+test "package_arg (#1291): a first-party package is its own folder, without a list of other paths" {
     const a = std.testing.allocator;
     const repo = "github:quicksilver-ai/quicksilver";
-    const Case = struct { arg: []const u8, subdir: ?[]const u8 = null, want: []const []const u8 = &.{} };
+    const Case = struct { arg: []const u8, subdir: ?[]const u8 = null, want: []const u8 };
     for ([_]Case{
-        .{ .arg = "quickdevice", .want = &manifest.quickdevice_files },
-        .{ .arg = repo ++ "//packages/quickdevice@main", .want = &manifest.quickdevice_files },
-        .{ .arg = repo ++ "@main", .subdir = "packages/quickdevice", .want = &manifest.quickdevice_files },
-        .{ .arg = "qsrv", .want = &manifest.qsrv_files },
-        .{ .arg = "quickserve", .want = &manifest.qsrv_files },
-        .{ .arg = repo ++ "//packages/quickserve@main", .want = &manifest.qsrv_files },
-        .{ .arg = "quickdevice", .subdir = "packages/fsopen" },
-        .{ .arg = repo ++ "//packages/fsopen@main" },
-        .{ .arg = "github:someone/quicksilver//packages/quickdevice@main" },
-        .{ .arg = "path:../quicksilver//packages/quickdevice" },
+        .{ .arg = "quickdevice", .want = "packages/quickdevice" },
+        .{ .arg = repo ++ "@main", .subdir = "packages/quickdevice", .want = "packages/quickdevice" },
+        .{ .arg = "qsrv", .want = "packages/quickserve" },
+        .{ .arg = "quickserve", .want = "packages/quickserve" },
+        .{ .arg = repo ++ "//packages/quickserve@main", .want = "packages/quickserve" },
+        .{ .arg = "quickdevice", .subdir = "packages/fsopen", .want = "packages/fsopen" },
     }) |case| {
         errdefer std.debug.print("case: {s} subdir={s}\n", .{ case.arg, case.subdir orelse "-" });
         var dep = try parseSpec(a, resolve(null, case.arg).spec, null, null, case.subdir);
         defer dep.deinit(a);
-        try std.testing.expectEqual(case.want.len, dep.files.items.len);
-        for (case.want, dep.files.items) |w, got| try std.testing.expectEqualStrings(w, got);
+        try std.testing.expectEqualStrings(case.want, dep.subdir.?);
+        try std.testing.expectEqual(@as(usize, 0), dep.files.items.len);
     }
     try std.testing.expectError(error.InvalidSubdir, parseSpec(a, resolve(null, "quickdevice").spec, null, null, "../x"));
 }

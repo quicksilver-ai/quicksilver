@@ -24,6 +24,7 @@ Covers:
   T29: `qpk registry` invite, promote, demote, transfer, revoke, alias, describe and rotate.
   T30: `qpk publish --register`.
   T31: `qpk registry delete` asks for the name.
+  T32: packages that need each other, published in order from one commit.
   T32: `qpk add` says once what it takes for this machine, also for a model.
 """
 
@@ -584,6 +585,75 @@ def test_run_dies_after_a_step(qpk: str, work: str, ssh_key: str, allowed_signer
     print("PASS T23b: a package that stops in the middle leaves the others complete, and a second run completes it")
 
 
+def test_packages_from_one_commit(qpk: str, work: str, ssh_key: str, allowed_signers: str, base_env: dict[str, str]):
+    """T32 (#1291): a package that needs another one of its repository follows its release."""
+    remote_dir, repo_dir, bin_dir = (os.path.join(work, d) for d in ("remote.git", "repo", "bin"))
+    os.makedirs(bin_dir)
+    state = StandInState("demo/monorepo", os.path.join(work, "storage"), remote_dir)
+    srv = start_standin_server(state)
+    write_mock_gh(bin_dir, srv.server_port, os.path.join(work, "gh.jsonl"))
+    env = base_env | {
+        "PATH": bin_dir + ":" + base_env["PATH"],
+        "QPK_GITHUB_API_URL": f"http://127.0.0.1:{srv.server_port}",
+    }
+    init_signed_repo(work, remote_dir, repo_dir, ssh_key, allowed_signers)
+    Path(repo_dir, "LICENSE").write_text(APACHE_TEXT)
+    Path(repo_dir, "quickpack.yaml").write_text("package:\n  name: root\n  version: 1.0.0\n  license: Apache-2.0\n  publish: false\n")
+
+    def package(name: str, version: str, text: str, *needs: str):
+        folder = Path(repo_dir, "packages", name)
+        folder.mkdir(parents=True, exist_ok=True)
+        libs = "".join(
+            f"  {need}:\n    source: github\n    repo: demo/monorepo\n    subdir: packages/{need}\n    version: \"^1.0.0\"\n" for need in needs
+        )
+        (folder / "quickpack.yaml").write_text(
+            f"package:\n  name: {name}\n  version: {version}\n  license: Apache-2.0\n" + ("libs:\n" + libs if needs else "")
+        )
+        (folder / "text.txt").write_text(text)
+
+    def commit() -> str:
+        run_cmd(["git", "add", "-A"], cwd=repo_dir)
+        run_cmd(["git", "commit", "-m", "packages"], cwd=repo_dir)
+        run_cmd(["git", "push", "-u", "origin", "main"], cwd=repo_dir)
+        return run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
+
+    def publish(name: str, message: str | None = None):
+        r = run_cmd([qpk, "publish", "--apply", "--yes", "--package", name], cwd=repo_dir, env=env, check=message is None)
+        if message is not None:
+            assert r.returncode != 0 and message in r.stderr, f"{name}: rc {r.returncode}\n{r.stdout}\n{r.stderr}"
+            assert r.stderr.endswith("\nerror: DependencyNotReady\n"), r.stderr
+
+    def dependencies(tag: str):
+        return json.loads(Path(state.asset_path(tag, "release.json")).read_text()).get("dependencies")
+
+    # The names sort the other way round, so the order comes from the packages and not from the alphabet.
+    package("low", "1.0.0", "low 1\n")
+    package("above", "1.0.0", "above 1\n", "low")
+    first = commit()
+    publish("above", message="'above' needs 'low' 1.0.0, which has no release yet; publish 'low' first")
+    assert not state.releases and run_cmd(["git", "ls-remote", "--tags", remote_dir]).stdout == ""
+    publish("low")
+    publish("above")
+    low = {"package": "low", "version": "1.0.0", "tag": "low-v1.0.0", "commit": first}
+    assert dependencies("low-v1.0.0") is None
+    assert dependencies("above-v1.0.0") == [low]
+    print("PASS T32a: two packages come from one commit in order, and release.json names the commit of the other one")
+
+    # Another commit: low is the same there, so its release still fits.
+    package("above", "1.0.1", "above 2\n", "low")
+    commit()
+    publish("above")
+    assert dependencies("above-v1.0.1") == [low]
+    # Now low has other files than its release.
+    package("low", "1.0.0", "low changed\n")
+    package("above", "1.0.2", "above 3\n", "low")
+    commit()
+    publish("above", message="'above' needs 'low', which changed since its release 'low-v1.0.0'")
+    assert "above-v1.0.2" not in state.releases
+    srv.shutdown()
+    print("PASS T32b: a release of an earlier commit counts only while the folder is the same")
+
+
 def registry_time(seconds: int) -> str:
     """The time `seconds` from now, as the registry writes it."""
     return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + seconds))
@@ -1095,6 +1165,9 @@ def main():
         listing_dir = os.path.join(work, "t30")
         os.makedirs(listing_dir)
         test_publish_register(qpk, listing_dir, ssh_key, allowed_signers, base_env)
+        one_commit_dir = os.path.join(work, "t32")
+        os.makedirs(one_commit_dir)
+        test_packages_from_one_commit(qpk, one_commit_dir, ssh_key, allowed_signers, base_env)
 
         # ── Build monorepo with pkg-a (0.1.0), pkg-b (0.2.0), and custom-prefix pkg-qpk (tag_prefix: qpk) ──
         init_signed_repo(work, remote_dir, repo_dir, ssh_key, allowed_signers)
@@ -2824,11 +2897,13 @@ def main():
             "mixed",
             ep_yaml + f"  local:\n    source: path\n    path: {local_pkg}\n    build: \"echo built > marker\"\n",
         )
-        # An approval of the ready-built package itself reaches code that only a source has a scan for.
-        ep_run("mixed", project, env, (
-            ["lock"], ["approve", "local"], ["approve", "pkg-ep"], ["approve", "--update", "pkg-ep"],
-            ["install"], ["verify"], ["install", "--frozen"],
-        ))
+        ep_run("mixed", project, env, (["lock"], ["approve", "local"]))
+        # Nothing of the ready-built package is built here, so it needs no approval, and its program is no fault.
+        for step in (["approve", "pkg-ep"], ["approve", "--update", "pkg-ep"]):
+            r = run_cmd([qpk, *step, "--endpoint", "cpu"], cwd=project, env=env, check=False)
+            if r.returncode == 0 or "error: NoMatchingBuild" not in r.stderr or "[HIGH]" in r.stderr:
+                ep_failures.append(f"mixed: qpk {' '.join(step)}: rc {r.returncode}: {r.stderr.strip()[-300:]}")
+        ep_run("mixed", project, env, (["install"], ["verify"], ["install", "--frozen"]))
         lock_text = open(os.path.join(project, "quickpack.lock")).read()
         if "build_mode: build\n" not in lock_text or lock_text.count("built: true") != 2:
             ep_failures.append(f"mixed: expected a build section with two marked entries:\n{lock_text}")

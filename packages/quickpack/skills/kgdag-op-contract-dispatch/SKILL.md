@@ -14,7 +14,7 @@ A fast `.qkh.hpp` kernel is only half the job. Many real bugs come from wiring: 
 
 ## 1. Fail-Closed `op_contract` Dispatch Pattern
 
-Every KGDAG dispatch wrapper (`packages/groups/<family>/src/`, for example `nax_int8/src/dispatch.zig`) validates its inputs through `qs.op_contract` before it touches the encoder.
+Every KGDAG dispatch wrapper (`packages/quickgroup-<family>-host/src/`, for example `packages/quickgroup-nax-int8-host/src/dispatch.zig`) validates its inputs through `qs.op_contract` before it touches the encoder.
 
 1. **Declare an `Arg` enum, a `Dims` struct and an `OpContract(Arg, Route, Scalars, Dims)`** (`packages/op_contract/root.zig:572`).
    - Every `ArgContract` gives `.role` (`.buffer_ro`, `.buffer_wo`, `.buffer_rw`), `.rank` (`Rank.exact(N)`), `.dtypes` (`DTypeSet.only(...)`), a per-route `.layout` (`.row_contiguous`, `.inner_unit`, `.strided`), `.extent` (`.exact` or `.at_least`) and `.in_place_with`.
@@ -22,7 +22,7 @@ Every KGDAG dispatch wrapper (`packages/groups/<family>/src/`, for example `nax_
    - Check dimensions with `op_contract.checkedPosDimU32` and `op_contract.checkedMulU64` so integer overflow fails closed.
 2. **Never hardcode buffer indices.** Derive every slot at comptime from the graph root, so ABI drift is a compile error.
    - The Params slot is `fusion.params.paramsSlot(root)`.
-   - Buffer slots come from `fusion.params.deriveRootAbiLayout(root, .metal).buffers`. The dispatch files wrap this in a local `bufSlot(root, "name")` helper (`packages/groups/nax_int8/src/dispatch.zig:924`).
+   - Buffer slots come from `fusion.params.deriveRootAbiLayout(root, .metal).buffers`. The dispatch files wrap this in a local `bufSlot(root, "name")` helper (`packages/quickgroup-nax-int8-host/src/dispatch.zig:924`).
 3. **Bind through `fusion.params.bindSpecialized`, not `enc.bindPipeline`.** `Encoder.bindPipeline` refuses every pipeline compiled with Metal function constants with `Error.UnvalidatedDispatch` (`src/encoder.zig:1091-1099`). `bindSpecialized` checks each function constant against the host `Params`, binds the pipeline, and writes `Params` to `paramsSlot(root)` (`packages/groups/fusion/src/params.zig:413`). It also accepts unspecialized pipelines.
    ```zig
    const ticket = v.ticket(); // v = op_contract.validate(...) result

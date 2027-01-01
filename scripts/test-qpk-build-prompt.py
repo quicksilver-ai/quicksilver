@@ -65,7 +65,7 @@ def run_no_tty(cmd, cwd, env):
     )
 
 
-def run_with_pty(cmd, cwd, env, send_on_prompt=b"y\n", timeout=float(HANG_LIMIT_S)):
+def run_with_pty(cmd, cwd, env, send_on_prompt=b"y\n", timeout=float(HANG_LIMIT_S), prompt=b"Approve and run this build? [y/N]"):
     payloads = list(send_on_prompt) if isinstance(send_on_prompt, (list, tuple)) else [send_on_prompt]
     master_fd, slave_fd = pty.openpty()
     try:
@@ -98,7 +98,7 @@ def run_with_pty(cmd, cwd, env, send_on_prompt=b"y\n", timeout=float(HANG_LIMIT_
                     chunk = b""
                 if chunk:
                     buf.extend(chunk)
-                    prompts_seen = buf.count(b"Approve and run this build? [y/N]")
+                    prompts_seen = buf.count(prompt)
                     while sent_count < len(payloads) and prompts_seen > sent_count:
                         os.write(master_fd, payloads[sent_count])
                         sent_count += 1
@@ -817,6 +817,126 @@ def main():
             assert seen == 1, f"8i ({xos_label}) expected 1 prompt, saw {seen}:\n{out}"
             assert xos_expected in out, f"8i ({xos_label}) missing {xos_expected!r} diagnostic:\n{out}"
             assert not (proj_xos / ".quickpack" / "plugins" / xos_out).exists(), f"8i ({xos_label}) wired wrong-OS lib"
+
+        # 9. One approval for a tree: tree_top (build) -> tree_low (build) and tree_src (no build).
+        target = ["--endpoint", "cpu", "--device", host_device]
+        ran = work / "tree_ran.log"
+
+        def write_tree_package(name, deps=(), build=True):
+            folder = work / name
+            folder.mkdir(exist_ok=True)
+            (folder / "LICENSE").write_text("MIT License\nPermission is hereby granted, free of charge.\n")
+            (folder / "code.c").write_text(f"int {name}_ping(void) {{ return 42; }}\n")
+            text = f"package:\n  name: {name}\n  version: 0.1.0\n  kind: kernel\n  license: MIT\n"
+            if build:
+                text += (
+                    f"entrypoints:\n  default:\n    library: lib{name}{ext}\n    symbol: {name}_ping\n"
+                    f"    build: {cc_cmd} {shared_flag} -o lib{name}{ext} code.c && echo {name} >> {ran}\n"
+                )
+            if deps:
+                text += "kernels:\n" + "".join(f"  {d}:\n    source: path\n    path: ../{d}\n" for d in deps)
+            (folder / "quickpack.yaml").write_text(text)
+
+        def tree_project(name, root):
+            folder = work / name
+            folder.mkdir()
+            (folder / "quickpack.yaml").write_text(
+                f"package:\n  name: {name}\n  version: 0.1.0\n"
+                f"kernels:\n  {root}:\n    source: path\n    path: {work / root}\n    endpoints: [cpu]\n"
+            )
+            return folder
+
+        def fresh_home(name):
+            folder = work / name
+            folder.mkdir()
+            return dict(env, QUICKPACK_HOME=str(folder)), folder / "approvals"
+
+        def permits_in(folder):
+            return {p.name for p in folder.iterdir()} if folder.exists() else set()
+
+        write_tree_package("tree_src", build=False)
+        write_tree_package("tree_low")
+        write_tree_package("tree_top", deps=("tree_low", "tree_src"))
+
+        # 9a. Without a terminal: every missing build is named, and one `qpk approve` covers the tree.
+        env_script, permits = fresh_home("home_tree_script")
+        proj = tree_project("proj_tree_script", "tree_top")
+        r = run_no_tty([qpk, "install", *target], proj, env_script)
+        assert r.returncode != 0 and "BuildApprovalRequired" in r.stderr, f"9a install: {r.stderr}"
+        for name in ("tree_low", "tree_top"):
+            assert f"unapproved build for {name}" in r.stderr, f"9a does not name {name}: {r.stderr}"
+        assert "unapproved build for tree_src" not in r.stderr, f"9a asks about a package without a build: {r.stderr}"
+        assert not ran.exists() and not permits_in(permits), "9a built or approved something"
+        r = run_no_tty([qpk, "approve", *target], proj, env_script)
+        assert r.returncode == 0, f"9a approve: {r.stderr}"
+        assert len(permits_in(permits)) == 2 and not ran.exists(), f"9a approve: {permits_in(permits)}"
+        r = run_no_tty([qpk, "install", *target], proj, env_script)
+        assert r.returncode == 0, f"9a install after approve: {r.stderr}"
+        assert ran.read_text().split() == ["tree_low", "tree_top"], f"9a build order: {ran.read_text()!r}"
+
+        # 9b. On a terminal: one question with both builds. A no builds and saves nothing.
+        ran.unlink()
+        env_tty, permits = fresh_home("home_tree_tty")
+        proj = tree_project("proj_tree_tty", "tree_top")
+        question = b"Approve and run these 2 builds? [y/N]"
+        rc, out, seen = run_with_pty([qpk, "install", *target], proj, env_tty, send_on_prompt=[b"n\n"], prompt=question)
+        assert rc != 0 and seen == 1 and out.count("[y/N]") == 1, f"9b no: rc={rc} seen={seen}\n{out}"
+        assert not ran.exists() and not permits_in(permits), "9b a no built or approved something"
+        rc, out, seen = run_with_pty([qpk, "install", *target], proj, env_tty, send_on_prompt=[b"y\n"], prompt=question)
+        assert rc == 0 and seen == 1 and out.count("[y/N]") == 1, f"9b yes: rc={rc} seen={seen}\n{out}"
+        assert "build for 'tree_src'" not in out, f"9b asks about a package without a build:\n{out}"
+        assert ran.read_text().split() == ["tree_low", "tree_top"], f"9b build order: {ran.read_text()!r}"
+
+        # 9c. Another root file changes only the key of the root; the approval of tree_low still holds.
+        before = permits_in(permits)
+        (work / "tree_top" / "code.c").write_text("int tree_top_ping(void) { return 43; }\n")
+        rc, out, seen = run_with_pty([qpk, "install", *target], proj, env_tty)
+        assert rc == 0 and seen == 1, f"9c: rc={rc} seen={seen}\n{out}"
+        assert "build for 'tree_top'" in out and "build for 'tree_low'" not in out, f"9c:\n{out}"
+        assert len(permits_in(permits) - before) == 1, "9c approved more than one build"
+
+        # 9d. A change below needs a new approval for the package above it too.
+        (work / "tree_low" / "code.c").write_text("int tree_low_ping(void) { return 43; }\n")
+        r = run_no_tty([qpk, "install", *target], proj, env_tty)
+        assert r.returncode != 0, f"9d an approval of other files still holds: {r.stderr}"
+        for name in ("tree_low", "tree_top"):
+            assert f"unapproved build for {name}" in r.stderr, f"9d does not name {name}: {r.stderr}"
+
+        # 9e. A tree without a build needs no approval, and `qpk approve` says so.
+        env_src, permits = fresh_home("home_tree_src")
+        proj = tree_project("proj_tree_src", "tree_src")
+        for args, said in ((["approve"], "no package here has a build that needs an approval"), (["install"], "done")):
+            r = run_no_tty([qpk, *args, *target], proj, env_src)
+            assert r.returncode == 0 and said in r.stderr, f"9e {args}: {r.stderr}"
+        assert not permits_in(permits), "9e saved a permit"
+        r = run_no_tty([qpk, "approve", "--update"], proj, env_src)
+        assert r.returncode != 0 and "needs the name" in r.stderr, f"9e approve --update: rc={r.returncode} {r.stderr}"
+
+        # 9f. The first build of a project with a "no builds" lock covers all of it: still one question.
+        write_tree_package("tree_other")
+        env_first, permits = fresh_home("home_tree_first")
+        proj = tree_project("proj_tree_first", "tree_low")
+        r = run_no_tty([qpk, "install", "--no-build", *target], proj, env_first)
+        assert r.returncode == 0, f"9f install --no-build: {r.stderr}"
+        r = run_no_tty([qpk, "install", f"path:{work / 'tree_other'}", *target], proj, env_first)
+        assert r.returncode != 0 and "already has, run `qpk approve" in r.stderr, f"9f without a terminal: {r.stderr}"
+        for name in ("tree_low", "tree_other"):
+            assert f"unapproved build for {name}" in r.stderr, f"9f does not name {name}: {r.stderr}"
+        rc, out, seen = run_with_pty([qpk, "install", f"path:{work / 'tree_other'}", *target], proj, env_first, prompt=question)
+        assert rc == 0 and seen == 1 and out.count("[y/N]") == 1, f"9f: rc={rc} seen={seen}\n{out}"
+        assert len(permits_in(permits)) == 2, f"9f permits: {permits_in(permits)}"
+
+        # 9g. If the approval cannot be saved after a yes, qpk says so, and does not say that nobody approved.
+        ran.unlink()
+        env_full, permits = fresh_home("home_tree_read_only")
+        permits.mkdir(mode=0o500)
+        proj = tree_project("proj_tree_read_only", "tree_top")
+        if os.geteuid() != 0:
+            rc, out, seen = run_with_pty([qpk, "install", *target], proj, env_full, prompt=question)
+            assert rc != 0 and seen == 1, f"9g: rc={rc} seen={seen}\n{out}"
+            assert "cannot read or save the approvals" in out and "BuildApprovalRequired" not in out, f"9g:\n{out}"
+            assert not ran.exists(), "9g ran a build without a saved approval"
+        permits.chmod(0o700)
 
         print("PASS test-qpk-build-prompt: all #1271 + #1315 scanner-policy checks passed")
         return 0

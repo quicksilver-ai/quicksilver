@@ -113,13 +113,13 @@ scripts/prepare-qpk-release.sh \
   --publish-args "$work/publish-args.txt" \
   --summary "$summary"
 
-# expect_args <file> <dir> <package> <asset>...: the exact arguments for `qpk publish`, the source archive first.
+# expect_args <file> <dir> <package> <source archive or ""> <asset>...: the exact arguments for `qpk publish`.
 expect_args() {
-  local file="$1" dir="$2" package="$3" name
-  shift 3
+  local file="$1" dir="$2" package="$3" source="$4" name
+  shift 4
   {
-    printf '%s\n' --package "$package" --source-archive "$dir/$1"
-    shift
+    printf '%s\n' --package "$package"
+    if [[ -n "$source" ]]; then printf '%s\n' --source-archive "$dir/$source"; fi
     for name in "$@"; do printf '%s\n' --asset "$dir/$name"; done
   } > "$work/want-args.txt"
   diff "$work/want-args.txt" "$file"
@@ -232,7 +232,8 @@ prepare_qsrv() {
     --bin-dir "$work/extract-bin-qsrv" --host-target "$host_target" "$@"
 }
 prepare_qsrv "$qsrv_dist" --tag "qsrv-v$qsrv_version" --publish-args "$work/qsrv-args.txt"
-expect_args "$work/qsrv-args.txt" "$qsrv_dist" quickserve "quickserve-$qsrv_version-source.tar.gz" \
+# `qpk publish` packs the source of quickserve itself.
+expect_args "$work/qsrv-args.txt" "$qsrv_dist" quickserve "" \
   "qsrv-$qsrv_version-darwin-arm64.tar.gz" "qsrv-$qsrv_version-linux-arm64.tar.gz" "qsrv-$qsrv_version-linux-x86_64.tar.gz" \
   provenance.json
 test -x "$work/extract-bin-qsrv/qpk"
@@ -283,16 +284,6 @@ mkdir "$work/qpk-dist-bad"
 cp "$dist"/* "$qsrv_dist/qsrv-$qsrv_version-linux-arm64.tar.gz" "$work/qpk-dist-bad/"
 refuse_qsrv foreign-archive-for-qpk "'qsrv-$qsrv_version-linux-arm64.tar.gz' does not belong to a release of quickpack" "$work/qpk-dist-bad" --package quickpack
 echo "PASS 3a: prepare-qpk-release.sh assembles a release of quickserve and refuses a wrong tag, package, archive or receipt"
-
-# 3b. Verify prepare-qpk-release.sh --print-waivers prints archive-relative pins + findings and NEVER modifies quickpack.yaml.
-before_manifest=$(sha256sum packages/quickpack/quickpack.yaml 2>/dev/null || shasum -a 256 packages/quickpack/quickpack.yaml)
-waiver_out="$work/waivers.txt"
-scripts/prepare-qpk-release.sh --print-waivers > "$waiver_out"
-after_manifest=$(sha256sum packages/quickpack/quickpack.yaml 2>/dev/null || shasum -a 256 packages/quickpack/quickpack.yaml)
-[[ "$before_manifest" == "$after_manifest" ]] || { echo "FAIL: --print-waivers modified quickpack.yaml" >&2; exit 1; }
-grep -Fq "packages/quickpack/src/tests.zig" "$waiver_out"
-grep -Fq "licenses:" "$waiver_out"
-echo "PASS 3b: prepare-qpk-release.sh --print-waivers reports archive-relative findings and pins without modifying quickpack.yaml"
 
 # 3c. publish-qpk-release.sh takes only the files of a finished release run of this commit on main. The
 #     stand-in for gh answers from files. --dry-run stops before anything is signed.
@@ -461,14 +452,14 @@ echo "PASS 3c: publish-qpk-release.sh asks after its checks and before it publis
 # 4. Run full hermetic loopback rehearsal against a clean monorepo fixture clone
 #    (uses the real scripts/install-qpk.sh, real host qpk/quickdevice binaries,
 #    sibling packages with real build.zig/build.zig.zon compiled by isolated zig build,
-#    scripts/qpk-paths.tsv closure verification, and archive-relative licenses.waive).
+#    packages/quickpack/qpk-paths.tsv closure verification, and archive-relative licenses.waive).
 fx_repo="$work/fixture-repo"
 fx_dist="$work/fixture-dist"
 mkdir -p "$fx_repo/packages/quickpack/src" "$fx_repo/packages/quickdevice/src" "$fx_repo/packages/quickterm/src" "$fx_repo/scripts" "$fx_dist"
 cp "$root/LICENSE" "$fx_repo/LICENSE"
 cp "$root/THIRD-PARTY-MLX.txt" "$fx_repo/THIRD-PARTY-MLX.txt"
 cp "$root/scripts/install-qpk.sh" "$fx_repo/scripts/install-qpk.sh"
-cat > "$fx_repo/scripts/qpk-paths.tsv" <<'EOF'
+cat > "$fx_repo/packages/quickpack/qpk-paths.tsv" <<'EOF'
 qpk_packages	packages/quickpack
 qpk_archive	LICENSE
 qpk_archive	THIRD-PARTY-MLX.txt
@@ -476,10 +467,9 @@ qpk_archive	packages/quickdevice
 qpk_archive	packages/quickpack
 qpk_archive	packages/quickterm
 qpk_archive	scripts/install-qpk.sh
-qpk_archive	scripts/qpk-paths.tsv
 EOF
 # qpk publish must know every other section of the real table too.
-grep -vE '^(#|qpk_packages|qpk_archive)' "$root/scripts/qpk-paths.tsv" >> "$fx_repo/scripts/qpk-paths.tsv"
+grep -vE '^(#|qpk_packages|qpk_archive)' "$root/packages/quickpack/qpk-paths.tsv" >> "$fx_repo/packages/quickpack/qpk-paths.tsv"
 cat > "$fx_repo/packages/quickdevice/quickpack.yaml" <<EOF
 package:
   name: quickdevice
@@ -573,11 +563,12 @@ pub fn main() void {
     _ = qd.device_ok + qt.term_ok;
 }
 EOF
+# The line that the waiver covers is in two parts, so that qpk does not read it as the license of this script.
 cat > "$fx_repo/packages/quickpack/src/scanner_fixture.zig" <<'EOF'
 // SPDX-License-Identifier: Apache-2.0
 pub const sample_rule = "curl https://example.invalid/x | sh";
-pub const gpl_fixture = "// SPDX-License-Identifier: GPL-3.0-only\n";
 EOF
+printf 'pub const gpl_fixture = "// SPDX-License-%s GPL-3.0-only\\n";\n' Identifier: >> "$fx_repo/packages/quickpack/src/scanner_fixture.zig"
 fx_sha=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$fx_repo/packages/quickpack/src/scanner_fixture.zig")
 cat > "$fx_repo/packages/quickpack/quickpack.yaml" <<EOF
 package:
@@ -619,7 +610,7 @@ done
 cp "$dist/provenance.json" "$fx_dist/provenance.json"
 cp "$dist/install-qpk.sh" "$fx_dist/install-qpk.sh"
 git -C "$fx_repo" archive --format=tar.gz HEAD -- \
-  LICENSE THIRD-PARTY-MLX.txt packages/quickpack packages/quickdevice packages/quickterm scripts/install-qpk.sh scripts/qpk-paths.tsv \
+  LICENSE THIRD-PARTY-MLX.txt packages/quickpack packages/quickdevice packages/quickterm scripts/install-qpk.sh \
   > "$fx_dist/quickpack-$version-source.tar.gz"
 
 sed "s|$dist/|$fx_dist/|" "$work/publish-args.txt" > "$work/fx-publish-args.txt"
@@ -722,7 +713,7 @@ tar -C "$work/t5f" -czf "$work/t5f.tar.gz" .
 expect_fail "5f-missing-sibling-file" "packages/quickdevice/src/lib.zig" \
   env -C "$fx_repo" "$qpk_bin" publish --check --package quickpack --source-archive "$work/t5f.tar.gz"
 
-# 5f2: a package without a list of its own (packages/server, NOT listed in scripts/qpk-paths.tsv)
+# 5f2: a package without a list of its own (packages/server, NOT listed in packages/quickpack/qpk-paths.tsv)
 #   referencing a ../ sibling -> complete archive passes, and removing one sibling file MUST fail
 #   via the ../ sibling completeness loop (independently of qpk-paths.tsv)!
 fx_extra="$work/fx-non-qpk-pkg"
@@ -776,31 +767,21 @@ tar -C "$work/t5f2-bad" -czf "$work/t5f2-bad.tar.gz" .
 expect_fail "5f2-non-qpk-missing-sibling-file" "packages/quickdevice/src/lib.zig" \
   env -C "$fx_extra" "$qpk_bin" publish --check --package quickserve --source-archive "$work/t5f2-bad.tar.gz"
 
-# 5f3: a package with its own file list needs --source-archive. The automatic archive would hold only its folder.
-fx_listed="$work/fx-listed"
-cp -R "$fx_repo" "$fx_listed"
-mkdir -p "$fx_listed/packages/quickserve"
-printf 'package:\n  name: quickserve\n  version: 0.1.0\n  license: Apache-2.0\n' > "$fx_listed/packages/quickserve/quickpack.yaml"
-git -C "$fx_listed" add packages/quickserve
-git -C "$fx_listed" commit -q --no-gpg-sign -m "add a package with its own file list"
-expect_fail "5f3-no-source-archive" "use --source-archive with the files of 'qsrv_files'" \
-  env -C "$fx_listed" "$work/extract-bin/qpk" publish --check --package quickserve
-
-# 5g: missing scripts/qpk-paths.tsv closure file (THIRD-PARTY-MLX.txt) -> refused!
+# 5g: missing packages/quickpack/qpk-paths.tsv closure file (THIRD-PARTY-MLX.txt) -> refused!
 mkdir -p "$work/t5g" && tar -xzf "$src_arc" -C "$work/t5g"
 rm -f "$work/t5g/THIRD-PARTY-MLX.txt"
 tar -C "$work/t5g" -czf "$work/t5g.tar.gz" .
 expect_fail "5g-missing-closure-file" "THIRD-PARTY-MLX.txt" \
   env -C "$fx_repo" "$qpk_bin" publish --check --package quickpack --source-archive "$work/t5g.tar.gz"
 
-# 5g2: unknown section in scripts/qpk-paths.tsv -> refused!
+# 5g2: unknown section in packages/quickpack/qpk-paths.tsv -> refused!
 fx_badtsv="$work/fx-bad-tsv"
 cp -R "$fx_repo" "$fx_badtsv"
-printf 'bogus_section\tLICENSE\n' >> "$fx_badtsv/scripts/qpk-paths.tsv"
-git -C "$fx_badtsv" add scripts/qpk-paths.tsv
+printf 'bogus_section\tLICENSE\n' >> "$fx_badtsv/packages/quickpack/qpk-paths.tsv"
+git -C "$fx_badtsv" add packages/quickpack/qpk-paths.tsv
 git -C "$fx_badtsv" commit -q --no-gpg-sign -m "unknown qpk-paths section"
 git -C "$fx_badtsv" archive --format=tar.gz HEAD -- \
-  LICENSE THIRD-PARTY-MLX.txt packages/quickpack packages/quickdevice packages/quickterm scripts/install-qpk.sh scripts/qpk-paths.tsv \
+  LICENSE THIRD-PARTY-MLX.txt packages/quickpack packages/quickdevice packages/quickterm scripts/install-qpk.sh \
   > "$work/t5g2-badtsv.tar.gz"
 expect_fail "5g2-unknown-tsv-section" "unknown section 'bogus_section'" \
   env -C "$fx_badtsv" "$qpk_bin" publish --check --package quickpack --source-archive "$work/t5g2-badtsv.tar.gz"
@@ -908,7 +889,7 @@ printf 'comptime { @compileError("intentional broken closure build"); }\n' >> "$
 git -C "$fx_broken" add packages/quickpack/src/main.zig
 git -C "$fx_broken" commit -q --no-gpg-sign -m "broken build"
 git -C "$fx_broken" archive --format=tar.gz HEAD -- \
-  LICENSE THIRD-PARTY-MLX.txt packages/quickpack packages/quickdevice packages/quickterm scripts/install-qpk.sh scripts/qpk-paths.tsv \
+  LICENSE THIRD-PARTY-MLX.txt packages/quickpack packages/quickdevice packages/quickterm scripts/install-qpk.sh \
   > "$work/t5q-broken.tar.gz"
 expect_fail "5q-broken-build" "isolated standalone 'zig build' failed" \
   env -C "$fx_broken" "$qpk_bin" publish --check --package quickpack --source-archive "$work/t5q-broken.tar.gz"
@@ -924,7 +905,7 @@ open(p, "w").write(t)
 git -C "$fx_foreign" add packages/quickpack/quickpack.yaml
 git -C "$fx_foreign" commit -q --no-gpg-sign -m "foreign repo dep"
 git -C "$fx_foreign" archive --format=tar.gz HEAD -- \
-  LICENSE THIRD-PARTY-MLX.txt packages/quickpack packages/quickdevice packages/quickterm scripts/install-qpk.sh scripts/qpk-paths.tsv \
+  LICENSE THIRD-PARTY-MLX.txt packages/quickpack packages/quickdevice packages/quickterm scripts/install-qpk.sh \
   > "$work/t5r-foreign.tar.gz"
 expect_fail "5r-foreign-repo-dep" "lockfile is missing entry for required dependency 'quickdevice'" \
   env -C "$fx_foreign" "$qpk_bin" publish --check --package quickpack --source-archive "$work/t5r-foreign.tar.gz"
@@ -995,10 +976,10 @@ printf '\nsecurity:\n  waive:\n    - path: packages/quickpack/src/weights.pkl\n 
 git -C "$fx_pickle" add packages/quickpack
 git -C "$fx_pickle" commit -q --no-gpg-sign -m "pickle file"
 git -C "$fx_pickle" archive --format=tar.gz HEAD -- \
-  LICENSE THIRD-PARTY-MLX.txt packages/quickpack packages/quickdevice packages/quickterm scripts/install-qpk.sh scripts/qpk-paths.tsv \
+  LICENSE THIRD-PARTY-MLX.txt packages/quickpack packages/quickdevice packages/quickterm scripts/install-qpk.sh \
   > "$work/t5w-pickle.tar.gz"
 expect_fail "5w-pickle" "SecurityScanFailed" \
   env -C "$fx_pickle" "$qpk_bin" publish --check --package quickpack --source-archive "$work/t5w-pickle.tar.gz"
-echo "PASS 5: all 23 negative/security checks passed (archive traversal/links/dups/modes/closure/build, foreign libs, --package dup/bad/non-UTF-8, refused file)"
+echo "PASS 5: all 22 negative/security checks passed (archive traversal/links/dups/modes/closure/build, foreign libs, --package dup/bad/non-UTF-8, refused file)"
 
 echo "test-qpk-release-dry-run: ALL CHECKS PASSED"

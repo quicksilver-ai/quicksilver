@@ -551,7 +551,7 @@ test "#505: mlx.checkBinaryOpDType refuses bitwise and shift ops on float dtypes
 }
 
 // Completeness invariant (#919 / #520 MM-2b): every `mlx_*`-reachable Metal PSO lookup site lives in
-// one of six files (`ops.zig`, `mlx_nax_gemm.zig`, `mlx_nax_qmm.zig` and `mlx_nax_sdpa.zig` in `packages/groups/ops/src`,
+// one of six files (`ops.zig`, `mlx_nax_gemm.zig`, `mlx_nax_qmm.zig` and `mlx_nax_sdpa.zig` in `packages/quickgroup-ops-host/src`,
 // `mlx_mxfp.zig` and `mlx.zig` in `packages/quickmlx/src`), and each `get*Pso` helper delegates to an
 // exported `*Bundle` function that calls the single owner in `src/backend/math_mode.zig`
 // (`resolveMode` / `resolvePrimaryMode` / `resolveOrderMode` / `resolveFromOrder`).

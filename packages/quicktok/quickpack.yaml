@@ -1,13 +1,39 @@
 package:
   name: quicktok
   version: 0.1.0
-  standalone: false
-  publish: false
   kind: lib
   license: Apache-2.0
   description: "Pure-Zig HuggingFace BPE tokenizer and Jinja2 chat template engine for Quicksilver"
 
+licenses:
+  waive:
+    - package: mlx_serve_text
+      path: NOTICE
+      sha256: "8f1b29837f3928cb8080717dcd6be2416ada60eced0f7e32689ddb415b7ea218"
+      reason: "names the license of the YuE2 model weights, which are not part of mlx-serve; files: below takes neither weights nor the code of that plugin"
+
+scripts:
+  test: zig build test
+
 libs:
+  fsopen:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/fsopen
+    version: "^0.1.0"
+    source_only: true
+  qsgate:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/qsgate
+    version: "^0.1.0"
+    source_only: true
+  qsyaml:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/qsyaml
+    version: "^0.1.0"
+    source_only: true
   quickformats:
     source: github
     repo: quicksilver-ai/quicksilver

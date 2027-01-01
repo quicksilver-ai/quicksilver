@@ -626,12 +626,12 @@ test "EP-1 live rows: shrink-only exact uncovered length pins" {
     // Shrink-only exact pins for the eight EP-1 package uncovered lists (#962).
     // Covering, deleting, or de-triggering a unit triggers ZC-STALE until its entry is removed
     // from `ep1_uncovered.zig` and the pin below is lowered by 1.
-    try std.testing.expectEqual(@as(usize, 256), ep1_uncovered.quickpack.len);
+    try std.testing.expectEqual(@as(usize, 255), ep1_uncovered.quickpack.len);
     try std.testing.expectEqual(@as(usize, 31), ep1_uncovered.qsyaml.len);
     try std.testing.expectEqual(@as(usize, 120), ep1_uncovered.quickdevice.len);
     try std.testing.expectEqual(@as(usize, 52), ep1_uncovered.quickformats.len);
     try std.testing.expectEqual(@as(usize, 73), ep1_uncovered.quicktok.len);
-    try std.testing.expectEqual(@as(usize, 114), ep1_uncovered.quickserve.len);
+    try std.testing.expectEqual(@as(usize, 110), ep1_uncovered.quickserve.len);
     try std.testing.expectEqual(@as(usize, 27), ep1_uncovered.groups_codegen.len);
     try std.testing.expectEqual(@as(usize, 58), ep1_uncovered.zigcheck.len);
 }

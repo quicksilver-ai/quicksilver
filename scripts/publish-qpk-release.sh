@@ -138,6 +138,8 @@ grep -Fxq "$signing_key" <<< "$release_keys" || fail "$sign_key signs with anoth
 # `qpk publish` builds the source archive once, to check it.
 zig_version=$(jq -r .zig "$dist/provenance.json")
 [[ "$(zig version)" == "$zig_version" ]] || fail "Zig $zig_version must be on PATH"
+# Its test build of quickserve needs the tokenizer code that quicktok takes from another repository.
+[[ "$package" != quickserve ]] || bash scripts/quicktok/prepare-publish.sh "$work/bin/qpk"
 # The question comes last: after the answer only `qpk publish` can still fail.
 if [[ "$yes" -eq 0 ]]; then
   answer=""

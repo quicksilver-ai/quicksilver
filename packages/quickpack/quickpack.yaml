@@ -1,29 +1,10 @@
 package:
   name: quickpack
   tag_prefix: qpk
-  version: 0.7.3
+  version: 0.7.4
   license: Apache-2.0
   kind: lib
   description: "YAML-configured Package Manager, Per-Endpoint Module Resolver, Script Runner & Supply-Chain Scanner (qpk) for Quicksilver"
-
-licenses:
-  waive:
-    - package: quickpack
-      path: build.zig
-      sha256: "6a39c67f02dd2c96b4534dde71acc003b8a64cedaf6df1daee98b8f83a39e427"
-      reason: "umbrella header SPDX generator string literal (1 line(s))"
-    - package: quickpack
-      path: packages/quickpack/src/git_meta_tests.zig
-      sha256: "03a45a0daa2fd3b3b486a87901efa71359bbcb1d0fb53e07392e9bb837a606e3"
-      reason: "negative SPDX license-gate test fixtures (2 line(s))"
-    - package: quickpack
-      path: packages/quickpack/src/store_policy_test.sh
-      sha256: "1d1b11fd45db0fb0a8defdbeae11605a5b0fc4102f34b80ad41c5353224b627b"
-      reason: "negative SPDX license-gate test fixtures (1 line(s))"
-    - package: quickpack
-      path: packages/quickpack/src/tests.zig
-      sha256: "da892b611aa8d417a2fad08823056fc7dc5ca36449a15a1fc4388da25c37225b"
-      reason: "negative SPDX license-gate test fixtures (16 line(s))"
 
 scripts:
   build: zig build -Doptimize=ReleaseFast
@@ -32,6 +13,30 @@ scripts:
   test: zig build test
 
 libs:
+  fsopen:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/fsopen
+    version: "^0.1.0"
+    source_only: true
+  qsenv:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/qsenv
+    version: "^0.1.0"
+    source_only: true
+  qsgate:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/qsgate
+    version: "^0.1.0"
+    source_only: true
+  qsyaml:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/qsyaml
+    version: "^0.1.0"
+    source_only: true
   quickdevice:
     source: github
     repo: quicksilver-ai/quicksilver

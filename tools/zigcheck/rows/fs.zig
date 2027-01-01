@@ -490,8 +490,15 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installDepWithOptions" },
                 .name = "realpathAlloc",
-                .count = 4,
+                .count = 3,
                 .reason = "containment realpath check on extracted/installed store path",
+                .remover = "none: containment realpath",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "runPackageBuild" },
+                .name = "realpathAlloc",
+                .count = 2,
+                .reason = "absolute home folder of a build, and containment realpath check on its result",
                 .remover = "none: containment realpath",
             },
             .{
@@ -1606,6 +1613,7 @@ pub const rows = [_]Row{
                 .names = &.{ "std.Io.Dir", "std.Io.File", "std.c.getpid", "std.posix.Stat", "std.posix.system.fstat", "std.process.RunResult" },
                 .reason = root.Except.build_program,
             },
+            .{ .path = "src/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
             .{ .path = "tests/consumer/build.zig", .names = &.{"std.Build"}, .reason = root.Except.consumer_test },
         },
         .owners = &.{
@@ -2890,6 +2898,14 @@ pub const rows = [_]Row{
                 .allow_type = true,
                 .reason = "test helper outside test block in test suite file",
                 .remover = "none: test-only helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickformats/build.zig", .decl = "build" },
+                .name = "std.Build",
+                .count = 1,
+                .allow_type = true,
+                .reason = "Zig build script type signature",
+                .remover = "none: build.zig build graph",
             },
             .{
                 .site = .{ .path = "packages/quickstream/build.zig", .decl = "build" },

@@ -91,7 +91,7 @@ pub const rows = [_]Row{
         .added_by = "1644-pr12",
         .scope = &.{""},
         .except = &.{
-            .{ .path = "build.zig", .names = &.{"aot_hook_impl"}, .reason = "it wires the module" },
+            .{ .path = "src/build.zig", .names = &.{"aot_hook_impl"}, .reason = "it wires the module; everybody else calls setKernelCatalog" },
             .{ .path = "tools/package_deps_check.zig", .names = &.{"aot_hook_impl"}, .reason = "A5 lets src/aot_hook.zig import it (CORE_HOOKS)" },
         },
         .owners = &.{
@@ -167,7 +167,7 @@ test "live row MU-3: rejects direct static/bundle PipelineCache calls outside pr
     // Callers using precompiled_catalog pass.
     try zc.rules.checkBytes(
         a,
-        "packages/groups/ops/src/ops.zig",
+        "packages/quickgroup-ops-host/src/ops.zig",
         "fn ok(c: anytype, d: anytype, b: anytype) !void { _ = try precompiled_catalog.compileUnitBundle(c, d, b); }\n",
         &single,
         NO_ALLOW,
@@ -289,7 +289,7 @@ test "live row MU-1: rejects Metal/kernel source embeds in src/ while allowing n
     );
     try zc.rules.checkBytes(
         a,
-        "packages/groups/ops/src/ops.zig",
+        "packages/quickgroup-ops-host/src/ops.zig",
         "pub const CUDA_SRC = @" ++ "embedFile(\"rmsnorm.cu\");\n",
         &single,
         NO_ALLOW,
@@ -299,7 +299,7 @@ test "live row MU-1: rejects Metal/kernel source embeds in src/ while allowing n
     // Metal source (`.metal`) outside `metal_units.zig` fails `MU-1`.
     try zc.rules.checkBytes(
         a,
-        "packages/groups/ops/src/ops.zig",
+        "packages/quickgroup-ops-host/src/ops.zig",
         "pub const BAD = @" ++ "embedFile(\"rogue.metal\");\n",
         &single,
         NO_ALLOW,
