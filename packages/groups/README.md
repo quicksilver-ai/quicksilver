@@ -114,7 +114,7 @@ qs_fus__llm_kv_cow_copy_bf16
 | [rdna_attn](rdna_attn/README.md) | Attention, and picking the blocks for it, in AMD assembly. | Two test programs for AMD |
 | [rdna_sampling](rdna_sampling/README.md) | Pick the 512 most likely tokens, in AMD assembly. | A test program for AMD |
 | [rdna_recurrent](rdna_recurrent/README.md) | Update a state that sums up earlier tokens, and other prompt steps around it, in AMD assembly. | Test programs for AMD run some of them; its README names which |
-| [rdna_matmul](rdna_matmul/README.md) | Matrix multiply for the prompt and for each new token, in AMD assembly, and for HINT weights also in C++. | Test programs for AMD run the 16 `c2048` kernels, the decode kernels and the HINT kernels |
+| [rdna_matmul](rdna_matmul/README.md) | Matrix multiply for the prompt and for each new token, in AMD assembly, and for HINT weights also in C++. | Test programs for AMD run the 16 `c2048` kernels, some of the decode kernels and the HINT kernels |
 | [rdna_moe](rdna_moe/README.md) | The experts of a model, in AMD assembly, and for HINT weights also in C++. | Test programs for AMD run the eight `63fd4bb` prefill kernels, the two router kernels and the HINT kernels |
 | [rdna_drafter](rdna_drafter/README.md) | A small model that guesses the next tokens, in AMD assembly. | Nothing yet. CI only assembles and checks them. |
 | [common](common/README.md) | The shared header that lets one source run on several GPU types. | Most other groups |
