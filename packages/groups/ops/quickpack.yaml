@@ -15,7 +15,7 @@ scripts:
   test: zig build quickgroup-ops-test
 
 dependencies:
-  mlx-stock-metal:
+  mlx_stock_metal:
     source: github
     repo: quicksilver-ai/quicksilver
     subdir: packages/mlx_stock_metal

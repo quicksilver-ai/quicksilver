@@ -5,10 +5,10 @@
   update-mlx-kernels.py <full MLX commit sha>   pin that commit, replace the kernels, say what changed
   update-mlx-kernels.py --check                 the committed kernels are the ones quickpack.lock pins (needs network or qpk's store)
 
-The pin is the `rev` in packages/mlx_stock_metal/quickpack.yaml; qpk resolves it into quickpack.lock there. The kernels are
-committed too, so that a plain `zig build` needs neither qpk nor a network. MLX's C++ that chooses the kernels is fetched
-beside them and only compared: our routes in packages/quickmlx/src/stock_*.zig follow it line by line, so a changed file there means
-a route to read again. Set QPK to a built qpk (`zig build` in packages/quickpack) if it is not on PATH."""
+The pin is the `rev` in scripts/mlx-kernels/quickpack.yaml; qpk resolves it into quickpack.lock there. It is not in the package
+itself: qpk would download these files for every user of the package. The kernels are committed too, so that a plain `zig build`
+needs neither qpk nor a network. MLX's C++ that chooses the kernels is fetched beside them and only compared: our routes in
+packages/quickmlx/src/stock_*.zig follow it line by line, so a changed file there means a route to read again. Set QPK to a built qpk (`zig build` in packages/quickpack) if it is not on PATH."""
 import filecmp
 import hashlib
 import os
@@ -21,6 +21,7 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PKG = ROOT / "packages" / "mlx_stock_metal"
+PIN = ROOT / "scripts" / "mlx-kernels"
 KERNELS = pathlib.Path("mlx/backend/metal/kernels")
 UNITS = ROOT / "packages" / "quickgroup-catalog" / "src" / "metal_units.zig"
 REV = re.compile(r"(?m)^(\s*rev:\s*)([0-9a-f]{40})$")
@@ -36,8 +37,8 @@ def fetch(tmp, rev):
     """Installs the pinned files at rev into a scratch project; returns its folder."""
     d = pathlib.Path(tmp, rev)
     (d / "adapters").mkdir(parents=True)
-    d.joinpath("quickpack.yaml").write_text(REV.sub(rf"\g<1>{rev}", PKG.joinpath("quickpack.yaml").read_text()))
-    shutil.copy(PKG / "adapters" / "mlx.yaml", d / "adapters" / "mlx.yaml")
+    d.joinpath("quickpack.yaml").write_text(REV.sub(rf"\g<1>{rev}", PIN.joinpath("quickpack.yaml").read_text()))
+    shutil.copy(PIN / "adapters" / "mlx.yaml", d / "adapters" / "mlx.yaml")
     qpk(d, "lock")
     return d
 
@@ -61,7 +62,7 @@ def show(title, diff):
 def main(argv):
     if len(argv) != 1 or not re.fullmatch(r"--check|[0-9a-f]{40}", argv[0]):
         sys.exit(__doc__)
-    pinned = REV.search(PKG.joinpath("quickpack.yaml").read_text())[2]
+    pinned = REV.search(PIN.joinpath("quickpack.yaml").read_text())[2]
     check = argv[0] == "--check"
     with tempfile.TemporaryDirectory() as tmp:
         old = fetch(tmp, pinned)
@@ -71,7 +72,7 @@ def main(argv):
         if check:
             have = {f: p for f, p in files(PKG / KERNELS).items() if not f.endswith(".sha256")}
             bad = sorted(set(want) ^ set(have)) + sorted(f for f in set(want) & set(have) if want[f].read_bytes() != have[f].read_bytes())
-            lock = PKG.joinpath("quickpack.lock").read_text()
+            lock = PIN.joinpath("quickpack.lock").read_text()
             if bad or pinned not in lock:
                 sys.exit("the committed kernels are not the pinned ones: " + (", ".join(bad) or "quickpack.lock has another commit"))
             print(f"{len(want)} kernel files are those of MLX {pinned}")
@@ -83,7 +84,7 @@ def main(argv):
             shutil.copyfile(p, dst)
             dst.with_name(dst.name + ".sha256").write_text(f"{hashlib.sha256(dst.read_bytes()).hexdigest()}\n")
         for f in ("quickpack.yaml", "quickpack.lock"):
-            shutil.copyfile(new / f, PKG / f)
+            shutil.copyfile(new / f, PIN / f)
         print(f"MLX {pinned} -> {argv[0]}, {len(want)} kernel files")
         if new != old:
             show("kernels", changes(old / ".quickpack/kernels/mlx_kernels" / KERNELS, got))
