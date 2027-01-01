@@ -57,7 +57,7 @@ for rel in "${QK_UNITS[@]}"; do
     -S -nogpulib -nogpuinc -O3 -Wall -Wextra -Werror \
     -fno-fast-math -ffp-contract=off \
     -I "$REPO/packages/groups/common/include" \
-    -I "$REPO/src/metal" \
+    -I "$REPO/packages/qs_nonfinite" \
     -I "$REPO/packages/groups/fusion/kernels" \
     -I "$REPO/packages/groups/formats/kernels" \
     "$REPO/$rel" -o "$TMP/${k}.s"
