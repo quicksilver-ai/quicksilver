@@ -9,7 +9,8 @@ the GPU meanwhile.
   packs    compares each file of the models with Hugging Face, at the revisions of the `hf download` commands in the
            README of qwen4. A small file that differs or is missing is downloaded; a large one is an error.
   default  qsrv --model <HINT8-E4-P4> and nothing else: drafter=dflash2, one request at a time
-  readme   the command of the qwen4 README, in the project folder
+  readme   the command of the qwen4 README, in the project folder. Here /v1/completions must also give the log
+           probability of each prompt token, with and without streaming
   sixteen  --max-concurrent 16: the engine must take all 16
   oq4e     --variant oq4e: no draft model, and the chat template of the engine package
   updated  the user who came from the versions before: the same as default
@@ -23,6 +24,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import shlex
@@ -91,6 +93,43 @@ def copy_model(target, places, repo, revision):
     t.need(f"packs: {name} is the published one", not wrong, f"{len(files)} files, downloaded: {fetched}, not available: {wrong}")
 
 
+def prompt_logprobs(name, address, start_text):
+    """`echo` with `logprobs` gives the log probability of each prompt token. The prompt is one sentence many times, longer than one
+    prefill chunk, because the engine puts the values together from the chunks."""
+    chunk = re.search(r"engine_says=qwen4 .*\bchunk=(\d+)", start_text)
+    if not record(f"{name}: the engine names its prefill chunk", chunk):
+        return
+    chunk = int(chunk.group(1))
+    request = {"model": "qwen4", "prompt":"The quick brown fox jumps over the lazy dog. " * (chunk // 8), "max_tokens": 1, "temperature": 0, "echo": True, "logprobs": 2}
+    got = {}
+    for way, stream in (("plain", False), ("stream", True)):
+        r = curl(f"http://{address}/v1/completions", "-H", "Content-Type: application/json", "-d", json.dumps({**request, "stream": stream}))
+        text = r.stdout.decode()
+        bodies = [line[6:] for line in text.splitlines() if line.startswith("data: {")] if stream else [text]
+        try:
+            answers = [json.loads(body) for body in bodies]
+            parts = [choice["logprobs"] for answer in answers for choice in answer["choices"] if choice["logprobs"]]
+            tokens, numbers, tops = ([value for part in parts for value in part[key]] for key in ("tokens", "token_logprobs", "top_logprobs"))
+        except (ValueError, KeyError) as error:
+            record(f"{name}: prompt log probabilities, {way}", False, f"curl exit {r.returncode}, {len(text)} bytes, {error!r}: {r.stderr.decode()[:200]}")
+            return
+        if not stream:
+            size = answers[0]["usage"]["prompt_tokens"]
+            record(f"{name}: the prompt is longer than one prefill chunk", size > chunk, f"{size} tokens, chunk {chunk}")
+        one_each = len(tokens) == len(numbers) == len(tops) == size + 1
+        if not record(f"{name}: one entry for each prompt token and the answer, {way}", one_each, f"{len(tokens)}, {len(numbers)}, {len(tops)} for {size} + 1"):
+            return
+        good = [number is not None and bool(top) and all(math.isfinite(value) and value <= 0 for value in (number, *top.values())) for number, top in zip(numbers[1:], tops[1:])]
+        if not record(f"{name}: null for the first token and a log probability for each other one, {way}", numbers[0] is None and tops[0] is None and all(good), f"{good.count(False)} without"):
+            return
+        got[way] = numbers[:size], tops[:size]
+    record(f"{name}: the same log probabilities with and without streaming", got["plain"] == got["stream"])
+    # In a sentence that repeats, the model expects nearly each token. Values that belong to a neighbour would not show that.
+    numbers, tops = (values[size // 2:] for values in got["plain"])
+    first = sum(number == max(top.values()) for number, top in zip(numbers, tops))
+    record(f"{name}: each log probability belongs to its own token", first > 0.8 * len(numbers), f"{first} of the last {len(numbers)} tokens are the first choice")
+
+
 class Serve:
     def __init__(self, work, places):
         self.work, self.out = work, work / "serve"
@@ -102,8 +141,9 @@ class Serve:
         home = self.work / name / "home"
         return t.user_env(home, f"{home}/.local/bin:{t.SYSTEM_PATH}")
 
-    def start(self, name, options, cwd, env, want, forbid=()):
-        """One start of qsrv, as the user types it. `want` and `forbid` are patterns for the start messages, which it returns."""
+    def start(self, name, options, cwd, env, want, forbid=(), check=None):
+        """One start of qsrv, as the user types it. `want` and `forbid` are patterns for the start messages, which it returns.
+        `check` gets the name, the address and the start messages while the server runs."""
         log = self.out / "logs" / f"{name}-start.log"
         say(f"$ qsrv {shlex.join(options)}")
         with log.open("w") as out:
@@ -118,6 +158,8 @@ class Serve:
                     return text
                 health, models = (curl(f"http://{address.group(1)}{path}").stdout.decode() for path in ("/health", "/v1/models"))
                 record(f"{name}: /health and /v1/models answer", '"ok"' in health and '"id"' in models, models[:200])
+                if check:
+                    check(name, address.group(1), text)
                 server.send_signal(signal.SIGINT)
                 try:
                     rc = server.wait(60)
@@ -179,7 +221,7 @@ class Serve:
 
         self.start("default", default, empty, new, [*dflash2, r"max_concurrent=1 ", r"listening=127\.0\.0\.1:8080$", "using your packages in "])
         self.answer("default", default, empty, new, "dflash2")
-        self.start("readme", ["--variant", "hint8", *default, "--served-model-name", "qwen4", *any_port], project, new, dflash2, ["using your packages in "])
+        self.start("readme", ["--variant", "hint8", *default, "--served-model-name", "qwen4", *any_port], project, new, dflash2, ["using your packages in "], prompt_logprobs)
         sixteen = [*default, "--max-concurrent", "16"]
         self.start("sixteen", [*sixteen, *any_port], empty, new, [*dflash2, r"max_concurrent=16 "], [r"fitted to \d+ by memory"])
         self.answer("sixteen", sixteen, empty, new, "dflash2")
