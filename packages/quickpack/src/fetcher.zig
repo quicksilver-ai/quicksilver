@@ -12620,7 +12620,17 @@ pub fn rollback(
     });
     const expected_hex = try manifest.requireTreeDigestV2(std.mem.trim(u8, digest, " \t\r\n"), slot, process_scope.get());
     const actual = try sha256Path(allocator, stage);
-    if (!std.ascii.eqlIgnoreCase(expected_hex, &actual)) return error.HashMismatch;
+    if (!std.ascii.eqlIgnoreCase(expected_hex, &actual)) {
+        std.debug.print("qpk rollback: the files in {s} changed after they were saved: their digest is {s}, not {s}. Run {f} to install {s} again; then {f} removes that folder\n", .{
+            slot,
+            &actual,
+            expected_hex,
+            process_scope.here(&.{ .{ .id = .clean }, .{ .id = .install, .args = &.{"--frozen"} } }),
+            manifest.LOCK_FILE,
+            process_scope.here(&.{.{ .id = .gc }}),
+        });
+        return error.HashMismatch;
+    }
 
     // The lock inside the store describes its files. `quickpack.lock` can be newer than the store
     // that it replaced, for example after `qpk lock` or `git pull` (#1801).
