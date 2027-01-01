@@ -197,7 +197,7 @@ The author of a `github:` package can publish a version as a GitHub release, wit
 - To always build from the source archive, add `--from-source` to `qpk lock` or `qpk update`. The lock then says `source`, and later installs use the source archive without the flag. `qpk install --from-source` with a `prebuilt` lock stops with `LockFlagConflict`. The message names the command that writes a new lock.
 - The lock records the tag, the kind and the SHA-256 of the source archive. Only a `source` lock also records the archive name. `qpk install --frozen` stops with `RefMoved` if the tag moved or is gone, and with `HashMismatch` if the archive changed.
 
-To publish your own package, read [What you need](../../docs/QUICKPACK-AUTHORING.md#what-you-need) in QUICKPACK-AUTHORING.md.
+To publish your own package, read [What you need](../../docs/QUICKPACK-AUTHORING.md#what-you-need) in QUICKPACK-AUTHORING.md. To help users find it in the search on `qsrv.ai`, add `tags:` under `package:`, for example `tags: [inference, metal]`. [QUICKPACK-AUTHORING.md](../../docs/QUICKPACK-AUTHORING.md#native-c-abi-library-kind-lib) gives the rules for tags.
 
 ### Signed releases
 

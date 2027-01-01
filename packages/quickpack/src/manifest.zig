@@ -31,7 +31,7 @@ pub const MANIFEST_ROOT_KEYS = [_][]const u8{
 pub const PACKAGE_KEYS = [_][]const u8{
     "name",     "version", "description", "license", "publish",    "standalone",
     "kind",     "header",  "language",    "cli",     "tag_prefix", "citation",
-    "bibtex",
+    "bibtex",   "tags",
 };
 pub const ENTRYPOINT_KEYS = [_][]const u8{ "library", "symbol", "shutdown_symbol", "build", "target", "arch" };
 pub const DEP_KEYS = [_][]const u8{
@@ -175,6 +175,27 @@ pub fn envIdent(a: Allocator, name: []const u8) Allocator.Error![]u8 {
 fn sameEnvIdent(x: []const u8, y: []const u8) bool {
     if (x.len != y.len) return false;
     for (x, y) |cx, cy| if (envIdentByte(cx) != envIdentByte(cy)) return false;
+    return true;
+}
+
+/// Most `package.tags` entries that a manifest may have. The registry at qsrv.ai checks the same
+/// rule, so the numbers here and there must agree.
+pub const MAX_PACKAGE_TAGS: usize = 10;
+/// Most characters in one `package.tags` entry.
+pub const MAX_PACKAGE_TAG_LEN: usize = 24;
+/// The `package.tags` rule as the error message says it.
+pub const PACKAGE_TAG_RULES = std.fmt.comptimePrint(
+    "allowed: at most {d} tags, each 1..{d} characters of [a-z0-9-] that starts with a letter or digit, no duplicates",
+    .{ MAX_PACKAGE_TAGS, MAX_PACKAGE_TAG_LEN },
+);
+
+/// True if `tag` is one valid `package.tags` entry: 1..`MAX_PACKAGE_TAG_LEN` characters of
+/// `[a-z0-9-]` that starts with a letter or digit. The count and duplicates are checked by the parser.
+pub fn isValidPackageTag(tag: []const u8) bool {
+    if (tag.len == 0 or tag.len > MAX_PACKAGE_TAG_LEN or tag[0] == '-') return false;
+    for (tag) |c| {
+        if (!(std.ascii.isLower(c) or std.ascii.isDigit(c) or c == '-')) return false;
+    }
     return true;
 }
 
@@ -1991,6 +2012,9 @@ pub const Manifest = struct {
     license: ?[]u8 = null,
     citation: ?[]u8 = null,
     bibtex: ?[]u8 = null,
+    /// `package.tags`, in the order written. Only for search on the registry: qpk checks them
+    /// and writes them back, and they change nothing else.
+    package_tags: std.ArrayListUnmanaged([]u8) = .empty,
     license_policy: ?license.LicensePolicy = null,
     security_policy: ?SecurityPolicy = null,
     endpoints: std.ArrayListUnmanaged([]u8) = .empty,
@@ -2023,6 +2047,8 @@ pub const Manifest = struct {
         if (self.license) |l| a.free(l);
         if (self.citation) |c| a.free(c);
         if (self.bibtex) |b| a.free(b);
+        for (self.package_tags.items) |t| a.free(t);
+        self.package_tags.deinit(a);
         if (self.license_policy) |*lp| lp.deinit(a);
         if (self.security_policy) |*sp| sp.deinit(a);
         for (self.endpoints.items) |ep| a.free(ep);
@@ -2227,6 +2253,29 @@ pub const Manifest = struct {
             }
             if (pm.getOptionalString("cli", where) catch return error.InvalidManifest) |cli| {
                 m.package_cli = try allocator.dupe(u8, cli);
+            }
+            if (pm.getOptionalList("tags", where) catch return error.InvalidManifest) |tag_items| {
+                notePlace(where, pm, "tags", VALUE_NOT_ALLOWED);
+                if (tag_items.len > MAX_PACKAGE_TAGS) {
+                    std.debug.print("qpk: package.tags has {d} tags ({s})\n", .{ tag_items.len, PACKAGE_TAG_RULES });
+                    return error.InvalidManifest;
+                }
+                for (tag_items) |item| {
+                    const tag = item.asString("tags", where) catch return error.InvalidManifest;
+                    if (!isValidPackageTag(tag)) {
+                        std.debug.print("qpk: invalid package.tags entry '{f}' ({s})\n", .{ ScreenText{ .text = tag }, PACKAGE_TAG_RULES });
+                        return error.InvalidManifest;
+                    }
+                    for (m.package_tags.items) |seen| {
+                        if (std.mem.eql(u8, seen, tag)) {
+                            std.debug.print("qpk: duplicate package.tags entry '{f}' ({s})\n", .{ ScreenText{ .text = tag }, PACKAGE_TAG_RULES });
+                            return error.InvalidManifest;
+                        }
+                    }
+                    const dup_tag = try allocator.dupe(u8, tag);
+                    errdefer allocator.free(dup_tag);
+                    try m.package_tags.append(allocator, dup_tag);
+                }
             }
             break :blk_pm pm;
         } else root_map;
@@ -2454,6 +2503,14 @@ pub const Manifest = struct {
                 try w.print("  {s}: ", .{field[0]});
                 try qsyaml.writeScalar(w, value);
                 try w.writeByte('\n');
+            }
+            if (self.package_tags.items.len > 0) {
+                try w.writeAll("  tags: [");
+                for (self.package_tags.items, 0..) |tag, i| {
+                    if (i > 0) try w.writeAll(", ");
+                    try qsyaml.writeFlowScalar(w, tag);
+                }
+                try w.writeAll("]\n");
             }
             if (!self.publishable) try w.writeAll("  publish: false\n");
             if (!self.standalone) try w.writeAll("  standalone: false\n");
@@ -5761,6 +5818,73 @@ test "an error in a manifest names the line and the key (#2090)" {
     }
 }
 
+test "package.tags: a valid list is kept; a list that breaks the rule is refused at the key" {
+    const a = std.testing.allocator;
+    const head = "package:\n  name: demo\n";
+    const ten = "  tags: [t1, t2, t3, t4, t5, t6, t7, t8, t9, t10]\n";
+    const len25 = "abcdefghij-klmnopqrst-123";
+    comptime std.debug.assert(len25.len == MAX_PACKAGE_TAG_LEN + 1);
+    const max_len = len25[0..MAX_PACKAGE_TAG_LEN];
+
+    for ([_]struct { []const u8, []const []const u8 }{
+        .{ head ++ "  tags: [llm, text-gen, 3d, \"123\", x]\n", &.{ "llm", "text-gen", "3d", "123", "x" } },
+        .{ head ++ "  tags:\n    - cuda\n    - metal\n", &.{ "cuda", "metal" } },
+        .{ head ++ ten, &.{ "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10" } },
+        .{ head ++ "  tags: [" ++ max_len ++ "]\n", &.{max_len} },
+        .{ head, &.{} },
+    }) |case| {
+        errdefer std.debug.print("manifest:\n{s}", .{case[0]});
+        var m = try Manifest.parseFromYaml(a, case[0]);
+        defer m.deinit();
+        try std.testing.expectEqual(case[1].len, m.package_tags.items.len);
+        for (case[1], m.package_tags.items) |want, got| try std.testing.expectEqualStrings(want, got);
+        // The tags change nothing that a lock covers.
+        var untagged = try Manifest.parseFromYaml(a, head);
+        defer untagged.deinit();
+        const covered = try m.serializeForFingerprint(a, true);
+        defer a.free(covered);
+        const covered_untagged = try untagged.serializeForFingerprint(a, true);
+        defer a.free(covered_untagged);
+        try std.testing.expectEqualStrings(covered_untagged, covered);
+        // A command that rewrites the file keeps them.
+        const file = try m.fileTextAlloc(a);
+        defer a.free(file);
+        var back = try Manifest.parseFromYaml(a, file);
+        defer back.deinit();
+        try std.testing.expectEqual(case[1].len, back.package_tags.items.len);
+        for (case[1], back.package_tags.items) |want, got| try std.testing.expectEqualStrings(want, got);
+    }
+
+    const at_tags = ": line 3, key 'tags': this value is not allowed";
+    for ([_][2][]const u8{
+        .{ head ++ "  tags: [t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11]\n", at_tags },
+        .{ head ++ "  tags: [llm, LLM]\n", at_tags },
+        .{ head ++ "  tags: [Llm]\n", at_tags },
+        .{ head ++ "  tags: [" ++ len25 ++ "]\n", at_tags },
+        .{ head ++ "  tags: [\"-llm\"]\n", at_tags },
+        .{ head ++ "  tags:\n    - -llm\n", at_tags },
+        .{ head ++ "  tags: [\"\"]\n", at_tags },
+        .{ head ++ "  tags: [text_gen]\n", at_tags },
+        .{ head ++ "  tags: [\"text gen\"]\n", at_tags },
+        .{ head ++ "  tags: [llm, cuda, llm]\n", at_tags },
+        .{ head ++ "  tags: [llm, 7]\n", ": line 3, key 'tags': typed plain scalar must be quoted in string field" },
+        .{ head ++ "  tags: [[llm]]\n", ": line 3, key 'tags': expected string scalar" },
+        .{ head ++ "  tags: [{llm: x}]\n", ": line 3, key 'tags': expected string scalar" },
+        .{ head ++ "  tags: llm\n", ": line 3, key 'tags': expected sequence" },
+        // Only under `package:`.
+        .{ "tags: [llm]\n", ": line 1, key 'tags': unknown key" },
+    }) |case| {
+        errdefer std.debug.print("manifest:\n{s}", .{case[0]});
+        var where: qsyaml.Diagnostic = .{};
+        if (Manifest.parseFromYamlAt(a, case[0], &where)) |m| {
+            var got = m;
+            got.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectEqual(error.InvalidManifest, err);
+        try std.testing.expectFmt(case[1], "{f}", .{ManifestPlace{ .at = &where }});
+    }
+}
+
 test "a lock entry whose fields do not belong together is refused (#2077)" {
     const a = std.testing.allocator;
     const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -6442,6 +6566,9 @@ test "error-path: Manifest.parseFromYaml, Manifest.parseFromYamlAt, Manifest.par
             defer again.deinit();
             var plain = try Manifest.parseFromYamlAt(a, "package:\n  name: app\nlibs:\n  dep: github:acme/dep\n", &where);
             defer plain.deinit();
+            var tagged = try Manifest.parseFromYaml(a, "package:\n  name: app\n  tags: [llm, cuda, text-gen]\n");
+            defer tagged.deinit();
+            try std.testing.expectEqual(@as(usize, 3), tagged.package_tags.items.len);
 
             // One dependency for each way to name a source.
             var all = try Manifest.parseFromYaml(a,
@@ -6540,6 +6667,7 @@ test "error-path: Manifest.serialize, Manifest.serializeForFingerprint, Manifest
         \\  cli: oom
         \\  citation: "OOM Authors (2026). OOM App."
         \\  bibtex: "@software{oom_app, title={OOM App}}"
+        \\  tags: [llm, "123", text-gen]
         \\  publish: false
         \\  standalone: false
         \\endpoints: [metal, cuda]
@@ -6567,6 +6695,8 @@ test "error-path: Manifest.serialize, Manifest.serializeForFingerprint, Manifest
     var back = try Manifest.parseFromYaml(gpa, file);
     defer back.deinit();
     try std.testing.expect(!back.publishable and !back.standalone and back.package_kind.? == .lib);
+    try std.testing.expectEqual(@as(usize, 3), back.package_tags.items.len);
+    for ([_][]const u8{ "llm", "123", "text-gen" }, back.package_tags.items) |want, got| try std.testing.expectEqualStrings(want, got);
     try std.testing.expectEqual(@as(usize, 2), back.endpoints.items.len);
     try std.testing.expectEqualStrings("Dep Authors (2026). Dep Lib.", back.deps.items[0].citation.?);
     try std.testing.expectEqualStrings("@misc{dep2026, title={Dep Lib}}", back.deps.items[0].bibtex.?);
