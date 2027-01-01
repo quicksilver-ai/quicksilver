@@ -1,11 +1,13 @@
 //! Strict CLI argument parser for `quickserve` (`qsrv`).
 
 const std = @import("std");
+const qpl = @import("quickpack_lookup");
 const bench_run = @import("bench_run.zig");
 const browser_guard = @import("browser_guard.zig");
 const http_server = @import("http_server.zig");
 const check_abi = @import("check_abi.zig");
 const kl_eval = @import("kl_eval.zig");
+const recipes = @import("recipes.zig");
 
 pub const DEFAULT_ENGINE: []const u8 = "builtin";
 
@@ -88,7 +90,7 @@ pub const USAGE = std.fmt.comptimePrint(
     \\qsrv — Minimalistic OpenAI-Compatible HTTP Server for Quicksilver (quickserve)
     \\
     \\Usage:
-    \\  qsrv [--model <dir|pkg>] [options]
+    \\  qsrv [<engine>] [--model <dir|pkg>] [options]   (<engine> is the name of an installed engine, as for --engine)
     \\  qsrv bench [--model <dir|pkg>] [--prompts <dir>] [--json <file>] [--runs <dir>] [--sampling <json>] [--settings <json>] [server options]
     \\  qsrv kl-eval --model <dir|pkg> --ref-model <dir|pkg> [kl-eval options]
     \\  qsrv recipe show [--json] [recipe options]   (prints each setting and where it comes from)
@@ -593,7 +595,12 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
             return out;
         }
         if (!std.mem.startsWith(u8, arg, "--")) {
-            return error.UnexpectedPositional;
+            // One word names an installed engine. A library file needs `--engine`.
+            if (mode != .serve or seen_engine or !qpl.isSafeName(arg) or recipes.isDirectLibraryPath(arg)) return error.UnexpectedPositional;
+            seen_engine = true;
+            out.serve.engine = arg;
+            out.serve.engine_set = true;
+            continue;
         }
         const takes_flag = switch (mode) {
             .serve => takesOption(.serve, arg),

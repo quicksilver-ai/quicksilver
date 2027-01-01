@@ -364,7 +364,7 @@ const rows = [_]Row{
     // Trust, scans and builds.
     .{
         .names = &.{"SecurityScanFailed"},
-        .what = "a package was refused, because of code that looks dangerous or files that it must not have",
+        .what = "a package was refused, because it has files that it must not have",
         .tip = "read them before you install or publish it",
     },
     .{

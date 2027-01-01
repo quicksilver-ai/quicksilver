@@ -86,11 +86,7 @@ pub fn scanEntries(allocator: Allocator, repo_root: []const u8, entries: []const
             summary.high_findings += rep.high_count;
             for (rep.findings.items) |f| {
                 if (f.severity != .high) continue;
-                if (f.line > 0) {
-                    std.debug.print("qpk-short-names-scan: [HIGH] {s}:{d} ({s}): {s}\n", .{ f.path, f.line, f.rule, f.detail });
-                } else {
-                    std.debug.print("qpk-short-names-scan: [HIGH] {s} ({s}): {s}\n", .{ f.path, f.rule, f.detail });
-                }
+                std.debug.print("qpk-short-names-scan: [HIGH] {s} ({s}): {s}\n", .{ f.path, f.rule, f.detail });
             }
             std.debug.print(
                 "qpk-short-names-scan: paranoid security scan blocked '{s}' ({s}, {d} HIGH finding(s))\n",
@@ -258,7 +254,7 @@ test "error-path: scanEntries" {
 
     // 5. Package containing a HIGH finding fails closed (same rule as qpk install).
     try tmp.dir.createDirPath(io, "packages/dirty_pkg/src");
-    try tmp.dir.writeFile(io, .{ .sub_path = "packages/dirty_pkg/src/main.zig", .data = "//! runs without sudo here\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/dirty_pkg/src/weights.pkl", .data = "x" });
     const dirty_entries = [_]short_names.Entry{
         .{ .short_name = "c1", .package_name = "clean_pkg", .subdir = "packages/clean_pkg", .kind = .lib, .requires_zig = true, .description = "c1" },
         .{ .short_name = "d1", .package_name = "dirty_pkg", .subdir = "packages/dirty_pkg", .kind = .lib, .requires_zig = true, .description = "d1" },

@@ -92,7 +92,6 @@ Quicksilver pins **Zig 0.17.1** (in `build.zig.zon`). `zig build test` also need
    - Never swap or delete a served kernel without proving **both** bit-exact parity (`0-ULP` for lossless paths, zero nondeterministic float atomics, explicit `MathMode`) and full-range hardware timing across decode (`M=1`), speculative verify (`M=2..8`), prompt tails (`M=9..16`), and prefill (`M=64..4096+`).
 7. **Hygiene & zero-secret discipline**:
    - Never commit API keys, tokens, private hostnames, personal filesystem paths, or internal codenames in source, docs, recipes, tests, or skills.
-   - Do not add new `security.waive:` entries in `packages/quickpack/quickpack.yaml` for docs or skills; write scanner-clean text instead.
 
 ---
 
