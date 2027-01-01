@@ -2115,8 +2115,8 @@ test "quickserve tokenizer: clear early diagnostic when weight directory lacks t
 
         const msg = try qs.tokenizer.formatOpenModelDirErrorAlloc(gpa, dir_path, error.NotFound, "");
         defer gpa.free(msg);
-        try std.testing.expect(std.mem.indexOf(u8, msg, "missing tokenizer.json") != null);
-        try std.testing.expect(std.mem.indexOf(u8, msg, "tiktoken.model") == null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "has no tokenizer: qsrv reads tokenizer.json, tiktoken.model or a .gguf file") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "download the model again") != null);
     }
 
     // 4. A directory that does not exist is named as such, not as a pack without tokenizer.json.

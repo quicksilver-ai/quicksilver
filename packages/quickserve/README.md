@@ -191,6 +191,7 @@ When the server does not start:
 | `no --model specified and no '.quickpack/' store found` | Pass `--model <dir>`, start `qsrv` in a `qpk` project, or install a model for your user with `qpk install`. |
 | `cannot find your own packages: QUICKPACK_HOME (or HOME) must be a full path without '..'` | Set the variable to a path that begins with `/`. |
 | `weight directory '…' is missing tokenizer.json` | Add the file `tokenizer.json` of the model to the weight pack. |
+| `weight directory '…' has no tokenizer: …` | The folder has none of `tokenizer.json`, `tiktoken.model` and a `.gguf` file. If its download was interrupted, download the model again. Otherwise add the tokenizer file of the model to the weight pack. |
 | `tiktoken.model needs …` | `tokenizer_config.json` does not say how to use `tiktoken.model`. Add the `tokenizer.json` of the model to the weight pack. |
 | `the model has no chat template …` | `qsrv` runs, but chat requests get the status 501. Start it with `--chat-template <file>`, or use `/v1/completions`. |
 | `failed to open the chat template 'chat_template.jinja' of the engine package '…'` | The file is there, but `qsrv` cannot use it. Report it to the author of the engine. Until then, pass `--chat-template <file>`. |
