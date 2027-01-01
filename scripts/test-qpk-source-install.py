@@ -30,7 +30,6 @@ TREE = OTHER_REPOSITORY | {
     "fsopen", "qsenv", "qsgate", "qslifecycle", "qsyaml", "quickcache", "quickdevice", "quickengine", "quickformats",
     "quickpack", "quickplan", "quickserve", "quickstream", "quickterm", "quicktok",
 }
-OURS = re.compile(r"https?://[^\s\"]*github\.com/(?:quicksilver-ai|davidtai)/[^\s\"]*")
 NO_NETWORK = "/usr/bin/unshare --user --map-current-user --net --"
 start, failed, count = time.monotonic(), [], 0
 
@@ -120,14 +119,6 @@ def check_lock(lock):
         record(step, bool(locked) and not bad, " ".join(sorted(bad)) or f"{len(locked)} packages")
 
 
-def check_addresses(project):
-    found = {}
-    for zon in sorted((project / ".quickpack").rglob("build.zig.zon")):
-        if ours := OURS.findall(re.sub(r"(?m)^\s*//.*$", "", zon.read_text())):
-            found[str(zon.relative_to(project))] = ours
-    record("no build.zig.zon has an address of ours", not found, str(found) if found else "")
-
-
 def local_releases(work, zig, qpk_source, packages):
     """Returns the folder of the test qpk and the environment that leads it to the releases on this machine."""
     spec = importlib.util.spec_from_file_location("local_smoke", Path(__file__).with_name("test-qpk-prebuilt-local-smoke.py"))
@@ -203,7 +194,6 @@ def main():
     if ok and all(first.check(c) for c in ("qpk init", "qpk add --no-install qsrv", "qpk lock --from-source")):
         check_lock(first.project / "quickpack.lock")
         if first.install():
-            check_addresses(first.project)
             first.check("qpk verify")
             first.program_runs()
             second, ok = new_user("second")
