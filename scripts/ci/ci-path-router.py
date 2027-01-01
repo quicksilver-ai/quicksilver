@@ -479,10 +479,12 @@ FUSION_KERNEL_GLOBS: tuple[str, ...] = (
 
 # Op-specific Zig & GPU test files.
 OP_ZIG_EXACT: dict[str, tuple[str, ...]] = {
-    "packages/groups/ops/src/mlx_nax_sdpa.zig": ("sdpa",),
-    "packages/groups/ops/src/mlx_sdpa_stock.zig": ("sdpa",),
-    "packages/groups/ops/src/mlx_nax_gemm.zig": ("matmul",),
-    "packages/groups/ops/src/mlx_nax_qmm.zig": ("quant",),
+    "packages/quickgroup-ops-host/src/mlx_nax_sdpa.zig": ("sdpa",),
+    "packages/quickgroup-ops-host/src/mlx_sdpa_stock.zig": ("sdpa",),
+    "packages/quickgroup-ops-host/src/mlx_nax_gemm.zig": ("matmul",),
+    "packages/quickgroup-ops-host/src/mlx_nax_qmm.zig": ("quant",),
+    "packages/quickgroup-nax-bf16-host/src/dispatch.zig": ("fusion",),
+    "packages/quickgroup-nax-int8-host/src/dispatch.zig": ("fusion",),
     "packages/quickmlx/src/mlx_mxfp.zig": ("quant",),
     "packages/quickmlx/test/quant_admit_rows.zig": ("quant",),
     "packages/qs_test_support/src/rms_reference.zig": ("norm",),
@@ -548,11 +550,10 @@ GROUP_SCAFFOLD_DEFAULTS: dict[str, tuple[str, ...]] = {
     "nax_int8": ("fusion",),
     "ops": ("sdpa", "matmul", "quant", "norm", "reduce", "rope", "movement"),
 }
-# Host code is no scaffold: tests of several families dispatch it, so a change runs the full set. The files of the ops
-# group that belong to one family are in OP_ZIG_EXACT, and ops.zig is a hub file.
+# The host code in packages/quickgroup-*-host is no scaffold: tests of several families dispatch it, so a change runs the
+# full set. Its files that belong to one family are in OP_ZIG_EXACT, and ops.zig is a hub file.
 GROUP_SCAFFOLD_RE = re.compile(
-    r"^(?!packages/groups/(?:llm/src/(?:host|kv|llm)|ops/src/(?:host|cuda_tuning))\.zig$)"
-    r"packages/groups/(elem|formats|fusion|gather|llm|nax|nax_bf16|nax_int8|ops)/"
+    r"^packages/groups/(elem|formats|fusion|gather|llm|nax|nax_bf16|nax_int8|ops)/"
     r"(backends\.tsv|root\.zig|msl\.zig|quickpack\.yaml|NOTICE|src/.*\.zig|test/.*\.zig)$"
 )
 
@@ -572,6 +573,8 @@ NON_GPU_GLOBS: tuple[str, ...] = (
     "packages/quickquant/**",
     "packages/quickweights/**",
     "packages/quickkv/**",
+    "packages/quickgroup-*-host/NOTICE",
+    "packages/quickgroup-*-host/quickpack.yaml",
     "packages/quickllm/quickpack.yaml",
     "packages/quickllm/src/op_contract_tests.zig",
     "packages/quickllm/src/residency_hold_tests.zig",
@@ -618,7 +621,7 @@ HUB_FILES = frozenset({
     "scripts/abi/parity-host-dependent.tsv",
     "scripts/abi/parity.c",
     "scripts/abi/parity.py",
-    "packages/groups/ops/src/ops.zig",
+    "packages/quickgroup-ops-host/src/ops.zig",
     "packages/quickmlx/src/mlx.zig",
     "packages/quickmlx/src/stock_route.zig",
     "packages/quickmlx/src/exports.zig",
@@ -626,7 +629,7 @@ HUB_FILES = frozenset({
     "build.zig",
 })
 
-# Symbol-name classifier for diff hunks in packages/groups/ops/src/ops.zig, packages/quickmlx/src/mlx.zig, packages/quickmlx/src/stock_route.zig.
+# Symbol-name classifier for diff hunks in packages/quickgroup-ops-host/src/ops.zig, packages/quickmlx/src/mlx.zig, packages/quickmlx/src/stock_route.zig.
 # Ordered specifically; any shared/infrastructure declaration not matching fails closed to `full`.
 ZIG_SYMBOL_RULES: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
     (re.compile(r"(?:sdpa|attn|attention|scaled_dot_product)", re.I), ("sdpa",)),
@@ -1557,7 +1560,7 @@ def _plan_pr_scopes(
                 ok, why = _analyze_build_zig(repo, left_sha, head_sha, has_mapped_kernel)
                 if not ok:
                     return full(why)
-            elif hp in ("packages/groups/ops/src/ops.zig", "packages/quickmlx/src/mlx.zig", "packages/quickmlx/src/stock_route.zig"):
+            elif hp in ("packages/quickgroup-ops-host/src/ops.zig", "packages/quickmlx/src/mlx.zig", "packages/quickmlx/src/stock_route.zig"):
                 ok, fams, direct_exps, direct_gpu, why = _analyze_zig_hub(
                     repo, hp, left_sha, head_sha, OP_ZIG_EXACT, native_exports, all_table_exports
                 )
@@ -1736,6 +1739,7 @@ LINUX_GPU_OP_ONLY_GLOBS: tuple[str, ...] = (
     "packages/groups/*/msl.zig",
     "packages/groups/*/NOTICE",
     "packages/groups/*/src/**",
+    "packages/quickgroup-*-host/src/**",
     "packages/groups/*/test/**",
     "packages/groups/fusion_gen_main.zig",
     "packages/mlx_stock_metal/**",

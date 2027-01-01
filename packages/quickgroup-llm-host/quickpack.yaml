@@ -1,0 +1,41 @@
+package:
+  name: quickgroup-llm-host
+  version: 0.1.0
+  standalone: false
+  publish: false
+  kind: lib
+  license: Apache-2.0
+  language: zig
+  description: "Zig code that dispatches the kernels of quickgroup-llm"
+
+scripts:
+  test: zig build quickgroup-llm-host-test
+
+libs:
+  quickcache:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickcache
+    version: "^0.1.0"
+
+dependencies:
+  op_contract:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/op_contract
+    version: "^0.1.0"
+  quickgroup-elem:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/groups/elem
+    version: "^0.1.0"
+  quickgroup-llm:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/groups/llm
+    version: "^0.1.0"
+  quickgroup-ops-host:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-ops-host
+    version: "^0.1.0"

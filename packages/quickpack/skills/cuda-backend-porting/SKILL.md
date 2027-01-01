@@ -12,7 +12,7 @@ description: >-
 
 Use this skill when you change the CUDA backend (`src/backend/cuda.zig`, `src/backend/cuda_api.zig`), the plugin `packages/backends/quickcuda`, or a CUDA kernel of an operation.
 
-The backend runs on 64-bit Linux. Only two operations have a CUDA kernel: `rmsNorm` (`packages/groups/ops/src/rmsnorm.cu`) and `fusedGateUp` (`packages/groups/llm/src/fused_gate_up.cu`). All other operations return `UnsupportedOperation`. The backend cannot run a model yet. See `packages/backends/quickcuda/README.md`.
+The backend runs on 64-bit Linux. Only two operations have a CUDA kernel: `rmsNorm` (`packages/quickgroup-ops-host/src/rmsnorm.cu`) and `fusedGateUp` (`packages/quickgroup-llm-host/src/fused_gate_up.cu`). All other operations return `UnsupportedOperation`. The backend cannot run a model yet. See `packages/backends/quickcuda/README.md`.
 
 ---
 

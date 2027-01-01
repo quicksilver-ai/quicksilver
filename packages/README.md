@@ -30,6 +30,7 @@ These words appear on many pages. A *kernel* is a function that runs on the GPU.
 | [groups](groups/README.md) | GPU kernels, grouped by what they compute. | Zig |
 | [mlx_stock_metal](mlx_stock_metal/README.md) | Unchanged source files from MLX, mostly Metal kernels. | Zig |
 | [quickgroup-catalog](quickgroup-catalog/README.md) | Lists the Metal kernels that the build precompiles, and gives them to the Metal backend. | Zig |
+| [quickgroup-ops-host](quickgroup-ops-host/README.md), [quickgroup-llm-host](quickgroup-llm-host/README.md), [quickgroup-nax-bf16-host](quickgroup-nax-bf16-host/README.md), [quickgroup-nax-int8-host](quickgroup-nax-int8-host/README.md) | Run the kernels of the group with the same name. | Zig |
 
 These small packages support the others:
 
@@ -73,7 +74,7 @@ Without a version, `qpk` takes the commit that it was built from (`qpk --version
 | quickmetal | Run `qpk add backend:metal`, then `qpk install` to build it. |
 | quickcuda | Run `qpk add backend:cuda` on a computer with an NVIDIA GPU, then `qpk install`. We have not tested this. |
 | qsrv, from quickserve | `qpk install qsrv` installs the signed release; it needs qpk 0.7.0 or newer. A `qpk` built from `main` can [download the source of one commit](quickserve/README.md#install-with-qpk), and you build it. |
-| quickbatch, quickdraft, quickformats, quickllm, quickmlx, quickquant, quicktok, quickweights, mlx_stock_metal and the kernel groups | Refused, because they are internal parts of this repository. |
+| quickbatch, quickdraft, quickformats, quickllm, quickmlx, quickquant, quicktok, quickweights, mlx_stock_metal, the kernel groups and their `-host` packages | Refused, because they are internal parts of this repository. |
 | quickhip, quickrdna4 | Not accepted as a backend. |
 
 For the packages that fail or are refused, clone the repository. To get `qsrv`, [build it](quickserve/README.md#build-from-source). To use a library, continue with the next section.

@@ -48,6 +48,7 @@ cuda_files	packages/quickcache
 cuda_files	packages/quickdevice
 cuda_files	packages/quickformats
 cuda_files	packages/quickgroup-catalog
+cuda_files	packages/quickgroup-ops-host
 cuda_files	packages/quickplan
 cuda_files	packages/quickterm
 cuda_files	packages/quicktok

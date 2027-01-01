@@ -101,9 +101,9 @@ pub const rows = [_]Row{
         .added_by = "mlx-tg-owner",
         .scope = &.{""},
         .owners = &.{
-            .{ .path = "packages/groups/ops/src/ops.zig", .decl = "mlxThreadgroupThreads" },
-            .{ .path = "packages/groups/ops/src/ops.zig", .decl = "mlxThreadgroupThreadsWithMax" },
-            .{ .path = "packages/groups/ops/src/ops.zig", .decl = "mlxRequiredThreadgroupThreads" },
+            .{ .path = "packages/quickgroup-ops-host/src/ops.zig", .decl = "mlxThreadgroupThreads" },
+            .{ .path = "packages/quickgroup-ops-host/src/ops.zig", .decl = "mlxThreadgroupThreadsWithMax" },
+            .{ .path = "packages/quickgroup-ops-host/src/ops.zig", .decl = "mlxRequiredThreadgroupThreads" },
         },
         .allow = &.{},
         .include_tests = false,
@@ -173,7 +173,7 @@ test "live rows MO-1 and MO-2 (#562): ops and mlx_* cannot read the default orde
         "fn sigmoidRoute(dev: *const Device) bool { return dev.env.math_order == .mlx; }\n",
     };
     try std.testing.expectEqual(row1.rule.names_only_in_owners.names.len, bad_reads.len);
-    for ([_][]const u8{ "packages/groups/ops/src/ops.zig", "packages/quickmlx/src/mlx.zig", "packages/groups/ops/src/mlx_nax_qmm.zig" }) |path| {
+    for ([_][]const u8{ "packages/quickgroup-ops-host/src/ops.zig", "packages/quickmlx/src/mlx.zig", "packages/quickgroup-ops-host/src/mlx_nax_qmm.zig" }) |path| {
         for (bad_reads) |src| {
             try expectCleanParse(a, src);
             var rep = try zc.checkSource(a, path, src, &single1, NO_ALLOW);
@@ -220,7 +220,7 @@ test "live rows MO-1 and MO-2 (#562): ops and mlx_* cannot read the default orde
             var rep = try zc.checkSource(a, "packages/quickmlx/src/mlx.zig", src, &single2, NO_ALLOW);
             defer rep.deinit(a);
             try std.testing.expect(hasFindingId(&rep, "MO-2"));
-            var r_scope = try zc.checkSource(a, "packages/groups/ops/src/ops.zig", src, &single2, NO_ALLOW);
+            var r_scope = try zc.checkSource(a, "packages/quickgroup-ops-host/src/ops.zig", src, &single2, NO_ALLOW);
             defer r_scope.deinit(a);
             try std.testing.expect(!hasFindingId(&r_scope, "MO-2"));
         }
@@ -246,7 +246,7 @@ test "live rows MO-1 and MO-2 (#562): ops and mlx_* cannot read the default orde
         };
         for (bad_launches) |src| {
             try expectCleanParse(a, src);
-            var rep = try zc.checkSource(a, "packages/groups/ops/src/ops.zig", src, &single_tg, NO_ALLOW);
+            var rep = try zc.checkSource(a, "packages/quickgroup-ops-host/src/ops.zig", src, &single_tg, NO_ALLOW);
             defer rep.deinit(a);
             try std.testing.expect(hasFindingId(&rep, "TG-1"));
         }
@@ -257,7 +257,7 @@ test "live rows MO-1 and MO-2 (#562): ops and mlx_* cannot read the default orde
         };
         for (ok_launches) |src| {
             try expectCleanParse(a, src);
-            var rep = try zc.checkSource(a, "packages/groups/ops/src/ops.zig", src, &single_tg, NO_ALLOW);
+            var rep = try zc.checkSource(a, "packages/quickgroup-ops-host/src/ops.zig", src, &single_tg, NO_ALLOW);
             defer rep.deinit(a);
             try std.testing.expect(!hasFindingId(&rep, "TG-1"));
         }

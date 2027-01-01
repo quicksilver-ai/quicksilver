@@ -123,7 +123,7 @@ pub fn llmUnitMathMode(is_metal: bool, declared: kg_llm.UnitMathMode) MathMode {
 }
 
 /// Single-owner tile geometry for NAX BF16 split-K and fused GEMM specializations
-/// (shared with `packages/groups/ops/src/mlx_nax_gemm.zig` so AOT unit instantiation and runtime dispatch cannot drift).
+/// (shared with `packages/quickgroup-ops-host/src/mlx_nax_gemm.zig` so AOT unit instantiation and runtime dispatch cannot drift).
 pub const NaxGemmTile = struct {
     bm: u32,
     bn: u32,

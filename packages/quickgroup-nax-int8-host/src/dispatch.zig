@@ -15,7 +15,7 @@ const fusion = @import("quickgroup_fusion");
 const fusion_gen = @import("qs_fusion_generated");
 
 const op_contract = qs.op_contract;
-const graphs = @import("graphs.zig");
+const graphs = @import("quickgroup_nax_int8").graphs;
 
 pub const NaxInt8GemmParams = graphs.NaxInt8GemmHint4lG16Bf16Params;
 pub const NaxInt8GemvParams = graphs.NaxInt8GemvParams;
