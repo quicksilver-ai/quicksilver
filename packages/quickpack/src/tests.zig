@@ -11391,6 +11391,39 @@ test "#466 P20: LockEntry.displayVersionAlloc routes through installedManifest a
     try std.testing.expect(sym_v == null);
 }
 
+test "#2090: LockEntry.displayVersionAlloc reads the tag prefix of the release that a package from a subfolder pins" {
+    const alloc = std.testing.allocator;
+
+    var entry: manifest.LockEntry = .{
+        .name = try alloc.dupe(u8, "quickserve"),
+        .kind = .lib,
+        .source = .github,
+        .resolved = try alloc.dupe(u8, "git+https://github.com/quicksilver-ai/quicksilver.git"),
+        .subdir = try alloc.dupe(u8, "packages/quickserve"),
+        .commit = try alloc.dupe(u8, "48efb88bc6c2abcdef0123456789abcdef012345"),
+        .tag = try alloc.dupe(u8, "qsrv-v0.1.4"),
+        .archive_sha256 = try alloc.dupe(u8, "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"),
+        .sha256 = try alloc.dupe(u8, "sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+    };
+    defer entry.deinit(alloc);
+    try entry.edges.append(alloc, .{
+        .from = try alloc.dupe(u8, "root:global"),
+        .want = try alloc.dupe(u8, "^0.1.4"),
+        .tag = try alloc.dupe(u8, "qsrv-v0.1.4"),
+    });
+
+    const pinned = try entry.displayVersionAlloc(alloc, null);
+    defer if (pinned) |v| alloc.free(v);
+    try std.testing.expectEqualStrings("0.1.4", pinned orelse "null");
+
+    // Without a release pin the lock does not say which prefix names the package.
+    alloc.free(entry.archive_sha256.?);
+    entry.archive_sha256 = null;
+    const unpinned = try entry.displayVersionAlloc(alloc, null);
+    if (unpinned) |v| alloc.free(v);
+    try std.testing.expect(unpinned == null);
+}
+
 test "#466 F-P21: backend library names share one rule; unloadable refused, helpers still wired" {
     const backend_catalog = @import("backend_catalog");
     const alloc = std.testing.allocator;

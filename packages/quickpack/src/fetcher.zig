@@ -3705,15 +3705,7 @@ pub fn findMatchingRecord(
                 if (!rec.isRange()) continue;
                 if (dep.source == .github or dep.source == .git) {
                     const tag = rec.tag orelse continue;
-                    const parsed = semver.parseTagVersion(tag, scope_names, dep.subdir == null) orelse blk_custom: {
-                        // A release-pinned lock entry (`entry.tag == rec.tag` + `archive_sha256`)
-                        // may carry a custom `package.tag_prefix` (e.g. `qpk-v0.7.0` for `quickpack`).
-                        const locked_tag = entry.tag orelse break :blk_custom null;
-                        if (entry.archive_sha256 == null or !std.mem.eql(u8, locked_tag, tag)) break :blk_custom null;
-                        const dash_v = std.mem.lastIndexOf(u8, tag, "-v") orelse break :blk_custom null;
-                        if (dash_v == 0) break :blk_custom null;
-                        break :blk_custom semver.parseTagVersion(tag, &.{tag[0..dash_v]}, false);
-                    } orelse continue;
+                    const parsed = entry.edgeTagVersion(tag, scope_names, dep.subdir == null) orelse continue;
                     var parsed_range = semver.Range.parse(allocator, ver_range) catch continue;
                     defer parsed_range.deinit(allocator);
                     if (!parsed_range.matches(parsed.version)) continue;

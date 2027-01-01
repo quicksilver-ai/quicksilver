@@ -3895,6 +3895,18 @@ pub const LockEntry = struct {
         return slotKeyDigest(base, self.commit);
     }
 
+    /// The version in `tag`, the tag of an edge of this entry. A release-pinned entry (`tag` equal to the
+    /// entry's `tag`, with `archive_sha256`) may use the `package.tag_prefix` of its release, which is not
+    /// in `scope_names` (e.g. `qsrv-v0.1.4` for `quickserve`).
+    pub fn edgeTagVersion(self: *const LockEntry, tag: []const u8, scope_names: []const []const u8, allow_unscoped: bool) ?semver.ParsedTag {
+        if (semver.parseTagVersion(tag, scope_names, allow_unscoped)) |parsed| return parsed;
+        const locked_tag = self.tag orelse return null;
+        if (self.archive_sha256 == null or !std.mem.eql(u8, locked_tag, tag)) return null;
+        const dash_v = std.mem.lastIndexOf(u8, tag, "-v") orelse return null;
+        if (dash_v == 0) return null;
+        return semver.parseTagVersion(tag, &.{tag[0..dash_v]}, false);
+    }
+
     /// Display-only version string: highest SemVer tag across `edges[].tag`, or the installed
     /// package manifest version if available. Never used for slot or resolution decisions.
     pub fn displayVersionAlloc(self: *const LockEntry, a: Allocator, st_opt: ?*const store.Store) Allocator.Error!?[]u8 {
@@ -3914,7 +3926,7 @@ pub const LockEntry = struct {
         var best_ver: ?semver.Version = null;
         for (self.edges.items) |edge| {
             const tag = edge.tag orelse continue;
-            const parsed = semver.parseTagVersion(tag, scope_buf[0..scope_len], self.subdir == null) orelse continue;
+            const parsed = self.edgeTagVersion(tag, scope_buf[0..scope_len], self.subdir == null) orelse continue;
             if (best_ver == null or semver.Version.order(parsed.version, best_ver.?) == .gt) {
                 best_ver = parsed.version;
             }
