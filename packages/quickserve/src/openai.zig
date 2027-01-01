@@ -1037,15 +1037,18 @@ pub fn parseCompletionRequest(
     return .{ .ok = out };
 }
 
-pub fn mapVerdictError(verdict: qe.Verdict) ErrorResponse {
-    const why = verdict.whySlice();
-    const msg = if (why.len > 0) why else switch (verdict.code) {
+/// The message is a copy of the reason text in `arena`, because `verdict` is often a local of the caller.
+/// Without memory for the copy it is the text of the verdict's code.
+pub fn mapVerdictError(arena: Allocator, verdict: *const qe.Verdict) ErrorResponse {
+    const by_code: []const u8 = switch (verdict.code) {
         .ok => "ok",
         .unsupported => "unsupported capability or option",
         .too_large => "request exceeds model context window",
         .busy => "engine queue is full; retry later",
         .failed => "engine execution failed",
     };
+    const why = verdict.whySlice();
+    const msg = if (why.len > 0) arena.dupe(u8, why) catch by_code else by_code;
     return switch (verdict.code) {
         .ok => .{ .status = .ok, .message = msg, .err_type = "ok" },
         .unsupported => .{ .status = .bad_request, .message = msg, .err_type = "invalid_request_error", .code = "unsupported_capability" },
@@ -1118,9 +1121,11 @@ pub const ActiveGeneration = struct {
         err: ErrorResponse,
     };
 
+    /// `arena` holds the message of an `.err` result, so it must live until the answer is written.
     pub fn start(
         io: std.Io,
         gpa: Allocator,
+        arena: Allocator,
         host: *engine_host.EngineHost,
         tracker: ?InflightTracker,
         prompt_tokens: []const u32,
@@ -1129,12 +1134,13 @@ pub const ActiveGeneration = struct {
         req_logprobs: u8,
         diag_ctx: DiagContext,
     ) StartResult {
-        return startWithToolGate(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, .{}, null, diag_ctx);
+        return startWithToolGate(io, gpa, arena, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, .{}, null, diag_ctx);
     }
 
     pub fn startWithToolGate(
         io: std.Io,
         gpa: Allocator,
+        arena: Allocator,
         host: *engine_host.EngineHost,
         tracker: ?InflightTracker,
         prompt_tokens: []const u32,
@@ -1145,12 +1151,13 @@ pub const ActiveGeneration = struct {
         tool_gate: ?*const qe.ToolGate,
         diag_ctx: DiagContext,
     ) StartResult {
-        return startFull(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, false, cache, tool_gate, diag_ctx);
+        return startFull(io, gpa, arena, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, false, cache, tool_gate, diag_ctx);
     }
 
     pub fn startWithCache(
         io: std.Io,
         gpa: Allocator,
+        arena: Allocator,
         host: *engine_host.EngineHost,
         tracker: ?InflightTracker,
         prompt_tokens: []const u32,
@@ -1160,12 +1167,13 @@ pub const ActiveGeneration = struct {
         cache: qe.CacheHint,
         diag_ctx: DiagContext,
     ) StartResult {
-        return startFull(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, false, cache, null, diag_ctx);
+        return startFull(io, gpa, arena, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, false, cache, null, diag_ctx);
     }
 
     pub fn startWithCacheAndPromptLogprobs(
         io: std.Io,
         gpa: Allocator,
+        arena: Allocator,
         host: *engine_host.EngineHost,
         tracker: ?InflightTracker,
         prompt_tokens: []const u32,
@@ -1176,12 +1184,13 @@ pub const ActiveGeneration = struct {
         cache: qe.CacheHint,
         diag_ctx: DiagContext,
     ) StartResult {
-        return startFull(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, prompt_logprobs, cache, null, diag_ctx);
+        return startFull(io, gpa, arena, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, prompt_logprobs, cache, null, diag_ctx);
     }
 
     fn startFull(
         io: std.Io,
         gpa: Allocator,
+        arena: Allocator,
         host: *engine_host.EngineHost,
         tracker: ?InflightTracker,
         prompt_tokens: []const u32,
@@ -1217,7 +1226,7 @@ pub const ActiveGeneration = struct {
         };
 
         if (qe.refusal(host.info.caps, qe.needs(&qe_req))) |cap_verdict| {
-            return .{ .err = mapVerdictError(cap_verdict) };
+            return .{ .err = mapVerdictError(arena, &cap_verdict) };
         }
 
         var lp_ring_opt: ?*stream_bridge.SpscLogprobRing(stream_bridge.RING_CAPACITY) = null;
@@ -1295,7 +1304,7 @@ pub const ActiveGeneration = struct {
                     sink.writeRefusal(io, diag_ctx.clock.nowNs(io), 429, "engine_busy", host);
                 }
             }
-            return .{ .err = mapVerdictError(submit_verdict) };
+            return .{ .err = mapVerdictError(arena, &submit_verdict) };
         }
         if (tracker) |t| {
             t.confirmSubmitted(req_id);
@@ -1589,7 +1598,7 @@ pub fn collectNonStreamingWithPassthrough(
 
     if (terminal.reason == .failed and !stopped_by_seq) {
         gen.setFinish(.failed, terminal);
-        return .{ .err = mapVerdictError(terminal.verdict) };
+        return .{ .err = mapVerdictError(arena, &terminal.verdict) };
     }
 
     if (!stopped_by_seq) {
@@ -2533,6 +2542,7 @@ pub fn handleCompletions(
     var gen = switch (ActiveGeneration.startWithCacheAndPromptLogprobs(
         io,
         gpa,
+        arena,
         host,
         tracker,
         prompt_tokens,
