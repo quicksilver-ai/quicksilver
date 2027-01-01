@@ -1158,32 +1158,34 @@ const Command = struct {
                 c.stream.d.pop();
             } else |_| {}
         }
-        for (c.work.items) |item| switch (item) {
-            .graph => |g| release(g),
-            .launch => {},
-        };
-        for (c.kernels.items) |k| release(k);
-        for (c.buffers.items) |b| release(b);
+        // After an end without proof the GPU may still use all of this.
+        if (c.status != hal.CMD_STATUS_NOT_TERMINAL) {
+            for (c.work.items) |item| switch (item) {
+                .graph => |g| release(g),
+                .launch => {},
+            };
+            for (c.kernels.items) |k| release(k);
+            for (c.buffers.items) |b| release(b);
+        }
         for (c.signals.items) |signal| release(signal.event);
         c.arena.deinit();
         release(c.stream);
     }
-    /// Waits for launches of a commit that failed part way. The completion thread never saw it.
-    /// If the context cannot be made current, here or in `waitMarker`, nothing shows that the GPU
-    /// stopped, and an unretained command still gives back its buffers.
-    fn drainFailedCommit(c: *Command) void {
-        const s = c.stream;
-        s.d.push() catch return;
-        defer s.d.pop();
-        s.sync() catch {};
-    }
-    /// Returns the CUDA error, 0 for none.
-    fn waitMarker(c: *Command) c_int {
+    /// Waits for the GPU without an open `Submission`, see `Stream.sync`. A commit that failed part way
+    /// has no marker behind its launches, so this waits for the whole stream then.
+    /// Returns the CUDA error, 0 if the GPU is proven done with the command.
+    fn waitGpu(c: *Command) c_int {
         const d = c.stream.d;
         const pushed = d.cu.cuCtxPushCurrent_v2(d.ctx);
         if (pushed != 0) return pushed;
         defer d.pop();
+        if (c.failure != null) return d.cu.cuStreamSynchronize(c.stream.raw);
         return d.cu.cuEventSynchronize(c.marker.?);
+    }
+    fn queue(c: *Command) void {
+        c.queued = true;
+        retain(c);
+        c.stream.completer.push(&c.entry);
     }
     fn failed(c: *Command) Error!void {
         var name: ?[*:0]const u8 = null;
@@ -1204,7 +1206,8 @@ const Command = struct {
     /// Completion thread only: `wait` sleeps until `entry.done`.
     fn awaitGpu(e: *Completer.Entry, _: u64) bool {
         const c = fromEntry(e);
-        c.result = c.waitMarker();
+        // A commit that failed part way has its result already.
+        if (c.result == 0) c.result = c.waitGpu();
         return c.result == 0;
     }
     fn complete(e: *Completer.Entry, proven: bool) void {
@@ -1704,16 +1707,19 @@ fn commit(p: H) Error!void {
     if (c.submitted) return error.CommandBufferCommitFailed;
     const s = c.stream;
     if (s.completer.inHandler()) return api.fail(error.CommandBufferCommitFailed,"a completion handler cannot commit on its own stream",.{});
-    const sub = s.submit();
-    defer sub.end();
-    enqueue(c, sub) catch |err| {
-        c.failure = err;
-        return err;
-    };
-    for (c.signals.items) |signal| _ = signal.event.submitted.fetchMax(signal.value,.release);
-    c.queued = true;
-    retain(c);
-    s.completer.push(&c.entry);
+    {
+        const sub = s.submit();
+        defer sub.end();
+        if (enqueue(c, sub)) |_| {
+            for (c.signals.items) |signal| _ = signal.event.submitted.fetchMax(signal.value,.release);
+            return c.queue();
+        } else |err| c.failure = err;
+    }
+    if (c.submitted) c.result = c.waitGpu();
+    if (c.result == 0) return c.failure.?;
+    // Not proven done: the commit succeeds and the command ends as `CMD_STATUS_NOT_TERMINAL`. Its
+    // signals stay unsubmitted, so no later command can depend on them.
+    c.queue();
 }
 fn addCompletedHandler(p: H,fn_ptr: hal.CmdCompletedFn,ctx: ?H) Error!void {
     const c = as(Command,p);
@@ -1730,11 +1736,7 @@ fn wait(p: H, _: u64) Error!hal.Timing {
     if (c.status != 0) try c.failed();
     return .{};
 }
-fn cmdRelease(p: H) void {
-    const c = as(Command,p);
-    if (c.submitted and !c.queued) c.drainFailedCommit();
-    release(c);
-}
+fn cmdRelease(p: H) void { release(as(Command,p)); }
 fn commitWait(p: H, spin_ns: u64) Error!hal.Timing {
     commit(p) catch |err| { cmdRelease(p); return err; };
     return wait(p, spin_ns);
