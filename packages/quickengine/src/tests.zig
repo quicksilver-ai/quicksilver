@@ -4310,9 +4310,9 @@ test "quickengine: supports_prompt_logprobs emits exact chunked .prefilled logpr
         var max_seen_step: std.atomic.Value(usize) = .init(0);
         var max_seen_cap_bytes: std.atomic.Value(usize) = .init(0);
 
-        fn rowValue(prefix_sum: u32, v: usize) f32 {
-            if (v == (prefix_sum % 16)) return 10.0;
-            if (v == ((prefix_sum + 1) % 16)) return 8.0;
+        fn rowValue(prefix_sum: u32, token: usize) f32 {
+            if (token == (prefix_sum % 16)) return 10.0;
+            if (token == ((prefix_sum + 1) % 16)) return 8.0;
             return 0.0;
         }
 
