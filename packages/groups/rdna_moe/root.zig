@@ -22,6 +22,7 @@ pub const NOTICE_TEXT: []const u8 = @embedFile("NOTICE");
 
 pub const PIN_PLASM_PR104: []const u8 = "03a86340fd07f29eeaeb0d4f21139b60143998b2";
 pub const PIN_PLASM_63FD4BB: []const u8 = "63fd4bb1407148209e4ceb8939e872fa95b6218f";
+pub const PIN_QUICKSILVER_HINT_W256: []const u8 = "d4229ddb4a6b5c787eeac2c3598e42c1f1968d0e";
 pub const MAX_PREFILL_CHUNK: u32 = 512;
 pub const MAX_PREFILL_MOE_CHUNK: u32 = 8192;
 pub const MAX_PREFILL_MOE_ROUTE_CHUNK: u32 = 16384;
@@ -243,6 +244,33 @@ pub const PREFILL_MOE_H16_SPECS = [_]MoeSingleChipSpec{
     .{ .entry = "pf_gemm_moe_combine_h", .kernarg_bytes = 24, .workgroup_size = 256, .grid_wg = 0, .weight_fmt = null, .yf16 = true, .rel_path = "kernels/gfx1151/pf_gemm_moe_combine_h.s", .asm_src = @embedFile("kernels/gfx1151/pf_gemm_moe_combine_h.s") },
 };
 
+pub const HintW256MoeSpec = struct {
+    entry: []const u8,
+    bits: u8,
+    kernarg_bytes: u32,
+    lds_bytes: u32,
+    workgroup_size: u16,
+    rel_path: []const u8,
+    asm_src: []const u8,
+};
+
+/// Hand-written `gfx1151` wave-tile INT8 WMMA grouped MoE HINT2-8 kernels (`tg=256`, `BM=128, BN=128, BK=64`,
+/// 32 KiB double-buffered XOR-swizzled LDS -> 2 WGs/WGP, 0-ULP `I8-H256-B256F` & `v_fma_mixlo_f16` y16).
+pub const HINT_W256_MOE_SPECS = [_]HintW256MoeSpec{
+    .{ .entry = "qs_rdna_hint_moe_gu_wmma_b2_i8_w256", .bits = 2, .kernarg_bytes = 88, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b2_i8_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b2_i8_w256.s") },
+    .{ .entry = "qs_rdna_hint_moe_dn_wmma_b2_y16_w256", .bits = 2, .kernarg_bytes = 88, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b2_y16_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b2_y16_w256.s") },
+    .{ .entry = "qs_rdna_hint_moe_gu_wmma_b3_i8_w256", .bits = 3, .kernarg_bytes = 88, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b3_i8_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b3_i8_w256.s") },
+    .{ .entry = "qs_rdna_hint_moe_dn_wmma_b3_y16_w256", .bits = 3, .kernarg_bytes = 88, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b3_y16_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b3_y16_w256.s") },
+    .{ .entry = "qs_rdna_hint_moe_gu_wmma_b4_i8_w256", .bits = 4, .kernarg_bytes = 88, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b4_i8_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b4_i8_w256.s") },
+    .{ .entry = "qs_rdna_hint_moe_dn_wmma_b4_y16_w256", .bits = 4, .kernarg_bytes = 88, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b4_y16_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b4_y16_w256.s") },
+    .{ .entry = "qs_rdna_hint_moe_gu_wmma_b5_i8_w256", .bits = 5, .kernarg_bytes = 88, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b5_i8_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b5_i8_w256.s") },
+    .{ .entry = "qs_rdna_hint_moe_dn_wmma_b5_y16_w256", .bits = 5, .kernarg_bytes = 88, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b5_y16_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b5_y16_w256.s") },
+    .{ .entry = "qs_rdna_hint_moe_gu_wmma_b6_i8_w256", .bits = 6, .kernarg_bytes = 88, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b6_i8_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b6_i8_w256.s") },
+    .{ .entry = "qs_rdna_hint_moe_dn_wmma_b6_y16_w256", .bits = 6, .kernarg_bytes = 88, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b6_y16_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b6_y16_w256.s") },
+    .{ .entry = "qs_rdna_hint_moe_gu_wmma_b8_i8_w256", .bits = 8, .kernarg_bytes = 88, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b8_i8_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b8_i8_w256.s") },
+    .{ .entry = "qs_rdna_hint_moe_dn_wmma_b8_y16_w256", .bits = 8, .kernarg_bytes = 88, .lds_bytes = 32768, .workgroup_size = 256, .rel_path = "kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b8_y16_w256.s", .asm_src = @embedFile("kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b8_y16_w256.s") },
+};
+
 pub const MoeRouteSingleChipSpec = struct {
     entry: []const u8,
     kernarg_bytes: u32,
@@ -403,6 +431,13 @@ comptime {
         if (c.kernarg_bytes != spec.kernarg_bytes) @compileError("route moe asm_contracts.tsv kernarg_bytes mismatch");
         if (c.lds_bytes != spec.lds_bytes) @compileError("route moe asm_contracts.tsv lds_bytes mismatch");
         if (!c.fp_mode.isPreciseCompatible()) @compileError("route moe asm_contracts.tsv fp_mode is not precise-compatible");
+    }
+    for (HINT_W256_MOE_SPECS) |spec| {
+        const c = hsaco.findAsmContractComptime(all_contracts, spec.rel_path);
+        if (!std.mem.eql(u8, c.entry, spec.entry)) @compileError("hint w256 moe asm_contracts.tsv entry mismatch");
+        if (c.kernarg_bytes != spec.kernarg_bytes) @compileError("hint w256 moe asm_contracts.tsv kernarg_bytes mismatch");
+        if (c.lds_bytes != spec.lds_bytes) @compileError("hint w256 moe asm_contracts.tsv lds_bytes mismatch");
+        if (!c.fp_mode.isPreciseCompatible()) @compileError("hint w256 moe asm_contracts.tsv fp_mode is not precise-compatible");
     }
 }
 
@@ -956,8 +991,9 @@ test "quickgroup-rdna-moe: manifests, 41 contracts (30 dual-chip + 6 plasm63 h16
     try std.testing.expectEqual(@as(usize, 8), DECODE_MOE_SPECS.len);
     try std.testing.expectEqual(@as(usize, 6), PREFILL_MOE_H16_SPECS.len);
     try std.testing.expectEqual(@as(usize, 5), PREFILL_MOE_ROUTE_SPECS.len);
+    try std.testing.expectEqual(@as(usize, 12), HINT_W256_MOE_SPECS.len);
 
-    var blobs: [(PREFILL_MOE_SPECS.len + DECODE_MOE_SPECS.len) * 2 + PREFILL_MOE_H16_SPECS.len + PREFILL_MOE_ROUTE_SPECS.len]hsaco.ProvenanceBlob = undefined;
+    var blobs: [(PREFILL_MOE_SPECS.len + DECODE_MOE_SPECS.len) * 2 + PREFILL_MOE_H16_SPECS.len + PREFILL_MOE_ROUTE_SPECS.len + HINT_W256_MOE_SPECS.len]hsaco.ProvenanceBlob = undefined;
     var idx: usize = 0;
     for (PREFILL_MOE_SPECS) |spec| {
         try std.testing.expectEqual(
@@ -1003,10 +1039,19 @@ test "quickgroup-rdna-moe: manifests, 41 contracts (30 dual-chip + 6 plasm63 h16
         blobs[idx] = .{ .local_path = spec.rel_path, .bytes = spec.asm_src };
         idx += 1;
     }
+    for (HINT_W256_MOE_SPECS) |spec| {
+        try std.testing.expectEqual(
+            common_header.backends_tsv.UnitMathMode.precise,
+            try common_header.backends_tsv.lookupMathMode(BACKENDS_MANIFEST, spec.rel_path),
+        );
+        blobs[idx] = .{ .local_path = spec.rel_path, .bytes = spec.asm_src };
+        idx += 1;
+    }
 
     const pins = [_]hsaco.ProvenancePin{
         .{ .source_repo = "ROCm/plasm", .commit_sha = PIN_PLASM_PR104 },
         .{ .source_repo = "ROCm/plasm", .commit_sha = PIN_PLASM_63FD4BB },
+        .{ .source_repo = "quicksilver-ai/quicksilver", .commit_sha = PIN_QUICKSILVER_HINT_W256 },
     };
     try hsaco.verifyProvenanceTsv(&blobs, &pins, PROVENANCE_MANIFEST);
 
