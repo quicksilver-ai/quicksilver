@@ -85,7 +85,7 @@
         .quickgroup_nax_int8 = .{ .path = "packages/quickgroup-nax-int8" },
         .quickgroup_ops = .{ .path = "packages/quickgroup-ops" },
         .quickgroup_ops_host = .{ .path = "packages/quickgroup-ops-host" },
-        .quickgroup_rdna_attn =.{ .path = "packages/quickgroup-rdna-attn" },
+        .quickgroup_rdna_attn = .{ .path = "packages/quickgroup-rdna-attn" },
         .quickgroup_rdna_drafter = .{ .path = "packages/quickgroup-rdna-drafter" },
         .quickgroup_rdna_matmul = .{ .path = "packages/quickgroup-rdna-matmul" },
         .quickgroup_rdna_moe = .{ .path = "packages/quickgroup-rdna-moe" },
