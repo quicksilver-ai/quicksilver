@@ -6207,12 +6207,13 @@ pub fn installDepWithOptions(
 
         if (options.request != null or (options.enforce_approval and effective_run_dep_build)) {
             // A source from the shared store was not scanned here yet, and the question shows the warnings.
-            if (last_scan == null) try scanPackage(allocator, install_rel, dep.name, null, &last_scan);
+            // A ready-built archive holds programs on purpose and has its own checks, so it is not scanned as source.
+            if (last_scan == null and !skip_build_prebuilt) try scanPackage(allocator, install_rel, dep.name, null, &last_scan);
             var warnings: std.Io.Writer.Allocating = .init(allocator);
             defer warnings.deinit();
             const shown_command = try std.fmt.allocPrint(allocator, "{f}", .{bcmd});
             defer allocator.free(shown_command);
-            last_scan.?.writeWarnings(&warnings.writer, install_rel, shown_command) catch return FetchError.OutOfMemory;
+            if (last_scan) |*scan| scan.writeWarnings(&warnings.writer, install_rel, shown_command) catch return FetchError.OutOfMemory;
             const build_info: approval.PromptInfo = .{
                 .warnings = warnings.written(),
                 .name = slot_name,
