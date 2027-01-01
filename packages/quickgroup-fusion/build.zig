@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const common_build = @import("quickgroup_common");
+const core_build = @import("quicksilver_core");
 
 pub const KERNEL_UNITS = @import("units.zig").KERNEL_UNITS;
 
@@ -48,6 +49,15 @@ pub fn addFusion(
     });
 }
 
+/// A test program of this group, or of a group above it: one core, and the math that the shipped library uses.
+/// `pkg` is the builder of this package.
+pub fn addTest(b: *std.Build, pkg: *std.Build, name: []const u8, root_module: *std.Build.Module) *std.Build.Step.Compile {
+    const program = b.addTest(.{ .name = name, .root_module = root_module });
+    core_build.useSystemMath(pkg.dependency("quicksilver_core", .{}).builder, program);
+    core_build.requireOneCore(program);
+    return program;
+}
+
 pub fn build(b: *std.Build) void {
     const args = .{ .target = b.standardTargetOptions(.{}), .optimize = b.standardOptimizeOption(.{}) };
     b.addNamedLazyPath("kernels", b.path("kernels"));
@@ -59,6 +69,6 @@ pub fn build(b: *std.Build) void {
     b.modules.put(b.allocator, b.dupe("quickgroup_fusion_standalone_msl"), msl) catch @panic("OOM");
     b.modules.put(b.allocator, b.dupe("quickgroup_fusion"), fusion) catch @panic("OOM");
 
-    const unit_tests = b.addTest(.{ .name = "quickgroup-fusion-unit-test", .root_module = fusion });
+    const unit_tests = addTest(b, b, "quickgroup-fusion-unit-test", fusion);
     b.step("test", "Run the tests of the graphs, the validator and the generator").dependOn(&b.addRunArtifact(unit_tests).step);
 }

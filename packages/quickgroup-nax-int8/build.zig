@@ -3,6 +3,7 @@
 //! Build of `quickgroup-nax-int8`, and the one place that makes its modules.
 
 const std = @import("std");
+const fusion_build = @import("quickgroup_fusion");
 
 pub const KERNEL_UNITS = @import("units.zig").KERNEL_UNITS;
 
@@ -42,6 +43,6 @@ pub fn build(b: *std.Build) void {
     b.modules.put(b.allocator, b.dupe("quickgroup_nax_int8"), group) catch @panic("OOM");
     b.modules.put(b.allocator, b.dupe("nax_int8_graphs"), addGraphs(b, b, fusion)) catch @panic("OOM");
 
-    const unit_tests = b.addTest(.{ .name = "quickgroup-nax-int8-unit-test", .root_module = group });
+    const unit_tests = fusion_build.addTest(b, b.dependency("quickgroup_fusion", args).builder, "quickgroup-nax-int8-unit-test", group);
     b.step("test", "Run the tests of the group").dependOn(&b.addRunArtifact(unit_tests).step);
 }

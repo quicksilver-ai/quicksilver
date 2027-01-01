@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const common_build = @import("quickgroup_common");
+const fusion_build = @import("quickgroup_fusion");
 
 /// `b` owns the new module. `pkg` is the builder of this package, which finds its files.
 /// `common` is `quickgroup_common`; it and `fusion` must have the same `quickgroup_common_header`.
@@ -32,6 +33,6 @@ pub fn build(b: *std.Build) void {
     const group = addGroup(b, b, common, b.dependency("quickgroup_fusion", args).module("quickgroup_fusion"));
     b.modules.put(b.allocator, b.dupe("quickgroup_rdna_moe"), group) catch @panic("OOM");
 
-    const unit_tests = b.addTest(.{ .name = "quickgroup-rdna-moe-unit-test", .root_module = group });
+    const unit_tests = fusion_build.addTest(b, b.dependency("quickgroup_fusion", args).builder, "quickgroup-rdna-moe-unit-test", group);
     b.step("test", "Run the tests of the group").dependOn(&b.addRunArtifact(unit_tests).step);
 }

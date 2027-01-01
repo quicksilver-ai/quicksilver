@@ -3,6 +3,7 @@
 //! Build of `quickgroup-elem`, and the one place that makes its modules.
 
 const std = @import("std");
+const fusion_build = @import("quickgroup_fusion");
 
 pub const KERNEL_UNITS = @import("units.zig").KERNEL_UNITS;
 
@@ -40,5 +41,5 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Compile the modules of the group and run the tests inside them");
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "quickgroup-elem-unit-test", .root_module = group })).step);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "elem-graphs-unit-test", .root_module = graphs })).step);
+    test_step.dependOn(&b.addRunArtifact(fusion_build.addTest(b, b.dependency("quickgroup_fusion", args).builder, "elem-graphs-unit-test", graphs)).step);
 }

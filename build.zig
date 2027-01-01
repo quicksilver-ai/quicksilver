@@ -2387,29 +2387,10 @@ fn linkQsTestMacosRuntime(
     root_module: *std.Build.Module,
     macos_runtime: MacosMathRuntime,
 ) void {
-    if (root_module.resolved_target) |rt| {
-        if (rt.result.os.tag == .macos) {
-            switch (macos_runtime) {
-                .libsystem_only => {
-                    t.bundle_compiler_rt = false;
-                    const opt = root_module.optimize orelse .debug;
-                    if (opt == .debug or opt == .safe) {
-                        const ubsan_lib = b.addLibrary(.{
-                            .name = "qs_ubsan_float_ext",
-                            .linkage = .static,
-                            .root_module = b.createModule(.{
-                                .root_source_file = b.path("packages/quickdevice/link/ubsan_float_ext.zig"),
-                                .target = rt,
-                                .optimize = .fast,
-                            }),
-                        });
-                        ubsan_lib.bundle_compiler_rt = false;
-                        t.root_module.linkLibrary(ubsan_lib);
-                    }
-                },
-                .zig_default => {},
-            }
-        }
+    std.debug.assert(t.root_module == root_module);
+    switch (macos_runtime) {
+        .libsystem_only => core_build.useSystemMath(b.dependency("quicksilver_core", .{}).builder, t),
+        .zig_default => {},
     }
 }
 

@@ -196,6 +196,29 @@ pub fn requireOneCore(program: *const std.Build.Step.Compile) void {
     if (count > 1) std.debug.panic("the program '{s}' holds {d} quicksilver cores; take the core from the kernel catalog with importOf", .{ program.name, count });
 }
 
+/// Gives a test program on macOS the math of Apple's `libSystem`, as the shipped library has it (#1484). Otherwise Zig's `compiler_rt`
+/// hides it, and the last bit of `exp2`, `sin` and others can differ. Every test program with a core in it needs this.
+/// `core` is the builder of this package.
+pub fn useSystemMath(core: *std.Build, program: *std.Build.Step.Compile) void {
+    const target = program.root_module.resolved_target orelse return;
+    if (target.result.os.tag != .macos) return;
+    program.bundle_compiler_rt = false;
+    const optimize = program.root_module.optimize orelse .debug;
+    if (optimize != .debug and optimize != .safe) return;
+    const b = program.step.owner;
+    const ubsan = b.addLibrary(.{
+        .name = "qs_ubsan_float_ext",
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .root_source_file = core.dependency("quickdevice", .{}).path("link/ubsan_float_ext.zig"),
+            .target = target,
+            .optimize = .fast,
+        }),
+    });
+    ubsan.bundle_compiler_rt = false;
+    program.root_module.linkLibrary(ubsan);
+}
+
 /// How many cores `root` and all that it imports hold.
 pub fn coreCount(allocator: std.mem.Allocator, root: *std.Build.Module) usize {
     var seen: std.ArrayList(*std.Build.Module) = .empty;
@@ -248,6 +271,7 @@ pub fn build(b: *std.Build) void {
         .name = "quicksilver-core-unit-test",
         .root_module = test_core.root,
     });
+    useSystemMath(b, unit_tests);
     requireOneCore(unit_tests);
     b.step("test", "Run the unit tests of the core").dependOn(&b.addRunArtifact(unit_tests).step);
 }
