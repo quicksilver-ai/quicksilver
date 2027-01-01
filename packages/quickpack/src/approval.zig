@@ -308,6 +308,8 @@ pub const PromptInfo = struct {
     command: manifest.BuildCommandView,
     /// The variables that the adapter sets for the build. The permit covers them.
     env: ?*const std.StringArrayHashMapUnmanaged([]u8) = null,
+    /// Lines of `ScanReport.writeWarnings`.
+    warnings: []const u8 = "",
 };
 
 fn writeEnv(w: *std.Io.Writer, env_opt: ?*const std.StringArrayHashMapUnmanaged([]u8)) !void {
@@ -332,19 +334,19 @@ pub fn describeAlloc(a: Allocator, info: PromptInfo, token: *const [64]u8) Alloc
 fn writeDescription(w: *std.Io.Writer, info: PromptInfo, token: *const [64]u8) !void {
     try w.print("qpk: {f} build {f} ({s})", .{ onScreen(info.name), info.command, token });
     try writeEnv(w, info.env);
-    try w.writeByte('\n');
+    try w.print("{s}\n", .{info.warnings});
 }
 
 /// Verifies a valid permit exists for `token`, or (when `prompt_info` is non-null on an
 /// interactive TTY) prompts once and persists the permit on approval. Fails closed with
-/// `error.BuildApprovalRequired` on non-TTY, decline, or missing permit.
+/// `error.BuildApprovalRequired` on non-TTY, decline, or missing permit. Returns whether it asked.
 pub fn ensureApproved(
     a: Allocator,
     io: std.Io,
     home_env: home_env_mod.HomeEnv,
     token: [64]u8,
     prompt_info: ?PromptInfo,
-) !void {
+) !bool {
     const home = try home_env_mod.quickpackHome(a, home_env);
     defer a.free(home);
     if (!std.fs.path.isAbsolute(home)) return error.InvalidHome;
@@ -352,13 +354,13 @@ pub fn ensureApproved(
     defer a.free(path);
     if (try fsopen.readOptional(a, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 65 })) |got| {
         defer a.free(got);
-        if (std.mem.eql(u8, got, &token)) return;
+        if (std.mem.eql(u8, got, &token)) return false;
         return error.InvalidPermit;
     }
     if (prompt_info) |info| {
         if (try promptBuildOnTty(io, info, &token)) {
             try check(a, io, home_env, token, true);
-            return;
+            return true;
         }
     }
     return error.BuildApprovalRequired;
@@ -389,7 +391,7 @@ pub fn promptBuildApproval(
         onScreen(info.name), onScreen(info.section_key), onScreen(src_short), info.command,
     });
     try writeEnv(w, info.env);
-    try w.print("\n  permit:  {f}\nApprove and run this build? [y/N] ", .{onScreen(tok_short)});
+    try w.print("\n  permit:  {f}{s}\nApprove and run this build? [y/N] ", .{ onScreen(tok_short), info.warnings });
     try w.flush();
 
     const raw_line = (try r.takeDelimiter('\n')) orelse return false;
@@ -475,16 +477,17 @@ test "error-path: describeAlloc" {
             var env: std.StringArrayHashMapUnmanaged([]u8) = .empty;
             defer env.deinit(a);
             try env.put(a, "MODE", @constCast("fast\r"));
-            const info: PromptInfo = .{ .name = "dep", .section_key = "cpu/linux/x86_64", .source_digest = "abc", .command = .{ .shell = "make\x1b" }, .env = &env };
+            const info: PromptInfo = .{ .name = "dep", .section_key = "cpu/linux/x86_64", .source_digest = "abc", .command = .{ .shell = "make\x1b" }, .env = &env, .warnings = "\n  one place" };
             const text = try describeAlloc(a, info, token);
             defer a.free(text);
-            const want = "qpk: dep build make\\x1b (" ++ @as([64]u8, @splat('a')) ++ ")\n  env:     MODE=fast\\r\n";
+            const want = "qpk: dep build make\\x1b (" ++ @as([64]u8, @splat('a')) ++ ")\n  env:     MODE=fast\\r\n  one place\n";
             try std.testing.expectEqualStrings(want, text);
             var r = std.Io.Reader.fixed("y\n");
             var out_buf: [512]u8 = undefined;
             var w = std.Io.Writer.fixed(&out_buf);
             try std.testing.expect(try promptBuildApproval(&r, &w, true, info, token));
             try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "\n  env:     MODE=fast\\r\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "\n  one place\nApprove and run this build?") != null);
         }
     }.body, .{&tok});
     try std.testing.expect(runs >= 2);
@@ -673,10 +676,10 @@ test "error-path: ensureApproved" {
 
     // Grant valid permit -> ensureApproved succeeds + EP-1 OOM sweep.
     try check(gpa, io, env, token, true);
-    try ensureApproved(gpa, io, env, token, null);
+    try std.testing.expect(!try ensureApproved(gpa, io, env, token, null));
     const runs = try qsgate.run(struct {
         fn runEnsure(a: Allocator, io_h: std.Io, home_env: home_env_mod.HomeEnv, tok: [64]u8) !void {
-            try ensureApproved(a, io_h, home_env, tok, null);
+            _ = try ensureApproved(a, io_h, home_env, tok, null);
         }
     }.runEnsure, .{ io, env, token });
     try std.testing.expect(runs >= 2);

@@ -32,16 +32,13 @@ usage:
 
   scripts/prepare-qpk-release.sh --print-package --tag <qpk-vX.Y.Z|qsrv-vX.Y.Z>
 
-  scripts/prepare-qpk-release.sh --print-waivers \
-    [--qpk <bin>] \
-    [--archive <source.tar.gz>]
+  scripts/prepare-qpk-release.sh --print-waivers [--archive <source.tar.gz>]
 EOF
   exit 2
 }
 
 print_waivers=0
 print_package=0
-qpk_bin="zig-out/bin/qpk"
 waiver_archive=""
 dist=""
 native_json=""
@@ -57,7 +54,6 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --print-waivers) print_waivers=1; shift ;;
     --print-package) print_package=1; shift ;;
-    --qpk) qpk_bin="${2:-}"; shift 2 ;;
     --archive) waiver_archive="${2:-}"; shift 2 ;;
     --dist) dist="${2:-}"; shift 2 ;;
     --native-json) native_json="${2:-}"; shift 2 ;;
@@ -74,7 +70,6 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "$print_waivers" -eq 1 ]]; then
-  [[ -x "$qpk_bin" ]] || { echo "prepare-qpk-release: --print-waivers requires executable --qpk: $qpk_bin" >&2; exit 1; }
   tmp_waiver_dir=$(mktemp -d "${TMPDIR:-/tmp}/qpk-print-waivers.XXXXXX")
   trap 'rm -rf "$tmp_waiver_dir"' EXIT
   if [[ -z "$waiver_archive" ]]; then
@@ -85,16 +80,14 @@ if [[ "$print_waivers" -eq 1 ]]; then
   scan_root="$tmp_waiver_dir/unpacked"
   mkdir -p "$scan_root"
   tar -xzf "$waiver_archive" -C "$scan_root"
-  python3 - "$qpk_bin" "$scan_root" <<'PY'
+  python3 - "$scan_root" <<'PY'
 import hashlib
 import os
 import re
-import subprocess
 import sys
 from collections import defaultdict
 
-qpk_bin = os.path.abspath(sys.argv[1])
-scan_root = os.path.realpath(sys.argv[2])
+scan_root = os.path.realpath(sys.argv[1])
 
 pkg_name = "quickpack"
 manifest_path = os.path.join(scan_root, "packages", "quickpack", "quickpack.yaml")
@@ -111,40 +104,7 @@ def sha256_file(p: str) -> str:
             h.update(chunk)
     return h.hexdigest()
 
-# 1. Collect raw HIGH text findings from `qpk scan <unpacked_archive>`.
-scan_proc = subprocess.run([qpk_bin, "scan", scan_root], capture_output=True, text=True)
-scan_out = (scan_proc.stdout or "") + "\n" + (scan_proc.stderr or "")
-# 0: nothing found. 2: HIGH findings. Everything else is a scan that did not finish.
-if scan_proc.returncode not in (0, 2):
-    print(scan_out.strip(), file=sys.stderr)
-    sys.exit(f"prepare-qpk-release: qpk scan failed (exit {scan_proc.returncode}), so there is no list of waivers")
-sec_findings: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
-non_waivable: list[str] = []
-line_re = re.compile(r"^\[HIGH\]\s+(.+?):(\d+)\s+\(([^)]+)\):\s*(.*)$")
-struct_re = re.compile(r"^\[HIGH\]\s+(.+?)\s+\(([^)]+)\):\s*(.*)$")
-
-prefix = scan_root.rstrip("/") + "/"
-for raw in scan_out.splitlines():
-    s = raw.strip()
-    if not s.startswith("[HIGH]"):
-        continue
-    m = line_re.match(s)
-    if m:
-        fpath, lno, rule, detail = m.groups()
-        rel = fpath[len(prefix):] if fpath.startswith(prefix) else os.path.relpath(fpath, scan_root)
-        sec_findings[rel].append((lno, rule, detail))
-        continue
-    ms = struct_re.match(s)
-    if ms:
-        non_waivable.append(s)
-
-if non_waivable:
-    print("ERROR: non-waivable structural HIGH finding(s) detected (cannot be waived):", file=sys.stderr)
-    for item in non_waivable:
-        print(f"  {item}", file=sys.stderr)
-    sys.exit(1)
-
-# 2. Collect non-Apache-2.0 SPDX-License-Identifier lines across the unpacked archive.
+# Collect non-Apache-2.0 SPDX-License-Identifier lines across the unpacked archive.
 lic_findings: dict[str, list[tuple[int, str]]] = defaultdict(list)
 for dirpath, dirnames, filenames in os.walk(scan_root):
     dirnames[:] = sorted(d for d in dirnames if d not in (".git", ".quickpack", ".zig-cache", "zig-out"))
@@ -190,19 +150,6 @@ else:
             print(f"    L{lno}: {snippet}")
 
 print("")
-print("## Findings covered by security.waive (text-heuristic rules only)")
-if not sec_findings:
-    print("  (none)")
-else:
-    for rel in sorted(sec_findings):
-        digest = sha256_file(os.path.join(scan_root, rel))
-        items = sec_findings[rel]
-        rules = sorted({r for _, r, _ in items})
-        print(f"- {rel} (sha256={digest}, {len(items)} finding(s), rules={', '.join(rules)}):")
-        for lno, rule, detail in items:
-            print(f"    L{lno} ({rule}): {detail}")
-
-print("")
 print("## Suggested YAML blocks (copy after review)")
 print("licenses:")
 print("  waive:")
@@ -212,14 +159,6 @@ for rel in sorted(lic_findings):
     print(f"      path: {rel}")
     print(f"      sha256: \"{digest}\"")
     print(f"      reason: \"negative SPDX license-gate test fixtures ({len(lic_findings[rel])} line(s))\"")
-print("")
-print("security:")
-print("  waive:")
-for rel in sorted(sec_findings):
-    digest = sha256_file(os.path.join(scan_root, rel))
-    print(f"    - path: {rel}")
-    print(f"      sha256: \"{digest}\"")
-    print(f"      reason: \"self-hosted scanner rules/docs/negative test fixtures ({len(sec_findings[rel])} text finding(s))\"")
 PY
   exit 0
 fi

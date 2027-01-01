@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The `security:` section of `quickpack.yaml`: findings that a package waives, pinned by SHA-256.
-//! It is apart from `scanner.zig`, because reading a manifest does not need the scanner.
+//! The `security:` section of `quickpack.yaml`. It has no effect: it waived matches of the word search,
+//! which refuses nothing any more (#2377). Published packages still hold it, and a manifest that qpk
+//! writes again must keep it, because locks pin the digest of that file.
 
 const std = @import("std");
 const qsyaml = @import("qsyaml");
@@ -46,28 +47,6 @@ pub const SecurityPolicy = struct {
     pub fn deinit(self: *SecurityPolicy, a: Allocator) void {
         for (self.waive.items) |*w| w.deinit(a);
         self.waive.deinit(a);
-    }
-
-    pub fn hasWaiverForPath(self: *const SecurityPolicy, rel_path: []const u8) bool {
-        for (self.waive.items) |*w| {
-            if (std.mem.eql(u8, w.path, rel_path)) return true;
-        }
-        return false;
-    }
-
-    pub fn findMatchingWaiver(
-        self: *const SecurityPolicy,
-        rel_path: []const u8,
-        sha256_hex: []const u8,
-    ) ?*const SecurityWaiver {
-        for (self.waive.items) |*w| {
-            if (std.mem.eql(u8, w.path, rel_path) and
-                std.ascii.eqlIgnoreCase(w.sha256, sha256_hex))
-            {
-                return w;
-            }
-        }
-        return null;
     }
 
     pub fn parseFromMap(a: Allocator, map: *const qsyaml.Map) !SecurityPolicy {
@@ -140,9 +119,7 @@ test "error-path: SecurityPolicy.parseFromMap, SecurityPolicy.serializeInto" {
     const root_map = try doc.root.asMap("security", null);
     var pol = try SecurityPolicy.parseFromMap(gpa, root_map);
     defer pol.deinit(gpa);
-    try std.testing.expect(pol.hasWaiverForPath("src/scanner.zig"));
-    try std.testing.expect(pol.findMatchingWaiver("src/scanner.zig", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") != null);
-    try std.testing.expect(pol.findMatchingWaiver("src/scanner.zig", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff") == null);
+    try std.testing.expectEqual(@as(usize, 1), pol.waive.items.len);
 
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();

