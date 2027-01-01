@@ -189,8 +189,10 @@ def main():
     def new_user(name):
         user = User(work, name, args.zig, path, env)
         ok = user.check("zig version")
-        rc, _ = user.run(f"zig fetch https://github.com/{SLUG}/archive/refs/tags/qsrv-v0.1.2.tar.gz")
-        ok = record(f"{name}: Zig has no network", rc != 0) and ok
+        # Without a name, because Zig waits 100 s for a name server that it cannot reach.
+        connect = "timeout 20 /bin/bash -c 'exec 3<>/dev/tcp/1.1.1.1/443'"
+        open_rc, closed_rc = user.run(connect)[0], user.run(f"{NO_NETWORK} {connect}")[0]
+        ok = record(f"{name}: no network where Zig runs, but outside", open_rc == 0 and closed_rc != 0, f"exit {closed_rc} and {open_rc}") and ok
         return user, (args.packages or user.check(f"curl -fsSL {INSTALLER} | sh")) and ok and user.check("qpk --version")
 
     first, ok = new_user("first")
