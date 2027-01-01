@@ -620,8 +620,8 @@ test "S4 T7 & T8: forced recipe enforces attested nax, TTY skips menu on plain m
     }
 
     // T8c: Unknown machine (no plain recipe matches) shows the TTY recipe picker every time (never persists);
-    // unavailable choice 3 (metal/apple10-nax, missing attested nax_bf16) is rejected and re-prompted,
-    // while picking selectable incompatible choice 1 (cuda/sm90) behaves like `--recipe cuda/sm90`.
+    // sorted by file path, index 2 is metal/apple10-nax.yaml ('-' < '.' in apple10.yaml), unavailable for
+    // missing attested nax_bf16 and rejected/re-prompted, while index 1 (cuda/sm90) acts like `--recipe cuda/sm90`.
     var unknown_rdna4 = try qd.testProfile(gpa, .{
         .name = "amd-rx9070",
         .vendor = qd.Vendor.amd,
@@ -633,7 +633,7 @@ test "S4 T7 & T8: forced recipe enforces attested nax, TTY skips menu on plain m
     defer unknown_rdna4.deinit(gpa);
 
     for (0..2) |_| {
-        var r = std.Io.Reader.fixed("3\n1\n");
+        var r = std.Io.Reader.fixed("2\n1\n");
         var aw: std.Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
         var res = try qs.recipes.resolveServeConfig(gpa, .{
@@ -649,6 +649,7 @@ test "S4 T7 & T8: forced recipe enforces attested nax, TTY skips menu on plain m
         try std.testing.expect(std.mem.indexOf(u8, menu, "Incompatible recipes:") != null);
         try std.testing.expect(std.mem.indexOf(u8, menu, "[1] cuda/sm90") != null);
         try std.testing.expect(std.mem.indexOf(u8, menu, "[-] metal/apple10-nax [unavailable:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, menu, "Choice 2 (metal/apple10-nax) is unavailable:") != null);
     }
 }
 
