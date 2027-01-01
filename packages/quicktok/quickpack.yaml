@@ -5,6 +5,13 @@ package:
   license: Apache-2.0
   description: "Pure-Zig HuggingFace BPE tokenizer and Jinja2 chat template engine for Quicksilver"
 
+licenses:
+  waive:
+    - package: mlx_serve_text
+      path: NOTICE
+      sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+      reason: "names the license of the YuE2 model weights, which are not part of mlx-serve; files: below takes neither weights nor the code of that plugin"
+
 scripts:
   test: zig build test
 
