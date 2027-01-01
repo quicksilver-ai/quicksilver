@@ -51,6 +51,7 @@
     },
     .dependencies = .{
         .quicksilver_core = .{ .path = "src" },
+        .mlx_stock_metal = .{ .path = "packages/mlx_stock_metal" },
         .op_contract = .{ .path = "packages/op_contract" },
         .qsgate = .{ .path = "packages/qsgate" },
         .qsyaml = .{ .path = "packages/qsyaml" },

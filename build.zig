@@ -13,6 +13,7 @@ const std = @import("std");
 const core_build = @import("quicksilver_core");
 const kg_common_build = @import("quickgroup_common");
 const quickdevice_build = @import("quickdevice");
+const stock_metal_build = @import("mlx_stock_metal");
 const build_graph_audit = @import("scripts/build_graph_audit.zig");
 const math_mode = @import("src/backend/math_mode.zig");
 const llm_linear_kernels = @import("packages/quickgroup-catalog/src/llm_linear_kernels.zig");
@@ -75,7 +76,7 @@ fn addKernelUnitsGen(b: *std.Build) KernelUnitsGen {
 
     const run_flatten = b.addRunArtifact(metal_flatten_exe);
     run_flatten.setName("metal-flatten (kernel units)");
-    run_flatten.addDirectoryArg(b.path("packages/mlx_stock_metal"));
+    run_flatten.addDirectoryArg(b.dependency("mlx_stock_metal", .{}).path("."));
     const out_dir = run_flatten.addOutputDirectoryArg("kernel_units");
     _ = run_flatten.addDepFileOutputArg("kernel_units.d");
     run_flatten.addArg("--preamble");
@@ -416,15 +417,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         _ = exported(b, "quickgroup_nax", kg_nax_mod);
     }
 
-    const mlx_stock_metal_create: std.Build.Module.CreateOptions = .{
-        .root_source_file = b.path("packages/mlx_stock_metal/root.zig"),
-        .target = opts.target,
-        .optimize = opts.optimize,
-    };
-    const mlx_stock_metal_mod = if (opts.export_modules)
-        b.addModule("mlx_stock_metal", mlx_stock_metal_create)
-    else
-        b.createModule(mlx_stock_metal_create);
+    const mlx_stock_metal_mod = stock_metal_build.addStockMetal(b, b.dependency("mlx_stock_metal", .{}).builder, opts.target, opts.optimize);
+    if (opts.export_modules) b.modules.put(b.allocator, b.dupe("mlx_stock_metal"), mlx_stock_metal_mod) catch @panic("OOM");
 
     const fusion_msl_root_lp: std.Build.LazyPath = opts.fusion_metal_units orelse blk: {
         const stub_wf = b.addWriteFiles();
@@ -3007,6 +3001,9 @@ pub fn build(b: *std.Build) void {
     test_portable_step.dependOn(&run_quickplan.step);
     b.step("quickplan-test", "Run the unit tests of quickplan").dependOn(&run_quickplan.step);
 
+    const stock_metal_mod = b.dependency("mlx_stock_metal", .{ .target = target, .optimize = optimize }).module("mlx_stock_metal");
+    test_portable_step.dependOn(&b.addRunArtifact(addQsTest(b, "mlx-stock-metal-test", stock_metal_mod, filters)).step);
+
     const op_contract_unit_tests = addQsTest(b, "op-contract-unit-test", core.op_contract_internal, filters);
     const run_op_contract_unit = b.addRunArtifact(op_contract_unit_tests);
     test_portable_step.dependOn(&run_op_contract_unit.step);
@@ -3314,14 +3311,15 @@ pub fn build(b: *std.Build) void {
         .link_libcpp = true,
         .imports = &.{.{ .name = "quickmlx", .module = b.createModule(quickmlxOptions(b, core_compile_groups, core_compile_groups.root, ops_host_compile_groups_mod, target, compile_groups_optimize, null)) }},
     });
+    const stock_metal_dep = b.dependency("mlx_stock_metal", .{});
     compile_groups_mod.addIncludePath(b.path("packages/quickmlx/src/compile_oracle"));
-    compile_groups_mod.addIncludePath(b.path("packages/mlx_stock_metal"));
-    for ([_][]const u8{
-        "packages/quickmlx/src/compile_oracle/oracle.cpp",
-        "packages/mlx_stock_metal/mlx/compile/trace.cpp",
-        "packages/mlx_stock_metal/mlx/compile/simplify.cpp",
-        "packages/mlx_stock_metal/mlx/compile/fuse.cpp",
-    }) |file| compile_groups_mod.addCSourceFile(.{ .file = b.path(file), .flags = &.{"-std=c++20"} });
+    compile_groups_mod.addIncludePath(stock_metal_dep.path("."));
+    for ([_]std.Build.LazyPath{
+        b.path("packages/quickmlx/src/compile_oracle/oracle.cpp"),
+        stock_metal_dep.path("mlx/compile/trace.cpp"),
+        stock_metal_dep.path("mlx/compile/simplify.cpp"),
+        stock_metal_dep.path("mlx/compile/fuse.cpp"),
+    }) |file| compile_groups_mod.addCSourceFile(.{ .file = file, .flags = &.{"-std=c++20"} });
     const run_compile_groups = b.addRunArtifact(addQsTest(b, "mlx-compile-groups-test", compile_groups_mod, filters));
     b.step("mlx-compile-groups-test", "Compare the grouping rules of mx.compile with MLX's own passes").dependOn(&run_compile_groups.step);
     qs_test_step.dependOn(&run_compile_groups.step);

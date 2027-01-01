@@ -1624,6 +1624,7 @@ pub const rows = [_]Row{
             .{ .path = "packages/groups/nax_int8/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
             .{ .path = "packages/groups/ops/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
             .{ .path = "src/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
+            .{ .path = "packages/mlx_stock_metal/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
             .{ .path = "tests/consumer/build.zig", .names = &.{"std.Build"}, .reason = root.Except.consumer_test },
         },
         .owners = &.{
