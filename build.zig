@@ -3001,8 +3001,7 @@ pub fn build(b: *std.Build) void {
     test_portable_step.dependOn(&run_quickplan.step);
     b.step("quickplan-test", "Run the unit tests of quickplan").dependOn(&run_quickplan.step);
 
-    const stock_metal_mod = b.dependency("mlx_stock_metal", .{ .target = target, .optimize = optimize }).module("mlx_stock_metal");
-    test_portable_step.dependOn(&b.addRunArtifact(addQsTest(b, "mlx-stock-metal-test", stock_metal_mod, filters)).step);
+    test_portable_step.dependOn(&b.addRunArtifact(addQsTest(b, "mlx-stock-metal-test", core.mlx_stock_metal, filters)).step);
 
     const op_contract_unit_tests = addQsTest(b, "op-contract-unit-test", core.op_contract_internal, filters);
     const run_op_contract_unit = b.addRunArtifact(op_contract_unit_tests);
@@ -4583,6 +4582,12 @@ pub fn build(b: *std.Build) void {
         run_kg_check.has_side_effects = true;
         run_kg_check.addArg("--repo");
         run_kg_check.addDirectoryArg(b.path("."));
+        // The check lists the steps of each package with `zig build --build-file`. Zig 0.17.1 stops with FileSystemFailure if that path is
+        // relative and the package reads the folder of a neighbour.
+        const repo_joined = b.root.join(b.allocator, ".") catch @panic("OOM");
+        if (repo_joined.root_dir.handle.realPathFileAlloc(b.graph.io, repo_joined.subPathOrDot(), b.allocator)) |repo_abs| {
+            run_kg_check.addArgs(&.{ "--repo-abs", repo_abs });
+        } else |err| std.debug.panic("cannot resolve the repository root: {s}", .{@errorName(err)});
         run_kg_check.addArg("--gen-dev");
         run_kg_check.addDirectoryArg(gen_dev_dir);
         run_kg_check.addArg("--backends-dir");
