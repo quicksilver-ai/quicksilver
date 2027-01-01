@@ -2,10 +2,10 @@
 //!
 //! Subcommands:
 //!   quickdevice probe   [--json|--yaml] [--no-overlay] [--no-metal]
-//!   quickdevice init    [--out quickdevice.yaml] [--force] [--no-metal]
+//!   quickdevice init    [--out <path>] [--force] [--no-metal]
 //!   quickdevice show    [--file <path>] [--json|--yaml] [--no-metal]
 //!   quickdevice check   --recipe <file>... [--file <device.yaml>] [--endpoint <ep>] [--json] [--no-metal]
-//!   quickdevice declare [--file quickdevice.yaml] [--tag <t>]... [--feature <f>]...
+//!   quickdevice declare [--file <path>] [--tag <t>]... [--feature <f>]...
 //!                       [--endpoint <e>]... [--override <k=v>]... [--name <n>]
 //!                       [--device-id <id>] [--chip <c>] [--gpu-family <gf>]
 //!                       [--vram-gb <n>] [--gpu-cores <n>] [--no-metal]
@@ -24,7 +24,8 @@ const USAGE =
     \\  quickdevice probe   [--json|--yaml] [--no-overlay] [--no-metal]
     \\                      Probe local hardware (with optional ~/.quickdevice/device.yaml & project overlay)
     \\  quickdevice init    [--out <path>] [--force] [--no-metal]
-    \\                      Probe hardware and write a profile (default: ~/.quickdevice/device.yaml)
+    \\                      Write a device file to edit (default: ~/.quickdevice/device.yaml). It changes nothing yet
+    \\                      and holds nothing that the probe finds. To save that: quickdevice probe --no-overlay > <file>
     \\  quickdevice show    [--file <path>] [--json|--yaml] [--no-metal]
     \\                      Display the active device profile (from --file or probed + declared overlays)
     \\  quickdevice check   --recipe <file>... [--file <device.yaml>] [--endpoint <ep>] [--json] [--no-metal]
@@ -32,8 +33,9 @@ const USAGE =
     \\  quickdevice declare [--file <path>] [--tag <t>]... [--feature <f>]... [--endpoint <e>]...
     \\                      [--override <k=v>]... [--name <n>] [--device-id <id>] [--chip <c>]
     \\                      [--gpu-family <gf>] [--os <os>] [--arch <arch>] [--vram-gb <n>] [--gpu-cores <n>] [--no-metal]
-    \\                      Add/update declared capabilities (default: ~/.quickdevice/device.yaml;
-    \\                      new --file profiles start clean or from --device-id catalog without probing host os/arch)
+    \\                      Write only these values to ~/.quickdevice/device.yaml, if every GPU of this computer
+    \\                      takes them. With --file: change a complete profile, also of another computer
+    \\                      (a new one starts empty, or from the catalog entry of --device-id)
     \\  quickdevice help | --version
     \\
 ;
@@ -187,32 +189,28 @@ fn cmdInit(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, args
         },
     }
 
-    var prof = try qd.probeHost(allocator, .{
-        .query_metal = query_metal,
-        .overlays = null,
-    });
-    defer prof.deinit(allocator);
-
-    const kind = qd.writeTarget(out_path);
-    const rendered = switch (kind) {
-        .project_overlay => try qd.serializeProjectOverlayTemplate(allocator, &prof),
-        .profile => try qd.serializeYaml(allocator, &prof),
-    };
-    defer allocator.free(rendered);
-
-    fsopen.replaceFile(allocator, fsopen.CWD, out_path, rendered, .{ .source = .output, .max_bytes = 0 }) catch |err| {
-        if (err == fsopen.Error.IsSymlink) {
-            std.debug.print("quickdevice init: refusing to write through symlink '{s}'\n", .{out_path});
-            std.process.exit(1);
-        }
-        std.debug.print("quickdevice init: failed to write '{s}': {s}\n", .{ out_path, @errorName(err) });
+    // On most Linux disks this is another file, which no program reads as the project's device file.
+    if (qd.isProjectOverlayName(out_path) and !std.mem.eql(u8, std.fs.path.basename(out_path), qd.project_overlay_name)) {
+        std.debug.print("quickdevice init: a project's device file must have the name {s}, in lower case\n", .{qd.project_overlay_name});
         std.process.exit(1);
-    };
-    if (kind == .project_overlay) {
-        std.debug.print("quickdevice: wrote narrowing project overlay '{s}'\n", .{out_path});
-    } else {
-        std.debug.print("quickdevice: wrote '{s}' ({s}, {s})\n", .{ out_path, prof.device_id, prof.chip });
     }
+
+    var host = try qd.probeHostDevices(allocator, .{ .query_metal = query_metal, .overlays = null });
+    defer host.deinit(allocator);
+    var diag: qd.ProfileDiagnostic = .{};
+    qd.device_file.init(allocator, out_path, &host, &diag) catch |err| printWriteErrorAndExit("init", out_path, err, &diag);
+    std.debug.print("quickdevice: wrote '{s}'. It changes nothing yet; edit it, or run `quickdevice declare`\n", .{out_path});
+}
+
+fn printWriteErrorAndExit(subcmd: []const u8, path: []const u8, err: anyerror, diag: *const qd.ProfileDiagnostic) noreturn {
+    if (err == fsopen.Error.IsSymlink) {
+        std.debug.print("quickdevice {s}: refusing to write through symlink '{s}'\n", .{ subcmd, path });
+    } else if (diag.hasMessage()) {
+        std.debug.print("quickdevice {s}: '{s}' was not changed (key '{s}'): {s}\n", .{ subcmd, path, diag.key(), diag.reason() });
+    } else {
+        std.debug.print("quickdevice {s}: failed to write '{s}': {s}\n", .{ subcmd, path, @errorName(err) });
+    }
+    std.process.exit(1);
 }
 
 fn cmdShow(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, args: []const []const u8) !void {
@@ -601,15 +599,31 @@ fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, a
         }
     }
 
-    var owned_default_path: ?[]u8 = null;
-    defer if (owned_default_path) |p| allocator.free(p);
-    const file_path: []const u8 = if (file_path_opt) |p| p else blk_def: {
-        owned_default_path = (try qd.userOverlayPath(allocator, env_cfg.get(.home))) orelse {
-            std.debug.print("quickdevice declare: HOME must be an absolute path, or pass --file <path>\n", .{});
-            std.process.exit(1);
-        };
-        break :blk_def owned_default_path.?;
+    declare_flags.tags = tags.items;
+    declare_flags.features = features.items;
+    declare_flags.endpoints = endpoints.items;
+    declare_flags.overrides = overrides.items;
+
+    const user_path = try qd.userOverlayPath(allocator, env_cfg.get(.home));
+    defer if (user_path) |p| allocator.free(p);
+    const file_path: []const u8 = file_path_opt orelse user_path orelse {
+        std.debug.print("quickdevice declare: HOME must be an absolute path, or pass --file <path>\n", .{});
+        std.process.exit(1);
     };
+    var bad_flag: []const u8 = "";
+    var diag: qd.ProfileDiagnostic = .{};
+
+    // The user's file describes this computer. Any other file is a complete profile, maybe of another one.
+    if (user_path != null and std.mem.eql(u8, file_path, user_path.?)) {
+        var host = try qd.probeHostDevices(allocator, .{ .query_metal = query_metal, .overlays = null });
+        defer host.deinit(allocator);
+        qd.device_file.declare(allocator, file_path, declare_flags, &host, &diag, &bad_flag) catch |err| {
+            exitOnBadFlag(err, bad_flag);
+            printWriteErrorAndExit("declare", file_path, err, &diag);
+        };
+        std.debug.print("quickdevice: updated '{s}'\n", .{file_path});
+        return;
+    }
 
     if (qd.writeTarget(file_path) == .project_overlay) {
         const msg = try qd.probe.declareProjectOverlayRefusalMsg(allocator);
@@ -619,23 +633,16 @@ fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, a
     }
 
     var prof = blk_load: {
-        var diag: qd.ProfileDiagnostic = .{};
         if (qd.readCompleteProfileFile(allocator, file_path, &diag)) |loaded| {
             break :blk_load loaded;
         } else |err| switch (err) {
             fsopen.Error.NotFound => {
-                // Seed from the built-in catalog when declaring a known catalog device_id;
-                // seed from the live host probe ONLY when declaring this host itself (default
-                // user profile path without explicit remote target flags). Otherwise start clean
-                // so a declared profile for another machine never inherits host os/arch/hardware.
+                // Start from the catalog entry of a known device_id, otherwise empty: a profile for
+                // another computer never takes values from this one.
                 if (declare_flags.device_id) |did| {
                     if (qd.probe.findCatalogEntryById(did)) |entry| {
                         break :blk_load try qd.probe.catalogEntryToProfile(allocator, entry);
                     }
-                }
-                const declaring_host = (file_path_opt == null) and (declare_flags.device_id == null) and (declare_flags.os == null) and (declare_flags.arch == null);
-                if (declaring_host) {
-                    break :blk_load try qd.probeHost(allocator, .{ .query_metal = query_metal, .overlays = null });
                 }
                 break :blk_load qd.DeviceProfile{
                     .schema_version = qd.profile.CURRENT_SCHEMA_VERSION,
@@ -651,46 +658,21 @@ fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, a
     };
     defer prof.deinit(allocator);
 
-    declare_flags.tags = tags.items;
-    declare_flags.features = features.items;
-    declare_flags.endpoints = endpoints.items;
-    declare_flags.overrides = overrides.items;
-
-    var bad_flag: []const u8 = "";
-    qd.applyDeclareFlags(&prof, allocator, declare_flags, &bad_flag) catch |err| switch (err) {
-        error.UnsetFlagValue => {
-            std.debug.print("quickdevice declare: {s} requires a non-empty, non-zero value\n", .{bad_flag});
-            std.process.exit(1);
-        },
-        error.InvalidOverride => {
-            std.debug.print("quickdevice declare: --override expects KEY=VALUE, got '{s}'\n", .{bad_flag});
-            std.process.exit(1);
-        },
-        else => return err,
-    };
-
-    var diag: qd.ProfileDiagnostic = .{};
-    qd.validateCompleteProfile(&prof, &diag) catch |err| {
-        if (diag.hasMessage()) {
-            std.debug.print("quickdevice declare: invalid profile (key '{s}'): {s}\n", .{ diag.key(), diag.reason() });
-        } else {
-            std.debug.print("quickdevice declare: invalid profile: {s}\n", .{@errorName(err)});
-        }
+    qd.applyDeclareFlags(&prof, allocator, declare_flags, &bad_flag) catch |err| {
+        exitOnBadFlag(err, bad_flag);
         return err;
     };
-
-    const rendered = try qd.serializeYaml(allocator, &prof);
-    defer allocator.free(rendered);
-
-    fsopen.replaceFile(allocator, fsopen.CWD, file_path, rendered, .{ .source = .output, .max_bytes = 0 }) catch |err| {
-        if (err == fsopen.Error.IsSymlink) {
-            std.debug.print("quickdevice declare: refusing to write through symlink '{s}'\n", .{file_path});
-            std.process.exit(1);
-        }
-        std.debug.print("quickdevice declare: failed to write '{s}': {s}\n", .{ file_path, @errorName(err) });
-        std.process.exit(1);
-    };
+    qd.device_file.writeComplete(allocator, file_path, &prof, &diag) catch |err| printWriteErrorAndExit("declare", file_path, err, &diag);
     std.debug.print("quickdevice: updated '{s}' ({s})\n", .{ file_path, prof.device_id });
+}
+
+fn exitOnBadFlag(err: anyerror, bad_flag: []const u8) void {
+    switch (err) {
+        error.UnsetFlagValue => std.debug.print("quickdevice declare: {s} requires a non-empty, non-zero value\n", .{bad_flag}),
+        error.InvalidOverride => std.debug.print("quickdevice declare: --override expects KEY=VALUE, got '{s}'\n", .{bad_flag}),
+        else => return,
+    }
+    std.process.exit(1);
 }
 
 pub fn main(init: std.process.Init) !void {

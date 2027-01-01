@@ -485,15 +485,8 @@ pub const DeclareError = error{
     OutOfMemory,
 };
 
-/// Applies `quickdevice declare` flags to `p`, stamping `.declared` provenance on all scalar
-/// fields, refusing unset scalar flag values (naming the offending flag in `bad_flag_out`),
-/// normalizing identity, and verifying `checkPresence`.
-pub fn applyDeclareFlags(
-    p: *DeviceProfile,
-    allocator: Allocator,
-    flags: DeclareFlags,
-    bad_flag_out: ?*[]const u8,
-) DeclareError!void {
+/// Refuses flag values that are unset or an override without `=`, and names the flag in `bad_flag_out`.
+pub fn checkDeclareFlags(flags: DeclareFlags, bad_flag_out: ?*[]const u8) error{ UnsetFlagValue, InvalidOverride }!void {
     inline for (DECLARE_SCALAR_FLAGS) |entry| {
         if (flags.getScalar(entry.field)) |val| {
             if (isUnset(entry.field, val)) {
@@ -508,6 +501,17 @@ pub fn applyDeclareFlags(
             return error.InvalidOverride;
         }
     }
+}
+
+/// Applies `quickdevice declare` flags to `p`, stamping `.declared` provenance on all scalar
+/// fields, normalizing identity, and verifying `checkPresence`.
+pub fn applyDeclareFlags(
+    p: *DeviceProfile,
+    allocator: Allocator,
+    flags: DeclareFlags,
+    bad_flag_out: ?*[]const u8,
+) DeclareError!void {
+    try checkDeclareFlags(flags, bad_flag_out);
 
     const prior_source = p.source;
     p.source = .declared;

@@ -411,7 +411,6 @@ pub const quickdevice = [_]root.Site{
     .{ .path = "packages/quickdevice/src/yaml.zig", .decl = "parseListFieldNode" },
     .{ .path = "packages/quickdevice/src/yaml.zig", .decl = "parseOverlayYaml" },
     .{ .path = "packages/quickdevice/src/yaml.zig", .decl = "parseOverlayYamlWithMode" },
-    .{ .path = "packages/quickdevice/src/yaml.zig", .decl = "serializeProjectOverlayTemplate" },
     .{ .path = "packages/quickdevice/src/yaml.zig", .decl = "serializeYaml" },
     .{ .path = "packages/quickdevice/src/yaml.zig", .decl = "setOptionalStr" },
     .{ .path = "packages/quickdevice/src/yaml.zig", .decl = "toJson" },

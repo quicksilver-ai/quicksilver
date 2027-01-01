@@ -800,6 +800,7 @@ pub const rows = [_]Row{
         .rule = .{ .no_call_with_arg = .{
             .callees = &.{
                 .{ .name = "replaceFile", .arg_index = 2 },
+                .{ .name = "replaceVerifiedFile", .arg_index = 2 },
                 .{ .name = "replaceFileTracked", .arg_index = 2 },
                 .{ .name = "replaceFileChunks", .arg_index = 2 },
                 .{ .name = "appendChunks", .arg_index = 2 },

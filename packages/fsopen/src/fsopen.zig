@@ -1480,6 +1480,22 @@ pub fn replaceFile(
     return replaceFileChunksTracked(allocator, anchor_fd, path, &chunks, policy, null);
 }
 
+/// `replaceFile` for a file that the program reads again later. `check.verify(allocator, bytes)` reads
+/// the new text with the reader of that file and compares the result with what the caller meant. If it
+/// fails, nothing changes. `policy.max_bytes` is the limit of the same reader.
+pub fn replaceVerifiedFile(
+    allocator: Allocator,
+    anchor_fd: Fd,
+    path: []const u8,
+    bytes: []const u8,
+    policy: Policy,
+    check: anytype,
+) !void {
+    if (bytes.len > policy.max_bytes) return Error.TooLarge;
+    try check.verify(allocator, bytes);
+    return replaceFile(allocator, anchor_fd, path, bytes, policy);
+}
+
 /// Same as `replaceFile`, and sets `renamed_out.* = true` immediately after `renameat` commits
 /// the replacement and before the trailing parent-directory `syncFd` (#1402).
 pub fn replaceFileTracked(
