@@ -3366,6 +3366,8 @@ fn acceptedNativeFilesAlloc(
     defer dir.close();
     for (pkg.bin.values()) |rel| {
         if (!manifest.isSafeRelPath(rel)) return FetchError.InvalidBinEntry;
+        const found = fsopen.statOptional(allocator, dir.fd, rel, .{ .source = .project, .max_bytes = 0 }, .file) catch |err| return hashMapFsErr(err);
+        if (found == null) continue;
         var file = fsopen.openFile(allocator, dir.fd, rel, .{
             .source = .project,
             .max_bytes = std.math.maxInt(usize),
@@ -6756,7 +6758,14 @@ fn runPackageBuild(
         const real_install = try realpathAlloc(allocator, install_rel);
         defer allocator.free(real_install);
         try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
-        if (build.pkg) |pkg| if (pkg.bin.count() > 0) {
+        // A `build:` of the dependency replaces the package's own one, and need not make its programs.
+        const own_build = manifest.resolveBuildCommand(.{
+            .mode = .install,
+            .dep = dep,
+            .endpoint = active_endpoint,
+            .target_os = options.target_triple.os,
+        }) == null;
+        if (build.pkg) |pkg| if (own_build and pkg.bin.count() > 0) {
             var dir = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
             defer dir.close();
             for (pkg.bin.keys(), pkg.bin.values()) |command, program| {
