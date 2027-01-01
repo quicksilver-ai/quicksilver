@@ -44,6 +44,7 @@ my-package/
 - **Optional large weights (`weights:`)**:
   - Mark `optional: true`, declare `size:` and per-file SHA-256 `files:` maps, and add `endpoints: [...]` when backend-specific.
   - Users fetch on demand with `qpk i --weight <name>` and remove with `qpk uninstall --weight <name>`.
+  - Shared weights (such as an n-gram table): publish them as their own weight repo and list them under `weights:` (without `optional: true`) in each pack's `quickpack.yaml` with the same name, commit, and `files:` map; changed files need a new name (differing entries get a suffixed copy).
 - **Always commit `quickpack.lock`**: run `qpk lock` after every `quickpack.yaml` change (including version bumps). `qpk publish --check` checks the lock.
 
 ---
