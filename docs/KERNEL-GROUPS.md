@@ -18,8 +18,8 @@ Four paths in the `quicksilver` runtime select generated (KGDAG) kernels, each f
 
 - `quickllm.llm.Step.linear` picks one of 13 linear kernels of the two NAX groups (`packages/quickllm/src/llm_linear.zig`). In this repository, only tests call it with those kernels.
 - The `mlx_*` layer runs the generated compiled elementwise and GDN fusions (`packages/quickmlx/src/kgdag_compiled.zig`).
-- The GEMM routes in `packages/groups/ops/src/ops.zig` run the generated `ops` and `nax` matmul kernels.
-- `packages/groups/ops/src/mlx_nax_qmm.zig` runs two generated `nax` QMV kernels.
+- The GEMM routes in `packages/quickgroup-ops-host/src/ops.zig` run the generated `ops` and `nax` matmul kernels.
+- `packages/quickgroup-ops-host/src/mlx_nax_qmm.zig` runs two generated `nax` QMV kernels.
 
 The other generated kernels run only in GPU tests. [Gaps](#gaps) lists what is missing.
 
@@ -71,19 +71,19 @@ The number of hand-written fused kernels grows with the product of weight format
 
 Each directory under `packages/groups/` is one group. Each group's `quickpack.yaml` states its purpose in `description` and its backends in `endpoints`. The last column says how far each group reaches today.
 
-"Imported by the runtime" means the `quicksilver` module's `imports` list in `build.zig` names the group. "Precompiled" means `packages/quickgroup-catalog/src/metal_units.zig` lists its sources. "Dispatch API" means the group's `src/dispatch.zig` selects and dispatches its generated kernels, and `build.zig` exports the group as a public module. Only the GPU tests call the dispatch APIs. `quickllm.llm.Step.linear` does not use them: it binds its 13 linear kernels through `packages/quickgroup-catalog/src/metal_units.zig`.
+"Imported by the runtime" means the `quicksilver` module's `imports` list in `build.zig` names the group. "Precompiled" means `packages/quickgroup-catalog/src/metal_units.zig` lists its sources. "Dispatch API" means the group's host package (`packages/quickgroup-nax-bf16-host`, `packages/quickgroup-nax-int8-host`) selects and dispatches its generated kernels, and `build.zig` exports both as public modules. Only the GPU tests call the dispatch APIs. `quickllm.llm.Step.linear` does not use them: it binds its 13 linear kernels through `packages/quickgroup-catalog/src/metal_units.zig`.
 
 | Group | Package name | What it holds | `endpoints` | Status on main |
 |---|---|---|---|---|
 | `common` | `quickgroup-common` | The portable C++14 kernel header `include/qs_kernel.h`, shared math headers in `include/` that other groups' kernels include (such as `qs_rope_math.h`), smoke kernels, source assembly and kernel validators. | metal, cuda, rdna4, hip | Imported by the runtime; smoke kernel precompiled |
 | `fusion` | `quickgroup-fusion` | The graph model (`src/tree.zig`) and the generator library (`src/params.zig`, `src/codegen.zig`). The smoke, extension and `mlx_*` compiled elementwise fusion nodes, graphs, MLX references, and build matrices (`src/graphs.zig`, `src/mlx_references.zig`, `src/mlx_compiled_graphs.zig`), and their cores and hooks in `kernels/` (listed in `units.zig`). Standalone portable kernels in `kernels/*.qk.hpp`, each declared in its `.unit` sidecar, with Metal sources in `msl.zig` and CPU references in `src/rdna_*_ref.zig`. | metal, cuda, rdna4, hip | Precompiled; the `mlx_*` compiled fusions are dispatched at run time (`packages/quickmlx/src/kgdag_compiled.zig`); the other graphs in GPU tests only |
-| `nax_bf16` | `quickgroup-nax-bf16` | The Standard BF16 cores, loaders and store hooks, their 6 `Step.linear` graphs, zero-overhead proofs, and dispatch API. | metal | Dispatch API; GPU tests; `Step.linear` runs all 6 of its kernels |
-| `nax_int8` | `quickgroup-nax-int8` | The Fast 8-bit cores, loaders, scale folds and store hooks, their 7 `Step.linear` graphs, zero-overhead proofs, and dispatch API. | metal | Dispatch API; GPU tests; `Step.linear` runs all 7 of its kernels |
+| `nax_bf16` | `quickgroup-nax-bf16` | The Standard BF16 cores, loaders and store hooks, their 6 `Step.linear` graphs, and zero-overhead proofs. | metal | Dispatch API; GPU tests; `Step.linear` runs all 6 of its kernels |
+| `nax_int8` | `quickgroup-nax-int8` | The Fast 8-bit cores, loaders, scale folds and store hooks, their 7 `Step.linear` graphs, and zero-overhead proofs. | metal | Dispatch API; GPU tests; `Step.linear` runs all 7 of its kernels |
 | `formats` | `quickgroup-formats` | A quantize kernel that writes F32 activations as Q8_1 F32 blocks (`kernels/qs_formats_quant.qk.hpp`). | metal, cuda, rdna4, hip | Precompiled; GPU tests only |
 | `llm` | `quickgroup-llm` | The portable `quickllm.llm` kernels and their ABI. | metal, cuda, rdna4, hip | Imported by the runtime; precompiled |
-| `ops` | `quickgroup-ops` | Foundation compute kernels, originally moved without change from `src/metal/qs_ops.metal`. Also stock MLX 0.33.0 kernels (`kernels/qs_mlx_*.metal`). Most are instantiation wrappers: files that instantiate the stock MLX templates in `packages/mlx_stock_metal`. A few, such as the split-K NAX GEMM files, adapt a stock kernel. Each file's header says which kind it is. The BF16, Q4 and Q2 matmul kernels are generated from the core `kernels/ops_matmul_core.qkh.hpp` and the graphs in `src/graphs.zig`. | metal | Imported by the runtime; precompiled; the `mlx_*` ABI dispatches the MLX kernels (`packages/quickmlx/src/stock_*.zig`); `packages/groups/ops/src/ops.zig` dispatches the generated matmul kernels |
+| `ops` | `quickgroup-ops` | Foundation compute kernels, originally moved without change from `src/metal/qs_ops.metal`. Also stock MLX 0.33.0 kernels (`kernels/qs_mlx_*.metal`). Most are instantiation wrappers: files that instantiate the stock MLX templates in `packages/mlx_stock_metal`. A few, such as the split-K NAX GEMM files, adapt a stock kernel. Each file's header says which kind it is. The BF16, Q4 and Q2 matmul kernels are generated from the core `kernels/ops_matmul_core.qkh.hpp` and the graphs in `src/graphs.zig`. | metal | Imported by the runtime; precompiled; the `mlx_*` ABI dispatches the MLX kernels (`packages/quickmlx/src/stock_*.zig`); `packages/quickgroup-ops-host/src/ops.zig` dispatches the generated matmul kernels |
 | `gather` | `quickgroup-gather` | Stock MLX 0.33.0 quantized gather matmul kernels in `kernels/*.metal`, wrapping headers in `packages/mlx_stock_metal`. | metal | Precompiled; the `mlx_*` ABI dispatches them through `packages/quickmlx/src/stock_route.zig` |
-| `nax` | `quickgroup-nax` | Metal 4.0 NAX GEMM, SDPA and QMM kernels, originally moved without change from `src/metal/`. Six GEMM and QMV kernels are generated from the core `kernels/nax_ops_core.qkh.hpp` and the graphs in `src/graphs.zig`, whose entries carry the `nax_bf16` tag. | metal | Imported by the runtime; precompiled; `packages/groups/ops/src/ops.zig` and `packages/groups/ops/src/mlx_nax_qmm.zig` dispatch the generated kernels |
+| `nax` | `quickgroup-nax` | Metal 4.0 NAX GEMM, SDPA and QMM kernels, originally moved without change from `src/metal/`. Six GEMM and QMV kernels are generated from the core `kernels/nax_ops_core.qkh.hpp` and the graphs in `src/graphs.zig`, whose entries carry the `nax_bf16` tag. | metal | Imported by the runtime; precompiled; `packages/quickgroup-ops-host/src/ops.zig` and `packages/quickgroup-ops-host/src/mlx_nax_qmm.zig` dispatch the generated kernels |
 | `elem` | `quickgroup-elem` | Metal elementwise kernels. Since #1454, the stock MLX kernels that this group held are in `ops`. | metal | Imported by the runtime; precompiled |
 | `rdna_sampling` | `quickgroup-rdna-sampling` | AMD RDNA assembly (`.s`) sampling kernels, with a CPU reference. The gfx1151 file is copied from [ROCm/plasm](https://github.com/ROCm/plasm). The gfx1201 file is a local translation of it. `PROVENANCE.tsv` pins each file's SHA-256 and its upstream commit, which for the gfx1201 file is the commit of the file it was translated from. | hip, rdna4 (package-matching labels, not a runtime choice) | Kernel Groups AOT assembles and validates each `.s` file ([Checks](#checks)); `zig build test` runs the provenance, ABI and CPU-reference tests (`quickgroup-rdna-sampling-test`). No runtime backend runs them |
 | `rdna_attn` | `quickgroup-rdna-attn` | AMD RDNA assembly (`.s`) attention kernels ported from [ROCm/plasm](https://github.com/ROCm/plasm) for gfx1151 and gfx1201, with CPU references: attention selection, decode attention (`qsa_attn`, `qsa_combine`) and prefill attention (`qsa_attn_pf`) over an F32 KV cache, and four `63fd4bb` kernels over an F16 KV cache (`qsa_qk_rope_kv16` and `qsa_attn_kv16` for both chips, `pf_qsa_fattn_kv16` for gfx1151 only, `qsa_attn_pf_kv16` for gfx1201 only). `PROVENANCE.tsv` pins each file's upstream commit and local SHA-256. | hip, rdna4 (package-matching labels, not a runtime choice) | Kernel Groups AOT assembles and validates each `.s` file ([Checks](#checks)); `zig build test` runs the provenance, ABI and CPU-reference tests (`quickgroup-rdna-attn-test`) and the mock-HSA parity harness tests (`rdna-hsa-parity-test`). The Wave 1B parity script runs the three gfx1151 F16 KV cache kernels. No runtime backend runs them |
@@ -136,10 +136,8 @@ flowchart BT
   fusion --> qf
   formats --> common
   formats --> qf
-  bf16 --> core
   bf16 --> common
   bf16 --> fusion
-  int8 --> core
   int8 --> fusion
   ops --> fusion
   nax --> fusion
@@ -154,7 +152,7 @@ flowchart BT
   rdna_amd -->|"rdna_moe"| fusion
 ```
 
-`fusion` imports the runtime for shared types such as `MathOrder` and `DType`. The NAX groups import it for the device, pipeline and tensor types of their dispatch APIs. No runtime module imports `fusion`, `nax_bf16` or `nax_int8`.
+`fusion` imports the runtime for shared types such as `MathOrder` and `DType`. The code that dispatches the kernels of `ops`, `nax`, `llm`, `nax_bf16` and `nax_int8` is in the `packages/quickgroup-*-host` packages. They import the runtime and the catalog, and the catalog imports the kernels, so this code cannot be in the groups. No runtime module imports `fusion`, `nax_bf16` or `nax_int8`.
 
 The generator (`packages/groups/fusion_gen_main.zig`) and its check programs (`tools/fusion_*`) sit outside every group. `fusion_gen_main.zig` and `fusion_zero_overhead_check.zig` import the graphs of `fusion`, both NAX groups, `nax`, `ops`, `elem` and `llm`. The other groups import `fusion`, so these imports inside `fusion` would make a dependency cycle. The positive program, `fusion_gen_verify.cpp`, includes the generated matrix headers and the generated `<group>_all_units.h` umbrella headers. The negative program, `fusion_neg_matrix_hook_mismatch.cpp`, includes the generated matrix headers and also some group `.qkh.hpp` files directly.
 
@@ -164,7 +162,7 @@ The generator (`packages/groups/fusion_gen_main.zig`) and its check programs (`t
 - `kernels/*.qkh.hpp`: the group's cores and hooks.
 - `units.zig`: the single list of the group's `.qkh.hpp` files (`KERNEL_UNITS`). `build.zig` passes it to the generator and generates the `<group>_all_units.h` umbrella header from it for host C++ checks.
 - `air_proofs.zig`: the group's zero-overhead proofs.
-- `src/dispatch.zig`: the group's typed dispatch API. It maps a composition (core, weight format, output step) to a generated kernel, and refuses a composition it does not support. Before it encodes a dispatch, it checks the Metal pipeline's thread limit, SIMD width and static threadgroup memory (the occupancy-floor gate).
+- `src/dispatch.zig` in the group's host package (`packages/quickgroup-nax-bf16-host` or `packages/quickgroup-nax-int8-host`): the group's typed dispatch API. It maps a composition (core, weight format, output step) to a generated kernel, and refuses a composition it does not support. Before it encodes a dispatch, it checks the Metal pipeline's thread limit, SIMD width and static threadgroup memory (the occupancy-floor gate).
 - `src/graphs.zig`: the group's nodes, graphs and host `Params` types. Its `DEVICE_SMOKE_GRAPHS` and `PHASE1_AOT_MATRIX` are built from its `graph_*` declarations (see [Build matrices and math mode](#build-matrices-and-math-mode)).
 - `src/root.zig`: re-exports of the group's graphs (and, for `nax_int8`, nodes) from `src/graphs.zig`, and the expected numbers of entries in its two matrices that carry the group's math-mode tag.
 - GPU tests in `packages/groups/nax_bf16/test/gpu/` and `packages/groups/nax_int8/test/gpu/`.

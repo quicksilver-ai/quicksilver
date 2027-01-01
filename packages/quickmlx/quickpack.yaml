@@ -36,8 +36,8 @@ dependencies:
     repo: quicksilver-ai/quicksilver
     subdir: packages/groups/elem
     version: "^0.1.0"
-  quickgroup-ops:
+  quickgroup-ops-host:
     source: github
     repo: quicksilver-ai/quicksilver
-    subdir: packages/groups/ops
+    subdir: packages/quickgroup-ops-host
     version: "^0.1.0"

@@ -479,10 +479,10 @@ FUSION_KERNEL_GLOBS: tuple[str, ...] = (
 
 # Op-specific Zig & GPU test files.
 OP_ZIG_EXACT: dict[str, tuple[str, ...]] = {
-    "packages/groups/ops/src/mlx_nax_sdpa.zig": ("sdpa",),
-    "packages/groups/ops/src/mlx_sdpa_stock.zig": ("sdpa",),
-    "packages/groups/ops/src/mlx_nax_gemm.zig": ("matmul",),
-    "packages/groups/ops/src/mlx_nax_qmm.zig": ("quant",),
+    "packages/quickgroup-ops-host/src/mlx_nax_sdpa.zig": ("sdpa",),
+    "packages/quickgroup-ops-host/src/mlx_sdpa_stock.zig": ("sdpa",),
+    "packages/quickgroup-ops-host/src/mlx_nax_gemm.zig": ("matmul",),
+    "packages/quickgroup-ops-host/src/mlx_nax_qmm.zig": ("quant",),
     "packages/quickmlx/src/mlx_mxfp.zig": ("quant",),
     "packages/quickmlx/test/quant_admit_rows.zig": ("quant",),
     "packages/qs_test_support/src/rms_reference.zig": ("norm",),
@@ -618,7 +618,7 @@ HUB_FILES = frozenset({
     "scripts/abi/parity-host-dependent.tsv",
     "scripts/abi/parity.c",
     "scripts/abi/parity.py",
-    "packages/groups/ops/src/ops.zig",
+    "packages/quickgroup-ops-host/src/ops.zig",
     "packages/quickmlx/src/mlx.zig",
     "packages/quickmlx/src/stock_route.zig",
     "packages/quickmlx/src/exports.zig",
@@ -626,7 +626,7 @@ HUB_FILES = frozenset({
     "build.zig",
 })
 
-# Symbol-name classifier for diff hunks in packages/groups/ops/src/ops.zig, packages/quickmlx/src/mlx.zig, packages/quickmlx/src/stock_route.zig.
+# Symbol-name classifier for diff hunks in packages/quickgroup-ops-host/src/ops.zig, packages/quickmlx/src/mlx.zig, packages/quickmlx/src/stock_route.zig.
 # Ordered specifically; any shared/infrastructure declaration not matching fails closed to `full`.
 ZIG_SYMBOL_RULES: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
     (re.compile(r"(?:sdpa|attn|attention|scaled_dot_product)", re.I), ("sdpa",)),
@@ -1557,7 +1557,7 @@ def _plan_pr_scopes(
                 ok, why = _analyze_build_zig(repo, left_sha, head_sha, has_mapped_kernel)
                 if not ok:
                     return full(why)
-            elif hp in ("packages/groups/ops/src/ops.zig", "packages/quickmlx/src/mlx.zig", "packages/quickmlx/src/stock_route.zig"):
+            elif hp in ("packages/quickgroup-ops-host/src/ops.zig", "packages/quickmlx/src/mlx.zig", "packages/quickmlx/src/stock_route.zig"):
                 ok, fams, direct_exps, direct_gpu, why = _analyze_zig_hub(
                     repo, hp, left_sha, head_sha, OP_ZIG_EXACT, native_exports, all_table_exports
                 )
@@ -1736,6 +1736,7 @@ LINUX_GPU_OP_ONLY_GLOBS: tuple[str, ...] = (
     "packages/groups/*/msl.zig",
     "packages/groups/*/NOTICE",
     "packages/groups/*/src/**",
+    "packages/quickgroup-*-host/src/**",
     "packages/groups/*/test/**",
     "packages/groups/fusion_gen_main.zig",
     "packages/mlx_stock_metal/**",

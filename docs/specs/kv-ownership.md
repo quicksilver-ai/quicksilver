@@ -82,7 +82,7 @@ This section owns what has landed and what is not built. These items have landed
 - `#225` Lane A (complete):
   - `KvPool` (`packages/quickllm/src/kv_pool.zig`) borrows a `*quickcache.Ledger` and permanently binds it to one `Context` queue and `pool_id` at `init` (`#409` K11). It owns the per-layer K and V device buffers (`k_layers`, `v_layers`) and tracks live `Step` bindings (both live KV leases and capture bindings). It exposes no raw K/V GPU buffers, tensors or flat views. The one exception is `KvPool.readLayerKv`, a read-only host copy that runs only when the pool is idle, on the owner thread. `KvPool.close` and `KvPool.deinitChecked` refuse with `ActiveLease` while any lease or `Step` binding is active (`#409` K12), and `KvPool.deinit` panics in safety builds (and refuses to free buffers in ReleaseFast) if called with active bindings or leases.
   - `Step.bindKv(pool, items)` runs Phase 1 first: `ledger.bind` and the upload of the lease tables into lease-owned buffers, with no encoding and full rollback on error. Phase 2 encodes the copy-on-write page copies. An encode error aborts the `Step`, cancels the lease and frees the table buffers.
-  - `Step.pagedAppend`, `Step.ropePagedAppend` and `Step.pagedAttention` take `(lease, layer, ...)`. They dispatch through `packages/groups/llm/src/kv.zig` (`quickgroup_llm_host.kv`).
+  - `Step.pagedAppend`, `Step.ropePagedAppend` and `Step.pagedAttention` take `(lease, layer, ...)`. They dispatch through `packages/quickgroup-llm-host/src/kv.zig` (`quickgroup_llm_host.kv`).
   - Contiguous KV (`LedgerConfig.contiguous_mode = true`, one page per sequence) uses the same `KvPool` and `Step` path.
   - `DoubleBufferedScheduler(Job).submitAsync` takes `*Job` (`src/ext/scheduler.zig`; the LLM code uses `llm.Step`), and `waitSlot` calls `step.wait`. A call from another thread returns `Error.Busy` and keeps `inflight[slot]` and its KV leases.
   - Zig has no private fields, so `zigcheck` rows `KV-1` and `KV-2` keep `Step.step_cmd` and the internal encode, table and buffer members of `KvPool` out of other code.
@@ -93,7 +93,7 @@ Lanes A, B and C have landed. The one part not built is the C lease API (`qb_lea
 - **Lane A (ledger-backed `KvPool`, `Step`, `DoubleBufferedScheduler`, contiguous mode)**: Landed (see the landed list above). `kTensor`, `vTensor`, flat views, `PagedKVCache`, `PagedSequence`, `allocPage`/`freePage`, public `unpin`, page generations, and `ext.llm.*ForTest` paged helpers are deleted; `recordCustom` and plugins receive no KV access.
 - **Lane B (Replay)**: Landed (`#225` Lane B).
   - `Step.beginCapture` + `Step.bindKvForCapture` tag the three KV table tensors with reserved patch IDs (`[reserved_patch_base, reserved_patch_base + 3)`) and record `ReplayGraph.KvCaptureMeta` (`pool_id`, `batch_size`, `slot_mapping_len`, `max_pages`, reserved patch IDs) without mutating `Ledger`.
-  - `ReplayGraph.isKvGraph()` identifies any KV graph (`kv_capture != null` or any kernel in `op_contract.LEDGER_GOVERNED_KERNELS`, which `packages/groups/llm/src/kv.zig` checks against its contracts at compile time), and `ReplayGraph.replay` / `replayWithMode` refuse them (`Error.UnsupportedOperation`, zero dispatches).
+  - `ReplayGraph.isKvGraph()` identifies any KV graph (`kv_capture != null` or any kernel in `op_contract.LEDGER_GOVERNED_KERNELS`, which `packages/quickgroup-llm-host/src/kv.zig` checks against its contracts at compile time), and `ReplayGraph.replay` / `replayWithMode` refuse them (`Error.UnsupportedOperation`, zero dispatches).
   - `KvPool.replay` / `replayWithMode` validate `pool_id` and captured shape, bind a fresh ledger lease with `pad_max_pages = max_pages` and `max_pages_limit = max_pages`, pad trailing batch rows (`block_tables = -1`, `seq_lens = 0`) and trailing `slot_mapping` entries (`-1`), encode live CoW copies before replaying, fill the 3 reserved patch slots, and invoke `replayWithModeForKvPool` (confined to `src/replay.zig` and `packages/quickllm/src/llm.zig` by `zigcheck` `KV-3`).
   - `ReplayGraph.compactGraphArena` skips patch tensors in both `bindings` and `out_specs` (`os.patchId() == null`).
 - **Lane C (`quickbatch` C ABI, `quickengine` model vtable)**:
@@ -114,7 +114,7 @@ Every row below rests on landed code: the `Ledger` and the lanes in [section 5](
 
 | Failure IDs | Enforced By |
 |---|---|
-| `P03`, `P07`, `X01`–`X03` | Private raw kernels (`packages/groups/llm/src/kv.zig`, `ext.llm.*ForTest` deleted, `zigcheck` `KV-2`); pins created only by `bind` and released only by Step `complete(token, outcome)` (or kept quarantined after `abandonFaulted()`). |
+| `P03`, `P07`, `X01`–`X03` | Private raw kernels (`packages/quickgroup-llm-host/src/kv.zig`, `ext.llm.*ForTest` deleted, `zigcheck` `KV-2`); pins created only by `bind` and released only by Step `complete(token, outcome)` (or kept quarantined after `abandonFaulted()`). |
 | `P04` | No anonymous pages (pages a pool allocates outside the ledger) in `Ledger` or `KvPool`. `KvPool` assigns no pages itself: it sizes its K/V buffers from the ledger's `num_pages` and `page_size` (`KvPool.init`), and the ledger assigns every page. |
 | `P08` | `Ledger.close()` / `KvPool.close()` refuse while any active lease exists. |
 | `P09`, `P10` | Whole-pool KV views deleted; tables and buffers always come from one pool + lease (`zigcheck` `KV-2`). |
@@ -140,5 +140,5 @@ Every row below rests on landed code: the `Ledger` and the lanes in [section 5](
 ## 8. Known Limits
 
 - An external C-ABI executor's own GPU command buffers are opaque to the host ledger; `qb_lease_bind` / `qb_lease_complete` are not built (no caller).
-- Caller-allocated K/V tensors passed to any public attention or KV-append op in `packages/groups/ops/src/ops.zig` or `packages/groups/llm/src/llm.zig`, such as `ops.sdpa` or `ops.kvAppendBf16`, are outside ledger governance.
+- Caller-allocated K/V tensors passed to any public attention or KV-append op in `packages/quickgroup-ops-host/src/ops.zig` or `packages/quickgroup-llm-host/src/llm.zig`, such as `ops.sdpa` or `ops.kvAppendBf16`, are outside ledger governance.
 - Kernel out-of-bounds bugs within a shared buffer remain guarded by kernel bounds checks (`S10`).

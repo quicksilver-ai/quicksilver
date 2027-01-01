@@ -52,7 +52,7 @@ The input is the fp32 cooperative tensor `cT` in the store slot; the type pair i
 - No own launch: these hooks run inside the core of the graph that selects them; grid, threadgroup and memory are the core's (see the core pages).
 - The hooks have no template-only parameters beyond `BM`, `BN`, `ALIGN_M`, `ALIGN_N` passed by the core.
 - Chips: Apple GPU with Metal 4.0 NAX matrix units, through the core's graph.
-- Zig dispatch: the core is dispatched by `encode` in `packages/groups/nax_bf16/src/dispatch.zig`; the epilogue is chosen by `EpilogueKind` (`.residual_add`, `.bias_add`, `.silu`).
+- Zig dispatch: the core is dispatched by `encode` in `packages/quickgroup-nax-bf16-host/src/dispatch.zig`; the epilogue is chosen by `EpilogueKind` (`.residual_add`, `.bias_add`, `.silu`).
 
 ## Exactness
 

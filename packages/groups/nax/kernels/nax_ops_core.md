@@ -1,6 +1,6 @@
 # nax_ops_core.qkh.hpp
 
-Single-owner composable Metal 4.0 NAX (Apple Silicon MPP) BF16 and affine Q4-G64 GEMM and QMV KGDAG cores and slot hooks in `quickgroup-nax`. The runtime dispatches the 4 GEMM graphs from `packages/groups/ops/src/ops.zig` and the 2 QMV graphs from `packages/groups/ops/src/mlx_nax_qmm.zig`.
+Single-owner composable Metal 4.0 NAX (Apple Silicon MPP) BF16 and affine Q4-G64 GEMM and QMV KGDAG cores and slot hooks in `quickgroup-nax`. The runtime dispatches the 4 GEMM graphs from `packages/quickgroup-ops-host/src/ops.zig` and the 2 QMV graphs from `packages/quickgroup-ops-host/src/mlx_nax_qmm.zig`.
 
 ## Graph
 
@@ -55,7 +55,7 @@ Params: derived from `HostParamsType` (`m_dim`, `n_dim`, `k_dim`, `swizzle_log`,
 | `nax_q4_g64_mlx_qmv_nax_m8_bf16` | `NaxOpsQ4QmvCore` (`BM=8`) | `(N / 32, 1, 1)` | `(32, 8, 1)` | `Ps[7 * 8 * 33]` float (7,392 B) |
 
 - Backends & AOT: emitted by `qs-fusion-gen --device-msl` into `fusion_metal_units.zig`, Metal 4.0, precompiled in both `.mlx_safe` (primary) and `.mlx_stock` (`rt_jit == 0`).
-- Zig dispatch: `naxOpBundle` in `packages/groups/ops/src/ops.zig` and `naxOpsBundle` in `packages/groups/ops/src/mlx_nax_qmm.zig` via `metal_units.findFusion`.
+- Zig dispatch: `naxOpBundle` in `packages/quickgroup-ops-host/src/ops.zig` and `naxOpsBundle` in `packages/quickgroup-ops-host/src/mlx_nax_qmm.zig` via `metal_units.findFusion`.
 
 ## Exactness
 

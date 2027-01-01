@@ -1,0 +1,29 @@
+package:
+  name: quickgroup-ops-host
+  version: 0.1.0
+  standalone: false
+  publish: false
+  kind: lib
+  license: Apache-2.0 AND MIT
+  language: zig
+  description: "Zig code that dispatches the kernels of quickgroup-ops and quickgroup-nax (adapts MLX code, MIT, see NOTICE)"
+
+scripts:
+  test: zig build quickgroup-ops-host-test
+
+dependencies:
+  op_contract:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/op_contract
+    version: "^0.1.0"
+  quickgroup-nax:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/groups/nax
+    version: "^0.1.0"
+  quickgroup-ops:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/groups/ops
+    version: "^0.1.0"

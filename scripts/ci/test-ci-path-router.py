@@ -76,7 +76,7 @@ class CiPathRouterTests(unittest.TestCase):
             "packages/quickpack/skills/quickpack/" "SKILL.md",
             "src/notes.md",
             "src/subdir/README.md",
-            "packages/groups/ops/src/ops.zig",
+            "packages/quickgroup-ops-host/src/ops.zig",
             "assets/logo.png",
         ]
         for path in must_run:
@@ -556,7 +556,7 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertEqual(qpk["gpu_test_filters"], ["packages.groups.ops.test.gpu.device_nax.test."])
 
         # SDPA kernel PR -> scoped to SDPA exports + SDPA GPU filters.
-        sdpa = self._decide(["packages/groups/ops/kernels/qs_mlx_steel_attention_nax.metal", "packages/groups/ops/src/mlx_nax_sdpa.zig"])
+        sdpa = self._decide(["packages/groups/ops/kernels/qs_mlx_steel_attention_nax.metal", "packages/quickgroup-ops-host/src/mlx_nax_sdpa.zig"])
         self.assertEqual(sdpa["parity_scope"], "scoped")
         self.assertIn("mlx_fast_scaled_dot_product_attention", sdpa["parity_exports"])
         self.assertNotIn("mlx_matmul", sdpa["parity_exports"])
@@ -790,7 +790,7 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertFalse(skipped["run_builds"])
         self.assertTrue(skipped["already_tested"])
         self.assertFalse(mod.decide(REPO_ROOT, "push", [], ["HEAD"], already_tested=True, already_tested_reason="ok")["run_builds"])
-        for event, files in (("merge_group", []), ("workflow_dispatch", []), ("pull_request", ["packages/groups/ops/src/ops.zig"])):
+        for event, files in (("merge_group", []), ("workflow_dispatch", []), ("pull_request", ["packages/quickgroup-ops-host/src/ops.zig"])):
             p = mod.decide(REPO_ROOT, event, files, ["HEAD"], already_tested=True, already_tested_reason="ok")
             self.assertTrue(p["run_builds"], p)
             self.assertFalse(p["already_tested"], p)
@@ -1131,7 +1131,7 @@ class CiPathRouterTests(unittest.TestCase):
             for off in ((), ("--mac-ci", ""), ("--mac-ci", "off"), ("--mac-ci", "true"), ("--mac-ci", "ON")):
                 self.assertEqual(self._decide([], *off, event=ev)["outputs"]["run_macos"], "false", (ev, off))
             self.assertEqual(self._decide([], "--mac-ci", "on", event=ev)["outputs"]["run_macos"], "true")
-        for files in (["packages/groups/ops/src/ops.zig"], ["build.zig"], [], ["docs/x.md"]):
+        for files in (["packages/quickgroup-ops-host/src/ops.zig"], ["build.zig"], [], ["docs/x.md"]):
             self.assertEqual(self._decide(files, "--mac-ci", "on", event="pull_request")["outputs"]["run_macos"], "false")
         self.assertEqual(ci_text.count("vars.MAC_CI"), 1, "one switch, read in one place")
         self.assertIn('--mac-ci "${{ vars.MAC_CI }}"', ci_text)
