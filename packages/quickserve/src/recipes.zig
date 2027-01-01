@@ -2743,7 +2743,7 @@ test "error-path: listModelEngines, setEngineMissingDiag" {
     try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = "package:\n  name: own\n  version: 0.1.0\n" });
     try tmp.dir.writeFile(io, .{
         .sub_path = ".quickpack/models/alpha/quickpack.yaml",
-        .data = "package:\n  name: alpha\n  version: 0.1.0\n  kind: model\nentrypoints:\n  cuda: libalpha.so\n",
+        .data = "package:\n  name: alpha\n  version: 0.1.0\n  kind: model\nentrypoints:\n  cuda:\n    library: libalpha.so\n    symbol: qs_engine_plugin_init_v2\n",
     });
     const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(dir);

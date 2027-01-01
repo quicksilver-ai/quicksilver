@@ -5119,7 +5119,7 @@ test "qsrv <engine>: the word chooses the engine and its pack is offered; a miss
     try tmp.dir.createDirPath(io, "empty_home");
     try tmp.dir.createDirPath(io, "qpk_home/global/.quickpack/models/qwen4/zig-out/lib");
     try tmp.dir.createDirPath(io, "qpk_home/global/.quickpack/models/alpha/zig-out/lib");
-    try tmp.dir.writeFile(io, .{ .sub_path = "qpk_home/global/quickpack.yaml", .data = "schema: 1\npackage:\n  name: global\n  version: 0.1.0\n  kind: project\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "qpk_home/global/quickpack.yaml", .data = "schema: 1\npackage:\n  name: global\n  version: 0.1.0\n" });
     try tmp.dir.writeFile(io, .{
         .sub_path = "qpk_home/global/.quickpack/models/qwen4/quickpack.yaml",
         .data =
@@ -5129,10 +5129,12 @@ test "qsrv <engine>: the word chooses the engine and its pack is offered; a miss
         \\  version: 0.1.2
         \\  kind: model
         \\entrypoints:
-        \\  cuda: zig-out/lib/libqwen4.so
+        \\  cuda:
+        \\    library: zig-out/lib/libqwen4.so
+        \\    symbol: qs_engine_plugin_init_v2
         \\weights:
         \\  Qwen4-35B-A3B-HINT8-E4-P4:
-        \\    hf: OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4
+        \\    source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4
         \\    optional: true
         \\    size: 36758151414
         \\
@@ -5148,7 +5150,9 @@ test "qsrv <engine>: the word chooses the engine and its pack is offered; a miss
         \\  version: 0.1.0
         \\  kind: model
         \\entrypoints:
-        \\  cuda: zig-out/lib/libalpha.so
+        \\  cuda:
+        \\    library: zig-out/lib/libalpha.so
+        \\    symbol: qs_engine_plugin_init_v2
         \\
         ,
     });
@@ -5214,7 +5218,7 @@ test "qsrv <engine>: the word chooses the engine and its pack is offered; a miss
     // 2. An engine without a library: not installed (the message names those that are), or not built.
     try tmp.dir.deleteFile(io, "qpk_home/global/.quickpack/models/alpha/zig-out/lib/libalpha.so");
     try tmp.dir.createDirPath(io, "checkout");
-    try tmp.dir.writeFile(io, .{ .sub_path = "checkout/quickpack.yaml", .data = "package:\n  name: qwen4\n  version: 0.1.0\n  kind: model\nentrypoints:\n  cuda: zig-out/lib/libqwen4.so\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "checkout/quickpack.yaml", .data = "package:\n  name: qwen4\n  version: 0.1.0\n  kind: model\nentrypoints:\n  cuda:\n    library: zig-out/lib/libqwen4.so\n    symbol: qs_engine_plugin_init_v2\n" });
     const checkout = try std.fs.path.join(gpa, &.{ root_abs, "checkout" });
     defer gpa.free(checkout);
     for ([_]struct { dir: []const u8, home: []const u8, word: []const u8, err: anyerror, message: []const u8 }{
