@@ -42,19 +42,21 @@ TURBONAX_ALLOWED_FILES: frozenset[str] = frozenset({
 # E2: MLX-verbatim files that do not include qs_kernel.h, pinned by SHA-256.
 # Pin update (#1555): comment-only Apple Inc. MIT attribution headers added/standardized
 # (0 non-comment token diff, 0 Metal LLVM AIR diff verified across all declared modes).
+# Pin update (batch 105): gemm, gemm_thin, qmm and sdpa moved with their package. Only the paths in
+# their comments changed (0 non-comment diff; the compiled metallibs are byte-identical).
 E2_PINNED_HASHES: dict[str, str] = {
     "packages/quickgroup-nax/kernels/qs_mlx_nax_gemm.metal":
-        "0704d58fc310eb8921d7512f25383e8f3af5626e90a623048df2e53ef9beac01",
+        "962a850e7416ce3f9031dcc7fee7b0e5ab5fbb9120743acbb04e82defe66f9e9",
     "packages/quickgroup-nax/kernels/qs_mlx_nax_gemm_fused.metal":
         "1cc7120f4dbf3a97ec45521a295771f7de4b38c16c743473317ad8a6c10d4c90",
     "packages/quickgroup-nax/kernels/qs_mlx_nax_gemm_splitk.metal":
         "018cd3bc5a5c33be8523a50f60a7151a57ea0368b822550430ab8d7edf3a45f4",
     "packages/quickgroup-nax/kernels/qs_mlx_nax_gemm_thin.metal":
-        "f8145f2480dc46610e6b8af3a71d8288cfe2cbf90a328ce6ab093268df3f6fdf",
+        "7ce6aebd81b7a66dfc8458931a79403b3e7e2320c297e543d6884819a4b79746",
     "packages/quickgroup-nax/kernels/qs_mlx_nax_qmm.metal":
-        "353f5131753c11a9961bf57c56c411a1183284d51de648a30bd9182c3e635a63",
+        "91263af3ffa89a2db89026d866f65d8f02a42cf25ebb209c90399b08d4e5d28e",
     "packages/quickgroup-nax/kernels/qs_mlx_nax_sdpa.metal":
-        "8465eddb10a2360bd1cf7e9a1e5ff494a73659317b56971f74f292e38c8e7f37",
+        "96542ec870fd23720dcb764c0592bdebf7856494d52434bf05f963f03ccd0904",
 }
 
 # All 19 design section 7 name families turned ON (zero violations under BOTH
