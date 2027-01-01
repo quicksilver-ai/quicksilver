@@ -10,6 +10,10 @@ comptime {
     }
 }
 
+/// Exported modules that share their files with another one, so no program can take both. Each is compiled in
+/// an object of its own. `quickengine_abi` shares them with `quickengine`.
+const ALONE = [_][]const u8{"quickengine_abi"};
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -82,14 +86,32 @@ pub fn build(b: *std.Build) void {
             .{ min_exports, export_names.items.len },
         );
     }
-    for (export_names.items) |name| {
+    var alone_count: usize = 0;
+    names: for (export_names.items) |name| {
         const exp_mod = qs_dep.builder.modules.get(name).?;
+        const import_line = b.fmt("comptime {{ _ = @import(\"{s}\"); }}\n", .{name});
+        for (ALONE) |alone_name| {
+            if (!std.mem.eql(u8, name, alone_name)) continue;
+            const alone_mod = b.createModule(.{
+                .root_source_file = wf.add(b.fmt("alone_{s}.zig", .{name}), import_line),
+                .target = target,
+                .optimize = optimize,
+            });
+            alone_mod.addImport(name, exp_mod);
+            const alone_obj = b.addObject(.{
+                .name = b.fmt("quicksilver-consumer-{s}", .{name}),
+                .root_module = alone_mod,
+            });
+            b.getInstallStep().dependOn(&alone_obj.step);
+            alone_count += 1;
+            continue :names;
+        }
         mod.addImport(name, exp_mod);
         all_exports_mod.addImport(name, exp_mod);
-        all_exports_src.appendSlice(
-            b.allocator,
-            b.fmt("comptime {{ _ = @import(\"{s}\"); }}\n", .{name}),
-        ) catch @panic("OOM");
+        all_exports_src.appendSlice(b.allocator, import_line) catch @panic("OOM");
+    }
+    if (alone_count != ALONE.len) {
+        std.debug.panic("consumer fixture found {d} of the {d} modules in ALONE", .{ alone_count, ALONE.len });
     }
     all_exports_mod.root_source_file = wf.add("all_exports.zig", all_exports_src.items);
     mod.addImport("all_exports", all_exports_mod);
