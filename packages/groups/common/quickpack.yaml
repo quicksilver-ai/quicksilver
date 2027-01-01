@@ -23,6 +23,12 @@ libs:
     repo: quicksilver-ai/quicksilver
     subdir: packages/qsyaml
     version: "^0.1.0"
+  quickdevice:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickdevice
+    version: "^0.1.0"
+    source_only: true
 
 dependencies:
   op_contract:

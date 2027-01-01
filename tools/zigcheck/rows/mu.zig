@@ -12,8 +12,9 @@ pub const rows = [_]Row{
         .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/quickgroup-catalog/src/metal_units.zig" },
-            // Each kernel package embeds its own sources here, and build.zig the two shared headers.
-            .{ .path = "build.zig" },
+            // Each kernel package embeds its own sources here, and two build files the two shared headers.
+            .{ .path = "packages/groups/common/build.zig" },
+            .{ .path = "packages/qs_nonfinite/build.zig" },
             .{ .path = "packages/groups/common/header.zig" },
             .{ .path = "packages/groups/common/smoke_msl.zig" },
             .{ .path = "packages/groups/formats/msl.zig" },

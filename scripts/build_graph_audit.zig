@@ -1776,7 +1776,7 @@ const QpkPathsCollector = struct {
 
     fn processModule(self: *QpkPathsCollector, mod: *Module) void {
         if (mod.root_source_file) |rsf| {
-            // `scripts/*.zig` root modules (like `scripts/qs_aot.zig`) are traced file-by-file
+            // `scripts/*.zig` root modules are traced file-by-file
             // (recursively following relative `@import("*.zig")` and `@embedFile(...)`) so
             // sibling imports are captured without pulling in all of `scripts/`.
             const is_scripts_root = switch (rsf) {
@@ -2462,7 +2462,7 @@ fn collectBackendSection(
     }
     if (spec.is_metal) {
         const metal_canaries = [_][]const u8{
-            "scripts/qs_aot.zig",
+            "packages/quickgroup-catalog/src/qs_aot.zig",
             "scripts/ci/pins.tsv",
             "scripts/ci/fetch-pinned.sh",
             "src/c/qs_metal.m",

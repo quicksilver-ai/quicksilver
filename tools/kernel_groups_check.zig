@@ -478,9 +478,9 @@ pub const RawQsKernelHAllowEntry = struct {
 /// read or copy raw `packages/groups/common/include/qs_kernel.h`.
 pub const RAW_QS_KERNEL_H_ALLOWLIST = [_]RawQsKernelHAllowEntry{
     .{
-        .rel_path = "build.zig",
+        .rel_path = "packages/groups/common/build.zig",
         .max_refs = 1,
-        .reason = "single-owner comptime splice exporting named LazyPath `qs_kernel_h` and `qs-kernel-h` install step",
+        .reason = "`QS_KERNEL_H`, the flattened header that the named LazyPath `qs_kernel_h` and the step `qs-kernel-h` hand out",
     },
     .{
         .rel_path = "packages/groups/common/header.zig",
@@ -513,7 +513,7 @@ pub const RAW_QS_KERNEL_H_ALLOWLIST = [_]RawQsKernelHAllowEntry{
         .reason = "CI path-router unit-test path string only",
     },
     .{
-        .rel_path = "scripts/qs_aot.zig",
+        .rel_path = "packages/quickgroup-catalog/src/qs_aot.zig",
         .max_refs = null,
         .reason = "AOT metadata header path unit-test assertions only",
     },
@@ -792,6 +792,15 @@ pub fn resolveZigImportPackage(
         }
     }
     if (best_pkg) |pkg_name| return .{ .package = pkg_name };
+    // A build.zig imports the build.zig of a package, which has no module of that name.
+    if (allowlist.top_pkg_manifests) |tpm| {
+        var dirs = tpm.keyIterator();
+        while (dirs.next()) |dir| {
+            const parent = repo_roots.packageRootOf(dir.*) orelse continue;
+            const name = dir.*[parent.len + 1 ..];
+            if (std.mem.eql(u8, name, mod_name)) return .{ .package = name };
+        }
+    }
     return .unknown;
 }
 
@@ -4454,6 +4463,12 @@ test "kernel-groups-check (#1708): R4 ignores Zig-only internal packages without
     try std.testing.expect(r_qsyaml == .ignore);
     const r_qf = resolveZigImportPackage(&.{}, &.{}, "common", "quickformats", cfg, null);
     try std.testing.expectEqualStrings("quickformats", r_qf.package);
+
+    // A package without a module of its own name, as a build.zig imports it.
+    try tpm.put(a, "packages/qs_nonfinite", {});
+    const r_nf = resolveZigImportPackage(&.{}, &.{}, "common", "qs_nonfinite", cfg, null);
+    try std.testing.expectEqualStrings("qs_nonfinite", r_nf.package);
+    try std.testing.expect(resolveZigImportPackage(&.{}, &.{}, "common", "qs_nonfinit", cfg, null) == .unknown);
 }
 
 test "kernel-groups-check: R7 refuses raw disk packages/groups/common/include/qs_kernel.h reads" {
@@ -4483,8 +4498,8 @@ test "kernel-groups-check: R7 refuses raw disk packages/groups/common/include/qs
         );
     }
 
-    // 3. Rogue `build.zig` adding a second raw `include/qs_kernel.h` reference fails closed,
-    //    while the single-owner splice (1 reference) + comment passes cleanly.
+    // 3. A second raw `include/qs_kernel.h` reference in the build.zig of quickgroup-common fails closed,
+    //    while the one splice and a comment pass.
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -4492,9 +4507,9 @@ test "kernel-groups-check: R7 refuses raw disk packages/groups/common/include/qs
         try writeTmpFile(
             a,
             tmp.dir.handle,
-            "repo/build.zig",
-            \\// comment mentioning packages/groups/common/include/qs_kernel.h
-            \\const raw = @embedFile("packages/groups/common/include/qs_kernel.h");
+            "repo/packages/groups/common/build.zig",
+            \\// comment mentioning include/qs_kernel.h
+            \\const raw = @embedFile("include/qs_kernel.h");
             \\
         );
         try runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST);
@@ -4502,9 +4517,9 @@ test "kernel-groups-check: R7 refuses raw disk packages/groups/common/include/qs
         try writeTmpFile(
             a,
             tmp.dir.handle,
-            "repo/build.zig",
-            \\const raw = @embedFile("packages/groups/common/include/qs_kernel.h");
-            \\const extra = b.path("packages/groups/common/include/qs_kernel.h");
+            "repo/packages/groups/common/build.zig",
+            \\const raw = @embedFile("include/qs_kernel.h");
+            \\const extra = b.path("include/qs_kernel.h");
             \\
         );
         try std.testing.expectError(
@@ -4513,8 +4528,9 @@ test "kernel-groups-check: R7 refuses raw disk packages/groups/common/include/qs
         );
     }
 
-    // 4. Rogue Zig file under `src/` or in a package that no list names reading raw `include/qs_kernel.h` fails closed.
+    // 4. The root build.zig and a rogue Zig file under `src/` or in a package that no list names must not read it either.
     for ([_][]const u8{
+        "repo/build.zig",
         "repo/src/rogue_reader.zig",
         "repo/packages/unlisted/src/rogue_reader.zig",
     }) |rogue_path| {
