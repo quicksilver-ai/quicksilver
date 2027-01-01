@@ -172,6 +172,7 @@ A package that `install` names for the first time is resolved as `add` does it: 
 **Ships.** Another plain name, such as `qwen4`, is not in qpk. qpk asks the registry at `https://qsrv.ai` where that package is (`askRegistry` in [package_arg.zig](../packages/quickpack/src/package_arg.zig)), and prints the answer:
 
 - The answer is only an address: a GitHub repository and a folder in it. It says nothing about trust. The rules for signatures, scans and build approvals are the same as for an address that you typed.
+- The name has no version. For a publisher that must sign, qpk takes the newest public release that is not a prerelease (`newestReleaseAlloc` in [fetcher.zig](../packages/quickpack/src/fetcher.zig)) and writes its range, such as `^0.1.0`, as for `qsrv`. Without such a release, or with `--from-source`, qpk refuses as it does for an address without a version. It never takes a branch of such a publisher.
 - `quickpack.yaml` and `quickpack.lock` hold the address, never the plain name. A later change in the registry does not move an existing project.
 - Only `add` and `install` ask, because only they take a new package. `approve`, `update`, `remove` and `uninstall` work with the names that are declared or installed.
 - They ask only for a name that is not declared, not a short name and not in `quickpack.lock`. A package that is there only for another package keeps its name. An entry of its own needs the address. `--frozen` and `--offline` never ask.

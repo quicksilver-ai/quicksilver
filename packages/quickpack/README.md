@@ -94,7 +94,7 @@ The line about the device names your own computer. Later outputs on this page le
 | --- | --- |
 | `backend:metal`, `backend:cuda` | A Quicksilver [GPU backend](../backends/README.md). |
 | `hf://org/model` | The weights of a model from Hugging Face. |
-| `qwen4` | A package that the registry at `qsrv.ai` knows by a plain name. `qpk` prints the address that it stands for. |
+| `qwen4` | A package that the registry at `qsrv.ai` knows by a plain name. `qpk` prints the address that it stands for. From a publisher that must sign, it takes the newest release. |
 | `owner/repo` or `github:owner/repo` | A package from GitHub. |
 | `git:https://host/repo.git` | A package from another Git server. |
 | `https://host/file.tar.gz#sha256=…` | A file or an archive. The SHA-256 is required, and `http://` is refused. |
