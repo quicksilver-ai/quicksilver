@@ -446,9 +446,10 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertRegex(body, r"(?m)^    if: \$\{\{ always\(\) \}\}$")
         self.assertIn("needs: [ci-plan, fsopen-linux, mg1-selftests]", body)
         self.assertIn("'Full Linux set not run yet' || github.base_ref == 'main' && 'Full Linux set for main' || 'Full Linux set'", body)
-        # Branch protection of main requires `fsopen Linux tests`: a pull request in review must not have a check of that name, also not before its base changes to main.
-        self.assertIn("  fsopen-linux:\n    name: ${{ (needs.ci-plan.outputs.linux_set == 'quick' || needs.ci-plan.outputs.linux_set == 'draft')"
-                      " && 'Linux tests of a part of the set' || 'fsopen Linux tests' }}\n", CI_YML.read_text(encoding="utf-8"))
+        # Branch protection of main requires `fsopen Linux tests`: only the whole set may give that name. A change of the base to main starts no new run, so a labelled
+        # pull request into a batch must not have it either.
+        self.assertIn("  fsopen-linux:\n    name: ${{ needs.ci-plan.outputs.linux_set == 'complete' && 'fsopen Linux tests' || 'Linux tests of a part of the set' }}\n",
+                      CI_YML.read_text(encoding="utf-8"))
         script = "\n".join(ln[10:] for ln in body.split("        run: |\n", 1)[1].splitlines())
 
         def rc(**env: str) -> int:
