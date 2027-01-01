@@ -12069,15 +12069,16 @@ fn loadNpyImpl(source: LoadSource, s: mlx_stream) !mlx_array {
                 while (off < dst.len) : (off += 8) std.mem.reverse(u8, dst[off..][0..8]);
             }
         }
+        // `arr` is `box` itself, so the errdefer above frees it on every failure.
         const arr = arrFromLogical(box);
         if (!hdr.fortran_order) return arr;
-        defer _ = mlx_array_free(arr);
         var out = mlx_array_new();
         if (mlx_transpose(&out, arr, s) != 0) {
             _ = mlx_array_free(out);
             tagFrameCause(error.TransposeFailed);
             return error.TransposeFailed;
         }
+        _ = mlx_array_free(arr);
         return out;
     }
     if (hdr.dtype == .complex64) {
@@ -12109,15 +12110,16 @@ fn loadNpyImpl(source: LoadSource, s: mlx_stream) !mlx_array {
                 while (off < dst.len) : (off += 8) std.mem.reverse(u8, dst[off..][0..8]);
             }
         }
+        // `arr` is `box` itself, so the errdefer above frees it on every failure.
         const arr = arrFromLogical(box);
         if (!hdr.fortran_order) return arr;
-        defer _ = mlx_array_free(arr);
         var out = mlx_array_new();
         if (mlx_transpose(&out, arr, s) != 0) {
             _ = mlx_array_free(out);
             tagFrameCause(error.TransposeFailed);
             return error.TransposeFailed;
         }
+        _ = mlx_array_free(arr);
         return out;
     }
     const dt = toQsDType(hdr.dtype) catch return error.UnsupportedDType;

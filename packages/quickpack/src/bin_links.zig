@@ -558,10 +558,12 @@ fn validatePackageBinsInRoot(
         }
 
         if (batch_owners_opt) |batch_owners| {
-            const gop = try batch_owners.getOrPut(a, cmd_name);
-            if (!gop.found_existing) {
-                gop.key_ptr.* = try a.dupe(u8, cmd_name);
-                gop.value_ptr.* = try a.dupe(u8, pkg_name);
+            if (!batch_owners.contains(cmd_name)) {
+                const key = try a.dupe(u8, cmd_name);
+                errdefer a.free(key);
+                const owner = try a.dupe(u8, pkg_name);
+                errdefer a.free(owner);
+                try batch_owners.put(a, key, owner);
             }
         }
     }
@@ -1397,6 +1399,7 @@ pub fn reconcileGlobalBins(
             a.free(pkg_root);
             continue;
         }
+        try loaded_manifests.ensureUnusedCapacity(a, 1);
         var pm_opt = try dep_manifest.installedManifestAt(a, pkg_rel, re);
         if (pm_opt) |*pm| {
             if (pm.bin.count() == 0) {
@@ -1404,7 +1407,7 @@ pub fn reconcileGlobalBins(
                 a.free(pkg_root);
                 continue;
             }
-            try loaded_manifests.append(a, .{
+            loaded_manifests.appendAssumeCapacity(.{
                 .pkg_name = re.name,
                 .pkg_root = pkg_root,
                 .pm = pm.*,
@@ -1457,12 +1460,14 @@ pub fn reconcileGlobalBins(
             errdefer a.free(c_dup);
             const t_dup = try std.fmt.allocPrint(a, "{s}/{s}", .{ lm.pkg_root, kv.value_ptr.* });
             errdefer a.free(t_dup);
+            // From the append on, `desired` frees the three strings, so nothing may fail after it.
+            try desired_cmds.ensureUnusedCapacity(a, 1);
             try desired.append(a, .{
                 .pkg_name = p_dup,
                 .cmd_name = c_dup,
                 .target_path = t_dup,
             });
-            try desired_cmds.put(a, c_dup, p_dup);
+            desired_cmds.putAssumeCapacity(c_dup, p_dup);
         }
     }
 
@@ -2013,6 +2018,51 @@ test "error-path: unlinkIfOurs, unlinkUnfinished, openRecordedDir, unlinkInOther
         }
     }.body, .{ old_env, new_env, gdir, &manifests[1] });
     try std.testing.expect(runs >= 2);
+}
+
+// The other tests call it without packages. Here two are installed, so it makes links and their owners.
+test "error-path: reconcileGlobalBins" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(gdir);
+    const bin_dir = try std.fmt.allocPrint(a, "{s}/bin", .{gdir});
+    defer a.free(bin_dir);
+
+    for ([_][]const u8{ "one", "two" }) |name| {
+        const folder = try std.fmt.allocPrint(a, ".quickpack/libs/{s}", .{name});
+        defer a.free(folder);
+        try tmp.dir.createDirPath(io, folder);
+        const file = try std.fmt.allocPrint(a, "{s}/cmd", .{folder});
+        defer a.free(file);
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "#!/bin/sh\n", .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o755) } });
+        const yaml_path = try std.fmt.allocPrint(a, "{s}/quickpack.yaml", .{folder});
+        defer a.free(yaml_path);
+        const text = try std.fmt.allocPrint(a, "package:\n  name: {s}\n  version: 0.1.0\nbin:\n  {s}-cmd: cmd\n  {s}-other: cmd\n", .{ name, name, name });
+        defer a.free(text);
+        try tmp.dir.writeFile(io, .{ .sub_path = yaml_path, .data = text });
+    }
+
+    // The packages are read below the current folder, which is the global one in `qpk install -g`.
+    const old_cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", a);
+    defer a.free(old_cwd);
+    try fsopen.changeDirPath(a, gdir);
+    defer fsopen.changeDirPath(a, old_cwd) catch @panic("the test cannot go back to its folder");
+
+    const entries = [_]manifest.LockEntry{
+        .{ .name = @constCast("one"), .kind = .lib, .source = .path, .resolved = @constCast("path:one"), .sha256 = @constCast("") },
+        .{ .name = @constCast("two"), .kind = .lib, .source = .path, .resolved = @constCast("path:two"), .sha256 = @constCast("") },
+    };
+    const he: home_env_mod.HomeEnv = .{ .home = gdir, .install_dir = bin_dir };
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, io_arg: std.Io, env: home_env_mod.HomeEnv, dir: []const u8, roots: []const RootBinTarget) !void {
+            const res = try reconcileGlobalBins(alloc, io_arg, env, dir, roots);
+            try std.testing.expectEqual(@as(usize, 4), res.linked);
+        }
+    }.body, .{ io, he, gdir, @as([]const RootBinTarget, &.{ &entries[0], &entries[1] }) });
+    try std.testing.expect(runs >= 20);
 }
 
 test "error-path: linkAfterCommit, linkAfterCommitImpl" {
