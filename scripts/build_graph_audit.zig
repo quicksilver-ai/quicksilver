@@ -2153,205 +2153,11 @@ const RenderedBackendSection = struct {
     paths: []const []const u8,
 };
 
-fn collapsePackageClosureEntry(col: *QpkPathsCollector, rel: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, rel, "LICENSE") or std.mem.eql(u8, rel, "THIRD-PARTY-MLX.txt")) return rel;
-    if (std.mem.startsWith(u8, rel, "packages/backends/")) {
-        const rest = rel["packages/backends/".len..];
-        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
-        if (slash == 0) return null;
-        return rel[0 .. "packages/backends/".len + slash];
-    }
-    if (std.mem.startsWith(u8, rel, "packages/groups/")) {
-        const rest = rel["packages/groups/".len..];
-        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
-        if (slash == 0) return null;
-        return rel[0 .. "packages/groups/".len + slash];
-    }
-    if (std.mem.startsWith(u8, rel, "packages/")) {
-        const rest = rel["packages/".len..];
-        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
-        if (slash == 0) return null;
-        return rel[0 .. "packages/".len + slash];
-    }
-    if (std.mem.startsWith(u8, rel, "scripts/") and rel.len > "scripts/".len) {
-        return rel;
-    }
-    col.failf("qpk-paths: package closure path '{s}' is outside {{packages, scripts, LICENSE, THIRD-PARTY-MLX.txt}}", .{rel});
-    return null;
-}
-
-/// A neighbour from which the package uses some modules. The closure takes the files of these modules
-/// and `fixed`, not the folder, so that a user does not get sources that nothing builds.
-const PartialNeighbour = struct {
-    dir: []const u8,
-    module_roots: []const []const u8,
-    fixed: []const []const u8,
-};
-
-const QSRV_QUICKPACK: PartialNeighbour = .{
-    .dir = "packages/quickpack",
-    .module_roots = &.{ "packages/quickpack/src/lookup.zig", "packages/quickpack/src/program.zig" },
-    .fixed = &.{
-        "packages/quickpack/build.zig",
-        "packages/quickpack/build.zig.zon",
-        "packages/quickpack/qpk-paths.tsv",
-        "packages/quickpack/quickpack.yaml",
-        "packages/quickpack/release-keys.pub",
-    },
-};
-
-/// Adds `start_rel` and every file that it reaches with `@import("<file>.zig")` or `@embedFile("<path>")`.
-fn addModuleFiles(col: *QpkPathsCollector, start_rel: []const u8, set: *std.StringHashMapUnmanaged(void)) void {
-    var queue: std.ArrayListUnmanaged([]const u8) = .empty;
-    queue.append(col.arena, start_rel) catch @panic("OOM");
-    set.put(col.arena, start_rel, {}) catch @panic("OOM");
-    var next: usize = 0;
-    while (next < queue.items.len) : (next += 1) {
-        const rel = queue.items[next];
-        const real = col.canonicalizeCachePath(col.b.root, rel) orelse {
-            col.failf("qpk-paths: module file '{s}' does not exist", .{rel});
-            continue;
-        };
-        if (!pathIsInside(real, col.repo_root_real)) {
-            col.failf("qpk-paths: module file '{s}' escapes repo root", .{rel});
-            continue;
-        }
-        if (!std.mem.endsWith(u8, rel, ".zig")) continue;
-        const bytes = std.Io.Dir.cwd().readFileAlloc(col.io, real, col.arena, .limited(2 * 1024 * 1024)) catch {
-            col.failf("qpk-paths: failed to read '{s}'", .{rel});
-            continue;
-        };
-        const bytes_z = col.arena.dupeSentinel(u8, bytes, 0) catch @panic("OOM");
-        var ast = std.zig.Ast.parse(col.arena, bytes_z, .{ .mode = .zig }) catch @panic("OOM");
-        defer ast.deinit(col.arena);
-        if (ast.errors.len > 0) {
-            col.failf("qpk-paths: AST parse error in '{s}'", .{rel});
-            continue;
-        }
-        const tags = ast.tokens.items(.tag);
-        for (tags, 0..) |tag, ti| {
-            if (tag != .builtin or ti + 2 >= tags.len) continue;
-            if (tags[ti + 1] != .l_paren or tags[ti + 2] != .string_literal) continue;
-            const builtin_name = ast.tokenSlice(@intCast(ti));
-            const is_import = std.mem.eql(u8, builtin_name, "@import");
-            if (!is_import and !std.mem.eql(u8, builtin_name, "@embedFile")) continue;
-            const name = std.zig.string_literal.parseAlloc(col.arena, ast.tokenSlice(@intCast(ti + 2))) catch continue;
-            // A name without a path is a module that build.zig gives, not a file.
-            if (is_import and !std.mem.endsWith(u8, name, ".zig")) continue;
-            if (!is_import and std.mem.indexOfAny(u8, name, "/.") == null) continue;
-            const target = normalizeJoinedRelPath(col.arena, std.fs.path.dirname(rel) orelse "", name) orelse {
-                col.failf("qpk-paths: '{s}' in '{s}' escapes repo root", .{ name, rel });
-                continue;
-            };
-            const gop = set.getOrPut(col.arena, target) catch @panic("OOM");
-            if (!gop.found_existing) queue.append(col.arena, target) catch @panic("OOM");
-        }
-    }
-}
-
-/// The path in `packages/quicktok/build.zig` that exists only where `qpk` installed the package, so the repository has no file to list.
-fn isInstalledTreePath(path: []const u8) bool {
-    return std.mem.eql(u8, path, "../../.quickpack/libs/mlx_serve_text");
-}
-
-/// Derives the complete same-commit repository file closure for a standalone package
-/// (`packages/<pkg>/build.zig.zon`) by walking its transitive `.zon` path dependencies
-/// AND scanning every visited package's `build.zig` AST for `"../..."` relative sibling
-/// / repo-root paths (excluding runtime `.quickpack/` adapter staging dirs).
-fn collectPackageClosureFiles(
-    col: *QpkPathsCollector,
-    start_zon_rel: []const u8,
-    partial: []const PartialNeighbour,
-) [][]const u8 {
-    var set: std.StringHashMapUnmanaged(void) = .empty;
-    collectZonClosure(col, start_zon_rel, true, false, &set);
-
-    var scanned_builds: std.StringHashMapUnmanaged(void) = .empty;
-    var progress = true;
-    while (progress) {
-        progress = false;
-        const snapshot = sortUniqueStrings(col.arena, &set);
-        for (snapshot) |dir_rel| {
-            if (!std.mem.startsWith(u8, dir_rel, "packages/")) continue;
-            if (scanned_builds.contains(dir_rel)) continue;
-            scanned_builds.put(col.arena, dir_rel, {}) catch @panic("OOM");
-
-            const bz_rel = std.fmt.allocPrint(col.arena, "{s}/build.zig", .{dir_rel}) catch @panic("OOM");
-            const real_bz = col.canonicalizeCachePath(col.b.root, bz_rel) orelse continue;
-            if (!pathIsInside(real_bz, col.repo_root_real)) continue;
-            const bytes = std.Io.Dir.cwd().readFileAlloc(col.io, real_bz, col.arena, .limited(2 * 1024 * 1024)) catch {
-                col.failf("qpk-paths: failed to read '{s}'", .{bz_rel});
-                continue;
-            };
-            const bytes_z = col.arena.dupeSentinel(u8, bytes, 0) catch @panic("OOM");
-            var ast = std.zig.Ast.parse(col.arena, bytes_z, .{ .mode = .zig }) catch @panic("OOM");
-            defer ast.deinit(col.arena);
-            if (ast.errors.len > 0) {
-                col.failf("qpk-paths: AST parse error in '{s}'", .{bz_rel});
-                continue;
-            }
-            const tok_tags = ast.tokens.items(.tag);
-            for (tok_tags, 0..) |tag, ti| {
-                if (tag != .string_literal) continue;
-                const lit_slice = ast.tokenSlice(@intCast(ti));
-                const parsed = std.zig.string_literal.parseAlloc(col.arena, lit_slice) catch continue;
-                if (!std.mem.startsWith(u8, parsed, "../")) continue;
-                if (isInstalledTreePath(parsed)) continue;
-                const norm = normalizeJoinedRelPath(col.arena, dir_rel, parsed) orelse {
-                    col.failf("qpk-paths: relative path '{s}' in '{s}' escapes repo root", .{ parsed, bz_rel });
-                    continue;
-                };
-                if (std.mem.eql(u8, norm, ".quickpack") or std.mem.startsWith(u8, norm, ".quickpack/")) continue;
-                const real_target = col.canonicalizeCachePath(col.b.root, norm) orelse {
-                    col.failf("qpk-paths: missing relative target '{s}' referenced by '{s}'", .{ norm, bz_rel });
-                    continue;
-                };
-                if (!pathIsInside(real_target, col.repo_root_real)) {
-                    col.failf("qpk-paths: target '{s}' in '{s}' escapes repo root", .{ norm, bz_rel });
-                    continue;
-                }
-                const collapsed = collapsePackageClosureEntry(col, norm) orelse continue;
-                if (!set.contains(collapsed)) {
-                    set.put(col.arena, collapsed, {}) catch @panic("OOM");
-                    progress = true;
-                    if (std.mem.startsWith(u8, collapsed, "packages/")) {
-                        const child_zon = std.fmt.allocPrint(col.arena, "{s}/build.zig.zon", .{collapsed}) catch @panic("OOM");
-                        if (col.canonicalizeCachePath(col.b.root, child_zon) != null) {
-                            collectZonClosure(col, child_zon, false, false, &set);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    for (partial) |neighbour| {
-        if (!set.remove(neighbour.dir)) {
-            col.failf("qpk-paths: '{s}' does not use '{s}' any more", .{ start_zon_rel, neighbour.dir });
-            continue;
-        }
-        for (neighbour.module_roots) |module_root| addModuleFiles(col, module_root, &set);
-        for (neighbour.fixed) |rel| {
-            if (col.canonicalizeCachePath(col.b.root, rel) == null) col.failf("qpk-paths: missing file '{s}'", .{rel});
-            set.put(col.arena, rel, {}) catch @panic("OOM");
-        }
-    }
-
-    for ([_][]const u8{ "LICENSE", "THIRD-PARTY-MLX.txt" }) |fixed| {
-        if (col.canonicalizeCachePath(col.b.root, fixed) == null) {
-            col.failf("qpk-paths: missing fixed root license file '{s}'", .{fixed});
-        }
-        set.put(col.arena, fixed, {}) catch @panic("OOM");
-    }
-    return collapseNestedAndSort(col.arena, &set);
-}
-
 fn renderQpkPathsTsv(
     arena: std.mem.Allocator,
     backend_sections: []const RenderedBackendSection,
     qpk_packages: []const []const u8,
     qpk_archive: []const []const u8,
-    package_sections: []const RenderedBackendSection,
 ) []const u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     out.appendSlice(arena,
@@ -2377,14 +2183,6 @@ fn renderQpkPathsTsv(
         out.appendSlice(arena, "qpk_archive\t") catch @panic("OOM");
         out.appendSlice(arena, p) catch @panic("OOM");
         out.append(arena, '\n') catch @panic("OOM");
-    }
-    for (package_sections) |sec| {
-        for (sec.paths) |p| {
-            out.appendSlice(arena, sec.section) catch @panic("OOM");
-            out.append(arena, '\t') catch @panic("OOM");
-            out.appendSlice(arena, p) catch @panic("OOM");
-            out.append(arena, '\n') catch @panic("OOM");
-        }
     }
     return out.items;
 }
@@ -2597,12 +2395,6 @@ pub fn addQpkPathsSteps(b: *std.Build, opts: QpkPathsOptions) void {
     }
     const qpk_archive = collapseNestedAndSort(b.allocator, &qpk_arch_set);
 
-    // Files that a source install of a package needs beside its own folder, at one commit (#1784).
-    const package_sections = [_]RenderedBackendSection{
-        .{ .section = "quickdevice_files", .paths = collectPackageClosureFiles(&col, "packages/quickdevice/build.zig.zon", &.{}) },
-        .{ .section = "qsrv_files", .paths = collectPackageClosureFiles(&col, "packages/quickserve/build.zig.zon", &.{QSRV_QUICKPACK}) },
-    };
-
     if (col.errors.items.len > 0) {
         const fail_step = formatErrorsAndFailStep(b, "qpk-paths audit failed:", col.errors.items);
         gen_step.dependOn(fail_step);
@@ -2610,7 +2402,7 @@ pub fn addQpkPathsSteps(b: *std.Build, opts: QpkPathsOptions) void {
         return;
     }
 
-    const rendered = renderQpkPathsTsv(b.allocator, backend_sections.items, qpk_packages, qpk_archive, &package_sections);
+    const rendered = renderQpkPathsTsv(b.allocator, backend_sections.items, qpk_packages, qpk_archive);
 
     // Wire `qpk-paths-gen`: writes `packages/quickpack/qpk-paths.tsv` only when explicitly invoked.
     const wf = b.addWriteFiles();
