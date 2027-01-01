@@ -180,6 +180,40 @@ pub fn isCore(mod: *const std.Build.Module) bool {
     return mod.import_table.contains("aot_hook_impl");
 }
 
+/// The module that `mod` imports as `name`. A package takes the core, and what belongs to it, from the module below
+/// it in this way, so that all of them are from one set.
+pub fn importOf(mod: *const std.Build.Module, name: []const u8) *std.Build.Module {
+    return mod.import_table.get(name) orelse std.debug.panic("a module has no import '{s}' (its imports: {f})", .{
+        name,
+        std.json.fmt(mod.import_table.keys(), .{}),
+    });
+}
+
+/// Stops the build if `program` holds two cores: their types do not fit, and only one of them has the kernel catalog.
+/// Call it when the program has all its imports.
+pub fn requireOneCore(program: *const std.Build.Step.Compile) void {
+    const count = coreCount(program.step.owner.allocator, program.root_module);
+    if (count > 1) std.debug.panic("the program '{s}' holds {d} quicksilver cores; take the core from the kernel catalog with importOf", .{ program.name, count });
+}
+
+/// How many cores `root` and all that it imports hold.
+pub fn coreCount(allocator: std.mem.Allocator, root: *std.Build.Module) usize {
+    var seen: std.ArrayList(*std.Build.Module) = .empty;
+    defer seen.deinit(allocator);
+    seen.append(allocator, root) catch @panic("OOM");
+    var count: usize = 0;
+    var at: usize = 0;
+    while (at < seen.items.len) : (at += 1) {
+        const mod = seen.items[at];
+        if (isCore(mod)) count += 1;
+        for (mod.import_table.values()) |imported| {
+            if (std.mem.indexOfScalar(*std.Build.Module, seen.items, imported) != null) continue;
+            seen.append(allocator, imported) catch @panic("OOM");
+        }
+    }
+    return count;
+}
+
 /// The exporter of the C ABI that only the backend plugins and their tests use (#1747). Never a public module.
 pub fn addPluginExport(b: *std.Build, core: *std.Build, parts: Parts, quicksilver: *std.Build.Module, sanitize_thread: ?bool) *std.Build.Module {
     return b.createModule(.{
@@ -214,5 +248,6 @@ pub fn build(b: *std.Build) void {
         .name = "quicksilver-core-unit-test",
         .root_module = test_core.root,
     });
+    requireOneCore(unit_tests);
     b.step("test", "Run the unit tests of the core").dependOn(&b.addRunArtifact(unit_tests).step);
 }
