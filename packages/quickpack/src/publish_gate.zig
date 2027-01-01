@@ -885,7 +885,7 @@ pub fn readCommitDeps(
                     .max_bytes = 4 * 1024 * 1024,
                 })) orelse {
                     std.debug.print("qpk publish: {s}: '{s}' needs '{s}', but this commit has no '{s}'\n", .{ name, user, dep.name, path });
-                    return error.ManifestNotFound;
+                    return error.DependencyNotReady;
                 };
                 const m = try a.create(manifest.Manifest);
                 m.* = try manifest.Manifest.parseFromYaml(a, text);
