@@ -6467,19 +6467,19 @@ const PackageBuild = struct {
 
 /// Asks one question for all of `builds` that have no permit. Without a yes, it says how to approve them.
 fn requirePermits(allocator: Allocator, io: std.Io, options: *const InstallOptions, builds: []const approval.Build) FetchError!void {
-    approval.ensureAllApproved(allocator, io, options.home_env, builds, options.prompt_approval) catch |err| switch (err) {
-        error.OutOfMemory => return FetchError.OutOfMemory,
-        else => {
-            if (options.approval_remedy) |remedy| {
-                std.debug.print("qpk: run interactively on a TTY, or run:\n  {s}\n", .{remedy});
-                // The remedy names only the packages of this command.
-                if (builds.len > 1) std.debug.print("qpk: for the packages that the project already has, run {f} first\n", .{process_scope.here(&.{.{ .id = .approve }})});
-            } else {
-                std.debug.print("qpk: run interactively on a TTY, or run {f} with the same target\n", .{process_scope.here(&.{.{ .id = .approve }})});
-            }
-            return FetchError.BuildApprovalRequired;
-        },
+    const missing = approval.askForPermits(allocator, io, options.home_env, builds, options.prompt_approval) catch |err| {
+        if (err != error.OutOfMemory) std.debug.print("qpk: cannot read or save the approvals of the builds ({t})\n", .{err});
+        return ioErr(err);
     };
+    if (missing == 0) return;
+    if (options.approval_remedy) |remedy| {
+        std.debug.print("qpk: run interactively on a TTY, or run:\n  {s}\n", .{remedy});
+        // The remedy names only the packages of this command.
+        if (missing > 1) std.debug.print("qpk: for the packages that the project already has, run {f} first\n", .{process_scope.here(&.{.{ .id = .approve }})});
+    } else {
+        std.debug.print("qpk: run interactively on a TTY, or run {f} with the same target\n", .{process_scope.here(&.{.{ .id = .approve }})});
+    }
+    return FetchError.BuildApprovalRequired;
 }
 
 /// Builds that a walk has found and not run, by slot key. They stay over a walk that starts again,
@@ -8046,8 +8046,13 @@ const GraphResolver = struct {
         }
         if (is_transitive) try dep_manifest.checkDeclaredByPackage(dep, requester_from);
         // Weights can be very large, and the install that follows downloads them.
-        const skips_weights = self.options.look_only or (if (self.options.request) |request| request.ofProject() else false);
-        if (skips_weights and dep.kind == .weight) return;
+        if (dep.kind == .weight) {
+            if (self.options.look_only) return;
+            if (self.options.request) |request| {
+                const is_named = std.mem.eql(u8, request.name, dep.name) or selected(self.update_filter, dep.name);
+                if (self.walk_filter.len == 0 and !is_named and !self.weightMayBuild(dep)) return;
+            }
+        }
         if (dep.subdir) |sd| {
             if (!manifest.isSafeSubdir(sd)) return FetchError.InvalidSubdir;
         }
@@ -8173,7 +8178,8 @@ const GraphResolver = struct {
                     if (kept_m) |*m| existing.facts.internal = !m.standalone;
                     // Only the full run knows everyone who uses the package, and so if it is built.
                     const wants_build = self.buildCommandFor(dep, if (kept_m) |*m| m else null) != null;
-                    const mode: manifest.BuildMode = if (self.options.run_builds) .build else self.options.section_build_mode;
+                    // An approval covers what the same command builds.
+                    const mode: manifest.BuildMode = if (self.options.run_builds or self.options.request != null) .build else self.options.section_build_mode;
                     if (kept_entry.built != manifest.deriveEntryBuilt(mode, wants_build, false)) {
                         self.needs_escalation = true;
                         return;
@@ -9043,18 +9049,27 @@ const GraphResolver = struct {
             return FetchError.InvalidTransitiveManifest;
         }
 
+        const builds_now = self.options.enforce_approval and self.options.run_builds;
+        // An approval covers the whole project whenever the install does, or it would have other keys.
+        if (self.walk_filter.len > 0 and (builds_now or self.options.request != null)) {
+            // The first build of a section builds the whole project, and the one question must name all of it.
+            if (order.items.len > 0 and self.options.section_build_mode == .no_build) return false;
+            // The named package itself stays as it is, because another one needs it too.
+            if (order.items.len == 0 and self.options.request != null) return false;
+            // A package that stays and is not built yet has no key for the builds that need it.
+            if (self.options.stage_receipt) |rec| for (order.items) |node| for (try needsOf(a, nodes, node)) |i| {
+                if (nodes[i].pending == null and entries[i].built and rec.find(entries[i].kind, entries[i].name) == null) return false;
+            };
+        }
         if (self.options.request) |request| {
-            // The caller keeps the keys, so they cannot be in the arena.
-            for (order.items) |node| try node.build.recordRequest(self.allocator, &self.options, request, &node.key.?);
+            for (order.items) |node| {
+                if (!try self.isAsked(a, nodes, node, request)) continue;
+                // The caller keeps the keys, so they cannot be in the arena.
+                try node.build.recordRequest(self.allocator, &self.options, request, &node.key.?);
+            }
             return true;
         }
-        if (self.options.enforce_approval and self.options.run_builds) {
-            if (order.items.len > 0 and self.walk_filter.len > 0 and self.options.section_build_mode == .no_build) if (self.options.any_ran_build) |flag| {
-                // The first build of a section makes the run cover the whole project, and the one question
-                // must name the builds of all of it.
-                flag.* = true;
-                return false;
-            };
+        if (builds_now) {
             const builds = try a.alloc(approval.Build, order.items.len);
             for (order.items, builds) |node, *build| build.* = try node.build.toApprove(a, &self.options, &node.key.?);
             try requirePermits(a, self.io, &self.options, builds);
@@ -9091,6 +9106,51 @@ const GraphResolver = struct {
             }
         }
         return list.items;
+    }
+
+    /// Whether `request` is about the build of `node`: of a package that the command names, or of one that comes
+    /// with it. An update can also give a new build to a package that needs one of these.
+    fn isAsked(self: *const GraphResolver, a: Allocator, nodes: []const BuildNode, node: *const BuildNode, request: *const approval.Request) Allocator.Error!bool {
+        if (request.ofProject() or !request.include_transitive) return node.build.isAskedBy(request);
+        const is_update = self.update_filter.len > 0;
+        const names: []const []const u8 = if (is_update) self.update_filter else &.{request.name};
+        const needs = if (is_update) try needsOf(a, nodes, node) else &.{};
+        for (nodes) |*named| {
+            for (names) |name| {
+                if (std.mem.eql(u8, name, named.entry.name)) break;
+            } else continue;
+            if (named == node) return true;
+            for (needs) |i| if (&nodes[i] == named) return true;
+            for (try needsOf(a, nodes, named)) |i| {
+                if (&nodes[i] == node) return true;
+                if (std.mem.indexOfScalar(usize, needs, i) != null and self.isChanged(nodes[i].entry)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Whether this run takes other files for the package than the lock had.
+    fn isChanged(self: *const GraphResolver, e: *const manifest.LockEntry) bool {
+        const was = self.snapshot.findEntry(e.name) orelse return true;
+        return !optStrEql(e.commit, was.commit) or !optStrEql(e.prepared_sha256, was.prepared_sha256);
+    }
+
+    /// Whether the weight `dep`, or a package that the lock has below it, can have a build.
+    fn weightMayBuild(self: *const GraphResolver, dep: *const manifest.DepSpec) bool {
+        if (manifest.resolveBuildCommand(.{
+            .mode = .install,
+            .dep = dep,
+            .endpoint = self.active_endpoint,
+            .target_os = self.options.target_triple.os,
+        }) != null) return true;
+        for (self.snapshot.entries.items) |*e| {
+            if (e.kind == .weight) {
+                if (e.built and std.mem.eql(u8, e.name, dep.name)) return true;
+                continue;
+            }
+            for (e.edges.items) |*edge| if (std.mem.eql(u8, edge.from, dep.name)) return true;
+        }
+        return false;
     }
 
     /// Reads from the installed files what the build needs, and sets its key.
@@ -11875,7 +11935,7 @@ pub fn installTransactional(
         };
         break :blk_mode null;
     };
-    const preserve_mode = (is_partial or options.preserve_section_build_mode or options.lock_only or prior_mode_opt == .build) and prior_mode_opt != null;
+    var preserve_mode = (is_partial or options.preserve_section_build_mode or options.lock_only or prior_mode_opt == .build) and prior_mode_opt != null;
     var section_mode: manifest.BuildMode = if (preserve_mode)
         prior_mode_opt.?
     else if (options.explicit_allow_builds)
@@ -11972,6 +12032,8 @@ pub fn installTransactional(
             opts.section_build_mode = .build;
         }
         did_full_walk = true;
+        // The run covers the whole section now, so its first build changes the mode, as in a full install.
+        if (!options.preserve_section_build_mode and section_mode == .no_build) preserve_mode = false;
         if (is_weight_install) {
             opts.install_weight_full_walk = true;
             if (section_mode == .build) {

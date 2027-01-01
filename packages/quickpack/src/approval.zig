@@ -273,6 +273,16 @@ pub fn inputsDigest(command: manifest.BuildCommandView, overlay: anytype) Inputs
     return .{ .sorted = std.fmt.bytesToHex(raw[0], .lower), .in_file_order = std.fmt.bytesToHex(raw[1], .lower) };
 }
 
+/// False without a file, and for a damaged one: a new approval replaces it.
+fn isPermit(a: Allocator, dir: fsopen.Fd, path: []const u8, source: fsopen.Source, token: *const [64]u8) fsopen.Error!bool {
+    const got = fsopen.readOptional(a, dir, path, .{ .source = source, .max_bytes = 65 }) catch |err| switch (err) {
+        fsopen.Error.TooLarge => return false,
+        else => return err,
+    } orelse return false;
+    defer a.free(got);
+    return std.mem.eql(u8, got, token);
+}
+
 pub fn check(a: Allocator, io: std.Io, home_env: home_env_mod.HomeEnv, token: [64]u8, grant: bool) !void {
     _ = io;
     const home = try home_env_mod.quickpackHome(a, home_env);
@@ -286,18 +296,7 @@ pub fn check(a: Allocator, io: std.Io, home_env: home_env_mod.HomeEnv, token: [6
         try fsopen.openDir(a, fsopen.CWD, dir, .{ .source = .typed, .max_bytes = 0 });
     defer dir_h.close();
     if (grant) {
-        const already_valid = blk: {
-            const existing = fsopen.readOptional(a, dir_h.fd, &token, .{ .source = .project, .max_bytes = 65 }) catch |err| switch (err) {
-                fsopen.Error.TooLarge => break :blk false,
-                else => return err,
-            };
-            if (existing) |bytes| {
-                defer a.free(bytes);
-                break :blk std.mem.eql(u8, bytes, &token);
-            }
-            break :blk false;
-        };
-        if (!already_valid) {
+        if (!try isPermit(a, dir_h.fd, &token, .project, &token)) {
             try fsopen.replaceFile(a, dir_h.fd, &token, &token, .{ .source = .project, .max_bytes = 0 });
         }
     }
@@ -342,16 +341,13 @@ fn writeDescription(w: *std.Io.Writer, info: PromptInfo, token: *const [64]u8) !
     try w.print("{s}\n", .{info.warnings});
 }
 
-/// False without a permit, and for a damaged one: a new approval replaces it.
 pub fn hasPermit(a: Allocator, home_env: home_env_mod.HomeEnv, token: *const [64]u8) !bool {
     const home = try home_env_mod.quickpackHome(a, home_env);
     defer a.free(home);
     if (!std.fs.path.isAbsolute(home)) return error.InvalidHome;
     const path = try std.fmt.allocPrint(a, "{s}/approvals/{s}", .{ home, token });
     defer a.free(path);
-    const got = try fsopen.readOptional(a, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 65 }) orelse return false;
-    defer a.free(got);
-    return std.mem.eql(u8, got, token);
+    return isPermit(a, fsopen.CWD, path, .typed, token);
 }
 
 /// Returns true only for trimmed case-insensitive "y" or "yes". Everything else
@@ -393,13 +389,14 @@ pub const Build = struct {
 
 /// Asks one question for all of `builds` that have no permit, and saves their permits after a yes.
 /// Without a yes, or when `may_ask` is false or there is no terminal, it saves none and names them all.
-pub fn ensureAllApproved(a: Allocator, io: std.Io, home_env: home_env_mod.HomeEnv, builds: []const Build, may_ask: bool) !void {
+/// Returns how many builds still have no permit.
+pub fn askForPermits(a: Allocator, io: std.Io, home_env: home_env_mod.HomeEnv, builds: []const Build, may_ask: bool) !usize {
     var missing: std.ArrayListUnmanaged(Build) = .empty;
     defer missing.deinit(a);
     for (builds) |build| {
         if (!try hasPermit(a, home_env, &build.token)) try missing.append(a, build);
     }
-    if (missing.items.len == 0) return;
+    if (missing.items.len == 0) return 0;
     if (may_ask and quickterm.stdinIsTty() and quickterm.isTty(std.Io.File.stderr().handle)) {
         var in_buf: [256]u8 = undefined;
         var out_buf: [1024]u8 = undefined;
@@ -407,11 +404,11 @@ pub fn ensureAllApproved(a: Allocator, io: std.Io, home_env: home_env_mod.HomeEn
         var stderr_w = std.Io.File.stderr().writerStreaming(io, &out_buf);
         if (try askForBuilds(&stdin_r.interface, &stderr_w.interface, missing.items)) {
             for (missing.items) |build| try check(a, io, home_env, build.token, true);
-            return;
+            return 0;
         }
     } else for (missing.items) |build| std.debug.print("{s}", .{build.text});
     for (missing.items) |build| std.debug.print("qpk: unapproved build for {f}\n", .{onScreen(build.name)});
-    return error.BuildApprovalRequired;
+    return missing.items.len;
 }
 
 fn askForBuilds(r: *std.Io.Reader, w: *std.Io.Writer, builds: []const Build) !bool {
@@ -451,7 +448,7 @@ test "approval: askForBuilds lists every build and asks once" {
     }
 }
 
-test "error-path: ensureAllApproved, hasPermit, Build.of" {
+test "error-path: askForPermits, hasPermit, isPermit, Build.of" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -473,13 +470,10 @@ test "error-path: ensureAllApproved, hasPermit, Build.of" {
             defer other.deinit(a);
             try std.testing.expect(try hasPermit(a, home_env, ok));
             try std.testing.expect(!try hasPermit(a, home_env, &other.token));
-            try ensureAllApproved(a, io_h, home_env, &.{}, false);
-            try ensureAllApproved(a, io_h, home_env, &.{ one, one }, false);
-            ensureAllApproved(a, io_h, home_env, &.{ one, other }, false) catch |err| switch (err) {
-                error.BuildApprovalRequired => return,
-                else => return err,
-            };
-            return error.BuildWithoutPermit;
+            try std.testing.expect(!try isPermit(a, fsopen.CWD, "no-such-permit", .project, ok));
+            try std.testing.expectEqual(0, try askForPermits(a, io_h, home_env, &.{}, false));
+            try std.testing.expectEqual(0, try askForPermits(a, io_h, home_env, &.{ one, one }, false));
+            try std.testing.expectEqual(1, try askForPermits(a, io_h, home_env, &.{ one, other }, false));
         }
     }.body, .{ io, env, &approved });
     try std.testing.expect(runs >= 2);
@@ -489,10 +483,12 @@ test "error-path: ensureAllApproved, hasPermit, Build.of" {
     const damaged: [64]u8 = @splat('3');
     const file = try std.fmt.allocPrint(gpa, "qpk-home/approvals/{s}", .{&damaged});
     defer gpa.free(file);
-    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "bad-permit" });
-    try std.testing.expect(!try hasPermit(gpa, env, &damaged));
-    try check(gpa, io, env, damaged, true);
-    try std.testing.expect(try hasPermit(gpa, env, &damaged));
+    for ([_][]const u8{ "bad-permit", &@as([80]u8, @splat('x')) }) |data| {
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = data });
+        try std.testing.expect(!try hasPermit(gpa, env, &damaged));
+        try check(gpa, io, env, damaged, true);
+        try std.testing.expect(try hasPermit(gpa, env, &damaged));
+    }
 }
 
 test "approval: only y and yes are a yes" {

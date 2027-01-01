@@ -926,6 +926,18 @@ def main():
         assert rc == 0 and seen == 1 and out.count("[y/N]") == 1, f"9f: rc={rc} seen={seen}\n{out}"
         assert len(permits_in(permits)) == 2, f"9f permits: {permits_in(permits)}"
 
+        # 9g. If the approval cannot be saved after a yes, qpk says so, and does not say that nobody approved.
+        ran.unlink()
+        env_full, permits = fresh_home("home_tree_read_only")
+        permits.mkdir(mode=0o500)
+        proj = tree_project("proj_tree_read_only", "tree_top")
+        if os.geteuid() != 0:
+            rc, out, seen = run_with_pty([qpk, "install", *target], proj, env_full, prompt=question)
+            assert rc != 0 and seen == 1, f"9g: rc={rc} seen={seen}\n{out}"
+            assert "cannot read or save the approvals" in out and "BuildApprovalRequired" not in out, f"9g:\n{out}"
+            assert not ran.exists(), "9g ran a build without a saved approval"
+        permits.chmod(0o700)
+
         print("PASS test-qpk-build-prompt: all #1271 + #1315 scanner-policy checks passed")
         return 0
     finally:

@@ -708,6 +708,75 @@ def changed_dependency_builds_again(p: Project) -> None:
     assert p.file("top", "marker").read_text() == "v2\nv2\n"
 
 
+def approval_of_an_update_covers_its_builds(p: Project) -> None:
+    """The printed commands are enough, also for a build on top of the updated packages."""
+    for count, names in enumerate((["left"], ["left", "right"])):
+        q = Project(p.root / f"case{count}", p.qpk)
+        copy = "cp data marker"
+        folders = {name: q.depend(name, copy) for name in ("left", "right", "apart")}
+        shared = q.depend("shared")
+        for name in ("left", "apart"):
+            text = folders[name] / "quickpack.yaml"
+            text.write_text(text.read_text() + f"libs:\n  shared:\n    source: path\n    path: {shared}\n")
+        top = q.depend("top", "cat .quickpack/libs/left/data .quickpack/libs/right/data > marker")
+        manifest = top / "quickpack.yaml"
+        # With the same folder and build as in the project, so that both name one installed package.
+        manifest.write_text(manifest.read_text() + "libs:\n" + "".join(
+            f'  {name}:\n    source: path\n    path: {folders[name]}\n    build: "{copy}"\n' for name in ("left", "right")))
+        home = q.root / "home/global"
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "quickpack.yaml").write_text((q.dir / "quickpack.yaml").read_text())
+        q.ok("lock", "-g")
+        q.ok("install", "-g", "--no-build")
+        for name in names:
+            (folders[name] / "data").write_text("v2\n")
+        r = q.run("update", "-g", *names)
+        assert r.returncode != 0 and r.stderr.strip().endswith("error: BuildApprovalRequired"), f"{names}: {r.stderr[-400:]}"
+        lines = r.stderr.splitlines()
+        remedy = lines[lines.index("qpk: run interactively on a TTY, or run:") + 1].strip()
+        approve, update = (step.split()[1:] for step in remedy.split(" && "))
+        # `apart` only shares a package with `left` that does not change, so the update does not approve it.
+        r = q.run(*approve)
+        assert r.returncode == 0 and "qpk: top build" in r.stderr and "qpk: apart build" not in r.stderr, f"{names}: {r.stderr[-600:]}"
+        q.ok("approve", "-g")
+        r = q.run(*update)
+        assert r.returncode == 0, f"{names}: the printed update says: {r.stderr[-2500:]}"
+        want = "v2\n" + ("v2\n" if "right" in names else "v1\n")
+        got = (home / ".quickpack/libs/top/marker").read_text()
+        assert got == want, f"{names}: top was built from {got!r}"
+        q.ok("verify", "-g")
+        q.ok("install", "-g", "--frozen")
+
+
+def approval_by_name_has_the_key_of_the_install(p: Project) -> None:
+    """Also in a project without builds so far, where the package that `top` needs is not built yet."""
+    repo = Monorepo(p)
+    repo.package("packages/base")
+    repo.package("packages/top", repo.need("packages/base", MID_BUILD.replace("../base/", "")))
+    repo.release("packages/base", "packages/top")
+    repo.depend("packages/base", MID_BUILD.replace("../base/", ""))
+    repo.depend("packages/top", "cat ../base/marker > marker")
+    p.ok("install", "--no-build")
+    p.install_built("base", "top")
+    assert p.file("top", "marker").read_text() == "v1\n"
+    p.ok("verify")
+
+
+def approval_of_the_project_and_weights(p: Project) -> None:
+    """`qpk approve` leaves out weights, which can be very large, but not one that has a build."""
+    entry = f"    source: path\n    path: {p.package('w')}\n"
+    p.deps["weights"]["w"] = entry
+    p.depend("a", BUILD)
+    r = p.run("approve")
+    assert r.returncode == 0 and "qpk: a build" in r.stderr and "[weights] w" not in r.stderr, r.stderr[-600:]
+    p.deps["weights"]["w"] = entry + f'    build: "{BUILD}"\n'
+    p.write()
+    r = p.run("install")
+    assert r.returncode != 0 and "qpk: unapproved build for w" in r.stderr, r.stderr[-600:]
+    p.ok("approve")
+    p.ok("install")
+
+
 def build_with_another_repository(p: Project) -> None:
     """A package from another repository lies in .quickpack/ at the top of the build folder."""
     other = commit_on_github(p, p.package("other"), "other")
@@ -1515,6 +1584,9 @@ CASES = (
     build_finds_what_it_needs,
     no_build_before_all_permits,
     changed_dependency_builds_again,
+    approval_of_an_update_covers_its_builds,
+    approval_by_name_has_the_key_of_the_install,
+    approval_of_the_project_and_weights,
     build_with_another_repository,
     package_at_the_top_keeps_only_its_files,
     builds_in_a_circle,
