@@ -848,6 +848,47 @@ pub const Neighbours = struct {
         return false;
     }
 
+    /// `literal` passed `holds`. Refuses it if it is only the old place of a dependency from another repository
+    /// and the same file, `src`, does not name the place in a project too: no newer qpk builds the package then.
+    fn requireNewPlace(self: *const Neighbours, allocator: Allocator, pkg_name: []const u8, dir_rel: []const u8, literal: []const u8, src: [:0]const u8) error{ OutOfMemory, NotStandalone }!void {
+        if (try self.resolveInProject(allocator, dir_rel, literal)) |path| {
+            defer allocator.free(path);
+            for (self.deps) |*dep| if (try self.isPlaceOf(allocator, dep, path)) return;
+        }
+        // A package at the top of its repository has one place for them, and that one stays.
+        if (self.pkg_rel.len == 0 or std.mem.eql(u8, self.pkg_rel, ".")) return;
+        const here = (try resolveFrom(allocator, self.pkg_rel, dir_rel, literal)) orelse return;
+        defer allocator.free(here);
+        for (self.deps) |*dep| {
+            if (self.isOwn(dep) or !try self.isPlaceOf(allocator, dep, here)) continue;
+            var tok = std.zig.Tokenizer.init(src);
+            while (true) {
+                const t = tok.next();
+                if (t.tag == .eof) break;
+                if (t.tag != .string_literal) continue;
+                const other = std.zig.string_literal.parseAlloc(allocator, src[t.loc.start..t.loc.end]) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => continue,
+                };
+                defer allocator.free(other);
+                const path = (try self.resolveInProject(allocator, dir_rel, other)) orelse continue;
+                defer allocator.free(path);
+                if (try self.isPlaceOf(allocator, dep, path)) return;
+            }
+            std.debug.print(
+                "qpk publish: {s}: only qpk 0.7.4 and 0.7.5 have '{s}' at '{s}'. Every project and every newer qpk has it beside the package: look at ../{s} first\n",
+                .{ pkg_name, dep.name, literal, dep.name },
+            );
+            return error.NotStandalone;
+        }
+    }
+
+    fn isPlaceOf(_: *const Neighbours, allocator: Allocator, dep: *const manifest.DepSpec, path: []const u8) Allocator.Error!bool {
+        const installed = try store.lockInstallPath(allocator, dep.kind, dep.name);
+        defer allocator.free(installed);
+        return std.mem.eql(u8, installed, path);
+    }
+
     fn resolveInProject(self: *const Neighbours, allocator: Allocator, dir_rel: []const u8, literal: []const u8) Allocator.Error!?[]u8 {
         // A package at the top of its repository has the others below itself.
         if (self.pkg_rel.len == 0 or std.mem.eql(u8, self.pkg_rel, ".")) return null;
@@ -945,7 +986,7 @@ pub fn readCommitDeps(
             } else null;
             const found = known orelse blk: {
                 const place = try store.lockInstallPath(a, dep.kind, dep.name);
-                const path =try std.fmt.allocPrint(a, "{s}/{s}", .{ folder, manifest.MANIFEST_FILE });
+                const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ folder, manifest.MANIFEST_FILE });
                 const text = (try fsopen.readOptional(a, commit_fd, path, .{
                     .source = .project,
                     .max_bytes = 4 * 1024 * 1024,
@@ -1148,7 +1189,10 @@ fn checkZigFileForEscapingPaths(
                     },
                 };
                 defer allocator.free(decoded);
-                if (neighbours) |n| if (hasParentEscapeSegment(decoded) and try n.holds(allocator, "", decoded, is_zon)) continue;
+                if (neighbours) |n| if (hasParentEscapeSegment(decoded) and try n.holds(allocator, "", decoded, is_zon)) {
+                    try n.requireNewPlace(allocator, pkg_name, "", decoded, src_z);
+                    continue;
+                };
                 if (hasParentEscapeSegment(decoded) or (is_zon and isAbsolutePath(decoded))) {
                     std.debug.print("qpk publish: {s}: {s} contains path escaping package directory ('{s}')\n", .{ pkg_name, file_name, decoded });
                     if (neighbours) |n| try n.explain(allocator, pkg_name, "", decoded);
@@ -1272,13 +1316,14 @@ fn checkArchiveRelativeLiteral(
     is_zon: bool,
     referenced_paths: ?*std.ArrayListUnmanaged([]u8),
     neighbours: ?*const Neighbours,
+    src: [:0]const u8,
 ) !void {
     if (is_zon and isAbsolutePath(literal)) {
         std.debug.print("qpk publish: {s}: {s} contains absolute path ('{s}')\n", .{ pkg_name, file_rel, literal });
         return error.NotStandalone;
     }
     if (!hasParentEscapeSegment(literal)) return;
-    if (neighbours) |n| if (try n.holds(allocator, file_dir_rel, literal, is_zon)) return;
+    if (neighbours) |n| if (try n.holds(allocator, file_dir_rel, literal, is_zon)) return n.requireNewPlace(allocator, pkg_name, file_dir_rel, literal, src);
     const resolved = (try resolveRelativeInsideArchiveAlloc(allocator, file_dir_rel, literal)) orelse {
         std.debug.print("qpk publish: {s}: {s} contains path escaping source archive ('{s}')\n", .{ pkg_name, file_rel, literal });
         if (neighbours) |n| try n.explain(allocator, pkg_name, file_dir_rel, literal);
@@ -1343,12 +1388,12 @@ fn checkZigFileInArchive(
                     },
                 };
                 defer allocator.free(decoded);
-                try checkArchiveRelativeLiteral(allocator, archive_root_fd, pkg_name, file_rel, file_dir_rel, decoded, is_zon, referenced_paths, neighbours);
+                try checkArchiveRelativeLiteral(allocator, archive_root_fd, pkg_name, file_rel, file_dir_rel, decoded, is_zon, referenced_paths, neighbours, src_z);
             },
             .multiline_string_literal_line => {
                 const raw = src_z[t.loc.start..t.loc.end];
                 const line = if (std.mem.startsWith(u8, raw, "\\\\")) raw[2..] else raw;
-                try checkArchiveRelativeLiteral(allocator, archive_root_fd, pkg_name, file_rel, file_dir_rel, line, is_zon, referenced_paths, neighbours);
+                try checkArchiveRelativeLiteral(allocator, archive_root_fd, pkg_name, file_rel, file_dir_rel, line, is_zon, referenced_paths, neighbours, src_z);
             },
             else => {},
         }
@@ -1536,9 +1581,12 @@ test "a package may name the folder of a dependency, and no other path outside (
         .{ .repo = "acme/fork", .pkg_rel = "packages/groups/pkg", .in_build = true, .ok = true },
         .{ .repo = "acme/fork", .kind = .kernel, .in_build = true },
         .{ .repo = "acme/fork", .kind = .kernel, .path = "../../libs/sib", .in_build = true, .ok = true },
-        // An older qpk has it at the top of the repository.
-        .{ .repo = "acme/fork", .path = installed, .ok = true },
-        .{ .repo = "acme/fork", .path = installed, .in_build = true, .ok = true },
+        // An older qpk has it at the top of the repository. That place alone is not enough.
+        .{ .repo = "acme/fork", .path = installed },
+        .{ .repo = "acme/fork", .path = installed, .in_build = true },
+        .{ .repo = "acme/fork", .path = "../sib\", .old = \"" ++ installed, .ok = true },
+        .{ .repo = "acme/fork", .path = "../sib\", .old = \"" ++ installed, .in_build = true, .ok = true },
+        .{ .repo = "acme/fork", .path = installed ++ "\", .new = \"../sib", .in_build = true, .ok = true },
         .{ .repo = "acme/fork", .path = installed ++ "/src", .in_build = true },
         .{ .repo = "acme/fork", .path = "../../.quickpack/libs/other", .in_build = true },
         .{ .repo = "acme/fork", .path = "../../.quickpack/kernels/sib", .in_build = true },

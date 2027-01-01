@@ -4,8 +4,11 @@
 
 `qpk publish --check` looks at a package inside our repository, where its neighbours are always there. Here
 each library comes from a local release that a test key signs, with the files of the last commit and no
-ready-built archive. The project uses only `qpk lock`, `qpk approve`, `qpk install` and `zig build`.
-Usage: test-qpk-other-repository.py [package ...]
+ready-built archive. The project uses only `qpk lock`, `qpk approve`, `qpk install` and `zig build`, and its
+own `zig build` has no network.
+Usage: test-qpk-other-repository.py [--all | package ...]
+Without a name it tests the packages that are published. --all, or a name, also tests one with `publish: false`:
+it must pass here before it gets its first release.
 Needs Zig (also to build a qpk that knows the test key), git, and the network for the code that quicktok
 takes from another repository.
 """
@@ -26,7 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SLUG = "quicksilver-ai/quicksilver"
 # The commands have install tests of their own: test-qpk-installer.sh and test-qsrv-install.py.
 COMMANDS = {"quickpack", "quickserve"}
-# The module of a package, if it does not have the name of the package.
+# The module of a package, if it is not the name of the package with `_` for `-`.
 MODULES = {
     "quicksilver-core": "quicksilver",
     "qs_nonfinite": "qs_nonfinite_lint",
@@ -34,10 +37,7 @@ MODULES = {
 }
 # Packages that do not build there yet, with a part of the message of `zig build`. Such a package must fail
 # with this message: remove the row when it is repaired.
-BROKEN = {
-    "quicksilver-core": "no module named 'quickdevice'",
-    "quickgroup-common": 'failed to open ".quickpack/qs_nonfinite"',
-}
+BROKEN: dict[str, str] = {}
 SECTIONS = {"lib": "libs", "kernel": "kernels"}
 
 MAIN = """const std = @import("std");
@@ -89,14 +89,27 @@ class Package:
 
 
 def read_packages(h) -> list[Package]:
-    names = h.run_cmd(["git", "ls-tree", "-r", "--name-only", "HEAD", "packages"], cwd=ROOT).stdout.splitlines()
+    """The libraries that have a build of their own."""
+    names = set(h.run_cmd(["git", "ls-tree", "-r", "--name-only", "HEAD", "packages"], cwd=ROOT).stdout.splitlines())
     found = []
-    for name in names:
-        if name.endswith("/quickpack.yaml"):
-            package = Package(h.run_cmd(["git", "show", f"HEAD:{name}"], cwd=ROOT).stdout, name.rsplit("/", 1)[0])
-            if package.published and package.name not in COMMANDS:
+    for name in sorted(names):
+        folder = name.removesuffix("/quickpack.yaml")
+        if folder != name and f"{folder}/build.zig.zon" in names:
+            package = Package(h.run_cmd(["git", "show", f"HEAD:{name}"], cwd=ROOT).stdout, folder)
+            if package.name not in COMMANDS:
                 found.append(package)
     return found
+
+
+def without_network() -> list[str]:
+    """What to write before a command so that it cannot reach a network."""
+    if platform.system() == "Darwin":
+        return ["sandbox-exec", "-p", "(version 1)(allow default)(deny network*)"]
+    command = ["unshare", "--map-root-user", "--net"]
+    if subprocess.run([*command, "true"], capture_output=True, check=False).returncode == 0:
+        return command
+    print("NOTE: this machine cannot take the network away from `zig build`, so that is not tested")
+    return []
 
 
 def make_releases(h, work: Path, packages: list[Package]) -> tuple[Path, list[dict]]:
@@ -142,11 +155,11 @@ def write_project(app: Path, p: Package) -> None:
         f'.{{\n    .name = .app,\n    .version = "0.1.0",\n    .fingerprint = 0x{fingerprint:x},\n    .minimum_zig_version = "0.17.1",\n'
         f'    .paths = .{{""}},\n    .dependencies = .{{ .package = .{{ .path = ".quickpack/{section}/{p.name}" }} }},\n}}\n'
     )
-    (app / "build.zig").write_text(BUILD.replace("MODULE", MODULES.get(p.name, p.name)))
+    (app / "build.zig").write_text(BUILD.replace("MODULE", MODULES.get(p.name, p.name.replace("-", "_"))))
     (app / "main.zig").write_text(MAIN)
 
 
-def check(qpk: str, bare: Path, port: int, work: Path, p: Package) -> tuple[bool, str]:
+def check(qpk: str, offline: list[str], bare: Path, port: int, work: Path, p: Package) -> tuple[bool, str]:
     app, home = work / "users" / p.name / "app", work / "users" / p.name / "home"
     home.mkdir(parents=True)
     write_project(app, p)
@@ -160,7 +173,7 @@ def check(qpk: str, bare: Path, port: int, work: Path, p: Package) -> tuple[bool
     endpoint = ("--endpoint", "metal" if p.kind == "kernel" else "cpu")
     steps = [[qpk, *step, *endpoint] for step in (("lock",), ("approve",), ("install",), ("install", "--frozen"))]
     for cmd in [*steps, ["zig", "build"], [str(app / "zig-out/bin/app")]]:
-        r = subprocess.run(cmd, cwd=app, env=env, capture_output=True, text=True, timeout=900)
+        r = subprocess.run([*(offline if cmd[0] == "zig" else []), *cmd], cwd=app, env=env, capture_output=True, text=True, timeout=900)
         if r.returncode == 0:
             continue
         text = (r.stdout + r.stderr).strip()
@@ -171,7 +184,7 @@ def check(qpk: str, bare: Path, port: int, work: Path, p: Package) -> tuple[bool
         return False, f"FAIL: {p.name}: {Path(cmd[0]).name} {' '.join(cmd[1:])}: exit {r.returncode}\n{lines}"
     if p.name in BROKEN:
         return False, f"FAIL: {p.name} builds now. Remove its row in BROKEN"
-    return True, f"PASS: {p.name} {p.version}: {r.stderr.strip()}"
+    return True, f"PASS: {p.name} {p.version}: {r.stderr.strip()}{'' if p.published else ' (publish: false)'}"
 
 
 def main() -> int:
@@ -180,8 +193,11 @@ def main() -> int:
     os.environ["GIT_CONFIG_GLOBAL"] = "/dev/null"
     os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
     packages, wanted = read_packages(h), sys.argv[1:]
+    if wanted == ["--all"]:
+        wanted = [p.name for p in packages]
     unknown = (set(wanted) | set(BROKEN) | set(MODULES)) - {p.name for p in packages}
-    assert not unknown, f"no published library has the name: {', '.join(sorted(unknown))}"
+    assert not unknown, f"no library with a build of its own has the name: {', '.join(sorted(unknown))}"
+    print(f"test-qpk-other-repository: commit {h.run_cmd(['git', 'rev-parse', 'HEAD'], cwd=ROOT).stdout.strip()}", flush=True)
     work = Path(tempfile.mkdtemp(prefix="qpk-other-repository.")).resolve()
     srv = None
     try:
@@ -191,11 +207,12 @@ def main() -> int:
         bare, releases = make_releases(h, work, packages)
         srv = h.start_local_release_server(str(work / "releases"), {SLUG: releases}, {SLUG: str(bare)})
         # Metal kernels need a Mac.
-        tested = [p for p in packages if (not wanted or p.name in wanted) and (p.kind != "kernel" or platform.system() == "Darwin")]
+        tested = [p for p in packages if (p.name in wanted if wanted else p.published) and (p.kind != "kernel" or platform.system() == "Darwin")]
         assert tested, "no package to test"
         # At most three at a time, because each one starts a build.
+        offline = without_network()
         with ThreadPoolExecutor(3) as pool:
-            results = list(pool.map(lambda p: check(str(work / "tk/bin/qpk"), bare, srv.server_port, work, p), tested))
+            results = list(pool.map(lambda p: check(str(work / "tk/bin/qpk"), offline, bare, srv.server_port, work, p), tested))
     finally:
         if srv is not None:
             srv.shutdown()

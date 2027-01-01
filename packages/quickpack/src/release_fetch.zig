@@ -3010,7 +3010,7 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
         try std.testing.expect(!source_only.hasReadyBuilt());
     }
     {
-        var c1= (try meta.selectArchiveForHost(a, mac_host, false)).?;
+        var c1 = (try meta.selectArchiveForHost(a, mac_host, false)).?;
         defer c1.deinit(a);
         try std.testing.expectEqualStrings("demo-0.1.0-darwin-arm64.tar.gz", c1.asset.name);
         try std.testing.expectEqualStrings("ready-built for darwin-arm64", c1.selection_note);

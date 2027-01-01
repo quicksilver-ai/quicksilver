@@ -6703,7 +6703,10 @@ pub fn layOutBuild(allocator: Allocator, root: []const u8, name: []const u8, tre
             if (isSameOrInside(other.place, input.place) or isSameOrInside(input.place, other.place)) break other.place;
         } else null;
         if (clash) |place| {
-            std.debug.print("qpk: cannot build '{s}': it needs one package in '{s}' and one in '{s}', and one of these folders holds the other\n", .{ name, place, input.place });
+            if (std.mem.eql(u8, place, input.place))
+                std.debug.print("qpk: cannot build '{s}': it needs two versions of '{s}', and both would lie in '{s}'\n", .{ name, std.fs.path.basename(place), place })
+            else
+                std.debug.print("qpk: cannot build '{s}': it needs one package in '{s}' and one in '{s}', and one of these folders holds the other\n", .{ name, place, input.place });
             return FetchError.DuplicateDependency;
         }
     }
