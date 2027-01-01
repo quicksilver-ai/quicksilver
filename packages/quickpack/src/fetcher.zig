@@ -3772,10 +3772,10 @@ pub fn findMatchingRecord(
 }
 
 /// The base identity under which `snapshot` holds the commit of the edge from `from` to `dep`: that of
-/// the lock entry which differs from `dep` only in its patches, otherwise `base_id`. A patch never
-/// chooses the commit, so everything that looks for a locked commit asks here first. The lock does not
-/// have the file that a patch replaces, so the identity of the old patches cannot be computed again.
-/// Instead, the entry must have the same name and source location.
+/// the lock entry which differs from `dep` only in its patches or in a login in its address, otherwise
+/// `base_id`. Neither chooses the commit, so everything that looks for a locked commit asks here first.
+/// The lock does not have the file that a patch replaces, or the whole old request, so the identity cannot
+/// be computed again. Instead, the entry must have the same name and source location.
 fn commitIdentity(
     a: Allocator,
     snapshot: *const manifest.Lockfile,
@@ -3790,10 +3790,12 @@ fn commitIdentity(
         const id = e.base_identity_sha256 orelse continue;
         if (e.kind != dep.kind or e.source != dep.source or !e.hasRequester(from)) continue;
         if (std.mem.eql(u8, id, base_id)) return base_id;
-        if (dep.patches.items.len == 0 and e.patches.items.len == 0) continue;
         if (!std.mem.eql(u8, manifest.packageBaseName(e.name), dep.name) or !optStrEql(e.subdir, dep.subdir)) continue;
+        const after_login = try e.addressAfterLoginAlloc(a);
+        defer if (after_login) |text| a.free(text);
+        if (after_login == null and dep.patches.items.len == 0 and e.patches.items.len == 0) continue;
         if (location == null) location = try depNormalizedLocationAlloc(a, dep);
-        if (std.mem.eql(u8, e.resolved, location.?)) found = id;
+        if (std.mem.eql(u8, after_login orelse e.resolved, location.?)) found = id;
     }
     return found orelse base_id;
 }
@@ -3827,6 +3829,11 @@ test "error-path: commitIdentity" {
             dep.subdir = null;
             // Without patches on either side, something else changed.
             entries[0].patches = .empty;
+            try std.testing.expectEqualStrings("new", try commitIdentity(a, &lock, &dep, "new", "root:app"));
+            // Only a login was in the address.
+            entries[0].resolved = @constCast("git+https://key@github.com/acme/demo.git");
+            try std.testing.expectEqualStrings("old", try commitIdentity(a, &lock, &dep, "new", "root:app"));
+            dep.repo = @constCast("other/demo");
             try std.testing.expectEqualStrings("new", try commitIdentity(a, &lock, &dep, "new", "root:app"));
         }
     }.body, .{});

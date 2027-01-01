@@ -3907,6 +3907,25 @@ pub const LockEntry = struct {
         }.lessThan);
     }
 
+    /// The address without its login, if it holds one, or held one until `Lockfile.removeLogins`. Otherwise
+    /// null. This is the one place that decides it. Such an entry is found by this address, not by its identity.
+    pub fn addressAfterLoginAlloc(self: *const LockEntry, a: Allocator) Allocator.Error!?[]u8 {
+        if (address.holdsLogin(self.resolved)) return try std.fmt.allocPrint(a, "{f}", .{address.WithoutLogins{ .text = self.resolved }});
+        const marked = try self.identityAfterLoginAlloc(a);
+        defer a.free(marked);
+        return if (std.mem.eql(u8, self.base_identity_sha256 orelse "", marked)) try a.dupe(u8, self.resolved) else null;
+    }
+
+    /// The identity that says "this address held a login". Nobody can compute the real one, because the lock
+    /// does not have the whole request. No request has this one.
+    fn identityAfterLoginAlloc(self: *const LockEntry, a: Allocator) Allocator.Error![]u8 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        hashField(&h, "qpk-address-held-login-v1");
+        hashField(&h, self.name);
+        hashField(&h, self.resolved);
+        return formatBaseIdentity(a, &h.finalResult());
+    }
+
     pub fn slotKey(self: *const LockEntry) ?[32]u8 {
         const base = self.base_identity_sha256 orelse return null;
         return slotKeyDigest(base, self.commit);
@@ -4081,6 +4100,29 @@ pub const LockDiagnostic = struct {
         @memcpy(self.package_buf[0..self.package_len], name[0..self.package_len]);
     }
 };
+
+test "error-path: LockEntry.addressAfterLoginAlloc, LockEntry.identityAfterLoginAlloc" {
+    const runs = try @import("qsgate").run(struct {
+        fn body(a: Allocator) !void {
+            const clean = "git+https://host/a.git";
+            var entry: LockEntry = .{ .name = @constCast("a"), .kind = .lib, .source = .git, .resolved = @constCast("git+https://key@host/a.git"), .base_identity_sha256 = @constCast("real"), .sha256 = @constCast("") };
+            const held = (try entry.addressAfterLoginAlloc(a)).?;
+            defer a.free(held);
+            try std.testing.expectEqualStrings(clean, held);
+            entry.resolved = @constCast(clean);
+            try std.testing.expectEqual(@as(?[]u8, null), try entry.addressAfterLoginAlloc(a));
+            entry.base_identity_sha256 = try entry.identityAfterLoginAlloc(a);
+            defer a.free(entry.base_identity_sha256.?);
+            _ = try parseBaseIdentity(entry.base_identity_sha256.?);
+            const after = (try entry.addressAfterLoginAlloc(a)).?;
+            defer a.free(after);
+            try std.testing.expectEqualStrings(clean, after);
+            entry.resolved = @constCast("git+https://host/b.git");
+            try std.testing.expectEqual(@as(?[]u8, null), try entry.addressAfterLoginAlloc(a));
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 4);
+}
 
 test "error-path: Lockfile.removeLogins" {
     const qsgate = @import("qsgate");
@@ -5536,17 +5578,23 @@ pub const Lockfile = struct {
     }
 
     /// Takes the logins out of all addresses. A section that changes is no longer complete, because its
-    /// `resolution` covered the old address. Returns the number of changed sections.
+    /// `resolution` covered the old address. Its entries get the identity that `addressAfterLoginAlloc`
+    /// knows, so that the computer of that section finds its commits later. A slot name with a suffix
+    /// covers the identity, so such an entry keeps the old one. Returns the number of changed sections.
     pub fn removeLogins(self: *Lockfile) Allocator.Error!usize {
         var changed: usize = 0;
         for (self.sections.items) |*sec| {
             var found = false;
             for (sec.entries.items) |*e| {
                 if (!address.holdsLogin(e.resolved)) continue;
-                const clean = try std.fmt.allocPrint(self.allocator, "{f}", .{address.WithoutLogins{ .text = e.resolved }});
+                const clean = (try e.addressAfterLoginAlloc(self.allocator)).?;
                 self.allocator.free(e.resolved);
                 e.resolved = clean;
                 found = true;
+                if (std.mem.indexOf(u8, e.name, SLOT_MARKER) != null) continue;
+                const id = e.base_identity_sha256 orelse continue;
+                e.base_identity_sha256 = try e.identityAfterLoginAlloc(self.allocator);
+                self.allocator.free(id);
             }
             if (!found) continue;
             sec.resolution = null;
