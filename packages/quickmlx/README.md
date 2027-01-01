@@ -12,7 +12,7 @@ To write a new model in Zig, use [quickllm](../quickllm/README.md). See the [two
 
 ## Install with qpk
 
-quickmlx has no release yet. Use a copy of this repository. The [package overview](../README.md#use-a-package-from-your-project) shows both build files in full.
+Add `quickmlx` to your `qpk` project as the [package overview](../README.md#name-a-package-in-quickpackyaml) shows. `qpk` also installs the packages that it needs.
 
 ## Use it from Zig
 

@@ -12,7 +12,7 @@ To calculate in BF16, see [nax_bf16](../quickgroup-nax-bf16/README.md).
 
 ## Install with qpk
 
-`qpk` does not install this package on its own: it is an internal part of this repository. Use a copy of the repository. The [kernel groups page](../quickgroup-common/GROUPS.md) shows how to run a kernel.
+Add `quickgroup-nax-int8` to your `qpk` project as the [package overview](../README.md#name-a-package-in-quickpackyaml) shows. `qpk` also installs the packages that it needs. The [kernel groups page](../quickgroup-common/GROUPS.md) shows how to run a kernel.
 
 ## Example
 

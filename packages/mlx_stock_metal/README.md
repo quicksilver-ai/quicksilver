@@ -10,7 +10,7 @@ Do not put your own kernels here, and do not edit a file. A check compares every
 
 ## Install with qpk
 
-mlx_stock_metal has no release yet. Use a copy of this repository. The [package overview](../README.md#use-a-package-from-your-project) shows both build files in full.
+Add `mlx_stock_metal` to your `qpk` project as the [package overview](../README.md#name-a-package-in-quickpackyaml) shows.
 
 ## Example
 

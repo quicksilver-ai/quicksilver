@@ -18,7 +18,7 @@ The module `quickgroup_llm_host` ([quickgroup-llm-host](../quickgroup-llm-host/R
 
 ## Install with qpk
 
-`qpk` does not install this package on its own: it is an internal part of this repository. Use a copy of the repository. The [kernel groups page](../quickgroup-common/GROUPS.md) shows how to run a kernel.
+Add `quickgroup-llm` to your `qpk` project as the [package overview](../README.md#name-a-package-in-quickpackyaml) shows. `qpk` also installs the packages that it needs. The [kernel groups page](../quickgroup-common/GROUPS.md) shows how to run a kernel.
 
 ## Kernels
 

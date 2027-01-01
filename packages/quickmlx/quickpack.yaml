@@ -1,7 +1,6 @@
 package:
   name: quickmlx
   version: 0.1.0
-  publish: false
   kind: lib
   license: Apache-2.0 AND MIT
   description: "MLX 0.33.0 compatible mlx_* runtime on Quicksilver, with the custom kernel and MXFP dispatchers (adapts MLX code, MIT, see NOTICE)"

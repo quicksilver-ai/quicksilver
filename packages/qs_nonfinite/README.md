@@ -12,7 +12,7 @@ If your kernel includes `qs_kernel.h` from [quickgroup-common](../quickgroup-com
 
 ## Install with qpk
 
-qs_nonfinite has no release yet. Use a copy of this repository. The [package overview](../README.md#use-a-package-from-your-project) shows both build files in full.
+Add `qs_nonfinite` to your `qpk` project as the [package overview](../README.md#name-a-package-in-quickpackyaml) shows.
 
 ## Example
 

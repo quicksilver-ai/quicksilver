@@ -10,7 +10,7 @@ Use it when you write a kernel for more than one type of GPU. For a kernel that 
 
 ## Install with qpk
 
-`qpk` does not install this package on its own: it is an internal part of this repository. Use a copy of the repository. The [package overview](../README.md#install-a-package-with-qpk) lists the packages that `qpk` can install.
+Add `quickgroup-common` to your `qpk` project as the [package overview](../README.md#name-a-package-in-quickpackyaml) shows. `qpk` also installs the packages that it needs. The example below uses a copy of this repository instead.
 
 ## Example
 

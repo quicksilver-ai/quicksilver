@@ -12,7 +12,7 @@ If you want to convert a whole model, use [quickquant](../quickquant/README.md).
 
 ## Install with qpk
 
-`qpk` does not install this package on its own: it is an internal part of this repository. Use a copy of the repository, as the [example](#example) shows.
+Add `quickformats` to your `qpk` project as the [package overview](../README.md#name-a-package-in-quickpackyaml) shows. `qpk` also installs the packages that it needs.
 
 ## Example
 
