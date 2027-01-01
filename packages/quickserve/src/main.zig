@@ -20,6 +20,7 @@ var g_argv0: ?[]const u8 = null;
 fn runQpkInstallWeight(
     allocator: std.mem.Allocator,
     io: std.Io,
+    scope: qpl.Scope,
     project_dir: []const u8,
     weight_name: []const u8,
     endpoint: ?[]const u8,
@@ -27,27 +28,11 @@ fn runQpkInstallWeight(
     const qpk_exe = try qs.diag.findSiblingExeAlloc(allocator, g_argv0, "qpk");
     defer allocator.free(qpk_exe);
 
-    var argv_buf: [6][]const u8 = undefined;
-    var argc: usize = 0;
-    argv_buf[argc] = qpk_exe;
-    argc += 1;
-    argv_buf[argc] = "install";
-    argc += 1;
-    argv_buf[argc] = "--weight";
-    argc += 1;
-    argv_buf[argc] = weight_name;
-    argc += 1;
-    if (endpoint) |ep| {
-        if (ep.len > 0) {
-            argv_buf[argc] = "--endpoint";
-            argc += 1;
-            argv_buf[argc] = ep;
-            argc += 1;
-        }
-    }
+    var args_buf: [7][]const u8 = undefined;
+    const qpk_args = qs.recipes.buildQpkInstallWeightArgv(&args_buf, qpk_exe, scope, weight_name, endpoint);
 
     var qpk = try Program.start(io, .user, .{
-        .argv = argv_buf[0..argc],
+        .argv = qpk_args,
         .cwd = .{ .path = project_dir },
         .stdin = .inherit,
         .stdout = .inherit,
