@@ -3248,8 +3248,7 @@ pub fn build(b: *std.Build) void {
     test_portable_step.dependOn(&run_quickplan.step);
     b.step("quickplan-test", "Run the unit tests of quickplan").dependOn(&run_quickplan.step);
 
-    const stock_metal_mod = b.dependency("mlx_stock_metal", .{ .target = target, .optimize = optimize }).module("mlx_stock_metal");
-    test_portable_step.dependOn(&b.addRunArtifact(addQsTest(b, "mlx-stock-metal-test", stock_metal_mod, filters)).step);
+    test_portable_step.dependOn(&b.addRunArtifact(addQsTest(b, "mlx-stock-metal-test", core.mlx_stock_metal, filters)).step);
 
     const op_contract_unit_tests = addQsTest(b, "op-contract-unit-test", core.op_contract_internal, filters);
     const run_op_contract_unit = b.addRunArtifact(op_contract_unit_tests);
