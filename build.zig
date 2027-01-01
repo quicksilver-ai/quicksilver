@@ -2838,6 +2838,18 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickcache", .module = core.quickcache },
         },
     });
+    const qe_abi_mod = b.addModule("quickengine_abi", .{
+        .root_source_file = b.path("packages/quickengine/src/abi.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "plugin_boundary", .module = core.plugin_boundary },
+            .{ .name = "qslifecycle", .module = qslifecycle_mod },
+            .{ .name = "qsyaml", .module = core.qsyaml },
+        },
+    });
     const qw_host_mod = b.createModule(quickweightsOptions(b, core_host, core_host.root, b.graph.host, optimize, null));
     const quicktok_mlx_serve_dir = b.option(
         []const u8,
@@ -3980,6 +3992,7 @@ pub fn build(b: *std.Build) void {
     const qe_test_step = b.step("quickengine-test", "Run headless CPU unit and end-to-end contract tests for quickengine");
     qe_test_step.dependOn(&b.addRunArtifact(qe_unit_tests).step);
     qe_test_step.dependOn(&b.addRunArtifact(qe_tests).step);
+    qe_test_step.dependOn(&b.addRunArtifact(addQsTest(b, "quickengine-abi-test", qe_abi_mod, filters)).step);
     test_step.dependOn(qe_test_step);
 
     const cabi_error_unit_tests = addQsTest(b, "cabi-error-unit-test", cabi_error_mod, filters);

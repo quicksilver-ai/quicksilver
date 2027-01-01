@@ -134,7 +134,7 @@ In a project, `qpk add` only downloads. If a package has a build command, run `q
 | `qpk registry register <org>`, `qpk registry add\|remove <org>/<repo>` | Registers your organization on qsrv.ai, and lists your repositories there. More commands manage its members and keys, or delete it. [List your packages on qsrv.ai](../../docs/QUICKPACK-AUTHORING.md#list-your-packages-on-qsrvai) has the steps. |
 | `qpk rollback` | Goes back to the previous install, without a network. |
 
-Zig programs can read an installed project with the module `quickpack_lookup` ([src/lookup.zig](src/lookup.zig)). It only reads. `qsrv` uses it.
+Zig programs can read an installed project with the module `quickpack_lookup` ([src/lookup.zig](src/lookup.zig)). It only reads. `qsrv` uses it. The module `quickpack_scanner` ([src/scanner.zig](src/scanner.zig)) has the checks of `qpk scan`. One program can use only one of the two modules, because they share files.
 
 ## How it works
 

@@ -211,6 +211,8 @@ pub fn build(b: *std.Build) void {
     qpk_lookup_mod.addAnonymousImport("qpk_paths_tsv", .{
         .root_source_file = b.path("qpk-paths.tsv"),
     });
+    const qpk_scanner_mod = createQpkModule(b, b.path("src/scanner.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, qsgate_mod, quickterm_mod, build_opts_mod, false);
+    b.modules.put(b.allocator, b.dupe("quickpack_scanner"), qpk_scanner_mod) catch @panic("OOM");
     // For `qsrv`, which starts `qpk install`.
     _ = b.addModule("quickpack_program", .{
         .root_source_file = b.path("src/program.zig"),
@@ -295,7 +297,7 @@ pub fn build(b: *std.Build) void {
     qpk_e4_api_mod.addAnonymousImport("qpk_paths_tsv", .{
         .root_source_file = b.path("qpk-paths.tsv"),
     });
-    inline for (.{ qpk_mod, qpk_patch_probe_mod, qpk_release_sums_mod, qpk_fault_mod, qpk_lookup_mod, qpk_test_mod, qpk_e4_api_mod }) |m| {
+    inline for (.{ qpk_mod, qpk_patch_probe_mod, qpk_release_sums_mod, qpk_fault_mod, qpk_lookup_mod, qpk_scanner_mod, qpk_test_mod, qpk_e4_api_mod }) |m| {
         m.addImport("qpk_trust_opts", trust_opts_mod);
         m.addAnonymousImport("official_release_keys", .{
             .root_source_file = b.path("release-keys.pub"),
@@ -364,4 +366,10 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run Quickpack headless unit tests");
     test_step.dependOn(&run_qpk_lookup_tests.step);
     test_step.dependOn(&run_qpk_tests.step);
+    // quickpack-test runs the tests of the scanner. This one shows that its module compiles without the rest of qpk.
+    const qpk_scanner_tests = b.addTest(.{
+        .name = "quickpack-scanner-test",
+        .root_module = qpk_scanner_mod,
+    });
+    test_step.dependOn(&qpk_scanner_tests.step);
 }
