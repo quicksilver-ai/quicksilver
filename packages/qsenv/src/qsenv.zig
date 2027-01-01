@@ -165,6 +165,11 @@ pub const VarId = enum(usize) {
 
     // ── qpk package registry (#1997) ─────────────────────────────────────────
     qpk_registry_url = 40,
+
+    // ── Vendor GPU visibility selection (#2439) ──────────────────────────────
+    hip_visible_devices = 41,
+    cuda_visible_devices = 42,
+    cuda_device_order = 43,
 };
 
 pub const VarSpec = struct {
@@ -616,11 +621,11 @@ pub const TABLE = [_]VarSpec{
         .id = .rocr_visible_devices,
         .name = "ROCR_VISIBLE_DEVICES",
         .kind = .path,
-        .images = .{ .libquicksilver = true },
+        .images = .{ .libquicksilver = true, .quickdevice = true, .qsrv = true },
         .default_path = null,
         .grammar_hint = "comma-separated non-negative GPU ordinal list (e.g. 0 or 1)",
-        .consumer = "packages/quicksilver-core/device.zig (backendConfigForKind -> BackendConfig.flags)",
-        .doc = "Select AMD ROCm GPU ordinal for direct /dev/kfd PM4 node matching (mirrors ROCr HSA ROCR_VISIBLE_DEVICES).",
+        .consumer = "packages/quickdevice/src/probe.zig + packages/quicksilver-core/device.zig (visible-device filter & BackendConfig.flags)",
+        .doc = "Select visible AMD ROCm GPU ordinal(s) in ascending KFD node order for `quickdevice`, `qsrv`, and direct `/dev/kfd` PM4 (mirrors ROCr HSA `ROCR_VISIBLE_DEVICES`, #2439).",
     },
     .{
         .id = .qpk_registry_url,
@@ -631,6 +636,36 @@ pub const TABLE = [_]VarSpec{
         .grammar_hint = "https:// or http://127.0.0.1 URL with only a host and a port",
         .consumer = "packages/quickpack/src/registry.zig",
         .doc = "Address of the package registry that `qpk` asks; unset defaults to `https://qsrv.ai` (#1997).",
+    },
+    .{
+        .id = .hip_visible_devices,
+        .name = "HIP_VISIBLE_DEVICES",
+        .kind = .path,
+        .images = .{ .libquicksilver = true, .quickdevice = true, .qsrv = true },
+        .default_path = null,
+        .grammar_hint = "comma-separated non-negative GPU ordinal list (e.g. 0 or 1)",
+        .consumer = "packages/quickdevice/src/probe.zig + packages/quicksilver-core/device.zig (visible-device filter & BackendConfig.flags)",
+        .doc = "Select visible AMD HIP GPU ordinal(s) within the `ROCR_VISIBLE_DEVICES`-filtered AMD GPU list for `quickdevice`, `qsrv`, and RDNA4 PM4/AQL (#2439).",
+    },
+    .{
+        .id = .cuda_visible_devices,
+        .name = "CUDA_VISIBLE_DEVICES",
+        .kind = .path,
+        .images = .{ .libquicksilver = true, .quickdevice = true, .qsrv = true },
+        .default_path = null,
+        .grammar_hint = "comma-separated non-negative GPU ordinal list (e.g. 0 or 1)",
+        .consumer = "packages/quickdevice/src/probe.zig (visible-device filter)",
+        .doc = "Select visible NVIDIA CUDA GPU ordinal(s) for `quickdevice`, `qsrv`, and `device_facts`; on hosts with different NVIDIA GPUs, set `CUDA_DEVICE_ORDER=PCI_BUS_ID` as well (#2439).",
+    },
+    .{
+        .id = .cuda_device_order,
+        .name = "CUDA_DEVICE_ORDER",
+        .kind = .path,
+        .images = .{ .libquicksilver = true, .quickdevice = true, .qsrv = true },
+        .default_path = null,
+        .grammar_hint = "`PCI_BUS_ID` \\| `FASTEST_FIRST`",
+        .consumer = "packages/quickdevice/src/probe.zig (visible-device filter)",
+        .doc = "NVIDIA CUDA GPU ordering policy; required to be `PCI_BUS_ID` when using `CUDA_VISIBLE_DEVICES` on a host with different NVIDIA GPU models so `quickdevice`/`qsrv` and `libcuda` agree on numeric indices (#2439).",
     },
 };
 
@@ -870,6 +905,9 @@ pub const Config = struct {
     rdna_backend: ?[]const u8 = defaultValue(.rdna_backend),
     rocr_visible_devices: ?[]const u8 = defaultValue(.rocr_visible_devices),
     qpk_registry_url: ?[]const u8 = defaultValue(.qpk_registry_url),
+    hip_visible_devices: ?[]const u8 = defaultValue(.hip_visible_devices),
+    cuda_visible_devices: ?[]const u8 = defaultValue(.cuda_visible_devices),
+    cuda_device_order: ?[]const u8 = defaultValue(.cuda_device_order),
 
     /// Compile-time default config (equivalent to every variable unset or empty).
     pub const defaults: Config = .{};
@@ -1006,6 +1044,9 @@ pub const Config = struct {
                 cfg.rdna_backend = parsed;
             },
             .rocr_visible_devices => cfg.rocr_visible_devices = parsed,
+            .hip_visible_devices => cfg.hip_visible_devices = parsed,
+            .cuda_visible_devices => cfg.cuda_visible_devices = parsed,
+            .cuda_device_order => cfg.cuda_device_order = parsed,
         }
     }
 
@@ -1070,6 +1111,9 @@ pub const Config = struct {
             .rdna_backend => self.rdna_backend,
             .rocr_visible_devices => self.rocr_visible_devices,
             .qpk_registry_url => self.qpk_registry_url,
+            .hip_visible_devices => self.hip_visible_devices,
+            .cuda_visible_devices => self.cuda_visible_devices,
+            .cuda_device_order => self.cuda_device_order,
         };
     }
 
@@ -1119,6 +1163,9 @@ pub const Config = struct {
             .rdna_backend => next.rdna_backend = val,
             .rocr_visible_devices => next.rocr_visible_devices = val,
             .qpk_registry_url => next.qpk_registry_url = val,
+            .hip_visible_devices => next.hip_visible_devices = val,
+            .cuda_visible_devices => next.cuda_visible_devices = val,
+            .cuda_device_order => next.cuda_device_order = val,
         }
         return next;
     }

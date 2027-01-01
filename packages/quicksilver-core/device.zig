@@ -61,15 +61,30 @@ pub const Device = struct {
 
     /// Single-owner host builder for `hal.BackendConfig` passed to `VTable.deviceInitDefault`.
     /// Non-RDNA backends always receive `flags = 0`; `.rdna4_hsa` receives the encoded
-    /// `QUICKSILVER_RDNA_BACKEND` + `ROCR_VISIBLE_DEVICES` flags so `libquickrdna4` never
+    /// `QUICKSILVER_RDNA_BACKEND` + `ROCR_VISIBLE_DEVICES` / `HIP_VISIBLE_DEVICES` flags
+    /// (resolved through `quickdevice.resolveAmdRuntimeOrdinals`) so `libquickrdna4` never
     /// reads process environment variables directly.
     fn backendConfigForKind(kind: BackendKind) Error!hal.BackendConfig {
         return switch (kind) {
-            .rdna4_hsa => .{
-                .flags = try hal.encodeRdnaBackendConfigFlags(
-                    try config.rdnaBackend(),
+            .rdna4_hsa => blk: {
+                const amd_ords = quickdevice.resolveAmdRuntimeOrdinals(
                     try config.rocrVisibleDevices(),
-                ),
+                    try config.hipVisibleDevices(),
+                );
+                const kfd_ord: ?u16 = switch (amd_ords.kfd) {
+                    .any => null,
+                    .ordinal => |ord| ord,
+                    .non_numeric => null,
+                    .invalid_hip => return Error.InvalidEnvValue,
+                };
+                break :blk .{
+                    .flags = try hal.encodeRdnaBackendConfigFlagsResolved(
+                        try config.rdnaBackend(),
+                        kfd_ord,
+                        amd_ords.kfd == .non_numeric,
+                        amd_ords.aql_from_hip,
+                    ),
+                };
             },
             else => .{ .flags = 0 },
         };

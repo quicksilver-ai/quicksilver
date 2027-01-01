@@ -374,9 +374,12 @@ pub const BACKEND_CONFIG_RDNA_TRANSPORT_PM4: u32 = 2;
 pub const BACKEND_CONFIG_RDNA_TRANSPORT_AQL: u32 = 3;
 pub const BACKEND_CONFIG_FLAG_RDNA_ORDINAL_SET: u32 = 1 << 2;
 pub const BACKEND_CONFIG_FLAG_RDNA_ORDINAL_NON_NUMERIC: u32 = 1 << 3;
+pub const BACKEND_CONFIG_FLAG_RDNA_AQL_ORDINAL_SET: u32 = 1 << 4;
+pub const BACKEND_CONFIG_RDNA_AQL_ORDINAL_SHIFT: u5 = 8;
+pub const BACKEND_CONFIG_RDNA_AQL_ORDINAL_MASK: u32 = 0x0000_FF00;
 pub const BACKEND_CONFIG_RDNA_ORDINAL_SHIFT: u5 = 16;
 pub const BACKEND_CONFIG_RDNA_ORDINAL_MASK: u32 = 0xFFFF_0000;
-pub const BACKEND_CONFIG_RDNA_RESERVED_MASK: u32 = 0x0000_FFF0;
+pub const BACKEND_CONFIG_RDNA_RESERVED_MASK: u32 = 0x0000_00E0;
 
 pub const RdnaTransport = enum(u2) {
     auto = 1,
@@ -393,6 +396,9 @@ pub const RdnaVisibleOrdinal = union(enum) {
 pub const DecodedRdnaConfig = struct {
     transport: RdnaTransport,
     visible: RdnaVisibleOrdinal,
+    /// Optional post-ROCr GPU agent ordinal for ROCr HSA AQL (`hsa_iterate_agents`),
+    /// populated only when `HIP_VISIBLE_DEVICES` is set (#2439).
+    aql_ordinal: ?u8 = null,
 };
 
 pub const BackendConfig = extern struct {
@@ -400,10 +406,16 @@ pub const BackendConfig = extern struct {
     metal_language_version: u32 = 0,
 };
 
-/// Single-owner host encoder for RDNA4/HSA `BackendConfig.flags`.
+/// Single-owner host encoder for RDNA4/HSA `BackendConfig.flags` from already-resolved
+/// `quickdevice.resolveAmdRuntimeOrdinals` outputs.
 /// Always emits a non-zero transport selector (`1=auto`, `2=pm4`, `3=aql`) so an older host
 /// passing `flags=0` is never mistaken for `auto`.
-pub fn encodeRdnaBackendConfigFlags(rdna_backend: ?[]const u8, rocr_visible_devices: ?[]const u8) Error!u32 {
+pub fn encodeRdnaBackendConfigFlagsResolved(
+    rdna_backend: ?[]const u8,
+    kfd_ordinal: ?u16,
+    kfd_non_numeric: bool,
+    aql_ordinal: ?u8,
+) Error!u32 {
     const transport_bits: u32 = if (rdna_backend) |raw| blk: {
         if (raw.len == 0 or std.mem.eql(u8, raw, "auto")) break :blk BACKEND_CONFIG_RDNA_TRANSPORT_AUTO;
         if (std.mem.eql(u8, raw, "pm4")) break :blk BACKEND_CONFIG_RDNA_TRANSPORT_PM4;
@@ -411,17 +423,40 @@ pub fn encodeRdnaBackendConfigFlags(rdna_backend: ?[]const u8, rocr_visible_devi
         return Error.InvalidEnvValue;
     } else BACKEND_CONFIG_RDNA_TRANSPORT_AUTO;
 
-    const ordinal_bits: u32 = if (rocr_visible_devices) |raw| blk_ord: {
-        const trimmed = std.mem.trim(u8, raw, " \t");
-        if (trimmed.len == 0) break :blk_ord 0;
-        const first_tok = std.mem.trim(u8, std.mem.sliceTo(trimmed, ','), " \t");
-        const parsed = std.fmt.parseInt(u16, first_tok, 10) catch {
-            break :blk_ord BACKEND_CONFIG_FLAG_RDNA_ORDINAL_NON_NUMERIC;
-        };
-        break :blk_ord BACKEND_CONFIG_FLAG_RDNA_ORDINAL_SET | (@as(u32, parsed) << BACKEND_CONFIG_RDNA_ORDINAL_SHIFT);
-    } else 0;
+    if (kfd_ordinal != null and kfd_non_numeric) return Error.InvalidEnvValue;
+    const ordinal_bits: u32 = if (kfd_ordinal) |ord|
+        BACKEND_CONFIG_FLAG_RDNA_ORDINAL_SET | (@as(u32, ord) << BACKEND_CONFIG_RDNA_ORDINAL_SHIFT)
+    else if (kfd_non_numeric)
+        BACKEND_CONFIG_FLAG_RDNA_ORDINAL_NON_NUMERIC
+    else
+        0;
 
-    return transport_bits | ordinal_bits;
+    const aql_bits: u32 = if (aql_ordinal) |aord|
+        BACKEND_CONFIG_FLAG_RDNA_AQL_ORDINAL_SET | (@as(u32, aord) << BACKEND_CONFIG_RDNA_AQL_ORDINAL_SHIFT)
+    else
+        0;
+
+    return transport_bits | ordinal_bits | aql_bits;
+}
+
+/// Single-owner host encoder for RDNA4/HSA `BackendConfig.flags`.
+/// Always emits a non-zero transport selector (`1=auto`, `2=pm4`, `3=aql`) so an older host
+/// passing `flags=0` is never mistaken for `auto`.
+pub fn encodeRdnaBackendConfigFlags(rdna_backend: ?[]const u8, rocr_visible_devices: ?[]const u8) Error!u32 {
+    var kfd_ord: ?u16 = null;
+    var kfd_non_numeric = false;
+    if (rocr_visible_devices) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t");
+        if (trimmed.len > 0) {
+            const first_tok = std.mem.trim(u8, std.mem.sliceTo(trimmed, ','), " \t");
+            if (std.fmt.parseInt(u16, first_tok, 10)) |parsed| {
+                kfd_ord = parsed;
+            } else |_| {
+                kfd_non_numeric = true;
+            }
+        }
+    }
+    return encodeRdnaBackendConfigFlagsResolved(rdna_backend, kfd_ord, kfd_non_numeric, null);
 }
 
 /// Single-owner decoder/validator for RDNA4/HSA `BackendConfig.flags`.
@@ -439,13 +474,19 @@ pub fn decodeRdnaBackendConfig(cfg: BackendConfig) Error!DecodedRdnaConfig {
     const has_non_num = (cfg.flags & BACKEND_CONFIG_FLAG_RDNA_ORDINAL_NON_NUMERIC) != 0;
     if (has_ord and has_non_num) return Error.InvalidEnvValue;
     if (!has_ord and (cfg.flags & BACKEND_CONFIG_RDNA_ORDINAL_MASK) != 0) return Error.InvalidEnvValue;
+    const has_aql_ord = (cfg.flags & BACKEND_CONFIG_FLAG_RDNA_AQL_ORDINAL_SET) != 0;
+    if (!has_aql_ord and (cfg.flags & BACKEND_CONFIG_RDNA_AQL_ORDINAL_MASK) != 0) return Error.InvalidEnvValue;
     const visible: RdnaVisibleOrdinal = if (has_ord)
         .{ .ordinal = @intCast((cfg.flags & BACKEND_CONFIG_RDNA_ORDINAL_MASK) >> BACKEND_CONFIG_RDNA_ORDINAL_SHIFT) }
     else if (has_non_num)
         .non_numeric
     else
         .any;
-    return .{ .transport = transport, .visible = visible };
+    const aql_ordinal: ?u8 = if (has_aql_ord)
+        @intCast((cfg.flags & BACKEND_CONFIG_RDNA_AQL_ORDINAL_MASK) >> BACKEND_CONFIG_RDNA_AQL_ORDINAL_SHIFT)
+    else
+        null;
+    return .{ .transport = transport, .visible = visible, .aql_ordinal = aql_ordinal };
 }
 
 /// Single validator for non-RDNA `BackendConfig.flags` (`metal`, `cuda`, `hip`).

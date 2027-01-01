@@ -157,6 +157,21 @@ fn isTty() bool {
 
 const builtin = @import("builtin");
 
+fn probeOptionsFromEnv(env_cfg: qsenv.Config) qd.ProbeOptions {
+    return .{
+        .overlays = .{
+            .home = env_cfg.get(.home),
+            .env_file = env_cfg.get(.quickdevice_file),
+        },
+        .visible_devices = .{
+            .rocr = env_cfg.get(.rocr_visible_devices),
+            .hip = env_cfg.get(.hip_visible_devices),
+            .cuda = env_cfg.get(.cuda_visible_devices),
+            .cuda_device_order = env_cfg.get(.cuda_device_order),
+        },
+    };
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
@@ -227,10 +242,7 @@ pub fn main(init: std.process.Init) !void {
                 .engine_arg = show_args.engine,
                 .engine_explicit = show_args.engine_set,
                 .env_endpoint = env_cfg.get(.endpoint),
-                .probe_options = .{ .overlays = .{
-                    .home = env_cfg.get(.home),
-                    .env_file = env_cfg.get(.quickdevice_file),
-                } },
+                .probe_options = probeOptionsFromEnv(env_cfg),
                 .picker = picker_io,
                 .diag = &backend_diag,
                 .require_built_engine = false,
@@ -554,10 +566,7 @@ pub fn main(init: std.process.Init) !void {
                 .engine_arg = parsed.engine,
                 .engine_explicit = parsed.engine_set,
                 .env_endpoint = env_cfg.get(.endpoint),
-                .probe_options = .{ .overlays = .{
-                    .home = env_cfg.get(.home),
-                    .env_file = env_cfg.get(.quickdevice_file),
-                } },
+                .probe_options = probeOptionsFromEnv(env_cfg),
                 .picker = picker_io,
                 .diag = &backend_diag,
             }) catch |err| {

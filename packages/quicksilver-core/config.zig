@@ -190,6 +190,32 @@ pub fn rocrVisibleDevices() types.Error!?[]const u8 {
     return memo.inner.cfg.get(.rocr_visible_devices);
 }
 
+pub fn hipVisibleDevices() types.Error!?[]const u8 {
+    const memo = try loadProcessEnv();
+    return memo.inner.cfg.get(.hip_visible_devices);
+}
+
+pub fn cudaVisibleDevices() types.Error!?[]const u8 {
+    const memo = try loadProcessEnv();
+    return memo.inner.cfg.get(.cuda_visible_devices);
+}
+
+pub fn cudaDeviceOrder() types.Error!?[]const u8 {
+    const memo = try loadProcessEnv();
+    return memo.inner.cfg.get(.cuda_device_order);
+}
+
+/// Pre-object getter for vendor GPU visibility variables (#2439), loading the memo on first use.
+pub fn visibleDevices() types.Error!quickdevice.VisibleDevices {
+    const memo = try loadProcessEnv();
+    return .{
+        .rocr = memo.inner.cfg.get(.rocr_visible_devices),
+        .hip = memo.inner.cfg.get(.hip_visible_devices),
+        .cuda = memo.inner.cfg.get(.cuda_visible_devices),
+        .cuda_device_order = memo.inner.cfg.get(.cuda_device_order),
+    };
+}
+
 /// Pre-object getter for the device files of the user (`HOME`, `QUICKDEVICE_FILE`), loading the memo on first use.
 pub fn overlaySources() types.Error!quickdevice.OverlaySources {
     const memo = try loadProcessEnv();
@@ -212,10 +238,19 @@ pub fn setForTest(cfg: qsenv.Config) types.Error!void {
 /// Test-only seam: sets RDNA backend/visible-device overrides into the process memo without
 /// naming `qsenv` outside `config.zig`.
 pub fn setRdnaForTest(rdna_backend: ?[]const u8, rocr_visible_devices: ?[]const u8) types.Error!void {
-    if (comptime !@import("builtin").is_test) @compileError("config.setRdnaForTest is test-only");
+    return setRdnaWithHipForTest(rdna_backend, rocr_visible_devices, null);
+}
+
+pub fn setRdnaWithHipForTest(
+    rdna_backend: ?[]const u8,
+    rocr_visible_devices: ?[]const u8,
+    hip_visible_devices: ?[]const u8,
+) types.Error!void {
+    if (comptime !@import("builtin").is_test) @compileError("config.setRdnaWithHipForTest is test-only");
     var cfg = qsenv.Config.defaults;
     cfg.rdna_backend = rdna_backend;
     cfg.rocr_visible_devices = rocr_visible_devices;
+    cfg.hip_visible_devices = hip_visible_devices;
     try g_memo.setForTest(cfg);
 }
 

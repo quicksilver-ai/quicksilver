@@ -202,7 +202,7 @@ When the server does not start:
 | `unknown engine option "…"; the engine accepts: …`, `engine option "…" must be …` | Correct the option. The end of the message says which recipe or option set it. |
 | `engine '…' has an invalid option list …` | The engine library is faulty. Report it to its author. |
 | `qs_engine_v2: unsupported Open.options_json key` | The engine has no option of that name. Remove it from `--engine-options`, or from `engine_options` in the recipe. |
-| `found N <maker> GPUs for backend '…' (…); qsrv cannot yet choose between multiple <maker> GPUs …` | `qsrv` does not yet pick among several GPUs of the same maker. Turn off or remove the other cards of that maker, or choose another backend (for example `QUICKSILVER_ENDPOINT=cpu`). Visibility variables such as `CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES` and `ROCR_VISIBLE_DEVICES` do not help here because device probing reads `/sys` and `/proc` directly. |
+| `found N <maker> GPUs for backend '…' (…); qsrv cannot yet choose between multiple <maker> GPUs …` | Pick one GPU with the vendor's visibility variable: `ROCR_VISIBLE_DEVICES=0` (or `HIP_VISIBLE_DEVICES=0`) on AMD, or `CUDA_VISIBLE_DEVICES=0` on NVIDIA (also set `CUDA_DEVICE_ORDER=PCI_BUS_ID` if the NVIDIA cards differ). Or choose another backend (for example `QUICKSILVER_ENDPOINT=cpu`). |
 
 When a request fails, the body contains an `error` object with a message:
 

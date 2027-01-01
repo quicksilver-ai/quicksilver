@@ -6939,3 +6939,165 @@ test "#2021: a key that is not read is refused in each overlay file, and the mes
         try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), want) != null);
     }
 }
+
+test "visible_devices (#2439): AMD KFD order, ROCR+HIP composition, NVIDIA PCI order, different NVIDIA refusal, UUID & nonexistent index" {
+    comptime _ = qd.visible_devices;
+    const a = std.testing.allocator;
+
+    // 1. Two identical AMD R9700 GPUs whose DRM order (card0=02:00.0, card1=01:00.0) is opposite
+    //    to KFD topology node order (node 2 for card0, node 1 for card1).
+    {
+        const kfd_r9700: qd.probe.KfdNodeProps = .{
+            .gfx_target_version = 120001,
+            .simd_count = 128,
+            .simd_per_cu = 2,
+            .lds_size_in_kb = 64,
+            .drm_render_minor = 128,
+        };
+        const cards = [_]qd.LinuxDrmCard{
+            .{ .card_index = 0, .pci_slot = "0000:02:00.0", .pci_vendor = 0x1002, .pci_device = 0x7551, .vram_bytes = 32 * 1024 * 1024 * 1024, .kfd = kfd_r9700, .kfd_node_index = 2 },
+            .{ .card_index = 1, .pci_slot = "0000:01:00.0", .pci_vendor = 0x1002, .pci_device = 0x7551, .vram_bytes = 32 * 1024 * 1024 * 1024, .kfd = kfd_r9700, .kfd_node_index = 1 },
+        };
+        var host = try qd.buildLinuxHostProbeWithMem(a, .{}, "6.12.0", "", .x86_64, 64 * 1024 * 1024 * 1024, &cards);
+        defer host.deinit(a);
+        try std.testing.expectEqual(@as(usize, 2), host.gpus.len);
+        try std.testing.expectEqual(@as(u32, 2), host.vendor_gpu_counts.amd);
+
+        // ROCR_VISIBLE_DEVICES=0 picks KFD node 1 (0000:01:00.0), not DRM card0 (0000:02:00.0).
+        var diag: qd.VisibleDeviceDiagnostic = .{};
+        var f0 = try qd.visible_devices.cloneAndApply(a, &host, .{ .rocr = "0" }, &diag);
+        defer f0.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), f0.gpus.len);
+        try std.testing.expectEqual(@as(u32, 1), f0.vendor_gpu_counts.amd);
+        try std.testing.expectEqualStrings("0000:01:00.0", f0.gpus[0].id);
+
+        // ROCR_VISIBLE_DEVICES=1 picks KFD node 2 (0000:02:00.0).
+        var f1 = try qd.visible_devices.cloneAndApply(a, &host, .{ .rocr = "1" }, &diag);
+        defer f1.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), f1.gpus.len);
+        try std.testing.expectEqualStrings("0000:02:00.0", f1.gpus[0].id);
+
+        // HIP_VISIBLE_DEVICES=1 alone picks KFD node 2 (0000:02:00.0).
+        var fh = try qd.visible_devices.cloneAndApply(a, &host, .{ .hip = "1" }, &diag);
+        defer fh.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), fh.gpus.len);
+        try std.testing.expectEqualStrings("0000:02:00.0", fh.gpus[0].id);
+
+        // Composition: ROCR=1,0 then HIP=0 picks KFD node 2 (0000:02:00.0); HIP=1 picks KFD node 1.
+        var fc = try qd.visible_devices.cloneAndApply(a, &host, .{ .rocr = "1,0", .hip = "1" }, &diag);
+        defer fc.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), fc.gpus.len);
+        try std.testing.expectEqualStrings("0000:01:00.0", fc.gpus[0].id);
+
+        // Out-of-range HIP after ROCR narrowing fails closed (never empty).
+        try std.testing.expectError(
+            error.InvalidVisibleDevice,
+            qd.visible_devices.cloneAndApply(a, &host, .{ .rocr = "1", .hip = "1" }, &diag),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), qd.visible_devices.hip_env_name) != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "0..0") != null);
+
+        // Nonexistent index fails closed (never empty).
+        try std.testing.expectError(
+            error.InvalidVisibleDevice,
+            qd.visible_devices.cloneAndApply(a, &host, .{ .rocr = "2" }, &diag),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), qd.visible_devices.rocr_env_name) != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "0..1") != null);
+
+        // GPU-<uuid> fails with an explicit unsupported-UUID message, NOT "invalid".
+        try std.testing.expectError(
+            error.InvalidVisibleDevice,
+            qd.visible_devices.cloneAndApply(a, &host, .{ .rocr = "GPU-deadbeef1234" }, &diag),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "UUID") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "does not yet resolve") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "invalid") == null);
+    }
+
+    // 2. Two identical NVIDIA RTX 5090 GPUs ordered by PCI bus ID ascending regardless of DRM order.
+    {
+        const cards = [_]qd.LinuxDrmCard{
+            .{ .card_index = 0, .pci_slot = "0000:08:00.0", .pci_vendor = 0x10de, .pci_device = 0x2b85, .vram_bytes = 32 * 1024 * 1024 * 1024 },
+            .{ .card_index = 1, .pci_slot = "0000:01:00.0", .pci_vendor = 0x10de, .pci_device = 0x2b85, .vram_bytes = 32 * 1024 * 1024 * 1024 },
+        };
+        var host = try qd.buildLinuxHostProbeWithMem(a, .{}, "6.12.0", "570.0", .x86_64, 64 * 1024 * 1024 * 1024, &cards);
+        defer host.deinit(a);
+        var diag: qd.VisibleDeviceDiagnostic = .{};
+
+        var nv0 = try qd.visible_devices.cloneAndApply(a, &host, .{ .cuda = "0" }, &diag);
+        defer nv0.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), nv0.gpus.len);
+        try std.testing.expectEqual(@as(u32, 1), nv0.vendor_gpu_counts.nvidia);
+        try std.testing.expectEqualStrings("0000:01:00.0", nv0.gpus[0].id);
+
+        var nv1 = try qd.visible_devices.cloneAndApply(a, &host, .{ .cuda = "1" }, &diag);
+        defer nv1.deinit(a);
+        try std.testing.expectEqualStrings("0000:08:00.0", nv1.gpus[0].id);
+
+        try std.testing.expectError(
+            error.InvalidVisibleDevice,
+            qd.visible_devices.cloneAndApply(a, &host, .{ .cuda = "GPU-12345678" }, &diag),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "UUID") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "does not yet resolve") != null);
+    }
+
+    // 3. Two different NVIDIA GPUs (RTX 4090 + RTX 5090): CUDA_VISIBLE_DEVICES requires
+    //    CUDA_DEVICE_ORDER=PCI_BUS_ID to avoid FASTEST_FIRST vs PCI mismatch.
+    {
+        const cards = [_]qd.LinuxDrmCard{
+            .{ .card_index = 0, .pci_slot = "0000:01:00.0", .pci_vendor = 0x10de, .pci_device = 0x2684, .vram_bytes = 24 * 1024 * 1024 * 1024 },
+            .{ .card_index = 1, .pci_slot = "0000:02:00.0", .pci_vendor = 0x10de, .pci_device = 0x2b85, .vram_bytes = 32 * 1024 * 1024 * 1024 },
+        };
+        var host = try qd.buildLinuxHostProbeWithMem(a, .{}, "6.12.0", "570.0", .x86_64, 64 * 1024 * 1024 * 1024, &cards);
+        defer host.deinit(a);
+        var diag: qd.VisibleDeviceDiagnostic = .{};
+
+        // Without CUDA_DEVICE_ORDER=PCI_BUS_ID -> refused naming CUDA_DEVICE_ORDER=PCI_BUS_ID.
+        try std.testing.expectError(
+            error.InvalidVisibleDevice,
+            qd.visible_devices.cloneAndApply(a, &host, .{ .cuda = "1" }, &diag),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "CUDA_DEVICE_ORDER=PCI_BUS_ID") != null);
+
+        // With CUDA_DEVICE_ORDER=PCI_BUS_ID -> succeeds and selects PCI-ordered card 1 (RTX 5090).
+        var ok = try qd.visible_devices.cloneAndApply(a, &host, .{ .cuda = "1", .cuda_device_order = "PCI_BUS_ID" }, &diag);
+        defer ok.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), ok.gpus.len);
+        try std.testing.expectEqualStrings("0000:02:00.0", ok.gpus[0].id);
+        try std.testing.expectEqualStrings("nvidia-rtx-5090", ok.gpus[0].profile.device_id);
+    }
+
+    // 4. resolveAmdRuntimeOrdinals matrix (single owner for src/device.zig BackendConfig.flags).
+    {
+        const r0 = qd.resolveAmdRuntimeOrdinals(null, null);
+        try std.testing.expectEqual(qd.AmdOrdinalValue.any, r0.kfd);
+        try std.testing.expectEqual(@as(?u8, null), r0.aql_from_hip);
+
+        const r1 = qd.resolveAmdRuntimeOrdinals("1", null);
+        try std.testing.expectEqual(qd.AmdOrdinalValue{ .ordinal = 1 }, r1.kfd);
+        try std.testing.expectEqual(@as(?u8, null), r1.aql_from_hip);
+
+        const r2 = qd.resolveAmdRuntimeOrdinals(null, "1");
+        try std.testing.expectEqual(qd.AmdOrdinalValue{ .ordinal = 1 }, r2.kfd);
+        try std.testing.expectEqual(@as(?u8, 1), r2.aql_from_hip);
+
+        const r3 = qd.resolveAmdRuntimeOrdinals("2,0", "1");
+        try std.testing.expectEqual(qd.AmdOrdinalValue{ .ordinal = 0 }, r3.kfd);
+        try std.testing.expectEqual(@as(?u8, 1), r3.aql_from_hip);
+
+        const r4 = qd.resolveAmdRuntimeOrdinals("0,0,2", "1");
+        try std.testing.expectEqual(qd.AmdOrdinalValue{ .ordinal = 2 }, r4.kfd);
+        try std.testing.expectEqual(@as(?u8, 1), r4.aql_from_hip);
+
+        const r5 = qd.resolveAmdRuntimeOrdinals("1", "1");
+        try std.testing.expectEqual(qd.AmdOrdinalValue.invalid_hip, r5.kfd);
+
+        const r6 = qd.resolveAmdRuntimeOrdinals("GPU-abc", null);
+        try std.testing.expectEqual(qd.AmdOrdinalValue.non_numeric, r6.kfd);
+
+        const r7 = qd.resolveAmdRuntimeOrdinals(null, "GPU-abc");
+        try std.testing.expectEqual(qd.AmdOrdinalValue.invalid_hip, r7.kfd);
+    }
+}
