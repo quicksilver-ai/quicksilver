@@ -279,8 +279,9 @@ def corrupt_exchanged_restores_prior(root):
             require(bad != pending.read_bytes(), "fixture install_path not rewritten")
             pending.write_bytes(bad)
             Path(".quickpack/.qpk-lock").write_bytes(bad)
-        for _ in range(2):
-            run(install, "crash:locked")
+        for first in (True, False):
+            log = run(install, "crash:locked")
+            require(("so that change was taken back" in log) == first, f"recovery does not say what it did:\n{log}")
             consistent(old)
         run()
         upgraded = live()

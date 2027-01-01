@@ -2,10 +2,10 @@
 //! The older generations of a project, in `.qpk-history/qpk-XXXXXX/` (#1801, #1802).
 //!
 //! This is the only code that reads or writes `.qpk-previous`, and the only code that removes slots.
-//! Rule: `.qpk-previous` of the installed store names a complete older generation, or it does not exist.
+//! Rule: whoever writes `.qpk-previous` of the installed store asks `slotFit` first, so that it names a
+//! slot that `rollback` can go back to, or does not exist.
 //!
-//! The pointers form a chain. A missing pointer, or one to a slot that is gone, is its end. A pointer
-//! with a bad form is an error. The pointer inside a slot never changes, because the slot's digest covers it.
+//! The pointers form a chain. A missing pointer, or one to a slot that is gone, is its end. The pointer inside a slot never changes, because the slot's digest covers it.
 const std = @import("std");
 const fsopen = @import("fsopen");
 const command_text = @import("command_text.zig");
@@ -13,6 +13,7 @@ const process_scope = @import("process_scope.zig");
 const activation = @import("activation.zig");
 const fetcher = @import("fetcher.zig");
 const home_env_mod = @import("home_env.zig");
+const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
 const store_mod = @import("store.zig");
 
@@ -40,6 +41,10 @@ const Slot = struct {
     legacy_store_pin: bool = false,
     /// Holds files but no `store/`: not from a finished install, and maybe the user's.
     unknown: bool = false,
+    /// Nobody knows which slot comes before this one.
+    broken_pointer: bool = false,
+    /// Why the slot is too old for `rollback`.
+    too_old: ?[]const u8 = null,
 };
 
 const Slots = std.StringArrayHashMapUnmanaged(Slot);
@@ -106,25 +111,159 @@ fn isInstalled(a: Allocator) !bool {
     return if (opened == .wrong_type) error.PathEscape else error.IoFailed;
 }
 
+/// Why `rollback` cannot go back to a store.
+const Refusal = error{
+    OutOfMemory,
+    PreviousDamaged,
+    /// An older qpk wrote it in a form that this one does not check any more.
+    PreviousTooOld,
+};
+
+/// What `rollback` needs from the slot that it goes back to. The memory is that of the caller's arena.
+pub const Target = struct {
+    read: lock_reader.Read,
+    section: fetcher.InstalledSection,
+};
+
+fn damaged(a: Allocator, why: *[]const u8, what: []const u8, err: anyerror) Refusal {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    why.* = try std.fmt.allocPrint(a, "{s} ({s})", .{ what, @errorName(err) });
+    return error.PreviousDamaged;
+}
+
+/// The lock inside `store`, or null if it has none. With an error other than `OutOfMemory`, `why` is the
+/// reason; the same is true for the functions below.
+fn ownLock(a: Allocator, store: []const u8, why: *[]const u8) Refusal!?lock_reader.Read {
+    const read = lock_reader.read(a, fsopen.CWD, try child(a, store, lock_name), "", lock_reader.policyFor(.rollback, process_scope.get())) catch |err| {
+        if (err != error.LegacyLockfile and err != error.LockFromEarlierQpk) return damaged(a, why, "its " ++ lock_name ++ " cannot be read", err);
+        why.* = "an older qpk wrote its lock";
+        return error.PreviousTooOld;
+    };
+    if (!read.wasPresent()) return null;
+    if (hasOldPins(&read.lock)) {
+        why.* = "its lock has checksums or commits in the form of an older qpk";
+        return error.PreviousTooOld;
+    }
+    return read;
+}
+
+/// Whether each section of `lf` has a pin that cannot be checked.
+fn hasOldPins(lf: *const manifest.Lockfile) bool {
+    if (lf.isLegacy()) return !pinsFit(lf.entries.items);
+    for (lf.sections.items) |*sec| if (pinsFit(sec.entries.items)) return false;
+    return lf.sections.items.len > 0;
+}
+
+/// A pin with a bad form does not get here: reading the lock refuses it.
+fn pinsFit(entries: []const manifest.LockEntry) bool {
+    for (entries) |*e| _ = manifest.validateLockedPin(e) catch return false;
+    return true;
+}
+
+/// The section of `lock`, which is the one inside `store`, that describes the files there.
+fn ownSection(a: Allocator, store: []const u8, lock: *const manifest.Lockfile, why: *[]const u8) Refusal!fetcher.InstalledSection {
+    return fetcher.installedSection(a, store, lock, true) catch |err| return damaged(a, why, "its files do not match its lock", err);
+}
+
+fn digestOf(a: Allocator, store: []const u8, why: *[]const u8) Refusal![64]u8 {
+    return fetcher.sha256Path(a, store) catch |err| return damaged(a, why, "its files cannot be read", err);
+}
+
+const Recorded = struct { read: lock_reader.Read, digest: []const u8 };
+
+/// The lock and the digest of `slot`, without a look at its packages. This alone decides what is too old.
+fn recorded(a: Allocator, slot: []const u8, why: *[]const u8) Refusal!Recorded {
+    const read = try ownLock(a, try child(a, slot, "store"), why) orelse {
+        why.* = "it has no " ++ lock_name;
+        return error.PreviousDamaged;
+    };
+    const raw = fsopen.readOptional(a, fsopen.CWD, try child(a, slot, "digest"), .{ .source = .project, .max_bytes = 128 }) catch |err|
+        return damaged(a, why, "its digest cannot be read", err);
+    const text = raw orelse {
+        why.* = if (read.lock.isLegacy()) "an older qpk did not record its digest" else "its digest is missing";
+        return if (read.lock.isLegacy()) error.PreviousTooOld else error.PreviousDamaged;
+    };
+    const digest = manifest.requireTreeDigestV2(std.mem.trim(u8, text, " \t\r\n")) catch |err| {
+        if (err != error.LegacyDigest) return damaged(a, why, "its digest is not valid", err);
+        why.* = "an older qpk wrote its digest";
+        return error.PreviousTooOld;
+    };
+    return .{ .read = read, .digest = digest };
+}
+
+/// The one answer to "can `rollback` go back to this slot?" (`.qpk-history/<id>`). It reads every file
+/// of the slot, unless the slot is too old. `a` is an arena.
+pub fn slotFit(a: Allocator, slot: []const u8, why: *[]const u8) Refusal!Target {
+    const known = try recorded(a, slot, why);
+    const store = try child(a, slot, "store");
+    if (!std.ascii.eqlIgnoreCase(known.digest, &try digestOf(a, store, why))) {
+        why.* = "its files changed";
+        return error.PreviousDamaged;
+    }
+    return .{ .read = known.read, .section = try ownSection(a, store, &known.read.lock, why) };
+}
+
+fn printRefused(what: []const u8, why: []const u8) void {
+    std.debug.print("qpk: {f} will not go back to {s}: {s}\n", .{ process_scope.here(&.{.{ .id = .rollback }}), what, why });
+}
+
+/// The first slot that `rollback` can go back to, in the chain that starts at the pointer of `store`.
+/// The slots in `gone` do not count. A broken pointer ends the chain, as a missing one does.
+fn firstFit(a: Allocator, store: []const u8, gone: *const std.StringArrayHashMapUnmanaged(void)) !?[]const u8 {
+    var seen: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var at = store;
+    while (pointer(a, at) catch |err| switch (err) {
+        error.InvalidHistory => null,
+        else => return err,
+    }) |id| {
+        if ((try seen.getOrPut(a, id)).found_existing) return null;
+        const published = isPublished(a, id) catch |err| switch (err) {
+            error.PathEscape => false,
+            else => return err,
+        };
+        if (!published) return null;
+        const slot = try child(a, root, id);
+        if (!gone.contains(id)) {
+            var why: []const u8 = "";
+            if (slotFit(a, slot, &why)) |_| return id else |err| switch (err) {
+                error.OutOfMemory => return err,
+                error.PreviousDamaged, error.PreviousTooOld => printRefused(slot, why),
+            }
+        }
+        at = try child(a, slot, "store");
+    }
+    return null;
+}
+
+/// The digest of the installed store, if `rollback` can go back to it. Null: nothing is installed.
+fn installedDigest(a: Allocator, why: *[]const u8) Refusal!?[64]u8 {
+    const read = try ownLock(a, live, why) orelse return null;
+    _ = try ownSection(a, live, &read.lock, why);
+    return try digestOf(a, live, why);
+}
+
 /// Records in `stage` which generation comes before it. Call this right before `finishTemp` and the
 /// publish that swaps the installed store into the slot. `slot` is still the unfinished folder.
-/// - The installed store is complete: `stage` names the slot, as `finishTemp` will name it.
-/// - It is damaged: `stage` takes over its pointer, so that the older good generations stay reachable.
-/// - Nothing is installed: `stage` has no pointer.
+/// - `rollback` can go back to the installed store: `stage` names the slot, as `finishTemp` will name it.
+/// - It cannot: `stage` names the first older generation that fits.
+/// - There is none: `stage` has no pointer.
 pub fn displaced(gpa: Allocator, io: std.Io, stage: []const u8, slot: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
 
-    const before: ?[]const u8 = if (try fetcher.completeGenerationDigest(a, live)) |digest| blk: {
+    var why: []const u8 = "";
+    const installed = installedDigest(a, &why) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.PreviousDamaged, error.PreviousTooOld => blk: {
+            printRefused("the version that is replaced now", why);
+            break :blk null;
+        },
+    };
+    const before: ?[]const u8 = if (installed) |digest| blk: {
         try activation.writeFileDurable(a, io, try child(a, slot, "digest"), try manifest.formatTreeDigestV2(a, &digest));
         break :blk try activation.finishedName(a, slot);
-    } else head(a) catch |err| switch (err) {
-        // A new install repairs a store whose pointer is broken.
-        error.InvalidHistory, error.PathEscape => null,
-        else => return err,
-    };
-
+    } else try firstFit(a, live, &.empty);
     const path = try child(a, stage, pointer_name);
     if (before) |id| {
         try activation.writeFileDurable(a, io, path, id);
@@ -164,7 +303,8 @@ pub fn next(a: Allocator) !?[:0]u8 {
 }
 
 /// Removes every slot that holds a copy of the weight `name`, so that its disk space becomes free.
-/// Pinned slots stay. The installed store then points to the first slot of its chain that stays.
+/// Pinned slots stay. If the installed store points to one of them, it then points to the first
+/// slot of its chain that stays and that `rollback` can go back to.
 pub fn drop(gpa: Allocator, io: std.Io, name: []const u8) !usize {
     if (!manifest.isSafeName(name)) return error.InvalidName;
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -197,24 +337,15 @@ pub fn drop(gpa: Allocator, io: std.Io, name: []const u8) !usize {
     // Move the pointer first. A crash after that leaves slots that `gc` removes. Only if the new
     // pointer does not fit on the volume, it is written after the removal.
     var late_pointer: ?[]const u8 = null;
-    if (try isInstalled(a)) {
-        const first = try head(a);
-        var stays = first;
-        // A chain has at most one step for each slot, also if it is a circle.
-        var steps = gone.count() + 1;
-        while (stays) |id| : (steps -= 1) {
-            if (!gone.contains(id)) break;
-            const parent = if (steps == 0) null else try pointer(a, try child(a, try child(a, root, id), "store"));
-            stays = if (parent) |p| (if (try isPublished(a, p)) p else null) else null;
-            if (stays == null) break;
-        }
+    const first = if (try isInstalled(a)) try head(a) else null;
+    if (first != null and gone.contains(first.?)) {
         const path = try child(a, live, pointer_name);
-        if (stays) |id| {
-            if (!std.mem.eql(u8, id, first.?)) movePointerFirst(a, io, path, id) catch |err| switch (err) {
+        if (try firstFit(a, live, &gone)) |id| {
+            movePointerFirst(a, io, path, id) catch |err| switch (err) {
                 error.NoSpace => late_pointer = id,
                 else => return err,
             };
-        } else if (first != null) {
+        } else {
             _ = try fsopen.unlinkOptionalAtZ(fsopen.CWD, path, false);
         }
     }
@@ -244,6 +375,7 @@ fn protect(slots: *Slots, start: ?[]const u8) void {
     }
 }
 
+// A slot that is too old for `rollback` stays, because only the user knows if it is still wanted.
 // A slot with unknown metadata or a `<slot>/.pin` marker (outside the hashed
 // `store/` tree so pinning never breaks rollback digests) is always retained.
 // A killed command leaves its unfinished work under another name, and the next command removes
@@ -269,7 +401,20 @@ fn inspect(a: Allocator, path: [:0]const u8) !Slot {
     }
     slot.published = (try kind(a, try child(a, store, lock_name))) == .file;
     // The pointer of an unfinished store can be damaged, and it says nothing.
-    if (slot.published) slot.parent = try pointer(a, store);
+    if (slot.published) {
+        if (pointer(a, store)) |parent| {
+            slot.parent = parent;
+        } else |err| switch (err) {
+            error.InvalidHistory => slot.broken_pointer = true,
+            else => return err,
+        }
+        var why: []const u8 = "";
+        if (recorded(a, path, &why)) |_| {} else |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.PreviousTooOld => slot.too_old = why,
+            error.PreviousDamaged => {},
+        }
+    }
     // Any entry in `<slot>/` other than `store`, `lock`, or `digest` — including
     // `<slot>/.pin` — keeps the slot retained. A killed write of `lock` or `digest` leaves a temp file.
     var dir = try fsopen.openDir(a, fsopen.CWD, path, .{ .source = .project, .max_bytes = 0 });
@@ -284,7 +429,7 @@ fn inspect(a: Allocator, path: [:0]const u8) !Slot {
         } else return slot;
     }
     slot.legacy_store_pin = (try kind(a, try child(a, store, ".pin"))) != null;
-    slot.keep = false;
+    slot.keep = slot.too_old != null;
     return slot;
 }
 
@@ -295,8 +440,8 @@ fn sweepTrashNonFatal(a: Allocator, dir_fd: fsopen.Fd) void {
 }
 
 /// `qpk gc`: removes every slot that neither the installed store nor a kept slot can reach, and
-/// abandoned downloads. If nothing is installed, no pointer says what is still wanted, so all
-/// published slots stay.
+/// abandoned downloads. If nothing is installed, or the pointer in a slot is broken, nobody knows what
+/// is still wanted, so all published slots stay.
 pub fn collect(
     allocator: Allocator,
     io: std.Io,
@@ -388,6 +533,7 @@ fn collectLocked(allocator: Allocator, dry_run: bool) !Report {
 
     var slots: Slots = .empty;
     var published: usize = 0;
+    var keep_published = false;
     {
         var it = try fsopen.iterate(a, dir.fd);
         defer it.deinit();
@@ -397,6 +543,7 @@ fn collectLocked(allocator: Allocator, dry_run: bool) !Report {
             const path = try child(a, root, id);
             const inspected = try inspect(a, path);
             if (inspected.published) published += 1;
+            if (inspected.broken_pointer) keep_published = true;
             try slots.put(a, id, inspected);
         }
     }
@@ -407,10 +554,11 @@ fn collectLocked(allocator: Allocator, dry_run: bool) !Report {
         protect(&slots, try head(a));
     } else if (published > 0) {
         std.debug.print("qpk gc: nothing is installed here, so all {d} older version(s) stay; run {f} first to remove them\n", .{ published, process_scope.here(&.{.{ .id = .install }}) });
-        for (slots.values()) |*slot| {
-            if (slot.published) slot.keep = true;
-        }
+        keep_published = true;
     }
+    if (keep_published) for (slots.values()) |*slot| {
+        if (slot.published) slot.keep = true;
+    };
     var roots = slots.iterator();
     while (roots.next()) |entry| {
         if (entry.value_ptr.keep) protect(&slots, entry.value_ptr.parent);
@@ -422,6 +570,12 @@ fn collectLocked(allocator: Allocator, dry_run: bool) !Report {
             report.kept += 1;
             if (slot.unknown) {
                 std.debug.print("qpk gc: kept {s}: it has no store/, so it may hold your own files; delete it yourself if you do not need it\n", .{slot.path});
+            }
+            if (slot.broken_pointer) {
+                std.debug.print("qpk gc: {s} does not say which version comes before it, so all {d} older version(s) stay; delete it yourself if you do not need it\n", .{ slot.path, published });
+            }
+            if (slot.too_old) |why| {
+                std.debug.print("qpk gc: kept {s}: {s}, so {f} cannot go back to it; delete it yourself if you do not need it\n", .{ slot.path, why, process_scope.here(&.{.{ .id = .rollback }}) });
             }
             continue;
         }
@@ -439,7 +593,89 @@ fn collectLocked(allocator: Allocator, dry_run: bool) !Report {
     return report;
 }
 
-test "error-path: isPublished, head, isInstalled, displaced, discardIfEmpty, next, drop, movePointerFirst, collectLocked" {
+test "install, gc and rollback agree on the slots that are too old or damaged" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const old_cwd = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(old_cwd);
+    const project = try std.fmt.allocPrintSentinel(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path}, 0);
+    defer gpa.free(project);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(project.ptr));
+    defer _ = std.c.chdir(old_cwd.ptr);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const v3 = "version: 3\nresolution: null\npackages: {}\n";
+    const v4 = "version: 4\nsections: {}\n";
+    const Digest = enum { good, v1, missing, wrong };
+    const Want = struct { err: Refusal, why: []const u8 };
+    const Case = struct { id: []const u8, lock: []const u8, digest: Digest, parent: ?[]const u8, want: ?Want };
+    // The installed store has a v4 lock too. Only the last slot of the chain fits.
+    const cases = [_]Case{
+        .{ .id = "qpk-V4LOCK", .lock = v4, .digest = .good, .parent = "qpk-V1HASH", .want = .{ .err = error.PreviousTooOld,.why = "an older qpk wrote its lock" } },
+        .{ .id = "qpk-V1HASH", .lock = v3, .digest = .v1, .parent = "qpk-NOHASH", .want = .{ .err = error.PreviousTooOld,.why = "an older qpk wrote its digest" } },
+        .{ .id = "qpk-NOHASH", .lock = v3, .digest = .missing, .parent = "qpk-CHANGE", .want = .{ .err = error.PreviousTooOld,.why = "an older qpk did not record its digest" } },
+        .{ .id = "qpk-CHANGE", .lock = v3, .digest = .wrong, .parent = "qpk-BROKEN", .want = .{ .err = error.PreviousDamaged,.why = "its files changed" } },
+        .{ .id = "qpk-BROKEN", .lock = "version: 99\n", .digest = .good, .parent = "qpk-FITS01", .want = .{ .err = error.PreviousDamaged,.why = "its .qpk-lock cannot be read (LockfileMalformed)" } },
+        .{ .id = "qpk-FITS01", .lock = v3, .digest = .good, .parent = null, .want = null },
+        .{ .id = "qpk-ORPHAN", .lock = v3, .digest = .wrong, .parent = null, .want = .{ .err = error.PreviousDamaged,.why = "its files changed" } },
+    };
+    for (cases) |case| {
+        const slot = try child(a, root, case.id);
+        const store = try child(a, slot, "store");
+        try cwd.createDirPath(io, store);
+        try cwd.writeFile(io, .{ .sub_path = try child(a, store, lock_name), .data = case.lock });
+        if (case.parent) |parent| try cwd.writeFile(io, .{ .sub_path = try child(a, store, pointer_name), .data = parent });
+        const hex = try fetcher.sha256Path(a, store);
+        const digest: []const u8 = switch (case.digest) {
+            .good => try manifest.formatTreeDigestV2(a, &hex),
+            .v1 => &hex,
+            .wrong => try manifest.formatTreeDigestV2(a, &@as([64]u8, @splat('0'))),
+            .missing => continue,
+        };
+        try cwd.writeFile(io, .{ .sub_path = try child(a, slot, "digest"), .data = digest });
+    }
+    for (cases) |case| {
+        var why: []const u8 = "";
+        const fit = slotFit(a, try child(a, root, case.id), &why);
+        if (case.want) |want| {
+            try std.testing.expectError(want.err, fit);
+            try std.testing.expectEqualStrings(want.why, why);
+        } else _ = try fit;
+    }
+
+    try cwd.createDirPath(io, live);
+    try cwd.createDirPath(io, "stage");
+    try cwd.createDirPath(io, root ++ "/.tmp-SLOT01");
+    try cwd.writeFile(io, .{ .sub_path = live ++ "/" ++ lock_name, .data = v4 });
+    try cwd.writeFile(io, .{ .sub_path = live ++ "/" ++ pointer_name, .data = "qpk-V4LOCK" });
+    try displaced(gpa, io, "stage", root ++ "/.tmp-SLOT01");
+    try std.testing.expectEqualStrings("qpk-FITS01", (try pointer(a, "stage")).?);
+
+    // The pointer now skips the old slots, but gc keeps them with their chain, and removes only the orphan.
+    try cwd.writeFile(io, .{ .sub_path = live ++ "/" ++ pointer_name, .data = "qpk-FITS01" });
+    try std.testing.expectEqual(Report{ .eligible = 1, .kept = 6, .leftovers = 1 }, try collectLocked(gpa, true));
+    // With a broken pointer in any slot, nobody knows what is still wanted.
+    try cwd.writeFile(io, .{ .sub_path = root ++ "/qpk-FITS01/store/" ++ pointer_name, .data = "../outside" });
+    try std.testing.expectEqual(Report{ .kept = 7, .leftovers = 1 }, try collectLocked(gpa, true));
+
+    // A chain that is a circle ends.
+    try cwd.writeFile(io, .{ .sub_path = live ++ "/" ++ pointer_name, .data = "qpk-V4LOCK" });
+    try cwd.writeFile(io, .{ .sub_path = root ++ "/qpk-V4LOCK/store/" ++ pointer_name, .data = "qpk-V4LOCK" });
+    try std.testing.expectEqual(@as(?[]const u8, null), try firstFit(a, live, &.empty));
+
+    var name = "demo".*;
+    var resolved = "path:demo".*;
+    var digest: [64]u8 = @splat('a');
+    const old_pin: manifest.LockEntry = .{ .name = &name, .kind = .lib, .source = .path, .resolved = &resolved, .sha256 = &digest };
+    try std.testing.expect(!pinsFit(&.{old_pin}));
+}
+
+test "error-path: isPublished, head, isInstalled, ownLock, ownSection, digestOf, recorded, slotFit, firstFit, installedDigest, displaced, discardIfEmpty, next, drop, movePointerFirst, collectLocked" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -473,6 +709,12 @@ test "error-path: isPublished, head, isInstalled, displaced, discardIfEmpty, nex
             try dir.writeFile(io_in, .{ .sub_path = root ++ "/qpk-WEIGHT/store/" ++ lock_name, .data = lock });
             try dir.writeFile(io_in, .{ .sub_path = root ++ "/qpk-WEIGHT/store/" ++ pointer_name, .data = "qpk-OLD001" });
             try dir.writeFile(io_in, .{ .sub_path = live ++ "/" ++ pointer_name, .data = "qpk-WEIGHT" });
+            inline for (.{ "/qpk-OLD001", "/qpk-WEIGHT" }) |id| {
+                const hex = try fetcher.sha256Path(std.testing.allocator, root ++ id ++ "/store");
+                const digest = try manifest.formatTreeDigestV2(std.testing.allocator, &hex);
+                defer std.testing.allocator.free(digest);
+                try dir.writeFile(io_in, .{ .sub_path = root ++ id ++ "/digest", .data = digest });
+            }
         }
 
         fn expectPointer(io_in: std.Io, dir: std.Io.Dir, path: []const u8, want: ?[]const u8) !void {
@@ -499,10 +741,10 @@ test "error-path: isPublished, head, isInstalled, displaced, discardIfEmpty, nex
         try cwd.writeFile(io, .{ .sub_path = "stage/" ++ pointer_name, .data = "qpk-SLOT01" });
         try displaced(gpa, io, "stage", Project.unfinished);
         try Project.expectPointer(io, cwd, "stage/" ++ pointer_name, null);
-        // The same with a good pointer: the new store takes it over.
+        // The same with a good pointer: the lock of qpk-WEIGHT does not name "w", so the one before it fits.
         try cwd.writeFile(io, .{ .sub_path = live ++ "/" ++ pointer_name, .data = "qpk-WEIGHT" });
         try displaced(gpa, io, "stage", Project.unfinished);
-        try Project.expectPointer(io, cwd, "stage/" ++ pointer_name, "qpk-WEIGHT");
+        try Project.expectPointer(io, cwd, "stage/" ++ pointer_name, "qpk-OLD001");
         try cwd.deleteTree(io, live);
     }
 
@@ -517,6 +759,17 @@ test "error-path: isPublished, head, isInstalled, displaced, discardIfEmpty, nex
                 try std.testing.expectEqualStrings("qpk-WEIGHT", (try head(arena.allocator())).?);
                 const slot = try next(arena.allocator());
                 try std.testing.expectEqualStrings(root ++ "/qpk-WEIGHT", slot.?);
+
+                const b = arena.allocator();
+                const old_slot = root ++ "/qpk-OLD001";
+                var why: []const u8 = "";
+                const read = (try ownLock(b, old_slot ++ "/store", &why)).?;
+                _ = try ownSection(b, old_slot ++ "/store", &read.lock, &why);
+                const digest = try digestOf(b, old_slot ++ "/store", &why);
+                try std.testing.expectEqualStrings(&digest, (try recorded(b, old_slot, &why)).digest);
+                _ = try slotFit(b, old_slot, &why);
+                try std.testing.expect(try installedDigest(b, &why) != null);
+                try std.testing.expectEqualStrings("qpk-OLD001", (try firstFit(b, live, &.empty)).?);
             }
             try displaced(a, io_in, "stage", Project.unfinished);
             try Project.expectPointer(io_in, dir, "stage/" ++ pointer_name, "qpk-SLOT01");

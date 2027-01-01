@@ -572,6 +572,7 @@ pub fn publishLicenseGate(
                     // an installed dependency while keeping `.quickpack/.qpk-lock` untouched fails
                     // closed in both `qpk publish` and `qpk licenses`.
                     if (!dep_blocked) {
+                        _ = try lock_reader.requirePin(e, process_scope.get());
                         var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, opts.section_key, &rec);
                         defer digest_out.deinit(allocator);
                         switch (digest_out) {

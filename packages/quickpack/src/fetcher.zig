@@ -1841,6 +1841,8 @@ pub fn printNotBuilt(cmd: []const u8, entries: []const manifest.LockEntry, recei
 /// confirming `receipt.prepared_sha256 == lock.prepared_sha256`).
 /// Maps unreadable content to `.unreadable` and special files / depth escapes to
 /// `.wrong_type`, both carrying the package's store-relative path.
+/// A bad pin is an error without a message. For an entry of `quickpack.lock`, call
+/// `lock_reader.requirePin` first.
 pub fn verifyLockedDigest(
     allocator: Allocator,
     pkg: *const store.Dir,
@@ -1848,7 +1850,7 @@ pub fn verifyLockedDigest(
     section: ?[]const u8,
     receipt_opt: ?*const receipt_mod.Receipt,
 ) !DigestOutcome {
-    const expected_prepared = try manifest.validateLockedPin(entry, process_scope.get());
+    const expected_prepared = try manifest.validateLockedPin(entry);
     const not_built = lacksBuild(entry, receipt_opt);
     const expected_tree_hex: []const u8 = if (entry.built) blk_rec: {
         // Built entry in Lock v5: when a matching `.quickpack/.qpk-receipt` entry exists,
@@ -4121,7 +4123,7 @@ pub fn bindEdge(
             });
             return FetchError.UnboundEdge;
         };
-        _ = try manifest.validateLockedPin(mrec.entry, process_scope.get());
+        _ = try lock_reader.requirePin(mrec.entry, process_scope.get());
         const commit_l = try lowerHexAlloc(allocator, mrec.entry.commit.?);
         errdefer allocator.free(commit_l);
         const fetch_r = try allocator.dupe(u8, commit_l);
@@ -4140,7 +4142,7 @@ pub fn bindEdge(
     if (dep.source == .hf or dep.version == null) {
         if (!tiers.update_skip) {
             if (findMatchingRecord(allocator, snapshot, dep, base_id, from)) |mrec| {
-                if (manifest.validateLockedPin(mrec.entry, process_scope.get())) |_| {
+                if (manifest.validateLockedPin(mrec.entry)) |_| {
                     if (mrec.entry.commit) |c| {
                         const commit_l = try lowerHexAlloc(allocator, c);
                         errdefer allocator.free(commit_l);
@@ -4211,7 +4213,7 @@ pub fn bindEdge(
 
     const valid_mrec: ?MatchedRecord = if (!tiers.update_skip) blk_mr: {
         const mr = findMatchingRecord(allocator, snapshot, dep, base_id, from) orelse break :blk_mr null;
-        _ = manifest.validateLockedPin(mr.entry, process_scope.get()) catch break :blk_mr null;
+        _ = manifest.validateLockedPin(mr.entry) catch break :blk_mr null;
         if (mr.entry.commit == null or mr.edge.tag == null) break :blk_mr null;
         break :blk_mr mr;
     } else null;
@@ -4993,7 +4995,7 @@ fn validatePublishSection(
         .entries = borrowedEntryList(entries),
     };
     for (entries) |*entry| {
-        _ = manifest.validateLockedPin(entry, process_scope.get()) catch return FetchError.UnpinnedDependency;
+        _ = lock_reader.requirePin(entry, process_scope.get()) catch return FetchError.UnpinnedDependency;
     }
     for (m.deps.items) |*dep| {
         const entry_opt = view.findEntry(dep.name);
@@ -8637,7 +8639,7 @@ const GraphResolver = struct {
         errdefer if (!node_transferred) node.deinit(a);
         try node.appendRequirement(a, requester_from, want);
 
-        const display_hex = if (manifest.parseTreeDigest(lock_ent.sha256, process_scope.get())) |td| td.hex else |_| lock_ent.sha256;
+        const display_hex = if (manifest.parseTreeDigest(lock_ent.sha256)) |td| td.hex else |_| lock_ent.sha256;
         if (self.options.look_only) {
             // Nothing is installed.
         } else if (bound.tag) |t| {
@@ -10425,6 +10427,7 @@ fn liveStoreMatchesTargetSection(
             .ok => |*d| d,
             .missing, .wrong_type, .unreadable => return false,
         };
+        _ = try lock_reader.requirePin(e, process_scope.get());
         var digest_out = try verifyLockedDigest(a, pkg, e, null, &rec);
         defer digest_out.deinit(a);
         switch (digest_out) {
@@ -10515,7 +10518,7 @@ pub const SectionCheck = struct {
     report_extra: bool = true,
     /// Also compare the flat runtime libraries.
     libraries: bool = false,
-    /// Print each failure as `<cmd>: FAIL ...`.
+    /// Print each failure as `<cmd>: FAIL ...`. Only for entries of `quickpack.lock`.
     cmd: ?[]const u8 = null,
     /// The key of the section, for messages.
     section: ?[]const u8 = null,
@@ -10608,6 +10611,7 @@ pub fn verifySection(
             return err;
         };
         if (@TypeOf(visitor) != void) try visitor.beforeDigest(st, e, pkg);
+        if (check.cmd != null) _ = try lock_reader.requirePin(e, process_scope.get());
         var digest_out = try verifyLockedDigest(a, pkg, e, check.section, &rec);
         defer digest_out.deinit(a);
         switch (digest_out) {
@@ -10677,14 +10681,14 @@ fn verifyPackagePayload(a: Allocator, _: std.Io, live_dir: []const u8, payload: 
     _ = try installedSection(a, live_dir, &lf, true);
 }
 
-const InstalledSection = struct {
+pub const InstalledSection = struct {
     entries: []const manifest.LockEntry,
     /// Null for a legacy lock, which has no sections.
     key: ?[]const u8,
 };
 
 /// The section of `lf` that describes the files in `store_root`. A store holds one section (#953 R2).
-fn installedSection(a: Allocator, store_root: []const u8, lf: *const manifest.Lockfile, report: bool) !InstalledSection {
+pub fn installedSection(a: Allocator, store_root: []const u8, lf: *const manifest.Lockfile, report: bool) !InstalledSection {
     if (lf.isLegacy()) {
         try verifySection(a, store_root, lf.entries.items, backend_catalog.osNameFromTag(builtin.os.tag), .{ .report_extra = report, .libraries = true }, {});
         return .{ .entries = lf.entries.items, .key = null };
@@ -10702,46 +10706,6 @@ fn installedSection(a: Allocator, store_root: []const u8, lf: *const manifest.Lo
         std.debug.print("qpk: the files in {s} do not match any section of their lock\n", .{store_root});
     }
     return error.HashMismatch;
-}
-
-/// The digest of the store at `store_root`, or null if it is not a complete generation, that is, if
-/// it has no lock of its own or the lock does not describe the files. `history.zig` keeps only
-/// complete generations reachable. `a` is an arena.
-pub fn completeGenerationDigest(a: Allocator, store_root: []const u8) !?[64]u8 {
-    const lf = blk: {
-        var dir = fsopen.openDir(a, fsopen.CWD, store_root, .{ .source = .project, .max_bytes = 0 }) catch |err| switch (err) {
-            fsopen.Error.OutOfMemory => return error.OutOfMemory,
-            else => return null,
-        };
-        defer dir.close();
-        const read = lock_reader.read(a, dir.fd, ".qpk-lock", ".qpk-lock", .{
-            .command = "",
-            .scope = process_scope.get(),
-            .missing = .empty,
-            .legacy_v1 = .allow,
-            .v4 = .allow,
-        }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                printDamaged(store_root, err);
-                return null;
-            },
-        };
-        if (!read.wasPresent()) return null;
-        break :blk read.lock;
-    };
-    _ = installedSection(a, store_root, &lf, false) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            printDamaged(store_root, err);
-            return null;
-        },
-    };
-    return hashPriorLiveStoreOptional(a, store_root);
-}
-
-fn printDamaged(store_root: []const u8, err: anyerror) void {
-    std.debug.print("qpk: the files in {s} do not match their lock ({s}), so {f} will not go back to them\n", .{ store_root, @errorName(err), process_scope.here(&.{.{ .id = .rollback }}) });
 }
 
 // The lock inside the directory is authoritative during publication. The
@@ -10771,14 +10735,21 @@ pub fn reconcileUserScopeFromLiveStore(
         return true;
     }
 
-    var live_read = try lock_reader.read(a, opened_live.ok.fd, ".qpk-lock", store.STORE_LOCK_DISPLAY_PATH, .{
-        .command = "recover",
+    var live_read = lock_reader.read(a, opened_live.ok.fd, ".qpk-lock", store.STORE_LOCK_DISPLAY_PATH, .{
+        .command = "",
         .scope = process_scope.get(),
         .missing = .empty,
         .legacy_v1 = .allow,
         .v4 = .allow,
         .earlier_v4 = .rewrite,
-    });
+    }) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        // `quickpack.lock` is not the problem, so the error is not one of that file.
+        std.debug.print("qpk: cannot read {s} ({s}), so the command links cannot be checked; run {f}\n", .{
+            store.STORE_LOCK_DISPLAY_PATH, @errorName(err), process_scope.here(&.{ .{ .id = .clean }, .{ .id = .install } }),
+        });
+        return error.ModifiedInstallation;
+    };
     defer live_read.deinit(a);
     if (!live_read.wasPresent()) {
         _ = try bin_links.reconcileGlobalBins(a, io, home_env, gdir, &.{});
@@ -11802,16 +11773,6 @@ fn lookForTakenNames(
     try deleteRelTreeFsopen(allocator, dir);
 }
 
-/// Hashes the prior live store for rollback history. Returns `null` when the prior live
-/// store itself is unreadable or contains special files so a clean-walk install can replace
-/// a corrupt store without recording a broken rollback target.
-fn hashPriorLiveStoreOptional(allocator: Allocator, live_path: []const u8) Allocator.Error!?[64]u8 {
-    return sha256Path(allocator, live_path) catch |err| switch (err) {
-        FetchError.OutOfMemory => return error.OutOfMemory,
-        else => null,
-    };
-}
-
 pub fn installTransactionalWithGen(
     allocator: Allocator,
     io: std.Io,
@@ -11891,7 +11852,7 @@ pub fn installTransactional(
     try checkpoint("enospc:stage");
     // Unfinished until `finishTemp` gives it the name of a slot, just before the publish.
     var slot = try gen.makeTemp(a);
-    var stage = try childPath(a, slot, "store");
+    const stage = try childPath(a, slot, "store");
     var retain = false;
     defer {
         if (!retain) gen.discardTemp(a, slot);
@@ -12408,43 +12369,19 @@ pub fn installTransactional(
         return count;
     }
 
-    try activation.writeFileDurable(a, io, try childPath(a, stage, store.LOCK_NAME), lock);
-    // Recovery puts these bytes back if the new generation turns out to be broken.
-    if (old) |bytes| try activation.writeFileDurable(a, io, try childPath(a, slot, "lock"), bytes);
-    try history_mod.displaced(allocator, io, stage, slot);
-    try checkpoint("crash:slot-written");
-    slot = try gen.finishTemp(a, slot);
-    stage = try childPath(a, slot, "store");
-    const prior_lock_path: ?[]const u8 = if (old != null) try childPath(a, slot, "lock") else null;
-
-    const bin_links = @import("bin_links.zig");
+    // Frozen CI only publishes the verified store. Preserve the existing
+    // lock bytes, metadata and inode, even for a cold installation.
+    const keep_lock = options.expected_fingerprint != null;
+    if (keep_lock and !std.mem.eql(u8, old orelse return error.MissingLock, lock)) return error.FrozenResolutionMismatch;
     const active_entries: []const manifest.LockEntry = if (lf.sectionFor(triple)) |sec|
         sec.entries.items
     else
         &.{};
-    const root_bin_targets = try bin_links.extractRootEntriesAlloc(a, active_entries);
-
-    const lock_change: activation.Generation.LockChange = if (options.expected_fingerprint != null) blk: {
-        // Frozen CI only publishes the verified store. Preserve the existing
-        // lock bytes, metadata and inode, even for a cold installation.
-        if (!std.mem.eql(u8, old orelse return error.MissingLock, lock)) return error.FrozenResolutionMismatch;
-        break :blk .{ .keep = lock };
-    } else .{ .replace = .{ .bytes = lock, .prior_payload_path = prior_lock_path } };
-
-    _ = try publishGeneration(
-        allocator,
-        io,
-        gen,
-        stage,
-        lock_change,
-        pkgPublishHooks(),
-        options.home_env,
-        options.explicit_global_dir,
-        root_bin_targets,
-        options.no_modify_path,
-        &retain,
-    );
-    try afterCommit(discardUnusedSlot(allocator, slot), "could not remove an unused history folder", process_scope.here(&.{.{ .id = .gc }}));
+    try publishStage(a, io, gen, &slot, &retain, lock, old, keep_lock, active_entries, .{
+        .home_env = options.home_env,
+        .explicit_global_dir = options.explicit_global_dir,
+        .no_modify_path = options.no_modify_path,
+    });
 
     // Release `LOCK_SH` before opportunistic `LOCK_EX | LOCK_NB` store refresh / staging sweep.
     if (gs_opt) |*gs| {
@@ -12483,6 +12420,128 @@ pub fn installTransactional(
         lock_reader.printEarlierV4RewriteNotice(&old_read.lock, section_key, process_scope.get());
     }
     return count;
+}
+
+pub const LinkOptions = struct {
+    home_env: home_env_mod.HomeEnv,
+    explicit_global_dir: ?[]const u8,
+    no_modify_path: bool,
+};
+
+/// Makes the finished files in `<slot>/store` the installed version, with `lock` inside. `old` is
+/// `quickpack.lock` as it is now; `keep_lock` leaves that file as it is. `slot` comes from
+/// `gen.makeTemp` and gets its final name here. The caller discards it, unless `retain` is set. `a` is an arena.
+fn publishStage(
+    a: Allocator,
+    io: std.Io,
+    gen: *activation.Generation,
+    slot: *[:0]u8,
+    retain: *bool,
+    lock: []const u8,
+    old: ?[]const u8,
+    keep_lock: bool,
+    entries: []const manifest.LockEntry,
+    links: LinkOptions,
+) !void {
+    const unfinished = try childPath(a, slot.*, "store");
+    try activation.writeFileDurable(a, io, try childPath(a, unfinished, store.LOCK_NAME), lock);
+    // Recovery puts these bytes back if the new generation turns out to be broken.
+    if (old) |bytes| try activation.writeFileDurable(a, io, try childPath(a, slot.*, "lock"), bytes);
+    try history_mod.displaced(a, io, unfinished, slot.*);
+    try checkpoint("crash:slot-written");
+    slot.* = try gen.finishTemp(a, slot.*);
+    _ = try publishGeneration(
+        a,
+        io,
+        gen,
+        try childPath(a, slot.*, "store"),
+        if (keep_lock) .{ .keep = lock } else .{ .replace = .{
+            .bytes = lock,
+            .prior_payload_path = if (old != null) try childPath(a, slot.*, "lock") else null,
+        } },
+        pkgPublishHooks(),
+        links.home_env,
+        links.explicit_global_dir,
+        try @import("bin_links.zig").extractRootEntriesAlloc(a, entries),
+        links.no_modify_path,
+        retain,
+    );
+    try afterCommit(discardUnusedSlot(a, slot.*), "could not remove an unused history folder", process_scope.here(&.{.{ .id = .gc }}));
+}
+
+/// For an install that finds every file of `sec` in place: if the lock inside the installed store does not
+/// have `sec`, publishes the same files again with the present `quickpack.lock` inside.
+pub fn refreshStoreLock(gpa: Allocator, io: std.Io, gen: *activation.Generation, sec: *const manifest.LockSection, links: LinkOptions) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var opened = try store.Store.openOptional(a, ".", .live);
+    defer opened.deinit(a);
+    if (opened == .missing) return;
+    if (try @import("resolution.zig").isInstalled(a, fsopen.CWD, sec)) return;
+    const lock = try gen.lock() orelse return error.MissingLock;
+
+    var slot = try gen.makeTemp(a);
+    var retain = false;
+    defer if (!retain) gen.discardTemp(a, slot);
+    const stage = try childPath(a, slot, "store");
+    try cloneStoreToStage(a, io, stage, null);
+    try dropLeftoversAtTop(a, stage);
+    try verifySection(a, stage, sec.entries.items, sec.os, .{ .top_level = .refuse, .libraries = true, .cmd = "qpk install", .section = sec.key }, {});
+    try publishStage(a, io, gen, &slot, &retain, lock, lock, true, sec.entries.items, links);
+    std.debug.print("qpk: {s} was older than {s}, so it was written again\n", .{ store.STORE_LOCK_DISPLAY_PATH, manifest.LOCK_FILE });
+}
+
+test "error-path: publishStage, refreshStoreLock" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const old_cwd = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(old_cwd);
+    const project = try std.fmt.allocPrintSentinel(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path}, 0);
+    defer gpa.free(project);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(project.ptr));
+    defer _ = std.c.chdir(old_cwd.ptr);
+
+    var lf = manifest.Lockfile.init(gpa);
+    defer lf.deinit();
+    try lf.upsertSection(try manifest.LockSection.initCopy(gpa, "cpu/linux/x86_64", "cpu", "linux", "x86_64"));
+    const lock = try lf.serialize(gpa);
+    defer gpa.free(lock);
+
+    const runs = try @import("qsgate").run(struct {
+        const links: LinkOptions = .{ .home_env = .{}, .explicit_global_dir = null, .no_modify_path = true };
+
+        fn expectLock(h: std.Io, want: []const u8) !void {
+            const got = try std.Io.Dir.cwd().readFileAlloc(h, store.STORE_LOCK_DISPLAY_PATH, std.testing.allocator, .limited(4096));
+            defer std.testing.allocator.free(got);
+            try std.testing.expectEqualStrings(want, got);
+        }
+
+        fn body(a: Allocator, h: std.Io, sec: *const manifest.LockSection, text: []const u8) !void {
+            const cwd = std.Io.Dir.cwd();
+            try cwd.deleteTree(h, ".quickpack");
+            try cwd.deleteTree(h, history);
+            try cwd.createDirPath(h, ".quickpack");
+            try cwd.writeFile(h, .{ .sub_path = store.STORE_LOCK_DISPLAY_PATH, .data = "version: 4\nsections: {}\n" });
+            try cwd.writeFile(h, .{ .sub_path = manifest.LOCK_FILE, .data = text });
+            var gen = try openGenerationWrite(a, h, .{}, null);
+            defer gen.deinit();
+            try refreshStoreLock(a, h, &gen, sec, links);
+            try expectLock(h, text);
+
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            var slot = try gen.makeTemp(arena.allocator());
+            var retain = false;
+            defer if (!retain) gen.discardTemp(arena.allocator(), slot);
+            try cwd.createDirPath(h, try childPath(arena.allocator(), slot, "store"));
+            try publishStage(arena.allocator(), h, &gen, &slot, &retain, text, text, true, &.{}, links);
+            try expectLock(h, text);
+        }
+    }.body, .{ io, &lf.sections.items[0], lock });
+    try std.testing.expect(runs >= 2);
 }
 
 /// Boundary for a step after a committed change (#1809): the change stands, so every error of the
@@ -12545,24 +12604,16 @@ pub fn rollback(
     defer gen.deinit();
     const slot = try history_mod.next(a) orelse return error.NoPreviousInstallation;
     const stage = try childPath(a, slot, "store");
-    var slot_dir = try fsopen.openDir(a, fsopen.CWD, slot, .{ .source = .project, .max_bytes = 0 });
-    defer slot_dir.close();
-    const digest = try fsopen.readAlloc(a, slot_dir.fd, "digest", .{
-        .source = .walk,
-        .max_bytes = manifest.lock_max_bytes,
-    });
-    const expected_hex = try manifest.requireTreeDigestV2(std.mem.trim(u8, digest, " \t\r\n"), slot, process_scope.get());
-    const actual = try sha256Path(allocator, stage);
-    if (!std.ascii.eqlIgnoreCase(expected_hex, &actual)) return error.HashMismatch;
-
+    // The slot can have changed since an install pointed to it, and a restored store still has its old pointer.
+    var why: []const u8 = "";
+    var target = history_mod.slotFit(a, slot, &why) catch |err| {
+        if (err != error.OutOfMemory) std.debug.print("qpk rollback: cannot go back to {s}: {s}\n", .{ slot, why });
+        return err;
+    };
     // The lock inside the store describes its files. `quickpack.lock` can be newer than the store
     // that it replaced, for example after `qpk lock` or `git pull` (#1801).
-    var stage_dir = try fsopen.openDir(a, fsopen.CWD, stage, .{ .source = .project, .max_bytes = 0 });
-    defer stage_dir.close();
-    var restored = try lock_reader.read(a, stage_dir.fd, ".qpk-lock", try childPath(a, stage, ".qpk-lock"), lock_reader.policyFor(.rollback, process_scope.get()));
-    defer restored.deinit(a);
-    if (!restored.wasPresent()) return error.NoPreviousInstallation;
-    const section = try installedSection(a, stage, &restored.lock, true);
+    const restored = &target.read;
+    const section = target.section;
 
     // Recovery puts the present lock back if the crash leaves a broken generation. The slot's own
     // `lock` file is free for that: the swap does not move it.
@@ -12821,7 +12872,7 @@ test "#953 R1/R2: recovery (openGeneration) and rollback enforce section-exact s
     try rollback(a, io, .{}, null);
 
     // 2. Rollback to a zero-entry history slot whose store holds a planted package MUST fail
-    //    with error.HashMismatch (even when slot/digest matches the forged store; kills M1).
+    //    with error.PreviousDamaged (even when slot/digest matches the forged store; kills M1).
     try tmp.dir.createDirPath(io, ".qpk-history/qpk-000002/store/libs/pkg_a");
     try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000002/store/libs/pkg_a/f.txt", .data = "ok\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000002/store/.qpk-lock", .data = empty_lock_bytes });
@@ -12831,10 +12882,10 @@ test "#953 R1/R2: recovery (openGeneration) and rollback enforce section-exact s
     try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000002/lock", .data = empty_lock_bytes });
     try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000002/digest", .data = forged_empty_digest });
     try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/.qpk-previous", .data = "qpk-000002" });
-    try std.testing.expectError(error.HashMismatch, rollback(a, io, .{}, null));
+    try std.testing.expectError(error.PreviousDamaged, rollback(a, io, .{}, null));
 
     // 3. Rollback to an earlier-v4 history slot (gpu_family / '+' section key) MUST refuse
-    //    with error.LockFromEarlierQpk (R1 owner ruling a; kills M2).
+    //    with error.PreviousTooOld (R1 owner ruling a; kills M2).
     const earlier_v4_lock =
         \\version: 4
         \\sections:
@@ -12854,10 +12905,10 @@ test "#953 R1/R2: recovery (openGeneration) and rollback enforce section-exact s
     try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000003/lock", .data = earlier_v4_lock });
     try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000003/digest", .data = old_v4_digest });
     try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/.qpk-previous", .data = "qpk-000003" });
-    try std.testing.expectError(error.LockFromEarlierQpk, rollback(a, io, .{}, null));
+    try std.testing.expectError(error.PreviousTooOld, rollback(a, io, .{}, null));
 
     // 3b. Rollback to a non-empty section whose store also carries a planted extra package MUST
-    //     fail closed with error.HashMismatch (even when slot/digest matches).
+    //     fail closed with error.PreviousDamaged (even when slot/digest matches).
     try tmp.dir.createDirPath(io, ".qpk-history/qpk-000004/store/libs/pkg_a");
     try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000004/store/libs/pkg_a/f.txt", .data = "ok\n" });
     try tmp.dir.createDirPath(io, ".qpk-history/qpk-000004/store/libs/extra_pkg");
@@ -12869,7 +12920,7 @@ test "#953 R1/R2: recovery (openGeneration) and rollback enforce section-exact s
     try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000004/lock", .data = pkg_lock_bytes });
     try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-000004/digest", .data = extra_stage_digest });
     try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/.qpk-previous", .data = "qpk-000004" });
-    try std.testing.expectError(error.HashMismatch, rollback(a, io, .{}, null));
+    try std.testing.expectError(error.PreviousDamaged, rollback(a, io, .{}, null));
 
     // 4. Recovery entry point (`openGeneration`) on a real interrupted publish exchange:
     //    (a) empty store + zero-entry lock commits cleanly;
@@ -15256,7 +15307,7 @@ test "error-path: lookForTakenNames" {
     try std.testing.expect(statKindNoFollow(gpa, dir) == null);
 }
 
-test "error-path: hasPermit, completeGenerationDigest, reportOtherSections, detachWeight, pruneWeight, cloneStoreToStage, collectInstalledModelSlotNames, findRequiredWeightOwnerInModels, resolveDeclaredWeightForInstall" {
+test "error-path: hasPermit, reportOtherSections, detachWeight, pruneWeight, cloneStoreToStage, collectInstalledModelSlotNames, findRequiredWeightOwnerInModels, resolveDeclaredWeightForInstall" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -15283,25 +15334,18 @@ test "error-path: hasPermit, completeGenerationDigest, reportOtherSections, deta
     defer lf.deinit();
     const triple: manifest.TargetTriple = .{ .backend = "cpu", .os = "macos", .arch = "arm64" };
 
-    // A complete generation without packages.
     var old_lf = manifest.Lockfile.init(gpa);
     defer old_lf.deinit();
     try old_lf.upsertSection(try manifest.LockSection.initCopy(gpa, "cpu/macos/arm64", "cpu", "macos", "arm64"));
     const old_bytes = try old_lf.serialize(gpa);
     defer gpa.free(old_bytes);
-    try tmp.dir.createDirPath(io, "generation");
-    try tmp.dir.writeFile(io, .{ .sub_path = "generation/.qpk-lock", .data = old_bytes });
-    const gen_rel = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/generation", .{&tmp.sub_path});
-    defer gpa.free(gen_rel);
 
     const runs = try qsgate.run(struct {
-        fn runCheck(a: Allocator, io_in: std.Io, man: *const manifest.Manifest, lock: *const manifest.Lockfile, tr: manifest.TargetTriple, stg: []const u8, gen: []const u8, old_lock: []const u8) !void {
+        fn runCheck(a: Allocator, io_in: std.Io, man: *const manifest.Manifest, lock: *const manifest.Lockfile, tr: manifest.TargetTriple, stg: []const u8, old_lock: []const u8) !void {
             _ = try history_mod.drop(a, io_in, "nonexistent-weight");
             {
                 var arena = std.heap.ArenaAllocator.init(a);
                 defer arena.deinit();
-                try std.testing.expect(try completeGenerationDigest(arena.allocator(), stg) == null);
-                try std.testing.expect(try completeGenerationDigest(arena.allocator(), gen) != null);
                 try reportOtherSections(arena.allocator(), old_lock, lock, null);
                 try std.testing.expect(!try hasPermit(arena.allocator(), .{ .quickpack_home = "/nonexistent-qpk-home" }, @splat('a')));
             }
@@ -15322,7 +15366,7 @@ test "error-path: hasPermit, completeGenerationDigest, reportOtherSections, deta
             var rw = try resolveDeclaredWeightForInstall(a, io_in, man, lock, tr, "w1");
             rw.deinit(a);
         }
-    }.runCheck, .{ io, &m, &lf, triple, stage_rel, gen_rel, old_bytes });
+    }.runCheck, .{ io, &m, &lf, triple, stage_rel, old_bytes });
     try std.testing.expect(runs >= 2);
 }
 

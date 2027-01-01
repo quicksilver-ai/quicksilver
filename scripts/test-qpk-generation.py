@@ -179,6 +179,85 @@ def rollback_past_damaged_files(p: Project) -> None:
     assert p.file("a", "data").read_text() == "v1\n", "rollback did not go to the last good files"
 
 
+def previous_slot(p: Project, store: Path | None = None) -> Path:
+    """The folder that the pointer of `store`, or of the installed store, names."""
+    return p.dir / ".qpk-history" / ((store or p.dir / ".quickpack") / ".qpk-previous").read_text()
+
+
+def rollback_past_a_version_of_an_older_qpk(p: Project) -> None:
+    pkg = p.depend("a")
+    p.ok("install")
+    (pkg / "data").write_text("v2\n")
+    p.ok("update")
+    (p.dir / ".quickpack/.qpk-lock").write_text("version: 4\nsections: {}\n")
+    (pkg / "data").write_text("v3\n")
+    r = p.run("update")
+    assert r.returncode == 0 and "an older qpk wrote its lock" in r.stderr, r.stderr
+    r = p.run("gc")
+    assert r.returncode == 0 and r.stderr.count("qpk gc: kept") == 1, r.stderr
+    p.ok("rollback")
+    assert p.file("a", "data").read_text() == "v1\n", "rollback did not go to the last version that fits"
+
+
+def rollback_names_a_changed_version(p: Project) -> None:
+    pkg = p.depend("a")
+    p.ok("install")
+    (pkg / "data").write_text("v2\n")
+    p.ok("update")
+    slot = previous_slot(p)
+    (slot / "store/.DS_Store").write_text("x")
+    r = p.run("rollback")
+    assert r.returncode != 0 and "error: PreviousDamaged" in r.stderr, r.stderr
+    assert f"{slot.name}: its files changed" in r.stderr and "qpk lock" not in r.stderr, r.stderr
+    assert p.file("a", "data").read_text() == "v2\n", "a refused rollback changed the installed files"
+
+
+def uninstall_weight_points_to_a_version_that_fits(p: Project) -> None:
+    pkg = p.depend("a")
+    p.depend("w", kind="weights")
+    p.ok("install")
+    (pkg / "data").write_text("v2\n")
+    p.ok("update")
+    changed = p.dir / ".quickpack/.qpk-lock"
+    second = changed.read_bytes()
+    p.ok("install", "--weight", "w")
+    slot = previous_slot(p)
+    assert (slot / "store/.qpk-lock").read_bytes() == second, "the pointer does not name the second version"
+    (slot / "store/.DS_Store").write_text("x")
+    p.ok("uninstall", "--weight", "w")
+    p.ok("rollback")
+    assert p.file("a", "data").read_text() == "v1\n", "rollback did not go to the last version that fits"
+
+
+def uninstall_weight_with_a_broken_pointer(p: Project) -> None:
+    p.depend("a")
+    p.depend("w", kind="weights")
+    p.ok("install")
+    p.ok("install", "--weight", "w")
+    p.ok("add", f"path:{p.package('b')}")
+    (previous_slot(p) / "store/.qpk-previous").write_text("../outside")
+    p.ok("uninstall", "--weight", "w")
+    assert not list(p.dir.glob(".qpk-history/*/store/weights/w")), "an older version with the weight is still there"
+    r = p.run("rollback")
+    assert r.returncode != 0 and "NoPreviousInstallation" in r.stderr, r.stderr
+
+
+def frozen_install_renews_the_lock_in_the_store(p: Project) -> None:
+    p.depend("a")
+    p.ok("install")
+    lock, copy = p.dir / "quickpack.lock", p.dir / ".quickpack/.qpk-lock"
+    before, inode = lock.read_bytes(), lock.stat().st_ino
+    for option in ("--frozen", "--offline"):
+        copy.write_text("version: 4\nsections: {}\n")
+        p.ok("install", option)
+        assert copy.read_bytes() == before, f"{option} left an old lock in .quickpack"
+        assert (lock.read_bytes(), lock.stat().st_ino) == (before, inode), f"{option} wrote quickpack.lock"
+        installed = (p.dir / ".quickpack").stat().st_ino
+        p.ok("install", option)
+        assert (p.dir / ".quickpack").stat().st_ino == installed, f"{option} published a store that was good"
+        p.ok("verify")
+
+
 def missing_older_version(p: Project) -> None:
     """Older versions of qpk left a pointer to a folder that is gone."""
     p.depend("a")
@@ -1562,6 +1641,11 @@ CASES = (
     gc_after_clean,
     rollback_after_lock,
     rollback_past_damaged_files,
+    rollback_past_a_version_of_an_older_qpk,
+    rollback_names_a_changed_version,
+    uninstall_weight_points_to_a_version_that_fits,
+    uninstall_weight_with_a_broken_pointer,
+    frozen_install_renews_the_lock_in_the_store,
     missing_older_version,
     pinned_weight_stays,
     second_uninstall_frees_the_weight,

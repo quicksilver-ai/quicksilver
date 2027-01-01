@@ -27,7 +27,7 @@ Verifies:
   9. `qpk store path` and `qpk store gc [--dry-run] [--all]` sweep orphan `.staging/` dirs,
      retain entries referenced by CWD + `$QUICKPACK_HOME/global/`, and remove everything on `--all`.
  10. Lockfile v4 -> v5 policy matrix:
-     - `verify`, `install --frozen`, `run`, `rollback` refuse v4 with migration hint;
+     - `verify`, `install --frozen`, `run` refuse v4 with migration hint, and no rollback leads to it;
      - `list`, `tree` allow v4;
      - `lock` and `install` rewrite v4 -> v5 and print a one-line migration notice.
  11. Concurrent `qpk install` + `qpk store gc` under `flock` complete cleanly with zero
@@ -624,8 +624,12 @@ def main() -> int:
         assert "\nversion: 5\n" in v5_mig
         # The v4 lock had a built package, so the section keeps builds (#1801).
         assert "\n    build_mode: build\n" in v5_mig and "\n        built: true\n" in v5_mig, v5_mig
-        run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_v4, env)
+        r_new = run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_v4, env)
+        assert "will not go back to the version that is replaced now: an older qpk wrote its lock" in r_new.stderr, r_new.stderr
         run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_v4, env)
+        # The v4 installation was the only older one.
+        r_back = run_qpk(qpk, ["rollback"], proj_v4, env, check=False)
+        assert r_back.returncode != 0 and "NoPreviousInstallation" in r_back.stderr, r_back.stderr
         print("PASS 10: Lockfile v4 -> v5 refusal, read-only allow, and rewrite migration notice")
 
         # ── 11. Concurrent `qpk install` + `qpk store gc` under flock ──

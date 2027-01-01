@@ -331,7 +331,7 @@ Some packages of Quicksilver have a short name, for example `qsrv` in `qpk insta
 
 ### Go back
 
-`qpk rollback` restores `.quickpack/` and `quickpack.lock` from before the last change. It does not restore `quickpack.yaml`. If you had also changed that file, restore it yourself before the rollback, for example from Git. Otherwise the lock does not fit it: `qpk verify`, `qpk run` and `qpk install --frozen` stop with `IncompleteResolution` until the next `qpk install`, and that install can undo the rollback. If you restore the file after the rollback, run `qpk install` once.
+`qpk rollback` restores `.quickpack/` and `quickpack.lock` from before the last change. It passes over a version that is damaged or too old; the install that replaced it names it. It does not restore `quickpack.yaml`. If you had also changed that file, restore it yourself before the rollback, for example from Git. Otherwise the lock does not fit it: `qpk verify`, `qpk run` and `qpk install --frozen` stop with `IncompleteResolution` until the next `qpk install`, and that install can undo the rollback. If you restore the file after the rollback, run `qpk install` once.
 
 ### Shared store
 

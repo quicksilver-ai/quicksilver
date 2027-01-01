@@ -1144,6 +1144,11 @@ fn runInstallWithGen(
                     const live = manifest.STORE_DIR;
                     try fetcher.refuseExtraPackages(allocator, live, fm.section, "qpk install");
                     try fetcher.runtimeLibrariesForSectionCmd(allocator, live, fm.section, "qpk install");
+                    try fetcher.refreshStoreLock(allocator, io, gen, fm.section, .{
+                        .home_env = ctx.cli_env.homeEnv(),
+                        .explicit_global_dir = ctx.global_dir,
+                        .no_modify_path = opts.no_modify_path,
+                    });
                     std.debug.print("qpk: verified {d} locked packages from local store\n", .{fm.section.entries.items.len});
                     return;
                 }
@@ -2090,7 +2095,7 @@ const VerifyCommand = struct {
         const resolution = @import("resolution.zig");
         const allocator = self.ctx.gpa;
         const e = found.entry;
-        const expected_hex = try manifest.validateLockedPin(e, process_scope.get());
+        const expected_hex = try manifest.validateLockedPin(e);
         if (found.not_built) {
             std.debug.print("qpk verify: FAIL {s} is not built; run {f}\n", .{ e.name, process_scope.here(&.{.{ .id = .install }}) });
             return error.NotBuilt;
@@ -2239,6 +2244,7 @@ fn verifyEntryDigest(
     pkg: *const store.Dir,
     rec_opt: ?*const receipt_mod.Receipt,
 ) !void {
+    _ = try lock_reader.requirePin(e, process_scope.get());
     var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, section_key, rec_opt);
     defer digest_out.deinit(allocator);
     switch (digest_out) {
@@ -4346,6 +4352,7 @@ fn scanLockedEntries(
                 continue;
             },
         };
+        _ = try lock_reader.requirePin(le, process_scope.get());
         var digest_out = try fetcher.verifyLockedDigest(gpa, pkg, le, section_key, &rec);
         defer digest_out.deinit(gpa);
         switch (digest_out) {

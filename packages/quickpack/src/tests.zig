@@ -1777,7 +1777,7 @@ test "quickpack.transitive: 3-package DAG, diamond match, diamond conflict, 2-no
     const pkg_b_path = try std.fmt.allocPrint(alloc, "{s}/libs/pkg_b", .{store1});
     defer alloc.free(pkg_b_path);
     const got_b_sha = try fetcher.sha256Path(alloc, pkg_b_path);
-    try std.testing.expectEqualStrings(try manifest.requireTreeDigestV2(le_b.sha256, le_b.name, null), &got_b_sha);
+    try std.testing.expectEqualStrings(try manifest.requireTreeDigestV2(le_b.sha256), &got_b_sha);
 
     // Deterministic YAML v4 lockfile round-trip with `edges`.
     const lock_yaml1 = try lf1.serialize(alloc);
@@ -2183,7 +2183,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
 
     // Verify lockfile `adapter:` round-trip and bit-for-bit SHA-256 verification.
     const got_rust_sha = try fetcher.hashTreeFd(alloc, pkg_rust.fd);
-    try std.testing.expectEqualStrings(try manifest.requireTreeDigestV2(le_rust.sha256, le_rust.name, null), &got_rust_sha);
+    try std.testing.expectEqualStrings(try manifest.requireTreeDigestV2(le_rust.sha256), &got_rust_sha);
     const lf_txt1 = try lf.serialize(alloc);
     defer alloc.free(lf_txt1);
     try std.testing.expect(std.mem.indexOf(u8, lf_txt1, "adapter: cargo\n") != null);
@@ -3386,7 +3386,7 @@ test "quickpack.patcher: unified diff + replace overlay, post-patch SHA-256 lock
 
     // Post-patch SHA-256 differs from unpatched upstream and matches installed tree bit-for-bit!
     const le = lf.sections.items[0].findEntry("turbonax").?;
-    const le_hex = try manifest.requireTreeDigestV2(le.sha256, le.name, null);
+    const le_hex = try manifest.requireTreeDigestV2(le.sha256);
     try std.testing.expect(!std.mem.eql(u8, &pre_patch_sha, le_hex));
     const pkg_installed = try std.fmt.allocPrint(alloc, "{s}/kernels/turbonax", .{store});
     defer alloc.free(pkg_installed);
@@ -4624,13 +4624,13 @@ test "quickpack.fetcher: R24 single-owner pin rule refuses moving refs, unpinned
         defer lf_missing.deinit();
         if (lf_missing.sections.items[0].entries.items[0].commit) |old_c| alloc.free(old_c);
         lf_missing.sections.items[0].entries.items[0].commit = null;
-        try std.testing.expectError(error.UnpinnedLockEntry, manifest.validateLockedPin(&lf_missing.sections.items[0].entries.items[0], null));
+        try std.testing.expectError(error.UnpinnedLockEntry, manifest.validateLockedPin(&lf_missing.sections.items[0].entries.items[0]));
 
         var lf_branch = try manifest.Lockfile.decodeForReader(alloc, valid_lock_yaml);
         defer lf_branch.deinit();
         if (lf_branch.sections.items[0].entries.items[0].commit) |old_c| alloc.free(old_c);
         lf_branch.sections.items[0].entries.items[0].commit = try alloc.dupe(u8, "main");
-        try std.testing.expectError(error.UnpinnedLockEntry, manifest.validateLockedPin(&lf_branch.sections.items[0].entries.items[0], null));
+        try std.testing.expectError(error.UnpinnedLockEntry, manifest.validateLockedPin(&lf_branch.sections.items[0].entries.items[0]));
 
         // `resolution.preflight` refuses the locked entry without a full commit SHA.
         const r24_triple: manifest.TargetTriple = .{ .backend = "metal", .os = "macos", .arch = "arm64" };
@@ -4787,7 +4787,7 @@ test "quickpack.fetcher: R24 hf LFS oid verification, empty-tree refusal, commit
         });
         defer le.deinit(alloc);
         try std.testing.expectEqualStrings(commit_a, le.commit.?);
-        _ = try manifest.validateLockedPin(&le, null);
+        _ = try manifest.validateLockedPin(&le);
     }
 
     // 2. Mismatched LFS oid -> HashMismatch (disabling LFS oid check breaks this test).
@@ -9877,7 +9877,7 @@ test "lockreader-class DRIFT: installTransactional refuses malformed quickpack.l
     );
 }
 
-test "lockreader-class DRIFT: rollback refuses malformed history-slot lock with LockfileMalformed" {
+test "lockreader-class DRIFT: rollback refuses malformed history-slot lock with PreviousDamaged" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
@@ -9930,7 +9930,7 @@ test "lockreader-class DRIFT: rollback refuses malformed history-slot lock with 
     }
 
     // The slot's own `lock` file does not decide what rollback restores (#1801). A broken lock inside
-    // the slot's store changes the digest of the store, so rollback refuses it.
+    // the slot's store makes the slot damaged, so rollback refuses it.
     const slot_id = try cwd.readFileAlloc(io, ".quickpack/.qpk-previous", alloc, .limited(128));
     defer alloc.free(slot_id);
     const slot_lock_path = try std.fmt.allocPrint(alloc, ".qpk-history/{s}/store/.qpk-lock", .{slot_id});
@@ -9938,7 +9938,7 @@ test "lockreader-class DRIFT: rollback refuses malformed history-slot lock with 
     const good = try cwd.readFileAlloc(io, slot_lock_path, alloc, .limited(1024 * 1024));
     defer alloc.free(good);
     try cwd.writeFile(io, .{ .sub_path = slot_lock_path, .data = "version: 99\npackages: {}\n" });
-    try std.testing.expectError(error.HashMismatch, fetcher.rollback(alloc, io, .{}, null));
+    try std.testing.expectError(error.PreviousDamaged, fetcher.rollback(alloc, io, .{}, null));
 
     // The same with a digest that fits the broken lock.
     const slot_store = try std.fmt.allocPrint(alloc, ".qpk-history/{s}/store", .{slot_id});
@@ -9951,7 +9951,7 @@ test "lockreader-class DRIFT: rollback refuses malformed history-slot lock with 
     const good_digest = try cwd.readFileAlloc(io, digest_path, alloc, .limited(1024));
     defer alloc.free(good_digest);
     try cwd.writeFile(io, .{ .sub_path = digest_path, .data = digest });
-    try std.testing.expectError(error.LockfileMalformed, fetcher.rollback(alloc, io, .{}, null));
+    try std.testing.expectError(error.PreviousDamaged, fetcher.rollback(alloc, io, .{}, null));
 
     const slot_file = try std.fmt.allocPrint(alloc, ".qpk-history/{s}/lock", .{slot_id});
     defer alloc.free(slot_file);
@@ -12853,8 +12853,8 @@ test "#1398: preflight mixed-section guard and installDepWithOptions offline gua
     const sec = lf.sectionFor(cpu_triple).?;
     const depa_ent = sec.findEntry("depa").?;
     const depb_ent = sec.findEntry("depb").?;
-    const depa_prep = try manifest.validateLockedPin(depa_ent, null);
-    const depb_prep = try manifest.validateLockedPin(depb_ent, null);
+    const depa_prep = try manifest.validateLockedPin(depa_ent);
+    const depb_prep = try manifest.validateLockedPin(depb_ent);
 
     // 0. Warm `.quickpack/` with an invalid/unwritable `QUICKPACK_HOME`: `preflight` must
     //    return `.warm` without opening the shared store.
