@@ -386,6 +386,7 @@ refuse_prepared() {
 for tag in "qpk-v$version" "qsrv-v$qsrv_version"; do
   out=$(publish_prepared --tag "$tag" --sign-key "$work/release-key")
   grep -Fq "nothing is signed or published" <<<"$out"
+  grep -Fq "only after scripts/test-release-new-user.py --run 123 has passed" <<<"$out"
 done
 refuse_prepared other-key "is not a key of packages/quickpack/release-keys.pub" --tag "qpk-v$version" --sign-key "$work/other-key"
 refuse_prepared wrong-version "disagrees with packages/quickpack/quickpack.yaml" --tag qpk-v99.0.0 --sign-key "$work/release-key"

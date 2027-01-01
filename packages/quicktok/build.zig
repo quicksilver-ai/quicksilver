@@ -17,9 +17,10 @@ const NOT_INSTALLED_MSG = "mlx_serve_text is not installed; run `qpk install` in
 
 pub const VERIFIED_LOCK_STAMP = ".verified.lock";
 const STAGED_LIB_SUFFIX = ".quickpack/libs/mlx_serve_text";
-/// Where `qpk` puts the tokenizer code in the tree from which it builds the packages of this repository.
+/// Where `qpk` puts the tokenizer code beside a package that it installed from this repository.
+/// The layout belongs to `lockInstallPath` in `packages/quickpack/src/store.zig`.
 /// A build inside `packages/<name>` of a checkout sets `-Dquicktok-mlx-serve-dir` to the copy of `fetch-adapter.sh`.
-pub const INSTALLED_DIR = "../../.quickpack/libs/mlx_serve_text";
+pub const INSTALLED_DIR = "../../../mlx_serve_text";
 
 pub const AdapterExport = struct {
     name: []const u8,

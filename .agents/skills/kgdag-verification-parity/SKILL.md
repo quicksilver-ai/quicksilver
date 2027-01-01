@@ -27,7 +27,7 @@ A fuseable kernel is not done when it compiles or passes one synthetic shape. Pr
 
 Every KGDAG kernel PR must include:
 
-1. **Negative `op_contract` tests.** Prove that dispatch refuses a bad dtype (`InvalidDType`), a bad rank or shape (`InvalidShape`), mismatched `M/N/K`, a strided view where `.row_contiguous` is required, out-of-range strides, and overlapping `in` and `out` buffers (`src/op_contract/root.zig`).
+1. **Negative `op_contract` tests.** Prove that dispatch refuses a bad dtype (`InvalidDType`), a bad rank or shape (`InvalidShape`), mismatched `M/N/K`, a strided view where `.row_contiguous` is required, out-of-range strides, and overlapping `in` and `out` buffers (`packages/op_contract/root.zig`).
 2. **AIR zero-overhead and sibling check.** `zig build quickgroup-fusion-test` passes, and untouched sibling shaders show no AIR difference (`kgdag-air-zero-overhead`).
 3. **Mutant check.** Confirm that your parity test catches a 1-bit change of a weight, scale or sign. This stops a vacuous test where `0 == 0` passes.
 

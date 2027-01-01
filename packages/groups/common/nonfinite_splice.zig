@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Single-owner splicer that flattens `packages/groups/common/include/qs_kernel.h` by
 //! replacing its `QS_SPLICE_NONFINITE_BEGIN..END` guard and `#include "qs_nonfinite.h"`
-//! with `src/metal/qs_nonfinite.h`.
+//! with `packages/qs_nonfinite/qs_nonfinite.h`.
 //!
 //! `std`-only so both `build.zig` (exporting `namedLazyPath("qs_kernel_h")` and
 //! `zig build qs-kernel-h`) and `packages/groups/common/header.zig` (`QS_KERNEL_HEADER`)

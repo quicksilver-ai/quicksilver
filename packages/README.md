@@ -42,6 +42,8 @@ These small packages support the others:
 | [quickplan](quickplan/README.md) | Adds up the memory of a model before it loads, and checks it against the budget. |
 | [quickterm](quickterm/README.md) | Asks the user to pick an item from a list. |
 | [qsgate](qsgate/README.md) | Finds memory bugs on error paths, in tests. |
+| [op_contract](op_contract/README.md) | Checks the tensors of a GPU operation before it runs. |
+| [qs_nonfinite](qs_nonfinite/README.md) | Keeps NaN and infinity in GPU kernels, and finds kernel code that loses them. |
 
 ## Install a package with qpk
 
@@ -67,6 +69,7 @@ Without a version, `qpk` takes the commit that it was built from (`qpk --version
 | Package | With `qpk` today |
 | --- | --- |
 | fsopen, qsenv, qsgate, qslifecycle, qsyaml, quickcache, quickdevice, quickengine, quickplan, quickstream, quickterm | Works. Each README lists the commands. |
+| op_contract, qs_nonfinite | They have no release yet. Use a copy of this repository. |
 | quickmetal | Run `qpk add backend:metal`, then `qpk install` to build it. |
 | quickcuda | Run `qpk add backend:cuda` on a computer with an NVIDIA GPU, then `qpk install`. We have not tested this. |
 | qsrv, from quickserve | `qpk install qsrv` installs the signed release; it needs qpk 0.7.0 or newer. A `qpk` built from `main` can [download the source of one commit](quickserve/README.md#install-with-qpk), and you build it. |

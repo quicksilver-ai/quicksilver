@@ -39,7 +39,7 @@ Use this lens to find **where active simdgroups (warps, waves) or the host threa
    - Never call a synchronous evaluation or read back a scalar status inside a per-layer loop.
 2. **Halve the barriers inside loops, or remove them:**
    - Replace `barrier -> threadgroup store -> barrier` with a double-buffered tile (`tile[2][...]`, one barrier per iteration) **only if** the doubled threadgroup memory keeps the occupancy (`perf-lens-occupancy`).
-   - Inside one simdgroup or wave32, replace `threadgroup_barrier` reductions and permute-and-wait chains with `simd_shuffle_xor`, `simd_sum` or `simd_max` (Metal), or DPP `quad_perm` / `row_xmask` with one final `ds_bpermute` (RDNA). On a NaN-sensitive path, use the NaN-propagating helpers in `src/metal/qs_nonfinite.h` (`qs_simd_max_nan_f32`).
+   - Inside one simdgroup or wave32, replace `threadgroup_barrier` reductions and permute-and-wait chains with `simd_shuffle_xor`, `simd_sum` or `simd_max` (Metal), or DPP `quad_perm` / `row_xmask` with one final `ds_bpermute` (RDNA). On a NaN-sensitive path, use the NaN-propagating helpers in `packages/qs_nonfinite/qs_nonfinite.h` (`qs_simd_max_nan_f32`).
 3. **Hide load-to-use latency without spilling registers:**
    - Measure higher occupancy against deep software pipelining (current plus next-tile registers); pipelining can exceed the register or threadgroup-memory budget.
    - On RDNA4, wait on `s_wait_dscnt 0` alone for threadgroup-memory-only waits. Keep `s_wait_loadcnt N` with N > 0 while prefetching the next tile. Interleave the next matrix instructions with the previous tile's scale VALU work.

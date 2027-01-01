@@ -2221,10 +2221,44 @@ pub const ProjectModelResolution = struct {
 pub const WeightInstallFn = *const fn (
     allocator: Allocator,
     io: std.Io,
+    scope: qpl.Scope,
     project_dir: []const u8,
     weight_name: []const u8,
     endpoint: ?[]const u8,
 ) anyerror!void;
+
+/// Builds the `qpk install` argument vector for installing an optional weight pack.
+/// Passes `-g` for user-scoped installs so the invoked command matches the printed hint.
+pub fn buildQpkInstallWeightArgv(
+    buf: *[7][]const u8,
+    qpk_exe: []const u8,
+    scope: qpl.Scope,
+    weight_name: []const u8,
+    endpoint: ?[]const u8,
+) []const []const u8 {
+    var argc: usize = 0;
+    buf[argc] = qpk_exe;
+    argc += 1;
+    buf[argc] = "install";
+    argc += 1;
+    if (scope == .user) {
+        buf[argc] = "-g";
+        argc += 1;
+    }
+    buf[argc] = "--weight";
+    argc += 1;
+    buf[argc] = weight_name;
+    argc += 1;
+    if (endpoint) |ep| {
+        if (ep.len > 0) {
+            buf[argc] = "--endpoint";
+            argc += 1;
+            buf[argc] = ep;
+            argc += 1;
+        }
+    }
+    return buf[0..argc];
+}
 
 pub const ResolveProjectModelOptions = struct {
     project_dir: []const u8 = ".",
@@ -2364,7 +2398,7 @@ fn promptAndInstallDeclaredWeight(
         return error.WeightInstallDeclined;
     }
 
-    install_fn(allocator, io, opts.project_dir, w.name, opts.endpoint) catch |err| {
+    install_fn(allocator, io, opts.scope, opts.project_dir, w.name, opts.endpoint) catch |err| {
         setDiag(diag, "{f} failed ({s}); run it again yourself", .{
             qpl.commandText(opts.scope, &.{.{ .id = .install, .args = &.{ "--weight", w.name } }}),
             @errorName(err),

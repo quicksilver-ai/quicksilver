@@ -20,8 +20,8 @@
         "test",
     },
     .dependencies = .{
-        .op_contract = .{ .path = "../../../src/op_contract" },
+        .op_contract = .{ .path = "../../op_contract" },
         .qsyaml = .{ .path = "../../qsyaml" },
-        .qs_nonfinite = .{ .path = "../../../src/metal" },
+        .qs_nonfinite = .{ .path = "../../qs_nonfinite" },
     },
 }

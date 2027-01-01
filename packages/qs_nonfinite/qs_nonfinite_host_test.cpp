@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Host C++14 bit-exact unit tests for `src/metal/qs_nonfinite.h`.
+// Host C++14 bit-exact unit tests for `packages/qs_nonfinite/qs_nonfinite.h`.
 // Compiled and run under BOTH strict IEEE (`-O2`) and aggressive FP (`-fno-honor-nans` /
 // `-ffast-math`) modes to prove zero NaN-dropping or fast-math folding on every helper.
 

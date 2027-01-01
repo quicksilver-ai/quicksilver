@@ -8,6 +8,7 @@
 const std = @import("std");
 const qd = @import("quickdevice");
 const qe = @import("quickengine");
+const qpl = @import("quickpack_lookup");
 const qterm = @import("quickterm");
 const qs = @import("quickserve");
 
@@ -3196,15 +3197,18 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
         var last_weight_len: usize = 0;
         var last_endpoint_buf: [32]u8 = undefined;
         var last_endpoint_len: usize = 0;
+        var last_scope: qpl.Scope = .project;
 
         fn reset() void {
             call_count = 0;
             last_weight_len = 0;
             last_endpoint_len = 0;
+            last_scope = .project;
         }
 
-        fn install(alloc: std.mem.Allocator, io_in: std.Io, project_dir: []const u8, weight_name: []const u8, endpoint: ?[]const u8) anyerror!void {
+        fn install(alloc: std.mem.Allocator, io_in: std.Io, scope: qpl.Scope, project_dir: []const u8, weight_name: []const u8, endpoint: ?[]const u8) anyerror!void {
             call_count += 1;
+            last_scope = scope;
             @memcpy(last_weight_buf[0..weight_name.len], weight_name);
             last_weight_len = weight_name.len;
             if (endpoint) |ep| {
@@ -3396,6 +3400,48 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
         }, null);
         defer res.deinit(gpa);
         try std.testing.expectEqualStrings("qwen4-oq4e", res.package_name.?);
+    }
+
+    // 6. User-scoped install forwards `.user` scope to `install_weight_fn` and adds `-g` to `qpk install`.
+    {
+        var argv_buf: [7][]const u8 = undefined;
+        const user_with_ep = qs.recipes.buildQpkInstallWeightArgv(&argv_buf, "qpk", .user, "qwen4-hint8", "metal");
+        try std.testing.expectEqualSlices([]const u8, &.{ "qpk", "install", "-g", "--weight", "qwen4-hint8", "--endpoint", "metal" }, user_with_ep);
+
+        const user_no_ep = qs.recipes.buildQpkInstallWeightArgv(&argv_buf, "qpk", .user, "qwen4-hint8", null);
+        try std.testing.expectEqualSlices([]const u8, &.{ "qpk", "install", "-g", "--weight", "qwen4-hint8" }, user_no_ep);
+
+        const proj_with_ep = qs.recipes.buildQpkInstallWeightArgv(&argv_buf, "qpk", .project, "qwen4-hint8", "metal");
+        try std.testing.expectEqualSlices([]const u8, &.{ "qpk", "install", "--weight", "qwen4-hint8", "--endpoint", "metal" }, proj_with_ep);
+
+        const proj_empty_ep = qs.recipes.buildQpkInstallWeightArgv(&argv_buf, "qpk", .project, "qwen4-hint8", "");
+        try std.testing.expectEqualSlices([]const u8, &.{ "qpk", "install", "--weight", "qwen4-hint8" }, proj_empty_ep);
+    }
+    try tmp.dir.createDirPath(io, "user_global/.quickpack/models/qwen4");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "user_global/quickpack.yaml",
+        .data = "package:\n  name: global\n  version: 0.1.0\n",
+    });
+    const user_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/user_global", .{&tmp.sub_path});
+    defer gpa.free(user_dir);
+    FakeInstaller.reset();
+    {
+        var r = std.Io.Reader.fixed("y\n");
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .user,
+            .project_dir = user_dir,
+            .recipe_weight = "qwen4-hint8",
+            .engine_package_dir = eng_dir,
+            .endpoint = "metal",
+            .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
+            .install_weight_fn = FakeInstaller.install,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), FakeInstaller.call_count);
+        try std.testing.expectEqual(qpl.Scope.user, FakeInstaller.last_scope);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qpk install -g --weight qwen4-hint8") != null);
     }
 }
 
@@ -3814,7 +3860,7 @@ test "resolveProjectModel: filters optional weights by active endpoint and refus
 
     const FakeInstaller = struct {
         var calls: usize = 0;
-        fn install(_: std.mem.Allocator, _: std.Io, _: []const u8, _: []const u8, _: ?[]const u8) !void {
+        fn install(_: std.mem.Allocator, _: std.Io, _: qpl.Scope, _: []const u8, _: []const u8, _: ?[]const u8) !void {
             calls += 1;
         }
     };

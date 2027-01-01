@@ -642,7 +642,7 @@ pub const DispatchTicket = struct {
 
 /// Result returned by `validate`, carrying the checked route, dims, and route kernel IDs.
 /// `_witness` marks validated results; `zigcheck` row `OA-V1-W` confines witness names to
-/// `src/op_contract/root.zig`.
+/// `packages/op_contract/root.zig`.
 pub fn Validated(comptime Route: type, comptime Dims: type) type {
     return struct {
         route: Route,

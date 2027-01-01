@@ -163,7 +163,7 @@ One rule holds for every command that takes a package argument ([package_arg.zig
 
 `qpk add qsrv` keeps a declared `quickserve`: it prints how the package is declared and how to replace it, and then installs it. With a flag that would change the entry, such as `--version`, it fails. With `--name`, it adds a new entry.
 
-`add`, `install` and `approve` read the kind of a new `github:`, `git+` or `path:` package from its `package.kind`. A package without one is a kernel, or a lib for `path:`. `add --kind` sets another kind. `add --no-install` does not download a `github:` or `git+` package, so it says that the kind is not known.
+`add`, `install` and `approve` read the kind of a new `github:`, `git+` or `path:` package from its `package.kind`. A package without one is a kernel, or a lib for `path:`. `add --kind` sets another kind. `add --no-install` also downloads a `github:` or `git+` package to read its kind, but it does not install the package. If it cannot read the kind, it stops and changes nothing. With `--kind`, it downloads nothing.
 
 A package that `install` names for the first time is resolved as `add` does it: qpk finds the commit of its branch, tag or range and writes it into the lock. `owner/name[//folder][@ref]` means the same as with `github:` in front. A local folder needs `./` or `path:`.
 
@@ -177,7 +177,7 @@ A package that `install` names for the first time is resolved as `add` does it: 
 - Only `add` and `install` ask, because only they take a new package. `approve`, `update`, `remove` and `uninstall` work with the names that are declared or installed.
 - They ask only for a name that is not declared, not a short name and not in `quickpack.lock`. A package that is there only for another package keeps its name. An entry of its own needs the address. `--frozen` and `--offline` never ask.
 - If the project already declares the package at that address under another name, qpk uses that entry.
-- If another package needs a different package with the same name, the install stops with `RegistryNameTaken` before it builds or changes anything. `add --no-install` downloads nothing, so it does not check this.
+- If another package needs a different package with the same name, the install stops with `RegistryNameTaken` before it builds or changes anything. `add --no-install` does not look at the other packages, so it does not check this.
 - qpk asks once, for at most 5 seconds, and follows no redirect. Other qpk commands in the same project wait meanwhile. Without a usable answer, qpk stops, changes nothing and shows the form with an address.
 - For an unknown name, qpk lists the known names. If others list packages with that name, qpk shows their addresses and installs none of them, even if there is only one.
 

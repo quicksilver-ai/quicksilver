@@ -705,7 +705,7 @@ fn collectTestReachManifest(
 }
 
 /// Audits the core Quicksilver build graph:
-/// - Every canonical core root (`src/root.zig`, `src/op_contract/root.zig`, `quickformats`,
+/// - Every canonical core root (`src/root.zig`, `quickformats`,
 ///   `quickgroup_llm`, `qs_metal.m`, `qs_metal.h`) is compiled exclusively by `quicksilverModules`.
 /// - Every canonical package-owned leaf (`fsopen`, `qsenv`, `qsgate`, `qsyaml`, `cabi_error`,
 ///   `devmatch`, `quickdevice`, `quickgroup_common_header`, `qd_metal.m`) is compiled exclusively
@@ -2241,7 +2241,7 @@ fn addModuleFiles(col: *QpkPathsCollector, start_rel: []const u8, set: *std.Stri
 
 /// The path in `packages/quicktok/build.zig` that exists only where `qpk` installed the package, so the repository has no file to list.
 fn isInstalledTreePath(path: []const u8) bool {
-    return std.mem.eql(u8, path, "../../.quickpack/libs/mlx_serve_text");
+    return std.mem.eql(u8, path, "../../../mlx_serve_text");
 }
 
 /// Derives the complete same-commit repository file closure for a standalone package

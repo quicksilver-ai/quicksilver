@@ -69,7 +69,7 @@ pub const OutsideRead = struct {
 /// Known outside reads. A neighbour does not belong here: declare it and use it with `b.dependency`. A stale row fails.
 pub const OUTSIDE_READS = [_]OutsideRead{
     // Source of another repository without a `build.zig`. `quickpack.yaml` names it, and qpk puts it there.
-    .{ .build_rel = "packages/quicktok/build.zig", .path = "../../.quickpack/libs/mlx_serve_text" },
+    .{ .build_rel = "packages/quicktok/build.zig", .path = "../../../mlx_serve_text" },
 };
 
 /// A5 (#1644): the folders below the core, the only ones outside `src/` that a file in `src/` may import. Outside its tests, each imports
@@ -77,6 +77,8 @@ pub const OUTSIDE_READS = [_]OutsideRead{
 /// A row that neither the core nor another row imports is stale and fails.
 pub const CORE_DEPS = [_][]const u8{
     "packages/fsopen",
+    "packages/op_contract",
+    "packages/qs_nonfinite",
     "packages/qsenv",
     "packages/qslifecycle",
     "packages/qsyaml",
