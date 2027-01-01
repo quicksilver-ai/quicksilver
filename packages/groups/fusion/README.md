@@ -61,4 +61,4 @@ This writes the source of every Metal unit to `zig-out/metal_units_dump/`. The f
 
 Run `zig build quickgroup-fusion-test -Dprecompile-metal=false` in the repository root. For some kernels, it also checks that the generator adds no instructions of its own. Without the Metal compiler that the repository names, it skips the Metal part of this check. `zig build gpu-test -Dprecompile-metal=false` runs the kernels.
 
-It needs [common](../common/README.md), [quickformats](../../quickformats/README.md) and the Quicksilver runtime. [nax_bf16](../nax_bf16/README.md) and [nax_int8](../nax_int8/README.md) are built with it.
+It needs [common](../common/README.md), [op_contract](../../op_contract/README.md), [quickformats](../../quickformats/README.md) and the Quicksilver runtime. [nax_bf16](../nax_bf16/README.md) and [nax_int8](../nax_int8/README.md) are built with it.
