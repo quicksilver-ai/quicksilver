@@ -795,6 +795,14 @@ class PackageArguments(unittest.TestCase):
         self.assertEqual(r.returncode != 0, reject, f"qpk {args}: rc={r.returncode}\n{r.stderr[-1500:]}")
         return r
 
+    def clear(self, *paths):
+        """Removes the folders that exist. The shared store makes its folders read-only, and rmtree cannot empty those."""
+        for path in paths:
+            if path.exists():
+                for folder, _, _ in os.walk(path):
+                    os.chmod(folder, 0o700)
+                shutil.rmtree(path)
+
     def package(self, name, manifest):
         pkg = self.root/name
         pkg.mkdir()
@@ -1084,10 +1092,8 @@ sys.exit(rc)
                 # `--update` needs a lock.
                 for args in (["approve"], ["approve", "--update"])[:1+locked]:
                     with self.subTest(answers=answers, locked=locked, args=args):
-                        shutil.rmtree(self.root/"qpk-home", ignore_errors=True)
-                        shutil.rmtree(self.root/"home", ignore_errors=True)
+                        self.clear(self.root/"qpk-home", self.root/"home", self.project/".quickpack")
                         (self.root/"home").mkdir()
-                        shutil.rmtree(self.project/".quickpack", ignore_errors=True)
                         (self.project/"quickpack.lock").unlink(missing_ok=True)
                         if locked:
                             self.call("lock")
@@ -1489,8 +1495,7 @@ sys.exit(rc)
         for selector in ("version: ^1.0.0", "rev: main"):
             for command in ("install", "lock"):
                 with self.subTest(selector=selector, command=command):
-                    for path in (self.root/"dep", self.project, self.root/"qpk-home"):
-                        shutil.rmtree(path, ignore_errors=True)
+                    self.clear(self.root/"dep", self.project, self.root/"qpk-home")
                     self.project.mkdir()
                     self.call("init", "demo")
                     self.git_package("dep", self.declared("  kind: lib\n", "dep"))
@@ -1545,8 +1550,7 @@ sys.exit(rc)
             ("rev: main", patch, True, False, 4),
         ):
             with self.subTest(selector=selector, patched=bool(extra), drop_digest=drop_digest, version=version):
-                for path in (self.root/"dep", self.project, self.root/"qpk-home"):
-                    shutil.rmtree(path, ignore_errors=True)
+                self.clear(self.root/"dep", self.project, self.root/"qpk-home")
                 self.project.mkdir()
                 self.call("init", "demo")
                 (self.project/"fix.txt").write_text("patched\n")
@@ -1601,14 +1605,14 @@ sys.exit(rc)
             finally:
                 os.umask(before)
         for mask in (0o022, 0o027, 0o077):
-            for path in (lock, self.project/".quickpack", self.root/"qpk-home"):
-                shutil.rmtree(path, ignore_errors=True) if path.is_dir() else path.unlink(missing_ok=True)
+            lock.unlink(missing_ok=True)
+            self.clear(self.project/".quickpack", self.root/"qpk-home")
             with_umask(mask, "lock")
             locks[mask] = lock.read_text()
         self.assertEqual(len(set(locks.values())), 3)
         for theirs, mine in ((0o077, 0o022), (0o022, 0o077), (0o027, 0o022)):
             with self.subTest(theirs=oct(theirs), mine=oct(mine)):
-                shutil.rmtree(self.root/"qpk-home", ignore_errors=True)
+                self.clear(self.root/"qpk-home")
                 lock.write_text(re.sub(r"(?m)^    resolution: .*$", "    resolution: null", locks[theirs]))
                 self.assertIn("under another umask", with_umask(mine, "install").stderr)
                 self.assertEqual(lock.read_text(), locks[mine])
