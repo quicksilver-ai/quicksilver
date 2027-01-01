@@ -11,6 +11,8 @@ name: Release Quickpack
     paths:
       - 'build.zig'
       - 'build.zig.zon'
+      - 'src/build.zig'
+      - 'src/build.zig.zon'
       - 'packages/quickpack/**'
       - 'packages/quickdevice/**'
       - 'packages/qsyaml/**'

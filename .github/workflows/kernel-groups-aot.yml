@@ -4,6 +4,8 @@ name: Kernel Groups AOT
     paths:
       - 'build.zig'
       - 'build.zig.zon'
+      - 'src/build.zig'
+      - 'src/build.zig.zon'
       - 'packages/groups/**'
       - 'packages/quickgroup-*-host/**'
       - 'tools/fusion_*'
@@ -19,6 +21,8 @@ name: Kernel Groups AOT
     paths:
       - 'build.zig'
       - 'build.zig.zon'
+      - 'src/build.zig'
+      - 'src/build.zig.zon'
       - 'packages/groups/**'
       - 'packages/quickgroup-*-host/**'
       - 'tools/fusion_*'

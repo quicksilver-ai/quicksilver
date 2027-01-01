@@ -854,12 +854,19 @@ pub fn addCoreGraphAudit(
 
     var non_core_zig_roots: std.StringHashMapUnmanaged(void) = .empty;
 
+    // `src/build.zig` is the one place that makes a core, also when a user takes the core as a package of its own.
+    const core_pkg_real = col.canonicalizeCachePath(auth.core_builder.root, "src") orelse {
+        col.failf("INCOMPLETE: cannot resolve the folder of the core package", .{});
+        return formatErrorsAndFailStep(b, "MG-1 core graph audit failed:", col.errors.items);
+    };
+
     for (col.modules.items) |mod| {
-        const is_auth_mod = auth_mod_set.contains(mod);
         const mod_owner_real = col.canonicalizeCachePath(mod.owner.root, "") orelse {
             col.failf("INCOMPLETE: cannot resolve owner root for visited module", .{});
             continue;
         };
+        const is_core_pkg_mod = std.mem.eql(u8, mod_owner_real, core_pkg_real);
+        const is_auth_mod = is_core_pkg_mod or auth_mod_set.contains(mod);
 
         if (mod.root_source_file) |rsf| {
             var tr: TraceResult = .{};
@@ -906,7 +913,7 @@ pub fn addCoreGraphAudit(
                                 );
                             }
                         }
-                        if (auth_root_set.contains(mod) and root_owned_c.contains(o.path)) {
+                        if ((auth_root_set.contains(mod) or is_core_pkg_mod) and root_owned_c.contains(o.path)) {
                             if (!flagsIncludePoisonHeader(&col, csf.flags, poison_real)) {
                                 col.failf("MG-1: authorized core module compiling '{s}' is missing -include '{s}'", .{ o.path, poison_real });
                             }
@@ -943,6 +950,9 @@ pub fn addCoreGraphAudit(
 
     for (col.tcs.items) |tc| {
         if (auth_tc_set.contains(tc)) continue;
+        if (col.canonicalizeCachePath(tc.step.owner.root, "")) |owner_real| {
+            if (std.mem.eql(u8, owner_real, core_pkg_real)) continue;
+        }
         var tr: TraceResult = .{};
         var sg: std.AutoHashMapUnmanaged(usize, void) = .empty;
         col.traceLazyPath(tc.source, tc.step.owner, .source, "translate_c.source", &tr, &sg, false);

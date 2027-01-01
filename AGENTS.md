@@ -8,7 +8,7 @@ This document is the authoritative development guide for contributors and coding
 
 | Path | Role |
 | --- | --- |
-| `src/` | Core Quicksilver runtime (`quicksilver` module, backend implementations `src/backend/`, `MemPool`, core C ABI `src/c_abi.zig`) |
+| `src/` | Core Quicksilver runtime, the package `quicksilver-core` with its own `build.zig` (`quicksilver` module, backend implementations `src/backend/`, `MemPool`, core C ABI `src/c_abi.zig`) |
 | `include/` | Public versioned C ABI headers (`quicksilver.h`, `quicksilver_backend.h`, `quicksilver_ext.h`) |
 | `packages/quickmlx/` | Partial `mlx-c` compatible layer (`quickmlx` module) and `libquicksilver` C ABI exports |
 | `packages/backends/` | Modular GPU backend plugins (`quickmetal`, `quickcuda`, `quickhip`, `quickrdna4`), each with its own `quickpack.yaml` |
