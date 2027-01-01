@@ -13,10 +13,6 @@ on:
         description: Also test the public releases
         type: boolean
         default: false
-      accept_built_qsrv:
-        description: Early look only, no proof. The scan of qpk lets the built qsrv through, so the steps after it can be seen.
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -52,13 +48,6 @@ jobs:
           bash scripts/ci/fetch-pinned.sh zig "$RUNNER_TEMP/zig.tar.xz"
           tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Early look only, the scan lets the built qsrv through
-        if: matrix.packages == 'branch' && inputs.accept_built_qsrv
-        run: |
-          file=qpk-source/packages/quickpack/src/fetcher.zig
-          [ "$(grep -c '^        if (f.severity != .high) continue;' "$file")" = 1 ]
-          sed -i 's|^        if (f.severity != .high) continue;|        if (f.severity != .high or std.mem.endsWith(u8, f.path, "/quickserve/zig-out/bin/qsrv")) continue;|' "$file"
-          git -C qpk-source diff
       - name: Install from source in an empty home folder
         env:
           PACKAGES: ${{ matrix.packages }}

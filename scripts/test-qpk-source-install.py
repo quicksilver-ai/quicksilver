@@ -89,6 +89,14 @@ class User:
         builds = [line for line in self.calls.read_text().splitlines() if ": zig build" in line]
         return record(f"{self.name}: Zig built something", bool(builds), f"{len(builds)} builds") and ok
 
+    def licenses(self):
+        """A project does not take over the license exceptions of its packages, so qpk may block this one, and no other."""
+        rc, text = self.run("qpk licenses")
+        blocked = re.findall(r"(?m)^  \[\S+\] (\S+) .*-> BLOCKED$", text)
+        end = f"qpk licenses: FAIL ({len(blocked)} package(s) blocked by license policy)"
+        ok = rc == 0 if not blocked else rc == 2 and blocked == ["mlx_serve_text"] and end in text
+        record(f"{self.name}: qpk licenses blocks nothing but mlx_serve_text", ok, f"exit {rc}, blocked: {' '.join(blocked) or 'none'}")
+
     def program_runs(self):
         programs = sorted((self.project / ".quickpack").rglob("zig-out/bin/qsrv"))
         if record(f"{self.name}: qsrv is there", len(programs) == 1, " ".join(map(str, programs))):
@@ -196,6 +204,7 @@ def main():
         if first.install():
             first.check("qpk verify")
             first.check("qpk scan")
+            first.licenses()
             first.program_runs()
             second, ok = new_user("second")
             for name in ("quickpack.yaml", "quickpack.lock"):
