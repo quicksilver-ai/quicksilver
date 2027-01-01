@@ -30,6 +30,7 @@ const kfd_c = @import("qs_rdna_kfd_c");
 const types = @import("../types.zig");
 const hal = @import("backend.zig");
 const hsa = @import("hsa_api.zig");
+const monotonicNs = @import("completer.zig").monotonicNs;
 
 const Error = types.Error;
 const alloc = std.heap.c_allocator;
@@ -712,6 +713,20 @@ pub const Context = struct {
     /// (B1: prevents late ring recovery from executing abandoned packets into released holds).
     abandoned_unfenced: std.atomic.Value(bool) = .init(false),
     last_fault_va: std.atomic.Value(u64) = .init(0),
+    /// The highest signal that anybody has seen, and when. All contexts share this ring, so a long
+    /// job of another one is no hang of this one as long as the signal moves.
+    progress_sig: std.atomic.Value(u64) = .init(0),
+    progress_ns: std.atomic.Value(u64) = .init(0),
+
+    /// When a wait that began at `start_ns` is over. Every new signal starts the time limit again.
+    fn deadlineNs(self: *Context, sig: u64, now_ns: i128, start_ns: i128, timeout_ns: u64) i128 {
+        if (sig > self.progress_sig.load(.acquire)) {
+            // The time goes first: whoever sees the new signal must also see its time.
+            _ = self.progress_ns.fetchMax(@intCast(now_ns), .acq_rel);
+            _ = self.progress_sig.fetchMax(sig, .acq_rel);
+        }
+        return @max(start_ns, @as(i128, self.progress_ns.load(.acquire))) + timeout_ns;
+    }
 
     /// Marks the queue permanently dead until process exit because a command buffer left unfenced
     /// launches in the PM4 ring without a waited/status-`-2` fence. Single owner for B1.
@@ -804,12 +819,13 @@ pub const Context = struct {
     /// with `gfx1201` HDP flush every 10 ms by wall clock.
     fn waitRingSpaceLocked(self: *Context, target_pos: u64, timeout_ns: u64) Error!void {
         const start_ns = monotonicNs();
-        const deadline_ns = start_ns + @as(i128, timeout_ns);
         const spin_until_ns = start_ns + 256 * std.time.ns_per_us;
         var next_rering_ns = start_ns + KFD_DOORBELL_REKNOCK_NS;
         while (true) {
-            if (self.pm4.readSignal() >= target_pos) return;
+            const sig = self.pm4.readSignal();
+            if (sig >= target_pos) return;
             const now_ns = monotonicNs();
+            const deadline_ns = self.deadlineNs(sig, now_ns, start_ns, timeout_ns);
             if (now_ns >= next_rering_ns) {
                 next_rering_ns = now_ns + KFD_DOORBELL_REKNOCK_NS;
                 self.pm4.ringDoorbellPublished();
@@ -834,7 +850,8 @@ pub const Context = struct {
         }
     }
 
-    /// Waits for completion position `target_pos` up to `timeout_ns`.
+    /// Waits for completion position `target_pos` up to `timeout_ns` after `start_ns` or after the
+    /// last progress of the ring. Reads the signal at least once.
     /// NEVER blocks on `ring_mu`: reads the monotonic 64-bit GPU `RELEASE_MEM` signal atomically,
     /// and attempts a non-blocking `pthread_mutex_trylock(&ring_mu)` every 10 ms by wall clock to
     /// re-ring `last_published_wptr` (with `gfx1201` HDP write-1 flush) if a doorbell was lost.
@@ -842,18 +859,20 @@ pub const Context = struct {
     pub fn wait(
         self: *Context,
         target_pos: u64,
+        start_ns: i128,
         timeout_ns: u64,
         spin_ns: u64,
         check_fault_fast: bool,
     ) bool {
-        const start_ns = monotonicNs();
-        const deadline_ns = start_ns + @as(i128, timeout_ns);
+        const entered_ns = monotonicNs();
         const spin_budget_ns: i128 = @max(@as(i128, spin_ns), 256 * std.time.ns_per_us);
-        const spin_until_ns = start_ns + spin_budget_ns;
-        var next_rering_ns = start_ns + KFD_DOORBELL_REKNOCK_NS;
+        const spin_until_ns = entered_ns + spin_budget_ns;
+        var next_rering_ns = entered_ns + KFD_DOORBELL_REKNOCK_NS;
         while (true) {
-            if (self.pm4.readSignal() >= target_pos) return true;
+            const sig = self.pm4.readSignal();
+            if (sig >= target_pos) return true;
             const now_ns = monotonicNs();
+            const deadline_ns = self.deadlineNs(sig, now_ns, start_ns, timeout_ns);
             if (now_ns >= next_rering_ns) {
                 next_rering_ns = now_ns + KFD_DOORBELL_REKNOCK_NS;
                 if (std.c.pthread_mutex_trylock(&self.ring_mu) == .SUCCESS) {
@@ -1115,7 +1134,7 @@ pub const Context = struct {
         const start_pos = ctx.fence(5 * std.time.ns_per_s) catch {
             return hsa.fail(Error.QueueCreateFailed, "KFD PM4 startup fence emit failed", .{});
         };
-        if (!ctx.wait(start_pos, 5 * std.time.ns_per_s, 256 * std.time.ns_per_us, true)) {
+        if (!ctx.wait(start_pos, monotonicNs(), 5 * std.time.ns_per_s, 256 * std.time.ns_per_us, true)) {
             return hsa.fail(Error.QueueCreateFailed, "KFD PM4 startup fence failed (fault=0x{x})", .{ctx.lastFaultVa()});
         }
 
@@ -1200,12 +1219,6 @@ pub const Context = struct {
         alloc.destroy(self);
     }
 };
-
-fn monotonicNs() i128 {
-    var ts: std.c.timespec = undefined;
-    if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return 0;
-    return @as(i128, ts.sec) * std.time.ns_per_s + @as(i128, ts.nsec);
-}
 
 // ============================================================================
 // Headless Unit Tests (PM4 Packet Layout, Cache, Wrap, Fence, ELF64 HSACO)
@@ -1528,15 +1541,21 @@ test "rdna_kfd_pm4: full ring reclaim, failed_at recovery, and lock-free wait pu
     ctx.pm4.wptr = published + 17; // simulate another submit mid-write
     hdp_mem = 0;
     db_mem = 0;
-    try std.testing.expect(!ctx.wait(published, 15 * std.time.ns_per_ms, 0, false));
+    try std.testing.expect(!ctx.wait(published, monotonicNs(), 15 * std.time.ns_per_ms, 0, false));
     try std.testing.expect(ctx.isStalledOrFaulted());
     try std.testing.expectEqual(@as(u32, 1), hdp_mem);
     try std.testing.expectEqual(published, db_mem);
 
     // Completion path: once GPU writes sig == published, wait returns true and queue recovers.
     sig_mem = published;
-    try std.testing.expect(ctx.wait(published, 5 * std.time.ns_per_ms, 0, false));
+    try std.testing.expect(ctx.wait(published, monotonicNs(), 5 * std.time.ns_per_ms, 0, false));
     try std.testing.expect(!ctx.isStalledOrFaulted());
+
+    // Every new signal starts the time limit again, also for a waiter that did not see it itself.
+    const base = monotonicNs();
+    try std.testing.expectEqual(base + 100, ctx.deadlineNs(published, base, 0, 100));
+    try std.testing.expectEqual(base + 100, ctx.deadlineNs(published, base + 50, 0, 100));
+    try std.testing.expectEqual(base + 150, ctx.deadlineNs(published + 1, base + 50, 0, 100));
 
     // VM fault stays permanently fatal even after sig advances.
     ctx.vm_faulted.store(true, .release);

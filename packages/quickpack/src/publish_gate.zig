@@ -24,6 +24,7 @@ const receipt_mod = @import("receipt.zig");
 const license = @import("license.zig");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
+const semver = @import("semver.zig");
 const store = @import("store.zig");
 
 const Allocator = std.mem.Allocator;
@@ -759,12 +760,308 @@ pub fn manifestInvokesZigBuild(m: *const manifest.Manifest) bool {
     return false;
 }
 
+/// Where a package lies in its repository, and what it takes from there.
+pub const Neighbours = struct {
+    /// `owner/repo` of the repository that is published, or null if it is not on GitHub.
+    repo: ?[]const u8,
+    /// Folder of the package in the repository.
+    pkg_rel: []const u8,
+    deps: []const manifest.DepSpec,
+
+    fn isOwn(self: *const Neighbours, dep: *const manifest.DepSpec) bool {
+        const repo = self.repo orelse return false;
+        return dep.source == .github and std.ascii.eqlIgnoreCase(dep.repo orelse return false, repo);
+    }
+
+    /// The folder in this repository that `dep` takes as it is, or null.
+    pub fn folderOf(self: *const Neighbours, dep: *const manifest.DepSpec) ?[]const u8 {
+        if (!self.isOwn(dep)) return null;
+        if (dep.files.items.len > 0 or dep.patches.items.len > 0 or dep.effectiveAdapter() != .none) return null;
+        return manifest.normalizeRelativeSubdir(dep.subdir orelse return null);
+    }
+
+    /// The folder of a dependency that is checked in the published commit, not through a lock, or null.
+    fn byCommit(self: *const Neighbours, dep: *const manifest.DepSpec) ?[]const u8 {
+        if (dep.version == null or dep.rev != null or dep.sha256 != null) return null;
+        return self.folderOf(dep);
+    }
+
+    /// True if `entries` holds a dependency that could be checked in the commit. `qpk lock` writes such
+    /// a lock once the dependency has a release. The lock then counts for all of them.
+    pub fn inLock(self: *const Neighbours, entries: []const manifest.LockEntry) bool {
+        for (self.deps) |*dep| {
+            if (self.byCommit(dep) == null) continue;
+            for (entries) |*e| if (std.mem.eql(u8, e.name, dep.name)) return true;
+        }
+        return false;
+    }
+
+    /// Takes the dependencies out of `m` that are checked in the commit. The others need a lock.
+    pub fn keepLocked(self: *const Neighbours, m: *manifest.Manifest) void {
+        var kept: usize = 0;
+        for (m.deps.items) |*dep| {
+            if (self.byCommit(dep) != null) {
+                dep.deinit(m.allocator);
+                continue;
+            }
+            m.deps.items[kept] = dep.*;
+            kept += 1;
+        }
+        m.deps.items.len = kept;
+    }
+
+    /// True if `literal`, in a file in folder `dir_rel` of the package, is the folder where a build finds
+    /// a dependency. A package of this repository keeps its place there, and only build.zig.zon may name it.
+    /// Every other one lies in `.quickpack/` at the top; it may have no build.zig, so build.zig may name it too.
+    fn holds(self: *const Neighbours, allocator: Allocator, dir_rel: []const u8, literal: []const u8, in_zon: bool) Allocator.Error!bool {
+        const dir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ self.pkg_rel, dir_rel });
+        defer allocator.free(dir);
+        const resolved = (try resolveRelativeInsideArchiveAlloc(allocator, dir, literal)) orelse return false;
+        defer allocator.free(resolved);
+        for (self.deps) |*dep| {
+            if (self.isOwn(dep)) {
+                if (in_zon and std.mem.eql(u8, self.folderOf(dep) orelse continue, resolved)) return true;
+                continue;
+            }
+            const installed = try store.lockInstallPath(allocator, dep.kind, dep.name);
+            defer allocator.free(installed);
+            if (std.mem.eql(u8, installed, resolved)) return true;
+        }
+        return false;
+    }
+};
+
+/// A package that the published one takes from the same commit.
+pub const CommitDep = struct {
+    name: []const u8,
+    version: []const u8,
+    tag: []const u8,
+    folder: []const u8,
+    /// It names a package that is not taken from the commit, so its own lock counts too.
+    needs_lock: bool = false,
+    /// False with `publish: false`. It then has no release, so `version` and `tag` are empty.
+    published: bool = true,
+};
+
+/// Everything that a package takes from its own commit, over all levels.
+pub const CommitDeps = struct {
+    arena: std.heap.ArenaAllocator,
+    items: []const CommitDep,
+    /// Those of `items` that must have a release.
+    released: []const CommitDep,
+
+    pub fn deinit(self: *CommitDeps) void {
+        self.arena.deinit();
+    }
+};
+
+/// Reads what `name` takes from its own commit, whose files are in `commit_fd`. Each package must be one
+/// that an install accepts later: it may be published, and its version fits every range that names it.
+/// With `ready_built`, the release has archives that need no build. A `source_only` dependency may then
+/// have `publish: false`, because a user of such an archive does not install it.
+pub fn readCommitDeps(
+    allocator: Allocator,
+    commit_fd: fsopen.Fd,
+    name: []const u8,
+    neighbours: *const Neighbours,
+    ready_built: bool,
+) !CommitDeps {
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    var items: std.ArrayListUnmanaged(CommitDep) = .empty;
+    var deps_of: std.ArrayListUnmanaged([]const manifest.DepSpec) = .empty;
+
+    var user = name;
+    var from = neighbours.*;
+    var at: usize = 0;
+    while (true) {
+        for (from.deps) |*dep| {
+            const folder = from.byCommit(dep) orelse {
+                if (at > 0) items.items[at - 1].needs_lock = true;
+                continue;
+            };
+            if (std.mem.eql(u8, folder, neighbours.pkg_rel)) continue;
+            const known: ?CommitDep = for (items.items) |item| {
+                if (std.mem.eql(u8, item.folder, folder)) break item;
+            } else null;
+            const found = known orelse blk: {
+                const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ folder, manifest.MANIFEST_FILE });
+                const text = (try fsopen.readOptional(a, commit_fd, path, .{
+                    .source = .project,
+                    .max_bytes = 4 * 1024 * 1024,
+                })) orelse {
+                    std.debug.print("qpk publish: {s}: '{s}' needs '{s}', but this commit has no '{s}'\n", .{ name, user, dep.name, path });
+                    return error.DependencyNotReady;
+                };
+                const m = try a.create(manifest.Manifest);
+                m.* = try manifest.Manifest.parseFromYaml(a, text);
+                if (!m.publishable) {
+                    const internal: CommitDep = .{ .name = m.name, .version = "", .tag = "", .folder = try a.dupe(u8, folder), .published = false };
+                    try items.append(a, internal);
+                    try deps_of.append(a, m.deps.items);
+                    break :blk internal;
+                }
+                const text_of_version = if (m.has_explicit_version) m.version orelse "" else "";
+                const parsed = semver.Version.parse(text_of_version) catch {
+                    std.debug.print("qpk publish: {s}: '{s}' needs '{s}', but '{s}' has no valid version\n", .{ name, user, dep.name, path });
+                    return error.InvalidVersion;
+                };
+                const version = try parsed.formatAlloc(a);
+                const tag = try semver.formatPublishTagAlloc(a, m.name, m.tag_prefix, version, true);
+                const added: CommitDep = .{ .name = m.name, .version = version, .tag = tag, .folder = try a.dupe(u8, folder) };
+                try items.append(a, added);
+                try deps_of.append(a, m.deps.items);
+                break :blk added;
+            };
+            if (!found.published) {
+                if (ready_built and dep.source_only) continue;
+                std.debug.print("qpk publish: {s}: '{s}' needs '{s}', but '{s}/{s}' has publish: false, so nobody can install it; publish it too, or, if only the build needs it, mark it with `source_only: true` and add a ready-built archive with --asset\n", .{ name, user, dep.name, folder, manifest.MANIFEST_FILE });
+                return error.DependencyNotReady;
+            }
+            if (!try semver.satisfies(a, found.version, dep.version.?)) {
+                std.debug.print("qpk publish: {s}: '{s}' needs '{s}' {s}, but this commit has {s}\n", .{ name, user, dep.name, dep.version.?, found.version });
+                return error.DependencyNotReady;
+            }
+        }
+        if (at == items.items.len) break;
+        user = items.items[at].name;
+        from = .{ .repo = neighbours.repo, .pkg_rel = items.items[at].folder, .deps = deps_of.items[at] };
+        at += 1;
+    }
+    var released: std.ArrayListUnmanaged(CommitDep) = .empty;
+    for (items.items) |item| if (item.published) try released.append(a, item);
+    return .{ .arena = arena, .items = items.items, .released = released.items };
+}
+
+test "error-path: readCommitDeps" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const lib =
+        \\  {s}:
+        \\    source: github
+        \\    repo: acme/mono
+        \\    subdir: packages/{s}
+        \\    version: "{s}"
+        \\
+    ;
+    const outside = "  far:\n    source: github\n    repo: other/far\n    version: \"^1.0.0\"\n";
+    const source_only = "    source_only: true\n";
+    const own_base = "  base:\n    source: github\n    repo: acme/mono\n    subdir: packages/base\n    version: \"^9.9.9\"\n" ++ source_only;
+    const internal_base = "package:\n  name: base\n  version: 0.1.4\n  publish: false\n";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var dir = try fsopen.openDir(gpa, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer dir.close();
+
+    const Case = struct {
+        /// The range that pkg names for near, and near for base.
+        near: []const u8 = "^0.2.0",
+        base: []const u8 = "^0.1.0",
+        base_package: []const u8 = "package:\n  name: base\n  version: 0.1.4\n  tag_prefix: b\n",
+        near_more: []const u8 = "",
+        pkg_more: []const u8 = "",
+        ready_built: bool = false,
+        err: ?anyerror = null,
+    };
+    for ([_]Case{
+        .{},
+        .{ .near = "^0.3.0", .err = error.DependencyNotReady },
+        .{ .base = "^0.2.0", .err = error.DependencyNotReady },
+        .{ .base_package = internal_base, .err = error.DependencyNotReady },
+        // publish: false needs both: only the build takes it, and there is an archive without a build.
+        .{ .base_package = internal_base, .ready_built = true, .err = error.DependencyNotReady },
+        .{ .base_package = internal_base, .near_more = source_only, .err = error.DependencyNotReady },
+        .{ .base_package = internal_base, .near_more = source_only, .ready_built = true },
+        // Each package that names it must say so. A range means nothing without a release.
+        .{ .base_package = internal_base, .pkg_more = own_base, .ready_built = true, .err = error.DependencyNotReady },
+        .{ .base = "^0.2.0", .near_more = source_only, .ready_built = true, .err = error.DependencyNotReady },
+        .{ .base_package = "package:\n  name: base\n", .err = error.InvalidVersion },
+        // From another repository: the lock of the package that names it counts.
+        .{ .near_more = outside },
+        .{ .pkg_more = outside },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        try tmp.dir.createDirPath(io, "packages/near");
+        try tmp.dir.createDirPath(io, "packages/base");
+        const base_lib = try std.fmt.allocPrint(gpa, lib, .{ "base", "base", case.base });
+        defer gpa.free(base_lib);
+        const near = try std.mem.concat(gpa, u8, &.{ "package:\n  name: near\n  version: 0.2.0\nlibs:\n", base_lib, case.near_more });
+        defer gpa.free(near);
+        try tmp.dir.writeFile(io, .{ .sub_path = "packages/near/quickpack.yaml", .data = near });
+        try tmp.dir.writeFile(io, .{ .sub_path = "packages/base/quickpack.yaml", .data = case.base_package });
+        const near_lib = try std.fmt.allocPrint(gpa, lib, .{ "near", "near", case.near });
+        defer gpa.free(near_lib);
+        const own = try std.mem.concat(gpa, u8, &.{ "package:\n  name: pkg\n  version: 1.0.0\nlibs:\n", near_lib, case.pkg_more });
+        defer gpa.free(own);
+        var m = try manifest.Manifest.parseFromYaml(gpa, own);
+        defer m.deinit();
+        const neighbours: Neighbours = .{ .repo = "acme/mono", .pkg_rel = "packages/pkg", .deps = m.deps.items };
+        if (case.err) |want| {
+            try std.testing.expectError(want, readCommitDeps(gpa, dir.fd, "pkg", &neighbours, case.ready_built));
+            continue;
+        }
+        var deps = try readCommitDeps(gpa, dir.fd, "pkg", &neighbours, case.ready_built);
+        defer deps.deinit();
+        try std.testing.expectEqual(@as(usize, 2), deps.items.len);
+        try std.testing.expectEqualStrings("near-v0.2.0", deps.items[0].tag);
+        // Without a release, the build still gets the files.
+        const internal = std.mem.eql(u8, case.base_package, internal_base);
+        try std.testing.expectEqualStrings(if (internal) "" else "b-v0.1.4", deps.items[1].tag);
+        try std.testing.expectEqualStrings("packages/base", deps.items[1].folder);
+        try std.testing.expectEqual(@as(usize, if (internal) 1 else 2), deps.released.len);
+        try std.testing.expectEqualStrings("near", deps.released[0].name);
+        try std.testing.expectEqual(std.mem.eql(u8, case.near_more, outside), deps.items[0].needs_lock);
+        try std.testing.expect(!deps.items[1].needs_lock);
+
+        // Only the dependency from elsewhere is left for the lock.
+        try std.testing.expect(!neighbours.inLock(&.{}));
+        var locked = try manifest.Manifest.parseFromYaml(gpa, own);
+        defer locked.deinit();
+        neighbours.keepLocked(&locked);
+        try std.testing.expectEqual(@as(usize, if (case.pkg_more.len > 0) 1 else 0), locked.deps.items.len);
+    }
+
+    // The files of the last case are still there.
+    const near_lib = try std.fmt.allocPrint(gpa, lib, .{ "near", "near", "^0.2.0" });
+    defer gpa.free(near_lib);
+    const own = try std.mem.concat(gpa, u8, &.{ "package:\n  name: pkg\n  version: 1.0.0\nlibs:\n", near_lib });
+    defer gpa.free(own);
+    var m = try manifest.Manifest.parseFromYaml(gpa, own);
+    defer m.deinit();
+    const neighbours: Neighbours = .{ .repo = "acme/mono", .pkg_rel = "packages/pkg", .deps = m.deps.items };
+    const runs = try qsgate.run(struct {
+        fn body(al: Allocator, fd: fsopen.Fd, n: *const Neighbours) !void {
+            var got = try readCommitDeps(al, fd, "pkg", n, false);
+            got.deinit();
+        }
+    }.body, .{ dir.fd, &neighbours });
+    try std.testing.expect(runs >= 2);
+}
+
+/// The licenses that a package of an official repository may declare. MIT is for the parts that come from MLX.
+pub fn isOfficialLicense(spdx: []const u8) bool {
+    return std.mem.eql(u8, spdx, "Apache-2.0") or std.mem.eql(u8, spdx, "Apache-2.0 AND MIT");
+}
+
+test "isOfficialLicense" {
+    for ([_][]const u8{ "Apache-2.0", "Apache-2.0 AND MIT" }) |ok| try std.testing.expect(isOfficialLicense(ok));
+    for ([_][]const u8{ "", "MIT", "Apache-2.0 OR MIT", "Apache-2.0 AND GPL-3.0", "Apache-2.0 AND MIT AND GPL-3.0" }) |bad| {
+        try std.testing.expect(!isOfficialLicense(bad));
+    }
+}
+
 fn checkZigFileForEscapingPaths(
     allocator: Allocator,
     pkg_name: []const u8,
     file_name: []const u8,
     bytes: []const u8,
-    reject_absolute: bool,
+    is_zon: bool,
+    neighbours: ?*const Neighbours,
 ) !void {
     if (std.mem.indexOfScalar(u8, bytes, 0) != null) {
         std.debug.print("qpk publish: {s}: {s} contains NUL byte\n", .{ pkg_name, file_name });
@@ -792,7 +1089,8 @@ fn checkZigFileForEscapingPaths(
                     },
                 };
                 defer allocator.free(decoded);
-                if (hasParentEscapeSegment(decoded) or (reject_absolute and isAbsolutePath(decoded))) {
+                if (neighbours) |n| if (hasParentEscapeSegment(decoded) and try n.holds(allocator, "", decoded, is_zon)) continue;
+                if (hasParentEscapeSegment(decoded) or (is_zon and isAbsolutePath(decoded))) {
                     std.debug.print("qpk publish: {s}: {s} contains path escaping package directory ('{s}')\n", .{ pkg_name, file_name, decoded });
                     return error.NotStandalone;
                 }
@@ -800,7 +1098,7 @@ fn checkZigFileForEscapingPaths(
             .multiline_string_literal_line => {
                 const raw = src_z[t.loc.start..t.loc.end];
                 const line = if (std.mem.startsWith(u8, raw, "\\\\")) raw[2..] else raw;
-                if (hasParentEscapeSegment(line) or (reject_absolute and isAbsolutePath(line))) {
+                if (hasParentEscapeSegment(line) or (is_zon and isAbsolutePath(line))) {
                     std.debug.print("qpk publish: {s}: {s} contains path escaping package directory ('{s}')\n", .{ pkg_name, file_name, line });
                     return error.NotStandalone;
                 }
@@ -812,8 +1110,9 @@ fn checkZigFileForEscapingPaths(
 
 /// Static standalone check for `qpk publish`: refuses packages whose folder cannot build alone
 /// when extracted outside the monorepo:
-/// - `build.zig.zon` with any `..` parent-escape or absolute path literal, or without `build.zig`;
-/// - `build.zig` with any `..` parent-escape path literal;
+/// - `build.zig.zon` with an absolute path literal, with a `..` parent-escape to anything but the
+///   folder of a dependency (`Neighbours`), or without `build.zig`;
+/// - `build.zig` with a `..` parent-escape to anything but the folder of a dependency from elsewhere;
 /// - manifest `entrypoints.*.build` or `scripts.*` invoking `zig build` without a `build.zig`
 ///   inside the package folder.
 /// Returns `true` when the package folder contains a `build.zig` (so the caller can run an
@@ -822,6 +1121,7 @@ pub fn validateStandalonePackage(
     allocator: Allocator,
     pkg_dir_fd: fsopen.Fd,
     m: *const manifest.Manifest,
+    neighbours: *const Neighbours,
 ) !bool {
     const zon_opt = try fsopen.readOptional(allocator, pkg_dir_fd, "build.zig.zon", .{
         .source = .project,
@@ -840,11 +1140,11 @@ pub fn validateStandalonePackage(
             std.debug.print("qpk publish: {s}: build.zig.zon present without build.zig in package folder\n", .{m.name});
             return error.NotStandalone;
         }
-        try checkZigFileForEscapingPaths(allocator, m.name, "build.zig.zon", zon_bytes, true);
+        try checkZigFileForEscapingPaths(allocator, m.name, "build.zig.zon", zon_bytes, true, neighbours);
     }
 
     if (build_zig_opt) |bz_bytes| {
-        try checkZigFileForEscapingPaths(allocator, m.name, "build.zig", bz_bytes, false);
+        try checkZigFileForEscapingPaths(allocator, m.name, "build.zig", bz_bytes, false, neighbours);
         return true;
     }
 
@@ -909,14 +1209,16 @@ fn checkArchiveRelativeLiteral(
     file_rel: []const u8,
     file_dir_rel: []const u8,
     literal: []const u8,
-    reject_absolute: bool,
+    is_zon: bool,
     referenced_paths: ?*std.ArrayListUnmanaged([]u8),
+    neighbours: ?*const Neighbours,
 ) !void {
-    if (reject_absolute and isAbsolutePath(literal)) {
+    if (is_zon and isAbsolutePath(literal)) {
         std.debug.print("qpk publish: {s}: {s} contains absolute path ('{s}')\n", .{ pkg_name, file_rel, literal });
         return error.NotStandalone;
     }
     if (!hasParentEscapeSegment(literal)) return;
+    if (neighbours) |n| if (try n.holds(allocator, file_dir_rel, literal, is_zon)) return;
     const resolved = (try resolveRelativeInsideArchiveAlloc(allocator, file_dir_rel, literal)) orelse {
         std.debug.print("qpk publish: {s}: {s} contains path escaping source archive ('{s}')\n", .{ pkg_name, file_rel, literal });
         return error.NotStandalone;
@@ -950,8 +1252,9 @@ fn checkZigFileInArchive(
     file_rel: []const u8,
     file_dir_rel: []const u8,
     bytes: []const u8,
-    reject_absolute: bool,
+    is_zon: bool,
     referenced_paths: ?*std.ArrayListUnmanaged([]u8),
+    neighbours: ?*const Neighbours,
 ) !void {
     if (std.mem.indexOfScalar(u8, bytes, 0) != null) {
         std.debug.print("qpk publish: {s}: {s} contains NUL byte\n", .{ pkg_name, file_rel });
@@ -979,12 +1282,12 @@ fn checkZigFileInArchive(
                     },
                 };
                 defer allocator.free(decoded);
-                try checkArchiveRelativeLiteral(allocator, archive_root_fd, pkg_name, file_rel, file_dir_rel, decoded, reject_absolute, referenced_paths);
+                try checkArchiveRelativeLiteral(allocator, archive_root_fd, pkg_name, file_rel, file_dir_rel, decoded, is_zon, referenced_paths, neighbours);
             },
             .multiline_string_literal_line => {
                 const raw = src_z[t.loc.start..t.loc.end];
                 const line = if (std.mem.startsWith(u8, raw, "\\\\")) raw[2..] else raw;
-                try checkArchiveRelativeLiteral(allocator, archive_root_fd, pkg_name, file_rel, file_dir_rel, line, reject_absolute, referenced_paths);
+                try checkArchiveRelativeLiteral(allocator, archive_root_fd, pkg_name, file_rel, file_dir_rel, line, is_zon, referenced_paths, neighbours);
             },
             else => {},
         }
@@ -998,6 +1301,7 @@ fn validateArchiveDirRecursive(
     dir_rel: []const u8,
     pkg_name: []const u8,
     referenced_paths: ?*std.ArrayListUnmanaged([]u8),
+    neighbours: ?*const Neighbours,
 ) !void {
     var it = try fsopen.iterate(allocator, dir_fd);
     defer it.deinit();
@@ -1015,7 +1319,7 @@ fn validateArchiveDirRecursive(
                     .max_bytes = 0,
                 });
                 defer sub.close();
-                try validateArchiveDirRecursive(allocator, archive_root_fd, sub.fd, child_rel, pkg_name, referenced_paths);
+                try validateArchiveDirRecursive(allocator, archive_root_fd, sub.fd, child_rel, pkg_name, referenced_paths, neighbours);
             },
             .file => {
                 const is_zon = std.mem.eql(u8, entry.name, "build.zig.zon");
@@ -1036,7 +1340,7 @@ fn validateArchiveDirRecursive(
                     .max_bytes = MAX_ZIG_BUILD_FILE_BYTES,
                 });
                 defer allocator.free(bytes);
-                try checkZigFileInArchive(allocator, archive_root_fd, pkg_name, child_rel, dir_rel, bytes, is_zon, referenced_paths);
+                try checkZigFileInArchive(allocator, archive_root_fd, pkg_name, child_rel, dir_rel, bytes, is_zon, referenced_paths, neighbours);
             },
             else => {
                 std.debug.print("qpk publish: {s}: unsupported non-regular entry '{s}' in --source-archive\n", .{ pkg_name, child_rel });
@@ -1061,7 +1365,7 @@ pub fn validateStandaloneArchiveCollectRefs(
     referenced_paths: ?*std.ArrayListUnmanaged([]u8),
 ) !void {
     try requireRootLicense(allocator, archive_root_fd, pkg_name);
-    try validateArchiveDirRecursive(allocator, archive_root_fd, archive_root_fd, "", pkg_name, referenced_paths);
+    try validateArchiveDirRecursive(allocator, archive_root_fd, archive_root_fd, "", pkg_name, referenced_paths, null);
 }
 
 /// The same path check for a source archive at `tree_rel` of a project, as an install lays it out:
@@ -1074,7 +1378,7 @@ pub fn validateInstalledTree(
 ) !void {
     var tree = try fsopen.openDir(allocator, project_fd, tree_rel, .{ .source = .walk, .max_bytes = 0 });
     defer tree.close();
-    try validateArchiveDirRecursive(allocator, project_fd, tree.fd, tree_rel, pkg_name, null);
+    try validateArchiveDirRecursive(allocator, project_fd, tree.fd, tree_rel, pkg_name, null, null);
 }
 
 pub fn requireRootLicense(allocator: Allocator, archive_root_fd: fsopen.Fd, pkg_name: []const u8) !void {
@@ -1133,12 +1437,105 @@ test "error-path: validateInstalledTree, requireRootLicense" {
     try std.testing.expectError(error.NotStandalone, requireRootLicense(std.testing.allocator, project.fd, "demo"));
 }
 
+/// The same check for the archive of one package folder, which may name the folders of `neighbours`.
 pub fn validateStandaloneArchive(
     allocator: Allocator,
     archive_root_fd: fsopen.Fd,
     pkg_name: []const u8,
+    neighbours: *const Neighbours,
 ) !void {
-    return validateStandaloneArchiveCollectRefs(allocator, archive_root_fd, pkg_name, null);
+    try requireRootLicense(allocator, archive_root_fd, pkg_name);
+    try validateArchiveDirRecursive(allocator, archive_root_fd, archive_root_fd, "", pkg_name, null, neighbours);
+}
+
+const no_neighbours: Neighbours = .{ .repo = null, .pkg_rel = "packages/pkg", .deps = &.{} };
+
+test "a package may name the folder of a dependency, and no other path outside (#1291)" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const repo = "acme/mono";
+    const installed = "../../.quickpack/libs/sib";
+    const head = "package:\n  name: pkg\n  version: 0.1.0\n";
+    const own = head ++ "libs:\n  sib:\n    source: github\n    repo: Acme/Mono\n    subdir: packages/sib\n    version: \"^0.1.0\"\n";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "LICENSE", .data = "Apache-2.0\n" });
+    try tmp.dir.createDirPath(io, "tools");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var dir = try fsopen.openDir(gpa, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer dir.close();
+
+    const Case = struct {
+        yaml: []const u8 = own,
+        pkg_rel: []const u8 = "packages/pkg",
+        repo: ?[]const u8 = repo,
+        path: []const u8 = "../sib",
+        /// The path is in build.zig, not in build.zig.zon.
+        in_build: bool = false,
+        ok: bool = false,
+    };
+    for ([_]Case{
+        .{ .ok = true },
+        .{ .path = "../sib/", .ok = true },
+        .{ .pkg_rel = "packages/groups/pkg", .path = "../../sib", .ok = true },
+        // Another package, a part of the dependency, a folder above it, another depth.
+        .{ .path = "../other" },
+        .{ .path = "../sib/src" },
+        .{ .path = ".." },
+        .{ .path = "../../../sib" },
+        .{ .pkg_rel = "packages/groups/pkg", .path = "../sib" },
+        .{ .in_build = true },
+        .{ .repo = "acme/fork" },
+        .{ .repo = null },
+        .{ .yaml = head },
+        // qpk does not install the folder as it is.
+        .{ .yaml = own ++ "    files:\n      - packages/sib/src\n" },
+        .{ .yaml = own ++ "    patches:\n      - fix.patch\n" },
+        // A dependency from another repository lies in `.quickpack/`, for both build files.
+        .{ .repo = "acme/fork", .path = installed, .ok = true },
+        .{ .repo = "acme/fork", .path = installed, .in_build = true, .ok = true },
+        .{ .repo = "acme/fork", .path = installed ++ "/src", .in_build = true },
+        .{ .repo = "acme/fork", .path = "../../.quickpack/libs/other", .in_build = true },
+        .{ .repo = "acme/fork", .path = "../../.quickpack/kernels/sib", .in_build = true },
+        .{ .path = installed, .in_build = true },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const text = try std.fmt.allocPrint(gpa, ".{{ .p = \"{s}\" }}\n", .{case.path});
+        defer gpa.free(text);
+        try tmp.dir.writeFile(io, .{ .sub_path = "build.zig", .data = if (case.in_build) text else "" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = if (case.in_build) ".{}\n" else text });
+        var m = try manifest.Manifest.parseFromYaml(gpa, case.yaml);
+        defer m.deinit();
+        const neighbours: Neighbours = .{ .repo = case.repo, .pkg_rel = case.pkg_rel, .deps = m.deps.items };
+        const folder = validateStandalonePackage(gpa, dir.fd, &m, &neighbours);
+        const archive = validateStandaloneArchive(gpa, dir.fd, "pkg", &neighbours);
+        if (case.ok) {
+            try std.testing.expect(try folder);
+            try archive;
+        } else {
+            try std.testing.expectError(error.NotStandalone, folder);
+            try std.testing.expectError(error.NotStandalone, archive);
+        }
+    }
+
+    // A build file in a folder of the package starts from that folder.
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.zig", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = ".{ .p = \"../sib\" }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tools/build.zig", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tools/build.zig.zon", .data = ".{ .p = \"../../sib\" }\n" });
+    var m = try manifest.Manifest.parseFromYaml(gpa, own);
+    defer m.deinit();
+    const neighbours: Neighbours = .{ .repo = repo, .pkg_rel = "packages/pkg", .deps = m.deps.items };
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, fd: fsopen.Fd, mf: *const manifest.Manifest, n: *const Neighbours) !void {
+            try std.testing.expect(try validateStandalonePackage(a, fd, mf, n));
+            try validateStandaloneArchive(a, fd, "pkg", n);
+        }
+    }.body, .{ dir.fd, &m, &neighbours });
+    try std.testing.expect(runs >= 2);
 }
 
 test "error-path: validateStandalonePackage" {
@@ -1173,7 +1570,7 @@ test "error-path: validateStandalonePackage" {
         fn runClean(a: Allocator, dir_path: []const u8, mf: *const manifest.Manifest) !void {
             var dir_h = try fsopen.openDir(a, fsopen.CWD, dir_path, .{ .source = .typed, .max_bytes = 0 });
             defer dir_h.close();
-            const has_bz = try validateStandalonePackage(a, dir_h.fd, mf);
+            const has_bz = try validateStandalonePackage(a, dir_h.fd, mf, &no_neighbours);
             try std.testing.expect(has_bz);
         }
     }.runClean, .{ clean_root, &m_clean });
@@ -1192,7 +1589,7 @@ test "error-path: validateStandalonePackage" {
         defer gpa.free(root);
         var dir_h = try fsopen.openDir(gpa, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
         defer dir_h.close();
-        try std.testing.expectError(error.NotStandalone, validateStandalonePackage(gpa, dir_h.fd, &m_clean));
+        try std.testing.expectError(error.NotStandalone, validateStandalonePackage(gpa, dir_h.fd, &m_clean, &no_neighbours));
     }
 
     // 3. Red test: build.zig.zon with absolute path is refused.
@@ -1208,7 +1605,7 @@ test "error-path: validateStandalonePackage" {
         defer gpa.free(root);
         var dir_h = try fsopen.openDir(gpa, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
         defer dir_h.close();
-        try std.testing.expectError(error.NotStandalone, validateStandalonePackage(gpa, dir_h.fd, &m_clean));
+        try std.testing.expectError(error.NotStandalone, validateStandalonePackage(gpa, dir_h.fd, &m_clean, &no_neighbours));
     }
 
     // 4. Red test: build.zig with ../ path literal is refused.
@@ -1223,7 +1620,7 @@ test "error-path: validateStandalonePackage" {
         defer gpa.free(root);
         var dir_h = try fsopen.openDir(gpa, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
         defer dir_h.close();
-        try std.testing.expectError(error.NotStandalone, validateStandalonePackage(gpa, dir_h.fd, &m_clean));
+        try std.testing.expectError(error.NotStandalone, validateStandalonePackage(gpa, dir_h.fd, &m_clean, &no_neighbours));
     }
 
     // 5. Red test: manifest invoking `zig build` without build.zig is refused.
@@ -1234,7 +1631,7 @@ test "error-path: validateStandalonePackage" {
         defer gpa.free(root);
         var dir_h = try fsopen.openDir(gpa, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
         defer dir_h.close();
-        try std.testing.expectError(error.NotStandalone, validateStandalonePackage(gpa, dir_h.fd, &m_clean));
+        try std.testing.expectError(error.NotStandalone, validateStandalonePackage(gpa, dir_h.fd, &m_clean, &no_neighbours));
     }
 
     // 6. Control: non-Zig package (no build.zig, no build.zig.zon, no zig build script) returns false.
@@ -1247,7 +1644,7 @@ test "error-path: validateStandalonePackage" {
         defer dir_h.close();
         var m_plain = try manifest.Manifest.initDefault(gpa, "plain");
         defer m_plain.deinit();
-        try std.testing.expectEqual(false, try validateStandalonePackage(gpa, dir_h.fd, &m_plain));
+        try std.testing.expectEqual(false, try validateStandalonePackage(gpa, dir_h.fd, &m_plain, &no_neighbours));
     }
 }
 
@@ -1277,7 +1674,7 @@ test "error-path: validateStandaloneArchive, validateStandaloneArchiveCollectRef
         fn body(a: Allocator, root_p: []const u8) !void {
             var dir_h = try fsopen.openDir(a, fsopen.CWD, root_p, .{ .source = .typed, .max_bytes = 0 });
             defer dir_h.close();
-            try validateStandaloneArchive(a, dir_h.fd, "pkg");
+            try validateStandaloneArchive(a, dir_h.fd, "pkg", &no_neighbours);
             var refs: std.ArrayListUnmanaged([]u8) = .empty;
             defer {
                 for (refs.items) |r| a.free(r);
@@ -1304,7 +1701,7 @@ test "error-path: validateStandaloneArchive, validateStandaloneArchiveCollectRef
         defer gpa.free(r);
         var dh = try fsopen.openDir(gpa, fsopen.CWD, r, .{ .source = .typed, .max_bytes = 0 });
         defer dh.close();
-        try std.testing.expectError(error.NotStandalone, validateStandaloneArchive(gpa, dh.fd, "pkg"));
+        try std.testing.expectError(error.NotStandalone, validateStandaloneArchive(gpa, dh.fd, "pkg", &no_neighbours));
     }
 
     // 3. Escaping archive root (../../../outside) -> NotStandalone.
@@ -1318,7 +1715,7 @@ test "error-path: validateStandaloneArchive, validateStandaloneArchiveCollectRef
         defer gpa.free(r);
         var dh = try fsopen.openDir(gpa, fsopen.CWD, r, .{ .source = .typed, .max_bytes = 0 });
         defer dh.close();
-        try std.testing.expectError(error.NotStandalone, validateStandaloneArchive(gpa, dh.fd, "pkg"));
+        try std.testing.expectError(error.NotStandalone, validateStandaloneArchive(gpa, dh.fd, "pkg", &no_neighbours));
     }
 
     // 4. Missing root LICENSE -> NotStandalone.
@@ -1331,7 +1728,7 @@ test "error-path: validateStandaloneArchive, validateStandaloneArchiveCollectRef
         defer gpa.free(r);
         var dh = try fsopen.openDir(gpa, fsopen.CWD, r, .{ .source = .typed, .max_bytes = 0 });
         defer dh.close();
-        try std.testing.expectError(error.NotStandalone, validateStandaloneArchive(gpa, dh.fd, "pkg"));
+        try std.testing.expectError(error.NotStandalone, validateStandaloneArchive(gpa, dh.fd, "pkg", &no_neighbours));
     }
 
     // 5. Absolute path in build.zig.zon -> NotStandalone.
@@ -1349,7 +1746,7 @@ test "error-path: validateStandaloneArchive, validateStandaloneArchiveCollectRef
         defer gpa.free(r);
         var dh = try fsopen.openDir(gpa, fsopen.CWD, r, .{ .source = .typed, .max_bytes = 0 });
         defer dh.close();
-        try std.testing.expectError(error.NotStandalone, validateStandaloneArchive(gpa, dh.fd, "pkg"));
+        try std.testing.expectError(error.NotStandalone, validateStandaloneArchive(gpa, dh.fd, "pkg", &no_neighbours));
     }
 
     // 6. build.zig.zon without sibling build.zig -> NotStandalone.
@@ -1366,7 +1763,7 @@ test "error-path: validateStandaloneArchive, validateStandaloneArchiveCollectRef
         defer gpa.free(r);
         var dh = try fsopen.openDir(gpa, fsopen.CWD, r, .{ .source = .typed, .max_bytes = 0 });
         defer dh.close();
-        try std.testing.expectError(error.NotStandalone, validateStandaloneArchive(gpa, dh.fd, "pkg"));
+        try std.testing.expectError(error.NotStandalone, validateStandaloneArchive(gpa, dh.fd, "pkg", &no_neighbours));
     }
 
     // 7. Symlink inside archive -> NotStandalone.
@@ -1381,7 +1778,7 @@ test "error-path: validateStandaloneArchive, validateStandaloneArchiveCollectRef
         defer gpa.free(r);
         var dh = try fsopen.openDir(gpa, fsopen.CWD, r, .{ .source = .typed, .max_bytes = 0 });
         defer dh.close();
-        try std.testing.expectError(error.NotStandalone, validateStandaloneArchive(gpa, dh.fd, "pkg"));
+        try std.testing.expectError(error.NotStandalone, validateStandaloneArchive(gpa, dh.fd, "pkg", &no_neighbours));
     }
 }
 

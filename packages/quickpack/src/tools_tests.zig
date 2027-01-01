@@ -212,6 +212,8 @@ test "tools (T1, T2, #504): HF fetch passes HF_TOKEN only via -K - stdin, never 
     try env_map.put(alloc, "PATH", fake_path);
     try env_map.put(alloc, declaration.HF_TOKEN_VAR, secret_tok);
     try env_map.put(alloc, "https_proxy", "http://proxy.internal:3128");
+    try env_map.put(alloc, "all_proxy", "socks5h://lower.internal:1080");
+    try env_map.put(alloc, "ALL_PROXY", "socks5h://upper.internal:1080");
     try env_map.put(alloc, "SSL_CERT_FILE", "/etc/ssl/cert.pem");
     try env_map.put(alloc, "UNRELATED_SECRET", "must_not_leak");
 
@@ -262,6 +264,8 @@ test "tools (T1, T2, #504): HF fetch passes HF_TOKEN only via -K - stdin, never 
 
         // Proxy and CA vars allowlisted.
         try std.testing.expect(containsLine(env_txt, "https_proxy=http://proxy.internal:3128"));
+        try std.testing.expect(containsLine(env_txt, "all_proxy=socks5h://lower.internal:1080"));
+        try std.testing.expect(containsLine(env_txt, "ALL_PROXY=socks5h://upper.internal:1080"));
         try std.testing.expect(containsLine(env_txt, "SSL_CERT_FILE=/etc/ssl/cert.pem"));
 
         // T2 hardening flags on every call (`-q` first).
@@ -1800,7 +1804,7 @@ test "tools (TL-2): git_publish hardening and openBatch truncated/garbled refusa
     }
     try std.testing.expectError(
         error.EndOfStream,
-        publish_odb.extractCommitTreeFromOdb(alloc, io, tools.EnvLookup.fromMap(&env_map), abs_root, commit_sha, trunc_dest, &trunc_manifests, &gitlinks),
+        publish_odb.extractCommitTreeFromOdb(alloc, io, tools.EnvLookup.fromMap(&env_map), abs_root, commit_sha, trunc_dest, null, &trunc_manifests, &gitlinks),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "out_trunc", .{}));
 
@@ -1815,7 +1819,7 @@ test "tools (TL-2): git_publish hardening and openBatch truncated/garbled refusa
     }
     try std.testing.expectError(
         error.CommandFailed,
-        publish_odb.extractCommitTreeFromOdb(alloc, io, tools.EnvLookup.fromMap(&env_map), abs_root, commit_sha, garb_dest, &garb_manifests, &gitlinks),
+        publish_odb.extractCommitTreeFromOdb(alloc, io, tools.EnvLookup.fromMap(&env_map), abs_root, commit_sha, garb_dest, null, &garb_manifests, &gitlinks),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "out_garb", .{}));
 
@@ -1828,7 +1832,7 @@ test "tools (TL-2): git_publish hardening and openBatch truncated/garbled refusa
         for (ok_manifests.items) |p| alloc.free(p);
         ok_manifests.deinit(alloc);
     }
-    try publish_odb.extractCommitTreeFromOdb(alloc, io, tools.EnvLookup.fromMap(&env_map), abs_root, commit_sha, ok_dest, &ok_manifests, &gitlinks);
+    try publish_odb.extractCommitTreeFromOdb(alloc, io, tools.EnvLookup.fromMap(&env_map), abs_root, commit_sha, ok_dest, null, &ok_manifests, &gitlinks);
     try std.testing.expectEqual(@as(usize, 1), ok_manifests.items.len);
     try std.testing.expectEqual(@as(usize, 0), gitlinks.items.len);
     const st_big = try tmp.dir.statFile(io, "out_ok/big.bin", .{});

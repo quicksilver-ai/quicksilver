@@ -36,6 +36,7 @@ package:
   license: Apache-2.0
   header: include/my_lib.h
   description: "Short summary of the library"
+  tags: [inference, metal]
 
 entrypoints:
   default:
@@ -54,8 +55,12 @@ Key conventions:
 - Always use `{ext}` in `library:` so `qpk` resolves `.dylib` on macOS and `.so` on Linux.
 - Declare `package.header` pointing to your umbrella C header (local `#include "..."` files are followed automatically by `qpk inspect`).
 - Document every exported C function or `extern const` symbol with an immediately preceding `//` or `/* ... */` comment (no blank line between the comment and the declaration).
+- `package.tags` is optional. It is a list of words that help users find the package in the search on [qsrv.ai](https://qsrv.ai). Give at most 10 tags. Each tag has 1 to 24 characters: lowercase letters `a-z`, digits `0-9` and `-`. It starts with a letter or a digit. Do not give a tag two times. `qpk` refuses a manifest that breaks these rules, and names the bad tag. Tags have no effect on how `qpk` resolves, locks, installs or publishes the package. `qpk publish --check` checks them as it checks all fields of the manifest.
 - Set `package.standalone: false` in a package that only works inside its own repository. `qpk` then refuses to install it and says so. A project can still take its source with `source_only: true` on the dependency.
-- In a project, `files:` on a Git dependency lists the paths of the repository to install. For Quicksilver's own packages, also `backend:metal` and `backend:cuda`, the list in the installed commit (`scripts/qpk-paths.tsv`) replaces it. `qpk` does not install other paths that you add there, and prints a note for each one.
+- Use `source_only: true` for a dependency that your build compiles itself. `qpk` gives your build the files as they are, and does not run a build of that package, unless your dependency has its own `build:` or another dependency needs the package built.
+- A package in a repository with several packages can use another one from there. Name it in `quickpack.yaml` with its `repo:`, its `subdir:` and a version range, and use its folder in `build.zig.zon`, for example `.path = "../qsyaml"`. `qpk publish` refuses every other path with `..` in `build.zig.zon`, and in `build.zig`. Only a dependency from another repository may be named in both files: it lies in `.quickpack/` at the top of the repository, for example `../../.quickpack/libs/<name>`.
+- In a project, `files:` on a Git dependency lists the paths of the repository to install. For `backend:metal` and `backend:cuda` of Quicksilver, the list in the installed commit (`packages/quickpack/qpk-paths.tsv`) replaces it. `qpk` does not install other paths that you add there, and prints a note for each one.
+- `qpk publish` checks such a neighbour (`../<folder>`) in the commit that you publish, so `quickpack.lock` need not name it. Its version there must fit your range, and it must not have `publish: false`. Only a dependency with `source_only: true` may have it, and only if you publish with a ready-built archive (`--asset`): users of that archive do not need the dependency. The test build takes its files from that commit. What the dependency itself takes from another repository comes from its own lock, so run `qpk install --frozen` in its folder before you publish. `qpk publish --apply` also stops if the dependency has no release tag yet, or if its folder changed since that tag. So publish it first. Then you can publish all packages of a repository from one commit. `release.json` names the version, tag and commit of each one. This does not apply with `files:`, `patches:`, an adapter or `rev:`, nor with `--source-archive`. If your lock names one of them, the lock counts as for every other dependency.
 - A dependency with `source: path` works in your own project, and in a package that is itself a local folder. There the path starts at the folder of that package. `qpk` refuses it in every other package.
 - Patches, adapter files and shims that your package names for a dependency are files of your package. Commit them, and put them into each ready-built archive, unless the dependency has `source_only: true`. `qpk` never looks for them in the project of the user.
 - The adapter that your package gives a dependency may set variables for its build, and the user sees them before the approval. It may not set variables that decide which programs, libraries or caches the build uses, for example `PATH`, `HOME`, `DEVELOPER_DIR`, `GIT_*` or `ZIG_*`.
@@ -221,7 +226,8 @@ bin:
 - A path must not be empty, start with `/` or `-`, or contain `\`, control characters, or empty, `.` or `..` parts (`isSafeRelPath`).
 - qpk refuses a bad name or path, or a repeated name, with `InvalidManifest` when it reads the manifest.
 - qpk reserves `qpk-env`, `qpk-env.fish`, `env`, and `env.fish` and refuses them as `bin:` command names (`InvalidManifest` / `InvalidBinEntry`).
-- The target must exist after the build, be a regular file and be executable. Otherwise the install stops with `BinTargetNotFound`, `BinTargetNotRegular` or `BinTargetNotExecutable` (`packages/quickpack/src/bin_links.zig`). qpk checks this before it replaces the live install, so a failed check changes nothing. A `qpk add` in a project does not check, so the next `qpk install` reports the problem.
+- An install from source builds a package with `bin:` and without `entrypoints:` with its `scripts.build`, after the approval of the user. It runs no other script.
+- The target must exist after the build of your package, be a regular file and be executable. In a project, a `build:` of the dependency replaces your build, and qpk does not ask for the target then. Otherwise the install stops with `BinTargetNotFound`, `BinTargetNotRegular` or `BinTargetNotExecutable` (`packages/quickpack/src/bin_links.zig`). qpk checks this before it replaces the live install, so a failed check changes nothing. A `qpk add` in a project does not check, so the next `qpk install` reports the problem.
 
 qpk reconciles commands only for a [user install](QUICKPACK-DESIGN.md#when-qpk-installs-for-your-user), across every mutating command (`qpk install`, `qpk add -g`, `qpk update -g`, `qpk rollback -g`, `qpk remove`, `qpk uninstall`, `qpk clean -g`). It links only direct dependencies of the user-global manifest, never transitive dependencies. A project install, project `qpk add`, `qpk add --no-install`, `qpk lock`, `qpk approve`, `--no-build`, and `--weight` do not add new command links. qpk ignores the `bin:` map of the root project. For the example above, the user gets the symlink `~/.local/bin/mytool`, which points to `zig-out/bin/mytool` in the installed copy of the package under `$QUICKPACK_HOME/global/.quickpack/`. Across installs, the first package that links a name keeps it. Within one install, a repeated name stops the install. [Package commands](QUICKPACK-DESIGN.md#package-commands-bin) describes the name clashes that qpk refuses, and [PATH and shell start files](QUICKPACK-DESIGN.md#path-and-shell-start-files) the start files that it can edit.
 
@@ -448,6 +454,8 @@ The section [Signed releases](../packages/quickpack/README.md#signed-releases) o
 qpk publish --apply
 ```
 
+In a repository with several packages, this publishes the package in the top folder and every package under `packages/`. `--package <name>` takes only one of them. To publish a package in another folder, name the folder: `qpk publish --apply --folder src`. Write the path from the top folder of the repository.
+
 Without `--asset`, the release has only your source archive. `qpk` still signs it, but users build it from source. In a script, add `--yes`. A published version cannot change, so raise the version to correct a mistake.
 
 If your package is in a subfolder of the repository, its release does not get the `CITATIONS.md` of the top folder. If you want one in the release, put a `CITATIONS.md` in the package's own folder.
@@ -549,6 +557,8 @@ qpk registry add <org>/<repo>
 ```
 
 3. Look at the result with `qpk registry show <org>`.
+
+To help users find your package in the search, add [`tags:`](#native-c-abi-library-kind-lib) under `package:` in `quickpack.yaml`.
 
 Instead of `qpk registry add`, you can run `qpk publish --apply --register`. It signs the release and the listing with the same key. Before it changes anything on GitHub, `qpk` checks that the organization is registered and that your key is a member. It lists the repository only after every release is public. If only the listing fails, the release stays public: run `qpk registry add <org>/<repo>`. `qpk publish --check --register` checks the same and changes nothing.
 

@@ -7,7 +7,7 @@
 //! 1. Every Metal kernel file (`.metal`, `.qk.hpp`, `.qkh.hpp`, `kernels/**/*.h`) that
 //!    includes or names an upstream MLX kernel file (or has a `qs_mlx_*` filename) carries
 //!    an Apple Inc. copyright + MIT attribution header in its top 15 lines.
-//! 2. Root `LICENSE` and `THIRD-PARTY-MLX.txt` exist and are non-empty, `scripts/qpk-paths.tsv`
+//! 2. Root `LICENSE` and `THIRD-PARTY-MLX.txt` exist and are non-empty, `packages/quickpack/qpk-paths.tsv`
 //!    lists both in every required section, and bundled Python wheel copies match root byte-for-byte.
 
 const std = @import("std");
@@ -52,7 +52,7 @@ const GENERIC_MLX_BASENAMES = [_][]const u8{
 const REQUIRED_PACKAGING_PATHS = [_][]const u8{
     "LICENSE",
     "THIRD-PARTY-MLX.txt",
-    "scripts/qpk-paths.tsv",
+    "packages/quickpack/qpk-paths.tsv",
     "bindings/python/LICENSE",
     "bindings/python/THIRD-PARTY-MLX.txt",
     "packages/mlx_stock_metal/jit/utils_preamble.metal",
@@ -266,20 +266,20 @@ pub fn checkFiles(
         try report.addFinding(allocator, "THIRD-PARTY-MLX.txt", 1, 1, ROW_ID, "missing or empty root THIRD-PARTY-MLX.txt", "THIRD-PARTY-MLX.txt");
     }
 
-    // 3. Structured packaging lists (`scripts/qpk-paths.tsv`) and bundled Python license copies
+    // 3. Structured packaging lists (`packages/quickpack/qpk-paths.tsv`) and bundled Python license copies
     //    must carry both LICENSE and THIRD-PARTY-MLX.txt.
-    if (findFileBytes(files, "scripts/qpk-paths.tsv")) |tsv| {
+    if (findFileBytes(files, "packages/quickpack/qpk-paths.tsv")) |tsv| {
         for (REQUIRED_QPK_SECTIONS) |sec| {
             for ([_][]const u8{ "LICENSE", "THIRD-PARTY-MLX.txt" }) |lic| {
                 if (!tsvSectionContains(tsv, sec, lic)) {
-                    const msg = try std.fmt.allocPrint(allocator, "scripts/qpk-paths.tsv section '{s}' missing '{s}'", .{ sec, lic });
+                    const msg = try std.fmt.allocPrint(allocator, "packages/quickpack/qpk-paths.tsv section '{s}' missing '{s}'", .{ sec, lic });
                     defer allocator.free(msg);
-                    try report.addFinding(allocator, "scripts/qpk-paths.tsv", 1, 1, ROW_ID, msg, sec);
+                    try report.addFinding(allocator, "packages/quickpack/qpk-paths.tsv", 1, 1, ROW_ID, msg, sec);
                 }
             }
         }
     } else {
-        try report.addFinding(allocator, "scripts/qpk-paths.tsv", 1, 1, ROW_ID, "missing scripts/qpk-paths.tsv", "scripts/qpk-paths.tsv");
+        try report.addFinding(allocator, "packages/quickpack/qpk-paths.tsv", 1, 1, ROW_ID, "missing packages/quickpack/qpk-paths.tsv", "packages/quickpack/qpk-paths.tsv");
     }
 
     if (has_bindings_python) {
@@ -321,7 +321,7 @@ fn makeMinimalCleanFiles(lic: []const u8, mlx_lic: []const u8) [6]walk.WalkedFil
     return .{
         .{ .rel_path = @constCast("LICENSE"), .bytes = @constCast(lic) },
         .{ .rel_path = @constCast("THIRD-PARTY-MLX.txt"), .bytes = @constCast(mlx_lic) },
-        .{ .rel_path = @constCast("scripts/qpk-paths.tsv"), .bytes = @constCast(tsv) },
+        .{ .rel_path = @constCast("packages/quickpack/qpk-paths.tsv"), .bytes = @constCast(tsv) },
         .{ .rel_path = @constCast("bindings/python/LICENSE"), .bytes = @constCast(lic) },
         .{ .rel_path = @constCast("bindings/python/THIRD-PARTY-MLX.txt"), .bytes = @constCast(mlx_lic) },
         .{ .rel_path = @constCast("packages/mlx_stock_metal/jit/utils_preamble.metal"), .bytes = @constCast("// Copyright © 2025 Apple Inc.\n") },
@@ -344,7 +344,8 @@ test "MLX-ATTR: clean tree passes, missing headers and packaging lists fail clos
         });
         try files.append(a, .{
             .rel_path = @constCast("packages/groups/nax/kernels/qs_mxfp.metal"),
-            .bytes = @constCast("// SPDX-License-Identifier: Apache-2.0\n// 100% original Quicksilver MSL.\nkernel void k() {}\n"),
+            .bytes = @constCast("// SPDX-License-Identifier: Apache-2.0\n" ++
+                "// 100% original Quicksilver MSL.\nkernel void k() {}\n"),
         });
         var rep: root.Report = .{};
         defer rep.deinit(a);
@@ -368,7 +369,8 @@ test "MLX-ATTR: clean tree passes, missing headers and packaging lists fail clos
         try files.appendSlice(a, &base);
         try files.append(a, .{
             .rel_path = @constCast("packages/groups/ops/kernels/qs_mlx_compiled_act.metal"),
-            .bytes = @constCast("// SPDX-License-Identifier: Apache-2.0\n#include \"mlx/backend/metal/kernels/unary_ops.h\"\n"),
+            .bytes = @constCast("// SPDX-License-Identifier: Apache-2.0\n" ++
+                "#include \"mlx/backend/metal/kernels/unary_ops.h\"\n"),
         });
         var rep: root.Report = .{};
         defer rep.deinit(a);
@@ -384,7 +386,8 @@ test "MLX-ATTR: clean tree passes, missing headers and packaging lists fail clos
         try files.appendSlice(a, &base);
         try files.append(a, .{
             .rel_path = @constCast("packages/groups/ops/kernels/qs_ops_sdpa.qk.hpp"),
-            .bytes = @constCast("// SPDX-License-Identifier: Apache-2.0\n// Matches sdpa_vector.h line-for-line\n"),
+            .bytes = @constCast("// SPDX-License-Identifier: Apache-2.0\n" ++
+                "// Matches sdpa_vector.h line-for-line\n"),
         });
         var rep: root.Report = .{};
         defer rep.deinit(a);
@@ -393,7 +396,7 @@ test "MLX-ATTR: clean tree passes, missing headers and packaging lists fail clos
         try std.testing.expectEqualStrings(ROW_ID, rep.findings.items[0].row_id);
     }
 
-    // 4. Mutant: scripts/qpk-paths.tsv drops THIRD-PARTY-MLX.txt from metal_files -> MLX-ATTR finding.
+    // 4. Mutant: packages/quickpack/qpk-paths.tsv drops THIRD-PARTY-MLX.txt from metal_files -> MLX-ATTR finding.
     {
         var files = base;
         files[2].bytes = @constCast(
@@ -407,7 +410,7 @@ test "MLX-ATTR: clean tree passes, missing headers and packaging lists fail clos
         defer rep.deinit(a);
         try checkFiles(a, &files, &names, true, &rep);
         try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
-        try std.testing.expectEqualStrings("scripts/qpk-paths.tsv", rep.findings.items[0].path);
+        try std.testing.expectEqualStrings("packages/quickpack/qpk-paths.tsv", rep.findings.items[0].path);
     }
 
     // 5. Mutant: copied license file drifts from root -> MLX-ATTR finding.

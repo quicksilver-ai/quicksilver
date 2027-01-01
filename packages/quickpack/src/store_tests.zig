@@ -9,6 +9,10 @@ const fetcher = @import("fetcher.zig");
 const license = @import("license.zig");
 const store = @import("store.zig");
 
+comptime {
+    _ = @import("flush_tests.zig");
+}
+
 const posix_c = struct {
     extern "c" fn symlink(target: [*:0]const u8, path: [*:0]const u8) c_int;
 };

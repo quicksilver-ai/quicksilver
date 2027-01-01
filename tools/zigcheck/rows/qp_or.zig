@@ -272,8 +272,8 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdPublish" },
                 .name = "ManifestNotFound",
-                .count = 1,
-                .reason = "emits domain ManifestNotFound when publish target has no quickpack.yaml",
+                .count = 2,
+                .reason = "emits domain ManifestNotFound when the repository or the --folder has no quickpack.yaml",
                 .remover = "none: domain absent error producer",
             },
             .{
@@ -783,7 +783,7 @@ pub const rows = [_]Row{
                 .remover = "none: heuristic metadata parser",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/approval.zig", .decl = "check" },
+                .site = .{ .path = "packages/quickpack/src/approval.zig", .decl = "isPermit" },
                 .name = "switch_arm",
                 .count = 1,
                 .reason = "treats oversized corrupt permit (fsopen.Error.TooLarge) as invalid so grant atomically replaces it",
@@ -1525,7 +1525,7 @@ pub const rows = [_]Row{
                 .remover = "none: absence is an answer of the proof",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "classifyFile" },
+                .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "checkFile" },
                 .name = "catch",
                 .count = 1,
                 .reason = "records HIGH finding on unreadable file and continues scanning before non-zero exit",

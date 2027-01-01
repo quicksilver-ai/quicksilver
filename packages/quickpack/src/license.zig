@@ -979,13 +979,17 @@ pub fn fingerprintLicenseText(text: []const u8) ?[]const u8 {
 /// Returns true iff `tail` is strictly the closing tail of an enclosing string literal:
 /// optional line/tab/null escapes (`\n`, `\r`, `\t`, `\0`), followed by a closing quote
 /// (`"`, `'`, or `` ` ``), followed only by closing delimiters (`)`, `]`, `}`, `;`, `,`,
-/// or horizontal whitespace). Any other trailing content returns false so malformed or
-/// multi-license headers remain intact and fail closed.
+/// or horizontal whitespace). A `++` at the end of the line may follow the quote if the string
+/// ends its own line with `\n`: without the `\n`, the next string could continue the license name.
+/// Any other trailing content returns false so malformed or multi-license headers remain intact
+/// and fail closed.
 fn isStringLiteralTail(tail: []const u8) bool {
     var i: usize = 0;
+    var ends_line = false;
     while (i + 1 < tail.len and tail[i] == '\\') {
         const esc = tail[i + 1];
         if (esc == 'n' or esc == 'r' or esc == 't' or esc == '0') {
+            if (esc == 'n') ends_line = true;
             i += 2;
         } else {
             return false;
@@ -995,6 +999,7 @@ fn isStringLiteralTail(tail: []const u8) bool {
     const q = tail[i];
     if (q != '"' and q != '\'' and q != '`') return false;
     i += 1;
+    if (ends_line and std.mem.eql(u8, std.mem.trim(u8, tail[i..], " \t\r"), "++")) return true;
     while (i < tail.len) : (i += 1) {
         switch (tail[i]) {
             ')', ']', '}', ';', ',', ' ', '\t', '\r' => {},
@@ -3787,6 +3792,7 @@ test "cleanSpdxRest terminates string-literal SPDX headers while failing closed 
     try std.testing.expectEqualStrings("Apache-2.0", cleanSpdxRest(" Apache-2.0\\n\");"));
     try std.testing.expectEqualStrings("Apache-2.0", cleanSpdxRest(" Apache-2.0\\n\"));"));
     try std.testing.expectEqualStrings("Apache-2.0", cleanSpdxRest(" Apache-2.0\");"));
+    try std.testing.expectEqualStrings("Apache-2.0", cleanSpdxRest(" Apache-2.0\\n\" ++"));
     try std.testing.expectEqualStrings("MIT", cleanSpdxRest(" 'MIT');"));
     try std.testing.expectEqualStrings("(MIT OR Apache-2.0)", cleanSpdxRest(" (MIT OR Apache-2.0)\\n\");"));
     try std.testing.expectEqualStrings("Apache-2.0 WITH LLVM-exception", cleanSpdxRest(" Apache-2.0 WITH LLVM-exception */"));
@@ -3802,6 +3808,7 @@ test "cleanSpdxRest terminates string-literal SPDX headers while failing closed 
     try std.testing.expectEqual(LicenseCategory.proprietary_or_nc, classifySpdx(cleanSpdxRest(" CC-BY-NC-4.0\"")));
     try std.testing.expectEqual(LicenseCategory.strong_copyleft, classifySpdx(cleanSpdxRest(" GPL-3.0-only\\n\");")));
     try std.testing.expectEqual(LicenseCategory.strong_copyleft, classifySpdx(cleanSpdxRest(" Apache-2.0 AND GPL-3.0-only\\n\");")));
+    try std.testing.expectEqual(LicenseCategory.strong_copyleft, classifySpdx(cleanSpdxRest(" GPL-3.0-only\\n\" ++")));
 
     // 3. Multi-license non-SPDX separators and malformed quote/backslash headers must NOT
     // truncate trailing copyleft terms (fail closed as unknown_or_missing).
@@ -3830,6 +3837,10 @@ test "cleanSpdxRest terminates string-literal SPDX headers while failing closed 
             \\// SPDX-License-Identifier: Apache-2.0
             \\pub fn emit(w: anytype) !void {
             \\    try w.writeAll("// SPDX-License-Identifier: Apache-2.0\n");
+            \\    try w.writeAll(
+            \\        "// SPDX-License-Identifier: Apache-2.0\n" ++
+            \\            "// generated\n",
+            \\    );
             \\}
             \\
             ,
@@ -3876,6 +3887,10 @@ test "cleanSpdxRest terminates string-literal SPDX headers while failing closed 
         "pub const c = \"// " ++ MARKER_ASCII ++ " CC-BY-NC-4.0\\n\";\n",
         "pub const d = \"// " ++ MARKER_ASCII ++ " CC-BY-NC-4.0\";\n",
         "pub const e = \"// " ++ MARKER_ASCII ++ " MIT_Evil\\n\";\n",
+        "pub const f = \"// " ++ MARKER_ASCII ++ " GPL-3.0-only\\n\" ++\n    \"\";\n",
+        "pub const g = \"// " ++ MARKER_ASCII ++ " MIT\" ++\n    \" AND GPL-3.0-only\\n\";\n",
+        "pub const h = \"// " ++ MARKER_ASCII ++ " MIT\\n\" ++ \" AND GPL-3.0-only\";\n",
+        "// " ++ MARKER_ASCII ++ " GPL-3.0-only\n",
         "// " ++ MARKER_ASCII ++ " MIT; GPL-3.0-only\n",
         "// " ++ MARKER_ASCII ++ " MIT, GPL-3.0-only\n",
         "// " ++ MARKER_ASCII ++ " MIT \"AND GPL-3.0-only\"\n",

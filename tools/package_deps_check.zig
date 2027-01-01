@@ -66,14 +66,10 @@ pub const OutsideRead = struct {
     path: []const u8,
 };
 
-/// Known outside reads. Each package here declares other neighbours, so nobody takes it for one that builds alone. Declare a new
-/// neighbour and use it with `b.dependency`; do not add it here. A stale row fails.
+/// Known outside reads. A neighbour does not belong here: declare it and use it with `b.dependency`. A stale row fails.
 pub const OUTSIDE_READS = [_]OutsideRead{
-    .{ .build_rel = "packages/quickpack/build.zig", .path = "../../scripts/qpk-paths.tsv" },
-    .{ .build_rel = "packages/quickserve/build.zig", .path = "../../recipes" },
-    .{ .build_rel = "packages/quickserve/build.zig", .path = "../quickengine/src/root.zig" },
-    .{ .build_rel = "packages/quickserve/build.zig", .path = "../quickformats/src/root.zig" },
-    .{ .build_rel = "packages/quickserve/build.zig", .path = "../quickstream/src/root.zig" },
+    // Source of another repository without a `build.zig`. `quickpack.yaml` names it, and qpk puts it there.
+    .{ .build_rel = "packages/quicktok/build.zig", .path = "../../.quickpack/libs/mlx_serve_text" },
 };
 
 /// A5 (#1644): the folders below the core, the only ones outside `src/` that a file in `src/` may import. Outside its tests, each imports
@@ -81,6 +77,8 @@ pub const OUTSIDE_READS = [_]OutsideRead{
 /// A row that neither the core nor another row imports is stale and fails.
 pub const CORE_DEPS = [_][]const u8{
     "packages/fsopen",
+    "packages/op_contract",
+    "packages/qs_nonfinite",
     "packages/qsenv",
     "packages/qslifecycle",
     "packages/qsyaml",
@@ -98,6 +96,13 @@ pub const CoreHook = struct {
 pub const CORE_HOOKS = [_]CoreHook{
     .{ .name = "aot_hook_impl", .file = "src/aot_hook.zig" },
 };
+
+fn isCoreHook(name: []const u8) bool {
+    for (CORE_HOOKS) |h| {
+        if (std.mem.eql(u8, h.name, name)) return true;
+    }
+    return false;
+}
 
 /// The core tests that use the shared helpers in `packages/qs_test_support`. Some helpers there import `quickmlx`, so a new test in
 /// `src/` does not get a row: move it to the package that it needs. The rows go when the helpers that need only the core are apart (#1644).
@@ -414,6 +419,8 @@ pub const ImportMap = struct {
             const acc = kv.value_ptr.*;
             // `units` keeps R4's group-local rule.
             if (std.mem.eql(u8, name, "units")) continue;
+            // The module of a core hook comes from the core or from the package above it; A5 checks who imports it.
+            if (isCoreHook(name)) continue;
 
             const distinct_targets: usize = acc.dirs.items.len +
                 @as(usize, if (acc.has_options) 1 else 0) +

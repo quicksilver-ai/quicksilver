@@ -20,6 +20,11 @@ dependencies:
     repo: quicksilver-ai/quicksilver
     subdir: packages/mlx_stock_metal
     version: "^0.1.0"
+  op_contract:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/op_contract
+    version: "^0.1.0"
   quickgroup-common:
     source: github
     repo: quicksilver-ai/quicksilver
@@ -29,9 +34,4 @@ dependencies:
     source: github
     repo: quicksilver-ai/quicksilver
     subdir: packages/groups/fusion
-    version: "^0.1.0"
-  quickgroup-nax:
-    source: github
-    repo: quicksilver-ai/quicksilver
-    subdir: packages/groups/nax
     version: "^0.1.0"

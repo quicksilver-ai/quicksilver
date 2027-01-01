@@ -87,23 +87,28 @@ An API key is optional. Prefer `--api-key-file <path>`, which reads the key from
 
 ### With a real model
 
-Install an engine and a weight pack into a project folder with [`qpk`](../quickpack/README.md). Then run `qsrv` in that folder without options. It finds both by itself.
-
-For example, the Qwen4 engine runs on a Mac with an M5-family chip and macOS 27.2 or newer:
+Install an engine for your user with [`qpk`](../quickpack/README.md), then start it by its name. For example, the Qwen4 engine runs on a Mac with an M5-family chip and macOS 27.2 or newer:
 
 ```sh
-mkdir qwen4-serve && cd qwen4-serve
-qpk init
-qpk add github:quicksilver-ai/qwen4@0.1.0
+qpk install -g qsrv
+qpk install -g qwen4
+qsrv qwen4
 ```
 
-`@0.1.0` installs its signed, ready-built release. Its weight packs come from Hugging Face. The [qwen4 README](https://github.com/quicksilver-ai/qwen4/blob/v0.1.0/README.md#get-a-model-pack) says which pack to download and how to start `qsrv` with it.
+This needs `qpk` 0.7.3, `qsrv` 0.1.3 and `qwen4` 0.2.0 or newer. `qwen4` 0.2.0 does not start with an older `qsrv`, so install `qsrv` first, as shown. If you already have an older `qsrv`, run `qpk update -g qsrv` first. If you have `qwen4` 0.1.x, `qpk update` stays below 0.2.0, so run `qpk add -g github:quicksilver-ai/qwen4@^0.2.0` once. `qpk install -g qwen4` installs the signed, ready-built engine. `qsrv qwen4` starts it with the recipe for your computer. On a terminal, `qsrv` 0.1.3 first lists the serving recipes of the engine, at every start. Press Enter to take the first one, which is the recipe for your computer.
+
+The engine names its weight packs, from the largest to the smallest. If none of them is installed, `qsrv` offers the first one that fits the memory of your computer, with its size. If you answer `y`, it runs `qpk install -g --weight <pack>` and then starts. Without a terminal, it prints that command and stops. If no pack fits, it stops and says how much memory the smallest pack needs. The next start finds the pack and does not ask for it again. To use another pack, pass `--model <pack>`. The [qwen4 README](https://github.com/quicksilver-ai/qwen4#get-a-model-pack) describes the packs.
+
+The word after `qsrv` is the name of an installed engine. It chooses the engine if you installed several. If no engine has that name, `qsrv` lists the installed engines and the `qpk install` command for the name. The word is the same as `--engine <name>`, and you cannot pass both.
+
+In a project folder, install the engine without `-g`, and run `qsrv` in that folder. It finds the engine and the pack by itself.
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
 | `qsrv` | Starts the server, by default on `127.0.0.1:8080`. |
+| `qsrv <engine>` | Starts the server with the installed engine of that name, for example `qsrv qwen4`. It is a short form of `qsrv --engine <engine>` and takes the same options. If several engines are installed, the name chooses one. |
 | `qsrv recipe show` | Prints the detected device and every setting with its source. It loads no model. `--json` prints JSON. On a machine with several GPUs of the chosen maker, it exits with status 1 and the multi-GPU message below. |
 | `qsrv recipe help` | Lists the engine's own options, with the value that each one has now. It loads the engine library, but no model. `--json` prints JSON. |
 | `qsrv check-abi [--engine <pkg\|path>] [--json]` | For authors of model engines. Checks that `qsrv` can use the engine library: its functions, option list and recipes, and that it refuses a model folder without a model and bad options with a reason. It needs no weights and starts no server. A plugin that crashes or hangs is a failed check. The exit code is 0 if no check failed, 1 if one failed and 2 for wrong usage. It generates no tokens, so it does not test requests. It does not show whether the engine used the GPU before it refused, or that bad options were the reason for a refusal. With a library path it skips the recipes, because it does not know the package. |
@@ -176,6 +181,7 @@ When the server does not start:
 | Message | What to do |
 | --- | --- |
 | `failed to open builtin engine … no quickengine model backend registered` | `qsrv` found no engine. Install one, or pass `--engine`. |
+| `engine '…' is not installed (installed here for backend '…': …); run …` | The name after `qsrv` or `--engine` is not an installed engine. Correct it, or run the command in the message. |
 | `failed to open engine '…' … no quickengine model backend registered` | The library registered no model when it was loaded. See the [quickengine README](../quickengine/README.md#errors-and-limits). |
 | `failed to open engine '…' (InvalidEngineAbi): legacy qs_engine_v1 ABI is removed; …` | The engine was built with an older version of Quicksilver. Install or build a newer one. |
 | `failed to open engine '…' (EngineSymbolNotFound)` | The file is a library, but not an engine. Check the path. |
@@ -205,7 +211,7 @@ When a request fails, the body contains an `error` object with a message:
 | 408 | The request line and headers were not complete 30 seconds after their first byte arrived, the body stopped for more than 60 seconds, or the whole body took more than 10 minutes. `qsrv` closes the connection. A new connection that sends nothing for 30 seconds, or a kept-alive connection that sends no next request for 60 seconds, is closed without a response. |
 | 413 | The body is larger than `--max-body-bytes`, by default 4 MiB. |
 | 417 | The `Expect` header has a value other than `100-continue`. |
-| 429 | The queue of the engine is full (for example `quickengine`'s built-in runtime allows `max(max_concurrent * 4, 16)` waiting requests; `quickbatch`-backed engines have no fixed queue limit). Send the request again later. |
+| 429 | The queue of the engine is full. Each engine sets its own queue limit. The response includes `Retry-After: 1`; send the request again later. There is no server-side time limit for waiting in the queue. |
 | 431 | The request line and headers do not fit in 16 KiB. `qsrv` closes the connection. |
 | 500 | The engine failed, the server ran out of memory, or a forced `tool_choice` was not fulfilled (`tool_choice_unfulfilled`). |
 | 501 | Neither the weight pack nor the engine package has a chat template. Pass `--chat-template <file>` or use `/v1/completions`. |
@@ -231,6 +237,13 @@ zig build quickserve-quicktok-test -Dprecompile-metal=false
 ```
 
 The second command runs the HTTP tests with the real tokenizer.
+
+One more test needs a GPU, a real engine and two different packs of one model. It runs `qsrv kl-eval` on them and checks the report, not the size of the difference:
+
+```sh
+KL_TEST_ENGINE=<library> KL_TEST_REF_PACK=<folder> KL_TEST_PACK=<folder> \
+  zig build qsrv-kl-eval-packs-test -Dprecompile-metal=false
+```
 
 quickserve needs [quickengine](../quickengine/README.md), [quicktok](../quicktok/README.md), [quickstream](../quickstream/README.md), [quickdevice](../quickdevice/README.md), [quickpack](../quickpack/README.md) and the small packages in the [package overview](../README.md). No other package needs it.
 

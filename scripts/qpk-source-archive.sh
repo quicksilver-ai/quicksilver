@@ -9,7 +9,7 @@
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
-paths_tsv="$repo_root/scripts/qpk-paths.tsv"
+paths_tsv="$repo_root/packages/quickpack/qpk-paths.tsv"
 
 [[ -f "$paths_tsv" ]] || { echo "qpk-source-archive: missing $paths_tsv" >&2; exit 1; }
 
@@ -109,8 +109,8 @@ for item in paths:
       missing=1
     fi
   done
-  if ! grep -Fxq "scripts/qpk-paths.tsv" <<<"$wf_paths"; then
-    echo "qpk-source-archive: workflow $wf on.push.paths missing 'scripts/qpk-paths.tsv'" >&2
+  if ! grep -Fxq "packages/quickpack/qpk-paths.tsv" <<<"$wf_paths"; then
+    echo "qpk-source-archive: workflow $wf on.push.paths missing 'packages/quickpack/qpk-paths.tsv'" >&2
     missing=1
   fi
   exit "$missing"

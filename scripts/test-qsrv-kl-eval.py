@@ -13,9 +13,16 @@ model folder:
 - Equal weights in two folders give a KL divergence of exactly 0.
 - One changed weight gives the KL divergence that this script computes, in the rows that use it and in no other row.
 
+With --packs, one run with a real engine and two different packs of one model, for `zig build qsrv-kl-eval-packs-test`:
+- The report has all rows, the vocabulary of both packs, and a finite KL divergence above 0.
+- No server and no folder with logits is left.
+KL_TEST_ENGINE names the engine library, KL_TEST_REF_PACK and KL_TEST_PACK name the folders of the packs.
+
 Usage: scripts/test-qsrv-kl-eval.py <path-to-qsrv> <path-to-table-engine>
+       scripts/test-qsrv-kl-eval.py <path-to-qsrv> --packs
 """
 
+import glob
 import json
 import math
 import os
@@ -261,10 +268,81 @@ def case_runtime_changed_weight(qsrv, work):
     assert abs(report["top1_match_rate"] - (1 - len(rows) / (TOKENS - 1))) < 1e-12, report
 
 
+PACK_VARS = ("KL_TEST_ENGINE", "KL_TEST_REF_PACK", "KL_TEST_PACK")
+
+
+def check_pack_report(report, tokens, packs):
+    """What a run with two different packs of one model must report."""
+    assert report["tokens_compared"] == tokens - 1 and report["prompt_tokens"] == tokens, report
+    for pack in packs:
+        with open(os.path.join(pack, "config.json"), encoding="utf-8") as f:
+            config = json.load(f)
+        want = config.get("vocab_size") or config["text_config"]["vocab_size"]
+        assert report["vocab_size"] == want, f"the report has {report['vocab_size']} tokens in the vocabulary, {pack} has {want}"
+    for key in ("mean_kl", "peak_kl"):
+        assert math.isfinite(report[key]) and report[key] > 0, f"{key} is {report[key]}, not a finite number above 0"
+
+
+def leftovers():
+    """The folders with logits, and the servers that write into one."""
+    listed = subprocess.run(["ps", "-axww", "-o", "pid=,args="], check=True, capture_output=True, text=True).stdout
+    return set(glob.glob("/tmp/qsrv-kl-eval-*")) | {line for line in listed.splitlines() if "/tmp/qsrv-kl-eval-" in line}
+
+
+def run_packs(qsrv):
+    missing = [name for name in PACK_VARS if not os.environ.get(name)]
+    if missing:
+        sys.exit(f"FAIL: {', '.join(missing)} not set. This test needs a real engine and two different packs of one model:\n"
+                 "  KL_TEST_ENGINE=<library> KL_TEST_REF_PACK=<folder> KL_TEST_PACK=<folder> zig build qsrv-kl-eval-packs-test")
+    engine, ref_pack, pack = (os.path.abspath(os.environ[name]) for name in PACK_VARS)
+    before = leftovers()
+    env = {k: v for k, v in os.environ.items() if k not in ("QPK_DEVICE", "QSRV_RECIPE", "QSRV_MEMORY_BUDGET_MB")}
+    with tempfile.TemporaryDirectory(prefix="test-qsrv-kl-eval.") as empty:
+        done = subprocess.run([qsrv, "kl-eval", "--engine", engine, "--model", pack, "--ref-model", ref_pack, "--json"],
+                              cwd=empty, env=env, capture_output=True, text=True)
+    left = leftovers() - before
+    assert done.returncode == 0, f"exit code {done.returncode}:\n{done.stdout}\n{done.stderr}"
+    check_pack_report(json.loads(done.stdout), 256, (ref_pack, pack))
+    assert not left, f"left behind: {sorted(left)}"
+    print("PASS run_packs", flush=True)
+
+
+def case_packs(qsrv, work):
+    """The checks of --packs with the small engine: they accept a changed weight and refuse everything else."""
+    packs = [os.path.join(work, name) for name in ("reference", "changed")]
+    for pack, config in zip(packs, ({"vocab_size": 16}, {"text_config": {"vocab_size": 16}})):
+        with open(os.path.join(pack, "config.json"), "w", encoding="utf-8") as f:
+            json.dump(config, f)
+    report = json.loads(finish(start(qsrv, work, engine="table.so", model="changed", ref_model="reference"), 0)[0])
+    check_pack_report(report, TOKENS, packs)
+    for wrong in ({"mean_kl": 0}, {"peak_kl": math.nan}, {"peak_kl": math.inf}, {"vocab_size": 17}, {"tokens_compared": TOKENS}, {"prompt_tokens": 1}):
+        try:
+            check_pack_report({**report, **wrong}, TOKENS, packs)
+        except AssertionError:
+            continue
+        raise RuntimeError(f"a report with {wrong} was accepted")
+
+    folder = tempfile.mkdtemp(prefix="qsrv-kl-eval-", dir="/tmp")
+    server = subprocess.Popen([sys.executable, "-c", "input()", os.path.join(folder, "dump.bin")], stdin=subprocess.PIPE)
+    try:
+        found = leftovers()
+        assert folder in found and any(line.split()[0] == str(server.pid) for line in found), found
+    finally:
+        server.communicate(b"\n")
+        os.rmdir(folder)
+
+    for name in PACK_VARS:
+        env = {**os.environ, **dict.fromkeys(PACK_VARS, work), name: ""}
+        done = subprocess.run([sys.executable, __file__, qsrv, "--packs"], env=env, capture_output=True, text=True)
+        assert done.returncode == 1 and f"FAIL: {name} not set" in done.stderr, done
+
+
 def main():
     if len(sys.argv) != 3:
         sys.exit(__doc__)
     qsrv = os.path.abspath(sys.argv[1])
+    if sys.argv[2] == "--packs":
+        return run_packs(qsrv)
     work = os.path.realpath(tempfile.mkdtemp(prefix="test-qsrv-kl-eval."))
     try:
         for name in ("empty", "model"):
@@ -283,7 +361,8 @@ def main():
             check=True,
         )
         os.symlink(os.path.abspath(sys.argv[2]), os.path.join(work, "table.so"))
-        for case in (case_equal, case_changed_logit, case_nan, case_signal, case_runtime_equal_weights, case_runtime_changed_weight):
+        for case in (case_equal, case_changed_logit, case_nan, case_signal, case_runtime_equal_weights, case_runtime_changed_weight,
+                     case_packs):
             case(qsrv, work)
             print(f"PASS {case.__name__}", flush=True)
     finally:

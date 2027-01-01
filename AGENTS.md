@@ -8,7 +8,7 @@ This document is the authoritative development guide for contributors and coding
 
 | Path | Role |
 | --- | --- |
-| `src/` | Core Quicksilver runtime (`quicksilver` module, backend implementations `src/backend/`, `MemPool`, core C ABI `src/c_abi.zig`) |
+| `src/` | Core Quicksilver runtime, the package `quicksilver-core` with its own `build.zig` (`quicksilver` module, backend implementations `src/backend/`, `MemPool`, core C ABI `src/c_abi.zig`) |
 | `include/` | Public versioned C ABI headers (`quicksilver.h`, `quicksilver_backend.h`, `quicksilver_ext.h`) |
 | `packages/quickmlx/` | Partial `mlx-c` compatible layer (`quickmlx` module) and `libquicksilver` C ABI exports |
 | `packages/backends/` | Modular GPU backend plugins (`quickmetal`, `quickcuda`, `quickhip`, `quickrdna4`), each with its own `quickpack.yaml` |
@@ -19,8 +19,9 @@ This document is the authoritative development guide for contributors and coding
 | `packages/quickllm/`, `quickquant/`, `quickformats/`, `quickweights/` | Native fused LLM `Step` API, `KvPool`, weight decoders, `qquant` CLI, and `eval-kld` |
 | `packages/quickbatch/`, `quickcache/`, `quickdraft/`, `quickstream/`, `quicktok/` | Companion inference packages (scheduler, KV page ledger, speculative drafting, streaming, tokenizer bridge) |
 | `packages/fsopen/`, `qsgate/`, `qsyaml/`, `qsenv/`, `qslifecycle/`, `quickplan/`, `quickterm/` | Shared infrastructure (path-safe `O_NOFOLLOW` I/O, OOM fault injection, strict YAML 1.2, env allowlist, handles, memory planning, TTY helpers) |
-| `packages/groups/` | Composable GPU kernel groups (`quickgroup-*`) and dispatchers (`ops/src/ops.zig`, `llm/src/llm.zig`) |
-| `recipes/` | Schema-2 serving recipes (`recipes/<backend>/<device>.yaml`) |
+| `packages/groups/` | Composable GPU kernel groups (`quickgroup-*`) |
+| `packages/quickgroup-*-host/` | The Zig code that dispatches the kernels of a group (`quickgroup-ops-host/src/ops.zig`, `quickgroup-llm-host/src/llm.zig`) |
+| `packages/quickserve/recipes/` | Schema-2 serving recipes built into `qsrv` (`recipes/<backend>/<device>.yaml`) |
 | `adapters/` | External upstream repository adapter overlays (`qpk adapt`) |
 | `.agents/skills/` | Repo-local byte-exact mirrors of Quicksilver's bundled development skills for automatic agent discovery |
 | `docs/` | Architecture, Quickpack design/authoring/support, backend epics, and environment reference |
@@ -67,7 +68,7 @@ Quicksilver pins **Zig 0.17.1** (in `build.zig.zon`). `zig build test` also need
 ## 3. Core Engineering Invariants
 
 1. **Single owner for every policy and manifest**:
-   - **Build-graph paths (`scripts/qpk-paths.tsv`)**: never edit by hand; regenerate via `zig build qpk-paths-gen -Dtarget=aarch64-macos -Dprecompile-metal=true -Doptimize=ReleaseFast` whenever build-graph inputs change.
+   - **Build-graph paths (`packages/quickpack/qpk-paths.tsv`)**: never edit by hand; regenerate via `zig build qpk-paths-gen -Dtarget=aarch64-macos -Dprecompile-metal=true -Doptimize=ReleaseFast` whenever build-graph inputs change.
    - **Environment variables (`packages/qsenv`)**: declare every environment variable once in `packages/qsenv/src/qsenv.zig`, keep [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) in sync, and pass `zig build qsenv-test -Dprecompile-metal=false`.
    - **Serving dispatch, prewarm, and scratch sizing**: drive runtime dispatch, load-time function-constant/pipeline prewarm (`rt_jit == 0`), and scratch sizing from one shared policy owner with unit tests pinning every regime boundary. Fail closed on missing preconditions — never silently fall back to a retired or wrong-regime kernel.
 2. **Safe file I/O (`fsopen`)**:
@@ -92,7 +93,6 @@ Quicksilver pins **Zig 0.17.1** (in `build.zig.zon`). `zig build test` also need
    - Never swap or delete a served kernel without proving **both** bit-exact parity (`0-ULP` for lossless paths, zero nondeterministic float atomics, explicit `MathMode`) and full-range hardware timing across decode (`M=1`), speculative verify (`M=2..8`), prompt tails (`M=9..16`), and prefill (`M=64..4096+`).
 7. **Hygiene & zero-secret discipline**:
    - Never commit API keys, tokens, private hostnames, personal filesystem paths, or internal codenames in source, docs, recipes, tests, or skills.
-   - Do not add new `security.waive:` entries in `packages/quickpack/quickpack.yaml` for docs or skills; write scanner-clean text instead.
 
 ---
 

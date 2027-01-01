@@ -729,7 +729,7 @@ pub const GlobalStore = struct {
 
     /// Atomically publishes `src_tree_fd` into `store/src/<prepared_sha256>/` using the
     /// Design v1.4 publish order: populate `.staging/<tmp>/tree` -> write `marker` ->
-    /// chmod children read-only -> recursive fsync -> `renameExclusiveAtZ` (`RENAME_EXCL` /
+    /// chmod children read-only -> `flushAndMoveTreeAt` (recursive fsync, then `RENAME_EXCL` /
     /// `RENAME_NOREPLACE`) -> lock down root `0555` + fsync parent.
     /// On `EEXIST`, verifies the existing entry: a good one wins and staging is discarded, a damaged
     /// one is replaced (`openOrDropDamaged`).
@@ -824,15 +824,13 @@ pub const GlobalStore = struct {
             fsopen.replaceFile(self.allocator, stg_entry.fd, Origin.FILE, origin_bytes, .{ .source = .project, .max_bytes = 0 }) catch |err| return mapFsErr(err);
         }
 
-        // Chmod all files/subdirs inside staging read-only, then recursively fsync before rename.
         fsopen.chmodTreeChildrenReadOnlyAt(self.allocator, stg_entry.fd) catch |err| return mapFsErr(err);
-        fsopen.syncTreeAt(self.allocator, stg_entry.fd) catch |err| return mapFsErr(err);
 
         const key_z = try self.allocator.dupeSentinel(u8, key_hex, 0);
         defer self.allocator.free(key_z);
         // A second try is needed only if the name held an entry that is replaced or another install just moved one.
         for (0..PUBLISH_ATTEMPTS) |_| {
-            const outcome = fsopen.renameExclusiveAtZ(staging_dir.fd, stg_name, target_parent.fd, key_z) catch |err| return mapFsErr(err);
+            const outcome = fsopen.flushAndMoveTreeAt(self.allocator, staging_dir.fd, stg_name, target_parent.fd, key_z, .put_new) catch |err| return mapFsErr(err);
             switch (outcome) {
                 .renamed => {
                     keep_staging = true;
@@ -962,16 +960,19 @@ pub const GlobalStore = struct {
             .max_bytes = 0,
         }) catch |err| return mapFsErr(err);
         fsopen.chmodTreeChildrenReadOnlyAt(a, stg_entry.fd) catch |err| return mapFsErr(err);
-        fsopen.syncTreeAt(a, stg_entry.fd) catch |err| return mapFsErr(err);
 
         const key_z = try a.dupeSentinel(u8, build_key, 0);
         defer a.free(key_z);
-        _ = fsopen.removeTreeViaStagingAt(a, built_dir.fd, build_key, staging_dir.fd, .any) catch |err| return mapFsErr(err);
-        const outcome = fsopen.renameExclusiveAtZ(staging_dir.fd, stg_name, built_dir.fd, key_z) catch |err| return mapFsErr(err);
-        if (outcome == .renamed) {
-            keep_staging = true;
-            fsopen.chmodDirNoFollowAtZ(built_dir.fd, key_z, 0o555) catch |err| return mapFsErr(err);
-            _ = fsopen.syncFd(built_dir.fd) catch |err| return mapFsErr(err);
+        // The first try finds the old build, after the new one is on the disk. Only then the old one goes.
+        for (0..2) |_| {
+            const outcome = fsopen.flushAndMoveTreeAt(a, staging_dir.fd, stg_name, built_dir.fd, key_z, .put_new) catch |err| return mapFsErr(err);
+            if (outcome == .renamed) {
+                keep_staging = true;
+                fsopen.chmodDirNoFollowAtZ(built_dir.fd, key_z, 0o555) catch |err| return mapFsErr(err);
+                _ = fsopen.syncFd(built_dir.fd) catch |err| return mapFsErr(err);
+                return;
+            }
+            _ = fsopen.removeTreeViaStagingAt(a, built_dir.fd, build_key, staging_dir.fd, .any) catch |err| return mapFsErr(err);
         }
     }
 };

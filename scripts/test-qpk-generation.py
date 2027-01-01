@@ -9,6 +9,8 @@ All cases run, also after a failure. Usage: test-qpk-generation.py <path-to-qpk>
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
+import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -608,6 +610,351 @@ def shared_local_folder_of_a_fetched_package(p: Project) -> None:
     p.write()
     r = p.run("install")
     assert r.returncode != 0 and "refusing 'mine'" in r.stderr, f"install says: {r.stderr.strip()[-300:]}"
+
+
+class Monorepo:
+    """The repository acme/mono with several packages. A package asks for another one by a version range."""
+
+    def __init__(self, p: Project):
+        self.p, self.dir = p, p.root / "mono"
+        self.dir.mkdir()
+        (self.dir / "LICENSE").write_text(LICENSE)
+
+    def package(self, subdir: str, needs: str = "", version: str = "0.1.0", data: str = "v1") -> None:
+        folder = self.dir / subdir
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "data").write_text(data + "\n")
+        text = f"package:\n  name: {folder.name}\n  version: {version}\n  license: MIT\n"
+        (folder / "quickpack.yaml").write_text(text + ("libs:\n" + needs if needs else ""))
+
+    def need(self, subdir: str, build: str = "") -> str:
+        name = subdir.rsplit("/", 1)[-1]
+        text = f"  {name}:\n    source: github\n    repo: acme/mono\n    subdir: {subdir}\n    version: '^0.1.0'\n"
+        return text + (f'    build: "{build}"\n' if build else "")
+
+    def release(self, *subdirs: str, version: str = "0.1.0") -> None:
+        if (self.dir / ".git").exists():
+            git(self.dir, "add", "-A")
+            git(self.dir, "commit", "-qm", version)
+        else:
+            commit_on_github(self.p, self.dir, "mono")
+        for subdir in subdirs:
+            git(self.dir, "tag", f"{subdir.rsplit('/', 1)[-1]}-v{version}")
+
+    def depend(self, subdir: str, build: str = "") -> None:
+        name, body = self.need(subdir, build).split(":\n", 1)
+        self.p.deps["libs"][name.strip()] = body
+        self.p.write()
+        self.p.ok("lock")
+
+
+MID_BUILD = "cat ../base/data > marker"
+TOP_BUILD = "cat ../../mid/marker ../../base/data > marker"
+
+
+def three_levels(p: Project) -> Monorepo:
+    """`top`, two folders down, needs `mid`, which needs `base`. `mid` and `top` have a build."""
+    repo = Monorepo(p)
+    repo.package("packages/base")
+    repo.package("packages/mid", repo.need("packages/base"))
+    repo.package("packages/groups/top", repo.need("packages/mid", MID_BUILD))
+    repo.release("packages/base", "packages/mid", "packages/groups/top")
+    repo.depend("packages/groups/top", TOP_BUILD)
+    return repo
+
+
+def build_finds_what_it_needs(p: Project) -> None:
+    """A build runs after those of its dependencies, and finds them where they are in the repository."""
+    three_levels(p)
+    p.install_built("mid", "top")
+    assert p.file("mid", "marker").read_text() == "v1\n"
+    assert p.file("top", "marker").read_text() == "v1\nv1\n"
+    files = sorted(f.name for f in p.file("top", "").iterdir())
+    assert files == ["LICENSE", "data", "marker", "quickpack.yaml"], f"top holds {files}"
+    p.ok("verify")
+    p.ok("clean")
+    p.ok("install", "--frozen")
+    assert p.file("top", "marker").read_text() == "v1\nv1\n"
+
+
+def no_build_before_all_permits(p: Project) -> None:
+    """If one permit is missing, no build runs, also none that has its permit and comes first."""
+    log = p.root / "log"
+    repo = Monorepo(p)
+    repo.package("packages/base")
+    repo.package("packages/top", repo.need("packages/base", f"echo base >> {log}; echo x > marker"))
+    repo.release("packages/base", "packages/top")
+    repo.depend("packages/top", f"echo top >> {log}; echo x > marker")
+    p.ok("approve", "base")
+    r = p.run("install")
+    assert r.returncode != 0 and r.stderr.strip().endswith("error: BuildApprovalRequired"), r.stderr[-400:]
+    assert not log.exists(), f"a build ran: {log.read_text()}"
+    p.ok("approve", "top")
+    p.ok("install")
+    assert log.read_text() == "base\ntop\n", f"order of the builds: {log.read_text()}"
+
+
+def changed_dependency_builds_again(p: Project) -> None:
+    """A new version of `base` changes the builds above it, over two levels, and they need a new permit."""
+    repo = three_levels(p)
+    p.install_built("mid", "top")
+    repo.package("packages/base", version="0.1.1", data="v2")
+    repo.release("packages/base", version="0.1.1")
+    p.ok("update")
+    r = p.run("install")
+    assert r.returncode != 0 and r.stderr.strip().endswith("error: BuildApprovalRequired"), (
+        f"install says: {r.stderr.strip()[-400:]}; top holds {p.file('top', 'marker').read_text()}"
+    )
+    p.install_built("mid", "top")
+    assert p.file("top", "marker").read_text() == "v2\nv2\n"
+
+
+def approval_of_an_update_covers_its_builds(p: Project) -> None:
+    """The printed commands are enough, also for a build on top of the updated packages."""
+    for count, names in enumerate((["left"], ["left", "right"])):
+        q = Project(p.root / f"case{count}", p.qpk)
+        copy = "cp data marker"
+        folders = {name: q.depend(name, copy) for name in ("left", "right", "apart")}
+        shared = q.depend("shared")
+        for name in ("left", "apart"):
+            text = folders[name] / "quickpack.yaml"
+            text.write_text(text.read_text() + f"libs:\n  shared:\n    source: path\n    path: {shared}\n")
+        top = q.depend("top", "cat .quickpack/libs/left/data .quickpack/libs/right/data > marker")
+        manifest = top / "quickpack.yaml"
+        # With the same folder and build as in the project, so that both name one installed package.
+        manifest.write_text(manifest.read_text() + "libs:\n" + "".join(
+            f'  {name}:\n    source: path\n    path: {folders[name]}\n    build: "{copy}"\n' for name in ("left", "right")))
+        home = q.root / "home/global"
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "quickpack.yaml").write_text((q.dir / "quickpack.yaml").read_text())
+        q.ok("lock", "-g")
+        q.ok("install", "-g", "--no-build")
+        for name in names:
+            (folders[name] / "data").write_text("v2\n")
+        r = q.run("update", "-g", *names)
+        assert r.returncode != 0 and r.stderr.strip().endswith("error: BuildApprovalRequired"), f"{names}: {r.stderr[-400:]}"
+        lines = r.stderr.splitlines()
+        remedy = lines[lines.index("qpk: run interactively on a TTY, or run:") + 1].strip()
+        approve, update = (step.split()[1:] for step in remedy.split(" && "))
+        # `apart` only shares a package with `left` that does not change, so the update does not approve it.
+        r = q.run(*approve)
+        assert r.returncode == 0 and "qpk: top build" in r.stderr and "qpk: apart build" not in r.stderr, f"{names}: {r.stderr[-600:]}"
+        q.ok("approve", "-g")
+        r = q.run(*update)
+        assert r.returncode == 0, f"{names}: the printed update says: {r.stderr[-2500:]}"
+        want = "v2\n" + ("v2\n" if "right" in names else "v1\n")
+        got = (home / ".quickpack/libs/top/marker").read_text()
+        assert got == want, f"{names}: top was built from {got!r}"
+        q.ok("verify", "-g")
+        q.ok("install", "-g", "--frozen")
+
+
+def approval_by_name_has_the_key_of_the_install(p: Project) -> None:
+    """Also in a project without builds so far, where the package that `top` needs is not built yet."""
+    repo = Monorepo(p)
+    repo.package("packages/base")
+    repo.package("packages/top", repo.need("packages/base", MID_BUILD.replace("../base/", "")))
+    repo.release("packages/base", "packages/top")
+    repo.depend("packages/base", MID_BUILD.replace("../base/", ""))
+    repo.depend("packages/top", "cat ../base/marker > marker")
+    p.ok("install", "--no-build")
+    p.install_built("base", "top")
+    assert p.file("top", "marker").read_text() == "v1\n"
+    p.ok("verify")
+
+
+def approval_of_the_project_and_weights(p: Project) -> None:
+    """`qpk approve` leaves out weights, which can be very large, but not one that has a build."""
+    entry = f"    source: path\n    path: {p.package('w')}\n"
+    p.deps["weights"]["w"] = entry
+    p.depend("a", BUILD)
+    r = p.run("approve")
+    assert r.returncode == 0 and "qpk: a build" in r.stderr and "[weights] w" not in r.stderr, r.stderr[-600:]
+    p.deps["weights"]["w"] = entry + f'    build: "{BUILD}"\n'
+    p.write()
+    r = p.run("install")
+    assert r.returncode != 0 and "qpk: unapproved build for w" in r.stderr, r.stderr[-600:]
+    p.ok("approve")
+    p.ok("install")
+
+
+def build_with_another_repository(p: Project) -> None:
+    """A package from another repository lies in .quickpack/ at the top of the build folder."""
+    other = commit_on_github(p, p.package("other"), "other")
+    repo = Monorepo(p)
+    repo.package("packages/groups/top", "  other:\n" + other)
+    repo.release("packages/groups/top")
+    repo.depend("packages/groups/top", "cat ../../../.quickpack/libs/other/data > marker")
+    p.install_built("top")
+    assert p.file("top", "marker").read_text() == "v1\n"
+
+
+def package_at_the_top_keeps_only_its_files(p: Project) -> None:
+    """The build folder of a package at the top of its repository holds the others. They do not stay in it."""
+    other = commit_on_github(p, p.package("other"), "other")
+    dep = p.package("dep")
+    manifest = dep / "quickpack.yaml"
+    manifest.write_text(manifest.read_text() + "libs:\n  other:\n" + other)
+    depend_on_commit(p, dep)
+    p.set_build("dep", "cat .quickpack/libs/other/data > marker")
+    p.install_built("dep")
+    files = sorted(f.name for f in p.file("dep", "").iterdir())
+    assert files == ["LICENSE", "data", "marker", "quickpack.yaml"], f"dep holds {files}"
+
+
+def builds_in_a_circle(p: Project) -> None:
+    repo = Monorepo(p)
+    repo.package("packages/one", repo.need("packages/two", BUILD))
+    repo.package("packages/two", repo.need("packages/one", BUILD))
+    repo.release("packages/one", "packages/two")
+    p.deps["libs"]["one"] = repo.need("packages/one", BUILD).split(":\n", 1)[1]
+    p.write()
+    r = p.run("lock")
+    assert r.returncode != 0 and "these packages need each other for their builds" in r.stderr, r.stderr[-400:]
+
+
+def nested_packages_in_one_build(p: Project) -> None:
+    repo = Monorepo(p)
+    repo.package("packages/in")
+    repo.package("packages/in/side")
+    repo.package("packages/top", repo.need("packages/in") + repo.need("packages/in/side"))
+    repo.release("packages/in", "packages/in/side", "packages/top")
+    repo.depend("packages/top", BUILD)
+    p.ok("approve", "top")
+    r = p.run("install")
+    assert r.returncode != 0 and "one of these folders holds the other" in r.stderr, r.stderr[-400:]
+    assert not p.file("top", "data").exists(), "a failed install left files"
+
+
+def program_from_source(p: Project) -> None:
+    """A package that brings a command is built with its own `scripts.build`, and must then have the program."""
+    dep = p.depend("dep")
+    manifest = dep / "quickpack.yaml"
+    plain = manifest.read_text()
+    script = "scripts:\n  build: mkdir -p out && echo '#!/bin/sh' > out/tool && chmod 755 out/tool\n"
+    manifest.write_text(plain + script)
+    p.ok("install")
+    assert not p.file("dep", "out").exists(), "the script of a package without a command ran"
+    manifest.write_text(plain + "bin:\n  tool: out/tool\n" + script)
+    r = p.run("install")
+    assert r.returncode != 0 and r.stderr.strip().endswith("error: BuildApprovalRequired"), r.stderr[-400:]
+    p.ok("approve", "dep")
+    p.ok("install")
+    assert p.file("dep", "out/tool").exists(), "the program was not built"
+    p.ok("verify")
+    manifest.write_text(plain + "bin:\n  tool: out/other\n" + script)
+    p.ok("approve", "dep")
+    r = p.run("install")
+    assert r.returncode != 0 and r.stderr.strip().endswith("error: BinTargetNotFound"), r.stderr[-400:]
+    assert p.file("dep", "out/tool").exists(), "a failed install changed the project"
+
+
+def compiled_program_from_source(p: Project) -> None:
+    """A build may make the native programs of `bin:`, and no other native file. The running qpk is the program here."""
+    if sys.platform == "linux":
+        # The program must fit the target, so the target is this machine and not the Mac of the other cases.
+        arm = platform.machine() == "aarch64"
+        p.env.update(QPK_DEVICE="nvidia-gb10" if arm else "nvidia-rtx-3090",
+                     QPK_TARGET_OS="linux", QPK_TARGET_ARCH="arm64" if arm else "x86_64")
+    dep = p.depend("dep")
+    manifest = dep / "quickpack.yaml"
+    plain = manifest.read_text() + "bin:\n  tool: out/tool\n"
+    build = f"mkdir -p out && cp '{p.qpk}' out/tool"
+    manifest.write_text(plain + f'scripts:\n  build: "{build}"\n')
+    p.ok("approve", "dep")
+    p.ok("install")
+    assert p.file("dep", "out/tool").exists(), "the program was not built"
+    p.ok("verify")
+    p.ok("scan", ".")
+    p.ok("clean")
+    p.ok("install", "--frozen")
+
+    manifest.write_text(plain + f"scripts:\n  build: \"{build} && cp '{p.qpk}' out/second\"\n")
+    p.ok("approve", "dep")
+    r = p.run("install")
+    assert r.returncode != 0 and "out/second (unexpected-native-binary)" in r.stderr, r.stderr[-400:]
+    assert "out/tool (unexpected" not in r.stderr, r.stderr[-400:]
+
+    # The same program in the source itself is refused, also where `bin:` names it.
+    (dep / "out").mkdir()
+    shutil.copy(p.qpk, dep / "out/tool")
+    for text in (plain, plain + 'scripts:\n  build: "true"\n'):
+        manifest.write_text(text)
+        r = p.run("install")
+        assert r.returncode != 0 and "out/tool (unexpected-native-binary)" in r.stderr, r.stderr[-400:]
+
+
+def partial_runs_keep_the_rule_of_source_only(p: Project) -> None:
+    """`qpk add` and `qpk update <name>` change who needs a package built. The lock must say so at once."""
+    repo = Monorepo(p)
+    repo.package("packages/tool")
+    manifest = repo.dir / "packages/tool/quickpack.yaml"
+    manifest.write_text(manifest.read_text() + "bin:\n  tool: marker\nscripts:\n  build: cp data marker && chmod 755 marker\n")
+    source = repo.need("packages/tool") + "    source_only: true\n"
+    repo.package("packages/side", source)
+    repo.package("packages/top", repo.need("packages/tool"))
+    repo.release("packages/tool", "packages/side", "packages/top")
+    repo.depend("packages/side", "cp ../tool/data marker")
+    p.install_built("side")
+    p.ok("add", "github:acme/mono//packages/top@^0.1.0")
+    p.install_built("tool", "side")
+    p.ok("verify")
+
+    repo.package("packages/top", source, version="0.1.1")
+    repo.release("packages/top", version="0.1.1")
+    p.ok("update", "top")
+    p.install_built("side")
+    assert not p.file("tool", "marker").exists(), "the build stayed without a dependency that wants it"
+    p.ok("verify")
+
+
+def source_only_is_not_built(p: Project) -> None:
+    """A package that is only used as source is not built. It is, as soon as one dependency wants it built."""
+    repo = Monorepo(p)
+    repo.package("packages/tool")
+    manifest = repo.dir / "packages/tool/quickpack.yaml"
+    manifest.write_text(manifest.read_text() + "bin:\n  tool: marker\nscripts:\n  build: cp data marker && chmod 755 marker\n")
+    repo.package("packages/top", repo.need("packages/tool") + "    source_only: true\n")
+    repo.package("packages/user", repo.need("packages/tool"))
+    repo.release("packages/tool", "packages/top", "packages/user")
+    repo.depend("packages/top", "cp ../tool/data marker")
+    p.install_built("top")
+    assert not p.file("tool", "marker").exists(), "a package that is only used as source was built"
+    p.ok("verify")
+    p.ok("install", "--frozen")
+
+    repo.depend("packages/user")
+    r = p.run("install")
+    assert r.returncode != 0 and r.stderr.strip().endswith("error: BuildApprovalRequired"), r.stderr[-400:]
+    p.install_built("tool", "top")
+    assert p.file("tool", "marker").exists(), "a package that one dependency wants built was not built"
+    p.ok("verify")
+    p.ok("install", "--frozen")
+
+    del p.deps["libs"]["user"]
+    p.write()
+    p.ok("lock")
+    p.install_built("top")
+    assert not p.file("tool", "marker").exists(), "the build stayed without a dependency that wants it"
+    p.ok("verify")
+
+
+def failed_build_leaves_nothing(p: Project) -> None:
+    """The second build fails. The project stays empty, and the next install runs only what is missing."""
+    log = p.root / "log"
+    repo = Monorepo(p)
+    repo.package("packages/base")
+    repo.package("packages/top", repo.need("packages/base", f"echo base >> {log}; echo x > marker"))
+    repo.release("packages/base", "packages/top")
+    gate = p.root / "gate"
+    repo.depend("packages/top", f"test -e {gate} && echo x > marker")
+    p.ok("approve", "base")
+    p.ok("approve", "top")
+    assert p.run("install").returncode != 0, "the build of top did not fail"
+    assert not p.file("base", "data").exists(), "a failed install left files"
+    gate.write_text("")
+    p.ok("install")
+    assert log.read_text() == "base\n", f"base was built again: {log.read_text()}"
 
 
 def patched_commit(p: Project) -> None:
@@ -1240,6 +1587,21 @@ CASES = (
     local_folder_of_a_package,
     local_folder_of_a_fetched_package,
     shared_local_folder_of_a_fetched_package,
+    build_finds_what_it_needs,
+    no_build_before_all_permits,
+    changed_dependency_builds_again,
+    approval_of_an_update_covers_its_builds,
+    approval_by_name_has_the_key_of_the_install,
+    approval_of_the_project_and_weights,
+    build_with_another_repository,
+    package_at_the_top_keeps_only_its_files,
+    builds_in_a_circle,
+    nested_packages_in_one_build,
+    failed_build_leaves_nothing,
+    program_from_source,
+    compiled_program_from_source,
+    source_only_is_not_built,
+    partial_runs_keep_the_rule_of_source_only,
     lock_of_an_older_qpk_stays,
     unusual_lock_of_an_older_qpk_stays,
     rewrite_stays_readable,

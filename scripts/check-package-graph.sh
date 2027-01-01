@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Package-graph single owner (#905 rev 5, Option 2, #1427):
-#   --e1             : E1 standalone `zig build` + `zig build test` for every packages/**/build.zig
+#   --e1             : E1 standalone `zig build` + `zig build test` for every packages/**/build.zig and src/build.zig
 #   --e2             : E2 fetched archive builds (root consumer fixture + every standalone-fetchable package zon)
 #   --e3             : E3 qpk --from-source archive build rehearsal
 #   --e4             : E4 staged `files:` backend builds (backend:metal + any manifest `files:` stages)
@@ -22,6 +22,8 @@ ZIG="${ZIG:-zig}"
 # `--portable-only` runs ONLY these E1/E2 packages on Linux; `--macos-e-only` runs EVERY OTHER
 # discovered package plus E2 root consumer fixture, E3, and E4 on macOS. Their union equals `--e-only`.
 PORTABLE_E1_PKGS=(
+  "packages/op_contract"
+  "packages/qs_nonfinite"
   "packages/qsgate"
   "packages/qslifecycle"
   "packages/qsyaml"
@@ -29,6 +31,8 @@ PORTABLE_E1_PKGS=(
   "packages/quickplan"
 )
 PORTABLE_E2_PKGS=(
+  "packages/op_contract"
+  "packages/qs_nonfinite"
   "packages/qsgate"
   "packages/qslifecycle"
   "packages/quickplan"
@@ -134,11 +138,11 @@ run_standalone_pkg() {
   return "$rc"
 }
 
-# Every committed packages/**/<name>, sorted. From git, not from a walk of the folders: the lanes run at the same time, and a walk stops
+# Every committed packages/**/<name> and that of the core in src/, sorted. From git, not from a walk of the folders: the lanes run at the same time, and a walk stops
 # early when the other lane deletes a file in a .zig-cache. Then packages would be left out.
 package_files() {
   local out
-  out="$(git -C "$ROOT" ls-files -- ":(glob)packages/**/$1")" || out=""
+  out="$(git -C "$ROOT" ls-files -- ":(glob)packages/**/$1" "src/$1")" || out=""
   [ -n "$out" ] || { echo "FAIL: git lists no packages/**/$1" >&2; return 1; }
   LC_ALL=C sort <<<"$out"
 }

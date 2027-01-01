@@ -63,10 +63,12 @@ git -C "$ROOT" ls-files -z --cached --others --exclude-standard |
   tar -C "$ROOT" --null -T - -cf - | tar -xf - -C "$WORK"
 
 cp "$WORK/build.zig" "$TMP_REAL/build.zig.orig"
+cp "$WORK/src/build.zig" "$TMP_REAL/src-build.zig.orig"
 cp "$WORK/packages/quickpack/src/manifest.zig" "$TMP_REAL/manifest.zig.orig"
 
 restore_work() {
   cp "$TMP_REAL/build.zig.orig" "$WORK/build.zig"
+  cp "$TMP_REAL/src-build.zig.orig" "$WORK/src/build.zig"
   cp "$TMP_REAL/manifest.zig.orig" "$WORK/packages/quickpack/src/manifest.zig"
   rm -rf "$WORK/src/_mg1_probe_alias.zig" "$WORK/src/_mg1_unreadable_sub.zig" "$WORK/src/_treach_probe_test.zig"
 }
@@ -175,18 +177,18 @@ printf '\npub const mg1_pg_q_probe = [_][]const u8{"scripts/qs_aot.zig"};\n' >> 
 run_case "C8: PG-Q manifest.zig listing scripts/qs_aot.zig passes zigcheck-sources" pass "" zigcheck-sources -Dprecompile-metal=false
 fi
 
-# C9 (macOS): dropping `-include qs_no_env.h` from `quicksilverModules` `qs_metal.m` flags fails (`MG-1:`).
+# C9 (macOS): dropping `-include qs_no_env.h` from the `qs_metal.m` flags of the core (`src/build.zig`) fails (`MG-1:`).
 if [ "$(uname -s)" = "Darwin" ]; then
   restore_work
-  qs_run_python_block python3 - "$WORK/build.zig" <<'PY'
+  qs_run_python_block python3 - "$WORK/src/build.zig" <<'PY'
 import sys
 p = sys.argv[1]
 s = open(p, encoding="utf-8").read()
-needle = "quickdevice_build.objcFlagsForDep(b, qdev_dep, opts.test_probes)"
-assert needle in s, "missing objcFlagsForDep in build.zig"
+needle = "quickdevice_build.objcFlagsForDep(b, qdev, opts.test_probes)"
+assert needle in s, "missing objcFlagsForDep in src/build.zig"
 open(p, "w", encoding="utf-8").write(s.replace(needle, '&.{ "-fobjc-arc" }', 1))
 PY
-  run_case "C9: dropping -include qs_no_env.h from quicksilverModules qs_metal.m" fail "MG-1:" mg1-graph-audit -Dprecompile-metal=false
+  run_case "C9: dropping -include qs_no_env.h from the core's qs_metal.m" fail "is missing -include" mg1-graph-audit -Dprecompile-metal=false
 fi
 
 if [ "$MACOS_ONLY" -eq 0 ]; then

@@ -96,7 +96,6 @@ scripts/test-qpk-release-dry-run.sh	ci:ci.yml:quickpack-release-linux,ci:release
 scripts/test-qpk-rofs-enospc.sh	ci:ci.yml:macos-ci:cpu	always	quickpack	-
 scripts/test-qpk-s3-no-recipes.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:source	always	quickpack	-
 scripts/test-qpk-selection.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:source	always	quickpack	-
-scripts/test-qpk-source-closure.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:source	always	quickpack	-
 scripts/test-qpk-sources.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:source	always	quickpack	-
 scripts/test-qpk-stop.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:source	always	quickpack	-
 scripts/test-qpk-target-lock-v4.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:source	always	quickpack	-
@@ -109,7 +108,9 @@ scripts/test-qsrv-install.py	ci:quicktok.yml:verify,ci:release-qpk.yml:stage	alw
 scripts/test-qsrv-kl-eval.py	ci:ci.yml:macos-ci:cpu	always	quickserve	-
 scripts/test-qsrv-stdio.sh	ci:ci.yml:macos-ci:cpu	always	quickserve	-
 scripts/test-readme-quickstart.sh	ci:release-qpk.yml:quickstart	always	quickpack	-
+scripts/test-release-new-user.py	manual	-	quickpack	Before a release, on an Apple silicon Mac: installs the unpublished files of a release run as a new and as an updating user
 scripts/test-release-qpk-run.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	quickpack	-
+scripts/test-release-serve.py	manual	-	quickserve	Before a release, on an M5 Mac: serves the real models with the files that test-release-new-user.py installed
 scripts/test-tag-qpk-packages.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:source	always	quickpack	-
 scripts/test-toolchain-identity.sh	ci:ci.yml:macos-ci:gpu	always	ci	-
 scripts/test-vl-d-c-gates.sh	ci:ci.yml:macos-ci:gpu	always	ci	-

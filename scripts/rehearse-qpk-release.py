@@ -50,6 +50,20 @@ def package_field(repo: str, package: str, field: str) -> str:
     raise AssertionError(f"missing package {field} in {path}")
 
 
+def other_release_tags(repo: str, package: str) -> list[str]:
+    """The release tag of every other package in packages/ that may be published."""
+    tags = []
+    for other in sorted(os.listdir(os.path.join(repo, "packages"))):
+        path = os.path.join(repo, "packages", other, "quickpack.yaml")
+        if other == package or not os.path.isfile(path):
+            continue
+        with open(path, "r", encoding="utf-8") as f:
+            fields = dict(re.findall(r"(?m)^  (name|version|tag_prefix|publish): (\S+)$", f.read().split("\n\n")[0]))
+        if fields.get("publish") != "false":
+            tags.append(f"{fields.get('tag_prefix', fields['name'])}-v{fields['version']}")
+    return tags
+
+
 class RehearsalState:
     def __init__(self, repo_slug: str, storage_dir: str, bare_remote: str):
         self.repo_slug = repo_slug
@@ -353,8 +367,10 @@ def main():
     values = {"--package": [], "--source-archive": [], "--asset": []}
     for flag, value in zip(publish_args[::2], publish_args[1::2]):
         values[flag].append(value)
-    (package,), (src_archive,) = values["--package"], values["--source-archive"]
-    prepared = {os.path.basename(p): p for p in [src_archive, *values["--asset"]]}
+    (package,), src_archives = values["--package"], values["--source-archive"]
+    # Without a source archive, `qpk publish` packs the folder of the package itself.
+    assert len(src_archives) == (1 if package == "quickpack" else 0), src_archives
+    prepared = {os.path.basename(p): p for p in [*src_archives, *values["--asset"]]}
     for p in prepared.values():
         assert os.path.isfile(p) and os.path.getsize(p) > 0, f"missing prepared asset: {p}"
 
@@ -396,7 +412,7 @@ def main():
         )
         head_sha = run_cmd(["git", "rev-parse", "HEAD"], cwd=clone_dir).stdout.strip()
 
-        # 3. Run `qpk publish --check --source-archive ...` on the isolated clone. git reads local files only.
+        # 3. Run `qpk publish --check` on the isolated clone. git reads local files only.
         chk_env = os.environ.copy()
         chk_env["HOME"] = os.path.join(work, "home")
         chk_env["QUICKPACK_HOME"] = os.path.join(work, "qpk-home")
@@ -407,8 +423,10 @@ def main():
         chk_env["GIT_ALLOW_PROTOCOL"] = "file"
         r_net = run_cmd(["git", "ls-remote", "https://github.com/someone/else.git"], cwd=work, env=chk_env, check=False)
         assert r_net.returncode != 0 and "transport 'https' not allowed" in r_net.stderr, r_net.stderr
+        if package == "quickserve":
+            run_cmd(["bash", "scripts/quicktok/prepare-publish.sh", qpk], cwd=clone_dir, env=chk_env)
         r_chk = run_cmd(
-            [qpk, "publish", "--check", "--package", package, "--source-archive", src_archive],
+            [qpk, "publish", "--check", "--package", package, *(a for p in src_archives for a in ("--source-archive", p))],
             cwd=clone_dir,
             env=chk_env,
             check=False,
@@ -416,14 +434,9 @@ def main():
         if r_chk.returncode != 0:
             sys.stderr.write(r_chk.stdout)
             sys.stderr.write(r_chk.stderr)
-            if "SecurityScanFailed" in r_chk.stderr or "LicenseCheckFailed" in r_chk.stderr:
-                sys.stderr.write(
-                    "\nrehearse-qpk-release: waiver pins in packages/quickpack/quickpack.yaml may be stale.\n"
-                    "Run `scripts/prepare-qpk-release.sh --print-waivers` to inspect covered findings and refreshed pins.\n"
-                )
             sys.exit(r_chk.returncode)
         assert f"ok {tag}" in r_chk.stdout, r_chk.stdout
-        print(f"rehearse-qpk-release: PASS --check --source-archive ({tag})")
+        print(f"rehearse-qpk-release: PASS --check ({tag})")
 
         # 4. Start loopback stand-in + mock gh and execute the exact `qpk publish --apply`.
         storage = os.path.join(work, "standin-storage")
@@ -447,6 +460,10 @@ def main():
         later = run_cmd(["git", "commit-tree", "-p", "HEAD", "-m", "later", "HEAD^{tree}"], cwd=clone_dir).stdout.strip()
         run_cmd(["git", "push", "--no-verify", "origin", f"{later}:refs/heads/main"], cwd=clone_dir)
         run_cmd(["git", "checkout", "--detach"], cwd=clone_dir)
+        if package == "quickserve":
+            # The packages that it names are public before it. Here each one has its tag at the same commit.
+            for other in other_release_tags(repo, package):
+                run_cmd(["git", "push", "--no-verify", "origin", f"{head_sha}:refs/tags/{other}"], cwd=clone_dir)
 
         r_pub = run_cmd(
             [qpk, "publish", "--apply", "--yes", *publish_args, "--sign-key", sign_key],
@@ -457,11 +474,6 @@ def main():
         if r_pub.returncode != 0:
             sys.stderr.write(r_pub.stdout)
             sys.stderr.write(r_pub.stderr)
-            if "SecurityScanFailed" in r_pub.stderr or "LicenseCheckFailed" in r_pub.stderr:
-                sys.stderr.write(
-                    "\nrehearse-qpk-release: waiver pins in packages/quickpack/quickpack.yaml may be stale.\n"
-                    "Run `scripts/prepare-qpk-release.sh --print-waivers` to inspect covered findings and refreshed pins.\n"
-                )
             sys.exit(r_pub.returncode)
         assert f"published {tag}" in r_pub.stdout, r_pub.stdout
         assert "is not a built-in key" in r_pub.stderr, "qpk did not warn about the rehearsal key: " + r_pub.stderr
@@ -474,7 +486,8 @@ def main():
         assert rel["targetCommitish"] == head_sha, rel
 
         # What prepare-qpk-release.sh lists, and what qpk adds. test-qpk-release-dry-run.sh checks that list.
-        expected_uploaded = sorted([*prepared, "release.pub", "release.json", "SHA256SUMS", "SHA256SUMS.sig"])
+        source = f"{package}-{package_field(repo, package, 'version')}-source.tar.gz"
+        expected_uploaded = sorted({*prepared, source, "release.pub", "release.json", "SHA256SUMS", "SHA256SUMS.sig"})
         got_uploaded = sorted(rel["assets"].keys())
         assert got_uploaded == expected_uploaded, f"asset set mismatch:\n  got:      {got_uploaded}\n  expected: {expected_uploaded}"
 
@@ -512,6 +525,10 @@ def main():
             # What a user gets from such a release: scripts/test-qsrv-install.py.
             hosts = sorted((a["os"], a["arch"]) for a in meta["assets"] if a["kind"] == "prebuilt")
             assert hosts == [("linux", "arm64"), ("linux", "x86_64"), ("macos", "arm64")], meta["assets"]
+            # A source install takes the folder alone and then the packages that it names.
+            assert meta["source_layout"] == "package_root", meta
+            named = {d["package"]: d["commit"] for d in meta["dependencies"]}
+            assert {"quickpack", "quicktok", "fsopen"} <= named.keys() and set(named.values()) == {head_sha}, meta
             return
 
         # 5. Install from the staged stand-in release directory with install-qpk.sh --release-dir.

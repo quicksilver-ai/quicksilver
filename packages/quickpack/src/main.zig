@@ -215,13 +215,34 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     };
 }
 
+/// The value of `--kind`.
+fn kindOf(command: []const u8, value: []const u8) error{InvalidKind}!manifest.DepKind {
+    if (manifest.DepKind.fromString(value)) |kind| return kind;
+    std.debug.print("qpk {s}: --kind '{f}' is not a kind; take one of:", .{ command, manifest.ScreenText{ .text = value } });
+    for (std.enums.values(manifest.DepKind)) |kind| std.debug.print(" {t}", .{kind});
+    std.debug.print("\n", .{});
+    return error.InvalidKind;
+}
+
+/// Says what is wrong with an address on the command line.
+fn reportBadSpec(command: []const u8, spec: []const u8, err: anyerror) void {
+    const text: manifest.ScreenText = .{ .text = spec };
+    switch (err) {
+        error.UnsupportedBackendRdna => std.debug.print("qpk {s}: AMD backends are excluded from this release\n", .{command}),
+        error.InvalidSubdir => std.debug.print("qpk {s}: invalid monorepo subdir in '{f}' (path traversal, absolute path, backslash, NUL, or .git rejected)\n", .{ command, text }),
+        error.InvalidKind => std.debug.print("qpk {s}: backend:* shorthand requires --kind backend\n", .{command}),
+        error.InvalidVersion => std.debug.print("qpk {s}: invalid SemVer version range in '{f}'\n", .{ command, text }),
+        else => {},
+    }
+}
+
 fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const allocator = ctx.gpa;
     const io = ctx.io;
     const spec_str = parsed.positional(0).?;
     const explicit_name = parsed.get("--name");
     const explicit_kind: ?manifest.DepKind = if (parsed.get("--kind")) |k|
-        manifest.DepKind.fromString(k) orelse return error.InvalidKind
+        try kindOf("add", k)
     else
         null;
     const explicit_subdir = parsed.get("--subdir");
@@ -247,7 +268,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         .unknown => {
             var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.add, process_scope.get()));
             defer lf.deinit();
-            continue :found try findPlainName(ctx, .add, &m, &lf, spec_str, explicit_name != null);
+            continue :found try findPlainName(ctx, .add, &m, &lf, spec_str, explicit_name != null, if (explicit_version == null and explicit_subdir == null) &publishers.known else null);
         },
         .declared => |name| {
             const pin = try m.findDepConst(name).?.formatSourceDisplayAlloc(allocator);
@@ -290,15 +311,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         }
     }
     var dep = package_arg.parseSpec(allocator, spec, explicit_name, explicit_kind, explicit_subdir) catch |err| {
-        if (err == error.UnsupportedBackendRdna) {
-            std.debug.print("qpk add: AMD backends are excluded from this release\n", .{});
-        } else if (err == error.InvalidSubdir) {
-            std.debug.print("qpk add: invalid monorepo subdir in '{s}' (path traversal, absolute path, backslash, NUL, or .git rejected)\n", .{spec_str});
-        } else if (err == error.InvalidKind) {
-            std.debug.print("qpk add: backend:* shorthand requires --kind backend\n", .{});
-        } else if (err == error.InvalidVersion) {
-            std.debug.print("qpk add: invalid SemVer version range in '{s}'\n", .{spec_str});
-        }
+        reportBadSpec("add", spec_str, err);
         return err;
     };
     var dep_owned = true;
@@ -339,20 +352,21 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         existing_lock.deinit();
     }
 
-    const declared = explicit_kind == null and manifest_edit.startFromDeclaredKind(&m, &dep);
-    // The kind of a short name is in its table, but not the kind of another folder.
-    const in_table = spec.short != null and explicit_subdir == null;
-    if (explicit_kind == null and !in_table and !(no_install and declared)) {
-        if (no_install and package_arg.kindNeedsFetch(&dep)) {
-            std.debug.print(
-                "qpk add: --no-install does not download '{s}', so its kind is not known; added as '{s}' (pass --kind to change it)\n",
-                .{ dep.name, dep.kind.sectionPrefix() },
-            );
-        } else try applyDeclaredKind(ctx, &gen, &m, &dep, .{
+    if (explicit_kind == null) {
+        _ = manifest_edit.startFromDeclaredKind(&m, &dep);
+        // The kind of a short name is in its table, but not the kind of another folder.
+        const in_table = spec.short != null and explicit_subdir == null;
+        if (!in_table) applyDeclaredKind(ctx, &gen, &m, &dep, .{
             .mode = .resolve_add,
             .explicit_ep = explicit_ep,
             .publishers = &publishers.known,
-        });
+        }) catch |err| {
+            if (no_install) std.debug.print(
+                "qpk add: cannot read the kind of '{s}' from its package, so nothing was added; pass --kind to add it without reading the package\n",
+                .{dep.name},
+            );
+            return err;
+        };
     }
 
     const dep_name = try allocator.dupe(u8, dep.name);
@@ -464,8 +478,8 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         }
         var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.remove, process_scope.get()));
         defer lf.deinit();
-        if (lf.hasPackage(dep_name)) {
-            std.debug.print("qpk: '{s}' is here only because another package needs it; it goes when that package is removed\n", .{dep_name});
+        if (lf.hasPackage(effective_name)) {
+            std.debug.print("qpk: '{s}' is here only because another package needs it; it goes when that package is removed\n", .{effective_name});
         } else std.debug.print("qpk: dependency '{s}' not found\n", .{dep_name});
         return error.NotFound;
     };
@@ -833,22 +847,42 @@ fn cmdUpdate(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
 }
 
 fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
-    const arg = parsed.positional(0).?;
     const is_update = parsed.has("--update");
+    const names = parsed.positionals.items;
+    if (names.len > 1 and !is_update) {
+        std.debug.print("qpk approve: give one package, or none for the whole project; only --update takes more\n", .{});
+        return error.InvalidArgs;
+    }
     var publishers = try CliPublishers.init(ctx, parsed);
     defer publishers.deinit(ctx.gpa);
-    if (is_update) {
-        if (!manifest.isSafeName(arg)) {
-            std.debug.print("qpk approve: invalid dependency name '{s}'\n", .{arg});
+    const arg = parsed.positional(0) orelse {
+        if (is_update) {
+            std.debug.print("qpk approve: --update needs the name of a dependency\n", .{});
             return error.InvalidArgs;
         }
+        return runInstall(ctx, .{
+            .mode = .install,
+            .explicit_ep = parsed.get("--endpoint"),
+            .explicit_dev = parsed.get("--device"),
+            .publishers = &publishers.known,
+            .allow_tty_trust_prompt = true,
+            .request = .{ .name = "", .include_transitive = true },
+        });
+    };
+    if (is_update) {
+        for (names) |name| if (!manifest.isSafeName(name)) {
+            std.debug.print("qpk approve: invalid dependency name '{s}'\n", .{name});
+            return error.InvalidArgs;
+        };
         return runInstall(ctx, .{
             .mode = .update,
             .explicit_ep = parsed.get("--endpoint"),
             .explicit_dev = parsed.get("--device"),
             .publishers = &publishers.known,
             .allow_tty_trust_prompt = true,
-            .request = .{ .name = arg },
+            .request = .{ .name = arg, .include_transitive = names.len > 1 },
+            // One name can also be a package that is only here for another one.
+            .positionals = if (names.len > 1) names else &.{},
         });
     }
     if (package_arg.resolve(null, arg) == .unknown and !manifest.isSafeName(arg)) {
@@ -917,7 +951,7 @@ fn runInstallWithGen(
         return error.InvalidArgs;
     }
     if (mode == .lock and (frozen or offline or request != null)) return error.InvalidArgs;
-    if (request != null and (allow_builds or frozen or offline or (has_args and mode != .resolve_add))) return error.InvalidArgs;
+    if (request != null and (allow_builds or frozen or offline or (has_args and mode == .install))) return error.InvalidArgs;
     if (opts.weight_name) |wname| {
         if (mode != .install or frozen or request != null or has_args) {
             std.debug.print("qpk install --weight: cannot be combined with positional packages or --frozen\n", .{});
@@ -953,7 +987,7 @@ fn runInstallWithGen(
         found: switch (package_arg.resolve(m, arg)) {
             .declared => |name| try filter_names.append(allocator, name),
             .unknown => if (mode == .install)
-                continue :found try findPlainName(ctx, .install, m, &lf, arg, false)
+                continue :found try findPlainName(ctx, .install, m, &lf, arg, false, if (opts.from_source) null else opts.publishers)
             else
                 try filter_names.append(allocator, arg),
             .spec => |spec| if (takes_specs)
@@ -994,9 +1028,7 @@ fn runInstallWithGen(
         for (inline_specs.items) |spec| {
             if (spec.requiresZig()) needs_zig_preflight = true;
             var dep = package_arg.parseSpec(allocator, spec, null, null, null) catch |err| {
-                if (err == error.UnsupportedBackendRdna) {
-                    std.debug.print("qpk install: AMD backends are excluded from this release\n", .{});
-                }
+                reportBadSpec("install", if (spec.short) |entry| entry.short_name else spec.text, err);
                 return err;
             };
             errdefer dep.deinit(allocator);
@@ -1182,8 +1214,10 @@ fn runInstallWithGen(
     }
     var approval_remedy_owned: ?[]u8 = null;
     defer if (approval_remedy_owned) |r| allocator.free(r);
-    if (mode == .update and filter_names.items.len == 1) {
-        approval_remedy_owned = try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(&.{ .{ .id = .approve, .args = &.{ "--update", filter_names.items[0] } }, .{ .id = .update, .args = &.{filter_names.items[0]} } }).bare()});
+    if (mode == .update and filter_names.items.len > 0) {
+        const words = try std.mem.concat(allocator, []const u8, &.{ &.{"--update"}, filter_names.items });
+        defer allocator.free(words);
+        approval_remedy_owned = try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(&.{ .{ .id = .approve, .args = words }, .{ .id = .update, .args = filter_names.items } }).bare()});
     } else if (opts.source_spec) |sspec| {
         approval_remedy_owned = try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(&.{ .{ .id = .approve, .args = &.{sspec} }, .{ .id = .install, .args = &.{sspec} } }).bare()});
     } else if (inline_specs.items.len == 1 and opts.positionals.len == 1) {
@@ -1221,7 +1255,6 @@ fn runInstallWithGen(
             .explicit_allow_builds = allow_builds or (locked_mode and effective_run_builds),
             .prompt_approval = mode_allows_builds and (request == null) and effective_run_builds and resolved_weight == null,
             .approval_remedy = approval_remedy_owned,
-            .approval_remedy_update = mode == .update,
             .request = if (request) |*r| r else null,
             .install_weight = if (resolved_weight) |*rw| rw.asSelected() else null,
             .preserve_section_build_mode = resolved_weight != null,
@@ -1273,7 +1306,10 @@ fn runInstallWithGen(
         return;
     }
     if (request != null) {
-        std.debug.print("qpk: approved {s}. No builds executed or packages activated.\n", .{request.?.name});
+        const name = request.?.name;
+        if (request.?.recordedSlice().len == 0) {
+            std.debug.print("qpk: no package here has a build that needs an approval\n", .{});
+        } else std.debug.print("qpk: approved {s}. No builds executed or packages activated.\n", .{if (name.len > 0 and opts.positionals.len < 2) name else "the builds above"});
         return;
     }
     if (mode == .lock) {
@@ -1297,7 +1333,7 @@ fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     const target_dir = parsed.positional(0);
     const explicit_name = parsed.get("--name");
     const explicit_kind: manifest.DepKind = if (parsed.get("--kind")) |k|
-        manifest.DepKind.fromString(k) orelse return error.InvalidKind
+        try kindOf("adapt", k)
     else
         .lib;
     const overlay_path = parsed.get("--overlay");
@@ -1307,7 +1343,10 @@ fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     var loaded_ov: ?adapter.AdapterOverlay = null;
     defer if (loaded_ov) |*ov| ov.deinit(allocator);
     if (overlay_path) |op| {
-        loaded_ov = try adapter.AdapterOverlay.loadTypedOverlayFile(allocator, op);
+        loaded_ov = adapter.AdapterOverlay.loadTypedOverlayFile(allocator, op) catch |err| {
+            std.debug.print("qpk adapt: cannot use '{f}', the file of --overlay ({s})\n", .{ manifest.ScreenText{ .text = op }, @errorName(err) });
+            return err;
+        };
     }
 
     var adapted = try adapter.detectAndSynthesize(
@@ -2753,30 +2792,6 @@ fn rollbackCreatedTags(
     if (res) |*r| r.deinit(allocator);
 }
 
-fn commitHasMonorepoPackages(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    env_map: *const std.process.Environ.Map,
-    toplevel: []const u8,
-    commit_sha: []const u8,
-) !bool {
-    var res = runPublishGit(allocator, io, env_map, toplevel, &.{ "ls-tree", "-r", "-z", "--name-only", commit_sha, "--", "packages" }, 256 * 1024) catch |err| {
-        std.debug.print("qpk publish: failed to inspect monorepo packages in commit {s} ({s})\n", .{ commit_sha, @errorName(err) });
-        return error.CommandFailed;
-    };
-    defer res.deinit(allocator);
-    if (!gitRunSucceeded(res)) {
-        std.debug.print("qpk publish: git ls-tree failed while deciding root tag scope for commit {s}: {s}\n", .{ commit_sha, std.mem.trim(u8, res.stderr, " \t\r\n") });
-        return error.CommandFailed;
-    }
-    var entries = std.mem.splitScalar(u8, res.stdout, 0);
-    while (entries.next()) |entry| {
-        if (entry.len == 0) continue;
-        if (std.mem.endsWith(u8, entry, "/" ++ manifest.MANIFEST_FILE)) return true;
-    }
-    return false;
-}
-
 const PublishValidation = struct {
     publishable: bool,
     name: []u8,
@@ -2784,8 +2799,10 @@ const PublishValidation = struct {
     version: ?[]u8 = null,
     package_kind: ?manifest.DepKind = null,
     tag_prefix: ?[]u8 = null,
+    commit_deps: ?publish_gate.CommitDeps = null,
 
     fn deinit(self: *PublishValidation, allocator: std.mem.Allocator) void {
+        if (self.commit_deps) |*deps| deps.deinit();
         allocator.free(self.name);
         if (self.tag) |s| allocator.free(s);
         if (self.version) |v| allocator.free(v);
@@ -2813,6 +2830,7 @@ fn validatePublishPackage(
     is_subdir: bool,
     is_monorepo_root: bool,
     check_only: bool,
+    ready_built: bool,
 ) !PublishValidation {
     const mpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ validate_dir, manifest.MANIFEST_FILE });
     defer allocator.free(mpath);
@@ -2909,12 +2927,15 @@ fn validatePublishPackage(
     const tool_env = tools.EnvLookup.fromEnvironMap(env_map);
     const origin_slug = try publish_release.resolveRemoteRepoSlugAlloc(allocator, io, worktree_top, remote, tool_env);
     defer if (origin_slug) |s| allocator.free(s);
-    const closure_entry = if (origin_slug) |s| short_names.closureEntryAt(s, pkg_rel) else null;
-    // The automatic archive holds one package folder, not the files that an installation gets.
-    if (closure_entry) |entry| if (source_archive_path == null) {
-        std.debug.print("qpk publish: {s}: use --source-archive with the files of '{s}' in scripts/qpk-paths.tsv\n", .{ m.name, entry.closure_section.? });
-        return error.NotStandalone;
-    };
+    const neighbours: publish_gate.Neighbours = .{ .repo = origin_slug, .pkg_rel = pkg_rel, .deps = m.deps.items };
+
+    // A supplied archive brings the packages of its repository itself.
+    var commit_deps: ?publish_gate.CommitDeps = if (source_archive_path == null) blk: {
+        var commit_tree = try publish_release.openTypedDir(allocator, odb_tree_root, false);
+        defer commit_tree.close();
+        break :blk try publish_gate.readCommitDeps(allocator, commit_tree.fd, m.name, &neighbours, ready_built);
+    } else null;
+    errdefer if (commit_deps) |*deps| deps.deinit();
 
     const has_build_zig = if (source_archive_path) |arch_path| blk_sa: {
         try publish_release.verifySuppliedSourceArchive(
@@ -2926,7 +2947,7 @@ fn validatePublishPackage(
             target_ver,
             git_tag,
             is_scoped,
-            if (closure_entry) |entry| entry.closure_section else null,
+            null,
             gitlinks,
             stage_dir,
             arch_path,
@@ -2984,16 +3005,18 @@ fn validatePublishPackage(
             .source = .project,
             .max_bytes = 0,
         }, .file);
-        if (bz_st == null and (closure_entry != null or publish_gate.manifestInvokesZigBuild(&m))) {
+        if (bz_st == null and publish_gate.manifestInvokesZigBuild(&m)) {
             std.debug.print("qpk publish: {s}: manifest runs 'zig build' without '{s}' in --source-archive\n", .{ m.name, bz_rel });
             return error.NotStandalone;
         }
         break :blk_sa (bz_st != null);
-    } else try publish_gate.validateStandalonePackage(allocator, pkg_dir_h.fd, &m);
+    } else try publish_gate.validateStandalonePackage(allocator, pkg_dir_h.fd, &m, &neighbours);
 
     const scan_target_dir = unpacked_archive_path orelse validate_dir;
-    const sec_policy_opt: ?*const scanner.SecurityPolicy = if (m.security_policy) |*sp| sp else null;
-    try fetcher.runParanoidScanWithWaivers(allocator, scan_target_dir, m.name, sec_policy_opt);
+    var scan_report: ?scanner.ScanReport = null;
+    defer if (scan_report) |*rep| rep.deinit();
+    try fetcher.scanPackage(allocator, scan_target_dir, m.name, &.{}, &scan_report);
+    scan_report.?.printWarningCount(m.name);
     try release_fetch.verifySourceReleaseTreeHasNoBinaries(allocator, scan_target_dir, m.name);
 
     const lock_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ validate_dir, manifest.LOCK_FILE });
@@ -3017,17 +3040,20 @@ fn validatePublishPackage(
         );
         pub_entries = sel.entries;
         pub_section_key = sel.section_key;
-        try fetcher.validatePublishLockSection(allocator, &m, &lf, pub_entries);
+        var needs_lock = try manifest.Manifest.parseFromYaml(allocator, mtext);
+        defer needs_lock.deinit();
+        if (commit_deps != null and !neighbours.inLock(pub_entries)) neighbours.keepLocked(&needs_lock);
+        try fetcher.validatePublishLockSection(allocator, &needs_lock, &lf, pub_entries);
         // The same check as for `qpk install --frozen`, on the files of the commit.
-        if (m.deps.items.len > 0) if (sel.section_key) |key| {
+        if (needs_lock.deps.items.len > 0) if (sel.section_key) |key| {
             const sec = lf.findSection(key) orelse return error.NoSectionForBackend;
             const triple: manifest.TargetTriple = .{ .backend = sec.backend, .os = sec.os, .arch = sec.arch };
-            const fm = resolution.checkFingerprintInDir(&lf, &m, triple, null, "qpk publish", pkg_dir_h.fd) catch |err| {
+            const fm = resolution.checkFingerprintInDir(&lf, &needs_lock, triple, null, "qpk publish", pkg_dir_h.fd) catch |err| {
                 if (err == error.ResolutionDrift)
                     std.debug.print("qpk publish: quickpack.yaml changed after quickpack.lock was written; run {f} and commit the lock\n", .{process_scope.here(&.{.{ .id = .lock }})});
                 return err;
             };
-            try resolution.preflightProject(&lf, fm.section, &m, triple, fm.expected, pkg_dir_h.fd);
+            try resolution.preflightProject(&lf, fm.section, &needs_lock, triple, fm.expected, pkg_dir_h.fd);
         };
     }
 
@@ -3127,8 +3153,8 @@ fn validatePublishPackage(
     const lic_s = std.mem.trim(u8, m.license orelse "", " \t\r\n");
     const is_official_repo = if (origin_slug) |s| trust.isOfficialRepoSlug(s) else false;
     if (is_official_repo) {
-        if (!std.mem.eql(u8, lic_s, "Apache-2.0")) {
-            std.debug.print("qpk publish: package.license must be Apache-2.0 for official quicksilver-ai/* packages (found '{s}')\n", .{lic_s});
+        if (!publish_gate.isOfficialLicense(lic_s)) {
+            std.debug.print("qpk publish: package.license must be Apache-2.0 for official quicksilver-ai/* packages, or 'Apache-2.0 AND MIT' with code from MLX (found '{s}')\n", .{lic_s});
             return error.InvalidLicensePolicy;
         }
     } else if (lic_s.len == 0 or license.classifySpdx(lic_s) == .unknown_or_missing) {
@@ -3144,6 +3170,7 @@ fn validatePublishPackage(
             odb_tree_root,
             pkg_rel,
             m.name,
+            &neighbours,
             commit_sha,
             gitlinks,
             stage_dir,
@@ -3156,30 +3183,103 @@ fn validatePublishPackage(
         defer allocator.free(iso_root);
         const iso_home = try activation.temporary(allocator, iso_root);
         defer allocator.free(iso_home);
-        const iso_rel = if (closure_entry) |entry|
-            try store.lockInstallPath(allocator, entry.kind, m.name)
-        else
-            try allocator.dupe(u8, "pkg");
-        defer allocator.free(iso_rel);
+        // A package with neighbours keeps its place in the repository, as in the build of an install.
+        const in_place = is_subdir and source_archive_path == null;
+        const iso_rel = if (in_place) pkg_rel else "pkg";
         const iso_pkg = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ iso_root, iso_rel });
         defer allocator.free(iso_pkg);
-        var iso_parent = try publish_release.openTypedDir(allocator, std.fs.path.dirname(iso_pkg).?, true);
-        iso_parent.close();
+        if (in_place) {
+            // From the files of the commit, never from the working folder.
+            var arena: std.heap.ArenaAllocator = .init(allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var inputs: std.ArrayListUnmanaged(fetcher.BuildInput) = .empty;
+            // What comes from elsewhere lies at the top of the build folder. The digest says whether two are the same.
+            var outside: std.ArrayListUnmanaged(struct { name: []const u8, sha256: []const u8 }) = .empty;
+            if (pst) |st| for (pub_entries) |*e| {
+                if (e.kind == .weight) continue;
+                const name = manifest.packageBaseName(e.name);
+                try inputs.append(a, .{ .place = try store.lockInstallPath(a, e.kind, name), .tree = try store.packagePath(a, st.root_path, e.kind, e.name) });
+                try outside.append(a, .{ .name = inputs.items[inputs.items.len - 1].place, .sha256 = e.sha256 });
+            };
+            if (commit_deps) |*deps| for (deps.items) |dep| {
+                const dep_tree = try std.fmt.allocPrint(a, "{s}/{s}", .{ odb_tree_root, dep.folder });
+                try inputs.append(a, .{ .place = dep.folder, .tree = dep_tree });
+                if (!dep.needs_lock) continue;
 
-        const iso_copy_src = unpacked_archive_path orelse validate_dir;
-        var cp_res = try tools.run(allocator, io, .copy_fs, .{
-            .copy_mode = .recursive_no_deref,
-            .copy_src = iso_copy_src,
-            .copy_dst = iso_pkg,
-            .env_lookup = tools.EnvLookup.fromEnvironMap(env_map),
-        });
-        defer cp_res.deinit(allocator);
-        if (cp_res.status != .exited or cp_res.status.exited != 0) {
-            std.debug.print("qpk publish: {s}: failed to stage isolated standalone build copy\n", .{m.name});
-            return error.NotStandalone;
-        }
-        if (closure_entry != null) {
-            try publish_release.completeInstallLayout(allocator, io, iso_root, iso_rel, pkg_rel, m.name, tools.EnvLookup.fromEnvironMap(env_map));
+                // Its own lock says what it brings from elsewhere. The same checks as in its own publish.
+                var dep_dir = try publish_release.openTypedDir(a, dep_tree, false);
+                defer dep_dir.close();
+                const dep_text = try fsopen.readAlloc(a, dep_dir.fd, manifest.MANIFEST_FILE, .{ .source = .project, .max_bytes = 4 * 1024 * 1024 });
+                const dep_m = try manifest.Manifest.parseFromYaml(a, dep_text);
+                const dep_neighbours: publish_gate.Neighbours = .{ .repo = origin_slug, .pkg_rel = dep.folder, .deps = dep_m.deps.items };
+                const dep_lock_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dep_tree, manifest.LOCK_FILE });
+                const dep_lf = try resolution.loadReader(a, io, dep_lock_path, lock_reader.policyFor(.publish, process_scope.get()));
+                const dep_sel = try selectTargetLockSection(a, io, target_env, &dep_m, explicit_ep, explicit_dev, &dep_lf, "qpk publish", false);
+                var dep_locked = try manifest.Manifest.parseFromYaml(a, dep_text);
+                if (!dep_neighbours.inLock(dep_sel.entries)) dep_neighbours.keepLocked(&dep_locked);
+                try fetcher.validatePublishLockSection(a, &dep_locked, &dep_lf, dep_sel.entries);
+                if (dep_sel.entries.len == 0) continue;
+
+                const dep_worktree = try std.fmt.allocPrint(a, "{s}/{s}", .{ worktree_top, dep.folder });
+                var dep_store = try store.Store.openOptional(a, dep_worktree, .live);
+                defer dep_store.deinit(a);
+                // The gate says what to do about a store that is not there.
+                const dep_st: ?*const store.Store = switch (dep_store) {
+                    .ok => |*s| s,
+                    else => null,
+                };
+                const dep_view: store.Dir = .{ .allocator = a, .fd = dep_dir.fd, .path = dep_tree };
+                var dep_gate = publish_gate.publishLicenseGate(a, io, .{
+                    .project_name = dep.name,
+                    .project_version = dep.version,
+                    .project_dir = &dep_view,
+                    .store_opt = dep_st,
+                    .entries = dep_sel.entries,
+                    .section_key = dep_sel.section_key,
+                    .policy = if (dep_m.license_policy) |*lp| lp else null,
+                    .manifest_opt = &dep_m,
+                    .mode = .publish,
+                }) catch |err| {
+                    std.debug.print("qpk publish: {s}: that is about '{s}', in '{s}'\n", .{ m.name, dep.name, dep_worktree });
+                    return err;
+                };
+                defer dep_gate.deinit();
+                if (dep_gate.isBlocked()) {
+                    dep_gate.print(.publish);
+                    std.debug.print("qpk publish: {s}: '{s}' cannot be published as it is, see above\n", .{ m.name, dep.name });
+                    return error.DependencyNotReady;
+                }
+                next: for (dep_sel.entries) |*e| {
+                    if (e.kind == .weight) continue;
+                    const place = try store.lockInstallPath(a, e.kind, manifest.packageBaseName(e.name));
+                    for (outside.items) |known| {
+                        if (!std.mem.eql(u8, known.name, place)) continue;
+                        if (std.mem.eql(u8, known.sha256, e.sha256)) continue :next;
+                        std.debug.print("qpk publish: {s}: '{s}' needs another '{s}' than the other packages do\n", .{ m.name, dep.name, e.name });
+                        return error.DependencyNotReady;
+                    }
+                    try outside.append(a, .{ .name = place, .sha256 = try a.dupe(u8, e.sha256) });
+                    try inputs.append(a, .{ .place = place, .tree = try store.packagePath(a, dep_st.?.root_path, e.kind, e.name) });
+                }
+            };
+            try fetcher.layOutBuild(allocator, iso_root, m.name, validate_dir, pkg_rel, inputs.items);
+        } else {
+            var iso_parent = try publish_release.openTypedDir(allocator, std.fs.path.dirname(iso_pkg).?, true);
+            iso_parent.close();
+
+            const iso_copy_src = unpacked_archive_path orelse validate_dir;
+            var cp_res = try tools.run(allocator, io, .copy_fs, .{
+                .copy_mode = .recursive_no_deref,
+                .copy_src = iso_copy_src,
+                .copy_dst = iso_pkg,
+                .env_lookup = tools.EnvLookup.fromEnvironMap(env_map),
+            });
+            defer cp_res.deinit(allocator);
+            if (cp_res.status != .exited or cp_res.status.exited != 0) {
+                std.debug.print("qpk publish: {s}: failed to stage isolated standalone build copy\n", .{m.name});
+                return error.NotStandalone;
+            }
         }
 
         const iso_build_dir = if (unpacked_archive_path != null and pkg_rel.len > 0 and !std.mem.eql(u8, pkg_rel, "."))
@@ -3234,6 +3334,7 @@ fn validatePublishPackage(
         .version = ver_dup,
         .package_kind = m.package_kind,
         .tag_prefix = tp_dup,
+        .commit_deps = commit_deps,
     };
 }
 
@@ -3255,8 +3356,10 @@ const AllPkgEntry = struct {
     package_kind: ?manifest.DepKind = null,
     tag_prefix: ?[]u8 = null,
     skip_existing: bool = false,
+    commit_deps: ?publish_gate.CommitDeps = null,
 
     fn deinit(self: *AllPkgEntry, allocator: std.mem.Allocator) void {
+        if (self.commit_deps) |*deps| deps.deinit();
         allocator.free(self.rel);
         allocator.free(self.name);
         allocator.free(self.tag);
@@ -3435,6 +3538,11 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         std.debug.print("qpk publish: --source-archive requires --package <name>\n", .{});
         return error.InvalidArgs;
     }
+    const folder = parsed.get("--folder");
+    if (folder) |f| if (!manifest.isSafeRelPath(f)) {
+        std.debug.print("qpk publish: --folder '{s}' must be a folder inside the repository, written from its top folder, without './', '..' or a '/' at the end\n", .{f});
+        return error.InvalidArgs;
+    };
     const check_only = has_check;
 
     var wt = try resolvePublishWorktree(allocator, io, env_map);
@@ -3502,8 +3610,6 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         );
     }
 
-    const is_monorepo = try commitHasMonorepoPackages(allocator, io, env_map, wt.top, wt.head);
-
     var discovered: std.ArrayList([]u8) = .empty;
     defer {
         for (discovered.items) |p| allocator.free(p);
@@ -3560,6 +3666,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         wt.top,
         wt.head,
         inspect_root,
+        folder,
         &discovered,
         &gitlinks,
     );
@@ -3569,6 +3676,16 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         return error.ManifestNotFound;
     }
     std.mem.sort([]u8, discovered.items, {}, lessThanStrings);
+    var is_monorepo = false;
+    var folder_found = false;
+    for (discovered.items) |rel| {
+        if (folder != null and std.mem.eql(u8, rel, folder.?)) folder_found = true;
+        if (!std.mem.eql(u8, rel, ".")) is_monorepo = true;
+    }
+    if (folder != null and !folder_found) {
+        std.debug.print("qpk publish: no {s} in folder '{s}' of the commit {s}\n", .{ manifest.MANIFEST_FILE, folder.?, wt.head });
+        return error.ManifestNotFound;
+    }
 
     var packages: std.ArrayList(AllPkgEntry) = .empty;
     defer {
@@ -3583,7 +3700,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     // Each package gets its own line. The command ends with the first error, whose advice helps.
     var first_err: ?(ErrorsOf(validatePublishPackage) || publish_release.Error || error{InvalidManifest}) = null;
 
-    // When `--package <name>` is supplied, first scan all manifests lightly to detect
+    // When `--package <name>` or `--folder <path>` is supplied, first scan all manifests lightly to detect
     // duplicate publishable names/tags across the repo without failing on unrelated
     // packages' standalone/license validation.
     var filter_identities: std.ArrayList(publish_release.ManifestIdentity) = .empty;
@@ -3591,7 +3708,8 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         for (filter_identities.items) |*id| id.deinit(allocator);
         filter_identities.deinit(allocator);
     }
-    if (filter_pkg != null) {
+    const only_one = filter_pkg != null or folder != null;
+    if (only_one) {
         var odb_root = try publish_release.openTypedDir(allocator, inspect_root, false);
         defer odb_root.close();
         for (discovered.items) |rel| {
@@ -3625,14 +3743,10 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     }
 
     for (discovered.items) |rel| {
-        if (filter_pkg) |fp| {
-            var matches_filter = false;
-            for (filter_identities.items) |ident| {
-                if (std.mem.eql(u8, ident.rel, rel) and std.mem.eql(u8, ident.name, fp)) {
-                    matches_filter = true;
-                    break;
-                }
-            }
+        if (only_one) {
+            const matches_filter = if (folder) |f| std.mem.eql(u8, rel, f) else for (filter_identities.items) |ident| {
+                if (std.mem.eql(u8, ident.rel, rel) and std.mem.eql(u8, ident.name, filter_pkg.?)) break true;
+            } else false;
             if (!matches_filter) {
                 try skipped.append(allocator, try allocator.dupe(u8, rel));
                 continue;
@@ -3674,6 +3788,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
             is_sub,
             is_mroot,
             check_only,
+            publish_release.namesArchive(extra_assets),
         ) catch |err| {
             std.debug.print("error: {s}: qpk publish validation failed ({s})\n", .{ rel, @errorName(err) });
             if (first_err == null) first_err = err;
@@ -3686,7 +3801,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
             continue;
         }
 
-        if (filter_pkg == null) {
+        if (!only_one) {
             for (packages.items) |prev| {
                 if (std.mem.eql(u8, prev.name, vres.name)) {
                     std.debug.print("error: {s}: duplicate package name '{s}' (also in {s})\n", .{ rel, vres.name, prev.rel });
@@ -3707,6 +3822,8 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
             .package_kind = vres.package_kind,
             .tag_prefix = if (vres.tag_prefix) |tp| try allocator.dupe(u8, tp) else null,
         });
+        packages.items[packages.items.len - 1].commit_deps = vres.commit_deps;
+        vres.commit_deps = null;
     }
 
     if (first_err) |err| return err;
@@ -3776,6 +3893,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
                 .repo_root_tree = inspect_root,
                 .package_kind = p.package_kind,
                 .tag_prefix = p.tag_prefix,
+                .commit_deps = if (p.commit_deps) |*deps| deps.released else &.{},
             }, .{
                 .worktree_top = wt.top,
                 .stage_dir = stage_dir,
@@ -4399,7 +4517,8 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     var total_files: usize = 0;
     var total_bytes: u64 = 0;
     var total_high: usize = 0;
-    var total_medium: usize = 0;
+    var total_warnings: usize = 0;
+    var total_notes: usize = 0;
     var had_error = false;
     var printed_uncovered = false;
 
@@ -4461,7 +4580,8 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         total_files += rep.files_scanned;
         total_bytes +|= rep.bytes_scanned;
         total_high += rep.high_count;
-        total_medium += rep.medium_count;
+        total_warnings += rep.warning_count;
+        total_notes += rep.note_count;
 
         // Fail-closed store digest check for the target section (security scan only; no license gate per D1):
         // single owner (`scanLockedEntries`) for both store-root and project-root scans.
@@ -4490,11 +4610,12 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         }
     }
 
-    std.debug.print("qpk scan: {d} files ({d} bytes) -> {d} HIGH, {d} MED heuristic findings (pattern scan only; does not prove safety against obfuscated or dynamic code)\n", .{
+    std.debug.print("qpk scan: {d} files ({d} bytes) -> {d} HIGH (refused), {d} WARN, {d} NOTE (words to look at; finding none does not prove that the code is safe)\n", .{
         total_files,
         total_bytes,
         total_high,
-        total_medium,
+        total_warnings,
+        total_notes,
     });
     if (total_high > 0) std.process.exit(2);
     if (had_error) std.process.exit(1);
@@ -5413,7 +5534,7 @@ fn enterGlobalProjectIfRequested(
 
     // Auto-init `$QUICKPACK_HOME/global/quickpack.yaml` when approving an inline spec or a known
     // first-party short name. `add` and `install` do it in `startUserPackages`.
-    const auto_init = parsed.spec.id == .approve and package_arg.resolve(null, parsed.positional(0).?) == .spec;
+    const auto_init = if (parsed.positional(0)) |arg| parsed.spec.id == .approve and package_arg.resolve(null, arg) == .spec else false;
     const gdir = try global_store.ensureGlobalProjectDir(gpa, ctx.cli_env.homeEnv(), auto_init);
     errdefer gpa.free(gdir);
 
@@ -5458,6 +5579,8 @@ fn addressOf(ctx: *Ctx, command: cli_args.CommandId, name: []const u8) !package_
 /// What a name stands for that `package_arg.resolve` does not know: the declared package with the
 /// address that the registry gives, or else that address. A package that is here only for another one
 /// keeps its name, so the registry is not asked for it. `new_entry`: the user asks for an entry of its own.
+/// `publishers`: the address of one that must sign gets the range of its newest release, as the table gives
+/// one to `qsrv`. Null if the user chose something else.
 fn findPlainName(
     ctx: *Ctx,
     command: cli_args.CommandId,
@@ -5465,6 +5588,7 @@ fn findPlainName(
     lf: *const manifest.Lockfile,
     name: []const u8,
     new_entry: bool,
+    publishers: ?*const release_fetch.KnownPublishers,
 ) !package_arg.PackageArg {
     if (m.findDepConst(name) == null and lf.hasPackage(name)) {
         std.debug.print("qpk {t}: '{s}' is here only because another package needs it; for an entry of its own, give the address:\n  {f}\n", .{
@@ -5475,7 +5599,14 @@ fn findPlainName(
     const address = try addressOf(ctx, command, name);
     const a = ctx.plain_names.arena.allocator();
     if (!new_entry) if (package_arg.declaredAt(m, address)) |declared| return .{ .declared = try a.dupe(u8, declared) };
-    return .{ .spec = .{ .text = try std.fmt.allocPrint(a, "{f}", .{address}), .from_registry = true } };
+    const spec: package_arg.Spec = .{ .text = try std.fmt.allocPrint(a, "{f}", .{address}), .from_registry = true };
+    const known = publishers orelse return .{ .spec = spec };
+    const dep = try package_arg.parseSpec(a, spec, null, null, null);
+    var git: fetcher.GitListingCache = .{};
+    var releases: release_fetch.ReleaseListingCache = .{};
+    const newest = try fetcher.newestReleaseAlloc(a, ctx.io, &dep, known, &git, &releases, ctx.cli_env.cfg.get(.qpk_github_api_url), ctx.cli_env.toolEnv()) orelse return .{ .spec = spec };
+    std.debug.print("qpk: the newest release of {s} is {s}\n", .{ name, newest });
+    return .{ .spec = .{ .text = try std.fmt.allocPrint(a, "{f}@^{s}", .{ address, newest }), .from_registry = true } };
 }
 
 /// Makes the `quickpack.yaml` of the user before the first package, if the registry knows every plain

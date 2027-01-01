@@ -375,6 +375,31 @@ fn onCmdBufCompletedTrampoline(ctx_raw: ?*anyopaque, status: c_int) callconv(.c)
     hc.endHandler();
 }
 
+/// Set by `onUncommittedNotTerminal`, which a backend calls on the thread that is in `cmdRelease`.
+threadlocal var t_release_not_terminal: bool = false;
+
+fn onUncommittedNotTerminal(_: ?*anyopaque, status: c_int) callconv(.c) void {
+    if (status == hal.CMD_STATUS_NOT_TERMINAL) t_release_not_terminal = true;
+}
+
+/// Releases a backend command buffer whose `cmdCommitAsync` was never called. Its holds may be dropped
+/// only after this returns true: then the GPU is done with every launch that was already in the queue.
+fn releaseUncommitted(vt: *const hal.VTable, raw: *anyopaque, unretained: bool) bool {
+    if (!unretained) {
+        vt.cmdRelease(raw);
+        return true;
+    }
+    const outer = t_release_not_terminal;
+    defer t_release_not_terminal = outer;
+    t_release_not_terminal = false;
+    vt.cmdAddCompletedHandler(raw, onUncommittedNotTerminal, null) catch {
+        vt.cmdRelease(raw);
+        return false;
+    };
+    vt.cmdRelease(raw);
+    return !t_release_not_terminal;
+}
+
 const CmdState = struct {
     phase: Phase = .recording,
     active_enc: Handle = Handle.invalid,
@@ -391,8 +416,8 @@ const CmdState = struct {
         if (VERIFY_READONLY_INPUTS) null else {},
     verify_cb_raw: if (VERIFY_READONLY_INPUTS) ?*anyopaque else void =
         if (VERIFY_READONLY_INPUTS) null else {},
-    verify_unretained: if (VERIFY_READONLY_INPUTS) bool else void =
-        if (VERIFY_READONLY_INPUTS) false else {},
+    /// Only these may have launches in the GPU queue before they are committed.
+    unretained: bool = false,
     verify_concurrent: if (VERIFY_READONLY_INPUTS) bool else void =
         if (VERIFY_READONLY_INPUTS) false else {},
     verify_isolated: if (VERIFY_READONLY_INPUTS) bool else void =
@@ -508,7 +533,7 @@ pub const CommandBuffer = struct {
             .holds = .{ .is_timeline = is_timeline },
             .verify_queue_raw = if (VERIFY_READONLY_INPUTS) stream.raw else {},
             .verify_cb_raw = if (VERIFY_READONLY_INPUTS) raw else {},
-            .verify_unretained = if (VERIFY_READONLY_INPUTS) unretained else {},
+            .unretained = unretained,
         }) catch return Error.OutOfMemory;
         return .{ .vt = stream.vt, .raw = raw, .handle = handle };
     }
@@ -527,7 +552,6 @@ pub const CommandBuffer = struct {
             .debug_has_graph_hold = true,
             .verify_queue_raw = if (VERIFY_READONLY_INPUTS) queue_raw else {},
             .verify_cb_raw = if (VERIFY_READONLY_INPUTS) raw else {},
-            .verify_unretained = if (VERIFY_READONLY_INPUTS) false else {},
             .verify_isolated = if (VERIFY_READONLY_INPUTS) isolated else {},
         }) catch return Error.OutOfMemory;
         return .{ .vt = vt, .raw = raw, .handle = handle };
@@ -808,21 +832,27 @@ pub const CommandBuffer = struct {
     /// Retires `CmdState` and releases the uncommitted backend handle once on any post-promotion
     /// failure exit of `commitAsync`, so `phase()` never reports `.committed` for a buffer that
     /// never ran and subsequent `wait()` / `release()` fail closed / no-op cleanly.
+    /// `refused_by` tells whether the backend saw the commit. After its error nothing can run.
     fn abortFailedCommit(
         self: CommandBuffer,
         raw: *anyopaque,
         payload: *HandlerPayload,
         hc: *HoldContext,
         host_id: ?usize,
+        refused_by: enum { core, backend },
     ) void {
         if (host_id) |id| _ = g_payload_pool.takeById(id);
+        var gpu_done = true;
         if (g_cmd_states.retireTake(self.handle)) |st_val| {
             var st = st_val;
             defer st.hold_ctx.unref();
             st.deinitDebug();
-            self.vt.cmdRelease(raw);
+            switch (refused_by) {
+                .core => gpu_done = releaseUncommitted(self.vt, raw, st.unretained),
+                .backend => self.vt.cmdRelease(raw),
+            }
         }
-        payload.holds.releaseAllGpu(hc);
+        if (gpu_done) payload.holds.releaseAllGpu(hc) else payload.holds.markAllFaulted(hc);
         payload.ready.store(0, .monotonic);
         g_payload_pool.release(payload);
     }
@@ -866,13 +896,13 @@ pub const CommandBuffer = struct {
         payload.vt = self.vt;
         payload.ready.store(1, .release);
         const host_id = g_payload_pool.registerId(payload) catch |e| {
-            self.abortFailedCommit(raw, payload, hc, null);
+            self.abortFailedCommit(raw, payload, hc, null, .core);
             return e;
         };
         const host_cookie: ?*anyopaque = @ptrFromInt(host_id);
 
         self.vt.cmdAddCompletedHandler(raw, onCmdBufCompletedTrampoline, host_cookie) catch |e| {
-            self.abortFailedCommit(raw, payload, hc, host_id);
+            self.abortFailedCommit(raw, payload, hc, host_id, .core);
             return e;
         };
 
@@ -883,7 +913,7 @@ pub const CommandBuffer = struct {
         self.vt.cmdCommitAsync(raw) catch |e| {
             // Backend refused commit; handler will never execute. Unregister host ID first so
             // any illegal late callback fails closed without touching released payload memory.
-            self.abortFailedCommit(raw, payload, hc, host_id);
+            self.abortFailedCommit(raw, payload, hc, host_id, .backend);
             return e;
         };
 
@@ -935,14 +965,17 @@ pub const CommandBuffer = struct {
                 RawEncVt.unwrap(self.vt._raw_enc_vt).encEnd(es.raw);
             }
         }
-        if (st.phase != .committed) {
-            // Uncommitted CB: release open holds immediately without waiting on the GPU.
-            st.holds.releaseAllOpen();
+        const raw_opt: ?*anyopaque = if (comptime VERIFY_READONLY_INPUTS) st.verify_cb_raw else orig_raw;
+        if (st.phase == .committed) {
+            if (raw_opt) |raw| self.vt.cmdRelease(raw);
+            return;
         }
-        if (comptime VERIFY_READONLY_INPUTS) {
-            if (st.verify_cb_raw) |cb_raw| self.vt.cmdRelease(cb_raw);
+        const gpu_done = if (raw_opt) |raw| releaseUncommitted(self.vt, raw, st.unretained) else true;
+        if (gpu_done) {
+            st.holds.releaseAllOpen();
         } else {
-            self.vt.cmdRelease(orig_raw);
+            st.holds.promoteAllOpenToGpu();
+            st.holds.markAllFaulted(st.hold_ctx);
         }
     }
 };
@@ -1513,7 +1546,7 @@ pub const Encoder = struct {
 
     fn readVerifyReopenLocked(st: *CmdState, _: void) VerifyReopenInfo {
         if (comptime !VERIFY_READONLY_INPUTS) return .{ .unretained = false, .concurrent = false };
-        return .{ .unretained = st.verify_unretained, .concurrent = st.verify_concurrent };
+        return .{ .unretained = st.unretained, .concurrent = st.verify_concurrent };
     }
 
     fn installVerifyCbLocked(st: *CmdState, next_cb: *anyopaque) void {

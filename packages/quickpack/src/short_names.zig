@@ -16,10 +16,6 @@ pub const Entry = struct {
     kind: manifest.DepKind,
     requires_zig: bool,
     description: []const u8,
-    /// Every path of this repository that a build of the package from source reads.
-    closure_files: []const []const u8 = &.{},
-    /// Section of `scripts/qpk-paths.tsv` with that list. An install reads it from its own commit.
-    closure_section: ?[]const u8 = null,
     /// For a package with its own signed releases: the versions that the short name stands for.
     /// Without it, the short name stands for the commit that qpk was built from.
     release_range: ?[]const u8 = null,
@@ -27,15 +23,7 @@ pub const Entry = struct {
 
 /// The version of `packages/quickserve/quickpack.yaml`. It is written here because the source archive of
 /// qpk does not hold that file. `zig build qpk-short-names-scan` compares the two.
-const QUICKSERVE_RANGE = "^0.1.1";
-
-comptime {
-    for (TABLE) |entry| {
-        if ((entry.closure_files.len > 0) != (entry.closure_section != null)) {
-            @compileError("short name '" ++ entry.short_name ++ "': set closure_files and closure_section together");
-        }
-    }
-}
+const QUICKSERVE_RANGE = "^0.1.4";
 
 pub const TABLE = [_]Entry{
     .{
@@ -45,8 +33,6 @@ pub const TABLE = [_]Entry{
         .kind = .lib,
         .requires_zig = true,
         .description = "OpenAI-compatible HTTP model server CLI (`qsrv`)",
-        .closure_files = &manifest.qsrv_files,
-        .closure_section = "qsrv_files",
         .release_range = QUICKSERVE_RANGE,
     },
     .{
@@ -65,8 +51,6 @@ pub const TABLE = [_]Entry{
         .kind = .lib,
         .requires_zig = true,
         .description = "OpenAI-compatible HTTP model server CLI (`qsrv`)",
-        .closure_files = &manifest.qsrv_files,
-        .closure_section = "qsrv_files",
         .release_range = QUICKSERVE_RANGE,
     },
     .{
@@ -76,30 +60,12 @@ pub const TABLE = [_]Entry{
         .kind = .lib,
         .requires_zig = true,
         .description = "Hardware capability profile and matcher CLI (`quickdevice`)",
-        .closure_files = &manifest.quickdevice_files,
-        .closure_section = "quickdevice_files",
     },
 };
 
-/// The first-party package with a closure that `dep` takes from this repository, or null.
-pub fn closureEntryFor(dep: *const manifest.DepSpec) ?*const Entry {
-    if (dep.source != .github) return null;
-    return closureEntryAt(dep.repo orelse return null, dep.subdir orelse return null);
-}
-
-/// The first-party package with a closure in folder `raw_subdir` of the GitHub repository `repo`, or null.
-pub fn closureEntryAt(repo: []const u8, raw_subdir: []const u8) ?*const Entry {
-    if (!std.ascii.eqlIgnoreCase(repo, manifest_schema.QUICKSILVER_GITHUB_SLUG)) return null;
-    const subdir = manifest.normalizeRelativeSubdir(raw_subdir) orelse return null;
-    for (&TABLE) |*entry| {
-        if (entry.closure_section != null and std.mem.eql(u8, entry.subdir, subdir)) return entry;
-    }
-    return null;
-}
-
 /// The list of paths that a commit of this repository has for one package.
 pub const OwnList = struct {
-    /// Section of `scripts/qpk-paths.tsv`.
+    /// Section of `packages/quickpack/qpk-paths.tsv`.
     section: []const u8,
     /// The same list in the commit that qpk was built from.
     compiled: []const []const u8,
@@ -113,11 +79,6 @@ pub const OwnList = struct {
 /// The one rule for which dependencies take their paths from the fetched commit, or null.
 /// `--name` can rename a backend, so the entrypoint that `backend:<name>` writes decides.
 pub fn ownListFor(dep: *const manifest.DepSpec) ?OwnList {
-    if (closureEntryFor(dep)) |entry| return .{
-        .section = entry.closure_section.?,
-        .compiled = entry.closure_files,
-        .required = (&entry.subdir)[0..1],
-    };
     if (dep.source != .github or dep.kind != .backend or dep.subdir != null) return null;
     if (!std.ascii.eqlIgnoreCase(dep.repo orelse return null, manifest_schema.QUICKSILVER_GITHUB_SLUG)) return null;
     if (dep.entrypoints.count() != 1) return null;
@@ -163,23 +124,70 @@ test "ownListFor" {
         }
         try std.testing.expectEqual(change == .none, ownListFor(&other) != null);
     }
+}
 
-    const closure: manifest.DepSpec = .{
-        .name = @constCast("q"),
-        .repo = @constCast(manifest_schema.QUICKSILVER_GITHUB_SLUG),
-        .subdir = @constCast("packages/quickserve"),
-    };
-    const own = ownListFor(&closure).?;
-    try std.testing.expectEqualStrings("qsrv_files", own.section);
-    try std.testing.expectEqualStrings("packages/quickserve", own.required[0]);
-    try std.testing.expect(own.package == null);
+/// Every path that the public qpk 0.7.0 to 0.7.3 wrote under `files:` for `packages/quickserve` and
+/// `packages/quickdevice`. These lists stay in the quickpack.yaml of users. The table never changes.
+const OLD_FILE_LIST = [_][]const u8{
+    "LICENSE",
+    "THIRD-PARTY-MLX.txt",
+    "packages/fsopen",
+    "packages/qsenv",
+    "packages/qsgate",
+    "packages/qslifecycle",
+    "packages/qsyaml",
+    "packages/quickcache",
+    "packages/quickdevice",
+    "packages/quickengine",
+    "packages/quickformats",
+    "packages/quickpack/build.zig",
+    "packages/quickpack/build.zig.zon",
+    "packages/quickpack/quickpack.yaml",
+    "packages/quickpack/release-keys.pub",
+    "packages/quickpack/src/adapter.zig",
+    "packages/quickpack/src/bin_links.zig",
+    "packages/quickpack/src/cli_args.zig",
+    "packages/quickpack/src/command_text.zig",
+    "packages/quickpack/src/declaration.zig",
+    "packages/quickpack/src/dep_manifest.zig",
+    "packages/quickpack/src/home_env.zig",
+    "packages/quickpack/src/license.zig",
+    "packages/quickpack/src/lock_reader.zig",
+    "packages/quickpack/src/lookup.zig",
+    "packages/quickpack/src/manifest.zig",
+    "packages/quickpack/src/manifest_schema.zig",
+    "packages/quickpack/src/patchsrc.zig",
+    "packages/quickpack/src/program.zig",
+    "packages/quickpack/src/project_lock.zig",
+    "packages/quickpack/src/security_policy.zig",
+    "packages/quickpack/src/semver.zig",
+    "packages/quickpack/src/store.zig",
+    "packages/quickpack/src/target_triple.zig",
+    "packages/quickpack/src/toml.zig",
+    "packages/quickpack/src/tree_walk.zig",
+    "packages/quickplan",
+    "packages/quickserve",
+    "packages/quickstream",
+    "packages/quickterm",
+    "packages/quicktok",
+    "recipes",
+    "scripts/qpk-paths.tsv",
+};
+
+/// True when an older qpk, and not the user, wrote `path` under the `files:` of `dep`.
+pub fn olderQpkWrote(dep: *const manifest.DepSpec, path: []const u8) bool {
+    if (!isFirstPartyFolder(dep, "packages/quickserve") and !isFirstPartyFolder(dep, "packages/quickdevice")) return false;
+    for (OLD_FILE_LIST) |known| if (std.mem.eql(u8, known, path)) return true;
+    return false;
 }
 
 /// The first-party package with its own releases that `dep` takes by version, or null.
 pub fn releasedEntryFor(dep: *const manifest.DepSpec) ?*const Entry {
     if (dep.version == null) return null;
-    const entry = closureEntryFor(dep) orelse return null;
-    return if (entry.release_range != null) entry else null;
+    for (&TABLE) |*entry| {
+        if (entry.release_range != null and isFirstPartyFolder(dep, entry.subdir)) return entry;
+    }
+    return null;
 }
 
 /// The line about a release that `range` leaves out. A newer qpk helps only when the range is the one of

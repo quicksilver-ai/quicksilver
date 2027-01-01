@@ -34,7 +34,7 @@ A recipe has these parts and no others:
 
 | Part | What it holds |
 | --- | --- |
-| `recipe` | `schema: 2`, always. Optional: `extends` and `description`. |
+| `recipe` | `schema: 2`, always. Optional: `extends` and `description`. If a future engine changes the value shape of an existing key (not just adding a new key), bump `recipe.schema` so older `qsrv` binaries recognize it as an unsupported schema and tell the user to upgrade `qsrv`. |
 | `target` | The device that the recipe is for. |
 | `serve` | The settings. Optional: a recipe without `serve` sets no values. |
 
@@ -45,7 +45,7 @@ chain:
   - metal/default [project] (./recipes/metal/default.yaml): matched device
 values:
   context: 0 -> 8192 from metal/default
-  max_concurrent: 0 -> 2 from metal/default
+  max_concurrent: 0 -> 2 from metal/default (0 = auto)
 ```
 
 `chain` lists the recipes that apply, in order. The number before the arrow is the value without recipes.
@@ -94,7 +94,8 @@ To see all values and features of your computer, [build `quickdevice`](../quickd
 | `context` | The context length, in tokens. An engine with its own context length ignores this value. `qsrv` prints the length in use when it starts. |
 | `max_concurrent` | How many requests run at the same time. |
 | `memory_budget_mb` | The memory limit, in MiB. If the limit of the device is known, `qsrv` lowers a higher value to it. |
-| `weight` | The name of an installed weight pack. `qsrv` loads it if you do not pass `--model`. |
+| `weight` | The name of a required weight pack, or an ordered list of candidate weight packs. `qsrv` loads the pack if you do not pass `--model`. With a list and no installed pack, `qsrv` offers the first pack whose declared size fits the memory budget in `quickplan`. |
+| `tokenizer` | The name of a companion weight pack that holds the tokenizer and chat template (unset uses the model folder). Resolved with the same weight-pack rules as `weight`, offered to install together with the weight pack, and passed to the engine through `tokenizer_dir` in `options_json`. Set `tokenizer: ""` in a child recipe to clear an inherited value. |
 | `engine_options` | Options of the engine itself. `qsrv recipe help` lists them. |
 | `defaults` | Sampling values for requests that do not send their own: `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty` and `repetition_penalty`. With a `temperature` below 0.01, `qsrv`'s own sampler always takes the most likely token. |
 
@@ -157,7 +158,7 @@ A variant uses its own settings and those of its `extends` chain: here `metal/ap
 
 Then `qsrv` picks the most specific recipe that fits: the one at the end of the longest `extends` chain. It does not matter where the recipe comes from. For example, `metal/apple10` from the engine package wins over `metal/default` from your project.
 
-On a terminal, `qsrv` then shows a list, if there is more than one recipe. The list also contains the recipes for other devices, after the compatible ones. Press Enter to accept the recipe that `qsrv` picked. If no recipe fits, Enter picks none. In a script, `qsrv` uses that recipe without a question.
+If a recipe fits this computer, `qsrv` takes it without asking and names it on the start line (along with `--recipe <name>`, `qsrv recipe show`, and any `--variant` options). Only if no recipe fits and there is more than one recipe does `qsrv` show a list on a terminal; pressing Enter then picks none. In a script, `qsrv` never asks.
 
 `qsrv` also has a few recipes built in. It uses them only if there is no engine. They choose the device only and set no `serve` values. Do not extend them: your recipe then fails with `MissingFallback` when you add an engine.
 
@@ -180,7 +181,7 @@ A command option replaces the value from a recipe. `--engine-options` and `--def
 | `engine_options` | `--engine-options '{"name":value}'` |
 | `defaults` | `--defaults '{"temperature":0}'` |
 
-To see the result, add the same options to `qsrv recipe show`. For the memory limit, the option wins over the environment variable, and that wins over the recipe. For `context`, `max_concurrent` and `memory_budget_mb`, the value 0 means "not set": it never replaces another value.
+To see the result, add the same options to `qsrv recipe show`. For the memory limit, the option wins over the environment variable, and that wins over the recipe. On the command line, `--max-concurrent 0` means auto (as many as memory allows) and replaces the recipe value; `--context 0` and `--memory-budget-mb 0` are refused. In a recipe file, `0` still means "not set" so a child recipe does not clear its parent.
 
 ## Put recipes in an engine package
 
@@ -195,13 +196,13 @@ To give a variant its own weights, name the weight pack in `serve.weight`. [QUIC
 | Error | What to do |
 | --- | --- |
 | `ignoring ./recipes (no quickpack.yaml in .)` | This is a warning: `qsrv` continues without your recipes. Start `qsrv` in your project folder, or run `qpk init <name>` there. |
-| `UnknownRootKey` | Keep only `recipe`, `target` and `serve` at the top level. |
+| `UnknownRootKey` | Keep only `recipe`, `target` and `serve` at the top level. If the recipe came from an engine package, update `qsrv` (`qpk update -g qsrv`). |
 | `UnexpectedRecipeName` | Remove `name`. The file name is the name. |
 | `MissingRecipeSchema` | Add `schema: 2` under `recipe`. |
 | `MissingTargetSection` | Add `target`. Write one field per line, not `{…}`. |
 | `UnknownPredicateKey`, `RangeNotAllowed` | Use only the fields in [Choose the device](#choose-the-device-target), with exact values. |
 | `FolderEndpointMismatch` | `endpoint` differs from the backend folder. Remove `endpoint`. |
-| `UnknownServeKey` | Remove the key. See [Settings](#settings-serve). |
+| `UnknownServeKey` | Remove the key (see [Settings](#settings-serve)), or update `qsrv` (`qpk update -g qsrv`) if the recipe came from a newer engine package. |
 | `MissingFallback` | The recipe in `extends` does not exist. Correct the name. |
 | `RelativePathMissing` | A file named in `engine_options` does not exist. The path starts at the folder of the recipe. |
 | `ChildViolatesParent` | `target` does not repeat a value of the recipe in `extends`. The message names the field. This also happens if you replace a general recipe and add a value to its `target`. |

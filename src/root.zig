@@ -322,6 +322,7 @@ pub const Context = struct {
 test {
     _ = types;
     _ = plugin_boundary;
+    _ = backend;
     _ = backend.rdna4_hsa;
     _ = backend.cuda;
     _ = backend.metal;

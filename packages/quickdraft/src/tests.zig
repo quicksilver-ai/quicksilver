@@ -369,6 +369,209 @@ test "quickdraft.verify (#465): ProposalKind validation and batch seed derived f
 
 // ── 3. Adaptive EV Width & Splash-Tree Planner ───────────────────────────────
 
+const Label = qd.planner.ObservedLabel;
+const positions = qd.planner.MAX_TRACKED_DEPTH;
+
+/// The posterior's mode by plain Newton steps over the dense Hessian, solved by Gauss-Jordan elimination. No caps.
+fn referenceFit(labels: []const Label, prior: qd.AcceptancePrior) [1 + positions]f64 {
+    const n = 1 + positions;
+    var at: [n]f64 = undefined;
+    at[0] = prior.slope;
+    for (at[1..], prior.bias) |*a, b| a.* = b;
+    const from = at;
+    for (0..100) |_| {
+        var system: [n][n + 1]f64 = @splat(@splat(0.0));
+        for (labels) |label| {
+            var x: [n]f64 = @splat(0.0);
+            x[0] = label.raw_logit;
+            x[1 + label.pos] = 1.0;
+            var z: f64 = 0.0;
+            for (at, x) |a, v| z += a * v;
+            const p = 1.0 / (1.0 + @exp(-z));
+            for (0..n) |i| {
+                system[i][n] += (p - @as(f64, @floatFromInt(label.accepted))) * x[i];
+                for (0..n) |k| system[i][k] += p * (1.0 - p) * x[i] * x[k];
+            }
+        }
+        for (0..n) |i| {
+            const precision = if (i == 0) prior.slope_precision else prior.bias_precision;
+            system[i][n] += precision * (at[i] - from[i]);
+            system[i][i] += precision;
+        }
+        for (0..n) |column| {
+            const pivot = system[column][column];
+            for (&system[column]) |*v| v.* /= pivot;
+            for (0..n) |row| {
+                if (row == column) continue;
+                const factor = system[row][column];
+                for (&system[row], system[column]) |*v, c| v.* -= factor * c;
+            }
+        }
+        var largest: f64 = 0.0;
+        for (&at, system) |*a, row| {
+            a.* -= row[n];
+            largest = @max(largest, @abs(row[n]));
+        }
+        if (largest < 1e-12) break;
+    }
+    return at;
+}
+
+fn fitDistance(a: qd.planner.CalibParams, b: [1 + positions]f64) f64 {
+    var largest = @abs(a.slope - b[0]);
+    for (a.bias, b[1..]) |x, y| largest = @max(largest, @abs(x - y));
+    return largest;
+}
+
+fn paramsOf(p: qd.planner.CalibParams) [1 + positions]f64 {
+    var out: [1 + positions]f64 = undefined;
+    out[0] = p.slope;
+    for (out[1..], p.bias) |*o, b| o.* = b;
+    return out;
+}
+
+/// `count` uncapped labels of 7 positions, drawn from a known acceptance model.
+fn drawLabels(out: []Label, slope: f64, bias: [7]f64) void {
+    var prng = std.Random.DefaultPrng.init(0x7e51f1);
+    const random = prng.random();
+    for (out) |*label| {
+        const pos = random.uintLessThan(u8, 7);
+        const x: f32 = @floatCast(std.math.clamp(1.5 + 2.0 * random.floatNorm(f64), -13.0, 13.0));
+        const p = 1.0 / (1.0 + @exp(-(slope * x + bias[pos])));
+        label.* = .{ .raw_logit = x, .pos = pos, .accepted = @intFromBool(random.float(f64) < p) };
+    }
+}
+
+test "quickdraft.planner: the acceptance fit is the posterior's mode, for both priors" {
+    var labels: [qd.planner.history_cap]Label = undefined;
+    const truth = [7]f64{ 0.8, 0.6, 0.4, 0.4, 0.3, 0.3, 0.2 };
+    drawLabels(&labels, 0.85, truth);
+    for ([_]qd.AcceptancePrior{ .dflash2, .{} }) |prior| {
+        const start = qd.planner.CalibStream.init(prior).params;
+        for ([_]usize{ 3, 64, labels.len }) |count| {
+            const fit = qd.planner.fitAcceptance(labels[0..count], start, prior);
+            try std.testing.expect(fitDistance(fit, referenceFit(labels[0..count], prior)) < 1e-6);
+            const again = qd.planner.fitAcceptance(labels[0..count], fit, prior);
+            try std.testing.expect(fitDistance(again, paramsOf(fit)) < 1e-6);
+        }
+        const all = qd.planner.fitAcceptance(&labels, start, prior);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.85), all.slope, 0.1);
+        for (truth, all.bias[0..7]) |want, got| try std.testing.expect(@abs(want - got) < 0.3);
+        // No label has a later position, so those keep the prior.
+        try std.testing.expectEqualSlices(f32, prior.bias[7..], all.bias[7..]);
+    }
+}
+
+test "quickdraft.planner: a label tells the fit nothing once its cap bounds its chance" {
+    const prior: qd.AcceptancePrior = .dflash2;
+    const start = qd.planner.CalibStream.init(prior).params;
+    var labels: [1024 + 50]Label = undefined;
+    drawLabels(labels[0..1024], 0.85, .{ 0.8, 0.6, 0.4, 0.4, 0.3, 0.3, 0.2 });
+    const fit = qd.planner.fitAcceptance(labels[0..1024], start, prior);
+    for (labels[1024..], 0..) |*label, i| {
+        label.* = .{ .raw_logit = 1.0, .pos = @intCast(i % 7), .accepted = @intCast(i % 2), .cap = 1e-3 };
+    }
+    const bounded = qd.planner.fitAcceptance(&labels, start, prior);
+    try std.testing.expect(fitDistance(bounded, paramsOf(fit)) < 1e-6);
+    // Under their caps they count like any other.
+    @memset(labels[1024..], .{ .raw_logit = 0.0, .pos = 0, .accepted = 0, .cap = 0.9 });
+    const under = qd.planner.fitAcceptance(&labels, start, prior);
+    try std.testing.expect(under.bias[0] < fit.bias[0] - 0.05);
+}
+
+test "quickdraft.planner: the fit stays finite when every label is extreme and disagrees with the start" {
+    var labels: [qd.planner.history_cap]Label = undefined;
+    for (&labels, 0..) |*label, i| {
+        const high = i % 2 == 0;
+        label.* = .{
+            .raw_logit = if (high) 13.8 else -13.8,
+            .pos = @intCast(i % positions),
+            .accepted = @intFromBool(!high),
+            .cap = if (i % 3 == 0) 0.0 else 1.0,
+        };
+    }
+    for ([_]qd.AcceptancePrior{ .dflash2, .{} }) |prior| {
+        const fit = qd.planner.fitAcceptance(&labels, qd.planner.CalibStream.init(prior).params, prior);
+        for (paramsOf(fit)) |v| try std.testing.expect(std.math.isFinite(v));
+        try std.testing.expect(fit.calibratedProb(1, 1.0) < 0.5);
+    }
+}
+
+test "quickdraft.planner: a tree labels each row under the target's path, siblings included" {
+    // The target takes 11 after the anchor, 14 after row 1 and 16 after row 4.
+    var tree = qd.TreeDraft.initRoot(10);
+    const rows = [_]struct { parent: u16, token: i32, prob: f32, cap: f32 }{
+        .{ .parent = 0, .token = 11, .prob = 0.6, .cap = 1.0 },
+        .{ .parent = 0, .token = 12, .prob = 0.3, .cap = 0.45 },
+        .{ .parent = 1, .token = 13, .prob = 0.5, .cap = 0.7 },
+        .{ .parent = 1, .token = 14, .prob = 0.2, .cap = -1.0 }, // accepted, but without a valid cap
+        .{ .parent = 2, .token = 15, .prob = 0.4, .cap = 1.0 }, // off the path
+        .{ .parent = 4, .token = 16, .prob = 0.7, .cap = 1.0 },
+        .{ .parent = 6, .token = 17, .prob = 0.2, .cap = 1.0 }, // past the target's tokens
+        .{ .parent = 4, .token = 18, .prob = 0.25, .cap = std.math.nan(f32) },
+    };
+    for (rows) |r| tree.nodes[try tree.addChild(r.parent, r.token, r.prob)].accept_cap = r.cap;
+
+    var budget = qd.VerifyBudget.initWithPrior(.dflash2);
+    const greedy = &budget.greedy;
+    try std.testing.expectEqual(@as(usize, 4), greedy.recordTree(&tree, &.{ 11, 14, 16 }));
+    const x = qd.planner.logitF64;
+    const want = [_]Label{
+        .{ .raw_logit = @floatCast(x(@as(f32, 0.6))), .pos = 0, .accepted = 1 },
+        .{ .raw_logit = @floatCast(x(@as(f32, 0.3))), .pos = 0, .accepted = 0, .cap = 0.45 },
+        .{ .raw_logit = @floatCast(x(@as(f32, 0.5))), .pos = 1, .accepted = 0, .cap = 0.7 },
+        .{ .raw_logit = @floatCast(x(@as(f32, 0.7))), .pos = 2, .accepted = 1 },
+    };
+    try std.testing.expectEqualSlices(Label, &want, greedy.labels[0..greedy.len]);
+
+    // One token of the target labels only the anchor's children, and none labels nothing.
+    try std.testing.expectEqual(@as(usize, 2), greedy.recordTree(&tree, &.{11}));
+    try std.testing.expectEqual(@as(usize, 0), greedy.recordTree(&tree, &.{}));
+    try std.testing.expectEqual(@as(u64, 2), greedy.total_cycles);
+
+    // The rows keep their caps when the tree is renumbered, so its labels stay the same.
+    const flat = try tree.preorderFlatten(null);
+    try std.testing.expectEqual(@as(usize, 4), budget.sampled.recordTree(&flat, &.{ 11, 14, 16 }));
+    var caps: f32 = 0.0;
+    for (budget.sampled.labels[0..4]) |label| caps += label.cap;
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0 + 0.45 + 0.7 + 1.0), caps, 1e-6);
+
+    // A probability that was written past `addChild` and is none gives no label.
+    for ([_]f32{ -1.0, 1.5, std.math.nan(f32) }, 0..) |prob, i| {
+        tree.nodes[try tree.addChild(4, @intCast(19 + i), 0.5)].draft_prob = prob;
+    }
+    try std.testing.expectEqual(@as(usize, 4), greedy.recordTree(&tree, &.{ 11, 14, 16 }));
+
+    // A chain gives the same labels through both entries.
+    const probs = [_]f32{ 0.9, 0.6, 0.8 };
+    const chain = try qd.TreeDraft.fromLinearDraftProbs(1, &.{ 2, 3, 4 }, &probs);
+    var by_tree = qd.VerifyBudget.init();
+    var by_count = qd.VerifyBudget.init();
+    try std.testing.expectEqual(@as(usize, 2), by_tree.greedy.recordTree(&chain, &.{ 2, 9 }));
+    try std.testing.expectEqual(@as(usize, 2), by_count.recordOutcome(&probs, 1, false));
+    try std.testing.expectEqualSlices(Label, by_count.greedy.labels[0..2], by_tree.greedy.labels[0..2]);
+}
+
+test "quickdraft.planner: a budget starts at its prior, fits each policy apart, and a reset keeps the prior" {
+    var budget = qd.VerifyBudget.initWithPrior(.dflash2);
+    // 0.9 at the first and third position: sigmoid(0.7 * ln 9) and sigmoid(0.7 * ln 9 - 0.8).
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8232), budget.calibratedProb(0, 0.9, false), 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.6766), budget.calibratedProb(2, 0.9, true), 1e-4);
+    // Without a prior the draft's probability is the chance itself, to the bit.
+    try std.testing.expectEqual(@as(f32, 0.9), qd.VerifyBudget.init().calibratedProb(2, 0.9, false));
+
+    const prior = budget.sampled.params;
+    const chain: [7]f32 = @splat(0.6);
+    for (0..qd.planner.refit_interval) |_| _ = budget.recordOutcome(&chain, chain.len, false);
+    try std.testing.expect(budget.isFitted(false) and !budget.isFitted(true));
+    for (budget.greedy.params.bias[0..7], prior.bias[0..7]) |up, from| try std.testing.expect(up > from);
+    try std.testing.expectEqual(prior, budget.sampled.params);
+
+    budget.resetAll();
+    try std.testing.expectEqual(prior, budget.greedy.params);
+    try std.testing.expectEqual(@as(usize, 0), budget.greedy.len);
+}
+
 test "quickdraft.planner: IRLS calibration, StepCosts, compute-knee protection, and Splash-Tree allocation" {
     // 1. Observed-label eligibility + online IRLS convergence + bit-exact determinism.
     var vb_a = qd.VerifyBudget.init();
@@ -448,6 +651,160 @@ test "quickdraft.planner: IRLS calibration, StepCosts, compute-knee protection, 
     try std.testing.expect(topo_sharp.expected_tokens > topo_flat.expected_tokens);
     try std.testing.expect(topo_sharp.max_depth_used >= topo_flat.max_depth_used);
     try std.testing.expect(topo_flat.nodes_per_depth[1] >= topo_sharp.nodes_per_depth[1]);
+}
+
+/// Two requests that draft 0 to 3 tokens each. A round of `w` rows takes `times[w]` ms, and each next draft is right
+/// with `chance`: as a fraction that adds up over the rounds, or drawn.
+const GroupSim = struct {
+    planner: qd.SplashGroupPlanner = .{},
+    chance: f32,
+    random: ?std.Random = null,
+    width: u8 = 0,
+    rounds: u32 = 0,
+    ms: f64 = 0.0,
+    tokens: f64 = 0.0,
+    left_over: f64 = 0.0,
+    /// The rounds that were not plain, counted from the start.
+    tries: [2048]u32 = undefined,
+    n_tries: usize = 0,
+
+    const times = [_]f32{ 0.0, 6.9, 12.5, 14.6, 16.5 };
+
+    fn patient(chance: f32) GroupSim {
+        return .{ .chance = chance, .planner = .{ .max_reprobe_wait = 512, .step_costs = .{ .warmup_samples = 0 } } };
+    }
+
+    fn accepted(self: *GroupSim, w: u8) u32 {
+        if (self.random) |random| {
+            var sum: u32 = 2;
+            for (0..2) |_| {
+                for (1..w) |_| {
+                    if (random.float(f32) >= self.chance) break;
+                    sum += 1;
+                }
+            }
+            return sum;
+        }
+        var each: f64 = 0.0;
+        for (0..w) |i| each += std.math.pow(f64, self.chance, @floatFromInt(i));
+        const exact = 2.0 * each + self.left_over;
+        self.left_over = exact - @floor(exact);
+        return @intFromFloat(@floor(exact));
+    }
+
+    fn run(self: *GroupSim, n: usize) void {
+        for (0..n) |_| {
+            self.width = self.planner.chooseWidthInRange(2, self.width, 1, 4);
+            if (self.width > 1) {
+                self.tries[self.n_tries] = self.rounds;
+                self.n_tries += 1;
+            }
+            const got = self.accepted(self.width);
+            self.rounds += 1;
+            self.ms += times[self.width];
+            self.tokens += @floatFromInt(got);
+            self.planner.recordRound(2, self.width, times[self.width], got, false);
+        }
+    }
+
+    fn againstPlain(self: *const GroupSim) f64 {
+        return self.tokens / self.ms / (2.0 / times[1]) - 1.0;
+    }
+};
+
+test "quickdraft.planner: a group tries another width every 64 rounds, or waits twice as long after each lost try" {
+    var today: GroupSim = .{ .chance = 0.0 };
+    today.run(1024);
+    // 5 rounds for each of 4 widths, and then a try after every 64 plain rounds.
+    try std.testing.expectEqual(@as(usize, 15 + 15), today.n_tries);
+    for (today.tries[15..today.n_tries], 0..) |at, i| {
+        try std.testing.expectEqual(@as(u32, @intCast(20 + 64 + 65 * i)), at);
+    }
+
+    var patient: GroupSim = .patient(0.0);
+    patient.run(2048);
+    // 3 rounds for each width, and waits of 64, 128, 256, 512 and 512 rounds.
+    try std.testing.expectEqualSlices(u32, &.{ 76, 205, 462, 975, 1488, 2001 }, patient.tries[9..patient.n_tries]);
+
+    // A limit below the first wait changes nothing.
+    var low: GroupSim = .{ .chance = 0.0, .planner = .{ .max_reprobe_wait = 0 } };
+    low.run(1024);
+    try std.testing.expectEqualSlices(u32, today.tries[0..today.n_tries], low.tries[0..low.n_tries]);
+}
+
+test "quickdraft.planner: a group waits 64 rounds again after a won try or a near miss, not after a clear loss" {
+    var sim: GroupSim = .patient(0.0);
+    sim.run(1000);
+    const lane = sim.planner.laneStateConst(2).?;
+    try std.testing.expectEqual(@as(u32, 512), lane.reprobe_wait);
+    // Drafts are always right from now on: the next try wins and stays.
+    sim.chance = 1.0;
+    while (lane.reprobe_wait != 64) {
+        try std.testing.expect(sim.rounds < 1000 + 512 + 3);
+        sim.run(1);
+    }
+    sim.run(1);
+    try std.testing.expect(sim.width > 1);
+
+    var gp: qd.SplashGroupPlanner = .{ .max_reprobe_wait = 512, .step_costs = .{ .warmup_samples = 0 } };
+    const plainRounds = struct {
+        fn run(p: *qd.SplashGroupPlanner, n: usize) !void {
+            for (0..n) |_| {
+                try std.testing.expectEqual(@as(u8, 1), p.chooseWidthInRange(2, 1, 1, 2));
+                p.recordRound(2, 1, 6.9, 2, false);
+            }
+        }
+    }.run;
+    for (0..3) |_| gp.recordRound(2, 1, 6.9, 2, false);
+    for (0..3) |_| gp.recordRound(2, 2, 12.5, 2, false);
+    // The first round of this try looks good, the two after it do not: a clear loss.
+    try plainRounds(&gp, 64);
+    for ([_]u32{ 4, 2, 2 }) |got| {
+        try std.testing.expectEqual(@as(u8, 2), gp.chooseWidthInRange(2, 1, 1, 2));
+        gp.recordRound(2, 2, 12.5, got, false);
+    }
+    try std.testing.expectEqual(@as(u32, 128), gp.laneStateConst(2).?.reprobe_wait);
+
+    // One round at 83 % of the present rate: a near miss, and plain steps go on.
+    try plainRounds(&gp, 128);
+    try std.testing.expectEqual(@as(u8, 2), gp.chooseWidthInRange(2, 1, 1, 2));
+    gp.recordRound(2, 2, 12.5, 3, false);
+    try std.testing.expectEqual(@as(u32, 64), gp.laneStateConst(2).?.reprobe_wait);
+    try std.testing.expectEqual(@as(u8, 1), gp.chooseWidthInRange(2, 2, 1, 2));
+}
+
+test "quickdraft.planner: a reset of the group planner keeps its settings and forgets its rounds" {
+    var gp: qd.SplashGroupPlanner = .{
+        .max_reprobe_wait = 512,
+        .hysteresis = 0.1,
+        .knee = .{ .max_pooled_width = 3 },
+        .step_costs = .{ .warmup_samples = 0 },
+    };
+    const fresh = gp;
+    gp.recordRound(2, 1, 6.9, 2, false);
+    try std.testing.expect(gp.laneStateConst(2) != null);
+    gp.reset();
+    try std.testing.expectEqualDeep(fresh, gp);
+}
+
+test "quickdraft.planner: longer waits and no throw-away rounds halve the cost of poor drafts and keep the good ones" {
+    // 1,024 rounds of a fresh planner with drawn drafts: the mean against plain steps.
+    const mean = struct {
+        fn of(start: GroupSim) f64 {
+            var sum: f64 = 0.0;
+            for (0..100) |seed| {
+                var prng = std.Random.DefaultPrng.init(seed);
+                var sim = start;
+                sim.random = prng.random();
+                sim.run(1024);
+                sum += sim.againstPlain();
+            }
+            return sum / 100.0;
+        }
+    }.of;
+    try std.testing.expect(mean(.{ .chance = 0.3 }) < -0.02);
+    try std.testing.expect(mean(.patient(0.3)) > -0.0125);
+    try std.testing.expect(mean(.patient(0.765)) > mean(.{ .chance = 0.765 }) - 0.01);
 }
 
 // ── 4. Drafter Backends (DFlash2, MTP, N-gram) & B=64 Pool ───────────────────

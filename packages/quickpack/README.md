@@ -12,7 +12,7 @@ It is not a general package manager for Zig or C libraries. It installs files an
 
 ## Install
 
-This section installs the released commands `qpk` and [`quickdevice`](../quickdevice/README.md). The latest release is qpk 0.7.1, with quickdevice 0.1.2. It works on macOS (`darwin-arm64`) and Linux (`linux-x86_64`, `linux-arm64`). Use one of the two ways below.
+This section installs the released commands `qpk` and [`quickdevice`](../quickdevice/README.md). The latest release is qpk 0.7.3, with quickdevice 0.1.3. It works on macOS (`darwin-arm64`) and Linux (`linux-x86_64`, `linux-arm64`). Use one of the two ways below.
 
 With Homebrew:
 
@@ -94,13 +94,13 @@ The line about the device names your own computer. Later outputs on this page le
 | --- | --- |
 | `backend:metal`, `backend:cuda` | A Quicksilver [GPU backend](../backends/README.md). |
 | `hf://org/model` | The weights of a model from Hugging Face. |
-| `qwen4` | A package that the registry at `qsrv.ai` knows by a plain name. `qpk` prints the address that it stands for. |
+| `qwen4` | A package that the registry at `qsrv.ai` knows by a plain name. `qpk` prints the address that it stands for. From a publisher that must sign, it takes the newest release. |
 | `owner/repo` or `github:owner/repo` | A package from GitHub. |
 | `git:https://host/repo.git` | A package from another Git server. |
 | `https://host/file.tar.gz#sha256=…` | A file or an archive. The SHA-256 is required, and `http://` is refused. |
 | `path:../folder` | A package on your computer. `qpk` copies it. |
 
-Add `//folder` for a package inside a larger repository. Add `@version` for one version or a range of versions. `hf://` accepts only one revision. `https:`, `path:` and plain names accept neither. `qpk --help` shows every form. Plain names and `owner/repo` need qpk 0.7.1 or newer.
+Add `//folder` for a package inside a larger repository. Add `@version` for one version or a range of versions. `hf://` accepts only one revision. `https:` and `path:` accept `//folder` but no `@version`. Plain names accept neither. `qpk --help` shows every form. Plain names and `owner/repo` need qpk 0.7.1 or newer. A plain name of a publisher that must sign, such as `qwen4`, needs qpk 0.7.2 or newer.
 
 In a project, `qpk add` only downloads. If a package has a build command, run `qpk install` afterwards to build it. Every `backend:` package has one. For [your user](#install-for-your-user), `qpk add` also builds, and asks for the approval as `qpk install` does.
 
@@ -118,7 +118,7 @@ In a project, `qpk add` only downloads. If a package has a build command, run `q
 | `qpk install --weight <name>` | Installs weights that the project marks as optional. `qpk uninstall --weight <name>` removes them again. |
 | `qpk update` | Moves to the newest versions that the list allows. It keeps the builds of unchanged packages and names the others. Run `qpk install` afterwards to build them. |
 | `qpk verify` | Compares the installed files with the lock, for this kind of computer. For a package that qpk built, it compares them with the record that qpk wrote into `.quickpack/` after the build. |
-| `qpk approve <name>` | Allows the build command of one package. |
+| `qpk approve`, `qpk approve <name>` | Allows the build commands of the whole project, or of one package. |
 | `qpk --version` | Prints the version, and the commit that `qpk` was built from. |
 | `qpk run <script>` | Runs a command from the `scripts` part of `quickpack.yaml`. |
 | `qpk build` | Builds the project itself. |
@@ -148,18 +148,23 @@ flowchart LR
 
 ### Builds need your approval
 
-A package can contain a build command, and that command can do anything that you can do on your computer. So `qpk` runs it only after you approved it. On a terminal, `qpk install` shows the command and asks. In a script it stops. This is the output for a package `my-kernel` that has a build command. [QUICKPACK-AUTHORING.md](../../docs/QUICKPACK-AUTHORING.md) shows how to write one:
+A package can contain a build command, and that command can do anything that you can do on your computer. So `qpk` runs it only after you approved it. On a terminal, `qpk install` shows the commands of all packages and asks once, before the first build. A package without a build command is not in the question. In a script `qpk install` stops and prints the same list. This is the output for a package `my-kernel` that has a build command, with the checksums shortened to `...`. [QUICKPACK-AUTHORING.md](../../docs/QUICKPACK-AUTHORING.md) shows how to write one:
 
 ```sh
 $ qpk install
-qpk: unapproved build for my-kernel. Run interactively on a TTY or run `qpk approve my-kernel` with the same target.
+qpk: first-time build for 'my-kernel' (target metal/macos/arm64)
+  source:  ...
+  command: zig cc -shared -o libmy-kernel.dylib my-kernel.c
+  permit:  ...
+qpk: unapproved build for my-kernel
+qpk: run interactively on a TTY, or run `qpk approve` with the same target
 qpk install: a package wants to run a build command that you have not approved
-  If no line above says what to do: run `qpk approve <name>`; but read the command first
+  If no line above says what to do: run `qpk approve`; but read the commands first
 error: BuildApprovalRequired
 
-$ qpk approve my-kernel
-qpk: my-kernel build zig cc -shared -o libmy-kernel.dylib my-kernel.c (b6466cf39d9bcd1567fffde02d5c2590d31e5068d836491aabc571eeb8a5d0ec)
-qpk: approved my-kernel. No builds executed or packages activated.
+$ qpk approve
+qpk: my-kernel build zig cc -shared -o libmy-kernel.dylib my-kernel.c (...)
+qpk: approved the builds above. No builds executed or packages activated.
 
 $ qpk install
 qpk: done (2 package(s) installed, wrote quickpack.lock)
@@ -192,7 +197,7 @@ The author of a `github:` package can publish a version as a GitHub release, wit
 - To always build from the source archive, add `--from-source` to `qpk lock` or `qpk update`. The lock then says `source`, and later installs use the source archive without the flag. `qpk install --from-source` with a `prebuilt` lock stops with `LockFlagConflict`. The message names the command that writes a new lock.
 - The lock records the tag, the kind and the SHA-256 of the source archive. Only a `source` lock also records the archive name. `qpk install --frozen` stops with `RefMoved` if the tag moved or is gone, and with `HashMismatch` if the archive changed.
 
-To publish your own package, read [What you need](../../docs/QUICKPACK-AUTHORING.md#what-you-need) in QUICKPACK-AUTHORING.md.
+To publish your own package, read [What you need](../../docs/QUICKPACK-AUTHORING.md#what-you-need) in QUICKPACK-AUTHORING.md. To help users find it in the search on `qsrv.ai`, add `tags:` under `package:`, for example `tags: [inference, metal]`. [QUICKPACK-AUTHORING.md](../../docs/QUICKPACK-AUTHORING.md#native-c-abi-library-kind-lib) gives the rules for tags.
 
 ### Signed releases
 
@@ -330,7 +335,7 @@ Some packages of Quicksilver have a short name, for example `qsrv` in `qpk insta
 
 ### Shared store
 
-`qpk` keeps files in `~/.quickpack/store`, so that several projects can reuse them. If the file system can clone files, as APFS on macOS does, they also share the disk space. Set `QUICKPACK_HOME` to use another folder in place of `~/.quickpack`.
+`qpk` keeps files in `~/.quickpack/store`, so that several projects can reuse them. If the file system can clone files, as APFS on macOS does, they also share the disk space. `du` counts each clone in full, so it shows more than the disk really uses. On a file system without clones, such as ext4, each copy takes its full size. Set `QUICKPACK_HOME` to use another folder in place of `~/.quickpack`.
 
 `qpk` reuses a build until the source or the build command of the package changes. From 0.7.1 on, `qpk` also builds again after a change of Zig or Xcode. It does not see a change of another compiler, such as gcc, nvcc or ROCm. After such a change, run `qpk install --rebuild`. It builds every package of the project again. To build only one package and the packages it needs again, run `qpk install <name> --rebuild`.
 
@@ -338,17 +343,23 @@ Some packages of Quicksilver have a short name, for example `qsrv` in `qpk insta
 
 ## Errors and limits
 
-When a command fails, the last line is `error: <Name>`. The lines above it say what failed and what helps.
+When a command stops with an error, the last line is `error: <Name>`. The lines above it say what failed and what helps. These cases print no `error:` line and give only an exit code:
+
+- `qpk scan` exits with 2 if it finds a HIGH finding, and with 1 if it cannot scan a path. `qpk licenses` exits with 2 if a check fails. The lines above list the findings or the failed check.
+- `qpk resolve` exits with 1 if the dependency name is not valid or no entrypoint matches the endpoint. The line above says which.
+- `qpk run` and `qpk build` exit with the code of the command that they started.
+- `qpk config get` prints nothing and exits with 1 if the key has no value.
+- `qpk` exits with 2 if an environment variable has a value that it does not accept. The message names the variable.
 
 | Error | What to do |
 | --- | --- |
-| `BuildApprovalRequired` | Read the build command, then run `qpk approve <name>`. Use the same `--endpoint`, `--device` and `PATH` as for the install. |
+| `BuildApprovalRequired` | Read the build commands, then run `qpk approve`. Use the same `--endpoint`, `--device` and `PATH` as for the install. |
 | `HashMismatch` | A file is not the expected one. The message names it. For an installed package, run `qpk clean`, then `qpk install --frozen`. For a patch file, restore that file. For a download, correct its SHA-256. |
 | `ResolutionDrift` | `quickpack.yaml` and the lock do not agree. Run `qpk lock`, then `qpk install`. |
 | `IncompleteResolution` | The lock is not complete, or has entries that `qpk` cannot confirm. Run `qpk install`. |
 | `LockedCommitMismatch` | The lock names a commit that does not fit the tag or the files of the package. Somebody changed the lock by hand, or a merge mixed two locks. Restore `quickpack.lock`, for example from Git, or run `qpk update <name>`. |
 | `NoSectionForBackend` | The lock does not cover this kind of computer. See [Share a project](#share-a-project). |
-| `SecurityScanFailed` | The scan found suspicious code, or a build did not produce the library that the package declares. The line above the error says which. |
+| `SecurityScanFailed` | The package has a file that it may not have, such as a pickle file or a native program that it does not declare, or a build did not produce the library that the package declares. The line above the error says which. |
 | `UnboundEdge` | `quickpack.yaml` names a package that is not in the lock. Run `qpk lock`, then `qpk install`. |
 | `RecoveryRequired` | An earlier command was interrupted. Run `qpk recover`, or `qpk recover -g` for packages that you installed for yourself. |
 | `LegacyLockfile` | An older version of `qpk` wrote the lock. Run `qpk lock`, then `qpk install`. |
@@ -362,7 +373,7 @@ When a command fails, the last line is `error: <Name>`. The lines above it say w
 | `spdx=MISSING` from `qpk licenses` | A package has no license. For your own project, add `license:` under `package:`. |
 
 - If two `qpk` commands run in one project, the second one waits for the first.
-- `qpk scan` searches for known patterns. A clean result does not prove that a package is safe.
+- An install refuses files that a package may not have, such as pickle files and native programs that it does not declare. Suspicious words, such as a download piped to a shell, are only warnings. `qpk scan` lists them. A clean result does not prove that a package is safe.
 
 ## Learn more
 

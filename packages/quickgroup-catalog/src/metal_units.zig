@@ -56,7 +56,7 @@ pub const INDEXING_JIT_PREAMBLE_MSL: []const u8 = gen_units.INDEXING_JIT_PREAMBL
 /// Flattened MLX v0.33.0 operator headers for the kernels of `mlx_compile` (#1351).
 pub const COMPILED_JIT_PREAMBLE_MSL: []const u8 = gen_units.COMPILED_JIT_PREAMBLE_MSL;
 
-/// Single-owner non-finite propagation header (`src/metal/qs_nonfinite.h`), shared via `quickgroup_common_header`.
+/// Single-owner non-finite propagation header (`packages/qs_nonfinite/qs_nonfinite.h`), shared via `quickgroup_common_header`.
 pub const QS_NONFINITE_HEADER: []const u8 = @import("quickgroup_common_header").QS_NONFINITE_HEADER;
 
 pub const HeaderInput = kg_llm.HeaderInput;
@@ -123,7 +123,7 @@ pub fn llmUnitMathMode(is_metal: bool, declared: kg_llm.UnitMathMode) MathMode {
 }
 
 /// Single-owner tile geometry for NAX BF16 split-K and fused GEMM specializations
-/// (shared with `packages/groups/ops/src/mlx_nax_gemm.zig` so AOT unit instantiation and runtime dispatch cannot drift).
+/// (shared with `packages/quickgroup-ops-host/src/mlx_nax_gemm.zig` so AOT unit instantiation and runtime dispatch cannot drift).
 pub const NaxGemmTile = struct {
     bm: u32,
     bn: u32,

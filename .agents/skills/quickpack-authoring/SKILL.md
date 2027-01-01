@@ -33,7 +33,7 @@ my-package/
 ## 2. Manifest Rules (`quickpack.yaml`)
 
 - **Strict YAML 1.2 subset (`qsyaml`)**: no tabs, no duplicate keys.
-- **Required `package:` fields**: `name`, `version` (SemVer), `kind` (`lib`, `backend`, `kernel`, `model`, `weight`, or `asset`), `license` (valid SPDX ID), and `header` (relative path to public C header whenever exporting native symbols).
+- **Required `package:` fields**: `name`, `version` (SemVer), `kind` (`lib`, `backend`, `kernel`, `model`, `weight`, or `asset`), `license` (an SPDX ID or expression; `qpk publish` accepts only `Apache-2.0`, or `Apache-2.0 AND MIT` for code from MLX, in `quicksilver-ai` repositories), and `header` (relative path to public C header whenever exporting native symbols).
 - **Non-standalone internal packages**: set `package.standalone: false` if a package only builds inside its monorepo (`qpk` refuses standalone install and points callers to `source_only: true`).
 - **Cross-platform `entrypoints:`**:
   - Always use `{ext}` in `library:` (`zig-out/lib/libfoo{ext}` -> `.dylib` on macOS, `.so` on Linux).
@@ -84,7 +84,7 @@ qpk publish --apply --tag-only
 
 `qpk publish --apply` without `--tag-only` publishes: it makes the signed tag and the GitHub release, and uploads the files with `gh`. Run it only when you mean to release ([QUICKPACK-AUTHORING.md](https://github.com/quicksilver-ai/quicksilver/blob/main/docs/QUICKPACK-AUTHORING.md#publish)). With qpk 0.7.1 or newer, `--register` also lists the repository on qsrv.ai after the release ([steps](https://github.com/quicksilver-ai/quicksilver/blob/main/docs/QUICKPACK-AUTHORING.md#list-your-packages-on-qsrvai)).
 
-- **Security waivers (`security.waive:` in `quickpack.yaml`)**: root-only, content-pinned by exact `path` + `sha256` + `reason`, applies only to text-heuristic rules during `qpk publish` (never waives symlinks, unexpected binaries, spoofed weights, or bidi control characters). Avoid adding new waivers; write clean docs and fixtures instead.
+- **Security scan**: `qpk publish` refuses files that a package may not have (symlinks, undeclared native binaries, pickle weights, spoofed weights). Suspicious words in a file are only warnings, so `security.waive:` in `quickpack.yaml` has no effect; do not add it.
 - **Signing & publisher trust**: configure publisher signing with `qpk key generate <name>`, `qpk key select <name>` and `qpk config set publish.sign true`, and verify third-party publisher fingerprints out-of-band before `qpk trust add`.
 
 Related: `qpk-simple`, `quickpack`, `quickengine-authoring`, `quickbackend-authoring`, `quicksilver-dev`.

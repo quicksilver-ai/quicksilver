@@ -134,6 +134,7 @@ pub const Error = error{
     InvalidAsset,
     InvalidChecksums,
     NotStandalone,
+    DependencyNotReady,
     CommandFailed,
     IoFailed,
 };
@@ -199,7 +200,74 @@ pub const PackagePlan = struct {
     tag_prefix: ?[]const u8 = null,
     source_layout: release_fetch.SourceLayout = .package_root,
     source_subdir: ?[]const u8 = null,
+    /// What the package takes from its own commit.
+    commit_deps: []const publish_gate.CommitDep = &.{},
+    /// The commit of the release of each of them. release.json names them only with it.
+    dep_commits: []const []const u8 = &.{},
 };
+
+/// The commit of the release tag of each package in `plan.commit_deps`. The check used the files of
+/// `plan.commit`, but an install takes the release. So each one must have a tag on `remote`, and its
+/// folder must be the same in both commits. `a` is an arena.
+fn releasedCommitsAlloc(
+    a: Allocator,
+    io: std.Io,
+    plan: *const PackagePlan,
+    worktree_top: []const u8,
+    remote: []const u8,
+    tool_env: tools.EnvLookup,
+) Error![]const []const u8 {
+    if (plan.commit_deps.len == 0) return &.{};
+    var args: std.ArrayListUnmanaged([]const u8) = .empty;
+    try args.appendSlice(a, &.{ "ls-remote", remote });
+    for (plan.commit_deps) |dep| {
+        try args.append(a, try std.fmt.allocPrint(a, "refs/tags/{s}", .{dep.tag}));
+        try args.append(a, try std.fmt.allocPrint(a, "refs/tags/{s}^{{}}", .{dep.tag}));
+    }
+    const tags = tools.run(a, io, .git_publish_remote, .{
+        .git_dir = worktree_top,
+        .git_args = args.items,
+        .env_lookup = tool_env,
+    }) catch |err| return mapToolsErr(err);
+    if (!runOk(tags)) {
+        std.debug.print("qpk publish: cannot read the tags of '{s}': {s}\n", .{ remote, std.mem.trim(u8, tags.stderr, " \t\r\n") });
+        return error.CommandFailed;
+    }
+
+    const commits = try a.alloc([]const u8, plan.commit_deps.len);
+    for (plan.commit_deps, commits) |dep, *commit| {
+        commit.* = parseRemoteTagCommit(tags.stdout, dep.tag) orelse {
+            std.debug.print("qpk publish: '{s}' needs '{s}' {s}, which has no release yet; publish '{s}' first\n", .{ plan.name, dep.name, dep.version, dep.name });
+            return error.DependencyNotReady;
+        };
+        if (std.mem.eql(u8, commit.*, plan.commit)) continue;
+        // If this fails and the commit is not here either, the comparison below says so.
+        _ = tools.run(a, io, .git_publish_remote, .{
+            .git_dir = worktree_top,
+            .git_args = &.{ "fetch", "--quiet", "--no-tags", remote, commit.* },
+            .env_lookup = tool_env,
+        }) catch |err| return mapToolsErr(err);
+        var folders: [2][]const u8 = undefined;
+        for (&folders, [_][]const u8{ commit.*, plan.commit }) |*folder, in| {
+            const path = try std.fmt.allocPrint(a, "{s}:{s}", .{ in, dep.folder });
+            const tree = tools.run(a, io, .git_publish_remote, .{
+                .git_dir = worktree_top,
+                .git_args = &.{ "rev-parse", "--verify", "--quiet", path },
+                .env_lookup = tool_env,
+            }) catch |err| return mapToolsErr(err);
+            if (!runOk(tree)) {
+                std.debug.print("qpk publish: cannot read '{s}' in commit {s} to compare it with the release '{s}'\n", .{ dep.folder, in, dep.tag });
+                return error.CommandFailed;
+            }
+            folder.* = std.mem.trim(u8, tree.stdout, " \t\r\n");
+        }
+        if (!std.mem.eql(u8, folders[0], folders[1])) {
+            std.debug.print("qpk publish: '{s}' needs '{s}', which changed since its release '{s}'; raise its version and publish it first\n", .{ plan.name, dep.name, dep.tag });
+            return error.DependencyNotReady;
+        }
+    }
+    return commits;
+}
 
 pub const PublishSourceLayout = struct {
     layout: release_fetch.SourceLayout,
@@ -334,6 +402,22 @@ pub fn formatReleaseJsonAlloc(
         const sub = plan.source_subdir orelse plan.rel;
         w.writeAll(",\n  \"source_subdir\": ") catch return error.OutOfMemory;
         writeJsonString(w, sub) catch return error.OutOfMemory;
+    }
+    if (plan.dep_commits.len > 0) {
+        w.writeAll(",\n  \"dependencies\": [") catch return error.OutOfMemory;
+        for (plan.commit_deps, plan.dep_commits, 0..) |dep, commit, i| {
+            if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
+            w.writeAll("\n    { \"package\": ") catch return error.OutOfMemory;
+            writeJsonString(w, dep.name) catch return error.OutOfMemory;
+            w.writeAll(", \"version\": ") catch return error.OutOfMemory;
+            writeJsonString(w, dep.version) catch return error.OutOfMemory;
+            w.writeAll(", \"tag\": ") catch return error.OutOfMemory;
+            writeJsonString(w, dep.tag) catch return error.OutOfMemory;
+            w.writeAll(", \"commit\": ") catch return error.OutOfMemory;
+            writeJsonString(w, commit) catch return error.OutOfMemory;
+            w.writeAll(" }") catch return error.OutOfMemory;
+        }
+        w.writeAll("\n  ]") catch return error.OutOfMemory;
     }
     w.writeAll(",\n  \"assets\": [") catch return error.OutOfMemory;
 
@@ -1500,9 +1584,9 @@ fn verifyOdbPathPresentInArchive(
     try required.verifyPresent(a, archive_root_fd, archive_label);
 }
 
-/// If `scripts/qpk-paths.tsv` exists at the tagged commit and lists `pkg_rel` under
+/// If `packages/quickpack/qpk-paths.tsv` exists at the tagged commit and lists `pkg_rel` under
 /// `qpk_packages`, verifies that EVERY `qpk_archive` path (file or full directory tree)
-/// from `scripts/qpk-paths.tsv` is present in `archive_root_fd`.
+/// from `packages/quickpack/qpk-paths.tsv` is present in `archive_root_fd`.
 fn verifyQpkPathsClosurePresentInArchive(
     a: Allocator,
     odb_root_fd: fsopen.Fd,
@@ -1510,7 +1594,7 @@ fn verifyQpkPathsClosurePresentInArchive(
     pkg_rel: []const u8,
     gitlinks: []const []const u8,
 ) Error!void {
-    const tsv_bytes = (fsopen.readOptional(a, odb_root_fd, "scripts/qpk-paths.tsv", .{
+    const tsv_bytes = (fsopen.readOptional(a, odb_root_fd, manifest.QPK_PATHS_FILE, .{
         .source = .project,
         .max_bytes = 1024 * 1024,
     }) catch |err| return mapFsErr(err)) orelse return;
@@ -1525,13 +1609,13 @@ fn verifyQpkPathsClosurePresentInArchive(
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0 or line[0] == '#') continue;
         const tab = std.mem.indexOfScalar(u8, line, '\t') orelse {
-            std.debug.print("qpk publish: malformed row in scripts/qpk-paths.tsv: '{s}'\n", .{line});
+            std.debug.print("qpk publish: malformed row in packages/quickpack/qpk-paths.tsv: '{s}'\n", .{line});
             return error.InvalidAsset;
         };
         const sec = line[0..tab];
         const rel = line[tab + 1 ..];
         if (rel.len == 0 or std.mem.indexOfScalar(u8, rel, '\t') != null) {
-            std.debug.print("qpk publish: malformed row in scripts/qpk-paths.tsv: '{s}'\n", .{line});
+            std.debug.print("qpk publish: malformed row in packages/quickpack/qpk-paths.tsv: '{s}'\n", .{line});
             return error.InvalidAsset;
         }
         if (std.mem.eql(u8, sec, "qpk_packages")) {
@@ -1539,7 +1623,7 @@ fn verifyQpkPathsClosurePresentInArchive(
         } else if (std.mem.eql(u8, sec, "qpk_archive")) {
             try archive_entries.append(a, rel);
         } else if (!manifest.isKnownQpkPathsSection(sec)) {
-            std.debug.print("qpk publish: unknown section '{s}' in scripts/qpk-paths.tsv\n", .{sec});
+            std.debug.print("qpk publish: unknown section '{s}' in packages/quickpack/qpk-paths.tsv\n", .{sec});
             return error.InvalidAsset;
         }
     }
@@ -1659,6 +1743,7 @@ pub fn buildAndVerifyAutoSourceArchive(
     odb_repo_root_tree: []const u8,
     pkg_rel: []const u8,
     pkg_name: []const u8,
+    neighbours: *const publish_gate.Neighbours,
     commit: []const u8,
     gitlinks: []const []const u8,
     stage_dir: []const u8,
@@ -1704,7 +1789,7 @@ pub fn buildAndVerifyAutoSourceArchive(
     );
     defer unpack_dir.close();
 
-    publish_gate.validateStandaloneArchive(a, unpack_dir.fd, pkg_name) catch |err| switch (err) {
+    publish_gate.validateStandaloneArchive(a, unpack_dir.fd, pkg_name, neighbours) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NotStandalone => return error.NotStandalone,
         else => return error.IoFailed,
@@ -1720,7 +1805,7 @@ pub fn buildAndVerifyAutoSourceArchive(
 ///    and owner exec mode (and no setuid/setgid bits).
 /// 3. Checks every file of `pkg_rel`, every `../` sibling directory referenced by `build.zig` /
 ///    `build.zig.zon`, and (for `qpk_packages`) every `qpk_archive` closure entry from
-///    `scripts/qpk-paths.tsv` is present in the archive. A committed symlink or gitlink there is refused.
+///    `packages/quickpack/qpk-paths.tsv` is present in the archive. A committed symlink or gitlink there is refused.
 /// 4. Checks `<pkg_rel>/quickpack.yaml` in the archive matches `pkg_name`, `pkg_version`, and `expected_tag`.
 /// 5. Runs `publish_gate.validateStandaloneArchiveCollectRefs` (root `LICENSE` present; every `../`
 ///    in every `build.zig` / `build.zig.zon` resolves inside the archive and exists there).
@@ -1857,7 +1942,7 @@ fn verifySuppliedSourceArchiveWithLimits(
     }
 
     // 4. Standalone check moved onto the unpacked archive (root LICENSE + all ../ inside archive),
-    //    and every referenced ../ sibling plus any scripts/qpk-paths.tsv closure entry must be
+    //    and every referenced ../ sibling plus any packages/quickpack/qpk-paths.tsv closure entry must be
     //    complete against the tagged commit ODB tree.
     var ref_paths: std.ArrayListUnmanaged([]u8) = .empty;
     defer {
@@ -2353,6 +2438,20 @@ fn splitAssetArg(raw_arg: []const u8) struct { archive: []const u8, explicit_met
     return .{ .archive = raw_arg, .explicit_meta = null };
 }
 
+/// True if an `--asset` is an archive. Later checks refuse one without a build receipt, except qpk's own.
+pub fn namesArchive(extra_assets: []const []const u8) bool {
+    for (extra_assets) |raw| {
+        if (std.mem.endsWith(u8, splitAssetArg(raw).archive, ".tar.gz")) return true;
+    }
+    return false;
+}
+
+test "namesArchive" {
+    try std.testing.expect(!namesArchive(&.{}));
+    try std.testing.expect(!namesArchive(&.{ "dist/release.pub", "install-qpk.sh" }));
+    try std.testing.expect(namesArchive(&.{ "dist/release.pub", "dist/a-0.1.0-linux-x86_64.tar.gz=a.meta.json" }));
+}
+
 fn isAuxiliaryAssetName(base: []const u8) bool {
     return std.mem.eql(u8, base, "release.pub") or
         std.mem.eql(u8, base, "provenance.json") or
@@ -2833,6 +2932,10 @@ pub fn publishPackageRelease(
     const remote_repo_slug = try resolveRemoteRepoSlugAlloc(a, io, opts.worktree_top, opts.remote, opts.tool_env);
     defer if (remote_repo_slug) |s| a.free(s);
 
+    var deps_arena: std.heap.ArenaAllocator = .init(a);
+    defer deps_arena.deinit();
+    const dep_commits = try releasedCommitsAlloc(deps_arena.allocator(), io, &plan, opts.worktree_top, opts.remote, opts.tool_env);
+
     var assets: std.ArrayListUnmanaged(AssetSpec) = .empty;
     defer {
         for (assets.items) |*as| as.deinit(a);
@@ -2892,6 +2995,7 @@ pub fn publishPackageRelease(
     var emit_plan = plan;
     emit_plan.source_layout = pub_layout.layout;
     emit_plan.source_subdir = pub_layout.subdir;
+    emit_plan.dep_commits = dep_commits;
     const rel_json = try formatReleaseJsonAlloc(a, emit_plan, assets.items[0].name, assets.items);
     defer a.free(rel_json);
     fsopen.replaceFile(a, dist_dir.fd, "release.json", rel_json, .{
@@ -3274,7 +3378,7 @@ pub fn publishPackageRelease(
     };
 }
 
-test "error-path: formatReleaseJsonAlloc, formatSha256SumsAlloc, parseSha256SumsAlloc, parseRemoteReleaseJson, parseRemoteTagObjectSha, openTypedDir, hashFileInDir, resolveRemoteRepoSlugAlloc, verifyLocalSignedAnnotatedTagAlloc, deleteRemoteTag, verifyRemoteTagOnGithub, extractAndVerifySourceArchiveAgainstOdb, verifySuppliedSourceArchive, ensurePublishPreflight, checkAttributionFilesCommitted, buildDeterministicSourceArchive, appendGhRepoArgs, publishPackageRelease" {
+test "error-path: formatReleaseJsonAlloc, formatSha256SumsAlloc, parseSha256SumsAlloc, parseRemoteReleaseJson, parseRemoteTagObjectSha, openTypedDir, hashFileInDir, resolveRemoteRepoSlugAlloc, verifyLocalSignedAnnotatedTagAlloc, deleteRemoteTag, verifyRemoteTagOnGithub, extractAndVerifySourceArchiveAgainstOdb, verifySuppliedSourceArchive, ensurePublishPreflight, checkAttributionFilesCommitted, buildDeterministicSourceArchive, appendGhRepoArgs, releasedCommitsAlloc, publishPackageRelease" {
     const a = std.testing.allocator;
     const io = std.testing.io;
 
@@ -3381,6 +3485,26 @@ test "error-path: formatReleaseJsonAlloc, formatSha256SumsAlloc, parseSha256Sums
         fn body(alloc: Allocator, io_h: std.Io, p: PackagePlan, as_slice: []const AssetSpec, stage_root: []const u8) !void {
             const j = try formatReleaseJsonAlloc(alloc, p, "demo-0.1.0-source.tar.gz", as_slice);
             defer alloc.free(j);
+            try std.testing.expect(std.mem.indexOf(u8, j, "\"dependencies\"") == null);
+
+            var with_dep = p;
+            with_dep.commit_deps = &.{.{ .name = "near", .version = "0.2.0", .tag = "near-v0.2.0", .folder = "packages/near" }};
+            with_dep.dep_commits = &.{"fedcba9876543210fedcba9876543210fedcba98"};
+            const jd = try formatReleaseJsonAlloc(alloc, with_dep, "demo-0.1.0-source.tar.gz", as_slice);
+            defer alloc.free(jd);
+            const want =
+                \\  "dependencies": [
+                \\    { "package": "near", "version": "0.2.0", "tag": "near-v0.2.0", "commit": "fedcba9876543210fedcba9876543210fedcba98" }
+                \\  ],
+            ;
+            try std.testing.expect(std.mem.indexOf(u8, jd, want) != null);
+            var meta = try release_fetch.parseReleaseMetadataJsonAlloc(alloc, jd);
+            meta.deinit(alloc);
+            var deps_arena: std.heap.ArenaAllocator = .init(alloc);
+            defer deps_arena.deinit();
+            if (releasedCommitsAlloc(deps_arena.allocator(), io_h, &with_dep, ".", "origin", .{ .path_override = "/nonexistent" })) |_| {} else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+            }
             const s = try formatSha256SumsAlloc(alloc, as_slice);
             defer alloc.free(s);
             var parsed = try parseSha256SumsAlloc(alloc, s);
@@ -3515,10 +3639,10 @@ test "verifySuppliedSourceArchive accepts valid closure and rejects manifest mis
         ),
     );
 
-    // Unknown section in scripts/qpk-paths.tsv fails closed with error.InvalidAsset.
-    try tmp.dir.createDirPath(io, "odb/scripts");
+    // Unknown section in packages/quickpack/qpk-paths.tsv fails closed with error.InvalidAsset.
+    try tmp.dir.createDirPath(io, "odb/packages/quickpack");
     try tmp.dir.writeFile(io, .{
-        .sub_path = "odb/scripts/qpk-paths.tsv",
+        .sub_path = "odb/packages/quickpack/qpk-paths.tsv",
         .data = "qpk_packages\tpackages/demo\nbogus_section\tLICENSE\n",
     });
     var odb_d = try openTypedDir(a, odb_abs, false);
@@ -3530,7 +3654,7 @@ test "verifySuppliedSourceArchive accepts valid closure and rejects manifest mis
         verifyQpkPathsClosurePresentInArchive(a, odb_d.fd, ok_d.fd, "packages/demo", &.{}),
     );
     // Every section of this repository's own table is known.
-    try tmp.dir.writeFile(io, .{ .sub_path = "odb/scripts/qpk-paths.tsv", .data = @embedFile("qpk_paths_tsv") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "odb/packages/quickpack/qpk-paths.tsv", .data = @embedFile("qpk_paths_tsv") });
     try verifyQpkPathsClosurePresentInArchive(a, odb_d.fd, ok_d.fd, "packages/demo", &.{});
 
     // Directory inheriting setgid (common under Linux setgid TMPDIR) is allowed in post-extract comparison.
@@ -3555,14 +3679,14 @@ test "verifySuppliedSourceArchive compares a package that has its own list with 
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_][]const u8{ "odb/packages/demo", "odb/packages/near/src", "odb/scripts" }) |dir| try tmp.dir.createDirPath(io, dir);
+    for ([_][]const u8{ "odb/packages/demo", "odb/packages/near/src", "odb/packages/quickpack" }) |dir| try tmp.dir.createDirPath(io, dir);
     for ([_][2][]const u8{
         .{ "odb/LICENSE", "Apache-2.0\n" },
         .{ "odb/packages/demo/quickpack.yaml", "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\n" },
         .{ "odb/packages/demo/build.zig", "pub const near = \"../near/src/used.zig\";\npub const dir = \"../near\";\n" },
         .{ "odb/packages/near/src/used.zig", "pub const used = 1;\n" },
         .{ "odb/packages/near/src/unused.zig", "pub const unused = 1;\n" },
-        .{ "odb/scripts/qpk-paths.tsv", "qsrv_files\tLICENSE\nqsrv_files\tpackages/demo\nqsrv_files\tpackages/near/src/used.zig\n" },
+        .{ "odb/packages/quickpack/qpk-paths.tsv", "qsrv_files\tLICENSE\nqsrv_files\tpackages/demo\nqsrv_files\tpackages/near/src/used.zig\n" },
     }) |file| try tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(root);
@@ -4257,7 +4381,8 @@ test "error-path: sourceLayoutForPublish, buildAndVerifyAutoSourceArchive" {
             if (verifySuppliedSourceArchive(alloc, io_h, odb_p, "packages/demo", "demo", "0.1.0", "demo-v0.1.0", true, null, &.{}, st_p, tar_p, .{ .path_override = "/nonexistent" })) |_| {} else |err| {
                 if (err == error.OutOfMemory) return err;
             }
-            if (buildAndVerifyAutoSourceArchive(alloc, io_h, odb_p, odb_p, "packages/demo", "demo", "0123456789abcdef0123456789abcdef01234567", &.{}, st_p, .{ .path_override = "/nonexistent" })) |_| {} else |err| {
+            const neighbours: publish_gate.Neighbours = .{ .repo = null, .pkg_rel = "packages/demo", .deps = &.{} };
+            if (buildAndVerifyAutoSourceArchive(alloc, io_h, odb_p, odb_p, "packages/demo", "demo", &neighbours, "0123456789abcdef0123456789abcdef01234567", &.{}, st_p, .{ .path_override = "/nonexistent" })) |_| {} else |err| {
                 if (err == error.OutOfMemory) return err;
             }
         }

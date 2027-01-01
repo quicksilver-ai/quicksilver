@@ -30,6 +30,7 @@ These words appear on many pages. A *kernel* is a function that runs on the GPU.
 | [groups](groups/README.md) | GPU kernels, grouped by what they compute. | Zig |
 | [mlx_stock_metal](mlx_stock_metal/README.md) | Unchanged source files from MLX, mostly Metal kernels. | Zig |
 | [quickgroup-catalog](quickgroup-catalog/README.md) | Lists the Metal kernels that the build precompiles, and gives them to the Metal backend. | Zig |
+| [quickgroup-ops-host](quickgroup-ops-host/README.md), [quickgroup-llm-host](quickgroup-llm-host/README.md), [quickgroup-nax-bf16-host](quickgroup-nax-bf16-host/README.md), [quickgroup-nax-int8-host](quickgroup-nax-int8-host/README.md) | Run the kernels of the group with the same name. | Zig |
 
 These small packages support the others:
 
@@ -42,6 +43,8 @@ These small packages support the others:
 | [quickplan](quickplan/README.md) | Adds up the memory of a model before it loads, and checks it against the budget. |
 | [quickterm](quickterm/README.md) | Asks the user to pick an item from a list. |
 | [qsgate](qsgate/README.md) | Finds memory bugs on error paths, in tests. |
+| [op_contract](op_contract/README.md) | Checks the tensors of a GPU operation before it runs. |
+| [qs_nonfinite](qs_nonfinite/README.md) | Keeps NaN and infinity in GPU kernels, and finds kernel code that loses them. |
 
 ## Install a package with qpk
 
@@ -67,10 +70,11 @@ Without a version, `qpk` takes the commit that it was built from (`qpk --version
 | Package | With `qpk` today |
 | --- | --- |
 | fsopen, qsenv, qsgate, qslifecycle, qsyaml, quickcache, quickdevice, quickengine, quickplan, quickstream, quickterm | Works. Each README lists the commands. |
+| op_contract, qs_nonfinite | They have no release yet. Use a copy of this repository. |
 | quickmetal | Run `qpk add backend:metal`, then `qpk install` to build it. |
 | quickcuda | Run `qpk add backend:cuda` on a computer with an NVIDIA GPU, then `qpk install`. We have not tested this. |
 | qsrv, from quickserve | `qpk install qsrv` installs the signed release; it needs qpk 0.7.0 or newer. A `qpk` built from `main` can [download the source of one commit](quickserve/README.md#install-with-qpk), and you build it. |
-| quickbatch, quickdraft, quickformats, quickllm, quickmlx, quickquant, quicktok, quickweights, mlx_stock_metal and the kernel groups | Refused, because they are internal parts of this repository. |
+| quickbatch, quickdraft, quickformats, quickllm, quickmlx, quickquant, quicktok, quickweights, mlx_stock_metal, the kernel groups and their `-host` packages | Refused, because they are internal parts of this repository. |
 | quickhip, quickrdna4 | Not accepted as a backend. |
 
 For the packages that fail or are refused, clone the repository. To get `qsrv`, [build it](quickserve/README.md#build-from-source). To use a library, continue with the next section.
@@ -124,7 +128,7 @@ If you change `.name`, the build stops and prints a new fingerprint. Copy it int
 
 ### Use a package that has no build.zig.zon
 
-quicktok, quickformats, quickllm, quickmlx, quickquant, quickweights and mlx_stock_metal have no `build.zig.zon`. Depend on the whole repository instead and take the module from it. Start from the two files above.
+quickllm, quickmlx, quickquant, quickweights and mlx_stock_metal have no `build.zig.zon`. Depend on the whole repository instead and take the module from it. This also works for quicktok, where the repository finds the tokenizer code. Start from the two files above.
 
 In `build.zig.zon`, replace the `.qsyaml` line with this one:
 
@@ -132,7 +136,7 @@ In `build.zig.zon`, replace the `.qsyaml` line with this one:
 .quicksilver = .{ .path = "../quicksilver" },
 ```
 
-Use this `build.zig`. For another package, replace `quickformats` in both places.
+Use this `build.zig`. For another package, replace `quickweights` in both places.
 
 ```zig
 // build.zig
@@ -149,7 +153,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("main.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "quickformats", .module = quicksilver.module("quickformats") }},
+            .imports = &.{.{ .name = "quickweights", .module = quicksilver.module("quickweights") }},
         }),
     });
     b.installArtifact(exe);
@@ -161,24 +165,20 @@ pub fn build(b: *std.Build) void {
 
 ## How the packages depend on each other
 
-An arrow points to a package that is needed. Solid arrows come from the `build.zig.zon` files. Dotted arrows are packages that the build file includes by path.
+An arrow points to a package that is needed. The arrows come from the `build.zig.zon` files.
 
 ```mermaid
 flowchart LR
     quickserve --> quickpack
     quickserve --> quickdevice
-    quickserve --> qslifecycle
     quickserve --> fsopen
     quickserve --> qsyaml
     quickserve --> qsenv
     quickserve --> qsgate
-    quickserve --> quickcache
     quickserve --> quickterm
-    quickserve --> quickplan
     quickserve --> quicktok
-    quickserve -.-> quickengine
-    quickserve -.-> quickstream
-    quickserve -.-> quickformats
+    quickserve --> quickengine
+    quickserve --> quickstream
     quickpack --> quickdevice
     quickpack --> fsopen
     quickpack --> qsyaml
@@ -202,9 +202,13 @@ flowchart LR
     quickdraft --> quickdevice
     quickdraft --> qslifecycle
     quickstream --> fsopen
-    quicktok -.-> fsopen
-    quicktok -.-> qsyaml
-    quicktok -.-> quickformats
+    quicktok --> fsopen
+    quicktok --> qsyaml
+    quicktok --> qsgate
+    quicktok --> quickformats
+    quickformats --> fsopen
+    quickformats --> qsyaml
+    quickformats --> qsgate
     qsyaml --> qsgate
 ```
 

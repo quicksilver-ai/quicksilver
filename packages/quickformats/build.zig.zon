@@ -1,0 +1,18 @@
+.{
+    .name = .quickformats,
+    .version = "0.1.0",
+    .fingerprint = 0x1e02be31cdffdb8c,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "NOTICE",
+        "src",
+        "quickpack.yaml",
+    },
+    .dependencies = .{
+        .fsopen = .{ .path = "../fsopen" },
+        .qsgate = .{ .path = "../qsgate" },
+        .qsyaml = .{ .path = "../qsyaml" },
+    },
+}

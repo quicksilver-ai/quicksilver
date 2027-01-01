@@ -120,7 +120,7 @@ First ask what the original **really** had at compile time. In several slow kern
 
 **S22. More rows than the call has.** A path for up to 8 rows that always computes 8 made a 3-row call 92 % slower. Run the real row count, as the original did.
 
-**S23. Hardware reductions replaced by shuffles.** A NaN-safe max or min that shuffles by hand cost 4 to 7 % in one output layer. Use `simd_max` and `simd_min` and handle NaN beside them, as `qs_simd_max_nan_f32` and `qs_simd_min_nan_f32` do (`src/metal/qs_nonfinite.h`).
+**S23. Hardware reductions replaced by shuffles.** A NaN-safe max or min that shuffles by hand cost 4 to 7 % in one output layer. Use `simd_max` and `simd_min` and handle NaN beside them, as `qs_simd_max_nan_f32` and `qs_simd_min_nan_f32` do (`packages/qs_nonfinite/qs_nonfinite.h`).
 
 ## 3. Order of work
 

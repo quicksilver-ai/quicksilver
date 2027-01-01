@@ -705,7 +705,7 @@ fn collectTestReachManifest(
 }
 
 /// Audits the core Quicksilver build graph:
-/// - Every canonical core root (`src/root.zig`, `src/op_contract/root.zig`, `quickformats`,
+/// - Every canonical core root (`src/root.zig`, `quickformats`,
 ///   `quickgroup_llm`, `qs_metal.m`, `qs_metal.h`) is compiled exclusively by `quicksilverModules`.
 /// - Every canonical package-owned leaf (`fsopen`, `qsenv`, `qsgate`, `qsyaml`, `cabi_error`,
 ///   `devmatch`, `quickdevice`, `quickgroup_common_header`, `qd_metal.m`) is compiled exclusively
@@ -854,12 +854,19 @@ pub fn addCoreGraphAudit(
 
     var non_core_zig_roots: std.StringHashMapUnmanaged(void) = .empty;
 
+    // `src/build.zig` is the one place that makes a core, also when a user takes the core as a package of its own.
+    const core_pkg_real = col.canonicalizeCachePath(auth.core_builder.root, "src") orelse {
+        col.failf("INCOMPLETE: cannot resolve the folder of the core package", .{});
+        return formatErrorsAndFailStep(b, "MG-1 core graph audit failed:", col.errors.items);
+    };
+
     for (col.modules.items) |mod| {
-        const is_auth_mod = auth_mod_set.contains(mod);
         const mod_owner_real = col.canonicalizeCachePath(mod.owner.root, "") orelse {
             col.failf("INCOMPLETE: cannot resolve owner root for visited module", .{});
             continue;
         };
+        const is_core_pkg_mod = std.mem.eql(u8, mod_owner_real, core_pkg_real);
+        const is_auth_mod = is_core_pkg_mod or auth_mod_set.contains(mod);
 
         if (mod.root_source_file) |rsf| {
             var tr: TraceResult = .{};
@@ -906,7 +913,7 @@ pub fn addCoreGraphAudit(
                                 );
                             }
                         }
-                        if (auth_root_set.contains(mod) and root_owned_c.contains(o.path)) {
+                        if ((auth_root_set.contains(mod) or is_core_pkg_mod) and root_owned_c.contains(o.path)) {
                             if (!flagsIncludePoisonHeader(&col, csf.flags, poison_real)) {
                                 col.failf("MG-1: authorized core module compiling '{s}' is missing -include '{s}'", .{ o.path, poison_real });
                             }
@@ -943,6 +950,9 @@ pub fn addCoreGraphAudit(
 
     for (col.tcs.items) |tc| {
         if (auth_tc_set.contains(tc)) continue;
+        if (col.canonicalizeCachePath(tc.step.owner.root, "")) |owner_real| {
+            if (std.mem.eql(u8, owner_real, core_pkg_real)) continue;
+        }
         var tr: TraceResult = .{};
         var sg: std.AutoHashMapUnmanaged(usize, void) = .empty;
         col.traceLazyPath(tc.source, tc.step.owner, .source, "translate_c.source", &tr, &sg, false);
@@ -1380,7 +1390,7 @@ fn checkConsumerOrigin(
 // ── Single-Owner Quickpack Path Generator & Checker (#1114) ──────────────────
 
 pub const QpkBackendSpec = struct {
-    /// Section name in `scripts/qpk-paths.tsv` (e.g. `"metal_files"`, `"cuda_files"`).
+    /// Section name in `packages/quickpack/qpk-paths.tsv` (e.g. `"metal_files"`, `"cuda_files"`).
     section: []const u8,
     /// Top-level Zig build step name (e.g. `"quickmetal"`, `"quickcuda"`).
     step_name: []const u8,
@@ -1394,7 +1404,7 @@ pub const QpkPathsOptions = struct {
     /// All modular backend plugin specs derived from `backend_catalog.ENTRIES`.
     backend_specs: []const QpkBackendSpec,
     /// Repo-relative path to the single root-owned generated TSV file.
-    output_rel: []const u8 = "scripts/qpk-paths.tsv",
+    output_rel: []const u8 = "packages/quickpack/qpk-paths.tsv",
     /// Top-level step that writes `output_rel`.
     gen_step_name: []const u8 = "qpk-paths-gen",
     /// Top-level step that verifies `output_rel` matches the live build graph.
@@ -2145,7 +2155,6 @@ const RenderedBackendSection = struct {
 
 fn collapsePackageClosureEntry(col: *QpkPathsCollector, rel: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, rel, "LICENSE") or std.mem.eql(u8, rel, "THIRD-PARTY-MLX.txt")) return rel;
-    if (std.mem.eql(u8, rel, "recipes") or std.mem.startsWith(u8, rel, "recipes/")) return "recipes";
     if (std.mem.startsWith(u8, rel, "packages/backends/")) {
         const rest = rel["packages/backends/".len..];
         const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
@@ -2167,7 +2176,7 @@ fn collapsePackageClosureEntry(col: *QpkPathsCollector, rel: []const u8) ?[]cons
     if (std.mem.startsWith(u8, rel, "scripts/") and rel.len > "scripts/".len) {
         return rel;
     }
-    col.failf("qpk-paths: package closure path '{s}' is outside {{packages, recipes, scripts, LICENSE, THIRD-PARTY-MLX.txt}}", .{rel});
+    col.failf("qpk-paths: package closure path '{s}' is outside {{packages, scripts, LICENSE, THIRD-PARTY-MLX.txt}}", .{rel});
     return null;
 }
 
@@ -2185,6 +2194,7 @@ const QSRV_QUICKPACK: PartialNeighbour = .{
     .fixed = &.{
         "packages/quickpack/build.zig",
         "packages/quickpack/build.zig.zon",
+        "packages/quickpack/qpk-paths.tsv",
         "packages/quickpack/quickpack.yaml",
         "packages/quickpack/release-keys.pub",
     },
@@ -2241,7 +2251,7 @@ fn addModuleFiles(col: *QpkPathsCollector, start_rel: []const u8, set: *std.Stri
 
 /// The path in `packages/quicktok/build.zig` that exists only where `qpk` installed the package, so the repository has no file to list.
 fn isInstalledTreePath(path: []const u8) bool {
-    return std.mem.eql(u8, path, "../../../mlx_serve_text");
+    return std.mem.eql(u8, path, "../../.quickpack/libs/mlx_serve_text");
 }
 
 /// Derives the complete same-commit repository file closure for a standalone package
@@ -2537,8 +2547,8 @@ fn collectBackendSection(
 ///   `addBuiltinRecipesModule`'s `catch continue`, `realPathFileAlloc ... catch ""`) are not
 ///   edges in the `std.Build` graph and remain checked by the staged `zig build --help` pass.
 pub fn addQpkPathsSteps(b: *std.Build, opts: QpkPathsOptions) void {
-    const gen_step = b.step(opts.gen_step_name, "Regenerate scripts/qpk-paths.tsv from the build graph and build.zig.zon closures");
-    const check_step = b.step(opts.check_step_name, "Verify scripts/qpk-paths.tsv matches the configured build graph and build.zig.zon closures");
+    const gen_step = b.step(opts.gen_step_name, "Regenerate packages/quickpack/qpk-paths.tsv from the build graph and build.zig.zon closures");
+    const check_step = b.step(opts.check_step_name, "Verify packages/quickpack/qpk-paths.tsv matches the configured build graph and build.zig.zon closures");
 
     const repo_root_real = blk: {
         const joined = b.root.join(b.allocator, "") catch @panic("OOM");
@@ -2602,7 +2612,7 @@ pub fn addQpkPathsSteps(b: *std.Build, opts: QpkPathsOptions) void {
 
     const rendered = renderQpkPathsTsv(b.allocator, backend_sections.items, qpk_packages, qpk_archive, &package_sections);
 
-    // Wire `qpk-paths-gen`: writes `scripts/qpk-paths.tsv` only when explicitly invoked.
+    // Wire `qpk-paths-gen`: writes `packages/quickpack/qpk-paths.tsv` only when explicitly invoked.
     const wf = b.addWriteFiles();
     const gen_lp = wf.add("qpk-paths.tsv", rendered);
     const upd = b.addUpdateSourceFiles();

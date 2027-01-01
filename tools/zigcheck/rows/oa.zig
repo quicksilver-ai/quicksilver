@@ -6,13 +6,13 @@ const Row = root.Row;
 
 /// Only the files that encode operations: `same`, `dense` and `byte_offset` are normal names elsewhere.
 const op_args_scope = [_][]const u8{
-    "packages/groups/ops/src/ops.zig",
-    "packages/groups/llm/src/llm.zig",
+    "packages/quickgroup-ops-host/src/ops.zig",
+    "packages/quickgroup-llm-host/src/llm.zig",
     "packages/quickllm/src/llm.zig",
     "packages/quickllm/src/llm_fusion.zig",
-    "packages/groups/ops/src/mlx_nax_gemm.zig",
-    "packages/groups/ops/src/mlx_nax_qmm.zig",
-    "packages/groups/ops/src/mlx_nax_sdpa.zig",
+    "packages/quickgroup-ops-host/src/mlx_nax_gemm.zig",
+    "packages/quickgroup-ops-host/src/mlx_nax_qmm.zig",
+    "packages/quickgroup-ops-host/src/mlx_nax_sdpa.zig",
     "packages/quickmlx/src/custom_kernel.zig",
     "src/ext/plugin_registry.zig",
 };
@@ -23,7 +23,7 @@ pub const rows = [_]Row{
         .added_by = "op-args-1b",
         .scope = &op_args_scope,
         .owners = &.{
-            .{ .path = "src/op_contract/root.zig" },
+            .{ .path = "packages/op_contract/root.zig" },
         },
         .allow = &.{
             .{
@@ -165,7 +165,7 @@ pub const rows = [_]Row{
         .added_by = "op-args-1b",
         .scope = &op_args_scope,
         .owners = &.{
-            .{ .path = "src/op_contract/root.zig" },
+            .{ .path = "packages/op_contract/root.zig" },
         },
         .allow = &.{
             .{
@@ -186,12 +186,12 @@ pub const rows = [_]Row{
     .{
         // Tensor.byteOffset() companion to OA-V1-BO (#1155): allows `op_contract.byteOffset(...)`
         // directly on `@import("op_contract")` while forbidding direct `Tensor.byteOffset()`
-        // arithmetic/reads in op_args_scope outside `src/op_contract/root.zig`.
+        // arithmetic/reads in op_args_scope outside `packages/op_contract/root.zig`.
         .id = "OA-V1-BO-M",
         .added_by = "tensor-loc-owner-1155",
         .scope = &op_args_scope,
         .owners = &.{
-            .{ .path = "src/op_contract/root.zig" },
+            .{ .path = "packages/op_contract/root.zig" },
         },
         .allow = &.{
             .{
@@ -224,8 +224,8 @@ pub const rows = [_]Row{
         .owners = &.{
             .{ .path = "src/encoder.zig" },
             .{ .path = "packages/quickmlx/src/mlx.zig" },
-            .{ .path = "src/op_contract/root.zig" },
-            .{ .path = "src/op_contract/public.zig" },
+            .{ .path = "packages/op_contract/root.zig" },
+            .{ .path = "packages/op_contract/public.zig" },
             .{ .path = "src/replay.zig" },
         },
         .include_tests = false,
@@ -243,7 +243,7 @@ pub const rows = [_]Row{
         .scope = &.{""},
         .owners = &.{
             .{ .path = "packages/quickmlx/src/mlx.zig" },
-            .{ .path = "src/op_contract/root.zig" },
+            .{ .path = "packages/op_contract/root.zig" },
         },
         .include_tests = false,
         .rule = .{
@@ -259,7 +259,7 @@ pub const rows = [_]Row{
         .added_by = "op-args-t0",
         .scope = &.{""},
         .owners = &.{
-            .{ .path = "src/op_contract/root.zig" },
+            .{ .path = "packages/op_contract/root.zig" },
             .{ .path = "src/replay.zig" },
         },
         .include_tests = false,
@@ -276,7 +276,7 @@ pub const rows = [_]Row{
         .added_by = "op-args-t1k",
         .scope = &.{""},
         .owners = &.{
-            .{ .path = "src/op_contract/root.zig" },
+            .{ .path = "packages/op_contract/root.zig" },
         },
         .allow = &.{},
         .include_tests = false,
@@ -293,8 +293,8 @@ pub const rows = [_]Row{
         .added_by = "op-args-1b",
         .scope = &.{""},
         .owners = &.{
-            .{ .path = "src/op_contract/root.zig" },
-            .{ .path = "src/op_contract/public.zig" },
+            .{ .path = "packages/op_contract/root.zig" },
+            .{ .path = "packages/op_contract/public.zig" },
         },
         .include_tests = false,
         .rule = .{
@@ -623,8 +623,8 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
         defer st_ok.deinit(a);
         var rep_ok: zc.Report = .{};
         defer rep_ok.deinit(a);
-        try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub fn validate() void {}\n", &single, NO_ALLOW, &st_ok, &rep_ok);
-        try zc.rules.checkBytes(a, "packages/groups/ops/src/ops.zig", src_ok, &single, NO_ALLOW, &st_ok, &rep_ok);
+        try zc.rules.checkBytes(a, "packages/op_contract/root.zig", "pub fn validate() void {}\n", &single, NO_ALLOW, &st_ok, &rep_ok);
+        try zc.rules.checkBytes(a, "packages/quickgroup-ops-host/src/ops.zig", src_ok, &single, NO_ALLOW, &st_ok, &rep_ok);
         try st_ok.finalize(a, &single, NO_ALLOW, &rep_ok);
         try std.testing.expectEqual(@as(usize, 0), rep_ok.findings.items.len);
 
@@ -635,14 +635,14 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             defer st_bad.deinit(a);
             var rep_bad: zc.Report = .{};
             defer rep_bad.deinit(a);
-            try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub fn validate() void {}\n", &single, NO_ALLOW, &st_bad, &rep_bad);
-            try zc.rules.checkBytes(a, "packages/groups/ops/src/ops.zig", src_bad, &single, NO_ALLOW, &st_bad, &rep_bad);
+            try zc.rules.checkBytes(a, "packages/op_contract/root.zig", "pub fn validate() void {}\n", &single, NO_ALLOW, &st_bad, &rep_bad);
+            try zc.rules.checkBytes(a, "packages/quickgroup-ops-host/src/ops.zig", src_bad, &single, NO_ALLOW, &st_bad, &rep_bad);
             try st_bad.finalize(a, &single, NO_ALLOW, &rep_bad);
             try expectSingleFinding(&rep_bad, "OA-V1", 1, 8, bad_name);
         }
     }
 
-    // 2. OA-V1-W refuses witness/ticket-field/mint construction outside `src/op_contract/root.zig`,
+    // 2. OA-V1-W refuses witness/ticket-field/mint construction outside `packages/op_contract/root.zig`,
     //    and OA-V1-T / OA-V1-TM / OA-V1-TR confine DispatchTicket and exemption mints to their owners.
     {
         var oa_w: ?zc.Row = null;
@@ -661,13 +661,13 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
         defer st.deinit(a);
         var rep: zc.Report = .{};
         defer rep.deinit(a);
-        try zc.rules.checkBytes(a, "src/op_contract/root.zig", "const ValidateWitness = struct { _route_kernels: []const u64, _origin: ?*const u8 };\n", &single_w, NO_ALLOW, &st, &rep);
-        try zc.rules.checkBytes(a, "src/op_contract/public.zig", "pub const ok = 1;\n", &single_w, NO_ALLOW, &st, &rep);
-        try zc.rules.checkBytes(a, "packages/groups/llm/src/llm.zig", forge, &single_w, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/op_contract/root.zig", "const ValidateWitness = struct { _route_kernels: []const u64, _origin: ?*const u8 };\n", &single_w, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/op_contract/public.zig", "pub const ok = 1;\n", &single_w, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quickgroup-llm-host/src/llm.zig", forge, &single_w, NO_ALLOW, &st, &rep);
         try st.finalize(a, &single_w, NO_ALLOW, &rep);
         try expectSingleFinding(&rep, "OA-V1-W", 1, 61, "forge");
 
-        // Each restricted ticket field / mint name in OA-V1-W is caught outside `src/op_contract/{root,public}.zig`.
+        // Each restricted ticket field / mint name in OA-V1-W is caught outside `packages/op_contract/{root,public}.zig`.
         const bad_w_cases = [_]struct { src: []const u8, col: u32 }{
             .{ .src = "pub fn f() T { return .{ .dispatch_ticket_kernels = null }; }\n", .col = 27 },
             .{ .src = "pub fn f() T { return .{ .dispatch_ticket_origin = null }; }\n", .col = 27 },
@@ -680,9 +680,9 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             defer st_w.deinit(a);
             var r_w: zc.Report = .{};
             defer r_w.deinit(a);
-            try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub const ok = 1;\n", &single_w, NO_ALLOW, &st_w, &r_w);
-            try zc.rules.checkBytes(a, "src/op_contract/public.zig", "pub const ok = 1;\n", &single_w, NO_ALLOW, &st_w, &r_w);
-            try zc.rules.checkBytes(a, "packages/groups/ops/src/ops.zig", c.src, &single_w, NO_ALLOW, &st_w, &r_w);
+            try zc.rules.checkBytes(a, "packages/op_contract/root.zig", "pub const ok = 1;\n", &single_w, NO_ALLOW, &st_w, &r_w);
+            try zc.rules.checkBytes(a, "packages/op_contract/public.zig", "pub const ok = 1;\n", &single_w, NO_ALLOW, &st_w, &r_w);
+            try zc.rules.checkBytes(a, "packages/quickgroup-ops-host/src/ops.zig", c.src, &single_w, NO_ALLOW, &st_w, &r_w);
             try st_w.finalize(a, &single_w, NO_ALLOW, &r_w);
             try expectSingleFinding(&r_w, "OA-V1-W", 1, c.col, "f");
         }
@@ -695,7 +695,7 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             defer st_t.deinit(a);
             var r_t: zc.Report = .{};
             defer r_t.deinit(a);
-            for ([_][]const u8{ "src/encoder.zig", "packages/quickmlx/src/mlx.zig", "src/op_contract/root.zig", "src/op_contract/public.zig", "src/replay.zig" }) |owner_p| {
+            for ([_][]const u8{ "src/encoder.zig", "packages/quickmlx/src/mlx.zig", "packages/op_contract/root.zig", "packages/op_contract/public.zig", "src/replay.zig" }) |owner_p| {
                 try zc.rules.checkBytes(a, owner_p, dt_src, &single_t, NO_ALLOW, &st_t, &r_t);
             }
             try st_t.finalize(a, &single_t, NO_ALLOW, &r_t);
@@ -706,10 +706,10 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             defer st_t.deinit(a);
             var r_bad_t: zc.Report = .{};
             defer r_bad_t.deinit(a);
-            for ([_][]const u8{ "src/encoder.zig", "packages/quickmlx/src/mlx.zig", "src/op_contract/root.zig", "src/op_contract/public.zig", "src/replay.zig" }) |owner_p| {
+            for ([_][]const u8{ "src/encoder.zig", "packages/quickmlx/src/mlx.zig", "packages/op_contract/root.zig", "packages/op_contract/public.zig", "src/replay.zig" }) |owner_p| {
                 try zc.rules.checkBytes(a, owner_p, "pub const ok = 1;\n", &single_t, NO_ALLOW, &st_t, &r_bad_t);
             }
-            try zc.rules.checkBytes(a, "packages/groups/ops/src/ops.zig", dt_src, &single_t, NO_ALLOW, &st_t, &r_bad_t);
+            try zc.rules.checkBytes(a, "packages/quickgroup-ops-host/src/ops.zig", dt_src, &single_t, NO_ALLOW, &st_t, &r_bad_t);
             try st_t.finalize(a, &single_t, NO_ALLOW, &r_bad_t);
             try expectSingleFinding(&r_bad_t, "OA-V1-T", 1, 25, "f");
         }
@@ -722,7 +722,7 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             defer st_tm.deinit(a);
             var r_tm: zc.Report = .{};
             defer r_tm.deinit(a);
-            try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub const ok = 1;\n", &single_tm, NO_ALLOW, &st_tm, &r_tm);
+            try zc.rules.checkBytes(a, "packages/op_contract/root.zig", "pub const ok = 1;\n", &single_tm, NO_ALLOW, &st_tm, &r_tm);
             try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", tm_src, &single_tm, NO_ALLOW, &st_tm, &r_tm);
             try st_tm.finalize(a, &single_tm, NO_ALLOW, &r_tm);
             try std.testing.expectEqual(@as(usize, 0), r_tm.findings.items.len);
@@ -732,7 +732,7 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             defer st_tm.deinit(a);
             var r_tm_bad: zc.Report = .{};
             defer r_tm_bad.deinit(a);
-            try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub const ok = 1;\n", &single_tm, NO_ALLOW, &st_tm, &r_tm_bad);
+            try zc.rules.checkBytes(a, "packages/op_contract/root.zig", "pub const ok = 1;\n", &single_tm, NO_ALLOW, &st_tm, &r_tm_bad);
             try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", "pub const ok = 1;\n", &single_tm, NO_ALLOW, &st_tm, &r_tm_bad);
             try zc.rules.checkBytes(a, "src/replay.zig", tm_src, &single_tm, NO_ALLOW, &st_tm, &r_tm_bad);
             try st_tm.finalize(a, &single_tm, NO_ALLOW, &r_tm_bad);
@@ -747,7 +747,7 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             defer st_tr.deinit(a);
             var r_tr: zc.Report = .{};
             defer r_tr.deinit(a);
-            try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub const ok = 1;\n", &single_tr, NO_ALLOW, &st_tr, &r_tr);
+            try zc.rules.checkBytes(a, "packages/op_contract/root.zig", "pub const ok = 1;\n", &single_tr, NO_ALLOW, &st_tr, &r_tr);
             try zc.rules.checkBytes(a, "src/replay.zig", tr_src, &single_tr, NO_ALLOW, &st_tr, &r_tr);
             try st_tr.finalize(a, &single_tr, NO_ALLOW, &r_tr);
             try std.testing.expectEqual(@as(usize, 0), r_tr.findings.items.len);
@@ -757,7 +757,7 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             defer st_tr.deinit(a);
             var r_tr_bad: zc.Report = .{};
             defer r_tr_bad.deinit(a);
-            try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub const ok = 1;\n", &single_tr, NO_ALLOW, &st_tr, &r_tr_bad);
+            try zc.rules.checkBytes(a, "packages/op_contract/root.zig", "pub const ok = 1;\n", &single_tr, NO_ALLOW, &st_tr, &r_tr_bad);
             try zc.rules.checkBytes(a, "src/replay.zig", "pub const ok = 1;\n", &single_tr, NO_ALLOW, &st_tr, &r_tr_bad);
             try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", tr_src, &single_tr, NO_ALLOW, &st_tr, &r_tr_bad);
             try st_tr.finalize(a, &single_tr, NO_ALLOW, &r_tr_bad);
@@ -819,7 +819,7 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
                 &st_z,
                 &r_z,
             );
-            try zc.rules.checkBytes(a, "packages/groups/ops/src/ops.zig", c.src, &single_z2, NO_ALLOW, &st_z, &r_z);
+            try zc.rules.checkBytes(a, "packages/quickgroup-ops-host/src/ops.zig", c.src, &single_z2, NO_ALLOW, &st_z, &r_z);
             try st_z.finalize(a, &single_z2, NO_ALLOW, &r_z);
             try expectSingleFinding(&r_z, "OA-V1-Z2", 1, c.col, "bad");
         }
@@ -837,11 +837,11 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
         }
         try std.testing.expect(oa_tu != null);
         try std.testing.expectEqual(@as(usize, 1), oa_tu.?.owners.len);
-        try std.testing.expectEqualStrings("src/op_contract/root.zig", oa_tu.?.owners[0].path);
+        try std.testing.expectEqualStrings("packages/op_contract/root.zig", oa_tu.?.owners[0].path);
         try std.testing.expect(!oa_tu.?.include_tests);
 
         const tu_allow = [_]zc.Allow{.{
-            .site = .{ .path = "packages/groups/ops/src/ops.zig", .decl = "rmsNorm" },
+            .site = .{ .path = "packages/quickgroup-ops-host/src/ops.zig", .decl = "rmsNorm" },
             .name = "mintUnmigratedOpTicket",
             .count = 1,
             .reason = "test allow",
@@ -858,8 +858,8 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             defer st.deinit(a);
             var r: zc.Report = .{};
             defer r.deinit(a);
-            try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub const ok = 1;\n", &single_tu, NO_ALLOW, &st, &r);
-            try zc.rules.checkBytes(a, "packages/groups/ops/src/ops.zig", ok_src, &single_tu, NO_ALLOW, &st, &r);
+            try zc.rules.checkBytes(a, "packages/op_contract/root.zig", "pub const ok = 1;\n", &single_tu, NO_ALLOW, &st, &r);
+            try zc.rules.checkBytes(a, "packages/quickgroup-ops-host/src/ops.zig", ok_src, &single_tu, NO_ALLOW, &st, &r);
             try st.finalize(a, &single_tu, NO_ALLOW, &r);
             try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
         }
@@ -875,8 +875,8 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             defer st.deinit(a);
             var r: zc.Report = .{};
             defer r.deinit(a);
-            try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub const ok = 1;\n", &single_tu, NO_ALLOW, &st, &r);
-            try zc.rules.checkBytes(a, "packages/groups/ops/src/ops.zig", unlisted_src, &single_tu, NO_ALLOW, &st, &r);
+            try zc.rules.checkBytes(a, "packages/op_contract/root.zig", "pub const ok = 1;\n", &single_tu, NO_ALLOW, &st, &r);
+            try zc.rules.checkBytes(a, "packages/quickgroup-ops-host/src/ops.zig", unlisted_src, &single_tu, NO_ALLOW, &st, &r);
             try st.finalize(a, &single_tu, NO_ALLOW, &r);
             try expectSingleFinding(&r, "OA-V1-TU", 2, 35, "unlistedOp");
         }
@@ -894,8 +894,8 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             defer st.deinit(a);
             var r: zc.Report = .{};
             defer r.deinit(a);
-            try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub const ok = 1;\n", &single_tu, NO_ALLOW, &st, &r);
-            try zc.rules.checkBytes(a, "packages/groups/ops/src/ops.zig", twice_src, &single_tu, NO_ALLOW, &st, &r);
+            try zc.rules.checkBytes(a, "packages/op_contract/root.zig", "pub const ok = 1;\n", &single_tu, NO_ALLOW, &st, &r);
+            try zc.rules.checkBytes(a, "packages/quickgroup-ops-host/src/ops.zig", twice_src, &single_tu, NO_ALLOW, &st, &r);
             try st.finalize(a, &single_tu, NO_ALLOW, &r);
             try expectSingleFinding(&r, "OA-V1-TU", 3, 12, "rmsNorm");
         }
@@ -907,8 +907,8 @@ test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusa
             defer st.deinit(a);
             var r: zc.Report = .{};
             defer r.deinit(a);
-            try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub const ok = 1;\n", &single_tu, NO_ALLOW, &st, &r);
-            try zc.rules.checkBytes(a, "packages/groups/ops/src/ops.zig", stale_src, &single_tu, NO_ALLOW, &st, &r);
+            try zc.rules.checkBytes(a, "packages/op_contract/root.zig", "pub const ok = 1;\n", &single_tu, NO_ALLOW, &st, &r);
+            try zc.rules.checkBytes(a, "packages/quickgroup-ops-host/src/ops.zig", stale_src, &single_tu, NO_ALLOW, &st, &r);
             try st.finalize(a, &single_tu, NO_ALLOW, &r);
             try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
             try std.testing.expectEqualStrings("ZC-STALE", r.findings.items[0].row_id);
@@ -931,7 +931,7 @@ test "OA-V1-BO-M (#1155): forbids direct t.byteOffset() arithmetic in op_args_sc
     row.allow = &.{};
     const single = [_]zc.Row{row};
 
-    // Negative: direct `t.byteOffset() + n` in packages/groups/ops/src/ops.zigis rejected by OA-V1-BO-M.
+    // Negative: direct `t.byteOffset() + n` in packages/quickgroup-ops-host/src/ops.zigis rejected by OA-V1-BO-M.
     {
         const bad = "pub fn badOp(t: anytype, n: usize) usize { return t.byteOffset() + n; }\n";
         try expectCleanParse(a, bad);
@@ -939,13 +939,13 @@ test "OA-V1-BO-M (#1155): forbids direct t.byteOffset() arithmetic in op_args_sc
         defer st.deinit(a);
         var rep: zc.Report = .{};
         defer rep.deinit(a);
-        try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub fn byteOffset(f: anytype) usize { return f.byte_offset; }\n", &single, NO_ALLOW, &st, &rep);
-        try zc.rules.checkBytes(a, "packages/groups/ops/src/ops.zig", bad, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/op_contract/root.zig", "pub fn byteOffset(f: anytype) usize { return f.byte_offset; }\n", &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quickgroup-ops-host/src/ops.zig", bad, &single, NO_ALLOW, &st, &rep);
         try st.finalize(a, &single, NO_ALLOW, &rep);
         try std.testing.expect(hasFindingId(&rep, "OA-V1-BO-M"));
     }
 
-    // Positive: `op_contract.byteOffset(f)` via `@import("op_contract")` in packages/groups/ops/src/ops.zigpasses.
+    // Positive: `op_contract.byteOffset(f)` via `@import("op_contract")` in packages/quickgroup-ops-host/src/ops.zigpasses.
     {
         const ok =
             \\const op_contract = @import("op_contract");
@@ -957,8 +957,8 @@ test "OA-V1-BO-M (#1155): forbids direct t.byteOffset() arithmetic in op_args_sc
         defer st.deinit(a);
         var rep: zc.Report = .{};
         defer rep.deinit(a);
-        try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub fn byteOffset(f: anytype) usize { return f.byte_offset; }\n", &single, NO_ALLOW, &st, &rep);
-        try zc.rules.checkBytes(a, "packages/groups/ops/src/ops.zig", ok, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/op_contract/root.zig", "pub fn byteOffset(f: anytype) usize { return f.byte_offset; }\n", &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quickgroup-ops-host/src/ops.zig", ok, &single, NO_ALLOW, &st, &rep);
         try st.finalize(a, &single, NO_ALLOW, &rep);
         try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
     }

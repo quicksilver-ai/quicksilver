@@ -1708,7 +1708,7 @@ qsa_unquoted="$TMP/qsa-unquoted-on.yml"
   for pkg_name in "${qsa_pkgs[@]}"; do
     printf "      - 'packages/%s/**'\n" "$pkg_name"
   done
-  printf "      - 'scripts/qpk-paths.tsv'\n"
+  printf "      - 'packages/quickpack/qpk-paths.tsv'\n"
 } > "$qsa_unquoted"
 if qsa_out="$("$QSA_SCRIPT" --check-workflow "$qsa_unquoted" 2>&1)"; then
   fail "QSA2 qpk-source-archive.sh refuses unquoted on: via qsyaml-to-json" "unexpected exit 0"
@@ -1725,7 +1725,7 @@ qsa_missing="$TMP/qsa-missing-pkg.yml"
   for pkg_name in "${qsa_pkgs[@]:1}"; do
     printf "      - 'packages/%s/**'\n" "$pkg_name"
   done
-  printf "      - 'scripts/qpk-paths.tsv'\n"
+  printf "      - 'packages/quickpack/qpk-paths.tsv'\n"
 } > "$qsa_missing"
 if qsa_out="$("$QSA_SCRIPT" --check-workflow "$qsa_missing" 2>&1)"; then
   fail "QSA3 qpk-source-archive.sh catches missing package path via qsyaml-to-json" "unexpected exit 0"
@@ -1743,18 +1743,18 @@ qsa_missing_tsv="$TMP/qsa-missing-tsv.yml"
   done
 } > "$qsa_missing_tsv"
 if qsa_out="$("$QSA_SCRIPT" --check-workflow "$qsa_missing_tsv" 2>&1)"; then
-  fail "QSA3b qpk-source-archive.sh catches missing scripts/qpk-paths.tsv" "unexpected exit 0"
-elif grep -Fq "missing 'scripts/qpk-paths.tsv'" <<<"$qsa_out"; then
-  pass "QSA3b qpk-source-archive.sh catches missing scripts/qpk-paths.tsv"
+  fail "QSA3b qpk-source-archive.sh catches missing packages/quickpack/qpk-paths.tsv" "unexpected exit 0"
+elif grep -Fq "missing 'packages/quickpack/qpk-paths.tsv'" <<<"$qsa_out"; then
+  pass "QSA3b qpk-source-archive.sh catches missing packages/quickpack/qpk-paths.tsv"
 else
-  fail "QSA3b qpk-source-archive.sh catches missing scripts/qpk-paths.tsv" "$qsa_out"
+  fail "QSA3b qpk-source-archive.sh catches missing packages/quickpack/qpk-paths.tsv" "$qsa_out"
 fi
 
 qsa_flow_items=""
 for pkg_name in "${qsa_pkgs[@]}"; do
   qsa_flow_items="${qsa_flow_items}'packages/${pkg_name}/**', "
 done
-qsa_flow_items="${qsa_flow_items}'scripts/qpk-paths.tsv'"
+qsa_flow_items="${qsa_flow_items}'packages/quickpack/qpk-paths.tsv'"
 qsa_flow="$TMP/qsa-flow-paths.yml"
 cat > "$qsa_flow" <<YAML
 name: Release Quickpack

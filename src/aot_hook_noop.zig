@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Core no-op `aot_hook_impl` default (#1644 PR 12).
 //!
-//! Selected ONLY by `selectAotHookImpl` in `build.zig` for core-only builds (zero kernel
-//! or catalog packages) and the `qs-fusion-gen` host bootstrap. Full builds inject
+//! `src/build.zig` gives it to a core that needs no kernel catalog: a core on its own, and the
+//! `qs-fusion-gen` host bootstrap. Full builds get
 //! `packages/quickgroup-catalog/src/aot_hook.zig` instead.
 
 pub const precompile_enabled: bool = false;

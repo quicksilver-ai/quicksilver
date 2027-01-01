@@ -27,7 +27,7 @@ REQUIRED_PATH = "adapters/mlx-serve-primitives.yaml"
 PIN = re.compile(r"github:davidtai/turbonax@([0-9a-f]{40})")
 ADD = re.compile(r"^qpk add --kind lib github:quicksilver-ai/quicksilver//packages/(\S+)$", re.M)
 NEIGHBOUR = re.compile(r'\.path = "\.\./([^"]+)"')
-PATHS = "scripts/qpk-paths.tsv"
+PATHS = "packages/quickpack/qpk-paths.tsv"
 SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*[a-z0-9]$|^[a-z0-9]$")
 HYGIENE_RULES = (
     ("secret-token", re.compile(r"(?:\bsk-[A-Za-z0-9]{20,}|\bghp_[A-Za-z0-9]{20,}|\bgho_[A-Za-z0-9]{20,}|\bhf_[A-Za-z0-9]{20,}|\bAKIA[0-9A-Z]{16}\b|BEGIN [A-Z ]*PRIVATE KEY)")),

@@ -738,8 +738,7 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore HINT4L_G16 M=1 (+ r
 }
 
 test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor gate (all 7 graphs)" {
-    const nax_int8 = @import("quickgroup_nax_int8");
-    const disp = nax_int8.dispatch;
+    const disp = @import("quickgroup_nax_int8_host");
 
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();

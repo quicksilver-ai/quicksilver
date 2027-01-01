@@ -440,21 +440,26 @@ fn putBackIfHome(a: Allocator, dir_fd: fsopen.Fd, name: [:0]const u8, history_fd
     };
 }
 
-/// Swaps two store folders on disk. Only `StorePlace` calls it.
+/// Swaps two store folders on disk without a flush of what is in them. Only `StorePlace.goBack` calls it.
 fn swapStoreFolders(a: Allocator, stage: [:0]const u8, live: [:0]const u8) !void {
-    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.UnsupportedPlatform;
-    try syncDir(stage);
-    try syncDir(live);
     fsopen.exchangeZ(stage, live) catch |err| return moveErr(err, error.SwapFailed);
+    try afterSwap(a, stage, live);
+}
+
+fn afterSwap(a: Allocator, stage: [:0]const u8, live: [:0]const u8) !void {
     if (test_post_exchange_hook) |f| try f(stage, live);
     try checkpoint("fail:after-exchange");
     try syncParents(a, stage, live);
 }
 
-/// Moves a store folder on disk. Only `StorePlace` calls it.
+/// Moves a store folder on disk without a flush of what is in it: only for `StorePlace.goBack`, and for a
+/// store that leaves its place.
 fn moveStoreFolder(a: Allocator, from: [:0]const u8, to: [:0]const u8) !void {
-    try syncDir(from);
     fsopen.renameAtZ(fsopen.CWD, from, fsopen.CWD, to) catch |err| return moveErr(err, error.PublishFailed);
+    try afterMove(a, from, to);
+}
+
+fn afterMove(a: Allocator, from: [:0]const u8, to: [:0]const u8) !void {
     if (test_post_move_hook) |f| try f(from, to);
     try syncParents(a, from, to);
 }
@@ -496,12 +501,10 @@ const StorePlace = struct {
         const before = self.storeNow();
         const wanted: DirInodeState = if (how == .take) .absent else self.stageNow();
         var after_move: ?StoreError = null;
-        (if (how == .swap)
-            swapStoreFolders(self.a, self.stage, self.live)
-        else if (how == .put)
-            moveStoreFolder(self.a, self.stage, self.live)
+        (if (how == .take)
+            moveStoreFolder(self.a, self.live, self.stage)
         else
-            moveStoreFolder(self.a, self.live, self.stage)) catch |err| {
+            self.putStage(how)) catch |err| {
             const now = self.storeNow();
             if (now == .unknown) return .{ .unknown = err };
             if (std.meta.eql(now, before)) return .{ .not_done = err };
@@ -521,6 +524,27 @@ const StorePlace = struct {
         return if (after_move) |err| .{ .not_durable = err } else .done;
     }
 
+    /// Makes `stage` the store (`.swap` or `.put`), after everything in it is on the disk.
+    fn putStage(self: StorePlace, how: Trade) !void {
+        self.flushAndMoveStage(if (how == .swap) .exchange else .put) catch |err| {
+            std.debug.print("qpk: cannot write all files of '{s}' to the disk and move it to '{s}' ({s})\n", .{ self.stage, self.live, @errorName(err) });
+            return moveErr(err, if (how == .swap) error.SwapFailed else error.PublishFailed);
+        };
+        return if (how == .swap) afterSwap(self.a, self.stage, self.live) else afterMove(self.a, self.stage, self.live);
+    }
+
+    fn flushAndMoveStage(self: StorePlace, how: fsopen.TreeMove) fsopen.Error!void {
+        var from = try fsopen.openDir(self.a, self.history_fd, parentDir(self.stage_rel), .{ .source = .field, .max_bytes = 0 });
+        defer from.close();
+        var to = try fsopen.openDir(self.a, self.cfg.anchor_fd, parentDir(self.cfg.live_rel), .{ .source = .project, .max_bytes = 0 });
+        defer to.close();
+        const name = try self.a.dupeSentinel(u8, std.fs.path.basename(self.stage_rel), 0);
+        defer self.a.free(name);
+        const live_name = try self.a.dupeSentinel(u8, std.fs.path.basename(self.cfg.live_rel), 0);
+        defer self.a.free(live_name);
+        _ = try fsopen.flushAndMoveTreeAt(self.a, from.fd, name, to.fd, live_name, how);
+    }
+
     /// The second look at a store that is now `stage`. Recovery calls it too: qpk may have been stopped after a
     /// trade and before its look. A home goes back into its place. `RecoveryRequired`: it could not go back.
     /// With every other error nothing moved, and the caller decides.
@@ -534,7 +558,9 @@ const StorePlace = struct {
         };
     }
 
-    /// Puts `stage` back into the place of the store.
+    /// Puts `stage` back into the place of the store, where it was a moment ago. It flushes nothing: the folder
+    /// can be a qpk home in which another qpk writes, and a walk that fails would leave the home in the history.
+    /// Only `trade` and `look` call it.
     fn goBack(self: StorePlace) !void {
         switch (self.storeNow()) {
             .present => try swapStoreFolders(self.a, self.stage, self.live),
@@ -1360,7 +1386,13 @@ fn recoverTransaction(
             // If the store does not go back, the lock stays as it is, like the store.
             switch (place.trade(.swap)) {
                 .done => {},
-                .not_durable, .not_done, .unknown => |err| return err,
+                .not_done => |err| {
+                    // The next recovery would fail in the same way, so say what to do instead.
+                    if (err != error.SwapFailed) return err;
+                    reportRecoveryRequired(cfg, history_path, stage_z, "its files cannot be written to the disk and moved back, see above");
+                    return error.RecoveryRequired;
+                },
+                .not_durable, .unknown => |err| return err,
             }
             try checkpoint("crash:restore-exchanged");
             if (restore_to) |ext_z| try moveFileDurable(a, restore_tmp, ext_z);
@@ -2127,18 +2159,14 @@ test "activation: durability barrier ordering for private moveFileDurable, moveS
     Observer.reset();
     try moveStoreFolder(alloc, dir_a, dir_c);
     try moveStoreFolder(alloc, dir_c, dir_a);
-    // The folder, then the parent that both names share.
-    try std.testing.expectEqual(@as(usize, 4), Observer.count);
+    // The parent that both names share.
+    try std.testing.expectEqual(@as(usize, 2), Observer.count);
 
     Observer.reset();
     try swapStoreFolders(alloc, dir_a, dir_b);
-    try std.testing.expectEqual(@as(usize, 3), Observer.count);
+    try std.testing.expectEqual(@as(usize, 1), Observer.count);
     try std.testing.expectEqual(SyncKind.dir, Observer.kinds[0]);
-    try std.testing.expectEqual(SyncKind.dir, Observer.kinds[1]);
-    try std.testing.expectEqual(SyncKind.dir, Observer.kinds[2]);
     try std.testing.expectEqual(expected_method, Observer.methods[0]);
-    try std.testing.expectEqual(expected_method, Observer.methods[1]);
-    try std.testing.expectEqual(expected_method, Observer.methods[2]);
 }
 
 test "error-path: moveIntoHistory, emptyStore, deleteInPlace" {
