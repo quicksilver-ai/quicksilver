@@ -134,6 +134,7 @@ pub const Error = error{
     InvalidAsset,
     InvalidChecksums,
     NotStandalone,
+    DependencyNotReady,
     CommandFailed,
     IoFailed,
 };
@@ -199,7 +200,74 @@ pub const PackagePlan = struct {
     tag_prefix: ?[]const u8 = null,
     source_layout: release_fetch.SourceLayout = .package_root,
     source_subdir: ?[]const u8 = null,
+    /// What the package takes from its own commit.
+    commit_deps: []const publish_gate.CommitDep = &.{},
+    /// The commit of the release of each of them. release.json names them only with it.
+    dep_commits: []const []const u8 = &.{},
 };
+
+/// The commit of the release tag of each package in `plan.commit_deps`. The check used the files of
+/// `plan.commit`, but an install takes the release. So each one must have a tag on `remote`, and its
+/// folder must be the same in both commits. `a` is an arena.
+fn releasedCommitsAlloc(
+    a: Allocator,
+    io: std.Io,
+    plan: *const PackagePlan,
+    worktree_top: []const u8,
+    remote: []const u8,
+    tool_env: tools.EnvLookup,
+) Error![]const []const u8 {
+    if (plan.commit_deps.len == 0) return &.{};
+    var args: std.ArrayListUnmanaged([]const u8) = .empty;
+    try args.appendSlice(a, &.{ "ls-remote", remote });
+    for (plan.commit_deps) |dep| {
+        try args.append(a, try std.fmt.allocPrint(a, "refs/tags/{s}", .{dep.tag}));
+        try args.append(a, try std.fmt.allocPrint(a, "refs/tags/{s}^{{}}", .{dep.tag}));
+    }
+    const tags = tools.run(a, io, .git_publish_remote, .{
+        .git_dir = worktree_top,
+        .git_args = args.items,
+        .env_lookup = tool_env,
+    }) catch |err| return mapToolsErr(err);
+    if (!runOk(tags)) {
+        std.debug.print("qpk publish: cannot read the tags of '{s}': {s}\n", .{ remote, std.mem.trim(u8, tags.stderr, " \t\r\n") });
+        return error.CommandFailed;
+    }
+
+    const commits = try a.alloc([]const u8, plan.commit_deps.len);
+    for (plan.commit_deps, commits) |dep, *commit| {
+        commit.* = parseRemoteTagCommit(tags.stdout, dep.tag) orelse {
+            std.debug.print("qpk publish: '{s}' needs '{s}' {s}, which has no release yet; publish '{s}' first\n", .{ plan.name, dep.name, dep.version, dep.name });
+            return error.DependencyNotReady;
+        };
+        if (std.mem.eql(u8, commit.*, plan.commit)) continue;
+        // If this fails and the commit is not here either, the comparison below says so.
+        _ = tools.run(a, io, .git_publish_remote, .{
+            .git_dir = worktree_top,
+            .git_args = &.{ "fetch", "--quiet", "--no-tags", remote, commit.* },
+            .env_lookup = tool_env,
+        }) catch |err| return mapToolsErr(err);
+        var folders: [2][]const u8 = undefined;
+        for (&folders, [_][]const u8{ commit.*, plan.commit }) |*folder, in| {
+            const path = try std.fmt.allocPrint(a, "{s}:{s}", .{ in, dep.folder });
+            const tree = tools.run(a, io, .git_publish_remote, .{
+                .git_dir = worktree_top,
+                .git_args = &.{ "rev-parse", "--verify", "--quiet", path },
+                .env_lookup = tool_env,
+            }) catch |err| return mapToolsErr(err);
+            if (!runOk(tree)) {
+                std.debug.print("qpk publish: cannot read '{s}' in commit {s} to compare it with the release '{s}'\n", .{ dep.folder, in, dep.tag });
+                return error.CommandFailed;
+            }
+            folder.* = std.mem.trim(u8, tree.stdout, " \t\r\n");
+        }
+        if (!std.mem.eql(u8, folders[0], folders[1])) {
+            std.debug.print("qpk publish: '{s}' needs '{s}', which changed since its release '{s}'; raise its version and publish it first\n", .{ plan.name, dep.name, dep.tag });
+            return error.DependencyNotReady;
+        }
+    }
+    return commits;
+}
 
 pub const PublishSourceLayout = struct {
     layout: release_fetch.SourceLayout,
@@ -334,6 +402,22 @@ pub fn formatReleaseJsonAlloc(
         const sub = plan.source_subdir orelse plan.rel;
         w.writeAll(",\n  \"source_subdir\": ") catch return error.OutOfMemory;
         writeJsonString(w, sub) catch return error.OutOfMemory;
+    }
+    if (plan.dep_commits.len > 0) {
+        w.writeAll(",\n  \"dependencies\": [") catch return error.OutOfMemory;
+        for (plan.commit_deps, plan.dep_commits, 0..) |dep, commit, i| {
+            if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
+            w.writeAll("\n    { \"package\": ") catch return error.OutOfMemory;
+            writeJsonString(w, dep.name) catch return error.OutOfMemory;
+            w.writeAll(", \"version\": ") catch return error.OutOfMemory;
+            writeJsonString(w, dep.version) catch return error.OutOfMemory;
+            w.writeAll(", \"tag\": ") catch return error.OutOfMemory;
+            writeJsonString(w, dep.tag) catch return error.OutOfMemory;
+            w.writeAll(", \"commit\": ") catch return error.OutOfMemory;
+            writeJsonString(w, commit) catch return error.OutOfMemory;
+            w.writeAll(" }") catch return error.OutOfMemory;
+        }
+        w.writeAll("\n  ]") catch return error.OutOfMemory;
     }
     w.writeAll(",\n  \"assets\": [") catch return error.OutOfMemory;
 
@@ -2834,6 +2918,10 @@ pub fn publishPackageRelease(
     const remote_repo_slug = try resolveRemoteRepoSlugAlloc(a, io, opts.worktree_top, opts.remote, opts.tool_env);
     defer if (remote_repo_slug) |s| a.free(s);
 
+    var deps_arena: std.heap.ArenaAllocator = .init(a);
+    defer deps_arena.deinit();
+    const dep_commits = try releasedCommitsAlloc(deps_arena.allocator(), io, &plan, opts.worktree_top, opts.remote, opts.tool_env);
+
     var assets: std.ArrayListUnmanaged(AssetSpec) = .empty;
     defer {
         for (assets.items) |*as| as.deinit(a);
@@ -2893,6 +2981,7 @@ pub fn publishPackageRelease(
     var emit_plan = plan;
     emit_plan.source_layout = pub_layout.layout;
     emit_plan.source_subdir = pub_layout.subdir;
+    emit_plan.dep_commits = dep_commits;
     const rel_json = try formatReleaseJsonAlloc(a, emit_plan, assets.items[0].name, assets.items);
     defer a.free(rel_json);
     fsopen.replaceFile(a, dist_dir.fd, "release.json", rel_json, .{
@@ -3275,7 +3364,7 @@ pub fn publishPackageRelease(
     };
 }
 
-test "error-path: formatReleaseJsonAlloc, formatSha256SumsAlloc, parseSha256SumsAlloc, parseRemoteReleaseJson, parseRemoteTagObjectSha, openTypedDir, hashFileInDir, resolveRemoteRepoSlugAlloc, verifyLocalSignedAnnotatedTagAlloc, deleteRemoteTag, verifyRemoteTagOnGithub, extractAndVerifySourceArchiveAgainstOdb, verifySuppliedSourceArchive, ensurePublishPreflight, checkAttributionFilesCommitted, buildDeterministicSourceArchive, appendGhRepoArgs, publishPackageRelease" {
+test "error-path: formatReleaseJsonAlloc, formatSha256SumsAlloc, parseSha256SumsAlloc, parseRemoteReleaseJson, parseRemoteTagObjectSha, openTypedDir, hashFileInDir, resolveRemoteRepoSlugAlloc, verifyLocalSignedAnnotatedTagAlloc, deleteRemoteTag, verifyRemoteTagOnGithub, extractAndVerifySourceArchiveAgainstOdb, verifySuppliedSourceArchive, ensurePublishPreflight, checkAttributionFilesCommitted, buildDeterministicSourceArchive, appendGhRepoArgs, releasedCommitsAlloc, publishPackageRelease" {
     const a = std.testing.allocator;
     const io = std.testing.io;
 
@@ -3382,6 +3471,26 @@ test "error-path: formatReleaseJsonAlloc, formatSha256SumsAlloc, parseSha256Sums
         fn body(alloc: Allocator, io_h: std.Io, p: PackagePlan, as_slice: []const AssetSpec, stage_root: []const u8) !void {
             const j = try formatReleaseJsonAlloc(alloc, p, "demo-0.1.0-source.tar.gz", as_slice);
             defer alloc.free(j);
+            try std.testing.expect(std.mem.indexOf(u8, j, "\"dependencies\"") == null);
+
+            var with_dep = p;
+            with_dep.commit_deps = &.{.{ .name = "near", .version = "0.2.0", .tag = "near-v0.2.0", .folder = "packages/near" }};
+            with_dep.dep_commits = &.{"fedcba9876543210fedcba9876543210fedcba98"};
+            const jd = try formatReleaseJsonAlloc(alloc, with_dep, "demo-0.1.0-source.tar.gz", as_slice);
+            defer alloc.free(jd);
+            const want =
+                \\  "dependencies": [
+                \\    { "package": "near", "version": "0.2.0", "tag": "near-v0.2.0", "commit": "fedcba9876543210fedcba9876543210fedcba98" }
+                \\  ],
+            ;
+            try std.testing.expect(std.mem.indexOf(u8, jd, want) != null);
+            var meta = try release_fetch.parseReleaseMetadataJsonAlloc(alloc, jd);
+            meta.deinit(alloc);
+            var deps_arena: std.heap.ArenaAllocator = .init(alloc);
+            defer deps_arena.deinit();
+            if (releasedCommitsAlloc(deps_arena.allocator(), io_h, &with_dep, ".", "origin", .{ .path_override = "/nonexistent" })) |_| {} else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+            }
             const s = try formatSha256SumsAlloc(alloc, as_slice);
             defer alloc.free(s);
             var parsed = try parseSha256SumsAlloc(alloc, s);
