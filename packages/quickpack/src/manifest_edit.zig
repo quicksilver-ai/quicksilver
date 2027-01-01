@@ -910,6 +910,7 @@ const FULL_FILE =
     \\  license: MIT
     \\  citation: "Authors (2026): An app."
     \\  bibtex: "@software{app, title={App}}"
+    \\  tags: [llm, text-gen]
     \\licenses:
     \\  check: false
     \\  allow: [MIT]

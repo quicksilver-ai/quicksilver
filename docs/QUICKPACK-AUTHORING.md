@@ -36,6 +36,7 @@ package:
   license: Apache-2.0
   header: include/my_lib.h
   description: "Short summary of the library"
+  tags: [inference, metal]
 
 entrypoints:
   default:
@@ -54,6 +55,7 @@ Key conventions:
 - Always use `{ext}` in `library:` so `qpk` resolves `.dylib` on macOS and `.so` on Linux.
 - Declare `package.header` pointing to your umbrella C header (local `#include "..."` files are followed automatically by `qpk inspect`).
 - Document every exported C function or `extern const` symbol with an immediately preceding `//` or `/* ... */` comment (no blank line between the comment and the declaration).
+- `package.tags` is optional. It is a list of words that help users find the package in the search on [qsrv.ai](https://qsrv.ai). Give at most 10 tags. Each tag has 1 to 24 characters: lowercase letters `a-z`, digits `0-9` and `-`. It starts with a letter or a digit. Do not give a tag two times. `qpk` refuses a manifest that breaks these rules, and names the bad tag. Tags have no effect on how `qpk` resolves, locks, installs or publishes the package. `qpk publish --check` checks them as it checks all fields of the manifest.
 - Set `package.standalone: false` in a package that only works inside its own repository. `qpk` then refuses to install it and says so. A project can still take its source with `source_only: true` on the dependency.
 - A package in a repository with several packages can use another one from there. Name it in `quickpack.yaml` with its `repo:`, its `subdir:` and a version range, and use its folder in `build.zig.zon`, for example `.path = "../qsyaml"`. `qpk publish` refuses every other path with `..` in `build.zig.zon`, and in `build.zig`. Only a dependency from another repository may be named in both files: it lies in `.quickpack/` at the top of the repository, for example `../../.quickpack/libs/<name>`.
 - In a project, `files:` on a Git dependency lists the paths of the repository to install. For Quicksilver's own packages, also `backend:metal` and `backend:cuda`, the list in the installed commit (`scripts/qpk-paths.tsv`) replaces it. `qpk` does not install other paths that you add there, and prints a note for each one.
@@ -550,6 +552,8 @@ qpk registry add <org>/<repo>
 ```
 
 3. Look at the result with `qpk registry show <org>`.
+
+To help users find your package in the search, add [`tags:`](#native-c-abi-library-kind-lib) under `package:` in `quickpack.yaml`.
 
 Instead of `qpk registry add`, you can run `qpk publish --apply --register`. It signs the release and the listing with the same key. Before it changes anything on GitHub, `qpk` checks that the organization is registered and that your key is a member. It lists the repository only after every release is public. If only the listing fails, the release stays public: run `qpk registry add <org>/<repo>`. `qpk publish --check --register` checks the same and changes nothing.
 
