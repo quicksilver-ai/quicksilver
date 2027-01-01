@@ -1,0 +1,56 @@
+name: Install qsrv from source (Linux)
+
+# GitHub offers workflow_dispatch only for a workflow that it knows. The push to this branch makes it known.
+on:
+  push:
+    branches: [ci/linux-source-build]
+  workflow_dispatch:
+    inputs:
+      qpk_ref:
+        description: Commit or branch that qpk is built from
+        default: feat/1291-build-tree
+      packages_ref:
+        description: Commit or branch with the packages
+        default: feat/library-packages
+
+permissions:
+  contents: read
+
+jobs:
+  source-install:
+    name: ${{ matrix.packages }} packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        packages: [public, branch]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: matrix.packages == 'branch'
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.qpk_ref || 'feat/1291-build-tree' }}
+          path: qpk-source
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: matrix.packages == 'branch'
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.packages_ref || 'feat/library-packages' }}
+          path: packages-source
+          fetch-depth: 0
+      - name: Zig, and network namespaces without root
+        run: |
+          bash scripts/ci/fetch-pinned.sh zig "$RUNNER_TEMP/zig.tar.xz"
+          tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Install from source in an empty home folder
+        env:
+          PACKAGES: ${{ matrix.packages }}
+        run: |
+          args=(--zig "$RUNNER_TEMP/zig-x86_64-linux-0.17.1/zig")
+          if [ "$PACKAGES" = branch ]; then args+=(--qpk-source qpk-source --packages packages-source); fi
+          python3 scripts/test-qpk-source-install.py "${args[@]}"
