@@ -1293,7 +1293,7 @@ fn readF64(obj: std.json.ObjectMap, key: []const u8) ?f64 {
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 fn parseStr(gpa: std.mem.Allocator, src: []const u8) !Schema {
-    const v = try @import("quicktok").json.parseFromSlice(std.json.Value, gpa, src, .{});
+    const v = try @import("qsyaml").json.parseFromSlice(std.json.Value, gpa, src, .{});
     defer v.deinit();
     return parse(gpa, v.value);
 }

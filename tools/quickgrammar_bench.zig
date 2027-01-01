@@ -116,6 +116,15 @@ fn measure(io: std.Io, gpa: Allocator, out: *std.Io.Writer, table: *const quickg
     });
 }
 
+fn tokenTexts(a: Allocator, tok: *const quicktok.Tokenizer, rows: usize) ![]?[]const u8 {
+    const texts = try a.alloc(?[]const u8, rows);
+    for (texts, 0..) |*text, id| text.* = try tok.decodeTokenRawBytesAlloc(a, @intCast(id));
+    for (try tok.addedTokensAlloc(a)) |added| if (added.id < rows) {
+        texts[added.id] = null;
+    };
+    return texts;
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
@@ -134,7 +143,10 @@ pub fn main(init: std.process.Init) !void {
     defer tok.deinit();
     const t1 = nowNs(io);
     var counting: Counting = .{ .child = gpa };
-    const table = try quickgrammar.TokenTable.create(counting.allocator(), &tok, rows);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const texts = try tokenTexts(arena.allocator(), &tok, rows);
+    const table = try quickgrammar.TokenTable.create(counting.allocator(), texts, rows);
     defer table.destroy(counting.allocator());
     const t2 = nowNs(io);
     try out.print("TABLE rows={d} tokenizer_ms={d:.1} table_ms={d:.1} held_bytes={d} peak_bytes={d}\n", .{

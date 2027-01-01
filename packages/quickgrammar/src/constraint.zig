@@ -4,7 +4,7 @@
 //! check of the schema, the start after the thinking, the stop tokens, and an error where Sushi drops the mask.
 
 const std = @import("std");
-const quicktok = @import("quicktok");
+const qsyaml = @import("qsyaml");
 const json_schema = @import("sushi/json_schema.zig");
 const token_mask = @import("sushi/token_mask.zig");
 const schema_check = @import("schema_check.zig");
@@ -30,7 +30,7 @@ pub const Schema = struct {
             detail.set("the schema is longer than {d} bytes", .{MAX_SCHEMA_BYTES});
             return error.SchemaRefused;
         }
-        const json = quicktok.json.parseFromSlice(std.json.Value, gpa, source, .{}) catch |err| switch (err) {
+        const json = qsyaml.json.parseFromSlice(std.json.Value, gpa, source, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 detail.set("the schema is not valid JSON", .{});

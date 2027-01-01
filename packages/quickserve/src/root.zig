@@ -46,6 +46,7 @@ test {
     _ = bench;
     _ = bench_run;
     _ = browser_guard;
+    _ = @import("chat_completions.zig");
     _ = check_abi;
     _ = cli;
     _ = engine_host;

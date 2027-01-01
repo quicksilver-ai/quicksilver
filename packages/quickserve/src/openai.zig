@@ -1128,10 +1128,11 @@ pub const ActiveGeneration = struct {
         req_logprobs: u8,
         diag_ctx: DiagContext,
     ) StartResult {
-        return startWithToolGate(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, .{}, null, diag_ctx);
+        return startConstrained(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, .{}, null, null, diag_ctx);
     }
 
-    pub fn startWithToolGate(
+    /// A request whose answer must begin with a tool call, or be JSON.
+    pub fn startConstrained(
         io: std.Io,
         gpa: Allocator,
         host: *engine_host.EngineHost,
@@ -1142,9 +1143,10 @@ pub const ActiveGeneration = struct {
         req_logprobs: u8,
         cache: qe.CacheHint,
         tool_gate: ?*const qe.ToolGate,
+        grammar: ?*const qe.Grammar,
         diag_ctx: DiagContext,
     ) StartResult {
-        return startFull(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, false, cache, tool_gate, diag_ctx);
+        return startFull(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, false, cache, tool_gate, grammar, diag_ctx);
     }
 
     pub fn startWithCache(
@@ -1159,7 +1161,7 @@ pub const ActiveGeneration = struct {
         cache: qe.CacheHint,
         diag_ctx: DiagContext,
     ) StartResult {
-        return startFull(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, false, cache, null, diag_ctx);
+        return startFull(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, false, cache, null, null, diag_ctx);
     }
 
     pub fn startWithCacheAndPromptLogprobs(
@@ -1175,7 +1177,7 @@ pub const ActiveGeneration = struct {
         cache: qe.CacheHint,
         diag_ctx: DiagContext,
     ) StartResult {
-        return startFull(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, prompt_logprobs, cache, null, diag_ctx);
+        return startFull(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, prompt_logprobs, cache, null, null, diag_ctx);
     }
 
     fn startFull(
@@ -1190,6 +1192,7 @@ pub const ActiveGeneration = struct {
         prompt_logprobs: bool,
         cache: qe.CacheHint,
         tool_gate: ?*const qe.ToolGate,
+        grammar: ?*const qe.Grammar,
         diag_ctx: DiagContext,
     ) StartResult {
         const prompt_len: u32 = std.math.cast(u32, prompt_tokens.len) orelse return .{ .err = .{
@@ -1211,6 +1214,7 @@ pub const ActiveGeneration = struct {
             .eos = qe.span(u32, host.info.eosSlice()),
             .logprobs = req_logprobs,
             .tool_gate = tool_gate,
+            .grammar = grammar,
             .cache = cache,
             .prompt_logprobs = prompt_logprobs,
         };

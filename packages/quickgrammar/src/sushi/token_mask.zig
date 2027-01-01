@@ -802,7 +802,7 @@ inline fn probeToken(grammar: *Grammar, snap: *const Grammar.Snapshot, bytes: []
 const schema_mod = @import("json_schema.zig");
 
 fn parseSchema(gpa: std.mem.Allocator, src: []const u8) !grammar_mod.Schema {
-    const v = try @import("quicktok").json.parseFromSlice(std.json.Value, gpa, src, .{});
+    const v = try @import("qsyaml").json.parseFromSlice(std.json.Value, gpa, src, .{});
     defer v.deinit();
     return schema_mod.parse(gpa, v.value);
 }

@@ -22,6 +22,7 @@ These words appear on many pages. A *kernel* is a function that runs on the GPU.
 | [quickmlx](quickmlx/README.md) | Runs the functions of the C interface of MLX on Quicksilver, with the same results as MLX. | Zig, C |
 | [quickdraft](quickdraft/README.md) | Guesses several tokens ahead and checks the guesses against the model. | Zig, C |
 | [quicktok](quicktok/README.md) | Turns text into tokens and back, and renders chat templates. | Zig |
+| [quickgrammar](quickgrammar/README.md) | Keeps the answer of a model inside a JSON Schema. | Zig |
 | [quickstream](quickstream/README.md) | Cleans up streamed text, and plans which weights to load next. | Zig |
 | [quickformats](quickformats/README.md) | Reads GGUF and Safetensors files and converts number formats on the CPU. | Zig |
 | [quickquant](quickquant/README.md) | Makes model weights smaller, and measures the error. | Command line, Zig |
@@ -70,7 +71,7 @@ Without a version, `qpk` takes the commit that it was built from (`qpk --version
 | Package | With `qpk` today |
 | --- | --- |
 | fsopen, qsenv, qsgate, qslifecycle, qsyaml, quickcache, quickdevice, quickengine, quickplan, quickstream, quickterm | Works. Each README lists the commands. |
-| op_contract, qs_nonfinite | They have no release yet. Use a copy of this repository. |
+| op_contract, qs_nonfinite, quickgrammar | They have no release yet. Use a copy of this repository. |
 | quickmetal | Run `qpk add backend:metal`, then `qpk install` to build it. |
 | quickcuda | Run `qpk add backend:cuda` on a computer with an NVIDIA GPU, then `qpk install`. We have not tested this. |
 | qsrv, from quickserve | `qpk install qsrv` installs the signed release; it needs qpk 0.7.0 or newer. A `qpk` built from `main` can [download the source of one commit](quickserve/README.md#install-with-qpk), and you build it. |
@@ -177,6 +178,7 @@ flowchart LR
     quickserve --> qsgate
     quickserve --> quickterm
     quickserve --> quicktok
+    quickserve --> quickgrammar
     quickserve --> quickengine
     quickserve --> quickstream
     quickpack --> quickdevice
@@ -201,6 +203,7 @@ flowchart LR
     quickcache --> qslifecycle
     quickdraft --> quickdevice
     quickdraft --> qslifecycle
+    quickgrammar --> qsyaml
     quickstream --> fsopen
     quicktok --> fsopen
     quicktok --> qsyaml
