@@ -6,6 +6,7 @@
     .paths = .{
         "build.zig",
         "build.zig.zon",
+        "qpk-paths.tsv",
         "release-keys.pub",
         "src",
         "test",

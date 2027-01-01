@@ -110,7 +110,7 @@ fn createQpkModule(
         mod.addAnonymousImport("skill_perf-lens-compute-unit", .{ .root_source_file = b.path("skills/perf-lens-compute-unit/SKILL.md") });
     }
     mod.addAnonymousImport("qpk_paths_tsv", .{
-        .root_source_file = b.path("../../scripts/qpk-paths.tsv"),
+        .root_source_file = b.path("qpk-paths.tsv"),
     });
     return mod;
 }
@@ -209,7 +209,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     qpk_lookup_mod.addAnonymousImport("qpk_paths_tsv", .{
-        .root_source_file = b.path("../../scripts/qpk-paths.tsv"),
+        .root_source_file = b.path("qpk-paths.tsv"),
     });
     // For `qsrv`, which starts `qpk install`.
     _ = b.addModule("quickpack_program", .{
@@ -240,7 +240,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     qpk_test_mod.addAnonymousImport("qpk_paths_tsv", .{
-        .root_source_file = b.path("../../scripts/qpk-paths.tsv"),
+        .root_source_file = b.path("qpk-paths.tsv"),
     });
     qpk_test_mod.addAnonymousImport("skill_quickpack", .{ .root_source_file = b.path("skills/quickpack/SKILL.md") });
     qpk_test_mod.addAnonymousImport("skill_qpk-simple", .{ .root_source_file = b.path("skills/qpk-simple/SKILL.md") });
@@ -293,7 +293,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     qpk_e4_api_mod.addAnonymousImport("qpk_paths_tsv", .{
-        .root_source_file = b.path("../../scripts/qpk-paths.tsv"),
+        .root_source_file = b.path("qpk-paths.tsv"),
     });
     inline for (.{ qpk_mod, qpk_patch_probe_mod, qpk_release_sums_mod, qpk_fault_mod, qpk_lookup_mod, qpk_test_mod, qpk_e4_api_mod }) |m| {
         m.addImport("qpk_trust_opts", trust_opts_mod);
@@ -302,7 +302,7 @@ pub fn build(b: *std.Build) void {
         });
     }
     const qpk_e4_opts = b.addOptions();
-    qpk_e4_opts.addOptionPath("qpk_paths_file", b.path("../../scripts/qpk-paths.tsv"));
+    qpk_e4_opts.addOptionPath("qpk_paths_file", b.path("qpk-paths.tsv"));
     const qpk_e4_mod = b.addModule("quickpack_e4_stage_tests", .{
         .root_source_file = b.path("test/stage_e4_test.zig"),
         .target = target,

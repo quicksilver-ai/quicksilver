@@ -4220,7 +4220,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(quickterm_test_step);
 
     const qsenv_gen_docs_mod = b.createModule(.{
-        .root_source_file = b.path("packages/qsenv/src/gen_docs.zig"),
+        .root_source_file = b.path("tools/qsenv_gen_docs.zig"),
         .target = b.graph.host,
         .optimize = optimize,
         .link_libc = true,
@@ -7642,7 +7642,7 @@ pub fn build(b: *std.Build) void {
     }
 }
 
-/// Embeds schema-2 serving recipes under top-level `recipes/<backend>/*.{yaml,yml}`
+/// Embeds schema-2 serving recipes under `packages/quickserve/recipes/<backend>/*.{yaml,yml}`
 /// into a generated Zig module so `qsrv` with `--engine builtin` finds Quicksilver's
 /// own package recipes even when invoked outside a source checkout (#824, #1591).
 fn addBuiltinRecipesModule(
@@ -7650,5 +7650,5 @@ fn addBuiltinRecipesModule(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Module {
-    return quickdevice_build.addBuiltinRecipesModule(b, "recipes", target, optimize);
+    return quickdevice_build.addBuiltinRecipesModule(b, "packages/quickserve/recipes", target, optimize);
 }

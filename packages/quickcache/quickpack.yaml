@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+package:
+  name: quickcache
+  version: 0.1.0
+  kind: lib
+  license: Apache-2.0
+  description: "Zig library that records which pages of the KV cache each text sequence owns and which two sequences share"
+
+scripts:
+  test: zig build test
+
+libs:
+  qslifecycle:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/qslifecycle
+    version: "^0.1.0"
+    source_only: true

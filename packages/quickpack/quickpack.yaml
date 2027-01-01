@@ -10,7 +10,7 @@ licenses:
   waive:
     - package: quickpack
       path: build.zig
-      sha256: "94735910b454b8c681f01f79204be9b29d1d3dd569c4e4b62f2b23068511b7bb"
+      sha256: "5c463bacc1250800a9d8bed310fc4f2b08d393a7f370e6c7348f95c371121f51"
       reason: "umbrella header SPDX generator string literal (1 line(s))"
     - package: quickpack
       path: packages/quickpack/src/git_meta_tests.zig
@@ -22,7 +22,7 @@ licenses:
       reason: "negative SPDX license-gate test fixtures (1 line(s))"
     - package: quickpack
       path: packages/quickpack/src/tests.zig
-      sha256: "87bb4521c18bbed23213f18e18848b6482198e73a7443165bced76cf8081eb50"
+      sha256: "3c672075b132c1e8ce7308bb13d0f9fccba284e801df3ce14af093a0f5d3d50e"
       reason: "negative SPDX license-gate test fixtures (16 line(s))"
 
 scripts:
@@ -32,6 +32,30 @@ scripts:
   test: zig build test
 
 libs:
+  fsopen:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/fsopen
+    version: "^0.1.0"
+    source_only: true
+  qsenv:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/qsenv
+    version: "^0.1.0"
+    source_only: true
+  qsgate:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/qsgate
+    version: "^0.1.0"
+    source_only: true
+  qsyaml:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/qsyaml
+    version: "^0.1.0"
+    source_only: true
   quickdevice:
     source: github
     repo: quicksilver-ai/quicksilver

@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+package:
+  name: qsgate
+  version: 0.1.0
+  kind: lib
+  license: Apache-2.0
+  description: "Zig test helper that lets each allocation of a function fail once and checks that nothing leaks"
+
+scripts:
+  test: zig build test
