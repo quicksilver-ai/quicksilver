@@ -424,7 +424,7 @@ def main():
         r_net = run_cmd(["git", "ls-remote", "https://github.com/someone/else.git"], cwd=work, env=chk_env, check=False)
         assert r_net.returncode != 0 and "transport 'https' not allowed" in r_net.stderr, r_net.stderr
         if package == "quickserve":
-            run_cmd([os.path.join(clone_dir, "scripts/quicktok/prepare-publish.sh"), qpk], cwd=clone_dir, env=chk_env)
+            run_cmd(["bash", "scripts/quicktok/prepare-publish.sh", qpk], cwd=clone_dir, env=chk_env)
         r_chk = run_cmd(
             [qpk, "publish", "--check", "--package", package, *(a for p in src_archives for a in ("--source-archive", p))],
             cwd=clone_dir,
