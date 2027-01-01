@@ -1,6 +1,6 @@
 .{
     .name = .op_contract,
-    .version = "0.1.0",
+    .version = "0.1.1",
     .fingerprint = 0x7fa42f1dfac19aa9,
     .minimum_zig_version = "0.17.1",
     .paths = .{

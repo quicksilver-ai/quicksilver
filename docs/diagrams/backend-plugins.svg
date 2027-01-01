@@ -79,7 +79,7 @@
   <!-- Band 2: Load -->
   <rect x="490" y="102" width="420" height="740" rx="12" fill="#111c33" stroke="#818cf8" stroke-width="1.6" stroke-dasharray="6,4" />
   <text x="508" y="130" class="zone-label" fill="#a5b4fc">2  LOAD, ONCE PER PROCESS</text>
-  <text x="508" y="150" class="zone-desc">Runtime loader, src/backend/registry.zig</text>
+  <text x="508" y="150" class="zone-desc">Loader, packages/quicksilver-core/backend/registry.zig</text>
 
   <rect x="508" y="168" width="384" height="74" rx="10" fill="#1e1b4b" stroke="#818cf8" stroke-width="1.5" />
   <text x="524" y="193" class="box-title">Discover</text>

@@ -1,7 +1,7 @@
 name: QuickCUDA
 "on":
   pull_request:
-    paths: ['packages/quickgroup-*-host/src/*.cu', 'packages/quickgroup-ops-host/src/cuda_tuning.zig', 'src/backend/cuda*.zig', 'src/cuda*test.zig', 'packages/backends/quickcuda/**', '.github/workflows/quickcuda.yml']
+    paths: ['packages/quickgroup-*-host/src/*.cu', 'packages/quickgroup-ops-host/src/cuda_tuning.zig', 'packages/quicksilver-core/backend/cuda*.zig', 'packages/quicksilver-core/cuda*test.zig', 'packages/backends/quickcuda/**', '.github/workflows/quickcuda.yml']
   workflow_dispatch:
 permissions:
   contents: read

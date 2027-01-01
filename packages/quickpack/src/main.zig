@@ -2928,7 +2928,7 @@ fn validatePublishPackage(
     const tool_env = tools.EnvLookup.fromEnvironMap(env_map);
     const origin_slug = try publish_release.resolveRemoteRepoSlugAlloc(allocator, io, worktree_top, remote, tool_env);
     defer if (origin_slug) |s| allocator.free(s);
-    const neighbours: publish_gate.Neighbours = .{ .repo = origin_slug, .pkg_rel = pkg_rel, .deps = m.deps.items };
+    const neighbours: publish_gate.Neighbours = .{ .repo = origin_slug, .pkg_rel = pkg_rel, .kind = m.package_kind orelse .lib, .name = m.name, .deps = m.deps.items };
 
     // A supplied archive brings the packages of its repository itself.
     var commit_deps: ?publish_gate.CommitDeps = if (source_archive_path == null) blk: {
@@ -3195,9 +3195,11 @@ fn validatePublishPackage(
         defer allocator.free(iso_root);
         const iso_home = try activation.temporary(allocator, iso_root);
         defer allocator.free(iso_home);
-        // A package with neighbours keeps its place in the repository, as in the build of an install.
+        // A package from a folder lies beside its neighbours, as in a project and in the build of an install.
         const in_place = is_subdir and source_archive_path == null;
-        const iso_rel = if (in_place) pkg_rel else "pkg";
+        const own_place = try store.lockInstallPath(allocator, m.package_kind orelse .lib, m.name);
+        defer allocator.free(own_place);
+        const iso_rel = if (in_place) own_place else "pkg";
         const iso_pkg = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ iso_root, iso_rel });
         defer allocator.free(iso_pkg);
         if (in_place) {
@@ -3206,7 +3208,7 @@ fn validatePublishPackage(
             defer arena.deinit();
             const a = arena.allocator();
             var inputs: std.ArrayListUnmanaged(fetcher.BuildInput) = .empty;
-            // What comes from elsewhere lies at the top of the build folder. The digest says whether two are the same.
+            // What comes from elsewhere. The digest says whether two are the same.
             var outside: std.ArrayListUnmanaged(struct { name: []const u8, sha256: []const u8 }) = .empty;
             if (pst) |st| for (pub_entries) |*e| {
                 if (e.kind == .weight) continue;
@@ -3216,7 +3218,7 @@ fn validatePublishPackage(
             };
             if (commit_deps) |*deps| for (deps.items) |dep| {
                 const dep_tree = try std.fmt.allocPrint(a, "{s}/{s}", .{ odb_tree_root, dep.folder });
-                try inputs.append(a, .{ .place = dep.folder, .tree = dep_tree });
+                try inputs.append(a, .{ .place = dep.place, .tree = dep_tree });
                 if (!dep.needs_lock) continue;
 
                 // Its own lock says what it brings from elsewhere. The same checks as in its own publish.
@@ -3224,7 +3226,7 @@ fn validatePublishPackage(
                 defer dep_dir.close();
                 const dep_text = try fsopen.readAlloc(a, dep_dir.fd, manifest.MANIFEST_FILE, .{ .source = .project, .max_bytes = 4 * 1024 * 1024 });
                 const dep_m = try manifest.Manifest.parseFromYaml(a, dep_text);
-                const dep_neighbours: publish_gate.Neighbours = .{ .repo = origin_slug, .pkg_rel = dep.folder, .deps = dep_m.deps.items };
+                const dep_neighbours: publish_gate.Neighbours = .{ .repo = origin_slug, .pkg_rel = dep.folder, .kind = dep_m.package_kind orelse .lib, .name = dep_m.name, .deps = dep_m.deps.items };
                 const dep_lock_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dep_tree, manifest.LOCK_FILE });
                 const dep_lf = try resolution.loadReader(a, io, dep_lock_path, lock_reader.policyFor(.publish, process_scope.get()));
                 const dep_sel = try selectTargetLockSection(a, io, target_env, &dep_m, explicit_ep, explicit_dev, &dep_lf, "qpk publish", false);
@@ -3275,7 +3277,7 @@ fn validatePublishPackage(
                     try inputs.append(a, .{ .place = place, .tree = try store.packagePath(a, dep_st.?.root_path, e.kind, e.name) });
                 }
             };
-            try fetcher.layOutBuild(allocator, iso_root, m.name, validate_dir, pkg_rel, inputs.items);
+            try fetcher.layOutBuild(allocator, iso_root, m.name, validate_dir, own_place, inputs.items);
         } else {
             var iso_parent = try publish_release.openTypedDir(allocator, std.fs.path.dirname(iso_pkg).?, true);
             iso_parent.close();

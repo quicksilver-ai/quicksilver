@@ -20559,7 +20559,7 @@ fn runStockReduceComplex64Axes(
 }
 
 /// Single owner for Stock MLX v0.33.0 reductions (`sum`, `prod`, `max`, `min`, `all`, `any`)
-/// via `stock_reduce.zig` (`packages/groups/elem/kernels/qs_mlx_reduce_*.metal`, #1362 / #1369).
+/// via `stock_reduce.zig` (`packages/quickgroup-elem/kernels/qs_mlx_reduce_*.metal`, #1362 / #1369).
 
 /// Scalar `Simd<double, 1>` step (`mlx/backend/cpu/simd/base_simd.h:291-312`), called in Stock's
 /// `reduce.cpp` as `simd::maximum(x, acc)` / `simd::minimum(x, acc)`: NaN in `acc` wins, else

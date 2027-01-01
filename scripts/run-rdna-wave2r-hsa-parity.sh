@@ -13,26 +13,26 @@ trap 'rm -rf "$TMP"' EXIT
 
 SOURCES=(
   # 9 kept Wave 2D-2S kernels under test (2 rdna_attn + 4 rdna_matmul + 1 rdna_moe + 2 rdna_recurrent)
-  "packages/groups/rdna_attn/kernels/gfx1151/qsa_score.s"
-  "packages/groups/rdna_attn/kernels/gfx1151/k_qsa_attn_pf_i8_kv16.s"
-  "packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_bf16_b4_fast.s"
-  "packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_q5k_b4.s"
-  "packages/groups/rdna_matmul/kernels/gfx1151/k_lmhead_q4_0_b4_r128.s"
-  "packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_q8_b4_fast.s"
-  "packages/groups/rdna_moe/kernels/gfx1151/k_router_dedup_b8.s"
-  "packages/groups/rdna_recurrent/kernels/gfx1151/k_dec_hc_norm.s"
-  "packages/groups/rdna_recurrent/kernels/gfx1151/k_delta128_b4_fast.s"
+  "packages/quickgroup-rdna-attn/kernels/gfx1151/qsa_score.s"
+  "packages/quickgroup-rdna-attn/kernels/gfx1151/k_qsa_attn_pf_i8_kv16.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1151/k_gemv_bf16_b4_fast.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1151/k_gemv_q5k_b4.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1151/k_lmhead_q4_0_b4_r128.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1151/k_gemv_q8_b4_fast.s"
+  "packages/quickgroup-rdna-moe/kernels/gfx1151/k_router_dedup_b8.s"
+  "packages/quickgroup-rdna-recurrent/kernels/gfx1151/k_dec_hc_norm.s"
+  "packages/quickgroup-rdna-recurrent/kernels/gfx1151/k_delta128_b4_fast.s"
   # Existing baseline asm kernels compared against Wave 2D-2S
-  "packages/groups/rdna_attn/kernels/gfx1151/pf_qsa_fattn_kv16.s"
-  "packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_bf16_b8_fast.s"
-  "packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_q5k.s"
-  "packages/groups/rdna_matmul/kernels/gfx1151/k_lmhead_q4_0_b1_r128.s"
-  "packages/groups/rdna_matmul/kernels/gfx1151/k_lmhead_q4_0_b8_r128.s"
-  "packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_q8_b8_fast.s"
-  "packages/groups/rdna_recurrent/kernels/gfx1151/k_delta128_b8_fast.s"
+  "packages/quickgroup-rdna-attn/kernels/gfx1151/pf_qsa_fattn_kv16.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1151/k_gemv_bf16_b8_fast.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1151/k_gemv_q5k.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1151/k_lmhead_q4_0_b1_r128.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1151/k_lmhead_q4_0_b8_r128.s"
+  "packages/quickgroup-rdna-matmul/kernels/gfx1151/k_gemv_q8_b8_fast.s"
+  "packages/quickgroup-rdna-recurrent/kernels/gfx1151/k_delta128_b8_fast.s"
   # Drafter top-16 LM-head + stage-2 reduction kernels (exact lowest-index tie-break)
-  "packages/groups/rdna_drafter/kernels/gfx1151/k_df_lmhead_q4_0_b7_topk16_r128.s"
-  "packages/groups/rdna_drafter/kernels/gfx1151/k_df_topk16_s2_r128.s"
+  "packages/quickgroup-rdna-drafter/kernels/gfx1151/k_df_lmhead_q4_0_b7_topk16_r128.s"
+  "packages/quickgroup-rdna-drafter/kernels/gfx1151/k_df_topk16_s2_r128.s"
 )
 
 OBJS=()
@@ -46,20 +46,20 @@ for rel in "${SOURCES[@]}"; do
 done
 
 QK_UNITS=(
-  "packages/groups/formats/kernels/qs_formats_quant.qk.hpp"
-  "packages/groups/fusion/kernels/qs_fusion_moe_group_dedup.qk.hpp"
-  "packages/groups/fusion/kernels/qs_fusion_rdna_decode_ops.qk.hpp"
-  "packages/groups/fusion/kernels/qs_fusion_rdna_qwen4_aux.qk.hpp"
+  "packages/quickgroup-formats/kernels/qs_formats_quant.qk.hpp"
+  "packages/quickgroup-fusion/kernels/qs_fusion_moe_group_dedup.qk.hpp"
+  "packages/quickgroup-fusion/kernels/qs_fusion_rdna_decode_ops.qk.hpp"
+  "packages/quickgroup-fusion/kernels/qs_fusion_rdna_qwen4_aux.qk.hpp"
 )
 for rel in "${QK_UNITS[@]}"; do
   k="$(basename "$rel" .qk.hpp)"
   "$LLVM/clang" -x hip --offload-arch=gfx1151 --cuda-device-only --no-offload-new-driver \
     -S -nogpulib -nogpuinc -O3 -Wall -Wextra -Werror \
     -fno-fast-math -ffp-contract=off \
-    -I "$REPO/packages/groups/common/include" \
+    -I "$REPO/packages/quickgroup-common/include" \
     -I "$REPO/packages/qs_nonfinite" \
-    -I "$REPO/packages/groups/fusion/kernels" \
-    -I "$REPO/packages/groups/formats/kernels" \
+    -I "$REPO/packages/quickgroup-fusion/kernels" \
+    -I "$REPO/packages/quickgroup-formats/kernels" \
     "$REPO/$rel" -o "$TMP/${k}.s"
   if grep -E 'amdhsa_private_segment_fixed_size[[:space:]]+[1-9]' "$TMP/${k}.s" >/dev/null; then
     echo "SPILL DETECTED in $k" >&2

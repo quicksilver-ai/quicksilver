@@ -15,8 +15,8 @@ Single planner for `ci-plan`:
    - Non-PR events (`push`, `merge_group`, `workflow_dispatch`, etc.): ALWAYS `full`.
    - `pull_request` (non-docs-only): maps every changed path (and diff hunks of shared
      hub files when `--base` and `--head` SHAs are provided) to operation families,
-     explicit `mlx_*` exports, explicit `parity-cases.tsv` row IDs, and `src.gpu_tests.<area>.test.`
-     filters.
+     explicit `mlx_*` exports, explicit `parity-cases.tsv` row IDs, and GPU test name filters
+     such as `packages.<package>.test.gpu.<area>.test.`.
    - Fail-closed: any unknown path, any unmapped kernel file, any changed kernel whose
      family has no mapped parity rows, any edit to core runtime/encoder/ABI/harness/CI
      plumbing, or any hub-file hunk outside a recognized op declaration falls back to `full`.
@@ -40,7 +40,7 @@ SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp"})
 GENERIC_DOC_BASENAMES = frozenset({"README.md", "SKILL.md", "NOTICE"})
-SMOKE_GPU_FILTER = "packages.groups.ops.test.gpu.device_nax.test."
+SMOKE_GPU_FILTER = "packages.quickgroup-ops.test.gpu.device_nax.test."
 MAX_EXPLICIT_PARITY_ROWS = 200
 
 # ---- Operation families: single owner of exports and GPU test filters per family. ----
@@ -50,10 +50,10 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
             "mlx_fast_scaled_dot_product_attention",
         ),
         "gpu_filters": (
-            "packages.groups.ops.test.gpu.sdpa.test.",
+            "packages.quickgroup-ops.test.gpu.sdpa.test.",
             "packages.quickmlx.test.gpu.sdpa.test.",
-            "packages.groups.nax.test.gpu.nax.test.",
-            "packages.groups.ops.test.gpu.ops_mlx_parity.test.",
+            "packages.quickgroup-nax.test.gpu.nax.test.",
+            "packages.quickgroup-ops.test.gpu.ops_mlx_parity.test.",
         ),
     },
     "matmul": {
@@ -66,10 +66,10 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
             "mlx_outer",
         ),
         "gpu_filters": (
-            "packages.groups.ops.test.gpu.matmul.test.",
-            "packages.groups.nax.test.gpu.nax.test.",
-            "packages.groups.ops.test.gpu.ops_matmul_mlx_parity.test.",
-            "packages.groups.ops.test.gpu.ops_mlx_parity.test.",
+            "packages.quickgroup-ops.test.gpu.matmul.test.",
+            "packages.quickgroup-nax.test.gpu.nax.test.",
+            "packages.quickgroup-ops.test.gpu.ops_matmul_mlx_parity.test.",
+            "packages.quickgroup-ops.test.gpu.ops_mlx_parity.test.",
         ),
     },
     "quant": {
@@ -86,9 +86,9 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
             "packages.quickmlx.test.gpu.mxfp.test.",
             "packages.quickmlx.test.gpu.nax_mxfp_codecs_parity.test.",
             "packages.quickmlx.test.gpu.codec_edge_red.test.",
-            "packages.groups.formats.test.gpu.formats.test.",
-            "packages.groups.nax.test.gpu.nax.test.",
-            "packages.groups.ops.test.gpu.matmul.test.",
+            "packages.quickgroup-formats.test.gpu.formats.test.",
+            "packages.quickgroup-nax.test.gpu.nax.test.",
+            "packages.quickgroup-ops.test.gpu.matmul.test.",
             "packages.quickmlx.test.gpu.mlx_compat.test.",
         ),
     },
@@ -104,10 +104,10 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
             "mlx_logsumexp_axes",
         ),
         "gpu_filters": (
-            "packages.groups.ops.test.gpu.norm_reduce.test.",
-            "packages.groups.nax.test.gpu.nax.test.",
-            "packages.groups.ops.test.gpu.ops_mlx_parity.test.",
-            "packages.groups.ops.test.gpu.sdpa.test.",
+            "packages.quickgroup-ops.test.gpu.norm_reduce.test.",
+            "packages.quickgroup-nax.test.gpu.nax.test.",
+            "packages.quickgroup-ops.test.gpu.ops_mlx_parity.test.",
+            "packages.quickgroup-ops.test.gpu.sdpa.test.",
             "packages.quickmlx.test.gpu.sdpa.test.",
         ),
     },
@@ -148,10 +148,10 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
             "mlx_logsumexp_axes",
         ),
         "gpu_filters": (
-            "packages.groups.ops.test.gpu.norm_reduce.test.",
-            "packages.groups.ops.test.gpu.ops_mlx_parity.test.",
-            "packages.groups.llm.test.gpu.argmax_partials.test.",
-            "packages.groups.llm.test.gpu.llm_ext.test.",
+            "packages.quickgroup-ops.test.gpu.norm_reduce.test.",
+            "packages.quickgroup-ops.test.gpu.ops_mlx_parity.test.",
+            "packages.quickgroup-llm.test.gpu.argmax_partials.test.",
+            "packages.quickgroup-llm.test.gpu.llm_ext.test.",
         ),
     },
     "rope": {
@@ -160,9 +160,9 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
             "mlx_fast_rope_dynamic",
         ),
         "gpu_filters": (
-            "packages.groups.ops.test.gpu.ops_mlx_parity.test.",
+            "packages.quickgroup-ops.test.gpu.ops_mlx_parity.test.",
             "packages.quickmlx.test.gpu.mlx_compat.test.",
-            "packages.groups.llm.test.gpu.llm_ext.test.",
+            "packages.quickgroup-llm.test.gpu.llm_ext.test.",
         ),
     },
     "elem_unary_binary": {
@@ -220,8 +220,8 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
             "mlx_array_equal",
         ),
         "gpu_filters": (
-            "packages.groups.ops.test.gpu.copy_elem.test.",
-            "packages.groups.ops.test.gpu.ops_mlx_parity.test.",
+            "packages.quickgroup-ops.test.gpu.copy_elem.test.",
+            "packages.quickgroup-ops.test.gpu.ops_mlx_parity.test.",
             "packages.quickmlx.test.gpu.codec_edge_red.test.",
         ),
     },
@@ -286,7 +286,7 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
             "mlx_gather",
         ),
         "gpu_filters": (
-            "packages.groups.ops.test.gpu.copy_elem.test.",
+            "packages.quickgroup-ops.test.gpu.copy_elem.test.",
             "packages.quickmlx.test.gpu.mlx_compat.test.",
         ),
     },
@@ -317,9 +317,9 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
             "mlx_quantized_matmul",
         ),
         "gpu_filters": (
-            "packages.groups.ops.test.gpu.copy_elem.test.",
+            "packages.quickgroup-ops.test.gpu.copy_elem.test.",
             "packages.quickmlx.test.gpu.mlx_compat.test.",
-            "packages.groups.ops.test.gpu.ops_mlx_parity.test.",
+            "packages.quickgroup-ops.test.gpu.ops_mlx_parity.test.",
         ),
     },
     "llm_conv": {
@@ -332,10 +332,10 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
             "mlx_softmax_axis",
         ),
         "gpu_filters": (
-            "packages.groups.llm.test.gpu.argmax_partials.test.",
-            "packages.groups.llm.test.gpu.llm_ext.test.",
-            "packages.groups.llm.test.gpu.llm_native.test.",
-            "packages.groups.llm.test.gpu.kv_bounds.test.",
+            "packages.quickgroup-llm.test.gpu.argmax_partials.test.",
+            "packages.quickgroup-llm.test.gpu.llm_ext.test.",
+            "packages.quickgroup-llm.test.gpu.llm_native.test.",
+            "packages.quickgroup-llm.test.gpu.kv_bounds.test.",
             "packages.quickmlx.test.gpu.mlx_compat.test.",
         ),
     },
@@ -344,15 +344,15 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
             "mlx_compile",
         ),
         "gpu_filters": (
-            "packages.groups.fusion.test.gpu.fusion.test.",
-            "packages.groups.fusion.test.gpu.fusion_x.test.",
-            "packages.groups.fusion.test.gpu.standalone.test.",
-            "packages.groups.nax_bf16.test.gpu.fusion_nax_bf16.test.",
-            "packages.groups.nax_int8.test.gpu.fusion_nax_int8.test.",
-            "packages.groups.common.test.gpu.owners.test.",
-            "packages.groups.common.test.gpu.smoke.test.",
-            "packages.groups.formats.test.gpu.formats.test.",
-            "packages.groups.llm.test.gpu.argmax_partials.test.",
+            "packages.quickgroup-fusion.test.gpu.fusion.test.",
+            "packages.quickgroup-fusion.test.gpu.fusion_x.test.",
+            "packages.quickgroup-fusion.test.gpu.standalone.test.",
+            "packages.quickgroup-nax-bf16.test.gpu.fusion_nax_bf16.test.",
+            "packages.quickgroup-nax-int8.test.gpu.fusion_nax_int8.test.",
+            "packages.quickgroup-common.test.gpu.owners.test.",
+            "packages.quickgroup-common.test.gpu.smoke.test.",
+            "packages.quickgroup-formats.test.gpu.formats.test.",
+            "packages.quickgroup-llm.test.gpu.argmax_partials.test.",
             "packages.quickgroup-catalog.test.gpu.kernels.test.",
         ),
     },
@@ -371,18 +371,18 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
 
 # ---- Explicit kernel & op-file mapping. Any kernel file NOT listed here fails closed to `full`. ----
 KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
-    # The whole-file ports of MLX's kernels (`packages/groups/ops/kernels/qs_mlx_*.metal`) are left out on
+    # The whole-file ports of MLX's kernels (`packages/quickgroup-ops/kernels/qs_mlx_*.metal`) are left out on
     # purpose: one file serves many exports, so a change to it runs the full set.
     # Attention / SDPA
-    "packages/groups/ops/kernels/qs_ops_sdpa.qk.hpp": ("sdpa",),
+    "packages/quickgroup-ops/kernels/qs_ops_sdpa.qk.hpp": ("sdpa",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/sdpa_vector.h": ("sdpa",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h": ("sdpa",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/steel/attn/nax.h": ("sdpa",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/steel/attn/params.h": ("sdpa",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/steel/attn/transforms.h": ("sdpa",),
     # Matmul / GEMM / GEMV / dot
-    "packages/groups/ops/kernels/ops_matmul_core.qkh.hpp": ("matmul",),
-    "packages/groups/ops/kernels/qs_ops_matmul_mlx.qk.hpp": ("matmul",),
+    "packages/quickgroup-ops/kernels/ops_matmul_core.qkh.hpp": ("matmul",),
+    "packages/quickgroup-ops/kernels/qs_ops_matmul_mlx.qk.hpp": ("matmul",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/dot.h": ("matmul",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/gemv.h": ("matmul",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/steel/gemm/gemm.h": ("matmul",),
@@ -398,8 +398,8 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/steel/gemm/params.h": ("matmul",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/steel/gemm/transforms.h": ("matmul",),
     # Quant / QMM / QMV / Gather-QMM / MXFP
-    "packages/groups/nax/kernels/nax_ops_core.qkh.hpp": ("matmul", "quant", "sdpa", "norm"),
-    "packages/groups/formats/kernels/qs_formats_quant.qk.hpp": ("quant",),
+    "packages/quickgroup-nax/kernels/nax_ops_core.qkh.hpp": ("matmul", "quant", "sdpa", "norm"),
+    "packages/quickgroup-formats/kernels/qs_formats_quant.qk.hpp": ("quant",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/fp4.h": ("quant",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/fp8.h": ("quant",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/fp_quantized.h": ("quant",),
@@ -408,13 +408,13 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/quantized_nax.h": ("quant",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/quantized_utils.h": ("quant",),
     # Norm / Softmax
-    "packages/groups/ops/kernels/ops_norm_reduce_core.qkh.hpp": ("norm", "reduce", "rope"),
+    "packages/quickgroup-ops/kernels/ops_norm_reduce_core.qkh.hpp": ("norm", "reduce", "rope"),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/layer_norm.metal": ("norm",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/rms_norm.metal": ("norm",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/softmax.h": ("norm",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/softmax.metal": ("norm",),
     # Reduce / ArgReduce
-    "packages/groups/llm/kernels/qs_llm_argmax_partials.qk.hpp": ("reduce", "llm_conv"),
+    "packages/quickgroup-llm/kernels/qs_llm_argmax_partials.qk.hpp": ("reduce", "llm_conv"),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/arg_reduce.metal": ("reduce",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/atomic.h": ("reduce",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/reduce.h": ("reduce",),
@@ -425,7 +425,7 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/reduction/reduce_init.h": ("reduce",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/reduction/reduce_row.h": ("reduce",),
     # RoPE
-    "packages/groups/common/include/qs_rope_math.h": ("rope",),
+    "packages/quickgroup-common/include/qs_rope_math.h": ("rope",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/rope.metal": ("rope",),
     # Unary / Binary
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/binary.h": ("elem_unary_binary",),
@@ -435,46 +435,46 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/unary.h": ("elem_unary_binary",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/unary_ops.h": ("elem_unary_binary",),
     # Movement / Layout
-    "packages/groups/ops/kernels/qs_ops_copy.qk.hpp": ("movement",),
-    "packages/groups/ops/kernels/qs_ops_layout.qk.hpp": ("movement",),
+    "packages/quickgroup-ops/kernels/qs_ops_copy.qk.hpp": ("movement",),
+    "packages/quickgroup-ops/kernels/qs_ops_layout.qk.hpp": ("movement",),
     # Index / Sort / Scan / Random / Quant
-    "packages/groups/elem/kernels/elem_gather_mm_core.qkh.hpp": ("index_sort_scan_rand", "quant"),
+    "packages/quickgroup-elem/kernels/elem_gather_mm_core.qkh.hpp": ("index_sort_scan_rand", "quant"),
     # LLM / Conv1d / Transcendental
-    "packages/groups/llm/kernels/llm_core.qkh.hpp": ("llm_conv",),
-    "packages/groups/llm/kernels/llm_transcendental_core.qkh.hpp": ("llm_conv", "elem_unary_binary"),
+    "packages/quickgroup-llm/kernels/llm_core.qkh.hpp": ("llm_conv",),
+    "packages/quickgroup-llm/kernels/llm_transcendental_core.qkh.hpp": ("llm_conv", "elem_unary_binary"),
 }
 
 # Family-prefix rules for generated/stock-ported `qs_mlx_*.metal` wrappers (#1369/#1427).
 # Only patterns matching live repo files are listed; any unmapped kernel file fails closed to `full`.
 KERNEL_PATH_GLOBS: tuple[tuple[str, tuple[str, ...]], ...] = (
     # Attention / SDPA
-    ("packages/groups/nax/kernels/qs_mlx_nax_sdpa*.metal", ("sdpa",)),
-    ("packages/groups/ops/kernels/qs_mlx_sdpa*.metal", ("sdpa",)),
-    ("packages/groups/ops/kernels/qs_mlx_steel_attention*.metal", ("sdpa",)),
+    ("packages/quickgroup-nax/kernels/qs_mlx_nax_sdpa*.metal", ("sdpa",)),
+    ("packages/quickgroup-ops/kernels/qs_mlx_sdpa*.metal", ("sdpa",)),
+    ("packages/quickgroup-ops/kernels/qs_mlx_steel_attention*.metal", ("sdpa",)),
     # Quant / QMM / QMV / Gather-QMM / MXFP
-    ("packages/groups/gather/kernels/qs_mlx_quantized_*.metal", ("quant",)),
-    ("packages/groups/nax/kernels/qs_mlx_nax_qmm*.metal", ("quant",)),
-    ("packages/groups/ops/kernels/qs_mlx_dequantize*.metal", ("quant",)),
-    ("packages/groups/ops/kernels/qs_mlx_fp_dequantize*.metal", ("quant",)),
+    ("packages/quickgroup-gather/kernels/qs_mlx_quantized_*.metal", ("quant",)),
+    ("packages/quickgroup-nax/kernels/qs_mlx_nax_qmm*.metal", ("quant",)),
+    ("packages/quickgroup-ops/kernels/qs_mlx_dequantize*.metal", ("quant",)),
+    ("packages/quickgroup-ops/kernels/qs_mlx_fp_dequantize*.metal", ("quant",)),
     # Norm / Softmax
-    ("packages/groups/ops/kernels/qs_mlx_layer_norm*.metal", ("norm",)),
-    ("packages/groups/ops/kernels/qs_mlx_rms_norm*.metal", ("norm",)),
-    ("packages/groups/ops/kernels/qs_mlx_softmax*.metal", ("norm",)),
+    ("packages/quickgroup-ops/kernels/qs_mlx_layer_norm*.metal", ("norm",)),
+    ("packages/quickgroup-ops/kernels/qs_mlx_rms_norm*.metal", ("norm",)),
+    ("packages/quickgroup-ops/kernels/qs_mlx_softmax*.metal", ("norm",)),
     # RoPE
-    ("packages/groups/ops/kernels/qs_mlx_rope*.metal", ("rope",)),
+    ("packages/quickgroup-ops/kernels/qs_mlx_rope*.metal", ("rope",)),
     # Compiled elementwise
-    ("packages/groups/elem/kernels/qs_mlx_compiled*.metal", ("elem_unary_binary", "fusion")),
-    ("packages/groups/elem/kernels/qs_erfinv.h", ("elem_unary_binary",)),
+    ("packages/quickgroup-elem/kernels/qs_mlx_compiled*.metal", ("elem_unary_binary", "fusion")),
+    ("packages/quickgroup-elem/kernels/qs_erfinv.h", ("elem_unary_binary",)),
 )
 
 # Fusion / NAX-composable kernel globs (explicitly mapped to `fusion` family).
 FUSION_KERNEL_GLOBS: tuple[str, ...] = (
-    "packages/groups/fusion/kernels/*.qkh.hpp",
-    "packages/groups/fusion/kernels/*.qk.hpp",
-    "packages/groups/nax/kernels/*.qkh.hpp",
-    "packages/groups/nax_bf16/kernels/*.qkh.hpp",
-    "packages/groups/nax_int8/kernels/*.qkh.hpp",
-    "packages/groups/ops/kernels/*.qkh.hpp",
+    "packages/quickgroup-fusion/kernels/*.qkh.hpp",
+    "packages/quickgroup-fusion/kernels/*.qk.hpp",
+    "packages/quickgroup-nax/kernels/*.qkh.hpp",
+    "packages/quickgroup-nax-bf16/kernels/*.qkh.hpp",
+    "packages/quickgroup-nax-int8/kernels/*.qkh.hpp",
+    "packages/quickgroup-ops/kernels/*.qkh.hpp",
 )
 
 # Op-specific Zig & GPU test files.
@@ -496,39 +496,39 @@ OP_ZIG_EXACT: dict[str, tuple[str, ...]] = {
     "packages/qs_test_support/src/llm_ref.zig": ("llm_conv",),
     "packages/quickllm/src/llm_preflight.zig": ("llm_conv",),
     "packages/quickllm/src/llm_fusion.zig": ("fusion",),
-    "packages/groups/fusion_gen_main.zig": ("fusion",),
+    "packages/quickgroup-catalog/src/fusion_gen_main.zig": ("fusion",),
 }
 
 # GPU test files -> direct GPU filter (no extra parity exports beyond smoke).
 GPU_TEST_FILE_MAP: dict[str, str] = {
     "packages/quickmlx/test/gpu/codec_edge_red.zig": "packages.quickmlx.test.gpu.codec_edge_red.test.",
-    "packages/groups/ops/test/gpu/device_nax.zig": "packages.groups.ops.test.gpu.device_nax.test.",
-    "packages/groups/common/test/gpu/owners.zig": "packages.groups.common.test.gpu.owners.test.",
-    "packages/groups/common/test/gpu/smoke.zig": "packages.groups.common.test.gpu.smoke.test.",
-    "packages/groups/elem/test/gpu/gather_mm.zig": "packages.groups.elem.test.gpu.gather_mm.test.",
-    "packages/groups/formats/test/gpu/formats.zig": "packages.groups.formats.test.gpu.formats.test.",
-    "packages/groups/fusion/test/gpu/fusion.zig": "packages.groups.fusion.test.gpu.fusion.test.",
-    "packages/groups/fusion/test/gpu/fusion_x.zig": "packages.groups.fusion.test.gpu.fusion_x.test.",
-    "packages/groups/fusion/test/gpu/standalone.zig": "packages.groups.fusion.test.gpu.standalone.test.",
-    "packages/groups/llm/test/gpu/argmax_partials.zig": "packages.groups.llm.test.gpu.argmax_partials.test.",
-    "packages/groups/llm/test/gpu/kv_bounds.zig": "packages.groups.llm.test.gpu.kv_bounds.test.",
-    "packages/groups/llm/test/gpu/llm_ext.zig": "packages.groups.llm.test.gpu.llm_ext.test.",
-    "packages/groups/llm/test/gpu/llm_native.zig": "packages.groups.llm.test.gpu.llm_native.test.",
-    "packages/groups/nax/test/gpu/nax.zig": "packages.groups.nax.test.gpu.nax.test.",
-    "packages/groups/nax_bf16/test/gpu/fusion_nax_bf16.zig": "packages.groups.nax_bf16.test.gpu.fusion_nax_bf16.test.",
-    "packages/groups/nax_int8/test/gpu/fusion_nax_int8.zig": "packages.groups.nax_int8.test.gpu.fusion_nax_int8.test.",
-    "packages/groups/ops/test/gpu/copy_elem.zig": "packages.groups.ops.test.gpu.copy_elem.test.",
-    "packages/groups/ops/test/gpu/matmul.zig": "packages.groups.ops.test.gpu.matmul.test.",
-    "packages/groups/ops/test/gpu/norm_reduce.zig": "packages.groups.ops.test.gpu.norm_reduce.test.",
-    "packages/groups/ops/test/gpu/ops_matmul_mlx_parity.zig": "packages.groups.ops.test.gpu.ops_matmul_mlx_parity.test.",
-    "packages/groups/ops/test/gpu/ops_mlx_parity.zig": "packages.groups.ops.test.gpu.ops_mlx_parity.test.",
-    "packages/groups/ops/test/gpu/sdpa.zig": "packages.groups.ops.test.gpu.sdpa.test.",
+    "packages/quickgroup-ops/test/gpu/device_nax.zig": "packages.quickgroup-ops.test.gpu.device_nax.test.",
+    "packages/quickgroup-common/test/gpu/owners.zig": "packages.quickgroup-common.test.gpu.owners.test.",
+    "packages/quickgroup-common/test/gpu/smoke.zig": "packages.quickgroup-common.test.gpu.smoke.test.",
+    "packages/quickgroup-elem/test/gpu/gather_mm.zig": "packages.quickgroup-elem.test.gpu.gather_mm.test.",
+    "packages/quickgroup-formats/test/gpu/formats.zig": "packages.quickgroup-formats.test.gpu.formats.test.",
+    "packages/quickgroup-fusion/test/gpu/fusion.zig": "packages.quickgroup-fusion.test.gpu.fusion.test.",
+    "packages/quickgroup-fusion/test/gpu/fusion_x.zig": "packages.quickgroup-fusion.test.gpu.fusion_x.test.",
+    "packages/quickgroup-fusion/test/gpu/standalone.zig": "packages.quickgroup-fusion.test.gpu.standalone.test.",
+    "packages/quickgroup-llm/test/gpu/argmax_partials.zig": "packages.quickgroup-llm.test.gpu.argmax_partials.test.",
+    "packages/quickgroup-llm/test/gpu/kv_bounds.zig": "packages.quickgroup-llm.test.gpu.kv_bounds.test.",
+    "packages/quickgroup-llm/test/gpu/llm_ext.zig": "packages.quickgroup-llm.test.gpu.llm_ext.test.",
+    "packages/quickgroup-llm/test/gpu/llm_native.zig": "packages.quickgroup-llm.test.gpu.llm_native.test.",
+    "packages/quickgroup-nax/test/gpu/nax.zig": "packages.quickgroup-nax.test.gpu.nax.test.",
+    "packages/quickgroup-nax-bf16/test/gpu/fusion_nax_bf16.zig": "packages.quickgroup-nax-bf16.test.gpu.fusion_nax_bf16.test.",
+    "packages/quickgroup-nax-int8/test/gpu/fusion_nax_int8.zig": "packages.quickgroup-nax-int8.test.gpu.fusion_nax_int8.test.",
+    "packages/quickgroup-ops/test/gpu/copy_elem.zig": "packages.quickgroup-ops.test.gpu.copy_elem.test.",
+    "packages/quickgroup-ops/test/gpu/matmul.zig": "packages.quickgroup-ops.test.gpu.matmul.test.",
+    "packages/quickgroup-ops/test/gpu/norm_reduce.zig": "packages.quickgroup-ops.test.gpu.norm_reduce.test.",
+    "packages/quickgroup-ops/test/gpu/ops_matmul_mlx_parity.zig": "packages.quickgroup-ops.test.gpu.ops_matmul_mlx_parity.test.",
+    "packages/quickgroup-ops/test/gpu/ops_mlx_parity.zig": "packages.quickgroup-ops.test.gpu.ops_mlx_parity.test.",
+    "packages/quickgroup-ops/test/gpu/sdpa.zig": "packages.quickgroup-ops.test.gpu.sdpa.test.",
     "packages/quickmlx/test/gpu/fusion_mlx.zig":"packages.quickmlx.test.gpu.fusion_mlx.test.",
     "packages/quickgroup-catalog/test/gpu/kernels.zig": "packages.quickgroup-catalog.test.gpu.kernels.test.",
     "packages/quickmlx/test/gpu/mlx_compat.zig": "packages.quickmlx.test.gpu.mlx_compat.test.",
     "packages/quickmlx/test/gpu/mxfp.zig": "packages.quickmlx.test.gpu.mxfp.test.",
     "packages/quickmlx/test/gpu/nax_mxfp_codecs_parity.zig": "packages.quickmlx.test.gpu.nax_mxfp_codecs_parity.test.",
-    "src/gpu_tests/residency.zig": "src.gpu_tests.residency.test.",
+    "packages/quicksilver-core/gpu_tests/residency.zig": "packages.quicksilver-core.gpu_tests.residency.test.",
     "packages/quickllm/test/gpu/runtime.zig": "packages.quickllm.test.gpu.runtime.test.",
     "packages/quickmlx/test/gpu/device_info.zig": "packages.quickmlx.test.gpu.device_info.test.",
     "packages/quickmlx/test/gpu/kernels.zig": "packages.quickmlx.test.gpu.kernels.test.",
@@ -538,7 +538,7 @@ GPU_TEST_FILE_MAP: dict[str, str] = {
 }
 
 # Group registration/scaffold files: inherit families from sibling kernel changes in the same group,
-# or default to that group's families if edited alone.
+# or default to that group's families if edited alone. The keys are the names in the folder packages/quickgroup-<name>.
 GROUP_SCAFFOLD_DEFAULTS: dict[str, tuple[str, ...]] = {
     "elem": ("elem_unary_binary", "reduce", "movement", "index_sort_scan_rand", "sdpa", "norm"),
     "formats": ("quant",),
@@ -546,16 +546,17 @@ GROUP_SCAFFOLD_DEFAULTS: dict[str, tuple[str, ...]] = {
     "gather": ("quant",),
     "llm": ("llm_conv", "reduce"),
     "nax": ("matmul", "quant", "sdpa", "norm"),
-    "nax_bf16": ("fusion",),
-    "nax_int8": ("fusion",),
+    "nax-bf16": ("fusion",),
+    "nax-int8": ("fusion",),
     "ops": ("sdpa", "matmul", "quant", "norm", "reduce", "rope", "movement"),
 }
 # The host code in packages/quickgroup-*-host is no scaffold: tests of several families dispatch it, so a change runs the
 # full set. Its files that belong to one family are in OP_ZIG_EXACT, and ops.zig is a hub file.
 GROUP_SCAFFOLD_RE = re.compile(
-    r"^packages/groups/(elem|formats|fusion|gather|llm|nax|nax_bf16|nax_int8|ops)/"
+    r"^packages/quickgroup-(elem|formats|fusion|gather|llm|nax|nax-bf16|nax-int8|ops)/"
     r"(backends\.tsv|root\.zig|msl\.zig|quickpack\.yaml|NOTICE|src/.*\.zig|test/.*\.zig)$"
 )
+GROUP_OF_PATH_RE = re.compile(r"^packages/quickgroup-([^/]+)/")
 
 # Non-GPU packages, docs, bindings, CPU-only tests, and metadata manifests (smoke-only when changed).
 NON_GPU_GLOBS: tuple[str, ...] = (
@@ -603,10 +604,10 @@ NON_GPU_GLOBS: tuple[str, ...] = (
     "scripts/check-sweep-selection.sh",
     "scripts/abi/check-model.py",
     "scripts/abi/test-check-model.py",
-    "src/op_contract_tests.zig",
-    "src/tests.zig",
+    "packages/quicksilver-core/op_contract_tests.zig",
+    "packages/quicksilver-core/tests.zig",
     "tests/abi_facts_tests.zig",
-    "src/residency_hold_tests.zig",
+    "packages/quicksilver-core/residency_hold_tests.zig",
     "packages/quickmlx/test/env_load_order_test.zig",
     "packages/quickmlx/test/ext_cabi_tests.zig",
     "packages/quickmlx/test/op_contract_tests.zig",
@@ -652,7 +653,7 @@ def is_kernel_file(rel_path: str) -> bool:
         return True
     if rel_path.startswith("packages/mlx_stock_metal/mlx/"):
         return True
-    if rel_path.startswith("packages/groups/") and "/kernels/" in rel_path:
+    if rel_path.startswith("packages/quickgroup-") and "/kernels/" in rel_path:
         return True
     return False
 
@@ -1462,7 +1463,7 @@ def _plan_pr_scopes(
                 return full(f"changed kernel has no mapped parity rows: {p}")
             families.update(k_fams)
             has_mapped_kernel = True
-            m_grp = re.match(r"^packages/groups/([^/]+)/", p)
+            m_grp = GROUP_OF_PATH_RE.match(p)
             if m_grp:
                 kernel_groups_touched.add(m_grp.group(1))
             continue
@@ -1470,7 +1471,7 @@ def _plan_pr_scopes(
         if match_any_glob(p, FUSION_KERNEL_GLOBS):
             families.add("fusion")
             has_mapped_kernel = True
-            m_grp = re.match(r"^packages/groups/([^/]+)/", p)
+            m_grp = GROUP_OF_PATH_RE.match(p)
             if m_grp:
                 kernel_groups_touched.add(m_grp.group(1))
             continue
@@ -1723,10 +1724,34 @@ LINUX_CORE_ALL_GLOBS: tuple[str, ...] = (
     "build.zig.zon",
     "quickpack.yaml",
     "scripts/ci/**",
+    # scripts/ci/fetch-pinned.sh sources the script and reads the table, so each CI download depends on them.
+    "packages/quickgroup-common/metal_toolchain.sh",
+    "packages/quickgroup-common/metal_toolchain.tsv",
     "scripts/check-*.py",
     "scripts/check-*.sh",
     "scripts/test-check-*.py",
     "scripts/gate-runners.tsv",
+)
+
+# The kernel groups, by the names of their folders packages/quickgroup-<name>. A glob packages/quickgroup-*/ would also match
+# packages/quickgroup-catalog and the -host packages, and their files need more jobs. A group that is not listed runs every job.
+KERNEL_GROUPS: tuple[str, ...] = (
+    "common",
+    "elem",
+    "formats",
+    "fusion",
+    "gather",
+    "llm",
+    "nax",
+    "nax-bf16",
+    "nax-int8",
+    "ops",
+    "rdna-attn",
+    "rdna-drafter",
+    "rdna-matmul",
+    "rdna-moe",
+    "rdna-recurrent",
+    "rdna-sampling",
 )
 
 LINUX_GPU_OP_ONLY_GLOBS: tuple[str, ...] = (
@@ -1734,14 +1759,9 @@ LINUX_GPU_OP_ONLY_GLOBS: tuple[str, ...] = (
     "*.md",
     "**/*.md",
     "bindings/**",
-    "packages/groups/*/kernels/**",
-    "packages/groups/*/root.zig",
-    "packages/groups/*/msl.zig",
-    "packages/groups/*/NOTICE",
-    "packages/groups/*/src/**",
+    *(f"packages/quickgroup-{g}/{part}" for g in KERNEL_GROUPS for part in ("kernels/**", "root.zig", "msl.zig", "NOTICE", "src/**", "test/**")),
     "packages/quickgroup-*-host/src/**",
-    "packages/groups/*/test/**",
-    "packages/groups/fusion_gen_main.zig",
+    "packages/quickgroup-catalog/src/fusion_gen_main.zig",
     "packages/mlx_stock_metal/**",
     "packages/backends/quickcuda/**",
     "packages/backends/quickrdna4/**",
@@ -1749,14 +1769,14 @@ LINUX_GPU_OP_ONLY_GLOBS: tuple[str, ...] = (
     "packages/quickmlx/src/mlx_mxfp.zig",
     "packages/quickmlx/test/quant_admit_rows.zig",
     "packages/qs_test_support/src/rms_reference.zig",
-    "src/llm_*.zig",
+    "packages/quicksilver-core/llm_*.zig",
     "packages/qs_test_support/src/llm_ref.zig",
     "packages/quickllm/src/llm.zig",
     "packages/quickllm/src/llm_*.zig",
     "packages/quickweights/src/weights.zig",
     "packages/quickgroup-catalog/src/metal_units.zig",
     "packages/quickgroup-catalog/src/llm_linear_kernels.zig",
-    "src/gpu_tests/**",
+    "packages/quicksilver-core/gpu_tests/**",
     "packages/quickgroup-catalog/test/gpu/**",
     "packages/quickllm/test/gpu/**",
     "packages/quickmlx/test/gpu/**",
@@ -1777,13 +1797,14 @@ LINUX_GPU_OP_ONLY_GLOBS: tuple[str, ...] = (
     "scripts/check-sweep-selection.sh",
     "scripts/abi/check-model.py",
     "scripts/abi/test-*.py",
-    "packages/groups/**/*.unit",
+    "packages/quickgroup-*/**/*.unit",
 )
 
 LINUX_TSAN_GLOBS: tuple[str, ...] = (
     "include/**",
-    "src/backend/**",
-    "src/c/**",
+    "packages/quicksilver-core/include/**",
+    "packages/quicksilver-core/backend/**",
+    "packages/quicksilver-core/c/**",
     "packages/quickmlx/**",
     "packages/quickgroup-catalog/src/compiled_kernels.zig",
     "packages/quickgroup-catalog/src/precompiled_catalog.zig",
@@ -1791,18 +1812,18 @@ LINUX_TSAN_GLOBS: tuple[str, ...] = (
     "packages/quickgroup-catalog/src/root.zig",
     "packages/quickgroup-catalog/src/*_jit_preamble.metal",
     "packages/quickgroup-catalog/test/**",
-    "src/aot_hook*.zig",
-    "src/buffer*.zig",
-    "src/encoder*.zig",
-    "src/registry*.zig",
-    "src/residency*.zig",
-    "src/hold*.zig",
-    "src/device*.zig",
-    "src/memory*.zig",
-    "src/root.zig",
-    "src/types.zig",
-    "src/tests.zig",
-    "src/*_test*.zig",
+    "packages/quicksilver-core/aot_hook*.zig",
+    "packages/quicksilver-core/buffer*.zig",
+    "packages/quicksilver-core/encoder*.zig",
+    "packages/quicksilver-core/registry*.zig",
+    "packages/quicksilver-core/residency*.zig",
+    "packages/quicksilver-core/hold*.zig",
+    "packages/quicksilver-core/device*.zig",
+    "packages/quicksilver-core/memory*.zig",
+    "packages/quicksilver-core/root.zig",
+    "packages/quicksilver-core/types.zig",
+    "packages/quicksilver-core/tests.zig",
+    "packages/quicksilver-core/*_test*.zig",
     "tests/abi_facts_tests.zig",
     "gpu_tests.zig",
     "packages/quickserve/**",
@@ -1839,8 +1860,8 @@ LINUX_QPK_GLOBS: tuple[str, ...] = (
 LINUX_FSOPEN_GLOBS: tuple[str, ...] = (
     "packages/fsopen/**",
     "packages/quickdevice/**",
-    "src/registry*.zig",
-    "src/backend/**",
+    "packages/quicksilver-core/registry*.zig",
+    "packages/quicksilver-core/backend/**",
     "scripts/ci/run-test",
 )
 
@@ -1848,7 +1869,7 @@ LINUX_MG1_GLOBS: tuple[str, ...] = (
     "tools/zigcheck/**",
     "scripts/test-mg1-*",
     "scripts/check-package-graph*",
-    "packages/groups/**/*.unit",
+    "packages/quickgroup-*/**/*.unit",
     "**/quickpack.yaml",
     "**/.paths",
 )

@@ -1,0 +1,11 @@
+.{
+    .name = .quickgroup_rdna_drafter,
+    .version = "0.1.0",
+    .fingerprint = 0x71478b1372e44295,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{""},
+    .dependencies = .{
+        .quickformats = .{ .path = "../quickformats" },
+        .quickgroup_common = .{ .path = "../quickgroup-common" },
+    },
+}

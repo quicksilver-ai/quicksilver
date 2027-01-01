@@ -26,7 +26,7 @@ NAME_RE = re.compile(r"\b(?:QPK|QUICKSILVER|QUICKPACK|QUICKDEVICE|QS)_[A-Z0-9_]+
 # Non-runtime constants, compiler macros, installer knobs, CI harness variables,
 # and dynamic qpk child-env examples that intentionally live outside qsenv.TABLE.
 NON_TABLE_PREFIXES = (
-    # C/Python/Metal ABI & capability constants (include/quicksilver_backend.h, include/quicksilver_ext.h, bindings/)
+    # C/Python/Metal ABI & capability constants (packages/quicksilver-core/include/quicksilver_backend.h, include/quicksilver_ext.h, bindings/)
     "QS_ACCEL_",
     "QS_BACKEND_",
     "QS_DTYPE_",
@@ -50,7 +50,7 @@ NON_TABLE_EXACT = {
     "QS_FAST_MATH",
     "QS_FP_CONTRACT_ON",
     "QS_REQUIRE_PRECISE",
-    # QsMathMode enum constants in include/quicksilver_backend.h (exact only; never prefix QS_MATH_
+    # QsMathMode enum constants in packages/quicksilver-core/include/quicksilver_backend.h (exact only; never prefix QS_MATH_
     # so mistyped env vars such as QS_MATH_ORDER still fail closed).
     "QS_MATH_FAST",
     "QS_MATH_PRECISE",
@@ -105,12 +105,12 @@ NON_TABLE_EXACT = {
 
 SCAN_DIRS = ("bindings", "scripts", ".github/workflows")
 # Headers that own macro names: a name `#define`d in one of these is a macro, not an env var.
-MACRO_DIRS = ("include", "src", "packages")
+MACRO_DIRS = ("include", "packages")
 MACRO_SUFFIXES = (".h", ".hpp", ".metal")
 DEFINE_RE = re.compile(
     r"^[ \t]*#[ \t]*define[ \t]+((?:QPK|QUICKSILVER|QUICKPACK|QUICKDEVICE|QS)_[A-Z0-9_]+)", re.M
 )
-SCAN_SINGLE_FILES = ("include/quicksilver_backend.h",)
+SCAN_SINGLE_FILES = ("packages/quicksilver-core/include/quicksilver_backend.h",)
 SKIP_SUFFIXES = (".zig", ".metal", ".metallib", ".air", ".png", ".jpg", ".pdf", ".tar.gz")
 
 

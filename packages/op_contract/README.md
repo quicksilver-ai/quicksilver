@@ -10,7 +10,7 @@ It does not know the `Tensor` type of the runtime. It works on plain facts about
 
 ## Install with qpk
 
-op_contract has no release yet. Use a copy of this repository. The [package overview](../README.md#use-a-package-from-your-project) shows both build files in full.
+Add `op_contract` to your `qpk` project as the [package overview](../README.md#name-a-package-in-quickpackyaml) shows.
 
 ## Example
 
@@ -23,7 +23,7 @@ const op_contract = b.dependency("op_contract", .{ .target = target, .optimize =
 exe.root_module.addImport("op_contract", op_contract.module("op_contract"));
 ```
 
-For a complete contract, read `packages/quickgroup-ops-host/src/ops.zig`. The tests in `src/op_contract_tests.zig` show what a contract refuses.
+For a complete contract, read `packages/quickgroup-ops-host/src/ops.zig`. The tests in `packages/quicksilver-core/op_contract_tests.zig` show what a contract refuses.
 
 ## Main types
 

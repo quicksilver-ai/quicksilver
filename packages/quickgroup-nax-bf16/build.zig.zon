@@ -1,0 +1,10 @@
+.{
+    .name = .quickgroup_nax_bf16,
+    .version = "0.1.0",
+    .fingerprint = 0x1a0fc69b042e813a,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{""},
+    .dependencies = .{
+        .quickgroup_fusion = .{ .path = "../quickgroup-fusion" },
+    },
+}

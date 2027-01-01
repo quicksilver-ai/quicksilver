@@ -249,12 +249,12 @@ pub const rows = [_]Row{
             .{ .path = "scripts/build_graph_audit.zig", .names = &.{ "readFileAlloc", "realPathFileAlloc" }, .reason = root.Except.build_program },
             .{ .path = "scripts/emit_audit_scope.zig", .names = &.{ "openDirAbsolute", "writeFile" }, .reason = root.Except.build_program },
             .{
-                .path = "scripts/metal_flatten.zig",
+                .path = "packages/quickgroup-common/metal_flatten.zig",
                 .names = &.{ "access", "createDirPath", "createFile", "readFileAlloc", "writeFile" },
                 .reason = root.Except.build_program,
             },
             .{
-                .path = "scripts/qs_aot.zig",
+                .path = "packages/quickgroup-catalog/src/qs_aot.zig",
                 .names = &.{ "createDir", "createDirPath", "createFile", "deleteFile", "deleteTree", "readFileAlloc", "realPathFileAlloc", "rename" },
                 .reason = root.Except.build_program,
             },
@@ -264,119 +264,119 @@ pub const rows = [_]Row{
         },
         .allow = &.{
             .{
-                .site = .{ .path = "packages/groups/common/src/validators.zig", .decl = "compileSmokeMetallibForTest" },
+                .site = .{ .path = "packages/quickgroup-common/src/validators.zig", .decl = "compileSmokeMetallibForTest" },
                 .name = "realPathFileAlloc",
                 .count = 1,
                 .reason = "dev/build Metal toolchain validator tool outside product runtime",
                 .remover = "none: build validator tool",
             },
             .{
-                .site = .{ .path = "packages/groups/common/src/validators.zig", .decl = "compileSmokeMetallibForTest" },
+                .site = .{ .path = "packages/quickgroup-common/src/validators.zig", .decl = "compileSmokeMetallibForTest" },
                 .name = "writeFile",
                 .count = 2,
                 .reason = "dev/build Metal toolchain validator tool outside product runtime",
                 .remover = "none: build validator tool",
             },
             .{
-                .site = .{ .path = "packages/groups/common/src/validators.zig", .decl = "snapshotRegularFile" },
+                .site = .{ .path = "packages/quickgroup-common/src/validators.zig", .decl = "snapshotRegularFile" },
                 .name = "readFileAlloc",
                 .count = 1,
                 .reason = "dev/build Metal toolchain validator tool outside product runtime",
                 .remover = "none: build validator tool",
             },
             .{
-                .site = .{ .path = "packages/groups/common/src/validators.zig", .decl = "snapshotRegularFile" },
+                .site = .{ .path = "packages/quickgroup-common/src/validators.zig", .decl = "snapshotRegularFile" },
                 .name = "statFile",
                 .count = 1,
                 .reason = "dev/build Metal toolchain validator tool outside product runtime",
                 .remover = "none: build validator tool",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion_gen_main.zig", .decl = "emitAllMatrixHeaders" },
+                .site = .{ .path = "packages/quickgroup-catalog/src/fusion_gen_main.zig", .decl = "emitAllMatrixHeaders" },
                 .name = "createDirPath",
                 .count = 1,
                 .reason = "build-time fusion header and MSL code generator tool",
                 .remover = "none: build codegen tool",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion_gen_main.zig", .decl = "emitAllMatrixHeaders" },
+                .site = .{ .path = "packages/quickgroup-catalog/src/fusion_gen_main.zig", .decl = "emitAllMatrixHeaders" },
                 .name = "writeFile",
                 .count = 2,
                 .reason = "build-time fusion header and MSL code generator tool",
                 .remover = "none: build codegen tool",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion_gen_main.zig", .decl = "emitDeviceMslBundle" },
+                .site = .{ .path = "packages/quickgroup-catalog/src/fusion_gen_main.zig", .decl = "emitDeviceMslBundle" },
                 .name = "createDirPath",
                 .count = 1,
                 .reason = "build-time fusion header and MSL code generator tool",
                 .remover = "none: build codegen tool",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion_gen_main.zig", .decl = "emitDeviceMslBundle" },
+                .site = .{ .path = "packages/quickgroup-catalog/src/fusion_gen_main.zig", .decl = "emitDeviceMslBundle" },
                 .name = "readFileAlloc",
                 .count = 1,
                 .reason = "build-time fusion header and MSL code generator tool reading --only-file subset list",
                 .remover = "none: build codegen tool",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion_gen_main.zig", .decl = "emitDeviceMslBundle" },
+                .site = .{ .path = "packages/quickgroup-catalog/src/fusion_gen_main.zig", .decl = "emitDeviceMslBundle" },
                 .name = "writeFile",
                 .count = 3,
                 .reason = "build-time fusion header and MSL code generator tool",
                 .remover = "none: build codegen tool",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion_gen_main.zig", .decl = "emitHeaderForRoot" },
+                .site = .{ .path = "packages/quickgroup-catalog/src/fusion_gen_main.zig", .decl = "emitHeaderForRoot" },
                 .name = "writeFile",
                 .count = 1,
                 .reason = "build-time fusion header and MSL code generator tool",
                 .remover = "none: build codegen tool",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion_gen_main.zig", .decl = "loadFusionKernelFiles" },
+                .site = .{ .path = "packages/quickgroup-catalog/src/fusion_gen_main.zig", .decl = "loadFusionKernelFiles" },
                 .name = "readFileAlloc",
                 .count = 1,
                 .reason = "build-time fusion header and MSL code generator tool",
                 .remover = "none: build codegen tool",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion_gen_main.zig", .decl = "main" },
+                .site = .{ .path = "packages/quickgroup-catalog/src/fusion_gen_main.zig", .decl = "main" },
                 .name = "writeFile",
                 .count = 1,
                 .reason = "build-time fusion header and MSL code generator tool",
                 .remover = "none: build codegen tool",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion/test/expect_compile_fail.zig", .decl = "compileSyntheticCppExpectFail" },
+                .site = .{ .path = "packages/quickgroup-fusion/test/expect_compile_fail.zig", .decl = "compileSyntheticCppExpectFail" },
                 .name = "writeFile",
                 .count = 1,
                 .reason = "fusion compile-fail / zero-overhead verification harness",
                 .remover = "none: test harness tool",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion/test/expect_compile_fail.zig", .decl = "emitMutatedHeaderExpectFail" },
+                .site = .{ .path = "packages/quickgroup-fusion/test/expect_compile_fail.zig", .decl = "emitMutatedHeaderExpectFail" },
                 .name = "writeFile",
                 .count = 1,
                 .reason = "fusion compile-fail / zero-overhead verification harness",
                 .remover = "none: test harness tool",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion/test/expect_compile_fail.zig", .decl = "main" },
+                .site = .{ .path = "packages/quickgroup-fusion/test/expect_compile_fail.zig", .decl = "main" },
                 .name = "createDirPath",
                 .count = 1,
                 .reason = "fusion compile-fail / zero-overhead verification harness",
                 .remover = "none: test harness tool",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion/test/expect_compile_fail.zig", .decl = "main" },
+                .site = .{ .path = "packages/quickgroup-fusion/test/expect_compile_fail.zig", .decl = "main" },
                 .name = "readFileAlloc",
                 .count = 1,
                 .reason = "fusion compile-fail / zero-overhead verification harness",
                 .remover = "none: test harness tool",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion/test/expect_compile_fail.zig", .decl = "main" },
+                .site = .{ .path = "packages/quickgroup-fusion/test/expect_compile_fail.zig", .decl = "main" },
                 .name = "writeFile",
                 .count = 3,
                 .reason = "fusion compile-fail / zero-overhead verification harness",
@@ -698,28 +698,28 @@ pub const rows = [_]Row{
                 .remover = "none: test-only helper",
             },
             .{
-                .site = .{ .path = "src/backend/cuda_api.zig", .decl = "open" },
+                .site = .{ .path = "packages/quicksilver-core/backend/cuda_api.zig", .decl = "open" },
                 .name = "dlopen",
                 .count = 1,
                 .reason = "fixed system loader name for libcuda",
                 .remover = "none: fixed system loader name",
             },
             .{
-                .site = .{ .path = "src/objc_no_env_neg_check.zig", .decl = "main" },
+                .site = .{ .path = "packages/quicksilver-core/objc_no_env_neg_check.zig", .decl = "main" },
                 .name = "createDirPath",
                 .count = 1,
                 .reason = "build-time negative compile-check tool for Objective-C env rule",
                 .remover = "none: build negative-check tool",
             },
             .{
-                .site = .{ .path = "src/objc_no_env_neg_check.zig", .decl = "main" },
+                .site = .{ .path = "packages/quicksilver-core/objc_no_env_neg_check.zig", .decl = "main" },
                 .name = "writeFile",
                 .count = 1,
                 .reason = "build-time negative compile-check tool for Objective-C env rule",
                 .remover = "none: build negative-check tool",
             },
             .{
-                .site = .{ .path = "src/objc_no_env_neg_check.zig", .decl = "runFixture" },
+                .site = .{ .path = "packages/quicksilver-core/objc_no_env_neg_check.zig", .decl = "runFixture" },
                 .name = "writeFile",
                 .count = 1,
                 .reason = "build-time negative compile-check tool for Objective-C env rule",
@@ -873,8 +873,8 @@ pub const rows = [_]Row{
         .scope = &.{""},
         .except = &.{
             .{ .path = "scripts/emit_audit_scope.zig", .names = &.{"openDir"}, .reason = root.Except.build_program },
-            .{ .path = "scripts/metal_flatten.zig", .names = &.{"openDir"}, .reason = root.Except.build_program },
-            .{ .path = "scripts/qs_aot.zig", .names = &.{ "openDir", "openFile" }, .reason = root.Except.build_program },
+            .{ .path = "packages/quickgroup-common/metal_flatten.zig", .names = &.{"openDir"}, .reason = root.Except.build_program },
+            .{ .path = "packages/quickgroup-catalog/src/qs_aot.zig", .names = &.{ "openDir", "openFile" }, .reason = root.Except.build_program },
         },
         .owners = &.{
             .{ .path = "packages/fsopen/src/fsopen.zig" },
@@ -1472,14 +1472,14 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
-                .site = .{ .path = "src/backend/registry.zig", .decl = "scanBackendDir" },
+                .site = .{ .path = "packages/quicksilver-core/backend/registry.zig", .decl = "scanBackendDir" },
                 .name = "entry",
                 .count = 1,
                 .reason = "QUICKSILVER_BACKEND_PATH leaf entry may symlink to versioned dylib (D7)",
                 .remover = "none: audited entry source (D7)",
             },
             .{
-                .site = .{ .path = "src/backend/registry.zig", .decl = "scanBackendDir" },
+                .site = .{ .path = "packages/quicksilver-core/backend/registry.zig", .decl = "scanBackendDir" },
                 .name = "typed",
                 .count = 1,
                 .reason = "env var QUICKSILVER_BACKEND_PATH directory",
@@ -1615,13 +1615,34 @@ pub const rows = [_]Row{
                 .reason = "a test runner: it takes the place of the one in std",
             },
             .{ .path = "scripts/emit_audit_scope.zig", .names = &.{"std.Io.Dir"}, .reason = root.Except.build_program },
-            .{ .path = "scripts/metal_flatten.zig", .names = &.{"std.Io.Dir"}, .reason = root.Except.build_program },
+            .{ .path = "packages/quickgroup-common/metal_flatten.zig", .names = &.{"std.Io.Dir"}, .reason = root.Except.build_program },
             .{
-                .path = "scripts/qs_aot.zig",
+                .path = "packages/quickgroup-catalog/src/qs_aot.zig",
                 .names = &.{ "std.Io.Dir", "std.Io.File", "std.c.getpid", "std.posix.Stat", "std.posix.system.fstat", "std.process.RunResult" },
                 .reason = root.Except.build_program,
             },
-            .{ .path = "src/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
+            .{ .path = "packages/mlx_stock_metal/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
+            .{ .path = "packages/quickgroup-catalog/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
+            .{ .path = "packages/quickgroup-common/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
+            .{ .path = "packages/quickgroup-elem/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
+            .{ .path = "packages/quickgroup-formats/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
+            .{ .path = "packages/quickgroup-fusion/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
+            .{ .path = "packages/quickgroup-gather/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
+            .{ .path = "packages/quickgroup-llm/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
+            .{ .path = "packages/quickgroup-llm-host/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
+            .{ .path = "packages/quickgroup-nax/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
+            .{ .path = "packages/quickgroup-nax-bf16/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
+            .{ .path = "packages/quickgroup-nax-int8/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
+            .{ .path = "packages/quickgroup-ops/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
+            .{ .path = "packages/quickgroup-ops-host/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
+            .{ .path = "packages/quickgroup-rdna-attn/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
+            .{ .path = "packages/quickgroup-rdna-drafter/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
+            .{ .path = "packages/quickgroup-rdna-matmul/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
+            .{ .path = "packages/quickgroup-rdna-moe/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
+            .{ .path = "packages/quickgroup-rdna-recurrent/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
+            .{ .path = "packages/quickgroup-rdna-sampling/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
+            .{ .path = "packages/quickmlx/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
+            .{ .path = "packages/quicksilver-core/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
             .{ .path = "tests/consumer/build.zig", .names = &.{"std.Build"}, .reason = root.Except.consumer_test },
         },
         .owners = &.{
@@ -1645,95 +1666,7 @@ pub const rows = [_]Row{
                 .remover = "none: test-only helper",
             },
             .{
-                .site = .{ .path = "packages/groups/common/build.zig", .decl = "addCliTestOptions" },
-                .name = "std.Build",
-                .count = 1,
-                .allow_type = true,
-                .reason = "Zig build script type signature",
-                .remover = "none: build.zig build graph",
-            },
-            .{
-                .site = .{ .path = "packages/groups/common/build.zig", .decl = "addCliTestOptions" },
-                .name = "std.Build.Step.Compile",
-                .count = 1,
-                .allow_type = true,
-                .reason = "Zig build script type signature",
-                .remover = "none: build.zig build graph",
-            },
-            .{
-                .site = .{ .path = "packages/groups/common/build.zig", .decl = "addCliTestOptions" },
-                .name = "std.Build.Step.Options",
-                .count = 1,
-                .allow_type = true,
-                .reason = "Zig build script type signature",
-                .remover = "none: build.zig build graph",
-            },
-            .{
-                .site = .{ .path = "packages/groups/common/build.zig", .decl = "addValidateCli" },
-                .name = "std.Build",
-                .count = 1,
-                .allow_type = true,
-                .reason = "Zig build script type signature",
-                .remover = "none: build.zig build graph",
-            },
-            .{
-                .site = .{ .path = "packages/groups/common/build.zig", .decl = "addValidateCli" },
-                .name = "std.Build.LazyPath",
-                .count = 1,
-                .allow_type = true,
-                .reason = "Zig build script type signature",
-                .remover = "none: build.zig build graph",
-            },
-            .{
-                .site = .{ .path = "packages/groups/common/build.zig", .decl = "addValidateCli" },
-                .name = "std.Build.Module",
-                .count = 2,
-                .allow_type = true,
-                .reason = "Zig build script type signature",
-                .remover = "none: build.zig build graph",
-            },
-            .{
-                .site = .{ .path = "packages/groups/common/build.zig", .decl = "addValidateCli" },
-                .name = "std.Build.Step.Compile",
-                .count = 1,
-                .allow_type = true,
-                .reason = "Zig build script type signature",
-                .remover = "none: build.zig build graph",
-            },
-            .{
-                .site = .{ .path = "packages/groups/common/build.zig", .decl = "addValidateCli" },
-                .name = "std.Build.Step.Options",
-                .count = 1,
-                .allow_type = true,
-                .reason = "Zig build script type signature",
-                .remover = "none: build.zig build graph",
-            },
-            .{
-                .site = .{ .path = "packages/groups/common/build.zig", .decl = "addValidatorOptions" },
-                .name = "std.Build",
-                .count = 1,
-                .allow_type = true,
-                .reason = "Zig build script type signature",
-                .remover = "none: build.zig build graph",
-            },
-            .{
-                .site = .{ .path = "packages/groups/common/build.zig", .decl = "addValidatorOptions" },
-                .name = "std.Build.Step.Options",
-                .count = 1,
-                .allow_type = true,
-                .reason = "Zig build script type signature",
-                .remover = "none: build.zig build graph",
-            },
-            .{
-                .site = .{ .path = "packages/groups/common/build.zig", .decl = "build" },
-                .name = "std.Build",
-                .count = 1,
-                .allow_type = true,
-                .reason = "Zig build script type signature",
-                .remover = "none: build.zig build graph",
-            },
-            .{
-                .site = .{ .path = "packages/groups/common/src/validators.zig", .decl = "compileSmokeMetallibForTest" },
+                .site = .{ .path = "packages/quickgroup-common/src/validators.zig", .decl = "compileSmokeMetallibForTest" },
                 .name = "std.testing.TmpDir",
                 .count = 1,
                 .allow_type = true,
@@ -1741,28 +1674,28 @@ pub const rows = [_]Row{
                 .remover = "none: build validator tool",
             },
             .{
-                .site = .{ .path = "packages/groups/common/src/validators.zig", .decl = "snapshotRegularFile" },
+                .site = .{ .path = "packages/quickgroup-common/src/validators.zig", .decl = "snapshotRegularFile" },
                 .name = "std.Io.Dir.cwd",
                 .count = 1,
                 .reason = "dev/build Metal toolchain validator tool outside product runtime",
                 .remover = "none: build validator tool",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion_gen_main.zig", .decl = "emitAllMatrixHeaders" },
+                .site = .{ .path = "packages/quickgroup-catalog/src/fusion_gen_main.zig", .decl = "emitAllMatrixHeaders" },
                 .name = "std.Io.Dir.cwd",
                 .count = 1,
                 .reason = "build-time fusion header and MSL code generator tool",
                 .remover = "none: build codegen tool",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion_gen_main.zig", .decl = "emitDeviceMslBundle" },
+                .site = .{ .path = "packages/quickgroup-catalog/src/fusion_gen_main.zig", .decl = "emitDeviceMslBundle" },
                 .name = "std.Io.Dir.cwd",
                 .count = 1,
                 .reason = "build-time fusion header and MSL code generator tool",
                 .remover = "none: build codegen tool",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion_gen_main.zig", .decl = "emitHeaderForRoot" },
+                .site = .{ .path = "packages/quickgroup-catalog/src/fusion_gen_main.zig", .decl = "emitHeaderForRoot" },
                 .name = "std.Io.Dir",
                 .count = 1,
                 .allow_type = true,
@@ -1770,56 +1703,56 @@ pub const rows = [_]Row{
                 .remover = "none: build codegen tool",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion_gen_main.zig", .decl = "loadFusionKernelFiles" },
+                .site = .{ .path = "packages/quickgroup-catalog/src/fusion_gen_main.zig", .decl = "loadFusionKernelFiles" },
                 .name = "std.Io.Dir.cwd",
                 .count = 1,
                 .reason = "build-time fusion header and MSL code generator tool",
                 .remover = "none: build codegen tool",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion_gen_main.zig", .decl = "main" },
+                .site = .{ .path = "packages/quickgroup-catalog/src/fusion_gen_main.zig", .decl = "main" },
                 .name = "std.Io.Dir.cwd",
                 .count = 1,
                 .reason = "build-time fusion header and MSL code generator tool",
                 .remover = "none: build codegen tool",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion/src/tree.zig", .decl = "invokeEnter" },
+                .site = .{ .path = "packages/quickgroup-fusion/src/tree.zig", .decl = "invokeEnter" },
                 .name = "@TypeOf",
                 .count = 1,
                 .reason = "comptime fusion AST visitor return-type reflection on non-Io value",
                 .remover = "none: fusion comptime visitor reflection",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion/src/tree.zig", .decl = "invokeVoid" },
+                .site = .{ .path = "packages/quickgroup-fusion/src/tree.zig", .decl = "invokeVoid" },
                 .name = "@TypeOf",
                 .count = 1,
                 .reason = "comptime fusion AST visitor return-type reflection on non-Io value",
                 .remover = "none: fusion comptime visitor reflection",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion/src/tree.zig", .decl = "slotValueAsOpt" },
+                .site = .{ .path = "packages/quickgroup-fusion/src/tree.zig", .decl = "slotValueAsOpt" },
                 .name = "@TypeOf",
                 .count = 1,
                 .reason = "comptime fusion AST slot-value type inspection on non-Io value",
                 .remover = "none: fusion comptime slot reflection",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion/test/expect_compile_fail.zig", .decl = "compileSyntheticCppExpectFail" },
+                .site = .{ .path = "packages/quickgroup-fusion/test/expect_compile_fail.zig", .decl = "compileSyntheticCppExpectFail" },
                 .name = "std.Io.Dir.cwd",
                 .count = 1,
                 .reason = "fusion compile-fail / zero-overhead verification harness",
                 .remover = "none: test harness tool",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion/test/expect_compile_fail.zig", .decl = "emitMutatedHeaderExpectFail" },
+                .site = .{ .path = "packages/quickgroup-fusion/test/expect_compile_fail.zig", .decl = "emitMutatedHeaderExpectFail" },
                 .name = "std.Io.Dir.cwd",
                 .count = 1,
                 .reason = "fusion compile-fail / zero-overhead verification harness",
                 .remover = "none: test harness tool",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion/test/expect_compile_fail.zig", .decl = "main" },
+                .site = .{ .path = "packages/quickgroup-fusion/test/expect_compile_fail.zig", .decl = "main" },
                 .name = "std.Io.Dir.cwd",
                 .count = 1,
                 .reason = "fusion compile-fail / zero-overhead verification harness",
@@ -2245,6 +2178,14 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "POSIX TTY detection for interactive terminal picker",
                 .remover = "none: terminal UI TTY check",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/build.zig", .decl = "createQpkModule" },
+                .name = "std.Build.Module.CreateOptions",
+                .count = 1,
+                .allow_type = true,
+                .reason = "Zig build script type signature",
+                .remover = "none: build.zig build graph",
             },
             .{
                 .site = .{ .path = "packages/quickpack/build.zig", .decl = "createQpkModule" },
@@ -3001,14 +2942,14 @@ pub const rows = [_]Row{
                 .remover = "none: test-only helper",
             },
             .{
-                .site = .{ .path = "src/objc_no_env_neg_check.zig", .decl = "main" },
+                .site = .{ .path = "packages/quicksilver-core/objc_no_env_neg_check.zig", .decl = "main" },
                 .name = "std.Io.Dir.cwd",
                 .count = 1,
                 .reason = "build-time negative compile-check tool for Objective-C env rule",
                 .remover = "none: build negative-check tool",
             },
             .{
-                .site = .{ .path = "src/objc_no_env_neg_check.zig", .decl = "runFixture" },
+                .site = .{ .path = "packages/quicksilver-core/objc_no_env_neg_check.zig", .decl = "runFixture" },
                 .name = "std.Io.Dir.cwd",
                 .count = 1,
                 .reason = "build-time negative compile-check tool for Objective-C env rule",
@@ -3207,28 +3148,28 @@ pub const rows = [_]Row{
                 .remover = "none: test runner top-level extern decl",
             },
             .{
-                .site = .{ .path = "src/device.zig", .decl = "darwin_qos.pthread_self" },
+                .site = .{ .path = "packages/quicksilver-core/device.zig", .decl = "darwin_qos.pthread_self" },
                 .name = "pthread_self",
                 .count = 1,
                 .reason = "records builder pthread handle for single-flight background-compile QoS promotion on macOS",
                 .remover = "none: non-filesystem Darwin libc thread identity query",
             },
             .{
-                .site = .{ .path = "src/device.zig", .decl = "darwin_qos.qos_class_self" },
+                .site = .{ .path = "packages/quicksilver-core/device.zig", .decl = "darwin_qos.qos_class_self" },
                 .name = "qos_class_self",
                 .count = 1,
                 .reason = "reads foreground waiter QoS class for single-flight background-compile promotion on macOS",
                 .remover = "none: non-filesystem Darwin libc thread QoS query",
             },
             .{
-                .site = .{ .path = "src/device.zig", .decl = "darwin_qos.pthread_override_qos_class_start_np" },
+                .site = .{ .path = "packages/quicksilver-core/device.zig", .decl = "darwin_qos.pthread_override_qos_class_start_np" },
                 .name = "pthread_override_qos_class_start_np",
                 .count = 1,
                 .reason = "temporarily boosts an in-flight background pre-warm thread when a foreground caller waits on the same key on macOS",
                 .remover = "none: non-filesystem Darwin libc thread QoS override",
             },
             .{
-                .site = .{ .path = "src/device.zig", .decl = "darwin_qos.pthread_override_qos_class_end_np" },
+                .site = .{ .path = "packages/quicksilver-core/device.zig", .decl = "darwin_qos.pthread_override_qos_class_end_np" },
                 .name = "pthread_override_qos_class_end_np",
                 .count = 1,
                 .reason = "releases temporary QoS boost once the foreground single-flight waiter wakes on macOS",
@@ -3347,7 +3288,7 @@ pub const rows = [_]Row{
                 .remover = "none: test file top-level extern decl",
             },
             .{
-                .site = .{ .path = "src/residency_hold_tests.zig", .decl = "usleep" },
+                .site = .{ .path = "packages/quicksilver-core/residency_hold_tests.zig", .decl = "usleep" },
                 .name = "usleep",
                 .count = 1,
                 .reason = "test-only extern usleep for concurrency scheduling",
@@ -3408,7 +3349,7 @@ pub const rows = [_]Row{
             .extern_gate = .{
                 .exempt_prefixes = &.{ "packages/fsopen/src/fsopen.zig", "packages/fsopen/src/tests.zig" },
                 .owner_rows = &.{
-                    .{ .path = "src/backend/metal.zig", .plg_row_id = "PLG-METAL-C", .allow_pub = true },
+                    .{ .path = "packages/quicksilver-core/backend/metal.zig", .plg_row_id = "PLG-METAL-C", .allow_pub = true },
                     .{ .path = "packages/quickdevice/src/observe.zig", .decl = "c_ffi", .prefixes = &.{"qd_"}, .allow_pub = true, .forbid_pub_container = true },
                     .{ .path = "packages/quickdevice/src/objc_pool.zig", .decl = "raw_pool", .prefixes = &.{"objc_"}, .allow_pub = false, .forbid_pub_container = true },
                     .{ .path = "packages/fsopen/src/plugin_boundary.zig", .plg_row_id = "PLG-DLOPEN", .allow_pub = false },
@@ -3587,7 +3528,7 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
         }
     }
 
-    // 2. FS-1 red fixtures: raw FS primitives caught in both `src/` and `packages/`.
+    // 2. FS-1 red fixtures: raw FS primitives caught in the core and in another package.
     var fs1 = fs1_live;
     fs1.allow = &.{};
 
@@ -3638,7 +3579,7 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
         "pub fn f(d: anytype) void { _ = d.@\"openat\"; }\n",
     };
 
-    for ([_][]const u8{ "src/rogue.zig", "packages/quickpack/src/rogue.zig" }) |tpath| {
+    for ([_][]const u8{ "packages/quicksilver-core/rogue.zig", "packages/quickpack/src/rogue.zig" }) |tpath| {
         for (bad_fs1_cases) |src| {
             try expectCleanParse(a, src);
             var r = try runFsRowFixture(a, fs1, tpath, src);
@@ -4901,14 +4842,14 @@ test "FS-N5 extern_gate & FS-N6 no_inline_asm: catches all extern/asm forms, enf
             \\
         ;
         try expectCleanParse(a, metal_extra);
-        var r = try runExternGateFixture(a, fsn5, &.{.{ .path = "src/backend/metal.zig", .src = metal_extra }}, NO_ALLOW);
+        var r = try runExternGateFixture(a, fsn5, &.{.{ .path = "packages/quicksilver-core/backend/metal.zig", .src = metal_extra }}, NO_ALLOW);
         defer r.deinit(a);
         try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
         try std.testing.expectEqualStrings("FS-N5", r.findings.items[0].row_id);
     }
     {
         const metal_empty = "pub const X = 0;\n";
-        var r = try runExternGateFixture(a, fsn5, &.{.{ .path = "src/backend/metal.zig", .src = metal_empty }}, NO_ALLOW);
+        var r = try runExternGateFixture(a, fsn5, &.{.{ .path = "packages/quicksilver-core/backend/metal.zig", .src = metal_empty }}, NO_ALLOW);
         defer r.deinit(a);
         try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
         try std.testing.expectEqualStrings("ZC-STALE", r.findings.items[0].row_id);

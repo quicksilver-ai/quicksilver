@@ -37,7 +37,7 @@ pub const rows = [_]Row{
             .{ .path = "packages/quickdevice/src/main.zig" },
             .{ .path = "packages/quickdevice/src/c_abi.zig" },
             .{ .path = "packages/quickdevice/src/root.zig" },
-            .{ .path = "src/device_facts.zig" },
+            .{ .path = "packages/quicksilver-core/device_facts.zig" },
         },
         .include_tests = false,
         .rule = .{
@@ -199,7 +199,7 @@ test "live row QD-PROBE-1 (#826 R9): only quickdevice probes (replaces QPK-2 and
         }
     };
 
-    // 1. Non-owners anywhere in src/ or packages/ are caught for every probing symbol.
+    // 1. Non-owners in the core and in any other package are caught for every probing symbol.
     {
         const bad_qpk = "pub fn detect() !void { _ = try quickdevice.probeHost(a, .{}); }\n";
         var r_qpk = try Helper.runOne(a, row_no_allow, "packages/quickpack/src/recipe.zig", bad_qpk);
@@ -207,7 +207,7 @@ test "live row QD-PROBE-1 (#826 R9): only quickdevice probes (replaces QPK-2 and
         try expectSingleFinding(&r_qpk, "QD-PROBE-1", 1, 45, "detect");
 
         const bad_rt = "pub fn detect() !void { _ = try quickdevice.probeHostDevices(a, .{}); }\n";
-        var r_rt = try Helper.runOne(a, row_no_allow, "src/backend/backend.zig", bad_rt);
+        var r_rt = try Helper.runOne(a, row_no_allow, "packages/quicksilver-core/backend/backend.zig", bad_rt);
         defer r_rt.deinit(a);
         try expectSingleFinding(&r_rt, "QD-PROBE-1", 1, 45, "detect");
 
@@ -217,12 +217,12 @@ test "live row QD-PROBE-1 (#826 R9): only quickdevice probes (replaces QPK-2 and
         try expectSingleFinding(&r_obs, "QD-PROBE-1", 1, 39, "detect");
 
         const bad_c = "pub fn detect() void { _ = qd_observe_all(null, 0, null); }\n";
-        var r_c = try Helper.runOne(a, row_no_allow, "src/backend/metal.zig", bad_c);
+        var r_c = try Helper.runOne(a, row_no_allow, "packages/quicksilver-core/backend/metal.zig", bad_c);
         defer r_c.deinit(a);
         try expectSingleFinding(&r_c, "QD-PROBE-1", 1, 28, "detect");
 
         const bad_cabi = "pub fn detect() void { _ = quickdevice.c_abi.qs_device_probe(0); }\n";
-        var r_cabi = try Helper.runOne(a, row_no_allow, "src/backend/backend.zig", bad_cabi);
+        var r_cabi = try Helper.runOne(a, row_no_allow, "packages/quicksilver-core/backend/backend.zig", bad_cabi);
         defer r_cabi.deinit(a);
         try expectSingleFinding(&r_cabi, "QD-PROBE-1", 1, 46, "detect");
 
@@ -365,8 +365,8 @@ test "live row QD-OVERLAY-1 (#366 / #826 Proof Test 9): confine project overlay 
         .{ .path = "packages/quickdevice/src/main.zig", .src = "pub fn bad() []const u8 { return \"../quickdevice.yaml\"; }\n" },
         .{ .path = "packages/quickpack/src/recipe.zig", .src = "pub fn bad() []const u8 { return \"sub/quickdevice.yaml\"; }\n" },
         .{ .path = "packages/quickserve/src/main.zig", .src = "pub fn bad() []const u8 { return \"/proj/quickdevice.yaml\"; }\n" },
-        .{ .path = "src/device.zig", .src = "pub fn bad() []const u8 { return \"QuickDevice.yaml\"; }\n" },
-        .{ .path = "src/device.zig", .src = "pub fn bad() []const u8 { return \"sub/QuickDevice.YAML\"; }\n" },
+        .{ .path = "packages/quicksilver-core/device.zig", .src = "pub fn bad() []const u8 { return \"QuickDevice.yaml\"; }\n" },
+        .{ .path = "packages/quicksilver-core/device.zig", .src = "pub fn bad() []const u8 { return \"sub/QuickDevice.YAML\"; }\n" },
     };
     for (bad_cases) |tc| {
         var r_bad = try zc.checkSource(a, tc.path, tc.src, &single, NO_ALLOW);

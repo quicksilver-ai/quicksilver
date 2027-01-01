@@ -66,7 +66,7 @@ rdna4_hsa (plugin): UnsupportedOperation
 
 This is the output on a Mac. `UnsupportedOperation` means that the backend cannot open a GPU on this computer.
 
-From C, use `qs_backend_load`, `qs_backend_discover`, `qs_backend_is_loaded` and `qs_backend_name` in [include/quicksilver_backend.h](../../include/quicksilver_backend.h).
+From C, use `qs_backend_load`, `qs_backend_discover`, `qs_backend_is_loaded` and `qs_backend_name` in [packages/quicksilver-core/include/quicksilver_backend.h](../quicksilver-core/include/quicksilver_backend.h).
 
 ## How a plugin is found
 

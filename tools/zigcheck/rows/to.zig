@@ -12,17 +12,17 @@ pub const rows = [_]Row{
         .added_by = "#856",
         .scope = &.{
             "gpu_tests.zig",
-            "src/gpu_tests/",
+            "packages/quicksilver-core/gpu_tests/",
             "packages/quickmlx/test/gpu/",
-            "packages/groups/common/test/gpu/",
-            "packages/groups/elem/test/gpu/",
-            "packages/groups/formats/test/gpu/",
-            "packages/groups/fusion/test/gpu/",
-            "packages/groups/llm/test/gpu/",
-            "packages/groups/nax/test/gpu/",
-            "packages/groups/nax_bf16/test/gpu/",
-            "packages/groups/nax_int8/test/gpu/",
-            "packages/groups/ops/test/gpu/",
+            "packages/quickgroup-common/test/gpu/",
+            "packages/quickgroup-elem/test/gpu/",
+            "packages/quickgroup-formats/test/gpu/",
+            "packages/quickgroup-fusion/test/gpu/",
+            "packages/quickgroup-llm/test/gpu/",
+            "packages/quickgroup-nax/test/gpu/",
+            "packages/quickgroup-nax-bf16/test/gpu/",
+            "packages/quickgroup-nax-int8/test/gpu/",
+            "packages/quickgroup-ops/test/gpu/",
             "packages/quickgroup-catalog/test/gpu/",
             "packages/quickllm/test/gpu/",
             "packages/qs_test_support/src/gpu_common.zig",
@@ -31,7 +31,7 @@ pub const rows = [_]Row{
         .owners = &.{
             .{ .path = "packages/qs_test_support/src/test_operands.zig" },
             // Permitted owner for raw buffer/pool/residency/mmap/refcount lifecycle tests.
-            .{ .path = "src/gpu_tests/residency.zig" },
+            .{ .path = "packages/quicksilver-core/gpu_tests/residency.zig" },
             .{ .path = "packages/quickmlx/test/gpu/residency.zig" },
         },
         .allow = &.{
@@ -196,24 +196,24 @@ test "live row TO-1: bans raw operand constructors, aliases, and ad-hoc RNGs in 
     const to_rows = [_]zc.Row{to};
 
     const bad_cases = [_]struct { path: []const u8, name: []const u8, src: []const u8 }{
-        .{ .path = "src/gpu_tests/sample.zig", .name = "allocTensor", .src = "test \"k\" { _ = arena.allocTensor(); }\n" },
-        .{ .path = "src/gpu_tests/sample.zig", .name = "initContiguous", .src = "test \"k\" { _ = Tensor.initContiguous(); }\n" },
-        .{ .path = "src/gpu_tests/sample.zig", .name = "allocBuffer", .src = "test \"k\" { _ = ctx.allocBuffer(16); }\n" },
-        .{ .path = "src/gpu_tests/sample.zig", .name = "createArena", .src = "test \"k\" { _ = ctx.createArena(16); }\n" },
-        .{ .path = "src/gpu_tests/sample.zig", .name = "lcgNext", .src = "test \"k\" { _ = lcgNext(&s); }\n" },
-        .{ .path = "src/gpu_tests/sample.zig", .name = "randUniform", .src = "test \"k\" { _ = randUniform(&s); }\n" },
-        .{ .path = "src/gpu_tests/sample.zig", .name = "DefaultPrng", .src = "test \"k\" { _ = std.Random.DefaultPrng.init(1); }\n" },
+        .{ .path = "packages/quicksilver-core/gpu_tests/sample.zig", .name = "allocTensor", .src = "test \"k\" { _ = arena.allocTensor(); }\n" },
+        .{ .path = "packages/quicksilver-core/gpu_tests/sample.zig", .name = "initContiguous", .src = "test \"k\" { _ = Tensor.initContiguous(); }\n" },
+        .{ .path = "packages/quicksilver-core/gpu_tests/sample.zig", .name = "allocBuffer", .src = "test \"k\" { _ = ctx.allocBuffer(16); }\n" },
+        .{ .path = "packages/quicksilver-core/gpu_tests/sample.zig", .name = "createArena", .src = "test \"k\" { _ = ctx.createArena(16); }\n" },
+        .{ .path = "packages/quicksilver-core/gpu_tests/sample.zig", .name = "lcgNext", .src = "test \"k\" { _ = lcgNext(&s); }\n" },
+        .{ .path = "packages/quicksilver-core/gpu_tests/sample.zig", .name = "randUniform", .src = "test \"k\" { _ = randUniform(&s); }\n" },
+        .{ .path = "packages/quicksilver-core/gpu_tests/sample.zig", .name = "DefaultPrng", .src = "test \"k\" { _ = std.Random.DefaultPrng.init(1); }\n" },
         .{ .path = "packages/quickllm/test/gpu/runtime.zig", .name = "mlx_array_new_data", .src = "test \"unallowlisted new runtime test\" { _ = m.mlx_array_new_data(); }\n" },
-        .{ .path = "src/gpu_tests/sample.zig", .name = "mlx_array_new_data_managed", .src = "test \"k\" { _ = m.mlx_array_new_data_managed(); }\n" },
-        .{ .path = "src/gpu_tests/sample.zig", .name = "mlx_array_new_data_managed_payload", .src = "test \"k\" { _ = m.mlx_array_new_data_managed_payload(); }\n" },
-        .{ .path = "src/gpu_tests/sample.zig", .name = "mlx_array_new_float", .src = "test \"k\" { _ = m.mlx_array_new_float(1.0); }\n" },
-        .{ .path = "packages/groups/ops/test/gpu/sdpa.zig", .name = "mlx_array_new_float32", .src = "test \"k\" { _ = m.mlx_array_new_float32(1.0); }\n" },
+        .{ .path = "packages/quicksilver-core/gpu_tests/sample.zig", .name = "mlx_array_new_data_managed", .src = "test \"k\" { _ = m.mlx_array_new_data_managed(); }\n" },
+        .{ .path = "packages/quicksilver-core/gpu_tests/sample.zig", .name = "mlx_array_new_data_managed_payload", .src = "test \"k\" { _ = m.mlx_array_new_data_managed_payload(); }\n" },
+        .{ .path = "packages/quicksilver-core/gpu_tests/sample.zig", .name = "mlx_array_new_float", .src = "test \"k\" { _ = m.mlx_array_new_float(1.0); }\n" },
+        .{ .path = "packages/quickgroup-ops/test/gpu/sdpa.zig", .name = "mlx_array_new_float32", .src = "test \"k\" { _ = m.mlx_array_new_float32(1.0); }\n" },
         .{ .path = "packages/quickmlx/test/metal_plugin_e2e_test.zig", .name = "mlx_array_new_int", .src = "test \"k\" { _ = m.mlx_array_new_int(1); }\n" },
         .{ .path = "packages/quickmlx/test/gpu/mlx_compat.zig", .name = "mlx_array_new_bool", .src = "test \"k\" { _ = m.mlx_array_new_bool(true); }\n" },
-        .{ .path = "src/gpu_tests/sample.zig", .name = "mlx_array_set_data", .src = "test \"k\" { _ = m.mlx_array_set_data(); }\n" },
-        .{ .path = "src/gpu_tests/sample.zig", .name = "mlx_array_set_float", .src = "test \"k\" { _ = m.mlx_array_set_float(); }\n" },
-        .{ .path = "src/gpu_tests/sample.zig", .name = "mlx_array_set_float32", .src = "test \"k\" { _ = m.mlx_array_set_float32(); }\n" },
-        .{ .path = "src/gpu_tests/sample.zig", .name = "mlx_array_set_int", .src = "test \"k\" { _ = m.mlx_array_set_int(); }\n" },
+        .{ .path = "packages/quicksilver-core/gpu_tests/sample.zig", .name = "mlx_array_set_data", .src = "test \"k\" { _ = m.mlx_array_set_data(); }\n" },
+        .{ .path = "packages/quicksilver-core/gpu_tests/sample.zig", .name = "mlx_array_set_float", .src = "test \"k\" { _ = m.mlx_array_set_float(); }\n" },
+        .{ .path = "packages/quicksilver-core/gpu_tests/sample.zig", .name = "mlx_array_set_float32", .src = "test \"k\" { _ = m.mlx_array_set_float32(); }\n" },
+        .{ .path = "packages/quicksilver-core/gpu_tests/sample.zig", .name = "mlx_array_set_int", .src = "test \"k\" { _ = m.mlx_array_set_int(); }\n" },
         .{ .path = "gpu_tests.zig", .name = "mlx_array_set_bool", .src = "test \"k\" { _ = m.mlx_array_set_bool(); }\n" },
     };
     try std.testing.expectEqual(to.rule.names_only_in_owners.names.len, bad_cases.len);
@@ -232,8 +232,8 @@ test "live row TO-1: bans raw operand constructors, aliases, and ad-hoc RNGs in 
     // Passing controls: owners (test_operands, residency) and explicitly unbanned ops.
     const ok_cases = [_]struct { path: []const u8, src: []const u8 }{
         .{ .path = "packages/qs_test_support/src/test_operands.zig", .src = "pub fn f() void { _ = ctx.allocBuffer(16); _ = m.mlx_array_new_data(); _ = m.mlx_array_new_float32(1.0); }\n" },
-        .{ .path = "src/gpu_tests/residency.zig", .src = "test \"r\" { _ = ctx.allocBuffer(16); _ = ctx.createArena(64); _ = m.mlx_array_new_data_managed_payload(); }\n" },
-        .{ .path = "src/gpu_tests/sample.zig", .src = "test \"ok\" { _ = mlx.asTensor(x); _ = m.mlx_full(); _ = m.mlx_ones(); _ = m.mlx_zeros(); _ = case.mlxInput(); _ = case.mlxScalar(); _ = test_operands.Rng.init(1); }\n" },
+        .{ .path = "packages/quicksilver-core/gpu_tests/residency.zig", .src = "test \"r\" { _ = ctx.allocBuffer(16); _ = ctx.createArena(64); _ = m.mlx_array_new_data_managed_payload(); }\n" },
+        .{ .path = "packages/quicksilver-core/gpu_tests/sample.zig", .src = "test \"ok\" { _ = mlx.asTensor(x); _ = m.mlx_full(); _ = m.mlx_ones(); _ = m.mlx_zeros(); _ = case.mlxInput(); _ = case.mlxScalar(); _ = test_operands.Rng.init(1); }\n" },
     };
     for (ok_cases) |oc| {
         var state = try zc.rules.RunState.init(a, &to_rows, NO_ALLOW);

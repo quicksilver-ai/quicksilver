@@ -11,17 +11,17 @@ TMP_DIR="$(mktemp -d /tmp/qs-wave1b-hsa.XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 ASM_FILES=(
-  "$REPO_ROOT/packages/groups/rdna_recurrent/kernels/gfx1151/pf_gdn_scan_h.s"
-  "$REPO_ROOT/packages/groups/rdna_recurrent/kernels/gfx1151/pf_conv_c.s"
-  "$REPO_ROOT/packages/groups/rdna_recurrent/kernels/gfx1151/pf_hc_cn.s"
-  "$REPO_ROOT/packages/groups/rdna_recurrent/kernels/gfx1151/pf_hc_silu.s"
-  "$REPO_ROOT/packages/groups/rdna_recurrent/kernels/gfx1151/pf_misc_ple_gate.s"
-  "$REPO_ROOT/packages/groups/rdna_recurrent/kernels/gfx1151/pf_misc_ple_conv.s"
-  "$REPO_ROOT/packages/groups/rdna_recurrent/kernels/gfx1151/pf_misc_rowdot.s"
-  "$REPO_ROOT/packages/groups/rdna_recurrent/kernels/gfx1151/pf_misc_rowcopy.s"
-  "$REPO_ROOT/packages/groups/rdna_attn/kernels/gfx1151/pf_qsa_fattn_kv16.s"
-  "$REPO_ROOT/packages/groups/rdna_attn/kernels/gfx1151/qsa_qk_rope_kv16.s"
-  "$REPO_ROOT/packages/groups/rdna_attn/kernels/gfx1151/qsa_attn_kv16.s"
+  "$REPO_ROOT/packages/quickgroup-rdna-recurrent/kernels/gfx1151/pf_gdn_scan_h.s"
+  "$REPO_ROOT/packages/quickgroup-rdna-recurrent/kernels/gfx1151/pf_conv_c.s"
+  "$REPO_ROOT/packages/quickgroup-rdna-recurrent/kernels/gfx1151/pf_hc_cn.s"
+  "$REPO_ROOT/packages/quickgroup-rdna-recurrent/kernels/gfx1151/pf_hc_silu.s"
+  "$REPO_ROOT/packages/quickgroup-rdna-recurrent/kernels/gfx1151/pf_misc_ple_gate.s"
+  "$REPO_ROOT/packages/quickgroup-rdna-recurrent/kernels/gfx1151/pf_misc_ple_conv.s"
+  "$REPO_ROOT/packages/quickgroup-rdna-recurrent/kernels/gfx1151/pf_misc_rowdot.s"
+  "$REPO_ROOT/packages/quickgroup-rdna-recurrent/kernels/gfx1151/pf_misc_rowcopy.s"
+  "$REPO_ROOT/packages/quickgroup-rdna-attn/kernels/gfx1151/pf_qsa_fattn_kv16.s"
+  "$REPO_ROOT/packages/quickgroup-rdna-attn/kernels/gfx1151/qsa_qk_rope_kv16.s"
+  "$REPO_ROOT/packages/quickgroup-rdna-attn/kernels/gfx1151/qsa_attn_kv16.s"
 )
 
 OBJS=()

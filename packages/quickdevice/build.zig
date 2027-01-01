@@ -38,7 +38,8 @@ pub fn collectTrackedDirFiles(
 ) []const []const u8 {
     const clean_sub = std.mem.trimEnd(u8, sub_path, "/");
     const open_sub = if (clean_sub.len == 0) "." else clean_sub;
-    var dir = b.root.root_dir.handle.openDir(b.graph.io, open_sub, .{ .iterate = true }) catch |err| switch (err) {
+    const opened = b.root.join(b.allocator, open_sub) catch @panic("OOM");
+    var dir = opened.root_dir.handle.openDir(b.graph.io, opened.subPathOrDot(), .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => if (opts.allow_missing) {
             b.graph.poisonCache();
             return &.{};
@@ -142,7 +143,7 @@ pub fn addBuiltinRecipesModule(
 }
 
 /// Single authoritative Objective-C compile flags shared across `.m` translation units
-/// outside `qd_observe.m` (notably root `src/c/qs_metal.m`). Forces inclusion of
+/// outside `qd_observe.m` (notably root `packages/quicksilver-core/c/qs_metal.m`). Forces inclusion of
 /// `qs_no_env.h` (no direct env reads) and `qs_no_observe.h` (no direct capability observation).
 pub const OBJC_BASE_FLAGS = [_][]const u8{
     "-O2",

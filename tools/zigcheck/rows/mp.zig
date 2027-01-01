@@ -10,7 +10,7 @@ pub const rows = [_]Row{
         .added_by = "residency-rev3.0",
         .scope = &.{""},
         .owners = &.{
-            .{ .path = "src/pool.zig" },
+            .{ .path = "packages/quicksilver-core/pool.zig" },
             .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "acquireOutput" },
             .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "NativeGraph.replayIntoOpenStream" },
         },
@@ -28,9 +28,9 @@ pub const rows = [_]Row{
         .added_by = "residency-rev3.0",
         .scope = &.{""},
         .owners = &.{
-            .{ .path = "src/lifecycle/hold.zig" },
-            .{ .path = "src/encoder.zig", .decl = "CommandBuffer.beginTimelineWithHoldContext" },
-            .{ .path = "src/encoder.zig", .decl = "CommandBuffer.beginWithHoldContextImpl" },
+            .{ .path = "packages/quicksilver-core/lifecycle/hold.zig" },
+            .{ .path = "packages/quicksilver-core/encoder.zig", .decl = "CommandBuffer.beginTimelineWithHoldContext" },
+            .{ .path = "packages/quicksilver-core/encoder.zig", .decl = "CommandBuffer.beginWithHoldContextImpl" },
             .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "ActiveStream.openEagerLocked" },
         },
         .include_tests = false,
@@ -72,7 +72,7 @@ test "MP-1 and MP-2 enforce single-caller timeline acquire and timeline CB begin
         defer st.deinit(a);
         var r: zc.Report = .{};
         defer r.deinit(a);
-        try zc.rules.checkBytes(a, "src/pool.zig", "pub const ok = 1;\n", &mp1, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/pool.zig", "pub const ok = 1;\n", &mp1, NO_ALLOW, &st, &r);
         try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", ok_src, &mp1, NO_ALLOW, &st, &r);
         try st.finalize(a, &mp1, NO_ALLOW, &r);
         try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
@@ -89,7 +89,7 @@ test "MP-1 and MP-2 enforce single-caller timeline acquire and timeline CB begin
         defer st.deinit(a);
         var r: zc.Report = .{};
         defer r.deinit(a);
-        try zc.rules.checkBytes(a, "src/pool.zig", "pub const ok = 1;\n", &mp1, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/pool.zig", "pub const ok = 1;\n", &mp1, NO_ALLOW, &st, &r);
         try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", bad_src, &mp1, NO_ALLOW, &st, &r);
         try st.finalize(a, &mp1, NO_ALLOW, &r);
         try expectSingleFinding(&r, "MP-1", 4, 37, "allocOutputBox");
@@ -114,8 +114,8 @@ test "MP-1 and MP-2 enforce single-caller timeline acquire and timeline CB begin
         defer st.deinit(a);
         var r: zc.Report = .{};
         defer r.deinit(a);
-        try zc.rules.checkBytes(a, "src/lifecycle/hold.zig", "pub const ok = 1;\n", &mp2, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/encoder.zig", enc_stub, &mp2, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/lifecycle/hold.zig", "pub const ok = 1;\n", &mp2, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/encoder.zig", enc_stub, &mp2, NO_ALLOW, &st, &r);
         try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", ok_src, &mp2, NO_ALLOW, &st, &r);
         try st.finalize(a, &mp2, NO_ALLOW, &r);
         try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
@@ -132,8 +132,8 @@ test "MP-1 and MP-2 enforce single-caller timeline acquire and timeline CB begin
         defer st.deinit(a);
         var r: zc.Report = .{};
         defer r.deinit(a);
-        try zc.rules.checkBytes(a, "src/lifecycle/hold.zig", "pub const ok = 1;\n", &mp2, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/encoder.zig", enc_stub, &mp2, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/lifecycle/hold.zig", "pub const ok = 1;\n", &mp2, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/encoder.zig", enc_stub, &mp2, NO_ALLOW, &st, &r);
         try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", bad_src, &mp2, NO_ALLOW, &st, &r);
         try st.finalize(a, &mp2, NO_ALLOW, &r);
         try expectSingleFinding(&r, "MP-2", 3, 54, "ActiveStream.openExternalLocked");
@@ -151,8 +151,8 @@ test "MP-1 and MP-2 enforce single-caller timeline acquire and timeline CB begin
         defer st.deinit(a);
         var r: zc.Report = .{};
         defer r.deinit(a);
-        try zc.rules.checkBytes(a, "src/lifecycle/hold.zig", "pub const ok = 1;\n", &mp2, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/encoder.zig", enc_stub, &mp2, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/lifecycle/hold.zig", "pub const ok = 1;\n", &mp2, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/encoder.zig", enc_stub, &mp2, NO_ALLOW, &st, &r);
         try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", mlx_stub, &mp2, NO_ALLOW, &st, &r);
         try zc.rules.checkBytes(a, "packages/quickllm/src/llm.zig", bad_field_src, &mp2, NO_ALLOW, &st, &r);
         try st.finalize(a, &mp2, NO_ALLOW, &r);

@@ -27,7 +27,7 @@ pub const DEFAULT_GITHUB_API_BASE: []const u8 = "https://api.github.com";
 pub const MAX_RELEASE_PAGES: usize = 50;
 
 /// Host compile-time ABI constants matched against `release.json` prebuilt `abi` fields (#1641).
-/// Must stay identical to `QS_BACKEND_ABI_VERSION` (`include/quicksilver_backend.h`),
+/// Must stay identical to `QS_BACKEND_ABI_VERSION` (`packages/quicksilver-core/include/quicksilver_backend.h`),
 /// `QS_ENGINE_ABI_VERSION` (`packages/quickengine/include/quickengine.h`), and
 /// `QS_MODEL_ABI_VERSION` (`packages/quickengine/include/quickengine.h`).
 pub const HOST_BACKEND_ABI: u32 = 8;
@@ -3010,7 +3010,7 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
         try std.testing.expect(!source_only.hasReadyBuilt());
     }
     {
-        var c1= (try meta.selectArchiveForHost(a, mac_host, false)).?;
+        var c1 = (try meta.selectArchiveForHost(a, mac_host, false)).?;
         defer c1.deinit(a);
         try std.testing.expectEqualStrings("demo-0.1.0-darwin-arm64.tar.gz", c1.asset.name);
         try std.testing.expectEqualStrings("ready-built for darwin-arm64", c1.selection_note);

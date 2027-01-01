@@ -1,8 +1,8 @@
 # quickgroup-ops-host
 
-This package holds the Zig code that runs the general GPU operations: matrix multiply, attention, norms, copies, sorting and more. The kernels themselves are in the groups [ops](../groups/ops/README.md) and [nax](../groups/nax/README.md).
+This package holds the Zig code that runs the general GPU operations: matrix multiply, attention, norms, copies, sorting and more. The kernels themselves are in the groups [ops](../quickgroup-ops/README.md) and [nax](../quickgroup-nax/README.md).
 
-The code is apart from the kernels because it needs the [catalog](../quickgroup-catalog/README.md), and the catalog needs the kernels.
+The code is apart from the kernels because it needs the [catalog](../quickgroup-catalog/README.md), and the catalog needs the kernels. It also needs [op_contract](../op_contract/README.md), [qsenv](../qsenv/README.md) and the Quicksilver runtime, and takes them from the catalog.
 
 ## When to use it
 
@@ -19,7 +19,7 @@ Use it when you write a model in Zig and want one operation at a time. Import th
 
 ## Install with qpk
 
-`qpk` does not install this package on its own: it is an internal part of this repository. Use a copy of the repository.
+Add `quickgroup-ops-host` to your `qpk` project as the [package overview](../README.md#name-a-package-in-quickpackyaml) shows. `qpk` also installs the packages that it needs.
 
 ## Limits
 
@@ -27,4 +27,4 @@ On CUDA and AMD, the operations return `UnsupportedOperation`. `rmsNorm` has a C
 
 ## Test
 
-Run `zig build quickgroup-ops-host-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test` runs the operations.
+Run `zig build test -Dprecompile-metal=false` in this folder. It needs no GPU. In the repository root, `zig build gpu-test` runs the operations.

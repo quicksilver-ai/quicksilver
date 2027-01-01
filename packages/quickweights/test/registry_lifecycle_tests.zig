@@ -86,7 +86,7 @@ fn compileSharedCExtra(
 
     var cmd_args: std.ArrayList([]const u8) = .empty;
     defer cmd_args.deinit(allocator);
-    try cmd_args.appendSlice(allocator, &.{ "cc", "-shared", "-fPIC", "-O2", "-pthread", "-Iinclude", src_path });
+    try cmd_args.appendSlice(allocator, &.{ "cc", "-shared", "-fPIC", "-O2", "-pthread", "-Iinclude", "-Ipackages/quicksilver-core/include", src_path });
     try cmd_args.appendSlice(allocator, extra_args);
     try cmd_args.appendSlice(allocator, &.{ "-o", out_path });
 

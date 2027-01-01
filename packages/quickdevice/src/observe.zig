@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Single-owner hardware observation module (`qd_observe`).
 //!
-//! Imported by both `quickdevice` and the Quicksilver runtime (`src/backend/metal.zig`).
+//! Imported by both `quickdevice` and the Quicksilver runtime (`packages/quicksilver-core/backend/metal.zig`).
 //! Neither consumer compiles `qd_observe.m` directly, so one static link never gets
 //! duplicate `_qd_observe` definitions, and layout parity with `src/c/qd_observe.h` is
 //! pinned once at comptime here.

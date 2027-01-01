@@ -31,6 +31,8 @@ The suffix is the first 12 bytes of the slot key in hex, so it identifies the sl
 
 A slot that a project root requests owns the plain name when no other slot holds it. Otherwise the lock's holder keeps it: the slot that has the plain name in the current lock (`GraphResolver.slot` in [fetcher.zig](../packages/quickpack/src/fetcher.zig)). Any other version takes a suffixed name. An unfiltered `qpk update` ignores the old holder, so the first slot that the graph walk reaches takes the plain name.
 
+A project cannot have two versions of a package that one of its users takes as a neighbour. Such a user names the folder in its `build.zig.zon` or `build.zig`, for example `../shared`, and only one version can lie there. qpk then stops with `DependencyVersionConflict`, shows who requires what, and changes nothing. If a newer version fits all of them, `qpk update` takes it. This also holds for an install from a lock that an older qpk wrote. Two versions stay possible if each of their users comes from another repository than the shared package and is built by qpk, or is installed ready-built: a build gets a folder of its own with the right version beside the package (`requireOneVersionBesideUsers` in [fetcher.zig](../packages/quickpack/src/fetcher.zig)).
+
 qpk refuses two dependencies of one kind whose names differ only in upper and lower case, such as `Table` and `table`. On many disks, the macOS default among them, both slots would be one folder. The message names both and the packages that request them.
 
 ## How qpk picks a version

@@ -16,46 +16,46 @@ pub const rows = [_]Row{
         .scope = &.{""},
         .except = &.{
             .{ .path = "packages/qsenv/src/qsenv.zig", .names = &.{"math_order"}, .reason = "it parses the variable" },
-            .{ .path = "packages/groups/fusion_gen_main.zig", .names = &.{"math_order"}, .reason = graph_order },
+            .{ .path = "packages/quickgroup-catalog/src/fusion_gen_main.zig", .names = &.{"math_order"}, .reason = graph_order },
             .{ .path = "tools/fusion_zero_overhead_check.zig", .names = &.{"math_order"}, .reason = graph_order },
-            .{ .path = "packages/groups/fusion/src/gen_table.zig", .names = &.{"math_order"}, .reason = graph_order },
-            .{ .path = "packages/groups/fusion/src/graphs.zig", .names = &.{"math_order"}, .reason = graph_order },
-            .{ .path = "packages/groups/fusion/src/mlx_compiled_graphs.zig", .names = &.{"math_order"}, .reason = graph_order },
-            .{ .path = "packages/groups/fusion/src/mlx_graphs.zig", .names = &.{"math_order"}, .reason = graph_order },
-            .{ .path = "packages/groups/fusion/src/tree.zig", .names = &.{"math_order"}, .reason = graph_order },
+            .{ .path = "packages/quickgroup-fusion/src/gen_table.zig", .names = &.{"math_order"}, .reason = graph_order },
+            .{ .path = "packages/quickgroup-fusion/src/graphs.zig", .names = &.{"math_order"}, .reason = graph_order },
+            .{ .path = "packages/quickgroup-fusion/src/mlx_compiled_graphs.zig", .names = &.{"math_order"}, .reason = graph_order },
+            .{ .path = "packages/quickgroup-fusion/src/mlx_graphs.zig", .names = &.{"math_order"}, .reason = graph_order },
+            .{ .path = "packages/quickgroup-fusion/src/tree.zig", .names = &.{"math_order"}, .reason = graph_order },
         },
         .owners = &.{
-            .{ .path = "src/types.zig" },
-            .{ .path = "src/config.zig" },
-            .{ .path = "src/device.zig", .decl = "Device.defaultOrder" },
+            .{ .path = "packages/quicksilver-core/types.zig" },
+            .{ .path = "packages/quicksilver-core/config.zig" },
+            .{ .path = "packages/quicksilver-core/device.zig", .decl = "Device.defaultOrder" },
             .{ .path = "packages/quickllm/src/llm.zig", .decl = "Step.begin" },
             .{ .path = "packages/quickllm/src/llm.zig", .decl = "Step.beginWithWait" },
             .{ .path = "packages/quickllm/src/llm.zig", .decl = "Step.beginCapture" },
         },
         .allow = &.{
             .{
-                .site = .{ .path = "src/root.zig" },
+                .site = .{ .path = "packages/quicksilver-core/root.zig" },
                 .name = "defaultOrder",
                 .count = 2,
                 .reason = "public Zig API re-export of types.defaultOrder",
                 .remover = "none: public API",
             },
             .{
-                .site = .{ .path = "src/root.zig" },
+                .site = .{ .path = "packages/quicksilver-core/root.zig" },
                 .name = "setMathOrder",
                 .count = 2,
                 .reason = "public Zig API re-export of types.setMathOrder",
                 .remover = "none: public API",
             },
             .{
-                .site = .{ .path = "src/c_abi.zig", .decl = "implSetMathOrder" },
+                .site = .{ .path = "packages/quicksilver-core/c_abi.zig", .decl = "implSetMathOrder" },
                 .name = "setMathOrder",
                 .count = 2,
                 .reason = "qs_ext_set_math_order, the C knob for the native default",
                 .remover = "none: public C API",
             },
             .{
-                .site = .{ .path = "src/c_abi.zig", .decl = "implGetMathOrder" },
+                .site = .{ .path = "packages/quicksilver-core/c_abi.zig", .decl = "implGetMathOrder" },
                 .name = "defaultOrder",
                 .count = 1,
                 .reason = "qs_ext_get_math_order reports the native default",
@@ -110,14 +110,14 @@ pub const rows = [_]Row{
         .rule = .{ .no_literal_launch_size = .{ .forbidden_value = 1024 } },
     },
     // #520 MM-3: math-mode compiler flags and preprocessor macros belong exclusively to
-    // `src/backend/math_mode.zig` (scripts and standalone packages consume the byte-checked
-    // `packages/groups/common/math-mode-args.tsv` table).
+    // `packages/quicksilver-core/backend/math_mode.zig` (scripts and standalone packages consume the byte-checked
+    // `packages/quickgroup-common/math-mode-args.tsv` table).
     .{
         .id = "MM-3",
         .added_by = "math-mode-mm3",
         .scope = &.{""},
         .owners = &.{
-            .{ .path = "src/backend/math_mode.zig" },
+            .{ .path = "packages/quicksilver-core/backend/math_mode.zig" },
             .{ .path = "tools/zigcheck/rows/mo.zig", .decl = "rows" },
         },
         .allow = &.{},
@@ -264,7 +264,7 @@ test "live rows MO-1 and MO-2 (#562): ops and mlx_* cannot read the default orde
     }
 }
 
-test "live row MM-3 (#520): math-mode compiler flag literals are confined to src/backend/math_mode.zig" {
+test "live row MM-3 (#520): math-mode compiler flag literals are confined to packages/quicksilver-core/backend/math_mode.zig" {
     const std = @import("std");
     const zc = @import("../root.zig");
     const th = @import("../tests.zig");
@@ -294,7 +294,7 @@ test "live row MM-3 (#520): math-mode compiler flag literals are confined to src
         "pub const f = \"-DQS_FAST_MATH=1\";\n",
         "pub const f = \"-DQS_FP_CONTRACT_ON=1\";\n",
     };
-    for ([_][]const u8{ "build.zig", "scripts/qs_aot.zig", "packages/groups/common/src/validators.zig", "src/backend/metal.zig" }) |path| {
+    for ([_][]const u8{ "build.zig", "packages/quickgroup-catalog/src/qs_aot.zig", "packages/quickgroup-common/src/validators.zig", "packages/quicksilver-core/backend/metal.zig" }) |path| {
         for (bad_flags) |src| {
             try expectCleanParse(a, src);
             var rep = try zc.checkSource(a, path, src, &single, NO_ALLOW);
@@ -303,14 +303,14 @@ test "live row MM-3 (#520): math-mode compiler flag literals are confined to src
         }
     }
 
-    // Owner `src/backend/math_mode.zig` is permitted; test blocks outside owner are exempt.
+    // Owner `packages/quicksilver-core/backend/math_mode.zig` is permitted; test blocks outside owner are exempt.
     {
         const owner_src = "pub const f = \"-fmetal-math-mode=safe\";\n";
         var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
         defer st.deinit(a);
         var rep: zc.Report = .{};
         defer rep.deinit(a);
-        try zc.rules.checkBytes(a, "src/backend/math_mode.zig", owner_src, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/backend/math_mode.zig", owner_src, &single, NO_ALLOW, &st, &rep);
         try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
     }
     {
@@ -319,7 +319,7 @@ test "live row MM-3 (#520): math-mode compiler flag literals are confined to src
         defer st.deinit(a);
         var rep: zc.Report = .{};
         defer rep.deinit(a);
-        try zc.rules.checkBytes(a, "src/tests.zig", test_src, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/tests.zig", test_src, &single, NO_ALLOW, &st, &rep);
         try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
     }
 }
