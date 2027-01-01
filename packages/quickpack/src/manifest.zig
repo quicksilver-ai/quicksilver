@@ -1042,6 +1042,7 @@ pub fn resolveDepEntrypointPtrWithSource(
 ///   each `BuildSpec` for `target_os`. Without an entrypoint and a `build:` of the consumer, a package
 ///   that brings commands (`bin:`) is built with its `scripts.build` (#2380). It never runs another
 ///   script, the `scripts.build` of a package without commands, or an implicit `build.zig`.
+///   A dependency with `source_only` wants the files as they are, so only its own `build:` counts.
 /// - `.local`: `entrypoints.<ep>.build` -> `entrypoints.default.build` -> `scripts.build` ->
 ///   implicit `["zig", "build"]` when `has_build_zig` is true.
 pub fn resolveBuildCommand(input: BuildResolveInput) ?BuildCommandView {
@@ -1051,9 +1052,11 @@ pub fn resolveBuildCommand(input: BuildResolveInput) ?BuildCommandView {
                 if (dep.build_cmd) |*bc| bc.resolveForOs(input.target_os) else null
             else
                 null;
-            const resolved = resolveDepEntrypointPtrWithSource(input.dep, input.pkg, input.endpoint) orelse {
+            const only_source = if (input.dep) |dep| dep.source_only else false;
+            const pkg_opt = if (only_source) null else input.pkg;
+            const resolved = resolveDepEntrypointPtrWithSource(input.dep, pkg_opt, input.endpoint) orelse {
                 if (dep_cmd != null) return dep_cmd;
-                const pkg = input.pkg orelse return null;
+                const pkg = pkg_opt orelse return null;
                 if (pkg.bin.count() == 0 or pkg.entrypoints.count() > 0) return null;
                 return if (pkg.build_script) |*bs| bs.resolveForOs(input.target_os) else null;
             };

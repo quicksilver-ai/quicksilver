@@ -643,6 +643,7 @@ class Monorepo:
         name, body = self.need(subdir, build).split(":\n", 1)
         self.p.deps["libs"][name.strip()] = body
         self.p.write()
+        self.p.ok("lock")
 
 
 MID_BUILD = "cat ../base/data > marker"
@@ -774,6 +775,37 @@ def program_from_source(p: Project) -> None:
     r = p.run("install")
     assert r.returncode != 0 and r.stderr.strip().endswith("error: BinTargetNotFound"), r.stderr[-400:]
     assert p.file("dep", "out/tool").exists(), "a failed install changed the project"
+
+
+def source_only_is_not_built(p: Project) -> None:
+    """A package that is only used as source is not built. It is, as soon as one dependency wants it built."""
+    repo = Monorepo(p)
+    repo.package("packages/tool")
+    manifest = repo.dir / "packages/tool/quickpack.yaml"
+    manifest.write_text(manifest.read_text() + "bin:\n  tool: marker\nscripts:\n  build: cp data marker && chmod 755 marker\n")
+    repo.package("packages/top", repo.need("packages/tool") + "    source_only: true\n")
+    repo.package("packages/user", repo.need("packages/tool"))
+    repo.release("packages/tool", "packages/top", "packages/user")
+    repo.depend("packages/top", "cp ../tool/data marker")
+    p.install_built("top")
+    assert not p.file("tool", "marker").exists(), "a package that is only used as source was built"
+    p.ok("verify")
+    p.ok("install", "--frozen")
+
+    repo.depend("packages/user")
+    r = p.run("install")
+    assert r.returncode != 0 and r.stderr.strip().endswith("error: BuildApprovalRequired"), r.stderr[-400:]
+    p.install_built("tool", "top")
+    assert p.file("tool", "marker").exists(), "a package that one dependency wants built was not built"
+    p.ok("verify")
+    p.ok("install", "--frozen")
+
+    del p.deps["libs"]["user"]
+    p.write()
+    p.ok("lock")
+    p.install_built("top")
+    assert not p.file("tool", "marker").exists(), "the build stayed without a dependency that wants it"
+    p.ok("verify")
 
 
 def failed_build_leaves_nothing(p: Project) -> None:
@@ -1433,6 +1465,7 @@ CASES = (
     nested_packages_in_one_build,
     failed_build_leaves_nothing,
     program_from_source,
+    source_only_is_not_built,
     lock_of_an_older_qpk_stays,
     unusual_lock_of_an_older_qpk_stays,
     rewrite_stays_readable,

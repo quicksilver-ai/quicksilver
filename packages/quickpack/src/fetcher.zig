@@ -6131,9 +6131,12 @@ pub fn installDepWithOptions(
         try runParanoidScan(allocator, install_rel, dep.name, &scan_warnings);
     }
 
+    // Another dependency can want the same package built, so the walk decides about `source_only` at its end.
+    var build_dep = dep.*;
+    if (options.pending_builds != null) build_dep.source_only = false;
     const effective_build = manifest.resolveBuildCommand(.{
         .mode = .install,
-        .dep = dep,
+        .dep = &build_dep,
         .pkg = effective_pkg_manifest,
         .endpoint = active_endpoint,
         .target_os = options.target_triple.os,
@@ -6256,18 +6259,8 @@ pub fn installDepWithOptions(
 
     const effective_section_mode: manifest.BuildMode = if (options.section_build_mode == .build or options.run_builds) .build else .no_build;
     const derived_built = manifest.deriveEntryBuilt(effective_section_mode, effective_build != null, false);
-    if (options.expected_fingerprint != null) {
-        if (options.locked_built) |lb| {
-            if (lb != derived_built) {
-                const sec_disp = options.section_key orelse options.target_triple.backend;
-                const sname = options.store_name orelse dep.name;
-                std.debug.print(
-                    "qpk: lockfile section '{s}' is out of date for '{s}' (built={}, expected built={}); run {f} to refresh {s}\n",
-                    .{ sec_disp, sname, lb, derived_built, process_scope.here(&.{.{ .id = .lock }}), manifest.LOCK_FILE },
-                );
-                return FetchError.ResolutionDrift;
-            }
-        }
+    if (options.pending_builds == null and options.expected_fingerprint != null) {
+        if (options.locked_built) |lb| try checkLockedBuilt(&options, options.store_name orelse dep.name, lb, derived_built);
     }
 
     if (effective_build == null and !skip_build_prebuilt) {
@@ -6299,7 +6292,7 @@ pub fn installDepWithOptions(
                 .{ dep.name, process_scope.here(&.{.{ .id = .lock, .args = &.{"--from-source"} }}) },
             );
         }
-        if (!options.run_builds and !skip_build_prebuilt and options.report_skipped_builds and options.request == null) {
+        if (!options.run_builds and !dep.source_only and !skip_build_prebuilt and options.report_skipped_builds and options.request == null) {
             std.debug.print("qpk: note: skipped build for '{s}' (--no-build); run {f} to build\n", .{ dep.name, process_scope.here(&.{.{ .id = .install }}) });
         }
     }
@@ -6383,6 +6376,16 @@ pub fn installDepWithOptions(
         .sha256 = pins.sha256,
         .built = derived_built,
     });
+}
+
+/// The lock says of each package whether it is built here. Another answer means that the lock is old.
+fn checkLockedBuilt(options: *const InstallOptions, name: []const u8, locked: bool, now: bool) FetchError!void {
+    if (locked == now) return;
+    std.debug.print(
+        "qpk: lockfile section '{s}' is out of date for '{s}' (built={}, expected built={}); run {f} to refresh {s}\n",
+        .{ options.section_key orelse options.target_triple.backend, name, locked, now, process_scope.here(&.{.{ .id = .lock }}), manifest.LOCK_FILE },
+    );
+    return FetchError.ResolutionDrift;
 }
 
 /// A package that a build finds beside its own, at `place` in the build folder.
@@ -6895,6 +6898,10 @@ const ResolvedNode = struct {
     kind: manifest.DepKind,
     source: manifest.SourceKind,
     kept: bool = false,
+    /// True while every dependency on it has `source_only`.
+    source_only: bool = false,
+    /// True if a dependency on it brings a `build:`. That is part of `base_id`, so all of them do.
+    consumer_build: bool = false,
     /// Declared package manifest SemVer string, used ONLY for non-git (`path`/`url`/`hf`)
     /// post-fetch M26 range checks — never for git/github slot identity or sharing.
     non_git_declared_version: ?[]u8 = null,
@@ -8178,9 +8185,13 @@ const GraphResolver = struct {
                     // A kept package was there before this run, so find out what is asked about it.
                     const kept_entry = self.walk_lock.findEntry(key) orelse return FetchError.IoFailed;
                     var kept_m = try slotManifest(a, self.options.store_root, key, kept_entry, dep);
-                    if (kept_m) |*m| {
-                        defer m.deinit();
-                        existing.facts.internal = !m.standalone;
+                    defer if (kept_m) |*m| m.deinit();
+                    if (kept_m) |*m| existing.facts.internal = !m.standalone;
+                    // Only the full run knows everyone who uses the package, and so if it is built.
+                    const wants_build = self.buildCommandFor(dep, if (kept_m) |*m| m else null) != null;
+                    if (self.options.run_builds and kept_entry.built != wants_build) {
+                        self.needs_escalation = true;
+                        return;
                     }
                     if (mayServe(existing.facts, need) == .not_signed) {
                         // The signed release must hold the same files: a partial run never changes the
@@ -8209,6 +8220,7 @@ const GraphResolver = struct {
                     .not_standalone => return refuseInternal(dep.name),
                 }
             }
+            if (!dep.source_only) existing.source_only = false;
             try existing.appendRequirement(a, requester_from, want);
             const locked = self.walk_lock.findEntryMut(key) orelse return FetchError.IoFailed;
             const edge_from = try a.dupe(u8, requester_from);
@@ -8537,6 +8549,8 @@ const GraphResolver = struct {
                 .kind = dep.kind,
                 .source = dep.source,
                 .kept = false,
+                .source_only = dep.source_only,
+                .consumer_build = self.buildCommandFor(dep, null) != null,
                 .non_git_declared_version = non_git_ver,
                 .facts = facts,
             };
@@ -8931,10 +8945,49 @@ const GraphResolver = struct {
         return adapter.AdapterKind.fromString(kind) == .monorepo_closure;
     }
 
+    fn buildCommandFor(self: *const GraphResolver, dep: *const manifest.DepSpec, pkg: ?*const manifest.Manifest) ?manifest.BuildCommandView {
+        return manifest.resolveBuildCommand(.{
+            .mode = .install,
+            .dep = dep,
+            .pkg = pkg,
+            .endpoint = self.active_endpoint,
+            .target_os = self.options.target_triple.os,
+        });
+    }
+
+    /// Takes back the builds of packages that are only used as source. The finished walk is the first to
+    /// know everyone who uses a package. False: a package that stays as it is lost one of them, so the run
+    /// must cover the whole project.
+    fn settleBuilds(self: *GraphResolver) FetchError!bool {
+        for (self.walk_lock.entries.items) |*e| {
+            const node = self.resolved_nodes.getPtr(e.name) orelse continue;
+            const was = self.snapshot.findEntry(e.name);
+            if (node.kept) {
+                const before = was orelse continue;
+                if (e.built and e.edges.items.len > 0 and e.edges.items.len < before.edges.items.len) return false;
+                continue;
+            }
+            const unwanted = node.source_only and !node.consumer_build;
+            if (unwanted) e.built = false;
+            if (self.pending_builds.map.getPtr(node.slot_key)) |pending| {
+                pending.dep.source_only = node.source_only;
+                if (unwanted) {
+                    pending.deinit(self.allocator);
+                    _ = self.pending_builds.map.remove(node.slot_key);
+                }
+            }
+            if (self.options.expected_fingerprint != null) if (was) |before| {
+                try checkLockedBuilt(&self.options, e.name, before.built, e.built);
+            };
+        }
+        return true;
+    }
+
     /// Runs the builds of the finished walk, each after the builds of everything that it needs. All keys are
     /// known, and all permits are there, before the first one runs. False: a package that stays as it is was
     /// built with one that this run replaced, so the run must cover the whole project.
     fn buildPackages(self: *GraphResolver) FetchError!bool {
+        if (!try self.settleBuilds()) return false;
         if (self.options.look_only) return true;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
@@ -9006,7 +9059,7 @@ const GraphResolver = struct {
         }
 
         if (self.options.request) |request| {
-            for (order.items) |node| try node.build.recordRequest(a, &self.options, request, &node.key.?);
+            for (order.items) |node| try node.build.recordRequest(self.allocator, &self.options, request, &node.key.?);
             return true;
         }
         if (self.options.enforce_approval and self.options.run_builds) {
@@ -9065,13 +9118,7 @@ const GraphResolver = struct {
         };
         const tree = try store.packagePath(a, self.options.store_root, node.entry.kind, name);
         // The fetch found a command in the same files.
-        const command = manifest.resolveBuildCommand(.{
-            .mode = .install,
-            .dep = dep,
-            .pkg = pkg_ptr,
-            .endpoint = self.active_endpoint,
-            .target_os = self.options.target_triple.os,
-        }) orelse return FetchError.InvalidTransitiveManifest;
+        const command = self.buildCommandFor(dep, pkg_ptr) orelse return FetchError.InvalidTransitiveManifest;
         const id = node.entry.slotKey() orelse return FetchError.InvalidTransitiveManifest;
         node.build = .{
             .dep = dep,

@@ -12980,6 +12980,11 @@ test "quickpack (#1274): resolveBuildCommand precedence, argv vs shell, per-OS m
     var with_consumer = from_script;
     with_consumer.dep = &of_consumer;
     try std.testing.expect(manifest.resolveBuildCommand(with_consumer).?.eql(.{ .shell = "make mine" }));
+    // `source_only` wants the files of the package as they are. A build of the dependency itself still runs.
+    of_consumer.source_only = true;
+    try std.testing.expect(manifest.resolveBuildCommand(with_consumer).?.eql(.{ .shell = "make mine" }));
+    of_consumer.build_cmd = null;
+    try std.testing.expect(manifest.resolveBuildCommand(with_consumer) == null);
     // A package for other endpoints only is not built here.
     var elsewhere = try manifest.Manifest.parseFromYaml(a,
         \\package:
