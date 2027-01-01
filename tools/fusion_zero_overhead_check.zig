@@ -531,7 +531,7 @@ fn checkMetalFpContractPolicy(
     }
     std.debug.print("[zero-overhead] PASS (metal-air-mlx-safe): mlx_safe emits FMA + strict fdiv; precise keeps separate fmul+fadd\n", .{});
 
-    // Compiled Metal 4.0 AIR proof for `src/metal/qs_nonfinite.h` under `.precise`, `.mlx_safe`
+    // Compiled Metal 4.0 AIR proof for `packages/qs_nonfinite/qs_nonfinite.h` under `.precise`, `.mlx_safe`
     // (`MTLMathModeSafe`), and `.fast` (`-fmetal-math-mode=fast`): 0 warnings, 0 allocas,
     // 0 NaN-dropping `fast_fmax`/`fast_fmin`, and integer/safe-select/simd_any guards preserved.
     const NfCase = struct {
@@ -998,7 +998,7 @@ pub fn main(init: std.process.Init) !void {
                 }
 
                 // Compiled Metal AIR proof for `.mlx_safe` (FMA + strict IEEE fdiv) vs `.precise` (separate fmul+fadd),
-                // plus Metal 4.0 AIR proof for `src/metal/qs_nonfinite.h` under `.mlx_safe` and `.fast`.
+                // plus Metal 4.0 AIR proof for `packages/qs_nonfinite/qs_nonfinite.h` under `.mlx_safe` and `.fast`.
                 try checkMetalFpContractPolicy(allocator, io, cwd, work_dir, metal_bin, sdk_path);
 
                 // Proofs 3+: Metal 4.0 NAX MatmulCore zero-overhead proofs registered per kernel group

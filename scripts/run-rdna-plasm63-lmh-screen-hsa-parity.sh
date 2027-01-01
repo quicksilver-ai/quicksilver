@@ -37,7 +37,7 @@ for chip in gfx1151 gfx1201; do
     -S -nogpulib -nogpuinc -O3 -Wall -Wextra -Werror \
     -fno-fast-math -ffp-contract=off \
     -I "$REPO/packages/groups/common/include" \
-    -I "$REPO/src/metal" \
+    -I "$REPO/packages/qs_nonfinite" \
     -I "$REPO/packages/groups/fusion/kernels" \
     "$REPO/packages/groups/fusion/kernels/qs_fusion_head_pick.qk.hpp" \
     -o "$TMP/head_pick_${chip}.s"

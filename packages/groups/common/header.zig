@@ -15,7 +15,7 @@ pub const QS_NONFINITE_HEADER: []const u8 = @embedFile("qs_nonfinite_h");
 pub const QS_ROPE_MATH_HEADER: []const u8 = @embedFile("include/qs_rope_math.h");
 
 pub const QS_KERNEL_HEADER_PATH: []const u8 = "packages/groups/common/include/qs_kernel.h";
-pub const QS_NONFINITE_HEADER_PATH: []const u8 = "src/metal/qs_nonfinite.h";
+pub const QS_NONFINITE_HEADER_PATH: []const u8 = "packages/qs_nonfinite/qs_nonfinite.h";
 pub const QS_ROPE_MATH_HEADER_PATH: []const u8 = "packages/groups/common/include/qs_rope_math.h";
 
 pub const INCLUDE_MARKER: []const u8 = "#include \"qs_kernel.h\"";
@@ -25,7 +25,7 @@ pub const NONFINITE_SPLICE_END: []const u8 = nonfinite_splice.END_MARKER;
 pub const ROPE_MATH_INCLUDE_MARKER: []const u8 = "#include \"qs_rope_math.h\"";
 
 /// Single-owner flattened `qs_kernel.h` with the `QS_SPLICE_NONFINITE_BEGIN..END` guard
-/// and `#include "qs_nonfinite.h"` spliced from `src/metal/qs_nonfinite.h` at comptime
+/// and `#include "qs_nonfinite.h"` spliced from `packages/qs_nonfinite/qs_nonfinite.h` at comptime
 /// (zero `#include "` directives left behind, safe for `assemblePortableUnits` and static
 /// `.rodata` MSL compilation).
 pub const QS_KERNEL_HEADER: []const u8 = nonfinite_splice.flattenComptime(
@@ -356,7 +356,7 @@ test "assembleStaticUnit: single-owner source and headers pick up a third shared
     try std.testing.expectEqualStrings(third_path, chained_unit.headers[2].path);
     try std.testing.expectEqualStrings(third_src, chained_unit.headers[2].source);
 
-    // 5. `QS_KERNEL_HEADER` splices `src/metal/qs_nonfinite.h` cleanly, stripping the raw
+    // 5. `QS_KERNEL_HEADER` splices `packages/qs_nonfinite/qs_nonfinite.h` cleanly, stripping the raw
     //    `__has_include` guard and leaving zero `#include "qs_nonfinite.h"`, and is
     //    byte-identical to `nonfinite_splice.flattenAlloc`.
     try std.testing.expect(std.mem.indexOf(u8, QS_KERNEL_HEADER, NONFINITE_INCLUDE_MARKER) == null);

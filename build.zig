@@ -655,15 +655,14 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     else
         b.createModule(math_mode_create);
 
-    const qs_nonfinite_lint_create: std.Build.Module.CreateOptions = .{
-        .root_source_file = b.path("src/metal/nonfinite_lint.zig"),
+    const qs_nonfinite_dep = b.dependency("qs_nonfinite", .{
         .target = opts.target,
         .optimize = opts.optimize,
-    };
-    const qs_nonfinite_lint_mod = if (opts.export_modules)
-        b.addModule("qs_nonfinite_lint", qs_nonfinite_lint_create)
-    else
-        b.createModule(qs_nonfinite_lint_create);
+    });
+    const qs_nonfinite_lint_mod = qs_nonfinite_dep.module("qs_nonfinite_lint");
+    if (opts.export_modules) {
+        b.modules.put(b.allocator, b.dupe("qs_nonfinite_lint"), qs_nonfinite_lint_mod) catch @panic("OOM");
+    }
 
     const metal_units_create: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("packages/quickgroup-catalog/src/metal_units.zig"),
@@ -2918,7 +2917,7 @@ pub fn build(b: *std.Build) void {
     // and for AOT scripts via `zig build qs-kernel-h`.
     const qs_kernel_h_flat: []const u8 = nonfinite_splice.flattenComptime(
         @embedFile("packages/groups/common/include/qs_kernel.h"),
-        @embedFile("src/metal/qs_nonfinite.h"),
+        @embedFile("packages/qs_nonfinite/qs_nonfinite.h"),
     );
     const qs_kernel_h_wf = b.addWriteFiles();
     const qs_kernel_h_lp = qs_kernel_h_wf.add("qs_kernel.h", qs_kernel_h_flat);
@@ -5074,15 +5073,15 @@ pub fn build(b: *std.Build) void {
         const nonfinite_lint_tests = addQsTest(b, "nonfinite-lint-unit-test", core_host.qs_nonfinite_lint, filters);
         const run_nonfinite_lint_tests = b.addRunArtifact(nonfinite_lint_tests);
 
-        // Host C++14 bit-exact tests for `src/metal/qs_nonfinite.h` under both strict IEEE and aggressive FP flags.
+        // Host C++14 bit-exact tests for `packages/qs_nonfinite/qs_nonfinite.h` under both strict IEEE and aggressive FP flags.
         const nf_host_safe_mod = b.createModule(.{
             .target = b.graph.host,
             .optimize = optimize,
             .link_libcpp = true,
         });
-        nf_host_safe_mod.addIncludePath(b.path("src/metal"));
+        nf_host_safe_mod.addIncludePath(b.path("packages/qs_nonfinite"));
         nf_host_safe_mod.addCSourceFile(.{
-            .file = b.path("src/metal/qs_nonfinite_host_test.cpp"),
+            .file = b.path("packages/qs_nonfinite/qs_nonfinite_host_test.cpp"),
             .flags = &.{ "-std=c++14", "-O2", "-Wall", "-Wextra", "-Werror" },
         });
         const run_nf_host_safe = b.addRunArtifact(b.addExecutable(.{
@@ -5095,9 +5094,9 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .link_libcpp = true,
         });
-        nf_host_fast_mod.addIncludePath(b.path("src/metal"));
+        nf_host_fast_mod.addIncludePath(b.path("packages/qs_nonfinite"));
         nf_host_fast_mod.addCSourceFile(.{
-            .file = b.path("src/metal/qs_nonfinite_host_test.cpp"),
+            .file = b.path("packages/qs_nonfinite/qs_nonfinite_host_test.cpp"),
             .flags = &.{ "-std=c++14", "-O2", "-fno-honor-nans", "-fno-honor-infinities", "-fassociative-math", "-freciprocal-math", "-Wall", "-Wextra", "-Werror" },
         });
         const run_nf_host_fast = b.addRunArtifact(b.addExecutable(.{
