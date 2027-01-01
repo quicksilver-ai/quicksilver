@@ -3751,15 +3751,20 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         }
     }
 
+    var filter_matched = false;
     for (discovered.items) |rel| {
         if (only_one) {
             const matches_filter = if (folder) |f| std.mem.eql(u8, rel, f) else for (filter_identities.items) |ident| {
                 if (std.mem.eql(u8, ident.rel, rel) and std.mem.eql(u8, ident.name, filter_pkg.?)) break true;
             } else false;
             if (!matches_filter) {
-                try skipped.append(allocator, try allocator.dupe(u8, rel));
+                try skipped.append(allocator, try std.fmt.allocPrint(allocator, "{s} (not selected by {s})", .{
+                    rel,
+                    if (folder != null) "--folder" else "--package",
+                }));
                 continue;
             }
+            filter_matched = true;
         }
 
         const pkg_path = if (std.mem.eql(u8, rel, "."))
@@ -3806,7 +3811,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         defer vres.deinit(allocator);
 
         if (!vres.publishable) {
-            try skipped.append(allocator, try allocator.dupe(u8, rel));
+            try skipped.append(allocator, try std.fmt.allocPrint(allocator, "{s} (publish: false)", .{rel}));
             continue;
         }
 
@@ -3837,6 +3842,12 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
 
     if (first_err) |err| return err;
     if (packages.items.len == 0) {
+        if (filter_pkg) |name| if (!filter_matched) {
+            std.debug.print("qpk publish: --package '{s}' names no package of commit {s}; its packages are:", .{ name, wt.head });
+            for (filter_identities.items) |ident| std.debug.print(" {s}", .{ident.name});
+            std.debug.print("\n", .{});
+            return error.NotPublishable;
+        };
         std.debug.print("error: no publishable packages found\n", .{});
         return error.NotPublishable;
     }
@@ -3884,7 +3895,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     }
 
     if (!check_only and !tag_only) {
-        for (skipped.items) |s| try writeStdoutFmt(allocator, io, "skip {s} (publish: false)\n", .{s});
+        for (skipped.items) |s| try writeStdoutFmt(allocator, io, "skip {s}\n", .{s});
         for (packages.items) |p| {
             const pkg_tree = if (std.mem.eql(u8, p.rel, "."))
                 try allocator.dupe(u8, inspect_root)
@@ -3996,13 +4007,13 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     }
 
     if (check_only) {
-        for (skipped.items) |s| try writeStdoutFmt(allocator, io, "skip {s} (publish: false)\n", .{s});
+        for (skipped.items) |s| try writeStdoutFmt(allocator, io, "skip {s}\n", .{s});
         for (packages.items) |p| try writeStdoutFmt(allocator, io, "ok {s} ({s})\n", .{ p.tag, p.rel });
         try writeStdoutFmt(allocator, io, "tag-qpk-packages: {d} package manifest(s) valid\n", .{packages.items.len});
         return;
     }
 
-    for (skipped.items) |s| try writeStdoutFmt(allocator, io, "skip {s} (publish: false)\n", .{s});
+    for (skipped.items) |s| try writeStdoutFmt(allocator, io, "skip {s}\n", .{s});
     for (packages.items) |p| try writeStdoutFmt(allocator, io, "publish-check {s}: ok\n", .{p.tag});
 
     for (tx_entries.items) |entry| {
@@ -4036,7 +4047,8 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     if (to_push.items.len > 0) {
         var push_buf: std.ArrayList(u8) = .empty;
         defer push_buf.deinit(allocator);
-        try push_buf.appendSlice(allocator, "git push origin");
+        try push_buf.appendSlice(allocator, "git push ");
+        try push_buf.appendSlice(allocator, remote);
         for (to_push.items) |t| {
             try push_buf.append(allocator, ' ');
             try push_buf.appendSlice(allocator, t);
