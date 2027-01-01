@@ -226,6 +226,27 @@ pub const computed_allow = [_]Allow{
         .remover = "none: testProfile builder over Provenance",
     },
     .{
+        .site = .{ .path = "packages/quickdevice/src/device_file.zig", .decl = "addFlags" },
+        .name = "@field",
+        .count = 1,
+        .reason = "comptime DECLARE_SCALAR_FLAGS loop writes the overlay field of each flag",
+        .remover = "none: single-source flag table",
+    },
+    .{
+        .site = .{ .path = "packages/quickdevice/src/device_file.zig", .decl = "otherKey" },
+        .name = "@field",
+        .count = 2,
+        .reason = "compares every field of a written device file with what the command meant (#2362)",
+        .remover = "none: a new field must be compared too",
+    },
+    .{
+        .site = .{ .path = "packages/quickdevice/src/yaml.zig", .decl = "ProfileOverlay.getField" },
+        .name = "@field",
+        .count = 1,
+        .reason = "single-owner ScalarField getter over the fields of an overlay",
+        .remover = "none: single-owner ProfileOverlay field getter",
+    },
+    .{
         .site = .{ .path = "packages/quickdevice/src/yaml.zig", .decl = "mergeFrom" },
         .name = "@field",
         .count = 1,

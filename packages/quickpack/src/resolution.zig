@@ -117,6 +117,13 @@ pub fn checkFingerprintInDir(
         std.debug.print("{s}: lock section '{s}' has an incomplete resolution (partial install); run a full {f} to complete it\n", .{ command, sec.key, process_scope.here(&.{.{ .id = .install }}).bare() });
         return error.IncompleteResolution;
     }
+    if (lf.entryWithLogin()) |e| {
+        std.debug.print("{s}: in {s}, the address of '{s}' holds a login; write it in {s} without the login, then run {f} and {f}\n", .{
+            command,                                   manifest.LOCK_FILE,                           e.name, manifest.MANIFEST_FILE,
+            process_scope.here(&.{.{ .id = .lock }}), process_scope.here(&.{.{ .id = .install }}),
+        });
+        return error.AddressHoldsLogin;
+    }
     for (sec.entries.items) |*e| {
         _ = try manifest.validateLockedPin(e, process_scope.get());
     }
@@ -748,7 +755,7 @@ pub fn preflight(
         defer digest_out.deinit(a);
         if (digest_out == .match or digest_out == .not_built) {
             if (!e.isTransitive()) if (m.findDepConst(e.name)) |dep|
-                try fetcher.refuseChangedShim(a, io, "qpk: ", dep, pkg.fd);
+                try fetcher.refuseChangedShim(a, fsopen.CWD, "qpk: ", dep, pkg.fd);
         }
         switch (digest_out) {
             .match => if (!isBuiltFrom(if (rec_opt) |*r| r else null, e, inputs)) {

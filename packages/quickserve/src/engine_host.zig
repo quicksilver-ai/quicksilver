@@ -126,7 +126,7 @@ const V1CompatAdapter = struct {
     }
 
     fn copyVerdict(v1_v: qe.v1.Verdict) qe.Verdict {
-        const code: qe.Verdict.Code = std.enums.fromInt(qe.Verdict.Code, @intFromEnum(v1_v.code)) orelse .failed;
+        const code: qe.Verdict.Code = std.enums.fromInt(qe.Verdict.Code, @backingInt(v1_v.code)) orelse .failed;
         const why_raw = if (v1_v.why.ptr) |p| p[0..v1_v.why.len] else &.{};
         if (why_raw.len == 0) return .{ .code = code };
         return qe.Verdict.named(code, why_raw);
@@ -136,7 +136,7 @@ const V1CompatAdapter = struct {
         if (v1_info.size < @offsetOf(qe.v1.Info, "vocab_size")) {
             return error.InvalidEngineAbi;
         }
-        const threading = std.enums.fromInt(qe.Threading, @intFromEnum(v1_info.threading)) orelse return error.InvalidEngineAbi;
+        const threading = std.enums.fromInt(qe.Threading, @backingInt(v1_info.threading)) orelse return error.InvalidEngineAbi;
         const name_raw = if (v1_info.name.ptr) |p| p[0..v1_info.name.len] else &.{};
         const ver_raw = if (v1_info.version.ptr) |p| p[0..v1_info.version.len] else &.{};
         const startup_raw = if (v1_info.startup.ptr) |p| p[0..v1_info.startup.len] else &.{};
@@ -214,6 +214,7 @@ const V1CompatAdapter = struct {
                 .failed => .failed,
             };
             const has_prompt_tokens = ev1.size >= @offsetOf(qe.v1.Event, "prompt_tokens") + @sizeOf(u32);
+            const has_prompt_logprobs = ev1.size >= @offsetOf(qe.v1.Event, "prompt_logprobs") + @sizeOf(qe.v1.Span(qe.v1.Logprob));
             const has_constraint_at = ev1.size >= @offsetOf(qe.v1.Event, "constraint_at") + @sizeOf(u32);
             const has_constraint_offset = ev1.size >= @offsetOf(qe.v1.Event, "constraint_offset") + @sizeOf(u32);
             const has_finish_details = ev1.size >= @offsetOf(qe.v1.Event, "finish_details") + @sizeOf(qe.v1.Str);
@@ -224,12 +225,62 @@ const V1CompatAdapter = struct {
 
             switch (kind) {
                 .prefilled => {
-                    const ev2: qe.Event = .{
-                        .kind = .prefilled,
-                        .cached = ev1.cached,
-                        .prompt_tokens = if (has_prompt_tokens) ev1.prompt_tokens else 0,
-                    };
-                    return switch (self.v2_sink.event(self.v2_sink.ctx, id, &ev2)) {
+                    const plps = if (has_prompt_logprobs and ev1.prompt_logprobs.ptr != null)
+                        ev1.prompt_logprobs.ptr.?[0..ev1.prompt_logprobs.len]
+                    else
+                        &[_]qe.v1.Logprob{};
+                    if (plps.len == 0) {
+                        const ev2: qe.Event = .{
+                            .kind = .prefilled,
+                            .cached = ev1.cached,
+                            .prompt_tokens = if (has_prompt_tokens) ev1.prompt_tokens else 0,
+                        };
+                        return switch (self.v2_sink.event(self.v2_sink.ctx, id, &ev2)) {
+                            .go => .go,
+                            .stop => .stop,
+                        };
+                    }
+                    var off: usize = 0;
+                    var act: qe.Action = .go;
+                    while (off < plps.len) {
+                        const chunk_n = @min(plps.len - off, qe.MAX_EVENT_TOKENS);
+                        const is_last_chunk = (off + chunk_n) >= plps.len;
+                        var ev2: qe.Event = .{
+                            .kind = .prefilled,
+                            .cached = ev1.cached,
+                            .prompt_tokens = if (is_last_chunk and has_prompt_tokens) ev1.prompt_tokens else 0,
+                        };
+                        var lp_buf: [qe.MAX_EVENT_TOKENS]qe.Logprob = @splat(.{});
+                        for (0..chunk_n) |i| {
+                            const src_lp = plps[off + i];
+                            lp_buf[i] = .{
+                                .token = src_lp.token,
+                                .logprob = src_lp.logprob,
+                            };
+                            const top_src = if (src_lp.top.ptr) |tp| tp[0..src_lp.top.len] else &.{};
+                            const n_top = @min(top_src.len, qe.MAX_TOP_LOGPROBS);
+                            lp_buf[i].top_len = @intCast(n_top);
+                            for (0..n_top) |j| {
+                                lp_buf[i].top[j] = .{
+                                    .token = top_src[j].token,
+                                    .bias = top_src[j].bias,
+                                };
+                            }
+                        }
+                        ev2.setLogprobs(lp_buf[0..chunk_n]);
+                        act = self.v2_sink.event(self.v2_sink.ctx, id, &ev2);
+                        off += chunk_n;
+                        if (act == .stop) break;
+                    }
+                    if (act == .go and (!has_prompt_tokens or ev1.prompt_tokens == 0)) {
+                        const done_ev: qe.Event = .{
+                            .kind = .prefilled,
+                            .cached = ev1.cached,
+                            .prompt_tokens = 0,
+                        };
+                        act = self.v2_sink.event(self.v2_sink.ctx, id, &done_ev);
+                    }
+                    return switch (act) {
                         .go => .go,
                         .stop => .stop,
                     };
@@ -712,7 +763,7 @@ pub const EngineHost = struct {
     }
 
     /// Refuses the open if the engine needs more memory than the budget. After open, the caller's `errdefer` closes the engine.
-    fn refuseOverBudget(check:quickplan.BudgetCheck, bytes: u64, budget: u64, hint: []const u8, host_state: *HostCallbackState, out_verdict: ?*qe.Verdict) OpenError!void {
+    fn refuseOverBudget(check: quickplan.BudgetCheck, bytes: u64, budget: u64, hint: []const u8, host_state: *HostCallbackState, out_verdict: ?*qe.Verdict) OpenError!void {
         var msg: quickplan.MessageBuffer = undefined;
         const sizes = quickplan.overBudget(check, bytes, budget, &msg) orelse return;
         host_state.opening.store(false, .release);

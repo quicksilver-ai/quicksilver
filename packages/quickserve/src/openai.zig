@@ -1071,15 +1071,18 @@ pub fn parseCompletionRequest(
     return .{ .ok = out };
 }
 
-pub fn mapVerdictError(verdict: qe.Verdict) ErrorResponse {
-    const why = verdict.whySlice();
-    const msg = if (why.len > 0) why else switch (verdict.code) {
+/// The message is a copy of the reason text in `arena`, because `verdict` is often a local of the caller.
+/// Without memory for the copy it is the text of the verdict's code.
+pub fn mapVerdictError(arena: Allocator, verdict: *const qe.Verdict) ErrorResponse {
+    const by_code: []const u8 = switch (verdict.code) {
         .ok => "ok",
         .unsupported => "unsupported capability or option",
         .too_large => "request exceeds model context window",
         .busy => "engine queue is full; retry later",
         .failed => "engine execution failed",
     };
+    const why = verdict.whySlice();
+    const msg = if (why.len > 0) arena.dupe(u8, why) catch by_code else by_code;
     return switch (verdict.code) {
         .ok => .{ .status = .ok, .message = msg, .err_type = "ok" },
         .unsupported => .{ .status = .bad_request, .message = msg, .err_type = "invalid_request_error", .code = "unsupported_capability" },
@@ -1136,6 +1139,7 @@ pub const ActiveGeneration = struct {
     req_id: u64,
     bridge: *stream_bridge.RequestBridge,
     lp_ring: ?*stream_bridge.SpscLogprobRing(stream_bridge.RING_CAPACITY),
+    prompt_lp_buf: []stream_bridge.LogprobSnapshot = &.{},
     prompt_len: u32,
     diag_ctx: DiagContext = .{},
     t_after_submit_wall_ns: ?i128 = null,
@@ -1151,9 +1155,11 @@ pub const ActiveGeneration = struct {
         err: ErrorResponse,
     };
 
+    /// `arena` holds the message of an `.err` result, so it must live until the answer is written.
     pub fn start(
         io: std.Io,
         gpa: Allocator,
+        arena: Allocator,
         host: *engine_host.EngineHost,
         tracker: ?InflightTracker,
         prompt_tokens: []const u32,
@@ -1162,12 +1168,13 @@ pub const ActiveGeneration = struct {
         req_logprobs: u8,
         diag_ctx: DiagContext,
     ) StartResult {
-        return startWithToolGate(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, .{}, null, diag_ctx);
+        return startWithToolGate(io, gpa, arena, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, .{}, null, diag_ctx);
     }
 
     pub fn startWithToolGate(
         io: std.Io,
         gpa: Allocator,
+        arena: Allocator,
         host: *engine_host.EngineHost,
         tracker: ?InflightTracker,
         prompt_tokens: []const u32,
@@ -1178,12 +1185,13 @@ pub const ActiveGeneration = struct {
         tool_gate: ?*const qe.ToolGate,
         diag_ctx: DiagContext,
     ) StartResult {
-        return startFull(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, false, cache, tool_gate, diag_ctx);
+        return startFull(io, gpa, arena, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, false, cache, tool_gate, diag_ctx);
     }
 
     pub fn startWithCache(
         io: std.Io,
         gpa: Allocator,
+        arena: Allocator,
         host: *engine_host.EngineHost,
         tracker: ?InflightTracker,
         prompt_tokens: []const u32,
@@ -1193,12 +1201,13 @@ pub const ActiveGeneration = struct {
         cache: qe.CacheHint,
         diag_ctx: DiagContext,
     ) StartResult {
-        return startFull(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, false, cache, null, diag_ctx);
+        return startFull(io, gpa, arena, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, false, cache, null, diag_ctx);
     }
 
     pub fn startWithCacheAndPromptLogprobs(
         io: std.Io,
         gpa: Allocator,
+        arena: Allocator,
         host: *engine_host.EngineHost,
         tracker: ?InflightTracker,
         prompt_tokens: []const u32,
@@ -1209,12 +1218,13 @@ pub const ActiveGeneration = struct {
         cache: qe.CacheHint,
         diag_ctx: DiagContext,
     ) StartResult {
-        return startFull(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, prompt_logprobs, cache, null, diag_ctx);
+        return startFull(io, gpa, arena, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, prompt_logprobs, cache, null, diag_ctx);
     }
 
     fn startFull(
         io: std.Io,
         gpa: Allocator,
+        arena: Allocator,
         host: *engine_host.EngineHost,
         tracker: ?InflightTracker,
         prompt_tokens: []const u32,
@@ -1263,7 +1273,20 @@ pub const ActiveGeneration = struct {
             lp_ring_opt.?.* = .{};
         }
 
+        const prompt_lp_buf: []stream_bridge.LogprobSnapshot = if (prompt_logprobs and prompt_tokens.len > 1)
+            gpa.alloc(stream_bridge.LogprobSnapshot, prompt_tokens.len - 1) catch {
+                if (lp_ring_opt) |r| gpa.destroy(r);
+                return .{ .err = .{
+                    .status = .internal_server_error,
+                    .message = "out of memory allocating prompt logprob buffer",
+                    .err_type = "server_error",
+                } };
+            }
+        else
+            &.{};
+
         const bridge = gpa.create(stream_bridge.RequestBridge) catch {
+            if (prompt_lp_buf.len > 0) gpa.free(prompt_lp_buf);
             if (lp_ring_opt) |r| gpa.destroy(r);
             return .{ .err = .{
                 .status = .internal_server_error,
@@ -1271,13 +1294,14 @@ pub const ActiveGeneration = struct {
                 .err_type = "server_error",
             } };
         };
-        bridge.* = stream_bridge.RequestBridge.init(io, lp_ring_opt);
+        bridge.* = stream_bridge.RequestBridge.initWithPromptLogprobs(io, lp_ring_opt, prompt_lp_buf);
         if (tracker) |t| bridge.client = t.client;
 
         const req_id = host.allocRequestId();
         if (tracker) |t| {
             t.register(req_id) catch |err| {
                 gpa.destroy(bridge);
+                if (prompt_lp_buf.len > 0) gpa.free(prompt_lp_buf);
                 if (lp_ring_opt) |r| gpa.destroy(r);
                 return switch (err) {
                     error.ServerShuttingDown => blk: {
@@ -1306,13 +1330,14 @@ pub const ActiveGeneration = struct {
         if (!submit_verdict.isOk()) {
             if (tracker) |t| t.unregister(req_id);
             gpa.destroy(bridge);
+            if (prompt_lp_buf.len > 0) gpa.free(prompt_lp_buf);
             if (lp_ring_opt) |r| gpa.destroy(r);
             if (submit_verdict.code == .busy) {
                 if (diag_ctx.sink) |sink| {
                     sink.writeRefusal(io, diag_ctx.clock.nowNs(io), 429, "engine_busy", host);
                 }
             }
-            return .{ .err = mapVerdictError(submit_verdict) };
+            return .{ .err = mapVerdictError(arena, &submit_verdict) };
         }
         if (tracker) |t| {
             t.confirmSubmitted(req_id);
@@ -1331,6 +1356,7 @@ pub const ActiveGeneration = struct {
             .req_id = req_id,
             .bridge = bridge,
             .lp_ring = lp_ring_opt,
+            .prompt_lp_buf = prompt_lp_buf,
             .prompt_len = prompt_len,
             .diag_ctx = final_diag,
             .t_after_submit_wall_ns = t_after_submit_wall_ns,
@@ -1407,6 +1433,14 @@ pub const ActiveGeneration = struct {
         };
     }
 
+    pub fn promptLogprobs(self: *const ActiveGeneration) []const stream_bridge.LogprobSnapshot {
+        return self.bridge.promptLogprobs();
+    }
+
+    pub fn waitPrefilled(self: *ActiveGeneration) stream_bridge.RequestBridge.PrefillWaitResult {
+        return self.bridge.waitPrefilled();
+    }
+
     pub fn deinit(self: *ActiveGeneration) void {
         self.host.cancel(self.req_id);
         const drained = self.bridge.waitFinished();
@@ -1418,6 +1452,7 @@ pub const ActiveGeneration = struct {
         }
         if (self.tracker) |t| t.unregister(self.req_id);
         self.gpa.destroy(self.bridge);
+        if (self.prompt_lp_buf.len > 0) self.gpa.free(self.prompt_lp_buf);
         if (self.lp_ring) |r| self.gpa.destroy(r);
     }
 };
@@ -1596,7 +1631,7 @@ pub fn collectNonStreamingWithPassthrough(
 
     if (terminal.reason == .failed and !stopped_by_seq) {
         gen.setFinish(.failed, terminal);
-        return .{ .err = mapVerdictError(terminal.verdict) };
+        return .{ .err = mapVerdictError(arena, &terminal.verdict) };
     }
 
     if (!stopped_by_seq) {
@@ -2188,6 +2223,7 @@ fn writeCompletionLogprobsJson(
     w: *std.Io.Writer,
     tok: *const tokenizer.Tokenizer,
     echo_prompt_tokens: []const u32,
+    prompt_logprobs: []const stream_bridge.LogprobSnapshot,
     snaps: []const stream_bridge.LogprobSnapshot,
     offsets: []const usize,
 ) !void {
@@ -2217,9 +2253,13 @@ fn writeCompletionLogprobsJson(
     }
     try w.writeAll("],\"token_logprobs\":[");
     idx = 0;
-    for (echo_prompt_tokens) |_| {
+    for (echo_prompt_tokens, 0..) |_, pi| {
         if (idx > 0) try w.writeByte(',');
-        try w.writeAll("null");
+        if (pi > 0 and (pi - 1) < prompt_logprobs.len) {
+            try writeLogprob(w, prompt_logprobs[pi - 1].logprob);
+        } else {
+            try w.writeAll("null");
+        }
         idx += 1;
     }
     for (snaps) |s| {
@@ -2229,9 +2269,23 @@ fn writeCompletionLogprobsJson(
     }
     try w.writeAll("],\"top_logprobs\":[");
     idx = 0;
-    for (echo_prompt_tokens) |_| {
+    for (echo_prompt_tokens, 0..) |_, pi| {
         if (idx > 0) try w.writeByte(',');
-        try w.writeAll("null");
+        if (pi > 0 and (pi - 1) < prompt_logprobs.len) {
+            const s = prompt_logprobs[pi - 1];
+            try w.writeByte('{');
+            for (0..s.top_count) |j| {
+                if (j > 0) try w.writeByte(',');
+                const piece = try tok.tokenBytesAlloc(arena, s.top[j].token);
+                const token_str = try tokenizer.formatLogprobTokenAlloc(arena, piece);
+                try std.json.Stringify.encodeJsonString(token_str, .{}, w);
+                try w.writeByte(':');
+                try writeLogprob(w, s.top[j].logprob);
+            }
+            try w.writeByte('}');
+        } else {
+            try w.writeAll("null");
+        }
         idx += 1;
     }
     for (snaps) |s| {
@@ -2290,6 +2344,8 @@ fn formatCompletionSseChunk(
     created: i64,
     model: []const u8,
     text: []const u8,
+    echo_prompt_tokens: []const u32,
+    prompt_logprobs: []const stream_bridge.LogprobSnapshot,
     logprob: ?stream_bridge.LogprobSnapshot,
     text_offset: usize,
     finish_reason: ?[]const u8,
@@ -2301,10 +2357,12 @@ fn formatCompletionSseChunk(
     try w.writeAll(",\"choices\":[{\"text\":");
     try std.json.Stringify.encodeJsonString(text, .{}, w);
     try w.writeAll(",\"index\":0,\"logprobs\":");
-    if (logprob) |lp| {
+    if (echo_prompt_tokens.len > 0) {
+        try writeCompletionLogprobsJson(scratch, w, tok, echo_prompt_tokens, prompt_logprobs, &.{}, &.{});
+    } else if (logprob) |lp| {
         const snaps = [_]stream_bridge.LogprobSnapshot{lp};
         const offs = [_]usize{text_offset};
-        try writeCompletionLogprobsJson(scratch, w, tok, &.{}, &snaps, &offs);
+        try writeCompletionLogprobsJson(scratch, w, tok, &.{}, &.{}, &snaps, &offs);
     } else {
         try w.writeAll("null");
     }
@@ -2325,9 +2383,26 @@ pub fn emitCompletionDelta(
     text_offset: usize,
 ) EmitError!void {
     const f = stream.beginFrame();
-    formatCompletionSseChunk(f.scratch, f.writer, tok, stream.id, stream.created, stream.model, text, logprob, text_offset, null) catch |err| {
+    formatCompletionSseChunk(f.scratch, f.writer, tok, stream.id, stream.created, stream.model, text, &.{}, &.{}, logprob, text_offset, null) catch |err| {
         stream.abortFrame();
         // `f.writer` is in-memory `std.Io.Writer.Allocating`: its `WriteFailed` means OOM, never socket disconnect.
+        return switch (err) {
+            error.OutOfMemory, error.WriteFailed => error.OutOfMemory,
+        };
+    };
+    try stream.flushFrame();
+}
+
+fn emitCompletionEchoDelta(
+    stream: *SseStream,
+    tok: *const tokenizer.Tokenizer,
+    text: []const u8,
+    echo_prompt_tokens: []const u32,
+    prompt_logprobs: []const stream_bridge.LogprobSnapshot,
+) EmitError!void {
+    const f = stream.beginFrame();
+    formatCompletionSseChunk(f.scratch, f.writer, tok, stream.id, stream.created, stream.model, text, echo_prompt_tokens, prompt_logprobs, null, 0, null) catch |err| {
+        stream.abortFrame();
         return switch (err) {
             error.OutOfMemory, error.WriteFailed => error.OutOfMemory,
         };
@@ -2479,7 +2554,7 @@ pub fn handleCompletions(
         },
     } else "";
 
-    const want_prompt_logprobs = prompt_logits_dump_enabled and comp_req.echo and comp_req.logprobs > 0 and host.info.caps.prompt_logprobs;
+    const want_prompt_logprobs = comp_req.echo and comp_req.logprobs > 0 and host.info.caps.prompt_logprobs;
     const req_cache: qe.CacheHint = if (want_prompt_logprobs)
         .{ .cold = true, .keep = false }
     else
@@ -2500,6 +2575,7 @@ pub fn handleCompletions(
     var gen = switch (ActiveGeneration.startWithCacheAndPromptLogprobs(
         io,
         gpa,
+        arena,
         host,
         tracker,
         prompt_tokens,
@@ -2539,13 +2615,49 @@ pub fn handleCompletions(
 
         var initial_emitted: usize = 0;
         if (comp_req.echo) {
-            emitCompletionDelta(&stream, tok, echo_text, null, 0) catch |err| {
-                stream.finish(if (err == error.WriteFailed)
-                    .{ .disconnected = null }
-                else
-                    .{ .failed = .{ .diag_kind = .failed } });
-                return;
-            };
+            if (want_prompt_logprobs) {
+                switch (gen.waitPrefilled()) {
+                    .ready => {},
+                    .finished => |term| {
+                        if (term.reason == .failed) {
+                            stream.finish(.{ .failed = .{
+                                .diag_kind = .failed,
+                                .terminal = term,
+                            } });
+                            return;
+                        }
+                    },
+                    .client_disconnected => {
+                        const term = gen.cancelAndDrain();
+                        stream.finish(.{ .disconnected = term });
+                        return;
+                    },
+                }
+                const echo_prompt_lps = gen.promptLogprobs();
+                if (prompt_tokens.len > 1 and echo_prompt_lps.len != prompt_tokens.len - 1) {
+                    const term = gen.cancelAndDrain();
+                    stream.finish(.{ .failed = .{
+                        .diag_kind = .failed,
+                        .terminal = term,
+                    } });
+                    return;
+                }
+                emitCompletionEchoDelta(&stream, tok, echo_text, prompt_tokens, echo_prompt_lps) catch |err| {
+                    stream.finish(if (err == error.WriteFailed)
+                        .{ .disconnected = null }
+                    else
+                        .{ .failed = .{ .diag_kind = .failed } });
+                    return;
+                };
+            } else {
+                emitCompletionDelta(&stream, tok, echo_text, null, 0) catch |err| {
+                    stream.finish(if (err == error.WriteFailed)
+                        .{ .disconnected = null }
+                    else
+                        .{ .failed = .{ .diag_kind = .failed } });
+                    return;
+                };
+            }
             initial_emitted += echo_text.len;
         }
 
@@ -2592,6 +2704,22 @@ pub fn handleCompletions(
         },
     };
 
+    if (want_prompt_logprobs and prompt_tokens.len > 1) {
+        const got_plps = gen.promptLogprobs().len;
+        // Legacy dump-only engines (e.g. --prompt-logits-dump without inline .prefilled logprobs)
+        // emit 0 prompt logprobs; keep 200 + null prompt entries in dump mode, while still failing
+        // closed on any partial count (and on 0 when dump mode is off).
+        const allow_zero_dump_only = prompt_logits_dump_enabled and got_plps == 0;
+        if (!allow_zero_dump_only and got_plps != prompt_tokens.len - 1) {
+            respondError(req, arena, .{
+                .status = .internal_server_error,
+                .message = "engine returned incomplete prompt logprobs",
+                .err_type = "server_error",
+            });
+            return;
+        }
+    }
+
     var aw: std.Io.Writer.Allocating = .init(arena);
     const w = &aw.writer;
     const json_ok = blk: {
@@ -2604,7 +2732,8 @@ pub fn handleCompletions(
         w.writeAll(",\"index\":0,\"logprobs\":") catch break :blk false;
         if (comp_req.logprobs > 0) {
             const echo_lp_tokens: []const u32 = if (comp_req.echo) prompt_tokens else &.{};
-            writeCompletionLogprobsJson(arena, w, tok, echo_lp_tokens, collected.logprobs, collected.offsets) catch break :blk false;
+            const echo_prompt_lps: []const stream_bridge.LogprobSnapshot = if (comp_req.echo) gen.promptLogprobs() else &.{};
+            writeCompletionLogprobsJson(arena, w, tok, echo_lp_tokens, echo_prompt_lps, collected.logprobs, collected.offsets) catch break :blk false;
         } else {
             w.writeAll("null") catch break :blk false;
         }

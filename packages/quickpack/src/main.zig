@@ -9,6 +9,7 @@ const qsyaml = @import("qsyaml");
 const qsenv = @import("qsenv");
 const quickdevice = @import("quickdevice");
 const quickterm = @import("quickterm");
+const address_mod = @import("address.zig");
 const command_error = @import("command_error.zig");
 const command_text = @import("command_text.zig");
 const process_scope = @import("process_scope.zig");
@@ -2179,7 +2180,7 @@ const VerifyCommand = struct {
             }
         }
         if (self.project) |m| if (!e.isTransitive()) if (m.findDepConst(e.name)) |dep|
-            try fetcher.refuseChangedShim(allocator, self.ctx.io, "qpk verify: FAIL ", dep, found.dir.fd);
+            try fetcher.refuseChangedShim(allocator, fsopen.CWD, "qpk verify: FAIL ", dep, found.dir.fd);
         std.debug.print("qpk verify: OK   {s}{s} ({s}", .{
             e.name,
             if (e.isTransitive()) " [transitive]" else "",
@@ -2997,7 +2998,6 @@ fn validatePublishPackage(
             target_ver,
             git_tag,
             is_scoped,
-            null,
             gitlinks,
             stage_dir,
             arch_path,
@@ -3063,10 +3063,10 @@ fn validatePublishPackage(
     } else try publish_gate.validateStandalonePackage(allocator, pkg_dir_h.fd, &m, &neighbours);
 
     const scan_target_dir = unpacked_archive_path orelse validate_dir;
-    var scan_report: ?scanner.ScanReport = null;
-    defer if (scan_report) |*rep| rep.deinit();
+    var scan_report: scanner.ScanReport = .init(allocator);
+    defer scan_report.deinit();
     try fetcher.scanPackage(allocator, scan_target_dir, m.name, &.{}, &scan_report);
-    scan_report.?.printWarningCount(m.name);
+    scan_report.printWarningCount(m.name);
     try release_fetch.verifySourceReleaseTreeHasNoBinaries(allocator, scan_target_dir, m.name);
 
     const lock_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ validate_dir, manifest.LOCK_FILE });
@@ -3208,6 +3208,18 @@ fn validatePublishPackage(
         }
         return error.LicenseCheckFailed;
     }
+    if (pst) |st| for (pub_entries) |*e| {
+        if (e.isTransitive()) continue;
+        const dep = m.findDepConst(e.name) orelse continue;
+        var opened_pkg = try st.openPackage(e.kind, e.name);
+        defer opened_pkg.deinit(allocator);
+        if (opened_pkg != .ok) return error.IoFailed;
+        fetcher.refuseChangedShim(allocator, pkg_dir_h.fd, "qpk publish: ", dep, opened_pkg.ok.fd) catch |err| {
+            if (err == error.HashMismatch)
+                std.debug.print("qpk publish: only committed files count; commit the shim and {s}\n", .{manifest.LOCK_FILE});
+            return err;
+        };
+    };
 
     const lic_s = std.mem.trim(u8, m.license orelse "", " \t\r\n");
     const is_official_repo = if (origin_slug) |s| trust.isOfficialRepoSlug(s) else false;
@@ -5697,6 +5709,23 @@ pub fn main(init: std.process.Init) u8 {
     return 0;
 }
 
+/// Refuses an address with a login on the command line or in a variable of qpk, before any other code can
+/// show it. The words after `--` are for a script, and a word with a space is a command, not an address.
+fn refuseLogins(raw_args: []const []const u8, cli_env: CliEnv) error{AddressHoldsLogin}!void {
+    for (raw_args, 0..) |word, i| {
+        if (std.mem.eql(u8, word, "--")) break;
+        if (std.mem.indexOfScalar(u8, word, ' ') != null or !address_mod.holdsLogin(word)) continue;
+        std.debug.print("qpk: argument {d} is an address with a login, which qpk does not take from there\n", .{i});
+        return error.AddressHoldsLogin;
+    }
+    inline for (.{ .qpk_registry_url, .qpk_github_api_url }) |variable| {
+        if (address_mod.holdsLogin(cli_env.cfg.get(variable) orelse "")) {
+            std.debug.print("qpk: {s} is an address with a login, which qpk does not take from there\n", .{qsenv.name(variable)});
+            return error.AddressHoldsLogin;
+        }
+    }
+}
+
 /// `command` becomes the command of the user as soon as it is known.
 fn run(init: std.process.Init, command: *?cli_args.CommandId) !void {
     const gpa = init.gpa;
@@ -5726,6 +5755,7 @@ fn run(init: std.process.Init, command: *?cli_args.CommandId) !void {
     }
 
     const raw_args = arg_list.items;
+    try refuseLogins(raw_args, cli_env);
     if (raw_args.len < 2) {
         cli_args.printGlobalUsage(gpa);
         return;

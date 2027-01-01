@@ -1247,14 +1247,11 @@ test "#1121 P1 (D5): discrete LeaseDomain.host_mapped is independent of VRAM and
     var kv_lease = try facts.ledger.lease(2 * PG, .device);
     errdefer kv_lease.release();
     var kv_k = try ctx.allocBufferWithPolicy(2048, .never, &kv_lease);
-    errdefer kv_k.deinit();
-    var kv_v = try ctx.allocBufferWithPolicy(2048, .never, &kv_lease);
-    kv_lease.release();
     var kv_closed = false;
-    defer if (!kv_closed) {
-        kv_v.deinit();
-        kv_k.deinit();
-    };
+    defer if (!kv_closed) kv_k.deinit();
+    var kv_v = try ctx.allocBufferWithPolicy(2048, .never, &kv_lease);
+    defer if (!kv_closed) kv_v.deinit();
+    kv_lease.release();
     try std.testing.expectEqual(ctx.holdContext(), kv_k.ownerHold().?.ctx);
     try std.testing.expectEqual(qs.ResidencyPolicy.never, kv_k.hold.?.policy);
     try std.testing.expectEqual(@as(u64, 4096), facts.ledger.reservedBytes());

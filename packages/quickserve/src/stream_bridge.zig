@@ -100,6 +100,9 @@ pub const RequestBridge = struct {
     ring: qst.SpscTokenRing(RING_CAPACITY) = .init(),
     logprob_ring: ?*SpscLogprobRing(RING_CAPACITY) = null,
     want_logprobs: bool = false,
+    /// Pre-allocated host-owned prompt logprob buffer (sized `prompt_len - 1` when `prompt_logprobs`
+    /// is requested; empty otherwise). Engine worker fills it on `.prefilled` with zero heap alloc.
+    prompt_logprobs_buf: []LogprobSnapshot = &.{},
     /// The client of the request, if it has one. Only the consumer uses it, which is the thread of that connection.
     client: ?*Connection = null,
 
@@ -110,6 +113,8 @@ pub const RequestBridge = struct {
     mu: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
     has_update: bool = false,
+    prefilled_done: bool = false,
+    prompt_logprobs_len: usize = 0,
     prompt_tokens: u32 = 0,
     cached_tokens: u32 = 0,
     invalid_event_failed: bool = false,
@@ -120,10 +125,19 @@ pub const RequestBridge = struct {
     finish_details: [qe.MAX_FINISH_DETAILS_BYTES]u8 = @splat(0),
 
     pub fn init(io: std.Io, logprob_ring: ?*SpscLogprobRing(RING_CAPACITY)) RequestBridge {
+        return initWithPromptLogprobs(io, logprob_ring, &.{});
+    }
+
+    pub fn initWithPromptLogprobs(
+        io: std.Io,
+        logprob_ring: ?*SpscLogprobRing(RING_CAPACITY),
+        prompt_logprobs_buf: []LogprobSnapshot,
+    ) RequestBridge {
         return .{
             .io = io,
             .logprob_ring = logprob_ring,
             .want_logprobs = logprob_ring != null,
+            .prompt_logprobs_buf = prompt_logprobs_buf,
         };
     }
 
@@ -177,6 +191,37 @@ pub const RequestBridge = struct {
                 }
                 self.cached_tokens = ev.cached;
                 if (ev.prompt_tokens > 0) self.prompt_tokens = ev.prompt_tokens;
+                const plps = ev.logprobsSlice();
+                if (plps.len > 0 and self.prompt_logprobs_buf.len > 0) {
+                    for (plps) |src_lp| {
+                        if (self.prompt_logprobs_len >= self.prompt_logprobs_buf.len) {
+                            self.invalid_event_failed = true;
+                            self.invalid_event_verdict = qe.Verdict.refuse(.failed, "engine emitted more prompt_logprobs than prompt tokens");
+                            self.has_update = true;
+                            self.cond.signal(self.io);
+                            self.mu.unlock(self.io);
+                            return .stop;
+                        }
+                        var snap: LogprobSnapshot = .{
+                            .token = src_lp.token,
+                            .logprob = src_lp.logprob,
+                        };
+                        const top_slice = src_lp.topSlice();
+                        const n_top = @min(top_slice.len, MAX_TOP_LOGPROBS);
+                        snap.top_count = @intCast(n_top);
+                        for (0..n_top) |j| {
+                            snap.top[j] = .{
+                                .token = top_slice[j].token,
+                                .logprob = top_slice[j].bias,
+                            };
+                        }
+                        self.prompt_logprobs_buf[self.prompt_logprobs_len] = snap;
+                        self.prompt_logprobs_len += 1;
+                    }
+                }
+                if (ev.prompt_tokens > 0 or plps.len == 0) {
+                    self.prefilled_done = true;
+                }
                 self.has_update = true;
                 self.cond.signal(self.io);
                 self.mu.unlock(self.io);
@@ -323,6 +368,85 @@ pub const RequestBridge = struct {
             self.has_update = false;
             self.mu.unlock(self.io);
         }
+    }
+
+    pub const PrefillWaitResult = union(enum) {
+        ready,
+        finished: TerminalState,
+        client_disconnected,
+    };
+
+    /// Consumer-only: wait until the terminal `.prefilled` event has been delivered (so all
+    /// prompt logprobs are populated), or the request finished/client disconnected first.
+    pub fn waitPrefilled(self: *RequestBridge) PrefillWaitResult {
+        while (true) {
+            self.mu.lockUncancelable(self.io);
+            if (self.prefilled_done) {
+                self.mu.unlock(self.io);
+                return .ready;
+            }
+            if (self.finished_atomic.load(.acquire)) {
+                const term: TerminalState = .{
+                    .reason = self.finish_reason,
+                    .verdict = self.finish_verdict,
+                    .prompt_tokens = self.prompt_tokens,
+                    .cached_tokens = self.cached_tokens,
+                    .overflowed = self.overflowed.load(.acquire),
+                    .stats = self.finish_stats,
+                    .finish_details = self.finish_details,
+                };
+                self.mu.unlock(self.io);
+                return .{ .finished = term };
+            }
+            if (self.client) |client| {
+                self.mu.unlock(self.io);
+                if (client.isClientGone()) return .client_disconnected;
+                self.mu.lockUncancelable(self.io);
+                if (self.prefilled_done) {
+                    self.mu.unlock(self.io);
+                    return .ready;
+                }
+                if (self.finished_atomic.load(.acquire)) {
+                    const term: TerminalState = .{
+                        .reason = self.finish_reason,
+                        .verdict = self.finish_verdict,
+                        .prompt_tokens = self.prompt_tokens,
+                        .cached_tokens = self.cached_tokens,
+                        .overflowed = self.overflowed.load(.acquire),
+                        .stats = self.finish_stats,
+                        .finish_details = self.finish_details,
+                    };
+                    self.mu.unlock(self.io);
+                    return .{ .finished = term };
+                }
+                self.cond.waitTimeout(self.io, &self.mu, .{
+                    .duration = .{
+                        .raw = std.Io.Duration.fromMilliseconds(CLIENT_DISCONNECT_POLL_MS),
+                        .clock = .awake,
+                    },
+                }) catch |err| switch (err) {
+                    error.Timeout => {},
+                    error.Canceled => {
+                        self.mu.unlock(self.io);
+                        return .client_disconnected;
+                    },
+                };
+                self.mu.unlock(self.io);
+            } else {
+                while (!self.prefilled_done and !self.finished_atomic.load(.acquire)) {
+                    self.cond.waitUncancelable(self.io, &self.mu);
+                }
+                self.mu.unlock(self.io);
+            }
+        }
+    }
+
+    /// Consumer-only: slice of captured prompt-token logprobs (`prompt[1..N]`), valid after
+    /// `waitPrefilled()` or `waitFinished()` until the bridge is destroyed.
+    pub fn promptLogprobs(self: *RequestBridge) []const LogprobSnapshot {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.prompt_logprobs_buf[0..self.prompt_logprobs_len];
     }
 
     /// Block until the engine has delivered `finished` so `*RequestBridge` (`Sink.ctx`)

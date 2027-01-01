@@ -1002,6 +1002,7 @@ pub fn handleChatCompletions(
     var gen = switch (openai.ActiveGeneration.startWithToolGate(
         io,
         gpa,
+        arena,
         host,
         tracker,
         prompt_tokens,

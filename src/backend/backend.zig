@@ -643,7 +643,7 @@ pub const VTable = struct {
     ) []const u8,
     kernelRelease: *const fn (kernel: *anyopaque) void,
 
-    // GPU Timeline Events (MTLSharedEvent / CUevent / hipEvent_t)
+    // GPU Timeline Events. `ev` is what `eventCreate` returned. Only Metal also takes an external `MTLSharedEvent`.
     eventCreate: *const fn (dev: *anyopaque) Error!*anyopaque,
     eventRelease: *const fn (ev: *anyopaque) void,
     eventValue: *const fn (ev: *anyopaque) u64,

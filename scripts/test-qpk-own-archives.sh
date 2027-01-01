@@ -37,15 +37,15 @@ field() {
   awk -v key="$2:" '/^[^ #]/ {section = $1} section == "package:" && $1 == key {print $2; exit}' "$1"
 }
 
-# check <package> <copy>: the output goes to $work/<package>-<copy>.txt, the exit code to the .rc beside it
+# check <package> <copy> <folder>: the output goes to $work/<package>-<copy>.txt, the exit code to the .rc beside it
 check() {
-  local package="$1" repo="$work/$2" dir="$work/$1-$2" archive args=(--package "$1") rc=0
-  if [[ "$package" == quicksilver-core ]]; then
-    args=(--folder src)
-  elif [[ "$package" == quickpack ]]; then
-    archive="$dir/$package-$(field "$repo/packages/$package/quickpack.yaml" version)-source.tar.gz"
+  local package="$1" repo="$work/$2" folder="$3" dir="$work/$1-$2" archive args=(--package "$1") rc=0
+  # qpk finds a package by its name only under packages/.
+  [[ "$folder" == packages/* ]] || args=(--folder "$folder")
+  if [[ "$package" == quickpack ]]; then
+    archive="$dir/$package-$(field "$repo/$folder/quickpack.yaml" version)-source.tar.gz"
     mkdir -p "$dir"
-    "$repo/scripts/qpk-source-archive.sh" "$archive"
+    "$repo/scripts/qpk-source-archive.sh" "$archive" >"$dir.txt" 2>&1 || { echo 1 >"$dir.rc"; return; }
     args+=(--source-archive "$archive")
   fi
   (cd "$repo" && "$qpk" publish --check "${args[@]}") >"$dir.txt" 2>&1 || rc=$?
@@ -64,13 +64,15 @@ bash "$work/real/scripts/quicktok/prepare-publish.sh" "$qpk" >"$work/adapter.txt
 }
 
 packages=()
+folders=()
 tags=()
-while IFS= read -r manifest; do
-  manifest="$work/real/$manifest"
+while IFS= read -r path; do
+  manifest="$work/real/$path"
   [[ "$(field "$manifest" publish)" != false ]] || continue
   name=$(field "$manifest" name)
   prefix=$(field "$manifest" tag_prefix)
   packages+=("$name")
+  folders+=("${path%/quickpack.yaml}")
   tags+=("${prefix:-$name}-v$(field "$manifest" version)")
 done < <(git -C "$work/real" ls-files '*/quickpack.yaml')
 [[ " ${packages[*]} " == *" quickpack "* && " ${packages[*]} " == *" quickserve "* ]] || fail "the list of packages is not complete: ${packages[*]}"
@@ -80,9 +82,9 @@ export -f check field
 export qpk work
 # shellcheck disable=SC2016 # the inner bash expands them
 {
-  printf '%s real\n' "${packages[@]}"
-  echo "quickserve bare"
-} | xargs -P 4 -L 1 bash -euo pipefail -c 'check "$1" "$2"' check
+  for i in "${!packages[@]}"; do echo "${packages[$i]} real ${folders[$i]}"; done
+  echo "quickserve bare packages/quickserve"
+} | xargs -P 4 -L 1 bash -euo pipefail -c 'check "$1" "$2" "$3"' check
 
 refused=()
 for i in "${!packages[@]}"; do

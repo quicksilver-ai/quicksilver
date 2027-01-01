@@ -6,6 +6,7 @@ const fsopen = @import("fsopen");
 const backend_catalog = @import("backend_catalog");
 const qsyaml = @import("qsyaml");
 const qpk_build_opts = @import("qpk_build_opts");
+const address = @import("address.zig");
 const command_text = @import("command_text.zig");
 const semver = @import("semver.zig");
 const manifest_schema = @import("manifest_schema.zig");
@@ -2785,6 +2786,24 @@ fn setOptDup(a: Allocator, slot: *?[]u8, value: []const u8) !void {
     slot.* = dup;
 }
 
+/// Refuses `text`, the address of the dependency `name`, if it holds a login. The message does not show it.
+fn refuseLogin(name: ?[]const u8, text: []const u8) error{AddressHoldsLogin}!void {
+    if (!address.holdsLogin(text)) return;
+    if (name) |n| std.debug.print("qpk: the address of dependency '{f}' holds a login, which qpk does not take from there\n", .{ScreenText{ .text = n }});
+    return error.AddressHoldsLogin;
+}
+
+/// The same for every key of a dependency that can hold an address. Call this before any value is split or shown.
+pub fn refuseLoginIn(name: []const u8, entries: *const qsyaml.Map, where: ?*qsyaml.Diagnostic) error{AddressHoldsLogin}!void {
+    for ([_][]const u8{ "source", "repo", "url", "path" }) |key| {
+        const node = entries.get(key) orelse continue;
+        if (node.* == .scalar) refuseLogin(name, node.scalar.text) catch |err| {
+            if (where) |diag| notePlace(diag, entries, key, "");
+            return err;
+        };
+    }
+}
+
 fn parseDepFromMap(
     a: Allocator,
     name: []const u8,
@@ -2798,6 +2817,7 @@ fn parseDepFromMap(
         return error.GitMetadataPath;
     }
     if (!isSafeName(name)) return error.InvalidName;
+    try refuseLoginIn(name, entries, where);
     entries.expectOnly(allowed_keys, where) catch return error.InvalidManifest;
     if (entries.get("target") != null) {
         std.debug.print(
@@ -3086,6 +3106,7 @@ fn parsePinnedFilesMap(a: Allocator, fmap: *const qsyaml.Map, dst: *std.ArrayLis
             .map => |*em| {
                 em.expectOnly(&PINNED_FILE_EXTRA_KEYS, where) catch return error.InvalidManifest;
                 const src_raw = em.getString("source", where) catch return error.InvalidManifest;
+                try refuseLogin(null, src_raw);
                 const sha_raw = em.getString("sha256", where) catch return error.InvalidManifest;
                 const sha_lo = parseLowerSha256(sha_raw) catch return error.InvalidSha256;
                 const src_path_opt = em.getOptionalString("path", where) catch return error.InvalidManifest;
@@ -3215,8 +3236,7 @@ fn isBackendFilesSection(section: []const u8) bool {
 /// any other section; the shell scripts read only the sections that they use.
 pub fn isKnownQpkPathsSection(section: []const u8) bool {
     if (isBackendFilesSection(section)) return true;
-    return std.mem.eql(u8, section, "qpk_packages") or std.mem.eql(u8, section, "qpk_archive") or
-        std.mem.eql(u8, section, "quickdevice_files") or std.mem.eql(u8, section, "qsrv_files");
+    return std.mem.eql(u8, section, "qpk_packages") or std.mem.eql(u8, section, "qpk_archive");
 }
 
 fn validateQpkPathsSectionCount(raw: []const u8, section: []const u8) ?usize {
@@ -3381,10 +3401,6 @@ pub const cuda_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_path
 pub const hip_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "hip_files");
 pub const rdna4_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "rdna4_files");
 
-/// Files that build a command package from source at one commit, in the same generated table.
-pub const quickdevice_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "quickdevice_files");
-pub const qsrv_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "qsrv_files");
-
 pub fn backendFilesForKind(kind: backend_catalog.Kind) []const []const u8 {
     return switch (kind) {
         .metal => &metal_backend_files,
@@ -3408,6 +3424,7 @@ pub fn parseShorthandSpec(
     explicit_name: ?[]const u8,
     explicit_kind: ?DepKind,
 ) !DepSpec {
+    try refuseLogin(explicit_name, spec_in);
     var spec = spec_in;
     var sha_opt: ?[]const u8 = null;
     if (std.mem.indexOf(u8, spec, "#sha256=")) |hash_idx| {
@@ -4080,6 +4097,33 @@ pub const LockDiagnostic = struct {
         @memcpy(self.package_buf[0..self.package_len], name[0..self.package_len]);
     }
 };
+
+test "error-path: Lockfile.removeLogins" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator) !void {
+            var lf = Lockfile.init(a);
+            defer lf.deinit();
+            for ([_][2][]const u8{ .{ "linux", "git+https://key@host/a.git" }, .{ "macos", "git+ssh://git@host/a.git" } }) |row| {
+                var sec = try LockSection.initCopy(a, row[0], "cpu", row[0], "arm64");
+                errdefer sec.deinit(a);
+                sec.resolution = @splat('0');
+                const entry: LockEntry = .{ .name = @constCast("a"), .kind = .lib, .source = .git, .resolved = @constCast(row[1]), .sha256 = @constCast("") };
+                try sec.entries.ensureTotalCapacity(a, 1);
+                sec.entries.appendAssumeCapacity(try entry.clone(a));
+                try lf.sections.append(a, sec);
+            }
+            try std.testing.expectEqualStrings("a", lf.entryWithLogin().?.name);
+            try std.testing.expectEqual(1, try lf.removeLogins());
+            try std.testing.expect(lf.entryWithLogin() == null);
+            try std.testing.expectEqualStrings("git+https://host/a.git", lf.sections.items[0].entries.items[0].resolved);
+            try std.testing.expect(lf.sections.items[0].resolution == null);
+            try std.testing.expectEqualStrings("git+ssh://git@host/a.git", lf.sections.items[1].entries.items[0].resolved);
+            try std.testing.expect(lf.sections.items[1].resolution != null);
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 4);
+}
 
 const VALUE_NOT_ALLOWED = "this value is not allowed";
 
@@ -5487,6 +5531,34 @@ pub const Lockfile = struct {
             }
         }
         try self.sections.append(self.allocator, section);
+    }
+
+    /// The first entry whose address holds a login, or null. An older qpk took such an address. Reading the
+    /// lock does not refuse it, because then also `qpk lock` could not keep the other versions.
+    pub fn entryWithLogin(self: *const Lockfile) ?*const LockEntry {
+        for (self.entries.items) |*e| if (address.holdsLogin(e.resolved)) return e;
+        for (self.sections.items) |*sec| for (sec.entries.items) |*e| if (address.holdsLogin(e.resolved)) return e;
+        return null;
+    }
+
+    /// Takes the logins out of all addresses. A section that changes is no longer complete, because its
+    /// `resolution` covered the old address. Returns the number of changed sections.
+    pub fn removeLogins(self: *Lockfile) Allocator.Error!usize {
+        var changed: usize = 0;
+        for (self.sections.items) |*sec| {
+            var found = false;
+            for (sec.entries.items) |*e| {
+                if (!address.holdsLogin(e.resolved)) continue;
+                const clean = try std.fmt.allocPrint(self.allocator, "{f}", .{address.WithoutLogins{ .text = e.resolved }});
+                self.allocator.free(e.resolved);
+                e.resolved = clean;
+                found = true;
+            }
+            if (!found) continue;
+            sec.resolution = null;
+            changed += 1;
+        }
+        return changed;
     }
 
     /// Single selector for Lock v4 sections: exact `(backend, os, arch)` triple match (#953).

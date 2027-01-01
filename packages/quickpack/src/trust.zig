@@ -1333,7 +1333,7 @@ pub fn verifyThirdPartySshRelease(
                 std.debug.print("qpk: refusing release for '{s}': release.pub digest mismatch\n", .{repo_slug});
                 return .failed_closed;
             }
-            std.debug.print("qpk: release.pub digest mismatch for unknown third-party publisher '{s}'; building from source\n", .{owner});
+            std.debug.print("qpk: release.pub digest mismatch for unknown third-party publisher '{s}'; using the source archive\n", .{owner});
             return .untrusted_fallback;
         }
     }
@@ -1346,7 +1346,7 @@ pub fn verifyThirdPartySshRelease(
             );
             return .failed_closed;
         }
-        std.debug.print("qpk: ssh-keygen not found; cannot verify third-party signature for '{s}', building from source\n", .{owner});
+        std.debug.print("qpk: ssh-keygen not found; cannot verify third-party signature for '{s}', using the source archive\n", .{owner});
         return .untrusted_fallback;
     }
 
@@ -1355,7 +1355,7 @@ pub fn verifyThirdPartySshRelease(
             std.debug.print("qpk: refusing release for '{s}': invalid release.pub\n", .{repo_slug});
             return .failed_closed;
         }
-        std.debug.print("qpk: invalid release.pub for unknown third-party publisher '{s}'; building from source\n", .{owner});
+        std.debug.print("qpk: invalid release.pub for unknown third-party publisher '{s}'; using the source archive\n", .{owner});
         return .untrusted_fallback;
     };
     defer pub_info.deinit(a);
@@ -1372,7 +1372,7 @@ pub fn verifyThirdPartySshRelease(
             std.debug.print("qpk: refusing release for '{s}': SHA256SUMS.sig does not match release.pub ({s})\n", .{ repo_slug, pub_info.fingerprint });
             return .failed_closed;
         }
-        std.debug.print("qpk: unverifiable signature for unknown third-party publisher '{s}'; building from source\n", .{owner});
+        std.debug.print("qpk: unverifiable signature for unknown third-party publisher '{s}'; using the source archive\n", .{owner});
         return .untrusted_fallback;
     }
 
@@ -1403,7 +1403,7 @@ pub fn verifyThirdPartySshRelease(
 
     // Sub-branch B3: Non-TTY or declined -> never write allowed_signers, build from source.
     std.debug.print(
-        "qpk: third-party publisher '{s}' ({s}, key {s}) is not trusted; run {f} or pass `--trust-publisher {s}={s}` to allow ready-built installs (building from source)\n",
+        "qpk: third-party publisher '{s}' ({s}, key {s}) is not trusted; run {f} or pass `--trust-publisher {s}={s}` to allow ready-built installs (using the source archive)\n",
         .{ owner, repo_slug, pub_info.fingerprint, process_scope.here(&.{.{ .id = .trust_add, .args = &.{ owner, "<key>" } }}), owner, pub_info.fingerprint },
     );
     return .untrusted_fallback;
