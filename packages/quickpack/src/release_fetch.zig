@@ -325,13 +325,13 @@ pub fn formatPrebuiltSelectionNoteAlloc(a: Allocator, asset: *const MetadataAsse
 }
 
 pub const SOURCE_FALLBACK_NO_MATCH_NOTE: []const u8 =
-    "no ready-built package for this machine: building from source, needs Zig 0.17.1";
+    "no ready-built package for this machine: using the source archive";
 pub const SOURCE_FALLBACK_FROM_SOURCE_NOTE: []const u8 =
-    "--from-source: building from source, needs Zig 0.17.1";
+    "--from-source: using the source archive";
 pub const SOURCE_FALLBACK_LOCKED_SOURCE_NOTE: []const u8 =
-    "locked source archive: building from source, needs Zig 0.17.1";
+    "using the locked source archive";
 pub const SOURCE_FALLBACK_UNSIGNED_THIRD_PARTY_NOTE: []const u8 =
-    "third-party ready-built package has no trusted publisher key: building from source, needs Zig 0.17.1";
+    "third-party ready-built package has no trusted publisher key: using the source archive";
 
 pub const HostAbiExpectation = struct {
     backend_abi: u32 = HOST_BACKEND_ABI,
@@ -522,7 +522,7 @@ pub const ReleaseMetadata = struct {
         return .{
             .asset = src,
             .selection_note = if (needed_os) |v|
-                try std.fmt.allocPrint(a, "ready-built package needs macOS {s} or newer (this machine runs macOS {s}): building from source, needs Zig 0.17.1", .{ v, host.os_version })
+                try std.fmt.allocPrint(a, "ready-built package needs macOS {s} or newer (this machine runs macOS {s}): using the source archive", .{ v, host.os_version })
             else
                 try a.dupe(u8, SOURCE_FALLBACK_NO_MATCH_NOTE),
         };
@@ -3376,7 +3376,7 @@ test "release_fetch (#1641): prebuilt constraint matrix (min_os, gpu_families, a
     {
         var old_os = m5_host;
         old_os.os_version = "26.1";
-        const want_note = "ready-built package needs macOS 26.2 or newer (this machine runs macOS 26.1): building from source, needs Zig 0.17.1";
+        const want_note = "ready-built package needs macOS 26.2 or newer (this machine runs macOS 26.1): using the source archive";
         var ch = (try qmeta.selectArchiveForHost(a, old_os, false)).?;
         defer ch.deinit(a);
         try std.testing.expect(!ch.asset.is_prebuilt);

@@ -833,15 +833,23 @@ def program_from_source(p: Project) -> None:
     plain = manifest.read_text()
     script = "scripts:\n  build: mkdir -p out && echo '#!/bin/sh' > out/tool && chmod 755 out/tool\n"
     manifest.write_text(plain + script)
-    p.ok("install")
+    building = "qpk: building 'dep'"
+    r = p.run("install")
+    assert r.returncode == 0 and building not in r.stderr, r.stderr[-400:]
     assert not p.file("dep", "out").exists(), "the script of a package without a command ran"
     manifest.write_text(plain + "bin:\n  tool: out/tool\n" + script)
     r = p.run("install")
     assert r.returncode != 0 and r.stderr.strip().endswith("error: BuildApprovalRequired"), r.stderr[-400:]
+    assert building not in r.stderr, r.stderr[-400:]
     p.ok("approve", "dep")
-    p.ok("install")
+    r = p.run("install")
+    assert r.returncode == 0 and r.stderr.count(building) == 1, r.stderr[-400:]
     assert p.file("dep", "out/tool").exists(), "the program was not built"
     p.ok("verify")
+    p.ok("clean")
+    r = p.run("install")
+    assert r.returncode == 0 and building not in r.stderr, "qpk says that it builds, but it took the stored build"
+    assert p.file("dep", "out/tool").exists(), "the stored build was not used"
     manifest.write_text(plain + "bin:\n  tool: out/other\n" + script)
     p.ok("approve", "dep")
     r = p.run("install")

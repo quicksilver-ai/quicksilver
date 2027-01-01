@@ -2474,7 +2474,7 @@ def main():
         for case, spec, folder in (("model", "github:demo/monorepo//packages/pkg-model@^0.1.0", "models/pkg-model"),
                                    ("no-kind", no_kind, "kernels/pkg-prebuilt")):
             project, said = add_alone(case, spec, t14_env)
-            assert said.count("ready-built for ") == 1 and "building from source" not in said, f"{case}:\n{said}"
+            assert said.count("ready-built for ") == 1 and "using the source archive" not in said, f"{case}:\n{said}"
             assert os.path.isdir(os.path.join(project, ".quickpack", folder, "zig-out/bin")), said
         _, said = add_alone("unknown-publisher", no_kind, d2_env)
         assert said.count("third-party ready-built package has no trusted publisher key") == 1 and "ready-built for " not in said, said
@@ -2642,9 +2642,9 @@ def main():
             nm_env = t14_env.copy()
             nm_env["QUICKPACK_HOME"] = os.path.join(work, "t15-nomatch-qpk-home")
             r_nm = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_nomatch, env=nm_env)
-            assert "no ready-built package for this machine: building from source" in r_nm.stderr, r_nm.stderr
+            assert "no ready-built package for this machine: using the source archive" in r_nm.stderr, r_nm.stderr
             _, said = add_alone("no-match", no_kind, t14_env)
-            assert said.count("no ready-built package for this machine: building from source") == 1 and "ready-built for " not in said, said
+            assert said.count("no ready-built package for this machine: using the source archive") == 1 and "ready-built for " not in said, said
             # Cross-machine lock identity (D3): Device C's lock (no matching prebuilt) MUST be
             # byte-identical to Device A's lock (prebuilt selected), including `archive_kind: prebuilt`
             # and `resolution:` digest, and BOTH must refuse `--from-source` identically!
@@ -2667,7 +2667,7 @@ def main():
             d3_c_env = t14_env.copy()
             d3_c_env["QUICKPACK_HOME"] = os.path.join(work, "t15-d3-c-home")
             r_d3c = run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=consumer_d3_c, env=d3_c_env)
-            assert "no ready-built package for this machine: building from source" in r_d3c.stderr, r_d3c.stderr
+            assert "no ready-built package for this machine: using the source archive" in r_d3c.stderr, r_d3c.stderr
             assert open(os.path.join(consumer_d3_c, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-source-archive"
             run_cmd([qpk, "verify", "--endpoint", "cpu"], cwd=consumer_d3_c, env=d3_c_env)
 

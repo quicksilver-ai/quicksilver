@@ -6295,7 +6295,7 @@ pub fn installDepWithOptions(
             std.mem.eql(u8, request.name, slot_name)
         else
             options.run_builds and options.explicit_allow_builds;
-        // An install never runs `scripts.build` of a dependency. The user asked for builds, so say it.
+        // An install runs the `scripts.build` only of a package with `bin:`. The user asked for builds, so say it.
         const own_build = if (effective_pkg_manifest) |pm| (if (pm.build_script) |*bs| bs.resolveForOs(options.target_triple.os) else null) else null;
         if (asked) if (own_build) |bcmd| {
             std.debug.print(
@@ -6740,6 +6740,7 @@ fn runPackageBuild(
                         zig_preflight.Error.ZigVersionMismatch => FetchError.ZigVersionMismatch,
                     };
                 }
+                std.debug.print("qpk: building '{s}'\n", .{slot_name});
                 // Isolated scratch build (#1315 item 3 Option A / #1272): run `build_cmd`
                 // inside a disposable `build_work` directory, admit it, copy admitted files
                 // into a fresh `build_clean` directory that the build process (and any detached
