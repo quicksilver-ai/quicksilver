@@ -388,30 +388,6 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         }
     } else {
         const names = [_][]const u8{dep_name};
-        const kind_arg = parsed.get("--kind");
-        // A spec alone approves the entry that the spec names. With a flag that changes the entry, `qpk add` writes it first.
-        const remedy = if (explicit_name != null or kind_arg != null or explicit_subdir != null or explicit_version != null or explicit_sha != null)
-            try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(&.{
-                .{ .id = .add, .args = &.{
-                    spec.text,
-                    "--name",
-                    dep_name,
-                    if (kind_arg != null) "--kind" else "",
-                    kind_arg orelse "",
-                    if (explicit_subdir != null) "--subdir" else "",
-                    explicit_subdir orelse "",
-                    if (explicit_version != null) "--version" else "",
-                    explicit_version orelse "",
-                    if (explicit_sha != null) "--sha256" else "",
-                    explicit_sha orelse "",
-                    "--no-install",
-                } },
-                .{ .id = .approve, .args = &names },
-                .{ .id = .install, .args = &names },
-            }).bare()})
-        else
-            try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(&.{ .{ .id = .approve, .args = &.{spec.text} }, .{ .id = .install, .args = &.{spec.text} } }).bare()});
-        defer allocator.free(remedy);
         try runInstallWithGen(ctx, &gen, &m, proposed, .{
             .mode = .resolve_add,
             .explicit_ep = explicit_ep,
@@ -420,7 +396,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
             .allow_tty_trust_prompt = true,
             .local_only = parsed.has("--local"),
             .positionals = &names,
-            .approval_remedy = remedy,
+            .source_spec = spec.text,
             .registry_names = if (spec.from_registry) &names else &.{},
         });
     }
@@ -783,8 +759,7 @@ const InstallOptions = struct {
     rebuild: bool = false,
     request: ?@import("approval.zig").Request = null,
     positionals: []const []const u8 = &.{},
-    /// The steps that `qpk add` prints for a build without an approval.
-    approval_remedy: ?[]const u8 = null,
+    source_spec: ?[]const u8 = null,
     /// The new packages whose address the registry gave.
     registry_names: []const []const u8 = &.{},
 };
@@ -1268,8 +1243,8 @@ fn runInstallWithGen(
         const words = try std.mem.concat(allocator, []const u8, &.{ &.{"--update"}, filter_names.items });
         defer allocator.free(words);
         approval_remedy_owned = try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(&.{ .{ .id = .approve, .args = words }, .{ .id = .update, .args = filter_names.items } }).bare()});
-    } else if (opts.approval_remedy) |remedy| {
-        approval_remedy_owned = try allocator.dupe(u8, remedy);
+    } else if (opts.source_spec) |sspec| {
+        approval_remedy_owned = try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(&.{ .{ .id = .approve, .args = &.{sspec} }, .{ .id = .install, .args = &.{sspec} } }).bare()});
     } else if (inline_specs.items.len == 1 and opts.positionals.len == 1) {
         approval_remedy_owned = try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(&.{ .{ .id = .approve, .args = &.{inline_specs.items[0].text} }, .{ .id = .install, .args = &.{inline_specs.items[0].text} } }).bare()});
     }

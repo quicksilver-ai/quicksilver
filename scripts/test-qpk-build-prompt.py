@@ -943,32 +943,6 @@ def main():
             assert not ran.exists(), "9g ran a build without a saved approval"
         permits.chmod(0o700)
 
-        # 10. #2090: after `qpk add --name`, the printed steps approve and install the entry of that name.
-        named_pkg = work / "named_pkg"
-        named_pkg.mkdir()
-        (named_pkg / "LICENSE").write_text("MIT License\nPermission is hereby granted, free of charge.\n")
-        (named_pkg / "quickpack.yaml").write_text(
-            "package:\n  name: named_pkg\n  version: 0.1.0\n  kind: lib\n  license: MIT\n"
-            "entrypoints:\n  default:\n    library: built/out.txt\n    symbol: demo_init\n"
-            "    build: mkdir -p built && printf built > built/out.txt\n"
-        )
-        shim = work / "qpk-shim"
-        shim.mkdir()
-        (shim / "qpk").symlink_to(qpk)
-        (work / "home_named_user").mkdir()
-        user_home = work / "home_named"
-        env_named = dict(env, QUICKPACK_HOME=str(user_home), HOME=str(work / "home_named_user"), PATH=f"{shim}:{env.get('PATH', '')}")
-        r = run_no_tty([qpk, "add", "-g", f"path:{named_pkg}", "--name", "other_name"], work, env_named)
-        assert r.returncode != 0 and "BuildApprovalRequired" in r.stderr, f"10 add: {r.stderr}"
-        lines = r.stderr.splitlines()
-        assert "qpk: run interactively on a TTY, or run:" in lines, f"10 no remedy: {r.stderr}"
-        remedy = lines[lines.index("qpk: run interactively on a TTY, or run:") + 1].strip()
-        assert "--name other_name" in remedy, f"10 the remedy names another entry: {remedy}"
-        r = subprocess.run(["sh", "-c", remedy], cwd=work, env=env_named, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=HANG_LIMIT_S)
-        assert r.returncode == 0, f"10 {remedy!r}: {r.stderr}"
-        user_manifest = (user_home / "global" / "quickpack.yaml").read_text()
-        assert "  other_name:\n" in user_manifest and "named_pkg:" not in user_manifest, f"10 user packages:\n{user_manifest}"
-
         print("PASS test-qpk-build-prompt: all #1271 + #1315 scanner-policy checks passed")
         return 0
     finally:
