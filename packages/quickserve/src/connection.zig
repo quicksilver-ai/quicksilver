@@ -132,6 +132,16 @@ pub const Connection = struct {
         return self.client_gone;
     }
 
+    /// Returns true when at least one unread byte is already buffered or readable from the socket
+    /// without waiting. Used by body readers to enter the body-read budget share only when waiting
+    /// on a slow client.
+    pub fn hasImmediateBytes(self: *const Connection) bool {
+        if (self.reader.bufferedLen() > 0) return true;
+        if (self.client_gone) return false;
+        var pfd = [_]std.posix.pollfd{.{ .fd = self.fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        return (std.posix.poll(&pfd, 0) catch return false) > 0;
+    }
+
     fn socketIsClosed(self: *const Connection) bool {
         const rdhup: i16 = if (@hasDecl(std.posix.POLL, "RDHUP")) std.posix.POLL.RDHUP else 0;
         var pfd = [_]std.posix.pollfd{.{ .fd = self.fd, .events = std.posix.POLL.IN | rdhup, .revents = 0 }};

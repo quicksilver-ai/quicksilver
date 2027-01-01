@@ -16,6 +16,7 @@ const quicktok = @import("quicktok");
 const engine_host = @import("engine_host.zig");
 const stream_bridge = @import("stream_bridge.zig");
 const diag = @import("diag.zig");
+const request_memory = @import("request_memory.zig");
 const tokenizer = @import("tokenizer.zig");
 const reasoning_mod = @import("reasoning.zig");
 const Connection = @import("connection.zig").Connection;
@@ -206,6 +207,83 @@ pub const ParseRootResult = union(enum) {
     ok: std.json.ObjectMap,
     err: ErrorResponse,
 };
+
+/// Maps an allocation failure during request read/parse/render/media preparation to HTTP 413
+/// (per-request memory limit exceeded), HTTP 429 (process-wide request memory limit exceeded),
+/// or HTTP 500 (backing allocator OOM).
+pub fn oomErrorResponse(req_alloc: ?*const request_memory.RequestAllocator, fallback_msg: []const u8) ErrorResponse {
+    if (req_alloc) |ra| {
+        if (ra.limitHit()) |hit| {
+            return switch (hit) {
+                .per_request => .{
+                    .status = .payload_too_large,
+                    .message = "request exceeds per-request memory limit",
+                    .err_type = "invalid_request_error",
+                    .code = "request_memory_limit",
+                },
+                .total => .{
+                    .status = .too_many_requests,
+                    .message = "server request memory limit reached; retry later",
+                    .err_type = "server_error",
+                    .code = "server_busy",
+                },
+            };
+        }
+    }
+    return .{
+        .status = .internal_server_error,
+        .message = fallback_msg,
+        .err_type = "server_error",
+    };
+}
+
+/// Copies stop sequences into `dst` so post-submit streaming/collection never reads from a
+/// freed prepare-phase arena.
+pub fn dupeStopsAlloc(dst: Allocator, stops: []const []const u8) Allocator.Error![]const []const u8 {
+    if (stops.len == 0) return &.{};
+    const out = try dst.alloc([]const u8, stops.len);
+    for (stops, 0..) |s, i| {
+        out[i] = try dst.dupe(u8, s);
+    }
+    return out;
+}
+
+/// Extracts exact raw JSON value slices for `known_keys` in one pass via `qsyaml.json`,
+/// skipping unknown top-level keys without allocating value trees.
+pub fn extractKnownRawFields(
+    scratch: Allocator,
+    body: []const u8,
+    comptime known_keys: []const []const u8,
+    out_values: *[known_keys.len]?[]const u8,
+) Allocator.Error!?ErrorResponse {
+    qsyaml.json.extractTopLevelRawValues(scratch, body, known_keys, out_values) catch |err| return switch (err) {
+        error.NestingTooDeep => .{
+            .status = .bad_request,
+            .message = "JSON request body exceeds maximum nesting depth (128)",
+            .err_type = "invalid_request_error",
+        },
+        error.NotJsonObject => .{
+            .status = .bad_request,
+            .message = "request body must be a JSON object",
+            .err_type = "invalid_request_error",
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidJson => .{
+            .status = .bad_request,
+            .message = "malformed JSON request body",
+            .err_type = "invalid_request_error",
+        },
+    };
+    return null;
+}
+
+/// Parses a single pre-sliced raw JSON field into `std.json.Value` inside `arena`.
+pub fn parseRawFieldValue(arena: Allocator, raw: []const u8) (Allocator.Error || error{InvalidJson})!std.json.Value {
+    return qsyaml.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidJson,
+    };
+}
 
 pub fn parseJsonObject(arena: Allocator, body: []const u8) ParseRootResult {
     const parsed = qsyaml.json.parseFromSlice(std.json.Value, arena, body, .{}) catch |err| switch (err) {
@@ -890,7 +968,143 @@ pub const ParseCompletionResult = union(enum) {
     err: ErrorResponse,
 };
 
-/// Parse and strictly validate a `POST /v1/completions` JSON payload using `arena`.
+const COMPLETION_KNOWN_KEYS = [_][]const u8{
+    "model",
+    "prompt",
+    "n",
+    "best_of",
+    "suffix",
+    "stream",
+    "stream_options",
+    "echo",
+    "max_tokens",
+    "temperature",
+    "top_p",
+    "top_k",
+    "min_p",
+    "presence_penalty",
+    "frequency_penalty",
+    "repetition_penalty",
+    "seed",
+    "stop",
+    "logit_bias",
+    "logprobs",
+};
+
+fn parsePromptRaw(
+    arena: Allocator,
+    prompt_raw: []const u8,
+    vocab_size: u32,
+) Allocator.Error!union(enum) { ok: CompletionPrompt, err: ErrorResponse } {
+    if (prompt_raw.len == 0) {
+        return .{ .err = .{
+            .status = .bad_request,
+            .message = "malformed JSON request body",
+            .err_type = "invalid_request_error",
+        } };
+    }
+    if (prompt_raw[0] == '"') {
+        const s = qsyaml.json.parseFromSliceLeaky([]const u8, arena, prompt_raw, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .err = .{
+                .status = .bad_request,
+                .message = "malformed JSON request body",
+                .err_type = "invalid_request_error",
+            } },
+        };
+        if (s.len == 0) return .{ .err = .{
+            .status = .bad_request,
+            .message = "'prompt' must not be empty",
+            .err_type = "invalid_request_error",
+            .param = "prompt",
+        } };
+        return .{ .ok = .{ .text = s } };
+    }
+    if (prompt_raw[0] == '[') {
+        if (qsyaml.json.parseU32ArrayAlloc(arena, prompt_raw)) |ids| {
+            if (vocab_size > 0) {
+                for (ids) |id| {
+                    if (id >= vocab_size) return .{ .err = .{
+                        .status = .bad_request,
+                        .message = "'prompt' token id out of range for model vocabulary",
+                        .err_type = "invalid_request_error",
+                        .param = "prompt",
+                    } };
+                }
+            }
+            return .{ .ok = .{ .tokens = ids } };
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EmptyArray => return .{ .err = .{
+                .status = .bad_request,
+                .message = "'prompt' must not be empty",
+                .err_type = "invalid_request_error",
+                .param = "prompt",
+            } },
+            error.BadTokenId => return .{ .err = .{
+                .status = .bad_request,
+                .message = "'prompt' token array elements must be non-negative integers",
+                .err_type = "invalid_request_error",
+                .param = "prompt",
+            } },
+            error.InvalidJson => return .{ .err = .{
+                .status = .bad_request,
+                .message = "malformed JSON request body",
+                .err_type = "invalid_request_error",
+            } },
+            error.NotArray, error.NotIntegerArray => {
+                // Fall back to Value for 1-element string arrays (e.g. `["hello"]`) or
+                // non-integer array error diagnostics.
+                const pv = parseRawFieldValue(arena, prompt_raw) catch |perr| switch (perr) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidJson => return .{ .err = .{
+                        .status = .bad_request,
+                        .message = "malformed JSON request body",
+                        .err_type = "invalid_request_error",
+                    } },
+                };
+                if (pv != .array or pv.array.items.len == 0) return .{ .err = .{
+                    .status = .bad_request,
+                    .message = "'prompt' must not be empty",
+                    .err_type = "invalid_request_error",
+                    .param = "prompt",
+                } };
+                switch (pv.array.items[0]) {
+                    .string => |s| {
+                        if (pv.array.items.len != 1) return .{ .err = .{
+                            .status = .bad_request,
+                            .message = "'prompt' string array must contain exactly 1 string in v1",
+                            .err_type = "invalid_request_error",
+                            .param = "prompt",
+                        } };
+                        if (s.len == 0) return .{ .err = .{
+                            .status = .bad_request,
+                            .message = "'prompt' must not be empty",
+                            .err_type = "invalid_request_error",
+                            .param = "prompt",
+                        } };
+                        return .{ .ok = .{ .text = s } };
+                    },
+                    else => return .{ .err = .{
+                        .status = .bad_request,
+                        .message = "'prompt' array must be a 1-element string array or non-empty token-ID array",
+                        .err_type = "invalid_request_error",
+                        .param = "prompt",
+                    } },
+                }
+            },
+        }
+    }
+    return .{ .err = .{
+        .status = .bad_request,
+        .message = "'prompt' must be a string, single-element string array, or token-ID array",
+        .err_type = "invalid_request_error",
+        .param = "prompt",
+    } };
+}
+
+/// Parse and strictly validate a `POST /v1/completions` JSON payload using `arena` in one pass,
+/// skipping unknown top-level fields without allocating value trees.
 pub fn parseCompletionRequest(
     arena: Allocator,
     body: []const u8,
@@ -898,89 +1112,41 @@ pub fn parseCompletionRequest(
     vocab_size: u32,
     defaults: qe.Sampling,
 ) Allocator.Error!ParseCompletionResult {
-    const root = switch (parseJsonObject(arena, body)) {
-        .ok => |obj| obj,
-        .err => |e| return .{ .err = e },
-    };
+    var vals: [COMPLETION_KNOWN_KEYS.len]?[]const u8 = undefined;
+    if (try extractKnownRawFields(arena, body, &COMPLETION_KNOWN_KEYS, &vals)) |e| {
+        return .{ .err = e };
+    }
+
+    var root: std.json.ObjectMap = .empty;
+    inline for (COMPLETION_KNOWN_KEYS, 0..) |k, idx| {
+        if (comptime std.mem.eql(u8, k, "prompt")) continue;
+        if (vals[idx]) |raw| {
+            const v = parseRawFieldValue(arena, raw) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidJson => return .{ .err = .{
+                    .status = .bad_request,
+                    .message = "malformed JSON request body",
+                    .err_type = "invalid_request_error",
+                } },
+            };
+            try root.put(arena, k, v);
+        }
+    }
 
     const model = switch (parseModel(root, served_model)) {
         .ok => |m| m,
         .err => |e| return .{ .err = e },
     };
 
-    // prompt (required: non-empty string, 1-element string array, or non-empty token-ID array)
-    const prompt_val = root.get("prompt") orelse return .{ .err = .{
+    const prompt_raw = vals[1] orelse return .{ .err = .{
         .status = .bad_request,
         .message = "missing required parameter 'prompt'",
         .err_type = "invalid_request_error",
         .param = "prompt",
     } };
-    const prompt: CompletionPrompt = switch (prompt_val) {
-        .string => |s| blk: {
-            if (s.len == 0) return .{ .err = .{
-                .status = .bad_request,
-                .message = "'prompt' must not be empty",
-                .err_type = "invalid_request_error",
-                .param = "prompt",
-            } };
-            break :blk .{ .text = s };
-        },
-        .array => |arr| blk: {
-            if (arr.items.len == 0) return .{ .err = .{
-                .status = .bad_request,
-                .message = "'prompt' must not be empty",
-                .err_type = "invalid_request_error",
-                .param = "prompt",
-            } };
-            switch (arr.items[0]) {
-                .string => |s| {
-                    if (arr.items.len != 1) return .{ .err = .{
-                        .status = .bad_request,
-                        .message = "'prompt' string array must contain exactly 1 string in v1",
-                        .err_type = "invalid_request_error",
-                        .param = "prompt",
-                    } };
-                    if (s.len == 0) return .{ .err = .{
-                        .status = .bad_request,
-                        .message = "'prompt' must not be empty",
-                        .err_type = "invalid_request_error",
-                        .param = "prompt",
-                    } };
-                    break :blk .{ .text = s };
-                },
-                .integer => {
-                    const ids = try arena.alloc(u32, arr.items.len);
-                    for (arr.items, 0..) |item, i| {
-                        const id = parseU32(item) orelse return .{ .err = .{
-                            .status = .bad_request,
-                            .message = "'prompt' token array elements must be non-negative integers",
-                            .err_type = "invalid_request_error",
-                            .param = "prompt",
-                        } };
-                        if (vocab_size > 0 and id >= vocab_size) return .{ .err = .{
-                            .status = .bad_request,
-                            .message = "'prompt' token id out of range for model vocabulary",
-                            .err_type = "invalid_request_error",
-                            .param = "prompt",
-                        } };
-                        ids[i] = id;
-                    }
-                    break :blk .{ .tokens = ids };
-                },
-                else => return .{ .err = .{
-                    .status = .bad_request,
-                    .message = "'prompt' array must be a 1-element string array or non-empty token-ID array",
-                    .err_type = "invalid_request_error",
-                    .param = "prompt",
-                } },
-            }
-        },
-        else => return .{ .err = .{
-            .status = .bad_request,
-            .message = "'prompt' must be a string, single-element string array, or token-ID array",
-            .err_type = "invalid_request_error",
-            .param = "prompt",
-        } },
+    const prompt: CompletionPrompt = switch (try parsePromptRaw(arena, prompt_raw, vocab_size)) {
+        .ok => |p| p,
+        .err => |e| return .{ .err = e },
     };
 
     if (parseNOne(root)) |e| return .{ .err = e };
@@ -2113,6 +2279,8 @@ pub fn drainStreamWithPassthrough(
 
 // ── POST /tokenize Handler ──────────────────────────────────────────────────
 
+const TOKENIZE_KNOWN_KEYS = [_][]const u8{ "content", "add_special" };
+
 /// Handle `POST /tokenize` (`{"content": string, "add_special": bool?}` -> `{"tokens": [u32...]}`).
 /// Empty `content` is permitted (used by KLD harnesses to probe BOS insertion).
 pub fn handleTokenize(
@@ -2121,16 +2289,32 @@ pub fn handleTokenize(
     tok: *const tokenizer.Tokenizer,
     body: []const u8,
 ) void {
-    const root = switch (parseJsonObject(arena, body)) {
-        .ok => |obj| obj,
-        .err => |e| {
-            respondError(req, arena, e);
-            return;
-        },
-    };
+    handleTokenizeWithBudget(req, arena, null, tok, body);
+}
 
-    const content_val = root.get("content") orelse {
-        respondError(req, arena, .{
+pub fn handleTokenizeWithBudget(
+    req: *std.http.Server.Request,
+    resp_arena: Allocator,
+    req_alloc: ?*request_memory.RequestAllocator,
+    tok: *const tokenizer.Tokenizer,
+    body: []const u8,
+) void {
+    var prep_impl = if (req_alloc) |ra| std.heap.ArenaAllocator.init(ra.allocator()) else null;
+    defer if (prep_impl) |*p| p.deinit();
+    const prep_arena = if (prep_impl) |*p| p.allocator() else resp_arena;
+
+    var vals: [TOKENIZE_KNOWN_KEYS.len]?[]const u8 = undefined;
+    const extract_err = extractKnownRawFields(prep_arena, body, &TOKENIZE_KNOWN_KEYS, &vals) catch {
+        respondError(req, resp_arena, oomErrorResponse(req_alloc, "out of memory parsing request"));
+        return;
+    };
+    if (extract_err) |e| {
+        respondError(req, resp_arena, e);
+        return;
+    }
+
+    const content_raw = vals[0] orelse {
+        respondError(req, resp_arena, .{
             .status = .bad_request,
             .message = "missing required parameter 'content'",
             .err_type = "invalid_request_error",
@@ -2138,26 +2322,47 @@ pub fn handleTokenize(
         });
         return;
     };
-    const content = switch (content_val) {
-        .string => |s| s,
-        else => {
-            respondError(req, arena, .{
+    if (content_raw.len == 0 or content_raw[0] != '"') {
+        respondError(req, resp_arena, .{
+            .status = .bad_request,
+            .message = "'content' must be a string",
+            .err_type = "invalid_request_error",
+            .param = "content",
+        });
+        return;
+    }
+    const content = qsyaml.json.parseFromSliceLeaky([]const u8, prep_arena, content_raw, .{}) catch |err| {
+        if (err == error.OutOfMemory) {
+            respondError(req, resp_arena, oomErrorResponse(req_alloc, "out of memory parsing request"));
+        } else {
+            respondError(req, resp_arena, .{
                 .status = .bad_request,
-                .message = "'content' must be a string",
+                .message = "malformed JSON request body",
                 .err_type = "invalid_request_error",
-                .param = "content",
             });
-            return;
-        },
+        }
+        return;
     };
 
     var add_special = true;
-    if (root.get("add_special")) |v| {
+    if (vals[1]) |as_raw| {
+        const v = parseRawFieldValue(prep_arena, as_raw) catch |err| {
+            if (err == error.OutOfMemory) {
+                respondError(req, resp_arena, oomErrorResponse(req_alloc, "out of memory parsing request"));
+            } else {
+                respondError(req, resp_arena, .{
+                    .status = .bad_request,
+                    .message = "malformed JSON request body",
+                    .err_type = "invalid_request_error",
+                });
+            }
+            return;
+        };
         switch (v) {
             .bool => |b| add_special = b,
             .null => {},
             else => {
-                respondError(req, arena, .{
+                respondError(req, resp_arena, .{
                     .status = .bad_request,
                     .message = "'add_special' must be a boolean",
                     .err_type = "invalid_request_error",
@@ -2168,28 +2373,29 @@ pub fn handleTokenize(
         }
     }
 
-    const ids = tok.encodePlainAlloc(arena, content, add_special) catch |err| {
+    const ids = tok.encodePlainAlloc(prep_arena, content, add_special) catch |err| {
         switch (err) {
-            error.TokenizerOverflow => respondError(req, arena, .{
+            error.OutOfMemory => respondError(req, resp_arena, oomErrorResponse(req_alloc, "tokenization failed")),
+            error.TokenizerOverflow => respondError(req, resp_arena, .{
                 .status = .bad_request,
                 .message = "content exceeds maximum token length",
                 .err_type = "invalid_request_error",
                 .param = "content",
                 .code = "context_length_exceeded",
             }),
-            error.InvalidUtf8 => respondError(req, arena, .{
+            error.InvalidUtf8 => respondError(req, resp_arena, .{
                 .status = .bad_request,
                 .message = "content must be valid UTF-8",
                 .err_type = "invalid_request_error",
                 .param = "content",
             }),
-            error.TokenizerUnavailable => respondError(req, arena, .{
+            error.TokenizerUnavailable => respondError(req, resp_arena, .{
                 .status = .bad_request,
                 .message = "failed to tokenize content with active tokenizer",
                 .err_type = "invalid_request_error",
                 .code = "tokenizer_error",
             }),
-            else => respondError(req, arena, .{
+            else => respondError(req, resp_arena, .{
                 .status = .internal_server_error,
                 .message = "tokenization failed",
                 .err_type = "server_error",
@@ -2198,7 +2404,7 @@ pub fn handleTokenize(
         return;
     };
 
-    var aw: std.Io.Writer.Allocating = .init(arena);
+    var aw: std.Io.Writer.Allocating = .init(resp_arena);
     const w = &aw.writer;
     const ok = blk: {
         w.writeAll("{\"tokens\":[") catch break :blk false;
@@ -2210,7 +2416,7 @@ pub fn handleTokenize(
         break :blk true;
     };
     if (!ok) {
-        respondError(req, arena, .{
+        respondError(req, resp_arena, .{
             .status = .internal_server_error,
             .message = "out of memory formatting response",
             .err_type = "server_error",
@@ -2218,7 +2424,7 @@ pub fn handleTokenize(
         return;
     }
     const payload = aw.toOwnedSlice() catch {
-        respondError(req, arena, .{
+        respondError(req, resp_arena, .{
             .status = .internal_server_error,
             .message = "out of memory formatting response",
             .err_type = "server_error",
@@ -2459,27 +2665,50 @@ pub fn handleCompletions(
     diag_ctx: DiagContext,
     prompt_logits_dump_enabled: bool,
 ) void {
+    handleCompletionsWithBudget(req, io, arena, gpa, null, null, host, tok, body, defaults, tracker, diag_ctx, prompt_logits_dump_enabled);
+}
+
+/// Handle `POST /v1/completions` with two-phase memory accounting: all prepare-phase memory
+/// (`body_owned` and `prepare_arena` backed by `req_alloc`) is freed immediately after
+/// `ActiveGeneration.startWithCacheAndPromptLogprobs` returns, before waiting or streaming.
+pub fn handleCompletionsWithBudget(
+    req: *std.http.Server.Request,
+    io: std.Io,
+    resp_arena: Allocator,
+    gpa: Allocator,
+    req_alloc: ?*request_memory.RequestAllocator,
+    body_owned: ?*std.ArrayList(u8),
+    host: *engine_host.EngineHost,
+    tok: *const tokenizer.Tokenizer,
+    body: []const u8,
+    defaults: qe.Sampling,
+    tracker: ?InflightTracker,
+    diag_ctx: DiagContext,
+    prompt_logits_dump_enabled: bool,
+) void {
+    const work_alloc = if (req_alloc) |ra| ra.allocator() else gpa;
+    var prep_arena_impl = std.heap.ArenaAllocator.init(work_alloc);
+    var prep_released = false;
+    defer if (!prep_released) prep_arena_impl.deinit();
+    const prep_arena = prep_arena_impl.allocator();
+
     const t_parse_start = std.Io.Clock.awake.now(io).nanoseconds;
-    const parsed_res = parseCompletionRequest(arena, body, host.servedModelName(), host.info.vocab_size, defaults) catch {
-        respondError(req, arena, .{
-            .status = .internal_server_error,
-            .message = "out of memory parsing request",
-            .err_type = "server_error",
-        });
+    const parsed_res = parseCompletionRequest(prep_arena, body, host.servedModelName(), host.info.vocab_size, defaults) catch {
+        respondError(req, resp_arena, oomErrorResponse(req_alloc, "out of memory parsing request"));
         return;
     };
     const t_after_parse = std.Io.Clock.awake.now(io).nanoseconds;
     const comp_req = switch (parsed_res) {
         .ok => |r| r,
         .err => |e| {
-            respondError(req, arena, e);
+            respondError(req, resp_arena, e);
             return;
         },
     };
 
     if (prompt_logits_dump_enabled and comp_req.echo) {
         if (comp_req.logprobs == 0) {
-            respondError(req, arena, .{
+            respondError(req, resp_arena, .{
                 .status = .bad_request,
                 .message = "'echo' without 'logprobs' is refused when --prompt-logits-dump is enabled",
                 .err_type = "invalid_request_error",
@@ -2488,7 +2717,7 @@ pub fn handleCompletions(
             return;
         }
         if (comp_req.stream) {
-            respondError(req, arena, .{
+            respondError(req, resp_arena, .{
                 .status = .bad_request,
                 .message = "'stream=true' with 'echo' and 'logprobs' is refused when --prompt-logits-dump is enabled",
                 .err_type = "invalid_request_error",
@@ -2500,28 +2729,29 @@ pub fn handleCompletions(
 
     // Tokenize raw completion prompt as plain text (add_special_tokens=true, never recognizing control tokens).
     const prompt_tokens: []const u32 = switch (comp_req.prompt) {
-        .text => |prompt_str| tok.encodePlainAlloc(arena, prompt_str, true) catch |err| {
+        .text => |prompt_str| tok.encodePlainAlloc(prep_arena, prompt_str, true) catch |err| {
             switch (err) {
-                error.TokenizerOverflow => respondError(req, arena, .{
+                error.OutOfMemory => respondError(req, resp_arena, oomErrorResponse(req_alloc, "tokenization failed")),
+                error.TokenizerOverflow => respondError(req, resp_arena, .{
                     .status = .bad_request,
                     .message = "prompt exceeds maximum token length",
                     .err_type = "invalid_request_error",
                     .param = "prompt",
                     .code = "context_length_exceeded",
                 }),
-                error.InvalidUtf8 => respondError(req, arena, .{
+                error.InvalidUtf8 => respondError(req, resp_arena, .{
                     .status = .bad_request,
                     .message = "prompt must be valid UTF-8",
                     .err_type = "invalid_request_error",
                     .param = "prompt",
                 }),
-                error.TokenizerUnavailable => respondError(req, arena, .{
+                error.TokenizerUnavailable => respondError(req, resp_arena, .{
                     .status = .bad_request,
                     .message = "failed to tokenize prompt with active tokenizer",
                     .err_type = "invalid_request_error",
                     .code = "tokenizer_error",
                 }),
-                else => respondError(req, arena, .{
+                else => respondError(req, resp_arena, .{
                     .status = .internal_server_error,
                     .message = "tokenization failed",
                     .err_type = "server_error",
@@ -2534,7 +2764,7 @@ pub fn handleCompletions(
     const t_after_tok = std.Io.Clock.awake.now(io).nanoseconds;
 
     if (prompt_tokens.len == 0) {
-        respondError(req, arena, .{
+        respondError(req, resp_arena, .{
             .status = .bad_request,
             .message = "prompt tokenized to zero tokens",
             .err_type = "invalid_request_error",
@@ -2544,7 +2774,7 @@ pub fn handleCompletions(
     }
 
     const prompt_len_u32: u32 = std.math.cast(u32, prompt_tokens.len) orelse {
-        respondError(req, arena, .{
+        respondError(req, resp_arena, .{
             .status = .bad_request,
             .message = "prompt exceeds maximum token length",
             .err_type = "invalid_request_error",
@@ -2557,15 +2787,28 @@ pub fn handleCompletions(
     const max_tokens = switch (resolveMaxTokens(host.info.context_window, prompt_len_u32, comp_req.max_tokens, .max_tokens, "prompt")) {
         .ok => |mt| mt,
         .err => |e| {
-            respondError(req, arena, e);
+            respondError(req, resp_arena, e);
             return;
         },
     };
 
+    // Copy only the small post-submit fields needed during response formatting into `resp_arena`
+    // so `prep_arena` and `body_owned` can be destroyed immediately after `submit`.
+    const resp_model = resp_arena.dupe(u8, comp_req.model) catch {
+        respondError(req, resp_arena, .{ .status = .internal_server_error, .message = "out of memory", .err_type = "server_error" });
+        return;
+    };
+    const resp_stops = dupeStopsAlloc(resp_arena, comp_req.sampling.stops) catch {
+        respondError(req, resp_arena, .{ .status = .internal_server_error, .message = "out of memory", .err_type = "server_error" });
+        return;
+    };
     const echo_text: []const u8 = if (comp_req.echo) switch (comp_req.prompt) {
-        .text => |s| s,
-        .tokens => |ids| decodeEchoPromptAlloc(arena, tok, ids) catch {
-            respondError(req, arena, .{
+        .text => |s| resp_arena.dupe(u8, s) catch {
+            respondError(req, resp_arena, .{ .status = .internal_server_error, .message = "out of memory", .err_type = "server_error" });
+            return;
+        },
+        .tokens => |ids| decodeEchoPromptAlloc(resp_arena, tok, ids) catch {
+            respondError(req, resp_arena, .{
                 .status = .internal_server_error,
                 .message = "failed to decode echoed prompt tokens",
                 .err_type = "server_error",
@@ -2573,8 +2816,19 @@ pub fn handleCompletions(
             return;
         },
     } else "";
+    const echo_lp_tokens: []const u32 = if (comp_req.echo and comp_req.logprobs > 0)
+        (resp_arena.dupe(u32, prompt_tokens) catch {
+            respondError(req, resp_arena, .{ .status = .internal_server_error, .message = "out of memory", .err_type = "server_error" });
+            return;
+        })
+    else
+        &.{};
+    const req_stream = comp_req.stream;
+    const req_include_usage = comp_req.include_usage;
+    const req_echo = comp_req.echo;
+    const req_logprobs = comp_req.logprobs;
 
-    const want_prompt_logprobs = comp_req.echo and comp_req.logprobs > 0 and host.info.caps.prompt_logprobs;
+    const want_prompt_logprobs = req_echo and req_logprobs > 0 and host.info.caps.prompt_logprobs;
     const req_cache: qe.CacheHint = if (want_prompt_logprobs)
         .{ .cold = true, .keep = false }
     else
@@ -2582,7 +2836,7 @@ pub fn handleCompletions(
 
     var req_diag = diag_ctx;
     req_diag.route = .completions;
-    req_diag.stream = comp_req.stream;
+    req_diag.stream = req_stream;
     req_diag.timing = .{
         .body_ms = if (diag_ctx.t_start_wall_ns) |tsw|
             (if (diag_ctx.t_after_body_wall_ns) |tbw| diag.elapsedMsNs(tsw, tbw) else 0.0)
@@ -2592,23 +2846,32 @@ pub fn handleCompletions(
         .template_ms = 0.0,
         .tok_ms = diag.elapsedMsNs(t_after_parse, t_after_tok),
     };
-    var gen = switch (ActiveGeneration.startWithCacheAndPromptLogprobs(
+    const start_res = ActiveGeneration.startWithCacheAndPromptLogprobs(
         io,
         gpa,
-        arena,
+        resp_arena,
         host,
         tracker,
         prompt_tokens,
         max_tokens,
         comp_req.sampling,
-        comp_req.logprobs,
+        req_logprobs,
         want_prompt_logprobs,
         req_cache,
         req_diag,
-    )) {
+    );
+    // Free all prepare-phase allocations (body, parse state, prompt tokens) immediately after submit.
+    prep_arena_impl.deinit();
+    prep_released = true;
+    if (body_owned) |b| {
+        b.deinit(work_alloc);
+        b.* = .empty;
+    }
+
+    var gen = switch (start_res) {
         .ok => |g| g,
         .err => |e| {
-            respondError(req, arena, e);
+            respondError(req, resp_arena, e);
             return;
         },
     };
@@ -2618,7 +2881,7 @@ pub fn handleCompletions(
     const cmpl_id = std.fmt.bufPrint(&id_buf, "cmpl-{d}", .{gen.req_id}) catch "cmpl-0";
     const created: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
 
-    if (comp_req.stream) {
+    if (req_stream) {
         var stream_buf: [4096]u8 = undefined;
         var stream = SseStream.begin(
             req,
@@ -2628,13 +2891,13 @@ pub fn handleCompletions(
             .completions,
             cmpl_id,
             created,
-            comp_req.model,
-            comp_req.include_usage,
+            resp_model,
+            req_include_usage,
         ) orelse return;
         defer stream.deinit();
 
         var initial_emitted: usize = 0;
-        if (comp_req.echo) {
+        if (req_echo) {
             if (want_prompt_logprobs) {
                 switch (gen.waitPrefilled()) {
                     .ready => {},
@@ -2654,7 +2917,7 @@ pub fn handleCompletions(
                     },
                 }
                 const echo_prompt_lps = gen.promptLogprobs();
-                if (prompt_tokens.len > 1 and echo_prompt_lps.len != prompt_tokens.len - 1) {
+                if (echo_lp_tokens.len > 1 and echo_prompt_lps.len != echo_lp_tokens.len - 1) {
                     const term = gen.cancelAndDrain();
                     stream.finish(.{ .failed = .{
                         .diag_kind = .failed,
@@ -2662,7 +2925,7 @@ pub fn handleCompletions(
                     } });
                     return;
                 }
-                emitCompletionEchoDelta(&stream, tok, echo_text, prompt_tokens, echo_prompt_lps) catch |err| {
+                emitCompletionEchoDelta(&stream, tok, echo_text, echo_lp_tokens, echo_prompt_lps) catch |err| {
                     stream.finish(if (err == error.WriteFailed)
                         .{ .disconnected = null }
                     else
@@ -2685,7 +2948,7 @@ pub fn handleCompletions(
             .stream = &stream,
             .tok = tok,
         };
-        switch (drainStream(arena, &gen, tok, comp_req.sampling.stops, initial_emitted, null, &stream, emitter)) {
+        switch (drainStream(resp_arena, &gen, tok, resp_stops, initial_emitted, null, &stream, emitter)) {
             .ok => |res| {
                 if (std.mem.eql(u8, res.summary.finish_reason, "error")) {
                     stream.finish(.{ .failed = .{
@@ -2711,11 +2974,11 @@ pub fn handleCompletions(
         return;
     }
 
-    const prefix = if (comp_req.echo) echo_text else "";
-    const collected = switch (collectNonStreaming(arena, &gen, tok, comp_req.sampling.stops, prefix, null)) {
+    const prefix = if (req_echo) echo_text else "";
+    const collected = switch (collectNonStreaming(resp_arena, &gen, tok, resp_stops, prefix, null)) {
         .ok => |c| c,
         .err => |e| {
-            respondError(req, arena, e);
+            respondError(req, resp_arena, e);
             return;
         },
         .disconnected => {
@@ -2724,14 +2987,14 @@ pub fn handleCompletions(
         },
     };
 
-    if (want_prompt_logprobs and prompt_tokens.len > 1) {
+    if (want_prompt_logprobs and echo_lp_tokens.len > 1) {
         const got_plps = gen.promptLogprobs().len;
         // Legacy dump-only engines (e.g. --prompt-logits-dump without inline .prefilled logprobs)
         // emit 0 prompt logprobs; keep 200 + null prompt entries in dump mode, while still failing
         // closed on any partial count (and on 0 when dump mode is off).
         const allow_zero_dump_only = prompt_logits_dump_enabled and got_plps == 0;
-        if (!allow_zero_dump_only and got_plps != prompt_tokens.len - 1) {
-            respondError(req, arena, .{
+        if (!allow_zero_dump_only and got_plps != echo_lp_tokens.len - 1) {
+            respondError(req, resp_arena, .{
                 .status = .internal_server_error,
                 .message = "engine returned incomplete prompt logprobs",
                 .err_type = "server_error",
@@ -2740,20 +3003,19 @@ pub fn handleCompletions(
         }
     }
 
-    var aw: std.Io.Writer.Allocating = .init(arena);
+    var aw: std.Io.Writer.Allocating = .init(resp_arena);
     const w = &aw.writer;
     const json_ok = blk: {
         w.writeAll("{\"id\":") catch break :blk false;
         std.json.Stringify.encodeJsonString(cmpl_id, .{}, w) catch break :blk false;
         w.print(",\"object\":\"text_completion\",\"created\":{d},\"model\":", .{created}) catch break :blk false;
-        std.json.Stringify.encodeJsonString(comp_req.model, .{}, w) catch break :blk false;
+        std.json.Stringify.encodeJsonString(resp_model, .{}, w) catch break :blk false;
         w.writeAll(",\"choices\":[{\"text\":") catch break :blk false;
         std.json.Stringify.encodeJsonString(collected.text, .{}, w) catch break :blk false;
         w.writeAll(",\"index\":0,\"logprobs\":") catch break :blk false;
-        if (comp_req.logprobs > 0) {
-            const echo_lp_tokens: []const u32 = if (comp_req.echo) prompt_tokens else &.{};
-            const echo_prompt_lps: []const stream_bridge.LogprobSnapshot = if (comp_req.echo) gen.promptLogprobs() else &.{};
-            writeCompletionLogprobsJson(arena, w, tok, echo_lp_tokens, echo_prompt_lps, collected.logprobs, collected.offsets) catch break :blk false;
+        if (req_logprobs > 0) {
+            const echo_prompt_lps: []const stream_bridge.LogprobSnapshot = if (req_echo) gen.promptLogprobs() else &.{};
+            writeCompletionLogprobsJson(resp_arena, w, tok, echo_lp_tokens, echo_prompt_lps, collected.logprobs, collected.offsets) catch break :blk false;
         } else {
             w.writeAll("null") catch break :blk false;
         }
@@ -2766,13 +3028,40 @@ pub fn handleCompletions(
         break :blk true;
     };
     if (!json_ok) {
-        respondError(req, arena, .{ .status = .internal_server_error, .message = "out of memory formatting response", .err_type = "server_error" });
+        respondError(req, resp_arena, .{ .status = .internal_server_error, .message = "out of memory formatting response", .err_type = "server_error" });
         return;
     }
 
     const payload = aw.toOwnedSlice() catch {
-        respondError(req, arena, .{ .status = .internal_server_error, .message = "out of memory formatting response", .err_type = "server_error" });
+        respondError(req, resp_arena, .{ .status = .internal_server_error, .message = "out of memory formatting response", .err_type = "server_error" });
         return;
     };
     respondJson(req, .ok, payload) catch {};
+}
+
+test "error-path: dupeStopsAlloc, extractKnownRawFields, parseRawFieldValue, parsePromptRaw" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn go(a: Allocator) !void {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const aa = arena.allocator();
+
+            const stops = try dupeStopsAlloc(aa, &.{ "a", "b" });
+            try std.testing.expectEqual(@as(usize, 2), stops.len);
+
+            const keys = [_][]const u8{ "model", "prompt" };
+            var vals: [keys.len]?[]const u8 = undefined;
+            const err = try extractKnownRawFields(aa, "{\"model\":\"m\",\"extra\":[1,2],\"prompt\":[1,2,3]}", &keys, &vals);
+            try std.testing.expect(err == null);
+
+            const mv = try parseRawFieldValue(aa, vals[0].?);
+            try std.testing.expectEqualStrings("m", mv.string);
+
+            const pr = try parsePromptRaw(aa, vals[1].?, 100);
+            try std.testing.expect(pr == .ok);
+            try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, pr.ok.tokens);
+        }
+    }.go, .{});
+    try std.testing.expect(runs >= 2);
 }

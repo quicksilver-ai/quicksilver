@@ -5847,8 +5847,8 @@ test "quickserve+quicktok: #2415 vision host pipeline e2e (PNG+JPEG decode, medi
             try std.testing.expect(!st.captured_cache.keep);
             try std.testing.expectEqual(@as(u32, 0), st.captured_cache.history_len);
 
-            // Global decoded media budget is released immediately after submit.
-            try std.testing.expectEqual(@as(usize, 0), qs.media.global_budget.currentUsed());
+            // Request memory budget (including decoded media) is released immediately after submit.
+            try std.testing.expectEqual(@as(usize, 0), srv.request_budget.currentTotalUsed());
         }
 
         // 2. Remote URL refused (SSRF defense) with 400 unsupported_image_uri.
@@ -5875,7 +5875,7 @@ test "quickserve+quicktok: #2415 vision host pipeline e2e (PNG+JPEG decode, medi
             defer r.deinit(gpa);
             try std.testing.expectEqual(@as(u16, 400), r.status);
             try std.testing.expect(std.mem.indexOf(u8, r.body, "invalid_image") != null);
-            try std.testing.expectEqual(@as(usize, 0), qs.media.global_budget.currentUsed());
+            try std.testing.expectEqual(@as(usize, 0), srv.request_budget.currentTotalUsed());
         }
 
         // 3b. More than 8 images in a single request fails closed with 400 image_too_large.
@@ -5896,11 +5896,11 @@ test "quickserve+quicktok: #2415 vision host pipeline e2e (PNG+JPEG decode, medi
             try std.testing.expect(std.mem.indexOf(u8, r.body, "image_too_large") != null);
         }
 
-        // 3c. B4: Exhausted process-wide decoded media memory budget fails closed with 429 server_busy.
+        // 3c. B4: Exhausted process-wide request memory budget fails closed with 429 server_busy.
         {
-            const saved_limit = qs.media.global_budget.limit;
-            qs.media.global_budget.limit = 2;
-            defer qs.media.global_budget.limit = saved_limit;
+            const saved_total = srv.request_budget.total_limit;
+            srv.request_budget.total_limit = 64;
+            defer srv.request_budget.total_limit = saved_total;
             const body = try std.fmt.allocPrint(
                 gpa,
                 "{{\"model\":\"vlm-test\",\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{s}\"}}}}]}}]}}",
@@ -5911,7 +5911,7 @@ test "quickserve+quicktok: #2415 vision host pipeline e2e (PNG+JPEG decode, medi
             defer r.deinit(gpa);
             try std.testing.expectEqual(@as(u16, 429), r.status);
             try std.testing.expect(std.mem.indexOf(u8, r.body, "server_busy") != null);
-            try std.testing.expectEqual(@as(usize, 0), qs.media.global_budget.currentUsed());
+            try std.testing.expectEqual(@as(usize, 0), srv.request_budget.currentTotalUsed());
         }
     }
 
@@ -5946,5 +5946,429 @@ test "quickserve+quicktok: #2415 vision host pipeline e2e (PNG+JPEG decode, medi
         defer r.deinit(gpa);
         try std.testing.expectEqual(@as(u16, 400), r.status);
         try std.testing.expect(std.mem.indexOf(u8, r.body, "unsupported_capability") != null);
+    }
+}
+
+const GatedChatToolState = struct {
+    io: std.Io,
+    mu: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    submitted: bool = false,
+    release: bool = false,
+    cancelled: bool = false,
+    stop_worker: bool = false,
+    pending_id: u64 = 0,
+    pending_prompt_len: u32 = 0,
+    pending_sink: qe.Sink = undefined,
+    emit_ids: []const u32 = &.{},
+
+    fn open(_: *const qe.Open, out_info: *qe.Info, out_verdict: *qe.Verdict) callconv(.c) ?*anyopaque {
+        const st = g_gated_chat_state orelse {
+            out_verdict.* = qe.Verdict.refuse(.failed, "missing gated chat state");
+            return null;
+        };
+        out_info.* = .{
+            .caps = .{ .tool_gate = true, .batches = true },
+            .context_window = 2_000_000,
+            .vocab_size = 256,
+            .max_concurrent = 4,
+        };
+        out_verdict.* = qe.Verdict.ok;
+        return @ptrCast(st);
+    }
+
+    fn close(raw: *anyopaque) callconv(.c) void {
+        const st: *GatedChatToolState = @ptrCast(@alignCast(raw));
+        st.mu.lockUncancelable(st.io);
+        st.release = true;
+        st.stop_worker = true;
+        st.cond.broadcast(st.io);
+        st.mu.unlock(st.io);
+    }
+
+    fn workerMain(st: *GatedChatToolState) void {
+        st.mu.lockUncancelable(st.io);
+        while (!st.submitted and !st.stop_worker) {
+            st.cond.waitUncancelable(st.io, &st.mu);
+        }
+        if (st.stop_worker and !st.submitted) {
+            st.mu.unlock(st.io);
+            return;
+        }
+        while (!st.release and !st.cancelled and !st.stop_worker) {
+            st.cond.waitUncancelable(st.io, &st.mu);
+        }
+        const id = st.pending_id;
+        const plen = st.pending_prompt_len;
+        const sink = st.pending_sink;
+        const ids = st.emit_ids;
+        st.mu.unlock(st.io);
+
+        const pf: qe.Event = .{ .kind = .prefilled, .prompt_tokens = plen };
+        if (sink.event(sink.ctx, id, &pf) == .go) {
+            for (ids) |tid| {
+                var ev: qe.Event = .{ .kind = .tokens };
+                ev.setTokens(&.{tid});
+                if (sink.event(sink.ctx, id, &ev) != .go) break;
+            }
+        }
+        const fin: qe.Event = .{ .kind = .finished, .reason = .stop, .prompt_tokens = plen };
+        _ = sink.event(sink.ctx, id, &fin);
+    }
+
+    fn submit(raw: *anyopaque, id: u64, req: *const qe.Request, sink: qe.Sink) callconv(.c) qe.Verdict {
+        const st: *GatedChatToolState = @ptrCast(@alignCast(raw));
+        st.mu.lockUncancelable(st.io);
+        st.pending_id = id;
+        st.pending_prompt_len = @intCast(req.prompt.len);
+        st.pending_sink = sink;
+        st.submitted = true;
+        st.cancelled = false;
+        st.cond.broadcast(st.io);
+        st.mu.unlock(st.io);
+        return qe.Verdict.ok;
+    }
+
+    fn cancel(raw: *anyopaque, _: u64) callconv(.c) void {
+        const st: *GatedChatToolState = @ptrCast(@alignCast(raw));
+        st.mu.lockUncancelable(st.io);
+        st.cancelled = true;
+        st.cond.broadcast(st.io);
+        st.mu.unlock(st.io);
+    }
+};
+
+var g_gated_chat_state: ?*GatedChatToolState = null;
+
+const gated_chat_engine_table: qe.Engine = .{
+    .probe = capProbe,
+    .load_bytes = capLoadBytes,
+    .open = GatedChatToolState.open,
+    .close = GatedChatToolState.close,
+    .submit = GatedChatToolState.submit,
+    .cancel = GatedChatToolState.cancel,
+    .step = null,
+    .status = capStatus,
+    .memory = capMemory,
+    .report_json = null,
+    .trim = null,
+    .media_rows = null,
+    .embed = null,
+    .decide = null,
+    .tokenize = null,
+    .token_bytes = null,
+    .chat_template = null,
+    .render = null,
+    .context_for = null,
+};
+
+fn buildAsciiByteTokenizerJsonAlloc(gpa: Allocator) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    try w.writeAll(
+        \\{"version":"1.0","normalizer":null,"post_processor":null,
+        \\"added_tokens":[
+        \\  {"id":128,"content":"<|im_start|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
+        \\  {"id":129,"content":"<|im_end|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}
+        \\],
+        \\"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
+        \\"decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
+        \\"model":{"type":"BPE","unk_token":null,"merges":[],"vocab":{
+        \\"Ġ":32,"Ċ":10,"ĉ":9,"č":13
+    );
+    for (33..127) |b| {
+        try w.writeByte(',');
+        const ch = [_]u8{@intCast(b)};
+        try std.json.Stringify.encodeJsonString(&ch, .{}, w);
+        try w.print(":{d}", .{b});
+    }
+    try w.writeAll(",\"<|im_start|>\":128,\"<|im_end|>\":129}}}");
+    return aw.toOwnedSlice();
+}
+
+test "quicktok-http: chat render parity with unknown keys, post-submit free with tools/stops, and 413/429" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tok_json = try buildAsciiByteTokenizerJsonAlloc(gpa);
+    defer gpa.free(tok_json);
+    var qt_tok = try qt.Tokenizer.openJsonBytes(io, gpa, tok_json);
+    defer qt_tok.deinit();
+    var tok = qs.Tokenizer.initQuicktok(&qt_tok);
+    defer tok.deinit();
+
+    const tpl_src =
+        \\{% if tools %}<tools>{{ tools | tojson }}</tools>{% endif %}{% for m in messages %}<|im_start|>{{ m.role }}
+        \\{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}{% if m.custom_tag %}[{{ m.custom_tag }}]{% endif %}{{ m.content }}<|im_end|>
+        \\{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant
+        \\{% endif %}{# <tool_call>
+        \\<function=NAME>
+        \\<parameter=KEY>VAL</parameter>
+        \\</function>
+        \\</tool_call> #}
+    ;
+    var qt_tpl = try qt.Template.open(gpa, tpl_src, null);
+    defer qt_tpl.deinit();
+    const chat_tpl = qs.ChatTemplate.initQuicktok(&qt_tpl, null);
+
+    // 1. Before/after equivalence: unknown top-level keys skipped with 0 value alloc,
+    // unknown nested fields inside messages/tools/kwargs preserved, developer -> system rewrite
+    // matches renderSpansAlloc byte-for-byte, and duplicate top-level keys are refused identically.
+    {
+        const rich_req =
+            \\{"model":"qt-mem-test",
+            \\"ignored_top_obj":{"a":[1,2,3,4,5],"nested":{"x":"big"}},
+            \\"messages":[
+            \\  {"role":"developer","content":"be brief"},
+            \\  {"role":"assistant","content":"hi","reasoning_content":"plan","custom_tag":"keep"},
+            \\  {"role":"user","content":"weather?"}
+            \\],
+            \\"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"},"x_vendor":true}}],
+            \\"chat_template_kwargs":{"extra_kw":42},
+            \\"add_generation_prompt":true}
+        ;
+        var prep_arena = std.heap.ArenaAllocator.init(gpa);
+        defer prep_arena.deinit();
+        const parsed = try qs.chat_completions.parseChatRequestWithWork(gpa, prep_arena.allocator(), rich_req, "qt-mem-test", 256, .{});
+        try std.testing.expect(parsed == .ok);
+        try std.testing.expectEqualStrings("qt-mem-test", parsed.ok.model);
+        try std.testing.expect(parsed.ok.has_tools);
+
+        const new_rendered = try chat_tpl.renderSlicesAlloc(gpa, prep_arena.allocator(), parsed.ok.slices, rich_req, 1700000000, true, .{ .find_generation_prompt = true });
+        const ref_rendered = try chat_tpl.renderSpansAlloc(prep_arena.allocator(), rich_req, 1700000000, true, .{ .find_generation_prompt = true });
+
+        try std.testing.expectEqualStrings(ref_rendered.spans.bytes, new_rendered.spans.bytes);
+        try std.testing.expectEqual(ref_rendered.spans.generation_prompt_at, new_rendered.spans.generation_prompt_at);
+        try std.testing.expectEqualSlices(qt.SpanRun, ref_rendered.spans.runs, new_rendered.spans.runs);
+        try std.testing.expect(std.mem.indexOf(u8, new_rendered.spans.bytes, "<think>plan</think>[keep]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, new_rendered.spans.bytes, "<|im_start|>system\nbe brief") != null);
+
+        const new_ids = try tok.encodeChatAlloc(prep_arena.allocator(), &new_rendered);
+        const ref_ids = try tok.encodeChatAlloc(prep_arena.allocator(), &ref_rendered);
+        try std.testing.expectEqualSlices(u32, ref_ids, new_ids);
+
+        // Duplicate top-level keys (known or unknown) are refused with 400 identically to before.
+        const dup_known = try qs.chat_completions.parseChatRequestWithWork(gpa, prep_arena.allocator(), "{\"model\":\"a\",\"model\":\"qt-mem-test\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", "qt-mem-test", 256, .{});
+        try std.testing.expect(dup_known == .err);
+        try std.testing.expectEqual(std.http.Status.bad_request, dup_known.err.status);
+
+        const dup_unknown = try qs.chat_completions.parseChatRequestWithWork(gpa, prep_arena.allocator(), "{\"x\":1,\"x\":2,\"model\":\"qt-mem-test\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", "qt-mem-test", 256, .{});
+        try std.testing.expect(dup_unknown == .err);
+        try std.testing.expectEqual(std.http.Status.bad_request, dup_unknown.err.status);
+    }
+
+    // 2. Post-submit free with tools + named tool_choice + stop sequences + request log line.
+    {
+        const tool_call_text = "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"SF\"}}</tool_call>STOPHERE";
+        const emit_ids = try tok.encodePlainAlloc(gpa, tool_call_text, false);
+        defer gpa.free(emit_ids);
+
+        var st: GatedChatToolState = .{ .io = io, .emit_ids = emit_ids };
+        g_gated_chat_state = &st;
+        defer g_gated_chat_state = null;
+
+        var host = try qs.EngineHost.open(gpa, &gated_chat_engine_table, .{
+            .model_dir = "m",
+            .served_model_name = "qt-mem-test",
+        }, 1700000000, null);
+        defer host.close();
+
+        var quiet_sink = qs.diag.LogSink.discard();
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .request_memory_per_bytes = 256 * 1024,
+            .request_memory_total_bytes = 512 * 1024,
+            .chat_template = .{ .available = &chat_tpl },
+            .diag_sink = &quiet_sink,
+        });
+        const port = srv.boundPort();
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            srv_thread.join();
+            srv.deinit();
+        }
+
+        const engine_worker = try std.Thread.spawn(.{}, GatedChatToolState.workerMain, .{&st});
+        defer {
+            st.mu.lockUncancelable(io);
+            st.release = true;
+            st.stop_worker = true;
+            st.cond.broadcast(io);
+            st.mu.unlock(io);
+            engine_worker.join();
+        }
+
+        const req_body =
+            \\{"model":"qt-mem-test",
+            \\"messages":[{"role":"user","content":"weather in SF?"}],
+            \\"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}],
+            \\"tool_choice":{"type":"function","function":{"name":"get_weather"}},
+            \\"stop":["STOPHERE"]}
+        ;
+        const ClientOut = struct {
+            resp: ?HttpResp = null,
+            err: ?anyerror = null,
+            done: bool = false,
+        };
+        var cout: ClientOut = .{};
+        const th = try std.Thread.spawn(.{}, struct {
+            fn run(a: Allocator, io_in: std.Io, p: u16, body: []const u8, state: *GatedChatToolState, out: *ClientOut) void {
+                defer {
+                    state.mu.lockUncancelable(io_in);
+                    out.done = true;
+                    state.cond.broadcast(io_in);
+                    state.mu.unlock(io_in);
+                }
+                out.resp = postJson(a, io_in, p, "/v1/chat/completions", body) catch |e| {
+                    out.err = e;
+                    return;
+                };
+            }
+        }.run, .{ gpa, io, port, req_body, &st, &cout });
+
+        st.mu.lockUncancelable(io);
+        while (!st.submitted and !cout.done) st.cond.waitUncancelable(io, &st.mu);
+        const was_submitted = st.submitted;
+        st.mu.unlock(io);
+        if (!was_submitted) {
+            th.join();
+            if (cout.resp) |*r| {
+                std.debug.print("unexpected early response status={d} body={s}\n", .{ r.status, r.body });
+                r.deinit(gpa);
+            }
+            return error.TestUnexpectedResult;
+        }
+
+        // Verify prepare memory (body, parsed tools/messages, rendered prompt, token IDs) is freed
+        // immediately after submit while the request is still running in the engine.
+        {
+            var waited: usize = 0;
+            while (waited < 400) : (waited += 1) {
+                if (srv.request_budget.currentTotalUsed() == 0) break;
+                io.sleep(std.Io.Duration.fromMilliseconds(2), .awake) catch {};
+            }
+            try std.testing.expectEqual(@as(usize, 0), srv.request_budget.currentTotalUsed());
+        }
+
+        st.mu.lockUncancelable(io);
+        st.release = true;
+        st.cond.broadcast(io);
+        st.mu.unlock(io);
+
+        th.join();
+        if (cout.err) |e| return e;
+        var resp = cout.resp orelse return error.TestUnexpectedResult;
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"model\":\"qt-mem-test\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"name\":\"get_weather\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"finish_reason\":\"tool_calls\"") != null);
+        try std.testing.expectEqual(@as(usize, 0), srv.request_budget.currentTotalUsed());
+    }
+}
+
+test "quicktok: real 1M-token chat request with tools and 1M-token completion array fit under default request memory limits" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tok_json = try buildAsciiByteTokenizerJsonAlloc(gpa);
+    defer gpa.free(tok_json);
+    var qt_tok = try qt.Tokenizer.openJsonBytes(io, gpa, tok_json);
+    defer qt_tok.deinit();
+    var tok = qs.Tokenizer.initQuicktok(&qt_tok);
+    defer tok.deinit();
+
+    const tpl_src =
+        \\{% if tools %}<tools>{{ tools | tojson }}</tools>{% endif %}{% for m in messages %}<|im_start|>{{ m.role }}
+        \\{{ m.content }}<|im_end|>
+        \\{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant
+        \\{% endif %}
+    ;
+    var qt_tpl = try qt.Template.open(gpa, tpl_src, null);
+    defer qt_tpl.deinit();
+    const chat_tpl = qs.ChatTemplate.initQuicktok(&qt_tpl, null);
+
+    var st: GatedChatToolState = .{ .io = io };
+    g_gated_chat_state = &st;
+    defer g_gated_chat_state = null;
+    var host = try qs.EngineHost.open(gpa, &gated_chat_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "qt-mem-test",
+    }, 1700000000, null);
+    defer host.close();
+
+    // Default limits: 128 MiB per-request, 256 MiB total.
+    const default_limits = qs.request_memory.resolveLimits(null, null, qs.http_server.DEFAULT_MAX_BODY_BYTES);
+    try std.testing.expectEqual(qs.request_memory.DEFAULT_PER_REQUEST_LIMIT_BYTES, default_limits.per_request_bytes);
+
+    // 1. Real 1,000,000-token chat request with tools.
+    {
+        var budget = qs.request_memory.RequestMemoryBudget.init(default_limits);
+        var req_alloc = qs.request_memory.RequestAllocator.init(gpa, &budget);
+        defer std.debug.assert(req_alloc.used == 0 and req_alloc.body_phase_bytes == 0);
+        const wa = req_alloc.allocator();
+
+        // Build body under `req_alloc` so body + parse + template render + tokenization all count.
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(wa);
+        try body.appendSlice(wa, "{\"model\":\"qt-mem-test\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"search\",\"description\":\"Search documents\",\"parameters\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}}}],\"messages\":[{\"role\":\"user\",\"content\":\"");
+        try body.appendNTimes(wa, 'a', 1_000_000);
+        try body.appendSlice(wa, "\"}]}");
+
+        var prep_arena = std.heap.ArenaAllocator.init(wa);
+        defer prep_arena.deinit();
+        var err_arena = std.heap.ArenaAllocator.init(gpa);
+        defer err_arena.deinit();
+
+        const res = qs.chat_completions.prepareChatWithBudget(
+            io,
+            prep_arena.allocator(),
+            err_arena.allocator(),
+            wa,
+            &req_alloc,
+            &host,
+            &tok,
+            &chat_tpl,
+            body.items,
+            .{},
+            qs.diag.Clock.monotonic(),
+        );
+        switch (res) {
+            .ok => |p| {
+                try std.testing.expect(p.prompt_tokens.len >= 1_000_000);
+                try std.testing.expect(req_alloc.peak_used <= default_limits.per_request_bytes);
+            },
+            .err => |e| {
+                std.debug.print("1M-token chat request failed unexpectedly: {s}\n", .{e.message});
+                return error.TestUnexpectedResult;
+            },
+        }
+    }
+
+    // 2. Real 1,000,000-token ID array completion request.
+    {
+        var budget = qs.request_memory.RequestMemoryBudget.init(default_limits);
+        var req_alloc = qs.request_memory.RequestAllocator.init(gpa, &budget);
+        defer std.debug.assert(req_alloc.used == 0 and req_alloc.body_phase_bytes == 0);
+        const wa = req_alloc.allocator();
+
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(wa);
+        try body.appendSlice(wa, "{\"model\":\"qt-mem-test\",\"prompt\":[");
+        for (0..1_000_000) |i| {
+            if (i > 0) try body.append(wa, ',');
+            try body.append(wa, '7');
+        }
+        try body.appendSlice(wa, "]}");
+
+        var prep_arena = std.heap.ArenaAllocator.init(wa);
+        defer prep_arena.deinit();
+        const parsed = try qs.openai.parseCompletionRequest(prep_arena.allocator(), body.items, "qt-mem-test", 256, .{});
+        try std.testing.expect(parsed == .ok);
+        try std.testing.expectEqual(@as(usize, 1_000_000), parsed.ok.prompt.tokens.len);
+        try std.testing.expect(req_alloc.peak_used <= default_limits.per_request_bytes);
     }
 }

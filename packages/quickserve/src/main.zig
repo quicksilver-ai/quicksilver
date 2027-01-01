@@ -854,6 +854,11 @@ pub fn main(init: std.process.Init) !void {
                 if (parsed.max_connections_set) parsed.max_connections else null,
                 host.info.max_concurrent,
             );
+            const request_mem_limits = qs.request_memory.resolveLimits(
+                parsed.request_memory_mb,
+                parsed.request_memory_total_mb,
+                parsed.max_body_bytes,
+            );
 
             var diag_sink = qs.diag.LogSink.stderr();
             diag_sink.writeStartupReport(io, .{
@@ -867,6 +872,9 @@ pub fn main(init: std.process.Init) !void {
                 .max_concurrent = host.info.max_concurrent,
                 .max_concurrent_auto_requested = (effective_max_concurrent == 0),
                 .max_connections = effective_max_connections,
+                .request_memory_per_mb = request_mem_limits.perRequestMb(),
+                .request_memory_total_mb = request_mem_limits.totalMb(),
+                .request_memory_body_mb = request_mem_limits.bodyMb(),
                 .caps = host.info.caps,
                 .load_s = load_s,
                 .footprint_bytes = fp_after_load.current_bytes,
@@ -899,6 +907,8 @@ pub fn main(init: std.process.Init) !void {
                 .port = parsed.port,
                 .max_connections = effective_max_connections,
                 .max_body_bytes = parsed.max_body_bytes,
+                .request_memory_per_mb = parsed.request_memory_mb,
+                .request_memory_total_mb = parsed.request_memory_total_mb,
                 .api_key = effective_api_key,
                 .allow_origins = parsed.allowOrigins(),
                 .sampling_defaults = sampling_defaults,

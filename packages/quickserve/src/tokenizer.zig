@@ -440,6 +440,36 @@ pub const ChatTemplate = union(enum) {
         return .{ .mock = mock };
     }
 
+    /// Single-pass normalize + render from pre-sliced top-level chat fields.
+    /// `work_alloc` (backing freeing allocator) holds transient parse/Jinja scratch and releases it
+    /// before returning; `out_alloc` receives only the final rendered spans/text.
+    pub fn renderSlicesAlloc(
+        self: *const ChatTemplate,
+        work_alloc: Allocator,
+        out_alloc: Allocator,
+        slices: qt.ChatRawSlices,
+        raw_req_json: []const u8,
+        now_unix_secs: ?i64,
+        has_tools: bool,
+        options: qt.RenderOptions,
+    ) TemplateRenderError!RenderedChat {
+        return switch (self.*) {
+            .quicktok => |set| blk: {
+                const tpl = if (has_tools and set.tool_use_tpl != null) set.tool_use_tpl.? else set.default_tpl;
+                const sp = tpl.renderSlicesOptionsAlloc(work_alloc, out_alloc, slices, now_unix_secs, options) catch |err| return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.InvalidArg => error.InvalidArg,
+                    error.InvalidUtf8 => error.InvalidUtf8,
+                    error.UnsupportedFeature => error.UnsupportedFeature,
+                    error.UnsupportedContentPart => error.UnsupportedContentPart,
+                    else => error.TemplateError,
+                };
+                break :blk .{ .spans = sp };
+            },
+            .mock => |m| .{ .text = try m.render_fn(m.ctx, out_alloc, raw_req_json, has_tools) },
+        };
+    }
+
     /// Normalize (D10) and render an OpenAI `/v1/chat/completions` JSON request body into
     /// origin-tagged prompt spans ready for `Tokenizer.encodeChatAlloc(..., CHAT_ENCODE_OPTS)`.
     pub fn renderSpansAlloc(
@@ -699,5 +729,23 @@ test "error-path: Tokenizer.encodePlainAlloc" {
             try std.testing.expectEqualSlices(u32, &.{ 'h', 'i' }, ids);
         }
     }.body, .{&tok});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: ChatTemplate.renderSlicesAlloc" {
+    const qsgate = @import("qsgate");
+    const Mock = struct {
+        fn render(_: ?*anyopaque, a: Allocator, raw: []const u8, _: bool) TemplateRenderError![]u8 {
+            return try a.dupe(u8, raw);
+        }
+    };
+    const tpl: ChatTemplate = .{ .mock = .{ .render_fn = Mock.render } };
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, t: *const ChatTemplate) !void {
+            const rendered = try t.renderSlicesAlloc(a, a, .{ .messages = "[]" }, "{\"messages\":[]}", 0, false, .{});
+            defer a.free(rendered.text);
+            try std.testing.expectEqualStrings("{\"messages\":[]}", rendered.text);
+        }
+    }.body, .{&tpl});
     try std.testing.expect(runs >= 2);
 }
