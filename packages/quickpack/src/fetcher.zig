@@ -3341,8 +3341,8 @@ pub fn selectExpectedBuiltLibraryRelAlloc(
 
 /// The native files that an approved build may leave in `tree`, as paths that start with `tree`: the
 /// declared entrypoint library, and the programs that the package itself names under `bin:`. The install
-/// and `qpk scan` both ask here (#1958), only for a build. A program that is not an executable for
-/// `target_os` and `target_arch` is left out, so the scan refuses it if it is native at all.
+/// and `qpk scan` both ask here (#1958), only for a build. A native program that is not an executable for
+/// `target_os` and `target_arch` is refused. A script is not native, so it is not in the result.
 fn acceptedNativeFilesAlloc(
     allocator: Allocator,
     tree: []const u8,
@@ -3366,24 +3366,30 @@ fn acceptedNativeFilesAlloc(
     defer dir.close();
     for (pkg.bin.values()) |rel| {
         if (!manifest.isSafeRelPath(rel)) return FetchError.InvalidBinEntry;
-        _ = binary_inspect.inspectBinaryFile(allocator, dir.fd, rel, .{
+        var file = fsopen.openFile(allocator, dir.fd, rel, .{
+            .source = .project,
+            .max_bytes = std.math.maxInt(usize),
+        }) catch |err| return hashMapFsErr(err);
+        defer file.close();
+        const src: binary_inspect.Source = .{ .fd = .{ .fd = file.fd, .size = file.size } };
+        const kind = binary_inspect.nativeBinaryKind(src) catch |err| return refuseProgram(err, rel, dep.name);
+        if (kind == null) continue;
+        _ = binary_inspect.inspectBinarySource(allocator, src, .{
             .expected_os = target_os,
             .expected_arch = target_arch,
             .role = .executable,
             .require_code_signature_on_macos_arm64 = false,
-        }) catch |err| switch (err) {
-            error.OutOfMemory => return FetchError.OutOfMemory,
-            error.InvalidBinaryHeader, error.WrongOsOrArch, error.WrongBinaryRole => continue,
-            // It was made for this machine, so it may use the libraries of this machine.
-            error.DisallowedDynamicLibPath, error.DisallowedRpath => {},
-            else => {
-                std.debug.print("qpk: failed to inspect the program '{s}' of '{s}' ({s})\n", .{ rel, dep.name, @errorName(err) });
-                return FetchError.SecurityScanFailed;
-            },
-        };
+            .local_libraries = true,
+        }) catch |err| return refuseProgram(err, rel, dep.name);
         try appendJoined(allocator, &out, tree, rel);
     }
     return out.toOwnedSlice(allocator);
+}
+
+fn refuseProgram(err: binary_inspect.Error, rel: []const u8, package: []const u8) FetchError {
+    if (err == error.OutOfMemory) return FetchError.OutOfMemory;
+    std.debug.print("qpk: the program '{s}' of '{s}' is not an executable for this target ({s})\n", .{ rel, package, @errorName(err) });
+    return FetchError.SecurityScanFailed;
 }
 
 fn appendJoined(a: Allocator, list: *std.ArrayListUnmanaged([]u8), root: []const u8, rel: []const u8) Allocator.Error!void {
@@ -14906,17 +14912,16 @@ test "error-path: acceptedBuiltLibraryAlloc, acceptedNativeFilesAlloc, trustAcce
     const macho_bytes = "\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x06\x00\x00\x00";
     try tmp.dir.createDirPath(io, "store/libs/made/out");
     try tmp.dir.createDirPath(io, "store/libs/ready/bin");
-    try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/made/quickpack.yaml", .data = "package:\n  name: made\n  version: 0.1.0\nbin:\n  tool: out/tool\n  other: out/other\n  script: out/script\nentrypoints:\n  default:\n    library: out/libmade{ext}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/made/quickpack.yaml", .data = "package:\n  name: made\n  version: 0.1.0\nbin:\n  tool: out/tool\n  script: out/script\nentrypoints:\n  default:\n    library: out/libmade{ext}\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/made/out/libmade.dylib", .data = macho_bytes });
     try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/ready/quickpack.yaml", .data = "package:\n  name: ready\n  version: 0.1.0\nbin:\n  tool: bin/tool\n" });
     const tool = try binary_inspect.TestBuilders.buildSyntheticMachoAlloc(gpa, 0x0100000c, 2, .{ .major = 14, .minor = 0, .patch = 0 }, true, null, &.{}, &.{});
     defer gpa.free(tool);
     try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/ready/bin/tool", .data = tool });
-    // `other` is for another processor, so a build for this one cannot have made it.
-    const other = try binary_inspect.TestBuilders.buildSyntheticMachoAlloc(gpa, 0x01000007, 2, .{ .major = 14, .minor = 0, .patch = 0 }, false, null, &.{}, &.{});
-    defer gpa.free(other);
-    try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/made/out/tool", .data = tool });
-    try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/made/out/other", .data = other });
+    // A program that was built here may use a library of this machine, and needs no signature.
+    const local = try binary_inspect.TestBuilders.buildSyntheticMachoAlloc(gpa, 0x0100000c, 2, null, false, null, &.{"/opt/local/lib/libx.dylib"}, &.{"/opt/local/lib"});
+    defer gpa.free(local);
+    try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/made/out/tool", .data = local });
     try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/made/out/script", .data = "#!/bin/sh\n" });
 
     const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/store", .{&tmp.sub_path});
@@ -14973,6 +14978,18 @@ test "error-path: acceptedBuiltLibraryAlloc, acceptedNativeFilesAlloc, trustAcce
         }
     }.body, .{ io, root, made_path, &section });
     try std.testing.expect(runs >= 2);
+
+    // The same program is refused for another target, and a library is not a program.
+    {
+        const bare: manifest.DepSpec = .{ .name = @constCast("made"), .kind = .lib };
+        var pm = try manifest.Manifest.parseFromYaml(gpa, "package:\n  name: made\nbin:\n  tool: out/tool\n");
+        defer pm.deinit();
+        try std.testing.expectError(FetchError.SecurityScanFailed, acceptedNativeFilesAlloc(gpa, made_path, &bare, &pm, "cpu", "macos", "x86_64", false, null));
+        try std.testing.expectError(FetchError.SecurityScanFailed, acceptedNativeFilesAlloc(gpa, made_path, &bare, &pm, "cpu", "linux", "arm64", false, null));
+        var wrong = try manifest.Manifest.parseFromYaml(gpa, "package:\n  name: made\nbin:\n  tool: out/libmade.dylib\n");
+        defer wrong.deinit();
+        try std.testing.expectError(FetchError.SecurityScanFailed, acceptedNativeFilesAlloc(gpa, made_path, &bare, &wrong, "cpu", "macos", "arm64", false, null));
+    }
 
     // A package whose files changed after the install loses the trust, the other one keeps it.
     for ([_][]const u8{ "store/libs/made/out/new.txt", "store/libs/ready/new.txt" }, [_]usize{ 1, 0 }) |changed, want| {
