@@ -10,13 +10,15 @@ To run a model that uses the C interface of MLX, you do not need quickllm. See t
 
 ## Install with qpk
 
-`qpk` does not install this package on its own: it is an internal part of this repository. Use a copy of the repository, as this page shows.
+Add `quickllm` to your `qpk` project as the [package overview](../README.md#name-a-package-in-quickpackyaml) shows. `qpk` also installs the packages that it needs.
 
 ## Example
 
 The [kernel group overview](../quickgroup-common/GROUPS.md#run-a-kernel-through-the-runtime) has a complete program that adds two rows of numbers with a `Step`. The [repository README](../../README.md#native-llm-operations) shows one layer of a model.
 
-quickllm has no `build.zig.zon`, so depend on the whole repository. The [package overview](../README.md#use-a-package-that-has-no-buildzigzon) shows how. Import the modules `quicksilver` and `quickllm`.
+The package has two modules: `quickllm`, and `quicksilver` for the types of the runtime. Take both from this package. A `quicksilver` from elsewhere can be a second copy of the runtime, and then the types do not fit.
+
+With the option `precompile-metal` set to true, the build compiles the Metal kernels. With false, your program compiles them when it runs.
 
 ## Main types and functions
 
@@ -31,6 +33,6 @@ The comment at the top of [src/llm.zig](src/llm.zig) gives the full contract: sh
 
 ## Test and dependents
 
-Run `zig build quickllm-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test -Dqs-filter="native llm"` runs the operations on a Mac with Apple silicon and compares them with a CPU version.
+Run `zig build quickllm-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build test` in this folder runs the tests in `src/tests.zig`. `zig build gpu-test -Dqs-filter="native llm"` runs the operations on a Mac with Apple silicon and compares them with a CPU version.
 
-quickllm needs [quickcache](../quickcache/README.md), the kernel group [llm](../quickgroup-llm/README.md) and the Quicksilver runtime. No other package needs it.
+quickllm needs the Quicksilver runtime in `packages/quicksilver-core`, [quickgroup-catalog](../quickgroup-catalog/README.md), [quickgroup-llm](../quickgroup-llm/README.md), [quickgroup-llm-host](../quickgroup-llm-host/README.md), [quickgroup-ops-host](../quickgroup-ops-host/README.md), [op_contract](../op_contract/README.md) and [quickcache](../quickcache/README.md). No other package needs it.
