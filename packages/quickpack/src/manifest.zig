@@ -2186,13 +2186,13 @@ pub const Manifest = struct {
             if (pm.getOptionalString("cli", where) catch return error.InvalidManifest) |cli| {
                 m.package_cli = try allocator.dupe(u8, cli);
             }
-            if (pm.getOptionalList("tags", where) catch return error.InvalidManifest) |tags| {
+            if (pm.getOptionalList("tags", where) catch return error.InvalidManifest) |tag_items| {
                 notePlace(where, pm, "tags", VALUE_NOT_ALLOWED);
-                if (tags.len > MAX_PACKAGE_TAGS) {
-                    std.debug.print("qpk: package.tags has {d} tags ({s})\n", .{ tags.len, PACKAGE_TAG_RULES });
+                if (tag_items.len > MAX_PACKAGE_TAGS) {
+                    std.debug.print("qpk: package.tags has {d} tags ({s})\n", .{ tag_items.len, PACKAGE_TAG_RULES });
                     return error.InvalidManifest;
                 }
-                for (tags) |item| {
+                for (tag_items) |item| {
                     const tag = item.asString("tags", where) catch return error.InvalidManifest;
                     if (!isValidPackageTag(tag)) {
                         std.debug.print("qpk: invalid package.tags entry '{f}' ({s})\n", .{ ScreenText{ .text = tag }, PACKAGE_TAG_RULES });
