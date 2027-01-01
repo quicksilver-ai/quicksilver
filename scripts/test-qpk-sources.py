@@ -1137,6 +1137,96 @@ sys.exit(rc)
         self.assertIn("qpk: QUICKSILVER_ENDPOINT: 'bad name' is not", self.call("lock", reject=True).stderr)
         del self.env["QUICKSILVER_ENDPOINT"]
 
+    def test_an_address_with_a_login_is_refused(self):
+        """From the command line, a variable or quickpack.yaml: nothing is written, and the login is not shown."""
+        secret = "Zx9token"
+        https, ssh = f"https://me:{secret}@fixture.local/a", f"ssh://git:{secret}@fixture.local/a.git"
+        base = self.manifest.read_text()
+
+        def refused(*args, says):
+            r = self.call(*args, reject=True)
+            self.assertIn(says, r.stderr)
+            self.assertTrue(r.stderr.endswith("\nerror: AddressHoldsLogin\n"), r.stderr)
+            self.assertNotIn(secret, r.stdout+r.stderr)
+            self.assertFalse((self.project/"quickpack.lock").exists())
+            self.assertEqual([p for p in self.root.rglob("*") if p.is_file() and p != self.manifest and secret.encode() in p.read_bytes()], [])
+
+        for args, place in (
+            (("add", https), 2), (("add", f"git+{https}.git@v1", "--no-install"), 2), (("install", ssh), 2),
+            (("install", "--frozen", f"HTTPS://{secret}@fixture.local/a"), 3), (("approve", https), 2), (("lock", https), 2),
+            (("update", ssh), 2), (("remove", https), 2), (("why", https), 2), (("publish", "--remote", https), 3),
+            (("publish", f"--remote={https}"), 2), (("add", "../a", "--unknown", https), 4), ((https,), 1),
+        ):
+            with self.subTest(args=args):
+                refused(*args, says=f"qpk: argument {place} is an address with a login")
+                self.assertEqual(self.manifest.read_text(), base)
+        for name in ("QPK_REGISTRY_URL", "QPK_GITHUB_API_URL"):
+            with self.subTest(variable=name):
+                before = self.env.get(name)
+                self.env[name] = https
+                refused("install", "qwen4", says=f"qpk: {name} is an address with a login")
+                self.env.pop(name) if before is None else self.env.update({name: before})
+        for entry in (f"  dep: {https}\n", f"  dep:\n    source: git\n    url: {ssh}\n    rev: v1\n"):
+            self.manifest.write_text(base+"libs:\n"+entry)
+            for command in (("install",), ("lock",), ("list",), ("remove", "dep"), ("add", "qsrv", "--no-install")):
+                with self.subTest(entry=entry, command=command):
+                    refused(*command, says="the address of dependency 'dep' holds a login")
+        # A user name without a password is how ssh works, and the words after `--` are for the script.
+        self.manifest.write_text(base.replace("\nscripts:\n", "\nscripts:\n  show: echo\n"))
+        self.call("add", "git+ssh://git@fixture.local/a.git@v1", "--name", "legal", "--kind", "lib", "--no-install")
+        self.assertIn(https, self.call("run", "show", "--", https).stdout)
+
+    def test_a_lock_with_a_login_in_an_address(self):
+        """`qpk lock` and `qpk install` take it out and keep the versions; other commands stop and do not show it."""
+        secret = "Zx9token"
+        spec = self.git_package("dep", self.declared("  kind: lib\n", "dep"))
+        self.call("install", spec)
+        lock, installed = self.project/"quickpack.lock", self.project/".quickpack/.qpk-lock"
+        good, commit = lock.read_text(), spec.rpartition("@")[2]
+        address = "git+https://fixture.local/dep.git"
+        self.assertEqual(good.count(address), 1)
+        # The same entry for another kind of computer, and the login in both.
+        here = re.search(r"(?m)^  (\S+/\S+/\S+):\n", good)
+        other = good[here.start():].replace(here[1], "cuda/linux/x86_64", 1)
+        backend, system, arch = here[1].split("/")
+        for key, was, now in (("backend", backend, "cuda"), ("os", system, "linux"), ("arch", arch, "x86_64")):
+            other = other.replace(f"    {key}: {was}\n", f"    {key}: {now}\n", 1)
+        bad = (good+other).replace(address, f"git+https://me:{secret}@fixture.local/dep.git")
+        self.assertEqual(bad.count(secret), 2)
+        for command in (("install", "--frozen"), ("verify",)):
+            with self.subTest(command=command):
+                lock.write_text(bad)
+                r = self.call(*command, reject=True)
+                self.assertIn("the address of 'dep' holds a login", r.stderr)
+                self.assertNotIn(secret, r.stdout+r.stderr)
+                self.assertEqual(lock.read_text(), bad)
+        for command in (("notices",), ("citations",)):
+            with self.subTest(command=command):
+                r = self.call(*command)
+                self.assertIn(address, r.stdout)
+                self.assertNotIn(secret, r.stdout+r.stderr)
+        for command in ("install", "lock"):
+            with self.subTest(command=command):
+                lock.write_text(bad)
+                r = self.call(command)
+                self.assertNotIn(secret, r.stdout+r.stderr)
+                text = lock.read_text()
+                self.assertNotIn(secret, text)
+                self.assertEqual(text.count(f"commit: {commit}"), 2)
+                self.assertEqual(text.count("resolution: null"), 1)
+                self.call("install", "--frozen")
+        # The store has a copy of the lock. The next version of the store has a clean one, and rollback does not
+        # bring the old one back.
+        installed.write_text(installed.read_text().replace(address, f"git+https://{secret}@fixture.local/dep.git"))
+        self.call("install", self.git_package("more", self.declared("  kind: lib\n", "more")))
+        self.assertNotIn(secret, installed.read_text())
+        self.assertNotIn(secret, lock.read_text())
+        before = lock.read_bytes()
+        r = self.call("rollback", reject=True)
+        self.assertIn("the address of 'dep' holds a login, so qpk does not go back to it", r.stderr)
+        self.assertNotIn(secret, r.stdout+r.stderr)
+        self.assertEqual(lock.read_bytes(), before)
+
     def test_version_of_a_short_name(self):
         """`--version` replaces the range that qpk has for the short name. The user gave no other version."""
         self.call("add", "qsrv", "--version", "^0.0.7", "--no-install")

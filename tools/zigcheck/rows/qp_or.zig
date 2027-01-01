@@ -1644,6 +1644,13 @@ pub const rows = [_]Row{
                 .remover = "none: second try",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "StderrTail.flatten" },
+                .name = "catch",
+                .count = 1,
+                .reason = "text without its logins is never longer than the text, and the buffer holds the whole text",
+                .remover = "none: the write cannot fail",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "Stall.packBytes" },
                 .name = "catch",
                 .count = 1,
