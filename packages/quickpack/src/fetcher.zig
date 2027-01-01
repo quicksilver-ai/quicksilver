@@ -1536,6 +1536,33 @@ pub fn assertNoGitMetadataFd(allocator: Allocator, dir_fd: fsopen.Fd) FetchError
     return assertNoGitMetadataFdRec(allocator, dir_fd, 0);
 }
 
+/// Names each link below `dir_fd` whose target is an absolute path: a package keeps only relative links.
+fn printAbsoluteLinks(allocator: Allocator, dir_fd: fsopen.Fd, rel_prefix: []const u8, dep_name: []const u8, depth: usize) FetchError!void {
+    if (depth > 64) return FetchError.PathEscape;
+    var it = fsopen.iterate(allocator, dir_fd) catch |err| return hashMapFsErr(err);
+    defer it.deinit();
+    while (try nextDirEntry(&it)) |ent| {
+        if (ent.kind != .symlink and ent.kind != .directory) continue;
+        const child_rel = if (rel_prefix.len == 0)
+            try allocator.dupe(u8, ent.name)
+        else
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_prefix, ent.name });
+        defer allocator.free(child_rel);
+        if (ent.kind == .directory) {
+            var sub = fsopen.openDirBeneath(allocator, dir_fd, ent.name) catch |err| return hashMapFsErr(err);
+            defer sub.close();
+            try printAbsoluteLinks(allocator, sub.fd, child_rel, dep_name, depth + 1);
+            continue;
+        }
+        const target = fsopen.readLinkAt(allocator, dir_fd, ent.name) catch |err| return hashMapFsErr(err);
+        defer allocator.free(target);
+        if (target.len == 0 or target[0] == '/') std.debug.print(
+            "qpk: [HIGH] {s} (symlink-detected): the build of '{s}' left a link to '{s}'; a package may keep only links with a relative target inside it\n",
+            .{ child_rel, dep_name, target },
+        );
+    }
+}
+
 fn nextDirEntry(it: *fsopen.Iterator) FetchError!?fsopen.Entry {
     if (builtin.is_test and test_fail_readdir) {
         return FetchError.IoFailed;
@@ -6807,7 +6834,10 @@ fn runPackageBuild(
                     {
                         var clean_dir_h = store.Dir.openPath(allocator, build_clean) catch |err| return hashMapErr(err);
                         defer clean_dir_h.close();
-                        _ = fsopen.cloneOrCopyTreeAt(allocator, work_dir_h.fd, clean_dir_h.fd, .{ .preserve_relative_symlinks = true }) catch |err| return hashMapFsErr(err);
+                        _ = fsopen.cloneOrCopyTreeAt(allocator, work_dir_h.fd, clean_dir_h.fd, .{ .preserve_relative_symlinks = true }) catch |err| {
+                            if (err == fsopen.Error.IsSymlink) try printAbsoluteLinks(allocator, work_dir_h.fd, "", dep.name, 0);
+                            return hashMapFsErr(err);
+                        };
                     }
                     try replaceDirFromStaging(allocator, build_clean, install_rel);
                     keep_build_clean = true;
@@ -10470,6 +10500,27 @@ fn dropLeftoversAtTop(a: Allocator, stage: []const u8) FetchError!void {
         defer a.free(name);
         _ = fsopen.removeTreeAt(a, dir.fd, name) catch |err| return hashMapFsErr(err);
     }
+}
+
+test "error-path: printAbsoluteLinks" {
+    const qsgate = @import("qsgate");
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/sub/file", .data = "x" });
+    try tmp.dir.symLink(io, "/tmp", "pkg/sub/abs", .{});
+    try tmp.dir.symLink(io, "file", "pkg/sub/rel", .{});
+    const root = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/pkg", .{&tmp.sub_path});
+    defer std.testing.allocator.free(root);
+    var pkg = store.Dir.openPath(std.testing.allocator, root) catch |err| return hashMapErr(err);
+    defer pkg.close();
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, fd: fsopen.Fd) !void {
+            try printAbsoluteLinks(a, fd, "", "p", 0);
+        }
+    }.body, .{pkg.fd});
+    try std.testing.expect(runs >= 3);
 }
 
 test "error-path: refuseExtraPackages" {

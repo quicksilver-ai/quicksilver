@@ -498,6 +498,7 @@ def main():
         for sym_case, sym_cmd in (
             ("in_tree", f"ln -s kdemo.c libkdemo{ext}"),
             ("outside", f"ln -s {prebuilt_lib} libkdemo{ext}"),
+            ("absolute", f"ln -s $PWD/kdemo.c libkdemo{ext}"),
         ):
             kpkg_sym = work / f"kdemo_sym_{sym_case}"
             kpkg_sym.mkdir()
@@ -529,6 +530,10 @@ def main():
             assert rc != 0, f"8c ({sym_case}) symlink at declared path unexpectedly passed:\n{out}"
             assert seen == 1, f"8c ({sym_case}) expected 1 prompt, saw {seen}:\n{out}"
             assert ("symlink-detected" in out or "PathEscape" in out), f"8c ({sym_case}) unexpected error:\n{out}"
+            if sym_case != "in_tree":
+                named = f"qpk: [HIGH] libkdemo{ext} (symlink-detected): the build of 'kdemo_sym_{sym_case}' left a link to '"
+                target = str(prebuilt_lib) if sym_case == "outside" else "/"
+                assert named + target in out, f"8c ({sym_case}) the link is not named:\n{out}"
             assert not (proj_sym / ".quickpack" / "plugins" / f"libkdemo{ext}").exists(), "8c wired symlinked lib"
 
         # 8d. Defense-in-depth: with `--no-build`, nothing is exempt (the pre-build scan already
