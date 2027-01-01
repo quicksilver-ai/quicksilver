@@ -2775,14 +2775,19 @@ test "op_contract #504: layerNorm, gelu, geluApprox, placeLastDimU16 & full_nax_
         try std.testing.expectEqual(@as(usize, 8), CountingMock.dispatch_calls);
         try std.testing.expectEqualStrings("steel_attention_bfloat16_bq64_bk32_bd96_bv96_wm4_wn1_maskbfloat16", CountingMock.dispatchedPipelines()[6]);
 
-        // Head-inner transposed O (`{16*576*72, 72, 16*72, 1}`) also dispatches cleanly.
+        // Head-inner transposed Q/K/V and O (`{16*576*72, 72, 16*72, 1}`) also dispatch cleanly without extra copies.
+        var q72_t = q72;
+        var k72_t = k72;
+        var v72_t = v72;
         var o72_t = o72;
-        o72_t.strides[0] = 16 * 576 * 72;
-        o72_t.strides[1] = 72;
-        o72_t.strides[2] = 16 * 72;
-        o72_t.strides[3] = 1;
+        for ([_]*qs.Tensor{ &q72_t, &k72_t, &v72_t, &o72_t }) |t| {
+            t.strides[0] = 16 * 576 * 72;
+            t.strides[1] = 72;
+            t.strides[2] = 16 * 72;
+            t.strides[3] = 1;
+        }
         CountingMock.resetCounts();
-        try stock.dispatchFused(dev, &cache, &enc, pad96_plan, q72, k72, v72, o72_t, 0.11785113, .{ .pad96_scratch = sc });
+        try stock.dispatchFused(dev, &cache, &enc, pad96_plan, q72_t, k72_t, v72_t, o72_t, 0.11785113, .{ .pad96_scratch = sc });
         try std.testing.expectEqual(@as(usize, 8), CountingMock.dispatch_calls);
     }
 }

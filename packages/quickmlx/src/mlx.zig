@@ -31218,11 +31218,21 @@ fn runSdpaPad96NaxMlx(
     p96: ops_mlx_abi.mlx_sdpa_stock.FullNaxPad96Params,
 ) c_int {
     const stock = ops_mlx_abi.mlx_sdpa_stock;
-    const qb = ensureContiguousBox(qb_in) catch return failErr("mlx_fast_sdpa: failed to make queries contiguous");
+    const retainOrContig = struct {
+        fn get(box: *ArrayBox) ext.Error!*ArrayBox {
+            const m = box.meta();
+            if (m.ndim == 4 and (m.isRowContiguous() or stock.isHeadInnerTransposed4D(m.shape[0..4].*, m.strides[0..4].*))) {
+                box.retain();
+                return box;
+            }
+            return ensureContiguousBox(box);
+        }
+    }.get;
+    const qb = retainOrContig(qb_in) catch return failErr("mlx_fast_sdpa: failed to prepare queries");
     defer qb.release();
-    const kb = ensureContiguousBox(kb_in) catch return failErr("mlx_fast_sdpa: failed to make keys contiguous");
+    const kb = retainOrContig(kb_in) catch return failErr("mlx_fast_sdpa: failed to prepare keys");
     defer kb.release();
-    const vb = ensureContiguousBox(vb_in) catch return failErr("mlx_fast_sdpa: failed to make values contiguous");
+    const vb = retainOrContig(vb_in) catch return failErr("mlx_fast_sdpa: failed to prepare values");
     defer vb.release();
 
     const scr = stock.scratchForPad96(work_dt, B, HQ, HKV, SQ, SK) catch |err_val| return failOpErr("runSdpaPad96NaxMlx", err_val, &.{});

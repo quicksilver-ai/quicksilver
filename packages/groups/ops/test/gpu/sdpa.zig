@@ -507,8 +507,32 @@ test "gpu: #504 mlx_sdpa_stock full_nax_pad96 (D=72 & D=80, H=16, L=576 & L=512,
         const q = try case.input("q", .bfloat16, &.{ B, H, L, D }, .{ .layout = .packed_no_contract });
         const k = try case.input("k", .bfloat16, &.{ B, H, L, D }, .{ .layout = .packed_no_contract });
         const v = try case.input("v", .bfloat16, &.{ B, H, L, D }, .{ .layout = .packed_no_contract });
+        // Head-inner transposed copies `[1, L, H, D]` viewed as `[1, H, L, D]` with strides `{H*L*D, D, H*D, 1}`.
+        const q_src = try q.logical(u16);
+        const k_src = try k.logical(u16);
+        const v_src = try v.logical(u16);
+        const qt_buf = try std.testing.allocator.alloc(u16, H * L * D);
+        defer std.testing.allocator.free(qt_buf);
+        const kt_buf = try std.testing.allocator.alloc(u16, H * L * D);
+        defer std.testing.allocator.free(kt_buf);
+        const vt_buf = try std.testing.allocator.alloc(u16, H * L * D);
+        defer std.testing.allocator.free(vt_buf);
+        for (0..H) |hi| {
+            for (0..L) |li| {
+                const c_off = (hi * L + li) * D;
+                const t_off = (li * H + hi) * D;
+                @memcpy(qt_buf[t_off .. t_off + D], q_src[c_off .. c_off + D]);
+                @memcpy(kt_buf[t_off .. t_off + D], k_src[c_off .. c_off + D]);
+                @memcpy(vt_buf[t_off .. t_off + D], v_src[c_off .. c_off + D]);
+            }
+        }
+        const q_tr = try case.input("q_tr", .bfloat16, &.{ B, L, H, D }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = qt_buf } });
+        const k_tr = try case.input("k_tr", .bfloat16, &.{ B, L, H, D }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = kt_buf } });
+        const v_tr = try case.input("v_tr", .bfloat16, &.{ B, L, H, D }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = vt_buf } });
+
         const o_pad96 = try case.output("o_pad96", .bfloat16, &.{ B, H, L, D }, .{ .layout = .packed_no_contract });
         const o_trans = try case.output("o_trans", .bfloat16, &.{ B, L, H, D }, .{ .layout = .packed_no_contract });
+        const o_tr_qkv = try case.output("o_tr_qkv", .bfloat16, &.{ B, H, L, D }, .{ .layout = .packed_no_contract });
         const o_steel = try case.output("o_steel", .bfloat16, &.{ B, H, L, D }, .{ .layout = .packed_no_contract });
 
         const specs = try stock.scratchForPad96(.bfloat16, B, H, H, L, L);
@@ -518,15 +542,20 @@ test "gpu: #504 mlx_sdpa_stock full_nax_pad96 (D=72 & D=80, H=16, L=576 & L=512,
         const op_s = try case.scratch("op", specs[3].dtype, specs[3].shape(), .{ .layout = .packed_no_contract });
         const sc = [4]?qs.Tensor{ qp.tensor, kp.tensor, vp.tensor, op_s.tensor };
 
+        var q_tr_view = q_tr.tensor;
+        var k_tr_view = k_tr.tensor;
+        var v_tr_view = v_tr.tensor;
         var o_trans_view = o_trans.tensor;
-        o_trans_view.shape[0] = B;
-        o_trans_view.shape[1] = H;
-        o_trans_view.shape[2] = L;
-        o_trans_view.shape[3] = D;
-        o_trans_view.strides[0] = @as(i64, H) * L * D;
-        o_trans_view.strides[1] = D;
-        o_trans_view.strides[2] = @as(i64, H) * D;
-        o_trans_view.strides[3] = 1;
+        for ([_]*qs.Tensor{ &q_tr_view, &k_tr_view, &v_tr_view, &o_trans_view }) |t| {
+            t.shape[0] = B;
+            t.shape[1] = H;
+            t.shape[2] = L;
+            t.shape[3] = D;
+            t.strides[0] = @as(i64, H) * L * D;
+            t.strides[1] = D;
+            t.strides[2] = @as(i64, H) * D;
+            t.strides[3] = 1;
+        }
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
@@ -535,6 +564,10 @@ test "gpu: #504 mlx_sdpa_stock full_nax_pad96 (D=72 & D=80, H=16, L=576 & L=512,
         });
         enc.memoryBarrierBuffers();
         try stock.dispatchFused(ctx.dev, &ctx.pipelines, &enc, picked, q.tensor, k.tensor, v.tensor, o_trans_view, scale, .{
+            .pad96_scratch = sc,
+        });
+        enc.memoryBarrierBuffers();
+        try stock.dispatchFused(ctx.dev, &ctx.pipelines, &enc, picked, q_tr_view, k_tr_view, v_tr_view, o_tr_qkv.tensor, scale, .{
             .pad96_scratch = sc,
         });
         enc.memoryBarrierBuffers();
@@ -564,8 +597,9 @@ test "gpu: #504 mlx_sdpa_stock full_nax_pad96 (D=72 & D=80, H=16, L=576 & L=512,
         try o_pad96.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_2ULP_REL);
         try o_steel.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_2ULP_REL);
 
-        // Transposed O `[1, L, H, D]` must match contiguous O `[1, H, L, D]` bit-for-bit after transpose.
+        // Transposed O and transposed Q/K/V must match contiguous O bit-for-bit.
         const got_c = try o_pad96.logical(u16);
+        try o_tr_qkv.expectEqual(u16, got_c);
         const got_t = try o_trans.logical(u16);
         for (0..H) |hi| {
             for (0..L) |li| {

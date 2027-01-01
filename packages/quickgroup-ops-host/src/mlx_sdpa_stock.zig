@@ -2635,11 +2635,57 @@ fn view2dRows(t: Tensor, rows: u64, cols: u32, row_stride: i64) Error!Tensor {
     return view;
 }
 
+/// Returns true iff a 4D tensor `[B, H, L, D]` has head-inner transposed strides
+/// (physically contiguous `[B, L, H, D]`, e.g. `x.reshape(B, L, H, D).transpose(0, 2, 1, 3)`).
+pub fn isHeadInnerTransposed4D(shape: [4]i32, strides: [4]i64) bool {
+    const B = shape[0];
+    const H = shape[1];
+    const L = shape[2];
+    const D = shape[3];
+    if (B <= 0 or H <= 0 or L <= 0 or D <= 0) return false;
+    if (strides[3] != 1) return false;
+    if (H > 1 and strides[1] != @as(i64, D)) return false;
+    if (L > 1 and strides[2] != @as(i64, H) * @as(i64, D)) return false;
+    if (B > 1 and strides[0] != @as(i64, H) * @as(i64, L) * @as(i64, D)) return false;
+    return true;
+}
+
+fn placePad96Operand(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    pad: Tensor,
+    transposed: bool,
+    B: u32,
+    H: u32,
+    L: u32,
+    D: u32,
+    pad_to: u32,
+    caller: MathCaller,
+) Error!Tensor {
+    if (!transposed) {
+        try ops.placeLastDimU16WithCaller(dev, cache, enc, src, pad, caller);
+        return pad;
+    }
+    const rows = @as(u64, B) * @as(u64, H) * @as(u64, L);
+    const src_2d = try view2dRows(src, rows, D, @as(i64, D));
+    const pad_2d = try view2dRows(pad, rows, pad_to, @as(i64, pad_to));
+    try ops.placeLastDimU16WithCaller(dev, cache, enc, src_2d, pad_2d, caller);
+    const pad_i64: i64 = @intCast(pad_to);
+    var pad_sdpa = pad;
+    pad_sdpa.strides[0] = @as(i64, H) * @as(i64, L) * pad_i64;
+    pad_sdpa.strides[1] = pad_i64;
+    pad_sdpa.strides[2] = @as(i64, H) * pad_i64;
+    pad_sdpa.strides[3] = 1;
+    return pad_sdpa;
+}
+
 /// Dispatches Stock MLX's `.full_nax_pad96` attention path (`D in {72, 80}`, `bf16`/`f16`,
 /// non-causal, unmasked, no sinks, NAX Metal 4.0) inside one command encoder using caller-supplied
 /// `pad96_scratch` (`{ q_pad, k_pad, v_pad, o_pad }` from `scratchForPad96`).
-/// Accepts contiguous `q, k, v` and either contiguous `[B, HQ, SQ, D]` or head-inner transposed
-/// (`{HQ*SQ*D, D, HQ*D, 1}`) output `o`.
+/// Accepts either row-contiguous `[B, H, L, D]` or head-inner transposed (`{H*L*D, D, H*D, 1}`)
+/// layouts independently on `q`, `k`, `v`, and `o`.
 pub fn dispatchFullPad96(
     dev: Device,
     cache: *PipelineCache,
@@ -2688,14 +2734,18 @@ fn dispatchFullPad96WithParams(
     if (k.shape[0] != q.shape[0] or k.shape[3] != q.shape[3]) return Error.InvalidShape;
     if (v.shape[0] != q.shape[0] or v.shape[1] != k.shape[1] or v.shape[2] != k.shape[2] or v.shape[3] != q.shape[3]) return Error.InvalidShape;
     if (o.shape[0] != q.shape[0] or o.shape[1] != q.shape[1] or o.shape[2] != q.shape[2] or o.shape[3] != q.shape[3]) return Error.InvalidShape;
-    if (!q.isRowContiguous() or !k.isRowContiguous() or !v.isRowContiguous()) return Error.InvalidShape;
 
+    const q_contig = q.isRowContiguous();
+    const q_transposed = !q_contig and isHeadInnerTransposed4D(q.shape[0..4].*, q.strides[0..4].*);
+    const k_contig = k.isRowContiguous();
+    const k_transposed = !k_contig and isHeadInnerTransposed4D(k.shape[0..4].*, k.strides[0..4].*);
+    const v_contig = v.isRowContiguous();
+    const v_transposed = !v_contig and isHeadInnerTransposed4D(v.shape[0..4].*, v.strides[0..4].*);
     const o_contig = o.isRowContiguous();
-    const o_transposed = !o_contig and o.strides[3] == 1 and
-        o.strides[1] == @as(i64, D) and
-        o.strides[2] == @as(i64, HQ) * @as(i64, D) and
-        o.strides[0] == @as(i64, HQ) * @as(i64, SQ) * @as(i64, D);
-    if (!o_contig and !o_transposed) return Error.InvalidShape;
+    const o_transposed = !o_contig and isHeadInnerTransposed4D(o.shape[0..4].*, o.strides[0..4].*);
+    if ((!q_contig and !q_transposed) or (!k_contig and !k_transposed) or (!v_contig and !v_transposed) or (!o_contig and !o_transposed)) {
+        return Error.InvalidShape;
+    }
 
     const io_bufs = [_]Tensor{ q, k, v, o };
     for (io_bufs) |io| {
@@ -2737,10 +2787,10 @@ fn dispatchFullPad96WithParams(
     try ops.fillBf16WithCaller(dev, cache, enc, try reinterpretAsContigBf16(v_pad), 0.0, caller);
     if (enc.recorder == null) enc.memoryBarrierBuffers();
 
-    // 2. Place q, k, v into [..., 0..D) of q_pad, k_pad, v_pad.
-    try ops.placeLastDimU16WithCaller(dev, cache, enc, q, q_pad, caller);
-    try ops.placeLastDimU16WithCaller(dev, cache, enc, k, k_pad, caller);
-    try ops.placeLastDimU16WithCaller(dev, cache, enc, v, v_pad, caller);
+    // 2. Place q, k, v into [..., 0..D) of q_pad, k_pad, v_pad (preserving transposed layout without extra copy).
+    const q_pad_sdpa = try placePad96Operand(dev, cache, enc, q, q_pad, q_transposed, B, HQ, SQ, D, p96.pad_to, caller);
+    const k_pad_sdpa = try placePad96Operand(dev, cache, enc, k, k_pad, k_transposed, B, HKV, SK, D, p96.pad_to, caller);
+    const v_pad_sdpa = try placePad96Operand(dev, cache, enc, v, v_pad, v_transposed, B, HKV, SK, D, p96.pad_to, caller);
     if (enc.recorder == null) enc.memoryBarrierBuffers();
 
     // 3. Run Stock MLX NAX Flash Attention at D=pad_to with original `scale = 1/sqrt(D)`.
@@ -2751,7 +2801,7 @@ fn dispatchFullPad96WithParams(
         o_pad_sdpa.strides[2] = @as(i64, HQ) * pad_i64;
         o_pad_sdpa.strides[3] = 1;
     }
-    try dispatchFull(dev, cache, enc, q_pad, k_pad, v_pad, null, .{ 0, 0, 0 }, null, o_pad_sdpa, scale, false, window_size, true, p96.bq, p96.bk, p96.wm, p96.wn, caller);
+    try dispatchFull(dev, cache, enc, q_pad_sdpa, k_pad_sdpa, v_pad_sdpa, null, .{ 0, 0, 0 }, null, o_pad_sdpa, scale, false, window_size, true, p96.bq, p96.bk, p96.wm, p96.wn, caller);
     if (enc.recorder == null) enc.memoryBarrierBuffers();
 
     // 4. Slice [..., 0..D) of o_pad into o (identical 2D row layout for both contiguous and head-inner transposed o).
