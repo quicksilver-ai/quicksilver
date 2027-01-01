@@ -955,6 +955,23 @@ pub fn handleChatCompletions(
             });
             return;
         }
+        if (opener_ids.len > max_tokens) {
+            const message = std.fmt.allocPrint(arena, "'max_tokens' is {d}, but the tool call that 'tool_choice' requires takes {d} tokens to open; raise max_tokens", .{ max_tokens, opener_ids.len }) catch {
+                openai.respondError(req, arena, .{
+                    .status = .internal_server_error,
+                    .message = "out of memory describing the max_tokens refusal",
+                    .err_type = "server_error",
+                });
+                return;
+            };
+            openai.respondError(req, arena, .{
+                .status = .bad_request,
+                .message = message,
+                .err_type = "invalid_request_error",
+                .param = "max_tokens",
+            });
+            return;
+        }
         // Host passes `no_token` whenever thinking is disabled or `</think>` is already closed
         // in the prompt (`!ts.prompt_opened_think`), so the engine forces the opener at token 0.
         const think_end: u32 = if (think_split) |ts|

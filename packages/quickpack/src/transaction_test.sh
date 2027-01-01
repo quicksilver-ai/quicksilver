@@ -242,6 +242,10 @@ done
     chmod -R u+w .qpk-history
     for data in .qpk-history/qpk-*/store/libs/part/data; do echo changed > "$data"; done
     if "$qpk" rollback >reason.log 2>&1; then exit 1; fi
+    slot=".qpk-history/$(cat .quickpack/.qpk-previous)"
+    expected=$(sed 's/^sha256-tree-v2://' "$slot/digest")
+    grep -qE "^qpk rollback: the files in $slot changed after they were saved: their digest is [0-9a-f]{64}, not $expected\. " reason.log
+    grep -qF ", not $expected. Run \`qpk clean && qpk install --frozen\` to install quickpack.lock again; then \`qpk gc\` removes that folder" reason.log
     grep -qF 'qpk rollback: files are not the ones that were expected' reason.log
     # shellcheck disable=SC2016 # the backticks are part of the message
     grep -qF 'run `qpk clean && qpk install --frozen`' reason.log

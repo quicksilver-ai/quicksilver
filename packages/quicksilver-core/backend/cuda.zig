@@ -520,6 +520,7 @@ pub fn smCount(dev: device.Device) Error!u32 {
 /// Stream-ordered device byte fill (`cuMemsetD8Async`) on `stream` into `dst` at `dst_offset`.
 /// Validates CUDA handles, device ownership, and buffer bounds through `Buffer.range`.
 /// Replaces out-of-backend `dlopen("libcuda.so.1")`.
+/// Caller keeps `dst` alive until a recorded `GpuEvent` or `streamSynchronize` completes.
 pub fn memsetD8(stream: device.Stream, dst: buffer.Buffer, dst_offset: usize, value: u8, bytes: usize) Error!void {
     try requireCuda(stream.vt, "memsetD8");
     try requireCuda(dst.vt, "memsetD8");
@@ -537,7 +538,8 @@ pub fn memsetD8(stream: device.Stream, dst: buffer.Buffer, dst_offset: usize, va
 /// host synchronization. Validates CUDA handles, device ownership, and buffer bounds through
 /// `Buffer.range`. Pass pinned memory: the driver may block on other memory, and every commit on
 /// the stream waits meanwhile.
-/// Caller guarantees `src` remains valid until a recorded `GpuEvent` or `streamSynchronize` completes.
+/// Caller guarantees `src` remains valid and keeps `dst` alive until a recorded `GpuEvent` or
+/// `streamSynchronize` completes.
 pub fn copyH2DAsync(stream: device.Stream, dst: buffer.Buffer, dst_offset: usize, src: []const u8) Error!void {
     try requireCuda(stream.vt, "copyH2DAsync");
     try requireCuda(dst.vt, "copyH2DAsync");
