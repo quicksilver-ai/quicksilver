@@ -70,11 +70,11 @@ Without a version, `qpk` takes the commit that it was built from (`qpk --version
 | Package | With `qpk` today |
 | --- | --- |
 | fsopen, qsenv, qsgate, qslifecycle, qsyaml, quickcache, quickdevice, quickengine, quickplan, quickstream, quickterm | Works. Each README lists the commands. |
-| mlx_stock_metal, op_contract, qs_nonfinite | They have no release yet. Use a copy of this repository. |
+| mlx_stock_metal, op_contract, qs_nonfinite, quickmlx | They have no release yet. Use a copy of this repository. |
 | quickmetal | Run `qpk add backend:metal`, then `qpk install` to build it. |
 | quickcuda | Run `qpk add backend:cuda` on a computer with an NVIDIA GPU, then `qpk install`. We have not tested this. |
 | qsrv, from quickserve | `qpk install qsrv` installs the signed release; it needs qpk 0.7.0 or newer. A `qpk` built from `main` can [download the source of one commit](quickserve/README.md#install-with-qpk), and you build it. |
-| quickbatch, quickdraft, quickformats, quickllm, quickmlx, quickquant, quicktok, quickweights, the kernel groups and their `-host` packages | Refused, because they are internal parts of this repository. |
+| quickbatch, quickdraft, quickformats, quickllm, quickquant, quicktok, quickweights, the kernel groups and their `-host` packages | Refused, because they are internal parts of this repository. |
 | quickhip, quickrdna4 | Not accepted as a backend. |
 
 For the packages that fail or are refused, clone the repository. To get `qsrv`, [build it](quickserve/README.md#build-from-source). To use a library, continue with the next section.
@@ -128,7 +128,7 @@ If you change `.name`, the build stops and prints a new fingerprint. Copy it int
 
 ### Use a package that has no build.zig.zon
 
-quickllm, quickmlx, quickquant and quickweights have no `build.zig.zon`. Depend on the whole repository instead and take the module from it. This also works for quicktok, where the repository finds the tokenizer code. Start from the two files above.
+quickllm, quickquant and quickweights have no `build.zig.zon`. Depend on the whole repository instead and take the module from it. This also works for quicktok, where the repository finds the tokenizer code. Start from the two files above.
 
 In `build.zig.zon`, replace the `.qsyaml` line with this one:
 

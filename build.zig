@@ -13,7 +13,7 @@ const std = @import("std");
 const core_build = @import("quicksilver_core");
 const kg_common_build = @import("quickgroup_common");
 const quickdevice_build = @import("quickdevice");
-const stock_metal_build = @import("mlx_stock_metal");
+const quickmlx_build = @import("quickmlx");
 const build_graph_audit = @import("scripts/build_graph_audit.zig");
 const math_mode = @import("packages/quicksilver-core/backend/math_mode.zig");
 const catalog_build = @import("quickgroup_catalog");
@@ -125,7 +125,6 @@ const CoreModules = struct {
     quickgroup_llm: *std.Build.Module,
     quickgroup_ops: *std.Build.Module,
     quickgroup_nax: *std.Build.Module,
-    mlx_stock_metal: *std.Build.Module,
     generated_metal_units: *std.Build.Module,
     metal_flatten: *std.Build.Module,
     math_mode: *std.Build.Module,
@@ -201,7 +200,6 @@ const CoreModules = struct {
             self.quickgroup_llm,
             self.quickgroup_ops,
             self.quickgroup_nax,
-            self.mlx_stock_metal,
             self.generated_metal_units,
             self.metal_flatten,
             self.math_mode,
@@ -316,7 +314,6 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     }
     const catalog_pkg = b.dependency("quickgroup_catalog", .{}).builder;
     const groups = catalog_build.addGroups(b, catalog_pkg, parts.math_mode, opts.kernel_units);
-    const mlx_stock_metal_mod = stock_metal_build.addStockMetal(b, b.dependency("mlx_stock_metal", .{}).builder, opts.target, opts.optimize);
     const units = catalog_build.addMetalUnits(b, catalog_pkg, groups, opts.fusion_metal_units);
     const has_test_units = opts.build_test_root and opts.test_fusion_metal_units != null;
     const test_units = if (has_test_units) catalog_build.addMetalUnits(b, catalog_pkg, groups, opts.test_fusion_metal_units) else units;
@@ -325,7 +322,6 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         _ = exported(b, "quickgroup_llm", groups.llm);
         _ = exported(b, "quickgroup_ops", groups.ops);
         _ = exported(b, "quickgroup_nax", groups.nax);
-        _ = exported(b, "mlx_stock_metal", mlx_stock_metal_mod);
         _ = exported(b, "math_mode", parts.math_mode);
         _ = exported(b, "qs_nonfinite_lint", parts.qs_nonfinite_lint);
         _ = exported(b, "metal_units", units.metal_units);
@@ -461,7 +457,6 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .quickgroup_llm = groups.llm,
         .quickgroup_ops = groups.ops,
         .quickgroup_nax = groups.nax,
-        .mlx_stock_metal = mlx_stock_metal_mod,
         .generated_metal_units = groups.generated_units,
         .metal_flatten = opts.kernel_units.flatten,
         .math_mode = parts.math_mode,
@@ -1392,42 +1387,9 @@ fn quickllmOptions(
     };
 }
 
-/// Module options of `packages/quickmlx` on `quicksilver`, which must be a root of `core`: both
-/// share the leaf modules, because one file may belong to one module only.
-fn quickmlxOptions(
-    b: *std.Build,
-    core: CoreModules,
-    quicksilver: *std.Build.Module,
-    ops_host: *std.Build.Module,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    sanitize_thread: ?bool,
-) std.Build.Module.CreateOptions {
-    const on_test_root = quicksilver == core.test_root;
+fn addQuickmlx(b: *std.Build, ops_host: *std.Build.Module) *std.Build.Module {
     const ops_mlx_abi = ops_host_build.addOpsMlxAbi(b, groupPkg(b, "ops_host"), ops_host);
-    return .{
-        .root_source_file = b.path("packages/quickmlx/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .sanitize_thread = sanitize_thread,
-        .imports = b.allocator.dupe(std.Build.Module.Import, &.{
-            .{ .name = "quicksilver", .module = quicksilver },
-            .{ .name = "fsopen", .module = core.fsopen },
-            .{ .name = "quickformats", .module = core.quickformats },
-            .{ .name = "quickgroup_elem", .module = core.quickgroup_elem },
-            // Not `quickgroup_ops_host`: `mlx_*` code must not reach a native operation (#919).
-            .{ .name = "quickgroup_ops_mlx_abi", .module = ops_mlx_abi },
-            .{ .name = "mlx_stock_metal", .module = core.mlx_stock_metal },
-            .{ .name = "op_contract", .module = core.op_contract },
-            .{ .name = "op_contract_internal", .module = core.op_contract_internal },
-            .{ .name = "raw_encoder_vtable", .module = core.raw_encoder_vtable },
-            .{ .name = "metal_units", .module = if (on_test_root) core.test_metal_units else core.metal_units },
-            .{ .name = "quickgroup_catalog", .module = if (on_test_root) core.test_quickgroup_catalog.? else core.quickgroup_catalog.? },
-            .{ .name = "qs_image_opts", .module = if (on_test_root) core.test_qs_image_opts else core.qs_image_opts },
-            .{ .name = "precompiled_metallibs", .module = if (on_test_root) core.test_precompiled_metallibs else core.precompiled_metallibs },
-        }) catch @panic("OOM"),
-    };
+    return quickmlx_build.addQuickmlx(b, b.dependency("quickmlx", .{}).builder, ops_mlx_abi);
 }
 
 const AotHookNegResult = struct {
@@ -2196,8 +2158,9 @@ pub fn build(b: *std.Build) void {
     const llm_host_test_mod = addLlmHost(b, core, ops_host_test_mod);
     const qllm_mod = b.addModule("quickllm", quickllmOptions(b, core, qs_mod, ops_host_mod, llm_host_mod, target, optimize, null));
     const qllm_test_pkg_mod = b.createModule(quickllmOptions(b, core, qs_test_mod, ops_host_test_mod, llm_host_test_mod, target, optimize, null));
-    const qmlx_mod = b.addModule("quickmlx", quickmlxOptions(b, core, qs_mod, ops_host_mod, target, optimize, null));
-    const qmlx_test_pkg_mod = b.createModule(quickmlxOptions(b, core, qs_test_mod, ops_host_test_mod, target, optimize, null));
+    const qmlx_mod = exported(b, "quickmlx", addQuickmlx(b, ops_host_mod));
+    const stock_metal_mod = exported(b, "mlx_stock_metal", core_build.importOf(qmlx_mod, "mlx_stock_metal"));
+    const qmlx_test_pkg_mod = addQuickmlx(b, ops_host_test_mod);
     const qq_mod = b.addModule("quickquant", .{
         .root_source_file = b.path("packages/quickquant/src/root.zig"),
         .target = target,
@@ -2471,7 +2434,7 @@ pub fn build(b: *std.Build) void {
     test_portable_step.dependOn(&run_quickplan.step);
     b.step("quickplan-test", "Run the unit tests of quickplan").dependOn(&run_quickplan.step);
 
-    test_portable_step.dependOn(&b.addRunArtifact(addQsTest(b, "mlx-stock-metal-test", core.mlx_stock_metal, filters)).step);
+    test_portable_step.dependOn(&b.addRunArtifact(addQsTest(b, "mlx-stock-metal-test", stock_metal_mod, filters)).step);
 
     const op_contract_unit_tests = addQsTest(b, "op-contract-unit-test", core.op_contract_internal, filters);
     const run_op_contract_unit = b.addRunArtifact(op_contract_unit_tests);
@@ -2770,7 +2733,7 @@ pub fn build(b: *std.Build) void {
         .optimize = compile_groups_optimize,
         .link_libc = true,
         .link_libcpp = true,
-        .imports = &.{.{ .name = "quickmlx", .module = b.createModule(quickmlxOptions(b, core_compile_groups, core_compile_groups.root, ops_host_compile_groups_mod, target, compile_groups_optimize, null)) }},
+        .imports = &.{.{ .name = "quickmlx", .module = addQuickmlx(b, ops_host_compile_groups_mod) }},
     });
     const stock_metal_dep = b.dependency("mlx_stock_metal", .{});
     compile_groups_mod.addIncludePath(b.path("packages/quickmlx/src/compile_oracle"));
@@ -2852,7 +2815,7 @@ pub fn build(b: *std.Build) void {
     const qs_tsan_mod = core_tsan.root;
     const qw_tsan_mod = b.createModule(quickweightsOptions(b, core_tsan, qs_tsan_mod, target, optimize, true));
     const ops_host_tsan_mod = addOpsHost(b, core_tsan.quickgroup_catalog.?);
-    const qmlx_tsan_mod = b.createModule(quickmlxOptions(b, core_tsan, qs_tsan_mod, ops_host_tsan_mod, target, optimize, true));
+    const qmlx_tsan_mod = addQuickmlx(b, ops_host_tsan_mod);
     const registry_tsan_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickweights/test/registry_lifecycle_tests.zig"),
         .target = target,

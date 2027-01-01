@@ -91,6 +91,7 @@
         .quickgroup_rdna_moe = .{ .path = "packages/quickgroup-rdna-moe" },
         .quickgroup_rdna_recurrent = .{ .path = "packages/quickgroup-rdna-recurrent" },
         .quickgroup_rdna_sampling = .{ .path = "packages/quickgroup-rdna-sampling" },
+        .quickmlx = .{ .path = "packages/quickmlx" },
         .quickpack = .{ .path = "packages/quickpack", .lazy = true },
     },
 }
