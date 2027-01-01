@@ -16,7 +16,7 @@ pub const rows = [_]Row{
         .scope = &.{""},
         .except = &.{
             .{ .path = "packages/qsenv/src/qsenv.zig", .names = &.{"math_order"}, .reason = "it parses the variable" },
-            .{ .path = "packages/groups/fusion_gen_main.zig", .names = &.{"math_order"}, .reason = graph_order },
+            .{ .path = "packages/quickgroup-catalog/src/fusion_gen_main.zig", .names = &.{"math_order"}, .reason = graph_order },
             .{ .path = "tools/fusion_zero_overhead_check.zig", .names = &.{"math_order"}, .reason = graph_order },
             .{ .path = "packages/groups/fusion/src/gen_table.zig", .names = &.{"math_order"}, .reason = graph_order },
             .{ .path = "packages/groups/fusion/src/graphs.zig", .names = &.{"math_order"}, .reason = graph_order },
@@ -294,7 +294,7 @@ test "live row MM-3 (#520): math-mode compiler flag literals are confined to src
         "pub const f = \"-DQS_FAST_MATH=1\";\n",
         "pub const f = \"-DQS_FP_CONTRACT_ON=1\";\n",
     };
-    for ([_][]const u8{ "build.zig", "scripts/qs_aot.zig", "packages/groups/common/src/validators.zig", "src/backend/metal.zig" }) |path| {
+    for ([_][]const u8{ "build.zig", "packages/quickgroup-catalog/src/qs_aot.zig", "packages/groups/common/src/validators.zig", "src/backend/metal.zig" }) |path| {
         for (bad_flags) |src| {
             try expectCleanParse(a, src);
             var rep = try zc.checkSource(a, path, src, &single, NO_ALLOW);

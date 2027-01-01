@@ -95,7 +95,7 @@ pub const rows = [_]Row{
         .added_by = "ENV-Z",
         .scope = &.{""},
         .except = &.{
-            .{ .path = "scripts/qs_aot.zig", .names = &.{ "Environ", "environ_map" }, .reason = root.Except.build_program },
+            .{ .path = "packages/quickgroup-catalog/src/qs_aot.zig", .names = &.{ "Environ", "environ_map" }, .reason = root.Except.build_program },
         },
         .owners = &.{
             .{ .path = "packages/qsenv/src/qsenv.zig" },

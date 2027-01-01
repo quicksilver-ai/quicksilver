@@ -3,14 +3,14 @@
 //!
 //! Usage:
 //!   qs-fusion-gen --all <output_dir>
-//!   qs-fusion-gen --device-msl <output_dir> <kernel.qkh.hpp...>
+//!   qs-fusion-gen --device-msl <output_dir> (--group <name> <folder> <kernel.qkh.hpp>...)...
 //!   qs-fusion-gen <graph_id> <backend> <output_header_path>
 //!
 //! `--all <output_dir>` walks `ALL_PHASE1_AOT_MATRIX` (joining `fusion`, `nax_int8`, and
 //! `nax_bf16` matrices), emits `<root_id>_<endpoint>.hpp` for every root (using
 //! `backend.endpointName()`, plus `<horizontal_id>_<endpoint>.hpp` for horizontal graphs),
 //! and emits `all_matrix_headers.hpp` plus `QS_FUSION_VERIFY_ALL_MATRIX_ROWS()`.
-//! `--device-msl <output_dir> <kernel.qkh.hpp...>` walks `ALL_DEVICE_SMOKE_GRAPHS` and emits
+//! `--device-msl <output_dir> (--group <name> <folder> <kernel.qkh.hpp>...)...` walks `ALL_DEVICE_SMOKE_GRAPHS` and emits
 //! self-contained portable device `.metal` sources via `quickgroup_common.assemblePortableUnits`
 //! plus build-time `fusion_metal_units.zig`, `fusion_kernels.zig`, and `manifest.tsv`
 //! (never committed to git).
@@ -691,38 +691,20 @@ fn emitFusionKernelsModule(
     return allocator.dupe(u8, zig_mod.written());
 }
 
-/// Derive the `<pkg>/<rel_under_kernels>` include name from a disk path such as
-/// `packages/groups/<pkg>/kernels/<file>.qkh.hpp` or
-/// `packages/groups/<pkg>/kernels/<sublane>/<file>.qkh.hpp`, falling back to
-/// `fusion/<basename>` when no `packages/groups/<pkg>/` prefix is present.
-/// In AOT `manifest.tsv`, `<pkg>/<rel>` resolves under `packages/groups/<pkg>/kernels/`.
-pub fn unitIncludeName(allocator: std.mem.Allocator, full_path: []const u8) ![]u8 {
-    const base = std.fs.path.basename(full_path);
-    const marker = "packages/groups/";
-    if (std.mem.lastIndexOf(u8, full_path, marker)) |pos| {
-        const rest = full_path[pos + marker.len ..];
-        if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
-            const pkg = rest[0..slash];
-            if (pkg.len > 0) {
-                const after_pkg = rest[slash + 1 ..];
-                if (std.mem.startsWith(u8, after_pkg, "kernels/")) {
-                    const rel = after_pkg["kernels/".len..];
-                    if (rel.len > 0) {
-                        return std.fmt.allocPrint(allocator, "{s}/{s}", .{ pkg, rel });
-                    }
-                }
-                return std.fmt.allocPrint(allocator, "{s}/{s}", .{ pkg, base });
-            }
-        }
-    }
-    return std.fmt.allocPrint(allocator, "{s}{s}", .{ FUSION_INC_PREFIX, base });
+/// The name `<group>/<path under kernels/>` that the graphs and `manifest.tsv` give a header.
+pub fn unitIncludeName(allocator: std.mem.Allocator, file: kg_common.group_files.GroupFile) ![]u8 {
+    const prefix = "kernels/";
+    if (!std.mem.startsWith(u8, file.rel_path, prefix)) return error.KernelFileOutsideKernels;
+    return std.fmt.allocPrint(allocator, "{s}/{s}", .{ file.group, file.rel_path[prefix.len..] });
 }
 
 fn loadFusionKernelFiles(
     allocator: std.mem.Allocator,
     io: std.Io,
-    kernel_paths: []const []const u8,
+    kernel_args: []const []const u8,
 ) ![]kg_common.PortableUnit {
+    const files = try kg_common.group_files.parse(allocator, kernel_args);
+    defer allocator.free(files);
     var list: std.ArrayList(kg_common.PortableUnit) = .empty;
     errdefer {
         for (list.items) |unit| {
@@ -732,13 +714,13 @@ fn loadFusionKernelFiles(
         list.deinit(allocator);
     }
 
-    for (kernel_paths) |full| {
-        const unit_name = try unitIncludeName(allocator, full);
+    for (files) |file| {
+        const unit_name = try unitIncludeName(allocator, file);
         errdefer allocator.free(unit_name);
         for (list.items) |prev| {
             if (std.mem.eql(u8, prev.name, unit_name)) return error.DuplicateKernelFile;
         }
-        const src = try std.Io.Dir.cwd().readFileAlloc(io, full, allocator, .limited(4 * 1024 * 1024));
+        const src = try std.Io.Dir.cwd().readFileAlloc(io, file.path, allocator, .limited(4 * 1024 * 1024));
         errdefer allocator.free(src);
         try list.append(allocator, .{ .name = unit_name, .source = src });
     }
@@ -1081,7 +1063,8 @@ fn emitDeviceMslBundle(
     allocator: std.mem.Allocator,
     io: std.Io,
     out_dir_path: []const u8,
-    kernel_paths: []const []const u8,
+    /// `--group <name> <folder> <file>...`, once or more (`group_files.zig`).
+    kernel_args: []const []const u8,
     filter: *DeviceEmitFilter,
 ) !void {
     @setEvalBranchQuota(20_000_000);
@@ -1096,7 +1079,7 @@ fn emitDeviceMslBundle(
 
     // Load and validate all inputs and assemble all device units in memory BEFORE creating
     // out_dir_path, so any missing/malformed kernel leaves neither an empty directory nor partial files.
-    const disk_units = try loadFusionKernelFiles(allocator, io, kernel_paths);
+    const disk_units = try loadFusionKernelFiles(allocator, io, kernel_args);
     defer {
         for (disk_units) |unit| {
             allocator.free(unit.name);
@@ -1187,7 +1170,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len >= 2 and std.mem.eql(u8, args[1], "--all")) {
         if (args.len != 3) {
             std.debug.print(
-                "usage:\n  qs-fusion-gen --all <output_dir>\n  qs-fusion-gen --device-msl <output_dir> <kernel.qkh.hpp...>\n  qs-fusion-gen <graph_id> <backend> <output_header_path>\n",
+                "usage:\n  qs-fusion-gen --all <output_dir>\n  qs-fusion-gen --device-msl <output_dir> (--group <name> <folder> <kernel.qkh.hpp>...)...\n  qs-fusion-gen <graph_id> <backend> <output_header_path>\n",
                 .{},
             );
             std.process.exit(2);
@@ -1202,7 +1185,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len >= 2 and std.mem.eql(u8, args[1], "--device-msl")) {
         if (args.len < 4) {
             std.debug.print(
-                "usage:\n  qs-fusion-gen --device-msl <output_dir> [--only-file <list>] [--backend <be>] <kernel.qkh.hpp...>\n",
+                "usage:\n  qs-fusion-gen --device-msl <output_dir> [--only-file <list>] [--backend <be>] (--group <name> <folder> <kernel.qkh.hpp>...)...\n",
                 .{},
             );
             std.process.exit(2);
@@ -1263,7 +1246,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (args.len != 4) {
         std.debug.print(
-            "usage:\n  qs-fusion-gen --all <output_dir>\n  qs-fusion-gen --device-msl <output_dir> <kernel.qkh.hpp...>\n  qs-fusion-gen <graph_id> <backend> <output_header_path>\n",
+            "usage:\n  qs-fusion-gen --all <output_dir>\n  qs-fusion-gen --device-msl <output_dir> (--group <name> <folder> <kernel.qkh.hpp>...)...\n  qs-fusion-gen <graph_id> <backend> <output_header_path>\n",
             .{},
         );
         std.process.exit(2);
@@ -1400,29 +1383,33 @@ test "gen_main: emitDeviceMslBundle leaves no output dir on missing kernel, dupl
     // 1. Missing kernel file -> FileNotFound and out_missing directory is not created.
     const out_missing = try std.fs.path.join(a, &.{ tmp_abs, "out_missing" });
     defer a.free(out_missing);
-    const missing_kernel = try std.fs.path.join(a, &.{ tmp_abs, "does_not_exist.qkh.hpp" });
+    const missing_kernel = try std.fs.path.join(a, &.{ tmp_abs, "kernels/does_not_exist.qkh.hpp" });
     defer a.free(missing_kernel);
     var no_filter: DeviceEmitFilter = .{};
     try std.testing.expectError(
         error.FileNotFound,
-        emitDeviceMslBundle(a, io, out_missing, &.{missing_kernel}, &no_filter),
+        emitDeviceMslBundle(a, io, out_missing, &.{ "--group", "fusion", tmp_abs, missing_kernel }, &no_filter),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(io, "out_missing", .{}));
 
-    // 2. Duplicate basename -> DuplicateKernelFile and out_dup directory is not created.
-    try tmp.dir.createDirPath(io, "a");
-    try tmp.dir.createDirPath(io, "b");
-    try tmp.dir.writeFile(io, .{ .sub_path = "a/map_core.qkh.hpp", .data = "// a\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "b/map_core.qkh.hpp", .data = "// b\n" });
-    const k_a = try std.fs.path.join(a, &.{ tmp_abs, "a/map_core.qkh.hpp" });
+    // 2. The same name from two folders of one group -> DuplicateKernelFile and out_dup directory is not created.
+    try tmp.dir.createDirPath(io, "a/kernels");
+    try tmp.dir.createDirPath(io, "b/kernels");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/kernels/map_core.qkh.hpp", .data = "// a\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b/kernels/map_core.qkh.hpp", .data = "// b\n" });
+    const dir_a = try std.fs.path.join(a, &.{ tmp_abs, "a" });
+    defer a.free(dir_a);
+    const k_a = try std.fs.path.join(a, &.{ dir_a, "kernels/map_core.qkh.hpp" });
     defer a.free(k_a);
-    const k_b = try std.fs.path.join(a, &.{ tmp_abs, "b/map_core.qkh.hpp" });
+    const dir_b = try std.fs.path.join(a, &.{ tmp_abs, "b" });
+    defer a.free(dir_b);
+    const k_b = try std.fs.path.join(a, &.{ dir_b, "kernels/map_core.qkh.hpp" });
     defer a.free(k_b);
     const out_dup = try std.fs.path.join(a, &.{ tmp_abs, "out_dup" });
     defer a.free(out_dup);
     try std.testing.expectError(
         error.DuplicateKernelFile,
-        emitDeviceMslBundle(a, io, out_dup, &.{ k_a, k_b }, &no_filter),
+        emitDeviceMslBundle(a, io, out_dup, &.{ "--group", "fusion", dir_a, k_a, "--group", "fusion", dir_b, k_b }, &no_filter),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(io, "out_dup", .{}));
 
@@ -1431,7 +1418,7 @@ test "gen_main: emitDeviceMslBundle leaves no output dir on missing kernel, dupl
     defer a.free(out_missing_hdr);
     try std.testing.expectError(
         error.MissingKernelHeader,
-        emitDeviceMslBundle(a, io, out_missing_hdr, &.{k_a}, &no_filter),
+        emitDeviceMslBundle(a, io, out_missing_hdr, &.{ "--group", "fusion", dir_a, k_a }, &no_filter),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(io, "out_missing_hdr", .{}));
 }
@@ -1481,22 +1468,15 @@ test "gen_main: emitManifestTsv derives backends, metal_std, and runtime math_mo
     try std.testing.expectError(error.EmptyMathModeMask, emitManifestTsv(a, &empty_unit, &.{}));
 }
 
-test "gen_main: unitIncludeName resolves multi-package kernel group prefixes cleanly" {
+test "gen_main: unitIncludeName takes the group name and the path under kernels/" {
     const a = std.testing.allocator;
-    const cases = [_]struct { path: []const u8, want: []const u8 }{
-        .{ .path = "packages/groups/ops/kernels/ops_matmul_core.qkh.hpp", .want = "ops/ops_matmul_core.qkh.hpp" },
-        .{ .path = "packages/groups/fusion/kernels/map_core.qkh.hpp", .want = "fusion/map_core.qkh.hpp" },
-        .{ .path = "packages/groups/nax_bf16/kernels/nax_bf16_matmul_core.qkh.hpp", .want = "nax_bf16/nax_bf16_matmul_core.qkh.hpp" },
-        .{ .path = "packages/groups/nax_int8/kernels/nax_int8_matmul_core.qkh.hpp", .want = "nax_int8/nax_int8_matmul_core.qkh.hpp" },
-        .{ .path = "packages/groups/formats/kernels/qs_formats_primitives.qkh.hpp", .want = "formats/qs_formats_primitives.qkh.hpp" },
-        .{ .path = "/work/packages/groups/checkout/packages/groups/nax_bf16/kernels/core.qkh.hpp", .want = "nax_bf16/core.qkh.hpp" },
-        .{ .path = "/tmp/local/map_core.qkh.hpp", .want = "fusion/map_core.qkh.hpp" },
-    };
-    for (cases) |tc| {
-        const got = try unitIncludeName(a, tc.path);
-        defer a.free(got);
-        try std.testing.expectEqualStrings(tc.want, got);
-    }
+    const got = try unitIncludeName(a, .{ .group = "nax_bf16", .rel_path = "kernels/lane/core.qkh.hpp", .path = "x" });
+    defer a.free(got);
+    try std.testing.expectEqualStrings("nax_bf16/lane/core.qkh.hpp", got);
+    try std.testing.expectError(
+        error.KernelFileOutsideKernels,
+        unitIncludeName(a, .{ .group = "nax_bf16", .rel_path = "src/core.qkh.hpp", .path = "x" }),
+    );
 
     // Verify recordHeaderManifest preserves non-fusion `<pkg>/<basename>` paths while stripping `fusion/`.
     var hdrs: std.ArrayList(ManifestHeaderEntry) = .empty;
@@ -1523,13 +1503,13 @@ test "gen_main: two-stage split-K stage 2 unit row and nax_int8_epilogues header
     defer a.free(tmp_abs);
 
     // Collect every unique header referenced by DEVICE_SMOKE_GRAPHS and write minimal stub files
-    // under `<tmp_abs>/packages/groups/<pkg>/kernels/<base>` so emitDeviceMslBundle runs end-to-end.
+    // under `<tmp_abs>/<pkg>/kernels/<base>` so emitDeviceMslBundle runs end-to-end.
     var seen_names: std.ArrayList([]const u8) = .empty;
     defer seen_names.deinit(a);
-    var stub_paths: std.ArrayList([]u8) = .empty;
+    var stub_args: std.ArrayList([]u8) = .empty;
     defer {
-        for (stub_paths.items) |p| a.free(p);
-        stub_paths.deinit(a);
+        for (stub_args.items) |p| a.free(p);
+        stub_args.deinit(a);
     }
 
     const addHeader = struct {
@@ -1539,7 +1519,7 @@ test "gen_main: two-stage split-K stage 2 unit row and nax_int8_epilogues header
             dir: std.Io.Dir,
             base_abs: []const u8,
             seen: *std.ArrayList([]const u8),
-            paths: *std.ArrayList([]u8),
+            args: *std.ArrayList([]u8),
             hdr: []const u8,
         ) !void {
             for (seen.items) |prev| {
@@ -1549,15 +1529,17 @@ test "gen_main: two-stage split-K stage 2 unit row and nax_int8_epilogues header
             const slash = std.mem.indexOfScalar(u8, hdr, '/') orelse return error.InvalidHeaderName;
             const pkg = hdr[0..slash];
             const fname = hdr[slash + 1 ..];
-            const rel_file = try std.fmt.allocPrint(alloc, "packages/groups/{s}/kernels/{s}", .{ pkg, fname });
+            const rel_file = try std.fmt.allocPrint(alloc, "{s}/kernels/{s}", .{ pkg, fname });
             defer alloc.free(rel_file);
             if (std.fs.path.dirname(rel_file)) |parent| {
                 try dir.createDirPath(io_ctx, parent);
             }
             try dir.writeFile(io_ctx, .{ .sub_path = rel_file, .data = "// stub\n" });
-            const abs_file = try std.fs.path.join(alloc, &.{ base_abs, rel_file });
-            errdefer alloc.free(abs_file);
-            try paths.append(alloc, abs_file);
+            try args.ensureUnusedCapacity(alloc, 4);
+            args.appendAssumeCapacity(try alloc.dupe(u8, "--group"));
+            args.appendAssumeCapacity(try alloc.dupe(u8, pkg));
+            args.appendAssumeCapacity(try std.fs.path.join(alloc, &.{ base_abs, pkg }));
+            args.appendAssumeCapacity(try std.fs.path.join(alloc, &.{ base_abs, rel_file }));
         }
     }.run;
 
@@ -1566,24 +1548,24 @@ test "gen_main: two-stage split-K stage 2 unit row and nax_int8_epilogues header
             .root => |rs| {
                 const hdrs = try codegen.collectUniqueHeaders(a, rs.root);
                 defer a.free(hdrs);
-                for (hdrs) |h| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, h);
+                for (hdrs) |h| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_args, h);
             },
             .horizontal => |hs| {
                 const hh = try codegen.collectUniqueHeadersForHorizontal(a, hs.horizontal);
                 defer a.free(hh);
-                for (hh) |hdr| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, hdr);
+                for (hh) |hdr| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_args, hdr);
             },
         }
     }
 
     for (EXTERNAL_CONSUMER_HEADERS) |ext| {
-        try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, ext.hdr_name);
+        try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_args, ext.hdr_name);
     }
 
     const out_dir = try std.fs.path.join(a, &.{ tmp_abs, "out_dev" });
     defer a.free(out_dir);
     var no_filter: DeviceEmitFilter = .{};
-    try emitDeviceMslBundle(a, io, out_dir, stub_paths.items, &no_filter);
+    try emitDeviceMslBundle(a, io, out_dir, stub_args.items, &no_filter);
 
     const manifest_bytes = try tmp.dir.readFileAlloc(io, "out_dev/manifest.tsv", a, .limited(4 * 1024 * 1024));
     defer a.free(manifest_bytes);
@@ -1881,10 +1863,10 @@ test "gen_main (#962): emitDeviceMslBundle createDirPath failure has no double-f
 
     var seen_names: std.ArrayList([]const u8) = .empty;
     defer seen_names.deinit(a);
-    var stub_paths: std.ArrayList([]u8) = .empty;
+    var stub_args: std.ArrayList([]u8) = .empty;
     defer {
-        for (stub_paths.items) |p| a.free(p);
-        stub_paths.deinit(a);
+        for (stub_args.items) |p| a.free(p);
+        stub_args.deinit(a);
     }
 
     const addHeader = struct {
@@ -1894,7 +1876,7 @@ test "gen_main (#962): emitDeviceMslBundle createDirPath failure has no double-f
             dir: std.Io.Dir,
             base_abs: []const u8,
             seen: *std.ArrayList([]const u8),
-            paths: *std.ArrayList([]u8),
+            args: *std.ArrayList([]u8),
             hdr: []const u8,
         ) !void {
             for (seen.items) |prev| {
@@ -1904,15 +1886,17 @@ test "gen_main (#962): emitDeviceMslBundle createDirPath failure has no double-f
             const slash = std.mem.indexOfScalar(u8, hdr, '/') orelse return error.InvalidHeaderName;
             const pkg = hdr[0..slash];
             const fname = hdr[slash + 1 ..];
-            const rel_file = try std.fmt.allocPrint(alloc, "packages/groups/{s}/kernels/{s}", .{ pkg, fname });
+            const rel_file = try std.fmt.allocPrint(alloc, "{s}/kernels/{s}", .{ pkg, fname });
             defer alloc.free(rel_file);
             if (std.fs.path.dirname(rel_file)) |parent| {
                 try dir.createDirPath(io_ctx, parent);
             }
             try dir.writeFile(io_ctx, .{ .sub_path = rel_file, .data = "// stub\n" });
-            const abs_file = try std.fs.path.join(alloc, &.{ base_abs, rel_file });
-            errdefer alloc.free(abs_file);
-            try paths.append(alloc, abs_file);
+            try args.ensureUnusedCapacity(alloc, 4);
+            args.appendAssumeCapacity(try alloc.dupe(u8, "--group"));
+            args.appendAssumeCapacity(try alloc.dupe(u8, pkg));
+            args.appendAssumeCapacity(try std.fs.path.join(alloc, &.{ base_abs, pkg }));
+            args.appendAssumeCapacity(try std.fs.path.join(alloc, &.{ base_abs, rel_file }));
         }
     }.run;
 
@@ -1921,18 +1905,18 @@ test "gen_main (#962): emitDeviceMslBundle createDirPath failure has no double-f
             .root => |rs| {
                 const hdrs = try codegen.collectUniqueHeaders(a, rs.root);
                 defer a.free(hdrs);
-                for (hdrs) |h| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, h);
+                for (hdrs) |h| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_args, h);
             },
             .horizontal => |hs| {
                 const hh = try codegen.collectUniqueHeadersForHorizontal(a, hs.horizontal);
                 defer a.free(hh);
-                for (hh) |hdr| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, hdr);
+                for (hh) |hdr| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_args, hdr);
             },
         }
     }
 
     for (EXTERNAL_CONSUMER_HEADERS) |ext| {
-        try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, ext.hdr_name);
+        try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_args, ext.hdr_name);
     }
 
     // Create a regular file at `not_a_dir` so createDirPath fails after metal_units_* are appended to outputs.
@@ -1943,7 +1927,7 @@ test "gen_main (#962): emitDeviceMslBundle createDirPath failure has no double-f
     var no_filter: DeviceEmitFilter = .{};
     try std.testing.expectError(
         error.NotDir,
-        emitDeviceMslBundle(a, io, bad_out_dir, stub_paths.items, &no_filter),
+        emitDeviceMslBundle(a, io, bad_out_dir, stub_args.items, &no_filter),
     );
 }
 

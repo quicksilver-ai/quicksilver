@@ -86,7 +86,7 @@ class GpuNaxTriggerTests(unittest.TestCase):
             "scripts/ci/gpu-nax-trigger.py",
             "scripts/ci/test-gpu-nax-trigger.py",
             "scripts/ci/brand-new-script.sh",
-            "scripts/qs_aot.zig",
+            "packages/quickgroup-catalog/src/qs_aot.zig",
             "build.zig",
             "build.zig.zon",
             "unclassified_new_dir/new_file.zig",

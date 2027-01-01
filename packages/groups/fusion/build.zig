@@ -20,9 +20,8 @@ pub fn addStandaloneMsl(b: *std.Build, pkg: *std.Build, header: *std.Build.Modul
             .{ .name = "quickgroup_common_header", .module = header },
         },
     });
-    const common = pkg.dependency("quickgroup_common", .{ .target = header.resolved_target.?, .optimize = header.optimize.? }).builder;
     msl.addAnonymousImport("backends.tsv", .{
-        .root_source_file = common_build.addBackendsTsv(b, common, "fusion", pkg),
+        .root_source_file = common_build.addBackendsTsv(b, pkg.dependency("quickgroup_common", .{}).builder, common_build.kernelGroup("fusion", pkg, ".")),
     });
     return msl;
 }

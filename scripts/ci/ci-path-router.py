@@ -496,7 +496,7 @@ OP_ZIG_EXACT: dict[str, tuple[str, ...]] = {
     "packages/qs_test_support/src/llm_ref.zig": ("llm_conv",),
     "packages/quickllm/src/llm_preflight.zig": ("llm_conv",),
     "packages/quickllm/src/llm_fusion.zig": ("fusion",),
-    "packages/groups/fusion_gen_main.zig": ("fusion",),
+    "packages/quickgroup-catalog/src/fusion_gen_main.zig": ("fusion",),
 }
 
 # GPU test files -> direct GPU filter (no extra parity exports beyond smoke).
@@ -1741,7 +1741,7 @@ LINUX_GPU_OP_ONLY_GLOBS: tuple[str, ...] = (
     "packages/groups/*/src/**",
     "packages/quickgroup-*-host/src/**",
     "packages/groups/*/test/**",
-    "packages/groups/fusion_gen_main.zig",
+    "packages/quickgroup-catalog/src/fusion_gen_main.zig",
     "packages/mlx_stock_metal/**",
     "packages/backends/quickcuda/**",
     "packages/backends/quickrdna4/**",

@@ -12,7 +12,7 @@ pub const rows = [_]Row{
         .except = &.{
             .{ .path = "build.zig", .names = &.{"argv"}, .reason = root.Except.build_program },
             .{ .path = "scripts/build_graph_audit.zig", .names = &.{"argv"}, .reason = root.Except.build_program },
-            .{ .path = "scripts/qs_aot.zig", .names = &.{ "argv", "spawn" }, .reason = root.Except.build_program },
+            .{ .path = "packages/quickgroup-catalog/src/qs_aot.zig", .names = &.{ "argv", "spawn" }, .reason = root.Except.build_program },
         },
         .owners = &.{
             .{ .path = "packages/quickpack/src/tools.zig" },

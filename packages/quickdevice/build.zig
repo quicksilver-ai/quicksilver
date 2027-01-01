@@ -38,7 +38,8 @@ pub fn collectTrackedDirFiles(
 ) []const []const u8 {
     const clean_sub = std.mem.trimEnd(u8, sub_path, "/");
     const open_sub = if (clean_sub.len == 0) "." else clean_sub;
-    var dir = b.root.root_dir.handle.openDir(b.graph.io, open_sub, .{ .iterate = true }) catch |err| switch (err) {
+    const opened = b.root.join(b.allocator, open_sub) catch @panic("OOM");
+    var dir = opened.root_dir.handle.openDir(b.graph.io, opened.subPathOrDot(), .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => if (opts.allow_missing) {
             b.graph.poisonCache();
             return &.{};

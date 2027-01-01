@@ -513,7 +513,7 @@ pub const RAW_QS_KERNEL_H_ALLOWLIST = [_]RawQsKernelHAllowEntry{
         .reason = "CI path-router unit-test path string only",
     },
     .{
-        .rel_path = "scripts/qs_aot.zig",
+        .rel_path = "packages/quickgroup-catalog/src/qs_aot.zig",
         .max_refs = null,
         .reason = "AOT metadata header path unit-test assertions only",
     },
