@@ -199,7 +199,7 @@ pub const StepItem = extern struct {
 /// One step. `items` belong to the scheduler and are valid until the plan after the next one, or its `deinit`. So an
 /// engine can plan and submit the next step before it hands out the tokens of this one.
 pub const StepPlan = extern struct {
-    kind: u8 = @intFromEnum(StepKind.idle),
+    kind: u8 = @backingInt(StepKind.idle),
     _pad0: [3]u8 = .{ 0, 0, 0 },
     step_id: u32 = 0,
     item_count: u32 = 0,
@@ -281,6 +281,7 @@ pub const Scheduler = struct {
     interleave_decode_streak: u32 = 0,
     decode_budget_ns: u64 = 0,
     decode_spent_ns: u64 = 0,
+    last_decode_step_ns: u64 = 0,
     /// The measured time and tokens of the prefill steps. Each new step halves the weight of those before. Both are
     /// sums, so a short rest of a prompt, which is slow per token, counts little.
     prompt_ns: u64 = 0,
@@ -715,11 +716,11 @@ pub const Scheduler = struct {
         if (self.slot_pool.prefilling_count == 0) return false;
         if ((flags & SUBMIT_FLAG_EXCLUSIVE) != 0) return false;
         if (tail <= self.cfg.boundary_max_tail) return true;
-        return priority == @intFromEnum(Priority.high) and tail <= self.cfg.priority_max_tail;
+        return priority == @backingInt(Priority.high) and tail <= self.cfg.priority_max_tail;
     }
 
     fn pendingCandidate(self: *const Scheduler, req: *const PendingRequest) Candidate {
-        const priority = @intFromEnum(req.priority);
+        const priority = @backingInt(req.priority);
         return .{
             .arrival = req.arrival,
             .overdue = self.waitedLong(req.waiting_since_step) or self.oldSince(req) != null,
@@ -950,7 +951,7 @@ pub const Scheduler = struct {
                 req.request_id,
                 req.prompt_tokens,
                 req.max_new_tokens,
-                @intFromEnum(req.priority),
+                @backingInt(req.priority),
                 req.flags,
             ) catch |err| return fromSlotErr(err);
 
@@ -1017,6 +1018,7 @@ pub const Scheduler = struct {
             },
             .decode_batch => {
                 self.decode_spent_ns +|= elapsed_ns;
+                self.last_decode_step_ns = elapsed_ns;
             },
             .idle => {},
         }
@@ -1052,15 +1054,24 @@ pub const Scheduler = struct {
         const min_ms: u128 = self.cfg.interleave_min_pause_ms;
         const more_ms: u128 = self.cfg.interleave_max_pause_ms - self.cfg.interleave_min_pause_ms;
         const fitting = self.tokensIn(min_ms + more_ms * prompts / (prompts + decoding));
-        const tokens = if (fitting == largest) largest else @max(smallest, fitting - fitting % smallest);
-        return .{ .tokens = tokens, .most = @max(tokens, self.tokensIn(self.cfg.interleave_max_pause_ms)) };
+        const max_tokens = self.tokensIn(self.cfg.interleave_max_pause_ms);
+        const tokens: u32 = if (fitting == largest)
+            largest
+        else blk: {
+            const rem = fitting % smallest;
+            const base = fitting - rem;
+            const up = base +| smallest;
+            const rounded = if (rem >= smallest - rem and up <= max_tokens) up else base;
+            break :blk std.math.clamp(rounded, smallest, largest);
+        };
+        return .{ .tokens = tokens, .most = @max(tokens, max_tokens) };
     }
 
     fn shouldInterleaveDecode(self: *const Scheduler) bool {
         if (self.slot_pool.decoding_count == 0) return false;
         if (self.owed_decode_rounds > 0) return true;
         if (self.decode_budget_ns > 0 and
-            self.decode_spent_ns < self.decode_budget_ns and
+            self.decode_spent_ns +| (self.last_decode_step_ns / 2) < self.decode_budget_ns and
             self.interleave_decode_streak < self.cfg.max_interleave_decode_rounds)
         {
             return true;
@@ -1087,7 +1098,7 @@ pub const Scheduler = struct {
         const has_decode = self.slot_pool.decoding_count > 0;
 
         if (!has_prefill and !has_decode) {
-            plan.kind = @intFromEnum(StepKind.idle);
+            plan.kind = @backingInt(StepKind.idle);
             return plan;
         }
 
@@ -1119,11 +1130,11 @@ pub const Scheduler = struct {
     }
 
     fn fillPrefillChunkPlan(self: *Scheduler, plan: *StepPlan) void {
-        plan.kind = @intFromEnum(StepKind.prefill_chunk);
+        plan.kind = @backingInt(StepKind.prefill_chunk);
 
         const pre_slots = self.slot_pool.prefillingSlots();
         if (pre_slots.len == 0) {
-            plan.kind = @intFromEnum(StepKind.idle);
+            plan.kind = @backingInt(StepKind.idle);
             return;
         }
 
@@ -1193,15 +1204,15 @@ pub const Scheduler = struct {
         plan.items = items.ptr;
         plan.item_count = @intCast(item_idx);
         plan.total_tokens = total_toks;
-        if (item_idx == 0) plan.kind = @intFromEnum(StepKind.idle);
+        if (item_idx == 0) plan.kind = @backingInt(StepKind.idle);
     }
 
     fn fillDecodeBatchPlan(self: *Scheduler, plan: *StepPlan) void {
-        plan.kind = @intFromEnum(StepKind.decode_batch);
+        plan.kind = @backingInt(StepKind.decode_batch);
 
         const dec_slots = self.slot_pool.decodingSlots();
         if (dec_slots.len == 0) {
-            plan.kind = @intFromEnum(StepKind.idle);
+            plan.kind = @backingInt(StepKind.idle);
             return;
         }
 
@@ -1261,7 +1272,7 @@ pub const Scheduler = struct {
         plan.items = items.ptr;
         plan.item_count = @intCast(item_idx);
         plan.total_tokens = total_toks;
-        if (item_idx == 0) plan.kind = @intFromEnum(StepKind.idle);
+        if (item_idx == 0) plan.kind = @backingInt(StepKind.idle);
     }
 
     // ── Execution Commits & Speculative Rollback (Handle-Checked) ────────────
