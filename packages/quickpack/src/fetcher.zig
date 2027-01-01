@@ -2164,9 +2164,9 @@ pub fn validateSubdirContained(
     return cur;
 }
 
-// At most the single declared entrypoint shared library produced by an approved build
-// (any package kind) is exempted from `unexpected-native-binary`, and only after
-// `verifyBuiltSharedLibrary` confirms it exists as a regular file whose header identifies
+// Only the declared entrypoint shared library and the programs under `bin:` of an approved build
+// (any package kind, `acceptedNativeFilesAlloc`) are exempted from `unexpected-native-binary`. The
+// library counts only after `verifyBuiltSharedLibrary` confirms it exists as a regular file whose header identifies
 // a shared library for the install target OS (`MH_DYLIB` on macOS, `ET_DYN` with no
 // `PT_INTERP` on Linux — file-kind check only, not full structural validation). Pre-build
 // scans, `--no-build` installs, symlinks (`symlink-detected`), non-shared binaries, missing
@@ -2257,12 +2257,12 @@ fn verifyBuiltSharedLibrary(
 
 /// Scans the package at `target_path` and refuses it if a file check fails. The warnings of the word
 /// search go to `last`, in place of those of the scan before: a package is scanned again after each
-/// change. `built_library` is the one native file that an approved build may have made.
+/// change. `built` are the native files that an approved build may have made (`acceptedNativeFilesAlloc`).
 pub fn scanPackage(
     allocator: Allocator,
     target_path: []const u8,
     dep_name: []const u8,
-    built_library: ?[]const u8,
+    built: []const []const u8,
     last: ?*?scanner.ScanReport,
 ) FetchError!void {
     var rep = scanner.scanPath(allocator, target_path, .package) catch |err| switch (err) {
@@ -2272,10 +2272,10 @@ pub fn scanPackage(
     defer rep.deinit();
 
     var refused: usize = 0;
-    for (rep.findings.items) |f| {
+    next: for (rep.findings.items) |f| {
         if (f.severity != .high) continue;
-        if (built_library) |expected| {
-            if (std.mem.eql(u8, f.rule, "unexpected-native-binary") and std.mem.eql(u8, f.path, expected)) continue;
+        if (std.mem.eql(u8, f.rule, "unexpected-native-binary")) {
+            for (built) |path| if (std.mem.eql(u8, f.path, path)) continue :next;
         }
         refused += 1;
         std.debug.print("qpk: [HIGH] {s} ({s}): {s}\n", .{ f.path, f.rule, f.detail });
@@ -2478,7 +2478,7 @@ pub fn extractSubdirClean(
 
     // Invariant I1 point (a): strip any git metadata at any depth BEFORE scan and hash.
     try admitTree(allocator, install_rel);
-    try scanPackage(allocator, install_rel, dep_name, null, null);
+    try scanPackage(allocator, install_rel, dep_name, &.{}, null);
 
     // Always preserve monorepo root `LICENSE` & `NOTICE` attribution files when not shipped in subdir.
     license.preserveMonorepoAttribution(allocator, io, staging_root, install_rel) catch |err| return ioErr(err);
@@ -3260,7 +3260,7 @@ fn extractArchiveRootInStagingWithLimitsAndEnv(
     });
     try admitTree(allocator, install_rel);
     if (!skip_paranoid_scan) {
-        try scanPackage(allocator, install_rel, dep_name, null, null);
+        try scanPackage(allocator, install_rel, dep_name, &.{}, null);
     }
     return try sha256Path(allocator, install_rel);
 }
@@ -3339,8 +3339,65 @@ pub fn selectExpectedBuiltLibraryRelAlloc(
     return sel.rel_path;
 }
 
-/// The one native file that an approved build may leave in `tree`: the declared entrypoint library,
-/// after `verifyBuiltSharedLibrary` checked it. The install and `qpk scan` both ask here (#1958).
+/// The native files that an approved build may leave in `tree`, as paths that start with `tree`: the
+/// declared entrypoint library, and the programs that the package itself names under `bin:`. The install
+/// and `qpk scan` both ask here (#1958), only for a build. A program that is not an executable for
+/// `target_os` and `target_arch` is left out, so the scan refuses it if it is native at all.
+fn acceptedNativeFilesAlloc(
+    allocator: Allocator,
+    tree: []const u8,
+    dep: *const manifest.DepSpec,
+    pkg_manifest: ?*const manifest.Manifest,
+    active_endpoint: []const u8,
+    target_os: []const u8,
+    target_arch: []const u8,
+    is_adapted: bool,
+    overlay_ptr: ?*const adapter.AdapterOverlay,
+) FetchError![][]u8 {
+    var out: std.ArrayListUnmanaged([]u8) = .empty;
+    errdefer freeStrings(allocator, &out);
+    if (try acceptedBuiltLibraryAlloc(allocator, tree, dep, pkg_manifest, active_endpoint, target_os, is_adapted, overlay_ptr)) |rel| {
+        defer allocator.free(rel);
+        try appendJoined(allocator, &out, tree, rel);
+    }
+    const pkg = pkg_manifest orelse return out.toOwnedSlice(allocator);
+    if (pkg.bin.count() == 0) return out.toOwnedSlice(allocator);
+    var dir = store.Dir.openPath(allocator, tree) catch |err| return hashMapErr(err);
+    defer dir.close();
+    for (pkg.bin.values()) |rel| {
+        if (!manifest.isSafeRelPath(rel)) return FetchError.InvalidBinEntry;
+        _ = binary_inspect.inspectBinaryFile(allocator, dir.fd, rel, .{
+            .expected_os = target_os,
+            .expected_arch = target_arch,
+            .role = .executable,
+            .require_code_signature_on_macos_arm64 = false,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return FetchError.OutOfMemory,
+            error.InvalidBinaryHeader, error.WrongOsOrArch, error.WrongBinaryRole => continue,
+            // It was made for this machine, so it may use the libraries of this machine.
+            error.DisallowedDynamicLibPath, error.DisallowedRpath => {},
+            else => {
+                std.debug.print("qpk: failed to inspect the program '{s}' of '{s}' ({s})\n", .{ rel, dep.name, @errorName(err) });
+                return FetchError.SecurityScanFailed;
+            },
+        };
+        try appendJoined(allocator, &out, tree, rel);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn appendJoined(a: Allocator, list: *std.ArrayListUnmanaged([]u8), root: []const u8, rel: []const u8) Allocator.Error!void {
+    const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ root, rel });
+    errdefer a.free(path);
+    try list.append(a, path);
+}
+
+fn freeStrings(a: Allocator, list: *std.ArrayListUnmanaged([]u8)) void {
+    for (list.items) |s| a.free(s);
+    list.deinit(a);
+}
+
+/// The declared entrypoint library in `tree`, after `verifyBuiltSharedLibrary` checked it.
 /// Null when the package declares none, or when a library that only an adapter guessed is missing.
 fn acceptedBuiltLibraryAlloc(
     allocator: Allocator,
@@ -3368,7 +3425,7 @@ fn acceptedBuiltLibraryAlloc(
 
 /// Adds to `out_trusted` the real paths of the native files that the install accepted in the
 /// packages of `section` which are not wired (`runtimeLibrariesEntries` owns backends and kernels):
-/// the library of an approved build, or the declared binaries of a ready-built archive. A package
+/// the library and the programs of an approved build, or the declared binaries of a ready-built archive. A package
 /// counts only while its files match the lock and the receipt. `root` is the real path of the store;
 /// `openPackage` follows no link below it.
 pub fn trustAcceptedNativeFiles(
@@ -3419,11 +3476,9 @@ pub fn trustAcceptedNativeFiles(
             .built => {
                 const bare: manifest.DepSpec = .{ .name = e.name, .kind = e.kind };
                 const dep = if (project) |p| p.findDepConst(e.name) orelse &bare else &bare;
-                const rel = (try acceptedBuiltLibraryAlloc(a, fs_path, dep, &pm, section.backend, section.os, e.adapter != null, null)) orelse continue;
-                defer a.free(rel);
-                const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ fs_path, rel });
-                defer a.free(path);
-                try insertTrustedPath(a, out_trusted, path);
+                const made = try acceptedNativeFilesAlloc(a, fs_path, dep, &pm, section.backend, section.os, section.arch, e.adapter != null, null);
+                defer manifest.freePathList(a, made);
+                for (made) |path| try insertTrustedPath(a, out_trusted, path);
             },
             .prebuilt => {
                 const library_for: ?[]const u8 = if (pm.resolveEntrypoint(section.backend) != null) section.backend else null;
@@ -5816,7 +5871,7 @@ pub fn installDepWithOptions(
     defer if (last_scan) |*rep| rep.deinit();
     var warnings_shown: usize = 0;
     if (!cloned_from_src_store and !skip_build_prebuilt) {
-        try scanPackage(allocator, install_rel, dep.name, null, &last_scan);
+        try scanPackage(allocator, install_rel, dep.name, &.{}, &last_scan);
     }
 
     // Verify SHA-256 BEFORE executing any `build_cmd` or wiring `.dylib`/`.so` plugins!
@@ -5877,7 +5932,7 @@ pub fn installDepWithOptions(
             try applied_patches.append(allocator, .{ .path = p_path_dup, .sha256 = p_sha_dup });
         }
         // Re-run paranoid scan on the patched dependency directory!
-        if (!cloned_prepared_tree) try scanPackage(allocator, install_rel, dep.name, null, &last_scan);
+        if (!cloned_prepared_tree) try scanPackage(allocator, install_rel, dep.name, &.{}, &last_scan);
     }
 
     // Package Adapter Layer (Tier 1 native -> Tier 2 explicit overlay/recipe -> Tier 3 auto-detection).
@@ -5952,7 +6007,7 @@ pub fn installDepWithOptions(
             defer shim_dir_h.close();
             fsopen.replaceFile(allocator, shim_dir_h.fd, shim_base, shim_res.bytes, .{ .source = .project, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
             // The scan of the whole package below finds its warnings.
-            try scanPackage(allocator, shim_dir, dep.name, null, null);
+            try scanPackage(allocator, shim_dir, dep.name, &.{}, null);
             wrote_adapter_files = true;
         }
 
@@ -6019,7 +6074,7 @@ pub fn installDepWithOptions(
     if (wrote_adapter_files) {
         // The scan after the fetch covers the untouched download; this one covers what qpk wrote since.
         try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
-        try scanPackage(allocator, install_rel, dep.name, null, &last_scan);
+        try scanPackage(allocator, install_rel, dep.name, &.{}, &last_scan);
     }
 
     // Another dependency can want the same package built, so the walk decides about `source_only` at its end.
@@ -6371,7 +6426,7 @@ const PackageBuild = struct {
     fn warningsAlloc(self: *const PackageBuild, allocator: Allocator, count: *usize) FetchError![]u8 {
         var scan: ?scanner.ScanReport = null;
         defer if (scan) |*rep| rep.deinit();
-        try scanPackage(allocator, self.tree, self.dep.name, null, &scan);
+        try scanPackage(allocator, self.tree, self.dep.name, &.{}, &scan);
         var text: std.Io.Writer.Allocating = .init(allocator);
         defer text.deinit();
         const command = try std.fmt.allocPrint(allocator, "{f}", .{self.command});
@@ -6694,29 +6749,26 @@ fn runPackageBuild(
         const real_install = try realpathAlloc(allocator, install_rel);
         defer allocator.free(real_install);
         try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
-        var built_library: ?[]u8 = null;
-        defer if (built_library) |path| allocator.free(path);
-        if (options.enforce_approval) {
-            if (try acceptedBuiltLibraryAlloc(allocator, install_rel, dep, build.pkg, active_endpoint, options.target_triple.os, build.is_adapted, overlay_ptr)) |rel| {
-                defer allocator.free(rel);
-                built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, rel });
+        if (build.pkg) |pkg| if (pkg.bin.count() > 0) {
+            var dir = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
+            defer dir.close();
+            for (pkg.bin.keys(), pkg.bin.values()) |command, program| {
+                try @import("bin_links.zig").checkProgram(allocator, dir.fd, install_rel, slot_name, command, program);
             }
-        }
+        };
+        const made: [][]u8 = if (options.enforce_approval)
+            try acceptedNativeFilesAlloc(allocator, install_rel, dep, build.pkg, active_endpoint, options.target_triple.os, options.target_triple.arch, build.is_adapted, overlay_ptr)
+        else
+            &.{};
+        defer manifest.freePathList(allocator, made);
         var last_scan: ?scanner.ScanReport = null;
         defer if (last_scan) |*rep| rep.deinit();
-        try scanPackage(allocator, install_rel, dep.name, built_library, &last_scan);
+        try scanPackage(allocator, install_rel, dep.name, made, &last_scan);
         if (last_scan.?.warning_count != build.warnings_shown.*) last_scan.?.printWarningCount(dep.name);
     }
     if (dep.kind == .backend) {
         try validateBackendLibraries(allocator, install_rel, dep, build.pkg, active_endpoint, options.target_triple.os);
     }
-    if (build.pkg) |pkg| if (pkg.bin.count() > 0) {
-        var dir = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
-        defer dir.close();
-        for (pkg.bin.keys(), pkg.bin.values()) |command, program| {
-            try @import("bin_links.zig").checkProgram(allocator, dir.fd, install_rel, slot_name, command, program);
-        }
-    };
 
     // Publish built tree to shared store and record per-generation `.qpk-receipt` (#1272).
     {
@@ -8120,7 +8172,8 @@ const GraphResolver = struct {
                     if (kept_m) |*m| existing.facts.internal = !m.standalone;
                     // Only the full run knows everyone who uses the package, and so if it is built.
                     const wants_build = self.buildCommandFor(dep, if (kept_m) |*m| m else null) != null;
-                    if (self.options.run_builds and kept_entry.built != wants_build) {
+                    const mode: manifest.BuildMode = if (self.options.run_builds) .build else self.options.section_build_mode;
+                    if (kept_entry.built != manifest.deriveEntryBuilt(mode, wants_build, false)) {
                         self.needs_escalation = true;
                         return;
                     }
@@ -14781,7 +14834,7 @@ test "quickpack.fetcher: hashTreeFdMode parallel parity and worker read-error pr
     }
 }
 
-test "error-path: acceptedBuiltLibraryAlloc, trustAcceptedNativeFiles" {
+test "error-path: acceptedBuiltLibraryAlloc, acceptedNativeFilesAlloc, trustAcceptedNativeFiles" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -14790,12 +14843,18 @@ test "error-path: acceptedBuiltLibraryAlloc, trustAcceptedNativeFiles" {
     const macho_bytes = "\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x06\x00\x00\x00";
     try tmp.dir.createDirPath(io, "store/libs/made/out");
     try tmp.dir.createDirPath(io, "store/libs/ready/bin");
-    try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/made/quickpack.yaml", .data = "package:\n  name: made\n  version: 0.1.0\nentrypoints:\n  default:\n    library: out/libmade{ext}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/made/quickpack.yaml", .data = "package:\n  name: made\n  version: 0.1.0\nbin:\n  tool: out/tool\n  other: out/other\n  script: out/script\nentrypoints:\n  default:\n    library: out/libmade{ext}\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/made/out/libmade.dylib", .data = macho_bytes });
     try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/ready/quickpack.yaml", .data = "package:\n  name: ready\n  version: 0.1.0\nbin:\n  tool: bin/tool\n" });
     const tool = try binary_inspect.TestBuilders.buildSyntheticMachoAlloc(gpa, 0x0100000c, 2, .{ .major = 14, .minor = 0, .patch = 0 }, true, null, &.{}, &.{});
     defer gpa.free(tool);
     try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/ready/bin/tool", .data = tool });
+    // `other` is for another processor, so a build for this one cannot have made it.
+    const other = try binary_inspect.TestBuilders.buildSyntheticMachoAlloc(gpa, 0x01000007, 2, .{ .major = 14, .minor = 0, .patch = 0 }, false, null, &.{}, &.{});
+    defer gpa.free(other);
+    try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/made/out/tool", .data = tool });
+    try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/made/out/other", .data = other });
+    try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/made/out/script", .data = "#!/bin/sh\n" });
 
     const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/store", .{&tmp.sub_path});
     defer gpa.free(root);
@@ -14836,6 +14895,9 @@ test "error-path: acceptedBuiltLibraryAlloc, trustAcceptedNativeFiles" {
             const rel = (try acceptedBuiltLibraryAlloc(a, tree, &bare, &pm, "cpu", "macos", false, null)).?;
             defer a.free(rel);
             if (!std.mem.eql(u8, rel, "out/libmade.dylib")) return error.TestUnexpectedResult;
+            const made = try acceptedNativeFilesAlloc(a, tree, &bare, &pm, "cpu", "macos", "arm64", false, null);
+            defer manifest.freePathList(a, made);
+            if (made.len != 2 or !std.mem.endsWith(u8, made[1], "/libs/made/out/tool")) return error.TestUnexpectedResult;
 
             var trusted: std.StringHashMapUnmanaged(void) = .empty;
             defer {
@@ -14844,7 +14906,7 @@ test "error-path: acceptedBuiltLibraryAlloc, trustAcceptedNativeFiles" {
                 trusted.deinit(a);
             }
             try trustAcceptedNativeFiles(a, io_h, dir, sec, null, &trusted);
-            if (trusted.count() != 2) return error.TestUnexpectedResult;
+            if (trusted.count() != 3) return error.TestUnexpectedResult;
         }
     }.body, .{ io, root, made_path, &section });
     try std.testing.expect(runs >= 2);
@@ -14948,14 +15010,14 @@ test "error-path: scanPackage" {
     const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer gpa.free(root);
 
-    try std.testing.expectError(FetchError.SecurityScanFailed, scanPackage(gpa, ".zig-cache/tmp/no-such-dir-xyz", "demo", null, null));
+    try std.testing.expectError(FetchError.SecurityScanFailed, scanPackage(gpa, ".zig-cache/tmp/no-such-dir-xyz", "demo", &.{}, null));
     const runs = try qsgate.run(struct {
         fn check(a: Allocator, path: []const u8) !void {
             var last: ?scanner.ScanReport = null;
             defer if (last) |*rep| rep.deinit();
             // The second scan replaces the first.
             for (0..2) |_| {
-                try scanPackage(a, path, "demo", null, &last);
+                try scanPackage(a, path, "demo", &.{}, &last);
                 try std.testing.expectEqual(@as(usize, 1), last.?.warning_count);
             }
         }
@@ -14967,10 +15029,10 @@ test "error-path: scanPackage" {
     try tmp.dir.writeFile(io, .{ .sub_path = "liba.so", .data = elf });
     const lib = try std.fmt.allocPrint(gpa, "{s}/liba.so", .{root});
     defer gpa.free(lib);
-    try scanPackage(gpa, root, "demo", lib, null);
-    try std.testing.expectError(FetchError.SecurityScanFailed, scanPackage(gpa, root, "demo", null, null));
+    try scanPackage(gpa, root, "demo", &.{lib}, null);
+    try std.testing.expectError(FetchError.SecurityScanFailed, scanPackage(gpa, root, "demo", &.{}, null));
     try tmp.dir.writeFile(io, .{ .sub_path = "libb.so", .data = elf });
-    try std.testing.expectError(FetchError.SecurityScanFailed, scanPackage(gpa, root, "demo", lib, null));
+    try std.testing.expectError(FetchError.SecurityScanFailed, scanPackage(gpa, root, "demo", &.{lib}, null));
 }
 
 test "error-path: lookForTakenNames" {
