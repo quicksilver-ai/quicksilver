@@ -16,11 +16,11 @@ For 8-bit calculation, see [nax_int8](../nax_int8/README.md). It calculates with
 
 ## Example
 
-This program asks which kernel fits a combination. It needs no GPU. Make `build.zig.zon` and `build.zig` as the [package overview](../../README.md#use-a-package-that-has-no-buildzigzon) shows. Write `quickgroup_nax_bf16` in place of `quickformats`, in both places.
+This program asks which kernel fits a combination. It needs no GPU. Make `build.zig.zon` and `build.zig` as the [package overview](../../README.md#use-a-package-that-has-no-buildzigzon) shows. Write `quickgroup_nax_bf16_host` in place of `quickformats`, in both places.
 
 ```zig
 const std = @import("std");
-const nax = @import("quickgroup_nax_bf16").dispatch;
+const nax = @import("quickgroup_nax_bf16_host");
 
 pub fn main() !void {
     // Which kernel multiplies by 4-bit MLX weights and then applies SiLU?
@@ -45,7 +45,7 @@ To run the kernel, call `encode`. It does not take `choice`. Pass the main loop,
 
 ## Main types and functions
 
-All of them are in [src/dispatch.zig](src/dispatch.zig).
+All of them are in [dispatch.zig](../../quickgroup-nax-bf16-host/src/dispatch.zig) of the package [quickgroup-nax-bf16-host](../../quickgroup-nax-bf16-host/README.md).
 
 | Name | What it does |
 | --- | --- |
@@ -70,7 +70,7 @@ All of them are in [src/dispatch.zig](src/dispatch.zig).
 
 Run `zig build quickgroup-nax-bf16-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test -Dprecompile-metal=false` runs the kernels if the GPU has NAX.
 
-It needs [common](../common/README.md), [fusion](../fusion/README.md) and the Quicksilver runtime. `quickllm.llm.Step.linear` and tests use it.
+The kernels need [common](../common/README.md) and [fusion](../fusion/README.md). The code that runs them also needs the Quicksilver runtime. `quickllm.llm.Step.linear` and tests use the kernels.
 
 ## Kernel pages
 

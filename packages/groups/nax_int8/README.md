@@ -16,11 +16,11 @@ To calculate in BF16, see [nax_bf16](../nax_bf16/README.md).
 
 ## Example
 
-This program asks which kernel fits a weight format. It needs no GPU. Make `build.zig.zon` and `build.zig` as the [package overview](../../README.md#use-a-package-that-has-no-buildzigzon) shows. Write `quickgroup_nax_int8` in place of `quickformats`, in both places.
+This program asks which kernel fits a weight format. It needs no GPU. Make `build.zig.zon` and `build.zig` as the [package overview](../../README.md#use-a-package-that-has-no-buildzigzon) shows. Write `quickgroup_nax_int8_host` in place of `quickformats`, in both places.
 
 ```zig
 const std = @import("std");
-const nax = @import("quickgroup_nax_int8").dispatch;
+const nax = @import("quickgroup_nax_int8_host");
 
 pub fn main() !void {
     // Which kernel multiplies by HINT4L_G16 weights?
@@ -45,7 +45,7 @@ To run the kernel, call `encode` or `encodeGemv`. It does not take `choice`. Pas
 
 ## Main types and functions
 
-All of them are in [src/dispatch.zig](src/dispatch.zig).
+All of them are in [dispatch.zig](../../quickgroup-nax-int8-host/src/dispatch.zig) of the package [quickgroup-nax-int8-host](../../quickgroup-nax-int8-host/README.md).
 
 | Name | What it does |
 | --- | --- |
@@ -67,4 +67,4 @@ All of them are in [src/dispatch.zig](src/dispatch.zig).
 
 Run `zig build quickgroup-nax-int8-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test -Dprecompile-metal=false` runs the kernels if the GPU has NAX.
 
-It needs [fusion](../fusion/README.md) and the Quicksilver runtime. `quickllm.llm.Step.linear` and tests use it.
+The kernels need [fusion](../fusion/README.md). The code that runs them also needs the Quicksilver runtime. `quickllm.llm.Step.linear` and tests use the kernels.

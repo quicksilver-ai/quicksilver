@@ -19,7 +19,8 @@ This document is the authoritative development guide for contributors and coding
 | `packages/quickllm/`, `quickquant/`, `quickformats/`, `quickweights/` | Native fused LLM `Step` API, `KvPool`, weight decoders, `qquant` CLI, and `eval-kld` |
 | `packages/quickbatch/`, `quickcache/`, `quickdraft/`, `quickstream/`, `quicktok/` | Companion inference packages (scheduler, KV page ledger, speculative drafting, streaming, tokenizer bridge) |
 | `packages/fsopen/`, `qsgate/`, `qsyaml/`, `qsenv/`, `qslifecycle/`, `quickplan/`, `quickterm/` | Shared infrastructure (path-safe `O_NOFOLLOW` I/O, OOM fault injection, strict YAML 1.2, env allowlist, handles, memory planning, TTY helpers) |
-| `packages/groups/` | Composable GPU kernel groups (`quickgroup-*`) and dispatchers (`ops/src/ops.zig`, `llm/src/llm.zig`) |
+| `packages/groups/` | Composable GPU kernel groups (`quickgroup-*`) |
+| `packages/quickgroup-*-host/` | The Zig code that dispatches the kernels of a group (`quickgroup-ops-host/src/ops.zig`, `quickgroup-llm-host/src/llm.zig`) |
 | `packages/quickserve/recipes/` | Schema-2 serving recipes built into `qsrv` (`recipes/<backend>/<device>.yaml`) |
 | `adapters/` | External upstream repository adapter overlays (`qpk adapt`) |
 | `.agents/skills/` | Repo-local byte-exact mirrors of Quicksilver's bundled development skills for automatic agent discovery |
