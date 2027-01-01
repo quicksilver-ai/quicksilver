@@ -6688,7 +6688,7 @@ fn runPackageBuild(
                 defer allocator.free(build_work);
                 defer fsopen.deleteRelTreeBestEffort(allocator, build_work);
                 try layOutBuild(allocator, build_work, slot_name, install_rel, own_place, inputs);
-                const own_work = if (own_place.len == 0) try allocator.dupe(u8, build_work) else try childPath(allocator, build_work, own_place);
+                const own_work = if (own_place.len == 0) try allocator.dupeSentinel(u8, build_work, 0) else try childPath(allocator, build_work, own_place);
                 defer allocator.free(own_work);
 
                 const scratch = try makeUniqueStagingDirIn(allocator, io, build_parent, "build", dep.name);

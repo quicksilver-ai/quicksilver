@@ -736,8 +736,9 @@ def builds_in_a_circle(p: Project) -> None:
     repo.package("packages/one", repo.need("packages/two", BUILD))
     repo.package("packages/two", repo.need("packages/one", BUILD))
     repo.release("packages/one", "packages/two")
-    repo.depend("packages/one", BUILD)
-    r = p.run("install")
+    p.deps["libs"]["one"] = repo.need("packages/one", BUILD).split(":\n", 1)[1]
+    p.write()
+    r = p.run("lock")
     assert r.returncode != 0 and "these packages need each other for their builds" in r.stderr, r.stderr[-400:]
 
 
