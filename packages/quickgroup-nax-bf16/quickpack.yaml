@@ -3,7 +3,7 @@ package:
   version: 0.1.0
   standalone: false
   publish: false
-  kind: kernel
+  kind: lib
   license: Apache-2.0
   language: zig
   description: "Composable Apple Metal 4.0 NAX BF16 MatmulCore and swappable dense/quantized weight loader hooks"
@@ -14,7 +14,7 @@ endpoints:
 scripts:
   test: zig build test
 
-dependencies:
+libs:
   quickgroup-fusion:
     source: github
     repo: quicksilver-ai/quicksilver

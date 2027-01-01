@@ -3,7 +3,7 @@ package:
   version: 0.1.0
   standalone: false
   publish: false
-  kind: kernel
+  kind: lib
   license: Apache-2.0
   language: zig
   description: "Metal elementwise kernel group (single-owner kernels)"
@@ -14,7 +14,7 @@ endpoints:
 scripts:
   test: zig build test
 
-dependencies:
+libs:
   op_contract:
     source: github
     repo: quicksilver-ai/quicksilver

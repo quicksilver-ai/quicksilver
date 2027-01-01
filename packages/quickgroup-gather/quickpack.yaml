@@ -3,7 +3,7 @@ package:
   version: 0.1.0
   standalone: false
   publish: false
-  kind: kernel
+  kind: lib
   license: Apache-2.0 AND MIT
   language: zig
   description: "MLX 0.33.0 gather matmul kernels: instantiation wrappers over packages/mlx_stock_metal (MIT, see NOTICE)"
@@ -11,7 +11,7 @@ package:
 endpoints:
   - metal
 
-dependencies:
+libs:
   mlx_stock_metal:
     source: github
     repo: quicksilver-ai/quicksilver

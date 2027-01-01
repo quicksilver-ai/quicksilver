@@ -3,7 +3,7 @@ package:
   version: 0.1.0
   standalone: false
   publish: false
-  kind: kernel
+  kind: lib
   license: Apache-2.0
   language: zig
   description: "Native AMD RDNA assembly sampling kernels (gfx1151, gfx1201); endpoints: [hip, rdna4] are package-matching labels for quickdevice's current mappings, not a runtime choice (#310)"
@@ -15,7 +15,7 @@ endpoints:
 scripts:
   test: zig build test
 
-dependencies:
+libs:
   quickgroup-common:
     source: github
     repo: quicksilver-ai/quicksilver

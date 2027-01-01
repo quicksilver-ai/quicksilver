@@ -2,7 +2,7 @@ package:
   name: quickgroup-common
   version: 0.1.0
   standalone: false
-  kind: kernel
+  kind: lib
   license: Apache-2.0
   language: zig
   header: include/qs_kernel.h
@@ -29,8 +29,6 @@ libs:
     subdir: packages/quickdevice
     version: "^0.1.0"
     source_only: true
-
-dependencies:
   op_contract:
     source: github
     repo: quicksilver-ai/quicksilver

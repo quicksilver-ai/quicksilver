@@ -11,7 +11,7 @@ package:
 scripts:
   test: zig build quickgroup-nax-int8-host-test
 
-dependencies:
+libs:
   quickgroup-fusion:
     source: github
     repo: quicksilver-ai/quicksilver

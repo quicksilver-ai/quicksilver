@@ -3,7 +3,7 @@ package:
   version: 0.1.0
   standalone: false
   publish: false
-  kind: kernel
+  kind: lib
   license: Apache-2.0 AND MIT
   language: zig
   description: "Single-owner foundation compute kernels (migrated verbatim from src/metal/qs_ops.metal)"
@@ -14,7 +14,7 @@ endpoints:
 scripts:
   test: zig build test
 
-dependencies:
+libs:
   mlx_stock_metal:
     source: github
     repo: quicksilver-ai/quicksilver

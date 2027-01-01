@@ -3,7 +3,7 @@ package:
   version: 0.1.0
   standalone: false
   publish: false
-  kind: kernel
+  kind: lib
   license: Apache-2.0
   language: zig
   description: "Composable Apple Metal 4.0 NAX INT8 MatmulCore, activation/weight tile loaders, K-block scale folds, and epilogues"
@@ -14,7 +14,7 @@ endpoints:
 scripts:
   test: zig build test
 
-dependencies:
+libs:
   quickgroup-fusion:
     source: github
     repo: quicksilver-ai/quicksilver
