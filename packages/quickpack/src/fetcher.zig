@@ -2839,18 +2839,82 @@ fn noteDroppedFiles(dep: *const manifest.DepSpec, own: []const []u8) void {
 
 /// Names the paths under `files:` that a release does not hold. `tree` is its unpacked source archive.
 fn noteFilesNotInRelease(a: Allocator, dep: *const manifest.DepSpec, tree: []const u8) FetchError!void {
-    const package = closureSubdir(dep) orelse return;
-    var dir = store.Dir.openPath(a, tree) catch |err| return hashMapErr(err);
-    defer dir.close();
-    for (dep.files.items) |rel| {
-        const path = manifest.normalizeRelativeSubdir(rel) orelse continue;
-        if (isSameOrInside(package, path)) continue;
-        const held = fsopen.statAnyOptional(a, dir.fd, path, .{ .source = .project, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
-        if (held == null) std.debug.print("qpk: {s}: '{s}' under files: is not installed; the archive of the release does not hold it\n", .{ dep.name, path });
+    const missing = try filesNotInReleaseAlloc(a, dep, tree);
+    defer a.free(missing);
+    for (missing) |path| {
+        std.debug.print("qpk: {s}: '{s}' under files: is not installed; the archive of the release does not hold it\n", .{ dep.name, path });
     }
 }
 
-test "error-path: noteFilesNotInRelease" {
+/// The paths are parts of `dep`. Those that an older qpk wrote are left out: the user did not ask for them.
+fn filesNotInReleaseAlloc(a: Allocator, dep: *const manifest.DepSpec, tree: []const u8) FetchError![]const []const u8 {
+    const package = closureSubdir(dep) orelse return &.{};
+    var dir = store.Dir.openPath(a, tree) catch |err| return hashMapErr(err);
+    defer dir.close();
+    var missing: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer missing.deinit(a);
+    for (dep.files.items) |rel| {
+        const path = manifest.normalizeRelativeSubdir(rel) orelse continue;
+        if (isSameOrInside(package, path) or short_names.olderQpkWrote(dep, path)) continue;
+        const held = fsopen.statAnyOptional(a, dir.fd, path, .{ .source = .project, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
+        if (held == null) try missing.append(a, path);
+    }
+    return missing.toOwnedSlice(a);
+}
+
+test "the files: that the public qpk 0.7.3 wrote for qsrv are not reported, one of the user is" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The source archive of a release that holds only the folder of the package.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "quickpack.yaml", .data = "package:\n  name: quickserve\n" });
+    const tree = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(tree);
+    const entry = "libs:\n  quickserve:\n    source: github\n    repo: {s}\n    subdir: packages/quickserve\n    version: \"^0.1.3\"\n    files:\n";
+    // Half of the list that `qpk add qsrv` of 0.7.3 wrote, of every kind: root files, folders, single files.
+    const written =
+        \\      - LICENSE
+        \\      - THIRD-PARTY-MLX.txt
+        \\      - packages/fsopen
+        \\      - packages/qsenv
+        \\      - packages/qsgate
+        \\      - packages/qslifecycle
+        \\      - packages/qsyaml
+        \\      - packages/quickcache
+        \\      - packages/quickdevice
+        \\      - packages/quickengine
+        \\      - packages/quickformats
+        \\      - packages/quickpack/build.zig
+        \\      - packages/quickpack/src/lookup.zig
+        \\      - packages/quickpack/src/tree_walk.zig
+        \\      - packages/quickplan
+        \\      - packages/quickserve
+        \\      - packages/quickstream
+        \\      - packages/quickterm
+        \\      - packages/quicktok
+        \\      - recipes
+        \\      - scripts/qpk-paths.tsv
+        \\
+    ;
+    for ([_]struct { repo: []const u8, more: []const u8, want: usize }{
+        .{ .repo = "quicksilver-ai/quicksilver", .more = "", .want = 0 },
+        .{ .repo = "quicksilver-ai/quicksilver", .more = "      - packages/quickpack/src\n      - docs/extra\n", .want = 2 },
+        // The same list for a package of somebody else comes from its user.
+        .{ .repo = "someone/quicksilver", .more = "", .want = 20 },
+    }) |case| {
+        const head = try std.mem.replaceOwned(u8, gpa, "package:\n  name: app\n" ++ entry, "{s}", case.repo);
+        defer gpa.free(head);
+        const text = try std.mem.concat(gpa, u8, &.{ head, written, case.more });
+        defer gpa.free(text);
+        var m = try manifest.Manifest.parseFromYaml(gpa, text);
+        defer m.deinit();
+        const missing = try filesNotInReleaseAlloc(gpa, &m.deps.items[0], tree);
+        defer gpa.free(missing);
+        try std.testing.expectEqual(case.want, missing.len);
+    }
+}
+
+test "error-path: noteFilesNotInRelease, filesNotInReleaseAlloc" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2863,6 +2927,9 @@ test "error-path: noteFilesNotInRelease" {
     const runs = try qsgate.run(struct {
         fn body(a: Allocator, dep: *const manifest.DepSpec, dir: []const u8) !void {
             try noteFilesNotInRelease(a, dep, dir);
+            const missing = try filesNotInReleaseAlloc(a, dep, dir);
+            defer a.free(missing);
+            if (missing.len != 1 or !std.mem.eql(u8, missing[0], "docs/extra")) return error.TestUnexpectedResult;
         }
     }.body, .{ &m.deps.items[0], tree });
     try std.testing.expect(runs >= 2);

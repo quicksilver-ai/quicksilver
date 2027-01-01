@@ -126,6 +126,61 @@ test "ownListFor" {
     }
 }
 
+/// Every path that the public qpk 0.7.0 to 0.7.3 wrote under `files:` for `packages/quickserve` and
+/// `packages/quickdevice`. These lists stay in the quickpack.yaml of users. The table never changes.
+const OLD_FILE_LIST = [_][]const u8{
+    "LICENSE",
+    "THIRD-PARTY-MLX.txt",
+    "packages/fsopen",
+    "packages/qsenv",
+    "packages/qsgate",
+    "packages/qslifecycle",
+    "packages/qsyaml",
+    "packages/quickcache",
+    "packages/quickdevice",
+    "packages/quickengine",
+    "packages/quickformats",
+    "packages/quickpack/build.zig",
+    "packages/quickpack/build.zig.zon",
+    "packages/quickpack/quickpack.yaml",
+    "packages/quickpack/release-keys.pub",
+    "packages/quickpack/src/adapter.zig",
+    "packages/quickpack/src/bin_links.zig",
+    "packages/quickpack/src/cli_args.zig",
+    "packages/quickpack/src/command_text.zig",
+    "packages/quickpack/src/declaration.zig",
+    "packages/quickpack/src/dep_manifest.zig",
+    "packages/quickpack/src/home_env.zig",
+    "packages/quickpack/src/license.zig",
+    "packages/quickpack/src/lock_reader.zig",
+    "packages/quickpack/src/lookup.zig",
+    "packages/quickpack/src/manifest.zig",
+    "packages/quickpack/src/manifest_schema.zig",
+    "packages/quickpack/src/patchsrc.zig",
+    "packages/quickpack/src/program.zig",
+    "packages/quickpack/src/project_lock.zig",
+    "packages/quickpack/src/security_policy.zig",
+    "packages/quickpack/src/semver.zig",
+    "packages/quickpack/src/store.zig",
+    "packages/quickpack/src/target_triple.zig",
+    "packages/quickpack/src/toml.zig",
+    "packages/quickpack/src/tree_walk.zig",
+    "packages/quickplan",
+    "packages/quickserve",
+    "packages/quickstream",
+    "packages/quickterm",
+    "packages/quicktok",
+    "recipes",
+    "scripts/qpk-paths.tsv",
+};
+
+/// True when an older qpk, and not the user, wrote `path` under the `files:` of `dep`.
+pub fn olderQpkWrote(dep: *const manifest.DepSpec, path: []const u8) bool {
+    if (!isFirstPartyFolder(dep, "packages/quickserve") and !isFirstPartyFolder(dep, "packages/quickdevice")) return false;
+    for (OLD_FILE_LIST) |known| if (std.mem.eql(u8, known, path)) return true;
+    return false;
+}
+
 /// The first-party package with its own releases that `dep` takes by version, or null.
 pub fn releasedEntryFor(dep: *const manifest.DepSpec) ?*const Entry {
     if (dep.version == null) return null;
