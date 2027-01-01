@@ -139,28 +139,28 @@ pub const rows = [_]Row{
                 .remover = "none: benchmark harness port tests",
             },
             .{
-                .site = .{ .path = "packages/groups/common/src/validators.zig", .decl = "MetalToolchain.resolveWithVerifier" },
+                .site = .{ .path = "packages/quickgroup-common/src/validators.zig", .decl = "MetalToolchain.resolveWithVerifier" },
                 .name = "argv",
                 .count = 1,
                 .reason = "runs scripts/fetch-pinned.sh --verify to validate pinned Metal toolchain",
                 .remover = "none: dev/build validator tool outside quickpack",
             },
             .{
-                .site = .{ .path = "packages/groups/common/src/validators.zig", .decl = "validateMetallibWithToolchain" },
+                .site = .{ .path = "packages/quickgroup-common/src/validators.zig", .decl = "validateMetallibWithToolchain" },
                 .name = "argv",
                 .count = 2,
                 .reason = "runs pinned metal-readobj and metal-nm to validate metallib artifacts",
                 .remover = "none: dev/build validator tool outside quickpack",
             },
             .{
-                .site = .{ .path = "packages/groups/common/src/validators.zig", .decl = "extractAirWithToolchain" },
+                .site = .{ .path = "packages/quickgroup-common/src/validators.zig", .decl = "extractAirWithToolchain" },
                 .name = "argv",
                 .count = 1,
                 .reason = "runs pinned metal-objcopy to extract AIR bitcode from metallib",
                 .remover = "none: dev/build validator tool outside quickpack",
             },
             .{
-                .site = .{ .path = "packages/groups/common/src/validators.zig", .decl = "compileSmokeMetallibForTest" },
+                .site = .{ .path = "packages/quickgroup-common/src/validators.zig", .decl = "compileSmokeMetallibForTest" },
                 .name = "argv",
                 .count = 2,
                 .reason = "compiles smoke Metal fixture with pinned metal/metallib tools for validator tests",
@@ -188,7 +188,7 @@ pub const rows = [_]Row{
                 .remover = "none: test harness tool outside quickpack",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion/test/expect_compile_fail.zig", .decl = "runExpectFail" },
+                .site = .{ .path = "packages/quickgroup-fusion/test/expect_compile_fail.zig", .decl = "runExpectFail" },
                 .name = "argv",
                 .count = 3,
                 .reason = "compile-fail test harness invokes zig build/test and asserts failure",
@@ -216,14 +216,14 @@ pub const rows = [_]Row{
                 .remover = "none: test harness tool outside quickpack",
             },
             .{
-                .site = .{ .path = "packages/groups/common/src/metal_cli.zig", .decl = "runXcrunCandidate" },
+                .site = .{ .path = "packages/quickgroup-common/src/metal_cli.zig", .decl = "runXcrunCandidate" },
                 .name = "argv",
                 .count = 1,
                 .reason = "single-owner Metal SDK resolver runs verified developer-dir xcrun",
                 .remover = "none: dev/build Metal toolchain helper outside quickpack",
             },
             .{
-                .site = .{ .path = "packages/groups/common/src/metal_cli.zig", .decl = "runMetalCompile" },
+                .site = .{ .path = "packages/quickgroup-common/src/metal_cli.zig", .decl = "runMetalCompile" },
                 .name = "argv",
                 .count = 1,
                 .reason = "single-owner Metal compiler runner invokes verified metal binary with -isysroot",
@@ -363,7 +363,7 @@ pub const rows = [_]Row{
                 .remover = "none: test-only helper in *_tests.zig",
             },
             .{
-                .site = .{ .path = "src/objc_no_env_neg_check.zig", .decl = "runFixture" },
+                .site = .{ .path = "packages/quicksilver-core/objc_no_env_neg_check.zig", .decl = "runFixture" },
                 .name = "argv",
                 .count = 7,
                 .reason = "negative compile-check tool invokes zig cc on Objective-C fixture",
@@ -398,7 +398,7 @@ pub const rows = [_]Row{
                 .remover = "none: in-process OS worker threads",
             },
             .{
-                .site = .{ .path = "src/backend/completer.zig", .decl = "Completer.start" },
+                .site = .{ .path = "packages/quicksilver-core/backend/completer.zig", .decl = "Completer.start" },
                 .name = "spawn",
                 .count = 1,
                 .reason = "std.Thread.spawn for the completion thread of one CUDA or RDNA stream (#309, #2099), not a child process",
@@ -502,7 +502,7 @@ test "live row TL-1: kill unauthorized process-spawn entry points" {
     const a = std.testing.allocator;
     // TL-1: every process-spawn entry point (std.process.spawn, std.process.run, std.process.Child /
     // Child.init, std.process.replace, processSpawn, execve, fork, posix_spawn, popen, and @field
-    // indirections) is caught outside packages/quickpack/src/tools.zig across both packages/ and src/,
+    // indirections) is caught outside packages/quickpack/src/tools.zig, in the same package and in the core,
     // while allowed inside the sole owner packages/quickpack/src/tools.zig.
     {
         var tl_row: ?zc.Row = null;
@@ -537,7 +537,7 @@ test "live row TL-1: kill unauthorized process-spawn entry points" {
         };
         const target_paths = [_][]const u8{
             "packages/quickpack/src/rogue_spawn.zig",
-            "src/rogue_spawn.zig",
+            "packages/quicksilver-core/rogue_spawn.zig",
         };
         for (target_paths) |tpath| {
             for (bad_spawns) |src_code| {

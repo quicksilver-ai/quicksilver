@@ -171,9 +171,10 @@ These changes make parts of this page out of date. Each row names the page or fi
 | Topic at 2bf2b0f2 | Change | Owner now |
 |---|---|---|
 | `src/metal/qs_ops.metal` and its 22 kernels | The kernels moved into kernel groups in five commits. The last, 04748813, moved the last 19 kernels and deleted the file | [KERNEL-GROUPS.md](KERNEL-GROUPS.md) |
-| `VTable` graph hooks | Commit 71214e71 removed them | [ARCHITECTURE.md](ARCHITECTURE.md), `src/backend/backend.zig` |
+| The core in `src/` | The core moved to `packages/quicksilver-core/` with the same layout. The paths with `src/` on this page are those of 2bf2b0f2 | [ARCHITECTURE.md](ARCHITECTURE.md) |
+| `VTable` graph hooks | Commit 71214e71 removed them | [ARCHITECTURE.md](ARCHITECTURE.md), `packages/quicksilver-core/backend/backend.zig` |
 | `rdna_hsa.zig` | Commit 66cfb12e renamed it `rdna4_hsa.zig` for RDNA 4 | [RDNA-COMPAT-EPIC.md](RDNA-COMPAT-EPIC.md) |
-| hipRTC in the HIP plan | `src/backend/hip.zig` now refuses run-time source compile | `src/backend/hip.zig`; the track is [HIP-COMPAT-EPIC.md](HIP-COMPAT-EPIC.md) |
+| hipRTC in the HIP plan | `packages/quicksilver-core/backend/hip.zig` now refuses run-time source compile | `packages/quicksilver-core/backend/hip.zig`; the track is [HIP-COMPAT-EPIC.md](HIP-COMPAT-EPIC.md) |
 | CUDA stub | Later commits added part of the CUDA backend | [CUDA-BACKEND-EPIC.md](CUDA-BACKEND-EPIC.md) |
 | Record while encoding (decode step 3) | Commit 5b6ec437 changed capture to a record-only encoder | [METAL-DESIGN.md](METAL-DESIGN.md) |
 | The `mlx_*` export set | The set grew | `packages/quickmlx/src/exports.zig`, the two local exports in `packages/quickmlx/src/c_abi.zig`, `scripts/check-mlx-abi.sh` |

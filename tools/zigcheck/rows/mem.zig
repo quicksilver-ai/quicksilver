@@ -14,11 +14,11 @@ pub const rows = [_]Row{
             .{ .path = "packages/quickdevice/src/profile.zig" },
             .{ .path = "packages/quickdevice/src/yaml.zig" },
             .{ .path = "packages/quickpack/src/recipe.zig" },
-            .{ .path = "src/backend/backend.zig" },
-            .{ .path = "src/backend/registry.zig" },
-            .{ .path = "src/backend/plugin_export.zig" },
-            .{ .path = "src/device.zig", .decl = "Device.initWithVTable" },
-            .{ .path = "src/device_facts.zig" },
+            .{ .path = "packages/quicksilver-core/backend/backend.zig" },
+            .{ .path = "packages/quicksilver-core/backend/registry.zig" },
+            .{ .path = "packages/quicksilver-core/backend/plugin_export.zig" },
+            .{ .path = "packages/quicksilver-core/device.zig", .decl = "Device.initWithVTable" },
+            .{ .path = "packages/quicksilver-core/device_facts.zig" },
         },
         .allow = &.{
             .{
@@ -78,15 +78,15 @@ pub const rows = [_]Row{
         .id = "MEM-P1a",
         .added_by = "gpu-memory-class-1121-p1",
         .scope = &.{
-            "src/device_facts.zig",
-            "src/buffer.zig",
+            "packages/quicksilver-core/device_facts.zig",
+            "packages/quicksilver-core/buffer.zig",
             "packages/quickweights/src/weights.zig",
-            "src/root.zig",
-            "src/ext/",
-            "packages/groups/llm/",
+            "packages/quicksilver-core/root.zig",
+            "packages/quicksilver-core/ext/",
+            "packages/quickgroup-llm/",
             "packages/quickgroup-llm-host/",
-            "src/pool.zig",
-            "src/arena.zig",
+            "packages/quicksilver-core/pool.zig",
+            "packages/quicksilver-core/arena.zig",
             "packages/quickmlx/",
         },
         .owners = &.{},
@@ -145,12 +145,12 @@ pub const rows = [_]Row{
     },
     .{
         // Phase 2 `fallbackContext` ban (#1121 P2): only the `builtin.is_test`-gated definition
-        // in `src/lifecycle/hold.zig` may name `fallbackContext` outside test blocks.
+        // in `packages/quicksilver-core/lifecycle/hold.zig` may name `fallbackContext` outside test blocks.
         .id = "MEM-P2a",
         .added_by = "gpu-memory-class-1121-p2",
         .scope = &.{""},
         .owners = &.{
-            .{ .path = "src/lifecycle/hold.zig", .decl = "fallbackContext" },
+            .{ .path = "packages/quicksilver-core/lifecycle/hold.zig", .decl = "fallbackContext" },
         },
         .allow = &.{},
         .include_tests = false,
@@ -170,10 +170,10 @@ pub const rows = [_]Row{
         .id = "MEM-P2b",
         .added_by = "gpu-memory-class-1121-p2",
         .scope = &.{
-            "src/buffer.zig",
-            "src/arena.zig",
+            "packages/quicksilver-core/buffer.zig",
+            "packages/quicksilver-core/arena.zig",
             "packages/quickweights/src/weights.zig",
-            "src/ext/scheduler.zig",
+            "packages/quicksilver-core/ext/scheduler.zig",
         },
         .owners = &.{},
         .allow = &.{},
@@ -217,12 +217,12 @@ pub const rows = [_]Row{
     },
     .{
         // Phase 3 `Hold.initFallback` ban (#1121 P3): only the `builtin.is_test`-gated
-        // definition in `src/lifecycle/hold.zig` may name `initFallback` outside test blocks.
+        // definition in `packages/quicksilver-core/lifecycle/hold.zig` may name `initFallback` outside test blocks.
         .id = "MEM-P3a",
         .added_by = "gpu-memory-class-1121-p3",
         .scope = &.{""},
         .owners = &.{
-            .{ .path = "src/lifecycle/hold.zig", .decl = "Hold.initFallback" },
+            .{ .path = "packages/quicksilver-core/lifecycle/hold.zig", .decl = "Hold.initFallback" },
         },
         .allow = &.{},
         .include_tests = false,
@@ -241,10 +241,10 @@ pub const rows = [_]Row{
         .id = "MEM-P3b",
         .added_by = "gpu-memory-class-1121-p3",
         .scope = &.{
-            "src/device_facts.zig",
-            "src/lifecycle/hold.zig",
-            "src/buffer.zig",
-            "src/pool.zig",
+            "packages/quicksilver-core/device_facts.zig",
+            "packages/quicksilver-core/lifecycle/hold.zig",
+            "packages/quicksilver-core/buffer.zig",
+            "packages/quicksilver-core/pool.zig",
             "packages/quickweights/src/weights.zig",
             "packages/quickmlx/src/mlx.zig",
         },
@@ -274,7 +274,7 @@ test "MEM-P1 / MEM-P1a / MEM-P1b / MEM-P2 / MEM-P2a / MEM-P2b: bans retired P1/P
     const mem_p1 = findLiveRow("MEM-P1") orelse return error.MissingMemP1Row;
     const mem_p1a = findLiveRow("MEM-P1a") orelse return error.MissingMemP1aRow;
     const mem_p1b = findLiveRow("MEM-P1b") orelse return error.MissingMemP1bRow;
-    // 1. MEM-P1 refuses BufferHold, WrapEntry, BufferCharge, and markResident anywhere in src/ or packages/.
+    // 1. MEM-P1 refuses BufferHold, WrapEntry, BufferCharge, and markResident everywhere, the core included.
     const p1_rows = [_]zc.Row{mem_p1};
     const p1_reds = [_][]const u8{
         "pub const BufferHold = struct {};\n",
@@ -284,7 +284,7 @@ test "MEM-P1 / MEM-P1a / MEM-P1b / MEM-P2 / MEM-P2a / MEM-P2b: bans retired P1/P
     };
     for (p1_reds) |src| {
         try expectCleanParse(a, src);
-        var rep = try zc.checkSource(a, "src/buffer.zig", src, &p1_rows, NO_ALLOW);
+        var rep = try zc.checkSource(a, "packages/quicksilver-core/buffer.zig", src, &p1_rows, NO_ALLOW);
         defer rep.deinit(a);
         try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
         try std.testing.expectEqualStrings("MEM-P1", rep.findings.items[0].row_id);
@@ -296,7 +296,7 @@ test "MEM-P1 / MEM-P1a / MEM-P1b / MEM-P2 / MEM-P2a / MEM-P2b: bans retired P1/P
     {
         const bad_res = "pub const Reservation = struct { bytes: u64 };\n";
         try expectCleanParse(a, bad_res);
-        var rep = try zc.checkSource(a, "src/device_facts.zig", bad_res, &p1a_rows, NO_ALLOW);
+        var rep = try zc.checkSource(a, "packages/quicksilver-core/device_facts.zig", bad_res, &p1a_rows, NO_ALLOW);
         defer rep.deinit(a);
         try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
         try std.testing.expectEqualStrings("MEM-P1a", rep.findings.items[0].row_id);
@@ -305,7 +305,7 @@ test "MEM-P1 / MEM-P1a / MEM-P1b / MEM-P2 / MEM-P2a / MEM-P2b: bans retired P1/P
         defer st.deinit(a);
         var rep_kv: zc.Report = .{};
         defer rep_kv.deinit(a);
-        try zc.rules.checkBytes(a, "src/device_facts.zig", "pub const Lease = struct {};\n", &p1a_rows, NO_ALLOW, &st, &rep_kv);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/device_facts.zig", "pub const Lease = struct {};\n", &p1a_rows, NO_ALLOW, &st, &rep_kv);
         try zc.rules.checkBytes(a, "packages/quickcache/src/ledger.zig", bad_res, &p1a_rows, NO_ALLOW, &st, &rep_kv);
         try st.finalize(a, &p1a_rows, NO_ALLOW, &rep_kv);
         try std.testing.expectEqual(@as(usize, 0), rep_kv.findings.items.len);
@@ -346,7 +346,7 @@ test "MEM-P1 / MEM-P1a / MEM-P1b / MEM-P2 / MEM-P2a / MEM-P2b: bans retired P1/P
         try std.testing.expectEqualStrings("MEM-P2", rep.findings.items[0].row_id);
     }
 
-    // 6. MEM-P2a forbids `fallbackContext` outside its test-gated owner in src/lifecycle/hold.zig.
+    // 6. MEM-P2a forbids `fallbackContext` outside its test-gated owner in packages/quicksilver-core/lifecycle/hold.zig.
     const mem_p2a = findLiveRow("MEM-P2a") orelse return error.MissingRow;
     const p2a_rows = [_]zc.Row{mem_p2a};
     {
@@ -354,8 +354,8 @@ test "MEM-P1 / MEM-P1a / MEM-P1b / MEM-P2 / MEM-P2a / MEM-P2b: bans retired P1/P
         defer st.deinit(a);
         var rep: zc.Report = .{};
         defer rep.deinit(a);
-        try zc.rules.checkBytes(a, "src/lifecycle/hold.zig", "pub fn fallbackContext() usize { return 0; }\n", &p2a_rows, NO_ALLOW, &st, &rep);
-        try zc.rules.checkBytes(a, "src/arena.zig", "pub fn f(h: anytype) usize { return h.fallbackContext(); }\n", &p2a_rows, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/lifecycle/hold.zig", "pub fn fallbackContext() usize { return 0; }\n", &p2a_rows, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/arena.zig", "pub fn f(h: anytype) usize { return h.fallbackContext(); }\n", &p2a_rows, NO_ALLOW, &st, &rep);
         try st.finalize(a, &p2a_rows, NO_ALLOW, &rep);
         try expectSingleFinding(&rep, "MEM-P2a", 1, 39, "f");
     }
@@ -364,12 +364,12 @@ test "MEM-P1 / MEM-P1a / MEM-P1b / MEM-P2 / MEM-P2a / MEM-P2b: bans retired P1/P
     const mem_p2b = findLiveRow("MEM-P2b") orelse return error.MissingRow;
     const p2b_rows = [_]zc.Row{mem_p2b};
     for ([_]struct { path: []const u8, src: []const u8 }{
-        .{ .path = "src/buffer.zig", .src = "pub const Buffer = struct { pub fn alloc() void {} };\n" },
-        .{ .path = "src/buffer.zig", .src = "pub const Buffer = struct { pub fn allocDomain() void {} };\n" },
-        .{ .path = "src/buffer.zig", .src = "pub const WrapCache = struct { pub fn initWithVTable() void {} };\n" },
-        .{ .path = "src/arena.zig", .src = "pub const Arena = struct { pub fn init() void {} };\n" },
+        .{ .path = "packages/quicksilver-core/buffer.zig", .src = "pub const Buffer = struct { pub fn alloc() void {} };\n" },
+        .{ .path = "packages/quicksilver-core/buffer.zig", .src = "pub const Buffer = struct { pub fn allocDomain() void {} };\n" },
+        .{ .path = "packages/quicksilver-core/buffer.zig", .src = "pub const WrapCache = struct { pub fn initWithVTable() void {} };\n" },
+        .{ .path = "packages/quicksilver-core/arena.zig", .src = "pub const Arena = struct { pub fn init() void {} };\n" },
         .{ .path = "packages/quickweights/src/weights.zig", .src = "pub const AlignedWeightArena = struct { pub fn init() void {} };\n" },
-        .{ .path = "src/ext/scheduler.zig", .src = "pub const DoubleBufferedScheduler = struct { pub fn init() void {} };\n" },
+        .{ .path = "packages/quicksilver-core/ext/scheduler.zig", .src = "pub const DoubleBufferedScheduler = struct { pub fn init() void {} };\n" },
     }) |tc| {
         try expectCleanParse(a, tc.src);
         var rep = try zc.checkSource(a, tc.path, tc.src, &p2b_rows, NO_ALLOW);
@@ -389,7 +389,7 @@ test "MEM-P3/P3a/P3b (#1121 P3): retired compat shims, initFallback, charged, an
     const findLiveRow = th.findLiveRow;
     const a = std.testing.allocator;
 
-    // 1. MEM-P3: retired Phase 3 compat names forbidden outside tests across src/ and packages/.
+    // 1. MEM-P3: retired Phase 3 compat names forbidden outside tests in every package.
     {
         const row = findLiveRow("MEM-P3") orelse return error.MissingMemP3Row;
         try std.testing.expect(!row.include_tests);
@@ -425,7 +425,7 @@ test "MEM-P3/P3a/P3b (#1121 P3): retired compat shims, initFallback, charged, an
         try std.testing.expectEqual(@as(usize, 0), rep_ok.findings.items.len);
     }
 
-    // 2. MEM-P3a: Hold.initFallback forbidden outside Hold.initFallback definition in src/lifecycle/hold.zig (and tests).
+    // 2. MEM-P3a: Hold.initFallback forbidden outside Hold.initFallback definition in packages/quicksilver-core/lifecycle/hold.zig (and tests).
     {
         const row = findLiveRow("MEM-P3a") orelse return error.MissingMemP3aRow;
         try std.testing.expect(!row.include_tests);
@@ -444,7 +444,7 @@ test "MEM-P3/P3a/P3b (#1121 P3): retired compat shims, initFallback, charged, an
             \\
         ;
         try expectCleanParse(a, ok_owner);
-        var rep_ok = try zc.checkSource(a, "src/lifecycle/hold.zig", ok_owner, &single, NO_ALLOW);
+        var rep_ok = try zc.checkSource(a, "packages/quicksilver-core/lifecycle/hold.zig", ok_owner, &single, NO_ALLOW);
         defer rep_ok.deinit(a);
         try std.testing.expectEqual(@as(usize, 0), rep_ok.findings.items.len);
     }
@@ -457,7 +457,7 @@ test "MEM-P3/P3a/P3b (#1121 P3): retired compat shims, initFallback, charged, an
 
         const bad_charged = "pub fn tryReserveWired(charged: bool) bool { return charged; }\n";
         try expectCleanParse(a, bad_charged);
-        var rep_c = try zc.checkSource(a, "src/device_facts.zig", bad_charged, &single, NO_ALLOW);
+        var rep_c = try zc.checkSource(a, "packages/quicksilver-core/device_facts.zig", bad_charged, &single, NO_ALLOW);
         defer rep_c.deinit(a);
         try std.testing.expect(hasFindingId(&rep_c, "MEM-P3b"));
 
@@ -469,7 +469,7 @@ test "MEM-P3/P3a/P3b (#1121 P3): retired compat shims, initFallback, charged, an
 
         const ok = "pub fn f(slot: anytype, reserved_backed: bool) bool { _ = reserved_backed; return slot.isWired(); }\n";
         try expectCleanParse(a, ok);
-        var rep_ok = try zc.checkSource(a, "src/lifecycle/hold.zig", ok, &single, NO_ALLOW);
+        var rep_ok = try zc.checkSource(a, "packages/quicksilver-core/lifecycle/hold.zig", ok, &single, NO_ALLOW);
         defer rep_ok.deinit(a);
         try std.testing.expectEqual(@as(usize, 0), rep_ok.findings.items.len);
     }

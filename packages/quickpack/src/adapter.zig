@@ -138,6 +138,7 @@ fn hasRegularMarker(allocator: Allocator, dir_fd: fsopen.Fd, dir_display: []cons
 // ── Extra Synthetic Transitive Dependencies ──────────────────────────────────
 
 fn parseExtraDepFromMap(a: Allocator, dep_name: []const u8, dmap: *const qsyaml.Map) !manifest.DepSpec {
+    try manifest.refuseLoginIn(dep_name, dmap, null);
     dmap.expectOnly(&EXTRA_DEP_KEYS, null) catch return error.InvalidAdapter;
     var kind: manifest.DepKind = .lib;
     if (dmap.getOptionalString("kind", null) catch return error.InvalidAdapter) |ks| {

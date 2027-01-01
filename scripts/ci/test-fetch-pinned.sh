@@ -1348,17 +1348,17 @@ SH
     fi
   fi
   KG_FIX="$TMP/kg-aot-verify-owner"
-  mkdir -p "$KG_FIX/scripts/ci" "$KG_FIX/packages/groups/common/include"
+  mkdir -p "$KG_FIX/scripts/ci" "$KG_FIX/packages/quickgroup-common/include"
   cp "$ROOT/scripts/check-kernel-groups-aot.sh" "$KG_FIX/scripts/check-kernel-groups-aot.sh"
   cp "$ROOT/scripts/ci/test-lib.sh" "$KG_FIX/scripts/ci/test-lib.sh"
-  for aux in "$ROOT"/packages/groups/common/include/*; do
+  for aux in "$ROOT"/packages/quickgroup-common/include/*; do
     [ -f "$aux" ] || continue
     [ "$(basename "$aux")" = "qs_kernel.h" ] && continue
-    cp "$aux" "$KG_FIX/packages/groups/common/include/"
+    cp "$aux" "$KG_FIX/packages/quickgroup-common/include/"
   done
   KG_FLAT_HDR="$TMP/kg-flat-qs_kernel.h"
   printf '// mock flattened qs_kernel.h for F07n\n' > "$KG_FLAT_HDR"
-  cp "$ROOT/packages/groups/common/math-mode-args.tsv" "$KG_FIX/packages/groups/common/math-mode-args.tsv"
+  cp "$ROOT/packages/quickgroup-common/math-mode-args.tsv" "$KG_FIX/packages/quickgroup-common/math-mode-args.tsv"
   KG_VTOOLS="$TMP/kg-verify-tools"
   KG_DEV="$TMP/kg-verify-dev"
   KG_SDK="$TMP/kg-verify-sdk/MacOSX.sdk"

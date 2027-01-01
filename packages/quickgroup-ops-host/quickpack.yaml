@@ -27,10 +27,10 @@ dependencies:
   quickgroup-nax:
     source: github
     repo: quicksilver-ai/quicksilver
-    subdir: packages/groups/nax
+    subdir: packages/quickgroup-nax
     version: "^0.1.0"
   quickgroup-ops:
     source: github
     repo: quicksilver-ai/quicksilver
-    subdir: packages/groups/ops
+    subdir: packages/quickgroup-ops
     version: "^0.1.0"

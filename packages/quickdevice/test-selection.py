@@ -198,8 +198,8 @@ with tempfile.TemporaryDirectory() as work:
     init = subprocess.run([cli, *init_args], cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert init.returncode == 0, init
     written = open(path('profile.yaml'), 'rb').read()
-    profile = json.loads(subprocess.check_output([cli, 'show', '--file', 'profile.yaml', '--json'], cwd=work))
-    assert profile['schema_version'] == 1 and profile['device_id'], profile
+    # The file holds nothing that the probe finds: everything but the version is a comment (#2362).
+    assert [l for l in written.decode().splitlines() if not l.startswith('#')] == ['schema_version: 1'], written
 
     again = subprocess.run([cli, *init_args], cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert again.returncode != 0, again

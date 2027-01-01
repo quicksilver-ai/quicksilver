@@ -26,7 +26,7 @@ dependencies:
   quickgroup-llm:
     source: github
     repo: quicksilver-ai/quicksilver
-    subdir: packages/groups/llm
+    subdir: packages/quickgroup-llm
     version: "^0.1.0"
   quickgroup-llm-host:
     source: github

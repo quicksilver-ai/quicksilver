@@ -934,7 +934,7 @@ const ExternalConsumerHeader = struct {
     math_modes: MathModeMask,
 };
 
-/// Shared `.qkh.hpp` headers kept in `packages/groups/fusion/kernels/` for external
+/// Shared `.qkh.hpp` headers kept in `packages/quickgroup-fusion/kernels/` for external
 /// downstream consumers after all in-repo prototype graphs emitting them were removed
 /// (#1644). A header row with no emitted unit compiles nothing in this repo's Linux AOT
 /// job (`turbonax`'s own build compiles these headers via its graphs); registering them

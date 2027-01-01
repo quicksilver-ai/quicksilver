@@ -6,11 +6,11 @@
 """Reproducibly generate or verify all 20 Wave 1B + MTP-pack ROCm/plasm 63fd4bb auxiliary prefill & KV16 QSA `.s` files.
 
 Covers:
-  - `packages/groups/rdna_recurrent` (14 units: 8 `gfx1151`, 6 `gfx1201`):
+  - `packages/quickgroup-rdna-recurrent` (14 units: 8 `gfx1151`, 6 `gfx1201`):
     - `gfx1151`: `pf_gdn_scan_h`, `pf_conv_c`, `pf_hc_cn`, `pf_hc_silu`,
       `pf_misc_{ple_gate,ple_conv,rowdot,rowcopy}`
     - `gfx1201`: `pf_conv_c`, `pf_misc_{ple_gate,ple_conv,rowdot,rowcopy,mtp_pack}`
-  - `packages/groups/rdna_attn` (6 units: 3 `gfx1151`, 3 `gfx1201`):
+  - `packages/quickgroup-rdna-attn` (6 units: 3 `gfx1151`, 3 `gfx1201`):
     - `gfx1151`: `pf_qsa_fattn_kv16` (prefill), `qsa_attn_kv16` (decode split-KV),
       `qsa_qk_rope_kv16` (Q/K norm + RoPE + F16 KV write)
     - `gfx1201`: `qsa_attn_pf_kv16` (prefill & short-context decode), `qsa_attn_kv16`
@@ -127,27 +127,27 @@ def generate_all(plasm_dir: Path) -> dict[str, str]:
 
         # 1. rdna_recurrent gfx1151 (8 units)
         for name in GEN_PF_RECURRENT_G11:
-            rel = f"packages/groups/rdna_recurrent/kernels/gfx1151/{name}.s"
+            rel = f"packages/quickgroup-rdna-recurrent/kernels/gfx1151/{name}.s"
             outputs[rel] = normalize_gfx1151((g11_pf / f"{name}.s").read_text())
         for name in GEN_PF_HC_G11:
-            rel = f"packages/groups/rdna_recurrent/kernels/gfx1151/{name}.s"
+            rel = f"packages/quickgroup-rdna-recurrent/kernels/gfx1151/{name}.s"
             outputs[rel] = normalize_gfx1151((g11_hc / f"{name}.s").read_text())
 
         # 2. rdna_recurrent gfx1201 (5 units)
         for name in GEN_PF_RECURRENT_G12:
-            rel = f"packages/groups/rdna_recurrent/kernels/gfx1201/{name}.s"
+            rel = f"packages/quickgroup-rdna-recurrent/kernels/gfx1201/{name}.s"
             outputs[rel] = (g12_pf / f"{name}.s").read_text()
 
         # 3. rdna_attn gfx1151 prefill flash attention (1 unit)
         fattn_out = tmp / "pf_qsa_fattn_kv16.s"
         subprocess.check_call([sys.executable, "-I", str(qwen4ctx / "gen_pf_qsa_fattn.py"), "--kv16", str(fattn_out)], stdout=subprocess.DEVNULL)
-        outputs["packages/groups/rdna_attn/kernels/gfx1151/pf_qsa_fattn_kv16.s"] = normalize_gfx1151(fattn_out.read_text())
+        outputs["packages/quickgroup-rdna-attn/kernels/gfx1151/pf_qsa_fattn_kv16.s"] = normalize_gfx1151(fattn_out.read_text())
 
         # 4. QSA KV16 (5 units: 2 gfx1151 + 3 gfx1201)
         for src_name, dst_name, old_sym, new_sym, emit_g11, emit_g12 in QSA_KV16_SPECS:
             g11_txt = make_qsa_kv16(qwen4ctx / src_name, qwen4ctx, old_sym, new_sym)
             if emit_g11:
-                outputs[f"packages/groups/rdna_attn/kernels/gfx1151/{dst_name}"] = g11_txt
+                outputs[f"packages/quickgroup-rdna-attn/kernels/gfx1151/{dst_name}"] = g11_txt
             if emit_g12:
                 g11_tmp = tmp / f"g11_{dst_name}"
                 g12_tmp = tmp / f"g12_{dst_name}"
@@ -156,7 +156,7 @@ def generate_all(plasm_dir: Path) -> dict[str, str]:
                     [sys.executable, "-I", str(qwen4ctx / "gfx12_asm.py"), str(g11_tmp), str(g12_tmp)],
                     stdout=subprocess.DEVNULL,
                 )
-                outputs[f"packages/groups/rdna_attn/kernels/gfx1201/{dst_name}"] = g12_tmp.read_text()
+                outputs[f"packages/quickgroup-rdna-attn/kernels/gfx1201/{dst_name}"] = g12_tmp.read_text()
 
     return outputs
 

@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const fsopen = @import("fsopen");
+const address = @import("address.zig");
 const process_scope = @import("process_scope.zig");
 const cli_args = @import("cli_args.zig");
 const fetcher = @import("fetcher.zig");
@@ -258,6 +259,20 @@ pub const GateReport = struct {
 /// Why a generated file at HEAD is refused, and the command that writes it again.
 fn staleFileReason(allocator: Allocator, why: []const u8, id: cli_args.CommandId) error{OutOfMemory}![]u8 {
     return std.fmt.allocPrint(allocator, "{s} {f} and commit", .{ why, process_scope.here(&.{.{ .id = id, .args = &.{"--write"} }}) });
+}
+
+/// The same for a file that is there and differs. A line with a login comes first: writing the file again
+/// does not take it out of the history of the repository.
+fn differentFileReason(allocator: Allocator, file: []const u8, committed: []const u8, why: []const u8, id: cli_args.CommandId) error{OutOfMemory}![]u8 {
+    var lines = std.mem.splitScalar(u8, committed, '\n');
+    var number: usize = 1;
+    while (lines.next()) |line| : (number += 1) {
+        if (!address.holdsLogin(line)) continue;
+        return std.fmt.allocPrint(allocator, "{s} at HEAD, line {d}, has an address with a login — make a new password or token, run {f} and commit", .{
+            file, number, process_scope.here(&.{.{ .id = id, .args = &.{"--write"} }}),
+        });
+    }
+    return staleFileReason(allocator, why, id);
 }
 
 const LoadedStoreLock = struct {
@@ -643,7 +658,7 @@ pub fn publishLicenseGate(
                     defer allocator.free(expected_empty);
                     if (!std.mem.eql(u8, committed, expected_empty)) {
                         gate.notices_mismatch = true;
-                        gate.notices_reason = try staleFileReason(allocator, "THIRD_PARTY_NOTICES.md at HEAD is out of date for 0 locked dependencies — remove it or run", .notices);
+                        gate.notices_reason = try differentFileReason(allocator, license.NOTICES_FILE, committed, "THIRD_PARTY_NOTICES.md at HEAD is out of date for 0 locked dependencies — remove it or run", .notices);
                     }
                 }
             } else {
@@ -660,7 +675,7 @@ pub fn publishLicenseGate(
                 if (committed_opt) |committed| {
                     if (!std.mem.eql(u8, committed, expected_notices)) {
                         gate.notices_mismatch = true;
-                        gate.notices_reason = try staleFileReason(allocator, "THIRD_PARTY_NOTICES.md at HEAD does not match locked dependencies — run", .notices);
+                        gate.notices_reason = try differentFileReason(allocator, license.NOTICES_FILE, committed, "THIRD_PARTY_NOTICES.md at HEAD does not match locked dependencies — run", .notices);
                     }
                 } else {
                     gate.notices_mismatch = true;
@@ -692,7 +707,7 @@ pub fn publishLicenseGate(
                     defer allocator.free(expected_empty);
                     if (!std.mem.eql(u8, committed, expected_empty)) {
                         gate.citations_mismatch = true;
-                        gate.citations_reason = try staleFileReason(allocator, "CITATIONS.md at HEAD is out of date for 0 locked dependencies — remove it or run", .citations);
+                        gate.citations_reason = try differentFileReason(allocator, license.CITATIONS_FILE, committed, "CITATIONS.md at HEAD is out of date for 0 locked dependencies — remove it or run", .citations);
                     }
                 }
             } else {
@@ -710,7 +725,7 @@ pub fn publishLicenseGate(
                 if (committed_cit_opt) |committed| {
                     if (!std.mem.eql(u8, committed, expected_citations)) {
                         gate.citations_mismatch = true;
-                        gate.citations_reason = try staleFileReason(allocator, "CITATIONS.md at HEAD does not match locked dependencies — run", .citations);
+                        gate.citations_reason = try differentFileReason(allocator, license.CITATIONS_FILE, committed, "CITATIONS.md at HEAD does not match locked dependencies — run", .citations);
                     }
                 } else {
                     gate.citations_mismatch = true;
@@ -1902,6 +1917,14 @@ test "error-path: publishLicenseGate" {
         try std.testing.expect(drift_cit.isBlocked());
         try std.testing.expect(!drift_cit.notices_mismatch);
         try std.testing.expect(drift_cit.citations_mismatch);
+    }
+    // An address with a login in it is named with its line.
+    try tmp.dir.writeFile(io, .{ .sub_path = "CITATIONS.md", .data = "# Citations\n\n- Source: `git+https://key@host/a.git`\n" });
+    {
+        var with_login = try publishLicenseGate(gpa, io, opts);
+        defer with_login.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, with_login.citations_reason.?, "line 3, has an address with a login") != null);
+        try std.testing.expect(std.mem.indexOf(u8, with_login.citations_reason.?, "key") == null);
     }
     // Restore valid CITATIONS.md for OOM gate loop below.
     try tmp.dir.writeFile(io, .{ .sub_path = "CITATIONS.md", .data = citations });

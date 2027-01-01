@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Chip-independent thread selector for `QPK_SETTING_CUDA_RMS_THREADS`.
 //!
-//! `qsenv.RmsFormula` owns the formula grammar and its bounds; `src/config.zig` parses the value
+//! `qsenv.RmsFormula` owns the formula grammar and its bounds; `packages/quicksilver-core/config.zig` parses the value
 //! once on the first configuration load.
 
 const std = @import("std");

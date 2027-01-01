@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Unit tests for `packages/quickgroup-catalog/` (`metal_units`, `precompiled_catalog`, `aot_hook`).
-//! Moved from `src/tests.zig` in #1644 PR 12 with test names preserved verbatim.
+//! Moved from `packages/quicksilver-core/tests.zig` in #1644 PR 12 with test names preserved verbatim.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -68,18 +68,18 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     try std.testing.expectEqual(@as(usize, 1), opt_fast.macros.len);
     try std.testing.expectEqualStrings("-DQS_FAST_MATH=1", opt_fast.macros[0]);
 
-    // #520 MM-3: committed `packages/groups/common/math-mode-args.tsv` matches `math_mode.spec` byte-for-byte.
+    // #520 MM-3: committed `packages/quickgroup-common/math-mode-args.tsv` matches `math_mode.spec` byte-for-byte.
     {
         const a = std.testing.allocator;
         const io = std.testing.io;
-        const on_disk = try std.Io.Dir.cwd().readFileAlloc(io, "packages/groups/common/math-mode-args.tsv", a, .limited(64 * 1024));
+        const on_disk = try std.Io.Dir.cwd().readFileAlloc(io, "packages/quickgroup-common/math-mode-args.tsv", a, .limited(64 * 1024));
         defer a.free(on_disk);
 
         var expected: std.ArrayListUnmanaged(u8) = .empty;
         defer expected.deinit(a);
         try expected.appendSlice(
             a,
-            "# Single-owner compiler flags derived from src/backend/math_mode.zig (#520 MM-3).\n" ++
+            "# Single-owner compiler flags derived from packages/quicksilver-core/backend/math_mode.zig (#520 MM-3).\n" ++
                 "# Verified byte-for-byte against math_mode.spec(mode, target).cli_flags by qs-test.\n",
         );
         const rows = [_]struct { target: qs.math_mode.Target, mode: qs.MathMode }{
@@ -114,7 +114,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     try std.testing.expectEqualStrings(mu.get(.kg_fusion_rdna_decode_ops).source, kg_fusion_standalone.RDNA_DECODE_OPS_MSL);
     try std.testing.expectEqualStrings(mu.get(.kg_fusion_rdna_qwen4_aux).source, kg_fusion_standalone.RDNA_QWEN4_AUX_MSL);
 
-    // MathMode is the single owner type from `src/backend/math_mode.zig` (zero copies).
+    // MathMode is the single owner type from `packages/quicksilver-core/backend/math_mode.zig` (zero copies).
     comptime {
         if (mu.MathMode != qs.types.MathMode) @compileError("metal_units.MathMode must be identical to types.MathMode");
         if (mu.MathMode != qs.math_mode.MathMode) @compileError("metal_units.MathMode must be identical to math_mode.MathMode");
@@ -264,7 +264,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     try std.testing.expect(!mu.expectsPrecompiled("kernel void inline_only() {}", .precise));
 
     // T5 (exact lang_ver matching, no 0/<= wildcard), positive loud-miss telemetry, and B-T7 dynamic registry growth.
-    // (C/Zig parity for QS_MTL_MATH_MODE_*, QS_MTL_FP_FUNCTIONS_*, and QS_MACRO_* is pinned at comptime in src/backend/metal.zig.)
+    // (C/Zig parity for QS_MTL_MATH_MODE_*, QS_MTL_FP_FUNCTIONS_*, and QS_MACRO_* is pinned at comptime in packages/quicksilver-core/backend/metal.zig.)
     if (comptime @import("builtin").os.tag == .macos) {
         const mc = qs.backend.metal.c;
 

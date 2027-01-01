@@ -18,6 +18,7 @@ const semver = @import("semver.zig");
 const store = @import("store.zig");
 const tools = @import("tools.zig");
 const tree_walk = @import("tree_walk.zig");
+const address = @import("address.zig");
 const trust = @import("trust.zig");
 
 const Allocator = std.mem.Allocator;
@@ -26,7 +27,7 @@ pub const DEFAULT_GITHUB_API_BASE: []const u8 = "https://api.github.com";
 pub const MAX_RELEASE_PAGES: usize = 50;
 
 /// Host compile-time ABI constants matched against `release.json` prebuilt `abi` fields (#1641).
-/// Must stay identical to `QS_BACKEND_ABI_VERSION` (`include/quicksilver_backend.h`),
+/// Must stay identical to `QS_BACKEND_ABI_VERSION` (`packages/quicksilver-core/include/quicksilver_backend.h`),
 /// `QS_ENGINE_ABI_VERSION` (`packages/quickengine/include/quickengine.h`), and
 /// `QS_MODEL_ABI_VERSION` (`packages/quickengine/include/quickengine.h`).
 pub const HOST_BACKEND_ABI: u32 = 8;
@@ -325,13 +326,13 @@ pub fn formatPrebuiltSelectionNoteAlloc(a: Allocator, asset: *const MetadataAsse
 }
 
 pub const SOURCE_FALLBACK_NO_MATCH_NOTE: []const u8 =
-    "no ready-built package for this machine: building from source, needs Zig 0.17.1";
+    "no ready-built package for this machine: using the source archive";
 pub const SOURCE_FALLBACK_FROM_SOURCE_NOTE: []const u8 =
-    "--from-source: building from source, needs Zig 0.17.1";
+    "--from-source: using the source archive";
 pub const SOURCE_FALLBACK_LOCKED_SOURCE_NOTE: []const u8 =
-    "locked source archive: building from source, needs Zig 0.17.1";
+    "using the locked source archive";
 pub const SOURCE_FALLBACK_UNSIGNED_THIRD_PARTY_NOTE: []const u8 =
-    "third-party ready-built package has no trusted publisher key: building from source, needs Zig 0.17.1";
+    "third-party ready-built package has no trusted publisher key: using the source archive";
 
 pub const HostAbiExpectation = struct {
     backend_abi: u32 = HOST_BACKEND_ABI,
@@ -479,6 +480,12 @@ pub const ReleaseMetadata = struct {
         return null;
     }
 
+    /// Whether the release has a ready-built archive, for any kind of machine. Every machine gets the same answer.
+    pub fn hasReadyBuilt(self: *const ReleaseMetadata) bool {
+        for (self.assets.items) |*as| if (as.is_prebuilt) return true;
+        return false;
+    }
+
     /// Selects a unique ready-built archive matching `host` when `!from_source`,
     /// fails closed with `error.AmbiguousPrebuiltAsset` if >=2 prebuilt assets match,
     /// or selects `source_archive` with an explanatory one-line note when 0 match or
@@ -522,7 +529,7 @@ pub const ReleaseMetadata = struct {
         return .{
             .asset = src,
             .selection_note = if (needed_os) |v|
-                try std.fmt.allocPrint(a, "ready-built package needs macOS {s} or newer (this machine runs macOS {s}): building from source, needs Zig 0.17.1", .{ v, host.os_version })
+                try std.fmt.allocPrint(a, "ready-built package needs macOS {s} or newer (this machine runs macOS {s}): using the source archive", .{ v, host.os_version })
             else
                 try a.dupe(u8, SOURCE_FALLBACK_NO_MATCH_NOTE),
         };
@@ -612,6 +619,8 @@ pub const SelectedReleaseArchive = struct {
     source_layout: ?SourceLayout = null,
     source_subdir: ?[]u8 = null,
     is_prebuilt: bool,
+    /// `ReleaseMetadata.hasReadyBuilt`: the lock entry of a release without one has the kind `source`.
+    release_has_ready_built: bool,
     signature_verified: bool = false,
     os: ?[]u8 = null,
     arch: ?[]u8 = null,
@@ -656,7 +665,7 @@ fn isLowerHex64(s: []const u8) bool {
 }
 
 pub fn validateGithubApiBase(base: []const u8) Error!void {
-    if (base.len == 0) return error.InsecureUrl;
+    if (base.len == 0 or address.holdsLogin(base)) return error.InsecureUrl;
     if (std.mem.startsWith(u8, base, "https://")) return;
     if (std.mem.startsWith(u8, base, "http://127.0.0.1:") or
         std.mem.startsWith(u8, base, "http://127.0.0.1/") or
@@ -1928,6 +1937,7 @@ fn buildSelectedArchiveAlloc(
         .source_layout = meta.source_layout,
         .source_subdir = src_sub_d,
         .is_prebuilt = chosen.is_prebuilt,
+        .release_has_ready_built = meta.hasReadyBuilt(),
         .signature_verified = signature_verified,
         .os = os_d,
         .arch = arch_d,
@@ -2991,7 +3001,16 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
     var meta = try parseReleaseMetadataJsonAlloc(a, sample_meta);
     defer meta.deinit(a);
     {
-        var c1 = (try meta.selectArchiveForHost(a, mac_host, false)).?;
+        // The ready-built archive is for a Mac, and the answer is the same everywhere.
+        try std.testing.expect(meta.hasReadyBuilt());
+        var source_only = meta;
+        source_only.assets = .empty;
+        try source_only.assets.append(a, meta.findSourceArchive().?.*);
+        defer source_only.assets.deinit(a);
+        try std.testing.expect(!source_only.hasReadyBuilt());
+    }
+    {
+        var c1= (try meta.selectArchiveForHost(a, mac_host, false)).?;
         defer c1.deinit(a);
         try std.testing.expectEqualStrings("demo-0.1.0-darwin-arm64.tar.gz", c1.asset.name);
         try std.testing.expectEqualStrings("ready-built for darwin-arm64", c1.selection_note);
@@ -3376,7 +3395,7 @@ test "release_fetch (#1641): prebuilt constraint matrix (min_os, gpu_families, a
     {
         var old_os = m5_host;
         old_os.os_version = "26.1";
-        const want_note = "ready-built package needs macOS 26.2 or newer (this machine runs macOS 26.1): building from source, needs Zig 0.17.1";
+        const want_note = "ready-built package needs macOS 26.2 or newer (this machine runs macOS 26.1): using the source archive";
         var ch = (try qmeta.selectArchiveForHost(a, old_os, false)).?;
         defer ch.deinit(a);
         try std.testing.expect(!ch.asset.is_prebuilt);

@@ -23,7 +23,7 @@ Every KGDAG dispatch wrapper (`packages/quickgroup-<family>-host/src/`, for exam
 2. **Never hardcode buffer indices.** Derive every slot at comptime from the graph root, so ABI drift is a compile error.
    - The Params slot is `fusion.params.paramsSlot(root)`.
    - Buffer slots come from `fusion.params.deriveRootAbiLayout(root, .metal).buffers`. The dispatch files wrap this in a local `bufSlot(root, "name")` helper (`packages/quickgroup-nax-int8-host/src/dispatch.zig:924`).
-3. **Bind through `fusion.params.bindSpecialized`, not `enc.bindPipeline`.** `Encoder.bindPipeline` refuses every pipeline compiled with Metal function constants with `Error.UnvalidatedDispatch` (`src/encoder.zig:1091-1099`). `bindSpecialized` checks each function constant against the host `Params`, binds the pipeline, and writes `Params` to `paramsSlot(root)` (`packages/groups/fusion/src/params.zig:413`). It also accepts unspecialized pipelines.
+3. **Bind through `fusion.params.bindSpecialized`, not `enc.bindPipeline`.** `Encoder.bindPipeline` refuses every pipeline compiled with Metal function constants with `Error.UnvalidatedDispatch` (`packages/quicksilver-core/encoder.zig:1091-1099`). `bindSpecialized` checks each function constant against the host `Params`, binds the pipeline, and writes `Params` to `paramsSlot(root)` (`packages/quickgroup-fusion/src/params.zig:413`). It also accepts unspecialized pipelines.
    ```zig
    const ticket = v.ticket(); // v = op_contract.validate(...) result
    try fusion.params.bindSpecialized(root, enc, ticket, pso, &p);
@@ -34,19 +34,19 @@ Every KGDAG dispatch wrapper (`packages/quickgroup-<family>-host/src/`, for exam
    On a request path, use `fusion.params.requireAndBindSpecialized(root, dev, cache, enc, ticket, bundle, &fc, &p)` (`params.zig:435`). It looks the pipeline up with `PipelineCache.requireBundleFc`, which never compiles and returns `Error.PipelineNotPrepared` on a miss.
 4. **Check pipeline limits without refusing unknown values.**
    - Check `pso.max_tg_threads` and `pso.simd_width` against what the kernel needs.
-   - Check threadgroup memory at build time: `smem_bytes` / `smem_decls` in `graphs.zig`, which `validateSmemDecls` caps at `MAX_SMEM_BYTES` (`packages/groups/fusion/src/contract.zig:120`, `:206`).
-   - At run time, `Pipeline.static_tg_memory_bytes` is `?u32` (`src/device.zig:411`). Plugin pipelines report `null` (`src/backend/registry.zig:1000`). A dispatch gate that refuses `null` refuses every plugin launch. Add such a gate only on purpose, and name the fix in its error, as the NAX BF16 dispatch does with `StaticTgMemoryUnknown` (`packages/groups/nax_bf16/README.md`).
+   - Check threadgroup memory at build time: `smem_bytes` / `smem_decls` in `graphs.zig`, which `validateSmemDecls` caps at `MAX_SMEM_BYTES` (`packages/quickgroup-fusion/src/contract.zig:120`, `:206`).
+   - At run time, `Pipeline.static_tg_memory_bytes` is `?u32` (`packages/quicksilver-core/device.zig:411`). Plugin pipelines report `null` (`packages/quicksilver-core/backend/registry.zig:1000`). A dispatch gate that refuses `null` refuses every plugin launch. Add such a gate only on purpose, and name the fix in its error, as the NAX BF16 dispatch does with `StaticTgMemoryUnknown` (`packages/quickgroup-nax-bf16/README.md`).
 5. **Add comptime ABI tests and negative contract tests in the same file.**
    - Assert the buffer count, each slot index, `hasParamsBinding()`, and each buffer's `addr_space` (`.constant` or `.device_global`).
    - Test refusal on a wrong dtype, a wrong rank, a bad shape, and an aliased `in == out`.
 
 ## 2. Concurrent Encoder Discipline
 
-`CommandBuffer.beginComputeConcurrent` (`src/encoder.zig:724-729`) lets independent dispatches overlap. RAW, WAW and WAR ordering then comes only from explicit barriers.
+`CommandBuffer.beginComputeConcurrent` (`packages/quicksilver-core/encoder.zig:724-729`) lets independent dispatches overlap. RAW, WAW and WAR ordering then comes only from explicit barriers.
 
 1. **Put a barrier on every producer-to-consumer edge.** Call `enc.memoryBarrierBuffers()` after a producer and before any consumer reads its output. Independent branches that read the same input need no barrier between them. Put one barrier before their consumers.
 2. **Do not reuse scratch that an open command buffer still uses.**
-   - `Arena.restore(mark)` and `Arena.reset()` refuse with `Error.Busy` while an uncommitted command buffer holds the arena, and wait until committed GPU work is done (`src/arena.zig:101-117`).
+   - `Arena.restore(mark)` and `Arena.reset()` refuse with `Error.Busy` while an uncommitted command buffer holds the arena, and wait until committed GPU work is done (`packages/quicksilver-core/arena.zig:101-117`).
    - A host write (`Tensor.hostSlice` plus `@memcpy` or `@memset`) goes to unified memory at once. The GPU reads it only when the command buffer runs. So a buffer that the host fills for one chunk must not be filled again for the next chunk inside the same open command buffer.
    - Give each host-written buffer a lifetime of the whole command buffer, or fill it with a GPU kernel instead of host writes.
 
@@ -60,8 +60,8 @@ Every KGDAG dispatch wrapper (`packages/quickgroup-<family>-host/src/`, for exam
 ## 4. Zero Runtime JIT and No Late Function-Constant Compiles
 
 1. **Build every KGDAG unit ahead of time.** `qs-fusion-gen` emits every graph's device source, and the `precompile-metallibs` build step compiles them into the prebuilt metallibs. Do not keep a hand-typed list of kernel names.
-2. **Compile function-constant specializations at model load only.** Load code calls `PipelineCache.getOrCompileBundleFc` from the prebuilt library (`src/device.zig:954-969`). Request code calls `requireBundleFc` or `requireAndBindSpecialized`, which fail with `PipelineNotPrepared` on a miss.
+2. **Compile function-constant specializations at model load only.** Load code calls `PipelineCache.getOrCompileBundleFc` from the prebuilt library (`packages/quicksilver-core/device.zig:954-969`). Request code calls `requireBundleFc` or `requireAndBindSpecialized`, which fail with `PipelineNotPrepared` on a miss.
 3. **Prove both counts are zero on the served path.**
-   - `rt_jit == 0`: take `dev.markRuntimeCompiles()` after load and require `dev.runtimeCompileCountForNames(mark, names) == 0` after the run (`src/device.zig:275-333`).
+   - `rt_jit == 0`: take `dev.markRuntimeCompiles()` after load and require `dev.runtimeCompileCountForNames(mark, names) == 0` after the run (`packages/quicksilver-core/device.zig:275-333`).
    - No late function-constant compile: every specialization that a request needs is compiled at load, so no request returns `PipelineNotPrepared`.
 4. **Exercise every regime that the policy function can pick**, for example decode, each verify width, prompt tails and each prefill threshold, for every served format, plain and drafted. Confirm that `qsrv` with every changed recipe (`recipes/<backend>/<device>.yaml`) opens and runs each variant.

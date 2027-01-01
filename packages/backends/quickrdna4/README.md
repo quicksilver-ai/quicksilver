@@ -27,15 +27,15 @@ rdna4_hsa (plugin): UnsupportedOperation
 ## What it needs
 
 - 64-bit Linux.
-- The library `libhsa-runtime64.so.1` of ROCm. The backend searches `/opt/rocm/lib` and some library folders of the system. [hsa_api.zig](../../../src/backend/hsa_api.zig) lists them.
+- The library `libhsa-runtime64.so.1` of ROCm. The backend searches `/opt/rocm/lib` and some library folders of the system. [hsa_api.zig](../../quicksilver-core/backend/hsa_api.zig) lists them.
 - A GPU with the chip name `gfx1151` (Strix Halo) or a name that starts with `gfx12` (RDNA 4). The backend takes the first one that it finds.
 
 ## What is there
 
 | File | What it holds |
 | --- | --- |
-| [src/backend/rdna4_hsa.zig](../../../src/backend/rdna4_hsa.zig) | The backend. `isSupportedRdnaHsaIsa` tells whether it accepts a chip name. |
-| [src/backend/hsa_api.zig](../../../src/backend/hsa_api.zig) | Loads the HSA library. |
+| [packages/quicksilver-core/backend/rdna4_hsa.zig](../../quicksilver-core/backend/rdna4_hsa.zig) | The backend. `isSupportedRdnaHsaIsa` tells whether it accepts a chip name. |
+| [packages/quicksilver-core/backend/hsa_api.zig](../../quicksilver-core/backend/hsa_api.zig) | Loads the HSA library. |
 | [src/plugin.zig](src/plugin.zig) | Exports the backend as a plugin. |
 | [quickpack.yaml](quickpack.yaml) | Describes the package for `qpk`. |
 
@@ -43,7 +43,7 @@ rdna4_hsa (plugin): UnsupportedOperation
 
 - No run on an AMD GPU is recorded in this repository.
 - The backend cannot compile source code. It loads only kernels that are already compiled for the GPU, as HSACO files.
-- It accepts only kernels with the math mode `fast`. The assembly kernels for AMD in the [kernel groups](../../groups/README.md) use `precise`, so it cannot load them yet.
+- It accepts only kernels with the math mode `fast`. The assembly kernels for AMD in the [kernel groups](../../quickgroup-common/GROUPS.md) use `precise`, so it cannot load them yet.
 - With this backend, the operations of the runtime return `UnsupportedOperation`.
 
 ## Test and dependents

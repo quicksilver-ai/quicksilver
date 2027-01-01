@@ -1482,11 +1482,11 @@ pub fn declareProjectOverlayRefusalMsg(allocator: Allocator) Allocator.Error![]u
 
 // ── Overlay Discovery & Unified `probeHost` Entry Point ──────────────────────
 
-fn loadOverlayWithSource(allocator: Allocator, path: []const u8, origin: prof.Origin, diag: ?*yaml.ProfileDiagnostic) !?yaml.ProfileOverlay {
+pub fn loadOverlayWithSource(allocator: Allocator, path: []const u8, origin: prof.Origin, diag: ?*yaml.ProfileDiagnostic) !?yaml.ProfileOverlay {
     const raw = (switch (origin) {
-        .user => fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .home_config, .max_bytes = 1024 * 1024 }),
-        .project => fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .project, .max_bytes = 1024 * 1024 }),
-        else => fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 1024 * 1024 }),
+        .user => fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .home_config, .max_bytes = yaml.OVERLAY_MAX_BYTES }),
+        .project => fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .project, .max_bytes = yaml.OVERLAY_MAX_BYTES }),
+        else => fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .typed, .max_bytes = yaml.OVERLAY_MAX_BYTES }),
     }) catch |err| switch (err) {
         fsopen.Error.NotFound => return null,
         else => return err,
@@ -1620,6 +1620,39 @@ fn applyOverlayPathIfExists(
         profile.deinit(allocator);
         profile.* = merged;
     }
+}
+
+/// Gives a card that the probe could not name the name, the chip and the bandwidth of the catalog entry
+/// that a device file names in `device_id`, if it is for the same chip family. Everything else, such as
+/// the memory size, stays as it was detected. `unnamed` is `isUnnamedCard` before the device files.
+fn nameCardFromCatalog(allocator: Allocator, unnamed: bool, profile: *DeviceProfile) !void {
+    if (!unnamed or profile.getOrigin(.device_id) == .derived) return;
+    const entry = findCatalogEntryById(profile.device_id) orelse return;
+    if (entry.vendor != profile.vendor) return;
+    if (profile.present(.gpu_family) and !std.ascii.eqlIgnoreCase(entry.gpu_family, profile.gpu_family)) return;
+    if (profile.getOrigin(.chip) == .derived) try profile.setField(allocator, .chip, entry.chip, .catalog);
+    if (profile.getOrigin(.name) == .derived) try profile.setField(allocator, .name, entry.device_id, .catalog);
+    if (!profile.present(.memory_bandwidth_gbs)) {
+        try profile.setField(allocator, .memory_bandwidth_gbs, entry.memory_bandwidth_gbs, .catalog);
+    }
+}
+
+/// Only `nameUnlistedCard` derives a chip name. Every other chip name is measured or from the catalog.
+fn isUnnamedCard(profile: *const DeviceProfile) bool {
+    return profile.getOrigin(.chip) == .derived;
+}
+
+/// `probed` as a probe returns it when `ov` is the only device file.
+pub fn withDeviceFile(
+    allocator: Allocator,
+    probed: *const DeviceProfile,
+    ov: *const yaml.ProfileOverlay,
+    source: prof.Origin,
+) !DeviceProfile {
+    var out = try yaml.mergeFrom(allocator, probed, ov, source);
+    errdefer out.deinit(allocator);
+    try nameCardFromCatalog(allocator, isUnnamedCard(probed), &out);
+    return out;
 }
 
 /// Probes the current machine's hardware and optionally merges declared YAML overlays:
@@ -2311,7 +2344,7 @@ pub const FailedOverlay = struct {
     }
 };
 
-fn applyOverlaysToProfile(
+pub fn applyOverlaysToProfile(
     allocator: Allocator,
     profile: *DeviceProfile,
     options: ProbeOptions,
@@ -2340,6 +2373,7 @@ fn applyOverlaysToProfile(
     }
     slots[3].path = options.explicit_overlay_path;
 
+    const unnamed = isUnnamedCard(profile);
     for (slots) |slot| {
         const path = slot.path orelse continue;
         applyOverlayPathIfExists(allocator, profile, path, slot.source, note_out, if (failed_out) |fo| &fo.diag else null) catch |err| {
@@ -2347,6 +2381,7 @@ fn applyOverlaysToProfile(
             return err;
         };
     }
+    try nameCardFromCatalog(allocator, unnamed, profile);
     try profile.checkPresence();
 }
 
@@ -2432,7 +2467,7 @@ pub fn needsCatalogNote(gpu: *const ProbedGpu) bool {
     return gpu.catalog_note.len > 0 and gpu.profile.provenance.device_id == .derived;
 }
 
-test "error-path: applyFamilyFacts, applyChipFacts, nameUnlistedCard" {
+test "error-path: applyFamilyFacts, applyChipFacts, nameUnlistedCard, withDeviceFile, nameCardFromCatalog" {
     const qsgate = @import("qsgate");
     const runs = try qsgate.run(struct {
         fn runCheck(allocator: Allocator) !void {
@@ -2448,6 +2483,12 @@ test "error-path: applyFamilyFacts, applyChipFacts, nameUnlistedCard" {
             defer allocator.free(note);
             try std.testing.expectEqualStrings("AMD gfx1201 GPU", p.chip);
             try std.testing.expect(std.mem.indexOf(u8, note, "amd-rx-9070-rdna4") != null);
+
+            try p.setField(allocator, .vendor, .amd, .host);
+            var named = try withDeviceFile(allocator, &p, &.{ .device_id = "amd-rx-9070-rdna4" }, .user);
+            defer named.deinit(allocator);
+            try nameCardFromCatalog(allocator, true, &named);
+            try std.testing.expectEqualStrings("AMD Radeon RX 9070", named.chip);
         }
     }.runCheck, .{});
     try std.testing.expect(runs >= 2);

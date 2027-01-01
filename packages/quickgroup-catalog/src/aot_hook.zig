@@ -75,7 +75,7 @@ pub fn ensureRegistered(
 
 /// Scoped thread-local build-time SHA-256 digest hint for an immutable static shader source
 /// (`(ptr, len)` identity). Set by `precompiled_catalog` around `PipelineCache` misses and
-/// consumed by `src/backend/metal.zig` via `src/aot_hook.zig` (`#1644` D3).
+/// consumed by `packages/quicksilver-core/backend/metal.zig` via `src/aot_hook.zig` (`#1644` D3).
 pub const SourceShaHint = struct {
     ptr: [*]const u8,
     len: usize,

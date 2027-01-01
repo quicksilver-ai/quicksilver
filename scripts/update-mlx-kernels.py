@@ -89,13 +89,11 @@ def main(argv):
         if new != old:
             show("kernels", changes(old / ".quickpack/kernels/mlx_kernels" / KERNELS, got))
             show("C++ that chooses kernels (read our routes again)", changes(*(d / ".quickpack/kernels/mlx_routes" for d in (old, new))))
-    groups_dir = ROOT / "packages" / "groups"
-    if groups_dir.is_dir():
-        unit_names = {p.name[:-len(".unit")] for p in groups_dir.rglob("*.unit")}
-        for f in sorted(want):
-            stem = pathlib.Path(f).stem
-            if f.endswith(".metal") and f"qs_mlx_{stem}.metal" not in unit_names and f"qs_mlx_all_{stem}.metal" not in unit_names:
-                print(f"  not built: {f} has no .unit sidecar under packages/groups/")
+    unit_names = {p.name[:-len(".unit")] for p in (ROOT / "packages").glob("quickgroup-*/**/*.unit")}
+    for f in sorted(want):
+        stem = pathlib.Path(f).stem
+        if f.endswith(".metal") and f"qs_mlx_{stem}.metal" not in unit_names and f"qs_mlx_all_{stem}.metal" not in unit_names:
+            print(f"  not built: {f} has no .unit sidecar in a packages/quickgroup-* folder")
 
 
 if __name__ == "__main__":

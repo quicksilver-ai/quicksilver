@@ -409,6 +409,21 @@ test "fsopen: replaceFile preserves mode, refuses project symlinks/FIFOs/dirs, f
     defer a.free(via_out);
     try std.testing.expectEqualStrings("output-ok", via_out);
 
+    // 4c. `replaceVerifiedFile` changes nothing if the reader refuses the text or it is over the limit (#2362).
+    const Reader = struct {
+        want: []const u8,
+        pub fn verify(self: @This(), _: std.mem.Allocator, text: []const u8) !void {
+            if (!std.mem.eql(u8, self.want, text)) return error.OtherMeaning;
+        }
+    };
+    const limit: fsopen.Policy = .{ .source = .project, .max_bytes = 8 };
+    try fsopen.replaceVerifiedFile(a, proj.fd, "sub/v.txt", "12345678", limit, Reader{ .want = "12345678" });
+    try std.testing.expectError(error.OtherMeaning, fsopen.replaceVerifiedFile(a, proj.fd, "sub/v.txt", "new", limit, Reader{ .want = "old" }));
+    try std.testing.expectError(fsopen.Error.TooLarge, fsopen.replaceVerifiedFile(a, proj.fd, "sub/v.txt", "123456789", limit, Reader{ .want = "123456789" }));
+    const verified = try fsopen.readAlloc(a, proj.fd, "sub/v.txt", limit);
+    defer a.free(verified);
+    try std.testing.expectEqualStrings("12345678", verified);
+
     // 5. removeStaleTemps cleans `.<name>.fsopen-*` without touching other files.
     try tmp.dir.writeFile(io, .{ .sub_path = "proj/.quickpack.yaml.fsopen-123456", .data = "stale" });
     try tmp.dir.writeFile(io, .{ .sub_path = "proj/.other.fsopen-123456", .data = "keep" });

@@ -657,9 +657,9 @@ def three_levels(p: Project) -> Monorepo:
     repo = Monorepo(p)
     repo.package("packages/base")
     repo.package("packages/mid", repo.need("packages/base"))
-    repo.package("packages/groups/top", repo.need("packages/mid", MID_BUILD))
-    repo.release("packages/base", "packages/mid", "packages/groups/top")
-    repo.depend("packages/groups/top", TOP_BUILD)
+    repo.package("packages/nested/top", repo.need("packages/mid", MID_BUILD))
+    repo.release("packages/base", "packages/mid", "packages/nested/top")
+    repo.depend("packages/nested/top", TOP_BUILD)
     return repo
 
 
@@ -782,9 +782,9 @@ def build_with_another_repository(p: Project) -> None:
     """A package from another repository lies in .quickpack/ at the top of the build folder."""
     other = commit_on_github(p, p.package("other"), "other")
     repo = Monorepo(p)
-    repo.package("packages/groups/top", "  other:\n" + other)
-    repo.release("packages/groups/top")
-    repo.depend("packages/groups/top", "cat ../../../.quickpack/libs/other/data > marker")
+    repo.package("packages/nested/top", "  other:\n" + other)
+    repo.release("packages/nested/top")
+    repo.depend("packages/nested/top", "cat ../../../.quickpack/libs/other/data > marker")
     p.install_built("top")
     assert p.file("top", "marker").read_text() == "v1\n"
 
@@ -833,15 +833,23 @@ def program_from_source(p: Project) -> None:
     plain = manifest.read_text()
     script = "scripts:\n  build: mkdir -p out && echo '#!/bin/sh' > out/tool && chmod 755 out/tool\n"
     manifest.write_text(plain + script)
-    p.ok("install")
+    building = "qpk: building 'dep'"
+    r = p.run("install")
+    assert r.returncode == 0 and building not in r.stderr, r.stderr[-400:]
     assert not p.file("dep", "out").exists(), "the script of a package without a command ran"
     manifest.write_text(plain + "bin:\n  tool: out/tool\n" + script)
     r = p.run("install")
     assert r.returncode != 0 and r.stderr.strip().endswith("error: BuildApprovalRequired"), r.stderr[-400:]
+    assert building not in r.stderr, r.stderr[-400:]
     p.ok("approve", "dep")
-    p.ok("install")
+    r = p.run("install")
+    assert r.returncode == 0 and r.stderr.count(building) == 1, r.stderr[-400:]
     assert p.file("dep", "out/tool").exists(), "the program was not built"
     p.ok("verify")
+    p.ok("clean")
+    r = p.run("install")
+    assert r.returncode == 0 and building not in r.stderr, "qpk says that it builds, but it took the stored build"
+    assert p.file("dep", "out/tool").exists(), "the stored build was not used"
     manifest.write_text(plain + "bin:\n  tool: out/other\n" + script)
     p.ok("approve", "dep")
     r = p.run("install")

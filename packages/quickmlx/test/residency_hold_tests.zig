@@ -1,5 +1,5 @@
 //! Headless + TSan unit tests of the residency hold lists, the reuse gate and the teardown that drive the `mlx_*` runtime (#528, #777).
-//! The core half is src/residency_hold_tests.zig; the test numbers in the section comments run through both files.
+//! The core half is packages/quicksilver-core/residency_hold_tests.zig; the test numbers in the section comments run through both files.
 
 const std = @import("std");
 const builtin = @import("builtin");

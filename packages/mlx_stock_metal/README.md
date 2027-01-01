@@ -58,4 +58,4 @@ The script does not update `jit` and `mlx/compile`. Update those files and their
 
 Run `scripts/check-mlx-stock-metal.py` in the repository root. It reports a changed file, a file without a hash, and a hash without a file. `zig build test` in this folder checks only the text in front of a custom kernel.
 
-[quickmlx](../quickmlx/README.md), the build of the Quicksilver runtime and some [kernel groups](../groups) use this package. The MLX files have the MIT license. [NOTICE](NOTICE) has the full text.
+[quickmlx](../quickmlx/README.md), the build of the Quicksilver runtime and some [kernel groups](../quickgroup-common/GROUPS.md) use this package. The MLX files have the MIT license. [NOTICE](NOTICE) has the full text.

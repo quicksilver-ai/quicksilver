@@ -410,7 +410,6 @@ pub const quickdevice = [_]root.Site{
     .{ .path = "packages/quickdevice/src/yaml.zig", .decl = "parseListFieldNode" },
     .{ .path = "packages/quickdevice/src/yaml.zig", .decl = "parseOverlayYaml" },
     .{ .path = "packages/quickdevice/src/yaml.zig", .decl = "parseOverlayYamlWithMode" },
-    .{ .path = "packages/quickdevice/src/yaml.zig", .decl = "serializeProjectOverlayTemplate" },
     .{ .path = "packages/quickdevice/src/yaml.zig", .decl = "serializeYaml" },
     .{ .path = "packages/quickdevice/src/yaml.zig", .decl = "setOptionalStr" },
     .{ .path = "packages/quickdevice/src/yaml.zig", .decl = "toJson" },
@@ -663,11 +662,11 @@ pub const quickserve = [_]root.Site{
 };
 
 pub const groups_codegen = [_]root.Site{
-    .{ .path = "packages/groups/fusion/src/codegen.zig", .decl = "collectUniqueHeadersForHorizontal" },
-    .{ .path = "packages/groups/fusion/src/codegen.zig", .decl = "emitHorizontalDeviceKernelBody" },
-    .{ .path = "packages/groups/fusion/src/codegen.zig", .decl = "emitHorizontalHeaderBody" },
-    .{ .path = "packages/groups/fusion/src/codegen.zig", .decl = "emitRootHeader" },
-    .{ .path = "packages/groups/fusion/src/tree.zig", .decl = "CpuRefContext.record" },
+    .{ .path = "packages/quickgroup-fusion/src/codegen.zig", .decl = "collectUniqueHeadersForHorizontal" },
+    .{ .path = "packages/quickgroup-fusion/src/codegen.zig", .decl = "emitHorizontalDeviceKernelBody" },
+    .{ .path = "packages/quickgroup-fusion/src/codegen.zig", .decl = "emitHorizontalHeaderBody" },
+    .{ .path = "packages/quickgroup-fusion/src/codegen.zig", .decl = "emitRootHeader" },
+    .{ .path = "packages/quickgroup-fusion/src/tree.zig", .decl = "CpuRefContext.record" },
     .{ .path = "packages/quickgroup-catalog/src/fusion_gen_main.zig", .decl = "appendMetalUnitsOutput" },
     .{ .path = "packages/quickgroup-catalog/src/fusion_gen_main.zig", .decl = "emitAllMatrixHeaders" },
     .{ .path = "packages/quickgroup-catalog/src/fusion_gen_main.zig", .decl = "emitByIdAndBackend" },

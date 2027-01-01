@@ -692,14 +692,14 @@ fn collectFilesRecursive(
         errdefer allocator.free(rel);
 
         if (entry.kind == .directory) {
-            defer allocator.free(rel);
             try collectFilesRecursive(allocator, io, root_dir, rel, out);
+            allocator.free(rel);
         } else if (entry.kind == .file or entry.kind == .sym_link) {
             const full = try std.fs.path.join(allocator, &.{ root_dir, rel });
             defer allocator.free(full);
             if (dirExists(io, full)) {
-                defer allocator.free(rel);
                 try collectFilesRecursive(allocator, io, root_dir, rel, out);
+                allocator.free(rel);
             } else {
                 try out.append(allocator, rel);
             }
@@ -2886,6 +2886,32 @@ test "qs_aot: --identity-hash appends its line after earlier output on the same 
     try std.testing.expectEqualStrings(want, got);
 }
 
+test "qs_aot: collectFilesRecursive frees each path once when a subfolder fails" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "inc/sub/deep");
+    try tmp.dir.writeFile(io, .{ .sub_path = "inc/a.h", .data = "a\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "inc/sub/deep/b.h", .data = "b\n" });
+    try tmp.dir.createDirPath(io, "other");
+    try tmp.dir.writeFile(io, .{ .sub_path = "other/c.h", .data = "c\n" });
+    try tmp.dir.symLink(io, "../other", "inc/linked", .{});
+    const root = try tmp.dir.realPathFileAlloc(io, "inc", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn body(a: std.mem.Allocator, io_arg: std.Io, dir: []const u8) !void {
+            var rels: std.ArrayListUnmanaged([]u8) = .empty;
+            defer {
+                for (rels.items) |r| a.free(r);
+                rels.deinit(a);
+            }
+            try collectFilesRecursive(a, io_arg, dir, "", &rels);
+            try std.testing.expectEqual(@as(usize, 3), rels.items.len);
+        }
+    }.body, .{ io, root });
+}
+
 test "qs_aot: parseVerifyStdout conforms to metal_verify_record single-owner rules" {
     const allocator = std.testing.allocator;
     for (metal_verify_record.conformance_cases) |tc| {
@@ -2953,8 +2979,8 @@ test "qs_aot: writeUnitDump emits assembled LLM sources, compile flags, and entr
             saw_argmax = true;
             const hdrs_arr = uobj.get("headers").?.array.items;
             try std.testing.expectEqual(@as(usize, 2), hdrs_arr.len);
-            try std.testing.expectEqualStrings("packages/groups/common/include/qs_kernel.h", hdrs_arr[0].object.get("path").?.string);
-            try std.testing.expectEqualStrings("packages/groups/llm/kernels/qs_llm_abi.h", hdrs_arr[1].object.get("path").?.string);
+            try std.testing.expectEqualStrings("packages/quickgroup-common/include/qs_kernel.h", hdrs_arr[0].object.get("path").?.string);
+            try std.testing.expectEqualStrings("packages/quickgroup-llm/kernels/qs_llm_abi.h", hdrs_arr[1].object.get("path").?.string);
             const src_file = uobj.get("source_file").?.string;
             const dumped_msl = try tmp.dir.readFileAlloc(io, src_file, allocator, .limited(8 * 1024 * 1024));
             defer allocator.free(dumped_msl);
@@ -3068,13 +3094,13 @@ test "qs_aot cache: key covers toolchain identity, shader, header, math mode, la
     const pr_b = "format=qs-aot-probe-v2\nmath_flag_kind=fmetal_math_mode\nmetal32_needs_min_os=1\n";
 
     const hdrs_a = [_]metal_units.HeaderInput{
-        .{ .path = "packages/groups/common/include/qs_kernel.h", .source = "#define QS_V 1\n" },
+        .{ .path = "packages/quickgroup-common/include/qs_kernel.h", .source = "#define QS_V 1\n" },
     };
     const hdrs_src_b = [_]metal_units.HeaderInput{
-        .{ .path = "packages/groups/common/include/qs_kernel.h", .source = "#define QS_V 2\n" },
+        .{ .path = "packages/quickgroup-common/include/qs_kernel.h", .source = "#define QS_V 2\n" },
     };
     const hdrs_path_b = [_]metal_units.HeaderInput{
-        .{ .path = "packages/groups/common/include/qs_other.h", .source = "#define QS_V 1\n" },
+        .{ .path = "packages/quickgroup-common/include/qs_other.h", .source = "#define QS_V 1\n" },
     };
 
     const flags_a = [_][]const u8{ "-isysroot", "/sdk", "-std=metal3.2", "-O2", "-fmetal-math-mode=safe", "-DQS_REQUIRE_PRECISE=1" };

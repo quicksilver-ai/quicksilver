@@ -436,7 +436,8 @@ typedef struct QsModelInfo {
     uint8_t has_prefix_cache; /* 0 or 1 */
     uint8_t owns_tokenizer; /* 0 or 1 */
     uint8_t owns_template; /* 0 or 1 */
-    uint8_t _pad[5];
+    uint8_t supports_prompt_logprobs; /* 0 or 1 */
+    uint8_t _pad[4];
 } QsModelInfo;
 
 typedef struct QsModelVtable {
@@ -548,6 +549,7 @@ QS_STATIC_ASSERT(offsetof(QsModelInfo, startup)         == 256,   "QsModelInfo.s
 QS_STATIC_ASSERT(offsetof(QsModelInfo, has_prefix_cache)== 512,   "QsModelInfo.has_prefix_cache offset");
 QS_STATIC_ASSERT(offsetof(QsModelInfo, owns_tokenizer)  == 513,   "QsModelInfo.owns_tokenizer offset");
 QS_STATIC_ASSERT(offsetof(QsModelInfo, owns_template)   == 514,   "QsModelInfo.owns_template offset");
+QS_STATIC_ASSERT(offsetof(QsModelInfo, supports_prompt_logprobs) == 515, "QsModelInfo.supports_prompt_logprobs offset");
 QS_STATIC_ASSERT(offsetof(QsModelVtable, probe)         == 104,   "QsModelVtable.probe offset");
 QS_STATIC_ASSERT(offsetof(QsModelVtable, report_json)   == 240,   "QsModelVtable.report_json offset");
 #undef QS_STATIC_ASSERT
