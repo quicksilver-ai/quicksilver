@@ -5639,7 +5639,7 @@ pub fn installDepWithOptions(
                                     &pb_m,
                                     sel.os orelse options.target_triple.os,
                                     sel.arch orelse options.target_triple.arch,
-                                    sel.backend,
+                                    release_fetch.archiveEntrypoint(sel.backend, sel.library_default),
                                     sel.abi,
                                     .{
                                         .backend_abi = eff_host.host_backend_abi,
