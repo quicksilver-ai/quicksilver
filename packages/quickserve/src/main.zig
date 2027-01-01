@@ -876,25 +876,31 @@ pub fn main(init: std.process.Init) !void {
             // Async-signal-safe self-pipe triggers `server.stop()` from a normal thread context.
             var pipe_fds: [2]std.posix.fd_t = .{ -1, -1 };
             var watcher_thread: ?std.Thread = null;
-            if (@hasDecl(std.posix, "sigaction") and std.c.pipe(&pipe_fds) == 0) {
+            if (@hasDecl(std.posix, "sigaction")) {
+                const pipe_rc = std.c.pipe(&pipe_fds);
+                if (pipe_rc != 0) {
+                    std.debug.print("qsrv: cannot set up the stop signals: pipe failed ({t}); without them SIGINT and SIGTERM end qsrv at once, with no drain. If the open-file limit is reached, raise it (ulimit -n).\n", .{std.posix.errno(pipe_rc)});
+                    std.process.exit(1);
+                }
                 g_sig_count.store(0, .release);
                 g_sig_write_fd.store(pipe_fds[1], .release);
-                watcher_thread = std.Thread.spawn(.{}, signalWatcherMain, .{ pipe_fds[0], &server }) catch null;
-                if (watcher_thread != null) {
-                    const stop_limit: std.posix.Sigaction = .{
-                        .handler = .{ .handler = handleStopLimit },
-                        .mask = std.posix.sigemptyset(),
-                        .flags = 0,
-                    };
-                    std.posix.sigaction(std.posix.SIG.ALRM, &stop_limit, null);
-                    const sa: std.posix.Sigaction = .{
-                        .handler = .{ .handler = handleSignal },
-                        .mask = std.posix.sigemptyset(),
-                        .flags = 0,
-                    };
-                    std.posix.sigaction(std.posix.SIG.INT, &sa, null);
-                    std.posix.sigaction(std.posix.SIG.TERM, &sa, null);
-                }
+                watcher_thread = std.Thread.spawn(.{}, signalWatcherMain, .{ pipe_fds[0], &server }) catch |err| {
+                    std.debug.print("qsrv: cannot set up the stop signals: cannot start their thread ({s}); without them SIGINT and SIGTERM end qsrv at once, with no drain\n", .{@errorName(err)});
+                    std.process.exit(1);
+                };
+                const stop_limit: std.posix.Sigaction = .{
+                    .handler = .{ .handler = handleStopLimit },
+                    .mask = std.posix.sigemptyset(),
+                    .flags = 0,
+                };
+                std.posix.sigaction(std.posix.SIG.ALRM, &stop_limit, null);
+                const sa: std.posix.Sigaction = .{
+                    .handler = .{ .handler = handleSignal },
+                    .mask = std.posix.sigemptyset(),
+                    .flags = 0,
+                };
+                std.posix.sigaction(std.posix.SIG.INT, &sa, null);
+                std.posix.sigaction(std.posix.SIG.TERM, &sa, null);
             }
             defer {
                 g_sig_write_fd.store(-1, .release);
