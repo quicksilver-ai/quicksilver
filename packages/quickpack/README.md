@@ -358,6 +358,7 @@ When a command stops with an error, the last line is `error: <Name>`. The lines 
 | `HashMismatch` | A file is not the expected one. The message names it. For an installed package, run `qpk clean`, then `qpk install --frozen`. For a patch file, restore that file. For a download, correct its SHA-256. |
 | `ResolutionDrift` | `quickpack.yaml` and the lock do not agree. Run `qpk lock`, then `qpk install`. |
 | `IncompleteResolution` | The lock is not complete, or has entries that `qpk` cannot confirm. Run `qpk install`. |
+| `LockedCommitMismatch` | The lock names a commit that does not fit the tag or the files of the package. Somebody changed the lock by hand, or a merge mixed two locks. Restore `quickpack.lock`, for example from Git, or run `qpk update <name>`. |
 | `NoSectionForBackend` | The lock does not cover this kind of computer. See [Share a project](#share-a-project). |
 | `SecurityScanFailed` | The package has a file that it may not have, such as a pickle file or a native program that it does not declare, or a build did not produce the library that the package declares. The line above the error says which. |
 | `UnboundEdge` | `quickpack.yaml` names a package that is not in the lock. Run `qpk lock`, then `qpk install`. |

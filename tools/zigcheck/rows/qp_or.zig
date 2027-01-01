@@ -1511,6 +1511,13 @@ pub const rows = [_]Row{
                 .remover = "none: absence is an answer of the proof",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "confirmCommit" },
+                .name = "catch",
+                .count = 1,
+                .reason = "without the network the answer is not_compared, and the lock stays incomplete",
+                .remover = "none: absence is an answer of the comparison",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "keptEntriesProven" },
                 .name = "switch_arm",
                 .count = 1,

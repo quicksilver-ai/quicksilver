@@ -1574,6 +1574,146 @@ sys.exit(rc)
                     self.assertNotIn("resolution: null", lock.read_text())
                     self.call("verify")
 
+    def test_install_compares_a_commit_that_nothing_confirms(self):
+        """A full install or lock derives the entries again. Another commit than the tag or the files show is refused."""
+        for selector in ("version: ^1.0.0", "rev: main"):
+            for command in ("install", "lock"):
+                with self.subTest(selector=selector, command=command):
+                    for path in (self.root/"dep", self.project, self.root/"qpk-home"):
+                        shutil.rmtree(path, ignore_errors=True)
+                    self.project.mkdir()
+                    self.call("init", "demo")
+                    self.git_package("dep", self.declared("  kind: lib\n", "dep"))
+                    def git(*args):
+                        ident = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false")
+                        return subprocess.check_output(["git", *ident, *args], cwd=self.root/"dep", text=True).strip()
+                    git("branch", "-M", "main")
+                    git("tag", "v1.0.0")
+                    good = git("rev-parse", "HEAD")
+                    self.manifest.write_text(self.manifest.read_text()+"libs:\n  dep:\n    source: git\n"
+                                             f"    url: https://fixture.local/dep.git\n    {selector}\n")
+                    self.call("lock")
+                    self.call("install")
+                    (self.root/"dep/src.txt").write_text("another commit\n")
+                    git("commit", "-qam", "next")
+                    lock = self.project/"quickpack.lock"
+                    text = lock.read_text()
+                    self.assertIn(good, text)
+                    wrong = text.replace(good, git("rev-parse", "HEAD"))
+                    lock.write_text(wrong)
+                    r = self.call(command, reject=True)
+                    self.assertIn("'dep'", r.stderr)
+                    self.assertIn("commit", r.stderr)
+                    self.assertIn("qpk update dep", r.stderr)
+                    # Not a crash after the message.
+                    self.assertTrue(r.stderr.endswith("\nerror: LockedCommitMismatch\n"), r.stderr[-600:])
+                    # Nothing changed, and both ways out work.
+                    self.assertEqual(lock.read_text(), wrong)
+                    self.assertEqual((self.project/".quickpack/libs/dep/src.txt").read_text(), "dep\n")
+                    self.call("update", "dep")
+                    lock.write_text(text)
+                    self.call("install")
+                    self.call("verify")
+                    # Without the tag, the digest of the files decides.
+                    git("tag", "-d", "v1.0.0")
+                    lock.write_text(re.sub(r"(?m)^    resolution: .*$", "    resolution: null", text))
+                    self.call(command)
+                    self.assertEqual(lock.read_text(), text)
+                    lock.write_text(wrong)
+                    self.assertTrue(self.call(command, reject=True).stderr.endswith("\nerror: LockedCommitMismatch\n"))
+                    self.assertEqual(lock.read_text(), wrong)
+
+    def test_a_wrong_commit_is_refused_before_its_build(self):
+        """A tag, and an entry without a digest, are checked before the fetch; the digest of the files before the build."""
+        patch = "    patches:\n      - replace: src.txt\n        path: fix.txt\n"
+        for selector, extra, drop_digest, fetched, version in (
+            ("version: ^1.0.0", "", False, False, 5),
+            ("rev: main", "", False, True, 5),
+            ("rev: main", patch, True, False, 5),
+            ("rev: main", patch, False, True, 5),
+            ("rev: main", "", False, True, 4),
+            ("rev: main", patch, True, False, 4),
+        ):
+            with self.subTest(selector=selector, patched=bool(extra), drop_digest=drop_digest, version=version):
+                for path in (self.root/"dep", self.project, self.root/"qpk-home"):
+                    shutil.rmtree(path, ignore_errors=True)
+                self.project.mkdir()
+                self.call("init", "demo")
+                (self.project/"fix.txt").write_text("patched\n")
+                self.git_package("dep", self.declared("  kind: lib\n", "dep", self.BUILD if version == 5 else ""))
+                def git(*args):
+                    ident = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false")
+                    return subprocess.check_output(["git", *ident, *args], cwd=self.root/"dep", text=True).strip()
+                git("branch", "-M", "main")
+                git("tag", "v1.0.0")
+                good = git("rev-parse", "HEAD")
+                self.manifest.write_text(self.manifest.read_text()+"libs:\n  dep:\n    source: git\n"
+                                         f"    url: https://fixture.local/dep.git\n    {selector}\n{extra}")
+                self.call("lock")
+                (self.root/"dep/other.txt").write_text("another commit\n")
+                git("add", "-A")
+                git("commit", "-qm", "next")
+                lock = self.project/"quickpack.lock"
+                wrong = lock.read_text().replace(good, git("rev-parse", "HEAD"))
+                if drop_digest:
+                    wrong, n = re.subn(r"(?m)^ +source_sha256: .*\n", "", wrong)
+                    self.assertEqual(n, 1)
+                if version == 4:
+                    wrong = re.sub(r"(?m)^ +(build_mode|built): .*\n", "", wrong.replace("version: 5\n", "version: 4\n"))
+                    wrong = re.sub(r"(?m)^( +)prepared_sha256: (.*)\n", r"\1sha256: \2\n\1prepared_sha256: \2\n", wrong)
+                lock.write_text(wrong)
+                # The second run finds what the first one left.
+                for _ in range(2):
+                    r = self.call("install", reject=True)
+                    self.assertTrue(r.stderr.endswith("\nerror: LockedCommitMismatch\n"), r.stderr[-600:])
+                    self.assertNotIn("approve", r.stderr)
+                    self.assertEqual(lock.read_text(), wrong)
+                    self.assertEqual(list((self.root/"qpk-home").rglob("other.txt")), [])
+                self.assertFalse((self.project/".quickpack/libs/dep").exists())
+                self.assertEqual("does not fit the digest of its files" in r.stderr, fetched, r.stderr[-600:])
+                if version == 4:
+                    self.call("update", "dep")
+                    self.call("install")
+                    self.call("verify")
+
+    def test_install_accepts_the_files_of_another_umask(self):
+        """The digest covers permissions, which come from the umask. A lock of a colleague with another one is right."""
+        self.git_package("dep", self.declared("  kind: lib\n", "dep"))
+        subprocess.run(["git", "branch", "-M", "main"], cwd=self.root/"dep", check=True)
+        self.manifest.write_text(self.manifest.read_text()+"libs:\n  dep:\n    source: git\n"
+                                 "    url: https://fixture.local/dep.git\n    rev: main\n")
+        lock = self.project/"quickpack.lock"
+        locks = {}
+        def with_umask(mask, *args, reject=False):
+            before = os.umask(mask)
+            try:
+                return self.call(*args, reject=reject)
+            finally:
+                os.umask(before)
+        for mask in (0o022, 0o027, 0o077):
+            for path in (lock, self.project/".quickpack", self.root/"qpk-home"):
+                shutil.rmtree(path, ignore_errors=True) if path.is_dir() else path.unlink(missing_ok=True)
+            with_umask(mask, "lock")
+            locks[mask] = lock.read_text()
+        self.assertEqual(len(set(locks.values())), 3)
+        for theirs, mine in ((0o077, 0o022), (0o022, 0o077), (0o027, 0o022)):
+            with self.subTest(theirs=oct(theirs), mine=oct(mine)):
+                shutil.rmtree(self.root/"qpk-home", ignore_errors=True)
+                lock.write_text(re.sub(r"(?m)^    resolution: .*$", "    resolution: null", locks[theirs]))
+                self.assertIn("under another umask", with_umask(mine, "install").stderr)
+                self.assertEqual(lock.read_text(), locks[mine])
+        # An update looks up every commit again, so it needs no confirmation and refuses nothing.
+        lock.write_text(re.sub(r"(?m)^    resolution: .*$", "    resolution: null", locks[0o077]))
+        with_umask(0o022, "update")
+        self.assertEqual(lock.read_text(), locks[0o022])
+        # Other files are refused, whatever the umask.
+        digest = re.search(r"prepared_sha256: .*:([0-9a-f]{64})", locks[0o022])[1]
+        wrong = re.sub(r"(?m)^    resolution: .*$", "    resolution: null", locks[0o022]).replace(digest, "0"*64)
+        lock.write_text(wrong)
+        r = self.call("install", reject=True)
+        self.assertTrue(r.stderr.endswith("\nerror: LockedCommitMismatch\n"), r.stderr[-600:])
+        self.assertEqual(lock.read_text(), wrong)
+
     def test_rollback_confirms_only_a_lock_that_fits(self):
         """A rollback makes the lock and its copy in the store equal, so the copy confirms nothing after that."""
         for name in ("kept", "extra"):

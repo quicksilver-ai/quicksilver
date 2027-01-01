@@ -2108,6 +2108,58 @@ def main():
         # Restore D3 prebuilt lock for downstream D3 cross-machine test.
         with open(os.path.join(consumer_t14, "quickpack.lock"), "w") as f:
             f.write(live_lock_pb)
+
+        # 14f (#2077): nothing confirms a lock without a resolution. A plain install derives its entries from
+        # the release again. A right lock comes out byte for byte, with the archive that the user chose; the
+        # tag confirms the commit, so a wrong digest of the files is replaced; another archive is refused.
+        def t14_install(text, check=True):
+            with open(os.path.join(consumer_t14, "quickpack.lock"), "w") as f:
+                f.write(text)
+            r = run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_env, check=check)
+            return r, open(os.path.join(consumer_t14, "quickpack.lock")).read()
+
+        run_cmd([qpk, "lock", "--from-source", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_env)
+        live_lock_src = open(os.path.join(consumer_t14, "quickpack.lock")).read()
+        assert "archive_kind: source" in live_lock_src, live_lock_src
+        for right in (live_lock_pb, live_lock_src):
+            unproven = re.sub(r"(?m)^    resolution: .*$", "    resolution: null", right)
+            assert unproven != right
+            r_same, got = t14_install(unproven)
+            assert got == right, f"{r_same.stderr}\n{got}\n{right}"
+            digest = re.search(r"(?m)^        prepared_sha256: .*:([0-9a-f]{64})", unproven)[1]
+            r_digest, got = t14_install(unproven.replace(digest, "0" * 64))
+            assert got == right and "has another digest than in quickpack.lock" in r_digest.stderr, r_digest.stderr
+            # Letters: without quotes, YAML reads 64 zeros as a number.
+            archive = unproven.replace(src_tar_sha, "a" * 64)
+            assert archive != unproven
+            r_archive, got = t14_install(archive, check=False)
+            assert r_archive.returncode != 0 and "digest mismatch" in r_archive.stderr and got == archive, r_archive.stderr
+        # Without the release, nothing can compare the archive, so the lock stays incomplete.
+        t14_env["QPK_GITHUB_API_URL"] = "off"
+        r_off, got = t14_install(unproven)
+        t14_env["QPK_GITHUB_API_URL"] = c_env["QPK_GITHUB_API_URL"]
+        assert "could not compare its archive" in r_off.stderr and "resolution: null" in got, f"{r_off.stderr}\n{got}"
+        # A patch that is new since the lock changes the kind of the archive, whether the lock is confirmed or not.
+        t14_yaml = os.path.join(consumer_t14, "quickpack.yaml")
+        t14_text = open(t14_yaml).read()
+        with open(os.path.join(consumer_t14, "fix.txt"), "w") as f:
+            f.write("patched\n")
+        patched = []
+        for text in (live_lock_pb, re.sub(r"(?m)^    resolution: .*$", "    resolution: null", live_lock_pb)):
+            with open(t14_yaml, "w") as f:
+                f.write(t14_text)
+            t14_install(live_lock_pb)
+            with open(os.path.join(consumer_t14, "quickpack.lock"), "w") as f:
+                f.write(text)
+            with open(t14_yaml, "w") as f:
+                f.write(t14_text + "    patches:\n      - replace: origin.txt\n        path: fix.txt\n")
+            run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_env)
+            patched.append(open(os.path.join(consumer_t14, "quickpack.lock")).read())
+        assert patched[0] == patched[1] and "archive_kind: source" in patched[1], "\n".join(patched)
+        with open(t14_yaml, "w") as f:
+            f.write(t14_text)
+        with open(os.path.join(consumer_t14, "quickpack.lock"), "w") as f:
+            f.write(live_lock_pb)
         print("PASS T14: D3 platform-independent lock remembers --from-source vs prebuilt, refuses contradicting flags, and preserves old-lock compatibility")
 
         # ── T15 (#1641): publish --check negative matrix, zero-Zig empty-HOME install, signature & D2/D3 ──
