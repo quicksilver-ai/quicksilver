@@ -35,6 +35,8 @@ MODULES = {
     "qs_nonfinite": "qs_nonfinite_lint",
     "quickgroup-common": "quickgroup_common_header",
 }
+# Packages that hold only kernel files. They hand out their folder `kernels`, and no module.
+KERNEL_FILES = {"quickgroup-gather"}
 # Packages that do not build there yet, with a part of the message of `zig build`. Such a package must fail
 # with this message: remove the row when it is repaired.
 BROKEN: dict[str, str] = {}
@@ -66,6 +68,19 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
 }
 """
+FILES_MAIN = """const std = @import("std");
+
+pub fn main(init: std.process.Init) !void {
+    var dir = try std.Io.Dir.cwd().openDir(init.io, "zig-out/kernels", .{ .iterate = true });
+    defer dir.close(init.io);
+    var it = dir.iterate();
+    var count: usize = 0;
+    while (try it.next(init.io)) |_| count += 1;
+    if (count == 0) return error.NoKernels;
+    std.debug.print("{d} kernel files\\n", .{count});
+}
+"""
+FILES_LINE = 'b.installDirectory(.{ .source_dir = dep.namedLazyPath("kernels"), .install_dir = .prefix, .install_subdir = "kernels" });'
 
 
 def load_helpers():
@@ -155,8 +170,13 @@ def write_project(app: Path, p: Package) -> None:
         f'.{{\n    .name = .app,\n    .version = "0.1.0",\n    .fingerprint = 0x{fingerprint:x},\n    .minimum_zig_version = "0.17.1",\n'
         f'    .paths = .{{""}},\n    .dependencies = .{{ .package = .{{ .path = ".quickpack/{section}/{p.name}" }} }},\n}}\n'
     )
-    (app / "build.zig").write_text(BUILD.replace("MODULE", MODULES.get(p.name, p.name.replace("-", "_"))))
-    (app / "main.zig").write_text(MAIN)
+    build, program = BUILD.replace("MODULE", MODULES.get(p.name, p.name.replace("-", "_"))), MAIN
+    if p.name in KERNEL_FILES:
+        build = re.sub(r'exe\.root_module\.addImport\("package".*', FILES_LINE, build)
+        build = build.replace('b.dependency("package", .{ .target = target, .optimize = optimize })', 'b.dependency("package", .{})')
+        program = FILES_MAIN
+    (app / "build.zig").write_text(build)
+    (app / "main.zig").write_text(program)
 
 
 def check(qpk: str, offline: list[str], bare: Path, port: int, work: Path, p: Package) -> tuple[bool, str]:
@@ -195,7 +215,7 @@ def main() -> int:
     packages, wanted = read_packages(h), sys.argv[1:]
     if wanted == ["--all"]:
         wanted = [p.name for p in packages]
-    unknown = (set(wanted) | set(BROKEN) | set(MODULES)) - {p.name for p in packages}
+    unknown = (set(wanted) | set(BROKEN) | set(MODULES) | KERNEL_FILES) -{p.name for p in packages}
     assert not unknown, f"no library with a build of its own has the name: {', '.join(sorted(unknown))}"
     print(f"test-qpk-other-repository: commit {h.run_cmd(['git', 'rev-parse', 'HEAD'], cwd=ROOT).stdout.strip()}", flush=True)
     work = Path(tempfile.mkdtemp(prefix="qpk-other-repository.")).resolve()
