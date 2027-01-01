@@ -4947,3 +4947,216 @@ test "gpu: #667 quickgroup-ops qs_copy_strided_2d_vec16 and qs_kv_append_bf16 bi
         }
     }
 }
+
+test "gpu: #504 ops.gelu & ops.geluApprox 0-ULP parity (all 12 declared kernels, 65536 bf16 + f16 + f32, v & vn, in-place)" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const m = quickmlx.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x504_6e10 });
+    defer case.deinit();
+    const LS = test_operands.LayoutSpec;
+
+    const mlxScalar = struct {
+        fn make(ca: *test_operands.Case, v: f32, dt: m.mlx_dtype, stream: m.mlx_stream) !m.mlx_array {
+            const c_op = try ca.mlxInput("sc", .float32, &.{1}, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_f32 = &.{v} },
+            });
+            var out = m.mlx_array_new();
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&out, c_op.mlx_arr.?, dt, stream));
+            return out;
+        }
+    }.make;
+
+    const mlxRefGelu = struct {
+        fn exact(ca: *test_operands.Case, x: m.mlx_array, dt: m.mlx_dtype, stream: m.mlx_stream) !m.mlx_array {
+            const c_s2 = try mlxScalar(ca, 1.4142135623730951, dt, stream);
+            defer _ = m.mlx_array_free(c_s2);
+            const c_1 = try mlxScalar(ca, 1.0, dt, stream);
+            defer _ = m.mlx_array_free(c_1);
+            const c_2 = try mlxScalar(ca, 2.0, dt, stream);
+            defer _ = m.mlx_array_free(c_2);
+            var t1 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(t1);
+            var t2 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(t2);
+            var t3 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(t3);
+            var t4 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(t4);
+            var out = m.mlx_array_new();
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_divide(&t1, x, c_s2, stream));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_erf(&t2, t1, stream));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&t3, c_1, t2, stream));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_multiply(&t4, x, t3, stream));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_divide(&out, t4, c_2, stream));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+            return out;
+        }
+        fn approx(ca: *test_operands.Case, x: m.mlx_array, dt: m.mlx_dtype, stream: m.mlx_stream) !m.mlx_array {
+            const c_m10 = try mlxScalar(ca, -10.0, dt, stream);
+            defer _ = m.mlx_array_free(c_m10);
+            const c_p10 = try mlxScalar(ca, 10.0, dt, stream);
+            defer _ = m.mlx_array_free(c_p10);
+            const c_3 = try mlxScalar(ca, 3.0, dt, stream);
+            defer _ = m.mlx_array_free(c_3);
+            const c_k = try mlxScalar(ca, 0.044715, dt, stream);
+            defer _ = m.mlx_array_free(c_k);
+            const c_s = try mlxScalar(ca, 0.7978845608028654, dt, stream);
+            defer _ = m.mlx_array_free(c_s);
+            const c_1 = try mlxScalar(ca, 1.0, dt, stream);
+            defer _ = m.mlx_array_free(c_1);
+            const c_h = try mlxScalar(ca, 0.5, dt, stream);
+            defer _ = m.mlx_array_free(c_h);
+            var t_lo = m.mlx_array_new();
+            defer _ = m.mlx_array_free(t_lo);
+            var t = m.mlx_array_new();
+            defer _ = m.mlx_array_free(t);
+            var t3 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(t3);
+            var m1 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(m1);
+            var a1 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(a1);
+            var m2 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(m2);
+            var th = m.mlx_array_new();
+            defer _ = m.mlx_array_free(th);
+            var u = m.mlx_array_new();
+            defer _ = m.mlx_array_free(u);
+            var hx = m.mlx_array_new();
+            defer _ = m.mlx_array_free(hx);
+            var p1 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(p1);
+            var ht = m.mlx_array_new();
+            defer _ = m.mlx_array_free(ht);
+            var du = m.mlx_array_new();
+            defer _ = m.mlx_array_free(du);
+            var p2 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(p2);
+            var out = m.mlx_array_new();
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_maximum(&t_lo, x, c_m10, stream));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_minimum(&t, t_lo, c_p10, stream));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_power(&t3, t, c_3, stream));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_multiply(&m1, c_k, t3, stream));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&a1, t, m1, stream));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_multiply(&m2, c_s, a1, stream));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_tanh(&th, m2, stream));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&u, c_1, th, stream));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_multiply(&hx, c_h, x, stream));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_multiply(&p1, hx, u, stream));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_multiply(&ht, c_h, t, stream));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_subtract(&du, u, u, stream));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_multiply(&p2, ht, du, stream));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out, p1, p2, stream));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+            return out;
+        }
+    };
+
+    // Exhaustive all 65,536 BF16 bit patterns (vn) + narrow 256 (v) + in-place.
+    {
+        const all_bits = try std.testing.allocator.alloc(u16, 65536);
+        defer std.testing.allocator.free(all_bits);
+        for (0..65536) |i| all_bits[i] = @intCast(i);
+
+        const src_vn = try case.mlxInput("bf16_all", .bfloat16, &.{65536}, .{
+            .layout = LS.fromContract(ops_host.ops.gelu_contract, .src, .gelu_bf16),
+            .set = .{ .literal_u16 = all_bits },
+        });
+        const dst_ex_vn = try case.output("bf16_ex_vn", .bfloat16, &.{65536}, .{
+            .layout = LS.fromContract(ops_host.ops.gelu_contract, .dst, .gelu_bf16),
+        });
+        const dst_ap_vn = try case.output("bf16_ap_vn", .bfloat16, &.{65536}, .{
+            .layout = LS.fromContract(ops_host.ops.gelu_contract, .dst, .gelu_approx_bf16),
+        });
+        const src_v = try case.input("bf16_v", .bfloat16, &.{256}, .{
+            .layout = LS.fromContract(ops_host.ops.gelu_contract, .src, .gelu_bf16),
+            .set = .{ .literal_u16 = all_bits[0..256] },
+        });
+        const dst_ex_v = try case.output("bf16_ex_v", .bfloat16, &.{256}, .{
+            .layout = LS.fromContract(ops_host.ops.gelu_contract, .dst, .gelu_bf16),
+        });
+        const io_ap_v = try case.inout("bf16_ap_v_io", .bfloat16, &.{256}, .{
+            .layout = LS.fromContract(ops_host.ops.gelu_contract, .src, .gelu_approx_bf16),
+            .set = .{ .literal_u16 = all_bits[0..256] },
+        });
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try ops_host.ops.gelu(ctx.dev, &ctx.pipelines, &enc, src_vn.tensor, dst_ex_vn.tensor);
+        try ops_host.ops.geluApprox(ctx.dev, &ctx.pipelines, &enc, src_vn.tensor, dst_ap_vn.tensor);
+        try ops_host.ops.gelu(ctx.dev, &ctx.pipelines, &enc, src_v.tensor, dst_ex_v.tensor);
+        try ops_host.ops.geluApprox(ctx.dev, &ctx.pipelines, &enc, io_ap_v.tensor, io_ap_v.tensor);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const ref_ex = try mlxRefGelu.exact(&case, src_vn.mlx_arr.?, .bfloat16, s);
+        defer _ = m.mlx_array_free(ref_ex);
+        const ref_ap = try mlxRefGelu.approx(&case, src_vn.mlx_arr.?, .bfloat16, s);
+        defer _ = m.mlx_array_free(ref_ap);
+        const want_ex: [*]const u16 = @ptrCast(m.mlx_array_data_bfloat16(ref_ex).?);
+        const want_ap: [*]const u16 = @ptrCast(m.mlx_array_data_bfloat16(ref_ap).?);
+
+        // Positive control: exact GELU and tanh GELU differ on non-NaN patterns.
+        var diffs: usize = 0;
+        for (0..65536) |i| {
+            if (want_ex[i] != want_ap[i]) diffs += 1;
+        }
+        try std.testing.expect(diffs > 0);
+
+        // Exact 0-ULP bit parity across all 65,536 BF16 patterns (NaNs canonicalized equal).
+        const got_ex = try dst_ex_vn.logical(u16);
+        const got_ap = try dst_ap_vn.logical(u16);
+        for (0..65536) |i| {
+            const ex_nan = ((want_ex[i] & 0x7fff) > 0x7f80) and ((got_ex[i] & 0x7fff) > 0x7f80);
+            if (!ex_nan) try std.testing.expectEqual(want_ex[i], got_ex[i]);
+            const ap_nan = ((want_ap[i] & 0x7fff) > 0x7f80) and ((got_ap[i] & 0x7fff) > 0x7f80);
+            if (!ap_nan) try std.testing.expectEqual(want_ap[i], got_ap[i]);
+        }
+        try dst_ex_v.expectEqual(u16, got_ex[0..256]);
+        try io_ap_v.expectEqual(u16, got_ap[0..256]);
+    }
+
+    // Exercise remaining 8 declared kernels (f16 & f32, both v=128 and vn=65536, exact & approx).
+    inline for (.{ .{ qs.DType.float16, m.mlx_dtype.float16, u16 }, .{ qs.DType.float32, m.mlx_dtype.float32, f32 } }) |spec| {
+        const dt = spec[0];
+        const mdt = spec[1];
+        const Elem = spec[2];
+        const r_ex: ops_host.ops.GeluRoute = if (dt == .float16) .gelu_f16 else .gelu_f32;
+        const r_ap: ops_host.ops.GeluRoute = if (dt == .float16) .gelu_approx_f16 else .gelu_approx_f32;
+        inline for (.{ @as(i32, 128), @as(i32, 65536) }) |n_i32| {
+            const n: usize = @intCast(n_i32);
+            const src = try case.mlxInput("src_t", dt, &.{n_i32}, .{
+                .layout = LS.fromContract(ops_host.ops.gelu_contract, .src, r_ex),
+            });
+            const d_ex = try case.output("d_ex", dt, &.{n_i32}, .{
+                .layout = LS.fromContract(ops_host.ops.gelu_contract, .dst, r_ex),
+            });
+            const d_ap = try case.output("d_ap", dt, &.{n_i32}, .{
+                .layout = LS.fromContract(ops_host.ops.gelu_contract, .dst, r_ap),
+            });
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try ops_host.ops.gelu(ctx.dev, &ctx.pipelines, &enc, src.tensor, d_ex.tensor);
+            try ops_host.ops.geluApprox(ctx.dev, &ctx.pipelines, &enc, src.tensor, d_ap.tensor);
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const ref_ex = try mlxRefGelu.exact(&case, src.mlx_arr.?, mdt, s);
+            defer _ = m.mlx_array_free(ref_ex);
+            const ref_ap = try mlxRefGelu.approx(&case, src.mlx_arr.?, mdt, s);
+            defer _ = m.mlx_array_free(ref_ap);
+            const w_ex: []const Elem = if (dt == .float16) @as([*]const u16, @ptrCast(m.mlx_array_data_float16(ref_ex).?))[0..n] else m.mlx_array_data_float32(ref_ex).?[0..n];
+            const w_ap: []const Elem = if (dt == .float16) @as([*]const u16, @ptrCast(m.mlx_array_data_float16(ref_ap).?))[0..n] else m.mlx_array_data_float32(ref_ap).?[0..n];
+            try d_ex.expectEqual(Elem, w_ex);
+            try d_ap.expectEqual(Elem, w_ap);
+        }
+    }
+
+    try case.finish();
+}

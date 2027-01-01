@@ -473,3 +473,198 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
         try case.finish();
     }
 }
+
+test "gpu: #504 mlx_sdpa_stock full_nax_pad96 (D=72 & D=80, H=16, L=576 & L=512, bf16 & f16, contiguous + transposed O) parity" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!ctx.dev.info.supportsNax()) return;
+
+    const stock = ops_host.mlx_sdpa_stock;
+
+    // 1. Qwen4 ViT exact geometry: B=1, H=HKV=16, L=576 (24x24), D=72, bf16, non-causal.
+    {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x504_7201 });
+        defer case.deinit();
+
+        const B: u32 = 1;
+        const H: u32 = 16;
+        const L: u32 = 576;
+        const D: u32 = 72;
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+
+        const picked = stock.plan(ctx.dev.info, .{
+            .B = B,
+            .H = H,
+            .kvH = H,
+            .qL = L,
+            .kL = L,
+            .D = D,
+            .V_D = D,
+            .dtype = .bfloat16,
+        }, .{ .is_causal = false });
+        try std.testing.expectEqual(std.meta.Tag(stock.StockSdpaPlan).full_nax_pad96, std.meta.activeTag(picked));
+
+        const q = try case.input("q", .bfloat16, &.{ B, H, L, D }, .{ .layout = .packed_no_contract });
+        const k = try case.input("k", .bfloat16, &.{ B, H, L, D }, .{ .layout = .packed_no_contract });
+        const v = try case.input("v", .bfloat16, &.{ B, H, L, D }, .{ .layout = .packed_no_contract });
+        // Head-inner transposed copies `[1, L, H, D]` viewed as `[1, H, L, D]` with strides `{H*L*D, D, H*D, 1}`.
+        const q_src = try q.logical(u16);
+        const k_src = try k.logical(u16);
+        const v_src = try v.logical(u16);
+        const qt_buf = try std.testing.allocator.alloc(u16, H * L * D);
+        defer std.testing.allocator.free(qt_buf);
+        const kt_buf = try std.testing.allocator.alloc(u16, H * L * D);
+        defer std.testing.allocator.free(kt_buf);
+        const vt_buf = try std.testing.allocator.alloc(u16, H * L * D);
+        defer std.testing.allocator.free(vt_buf);
+        for (0..H) |hi| {
+            for (0..L) |li| {
+                const c_off = (hi * L + li) * D;
+                const t_off = (li * H + hi) * D;
+                @memcpy(qt_buf[t_off .. t_off + D], q_src[c_off .. c_off + D]);
+                @memcpy(kt_buf[t_off .. t_off + D], k_src[c_off .. c_off + D]);
+                @memcpy(vt_buf[t_off .. t_off + D], v_src[c_off .. c_off + D]);
+            }
+        }
+        const q_tr = try case.input("q_tr", .bfloat16, &.{ B, L, H, D }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = qt_buf } });
+        const k_tr = try case.input("k_tr", .bfloat16, &.{ B, L, H, D }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = kt_buf } });
+        const v_tr = try case.input("v_tr", .bfloat16, &.{ B, L, H, D }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = vt_buf } });
+
+        const o_pad96 = try case.output("o_pad96", .bfloat16, &.{ B, H, L, D }, .{ .layout = .packed_no_contract });
+        const o_trans = try case.output("o_trans", .bfloat16, &.{ B, L, H, D }, .{ .layout = .packed_no_contract });
+        const o_tr_qkv = try case.output("o_tr_qkv", .bfloat16, &.{ B, H, L, D }, .{ .layout = .packed_no_contract });
+        const o_steel = try case.output("o_steel", .bfloat16, &.{ B, H, L, D }, .{ .layout = .packed_no_contract });
+
+        const specs = try stock.scratchForPad96(.bfloat16, B, H, H, L, L);
+        const qp = try case.scratch("qp", specs[0].dtype, specs[0].shape(), .{ .layout = .packed_no_contract });
+        const kp = try case.scratch("kp", specs[1].dtype, specs[1].shape(), .{ .layout = .packed_no_contract });
+        const vp = try case.scratch("vp", specs[2].dtype, specs[2].shape(), .{ .layout = .packed_no_contract });
+        const op_s = try case.scratch("op", specs[3].dtype, specs[3].shape(), .{ .layout = .packed_no_contract });
+        const sc = [4]?qs.Tensor{ qp.tensor, kp.tensor, vp.tensor, op_s.tensor };
+
+        var q_tr_view = q_tr.tensor;
+        var k_tr_view = k_tr.tensor;
+        var v_tr_view = v_tr.tensor;
+        var o_trans_view = o_trans.tensor;
+        for ([_]*qs.Tensor{ &q_tr_view, &k_tr_view, &v_tr_view, &o_trans_view }) |t| {
+            t.shape[0] = B;
+            t.shape[1] = H;
+            t.shape[2] = L;
+            t.shape[3] = D;
+            t.strides[0] = @as(i64, H) * L * D;
+            t.strides[1] = D;
+            t.strides[2] = @as(i64, H) * D;
+            t.strides[3] = 1;
+        }
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try stock.dispatchFused(ctx.dev, &ctx.pipelines, &enc, picked, q.tensor, k.tensor, v.tensor, o_pad96.tensor, scale, .{
+            .pad96_scratch = sc,
+        });
+        enc.memoryBarrierBuffers();
+        try stock.dispatchFused(ctx.dev, &ctx.pipelines, &enc, picked, q.tensor, k.tensor, v.tensor, o_trans_view, scale, .{
+            .pad96_scratch = sc,
+        });
+        enc.memoryBarrierBuffers();
+        try stock.dispatchFused(ctx.dev, &ctx.pipelines, &enc, picked, q_tr_view, k_tr_view, v_tr_view, o_tr_qkv.tensor, scale, .{
+            .pad96_scratch = sc,
+        });
+        enc.memoryBarrierBuffers();
+        const fs = stock.planFullSteel(ctx.dev.info, .bfloat16, D, D) orelse return error.TestUnexpectedResult;
+        try stock.dispatchFused(ctx.dev, &ctx.pipelines, &enc, .{ .full_steel = fs }, q.tensor, k.tensor, v.tensor, o_steel.tensor, scale, .{});
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const ref = try computeSdpaRefBf16(
+            std.testing.allocator,
+            try q.logical(u16),
+            try k.logical(u16),
+            try v.logical(u16),
+            B,
+            H,
+            H,
+            L,
+            L,
+            D,
+            scale,
+            false,
+            0,
+            false,
+        );
+        defer ref.deinit(std.testing.allocator);
+
+        try o_pad96.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_2ULP_REL);
+        try o_steel.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_2ULP_REL);
+
+        // Transposed O and transposed Q/K/V must match contiguous O bit-for-bit.
+        const got_c = try o_pad96.logical(u16);
+        try o_tr_qkv.expectEqual(u16, got_c);
+        const got_t = try o_trans.logical(u16);
+        for (0..H) |hi| {
+            for (0..L) |li| {
+                const c_off = (hi * L + li) * D;
+                const t_off = (li * H + hi) * D;
+                try std.testing.expectEqualSlices(u16, got_c[c_off .. c_off + D], got_t[t_off .. t_off + D]);
+            }
+        }
+        try case.finish();
+    }
+
+    // 2. D=80, f16, GQA H=8/HKV=4, L=512: verify `.full_nax_pad96` matches `.full_steel` closely.
+    {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x504_8002 });
+        defer case.deinit();
+
+        const B: u32 = 1;
+        const H: u32 = 8;
+        const HKV: u32 = 4;
+        const L: u32 = 512;
+        const D: u32 = 80;
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+
+        const picked = stock.plan(ctx.dev.info, .{
+            .B = B,
+            .H = H,
+            .kvH = HKV,
+            .qL = L,
+            .kL = L,
+            .D = D,
+            .V_D = D,
+            .dtype = .float16,
+        }, .{ .is_causal = false });
+        try std.testing.expectEqual(std.meta.Tag(stock.StockSdpaPlan).full_nax_pad96, std.meta.activeTag(picked));
+
+        const q = try case.input("q80", .float16, &.{ B, H, L, D }, .{ .layout = .packed_no_contract });
+        const k = try case.input("k80", .float16, &.{ B, HKV, L, D }, .{ .layout = .packed_no_contract });
+        const v = try case.input("v80", .float16, &.{ B, HKV, L, D }, .{ .layout = .packed_no_contract });
+        const o_pad96 = try case.output("o80_pad96", .float16, &.{ B, H, L, D }, .{ .layout = .packed_no_contract });
+        const o_steel = try case.output("o80_steel", .float16, &.{ B, H, L, D }, .{ .layout = .packed_no_contract });
+
+        const specs = try stock.scratchForPad96(.float16, B, H, HKV, L, L);
+        const qp = try case.scratch("qp80", specs[0].dtype, specs[0].shape(), .{ .layout = .packed_no_contract });
+        const kp = try case.scratch("kp80", specs[1].dtype, specs[1].shape(), .{ .layout = .packed_no_contract });
+        const vp = try case.scratch("vp80", specs[2].dtype, specs[2].shape(), .{ .layout = .packed_no_contract });
+        const op_s = try case.scratch("op80", specs[3].dtype, specs[3].shape(), .{ .layout = .packed_no_contract });
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try stock.dispatchFused(ctx.dev, &ctx.pipelines, &enc, picked, q.tensor, k.tensor, v.tensor, o_pad96.tensor, scale, .{
+            .pad96_scratch = .{ qp.tensor, kp.tensor, vp.tensor, op_s.tensor },
+        });
+        enc.memoryBarrierBuffers();
+        const fs = stock.planFullSteel(ctx.dev.info, .float16, D, D) orelse return error.TestUnexpectedResult;
+        try stock.dispatchFused(ctx.dev, &ctx.pipelines, &enc, .{ .full_steel = fs }, q.tensor, k.tensor, v.tensor, o_steel.tensor, scale, .{});
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const got = try o_pad96.logical(u16);
+        const want = try o_steel.logical(u16);
+        for (got, want) |g, w| {
+            const gf: f32 = @floatCast(@as(f16, @bitCast(g)));
+            const wf: f32 = @floatCast(@as(f16, @bitCast(w)));
+            try std.testing.expect(@abs(gf - wf) <= 1e-2);
+        }
+        try case.finish();
+    }
+}
