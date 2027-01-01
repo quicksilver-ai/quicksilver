@@ -10,7 +10,7 @@ To run a model that uses the C interface of MLX, you do not need quickllm. See t
 
 ## Install with qpk
 
-quickllm has no release yet. Use a copy of this repository. The [package overview](../README.md#use-a-package-from-your-project) shows both build files in full.
+Add `quickllm` to your `qpk` project as the [package overview](../README.md#name-a-package-in-quickpackyaml) shows. `qpk` also installs the packages that it needs.
 
 ## Example
 

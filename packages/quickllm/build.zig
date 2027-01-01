@@ -30,7 +30,7 @@ pub fn addQuickllm(b: *std.Build, pkg: *std.Build, llm_host: *std.Build.Module) 
 /// Makes the root module of the tests in `src/tests.zig`. `quickllm` is a module of `addQuickllm`.
 pub fn addTestModule(b: *std.Build, pkg: *std.Build, quickllm: *std.Build.Module) *std.Build.Module {
     const quicksilver = core_build.importOf(quickllm, "quicksilver");
-    return b.createModule(.{
+    const mod = b.createModule(.{
         .root_source_file = pkg.path("src/tests.zig"),
         .target = quicksilver.resolved_target,
         .optimize = quicksilver.optimize,
@@ -45,6 +45,12 @@ pub fn addTestModule(b: *std.Build, pkg: *std.Build, quickllm: *std.Build.Module
             .{ .name = "raw_encoder_vtable", .module = core_build.importOf(quicksilver, "raw_encoder_vtable") },
         },
     });
+    // The traces that the scheduler of the core must give.
+    const traces = pkg.dependency("quicksilver_core", .{}).path("fixtures/scheduler-traces");
+    for ([_][]const u8{ "corrected.tsv", "reset-recovery.tsv" }) |name| {
+        mod.addAnonymousImport(name, .{ .root_source_file = traces.path(b, name) });
+    }
+    return mod;
 }
 
 pub fn build(b: *std.Build) void {

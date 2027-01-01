@@ -1,7 +1,6 @@
 package:
   name: quickweights
   version: 0.1.0
-  publish: false
   kind: lib
   license: Apache-2.0
   description: "Comptime-typed model tensor layouts, declarative SafeTensors weight transforms, and single-owner BufferPlan for Quicksilver model runners"

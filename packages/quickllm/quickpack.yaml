@@ -1,7 +1,6 @@
 package:
   name: quickllm
   version: 0.1.0
-  publish: false
   kind: lib
   license: Apache-2.0
   description: "Native LLM step (projection, attention, norms, MoE and paged KV) and the GPU KV pool on the Quicksilver runtime"

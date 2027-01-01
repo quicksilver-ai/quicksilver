@@ -1804,9 +1804,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
     };
 
     const expectMatchesFixture = struct {
-        fn check(a: std.mem.Allocator, rel_path: []const u8, actual: []const u8) !void {
-            const raw = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, rel_path, a, .limited(65536));
-            defer a.free(raw);
+        fn check(a: std.mem.Allocator, raw: []const u8, actual: []const u8) !void {
             var stripped: std.ArrayListUnmanaged(u8) = .empty;
             defer stripped.deinit(a);
             var it = std.mem.splitScalar(u8, raw, '\n');
@@ -1932,7 +1930,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
             "complete\t0\t2\t1\t2\tcompleted\n" ++
             "retire\t0\t2\t1\t2\tcompleted\n";
         try std.testing.expectEqualStrings(expected, rec.buf.items);
-        try expectMatchesFixture(alloc, "packages/quicksilver-core/fixtures/scheduler-traces/corrected.tsv", rec.buf.items);
+        try expectMatchesFixture(alloc, @embedFile("corrected.tsv"), rec.buf.items);
     }
 
     // 2. GPU failure poisons timeline until drained + resetTimeline installs a fresh event.
@@ -1977,7 +1975,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
             "acquire\t1\t1\t0\t1\tnone\n" ++
             "commit\t1\t1\t0\t1\tnone\n";
         try std.testing.expectEqualStrings(expected_recovery, rec.buf.items);
-        try expectMatchesFixture(alloc, "packages/quicksilver-core/fixtures/scheduler-traces/reset-recovery.tsv", rec.buf.items);
+        try expectMatchesFixture(alloc, @embedFile("reset-recovery.tsv"), rec.buf.items);
     }
 
     // 3. u64 timeline overflow MUST reject acquisition without wrapping.

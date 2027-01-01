@@ -14,7 +14,7 @@ A Safetensors file whose tensor byte ranges overlap, have gaps, start after byte
 
 ## Install with qpk
 
-quickweights has no release yet. Use a copy of this repository. The [package overview](../README.md#use-a-package-from-your-project) shows both build files in full.
+Add `quickweights` to your `qpk` project as the [package overview](../README.md#name-a-package-in-quickpackyaml) shows. `qpk` also installs the packages that it needs.
 
 ## Example: convert a weight
 
