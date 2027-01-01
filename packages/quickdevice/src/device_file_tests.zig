@@ -236,6 +236,8 @@ test "device file: a later declare wins over an earlier one and over a removal" 
     }
     try std.testing.expectError(error.UnsetFlagValue, device_file.declare(a, path, .{ .gpu_cores = 0 }, &host, &diag, &bad_flag));
     try std.testing.expectEqualStrings("--gpu-cores", bad_flag);
+    try std.testing.expectError(error.InvalidOverrideKey, device_file.declare(a, path, .{ .overrides = &.{" =1"} }, &host, &diag, &bad_flag));
+    try std.testing.expectEqualStrings(" ", bad_flag);
 }
 
 test "device file: a device id names a card that the probe cannot name, and changes no memory size" {
