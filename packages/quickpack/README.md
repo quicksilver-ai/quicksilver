@@ -335,7 +335,7 @@ Some packages of Quicksilver have a short name, for example `qsrv` in `qpk insta
 
 ### Shared store
 
-`qpk` keeps files in `~/.quickpack/store`, so that several projects can reuse them. If the file system can clone files, as APFS on macOS does, they also share the disk space. Set `QUICKPACK_HOME` to use another folder in place of `~/.quickpack`.
+`qpk` keeps files in `~/.quickpack/store`, so that several projects can reuse them. If the file system can clone files, as APFS on macOS does, they also share the disk space. `du` counts each clone in full, so it shows more than the disk really uses. On a file system without clones, such as ext4, each copy takes its full size. Set `QUICKPACK_HOME` to use another folder in place of `~/.quickpack`.
 
 `qpk` reuses a build until the source or the build command of the package changes. From 0.7.1 on, `qpk` also builds again after a change of Zig or Xcode. It does not see a change of another compiler, such as gcc, nvcc or ROCm. After such a change, run `qpk install --rebuild`. It builds every package of the project again. To build only one package and the packages it needs again, run `qpk install <name> --rebuild`.
 
