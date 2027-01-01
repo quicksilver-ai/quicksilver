@@ -610,6 +610,167 @@ def shared_local_folder_of_a_fetched_package(p: Project) -> None:
     assert r.returncode != 0 and "refusing 'mine'" in r.stderr, f"install says: {r.stderr.strip()[-300:]}"
 
 
+class Monorepo:
+    """The repository acme/mono with several packages. A package asks for another one by a version range."""
+
+    def __init__(self, p: Project):
+        self.p, self.dir = p, p.root / "mono"
+        self.dir.mkdir()
+        (self.dir / "LICENSE").write_text(LICENSE)
+
+    def package(self, subdir: str, needs: str = "", version: str = "0.1.0", data: str = "v1") -> None:
+        folder = self.dir / subdir
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "data").write_text(data + "\n")
+        text = f"package:\n  name: {folder.name}\n  version: {version}\n  license: MIT\n"
+        (folder / "quickpack.yaml").write_text(text + ("libs:\n" + needs if needs else ""))
+
+    def need(self, subdir: str, build: str = "") -> str:
+        name = subdir.rsplit("/", 1)[-1]
+        text = f"  {name}:\n    source: github\n    repo: acme/mono\n    subdir: {subdir}\n    version: '^0.1.0'\n"
+        return text + (f'    build: "{build}"\n' if build else "")
+
+    def release(self, *subdirs: str, version: str = "0.1.0") -> None:
+        if (self.dir / ".git").exists():
+            git(self.dir, "add", "-A")
+            git(self.dir, "commit", "-qm", version)
+        else:
+            commit_on_github(self.p, self.dir, "mono")
+        for subdir in subdirs:
+            git(self.dir, "tag", f"{subdir.rsplit('/', 1)[-1]}-v{version}")
+
+    def depend(self, subdir: str, build: str = "") -> None:
+        name, body = self.need(subdir, build).split(":\n", 1)
+        self.p.deps["libs"][name.strip()] = body
+        self.p.write()
+
+
+MID_BUILD = "cat ../base/data > marker"
+TOP_BUILD = "cat ../../mid/marker ../../base/data > marker"
+
+
+def three_levels(p: Project) -> Monorepo:
+    """`top`, two folders down, needs `mid`, which needs `base`. `mid` and `top` have a build."""
+    repo = Monorepo(p)
+    repo.package("packages/base")
+    repo.package("packages/mid", repo.need("packages/base"))
+    repo.package("packages/groups/top", repo.need("packages/mid", MID_BUILD))
+    repo.release("packages/base", "packages/mid", "packages/groups/top")
+    repo.depend("packages/groups/top", TOP_BUILD)
+    return repo
+
+
+def build_finds_what_it_needs(p: Project) -> None:
+    """A build runs after those of its dependencies, and finds them where they are in the repository."""
+    three_levels(p)
+    p.install_built("mid", "top")
+    assert p.file("mid", "marker").read_text() == "v1\n"
+    assert p.file("top", "marker").read_text() == "v1\nv1\n"
+    files = sorted(f.name for f in p.file("top", "").iterdir())
+    assert files == ["data", "marker", "quickpack.yaml"], f"top holds {files}"
+    p.ok("verify")
+    p.ok("clean")
+    p.ok("install", "--frozen")
+    assert p.file("top", "marker").read_text() == "v1\nv1\n"
+
+
+def no_build_before_all_permits(p: Project) -> None:
+    """If one permit is missing, no build runs, also none that has its permit and comes first."""
+    log = p.root / "log"
+    repo = Monorepo(p)
+    repo.package("packages/base")
+    repo.package("packages/top", repo.need("packages/base", f"echo base >> {log}; echo x > marker"))
+    repo.release("packages/base", "packages/top")
+    repo.depend("packages/top", f"echo top >> {log}; echo x > marker")
+    p.ok("approve", "base")
+    r = p.run("install")
+    assert r.returncode != 0 and r.stderr.strip().endswith("error: BuildApprovalRequired"), r.stderr[-400:]
+    assert not log.exists(), f"a build ran: {log.read_text()}"
+    p.ok("approve", "top")
+    p.ok("install")
+    assert log.read_text() == "base\ntop\n", f"order of the builds: {log.read_text()}"
+
+
+def changed_dependency_builds_again(p: Project) -> None:
+    """A new version of `base` changes the builds above it, over two levels, and they need a new permit."""
+    repo = three_levels(p)
+    p.install_built("mid", "top")
+    repo.package("packages/base", version="0.1.1", data="v2")
+    repo.release("packages/base", version="0.1.1")
+    p.ok("update")
+    r = p.run("install")
+    assert r.returncode != 0 and r.stderr.strip().endswith("error: BuildApprovalRequired"), (
+        f"install says: {r.stderr.strip()[-400:]}; top holds {p.file('top', 'marker').read_text()}"
+    )
+    p.install_built("mid", "top")
+    assert p.file("top", "marker").read_text() == "v2\nv2\n"
+
+
+def build_with_another_repository(p: Project) -> None:
+    """A package from another repository lies in .quickpack/ at the top of the build folder."""
+    other = commit_on_github(p, p.package("other"), "other")
+    repo = Monorepo(p)
+    repo.package("packages/groups/top", "  other:\n" + other)
+    repo.release("packages/groups/top")
+    repo.depend("packages/groups/top", "cat ../../../.quickpack/libs/other/data > marker")
+    p.install_built("top")
+    assert p.file("top", "marker").read_text() == "v1\n"
+
+
+def package_at_the_top_keeps_only_its_files(p: Project) -> None:
+    """The build folder of a package at the top of its repository holds the others. They do not stay in it."""
+    other = commit_on_github(p, p.package("other"), "other")
+    dep = p.package("dep")
+    manifest = dep / "quickpack.yaml"
+    manifest.write_text(manifest.read_text() + "libs:\n  other:\n" + other)
+    depend_on_commit(p, dep)
+    p.set_build("dep", "cat .quickpack/libs/other/data > marker")
+    p.install_built("dep")
+    files = sorted(f.name for f in p.file("dep", "").iterdir())
+    assert files == ["LICENSE", "data", "marker", "quickpack.yaml"], f"dep holds {files}"
+
+
+def builds_in_a_circle(p: Project) -> None:
+    repo = Monorepo(p)
+    repo.package("packages/one", repo.need("packages/two", BUILD))
+    repo.package("packages/two", repo.need("packages/one", BUILD))
+    repo.release("packages/one", "packages/two")
+    repo.depend("packages/one", BUILD)
+    r = p.run("install")
+    assert r.returncode != 0 and "these packages need each other for their builds" in r.stderr, r.stderr[-400:]
+
+
+def nested_packages_in_one_build(p: Project) -> None:
+    repo = Monorepo(p)
+    repo.package("packages/in")
+    repo.package("packages/in/side")
+    repo.package("packages/top", repo.need("packages/in") + repo.need("packages/in/side"))
+    repo.release("packages/in", "packages/in/side", "packages/top")
+    repo.depend("packages/top", BUILD)
+    p.ok("approve", "top")
+    r = p.run("install")
+    assert r.returncode != 0 and "one of these folders holds the other" in r.stderr, r.stderr[-400:]
+    assert not p.file("top", "data").exists(), "a failed install left files"
+
+
+def failed_build_leaves_nothing(p: Project) -> None:
+    """The second build fails. The project stays empty, and the next install runs only what is missing."""
+    log = p.root / "log"
+    repo = Monorepo(p)
+    repo.package("packages/base")
+    repo.package("packages/top", repo.need("packages/base", f"echo base >> {log}; echo x > marker"))
+    repo.release("packages/base", "packages/top")
+    gate = p.root / "gate"
+    repo.depend("packages/top", f"test -e {gate} && echo x > marker")
+    p.ok("approve", "base")
+    p.ok("approve", "top")
+    assert p.run("install").returncode != 0, "the build of top did not fail"
+    assert not p.file("base", "data").exists(), "a failed install left files"
+    gate.write_text("")
+    p.ok("install")
+    assert log.read_text() == "base\n", f"base was built again: {log.read_text()}"
+
+
 def patched_commit(p: Project) -> None:
     """The project patches a dependency from a commit. Every byte is fixed, so the lock is too."""
     depend_on_commit(p, p.package("dep"))
@@ -1240,6 +1401,14 @@ CASES = (
     local_folder_of_a_package,
     local_folder_of_a_fetched_package,
     shared_local_folder_of_a_fetched_package,
+    build_finds_what_it_needs,
+    no_build_before_all_permits,
+    changed_dependency_builds_again,
+    build_with_another_repository,
+    package_at_the_top_keeps_only_its_files,
+    builds_in_a_circle,
+    nested_packages_in_one_build,
+    failed_build_leaves_nothing,
     lock_of_an_older_qpk_stays,
     unusual_lock_of_an_older_qpk_stays,
     rewrite_stays_readable,

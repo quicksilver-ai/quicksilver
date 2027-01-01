@@ -6547,7 +6547,7 @@ pub const PendingBuilds = struct {
 
 /// Puts the package at `own_place` and every input at its place into the empty folder `root`, as they
 /// lie in their repository. Two packages at one place, or one inside another, are refused.
-fn layOutBuild(allocator: Allocator, io: std.Io, root: []const u8, name: []const u8, tree: []const u8, own_place: []const u8, inputs: []const BuildInput) FetchError!void {
+fn layOutBuild(allocator: Allocator, root: []const u8, name: []const u8, tree: []const u8, own_place: []const u8, inputs: []const BuildInput) FetchError!void {
     for (inputs, 0..) |*input, i| {
         const clash: ?[]const u8 = if (own_place.len > 0 and (isSameOrInside(own_place, input.place) or isSameOrInside(input.place, own_place)))
             own_place
@@ -6559,7 +6559,7 @@ fn layOutBuild(allocator: Allocator, io: std.Io, root: []const u8, name: []const
             return FetchError.DuplicateDependency;
         }
     }
-    try cloneTreeTo(allocator, io, tree, root, own_place);
+    try cloneTreeTo(allocator, tree, root, own_place);
     for (inputs) |*input| {
         const dst = try childPath(allocator, root, input.place);
         defer allocator.free(dst);
@@ -6567,19 +6567,23 @@ fn layOutBuild(allocator: Allocator, io: std.Io, root: []const u8, name: []const
             std.debug.print("qpk: cannot build '{s}': it has its own folder '{s}', where the build needs another package\n", .{ name, input.place });
             return FetchError.DuplicateDependency;
         }
-        try cloneTreeTo(allocator, io, input.tree, root, input.place);
+        try cloneTreeTo(allocator, input.tree, root, input.place);
     }
 }
 
-fn cloneTreeTo(allocator: Allocator, io: std.Io, tree: []const u8, root: []const u8, place: []const u8) FetchError!void {
-    const dst = if (place.len == 0) try allocator.dupe(u8, root) else try childPath(allocator, root, place);
-    defer allocator.free(dst);
-    std.Io.Dir.cwd().createDirPath(io, dst) catch |err| return ioErr(err);
+/// Copies `tree` into `root`, to the new folder `place` if it has a name.
+fn cloneTreeTo(allocator: Allocator, tree: []const u8, root: []const u8, place: []const u8) FetchError!void {
     var from = store.Dir.openPath(allocator, tree) catch |err| return hashMapErr(err);
     defer from.close();
-    var to = store.Dir.openPath(allocator, dst) catch |err| return hashMapErr(err);
-    defer to.close();
-    _ = fsopen.cloneOrCopyTreeAt(allocator, from.fd, to.fd, .{ .preserve_relative_symlinks = true }) catch |err| return hashMapFsErr(err);
+    var top = store.Dir.openPath(allocator, root) catch |err| return hashMapErr(err);
+    defer top.close();
+    var inner: ?fsopen.Dir = if (place.len == 0) null else fsopen.makeDirBeneath(allocator, top.fd, place, .{
+        .source = .project,
+        .max_bytes = 0,
+    }) catch |err| return hashMapFsErr(err);
+    defer if (inner) |*dir| dir.close();
+    const to = if (inner) |dir| dir.fd else top.fd;
+    _ = fsopen.cloneOrCopyTreeAt(allocator, from.fd, to, .{ .preserve_relative_symlinks = true }) catch |err| return hashMapFsErr(err);
 }
 
 /// Takes the build `token` from the shared store, or runs it, and replaces `build.tree` with the result.
@@ -6676,7 +6680,7 @@ fn runPackageBuild(
                 const build_work = try makeUniqueStagingDirIn(allocator, io, build_parent, "bwork", dep.name);
                 defer allocator.free(build_work);
                 defer fsopen.deleteRelTreeBestEffort(allocator, build_work);
-                try layOutBuild(allocator, io, build_work, slot_name, install_rel, own_place, inputs);
+                try layOutBuild(allocator, build_work, slot_name, install_rel, own_place, inputs);
                 const own_work = if (own_place.len == 0) try allocator.dupe(u8, build_work) else try childPath(allocator, build_work, own_place);
                 defer allocator.free(own_work);
 
@@ -6716,10 +6720,11 @@ fn runPackageBuild(
 
                 // Only a package at the top can hold its inputs. They are not a part of it.
                 if (own_place.len == 0) for (inputs) |*input| {
-                    const first = if (std.mem.indexOfScalar(u8, input.place, '/')) |i| input.place[0..i] else input.place;
-                    const held = try childPath(allocator, build_work, if (std.mem.eql(u8, first, manifest.STORE_DIR)) first else input.place);
+                    const held = try childPath(allocator, build_work, input.place);
                     defer allocator.free(held);
                     try deleteRelTreeFsopen(allocator, held);
+                    var above = parentDirOf(held);
+                    while (above.len > build_work.len) : (above = parentDirOf(above)) pruneEmptyDir(allocator, above);
                 };
                 try admitTree(allocator, own_work);
                 {
@@ -8929,10 +8934,8 @@ const GraphResolver = struct {
         for (nodes, entries) |*node, *e| {
             const walked = self.resolved_nodes.getPtr(e.name);
             const root = try store.packagePath(a, self.options.store_root, e.kind, e.name);
-            node.* = .{
-                .entry = e,
-                .tree = if (isClosure(e) and e.subdir != null) try childPath(a, root, e.subdir.?) else root,
-            };
+            const tree = if (isClosure(e) and e.subdir != null) try childPath(a, root, e.subdir.?) else root;
+            node.* = .{ .entry = e, .tree = tree };
             if (walked) |w| if (!w.kept) {
                 node.pending = self.pending_builds.map.getPtr(w.slot_key);
             };
@@ -8972,11 +8975,11 @@ const GraphResolver = struct {
                 left += 1;
                 const needs = if (isClosure(node.entry)) &.{} else try needsOf(a, nodes, node);
                 const inputs = try a.alloc(BuildInput, needs.len);
-                for (needs, inputs) |i, *input| input.* = .{
-                    .place = try nodes[i].placeFor(a, node.entry),
-                    .tree = nodes[i].tree,
-                    .key = nodes[i].key orelse continue :next,
-                };
+                for (needs, inputs) |i, *input| {
+                    const key = nodes[i].key orelse continue :next;
+                    const place = try nodes[i].placeFor(a, node.entry);
+                    input.* = .{ .place = place, .tree = nodes[i].tree, .key = key };
+                }
                 std.mem.sort(BuildInput, inputs, {}, BuildInput.lessThan);
                 node.inputs = inputs;
                 try self.prepareBuild(a, node);
@@ -9049,24 +9052,28 @@ const GraphResolver = struct {
                 break :blk loaded;
             },
         };
+        const tree = try store.packagePath(a, self.options.store_root, node.entry.kind, name);
+        // The fetch found a command in the same files.
+        const command = manifest.resolveBuildCommand(.{
+            .mode = .install,
+            .dep = dep,
+            .pkg = pkg_ptr,
+            .endpoint = self.active_endpoint,
+            .target_os = self.options.target_triple.os,
+        }) orelse return FetchError.InvalidTransitiveManifest;
+        const id = node.entry.slotKey() orelse return FetchError.InvalidTransitiveManifest;
         node.build = .{
             .dep = dep,
             .name = name,
             .store_name = name,
-            .tree = try store.packagePath(a, self.options.store_root, node.entry.kind, name),
-            .command = manifest.resolveBuildCommand(.{
-                .mode = .install,
-                .dep = dep,
-                .pkg = pkg_ptr,
-                .endpoint = self.active_endpoint,
-                .target_os = self.options.target_triple.os,
-            }) orelse return FetchError.InvalidTransitiveManifest,
+            .tree = tree,
+            .command = command,
             .pkg = pkg_ptr,
             .overlay = overlay,
             .is_adapted = node.entry.adapter != null,
             .source = pending.source,
             .prepared = pending.prepared,
-            .id = node.entry.slotKey() orelse return FetchError.InvalidTransitiveManifest,
+            .id = id,
             .patches = pending.patches.items,
             .warnings = &pending.warnings,
         };
@@ -15493,7 +15500,7 @@ test "error-path: GraphResolver.requireSignedSlot, GraphResolver.slotManifest" {
                 .resolved = @constCast("path:inner"),
                 .sha256 = @constCast(""),
             };
-            var inner = (try GraphResolver.slotManifest(&resolver, sroot, "inner", &entry, &m.deps.items[0])).?;
+            var inner = (try GraphResolver.slotManifest(alloc, sroot, "inner", &entry, &m.deps.items[0])).?;
             defer inner.deinit();
             try std.testing.expect(!inner.standalone);
         }

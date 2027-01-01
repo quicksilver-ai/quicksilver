@@ -490,8 +490,15 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installDepWithOptions" },
                 .name = "realpathAlloc",
-                .count = 4,
+                .count = 3,
                 .reason = "containment realpath check on extracted/installed store path",
+                .remover = "none: containment realpath",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "runPackageBuild" },
+                .name = "realpathAlloc",
+                .count = 2,
+                .reason = "absolute home folder of a build, and containment realpath check on its result",
                 .remover = "none: containment realpath",
             },
             .{
