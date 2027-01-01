@@ -912,6 +912,16 @@ def main():
         r = run_no_tty([qpk, "approve", "--update"], proj, env_src)
         assert r.returncode == 2 and "needs the name" in r.stderr, f"9e approve --update: rc={r.returncode} {r.stderr}"
 
+        # 9f. The first build of a project with a "no builds" lock covers all of it: still one question.
+        write_tree_package("tree_other")
+        env_first, permits = fresh_home("home_tree_first")
+        proj = tree_project("proj_tree_first", "tree_low")
+        r = run_no_tty([qpk, "install", "--no-build", *target], proj, env_first)
+        assert r.returncode == 0, f"9f install --no-build: {r.stderr}"
+        rc, out, seen = run_with_pty([qpk, "install", f"path:{work / 'tree_other'}", *target], proj, env_first, prompt=question)
+        assert rc == 0 and seen == 1 and out.count("[y/N]") == 1, f"9f: rc={rc} seen={seen}\n{out}"
+        assert len(permits_in(permits)) == 2, f"9f permits: {permits_in(permits)}"
+
         print("PASS test-qpk-build-prompt: all #1271 + #1315 scanner-policy checks passed")
         return 0
     finally:

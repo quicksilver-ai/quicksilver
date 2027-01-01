@@ -872,12 +872,11 @@ fn commitStagedInstall(allocator: Allocator, staged_rel: []const u8, final_rel: 
 }
 
 /// A finished build from the shared store counts only while its permit exists.
-fn hasPermit(a: Allocator, io: std.Io, home_env: home_env_mod.HomeEnv, token: [64]u8) FetchError!bool {
-    approval.ensureApproved(a, io, home_env, token, null) catch |err| switch (err) {
+fn hasPermit(a: Allocator, home_env: home_env_mod.HomeEnv, token: [64]u8) FetchError!bool {
+    return approval.hasPermit(a, home_env, &token) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
         else => return false,
     };
-    return true;
 }
 
 pub const RebuiltRefresh = struct {
@@ -1261,9 +1260,8 @@ pub const InstallOptions = struct {
     /// When true (`--no-build`), print a notice for each dependency whose build was skipped (#1624 D5).
     report_skipped_builds: bool = false,
     /// Exact pasteable remedy command printed on `BuildApprovalRequired` (#1624 D4).
-    /// When set, prints this exact command. Otherwise `approval_remedy_update` decides.
+    /// Null: `qpk approve` for the whole project.
     approval_remedy: ?[]const u8 = null,
-    approval_remedy_update: bool = false,
     /// Explicit user-global directory (when invoked with `-g` or auto-global). Even when null,
     /// `publishGeneration` detects user scope from the working directory (#1624 D2).
     explicit_global_dir: ?[]const u8 = null,
@@ -6335,7 +6333,9 @@ pub fn installDepWithOptions(
             if (options.request) |request| {
                 try b.recordRequest(allocator, &options, request, &token);
             } else if (options.enforce_approval and options.run_builds) {
-                try b.requirePermit(allocator, io, &options, token);
+                const asked = try b.toApprove(allocator, &options, &token);
+                defer asked.deinit(allocator);
+                try requirePermits(allocator, io, &options, &.{asked});
             }
             try runPackageBuild(allocator, io, b, active_endpoint, &options, token, &key_machine, "", &.{});
         }
@@ -6469,24 +6469,27 @@ const PackageBuild = struct {
         std.debug.print("{s}", .{text});
     }
 
-    fn requirePermit(self: *const PackageBuild, allocator: Allocator, io: std.Io, options: *const InstallOptions, token: [64]u8) FetchError!void {
+    fn toApprove(self: *const PackageBuild, allocator: Allocator, options: *const InstallOptions, token: *const [64]u8) FetchError!approval.Build {
         const sec_key = try sectionKeyAlloc(allocator, options);
         defer allocator.free(sec_key);
-        approval.ensureApproved(allocator, io, options.home_env, token, if (options.prompt_approval) self.promptInfo(sec_key) else null) catch |err| switch (err) {
-            error.OutOfMemory => return FetchError.OutOfMemory,
-            else => {
-                if (options.approval_remedy) |remedy| {
-                    std.debug.print("qpk: unapproved build for {s}. Run interactively on a TTY or run:\n  {s}\n", .{ self.name, remedy });
-                } else if (options.approval_remedy_update) {
-                    std.debug.print("qpk: unapproved build for {s}. Run interactively on a TTY or run:\n  {f}\n", .{ self.name, process_scope.here(&.{ .{ .id = .approve, .args = &.{ "--update", self.name } }, .{ .id = .update } }).bare() });
-                } else {
-                    std.debug.print("qpk: unapproved build for {s}. Run interactively on a TTY or run {f} with the same target.\n", .{ self.name, process_scope.here(&.{.{ .id = .approve, .args = &.{self.name} }}) });
-                }
-                return FetchError.BuildApprovalRequired;
-            },
-        };
+        return approval.Build.of(allocator, self.promptInfo(sec_key), token);
     }
 };
+
+/// Asks one question for all of `builds` that have no permit. Without a yes, it says how to approve them.
+fn requirePermits(allocator: Allocator, io: std.Io, options: *const InstallOptions, builds: []const approval.Build) FetchError!void {
+    approval.ensureAllApproved(allocator, io, options.home_env, builds, options.prompt_approval) catch |err| switch (err) {
+        error.OutOfMemory => return FetchError.OutOfMemory,
+        else => {
+            if (options.approval_remedy) |remedy| {
+                std.debug.print("qpk: run interactively on a TTY, or run:\n  {s}\n", .{remedy});
+            } else {
+                std.debug.print("qpk: run interactively on a TTY, or run {f} with the same target\n", .{process_scope.here(&.{.{ .id = .approve }})});
+            }
+            return FetchError.BuildApprovalRequired;
+        },
+    };
+}
 
 /// Builds that a walk has found and not run, by slot key. They stay over a walk that starts again,
 /// because that walk does not fetch the same files a second time.
@@ -6614,7 +6617,7 @@ fn runPackageBuild(
             !options.rebuild
         else
             options.reuse_builds and options.section_build_mode == .build and
-                try hasPermit(allocator, io, options.home_env, token);
+                try hasPermit(allocator, options.home_env, token);
         if (look_up_build) {
             if (options.global_store) |gs| {
                 const btmp = try makeUniqueStagingDirIn(allocator, io, staging_parent, "sbuilt", dep.name);
@@ -7953,7 +7956,6 @@ const GraphResolver = struct {
             .build_name = build_name,
             .report_skipped_builds = self.options.report_skipped_builds,
             .approval_remedy = self.options.approval_remedy,
-            .approval_remedy_update = self.options.approval_remedy_update,
             .enforce_approval = self.options.enforce_approval,
             .request = null,
             .target_triple = self.options.target_triple,
@@ -8045,7 +8047,8 @@ const GraphResolver = struct {
         }
         if (is_transitive) try dep_manifest.checkDeclaredByPackage(dep, requester_from);
         // Weights can be very large, and the install that follows downloads them.
-        if (self.options.look_only and dep.kind == .weight) return;
+        const skips_weights = self.options.look_only or (if (self.options.request) |request| request.ofProject() else false);
+        if (skips_weights and dep.kind == .weight) return;
         if (dep.subdir) |sd| {
             if (!manifest.isSafeSubdir(sd)) return FetchError.InvalidSubdir;
         }
@@ -8417,7 +8420,6 @@ const GraphResolver = struct {
                     .reuse_builds = self.options.reuse_builds,
                     .report_skipped_builds = self.options.report_skipped_builds,
                     .approval_remedy = self.options.approval_remedy,
-                    .approval_remedy_update = self.options.approval_remedy_update,
                     .explicit_allow_builds = self.options.explicit_allow_builds,
                     .any_ran_build = self.options.any_ran_build,
                     .prompt_approval = self.options.prompt_approval,
@@ -8922,7 +8924,8 @@ const GraphResolver = struct {
 
     /// Runs the builds of the finished walk, each after the builds of everything that it needs. All keys are
     /// known, and all permits are there, before the first one runs. False: a package that stays as it is was
-    /// built with one that this run replaced, so the run must cover the whole project.
+    /// built with one that this run replaced, or this is the first build, so the run must cover the whole
+    /// project.
     fn buildPackages(self: *GraphResolver) FetchError!bool {
         if (self.options.look_only) return true;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -8995,11 +8998,20 @@ const GraphResolver = struct {
         }
 
         if (self.options.request) |request| {
-            for (order.items) |node| try node.build.recordRequest(a, &self.options, request, &node.key.?);
+            // The caller keeps the keys, so they cannot be in the arena.
+            for (order.items) |node| try node.build.recordRequest(self.allocator, &self.options, request, &node.key.?);
             return true;
         }
         if (self.options.enforce_approval and self.options.run_builds) {
-            for (order.items) |node| try node.build.requirePermit(a, self.io, &self.options, node.key.?);
+            if (order.items.len > 0 and self.walk_filter.len > 0 and self.options.section_build_mode == .no_build) if (self.options.any_ran_build) |flag| {
+                // The first build of a section makes the run cover the whole project, and the one question
+                // must name the builds of all of it.
+                flag.* = true;
+                return false;
+            };
+            const builds = try a.alloc(approval.Build, order.items.len);
+            for (order.items, builds) |node, *build| build.* = try node.build.toApprove(a, &self.options, &node.key.?);
+            try requirePermits(a, self.io, &self.options, builds);
         }
         for (order.items) |node| {
             const own_place = if (node.inputs.len == 0) "" else try ownPlace(node.entry);
@@ -11952,7 +11964,7 @@ pub fn installTransactional(
 
     if (options.request) |request| {
         const tokens = request.recordedSlice();
-        if (tokens.len == 0) return error.NoMatchingBuild;
+        if (tokens.len == 0 and !request.ofProject()) return error.NoMatchingBuild;
         for (tokens) |tok| {
             try approval.check(allocator, io, options.home_env, tok, true);
         }
@@ -15046,7 +15058,7 @@ test "error-path: hasPermit, completeGenerationDigest, reportOtherSections, deta
                 try std.testing.expect(try completeGenerationDigest(arena.allocator(), stg) == null);
                 try std.testing.expect(try completeGenerationDigest(arena.allocator(), gen) != null);
                 try reportOtherSections(arena.allocator(), old_lock, lock, null);
-                try std.testing.expect(!try hasPermit(arena.allocator(), io_in, .{ .quickpack_home = "/nonexistent-qpk-home" }, @splat('a')));
+                try std.testing.expect(!try hasPermit(arena.allocator(), .{ .quickpack_home = "/nonexistent-qpk-home" }, @splat('a')));
             }
             var lf_copy = try lock.clone(a);
             defer lf_copy.deinit();

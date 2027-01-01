@@ -1206,8 +1206,17 @@ fn runInstallWithGen(
     }
     var approval_remedy_owned: ?[]u8 = null;
     defer if (approval_remedy_owned) |r| allocator.free(r);
-    if (mode == .update and filter_names.items.len == 1) {
-        approval_remedy_owned = try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(&.{ .{ .id = .approve, .args = &.{ "--update", filter_names.items[0] } }, .{ .id = .update, .args = &.{filter_names.items[0]} } }).bare()});
+    if (mode == .update and filter_names.items.len > 0) {
+        const words = try allocator.alloc([2][]const u8, filter_names.items.len);
+        defer allocator.free(words);
+        const steps = try allocator.alloc(command_text.Command, words.len + 1);
+        defer allocator.free(steps);
+        for (filter_names.items, words, steps[0..words.len]) |name, *word, *step| {
+            word.* = .{ "--update", name };
+            step.* = .{ .id = .approve, .args = word };
+        }
+        steps[words.len] = .{ .id = .update, .args = filter_names.items };
+        approval_remedy_owned = try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(steps).bare()});
     } else if (opts.source_spec) |sspec| {
         approval_remedy_owned = try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(&.{ .{ .id = .approve, .args = &.{sspec} }, .{ .id = .install, .args = &.{sspec} } }).bare()});
     } else if (inline_specs.items.len == 1 and opts.positionals.len == 1) {
@@ -1245,7 +1254,6 @@ fn runInstallWithGen(
             .explicit_allow_builds = allow_builds or (locked_mode and effective_run_builds),
             .prompt_approval = mode_allows_builds and (request == null) and effective_run_builds and resolved_weight == null,
             .approval_remedy = approval_remedy_owned,
-            .approval_remedy_update = mode == .update,
             .request = if (request) |*r| r else null,
             .install_weight = if (resolved_weight) |*rw| rw.asSelected() else null,
             .preserve_section_build_mode = resolved_weight != null,
