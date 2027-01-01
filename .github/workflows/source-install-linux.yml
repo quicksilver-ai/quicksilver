@@ -5,12 +5,12 @@ on:
     inputs:
       qpk_ref:
         description: Commit or branch that qpk is built from
-        default: feat/1291-build-tree
+        default: feat/1291-joined
       packages_ref:
         description: Commit or branch with the packages
-        default: feat/library-packages
-      without_word_scan:
-        description: Early look only, for a qpk without the change of batch 102, which refuses its own source. Found words refuse nothing.
+        default: feat/1291-joined
+      accept_built_qsrv:
+        description: Early look only, no proof. The scan of qpk lets the built qsrv through, so the steps after it can be seen.
         type: boolean
         default: false
 
@@ -34,13 +34,13 @@ jobs:
         if: matrix.packages == 'branch'
         with:
           persist-credentials: false
-          ref: ${{ inputs.qpk_ref || 'feat/1291-build-tree' }}
+          ref: ${{ inputs.qpk_ref }}
           path: qpk-source
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         if: matrix.packages == 'branch'
         with:
           persist-credentials: false
-          ref: ${{ inputs.packages_ref || 'feat/library-packages' }}
+          ref: ${{ inputs.packages_ref }}
           path: packages-source
           fetch-depth: 0
       - name: Zig, and network namespaces without root
@@ -48,15 +48,12 @@ jobs:
           bash scripts/ci/fetch-pinned.sh zig "$RUNNER_TEMP/zig.tar.xz"
           tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Early look only, found words refuse nothing
-        if: matrix.packages == 'branch' && inputs.without_word_scan
+      - name: Early look only, the scan lets the built qsrv through
+        if: matrix.packages == 'branch' && inputs.accept_built_qsrv
         run: |
           file=qpk-source/packages/quickpack/src/fetcher.zig
-          [ "$(grep -c '^    if (rep.high_count > 0) {' "$file")" = 1 ]
-          sed -i 's/^    if (rep.high_count > 0) {/    if (false and rep.high_count > 0) {/' "$file"
-          # childPath returns [:0]u8, and own_work frees it as []u8: the wrong length.
-          [ "$(grep -c '^ *const own_work = .*try childPath(allocator, build_work, own_place);' "$file")" = 1 ]
-          sed -i '/^ *const own_work = /s/try childPath(allocator, build_work, own_place)/try std.fmt.allocPrint(allocator, "{s}\/{s}", .{ build_work, own_place })/' "$file"
+          [ "$(grep -c '^        if (f.severity != .high) continue;' "$file")" = 1 ]
+          sed -i 's|^        if (f.severity != .high) continue;|        if (f.severity != .high or std.mem.endsWith(u8, f.path, "/quickserve/zig-out/bin/qsrv")) continue;|' "$file"
           git -C qpk-source diff
       - name: Install from source in an empty home folder
         env:
