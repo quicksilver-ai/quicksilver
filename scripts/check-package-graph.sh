@@ -22,6 +22,8 @@ ZIG="${ZIG:-zig}"
 # `--portable-only` runs ONLY these E1/E2 packages on Linux; `--macos-e-only` runs EVERY OTHER
 # discovered package plus E2 root consumer fixture, E3, and E4 on macOS. Their union equals `--e-only`.
 PORTABLE_E1_PKGS=(
+  "packages/op_contract"
+  "packages/qs_nonfinite"
   "packages/qsgate"
   "packages/qslifecycle"
   "packages/qsyaml"
@@ -29,6 +31,8 @@ PORTABLE_E1_PKGS=(
   "packages/quickplan"
 )
 PORTABLE_E2_PKGS=(
+  "packages/op_contract"
+  "packages/qs_nonfinite"
   "packages/qsgate"
   "packages/qslifecycle"
   "packages/quickplan"

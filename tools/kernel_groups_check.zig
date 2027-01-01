@@ -27,11 +27,11 @@
 //!         (`packages/mlx_stock_metal/jit/utils_preamble.metal` is pinned verbatim by SHA-256
 //!         by per-file `*.sha256` sidecars under `packages/mlx_stock_metal/` and verified by `scripts/check-mlx-stock-metal.py`.)
 
-//!   - R6: Kernel sources under `packages/groups/` and `src/metal/` (excluding the single-owner
-//!         `src/metal/qs_nonfinite.h`) must not call raw non-finite-unsafe `max`/`min`/`fmax`/
+//!   - R6: Kernel sources under `packages/groups/` and `packages/qs_nonfinite/` (excluding the single-owner
+//!         `packages/qs_nonfinite/qs_nonfinite.h`) must not call raw non-finite-unsafe `max`/`min`/`fmax`/
 //!         `fmin`/`clamp`/`isnan`/`isfinite`/`simd_max`/`simd_min` outside an explicit,
 //!         monotonically shrinking allowlist (`NONFINITE_ALLOWLIST`), enforced via the shared
-//!         `qs_nonfinite_lint` scanner (`src/metal/nonfinite_lint.zig`).
+//!         `qs_nonfinite_lint` scanner (`packages/qs_nonfinite/nonfinite_lint.zig`).
 //!   - R7: No build file, script, or Zig source may read or copy raw disk
 //!         `packages/groups/common/include/qs_kernel.h` outside the single-owner splice sites
 //!         (`packages/groups/common/header.zig`, `build.zig`) and read-only path-identity
@@ -1110,7 +1110,7 @@ pub fn scanCppIncludes(
         }
 
         if (std.mem.eql(u8, inc, "qs_nonfinite.h")) {
-            // Root-owned single-owner non-finite header (`src/metal/qs_nonfinite.h`).
+            try pkg.addRef(a, "qs_nonfinite", .c_include, rel_file, inc);
             continue;
         }
 
@@ -1777,7 +1777,7 @@ fn checkNonfiniteCalls(
             hits.nonfinite_allowlist[ex.allowlist_idx] += 1;
             logFail(
                 allowlist.quiet,
-                "[kernel-groups-check] R6 FAIL {s}:{d}: non-finite-unsafe calls={d} exceeds allowlist ({d}); first '{s}'; use src/metal/qs_nonfinite.h helpers\n",
+                "[kernel-groups-check] R6 FAIL {s}:{d}: non-finite-unsafe calls={d} exceeds allowlist ({d}); first '{s}'; use packages/qs_nonfinite/qs_nonfinite.h helpers\n",
                 .{ rel, ex.scan.first_line, ex.observed, ex.allowed, ex.scan.firstIdent() },
             );
             if (hits.nonfinite_err == null) hits.nonfinite_err = error.ForbiddenNonfiniteUnsafeCall;
@@ -1794,7 +1794,7 @@ fn checkNonfiniteCalls(
         .unallowlisted => |u| {
             logFail(
                 allowlist.quiet,
-                "[kernel-groups-check] R6 FAIL {s}:{d}: forbidden non-finite-unsafe {s} call '{s}' (count={d}); use src/metal/qs_nonfinite.h helpers\n",
+                "[kernel-groups-check] R6 FAIL {s}:{d}: forbidden non-finite-unsafe {s} call '{s}' (count={d}); use packages/qs_nonfinite/qs_nonfinite.h helpers\n",
                 .{ rel, u.scan.first_line, @tagName(u.scan.first_kind), u.scan.firstIdent(), u.scan.total },
             );
             if (hits.nonfinite_err == null) hits.nonfinite_err = error.ForbiddenNonfiniteUnsafeCall;
@@ -1968,11 +1968,11 @@ const PackageScanVisitor = struct {
     }
 };
 
-const SrcMetalScanVisitor = struct {
+const NonfiniteScanVisitor = struct {
     allowlist: AllowlistConfig,
     hits: *AllowlistHits,
 
-    fn onFile(self: *const SrcMetalScanVisitor, a: std.mem.Allocator, dir_fd: fsopen.Fd, name: []const u8, rel: []const u8) !void {
+    fn onFile(self: *const NonfiniteScanVisitor, a: std.mem.Allocator, dir_fd: fsopen.Fd, name: []const u8, rel: []const u8) !void {
         if (!isHeaderLike(name)) return;
         const bytes = try fsopen.readAlloc(a, dir_fd, name, .{ .source = .project, .max_bytes = 4 * 1024 * 1024 });
         defer a.free(bytes);
@@ -2921,15 +2921,15 @@ pub fn checkTree(
         };
     }
 
-    // ── R6: also scan `src/metal/` kernel headers/shaders (skipping `src/metal/qs_nonfinite.h`) ──
-    if (fsopen.openDirBeneath(a, repo_root_fd, "src/metal")) |src_metal_dir_val| {
-        var src_metal_dir = src_metal_dir_val;
-        defer src_metal_dir.close();
-        const sm_v: SrcMetalScanVisitor = .{
+    // ── R6: also scan `packages/qs_nonfinite/` kernel headers/shaders (skipping `packages/qs_nonfinite/qs_nonfinite.h`) ──
+    if (fsopen.openDirBeneath(a, repo_root_fd, "packages/qs_nonfinite")) |nonfinite_dir_val| {
+        var nonfinite_dir = nonfinite_dir_val;
+        defer nonfinite_dir.close();
+        const nf_v: NonfiniteScanVisitor = .{
             .allowlist = effective_allowlist,
             .hits = &hits,
         };
-        walkGroupTree(a, src_metal_dir.fd, "src/metal", &sm_v) catch |err| {
+        walkGroupTree(a, nonfinite_dir.fd, "packages/qs_nonfinite", &nf_v) catch |err| {
             recordErr(&first_err, err);
         };
     } else |_| {}
@@ -3904,6 +3904,15 @@ test "kernel-groups-check: R4 enforces KERNEL_UNITS header ownership, qs_fusion_
         , cfg, null);
         try std.testing.expectError(error.MissingManifestDependency, validatePackages(a, &pkgs, &.{}, true));
     }
+    // The same for `#include "qs_nonfinite.h"`, whose package is not a kernel group.
+    {
+        var pkgs = [_]PackageInfo{
+            try parseManifestSummary(a, "common", "package:\n  name: quickgroup-common\n"),
+        };
+        defer for (&pkgs) |*p| p.deinit(a);
+        try scanCppIncludes(a, &pkgs, &FIXTURE_GROUPS, &pkgs[0], "common/include/qs_kernel.h", "#include \"qs_nonfinite.h\"\n", cfg, null);
+        try std.testing.expectError(error.MissingManifestDependency, validatePackages(a, &pkgs, &.{}, true));
+    }
 
     // 2. Unknown non-local `@import` (and `@import("units")` in non-composable group) fails closed.
     {
@@ -4259,7 +4268,7 @@ test "kernel-groups-check: R5 rejects direct hardware sin/cos/exp2 in Quicksilve
 test "kernel-groups-check: R6 rejects unsafe non-finite calls and enforces shrinking allowlist" {
     const a = std.testing.allocator;
 
-    // 1. Every banned primitive fails closed in packages/groups/ and src/metal/ when unallowlisted.
+    // 1. Every banned primitive fails closed in packages/groups/ and packages/qs_nonfinite/ when unallowlisted.
     for ([_][]const u8{
         "kernel void k() { float y = metal::max(a, b); }\n",
         "kernel void k() { float y = metal::min(a, b); }\n",
@@ -4296,15 +4305,15 @@ test "kernel-groups-check: R6 rejects unsafe non-finite calls and enforces shrin
         );
     }
 
-    // 2. Unallowlisted file under `src/metal/` also fails closed, while `src/metal/qs_nonfinite.h` is skipped.
+    // 2. Unallowlisted file under `packages/qs_nonfinite/` also fails closed, while `packages/qs_nonfinite/qs_nonfinite.h` is skipped.
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(a, tmp.dir.handle, "repo/src/metal/qs_nonfinite.h", metal_units_mod.QS_NONFINITE_HEADER);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/qs_nonfinite/qs_nonfinite.h", metal_units_mod.QS_NONFINITE_HEADER);
         try runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST);
 
-        try writeTmpFile(a, tmp.dir.handle, "repo/src/metal/extra_bad.metal", "kernel void k() { float y = metal::max(a, b); }\n");
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/qs_nonfinite/extra_bad.metal", "kernel void k() { float y = metal::max(a, b); }\n");
         try std.testing.expectError(
             error.ForbiddenNonfiniteUnsafeCall,
             runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),

@@ -232,6 +232,13 @@ zig build quickserve-quicktok-test -Dprecompile-metal=false
 
 The second command runs the HTTP tests with the real tokenizer.
 
+One more test needs a GPU, a real engine and two different packs of one model. It runs `qsrv kl-eval` on them and checks the report, not the size of the difference:
+
+```sh
+KL_TEST_ENGINE=<library> KL_TEST_REF_PACK=<folder> KL_TEST_PACK=<folder> \
+  zig build qsrv-kl-eval-packs-test -Dprecompile-metal=false
+```
+
 quickserve needs [quickengine](../quickengine/README.md), [quicktok](../quicktok/README.md), [quickstream](../quickstream/README.md), [quickdevice](../quickdevice/README.md), [quickpack](../quickpack/README.md) and the small packages in the [package overview](../README.md). No other package needs it.
 
 [docs/ENVIRONMENT.md](../../docs/ENVIRONMENT.md) lists the environment variables.

@@ -31,7 +31,7 @@ QS_KERNEL double_all(
 
 There is no comma before `QS_METAL_ATTRS`, because the macro adds it. The GPU starts threads in blocks. The line with `i` calculates the number of this thread across all blocks.
 
-First write the header as one file. `qs_kernel.h` includes `src/metal/qs_nonfinite.h`, and this step joins the two into `zig-out/include/qs_kernel.h`:
+First write the header as one file. `qs_kernel.h` includes `packages/qs_nonfinite/qs_nonfinite.h`, and this step joins the two into `zig-out/include/qs_kernel.h`:
 
 ```sh
 (cd quicksilver && zig build qs-kernel-h)
@@ -50,7 +50,7 @@ On a Mac with Apple's Metal compiler, the same file compiles for an Apple GPU:
 xcrun metal -x metal -std=metal3.2 -I quicksilver/zig-out/include -c double_all.qk.hpp -o double_all.air
 ```
 
-Without the build step, put both source folders on the include path instead: `-I quicksilver/packages/groups/common/include -I quicksilver/src/metal`.
+Without the build step, put both source folders on the include path instead: `-I quicksilver/packages/groups/common/include -I quicksilver/packages/qs_nonfinite`.
 
 These commands only compile the kernel. CUDA can load the `.ptx` file. For Metal, first make a library: `xcrun metallib double_all.air -o double_all.metallib`.
 
@@ -75,4 +75,4 @@ These commands only compile the kernel. CUDA can load the `.ptx` file. For Metal
 
 Run `zig build quickgroup-common-test -Dprecompile-metal=false` in the repository root.
 
-It needs no other package. Most kernel groups use it.
+It needs [op_contract](../../op_contract/README.md), [qs_nonfinite](../../qs_nonfinite/README.md) and [qsyaml](../../qsyaml/README.md). Most kernel groups use it.

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Public `op_contract` surface exposed to `quicksilver` and downstream packages.
 //!
-//! Re-exports the exact types and functions of `op_contract_impl` (`src/op_contract/root.zig`)
+//! Re-exports the exact types and functions of `op_contract_impl` (`packages/op_contract/root.zig`)
 //! EXCEPT internal exemption mints (`mintMlxCompatTicket`, `mintReplayTicket`), so external
 //! packages cannot mint exempt `DispatchTicket`s at compile time or runtime (#1747).
 

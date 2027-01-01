@@ -3005,7 +3005,15 @@ pub const rows = [_]Row{
                 .remover = "none: build audit tool",
             },
             .{
-                .site = .{ .path = "src/op_contract/build.zig", .decl = "build" },
+                .site = .{ .path = "packages/op_contract/build.zig", .decl = "build" },
+                .name = "std.Build",
+                .count = 1,
+                .allow_type = true,
+                .reason = "Zig build script type signature",
+                .remover = "none: build.zig build graph",
+            },
+            .{
+                .site = .{ .path = "packages/qs_nonfinite/build.zig", .decl = "build" },
                 .name = "std.Build",
                 .count = 1,
                 .allow_type = true,

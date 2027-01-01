@@ -624,7 +624,7 @@ pub fn main(init: std.process.Init) !void {
 
     // 7. Fail-closed guard on raw disk `packages/groups/common/include/qs_kernel.h`:
     //    compiling against raw `common/include` WITHOUT the flattened `qs_kernel_h`
-    //    artifact or `src/metal` must fail immediately with the explicit `#error` message.
+    //    artifact or `packages/qs_nonfinite` must fail immediately with the explicit `#error` message.
     try compileSyntheticCppExpectFail(
         allocator,
         init.io,
