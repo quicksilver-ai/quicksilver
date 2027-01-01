@@ -2840,13 +2840,11 @@ fn noteDroppedFiles(dep: *const manifest.DepSpec, own: []const []u8) void {
 /// Names the paths under `files:` that a release does not hold. `tree` is its unpacked source archive.
 fn noteFilesNotInRelease(a: Allocator, dep: *const manifest.DepSpec, tree: []const u8) FetchError!void {
     const package = closureSubdir(dep) orelse return;
-    const known: []const []const u8 = if (short_names.closureEntryFor(dep)) |entry| entry.closure_files else &.{};
     var dir = store.Dir.openPath(a, tree) catch |err| return hashMapErr(err);
     defer dir.close();
-    next: for (dep.files.items) |rel| {
+    for (dep.files.items) |rel| {
         const path = manifest.normalizeRelativeSubdir(rel) orelse continue;
         if (isSameOrInside(package, path)) continue;
-        for (known) |file| if (std.mem.eql(u8, file, path)) continue :next;
         const held = fsopen.statAnyOptional(a, dir.fd, path, .{ .source = .project, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
         if (held == null) std.debug.print("qpk: {s}: '{s}' under files: is not installed; the archive of the release does not hold it\n", .{ dep.name, path });
     }

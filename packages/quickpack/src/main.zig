@@ -2950,13 +2950,7 @@ fn validatePublishPackage(
     const tool_env = tools.EnvLookup.fromEnvironMap(env_map);
     const origin_slug = try publish_release.resolveRemoteRepoSlugAlloc(allocator, io, worktree_top, remote, tool_env);
     defer if (origin_slug) |s| allocator.free(s);
-    const closure_entry = if (origin_slug) |s| short_names.closureEntryAt(s, pkg_rel) else null;
     const neighbours: publish_gate.Neighbours = .{ .repo = origin_slug, .pkg_rel = pkg_rel, .deps = m.deps.items };
-    // The automatic archive holds one package folder, not the files that an installation gets.
-    if (closure_entry) |entry| if (source_archive_path == null) {
-        std.debug.print("qpk publish: {s}: use --source-archive with the files of '{s}' in packages/quickpack/qpk-paths.tsv\n", .{ m.name, entry.closure_section.? });
-        return error.NotStandalone;
-    };
 
     // A supplied archive brings the packages of its repository itself.
     var commit_deps: ?publish_gate.CommitDeps = if (source_archive_path == null) blk: {
@@ -2976,7 +2970,7 @@ fn validatePublishPackage(
             target_ver,
             git_tag,
             is_scoped,
-            if (closure_entry) |entry| entry.closure_section else null,
+            null,
             gitlinks,
             stage_dir,
             arch_path,
@@ -3034,7 +3028,7 @@ fn validatePublishPackage(
             .source = .project,
             .max_bytes = 0,
         }, .file);
-        if (bz_st == null and (closure_entry != null or publish_gate.manifestInvokesZigBuild(&m))) {
+        if (bz_st == null and publish_gate.manifestInvokesZigBuild(&m)) {
             std.debug.print("qpk publish: {s}: manifest runs 'zig build' without '{s}' in --source-archive\n", .{ m.name, bz_rel });
             return error.NotStandalone;
         }
@@ -3214,11 +3208,7 @@ fn validatePublishPackage(
         defer allocator.free(iso_home);
         // A package with neighbours keeps its place in the repository, as in the build of an install.
         const in_place = is_subdir and source_archive_path == null;
-        const iso_rel = if (closure_entry) |entry|
-            try store.lockInstallPath(allocator, entry.kind, m.name)
-        else
-            try allocator.dupe(u8, if (in_place) pkg_rel else "pkg");
-        defer allocator.free(iso_rel);
+        const iso_rel = if (in_place) pkg_rel else "pkg";
         const iso_pkg = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ iso_root, iso_rel });
         defer allocator.free(iso_pkg);
         var iso_parent = try publish_release.openTypedDir(allocator, std.fs.path.dirname(iso_pkg).?, true);
@@ -3235,9 +3225,6 @@ fn validatePublishPackage(
         if (cp_res.status != .exited or cp_res.status.exited != 0) {
             std.debug.print("qpk publish: {s}: failed to stage isolated standalone build copy\n", .{m.name});
             return error.NotStandalone;
-        }
-        if (closure_entry != null) {
-            try publish_release.completeInstallLayout(allocator, io, iso_root, iso_rel, pkg_rel, m.name, tools.EnvLookup.fromEnvironMap(env_map));
         }
         // From the files of the commit, never from the working folder.
         if (in_place) if (commit_deps) |*deps| for (deps.items) |dep| {

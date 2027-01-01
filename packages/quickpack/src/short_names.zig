@@ -16,10 +16,6 @@ pub const Entry = struct {
     kind: manifest.DepKind,
     requires_zig: bool,
     description: []const u8,
-    /// Every path of this repository that a build of the package from source reads.
-    closure_files: []const []const u8 = &.{},
-    /// Section of `packages/quickpack/qpk-paths.tsv` with that list. An install reads it from its own commit.
-    closure_section: ?[]const u8 = null,
     /// For a package with its own signed releases: the versions that the short name stands for.
     /// Without it, the short name stands for the commit that qpk was built from.
     release_range: ?[]const u8 = null,
@@ -29,14 +25,6 @@ pub const Entry = struct {
 /// qpk does not hold that file. `zig build qpk-short-names-scan` compares the two.
 const QUICKSERVE_RANGE = "^0.1.3";
 
-comptime {
-    for (TABLE) |entry| {
-        if ((entry.closure_files.len > 0) != (entry.closure_section != null)) {
-            @compileError("short name '" ++ entry.short_name ++ "': set closure_files and closure_section together");
-        }
-    }
-}
-
 pub const TABLE = [_]Entry{
     .{
         .short_name = "qsrv",
@@ -45,8 +33,6 @@ pub const TABLE = [_]Entry{
         .kind = .lib,
         .requires_zig = true,
         .description = "OpenAI-compatible HTTP model server CLI (`qsrv`)",
-        .closure_files = &manifest.qsrv_files,
-        .closure_section = "qsrv_files",
         .release_range = QUICKSERVE_RANGE,
     },
     .{
@@ -65,8 +51,6 @@ pub const TABLE = [_]Entry{
         .kind = .lib,
         .requires_zig = true,
         .description = "OpenAI-compatible HTTP model server CLI (`qsrv`)",
-        .closure_files = &manifest.qsrv_files,
-        .closure_section = "qsrv_files",
         .release_range = QUICKSERVE_RANGE,
     },
     .{
@@ -76,26 +60,8 @@ pub const TABLE = [_]Entry{
         .kind = .lib,
         .requires_zig = true,
         .description = "Hardware capability profile and matcher CLI (`quickdevice`)",
-        .closure_files = &manifest.quickdevice_files,
-        .closure_section = "quickdevice_files",
     },
 };
-
-/// The first-party package with a closure that `dep` takes from this repository, or null.
-pub fn closureEntryFor(dep: *const manifest.DepSpec) ?*const Entry {
-    if (dep.source != .github) return null;
-    return closureEntryAt(dep.repo orelse return null, dep.subdir orelse return null);
-}
-
-/// The first-party package with a closure in folder `raw_subdir` of the GitHub repository `repo`, or null.
-pub fn closureEntryAt(repo: []const u8, raw_subdir: []const u8) ?*const Entry {
-    if (!std.ascii.eqlIgnoreCase(repo, manifest_schema.QUICKSILVER_GITHUB_SLUG)) return null;
-    const subdir = manifest.normalizeRelativeSubdir(raw_subdir) orelse return null;
-    for (&TABLE) |*entry| {
-        if (entry.closure_section != null and std.mem.eql(u8, entry.subdir, subdir)) return entry;
-    }
-    return null;
-}
 
 /// The list of paths that a commit of this repository has for one package.
 pub const OwnList = struct {
@@ -113,11 +79,6 @@ pub const OwnList = struct {
 /// The one rule for which dependencies take their paths from the fetched commit, or null.
 /// `--name` can rename a backend, so the entrypoint that `backend:<name>` writes decides.
 pub fn ownListFor(dep: *const manifest.DepSpec) ?OwnList {
-    if (closureEntryFor(dep)) |entry| return .{
-        .section = entry.closure_section.?,
-        .compiled = entry.closure_files,
-        .required = (&entry.subdir)[0..1],
-    };
     if (dep.source != .github or dep.kind != .backend or dep.subdir != null) return null;
     if (!std.ascii.eqlIgnoreCase(dep.repo orelse return null, manifest_schema.QUICKSILVER_GITHUB_SLUG)) return null;
     if (dep.entrypoints.count() != 1) return null;
@@ -163,23 +124,15 @@ test "ownListFor" {
         }
         try std.testing.expectEqual(change == .none, ownListFor(&other) != null);
     }
-
-    const closure: manifest.DepSpec = .{
-        .name = @constCast("q"),
-        .repo = @constCast(manifest_schema.QUICKSILVER_GITHUB_SLUG),
-        .subdir = @constCast("packages/quickserve"),
-    };
-    const own = ownListFor(&closure).?;
-    try std.testing.expectEqualStrings("qsrv_files", own.section);
-    try std.testing.expectEqualStrings("packages/quickserve", own.required[0]);
-    try std.testing.expect(own.package == null);
 }
 
 /// The first-party package with its own releases that `dep` takes by version, or null.
 pub fn releasedEntryFor(dep: *const manifest.DepSpec) ?*const Entry {
     if (dep.version == null) return null;
-    const entry = closureEntryFor(dep) orelse return null;
-    return if (entry.release_range != null) entry else null;
+    for (&TABLE) |*entry| {
+        if (entry.release_range != null and isFirstPartyFolder(dep, entry.subdir)) return entry;
+    }
+    return null;
 }
 
 /// The line about a release that `range` leaves out. A newer qpk helps only when the range is the one of
