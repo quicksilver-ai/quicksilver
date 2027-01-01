@@ -849,35 +849,35 @@ fn idct8x8(coeffs: *const [64]i32, out: *[64]u8) void {
 
     // Pass 1: process columns -> workspace (scaled by PASS1_BITS = 2).
     for (0..8) |col| {
-        const i0: i64 = coeffs[0 * 8 + col];
-        const i1: i64 = coeffs[1 * 8 + col];
-        const i2: i64 = coeffs[2 * 8 + col];
-        const i3: i64 = coeffs[3 * 8 + col];
-        const i4: i64 = coeffs[4 * 8 + col];
-        const i5: i64 = coeffs[5 * 8 + col];
-        const i6: i64 = coeffs[6 * 8 + col];
-        const i7: i64 = coeffs[7 * 8 + col];
+        const c0: i64 = coeffs[0 * 8 + col];
+        const c1: i64 = coeffs[1 * 8 + col];
+        const c2: i64 = coeffs[2 * 8 + col];
+        const c3: i64 = coeffs[3 * 8 + col];
+        const c4: i64 = coeffs[4 * 8 + col];
+        const c5: i64 = coeffs[5 * 8 + col];
+        const c6: i64 = coeffs[6 * 8 + col];
+        const c7: i64 = coeffs[7 * 8 + col];
 
-        if (i1 == 0 and i2 == 0 and i3 == 0 and i4 == 0 and i5 == 0 and i6 == 0 and i7 == 0) {
-            const dcval = i0 << 2;
+        if (c1 == 0 and c2 == 0 and c3 == 0 and c4 == 0 and c5 == 0 and c6 == 0 and c7 == 0) {
+            const dcval = c0 << 2;
             for (0..8) |row| ws[row * 8 + col] = dcval;
             continue;
         }
 
-        const z1_e = (i2 + i6) * FIX_0_541196100;
-        const tmp2_e = z1_e + i6 * (-FIX_1_847759065);
-        const tmp3_e = z1_e + i2 * FIX_0_765366865;
-        const tmp0_e = (i0 + i4) << 13;
-        const tmp1_e = (i0 - i4) << 13;
+        const z1_e = (c2 + c6) * FIX_0_541196100;
+        const tmp2_e = z1_e + c6 * (-FIX_1_847759065);
+        const tmp3_e = z1_e + c2 * FIX_0_765366865;
+        const tmp0_e = (c0 + c4) << 13;
+        const tmp1_e = (c0 - c4) << 13;
         const tmp10 = tmp0_e + tmp3_e;
         const tmp13 = tmp0_e - tmp3_e;
         const tmp11 = tmp1_e + tmp2_e;
         const tmp12 = tmp1_e - tmp2_e;
 
-        var tmp0 = i7;
-        var tmp1 = i5;
-        var tmp2 = i3;
-        var tmp3 = i1;
+        var tmp0 = c7;
+        var tmp1 = c5;
+        var tmp2 = c3;
+        var tmp3 = c1;
         var z1 = tmp0 + tmp3;
         var z2 = tmp1 + tmp2;
         var z3 = tmp0 + tmp2;
@@ -2040,6 +2040,11 @@ test "media: B1-B4 security fixes, S2 16-bit gray refusal, and negative format r
     );
 }
 
+// Reproducible Pillow 13.0.0 (libjpeg-turbo) 17x17 sharp-edge parity fixtures.
+// Regenerate with Python + Pillow (PIL.features.check_feature("libjpeg_turbo") == True):
+//   im = Image.new("RGB", (17, 17)) # red [x<6,y<7], green [x>=11,y<9], blue [(x+y)%5==0], gradient elsewhere
+//   # PNG: RGBA with alpha=(x*13+y*7)%256; JPEG: subsampling=0 (4:4:4), 1 (4:2:2), 2 (4:2:0), mode="L" (gray), quality=90
+//   rgb = Image.open(io.BytesIO(enc)).convert("RGB").tobytes()
 const PILLOW_PNG_17X17_B64 =
     "iVBORw0KGgoAAAANSUhEUgAAABEAAAARCAYAAAA7bUf6AAAB1ElEQVR4nJ2TQUjbYBiGv9Vsr2yLoVMQBIOwMdzBDRn0IC1IhZbRntZL7MDLcokXdzCjtjDYDq1QdhoYBoVeVIpQmDCFgvSgDqTCZM7LxmAS0IsoBARhQxmpbZpPbcEdXvj/l5eH/A/kxr7cT0QkXsyk6RElghMjtCj+fRe8tLPjISJcGa/oxAgtIrH58uodEYSWEALmH8xB+6XV7v8BWerMI3444QCvDVnvzCNyprsAzSFNnfilFPMy7Xl9fQi5xVqvkOibbf6cntGnkAjV0FYG8mCmcbfFbqnQBhdA1Eps/c3lt5CC72vjc8BSeQzx4CdX1wIiFVOg2AcGWC8qiMSWWXfzTRkzsR/Ol9oJFO+JglxMwVI/QnKNv+eew6+uMMB07gky6m/WBXJ3sa16IJh6ngHMbBQD+iobG9lHSOh7rItmb2FNbxftc8MJAVYyBDm9wcbzyfvQ0gese5EkfE53OPcGRBuGZHzlYrVexA2LdePaH8wZXfZZrPfnYpUhUGGHi1W6ESmcsG5KOcZMoYd1j5VvEGRlCFbpJxcb9sJfOuViw0fIlPrqXdVFILyJ7dIIBLOyC8nlxfTdwUClDeS93RDrO0Ki8pD9R1HfF6xVnlW7f7INgo3D1CBdAAAAAElFTkSuQmCC";
 const PILLOW_PNG_17X17_RGB_B64 =
@@ -2159,7 +2164,7 @@ test "media: broken-file truncation and fixed-seed PRNG mutation resilience (bud
                 const idx = rng.uintLessThan(usize, mutated.len);
                 const mode = rng.uintLessThan(u8, 3);
                 mutated[idx] = switch (mode) {
-                    0 => mutated[idx] ^ (@as(u8, 1) << rng.uintLessThan(u3, 8)),
+                    0 => mutated[idx] ^ (@as(u8, 1) << rng.int(u3)),
                     1 => 0xFF,
                     else => rng.int(u8),
                 };

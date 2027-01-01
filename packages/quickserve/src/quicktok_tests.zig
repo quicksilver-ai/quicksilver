@@ -5606,7 +5606,7 @@ const VisionCapturedMedia = struct {
     width: u32,
     height: u32,
     hash: u64,
-    rgb: []u8,
+    rgb: []const u8,
 };
 
 const VisionMockState = struct {
@@ -5623,7 +5623,7 @@ const VisionMockState = struct {
         defer self.mu.unlock(self.io);
         if (self.captured_prompt.len > 0) self.gpa.free(self.captured_prompt);
         self.captured_prompt = &.{};
-        for (self.captured_media.items) |m| self.gpa.free(m.rgb);
+        for (self.captured_media.items) |m| if (m.rgb.len > 0) self.gpa.free(m.rgb);
         self.captured_media.clearRetainingCapacity();
         self.captured_cache = .{};
     }
@@ -5659,7 +5659,7 @@ fn visionSubmit(raw: *anyopaque, id: u64, req: *const qe.Request, sink: qe.Sink)
     st.mu.lockUncancelable(st.io);
     if (st.captured_prompt.len > 0) st.gpa.free(st.captured_prompt);
     st.captured_prompt = st.gpa.dupe(u32, qe.items(u32, req.prompt)) catch &.{};
-    for (st.captured_media.items) |m| st.gpa.free(m.rgb);
+    for (st.captured_media.items) |m| if (m.rgb.len > 0) st.gpa.free(m.rgb);
     st.captured_media.clearRetainingCapacity();
     for (qe.items(qe.Media, req.media)) |m| {
         const rgb_copy = st.gpa.dupe(u8, qe.items(u8, m.data)) catch &.{};
@@ -5774,7 +5774,7 @@ test "quickserve+quicktok: #2415 vision host pipeline e2e (PNG+JPEG decode, medi
     g_vision_state = &st;
     defer g_vision_state = null;
 
-    var quiet_sink = qs.diag.Sink.initDisabled();
+    var quiet_sink = qs.diag.LogSink.discard();
 
     {
         var host = try qs.EngineHost.open(gpa, &vision_engine_table, .{

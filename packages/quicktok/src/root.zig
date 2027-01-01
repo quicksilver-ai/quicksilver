@@ -2790,7 +2790,7 @@ pub const Template = struct {
         diag.clear();
 
         // Mandatory D10 normalization (idempotent on already-normalized JSON).
-        var normalized = try normalizeChatRequestWithOptionsAlloc(allocator, raw_or_normalized_json, .{
+        const normalized = try normalizeChatRequestWithOptionsAlloc(allocator, raw_or_normalized_json, .{
             .allow_images = options.allow_images,
         });
         defer allocator.free(normalized.json);

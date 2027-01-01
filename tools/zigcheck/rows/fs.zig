@@ -28,6 +28,7 @@ pub const ALLOWED_STD_PATHS = [_]root.StdPathEntry{
     .{ .path = "atomic", .kind = .subtree },
     .{ .path = "base64", .kind = .subtree },
     .{ .path = "builtin", .kind = .subtree },
+    .{ .path = "compress.flate", .kind = .subtree },
     .{ .path = "crypto.hash", .kind = .subtree },
     .{ .path = "enums", .kind = .subtree },
     .{ .path = "fmt", .kind = .subtree },
