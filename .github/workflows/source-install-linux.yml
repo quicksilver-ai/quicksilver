@@ -1,9 +1,6 @@
 name: Install qsrv from source (Linux)
 
-# GitHub offers workflow_dispatch only for a workflow that it knows. The push to this branch makes it known.
 on:
-  push:
-    branches: [ci/linux-source-build]
   workflow_dispatch:
     inputs:
       qpk_ref:
@@ -50,7 +47,13 @@ jobs:
       - name: Install from source in an empty home folder
         env:
           PACKAGES: ${{ matrix.packages }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           args=(--zig "$RUNNER_TEMP/zig-x86_64-linux-0.17.1/zig")
-          if [ "$PACKAGES" = branch ]; then args+=(--qpk-source qpk-source --packages packages-source); fi
+          if [ "$PACKAGES" = branch ]; then
+            args+=(--qpk-source qpk-source --packages packages-source)
+          else
+            version=$(gh release list -R "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '[.[].tagName | select(startswith("qpk-v"))][0] | ltrimstr("qpk-v")')
+            args+=(--qpk-version "$version")
+          fi
           python3 scripts/test-qpk-source-install.py "${args[@]}"

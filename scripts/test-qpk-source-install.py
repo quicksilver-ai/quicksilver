@@ -5,8 +5,8 @@
 With an empty home folder: qpk init, qpk add --no-install qsrv, qpk lock --from-source, qpk install with each
 `qpk approve` that it names, qpk verify. A second empty home folder repeats the install from the same lock.
 
-  test-qpk-source-install.py --zig ZIG
-      the public qpk and the public releases
+  test-qpk-source-install.py --zig ZIG --qpk-version X.Y.Z
+      the public qpk and the public releases. Set GH_TOKEN where many users share one address.
   test-qpk-source-install.py --zig ZIG --qpk-source DIR --packages DIR
       a qpk built from one checkout, and the packages of another one as releases on this machine, signed by a
       test key that only this qpk trusts. Packages of other repositories still come from GitHub.
@@ -174,14 +174,15 @@ def local_releases(work, zig, qpk_source, packages):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--zig", required=True, type=os.path.abspath)
+    parser.add_argument("--qpk-version")
     parser.add_argument("--qpk-source", type=os.path.abspath)
     parser.add_argument("--packages", type=os.path.abspath)
     args = parser.parse_args()
-    if bool(args.qpk_source) != bool(args.packages):
-        parser.error("--qpk-source and --packages go together")
+    if bool(args.qpk_source) != bool(args.packages) or bool(args.packages) == bool(args.qpk_version):
+        parser.error("give --qpk-version, or --qpk-source and --packages")
 
     work = Path(tempfile.mkdtemp(prefix="qpk-source-install."))
-    path, env = (), {}
+    path, env = (), {"GH_TOKEN": os.environ.get("GH_TOKEN", "")}
     if args.packages:
         folder, env = local_releases(work, args.zig, args.qpk_source, args.packages)
         path = (folder,)
@@ -193,7 +194,10 @@ def main():
         connect = "timeout 20 /bin/bash -c 'exec 3<>/dev/tcp/1.1.1.1/443'"
         open_rc, closed_rc = user.run(connect)[0], user.run(f"{NO_NETWORK} {connect}")[0]
         ok = record(f"{name}: no network where Zig runs, but outside", open_rc == 0 and closed_rc != 0, f"exit {closed_rc} and {open_rc}") and ok
-        return user, (args.packages or user.check(f"curl -fsSL {INSTALLER} | sh")) and ok and user.check("qpk --version")
+        # GitHub answers only a few requests without a login from one address, and runners share theirs. The second
+        # line is what the installer then tells the user.
+        install = f"curl -fsSL {INSTALLER} | sh || curl -fsSL {INSTALLER} | sh -s -- --version {args.qpk_version}"
+        return user, (args.packages or user.check(install)) and ok and user.check("qpk --version")
 
     first, ok = new_user("first")
     if ok and all(first.check(c) for c in ("qpk init", "qpk add --no-install qsrv", "qpk lock --from-source")):
