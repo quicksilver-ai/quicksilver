@@ -1383,20 +1383,7 @@ pub fn validateStandaloneArchiveCollectRefs(
     try validateArchiveDirRecursive(allocator, archive_root_fd, archive_root_fd, "", pkg_name, referenced_paths, null);
 }
 
-/// The same path check for a source archive at `tree_rel` of a project, as an install lays it out:
-/// a path may leave the archive, but not the project, and must exist.
-pub fn validateInstalledTree(
-    allocator: Allocator,
-    project_fd: fsopen.Fd,
-    tree_rel: []const u8,
-    pkg_name: []const u8,
-) !void {
-    var tree = try fsopen.openDir(allocator, project_fd, tree_rel, .{ .source = .walk, .max_bytes = 0 });
-    defer tree.close();
-    try validateArchiveDirRecursive(allocator, project_fd, tree.fd, tree_rel, pkg_name, null, null);
-}
-
-pub fn requireRootLicense(allocator: Allocator, archive_root_fd: fsopen.Fd, pkg_name: []const u8) !void {
+fn requireRootLicense(allocator: Allocator, archive_root_fd: fsopen.Fd, pkg_name: []const u8) !void {
     const lic_names = [_][]const u8{ "LICENSE", "LICENSE.md", "LICENSE.txt" };
     var has_license = false;
     for (lic_names) |ln| {
@@ -1414,35 +1401,20 @@ pub fn requireRootLicense(allocator: Allocator, archive_root_fd: fsopen.Fd, pkg_
     }
 }
 
-test "error-path: validateInstalledTree, requireRootLicense" {
+test "error-path: requireRootLicense" {
     const qsgate = @import("qsgate");
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "libs/demo/packages/demo");
-    try tmp.dir.createDirPath(io, "libs/outside");
+    try tmp.dir.createDirPath(io, "libs/demo");
     try tmp.dir.writeFile(io, .{ .sub_path = "libs/demo/LICENSE", .data = "Apache-2.0\n" });
     const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     var project = try fsopen.openDir(std.testing.allocator, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
     defer project.close();
 
-    for ([_]struct { []const u8, bool }{
-        .{ "../../../outside", true },
-        .{ "../../../absent", false },
-        .{ "../../../../../elsewhere", false },
-    }) |case| {
-        const text = try std.fmt.allocPrint(std.testing.allocator, "const p = \"{s}\";\n", .{case[0]});
-        defer std.testing.allocator.free(text);
-        try tmp.dir.writeFile(io, .{ .sub_path = "libs/demo/packages/demo/build.zig", .data = text });
-        const got = validateInstalledTree(std.testing.allocator, project.fd, "libs/demo", "demo");
-        if (case[1]) try got else try std.testing.expectError(error.NotStandalone, got);
-    }
-
-    try tmp.dir.writeFile(io, .{ .sub_path = "libs/demo/packages/demo/build.zig", .data = "const p = \"../../../outside\";\n" });
     const runs = try qsgate.run(struct {
         fn body(a: Allocator, fd: fsopen.Fd) !void {
-            try validateInstalledTree(a, fd, "libs/demo", "demo");
             var tree = try fsopen.openDir(a, fd, "libs/demo", .{ .source = .walk, .max_bytes = 0 });
             defer tree.close();
             try requireRootLicense(a, tree.fd, "demo");
