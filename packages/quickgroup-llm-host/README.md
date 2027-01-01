@@ -1,0 +1,28 @@
+# quickgroup-llm-host
+
+This package holds the Zig code that runs the kernels of the group [llm](../groups/llm/README.md): the most likely token, the results of several experts, the recurrent state and the pages of the cache.
+
+The code is apart from the kernels because it needs the [catalog](../quickgroup-catalog/README.md), and the catalog needs the kernels.
+
+## When to use it
+
+Most programs use [quickllm](../quickllm/README.md), which calls this package. To call one operation directly, import the module `quickgroup_llm_host`.
+
+## Files
+
+| File | What it does |
+| --- | --- |
+| [src/llm.zig](src/llm.zig) | The fused operations of a model step, for example `greedyArgmax`. |
+| [src/kv.zig](src/kv.zig) | The operations on cache pages. Only `quickllm.kv_pool.KvPool` calls them. |
+
+## Install with qpk
+
+`qpk` does not install this package on its own: it is an internal part of this repository. Use a copy of the repository.
+
+## Limits
+
+On CUDA and AMD, the operations return `UnsupportedOperation`. `fusedGateUp` has a CUDA kernel, [src/fused_gate_up.cu](src/fused_gate_up.cu), but it cannot run yet. See [quickcuda](../backends/quickcuda/README.md).
+
+## Test
+
+Run `zig build quickgroup-llm-host-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test` runs the operations.

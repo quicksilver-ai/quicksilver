@@ -84,6 +84,7 @@ pub const rows = [_]Row{
             "src/root.zig",
             "src/ext/",
             "packages/groups/llm/",
+            "packages/quickgroup-llm-host/",
             "src/pool.zig",
             "src/arena.zig",
             "packages/quickmlx/",

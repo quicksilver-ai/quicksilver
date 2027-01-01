@@ -26,7 +26,7 @@ tar -C "$ROOT" \
   --exclude='zig-out' \
   --exclude='.git' \
   --exclude='.quickpack' \
-  -cf - build.zig build.zig.zon LICENSE README.md THIRD-PARTY-MLX.txt docs/ENVIRONMENT.md include scripts tools src packages recipes tests | tar -xf - -C "$WORK"
+  -cf - build.zig build.zig.zon LICENSE README.md THIRD-PARTY-MLX.txt docs/ENVIRONMENT.md include scripts tools src packages tests | tar -xf - -C "$WORK"
 
 # Create the quicktok adapter sentinel files and verified lock stamp so
 # `createMlxServeTextModule` does not call `b.graph.poisonCache()`; this exercises
@@ -115,9 +115,9 @@ fi
 echo "PASS T3: in-place kernel file edit preserved configure cache hit"
 
 # ── T4: Root build.zig recipes/ add & delete (existing + new backend subdir) ─
-printf 'recipe:\n  schema: 2\n' > "$WORK/recipes/metal/probe_1591.yaml"
-mkdir -p "$WORK/recipes/hip"
-printf 'recipe:\n  schema: 2\n' > "$WORK/recipes/hip/probe_1591_hip.yaml"
+printf 'recipe:\n  schema: 2\n' > "$WORK/packages/quickserve/recipes/metal/probe_1591.yaml"
+mkdir -p "$WORK/packages/quickserve/recipes/hip"
+printf 'recipe:\n  schema: 2\n' > "$WORK/packages/quickserve/recipes/hip/probe_1591_hip.yaml"
 
 zig build --print-configuration -Dprecompile-metal=false > "$TMP_REAL/cfg_recipes_add.zon"
 if ! grep -Fq "recipes/metal/probe_1591.yaml" "$TMP_REAL/cfg_recipes_add.zon"; then
@@ -129,7 +129,7 @@ if ! grep -Fq "recipes/hip/probe_1591_hip.yaml" "$TMP_REAL/cfg_recipes_add.zon";
   exit 1
 fi
 
-rm -rf "$WORK/recipes/metal/probe_1591.yaml" "$WORK/recipes/hip"
+rm -rf "$WORK/packages/quickserve/recipes/metal/probe_1591.yaml" "$WORK/packages/quickserve/recipes/hip"
 zig build --print-configuration -Dprecompile-metal=false > "$TMP_REAL/cfg_recipes_del.zon"
 if grep -Fq "probe_1591" "$TMP_REAL/cfg_recipes_del.zon"; then
   echo "FAIL T4: root build.zig retained deleted recipes in cached configuration" >&2
@@ -149,9 +149,9 @@ case "$cfg_qs0" in
     ;;
 esac
 
-printf 'recipe:\n  schema: 2\n' > "$WORK/recipes/metal/probe_1591_qs.yaml"
-mkdir -p "$WORK/recipes/hip"
-printf 'recipe:\n  schema: 2\n' > "$WORK/recipes/hip/probe_1591_qs_hip.yaml"
+printf 'recipe:\n  schema: 2\n' > "$WORK/packages/quickserve/recipes/metal/probe_1591_qs.yaml"
+mkdir -p "$WORK/packages/quickserve/recipes/hip"
+printf 'recipe:\n  schema: 2\n' > "$WORK/packages/quickserve/recipes/hip/probe_1591_qs_hip.yaml"
 
 zig build "$checkout_adapter" --print-configuration > "$TMP_REAL/cfg_qs_add.zon"
 if ! grep -Fq "recipes/metal/probe_1591_qs.yaml" "$TMP_REAL/cfg_qs_add.zon"; then
@@ -163,7 +163,7 @@ if ! grep -Fq "recipes/hip/probe_1591_qs_hip.yaml" "$TMP_REAL/cfg_qs_add.zon"; t
   exit 1
 fi
 
-rm -rf "$WORK/recipes/metal/probe_1591_qs.yaml" "$WORK/recipes/hip"
+rm -rf "$WORK/packages/quickserve/recipes/metal/probe_1591_qs.yaml" "$WORK/packages/quickserve/recipes/hip"
 zig build "$checkout_adapter" --print-configuration > "$TMP_REAL/cfg_qs_del.zon"
 if grep -Fq "probe_1591_qs" "$TMP_REAL/cfg_qs_del.zon"; then
   echo "FAIL T5: quickserve build.zig retained deleted recipes in cached configuration" >&2

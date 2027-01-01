@@ -16,7 +16,7 @@ If you want to convert a whole model, use [quickquant](../quickquant/README.md).
 
 ## Example
 
-quickformats has no `build.zig.zon`, so depend on the whole repository. The [package overview](../README.md#use-a-package-that-has-no-buildzigzon) shows how. The module name is `quickformats`.
+Add quickformats to your build as the [package overview](../README.md#use-a-package-from-your-project) shows. The module name is `quickformats`.
 
 ```zig
 const std = @import("std");

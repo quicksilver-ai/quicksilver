@@ -39,7 +39,6 @@ pub const node_w8a16_b256f_scale_fold = graphs.node_w8a16_b256f_scale_fold;
 pub const node_nax_store_bf16 = graphs.node_nax_store_bf16;
 pub const node_nax_residual_add_store_bf16 = graphs.node_nax_residual_add_store_bf16;
 pub const node_nax_bias_add_store_bf16 = graphs.node_nax_bias_add_store_bf16;
-pub const dispatch = @import("dispatch.zig");
 
 pub const NAX_INT8_SINGLE_GRAPHS = [_]fusion.tree.Graph{
     graphs.graph_nax_gemm_i8_b256f_bf16,
@@ -236,5 +235,4 @@ test "quickgroup-nax-int8: .tile_2d .act source_loader and MatmulCore weight_val
 
 test {
     _ = graphs;
-    _ = dispatch;
 }

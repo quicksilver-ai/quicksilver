@@ -4,6 +4,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const catalog = @import("quickgroup_catalog");
+const nax_bf16_host = @import("quickgroup_nax_bf16_host");
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
 const checkOptionalNaxSection = common.checkOptionalNaxSection;
@@ -134,8 +135,8 @@ test "nax_bf16: swappable epilogues (residual, bias, silu) across dense NT and M
         const op_y_bias_det = try case.output("y_bias_det", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
 
         const params: nax_bf16.NaxBf16GemmParams = .{ .m_dim = sh.m, .n_dim = sh.n, .k_dim = sh.k };
-        const plan_res = try nax_bf16.dispatch.planDispatch(.matmul_bm64, .dense_bf16_nt, .residual_add, sh.m, sh.n, sh.k);
-        const plan_bias = try nax_bf16.dispatch.planDispatch(.matmul_bm64, .dense_bf16_nt, .bias_add, sh.m, sh.n, sh.k);
+        const plan_res = try nax_bf16_host.planDispatch(.matmul_bm64, .dense_bf16_nt, .residual_add, sh.m, sh.n, sh.k);
+        const plan_bias = try nax_bf16_host.planDispatch(.matmul_bm64, .dense_bf16_nt, .bias_add, sh.m, sh.n, sh.k);
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
@@ -259,8 +260,8 @@ test "nax_bf16: swappable epilogues (residual, bias, silu) across dense NT and M
         const op_y_silu_det = try case.output("y_silu_det", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
 
         const params: nax_bf16.NaxBf16GemmParams = .{ .m_dim = sh.m, .n_dim = sh.n, .k_dim = sh.k };
-        const plan_res = try nax_bf16.dispatch.planDispatch(.matmul_bm64, .mlx_q4_g64, .residual_add, sh.m, sh.n, sh.k);
-        const plan_silu = try nax_bf16.dispatch.planDispatch(.matmul_bm64, .mlx_q4_g64, .silu, sh.m, sh.n, sh.k);
+        const plan_res = try nax_bf16_host.planDispatch(.matmul_bm64, .mlx_q4_g64, .residual_add, sh.m, sh.n, sh.k);
+        const plan_silu = try nax_bf16_host.planDispatch(.matmul_bm64, .mlx_q4_g64, .silu, sh.m, sh.n, sh.k);
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
@@ -552,8 +553,8 @@ test "nax_bf16: narrow BM=16 in-TG Split-K decode core GPU parity across M=1,5,1
         const op_y_silu2 = try case.output("y_silu2", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
 
         const p: nax_bf16.NaxBf16GemmParams = .{ .m_dim = sh.m, .n_dim = sh.n, .k_dim = sh.k };
-        const plan_res = try nax_bf16.dispatch.planDispatch(.narrow_bm16, .dense_bf16_nt, .residual_add, sh.m, sh.n, sh.k);
-        const plan_silu = try nax_bf16.dispatch.planDispatch(.narrow_bm16, .mlx_q4_g64, .silu, sh.m, sh.n, sh.k);
+        const plan_res = try nax_bf16_host.planDispatch(.narrow_bm16, .dense_bf16_nt, .residual_add, sh.m, sh.n, sh.k);
+        const plan_silu = try nax_bf16_host.planDispatch(.narrow_bm16, .mlx_q4_g64, .silu, sh.m, sh.n, sh.k);
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
@@ -645,7 +646,7 @@ test "nax_bf16: narrow BM=16 in-TG Split-K decode core GPU parity across M=1,5,1
         });
         const op_y = try case.output("y", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
         const p: nax_bf16.NaxBf16GemmParams = .{ .m_dim = sh.m, .n_dim = sh.n, .k_dim = sh.k };
-        const plan_res = try nax_bf16.dispatch.planDispatch(.narrow_bm16, .dense_bf16_nt, .residual_add, sh.m, sh.n, sh.k);
+        const plan_res = try nax_bf16_host.planDispatch(.narrow_bm16, .dense_bf16_nt, .residual_add, sh.m, sh.n, sh.k);
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try enc.bindPipeline(tt, pso_nt_res);
@@ -673,7 +674,7 @@ test "nax_bf16: narrow BM=16 in-TG Split-K decode core GPU parity across M=1,5,1
 test "nax_bf16: typed runtime dispatch and live Metal PSO occupancy-floor gate across all 6 graphs" {
     const nax_bf16 = @import("quickgroup_nax_bf16");
     const fusion_gen = @import("qs_fusion_generated");
-    const disp = nax_bf16.dispatch;
+    const disp = nax_bf16_host;
 
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
@@ -1002,8 +1003,7 @@ test "nax_bf16: typed runtime dispatch and live Metal PSO occupancy-floor gate a
 }
 
 test "gpu: #922 PR 4 NaxBf16SiluStore interior tile on unaligned shape matches edge tile and MLX bf16 silu bit-for-bit" {
-    const nax_bf16 = @import("quickgroup_nax_bf16");
-    const disp = nax_bf16.dispatch;
+    const disp = nax_bf16_host;
 
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();

@@ -49,7 +49,7 @@ Use this skill when working on `packages/backends/*`, `src/backend/*`, or `packa
 In `packages/backends/<name>/quickpack.yaml`:
 - Set `package.kind: backend`. Do not set `package.header`: it is a path inside the package, and the backend header is `include/quicksilver_backend.h` at the repository root. Pass it to `qpk inspect` with `--header`.
 - Declare `entrypoints:` using `{ext}` and `symbol: qs_backend_plugin_init_v3`.
-- Update `scripts/qpk-paths.tsv` via `zig build qpk-paths-gen -Dtarget=aarch64-macos -Dprecompile-metal=true -Doptimize=ReleaseFast` whenever adding files to a backend's build closure.
+- Update `packages/quickpack/qpk-paths.tsv` via `zig build qpk-paths-gen -Dtarget=aarch64-macos -Dprecompile-metal=true -Doptimize=ReleaseFast` whenever adding files to a backend's build closure.
 
 ```sh
 # Cross-platform compile & ABI checks

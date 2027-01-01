@@ -2435,7 +2435,7 @@ test "quickpack.license: SPDX detection, fail-closed GPL/AGPL/mixed-header/missi
     });
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "pkgs/mixed_gpl/src/infected.c",
-        .data = "// SPDX-License-Identifier: GPL-3.0-only\nint secret_gpl(void) { return 1; }\n",
+        .data = "// " ++ license.MARKER_ASCII ++ " GPL-3.0-only\nint secret_gpl(void) { return 1; }\n",
     });
 
     // 6. Missing-license code package
@@ -2661,7 +2661,7 @@ test "quickpack.license: post-adapter tree check (shim + synthesized manifest), 
     defer alloc.free(root);
 
     // 1. Clean CMake upstream with no license metadata of its own: only the copied shim
-    //    carries `SPDX-License-Identifier: Apache-2.0` post-adapter.
+    //    carries an Apache-2.0 header post-adapter.
     try tmp.dir.createDirPath(std.testing.io, "pkgs/adapted_apache");
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "pkgs/adapted_apache/CMakeLists.txt",
@@ -2671,7 +2671,7 @@ test "quickpack.license: post-adapter tree check (shim + synthesized manifest), 
     try tmp.dir.createDirPath(std.testing.io, "shims");
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "shims/apache_shim.c",
-        .data = "// SPDX-License-Identifier: Apache-2.0\nint qs_shim_apache(void) { return 0; }\n",
+        .data = "// " ++ license.MARKER_ASCII ++ " Apache-2.0\nint qs_shim_apache(void) { return 0; }\n",
     });
 
     // 2. Clean MIT CMake upstream paired with a shim carrying a denied GPL SPDX header.
@@ -2687,7 +2687,7 @@ test "quickpack.license: post-adapter tree check (shim + synthesized manifest), 
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/shim_gpl/a.cpp", .data = "int shim_gpl_entry() { return 0; }\n" });
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "shims/gpl_shim.c",
-        .data = "// SPDX-License-Identifier: GPL-3.0-only\nint qs_shim_gpl(void) { return 0; }\n",
+        .data = "// " ++ license.MARKER_ASCII ++ " GPL-3.0-only\nint qs_shim_gpl(void) { return 0; }\n",
     });
 
     // 3. Upstream with no license metadata at all -> synthesized `.quickpack-adapted.yaml` cannot
@@ -3483,19 +3483,11 @@ test "quickpack.patcher: fail-closed rejection of path traversal, hostile shell 
     });
     entry_curl.deinit(alloc);
 
-    // (c) Hostile `.patch` file injecting `SPDX-License-Identifier: GPL-3.0-only` into an MIT repo is BLOCKED!
+    // (c) Hostile `.patch` file injecting a GPL-3.0-only header into an MIT repo is BLOCKED!
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "patches/gpl_inject.patch",
-        .data =
-        \\--- a/src/kernel.c
-        \\+++ b/src/kernel.c
-        \\@@ -1,3 +1,4 @@
-        \\+// SPDX-License-Identifier: GPL-3.0-only
-        \\ int k(void) {
-        \\     return 1;
-        \\ }
-        \\
-        ,
+        .data = "--- a/src/kernel.c\n+++ b/src/kernel.c\n@@ -1,3 +1,4 @@\n" ++
+            "+// " ++ license.MARKER_ASCII ++ " GPL-3.0-only\n int k(void) {\n     return 1;\n }\n",
     });
     const gpl_patch_path = try std.fmt.allocPrint(alloc, "{s}/patches/gpl_inject.patch", .{root});
     defer alloc.free(gpl_patch_path);
@@ -6699,7 +6691,7 @@ test "#787 PR 2b: backend:cuda shorthand populates files and entrypoints and roo
         try std.testing.expectEqualStrings("zig-out/lib/libquickcuda.dylib", built_rel);
     } else return error.TestUnexpectedResult;
 
-    // 2. All 4 backend file subsets from single-owner `scripts/qpk-paths.tsv` include `build.zig`
+    // 2. All 4 backend file subsets from single-owner `packages/quickpack/qpk-paths.tsv` include `build.zig`
     //    and their own `packages/backends/quick<x>`, exclude `packages/quickpack`, and exclude
     //    other backends' plugin directories.
     const backend_catalog = @import("backend_catalog");
@@ -7315,7 +7307,7 @@ test "#437 + #273: license SPDX scan fails closed when directory nesting exceeds
     defer alloc.free(gpl_rel);
     try tmp.dir.writeFile(io, .{
         .sub_path = gpl_rel,
-        .data = "// SPDX-License-Identifier: GPL-3.0-only\nint f(void) { return 0; }\n",
+        .data = "// " ++ license.MARKER_ASCII ++ " GPL-3.0-only\nint f(void) { return 0; }\n",
     });
 
     const deep_dir_path = try std.fmt.allocPrint(alloc, "{s}/deep_pkg", .{root});
@@ -7346,7 +7338,7 @@ test "#437 + #273: license SPDX scan fails closed when directory nesting exceeds
     defer alloc.free(ok_rel);
     try tmp.dir.writeFile(io, .{
         .sub_path = ok_rel,
-        .data = "// SPDX-License-Identifier: MIT\nint ok(void) { return 1; }\n",
+        .data = "// " ++ license.MARKER_ASCII ++ " MIT\nint ok(void) { return 1; }\n",
     });
     const ok_dir_path = try std.fmt.allocPrint(alloc, "{s}/ok_pkg", .{root});
     defer alloc.free(ok_dir_path);
@@ -7365,7 +7357,7 @@ test "#437 + #273: license SPDX scan fails closed when directory nesting exceeds
         });
         try tmp.dir.writeFile(io, .{
             .sub_path = "unreadable_pkg/secret.c",
-            .data = "// SPDX-License-Identifier: GPL-3.0-only\nint s(void) { return 0; }\n",
+            .data = "// " ++ license.MARKER_ASCII ++ " GPL-3.0-only\nint s(void) { return 0; }\n",
         });
         const secret_z = try std.fmt.allocPrintSentinel(alloc, "{s}/unreadable_pkg/secret.c", .{root}, 0);
         defer alloc.free(secret_z);
@@ -10811,6 +10803,7 @@ test {
     _ = @import("tree_walk.zig");
     _ = @import("one_tree.zig");
     _ = @import("publish_gate.zig");
+    _ = @import("publish_odb.zig");
     _ = @import("security_policy.zig");
 }
 
@@ -10947,7 +10940,8 @@ test "license-gate (#273): fault-injecting reader fails at open, first chunk, an
             .scan_buf = scan_buf,
         };
         var r: FaultReader = .{
-            .data = "// SPDX-License-Identifier: MIT\n// SPDX-License-Identifier: MIT\n// SPDX-License-Identifier: MIT\n// SPDX-License-Identifier: MIT\n",
+            .data = "// " ++ license.MARKER_ASCII ++ " MIT\n// " ++ license.MARKER_ASCII ++ " MIT\n" ++
+                "// " ++ license.MARKER_ASCII ++ " MIT\n// " ++ license.MARKER_ASCII ++ " MIT\n",
             .fail_on_call = 1,
         };
         const out = try license.coverRegularFileWithReader(&ctx, .{
@@ -11023,7 +11017,7 @@ test "license-gate (#273): single-pass ASCII, UTF-16LE, UTF-16BE chunk-boundary 
 
     // 1. UTF-16BE marker whose leading 0x00 sits at offset 63 (`safe_end - 1`) and 'S' at 64 (`safe_end`).
     try payload.appendNTimes(alloc, 'Z', 63);
-    const u16be_line = "SPDX-License-Identifier: AGPL-3.0-only\n";
+    const u16be_line = license.MARKER_ASCII ++ " AGPL-3.0-only\n";
     for (u16be_line) |ch| {
         try payload.append(alloc, 0);
         try payload.append(alloc, ch);
@@ -11031,11 +11025,11 @@ test "license-gate (#273): single-pass ASCII, UTF-16LE, UTF-16BE chunk-boundary 
 
     // 2. ASCII marker straddling a later slide boundary (offset 190..228, crossing slide at 64 + 2*63 = 190).
     try payload.appendNTimes(alloc, 'X', 49);
-    try payload.appendSlice(alloc, "SPDX-License-Identifier: GPL-3.0-only\n");
+    try payload.appendSlice(alloc, license.MARKER_ASCII ++ " GPL-3.0-only\n");
 
     // 3. UTF-16LE marker straddling another slide boundary.
     try payload.appendNTimes(alloc, 'Y', 41);
-    const u16le_line = "SPDX-License-Identifier: LGPL-3.0-only\n";
+    const u16le_line = license.MARKER_ASCII ++ " LGPL-3.0-only\n";
     for (u16le_line) |ch| {
         try payload.append(alloc, ch);
         try payload.append(alloc, 0);
@@ -11061,12 +11055,12 @@ test "license-gate (#273): single-pass ASCII, UTF-16LE, UTF-16BE chunk-boundary 
     {
         var empty_payload: std.ArrayListUnmanaged(u8) = .empty;
         defer empty_payload.deinit(alloc);
-        try empty_payload.appendSlice(alloc, "// SPDX-License-Identifier:\n");
-        for ("SPDX-License-Identifier:\r\n") |ch| {
+        try empty_payload.appendSlice(alloc, "// " ++ license.MARKER_ASCII ++ "\n");
+        for (license.MARKER_ASCII ++ "\r\n") |ch| {
             try empty_payload.append(alloc, ch);
             try empty_payload.append(alloc, 0);
         }
-        for ("SPDX-License-Identifier:\n") |ch| {
+        for (license.MARKER_ASCII ++ "\n") |ch| {
             try empty_payload.append(alloc, 0);
             try empty_payload.append(alloc, ch);
         }
@@ -11086,7 +11080,7 @@ test "license-gate (#273): single-pass ASCII, UTF-16LE, UTF-16BE chunk-boundary 
     // 6. Identifier line > 4096 bytes without newline MUST fail with SpdxLineTooLong!
     var overlong: std.ArrayListUnmanaged(u8) = .empty;
     defer overlong.deinit(alloc);
-    try overlong.appendSlice(alloc, "SPDX-License-Identifier: ");
+    try overlong.appendSlice(alloc, license.MARKER_ASCII ++ " ");
     try overlong.appendNTimes(alloc, 'A', license.MAX_SPDX_LINE_BYTES + 64);
     try overlong.append(alloc, '\n');
 
@@ -12956,7 +12950,44 @@ test "quickpack (#1274): resolveBuildCommand precedence, argv vs shell, per-OS m
     try std.testing.expect(mac_cpu.eql(.{ .exec = &.{ "make", "macos" } }));
 
     // Package without entrypoints: local falls back to scripts.build, then implicit build.zig;
-    // install NEVER executes scripts.build or implicit build.zig.
+    // install NEVER executes an implicit build.zig, and scripts.build only for a package with commands.
+    var with_command = try manifest.Manifest.parseFromYaml(a,
+        \\package:
+        \\  name: tool
+        \\bin:
+        \\  tool: out/tool
+        \\scripts:
+        \\  build: make tool
+        \\
+    );
+    defer with_command.deinit();
+    const from_script: manifest.BuildResolveInput = .{ .mode = .install, .pkg = &with_command, .endpoint = "cpu", .target_os = "macos" };
+    try std.testing.expect(manifest.resolveBuildCommand(from_script).?.eql(.{ .shell = "make tool" }));
+    var of_consumer: manifest.DepSpec = .{ .name = @constCast("tool"), .kind = .lib, .source = .path, .build_cmd = .{ .direct = .{ .shell = @constCast("make mine") } } };
+    var with_consumer = from_script;
+    with_consumer.dep = &of_consumer;
+    try std.testing.expect(manifest.resolveBuildCommand(with_consumer).?.eql(.{ .shell = "make mine" }));
+    // `source_only` wants the files of the package as they are. A build of the dependency itself still runs.
+    of_consumer.source_only = true;
+    try std.testing.expect(manifest.resolveBuildCommand(with_consumer).?.eql(.{ .shell = "make mine" }));
+    of_consumer.build_cmd = null;
+    try std.testing.expect(manifest.resolveBuildCommand(with_consumer) == null);
+    // A package for other endpoints only is not built here.
+    var elsewhere = try manifest.Manifest.parseFromYaml(a,
+        \\package:
+        \\  name: tool
+        \\bin:
+        \\  tool: out/tool
+        \\entrypoints:
+        \\  cuda:
+        \\    library: out/lib.so
+        \\scripts:
+        \\  build: make tool
+        \\
+    );
+    defer elsewhere.deinit();
+    try std.testing.expect(manifest.resolveBuildCommand(.{ .mode = .install, .pkg = &elsewhere, .endpoint = "cpu", .target_os = "linux" }) == null);
+
     var script_only = try manifest.Manifest.parseFromYaml(a,
         \\package:
         \\  name: scripts-only

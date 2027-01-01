@@ -1,0 +1,17 @@
+.{
+    .name = .quicksilver_core,
+    .version = "0.1.0",
+    .fingerprint = 0x95a83f2b9346f482,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{""},
+    .dependencies = .{
+        .fsopen = .{ .path = "../packages/fsopen" },
+        .op_contract = .{ .path = "../packages/op_contract" },
+        .qs_nonfinite = .{ .path = "../packages/qs_nonfinite" },
+        .qsenv = .{ .path = "../packages/qsenv" },
+        .qslifecycle = .{ .path = "../packages/qslifecycle" },
+        .quickdevice = .{ .path = "../packages/quickdevice" },
+        .quickformats = .{ .path = "../packages/quickformats" },
+        .quickplan = .{ .path = "../packages/quickplan" },
+    },
+}

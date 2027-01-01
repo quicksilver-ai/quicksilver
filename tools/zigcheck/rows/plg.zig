@@ -75,7 +75,12 @@ pub const rows = [_]Row{
         .except = &.{
             .{
                 .path = "build.zig",
-                .names = &.{ "qs_metal_c", "qs_metal_c_mod", "qs_metal_c_test", "qs_metal_objc_flags", "qs_metal_tc" },
+                .names = &.{ "qs_metal_c", "qs_metal_objc_flags", "qs_metal_tc" },
+                .reason = "it passes them on to the graph audit and a compile test",
+            },
+            .{
+                .path = "src/build.zig",
+                .names = &.{ "qs_metal_c", "qs_metal_objc_flags", "qs_metal_tc" },
                 .reason = "it builds the Metal C files and their module",
             },
         },

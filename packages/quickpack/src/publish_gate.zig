@@ -24,6 +24,7 @@ const receipt_mod = @import("receipt.zig");
 const license = @import("license.zig");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
+const semver = @import("semver.zig");
 const store = @import("store.zig");
 
 const Allocator = std.mem.Allocator;
@@ -779,6 +780,36 @@ pub const Neighbours = struct {
         return manifest.normalizeRelativeSubdir(dep.subdir orelse return null);
     }
 
+    /// The folder of a dependency that is checked in the published commit, not through a lock, or null.
+    fn byCommit(self: *const Neighbours, dep: *const manifest.DepSpec) ?[]const u8 {
+        if (dep.version == null or dep.rev != null or dep.sha256 != null) return null;
+        return self.folderOf(dep);
+    }
+
+    /// True if `entries` holds a dependency that could be checked in the commit. `qpk lock` writes such
+    /// a lock once the dependency has a release. The lock then counts for all of them.
+    pub fn inLock(self: *const Neighbours, entries: []const manifest.LockEntry) bool {
+        for (self.deps) |*dep| {
+            if (self.byCommit(dep) == null) continue;
+            for (entries) |*e| if (std.mem.eql(u8, e.name, dep.name)) return true;
+        }
+        return false;
+    }
+
+    /// Takes the dependencies out of `m` that are checked in the commit. The others need a lock.
+    pub fn keepLocked(self: *const Neighbours, m: *manifest.Manifest) void {
+        var kept: usize = 0;
+        for (m.deps.items) |*dep| {
+            if (self.byCommit(dep) != null) {
+                dep.deinit(m.allocator);
+                continue;
+            }
+            m.deps.items[kept] = dep.*;
+            kept += 1;
+        }
+        m.deps.items.len = kept;
+    }
+
     /// True if `literal`, in a file in folder `dir_rel` of the package, is the folder where a build finds
     /// a dependency. A package of this repository keeps its place there, and only build.zig.zon may name it.
     /// Every other one lies in `.quickpack/` at the top; it may have no build.zig, so build.zig may name it too.
@@ -799,6 +830,218 @@ pub const Neighbours = struct {
         return false;
     }
 };
+
+/// A package that the published one takes from the same commit.
+pub const CommitDep = struct {
+    name: []const u8,
+    version: []const u8,
+    tag: []const u8,
+    folder: []const u8,
+    /// It names a package that is not taken from the commit, so its own lock counts too.
+    needs_lock: bool = false,
+    /// False with `publish: false`. It then has no release, so `version` and `tag` are empty.
+    published: bool = true,
+};
+
+/// Everything that a package takes from its own commit, over all levels.
+pub const CommitDeps = struct {
+    arena: std.heap.ArenaAllocator,
+    items: []const CommitDep,
+    /// Those of `items` that must have a release.
+    released: []const CommitDep,
+
+    pub fn deinit(self: *CommitDeps) void {
+        self.arena.deinit();
+    }
+};
+
+/// Reads what `name` takes from its own commit, whose files are in `commit_fd`. Each package must be one
+/// that an install accepts later: it may be published, and its version fits every range that names it.
+/// With `ready_built`, the release has archives that need no build. A `source_only` dependency may then
+/// have `publish: false`, because a user of such an archive does not install it.
+pub fn readCommitDeps(
+    allocator: Allocator,
+    commit_fd: fsopen.Fd,
+    name: []const u8,
+    neighbours: *const Neighbours,
+    ready_built: bool,
+) !CommitDeps {
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    var items: std.ArrayListUnmanaged(CommitDep) = .empty;
+    var deps_of: std.ArrayListUnmanaged([]const manifest.DepSpec) = .empty;
+
+    var user = name;
+    var from = neighbours.*;
+    var at: usize = 0;
+    while (true) {
+        for (from.deps) |*dep| {
+            const folder = from.byCommit(dep) orelse {
+                if (at > 0) items.items[at - 1].needs_lock = true;
+                continue;
+            };
+            if (std.mem.eql(u8, folder, neighbours.pkg_rel)) continue;
+            const known: ?CommitDep = for (items.items) |item| {
+                if (std.mem.eql(u8, item.folder, folder)) break item;
+            } else null;
+            const found = known orelse blk: {
+                const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ folder, manifest.MANIFEST_FILE });
+                const text = (try fsopen.readOptional(a, commit_fd, path, .{
+                    .source = .project,
+                    .max_bytes = 4 * 1024 * 1024,
+                })) orelse {
+                    std.debug.print("qpk publish: {s}: '{s}' needs '{s}', but this commit has no '{s}'\n", .{ name, user, dep.name, path });
+                    return error.DependencyNotReady;
+                };
+                const m = try a.create(manifest.Manifest);
+                m.* = try manifest.Manifest.parseFromYaml(a, text);
+                if (!m.publishable) {
+                    const internal: CommitDep = .{ .name = m.name, .version = "", .tag = "", .folder = try a.dupe(u8, folder), .published = false };
+                    try items.append(a, internal);
+                    try deps_of.append(a, m.deps.items);
+                    break :blk internal;
+                }
+                const text_of_version = if (m.has_explicit_version) m.version orelse "" else "";
+                const parsed = semver.Version.parse(text_of_version) catch {
+                    std.debug.print("qpk publish: {s}: '{s}' needs '{s}', but '{s}' has no valid version\n", .{ name, user, dep.name, path });
+                    return error.InvalidVersion;
+                };
+                const version = try parsed.formatAlloc(a);
+                const tag = try semver.formatPublishTagAlloc(a, m.name, m.tag_prefix, version, true);
+                const added: CommitDep = .{ .name = m.name, .version = version, .tag = tag, .folder = try a.dupe(u8, folder) };
+                try items.append(a, added);
+                try deps_of.append(a, m.deps.items);
+                break :blk added;
+            };
+            if (!found.published) {
+                if (ready_built and dep.source_only) continue;
+                std.debug.print("qpk publish: {s}: '{s}' needs '{s}', but '{s}/{s}' has publish: false, so nobody can install it; publish it too, or, if only the build needs it, mark it with `source_only: true` and add a ready-built archive with --asset\n", .{ name, user, dep.name, folder, manifest.MANIFEST_FILE });
+                return error.DependencyNotReady;
+            }
+            if (!try semver.satisfies(a, found.version, dep.version.?)) {
+                std.debug.print("qpk publish: {s}: '{s}' needs '{s}' {s}, but this commit has {s}\n", .{ name, user, dep.name, dep.version.?, found.version });
+                return error.DependencyNotReady;
+            }
+        }
+        if (at == items.items.len) break;
+        user = items.items[at].name;
+        from = .{ .repo = neighbours.repo, .pkg_rel = items.items[at].folder, .deps = deps_of.items[at] };
+        at += 1;
+    }
+    var released: std.ArrayListUnmanaged(CommitDep) = .empty;
+    for (items.items) |item| if (item.published) try released.append(a, item);
+    return .{ .arena = arena, .items = items.items, .released = released.items };
+}
+
+test "error-path: readCommitDeps" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const lib =
+        \\  {s}:
+        \\    source: github
+        \\    repo: acme/mono
+        \\    subdir: packages/{s}
+        \\    version: "{s}"
+        \\
+    ;
+    const outside = "  far:\n    source: github\n    repo: other/far\n    version: \"^1.0.0\"\n";
+    const source_only = "    source_only: true\n";
+    const own_base = "  base:\n    source: github\n    repo: acme/mono\n    subdir: packages/base\n    version: \"^9.9.9\"\n" ++ source_only;
+    const internal_base = "package:\n  name: base\n  version: 0.1.4\n  publish: false\n";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var dir = try fsopen.openDir(gpa, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer dir.close();
+
+    const Case = struct {
+        /// The range that pkg names for near, and near for base.
+        near: []const u8 = "^0.2.0",
+        base: []const u8 = "^0.1.0",
+        base_package: []const u8 = "package:\n  name: base\n  version: 0.1.4\n  tag_prefix: b\n",
+        near_more: []const u8 = "",
+        pkg_more: []const u8 = "",
+        ready_built: bool = false,
+        err: ?anyerror = null,
+    };
+    for ([_]Case{
+        .{},
+        .{ .near = "^0.3.0", .err = error.DependencyNotReady },
+        .{ .base = "^0.2.0", .err = error.DependencyNotReady },
+        .{ .base_package = internal_base, .err = error.DependencyNotReady },
+        // publish: false needs both: only the build takes it, and there is an archive without a build.
+        .{ .base_package = internal_base, .ready_built = true, .err = error.DependencyNotReady },
+        .{ .base_package = internal_base, .near_more = source_only, .err = error.DependencyNotReady },
+        .{ .base_package = internal_base, .near_more = source_only, .ready_built = true },
+        // Each package that names it must say so. A range means nothing without a release.
+        .{ .base_package = internal_base, .pkg_more = own_base, .ready_built = true, .err = error.DependencyNotReady },
+        .{ .base = "^0.2.0", .near_more = source_only, .ready_built = true, .err = error.DependencyNotReady },
+        .{ .base_package = "package:\n  name: base\n", .err = error.InvalidVersion },
+        // From another repository: the lock of the package that names it counts.
+        .{ .near_more = outside },
+        .{ .pkg_more = outside },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        try tmp.dir.createDirPath(io, "packages/near");
+        try tmp.dir.createDirPath(io, "packages/base");
+        const base_lib = try std.fmt.allocPrint(gpa, lib, .{ "base", "base", case.base });
+        defer gpa.free(base_lib);
+        const near = try std.mem.concat(gpa, u8, &.{ "package:\n  name: near\n  version: 0.2.0\nlibs:\n", base_lib, case.near_more });
+        defer gpa.free(near);
+        try tmp.dir.writeFile(io, .{ .sub_path = "packages/near/quickpack.yaml", .data = near });
+        try tmp.dir.writeFile(io, .{ .sub_path = "packages/base/quickpack.yaml", .data = case.base_package });
+        const near_lib = try std.fmt.allocPrint(gpa, lib, .{ "near", "near", case.near });
+        defer gpa.free(near_lib);
+        const own = try std.mem.concat(gpa, u8, &.{ "package:\n  name: pkg\n  version: 1.0.0\nlibs:\n", near_lib, case.pkg_more });
+        defer gpa.free(own);
+        var m = try manifest.Manifest.parseFromYaml(gpa, own);
+        defer m.deinit();
+        const neighbours: Neighbours = .{ .repo = "acme/mono", .pkg_rel = "packages/pkg", .deps = m.deps.items };
+        if (case.err) |want| {
+            try std.testing.expectError(want, readCommitDeps(gpa, dir.fd, "pkg", &neighbours, case.ready_built));
+            continue;
+        }
+        var deps = try readCommitDeps(gpa, dir.fd, "pkg", &neighbours, case.ready_built);
+        defer deps.deinit();
+        try std.testing.expectEqual(@as(usize, 2), deps.items.len);
+        try std.testing.expectEqualStrings("near-v0.2.0", deps.items[0].tag);
+        // Without a release, the build still gets the files.
+        const internal = std.mem.eql(u8, case.base_package, internal_base);
+        try std.testing.expectEqualStrings(if (internal) "" else "b-v0.1.4", deps.items[1].tag);
+        try std.testing.expectEqualStrings("packages/base", deps.items[1].folder);
+        try std.testing.expectEqual(@as(usize, if (internal) 1 else 2), deps.released.len);
+        try std.testing.expectEqualStrings("near", deps.released[0].name);
+        try std.testing.expectEqual(std.mem.eql(u8, case.near_more, outside), deps.items[0].needs_lock);
+        try std.testing.expect(!deps.items[1].needs_lock);
+
+        // Only the dependency from elsewhere is left for the lock.
+        try std.testing.expect(!neighbours.inLock(&.{}));
+        var locked = try manifest.Manifest.parseFromYaml(gpa, own);
+        defer locked.deinit();
+        neighbours.keepLocked(&locked);
+        try std.testing.expectEqual(@as(usize, if (case.pkg_more.len > 0) 1 else 0), locked.deps.items.len);
+    }
+
+    // The files of the last case are still there.
+    const near_lib = try std.fmt.allocPrint(gpa, lib, .{ "near", "near", "^0.2.0" });
+    defer gpa.free(near_lib);
+    const own = try std.mem.concat(gpa, u8, &.{ "package:\n  name: pkg\n  version: 1.0.0\nlibs:\n", near_lib });
+    defer gpa.free(own);
+    var m = try manifest.Manifest.parseFromYaml(gpa, own);
+    defer m.deinit();
+    const neighbours: Neighbours = .{ .repo = "acme/mono", .pkg_rel = "packages/pkg", .deps = m.deps.items };
+    const runs = try qsgate.run(struct {
+        fn body(al: Allocator, fd: fsopen.Fd, n: *const Neighbours) !void {
+            var got = try readCommitDeps(al, fd, "pkg", n, false);
+            got.deinit();
+        }
+    }.body, .{ dir.fd, &neighbours });
+    try std.testing.expect(runs >= 2);
+}
 
 /// The licenses that a package of an official repository may declare. MIT is for the parts that come from MLX.
 pub fn isOfficialLicense(spdx: []const u8) bool {

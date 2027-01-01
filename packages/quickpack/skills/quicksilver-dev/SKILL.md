@@ -28,7 +28,7 @@ Use this guide when developing inside the `quicksilver` monorepo (`quicksilver-a
 | `packages/quickllm/`, `quickquant/`, `quickformats/`, `quickweights/` | Native fused LLM `Step` API, KV pool, weight decoders, `qquant` CLI, KLD evaluator |
 | `packages/quickbatch/`, `quickcache/`, `quickdraft/`, `quickstream/`, `quicktok/` | Batch scheduling, KV page ledger, speculative drafting, streaming, tokenizer bridge |
 | `packages/fsopen/`, `qsenv/`, `qsyaml/`, `qsgate/`, `qslifecycle/`, `quickplan/`, `quickterm/` | Shared infrastructure (path-safe `O_NOFOLLOW` I/O, env allowlist, strict YAML 1.2, OOM fault gates, handles, memory planning) |
-| `recipes/` & `adapters/` | Schema-2 serving recipes (`recipes/<backend>/<device>.yaml`) and upstream `qpk adapt` overlays |
+| `packages/quickserve/recipes/` & `adapters/` | Schema-2 serving recipes (`recipes/<backend>/<device>.yaml`) and upstream `qpk adapt` overlays |
 
 ---
 
@@ -59,7 +59,7 @@ python3 scripts/check-skill-docs.py
 
 - **Full headless CPU suite**: `zig build test -Dprecompile-metal=false` (requires the tokenizer adapter fetched above, and a system `ruby` with Psych for the `qsyaml-oracle` step).
 - **GPU tests**: `zig build gpu-test` (Metal host) or `zig build cuda-driver-test -Dprecompile-metal=false` (Linux + NVIDIA GPU + CUDA Toolkit).
-- **Regenerating `scripts/qpk-paths.tsv`**: never hand-edit; run `zig build qpk-paths-gen -Dtarget=aarch64-macos -Dprecompile-metal=true -Doptimize=ReleaseFast` whenever changing files in any package's build closure.
+- **Regenerating `packages/quickpack/qpk-paths.tsv`**: never hand-edit; run `zig build qpk-paths-gen -Dtarget=aarch64-macos -Dprecompile-metal=true -Doptimize=ReleaseFast` whenever changing files in any package's build closure.
 
 ---
 

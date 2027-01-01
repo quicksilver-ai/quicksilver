@@ -517,7 +517,6 @@ pub fn listPackages(
 
 /// Lists the installed weight packs that can be a model of their own, in sorted order. A weight that
 /// another installed weight pack names as its dependency is a part of that pack, so it is left out.
-/// Every section of the lock counts, because the caller may not know its backend yet.
 /// Caller frees with `freeStringSlice`.
 pub fn listModelWeights(a: Allocator, project_dir: []const u8) LookupError![][]u8 {
     const Ctx = struct { project_dir: []const u8 };

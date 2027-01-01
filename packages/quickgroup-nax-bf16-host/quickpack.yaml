@@ -1,0 +1,24 @@
+package:
+  name: quickgroup-nax-bf16-host
+  version: 0.1.0
+  standalone: false
+  publish: false
+  kind: lib
+  license: Apache-2.0
+  language: zig
+  description: "Zig code that selects and dispatches the kernels of quickgroup-nax-bf16"
+
+scripts:
+  test: zig build quickgroup-nax-bf16-host-test
+
+dependencies:
+  quickgroup-fusion:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/groups/fusion
+    version: "^0.1.0"
+  quickgroup-nax-bf16:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/groups/nax_bf16
+    version: "^0.1.0"

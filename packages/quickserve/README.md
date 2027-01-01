@@ -87,17 +87,21 @@ An API key is optional. Prefer `--api-key-file <path>`, which reads the key from
 
 ### With a real model
 
-Install an engine and a weight pack into a project folder with [`qpk`](../quickpack/README.md). Then run `qsrv` in that folder without options. It finds both by itself.
-
-For example, the Qwen4 engine runs on a Mac with an M5-family chip and macOS 27.2 or newer:
+Install an engine for your user with [`qpk`](../quickpack/README.md), then start it by its name. For example, the Qwen4 engine runs on a Mac with an M5-family chip and macOS 27.2 or newer:
 
 ```sh
-mkdir qwen4-serve && cd qwen4-serve
-qpk init
-qpk install qwen4
+qpk install -g qsrv
+qpk install -g qwen4
+qsrv qwen4
 ```
 
-This needs `qpk` 0.7.2 or newer, and installs the signed, ready-built `qwen4` release 0.1.1. Its weight packs come from Hugging Face. The [qwen4 README](https://github.com/quicksilver-ai/qwen4/blob/v0.1.1/README.md#get-a-model-pack) says which pack to download and how to start `qsrv` with it.
+This needs `qpk` 0.7.3, `qsrv` 0.1.3 and `qwen4` 0.2.0 or newer. `qwen4` 0.2.0 does not start with an older `qsrv`, so install `qsrv` first, as shown. If you already have an older `qsrv`, run `qpk update -g qsrv` first. If you have `qwen4` 0.1.x, `qpk update` stays below 0.2.0, so run `qpk add -g github:quicksilver-ai/qwen4@^0.2.0` once. `qpk install -g qwen4` installs the signed, ready-built engine. `qsrv qwen4` starts it with the recipe for your computer. On a terminal, `qsrv` 0.1.3 first lists the serving recipes of the engine, at every start. Press Enter to take the first one, which is the recipe for your computer.
+
+The engine names its weight packs, from the largest to the smallest. If none of them is installed, `qsrv` offers the first one that fits the memory of your computer, with its size. If you answer `y`, it runs `qpk install -g --weight <pack>` and then starts. Without a terminal, it prints that command and stops. If no pack fits, it stops and says how much memory the smallest pack needs. The next start finds the pack and does not ask for it again. To use another pack, pass `--model <pack>`. The [qwen4 README](https://github.com/quicksilver-ai/qwen4#get-a-model-pack) describes the packs.
+
+The word after `qsrv` is the name of an installed engine. It chooses the engine if you installed several. If no engine has that name, `qsrv` lists the installed engines and the `qpk install` command for the name. The word is the same as `--engine <name>`, and you cannot pass both.
+
+In a project folder, install the engine without `-g`, and run `qsrv` in that folder. It finds the engine and the pack by itself.
 
 ## Commands
 

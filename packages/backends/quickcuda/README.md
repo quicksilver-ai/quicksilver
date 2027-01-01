@@ -46,14 +46,14 @@ cuda (plugin): UnsupportedOperation
 | Compile CUDA source with NVRTC | Works |
 | Run a kernel through the runtime | Submits it and completes it on a separate thread. Tested on an RTX 5090 |
 
-Two operations already have a CUDA kernel: `rmsNorm` in [packages/groups/ops/src/ops.zig](../../groups/ops/src/ops.zig), and `fusedGateUp` in [packages/groups/llm/src/llm.zig](../../groups/llm/src/llm.zig). All other operations return `UnsupportedOperation` at once.
+Two operations already have a CUDA kernel: `rmsNorm` in [packages/quickgroup-ops-host/src/ops.zig](../../quickgroup-ops-host/src/ops.zig), and `fusedGateUp` in [packages/quickgroup-llm-host/src/llm.zig](../../quickgroup-llm-host/src/llm.zig). All other operations return `UnsupportedOperation` at once.
 
 ## Main files
 
 | File | What it holds |
 | --- | --- |
 | [src/backend/cuda.zig](../../../src/backend/cuda.zig) | The backend. |
-| [rmsnorm.cu](../../groups/ops/src/rmsnorm.cu), [fused_gate_up.cu](../../groups/llm/src/fused_gate_up.cu) | The two kernels. |
+| [rmsnorm.cu](../../quickgroup-ops-host/src/rmsnorm.cu), [fused_gate_up.cu](../../quickgroup-llm-host/src/fused_gate_up.cu) | The two kernels. |
 | [src/plugin.zig](src/plugin.zig) | Exports the backend as a plugin. |
 
 ## Errors
@@ -68,4 +68,4 @@ Two operations already have a CUDA kernel: `rmsNorm` in [packages/groups/ops/src
 
 `zig build cuda-driver-test` checks memory, copies, compilation and kernel runs. It needs an NVIDIA GPU and the CUDA Toolkit on Linux. CI builds and loads the plugin and compiles kernels, but it has no NVIDIA GPU.
 
-It needs the Quicksilver runtime. The recipe [sm86-rtx-3090.yaml](../../../recipes/cuda/sm86-rtx-3090.yaml) matches the RTX 3090.
+It needs the Quicksilver runtime. The recipe [sm86-rtx-3090.yaml](../../quickserve/recipes/cuda/sm86-rtx-3090.yaml) matches the RTX 3090.

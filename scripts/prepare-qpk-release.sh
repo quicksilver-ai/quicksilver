@@ -8,7 +8,8 @@
 # files and uploads them. `scripts/publish-qpk-release.sh` signs and publishes those same files.
 #
 # --publish-args gets the arguments for `qpk publish`, one per line: the package, the source archive
-# and every asset. The qpk that publishes is the one in the qpk archives of the same run: they are in
+# of quickpack and every asset. `qpk publish` packs the source of quickserve itself: the folder without
+# the packages that it names. The qpk that publishes is the one in the qpk archives of the same run: they are in
 # --dist for quickpack and in --qpk-dist for quickserve.
 set -euo pipefail
 
@@ -31,15 +32,11 @@ usage:
     [--summary <file>]
 
   scripts/prepare-qpk-release.sh --print-package --tag <qpk-vX.Y.Z|qsrv-vX.Y.Z>
-
-  scripts/prepare-qpk-release.sh --print-waivers [--archive <source.tar.gz>]
 EOF
   exit 2
 }
 
-print_waivers=0
 print_package=0
-waiver_archive=""
 dist=""
 native_json=""
 bin_dir=""
@@ -52,9 +49,7 @@ publish_args_file=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --print-waivers) print_waivers=1; shift ;;
     --print-package) print_package=1; shift ;;
-    --archive) waiver_archive="${2:-}"; shift 2 ;;
     --dist) dist="${2:-}"; shift 2 ;;
     --native-json) native_json="${2:-}"; shift 2 ;;
     --bin-dir) bin_dir="${2:-}"; shift 2 ;;
@@ -68,100 +63,6 @@ while [[ $# -gt 0 ]]; do
     *) echo "prepare-qpk-release: unknown argument: $1" >&2; usage ;;
   esac
 done
-
-if [[ "$print_waivers" -eq 1 ]]; then
-  tmp_waiver_dir=$(mktemp -d "${TMPDIR:-/tmp}/qpk-print-waivers.XXXXXX")
-  trap 'rm -rf "$tmp_waiver_dir"' EXIT
-  if [[ -z "$waiver_archive" ]]; then
-    waiver_archive="$tmp_waiver_dir/qpk-source.tar.gz"
-    scripts/qpk-source-archive.sh "$waiver_archive"
-  fi
-  [[ -s "$waiver_archive" ]] || { echo "prepare-qpk-release: missing source archive: $waiver_archive" >&2; exit 1; }
-  scan_root="$tmp_waiver_dir/unpacked"
-  mkdir -p "$scan_root"
-  tar -xzf "$waiver_archive" -C "$scan_root"
-  python3 - "$scan_root" <<'PY'
-import hashlib
-import os
-import re
-import sys
-from collections import defaultdict
-
-scan_root = os.path.realpath(sys.argv[1])
-
-pkg_name = "quickpack"
-manifest_path = os.path.join(scan_root, "packages", "quickpack", "quickpack.yaml")
-if os.path.isfile(manifest_path):
-    with open(manifest_path, "r", encoding="utf-8") as mf:
-        m = re.search(r"(?m)^\s+name:\s*([A-Za-z0-9._-]+)\s*$", mf.read())
-        if m:
-            pkg_name = m.group(1)
-
-def sha256_file(p: str) -> str:
-    h = hashlib.sha256()
-    with open(p, "rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-# Collect non-Apache-2.0 SPDX-License-Identifier lines across the unpacked archive.
-lic_findings: dict[str, list[tuple[int, str]]] = defaultdict(list)
-for dirpath, dirnames, filenames in os.walk(scan_root):
-    dirnames[:] = sorted(d for d in dirnames if d not in (".git", ".quickpack", ".zig-cache", "zig-out"))
-    for fname in sorted(filenames):
-        fpath = os.path.join(dirpath, fname)
-        if os.path.islink(fpath) or not os.path.isfile(fpath):
-            continue
-        rel = os.path.relpath(fpath, scan_root).replace(os.sep, "/")
-        if rel.endswith("quickpack.yaml"):
-            continue
-        try:
-            with open(fpath, "rb") as f:
-                data = f.read()
-        except OSError:
-            continue
-        if b"SPDX-License-Identifier:" not in data:
-            continue
-        text = data.decode("utf-8", errors="replace")
-        for idx, line in enumerate(text.splitlines(), 1):
-            if "SPDX-License-Identifier:" not in line:
-                continue
-            stripped = line.strip()
-            if re.match(r"^(?://|#)\s*SPDX-License-Identifier:\s*Apache-2\.0\s*$", stripped):
-                continue
-            # Also ignore clean single-line Apache-2.0 / MIT string-literal lines that license.zig accepts.
-            if re.search(r"SPDX-License-Identifier:\s*(?:Apache-2\.0|MIT)(?:\\n)?[\"'`;,\)\s]*$", stripped):
-                continue
-            lic_findings[rel].append((idx, stripped[:120]))
-
-print("# Reviewed waiver candidates (stdout only; quickpack.yaml was NOT modified).")
-print("# Paths are relative to the unpacked source archive root.")
-print("# Inspect every finding below before updating packages/quickpack/quickpack.yaml.")
-print("")
-print("## Findings covered by licenses.waive")
-if not lic_findings:
-    print("  (none)")
-else:
-    for rel in sorted(lic_findings):
-        digest = sha256_file(os.path.join(scan_root, rel))
-        items = lic_findings[rel]
-        print(f"- {rel} (sha256={digest}, {len(items)} line(s)):")
-        for lno, snippet in items:
-            print(f"    L{lno}: {snippet}")
-
-print("")
-print("## Suggested YAML blocks (copy after review)")
-print("licenses:")
-print("  waive:")
-for rel in sorted(lic_findings):
-    digest = sha256_file(os.path.join(scan_root, rel))
-    print(f"    - package: {pkg_name}")
-    print(f"      path: {rel}")
-    print(f"      sha256: \"{digest}\"")
-    print(f"      reason: \"negative SPDX license-gate test fixtures ({len(lic_findings[rel])} line(s))\"")
-PY
-  exit 0
-fi
 
 sha256_file() {
   qs_release_sha256_file "$1"
@@ -237,9 +138,9 @@ release_keys=$(qs_release_keys prepare-qpk-release)
 source_archive="$package-$version-source.tar.gz"
 archives=("$prefix-$version-darwin-arm64.tar.gz" "$prefix-$version-linux-arm64.tar.gz" "$prefix-$version-linux-x86_64.tar.gz")
 # Nothing else may be in the folder, above all no archive of another package.
-own_files=("${archives[@]}" "$source_archive" provenance.json)
+own_files=("${archives[@]}" provenance.json)
 if [[ "$package" == quickpack ]]; then
-  own_files+=(install-qpk.sh)
+  own_files+=("$source_archive" install-qpk.sh)
 else
   own_files+=("${archives[@]/%/.meta.json}")
 fi
@@ -250,9 +151,11 @@ for path in "$dist"/*; do
   exit 1
 done
 
-scripts/qpk-source-archive.sh --package="$package" "$dist/$source_archive"
 other_assets=(provenance.json)
+expected_tarballs=("${archives[@]}")
 if [[ "$package" == quickpack ]]; then
+  scripts/qpk-source-archive.sh "$dist/$source_archive"
+  expected_tarballs+=("$source_archive")
   git show HEAD:scripts/install-qpk.sh > "$dist/install-qpk.sh"
   chmod 0755 "$dist/install-qpk.sh"
   other_assets+=(install-qpk.sh)
@@ -300,7 +203,6 @@ jq -n --argjson native "$native" \
   '{$repository,$tag,$commit,$quickdevice,$run,zig:"0.17.1",$native}' > "$dist/provenance.json"
 jq -e '.repository and .tag and .commit and .quickdevice and .zig == "0.17.1" and .native' "$dist/provenance.json" >/dev/null
 
-expected_tarballs=("${archives[@]}" "$source_archive")
 for name in "${expected_tarballs[@]}"; do
   path="$dist/$name"
   [[ -s "$path" ]] || { echo "prepare-qpk-release: missing or empty archive: $path" >&2; exit 1; }
@@ -336,7 +238,8 @@ summary_assets=("${expected_tarballs[@]}" "${other_assets[@]}")
 
 if [[ -n "$publish_args_file" ]]; then
   {
-    printf '%s\n' --package "$package" --source-archive "$dist/$source_archive"
+    printf '%s\n' --package "$package"
+    if [[ "$package" == quickpack ]]; then printf '%s\n' --source-archive "$dist/$source_archive"; fi
     for name in "${archives[@]}" "${other_assets[@]}"; do printf '%s\n' --asset "$dist/$name"; done
   } > "$publish_args_file"
 fi
