@@ -4509,6 +4509,13 @@ pub fn build(b: *std.Build) void {
             }));
             run_qsrv_kl_eval.has_side_effects = true;
             qs_serve_test_step.dependOn(&run_qsrv_kl_eval.step);
+
+            // Not a part of `test`: no CI machine has the packs.
+            const run_kl_eval_packs = b.addSystemCommand(&.{ "scripts/ci/run-test", "scripts/test-qsrv-kl-eval.py" });
+            run_kl_eval_packs.addArtifactArg(qsrv_exe);
+            run_kl_eval_packs.addArg("--packs");
+            run_kl_eval_packs.has_side_effects = true;
+            b.step("qsrv-kl-eval-packs-test", "Compare two real packs with qsrv kl-eval (KL_TEST_ENGINE, KL_TEST_REF_PACK, KL_TEST_PACK)").dependOn(&run_kl_eval_packs.step);
         }
         test_step.dependOn(qs_serve_test_step);
 
