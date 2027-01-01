@@ -400,10 +400,20 @@ pub const CalibStream = struct {
     /// `VerifyResult.emittedTokens()`. A row with a cap or a probability outside `[0, 1]` gets no label.
     /// Returns the number of labels.
     pub fn recordTree(self: *CalibStream, tree: *const tree_mod.TreeDraft, target_tokens: []const i32) usize {
+        const nodes = tree.slice();
+        if (nodes.len == 0) return 0;
+        for (nodes, 0..) |*node, row| {
+            if (row == 0) {
+                if (node.parent != null) return 0;
+            } else {
+                const parent = node.parent orelse return 0;
+                if (parent >= row) return 0;
+            }
+        }
         var on_path: [MAX_TREE_NODES]bool = @splat(false);
         on_path[0] = true;
         var added: usize = 0;
-        for (tree.slice(), 0..) |*node, row| {
+        for (nodes, 0..) |*node, row| {
             const parent = node.parent orelse continue;
             const at = tree.nodes[parent].depth;
             if (!on_path[parent] or at >= target_tokens.len) continue;
@@ -479,8 +489,21 @@ pub const VerifyBudget = struct {
         return self.streamConst(is_sampled).params.fitted;
     }
 
+    pub fn params(self: *const VerifyBudget, is_sampled: bool) CalibParams {
+        return self.streamConst(is_sampled).params;
+    }
+
     pub fn recordOutcome(self: *VerifyBudget, raw_probs: []const f32, accepted_drafts: usize, is_sampled: bool) usize {
         return self.streamMut(is_sampled).recordOutcome(raw_probs, accepted_drafts);
+    }
+
+    pub fn recordTree(
+        self: *VerifyBudget,
+        tree: *const tree_mod.TreeDraft,
+        target_tokens: []const i32,
+        is_sampled: bool,
+    ) usize {
+        return self.streamMut(is_sampled).recordTree(tree, target_tokens);
     }
 
     pub fn calibratedProb(self: *const VerifyBudget, pos: usize, raw_prob: f32, is_sampled: bool) f32 {
@@ -1550,6 +1573,15 @@ pub const SpecPlanner = struct {
     ) usize {
         self.tracker.observeRound(slot_handle, raw_probs.len, accepted_drafts);
         return self.budget.recordOutcome(raw_probs, accepted_drafts, is_sampled);
+    }
+
+    pub fn recordTreeOutcome(
+        self: *SpecPlanner,
+        tree: *const tree_mod.TreeDraft,
+        target_tokens: []const i32,
+        is_sampled: bool,
+    ) usize {
+        return self.budget.recordTree(tree, target_tokens, is_sampled);
     }
 
     /// Choose optimal width for `active_lanes` (`B=1` or pooled `B=2..64`).

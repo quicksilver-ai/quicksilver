@@ -23,9 +23,11 @@
 extern "C" {
 #endif
 
-#define QD_ABI_VERSION        5u
-#define QD_MAX_TREE_NODES     512u
-#define QD_MAX_TRACKED_DEPTH  16u
+#define QD_ABI_VERSION               5u
+#define QD_MAX_TREE_NODES            512u
+#define QD_MAX_TRACKED_DEPTH         16u
+#define QD_SPLASH_TREE_CHILDREN      4u
+#define QD_SPLASH_TARGET_VERIFY_ROWS 16u
 // The largest `max_slots` of a pool. It is no size for an array.
 #define QD_MAX_POOL_SLOTS     65534u
 #define QD_HANDLE_INVALID     UINT64_C(0x00000000FFFFFFFF)
@@ -262,6 +264,26 @@ typedef struct QdSinkCommitPlan {
     uint32_t _pad_end;
 } QdSinkCommitPlan;
 
+// Size: 20 bytes, Align: 4 (additive ABI v5).
+typedef struct QdTreeBudget {
+    uint16_t max_nodes;
+    uint16_t max_children;
+    uint16_t min_nodes;
+    uint16_t _pad;
+    float    step_cost_ms;
+    float    base_cost_ms;
+    uint32_t abi_version; // offset 16 (must equal QD_ABI_VERSION=5)
+} QdTreeBudget;
+
+// Size: 76 bytes, Align: 4 (additive ABI v5).
+typedef struct QdCalibParams {
+    float    slope;
+    float    bias[QD_MAX_TRACKED_DEPTH];
+    uint8_t  fitted;
+    uint8_t  _pad[3];
+    uint32_t abi_version; // offset 72 (must equal QD_ABI_VERSION=5)
+} QdCalibParams;
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(QdVerifyResult)       == 3104, "QdVerifyResult ABI size mismatch");
 _Static_assert(sizeof(QdPlannerConfig)      == 32,   "QdPlannerConfig ABI size mismatch");
@@ -276,6 +298,8 @@ _Static_assert(sizeof(QdMtpConfig)          == 32,   "QdMtpConfig ABI size misma
 _Static_assert(sizeof(QdRoundSessionConfig) == 64,   "QdRoundSessionConfig ABI size mismatch");
 _Static_assert(sizeof(QdRoundPlan)          == 16,   "QdRoundPlan ABI size mismatch");
 _Static_assert(sizeof(QdSinkCommitPlan)     == 2072, "QdSinkCommitPlan ABI size mismatch");
+_Static_assert(sizeof(QdTreeBudget)         == 20,   "QdTreeBudget ABI size mismatch");
+_Static_assert(sizeof(QdCalibParams)        == 76,   "QdCalibParams ABI size mismatch");
 #elif defined(__cplusplus) && __cplusplus >= 201103L
 static_assert(sizeof(QdVerifyResult)       == 3104, "QdVerifyResult ABI size mismatch");
 static_assert(sizeof(QdPlannerConfig)      == 32,   "QdPlannerConfig ABI size mismatch");
@@ -290,6 +314,8 @@ static_assert(sizeof(QdMtpConfig)          == 32,   "QdMtpConfig ABI size mismat
 static_assert(sizeof(QdRoundSessionConfig) == 64,   "QdRoundSessionConfig ABI size mismatch");
 static_assert(sizeof(QdRoundPlan)          == 16,   "QdRoundPlan ABI size mismatch");
 static_assert(sizeof(QdSinkCommitPlan)     == 2072, "QdSinkCommitPlan ABI size mismatch");
+static_assert(sizeof(QdTreeBudget)         == 20,   "QdTreeBudget ABI size mismatch");
+static_assert(sizeof(QdCalibParams)        == 76,   "QdCalibParams ABI size mismatch");
 #endif
 
 // ── Error & Version ──────────────────────────────────────────────────────────
@@ -318,6 +344,24 @@ int32_t  qd_tree_build_mask_bitset(const QdTree* tree, uint64_t* out_words, size
 int32_t  qd_tree_extract_path(const QdTree* tree, uint16_t leaf_idx, uint16_t* out_nodes, size_t cap, size_t* out_len);
 bool     qd_tree_is_linear_chain(const QdTree* tree);
 int32_t  qd_tree_fill_gdn_table(const QdTree* tree, int32_t* out_table, size_t cap);
+// Copies each tree node's sibling acceptance cap (`accept_cap` in `[0, 1]`) into `out_caps[0..len]`.
+int32_t  qd_tree_fill_caps(const QdTree* tree, float* out_caps, size_t cap);
+// Expands a best-first speculative tree from `(cand_tokens, edge_probs)` into `out_tree`.
+// Pass `calib == NULL` for legacy uncalibrated expansion, or a `QdCalibParams` from
+// `qd_planner_get_calib_params` for Splash calibrated mass-conserving expansion.
+// Pass `budget == NULL` for default `TreeBudget`. Leaves `out_tree` untouched on error.
+int32_t  qd_tree_expand_best_first(
+    int32_t              anchor_token,
+    const int32_t*       cand_tokens,
+    const float*         edge_probs,
+    size_t               depth_cap,
+    size_t               top_k,
+    const QdTreeBudget*  budget,
+    const QdCalibParams* calib,
+    const int32_t*       stop_tokens,
+    size_t               stop_len,
+    QdTree*              out_tree
+);
 
 // ── Deterministic Verification (`qd_verify_*`) ───────────────────────────────
 
@@ -399,6 +443,23 @@ int32_t    qd_planner_allocate_splash_tree(
     size_t                depth_probs_len,
     bool                  is_sampled,
     QdSplashBudgetResult* out_budget
+);
+// Resets the planner's `VerifyBudget` streams to Splash's DFlash2 prior (`AcceptancePrior.dflash2`).
+int32_t    qd_planner_set_dflash2_prior(QdPlanner* planner);
+// Records observed capped tree labels for every child whose parent lies on the target's accepted path.
+// Returns the number of labels recorded (`>= 0`), or `< 0` on error.
+int32_t    qd_planner_record_tree_outcome(
+    QdPlanner*     planner,
+    const QdTree*  tree,
+    const int32_t* target_tokens,
+    size_t         target_len,
+    bool           is_sampled
+);
+// Reads the current calibrated acceptance parameters for `is_sampled` into `out_params`.
+int32_t    qd_planner_get_calib_params(
+    const QdPlanner* planner,
+    bool             is_sampled,
+    QdCalibParams*   out_params
 );
 
 // ── N-gram / Suffix Prompt-Lookup Drafter (`qd_ngram_*`) ─────────────────────

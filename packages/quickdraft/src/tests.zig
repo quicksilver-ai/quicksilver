@@ -2534,6 +2534,466 @@ test "quickdraft.drafters: expandBestFirstTree 0-ULP parity vs naive reference a
     }
 }
 
+test "quickdraft.drafters (#2358): calibrated expandBestFirstTree matches Splash TreeEntries reference 0-ULP across mass caps, negative slope, ties, duplicates, and >64 nodes" {
+    const R: usize = 8;
+    const K: usize = 5;
+    var cands: [R * K]i32 = undefined;
+    var probs: [R * K * K]f32 = undefined;
+
+    for (0..R) |d| {
+        for (0..K) |j| {
+            // Duplicate candidate token at j==4 on even depths to verify canonical highest-q dedup.
+            cands[d * K + j] = if ((d % 2 == 0) and j == 4)
+                cands[d * K + 1]
+            else
+                @intCast(2000 + d * 16 + j);
+        }
+        for (0..K) |ps| {
+            for (0..K) |j| {
+                const idx = (d * K + ps) * K + j;
+                if (d == 2 and ps == 1 and j == 3) {
+                    probs[idx] = std.math.nan(f32);
+                } else if (d == 4 and ps == 0 and j == 2) {
+                    probs[idx] = 0.0;
+                } else if (d == 0 and ps == 0) {
+                    // Sum > 1.0 under root to force sibling mass conservation & cap saturation.
+                    const root_p = [_]f32{ 0.80, 0.55, 0.45, 0.25, 0.90 };
+                    probs[idx] = root_p[j];
+                } else {
+                    const h = (d * 23 + ps * 11 + j * 7) % 13;
+                    probs[idx] = 0.25 + @as(f32, @floatFromInt(h)) * 0.055;
+                }
+            }
+        }
+    }
+
+    const stops = [_]i32{ 2000 + 1 * 16 + 2, 2000 + 3 * 16 + 0 };
+
+    const dflash2_params = qd.VerifyBudget.initWithPrior(.dflash2).params(false);
+    const identity_params: qd.CalibParams = .{};
+    const zero_slope_params: qd.CalibParams = .{ .fitted = true, .slope = 0.0, .bias = @splat(-0.2) };
+    const neg_slope_params: qd.CalibParams = .{ .fitted = true, .slope = -0.8, .bias = @splat(-0.1) };
+
+    const Case = struct {
+        budget: qd.TreeBudget,
+        acc: qd.CalibParams,
+    };
+    const cases = [_]Case{
+        // Splash fixed-row budget (16 rows, 4 children) with DFlash2 prior.
+        .{ .budget = qd.TreeBudget.splash, .acc = dflash2_params },
+        // Identity calibration (slope=1, bias=0): pure sibling mass conservation (sum <= 1.0).
+        .{ .budget = qd.TreeBudget.splash, .acc = identity_params },
+        // Zero slope: equal calibrated probs across siblings, testing earliest-pushed tie-breaking.
+        .{ .budget = qd.TreeBudget.splash, .acc = zero_slope_params },
+        // Negative slope: exercises non-monotone rank order against literal TreeEntries queue.
+        .{ .budget = qd.TreeBudget.splash, .acc = neg_slope_params },
+        // Multi-word (>64 nodes) calibrated expansion with and without marginal-EV cutoff.
+        .{
+            .budget = .{ .max_nodes = 96, .max_children = qd.SPLASH_TREE_CHILDREN, .min_nodes = 8, .step_cost_ms = 0.0, .base_cost_ms = 0.0 },
+            .acc = dflash2_params,
+        },
+        .{
+            .budget = .{ .max_nodes = 96, .max_children = qd.SPLASH_TREE_CHILDREN, .min_nodes = 8, .step_cost_ms = 0.25, .base_cost_ms = 7.5 },
+            .acc = dflash2_params,
+        },
+    };
+
+    const RefEntry = struct {
+        parent: usize,
+        cand_j: usize,
+        tok: i32,
+        q: f32,
+        cap: f64,
+        own: f64,
+        score: f64,
+        open: bool,
+    };
+
+    for (cases) |tc| {
+        var got: qd.TreeDraft = .{};
+        try qd.expandBestFirstTree(42, &cands, &probs, R, K, tc.budget, .{ .acceptance = tc.acc }, &stops, &got);
+
+        // Literal Splash `TreeEntries` reference: push up to `max_children` likeliest distinct
+        // children on each node insertion, pop highest `score` breaking ties by earliest pushed.
+        var entries: [qd.MAX_TREE_NODES * K]RefEntry = undefined;
+        var entries_len: usize = 0;
+
+        var ref_tok: [qd.MAX_TREE_NODES]i32 = @splat(0);
+        var ref_par: [qd.MAX_TREE_NODES]i32 = @splat(-1);
+        var ref_dep: [qd.MAX_TREE_NODES]usize = @splat(0);
+        var ref_slot: [qd.MAX_TREE_NODES]usize = @splat(0);
+        var ref_q: [qd.MAX_TREE_NODES]f32 = @splat(0.0);
+        var ref_sc: [qd.MAX_TREE_NODES]f64 = @splat(0.0);
+        var ref_cap: [qd.MAX_TREE_NODES]f64 = @splat(1.0);
+        var ref_len: usize = 1;
+        ref_tok[0] = 42;
+        ref_q[0] = 1.0;
+        ref_sc[0] = 1.0;
+        ref_cap[0] = 1.0;
+        var ev_sum: f64 = 1.0;
+
+        const pushChildren = struct {
+            fn call(
+                ent: *[qd.MAX_TREE_NODES * K]RefEntry,
+                ent_len: *usize,
+                parent: usize,
+                d: usize,
+                ps: usize,
+                parent_score: f64,
+                c_arr: []const i32,
+                p_arr: []const f32,
+                max_ch: usize,
+                acc: qd.CalibParams,
+            ) void {
+                const cbase = d * K;
+                const roff = (cbase + ps) * K;
+                var used_j: [K]bool = @splat(false);
+                var used_tok: [K]i32 = undefined;
+                var used_tok_n: usize = 0;
+                var left: f64 = 1.0;
+                const limit = @min(max_ch, K);
+                for (0..limit) |_| {
+                    var best_j: ?usize = null;
+                    var best_p: f32 = 0.0;
+                    for (0..K) |j| {
+                        if (used_j[j]) continue;
+                        const pj = p_arr[roff + j];
+                        if (!std.math.isFinite(pj) or pj <= 0.0) continue;
+                        const tj = c_arr[cbase + j];
+                        var dup = false;
+                        for (used_tok[0..used_tok_n]) |ut| {
+                            if (ut == tj) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (dup) continue;
+                        if (best_j == null or pj > best_p) {
+                            best_j = j;
+                            best_p = pj;
+                        }
+                    }
+                    const j = best_j orelse break;
+                    used_j[j] = true;
+                    const tj = c_arr[cbase + j];
+                    used_tok[used_tok_n] = tj;
+                    used_tok_n += 1;
+
+                    const cap = left;
+                    const cal_p: f64 = @floatCast(acc.calibratedProb(d, best_p));
+                    const own = @min(cal_p, cap);
+                    left = @max(0.0, left - own);
+
+                    ent[ent_len.*] = .{
+                        .parent = parent,
+                        .cand_j = j,
+                        .tok = tj,
+                        .q = best_p,
+                        .cap = cap,
+                        .own = own,
+                        .score = parent_score * own,
+                        .open = true,
+                    };
+                    ent_len.* += 1;
+                }
+            }
+        }.call;
+
+        pushChildren(&entries, &entries_len, 0, 0, 0, 1.0, &cands, &probs, tc.budget.max_children, tc.acc);
+
+        while (ref_len < tc.budget.max_nodes) {
+            var best_idx: ?usize = null;
+            var best_sc: f64 = -1.0;
+            for (0..entries_len) |ei| {
+                if (!entries[ei].open) continue;
+                if (best_idx == null or entries[ei].score > best_sc) {
+                    best_idx = ei;
+                    best_sc = entries[ei].score;
+                }
+            }
+            const ei = best_idx orelse break;
+            if (tc.budget.step_cost_ms > 0.0 and ref_len >= tc.budget.min_nodes) {
+                const cur_cost = @as(f64, tc.budget.base_cost_ms) + @as(f64, @floatFromInt(ref_len)) * @as(f64, tc.budget.step_cost_ms);
+                const min_gain = (ev_sum * @as(f64, tc.budget.step_cost_ms)) / cur_cost;
+                if (best_sc < min_gain) break;
+            }
+
+            entries[ei].open = false;
+            const e = entries[ei];
+            const idx = ref_len;
+            ref_tok[idx] = e.tok;
+            ref_par[idx] = @intCast(e.parent);
+            ref_dep[idx] = ref_dep[e.parent] + 1;
+            ref_slot[idx] = e.cand_j;
+            ref_q[idx] = e.q;
+            ref_sc[idx] = e.score;
+            ref_cap[idx] = e.cap;
+            ref_len += 1;
+            ev_sum += e.score;
+
+            const is_stop = (std.mem.indexOfScalar(i32, &stops, e.tok) != null);
+            if (!is_stop and ref_dep[idx] < R) {
+                pushChildren(&entries, &entries_len, idx, ref_dep[idx], e.cand_j, e.score, &cands, &probs, tc.budget.max_children, tc.acc);
+            }
+        }
+
+        try std.testing.expectEqual(@as(u16, @intCast(ref_len)), got.len);
+        if (tc.budget.max_nodes == 96 and tc.budget.step_cost_ms == 0.0) {
+            try std.testing.expectEqual(@as(u16, 96), got.len);
+        }
+
+        // Verify 0-ULP bit identity on every node and strict sibling mass conservation (sum(own) <= 1.0).
+        var sibling_own_sum: [qd.MAX_TREE_NODES]f64 = @splat(0.0);
+        for (0..ref_len) |i| {
+            try std.testing.expectEqual(ref_tok[i], got.nodes[i].token_id);
+            const got_par: i32 = if (got.nodes[i].parent) |p| @as(i32, p) else -1;
+            try std.testing.expectEqual(ref_par[i], got_par);
+            try std.testing.expectEqual(@as(u16, @intCast(ref_dep[i])), got.nodes[i].depth);
+            try std.testing.expectEqual(@as(u32, @bitCast(ref_q[i])), @as(u32, @bitCast(got.nodes[i].draft_prob)));
+            const exp_sc: f32 = @floatCast(ref_sc[i]);
+            const exp_cap: f32 = @floatCast(ref_cap[i]);
+            try std.testing.expectEqual(@as(u32, @bitCast(exp_sc)), @as(u32, @bitCast(got.nodes[i].reach_prob)));
+            try std.testing.expectEqual(@as(u32, @bitCast(exp_cap)), @as(u32, @bitCast(got.nodes[i].accept_cap)));
+            if (got.nodes[i].parent) |p| {
+                const cal_p: f64 = @floatCast(tc.acc.calibratedProb(got.nodes[p].depth, got.nodes[i].draft_prob));
+                const own: f64 = @min(cal_p, @as(f64, @floatCast(got.nodes[i].accept_cap)));
+                sibling_own_sum[p] += own;
+            }
+        }
+        for (0..ref_len) |u| {
+            try std.testing.expect(sibling_own_sum[u] <= 1.0 + 1e-6);
+        }
+    }
+
+    // Explicit root cap saturation check under identity calibration:
+    // root candidates after canonical dedup: j=4 (tok=2001, q=0.90), j=0 (tok=2000, q=0.80), j=2 (tok=2002, q=0.45), j=3 (tok=2003, q=0.25).
+    // caps: 1.0 -> 0.1 -> 0.0 -> 0.0; own: 0.90, 0.10, 0.0, 0.0; sum(own) == 1.0.
+    var t_sat: qd.TreeDraft = .{};
+    try qd.expandBestFirstTree(42, &cands, &probs, 1, K, qd.TreeBudget.splash, .{ .acceptance = identity_params }, &.{}, &t_sat);
+    try std.testing.expectEqual(@as(u16, 5), t_sat.len);
+    try std.testing.expectEqual(@as(i32, 2001), t_sat.nodes[1].token_id);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), t_sat.nodes[1].accept_cap, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.90), t_sat.nodes[1].reach_prob, 1e-6);
+    try std.testing.expectEqual(@as(i32, 2000), t_sat.nodes[2].token_id);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.10), t_sat.nodes[2].accept_cap, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.10), t_sat.nodes[2].reach_prob, 1e-6);
+    try std.testing.expectEqual(@as(i32, 2002), t_sat.nodes[3].token_id);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), t_sat.nodes[3].accept_cap, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), t_sat.nodes[3].reach_prob, 1e-6);
+    try std.testing.expectEqual(@as(i32, 2003), t_sat.nodes[4].token_id);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), t_sat.nodes[4].accept_cap, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), t_sat.nodes[4].reach_prob, 1e-6);
+}
+
+test "quickdraft.drafters (#2358): calibrated expandBestFirstTree -> verify -> VerifyBudget.recordTree -> refit loop and fail-closed checks" {
+    const cands = [_]i32{
+        10, 20, 30,
+        40, 50, 60,
+    };
+    const probs = [_]f32{
+        0.85, 0.70, 0.30,
+        0.00, 0.00, 0.00,
+        0.00, 0.00, 0.00,
+        0.80, 0.60, 0.20,
+        0.75, 0.50, 0.10,
+        0.40, 0.20, 0.10,
+    };
+
+    // 1. Default EdgeCalibration (acceptance == null) leaves every accept_cap at 1.0 (legacy bit-identity).
+    var t_legacy: qd.TreeDraft = .{};
+    try qd.expandBestFirstTree(1, &cands, &probs, 2, 3, .{ .max_nodes = 8, .max_children = 3, .step_cost_ms = 0.0 }, .{}, &.{}, &t_legacy);
+    for (t_legacy.slice()) |node| {
+        try std.testing.expectEqual(@as(f32, 1.0), node.accept_cap);
+    }
+
+    // 2. Closed loop: expand with DFlash2 prior -> verify -> recordTree -> refit -> re-expand.
+    var budget = qd.VerifyBudget.initWithPrior(.dflash2);
+    const prior_params = budget.params(false);
+    var tree_before: qd.TreeDraft = .{};
+    try qd.expandBestFirstTree(1, &cands, &probs, 2, 3, qd.TreeBudget.splash, .{ .acceptance = prior_params }, &.{}, &tree_before);
+    // Siblings under root must have strictly decreasing accept_cap < 1.0 for later siblings.
+    var saw_capped_sibling = false;
+    for (tree_before.slice()[1..]) |node| {
+        if (node.accept_cap < 1.0) saw_capped_sibling = true;
+    }
+    try std.testing.expect(saw_capped_sibling);
+
+    // Target consistently accepts the top path (10 -> 40 -> 999) for 64 rounds.
+    var target_argmax: [qd.MAX_TREE_NODES]i32 = @splat(999);
+    for (tree_before.slice(), 0..) |node, i| {
+        if (i == 0) target_argmax[i] = 10 else if (node.token_id == 10 and node.parent == 0) target_argmax[i] = 40;
+    }
+    const vr = try qd.verifyGreedyWithOptions(&tree_before, target_argmax[0..tree_before.len], .{});
+    try std.testing.expectEqualSlices(i32, &.{ 10, 40, 999 }, vr.emittedTokens());
+
+    for (0..qd.planner.refit_interval) |_| {
+        const added = budget.recordTree(&tree_before, vr.emittedTokens(), false);
+        try std.testing.expect(added > 0);
+    }
+    try std.testing.expect(budget.isFitted(false));
+    try std.testing.expect(!budget.isFitted(true));
+    const fitted_params = budget.params(false);
+    try std.testing.expect(!std.meta.eql(prior_params, fitted_params));
+
+    var tree_after: qd.TreeDraft = .{};
+    try qd.expandBestFirstTree(1, &cands, &probs, 2, 3, qd.TreeBudget.splash, .{ .acceptance = fitted_params }, &.{}, &tree_after);
+    try std.testing.expectEqual(tree_before.len, tree_after.len);
+    try std.testing.expect(tree_after.nodes[1].reach_prob != tree_before.nodes[1].reach_prob);
+
+    // 3. Fail-closed negative tests: non-finite CalibParams leave out_tree untouched.
+    var sentinel = qd.TreeDraft.initRoot(777);
+    _ = try sentinel.addChild(0, 888, 0.5);
+    var bad_slope = prior_params;
+    bad_slope.slope = std.math.nan(f32);
+    try std.testing.expectError(
+        qd.DrafterError.InvalidConfig,
+        qd.expandBestFirstTree(1, &cands, &probs, 2, 3, qd.TreeBudget.splash, .{ .acceptance = bad_slope }, &.{}, &sentinel),
+    );
+    var bad_bias = prior_params;
+    bad_bias.bias[7] = std.math.inf(f32);
+    try std.testing.expectError(
+        qd.DrafterError.InvalidConfig,
+        qd.expandBestFirstTree(1, &cands, &probs, 2, 3, qd.TreeBudget.splash, .{ .acceptance = bad_bias }, &.{}, &sentinel),
+    );
+    try std.testing.expectEqual(@as(u16, 2), sentinel.len);
+    try std.testing.expectEqual(@as(i32, 777), sentinel.nodes[0].token_id);
+    try std.testing.expectEqual(@as(i32, 888), sentinel.nodes[1].token_id);
+
+    // 4. Malformed parent ordering (parent >= row) fails closed in CalibStream.recordTree.
+    var bad_tree = qd.TreeDraft.initRoot(10);
+    _ = try bad_tree.addChild(0, 11, 0.8);
+    bad_tree.nodes[1].parent = 1; // invalid: parent >= row
+    var fresh = qd.VerifyBudget.initWithPrior(.dflash2);
+    try std.testing.expectEqual(@as(usize, 0), fresh.recordTree(&bad_tree, &.{ 11, 12 }, false));
+    try std.testing.expectEqual(@as(usize, 0), fresh.greedy.len);
+    try std.testing.expectEqual(@as(u64, 0), fresh.greedy.total_cycles);
+}
+
+test "quickdraft.c_abi (#2358): additive calibrated tree expansion and planner C ABI v5" {
+    const c = qd.c_abi;
+
+    // Additive struct sizes and offsets (existing ABI v5 structs unchanged).
+    try std.testing.expectEqual(@as(usize, 20), @sizeOf(c.QdTreeBudget));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(c.QdTreeBudget, "abi_version"));
+    try std.testing.expectEqual(@as(usize, 76), @sizeOf(c.QdCalibParams));
+    try std.testing.expectEqual(@as(usize, 72), @offsetOf(c.QdCalibParams, "abi_version"));
+
+    const pl = c.qd_planner_create(null) orelse return error.UnexpectedNull;
+    defer c.qd_planner_destroy(pl);
+    try std.testing.expectEqual(c.QD_OK, c.qd_planner_set_dflash2_prior(pl));
+
+    var cp: c.QdCalibParams = .{};
+    try std.testing.expectEqual(c.QD_OK, c.qd_planner_get_calib_params(pl, false, &cp));
+    try std.testing.expectEqual(c.QD_ABI_VERSION, cp.abi_version);
+    try std.testing.expectEqual(@as(u8, 0), cp.fitted);
+    try std.testing.expectEqual(qd.AcceptancePrior.dflash2.slope, cp.slope);
+    try std.testing.expectEqualSlices(f32, &qd.AcceptancePrior.dflash2.bias, &cp.bias);
+
+    const cands = [_]i32{ 10, 20, 30, 40, 50, 60 };
+    const probs = [_]f32{
+        0.85, 0.70, 0.30,
+        0.00, 0.00, 0.00,
+        0.00, 0.00, 0.00,
+        0.80, 0.60, 0.20,
+        0.75, 0.50, 0.10,
+        0.40, 0.20, 0.10,
+    };
+    const c_budget = c.QdTreeBudget{
+        .max_nodes = qd.SPLASH_TARGET_VERIFY_ROWS,
+        .max_children = qd.SPLASH_TREE_CHILDREN,
+        .min_nodes = 1,
+        .step_cost_ms = 0.0,
+        .base_cost_ms = 0.0,
+        .abi_version = c.QD_ABI_VERSION,
+    };
+
+    const t_c = c.qd_tree_create() orelse return error.UnexpectedNull;
+    defer c.qd_tree_destroy(t_c);
+
+    // 1. calib == NULL matches uncalibrated Zig expansion bit-for-bit.
+    try std.testing.expectEqual(
+        c.QD_OK,
+        c.qd_tree_expand_best_first(1, &cands, &probs, 2, 3, &c_budget, null, null, 0, t_c),
+    );
+    var t_zig_uncal: qd.TreeDraft = .{};
+    try qd.expandBestFirstTree(1, &cands, &probs, 2, 3, qd.TreeBudget.splash, .{}, &.{}, &t_zig_uncal);
+    try std.testing.expectEqual(t_zig_uncal.len, c.qd_tree_len(t_c));
+    var caps_buf: [16]f32 = @splat(-1.0);
+    try std.testing.expectEqual(c.QD_OK, c.qd_tree_fill_caps(t_c, &caps_buf, caps_buf.len));
+    for (0..t_zig_uncal.len) |i| {
+        try std.testing.expectEqual(@as(f32, 1.0), caps_buf[i]);
+    }
+
+    // 2. calib != NULL matches calibrated Zig expansion bit-for-bit (tokens, caps, recordTree).
+    try std.testing.expectEqual(
+        c.QD_OK,
+        c.qd_tree_expand_best_first(1, &cands, &probs, 2, 3, &c_budget, &cp, null, 0, t_c),
+    );
+    var t_zig_cal: qd.TreeDraft = .{};
+    try qd.expandBestFirstTree(
+        1,
+        &cands,
+        &probs,
+        2,
+        3,
+        qd.TreeBudget.splash,
+        .{ .acceptance = qd.VerifyBudget.initWithPrior(.dflash2).params(false) },
+        &.{},
+        &t_zig_cal,
+    );
+    try std.testing.expectEqual(t_zig_cal.len, c.qd_tree_len(t_c));
+    try std.testing.expectEqual(c.QD_OK, c.qd_tree_fill_caps(t_c, &caps_buf, caps_buf.len));
+    for (0..t_zig_cal.len) |i| {
+        try std.testing.expectEqual(@as(u32, @bitCast(t_zig_cal.nodes[i].accept_cap)), @as(u32, @bitCast(caps_buf[i])));
+    }
+
+    const targets = [_]i32{ 10, 40, 999 };
+    for (0..qd.planner.refit_interval) |_| {
+        const recorded = c.qd_planner_record_tree_outcome(pl, t_c, &targets, targets.len, false);
+        try std.testing.expect(recorded > 0);
+    }
+    try std.testing.expectEqual(c.QD_OK, c.qd_planner_get_calib_params(pl, false, &cp));
+    try std.testing.expectEqual(@as(u8, 1), cp.fitted);
+
+    // 3. Fail-closed C ABI negative checks leave qd_last_error() non-empty.
+    var bad_budget = c_budget;
+    bad_budget.abi_version = 4;
+    try std.testing.expectEqual(
+        c.QD_ERR_INVALID_ARG,
+        c.qd_tree_expand_best_first(1, &cands, &probs, 2, 3, &bad_budget, &cp, null, 0, t_c),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c.qd_last_error()), "QD_ABI_VERSION=5") != null);
+
+    var bad_calib = cp;
+    bad_calib.abi_version = 0;
+    try std.testing.expectEqual(
+        c.QD_ERR_INVALID_ARG,
+        c.qd_tree_expand_best_first(1, &cands, &probs, 2, 3, &c_budget, &bad_calib, null, 0, t_c),
+    );
+    try std.testing.expect(std.mem.span(c.qd_last_error()).len > 0);
+
+    try std.testing.expectEqual(
+        c.QD_ERR_INVALID_ARG,
+        c.qd_tree_expand_best_first(1, null, &probs, 2, 3, &c_budget, &cp, null, 0, t_c),
+    );
+    try std.testing.expectEqual(
+        c.QD_ERR_INVALID_SHAPE,
+        c.qd_tree_fill_caps(t_c, &caps_buf, 1),
+    );
+    try std.testing.expectEqual(c.QD_ERR_INVALID_ARG, c.qd_planner_set_dflash2_prior(null));
+    try std.testing.expectEqual(c.QD_ERR_INVALID_ARG, c.qd_planner_get_calib_params(pl, false, null));
+    try std.testing.expectEqual(c.QD_ERR_INVALID_ARG, c.qd_planner_record_tree_outcome(pl, t_c, null, 1, false));
+
+    // Malformed tree parent ordering refused with QD_ERR_INVALID_TREE.
+    const t_bad: *qd.TreeDraft = @ptrCast(@alignCast(t_c));
+    t_bad.nodes[1].parent = 1;
+    try std.testing.expectEqual(
+        c.QD_ERR_INVALID_TREE,
+        c.qd_planner_record_tree_outcome(pl, t_c, &targets, targets.len, false),
+    );
+    try std.testing.expect(std.mem.span(c.qd_last_error()).len > 0);
+}
+
 // ── 8. #1100 PR 2: Tree Extensions, Lookup/PLD Parity & Round-Ladder Replay ─
 
 test "quickdraft.tree (#1100 PR2): isLinearChain, fillGdnTreeTable exact layout, and resolveLongestAcceptedPath EOS parity" {
