@@ -299,6 +299,25 @@ def corrupt_exchanged_restores_prior(root):
     run(frozen)
     require(store_lock.read_bytes() == lock.read_bytes(), "the next --frozen did not renew the lock in the store")
     print("PASS refresh-without-space", flush=True)
+    # After the swap an error stays one, and the next command recovers.
+    store_lock.write_bytes(old_copy)
+    run(frozen, "fail:after-exchange")
+    run(frozen)
+    consistent(live())
+    require(store_lock.read_bytes() == lock.read_bytes(), "no recovery after an error behind the swap")
+    # A kill between the swap and the removal leaves the replaced files. gc removes them, although their lock is old.
+    run(("gc",))
+    slots = lambda: {p.name for p in Path(".qpk-history").glob("qpk-*")}
+    before = slots()
+    store_lock.write_bytes(old_copy)
+    run(frozen, "crash:published")
+    left = slots() - before
+    require(len(left) == 1, f"the kill left {left}, so this case tests nothing")
+    run(("recover",))
+    require(f"would remove .qpk-history/{min(left)}" in run(("gc", "--dry-run")), "gc --dry-run does not count the replaced files")
+    run(("gc",))
+    require(slots() == before, f"gc kept the replaced files: {before} -> {slots()}")
+    print("PASS refresh-stopped", flush=True)
     # The same during a rollback: recovery returns to the generation and lock from before it (#1801).
     seed(root, "corrupt-exchanged-rollback")
     run()

@@ -1747,6 +1747,25 @@ sys.exit(rc)
         self.call("verify")
         self.manifest.write_bytes(before)
 
+    def test_rollback_names_the_commands_that_help(self):
+        """Only `qpk lock` selects a version for a package that the older lock does not have."""
+        self.package("kept", self.declared("  kind: lib\n", "kept"))
+        self.call("add", "../kept")
+        address = self.git_package("ranged", self.declared("  kind: lib\n", "ranged")).rpartition("@")[0]
+        subprocess.run(["git", "tag", "v1.0.0"], cwd=self.root/"ranged", check=True)
+        self.call("add", address+"@^1.0.0")
+        self.assertIn("to complete it, run `qpk lock && qpk install`", self.call("rollback").stderr)
+        self.call("install", reject=True)
+        self.call("lock")
+        self.call("install")
+        self.call("verify")
+        # A local folder needs no version, so `qpk install` is enough.
+        self.package("near", self.declared("  kind: lib\n", "near"))
+        self.call("add", "../near")
+        self.assertIn("to complete it, run `qpk install`", self.call("rollback").stderr)
+        self.call("install")
+        self.call("verify")
+
     def test_add_says_what_it_replaces(self):
         for parent in ("x", "y"):
             (self.root/parent).mkdir()

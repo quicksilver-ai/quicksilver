@@ -12734,7 +12734,7 @@ fn publishStage(
     if (old) |bytes| try activation.writeFileDurable(a, io, try childPath(a, slot.*, "lock"), bytes);
     switch (replaced) {
         .older_version => try history_mod.displaced(a, io, unfinished, slot.*),
-        .same_files => try history_mod.passOn(a, io, unfinished),
+        .same_files => try history_mod.passOn(a, io, unfinished, slot.*),
     }
     try checkpoint("crash:slot-written");
     slot.* = try gen.finishTemp(a, slot.*);
@@ -12957,16 +12957,63 @@ fn unsealAfterRollback(a: Allocator, gen: *const activation.Generation, lf: *man
     var m = try manifest.Manifest.parseFromYaml(a, text);
     defer m.deinit();
     var changed = false;
+    var lacks = false;
     for (lf.sections.items) |*sec| {
         if (sec.resolution == null or try @import("resolution.zig").fitsProject(a, sec, &m, fsopen.CWD)) continue;
         sec.resolution = null;
         changed = true;
+        if (try lacksCommit(a, sec, &m)) lacks = true;
     }
     if (!changed) return;
     try gen.writeLockOnly(try lf.serialize(a));
     std.debug.print("qpk rollback: {s} does not fit {s}; to complete it, run {f}\n", .{
-        manifest.LOCK_FILE, manifest.MANIFEST_FILE, process_scope.here(&.{.{ .id = .install }}),
+        manifest.LOCK_FILE,
+        manifest.MANIFEST_FILE,
+        if (lacks) process_scope.here(&.{ .{ .id = .lock }, .{ .id = .install } }) else process_scope.here(&.{.{ .id = .install }}),
     });
+}
+
+/// Whether `m` asks for a package whose version `sec` does not have. `qpk install` then stops, because only
+/// `qpk lock` selects versions. A local folder has none.
+fn lacksCommit(a: Allocator, sec: *const manifest.LockSection, m: *const manifest.Manifest) !bool {
+    const view: manifest.Lockfile = .{ .allocator = a, .entries = sec.entries };
+    const root = try manifest.formatRootFromAlloc(a, m.name);
+    defer a.free(root);
+    for (m.deps.items) |*dep| {
+        if (dep.optional or dep.source == .path or !dep.matchesEndpoint(sec.backend)) continue;
+        const base_id = try manifest.baseIdentitySha256(a, dep);
+        defer a.free(base_id);
+        if (findMatchingRecord(a, &view, dep, base_id, root) == null) return true;
+    }
+    return false;
+}
+
+test "error-path: lacksCommit" {
+    const runs = try @import("qsgate").run(struct {
+        fn body(a: Allocator) !void {
+            var m = try manifest.Manifest.parseFromYaml(a, "package:\n  name: app\nlibs:\n  near:\n    source: path\n    path: near\n  far:\n    source: git\n    url: https://host/far.git\n    rev: v1\n");
+            defer m.deinit();
+            var edges = [_]manifest.LockEdge{.{ .from = @constCast("root:app"), .want = @constCast("rev:v1") }};
+            var entries = [_]manifest.LockEntry{.{
+                .name = @constCast("far"),
+                .kind = .lib,
+                .source = .git,
+                .resolved = @constCast("git+https://host/far.git"),
+                .base_identity_sha256 = try manifest.baseIdentitySha256(a, m.findDepConst("far").?),
+                .sha256 = @constCast(""),
+                .edges = .fromOwnedSlice(&edges),
+            }};
+            defer a.free(entries[0].base_identity_sha256.?);
+            var sec: manifest.LockSection = .{ .key = @constCast("cpu/linux/x86_64"), .backend = @constCast("cpu"), .os = @constCast("linux"), .arch = @constCast("x86_64") };
+            try std.testing.expect(try lacksCommit(a, &sec, &m));
+            sec.entries = .fromOwnedSlice(&entries);
+            try std.testing.expect(!try lacksCommit(a, &sec, &m));
+            // The lock has another version than quickpack.yaml asks for.
+            edges[0].want = @constCast("rev:v0");
+            try std.testing.expect(try lacksCommit(a, &sec, &m));
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
 }
 
 fn reportRollback(a: Allocator, before: ?[]const u8, after: *const manifest.Lockfile, section: InstalledSection) !void {

@@ -22,6 +22,8 @@ const root = fetcher.HISTORY_DIR;
 const live = manifest.STORE_DIR;
 const pointer_name = store_mod.PREVIOUS_NAME;
 const lock_name = store_mod.LOCK_NAME;
+/// In a slot whose store has the same files as the installed one.
+const discard_name = "discard";
 const hf_partial_dir_name = fetcher.HF_PARTIAL_DIR_NAME;
 
 pub const Report = struct {
@@ -273,8 +275,10 @@ pub fn displaced(gpa: Allocator, io: std.Io, stage: []const u8, slot: []const u8
 }
 
 /// The same for a publish that replaces the installed store with the same files: the way back stays as it
-/// is, and the caller removes the replaced store with `discard`.
-pub fn passOn(a: Allocator, io: std.Io, stage: []const u8) !void {
+/// is, and the caller removes the replaced store with `discard`. If the command is killed before that,
+/// the marker in `slot` lets `gc` remove it, whatever its lock says.
+pub fn passOn(a: Allocator, io: std.Io, stage: []const u8, slot: []const u8) !void {
+    try activation.writeFileDurable(a, io, try child(a, slot, discard_name), "");
     try writePointer(a, io, stage, try firstFit(a, live, &.empty));
 }
 
@@ -309,7 +313,7 @@ pub fn discardIfEmpty(gpa: Allocator, slot: []const u8) !void {
 
 /// Removes `slot`, which no pointer names.
 pub fn discard(a: Allocator, slot: []const u8) !void {
-    var dir =try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .project, .max_bytes = 0 });
+    var dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .project, .max_bytes = 0 });
     defer dir.close();
     try activation.trashSlot(a, dir.fd, std.fs.path.basename(slot), dir.fd);
     sweepTrashNonFatal(a, dir.fd);
@@ -417,6 +421,10 @@ fn inspect(a: Allocator, path: [:0]const u8) !Slot {
         slot.unknown = try it.next() != null;
         // An empty slot is what a killed command leaves.
         slot.keep = slot.unknown;
+        return slot;
+    }
+    if (try kind(a, try child(a, path, discard_name)) == .file) {
+        slot.keep = false;
         return slot;
     }
     slot.published = (try kind(a, try child(a, store, lock_name))) == .file;
@@ -790,13 +798,18 @@ test "error-path: isPublished, head, isInstalled, ownLock, ownSection, digestOf,
                 _ = try slotFit(b, old_slot, &why);
                 try std.testing.expect(try installedDigest(b, &why) != null);
                 try std.testing.expectEqualStrings("qpk-OLD001", (try firstFit(b, live, &.empty)).?);
-                try passOn(b, io_in, "stage");
+                // A run that stopped earlier can have left its marker.
+                try dir.deleteTree(io_in, root ++ "/qpk-SAME01");
+                try dir.createDirPath(io_in, root ++ "/qpk-SAME01/store");
+                try dir.writeFile(io_in, .{ .sub_path = root ++ "/qpk-SAME01/store/" ++ lock_name, .data = "version: 4\nsections: {}\n" });
+                try std.testing.expect((try inspect(b, root ++ "/qpk-SAME01")).keep);
+                try passOn(b, io_in, "stage", root ++ "/qpk-SAME01");
                 try Project.expectPointer(io_in, dir, "stage/" ++ pointer_name, "qpk-OLD001");
+                try std.testing.expect(!(try inspect(b, root ++ "/qpk-SAME01")).keep);
+                try discard(b, root ++ "/qpk-SAME01");
                 try writePointer(b, io_in, "stage", null);
                 try Project.expectPointer(io_in, dir, "stage/" ++ pointer_name, null);
-                try dir.createDirPath(io_in, root ++ "/qpk-GONE01/store/x");
-                try discard(b, root ++ "/qpk-GONE01");
-                try std.testing.expectEqual(@as(?fsopen.Kind, null), try kind(b, root ++ "/qpk-GONE01"));
+                try std.testing.expectEqual(@as(?fsopen.Kind, null), try kind(b, root ++ "/qpk-SAME01"));
             }
             try displaced(a, io_in, "stage", Project.unfinished);
             try Project.expectPointer(io_in, dir, "stage/" ++ pointer_name, "qpk-SLOT01");
