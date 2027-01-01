@@ -1314,6 +1314,9 @@ pub const InstallOptions = struct {
     registry_names: []const []const u8 = &.{},
     /// Internal: the walk only reads the graph (`lookForTakenNames`).
     look_only: bool = false,
+    /// Internal: a walk notes its builds here and runs them when it knows the whole graph. Null: the
+    /// build runs at once.
+    pending_builds: ?*PendingBuilds = null,
 
     fn lockedAdapter(self: *const InstallOptions) ?[]const u8 {
         return if (self.locked_entry) |e| e.adapter else null;
@@ -6263,12 +6266,6 @@ pub fn installDepWithOptions(
         }
     }
 
-    const effective_run_dep_build = options.run_builds and !skip_build_prebuilt;
-    const ran_build = effective_build != null and effective_run_dep_build;
-    var computed_build_key: ?[64]u8 = null;
-    var key_machine: approval.Machine = .{};
-    defer key_machine.deinit(allocator);
-    var built_hit_digest: ?[64]u8 = null;
     if (effective_build == null and !skip_build_prebuilt) {
         const slot_name = options.build_name orelse options.store_name orelse dep.name;
         const asked = if (options.request) |request|
@@ -6284,8 +6281,7 @@ pub fn installDepWithOptions(
             );
         };
     }
-    if (effective_build) |bcmd| {
-        const slot_name = options.build_name orelse options.store_name orelse dep.name;
+    if (effective_build != null) {
         if (skip_build_prebuilt and options.run_builds and !dep.hasDefaultBackendBuild()) {
             const package_build = manifest.resolveBuildCommand(.{
                 .mode = .install,
@@ -6299,61 +6295,321 @@ pub fn installDepWithOptions(
                 .{ dep.name, process_scope.here(&.{.{ .id = .lock, .args = &.{"--from-source"} }}) },
             );
         }
-        if (!effective_run_dep_build and !skip_build_prebuilt and options.report_skipped_builds and options.request == null) {
+        if (!options.run_builds and !skip_build_prebuilt and options.report_skipped_builds and options.request == null) {
             std.debug.print("qpk: note: skipped build for '{s}' (--no-build); run {f} to build\n", .{ dep.name, process_scope.here(&.{.{ .id = .install }}) });
         }
-        const id = manifest.slotKeyDigest(base_id, resolved_commit);
-        const triple = options.target_triple;
-        const fallback_sec = try manifest.formatSectionKeyAlloc(
-            allocator,
-            triple.backend,
-            triple.os,
-            triple.arch,
-        );
-        defer allocator.free(fallback_sec);
-        const sec_key = options.section_key orelse fallback_sec;
-        // Single build-key owner (#1271 + #1272 + #1274).
-        if (!skip_build_prebuilt) if (options.machine) |source| {
-            key_machine = source.forPackage(allocator, dep.kind, slot_name) catch |err| return ioErr(err);
-        };
-        const token = approval.digestCommand(options.build_path, slot_name, bcmd, &pre_digest, &prepared, &id, active_endpoint, sec_key, overlay_ptr, applied_patches.items, &key_machine);
-        computed_build_key = token;
+    }
 
-        if (options.request != null or (options.enforce_approval and effective_run_dep_build)) {
-            const build_info: approval.PromptInfo = .{
-                .name = slot_name,
-                .section_key = sec_key,
-                .source_digest = &pre_digest,
-                .command = bcmd,
-                .env = if (overlay_ptr) |ov| &ov.env else null,
-            };
+    if (options.stage_receipt) |rec| {
+        const slot_name = options.store_name orelse dep.name;
+        if (skip_build_prebuilt and prebuilt_asset_name != null and prebuilt_asset_sha256 != null) {
+            const pb_sha = prebuilt_asset_sha256.?;
+            const pb_tree = prebuilt_tree_digest orelse try sha256Path(allocator, install_rel);
+            try rec.upsertPrebuilt(dep.kind, slot_name, pb_sha, prepared, pb_tree, prebuilt_asset_name.?, pb_sha);
+        } else rec.remove(dep.kind, slot_name);
+    }
+
+    const id = manifest.slotKeyDigest(base_id, resolved_commit);
+    const build: ?PackageBuild = if (effective_build != null and !skip_build_prebuilt) .{
+        .dep = dep,
+        .name = options.build_name orelse options.store_name orelse dep.name,
+        .store_name = options.store_name orelse dep.name,
+        .tree = install_rel,
+        .command = effective_build.?,
+        .pkg = effective_pkg_manifest,
+        .overlay = overlay_ptr,
+        .is_adapted = (adapted_opt != null and adapted_opt.?.manifest != null) or (cloned_prepared_tree and resolved_adapter != null),
+        .source = pre_digest,
+        .prepared = prepared,
+        .id = id,
+        .patches = applied_patches.items,
+        .warnings = &scan_warnings,
+    } else null;
+    if (build) |*b| {
+        if (options.pending_builds) |pending| {
+            try pending.put(allocator, b);
+        } else {
+            var key_machine: approval.Machine = .{};
+            defer key_machine.deinit(allocator);
+            const token = try b.keyAlloc(allocator, active_endpoint, &options, &.{}, &key_machine);
             if (options.request) |request| {
-                if (request.include_transitive or std.mem.eql(u8, request.name, slot_name)) {
-                    try request.record(allocator, token);
-                    const text = try approval.describeAlloc(allocator, build_info, &token);
-                    defer allocator.free(text);
-                    std.debug.print("{s}", .{text});
-                }
-            } else {
-                approval.ensureApproved(allocator, io, options.home_env, token, if (options.prompt_approval) build_info else null) catch |err| switch (err) {
-                    error.OutOfMemory => return FetchError.OutOfMemory,
-                    else => {
-                        if (options.approval_remedy) |remedy| {
-                            std.debug.print("qpk: unapproved build for {s}. Run interactively on a TTY or run:\n  {s}\n", .{ slot_name, remedy });
-                        } else if (options.approval_remedy_update) {
-                            std.debug.print("qpk: unapproved build for {s}. Run interactively on a TTY or run:\n  {f}\n", .{ slot_name, process_scope.here(&.{ .{ .id = .approve, .args = &.{ "--update", slot_name } }, .{ .id = .update } }).bare() });
-                        } else {
-                            std.debug.print("qpk: unapproved build for {s}. Run interactively on a TTY or run {f} with the same target.\n", .{ slot_name, process_scope.here(&.{.{ .id = .approve, .args = &.{slot_name} }}) });
-                        }
-                        return FetchError.BuildApprovalRequired;
-                    },
-                };
+                try b.recordRequest(allocator, &options, request, &token);
+            } else if (options.enforce_approval and options.run_builds) {
+                try b.requirePermit(allocator, io, &options, token);
             }
+            try runPackageBuild(allocator, io, b, active_endpoint, &options, token, &key_machine, "", &.{});
         }
-        const look_up_build = if (effective_run_dep_build)
+    }
+    if (dep.kind == .backend) {
+        try validateBackendLibraries(allocator, install_rel, dep, effective_pkg_manifest, active_endpoint, options.target_triple.os);
+    }
+
+    // Lock v5 (#1272): portable `quickpack.lock` records `prepared_sha256` (never post-build
+    // output hashes). In-memory `entry.sha256` mirrors `prepared_sha256` for compatibility.
+    var pins = try identity_opt.?.pinsAlloc(allocator);
+    errdefer pins.deinit(allocator);
+    const name_dup = try allocator.dupe(u8, options.store_name orelse dep.name);
+    errdefer allocator.free(name_dup);
+    const subdir_dup = if (dep.subdir) |sd| try allocator.dupe(u8, sd) else null;
+    errdefer if (subdir_dup) |sd| allocator.free(sd);
+
+    // Commit staged tree into `final_install_rel` only after all verification, builds, and
+    // allocations have succeeded (#53). Flat `plugins/` and `backends/` copies are owned
+    // solely by the transactional path (`runtimeLibrariesEntries` on private `stage/` +
+    // `activation.Generation.publish`), so standalone installs never mutate live flat dirs.
+    const commit_outcome = try commitStagedInstall(allocator, install_rel, final_install_rel);
+    if (commit_outcome == .moved) {
+        keep_staged_dir = true;
+    }
+
+    return pins.into(.{
+        .name = name_dup,
+        .kind = dep.kind,
+        .source = dep.source,
+        .resolved = resolved.?,
+        .subdir = subdir_dup,
+        .base_identity_sha256 = base_id,
+        .commit = resolved_commit,
+        .tag = resolved_tag,
+        .archive_name = resolved_archive_name,
+        .archive_kind = resolved_archive_kind,
+        .archive_sha256 = resolved_archive_sha256,
+        .patches = applied_patches,
+        .limits = dep.archive_limits,
+        .sha256 = pins.sha256,
+        .built = derived_built,
+    });
+}
+
+/// A package that a build finds beside its own, at `place` in the build folder.
+const BuildInput = struct {
+    place: []const u8,
+    /// The installed files of that package.
+    tree: []const u8,
+    key: [64]u8,
+
+    fn lessThan(_: void, a: BuildInput, b: BuildInput) bool {
+        return std.mem.lessThan(u8, a.place, b.place);
+    }
+};
+
+/// The build of one package whose files are fetched, checked and prepared. Everything is borrowed.
+const PackageBuild = struct {
+    dep: *const manifest.DepSpec,
+    /// The name of the package in the build key and in messages.
+    name: []const u8,
+    /// Its name in the store that it is installed in.
+    store_name: []const u8,
+    /// The folder with the prepared files. The build replaces it.
+    tree: []const u8,
+    command: manifest.BuildCommandView,
+    pkg: ?*const manifest.Manifest,
+    overlay: ?*const adapter.AdapterOverlay,
+    is_adapted: bool,
+    source: [64]u8,
+    prepared: [64]u8,
+    /// The slot key of the package.
+    id: [32]u8,
+    patches: []const manifest.LockedPatch,
+    warnings: *scanner.WarningPrinter,
+
+    /// Single build-key owner (#1271 + #1272 + #1274). `inputs` are sorted. A package without them keeps
+    /// the key that it always had.
+    fn keyAlloc(
+        self: *const PackageBuild,
+        allocator: Allocator,
+        active_endpoint: []const u8,
+        options: *const InstallOptions,
+        inputs: []const BuildInput,
+        machine: *approval.Machine,
+    ) FetchError![64]u8 {
+        if (options.machine) |source| {
+            machine.* = source.forPackage(allocator, self.dep.kind, self.name) catch |err| return ioErr(err);
+        }
+        const sec_key = try sectionKeyAlloc(allocator, options);
+        defer allocator.free(sec_key);
+        const own = approval.digestCommand(options.build_path, self.name, self.command, &self.source, &self.prepared, &self.id, active_endpoint, sec_key, self.overlay, self.patches, machine);
+        if (inputs.len == 0) return own;
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        manifest.hashField(&hash, "qpk-build-tree-v1");
+        manifest.hashField(&hash, &own);
+        for (inputs) |*input| {
+            manifest.hashField(&hash, input.place);
+            manifest.hashField(&hash, &input.key);
+        }
+        var raw: [32]u8 = undefined;
+        hash.final(&raw);
+        return std.fmt.bytesToHex(raw, .lower);
+    }
+
+    fn sectionKeyAlloc(allocator: Allocator, options: *const InstallOptions) FetchError![]u8 {
+        if (options.section_key) |key| return allocator.dupe(u8, key);
+        const t = options.target_triple;
+        return manifest.formatSectionKeyAlloc(allocator, t.backend, t.os, t.arch);
+    }
+
+    fn promptInfo(self: *const PackageBuild, section_key: []const u8) approval.PromptInfo {
+        return .{
+            .name = self.name,
+            .section_key = section_key,
+            .source_digest = &self.source,
+            .command = self.command,
+            .env = if (self.overlay) |ov| &ov.env else null,
+        };
+    }
+
+    /// For `qpk approve`: shows the build and notes its key, if the command asks for this package.
+    fn recordRequest(self: *const PackageBuild, allocator: Allocator, options: *const InstallOptions, request: *approval.Request, token: *const [64]u8) FetchError!void {
+        if (!request.include_transitive and !std.mem.eql(u8, request.name, self.name)) return;
+        try request.record(allocator, token.*);
+        const sec_key = try sectionKeyAlloc(allocator, options);
+        defer allocator.free(sec_key);
+        const text = try approval.describeAlloc(allocator, self.promptInfo(sec_key), token);
+        defer allocator.free(text);
+        std.debug.print("{s}", .{text});
+    }
+
+    fn requirePermit(self: *const PackageBuild, allocator: Allocator, io: std.Io, options: *const InstallOptions, token: [64]u8) FetchError!void {
+        const sec_key = try sectionKeyAlloc(allocator, options);
+        defer allocator.free(sec_key);
+        approval.ensureApproved(allocator, io, options.home_env, token, if (options.prompt_approval) self.promptInfo(sec_key) else null) catch |err| switch (err) {
+            error.OutOfMemory => return FetchError.OutOfMemory,
+            else => {
+                if (options.approval_remedy) |remedy| {
+                    std.debug.print("qpk: unapproved build for {s}. Run interactively on a TTY or run:\n  {s}\n", .{ self.name, remedy });
+                } else if (options.approval_remedy_update) {
+                    std.debug.print("qpk: unapproved build for {s}. Run interactively on a TTY or run:\n  {f}\n", .{ self.name, process_scope.here(&.{ .{ .id = .approve, .args = &.{ "--update", self.name } }, .{ .id = .update } }).bare() });
+                } else {
+                    std.debug.print("qpk: unapproved build for {s}. Run interactively on a TTY or run {f} with the same target.\n", .{ self.name, process_scope.here(&.{.{ .id = .approve, .args = &.{self.name} }}) });
+                }
+                return FetchError.BuildApprovalRequired;
+            },
+        };
+    }
+};
+
+/// Builds that a walk has found and not run, by slot key. They stay over a walk that starts again,
+/// because that walk does not fetch the same files a second time.
+pub const PendingBuilds = struct {
+    map: std.AutoHashMapUnmanaged([32]u8, Entry) = .empty,
+
+    const Entry = struct {
+        dep: manifest.DepSpec,
+        source: [64]u8,
+        prepared: [64]u8,
+        patches: std.ArrayListUnmanaged(manifest.LockedPatch),
+        warnings: scanner.WarningPrinter,
+
+        fn deinit(self: *Entry, a: Allocator) void {
+            self.dep.deinit(a);
+            for (self.patches.items) |*p| p.deinit(a);
+            self.patches.deinit(a);
+            self.warnings.deinit();
+        }
+    };
+
+    /// Takes over the warnings that were printed already, so that the scan after the build repeats none.
+    fn put(self: *PendingBuilds, a: Allocator, build: *const PackageBuild) Allocator.Error!void {
+        try self.map.ensureUnusedCapacity(a, 1);
+        var dep = try build.dep.clone(a);
+        errdefer dep.deinit(a);
+        var patches: std.ArrayListUnmanaged(manifest.LockedPatch) = .empty;
+        errdefer {
+            for (patches.items) |*p| p.deinit(a);
+            patches.deinit(a);
+        }
+        try patches.ensureTotalCapacity(a, build.patches.len);
+        for (build.patches) |*p| {
+            const path = try a.dupe(u8, p.path);
+            errdefer a.free(path);
+            patches.appendAssumeCapacity(.{ .path = path, .sha256 = try a.dupe(u8, p.sha256) });
+        }
+        if (self.map.fetchRemove(build.id)) |old| {
+            var value = old.value;
+            value.deinit(a);
+        }
+        self.map.putAssumeCapacity(build.id, .{
+            .dep = dep,
+            .source = build.source,
+            .prepared = build.prepared,
+            .patches = patches,
+            .warnings = build.warnings.*,
+        });
+        build.warnings.* = .{ .allocator = a };
+    }
+
+    fn deinit(self: *PendingBuilds, a: Allocator) void {
+        var it = self.map.valueIterator();
+        while (it.next()) |entry| entry.deinit(a);
+        self.map.deinit(a);
+    }
+};
+
+/// Puts the package at `own_place` and every input at its place into the empty folder `root`, as they
+/// lie in their repository. Two packages at one place, or one inside another, are refused.
+fn layOutBuild(allocator: Allocator, io: std.Io, root: []const u8, name: []const u8, tree: []const u8, own_place: []const u8, inputs: []const BuildInput) FetchError!void {
+    for (inputs, 0..) |*input, i| {
+        const clash: ?[]const u8 = if (own_place.len > 0 and (isSameOrInside(own_place, input.place) or isSameOrInside(input.place, own_place)))
+            own_place
+        else for (inputs[0..i]) |*other| {
+            if (isSameOrInside(other.place, input.place) or isSameOrInside(input.place, other.place)) break other.place;
+        } else null;
+        if (clash) |place| {
+            std.debug.print("qpk: cannot build '{s}': it needs one package in '{s}' and one in '{s}', and one of these folders holds the other\n", .{ name, place, input.place });
+            return FetchError.DuplicateDependency;
+        }
+    }
+    try cloneTreeTo(allocator, io, tree, root, own_place);
+    for (inputs) |*input| {
+        const dst = try childPath(allocator, root, input.place);
+        defer allocator.free(dst);
+        if (statKindNoFollow(allocator, dst) != null) {
+            std.debug.print("qpk: cannot build '{s}': it has its own folder '{s}', where the build needs another package\n", .{ name, input.place });
+            return FetchError.DuplicateDependency;
+        }
+        try cloneTreeTo(allocator, io, input.tree, root, input.place);
+    }
+}
+
+fn cloneTreeTo(allocator: Allocator, io: std.Io, tree: []const u8, root: []const u8, place: []const u8) FetchError!void {
+    const dst = if (place.len == 0) try allocator.dupe(u8, root) else try childPath(allocator, root, place);
+    defer allocator.free(dst);
+    std.Io.Dir.cwd().createDirPath(io, dst) catch |err| return ioErr(err);
+    var from = store.Dir.openPath(allocator, tree) catch |err| return hashMapErr(err);
+    defer from.close();
+    var to = store.Dir.openPath(allocator, dst) catch |err| return hashMapErr(err);
+    defer to.close();
+    _ = fsopen.cloneOrCopyTreeAt(allocator, from.fd, to.fd, .{ .preserve_relative_symlinks = true }) catch |err| return hashMapFsErr(err);
+}
+
+/// Takes the build `token` from the shared store, or runs it, and replaces `build.tree` with the result.
+/// `own_place` and `inputs` say how the build folder is laid out.
+fn runPackageBuild(
+    allocator: Allocator,
+    io: std.Io,
+    build: *const PackageBuild,
+    active_endpoint: []const u8,
+    options: *const InstallOptions,
+    token: [64]u8,
+    key_machine: *const approval.Machine,
+    own_place: []const u8,
+    inputs: []const BuildInput,
+) FetchError!void {
+    const dep = build.dep;
+    const slot_name = build.name;
+    const install_rel = build.tree;
+    const prepared = build.prepared;
+    const bcmd = build.command;
+    const overlay_ptr = build.overlay;
+    const staging_parent = try store.storeSubPath(allocator, std.mem.trimEnd(u8, options.store_root, "/"), ".staging");
+    defer allocator.free(staging_parent);
+    defer pruneEmptyDir(allocator, staging_parent);
+    var built_hit_digest: ?[64]u8 = null;
+    {
+        const look_up_build = if (options.run_builds)
             !options.rebuild
         else
-            options.reuse_builds and !skip_build_prebuilt and options.section_build_mode == .build and
+            options.reuse_builds and options.section_build_mode == .build and
                 try hasPermit(allocator, io, options.home_env, token);
         if (look_up_build) {
             if (options.global_store) |gs| {
@@ -6380,7 +6636,7 @@ pub fn installDepWithOptions(
                 }
             }
         }
-        if (effective_run_dep_build) {
+        if (options.run_builds) {
             if (built_hit_digest == null) {
                 // `--offline` must never execute arbitrary build commands: if `store/built/<build_key>`
                 // is absent (or skipped via `--rebuild`), fail closed with `StoreMiss` (#1398).
@@ -6420,13 +6676,9 @@ pub fn installDepWithOptions(
                 const build_work = try makeUniqueStagingDirIn(allocator, io, build_parent, "bwork", dep.name);
                 defer allocator.free(build_work);
                 defer fsopen.deleteRelTreeBestEffort(allocator, build_work);
-                {
-                    var prep_dir_h = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
-                    defer prep_dir_h.close();
-                    var work_dir_h = store.Dir.openPath(allocator, build_work) catch |err| return hashMapErr(err);
-                    defer work_dir_h.close();
-                    _ = fsopen.cloneOrCopyTreeAt(allocator, prep_dir_h.fd, work_dir_h.fd, .{ .preserve_relative_symlinks = true }) catch |err| return hashMapFsErr(err);
-                }
+                try layOutBuild(allocator, io, build_work, slot_name, install_rel, own_place, inputs);
+                const own_work = if (own_place.len == 0) try allocator.dupe(u8, build_work) else try childPath(allocator, build_work, own_place);
+                defer allocator.free(own_work);
 
                 const scratch = try makeUniqueStagingDirIn(allocator, io, build_parent, "build", dep.name);
                 defer allocator.free(scratch);
@@ -6441,7 +6693,7 @@ pub fn installDepWithOptions(
                 }
                 switch (bcmd) {
                     .shell => |cmd_str| {
-                        const run = try ShellBuild.of(allocator, build_work, cmd_str, dep.name);
+                        const run = try ShellBuild.of(allocator, own_work, cmd_str, dep.name);
                         defer run.deinit(allocator);
                         try tools.runVoid(allocator, io, .build_dep, .{
                             .cwd = .{ .path = run.dir },
@@ -6453,7 +6705,7 @@ pub fn installDepWithOptions(
                         });
                     },
                     .exec => |exec_slice| try tools.runVoid(allocator, io, .build_dep_argv, .{
-                        .cwd = .{ .path = build_work },
+                        .cwd = .{ .path = own_work },
                         .build_argv = exec_slice,
                         .build_home = home,
                         .ceiling_dir = parentDirOf(build_work),
@@ -6462,9 +6714,16 @@ pub fn installDepWithOptions(
                     }),
                 }
 
-                try admitTree(allocator, build_work);
+                // Only a package at the top can hold its inputs. They are not a part of it.
+                if (own_place.len == 0) for (inputs) |*input| {
+                    const first = if (std.mem.indexOfScalar(u8, input.place, '/')) |i| input.place[0..i] else input.place;
+                    const held = try childPath(allocator, build_work, if (std.mem.eql(u8, first, manifest.STORE_DIR)) first else input.place);
+                    defer allocator.free(held);
+                    try deleteRelTreeFsopen(allocator, held);
+                };
+                try admitTree(allocator, own_work);
                 {
-                    var work_dir_h = store.Dir.openPath(allocator, build_work) catch |err| return hashMapErr(err);
+                    var work_dir_h = store.Dir.openPath(allocator, own_work) catch |err| return hashMapErr(err);
                     defer work_dir_h.close();
                     const build_clean = try makeUniqueStagingDirIn(allocator, io, staging_parent, "bclean", dep.name);
                     defer allocator.free(build_clean);
@@ -6484,34 +6743,34 @@ pub fn installDepWithOptions(
     }
 
     // Invariant I1 point (c): strip any git metadata produced by `build_cmd` BEFORE scan and wiring.
-    if (ran_build) {
+    if (options.run_builds) {
         if (options.any_ran_build) |flag| flag.* = true;
         if (built_hit_digest == null) {
             try admitTree(allocator, install_rel);
         }
     }
-    const is_built = ran_build or built_hit_digest != null;
-    if (is_built) {
+    if (!options.run_builds and built_hit_digest == null) return;
+    {
+        const real_install = try realpathAlloc(allocator, install_rel);
+        defer allocator.free(real_install);
         try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
         var built_library: ?[]u8 = null;
         defer if (built_library) |path| allocator.free(path);
         if (options.enforce_approval) {
-            const is_adapted_manifest = (adapted_opt != null and adapted_opt.?.manifest != null) or (cloned_prepared_tree and resolved_adapter != null);
-            if (try acceptedBuiltLibraryAlloc(allocator, install_rel, dep, effective_pkg_manifest, active_endpoint, options.target_triple.os, is_adapted_manifest, overlay_ptr)) |rel| {
+            if (try acceptedBuiltLibraryAlloc(allocator, install_rel, dep, build.pkg, active_endpoint, options.target_triple.os, build.is_adapted, overlay_ptr)) |rel| {
                 defer allocator.free(rel);
                 built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, rel });
             }
         }
-        try scanPackage(allocator, install_rel, dep.name, built_library, null, &scan_warnings);
+        try scanPackage(allocator, install_rel, dep.name, built_library, null, build.warnings);
     }
     if (dep.kind == .backend) {
-        try validateBackendLibraries(allocator, install_rel, dep, effective_pkg_manifest, active_endpoint, options.target_triple.os);
+        try validateBackendLibraries(allocator, install_rel, dep, build.pkg, active_endpoint, options.target_triple.os);
     }
 
     // Publish built tree to shared store and record per-generation `.qpk-receipt` (#1272).
-    if (is_built) {
-        const bkey = computed_build_key.?;
-        const slot_name = options.store_name orelse dep.name;
+    {
+        const bkey = token;
         const built_digest: [64]u8 = if (built_hit_digest) |hd|
             hd
         else blk_pub: {
@@ -6559,7 +6818,7 @@ pub fn installDepWithOptions(
                     }
                     break :blk_pub winner_digest;
                 } else if (options.rebuilt_refreshes) |list| {
-                    const sname_dup = try allocator.dupe(u8, slot_name);
+                    const sname_dup = try allocator.dupe(u8, build.store_name);
                     errdefer allocator.free(sname_dup);
                     try list.append(allocator, .{
                         .kind = dep.kind,
@@ -6572,56 +6831,9 @@ pub fn installDepWithOptions(
             break :blk_pub local_digest;
         };
         if (options.stage_receipt) |rec| {
-            try rec.upsert(dep.kind, slot_name, bkey, prepared, built_digest, &key_machine);
-        }
-    } else if (skip_build_prebuilt and prebuilt_asset_name != null and prebuilt_asset_sha256 != null) {
-        if (options.stage_receipt) |rec| {
-            const slot_name = options.store_name orelse dep.name;
-            const pb_sha = prebuilt_asset_sha256.?;
-            const pb_tree = prebuilt_tree_digest orelse try sha256Path(allocator, install_rel);
-            try rec.upsertPrebuilt(dep.kind, slot_name, pb_sha, prepared, pb_tree, prebuilt_asset_name.?, pb_sha);
-        }
-    } else {
-        if (options.stage_receipt) |rec| {
-            rec.remove(dep.kind, options.store_name orelse dep.name);
+            try rec.upsert(dep.kind, build.store_name, bkey, prepared, built_digest, key_machine);
         }
     }
-
-    // Lock v5 (#1272): portable `quickpack.lock` records `prepared_sha256` (never post-build
-    // output hashes). In-memory `entry.sha256` mirrors `prepared_sha256` for compatibility.
-    var pins = try identity_opt.?.pinsAlloc(allocator);
-    errdefer pins.deinit(allocator);
-    const name_dup = try allocator.dupe(u8, options.store_name orelse dep.name);
-    errdefer allocator.free(name_dup);
-    const subdir_dup = if (dep.subdir) |sd| try allocator.dupe(u8, sd) else null;
-    errdefer if (subdir_dup) |sd| allocator.free(sd);
-
-    // Commit staged tree into `final_install_rel` only after all verification, builds, and
-    // allocations have succeeded (#53). Flat `plugins/` and `backends/` copies are owned
-    // solely by the transactional path (`runtimeLibrariesEntries` on private `stage/` +
-    // `activation.Generation.publish`), so standalone installs never mutate live flat dirs.
-    const commit_outcome = try commitStagedInstall(allocator, install_rel, final_install_rel);
-    if (commit_outcome == .moved) {
-        keep_staged_dir = true;
-    }
-
-    return pins.into(.{
-        .name = name_dup,
-        .kind = dep.kind,
-        .source = dep.source,
-        .resolved = resolved.?,
-        .subdir = subdir_dup,
-        .base_identity_sha256 = base_id,
-        .commit = resolved_commit,
-        .tag = resolved_tag,
-        .archive_name = resolved_archive_name,
-        .archive_kind = resolved_archive_kind,
-        .archive_sha256 = resolved_archive_sha256,
-        .patches = applied_patches,
-        .limits = dep.archive_limits,
-        .sha256 = pins.sha256,
-        .built = derived_built,
-    });
 }
 
 // ── Iterative Transitive Dependency Graph Resolver ───────────────────────────
@@ -6964,12 +7176,9 @@ pub fn skipsSourceOnlyChild(
 const CachedSlot = struct {
     entry: manifest.LockEntry,
     non_git_declared_version: ?[]u8 = null,
-    /// The package name in the build key, if the tree is a finished build.
-    built_as: ?[]u8 = null,
     facts: SlotFacts = .{},
 
     fn deinit(self: *CachedSlot, a: Allocator) void {
-        if (self.built_as) |n| a.free(n);
         self.entry.deinit(a);
         if (self.non_git_declared_version) |v| a.free(v);
     }
@@ -7034,6 +7243,7 @@ const GraphResolver = struct {
     /// Slots (by hex slot key) that need a signed release, with its tag, because one of their
     /// dependencies does. It only grows, so the walks that it starts again come to an end.
     signed_slots: std.StringHashMapUnmanaged([]u8) = .empty,
+    pending_builds: PendingBuilds = .{},
 
     // Per-walk mutable state (cleared on each restart walk):
     /// A slot joined `signed_slots` after this walk had filled it from elsewhere.
@@ -7100,6 +7310,7 @@ const GraphResolver = struct {
         // The recorded builds belong to the caller.
         self.options.request = null;
         self.clearWalkState();
+        self.pending_builds.deinit(a);
         {
             var sit = self.signed_slots.iterator();
             while (sit.next()) |kv| {
@@ -7687,8 +7898,7 @@ const GraphResolver = struct {
 
     /// The manifest that counts, by its lock entry, for the package `slot_name` in `store_root` that
     /// `dep` asked for, with the files that it names.
-    fn slotManifest(self: *const GraphResolver, store_root: []const u8, slot_name: []const u8, entry: *const manifest.LockEntry, dep: *const manifest.DepSpec) FetchError!?manifest.Manifest {
-        const a = self.allocator;
+    fn slotManifest(a: Allocator, store_root: []const u8, slot_name: []const u8, entry: *const manifest.LockEntry, dep: *const manifest.DepSpec) FetchError!?manifest.Manifest {
         var opened_stage = try store.Store.openRoot(a, store_root);
         defer opened_stage.deinit(a);
         const stage_store = switch (opened_stage) {
@@ -7951,7 +8161,7 @@ const GraphResolver = struct {
                 if (existing.kept) {
                     // A kept package was there before this run, so find out what is asked about it.
                     const kept_entry = self.walk_lock.findEntry(key) orelse return FetchError.IoFailed;
-                    var kept_m = try self.slotManifest(self.options.store_root, key, kept_entry, dep);
+                    var kept_m = try slotManifest(a, self.options.store_root, key, kept_entry, dep);
                     if (kept_m) |*m| {
                         defer m.deinit();
                         existing.facts.internal = !m.standalone;
@@ -8082,14 +8292,9 @@ const GraphResolver = struct {
             const cache_root = try self.ensureStagedCacheRoot();
             manifest_store_root = cache_root;
             manifest_pkg_name = slot_key_hex;
-            // A build belongs to one package name. If a second name uses the same source, both get
-            // the source only.
-            var reuse_builds = self.options.reuse_builds;
             if (self.staged_cache.getPtr(slot_key_hex)) |cached| {
-                const other_name = if (cached.built_as) |n| !std.mem.eql(u8, n, key) else false;
-                if (other_name) reuse_builds = false;
                 // The fetch of this dependency decides again, and refuses if it must.
-                if (other_name or mayServe(cached.facts, need) != .yes) {
+                if (mayServe(cached.facts, need) != .yes) {
                     var dropped = self.staged_cache.fetchRemove(slot_key_hex).?;
                     a.free(dropped.key);
                     dropped.value.deinit(a);
@@ -8116,7 +8321,7 @@ const GraphResolver = struct {
                     self.walk_cache_receipt = receipt_mod.Receipt.init(a);
                 }
                 var options = self.cacheFetchOptions(&bound, cache_root, slot_key_hex, key, is_transitive);
-                options.reuse_builds = reuse_builds;
+                options.pending_builds = &self.pending_builds;
                 options.stage_receipt = &self.walk_cache_receipt.?;
                 options.locked_prepared_sha256 = locked_prep;
                 options.locked_source_sha256 = locked_src;
@@ -8152,15 +8357,11 @@ const GraphResolver = struct {
                 lock_ent.name = new_name;
                 if (ngv) |v| non_git_ver = try a.dupe(u8, v);
 
-                const built = if (self.walk_cache_receipt.?.find(dep.kind, slot_key_hex)) |re| re.build_mode != .prebuilt else false;
-                const built_as = if (built) try a.dupe(u8, key) else null;
-                errdefer if (built_as) |n| a.free(n);
                 const ck = try a.dupe(u8, slot_key_hex);
                 errdefer a.free(ck);
                 try self.staged_cache.put(a, ck, .{
                     .entry = staged,
                     .non_git_declared_version = ngv,
-                    .built_as = built_as,
                     .facts = facts,
                 });
             }
@@ -8248,6 +8449,7 @@ const GraphResolver = struct {
                     .locked_built = locked_built,
                     .offline_miss_digest = &offline_miss_digest,
                     .facts = &facts,
+                    .pending_builds = &self.pending_builds,
                 }) catch |err| {
                     if (err == FetchError.StoreMiss) self.reportOfflineStoreMiss(&offline_miss_digest, requester_from, key);
                     return err;
@@ -8362,7 +8564,7 @@ const GraphResolver = struct {
 
         // Inspect staged package's manifest for transitive deps.
         const child_entry = self.walk_lock.findEntry(key) orelse return FetchError.InvalidTransitiveManifest;
-        var child_manifest_opt = try self.slotManifest(manifest_store_root, manifest_pkg_name, child_entry, dep);
+        var child_manifest_opt = try slotManifest(a, manifest_store_root, manifest_pkg_name, child_entry, dep);
         if (child_manifest_opt) |*child_m| {
             errdefer child_m.deinit();
             try self.frames.append(a, .{
@@ -8676,13 +8878,199 @@ const GraphResolver = struct {
                                 re.prebuilt_asset.?,
                                 re.prebuilt_sha256.?,
                             );
-                        } else if (re.build_mode != .prebuilt) {
-                            try dst_rec.upsert(node.kind, slot_name, re.build_key, re.prepared_sha256, re.built_tree_sha256, if (re.machine) |*own| own else null);
                         }
                     }
                 }
             }
         }
+    }
+
+    /// A package of the finished walk, for its build and for the builds that use it.
+    const BuildNode = struct {
+        entry: *const manifest.LockEntry,
+        tree: []const u8,
+        /// Indexes of the packages that it names as dependencies.
+        deps: []const usize = &.{},
+        pending: ?*PendingBuilds.Entry = null,
+        /// Null until the keys of everything that it needs are known.
+        key: ?[64]u8 = null,
+        inputs: []const BuildInput = &.{},
+        build: PackageBuild = undefined,
+        machine: approval.Machine = .{},
+
+        /// Where the package lies in the build folder of `user`.
+        fn placeFor(self: *const BuildNode, a: Allocator, user: *const manifest.LockEntry) FetchError![]const u8 {
+            const e = self.entry;
+            const from_git = e.source == .github or e.source == .git;
+            if (from_git and e.source == user.source and std.ascii.eqlIgnoreCase(e.resolved, user.resolved)) {
+                if (e.subdir) |sub| return manifest.normalizeRelativeSubdir(sub) orelse FetchError.InvalidSubdir;
+            }
+            return store.lockInstallPath(a, e.kind, manifest.packageBaseName(e.name));
+        }
+    };
+
+    /// True if the files of the package are the folders of its repository, so that it brings its own copies.
+    fn isClosure(e: *const manifest.LockEntry) bool {
+        const kind = e.adapter orelse return false;
+        return adapter.AdapterKind.fromString(kind) == .monorepo_closure;
+    }
+
+    /// Runs the builds of the finished walk, each after the builds of everything that it needs. All keys are
+    /// known, and all permits are there, before the first one runs. False: a package that stays as it is was
+    /// built with one that this run replaced, so the run must cover the whole project.
+    fn buildPackages(self: *GraphResolver) FetchError!bool {
+        if (self.options.look_only) return true;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        const entries = self.walk_lock.entries.items;
+        const nodes = try a.alloc(BuildNode, entries.len);
+        for (nodes, entries) |*node, *e| {
+            const walked = self.resolved_nodes.getPtr(e.name);
+            const root = try store.packagePath(a, self.options.store_root, e.kind, e.name);
+            node.* = .{
+                .entry = e,
+                .tree = if (isClosure(e) and e.subdir != null) try childPath(a, root, e.subdir.?) else root,
+            };
+            if (walked) |w| if (!w.kept) {
+                node.pending = self.pending_builds.map.getPtr(w.slot_key);
+            };
+            if (node.pending == null) node.key = self.keyWithoutBuild(e);
+        }
+        for (nodes) |*node| {
+            var deps: std.ArrayListUnmanaged(usize) = .empty;
+            for (entries, 0..) |*e, i| {
+                // No build reads the weights of a model, and a copy of them can fill the disk.
+                if (e.kind == .weight) continue;
+                for (e.edges.items) |*edge| {
+                    if (!std.mem.eql(u8, edge.from, node.entry.name)) continue;
+                    try deps.append(a, i);
+                    break;
+                }
+            }
+            node.deps = deps.items;
+        }
+
+        if (self.options.stage_receipt) |rec| for (nodes) |*node| {
+            const walked = self.resolved_nodes.getPtr(node.entry.name) orelse continue;
+            if (!walked.kept or isClosure(node.entry)) continue;
+            const built = rec.find(node.entry.kind, node.entry.name) orelse continue;
+            if (built.build_mode == .prebuilt) continue;
+            for (try needsOf(a, nodes, node)) |i| {
+                const used = self.resolved_nodes.getPtr(entries[i].name) orelse continue;
+                if (!used.kept) return false;
+            }
+        };
+
+        var order: std.ArrayListUnmanaged(*BuildNode) = .empty;
+        while (true) {
+            var left: usize = 0;
+            var found = false;
+            next: for (nodes) |*node| {
+                if (node.pending == null or node.key != null) continue;
+                left += 1;
+                const needs = if (isClosure(node.entry)) &.{} else try needsOf(a, nodes, node);
+                const inputs = try a.alloc(BuildInput, needs.len);
+                for (needs, inputs) |i, *input| input.* = .{
+                    .place = try nodes[i].placeFor(a, node.entry),
+                    .tree = nodes[i].tree,
+                    .key = nodes[i].key orelse continue :next,
+                };
+                std.mem.sort(BuildInput, inputs, {}, BuildInput.lessThan);
+                node.inputs = inputs;
+                try self.prepareBuild(a, node);
+                try order.append(a, node);
+                found = true;
+            }
+            if (left == 0) break;
+            if (found) continue;
+            std.debug.print("qpk: these packages need each other for their builds, so none can be built first:", .{});
+            for (nodes) |*node| if (node.pending != null and node.key == null) std.debug.print(" '{s}'", .{node.entry.name});
+            std.debug.print("\n", .{});
+            return FetchError.InvalidTransitiveManifest;
+        }
+
+        if (self.options.request) |request| {
+            for (order.items) |node| try node.build.recordRequest(a, &self.options, request, &node.key.?);
+            return true;
+        }
+        if (self.options.enforce_approval and self.options.run_builds) {
+            for (order.items) |node| try node.build.requirePermit(a, self.io, &self.options, node.key.?);
+        }
+        for (order.items) |node| {
+            const own_place = if (node.inputs.len == 0) "" else try ownPlace(node.entry);
+            try runPackageBuild(self.allocator, self.io, &node.build, self.active_endpoint, &self.options, node.key.?, &node.machine, own_place, node.inputs);
+        }
+        return true;
+    }
+
+    fn ownPlace(e: *const manifest.LockEntry) FetchError![]const u8 {
+        if (e.source != .github and e.source != .git) return "";
+        return manifest.normalizeRelativeSubdir(e.subdir orelse return "") orelse FetchError.InvalidSubdir;
+    }
+
+    /// What stands for a package without a pending build in the keys of the builds that use it.
+    fn keyWithoutBuild(self: *const GraphResolver, e: *const manifest.LockEntry) [64]u8 {
+        if (self.options.stage_receipt) |rec| if (rec.find(e.kind, e.name)) |built| return built.build_key;
+        const digest = e.prepared_sha256 orelse e.sha256;
+        // An entry of an old lock can lack the digest; the full run that follows writes it.
+        return if (digest.len < 64) @splat('0') else digest[digest.len - 64 ..][0..64].*;
+    }
+
+    /// Indexes of everything that `node` needs, over all levels, without itself.
+    fn needsOf(a: Allocator, nodes: []const BuildNode, node: *const BuildNode) Allocator.Error![]const usize {
+        var list: std.ArrayListUnmanaged(usize) = .empty;
+        try list.appendSlice(a, node.deps);
+        var at: usize = 0;
+        while (at < list.items.len) : (at += 1) {
+            for (nodes[list.items[at]].deps) |i| {
+                if (&nodes[i] == node or std.mem.indexOfScalar(usize, list.items, i) != null) continue;
+                try list.append(a, i);
+            }
+        }
+        return list.items;
+    }
+
+    /// Reads from the installed files what the build needs, and sets its key.
+    fn prepareBuild(self: *GraphResolver, a: Allocator, node: *BuildNode) FetchError!void {
+        const pending = node.pending.?;
+        const dep = &pending.dep;
+        const name = node.entry.name;
+        const pkg = try a.create(?manifest.Manifest);
+        pkg.* = try slotManifest(a, self.options.store_root, name, node.entry, dep);
+        const pkg_ptr: ?*const manifest.Manifest = if (pkg.*) |*m| m else null;
+        const overlay: ?*const adapter.AdapterOverlay = switch (dep.effectiveAdapter()) {
+            .none => null,
+            .overlay => |ov| ov,
+            .recipe_path => |path| blk: {
+                const loaded = try a.create(adapter.AdapterOverlay);
+                loaded.* = try loadProjectAdapter(a, self.io, path);
+                break :blk loaded;
+            },
+        };
+        node.build = .{
+            .dep = dep,
+            .name = name,
+            .store_name = name,
+            .tree = try store.packagePath(a, self.options.store_root, node.entry.kind, name),
+            .command = manifest.resolveBuildCommand(.{
+                .mode = .install,
+                .dep = dep,
+                .pkg = pkg_ptr,
+                .endpoint = self.active_endpoint,
+                .target_os = self.options.target_triple.os,
+            }) orelse return FetchError.InvalidTransitiveManifest,
+            .pkg = pkg_ptr,
+            .overlay = overlay,
+            .is_adapted = node.entry.adapter != null,
+            .source = pending.source,
+            .prepared = pending.prepared,
+            .id = node.entry.slotKey() orelse return FetchError.InvalidTransitiveManifest,
+            .patches = pending.patches.items,
+            .warnings = &pending.warnings,
+        };
+        node.key = try node.build.keyAlloc(a, self.active_endpoint, &self.options, node.inputs, &node.machine);
     }
 
     fn execute(self: *GraphResolver, out_lockfile: *manifest.Lockfile) FetchError!GraphRunResult {
@@ -8693,6 +9081,7 @@ const GraphResolver = struct {
         if (!allow_res) {
             try self.runSingleWalk();
             if (self.needs_escalation) return .{ .escalate = true };
+            if (!try self.buildPackages()) return .{ .escalate = true };
             // Transfer winning lockfile out.
             out_lockfile.deinit();
             out_lockfile.* = self.walk_lock;
@@ -8866,6 +9255,7 @@ const GraphResolver = struct {
 
         self.reportMovedRoots();
         try self.materializeWinningWalk();
+        if (!try self.buildPackages()) return .{ .escalate = true };
         out_lockfile.deinit();
         out_lockfile.* = self.walk_lock;
         self.walk_lock = manifest.Lockfile.init(a);
