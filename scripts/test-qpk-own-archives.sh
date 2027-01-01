@@ -2,7 +2,8 @@
 # Copyright 2026 Quicksilver AI
 # SPDX-License-Identifier: Apache-2.0
 #
-# `qpk publish --check` on the real source archives of this repository's released packages (#2011).
+# `qpk publish --check` on the real source of this repository's released packages (#2011). quickpack has a
+# source archive with its libraries. qpk packs quickserve itself and takes its libraries from the commit (#1291).
 # test-qpk-release-dry-run.sh uses a small stand-in for quickpack, which hides a finding in a real file.
 #
 # An outdated waiver hash is a notice, because every change of a waived file outdates it. It is an error
@@ -34,9 +35,9 @@ fail() {
   exit 1
 }
 
-# copy <name>: the last commit without tags, because the check also tries the tag of the release.
+# copy <name> [<repository>]: its last commit without tags, because the check also tries the tag of the release.
 copy() {
-  git clone -q --no-tags "$root" "$work/$1"
+  git clone -q --no-tags "${2:-$root}" "$work/$1"
   git -C "$work/$1" remote set-url origin "$slug_url"
   git -C "$work/$1" config user.name Test
   git -C "$work/$1" config user.email test@example.invalid
@@ -45,11 +46,14 @@ copy() {
 
 # check <package> <copy>: the output goes to $work/<package>-<copy>.txt
 check() {
-  local package="$1" repo="$work/$2" dir="$work/$1-$2" archive
-  archive="$dir/$package-$(awk '/^  version: / {print $2; exit}' "$repo/packages/$package/quickpack.yaml")-source.tar.gz"
-  mkdir -p "$dir"
-  "$repo/scripts/qpk-source-archive.sh" --package="$package" "$archive"
-  (cd "$repo" && "$qpk" publish --check --package "$package" --source-archive "$archive") >"$dir.txt" 2>&1
+  local package="$1" repo="$work/$2" dir="$work/$1-$2" archive source=()
+  if [[ "$package" == quickpack ]]; then
+    archive="$dir/$package-$(awk '/^  version: / {print $2; exit}' "$repo/packages/$package/quickpack.yaml")-source.tar.gz"
+    mkdir -p "$dir"
+    "$repo/scripts/qpk-source-archive.sh" "$archive"
+    source=(--source-archive "$archive")
+  fi
+  (cd "$repo" && "$qpk" publish --check --package "$package" ${source[@]+"${source[@]}"}) >"$dir.txt" 2>&1
 }
 
 tag_of() {
@@ -93,22 +97,16 @@ PY
 done
 git -C "$work/real" commit -q --allow-empty -am "current waiver hashes"
 
-# A copy whose tokenizer pin names a commit that does not exist.
-copy unreachable
-qs_run_python_block python3 - "$work/unreachable/packages/quicktok/quickpack.yaml" <<'PY'
-import re
-import sys
-
-path = sys.argv[1]
-text, n = re.subn(r'(?m)^    rev: "[0-9a-f]{40}"$', '    rev: "' + "0" * 39 + '1"', open(path).read())
-assert n == 1, f"expected one pinned commit in {path}, found {n}"
-open(path, "w").write(text)
-PY
-git -C "$work/unreachable" commit -q -am "unreachable pin"
+# The same commit, without the tokenizer code that quicktok takes from another repository.
+copy bare "$work/real"
+bash "$work/real/scripts/quicktok/prepare-publish.sh" "$qpk" >"$work/adapter.txt" 2>&1 || {
+  cat "$work/adapter.txt" >&2
+  fail "cannot install the tokenizer code"
+}
 
 check quickserve real & pids+=("$!")
 check quickpack real & pids+=("$!")
-check quickserve unreachable & pids+=("$!")
+check quickserve bare & pids+=("$!")
 rcs=()
 for p in "${pids[@]}"; do
   rc=0
@@ -121,39 +119,15 @@ i=0
 for package in quickserve quickpack; do
   tag=$(tag_of "$package")
   out="$work/$package-real.txt"
-  [[ "${rcs[$i]}" -eq 0 ]] || { cat "$out" >&2; fail "qpk publish --check refuses the source archive of $package"; }
+  [[ "${rcs[$i]}" -eq 0 ]] || { cat "$out" >&2; fail "qpk publish --check refuses the source of $package"; }
   grep -Fq "ok $tag" "$out" || { cat "$out" >&2; fail "no 'ok $tag' for $package"; }
-  echo "PASS: qpk publish --check accepts the source archive of $package ($tag)"
+  echo "PASS: qpk publish --check accepts the source of $package ($tag)"
   i=$((i + 1))
 done
 
-# An installation from the commit has the same files as the archive, so both ways to get qsrv from source agree.
-# Only the manifest that qpk writes into the root of an installed closure is not in the archive.
-app="$work/app"
-mkdir -p "$app" "$work/home" "$work/archive-tree"
-(
-  cd "$app"
-  export HOME="$work/home" QUICKPACK_HOME="$work/home/qpk" QPK_NO_MODIFY_PATH=1 QPK_GITHUB_API_URL=off
-  export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$work/real.insteadOf" GIT_CONFIG_VALUE_0="$slug_url"
-  printf 'package:\n  name: app\n  version: 0.1.0\n  license: Apache-2.0\n' >quickpack.yaml
-  "$qpk" add --no-install "github:quicksilver-ai/quicksilver//packages/quickserve@$(git -C "$work/real" rev-parse HEAD)"
-  "$qpk" lock
-  "$qpk" install --no-build
-  # Into the log at once: a run that is stopped while this hangs must show the last line.
-) 2>&1 | tee "$work/app.txt" || fail "quickserve does not install from its commit"
-installed=$(find "$app/.quickpack" -maxdepth 2 -type d -name quickserve)
-[[ -d "$installed" ]] || { cat "$work/app.txt" >&2; fail "no installed quickserve in $app/.quickpack"; }
-[[ -f "$installed/.quickpack-adapted.yaml" ]] || fail "the installed closure has no root manifest"
-tar -xzf "$work"/quickserve-real/quickserve-*-source.tar.gz -C "$work/archive-tree"
-diff -r --exclude=.quickpack-adapted.yaml "$work/archive-tree" "$installed" >"$work/diff.txt" || {
-  head -n 20 "$work/diff.txt" >&2
-  fail "the archive of quickserve and an installation from the same commit differ"
-}
-echo "PASS: an installation of quickserve from the commit has the files of its source archive"
-
-out="$work/quickserve-unreachable.txt"
-[[ "${rcs[2]}" -ne 0 ]] || fail "a pinned commit that does not exist was accepted"
-grep -Fq "cannot fetch 'mlx_serve_text', which its source needs" "$out" || { cat "$out" >&2; fail "the message does not name the package that cannot be fetched"; }
-if grep -Fq "'zig build' failed" "$out"; then fail "a failed fetch looks like a failed build"; fi
-echo "PASS: a pinned commit that cannot be fetched stops the check before the build"
+out="$work/quickserve-bare.txt"
+[[ "${rcs[2]}" -ne 0 ]] || fail "quickserve passed without the tokenizer code"
+grep -Fq "that is about 'quicktok', in '" "$out" || { cat "$out" >&2; fail "the message does not name the package whose code is missing"; }
+if grep -Fq "'zig build' failed" "$out"; then fail "missing code looks like a failed build"; fi
+echo "PASS: code that quicktok takes from elsewhere and that is not installed stops the check before the build"
 echo "test-qpk-own-archives: ALL CHECKS PASSED"
