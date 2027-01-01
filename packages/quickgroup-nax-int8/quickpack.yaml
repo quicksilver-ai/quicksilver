@@ -1,0 +1,22 @@
+package:
+  name: quickgroup-nax-int8
+  version: 0.1.0
+  standalone: false
+  publish: false
+  kind: lib
+  license: Apache-2.0
+  language: zig
+  description: "Composable Apple Metal 4.0 NAX INT8 MatmulCore, activation/weight tile loaders, K-block scale folds, and epilogues"
+
+endpoints:
+  - metal
+
+scripts:
+  test: zig build test
+
+libs:
+  quickgroup-fusion:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-fusion
+    version: "^0.1.0"

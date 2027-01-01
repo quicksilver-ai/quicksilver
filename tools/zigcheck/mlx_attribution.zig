@@ -78,14 +78,13 @@ pub fn isAuditedMetalFile(rel_path: []const u8) bool {
     if (std.mem.indexOf(u8, rel_path, "/reference/") != null) return false;
     // Host-only C++ test-harness interface stubs for compiling MLX's compile oracle (not Metal, not shipped).
     if (std.mem.indexOf(u8, rel_path, "compile_oracle/") != null) return false;
-    if (std.mem.startsWith(u8, rel_path, "src/c/")) return false;
+    if (std.mem.startsWith(u8, rel_path, "packages/quicksilver-core/c/")) return false;
     if (std.mem.startsWith(u8, rel_path, "packages/mlx_stock_metal/")) return false;
 
     const under_kernel_roots =
-        std.mem.startsWith(u8, rel_path, "packages/groups/") or
-        std.mem.startsWith(u8, rel_path, "packages/quickgroup-catalog/") or
+        std.mem.startsWith(u8, rel_path, "packages/quickgroup-") or
         std.mem.startsWith(u8, rel_path, "packages/quickmlx/") or
-        std.mem.startsWith(u8, rel_path, "src/");
+        std.mem.startsWith(u8, rel_path, "packages/quicksilver-core/");
     if (!under_kernel_roots) return false;
 
     if (std.mem.endsWith(u8, rel_path, ".metal") or
@@ -339,11 +338,11 @@ test "MLX-ATTR: clean tree passes, missing headers and packaging lists fail clos
         defer files.deinit(a);
         try files.appendSlice(a, &base);
         try files.append(a, .{
-            .rel_path = @constCast("packages/groups/nax/kernels/qs_mlx_nax_gemm_fused.metal"),
+            .rel_path = @constCast("packages/quickgroup-nax/kernels/qs_mlx_nax_gemm_fused.metal"),
             .bytes = @constCast("// Copyright © 2025 Apple Inc.\n// From MLX v0.33.0 mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_fused_nax.h (MIT, see THIRD-PARTY-MLX.txt). Changes: none.\nkernel void k() {}\n"),
         });
         try files.append(a, .{
-            .rel_path = @constCast("packages/groups/nax/kernels/qs_mxfp.metal"),
+            .rel_path = @constCast("packages/quickgroup-nax/kernels/qs_mxfp.metal"),
             .bytes = @constCast("// SPDX-License-Identifier: Apache-2.0\n" ++
                 "// 100% original Quicksilver MSL.\nkernel void k() {}\n"),
         });
@@ -368,7 +367,7 @@ test "MLX-ATTR: clean tree passes, missing headers and packaging lists fail clos
         defer files.deinit(a);
         try files.appendSlice(a, &base);
         try files.append(a, .{
-            .rel_path = @constCast("packages/groups/ops/kernels/qs_mlx_compiled_act.metal"),
+            .rel_path = @constCast("packages/quickgroup-ops/kernels/qs_mlx_compiled_act.metal"),
             .bytes = @constCast("// SPDX-License-Identifier: Apache-2.0\n" ++
                 "#include \"mlx/backend/metal/kernels/unary_ops.h\"\n"),
         });
@@ -385,7 +384,7 @@ test "MLX-ATTR: clean tree passes, missing headers and packaging lists fail clos
         defer files.deinit(a);
         try files.appendSlice(a, &base);
         try files.append(a, .{
-            .rel_path = @constCast("packages/groups/ops/kernels/qs_ops_sdpa.qk.hpp"),
+            .rel_path = @constCast("packages/quickgroup-ops/kernels/qs_ops_sdpa.qk.hpp"),
             .bytes = @constCast("// SPDX-License-Identifier: Apache-2.0\n" ++
                 "// Matches sdpa_vector.h line-for-line\n"),
         });
@@ -452,7 +451,7 @@ test "error-path: checkFiles" {
             defer files.deinit(a);
             try files.appendSlice(a, &base);
             try files.append(a, .{
-                .rel_path = @constCast("packages/groups/ops/kernels/qs_ops_sdpa.qk.hpp"),
+                .rel_path = @constCast("packages/quickgroup-ops/kernels/qs_ops_sdpa.qk.hpp"),
                 .bytes = @constCast("// Matches sdpa_vector.h\n"),
             });
             var rep: root.Report = .{};
@@ -473,7 +472,7 @@ test "error-path: checkRepoTree" {
             defer files.deinit(a);
             try files.appendSlice(a, &base);
             try files.append(a, .{
-                .rel_path = @constCast("packages/groups/ops/kernels/qs_ops_sdpa.qk.hpp"),
+                .rel_path = @constCast("packages/quickgroup-ops/kernels/qs_ops_sdpa.qk.hpp"),
                 .bytes = @constCast("// Matches sdpa_vector.h\n"),
             });
             var dirs = [_][]u8{@constCast("bindings/python")};

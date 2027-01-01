@@ -1,0 +1,11 @@
+.{
+    .name = .quickgroup_rdna_moe,
+    .version = "0.1.0",
+    .fingerprint = 0x70f395309e373ed6,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{""},
+    .dependencies = .{
+        .quickgroup_common = .{ .path = "../quickgroup-common" },
+        .quickgroup_fusion = .{ .path = "../quickgroup-fusion" },
+    },
+}

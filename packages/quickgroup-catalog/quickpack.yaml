@@ -1,0 +1,107 @@
+package:
+  name: quickgroup-catalog
+  version: 0.1.0
+  standalone: false
+  publish: false
+  kind: lib
+  license: Apache-2.0 AND MIT
+  language: zig
+  description: "The list of all Metal kernels of Quicksilver, precompiled at build time, and the core of Quicksilver that uses them"
+
+endpoints:
+  - metal
+
+scripts:
+  test: zig build test
+
+libs:
+  mlx_stock_metal:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/mlx_stock_metal
+    version: "^0.1.0"
+  quickgroup-common:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-common
+    version: "^0.1.0"
+  quickgroup-elem:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-elem
+    version: "^0.1.0"
+  quickgroup-formats:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-formats
+    version: "^0.1.0"
+  quickgroup-fusion:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-fusion
+    version: "^0.1.0"
+  quickgroup-gather:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-gather
+    version: "^0.1.0"
+  quickgroup-llm:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-llm
+    version: "^0.1.0"
+  quickgroup-nax:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-nax
+    version: "^0.1.0"
+  quickgroup-nax-bf16:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-nax-bf16
+    version: "^0.1.0"
+  quickgroup-nax-int8:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-nax-int8
+    version: "^0.1.0"
+  quickgroup-ops:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-ops
+    version: "^0.1.0"
+  quickgroup-rdna-attn:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-rdna-attn
+    version: "^0.1.0"
+  quickgroup-rdna-drafter:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-rdna-drafter
+    version: "^0.1.0"
+  quickgroup-rdna-matmul:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-rdna-matmul
+    version: "^0.1.0"
+  quickgroup-rdna-moe:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-rdna-moe
+    version: "^0.1.0"
+  quickgroup-rdna-recurrent:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-rdna-recurrent
+    version: "^0.1.0"
+  quickgroup-rdna-sampling:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickgroup-rdna-sampling
+    version: "^0.1.0"
+  quicksilver-core:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quicksilver-core
+    version: "^0.1.0"

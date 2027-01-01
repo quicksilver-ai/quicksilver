@@ -12,11 +12,13 @@ To write a new model in Zig, use [quickllm](../quickllm/README.md). See the [two
 
 ## Install with qpk
 
-`qpk` does not install this package on its own: it is an internal part of this repository. Use a copy of the repository, as this page shows.
+quickmlx has no release yet. Use a copy of this repository. The [package overview](../README.md#use-a-package-from-your-project) shows both build files in full.
 
 ## Use it from Zig
 
-quickmlx has no `build.zig.zon`, so depend on the whole repository. The [package overview](../README.md#use-a-package-that-has-no-buildzigzon) shows how. Import the module `quickmlx`, and `quicksilver` for the types of the runtime.
+The package has two modules: `quickmlx`, and `quicksilver` for the types of the runtime. Take both from this package. A `quicksilver` from elsewhere can be a second copy of the runtime, and then the types do not fit.
+
+With the option `precompile-metal` set to true, the build compiles the Metal kernels. With false, your program compiles them when it runs.
 
 ## Main parts
 
@@ -30,8 +32,8 @@ quickmlx has no `build.zig.zon`, so depend on the whole repository. The [package
 
 ## Test and dependents
 
-Run `zig build quickmlx-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test -Dqs-filter="mlx_compat"` runs the functions on a Mac with Apple silicon.
+Run `zig build quickmlx-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build test` in this folder runs only the tests in `src`. `zig build gpu-test -Dqs-filter="mlx_compat"` runs the functions on a Mac with Apple silicon.
 
-quickmlx needs [mlx_stock_metal](../mlx_stock_metal/README.md), [quickformats](../quickformats/README.md), [quickdevice](../quickdevice/README.md), [fsopen](../fsopen/README.md), the kernel group [elem](../groups/elem/README.md) and the Quicksilver runtime. `libquicksilver` contains it. No other package needs it.
+quickmlx needs the Quicksilver runtime in `packages/quicksilver-core`, [quickgroup-catalog](../quickgroup-catalog/README.md), [quickgroup-ops-host](../quickgroup-ops-host/README.md), [quickgroup-elem](../quickgroup-elem/README.md), [mlx_stock_metal](../mlx_stock_metal/README.md), [op_contract](../op_contract/README.md), [quickformats](../quickformats/README.md), [quickdevice](../quickdevice/README.md) and [fsopen](../fsopen/README.md). `libquicksilver` contains it. No other package needs it.
 
 Some files adapt code of MLX and PocketFFT. [NOTICE](NOTICE) has their licenses.

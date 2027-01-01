@@ -14,7 +14,7 @@ To run a model that uses the C interface of MLX, you do not need quickllm. See t
 
 ## Example
 
-The [kernel group overview](../groups/README.md#run-a-kernel-through-the-runtime) has a complete program that adds two rows of numbers with a `Step`. The [repository README](../../README.md#native-llm-operations) shows one layer of a model.
+The [kernel group overview](../quickgroup-common/GROUPS.md#run-a-kernel-through-the-runtime) has a complete program that adds two rows of numbers with a `Step`. The [repository README](../../README.md#native-llm-operations) shows one layer of a model.
 
 quickllm has no `build.zig.zon`, so depend on the whole repository. The [package overview](../README.md#use-a-package-that-has-no-buildzigzon) shows how. Import the modules `quicksilver` and `quickllm`.
 
@@ -33,4 +33,4 @@ The comment at the top of [src/llm.zig](src/llm.zig) gives the full contract: sh
 
 Run `zig build quickllm-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test -Dqs-filter="native llm"` runs the operations on a Mac with Apple silicon and compares them with a CPU version.
 
-quickllm needs [quickcache](../quickcache/README.md), the kernel group [llm](../groups/llm/README.md) and the Quicksilver runtime. No other package needs it.
+quickllm needs [quickcache](../quickcache/README.md), the kernel group [llm](../quickgroup-llm/README.md) and the Quicksilver runtime. No other package needs it.

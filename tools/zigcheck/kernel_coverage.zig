@@ -7,8 +7,8 @@
 //! plus all generated KGDAG fusion units) against `tools/zigcheck/kernel_gpu_coverage.tsv`.
 //!
 //! Actual GPU dispatch proof is enforced at runtime by the live GPU test binary
-//! (`src/gpu_tests/kernel_coverage_gate.zig` for `gpu-test` rows) via the
-//! zero-product-cost `builtin.is_test` dispatch recorder in `src/encoder.zig` / `src/replay.zig`.
+//! (`packages/quicksilver-core/gpu_tests/kernel_coverage_gate.zig` for `gpu-test` rows) via the
+//! zero-product-cost `builtin.is_test` dispatch recorder in `packages/quicksilver-core/encoder.zig` / `packages/quicksilver-core/replay.zig`.
 //!
 //! Fails closed with row ID `MU-2` on:
 //! 1. Any Quicksilver-authored precompiled Metal kernel missing from `kernel_gpu_coverage.tsv`

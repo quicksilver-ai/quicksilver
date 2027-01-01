@@ -1,8 +1,8 @@
 # quickgroup-llm-host
 
-This package holds the Zig code that runs the kernels of the group [llm](../groups/llm/README.md): the most likely token, the results of several experts, the recurrent state and the pages of the cache.
+This package holds the Zig code that runs the kernels of the group [llm](../quickgroup-llm/README.md): the most likely token, the results of several experts, the recurrent state and the pages of the cache.
 
-The code is apart from the kernels because it needs the [catalog](../quickgroup-catalog/README.md), and the catalog needs the kernels.
+The code is apart from the kernels because it needs the [catalog](../quickgroup-catalog/README.md), and the catalog needs the kernels. It also needs [quickgroup-ops-host](../quickgroup-ops-host/README.md), the kernel group [elem](../quickgroup-elem/README.md), [op_contract](../op_contract/README.md), [quickcache](../quickcache/README.md) and the Quicksilver runtime.
 
 ## When to use it
 
@@ -25,4 +25,4 @@ On CUDA and AMD, the operations return `UnsupportedOperation`. `fusedGateUp` has
 
 ## Test
 
-Run `zig build quickgroup-llm-host-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test` runs the operations.
+Run `zig build test -Dprecompile-metal=false` in this folder. It needs no GPU. In the repository root, `zig build gpu-test` runs the operations.

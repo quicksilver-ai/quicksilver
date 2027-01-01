@@ -3013,10 +3013,10 @@ fn validatePublishPackage(
     } else try publish_gate.validateStandalonePackage(allocator, pkg_dir_h.fd, &m, &neighbours);
 
     const scan_target_dir = unpacked_archive_path orelse validate_dir;
-    var scan_report: ?scanner.ScanReport = null;
-    defer if (scan_report) |*rep| rep.deinit();
+    var scan_report: scanner.ScanReport = .init(allocator);
+    defer scan_report.deinit();
     try fetcher.scanPackage(allocator, scan_target_dir, m.name, &.{}, &scan_report);
-    scan_report.?.printWarningCount(m.name);
+    scan_report.printWarningCount(m.name);
     try release_fetch.verifySourceReleaseTreeHasNoBinaries(allocator, scan_target_dir, m.name);
 
     const lock_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ validate_dir, manifest.LOCK_FILE });

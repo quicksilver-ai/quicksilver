@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Single route & encoder owner for Stock MLX v0.33.0 `gated_delta_update` Metal kernels
-//! (`packages/groups/ops/kernels/qs_mlx_gated_delta_update{,_nax}.metal`, #1369).
+//! (`packages/quickgroup-ops/kernels/qs_mlx_gated_delta_update{,_nax}.metal`, #1369).
 //!
 //! Structure follows the two-stage Stock MLX routing contract:
 //! 1. Stock MLX v0.33.0 decision functions ported 1-to-1 with original names, inputs, order, and

@@ -211,7 +211,7 @@ entrypoints:
     build: zig build -Doptimize=ReleaseFast
 ```
 
-Backend plugins must export `qs_backend_plugin_init_v3` matching `QS_BACKEND_ABI_VERSION` in `include/quicksilver_backend.h`.
+Backend plugins must export `qs_backend_plugin_init_v3` matching `QS_BACKEND_ABI_VERSION` in `packages/quicksilver-core/include/quicksilver_backend.h`.
 
 ### Commands (`bin:`)
 
@@ -285,7 +285,7 @@ Header-only mode: if a project or installed package declares `package.header` (o
     "shutdown_symbol": "qs_ext_shutdown",
     "options_schema_symbol": null
   },
-  "headers": ["include/quicksilver.h", "include/quicksilver_backend.h", "include/quicksilver_ext.h"],
+  "headers": ["include/quicksilver.h", "packages/quicksilver-core/include/quicksilver_backend.h", "include/quicksilver_ext.h"],
   "summary": {
     "symbol_count": 42,
     "documented_count": 42,

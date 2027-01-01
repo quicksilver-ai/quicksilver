@@ -2,7 +2,7 @@
 
 Quicksilver runs large language models on GPUs. It is written in Zig. This folder holds its packages: command-line tools, and libraries that you can use in your own program. Each package has a README with a complete example.
 
-These words appear on many pages. A *kernel* is a function that runs on the GPU. A *backend* is the driver for one GPU interface, for example Metal. An *engine* is a shared library that runs a model. The *runtime* is the core library of Quicksilver, in `src/`.
+These words appear on many pages. A *kernel* is a function that runs on the GPU. A *backend* is the driver for one GPU interface, for example Metal. An *engine* is a shared library that runs a model. The *runtime* is the core library of Quicksilver, in `packages/quicksilver-core/`.
 
 ## Which package do I need?
 
@@ -27,7 +27,7 @@ These words appear on many pages. A *kernel* is a function that runs on the GPU.
 | [quickquant](quickquant/README.md) | Makes model weights smaller, and measures the error. | Command line, Zig |
 | [quickweights](quickweights/README.md) | Opens Safetensors files and checks the axis order of weight tensors when you compile. | Zig |
 | [backends](backends/README.md) | Drivers for one GPU interface each: Metal, CUDA, HIP and HSA. `qpk` installs only Metal and CUDA. | `qpk` |
-| [groups](groups/README.md) | GPU kernels, grouped by what they compute. | Zig |
+| [groups](quickgroup-common/GROUPS.md) | GPU kernels, grouped by what they compute. | Zig |
 | [mlx_stock_metal](mlx_stock_metal/README.md) | Unchanged source files from MLX, mostly Metal kernels. | Zig |
 | [quickgroup-catalog](quickgroup-catalog/README.md) | Lists the Metal kernels that the build precompiles, and gives them to the Metal backend. | Zig |
 | [quickgroup-ops-host](quickgroup-ops-host/README.md), [quickgroup-llm-host](quickgroup-llm-host/README.md), [quickgroup-nax-bf16-host](quickgroup-nax-bf16-host/README.md), [quickgroup-nax-int8-host](quickgroup-nax-int8-host/README.md) | Run the kernels of the group with the same name. | Zig |
@@ -70,11 +70,11 @@ Without a version, `qpk` takes the commit that it was built from (`qpk --version
 | Package | With `qpk` today |
 | --- | --- |
 | fsopen, qsenv, qsgate, qslifecycle, qsyaml, quickcache, quickdevice, quickengine, quickplan, quickstream, quickterm | Works. Each README lists the commands. |
-| op_contract, qs_nonfinite | They have no release yet. Use a copy of this repository. |
+| mlx_stock_metal, op_contract, qs_nonfinite, quickmlx | They have no release yet. Use a copy of this repository. |
 | quickmetal | Run `qpk add backend:metal`, then `qpk install` to build it. |
 | quickcuda | Run `qpk add backend:cuda` on a computer with an NVIDIA GPU, then `qpk install`. We have not tested this. |
 | qsrv, from quickserve | `qpk install qsrv` installs the signed release; it needs qpk 0.7.0 or newer. A `qpk` built from `main` can [download the source of one commit](quickserve/README.md#install-with-qpk), and you build it. |
-| quickbatch, quickdraft, quickformats, quickllm, quickmlx, quickquant, quicktok, quickweights, mlx_stock_metal, the kernel groups and their `-host` packages | Refused, because they are internal parts of this repository. |
+| quickbatch, quickdraft, quickformats, quickllm, quickquant, quicktok, quickweights, the kernel groups and their `-host` packages | Refused, because they are internal parts of this repository. |
 | quickhip, quickrdna4 | Not accepted as a backend. |
 
 For the packages that fail or are refused, clone the repository. To get `qsrv`, [build it](quickserve/README.md#build-from-source). To use a library, continue with the next section.
@@ -128,7 +128,7 @@ If you change `.name`, the build stops and prints a new fingerprint. Copy it int
 
 ### Use a package that has no build.zig.zon
 
-quickllm, quickmlx, quickquant, quickweights and mlx_stock_metal have no `build.zig.zon`. Depend on the whole repository instead and take the module from it. This also works for quicktok, where the repository finds the tokenizer code. Start from the two files above.
+quickllm, quickquant and quickweights have no `build.zig.zon`. Depend on the whole repository instead and take the module from it. This also works for quicktok, where the repository finds the tokenizer code. Start from the two files above.
 
 In `build.zig.zon`, replace the `.qsyaml` line with this one:
 

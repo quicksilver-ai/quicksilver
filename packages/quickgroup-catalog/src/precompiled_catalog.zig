@@ -2,7 +2,7 @@
 //! Single owner of AOT precompiled Metal catalog registration and cataloged static/bundle
 //! pipeline compilation (`#1644` PR 2, enforced by `MU-3`).
 //!
-//! Keeps `src/backend/metal.zig` completely free of `metal_units` and `precompiled_metallibs`
+//! Keeps `packages/quicksilver-core/backend/metal.zig` completely free of `metal_units` and `precompiled_metallibs`
 //! without altering `hal.VTable`, `QsBackendVTable`, or `QS_BACKEND_ABI_VERSION` (stays 8):
 //! - Registers compatible build-time `.metallib` entries (`entry.lang_ver <= api_version`) at
 //!   the active device's `api_version` through `VTable.kernelRegisterPrecompiled` (at most once

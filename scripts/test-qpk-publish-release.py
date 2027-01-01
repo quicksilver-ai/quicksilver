@@ -2949,12 +2949,27 @@ def main():
             "mixed",
             ep_yaml + f"  local:\n    source: path\n    path: {local_pkg}\n    build: \"echo built > marker\"\n",
         )
-        ep_run("mixed", project, env, (["lock"], ["approve", "local"], ["install"], ["verify"], ["install", "--frozen"]))
+        ep_run("mixed", project, env, (["lock"], ["approve", "local"]))
+        # Nothing of the ready-built package is built here, so it needs no approval, and its program is no fault.
+        for step in (["approve", "pkg-ep"], ["approve", "--update", "pkg-ep"]):
+            r = run_cmd([qpk, *step, "--endpoint", "cpu"], cwd=project, env=env, check=False)
+            if r.returncode == 0 or "error: NoMatchingBuild" not in r.stderr or "[HIGH]" in r.stderr:
+                ep_failures.append(f"mixed: qpk {' '.join(step)}: rc {r.returncode}: {r.stderr.strip()[-300:]}")
+        ep_run("mixed", project, env, (["install"], ["verify"], ["install", "--frozen"]))
         lock_text = open(os.path.join(project, "quickpack.lock")).read()
         if "build_mode: build\n" not in lock_text or lock_text.count("built: true") != 2:
             ep_failures.append(f"mixed: expected a build section with two marked entries:\n{lock_text}")
         if not os.path.isfile(os.path.join(project, ".quickpack/libs/local/marker")):
             ep_failures.append("mixed: the local package was not built")
+
+        # A native program in a source is refused. Only the ready-built package above may have one.
+        shutil.copy(os.path.join(ep_stage, "zig-out/bin/pkg-ep-cli"), os.path.join(local_pkg, "tool"))
+        for step in (["approve", "local"], ["approve", "--update", "local"]):
+            r = run_cmd([qpk, *step, "--endpoint", "cpu"], cwd=project, env=env, check=False)
+            if r.returncode == 0 or "tool (unexpected-native-binary)" not in r.stderr:
+                ep_failures.append(f"mixed: qpk {' '.join(step)} took a source with a native program: rc {r.returncode}: {r.stderr.strip()[-300:]}")
+        if open(os.path.join(project, "quickpack.lock")).read() != lock_text:
+            ep_failures.append("mixed: a refused approval changed the lock file")
         assert not ep_failures, "\n".join(ep_failures)
         print("PASS T18 (#1836): install of a ready-built package with a build command, alone and beside a built package")
 

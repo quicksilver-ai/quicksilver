@@ -26,6 +26,8 @@ ALLOWED_RUN_KEYS = ["shell", "working-directory"].freeze
 LOCAL_WORKFLOW_PREFIX = "./.github/workflows/"
 FETCH_PINNED_SCRIPT = File.expand_path("ci/fetch-pinned.sh", __dir__).freeze
 DEFAULT_PINS_FILE = File.expand_path("ci/pins.tsv", __dir__).freeze
+# fetch-pinned.sh finds these two by their path in the repository.
+METAL_TOOLCHAIN_FILES = %w[metal_toolchain.sh metal_toolchain.tsv].map { |f| File.join(REPO_ROOT, "packages", "quickgroup-common", f) }.freeze
 FORBIDDEN_FETCH_ENV_VARS = %w[CURL_CA_BUNDLE].freeze
 
 def list_pins(pins_path, errs)
@@ -35,11 +37,15 @@ def list_pins(pins_path, errs)
       Open3.capture3("bash", FETCH_PINNED_SCRIPT, "--list")
     else
       Dir.mktmpdir("check-pins.") do |td|
-        FileUtils.cp(FETCH_PINNED_SCRIPT, File.join(td, "fetch-pinned.sh"))
+        ci_dir = File.join(td, "scripts", "ci")
+        metal_dir = File.join(td, "packages", "quickgroup-common")
+        FileUtils.mkdir_p([ci_dir, metal_dir])
+        FileUtils.cp(FETCH_PINNED_SCRIPT, File.join(ci_dir, "fetch-pinned.sh"))
+        FileUtils.cp(METAL_TOOLCHAIN_FILES, metal_dir)
         if File.exist?(pins_path)
-          FileUtils.cp(pins_path, File.join(td, "pins.tsv"))
+          FileUtils.cp(pins_path, File.join(ci_dir, "pins.tsv"))
         end
-        Open3.capture3("bash", File.join(td, "fetch-pinned.sh"), "--list")
+        Open3.capture3("bash", File.join(ci_dir, "fetch-pinned.sh"), "--list")
       end
     end
   unless status.success?

@@ -19,7 +19,7 @@ Use this lens to remove **idle time on the GPU timeline**: time lost *between* k
 | **Host encoding or CPU-prep bubble** | The CPU takes longer to build, prepare or encode the next phase than the GPU takes to run the previous one | Heavy synchronous host work between GPU chunks: CPU embedding lookups or hashing, tokenization that holds a lock, or unbuffered IPC writes. |
 | **Allocator or page-fault bubble** | Intermittent spikes, or a cold TTFT cliff on the first use of a shape, buffer or mapped table | Large scratch buffers allocated per chunk or per layer instead of a persistent arena, or mapped weights and tables read without a read-ahead hint or a pre-warm. |
 | **Serial tail and constant glue** | Short, low-parallelism kernels, or constant buffers filled only to satisfy a general kernel signature | Standalone `astype`, `reshape`/`copy`, `concat`, `slice`, `scale` or norm kernels, or tiny one-threadgroup reductions, serialized before the next GEMM. |
-| **Cold pipeline compile** | TTFT spikes on the first prompt or on a new shape | A pipeline compiled on the request path. Specialized pipelines must be compiled at model load from the prebuilt `.metallib` (`rt_jit == 0`). Request paths use `requireBundleFc` or `quickgroup_fusion.params.requireAndBindSpecialized`, which cannot compile and fail with `Error.PipelineNotPrepared` (`src/device.zig`, `PipelineCache.getOrCompileBundleFc`). |
+| **Cold pipeline compile** | TTFT spikes on the first prompt or on a new shape | A pipeline compiled on the request path. Specialized pipelines must be compiled at model load from the prebuilt `.metallib` (`rt_jit == 0`). Request paths use `requireBundleFc` or `quickgroup_fusion.params.requireAndBindSpecialized`, which cannot compile and fail with `Error.PipelineNotPrepared` (`packages/quicksilver-core/device.zig`, `PipelineCache.getOrCompileBundleFc`). |
 
 ## 2. How to measure
 
@@ -38,7 +38,7 @@ Use this lens to remove **idle time on the GPU timeline**: time lost *between* k
    - Prepare pipelines, descriptors and static shapes at load time. Do not allocate strings, maps or kernel configs inside hot loops.
    - Move CPU-heavy prep (embedding lookups, n-gram hashing, gathers) to a GPU kernel, or double-buffer it on a background thread while the GPU runs the current chunk. Measure tokenizer and IPC latency separately (client TTFT minus engine prefill time).
    - Advise read-ahead and pre-warm mapped tables, so first-chunk page faults do not stall steady-state TTFT.
-3. **Reuse persistent scratch:** size the layer scratch (activations, Q/K/V, MoE intermediates) once in an arena, and stop per-layer allocation. `Arena.reset` and `Arena.restore` wait for the GPU work that holds the arena (`src/arena.zig`), so do not call them between submits on the hot path.
+3. **Reuse persistent scratch:** size the layer scratch (activations, Q/K/V, MoE intermediates) once in an arena, and stop per-layer allocation. `Arena.reset` and `Arena.restore` wait for the GPU work that holds the arena (`packages/quicksilver-core/arena.zig`), so do not call them between submits on the hot path.
 4. **Remove standalone glue passes:** fold `astype`, `concat`, dequant and requant into the producer's epilogue or the consumer's prologue.
 
 ## 4. Verification checklist

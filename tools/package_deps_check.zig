@@ -12,7 +12,8 @@
 //!       unused checks all imports + kernel-group `#include`/`.cpp_header` refs); no-manifest
 //!       target refusal; SemVer range satisfaction via `packages/quickpack/src/semver.zig`;
 //!       root `quickpack.yaml` in-tree refusal (D4(b), exempting `files:`-staged entries);
-//!       and `build.zig.zon` unused `.dependencies` check via `std.zig.Ast`.
+//!       and `build.zig.zon` unused `.dependencies` check via `std.zig.Ast`. An import of a module of the
+//!       core needs no entry in `quickpack.yaml`, but it makes an entry for the core count as used.
 //! - A2: Build command step resolution via cached `zig build -l`:
 //!       `scripts:` resolves against the nearest upward `build.zig`;
 //!       `entrypoints.*.build` and dep `build:` resolve against the package's own `build.zig`
@@ -21,14 +22,14 @@
 //!       (`.root_source_file = b.path("../x/src/root.zig")`) gives that module exactly the named
 //!       imports of the files that its root reaches. The sources decide, so there is no list to
 //!       keep, and a package without its own `build.zig` is covered too.
-//! - A4: The GPU test root `gpu_tests.zig` imports only modules, `src/gpu_tests/**` and
+//! - A4: The GPU test root `gpu_tests.zig` imports only modules, `packages/quicksilver-core/gpu_tests/**` and
 //!       `packages/**/test/gpu/**`. A file under `packages/**/test/gpu/` imports only modules, and the
-//!       root imports it (otherwise its tests never run). A file under `src/gpu_tests/` imports by path
-//!       only inside `src/`, and the root reaches it, or `build.zig` makes it the root of its own binary.
-//! - A5: A file under `src/` imports only `src/`, the packages below the core (`CORE_DEPS`) and its own build hook (`CORE_HOOKS`).
-//!       This covers its tests too; `CORE_TEST_HELPERS` names the exceptions. Outside their tests, the `CORE_DEPS` import only each
-//!       other and are of kind `lib`, so no import leads from the core to a package that depends on it. `src/` holds no Metal kernel
-//!       source (`.metal`) (#1644).
+//!       root imports it (otherwise its tests never run). A file under `packages/quicksilver-core/gpu_tests/` imports by path
+//!       only inside `packages/quicksilver-core/`, and the root reaches it, or `build.zig` makes it the root of its own binary.
+//! - A5: A file of the core (`packages/quicksilver-core/`) imports only the core, the packages below it (`CORE_DEPS`) and its own
+//!       build hook (`CORE_HOOKS`). This covers its tests too; `CORE_TEST_HELPERS` names the exceptions. Outside their tests, the
+//!       `CORE_DEPS` import only each other and are of kind `lib`, so no import leads from the core to a package that depends on it.
+//!       The core holds no Metal kernel source (`.metal`) (#1644).
 
 const std = @import("std");
 const fsopen = @import("fsopen");
@@ -36,6 +37,55 @@ const qsyaml = @import("qsyaml");
 const semver = @import("semver");
 const manifest_schema = @import("manifest_schema");
 const repo_roots = @import("repo_roots");
+
+/// The folder of the core package.
+pub const CORE = "packages/quicksilver-core";
+
+const GROUP_FOLDER_PREFIX = "quickgroup-";
+
+/// The name of a kernel group, which has `_` where its folder has `-`: `nax_int8` for `quickgroup-nax-int8`.
+pub const GroupName = struct {
+    buf: [1024]u8,
+    len: usize,
+
+    /// Lives as long as `self`.
+    pub fn name(self: *const GroupName) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+/// The kernel group of a folder directly below `packages/`. Each `quickgroup-*` is one, except the catalog and the host code
+/// (`*-host`), so a new folder is checked without a list. Null: no kernel group. `groupDir` is the way back.
+pub fn groupOfFolder(folder: []const u8) ?GroupName {
+    if (!std.mem.startsWith(u8, folder, GROUP_FOLDER_PREFIX) or std.mem.indexOfScalar(u8, folder, '/') != null) return null;
+    if (std.mem.eql(u8, folder, "quickgroup-catalog") or std.mem.endsWith(u8, folder, "-host")) return null;
+    const dashed = folder[GROUP_FOLDER_PREFIX.len..];
+    var out: GroupName = .{ .buf = undefined, .len = dashed.len };
+    // Longer than any folder name of a file system.
+    if (dashed.len > out.buf.len) return null;
+    for (dashed, out.buf[0..dashed.len]) |c, *o| o.* = if (c == '-') '_' else c;
+    return out;
+}
+
+/// `groupOfFolder` for a path from the repository root, as in `packages/quickgroup-nax-int8`.
+pub fn groupOfDir(dir_rel: []const u8) ?GroupName {
+    if (!std.mem.startsWith(u8, dir_rel, "packages/")) return null;
+    return groupOfFolder(dir_rel["packages/".len..]);
+}
+
+/// Prints with `{f}` the folder of a kernel group, as in `packages/quickgroup-nax-int8`.
+pub const GroupDir = struct {
+    group: []const u8,
+
+    pub fn format(self: GroupDir, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.writeAll("packages/" ++ GROUP_FOLDER_PREFIX);
+        for (self.group) |c| try w.writeByte(if (c == '_') '-' else c);
+    }
+};
+
+pub fn groupDir(group: []const u8) GroupDir {
+    return .{ .group = group };
+}
 
 pub const OwnedAuxModule = struct {
     mod: []const u8,
@@ -53,6 +103,11 @@ pub const D8AllowEntry = struct {
 /// `imports.tsv` and must NOT appear here (stale entries fail closed).
 pub const OWNED_AUX_MODULES = [_]OwnedAuxModule{
     .{ .mod = "qs_fusion_generated", .pkg = "quickgroup-fusion" },
+    // The precompiler also reads the toolchain script of quickgroup-common, but only where it runs: a row wins over `imports.tsv`.
+    .{ .mod = "precompiled_metallibs", .pkg = "quickgroup-catalog" },
+    .{ .mod = "fc_probe_metallib", .pkg = "quickgroup-catalog" },
+    .{ .mod = "generated_metal_units", .pkg = "quickgroup-catalog" },
+    .{ .mod = "quickgroup_fusion_msl", .pkg = "quickgroup-catalog" },
 };
 
 /// D8 allowlist for A2 store-model entries pending user decision. Empty on clean main after
@@ -73,7 +128,7 @@ pub const OUTSIDE_READS = [_]OutsideRead{
     .{ .build_rel = "packages/quicktok/build.zig", .path = "../../.quickpack/libs/mlx_serve_text" },
 };
 
-/// A5 (#1644): the folders below the core, the only ones outside `src/` that a file in `src/` may import. Outside its tests, each imports
+/// A5 (#1644): the folders below the core, the only other ones that a file of the core may import. Outside its tests, each imports
 /// only its own folder and other rows, and none is a package of another kind than `lib`, so no import leads from the core back up to it.
 /// A row that neither the core nor another row imports is stale and fails.
 pub const CORE_DEPS = [_][]const u8{
@@ -88,14 +143,14 @@ pub const CORE_DEPS = [_][]const u8{
     "packages/quickplan",
 };
 
-/// A module that `build.zig` gives one core file from outside `src/`. That file declares what the module must provide.
+/// A module that `build.zig` gives one core file from outside the core. That file declares what the module must provide.
 pub const CoreHook = struct {
     name: []const u8,
     file: []const u8,
 };
 
 pub const CORE_HOOKS = [_]CoreHook{
-    .{ .name = "aot_hook_impl", .file = "src/aot_hook.zig" },
+    .{ .name = "aot_hook_impl", .file = "packages/quicksilver-core/aot_hook.zig" },
 };
 
 fn isCoreHook(name: []const u8) bool {
@@ -105,17 +160,25 @@ fn isCoreHook(name: []const u8) bool {
     return false;
 }
 
-/// The core tests that use the shared helpers in `packages/qs_test_support`. Some helpers there import `quickmlx`, so a new test in
-/// `src/` does not get a row: move it to the package that it needs. The rows go when the helpers that need only the core are apart (#1644).
+/// Whether a row of `hooks` lets `file` import `name`.
+fn isHookOfFile(hooks: []const CoreHook, name: []const u8, file: []const u8) bool {
+    for (hooks) |h| {
+        if (std.mem.eql(u8, h.name, name) and std.mem.eql(u8, h.file, file)) return true;
+    }
+    return false;
+}
+
+/// The core tests that use the shared helpers in `packages/qs_test_support`. Some helpers there import `quickmlx`, so a new test of
+/// the core does not get a row: move it to the package that it needs. The rows go when the helpers that need only the core are apart (#1644).
 pub const CORE_TEST_HELPERS = [_]CoreHook{
     // `gpu_common`: the residency-set gate.
-    .{ .name = "qs_test_support", .file = "src/gpu_tests/residency.zig" },
+    .{ .name = "qs_test_support", .file = "packages/quicksilver-core/gpu_tests/residency.zig" },
     // `gpu_common`: skip or fail without a Metal device. The file must run last in the GPU test binary, after the tests of all packages.
-    .{ .name = "qs_test_support", .file = "src/gpu_tests/kernel_coverage_gate.zig" },
+    .{ .name = "qs_test_support", .file = "packages/quicksilver-core/gpu_tests/kernel_coverage_gate.zig" },
     // `counting_mock`: needs only the core.
-    .{ .name = "qs_test_support", .file = "src/op_contract_tests.zig" },
+    .{ .name = "qs_test_support", .file = "packages/quicksilver-core/op_contract_tests.zig" },
     // `fake_backend.zig` as a module of its own: needs only the core.
-    .{ .name = "fake_backend", .file = "src/residency_hold_tests.zig" },
+    .{ .name = "fake_backend", .file = "packages/quicksilver-core/residency_hold_tests.zig" },
 };
 
 pub const PackageDepsError = error{
@@ -172,7 +235,8 @@ pub const CheckOptions = struct {
     core_deps: []const []const u8 = &CORE_DEPS,
     core_hooks: []const CoreHook = &(CORE_HOOKS ++ CORE_TEST_HELPERS),
     /// The files that `build.zig` does not build for this target or configuration (`unconfigured_test_paths` there; an entry that ends
-    /// with `/` is a folder). The import map may lack their module names, so A5 accepts an unknown name in them, and nothing else.
+    /// with `/` is a folder). The import map may lack their module names, so A1 and A5 accept an unknown name in those of the core, and
+    /// nothing else.
     unconfigured_paths: []const []const u8 = &.{},
     /// Additional target package names referenced by non-Zig channels (e.g., kernel-group
     /// C++ `#include` / `.cpp_header` refs already verified by R4) so A1's unused check
@@ -858,6 +922,7 @@ fn scanPackageZigFiles(
     aux_hits: []usize,
     first_err: *?anyerror,
 ) !void {
+    const is_core = std.mem.eql(u8, rec.dir_rel, CORE);
     var it = try fsopen.iterate(a, dir_fd);
     defer it.deinit();
     while (try it.next()) |ent| {
@@ -909,19 +974,27 @@ fn scanPackageZigFiles(
             if (std.mem.eql(u8, mod_name, "std") or
                 std.mem.eql(u8, mod_name, "builtin") or
                 std.mem.eql(u8, mod_name, "root") or
-                std.mem.eql(u8, mod_name, "quicksilver") or
                 std.mem.endsWith(u8, mod_name, ".zig"))
             {
+                ti += 3;
+                continue;
+            }
+            if (std.mem.eql(u8, mod_name, "quicksilver")) {
+                if (dir_to_pkg_name.get(CORE)) |core_name| try rec.recordRef(a, core_name, full_rel, true);
+                ti += 3;
+                continue;
+            }
+            // A5 checks the modules that the core gets from above.
+            if (is_core and isHookOfFile(opts.core_hooks, mod_name, full_rel)) {
                 ti += 3;
                 continue;
             }
             // Group-local `units`.
             if (std.mem.eql(u8, mod_name, "units")) {
                 var is_tabled = false;
-                if (std.mem.startsWith(u8, rec.dir_rel, "packages/groups/")) {
-                    const gdir = rec.dir_rel["packages/groups/".len..];
+                if (groupOfDir(rec.dir_rel)) |group| {
                     for (opts.tabled_group_dirs) |tg| {
-                        if (std.mem.eql(u8, gdir, tg)) {
+                        if (std.mem.eql(u8, group.name(), tg)) {
                             is_tabled = true;
                             break;
                         }
@@ -933,7 +1006,13 @@ fn scanPackageZigFiles(
                 }
             }
 
-            if (import_map.entries.get(mod_name)) |resolved| {
+            const aux_row: ?usize = for (opts.owned_aux_modules, 0..) |aux, ai| {
+                if (std.mem.eql(u8, mod_name, aux.mod)) break ai;
+            } else null;
+            if (aux_row) |ai| {
+                aux_hits[ai] += 1;
+                try rec.recordRef(a, opts.owned_aux_modules[ai].pkg, full_rel, is_test_import);
+            } else if (import_map.entries.get(mod_name)) |resolved| {
                 switch (resolved) {
                     .options => {},
                     .external => {
@@ -943,32 +1022,22 @@ fn scanPackageZigFiles(
                         if (std.mem.eql(u8, owner_dir, ".") or std.mem.eql(u8, owner_dir, rec.dir_rel)) {
                             // Root-owned or self-import.
                         } else if (dir_to_pkg_name.get(owner_dir)) |target_pkg_name| {
-                            try rec.recordRef(a, target_pkg_name, full_rel, is_test_import);
+                            // As for `quicksilver`, a module of the core needs no manifest entry.
+                            try rec.recordRef(a, target_pkg_name, full_rel, is_test_import or std.mem.eql(u8, owner_dir, CORE));
                         } else {
                             // Owned by a Zig-only package with no quickpack.yaml (e.g. fsopen, qsenv, qsyaml).
                         }
                     },
                     .multi_generated => {
-                        var found_aux = false;
-                        for (opts.owned_aux_modules, 0..) |aux, ai| {
-                            if (std.mem.eql(u8, mod_name, aux.mod)) {
-                                aux_hits[ai] += 1;
-                                try rec.recordRef(a, aux.pkg, full_rel, is_test_import);
-                                found_aux = true;
-                                break;
-                            }
-                        }
-                        if (!found_aux) {
-                            logFail(
-                                opts.quiet,
-                                "[package-deps-check] A1 FAIL {s}: multi-package generated @import(\"{s}\") has no OWNED_AUX_MODULES row\n",
-                                .{ full_rel, mod_name },
-                            );
-                            recordErr(first_err, error.UnknownZigImport);
-                        }
+                        logFail(
+                            opts.quiet,
+                            "[package-deps-check] A1 FAIL {s}: multi-package generated @import(\"{s}\") has no OWNED_AUX_MODULES row\n",
+                            .{ full_rel, mod_name },
+                        );
+                        recordErr(first_err, error.UnknownZigImport);
                     },
                 }
-            } else {
+            } else if (!(is_core and isUnconfigured(opts.unconfigured_paths, full_rel))) {
                 logFail(
                     opts.quiet,
                     "[package-deps-check] A1 FAIL {s}: unknown @import(\"{s}\") not in configured build graph\n",
@@ -1133,6 +1202,39 @@ pub fn collectBuildZigUsedDeps(a: std.mem.Allocator, build_bytes: []const u8) !s
         }
     }
     return used;
+}
+
+/// Whether two names of a package are equal: `quickpack.yaml` has `-` where `build.zig.zon` has `_`.
+fn samePackageName(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if ((if (x == '-') '_' else x) != (if (y == '-') '_' else y)) return false;
+    }
+    return true;
+}
+
+/// Whether the `build.zig` of the package imports the `build.zig` of `dep_name`, or takes its builder
+/// (`b.dependency("name", .{}).builder`) to read its files. Only to ask for the module of a package does not count: then a
+/// source file must import the module.
+fn buildZigUses(a: std.mem.Allocator, repo_fd: fsopen.Fd, dir_rel: []const u8, dep_name: []const u8) !bool {
+    if (!fileExistsBeneath(a, repo_fd, dir_rel, "build.zig")) return false;
+    const build_rel = try std.fmt.allocPrint(a, "{s}/build.zig", .{dir_rel});
+    defer a.free(build_rel);
+    const bytes = try fsopen.readAlloc(a, repo_fd, build_rel, .{ .source = .project, .max_bytes = 4 * 1024 * 1024 });
+    defer a.free(bytes);
+    var parsed = try ParsedZig.parse(a, bytes);
+    defer parsed.deinit(a);
+    const tree = &parsed.tree;
+    for (0..tree.tokens.len -| 2) |ti| {
+        const tok: u32 = @intCast(ti);
+        if (tree.tokenTag(tok + 2) != .string_literal) continue;
+        const name = tree.tokenSlice(tok + 2);
+        if (!samePackageName(name[1 .. name.len - 1], dep_name)) continue;
+        if (tokensAre(tree, ti, &.{"@import"})) return true;
+        if (tokensAre(tree, ti, &.{ "dependency", "(" }) and
+            tokensAre(tree, ti + 3, &.{ ",", ".", "{", "}", ")", ".", "builder" })) return true;
+    }
+    return false;
 }
 
 /// A module that a `build.zig` makes from a source file of another package.
@@ -1384,7 +1486,7 @@ fn checkForeignModules(a: std.mem.Allocator, repo_fd: fsopen.Fd, quiet: bool, fi
 }
 
 const GPU_TEST_ROOT = "gpu_tests.zig";
-const CORE_GPU_TESTS = "src/gpu_tests";
+const CORE_GPU_TESTS = CORE ++ "/gpu_tests";
 
 /// `<package root>/<package>/test/gpu/...`
 fn isPackageGpuTest(path: []const u8) bool {
@@ -1406,9 +1508,9 @@ fn checkGpuTestImports(a: std.mem.Allocator, repo_fd: fsopen.Fd, quiet: bool, fi
             const plain = try joinRel(a, "", p);
             defer if (plain) |x| a.free(x);
             const allowed = plain != null and std.mem.eql(u8, plain.?, p) and
-                (std.mem.startsWith(u8, p, "src/gpu_tests/") or isPackageGpuTest(p));
+                (isUnder(p, CORE_GPU_TESTS) or isPackageGpuTest(p));
             if (!allowed) {
-                logFail(quiet, "[package-deps-check] A4 FAIL {s}: @import(\"{s}\"); it may import modules, src/gpu_tests/ and packages/*/test/gpu/ only\n", .{ GPU_TEST_ROOT, p });
+                logFail(quiet, "[package-deps-check] A4 FAIL {s}: @import(\"{s}\"); it may import modules, " ++ CORE_GPU_TESTS ++ "/ and packages/*/test/gpu/ only\n", .{ GPU_TEST_ROOT, p });
                 recordErr(first_err, error.ForbiddenGpuTestImport);
             }
             try putName(a, &listed, p);
@@ -1433,7 +1535,7 @@ fn checkGpuTestImports(a: std.mem.Allocator, repo_fd: fsopen.Fd, quiet: bool, fi
     }
 }
 
-/// Adds to `reached` the files under `src/gpu_tests/` that `file` imports by path, and what those import.
+/// Adds to `reached` the files under `CORE_GPU_TESTS` that `file` imports by path, and what those import.
 fn addReachedGpuTests(a: std.mem.Allocator, repo_fd: fsopen.Fd, file: []const u8, reached: *std.StringHashMapUnmanaged(void)) !void {
     if (!std.mem.startsWith(u8, file, CORE_GPU_TESTS ++ "/")) return;
     // A missing file is a compile error of the test binary.
@@ -1493,8 +1595,8 @@ fn checkCoreGpuTests(
         for (paths.items) |p| {
             const target = try joinRel(a, prefix, p);
             defer if (target) |t| a.free(t);
-            if (target == null or !std.mem.startsWith(u8, target.?, "src/")) {
-                logFail(quiet, "[package-deps-check] A4 FAIL {s}: @import(\"{s}\"); a path import of a core GPU test stays inside src/\n", .{ rel, p });
+            if (target == null or !isUnder(target.?, CORE)) {
+                logFail(quiet, "[package-deps-check] A4 FAIL {s}: @import(\"{s}\"); a path import of a core GPU test stays inside " ++ CORE ++ "/\n", .{ rel, p });
                 recordErr(first_err, error.ForbiddenGpuTestImport);
             }
         }
@@ -1539,8 +1641,6 @@ fn checkPackageGpuTests(
         }
     }
 }
-
-const CORE = "src";
 
 fn isUnder(path: []const u8, dir: []const u8) bool {
     return path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/';
@@ -1627,7 +1727,7 @@ fn targetAbove(
     return null;
 }
 
-/// A5: a file in `src/`, tests included, imports other files of `src/`, the rows of `CORE_DEPS` and its row of `CORE_HOOKS` or
+/// A5: a file of the core, tests included, imports other files of the core, the rows of `CORE_DEPS` and its row of `CORE_HOOKS` or
 /// `CORE_TEST_HELPERS` only. Outside its tests, a row of `CORE_DEPS` imports only its own folder and other rows, so no import leads from
 /// the core to a package that depends on it.
 fn checkCoreImports(
@@ -1658,7 +1758,7 @@ fn checkCoreImports(
     var imports: std.ArrayListUnmanaged(NamedImport) = .empty;
     defer freeLists(a, &files, &imports);
     for (0..opts.core_deps.len + 1) |hi| {
-        // `src/` must exist; a row whose folder is gone is stale.
+        // The core must exist; a row whose folder is gone is stale.
         const home = if (hi == 0) CORE else opts.core_deps[hi - 1];
         if (hi > 0 and !isDirBeneath(a, repo_fd, home)) continue;
         for (files.items) |f| a.free(f);
@@ -1712,7 +1812,7 @@ fn checkCoreImports(
     if (!opts.check_stale) return;
     for (opts.core_deps, dep_hits) |dep, n| {
         if (n == 0) {
-            logFail(opts.quiet, "[package-deps-check] A5 FAIL stale CORE_DEPS row '{s}': neither src/ nor another row imports it\n", .{dep});
+            logFail(opts.quiet, "[package-deps-check] A5 FAIL stale CORE_DEPS row '{s}': neither " ++ CORE ++ "/ nor another row imports it\n", .{dep});
             recordErr(first_err, error.StaleAllowlistEntry);
         }
     }
@@ -2066,7 +2166,7 @@ pub fn checkRepoPackageDeps(
             // An outside `kernels:` pin of a package that commits its copy (per-file `*.sha256` sidecars) has no import to find.
             const committed_pin = std.mem.eql(u8, dep.section, "kernels") and !dep.isInTree() and
                 hasSha256SidecarBeneath(a, repo_fd, rec.dir_rel);
-            if (!committed_pin and !rec.all_refs.contains(dep.key)) {
+            if (!committed_pin and !rec.all_refs.contains(dep.key) and !try buildZigUses(a, repo_fd, rec.dir_rel, dep.key)) {
                 logFail(
                     opts.quiet,
                     "[package-deps-check] A1 FAIL {s}: unused dependency '{s}.{s}' (never imported or included by package)\n",
@@ -2383,7 +2483,7 @@ fn seedA1A2Fixture(a: std.mem.Allocator, root_fd: fsopen.Fd) !void {
         \\    rev: abc
         \\
     );
-    try writeFixture(a, root_fd, "repo/src/root.zig", "pub const core = true;\n");
+    try writeFixture(a, root_fd, "repo/packages/quicksilver-core/root.zig", "pub const core = true;\n");
     try writeFixture(a, root_fd, "repo/packages/fsopen/build.zig", "pub fn build(_: anytype) void {}\n");
     try writeFixture(a, root_fd, "repo/packages/fsopen/src/fsopen.zig", "pub const ok = true;\n");
 
@@ -2434,15 +2534,15 @@ fn seedA1A2Fixture(a: std.mem.Allocator, root_fd: fsopen.Fd) !void {
         \\
     );
 
-    try writeFixture(a, root_fd, "repo/packages/groups/common/quickpack.yaml",
+    try writeFixture(a, root_fd, "repo/packages/quickgroup-common/quickpack.yaml",
         \\package:
         \\  name: quickgroup-common
         \\  version: 0.1.0
         \\
     );
-    try writeFixture(a, root_fd, "repo/packages/groups/common/src/root.zig", "pub const c = 1;\n");
+    try writeFixture(a, root_fd, "repo/packages/quickgroup-common/src/root.zig", "pub const c = 1;\n");
 
-    try writeFixture(a, root_fd, "repo/packages/groups/attn/quickpack.yaml",
+    try writeFixture(a, root_fd, "repo/packages/quickgroup-attn/quickpack.yaml",
         \\package:
         \\  name: quickgroup-attn
         \\  version: 0.1.0
@@ -2452,12 +2552,12 @@ fn seedA1A2Fixture(a: std.mem.Allocator, root_fd: fsopen.Fd) !void {
         \\  quickgroup-common:
         \\    source: github
         \\    repo: quicksilver-ai/quicksilver
-        \\    subdir: packages/groups/common
+        \\    subdir: packages/quickgroup-common
         \\    version: "^0.1.0"
         \\
     );
-    try writeFixture(a, root_fd, "repo/packages/groups/attn/src/root.zig", "pub const a = 1;\n");
-    try writeFixture(a, root_fd, "repo/packages/groups/attn/test/conformance_tests.zig",
+    try writeFixture(a, root_fd, "repo/packages/quickgroup-attn/src/root.zig", "pub const a = 1;\n");
+    try writeFixture(a, root_fd, "repo/packages/quickgroup-attn/test/conformance_tests.zig",
         \\const c = @import("quickgroup_common");
         \\test "t" { _ = c; }
         \\
@@ -2470,8 +2570,8 @@ const FIXTURE_IMPORTS_TSV =
     "quickformats\tpackages/quickformats/src/root.zig\t0\n" ++
     "quickterm\tpackages/quickterm/src/root.zig\t0\n" ++
     "quickquant\tpackages/quickquant/src/root.zig\t0\n" ++
-    "quickgroup_common\tpackages/groups/common/src/root.zig\t0\n" ++
-    "quickgroup_attn\tpackages/groups/attn/src/root.zig\t0\n";
+    "quickgroup_common\tpackages/quickgroup-common/src/root.zig\t0\n" ++
+    "quickgroup_attn\tpackages/quickgroup-attn/src/root.zig\t0\n";
 
 const FIXTURE_STEPS = StepLookupOverride{
     .entries = &.{
@@ -2549,8 +2649,14 @@ test "package-deps-check: A1 missing, unused, no-manifest, range, zon-unused (ca
         if (committed) try got else try std.testing.expectError(error.UnusedManifestDependency, got);
     }
 
-    // Case 7a: unused dependency.
-    {
+    // Case 7a: unused dependency. An import of its build.zig or its builder uses it; a call of b.dependency alone does not.
+    for ([_]struct { build: []const u8, used: bool }{
+        .{ .build = "pub fn build(b: anytype) void {\n    _ = b.dependency(\"quickformats\", .{}).builder.path(\"kernels\");\n}\n", .used = true },
+        .{ .build = "pub fn build(b: anytype) void {\n    _ = b.dependency(\"quickterm\", .{}).builder;\n}\n", .used = false },
+        .{ .build = "pub fn build(_: anytype) void {}\n", .used = false },
+        .{ .build = "pub fn build(b: anytype) void {\n    _ = b.dependency(\"quickformats\", .{});\n}\n", .used = false },
+        .{ .build = "const qf = @import(\"quickformats\");\npub fn build(_: anytype) void {\n    _ = qf;\n}\n", .used = true },
+    }) |case| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedA1A2Fixture(a, tmp.dir.handle);
@@ -2566,9 +2672,11 @@ test "package-deps-check: A1 missing, unused, no-manifest, range, zon-unused (ca
             \\    version: "^0.1.0"
             \\
         );
+        try writeFixture(a, tmp.dir.handle, "repo/packages/quickterm/build.zig", case.build);
         var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
         defer repo.close();
-        try std.testing.expectError(error.UnusedManifestDependency, checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, base_opts));
+        const got = checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, base_opts);
+        if (case.used) try got else try std.testing.expectError(error.UnusedManifestDependency, got);
     }
 
     // Case 7b: no-manifest target.
@@ -2679,19 +2787,113 @@ test "package-deps-check: A1 a package with a build.zig.zon declares the neighbo
     }
 }
 
+test "package-deps-check: groupOfFolder and groupDir are inverse, and only the catalog and the host code are no kernel groups" {
+    for ([_][2][]const u8{
+        .{ "quickgroup-common", "common" },
+        .{ "quickgroup-nax-int8", "nax_int8" },
+        .{ "quickgroup-new-one", "new_one" },
+        .{ "quickgroup-hosts", "hosts" },
+    }) |row| {
+        const group = groupOfFolder(row[0]) orelse return error.NoKernelGroup;
+        try std.testing.expectEqualStrings(row[1], group.name());
+        var buf: [64]u8 = undefined;
+        const dir = try std.fmt.bufPrint(&buf, "{f}", .{groupDir(row[1])});
+        try std.testing.expectEqualStrings("packages/", dir[0.."packages/".len]);
+        try std.testing.expectEqualStrings(row[0], dir["packages/".len..]);
+        const same = groupOfDir(dir) orelse return error.NoKernelGroup;
+        try std.testing.expectEqualStrings(row[1], same.name());
+    }
+    for ([_][]const u8{ "quickgroup-catalog", "quickgroup-nax-int8-host", "quickgroups", "quickllm", "quickgroup-nax/src" }) |folder| {
+        try std.testing.expect(groupOfFolder(folder) == null);
+    }
+    try std.testing.expect(groupOfDir("quickgroup-nax") == null);
+    try std.testing.expect(groupOfDir("packages/backends/quickgroup-nax") == null);
+}
+
+test "package-deps-check: A1 the core is a package: an entry for it is checked, but its modules need none" {
+    const a = std.testing.allocator;
+    const core_up = [_]CoreHook{.{ .name = "aot_hook_impl", .file = "packages/quicksilver-core/aot_hook.zig" }};
+    const unconfigured = [_][]const u8{ "packages/quicksilver-core/mac_test.zig", "packages/quickterm/src/mac_test.zig" };
+    const uses_core = "const qs = @import(\"quicksilver\");\n";
+    const nowhere = "const n = @import(\"nowhere\");\n";
+    const cases = [_]struct {
+        /// The version range of the entry for the core in the manifest of quickterm.
+        declares: ?[]const u8 = null,
+        /// One more file: its path and text.
+        file: ?[2][]const u8 = null,
+        hooks: []const CoreHook = &.{},
+        want: ?anyerror = null,
+    }{
+        .{},
+        .{ .file = .{ "packages/quickterm/src/a.zig", uses_core } },
+        .{ .file = .{ "packages/quickterm/src/a.zig", "const e = @import(\"raw_enc\");\n" } },
+        .{ .file = .{ "packages/quickterm/src/a.zig", uses_core }, .declares = "^0.1.0" },
+        .{ .file = .{ "packages/quickterm/src/a.zig", "const e = @import(\"raw_enc\");\n" }, .declares = "^0.1.0" },
+        .{ .declares = "^0.1.0", .want = error.UnusedManifestDependency },
+        .{ .file = .{ "packages/quickterm/src/a.zig", uses_core }, .declares = "^9.0.0", .want = error.DepVersionRangeMismatch },
+        .{ .file = .{ "packages/quicksilver-core/aot_hook.zig", "const i = @import(\"aot_hook_impl\");\n" }, .hooks = &core_up },
+        .{ .file = .{ "packages/quickterm/src/a.zig", "const i = @import(\"aot_hook_impl\");\n" }, .want = error.UnknownZigImport },
+        .{ .file = .{ "packages/quicksilver-core/a.zig", "const t = @import(\"quickterm\");\n" }, .want = error.MissingManifestDependency },
+        .{ .file = .{ "packages/quicksilver-core/mac_test.zig", nowhere } },
+        .{ .file = .{ "packages/quicksilver-core/a.zig", nowhere }, .want = error.UnknownZigImport },
+        .{ .file = .{ "packages/quickterm/src/mac_test.zig", nowhere }, .want = error.UnknownZigImport },
+    };
+    for (cases, 0..) |c, n| {
+        errdefer std.debug.print("case {d}\n", .{n});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedA1A2Fixture(a, tmp.dir.handle);
+        try writeFixture(a, tmp.dir.handle, "repo/packages/quicksilver-core/quickpack.yaml", "package:\n  name: quicksilver-core\n  version: 0.1.0\n  kind: lib\n");
+        if (c.declares) |range| {
+            const yaml = try std.fmt.allocPrint(a,
+                \\package:
+                \\  name: quickterm
+                \\  version: 0.2.0
+                \\libs:
+                \\  quicksilver-core:
+                \\    source: github
+                \\    repo: quicksilver-ai/quicksilver
+                \\    subdir: packages/quicksilver-core
+                \\    version: "{s}"
+                \\
+            , .{range});
+            defer a.free(yaml);
+            try writeFixture(a, tmp.dir.handle, "repo/packages/quickterm/quickpack.yaml", yaml);
+        }
+        var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+        defer repo.close();
+        if (c.file) |f| try writeFixture(a, repo.fd, f[0], f[1]);
+        const tsv = FIXTURE_IMPORTS_TSV ++
+            "quicksilver\tpackages/quicksilver-core/root.zig\t0\n" ++
+            "raw_enc\tpackages/quicksilver-core/raw.zig\t0\n" ++
+            "aot_hook_impl\tpackages/quickgroup-attn/src/root.zig\t0\n";
+        const got = checkRepoPackageDeps(a, std.testing.io, repo.fd, tsv, .{
+            .owned_aux_modules = &.{},
+            .d8_allowlist = &.{},
+            .outside_reads = &.{},
+            .core_deps = &.{},
+            .core_hooks = c.hooks,
+            .unconfigured_paths = &unconfigured,
+            .step_override = FIXTURE_STEPS,
+            .quiet = true,
+        });
+        if (c.want) |e| try std.testing.expectError(e, got) else try got;
+    }
+}
+
 test "package-deps-check: A4 the GPU test root and the GPU tests of packages import only what they may" {
     const a = std.testing.allocator;
-    const lists = "comptime { _ = @import(\"src/gpu_tests/a.zig\"); _ = @import(\"packages/quickterm/test/gpu/b.zig\"); }\n";
+    const lists = "comptime { _ = @import(\"packages/quicksilver-core/gpu_tests/a.zig\"); _ = @import(\"packages/quickterm/test/gpu/b.zig\"); }\n";
     const modules = "const std = @import(\"std\");\nconst qs = @import(\"quicksilver\");\n";
     const cases = [_]struct { root: ?[]const u8 = lists, gpu_test: ?[]const u8 = modules, want: ?anyerror = null }{
         .{},
         .{ .root = null, .gpu_test = null },
-        .{ .root = "comptime { _ = @import(\"src/root.zig\"); }\n", .gpu_test = null, .want = error.ForbiddenGpuTestImport },
-        .{ .root = "comptime { _ = @import(\"src/gpu_tests/../root.zig\"); }\n", .gpu_test = null, .want = error.ForbiddenGpuTestImport },
+        .{ .root = "comptime { _ = @import(\"packages/quicksilver-core/root.zig\"); }\n", .gpu_test = null, .want = error.ForbiddenGpuTestImport },
+        .{ .root = "comptime { _ = @import(\"packages/quicksilver-core/gpu_tests/../root.zig\"); }\n", .gpu_test = null, .want = error.ForbiddenGpuTestImport },
         .{ .root = "comptime { _ = @import(\"packages/quickterm/src/root.zig\"); }\n", .gpu_test = null, .want = error.ForbiddenGpuTestImport },
-        .{ .gpu_test = "const core = @import(\"../../../../src/root.zig\");\n", .want = error.ForbiddenGpuTestImport },
+        .{ .gpu_test = "const core = @import(\"../../../quicksilver-core/root.zig\");\n", .want = error.ForbiddenGpuTestImport },
         .{ .gpu_test = "test \"x\" { _ = @import(\"../../src/root.zig\"); }\n", .want = error.ForbiddenGpuTestImport },
-        .{ .root = "comptime { _ = @import(\"src/gpu_tests/a.zig\"); }\n", .want = error.UnlistedGpuTest },
+        .{ .root = "comptime { _ = @import(\"packages/quicksilver-core/gpu_tests/a.zig\"); }\n", .want = error.UnlistedGpuTest },
         .{ .root = null, .want = error.UnlistedGpuTest },
     };
     for (cases, 0..) |c, n| {
@@ -2716,18 +2918,18 @@ test "package-deps-check: A4 the GPU test root and the GPU tests of packages imp
     }
 }
 
-test "package-deps-check: A4 a core GPU test stays inside src/ and the GPU test root reaches it" {
+test "package-deps-check: A4 a core GPU test stays inside packages/quicksilver-core/ and the GPU test root reaches it" {
     const a = std.testing.allocator;
     const modules = "const std = @import(\"std\");\n";
     const own_binary =
         "pub fn build(b: *@import(\"std\").Build) void { _ = b.dependency(\"fsopen\", .{}); " ++
-        "_ = b.createModule(.{ .root_source_file = b.path(\"src/gpu_tests/b.zig\") }); }\n";
+        "_ = b.createModule(.{ .root_source_file = b.path(\"packages/quicksilver-core/gpu_tests/b.zig\") }); }\n";
     // `a.zig` is the file that the root imports.
     const cases = [_]struct { a_zig: []const u8 = modules, b_zig: ?[]const u8 = null, build: ?[]const u8 = null, want: ?anyerror = null }{
         .{},
         .{ .a_zig = "test \"x\" { _ = @import(\"../reference.zig\"); }\n" },
-        .{ .a_zig = "const x = @import(\"../../packages/quickterm/src/root.zig\");\n", .want = error.ForbiddenGpuTestImport },
-        .{ .a_zig = "const x = @import(\"../../../x.zig\");\n", .want = error.ForbiddenGpuTestImport },
+        .{ .a_zig = "const x = @import(\"../../quickterm/src/root.zig\");\n", .want = error.ForbiddenGpuTestImport },
+        .{ .a_zig = "const x = @import(\"../../../../x.zig\");\n", .want = error.ForbiddenGpuTestImport },
         .{ .b_zig = modules, .want = error.UnlistedGpuTest },
         .{ .a_zig = "comptime { _ = @import(\"b.zig\"); }\n", .b_zig = modules },
         .{ .b_zig = modules, .build = own_binary },
@@ -2737,9 +2939,9 @@ test "package-deps-check: A4 a core GPU test stays inside src/ and the GPU test 
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedA1A2Fixture(a, tmp.dir.handle);
-        try writeFixture(a, tmp.dir.handle, "repo/gpu_tests.zig", "comptime { _ = @import(\"src/gpu_tests/a.zig\"); }\n");
-        try writeFixture(a, tmp.dir.handle, "repo/src/gpu_tests/a.zig", c.a_zig);
-        if (c.b_zig) |text| try writeFixture(a, tmp.dir.handle, "repo/src/gpu_tests/b.zig", text);
+        try writeFixture(a, tmp.dir.handle, "repo/gpu_tests.zig", "comptime { _ = @import(\"packages/quicksilver-core/gpu_tests/a.zig\"); }\n");
+        try writeFixture(a, tmp.dir.handle, "repo/packages/quicksilver-core/gpu_tests/a.zig", c.a_zig);
+        if (c.b_zig) |text| try writeFixture(a, tmp.dir.handle, "repo/packages/quicksilver-core/gpu_tests/b.zig", text);
         if (c.build) |text| try writeFixture(a, tmp.dir.handle, "repo/build.zig", text);
         var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
         defer repo.close();
@@ -2844,7 +3046,7 @@ test "package-deps-check: A1 root rule, unknown name, conflict, files exemption,
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedA1A2Fixture(a, tmp.dir.handle);
-        try writeFixture(a, tmp.dir.handle, "repo/packages/groups/attn/quickpack.yaml",
+        try writeFixture(a, tmp.dir.handle, "repo/packages/quickgroup-attn/quickpack.yaml",
             \\package:
             \\  name: quickgroup-attn
             \\  version: 0.1.0
@@ -2895,7 +3097,7 @@ test "package-deps-check: A2 store/scripts lookup and stale allowlists (cases 10
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedA1A2Fixture(a, tmp.dir.handle);
-        try writeFixture(a, tmp.dir.handle, "repo/packages/groups/attn/quickpack.yaml",
+        try writeFixture(a, tmp.dir.handle, "repo/packages/quickgroup-attn/quickpack.yaml",
             \\package:
             \\  name: quickgroup-attn
             \\  version: 0.1.0
@@ -3118,26 +3320,26 @@ const A3_ROOT =
 
 const CORE_FIXTURE_TSV =
     "# import_name\ttarget_path\tfrom_generated\n" ++
-    "quicksilver\tsrc/root.zig\t0\n" ++
+    "quicksilver\tpackages/quicksilver-core/root.zig\t0\n" ++
     "build_opts\t<options>\t1\n" ++
     "fsopen\tpackages/fsopen/src/fsopen.zig\t0\n" ++
     "qsyaml\tpackages/qsyaml/src/root.zig\t0\n" ++
-    "quickgroup_common\tpackages/groups/common/src/root.zig\t0\n" ++
+    "quickgroup_common\tpackages/quickgroup-common/src/root.zig\t0\n" ++
     "quickweights\tpackages/quickweights/src/root.zig\t0\n" ++
     "qs_test_support\tpackages/qs_test_support/src/root.zig\t0\n" ++
-    "core_hook_impl\tsrc/hook_default.zig\t0\n" ++
+    "core_hook_impl\tpackages/quicksilver-core/hook_default.zig\t0\n" ++
     "core_hook_impl\tpackages/quickgroup-catalog/src/hook.zig\t0\n";
 
 const CORE_FIXTURE_FILES = [_][2][]const u8{
-    .{ "repo/src/root.zig", "const std = @import(\"std\");\nconst self = @import(\"quicksilver\");\nconst opts = @import(\"build_opts\");\nconst f = @import(\"fsopen\");\n" },
-    .{ "repo/src/hook.zig", "const impl = @import(\"core_hook_impl\");\n" },
-    .{ "repo/src/hook_default.zig", "pub const enabled = false;\n" },
+    .{ "repo/packages/quicksilver-core/root.zig", "const std = @import(\"std\");\nconst self = @import(\"quicksilver\");\nconst opts = @import(\"build_opts\");\nconst f = @import(\"fsopen\");\n" },
+    .{ "repo/packages/quicksilver-core/hook.zig", "const impl = @import(\"core_hook_impl\");\n" },
+    .{ "repo/packages/quicksilver-core/hook_default.zig", "pub const enabled = false;\n" },
     // Below the core, a test may import what it likes: a `test` block and a test file. A build script is no module source.
     .{ "repo/packages/fsopen/src/fsopen.zig", "const y = @import(\"qsyaml\");\ntest {\n    _ = @import(\"quicksilver\");\n}\n" },
     .{ "repo/packages/fsopen/src/tests.zig", "const c = @import(\"quickgroup_common\");\n" },
     .{ "repo/packages/fsopen/build.zig", "const q = @import(\"quickgroup_common\");\n" },
     .{ "repo/packages/qsyaml/src/root.zig", "pub const ok = 1;\n" },
-    .{ "repo/packages/groups/common/src/root.zig", "pub const c = 1;\n" },
+    .{ "repo/packages/quickgroup-common/src/root.zig", "pub const c = 1;\n" },
     .{ "repo/packages/quickweights/src/root.zig", "const qs = @import(\"quicksilver\");\n" },
     .{ "repo/packages/qs_test_support/src/root.zig", "const w = @import(\"quickweights\");\n" },
 };
@@ -3147,7 +3349,7 @@ const CoreCase = struct {
     /// One more file of the fixture: its path and text.
     file: ?[2][]const u8 = null,
     core_deps: []const []const u8 = &.{ "packages/fsopen", "packages/qsyaml" },
-    core_hooks: []const CoreHook = &.{.{ .name = "core_hook_impl", .file = "src/hook.zig" }},
+    core_hooks: []const CoreHook = &.{.{ .name = "core_hook_impl", .file = "packages/quicksilver-core/hook.zig" }},
     unconfigured_paths: []const []const u8 = &.{},
     want: ?anyerror,
 };
@@ -3159,7 +3361,7 @@ fn runCoreCase(a: std.mem.Allocator, root_fd: fsopen.Fd, c: CoreCase) !void {
     defer repo.close();
     var map = try ImportMap.parseAndValidate(a, repo.fd, CORE_FIXTURE_TSV, true);
     defer map.deinit(a);
-    var kernel = try parseManifestRecord(a, "packages/groups/common", "packages/groups/common/quickpack.yaml", "package:\n  name: quickgroup-common\n  kind: kernel\n");
+    var kernel = try parseManifestRecord(a, "packages/quickgroup-common", "packages/quickgroup-common/quickpack.yaml", "package:\n  name: quickgroup-common\n  kind: kernel\n");
     defer kernel.deinit(a);
     var lib = try parseManifestRecord(a, "packages/quickweights", "packages/quickweights/quickpack.yaml", "package:\n  name: quickweights\n  kind: lib\n");
     defer lib.deinit(a);
@@ -3181,61 +3383,61 @@ fn runCoreCase(a: std.mem.Allocator, root_fd: fsopen.Fd, c: CoreCase) !void {
     }
 }
 
-test "package-deps-check: A5 the core and its tests import src/, CORE_DEPS and their listed modules only, and CORE_DEPS never reach back" {
+test "package-deps-check: A5 the core and its tests import packages/quicksilver-core/, CORE_DEPS and their listed modules only, and CORE_DEPS never reach back" {
     const a = std.testing.allocator;
     const cases = [_]CoreCase{
-        // No file of src/ imports qsyaml; the import of fsopen keeps its row alive.
+        // No file of packages/quicksilver-core/ imports qsyaml; the import of fsopen keeps its row alive.
         .{ .name = "baseline", .want = null },
-        .{ .name = "kernel package", .file = .{ "repo/src/bad.zig", "const c = @import(\"quickgroup_common\");\n" }, .want = error.UpwardCoreImport },
-        .{ .name = "lib package that is no row", .file = .{ "repo/src/sub/bad.zig", "const w = @import(\"quickweights\");\n" }, .want = error.UpwardCoreImport },
-        .{ .name = "kernel package in a test block", .file = .{ "repo/src/bad.zig", "test {\n    _ = @import(\"quickgroup_common\");\n}\n" }, .want = error.UpwardCoreImport },
-        .{ .name = "kernel package in a test file", .file = .{ "repo/src/bad_test.zig", "const c = @import(\"quickgroup_common\");\n" }, .want = error.UpwardCoreImport },
-        .{ .name = "kernel package in a core GPU test", .file = .{ "repo/src/gpu_tests/k.zig", "const c = @import(\"quickgroup_common\");\n" }, .want = error.UpwardCoreImport },
-        .{ .name = "test helpers in an unlisted test file", .file = .{ "repo/src/bad_test.zig", "const s = @import(\"qs_test_support\");\n" }, .want = error.UpwardCoreImport },
+        .{ .name = "kernel package", .file = .{ "repo/packages/quicksilver-core/bad.zig", "const c = @import(\"quickgroup_common\");\n" }, .want = error.UpwardCoreImport },
+        .{ .name = "lib package that is no row", .file = .{ "repo/packages/quicksilver-core/sub/bad.zig", "const w = @import(\"quickweights\");\n" }, .want = error.UpwardCoreImport },
+        .{ .name = "kernel package in a test block", .file = .{ "repo/packages/quicksilver-core/bad.zig", "test {\n    _ = @import(\"quickgroup_common\");\n}\n" }, .want = error.UpwardCoreImport },
+        .{ .name = "kernel package in a test file", .file = .{ "repo/packages/quicksilver-core/bad_test.zig", "const c = @import(\"quickgroup_common\");\n" }, .want = error.UpwardCoreImport },
+        .{ .name = "kernel package in a core GPU test", .file = .{ "repo/packages/quicksilver-core/gpu_tests/k.zig", "const c = @import(\"quickgroup_common\");\n" }, .want = error.UpwardCoreImport },
+        .{ .name = "test helpers in an unlisted test file", .file = .{ "repo/packages/quicksilver-core/bad_test.zig", "const s = @import(\"qs_test_support\");\n" }, .want = error.UpwardCoreImport },
         .{
             .name = "test helpers in a listed test file",
-            .file = .{ "repo/src/ok_test.zig", "const s = @import(\"qs_test_support\");\n" },
-            .core_hooks = &.{ .{ .name = "core_hook_impl", .file = "src/hook.zig" }, .{ .name = "qs_test_support", .file = "src/ok_test.zig" } },
+            .file = .{ "repo/packages/quicksilver-core/ok_test.zig", "const s = @import(\"qs_test_support\");\n" },
+            .core_hooks = &.{ .{ .name = "core_hook_impl", .file = "packages/quicksilver-core/hook.zig" }, .{ .name = "qs_test_support", .file = "packages/quicksilver-core/ok_test.zig" } },
             .want = null,
         },
-        .{ .name = "hook outside its file", .file = .{ "repo/src/device.zig", "const impl = @import(\"core_hook_impl\");\n" }, .want = error.UpwardCoreImport },
+        .{ .name = "hook outside its file", .file = .{ "repo/packages/quicksilver-core/device.zig", "const impl = @import(\"core_hook_impl\");\n" }, .want = error.UpwardCoreImport },
         .{
             .name = "stale hook",
-            .core_hooks = &.{ .{ .name = "core_hook_impl", .file = "src/hook.zig" }, .{ .name = "gone_impl", .file = "src/hook.zig" } },
+            .core_hooks = &.{ .{ .name = "core_hook_impl", .file = "packages/quicksilver-core/hook.zig" }, .{ .name = "gone_impl", .file = "packages/quicksilver-core/hook.zig" } },
             .want = error.StaleAllowlistEntry,
         },
         .{
             .name = "row that imports the core",
-            .file = .{ "repo/src/w.zig", "const w = @import(\"quickweights\");\n" },
+            .file = .{ "repo/packages/quicksilver-core/w.zig", "const w = @import(\"quickweights\");\n" },
             .core_deps = &.{ "packages/fsopen", "packages/qsyaml", "packages/quickweights" },
             .want = error.UpwardCoreImport,
         },
         .{
             .name = "row of a kernel package",
-            .file = .{ "repo/src/k.zig", "const c = @import(\"quickgroup_common\");\n" },
-            .core_deps = &.{ "packages/fsopen", "packages/qsyaml", "packages/groups/common" },
+            .file = .{ "repo/packages/quicksilver-core/k.zig", "const c = @import(\"quickgroup_common\");\n" },
+            .core_deps = &.{ "packages/fsopen", "packages/qsyaml", "packages/quickgroup-common" },
             .want = error.CoreDepNotLib,
         },
         .{ .name = "stale row", .core_deps = &.{ "packages/fsopen", "packages/qsyaml", "packages/gone" }, .want = error.StaleAllowlistEntry },
         .{ .name = "row that imports no row", .core_deps = &.{"packages/fsopen"}, .want = error.UpwardCoreImport },
-        .{ .name = "Metal source", .file = .{ "repo/src/sub/k.metal", "" }, .want = error.MetalSourceInCore },
-        .{ .name = "unknown import", .file = .{ "repo/src/u.zig", "const u = @import(\"nowhere\");\n" }, .want = error.UnknownZigImport },
+        .{ .name = "Metal source", .file = .{ "repo/packages/quicksilver-core/sub/k.metal", "" }, .want = error.MetalSourceInCore },
+        .{ .name = "unknown import", .file = .{ "repo/packages/quicksilver-core/u.zig", "const u = @import(\"nowhere\");\n" }, .want = error.UnknownZigImport },
         .{
             .name = "unknown import beside an unconfigured file",
-            .file = .{ "repo/src/u.zig", "const u = @import(\"nowhere\");\n" },
-            .unconfigured_paths = &.{ "src/u", "src/mac_test.zig" },
+            .file = .{ "repo/packages/quicksilver-core/u.zig", "const u = @import(\"nowhere\");\n" },
+            .unconfigured_paths = &.{ "packages/quicksilver-core/u", "packages/quicksilver-core/mac_test.zig" },
             .want = error.UnknownZigImport,
         },
         .{
             .name = "unknown import in an unconfigured file",
-            .file = .{ "repo/src/mac_test.zig", "const u = @import(\"nowhere\");\n" },
-            .unconfigured_paths = &.{"src/mac_test.zig"},
+            .file = .{ "repo/packages/quicksilver-core/mac_test.zig", "const u = @import(\"nowhere\");\n" },
+            .unconfigured_paths = &.{"packages/quicksilver-core/mac_test.zig"},
             .want = null,
         },
         .{
             .name = "kernel package in an unconfigured folder",
-            .file = .{ "repo/src/mac/a_test.zig", "const u = @import(\"nowhere\");\nconst c = @import(\"quickgroup_common\");\n" },
-            .unconfigured_paths = &.{"src/mac/"},
+            .file = .{ "repo/packages/quicksilver-core/mac/a_test.zig", "const u = @import(\"nowhere\");\nconst c = @import(\"quickgroup_common\");\n" },
+            .unconfigured_paths = &.{"packages/quicksilver-core/mac/"},
             .want = error.UpwardCoreImport,
         },
     };

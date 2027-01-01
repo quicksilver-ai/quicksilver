@@ -8,7 +8,7 @@ It has two parts: a header with safe functions, and a scanner that finds unsafe 
 
 Use the header in a kernel that takes a minimum, a maximum or a clamp, or that tests for NaN. Use the scanner in a check of your kernel sources.
 
-If your kernel includes `qs_kernel.h` from [quickgroup-common](../groups/common/README.md), it has these functions already.
+If your kernel includes `qs_kernel.h` from [quickgroup-common](../quickgroup-common/README.md), it has these functions already.
 
 ## Install with qpk
 
@@ -45,4 +45,4 @@ It prints `1`: the maximum of NaN and 1 is still NaN.
 
 Run `zig build test` in this folder. It tests the scanner, and it tests the header on the CPU with strict and with fast floating-point flags.
 
-qs_nonfinite needs no other package. [quickgroup-common](../groups/common/README.md) and the Quicksilver runtime use it.
+qs_nonfinite needs no other package. [quickgroup-common](../quickgroup-common/README.md) and the Quicksilver runtime use it.

@@ -20,7 +20,7 @@ In this skill, "original" is the kernel you port from (stock MLX or an older eng
 
 ## 1. Compare the AIR before you change anything
 
-Compile both sides with the same flags. Take the flags of the served math mode from `src/backend/math_mode.zig` (`spec(mode, .metal_cli).cli_flags`):
+Compile both sides with the same flags. Take the flags of the served math mode from `packages/quicksilver-core/backend/math_mode.zig` (`spec(mode, .metal_cli).cli_flags`):
 
 | Mode | Flags |
 |---|---|
@@ -58,7 +58,7 @@ First ask what the original **really** had at compile time. In several slow kern
 - Fix: function constants (or a template value) for sizes that the **model** fixes. Sizes that change per request (M, kv length) stay run time.
 - **Strides count as much as sizes.** In one bmm port, fixed B, N and K alone left +2.6 %; with fixed strides too it was -0.5 %. A stride that contains M (`x_sb = M * K`) stays run time.
 - **It can also make a kernel slower.** Known loop bounds make the compiler unroll everything, and a kernel that already uses many registers loses occupancy. Small M = 1 kernels gain most. Measure every kernel.
-- Build specialized pipelines at load, never during a request. `PipelineCache.getOrCompileBundleFc` and `getOrCompileBundleFcBackground` are the load-time entry points. Request paths use `PipelineCache.requireBundleFc`, which fails with `PipelineNotPrepared` on a miss (`src/device.zig`).
+- Build specialized pipelines at load, never during a request. `PipelineCache.getOrCompileBundleFc` and `getOrCompileBundleFcBackground` are the load-time entry points. Request paths use `PipelineCache.requireBundleFc`, which fails with `PipelineNotPrepared` on a miss (`packages/quicksilver-core/device.zig`).
 
 **S2. 64-bit index math.** `size_t(row) * size_t(ld)` gave 230 `mul i64` where the original had 3.
 - Fix: `int`/`uint` for indices inside a tile, one 64-bit base offset outside the loop: `(base + row_off)[col]`, not `base[row_off + ulong(col)]`.
@@ -88,7 +88,7 @@ First ask what the original **really** had at compile time. In several slow kern
 
 **S9. Load order.** The original loads both inputs, then computes `exp`; the port loads the second input after it. In one port that cost 8.6 %. Issue all loads first.
 
-**S10. Attribute types.** Position attributes as `uint3` with 64-bit math on a 1-D job, or `uint` where the original has `ushort`. Use the smallest `MetalAttrProfile` that fits, for example `.grid_1d` or `.minimal_u16` (`packages/groups/fusion/src/contract.zig`).
+**S10. Attribute types.** Position attributes as `uint3` with 64-bit math on a 1-D job, or `uint` where the original has `ushort`. Use the smallest `MetalAttrProfile` that fits, for example `.grid_1d` or `.minimal_u16` (`packages/quickgroup-fusion/src/contract.zig`).
 
 **S11. M=1 pays for M=8.** One shared path for all row counts made a decode kernel 2.3 % slower. Keep the M=1 kernel, and make both paths bit-equal (`kernel-port-numerics`, section 4).
 

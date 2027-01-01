@@ -1515,7 +1515,7 @@ test "#1121 P2 (M24 + discrete AlignedWeightArena): CUDA warmSpecsImpl requests 
 
     var ctx = try qs.Context.initForTest(alloc, &vt, facts);
     defer ctx.deinit();
-    // Match real built-in CUDA (`src/backend/cuda.zig:78`): discrete VRAM (`has_unified_memory = false`).
+    // Match real built-in CUDA (`packages/quicksilver-core/backend/cuda.zig:78`): discrete VRAM (`has_unified_memory = false`).
     ctx.dev.info.has_unified_memory = false;
 
     // 1. M24: MemPool.warmSpecsImpl on CUDA MUST allocate `.unified_shared` and fault every 4 KiB page.

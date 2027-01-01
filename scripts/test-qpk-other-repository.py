@@ -89,7 +89,7 @@ class Package:
 
 
 def read_packages(h) -> list[Package]:
-    names = h.run_cmd(["git", "ls-tree", "-r", "--name-only", "HEAD", "packages", "src"], cwd=ROOT).stdout.splitlines()
+    names = h.run_cmd(["git", "ls-tree", "-r", "--name-only", "HEAD", "packages"], cwd=ROOT).stdout.splitlines()
     found = []
     for name in names:
         if name.endswith("/quickpack.yaml"):

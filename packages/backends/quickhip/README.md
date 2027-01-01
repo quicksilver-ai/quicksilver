@@ -28,14 +28,14 @@ hip (plugin): UnsupportedOperation
 
 | File | What it holds |
 | --- | --- |
-| [src/backend/hip.zig](../../../src/backend/hip.zig) | The backend. Its first comment maps each function to the HIP call that it needs. |
+| [packages/quicksilver-core/backend/hip.zig](../../quicksilver-core/backend/hip.zig) | The backend. Its first comment maps each function to the HIP call that it needs. |
 | [src/plugin.zig](src/plugin.zig) | Exports the backend as a plugin. |
 | [quickpack.yaml](quickpack.yaml) | Describes the package for `qpk`. |
 
 ## Limits
 
 - Opening a device, a buffer, a kernel or a queue returns `UnsupportedOperation`.
-- Kernels for this backend must be compiled in advance. Some [kernel groups](../../groups/README.md) already compile for AMD.
+- Kernels for this backend must be compiled in advance. Some [kernel groups](../../quickgroup-common/GROUPS.md) already compile for AMD.
 
 ## Test and dependents
 

@@ -27,7 +27,7 @@ pub const DEFAULT_GITHUB_API_BASE: []const u8 = "https://api.github.com";
 pub const MAX_RELEASE_PAGES: usize = 50;
 
 /// Host compile-time ABI constants matched against `release.json` prebuilt `abi` fields (#1641).
-/// Must stay identical to `QS_BACKEND_ABI_VERSION` (`include/quicksilver_backend.h`),
+/// Must stay identical to `QS_BACKEND_ABI_VERSION` (`packages/quicksilver-core/include/quicksilver_backend.h`),
 /// `QS_ENGINE_ABI_VERSION` (`packages/quickengine/include/quickengine.h`), and
 /// `QS_MODEL_ABI_VERSION` (`packages/quickengine/include/quickengine.h`).
 pub const HOST_BACKEND_ABI: u32 = 8;

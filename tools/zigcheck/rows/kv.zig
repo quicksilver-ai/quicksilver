@@ -72,7 +72,7 @@ pub const rows = [_]Row{
         .added_by = "kv-ownership-lane-b",
         .scope = &.{""},
         .owners = &.{
-            .{ .path = "src/replay.zig" },
+            .{ .path = "packages/quicksilver-core/replay.zig" },
             .{ .path = "packages/quickllm/src/llm.zig" },
         },
         .allow = &.{},
@@ -106,10 +106,10 @@ test "KV-1/KV-2: Step.step_cmd and KvPool internal privacy boundaries (#225 Lane
         const single = [_]zc.Row{row};
 
         const reds = [_]struct { path: []const u8, src: []const u8 }{
-            .{ .path = "src/ext/scheduler.zig", .src = "pub fn f(s: anytype) void { _ = s.step_cmd; }\n" },
-            .{ .path = "src/ext/scheduler.zig", .src = "pub fn f(s: anytype) void { _ = s.step_kv_lease; }\n" },
-            .{ .path = "src/tests.zig", .src = "test \"t\" { const s = .{ .step_cmd = 0 }; _ = s.step_cmd; }\n" },
-            .{ .path = "packages/groups/qwen4/src/rows.zig", .src = "pub fn g(s: anytype) void { _ = s.step_cmd.phase(); }\n" },
+            .{ .path = "packages/quicksilver-core/ext/scheduler.zig", .src = "pub fn f(s: anytype) void { _ = s.step_cmd; }\n" },
+            .{ .path = "packages/quicksilver-core/ext/scheduler.zig", .src = "pub fn f(s: anytype) void { _ = s.step_kv_lease; }\n" },
+            .{ .path = "packages/quicksilver-core/tests.zig", .src = "test \"t\" { const s = .{ .step_cmd = 0 }; _ = s.step_cmd; }\n" },
+            .{ .path = "packages/quickgroup-qwen4/src/rows.zig", .src = "pub fn g(s: anytype) void { _ = s.step_cmd.phase(); }\n" },
         };
         for (reds) |c| {
             try expectCleanParse(a, c.src);
@@ -146,7 +146,7 @@ test "KV-1/KV-2: Step.step_cmd and KvPool internal privacy boundaries (#225 Lane
         };
         for (red_srcs) |src| {
             try expectCleanParse(a, src);
-            var rep = try zc.checkSource(a, "packages/groups/llm/test/gpu/llm_native.zig", src, &single, NO_ALLOW);
+            var rep = try zc.checkSource(a, "packages/quickgroup-llm/test/gpu/llm_native.zig", src, &single, NO_ALLOW);
             defer rep.deinit(a);
             try std.testing.expect(hasFindingId(&rep, "KV-2"));
         }
@@ -175,7 +175,7 @@ test "KV-1/KV-2: Step.step_cmd and KvPool internal privacy boundaries (#225 Lane
         try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
     }
 
-    // 3. KV-3: `replayWithModeForKvPool`, `setReservedPatchMeta` and `kv_capture` are forbidden outside `src/replay.zig` and `packages/quickllm/src/llm.zig` (including tests).
+    // 3. KV-3: `replayWithModeForKvPool`, `setReservedPatchMeta` and `kv_capture` are forbidden outside `packages/quicksilver-core/replay.zig` and `packages/quickllm/src/llm.zig` (including tests).
     {
         const row = findLiveRow("KV-3") orelse return error.MissingKv3Row;
         try std.testing.expect(row.include_tests);
@@ -188,7 +188,7 @@ test "KV-1/KV-2: Step.step_cmd and KvPool internal privacy boundaries (#225 Lane
         };
         for (red_srcs) |red| {
             try expectCleanParse(a, red);
-            var red_rep = try zc.checkSource(a, "packages/groups/llm/test/gpu/llm_native.zig", red, &single, NO_ALLOW);
+            var red_rep = try zc.checkSource(a, "packages/quickgroup-llm/test/gpu/llm_native.zig", red, &single, NO_ALLOW);
             defer red_rep.deinit(a);
             try std.testing.expect(hasFindingId(&red_rep, "KV-3"));
         }
@@ -199,7 +199,7 @@ test "KV-1/KV-2: Step.step_cmd and KvPool internal privacy boundaries (#225 Lane
         defer rep.deinit(a);
         var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
         defer st.deinit(a);
-        try zc.rules.checkBytes(a, "src/replay.zig", green, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/replay.zig", green, &single, NO_ALLOW, &st, &rep);
         try zc.rules.checkBytes(a, "packages/quickllm/src/llm.zig", green, &single, NO_ALLOW, &st, &rep);
         try st.finalize(a, &single, NO_ALLOW, &rep);
         try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);

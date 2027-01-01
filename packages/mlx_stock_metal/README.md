@@ -10,11 +10,11 @@ Do not put your own kernels here, and do not edit a file. A check compares every
 
 ## Install with qpk
 
-`qpk` does not install this package on its own: it is an internal part of this repository. Use a copy of the repository, as the [example](#example) shows.
+mlx_stock_metal has no release yet. Use a copy of this repository. The [package overview](../README.md#use-a-package-from-your-project) shows both build files in full.
 
 ## Example
 
-The Zig module gives you one thing: the text that MLX puts in front of a custom Metal kernel. The package has no `build.zig.zon`, so depend on the whole repository. The [package overview](../README.md#use-a-package-that-has-no-buildzigzon) shows how. The module name is `mlx_stock_metal`.
+The Zig module `mlx_stock_metal` gives you one thing: the text that MLX puts in front of a custom Metal kernel.
 
 ```zig
 const std = @import("std");
@@ -50,12 +50,12 @@ Run this in the repository root, with the full number of an MLX commit. It needs
 python3 scripts/update-mlx-kernels.py <commit>
 ```
 
-The script replaces the kernels, `quickpack.yaml` and `quickpack.lock`. It also tells you what changed in the MLX code that chooses between the kernels. Read those parts of `packages/quickmlx/src/` again.
+The script replaces the kernels, and the pinned commit in `scripts/mlx-kernels`. It also tells you what changed in the MLX code that chooses between the kernels. Read those parts of `packages/quickmlx/src/` again.
 
 The script does not update `jit` and `mlx/compile`. Update those files and their hashes by hand.
 
 ## Test and dependents
 
-Run `scripts/check-mlx-stock-metal.py` in the repository root. It reports a changed file, a file without a hash, and a hash without a file.
+Run `scripts/check-mlx-stock-metal.py` in the repository root. It reports a changed file, a file without a hash, and a hash without a file. `zig build test` in this folder checks only the text in front of a custom kernel.
 
-[quickmlx](../quickmlx/README.md), the build of the Quicksilver runtime and some [kernel groups](../groups) use this package. The MLX files have the MIT license. [NOTICE](NOTICE) has the full text.
+[quickmlx](../quickmlx/README.md), the build of the Quicksilver runtime and some [kernel groups](../quickgroup-common/GROUPS.md) use this package. The MLX files have the MIT license. [NOTICE](NOTICE) has the full text.

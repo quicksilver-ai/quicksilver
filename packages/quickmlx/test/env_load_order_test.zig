@@ -3,7 +3,7 @@
 //!
 //! Each test runs in its own fresh OS process via `zig build env-load-order-test` (wired into
 //! `zig build test`) with explicit environment variables and built backend plugin directories,
-//! proving that every pre-object path loads `src/config.zig` on first use without leaving sticky
+//! proving that every pre-object path loads `packages/quicksilver-core/config.zig` on first use without leaving sticky
 //! discovery failures or panicking after an invalid environment.
 
 const std = @import("std");

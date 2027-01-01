@@ -56,6 +56,18 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickcache", .module = quickcache_mod },
         },
     });
+    const abi_mod = b.addModule("quickengine_abi", .{
+        .root_source_file = b.path("src/abi.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "plugin_boundary", .module = plugin_boundary_mod },
+            .{ .name = "qslifecycle", .module = qslifecycle_mod },
+            .{ .name = "qsyaml", .module = qsyaml_mod },
+        },
+    });
 
     const shared_lib = b.addLibrary(.{
         .name = "quickengine",
@@ -112,6 +124,11 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run headless CPU unit and end-to-end contract tests for quickengine");
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_e2e_tests.step);
+    const abi_tests = b.addTest(.{
+        .name = "quickengine-abi-test",
+        .root_module = abi_mod,
+    });
+    test_step.dependOn(&b.addRunArtifact(abi_tests).step);
 
     const tsan_qe_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),

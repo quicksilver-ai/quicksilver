@@ -3,8 +3,9 @@
 """Ratchet enforcing single-owner device codec, key, and activation definitions in qs_kernel.h (#922).
 
 Scope:
-  packages/groups/*/kernels/**, packages/groups/*/include/** (except qs_kernel.h),
-  packages/groups/*/src/**, packages/quickgroup-*-host/src/**, packages/qs_nonfinite/**, src/cuda/**.
+  packages/quickgroup-*/kernels/**, packages/quickgroup-*/include/** (except qs_kernel.h),
+  packages/quickgroup-*/src/** (also the -host packages), packages/qs_nonfinite/**,
+  packages/quicksilver-core/cuda/**.
   - E2 (MLX-verbatim files that do not include qs_kernel.h) are pinned by SHA-256 hash.
 
 Checks (name bans only — no formula-text or literal bans):
@@ -24,35 +25,35 @@ import pathlib
 import re
 import sys
 
-OWNER_HEADER = "packages/groups/common/include/qs_kernel.h"
+OWNER_HEADER = "packages/quickgroup-common/include/qs_kernel.h"
 # Sibling common owner header family exemptions (#922 Ruling 3: double-float deterministic
 # RoPE math owns `qs_rope_df_to_bf16` and stays separate from `qs_kernel.h`, but remains
 # checked against all other 18 owner families so rogue copies in `qs_rope_math.h` fail).
 SIBLING_OWNER_FAMILY_EXEMPTIONS: dict[str, frozenset[str]] = {
-    "packages/groups/common/include/qs_rope_math.h": frozenset({"to_bf16"}),
+    "packages/quickgroup-common/include/qs_rope_math.h": frozenset({"to_bf16"}),
 }
 # Explicit allowlist of kept shared KGDAG headers permitted to call `*_turbonax`
 # owners (`drf04_hooks.qkh.hpp` shared with turbonax, `fwht256_core.qkh.hpp` for X1 smoke test).
 TURBONAX_ALLOWED_FILES: frozenset[str] = frozenset({
-    "packages/groups/fusion/kernels/drf04_hooks.qkh.hpp",
-    "packages/groups/fusion/kernels/fwht256_core.qkh.hpp",
+    "packages/quickgroup-fusion/kernels/drf04_hooks.qkh.hpp",
+    "packages/quickgroup-fusion/kernels/fwht256_core.qkh.hpp",
 })
 
 # E2: MLX-verbatim files that do not include qs_kernel.h, pinned by SHA-256.
 # Pin update (#1555): comment-only Apple Inc. MIT attribution headers added/standardized
 # (0 non-comment token diff, 0 Metal LLVM AIR diff verified across all declared modes).
 E2_PINNED_HASHES: dict[str, str] = {
-    "packages/groups/nax/kernels/qs_mlx_nax_gemm.metal":
+    "packages/quickgroup-nax/kernels/qs_mlx_nax_gemm.metal":
         "0704d58fc310eb8921d7512f25383e8f3af5626e90a623048df2e53ef9beac01",
-    "packages/groups/nax/kernels/qs_mlx_nax_gemm_fused.metal":
+    "packages/quickgroup-nax/kernels/qs_mlx_nax_gemm_fused.metal":
         "1cc7120f4dbf3a97ec45521a295771f7de4b38c16c743473317ad8a6c10d4c90",
-    "packages/groups/nax/kernels/qs_mlx_nax_gemm_splitk.metal":
+    "packages/quickgroup-nax/kernels/qs_mlx_nax_gemm_splitk.metal":
         "018cd3bc5a5c33be8523a50f60a7151a57ea0368b822550430ab8d7edf3a45f4",
-    "packages/groups/nax/kernels/qs_mlx_nax_gemm_thin.metal":
+    "packages/quickgroup-nax/kernels/qs_mlx_nax_gemm_thin.metal":
         "f8145f2480dc46610e6b8af3a71d8288cfe2cbf90a328ce6ab093268df3f6fdf",
-    "packages/groups/nax/kernels/qs_mlx_nax_qmm.metal":
+    "packages/quickgroup-nax/kernels/qs_mlx_nax_qmm.metal":
         "353f5131753c11a9961bf57c56c411a1183284d51de648a30bd9182c3e635a63",
-    "packages/groups/nax/kernels/qs_mlx_nax_sdpa.metal":
+    "packages/quickgroup-nax/kernels/qs_mlx_nax_sdpa.metal":
         "8465eddb10a2360bd1cf7e9a1e5ff494a73659317b56971f74f292e38c8e7f37",
 }
 
@@ -154,12 +155,11 @@ def strip_comments(src: str) -> str:
 def collect_scope_files(repo_root: pathlib.Path, e2_set: set[str]) -> list[str]:
     found: set[str] = set()
     for pat in (
-        "packages/groups/*/kernels/**/*",
-        "packages/groups/*/include/**/*",
-        "packages/groups/*/src/**/*",
-        "packages/quickgroup-*-host/src/**/*",
+        "packages/quickgroup-*/kernels/**/*",
+        "packages/quickgroup-*/include/**/*",
+        "packages/quickgroup-*/src/**/*",
         "packages/qs_nonfinite/**/*",
-        "src/cuda/**/*",
+        "packages/quicksilver-core/cuda/**/*",
     ):
         for p in repo_root.glob(pat):
             if not p.is_file() or p.suffix not in DEVICE_SUFFIXES:
@@ -170,7 +170,7 @@ def collect_scope_files(repo_root: pathlib.Path, e2_set: set[str]) -> list[str]:
             if rel in e2_set:
                 continue
             # Owner probe kernel is test-only scaffolding beside qs_smoke_kernel.qk.hpp.
-            if rel == "packages/groups/common/include/qs_owner_probe.qk.hpp":
+            if rel == "packages/quickgroup-common/include/qs_owner_probe.qk.hpp":
                 continue
             found.add(rel)
     return sorted(found)

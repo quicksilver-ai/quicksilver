@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check the kernel pages beside the kernel group sources.
 
-A kernel page is a Markdown file in packages/groups/<group>/kernels/ (any depth).
-Its first line is `# <kernel file name>`. The AMD assembly groups (rdna_*) keep
+A kernel page is a Markdown file in packages/quickgroup-<group>/kernels/ (any depth).
+Its first line is `# <kernel file name>`. The AMD assembly groups (rdna-*) keep
 one README per group and have no kernel pages.
 
 Rules:
@@ -37,7 +37,7 @@ import tempfile
 
 import kernel_page_tables
 
-GROUPS_PREFIX = "packages/groups/"
+GROUPS_PREFIX = "packages/quickgroup-"
 SOURCE_EXTS = (
     ".metal", ".qkh.hpp", ".qk.hpp", ".hpp", ".h", ".zig", ".md",
     ".py", ".sh", ".tsv", ".yaml", ".c", ".cpp", ".s",
@@ -66,7 +66,7 @@ def group_of(path: str) -> str:
 def in_scope(path: str) -> bool:
     if not path.startswith(GROUPS_PREFIX):
         return False
-    if group_of(path).startswith("rdna_"):
+    if group_of(path).startswith("rdna-"):
         return False
     parts = path[len(GROUPS_PREFIX):].split("/")
     return len(parts) >= 3 and parts[1] == "kernels"
@@ -201,13 +201,13 @@ def selftest() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp)
         good = {
-            "packages/groups/g/kernels/a_core.qkh.hpp": "",
-            "packages/groups/g/kernels/a_core.md": "# a_core.qkh.hpp\n\nSee `packages/groups/g/kernels/a_core.qkh.hpp` and `b.metal`.\n",
-            "packages/groups/g/kernels/b.metal": "",
-            "packages/groups/g/kernels/b.metal.unit": "",
-            "packages/groups/g/kernels/b.md": "# b.metal\n\nUses `a_core.qkh.hpp`.\n",
-            "packages/groups/rdna_x/kernels/k.s": "",
-            "packages/groups/rdna_x/kernels/k.s.unit": "",
+            "packages/quickgroup-g/kernels/a_core.qkh.hpp": "",
+            "packages/quickgroup-g/kernels/a_core.md": "# a_core.qkh.hpp\n\nSee `packages/quickgroup-g/kernels/a_core.qkh.hpp` and `b.metal`.\n",
+            "packages/quickgroup-g/kernels/b.metal": "",
+            "packages/quickgroup-g/kernels/b.metal.unit": "",
+            "packages/quickgroup-g/kernels/b.md": "# b.metal\n\nUses `a_core.qkh.hpp`.\n",
+            "packages/quickgroup-rdna-x/kernels/k.s": "",
+            "packages/quickgroup-rdna-x/kernels/k.s.unit": "",
         }
         for rel, body in good.items():
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -215,16 +215,16 @@ def selftest() -> None:
         clean = check(root, set(good))
         if clean or missing_pages(root, set(good)):
             raise SystemExit(f"selftest: clean tree reported errors: {clean}")
-        core = "packages/groups/g/kernels/c_core.qkh.hpp"
+        core = "packages/quickgroup-g/kernels/c_core.qkh.hpp"
         (root / core).write_text("", encoding="utf-8")
         files = set(good) | {core}
         if check(root, files) or missing_pages(root, files) != [core]:
             raise SystemExit("selftest: a core without a page must be counted, not reported as an error")
         (root / core).unlink()
         planted = {
-            "packages/groups/g/kernels/gone.md": ("# gone.metal\n", "P1"),
-            "packages/groups/g/kernels/bad_path.md": ("# b.metal\n\nSee `src/missing.zig`.\n", "P3"),
-            "packages/groups/g/kernels/line_ref.md": ("# b.metal\n\nSee `b.metal:12`.\n", "P4"),
+            "packages/quickgroup-g/kernels/gone.md": ("# gone.metal\n", "P1"),
+            "packages/quickgroup-g/kernels/bad_path.md": ("# b.metal\n\nSee `src/missing.zig`.\n", "P3"),
+            "packages/quickgroup-g/kernels/line_ref.md": ("# b.metal\n\nSee `b.metal:12`.\n", "P4"),
         }
         for rel, (body, rule) in planted.items():
             (root / rel).write_text(body, encoding="utf-8")
@@ -236,7 +236,7 @@ def selftest() -> None:
         kernel_page_tables.selftest(pathlib.Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp)
-        page = "packages/groups/g/kernels/a.md"
+        page = "packages/quickgroup-g/kernels/a.md"
         stale = f"# a.metal\n\n{kernel_page_tables.BEGIN}\nold\n{kernel_page_tables.END}\n"
         files = kernel_page_tables.write_selftest_tree(root) | {page}
         (root / page).write_text(stale, encoding="utf-8")

@@ -501,6 +501,15 @@ fn extractHfTreeItem(dep_name: []const u8, rel_dest: []const u8, fpath: []const 
     };
 }
 
+/// One file to load with `downloadHfFileResumable`. Only `url` is owned.
+const HfDownload = struct {
+    dest: []const u8,
+    url: []u8,
+    sha256: ?[]const u8,
+    expected_size: ?u64,
+    max_filesize: ?u64,
+};
+
 /// Hugging Face lists the files of a repository in pages.
 const MAX_HF_LIST_PAGES: usize = 100;
 
@@ -2302,7 +2311,7 @@ pub fn scanPackage(
     target_path: []const u8,
     dep_name: []const u8,
     built: []const []const u8,
-    last: ?*?scanner.ScanReport,
+    last: ?*scanner.ScanReport,
 ) FetchError!void {
     var rep = scanner.scanPath(allocator, target_path, .package) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
@@ -2323,11 +2332,7 @@ pub fn scanPackage(
         std.debug.print("qpk: paranoid security scan blocked '{s}' ({d} HIGH finding(s))\n", .{ dep_name, refused });
         return FetchError.SecurityScanFailed;
     }
-    if (last) |slot| {
-        const before = slot.* orelse scanner.ScanReport.init(allocator);
-        slot.* = rep;
-        rep = before;
-    }
+    if (last) |slot| std.mem.swap(scanner.ScanReport, slot, &rep);
 }
 
 fn restrictStagingMode(allocator: Allocator, path: []const u8) FetchError!void {
@@ -5850,9 +5855,14 @@ pub fn installDepWithOptions(
 
                 var hf_paths: one_tree.PathSet = .init(allocator);
                 defer hf_paths.deinit();
+                var list: HfFileList = .{};
+                defer list.deinit(allocator);
+                var downloads: std.ArrayListUnmanaged(HfDownload) = .empty;
+                defer {
+                    for (downloads.items) |d| allocator.free(d.url);
+                    downloads.deinit(allocator);
+                }
                 if (dep.pinned_files.items.len > 0) {
-                    var list: HfFileList = .{};
-                    defer list.deinit(allocator);
                     var tree_map: std.StringHashMapUnmanaged(HfTreeItem) = .empty;
                     defer tree_map.deinit(allocator);
 
@@ -5908,24 +5918,32 @@ pub fn installDepWithOptions(
                         }
                     }
 
-                    for (dep.pinned_files.items) |pf| {
+                    try downloads.ensureTotalCapacity(allocator, dep.pinned_files.items.len);
+                    for (dep.pinned_files.items) |*pf| {
                         if (pf.source_repo) |sr| {
                             const srev = pf.source_rev orelse return FetchError.MissingSourceField;
-                            const spath = pf.source_path orelse pf.dest;
-                            const dl_url = try hfFileUrlAlloc(allocator, hf_base, sr, srev, spath);
-                            defer allocator.free(dl_url);
-                            try downloadHfFileResumable(allocator, io, dep.name, partial_dir, partial_dir_handle.fd, pf.dest, dl_url, &pf.sha256, null, HF_EXTRA_FILE_MAX_BYTES, options.tool_env, options.lock_fd);
+                            downloads.appendAssumeCapacity(.{
+                                .dest = pf.dest,
+                                .url = try hfFileUrlAlloc(allocator, hf_base, sr, srev, pf.source_path orelse pf.dest),
+                                .sha256 = &pf.sha256,
+                                .expected_size = null,
+                                .max_filesize = HF_EXTRA_FILE_MAX_BYTES,
+                            });
                         } else {
                             const entry = tree_map.get(pf.dest).?;
-                            const dl_url = try hfFileUrlAlloc(allocator, hf_base, repo, rev, entry.fpath);
-                            defer allocator.free(dl_url);
-                            try downloadHfFileResumable(allocator, io, dep.name, partial_dir, partial_dir_handle.fd, pf.dest, dl_url, &pf.sha256, entry.max_filesize, entry.max_filesize, options.tool_env, options.lock_fd);
+                            downloads.appendAssumeCapacity(.{
+                                .dest = pf.dest,
+                                .url = try hfFileUrlAlloc(allocator, hf_base, repo, rev, entry.fpath),
+                                .sha256 = &pf.sha256,
+                                .expected_size = entry.max_filesize,
+                                .max_filesize = entry.max_filesize,
+                            });
                         }
                     }
                 } else {
                     // Query Hugging Face recursive tree API for the file list at the immutable commit `rev`.
-                    var list = try fetchHfFileList(allocator, io, hf_base, repo, rev, options.tool_env);
-                    defer list.deinit(allocator);
+                    list = try fetchHfFileList(allocator, io, hf_base, repo, rev, options.tool_env);
+                    try downloads.ensureTotalCapacity(allocator, list.items.items.len);
 
                     var matched_files: usize = 0;
                     for (list.items.items) |item| {
@@ -5949,10 +5967,13 @@ pub fn installDepWithOptions(
                         try hf_paths.add(rel_dest);
 
                         const info = try extractHfTreeItem(dep.name, rel_dest, fpath, item.object);
-                        const dl_url = try hfFileUrlAlloc(allocator, hf_base, repo, rev, info.fpath);
-                        defer allocator.free(dl_url);
-
-                        try downloadHfFileResumable(allocator, io, dep.name, partial_dir, partial_dir_handle.fd, rel_dest, dl_url, info.lfs_oid, info.max_filesize, info.max_filesize, options.tool_env, options.lock_fd);
+                        downloads.appendAssumeCapacity(.{
+                            .dest = rel_dest,
+                            .url = try hfFileUrlAlloc(allocator, hf_base, repo, rev, info.fpath),
+                            .sha256 = info.lfs_oid,
+                            .expected_size = info.max_filesize,
+                            .max_filesize = info.max_filesize,
+                        });
                     }
                     if (matched_files == 0) {
                         return if (dep.subdir != null) takeFailed(dep, FetchError.SubdirNotFound) else FetchError.IoFailed;
@@ -5961,6 +5982,20 @@ pub fn installDepWithOptions(
 
                 const partial_tree = try std.fmt.allocPrint(allocator, "{s}/tree", .{partial_dir});
                 defer allocator.free(partial_tree);
+                for (downloads.items) |d| {
+                    if (!scanner.isUnsafeWeightExt(d.dest)) continue;
+                    std.debug.print("qpk: refused '{s}' before the download: '{s}' is a model format that can run code; use .safetensors or .gguf\n", .{ dep.name, d.dest });
+                    return FetchError.SecurityScanFailed;
+                }
+                // The weights come last, so that a refused package does not cost their download. They are
+                // scanned before the move below: a refusal keeps the files for a second try.
+                for ([_]bool{ false, true }) |weights| {
+                    for (downloads.items) |d| {
+                        if (scanner.isWeightFile(d.dest) != weights) continue;
+                        try downloadHfFileResumable(allocator, io, dep.name, partial_dir, partial_dir_handle.fd, d.dest, d.url, d.sha256, d.expected_size, d.max_filesize, options.tool_env, options.lock_fd);
+                    }
+                    try scanPackage(allocator, partial_tree, dep.name, &.{}, null);
+                }
                 try one_tree.checkUnpacked(allocator, partial_tree, .files, hf_paths.count());
 
                 // Atomically move verified `tree/` out of the partial dir into `install_rel`
@@ -5983,8 +6018,9 @@ pub fn installDepWithOptions(
     const real_install = try realpathAlloc(allocator, install_rel);
     defer allocator.free(real_install);
     try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
-    var last_scan: ?scanner.ScanReport = null;
-    defer if (last_scan) |*rep| rep.deinit();
+    // Stays empty for a ready-built archive, which holds programs on purpose and has its own checks.
+    var last_scan: scanner.ScanReport = .init(allocator);
+    defer last_scan.deinit();
     var warnings_shown: usize = 0;
     if (!cloned_from_src_store and !skip_build_prebuilt) {
         try scanPackage(allocator, install_rel, dep.name, &.{}, &last_scan);
@@ -6392,10 +6428,10 @@ pub fn installDepWithOptions(
     } else null;
     // A question, or the scan after the build, says how many warnings there are.
     const says_it_later = build != null and !dep.source_only and if (options.request) |request| build.?.isAskedBy(request) else options.run_builds;
-    if (!says_it_later) if (last_scan) |*rep| {
-        rep.printWarningCount(dep.name);
-        warnings_shown = rep.warning_count;
-    };
+    if (!says_it_later) {
+        last_scan.printWarningCount(dep.name);
+        warnings_shown = last_scan.warning_count;
+    }
     if (build) |*b| {
         if (options.pending_builds) |pending| {
             try pending.put(allocator, b);
@@ -6546,15 +6582,15 @@ const PackageBuild = struct {
 
     /// Scans the files that the build gets, and returns what the question says about them.
     fn warningsAlloc(self: *const PackageBuild, allocator: Allocator, count: *usize) FetchError![]u8 {
-        var scan: ?scanner.ScanReport = null;
-        defer if (scan) |*rep| rep.deinit();
+        var scan: scanner.ScanReport = .init(allocator);
+        defer scan.deinit();
         try scanPackage(allocator, self.tree, self.dep.name, &.{}, &scan);
         var text: std.Io.Writer.Allocating = .init(allocator);
         defer text.deinit();
         const command = try std.fmt.allocPrint(allocator, "{f}", .{self.command});
         defer allocator.free(command);
-        scan.?.writeWarnings(&text.writer, self.tree, command) catch return FetchError.OutOfMemory;
-        count.* = scan.?.warning_count;
+        scan.writeWarnings(&text.writer, self.tree, command) catch return FetchError.OutOfMemory;
+        count.* = scan.warning_count;
         return text.toOwnedSlice();
     }
 
@@ -6892,10 +6928,10 @@ fn runPackageBuild(
         else
             &.{};
         defer manifest.freePathList(allocator, made);
-        var last_scan: ?scanner.ScanReport = null;
-        defer if (last_scan) |*rep| rep.deinit();
+        var last_scan: scanner.ScanReport = .init(allocator);
+        defer last_scan.deinit();
         try scanPackage(allocator, install_rel, dep.name, made, &last_scan);
-        if (last_scan.?.warning_count != build.warnings_shown.*) last_scan.?.printWarningCount(dep.name);
+        if (last_scan.warning_count != build.warnings_shown.*) last_scan.printWarningCount(dep.name);
     }
     if (dep.kind == .backend) {
         try validateBackendLibraries(allocator, install_rel, dep, build.pkg, active_endpoint, options.target_triple.os);
@@ -15434,12 +15470,12 @@ test "error-path: scanPackage" {
     try std.testing.expectError(FetchError.SecurityScanFailed, scanPackage(gpa, ".zig-cache/tmp/no-such-dir-xyz", "demo", &.{}, null));
     const runs = try qsgate.run(struct {
         fn check(a: Allocator, path: []const u8) !void {
-            var last: ?scanner.ScanReport = null;
-            defer if (last) |*rep| rep.deinit();
+            var last: scanner.ScanReport = .init(a);
+            defer last.deinit();
             // The second scan replaces the first.
             for (0..2) |_| {
                 try scanPackage(a, path, "demo", &.{}, &last);
-                try std.testing.expectEqual(@as(usize, 1), last.?.warning_count);
+                try std.testing.expectEqual(@as(usize, 1), last.warning_count);
             }
         }
     }.check, .{root});
