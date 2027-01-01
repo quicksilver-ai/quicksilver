@@ -626,7 +626,9 @@ pub fn decodePngWithOptionsAlloc(
     const row_bytes: usize = (@as(usize, width) * bits_per_pixel + 7) / 8;
     const filter_bpp: usize = @max(@as(usize, 1), bits_per_pixel / 8);
 
-    const window_buf = try allocator.alloc(u8, std.compress.flate.max_window_len);
+    // 64 KiB ring buffer required by std.compress.flate.Decompress (2x RFC 1951 32 KiB LZ77 window).
+    const PNG_INFLATE_WINDOW_LEN: usize = 65536;
+    const window_buf = try allocator.alloc(u8, PNG_INFLATE_WINDOW_LEN);
     defer allocator.free(window_buf);
     var prev_row = try allocator.alloc(u8, row_bytes);
     defer allocator.free(prev_row);
@@ -2041,10 +2043,23 @@ test "media: B1-B4 security fixes, S2 16-bit gray refusal, and negative format r
 }
 
 // Reproducible Pillow 13.0.0 (libjpeg-turbo) 17x17 sharp-edge parity fixtures.
-// Regenerate with Python + Pillow (PIL.features.check_feature("libjpeg_turbo") == True):
-//   im = Image.new("RGB", (17, 17)) # red [x<6,y<7], green [x>=11,y<9], blue [(x+y)%5==0], gradient elsewhere
-//   # PNG: RGBA with alpha=(x*13+y*7)%256; JPEG: subsampling=0 (4:4:4), 1 (4:2:2), 2 (4:2:0), mode="L" (gray), quality=90
-//   rgb = Image.open(io.BytesIO(enc)).convert("RGB").tobytes()
+// Exact Python generator (reproduces every byte of all 10 constants below):
+//   import io, base64
+//   from PIL import Image, features
+//   assert features.check_feature("libjpeg_turbo")
+//   im, rgba = Image.new("RGB", (17, 17)), Image.new("RGBA", (17, 17))
+//   for y in range(17):
+//       for x in range(17):
+//           if x < 6 and y < 7: r, g, b = 230, 30, 40
+//           elif x >= 11 and y < 9: r, g, b = 25, 200, 50
+//           elif (x + y) % 5 == 0: r, g, b = 30, 70, 240
+//           else: r, g, b = (x * 15) & 255, (y * 17) & 255, (x * 7 + y * 13) & 255
+//           im.putpixel((x, y), (r, g, b))
+//           rgba.putpixel((x, y), (r, g, b, (x * 13 + y * 7) & 255))
+//   # Cases: (rgba, "PNG", {}), (im, "JPEG", {"quality": 90, "subsampling": 0|1|2}),
+//   #        (im.convert("L"), "JPEG", {"quality": 90})
+//   # For each: buf = io.BytesIO(); img.save(buf, format=fmt, **kw); raw = buf.getvalue()
+//   #           rgb = Image.open(io.BytesIO(raw)).convert("RGB").tobytes()
 const PILLOW_PNG_17X17_B64 =
     "iVBORw0KGgoAAAANSUhEUgAAABEAAAARCAYAAAA7bUf6AAAB1ElEQVR4nJ2TQUjbYBiGv9Vsr2yLoVMQBIOwMdzBDRn0IC1IhZbRntZL7MDLcokXdzCjtjDYDq1QdhoYBoVeVIpQmDCFgvSgDqTCZM7LxmAS0IsoBARhQxmpbZpPbcEdXvj/l5eH/A/kxr7cT0QkXsyk6RElghMjtCj+fRe8tLPjISJcGa/oxAgtIrH58uodEYSWEALmH8xB+6XV7v8BWerMI3444QCvDVnvzCNyprsAzSFNnfilFPMy7Xl9fQi5xVqvkOibbf6cntGnkAjV0FYG8mCmcbfFbqnQBhdA1Eps/c3lt5CC72vjc8BSeQzx4CdX1wIiFVOg2AcGWC8qiMSWWXfzTRkzsR/Ol9oJFO+JglxMwVI/QnKNv+eew6+uMMB07gky6m/WBXJ3sa16IJh6ngHMbBQD+iobG9lHSOh7rItmb2FNbxftc8MJAVYyBDm9wcbzyfvQ0gese5EkfE53OPcGRBuGZHzlYrVexA2LdePaH8wZXfZZrPfnYpUhUGGHi1W6ESmcsG5KOcZMoYd1j5VvEGRlCFbpJxcb9sJfOuViw0fIlPrqXdVFILyJ7dIIBLOyC8nlxfTdwUClDeS93RDrO0Ki8pD9R1HfF6xVnlW7f7INgo3D1CBdAAAAAElFTkSuQmCC";
 const PILLOW_PNG_17X17_RGB_B64 =

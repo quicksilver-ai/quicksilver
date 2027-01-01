@@ -28,7 +28,6 @@ pub const ALLOWED_STD_PATHS = [_]root.StdPathEntry{
     .{ .path = "atomic", .kind = .subtree },
     .{ .path = "base64", .kind = .subtree },
     .{ .path = "builtin", .kind = .subtree },
-    .{ .path = "compress.flate", .kind = .subtree },
     .{ .path = "crypto.hash", .kind = .subtree },
     .{ .path = "enums", .kind = .subtree },
     .{ .path = "fmt", .kind = .subtree },
@@ -2483,6 +2482,13 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "qsrv bench starts each run's server child from this same qsrv executable",
                 .remover = "none: child process lifecycle",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/media.zig", .decl = "decodePngWithOptionsAlloc" },
+                .name = "std.compress.flate.Decompress.init",
+                .count = 1,
+                .reason = "in-memory inflate of a PNG IDAT, no file access",
+                .remover = "none: PNG IDAT inflate",
             },
             .{
                 .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "exchange" },
