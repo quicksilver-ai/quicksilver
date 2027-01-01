@@ -198,15 +198,18 @@ pub fn requireOneCore(program: *const std.Build.Step.Compile) void {
 
 /// How many cores `root` and all that it imports hold.
 pub fn coreCount(allocator: std.mem.Allocator, root: *std.Build.Module) usize {
-    var seen: std.AutoArrayHashMapUnmanaged(*std.Build.Module, void) = .empty;
+    var seen: std.ArrayList(*std.Build.Module) = .empty;
     defer seen.deinit(allocator);
-    seen.put(allocator, root, {}) catch @panic("OOM");
+    seen.append(allocator, root) catch @panic("OOM");
     var count: usize = 0;
     var at: usize = 0;
-    while (at < seen.count()) : (at += 1) {
-        const mod = seen.keys()[at];
+    while (at < seen.items.len) : (at += 1) {
+        const mod = seen.items[at];
         if (isCore(mod)) count += 1;
-        for (mod.import_table.values()) |imported| seen.put(allocator, imported, {}) catch @panic("OOM");
+        for (mod.import_table.values()) |imported| {
+            if (std.mem.indexOfScalar(*std.Build.Module, seen.items, imported) != null) continue;
+            seen.append(allocator, imported) catch @panic("OOM");
+        }
     }
     return count;
 }
