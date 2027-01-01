@@ -837,6 +837,8 @@ pub const CommitDep = struct {
     version: []const u8,
     tag: []const u8,
     folder: []const u8,
+    /// It names a package that is not taken from the commit, so its own lock counts too.
+    needs_lock: bool = false,
 };
 
 /// Everything that a package takes from its own commit, over all levels.
@@ -869,14 +871,8 @@ pub fn readCommitDeps(
     while (true) {
         for (from.deps) |*dep| {
             const folder = from.byCommit(dep) orelse {
-                if (at == 0 or dep.optional or dep.endpoints.items.len > 0 or dep.kind == .weight) continue;
-                // The test build needs it, and only the lock of the published package can bring it.
-                const named = for (neighbours.deps) |*own| {
-                    if (std.mem.eql(u8, own.name, dep.name) and neighbours.byCommit(own) == null) break true;
-                } else false;
-                if (named) continue;
-                std.debug.print("qpk publish: {s}: '{s}' needs '{s}', which is not taken from this commit; name '{s}' in the quickpack.yaml of '{s}' too, and lock it\n", .{ name, user, dep.name, dep.name, name });
-                return error.DependencyNotReady;
+                if (at > 0) items.items[at - 1].needs_lock = true;
+                continue;
             };
             if (std.mem.eql(u8, folder, neighbours.pkg_rel)) continue;
             const known: ?CommitDep = for (items.items) |item| {
@@ -958,9 +954,9 @@ test "error-path: readCommitDeps" {
         .{ .base = "^0.2.0", .err = error.DependencyNotReady },
         .{ .base_package = "package:\n  name: base\n  version: 0.1.4\n  publish: false\n", .err = error.DependencyNotReady },
         .{ .base_package = "package:\n  name: base\n", .err = error.InvalidVersion },
-        // From another repository: the published package must name and lock it.
-        .{ .near_more = outside, .err = error.DependencyNotReady },
-        .{ .near_more = outside, .pkg_more = outside },
+        // From another repository: the lock of the package that names it counts.
+        .{ .near_more = outside },
+        .{ .pkg_more = outside },
     }, 0..) |case, i| {
         errdefer std.debug.print("case {d}\n", .{i});
         try tmp.dir.createDirPath(io, "packages/near");
@@ -988,6 +984,8 @@ test "error-path: readCommitDeps" {
         try std.testing.expectEqualStrings("near-v0.2.0", deps.items[0].tag);
         try std.testing.expectEqualStrings("b-v0.1.4", deps.items[1].tag);
         try std.testing.expectEqualStrings("packages/base", deps.items[1].folder);
+        try std.testing.expectEqual(case.near_more.len > 0, deps.items[0].needs_lock);
+        try std.testing.expect(!deps.items[1].needs_lock);
 
         // Only the dependency from elsewhere is left for the lock.
         try std.testing.expect(!neighbours.inLock(&.{}));
