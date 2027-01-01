@@ -14256,7 +14256,8 @@ test "error-path: candidateTagsAlloc, CandidateTags.select" {
                 const key = try a.dupe(u8, url);
                 errdefer a.free(key);
                 const listing = try a.dupe(u8, "1111111111111111111111111111111111111111\trefs/tags/x-v1.0.0\n" ++
-                    "2222222222222222222222222222222222222222\trefs/tags/x-v1.1.0\n");
+                    "2222222222222222222222222222222222222222\trefs/tags/x-v1.1.0\n" ++
+                    "3333333333333333333333333333333333333333\trefs/tags/quicksilver-core-v0.1.0\n");
                 errdefer a.free(listing);
                 try git.entries.put(a, key, listing);
             }
@@ -14292,6 +14293,15 @@ test "error-path: candidateTagsAlloc, CandidateTags.select" {
                 var tags = try candidateTagsAlloc(a, io, src, &nobody, &git, &releases, null, .{});
                 defer tags.deinit(a);
                 try std.testing.expect(try tags.select(a, &.{"^1.0.0"}, null, &.{}) == null);
+            }
+            // The folder src does not name the package in it, so only the package's own name finds its tag.
+            for ([_]struct { []const u8, bool }{ .{ "quicksilver-core", true }, .{ "quicksilver", false } }) |row| {
+                const core: TagSource = .{ .source = .git, .name = row[0], .subdir = "src", .repo = "o/r", .git_url = url };
+                var tags = try candidateTagsAlloc(a, io, core, &nobody, &git, &releases, null, .{});
+                defer tags.deinit(a);
+                var match = try tags.select(a, &.{"^0.1.0"}, null, &.{});
+                defer if (match) |*m| m.deinit(a);
+                try std.testing.expectEqual(row[1], match != null);
             }
             const known: release_fetch.KnownPublishers = .{
                 .host = .{ .trust_publishers = &.{.{ .owner = @constCast("o"), .fingerprint = @constCast("x") }} },

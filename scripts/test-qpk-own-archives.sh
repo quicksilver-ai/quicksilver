@@ -39,14 +39,16 @@ field() {
 
 # check <package> <copy>: the output goes to $work/<package>-<copy>.txt, the exit code to the .rc beside it
 check() {
-  local package="$1" repo="$work/$2" dir="$work/$1-$2" archive source=() rc=0
-  if [[ "$package" == quickpack ]]; then
+  local package="$1" repo="$work/$2" dir="$work/$1-$2" archive args=(--package "$1") rc=0
+  if [[ "$package" == quicksilver-core ]]; then
+    args=(--folder src)
+  elif [[ "$package" == quickpack ]]; then
     archive="$dir/$package-$(field "$repo/packages/$package/quickpack.yaml" version)-source.tar.gz"
     mkdir -p "$dir"
     "$repo/scripts/qpk-source-archive.sh" "$archive"
-    source=(--source-archive "$archive")
+    args+=(--source-archive "$archive")
   fi
-  (cd "$repo" && "$qpk" publish --check --package "$package" ${source[@]+"${source[@]}"}) >"$dir.txt" 2>&1 || rc=$?
+  (cd "$repo" && "$qpk" publish --check "${args[@]}") >"$dir.txt" 2>&1 || rc=$?
   echo "$rc" >"$dir.rc"
 }
 
@@ -70,7 +72,7 @@ while IFS= read -r manifest; do
   prefix=$(field "$manifest" tag_prefix)
   packages+=("$name")
   tags+=("${prefix:-$name}-v$(field "$manifest" version)")
-done < <(git -C "$work/real" ls-files 'packages/*/quickpack.yaml')
+done < <(git -C "$work/real" ls-files '*/quickpack.yaml')
 [[ " ${packages[*]} " == *" quickpack "* && " ${packages[*]} " == *" quickserve "* ]] || fail "the list of packages is not complete: ${packages[*]}"
 
 # Four at a time, because most of them start a build.

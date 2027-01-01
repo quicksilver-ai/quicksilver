@@ -22,10 +22,26 @@ fn isSafeTreeRelPath(path: []const u8) bool {
     return true;
 }
 
-fn isManifestTreePath(path: []const u8) bool {
+/// The packages of a repository: its root, every folder under `packages/`, and `folder`, which the user names.
+fn isManifestTreePath(path: []const u8, folder: ?[]const u8) bool {
     if (std.mem.eql(u8, path, manifest.MANIFEST_FILE)) return true;
-    return std.mem.startsWith(u8, path, "packages/") and
-        std.mem.endsWith(u8, path, "/" ++ manifest.MANIFEST_FILE);
+    const dir = std.mem.cutSuffix(u8, path, "/" ++ manifest.MANIFEST_FILE) orelse return false;
+    return std.mem.startsWith(u8, path, "packages/") or (folder != null and std.mem.eql(u8, dir, folder.?));
+}
+
+test "isManifestTreePath: the root, packages/ and the named folder, and no other manifest" {
+    const f = manifest.MANIFEST_FILE;
+    for ([_]struct { []const u8, ?[]const u8, bool }{
+        .{ f, null, true },
+        .{ "packages/a/" ++ f, null, true },
+        .{ "packages/groups/a/" ++ f, null, true },
+        .{ "src/" ++ f, null, false },
+        .{ "src/" ++ f, "src", true },
+        .{ "packages/a/" ++ f, "src", true },
+        .{ "src/fixture/" ++ f, "src", false },
+        .{ "tests/src/" ++ f, "src", false },
+        .{ "src/not-" ++ f, "src", false },
+    }) |case| try std.testing.expectEqual(case[2], isManifestTreePath(case[0], case[1]));
 }
 
 const OdbBlob = struct {
@@ -50,6 +66,7 @@ pub fn extractCommitTreeFromOdb(
     repo_dir: []const u8,
     commit_sha: []const u8,
     dest_dir: []const u8,
+    folder: ?[]const u8,
     discovered_manifests_out: *std.ArrayList([]u8),
     gitlinks_out: *std.ArrayList([]u8),
 ) !void {
@@ -95,7 +112,7 @@ pub fn extractCommitTreeFromOdb(
         if (!std.mem.eql(u8, obj_type, "blob")) return error.CommandFailed;
         if (!manifest.isFullCommitSha(oid)) return error.CommandFailed;
 
-        if (isManifestTreePath(rel_path)) {
+        if (isManifestTreePath(rel_path, folder)) {
             if (!std.unicode.utf8ValidateSlice(rel_path)) {
                 std.debug.print("qpk publish: manifest path is not valid UTF-8\n", .{});
                 return error.CommandFailed;

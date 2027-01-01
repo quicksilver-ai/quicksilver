@@ -2792,30 +2792,6 @@ fn rollbackCreatedTags(
     if (res) |*r| r.deinit(allocator);
 }
 
-fn commitHasMonorepoPackages(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    env_map: *const std.process.Environ.Map,
-    toplevel: []const u8,
-    commit_sha: []const u8,
-) !bool {
-    var res = runPublishGit(allocator, io, env_map, toplevel, &.{ "ls-tree", "-r", "-z", "--name-only", commit_sha, "--", "packages" }, 256 * 1024) catch |err| {
-        std.debug.print("qpk publish: failed to inspect monorepo packages in commit {s} ({s})\n", .{ commit_sha, @errorName(err) });
-        return error.CommandFailed;
-    };
-    defer res.deinit(allocator);
-    if (!gitRunSucceeded(res)) {
-        std.debug.print("qpk publish: git ls-tree failed while deciding root tag scope for commit {s}: {s}\n", .{ commit_sha, std.mem.trim(u8, res.stderr, " \t\r\n") });
-        return error.CommandFailed;
-    }
-    var entries = std.mem.splitScalar(u8, res.stdout, 0);
-    while (entries.next()) |entry| {
-        if (entry.len == 0) continue;
-        if (std.mem.endsWith(u8, entry, "/" ++ manifest.MANIFEST_FILE)) return true;
-    }
-    return false;
-}
-
 const PublishValidation = struct {
     publishable: bool,
     name: []u8,
@@ -3562,6 +3538,11 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         std.debug.print("qpk publish: --source-archive requires --package <name>\n", .{});
         return error.InvalidArgs;
     }
+    const folder = parsed.get("--folder");
+    if (folder) |f| if (!manifest.isSafeRelPath(f)) {
+        std.debug.print("qpk publish: --folder '{s}' must be a folder inside the repository, written from its top folder, without './', '..' or a '/' at the end\n", .{f});
+        return error.InvalidArgs;
+    };
     const check_only = has_check;
 
     var wt = try resolvePublishWorktree(allocator, io, env_map);
@@ -3629,8 +3610,6 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         );
     }
 
-    const is_monorepo = try commitHasMonorepoPackages(allocator, io, env_map, wt.top, wt.head);
-
     var discovered: std.ArrayList([]u8) = .empty;
     defer {
         for (discovered.items) |p| allocator.free(p);
@@ -3687,6 +3666,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         wt.top,
         wt.head,
         inspect_root,
+        folder,
         &discovered,
         &gitlinks,
     );
@@ -3696,6 +3676,16 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         return error.ManifestNotFound;
     }
     std.mem.sort([]u8, discovered.items, {}, lessThanStrings);
+    var is_monorepo = false;
+    var folder_found = false;
+    for (discovered.items) |rel| {
+        if (folder != null and std.mem.eql(u8, rel, folder.?)) folder_found = true;
+        if (!std.mem.eql(u8, rel, ".")) is_monorepo = true;
+    }
+    if (folder != null and !folder_found) {
+        std.debug.print("qpk publish: no {s} in folder '{s}' of the commit {s}\n", .{ manifest.MANIFEST_FILE, folder.?, wt.head });
+        return error.ManifestNotFound;
+    }
 
     var packages: std.ArrayList(AllPkgEntry) = .empty;
     defer {
@@ -3710,7 +3700,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     // Each package gets its own line. The command ends with the first error, whose advice helps.
     var first_err: ?(ErrorsOf(validatePublishPackage) || publish_release.Error || error{InvalidManifest}) = null;
 
-    // When `--package <name>` is supplied, first scan all manifests lightly to detect
+    // When `--package <name>` or `--folder <path>` is supplied, first scan all manifests lightly to detect
     // duplicate publishable names/tags across the repo without failing on unrelated
     // packages' standalone/license validation.
     var filter_identities: std.ArrayList(publish_release.ManifestIdentity) = .empty;
@@ -3718,7 +3708,8 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
         for (filter_identities.items) |*id| id.deinit(allocator);
         filter_identities.deinit(allocator);
     }
-    if (filter_pkg != null) {
+    const only_one = filter_pkg != null or folder != null;
+    if (only_one) {
         var odb_root = try publish_release.openTypedDir(allocator, inspect_root, false);
         defer odb_root.close();
         for (discovered.items) |rel| {
@@ -3752,14 +3743,10 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
     }
 
     for (discovered.items) |rel| {
-        if (filter_pkg) |fp| {
-            var matches_filter = false;
-            for (filter_identities.items) |ident| {
-                if (std.mem.eql(u8, ident.rel, rel) and std.mem.eql(u8, ident.name, fp)) {
-                    matches_filter = true;
-                    break;
-                }
-            }
+        if (only_one) {
+            const matches_filter = if (folder) |f| std.mem.eql(u8, rel, f) else for (filter_identities.items) |ident| {
+                if (std.mem.eql(u8, ident.rel, rel) and std.mem.eql(u8, ident.name, filter_pkg.?)) break true;
+            } else false;
             if (!matches_filter) {
                 try skipped.append(allocator, try allocator.dupe(u8, rel));
                 continue;
@@ -3814,7 +3801,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
             continue;
         }
 
-        if (filter_pkg == null) {
+        if (!only_one) {
             for (packages.items) |prev| {
                 if (std.mem.eql(u8, prev.name, vres.name)) {
                     std.debug.print("error: {s}: duplicate package name '{s}' (also in {s})\n", .{ rel, vres.name, prev.rel });

@@ -10803,6 +10803,7 @@ test {
     _ = @import("tree_walk.zig");
     _ = @import("one_tree.zig");
     _ = @import("publish_gate.zig");
+    _ = @import("publish_odb.zig");
     _ = @import("security_policy.zig");
 }
 
