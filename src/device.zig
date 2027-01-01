@@ -1009,3 +1009,14 @@ pub const PipelineCache = struct {
         return self.map.count();
     }
 };
+
+test "Event.fromExternal (#2363): only Metal takes a native event" {
+    const native: usize = 0x1000;
+    for ([_]*const hal.VTable{ &hal.cuda.vtable, &hal.hip.vtable, &hal.rdna4_hsa.vtable }) |vt| {
+        try std.testing.expectError(error.UnsupportedOperation, Event.fromExternalWithVTable(vt, native));
+    }
+    const ev = try Event.fromExternalWithVTable(&hal.metal.vtable, native);
+    try std.testing.expectEqual(native, @intFromPtr(ev.raw));
+    try std.testing.expect(!ev.owned);
+    try std.testing.expectError(error.SharedEventOpFailed, Event.fromExternalWithVTable(&hal.metal.vtable, 0));
+}
