@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 package:
   name: op_contract
-  version: 0.1.0
+  version: 0.1.1
   kind: lib
   license: Apache-2.0
   description: "Checks the types, shapes, strides and overlaps of the tensors of a GPU operation before it is dispatched"

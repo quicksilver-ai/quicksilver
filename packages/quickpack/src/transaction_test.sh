@@ -242,7 +242,9 @@ done
     chmod -R u+w .qpk-history
     for data in .qpk-history/qpk-*/store/libs/part/data; do echo changed > "$data"; done
     if "$qpk" rollback >reason.log 2>&1; then exit 1; fi
-    grep -qF "qpk rollback: cannot go back to .qpk-history/$(cat .quickpack/.qpk-previous): its files changed" reason.log
+    slot=".qpk-history/$(cat .quickpack/.qpk-previous)"
+    expected=$(sed 's/^sha256-tree-v2://' "$slot/digest")
+    grep -qE "^qpk rollback: cannot go back to $slot: its files changed: their digest is [0-9a-f]{64}, not $expected\$" reason.log
     grep -qF 'qpk rollback: the earlier installation cannot be used any more' reason.log
     if grep -qE 'qpk (lock|clean)' reason.log; then exit 1; fi
     test "$(tail -n 1 reason.log)" = 'error: PreviousDamaged'

@@ -10,7 +10,7 @@ pub const rows = [_]Row{
         .added_by = "#681",
         .scope = &.{""},
         .owners = &.{
-            .{ .path = "src/backend/metal.zig" },
+            .{ .path = "packages/quicksilver-core/backend/metal.zig" },
         },
         .include_tests = true,
         .rule = .{

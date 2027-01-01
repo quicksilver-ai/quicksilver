@@ -5,7 +5,7 @@
 # (Copyright (C) 2026 Advanced Micro Devices, Inc., MIT License).
 """Reproducibly generate or verify Wave 1.5 ROCm/plasm 63fd4bb prefill MoE routing `.s` files.
 
-Covers (`packages/groups/rdna_moe`, `gfx1151`):
+Covers (`packages/quickgroup-rdna-moe`, `gfx1151`):
   - `pf_moe_topk.s`: wave32 softmax + top-8 + renormalization for arbitrary `1 <= C <= 16384`.
   - `pf_moe_group.s`: single-WG (1024 threads, 53248 B LDS) deterministic `(token, expert)`
     grouping for arbitrary `1 <= C <= 16384` (no global atomics, exact ascending token order).
@@ -59,7 +59,7 @@ def generate_all(plasm_dir: Path) -> dict[str, str]:
         tmp = Path(td)
         subprocess.check_call([sys.executable, "-I", str(qwen4ctx / "gen_pf_route.py"), str(tmp)], stdout=subprocess.DEVNULL)
         for name in KERNELS:
-            rel = f"packages/groups/rdna_moe/kernels/gfx1151/{name}.s"
+            rel = f"packages/quickgroup-rdna-moe/kernels/gfx1151/{name}.s"
             outputs[rel] = normalize_gfx1151((tmp / f"{name}.s").read_text())
     return outputs
 

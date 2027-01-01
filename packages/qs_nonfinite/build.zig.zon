@@ -1,6 +1,6 @@
 .{
     .name = .qs_nonfinite,
-    .version = "0.1.0",
+    .version = "0.1.1",
     .fingerprint = 0xdfd9d9b9627594c,
     .minimum_zig_version = "0.17.1",
     .paths = .{

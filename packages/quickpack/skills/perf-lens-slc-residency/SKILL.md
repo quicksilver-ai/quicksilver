@@ -47,7 +47,7 @@ Do not take the cache size or the DRAM floor from a spec sheet. Weights, KV cach
 ## 4. Fixes, in order
 
 1. **Fuse producer and consumer in registers or threadgroup memory (`kgdag-architecture`).** At best the intermediate never leaves the core. Use inline dequant and row folding (`kgdag-row-fold-and-tile-reuse`) instead of global unpack scratch.
-2. **Reuse scratch addresses.** Place intermediates that are never live at the same time at the same arena offsets, so each layer hits the same warm cache lines. Do not make the reuse wait for the GPU between submits (`Arena.reset`/`restore` in `src/arena.zig` block; see `perf-lens-drains`).
+2. **Reuse scratch addresses.** Place intermediates that are never live at the same time at the same arena offsets, so each layer hits the same warm cache lines. Do not make the reuse wait for the GPU between submits (`Arena.reset`/`restore` in `packages/quicksilver-core/arena.zig` block; see `perf-lens-drains`).
 3. **Strip-mine along `M` (rows) or `E` (experts):**
    - Derive the strip from the measured knee: `M_strip = floor(0.75 * knee_bytes / live_bytes_per_row)`, aligned to the tile `BM`.
    - Run `producer(strip) -> consumer(strip)` back to back while the strip is in the cache.

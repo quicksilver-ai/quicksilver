@@ -3629,6 +3629,9 @@ pub fn slotKeyDigest(base_identity: []const u8, commit: ?[]const u8) [32]u8 {
     return out;
 }
 
+/// The longest dependency name that can get a suffixed slot name within `MAX_SAFE_NAME_LEN`.
+pub const MAX_SUFFIXED_BASE_NAME_LEN: usize = MAX_SAFE_NAME_LEN - SLOT_MARKER.len - 24;
+
 /// Formats the deterministic suffixed slot name `<dep_name>__qpk_<24-hex>`.
 pub fn formatSuffixedSlotName(buf: *[128]u8, dep_name: []const u8, slot_key: [32]u8) ![]const u8 {
     const hex = std.fmt.bytesToHex(slot_key[0..12], .lower);
@@ -3909,6 +3912,18 @@ pub const LockEntry = struct {
         return slotKeyDigest(base, self.commit);
     }
 
+    /// The version in `tag`, the tag of an edge of this entry. A release-pinned entry (`tag` equal to the
+    /// entry's `tag`, with `archive_sha256`) may use the `package.tag_prefix` of its release, which is not
+    /// in `scope_names` (e.g. `qsrv-v0.1.4` for `quickserve`).
+    pub fn edgeTagVersion(self: *const LockEntry, tag: []const u8, scope_names: []const []const u8, allow_unscoped: bool) ?semver.ParsedTag {
+        if (semver.parseTagVersion(tag, scope_names, allow_unscoped)) |parsed| return parsed;
+        const locked_tag = self.tag orelse return null;
+        if (self.archive_sha256 == null or !std.mem.eql(u8, locked_tag, tag)) return null;
+        const dash_v = std.mem.lastIndexOf(u8, tag, "-v") orelse return null;
+        if (dash_v == 0) return null;
+        return semver.parseTagVersion(tag, &.{tag[0..dash_v]}, false);
+    }
+
     /// Display-only version string: highest SemVer tag across `edges[].tag`, or the installed
     /// package manifest version if available. Never used for slot or resolution decisions.
     pub fn displayVersionAlloc(self: *const LockEntry, a: Allocator, st_opt: ?*const store.Store) Allocator.Error!?[]u8 {
@@ -3928,7 +3943,7 @@ pub const LockEntry = struct {
         var best_ver: ?semver.Version = null;
         for (self.edges.items) |edge| {
             const tag = edge.tag orelse continue;
-            const parsed = semver.parseTagVersion(tag, scope_buf[0..scope_len], self.subdir == null) orelse continue;
+            const parsed = self.edgeTagVersion(tag, scope_buf[0..scope_len], self.subdir == null) orelse continue;
             if (best_ver == null or semver.Version.order(parsed.version, best_ver.?) == .gt) {
                 best_ver = parsed.version;
             }
@@ -4137,7 +4152,7 @@ fn optionalLockDigest(a: Allocator, tbl: *const qsyaml.Map, key: []const u8, dia
 fn checkTreeDigest(tbl: *const qsyaml.Map, key: []const u8, digest: []const u8, diag: *qsyaml.Diagnostic) !void {
     _ = parseTreeDigest(digest) catch |err| {
         notePlace(diag, tbl, key, switch (err) {
-            error.UnsupportedDigestAlgorithm => "this qpk does not know this kind of digest",
+            error.UnsupportedDigestAlgorithm => "this qpk does not know this kind of digest; if a newer qpk wrote it, update qpk",
             error.InvalidLockfile => VALUE_NOT_ALLOWED,
         });
         return err;
@@ -6217,7 +6232,7 @@ test "Q1 optional source and prepared digests round trip and reject malformed va
     var where: LockDiagnostic = .{ .scope = null };
     try std.testing.expectError(error.UnsupportedDigestAlgorithm, Lockfile.decodeForReaderPolicy(a, bad_algo_lock, false, &where));
     try std.testing.expectEqualStrings("sha256", where.at.keyName().?);
-    try std.testing.expectEqualStrings("this qpk does not know this kind of digest", where.at.detail);
+    try std.testing.expectEqualStrings("this qpk does not know this kind of digest; if a newer qpk wrote it, update qpk",where.at.detail);
 }
 
 test "hashField frames u64 little-endian length then bytes" {

@@ -2,8 +2,8 @@
 //! Bounded, non-blocking background pre-warm for first-request Metal latency (`#1477`).
 //!
 //! Driven strictly from the build-generated `metal_units.prewarm_units` manifest (declared in
-//! `packages/groups/**/*.unit`, validated by `scripts/metal_flatten.zig`, and mirrored into
-//! `precompiled_metallibs.zig` by `scripts/qs_aot.zig`).
+//! `packages/quickgroup-*/**/*.unit`, validated by `packages/quickgroup-common/metal_flatten.zig`, and mirrored into
+//! `precompiled_metallibs.zig` by `packages/quickgroup-catalog/src/qs_aot.zig`).
 //!
 //! Design invariants:
 //! - Never runs in CPU-only CLI tools or library-only processes (triggered lazily on the first

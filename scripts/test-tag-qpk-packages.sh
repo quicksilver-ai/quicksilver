@@ -911,6 +911,7 @@ fi
 # pkg-a builds with pkg-b, and pkg-b with pkg-c.
 R_ONE="$TMP/repo-one-commit"
 make_monorepo "$R_ONE"
+rm -r "$R_ONE/packages/backends/pkg-b" # It is in packages/ here.
 git_f "$R_ONE" remote add origin "https://github.com/quicksilver-ai/quicksilver.git"
 # zig_lib <folder> <name> <version> <root.zig> [<dependency> <path in build.zig.zon>]
 zig_lib() {
@@ -951,10 +952,10 @@ manifest_of() {
     fi
   } > "$R_ONE/$1/quickpack.yaml"
 }
-A=packages/pkg-a B=packages/backends/pkg-b C=packages/pkg-c
+A=packages/pkg-a B=packages/pkg-b C=packages/pkg-c D=packages/backends/pkg-d
 zig_lib "$C" pkg-c 0.3.1 'pub const number: u32 = 40;'
-zig_lib "$B" pkg-b 0.2.0 'pub const number: u32 = @import("pkg-c").number + 1;' pkg-c ../../pkg-c
-zig_lib "$A" pkg-a 0.1.0 'export fn answer() u32 { return @import("pkg-b").number + 1; }' pkg-b ../backends/pkg-b
+zig_lib "$B" pkg-b 0.2.0 'pub const number: u32 = @import("pkg-c").number + 1;' pkg-c ../pkg-c
+zig_lib "$A" pkg-a 0.1.0 'export fn answer() u32 { return @import("pkg-b").number + 1; }' pkg-b ../pkg-b
 cp "$R_ONE/LICENSE" "$R_ONE/$C/LICENSE"
 manifest_of "$C" pkg-c 0.3.1 ""
 manifest_of "$B" pkg-b 0.2.0 "" pkg-c "$C" "^0.3.0"
@@ -986,6 +987,13 @@ manifest_of "$B" pkg-b 0.2.0 "" pkg-c "$C" "^0.3.0"
 manifest_of "$C" pkg-c 0.3.1 $'  publish: false\n'
 git_f "$R_ONE" add -A && git_f "$R_ONE" commit -qm "not public"
 expect_validation_refused "T16d a neighbour with publish: false is refused" "$R_ONE" "pkg-b: 'pkg-b' needs 'pkg-c', but '$C/quickpack.yaml' has publish: false"
+
+# In a user's project every package lies beside the others, so the path to a neighbour must be ../<its name>.
+manifest_of "$C" pkg-c 0.3.1 ""
+zig_lib "$D" pkg-d 0.1.0 'pub const number: u32 = @import("pkg-c").number;' pkg-c ../../pkg-c
+manifest_of "$D" pkg-d 0.1.0 "" pkg-c "$C" "^0.3.0"
+git_f "$R_ONE" add -A && git_f "$R_ONE" commit -qm "another depth"
+expect_validation_refused "T16e a path to a neighbour that only works in the repository is refused" "$R_ONE" "write ../pkg-c in build.zig.zon"
 
 # T17 (#1291): a package outside packages/ is published only when --folder names its folder. The root here is a
 # package too, and there is no packages/, so its tag has no name in it.
@@ -1036,6 +1044,34 @@ if [ "$rc_17" -eq 0 ] && [ "$(git -C "$R_DIR" tag -l)" = "core-v0.3.0" ]; then
   pass "T17d --folder tags only the package in that folder, with its name in the tag"
 else
   fail "T17d --folder tag" "rc=$rc_17 tags=$(git -C "$R_DIR" tag -l) out=$out_17"
+fi
+
+# T18 (#2090): a package that --package leaves out is not called `publish: false`, an unknown name is named, and
+# the push line names the remote of --remote.
+R_SEL="$TMP/select"
+make_monorepo "$R_SEL"
+rc_18=0; out_18="$(cd "$R_SEL" && "$QPK_BIN" publish --check --package pkg-a 2>&1)" || rc_18=$?
+if [ "$rc_18" -eq 0 ] && grep -Fq "ok pkg-a-v0.1.0 (packages/pkg-a)" <<< "$out_18" \
+   && grep -Fq "skip packages/backends/pkg-b (not selected by --package)" <<< "$out_18" \
+   && grep -Fq "skip . (not selected by --package)" <<< "$out_18" \
+   && ! grep -Fq "(publish: false)" <<< "$out_18"; then
+  pass "T18a --package says why the other packages are skipped"
+else
+  fail "T18a --package skip reason" "rc=$rc_18 out=$out_18"
+fi
+rc_18=0; out_18="$(cd "$R_SEL" && "$QPK_BIN" publish --check --package pkg-x 2>&1)" || rc_18=$?
+if [ "$rc_18" -ne 0 ] && grep -Fq "qpk publish: --package 'pkg-x' names no package of commit" <<< "$out_18" \
+   && grep -Fq "its packages are: demo-root pkg-b pkg-a" <<< "$out_18"; then
+  pass "T18b an unknown --package is named, with the packages of the commit"
+else
+  fail "T18b unknown --package" "rc=$rc_18 out=$out_18"
+fi
+rc_18=0; out_18="$(cd "$R_SEL" && "$QPK_BIN" publish --apply --tag-only --remote upstream 2>&1)" || rc_18=$?
+if [ "$rc_18" -eq 0 ] && grep -Fxq "git push upstream pkg-b-v0.2.0 pkg-a-v0.1.0" <<< "$out_18" \
+   && ! grep -Fq "git push origin" <<< "$out_18"; then
+  pass "T18c --tag-only --remote prints the push to that remote"
+else
+  fail "T18c --tag-only --remote" "rc=$rc_18 out=$out_18"
 fi
 
 echo "tag-qpk-packages tests: ${PASS} passed, ${FAIL} failed"

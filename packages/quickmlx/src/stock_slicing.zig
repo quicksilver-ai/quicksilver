@@ -4,7 +4,7 @@
 //! `mlx/backend/metal/slicing.cpp:40-98`, #1369).
 //!
 //! All 8 integer index instantiations of `compute_dynamic_offset_<dtype>` are precompiled in
-//! `packages/groups/ops/kernels/qs_mlx_slicing.metal` (`.kg_ops_mlx_slicing`), and the dynamic
+//! `packages/quickgroup-ops/kernels/qs_mlx_slicing.metal` (`.kg_ops_mlx_slicing`), and the dynamic
 //! copy dispatches through `stock_copy.encodeCopyDynamicInplace` (`.kg_ops_mlx_copy`).
 
 const std = @import("std");

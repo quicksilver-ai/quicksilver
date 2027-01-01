@@ -1120,7 +1120,7 @@ test "ZC-ZON-PATHS: checks every sub-package build.zig.zon, referenced files, le
     try tmp.dir.createDirPath(io, "repo/packages/common");
     try tmp.dir.createDirPath(io, "repo/packages/consumer/src");
     try tmp.dir.createDirPath(io, "repo/packages/consumer/test");
-    try tmp.dir.createDirPath(io, "repo/packages/groups/attn/src");
+    try tmp.dir.createDirPath(io, "repo/packages/quickgroup-attn/src");
     try tmp.dir.createDirPath(io, "repo/scripts");
 
     try tmp.dir.writeFile(io, .{ .sub_path = "repo/LICENSE", .data = "Apache-2.0\n" });
@@ -1134,7 +1134,7 @@ test "ZC-ZON-PATHS: checks every sub-package build.zig.zon, referenced files, le
         \\const std = @import("std");
         \\pub fn build(b: *std.Build) void {
         \\    _ = b.path("src/root.zig");
-        \\    _ = b.path("packages/groups/attn/quickpack.yaml");
+        \\    _ = b.path("packages/quickgroup-attn/quickpack.yaml");
         \\    const dep = b.dependency("common", .{});
         \\    _ = dep.path("extra.zig");
         \\    if (b.lazyDependency("consumer", .{})) |cdep| {
@@ -1145,11 +1145,11 @@ test "ZC-ZON-PATHS: checks every sub-package build.zig.zon, referenced files, le
         ,
     });
     try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/root.zig", .data = "pub const x: u32 = 1;\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "repo/packages/groups/attn/quickpack.yaml", .data = "name: attn\n" });
-    // Named anonymous import `@embedFile("quickpack.yaml")` inside packages/groups/attn/src/root.zig
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/packages/quickgroup-attn/quickpack.yaml", .data = "name: attn\n" });
+    // Named anonymous import `@embedFile("quickpack.yaml")` inside packages/quickgroup-attn/src/root.zig
     // must NOT falsely match repo root's quickpack.yaml.
     try tmp.dir.writeFile(io, .{
-        .sub_path = "repo/packages/groups/attn/src/root.zig",
+        .sub_path = "repo/packages/quickgroup-attn/src/root.zig",
         .data = "pub const M = @embedFile(\"quickpack.yaml\");\n",
     });
 
@@ -1234,7 +1234,7 @@ test "ZC-ZON-PATHS: checks every sub-package build.zig.zon, referenced files, le
         \\        "scripts",
         \\        "packages/common",
         \\        "packages/consumer",
-        \\        "packages/groups",
+        \\        "packages/quickgroup-attn",
         \\    },
         \\}
         \\
@@ -1281,7 +1281,7 @@ test "ZC-ZON-PATHS: checks every sub-package build.zig.zon, referenced files, le
         \\        "scripts",
         \\        "packages/common",
         \\        "packages/consumer",
-        \\        "packages/groups",
+        \\        "packages/quickgroup-attn",
         \\        "LICENSE",
         \\        "THIRD-PARTY-MLX.txt",
         \\    },

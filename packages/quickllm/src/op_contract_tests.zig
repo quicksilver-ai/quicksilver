@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Headless contract tests of `quickllm` (preflight limits, KV pool and paged KV dispatch) using a counting mock backend.
-//! tests.zig imports this file.
+//! Only the build of the repository runs this file: `qs_test_support` is not a part of the package.
 
 const std = @import("std");
 const qs = @import("quicksilver");

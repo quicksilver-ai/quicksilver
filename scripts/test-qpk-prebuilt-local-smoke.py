@@ -1085,6 +1085,13 @@ def main() -> None:
         assert qsrv_arc_name in receipt_text, receipt_text
         assert qm_arc_name in receipt_text, receipt_text
         assert q4_meta["name"] in receipt_text, receipt_text
+        # A ready-built package needs none of the packages that its source needs: each has `source_only: true`.
+        installed = []
+        for kind in ("backends", "kernels", "libs", "models"):
+            folder = os.path.join(consumer, ".quickpack", kind)
+            installed += [f"{kind}/{name}" for name in sorted(os.listdir(folder))] if os.path.isdir(folder) else []
+        wanted = ["backends/quickmetal", "libs/quickserve", "models/qwen4"]
+        assert installed == wanted, f"installed {installed}, expected only {wanted}"
 
         run_cmd([qpk_test_key, "verify", "--endpoint", "metal"], cwd=consumer, env=tk_install_env)
         assert not os.path.exists(zig_trap_log), "zig was invoked during qpk verify!"

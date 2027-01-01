@@ -6,14 +6,14 @@
 """Verify assembled `.text` fidelity of the 8 ROCm/plasm 63fd4bb gfx1201 decode kernels.
 
 Covers:
-  - `packages/groups/rdna_matmul/kernels/gfx1201/` (4):
+  - `packages/quickgroup-rdna-matmul/kernels/gfx1201/` (4):
       `k_gemv_q4_0_b4_fast.s`, `k_gemv_q8_b4_fast.s`, `k_gemv_q8_b4_k8192.s`, `k_lmhead_q4_0_b4_r128.s`
-  - `packages/groups/rdna_moe/kernels/gfx1201/` (1):
+  - `packages/quickgroup-rdna-moe/kernels/gfx1201/` (1):
       `k_router_dedup_b8.s`
-  - `packages/groups/rdna_recurrent/kernels/gfx1201/` (3):
+  - `packages/quickgroup-rdna-recurrent/kernels/gfx1201/` (3):
       `k_hc_comb_norm.s`, `k_hc_norm.s`, `k_delta128_b4_fast.s`
 
-(The 9th gfx1201 kernel, `packages/groups/rdna_recurrent/kernels/gfx1201/pf_misc_mtp_pack.s`,
+(The 9th gfx1201 kernel, `packages/quickgroup-rdna-recurrent/kernels/gfx1201/pf_misc_mtp_pack.s`,
 is generated & byte-checked by `scripts/gen-rdna-plasm63-pf-aux.py --check`.)
 
 6 of 8 decode kernels assemble to byte-identical `.text` against `ROCm/plasm@63fd4bb`'s
@@ -42,14 +42,14 @@ PIN_SHA = "63fd4bb1407148209e4ceb8939e872fa95b6218f"
 
 # (repo_rel_path, upstream_asm_rel_path, mode: "exact" | "vopd" | "tie_break_b4")
 KERNELS = [
-    ("packages/groups/rdna_matmul/kernels/gfx1201/k_gemv_q4_0_b4_fast.s", "arch/gfx1201/engines/qwen4/kernels/k_gemv_q4_0_b4_fast.asm", "exact"),
-    ("packages/groups/rdna_matmul/kernels/gfx1201/k_gemv_q8_b4_fast.s", "arch/gfx1201/engines/qwen4/kernels/k_gemv_q8_b4_fast.asm", "exact"),
-    ("packages/groups/rdna_matmul/kernels/gfx1201/k_gemv_q8_b4_k8192.s", "arch/gfx1201/engines/qwen4/kernels/k_gemv_q8_b4_k8192.asm", "exact"),
-    ("packages/groups/rdna_matmul/kernels/gfx1201/k_lmhead_q4_0_b4_r128.s", "arch/gfx1201/engines/qwen4/kernels/k_lmhead_q4_0_b4_r128.asm", "tie_break_b4"),
-    ("packages/groups/rdna_moe/kernels/gfx1201/k_router_dedup_b8.s", "arch/gfx1201/engines/qwen4/kernels/k_router_dedup_b8.asm", "exact"),
-    ("packages/groups/rdna_recurrent/kernels/gfx1201/k_hc_comb_norm.s", "arch/gfx1201/engines/qwen4/kernels/k_hc_comb_norm.asm", "exact"),
-    ("packages/groups/rdna_recurrent/kernels/gfx1201/k_hc_norm.s", "arch/gfx1201/engines/qwen4/kernels/k_hc_norm.asm", "exact"),
-    ("packages/groups/rdna_recurrent/kernels/gfx1201/k_delta128_b4_fast.s", "arch/gfx1201/engines/qwen4/kernels/k_delta128_b4_fast.asm", "vopd"),
+    ("packages/quickgroup-rdna-matmul/kernels/gfx1201/k_gemv_q4_0_b4_fast.s", "arch/gfx1201/engines/qwen4/kernels/k_gemv_q4_0_b4_fast.asm", "exact"),
+    ("packages/quickgroup-rdna-matmul/kernels/gfx1201/k_gemv_q8_b4_fast.s", "arch/gfx1201/engines/qwen4/kernels/k_gemv_q8_b4_fast.asm", "exact"),
+    ("packages/quickgroup-rdna-matmul/kernels/gfx1201/k_gemv_q8_b4_k8192.s", "arch/gfx1201/engines/qwen4/kernels/k_gemv_q8_b4_k8192.asm", "exact"),
+    ("packages/quickgroup-rdna-matmul/kernels/gfx1201/k_lmhead_q4_0_b4_r128.s", "arch/gfx1201/engines/qwen4/kernels/k_lmhead_q4_0_b4_r128.asm", "tie_break_b4"),
+    ("packages/quickgroup-rdna-moe/kernels/gfx1201/k_router_dedup_b8.s", "arch/gfx1201/engines/qwen4/kernels/k_router_dedup_b8.asm", "exact"),
+    ("packages/quickgroup-rdna-recurrent/kernels/gfx1201/k_hc_comb_norm.s", "arch/gfx1201/engines/qwen4/kernels/k_hc_comb_norm.asm", "exact"),
+    ("packages/quickgroup-rdna-recurrent/kernels/gfx1201/k_hc_norm.s", "arch/gfx1201/engines/qwen4/kernels/k_hc_norm.asm", "exact"),
+    ("packages/quickgroup-rdna-recurrent/kernels/gfx1201/k_delta128_b4_fast.s", "arch/gfx1201/engines/qwen4/kernels/k_delta128_b4_fast.asm", "vopd"),
 ]
 
 

@@ -1318,6 +1318,45 @@ def t21_temporary_folder_of_publish(root):
     print("PASS t21-publish-temporary-folder", flush=True)
 
 
+def t22_slot_of_qpk_060(root):
+    # qpk 0.6.0 wrote locks of version 1 with v1 digests. Its store and its slot are not damaged, but no
+    # rollback restores them (#2090).
+    seed(root, "t22-qpk-060")
+    run()
+    slot = Path(".qpk-history") / Path(".quickpack/.qpk-previous").read_text()
+    for store in (Path(".quickpack"), slot / "store"):
+        own = store / ".qpk-lock"
+        text = own.read_text()
+        m = re.search(r"^    packages:\n((?:      .*\n)+)", text, flags=re.M)
+        require(m, f"no packages in {own}:\n{text}")
+        pkgs = "\n".join(line[4:] for line in m.group(1).splitlines()) + "\n"
+        pkgs = re.sub(r"^    (?:base_identity_sha256|source_sha256): .*\n", "", pkgs, flags=re.M)
+        pkgs = re.sub(r"^    edges:\n(?:      .*\n)+", "    required_by:\n      - recovery\n", pkgs, flags=re.M)
+        pkgs, n = re.subn(r'^    prepared_sha256: "?sha256-tree-v2:([0-9a-f]{64})"?$', r"    sha256: \1", pkgs, flags=re.M)
+        require(n == 1, f"no digest in {own}:\n{text}")
+        own.chmod(0o644)
+        own.write_text("version: 1\npackages:\n" + pkgs)
+    digest = slot / "digest"
+    v1 = digest.read_text().strip().removeprefix("sha256-tree-v2:")
+    digest.chmod(0o644)
+    digest.write_text(v1 + "\n")
+
+    proc = start(rollback)
+    log, _ = proc.communicate(timeout=HANG_LIMIT_S)
+    require(proc.returncode != 0 and f"qpk rollback: cannot go back to {slot}: " in log and log.endswith("error: PreviousTooOld\n"),
+            f"rollback to a slot of qpk 0.6.0 (exit {proc.returncode}):\n{log}")
+    require("qpk lock" not in log, f"rollback asks for `qpk lock`, which cannot change the slot:\n{log}")
+
+    patch.write_text("newer\n")
+    log = run()
+    require("legacy v1 tree digest" not in log and "do not match their lock" not in log, f"a store of qpk 0.6.0 called damaged:\n{log}")
+    require(not Path(".quickpack/.qpk-previous").exists(), "the new store points to a slot that no rollback restores")
+    # Only the user knows if they are still wanted.
+    old, log = slots(), run(("gc",))
+    require(len(old) == 2 and slots() == old and log.count("qpk gc: kept ") == 2, f"gc left {slots()} of {old}:\n{log}")
+    print("PASS t22-slot-of-qpk-060", flush=True)
+
+
 original = Path.cwd()
 with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
     root = Path(tmp).resolve()
@@ -1350,6 +1389,7 @@ with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
         t20e_build_lives_on(root)
         t20f_killed_clean(root)
         t21_temporary_folder_of_publish(root)
+        t22_slot_of_qpk_060(root)
     finally:
         os.chdir(original)
         for cur, dirs, files in os.walk(root):

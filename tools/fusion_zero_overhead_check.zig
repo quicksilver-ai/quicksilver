@@ -1002,7 +1002,7 @@ pub fn main(init: std.process.Init) !void {
                 try checkMetalFpContractPolicy(allocator, io, cwd, work_dir, metal_bin, sdk_path);
 
                 // Proofs 3+: Metal 4.0 NAX MatmulCore zero-overhead proofs registered per kernel group
-                // (`packages/groups/nax_int8/air_proofs.zig` and `packages/groups/nax_bf16/air_proofs.zig`).
+                // (`packages/quickgroup-nax-int8/air_proofs.zig` and `packages/quickgroup-nax-bf16/air_proofs.zig`).
                 // Each entry compares generated `qs_fus__*` (full `InstBinding`/`Binding` template
                 // dispatch) against a minimal hand-written direct binding calling `::run` directly,
                 // plus a `+1.0f` mutant. Kept in one shared loop so all proofs share the same file-I/O

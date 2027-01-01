@@ -696,7 +696,7 @@ test "quickpack.scanner: paranoid detection of pipe-to-shell, pickle, secrets, a
         \\if (cb == NULL || shared_event == NULL) return -1;
         \\pub fn mlx_eval(v: mlx_vector_array) c_int { return 0; }
     ;
-    try scanner.scanTextBuffer(&clean_rep, "src/c/qs_metal.m", benign);
+    try scanner.scanTextBuffer(&clean_rep, "packages/quicksilver-core/c/qs_metal.m", benign);
     try std.testing.expectEqual(@as(usize, 0), clean_rep.findings.items.len);
 }
 
@@ -5463,7 +5463,7 @@ test "qsyaml: all shipped manifests, recipes, adapters, and locks decode cleanly
         "packages/quickbatch/quickpack.yaml",
         "packages/quickquant/quickpack.yaml",
         "packages/quickstream/quickpack.yaml",
-        "packages/groups/common/quickpack.yaml",
+        "packages/quickgroup-common/quickpack.yaml",
         "packages/backends/quickcuda/quickpack.yaml",
         "packages/backends/quickhip/quickpack.yaml",
         "packages/backends/quickrdna4/quickpack.yaml",
@@ -11421,6 +11421,39 @@ test "#466 P20: LockEntry.displayVersionAlloc routes through installedManifest a
     try std.testing.expect(sym_v == null);
 }
 
+test "#2090: LockEntry.displayVersionAlloc reads the tag prefix of the release that a package from a subfolder pins" {
+    const alloc = std.testing.allocator;
+
+    var entry: manifest.LockEntry = .{
+        .name = try alloc.dupe(u8, "quickserve"),
+        .kind = .lib,
+        .source = .github,
+        .resolved = try alloc.dupe(u8, "git+https://github.com/quicksilver-ai/quicksilver.git"),
+        .subdir = try alloc.dupe(u8, "packages/quickserve"),
+        .commit = try alloc.dupe(u8, "48efb88bc6c2abcdef0123456789abcdef012345"),
+        .tag = try alloc.dupe(u8, "qsrv-v0.1.4"),
+        .archive_sha256 = try alloc.dupe(u8, "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"),
+        .sha256 = try alloc.dupe(u8, "sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+    };
+    defer entry.deinit(alloc);
+    try entry.edges.append(alloc, .{
+        .from = try alloc.dupe(u8, "root:global"),
+        .want = try alloc.dupe(u8, "^0.1.4"),
+        .tag = try alloc.dupe(u8, "qsrv-v0.1.4"),
+    });
+
+    const pinned = try entry.displayVersionAlloc(alloc, null);
+    defer if (pinned) |v| alloc.free(v);
+    try std.testing.expectEqualStrings("0.1.4", pinned orelse "null");
+
+    // Without a release pin the lock does not say which prefix names the package.
+    alloc.free(entry.archive_sha256.?);
+    entry.archive_sha256 = null;
+    const unpinned = try entry.displayVersionAlloc(alloc, null);
+    if (unpinned) |v| alloc.free(v);
+    try std.testing.expect(unpinned == null);
+}
+
 test "#466 F-P21: backend library names share one rule; unloadable refused, helpers still wired" {
     const backend_catalog = @import("backend_catalog");
     const alloc = std.testing.allocator;
@@ -11428,7 +11461,7 @@ test "#466 F-P21: backend library names share one rule; unloadable refused, help
     const suffix = if (@import("builtin").os.tag == .macos) ".dylib" else ".so";
     const host_os = if (@import("builtin").os.tag == .macos) "macos" else "linux";
 
-    // Single shared rule check (owned by `backend_catalog`, delegated by `src/backend/registry.zig`).
+    // Single shared rule check (owned by `backend_catalog`, delegated by `packages/quicksilver-core/backend/registry.zig`).
     try std.testing.expect(!backend_catalog.isBackendLibFilename("libmybackend.dylib", ".dylib"));
     try std.testing.expect(!backend_catalog.isBackendLibFilename("libmybackend.so", ".so"));
     try std.testing.expect(!backend_catalog.isBackendLibFilename("libquickrdna.dylib", ".dylib"));

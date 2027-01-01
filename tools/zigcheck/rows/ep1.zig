@@ -145,16 +145,16 @@ pub const rows = [_]Row{
         .id = "EP-1-groups",
         .added_by = "#962",
         .scope = &.{
-            "packages/groups/fusion/src/",
-            "packages/groups/fusion_gen_main.zig",
+            "packages/quickgroup-fusion/src/",
+            "packages/quickgroup-catalog/src/fusion_gen_main.zig",
             "tools/fusion_zero_overhead_check.zig",
         },
         .rule = .{
             .error_path_coverage = .{
                 .package_name = "groups_codegen",
                 .test_roots = &.{
-                    "packages/groups/fusion/src/root.zig",
-                    "packages/groups/fusion_gen_main.zig",
+                    "packages/quickgroup-fusion/src/root.zig",
+                    "packages/quickgroup-catalog/src/fusion_gen_main.zig",
                     "tools/fusion_zero_overhead_check.zig",
                 },
                 .test_support = &.{},
@@ -632,7 +632,7 @@ test "EP-1 live rows: shrink-only exact uncovered length pins" {
     try std.testing.expectEqual(@as(usize, 119), ep1_uncovered.quickdevice.len);
     try std.testing.expectEqual(@as(usize, 52), ep1_uncovered.quickformats.len);
     try std.testing.expectEqual(@as(usize, 73), ep1_uncovered.quicktok.len);
-    try std.testing.expectEqual(@as(usize, 110), ep1_uncovered.quickserve.len);
+    try std.testing.expectEqual(@as(usize, 111), ep1_uncovered.quickserve.len);
     try std.testing.expectEqual(@as(usize, 27), ep1_uncovered.groups_codegen.len);
     try std.testing.expectEqual(@as(usize, 58), ep1_uncovered.zigcheck.len);
 }

@@ -6,26 +6,26 @@
 """Reproducibly generate or verify Wave 2D-2S gfx1151 `.s` files from ROCm/plasm 63fd4bb.
 
 Upstream-generated / verbatim files (3, regenerated & byte-checked against pinned 63fd4bb):
-  - `packages/groups/rdna_attn/kernels/gfx1151/`:
+  - `packages/quickgroup-rdna-attn/kernels/gfx1151/`:
     - `qsa_score.s`              (`qsa_score.s`, batched nrows>8 + flat nrows<=8 QSA indexer scorer)
     - `k_qsa_attn_pf_i8_kv16.s`  (`gen_qsa_attn_pf_i8.py --kv16`, FP16-WMMA QSA prefill attention)
-  - `packages/groups/rdna_recurrent/kernels/gfx1151/`:
+  - `packages/quickgroup-rdna-recurrent/kernels/gfx1151/`:
     - `k_dec_hc_norm.s`          (`gen_dec.py`, native HC RMSNorm + optional Q8_1)
 
 Translated via live upstream `arch/gfx1151/translate/{nasm_lite.py,plasm_isa.py}` + ROCm LLVM (3,
 translated on the fly from `arch/gfx1201/engines/qwen4/kernels/*.asm` and instruction-stream checked;
 fail-closed, never skipped):
-  - `packages/groups/rdna_matmul/kernels/gfx1151/k_lmhead_q4_0_b4_r128.s`
-  - `packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_q8_b4_fast.s`
-  - `packages/groups/rdna_recurrent/kernels/gfx1151/k_delta128_b4_fast.s`
+  - `packages/quickgroup-rdna-matmul/kernels/gfx1151/k_lmhead_q4_0_b4_r128.s`
+  - `packages/quickgroup-rdna-matmul/kernels/gfx1151/k_gemv_q8_b4_fast.s`
+  - `packages/quickgroup-rdna-recurrent/kernels/gfx1151/k_delta128_b4_fast.s`
 
 Hand-modified gfx1151 derivatives (4, explicitly marked `Modified from ROCm/plasm 63fd4bb` in
 their file headers and verified on live Strix Halo hardware by `scripts/run-rdna-wave2r-hsa-parity.sh`
 and `scripts/run-rdna-plasm63-lmh-screen-hsa-parity.sh`):
-  - `packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_bf16_b4_fast.s`
-  - `packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_q5k_b4.s`
-  - `packages/groups/rdna_matmul/kernels/gfx1151/k_head_pick_toph.s`
-  - `packages/groups/rdna_moe/kernels/gfx1151/k_router_dedup_b8.s`
+  - `packages/quickgroup-rdna-matmul/kernels/gfx1151/k_gemv_bf16_b4_fast.s`
+  - `packages/quickgroup-rdna-matmul/kernels/gfx1151/k_gemv_q5k_b4.s`
+  - `packages/quickgroup-rdna-matmul/kernels/gfx1151/k_head_pick_toph.s`
+  - `packages/quickgroup-rdna-moe/kernels/gfx1151/k_router_dedup_b8.s`
 
 Usage:
   python3 scripts/gen-rdna-plasm63-dec-wave2r.py --plasm-dir /path/to/plasm --check
@@ -51,16 +51,16 @@ REQ_FP_LINES = (
 )
 
 TRANSLATED_FILES = (
-    ("k_lmhead_q4_0_b4_r128", "packages/groups/rdna_matmul/kernels/gfx1151/k_lmhead_q4_0_b4_r128.s"),
-    ("k_gemv_q8_b4_fast", "packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_q8_b4_fast.s"),
-    ("k_delta128_b4_fast", "packages/groups/rdna_recurrent/kernels/gfx1151/k_delta128_b4_fast.s"),
+    ("k_lmhead_q4_0_b4_r128", "packages/quickgroup-rdna-matmul/kernels/gfx1151/k_lmhead_q4_0_b4_r128.s"),
+    ("k_gemv_q8_b4_fast", "packages/quickgroup-rdna-matmul/kernels/gfx1151/k_gemv_q8_b4_fast.s"),
+    ("k_delta128_b4_fast", "packages/quickgroup-rdna-recurrent/kernels/gfx1151/k_delta128_b4_fast.s"),
 )
 
 HAND_MODIFIED_FILES = (
-    "packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_bf16_b4_fast.s",
-    "packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_q5k_b4.s",
-    "packages/groups/rdna_matmul/kernels/gfx1151/k_head_pick_toph.s",
-    "packages/groups/rdna_moe/kernels/gfx1151/k_router_dedup_b8.s",
+    "packages/quickgroup-rdna-matmul/kernels/gfx1151/k_gemv_bf16_b4_fast.s",
+    "packages/quickgroup-rdna-matmul/kernels/gfx1151/k_gemv_q5k_b4.s",
+    "packages/quickgroup-rdna-matmul/kernels/gfx1151/k_head_pick_toph.s",
+    "packages/quickgroup-rdna-moe/kernels/gfx1151/k_router_dedup_b8.s",
 )
 
 
@@ -110,7 +110,7 @@ def generate_all(plasm_dir: Path) -> dict[str, str]:
         dec_dir = tmp / "dec"
         dec_dir.mkdir()
 
-        outputs["packages/groups/rdna_attn/kernels/gfx1151/qsa_score.s"] = normalize_gfx1151(
+        outputs["packages/quickgroup-rdna-attn/kernels/gfx1151/qsa_score.s"] = normalize_gfx1151(
             (qwen4ctx / "qsa_score.s").read_text()
         )
 
@@ -119,7 +119,7 @@ def generate_all(plasm_dir: Path) -> dict[str, str]:
             [sys.executable, "-I", str(qwen4ctx / "gen_qsa_attn_pf_i8.py"), "--arch", "gfx1151", "--kv16", "-o", str(i8_out)],
             stdout=subprocess.DEVNULL,
         )
-        outputs["packages/groups/rdna_attn/kernels/gfx1151/k_qsa_attn_pf_i8_kv16.s"] = normalize_gfx1151(
+        outputs["packages/quickgroup-rdna-attn/kernels/gfx1151/k_qsa_attn_pf_i8_kv16.s"] = normalize_gfx1151(
             i8_out.read_text().replace("k_qsa_attn_pf_i8", "k_qsa_attn_pf_i8_kv16")
         )
 
@@ -127,7 +127,7 @@ def generate_all(plasm_dir: Path) -> dict[str, str]:
             [sys.executable, "-I", str(qwen4ctx / "gen_dec.py"), str(dec_dir)],
             stdout=subprocess.DEVNULL,
         )
-        outputs["packages/groups/rdna_recurrent/kernels/gfx1151/k_dec_hc_norm.s"] = normalize_gfx1151(
+        outputs["packages/quickgroup-rdna-recurrent/kernels/gfx1151/k_dec_hc_norm.s"] = normalize_gfx1151(
             (dec_dir / "dec_hc_norm.s").read_text()
         )
 

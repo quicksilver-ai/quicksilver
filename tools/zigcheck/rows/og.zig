@@ -10,7 +10,7 @@ pub const rows = [_]Row{
         .added_by = "teardown-rev3",
         .scope = &.{""},
         .owners = &.{
-            .{ .path = "src/lifecycle/hold.zig" },
+            .{ .path = "packages/quicksilver-core/lifecycle/hold.zig" },
         },
         .include_tests = false,
         .rule = .{ .names_only_in_owners = .{
@@ -29,7 +29,7 @@ pub const rows = [_]Row{
     .{
         .id = "OG-1b",
         .added_by = "teardown-rev3",
-        .scope = &.{"src/lifecycle/hold.zig"},
+        .scope = &.{"packages/quicksilver-core/lifecycle/hold.zig"},
         .include_tests = false,
         .rule = .{ .forbid_names_in_decls = .{
             .decls = &.{
@@ -54,18 +54,18 @@ pub const rows = [_]Row{
         .added_by = "teardown-rev3",
         .scope = &.{""},
         .owners = &.{
-            .{ .path = "src/backend/backend.zig" },
-            .{ .path = "src/backend/cuda.zig" },
-            .{ .path = "src/backend/hip.zig" },
-            .{ .path = "src/backend/metal.zig" },
-            .{ .path = "src/backend/rdna4_hsa.zig" },
-            .{ .path = "src/backend/registry.zig" },
-            .{ .path = "src/backend/plugin_export.zig" },
-            .{ .path = "src/device.zig" },
-            .{ .path = "src/root.zig", .decl = "Context.initFromDeviceAndStream" },
-            .{ .path = "src/root.zig", .decl = "Context.commitResidency" },
-            .{ .path = "src/lifecycle/hold.zig" },
-            .{ .path = "src/encoder.zig", .decl = "CommandBuffer.begin" },
+            .{ .path = "packages/quicksilver-core/backend/backend.zig" },
+            .{ .path = "packages/quicksilver-core/backend/cuda.zig" },
+            .{ .path = "packages/quicksilver-core/backend/hip.zig" },
+            .{ .path = "packages/quicksilver-core/backend/metal.zig" },
+            .{ .path = "packages/quicksilver-core/backend/rdna4_hsa.zig" },
+            .{ .path = "packages/quicksilver-core/backend/registry.zig" },
+            .{ .path = "packages/quicksilver-core/backend/plugin_export.zig" },
+            .{ .path = "packages/quicksilver-core/device.zig" },
+            .{ .path = "packages/quicksilver-core/root.zig", .decl = "Context.initFromDeviceAndStream" },
+            .{ .path = "packages/quicksilver-core/root.zig", .decl = "Context.commitResidency" },
+            .{ .path = "packages/quicksilver-core/lifecycle/hold.zig" },
+            .{ .path = "packages/quicksilver-core/encoder.zig", .decl = "CommandBuffer.begin" },
             .{ .path = "packages/quickmlx/src/api.zig", .decl = "commitResidency" },
             .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "ActiveStream.commitAndTrackLocked" },
             .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "commitResidency" },
@@ -90,7 +90,7 @@ pub const rows = [_]Row{
     .{
         .id = "OG-2b",
         .added_by = "teardown-rev3",
-        .scope = &.{ "packages/quickmlx/src/mlx.zig", "src/buffer.zig" },
+        .scope = &.{ "packages/quickmlx/src/mlx.zig", "packages/quicksilver-core/buffer.zig" },
         .include_tests = false,
         .rule = .{ .forbid_names_in_decls = .{
             .decls = &.{
@@ -116,13 +116,13 @@ pub const rows = [_]Row{
         .added_by = "teardown-rev3",
         .scope = &.{""},
         .owners = &.{
-            .{ .path = "src/backend/backend.zig" },
-            .{ .path = "src/backend/cuda.zig" },
-            .{ .path = "src/backend/hip.zig" },
-            .{ .path = "src/backend/metal.zig" },
-            .{ .path = "src/backend/rdna4_hsa.zig" },
-            .{ .path = "src/backend/registry.zig" },
-            .{ .path = "src/encoder.zig", .decl = "CommandBuffer.commitAsync" },
+            .{ .path = "packages/quicksilver-core/backend/backend.zig" },
+            .{ .path = "packages/quicksilver-core/backend/cuda.zig" },
+            .{ .path = "packages/quicksilver-core/backend/hip.zig" },
+            .{ .path = "packages/quicksilver-core/backend/metal.zig" },
+            .{ .path = "packages/quicksilver-core/backend/rdna4_hsa.zig" },
+            .{ .path = "packages/quicksilver-core/backend/registry.zig" },
+            .{ .path = "packages/quicksilver-core/encoder.zig", .decl = "CommandBuffer.commitAsync" },
             .{ .path = "packages/qs_test_support/src/counting_mock.zig" },
             .{ .path = "packages/qs_test_support/src/fake_backend.zig" },
             .{ .path = "packages/quickmlx/test/slice_a_epoch_tests.zig" },
@@ -141,7 +141,7 @@ pub const rows = [_]Row{
     .{
         .id = "OG-4",
         .added_by = "teardown-rev3",
-        .scope = &.{"src/lifecycle/hold.zig"},
+        .scope = &.{"packages/quicksilver-core/lifecycle/hold.zig"},
         .include_tests = false,
         .rule = .{ .no_self_after_rmw = .{
             .decls = &.{
@@ -176,15 +176,15 @@ test "OG-1..OG-4 enforce owner gate, residency ownership, commit path, and Hold 
         if (std.mem.eql(u8, row.id, "OG-4")) break row;
     } else unreachable;
 
-    // 1. OG-1 refuses `withOwner` outside `src/lifecycle/hold.zig`.
+    // 1. OG-1 refuses `withOwner` outside `packages/quicksilver-core/lifecycle/hold.zig`.
     {
         const test_rows = [_]zc.Row{og1_row};
         var st = try zc.rules.RunState.init(a, &test_rows, NO_ALLOW);
         defer st.deinit(a);
         var r: zc.Report = .{};
         defer r.deinit(a);
-        try zc.rules.checkBytes(a, "src/lifecycle/hold.zig", "pub const ok = 1;\n", &test_rows, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/buffer.zig", "fn bad(hc: anytype) void { _ = hc.withOwner({}, f); }\n", &test_rows, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/lifecycle/hold.zig", "pub const ok = 1;\n", &test_rows, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/buffer.zig", "fn bad(hc: anytype) void { _ = hc.withOwner({}, f); }\n", &test_rows, NO_ALLOW, &st, &r);
         try st.finalize(a, &test_rows, NO_ALLOW, &r);
         try expectSingleFinding(&r, "OG-1", 1, 35, "bad");
     }
@@ -206,7 +206,7 @@ test "OG-1..OG-4 enforce owner gate, residency ownership, commit path, and Hold 
             \\};
             \\
         ;
-        try zc.rules.checkBytes(a, "src/lifecycle/hold.zig", bad, &test_rows, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/lifecycle/hold.zig", bad, &test_rows, NO_ALLOW, &st, &r);
         try st.finalize(a, &test_rows, NO_ALLOW, &r);
         try expectSingleFinding(&r, "OG-1b", 5, 63, "HoldContext.evictResident");
     }
@@ -225,7 +225,7 @@ test "OG-1..OG-4 enforce owner gate, residency ownership, commit path, and Hold 
             \\};
             \\
         ;
-        try zc.rules.checkBytes(a, "src/lifecycle/hold.zig", renamed, &test_rows, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/lifecycle/hold.zig", renamed, &test_rows, NO_ALLOW, &st, &r);
         try st.finalize(a, &test_rows, NO_ALLOW, &r);
         try expectSingleFinding(&r, "ZC-SCOPE", 1, 1, "HoldContext.evictResident");
     }
@@ -256,7 +256,7 @@ test "OG-1..OG-4 enforce owner gate, residency ownership, commit path, and Hold 
             \\
         ;
         try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", bad_mlx, &test_rows, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/buffer.zig", ok_buf, &test_rows, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/buffer.zig", ok_buf, &test_rows, NO_ALLOW, &st, &r);
         try st.finalize(a, &test_rows, NO_ALLOW, &r);
         try expectSingleFinding(&r, "OG-2b", 4, 10, "GraphResources");
     }
@@ -282,7 +282,7 @@ test "OG-1..OG-4 enforce owner gate, residency ownership, commit path, and Hold 
             \\
         ;
         try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", renamed_mlx, &test_rows, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/buffer.zig", ok_buf, &test_rows, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/buffer.zig", ok_buf, &test_rows, NO_ALLOW, &st, &r);
         try st.finalize(a, &test_rows, NO_ALLOW, &r);
         try expectSingleFinding(&r, "ZC-SCOPE", 1, 1, "GraphResources");
     }
@@ -322,7 +322,7 @@ test "OG-1..OG-4 enforce owner gate, residency ownership, commit path, and Hold 
         defer st.deinit(a);
         var r: zc.Report = .{};
         defer r.deinit(a);
-        try zc.rules.checkBytes(a, "src/lifecycle/hold.zig", good, &test_rows, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/lifecycle/hold.zig", good, &test_rows, NO_ALLOW, &st, &r);
         try st.finalize(a, &test_rows, NO_ALLOW, &r);
         try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
     }
@@ -355,7 +355,7 @@ test "OG-1..OG-4 enforce owner gate, residency ownership, commit path, and Hold 
         defer st.deinit(a);
         var r: zc.Report = .{};
         defer r.deinit(a);
-        try zc.rules.checkBytes(a, "src/lifecycle/hold.zig", bad, &test_rows, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/lifecycle/hold.zig", bad, &test_rows, NO_ALLOW, &st, &r);
         try st.finalize(a, &test_rows, NO_ALLOW, &r);
         try expectSingleFinding(&r, "OG-4", 15, 31, "Hold.releaseGpuWithKind");
     }
@@ -388,7 +388,7 @@ test "OG-1..OG-4 enforce owner gate, residency ownership, commit path, and Hold 
         defer st.deinit(a);
         var r: zc.Report = .{};
         defer r.deinit(a);
-        try zc.rules.checkBytes(a, "src/lifecycle/hold.zig", renamed_bypass, &test_rows, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/lifecycle/hold.zig", renamed_bypass, &test_rows, NO_ALLOW, &st, &r);
         try st.finalize(a, &test_rows, NO_ALLOW, &r);
         try expectSingleFinding(&r, "ZC-SCOPE", 1, 1, "Hold.releaseGpuWithKind");
     }
@@ -426,7 +426,7 @@ test "OG-1..OG-4 enforce owner gate, residency ownership, commit path, and Hold 
         defer st.deinit(a);
         var r: zc.Report = .{};
         defer r.deinit(a);
-        try zc.rules.checkBytes(a, "src/lifecycle/hold.zig", bad_defer, &test_rows, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/lifecycle/hold.zig", bad_defer, &test_rows, NO_ALLOW, &st, &r);
         try st.finalize(a, &test_rows, NO_ALLOW, &r);
         try std.testing.expectEqual(@as(usize, 3), r.findings.items.len);
         try std.testing.expectEqualStrings("OG-4", r.findings.items[0].row_id);
@@ -469,7 +469,7 @@ test "OG-2b MappedBacking: bans completion-thread Runtime refs (#1121)" {
             \\
         ;
         try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", ok_mlx, &test_rows, NO_ALLOW, &st, &rep);
-        try zc.rules.checkBytes(a, "src/buffer.zig", bad_buf, &test_rows, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/buffer.zig", bad_buf, &test_rows, NO_ALLOW, &st, &rep);
         try st.finalize(a, &test_rows, NO_ALLOW, &rep);
         try expectSingleFinding(&rep, "OG-2b", 3, 44, "MappedBacking.release");
     }
@@ -498,7 +498,7 @@ test "OG-2b MappedBacking: bans completion-thread Runtime refs (#1121)" {
             \\
         ;
         try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", bad_mlx, &test_rows, NO_ALLOW, &st, &rep);
-        try zc.rules.checkBytes(a, "src/buffer.zig", ok_buf, &test_rows, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quicksilver-core/buffer.zig", ok_buf, &test_rows, NO_ALLOW, &st, &rep);
         try st.finalize(a, &test_rows, NO_ALLOW, &rep);
         try std.testing.expectEqual(@as(usize, 5), rep.findings.items.len);
         for (rep.findings.items) |f| {

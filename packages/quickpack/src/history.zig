@@ -203,8 +203,9 @@ fn recorded(a: Allocator, slot: []const u8, why: *[]const u8) Refusal!Recorded {
 pub fn slotFit(a: Allocator, slot: []const u8, why: *[]const u8) Refusal!Target {
     const known = try recorded(a, slot, why);
     const store = try child(a, slot, "store");
-    if (!std.ascii.eqlIgnoreCase(known.digest, &try digestOf(a, store, why))) {
-        why.* = "its files changed";
+    const now = try digestOf(a, store, why);
+    if (!std.ascii.eqlIgnoreCase(known.digest, &now)) {
+        why.* = try std.fmt.allocPrint(a, "its files changed: their digest is {s}, not {s}", .{ &now, known.digest });
         return error.PreviousDamaged;
     }
     return .{ .read = known.read, .section = try ownSection(a, store, &known.read.lock, why) };
@@ -672,7 +673,7 @@ test "install, gc and rollback agree on the slots that are too old or damaged" {
         const fit = slotFit(a, try child(a, root, case.id), &why);
         if (case.want) |want| {
             try std.testing.expectError(want.err, fit);
-            try std.testing.expectEqualStrings(want.why, why);
+            try std.testing.expectStringStartsWith(why, want.why);
         } else _ = try fit;
     }
 

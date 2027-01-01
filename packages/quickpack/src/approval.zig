@@ -74,6 +74,8 @@ pub const Machine = struct {
             if (value) |v| try out.putFmt(a, name, "{s}", .{v});
         }
         for (user.git.items) |setting| {
+            // qpk's git hardening comes after these in the build environment, so the user's value never decides a build.
+            if (isHardenedGitSetting(setting.key)) continue;
             const clean = try tools.cleanGitSettingAlloc(a, setting);
             defer clean.deinit(a);
             const name = try std.fmt.allocPrint(a, "git {s}", .{clean.name});
@@ -88,6 +90,13 @@ pub const Machine = struct {
         }
         out.sort();
         return out;
+    }
+
+    fn isHardenedGitSetting(key: []const u8) bool {
+        for (tools.GIT_HARDENING_KV) |pair| {
+            if (std.ascii.eqlIgnoreCase(key, pair.key)) return true;
+        }
+        return false;
     }
 
     pub fn deinit(self: *Machine, a: Allocator) void {
@@ -607,6 +616,29 @@ test "error-path: Machine.of, Machine.putFmt, Machine.forPackage, Machine.clone"
         }
     }.body, .{});
     try std.testing.expect(runs >= 2);
+}
+
+test "approval: a git setting that qpk's hardening overrides is not in the build key" {
+    const a = std.testing.allocator;
+    const chain: zig_preflight.Toolchain = .{};
+    var user: tools.BuildShell = .{ .path = "/bin", .vars = @splat(null) };
+    defer user.deinit(a);
+    try user.git.appendSlice(a, &.{
+        .{ .key = "core.hooksPath", .value = "/home/me/hooks" },
+        .{ .key = "Core.FSMonitor", .value = "true" },
+        .{ .key = "submodule.recurse", .value = "true" },
+        .{ .key = "safe.bareRepository", .value = "all" },
+        .{ .key = "core.autocrlf", .value = "input" },
+    });
+    var machine = try Machine.of(a, &user, &chain);
+    defer machine.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), machine.values.count());
+    try std.testing.expect(machine.values.contains("git core.autocrlf"));
+
+    user.git.items[0].value = "/home/me/other-hooks";
+    var changed = try Machine.of(a, &user, &chain);
+    defer changed.deinit(a);
+    try std.testing.expect(changed.changeSince(&machine) == null);
 }
 
 test "approval: the order of an adapter's variables changes neither the build key nor the build inputs" {

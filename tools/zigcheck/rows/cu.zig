@@ -12,11 +12,11 @@ pub const rows = [_]Row{
         .added_by = "cuda-stream-submit",
         .scope = &.{""},
         .owners = &.{
-            .{ .path = "src/backend/cuda_api.zig", .decl = "Driver" },
-            .{ .path = "src/backend/cuda.zig", .decl = "Submission" },
-            .{ .path = "src/backend/cuda.zig", .decl = "captureGraph" },
-            .{ .path = "src/backend/cuda.zig", .decl = "launchOne" },
-            .{ .path = "src/backend/cuda.zig", .decl = "FakeDriver.makeDevice" },
+            .{ .path = "packages/quicksilver-core/backend/cuda_api.zig", .decl = "Driver" },
+            .{ .path = "packages/quicksilver-core/backend/cuda.zig", .decl = "Submission" },
+            .{ .path = "packages/quicksilver-core/backend/cuda.zig", .decl = "captureGraph" },
+            .{ .path = "packages/quicksilver-core/backend/cuda.zig", .decl = "launchOne" },
+            .{ .path = "packages/quicksilver-core/backend/cuda.zig", .decl = "FakeDriver.makeDevice" },
         },
         .rule = .{ .names_only_in_owners = .{
             .names = &.{
@@ -25,6 +25,8 @@ pub const rows = [_]Row{
                 .{ .prefix = "cuMemset" },
                 .{ .prefix = "cuEventRecord" },
                 .{ .prefix = "cuStreamWait" },
+                .{ .prefix = "cuStreamBeginCapture" },
+                .{ .prefix = "cuStreamEndCapture" },
                 .{ .exact = "cuGraphLaunch" },
                 .{ .exact = "cuGraphUpload" },
                 .{ .exact = "launchOne" },
@@ -50,6 +52,8 @@ test "CU-1: only a Submission and graph capture put work on a CUDA stream (#2262
         "cu.cuMemsetD8Async(addr, 0, n, s.raw)",
         "cu.cuEventRecord(ev, s.raw)",
         "cu.cuStreamWaitEvent(s.raw, ev, 0)",
+        "cu.cuStreamBeginCapture_v2(s.raw, mode)",
+        "cu.cuStreamEndCapture(s.raw, &graph)",
         "cu.cuGraphLaunch(g, s.raw)",
         "cu.cuGraphUpload(g, s.raw)",
         "launchOne(cu, s.raw, item, failed)",
@@ -57,7 +61,7 @@ test "CU-1: only a Submission and graph capture put work on a CUDA stream (#2262
     inline for (planted) |call| {
         const bad = "fn copyH2D() void { _ = " ++ call ++ "; }\n";
         try th.expectCleanParse(a, bad);
-        for ([_][]const u8{ "src/backend/cuda.zig", "packages/quickstream/src/dma_queue.zig" }) |path| {
+        for ([_][]const u8{ "packages/quicksilver-core/backend/cuda.zig", "packages/quickstream/src/dma_queue.zig" }) |path| {
             var rep = try zc.checkSource(a, path, bad, &single, NO_ALLOW);
             defer rep.deinit(a);
             try std.testing.expect(th.hasFindingId(&rep, "CU-1"));
@@ -67,7 +71,7 @@ test "CU-1: only a Submission and graph capture put work on a CUDA stream (#2262
             "fn captureGraph() void { _ = " ++ call ++ "; }\n",
         }) |good| {
             try th.expectCleanParse(a, good);
-            var rep = try zc.checkSource(a, "src/backend/cuda.zig", good, &single, NO_ALLOW);
+            var rep = try zc.checkSource(a, "packages/quicksilver-core/backend/cuda.zig", good, &single, NO_ALLOW);
             defer rep.deinit(a);
             try std.testing.expect(!th.hasFindingId(&rep, "CU-1"));
         }

@@ -3794,7 +3794,7 @@ test "cleanSpdxRest terminates string-literal SPDX headers while failing closed 
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    // 1. Real codegen and test string-literal patterns from packages/groups/{fusion,nax_bf16,nax_int8}
+    // 1. Real codegen and test string-literal patterns from packages/quickgroup-{fusion,nax-bf16,nax-int8}
     try std.testing.expectEqualStrings("Apache-2.0", cleanSpdxRest(" Apache-2.0\\n\");"));
     try std.testing.expectEqualStrings("Apache-2.0", cleanSpdxRest(" Apache-2.0\\n\"));"));
     try std.testing.expectEqualStrings("Apache-2.0", cleanSpdxRest(" Apache-2.0\");"));

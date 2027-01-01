@@ -296,7 +296,7 @@ const BUILTIN_CONTRACTS = [_]BuiltinContract{
         .signature = "int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi_version)",
         .return_type = "int",
         .params = "QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi_version",
-        .doc = "Quicksilver dynamic GPU backend plugin entrypoint (include/quicksilver_backend.h, QS_BACKEND_ABI_VERSION = 8). Copies the backend VTable into the host-owned buffer and returns 0 on success.",
+        .doc = "Quicksilver dynamic GPU backend plugin entrypoint (packages/quicksilver-core/include/quicksilver_backend.h, QS_BACKEND_ABI_VERSION = 8). Copies the backend VTable into the host-owned buffer and returns 0 on success.",
     },
     .{
         .name = "qs_ext_init_backend",

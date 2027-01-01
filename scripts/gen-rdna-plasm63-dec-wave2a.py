@@ -7,14 +7,14 @@
 
 Every kernel included here beat today's Quicksilver decode kernel by >= 0.5% of a decode step in
 live Strix Halo A B B A timing and passed #204 0-ULP B=1 vs B=b bit-identity verification:
-  - `packages/groups/rdna_matmul/kernels/gfx1151/`:
+  - `packages/quickgroup-rdna-matmul/kernels/gfx1151/`:
     - `k_gemv_bf16.s`        (`gemv/gen_bf16.py`)
     - `k_gemv_q8_b4_k256.s`  (`gemv/gen_q8_b4_k256.py`)
     - `k_dec_q8hc_k8192.s`   (`gen_q8hc.py`)
     - `k_gemv_q4_0_b4_fast.s`(`gen_q4gemv.py`)
-  - `packages/groups/rdna_recurrent/kernels/gfx1151/`:
+  - `packages/quickgroup-rdna-recurrent/kernels/gfx1151/`:
     - `k_dec_hc_comb_norm.s` (`gen_dec.py`)
-  - `packages/groups/rdna_moe/kernels/gfx1151/`:
+  - `packages/quickgroup-rdna-moe/kernels/gfx1151/`:
     - `k_dec_router_dedup.s` (`dec_router_dedup.s`, hand-written upstream)
 
 Transformation applied deterministically from pinned `ROCm/plasm` `63fd4bb`:
@@ -97,32 +97,32 @@ def generate_all(plasm_dir: Path) -> dict[str, str]:
         tmp = Path(td)
 
         bf16_txt = subprocess.check_output([sys.executable, "-I", str(qwen4ctx / "gemv/gen_bf16.py")], text=True)
-        outputs["packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_bf16.s"] = normalize_gfx1151(bf16_txt)
+        outputs["packages/quickgroup-rdna-matmul/kernels/gfx1151/k_gemv_bf16.s"] = normalize_gfx1151(bf16_txt)
 
         q8k256_txt = subprocess.check_output(
             [sys.executable, "-I", str(qwen4ctx / "gemv/gen_q8_b4_k256.py")], text=True
         )
-        outputs["packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_q8_b4_k256.s"] = normalize_gfx1151(q8k256_txt)
+        outputs["packages/quickgroup-rdna-matmul/kernels/gfx1151/k_gemv_q8_b4_k256.s"] = normalize_gfx1151(q8k256_txt)
 
         q8hc_dir = tmp / "q8hc"
         q8hc_dir.mkdir()
         subprocess.check_call([sys.executable, "-I", str(qwen4ctx / "gen_q8hc.py"), str(q8hc_dir)], stdout=subprocess.DEVNULL)
-        outputs["packages/groups/rdna_matmul/kernels/gfx1151/k_dec_q8hc_k8192.s"] = compact_q8hc_vgprs(
+        outputs["packages/quickgroup-rdna-matmul/kernels/gfx1151/k_dec_q8hc_k8192.s"] = compact_q8hc_vgprs(
             normalize_gfx1151((q8hc_dir / "dec_q8hc_k8192.s").read_text())
         )
 
         q4_out = tmp / "k_gemv_q4_0_b4_fast.s"
         subprocess.check_call([sys.executable, "-I", str(qwen4ctx / "gen_q4gemv.py"), str(q4_out)], stdout=subprocess.DEVNULL)
-        outputs["packages/groups/rdna_matmul/kernels/gfx1151/k_gemv_q4_0_b4_fast.s"] = normalize_gfx1151(q4_out.read_text())
+        outputs["packages/quickgroup-rdna-matmul/kernels/gfx1151/k_gemv_q4_0_b4_fast.s"] = normalize_gfx1151(q4_out.read_text())
 
         dec_dir = tmp / "dec"
         dec_dir.mkdir()
         subprocess.check_call([sys.executable, "-I", str(qwen4ctx / "gen_dec.py"), str(dec_dir)], stdout=subprocess.DEVNULL)
-        outputs["packages/groups/rdna_recurrent/kernels/gfx1151/k_dec_hc_comb_norm.s"] = normalize_gfx1151(
+        outputs["packages/quickgroup-rdna-recurrent/kernels/gfx1151/k_dec_hc_comb_norm.s"] = normalize_gfx1151(
             (dec_dir / "dec_hc_comb_norm.s").read_text()
         )
 
-        outputs["packages/groups/rdna_moe/kernels/gfx1151/k_dec_router_dedup.s"] = normalize_gfx1151(
+        outputs["packages/quickgroup-rdna-moe/kernels/gfx1151/k_dec_router_dedup.s"] = normalize_gfx1151(
             (qwen4ctx / "dec_router_dedup.s").read_text()
         )
 
