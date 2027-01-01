@@ -159,6 +159,14 @@ def run_tool(problem, cmd, check=True, **options):
         raise SystemExit(f'install-qpk.sh: {problem}: cannot start {name} ({exc.strerror or exc})') from None
     if check and res.returncode != 0:
         how = f'exited with {res.returncode}' if res.returncode > 0 else f'was stopped by signal {-res.returncode}'
+        # Its last line usually says why, for example that the loader did not find a library.
+        for output in (err, out):
+            if isinstance(output, str):
+                output = output.encode()
+            said = [line for line in map(one_line, (output or b'').splitlines()) if line]
+            if said:
+                how += ': ' + said[-1]
+                break
         raise SystemExit(f'install-qpk.sh: {problem}: {name} {how}')
     return res
 
@@ -1230,8 +1238,11 @@ with stage_dir() as tmp:
         require_native(binaries/tool)
         if target == 'darwin-arm64':
             require_macos(binaries/tool)
+    does_not_run = 'does not run on this machine'
+    if target.startswith('linux-') and not args.from_source:
+        does_not_run += ' (the Linux archives need glibc)'
     for tool in tools:
-        result = run_tool(f'the new {tool} does not run on this machine', [binaries/tool,'--version'],
+        result = run_tool(f'the new {tool} {does_not_run}', [binaries/tool,'--version'],
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
         expected = version if tool == 'qpk' else proof['quickdevice']
         if result.split()[:2] != [tool, expected]:
