@@ -462,6 +462,13 @@ expect_refused "L08" "qpk lock: 'github:owner/repo' is the address of a package,
 test ! -e quickpack.lock || note_fail "L08" "quickpack.lock written"
 cmp -s before.yaml quickpack.yaml || note_fail "L08" "quickpack.yaml mutated"
 
+# N07 (#2090): two short names of one package are one package given twice, not two packages with one name.
+expect_refused "N07" "qpk install: 'qsrv' and 'qslv' name the same package, 'quickserve'; give it once" \
+    "$qpk" install qsrv qslv --endpoint cpu || true
+! grep -Fq "two packages want the same name" "$work/out.log" || note_fail "N07" "the row of two packages answered one package"
+test ! -e quickpack.lock || note_fail "N07" "quickpack.lock written"
+cmp -s before.yaml quickpack.yaml || note_fail "N07" "quickpack.yaml mutated"
+
 # C07 (#823): removed `qpk recipe` command and `--recipe` flag fail closed pointing to qsrv
 expect_refused "C07-recipe-cmd" "qsrv" "$qpk" recipe apply r1.yaml --endpoint cpu || true
 test ! -e quickpack.lock || note_fail "C07-recipe-cmd" "quickpack.lock written"

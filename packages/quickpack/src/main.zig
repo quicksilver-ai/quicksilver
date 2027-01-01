@@ -1055,7 +1055,7 @@ fn runInstallWithGen(
     defer registry_names.deinit(allocator);
     try registry_names.appendSlice(allocator, opts.registry_names);
     if (inline_specs.items.len > 0) {
-        var names: std.StringHashMapUnmanaged(void) = .empty;
+        var names: std.StringHashMapUnmanaged(package_arg.Spec) = .empty;
         defer names.deinit(allocator);
         for (inline_specs.items) |spec| {
             if (spec.requiresZig()) needs_zig_preflight = true;
@@ -1069,7 +1069,24 @@ fn runInstallWithGen(
                 _ = manifest_edit.startFromDeclaredKind(m, &dep);
                 try applyDeclaredKind(ctx, gen, m, &dep, opts);
             }
-            if ((try names.getOrPut(allocator, dep.name)).found_existing) return error.DuplicateDependency;
+            const slot = try names.getOrPut(allocator, dep.name);
+            if (slot.found_existing) {
+                const first = slot.value_ptr.*;
+                const first_arg = if (first.short) |entry| entry.short_name else first.text;
+                const arg = if (spec.short) |entry| entry.short_name else spec.text;
+                if ((first.short != null and spec.short != null) or std.mem.eql(u8, first.text, spec.text)) {
+                    std.debug.print("qpk install: '{s}' and '{s}' name the same package, '{s}'; give it once\n", .{ first_arg, arg, dep.name });
+                    return error.InvalidArgs;
+                }
+                std.debug.print("qpk install: '{s}' and '{s}' both want the name '{s}'; install one of them with {f}\n", .{
+                    first_arg,
+                    arg,
+                    dep.name,
+                    process_scope.here(&.{.{ .id = .add, .args = &.{ "<spec>", "--name", "<other-name>" } }}),
+                });
+                return error.DuplicateDependency;
+            }
+            slot.value_ptr.* = spec;
             try filter_names.append(allocator, dep.name);
             if (spec.from_registry) try registry_names.append(allocator, dep.name);
             if (request != null and request.?.name.len == 0) {
