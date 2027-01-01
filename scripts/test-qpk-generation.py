@@ -1559,6 +1559,41 @@ def publish_needs_the_locked_files(p: Project) -> None:
     assert r.returncode != 0 and "may not set 'PATH'" in r.stderr, f"a refused setting: {r.stderr.strip()[-400:]}"
 
 
+def publish_needs_the_installed_shim(p: Project) -> None:
+    depend_on_commit(p, p.package("dep"))
+    p.deps["libs"]["dep"] += "    adapter: adapter.yaml\n"
+    p.write()
+    (p.dir / "adapter.yaml").write_text("adapter:\n  kind: overlay\n  shim: shim.c\n")
+    shim = p.dir / "shim.c"
+    shim.write_text("int first;\n")
+    p.ok("install")
+    p.ok("notices", "--write")
+    p.ok("citations", "--write")
+    (p.dir / ".gitignore").write_text(".quickpack/\n.qpk-history/\n")
+    git(p.dir, "init", "-q", "-b", "main")
+    git(p.dir, "add", "-A")
+    git(p.dir, "commit", "-qm", "first")
+
+    # The commit counts, not the file in the folder.
+    shim.write_text("int second;\n")
+    r = p.run("publish", "--check")
+    assert r.returncode == 0, f"publish refuses a commit that matches its lock: {messages(r)}"
+    git(p.dir, "commit", "-qam", "another shim")
+    shim.write_text("int first;\n")
+    r = p.run("publish", "--check")
+    assert r.returncode != 0, "publish takes a commit with another shim than the installed one"
+    assert "qpk publish: the adapter shim 'shim.c' of 'dep' changed" in r.stderr, messages(r)
+    assert "commit the shim and quickpack.lock" in r.stderr, messages(r)
+
+    shim.write_text("int second;\n")
+    p.ok("install")
+    p.ok("notices", "--write")
+    p.ok("citations", "--write")
+    git(p.dir, "commit", "-qam", "the lock of the new shim")
+    r = p.run("publish", "--check")
+    assert r.returncode == 0, f"publish refuses the new shim after an install: {messages(r)}"
+
+
 CASES = (
     update_keeps_builds,
     named_update_keeps_builds,
@@ -1636,6 +1671,7 @@ CASES = (
     weight_that_fits_no_model,
     table_of_two_weight_packs,
     publish_needs_the_locked_files,
+    publish_needs_the_installed_shim,
 )
 
 
