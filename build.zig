@@ -2150,6 +2150,7 @@ fn addAotHookNegChecks(
             .optimize = v.optimize,
             .@"precompile-metal" = v.precompile,
         }).module("quicksilver");
+        // Zig shares this module with everyone in this build who asks for the core with the same options. Today nobody else does.
         if (v.catalog) core_build.setKernelCatalog(qs_mod, bad_aot_hook);
         const obj = b.addObject(.{
             .name = b.fmt("core-catalog-{s}", .{v.name}),
