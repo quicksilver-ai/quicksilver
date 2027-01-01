@@ -847,10 +847,23 @@ fn cmdUpdate(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
 }
 
 fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
-    const arg = parsed.positional(0).?;
     const is_update = parsed.has("--update");
     var publishers = try CliPublishers.init(ctx, parsed);
     defer publishers.deinit(ctx.gpa);
+    const arg = parsed.positional(0) orelse {
+        if (is_update) {
+            std.debug.print("qpk approve: --update needs the name of a dependency\n", .{});
+            return error.InvalidArgs;
+        }
+        return runInstall(ctx, .{
+            .mode = .install,
+            .explicit_ep = parsed.get("--endpoint"),
+            .explicit_dev = parsed.get("--device"),
+            .publishers = &publishers.known,
+            .allow_tty_trust_prompt = true,
+            .request = .{ .name = "", .include_transitive = true },
+        });
+    };
     if (is_update) {
         if (!manifest.isSafeName(arg)) {
             std.debug.print("qpk approve: invalid dependency name '{s}'\n", .{arg});
@@ -1194,8 +1207,17 @@ fn runInstallWithGen(
     }
     var approval_remedy_owned: ?[]u8 = null;
     defer if (approval_remedy_owned) |r| allocator.free(r);
-    if (mode == .update and filter_names.items.len == 1) {
-        approval_remedy_owned = try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(&.{ .{ .id = .approve, .args = &.{ "--update", filter_names.items[0] } }, .{ .id = .update, .args = &.{filter_names.items[0]} } }).bare()});
+    if (mode == .update and filter_names.items.len > 0) {
+        const words = try allocator.alloc([2][]const u8, filter_names.items.len);
+        defer allocator.free(words);
+        const steps = try allocator.alloc(command_text.Command, words.len + 1);
+        defer allocator.free(steps);
+        for (filter_names.items, words, steps[0..words.len]) |name, *word, *step| {
+            word.* = .{ "--update", name };
+            step.* = .{ .id = .approve, .args = word };
+        }
+        steps[words.len] = .{ .id = .update, .args = filter_names.items };
+        approval_remedy_owned = try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(steps).bare()});
     } else if (opts.source_spec) |sspec| {
         approval_remedy_owned = try std.fmt.allocPrint(allocator, "{f}", .{process_scope.here(&.{ .{ .id = .approve, .args = &.{sspec} }, .{ .id = .install, .args = &.{sspec} } }).bare()});
     } else if (inline_specs.items.len == 1 and opts.positionals.len == 1) {
@@ -1233,7 +1255,6 @@ fn runInstallWithGen(
             .explicit_allow_builds = allow_builds or (locked_mode and effective_run_builds),
             .prompt_approval = mode_allows_builds and (request == null) and effective_run_builds and resolved_weight == null,
             .approval_remedy = approval_remedy_owned,
-            .approval_remedy_update = mode == .update,
             .request = if (request) |*r| r else null,
             .install_weight = if (resolved_weight) |*rw| rw.asSelected() else null,
             .preserve_section_build_mode = resolved_weight != null,
@@ -1285,7 +1306,10 @@ fn runInstallWithGen(
         return;
     }
     if (request != null) {
-        std.debug.print("qpk: approved {s}. No builds executed or packages activated.\n", .{request.?.name});
+        const name = request.?.name;
+        if (request.?.recordedSlice().len == 0) {
+            std.debug.print("qpk: no package here has a build that needs an approval\n", .{});
+        } else std.debug.print("qpk: approved {s}. No builds executed or packages activated.\n", .{if (name.len > 0) name else "the builds above"});
         return;
     }
     if (mode == .lock) {
@@ -5478,7 +5502,7 @@ fn enterGlobalProjectIfRequested(
 
     // Auto-init `$QUICKPACK_HOME/global/quickpack.yaml` when approving an inline spec or a known
     // first-party short name. `add` and `install` do it in `startUserPackages`.
-    const auto_init = parsed.spec.id == .approve and package_arg.resolve(null, parsed.positional(0).?) == .spec;
+    const auto_init = if (parsed.positional(0)) |arg| parsed.spec.id == .approve and package_arg.resolve(null, arg) == .spec else false;
     const gdir = try global_store.ensureGlobalProjectDir(gpa, ctx.cli_env.homeEnv(), auto_init);
     errdefer gpa.free(gdir);
 
