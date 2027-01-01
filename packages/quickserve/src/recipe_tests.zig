@@ -594,7 +594,7 @@ test "S4 T7 & T8: forced recipe enforces attested nax, TTY skips menu on plain m
     }
 
     // T8b: TTY with a plain match takes the deepest plain match directly without prompting,
-    // and formatStartupLine names the matched recipe plus --recipe and `qsrv recipe`.
+    // and formatStartupLine names the matched recipe plus --recipe <name> and `qsrv recipe show`.
     {
         var r = std.Io.Reader.fixed("");
         var aw: std.Io.Writer.Allocating = .init(gpa);
@@ -614,8 +614,8 @@ test "S4 T7 & T8: forced recipe enforces attested nax, TTY skips menu on plain m
         defer line.deinit();
         try qs.recipes.formatStartupLine(gpa, &line.writer, &res);
         try std.testing.expect(std.mem.indexOf(u8, line.written(), "metal/apple10") != null);
-        try std.testing.expect(std.mem.indexOf(u8, line.written(), "--recipe") != null);
-        try std.testing.expect(std.mem.indexOf(u8, line.written(), "`qsrv recipe`") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line.written(), "--recipe <name>") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line.written(), "`qsrv recipe show`") != null);
         try std.testing.expect(std.mem.indexOf(u8, line.written(), "--variant long-context") != null);
     }
 

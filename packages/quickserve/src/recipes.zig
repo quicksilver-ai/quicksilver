@@ -1636,9 +1636,9 @@ pub fn formatStartupLine(
     const detail_str: []const u8 = if (resolved.chain.len == 0)
         "chain=none"
     else if (from_project)
-        "source=project; change with --recipe or `qsrv recipe`"
+        "source=project; change with --recipe <name> (see `qsrv recipe show`)"
     else
-        "source=package; change with --recipe or `qsrv recipe`";
+        "source=package; change with --recipe <name> (see `qsrv recipe show`)";
 
     try qterm.formatStatusLine(writer, .{
         .tool = "qsrv",
