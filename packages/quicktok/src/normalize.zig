@@ -33,6 +33,26 @@ pub const NormalizeError = error{
     OutOfMemory,
 };
 
+pub const NormalizeOptions = struct {
+    /// When `true`, accept OpenAI `{"type":"image_url","image_url":{"url":"..."}}` and
+    /// `{"type":"image","url"|"image":"..."}` content parts, preserve multimodal `content`
+    /// arrays as `{"type":"text","text":...}` / `{"type":"image"}` for VLM templates, and
+    /// return the extracted image URIs in message order.
+    allow_images: bool = false,
+};
+
+pub const NormalizedChatRequest = struct {
+    json: []u8,
+    image_urls: [][]u8 = &.{},
+
+    pub fn deinit(self: *NormalizedChatRequest, allocator: Allocator) void {
+        allocator.free(self.json);
+        for (self.image_urls) |u| allocator.free(u);
+        if (self.image_urls.len > 0) allocator.free(self.image_urls);
+        self.* = undefined;
+    }
+};
+
 /// Maximum JSON container (`{}` / `[]`) nesting depth accepted across `quicktok` and
 /// `quickserve` (#1616). Owned by `qsyaml.json` (`JSON-1`, #1708).
 pub const MAX_JSON_NESTING_DEPTH: usize = qsyaml.json.MAX_NESTING_DEPTH;
@@ -153,7 +173,12 @@ fn normalizeToolCalls(aa: Allocator, arr: []const std.json.Value) NormalizeError
     return .{ .array = out_calls };
 }
 
-fn normalizeMessage(aa: Allocator, item: std.json.Value) NormalizeError!std.json.Value {
+fn normalizeMessage(
+    aa: Allocator,
+    item: std.json.Value,
+    options: NormalizeOptions,
+    image_urls: *std.ArrayList([]const u8),
+) NormalizeError!std.json.Value {
     if (item != .object) {
         diag.set("every element of 'messages' must be an object");
         return error.InvalidArg;
@@ -184,7 +209,13 @@ fn normalizeMessage(aa: Allocator, item: std.json.Value) NormalizeError!std.json
             switch (v) {
                 .string, .null => try copy.put(aa, k, v),
                 .array => |parts| {
-                    var joined: std.ArrayList(u8) = .empty;
+                    const NormPart = union(enum) {
+                        text: []const u8,
+                        image: void,
+                    };
+                    var norm_parts: std.ArrayList(NormPart) = .empty;
+                    try norm_parts.ensureTotalCapacity(aa, parts.items.len);
+                    var has_image = false;
                     for (parts.items) |part| {
                         if (part != .object) {
                             diag.set("message 'content' array parts must be objects");
@@ -198,21 +229,88 @@ fn normalizeMessage(aa: Allocator, item: std.json.Value) NormalizeError!std.json
                             diag.set("message content part must have a string 'type'");
                             return error.InvalidArg;
                         }
-                        if (!std.mem.eql(u8, ptype_val.string, "text")) {
+                        if (std.mem.eql(u8, ptype_val.string, "text")) {
+                            const text_val = part.object.get("text") orelse {
+                                diag.set("text content part must have a string 'text'");
+                                return error.InvalidArg;
+                            };
+                            if (text_val != .string) {
+                                diag.set("text content part must have a string 'text'");
+                                return error.InvalidArg;
+                            }
+                            norm_parts.appendAssumeCapacity(.{ .text = text_val.string });
+                        } else if (std.mem.eql(u8, ptype_val.string, "image_url")) {
+                            if (!options.allow_images) {
+                                diag.setFmt("only text content parts are supported (got '{s}')", .{ptype_val.string});
+                                return error.UnsupportedContentPart;
+                            }
+                            const img_obj = part.object.get("image_url") orelse {
+                                diag.set("image_url content part must have an 'image_url' object");
+                                return error.InvalidArg;
+                            };
+                            if (img_obj != .object) {
+                                diag.set("image_url content part 'image_url' must be an object");
+                                return error.InvalidArg;
+                            }
+                            const url_val = img_obj.object.get("url") orelse {
+                                diag.set("image_url content part must have a non-empty string 'url'");
+                                return error.InvalidArg;
+                            };
+                            if (url_val != .string or url_val.string.len == 0) {
+                                diag.set("image_url content part must have a non-empty string 'url'");
+                                return error.InvalidArg;
+                            }
+                            try image_urls.append(aa, url_val.string);
+                            norm_parts.appendAssumeCapacity(.image);
+                            has_image = true;
+                        } else if (std.mem.eql(u8, ptype_val.string, "image")) {
+                            if (!options.allow_images) {
+                                diag.setFmt("only text content parts are supported (got '{s}')", .{ptype_val.string});
+                                return error.UnsupportedContentPart;
+                            }
+                            const url_val = part.object.get("url") orelse part.object.get("image") orelse {
+                                diag.set("image content part must have a non-empty string 'url' or 'image'");
+                                return error.InvalidArg;
+                            };
+                            if (url_val != .string or url_val.string.len == 0) {
+                                diag.set("image content part must have a non-empty string 'url' or 'image'");
+                                return error.InvalidArg;
+                            }
+                            try image_urls.append(aa, url_val.string);
+                            norm_parts.appendAssumeCapacity(.image);
+                            has_image = true;
+                        } else {
                             diag.setFmt("only text content parts are supported (got '{s}')", .{ptype_val.string});
                             return error.UnsupportedContentPart;
                         }
-                        const text_val = part.object.get("text") orelse {
-                            diag.set("text content part must have a string 'text'");
-                            return error.InvalidArg;
-                        };
-                        if (text_val != .string) {
-                            diag.set("text content part must have a string 'text'");
-                            return error.InvalidArg;
-                        }
-                        try joined.appendSlice(aa, text_val.string);
                     }
-                    try copy.put(aa, k, .{ .string = joined.items });
+                    if (!has_image) {
+                        var joined: std.ArrayList(u8) = .empty;
+                        for (norm_parts.items) |np| {
+                            switch (np) {
+                                .text => |t| try joined.appendSlice(aa, t),
+                                .image => unreachable,
+                            }
+                        }
+                        try copy.put(aa, k, .{ .string = joined.items });
+                    } else {
+                        var out_parts = std.json.Array.init(aa);
+                        try out_parts.ensureTotalCapacity(norm_parts.items.len);
+                        for (norm_parts.items) |np| {
+                            var pobj: std.json.ObjectMap = .empty;
+                            switch (np) {
+                                .text => |t| {
+                                    try pobj.put(aa, "type", .{ .string = "text" });
+                                    try pobj.put(aa, "text", .{ .string = t });
+                                },
+                                .image => {
+                                    try pobj.put(aa, "type", .{ .string = "image" });
+                                },
+                            }
+                            out_parts.appendAssumeCapacity(.{ .object = pobj });
+                        }
+                        try copy.put(aa, k, .{ .array = out_parts });
+                    }
                 },
                 else => {
                     diag.set("message 'content' must be a string, null, or array of text parts");
@@ -357,6 +455,15 @@ pub fn resolveForcedTool(choice: ToolChoice, tools_val: ?std.json.Value) Normali
 }
 
 pub fn normalizeChatRequestAlloc(allocator: Allocator, raw_json: []const u8) NormalizeError![]u8 {
+    const res = try normalizeChatRequestWithOptionsAlloc(allocator, raw_json, .{});
+    return res.json;
+}
+
+pub fn normalizeChatRequestWithOptionsAlloc(
+    allocator: Allocator,
+    raw_json: []const u8,
+    options: NormalizeOptions,
+) NormalizeError!NormalizedChatRequest {
     diag.clear();
     if (!std.unicode.utf8ValidateSlice(raw_json)) {
         diag.set("request JSON is not valid UTF-8");
@@ -415,10 +522,11 @@ pub fn normalizeChatRequestAlloc(allocator: Allocator, raw_json: []const u8) Nor
         return error.InvalidArg;
     }
 
+    var image_urls_aa: std.ArrayList([]const u8) = .empty;
     var norm_msgs = std.json.Array.init(aa);
     try norm_msgs.ensureTotalCapacity(msgs_val.array.items.len + 1);
     for (msgs_val.array.items) |m| {
-        norm_msgs.appendAssumeCapacity(try normalizeMessage(aa, m));
+        norm_msgs.appendAssumeCapacity(try normalizeMessage(aa, m, options, &image_urls_aa));
     }
 
     if (forced_tool) |ft| {
@@ -431,10 +539,16 @@ pub fn normalizeChatRequestAlloc(allocator: Allocator, raw_json: []const u8) Nor
                 false;
         if (first_is_system) {
             var sys_obj = &norm_msgs.items[0].object;
-            if (sys_obj.get("content")) |cv| {
-                if (cv == .string and cv.string.len > 0) {
+            if (sys_obj.getPtr("content")) |cv| {
+                if (cv.* == .string and cv.string.len > 0) {
                     const merged = try std.mem.concat(aa, u8, &.{ cv.string, "\n\n", instr });
                     try sys_obj.put(aa, "content", .{ .string = merged });
+                } else if (cv.* == .array) {
+                    var tp: std.json.ObjectMap = .empty;
+                    try tp.put(aa, "type", .{ .string = "text" });
+                    const suffixed = try std.mem.concat(aa, u8, &.{ "\n\n", instr });
+                    try tp.put(aa, "text", .{ .string = suffixed });
+                    try cv.array.append(.{ .object = tp });
                 } else {
                     try sys_obj.put(aa, "content", .{ .string = instr });
                 }
@@ -488,7 +602,23 @@ pub fn normalizeChatRequestAlloc(allocator: Allocator, raw_json: []const u8) Nor
         }
     }
 
-    return std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = out }, .{});
+    const out_json = try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = out }, .{});
+    errdefer allocator.free(out_json);
+
+    if (image_urls_aa.items.len == 0) {
+        return .{ .json = out_json, .image_urls = &.{} };
+    }
+    const out_urls = try allocator.alloc([]u8, image_urls_aa.items.len);
+    var duped: usize = 0;
+    errdefer {
+        for (out_urls[0..duped]) |u| allocator.free(u);
+        allocator.free(out_urls);
+    }
+    for (image_urls_aa.items, 0..) |u, idx| {
+        out_urls[idx] = try allocator.dupe(u8, u);
+        duped = idx + 1;
+    }
+    return .{ .json = out_json, .image_urls = out_urls };
 }
 
 /// Changes a normalized request to what the template `tpl` can read, as mlx-serve does. `aa` keeps what is added.
@@ -559,6 +689,25 @@ test "error-path: fitTemplate, fitThinking" {
             var bare = (try std.json.parseFromSliceLeaky(std.json.Value, aa, "{\"enable_thinking\":false}", .{})).object;
             try fitThinking(aa, &bare, "");
             try std.testing.expectEqualStrings("no_think", bare.get("chat_template_kwargs").?.object.get("reasoning_effort").?.string);
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: normalizeChatRequestWithOptionsAlloc" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator) !void {
+            var res = try normalizeChatRequestWithOptionsAlloc(
+                a,
+                \\{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}},{"type":"text","text":"describe"}]}]}
+            ,
+                .{ .allow_images = true },
+            );
+            defer res.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), res.image_urls.len);
+            try std.testing.expectEqualStrings("data:image/png;base64,AA==", res.image_urls[0]);
+            try std.testing.expect(std.mem.indexOf(u8, res.json, "\"type\":\"image\"") != null);
         }
     }.body, .{});
     try std.testing.expect(runs >= 2);

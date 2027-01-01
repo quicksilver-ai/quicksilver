@@ -16,6 +16,7 @@ const stream_bridge = @import("stream_bridge.zig");
 const tokenizer = @import("tokenizer.zig");
 const reasoning = @import("reasoning.zig");
 const diag = @import("diag.zig");
+const media_mod = @import("media.zig");
 const openai = @import("openai.zig");
 
 const Allocator = std.mem.Allocator;
@@ -672,6 +673,7 @@ pub const PreparedChat = struct {
     chat_req: ChatRequest,
     created: i64,
     prompt_tokens: []const u32,
+    media: []const qe.Media = &.{},
     /// How many of them the next turn repeats, for `CacheHint.history_len`. 0 if unknown, or if the
     /// engine has no prefix cache.
     history_len: u32,
@@ -680,6 +682,16 @@ pub const PreparedChat = struct {
     template_ms: f64 = 0.0,
     tok_ms: f64 = 0.0,
 };
+
+fn tokLookupForMedia(ctx: *const anyopaque, text: []const u8) ?u32 {
+    const tok: *const tokenizer.Tokenizer = @ptrCast(@alignCast(ctx));
+    return tok.tokenToId(text);
+}
+
+fn hostMediaRowsForMedia(ctx: *const anyopaque, m: *const qe.Media) u32 {
+    const host: *const engine_host.EngineHost = @ptrCast(@alignCast(ctx));
+    return host.mediaRows(m);
+}
 
 pub const PrepareChatResult = union(enum) {
     ok: PreparedChat,
@@ -728,8 +740,10 @@ pub fn prepareChatWithClock(
     const created: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
 
     // Single-owner D10 normalization + Origin-preserving Jinja2 template render (#1617).
+    // Accept multimodal image parts only when the loaded engine declares `Caps.images`.
     const rendered_chat = chat_template.renderSpansAlloc(arena, body, created, chat_req.has_tools, .{
         .find_generation_prompt = host.info.caps.prefix_cache,
+        .allow_images = host.info.caps.images,
     }) catch |err| {
         const detail = (chat_template.lastErrorAlloc(arena) catch null);
         return .{ .err = switch (err) {
@@ -770,7 +784,7 @@ pub fn prepareChatWithClock(
 
     // Encode rendered chat prompt with explicit D5/D6 policy + Origin enforcement (#1617):
     // control tokens are recognized ONLY in `.template`-origin spans; untrusted input encodes as plain text.
-    const prompt_tokens = tok.encodeChatAlloc(arena, &rendered_chat) catch |err| {
+    var prompt_tokens = tok.encodeChatAlloc(arena, &rendered_chat) catch |err| {
         return .{ .err = switch (err) {
             error.OutOfMemory => .{
                 .status = .internal_server_error,
@@ -791,7 +805,7 @@ pub fn prepareChatWithClock(
             },
         } };
     };
-    const history_len = tok.historyLen(arena, &rendered_chat, prompt_tokens) catch {
+    var history_len = tok.historyLen(arena, &rendered_chat, prompt_tokens) catch {
         return .{ .err = .{
             .status = .internal_server_error,
             .message = "out of memory encoding chat prompt",
@@ -799,6 +813,154 @@ pub fn prepareChatWithClock(
         } };
     };
     const t_after_tok = clock.nowNs(io);
+
+    var media_items: []const qe.Media = &.{};
+    const image_urls = rendered_chat.imageUrls();
+    if (image_urls.len > 0) {
+        if (!host.info.caps.images or !host.hasMediaRows()) {
+            return .{ .err = .{
+                .status = .bad_request,
+                .message = "loaded engine does not support image inputs (missing Caps.images or media_rows hook)",
+                .err_type = "invalid_request_error",
+                .param = "messages",
+                .code = "unsupported_capability",
+            } };
+        }
+        if (image_urls.len > media_mod.MAX_IMAGES_PER_REQUEST) {
+            return .{ .err = .{
+                .status = .bad_request,
+                .message = "too many images in request (maximum 8 images per request)",
+                .err_type = "invalid_request_error",
+                .param = "messages",
+                .code = "image_too_large",
+            } };
+        }
+
+        const placeholder_id = media_mod.findImagePlaceholderToken(
+            prompt_tokens,
+            image_urls.len,
+            tok,
+            tokLookupForMedia,
+        ) catch |err| {
+            return .{ .err = switch (err) {
+                error.MissingImagePlaceholder => .{
+                    .status = .bad_request,
+                    .message = "chat template did not emit an image placeholder token supported by this tokenizer",
+                    .err_type = "invalid_request_error",
+                    .param = "messages",
+                    .code = "unsupported_capability",
+                },
+                else => .{
+                    .status = .bad_request,
+                    .message = "chat template image placeholder count does not match the number of images in 'messages'",
+                    .err_type = "invalid_request_error",
+                    .param = "messages",
+                },
+            } };
+        };
+
+        const decoded_media = arena.alloc(qe.Media, image_urls.len) catch {
+            return .{ .err = .{
+                .status = .internal_server_error,
+                .message = "out of memory preparing request media",
+                .err_type = "server_error",
+            } };
+        };
+
+        for (image_urls, 0..) |uri, idx| {
+            var mdiag: media_mod.Diagnostic = .{};
+            const img = media_mod.decodeDataUriImageAlloc(arena, uri, &mdiag) catch |err| {
+                const msg = if (mdiag.len > 0)
+                    (arena.dupe(u8, mdiag.message()) catch "invalid image payload")
+                else
+                    "invalid image payload";
+                return .{ .err = switch (err) {
+                    error.OutOfMemory => .{
+                        .status = .internal_server_error,
+                        .message = "out of memory decoding image",
+                        .err_type = "server_error",
+                    },
+                    error.UnsupportedImageUri => .{
+                        .status = .bad_request,
+                        .message = msg,
+                        .err_type = "invalid_request_error",
+                        .param = "messages",
+                        .code = "unsupported_image_uri",
+                    },
+                    error.UnsupportedImageFormat => .{
+                        .status = .bad_request,
+                        .message = msg,
+                        .err_type = "invalid_request_error",
+                        .param = "messages",
+                        .code = "unsupported_image_format",
+                    },
+                    error.ImageTooLarge => .{
+                        .status = .bad_request,
+                        .message = msg,
+                        .err_type = "invalid_request_error",
+                        .param = "messages",
+                        .code = "image_too_large",
+                    },
+                    error.InvalidImageData => .{
+                        .status = .bad_request,
+                        .message = msg,
+                        .err_type = "invalid_request_error",
+                        .param = "messages",
+                        .code = "invalid_image",
+                    },
+                } };
+            };
+            decoded_media[idx] = .{
+                .kind = .image,
+                .at = 0,
+                .width = img.width,
+                .height = img.height,
+                .data = qe.span(u8, img.rgb),
+                .hash = img.hash64,
+            };
+        }
+
+        prompt_tokens = media_mod.expandImagePlaceholdersAlloc(
+            arena,
+            prompt_tokens,
+            placeholder_id,
+            decoded_media,
+            host,
+            hostMediaRowsForMedia,
+        ) catch |err| {
+            return .{ .err = switch (err) {
+                error.OutOfMemory => .{
+                    .status = .internal_server_error,
+                    .message = "out of memory expanding image placeholders",
+                    .err_type = "server_error",
+                },
+                error.PromptTooLong => .{
+                    .status = .bad_request,
+                    .message = "expanded image prompt exceeds maximum token length",
+                    .err_type = "invalid_request_error",
+                    .param = "messages",
+                    .code = "context_length_exceeded",
+                },
+                error.InvalidMediaRows => .{
+                    .status = .bad_request,
+                    .message = "loaded engine refused image dimensions (media_rows returned 0)",
+                    .err_type = "invalid_request_error",
+                    .param = "messages",
+                    .code = "invalid_image",
+                },
+                error.MissingImagePlaceholder, error.PlaceholderCountMismatch => .{
+                    .status = .bad_request,
+                    .message = "chat template image placeholder count does not match the number of images in 'messages'",
+                    .err_type = "invalid_request_error",
+                    .param = "messages",
+                },
+            } };
+        };
+        media_items = decoded_media;
+        // Multimodal requests never read or fill the prefix cache in v1 (prevents 64-bit
+        // hash collision or same-sized-image prefix bleed across users).
+        history_len = 0;
+    }
 
     if (prompt_tokens.len == 0) {
         return .{ .err = .{
@@ -828,6 +990,7 @@ pub fn prepareChatWithClock(
         .chat_req = chat_req,
         .created = created,
         .prompt_tokens = prompt_tokens,
+        .media = media_items,
         .history_len = history_len,
         .max_tokens = max_tokens,
         .parse_ms = diag.elapsedMsNs(t0, t_after_parse),
@@ -999,7 +1162,11 @@ pub fn handleChatCompletions(
         .template_ms = prepared.template_ms,
         .tok_ms = prepared.tok_ms,
     };
-    var gen = switch (openai.ActiveGeneration.startWithToolGate(
+    const req_cache: qe.CacheHint = if (prepared.media.len > 0)
+        .{ .history_len = 0, .keep = false, .cold = true }
+    else
+        .{ .history_len = prepared.history_len };
+    var gen = switch (openai.ActiveGeneration.startWithToolGateAndMedia(
         io,
         gpa,
         arena,
@@ -1009,8 +1176,9 @@ pub fn handleChatCompletions(
         max_tokens,
         chat_req.sampling,
         req_logprobs,
-        .{ .history_len = prepared.history_len },
+        req_cache,
         tool_gate_ptr,
+        prepared.media,
         req_diag,
     )) {
         .ok => |g| g,

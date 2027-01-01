@@ -154,14 +154,27 @@ fn ensureUpstreamLogSilenced(io: std.Io) void {
     }
 }
 
+pub const NormalizeOptions = normalize.NormalizeOptions;
+pub const NormalizedChatRequest = normalize.NormalizedChatRequest;
+
 /// Normalize an OpenAI `/v1/chat/completions` JSON request body into canonical
 /// template input JSON (D10 single-owner normalizer).
 pub fn normalizeChatRequestAlloc(
     allocator: Allocator,
     raw_req_json: []const u8,
 ) (Error || Allocator.Error)![]u8 {
+    const res = try normalizeChatRequestWithOptionsAlloc(allocator, raw_req_json, .{});
+    return res.json;
+}
+
+/// Normalize an OpenAI `/v1/chat/completions` JSON request body with options (e.g. `allow_images`).
+pub fn normalizeChatRequestWithOptionsAlloc(
+    allocator: Allocator,
+    raw_req_json: []const u8,
+    options: NormalizeOptions,
+) (Error || Allocator.Error)!NormalizedChatRequest {
     diag.clear();
-    return normalize.normalizeChatRequestAlloc(allocator, raw_req_json) catch |err| switch (err) {
+    return normalize.normalizeChatRequestWithOptionsAlloc(allocator, raw_req_json, options) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.InvalidUtf8 => error.InvalidUtf8,
         error.InvalidArg => error.InvalidArg,
@@ -1487,10 +1500,15 @@ pub const RenderedSpans = struct {
     /// Where the generation prompt starts in `bytes`. The part before it is what the next turn of
     /// the conversation repeats. 0 means unknown, see `RenderOptions.find_generation_prompt`.
     generation_prompt_at: usize = 0,
+    /// Image URIs extracted from multimodal message content parts (in message order) when
+    /// `RenderOptions.allow_images` is `true`. Empty for text-only requests.
+    image_urls: [][]u8 = &.{},
 
     pub fn deinit(self: *RenderedSpans, allocator: Allocator) void {
         allocator.free(self.bytes);
         if (self.runs.len > 0) allocator.free(self.runs);
+        for (self.image_urls) |u| allocator.free(u);
+        if (self.image_urls.len > 0) allocator.free(self.image_urls);
         self.* = undefined;
     }
 
@@ -1507,6 +1525,9 @@ pub const RenderOptions = struct {
     /// Renders the template a second time, without the generation prompt, to fill in
     /// `RenderedSpans.generation_prompt_at`. It stays 0 if the two texts differ earlier.
     find_generation_prompt: bool = false,
+    /// Accept `image_url` / `image` content parts during D10 normalization and populate
+    /// `RenderedSpans.image_urls`.
+    allow_images: bool = false,
 };
 
 fn isAllAsciiWhitespace(bytes: []const u8) bool {
@@ -2769,8 +2790,15 @@ pub const Template = struct {
         diag.clear();
 
         // Mandatory D10 normalization (idempotent on already-normalized JSON).
-        const normalized_json = try normalizeChatRequestAlloc(allocator, raw_or_normalized_json);
-        defer allocator.free(normalized_json);
+        var normalized = try normalizeChatRequestWithOptionsAlloc(allocator, raw_or_normalized_json, .{
+            .allow_images = options.allow_images,
+        });
+        defer allocator.free(normalized.json);
+        errdefer {
+            for (normalized.image_urls) |u| allocator.free(u);
+            if (normalized.image_urls.len > 0) allocator.free(normalized.image_urls);
+        }
+        const normalized_json = normalized.json;
 
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
@@ -2894,6 +2922,7 @@ pub const Template = struct {
             .origin = rendered.origin,
             .runs = out_runs,
             .generation_prompt_at = generation_prompt_at,
+            .image_urls = normalized.image_urls,
         };
     }
 
@@ -2907,6 +2936,8 @@ pub const Template = struct {
     ) (Error || Allocator.Error)![]u8 {
         const spans = try self.renderSpansAlloc(allocator, raw_or_normalized_json, now_unix_secs);
         if (spans.runs.len > 0) allocator.free(spans.runs);
+        for (spans.image_urls) |u| allocator.free(u);
+        if (spans.image_urls.len > 0) allocator.free(spans.image_urls);
         return spans.bytes;
     }
 
@@ -2948,4 +2979,21 @@ test "error-path: Tokenizer.appendTokenText, appendUtf8Lossy" {
             try std.testing.expectEqualStrings("a\n\xFF<s>b\u{FFFD}c\u{FFFD}", out.items);
         }
     }.go, .{&tok});
+}
+
+test "error-path: normalizeChatRequestWithOptionsAlloc" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn go(a: Allocator) !void {
+            var norm = try normalizeChatRequestWithOptionsAlloc(
+                a,
+                \\{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}},{"type":"text","text":"hi"}]}]}
+            ,
+                .{ .allow_images = true },
+            );
+            defer norm.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), norm.image_urls.len);
+        }
+    }.go, .{});
+    try std.testing.expect(runs >= 2);
 }

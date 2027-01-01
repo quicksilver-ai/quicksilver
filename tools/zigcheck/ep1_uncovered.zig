@@ -487,7 +487,6 @@ pub const quicktok = [_]root.Site{
     .{ .path = "packages/quicktok/src/golden_driver.zig", .decl = "writeResponse" },
     .{ .path = "packages/quicktok/src/normalize.zig", .decl = "normalizeArguments" },
     .{ .path = "packages/quicktok/src/normalize.zig", .decl = "normalizeChatRequestAlloc" },
-    .{ .path = "packages/quicktok/src/normalize.zig", .decl = "normalizeMessage" },
     .{ .path = "packages/quicktok/src/normalize.zig", .decl = "normalizeToolCalls" },
     .{ .path = "packages/quicktok/src/root.zig", .decl = "ModelDir.fillFromGguf" },
     .{ .path = "packages/quicktok/src/root.zig", .decl = "ModelDir.fillSpecialTokens" },

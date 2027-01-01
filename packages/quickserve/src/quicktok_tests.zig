@@ -5600,3 +5600,311 @@ test "quickserve+quicktok (#1742): bounded JSON nesting across tool dialects and
         }
     }
 }
+
+const VisionCapturedMedia = struct {
+    at: u32,
+    width: u32,
+    height: u32,
+    hash: u64,
+    rgb: []u8,
+};
+
+const VisionMockState = struct {
+    gpa: Allocator,
+    io: std.Io,
+    mu: std.Io.Mutex = .init,
+    rows_per_image: u32 = 4,
+    captured_prompt: []u32 = &.{},
+    captured_media: std.ArrayList(VisionCapturedMedia) = .empty,
+    captured_cache: qe.CacheHint = .{},
+
+    fn reset(self: *VisionMockState) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.captured_prompt.len > 0) self.gpa.free(self.captured_prompt);
+        self.captured_prompt = &.{};
+        for (self.captured_media.items) |m| self.gpa.free(m.rgb);
+        self.captured_media.clearRetainingCapacity();
+        self.captured_cache = .{};
+    }
+
+    fn deinit(self: *VisionMockState) void {
+        self.reset();
+        self.captured_media.deinit(self.gpa);
+    }
+};
+
+var g_vision_state: ?*VisionMockState = null;
+
+fn visionOpen(_: *const qe.Open, info: *qe.Info, out: *qe.Verdict) callconv(.c) ?*anyopaque {
+    info.* = .{
+        .vocab_size = 32,
+        .caps = .{ .images = true, .prefix_cache = true },
+        .context_window = 512,
+        .max_concurrent = 4,
+    };
+    info.setEos(&.{2});
+    out.* = qe.Verdict.ok;
+    return @ptrCast(g_vision_state.?);
+}
+
+fn visionMediaRows(raw: *anyopaque, m: *const qe.Media) callconv(.c) u32 {
+    const st: *VisionMockState = @ptrCast(@alignCast(raw));
+    if (st.rows_per_image == 0) return 0;
+    return st.rows_per_image + m.width;
+}
+
+fn visionSubmit(raw: *anyopaque, id: u64, req: *const qe.Request, sink: qe.Sink) callconv(.c) qe.Verdict {
+    const st: *VisionMockState = @ptrCast(@alignCast(raw));
+    st.mu.lockUncancelable(st.io);
+    if (st.captured_prompt.len > 0) st.gpa.free(st.captured_prompt);
+    st.captured_prompt = st.gpa.dupe(u32, qe.items(u32, req.prompt)) catch &.{};
+    for (st.captured_media.items) |m| st.gpa.free(m.rgb);
+    st.captured_media.clearRetainingCapacity();
+    for (qe.items(qe.Media, req.media)) |m| {
+        const rgb_copy = st.gpa.dupe(u8, qe.items(u8, m.data)) catch &.{};
+        st.captured_media.append(st.gpa, .{
+            .at = m.at,
+            .width = m.width,
+            .height = m.height,
+            .hash = m.hash,
+            .rgb = rgb_copy,
+        }) catch {};
+    }
+    st.captured_cache = req.cache;
+    st.mu.unlock(st.io);
+
+    const prompt_len: u32 = @intCast(req.prompt.len);
+    const pf: qe.Event = .{ .kind = .prefilled, .prompt_tokens = prompt_len };
+    if (sink.event(sink.ctx, id, &pf) == .go) {
+        var tok_ev: qe.Event = .{ .kind = .tokens };
+        tok_ev.setTokens(&.{ 15, 16 }); // "ok"
+        _ = sink.event(sink.ctx, id, &tok_ev);
+    }
+    const fin: qe.Event = .{ .kind = .finished, .reason = .stop, .prompt_tokens = prompt_len };
+    _ = sink.event(sink.ctx, id, &fin);
+    return qe.Verdict.ok;
+}
+
+const vision_engine_table: qe.Engine = .{
+    .probe = capProbe,
+    .load_bytes = capLoadBytes,
+    .open = visionOpen,
+    .close = capClose,
+    .submit = visionSubmit,
+    .cancel = thinkCancel,
+    .step = null,
+    .status = capStatus,
+    .memory = capMemory,
+    .report_json = null,
+    .trim = null,
+    .media_rows = visionMediaRows,
+    .embed = null,
+    .decide = null,
+    .tokenize = null,
+    .token_bytes = null,
+    .chat_template = null,
+    .render = null,
+    .context_for = null,
+};
+
+const vision_no_rows_engine_table: qe.Engine = .{
+    .probe = capProbe,
+    .load_bytes = capLoadBytes,
+    .open = visionOpen,
+    .close = capClose,
+    .submit = visionSubmit,
+    .cancel = thinkCancel,
+    .step = null,
+    .status = capStatus,
+    .memory = capMemory,
+    .report_json = null,
+    .trim = null,
+    .media_rows = null,
+    .embed = null,
+    .decide = null,
+    .tokenize = null,
+    .token_bytes = null,
+    .chat_template = null,
+    .render = null,
+    .context_for = null,
+};
+
+test "quickserve+quicktok: #2415 vision host pipeline e2e (PNG+JPEG decode, media_rows expand, anti-spoof, cache cold, fail-closed)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const vlm_tok_json =
+        \\{"version":"1.0","normalizer":null,"post_processor":null,
+        \\ "added_tokens":[
+        \\   {"id":5,"content":"<|vision_start|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
+        \\   {"id":6,"content":"<|vision_end|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
+        \\   {"id":7,"content":"<|image_pad|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}
+        \\ ],
+        \\ "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
+        \\ "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
+        \\ "model":{"type":"BPE","unk_token":null,"merges":[],"vocab":{
+        \\   "<":0,"|":1,"i":2,"m":3,"a":4,"g":8,"e":9,"_":10,"p":11,"d":12,">":13," ":14,"o":15,"k":16,
+        \\   "<|vision_start|>":5,"<|vision_end|>":6,"<|image_pad|>":7
+        \\ }}}
+    ;
+    const vlm_tpl_src =
+        \\{%- for m in messages -%}
+        \\{%- if m.content is string -%}{{ m.content }}
+        \\{%- else -%}{%- for c in m.content -%}
+        \\{%- if c.type == 'image' -%}<|vision_start|><|image_pad|><|vision_end|>
+        \\{%- elif c.type == 'text' -%}{{ c.text }}{%- endif -%}
+        \\{%- endfor -%}{%- endif -%}
+        \\{%- endfor -%}
+    ;
+
+    const png_1x1_red = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+    const jpg_1x1_white = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==";
+
+    var qt_tok = try qt.Tokenizer.openJsonBytes(io, gpa, vlm_tok_json);
+    defer qt_tok.deinit();
+    var qt_tpl = try qt.Template.open(gpa, vlm_tpl_src, null);
+    defer qt_tpl.deinit();
+    var tok = qs.Tokenizer.initQuicktok(&qt_tok);
+    defer tok.deinit();
+    const chat_tpl = qs.ChatTemplate.initQuicktok(&qt_tpl, null);
+
+    var st: VisionMockState = .{ .gpa = gpa, .io = io, .rows_per_image = 3 };
+    defer st.deinit();
+    g_vision_state = &st;
+    defer g_vision_state = null;
+
+    var quiet_sink = qs.diag.Sink.initDisabled();
+
+    {
+        var host = try qs.EngineHost.open(gpa, &vision_engine_table, .{
+            .model_dir = "m",
+            .served_model_name = "vlm-test",
+        }, 1700000000, null);
+        defer host.close();
+
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &chat_tpl },
+            .diag_sink = &quiet_sink,
+        });
+        const port = srv.boundPort();
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            srv_thread.join();
+            srv.deinit();
+        }
+
+        // 1. Multi-image request (1x1 red PNG + literal "<|image_pad|>" user text + 1x1 white JPEG).
+        {
+            const body = try std.fmt.allocPrint(
+                gpa,
+                "{{\"model\":\"vlm-test\",\"messages\":[{{\"role\":\"user\",\"content\":[" ++
+                    "{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{s}\"}}}}," ++
+                    "{{\"type\":\"text\",\"text\":\" <|image_pad|> \"}}," ++
+                    "{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{s}\"}}}}" ++
+                    "]}}]}}",
+                .{ png_1x1_red, jpg_1x1_white },
+            );
+            defer gpa.free(body);
+            var r = try postJson(gpa, io, port, "/v1/chat/completions", body);
+            defer r.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 200), r.status);
+
+            // Verify engine received 2 images with exact RGB888, SHA-256 hash, expanded pad runs,
+            // and cold/non-cached CacheHint (Option A).
+            try std.testing.expectEqual(@as(usize, 2), st.captured_media.items.len);
+            const m0 = st.captured_media.items[0];
+            const m1 = st.captured_media.items[1];
+            try std.testing.expectEqual(@as(u32, 1), m0.width);
+            try std.testing.expectEqual(@as(u32, 1), m0.height);
+            try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0 }, m0.rgb);
+            try std.testing.expectEqual(qs.media.sha256ToU64(qs.media.computeImageSha256(1, 1, &.{ 255, 0, 0 })), m0.hash);
+            try std.testing.expectEqual(@as(u32, 1), m1.width);
+            try std.testing.expectEqual(@as(u32, 1), m1.height);
+            try std.testing.expect(m0.hash != m1.hash);
+
+            // Each 1x1 image expanded to rows_per_image(3) + width(1) = 4 consecutive <|image_pad|> tokens (id=7).
+            try std.testing.expectEqual(@as(u32, 1), m0.at);
+            try std.testing.expectEqual(@as(u32, 5), st.captured_prompt[0]); // <|vision_start|>
+            for (0..4) |k| try std.testing.expectEqual(@as(u32, 7), st.captured_prompt[m0.at + k]);
+            try std.testing.expectEqual(@as(u32, 6), st.captured_prompt[m0.at + 4]); // <|vision_end|>
+            try std.testing.expectEqual(@as(u32, 5), st.captured_prompt[m1.at - 1]); // <|vision_start|>
+            for (0..4) |k| try std.testing.expectEqual(@as(u32, 7), st.captured_prompt[m1.at + k]);
+            try std.testing.expectEqual(@as(u32, 6), st.captured_prompt[m1.at + 4]); // <|vision_end|>
+
+            // Total <|image_pad|> tokens == 8 (user's literal "<|image_pad|>" was NOT expanded).
+            var total_pads: usize = 0;
+            for (st.captured_prompt) |tid| if (tid == 7) {
+                total_pads += 1;
+            };
+            try std.testing.expectEqual(@as(usize, 8), total_pads);
+
+            // Prefix cache disabled for multimodal requests (Option A).
+            try std.testing.expect(st.captured_cache.cold);
+            try std.testing.expect(!st.captured_cache.keep);
+            try std.testing.expectEqual(@as(u32, 0), st.captured_cache.history_len);
+        }
+
+        // 2. Remote URL refused (SSRF defense) with 400 unsupported_image_uri.
+        {
+            var r = try postJson(gpa, io, port, "/v1/chat/completions",
+                \\{"model":"vlm-test","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/img.png"}}]}]}
+            );
+            defer r.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 400), r.status);
+            try std.testing.expect(std.mem.indexOf(u8, r.body, "unsupported_image_uri") != null);
+        }
+
+        // 3. Engine returning media_rows == 0 fails closed with 400 invalid_image.
+        {
+            st.rows_per_image = 0;
+            defer st.rows_per_image = 3;
+            const body = try std.fmt.allocPrint(
+                gpa,
+                "{{\"model\":\"vlm-test\",\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{s}\"}}}}]}}]}}",
+                .{png_1x1_red},
+            );
+            defer gpa.free(body);
+            var r = try postJson(gpa, io, port, "/v1/chat/completions", body);
+            defer r.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 400), r.status);
+            try std.testing.expect(std.mem.indexOf(u8, r.body, "invalid_image") != null);
+        }
+    }
+
+    // 4. Engine declaring Caps.images without media_rows hook fails closed with 400 unsupported_capability.
+    {
+        var host_nr = try qs.EngineHost.open(gpa, &vision_no_rows_engine_table, .{
+            .model_dir = "m",
+            .served_model_name = "vlm-norows",
+        }, 1700000000, null);
+        defer host_nr.close();
+
+        var srv_nr = try qs.HttpServer.bind(gpa, io, &host_nr, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &chat_tpl },
+            .diag_sink = &quiet_sink,
+        });
+        const port_nr = srv_nr.boundPort();
+        const th_nr = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv_nr});
+        defer {
+            srv_nr.stop();
+            th_nr.join();
+            srv_nr.deinit();
+        }
+        const body = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"vlm-norows\",\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{s}\"}}}}]}}]}}",
+            .{png_1x1_red},
+        );
+        defer gpa.free(body);
+        var r = try postJson(gpa, io, port_nr, "/v1/chat/completions", body);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "unsupported_capability") != null);
+    }
+}
