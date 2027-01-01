@@ -39,6 +39,7 @@ pub const Scope = command_text.Scope;
 pub const commandText = command_text.text;
 
 pub const DepKind = manifest.DepKind;
+pub const isSafeName = manifest.isSafeName;
 pub const Dir = store.Dir;
 pub const TargetTriple = manifest.TargetTriple;
 
@@ -129,6 +130,8 @@ pub const OptionalWeight = struct {
     name: []u8,
     source: []u8,
     size: ?[]u8 = null,
+    /// Declared size in bytes, from integer `size:` or parsed from human-readable `size:`.
+    size_bytes: ?u64 = null,
     /// `null` when declared in root `quickpack.yaml`, or `<model_pkg_name>` when declared
     /// in an installed model package's `quickpack.yaml`.
     declared_by: ?[]u8 = null,
@@ -1036,12 +1039,14 @@ fn appendWeightsFromManifest(
         errdefer a.free(src_d);
         const sz_d = if (dep.size) |s| try a.dupe(u8, s) else null;
         errdefer if (sz_d) |s| a.free(s);
+        const sz_bytes = dep.size_bytes orelse if (dep.size) |s| manifest.parseHumanSizeBytes(s) else null;
         const decl_d = if (declared_by) |d| try a.dupe(u8, d) else null;
         errdefer if (decl_d) |d| a.free(d);
         try out.append(a, .{
             .name = name_d,
             .source = src_d,
             .size = sz_d,
+            .size_bytes = sz_bytes,
             .declared_by = decl_d,
             .installed = is_installed,
             .matches_endpoint = matches_ep,
