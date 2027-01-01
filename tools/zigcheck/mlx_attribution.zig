@@ -344,7 +344,8 @@ test "MLX-ATTR: clean tree passes, missing headers and packaging lists fail clos
         });
         try files.append(a, .{
             .rel_path = @constCast("packages/groups/nax/kernels/qs_mxfp.metal"),
-            .bytes = @constCast("// SPDX-License-Identifier: Apache-2.0\n// 100% original Quicksilver MSL.\nkernel void k() {}\n"),
+            .bytes = @constCast("// SPDX-License-Identifier: Apache-2.0\n" ++
+                "// 100% original Quicksilver MSL.\nkernel void k() {}\n"),
         });
         var rep: root.Report = .{};
         defer rep.deinit(a);
@@ -368,7 +369,8 @@ test "MLX-ATTR: clean tree passes, missing headers and packaging lists fail clos
         try files.appendSlice(a, &base);
         try files.append(a, .{
             .rel_path = @constCast("packages/groups/ops/kernels/qs_mlx_compiled_act.metal"),
-            .bytes = @constCast("// SPDX-License-Identifier: Apache-2.0\n#include \"mlx/backend/metal/kernels/unary_ops.h\"\n"),
+            .bytes = @constCast("// SPDX-License-Identifier: Apache-2.0\n" ++
+                "#include \"mlx/backend/metal/kernels/unary_ops.h\"\n"),
         });
         var rep: root.Report = .{};
         defer rep.deinit(a);
@@ -384,7 +386,8 @@ test "MLX-ATTR: clean tree passes, missing headers and packaging lists fail clos
         try files.appendSlice(a, &base);
         try files.append(a, .{
             .rel_path = @constCast("packages/groups/ops/kernels/qs_ops_sdpa.qk.hpp"),
-            .bytes = @constCast("// SPDX-License-Identifier: Apache-2.0\n// Matches sdpa_vector.h line-for-line\n"),
+            .bytes = @constCast("// SPDX-License-Identifier: Apache-2.0\n" ++
+                "// Matches sdpa_vector.h line-for-line\n"),
         });
         var rep: root.Report = .{};
         defer rep.deinit(a);

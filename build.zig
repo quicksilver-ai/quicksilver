@@ -5002,7 +5002,8 @@ pub fn build(b: *std.Build) void {
     kg_fusion_cpp_mod.addIncludePath(b.path("packages/groups/common/include"));
     kg_fusion_cpp_mod.addIncludePath(gen_hdr_dir);
     inline for (KERNEL_GROUPS) |kg| {
-        comptime var umbrella_src: []const u8 = "// SPDX-License-Identifier: Apache-2.0\n// AUTO-GENERATED umbrella header for " ++ kg.name ++ ".\n#pragma once\n";
+        comptime var umbrella_src: []const u8 = "// SPDX-License-Identifier: Apache-2.0\n" ++
+            "// AUTO-GENERATED umbrella header for " ++ kg.name ++ ".\n#pragma once\n";
         inline for (kg.units) |unit| {
             umbrella_src = umbrella_src ++ "#include \"" ++ unit ++ "\"\n";
         }

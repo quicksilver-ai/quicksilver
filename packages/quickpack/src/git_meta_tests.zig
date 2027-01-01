@@ -837,7 +837,7 @@ test "git-meta #12: license scan skips vendor/.GIT/x.c via predicate (control st
     try tmp.dir.writeFile(io, .{ .sub_path = "pkg/LICENSE", .data = MIT_LICENSE });
     try tmp.dir.writeFile(io, .{
         .sub_path = "pkg/vendor/.GIT/x.c",
-        .data = "// SPDX-License-Identifier: GPL-3.0-only\nint x(void) { return 0; }\n",
+        .data = "// " ++ license.MARKER_ASCII ++ " GPL-3.0-only\nint x(void) { return 0; }\n",
     });
 
     const pkg = try std.fmt.allocPrint(alloc, "{s}/pkg", .{abs_root});
@@ -853,7 +853,7 @@ test "git-meta #12: license scan skips vendor/.GIT/x.c via predicate (control st
     try tmp.dir.createDirPath(io, "pkg/vendor/real");
     try tmp.dir.writeFile(io, .{
         .sub_path = "pkg/vendor/real/y.c",
-        .data = "// SPDX-License-Identifier: GPL-3.0-only\nint y(void) { return 0; }\n",
+        .data = "// " ++ license.MARKER_ASCII ++ " GPL-3.0-only\nint y(void) { return 0; }\n",
     });
     var rep_ctrl = try license.checkPackageTree(alloc, &pkg_h, null, .{ .package_name = "pkg" });
     defer rep_ctrl.deinit();
