@@ -16169,7 +16169,6 @@ test "error-path: GraphResolver.requireOneVersionBesideUsers, GraphResolver.buil
     const runs = try qsgate.run(struct {
         fn body(alloc: Allocator, root_manifest: *const manifest.Manifest, top: []const u8, all: []const Case) !void {
             for (all, 0..) |*c, i| {
-                errdefer |err| if (err != error.OutOfMemory) std.debug.print("case {d}\n", .{i});
                 const sroot = try std.fmt.allocPrint(alloc, "{s}/{d}", .{ top, i });
                 defer alloc.free(sroot);
                 var resolver: GraphResolver = .{
