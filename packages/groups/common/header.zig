@@ -5,6 +5,7 @@
 const std = @import("std");
 
 pub const backends_tsv = @import("backends_tsv.zig");
+pub const group_files = @import("group_files.zig");
 pub const kernel_abi = @import("kernel_abi.zig");
 pub const nonfinite_splice = @import("nonfinite_splice.zig");
 pub const shared_abi = @import("shared_abi.zig");
@@ -372,6 +373,7 @@ test "assembleStaticUnit: single-owner source and headers pick up a third shared
 
 test {
     _ = backends_tsv;
+    _ = group_files;
     _ = kernel_abi;
     _ = nonfinite_splice;
 }

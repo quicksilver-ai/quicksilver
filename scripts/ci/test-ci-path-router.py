@@ -602,7 +602,7 @@ class CiPathRouterTests(unittest.TestCase):
             "src/backend/backend.zig",
             "scripts/ci/ci-path-router.py",
             ".github/workflows/ci.yml",
-            "scripts/qs_aot.zig",
+            "packages/quickgroup-catalog/src/qs_aot.zig",
         ]
         for path in must_full:
             with self.subTest(path=path):

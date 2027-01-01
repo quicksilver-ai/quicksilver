@@ -13,7 +13,7 @@ pub const rows = [_]Row{
             "packages/groups/fusion/src/",
             "packages/groups/nax_int8/src/graphs.zig",
             "packages/groups/nax_bf16/src/graphs.zig",
-            "packages/groups/fusion_gen_main.zig",
+            "packages/quickgroup-catalog/src/fusion_gen_main.zig",
         },
         .owners = &.{
             .{ .path = "packages/groups/fusion/src/tree.zig", .decl = "KernelNode" },

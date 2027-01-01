@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const core_build = @import("quicksilver_core");
+const kg_common_build = @import("quickgroup_common");
 const quickdevice_build = @import("quickdevice");
 const build_graph_audit = @import("scripts/build_graph_audit.zig");
 const math_mode = @import("src/backend/math_mode.zig");
@@ -30,7 +31,6 @@ const nax_bf16_units = @import("packages/groups/nax_bf16/units.zig");
 const nax_int8_units = @import("packages/groups/nax_int8/units.zig");
 const nax_units = @import("packages/groups/nax/units.zig");
 const ops_units = @import("packages/groups/ops/units.zig");
-const nonfinite_splice = @import("packages/groups/common/nonfinite_splice.zig");
 
 const KernelGroupUnits = struct {
     name: []const u8,
@@ -69,52 +69,23 @@ fn addKernelGroupUnitImports(
     @compileError("unknown kernel group: " ++ group_name);
 }
 
+/// Gives `qs-fusion-gen` the composable headers of every group.
+fn addComposableArgs(b: *std.Build, run: *std.Build.Step.Run) void {
+    for (KERNEL_GROUPS) |kg| {
+        run.addArgs(&.{ "--group", kg.name });
+        run.addDirectoryArg(b.path(b.fmt("packages/groups/{s}", .{kg.name})));
+        for (kg.units) |unit| run.addFileArg(b.path(b.fmt("packages/groups/{s}/kernels/{s}", .{ kg.name, unit })));
+    }
+}
+
 const KernelUnitsGen = struct {
     out_dir: std.Build.LazyPath,
     flatten_mod: *std.Build.Module,
 };
 
 fn addKernelUnitsGen(b: *std.Build) KernelUnitsGen {
-    const metal_flatten_mod = b.createModule(.{
-        .root_source_file = b.path("scripts/metal_flatten.zig"),
-        .target = b.graph.host,
-        .optimize = .ReleaseFast,
-    });
-    const metal_flatten_exe = b.addExecutable(.{
-        .name = "metal-flatten",
-        .root_module = metal_flatten_mod,
-    });
-
-    var unit_paths: std.ArrayList([]const u8) = .empty;
-    var kernel_paths: std.ArrayList([]const u8) = .empty;
-    var unit_targets: std.StringHashMapUnmanaged(void) = .empty;
-    for (quickdevice_build.collectTrackedDirFiles(b, "packages/groups", .{ .recursive = true })) |normalized| {
-        const basename = std.fs.path.basename(normalized);
-        if (std.mem.endsWith(u8, basename, ".unit")) {
-            const full = b.fmt("packages/groups/{s}", .{normalized});
-            unit_paths.append(b.allocator, full) catch @panic("OOM");
-            unit_targets.put(b.allocator, full[0 .. full.len - ".unit".len], {}) catch @panic("OOM");
-        } else {
-            const is_standalone_ext = std.mem.endsWith(u8, basename, ".metal") or
-                std.mem.endsWith(u8, basename, ".qk.hpp") or
-                std.mem.endsWith(u8, basename, ".s");
-            if (is_standalone_ext) {
-                const in_kernels = if (std.mem.indexOfScalar(u8, normalized, '/')) |slash|
-                    std.mem.startsWith(u8, normalized[slash + 1 ..], "kernels/")
-                else
-                    false;
-                if (in_kernels or std.mem.eql(u8, normalized, "common/include/qs_smoke_kernel.qk.hpp")) {
-                    kernel_paths.append(b.allocator, b.fmt("packages/groups/{s}", .{normalized})) catch @panic("OOM");
-                }
-            }
-        }
-    }
-    // Fail closed at build time if any standalone kernel file forgot its `.unit` sidecar (#1424).
-    for (kernel_paths.items) |kp| {
-        if (!unit_targets.contains(kp)) {
-            std.debug.panic("missing .unit sidecar for '{s}' (add '{s}.unit', #1424)", .{ kp, kp });
-        }
-    }
+    const common_pkg = b.dependency("quickgroup_common", .{}).builder;
+    const metal_flatten_exe = kg_common_build.addFlatten(b, common_pkg);
 
     const run_flatten = b.addRunArtifact(metal_flatten_exe);
     run_flatten.setName("metal-flatten (kernel units)");
@@ -132,13 +103,16 @@ fn addKernelUnitsGen(b: *std.Build) KernelUnitsGen {
         run_flatten.addArg("--preamble");
         run_flatten.addFileArg(mlx_preludes.add(pre.name ++ ".metal", src));
     }
-    for (unit_paths.items) |up| {
-        run_flatten.addFileArg(b.path(up));
-        run_flatten.addFileInput(b.path(up[0 .. up.len - ".unit".len]));
+    kg_common_build.smokeGroup(common_pkg).addUnitArgs(run_flatten);
+    for (quickdevice_build.collectTrackedDirFiles(b, "packages/groups", .{ .recursive = true })) |file| {
+        if (!std.mem.endsWith(u8, file, "/quickpack.yaml")) continue;
+        const name = std.fs.path.dirname(file).?;
+        if (std.mem.eql(u8, name, "common")) continue;
+        kg_common_build.kernelGroup(name, b, b.fmt("packages/groups/{s}", .{name})).addUnitArgs(run_flatten);
     }
     return .{
         .out_dir = out_dir,
-        .flatten_mod = metal_flatten_mod,
+        .flatten_mod = metal_flatten_exe.root_module,
     };
 }
 
@@ -734,7 +708,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         });
         metal_units_host_opt = metal_units_host;
         const aot_mod = b.createModule(.{
-            .root_source_file = b.path("scripts/qs_aot.zig"),
+            .root_source_file = b.path("packages/quickgroup-catalog/src/qs_aot.zig"),
             .target = host,
             .optimize = .ReleaseFast,
             .imports = &.{
@@ -772,7 +746,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             });
             test_metal_units_host_opt = metal_units_test_host;
             const aot_test_mod = b.createModule(.{
-                .root_source_file = b.path("scripts/qs_aot.zig"),
+                .root_source_file = b.path("packages/quickgroup-catalog/src/qs_aot.zig"),
                 .target = host,
                 .optimize = .ReleaseFast,
                 .imports = &.{
@@ -2711,13 +2685,9 @@ pub fn build(b: *std.Build) void {
         null;
     if (has_quickpack and qpk_dep_opt == null) return;
 
-    // Export single-owner flattened `qs_kernel.h` (via shared `nonfinite_splice.flattenComptime`)
-    // for downstream fusion generators (`turbonax`, `qwen4`) via `qs_dep.namedLazyPath("qs_kernel_h")`
-    // and for AOT scripts via `zig build qs-kernel-h`.
-    const qs_kernel_h_flat: []const u8 = nonfinite_splice.flattenComptime(
-        @embedFile("packages/groups/common/include/qs_kernel.h"),
-        @embedFile("packages/qs_nonfinite/qs_nonfinite.h"),
-    );
+    // Flattened `qs_kernel.h` for the generators of `turbonax` and `qwen4` (`qs_dep.namedLazyPath("qs_kernel_h")`)
+    // and for AOT scripts (`zig build qs-kernel-h`).
+    const qs_kernel_h_flat = kg_common_build.QS_KERNEL_H;
     const qs_kernel_h_wf = b.addWriteFiles();
     const qs_kernel_h_lp = qs_kernel_h_wf.add("qs_kernel.h", qs_kernel_h_flat);
     b.addNamedLazyPath("qs_kernel_h", qs_kernel_h_lp);
@@ -2805,7 +2775,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const kg_fusion_gen_mod = b.createModule(.{
-        .root_source_file = b.path("packages/groups/fusion_gen_main.zig"),
+        .root_source_file = b.path("packages/quickgroup-catalog/src/fusion_gen_main.zig"),
         .target = b.graph.host,
         .optimize = .debug, // it runs for seconds, once: in release mode the compile takes longer than it saves
         .imports = &.{
@@ -2878,21 +2848,13 @@ pub fn build(b: *std.Build) void {
     run_gen_dev_prod.addArg("metal");
     run_gen_dev_prod.addArg("--only-file");
     run_gen_dev_prod.addFileArg(prod_only_list_lp);
-    inline for (KERNEL_GROUPS) |kg| {
-        inline for (kg.units) |unit| {
-            run_gen_dev_prod.addFileArg(b.path("packages/groups/" ++ kg.name ++ "/kernels/" ++ unit));
-        }
-    }
+    addComposableArgs(b, run_gen_dev_prod);
     const fusion_metal_units_prod_lp = gen_dev_prod_dir.path(b, "fusion_metal_units.zig");
 
     const run_gen_dev = b.addRunArtifact(kg_fusion_gen);
     run_gen_dev.addArg("--device-msl");
     const gen_dev_dir = run_gen_dev.addOutputDirectoryArg("fusion_device");
-    inline for (KERNEL_GROUPS) |kg| {
-        inline for (kg.units) |unit| {
-            run_gen_dev.addFileArg(b.path("packages/groups/" ++ kg.name ++ "/kernels/" ++ unit));
-        }
-    }
+    addComposableArgs(b, run_gen_dev);
     const fusion_metal_units_lp = gen_dev_dir.path(b, "fusion_metal_units.zig");
 
     // Single owner for R0 (`quicksilver` and all its shared leaves):

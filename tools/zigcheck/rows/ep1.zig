@@ -145,7 +145,7 @@ pub const rows = [_]Row{
         .added_by = "#962",
         .scope = &.{
             "packages/groups/fusion/src/",
-            "packages/groups/fusion_gen_main.zig",
+            "packages/quickgroup-catalog/src/fusion_gen_main.zig",
             "tools/fusion_zero_overhead_check.zig",
         },
         .rule = .{
@@ -153,7 +153,7 @@ pub const rows = [_]Row{
                 .package_name = "groups_codegen",
                 .test_roots = &.{
                     "packages/groups/fusion/src/root.zig",
-                    "packages/groups/fusion_gen_main.zig",
+                    "packages/quickgroup-catalog/src/fusion_gen_main.zig",
                     "tools/fusion_zero_overhead_check.zig",
                 },
                 .test_support = &.{},

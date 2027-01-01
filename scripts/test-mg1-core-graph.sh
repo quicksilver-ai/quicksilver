@@ -6,11 +6,11 @@
 #   C1: duplicate module rooted at `src/root.zig` outside `quicksilverModules` fails (`MG-1:`).
 #   C2: relative alias root (`@import("types.zig")`) compiled outside `quicksilverModules` fails (`MG-1:`).
 #   C3: root `build.zig` re-declaring a package-owned leaf (`packages/qsyaml/src/qsyaml.zig`) fails (`MG-1:`).
-#   C4a/C4b: duplicate `scripts/qs_aot.zig` module and (on macOS) duplicate `src/c/qs_metal.m` fail (`MG-1:`).
+#   C4a/C4b: duplicate `packages/quickgroup-catalog/src/qs_aot.zig` module and (on macOS) duplicate `src/c/qs_metal.m` fail (`MG-1:`).
 #   C5: `WriteFiles.addCopyFile(b.path("src/root.zig"), ...)` fails (`MG-1:`).
 #   C6: duplicate `addTranslateC("src/c/qs_metal.h")` outside `quicksilverModules` fails (`MG-1:`).
 #   C7: `b.createModule("src/root.zig")` reached only via a `b.addTest` top-level step fails (`MG-1:`).
-#   C8: PG-Q control — `packages/quickpack/src/manifest.zig` listing `"scripts/qs_aot.zig"` passes `zig build zigcheck-sources`.
+#   C8: PG-Q control — `packages/quickpack/src/manifest.zig` listing `"packages/quickgroup-catalog/src/qs_aot.zig"` passes `zig build zigcheck-sources`.
 #   C9 (macOS): dropping `-include qs_no_env.h` from `quicksilverModules` `qs_metal.m` flags fails (`MG-1:`).
 #   C10: unresolved `src_path` (`b.path("src/does_not_exist_mg1.zig")`) fails closed (`INCOMPLETE:`).
 #   C11: unsupported `.generated` producer (`addConfigHeader`) fails closed (`INCOMPLETE:`).
@@ -141,10 +141,10 @@ restore_work
 inject_before_core_audit '    _ = b.addModule("rogue_qsyaml", .{ .root_source_file = b.path("packages/qsyaml/src/qsyaml.zig"), .target = target, .optimize = optimize });'
 run_case "C3: duplicate package-owned leaf (qsyaml)" fail "MG-1:" mg1-graph-audit -Dprecompile-metal=false
 
-# C4a: duplicate scripts/qs_aot.zig module outside quicksilverModules.
+# C4a: duplicate packages/quickgroup-catalog/src/qs_aot.zig module outside quicksilverModules.
 restore_work
-inject_before_core_audit '    _ = b.addModule("rogue_aot", .{ .root_source_file = b.path("scripts/qs_aot.zig"), .target = target, .optimize = optimize });'
-run_case "C4a: duplicate scripts/qs_aot.zig module" fail "MG-1:" mg1-graph-audit -Dprecompile-metal=false
+inject_before_core_audit '    _ = b.addModule("rogue_aot", .{ .root_source_file = b.path("packages/quickgroup-catalog/src/qs_aot.zig"), .target = target, .optimize = optimize });'
+run_case "C4a: duplicate packages/quickgroup-catalog/src/qs_aot.zig module" fail "MG-1:" mg1-graph-audit -Dprecompile-metal=false
 fi
 
 # C4b (macOS): duplicate C/ObjC compile of src/c/qs_metal.m outside quicksilverModules.
@@ -170,11 +170,11 @@ restore_work
 inject_before_core_audit '    const rogue_tm = b.createModule(.{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = optimize }); const rogue_te = b.addTest(.{ .name = "rogue-test", .root_module = rogue_tm }); b.step("rogue-test-only", "rogue").dependOn(&rogue_te.step);'
 run_case "C7: createModule reached only through b.addTest step" fail "MG-1:" mg1-graph-audit -Dprecompile-metal=false
 
-# C8: PG-Q control — non-build source literal "scripts/qs_aot.zig" in manifest.zig MUST NOT be flagged.
+# C8: PG-Q control — non-build source literal "packages/quickgroup-catalog/src/qs_aot.zig" in manifest.zig MUST NOT be flagged.
 restore_work
-printf '\npub const mg1_pg_q_probe = [_][]const u8{"scripts/qs_aot.zig"};\n' >> "$WORK/packages/quickpack/src/manifest.zig"
+printf '\npub const mg1_pg_q_probe = [_][]const u8{"packages/quickgroup-catalog/src/qs_aot.zig"};\n' >> "$WORK/packages/quickpack/src/manifest.zig"
 # $WORK is only a part of the tree, so this names the source rules (zigcheck-sources): zigcheck also checks the whole package graph.
-run_case "C8: PG-Q manifest.zig listing scripts/qs_aot.zig passes zigcheck-sources" pass "" zigcheck-sources -Dprecompile-metal=false
+run_case "C8: PG-Q manifest.zig listing packages/quickgroup-catalog/src/qs_aot.zig passes zigcheck-sources" pass "" zigcheck-sources -Dprecompile-metal=false
 fi
 
 # C9 (macOS): dropping `-include qs_no_env.h` from the `qs_metal.m` flags of the core (`src/build.zig`) fails (`MG-1:`).
