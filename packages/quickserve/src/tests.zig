@@ -2428,7 +2428,7 @@ test "stop: collectNonStreaming and drainStream stop and drain engine before Act
         const before_stop = fake.stops_observed.load(.acquire);
         const before_fin = fake.finished_count.load(.acquire);
 
-        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &prompt, 32, .{ .stops = &stops }, 0, .{})) {
+        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, gpa, &host, null, &prompt, 32, .{ .stops = &stops }, 0, .{})) {
             .ok => |g| g,
             .err => return error.TestUnexpectedResult,
         };
@@ -2461,7 +2461,7 @@ test "stop: collectNonStreaming and drainStream stop and drain engine before Act
         const before_stop = fake.stops_observed.load(.acquire);
         const before_fin = fake.finished_count.load(.acquire);
 
-        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &prompt, 32, .{ .stops = &stops }, 0, .{})) {
+        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, gpa, &host, null, &prompt, 32, .{ .stops = &stops }, 0, .{})) {
             .ok => |g| g,
             .err => return error.TestUnexpectedResult,
         };
@@ -4545,7 +4545,7 @@ test "#1413: FakeEngineState.setMode blocks until active worker job is idle" {
     defer host.close();
 
     const prompt = [_]u32{ 10, 20 };
-    var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &prompt, 32, .{}, 0, .{})) {
+    var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, gpa, &host, null, &prompt, 32, .{}, 0, .{})) {
         .ok => |g| g,
         .err => return error.TestUnexpectedResult,
     };
@@ -5688,9 +5688,29 @@ test "#896 B2: v2 plugin returning Verdict with invalid code=77 maps cleanly to 
     try std.testing.expect(std.mem.indexOf(u8, sv.whySlice(), "invalid Verdict") != null);
 
     // Must reach mapVerdictError without panicking on an invalid enum tag.
-    const mapped = qs.openai.mapVerdictError(sv);
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const mapped = qs.openai.mapVerdictError(arena_state.allocator(), &sv);
     try std.testing.expectEqualStrings("engine_failed", mapped.code.?);
     try std.testing.expectEqual(std.http.Status.internal_server_error, mapped.status);
+}
+
+test "openai: an error message keeps its own copy of the reason text" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const mapped = blk: {
+        var verdict = qe.Verdict.named(.busy, "queue full: 3 waiting");
+        const answer = qs.openai.mapVerdictError(arena_state.allocator(), &verdict);
+        verdict = qe.Verdict.named(.failed, "XXXXXXXXXXXXXXXXXXXXX");
+        break :blk answer;
+    };
+    try std.testing.expectEqualStrings("queue full: 3 waiting", mapped.message);
+    try std.testing.expectEqualStrings("engine_busy", mapped.code.?);
+
+    var failing = std.testing.FailingAllocator.init(arena_state.allocator(), .{ .fail_index = 0 });
+    const busy = qe.Verdict.named(.busy, "queue full");
+    const without_memory = qs.openai.mapVerdictError(failing.allocator(), &busy);
+    try std.testing.expectEqualStrings("engine queue is full; retry later", without_memory.message);
 }
 
 test "http (#1616): rejects deeply nested JSON in /v1/chat/completions with 400 without crashing" {
@@ -7048,7 +7068,7 @@ const CancelGateModel = struct {
     }
 
     fn startRequest(host: *qs.EngineHost) !qs.openai.ActiveGeneration {
-        return switch (qs.openai.ActiveGeneration.start(std.testing.io, std.testing.allocator, host, null, &.{ 2, 5, 3 }, 40, .{ .defaults = .{ .temperature = 0 } }, 0, .{ .sink = &g_quiet_sink })) {
+        return switch (qs.openai.ActiveGeneration.start(std.testing.io, std.testing.allocator, std.testing.allocator, host, null, &.{ 2, 5, 3 }, 40, .{ .defaults = .{ .temperature = 0 } }, 0, .{ .sink = &g_quiet_sink })) {
             .ok => |g| g,
             .err => error.TestUnexpectedResult,
         };
@@ -8039,7 +8059,7 @@ test "sse (#1826): SseStream reuses frame and scratch buffers with O(1) memory o
         var req = try srv.receiveHead();
 
         const prompt = [_]u32{ 1, 2 };
-        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &prompt, 4, .{}, 0, .{ .sink = &g_quiet_sink })) {
+        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, gpa, &host, null, &prompt, 4, .{}, 0, .{ .sink = &g_quiet_sink })) {
             .ok => |g| g,
             .err => return error.TestUnexpectedResult,
         };
@@ -8134,7 +8154,7 @@ test "sse (#1826): SseStream.deinit fails closed with error event and end mark i
 
     const prompt = [_]u32{ 1, 2 };
     {
-        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &prompt, 4, .{}, 0, .{ .sink = &log_sink })) {
+        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, gpa, &host, null, &prompt, 4, .{}, 0, .{ .sink = &log_sink })) {
             .ok => |g| g,
             .err => return error.TestUnexpectedResult,
         };
@@ -8188,7 +8208,7 @@ test "sse (#1796): a keep-alive comment that cannot be written cancels the engin
     };
 
     {
-        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &.{ 1, 2 }, 4, .{}, 0, .{ .sink = &log_sink, .sse_keep_alive_ms = 2 })) {
+        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, gpa, &host, null, &.{ 1, 2 }, 4, .{}, 0, .{ .sink = &log_sink, .sse_keep_alive_ms = 2 })) {
             .ok => |g| g,
             .err => return error.TestUnexpectedResult,
         };
@@ -10453,7 +10473,7 @@ test "conc-ux: server_shutting_down refusal logs (ActiveGeneration + HttpServer)
             .unregister_fn = ShuttingDownTracker.noop,
         };
         const prompt = [_]u32{ 1, 2 };
-        const res = qs.openai.ActiveGeneration.start(io, gpa, &host, tracker, &prompt, 4, .{}, 0, .{ .sink = &sink });
+        const res = qs.openai.ActiveGeneration.start(io, gpa, gpa, &host, tracker, &prompt, 4, .{}, 0, .{ .sink = &sink });
         switch (res) {
             .ok => return error.TestUnexpectedResult,
             .err => |e| try std.testing.expectEqual(std.http.Status.service_unavailable, e.status),
