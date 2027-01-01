@@ -30893,18 +30893,22 @@ fn runUnfusedSdpaCore(
     var probs = mlx_array_new();
     defer _ = mlx_array_free(probs);
     if (mlx_softmax_axis(&probs, scores, -1, true, s) != 0) return failErr("mlx_fast_sdpa: unfused softmax failed");
+    // Each score-sized array is released after its last use, so that the next one can take its buffer.
+    _ = mlx_array_set(&scores, .{ .ctx = null });
 
     const zero_arr = makeSdpaScalarArrayMlx(dt, 0.0);
     if (zero_arr.ctx == null) return failErr("mlx_fast_sdpa: unfused zero scalar allocation failed");
     defer _ = mlx_array_free(zero_arr);
 
-    var probs_nan = mlx_array_new();
-    defer _ = mlx_array_free(probs_nan);
-    if (mlx_isnan(&probs_nan, probs, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
-    var probs_clean = mlx_array_new();
-    defer _ = mlx_array_free(probs_clean);
-    if (mlx_where(&probs_clean, probs_nan, zero_arr, probs, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
-    if (mlx_array_set(&probs, probs_clean) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
+    {
+        var probs_nan = mlx_array_new();
+        defer _ = mlx_array_free(probs_nan);
+        if (mlx_isnan(&probs_nan, probs, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
+        var probs_clean = mlx_array_new();
+        defer _ = mlx_array_free(probs_clean);
+        if (mlx_where(&probs_clean, probs_nan, zero_arr, probs, s) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
+        if (mlx_array_set(&probs, probs_clean) != 0) return failOpInner("runUnfusedSdpaMlx", &.{});
+    }
 
     if (have_visible_key) {
         var probs_vis = mlx_array_new();
