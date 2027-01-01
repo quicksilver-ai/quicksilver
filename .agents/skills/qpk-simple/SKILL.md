@@ -37,7 +37,7 @@ qsrv qwen4
 
 This needs qpk 0.7.3, qsrv 0.1.3 and qwen4 0.2.0, or newer. `qpk i qwen4` installs the newest signed, ready-built release, so nothing is built, and writes a version range such as `^0.2.0` into `quickpack.yaml`. `qpk update` keeps qwen4 0.1.x below 0.2.0. To change to 0.2.0, run `qpk update qsrv`, then `qpk add github:quicksilver-ai/qwen4@^0.2.0`.
 
-If no model pack is installed, `qsrv qwen4` offers the largest one that fits the memory. qsrv 0.1.3 first shows a list of recipes: press Enter for the default, then answer `y` to download the pack. Without a terminal, it prints the install command and stops. To use a pack that you already have, add `--model <model folder>`. The [qwen4 README](https://github.com/quicksilver-ai/qwen4/blob/v0.2.0/README.md#get-a-model-pack) names the model packs.
+If no model pack is installed, `qsrv qwen4` offers the largest one that fits the memory: answer `y` to download it. Before that question, qsrv 0.1.3 shows a list of recipes: press Enter for the default. qsrv 0.1.4 takes the recipe that fits and does not ask. Without a terminal, it prints the install command and stops. To use a pack that you already have, add `--model <model folder>`. The [qwen4 README](https://github.com/quicksilver-ai/qwen4/blob/v0.2.0/README.md#get-a-model-pack) names the model packs.
 
 A package without a signed release is built from source. On a terminal, `qpk i` asks once whether it may build it. In a script, approve first:
 
