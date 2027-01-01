@@ -41,8 +41,9 @@ pub fn parse(allocator: std.mem.Allocator, args: []const []const u8) Error![]Gro
 fn pathInside(folder: []const u8, path: []const u8) ?[]const u8 {
     var dir = std.mem.trimEnd(u8, folder, "/");
     while (std.mem.endsWith(u8, dir, "/.")) dir = std.mem.trimEnd(u8, dir[0 .. dir.len - "/.".len], "/");
+    // For a package built from its own folder, Zig writes `./.` and `./kernels/...`.
     const rel = if (std.mem.eql(u8, dir, "."))
-        path
+        (if (std.mem.startsWith(u8, path, "./")) path["./".len..] else path)
     else if (dir.len > 0 and std.mem.startsWith(u8, path, dir) and path.len > dir.len and path[dir.len] == '/')
         path[dir.len + 1 ..]
     else
@@ -60,12 +61,14 @@ test "group files: several groups, folders with and without a trailing dot" {
         "--group", "ops",    "packages/groups/ops", "packages/groups/ops/kernels/a.qkh.hpp",
         "--group", "fusion", "/store/libs/f/.",     "/store/libs/f/kernels/gfx1151/b.s",
         "--group", "elem",   ".",                   "kernels/c.metal",
+        "--group", "nax",    "./.",                 "./kernels/d.metal",
     });
     defer a.free(files);
     const want = [_][2][]const u8{
         .{ "ops", "kernels/a.qkh.hpp" },
         .{ "fusion", "kernels/gfx1151/b.s" },
         .{ "elem", "kernels/c.metal" },
+        .{ "nax", "kernels/d.metal" },
     };
     try std.testing.expectEqual(want.len, files.len);
     for (want, files) |w, got| {
@@ -83,7 +86,9 @@ test "group files: refuses a file without a group or outside its folder" {
     for ([_][]const u8{ "g/ops2/kernels/a.metal", "g/ops", "g/ops/", "g/ops/../fusion/a.metal", "g/ops//a.metal" }) |path| {
         try std.testing.expectError(error.FileOutsideGroup, parse(a, &.{ "--group", "ops", "g/ops", path }));
     }
-    try std.testing.expectError(error.FileOutsideGroup, parse(a, &.{ "--group", "ops", ".", "/kernels/a.metal" }));
+    for ([_][]const u8{ "/kernels/a.metal", "./../a.metal", "././a.metal" }) |path| {
+        try std.testing.expectError(error.FileOutsideGroup, parse(a, &.{ "--group", "ops", ".", path }));
+    }
 }
 
 test "group files: no leak when memory runs out" {
