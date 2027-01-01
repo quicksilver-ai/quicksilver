@@ -2217,7 +2217,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickcache", .module = core.quickcache },
         },
     });
-    const qe_abi_mod = b.addModule("quickengine_abi", .{
+    // Not exported here: it shares its files with quickengine, so no program can take both.
+    const qe_abi_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickengine/src/abi.zig"),
         .target = target,
         .optimize = optimize,
