@@ -1,7 +1,7 @@
 package:
   name: quickpack
   tag_prefix: qpk
-  version: 0.7.3
+  version: 0.7.4
   license: Apache-2.0
   kind: lib
   description: "YAML-configured Package Manager, Per-Endpoint Module Resolver, Script Runner & Supply-Chain Scanner (qpk) for Quicksilver"
@@ -22,7 +22,7 @@ licenses:
       reason: "negative SPDX license-gate test fixtures (1 line(s))"
     - package: quickpack
       path: packages/quickpack/src/tests.zig
-      sha256: "3c672075b132c1e8ce7308bb13d0f9fccba284e801df3ce14af093a0f5d3d50e"
+      sha256: "8f6184385d8b3995b570399cb254d615f042e384ad19565fe5d9f02578fbf9a9"
       reason: "negative SPDX license-gate test fixtures (16 line(s))"
 
 scripts:

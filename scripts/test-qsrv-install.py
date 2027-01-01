@@ -74,14 +74,20 @@ def main():
             folder = f"{work}/releases/qsrv-v{version}"
             os.makedirs(folder)
             source = f"quickserve-{version}-source.tar.gz"
-            h.run_cmd(["bash", "scripts/qpk-source-archive.sh", "--package=quickserve", f"{folder}/{source}"], cwd=ROOT)
+            # As `qpk publish` packs it: the folder of the package, with the license of the repository.
+            stage = f"{work}/source-{version}"
+            os.makedirs(stage)
+            h.run_cmd(["git", "archive", "-o", f"{stage}.tar", "HEAD:packages/quickserve"], cwd=ROOT)
+            h.run_cmd(["tar", "-xf", f"{stage}.tar", "-C", stage])
+            shutil.copyfile(f"{ROOT}/LICENSE", f"{stage}/LICENSE")
+            h.pack_deterministic_tar_gz(stage, f"{folder}/{source}")
             entries = [{"name": source, "sha256": h.sha256_file(f"{folder}/{source}"), "kind": "source"}]
             for asset in assets:
                 shutil.copyfile(f"{packed}/{asset['name']}", f"{folder}/{asset['name']}")
                 entries.append({**{k: v for k, v in asset.items() if k not in ("schema", "toolchain")}, "kind": "prebuilt"})
             h.sign_release_dir(folder, ssh_key, {
                 "schema": 1, "package": "quickserve", "version": version, "tag": f"qsrv-v{version}",
-                "commit": commit, "source_archive": source, "assets": entries,
+                "commit": commit, "source_archive": source, "source_layout": "package_root", "assets": entries,
             })
             return {"tag": f"qsrv-v{version}", "commit": commit, "dir": folder}
 
