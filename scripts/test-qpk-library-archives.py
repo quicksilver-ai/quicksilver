@@ -59,8 +59,9 @@ def add_archives(h, folder, archives, key, drop=()):
     h.sign_release_dir(str(folder), key, release)
 
 
-def with_github(local_port):
-    """A release server that has the releases on this machine, and asks GitHub for those of quicksilver-ai."""
+def with_github(local_port, tag):
+    """A release server that has one release on this machine, and asks GitHub for the public ones of quicksilver-ai.
+    An install from a lock asks for /download/<tag>/<file>, without the repository, so only one tag can be from here."""
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -74,6 +75,8 @@ def with_github(local_port):
                     headers["Authorization"] = "Bearer " + os.environ["GH_TOKEN"]
             elif self.path.startswith(f"/download/{OFFICIAL}/"):
                 url = f"https://github.com/{OFFICIAL}/releases" + self.path.replace(f"/{OFFICIAL}", "", 1)
+            elif re.fullmatch(r"/download/[^/]+/[^/]+", self.path) and not self.path.startswith(f"/download/{tag}/"):
+                url = f"https://github.com/{OFFICIAL}/releases{self.path}"
             else:
                 url = f"http://127.0.0.1:{local_port}{self.path}"
             try:
@@ -124,7 +127,6 @@ def main():
                 add_archives(h, folder, Path(args.archives), key)
         slugs = {OFFICIAL: releases, OTHER: releases, WITHOUT_KEY: plain}
         servers.append(h.start_local_release_server(str(work / "releases"), slugs, dict.fromkeys(slugs, str(bare))))
-        servers.append(with_github(servers[0].server_port))
         offline = " ".join(f"'{word}'" for word in other.without_network())
 
         def user(name, package, slug, port, redirected, **how):
@@ -171,12 +173,16 @@ def main():
 
         if args.old_qpk:
             trust = f"qpk trust add acme '{h.public_key(key)}'"
-            mixed = (servers[1].server_port, [OTHER, WITHOUT_KEY])
+
+            def mixed(name):
+                servers.append(with_github(servers[0].server_port, by_name[name].tag))
+                return servers[-1].server_port, [OTHER, WITHOUT_KEY]
+
             for name in LIBRARIES:
-                c = user(f"c-{name}", name, OTHER, *mixed, version=args.old_qpk, zig=args.zig)
+                c = user(f"c-{name}", name, OTHER, *mixed(name), version=args.old_qpk, zig=args.zig)
                 if c.ready and c.check(trust):
                     compiles(c, [f"qpk: {name}: no ready-built package for this machine: using the source archive"], [f"qpk: {name}: ready-built for "])
-            d = user("d-quickengine", "quickengine", WITHOUT_KEY, *mixed, version=args.old_qpk, zig=args.zig)
+            d = user("d-quickengine", "quickengine", WITHOUT_KEY, *mixed("quickengine"), version=args.old_qpk, zig=args.zig)
             if d.ready and d.check(trust):
                 rc, text = d.run("qpk lock --endpoint cpu")
                 refused = re.search(r"prebuilt binaries count \(1\) does not match manifest allowlist \(0\)", text)
