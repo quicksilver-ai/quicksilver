@@ -27,7 +27,7 @@ Commit the file in `patches/`, `quickpack.yaml` and `quickpack.lock` together. T
 
 For a change that must fail when the original lines change, write a unified diff and register it with `qpk patch add demo fixes.patch`. Then reinstall and verify as above. Patches apply in manifest order. If the context changes upstream, regenerate the diff against the new source and reinstall.
 
-The patch file must be a regular file inside the project, at most 16 MiB (`MAX_PATCH_BYTES` in `patchsrc.zig`). Before qpk applies a patch or replacement file, it scans the file and blocks it on a HIGH finding.
+The patch file must be a regular file inside the project, at most 16 MiB (`MAX_PATCH_BYTES` in `patchsrc.zig`). Before qpk applies a patch or replacement file, it scans the file and refuses one that a package may not have, such as a native program. Suspicious words in it do not stop the install ([scan rules](QUICKPACK-DESIGN.md#fetch-scan-and-build)).
 
 ## Packages that come with their repository folders
 

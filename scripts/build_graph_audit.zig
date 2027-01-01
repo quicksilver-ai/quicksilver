@@ -705,7 +705,7 @@ fn collectTestReachManifest(
 }
 
 /// Audits the core Quicksilver build graph:
-/// - Every canonical core root (`src/root.zig`, `src/op_contract/root.zig`, `quickformats`,
+/// - Every canonical core root (`src/root.zig`, `quickformats`,
 ///   `quickgroup_llm`, `qs_metal.m`, `qs_metal.h`) is compiled exclusively by `quicksilverModules`.
 /// - Every canonical package-owned leaf (`fsopen`, `qsenv`, `qsgate`, `qsyaml`, `cabi_error`,
 ///   `devmatch`, `quickdevice`, `quickgroup_common_header`, `qd_metal.m`) is compiled exclusively

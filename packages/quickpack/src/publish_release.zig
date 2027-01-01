@@ -1659,6 +1659,7 @@ pub fn buildAndVerifyAutoSourceArchive(
     odb_repo_root_tree: []const u8,
     pkg_rel: []const u8,
     pkg_name: []const u8,
+    neighbours: *const publish_gate.Neighbours,
     commit: []const u8,
     gitlinks: []const []const u8,
     stage_dir: []const u8,
@@ -1704,7 +1705,7 @@ pub fn buildAndVerifyAutoSourceArchive(
     );
     defer unpack_dir.close();
 
-    publish_gate.validateStandaloneArchive(a, unpack_dir.fd, pkg_name) catch |err| switch (err) {
+    publish_gate.validateStandaloneArchive(a, unpack_dir.fd, pkg_name, neighbours) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NotStandalone => return error.NotStandalone,
         else => return error.IoFailed,
@@ -4257,7 +4258,8 @@ test "error-path: sourceLayoutForPublish, buildAndVerifyAutoSourceArchive" {
             if (verifySuppliedSourceArchive(alloc, io_h, odb_p, "packages/demo", "demo", "0.1.0", "demo-v0.1.0", true, null, &.{}, st_p, tar_p, .{ .path_override = "/nonexistent" })) |_| {} else |err| {
                 if (err == error.OutOfMemory) return err;
             }
-            if (buildAndVerifyAutoSourceArchive(alloc, io_h, odb_p, odb_p, "packages/demo", "demo", "0123456789abcdef0123456789abcdef01234567", &.{}, st_p, .{ .path_override = "/nonexistent" })) |_| {} else |err| {
+            const neighbours: publish_gate.Neighbours = .{ .repo = null, .pkg_rel = "packages/demo", .deps = &.{} };
+            if (buildAndVerifyAutoSourceArchive(alloc, io_h, odb_p, odb_p, "packages/demo", "demo", &neighbours, "0123456789abcdef0123456789abcdef01234567", &.{}, st_p, .{ .path_override = "/nonexistent" })) |_| {} else |err| {
                 if (err == error.OutOfMemory) return err;
             }
         }

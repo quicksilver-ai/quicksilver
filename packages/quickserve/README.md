@@ -104,6 +104,7 @@ This needs `qpk` 0.7.2 or newer, and installs the signed, ready-built `qwen4` re
 | Command | What it does |
 | --- | --- |
 | `qsrv` | Starts the server, by default on `127.0.0.1:8080`. |
+| `qsrv <engine>` | Starts the server with the installed engine of that name, for example `qsrv qwen4`. It is a short form of `qsrv --engine <engine>` and takes the same options. If several engines are installed, the name chooses one. |
 | `qsrv recipe show` | Prints the detected device and every setting with its source. It loads no model. `--json` prints JSON. On a machine with several GPUs of the chosen maker, it exits with status 1 and the multi-GPU message below. |
 | `qsrv recipe help` | Lists the engine's own options, with the value that each one has now. It loads the engine library, but no model. `--json` prints JSON. |
 | `qsrv check-abi [--engine <pkg\|path>] [--json]` | For authors of model engines. Checks that `qsrv` can use the engine library: its functions, option list and recipes, and that it refuses a model folder without a model and bad options with a reason. It needs no weights and starts no server. A plugin that crashes or hangs is a failed check. The exit code is 0 if no check failed, 1 if one failed and 2 for wrong usage. It generates no tokens, so it does not test requests. It does not show whether the engine used the GPU before it refused, or that bad options were the reason for a refusal. With a library path it skips the recipes, because it does not know the package. |
@@ -176,6 +177,7 @@ When the server does not start:
 | Message | What to do |
 | --- | --- |
 | `failed to open builtin engine … no quickengine model backend registered` | `qsrv` found no engine. Install one, or pass `--engine`. |
+| `engine '…' is not installed (installed here for backend '…': …); run …` | The name after `qsrv` or `--engine` is not an installed engine. Correct it, or run the command in the message. |
 | `failed to open engine '…' … no quickengine model backend registered` | The library registered no model when it was loaded. See the [quickengine README](../quickengine/README.md#errors-and-limits). |
 | `failed to open engine '…' (InvalidEngineAbi): legacy qs_engine_v1 ABI is removed; …` | The engine was built with an older version of Quicksilver. Install or build a newer one. |
 | `failed to open engine '…' (EngineSymbolNotFound)` | The file is a library, but not an engine. Check the path. |
@@ -231,6 +233,13 @@ zig build quickserve-quicktok-test -Dprecompile-metal=false
 ```
 
 The second command runs the HTTP tests with the real tokenizer.
+
+One more test needs a GPU, a real engine and two different packs of one model. It runs `qsrv kl-eval` on them and checks the report, not the size of the difference:
+
+```sh
+KL_TEST_ENGINE=<library> KL_TEST_REF_PACK=<folder> KL_TEST_PACK=<folder> \
+  zig build qsrv-kl-eval-packs-test -Dprecompile-metal=false
+```
 
 quickserve needs [quickengine](../quickengine/README.md), [quicktok](../quicktok/README.md), [quickstream](../quickstream/README.md), [quickdevice](../quickdevice/README.md), [quickpack](../quickpack/README.md) and the small packages in the [package overview](../README.md). No other package needs it.
 

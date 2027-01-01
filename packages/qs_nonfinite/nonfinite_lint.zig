@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Reusable static source-lint scanner and single-owner header export for
-//! Quicksilver kernel non-finite propagation (`src/metal/qs_nonfinite.h`).
+//! Quicksilver kernel non-finite propagation (`packages/qs_nonfinite/qs_nonfinite.h`).
 //!
 //! Enforces the kernel non-finite invariant statically over the C/C++/MSL
 //! line-spliced, comment-stripped, `#define`-aware token stream:
@@ -15,7 +15,7 @@
 
 const std = @import("std");
 
-pub const QS_NONFINITE_HEADER_PATH: []const u8 = "src/metal/qs_nonfinite.h";
+pub const QS_NONFINITE_HEADER_PATH: []const u8 = "packages/qs_nonfinite/qs_nonfinite.h";
 pub const INCLUDE_MARKER: []const u8 = "#include \"qs_nonfinite.h\"";
 pub const REQUIRE_MARKER: []const u8 = "// QS_REQUIRES: qs_nonfinite.h";
 

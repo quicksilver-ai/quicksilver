@@ -353,7 +353,7 @@ When a command stops with an error, the last line is `error: <Name>`. The lines 
 | `ResolutionDrift` | `quickpack.yaml` and the lock do not agree. Run `qpk lock`, then `qpk install`. |
 | `IncompleteResolution` | The lock is not complete, or has entries that `qpk` cannot confirm. Run `qpk install`. |
 | `NoSectionForBackend` | The lock does not cover this kind of computer. See [Share a project](#share-a-project). |
-| `SecurityScanFailed` | The scan found suspicious code, or a build did not produce the library that the package declares. The line above the error says which. |
+| `SecurityScanFailed` | The package has a file that it may not have, such as a pickle file or a native program that it does not declare, or a build did not produce the library that the package declares. The line above the error says which. |
 | `UnboundEdge` | `quickpack.yaml` names a package that is not in the lock. Run `qpk lock`, then `qpk install`. |
 | `RecoveryRequired` | An earlier command was interrupted. Run `qpk recover`, or `qpk recover -g` for packages that you installed for yourself. |
 | `LegacyLockfile` | An older version of `qpk` wrote the lock. Run `qpk lock`, then `qpk install`. |
@@ -367,7 +367,7 @@ When a command stops with an error, the last line is `error: <Name>`. The lines 
 | `spdx=MISSING` from `qpk licenses` | A package has no license. For your own project, add `license:` under `package:`. |
 
 - If two `qpk` commands run in one project, the second one waits for the first.
-- `qpk scan` searches for known patterns. A clean result does not prove that a package is safe.
+- An install refuses files that a package may not have, such as pickle files and native programs that it does not declare. Suspicious words, such as a download piped to a shell, are only warnings. `qpk scan` lists them. A clean result does not prove that a package is safe.
 
 ## Learn more
 

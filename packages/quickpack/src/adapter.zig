@@ -2272,7 +2272,7 @@ test "error-path: synthesizeFromMonorepoClosure" {
     defer reread.deinit();
     try std.testing.expectEqual(manifest.DepKind.lib, reread.package_kind.?);
     try std.testing.expectEqualStrings("packages/subpkg/include/subpkg.h", reread.package_header.?);
-    try std.testing.expect(reread.security_policy.?.hasWaiverForPath("packages/subpkg/tools/setup.sh"));
+    try std.testing.expectEqualStrings("packages/subpkg/tools/setup.sh", reread.security_policy.?.waive.items[0].path);
 
     const ep = synth.manifest.?.entrypoints.get("default").?;
     try std.testing.expectEqualStrings("packages/subpkg/zig-out/lib/libsubpkg{ext}", ep.library);
