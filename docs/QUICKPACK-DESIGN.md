@@ -85,6 +85,12 @@ A build runs in an isolated disposable scratch directory as the calling user, in
 
 A build starts at the root of the package. A shell command in exactly the form `cd '<folder>' && <command>` starts in that folder instead, and qpk runs only `<command>`. qpk writes this form for a package in a subfolder of its repository, and treats it the same when an author writes it. The folder must be a relative path inside the package without `..`, and no part of it can be a link; if not, the build stops with an error. A leading `./` and a trailing `/` make no difference. The approval and the lock keep the whole text.
 
+An install runs at most one command for a package (`resolveBuildCommand` in [manifest.zig](../packages/quickpack/src/manifest.zig)): the `build:` of the dependency or of the entrypoint, or, for a package with `bin:` and without entrypoints, its `scripts.build`. It runs no other script. A library without such a command is only source for other builds, so qpk builds nothing and asks nothing. A package that qpk built must then have every program that its `bin:` names.
+
+An install first fetches and checks all packages. Then it knows every build, its key and its order, and checks all approvals before the first build runs (`buildPackages` in [fetcher.zig](../packages/quickpack/src/fetcher.zig)). A build runs after the builds of everything that it needs.
+
+A build finds the packages that it needs, over all levels, in the same build folder (`layOutBuild`). A package of the same repository lies at its `subdir:`, so a path such as `../qsyaml` in `build.zig.zon` works as in the repository. A package from another repository lies in `.quickpack/<kind>/<name>` at the top. Two packages at the same place, or one inside another, stop the install. Only the folder of the package itself is kept after the build. Weights are never copied into a build. The build key covers the place and the key of each of these packages, or the digest of its files if it has no build. So a change in one of them builds every package above it again, after a new approval. A package that qpk fetched with the folders of its repository (`monorepo_closure`) brings its own copies and gets no others.
+
 **Proposed.**
 
 - Mark a required build that was skipped as incomplete, so that `qpk run` cannot load it. Today `qpk run` checks only the section fingerprint and that each locked package is present ([runner.zig](../packages/quickpack/src/runner.zig)).

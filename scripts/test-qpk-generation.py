@@ -753,6 +753,29 @@ def nested_packages_in_one_build(p: Project) -> None:
     assert not p.file("top", "data").exists(), "a failed install left files"
 
 
+def program_from_source(p: Project) -> None:
+    """A package that brings a command is built with its own `scripts.build`, and must then have the program."""
+    dep = p.depend("dep")
+    manifest = dep / "quickpack.yaml"
+    plain = manifest.read_text()
+    script = "scripts:\n  build: mkdir -p out && echo '#!/bin/sh' > out/tool && chmod 755 out/tool\n"
+    manifest.write_text(plain + script)
+    p.ok("install")
+    assert not p.file("dep", "out").exists(), "the script of a package without a command ran"
+    manifest.write_text(plain + "bin:\n  tool: out/tool\n" + script)
+    r = p.run("install")
+    assert r.returncode != 0 and r.stderr.strip().endswith("error: BuildApprovalRequired"), r.stderr[-400:]
+    p.ok("approve", "dep")
+    p.ok("install")
+    assert p.file("dep", "out/tool").exists(), "the program was not built"
+    p.ok("verify")
+    manifest.write_text(plain + "bin:\n  tool: out/other\n" + script)
+    p.ok("approve", "dep")
+    r = p.run("install")
+    assert r.returncode != 0 and r.stderr.strip().endswith("error: BinTargetNotFound"), r.stderr[-400:]
+    assert p.file("dep", "out/tool").exists(), "a failed install changed the project"
+
+
 def failed_build_leaves_nothing(p: Project) -> None:
     """The second build fails. The project stays empty, and the next install runs only what is missing."""
     log = p.root / "log"
@@ -1409,6 +1432,7 @@ CASES = (
     builds_in_a_circle,
     nested_packages_in_one_build,
     failed_build_leaves_nothing,
+    program_from_source,
     lock_of_an_older_qpk_stays,
     unusual_lock_of_an_older_qpk_stays,
     rewrite_stays_readable,

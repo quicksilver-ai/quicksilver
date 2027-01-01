@@ -1039,8 +1039,9 @@ pub fn resolveDepEntrypointPtrWithSource(
 
 /// Single owner for build-command resolution across `qpk install` and `qpk build` / `qpk run build` (#1274):
 /// - `.install`: preserves canonical `#786` consumer/package entrypoint precedence, resolving
-///   each `BuildSpec` for `target_os`, and never executes a third-party package's `scripts.build`
-///   or implicit `build.zig`.
+///   each `BuildSpec` for `target_os`. Without an entrypoint and a `build:` of the consumer, a package
+///   that brings commands (`bin:`) is built with its `scripts.build` (#2380). It never runs another
+///   script, the `scripts.build` of a package without commands, or an implicit `build.zig`.
 /// - `.local`: `entrypoints.<ep>.build` -> `entrypoints.default.build` -> `scripts.build` ->
 ///   implicit `["zig", "build"]` when `has_build_zig` is true.
 pub fn resolveBuildCommand(input: BuildResolveInput) ?BuildCommandView {
@@ -1050,8 +1051,12 @@ pub fn resolveBuildCommand(input: BuildResolveInput) ?BuildCommandView {
                 if (dep.build_cmd) |*bc| bc.resolveForOs(input.target_os) else null
             else
                 null;
-            const resolved = resolveDepEntrypointPtrWithSource(input.dep, input.pkg, input.endpoint) orelse
-                return dep_cmd;
+            const resolved = resolveDepEntrypointPtrWithSource(input.dep, input.pkg, input.endpoint) orelse {
+                if (dep_cmd != null) return dep_cmd;
+                const pkg = input.pkg orelse return null;
+                if (pkg.bin.count() == 0 or pkg.entrypoints.count() > 0) return null;
+                return if (pkg.build_script) |*bs| bs.resolveForOs(input.target_os) else null;
+            };
             const ep_cmd: ?BuildCommandView = if (resolved.spec.build) |*b| b.resolveForOs(input.target_os) else null;
             return switch (resolved.source) {
                 .consumer_specific, .package_specific, .consumer_default => ep_cmd orelse dep_cmd,

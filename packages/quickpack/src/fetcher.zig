@@ -98,6 +98,10 @@ pub const FetchError = error{
     StoreMiss,
     InvalidReceipt,
     ResolutionDrift,
+    InvalidBinEntry,
+    BinTargetNotFound,
+    BinTargetNotRegular,
+    BinTargetNotExecutable,
     NoSpace,
     IoFailed,
     OutOfMemory,
@@ -6772,6 +6776,13 @@ fn runPackageBuild(
     if (dep.kind == .backend) {
         try validateBackendLibraries(allocator, install_rel, dep, build.pkg, active_endpoint, options.target_triple.os);
     }
+    if (build.pkg) |pkg| if (pkg.bin.count() > 0) {
+        var dir = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
+        defer dir.close();
+        for (pkg.bin.keys(), pkg.bin.values()) |command, program| {
+            try @import("bin_links.zig").checkProgram(allocator, dir.fd, install_rel, slot_name, command, program);
+        }
+    };
 
     // Publish built tree to shared store and record per-generation `.qpk-receipt` (#1272).
     {
