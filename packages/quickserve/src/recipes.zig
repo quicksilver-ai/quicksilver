@@ -197,6 +197,17 @@ pub const ResolvedServe = struct {
     pub fn memoryBudgetBytes(self: *const ResolvedServe) u64 {
         return std.math.mul(u64, self.memory_budget_mb, 1024 * 1024) catch std.math.maxInt(u64);
     }
+
+    /// For a model that does not fit: what set the budget, and what helps. `formatStartupLine` names the recipe.
+    pub fn memoryBudgetHint(self: *const ResolvedServe) []const u8 {
+        const smaller = "a smaller model, a smaller --context, or a lower --max-concurrent.";
+        const src = self.memory_budget_source;
+        if (self.memory_budget_clamped_from_mb != null or std.mem.eql(u8, src, "device-alloc-ceiling"))
+            return "This is the most that this machine can give a model. Use " ++ smaller;
+        if (std.mem.eql(u8, src, "flag")) return "--memory-budget-mb set this limit. Raise it, or use " ++ smaller;
+        if (std.mem.eql(u8, src, "env")) return "QSRV_MEMORY_BUDGET_MB set this limit. Raise it, or use " ++ smaller;
+        return "The recipe set this limit. Use " ++ smaller;
+    }
 };
 
 pub const Diagnostic = struct {
@@ -606,6 +617,7 @@ pub fn formatMismatchReasonAlloc(allocator: Allocator, outcome: *const qd.devmat
     var detail_buf: [256]u8 = undefined;
     const pred = outcome.mismatch_predicate orelse "target";
     const reason = outcome.mismatch_reason orelse "mismatch";
+    if (outcome.mismatch_values) |values| return std.fmt.allocPrint(allocator, "{s}: {f}", .{ reason, values });
     if (outcome.formatDetail(&detail_buf)) |det| {
         return std.fmt.allocPrint(allocator, "{s}: {s} ({s})", .{ pred, reason, det });
     }
@@ -1148,7 +1160,7 @@ pub fn resolveServeConfig(
         var ov = try parseServeBlock(allocator, r.payload_raw, r.path, diag);
         defer ov.deinit(allocator);
 
-        // 0 means "not set" for these three, here and for the flags below.
+        // In recipe YAML, 0 means "not set" so a child omits a knob without clearing its parent.
         if (ov.context) |v| {
             if (v > 0) {
                 ctx_val = v;
@@ -1225,10 +1237,8 @@ pub fn resolveServeConfig(
         }
     }
     if (input.flags.max_concurrent) |v| {
-        if (v > 0) {
-            mc_val = v;
-            mc_src = "flag";
-        }
+        mc_val = v;
+        mc_src = "flag";
     }
     if (input.flags.memory_budget_mb) |v| {
         if (v > 0) {
@@ -1606,12 +1616,21 @@ pub fn formatRecipeShow(
         }
         try writer.writeAll("values:\n");
         for (resolved.traces) |t| {
-            try writer.print("  {s}: {s} -> {s} from {s}\n", .{
-                t.key,
-                t.default_value,
-                t.effective_value,
-                t.source,
-            });
+            if (std.mem.eql(u8, t.key, "max_concurrent")) {
+                try writer.print("  {s}: {s} -> {s} from {s} (0 = auto)\n", .{
+                    t.key,
+                    t.default_value,
+                    t.effective_value,
+                    t.source,
+                });
+            } else {
+                try writer.print("  {s}: {s} -> {s} from {s}\n", .{
+                    t.key,
+                    t.default_value,
+                    t.effective_value,
+                    t.source,
+                });
+            }
         }
         return;
     }
@@ -1695,7 +1714,8 @@ pub const EngineOptionList = union(enum) {
     listed: *const qe.OptionsSchema,
     /// The engine declares no list.
     none,
-    not_built,
+    /// For the packages of the project, or for the user's own.
+    not_built: qpl.Scope,
     load_failed,
 
     /// The options that can be shown, or null.
@@ -1713,15 +1733,24 @@ pub const EngineOptionList = union(enum) {
         };
     }
 
-    fn notice(self: EngineOptionList) []const u8 {
-        return switch (self) {
+    fn writeNotice(self: EngineOptionList, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        return w.writeAll(switch (self) {
             .listed => "The engine's option list has a newer format than this qsrv can read. Update qsrv to see the descriptions.",
             .none => "The engine does not declare its options.",
-            .not_built => "The engine is not built, so its options cannot be described. Build or install it first (`qpk build`).",
+            .not_built => |scope| return w.print("The engine is not built, so its options cannot be described. Build or install it first ({f}).", .{builtText(scope)}),
             .load_failed => "The engine library is missing or cannot be loaded, so its options cannot be described. Check the path, or build or install the engine.",
-        };
+        });
     }
 };
+
+/// The command that builds an engine that is there but not built. A project builds its own engine; one
+/// of the user's own packages is built by its install.
+fn builtText(scope: qpl.Scope) @TypeOf(qpl.commandText(scope, &.{})) {
+    return switch (scope) {
+        .project => qpl.commandText(scope, &.{.{ .id = .build }}),
+        .user => qpl.commandText(scope, &.{.{ .id = .install }}),
+    };
+}
 
 const OPTION_TRACE_PREFIX = "engine_options.";
 
@@ -1806,7 +1835,7 @@ fn displayJsonValue(aa: Allocator, json: []const u8) Allocator.Error![]const u8 
 }
 
 /// Writes characters that can control a terminal as `\uXXXX`.
-fn escapeTerminalControls(aa: Allocator, text: []const u8) Allocator.Error![]const u8 {
+pub fn escapeTerminalControls(aa: Allocator, text: []const u8) Allocator.Error![]const u8 {
     if (qe.isOneLineText(text)) return text;
     const view = std.unicode.Utf8View.init(text) catch return "(not valid UTF-8)";
     var out: std.ArrayListUnmanaged(u8) = .empty;
@@ -1866,7 +1895,10 @@ pub fn formatRecipeHelp(
     }
     try writer.writeByte('\n');
     const listed = list.specs() != null;
-    if (!listed) try writer.print("{s}\n\n", .{list.notice()});
+    if (!listed) {
+        try list.writeNotice(writer);
+        try writer.writeAll("\n\n");
+    }
     try writer.writeAll("Engine options (set in a recipe's serve.engine_options, or with --engine-options '{\"name\":value}')\n");
 
     const Row = struct { name: []const u8, type: []const u8, value: []const u8, source: []const u8, spec: ?*const qe.OptionSpec };
@@ -2006,7 +2038,8 @@ fn writeRecipeHelpJson(
 
 pub const EffectiveProjectDir = struct {
     path: []u8,
-    using_global: bool,
+    /// Whose packages these are.
+    scope: qpl.Scope,
 
     pub fn deinit(self: *EffectiveProjectDir, allocator: Allocator) void {
         allocator.free(self.path);
@@ -2032,9 +2065,9 @@ pub fn resolveEffectiveProjectDir(
         // A link in place of the folder is refused, as `qpk` does.
         if (try fsopen.statOptional(allocator, fsopen.CWD, dir, .{ .source = .typed, .max_bytes = 0 }, .directory) != null and
             try qpl.hasManifest(allocator, dir))
-            return .{ .path = try allocator.dupe(u8, dir), .using_global = true };
+            return .{ .path = try allocator.dupe(u8, dir), .scope = .of(false, applies) };
     }
-    return .{ .path = try allocator.dupe(u8, project_dir), .using_global = false };
+    return .{ .path = try allocator.dupe(u8, project_dir), .scope = .project };
 }
 
 test "error-path: resolveEffectiveProjectDir" {
@@ -2051,19 +2084,84 @@ test "error-path: resolveEffectiveProjectDir" {
         fn body(a: Allocator, dir: []const u8) !void {
             var found = try resolveEffectiveProjectDir(a, dir, null, dir);
             defer found.deinit(a);
-            try std.testing.expect(found.using_global);
+            try std.testing.expectEqual(qpl.Scope.user, found.scope);
             var own = try resolveEffectiveProjectDir(a, found.path, null, dir);
             defer own.deinit(a);
-            try std.testing.expect(!own.using_global);
+            try std.testing.expectEqual(qpl.Scope.project, own.scope);
         }
     }.body, .{home});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: enforceSingleGpuForVendor, checkPromptOnlyAmbiguousVendor" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+
+    var nv0 = try qd.testProfile(gpa, .{
+        .name = "nv0",
+        .vendor = qd.Vendor.nvidia,
+        .arch = qd.Arch.x86_64,
+        .os = qd.Os.linux,
+        .chip = "NVIDIA RTX 5090 A",
+        .gpu_family = "sm120",
+        .vram_gb = @as(u32, 32),
+        .endpoints = @as([]const []const u8, &.{"cuda"}),
+    }, .host);
+    defer nv0.deinit(gpa);
+
+    var nv1 = try qd.testProfile(gpa, .{
+        .name = "nv1",
+        .vendor = qd.Vendor.nvidia,
+        .arch = qd.Arch.x86_64,
+        .os = qd.Os.linux,
+        .chip = "NVIDIA RTX 5090 B",
+        .gpu_family = "sm120",
+        .vram_gb = @as(u32, 32),
+        .endpoints = @as([]const []const u8, &.{"cuda"}),
+    }, .host);
+    defer nv1.deinit(gpa);
+
+    var gpus = [_]qd.ProbedGpu{
+        .{ .id = "0000:01:00.0", .profile = nv0, .endpoints = &.{"cuda"} },
+        .{ .id = "0000:02:00.0", .profile = nv1, .endpoints = &.{"cuda"} },
+    };
+    const res: qd.DeviceResolution = .{
+        .profile = nv0,
+        .devices = &gpus,
+        .device_id = "0000:01:00.0",
+        .backend = "cuda",
+    };
+    const cuda_only = [_][]const u8{"cuda"};
+    const choices = [_]qd.devmatch.DeviceChoice{
+        .{ .device_id = "0000:01:00.0", .chip = "NVIDIA RTX 5090 A", .backends = &cuda_only },
+        .{ .device_id = "0000:02:00.0", .chip = "NVIDIA RTX 5090 B", .backends = &cuda_only },
+    };
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, r: *const qd.DeviceResolution, ch: []const qd.devmatch.DeviceChoice) !void {
+            var d1: Diagnostic = .{};
+            if (enforceSingleGpuForVendor(a, r, &d1)) |_| {
+                return error.TestUnexpectedResult;
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.MultipleGpusOfSameVendor => {},
+            }
+            var d2: Diagnostic = .{};
+            if (checkPromptOnlyAmbiguousVendor(a, ch, &d2)) |_| {
+                return error.TestUnexpectedResult;
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.MultipleGpusOfSameVendor => {},
+            }
+        }
+    }.body, .{ &res, &choices });
     try std.testing.expect(runs >= 2);
 }
 
 /// Says that the user's own packages are used, and where they are. `qsrv` prints it before anything
 /// that depends on them.
 pub fn writeUserPackagesLine(w: *std.Io.Writer, res: *const ProjectBackendResolution) std.Io.Writer.Error!void {
-    if (!res.using_global_store) return;
+    if (res.scope != .user) return;
     try w.print("qsrv: no quickpack.yaml in this folder; using your packages in {s}\n", .{res.effective_project_dir});
     try w.flush();
 }
@@ -2071,7 +2169,7 @@ pub fn writeUserPackagesLine(w: *std.Io.Writer, res: *const ProjectBackendResolu
 pub const ProjectBackendResolution = struct {
     resolution: qd.DeviceResolution,
     effective_project_dir: []u8,
-    using_global_store: bool = false,
+    scope: qpl.Scope,
     in_qpk_project: bool = false,
     is_builtin_engine: bool = true,
     selected_engine_name: ?[]u8 = null,
@@ -2097,7 +2195,7 @@ pub const ResolveProjectBackendOptions = struct {
     builtin_backends: []const []const u8 = &qd.backend_catalog.ALL_BACKEND_SHORTHANDS,
     explicit_endpoint: ?[]const u8 = null,
     env_endpoint: ?[]const u8 = null,
-    probe_options: qd.ProbeOptions = .{},
+    probe_options: qd.ProbeOptions = .{ .overlays = null },
     synthetic_host: ?*const qd.HostProbe = null,
     picker: ?PickerIo = null,
     diag: ?*Diagnostic = null,
@@ -2142,13 +2240,8 @@ pub const ResolveProjectModelOptions = struct {
     picker: ?PickerIo = null,
     /// Callback invoked ONLY after explicit interactive `y`/`yes` confirmation on a TTY (#1456).
     install_weight_fn: ?WeightInstallFn = null,
-    /// True if `project_dir` is the folder of the user's own packages.
-    user_packages: bool = false,
-
-    /// What every `qpk` command that `qsrv` names needs, to reach the user's own packages.
-    fn globalFlag(self: *const ResolveProjectModelOptions) []const u8 {
-        return if (self.user_packages) " -g" else "";
-    }
+    /// Whose packages `project_dir` has. Every `qpk` command in a message depends on it.
+    scope: qpl.Scope,
 };
 
 fn isSafeWeightName(name: []const u8) bool {
@@ -2228,32 +2321,29 @@ fn promptAndInstallDeclaredWeight(
     }
 
     const pk = opts.picker orelse {
-        setDiag(diag, "{s}weight pack '{s}' ({s}) is not installed; run `qpk install{s} --weight {s}`", .{
+        setDiag(diag, "{s}weight pack '{s}' ({s}) is not installed; run {f}", .{
             context_prefix,
             w.name,
             meta,
-            opts.globalFlag(),
-            w.name,
+            qpl.commandText(opts.scope, &.{.{ .id = .install, .args = &.{ "--weight", w.name } }}),
         });
         return error.ModelPackMissing;
     };
     const install_fn = opts.install_weight_fn orelse {
-        setDiag(diag, "{s}weight pack '{s}' ({s}) is not installed; run `qpk install{s} --weight {s}`", .{
+        setDiag(diag, "{s}weight pack '{s}' ({s}) is not installed; run {f}", .{
             context_prefix,
             w.name,
             meta,
-            opts.globalFlag(),
-            w.name,
+            qpl.commandText(opts.scope, &.{.{ .id = .install, .args = &.{ "--weight", w.name } }}),
         });
         return error.ModelPackMissing;
     };
     if (!pk.is_tty) {
-        setDiag(diag, "{s}weight pack '{s}' ({s}) is not installed; run `qpk install{s} --weight {s}`", .{
+        setDiag(diag, "{s}weight pack '{s}' ({s}) is not installed; run {f}", .{
             context_prefix,
             w.name,
             meta,
-            opts.globalFlag(),
-            w.name,
+            qpl.commandText(opts.scope, &.{.{ .id = .install, .args = &.{ "--weight", w.name } }}),
         });
         return error.ModelPackMissing;
     }
@@ -2261,34 +2351,32 @@ fn promptAndInstallDeclaredWeight(
     var prompt_buf: [1024]u8 = undefined;
     const prompt = std.fmt.bufPrint(
         &prompt_buf,
-        "{s}weight pack '{s}' ({s}) is not installed.\nInstall via `qpk install{s} --weight {s}` now? [y/N] ",
-        .{ context_prefix, w.name, meta, opts.globalFlag(), w.name },
+        "{s}weight pack '{s}' ({s}) is not installed.\nInstall via {f} now? [y/N] ",
+        .{ context_prefix, w.name, meta, qpl.commandText(opts.scope, &.{.{ .id = .install, .args = &.{ "--weight", w.name } }}) },
     ) catch "Install weight pack via qpk now? [y/N] ";
 
     const accepted = try confirmYesNo(pk.reader, pk.writer, prompt);
     if (!accepted) {
-        setDiag(diag, "declined installing weight pack '{s}'; run `qpk install{s} --weight {s}` or pass --model <dir>", .{
+        setDiag(diag, "declined installing weight pack '{s}'; run {f} or pass --model <dir>", .{
             w.name,
-            opts.globalFlag(),
-            w.name,
+            qpl.commandText(opts.scope, &.{.{ .id = .install, .args = &.{ "--weight", w.name } }}),
         });
         return error.WeightInstallDeclined;
     }
 
     install_fn(allocator, io, opts.project_dir, w.name, opts.endpoint) catch |err| {
-        setDiag(diag, "`qpk install{s} --weight {s}` failed ({s}); run it again yourself", .{
-            opts.globalFlag(),
-            w.name,
+        setDiag(diag, "{f} failed ({s}); run it again yourself", .{
+            qpl.commandText(opts.scope, &.{.{ .id = .install, .args = &.{ "--weight", w.name } }}),
             @errorName(err),
         });
         return err;
     };
 
     var pkg = qpl.resolvePackage(allocator, io, opts.project_dir, .weight, w.name) catch |err| {
-        setDiag(diag, "weight pack '{s}' was not found in .quickpack/weights/ after install ({s}): {s}", .{
+        setDiag(diag, "weight pack '{s}' was not found in .quickpack/weights/ after install ({s}): {f}", .{
             w.name,
             @errorName(err),
-            qpl.errorHintFor(err, opts.user_packages),
+            qpl.errorHintFor(err, opts.scope),
         });
         return err;
     };
@@ -2323,7 +2411,7 @@ fn formatPackageList(buf: []u8, names: []const []u8) []const u8 {
     return buf[0..pos];
 }
 
-fn isDirectLibraryPath(arg: []const u8) bool {
+pub fn isDirectLibraryPath(arg: []const u8) bool {
     return std.mem.indexOfScalar(u8, arg, '/') != null or
         std.mem.endsWith(u8, arg, ".dylib") or
         std.mem.endsWith(u8, arg, ".so");
@@ -2372,16 +2460,16 @@ fn formatLockDisplay(buf: []u8, project_dir: []const u8) []const u8 {
 fn setLockDiag(diag: ?*Diagnostic, project: *const EffectiveProjectDir, err: anyerror, triple_opt: ?qpl.TargetTriple) void {
     var path_buf: [512]u8 = undefined;
     const lock_path = formatLockDisplay(&path_buf, project.path);
-    const hint = qpl.errorHintFor(err, project.using_global);
+    const hint = qpl.errorHintFor(err, project.scope);
     switch (err) {
         error.LegacyLockfile => setDiag(
             diag,
-            "'{s}' uses a legacy lockfile format ({s}): {s}",
+            "'{s}' uses a legacy lockfile format ({s}): {f}",
             .{ lock_path, @errorName(err), hint },
         ),
         error.LockFromEarlierQpk => setDiag(
             diag,
-            "'{s}' was written by an earlier qpk ({s}): {s}",
+            "'{s}' was written by an earlier qpk ({s}): {f}",
             .{ lock_path, @errorName(err), hint },
         ),
         error.LockSectionMissing => {
@@ -2392,26 +2480,27 @@ fn setLockDiag(diag: ?*Diagnostic, project: *const EffectiveProjectDir, err: any
                 "unknown";
             setDiag(
                 diag,
-                "'{s}' has no section for target '{s}' ({s}): {s}",
+                "'{s}' has no section for target '{s}' ({s}): {f}",
                 .{ lock_path, tri_str, @errorName(err), hint },
             );
         },
         error.ResolutionDrift => setDiag(
             diag,
-            "'{s}' is out of date with quickpack.yaml ({s}): {s}",
+            "'{s}' is out of date with quickpack.yaml ({s}): {f}",
             .{ lock_path, @errorName(err), hint },
         ),
         error.LockfileMalformed => setDiag(
             diag,
-            "'{s}' is unreadable or malformed ({s}): {s}",
+            "'{s}' is unreadable or malformed ({s}): {f}",
             .{ lock_path, @errorName(err), hint },
         ),
         error.ManifestMalformed => setDiag(
             diag,
-            "the quickpack.yaml beside '{s}' is missing or malformed ({s}): {s}",
+            "the quickpack.yaml beside '{s}' is missing or malformed ({s}): {f}",
             .{ lock_path, @errorName(err), hint },
         ),
-        else => {},
+        // Only here is it known whose packages they are.
+        else => if (diag) |d| if (d.message().len == 0) setDiag(d, "failed to resolve backend/lock ({s}): {f}", .{ @errorName(err), hint }),
     }
 }
 
@@ -2421,18 +2510,18 @@ fn setEngineResolveDiag(
     name: []const u8,
     backend: []const u8,
     err: qpl.LookupError,
-    user_packages: bool,
+    scope: qpl.Scope,
 ) void {
-    const hint = qpl.errorHintFor(err, user_packages);
+    const hint = qpl.errorHintFor(err, scope);
     if (is_models_store) {
-        setDiag(diag, "model engine '{s}' in .quickpack/models/ could not be loaded for backend '{s}' ({s}): {s}", .{
+        setDiag(diag, "model engine '{s}' in .quickpack/models/ could not be loaded for backend '{s}' ({s}): {f}", .{
             name,
             backend,
             @errorName(err),
             hint,
         });
     } else {
-        setDiag(diag, "engine package '{s}' could not be resolved for backend '{s}' ({s}): {s}", .{
+        setDiag(diag, "engine package '{s}' could not be resolved for backend '{s}' ({s}): {f}", .{
             name,
             backend,
             @errorName(err),
@@ -2478,9 +2567,141 @@ fn resolveInstalledEnginePackage(
                 return .{ .name = name_dup, .pkg_dir = dir_dup, .lib_path = null };
             } else |_| {}
         }
-        setEngineResolveDiag(diag, is_models_store, name, backend, err, project.using_global);
+        setEngineResolveDiag(diag, is_models_store, name, backend, err, project.scope);
         return err;
     }
+}
+
+fn vendorForBackend(backend: []const u8) qd.Vendor {
+    const canon = qd.backend_catalog.canonicalBackendName(backend) orelse backend;
+    const entry = qd.backend_catalog.byShorthand(canon) orelse return .unknown;
+    return switch (entry.kind) {
+        .metal => .apple,
+        .cuda => .nvidia,
+        .hip, .rdna4_hsa => .amd,
+    };
+}
+
+fn formatCardLabel(w: *std.Io.Writer, chip: []const u8, id: []const u8) !void {
+    if (chip.len > 0 and !std.mem.eql(u8, chip, id)) {
+        try w.print("{s} ({s})", .{ chip, id });
+    } else if (id.len > 0) {
+        try w.writeAll(id);
+    } else {
+        try w.writeAll(chip);
+    }
+}
+
+/// Fails closed when the chosen GPU backend has two or more GPUs of the same maker on this host
+/// (#2200): `qsrv` cannot yet pass a chosen card to the engine, so opening the engine could use
+/// a different card than the one whose recipe and memory budget were selected.
+///
+/// Single owner for AMD, NVIDIA, and Apple alike:
+/// - `cpu` backend is unaffected (never opens a GPU).
+/// - Hosts with one GPU per maker (e.g. 1 NVIDIA + 1 AMD) are unaffected.
+/// - Hosts with 2+ GPUs of the chosen backend's maker return `error.MultipleGpusOfSameVendor`,
+///   naming every card of that maker in `diag_out`.
+pub fn enforceSingleGpuForVendor(
+    allocator: Allocator,
+    resolution: *const qd.DeviceResolution,
+    diag_out: ?*Diagnostic,
+) error{ MultipleGpusOfSameVendor, OutOfMemory }!void {
+    if (std.ascii.eqlIgnoreCase(resolution.backend, "cpu")) return;
+
+    var chosen_vendor = vendorForBackend(resolution.backend);
+    if (chosen_vendor == .unknown and resolution.profile.vendor != .unknown) {
+        chosen_vendor = resolution.profile.vendor;
+    }
+    if (chosen_vendor == .unknown) {
+        for (resolution.devices) |g| {
+            if (std.ascii.eqlIgnoreCase(g.id, resolution.device_id) and g.profile.vendor != .unknown) {
+                chosen_vendor = g.profile.vendor;
+                break;
+            }
+        }
+    }
+
+    var count: usize = 0;
+    for (resolution.devices) |g| {
+        const matches = if (chosen_vendor != .unknown)
+            (g.profile.vendor == chosen_vendor or (g.profile.vendor == .unknown and g.supportsBackend(resolution.backend)))
+        else
+            g.supportsBackend(resolution.backend);
+        if (matches) count += 1;
+    }
+    if (count < 2) return;
+
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    var written: usize = 0;
+    for (resolution.devices) |g| {
+        const matches = if (chosen_vendor != .unknown)
+            (g.profile.vendor == chosen_vendor or (g.profile.vendor == .unknown and g.supportsBackend(resolution.backend)))
+        else
+            g.supportsBackend(resolution.backend);
+        if (!matches) continue;
+        if (written > 0) aw.writer.writeAll(", ") catch return error.OutOfMemory;
+        formatCardLabel(&aw.writer, g.profile.chip, g.id) catch return error.OutOfMemory;
+        written += 1;
+    }
+
+    if (chosen_vendor != .unknown) {
+        const vname = chosen_vendor.asString();
+        setDiag(
+            diag_out,
+            "found {d} {s} GPUs for backend '{s}' ({s}); qsrv cannot yet choose between multiple {s} GPUs — expose one {s} GPU or choose another backend (for example QUICKSILVER_ENDPOINT=cpu)",
+            .{ count, vname, resolution.backend, aw.written(), vname, vname },
+        );
+    } else {
+        setDiag(
+            diag_out,
+            "found {d} GPUs for backend '{s}' ({s}); qsrv cannot yet choose between multiple GPUs of one maker — expose one GPU or choose another backend (for example QUICKSILVER_ENDPOINT=cpu)",
+            .{ count, resolution.backend, aw.written() },
+        );
+    }
+    return error.MultipleGpusOfSameVendor;
+}
+
+/// If every candidate choice in `BackendChoicePrompt` belongs to the same GPU maker across 2+
+/// distinct cards (so no interactive pick can resolve to a single-card maker), fail closed right
+/// away naming all cards instead of offering a misleading prompt (#2200).
+fn checkPromptOnlyAmbiguousVendor(
+    allocator: Allocator,
+    choices: []const qd.devmatch.DeviceChoice,
+    diag_out: ?*Diagnostic,
+) error{ MultipleGpusOfSameVendor, OutOfMemory }!void {
+    if (choices.len < 2) return;
+
+    var only_vendor: ?qd.Vendor = null;
+    var first_backend: []const u8 = "";
+    for (choices) |dc| {
+        if (dc.backends.len == 0) return;
+        for (dc.backends) |b| {
+            const v = vendorForBackend(b);
+            if (v == .unknown) return;
+            if (only_vendor) |prev| {
+                if (prev != v) return;
+            } else {
+                only_vendor = v;
+                first_backend = b;
+            }
+        }
+    }
+    const vendor = only_vendor orelse return;
+
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    for (choices, 0..) |dc, idx| {
+        if (idx > 0) aw.writer.writeAll(", ") catch return error.OutOfMemory;
+        formatCardLabel(&aw.writer, dc.chip, dc.device_id) catch return error.OutOfMemory;
+    }
+    const vname = vendor.asString();
+    setDiag(
+        diag_out,
+        "found {d} {s} GPUs for backend '{s}' ({s}); qsrv cannot yet choose between multiple {s} GPUs — expose one {s} GPU or choose another backend (for example QUICKSILVER_ENDPOINT=cpu)",
+        .{ choices.len, vname, first_backend, aw.written(), vname, vname },
+    );
+    return error.MultipleGpusOfSameVendor;
 }
 
 /// Resolve host device + backend via `quickpack_lookup` (when in a qpk project with `quickpack.lock`)
@@ -2498,7 +2719,7 @@ pub fn resolveProjectBackend(
 ) !ProjectBackendResolution {
     const explicit_builtin = opts.engine_explicit and std.mem.eql(u8, opts.engine_arg, "builtin");
     var eff_proj: EffectiveProjectDir = if (explicit_builtin)
-        .{ .path = try allocator.dupe(u8, opts.project_dir), .using_global = false }
+        .{ .path = try allocator.dupe(u8, opts.project_dir), .scope = .project }
     else
         resolveEffectiveProjectDir(allocator, opts.project_dir, opts.quickpack_home, opts.home_dir) catch |err| {
             switch (err) {
@@ -2545,8 +2766,21 @@ pub fn resolveProjectBackend(
         .synthetic_host = opts.synthetic_host,
     };
 
+    const PickedChoice = struct {
+        device_id: []u8,
+        backend: []u8,
+        writer: *std.Io.Writer,
+    };
+    var picked_to_save: ?PickedChoice = null;
+    defer if (picked_to_save) |p| {
+        allocator.free(p.device_id);
+        allocator.free(p.backend);
+    };
+
     var res = opts.resolve_device_fn(allocator, io, base_resolve_opts, &prompt_out) catch |err| switch (err) {
         error.BackendChoiceNeeded => blk: {
+            try checkPromptOnlyAmbiguousVendor(allocator, prompt_out.choices, opts.diag);
+
             const pk = opts.picker orelse {
                 if (prompt_out.message.len > 0) setDiag(opts.diag, "{s}", .{prompt_out.message});
                 return error.BackendChoiceNeeded;
@@ -2588,23 +2822,28 @@ pub fn resolveProjectBackend(
             };
             const picked = try readPick(pk, "Choose a device and backend", &sections, 0, opts.diag);
             const chosen = pairs.items[picked.item_index];
-            if (opts.home_dir) |hd| {
-                if (hd.len > 0) {
-                    qd.saveBackendChoice(allocator, io, hd, active_project_dir, chosen.device_id, chosen.backend) catch |save_err| {
-                        pk.writer.print("qsrv: warning: could not save backend choice ({s})\n", .{@errorName(save_err)}) catch {};
-                        pk.writer.flush() catch {};
-                    };
-                }
-            }
             var retry_prompt: qd.BackendChoicePrompt = .{};
             defer retry_prompt.deinit(allocator);
             var retry_opts = base_resolve_opts;
             retry_opts.warn_malformed_choice = false;
             retry_opts.selected_choice = .{ .device_id = chosen.device_id, .backend = chosen.backend };
-            break :blk opts.resolve_device_fn(allocator, io, retry_opts, &retry_prompt) catch |retry_err| {
+            const resolved_pick = opts.resolve_device_fn(allocator, io, retry_opts, &retry_prompt) catch |retry_err| {
                 if (retry_prompt.message.len > 0) setDiag(opts.diag, "{s}", .{retry_prompt.message});
                 return retry_err;
             };
+            if (opts.home_dir) |hd| {
+                if (hd.len > 0) {
+                    const owned_dev = try allocator.dupe(u8, chosen.device_id);
+                    errdefer allocator.free(owned_dev);
+                    const owned_be = try allocator.dupe(u8, chosen.backend);
+                    picked_to_save = .{
+                        .device_id = owned_dev,
+                        .backend = owned_be,
+                        .writer = pk.writer,
+                    };
+                }
+            }
+            break :blk resolved_pick;
         },
         else => {
             if (prompt_out.message.len > 0) setDiag(opts.diag, "{s}", .{prompt_out.message});
@@ -2612,6 +2851,17 @@ pub fn resolveProjectBackend(
         },
     };
     errdefer res.deinit(allocator);
+
+    try enforceSingleGpuForVendor(allocator, &res, opts.diag);
+
+    if (picked_to_save) |p| {
+        if (opts.home_dir) |hd| {
+            qd.saveBackendChoice(allocator, io, hd, active_project_dir, p.device_id, p.backend) catch |save_err| {
+                p.writer.print("qsrv: warning: could not save backend choice ({s})\n", .{@errorName(save_err)}) catch {};
+                p.writer.flush() catch {};
+            };
+        }
+    }
 
     if (in_qpk_project) {
         const lock_triple = try qpl.tripleFor(res.backend, res.profile.os.asString(), res.profile.arch.asString());
@@ -2667,11 +2917,11 @@ pub fn resolveProjectBackend(
                     unbuilt_root_model = true;
                     break :blk_root_missing null;
                 }
-                setDiag(opts.diag, "root model package library is missing for backend '{s}'; run `qpk build` (or pass --engine builtin)", .{res.backend});
+                setDiag(opts.diag, "root model package library is missing for backend '{s}'; run {f} (or pass --engine builtin)", .{ res.backend, builtText(eff_proj.scope) });
                 return err;
             },
             else => {
-                setDiag(opts.diag, "failed to inspect root model package ({s}): {s}", .{ @errorName(err), qpl.errorHintFor(err, eff_proj.using_global) });
+                setDiag(opts.diag, "failed to inspect root model package ({s}): {f}", .{ @errorName(err), qpl.errorHintFor(err, eff_proj.scope) });
                 return err;
             },
         };
@@ -2688,13 +2938,13 @@ pub fn resolveProjectBackend(
             const candidates_opt: ?[][]u8 = qpl.listEntrypointPackages(allocator, io, active_project_dir, .model, res.backend) catch |err| switch (err) {
                 error.StoreMissing => null,
                 else => {
-                    setDiag(opts.diag, "failed to scan .quickpack/models/ ({s}): {s}", .{ @errorName(err), qpl.errorHintFor(err, eff_proj.using_global) });
+                    setDiag(opts.diag, "failed to scan .quickpack/models/ ({s}): {f}", .{ @errorName(err), qpl.errorHintFor(err, eff_proj.scope) });
                     return err;
                 },
             };
             if (candidates_opt) |candidates| {
                 defer qpl.freeStringSlice(allocator, candidates);
-                const store_label: []const u8 = if (eff_proj.using_global) "user-global store" else ".quickpack/models/";
+                const store_label: []const u8 = if (eff_proj.scope == .user) "user-global store" else ".quickpack/models/";
                 const chosen_opt: ?[]const u8 = if (candidates.len == 1)
                     candidates[0]
                 else if (candidates.len > 1) blk_pick: {
@@ -2748,7 +2998,7 @@ pub fn resolveProjectBackend(
     return .{
         .resolution = res,
         .effective_project_dir = eff_proj.path,
-        .using_global_store = eff_proj.using_global,
+        .scope = eff_proj.scope,
         .in_qpk_project = in_qpk_project,
         .is_builtin_engine = is_builtin_engine,
         .selected_engine_name = selected_engine_name,
@@ -2766,7 +3016,8 @@ pub fn resolveProjectBackend(
 ///    - Installed -> returns `.quickpack/weights/<name>` (disambiguates multiple installed packs).
 ///    - Uninstalled & declared -> on TTY shows size + source and prompts `[y/N]` before calling
 ///      `install_weight_fn`; off TTY fails closed naming the exact `qpk install --weight <name>` command.
-/// 3. Project `.quickpack/weights/` auto-lookup via `quickpack_lookup.listPackages`:
+/// 3. Project `.quickpack/weights/` auto-lookup via `quickpack_lookup.listModelWeights`, which leaves
+///    out the weights that belong to another installed pack:
 ///    - 1 installed -> auto-select.
 ///    - >1 installed -> interactive `quickterm` picker on a TTY (saves nothing, asks each time),
 ///      or `error.ModelChoiceNeeded` listing all found packages on non-TTY.
@@ -2793,10 +3044,10 @@ pub fn resolveProjectModel(
                     const decl_opt = qpl.findDeclaredWeight(allocator, io, opts.project_dir, opts.engine_package_dir, arg, opts.endpoint) catch |ferr| switch (ferr) {
                         error.StoreMissing => null,
                         else => {
-                            setDiag(diag, "failed to inspect declared weights for '{s}' ({s}): {s}", .{
+                            setDiag(diag, "failed to inspect declared weights for '{s}' ({s}): {f}", .{
                                 arg,
                                 @errorName(ferr),
-                                qpl.errorHintFor(ferr, opts.user_packages),
+                                qpl.errorHintFor(ferr, opts.scope),
                             });
                             return ferr;
                         },
@@ -2807,7 +3058,7 @@ pub fn resolveProjectModel(
                         return promptAndInstallDeclaredWeight(allocator, io, opts, &decl, "", diag);
                     }
                     if (err == error.StoreMissing) {
-                        setDiag(diag, "model '{s}' not found as a directory and no '.quickpack/' store exists; run `qpk install{s}` or pass --model <dir>", .{ arg, opts.globalFlag() });
+                        setDiag(diag, "model '{s}' not found as a directory and no '.quickpack/' store exists; run {f} or pass --model <dir>", .{ arg, qpl.commandText(opts.scope, &.{.{ .id = .install }}) });
                         return error.StoreMissing;
                     }
                     const installed_opt: ?[][]u8 = qpl.listPackages(allocator, io, opts.project_dir, .weight) catch null;
@@ -2816,15 +3067,15 @@ pub fn resolveProjectModel(
                         if (list.len > 0) {
                             var list_buf: [256]u8 = undefined;
                             const found_list = formatPackageList(&list_buf, list);
-                            setDiag(diag, "weight package '{s}' not installed in .quickpack/weights/ (found: {s}); run `qpk add{s} hf://<org>/<repo> && qpk install{s}` or pass --model <name|dir>", .{ arg, found_list, opts.globalFlag(), opts.globalFlag() });
+                            setDiag(diag, "weight package '{s}' not installed in .quickpack/weights/ (found: {s}); run {f} or pass --model <name|dir>", .{ arg, found_list, qpl.commandText(opts.scope, &.{ .{ .id = .add, .args = &.{"hf://<org>/<repo>"} }, .{ .id = .install } }) });
                             return error.NotInstalled;
                         }
                     }
-                    setDiag(diag, "weight package '{s}' not installed in .quickpack/weights/ (found none); run `qpk add{s} hf://<org>/<repo> && qpk install{s}` or pass --model <dir>", .{ arg, opts.globalFlag(), opts.globalFlag() });
+                    setDiag(diag, "weight package '{s}' not installed in .quickpack/weights/ (found none); run {f} or pass --model <dir>", .{ arg, qpl.commandText(opts.scope, &.{ .{ .id = .add, .args = &.{"hf://<org>/<repo>"} }, .{ .id = .install } }) });
                     return error.NotInstalled;
                 },
                 else => {
-                    setDiag(diag, "failed to resolve weight package '{s}' ({s}): {s}", .{ arg, @errorName(err), qpl.errorHintFor(err, opts.user_packages) });
+                    setDiag(diag, "failed to resolve weight package '{s}' ({s}): {f}", .{ arg, @errorName(err), qpl.errorHintFor(err, opts.scope) });
                     return err;
                 },
             };
@@ -2851,10 +3102,10 @@ pub fn resolveProjectModel(
                 const decl_opt = qpl.findDeclaredWeight(allocator, io, opts.project_dir, opts.engine_package_dir, want_name, opts.endpoint) catch |ferr| switch (ferr) {
                     error.StoreMissing => null,
                     else => {
-                        setDiag(diag, "failed to inspect declared weights for '{s}' ({s}): {s}", .{
+                        setDiag(diag, "failed to inspect declared weights for '{s}' ({s}): {f}", .{
                             want_name,
                             @errorName(ferr),
-                            qpl.errorHintFor(ferr, opts.user_packages),
+                            qpl.errorHintFor(ferr, opts.scope),
                         });
                         return ferr;
                     },
@@ -2864,20 +3115,18 @@ pub fn resolveProjectModel(
                     defer decl.deinit(allocator);
                     return promptAndInstallDeclaredWeight(allocator, io, opts, &decl, ctx_prefix, diag);
                 }
-                setDiag(diag, "{s}weight pack '{s}', which is neither installed nor declared in quickpack.yaml; run `qpk add{s} hf://<org>/<repo> --name {s} && qpk install{s}` or pass --model <dir>", .{
+                setDiag(diag, "{s}weight pack '{s}', which is neither installed nor declared in quickpack.yaml; run {f} or pass --model <dir>", .{
                     ctx_prefix,
                     want_name,
-                    opts.globalFlag(),
-                    want_name,
-                    opts.globalFlag(),
+                    qpl.commandText(opts.scope, &.{ .{ .id = .add, .args = &.{ "hf://<org>/<repo>", "--name", want_name } }, .{ .id = .install } }),
                 });
                 return error.ModelPackMissing;
             },
             else => {
-                setDiag(diag, "failed to open recipe weight pack '{s}' ({s}): {s}", .{
+                setDiag(diag, "failed to open recipe weight pack '{s}' ({s}): {f}", .{
                     want_name,
                     @errorName(err),
-                    qpl.errorHintFor(err, opts.user_packages),
+                    qpl.errorHintFor(err, opts.scope),
                 });
                 return err;
             },
@@ -2893,10 +3142,10 @@ pub fn resolveProjectModel(
         };
     }
 
-    const weights_opt: ?[][]u8 = qpl.listPackages(allocator, io, opts.project_dir, .weight) catch |err| switch (err) {
+    const weights_opt: ?[][]u8 = qpl.listModelWeights(allocator, opts.project_dir) catch |err| switch (err) {
         error.StoreMissing => null,
         else => {
-            setDiag(diag, "failed to list .quickpack/weights/ ({s}): {s}", .{ @errorName(err), qpl.errorHintFor(err, opts.user_packages) });
+            setDiag(diag, "failed to list .quickpack/weights/ ({s}): {f}", .{ @errorName(err), qpl.errorHintFor(err, opts.scope) });
             return err;
         },
     };
@@ -2907,7 +3156,7 @@ pub fn resolveProjectModel(
         const declared = qpl.listOptionalWeights(allocator, io, opts.project_dir, opts.engine_package_dir, opts.endpoint) catch |err| switch (err) {
             error.StoreMissing => try allocator.alloc(qpl.OptionalWeight, 0),
             else => {
-                setDiag(diag, "failed to inspect declared optional weights ({s}): {s}", .{ @errorName(err), qpl.errorHintFor(err, opts.user_packages) });
+                setDiag(diag, "failed to inspect declared optional weights ({s}): {f}", .{ @errorName(err), qpl.errorHintFor(err, opts.scope) });
                 return err;
             },
         };
@@ -2917,11 +3166,11 @@ pub fn resolveProjectModel(
             var list_buf: [1024]u8 = undefined;
             const avail = formatOptionalWeightList(&list_buf, declared);
             const pk = opts.picker orelse {
-                setDiag(diag, "no weight packs installed (available optional weights: {s}); run `qpk install{s} --weight <name>` or pass --model <dir>", .{ avail, opts.globalFlag() });
+                setDiag(diag, "no weight packs installed (available optional weights: {s}); run {f} or pass --model <dir>", .{ avail, qpl.commandText(opts.scope, &.{.{ .id = .install, .args = &.{ "--weight", "<name>" } }}) });
                 return error.ModelPackMissing;
             };
             if (!pk.is_tty or opts.install_weight_fn == null) {
-                setDiag(diag, "no weight packs installed (available optional weights: {s}); run `qpk install{s} --weight <name>` or pass --model <dir>", .{ avail, opts.globalFlag() });
+                setDiag(diag, "no weight packs installed (available optional weights: {s}); run {f} or pass --model <dir>", .{ avail, qpl.commandText(opts.scope, &.{.{ .id = .install, .args = &.{ "--weight", "<name>" } }}) });
                 return error.ModelPackMissing;
             }
             if (declared.len == 1) {
@@ -2954,9 +3203,9 @@ pub fn resolveProjectModel(
         }
 
         if (weights_opt == null) {
-            setDiag(diag, "no --model specified and no '.quickpack/' store found; run `qpk add{s} hf://<org>/<repo> && qpk install{s}` or pass --model <dir>", .{ opts.globalFlag(), opts.globalFlag() });
+            setDiag(diag, "no --model specified and no '.quickpack/' store found; run {f} or pass --model <dir>", .{qpl.commandText(opts.scope, &.{ .{ .id = .add, .args = &.{"hf://<org>/<repo>"} }, .{ .id = .install } })});
         } else {
-            setDiag(diag, "no weight packages installed in .quickpack/weights/; run `qpk add{s} hf://<org>/<repo> && qpk install{s}` or pass --model <dir>", .{ opts.globalFlag(), opts.globalFlag() });
+            setDiag(diag, "no weight packages installed in .quickpack/weights/; run {f} or pass --model <dir>", .{qpl.commandText(opts.scope, &.{ .{ .id = .add, .args = &.{"hf://<org>/<repo>"} }, .{ .id = .install } })});
         }
         return error.ModelPackMissing;
     }
@@ -2990,7 +3239,7 @@ pub fn resolveProjectModel(
     };
 
     var pkg = qpl.resolvePackage(allocator, io, opts.project_dir, .weight, chosen) catch |err| {
-        setDiag(diag, "failed to open weight package '{s}' ({s}): {s}", .{ chosen, @errorName(err), qpl.errorHintFor(err, opts.user_packages) });
+        setDiag(diag, "failed to open weight package '{s}' ({s}): {f}", .{ chosen, @errorName(err), qpl.errorHintFor(err, opts.scope) });
         return err;
     };
     defer pkg.deinit(allocator);

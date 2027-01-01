@@ -1,0 +1,146 @@
+// A model that repeats the prompt. It has one slot and no weights. Replace its parts with your model.
+// https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickengine/README.md explains each function.
+#include "quickengine.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+const QsModelVtable* qs_model_vtable(void); // as engine.zig calls it
+
+enum {
+    VOCAB_SIZE = 22, // must match model/tokenizer.json
+    EOS_TOKEN = 2,
+    CONTEXT_WINDOW = 256,
+};
+
+typedef struct Echo {
+    uint32_t prompt[CONTEXT_WINDOW];
+    size_t prompt_len;
+    size_t next; // index of the prompt token to predict next
+    bool busy;
+    uint32_t generation;
+} Echo;
+
+static QsVerdict ok(void) {
+    return (QsVerdict){.code = QS_VERDICT_OK};
+}
+
+static QsVerdict refuse(QsVerdictCode code, const char* why) {
+    QsVerdict verdict = {.code = (uint8_t)code};
+    snprintf((char*)verdict.why, sizeof verdict.why, "%s", why);
+    return verdict;
+}
+
+// Writes one score per token. It makes one token certain: the next prompt token, or the end token after the last one.
+static QsVerdict predict(Echo* m, float* scores, size_t cap, size_t* written) {
+    if (!scores || cap < VOCAB_SIZE) return refuse(QS_VERDICT_FAILED, "the score buffer is too small");
+    uint32_t token = m->next < m->prompt_len ? m->prompt[m->next] : EOS_TOKEN;
+    if (token >= VOCAB_SIZE) return refuse(QS_VERDICT_FAILED, "the prompt has a token that is not in the vocabulary");
+    for (size_t i = 0; i < VOCAB_SIZE; i++) scores[i] = -100;
+    scores[token] = 100;
+    m->next += 1;
+    *written = VOCAB_SIZE;
+    return ok();
+}
+
+// Says whether this code can run the model in a folder. A real model also reads config.json.
+static bool probe(QsStr model_dir, QsStr config_json, QsVerdict* why) {
+    static const char file[] = "/config.json";
+    char path[4096];
+    if (model_dir.len > sizeof path - sizeof file) {
+        *why = refuse(QS_VERDICT_UNSUPPORTED, "the path of the model folder is too long");
+        return false;
+    }
+    snprintf(path, sizeof path, "%.*s%s", (int)model_dir.len, (const char*)model_dir.ptr, file);
+    if (access(path, F_OK) == 0) return true;
+    *why = refuse(QS_VERDICT_UNSUPPORTED, "the model folder has no config.json");
+    return false;
+}
+
+static QsVerdict load_bytes(const QsOpen* options, uint64_t* bytes) {
+    *bytes = 0;
+    return ok();
+}
+
+static void* open_model(const QsOpen* options, QsModelInfo* info, QsVerdict* why) {
+    Echo* m = calloc(1, sizeof *m);
+    if (!m) {
+        *why = refuse(QS_VERDICT_FAILED, "out of memory");
+        return NULL;
+    }
+    m->generation = 1;
+    *info = (QsModelInfo){
+        .size = sizeof *info,
+        .vocab_size = VOCAB_SIZE,
+        .context_window = CONTEXT_WINDOW,
+        .max_concurrent = 1,
+        .prefill_chunk_size = 512,
+        .eos_len = 1,
+        .eos = {EOS_TOKEN},
+    };
+    return m;
+}
+
+static void close_model(void* model) {
+    free(model);
+}
+
+static QsVerdict alloc_slot(void* model, uint64_t request, QsSpanU32 prompt, const QsCacheHint* hint, uint64_t* slot, uint32_t* cached) {
+    Echo* m = model;
+    if (m->busy || m->generation == UINT32_MAX) return refuse(QS_VERDICT_BUSY, "this model has one slot");
+    if (prompt.len > CONTEXT_WINDOW) return refuse(QS_VERDICT_TOO_LARGE, "the prompt is longer than the context");
+    for (size_t i = 0; i < prompt.len; i++) m->prompt[i] = prompt.ptr[i];
+    m->prompt_len = prompt.len;
+    m->next = 0;
+    m->busy = true;
+    *slot = (uint64_t)m->generation << 32; // slot 0 and its generation
+    *cached = 0;
+    return ok();
+}
+
+static void free_slot(void* model, uint64_t slot, uint32_t keep_len, uint64_t cache_key) {
+    Echo* m = model;
+    m->busy = false;
+    m->generation += 1;
+}
+
+static QsVerdict rewind_slot(void* model, uint64_t slot, uint32_t new_len) {
+    return ok();
+}
+
+static QsVerdict prefill(void* model, uint64_t slot, QsSpanU32 tokens, uint32_t position, bool last, float* scores, size_t cap, size_t* written) {
+    if (!last) return ok(); // only the last part of the prompt needs scores
+    return predict(model, scores, cap, written);
+}
+
+static QsVerdict decode_step(void* model, QsSpanU64 slots, QsSpanU32 tokens, float* scores, size_t cap, size_t* written) {
+    return predict(model, scores, cap, written);
+}
+
+static void memory_stats(void* model, QsMemory* out) {
+    *out = (QsMemory){.size = sizeof *out};
+}
+
+static const QsModelVtable vtable = {
+    .size = sizeof(QsModelVtable),
+    .version = QS_MODEL_ABI_VERSION,
+    .name = "@IDENT@",
+    .model_version = "0.1.0",
+    .probe = probe,
+    .load_bytes = load_bytes,
+    .open = open_model,
+    .close = close_model,
+    .alloc_slot = alloc_slot,
+    .free_slot = free_slot,
+    .rewind_slot = rewind_slot,
+    .prefill = prefill,
+    .decode_step = decode_step,
+    .memory_stats = memory_stats,
+};
+
+// engine.zig registers this table.
+const QsModelVtable* qs_model_vtable(void) {
+    return &vtable;
+}

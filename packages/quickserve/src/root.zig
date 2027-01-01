@@ -20,8 +20,11 @@ pub const bench_cool = @import("bench_cool.zig");
 pub const bench_box = @import("bench_box.zig");
 pub const bench_regex = @import("bench_regex.zig");
 pub const connection = @import("connection.zig");
+pub const browser_guard = @import("browser_guard.zig");
 pub const http_server = @import("http_server.zig");
 pub const recipes = @import("recipes.zig");
+pub const check_abi = @import("check_abi.zig");
+pub const api_key = @import("api_key.zig");
 pub const cli = @import("cli.zig");
 
 pub const EngineHost = engine_host.EngineHost;
@@ -39,9 +42,14 @@ pub const ServerConfig = http_server.ServerConfig;
 pub const CliArgs = cli.CliArgs;
 
 test {
+    _ = api_key;
+    _ = bench;
     _ = bench_run;
+    _ = browser_guard;
+    _ = check_abi;
     _ = cli;
     _ = engine_host;
     _ = kl_eval;
     _ = recipes;
+    _ = tokenizer;
 }

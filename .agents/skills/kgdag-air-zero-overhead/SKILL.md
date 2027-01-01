@@ -28,7 +28,7 @@ The hygiene loop covers the registered `DEVICE_SMOKE_GRAPHS` of the `nax`, `ops`
 
 ### Allocas from the MMA core
 
-A `cooperative_tensor` MMA core can need an alloca because the tensor indexing prevents SROA. Raise a cap only in `maxAllowedAllocasForLlm` (or the allow list in `checkAirHygiene`), with a comment that says why. A new hook must add 0 allocas over the base core.
+A `cooperative_tensor` MMA core can need an alloca because the tensor indexing prevents SROA. Raise a cap only in `maxAllowedAllocasForLlm` (or the allow list in `checkAirHygiene`, `packages/groups/common/src/metal_cli.zig`), with a comment that says why. A new hook must add 0 allocas over the base core.
 
 An unexpected `alloca` (for example an array indexed by a loop variable that was not unrolled) means private stack traffic. Measure its cost; do not assume a number.
 

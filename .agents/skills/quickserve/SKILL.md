@@ -19,7 +19,7 @@ description: >-
 | Command | What it does |
 | --- | --- |
 | `qsrv` | Start the OpenAI server on `127.0.0.1:8080` using auto-discovered engine, weights, and recipe |
-| `qsrv --model <dir\|name> [--engine <name\|path>] [--host <ip>] [--port <n>]` | Start with explicit model/engine/bind settings (add `--api-key <key>` if exposed behind TLS) |
+| `qsrv --model <dir\|name> [--engine <name\|path>] [--host <ip>] [--port <n>]` | Start with explicit model/engine/bind settings (add `--api-key-file <path>` if exposed behind TLS) |
 | `qsrv recipe show [--json]` | Print detected device profile and every resolved serving setting with its source (loads no model) |
 | `qsrv recipe help [--json]` | Load the engine library (no weights) and list all engine-declared options with current values |
 | `qsrv kl-eval --model <dir> --ref-model <dir> [--engine <path>] [--ref-engine <path>]` | Compare next-token probabilities between candidate and reference engines/weights on a prompt |
@@ -52,7 +52,7 @@ When flags are omitted, `qsrv` resolves components in deterministic order:
 
 ## 3. HTTP Endpoints & Request Controls
 
-`qsrv` exposes a minimal, deterministic OpenAI-compatible HTTP surface (no built-in TLS — place a TLS reverse proxy in front and set `--api-key` for non-loopback access):
+`qsrv` exposes a minimal, deterministic OpenAI-compatible HTTP surface (no built-in TLS — place a TLS reverse proxy in front and set an API key for non-loopback access):
 
 | Route | Behavior |
 | --- | --- |
@@ -61,8 +61,10 @@ When flags are omitted, `qsrv` resolves components in deterministic order:
 | `GET /v1/models` | Lists the currently loaded model |
 | `GET /v1/models/{id}` | Describes `{id}` if it matches the loaded model, else `404` |
 | `POST /tokenize` | Returns `{"tokens": [...]}` for `{"content": "...", "add_special": true}` |
-| `GET /health` | Returns `{"status": "ok"}` (or `503` while draining); never requires `--api-key` |
+| `GET /health` | Returns `{"status": "ok"}` (or `503` while draining); never requires the API key |
 
+- **API key**: prefer `--api-key-file <path>`, which reads the key from the first line of a regular file that only its owner can read or write (`chmod 600`). `--api-key <key>` also works, but not together with `--api-key-file`. With a key set, every route except `/health` needs `Authorization: Bearer <key>`.
+- **Without a key**: `qsrv` answers `403` to a request from a browser page whose origin is not allowed, and to a request whose `Host` is a name other than `localhost` or an IP address. Requests without an `Origin` header (`curl`, SDKs) to `localhost` or an IP address work. `--allow-origin <origin|host>` stops the `403` for that origin or host name, `--allow-origin null` for pages without a real origin, and `--allow-origin '*'` turns the check off. `qsrv` sends no CORS headers, so a web UI from another origin needs a proxy with the same origin.
 - **Reasoning controls**: pass `"reasoning_effort"` (`"low"`, `"medium"`, `"high"`, `"none"`) or `"enable_thinking"` (`true`/`false`); these take precedence over matching keys in `chat_template_kwargs`.
 - **Tool calling**: pass `tools` and `tool_choice` (`"auto"`, `"none"`, `"required"`, or a named function). `qsrv` enforces decode-time `tool_gate` and fails closed with `400 unsupported_capability` if the template dialect or engine does not support it.
 - **Engine options**: configure in recipe `serve.engine_options` or `--engine-options '{"key": value}'`. Engines exporting `qs_engine_options_schema_v1` are validated pre-load before loading weights.
@@ -89,12 +91,14 @@ qsrv kl-eval --engine ./libcandidate.so --model ./weights \
 
 | Symptom / Status | Likely Cause & Fix |
 | --- | --- |
-| `no quickengine model backend registered` | No engine found in project/global store — install one (`qpk i <engine>`) or pass `--engine <path>` |
+| `no quickengine model backend registered` | No engine found in project/global store — install one (`qpk i github:<owner>/<repo>@<full commit hash>`, see `qpk-simple`) or pass `--engine <path>` |
 | `EngineSymbolNotFound` / `InvalidEngineAbi` | Shared library does not export `qs_engine_plugin_init_v2` or was built for a retired ABI — rebuild or inspect with `qpk inspect <lib>` |
 | `port 8080 is already in use` | Stop the existing server or pass `--port <n>` |
 | `unknown engine option "..."` | Run `qsrv recipe help` to see accepted option names and types |
+| `found N … GPUs for backend '…' (…); qsrv cannot yet choose between multiple … GPUs` | `qsrv` does not pick among several GPUs of one maker. Remove or turn off the others, or choose another backend (`QUICKSILVER_ENDPOINT=cpu`); `CUDA_VISIBLE_DEVICES` and similar variables do not help |
 | `400` on chat request | Missing `model`, invalid parameter, prompt exceeds context length, or unsupported `tool_choice` |
-| `401` | Missing or mismatched `Authorization: Bearer <key>` when `--api-key` is set |
+| `401` | Missing or mismatched `Authorization: Bearer <key>` when an API key is set (`--api-key-file` or `--api-key`) |
+| `403` | No API key is set, and the request's `Origin` or `Host` is not allowed — set a key or pass `--allow-origin <origin\|host>` |
 | `429` / `503` | Engine queue full (`429`) or max connections / server draining (`503`) |
 | `501` on `/v1/chat/completions` | No chat template found — pass `--chat-template <file>` or use `/v1/completions` |
 

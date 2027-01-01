@@ -27,16 +27,22 @@ const Vendor = prof.Vendor;
 const Arch = prof.Arch;
 const Os = prof.Os;
 
+/// Where the caller found the user's device files. Neither field has a default, so a caller
+/// cannot load `./quickdevice.yaml` and silently miss the other two files (#2319).
+pub const OverlaySources = struct {
+    /// Home directory (`qsenv` `.home`) for `~/.quickdevice/device.yaml`.
+    home: ?[]const u8,
+    /// Environment overlay path (`qsenv` `.quickdevice_file`).
+    env_file: ?[]const u8,
+};
+
 pub const ProbeOptions = struct {
     /// On macOS, whether to invoke `MTLCreateSystemDefaultDevice()` via `qd_observe`.
     /// Headless unit tests set this to `false`.
     query_metal: bool = true,
-    /// Whether to apply declared overlays (`~/.quickdevice/device.yaml`, `./quickdevice.yaml`, `QUICKDEVICE_FILE`).
-    load_overlays: bool = true,
-    /// Optional home directory resolved once by the caller (`qsenv` `.home`) for `~/.quickdevice/device.yaml`.
-    home: ?[]const u8 = null,
-    /// Optional environment overlay path resolved once by the caller (`qsenv` `.quickdevice_file`).
-    overlay_path: ?[]const u8 = null,
+    /// Applies `~/.quickdevice/device.yaml`, `./quickdevice.yaml` and `QUICKDEVICE_FILE`;
+    /// `null` reads the hardware only.
+    overlays: ?OverlaySources,
     /// Optional explicit declared YAML path overlaid last (highest priority).
     explicit_overlay_path: ?[]const u8 = null,
     /// Optional out-parameter recording the failing overlay origin and path on probe error.
@@ -579,6 +585,23 @@ pub const CATALOG = [_]CatalogEntry{
         .features = &FEAT_NVIDIA_BLACKWELL,
     },
     .{
+        .match_substring = "RTX PRO 6000",
+        .device_id = "nvidia-rtx-pro-6000",
+        .chip = "NVIDIA RTX PRO 6000 Blackwell",
+        .vendor = .nvidia,
+        .gpu_family = "sm_120",
+        .pci_vendor = 0x10de,
+        .pci_device = 0x2bb1,
+        .default_gpu_cores = 188,
+        .default_vram_gb = 96,
+        .unified_memory = false,
+        .memory_bandwidth_gbs = 1792,
+        .shared_mem_kb = 100,
+        .max_threads_per_group = 1024,
+        .endpoints = &EP_NVIDIA_CUDA,
+        .features = &FEAT_NVIDIA_BLACKWELL,
+    },
+    .{
         .match_substring = "RTX 5090",
         .device_id = "nvidia-rtx-5090",
         .chip = "NVIDIA RTX 5090",
@@ -591,6 +614,23 @@ pub const CATALOG = [_]CatalogEntry{
         .unified_memory = false,
         .memory_bandwidth_gbs = 1792,
         .shared_mem_kb = 128,
+        .max_threads_per_group = 1024,
+        .endpoints = &EP_NVIDIA_CUDA,
+        .features = &FEAT_NVIDIA_BLACKWELL,
+    },
+    .{
+        .match_substring = "GB10",
+        .device_id = "nvidia-gb10",
+        .chip = "NVIDIA GB10",
+        .vendor = .nvidia,
+        .gpu_family = "sm_121",
+        .pci_vendor = 0x10de,
+        .pci_device = 0x2e12,
+        .default_gpu_cores = 48,
+        .default_vram_gb = 128,
+        .unified_memory = true,
+        .memory_bandwidth_gbs = 273,
+        .shared_mem_kb = 100,
         .max_threads_per_group = 1024,
         .endpoints = &EP_NVIDIA_CUDA,
         .features = &FEAT_NVIDIA_BLACKWELL,
@@ -2024,12 +2064,14 @@ pub fn buildLinuxHostProbeWithMem(
                 try p.addFeature(allocator, "int8");
                 catalog_note = try nameUnlistedCard(allocator, &p, card, &match);
             }
-            if (card.vram_bytes > 0) {
-                try p.setField(allocator, .total_memory_bytes, card.vram_bytes, .host);
-                const vram = devmatch.bytesToMemoryGb(card.vram_bytes);
+            const is_unified = p.present(.unified_memory) and p.unified_memory;
+            const total_mem: u64 = if (card.vram_bytes > 0) card.vram_bytes else if (is_unified) host_mem_bytes else 0;
+            if (total_mem > 0) {
+                try p.setField(allocator, .total_memory_bytes, total_mem, .host);
+                const vram = devmatch.bytesToMemoryGb(total_mem);
                 if (vram > 0) try p.setField(allocator, .vram_gb, vram, .derived);
-                try p.setField(allocator, .max_buffer_bytes, card.vram_bytes, .derived);
-                try p.setField(allocator, .recommended_working_set_bytes, prof.derivedWorkingSet(card.vram_bytes), .derived);
+                try p.setField(allocator, .max_buffer_bytes, total_mem, .derived);
+                try p.setField(allocator, .recommended_working_set_bytes, prof.derivedWorkingSet(total_mem), .derived);
             }
         } else if (card.pci_vendor == 0x8086) {
             try p.setField(allocator, .vendor, .intel, .host);
@@ -2280,12 +2322,12 @@ fn applyOverlaysToProfile(
     // In merge order: a later file wins.
     var slots = [_]Slot{ .{ .source = .user }, .{ .source = .project }, .{ .source = .environment }, .{ .source = .explicit } };
 
-    const user_path: ?[]u8 = if (options.load_overlays) try userOverlayPath(allocator, options.home) else null;
+    const user_path: ?[]u8 = if (options.overlays) |src| try userOverlayPath(allocator, src.home) else null;
     defer if (user_path) |p| allocator.free(p);
-    if (options.load_overlays) {
+    if (options.overlays) |src| {
         slots[0].path = user_path;
         slots[1].path = project_overlay_name;
-        if (options.overlay_path) |env_path| {
+        if (src.env_file) |env_path| {
             const trimmed = std.mem.trim(u8, env_path, " \t\r\n");
             if (trimmed.len > 0) slots[2].path = trimmed;
             // Check `QUICKDEVICE_FILE` leaf name BEFORE loading any overlay (#366/#687 Nit 3) so

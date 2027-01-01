@@ -203,7 +203,9 @@ jobs:
           scripts/ci/run-test scripts/test-check-gate-runners.py
           scripts/ci/run-test scripts/check-gate-runners.py --check-static
           scripts/ci/run-test --isolated scripts/test-mlx-wheel.py -v
+          scripts/ci/run-test --isolated scripts/test-release-qpk-run.py -v
           python3 scripts/abi/gen_layout_cases.py --check
+          python3 scripts/gen-rdna-hint-gfx1151-asm.py --check
           python3 scripts/abi/parity.py --check
           python3 scripts/abi/parity.py --selftest
           if [ "${CI_DOCS_ONLY:-false}" = "true" ]; then
@@ -524,8 +526,8 @@ jobs:
           fi
           zig build gpu-test-build -Doptimize=ReleaseFast -Dprecompile-metal=true "${filter_args[@]+"${filter_args[@]}"}"
 
-      # Every program that `zig build gpu-test` starts. Each one runs, also after a failure of another. Our Macs are all M5, where no test
-      # has a reason to skip.
+      # Every program that `zig build gpu-test-build` builds or `zig build gpu-test` starts; zigcheck (GPU-RUN) compares this step with the
+      # build. Each one runs, also after a failure of another. Our Macs are all M5, where no test has a reason to skip.
       - name: Run Metal GPU test binary with skip allow-list (Lane A)
         timeout-minutes: 15
         if: ${{ !cancelled() && steps.build-gpu-tests.outcome == 'success' }}
@@ -578,10 +580,10 @@ jobs:
             --no-skips \
             --require-test "packages.quickmlx.test.gpu.runtime.test.gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayGraph + SharedEvent" \
             --require-test "packages.quickmlx.test.gpu.runtime.test.gpu: Wave 3B NativeGraph multi-round output lifetime & self-feedback 0-ULP vs PG=0" \
-            --require-test "src.gpu_tests.runtime.test.gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse convergence, raw dual-handle refusal)" \
+            --require-test "packages.quickllm.test.gpu.runtime.test.gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse convergence, raw dual-handle refusal)" \
             --require-test "packages.quickmlx.test.gpu.runtime.test.gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonly-inputs" \
             --require-test "packages.quickmlx.test.gpu.runtime.test.gpu: #875 live encoder qs_ck dispatch refused under verify mode" \
-            --require-test "src.gpu_tests.runtime.test.gpu: #875 MPP tensor<device const half> compile probe" \
+            --require-test "packages.quickllm.test.gpu.runtime.test.gpu: #875 MPP tensor<device const half> compile probe" \
             --require-test "packages.quickmlx.test.gpu.residency.test.gpu: #875 CbC M03: declared in-place write orders cleanly and undeclared cast escape fails verify mode" \
             --require-test "packages.quickmlx.test.gpu.residency.test.gpu: custom_kernel declared write_in_mask enforces immutable-storage and QUICKSILVER_STRICT_COW guards (#813)" \
             --require-test "packages.quickmlx.test.gpu.residency.test.gpu: NativeGraph replay of a verified custom kernel, then eager operations (#1341)" \
@@ -773,7 +775,9 @@ jobs:
           scripts/ci/run-test scripts/test-check-gate-runners.py
           scripts/ci/run-test scripts/check-gate-runners.py --check-static
           scripts/ci/run-test --isolated scripts/test-mlx-wheel.py -v
+          scripts/ci/run-test --isolated scripts/test-release-qpk-run.py -v
           python3 scripts/abi/gen_layout_cases.py --check
+          python3 scripts/gen-rdna-hint-gfx1151-asm.py --check
           python3 scripts/abi/parity.py --check
           python3 scripts/abi/parity.py --selftest
           scripts/ci/run-test scripts/test-vl-d-c04.sh
@@ -789,7 +793,7 @@ jobs:
     name: TSan & ReleaseSafe race tests (Linux)
     needs: [ci-plan]
     if: ${{ needs.ci-plan.outputs.run_builds == 'true' && needs.ci-plan.outputs.run_linux_tsan == 'true' }}
-    timeout-minutes: 25
+    timeout-minutes: 35
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -830,6 +834,7 @@ jobs:
       - name: Run ThreadSanitizer and ReleaseSafe concurrency tests (Linux)
         run: |
           test "$(zig version)" = 0.17.1
+          setarch "$(uname -m)" -R zig build core-tsan-test -Dprecompile-metal=false --summary all
           setarch "$(uname -m)" -R zig build registry-tsan-test -Dprecompile-metal=false
           setarch "$(uname -m)" -R zig build slice-a-tsan-test -Dprecompile-metal=false
           setarch "$(uname -m)" -R zig build residency-tsan-test -Dprecompile-metal=false

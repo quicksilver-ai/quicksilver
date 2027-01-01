@@ -40,7 +40,7 @@ SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp"})
 GENERIC_DOC_BASENAMES = frozenset({"README.md", "SKILL.md", "NOTICE"})
-SMOKE_GPU_FILTER = "src.gpu_tests.device_nax.test."
+SMOKE_GPU_FILTER = "packages.groups.ops.test.gpu.device_nax.test."
 MAX_EXPLICIT_PARITY_ROWS = 200
 
 # ---- Operation families: single owner of exports and GPU test filters per family. ----
@@ -353,7 +353,7 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
             "packages.groups.common.test.gpu.smoke.test.",
             "packages.groups.formats.test.gpu.formats.test.",
             "packages.groups.llm.test.gpu.argmax_partials.test.",
-            "src.gpu_tests.kernels.test.",
+            "packages.quickgroup-catalog.test.gpu.kernels.test.",
         ),
     },
     "host_f64_io": {
@@ -500,7 +500,7 @@ OP_ZIG_EXACT: dict[str, tuple[str, ...]] = {
 # GPU test files -> direct GPU filter (no extra parity exports beyond smoke).
 GPU_TEST_FILE_MAP: dict[str, str] = {
     "packages/quickmlx/test/gpu/codec_edge_red.zig": "packages.quickmlx.test.gpu.codec_edge_red.test.",
-    "src/gpu_tests/device_nax.zig": "src.gpu_tests.device_nax.test.",
+    "packages/groups/ops/test/gpu/device_nax.zig": "packages.groups.ops.test.gpu.device_nax.test.",
     "packages/groups/common/test/gpu/owners.zig": "packages.groups.common.test.gpu.owners.test.",
     "packages/groups/common/test/gpu/smoke.zig": "packages.groups.common.test.gpu.smoke.test.",
     "packages/groups/elem/test/gpu/gather_mm.zig": "packages.groups.elem.test.gpu.gather_mm.test.",
@@ -522,12 +522,12 @@ GPU_TEST_FILE_MAP: dict[str, str] = {
     "packages/groups/ops/test/gpu/ops_mlx_parity.zig": "packages.groups.ops.test.gpu.ops_mlx_parity.test.",
     "packages/groups/ops/test/gpu/sdpa.zig": "packages.groups.ops.test.gpu.sdpa.test.",
     "packages/quickmlx/test/gpu/fusion_mlx.zig":"packages.quickmlx.test.gpu.fusion_mlx.test.",
-    "src/gpu_tests/kernels.zig": "src.gpu_tests.kernels.test.",
+    "packages/quickgroup-catalog/test/gpu/kernels.zig": "packages.quickgroup-catalog.test.gpu.kernels.test.",
     "packages/quickmlx/test/gpu/mlx_compat.zig": "packages.quickmlx.test.gpu.mlx_compat.test.",
     "packages/quickmlx/test/gpu/mxfp.zig": "packages.quickmlx.test.gpu.mxfp.test.",
     "packages/quickmlx/test/gpu/nax_mxfp_codecs_parity.zig": "packages.quickmlx.test.gpu.nax_mxfp_codecs_parity.test.",
     "src/gpu_tests/residency.zig": "src.gpu_tests.residency.test.",
-    "src/gpu_tests/runtime.zig": "src.gpu_tests.runtime.test.",
+    "packages/quickllm/test/gpu/runtime.zig": "packages.quickllm.test.gpu.runtime.test.",
     "packages/quickmlx/test/gpu/device_info.zig": "packages.quickmlx.test.gpu.device_info.test.",
     "packages/quickmlx/test/gpu/kernels.zig": "packages.quickmlx.test.gpu.kernels.test.",
     "packages/quickmlx/test/gpu/residency.zig": "packages.quickmlx.test.gpu.residency.test.",
@@ -603,12 +603,9 @@ NON_GPU_GLOBS: tuple[str, ...] = (
     "src/op_contract_tests.zig",
     "src/tests.zig",
     "tests/abi_facts_tests.zig",
-    "src/ext_cabi_tests.zig",
-    "src/env_load_order_test.zig",
-    "src/memory_budget_owner_tests.zig",
-    "src/pagesize_slice_b_tests.zig",
-    "src/registry_lifecycle_tests.zig",
     "src/residency_hold_tests.zig",
+    "packages/quickmlx/test/env_load_order_test.zig",
+    "packages/quickmlx/test/ext_cabi_tests.zig",
     "packages/quickmlx/test/op_contract_tests.zig",
     "packages/quickmlx/test/residency_hold_tests.zig",
     "packages/quickmlx/test/slice_a_epoch_tests.zig",
@@ -1671,8 +1668,11 @@ def merged_head_with_this_tree(repo: pathlib.Path) -> tuple[str, str]:
     if len(commits) != 3 or not all(SHA40_RE.match(c) for c in commits):
         return "", "HEAD is not a merge of one pull request"
     _, base, head = commits
-    # With main's old state in it, the merge that the pull request's run tested has the tree of the head itself.
-    if git("merge-base", base, head) != base:
+    # With main's old state in it, the merge that the pull request's run tested has the tree of the head itself. That also holds if main only had
+    # another commit with the tree of their one common ancestor: a batch that started on the head of the batch before, not on its merge commit.
+    common = git("merge-base", "--all", base, head).split()
+    base_tree = git("rev-parse", f"{base}^{{tree}}")
+    if len(common) != 1 or not SHA40_RE.match(base_tree) or git("rev-parse", f"{common[0]}^{{tree}}") != base_tree:
         return "", "the pull request did not contain main"
     tree = git("rev-parse", "HEAD^{tree}")
     if not SHA40_RE.match(tree) or git("rev-parse", f"{head}^{{tree}}") != tree:
@@ -1753,6 +1753,8 @@ LINUX_GPU_OP_ONLY_GLOBS: tuple[str, ...] = (
     "packages/quickgroup-catalog/src/metal_units.zig",
     "packages/quickgroup-catalog/src/llm_linear_kernels.zig",
     "src/gpu_tests/**",
+    "packages/quickgroup-catalog/test/gpu/**",
+    "packages/quickllm/test/gpu/**",
     "packages/quickmlx/test/gpu/**",
     "packages/quickmlx/src/stock_*.zig",
     "packages/quickmlx/src/host_f64_ops.*",
@@ -1783,9 +1785,9 @@ LINUX_TSAN_GLOBS: tuple[str, ...] = (
     "packages/quickgroup-catalog/src/precompiled_catalog.zig",
     "packages/quickgroup-catalog/src/aot_hook.zig",
     "packages/quickgroup-catalog/src/root.zig",
+    "packages/quickgroup-catalog/src/*_jit_preamble.metal",
     "packages/quickgroup-catalog/test/**",
     "src/aot_hook*.zig",
-    "src/*_jit_preamble.metal",
     "src/buffer*.zig",
     "src/encoder*.zig",
     "src/registry*.zig",

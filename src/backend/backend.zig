@@ -520,6 +520,66 @@ pub const ReplayPatchTensor = extern struct {
     inline_len: usize = 0,
 };
 
+pub const ResolvedReplayPatch = union(enum) {
+    buffer: struct { raw: *anyopaque, offset: usize },
+    inline_bytes: []const u8,
+};
+
+/// Resolve a `.patch_tensor` bind against the live patches of one replay. Owns the patch rules of
+/// `enc_replay_batch` (`include/quicksilver_backend.h`) for CUDA and AMD; `qs_encoder_replay_batch`
+/// applies the same rules in C. Whether a buffer offset is inside the buffer is the backend's check.
+pub fn resolveReplayPatch(bind: ReplayBind, patches: ?[*]const ReplayPatchTensor, n_patches: u32) Error!ResolvedReplayPatch {
+    const live = patches orelse return Error.InvalidShape;
+    if (bind.patch_id >= n_patches) return Error.InvalidShape;
+    const pt = live[bind.patch_id];
+    if (pt.mtl_buf) |raw| {
+        if (pt.inline_ptr != null) return Error.InvalidShape;
+        const offset = std.math.add(usize, pt.byte_offset, bind.offset_or_len) catch return Error.InvalidShape;
+        return .{ .buffer = .{ .raw = raw, .offset = offset } };
+    }
+    const ptr = pt.inline_ptr orelse return Error.InvalidShape;
+    const offset = bind.offset_or_len;
+    if (offset > pt.inline_len) return Error.InvalidShape;
+    const rest = ptr[offset..pt.inline_len];
+    const recorded_len: usize = bind.bytes_pool_off;
+    if (recorded_len > rest.len or (recorded_len == 0 and offset > 0)) return Error.InvalidShape;
+    const bytes = if (recorded_len == 0) rest else rest[0..recorded_len];
+    if (bytes.len == 0 or bytes.len > types.MAX_INLINE_BYTES) return Error.InvalidShape;
+    return .{ .inline_bytes = bytes };
+}
+
+pub const replay_patch_cases = if (builtin.is_test) @import("replay_patch_cases.zig") else struct {};
+
+test "backend: resolveReplayPatch applies every patch rule of the backend header" {
+    const table = replay_patch_cases;
+    var buf: u8 = 0;
+    for (table.cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        const bind: ReplayBind = .{ .mtl_buf = null, .offset_or_len = case.offset, .bytes_pool_off = case.len, .patch_id = case.patch_id, .slot = 0, .kind = 2 };
+        const got = resolveReplayPatch(bind, &.{case.patch(&buf)}, 1);
+        const want = case.want orelse {
+            try std.testing.expectError(Error.InvalidShape, got);
+            continue;
+        };
+        switch (try got) {
+            .buffer => |b| {
+                try std.testing.expect(case.buffer_offset != null);
+                try std.testing.expectEqual(@as(*anyopaque, &buf), b.raw);
+                try std.testing.expectEqual(want, b.offset);
+            },
+            .inline_bytes => |bytes| {
+                try std.testing.expectEqual(@as([*]const u8, table.source[want..].ptr), bytes.ptr);
+                try std.testing.expectEqual(@as(usize, table.VALUE_BYTES), bytes.len);
+            },
+        }
+    }
+    const largest: table.Case = .{ .name = "", .inline_len = types.MAX_INLINE_BYTES, .want = 0 };
+    const whole_bind: ReplayBind = .{ .mtl_buf = null, .offset_or_len = 0, .bytes_pool_off = 0, .patch_id = 0, .slot = 0, .kind = 2 };
+    const whole = try resolveReplayPatch(whole_bind, &.{largest.patch(&buf)}, 1);
+    try std.testing.expectEqual(@as(usize, types.MAX_INLINE_BYTES), whole.inline_bytes.len);
+    try std.testing.expectError(Error.InvalidShape, resolveReplayPatch(whole_bind, null, 0));
+}
+
 pub const OpaqueEncoderVTable = raw_enc.OpaqueEncoderVTable;
 const RawEncoderVTable = raw_enc.Table(Error, ReplayCmd, ReplayBind, ReplayPatchTensor);
 
@@ -820,7 +880,7 @@ fn resolveDefaultKindUncached(
         .warn_malformed_choice = false,
         .probe_options = .{
             .query_metal = (builtin.os.tag == .macos),
-            .load_overlays = false,
+            .overlays = null,
         },
         .synthetic_host = synthetic_host,
     }, &choice) catch |err| switch (err) {

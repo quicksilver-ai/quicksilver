@@ -121,9 +121,9 @@ fn addKernelUnitsGen(b: *std.Build) KernelUnitsGen {
     const out_dir = run_flatten.addOutputDirectoryArg("kernel_units");
     _ = run_flatten.addDepFileOutputArg("kernel_units.d");
     run_flatten.addArg("--preamble");
-    run_flatten.addFileArg(b.path("src/indexing_jit_preamble.metal"));
+    run_flatten.addFileArg(b.path("packages/quickgroup-catalog/src/indexing_jit_preamble.metal"));
     run_flatten.addArg("--preamble");
-    run_flatten.addFileArg(b.path("src/compiled_jit_preamble.metal"));
+    run_flatten.addFileArg(b.path("packages/quickgroup-catalog/src/compiled_jit_preamble.metal"));
     const mlx_preludes = b.addWriteFiles();
     inline for (MLX_PRELUDES) |pre| {
         comptime var src: []const u8 = "";
@@ -2816,6 +2816,7 @@ fn addZigCheckHandles(
     test_mod.addImport("qsenv", qsenv_mod);
     test_mod.addImport("qsgate", qsgate_mod);
     test_mod.addOptions("zc_test_opts", zc_test_opts);
+    test_mod.addAnonymousImport("qpk_cli_args", .{ .root_source_file = b.path("packages/quickpack/src/cli_args.zig") });
     const unit_tests = addQsTest(b, "zigcheck-unit-test", test_mod, filters);
     const run_unit = b.addRunArtifact(unit_tests);
     test_step.dependOn(&run_unit.step);
@@ -2888,11 +2889,11 @@ pub fn build(b: *std.Build) void {
     ) orelse false;
 
     const host_rev_opt = b.option([]const u8, "host-rev", "Override default git revision for qpk backend:metal shorthand");
-    const allow_test_release_key = b.option(
-        bool,
-        "allow-test-release-key",
-        "Allow QPK_RELEASE_KEY_SHA256/QPK_RELEASE_KEY test overrides in qpk (test builds only; default: false)",
-    ) orelse false;
+    const test_release_key = b.option(
+        []const u8,
+        "test-release-key",
+        "Public key 'ssh-ed25519 <key>' that qpk trusts for quicksilver-ai/* instead of its release-keys.pub (test builds only)",
+    ) orelse "";
     const has_quickpack = hasLocalFile(b, "packages/quickpack/build.zig.zon");
     const qpk_dep_opt = if (has_quickpack)
         (if (host_rev_opt) |hr|
@@ -2900,13 +2901,13 @@ pub fn build(b: *std.Build) void {
                 .target = target,
                 .optimize = optimize,
                 .@"host-rev" = hr,
-                .@"allow-test-release-key" = allow_test_release_key,
+                .@"test-release-key" = test_release_key,
             })
         else
             b.lazyDependency("quickpack", .{
                 .target = target,
                 .optimize = optimize,
-                .@"allow-test-release-key" = allow_test_release_key,
+                .@"test-release-key" = test_release_key,
             }))
     else
         null;
@@ -3398,8 +3399,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "raw_encoder_vtable", .module = core.raw_encoder_vtable },
             .{ .name = "backend_plugin_export", .module = core.backend_plugin_export_test },
-            .{ .name = "quickweights", .module = qw_test_pkg_mod },
-            .{ .name = "fsopen", .module = fsopen_mod },
         },
     });
     const mem_diag_probe_exe = b.addExecutable(.{
@@ -3546,11 +3545,26 @@ pub fn build(b: *std.Build) void {
     // The tests inside the package files (the Safetensors loader).
     const run_qw_unit = b.addRunArtifact(addQsTest(b, "quickweights-unit-test", qw_test_pkg_mod, filters));
     test_step.dependOn(&run_qw_unit.step);
+    const qw_core_tests = addQsTest(b, "quickweights-core-test", b.createModule(.{
+        .root_source_file = b.path("packages/quickweights/test/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "quickweights", .module = qw_test_pkg_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
+        },
+    }), filters);
+    const run_qw_core = b.addRunArtifact(qw_core_tests);
+    run_qw_core.has_side_effects = true;
+    test_step.dependOn(&run_qw_core.step);
     const qw_neg_step = addQuickweightsNegChecks(b, qw_host_mod, optimize);
     test_step.dependOn(qw_neg_step);
     const qw_step = b.step("quickweights-test", "Run quickweights typed layout, SafeTensors transform, BufferPlan, and compile-fail tests");
     qw_step.dependOn(&run_qw.step);
     qw_step.dependOn(&run_qw_unit.step);
+    qw_step.dependOn(&run_qw_core.step);
     qw_step.dependOn(qw_neg_step);
 
     const qllm_suite_mod = b.createModule(.{
@@ -3776,6 +3790,7 @@ pub fn build(b: *std.Build) void {
     qs_test_step.dependOn(op_contract_neg_step);
     qs_test_step.dependOn(&run_qw.step);
     qs_test_step.dependOn(&run_qw_unit.step);
+    qs_test_step.dependOn(&run_qw_core.step);
     qs_test_step.dependOn(qw_neg_step);
     qs_test_step.dependOn(&run_qllm.step);
     qs_test_step.dependOn(&run_qmlx.step);
@@ -3785,7 +3800,7 @@ pub fn build(b: *std.Build) void {
     qs_test_step.dependOn(zc_step);
 
     const registry_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/registry_lifecycle_tests.zig"),
+        .root_source_file = b.path("packages/quickweights/test/registry_lifecycle_tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -3829,7 +3844,7 @@ pub fn build(b: *std.Build) void {
     const ops_host_tsan_mod = b.createModule(opsHostOptions(b, core_tsan, qs_tsan_mod, target, optimize, true));
     const qmlx_tsan_mod = b.createModule(quickmlxOptions(b, core_tsan, qs_tsan_mod, ops_host_tsan_mod, target, optimize, true));
     const registry_tsan_mod = b.createModule(.{
-        .root_source_file = b.path("src/registry_lifecycle_tests.zig"),
+        .root_source_file = b.path("packages/quickweights/test/registry_lifecycle_tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -4463,6 +4478,17 @@ pub fn build(b: *std.Build) void {
             run_qsrv_connections.addArtifactArg(qsrv_exe);
             run_qsrv_connections.has_side_effects = true;
             qs_serve_test_step.dependOn(&run_qsrv_connections.step);
+
+            const run_check_abi = b.addSystemCommand(&.{ "scripts/ci/run-test", "scripts/test-qsrv-check-abi.py" });
+            run_check_abi.addArtifactArg(qsrv_exe);
+            run_check_abi.has_side_effects = true;
+            qs_serve_test_step.dependOn(&run_check_abi.step);
+
+            const run_init_template = b.addSystemCommand(&.{ "scripts/ci/run-test", "scripts/test-qpk-init-template.py" });
+            run_init_template.addFileArg(qpk_dep_opt.?.namedLazyPath("qpk-cli"));
+            run_init_template.addArtifactArg(qsrv_exe);
+            run_init_template.has_side_effects = true;
+            qs_serve_test_step.dependOn(&run_init_template.step);
 
             const run_qsrv_kl_eval = b.addSystemCommand(&.{ "scripts/ci/run-test", "scripts/test-qsrv-kl-eval.py" });
             run_qsrv_kl_eval.addArtifactArg(qsrv_exe);
@@ -5573,6 +5599,25 @@ pub fn build(b: *std.Build) void {
     const run_rdna_hsa_parity_tests = b.addRunArtifact(rdna_hsa_parity_tests);
     const rdna_hsa_parity_test_step = b.step("rdna-hsa-parity-test", "Run headless mock-HSA parity harness unit tests");
     rdna_hsa_parity_test_step.dependOn(&run_rdna_hsa_parity_tests.step);
+
+    const rdna_hint_verify_mod = b.createModule(.{
+        .root_source_file = b.path("tools/rdna_hint_verify_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "quickgroup_formats", .module = kg_formats_mod },
+            .{ .name = "quickgroup_rdna_recurrent", .module = kg_rdna_recurrent_mod },
+        },
+    });
+    const rdna_hint_verify_exe = b.addExecutable(.{
+        .name = "qs-rdna-hint-verify",
+        .root_module = rdna_hint_verify_mod,
+    });
+    const install_rdna_hint_verify = b.addInstallArtifact(rdna_hint_verify_exe, .{});
+    b.step("qs-rdna-hint-verify", "Build live RDNA HINT2-8 direct-ROCr HSA parity and speed-gate harness").dependOn(&install_rdna_hint_verify.step);
     test_step.dependOn(rdna_hsa_parity_test_step);
 
     // Standalone direct-ROCr HSA unary transcendental sweep tool for RDNA (#207, #310).
@@ -5746,7 +5791,7 @@ pub fn build(b: *std.Build) void {
         run_fc_aot.addArg("--probe-file");
         run_fc_aot.addFileArg(core.precompile_probe_record.?);
         run_fc_aot.addArg("--test-unit");
-        run_fc_aot.addPrefixedFileArg("fc_probe.metal:fast:metal3_2:", b.path("src/gpu_tests/fixtures/fc_probe.metal"));
+        run_fc_aot.addPrefixedFileArg("fc_probe.metal:fast:metal3_2:", b.path("packages/quickgroup-catalog/test/gpu/fixtures/fc_probe.metal"));
         break :blk b.createModule(.{
             .root_source_file = fc_out_dir.path(b, "precompiled_metallibs.zig"),
             .target = target,
@@ -6016,7 +6061,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     const ext_cabi_tests_mod = b.createModule(.{
-        .root_source_file = b.path("src/ext_cabi_tests.zig"),
+        .root_source_file = b.path("packages/quickmlx/test/ext_cabi_tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -6224,6 +6269,7 @@ pub fn build(b: *std.Build) void {
         // proving exp/sin/log/__mulsc3 resolve to Apple libSystem identically to libquicksilver.dylib).
         const audited_test_bins = [_]*std.Build.Step.Compile{
             cpu_tests,
+            qw_core_tests,
             core_unit_tests,
             qmlx_unit_tests,
             qmlx_suite_tests,
@@ -6765,7 +6811,7 @@ pub fn build(b: *std.Build) void {
             },
         };
         const lo_mod = b.createModule(.{
-            .root_source_file = b.path("src/env_load_order_test.zig"),
+            .root_source_file = b.path("packages/quickmlx/test/env_load_order_test.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
@@ -6842,7 +6888,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     const metal_plugin_e2e_mod = b.createModule(.{
-        .root_source_file = b.path("src/metal_plugin_e2e_test.zig"),
+        .root_source_file = b.path("packages/quickmlx/test/metal_plugin_e2e_test.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -6924,6 +6970,7 @@ pub fn build(b: *std.Build) void {
             .poison_header = qdev_dep.path("src/c/qs_no_env.h"),
             .cli_filters = filters,
             .test_gate_steps = test_gate_steps.items,
+            .gpu_program_steps = &.{ "gpu-test-build", "gpu-test" },
             .unconfigured_test_paths = unconfigured_test_paths.items,
             .unconfigured_test_filters = &.{},
             .skip_root_dir = zc_handles.skip_root_dir,
@@ -7016,6 +7063,7 @@ pub fn build(b: *std.Build) void {
         if (run_kg_check_opt) |run_kg_check| {
             run_kg_check.addArg("--imports");
             run_kg_check.addFileArg(pg_imports.imports_tsv);
+            for (unconfigured_test_paths.items) |p| run_kg_check.addArgs(&.{ "--unconfigured", p });
         }
     }
 

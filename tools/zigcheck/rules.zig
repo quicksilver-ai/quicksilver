@@ -44,6 +44,10 @@ fn stringsMatchSpec(spec: root.StringsMatchOnlyInOwners, decoded: []const u8) bo
             if (std.mem.eql(u8, tail, suf)) return true;
         }
     }
+    for (spec.contains) |part| {
+        const at = if (spec.ignore_case) std.ascii.findIgnoreCase(decoded, part) else std.mem.indexOf(u8, decoded, part);
+        if (at != null) return true;
+    }
     return false;
 }
 

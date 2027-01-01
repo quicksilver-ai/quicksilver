@@ -131,8 +131,11 @@ pub const Verdict = extern struct {
     /// host refusal on invalid data.
     pub fn accept(raw: Verdict) Verdict {
         var copy = raw;
-        return if (copy.validate()) copy else refuse(.failed, "plugin returned invalid Verdict");
+        return if (copy.validate()) copy else refuse(.failed, invalid_why);
     }
+
+    /// The reason `accept` gives in place of an invalid verdict.
+    pub const invalid_why = "plugin returned invalid Verdict";
 };
 
 /// What this opened model supports beyond the required core (sampling, seed, EOS, cancel).
@@ -205,6 +208,8 @@ pub const Open = extern struct {
     model_type: Str,
     config_json: Str,
     context: u32,
+    /// Requested max concurrent sequences. 0 means auto (as many as memory allows);
+    /// an engine without auto takes 1 and says so in `Info.startup`.
     max_concurrent: u32,
     /// Memory budget in bytes. An engine that needs more must refuse to open (#1028). 0 means "no budget"; turn it into
     /// `quickplan`'s optional budget with `quickplan.budgetFromOpen`, where 0 means "nothing left".
@@ -362,6 +367,7 @@ pub const Request = extern struct {
     think: ?*const Think = null,
     tool_gate: ?*const ToolGate = null,
     cache: CacheHint = .{},
+    /// No effect in the built-in runtime: it serves all requests in the order of arrival.
     background: bool = false,
     options_json: Str = .{},
     no_drafts: bool = false,
@@ -598,49 +604,24 @@ pub const Engine = extern struct {
     /// (for dynamic plugins) or `acceptCodeInResolvedImage` (when `image == null`, in-process).
     pub fn validate(self: *const Engine, image_opt: ?pb.Image) bool {
         pb.acceptStruct(Engine, self.size, self.version, version) catch return false;
-        const req = [_]?*const anyopaque{
-            if (self.probe) |f| @ptrCast(f) else null,
-            if (self.load_bytes) |f| @ptrCast(f) else null,
-            if (self.open) |f| @ptrCast(f) else null,
-            if (self.close) |f| @ptrCast(f) else null,
-            if (self.submit) |f| @ptrCast(f) else null,
-            if (self.cancel) |f| @ptrCast(f) else null,
-            if (self.status) |f| @ptrCast(f) else null,
-            if (self.memory) |f| @ptrCast(f) else null,
-        };
-        for (req) |slot_opt| {
-            const slot = slot_opt orelse return false;
-            const fp = @intFromPtr(slot);
-            if (image_opt) |img| {
-                if (!pb.acceptCode(img, fp)) return false;
-            } else {
-                _ = pb.acceptCodeInResolvedImage(fp) catch return false;
-            }
+        return self.badSlot(image_opt) == null;
+    }
+
+    /// The first required slot that is empty, or slot that is not code of `image` (see `validate`).
+    pub fn badSlot(self: *const Engine, image_opt: ?pb.Image) ?[]const u8 {
+        inline for (required_slots) |name| {
+            if (@field(self, name) == null) return name;
         }
-        const opt = [_]?*const anyopaque{
-            if (self.step) |f| @ptrCast(f) else null,
-            if (self.report_json) |f| @ptrCast(f) else null,
-            if (self.trim) |f| @ptrCast(f) else null,
-            if (self.media_rows) |f| @ptrCast(f) else null,
-            if (self.embed) |f| @ptrCast(f) else null,
-            if (self.decide) |f| @ptrCast(f) else null,
-            if (self.tokenize) |f| @ptrCast(f) else null,
-            if (self.token_bytes) |f| @ptrCast(f) else null,
-            if (self.chat_template) |f| @ptrCast(f) else null,
-            if (self.render) |f| @ptrCast(f) else null,
-            if (self.context_for) |f| @ptrCast(f) else null,
-        };
-        for (opt) |slot_opt| {
-            if (slot_opt) |slot| {
+        inline for (required_slots ++ optional_slots) |name| {
+            if (@field(self, name)) |slot| {
                 const fp = @intFromPtr(slot);
-                if (image_opt) |img| {
-                    if (!pb.acceptCode(img, fp)) return false;
-                } else {
-                    _ = pb.acceptCodeInResolvedImage(fp) catch return false;
-                }
+                const accepted = if (image_opt) |img|
+                    pb.acceptCode(img, fp)
+                else if (pb.acceptCodeInResolvedImage(fp)) |_| true else |_| false;
+                if (!accepted) return name;
             }
         }
-        return true;
+        return null;
     }
 
     pub fn contextFor(t: *const Engine) ?*const fn (o: *const Open, out: *u32) callconv(.c) Verdict {

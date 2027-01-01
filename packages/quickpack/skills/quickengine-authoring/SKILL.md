@@ -16,6 +16,7 @@ Use this skill when building or maintaining a standalone model engine shared lib
 ## 1. Two Routes to an Engine
 
 1. **Native Zig / C engine (`quickengine` + `quickllm` or direct backend)**:
+   - Start with `qpk init --template model-zig <name>` in an empty folder. It makes a small engine that builds and that `qsrv` serves. Replace the functions in `src/model.zig`. For a model in C or C++, use `--template model-c` or `--template model-cpp`; the model is then in `src/model.c` or `src/model.cpp`.
    - Implement `QsModelVtable` (`packages/quickengine/include/quickengine.h`) and register it when the shared library loads (`__DATA,__mod_init_func` on macOS, `.init_array` on Linux) or via `qs_engine_plugin_init_v2`.
    - `qsrv` handles HTTP, tokenization (`quicktok`), chat templates, tool-call parsing, batch scheduling, sampling, and stop conditions; your engine focuses on weight loading, KV/slot lifecycle, `prefill`, and `decode_step`.
 2. **Existing MLX-C engine (`quickmlx` / `libquicksilver`)**:
@@ -51,7 +52,9 @@ Never duplicate option parsing logic between recipes, `qsrv`, and `open()`:
    }
    ```
    *(Must NOT open a model, touch weights, or allocate GPU memory.)*
-3. Validate `Open.options_json` inside `open()` with `qe.validateOptionsJsonSpecs(&ENGINE_OPTIONS, ...)` and call `qe.checkOptionSpecs(&ENGINE_OPTIONS)` in unit tests.
+3. Validate `Open.options_json` inside `open()`, and check the table in a unit test. Both calls take a diagnostic, `var diag: qe.OptionsDiagnostic = .{};`:
+   - `try qe.validateOptionsJsonSpecs(allocator, &ENGINE_OPTIONS, options_json, &diag);` in `open()`;
+   - `try qe.checkOptionSpecs(std.testing.allocator, &ENGINE_OPTIONS, &diag);` in a test.
 4. Note relative paths in recipes: any string option starting with `./` or `../` in a recipe is resolved by `qsrv` relative to the recipe file and refused if missing (`error.RelativePathMissing`).
 
 ---

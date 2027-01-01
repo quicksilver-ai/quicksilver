@@ -101,13 +101,16 @@ fn loadProfileFromFile(allocator: std.mem.Allocator, io: std.Io, path: []const u
     };
 }
 
+fn overlaySources(env_cfg: qsenv.Config) qd.OverlaySources {
+    return .{ .home = env_cfg.get(.home), .env_file = env_cfg.get(.quickdevice_file) };
+}
+
 fn cmdProbe(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, args: []const []const u8) !void {
     var fmt: Format = .yaml;
     var failed: qd.probe.FailedOverlay = .{};
     defer failed.deinit(allocator);
     var opts: qd.ProbeOptions = .{
-        .home = env_cfg.get(.home),
-        .overlay_path = env_cfg.get(.quickdevice_file),
+        .overlays = overlaySources(env_cfg),
         .failed_overlay = &failed,
     };
 
@@ -117,7 +120,7 @@ fn cmdProbe(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, arg
         } else if (std.mem.eql(u8, arg, "--yaml")) {
             fmt = .yaml;
         } else if (std.mem.eql(u8, arg, "--no-overlay")) {
-            opts.load_overlays = false;
+            opts.overlays = null;
         } else if (std.mem.eql(u8, arg, "--no-metal")) {
             opts.query_metal = false;
         } else {
@@ -186,7 +189,7 @@ fn cmdInit(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, args
 
     var prof = try qd.probeHost(allocator, .{
         .query_metal = query_metal,
-        .load_overlays = false,
+        .overlays = null,
     });
     defer prof.deinit(allocator);
 
@@ -242,9 +245,7 @@ fn cmdShow(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, args
     else
         qd.probeHost(allocator, .{
             .query_metal = query_metal,
-            .load_overlays = true,
-            .home = env_cfg.get(.home),
-            .overlay_path = env_cfg.get(.quickdevice_file),
+            .overlays = overlaySources(env_cfg),
             .failed_overlay = &failed,
         }) catch |err| printProbeErrorAndExit(allocator, "show", err, &failed);
     defer prof.deinit(allocator);
@@ -378,9 +379,7 @@ fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, arg
         .warn_malformed_choice = true,
         .probe_options = .{
             .query_metal = query_metal,
-            .load_overlays = true,
-            .home = env_cfg.get(.home),
-            .overlay_path = env_cfg.get(.quickdevice_file),
+            .overlays = overlaySources(env_cfg),
         },
     }, &choice) catch |err| switch (err) {
         error.NoUsableBackend => blk_nu: {
@@ -423,9 +422,7 @@ fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, arg
         else
             qd.probeHost(allocator, .{
                 .query_metal = query_metal,
-                .load_overlays = true,
-                .home = env_cfg.get(.home),
-                .overlay_path = env_cfg.get(.quickdevice_file),
+                .overlays = overlaySources(env_cfg),
             }) catch |err| printProbeErrorAndExit(allocator, "check", err, null);
         break :blk_fp &fallback_prof.?;
     };
@@ -501,7 +498,13 @@ fn emitDecision(allocator: std.mem.Allocator, io: std.Io, prof: *const qd.Device
     } else {
         const reason = res.mismatch_reason orelse "mismatch";
         var det_buf: [128]u8 = undefined;
-        const msg = if (res.formatDetail(&det_buf)) |det|
+        const msg = if (res.mismatch_values) |values|
+            try std.fmt.allocPrint(
+                allocator,
+                "MISMATCH device={s} recipe={s} reason=\"{s}\" detail=\"{f}\"\n",
+                .{ prof.device_id, rpath, reason, values },
+            )
+        else if (res.formatDetail(&det_buf)) |det|
             try std.fmt.allocPrint(
                 allocator,
                 "MISMATCH device={s} recipe={s} reason=\"{s}\" detail=\"{s}\"\n",
@@ -632,7 +635,7 @@ fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, a
                 }
                 const declaring_host = (file_path_opt == null) and (declare_flags.device_id == null) and (declare_flags.os == null) and (declare_flags.arch == null);
                 if (declaring_host) {
-                    break :blk_load try qd.probeHost(allocator, .{ .query_metal = query_metal, .load_overlays = false });
+                    break :blk_load try qd.probeHost(allocator, .{ .query_metal = query_metal, .overlays = null });
                 }
                 break :blk_load qd.DeviceProfile{
                     .schema_version = qd.profile.CURRENT_SCHEMA_VERSION,

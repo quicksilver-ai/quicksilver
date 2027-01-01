@@ -461,10 +461,12 @@ QS_FUNC QS_FORCEINLINE qs_u32 qs_atomic_max_u32(QS_GLOBAL_PTR(qs_u32) addr, qs_u
 #define QS_HW_LANE_ID()       (QS_THREAD_IDX_FLAT() & (QS_HW_WARP_SIZE - 1u))
 #define QS_HW_WARP_ID()       (QS_THREAD_IDX_FLAT() / QS_HW_WARP_SIZE)
 
-// Release/acquire fences wrap s_barrier so LDS/device stores cannot reorder past the barrier.
-#define QS_FENCE_TG()         __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup")
+// Release/acquire fences wrap s_barrier so LDS stores cannot reorder past the barrier.
+// Use `"local"` scope on workgroup barriers (matching Metal's `mem_flags::mem_threadgroup`)
+// so LDS synchronization never emits `buffer_gl0_inv` (gfx11) or `global_inv scope:SCOPE_SE` (gfx12).
+#define QS_FENCE_TG()         __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup", "local")
 #define QS_FENCE_DEV()        __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "agent")
-#define QS_BARRIER_TG()       do { __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup"); __builtin_amdgcn_s_barrier(); __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup"); } while (0)
+#define QS_BARRIER_TG()       do { __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); __builtin_amdgcn_s_barrier(); __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); } while (0)
 #define QS_BARRIER_DEV()      do { __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent"); __builtin_amdgcn_s_barrier(); __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent"); } while (0)
 
 // Raw hardware-lane bpermute plus mode-coherent sub-group / wave shuffle helpers.
@@ -2570,6 +2572,35 @@ QS_FUNC QS_FORCEINLINE float qs_silu_freestanding_f32(float x) {
 QS_FUNC QS_FORCEINLINE float qs_swiglu_freestanding_f32(float gate, float up) {
     return qs_silu_freestanding_f32(gate) * up;
 }
+
+#if defined(__has_builtin)
+#  if __has_builtin(__builtin_amdgcn_exp2f)
+#    define QS_AMDGCN_HAS_EXP2F 1
+#  endif
+#endif
+#if defined(__HIP__) && defined(__AMDGCN__) && defined(QS_AMDGCN_HAS_EXP2F)
+// Hardware RDNA SFU exp2 sigmoid/silu/swiglu matching ROCm/plasm `v_exp_f32` (~1 ULP vs software exp).
+QS_FUNC QS_FORCEINLINE float qs_sigmoid_amdgpu_exp2_f32(float x) {
+    if (x >= 0.0f) {
+        return 1.0f / (1.0f + __builtin_amdgcn_exp2f(-x * 1.4426950408889634f));
+    }
+    const float e = __builtin_amdgcn_exp2f(x * 1.4426950408889634f);
+    return e / (1.0f + e);
+}
+
+QS_FUNC QS_FORCEINLINE float qs_silu_amdgpu_exp2_f32(float x) {
+    return x * qs_sigmoid_amdgpu_exp2_f32(x);
+}
+
+QS_FUNC QS_FORCEINLINE float qs_swiglu_amdgpu_exp2_f32(float gate, float up) {
+    return qs_silu_amdgpu_exp2_f32(gate) * up;
+}
+#else
+QS_FUNC QS_FORCEINLINE float qs_sigmoid_amdgpu_exp2_f32(float x) { return qs_sigmoid_freestanding_f32(x); }
+QS_FUNC QS_FORCEINLINE float qs_silu_amdgpu_exp2_f32(float x) { return qs_silu_freestanding_f32(x); }
+QS_FUNC QS_FORCEINLINE float qs_swiglu_amdgpu_exp2_f32(float gate, float up) { return qs_swiglu_freestanding_f32(gate, up); }
+#endif
+#undef QS_AMDGCN_HAS_EXP2F
 
 struct qs__offsetof_self_check {
     qs_u32 first;

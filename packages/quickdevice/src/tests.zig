@@ -282,8 +282,26 @@ test "quickdevice.probe: Linux /proc + AMD KFD RDNA4 parsers, catalog lookup, an
     try std.testing.expectEqualStrings("nvidia-rtx-5090", rtx5090.device_id);
     try std.testing.expectEqualStrings("sm_120", rtx5090.gpu_family);
 
+    const gb10 = qd.probe.lookupCatalogByChip("NVIDIA GB10").?;
+    try std.testing.expectEqualStrings("nvidia-gb10", gb10.device_id);
+    try std.testing.expectEqualStrings("sm_121", gb10.gpu_family);
+    try std.testing.expect(gb10.unified_memory);
+    try std.testing.expectEqual(@as(u32, 48), gb10.default_gpu_cores);
+    const gb10_pci = qd.probe.matchCard(0x10de, 0x2e12, 0).entry.?;
+    try std.testing.expectEqualStrings("nvidia-gb10", gb10_pci.device_id);
+    const rtx5090_pci = qd.probe.matchCard(0x10de, 0x2b85, 0).entry.?;
+    try std.testing.expectEqualStrings("nvidia-rtx-5090", rtx5090_pci.device_id);
+
+    const rtx6000 = qd.probe.lookupCatalogByChip("NVIDIA RTX PRO 6000 Blackwell Workstation Edition").?;
+    try std.testing.expectEqualStrings("nvidia-rtx-pro-6000", rtx6000.device_id);
+    try std.testing.expectEqualStrings("sm_120", rtx6000.gpu_family);
+    try std.testing.expect(!rtx6000.unified_memory);
+    try std.testing.expectEqual(@as(u32, 188), rtx6000.default_gpu_cores);
+    const rtx6000_pci = qd.probe.matchCard(0x10de, 0x2bb1, 0).entry.?;
+    try std.testing.expectEqualStrings("nvidia-rtx-pro-6000", rtx6000_pci.device_id);
+
     // Live headless host probe (no Metal GPU call, no overlays).
-    var host = try qd.probeHost(alloc, .{ .query_metal = false, .load_overlays = false });
+    var host = try qd.probeHost(alloc, .{ .query_metal = false, .overlays = null });
     defer host.deinit(alloc);
     try std.testing.expectEqual(@as(u32, 1), host.schema_version);
     try std.testing.expect(host.hasEndpoint("cpu"));
@@ -436,6 +454,35 @@ test "quickdevice.matcher: exact match, feature/endpoint mismatches and fallback
     try std.testing.expect(!r_tag.matched);
     try std.testing.expectEqualStrings("missing required tag", r_tag.mismatch_reason.?);
     try std.testing.expectEqualStrings("nonexistent-tag", r_tag.mismatch_detail.?);
+}
+
+test "quickdevice.devmatch (#2215): a number or yes/no mismatch keeps the wanted and the found value" {
+    const known: qd.MatchProfile = .{ .memory_gb = 8, .gpu_cores = 64, .cpu_cores = 32, .shared_mem_kb = 128, .unified_memory = false };
+    const unknown: qd.MatchProfile = .{};
+    const Row = struct { target: qd.TargetSpec, field: []const u8, known: []const u8, unknown: []const u8 };
+    const rows = [_]Row{
+        .{ .target = .{ .memory_gb = 16 }, .field = "memory_gb", .known = "recipe wants 16, device has 8", .unknown = "recipe wants 16, device value not reported" },
+        .{ .target = .{ .gpu_cores = 80 }, .field = "gpu_cores", .known = "recipe wants 80, device has 64", .unknown = "recipe wants 80, device value not reported" },
+        .{ .target = .{ .cpu_cores = 24 }, .field = "cpu_cores", .known = "recipe wants 24, device has 32", .unknown = "recipe wants 24, device value not reported" },
+        .{ .target = .{ .shared_mem_kb = 64 }, .field = "shared_mem_kb", .known = "recipe wants 64, device has 128", .unknown = "recipe wants 64, device value not reported" },
+        .{ .target = .{ .unified_memory = true }, .field = "unified_memory", .known = "recipe wants true, device has false", .unknown = "recipe wants true, device value not reported" },
+    };
+    for (rows) |row| {
+        for ([_]*const qd.MatchProfile{ &known, &unknown }, [_][]const u8{ row.known, row.unknown }, [_][]const u8{ "mismatch", "unknown" }) |device, values, kind| {
+            const outcome = qd.devmatch.accepts(device, &row.target);
+            try std.testing.expect(!outcome.matched);
+            try std.testing.expectEqualStrings(row.field, outcome.mismatch_predicate.?);
+            try std.testing.expectEqualStrings(row.field, outcome.mismatch_detail.?);
+            var reason_buf: [64]u8 = undefined;
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&reason_buf, "{s} {s}", .{ row.field, kind }), outcome.mismatch_reason.?);
+            var values_buf: [128]u8 = undefined;
+            try std.testing.expectEqualStrings(values, try std.fmt.bufPrint(&values_buf, "{f}", .{outcome.mismatch_values.?}));
+        }
+    }
+
+    const same: qd.TargetSpec = .{ .memory_gb = 8, .gpu_cores = 64, .cpu_cores = 32, .shared_mem_kb = 128, .unified_memory = false };
+    try std.testing.expect(qd.devmatch.accepts(&known, &same).matched);
+    try std.testing.expect(qd.devmatch.accepts(&known, &.{ .chip = "other" }).mismatch_values == null);
 }
 
 test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
@@ -1162,7 +1209,7 @@ test "T3.8a all Origin variants are recorded on profiles and emitted in JSON" {
     try std.testing.expect(std.mem.indexOf(u8, json_declared, "\"gpu_family\":\"declared\"") != null);
 
     // probeHost with no overlays and no Metal stamps the probed host fields with `.host`.
-    var host = try qd.probeHost(a, .{ .query_metal = false, .load_overlays = false });
+    var host = try qd.probeHost(a, .{ .query_metal = false, .overlays = null });
     defer host.deinit(a);
     if (host.arch != .unknown) try std.testing.expect(host.provenance.arch == .host);
     if (host.os != .unknown) try std.testing.expect(host.provenance.os == .host);
@@ -1271,7 +1318,7 @@ test "T3.8a probeHost marks values from an explicit overlay with the explicit or
 
     var prof = try qd.probeHost(a, .{
         .query_metal = false,
-        .load_overlays = false,
+        .overlays = null,
         .explicit_overlay_path = overlay_path,
     });
     defer prof.deinit(a);
@@ -2468,13 +2515,12 @@ test "c_abi last_error: qs_device_probe clears on success and qs_device_load_fil
     // Explicit overlay and env overlay failure checks pass ProbeOptions directly (zero setenv).
     try std.testing.expectError(error.FileNotFound, qd.probeHost(std.testing.allocator, .{
         .query_metal = false,
-        .load_overlays = false,
+        .overlays = null,
         .explicit_overlay_path = missing,
     }));
     try std.testing.expectError(error.FileNotFound, qd.probeHost(std.testing.allocator, .{
         .query_metal = false,
-        .load_overlays = true,
-        .overlay_path = missing,
+        .overlays = .{ .home = null, .env_file = missing },
     }));
 
     // Whitespace-padded QUICKDEVICE_FILE env overlay path is trimmed before opening (#740).
@@ -2485,8 +2531,7 @@ test "c_abi last_error: qs_device_probe clears on success and qs_device_load_fil
     defer std.testing.allocator.free(padded_overlay);
     var trimmed_prof = try qd.probeHost(std.testing.allocator, .{
         .query_metal = false,
-        .load_overlays = true,
-        .overlay_path = padded_overlay,
+        .overlays = .{ .home = null, .env_file = padded_overlay },
     });
     defer trimmed_prof.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("Trimmed Env Host", trimmed_prof.name);
@@ -3919,7 +3964,7 @@ test "#415 (Guard Test 7): checkPresence and serializeYaml refuse inconsistent l
 
 test "#415 (Guard Test 9): probeHost without metal or overlays satisfies checkPresence cleanly" {
     const a = std.testing.allocator;
-    var host = try qd.probeHost(a, .{ .query_metal = false, .load_overlays = false });
+    var host = try qd.probeHost(a, .{ .query_metal = false, .overlays = null });
     defer host.deinit(a);
     try host.checkPresence();
     const y = try qd.serializeYaml(a, &host);
@@ -4019,6 +4064,109 @@ test "#826 S1: multi-device probe, simpledrm exclusion, RTX 3090 catalog, and 2-
         var pt = try qd.recipes.parseMatchYamlBuffer(a, rtx_recipe_yaml);
         defer pt.deinit(a);
         try std.testing.expect(qd.match(&host.gpus[0].profile, &pt).matched);
+    }
+
+    // 3b. GB10 DGX Spark catalog entry (10de:2e12, sm_121, arm64 unified memory with sysfs vram=0).
+    const gb10_card: qd.probe.LinuxDrmCard = .{
+        .card_index = 0,
+        .pci_slot = "0000:01:00.0",
+        .pci_vendor = 0x10de,
+        .pci_device = 0x2e12,
+        .vram_bytes = 0,
+    };
+    {
+        const spark_cpu: qd.probe.CpuInfoParsed = .{
+            .model_name = "NVIDIA Grace",
+            .cpu_cores = 20,
+        };
+        var host = try qd.probe.buildLinuxHostProbeWithMem(a, spark_cpu, "7.0", "580.178", .arm64, 128 * 1024 * 1024 * 1024, &.{gb10_card});
+        defer host.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), host.gpus.len);
+        try std.testing.expectEqualStrings("nvidia-gb10", host.gpus[0].profile.device_id);
+        try std.testing.expectEqualStrings("NVIDIA GB10", host.gpus[0].profile.chip);
+        try std.testing.expectEqualStrings("sm_121", host.gpus[0].profile.gpu_family);
+        try std.testing.expect(host.gpus[0].profile.unified_memory);
+        try std.testing.expectEqual(@as(u32, 128), host.gpus[0].profile.vram_gb);
+        try std.testing.expectEqual(@as(u64, 128 * 1024 * 1024 * 1024), host.gpus[0].profile.total_memory_bytes);
+
+        const gb10_recipe_yaml =
+            \\recipe:
+            \\  schema: 2
+            \\target:
+            \\  vendor: nvidia
+            \\  os: linux
+            \\  arch: arm64
+            \\  chip: "NVIDIA GB10"
+            \\  gpu_family: sm_121
+            \\  unified_memory: true
+            \\  required_features: [fp4, fp8, bf16, int8, tma, tensor_cores, flash_attn]
+            \\
+        ;
+        var pt = try qd.recipes.parseMatchYamlBuffer(a, gb10_recipe_yaml);
+        defer pt.deinit(a);
+        try std.testing.expect(qd.match(&host.gpus[0].profile, &pt).matched);
+    }
+
+    // 3c. RTX PRO 6000 Blackwell catalog entry (10de:2bb1, sm_120, x86_64 discrete 96 GiB).
+    const rtx6000_card: qd.probe.LinuxDrmCard = .{
+        .card_index = 2,
+        .pci_slot = "0000:01:00.0",
+        .pci_vendor = 0x10de,
+        .pci_device = 0x2bb1,
+        .vram_bytes = 96 * 1024 * 1024 * 1024,
+    };
+    {
+        var host = try qd.probe.buildLinuxHostProbe(a, cpu, "7.0", "580.178", .x86_64, &.{rtx6000_card});
+        defer host.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), host.gpus.len);
+        try std.testing.expectEqualStrings("nvidia-rtx-pro-6000", host.gpus[0].profile.device_id);
+        try std.testing.expectEqualStrings("NVIDIA RTX PRO 6000 Blackwell", host.gpus[0].profile.chip);
+        try std.testing.expectEqualStrings("sm_120", host.gpus[0].profile.gpu_family);
+        try std.testing.expect(!host.gpus[0].profile.unified_memory);
+        try std.testing.expectEqual(@as(u32, 96), host.gpus[0].profile.vram_gb);
+
+        const rtx6000_recipe_yaml =
+            \\recipe:
+            \\  schema: 2
+            \\target:
+            \\  vendor: nvidia
+            \\  os: linux
+            \\  arch: x86_64
+            \\  chip: "NVIDIA RTX PRO 6000 Blackwell"
+            \\  gpu_family: sm_120
+            \\  unified_memory: false
+            \\  required_features: [fp4, fp8, bf16, int8, tma, tensor_cores, flash_attn]
+            \\
+        ;
+        var pt = try qd.recipes.parseMatchYamlBuffer(a, rtx6000_recipe_yaml);
+        defer pt.deinit(a);
+        try std.testing.expect(qd.match(&host.gpus[0].profile, &pt).matched);
+    }
+
+    // 3d. Discrete catalog card (RTX 5090, 10de:2b85) and unlisted NVIDIA card (10de:2fff)
+    // with sysfs vram_bytes == 0 must not inherit host memory from buildLinuxHostProbeWithMem.
+    const discrete_zero_cards = [_]qd.probe.LinuxDrmCard{
+        .{
+            .card_index = 0,
+            .pci_slot = "0000:01:00.0",
+            .pci_vendor = 0x10de,
+            .pci_device = 0x2b85,
+            .vram_bytes = 0,
+        },
+        .{
+            .card_index = 1,
+            .pci_slot = "0000:02:00.0",
+            .pci_vendor = 0x10de,
+            .pci_device = 0x2fff,
+            .vram_bytes = 0,
+        },
+    };
+    for (discrete_zero_cards) |card| {
+        var host = try qd.probe.buildLinuxHostProbeWithMem(a, cpu, "7.0", "580.178", .x86_64, 128 * 1024 * 1024 * 1024, &.{card});
+        defer host.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), host.gpus.len);
+        try std.testing.expect(!host.gpus[0].profile.present(.total_memory_bytes));
+        try std.testing.expect(!host.gpus[0].profile.present(.max_buffer_bytes));
     }
 
     // 4. Two GPU devices with no terminal / no override: refused with BackendChoiceNeeded listing both + override.
@@ -6686,7 +6834,7 @@ test "resolveDevice (#1817): bad env endpoint and overlay path populate choice_o
         var failed_ov: qd.probe.FailedOverlay = .{};
         defer failed_ov.deinit(a);
         try std.testing.expectError(error.FileNotFound, qd.probe.probeHostDevices(a, .{
-            .overlay_path = "/nope.yaml",
+            .overlays = .{ .home = null, .env_file = "/nope.yaml" },
             .query_metal = false,
             .failed_overlay = &failed_ov,
         }));
@@ -6698,7 +6846,7 @@ test "resolveDevice (#1817): bad env endpoint and overlay path populate choice_o
         var prompt: qd.BackendChoicePrompt = .{};
         defer prompt.deinit(a);
         try std.testing.expectError(error.FileNotFound, qd.resolveDevice(a, io, .{
-            .probe_options = .{ .overlay_path = "/nope.yaml", .query_metal = false },
+            .probe_options = .{ .overlays = .{ .home = null, .env_file = "/nope.yaml" }, .query_metal = false },
         }, &prompt));
         try std.testing.expect(std.mem.indexOf(u8, prompt.message, qd.devmatch.quickdevice_file_env_name) != null);
         try std.testing.expect(std.mem.indexOf(u8, prompt.message, "/nope.yaml") != null);
@@ -6708,7 +6856,7 @@ test "resolveDevice (#1817): bad env endpoint and overlay path populate choice_o
         var prompt: qd.BackendChoicePrompt = .{};
         defer prompt.deinit(a);
         try std.testing.expectError(error.ProjectOverlayNotCompleteProfile, qd.resolveDevice(a, io, .{
-            .probe_options = .{ .overlay_path = "/tmp/quickdevice.yaml", .query_metal = false },
+            .probe_options = .{ .overlays = .{ .home = null, .env_file = "/tmp/quickdevice.yaml" }, .query_metal = false },
         }, &prompt));
         try std.testing.expect(std.mem.indexOf(u8, prompt.message, qd.devmatch.quickdevice_file_env_name) != null);
         try std.testing.expect(std.mem.indexOf(u8, prompt.message, "/tmp/quickdevice.yaml") != null);
@@ -6756,8 +6904,7 @@ test "#2021: a key that is not read is refused in each overlay file, and the mes
             const is_env = std.mem.eql(u8, file.sub_path, "env.yaml");
             if (qd.resolveDevice(a, io, .{ .probe_options = .{
                 .query_metal = false,
-                .home = home,
-                .overlay_path = if (is_env) env_file else null,
+                .overlays = .{ .home = home, .env_file = if (is_env) env_file else null },
             } }, &prompt)) |res| {
                 var r = res;
                 r.deinit(a);

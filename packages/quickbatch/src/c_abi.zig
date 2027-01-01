@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Pinned C ABI v5 for `quickbatch` (`libquickbatch` / any FFI consumer: C, C++, Rust, Swift, Python, Go).
+//! Pinned C ABI v7 for `quickbatch` (`libquickbatch` / any FFI consumer: C, C++, Rust, Swift, Python, Go).
 //!
 //! Exports:
 //! - `qb_last_error`, `qb_version`, `qb_version_string`
 //! - `qb_ledger_*`    (shared single-owner KV page ledger handle passed to `qb_slot_pool_create_with_ledger` / `qb_scheduler_create_with_ledger`)
 //! - `qb_radix_*`     (compressed-edge radix prefix cache with generation-tagged node & pin handles)
 //! - `qb_slot_*`      (KV/SSM slot pool & page manager with generation-tagged slot handles)
-//! - `qb_scheduler_*` (continuous batching, admission control & handle-checked B=1..64 step planner)
+//! - `qb_scheduler_*` (continuous batching, admission control & handle-checked step planner)
 //!
 //! Every exported C symbol routes through `cabi_error.Slot` so failing calls always leave a
 //! non-empty thread-local diagnostic readable via `qb_last_error()`, and successful calls clear it.
@@ -37,11 +37,11 @@ const Err = cabi_error.Slot(QuickbatchErrorTag, 1024);
 
 // ── ABI Version, Constants & Status Codes ────────────────────────────────────
 
-pub const QB_ABI_VERSION: u32 = 5;
+pub const QB_ABI_VERSION: u32 = 7;
 pub const QB_VERSION_MAJOR: u32 = 0;
-pub const QB_VERSION_MINOR: u32 = 5;
+pub const QB_VERSION_MINOR: u32 = 6;
 pub const QB_VERSION_PATCH: u32 = 0;
-pub const QB_VERSION_STRING: [:0]const u8 = "0.5.0";
+pub const QB_VERSION_STRING: [:0]const u8 = "0.6.0";
 
 pub const QB_STATE_ATTENTION_ONLY: u32 = @backingInt(StateKinds.attention_only);
 pub const QB_STATE_HYBRID: u32 = @backingInt(StateKinds.hybrid);
@@ -65,6 +65,7 @@ pub const exported_symbols: []const []const u8 = &.{
     "qb_version_string",
     "qb_ledger_create",
     "qb_ledger_destroy",
+    "qb_ledger_take_released_states",
     "qb_radix_create",
     "qb_radix_destroy",
     "qb_radix_insert",
@@ -100,9 +101,11 @@ pub const exported_symbols: []const []const u8 = &.{
     "qb_scheduler_commit_prefill",
     "qb_scheduler_commit_decode",
     "qb_scheduler_rollback",
-    "qb_scheduler_record_step_ns",
+    "qb_scheduler_record_step",
+    "qb_scheduler_set_ready_places",
     "qb_scheduler_cancel",
     "qb_scheduler_evict_cache",
+    "qb_scheduler_take_released_states",
     "qb_scheduler_stats",
 };
 
@@ -197,25 +200,27 @@ comptime {
     if (@sizeOf(QbSlotPoolStats) != 32) @compileError("QbSlotPoolStats ABI size mismatch");
     if (@offsetOf(QbSlotPoolStats, "page_size") != 24) @compileError("QbSlotPoolStats.page_size offset mismatch");
 
-    if (@sizeOf(QbSchedulerConfig) != 72) @compileError("QbSchedulerConfig ABI size mismatch");
+    if (@sizeOf(QbSchedulerConfig) != 80) @compileError("QbSchedulerConfig ABI size mismatch");
     if (@offsetOf(QbSchedulerConfig, "bytes_per_page") != 40) @compileError("QbSchedulerConfig.bytes_per_page offset mismatch");
     if (@offsetOf(QbSchedulerConfig, "radix_max_bytes") != 56) @compileError("QbSchedulerConfig.radix_max_bytes offset mismatch");
     if (@offsetOf(QbSchedulerConfig, "state_kinds") != 64) @compileError("QbSchedulerConfig.state_kinds offset mismatch");
     if (@offsetOf(QbSchedulerConfig, "abi_version") != 68) @compileError("QbSchedulerConfig.abi_version offset mismatch");
+    if (@offsetOf(QbSchedulerConfig, "interleave_max_pause_ms") != 76) @compileError("QbSchedulerConfig.interleave_max_pause_ms offset mismatch");
 
     if (@sizeOf(QbStepItem) != 48) @compileError("QbStepItem ABI size mismatch");
     if (@offsetOf(QbStepItem, "slot_handle") != 8) @compileError("QbStepItem.slot_handle offset mismatch");
     if (@offsetOf(QbStepItem, "token_offset") != 20) @compileError("QbStepItem.token_offset offset mismatch");
     if (@offsetOf(QbStepItem, "ssm_checkpoint_handle") != 40) @compileError("QbStepItem.ssm_checkpoint_handle offset mismatch");
 
-    if (@sizeOf(QbStepPlan) != 3096) @compileError("QbStepPlan ABI size mismatch");
-    if (@offsetOf(QbStepPlan, "evicted_bytes") != 16) @compileError("QbStepPlan.evicted_bytes offset mismatch");
-    if (@offsetOf(QbStepPlan, "items") != 24) @compileError("QbStepPlan.items offset mismatch");
+    if (@offsetOf(QbStepPlan, "item_count") != 8) @compileError("QbStepPlan.item_count offset mismatch");
+    if (@offsetOf(QbStepPlan, "evicted_bytes") != 24) @compileError("QbStepPlan.evicted_bytes offset mismatch");
+    if (@offsetOf(QbStepPlan, "items") != 32) @compileError("QbStepPlan.items offset mismatch");
 
     if (@sizeOf(QbSchedulerStats) != 64) @compileError("QbSchedulerStats ABI size mismatch");
     if (@offsetOf(QbSchedulerStats, "available_memory_bytes") != 56) @compileError("QbSchedulerStats.available_memory_bytes offset mismatch");
 
     if (@sizeOf(usize) == 8) {
+        if (@sizeOf(QbStepPlan) != 40) @compileError("QbStepPlan ABI size mismatch");
         if (@sizeOf(QbSubmitRequest) != 40) @compileError("QbSubmitRequest ABI size mismatch");
         if (@offsetOf(QbSubmitRequest, "transient_extra_bytes") != 32) @compileError("QbSubmitRequest.transient_extra_bytes offset mismatch");
     }
@@ -251,8 +256,14 @@ fn fromRadixErr(err: radix_mod.Error) ApiError {
     return switch (err) {
         error.InvalidConfig => error.InvalidArg,
         error.StaleHandle => error.StaleHandle,
+        error.StateHandleUnsupported => refuseStateHandle("prefix cache"),
         error.OutOfMemory => error.OutOfMemory,
     };
+}
+
+fn refuseStateHandle(comptime owner: []const u8) ApiError {
+    Err.setFmt("a " ++ owner ++ " on its own takes no state handle, because it could not give it back; pass 0, or use a scheduler or a shared ledger", .{});
+    return error.InvalidArg;
 }
 
 fn fromSlotErr(err: slot_mod.Error) ApiError {
@@ -261,6 +272,8 @@ fn fromSlotErr(err: slot_mod.Error) ApiError {
         error.StaleHandle => error.StaleHandle,
         error.InvalidTransition, error.DoubleFree, error.WrongThread, error.ActiveLease => error.InvalidState,
         error.PoolExhausted, error.OutOfKvPages => error.CapacityFull,
+        error.DuplicateStateHandle => error.DuplicateId,
+        error.StateHandleUnsupported => refuseStateHandle("slot pool"),
         error.OutOfMemory => error.OutOfMemory,
     };
 }
@@ -268,12 +281,16 @@ fn fromSlotErr(err: slot_mod.Error) ApiError {
 fn fromSchedErr(err: sched_mod.Error) ApiError {
     return switch (err) {
         error.InvalidConfig, error.InvalidRequest => error.InvalidArg,
-        error.DuplicateRequestId => error.DuplicateId,
+        error.DuplicateRequestId, error.DuplicateStateHandle => error.DuplicateId,
         error.RequestNotFound => error.NotFound,
         error.StaleHandle => error.StaleHandle,
         error.InvalidPhase, error.WrongThread, error.ActiveLease => error.InvalidState,
         error.RefusedMemory => error.RefusedMemory,
         error.OutOfKvPages => error.CapacityFull,
+        error.LedgerHasScheduler => {
+            Err.setFmt("another scheduler uses this ledger; destroy it first, or use another ledger", .{});
+            return error.InvalidState;
+        },
         error.OutOfMemory => error.OutOfMemory,
     };
 }
@@ -282,7 +299,7 @@ fn fromLedgerErr(err: quickcache.Error) ApiError {
     return switch (err) {
         error.InvalidConfig, error.InvalidArgument, error.InvalidRewind, error.SequenceTooLong, error.TokenMismatch, error.InvalidPage => error.InvalidArg,
         error.StaleHandle => error.StaleHandle,
-        error.DuplicateSequence => error.DuplicateId,
+        error.DuplicateSequence, error.DuplicateStateHandle => error.DuplicateId,
         error.InvalidState, error.ActiveLease, error.InvalidLease, error.WrongQueue, error.WrongThread => error.InvalidState,
         error.PoolExhausted, error.OutOfPages => error.CapacityFull,
         error.OutOfMemory => error.OutOfMemory,
@@ -457,6 +474,20 @@ fn ledgerDestroyImpl(handle: ?*QbLedger) ApiError!c_int {
     box.ledger.deinit();
     std.heap.c_allocator.destroy(box);
     return QB_OK;
+}
+
+fn ledgerTakeReleasedStatesImpl(handle: ?*QbLedger, out_handles: ?[*]u64, max_handles: u32) ApiError!u32 {
+    const box = try asLedgerBox(handle);
+    const out = out_handles orelse return error.InvalidArg;
+    const n = box.ledger.takeReleasedStates(out[0..max_handles]) catch |err| return fromLedgerErr(err);
+    return @intCast(n);
+}
+
+fn schedulerTakeReleasedStatesImpl(handle: ?*QbScheduler, out_handles: ?[*]u64, max_handles: u32) ApiError!u32 {
+    const sched = try asScheduler(handle);
+    const out = out_handles orelse return error.InvalidArg;
+    const n = sched.takeReleasedStates(out[0..max_handles]) catch |err| return fromSchedErr(err);
+    return @intCast(n);
 }
 
 fn radixCreateImpl(page_size: u32, bytes_per_page: u64, max_bytes: u64, raw_state_kinds: u32) ApiError!*QbRadixCache {
@@ -771,14 +802,14 @@ fn schedulerConfigApplyPostWeightBudgetImpl(
 
 fn schedulerCreateImpl(cfg_ptr: ?*const QbSchedulerConfig) ApiError!*QbScheduler {
     const p = cfg_ptr orelse return error.InvalidArg;
-    const cfg: QbSchedulerConfig = p.*;
-    if (cfg.abi_version != QB_ABI_VERSION) {
+    if (p.abi_version != QB_ABI_VERSION) { // before the copy: the struct of an old caller can be shorter
         Err.setFmt(
             "qb_scheduler_create: ABI version mismatch (got {d}, expected QB_ABI_VERSION={d}; rebuild caller against quickbatch.h v{d})",
-            .{ cfg.abi_version, QB_ABI_VERSION, QB_ABI_VERSION },
+            .{ p.abi_version, QB_ABI_VERSION, QB_ABI_VERSION },
         );
         return error.InvalidArg;
     }
+    const cfg: QbSchedulerConfig = p.*;
     if (!cfg.state_kinds.isValid()) {
         Err.setFmt(
             "qb_scheduler_create: invalid state_kinds ({d}); must declare QB_STATE_ATTENTION_ONLY ({d}) or QB_STATE_HYBRID ({d})",
@@ -803,14 +834,14 @@ fn schedulerCreateWithLedgerImpl(
 ) ApiError!*QbScheduler {
     const p = cfg_ptr orelse return error.InvalidArg;
     const ledger_box = try asLedgerBox(ledger_ptr);
-    const cfg: QbSchedulerConfig = p.*;
-    if (cfg.abi_version != QB_ABI_VERSION) {
+    if (p.abi_version != QB_ABI_VERSION) { // before the copy: the struct of an old caller can be shorter
         Err.setFmt(
             "qb_scheduler_create_with_ledger: ABI version mismatch (got {d}, expected QB_ABI_VERSION={d}; rebuild caller against quickbatch.h v{d})",
-            .{ cfg.abi_version, QB_ABI_VERSION, QB_ABI_VERSION },
+            .{ p.abi_version, QB_ABI_VERSION, QB_ABI_VERSION },
         );
         return error.InvalidArg;
     }
+    const cfg: QbSchedulerConfig = p.*;
     if (!cfg.state_kinds.isValid()) {
         Err.setFmt(
             "qb_scheduler_create_with_ledger: invalid state_kinds ({d}); must declare QB_STATE_ATTENTION_ONLY ({d}) or QB_STATE_HYBRID ({d})",
@@ -922,10 +953,16 @@ fn schedulerRollbackImpl(
     return QB_OK;
 }
 
-fn schedulerRecordStepNsImpl(handle: ?*QbScheduler, step_kind: u8, elapsed_ns: u64) ApiError!c_int {
+fn schedulerRecordStepImpl(handle: ?*QbScheduler, step_kind: u8, total_tokens: u32, elapsed_ns: u64) ApiError!c_int {
     const sched = try asScheduler(handle);
     const kind = try decodeStepKind(step_kind);
-    sched.recordStepDuration(kind, elapsed_ns);
+    sched.recordStepDuration(kind, total_tokens, elapsed_ns);
+    return QB_OK;
+}
+
+fn schedulerSetReadyPlacesImpl(handle: ?*QbScheduler, places: u32) ApiError!c_int {
+    const sched = try asScheduler(handle);
+    sched.setReadyPlaces(places) catch |err| return fromSchedErr(err);
     return QB_OK;
 }
 
@@ -988,6 +1025,14 @@ pub export fn qb_ledger_create(
 
 pub export fn qb_ledger_destroy(handle: ?*QbLedger) callconv(.c) c_int {
     return Err.callStatus("qb_ledger_destroy", mapApiErr, ledgerDestroyImpl, .{handle});
+}
+
+pub export fn qb_ledger_take_released_states(handle: ?*QbLedger, out_handles: ?[*]u64, max_handles: u32) callconv(.c) u32 {
+    return Err.callOrDefault(u32, "qb_ledger_take_released_states", 0, ledgerTakeReleasedStatesImpl, .{
+        handle,
+        out_handles,
+        max_handles,
+    });
 }
 
 // ── Radix Prefix Cache Exports (`qb_radix_*`) ────────────────────────────────
@@ -1356,12 +1401,17 @@ pub export fn qb_scheduler_rollback(
     });
 }
 
-pub export fn qb_scheduler_record_step_ns(handle: ?*QbScheduler, step_kind: u8, elapsed_ns: u64) callconv(.c) c_int {
-    return Err.callStatus("qb_scheduler_record_step_ns", mapApiErr, schedulerRecordStepNsImpl, .{
+pub export fn qb_scheduler_record_step(handle: ?*QbScheduler, step_kind: u8, total_tokens: u32, elapsed_ns: u64) callconv(.c) c_int {
+    return Err.callStatus("qb_scheduler_record_step", mapApiErr, schedulerRecordStepImpl, .{
         handle,
         step_kind,
+        total_tokens,
         elapsed_ns,
     });
+}
+
+pub export fn qb_scheduler_set_ready_places(handle: ?*QbScheduler, places: u32) callconv(.c) c_int {
+    return Err.callStatus("qb_scheduler_set_ready_places", mapApiErr, schedulerSetReadyPlacesImpl, .{ handle, places });
 }
 
 pub export fn qb_scheduler_cancel(handle: ?*QbScheduler, request_id: u64) callconv(.c) c_int {
@@ -1377,6 +1427,14 @@ pub export fn qb_scheduler_evict_cache(
         handle,
         want_bytes,
         out_trim,
+    });
+}
+
+pub export fn qb_scheduler_take_released_states(handle: ?*QbScheduler, out_handles: ?[*]u64, max_handles: u32) callconv(.c) u32 {
+    return Err.callOrDefault(u32, "qb_scheduler_take_released_states", 0, schedulerTakeReleasedStatesImpl, .{
+        handle,
+        out_handles,
+        max_handles,
     });
 }
 

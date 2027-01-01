@@ -101,6 +101,28 @@ pub const CommandId = enum {
     trust_add,
     trust_list,
     trust_remove,
+    key_group,
+    key_generate,
+    key_select,
+    key_list,
+    key_show,
+    key_export,
+    registry_group,
+    registry_orgs,
+    registry_show,
+    registry_history,
+    registry_register,
+    registry_add,
+    registry_remove,
+    registry_invite,
+    registry_revoke,
+    registry_promote,
+    registry_demote,
+    registry_transfer,
+    registry_rotate,
+    registry_alias,
+    registry_describe,
+    registry_delete,
     script_shorthand,
 };
 
@@ -121,6 +143,15 @@ pub const Spec = struct {
     sub_is_optional: bool = false,
     /// Whether to include this spec in the global usage listing.
     show_in_global_help: bool = true,
+
+    /// `qpk config set` and `qpk skill install` have a `--global` too. It is another one, without `-g`.
+    pub fn takesGlobal(self: *const Spec) bool {
+        for (self.flags) |flag| {
+            const short = flag.short orelse continue;
+            if (std.mem.eql(u8, flag.name, "--global") and std.mem.eql(u8, short, "-g")) return true;
+        }
+        return false;
+    }
 };
 
 /// Shared `--endpoint` / `--device` flags declared once and reused across commands.
@@ -228,6 +259,159 @@ const TRUST_SUBS = [_]Spec{
         },
         .positionals = .{ .names = &.{"<publisher>"}, .min = 1, .max = 1 },
         .summary = "Remove a trusted third-party publisher (all keys or one --fingerprint)",
+    },
+};
+
+const KEY_SUBS = [_]Spec{
+    .{
+        .id = .key_generate,
+        .name = "generate",
+        .positionals = .{ .names = &.{"<name>"}, .min = 1, .max = 1 },
+        .summary = "Make an Ed25519 signing key in ${XDG_CONFIG_HOME:-~/.config}/qpk/keys (never replaces a key)",
+    },
+    .{
+        .id = .key_select,
+        .name = "select",
+        .flags = &CONFIG_SCOPE_FLAGS,
+        .conflicts = &.{.{ "--local", "--global" }},
+        .positionals = .{ .names = &.{"<name|path>"}, .min = 1, .max = 1 },
+        .summary = "Sign releases with this key: sets publish.signing_key for you (default) or for this repository (--local)",
+    },
+    .{
+        .id = .key_list,
+        .name = "list",
+        .summary = "List your signing keys with their fingerprints, and which one is selected",
+    },
+    .{
+        .id = .key_show,
+        .name = "show",
+        .positionals = .{ .names = &.{"[name|path]"}, .min = 0, .max = 1 },
+        .summary = "Print the file, type and fingerprint of a key (default: the selected key)",
+    },
+    .{
+        .id = .key_export,
+        .name = "export",
+        .positionals = .{ .names = &.{"[name|path]"}, .min = 0, .max = 1 },
+        .summary = "Print the public key as one line without a comment (default: the selected key)",
+    },
+};
+
+const JSON_FLAGS = [_]Flag{
+    .{ .name = "--json", .value = .none },
+};
+
+const REGISTRY_KEY_FLAGS = [_]Flag{
+    .{ .name = "--key", .value = .required, .value_hint = "<name|path>" },
+};
+
+const REGISTRY_MEMBER: []const []const u8 = &.{ "<org>", "<fingerprint|alias>" };
+
+const REGISTRY_SUBS = [_]Spec{
+    .{
+        .id = .registry_orgs,
+        .name = "orgs",
+        .flags = &JSON_FLAGS,
+        .summary = "List the organizations with their number of repositories and members",
+    },
+    .{
+        .id = .registry_show,
+        .name = "show",
+        .flags = &JSON_FLAGS,
+        .positionals = .{ .names = &.{"<org>"}, .min = 1, .max = 1 },
+        .summary = "Print the repositories of an organization, and its members with their key fingerprints",
+    },
+    .{
+        .id = .registry_history,
+        .name = "history",
+        .flags = &JSON_FLAGS,
+        .positionals = .{ .names = &.{"<org>"}, .min = 1, .max = 1 },
+        .summary = "Print the last changes of an organization, the newest first",
+    },
+    .{
+        .id = .registry_register,
+        .name = "register",
+        .flags = &REGISTRY_KEY_FLAGS,
+        .positionals = .{ .names = &.{"<org>"}, .min = 1, .max = 1 },
+        .summary = "Register your GitHub organization; its public repository .github must hold the public key as qsrv.pub",
+    },
+    .{
+        .id = .registry_add,
+        .name = "add",
+        .flags = &REGISTRY_KEY_FLAGS,
+        .positionals = .{ .names = &.{"<org>/<repo>"}, .min = 1, .max = 1 },
+        .summary = "List a public GitHub repository of your organization",
+    },
+    .{
+        .id = .registry_remove,
+        .name = "remove",
+        .flags = &REGISTRY_KEY_FLAGS,
+        .positionals = .{ .names = &.{"<org>/<repo>"}, .min = 1, .max = 1 },
+        .summary = "Take a repository off the list; the repository and its releases stay on GitHub",
+    },
+    .{
+        .id = .registry_invite,
+        .name = "invite",
+        .flags = &REGISTRY_KEY_FLAGS,
+        .positionals = .{ .names = &.{ "<org>", "<key name|path>" }, .min = 2, .max = 2 },
+        .summary = "Make the owner of this public key a member, who can add repositories",
+    },
+    .{
+        .id = .registry_revoke,
+        .name = "revoke",
+        .flags = &REGISTRY_KEY_FLAGS,
+        .positionals = .{ .names = REGISTRY_MEMBER, .min = 2, .max = 2 },
+        .summary = "Remove a member from the organization on the registry; access on GitHub does not change",
+    },
+    .{
+        .id = .registry_promote,
+        .name = "promote",
+        .flags = &REGISTRY_KEY_FLAGS,
+        .positionals = .{ .names = REGISTRY_MEMBER, .min = 2, .max = 2 },
+        .summary = "Make a member an admin, who can invite and revoke members and remove repositories",
+    },
+    .{
+        .id = .registry_demote,
+        .name = "demote",
+        .flags = &REGISTRY_KEY_FLAGS,
+        .positionals = .{ .names = REGISTRY_MEMBER, .min = 2, .max = 2 },
+        .summary = "Make an admin a member",
+    },
+    .{
+        .id = .registry_transfer,
+        .name = "transfer",
+        .flags = &REGISTRY_KEY_FLAGS,
+        .positionals = .{ .names = REGISTRY_MEMBER, .min = 2, .max = 2 },
+        .summary = "Make another member the owner; you become an admin",
+    },
+    .{
+        .id = .registry_rotate,
+        .name = "rotate",
+        .flags = &REGISTRY_KEY_FLAGS,
+        .positionals = .{ .names = &.{ "<org>", "<new key name|path>" }, .min = 2, .max = 2 },
+        .summary = "Replace your key, signed with the old one; an owner puts the new key into qsrv.pub first",
+    },
+    .{
+        .id = .registry_alias,
+        .name = "alias",
+        .flags = &REGISTRY_KEY_FLAGS,
+        .positionals = .{ .names = &.{ "<org>", "<alias>" }, .min = 2, .max = 2 },
+        .summary = "Set your public name in an organization; '' removes it",
+    },
+    .{
+        .id = .registry_describe,
+        .name = "describe",
+        .flags = &REGISTRY_KEY_FLAGS,
+        .positionals = .{ .names = &.{ "<org>", "<text>" }, .min = 2, .max = 2 },
+        .summary = "Set the public description of an organization; '' removes it",
+    },
+    .{
+        .id = .registry_delete,
+        .name = "delete",
+        .flags = &(REGISTRY_KEY_FLAGS ++ [_]Flag{
+            .{ .name = "--yes", .value = .none },
+        }),
+        .positionals = .{ .names = &.{"<org>"}, .min = 1, .max = 1 },
+        .summary = "Remove your organization from the registry forever: nobody can register the name again",
     },
 };
 
@@ -375,9 +559,11 @@ pub const COMMANDS = [_]Spec{
         .name = "init",
         .flags = &.{
             .{ .name = "--force", .short = "-f", .value = .none },
+            .{ .name = "--template", .value = .required, .value_hint = "<name>" },
+            .{ .name = "--list-templates", .value = .none },
         },
         .positionals = .{ .names = &.{"[name]"}, .min = 0, .max = 1 },
-        .summary = "Create quickpack.yaml, .gitignore, and .quickpack/ (--force overwrites quickpack.yaml and updates .gitignore)",
+        .summary = "Create quickpack.yaml, .gitignore, and .quickpack/ (--template adds a starter package; --force overwrites the files it creates)",
     },
     .{
         .id = .add,
@@ -533,12 +719,15 @@ pub const COMMANDS = [_]Spec{
             .{ .name = "--source-archive", .value = .required, .value_hint = "<tar.gz>" },
             .{ .name = "--sign-key", .value = .required, .value_hint = "<path>" },
             .{ .name = "--no-sign", .value = .none },
+            .{ .name = "--register", .value = .none },
             .{ .name = "--package", .value = .required, .value_hint = "<name>" },
             .{ .name = "--remote", .value = .required, .value_hint = "<remote>" },
         }),
         .conflicts = &.{
             .{ "--check", "--apply" },
             .{ "--sign-key", "--no-sign" },
+            .{ "--register", "--no-sign" },
+            .{ "--register", "--tag-only" },
         },
         .summary = "Validate and publish pinned GitHub releases (or local tags with --tag-only)",
     },
@@ -553,6 +742,18 @@ pub const COMMANDS = [_]Spec{
         .name = "trust",
         .summary = "Manage trusted third-party publisher SSH keys (${XDG_CONFIG_HOME:-~/.config}/qpk/allowed_signers)",
         .sub = &TRUST_SUBS,
+    },
+    .{
+        .id = .key_group,
+        .name = "key",
+        .summary = "Make, select and show your own keys for signed releases",
+        .sub = &KEY_SUBS,
+    },
+    .{
+        .id = .registry_group,
+        .name = "registry",
+        .summary = "Show or change organizations on the package registry (qsrv.ai); a listing never makes a package trusted",
+        .sub = &REGISTRY_SUBS,
     },
     .{
         .id = .skill_group,

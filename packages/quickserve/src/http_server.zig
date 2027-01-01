@@ -4,7 +4,7 @@
 //! - Bounded active connections (`max_connections`); excess connections receive `503`.
 //! - One owner for the socket of a connection, with a limit for every wait on the client (`connection.zig`, #1969).
 //! - Bounded request body reads (`max_body_bytes`); oversized payloads receive `413 Payload Too Large`.
-//! - Optional constant-time Bearer API key authentication (`--api-key`) on `/v1/*` routes.
+//! - Optional constant-time Bearer API key authentication (`--api-key`) on every route except `/health`.
 //! - Graceful shutdown drain: stops accepting new connections, closes at once the connections
 //!   that wait for client bytes, cancels every in-flight engine request, lets the others write the
 //!   end of their answer (at most `shutdown_drain_ms`), and waits under `self.mu` until all worker
@@ -18,6 +18,7 @@ const diag = @import("diag.zig");
 const tokenizer = @import("tokenizer.zig");
 const openai = @import("openai.zig");
 const chat_completions = @import("chat_completions.zig");
+const browser_guard = @import("browser_guard.zig");
 const connection = @import("connection.zig");
 
 const Connection = connection.Connection;
@@ -26,7 +27,63 @@ const Allocator = std.mem.Allocator;
 pub const DEFAULT_HOST: []const u8 = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8080;
 pub const DEFAULT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
-pub const DEFAULT_MAX_CONNECTIONS: u32 = 32;
+/// Minimum default connection limit when `--max-connections` is omitted.
+pub const DEFAULT_MAX_CONNECTIONS: u32 = 1024;
+/// Extra connection headroom above `max_concurrent` when `--max-connections` is omitted
+/// (for queued requests, `/health`, and idle keep-alive clients).
+pub const DEFAULT_CONNECTION_HEADROOM: u32 = 256;
+/// File descriptors reserved for stdio, listener, wake pipe, model files, and refusal threads.
+pub const FD_RESERVE: u64 = 128;
+/// Maximum `listen()` backlog passed to the OS; Linux clamps to `net.core.somaxconn`
+/// and macOS clamps to `kern.ipc.somaxconn`.
+pub const LISTEN_BACKLOG: u31 = std.math.maxInt(u31);
+
+/// Raises the process's soft `RLIMIT_NOFILE` up to `target_connections + FD_RESERVE` within
+/// the process's existing hard limit (never modifies system settings) and returns the resulting
+/// soft limit, or `null` if unavailable.
+pub fn raiseNofileForConnections(target_connections: u32) ?u64 {
+    if (builtin.os.tag == .windows) return null;
+    const lim = std.posix.getrlimit(.NOFILE) catch return null;
+    const need: u64 = @as(u64, target_connections) + FD_RESERVE;
+    if (lim.cur >= need) return lim.cur;
+
+    // Both Linux (maxInt(u64)) and macOS ((1 << 63) - 1) represent RLIM_INFINITY as a huge
+    // positive integer well above `u32 + FD_RESERVE`, so `@min(need, lim.max)` stays within
+    // `rlim_max` without changing the hard limit.
+    const cap: u64 = @min(need, lim.max);
+    if (cap > lim.cur) {
+        std.posix.setrlimit(.NOFILE, .{ .cur = cap, .max = lim.max }) catch {
+            // macOS `setrlimit(RLIMIT_NOFILE)` with `rlim_max == RLIM_INFINITY` may reject
+            // values above `OPEN_MAX` (10240) with `EINVAL`; fall back to 10240.
+            if (builtin.os.tag == .macos and cap > 10240 and lim.cur < 10240) {
+                std.posix.setrlimit(.NOFILE, .{ .cur = 10240, .max = lim.max }) catch {};
+            }
+        };
+    }
+    const after = std.posix.getrlimit(.NOFILE) catch return lim.cur;
+    return after.cur;
+}
+
+/// Single owner for the default connection limit when `--max-connections` is omitted:
+/// at least `DEFAULT_MAX_CONNECTIONS` (1024), or `max_concurrent + DEFAULT_CONNECTION_HEADROOM`
+/// when `max_concurrent` is higher, clamped to `nofile_cur - FD_RESERVE` so the server never
+/// promises more open sockets than its file-descriptor table can hold.
+pub fn defaultMaxConnections(max_concurrent: u32, nofile_cur: ?u64) u32 {
+    const desired: u32 = @max(DEFAULT_MAX_CONNECTIONS, max_concurrent +| DEFAULT_CONNECTION_HEADROOM);
+    const limit = nofile_cur orelse return desired;
+    if (limit <= FD_RESERVE) return @max(@as(u32, 1), @as(u32, @intCast(@min(limit / 2, desired))));
+    const avail: u64 = limit - FD_RESERVE;
+    return @intCast(@min(@as(u64, desired), @max(@as(u64, 1), avail)));
+}
+
+/// Single owner for server startup connection-limit resolution: raises soft `RLIMIT_NOFILE`
+/// within the existing hard limit, then returns either the explicit `--max-connections` value
+/// or `defaultMaxConnections(max_concurrent, nofile_cur)`.
+pub fn resolveMaxConnections(explicit: ?u32, max_concurrent: u32) u32 {
+    const target: u32 = explicit orelse @max(DEFAULT_MAX_CONNECTIONS, max_concurrent +| DEFAULT_CONNECTION_HEADROOM);
+    const nofile_cur = raiseNofileForConnections(target);
+    return explicit orelse defaultMaxConnections(max_concurrent, nofile_cur);
+}
 pub const DEFAULT_HEAD_READ_TIMEOUT_MS: u32 = 30_000;
 pub const DEFAULT_BODY_IDLE_TIMEOUT_MS: u32 = 60_000;
 /// Time for a whole request body, also if the client never pauses for `DEFAULT_BODY_IDLE_TIMEOUT_MS`.
@@ -62,6 +119,7 @@ pub const ServerConfig = struct {
     sse_keep_alive_ms: u32 = openai.DEFAULT_SSE_KEEP_ALIVE_MS,
     shutdown_drain_ms: u32 = DEFAULT_SHUTDOWN_DRAIN_MS,
     api_key: ?[]const u8 = null,
+    allow_origins: []const []const u8 = &.{},
     sampling_defaults: qe.Sampling = .{},
     chat_template: tokenizer.TemplateStatus = .unavailable,
     diag_clock: diag.Clock = diag.Clock.monotonic(),
@@ -127,7 +185,7 @@ pub const HttpServer = struct {
         const listener = if (builtin.os.tag == .linux)
             try listenExclusiveLinux(addr)
         else
-            try addr.listen(io, .{ .reuse_address = false });
+            try addr.listen(io, .{ .reuse_address = false, .kernel_backlog = LISTEN_BACKLOG });
         errdefer listener.socket.close(io);
 
         setFdNonBlocking(listener.socket.handle, true) catch return error.Unexpected;
@@ -147,7 +205,7 @@ pub const HttpServer = struct {
             .ip4 => |a| a.port,
             .ip6 => |a| a.port,
         };
-        return .{
+        var server: HttpServer = .{
             .allocator = allocator,
             .io = io,
             .host = host,
@@ -157,6 +215,10 @@ pub const HttpServer = struct {
             .bound_port = port,
             .wake_fds = wake_fds,
         };
+        if (browser_guard.hasWildcard(config.allow_origins)) {
+            server.logSink().writeAllLocked(io, browser_guard.WILDCARD_WARNING_LINE);
+        }
+        return server;
     }
 
     fn setFdCloexec(fd: std.posix.fd_t) void {
@@ -299,7 +361,7 @@ pub const HttpServer = struct {
         const bind_rc = std.c.bind(fd, @ptrCast(&storage), sa_len);
         if (bind_rc != 0) return mapSocketErrno(std.c.errno(bind_rc));
 
-        const listen_rc = std.c.listen(fd, 128);
+        const listen_rc = std.c.listen(fd, @intCast(LISTEN_BACKLOG));
         if (listen_rc != 0) return mapSocketErrno(std.c.errno(listen_rc));
 
         var bound_storage: std.c.sockaddr.storage = std.mem.zeroes(std.c.sockaddr.storage);
@@ -423,48 +485,71 @@ pub const HttpServer = struct {
                 .{ .fd = listen_fd, .events = std.posix.POLL.IN, .revents = 0 },
                 .{ .fd = wake_rfd, .events = std.posix.POLL.IN, .revents = 0 },
             };
-            const accepted: Accepted = if (std.posix.poll(&pfds, -1)) |_| blk: {
+            var batch: [128]std.posix.fd_t = undefined;
+            var batch_len: usize = 0;
+            var accept_failed: ?[]const u8 = null;
+            var had_failure = false;
+
+            if (std.posix.poll(&pfds, -1)) |_| {
                 if (self.shutting_down.load(.acquire)) break;
                 if (pfds[0].revents == 0) continue;
-                const got = acceptNonBlocking(listen_fd);
-                // The listener reports an error and `accept` does not name it.
-                if (got == .none and (pfds[0].revents & std.posix.POLL.IN) == 0) break :blk .{ .failed = "listener error" };
-                break :blk got;
-            } else |err| .{ .failed = if (err == error.SystemResources) null else @errorName(err) };
-
-            const fd = switch (accepted) {
-                .client => |fd| fd,
-                .none => continue,
-                .failed => |name_opt| {
-                    if (name_opt) |name| {
-                        const now_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
-                        if (!std.mem.eql(u8, name, logged_error) or now_ns - logged_ns >= ACCEPT_LOG_INTERVAL_NS) {
-                            logged_error = name;
-                            logged_ns = now_ns;
-                            self.logSink().writeNote(self.io, "cannot accept a connection ({s}); trying again", .{name});
-                        }
+                // Drain the listener queue in a tight batch before spawning threads so bursts
+                // empty a small OS `somaxconn` backlog quickly.
+                while (batch_len < batch.len and !self.shutting_down.load(.acquire)) {
+                    switch (acceptNonBlocking(listen_fd)) {
+                        .client => |fd| {
+                            batch[batch_len] = fd;
+                            batch_len += 1;
+                        },
+                        .none => {
+                            if (batch_len == 0 and (pfds[0].revents & std.posix.POLL.IN) == 0) {
+                                had_failure = true;
+                                accept_failed = "listener error";
+                            }
+                            break;
+                        },
+                        .failed => |name_opt| {
+                            had_failure = true;
+                            accept_failed = name_opt;
+                            break;
+                        },
                     }
-                    // Back off briefly while polling only `wake_rfd` so the accept loop does not
-                    // busy-spin on the readable listener socket while still reacting immediately to `stop()`.
-                    var wake_pfd = [_]std.posix.pollfd{
-                        .{ .fd = wake_rfd, .events = std.posix.POLL.IN, .revents = 0 },
-                    };
-                    _ = std.posix.poll(&wake_pfd, ACCEPT_BACKOFF_MS) catch {};
-                    continue;
-                },
-            };
-
-            if (self.admit(fd)) |reason| {
-                self.refuse(fd, reason);
-                continue;
+                }
+            } else |err| {
+                had_failure = true;
+                accept_failed = if (err == error.SystemResources) null else @errorName(err);
             }
-            const t = std.Thread.spawn(.{}, connectionThreadMain, .{ self, fd }) catch {
-                self.unregisterSocket(fd);
-                self.releaseConnection();
-                self.refuse(fd, "cannot start a thread for the connection");
-                continue;
-            };
-            t.detach();
+
+            for (batch[0..batch_len]) |fd| {
+                if (self.admit(fd)) |reason| {
+                    self.refuse(fd, reason);
+                    continue;
+                }
+                const t = std.Thread.spawn(.{}, connectionThreadMain, .{ self, fd }) catch {
+                    self.unregisterSocket(fd);
+                    self.releaseConnection();
+                    self.refuse(fd, "cannot start a thread for the connection");
+                    continue;
+                };
+                t.detach();
+            }
+
+            if (had_failure) {
+                if (accept_failed) |name| {
+                    const now_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
+                    if (!std.mem.eql(u8, name, logged_error) or now_ns - logged_ns >= ACCEPT_LOG_INTERVAL_NS) {
+                        logged_error = name;
+                        logged_ns = now_ns;
+                        self.logSink().writeNote(self.io, "cannot accept a connection ({s}); trying again", .{name});
+                    }
+                }
+                // Back off briefly while polling only `wake_rfd` so the accept loop does not
+                // busy-spin on the readable listener socket while still reacting immediately to `stop()`.
+                var wake_pfd = [_]std.posix.pollfd{
+                    .{ .fd = wake_rfd, .events = std.posix.POLL.IN, .revents = 0 },
+                };
+                _ = std.posix.poll(&wake_pfd, ACCEPT_BACKOFF_MS) catch {};
+            }
         }
         self.closeListenerOnce();
         self.waitConnectionsDrained();
@@ -488,6 +573,8 @@ pub const HttpServer = struct {
     /// Answers a connection that has no slot. A thread of its own finishes it, so the accept loop never waits for the
     /// client. Beyond `MAX_FINISHING_REFUSALS` the connection closes right after the answer, as an overload limit.
     fn refuse(self: *HttpServer, fd: std.posix.fd_t, reason: []const u8) void {
+        const code = if (self.shutting_down.load(.acquire)) "server_shutting_down" else "server_busy";
+        self.logSink().writeRefusal(self.io, self.config.diag_clock.nowNs(self.io), 503, code, self.host);
         if (self.admitRefusal(fd)) {
             if (std.Thread.spawn(.{}, refusalThreadMain, .{ self, fd, reason })) |t| {
                 t.detach();
@@ -683,6 +770,21 @@ pub const HttpServer = struct {
         };
         const path = stripQuery(raw_target);
 
+        // Enforce Origin/Host access rules before Expect, body framing, /health, and auth.
+        // Single owner: `checkBrowserAccess` itself skips when `--api-key` is configured.
+        switch (browser_guard.checkBrowserAccess(req, self.config.api_key, self.config.allow_origins)) {
+            .allow => {},
+            .deny => |reason| {
+                openai.respondError(req, arena, .{
+                    .status = .forbidden,
+                    .message = browser_guard.denyMessage(reason),
+                    .err_type = "invalid_request_error",
+                    .code = "forbidden_origin",
+                });
+                return;
+            },
+        }
+
         // Reject unsupported Expect values across all methods/routes before responding so
         // bodyless GET/HEAD routes return 417 instead of dropping the connection in
         // `std.http.Server.Request.respond`.
@@ -749,7 +851,7 @@ pub const HttpServer = struct {
             return;
         }
 
-        // Optional Bearer auth on /v1/* routes (reject duplicate Authorization headers).
+        // Optional Bearer auth on every other route (reject duplicate Authorization headers).
         if (self.config.api_key) |expected_key| {
             if (auth_count != 1 or !verifyBearerAuth(auth_header, expected_key)) {
                 openai.respondError(req, arena, .{
@@ -763,6 +865,7 @@ pub const HttpServer = struct {
         }
 
         if (self.shutting_down.load(.acquire)) {
+            self.logSink().writeRefusal(self.io, self.config.diag_clock.nowNs(self.io), 503, "server_shutting_down", self.host);
             openai.respondError(req, arena, .{
                 .status = .service_unavailable,
                 .message = "server is shutting down",

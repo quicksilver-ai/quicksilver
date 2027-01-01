@@ -15,7 +15,8 @@ Verifies:
      `store/built/<build_key>/tree/`, and `qpk verify` passes bit-for-bit.
   5. `--local` opts out of `$QUICKPACK_HOME/store/` completely (nothing written to `store/`).
   6. `--rebuild` ignores `store/built/<build_key>`, executes the build fresh, updates the
-     project's `.quickpack/.qpk-receipt`, and refreshes `store/built/`.
+     project's `.quickpack/.qpk-receipt`, and refreshes `store/built/`. With the name of a
+     package, only that package and what it needs are built again.
   7. `-g` / `--global` (`add -g`, `install -g`, `list -g`, `verify -g`, `path -g`) works from
      an empty directory with no local `quickpack.yaml`, and `qpk path -g` prints
      `$QUICKPACK_HOME/global/.quickpack/...` (never `$QUICKPACK_HOME/store/...`).
@@ -394,6 +395,53 @@ def main() -> int:
         run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_b, env)
         print("PASS 6: --rebuild forces fresh build and updates project receipt + store")
 
+        # ── 6b. `install <name> --rebuild` builds only that package and what it needs ──
+        rb_counts = {name: root / f"{name}.count" for name in ("rbnamed", "rbneeded", "rbother")}
+
+        def path_libs(*names: str) -> str:
+            return "libs:\n" + "".join(f"  {n}:\n    source: path\n    path: {root / f'pkg-{n}'}\n" for n in names)
+
+        for name, count in rb_counts.items():
+            pkg = root / f"pkg-{name}"
+            pkg.mkdir()
+            (pkg / "LICENSE").write_text(MIT_LICENSE)
+            build = f"mkdir -p out && {emit_shlib_cmd('out/librb')} && echo x >> {count} && cp {count} out/artifact.txt"
+            (pkg / "quickpack.yaml").write_text(
+                f"package:\n  name: {name}\n  version: 0.1.0\n  license: MIT\n"
+                f"entrypoints:\n  default:\n    library: out/librb{{ext}}\n    build: \"{build}\"\n"
+                + (path_libs("rbneeded") if name == "rbnamed" else "")
+            )
+        proj_rb = root / "proj-rebuild-one"
+        proj_rb.mkdir()
+        (proj_rb / "quickpack.yaml").write_text(
+            "package:\n  name: rebuild-app\n  version: 0.1.0\n  license: MIT\n" + path_libs("rbnamed", "rbother")
+        )
+
+        def rb_state() -> dict[str, tuple[int, int, str]]:
+            """For each package: how often it was built, the build that is installed, its receipt entry."""
+            receipt = (proj_rb / ".quickpack" / ".qpk-receipt").read_text()
+            state = {}
+            for name, count in rb_counts.items():
+                entry = re.search(rf'^  "?libs/{name}"?:\n(?:    .*\n)+', receipt, re.M)
+                assert entry, receipt
+                installed = count_lines(proj_rb / ".quickpack" / "libs" / name / "out" / "artifact.txt")
+                state[name] = (count_lines(count), installed, entry.group(0))
+            return state
+
+        run_qpk(qpk, ["lock", "--endpoint", "cpu"], proj_rb, env)
+        for name in rb_counts:
+            run_qpk(qpk, ["approve", name, "--endpoint", "cpu"], proj_rb, env)
+        run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_rb, env)
+        first = rb_state()
+        assert all(s[:2] == (1, 1) for s in first.values()), first
+        run_qpk(qpk, ["install", "rbnamed", "--rebuild", "--endpoint", "cpu"], proj_rb, env)
+        second = rb_state()
+        for name in ("rbnamed", "rbneeded"):
+            assert second[name][:2] == (2, 2) and second[name][2] != first[name][2], (name, first, second)
+        assert second["rbother"] == first["rbother"], (first, second)
+        run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_rb, env)
+        print("PASS 6b: install <name> --rebuild builds only that package and what it needs")
+
         # ── 7. `-g` / `--global` works from an empty directory ──
         empty_dir = root / "empty-cwd"
         empty_dir.mkdir()
@@ -701,10 +749,84 @@ def main() -> int:
                 assert (src_v1 / "tree" / "src.txt").read_text() == "source-v1\n"
                 assert (p_v1 / "quickpack.lock").read_text() == lock_v1
                 run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_v1, b1_env)
+
+                # ── 12b. #2287: a package without a quickpack.yaml is downloaded once ──
+                def raw_tar_gz(dest: Path, src_text: str) -> str:
+                    with tarfile.open(dest, "w:gz") as tf:
+                        for rel, content in (("pkg/LICENSE", MIT_LICENSE.encode()), ("pkg/src.txt", src_text.encode())):
+                            ti = tarfile.TarInfo(name=rel)
+                            ti.size = len(content)
+                            ti.mode = 0o644
+                            tf.addfile(ti, io.BytesIO(content))
+                    return hashlib.sha256(dest.read_bytes()).hexdigest()
+
+                raw_home = root / "home-raw"
+                raw_env = make_env(raw_home)
+                sha_r1 = raw_tar_gz(served / "r1.tar.gz", "source-r1\n")
+                sha_r2 = raw_tar_gz(served / "r2.tar.gz", "source-r2\n")
+                no_record = "does not say that its copy of 'up' comes from this source"
+                artifact = ".quickpack/libs/up/out/artifact.txt"
+
+                def install_again(project: Path, *flags: str) -> tuple[list[str], str]:
+                    """The downloads and the output of an install into an empty project."""
+                    run_qpk(qpk, ["clean"], project, raw_env)
+                    requested.clear()
+                    r = run_qpk(qpk, ["install", *flags, "--endpoint", "cpu"], project, raw_env)
+                    run_qpk(qpk, ["verify", "--endpoint", "cpu"], project, raw_env)
+                    return list(requested), r.stdout + r.stderr
+
+                p_r1 = root / "raw-p1"
+                write_url_proj(p_r1, "raw-app", "r1.tar.gz", sha_r1)
+                run_qpk(qpk, ["approve", "up", "--endpoint", "cpu"], p_r1, raw_env)
+                run_qpk(qpk, ["install", "--endpoint", "cpu"], p_r1, raw_env)
+                lock_r1 = (p_r1 / "quickpack.lock").read_text()
+                assert "adapter: raw_asset" in lock_r1, lock_r1
+                prep_r1 = re.search(r"prepared_sha256:\s*sha256-tree-v2:([0-9a-f]{64})", lock_r1).group(1)
+                for flags in ([], ["--frozen"], ["--offline"]):
+                    got, _ = install_again(p_r1, *flags)
+                    assert got == [], (flags, got)
+                    assert (p_r1 / artifact).read_text() == "source-r1\n"
+                    assert (p_r1 / "quickpack.lock").read_text() == lock_r1
+
+                # A lock that names the source r2 and the prepared files of r1 gets nothing from the store.
+                p_r2_tampered = root / "raw-p2"
+                write_url_proj(p_r2_tampered, "raw-app", "r2.tar.gz", sha_r2)
+                run_qpk(qpk, ["lock", "--endpoint", "cpu"], p_r2_tampered, raw_env)
+                run_qpk(qpk, ["approve", "up", "--endpoint", "cpu"], p_r2_tampered, raw_env)
+                lock_r2 = (p_r2_tampered / "quickpack.lock").read_text()
+                (p_r2_tampered / "quickpack.lock").write_text(
+                    re.sub(r"(prepared_sha256:\s*sha256-tree-v2:)[0-9a-f]{64}", rf"\g<1>{prep_r1}", lock_r2, count=1)
+                )
+                got, out = install_again(p_r2_tampered)
+                assert got == ["/r2.tar.gz"] and no_record in out, (got, out)
+                assert (p_r2_tampered / artifact).read_text() == "source-r2\n"
+                p_r2_honest = root / "raw-p3"
+                write_url_proj(p_r2_honest, "raw-app", "r2.tar.gz", sha_r2)
+                (p_r2_honest / "quickpack.lock").write_text(lock_r2)
+                got, _ = install_again(p_r2_honest)
+                assert got == [], got
+                assert (p_r2_honest / artifact).read_text() == "source-r2\n"
+
+                # Without a good record, a stored package is downloaded once more, and offline it is used as before.
+                entry = raw_home / "store" / "src" / prep_r1
+                for text in (None, "format=v1\n", "\0" * 5000):
+                    entry.chmod(0o755)
+                    (entry / "origin").chmod(0o644)
+                    (entry / "origin").unlink()
+                    if text is not None:
+                        (entry / "origin").write_text(text)
+                    got, _ = install_again(p_r1, "--offline")
+                    assert got == [], got
+                    got, out = install_again(p_r1, "--frozen")
+                    assert got == ["/r1.tar.gz"] and no_record in out, (text, got, out)
+                    got, out = install_again(p_r1, "--frozen")
+                    assert got == [] and no_record not in out, (text, got, out)
+                assert not list((raw_home / "store" / ".staging").iterdir())
             finally:
                 server.shutdown()
                 srv_thread.join()
         print("PASS 12: B1 tampered lockfile cannot poison store/built via pre-fetch store/src hit")
+        print("PASS 12b: an adapted package is downloaded once, and only a matching record of the store saves the download")
 
         # ── 13. B2: forged .qpk-receipt entry cannot override lock for non-built package ──
         plain_pkg = root / "pkg-plain"
@@ -1014,7 +1136,7 @@ def main() -> int:
             + "        path: patches/note.txt\n"
         )
         # Create trap_bin BEFORE approve/install so PATH stays identical across approve -> install -> --offline
-        # (qpk-build-v4 permits bind PATH), then drop trap scripts into trap_bin right before `--offline`.
+        # (build permits bind PATH), then drop trap scripts into trap_bin right before `--offline`.
         trap_bin = root / "trap-bin-1398"
         trap_bin.mkdir()
         net_flag = root / "net-attempt-1398"
@@ -1210,6 +1332,51 @@ def main() -> int:
             assert count_lines(open_count) == 1, f"qpk {args} did not use the stored build ({count_lines(open_count)} builds)"
             run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_open, open_env)
         print("PASS 20: a stored build keeps its digest when others may write some of its files")
+
+        # ── 21. `qpk store gc` names a lock that it cannot read, and removes nothing ──
+        gc_home = root / "home-gc-lock"
+        gc_env = make_env(gc_home)
+        proj_gc = root / "proj-gc-lock"
+        write_project_manifest(proj_gc, "gc-lock-app", dots_pkg)
+        run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_gc, gc_env)
+        stored = sorted(p.name for p in (gc_home / "store" / "src").iterdir())
+        assert stored, "the test needs a package in the store"
+        own_lock = gc_home / "global" / "quickpack.lock"
+        own_lock.parent.mkdir(exist_ok=True)
+        for lock, shown in ((own_lock, f"{gc_home}/global/quickpack.lock"), (proj_gc / "quickpack.lock", "quickpack.lock")):
+            before = lock.read_bytes() if lock.exists() else None
+            lock.write_text("version: 5\nsections: {}\nextra: 1\n")
+            r_gc = run_qpk(qpk, ["store", "gc"], proj_gc, gc_env, check=False)
+            assert r_gc.returncode != 0, f"store gc accepted a damaged {shown}"
+            assert f"qpk store: malformed {shown} (" in r_gc.stderr and "line 3, key 'extra'" in r_gc.stderr, r_gc.stderr
+            assert sorted(p.name for p in (gc_home / "store" / "src").iterdir()) == stored, "store gc removed a package"
+            if before is None:
+                lock.unlink()
+            else:
+                lock.write_bytes(before)
+        run_qpk(qpk, ["store", "gc"], proj_gc, gc_env)
+        print("PASS 21: store gc names the lock that it cannot read")
+
+        # ── 22. A package may have 64 levels of folders, with the shared store and without it ──
+        deep_pkg = root / "pkg-deep"
+        deep = deep_pkg.joinpath(*["d"] * 64)
+        deep.mkdir(parents=True)
+        (deep_pkg / "LICENSE").write_text(MIT_LICENSE)
+        for case, args in (("shared", []), ("local", ["--local"])):
+            deep_env = make_env(root / f"home-deep-{case}")
+            proj_deep = root / f"proj-deep-{case}"
+            write_project_manifest(proj_deep, "deep-app", deep_pkg)
+            installed = proj_deep.joinpath(".quickpack", "libs", "demobuild", *["d"] * 64, "leaf.txt")
+            # The second install moves the first store into the history.
+            for text in ("one\n", "two\n"):
+                (deep / "leaf.txt").write_text(text)
+                run_qpk(qpk, ["update" if installed.exists() else "install", *args, "--endpoint", "cpu"], proj_deep, deep_env)
+                assert installed.read_text() == text, case
+            run_qpk(qpk, ["clean"], proj_deep, deep_env)
+            run_qpk(qpk, ["store", "gc", "--all"], proj_deep, deep_env)
+            left = [p for p in proj_deep.joinpath(".qpk-history").iterdir() if p.name.startswith((".trash-", ".tmp-"))]
+            assert not left, (case, left)
+        print("PASS 22: a package with 64 levels of folders installs and goes away again")
 
     print("PASS test-qpk-global-store: all #1272 + #1315-item-3 + #1398 checks passed")
     return 0

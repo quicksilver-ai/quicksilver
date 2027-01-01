@@ -18,7 +18,14 @@ Do not use it in these cases:
 
 ## Install with qpk
 
-Today, [build `qsrv` from source](#build-from-source). The command `qpk install qsrv` fails with qpk 0.6.0, because the packages that it needs have no published versions ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). It works from qpk 0.7.0 on. To use it then, first [install `qpk`](../quickpack/README.md#install). From qpk 0.7.0 on, it also links `qslv`, a second name of `qsrv`; qpk 0.6.0 does not know that name.
+First [install `qpk`](../quickpack/README.md#install) 0.7.0 or newer. Then install the ready-built, signed `qsrv`:
+
+```sh
+qpk install qsrv
+qsrv --help
+```
+
+The release runs on macOS (Apple silicon) and Linux (x86-64 and arm64), and you do not need Zig for it. `qpk` checks the signature and the archive before it unpacks anything. Outside a project, it links the commands `qsrv` and `qslv` into `~/.local/bin`. They are two names for the same program.
 
 A `qpk` built from `main` can also download the source of one commit into your project, and you build it there. For this you need that `qpk`, Zig 0.17.1 and a project that `qpk init` made. Replace `<commit>` with a full commit of the branch `main` that is not older than this page. `qpk` also downloads the tokenizer code. It does not run the build for you.
 
@@ -54,7 +61,7 @@ qsrv --engine ./zig-out/lib/libecho.dylib --model ./model --api-key secret
 `qsrv` prints several lines. These two matter:
 
 ```text
-qsrv: start model=./model context=256 max_concurrent=1 caps=penalties,logit_bias,logprobs
+qsrv: start model=./model context=256 max_concurrent=1 max_connections=1024 caps=penalties,logit_bias,logprobs,tool_gate
 qsrv: start listening=127.0.0.1:8080
 ```
 
@@ -76,19 +83,30 @@ The reply is one line. It is wrapped here, and `created` will differ:
 
 With `"stream": true`, the reply arrives as server-sent events and ends with `data: [DONE]`. Press Ctrl-C to stop the server.
 
-`--api-key` is optional. With it, each request except `/health` must send `Authorization: Bearer <key>`. Without it, `qsrv` accepts every request.
+An API key is optional. Prefer `--api-key-file <path>`, which reads the key from the first line of a regular file readable and writable only by its owner (`chmod 600`); `--api-key <secret>` also remains available (the two options cannot be used together). With a key set, each request except `/health` must send `Authorization: Bearer <key>`. Without a key, `qsrv` refuses (`403`) a request from a browser page whose origin is not listed with `--allow-origin`, and a request whose `Host` is a name other than `localhost` or an IP address. Requests without an `Origin` header (`curl`, SDKs) to an IP address or `localhost` work as before. `--allow-origin <origin|host>` only stops the `403` refusal (for example for a host name such as `host.docker.internal` or a webview); `qsrv` sends no CORS headers, so a page from another origin still cannot read the answer and a web UI needs a proxy with the same origin. `--allow-origin null` allows every page without a real origin. Setting a key (`--api-key-file` or `--api-key`) or passing `--allow-origin '*'` turns both checks off.
 
 ### With a real model
 
 Install an engine and a weight pack into a project folder with [`qpk`](../quickpack/README.md). Then run `qsrv` in that folder without options. It finds both by itself.
+
+For example, the Qwen4 engine runs on a Mac with an M5-family chip and macOS 27.2 or newer:
+
+```sh
+mkdir qwen4-serve && cd qwen4-serve
+qpk init
+qpk install qwen4
+```
+
+This needs `qpk` 0.7.2 or newer, and installs the signed, ready-built `qwen4` release 0.1.1. Its weight packs come from Hugging Face. The [qwen4 README](https://github.com/quicksilver-ai/qwen4/blob/v0.1.1/README.md#get-a-model-pack) says which pack to download and how to start `qsrv` with it.
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
 | `qsrv` | Starts the server, by default on `127.0.0.1:8080`. |
-| `qsrv recipe show` | Prints the detected device and every setting with its source. It loads no model. `--json` prints JSON. |
+| `qsrv recipe show` | Prints the detected device and every setting with its source. It loads no model. `--json` prints JSON. On a machine with several GPUs of the chosen maker, it exits with status 1 and the multi-GPU message below. |
 | `qsrv recipe help` | Lists the engine's own options, with the value that each one has now. It loads the engine library, but no model. `--json` prints JSON. |
+| `qsrv check-abi [--engine <pkg\|path>] [--json]` | For authors of model engines. Checks that `qsrv` can use the engine library: its functions, option list and recipes, and that it refuses a model folder without a model and bad options with a reason. It needs no weights and starts no server. A plugin that crashes or hangs is a failed check. The exit code is 0 if no check failed, 1 if one failed and 2 for wrong usage. It generates no tokens, so it does not test requests. It does not show whether the engine used the GPU before it refused, or that bad options were the reason for a refusal. With a library path it skips the recipes, because it does not know the package. |
 | `qsrv bench [--prompts <dir>] [--json <file>]` | Runs the shared test harness's standard cell on the model, by the harness's method: a fresh server for each run, one unmeasured run per prompt, then each prompt twice after the machine cools to 40 °C. It prints prefill, decode, TTFT, wall time, hit rate and peak memory for each prompt and their average, and writes every run to `bench.json`. The built-in prompts are the harness's three standard prompts (`src/bench_prompts/`). A folder of your own needs `order.txt`, `SHA256SUMS` and one JSON chat request per file. macOS only for now. Compare `qsrv bench` numbers only with each other: on the same build its first token came about 22 ms later than under the shared harness, so prefill reads about 2.4 % lower for a prompt of about 17.7K tokens (#1763); speed decisions use the harness. |
 | `qsrv kl-eval --model <dir> --ref-model <dir>` | Shows how far a changed engine or weight pack moves the next-token probabilities. See [Compare two models](#compare-two-models). |
 | `qsrv --help` | Lists every option. |
@@ -137,7 +155,7 @@ flowchart LR
 
 **Weight pack.** `qsrv` uses the folder or package in `--model`. Without this option, it uses the one that the recipe names, and then the one in `.quickpack/weights/`.
 
-If several of them fit, `qsrv` asks you on a terminal. In a script it stops and lists them.
+If several of them fit, `qsrv` asks you on a terminal. In a script it stops and lists them. A weight that an installed weight pack names as its dependency, such as a table that several packs share, does not count.
 
 **Packages of your user.** In a folder without a `quickpack.yaml`, `qsrv` uses the packages that `qpk install <package>` installed for your user, and prints their folder. The folders above do not count. In a project, only its own packages count. `--engine builtin` does not use the packages of your user.
 
@@ -173,6 +191,7 @@ When the server does not start:
 | `unknown engine option "…"; the engine accepts: …`, `engine option "…" must be …` | Correct the option. The end of the message says which recipe or option set it. |
 | `engine '…' has an invalid option list …` | The engine library is faulty. Report it to its author. |
 | `qs_engine_v2: unsupported Open.options_json key` | The engine has no option of that name. Remove it from `--engine-options`, or from `engine_options` in the recipe. |
+| `found N <maker> GPUs for backend '…' (…); qsrv cannot yet choose between multiple <maker> GPUs …` | `qsrv` does not yet pick among several GPUs of the same maker. Turn off or remove the other cards of that maker, or choose another backend (for example `QUICKSILVER_ENDPOINT=cpu`). Visibility variables such as `CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES` and `ROCR_VISIBLE_DEVICES` do not help here because device probing reads `/sys` and `/proc` directly. |
 
 When a request fails, the body contains an `error` object with a message:
 
@@ -180,16 +199,17 @@ When a request fails, the body contains an `error` object with a message:
 | --- | --- |
 | 400 | The `model` field is missing, a parameter is wrong, `n` is not 1, the `response_format` of a chat is not text, or the request has more tokens than the context holds. Also a malformed request line, header or chunked body, or a body that ends before its `Content-Length`. For these HTTP faults, `qsrv` closes the connection. |
 | 401 | The API key is missing or wrong. |
+| 403 | Without a key (`--api-key-file` or `--api-key`): the request's `Origin` or `Host` is not allowed. See `--allow-origin`. |
 | 404 | The `model` field does not name the loaded model, or the route does not exist. |
 | 405 | The route does not accept this HTTP method. |
 | 408 | The request line and headers were not complete 30 seconds after their first byte arrived, the body stopped for more than 60 seconds, or the whole body took more than 10 minutes. `qsrv` closes the connection. A new connection that sends nothing for 30 seconds, or a kept-alive connection that sends no next request for 60 seconds, is closed without a response. |
 | 413 | The body is larger than `--max-body-bytes`, by default 4 MiB. |
 | 417 | The `Expect` header has a value other than `100-continue`. |
-| 429 | The queue of the engine is full. Send the request again later. |
+| 429 | The queue of the engine is full. Each engine sets its own queue limit. The response includes `Retry-After: 1`; send the request again later. There is no server-side time limit for waiting in the queue. |
 | 431 | The request line and headers do not fit in 16 KiB. `qsrv` closes the connection. |
 | 500 | The engine failed, the server ran out of memory, or a forced `tool_choice` was not fulfilled (`tool_choice_unfulfilled`). |
 | 501 | Neither the weight pack nor the engine package has a chat template. Pass `--chat-template <file>` or use `/v1/completions`. |
-| 503 | The server is stopping, or more than `--max-connections` clients are connected, by default 32. |
+| 503 | The server is stopping, or more than `--max-connections` clients are connected. Without `--max-connections`, the limit is at least 1024 (or `max_concurrent + 256` if higher), clamped to the process's open-file limit (`RLIMIT_NOFILE`), and is printed on the `qsrv: start model=…` line. `qsrv` requests the largest `listen()` queue the OS allows; on macOS the kernel caps it with `kern.ipc.somaxconn` (128 by default — `qsrv` does not change system settings). |
 
 If `qsrv` cannot read the whole body of a request, it sends the error and closes the connection.
 
@@ -199,7 +219,7 @@ A stream that has nothing to send for 15 seconds, for example during a long tool
 
 `qsrv` cancels an in-flight request if the client closes or half-closes (`shutdown(SHUT_WR)`) its TCP connection while waiting for generation (matching nginx). `GET` and `HEAD` requests with a non-empty body or `Transfer-Encoding: chunked` are refused and close the connection. Pressing Ctrl-C once starts a graceful drain: idle connections close at once, and running requests are cancelled and have 10 seconds to write the end of their answer. If something still hangs 15 seconds after the signal, for example the engine, `qsrv` ends with exit code 1. A second `SIGINT` or `SIGTERM` exits immediately (`130` / `143`).
 
-`qsrv` passes `tools` to the chat template, parses tool calls from recognized template dialects into OpenAI `tool_calls` (streaming and non-streaming, including `parallel_tool_calls`; Muse/Inkling channel-framed replies buffer until end-of-stream when `tools` are active), leaves unknown templates as plain text (reported in `qsrv: start tool_calls=off (unknown template)`), and supports `tool_choice: "auto" | "none" | "required"` and named functions (enforcing decode-time `tool_gate` and failing closed with `400 unsupported_capability` when the template dialect has no known tool-call opener or the engine lacks `Caps.tool_gate`).
+`qsrv` passes `tools` to the chat template, parses tool calls from recognized template dialects into OpenAI `tool_calls` (streaming and non-streaming, including `parallel_tool_calls`; Muse/Inkling channel-framed replies buffer until end-of-stream when `tools` are active), leaves unknown templates as plain text (reported in `qsrv: start tool_calls=off (unknown template)`), and supports `tool_choice: "auto" | "none" | "required"` and named functions (enforcing decode-time `tool_gate` and failing closed with `400 unsupported_capability` when the template dialect has no known tool-call opener or the engine lacks `Caps.tool_gate`). With a named function, calls to other functions are left out of the reply.
 
 ## Test and dependents
 

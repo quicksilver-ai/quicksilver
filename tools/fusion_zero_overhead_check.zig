@@ -391,56 +391,6 @@ fn compileMetalAir(
     try runCmd(allocator, io, cmd.items);
 }
 
-fn checkAirHygiene(
-    ir_text: []const u8,
-    expected_kernel_sym: []const u8,
-    is_metal4: bool,
-) !void {
-    // 1. Refuse any outlined user helper `define` (only the kernel entry + Metal 4.0 `metal::`/`mpp::` tensor intrinsics).
-    var pos: usize = 0;
-    var found_kernel = false;
-    while (std.mem.indexOfPos(u8, ir_text, pos, "define ")) |dpos| {
-        const line_end = std.mem.indexOfScalarPos(u8, ir_text, dpos, '\n') orelse ir_text.len;
-        const line = ir_text[dpos..line_end];
-        if (std.mem.indexOfScalar(u8, line, '@')) |at| {
-            const after = line[at + 1 ..];
-            const sym_end = std.mem.indexOfAny(u8, after, " (") orelse after.len;
-            const sym = after[0..sym_end];
-            if (std.mem.eql(u8, sym, expected_kernel_sym)) {
-                found_kernel = true;
-            } else if (is_metal4 and (std.mem.startsWith(u8, sym, "_ZN5metal") or std.mem.startsWith(u8, sym, "_ZN3mpp"))) {
-                // Metal 4.0 tensor / cooperative_tensor intrinsic wrapper.
-            } else {
-                if (!builtin.is_test) {
-                    std.debug.print("[zero-overhead] FAIL (air-hygiene): unexpected outlined define @{s} in {s}\n", .{ sym, expected_kernel_sym });
-                }
-                return error.OutlinedHelperCallDetected;
-            }
-        }
-        pos = line_end;
-    }
-    if (!found_kernel) return error.MissingFunctionInIr;
-
-    // 2. Refuse unexpected private stack allocas (spills). Only hardware simdgroup_matrix (Metal 3.2)
-    //    and Metal 4.0 tensor/matmul2d descriptor/cooperative_tensor handles are permitted.
-    var line_it = std.mem.splitScalar(u8, ir_text, '\n');
-    while (line_it.next()) |line| {
-        if (std.mem.indexOf(u8, line, " alloca ") == null) continue;
-        if (std.mem.indexOf(u8, line, "struct.metal::simdgroup_matrix") != null) continue;
-        if (is_metal4 and (std.mem.indexOf(u8, line, "struct.mpp::tensor_ops::matmul2d_descriptor") != null or
-            std.mem.indexOf(u8, line, "struct.metal::array") != null or
-            std.mem.indexOf(u8, line, "alloca [2 x i32]") != null or
-            std.mem.indexOf(u8, line, "alloca i8, i64 %") != null))
-        {
-            continue;
-        }
-        if (!builtin.is_test) {
-            std.debug.print("[zero-overhead] FAIL (air-hygiene): unexpected private stack alloca in {s}: {s}\n", .{ expected_kernel_sym, line });
-        }
-        return error.UnexpectedAllocaInMetalAir;
-    }
-}
-
 fn checkMetalFpContractPolicy(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1214,7 +1164,7 @@ pub fn main(init: std.process.Init) !void {
                     } else {
                         const ksym = try std.fmt.allocPrint(allocator, "qs_fus__{s}", .{item.rid});
                         defer allocator.free(ksym);
-                        try checkAirHygiene(ir, ksym, item.is_metal4);
+                        try kg_common.metal_verify_record.cli.checkAirHygiene(ir, ksym, item.is_metal4);
                     }
                 }
                 std.debug.print("[zero-overhead] PASS (metal-air-nax-ops-hygiene): {d} nax+ops units verified (0 user spills, 0 outlined helpers)\n", .{nax_ops_count});
@@ -1240,36 +1190,6 @@ pub fn main(init: std.process.Init) !void {
     }
 
     try cwd.writeFile(io, .{ .sub_path = out_ok_path, .data = "ok\n" });
-}
-
-test "zero-overhead: checkAirHygiene rejects outlined helpers and private spills" {
-    const clean_ir =
-        \\define void @qs_fus__ops_rms_norm_bf16() {
-        \\  ret void
-        \\}
-        \\
-    ;
-    try checkAirHygiene(clean_ir, "qs_fus__ops_rms_norm_bf16", false);
-
-    const outlined_ir =
-        \\define void @qs_fus__ops_rms_norm_bf16() {
-        \\  ret void
-        \\}
-        \\define float @qs_helper_outlined() {
-        \\  ret float 0.0
-        \\}
-        \\
-    ;
-    try std.testing.expectError(error.OutlinedHelperCallDetected, checkAirHygiene(outlined_ir, "qs_fus__ops_rms_norm_bf16", false));
-
-    const spill_ir =
-        \\define void @qs_fus__ops_rms_norm_bf16() {
-        \\  %s = alloca [16 x float], align 4
-        \\  ret void
-        \\}
-        \\
-    ;
-    try std.testing.expectError(error.UnexpectedAllocaInMetalAir, checkAirHygiene(spill_ir, "qs_fus__ops_rms_norm_bf16", false));
 }
 
 test "zero-overhead: verifyNonfiniteAirIr catches alloca, fast_fmax folding, and missing bit/simd_any guards" {

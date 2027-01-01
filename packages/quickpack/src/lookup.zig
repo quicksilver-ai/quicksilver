@@ -15,6 +15,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const backend_catalog = @import("backend_catalog");
 const fsopen = @import("fsopen");
+const command_text = @import("command_text.zig");
+const declaration = @import("declaration.zig");
 const home_env = @import("home_env.zig");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
@@ -27,7 +29,14 @@ const Allocator = std.mem.Allocator;
 
 /// Which packages apply in a folder: the answer that `qpk` uses too (#2168).
 pub const projectFolder = home_env.projectFolder;
+pub const HomeEnv = home_env.HomeEnv;
+pub const quickpackHomeOptional = home_env.quickpackHomeOptional;
+pub const HOME_VAR = declaration.HOME_VAR;
+pub const QUICKPACK_HOME_VAR = declaration.QUICKPACK_HOME_VAR;
 pub const hasManifest = home_env.hasManifest;
+/// A `qpk` command in a message (#2090).
+pub const Scope = command_text.Scope;
+pub const commandText = command_text.text;
 
 pub const DepKind = manifest.DepKind;
 pub const Dir = store.Dir;
@@ -141,27 +150,34 @@ pub fn freeOptionalWeights(a: Allocator, items: []OptionalWeight) void {
     a.free(items);
 }
 
-/// Returns the canonical remediation hint for a `LookupError`.
-pub fn errorHint(err: anyerror) []const u8 {
-    return errorHintFor(err, false);
-}
+/// What to do about an error. Prints with `{f}`.
+pub const Hint = union(enum) {
+    run: command_text.Text,
+    text: []const u8,
 
-/// `errorHint` for packages of the project, or for the user's own packages. A command without `-g`
-/// does not reach those from another folder.
-pub fn errorHintFor(err: anyerror, user_packages: bool) []const u8 {
+    pub fn format(self: Hint, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (self) {
+            .run => |commands| try w.print("run {f}", .{commands}),
+            .text => |words| try w.writeAll(words),
+        }
+    }
+};
+
+/// The hint for a `LookupError`, for the packages of the project or for the user's own.
+pub fn errorHintFor(err: anyerror, scope: Scope) Hint {
     return switch (err) {
         error.StoreMissing,
         error.NotInstalled,
         error.EntrypointNotFound,
-        => if (user_packages) "run `qpk install -g`" else "run `qpk install`",
-        error.LockFromEarlierQpk => if (user_packages) "run `qpk lock -g`" else "run `qpk lock`",
+        => .{ .run = command_text.text(scope, &.{.{ .id = .install }}) },
+        error.LockFromEarlierQpk => .{ .run = command_text.text(scope, &.{.{ .id = .lock }}) },
         error.LockfileMissing,
         error.LegacyLockfile,
         error.LockSectionMissing,
         error.ResolutionDrift,
-        => if (user_packages) "run `qpk lock -g && qpk install -g`" else "run `qpk lock && qpk install`",
-        error.RecoveryRequired => "run `qpk recover`",
-        else => "check project manifest and `.quickpack/` integrity",
+        => .{ .run = command_text.text(scope, &.{ .{ .id = .lock }, .{ .id = .install } }) },
+        error.RecoveryRequired => .{ .run = command_text.text(scope, &.{.{ .id = .recover }}) },
+        else => .{ .text = "check project manifest and `.quickpack/` integrity" },
     };
 }
 
@@ -249,6 +265,8 @@ fn readProjectScoped(
         project_lock.DEFAULT_HISTORY_REL,
         project_lock.DEFAULT_HISTORY_REL,
         null,
+        // `errorHintFor` names it, with the scope.
+        null,
         Adapter{ .proj_dir = &proj_dir, .inner = ctx },
         Adapter.call,
         deinitFn,
@@ -294,6 +312,7 @@ fn readLockfileV5(a: Allocator, proj_dir: *const store.Dir) LookupError!manifest
 
     return lock_reader.parseBytes(a, text, .{
         .command = "",
+        .scope = null,
         .missing = .refuse,
         .legacy_v1 = .refuse,
         .earlier_v4 = .refuse,
@@ -303,6 +322,24 @@ fn readLockfileV5(a: Allocator, proj_dir: *const store.Dir) LookupError!manifest
         error.LegacyLockfile => return error.LegacyLockfile,
         error.LockFromEarlierQpk => return error.LockFromEarlierQpk,
         else => return error.LockfileMalformed,
+    };
+}
+
+/// The lock of the project, or an empty one if there is no file.
+fn readLockIfPresent(a: Allocator, proj_dir: *const store.Dir) LookupError!lock_reader.Read {
+    return lock_reader.read(a, proj_dir.fd, manifest.LOCK_FILE, manifest.LOCK_FILE, .{
+        .command = "",
+        .scope = null,
+        .missing = .empty,
+        .legacy_v1 = .refuse,
+        .earlier_v4 = .refuse,
+        .v4 = .refuse,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.LegacyLockfile => error.LegacyLockfile,
+        error.LockFromEarlierQpk => error.LockFromEarlierQpk,
+        error.LockfileMalformed => error.LockfileMalformed,
+        else => error.IoFailed,
     };
 }
 
@@ -475,6 +512,45 @@ pub fn listPackages(
     );
 }
 
+/// Lists the installed weight packs that can be a model of their own, in sorted order. A weight that
+/// another installed weight pack names as its dependency is a part of that pack, so it is left out.
+/// Every section of the lock counts, because the caller may not know its backend yet.
+/// Caller frees with `freeStringSlice`.
+pub fn listModelWeights(a: Allocator, project_dir: []const u8) LookupError![][]u8 {
+    const Ctx = struct { project_dir: []const u8 };
+    return readProjectScoped(
+        [][]u8,
+        a,
+        project_dir,
+        error.StoreMissing,
+        Ctx{ .project_dir = project_dir },
+        struct {
+            fn read(ctx: Ctx, alloc: Allocator, proj_dir: *const store.Dir) LookupError![][]u8 {
+                const all = try listPackagesUnlocked(alloc, ctx.project_dir, .weight);
+                defer freeStringSlice(alloc, all);
+                var lf_read = try readLockIfPresent(alloc, proj_dir);
+                defer lf_read.deinit(alloc);
+
+                var models: std.ArrayListUnmanaged([]u8) = .empty;
+                errdefer {
+                    for (models.items) |s| alloc.free(s);
+                    models.deinit(alloc);
+                }
+                next: for (all) |name| {
+                    for (lf_read.lock.sections.items) |*sec| {
+                        if (sec.weightPackThatNeeds(name) != null) continue :next;
+                    }
+                    const dup = try alloc.dupe(u8, name);
+                    errdefer alloc.free(dup);
+                    try models.append(alloc, dup);
+                }
+                return models.toOwnedSlice(alloc);
+            }
+        }.read,
+        deinitStringSlicePtr,
+    );
+}
+
 /// Lists installed packages under `<project_dir>/.quickpack/<kind>/` whose effective manifest
 /// (or consumer `quickpack.yaml` override) declares a matching entrypoint for `endpoint`, in
 /// sorted order. Packages with no matching entrypoint for `endpoint` are skipped; symlink
@@ -520,19 +596,7 @@ fn listEntrypointPackagesInScope(
     var proj_manifest_opt = try readOptionalProjectManifest(a, proj_dir);
     defer if (proj_manifest_opt) |*pm| pm.deinit();
 
-    var lf_read = lock_reader.read(a, proj_dir.fd, manifest.LOCK_FILE, manifest.LOCK_FILE, .{
-        .command = "",
-        .missing = .empty,
-        .legacy_v1 = .refuse,
-        .earlier_v4 = .refuse,
-        .v4 = .refuse,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.LegacyLockfile => return error.LegacyLockfile,
-        error.LockFromEarlierQpk => return error.LockFromEarlierQpk,
-        error.LockfileMalformed => return error.LockfileMalformed,
-        else => return error.IoFailed,
-    };
+    var lf_read = try readLockIfPresent(a, proj_dir);
     defer lf_read.deinit(a);
     const lf_ptr: ?*const manifest.Lockfile = if (lf_read.wasPresent()) &lf_read.lock else null;
 
@@ -786,19 +850,7 @@ pub fn resolveEntrypoint(
                 }
                 defer pkg_dir.close();
 
-                var lf_read = lock_reader.read(alloc, proj_dir.fd, manifest.LOCK_FILE, manifest.LOCK_FILE, .{
-                    .command = "",
-                    .missing = .empty,
-                    .legacy_v1 = .refuse,
-                    .earlier_v4 = .refuse,
-                    .v4 = .refuse,
-                }) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.LegacyLockfile => return error.LegacyLockfile,
-                    error.LockFromEarlierQpk => return error.LockFromEarlierQpk,
-                    error.LockfileMalformed => return error.LockfileMalformed,
-                    else => return error.IoFailed,
-                };
+                var lf_read = try readLockIfPresent(alloc, proj_dir);
                 defer lf_read.deinit(alloc);
                 const lf_ptr: ?*const manifest.Lockfile = if (lf_read.wasPresent()) &lf_read.lock else null;
 
@@ -903,7 +955,7 @@ pub fn checkLock(
 
                 if (sec.resolution == null) return error.ResolutionDrift;
                 for (sec.entries.items) |*e| {
-                    _ = manifest.validateLockedPin(e) catch return error.LockfileMalformed;
+                    _ = manifest.validateLockedPin(e, null) catch return error.LockfileMalformed;
                 }
 
                 const match_opt = sec.checkFingerprintInDir(alloc, &m, proj_dir.fd, null) catch |err| switch (err) {
@@ -1249,17 +1301,22 @@ test "quickpack_lookup: backendSearchDir normalizes project_dir and delegates to
     try std.testing.expectEqualStrings("relative/proj/.quickpack/backends", p3);
 }
 
-test "quickpack_lookup: errorHint maps install vs lock+install vs earlier-v4 errors" {
-    try std.testing.expectEqualStrings("run `qpk lock -g`", errorHintFor(error.LockFromEarlierQpk, true));
-    try std.testing.expectEqualStrings(errorHint(error.PathEscape), errorHintFor(error.PathEscape, true));
-    try std.testing.expectEqualStrings("run `qpk install`", errorHint(error.StoreMissing));
-    try std.testing.expectEqualStrings("run `qpk install`", errorHint(error.NotInstalled));
-    try std.testing.expectEqualStrings("run `qpk install`", errorHint(error.EntrypointNotFound));
-    try std.testing.expectEqualStrings("run `qpk lock && qpk install`", errorHint(error.LockfileMissing));
-    try std.testing.expectEqualStrings("run `qpk lock && qpk install`", errorHint(error.LegacyLockfile));
-    try std.testing.expectEqualStrings("run `qpk lock`", errorHint(error.LockFromEarlierQpk));
-    try std.testing.expectEqualStrings("run `qpk lock && qpk install`", errorHint(error.LockSectionMissing));
-    try std.testing.expectEqualStrings("run `qpk lock && qpk install`", errorHint(error.ResolutionDrift));
+test "quickpack_lookup: the hint of each error, for the project and for the user" {
+    for ([_]struct { anyerror, []const u8, []const u8 }{
+        .{ error.StoreMissing, "run `qpk install`", "run `qpk install -g`" },
+        .{ error.NotInstalled, "run `qpk install`", "run `qpk install -g`" },
+        .{ error.EntrypointNotFound, "run `qpk install`", "run `qpk install -g`" },
+        .{ error.LockFromEarlierQpk, "run `qpk lock`", "run `qpk lock -g`" },
+        .{ error.LockfileMissing, "run `qpk lock && qpk install`", "run `qpk lock -g && qpk install -g`" },
+        .{ error.LegacyLockfile, "run `qpk lock && qpk install`", "run `qpk lock -g && qpk install -g`" },
+        .{ error.LockSectionMissing, "run `qpk lock && qpk install`", "run `qpk lock -g && qpk install -g`" },
+        .{ error.ResolutionDrift, "run `qpk lock && qpk install`", "run `qpk lock -g && qpk install -g`" },
+        .{ error.RecoveryRequired, "run `qpk recover`", "run `qpk recover -g`" },
+        .{ error.PathEscape, "check project manifest and `.quickpack/` integrity", "check project manifest and `.quickpack/` integrity" },
+    }) |row| {
+        try std.testing.expectFmt(row[1], "{f}", .{errorHintFor(row[0], .project)});
+        try std.testing.expectFmt(row[2], "{f}", .{errorHintFor(row[0], .user)});
+    }
 }
 
 test "quickpack_lookup: resolvePackage missing store, missing package, happy path, and symlink escape" {
@@ -2114,6 +2171,66 @@ test "quickpack_lookup: listPackages handles missing store, 0/1/>1 sorted entrie
     try tmp.dir.createDirPath(io, "outside_w");
     try tmp.dir.symLink(io, "../../../outside_w", "proj_list/.quickpack/weights/escaped", .{ .is_directory = true });
     try std.testing.expectError(error.PathEscape, listPackages(a, io, proj, .weight));
+}
+
+test "error-path: listModelWeights" {
+    const qsgate = @import("qsgate");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const proj = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(proj);
+    try std.testing.expectError(error.StoreMissing, listModelWeights(a, proj));
+
+    // `table` belongs to `pack`. The engine `engine` asks for `other`, which is a model.
+    const packages = [_]struct { kind: DepKind, name: []const u8, from: []const u8 }{
+        .{ .kind = .model, .name = "engine", .from = "root:app" },
+        .{ .kind = .weight, .name = "other", .from = "engine" },
+        .{ .kind = .weight, .name = "pack", .from = "root:app" },
+        .{ .kind = .weight, .name = "table", .from = "pack" },
+    };
+    const base_id = "qpk-base-inputs-v1:1111111111111111111111111111111111111111111111111111111111111111";
+    var sec = try manifest.LockSection.initCopy(a, "cpu/macos/arm64", "cpu", "macos", "arm64");
+    var lf = manifest.Lockfile.init(a);
+    defer lf.deinit();
+    {
+        errdefer sec.deinit(a);
+        for (packages) |p| {
+            const dir = try std.fmt.allocPrint(a, ".quickpack/{s}/{s}", .{ p.kind.sectionPrefix(), p.name });
+            defer a.free(dir);
+            try tmp.dir.createDirPath(io, dir);
+            const path = try std.fmt.allocPrint(a, "path:./{s}", .{p.name});
+            defer a.free(path);
+            var entry = try testMakePathEntry(a, p.kind, p.name, path, p.from, base_id);
+            errdefer entry.deinit(a);
+            try sec.entries.append(a, entry);
+        }
+        try lf.upsertSection(sec);
+    }
+
+    // Without a lock nothing says what belongs together.
+    {
+        const all = try listModelWeights(a, proj);
+        defer freeStringSlice(a, all);
+        try std.testing.expectEqual(@as(usize, 3), all.len);
+    }
+    const lock = try lf.serialize(a);
+    defer a.free(lock);
+    try tmp.dir.writeFile(io, .{ .sub_path = manifest.LOCK_FILE, .data = lock });
+    const runs = try qsgate.run(struct {
+        fn run(alloc: Allocator, path: []const u8) !void {
+            const names = try listModelWeights(alloc, path);
+            defer freeStringSlice(alloc, names);
+            try std.testing.expectEqual(@as(usize, 2), names.len);
+            try std.testing.expectEqualStrings("other", names[0]);
+            try std.testing.expectEqualStrings("pack", names[1]);
+        }
+    }.run, .{proj});
+    try std.testing.expect(runs >= 2);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = manifest.LOCK_FILE, .data = "sections: [" });
+    try std.testing.expectError(error.LockfileMalformed, listModelWeights(a, proj));
 }
 
 test "quickpack_lookup: resolveRootEntrypoint, resolveEntrypoint on root model, and listEntrypointPackages (#1455)" {

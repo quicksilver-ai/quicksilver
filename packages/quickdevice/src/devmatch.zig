@@ -947,11 +947,32 @@ pub const Target = struct {
     }
 };
 
+/// The two values of a number or yes/no field that does not match.
+pub const MismatchValues = struct {
+    pub const Value = union(enum) { count: u32, flag: bool };
+
+    wanted: Value,
+    /// Null when the device profile does not report the field.
+    found: ?Value,
+
+    pub fn format(self: MismatchValues, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (self.wanted) {
+            inline else => |v| try w.print("recipe wants {}, ", .{v}),
+        }
+        const found = self.found orelse return w.writeAll("device value not reported");
+        switch (found) {
+            inline else => |v| try w.print("device has {}", .{v}),
+        }
+    }
+};
+
 pub const MatchOutcome = struct {
     matched: bool,
     mismatch_predicate: ?[:0]const u8 = null,
     mismatch_reason: ?[:0]const u8 = null,
     mismatch_detail: ?[]const u8 = null,
+    /// Set for a number or yes/no field, whose `mismatch_detail` is only the field name.
+    mismatch_values: ?MismatchValues = null,
     /// Origin of an unattested feature rejected by the attested-feature rule (F8, #826),
     /// e.g. `.declared`, `.project`, `.user`, `.environment`, `.explicit`.
     mismatch_origin: ?profile.Origin = null,
@@ -973,6 +994,12 @@ fn reject(predicate: [:0]const u8, reason: [:0]const u8, detail: ?[]const u8) Ma
         .mismatch_reason = reason,
         .mismatch_detail = detail,
     };
+}
+
+fn rejectValue(comptime field: [:0]const u8, wanted: MismatchValues.Value, found: ?MismatchValues.Value) MatchOutcome {
+    var outcome = reject(field, if (found == null) field ++ " unknown" else field ++ " mismatch", field);
+    outcome.mismatch_values = .{ .wanted = wanted, .found = found };
+    return outcome;
 }
 
 /// Evaluates `device` against `target` with zero allocation (no explicit endpoint override).
@@ -1046,28 +1073,28 @@ pub fn acceptsWithEndpoint(
     }
 
     if (target.memory_gb) |want| {
-        const actual = device.memory_gb orelse return reject("memory_gb", "memory_gb unknown", "memory_gb");
-        if (actual != want) return reject("memory_gb", "memory_gb mismatch", "memory_gb");
+        const actual = device.memory_gb orelse return rejectValue("memory_gb", .{ .count = want }, null);
+        if (actual != want) return rejectValue("memory_gb", .{ .count = want }, .{ .count = actual });
     }
 
     if (target.gpu_cores) |want| {
-        const actual = device.gpu_cores orelse return reject("gpu_cores", "gpu_cores unknown", "gpu_cores");
-        if (actual != want) return reject("gpu_cores", "gpu_cores mismatch", "gpu_cores");
+        const actual = device.gpu_cores orelse return rejectValue("gpu_cores", .{ .count = want }, null);
+        if (actual != want) return rejectValue("gpu_cores", .{ .count = want }, .{ .count = actual });
     }
 
     if (target.cpu_cores) |want| {
-        const actual = device.cpu_cores orelse return reject("cpu_cores", "cpu_cores unknown", "cpu_cores");
-        if (actual != want) return reject("cpu_cores", "cpu_cores mismatch", "cpu_cores");
+        const actual = device.cpu_cores orelse return rejectValue("cpu_cores", .{ .count = want }, null);
+        if (actual != want) return rejectValue("cpu_cores", .{ .count = want }, .{ .count = actual });
     }
 
     if (target.shared_mem_kb) |want| {
-        const actual = device.shared_mem_kb orelse return reject("shared_mem_kb", "shared_mem_kb unknown", "shared_mem_kb");
-        if (actual != want) return reject("shared_mem_kb", "shared_mem_kb mismatch", "shared_mem_kb");
+        const actual = device.shared_mem_kb orelse return rejectValue("shared_mem_kb", .{ .count = want }, null);
+        if (actual != want) return rejectValue("shared_mem_kb", .{ .count = want }, .{ .count = actual });
     }
 
     if (target.unified_memory) |want| {
-        const actual = device.unified_memory orelse return reject("unified_memory", "unified_memory unknown", "unified_memory");
-        if (actual != want) return reject("unified_memory", "unified_memory mismatch", "unified_memory");
+        const actual = device.unified_memory orelse return rejectValue("unified_memory", .{ .flag = want }, null);
+        if (actual != want) return rejectValue("unified_memory", .{ .flag = want }, .{ .flag = actual });
     }
 
     for (target.features) |need_feat| {

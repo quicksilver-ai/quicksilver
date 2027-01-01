@@ -63,6 +63,18 @@ Key conventions:
 
 ### Model Engine Package with Optional Weights & Recipes (`kind: model`)
 
+To start a new one, use qpk 0.7.1 or newer and run this in an empty folder:
+
+```sh
+qpk init --template model-zig my-model
+zig build
+qsrv --engine ./zig-out/lib/libmy_model.dylib --model ./model
+```
+
+On Linux the library ends in `.so`. The first `zig build` downloads Quicksilver, about 10 MB. The new model repeats the prompt, and its small tokenizer knows only the text `Hello` and a few letters. Replace the functions in `src/model.zig` with your model. To write it in C or C++, use `model-c` or `model-cpp`; the file is then `src/model.c` or `src/model.cpp`. `qsrv check-abi --engine <library>` checks the library without weights.
+
+A complete manifest has more parts:
+
 ```yaml
 package:
   name: my-model
@@ -96,6 +108,7 @@ weights:
 
 - **Optional weights**: `optional: true` keeps `qpk install` fast by skipping multi-gigabyte downloads until requested via `qpk install --weight <name>` or interactively prompted by `qsrv`. Remove an optional weight pack without touching `quickpack.yaml` via `qpk uninstall --weight <name>`.
 - **Per-file SHA-256 `files:` maps**: pin every weight/config/tokenizer file so `qpk install --weight` and `qpk verify` validate exact digests and resume safely across interrupted downloads.
+- **A file set that several weight packs share**, such as a large table: publish it as a weight repository of its own. Put a `quickpack.yaml` into each pack that names it under `weights:`, without `optional: true`, with the same name, commit and `files:` map in all packs. `qpk` installs it with the first pack, beside it in `.quickpack/weights/`, and removes it with the last one. If the entries differ, `qpk` installs a second copy under a name with a suffix. So give changed files a new name.
 - **Endpoint filtering**: set `endpoints: [metal]` or `endpoints: [cuda]` on backend-specific weight packs so incompatible packs are skipped by `qpk` and `qsrv`.
 - **Chat template** (`chat_template.jinja` in the top folder of the package): add it if the model comes in weight packs without a chat template. `qsrv` finds it by its name, so `quickpack.yaml` has no field for it. It uses the file only if the weight pack has no template and the user names none. Put it into each ready-built archive too.
 - **Serving recipes** (`recipes/<backend>/<device>.yaml`): bind variants to weight packs with `serve.weight`. [RECIPES.md](../packages/quickserve/RECIPES.md) is the full guide:
@@ -157,6 +170,24 @@ Contract rules:
 - **Zero-drift validation:** call `qe.validateOptionsJsonSpecs` against the same `ENGINE_OPTIONS` table inside `open()`, and call `qe.checkOptionSpecs` in your engine's unit tests.
 - **Host behavior:** `qsrv recipe help` queries `qs_engine_options_schema_v1` without loading weights and prints each option's effective value, provenance (`from <recipe|flag>` vs `default`), choices, bounds, `applies_to`, and help text. `qsrv` (the server) and `qsrv bench` validate merged `serve.engine_options` + `--engine-options` pre-load on the same loaded library handle before loading the tokenizer or weights (unknown schema versions or unknown option kinds skip the early check with a note and defer to `open()`).
 - **Discovery:** `qpk inspect` recognizes `qs_engine_options_schema_v1` as a built-in Quicksilver contract without requiring a custom header and surfaces it in `entrypoint.options_schema_symbol`. See [packages/quickengine/README.md](../packages/quickengine/README.md#engine-options) and [packages/quickserve/README.md](../packages/quickserve/README.md#commands) for usage examples.
+
+#### Check the engine
+
+After `qpk build`, run `qsrv check-abi` in the package folder. It loads the engine the way the server does, without weights, and names each check that fails. The exit code is 0 if no check failed, so CI can use it. `--json` prints the report as JSON (`qsrv.check_abi.v1`). See [what it does not test](../packages/quickserve/README.md#commands).
+
+### Metal Kernel Package (`kind: kernel`)
+
+To start a new one, use qpk 0.7.1 or newer and run this in an empty folder:
+
+```sh
+qpk init --template kernel-kgdag my-kernel
+zig build test
+```
+
+The kernel multiplies BF16 values by a number. `zig build` writes its Metal source to `zig-out/kernels/scale.metal`. To make it your own, change the C++ code in `kernels/scale.qkh.hpp` and the same calculation in Zig in `src/graph.zig`. That file also describes the operands. The loop, and the code that reads and writes the values, come from Quicksilver.
+
+- `zig build test` tests the calculation in Zig, and stops if the parts of the kernel do not fit together. On a Mac it also compiles the Metal source with Xcode, and finds a function that is not inlined or a local array that is not in registers. On Linux it says that this check did not run.
+- `zig build gpu-test` runs the kernel on the GPU of a Mac and compares each bit with the calculation in Zig. `zig build test` does not run the kernel, so use both.
 
 ### GPU Backend Plugin (`kind: backend`)
 
@@ -342,7 +373,19 @@ Users install your ready-built archives only from a signed release, and only aft
 
 #### Make a release key
 
-Use a key only for releases, not your SSH login key. You can also use it as your Git signing key. Make it with the standard OpenSSH command. This is not a `qpk` command:
+Use a key only for releases, not your SSH login key. You can also use it as your Git signing key.
+
+The short way makes a key without a passphrase, selects it, and turns signing on:
+
+```sh
+qpk key generate release
+qpk key select release
+qpk config set publish.sign true
+```
+
+The key is the file `~/.config/qpk/keys/release`, or `$XDG_CONFIG_HOME/qpk/keys/release` if that variable is an absolute path. Keep a backup of it in a safe place. `qpk key generate` never replaces a key. `qpk key list` shows your keys and which one is selected. `qpk key show` prints the fingerprint of the selected key, and `qpk key export` its public key as one line. `select`, `show` and `export` also take the name of a key, or a path with a `/`. After this short way, continue at [Give users your fingerprint](#give-users-your-fingerprint).
+
+For a key with a passphrase, use the standard OpenSSH command. This is not a `qpk` command:
 
 ```sh
 ssh-keygen -t ed25519 -C "<publisher> qpk release" -f ~/.ssh/qpk_release_ed25519
@@ -373,7 +416,7 @@ ssh-add ~/.ssh/qpk_release_ed25519
 qpk config set publish.signing_key ~/.ssh/qpk_release_ed25519.pub
 ```
 
-Never set a private key file whose first line is not `-----BEGIN OPENSSH PRIVATE KEY-----`. Outside `quicksilver-ai`, `qpk publish --check` and `qpk publish --apply` refuse such a key, because only official releases can use an OpenSSL key.
+Never set a private key file whose first line is not `-----BEGIN OPENSSH PRIVATE KEY-----`. `qpk publish --check` and `qpk publish --apply` refuse such a key. They also refuse a private key file that other users of the computer can read: run `chmod 600` on it.
 
 In both cases, turn signing on:
 
@@ -393,7 +436,7 @@ Do this before your first signed release. Print the fingerprint with OpenSSH:
 ssh-keygen -lf ~/.ssh/qpk_release_ed25519.pub
 ```
 
-The output is `<bits> SHA256:<base64> <comment> (<TYPE>)`. The second field is your fingerprint. `qpk` shows users the same `SHA256:<base64>` text when it asks them to trust you. Put the fingerprint and the full line of the `.pub` file on a channel outside the repository and its releases, for example your website.
+The output is `<bits> SHA256:<base64> <comment> (<TYPE>)`. The second field is your fingerprint. For a key from `qpk key generate`, use `qpk key show` and `qpk key export` instead. `qpk` shows users the same `SHA256:<base64>` text when it asks them to trust you. Put the fingerprint and the full line of the `.pub` file on a channel outside the repository and its releases, for example your website.
 
 > **Trust warning:** A public key in the same repository or release only shows that one account uploaded the key and the archives. It does not prove who the publisher is. Users must compare the fingerprint with one from another source before they trust it.
 
@@ -424,14 +467,14 @@ When it signs, `qpk publish --apply` does these steps:
 3. It checks the new signature against `release.pub`.
 4. It uploads `release.pub`, `SHA256SUMS` and `SHA256SUMS.sig` with the release.
 
-When `qpk` signs with an OpenSSH key, it writes `release.pub` itself and refuses a `release.pub` that you pass with `--asset`. To change the signing for one publish:
+`qpk` writes `release.pub` itself when it signs, and refuses a `release.pub` that you pass with `--asset`. To change the signing for one publish:
 
 ```sh
 qpk publish --apply --sign-key ~/.ssh/other_ed25519   # signs with this key, also when publish.sign is false
 qpk publish --apply --no-sign                         # does not sign
 ```
 
-If `publish.sign` is `true` but `publish.signing_key` is not set, `qpk publish` stops and tells you what to set.
+If `publish.sign` is `true` but `publish.signing_key` is not set, `qpk publish` stops and tells you what to set. If `publish.signing_key` is set but `publish.sign` is not `true`, `qpk publish --apply` stops before it makes the tag, and `--check` warns. The same applies to a `quicksilver-ai` repository without a key. To publish without a signature, pass `--no-sign`.
 
 #### Test as a user
 
@@ -492,6 +535,58 @@ After that, every release signed with the old key stops for them at its next dow
 If you stop signing, users who trust your key cannot install your new releases. Announce it on your own channel. Users who confirm it there run `qpk trust remove <publisher>`.
 
 [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#ready-built-packages-1641) gives the rules that `qpk` uses to check signatures.
+
+### List your packages on qsrv.ai
+
+[qsrv.ai](https://qsrv.ai) lists GitHub organizations and personal GitHub accounts with their repositories. `<org>` is the name of either. You need no account on qsrv.ai: your SSH key signs each change. It must be an `ssh-ed25519` key, for example your release key. A listing helps users to find a package. It does not make the package trusted, and it does not replace a signed release.
+
+1. Print your public key with `qpk key export`. Commit this line as the file `qsrv.pub` at the root of the public GitHub repository `<org>/.github`.
+2. Register the organization, then add each repository:
+
+```sh
+qpk registry register <org>
+qpk registry add <org>/<repo>
+```
+
+3. Look at the result with `qpk registry show <org>`.
+
+Instead of `qpk registry add`, you can run `qpk publish --apply --register`. It signs the release and the listing with the same key. Before it changes anything on GitHub, `qpk` checks that the organization is registered and that your key is a member. It lists the repository only after every release is public. If only the listing fails, the release stays public: run `qpk registry add <org>/<repo>`. `qpk publish --check --register` checks the same and changes nothing.
+
+`qpk` signs with the selected key. To use another one, add `--key <name|path>`. Before it signs, `qpk` checks that the text from the registry is for exactly your change. If a command stops after it signed, the change can still be made: look at `qpk registry history <org>` before you try again.
+
+`qpk registry remove <org>/<repo>` takes a repository off the list. The repository and its releases stay on GitHub.
+
+#### In CI
+
+Store the private key as a secret of your CI, here `RELEASE_KEY`, and write it to a file that only this job can read. Then no command asks a question:
+
+```sh
+umask 077
+printf '%s\n' "$RELEASE_KEY" > "$RUNNER_TEMP/release-key"
+qpk publish --apply --yes --register --sign-key "$RUNNER_TEMP/release-key"
+```
+
+This key signs the release too, so your users must trust it. Do not store the owner's key in CI. Invite the CI key as a member: a member can add repositories, but not remove them or change other members. The job also needs a [Git signing key](#what-you-need) for the tag.
+
+#### Members
+
+The key that registered the organization is the owner. Other people can get their own access. A role on qsrv.ai gives no access on GitHub, and users do not trust a member's key because of it.
+
+| Command | Who can use it | What it does |
+| --- | --- | --- |
+| `qpk registry invite <org> <key>` | owner, admin | Makes a key a member. A member can add repositories. |
+| `qpk registry promote\|demote <org> <member>` | owner | Makes a member an admin, or an admin a member. |
+| `qpk registry revoke <org> <member>` | owner; admin for members | Removes a member. |
+| `qpk registry transfer <org> <member>` | owner | Makes another member the owner. The old owner becomes an admin. |
+| `qpk registry alias <org> <alias>` | everyone, for their own key | Sets a public name. `''` removes it. |
+| `qpk registry describe <org> <text>` | owner, admin | Sets the public description of the organization. `''` removes it. |
+| `qpk registry delete <org>` | owner | Removes the organization forever. Nobody can register the name again. `qpk` asks for the name first; a script needs `--yes`. |
+
+`<key>` is the name of one of your keys, or a path with a `/` to a `.pub` file, for example `./ann.pub`. `<member>` is a fingerprint or an alias. `qpk` prints the fingerprint before it signs. An alias proves nothing: compare the fingerprint before you give somebody a role.
+
+`qpk registry revoke` works on qsrv.ai only. The person keeps their access on GitHub, and users who trust their key still trust it. If a key was stolen, also do the steps in [If your release key was stolen](#if-your-release-key-was-stolen).
+
+To replace your own key, make a new one and run `qpk registry rotate <org> <new-key>`, still with the old key selected. If you are the owner, first replace `qsrv.pub` on GitHub with the new public key. Then select the new key. Your users must also trust it before you sign releases with it: see [Change your key](#change-your-key).
 
 ### Add a package to an app
 

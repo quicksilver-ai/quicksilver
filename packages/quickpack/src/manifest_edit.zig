@@ -8,6 +8,7 @@
 //! takes out lines that the command has read, so what somebody saves in between is never lost silently.
 
 const std = @import("std");
+const process_scope = @import("process_scope.zig");
 const activation = @import("activation.zig");
 const manifest = @import("manifest.zig");
 const manifest_schema = @import("manifest_schema.zig");
@@ -83,7 +84,7 @@ pub fn write(a: Allocator, gen: *const Generation, proposed: []const u8, renamed
     };
     defer a.free(both);
     try gen.writeManifestTracked(both, renamed);
-    std.debug.print("qpk: {s} changed while this command ran; it has both changes now, run `qpk install`\n", .{manifest.MANIFEST_FILE});
+    std.debug.print("qpk: {s} changed while this command ran; it has both changes now, run {f}\n", .{ manifest.MANIFEST_FILE, process_scope.here(&.{.{ .id = .install }}) });
 }
 
 /// Whether two entries name the same package, whatever version they ask for.
@@ -96,6 +97,40 @@ pub fn sameSource(x: *const DepSpec, y: *const DepSpec) bool {
         if (!equal) return false;
     }
     return true;
+}
+
+/// The source of the other package that `m` declares under the name of `dep`, or null. `putDep` takes
+/// that one out.
+pub fn replacedAlloc(a: Allocator, m: *const Manifest, dep: *const DepSpec) !?[]u8 {
+    const old = m.findDepConst(dep.name) orelse return null;
+    if (sameSource(old, dep)) return null;
+    return try old.formatSourceDisplayAlloc(a);
+}
+
+/// Says after the change that `replacedAlloc` gave the source `was`.
+pub fn printReplaced(name: []const u8, was: []const u8) void {
+    std.debug.print("qpk: replaced '{s}' (was {s}); to keep both, use {f}\n", .{
+        name, was, process_scope.here(&.{.{ .id = .add, .args = &.{ "<spec>", "--name", "<other-name>" } }}),
+    });
+}
+
+test "error-path: replacedAlloc" {
+    const runs = try @import("qsgate").run(struct {
+        fn body(a: Allocator) !void {
+            var m = try Manifest.parseFromYaml(a, "package:\n  name: app\nlibs:\n  tool:\n    source: path\n    path: ../tool\n");
+            defer m.deinit();
+            var unchanged = try m.findDepConst("tool").?.clone(a);
+            defer unchanged.deinit(a);
+            try std.testing.expect(try replacedAlloc(a, &m, &unchanged) == null);
+            const other: DepSpec = .{ .name = @constCast("tool"), .source = .github, .repo = @constCast("acme/tool") };
+            const was = (try replacedAlloc(a, &m, &other)).?;
+            defer a.free(was);
+            try std.testing.expectEqualStrings("path:../tool", was);
+            const new: DepSpec = .{ .name = @constCast("new") };
+            try std.testing.expect(try replacedAlloc(a, &m, &new) == null);
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
 }
 
 /// Gives `dep` the kind that the project has for this package, which a package without a kind of its

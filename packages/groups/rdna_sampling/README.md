@@ -35,7 +35,7 @@ The hardware parity flow currently covers `gfx1151` only. You need a computer wi
 - Pad the scores of the last row to a multiple of 4 numbers. Otherwise `validateDispatch` returns `UnpaddedLogitsBuffer`.
 - If the model has fewer than 512 tokens, the kernel leaves the rest of the output unchanged. `validateDispatch` returns the number of valid entries.
 - A score that is not a number counts as the lowest score.
-- An *endpoint* is the name of a backend that `qpk` installs for. The endpoint `hip` in [quickpack.yaml](quickpack.yaml) is only a label. It does not mean that this [backend](../../backends/README.md) can run the kernel.
+- An *endpoint* is the name of a backend that `qpk` installs for. The endpoints `hip` and `rdna4` in [quickpack.yaml](quickpack.yaml) are only labels. They do not mean that these [backends](../../backends/README.md) can run the kernel.
 
 ## Test and dependents
 

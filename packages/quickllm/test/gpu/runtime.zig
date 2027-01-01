@@ -1,5 +1,4 @@
 //! Command buffers and graphs (ReplayGraph, barriers, #481/#392 checks).
-//! New tests go in the matching src/gpu_tests/<area>.zig file.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -1066,6 +1065,66 @@ test "gpu: #1244 a wait polls for its bound, then blocks" {
     try std.testing.expect(fast.spin_polls > 0);
     try std.testing.expectEqual(@as(u64, 0), fast.spin_bounded_exits);
     try std.testing.expectEqual(@as(u64, 0), fast.blocked);
+}
+
+test "gpu: qs_encoder_replay_batch applies every patch rule of the backend header" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    const msl =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void qs_patch_probe(constant uint& value [[buffer(0)]], device uint* out [[buffer(1)]])
+        \\{
+        \\    out[0] = value;
+        \\}
+    ;
+    const pso = try ctx.pipelines.getOrCompile(ctx.dev, msl, "qs_patch_probe", .precise);
+    const table = qs.backend.replay_patch_cases;
+    var case_op = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x2315_0001 });
+    defer case_op.deinit();
+    _ = try case_op.dimsAllow(.{ .ONE = 1 }, .{ .one = &.{.ONE} });
+    var words: [64]u32 = undefined;
+    @memcpy(std.mem.asBytes(&words), table.source[0..@sizeOf(@TypeOf(words))]);
+    const patch_op = try case_op.input("patch", .uint32, &.{words.len}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = &words } });
+    const out_op = try case_op.output("out", .uint32, &.{1}, .{ .layout = .packed_no_contract });
+    const patch_buf = patch_op.tensor.mtlBuf().?;
+    const patch_base = patch_op.tensor.byteOffset();
+    const out: *u32 = @ptrCast(@alignCast(out_op.tensor.hostPtr().?));
+    const replay_batch = RawEncVt.unwrap(ctx.dev.vt._raw_enc_vt).encReplayBatch.?;
+    const cmds = [_]qs.backend.ReplayCmd{.{
+        .pso = pso.raw,
+        .binding_start = 0,
+        .binding_count = 2,
+        .barrier_before = 0,
+        .use_threadgroups = 1,
+        .grid = .{ 1, 1, 1 },
+        .tg = .{ 1, 1, 1 },
+        .tgmem_len = 0,
+        .tgmem_idx = 0,
+    }};
+    for (table.cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        const binds = [_]qs.backend.ReplayBind{
+            .{ .mtl_buf = null, .offset_or_len = case.offset, .bytes_pool_off = case.len, .patch_id = case.patch_id, .slot = 0, .kind = 2 },
+            .{ .mtl_buf = out_op.tensor.mtlBuf(), .offset_or_len = out_op.tensor.byteOffset(), .bytes_pool_off = 0, .patch_id = 0, .slot = 1, .kind = 0 },
+        };
+        var patches = [_]qs.backend.ReplayPatchTensor{case.patch(patch_buf)};
+        if (case.want != null and case.buffer_offset != null) patches[0].byte_offset += patch_base;
+        out.* = 0;
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        const got = replay_batch(enc.raw.?, &cmds, 1, &binds, 2, null, 0, &patches, 1, 0);
+        enc.end();
+        const want = case.want orelse {
+            try std.testing.expectError(qs.Error.InvalidShape, got);
+            continue;
+        };
+        try got;
+        _ = try cb.commitAndWait();
+        try out_op.expectEqual(u32, &.{std.mem.readInt(u32, table.source[want..][0..4], .little)});
+    }
+    try case_op.finish();
 }
 
 test "gpu: #484 qs_encoder_replay_batch inline-scalar patching and divisible dispatchThreads promotion" {

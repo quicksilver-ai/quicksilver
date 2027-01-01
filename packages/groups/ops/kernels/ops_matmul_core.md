@@ -73,7 +73,7 @@ Params: derived from `HostParamsType` (`m_dim`, `n_dim`, `k_dim`, 12 bytes, `Ops
 ## Tests
 
 - `packages/groups/ops/test/gpu/matmul.zig`: full BF16 NT/NN, BM=8, small-N, N=1, tiled NN, Q4-G64, and Q2-G64 parity & 0-ULP row-invariance suites.
-- `src/gpu_tests/kernels.zig`: precompiled metallib verification across all generated fusion units and modes.
+- `packages/quickgroup-catalog/test/gpu/kernels.zig`: precompiled metallib verification across all generated fusion units and modes.
 - `packages/groups/ops/test/conformance_tests.zig`: single-owner KGDAG entry presence, and that no standalone matmul file is listed.
 - `packages/groups/ops/src/ops.zig`: `ops: every dispatched kernel literal matches quickgroup-ops or quickgroup-nax entries`.
 

@@ -194,7 +194,7 @@ typedef struct QsOpen {
     QsStr model_type;
     QsStr config_json;
     uint32_t context;
-    uint32_t max_concurrent;
+    uint32_t max_concurrent; /* 0 = auto (as many as memory allows); an engine without auto takes 1 and says so in Info.startup. */
     uint64_t memory_budget; /* bytes; 0 = no budget. An engine that needs more must refuse to open. */
     QsStr settings_json;
     QsStr options_json;
@@ -297,6 +297,7 @@ typedef struct QsRequest {
     const QsThink* think;
     const QsToolGate* tool_gate;
     QsCacheHint cache;
+    /* No effect in the built-in runtime: it serves all requests in the order of arrival. */
     bool background;
     /* A JSON object, or empty. submit refuses text that is not valid, an unknown name and a wrong type. */
     QsStr options_json;
@@ -489,6 +490,8 @@ typedef struct QsModelVtable {
 #define QS_ENGINE_ERR_ALREADY_REGISTERED (-2)
 #define QS_ENGINE_ERR_REGISTRY_FULL     (-3)
 
+/* Copies the engine's table to `out_table`, sets `*out_written` to its size and returns QS_ENGINE_OK. If `cap` is less
+   than sizeof(QsEngine), it returns another value and writes nothing past `cap`; `*out_written` is then not defined. */
 int qs_engine_plugin_init_v2(QsEngine* out_table, uint32_t cap, uint32_t* out_written);
 int qs_engine_register_model(const QsModelVtable* vtable);
 size_t qs_engine_registered_model_count(void);

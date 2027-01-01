@@ -238,9 +238,9 @@ const c_sys = struct {
     extern "c" fn fchmod(fd: c_int, mode: std.c.mode_t) c_int;
     extern "c" fn fchmodat(dirfd: c_int, pathname: [*:0]const u8, mode: std.c.mode_t, flags: c_int) c_int;
     extern "c" fn fchdir(fd: c_int) c_int;
+    extern "c" fn faccessat(dirfd: c_int, pathname: [*:0]const u8, mode: c_int, flags: c_int) c_int;
     extern "c" fn mkdirat(dirfd: c_int, pathname: [*:0]const u8, mode: std.c.mode_t) c_int;
     extern "c" fn renameat(olddirfd: c_int, oldpath: [*:0]const u8, newdirfd: c_int, newpath: [*:0]const u8) c_int;
-    extern "c" fn renamex_np(from: [*:0]const u8, to: [*:0]const u8, flags: c_uint) c_int;
     extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
     extern "c" fn symlinkat(target: [*:0]const u8, newdirfd: c_int, linkpath: [*:0]const u8) c_int;
     extern "c" fn unlinkat(dirfd: c_int, pathname: [*:0]const u8, flags: c_int) c_int;
@@ -251,6 +251,7 @@ const c_sys = struct {
 const darwin_sys = if (builtin.os.tag == .macos) struct {
     extern "c" fn renameatx_np(fromfd: c_int, from: [*:0]const u8, tofd: c_int, to: [*:0]const u8, flags: c_uint) c_int;
     extern "c" fn clonefileat(src_dirfd: c_int, src: [*:0]const u8, dst_dirfd: c_int, dst: [*:0]const u8, flags: c_uint) c_int;
+    const RENAME_SWAP: c_uint = 2;
     const RENAME_EXCL: c_uint = 4;
     const CLONE_NOFOLLOW: c_uint = 1;
 } else struct {};
@@ -260,13 +261,30 @@ const LOCK_EX: c_int = 2;
 const LOCK_NB: c_int = 4;
 const LOCK_UN: c_int = 8;
 const LINUX_RENAME_NOREPLACE: usize = 1;
+const LINUX_RENAME_EXCHANGE: usize = 2;
 const LINUX_FICLONE: usize = 0x40049409;
-const MAX_TREE_DEPTH: usize = 64;
+/// A package may have 64 levels of folders; its digest refuses more. The walks here can start some
+/// folders above a package, at a store entry, a store or a history slot, so they allow more levels.
+const MAX_TREE_DEPTH: usize = 64 + 8;
 
 const AT_REMOVEDIR: c_int = if (builtin.os.tag == .linux) std.os.linux.AT.REMOVEDIR else std.c.AT.REMOVEDIR;
 
 const DARWIN_F_FULLFSYNC: c_int = 51;
 var g_tmp_seq: std.atomic.Value(u64) = .init(1);
+
+/// Tests only: runs before each flush of a file or folder. An error makes that flush fail.
+/// `reaches_drive`: the flush also writes everything that was flushed before it to the drive.
+pub var test_flush_hook: ?*const fn (fd: Fd, reaches_drive: bool) Error!void = null;
+/// Tests only: runs before each rename or exchange.
+pub var test_move_hook: ?*const fn (from_dir: Fd, from: [:0]const u8, to: [:0]const u8) void = null;
+
+fn aboutToFlush(fd: Fd, reaches_drive: bool) Error!void {
+    if (builtin.is_test) if (test_flush_hook) |hook| try hook(fd, reaches_drive);
+}
+
+fn aboutToMove(from_dir: Fd, from: [:0]const u8, to: [:0]const u8) void {
+    if (builtin.is_test) if (test_move_hook) |hook| hook(from_dir, from, to);
+}
 
 const DIR_NOFOLLOW_FLAGS: std.posix.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
 const DIR_FOLLOW_FLAGS: std.posix.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true };
@@ -701,8 +719,9 @@ pub fn iterate(allocator: Allocator, dir_fd: Fd) Error!Iterator {
 extern "c" fn realpath(path: [*:0]const u8, resolved_path: ?[*]u8) ?[*:0]u8;
 
 /// Resolves `path` to its canonical absolute path via POSIX `realpath(3)`.
+/// `error.PathTooLong`: the folder or file can exist, but its full path has more than `std.fs.max_path_bytes`.
 /// Caller owns the returned slice.
-pub fn canonicalPath(allocator: Allocator, path: []const u8) Error![]u8 {
+pub fn canonicalPath(allocator: Allocator, path: []const u8) (Error || error{PathTooLong})![]u8 {
     if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return Error.PathEscape;
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
@@ -712,6 +731,8 @@ pub fn canonicalPath(allocator: Allocator, path: []const u8) Error![]u8 {
             .NOENT => Error.NotFound,
             .NOTDIR => Error.NotDir,
             .ACCES, .PERM => Error.AccessDenied,
+            // RANGE: `getcwd`, for a relative path.
+            .NAMETOOLONG, .RANGE => error.PathTooLong,
             else => Error.Io,
         };
     };
@@ -723,7 +744,8 @@ pub fn canonicalPath(allocator: Allocator, path: []const u8) Error![]u8 {
 pub fn canonicalPathOptional(allocator: Allocator, path: []const u8) Error!?[]u8 {
     return canonicalPath(allocator, path) catch |err| switch (err) {
         Error.NotFound => null,
-        else => return err,
+        error.PathTooLong => Error.Io,
+        else => |e| return e,
     };
 }
 
@@ -1239,6 +1261,7 @@ fn isUnsupportedSyncErr(err: anytype) bool {
 /// Durably syncs a file or directory descriptor (`F_FULLFSYNC` on macOS with `fsync`
 /// fallback on unsupported operations; `fsync` on Linux).
 pub fn syncFd(fd: Fd) Error!SyncMethod {
+    try aboutToFlush(fd, true);
     if (builtin.os.tag == .macos) {
         const frc = c_sys.fcntl(fd, DARWIN_F_FULLFSYNC);
         if (frc == 0) return .fullfsync;
@@ -1853,21 +1876,28 @@ pub fn syncDirZ(path: [:0]const u8) Error!SyncMethod {
 
 /// Atomically renames `old_path` (under `old_dir_fd`) to `new_path` (under `new_dir_fd`).
 pub fn renameAtZ(old_dir_fd: Fd, old_path: [:0]const u8, new_dir_fd: Fd, new_path: [:0]const u8) Error!void {
+    aboutToMove(old_dir_fd, old_path, new_path);
     const rc = c_sys.renameat(old_dir_fd, old_path.ptr, new_dir_fd, new_path.ptr);
     if (rc != 0) return mapErrno(std.posix.errno(rc));
 }
 
-/// Atomically exchanges two filesystem paths (`renamex_np(RENAME_SWAP)` on macOS,
+/// Atomically exchanges two filesystem paths (`renameatx_np(RENAME_SWAP)` on macOS,
 /// `renameat2(RENAME_EXCHANGE)` on Linux).
 pub fn exchangeZ(from: [:0]const u8, to: [:0]const u8) Error!void {
+    return exchangeAtZ(CWD, from, CWD, to);
+}
+
+fn exchangeAtZ(from_dir: Fd, from: [:0]const u8, to_dir: Fd, to: [:0]const u8) Error!void {
+    aboutToMove(from_dir, from, to);
     switch (builtin.os.tag) {
         .macos => {
-            const rc = c_sys.renamex_np(from.ptr, to.ptr, 2);
+            const rc = darwin_sys.renameatx_np(from_dir, from.ptr, to_dir, to.ptr, darwin_sys.RENAME_SWAP);
             if (rc != 0) return mapErrno(std.posix.errno(rc));
         },
         .linux => {
-            const cwd: usize = @bitCast(@as(isize, CWD));
-            const rc = std.os.linux.syscall5(.renameat2, cwd, @intFromPtr(from.ptr), cwd, @intFromPtr(to.ptr), 2);
+            const from_u: usize = @bitCast(@as(isize, from_dir));
+            const to_u: usize = @bitCast(@as(isize, to_dir));
+            const rc = std.os.linux.syscall5(.renameat2, from_u, @intFromPtr(from.ptr), to_u, @intFromPtr(to.ptr), LINUX_RENAME_EXCHANGE);
             const e = std.os.linux.errno(rc);
             if (e != .SUCCESS) return mapErrno(e);
         },
@@ -2036,12 +2066,19 @@ pub fn canonicalPathBestEffort(allocator: Allocator, path: []const u8) Allocator
 
 /// Returns `true` if `path` (following symlinks, as for PATH lookup) is a regular file
 /// with execute permission for the calling process.
-pub fn isExecutableFile(allocator: Allocator, path: []const u8) bool {
-    const path_z = allocator.dupeSentinel(u8, path, 0) catch return false;
+pub fn isExecutableFile(allocator: Allocator, path: []const u8) Allocator.Error!bool {
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
     if (std.c.access(path_z.ptr, std.c.X_OK) != 0) return false;
-    const st = statFollow(allocator, CWD, path) catch return false;
+    const st = statFollow(allocator, CWD, path) catch |err| return if (err == Error.OutOfMemory) error.OutOfMemory else false;
     return st.kind == .file;
+}
+
+/// Fails if this process has no permission to make a new entry in the open folder `dir_fd`, or if its
+/// disk is read-only. Success is no promise: a full disk or a special rule can still stop the write.
+pub fn checkNewEntryAllowed(dir_fd: Fd) Error!void {
+    const rc = c_sys.faccessat(dir_fd, ".", std.c.W_OK | std.c.X_OK, 0);
+    if (rc != 0) return mapErrno(std.posix.errno(rc));
 }
 
 pub const LockMode = enum {
@@ -2169,36 +2206,26 @@ pub fn existsNoFollowAt(allocator: Allocator, dir_fd: Fd, name: []const u8) Erro
     return true;
 }
 
-/// Opens (or creates `0o600`) single-component lock file `name` under `dir_fd` with
-/// `O_NOFOLLOW | O_CLOEXEC` and acquires an advisory `flock(2)`.
+/// Opens (or creates `0o600`) single-component lock file `name` under `dir_fd`, without locking it.
 ///
-/// For `mode == .shared` ONLY, if `O_RDWR | O_CREAT` fails with `Error.ReadOnlyFs` (`EROFS`),
+/// For `mode == .shared` ONLY, if the open for writing fails with `Error.ReadOnlyFs` (`EROFS`),
 /// falls back to `O_RDONLY` without creating the file (returning `null` if the lock file is
 /// absent on the read-only mount). NEVER falls back on `Error.AccessDenied` (`EACCES`):
 /// on `EACCES` another process may still write, so failing closed is required (#1628).
+pub fn openLockFileForModeAt(allocator: Allocator, dir_fd: Fd, name: []const u8, mode: LockMode) Error!?Fd {
+    return openLockFileAt(allocator, dir_fd, name, true) catch |err| {
+        if (mode == .shared and err == Error.ReadOnlyFs) return openLockFileAt(allocator, dir_fd, name, false);
+        return err;
+    };
+}
+
+/// Opens the lock file as `openLockFileForModeAt` does and acquires an advisory `flock(2)`.
 ///
 /// Returns `null` ONLY for `.try_exclusive` when contended, or `.shared` on a read-only mount
 /// when `name` does not exist.
 pub fn openAndLockAt(allocator: Allocator, dir_fd: Fd, name: []const u8, mode: LockMode) Error!?FileLock {
-    if (!isSafePathComponent(name)) return Error.PathEscape;
-    const name_z = try allocator.dupeSentinel(u8, name, 0);
-    defer allocator.free(name_z);
-    const fd = openatRaw(dir_fd, name_z.ptr, .{
-        .ACCMODE = .RDWR,
-        .CREAT = true,
-        .NOFOLLOW = true,
-        .CLOEXEC = true,
-    }, 0o600) catch |err| blk_ro: {
-        if (mode == .shared and err == Error.ReadOnlyFs) {
-            const ro_fd = (try openLockFileAt(allocator, dir_fd, name, false)) orelse return null;
-            break :blk_ro ro_fd;
-        }
-        return err;
-    };
+    const fd = (try openLockFileForModeAt(allocator, dir_fd, name, mode)) orelse return null;
     errdefer _ = std.c.close(fd);
-
-    const st = try fstatFd(fd);
-    if (st.kind != .file) return Error.NotRegular;
 
     const op: c_int = switch (mode) {
         .shared => LOCK_SH,
@@ -2232,6 +2259,7 @@ fn renameNewAtZ(
     new_name: [:0]const u8,
 ) Error!RenameNewOutcome {
     if (!isTreeEntryName(old_name) or !isTreeEntryName(new_name)) return Error.PathEscape;
+    aboutToMove(old_dir_fd, old_name, new_name);
     switch (builtin.os.tag) {
         .macos => {
             const rc = darwin_sys.renameatx_np(old_dir_fd, old_name.ptr, new_dir_fd, new_name.ptr, darwin_sys.RENAME_EXCL);
@@ -2327,6 +2355,9 @@ pub const CloneOptions = struct {
     force_copy_fallback: bool = false,
     /// When true, recreates relative symlinks verbatim via `symlinkat` (still refusing absolute targets).
     preserve_relative_symlinks: bool = false,
+    /// The modes of the copies. `.digest` keeps the digest of an installed package, which may hold
+    /// read-only files and folders.
+    mode_use: TreeModeUse = .copy,
 };
 
 fn copyFileHandleStream(src_fd: Fd, dst_fd: Fd) Error!void {
@@ -2375,12 +2406,12 @@ fn cloneOrCopyFileAt(
     src_mode: u32,
     opts: CloneOptions,
 ) Error!CloneMode {
-    const writable_mode = treeMode(src_mode, false, .copy);
+    const dst_mode = treeMode(src_mode, false, opts.mode_use);
 
     if (!opts.force_copy_fallback and builtin.os.tag == .macos) {
         const rc = darwin_sys.clonefileat(src_dir_fd, name_z.ptr, dst_dir_fd, name_z.ptr, darwin_sys.CLONE_NOFOLLOW);
         if (rc == 0) {
-            const ch_rc = c_sys.fchmodat(dst_dir_fd, name_z.ptr, @intCast(writable_mode), std.c.AT.SYMLINK_NOFOLLOW);
+            const ch_rc = c_sys.fchmodat(dst_dir_fd, name_z.ptr, @intCast(dst_mode), std.c.AT.SYMLINK_NOFOLLOW);
             if (ch_rc != 0) return mapErrno(std.posix.errno(ch_rc));
             return .clonefile;
         }
@@ -2409,7 +2440,7 @@ fn cloneOrCopyFileAt(
         .EXCL = true,
         .NOFOLLOW = true,
         .CLOEXEC = true,
-    }, @intCast(writable_mode));
+    }, @intCast(dst_mode));
     defer _ = std.c.close(dst_fd);
 
     if (!opts.force_copy_fallback and builtin.os.tag == .linux) {
@@ -2418,7 +2449,7 @@ fn cloneOrCopyFileAt(
         const ioctl_rc = std.os.linux.syscall3(.ioctl, dst_u, LINUX_FICLONE, src_u);
         const e = std.os.linux.errno(ioctl_rc);
         if (e == .SUCCESS) {
-            try chmodFd(dst_fd, writable_mode);
+            try chmodFd(dst_fd, dst_mode);
             return .ficlone;
         }
         switch (e) {
@@ -2428,7 +2459,7 @@ fn cloneOrCopyFileAt(
     }
 
     try copyFileHandleStream(src_fd, dst_fd);
-    try chmodFd(dst_fd, writable_mode);
+    try chmodFd(dst_fd, dst_mode);
     return .copy;
 }
 
@@ -2449,15 +2480,15 @@ fn cloneOrCopyTreeRec(
         defer allocator.free(name_z);
         switch (ent.kind) {
             .directory => {
-                const dir_mode = treeMode(ent.stat.mode, true, .copy);
-                const mk_rc = c_sys.mkdirat(dst_dir_fd, name_z.ptr, @intCast(dir_mode));
+                const mk_rc = c_sys.mkdirat(dst_dir_fd, name_z.ptr, 0o700);
                 if (mk_rc != 0) return mapErrno(std.posix.errno(mk_rc));
                 const sub_src = std.posix.openatZ(src_dir_fd, name_z.ptr, DIR_NOFOLLOW_FLAGS, 0) catch |err| return mapPosixOpenErr(err);
                 defer _ = std.c.close(sub_src);
                 const sub_dst = std.posix.openatZ(dst_dir_fd, name_z.ptr, DIR_NOFOLLOW_FLAGS, 0) catch |err| return mapPosixOpenErr(err);
                 defer _ = std.c.close(sub_dst);
-                try chmodFd(sub_dst, dir_mode);
                 try cloneOrCopyTreeRec(allocator, sub_src, sub_dst, opts, depth + 1, used_mode);
+                // Last: a read-only folder takes no new entries.
+                try chmodFd(sub_dst, treeMode(ent.stat.mode, true, opts.mode_use));
             },
             .file => {
                 const m = try cloneOrCopyFileAt(src_dir_fd, dst_dir_fd, name_z, ent.stat.mode, opts);
@@ -2487,7 +2518,7 @@ fn cloneOrCopyTreeRec(
 /// absolute symlinks; by default refuses all symlinks, or recreates relative symlinks verbatim
 /// when `opts.preserve_relative_symlinks` is true (callers verify tree containment separately
 /// via `admitTree`, `checkNoEscapingSymlinksRec`, and digest checks). Destination files and
-/// directories get the mode that `treeMode` gives for `.copy`.
+/// directories get the mode that `treeMode` gives for `opts.mode_use`.
 pub fn cloneOrCopyTreeAt(
     allocator: Allocator,
     src_dir_fd: Fd,
@@ -2593,11 +2624,12 @@ pub fn chmodTreeWritableAt(allocator: Allocator, dir_fd: Fd) Error!void {
 }
 
 fn fsyncLeafFd(fd: Fd) Error!void {
+    try aboutToFlush(fd, false);
     const rc = c_sys.fsync(fd);
     if (rc == 0) return;
     const err = std.posix.errno(rc);
     if (isUnsupportedSyncErr(err)) return;
-    return Error.Io;
+    return mapErrno(err);
 }
 
 fn syncTreeRec(allocator: Allocator, dir_fd: Fd, depth: usize) Error!void {
@@ -2623,22 +2655,50 @@ fn syncTreeRec(allocator: Allocator, dir_fd: Fd, depth: usize) Error!void {
                     .CLOEXEC = true,
                 }, 0) catch |err| return mapPosixOpenErr(err);
                 defer _ = std.c.close(fd);
-                const st = try fstatFd(fd);
-                if (st.kind != .file) return Error.NotRegular;
                 try fsyncLeafFd(fd);
             },
-            .symlink => {},
-            .other => return Error.NotRegular,
+            // The flush of their folder writes them; a pipe or a socket has no data of its own.
+            .symlink, .other => {},
         }
     }
     try fsyncLeafFd(dir_fd);
 }
 
-/// Recursively flushes every regular file and directory below `dir_fd` via `fsync`,
-/// then issues a final durability barrier (`F_FULLFSYNC` on macOS, `fsync` on Linux) on `dir_fd`.
-pub fn syncTreeAt(allocator: Allocator, dir_fd: Fd) Error!void {
-    try syncTreeRec(allocator, dir_fd, 0);
-    _ = try syncFd(dir_fd);
+pub const TreeMove = enum {
+    /// The two names change places.
+    exchange,
+    /// Like `rename(2)`: an empty folder with the new name is replaced.
+    put,
+    /// Only if the new name is free.
+    put_new,
+};
+
+/// The one way to make a new tree reachable: flushes the folder `name` (one name below `src_fd`) with
+/// everything in it, and then moves it to `dst_name` below `dst_fd`, so a power cut after the move cannot
+/// leave empty or missing files. If the flush fails, nothing moves. `.already_exists` comes only from
+/// `.put_new`. The caller flushes the two parent folders after the move.
+pub fn flushAndMoveTreeAt(
+    allocator: Allocator,
+    src_fd: Fd,
+    name: [:0]const u8,
+    dst_fd: Fd,
+    dst_name: [:0]const u8,
+    how: TreeMove,
+) Error!RenameExclOutcome {
+    if (!isTreeEntryName(name) or !isTreeEntryName(dst_name)) return Error.PathEscape;
+    {
+        const tree = std.posix.openatZ(src_fd, name.ptr, DIR_NOFOLLOW_FLAGS, 0) catch |err| return mapPosixOpenErr(err);
+        defer _ = std.c.close(tree);
+        try syncTreeRec(allocator, tree, 0);
+        // On macOS only this reaches the drive, and it covers every `fsync` before it.
+        _ = try syncFd(tree);
+    }
+    switch (how) {
+        .exchange => try exchangeAtZ(src_fd, name, dst_fd, dst_name),
+        .put => try renameAtZ(src_fd, name, dst_fd, dst_name),
+        .put_new => return renameExclusiveAtZ(src_fd, name, dst_fd, dst_name),
+    }
+    return .renamed;
 }
 
 fn openSubdirForRemoval(parent_fd: Fd, name_z: [:0]const u8) Error!Fd {
@@ -2770,10 +2830,29 @@ pub fn removeTreeViaStagingAt(
     staging_fd: Fd,
     expect: RemoveExpect,
 ) Error!bool {
+    const moved = try moveToStagingAt(allocator, parent_fd, name, staging_fd, expect) orelse return false;
+    defer allocator.free(moved);
+    errdefer deleteTreeBestEffortAt(allocator, staging_fd, moved);
+    switch (expect) {
+        .any => _ = try removeTreeAt(allocator, staging_fd, moved),
+        .seen => deleteTreeBestEffortAt(allocator, staging_fd, moved),
+    }
+    return true;
+}
+
+/// The first half of `removeTreeViaStagingAt`: the entry stays whole below `staging_fd`, for a process
+/// that still reads it. Returns its name there, or null where `removeTreeViaStagingAt` returns `false`.
+pub fn moveToStagingAt(
+    allocator: Allocator,
+    parent_fd: Fd,
+    name: []const u8,
+    staging_fd: Fd,
+    expect: RemoveExpect,
+) Error!?[:0]u8 {
     if (!isTreeEntryName(name)) return Error.PathEscape;
     const name_z = try allocator.dupeSentinel(u8, name, 0);
     defer allocator.free(name_z);
-    if (!try matchesRemoveExpect(parent_fd, name_z, expect)) return false;
+    if (!try matchesRemoveExpect(parent_fd, name_z, expect)) return null;
 
     // A directory must be writable itself to change its parent directory.
     switch (expect) {
@@ -2781,22 +2860,18 @@ pub fn removeTreeViaStagingAt(
         .seen => |seen| if (seen) |fd| try chmodFd(fd, 0o700),
     }
     const moved = moveAsideAt(allocator, parent_fd, name_z, staging_fd, "rm-") catch |err| {
-        if (!try matchesRemoveExpect(parent_fd, name_z, expect)) return false;
+        if (!try matchesRemoveExpect(parent_fd, name_z, expect)) return null;
         return err;
     };
-    defer allocator.free(moved);
+    errdefer allocator.free(moved);
     if (!try matchesRemoveExpect(staging_fd, moved, expect)) {
         // Another process replaced the entry between the check and the move: put its entry back. If
         // that fails or there is a third one by now, it stays in staging: somebody may still read it.
         _ = try renameExclusiveAtZ(staging_fd, moved, parent_fd, name_z);
-        return false;
+        allocator.free(moved);
+        return null;
     }
-    errdefer deleteTreeBestEffortAt(allocator, staging_fd, moved);
-    switch (expect) {
-        .any => _ = try removeTreeAt(allocator, staging_fd, moved),
-        .seen => deleteTreeBestEffortAt(allocator, staging_fd, moved),
-    }
-    return true;
+    return moved;
 }
 
 /// Opens or creates directory `path` without following symlinks at the target leaf

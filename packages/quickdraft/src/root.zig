@@ -3,16 +3,16 @@
 //! `quickdraft` — Production Deterministic Speculative Decoding & Tree-Drafting Library
 //! for the Quicksilver Ecosystem (`quicksilver-ai/quicksilver`).
 //!
-//! Pure-Zig, zero-server-bloat, 100% deterministic library with a pinned C ABI v4 (`include/quickdraft.h`):
+//! Pure-Zig, zero-server-bloat, 100% deterministic library with a pinned C ABI v5 (`include/quickdraft.h`):
 //! - `tree`: 512-node `TreeDraft`, topological & preorder flattening, causal attention masks (`u8`/`bool`/bitset/`f32`),
 //!   ancestor path tables, path extraction, and longest-accepted-path + bonus-token resolution
 //! - `verify`: Target-match (`verifyGreedy`) & exact Leviathan/SpecInfer stochastic rejection sampling with `Philox4x32`
-//!   (4x32-10) PRNG, explicit `ProposalKind` (`.point_mass` / `.q_rows`), one shared EOS rule, and batched `B=1..64`
+//!   (4x32-10) PRNG, explicit `ProposalKind` (`.point_mass` / `.q_rows`), one shared EOS rule, and batched
 //!   verification deriving stochastic seeds from `(Handle, round)`
 //! - `planner`: Online EMA `AcceptanceTracker` (keyed by full `Handle`), IRLS `VerifyBudget`, exact-shape `StepCosts`,
 //!   compute-knee guard, `AdaptiveWidthPlan`, `SplashGroupPlanner`, and best-first marginal-EV `allocateSplashTreeBudget`
 //! - `drafters`: `Drafter` interface + `DFlash2Controller`, `MtpController`,
-//!   and heap-owned `BatchDraftPool` (`B=1..64` generation-tagged slot state machine, round tokens, `abort`,
+//!   and heap-owned `BatchDraftPool` (generation-tagged slot state machine, round tokens, `abort`,
 //!   validate-then-mutate pack/unpack/commit, and controller `ext` hooks)
 //! - `lookup`: Single-owner `SuffixIndex` (lossless 4-gram `u128` hash + 8-candidate chain, `STRONG_SUFFIX`,
 //!   committed-only `tailAgreement`, deferred prompt indexing, linked-list `copyAheadTree`) and stateless PLD helpers
@@ -45,7 +45,6 @@ comptime {
 
 pub const Handle = lifecycle.Handle;
 pub const MAX_TREE_NODES = tree.MAX_TREE_NODES;
-pub const MAX_BATCH_SLOTS = verify.MAX_BATCH_SLOTS;
 pub const MAX_POOL_SLOTS = drafters.MAX_POOL_SLOTS;
 
 pub const TreeError = tree.TreeError;
@@ -66,6 +65,7 @@ pub const LazyVerifyOptions = verify.LazyVerifyOptions;
 pub const VerifyResult = verify.VerifyResult;
 pub const BatchVerifySlot = verify.BatchVerifySlot;
 pub const BatchVerifyResult = verify.BatchVerifyResult;
+pub const VerifiedSlot = verify.VerifiedSlot;
 pub const sampleCategorical = verify.sampleCategorical;
 pub const capAcceptedForTokenBudget = verify.capAcceptedForTokenBudget;
 pub const draftRule = verify.draftRule;
@@ -79,6 +79,7 @@ pub const verifyBatchStochasticFullVocab = verify.verifyBatchStochasticFullVocab
 pub const PlannerError = planner.PlannerError;
 pub const AcceptanceTracker = planner.AcceptanceTracker;
 pub const VerifyBudget = planner.VerifyBudget;
+pub const AcceptancePrior = planner.AcceptancePrior;
 pub const StepCosts = planner.StepCosts;
 pub const ComputeKneeConfig = planner.ComputeKneeConfig;
 pub const AdaptiveWidthPlan = planner.AdaptiveWidthPlan;
@@ -122,6 +123,7 @@ pub const MtpStepCandidates = drafters.MtpStepCandidates;
 pub const MtpDraftCallback = drafters.MtpDraftCallback;
 pub const MtpController = drafters.MtpController;
 pub const PackedDraftBatch = drafters.PackedDraftBatch;
+pub const PackedSlot = drafters.PackedSlot;
 pub const SlotKvOp = drafters.SlotKvOp;
 pub const BatchCommitSummary = drafters.BatchCommitSummary;
 pub const BatchDraftPool = drafters.BatchDraftPool;

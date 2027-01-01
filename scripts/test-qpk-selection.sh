@@ -117,15 +117,25 @@ YAML
 parent a '^1.0.0'
 parent b '<1.5.0'
 "$qpk" init diamond
-if "$qpk" install ./a ./b >log 2>&1; then
+"$qpk" add ./a --no-install
+"$qpk" add ./b --no-install
+if "$qpk" install >log 2>&1; then
   echo "ERROR: qpk install resolved unpinned transitive SemVer ranges without qpk lock" >&2
   exit 1
 fi
 grep -q UnboundEdge log
-"$qpk" add ./a --no-install
-"$qpk" add ./b --no-install
 "$qpk" lock
+cp quickpack.lock locked
 "$qpk" install --frozen
+# Named on the command line, the same two packages give the same lock.
+mkdir ../diamond-named
+cp -R a b ../diamond-named
+(
+  cd ../diamond-named
+  "$qpk" init diamond
+  "$qpk" install ./a ./b
+  cmp quickpack.lock ../diamond/locked
+)
 left=$("$qpk" path selected --from a)
 test "$left" = "$("$qpk" path selected --from b)"
 git -C ../upstream show v1.0.0:src/core/file.zig | cmp - "$left/src/core/file.zig"
@@ -594,6 +604,9 @@ for arg in "\$@"; do
     --unshallow) has_unshallow=1 ;;
   esac
 done
+if [ "\$is_clone" -eq 1 ] && [ "\$has_filter" -eq 0 ]; then
+  printf 'plain-clone\n' >> "$tmp/m13-plain-clone.count"
+fi
 if [ "\$is_clone" -eq 1 ] && [ "\$has_filter" -eq 1 ] && [ -f "$tmp/m13-fail-sparse-clone" ]; then
   exit 1
 fi
@@ -668,6 +681,7 @@ m13_reset() {
   : > "$tmp/m13-ls.count"
   : > "$tmp/m13-unshallow.count"
   : > "$tmp/m13-sparse-co-fail.count"
+  : > "$tmp/m13-plain-clone.count"
 }
 
 run_route_cell() {
@@ -680,7 +694,7 @@ run_route_cell() {
   local shape_yaml="" lock_sub=""
   case "$shape" in
     full) ;;
-    subdir-sparse|subdir-nonsparse) shape_yaml="    subdir: sub"; lock_sub="//sub" ;;
+    subdir) shape_yaml="    subdir: sub"; lock_sub="//sub" ;;
     files) shape_yaml="    files: [data.txt]" ;;
     *) echo "unknown shape $shape" >&2; exit 1 ;;
   esac
@@ -724,12 +738,36 @@ ${shape_yaml}
 ${ref_yaml}
 YAML
 
+  # A failed partial clone or checkout ends the install. qpk never downloads the whole commit instead.
+  case "$variant" in
+    sparse-clone-fail|sparse-co-fail)
+      m13_reset
+      if [ "$variant" = "sparse-clone-fail" ]; then
+        touch "$tmp/m13-fail-sparse-clone"
+      else
+        touch "$tmp/m13-fail-sparse-checkout"
+      fi
+      if PATH="$tmp/m13-bin:$PATH" "$qpk" lock > failed.log 2>&1; then
+        echo "route-table [$cell]: qpk lock passed although git failed" >&2
+        cat failed.log >&2
+        exit 1
+      fi
+      if [ "$variant" = "sparse-clone-fail" ]; then
+        grep -Fq "qpk: cannot clone github.com/fixture/m13.git" failed.log || { cat failed.log >&2; exit 1; }
+      else
+        test "$(wc -l < "$tmp/m13-sparse-co-fail.count" | tr -d ' ')" -eq 1
+      fi
+      test ! -s "$tmp/m13-plain-clone.count"
+      cmp lock.before quickpack.lock
+      test "$(cat .quickpack/libs/m13/data.txt)" = v1
+      return
+      ;;
+  esac
+
   # (1) Moved ref: must exit non-zero with RefMoved, leaving quickpack.lock & .quickpack unchanged.
   m13_reset
   touch "$tmp/$arm_flag"
-  [ "$shape" = "subdir-nonsparse" ] && touch "$tmp/m13-fail-sparse-clone"
   [ "$variant" = "unshallow" ] && touch "$tmp/m13-fail-depth1-fetch"
-  [ "$variant" = "sparse-co-fail" ] && touch "$tmp/m13-fail-sparse-checkout"
   if PATH="$tmp/m13-bin:$PATH" "$qpk" lock > moved.log 2>&1; then
     echo "route-table [$cell] moved: qpk lock silently installed moved ref" >&2
     cat moved.log >&2
@@ -741,15 +779,10 @@ YAML
   if [ "$variant" = "unshallow" ]; then
     test "$(wc -l < "$tmp/m13-unshallow.count" | tr -d ' ')" -ge 1
   fi
-  if [ "$variant" = "sparse-co-fail" ]; then
-    test "$(wc -l < "$tmp/m13-sparse-co-fail.count" | tr -d ' ')" -eq 1
-  fi
 
   # (2) Unmoved ref: must exit 0 and lock to the listed peeled commit SHA.
   m13_reset
-  [ "$shape" = "subdir-nonsparse" ] && touch "$tmp/m13-fail-sparse-clone"
   [ "$variant" = "unshallow" ] && touch "$tmp/m13-fail-depth1-fetch"
-  [ "$variant" = "sparse-co-fail" ] && touch "$tmp/m13-fail-sparse-checkout"
   PATH="$tmp/m13-bin:$PATH" "$qpk" lock
   "$qpk" install
   test "$(cat .quickpack/libs/m13/data.txt)" = v1.3
@@ -761,9 +794,7 @@ YAML
   if [ "$variant" = "unshallow" ]; then
     test "$(wc -l < "$tmp/m13-unshallow.count" | tr -d ' ')" -ge 1
   fi
-  if [ "$variant" = "sparse-co-fail" ]; then
-    test "$(wc -l < "$tmp/m13-sparse-co-fail.count" | tr -d ' ')" -eq 1
-  fi
+  [ "$shape" = "full" ] || test ! -s "$tmp/m13-plain-clone.count"
   "$qpk" verify
 }
 
@@ -775,37 +806,33 @@ for ref_kind in ann lw branch; do
 done
 run_route_cell full head head
 
-# 2. subdir sparse: depth1, unshallow, sparse-co-fail (:1204 -> non-sparse) for ann/lw/branch; head + sparse-co-fail head.
-for ref_kind in ann lw branch; do
-  run_route_cell subdir-sparse depth1 "$ref_kind"
-  run_route_cell subdir-sparse unshallow "$ref_kind"
-  run_route_cell subdir-sparse sparse-co-fail "$ref_kind"
+# 2. subdir and files start as a partial clone: depth1 & unshallow (ann, lw, branch); head (no depth-1 fetch).
+for shape in subdir files; do
+  for ref_kind in ann lw branch; do
+    run_route_cell "$shape" depth1 "$ref_kind"
+    run_route_cell "$shape" unshallow "$ref_kind"
+  done
+  run_route_cell "$shape" head head
 done
-run_route_cell subdir-sparse head head
-run_route_cell subdir-sparse sparse-co-fail head
 
-# 3. subdir non-sparse: depth1 & unshallow (ann, lw, branch); head.
-for ref_kind in ann lw branch; do
-  run_route_cell subdir-nonsparse depth1 "$ref_kind"
-  run_route_cell subdir-nonsparse unshallow "$ref_kind"
-done
-run_route_cell subdir-nonsparse head head
-
-# 4. files: single fetch (no unshallow fallback) for ann, lw, branch, head.
-for ref_kind in ann lw branch head; do
-  run_route_cell files single "$ref_kind"
+# 3. Their failures, for every kind of ref.
+for shape in subdir files; do
+  for ref_kind in ann lw branch head; do
+    run_route_cell "$shape" sparse-clone-fail "$ref_kind"
+    run_route_cell "$shape" sparse-co-fail "$ref_kind"
+  done
 done
 
 # 5. Locked replay per shape (closes R16): after locking v1.3.0, moving the tag on the remote
 #    still replays the locked commit with 0 ls-remote calls and passes `qpk verify`.
-for shape in full subdir-sparse subdir-nonsparse files; do
+for shape in full subdir files; do
   proj="$tmp/rt-replay-${shape}"
   mkdir -p "$proj"
   cd "$proj"
   shape_yaml=""
   case "$shape" in
     full) ;;
-    subdir-sparse|subdir-nonsparse) shape_yaml="    subdir: sub" ;;
+    subdir) shape_yaml="    subdir: sub" ;;
     files) shape_yaml="    files: [data.txt]" ;;
   esac
   cat > quickpack.yaml <<YAML
@@ -820,14 +847,12 @@ libs:
 ${shape_yaml}
 YAML
   m13_reset
-  [ "$shape" = "subdir-nonsparse" ] && touch "$tmp/m13-fail-sparse-clone"
   PATH="$tmp/m13-bin:$PATH" "$qpk" lock
   rm -rf .quickpack
   m13_reset
   git -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a v1.3.0 -m "moved after lock" "$m13_moved_sha"
   git -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a sub@1.3.0 -m "moved after lock" "$m13_moved_sha"
   git -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a sub2@1.3.0 -m "moved after lock" "$m13_moved_sha"
-  [ "$shape" = "subdir-nonsparse" ] && touch "$tmp/m13-fail-sparse-clone"
   PATH="$tmp/m13-bin:$PATH" "$qpk" install --frozen
   test "$(wc -l < "$tmp/m13-ls.count" | tr -d ' ')" -eq 0
   test "$(cat .quickpack/libs/m13/data.txt)" = v1.3
@@ -1984,7 +2009,9 @@ if "$qpk" lock >conflict418rev.log 2>&1; then
   exit 1
 fi
 grep -q "DependencyVersionConflict" conflict418rev.log
-grep -q "pin an explicit version" conflict418rev.log
+grep -q "all must agree on one" conflict418rev.log
+# A pin does not overrule the packages that ask.
+if grep -q "pin an explicit version" conflict418rev.log; then exit 1; fi
 
 # nongit-418: path is keyed by base inputs alone (one path = one slot); compatible range shares,
 # incompatible range fails closed (M26).
@@ -2170,6 +2197,8 @@ libs:
     path: $tmp/g3/z_v1
 YAML
 "$qpk" lock
+# The installed copy of the lock confirms its entries after the edit of quickpack.yaml below.
+"$qpk" install --frozen
 cp -Rp . "$tmp/g3-i-full/"
 for dir in "$tmp/g3-i-part" "$tmp/g3-i-full"; do
   cat > "$dir/quickpack.yaml" <<YAML
@@ -2263,6 +2292,7 @@ libs:
     path: $tmp/g3/w_v1
 YAML
 "$qpk" lock
+"$qpk" install --frozen
 cp -Rp . "$tmp/g3-iii-full/"
 for dir in "$tmp/g3-iii-part" "$tmp/g3-iii-full"; do
   cat > "$dir/quickpack.yaml" <<YAML
@@ -2368,6 +2398,7 @@ libs:
     path: $tmp/g3/z_v1
 YAML
 "$qpk" lock
+"$qpk" install --frozen
 cp -Rp . "$tmp/g3-v-full/"
 for dir in "$tmp/g3-v-part" "$tmp/g3-v-full"; do
   cat > "$dir/quickpack.yaml" <<YAML

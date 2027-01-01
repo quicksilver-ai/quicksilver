@@ -76,6 +76,7 @@ pub const writeTarget = probe.writeTarget;
 pub const userOverlayPath = probe.userOverlayPath;
 pub const readCompleteProfileFile = probe.readCompleteProfileFile;
 pub const ProbeOptions = probe.ProbeOptions;
+pub const OverlaySources = probe.OverlaySources;
 pub const CatalogEntry = probe.CatalogEntry;
 pub const CATALOG = &probe.CATALOG;
 pub const ProbedGpu = probe.ProbedGpu;

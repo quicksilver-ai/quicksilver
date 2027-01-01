@@ -11,6 +11,7 @@
 //! - `ledger`: authoritative host KV/recurrent validity ledger (`Ledger`) owning sequence handles,
 //!   committed lengths, token histories, recurrent checkpoints, ref-counted physical pages,
 //!   copy-on-write plans, and pinned execution leases.
+//! - `state_handles`: one table that counts who still keeps a copy of recurrent state (`StateHandles`).
 //! - `recurrent_slot`: per-lane double-buffered recurrent state owner (`RecurrentStateSlot`) for
 //!   speculative decode accept / reject / partial-accept recompute.
 //! - `turn_snapshot`: owner of the one kept conversation of an engine with recurrent state
@@ -19,6 +20,7 @@
 pub const restore_point = @import("restore_point.zig");
 pub const radix_cache = @import("radix_cache.zig");
 pub const ledger = @import("ledger.zig");
+pub const state_handles = @import("state_handles.zig");
 pub const recurrent_slot = @import("recurrent_slot.zig");
 pub const turn_snapshot = @import("turn_snapshot.zig");
 
@@ -54,6 +56,8 @@ pub const RewindResult = ledger.RewindResult;
 pub const EndResult = ledger.EndResult;
 pub const Error = ledger.Error;
 
+pub const StateHandles = state_handles.StateHandles;
+
 pub const RecurrentStateSlot = recurrent_slot.RecurrentStateSlot;
 pub const StateBuffer = recurrent_slot.StateBuffer;
 pub const CopyCallback = recurrent_slot.CopyCallback;
@@ -67,6 +71,7 @@ comptime {
     _ = restore_point;
     _ = radix_cache;
     _ = ledger;
+    _ = state_handles;
     _ = recurrent_slot;
     _ = turn_snapshot;
 }

@@ -381,6 +381,8 @@ pub const RequestRecord = struct {
     t_end_ns: i128,
     stats: CapturedStats,
     peak_bytes: ?u64,
+    running: u32 = 0,
+    waiting: u32 = 0,
     timing: ?RequestTiming = null,
 };
 
@@ -453,6 +455,7 @@ pub fn formatRequestLine(w: *std.Io.Writer, rec: RequestRecord) !void {
     try writeOptFloat2(w, cols.hit_pct);
     try w.writeAll(" peak_bytes=");
     try writeOptU64(w, cols.peak_bytes);
+    try w.print(" running={d} waiting={d}", .{ rec.running, rec.waiting });
     if (rec.timing) |tm| {
         const engine_ttft_ms: ?f64 = if (rec.completion_tokens == 0) null else tm.engine_ttft_ms;
         try w.print(
@@ -474,7 +477,10 @@ pub fn findSiblingExeAlloc(
     if (argv0) |exe| {
         if (std.fs.path.dirname(exe)) |dir| {
             const sibling = try std.fs.path.join(allocator, &.{ dir, exe_name });
-            if (fsopen.isExecutableFile(allocator, sibling)) return sibling;
+            {
+                errdefer allocator.free(sibling);
+                if (try fsopen.isExecutableFile(allocator, sibling)) return sibling;
+            }
             allocator.free(sibling);
             // If argv0 is a symlink (e.g. Homebrew or solo symlink), also probe next to its real target.
             // Only canonicalize when argv0 contains a path separator (dirname != null); a bare name
@@ -487,7 +493,10 @@ pub fn findSiblingExeAlloc(
                 defer allocator.free(real_exe);
                 if (std.fs.path.dirname(real_exe)) |real_dir| {
                     const real_sibling = try std.fs.path.join(allocator, &.{ real_dir, exe_name });
-                    if (fsopen.isExecutableFile(allocator, real_sibling)) return real_sibling;
+                    {
+                        errdefer allocator.free(real_sibling);
+                        if (try fsopen.isExecutableFile(allocator, real_sibling)) return real_sibling;
+                    }
                     allocator.free(real_sibling);
                 }
             }
@@ -505,6 +514,8 @@ pub const StartupInfo = struct {
     model_dir: []const u8,
     context_window: u32,
     max_concurrent: u32,
+    max_concurrent_auto_requested: bool = false,
+    max_connections: u32 = 0,
     caps: qe.Caps,
     load_s: f64,
     footprint_bytes: ?u64,
@@ -562,8 +573,8 @@ pub fn formatStartupReport(w: *std.Io.Writer, info: StartupInfo) !void {
         .{ engine_tok, sha, info.abi_version, name_tok, ver_tok },
     );
     try w.print(
-        "qsrv: start model={s} context={d} max_concurrent={d} caps=",
-        .{ model_tok, info.context_window, info.max_concurrent },
+        "qsrv: start model={s} context={d} max_concurrent={d} max_connections={d} caps=",
+        .{ model_tok, info.context_window, info.max_concurrent, info.max_connections },
     );
     try writeCapsList(w, info.caps);
     try w.writeByte('\n');
@@ -588,6 +599,10 @@ pub fn formatStartupReport(w: *std.Io.Writer, info: StartupInfo) !void {
             try w.writeByte(if (c < ' ' or c == 0x7f) ' ' else c);
         }
         try w.writeByte('\n');
+    }
+
+    if (info.max_concurrent_auto_requested and info.max_concurrent == 1) {
+        try w.writeAll("qsrv: start note=max_concurrent=0 (auto): the engine runs 1\n");
     }
 }
 
@@ -718,6 +733,9 @@ pub const LogQueue = struct {
     }
 };
 
+/// Default minimum interval between logged refusal lines (`429` / `503`).
+pub const DEFAULT_REFUSAL_LOG_INTERVAL_NS: i128 = 10 * std.time.ns_per_s;
+
 /// Thread-safe, single-write diagnostic line sink (defaults to `STDERR_FILENO`).
 pub const LogSink = struct {
     mu: std.Io.Mutex = .init,
@@ -725,6 +743,10 @@ pub const LogSink = struct {
     write_fn: *const fn (ctx: ?*anyopaque, bytes: []const u8) void = defaultStderrWrite,
     /// Set by `LogQueue.start`. Without a queue, a line is written by the thread that logs it.
     queue: ?*LogQueue = null,
+    refusal_interval_ns: i128 = DEFAULT_REFUSAL_LOG_INTERVAL_NS,
+    refusal_mu: std.Io.Mutex = .init,
+    last_refusal_log_ns: ?i128 = null,
+    suppressed_refusals: u64 = 0,
 
     pub fn stderr() LogSink {
         return .{};
@@ -770,6 +792,45 @@ pub const LogSink = struct {
             w.buffered()
         else |_|
             finishTruncated(&buf, w.buffered().len);
+        self.writeAllLocked(io, bytes);
+    }
+
+    /// Emit a rate-limited diagnostic line when a request is refused (`429` or `503`).
+    /// At most one line is emitted per `refusal_interval_ns`; suppressed refusals are counted
+    /// and reported on the next emitted line. `host.status()` is queried only when a line is
+    /// actually emitted, so suppressed floods do not call into the engine.
+    pub fn writeRefusal(self: *LogSink, io: std.Io, now_ns: i128, status_code: u16, code: []const u8, host: anytype) void {
+        self.refusal_mu.lockUncancelable(io);
+        if (self.last_refusal_log_ns) |last| {
+            if (now_ns >= last and now_ns - last < self.refusal_interval_ns) {
+                self.suppressed_refusals += 1;
+                self.refusal_mu.unlock(io);
+                return;
+            }
+        }
+        const suppressed = self.suppressed_refusals;
+        self.suppressed_refusals = 0;
+        self.last_refusal_log_ns = now_ns;
+        self.refusal_mu.unlock(io);
+
+        const st: qe.Status = host.status();
+        var buf: [512]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        const ok = blk: {
+            if (suppressed > 0) {
+                w.print(
+                    "qsrv: refused status={d} code={s} running={d} waiting={d} suppressed={d}\n",
+                    .{ status_code, code, st.running, st.waiting, suppressed },
+                ) catch break :blk false;
+            } else {
+                w.print(
+                    "qsrv: refused status={d} code={s} running={d} waiting={d}\n",
+                    .{ status_code, code, st.running, st.waiting },
+                ) catch break :blk false;
+            }
+            break :blk true;
+        };
+        const bytes = if (ok) w.buffered() else finishTruncated(&buf, w.buffered().len);
         self.writeAllLocked(io, bytes);
     }
 

@@ -9,6 +9,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 const declaration = @import("declaration.zig");
+const home_env = @import("home_env.zig");
 const program = @import("program.zig");
 
 const Allocator = std.mem.Allocator;
@@ -95,6 +96,7 @@ pub const Purpose = enum {
     build_dep_argv,
     zig_build_runtime,
     zig_version,
+    xcode_select,
     runner_script,
     runner_argv,
 };
@@ -384,6 +386,16 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
         .stdout_mode = .{ .bytes = 256 },
         .deadline_ms = 10_000,
     },
+    // Prints the folder of the chosen Xcode. It exits with an error if there is none.
+    .xcode_select = .{
+        .tool = "/usr/bin/xcode-select",
+        .kind = .work,
+        .env_policy = .minimal,
+        .uses_hf_secret = false,
+        .return_nonzero_status = true,
+        .stdout_mode = .{ .bytes = 4096 },
+        .deadline_ms = 10_000,
+    },
     // The rows that take a caller-built env map (`Args.script_env`), because `qpk run` / `qpk build`
     // pass the user's environment plus qpk's exports. `runner.zig` is the sole caller.
     .runner_script = .{
@@ -532,9 +544,17 @@ pub const Args = struct {
     git_dir: ?[]const u8 = null,
     /// Git subcommand arguments (`git_untrusted_fetch`, `git_untrusted_meta`, `git_publish`, `git_publish_remote`).
     git_args: []const []const u8 = &.{},
+    /// Object ids that `fetch --stdin` gets (`git_untrusted_fetch`). No other text reaches the
+    /// stdin of git in a repository of a stranger.
+    fetch_ids: []const []const u8 = &.{},
+    /// Git must not download content that the repository lacks (`git_untrusted_fetch`;
+    /// `git_untrusted_meta` never may).
+    no_download: bool = false,
+    /// The address for the line about a long download (`git_untrusted_fetch`).
+    git_address: ?[]const u8 = null,
     /// Subcommand arguments for `gh_release`, `tar_create`, and `openssl_sign`.
     tool_args: []const []const u8 = &.{},
-    /// Optional stdin payload (`git_publish` for `mktag` / `update-ref --stdin`).
+    /// Optional stdin payload (`git_publish` for `mktag` / `update-ref --stdin`). With it, `registry_api` sends a POST.
     stdin_data: ?[]const u8 = null,
     /// Optional stdout byte cap override (must not exceed the row's `SPEC_TABLE` cap).
     stdout_cap_override: ?usize = null,
@@ -746,17 +766,11 @@ fn resolveCeilingDirAlloc(allocator: Allocator, raw: []const u8) Error![]u8 {
 /// `ZIG_LOCAL_PKG_DIR` is absolute (#1548), while accepting a path relative to the build root.
 pub fn resolveRelativeBuildPathAlloc(
     allocator: Allocator,
-    io: std.Io,
     cwd: Cwd,
     base_dir: []const u8,
     leaf: []const u8,
 ) Error![]u8 {
-    const proc_cwd = std.process.currentPathAlloc(io, allocator) catch |err| switch (err) {
-        error.OutOfMemory => return Error.OutOfMemory,
-        else => return Error.IoFailed,
-    };
-    defer allocator.free(proc_cwd);
-    const proc_canon = (try fsopen.canonicalPathBestEffort(allocator, proc_cwd)) orelse try allocator.dupe(u8, proc_cwd);
+    const proc_canon = home_env.currentFolder(allocator) catch |err| return if (err == error.OutOfMemory) Error.OutOfMemory else Error.IoFailed;
     defer allocator.free(proc_canon);
 
     const cwd_abs: []u8 = switch (cwd) {
@@ -819,6 +833,181 @@ fn appendParentGitConfig(
     }
 }
 
+/// Every value of the user's shell that reaches a build. The environment of the build is made from it,
+/// so a value that is not in here does not reach a build.
+pub const BuildShell = struct {
+    path: []const u8,
+    vars: [VARS.len]?[]const u8,
+    git: std.ArrayListUnmanaged(ExtraEnvPair) = .empty,
+
+    /// The receipt keeps these values as they are, and `qpk verify` prints them. Never add a variable that
+    /// can hold a password.
+    pub const VARS = [_][:0]const u8{ "GIT_ALLOW_PROTOCOL", "DEVELOPER_DIR" };
+
+    pub fn read(a: Allocator, lookup: EnvLookup) Error!BuildShell {
+        // `main.zig` always gives a PATH. The fallback is for unit tests.
+        var out: BuildShell = .{ .path = lookup.get("PATH") orelse "/usr/bin:/bin", .vars = undefined };
+        errdefer out.deinit(a);
+        for (VARS, &out.vars) |name, *value| value.* = lookup.get(name);
+        // An empty GIT_ALLOW_PROTOCOL allows no protocol. An empty DEVELOPER_DIR says nothing.
+        if (out.vars[1]) |dir| if (dir.len == 0) {
+            out.vars[1] = null;
+        };
+        try appendParentGitConfig(a, lookup, &out.git);
+        return out;
+    }
+
+    pub fn deinit(self: *BuildShell, a: Allocator) void {
+        self.git.deinit(a);
+    }
+};
+
+/// A git setting without its credentials. Only this form goes into a build key, a receipt or a message.
+pub const CleanGitSetting = struct {
+    name: []u8,
+    /// Null if the value itself is a credential.
+    value: ?[]u8,
+
+    pub fn deinit(self: CleanGitSetting, a: Allocator) void {
+        a.free(self.name);
+        if (self.value) |v| a.free(v);
+    }
+};
+
+pub fn cleanGitSettingAlloc(a: Allocator, setting: ExtraEnvPair) Allocator.Error!CleanGitSetting {
+    // Git ignores the case of the first and the last part of a name. The part between them can be a URL.
+    const last = lastPartOf(setting.key);
+    const first = setting.key[0 .. std.mem.indexOfScalar(u8, setting.key, '.') orelse 0];
+    const between = setting.key[first.len .. setting.key.len - last.len];
+    const url = try withoutCredentialsAlloc(a, std.mem.trimEnd(u8, between, "."), false);
+    defer a.free(url);
+    const name = try std.mem.concat(a, u8, &.{ first, url, if (between.len > 0) "." else "", last });
+    errdefer a.free(name);
+    _ = std.ascii.lowerString(name[0..first.len], first);
+    _ = std.ascii.lowerString(name[name.len - last.len ..], last);
+    if (isCredentialSetting(setting.key)) return .{ .name = name, .value = null };
+    return .{ .name = name, .value = try withoutCredentialsAlloc(a, setting.value, std.ascii.eqlIgnoreCase(last, "proxy")) };
+}
+
+fn lastPartOf(name: []const u8) []const u8 {
+    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return name;
+    return name[dot + 1 ..];
+}
+
+fn isCredentialSetting(name: []const u8) bool {
+    const first = name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
+    if (std.ascii.eqlIgnoreCase(first, "credential")) return true;
+    const last = lastPartOf(name);
+    for ([_][]const u8{ "extraHeader", "smtpPass", "pass" }) |secret| {
+        if (std.ascii.eqlIgnoreCase(last, secret)) return true;
+    }
+    return false;
+}
+
+/// Copies `text` without the user, the password and the part after `?` or `#` of each URL in it. A proxy may
+/// have no `scheme://`: with `bare_host`, each word counts as a URL.
+fn withoutCredentialsAlloc(a: Allocator, text: []const u8, bare_host: bool) Allocator.Error![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(a);
+    var words = std.mem.splitAny(u8, text, " \t\r\n");
+    while (words.next()) |word| {
+        if (words.index) |next| {
+            try appendWithoutCredentials(a, &out, word, bare_host);
+            try out.append(a, text[next - 1]);
+        } else try appendWithoutCredentials(a, &out, word, bare_host);
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn appendWithoutCredentials(a: Allocator, out: *std.ArrayListUnmanaged(u8), word: []const u8, bare_host: bool) Allocator.Error!void {
+    const has_scheme = std.mem.indexOf(u8, word, "://") != null;
+    if (!has_scheme and !bare_host) return out.appendSlice(a, word);
+    // Users and passwords may hold any character here, so they go first.
+    var rest = word;
+    var at_host = !has_scheme;
+    while (true) {
+        if (!at_host) {
+            const scheme = std.mem.indexOf(u8, rest, "://") orelse break;
+            const before = rest[0 .. scheme + 3];
+            if (std.mem.indexOfAny(u8, before, "?#")) |cut| return out.appendSlice(a, before[0..cut]);
+            try out.appendSlice(a, before);
+            rest = rest[scheme + 3 ..];
+        }
+        at_host = false;
+        const end = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
+        if (std.mem.lastIndexOfScalar(u8, rest[0..end], '@')) |at| rest = rest[at + 1 ..];
+    }
+    try out.appendSlice(a, rest[0 .. std.mem.indexOfAny(u8, rest, "?#") orelse rest.len]);
+}
+
+test "error-path: BuildShell.read" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator) !void {
+            var map: std.StringHashMapUnmanaged([]const u8) = .empty;
+            defer map.deinit(a);
+            for ([_][2][]const u8{
+                .{ "PATH", "/opt/bin" },          .{ "DEVELOPER_DIR", "/Xcode" },
+                .{ "GIT_ALLOW_PROTOCOL", "" },    .{ "GIT_CONFIG_COUNT", "1" },
+                .{ "GIT_CONFIG_KEY_0", "a.b" },   .{ "GIT_CONFIG_VALUE_0", "c" },
+                .{ "ZIG_LOCAL_CACHE_DIR", "/z" }, .{ "HOME", "/home/me" },
+            }) |kv| try map.put(a, kv[0], kv[1]);
+            var shell = try BuildShell.read(a, .fromMap(&map));
+            defer shell.deinit(a);
+            try std.testing.expectEqualStrings("/opt/bin", shell.path);
+            try std.testing.expectEqualStrings("", shell.vars[0].?);
+            try std.testing.expectEqualStrings("/Xcode", shell.vars[1].?);
+            try std.testing.expectEqual(@as(usize, 1), shell.git.items.len);
+            try std.testing.expectEqualStrings("a.b", shell.git.items[0].key);
+            try std.testing.expectEqualStrings("c", shell.git.items[0].value);
+
+            try map.put(a, "DEVELOPER_DIR", "");
+            var none = try BuildShell.read(a, .fromMap(&map));
+            defer none.deinit(a);
+            try std.testing.expect(none.vars[1] == null);
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: cleanGitSettingAlloc, withoutCredentialsAlloc, appendWithoutCredentials" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator) !void {
+            for ([_]struct { key: []const u8, value: []const u8, name: []const u8, clean: ?[]const u8 }{
+                .{ .key = "url.https://me:SECRET@host/.insteadOf", .value = "https://github.com/", .name = "url.https://host/.insteadof", .clean = "https://github.com/" },
+                .{ .key = "url.https://me:SECRET@.insteadOf", .value = "https://", .name = "url.https://.insteadof", .clean = "https://" },
+                .{ .key = "url.https://host/?private_token=SECRET.insteadOf", .value = "https://github.com/#SECRET", .name = "url.https://host/.insteadof", .clean = "https://github.com/" },
+                .{ .key = "URL.https://Host/.insteadOf", .value = "https://SECRET@github.com/a@b", .name = "url.https://Host/.insteadof", .clean = "https://github.com/a@b" },
+                .{ .key = "http.proxy", .value = "http://me:SE@CRET@proxy:3128", .name = "http.proxy", .clean = "http://proxy:3128" },
+                .{ .key = "HTTP.Proxy", .value = "me:SECRET@proxy:3128", .name = "http.proxy", .clean = "proxy:3128" },
+                .{ .key = "remote.origin.url", .value = "https://me:SECRET@host/x?token=SECRET&redirect=https://SECRET@two", .name = "remote.origin.url", .clean = "https://host/x" },
+                .{ .key = "http.extraHeader", .value = "Authorization: SECRET", .name = "http.extraheader", .clean = null },
+                .{ .key = "http.https://me:SECRET@host/.extraheader", .value = "Authorization: SECRET", .name = "http.https://host/.extraheader", .clean = null },
+                .{ .key = "Credential.https://host.helper", .value = "!echo SECRET", .name = "credential.https://host.helper", .clean = null },
+                .{ .key = "url.file:///tmp/a@b.insteadOf", .value = "git@github.com:org/", .name = "url.file:///tmp/a@b.insteadof", .clean = "git@github.com:org/" },
+                .{ .key = "alias.x", .value = "!f() { a?b; }", .name = "alias.x", .clean = "!f() { a?b; }" },
+                .{ .key = "core.autocrlf", .value = "false", .name = "core.autocrlf", .clean = "false" },
+            }) |row| {
+                const got = try cleanGitSettingAlloc(a, .{ .key = row.key, .value = row.value });
+                defer got.deinit(a);
+                try std.testing.expectEqualStrings(row.name, got.name);
+                if (row.clean) |want| {
+                    try std.testing.expectEqualStrings(want, got.value orelse return error.ValueDropped);
+                } else try std.testing.expect(got.value == null);
+            }
+            const two = try withoutCredentialsAlloc(a, "https://me:SECRET@one http://SECRET@two/x", false);
+            defer a.free(two);
+            try std.testing.expectEqualStrings("https://one http://two/x", two);
+            var out: std.ArrayListUnmanaged(u8) = .empty;
+            defer out.deinit(a);
+            try appendWithoutCredentials(a, &out, "me:SECRET@proxy", true);
+            try std.testing.expectEqualStrings("proxy", out.items);
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
+}
+
 fn writeGitConfigEntries(env: *std.process.Environ.Map, entries: []const ExtraEnvPair) Error!void {
     if (entries.len == 0) return;
     var cbuf: [32]u8 = undefined;
@@ -838,9 +1027,77 @@ fn isReservedGitConfigEnvKey(key: []const u8) bool {
     return std.mem.startsWith(u8, key, "GIT_CONFIG_");
 }
 
+/// The environment of a build. Every value of the user's shell comes from `BuildShell`, which the build
+/// key covers. The rest is from qpk itself or from the adapter, which the key covers too.
+fn buildEnv(allocator: Allocator, args: Args) Error!std.process.Environ.Map {
+    var env = std.process.Environ.Map.init(allocator);
+    errdefer env.deinit();
+    var user = try BuildShell.read(allocator, args.env_lookup);
+    defer user.deinit(allocator);
+    try env.put("PATH", user.path);
+    for (BuildShell.VARS, user.vars) |name, value| if (value) |v| try env.put(name, v);
+
+    // The user's GIT_CONFIG_* entries come first, any GIT_CONFIG_* key from extra_env
+    // (recipe/overlay) is refused, and qpk's 4 hardening keys come LAST.
+    for (args.extra_env) |pair| {
+        if (std.mem.eql(u8, pair.key, declaration.HF_TOKEN_VAR)) continue;
+        if (std.mem.eql(u8, pair.key, "GIT_CEILING_DIRECTORIES")) continue;
+        if (isReservedGitConfigEnvKey(pair.key)) {
+            std.debug.print("qpk: build environment refuses reserved git config key '{s}'\n", .{pair.key});
+            return Error.ReservedEnvKey;
+        }
+        try env.put(pair.key, pair.value);
+    }
+
+    try user.git.appendSlice(allocator, &GIT_HARDENING_KV);
+    try writeGitConfigEntries(&env, user.git.items);
+    try env.put("GIT_TERMINAL_PROMPT", "0");
+
+    if (args.ceiling_dir) |cdir| {
+        const resolved = try resolveCeilingDirAlloc(allocator, cdir);
+        defer allocator.free(resolved);
+        try env.put("GIT_CEILING_DIRECTORIES", resolved);
+    }
+    if (args.build_home) |h| {
+        try env.put("HOME", h);
+        try env.put("TMPDIR", h);
+        const local_cache = try std.fmt.allocPrint(allocator, "{s}/zig-local-cache", .{h});
+        defer allocator.free(local_cache);
+        try env.put("ZIG_LOCAL_CACHE_DIR", local_cache);
+        const local_pkg = try resolveRelativeBuildPathAlloc(allocator, args.cwd, h, "zig-local-pkg");
+        defer allocator.free(local_pkg);
+        try env.put("ZIG_LOCAL_PKG_DIR", local_pkg);
+    }
+    if (args.zig_global_cache_dir) |zcache| {
+        try env.put("ZIG_GLOBAL_CACHE_DIR", zcache);
+    }
+    return env;
+}
+
+test "error-path: buildEnv" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator) !void {
+            var map: std.StringHashMapUnmanaged([]const u8) = .empty;
+            defer map.deinit(a);
+            for ([_][2][]const u8{ .{ "PATH", "/opt/bin" }, .{ "HOME", "/home/me" }, .{ "CC", "evil" } }) |kv| try map.put(a, kv[0], kv[1]);
+            var env = try buildEnv(a, .{
+                .env_lookup = .fromMap(&map),
+                .build_home = "/scratch",
+                .extra_env = &.{.{ .key = "MODE", .value = "fast" }},
+            });
+            defer env.deinit();
+            try std.testing.expectEqualStrings("/opt/bin", env.get("PATH").?);
+            try std.testing.expectEqualStrings("/scratch", env.get("HOME").?);
+            try std.testing.expectEqualStrings("fast", env.get("MODE").?);
+            try std.testing.expect(env.get("CC") == null);
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
+}
+
 fn buildChildEnv(
     allocator: Allocator,
-    io: std.Io,
     spec: PurposeSpec,
     args: Args,
 ) Error!std.process.Environ.Map {
@@ -851,6 +1108,7 @@ fn buildChildEnv(
         const senv = args.script_env orelse return Error.IoFailed;
         return try senv.clone(allocator);
     }
+    if (spec.env_policy == .build) return buildEnv(allocator, args);
 
     var env = std.process.Environ.Map.init(allocator);
     errdefer env.deinit();
@@ -876,6 +1134,9 @@ fn buildChildEnv(
             try env.put("GIT_TERMINAL_PROMPT", "0");
             try env.put("GIT_HTTP_LOW_SPEED_LIMIT", if (spec.stall_ms != null) GIT_FIRST_LOW_SPEED else GIT_LOW_SPEED);
             try env.put("GIT_HTTP_LOW_SPEED_TIME", if (builtin.is_test) args.test_low_speed_time orelse "60" else "60");
+            // In a partial clone every git command downloads the content that it lacks. Git before
+            // 2.45 does not know this variable; there only the tests that count bytes guard it.
+            if (spec.stall_ms == null or args.no_download) try env.put("GIT_NO_LAZY_FETCH", "1");
             if (args.ceiling_dir) |cdir| {
                 const resolved = try resolveCeilingDirAlloc(allocator, cdir);
                 defer allocator.free(resolved);
@@ -930,57 +1191,7 @@ fn buildChildEnv(
             try copyAllowlistedKeys(&env, args.env_lookup, &MINIMAL_ALLOW_KEYS);
             try copyAllowlistedKeys(&env, args.env_lookup, &.{ "SSH_AUTH_SOCK", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE", "DISPLAY" });
         },
-        .build => {
-            // Unreachable fallback in production (`main.zig` always binds `path_override = env_cfg.get(.path)`).
-            const path_val = args.env_lookup.get("PATH") orelse "/usr/bin:/bin";
-            try env.put("PATH", path_val);
-            if (args.env_lookup.get("GIT_ALLOW_PROTOCOL")) |proto| {
-                try env.put("GIT_ALLOW_PROTOCOL", proto);
-            }
-            if (args.env_lookup.get("DEVELOPER_DIR")) |dev_dir| {
-                if (dev_dir.len > 0) try env.put("DEVELOPER_DIR", dev_dir);
-            }
-
-            // Collect allowlisted parent GIT_CONFIG_* entries first, refuse any GIT_CONFIG_*
-            // key from extra_env (recipe/overlay), and append qpk's 4 hardening keys LAST.
-            var git_cfg: std.ArrayListUnmanaged(ExtraEnvPair) = .empty;
-            defer git_cfg.deinit(allocator);
-            try appendParentGitConfig(allocator, args.env_lookup, &git_cfg);
-
-            for (args.extra_env) |pair| {
-                if (std.mem.eql(u8, pair.key, declaration.HF_TOKEN_VAR)) continue;
-                if (std.mem.eql(u8, pair.key, "GIT_CEILING_DIRECTORIES")) continue;
-                if (isReservedGitConfigEnvKey(pair.key)) {
-                    std.debug.print("qpk: build environment refuses reserved git config key '{s}'\n", .{pair.key});
-                    return Error.ReservedEnvKey;
-                }
-                try env.put(pair.key, pair.value);
-            }
-
-            try git_cfg.appendSlice(allocator, &GIT_HARDENING_KV);
-            try writeGitConfigEntries(&env, git_cfg.items);
-            try env.put("GIT_TERMINAL_PROMPT", "0");
-
-            if (args.ceiling_dir) |cdir| {
-                const resolved = try resolveCeilingDirAlloc(allocator, cdir);
-                defer allocator.free(resolved);
-                try env.put("GIT_CEILING_DIRECTORIES", resolved);
-            }
-            if (args.build_home) |h| {
-                try env.put("HOME", h);
-                try env.put("TMPDIR", h);
-                const local_cache = try std.fmt.allocPrint(allocator, "{s}/zig-local-cache", .{h});
-                defer allocator.free(local_cache);
-                try env.put("ZIG_LOCAL_CACHE_DIR", local_cache);
-                const local_pkg = try resolveRelativeBuildPathAlloc(allocator, io, args.cwd, h, "zig-local-pkg");
-                defer allocator.free(local_pkg);
-                try env.put("ZIG_LOCAL_PKG_DIR", local_pkg);
-            }
-            if (args.zig_global_cache_dir) |zcache| {
-                try env.put("ZIG_GLOBAL_CACHE_DIR", zcache);
-            }
-        },
-        .script => unreachable,
+        .build, .script => unreachable,
     }
 
     // Ensure PATH always exists when not explicitly stripped to empty in tests
@@ -996,7 +1207,7 @@ fn buildChildEnv(
 /// allowlisted/test PATH rather than mutating or consulting the ambient process PATH.
 fn resolveExecutableAlloc(allocator: Allocator, tool: []const u8, path_env: []const u8) Error![]u8 {
     if (std.mem.indexOfScalar(u8, tool, '/') != null) {
-        if (!fsopen.isExecutableFile(allocator, tool)) return Error.ToolNotFound;
+        if (!try fsopen.isExecutableFile(allocator, tool)) return Error.ToolNotFound;
         return try allocator.dupe(u8, tool);
     }
     var it = std.mem.splitScalar(u8, path_env, ':');
@@ -1004,7 +1215,7 @@ fn resolveExecutableAlloc(allocator: Allocator, tool: []const u8, path_env: []co
         if (dir.len == 0) continue;
         const candidate = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, tool });
         defer allocator.free(candidate);
-        if (fsopen.isExecutableFile(allocator, candidate)) {
+        if (try fsopen.isExecutableFile(allocator, candidate)) {
             return try allocator.dupe(u8, candidate);
         }
     }
@@ -1030,7 +1241,7 @@ pub fn isToolAvailable(allocator: Allocator, purpose: Purpose, env_lookup: EnvLo
         if (dir.len == 0) continue;
         const candidate = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, tool });
         defer allocator.free(candidate);
-        if (fsopen.isExecutableFile(allocator, candidate)) return true;
+        if (try fsopen.isExecutableFile(allocator, candidate)) return true;
     }
     return false;
 }
@@ -1076,9 +1287,7 @@ const StderrTail = struct {
         return out;
     }
 
-    fn printTail(self: *const StderrTail) void {
-        if (self.len == 0) return;
-        var flat: [STDERR_TAIL_CAP]u8 = undefined;
+    fn flatten(self: *const StderrTail, flat: *[STDERR_TAIL_CAP]u8) []const u8 {
         if (!self.truncated) {
             @memcpy(flat[0..self.len], self.buf[0..self.len]);
         } else {
@@ -1086,7 +1295,12 @@ const StderrTail = struct {
             @memcpy(flat[0..first], self.buf[self.head..STDERR_TAIL_CAP]);
             @memcpy(flat[first..self.len], self.buf[0..self.head]);
         }
-        const trimmed = std.mem.trim(u8, flat[0..self.len], " \t\r\n");
+        return flat[0..self.len];
+    }
+
+    fn printTail(self: *const StderrTail) void {
+        var flat: [STDERR_TAIL_CAP]u8 = undefined;
+        const trimmed = std.mem.trim(u8, self.flatten(&flat), " \t\r\n");
         if (trimmed.len == 0) return;
         if (self.truncated) {
             std.debug.print("... [earlier stderr truncated; showing last {d} bytes]\n", .{trimmed.len});
@@ -1110,6 +1324,32 @@ fn printFailureStderr(tool: []const u8, stderr_tail: *const StderrTail, status: 
         .unknown => |raw| std.debug.print("qpk: {s} terminated unexpectedly (status {d})\n", .{ tool, raw }),
     }
     stderr_tail.printTail();
+    var flat: [STDERR_TAIL_CAP]u8 = undefined;
+    if (failureAdvice(tool, status, stderr_tail.flatten(&flat))) |advice| std.debug.print("{s}\n", .{advice});
+}
+
+/// What the user can do about a failed git or curl, when its own words do not say it. These texts come
+/// from curl, ssh and the tools of Apple, which do not translate them.
+pub fn failureAdvice(tool: []const u8, status: Status, stderr: []const u8) ?[]const u8 {
+    if (status != .exited) return null;
+    const offline = "qpk: there is no connection to that server; check the network and the proxy, then run the command again";
+    if (std.mem.eql(u8, tool, "curl")) return switch (status.exited) {
+        // No proxy, no host, no connection, too slow, TLS failed, no answer, connection lost.
+        5, 6, 7, 28, 35, 52, 56 => offline,
+        else => null,
+    };
+    if (!std.mem.eql(u8, tool, "git")) return null;
+    for ([_][]const u8{ "xcode-select: ", "xcrun: error: invalid active developer path" }) |text| {
+        if (std.mem.indexOf(u8, stderr, text) != null) return "qpk: git is not installed on this Mac yet; run `xcode-select --install`, then run the command again";
+    }
+    for ([_][]const u8{
+        "Could not resolve ",       "Failed to connect to ", "Couldn't connect to server", "Connection refused",
+        "Connection timed out",     "Operation timed out",   "Network is unreachable",     "No route to host",
+        "Connection reset by peer",
+    }) |text| {
+        if (std.mem.indexOf(u8, stderr, text) != null) return offline;
+    }
+    return null;
 }
 
 const Stall = struct {
@@ -1123,6 +1363,23 @@ const Stall = struct {
     slow: bool = false,
     tries: u32 = 1,
     gate: ?*const std.atomic.Value(u32) = null,
+    /// Where git downloads from. Null when it does not download.
+    address: ?[]const u8 = null,
+    next_line_ms: u64 = FIRST_LINE_MS,
+    line_bytes: ?u64 = null,
+
+    const FIRST_LINE_MS = 30 * std.time.ms_per_s;
+    const LINE_INTERVAL_MS = 60 * std.time.ms_per_s;
+
+    /// Whether the user gets a line now, `run_ms` after the start of this try: once after
+    /// `FIRST_LINE_MS`, and then at most once per interval while the packs grow.
+    fn lineDue(self: *Stall, run_ms: u64, bytes: u64) bool {
+        if (run_ms < self.next_line_ms) return false;
+        self.next_line_ms = run_ms + LINE_INTERVAL_MS;
+        const grew = if (self.line_bytes) |last| bytes > last else true;
+        self.line_bytes = bytes;
+        return grew;
+    }
 
     /// curl's text for a transfer below `GIT_HTTP_LOW_SPEED_LIMIT`. Git hands it on.
     const SLOW_TEXT = "Operation too slow";
@@ -1286,7 +1543,12 @@ fn spawnAndRun(
         if (stall) |s| {
             const now = running.now();
             const before = pack_bytes;
-            if (ready == 0) pack_bytes = try s.packBytes(allocator);
+            const run_ms: u64 = @intCast(@divTrunc(now - start_ns, std.time.ns_per_ms));
+            const line_time = s.address != null and run_ms >= s.next_line_ms;
+            if (ready == 0 or line_time) pack_bytes = try s.packBytes(allocator);
+            if (line_time and s.lineDue(run_ms, pack_bytes)) {
+                std.debug.print("qpk: still fetching {s}, {d} MB so far\n", .{ s.address.?, pack_bytes / 1_000_000 });
+            }
             // Much longer than one `poll`: qpk itself stood still (SIGSTOP, a paused container).
             const paused = now - last_look_ns > 5 * std.time.ns_per_s;
             last_look_ns = now;
@@ -1566,7 +1828,7 @@ pub fn openBatch(allocator: Allocator, io: std.Io, comptime purpose: Purpose, ar
         @compileError("tools.openBatch only supports Purpose.git_publish_batch");
     }
     const spec = SPEC_TABLE.get(purpose);
-    var child_env = try buildChildEnv(allocator, io, spec, args);
+    var child_env = try buildChildEnv(allocator, spec, args);
     defer child_env.deinit();
 
     const effective_tool = switch (purpose) {
@@ -1581,7 +1843,7 @@ pub fn openBatch(allocator: Allocator, io: std.Io, comptime purpose: Purpose, ar
             if (args.cwd == .path) {
                 const rel_check = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ args.cwd.path, effective_tool });
                 defer allocator.free(rel_check);
-                if (!fsopen.isExecutableFile(allocator, rel_check)) return Error.ToolNotFound;
+                if (!try fsopen.isExecutableFile(allocator, rel_check)) return Error.ToolNotFound;
                 break :blk_exe try allocator.dupe(u8, effective_tool);
             }
         }
@@ -1635,6 +1897,62 @@ const CURL_FLAGS = [_][]const u8{ "-q", "-fsS", "-g", "-L", "--connect-timeout",
 /// For the response headers in the output. Without the second flag, the answer of an HTTPS proxy comes first and looks
 /// like the response.
 const CURL_HEADER_FLAGS = [_][]const u8{ "-i", "--suppress-connect-headers" };
+/// No `-L`: the registry never redirects.
+const CURL_REGISTRY_FLAGS = [_][]const u8{ "-q", "-sS" } ++ CURL_HEADER_FLAGS ++ [_][]const u8{ "-g", "-H", "Accept: application/json", "-H", "User-Agent: qpk" };
+
+/// The stdin of `git fetch --stdin`: one full object id per line, and nothing else.
+fn idLinesAlloc(allocator: Allocator, ids: []const []const u8) Error![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (ids) |id| {
+        // One repository has ids of one length.
+        if ((id.len != 40 and id.len != 64) or id.len != ids[0].len) return Error.IoFailed;
+        for (id) |c| if (!std.ascii.isHex(c)) return Error.IoFailed;
+        try out.appendSlice(allocator, id);
+        try out.append(allocator, '\n');
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+test "error-path: idLinesAlloc" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const sha1: []const u8 = "0123456789abcdef0123456789abcdef01234567";
+    const sha256: []const u8 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    for ([_][]const u8{ sha1, sha256 }) |id| {
+        const lines = try idLinesAlloc(gpa, &.{ id, id });
+        defer gpa.free(lines);
+        const want = try std.fmt.allocPrint(gpa, "{s}\n{s}\n", .{ id, id });
+        defer gpa.free(want);
+        try std.testing.expectEqualStrings(want, lines);
+    }
+    for ([_][]const u8{ "", "main", sha256, sha1[0..39], "0123456789abcdef0123456789abcdef0123456\n", "+refs/heads/x:refs/heads/yyyyyyyyyyyyyyy" }) |bad| {
+        try std.testing.expectError(Error.IoFailed, idLinesAlloc(gpa, &.{ sha1, bad }));
+    }
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, id: []const u8) !void {
+            a.free(try idLinesAlloc(a, &.{ id, id }));
+        }
+    }.body, .{sha1});
+    try std.testing.expect(runs >= 2);
+}
+
+test "a long download has one line after 30 seconds, and then at most one per minute while it grows" {
+    var stall: Stall = .{ .limit_ms = 0, .checkout = "" };
+    const looks = [_]struct { ms: u64, bytes: u64, line: bool }{
+        .{ .ms = 29_999, .bytes = 5, .line = false },
+        .{ .ms = 30_000, .bytes = 5, .line = true },
+        .{ .ms = 89_999, .bytes = 9, .line = false },
+        .{ .ms = 90_000, .bytes = 9, .line = true },
+        .{ .ms = 150_000, .bytes = 9, .line = false },
+        .{ .ms = 209_999, .bytes = 10, .line = false },
+        .{ .ms = 210_000, .bytes = 10, .line = true },
+    };
+    for (looks) |look| {
+        errdefer std.debug.print("at {d} ms\n", .{look.ms});
+        try std.testing.expectEqual(look.line, stall.lineDue(look.ms, look.bytes));
+    }
+}
 
 /// Runs an external tool according to its comptime `Purpose` policy row.
 pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error!RunResult {
@@ -1656,7 +1974,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
         }
     }
 
-    var child_env = try buildChildEnv(allocator, io, spec, args);
+    var child_env = try buildChildEnv(allocator, spec, args);
     defer child_env.deinit();
 
     const effective_tool = switch (purpose) {
@@ -1671,7 +1989,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
             if (args.cwd == .path) {
                 const rel_check = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ args.cwd.path, effective_tool });
                 defer allocator.free(rel_check);
-                if (!fsopen.isExecutableFile(allocator, rel_check)) return Error.ToolNotFound;
+                if (!try fsopen.isExecutableFile(allocator, rel_check)) return Error.ToolNotFound;
                 break :blk_exe try allocator.dupe(u8, effective_tool);
             }
         }
@@ -1713,17 +2031,12 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
                     "--speed-time",
                     "60",
                 })
+            else if (purpose == .registry_api and args.stdin_data != null)
+                // The registry reads from GitHub before it answers a POST.
+                &(CURL_REGISTRY_FLAGS ++ [_][]const u8{ "--max-time", "30", "-H", "Content-Type: application/json", "--data-binary", "@-" })
             else if (purpose == .registry_api)
-                // No `-L`: the registry never redirects. A user waits for the answer, so the whole request is short.
-                &([_][]const u8{ "-q", "-sS" } ++ CURL_HEADER_FLAGS ++ [_][]const u8{
-                    "-g",
-                    "-H",
-                    "Accept: application/json",
-                    "-H",
-                    "User-Agent: qpk",
-                    "--max-time",
-                    "5",
-                })
+                // A user waits for the answer, so the whole request is short.
+                &(CURL_REGISTRY_FLAGS ++ [_][]const u8{ "--max-time", "5" })
             else if (args.include_headers)
                 &(CURL_FLAGS ++ CURL_HEADER_FLAGS)
             else
@@ -1758,6 +2071,8 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
         },
         .git_untrusted_fetch, .git_untrusted_meta => {
             try argv.appendSlice(allocator, &GIT_UNTRUSTED_ARGV_FLAGS);
+            // Without a common commit to talk about, git asks for exactly these objects.
+            if (args.fetch_ids.len > 0) try argv.appendSlice(allocator, &.{ "-c", "fetch.negotiationAlgorithm=noop" });
             if (args.git_dir) |gd| {
                 try argv.appendSlice(allocator, &.{ "-C", gd });
             }
@@ -1834,6 +2149,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
             try argv.appendSlice(allocator, &.{ "-c", cmd });
         },
         .zig_version => try argv.append(allocator, "version"),
+        .xcode_select => try argv.append(allocator, "-p"),
         .zig_build_runtime, .build_dep_argv, .runner_argv => {
             const tail = if (purpose == .zig_build_runtime) args.zig_args else args.build_argv[1..];
             if (purpose == .zig_build_runtime and tail.len == 0) return Error.IoFailed;
@@ -1846,7 +2162,9 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
     else
         spec.deadline_ms;
 
-    const effective_stdin: ?[]const u8 = auth_cfg orelse (if (purpose == .git_publish or purpose == .ssh_keygen_sign or purpose == .ssh_keygen_verify) args.stdin_data else null);
+    const id_lines: ?[]u8 = if (purpose == .git_untrusted_fetch and args.fetch_ids.len > 0) try idLinesAlloc(allocator, args.fetch_ids) else null;
+    defer if (id_lines) |lines| allocator.free(lines);
+    const effective_stdin: ?[]const u8 = auth_cfg orelse id_lines orelse (if (purpose == .git_publish or purpose == .registry_api or purpose == .ssh_keygen_sign or purpose == .ssh_keygen_verify) args.stdin_data else null);
     const capture_download_http_code = purpose == .hf_download or purpose == .url_download;
     const effective_stdout_mode: StdoutMode = if (capture_download_http_code)
         .{ .bytes = 32 }
@@ -1862,6 +2180,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
         // `git clone` names its new folder last.
         .checkout = args.git_dir orelse if (args.git_args.len > 0) args.git_args[args.git_args.len - 1] else return Error.IoFailed,
         .gate = if (builtin.is_test) args.test_stall_gate else null,
+        .address = args.git_address,
     } else null;
 
     var res = while (true) {
@@ -1895,6 +2214,8 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
             const s = &stall.?;
             if (s.tries > 1 or s.killed) return err;
             s.tries += 1;
+            s.next_line_ms = Stall.FIRST_LINE_MS;
+            s.line_bytes = null;
             try child_env.put("GIT_HTTP_LOW_SPEED_LIMIT", GIT_LOW_SPEED);
             std.debug.print("qpk: the connection of git {s}; trying once more\n", .{if (s.slow) "is very slow" else "brings no data"});
         }
@@ -2045,11 +2366,9 @@ test "error-path: resolveExecutableAlloc" {
 test "error-path: resolveRelativeBuildPathAlloc" {
     const qsgate = @import("qsgate");
     const a = std.testing.allocator;
-    const io = std.testing.io;
 
     const rel = try resolveRelativeBuildPathAlloc(
         a,
-        io,
         .{ .path = "/tmp/a/b/pkg" },
         "/tmp/a/scratch",
         "zig-local-pkg",
@@ -2058,24 +2377,23 @@ test "error-path: resolveRelativeBuildPathAlloc" {
     try std.testing.expect(!std.fs.path.isAbsolute(rel));
     try std.testing.expectEqualStrings("../../scratch/zig-local-pkg", rel);
 
-    const rel_inherit = try resolveRelativeBuildPathAlloc(a, io, .inherit, ".", "zig-local-pkg");
+    const rel_inherit = try resolveRelativeBuildPathAlloc(a, .inherit, ".", "zig-local-pkg");
     defer a.free(rel_inherit);
     try std.testing.expectEqualStrings("zig-local-pkg", rel_inherit);
 
     const runs = try qsgate.run(struct {
-        fn body(alloc: Allocator, io_arg: std.Io) !void {
+        fn body(alloc: Allocator) !void {
             const p1 = try resolveRelativeBuildPathAlloc(
                 alloc,
-                io_arg,
                 .{ .path = "/tmp/a/b/pkg" },
                 "/tmp/a/scratch",
                 "zig-local-pkg",
             );
             alloc.free(p1);
-            const p2 = try resolveRelativeBuildPathAlloc(alloc, io_arg, .inherit, ".", "zig-local-pkg");
+            const p2 = try resolveRelativeBuildPathAlloc(alloc, .inherit, ".", "zig-local-pkg");
             alloc.free(p2);
         }
-    }.body, .{io});
+    }.body, .{});
     try std.testing.expect(runs >= 2);
 }
 

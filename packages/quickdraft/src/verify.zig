@@ -11,7 +11,7 @@
 //!   SpecInfer Algorithm 1, Miao et al. 2024) over full-vocabulary rows with explicit
 //!   `ProposalKind` (`.point_mass` vs `.q_rows`) and fail-closed proposal row validation.
 //! - One shared EOS termination rule across greedy and stochastic verification.
-//! - Batched verification (`B = 1..64`) over ragged or padded packed groups, deriving each
+//! - Batched verification over ragged or padded packed groups, deriving each
 //!   stochastic slot's seed strictly from `(slot_handle, round)` (no zero default).
 
 const std = @import("std");
@@ -21,7 +21,6 @@ const tree_mod = @import("tree.zig");
 pub const Handle = lifecycle.Handle;
 
 pub const MAX_TREE_NODES = tree_mod.MAX_TREE_NODES;
-pub const MAX_BATCH_SLOTS: usize = 64;
 pub const RESIDUAL_FLOOR: f64 = 1e-12;
 pub const PROPOSAL_NORM_TOL: f64 = 1e-3;
 const STACK_VOCAB_LIMIT: usize = 4096;
@@ -675,7 +674,7 @@ pub fn verifyStochasticFullVocab(
     return res;
 }
 
-// ── Batched Verification (`B = 1..64`, Ragged or Padded Groups) ──────────────
+// ── Batched Verification (Ragged or Padded Groups) ───────────────────────────
 
 pub const BatchVerifySlot = struct {
     slot_handle: Handle = Handle.invalid,
@@ -689,29 +688,35 @@ pub const BatchVerifySlot = struct {
     stream_id: u32 = 0,
 };
 
+pub const VerifiedSlot = struct {
+    slot_handle: Handle = Handle.invalid,
+    round: u32 = 0,
+    result: VerifyResult = .{},
+};
+
+/// `slots` are the first places of the caller's `out_slots`, in the order of the input.
 pub const BatchVerifyResult = struct {
-    results: [MAX_BATCH_SLOTS]VerifyResult = @splat(.{}),
-    slot_handles: [MAX_BATCH_SLOTS]Handle = @splat(Handle.invalid),
-    slot_rounds: [MAX_BATCH_SLOTS]u32 = @splat(0),
-    count: usize = 0,
+    slots: []const VerifiedSlot = &.{},
     total_accepted_drafts: usize = 0,
     total_emitted_tokens: usize = 0,
 
-    pub fn slice(self: *const BatchVerifyResult) []const VerifyResult {
-        return self.results[0..self.count];
+    fn add(self: *BatchVerifyResult, slot: BatchVerifySlot, vr: VerifyResult, out: *VerifiedSlot) void {
+        out.* = .{ .slot_handle = slot.slot_handle, .round = slot.round, .result = vr };
+        self.total_accepted_drafts += vr.draftAcceptedCount();
+        self.total_emitted_tokens += vr.emitted_len;
     }
 };
 
-/// Batched target-match verification over `B = 1..64` ragged or padded slots.
+/// Batched target-match verification over ragged or padded slots. `out_slots` needs a place for each of them.
 pub fn verifyBatchGreedy(
     slots: []const BatchVerifySlot,
     packed_target_argmax: []const i32,
     eos_tokens: []const i32,
+    out_slots: []VerifiedSlot,
 ) VerifyError!BatchVerifyResult {
-    if (slots.len > MAX_BATCH_SLOTS) return VerifyError.BatchTooLarge;
+    if (slots.len > out_slots.len) return VerifyError.BatchTooLarge;
 
-    var out: BatchVerifyResult = .{};
-    out.count = slots.len;
+    var out: BatchVerifyResult = .{ .slots = out_slots[0..slots.len] };
 
     for (slots, 0..) |slot, i| {
         const n: usize = slot.tree.len;
@@ -724,16 +729,12 @@ pub fn verifyBatchGreedy(
             packed_target_argmax[slot.row_offset..end],
             .{ .eos_tokens = eos_tokens, .max_emit_tokens = slot.max_emit_tokens },
         );
-        out.results[i] = vr;
-        out.slot_handles[i] = slot.slot_handle;
-        out.slot_rounds[i] = slot.round;
-        out.total_accepted_drafts += vr.draftAcceptedCount();
-        out.total_emitted_tokens += vr.emitted_len;
+        out.add(slot, vr, &out_slots[i]);
     }
     return out;
 }
 
-/// Batched full-vocabulary SpecInfer stochastic verification over `B = 1..64` ragged or padded slots.
+/// Batched full-vocabulary SpecInfer stochastic verification over ragged or padded slots. `out_slots` as above.
 /// Each slot's Philox seed is derived strictly from `(slot.slot_handle, slot.round)` (no zero default).
 pub fn verifyBatchStochasticFullVocab(
     slots: []const BatchVerifySlot,
@@ -743,16 +744,16 @@ pub fn verifyBatchStochasticFullVocab(
     proposal_kind: ProposalKind,
     eos_tokens: []const i32,
     scratch_p_cur: ?[]f32,
+    out_slots: []VerifiedSlot,
 ) VerifyError!BatchVerifyResult {
-    if (slots.len > MAX_BATCH_SLOTS) return VerifyError.BatchTooLarge;
+    if (slots.len > out_slots.len) return VerifyError.BatchTooLarge;
     if (vocab_size == 0) return VerifyError.EmptyVocab;
     switch (proposal_kind) {
         .point_mass => if (packed_draft_probs != null) return VerifyError.InvalidProposal,
         .q_rows => if (packed_draft_probs == null) return VerifyError.InvalidProposal,
     }
 
-    var out: BatchVerifyResult = .{};
-    out.count = slots.len;
+    var out: BatchVerifyResult = .{ .slots = out_slots[0..slots.len] };
 
     for (slots, 0..) |slot, i| {
         const seed = try VerifySeed.fromSlotRound(slot.slot_handle, slot.round, slot.stream_id);
@@ -777,11 +778,7 @@ pub fn verifyBatchStochasticFullVocab(
             .{ .eos_tokens = eos_tokens, .max_emit_tokens = slot.max_emit_tokens },
             scratch_p_cur,
         );
-        out.results[i] = vr;
-        out.slot_handles[i] = slot.slot_handle;
-        out.slot_rounds[i] = slot.round;
-        out.total_accepted_drafts += vr.draftAcceptedCount();
-        out.total_emitted_tokens += vr.emitted_len;
+        out.add(slot, vr, &out_slots[i]);
     }
     return out;
 }

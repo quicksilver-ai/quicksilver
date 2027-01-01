@@ -20,6 +20,7 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
 const qsgate = @import("qsgate");
+const command_text = @import("command_text.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const home_env_mod = @import("home_env.zig");
 const manifest = @import("manifest.zig");
@@ -961,9 +962,9 @@ fn ensureLineInRcFile(
 pub fn ensureBinDirOnPath(
     a: Allocator,
     home_env: home_env_mod.HomeEnv,
-    path_env: []const u8,
     cli_no_modify_path: bool,
 ) Error!void {
+    const user_path = home_env.path orelse return;
     var anchor = (try openBinDir(a, home_env, true)) orelse return;
     defer anchor.deinit(a);
 
@@ -1055,7 +1056,7 @@ pub fn ensureBinDirOnPath(
         }
     }
 
-    const already_in_path = try binDirIsOnPath(a, anchor.canon_bin_path, path_env);
+    const already_in_path = try binDirIsOnPath(a, anchor.canon_bin_path, user_path);
     if (already_in_path) return;
 
     const posix_cmd = if (is_default_bin)
@@ -1148,16 +1149,13 @@ pub fn ensureBinDirOnPath(
 /// or when CWD already holds `.qpk-bin-links.tsv` or `.qpk-bins-dirty`.
 pub fn detectUserScopeGlobalDir(
     a: Allocator,
-    io: std.Io,
     home_env: home_env_mod.HomeEnv,
     explicit_global_dir: ?[]const u8,
-) anyerror!?[]u8 {
+) !?[]u8 {
     if (explicit_global_dir) |gd| {
         return try canonicalPathOrDup(a, gd);
     }
-    const cwd_raw = try std.process.currentPathAlloc(io, a);
-    defer a.free(cwd_raw);
-    const cwd_canon = try canonicalPathOrDup(a, cwd_raw);
+    const cwd_canon = try home_env_mod.currentFolder(a);
     errdefer a.free(cwd_canon);
 
     if (try home_env_mod.quickpackHomeOptional(a, home_env)) |qhome| {
@@ -1256,7 +1254,7 @@ pub fn validateStagedGlobalBins(
     global_dir: []const u8,
     stage_root: []const u8,
     root_entries: []const RootBinTarget,
-) anyerror!void {
+) !void {
     const store_root = try store.storeRootPath(a, global_dir);
     defer a.free(store_root);
     const store_prefix = try std.fmt.allocPrint(a, "{s}/", .{store_root});
@@ -1348,7 +1346,7 @@ pub fn reconcileGlobalBins(
     home_env: home_env_mod.HomeEnv,
     global_dir: []const u8,
     root_entries: []const RootBinTarget,
-) anyerror!SyncResult {
+) !SyncResult {
     const store_root = try store.storeRootPath(a, global_dir);
     defer a.free(store_root);
     const store_prefix = try std.fmt.allocPrint(a, "{s}/", .{store_root});
@@ -1544,18 +1542,17 @@ pub fn linkAfterCommit(
     home_env: home_env_mod.HomeEnv,
     global_dir: []const u8,
     root_entries: []const RootBinTarget,
-    build_path: []const u8,
     no_modify_path: bool,
 ) Allocator.Error!SyncResult {
     var linked: ?SyncResult = null;
     var failed: ?anyerror = null;
-    linkAfterCommitImpl(a, io, home_env, global_dir, root_entries, build_path, no_modify_path, &linked) catch |err| switch (err) {
+    linkAfterCommitImpl(a, io, home_env, global_dir, root_entries, no_modify_path, &linked) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => failed = err,
     };
     const err = failed orelse return linked.?;
     const res = linked orelse {
-        std.debug.print("qpk: note: the packages are updated, but their command links are not ({s}); to repair, run: qpk recover -g\n", .{@errorName(err)});
+        std.debug.print("qpk: note: the packages are updated, but their command links are not ({s}); to repair, run: {f}\n", .{ @errorName(err), command_text.text(.user, &.{.{ .id = .recover }}).bare() });
         return .{};
     };
     if (try home_env_mod.commandBinDirOptional(a, home_env)) |dir| {
@@ -1573,16 +1570,13 @@ fn linkAfterCommitImpl(
     home_env: home_env_mod.HomeEnv,
     global_dir: []const u8,
     root_entries: []const RootBinTarget,
-    build_path: []const u8,
     no_modify_path: bool,
     linked_out: *?SyncResult,
-) anyerror!void {
+) !void {
     const res = try reconcileGlobalBins(a, io, home_env, global_dir, root_entries);
     try clearBinsDirty(a, global_dir);
     linked_out.* = res;
-    if (res.linked > 0 and build_path.len > 0) {
-        try ensureBinDirOnPath(a, home_env, build_path, no_modify_path);
-    }
+    if (res.linked > 0) try ensureBinDirOnPath(a, home_env, no_modify_path);
 }
 
 /// Removes only symlinks in `QPK_INSTALL_DIR` / `$HOME/.local/bin` recorded for `pkg_name`
@@ -1618,7 +1612,7 @@ pub fn detectDualInstall(
 
     const script_qpk = try std.fmt.allocPrint(a, "{s}/qpk", .{bin_dir});
     defer a.free(script_qpk);
-    if (!fsopen.isExecutableFile(a, script_qpk)) return null;
+    if (!try fsopen.isExecutableFile(a, script_qpk)) return null;
 
     const script_canon = try fsopen.canonicalPathBestEffort(a, script_qpk);
     defer if (script_canon) |c| a.free(c);
@@ -1634,7 +1628,7 @@ pub fn detectDualInstall(
         if (dir.len == 0) continue;
         const candidate = try std.fmt.allocPrint(a, "{s}/qpk", .{dir});
         defer a.free(candidate);
-        if (!fsopen.isExecutableFile(a, candidate)) continue;
+        if (!try fsopen.isExecutableFile(a, candidate)) continue;
 
         if (first_active == null) {
             first_active = try a.dupe(u8, candidate);
@@ -1681,9 +1675,13 @@ pub fn warnIfDualInstall(
             "qpk: notice: both Homebrew qpk ({s}) and script-installed qpk ({s}) exist; active on PATH: {s}\n",
             .{ info.brew_path, info.script_path, info.active_path },
         );
+        // `qpk-env` and `qpk-env.fish` stay: the shell start file reads them for the commands that
+        // the other qpk links here.
+        const dir = try shSingleQuoteAlloc(a, std.fs.path.dirname(info.script_path).?);
+        defer a.free(dir);
         std.debug.print(
-            "qpk: to remove one, run `brew uninstall qpk` or `rm -f \"{s}\"`\n",
-            .{info.script_path},
+            "qpk: to remove one, run `brew uninstall qpk` or `rm -rf {0s}/qpk {0s}/quickdevice {0s}/.qpk-generations {0s}/.qpk-install.lock`\n",
+            .{dir},
         );
     }
 }
@@ -1704,6 +1702,7 @@ test "error-path: syncPackageBins, validateStagedGlobalBins, reconcileGlobalBins
     const he: home_env_mod.HomeEnv = .{
         .home = root_abs,
         .install_dir = bin_dir,
+        .path = "/usr/bin:/bin",
     };
 
     try tmp.dir.createDirPath(io, "qpk_home/global/.quickpack/libs/pkg-a/zig-out/bin");
@@ -1851,7 +1850,7 @@ test "error-path: syncPackageBins, validateStagedGlobalBins, reconcileGlobalBins
     try std.testing.expect(!try hasBinsDirty(a, global_dir));
     const empty_rec = try reconcileGlobalBins(a, io, he, global_dir, &.{});
     try std.testing.expectEqual(@as(usize, 0), empty_rec.linked);
-    const det_explicit = try detectUserScopeGlobalDir(a, io, he, global_dir);
+    const det_explicit = try detectUserScopeGlobalDir(a, he, global_dir);
     try std.testing.expect(det_explicit != null);
     a.free(det_explicit.?);
     const empty_roots = try extractRootEntriesAlloc(a, &.{});
@@ -1905,7 +1904,7 @@ test "error-path: syncPackageBins, validateStagedGlobalBins, reconcileGlobalBins
             try markBinsDirty(alloc, gdir);
             _ = try hasBinsDirty(alloc, gdir);
             try clearBinsDirty(alloc, gdir);
-            if (try detectUserScopeGlobalDir(alloc, io_arg, env_arg, gdir)) |dg| alloc.free(dg);
+            if (try detectUserScopeGlobalDir(alloc, env_arg, gdir)) |dg| alloc.free(dg);
             const roots = try extractRootEntriesAlloc(alloc, &.{});
             alloc.free(roots);
             try validateStagedGlobalBins(alloc, io_arg, env_arg, gdir, gdir, &.{});
@@ -1915,7 +1914,7 @@ test "error-path: syncPackageBins, validateStagedGlobalBins, reconcileGlobalBins
                 mut.deinit(alloc);
             }
             try warnIfDualInstall(alloc, env_arg, p_env);
-            try ensureBinDirOnPath(alloc, env_arg, "/usr/bin:/bin", true);
+            try ensureBinDirOnPath(alloc, env_arg, true);
             const q1 = try shSingleQuoteAlloc(alloc, "a'b");
             alloc.free(q1);
             const q2 = try shDoubleQuoteInnerAlloc(alloc, "a$b");
@@ -2028,16 +2027,16 @@ test "error-path: linkAfterCommit, linkAfterCommitImpl" {
     try markBinsDirty(a, gdir);
     const bad: home_env_mod.HomeEnv = .{ .home = gdir, .install_dir = "rel/bin" };
     var linked: ?SyncResult = null;
-    try std.testing.expectError(error.InvalidHome, linkAfterCommitImpl(a, io, bad, gdir, &.{}, "", true, &linked));
-    try std.testing.expectEqual(SyncResult{}, try linkAfterCommit(a, io, bad, gdir, &.{}, "", true));
+    try std.testing.expectError(error.InvalidHome, linkAfterCommitImpl(a, io, bad, gdir, &.{}, true, &linked));
+    try std.testing.expectEqual(SyncResult{}, try linkAfterCommit(a, io, bad, gdir, &.{}, true));
     try std.testing.expect(try hasBinsDirty(a, gdir));
 
     const good: home_env_mod.HomeEnv = .{ .home = gdir };
     const runs = try qsgate.run(struct {
         fn body(alloc: Allocator, io_arg: std.Io, he: home_env_mod.HomeEnv, dir: []const u8) !void {
-            _ = try linkAfterCommit(alloc, io_arg, he, dir, &.{}, "", true);
+            _ = try linkAfterCommit(alloc, io_arg, he, dir, &.{}, true);
             var out: ?SyncResult = null;
-            try linkAfterCommitImpl(alloc, io_arg, he, dir, &.{}, "", true, &out);
+            try linkAfterCommitImpl(alloc, io_arg, he, dir, &.{}, true, &out);
         }
     }.body, .{ io, good, gdir });
     try std.testing.expect(runs >= 1);

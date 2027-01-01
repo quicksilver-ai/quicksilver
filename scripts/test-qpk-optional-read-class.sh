@@ -533,6 +533,54 @@ fi
 echo "PASS [T3c-history-untouched]"
 pass_count=$((pass_count + 1))
 
+# ── A project in a folder whose full path is longer than the system allows (#2090) ──
+proj_long="$work/proj-long"
+mkdir -p "$proj_long"
+make_mit_pkg "$proj_long/upstream" longdep
+cat > "$proj_long/quickpack.yaml" <<'YAML'
+package:
+  name: long-app
+  version: 0.1.0
+  license: MIT
+libs:
+  longdep:
+    source: path
+    path: upstream
+YAML
+(cd "$proj_long" && "$qpk" install >/dev/null 2>&1)
+cat > "$work/in_long_folder.py" <<'PY'
+# Moves the project down, one short step at a time, and runs each command there.
+import os, subprocess, sys
+
+qpk, project = sys.argv[1:]
+source = os.open(os.path.dirname(project), os.O_RDONLY)
+os.chdir(os.path.dirname(project))
+limit, length = os.pathconf("/", "PC_PATH_MAX"), len(os.getcwd())
+for _ in range(4096 // 200 + 1):
+    os.mkdir("d" * 200)
+    if length < limit <= length + 201:
+        # Only the target of the scan is too long, not this folder.
+        run = subprocess.run([qpk, "scan", "d" * 200], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        assert "qpk scan: 0 files" in run.stderr and "move the project" not in run.stderr, (run.returncode, run.stderr)
+    length += 201
+    os.chdir("d" * 200)
+os.mkdir("empty")
+os.rename(os.path.basename(project), "project", src_dir_fd=source, dst_dir_fd=os.open(".", os.O_RDONLY))
+here = os.open(".", os.O_RDONLY)
+for folder, args in [("project", ["install"]), ("project", ["verify"]), ("project", ["scan"]), ("project", ["scan", "."]),
+                     ("project", ["remove", "longdep"]), ("project", ["clean"]), ("empty", ["init"])]:
+    os.fchdir(here)
+    os.chdir(folder)
+    before = sorted(os.listdir("."))
+    run = subprocess.run([qpk, *args], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    said = run.stdout + run.stderr
+    assert run.returncode == 1 and said.count("the full path of this folder is longer than this system allows") == 1, (args, run.returncode, said)
+    assert "leads out" not in said and "PathEscape" not in said and sorted(os.listdir(".")) == before, (args, said)
+PY
+python3 "$work/in_long_folder.py" "$qpk" "$proj_long"
+echo "PASS [long-project-path]"
+pass_count=$((pass_count + 1))
+
 # ── T10: truly missing files preserve existing defaults ──────────────────────
 proj_t10="$work/proj-t10"
 mkdir -p "$proj_t10/vendor"

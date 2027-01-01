@@ -2,15 +2,15 @@
 
 //! `quickbatch` — Production Continuous Batching Scheduler & Slot Pool.
 //!
-//! Standalone serving scheduler package with zero GPU/runtime dependencies and a pinned C ABI v5
+//! Standalone serving scheduler package with zero GPU/runtime dependencies and a pinned C ABI v7
 //! (`include/quickbatch.h`) backed by `qslifecycle` (`Handle` / `SlotTable`), `quickcache`
 //! (`Ledger` / `RadixPrefixCache` / `restorePoint` / `StateKinds`), and `cabi_error`:
 //! - `slot_pool`: strict `free -> prefilling -> decoding -> finishing -> free` slot lifecycle
 //!   backed by generation-tagged `Handle`s (`SlotTable(Slot)`), ref-counted physical KV page
-//!   allocator, SSM/GDN checkpoint rollback, and O(1) active-slot compaction for `B=1..64`.
-//! - `scheduler`: memory admission controller (`Bill.fitsAfterEviction`), priority/background
+//!   allocator, SSM/GDN checkpoint rollback, and O(1) active-slot compaction.
+//! - `scheduler`: memory admission controller (`Scheduler.fit`), priority/background
 //!   fair scheduling with anti-starvation, exclusive single-flight without head-of-line blocking,
-//!   chunked prefill + decode interleaving, handle-checked commits, and zero-allocation `B=1..64`
+//!   chunked prefill + decode interleaving, handle-checked commits, and zero-allocation
 //!   `StepPlan` formation.
 //! - `c_abi`: pinned `extern struct` + `callconv(.c)` exports (`qb_last_error`, `qb_version`,
 //!   `qb_ledger_*`, `qb_radix_*`, `qb_slot_*`, `qb_scheduler_*`).

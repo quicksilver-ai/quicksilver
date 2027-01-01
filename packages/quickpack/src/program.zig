@@ -383,6 +383,9 @@ pub const Program = struct {
 /// While a program runs, what it leaves behind becomes our child and not that of the first process of
 /// the system. In many containers that one never collects an ended process, and the group of the
 /// program would seem to run for ever. macOS always collects them.
+///
+/// A daemon that a build starts with `setsid` also becomes our child. We do not wait for it and never
+/// collect it: it is not in the group, and it goes to the first process of the system when we end.
 fn adoptOrphans(on: bool) void {
     if (builtin.os.tag != .linux) return;
     _ = std.os.linux.prctl(@backingInt(std.os.linux.PR.SET_CHILD_SUBREAPER), @intFromBool(on), 0, 0, 0);

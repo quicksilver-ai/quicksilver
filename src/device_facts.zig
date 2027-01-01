@@ -12,6 +12,7 @@ const builtin = @import("builtin");
 const quickdevice = @import("quickdevice");
 const qs_image_opts = @import("qs_image_opts");
 const types = @import("types.zig");
+const config = @import("config.zig");
 const hal = @import("backend/backend.zig");
 const cuda_api = @import("backend/cuda_api.zig");
 
@@ -828,12 +829,12 @@ pub fn formatBuiltInJoinKey(buf: []u8, info: *const hal.DeviceInfo) ?[]const u8 
 }
 
 /// Probes the host with its device files. A failure names the file and the key in the join message.
-fn probeWithOverlays(info: *const hal.DeviceInfo, comptime what: []const u8) Error!quickdevice.probe.HostProbe {
+pub fn probeWithOverlays(info: *const hal.DeviceInfo, comptime what: []const u8) Error!quickdevice.probe.HostProbe {
     var failed: quickdevice.probe.FailedOverlay = .{};
     defer failed.deinit(std.heap.c_allocator);
     return quickdevice.probeHostDevices(std.heap.c_allocator, .{
         .query_metal = (builtin.os.tag == .macos and info.backend == .metal),
-        .load_overlays = true,
+        .overlays = try config.overlaySources(),
         .failed_overlay = &failed,
     }) catch |err| {
         if (failed.err != null) {
@@ -843,6 +844,23 @@ fn probeWithOverlays(info: *const hal.DeviceInfo, comptime what: []const u8) Err
         }
         return Error.DeviceProfileMismatch;
     };
+}
+
+var g_test_join_override: ?*DeviceFacts = null;
+
+/// Test-only hook redirecting `joinForDevice` to a caller-owned `DeviceFacts` so host tests
+/// running `Device.initBackend(.cuda)` with `cuda.test_driver` never touch host PCI/sysfs probes.
+/// Compile error outside `builtin.is_test`.
+pub fn setTestJoinOverride(facts: ?*DeviceFacts) void {
+    comptime {
+        if (qs_image_opts.is_plugin) {
+            @compileError("backend plugin dylibs must never access the host DeviceFacts registry");
+        }
+        if (!builtin.is_test) {
+            @compileError("device_facts.setTestJoinOverride may only be called in test builds");
+        }
+    }
+    g_test_join_override = facts;
 }
 
 /// Joins an opened `DeviceInfo` (built-in or dynamic plugin) to its cached `DeviceFacts` entry.
@@ -856,6 +874,9 @@ pub fn joinForDevice(
         @compileError("backend plugin dylibs must never access the host DeviceFacts registry");
     }
     clearJoinDiag();
+    if (comptime builtin.is_test) {
+        if (g_test_join_override) |override| return override;
+    }
 
     if (!is_dynamic_plugin) {
         var key_buf: [64]u8 = undefined;

@@ -14,6 +14,7 @@ name: Quicktok
       - 'packages/fsopen/**'
       - 'scripts/quicktok/**'
       - 'scripts/*qsrv*'
+      - 'scripts/test-qpk-init-template.py'
       - 'tools/zigcheck/vendored_json.zig'
       - 'scripts/ci/pins.tsv'
       - 'scripts/ci/fetch-pinned.sh'
@@ -195,6 +196,10 @@ jobs:
           tar -xf "$zig_tmp/zig.tar.xz" -C "$zig_tmp"
           echo "$zig_tmp/zig-${{ matrix.zig }}-0.17.1" >> "$GITHUB_PATH"
           "$zig_tmp/zig-${{ matrix.zig }}-0.17.1/zig" version | grep -qx "0.17.1"
+          # The template test needs the Metal compiler. The Xcode chosen here applies to the later steps only.
+          if [ "${{ matrix.host }}" = "Darwin-arm64" ]; then
+            bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" --verify metal-toolchain
+          fi
 
       - name: Verify fail-closed build before adapter fetch, then materialize via qpk
         run: |
@@ -216,6 +221,11 @@ jobs:
 
       - name: Pack qsrv and install it with qpk, without a build
         run: scripts/ci/run-test scripts/test-qsrv-install.py
+
+      - name: Build and serve a project from each qpk init template
+        run: |
+          zig build qsrv -Dprecompile-metal=false
+          scripts/ci/run-test scripts/test-qpk-init-template.py zig-out/bin/qpk zig-out/bin/qsrv
 
       - name: Download verified HF golden bundle
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4

@@ -62,7 +62,7 @@ pub const rows = [_]Row{
                 .remover = "none: GPU CI test harness",
             },
             .{
-                .site = .{ .path = "src/gpu_tests/device_nax.zig", .decl = "test:gpu: QS_REQUIRE_NAX env integration obeys process environment" },
+                .site = .{ .path = "packages/groups/ops/test/gpu/device_nax.zig", .decl = "test:gpu: QS_REQUIRE_NAX env integration obeys process environment" },
                 .name = "get" ++ "env",
                 .count = 1,
                 .reason = "CI GPU test verifies QS_REQUIRE_NAX harness integration",

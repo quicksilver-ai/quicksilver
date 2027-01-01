@@ -91,7 +91,8 @@ When the model ends without a stop sequence, some text may still be held back. C
 | [`formatSseDelta`](src/token_stream.zig) | Writes one piece of text as an OpenAI streaming event. |
 | [`LayerPrefetchPlan`](src/weight_stream.zig) | Knows where each layer is in a mapped file, and tells the system to load or drop it. |
 | [`WindowStreamer`](src/weight_stream.zig) | Decides which layers to load and drop as the model moves through them. |
-| [`HotSlabCache`](src/weight_stream.zig) | Tracks which blocks to keep inside a byte limit. The blocks used most recently stay. |
+| [`VramSlabPool`](src/vram_pool.zig) | Tracks fixed-size physical GPU VRAM slab slots with pinning, sticky prefixes, and rollback. |
+| [`DmaQueue`](src/dma_queue.zig) | Coordinates async H2D DMA copies and fences over a backend copy queue and `TransferRing`. |
 | [`TransferRing`](src/transfer_ring.zig) | A fixed set of buffers for copies to the GPU, with the state of each one. |
 
 ## Limits

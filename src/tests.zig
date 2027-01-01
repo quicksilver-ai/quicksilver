@@ -1524,14 +1524,24 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
     const bad_cfg: reg.QsBackendConfig = .{ .flags = 1 << 9 };
     try std.testing.expectEqual(reg.QS_BACKEND_INIT_ERR_CONFIG, cuda_c.device_init_default.?(&bad_cfg, &ci, &out_d));
 
-    // When a CUDA plugin leaves optional slots NULL, `getVTable(.cuda)` exposes them as `null`.
+    // Built-in CUDA provides `enc_replay_batch` (CUDA Graph replay) while leaving other optional
+    // slots NULL; `getVTable(.cuda)` preserves both non-null and null optional slots faithfully.
+    try std.testing.expect(cuda_c.enc_replay_batch != null);
     reg.registerCBridgeForTest(.cuda, &cuda_c);
     defer reg.registerCBridgeForTest(.cuda, null);
     const cuda_dyn = try hal.getVTable(.cuda);
     try std.testing.expect(cuda_dyn.residencyAdd == null);
     try std.testing.expect(cuda_dyn.cmdBeginComputeConcurrent == null);
     try std.testing.expect(!cuda_dyn.hasSetBuffers());
-    try std.testing.expect(!cuda_dyn.hasReplayBatch());
+    try std.testing.expect(cuda_dyn.hasReplayBatch());
+
+    // A CUDA plugin that leaves `enc_replay_batch` NULL must still report `hasReplayBatch() == false`.
+    var cuda_no_replay = cuda_c;
+    cuda_no_replay.enc_replay_batch = null;
+    try std.testing.expectEqual(qs.BackendKind.cuda, try reg.validatePluginVTable(&cuda_no_replay, .cuda, null));
+    reg.registerCBridgeForTest(.cuda, &cuda_no_replay);
+    const cuda_dyn_no_replay = try hal.getVTable(.cuda);
+    try std.testing.expect(!cuda_dyn_no_replay.hasReplayBatch());
 
     // All 4 built-in backends refuse unknown `BackendConfig.flags` bits with `InvalidEnvValue`.
     var di: qs.DeviceInfo = .{};
@@ -1539,6 +1549,28 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
     try std.testing.expectError(qs.Error.InvalidEnvValue, hal.cuda.vtable.deviceInitDefault(.{ .flags = 1 << 3 }, &di));
     try std.testing.expectError(qs.Error.InvalidEnvValue, hal.hip.vtable.deviceInitDefault(.{ .flags = 1 << 3 }, &di));
     try std.testing.expectError(qs.Error.InvalidEnvValue, hal.rdna4_hsa.vtable.deviceInitDefault(.{ .flags = 1 << 3 }, &di));
+}
+
+test "PG-V1 CUDA (#2132): exportZigVTable preserves enc_replay_batch and NULL override reports hasReplayBatch() == false" {
+    const hal = qs.backend;
+    const reg = hal.registry;
+    const cuda_c = plugin_export.exportZigVTable(&hal.cuda.vtable, "0.1.0");
+    try std.testing.expectEqual(qs.BackendKind.cuda, try reg.validatePluginVTable(&cuda_c, .cuda, null));
+    try std.testing.expect(cuda_c.enc_replay_batch != null);
+    reg.registerCBridgeForTest(.cuda, &cuda_c);
+    defer reg.registerCBridgeForTest(.cuda, null);
+    const cuda_dyn = try hal.getVTable(.cuda);
+    try std.testing.expect(cuda_dyn.residencyAdd == null);
+    try std.testing.expect(cuda_dyn.cmdBeginComputeConcurrent == null);
+    try std.testing.expect(!cuda_dyn.hasSetBuffers());
+    try std.testing.expect(cuda_dyn.hasReplayBatch());
+
+    var cuda_no_replay = cuda_c;
+    cuda_no_replay.enc_replay_batch = null;
+    try std.testing.expectEqual(qs.BackendKind.cuda, try reg.validatePluginVTable(&cuda_no_replay, .cuda, null));
+    reg.registerCBridgeForTest(.cuda, &cuda_no_replay);
+    const cuda_dyn_no_replay = try hal.getVTable(.cuda);
+    try std.testing.expect(!cuda_dyn_no_replay.hasReplayBatch());
 }
 
 test "rdna4_hsa: BackendConfig flags validation, registry rebuild diag, and Device.initForTest forwarding" {
@@ -2498,6 +2530,80 @@ test "ENV-O (#740): registry reads QUICKSILVER_BACKEND_PATH directly from config
     try qs.config.setForTest((qs.EnvConfig{}).withOverride(.backend_path, dir_path));
     try std.testing.expectError(qs.Error.PluginLoadFailed, qs.Device.initBackend(.cuda));
     try std.testing.expect(std.mem.indexOf(u8, reg.lastDiscoveryError(), dir_path) != null);
+}
+
+/// The limits that a `Device` gets from this host's GPU with the current `config`.
+fn probedLimits(info: *const qs.DeviceInfo) !struct { info: qs.DeviceInfo, wired_ceiling: u64 } {
+    var host = try qs.device_facts.probeWithOverlays(info, "");
+    defer host.deinit(std.heap.c_allocator);
+    if (host.gpus.len == 0) return error.SkipZigTest;
+    var prof = try qs.device_facts.matchBuiltInProfile(std.testing.allocator, &host, host.gpus[0].id, .{});
+    defer prof.deinit(std.testing.allocator);
+    const facts = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(facts);
+    var joined = info.*;
+    facts.applyToDeviceInfo(&joined);
+    return .{ .info = joined, .wired_ceiling = facts.ledger.budgetBytes() };
+}
+
+test "device files: a low memory limit in the user file or in the environment file lowers the ledger ceiling and DeviceInfo" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    defer qs.config.resetForTest();
+    const info: qs.DeviceInfo = .{ .backend = if (@import("builtin").os.tag == .macos) .metal else .cuda };
+
+    try qs.config.setForTest(.{});
+    const hardware = try probedLimits(&info);
+    if (hardware.wired_ceiling == 0) return error.SkipZigTest;
+    const limit = hardware.wired_ceiling / 2;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.quickdevice");
+    const text = try std.fmt.allocPrint(a, "recommended_working_set_bytes: {d}\n", .{limit});
+    defer a.free(text);
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.quickdevice/device.yaml", .data = text });
+    try tmp.dir.writeFile(io, .{ .sub_path = "env.yaml", .data = text });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
+    defer a.free(home);
+    const env_file = try std.fmt.allocPrint(a, "{s}/env.yaml", .{root});
+    defer a.free(env_file);
+
+    for ([_]qs.EnvConfig{
+        (qs.EnvConfig{}).withOverride(.home, home),
+        (qs.EnvConfig{}).withOverride(.quickdevice_file, env_file),
+    }) |cfg| {
+        try qs.config.setForTest(cfg);
+        const limited = try probedLimits(&info);
+        try std.testing.expectEqual(limit, limited.wired_ceiling);
+        try std.testing.expectEqual(limit, limited.info.recommended_working_set_bytes);
+    }
+}
+
+test "device files: joinForDevice refuses a bad user file and a missing environment file, and names each" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    defer qs.config.resetForTest();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.quickdevice");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.quickdevice/device.yaml", .data = "memory_gb: 64\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
+    defer a.free(home);
+    const info: qs.DeviceInfo = .{ .backend = .cuda };
+
+    try qs.config.setForTest((qs.EnvConfig{}).withOverride(.home, home));
+    try std.testing.expectError(qs.Error.DeviceProfileMismatch, qs.device_facts.joinForDevice(&info, true, .{}));
+    try std.testing.expect(std.mem.indexOf(u8, qs.device_facts.lastJoinError(), "/home/.quickdevice/device.yaml") != null);
+    try std.testing.expect(std.mem.indexOf(u8, qs.device_facts.lastJoinError(), "memory_gb") != null);
+
+    try qs.config.setForTest((qs.EnvConfig{}).withOverride(.quickdevice_file, "/nope.yaml"));
+    try std.testing.expectError(qs.Error.DeviceProfileMismatch, qs.device_facts.joinForDevice(&info, true, .{}));
+    try std.testing.expect(std.mem.indexOf(u8, qs.device_facts.lastJoinError(), "='/nope.yaml' not found") != null);
 }
 
 test "pool: half-step sizeClassFor (4 KiB..1 GiB) & unpooled >1 GiB exactness" {
@@ -6562,11 +6668,6 @@ test "replay: binding-metadata P-W1a/P-W1b resolvePatch, Moves exact span parity
             graph.checkLiveQuiet(&.{t_handle_only}, .scheduled, .metal),
         );
     }
-}
-
-test {
-    _ = @import("pagesize_slice_b_tests.zig");
-    _ = @import("memory_budget_owner_tests.zig");
 }
 
 test "#1514 MemPool.acquireExact: page-exact sizing, exact mark, ledger/residency, backpressure, wide bypass, and first-free release" {

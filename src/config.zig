@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const qsenv = @import("qsenv");
+const quickdevice = @import("quickdevice");
 const qs_image_opts = @import("qs_image_opts");
 const types = @import("types.zig");
 
@@ -187,6 +188,12 @@ pub fn rdnaBackend() types.Error!?[]const u8 {
 pub fn rocrVisibleDevices() types.Error!?[]const u8 {
     const memo = try loadProcessEnv();
     return memo.inner.cfg.get(.rocr_visible_devices);
+}
+
+/// Pre-object getter for the device files of the user (`HOME`, `QUICKDEVICE_FILE`), loading the memo on first use.
+pub fn overlaySources() types.Error!quickdevice.OverlaySources {
+    const memo = try loadProcessEnv();
+    return .{ .home = memo.inner.cfg.get(.home), .env_file = memo.inner.cfg.get(.quickdevice_file) };
 }
 
 /// Returns the sticky environment diagnostic after ensuring the process memo has been loaded,

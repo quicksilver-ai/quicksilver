@@ -26,7 +26,7 @@ qpk add --kind lib github:quicksilver-ai/quicksilver//packages/quickdevice
 
 The [package overview](../README.md#install-a-package-with-qpk) shows how to choose a version, and how to install on another computer.
 
-This gives you the Zig package and the C library. The [released `qpk`](../quickpack/README.md#install) brings the command `quickdevice` with it. You can also build the command as [Commands](#commands) shows. `qpk install quickdevice` installs only the Zig package and the C library, not the command. It fails with qpk 0.6.0 ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)) and works from qpk 0.7.0 on.
+This gives you the Zig package and the C library. The [released `qpk`](../quickpack/README.md#install) brings the command `quickdevice` with it. You can also build the command as [Commands](#commands) shows. `qpk install quickdevice` installs only the Zig package and the C library, not the command. It needs qpk 0.7.0 or newer.
 
 ## Commands
 
@@ -87,7 +87,7 @@ const quickdevice = @import("quickdevice");
 
 pub fn main(init: std.process.Init) !void {
     // Read the hardware only. Ignore the user's and the project's device files.
-    var device = try quickdevice.probeHost(init.gpa, .{ .load_overlays = false });
+    var device = try quickdevice.probeHost(init.gpa, .{ .overlays = null });
     defer device.deinit(init.gpa);
 
     std.debug.print("{s}, {s}, {d} GB\n", .{ device.chip, device.gpu_family, device.vram_gb });
@@ -168,7 +168,7 @@ You get this output on a Mac that itself reports `metal4`, `nax_int8` and `nax_b
 
 ## Change what is detected
 
-quickdevice starts with the detected values and then applies these files, if they exist. A later file wins.
+quickdevice starts with the detected values and then applies these files, if they exist. A later file wins, but no file can raise a memory limit above the detected value or above a lower value that an earlier file set (see below).
 
 1. `~/.quickdevice/device.yaml`, for this user.
 2. `./quickdevice.yaml`, for this project. This file may only take something away, change `name` or set `overrides`.
@@ -186,7 +186,7 @@ remove_features:
 
 quickdevice uses every key in a device file, or refuses the file and names the key. The names under `overrides:` are free: quickdevice passes them on in its JSON output and does not check them. It reads one of them itself, `QUICKSILVER_ENDPOINT`, and only from a file that you pass with `--file` or `--device`.
 
-No file can raise the memory that was detected. A file may only lower `max_buffer_bytes` and `recommended_working_set_bytes`. No file can add the features `metal4`, `nax_int8` and `nax_bf16` either: the computer itself must report them.
+No file can raise the memory that was detected. A file may only lower `max_buffer_bytes` and `recommended_working_set_bytes`. The Quicksilver runtime reads the same three files when it opens a GPU, and does not open it if one of them is refused. No file can add the features `metal4`, `nax_int8` and `nax_bf16` either: the computer itself must report them.
 
 ## Errors
 

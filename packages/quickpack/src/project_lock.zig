@@ -19,6 +19,7 @@
 //!   (`acquireRead` -> `hasPendingRecovery` -> `readFn` -> `lockAppeared` on both ok and
 //!   error results -> one retry under `LOCK_SH`).
 
+const command_text = @import("command_text.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
@@ -47,6 +48,18 @@ fn mapDirErr(err: fsopen.Error) LockError {
     };
 }
 
+/// Only a writer makes the folder and the lock file, so only it can meet a full disk.
+const WriteLockError = LockError || error{NoSpace};
+
+fn mapWriteErr(err: fsopen.Error) WriteLockError {
+    return if (err == fsopen.Error.NoSpace) error.NoSpace else mapDirErr(err);
+}
+
+test "project_lock: a full disk keeps its name for a writer" {
+    try std.testing.expectEqual(error.NoSpace, mapWriteErr(fsopen.Error.NoSpace));
+    try std.testing.expectEqual(error.IoFailed, mapWriteErr(fsopen.Error.ReadOnlyFs));
+}
+
 /// Acquires an exclusive (`LOCK_EX`) project lock on `<history_rel>/.lock` under `anchor_fd`,
 /// creating `<history_rel>` and `.lock` if needed (`.project`, no-follow).
 /// Prints a waiting diagnostic naming the last writer PID when contended.
@@ -55,21 +68,21 @@ pub fn acquireWrite(
     anchor_fd: fsopen.Fd,
     history_rel: []const u8,
     history_display: []const u8,
-) LockError!fsopen.FileLock {
+) WriteLockError!fsopen.FileLock {
     var hdir = fsopen.makeDirBeneath(allocator, anchor_fd, history_rel, .{
         .source = .project,
         .max_bytes = 0,
     }) catch |err| {
         if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
         std.debug.print("qpk: cannot use '{s}' ({s})\n", .{ history_display, @errorName(err) });
-        return mapDirErr(err);
+        return mapWriteErr(err);
     };
     defer hdir.close();
 
     const fd = (fsopen.openLockFileAt(allocator, hdir.fd, LOCK_FILE_NAME, true) catch |err| {
         if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
         std.debug.print("qpk: cannot open lock '{s}/{s}' ({s})\n", .{ history_display, LOCK_FILE_NAME, @errorName(err) });
-        return mapDirErr(err);
+        return mapWriteErr(err);
     }).?;
     errdefer _ = std.c.close(fd);
 
@@ -191,6 +204,8 @@ pub fn readScoped(
     history_rel: []const u8,
     history_display: []const u8,
     out_lock: ?*?fsopen.FileLock,
+    /// The command that repairs an interrupted transaction; null: the caller says it.
+    repair: ?command_text.Text,
     ctx: anytype,
     comptime readFn: fn (@TypeOf(ctx), Allocator) E!T,
     comptime deinitFn: ?fn (*T, Allocator) void,
@@ -205,7 +220,11 @@ pub fn readScoped(
         };
 
         if (try hasPendingRecovery(allocator, anchor_fd, history_rel)) {
-            std.debug.print("qpk: interrupted transaction detected in '{s}'; run `qpk recover`\n", .{history_display});
+            if (repair) |command| {
+                std.debug.print("qpk: interrupted transaction detected in '{s}'; run {f}\n", .{ history_display, command });
+            } else {
+                std.debug.print("qpk: interrupted transaction detected in '{s}'\n", .{history_display});
+            }
             return error.RecoveryRequired;
         }
 
@@ -275,7 +294,7 @@ test "error-path: acquireWrite, acquireRead, lockAppeared, hasPendingRecovery, r
             if (lock_opt) |*l| l.release();
             _ = try lockAppeared(a, fd, DEFAULT_HISTORY_REL);
             _ = try hasPendingRecovery(a, fd, DEFAULT_HISTORY_REL);
-            const got = try readScoped([]u8, TestErr, a, fd, DEFAULT_HISTORY_REL, DEFAULT_HISTORY_REL, null, {}, readAlloc, freeSlice);
+            const got = try readScoped([]u8, TestErr, a, fd, DEFAULT_HISTORY_REL, DEFAULT_HISTORY_REL, null, null, {}, readAlloc, freeSlice);
             a.free(got);
         }
     }.runRead, .{root_dir.fd});

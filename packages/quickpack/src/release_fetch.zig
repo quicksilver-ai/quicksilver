@@ -4,11 +4,11 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
-const qpk_trust_opts = @import("qpk_trust_opts");
 const qsyaml = @import("qsyaml");
 const fsopen = @import("fsopen");
 const qsgate = @import("qsgate");
 const quickdevice = @import("quickdevice");
+const process_scope = @import("process_scope.zig");
 const binary_inspect = @import("binary_inspect.zig");
 const home_env_mod = @import("home_env.zig");
 const manifest = @import("manifest.zig");
@@ -32,28 +32,6 @@ pub const MAX_RELEASE_PAGES: usize = 50;
 pub const HOST_BACKEND_ABI: u32 = 8;
 pub const HOST_ENGINE_ABI: u32 = 2;
 pub const HOST_MODEL_ABI: u32 = 3;
-
-/// True only in dedicated `-Dallow-test-release-key=true` test builds.
-/// All normal and release builds compile this to `false` so runtime environment variables
-/// can never override or weaken the compiled-in official Quicksilver release key pin.
-pub const ALLOW_TEST_RELEASE_KEY: bool = qpk_trust_opts.allow_test_release_key;
-
-/// Official Quicksilver publisher public key SPKI DER SHA-256 fingerprint
-/// (`openssl pkey -pubin -in release.pem -outform DER | shasum -a 256`), embedded at
-/// comptime from `packages/quickpack/release-key.sha256` (checked against `scripts/install-qpk.sh`
-/// and `docs/QUICKPACK-SUPPORT.md`).
-pub const OFFICIAL_RELEASE_KEY_SHA256: []const u8 = blk: {
-    const trimmed = std.mem.trim(u8, @embedFile("official_release_key_sha256"), " \t\r\n");
-    if (trimmed.len != 64) {
-        @compileError("packages/quickpack/release-key.sha256 must contain a 64-character lowercase hex SHA-256");
-    }
-    for (trimmed) |c| {
-        if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) {
-            @compileError("packages/quickpack/release-key.sha256 must contain lowercase hex");
-        }
-    }
-    break :blk trimmed;
-};
 
 pub const Error = error{
     OutOfMemory,
@@ -154,10 +132,8 @@ pub const PrebuiltHost = struct {
     gpu_family: []const u8 = "",
     pkg_kind: ?manifest.DepKind = null,
     device_profile: ?*const quickdevice.DeviceProfile = null,
-    release_key_path: ?[]const u8 = null,
-    release_key_sha256: ?[]const u8 = null,
-    /// Unit-test-only official pin override (honored solely when `comptime builtin.is_test`).
-    unit_test_official_pin: ?[]const u8 = null,
+    /// Honored only when `comptime builtin.is_test`.
+    unit_test_official_keys: ?[]const trust.AllowedSignerEntry = null,
     trust_publishers: []const trust.TrustPublisherOverride = &.{},
     allow_tty_trust_prompt: bool = false,
     home_env: home_env_mod.HomeEnv = .{},
@@ -168,8 +144,6 @@ pub const PrebuiltHost = struct {
     pub fn fromProfile(
         triple: manifest.TargetTriple,
         profile: *const quickdevice.DeviceProfile,
-        release_key_path: ?[]const u8,
-        release_key_sha256: ?[]const u8,
         trust_publishers: []const trust.TrustPublisherOverride,
         allow_tty_trust_prompt: bool,
         home_env: home_env_mod.HomeEnv,
@@ -181,8 +155,6 @@ pub const PrebuiltHost = struct {
             .backend = triple.backend,
             .gpu_family = profile.gpu_family,
             .device_profile = profile,
-            .release_key_path = release_key_path,
-            .release_key_sha256 = release_key_sha256,
             .trust_publishers = trust_publishers,
             .allow_tty_trust_prompt = allow_tty_trust_prompt,
             .home_env = home_env,
@@ -582,8 +554,8 @@ pub const ReleaseMetadata = struct {
                 }
                 if (from_source and as.is_prebuilt) {
                     std.debug.print(
-                        "qpk: --from-source contradicts locked archive '{s}' (prebuilt) for '{s}'; run `qpk lock --from-source` or `qpk update --from-source {s}` to relock from source\n",
-                        .{ lname, pkg_name, pkg_name },
+                        "qpk: --from-source contradicts locked archive '{s}' (prebuilt) for '{s}'; run {f} or {f} to relock from source\n",
+                        .{ lname, pkg_name, process_scope.here(&.{.{ .id = .lock, .args = &.{"--from-source"} }}), process_scope.here(&.{.{ .id = .update, .args = &.{ "--from-source", pkg_name } }}) },
                     );
                     return error.LockFlagConflict;
                 }
@@ -617,8 +589,8 @@ pub fn checkSectionArchiveFlags(section: *const manifest.LockSection, from_sourc
         if (e.archive_kind == .prebuilt) {
             const aname = e.archive_name orelse "prebuilt archive";
             std.debug.print(
-                "qpk: --from-source contradicts locked archive '{s}' (prebuilt) for '{s}'; run `qpk lock --from-source` or `qpk update --from-source {s}` to relock from source\n",
-                .{ aname, e.name, e.name },
+                "qpk: --from-source contradicts locked archive '{s}' (prebuilt) for '{s}'; run {f} or {f} to relock from source\n",
+                .{ aname, e.name, process_scope.here(&.{.{ .id = .lock, .args = &.{"--from-source"} }}), process_scope.here(&.{.{ .id = .update, .args = &.{ "--from-source", e.name } }}) },
             );
             return error.LockFlagConflict;
         }
@@ -992,6 +964,7 @@ fn printGithubApiProcessFailure(context: []const u8, url: []const u8, status: to
     if (trimmed.len > 0) {
         std.debug.print("{s}\n", .{trimmed});
     }
+    if (tools.failureAdvice("curl", status, stderr_bytes)) |advice| std.debug.print("{s}\n", .{advice});
 }
 
 /// Runs a `.github_api` `curl` request and always reports the context, URL, failure
@@ -1058,10 +1031,6 @@ pub const KnownPublishers = struct {
 
     pub fn contains(self: *const KnownPublishers, repo_slug: []const u8) error{InvalidReleaseSignature}!bool {
         if (trust.isOfficialRepoSlug(repo_slug)) return true;
-        // In a test build these keys verify the releases of every repository.
-        if (comptime ALLOW_TEST_RELEASE_KEY) {
-            if (self.host.release_key_sha256 != null or self.host.release_key_path != null) return true;
-        }
         const owner = slugOwner(repo_slug) orelse return false;
         for (self.host.trust_publishers) |t| {
             if (std.ascii.eqlIgnoreCase(t.owner, owner)) return true;
@@ -1082,35 +1051,9 @@ const SignatureVerdict = enum {
     untrusted_third_party_fallback,
 };
 
-fn readOptionalRegularFileAlloc(a: Allocator, abs_path: []const u8, max_bytes: usize) Error!?[]u8 {
-    const parent = std.fs.path.dirname(abs_path) orelse ".";
-    const base = std.fs.path.basename(abs_path);
-    var pdir = store.Dir.openPath(a, parent) catch return error.InvalidReleaseSignature;
-    defer pdir.close();
-    return fsopen.readOptional(a, pdir.fd, base, .{
-        .source = .project,
-        .max_bytes = max_bytes,
-    }) catch |err| switch (err) {
-        fsopen.Error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidReleaseSignature,
-    };
-}
-
-/// Verifies `SHA256SUMS.sig` against a pinned publisher public key for a release
-/// (#1641 + #1550):
-/// - The signature authenticates `SHA256SUMS`, so whenever a key is known (official
-///   `quicksilver-ai/*` compiled-in key, test-build override, publisher in
-///   `~/.config/qpk/allowed_signers`, or `--trust-publisher`), verification runs BEFORE
-///   any archive (ready-built OR source) is used and missing/invalid signatures FAIL CLOSED.
-/// - Official `quicksilver-ai/*` releases ALWAYS verify against the compiled-in
-///   `OFFICIAL_RELEASE_KEY_SHA256` fingerprint (embedded from `packages/quickpack/release-key.sha256`).
-///   In all normal/release builds (`ALLOW_TEST_RELEASE_KEY == false`), both `QPK_RELEASE_KEY_SHA256`
-///   and `QPK_RELEASE_KEY` are hard-refused regardless of API URL, and `allowed_signers`
-///   is never consulted for `quicksilver-ai/*`.
-/// - Third-party repos verify Git-style SSH signatures (`SHA256SUMS.sig` + `release.pub`,
-///   namespace `qpk-release`) via `trust.verifyThirdPartySshRelease`.
-/// - Only dedicated `-Dallow-test-release-key=true` test builds honor `QPK_RELEASE_KEY_SHA256`
-///   and `QPK_RELEASE_KEY`.
+/// Verifies `SHA256SUMS.sig` BEFORE any archive (ready-built or source) of the release is used (#1550):
+/// - `quicksilver-ai/*`: with the built-in keys only. A missing or wrong signature fails closed.
+/// - Every other publisher: `trust.verifyThirdPartySshRelease`, which fails closed when a key is known.
 pub fn verifyReleaseSignature(
     a: Allocator,
     io: std.Io,
@@ -1120,59 +1063,15 @@ pub fn verifyReleaseSignature(
     sums_body: []const u8,
     sums_map: *const std.StringArrayHashMapUnmanaged([64]u8),
     sig_bytes_opt: ?[]const u8,
-    rel_pem_bytes_opt: ?[]const u8,
     rel_pub_bytes_opt: ?[]const u8,
     tool_env: tools.EnvLookup,
 ) Error!SignatureVerdict {
-    const is_official = trust.isOfficialRepoSlug(repo_slug);
-    const official_pin: []const u8 = if (comptime builtin.is_test)
-        (host.unit_test_official_pin orelse OFFICIAL_RELEASE_KEY_SHA256)
-    else
-        OFFICIAL_RELEASE_KEY_SHA256;
-
-    var pinned_fp: ?[]const u8 = null;
-    var explicit_pem_bytes: ?[]u8 = null;
-    defer if (explicit_pem_bytes) |b| a.free(b);
-
-    if (comptime !ALLOW_TEST_RELEASE_KEY) {
-        if (host.release_key_sha256 != null) {
-            std.debug.print(
-                "qpk: QPK_RELEASE_KEY_SHA256 is disabled in release builds; official quicksilver-ai/* releases verify only against the compiled-in publisher fingerprint\n",
-                .{},
-            );
-            return error.InvalidReleaseSignature;
-        }
-        if (host.release_key_path != null) {
-            std.debug.print(
-                "qpk: QPK_RELEASE_KEY is disabled in release builds; official quicksilver-ai/* releases use the compiled-in fingerprint and third-party publishers use ${{XDG_CONFIG_HOME:-~/.config}}/qpk/allowed_signers (`qpk trust add`)\n",
-                .{},
-            );
-            return error.InvalidReleaseSignature;
-        }
-        if (is_official) {
-            pinned_fp = official_pin;
-        }
-    } else {
-        if (host.release_key_sha256) |override_fp| {
-            if (!isLowerHex64(override_fp)) {
-                std.debug.print("qpk: QPK_RELEASE_KEY_SHA256 must be a 64-character lowercase hex SHA-256\n", .{});
-                return error.InvalidReleaseSignature;
-            }
-            pinned_fp = override_fp;
-        } else if (is_official) {
-            pinned_fp = official_pin;
-        }
-        if (host.release_key_path) |kp| {
-            explicit_pem_bytes = (try readOptionalRegularFileAlloc(a, kp, 64 * 1024)) orelse {
-                std.debug.print("qpk: QPK_RELEASE_KEY file not found: '{s}'\n", .{kp});
-                return error.InvalidReleaseSignature;
-            };
-        }
-    }
-
-    if (!is_official and explicit_pem_bytes == null and pinned_fp == null) {
+    const checked = if (trust.isOfficialRepoSlug(repo_slug)) blk: {
+        const keys = if (comptime builtin.is_test) (host.unit_test_official_keys orelse trust.OFFICIAL_KEYS) else trust.OFFICIAL_KEYS;
+        break :blk trust.verifyOfficialRelease(a, io, keys, repo_slug, sums_body, sums_map, sig_bytes_opt, tool_env);
+    } else blk: {
         const owner = slugOwner(repo_slug) orelse return error.InvalidReleaseSignature;
-        const outcome = trust.verifyThirdPartySshRelease(
+        break :blk trust.verifyThirdPartySshRelease(
             a,
             io,
             owner,
@@ -1186,111 +1085,17 @@ pub fn verifyReleaseSignature(
             sig_bytes_opt,
             rel_pub_bytes_opt,
             tool_env,
-        ) catch |err| switch (err) {
-            trust.Error.OutOfMemory => return error.OutOfMemory,
-            else => return error.InvalidReleaseSignature,
-        };
-        return switch (outcome) {
-            .verified => .verified,
-            .untrusted_fallback => .untrusted_third_party_fallback,
-            .failed_closed => error.InvalidReleaseSignature,
-        };
-    }
-
-    const sig_bytes = sig_bytes_opt orelse {
-        std.debug.print(
-            "qpk: refusing release for '{s}': missing SHA256SUMS.sig\n",
-            .{repo_slug},
         );
-        return error.InvalidReleaseSignature;
     };
-    const pem_bytes: []const u8 = explicit_pem_bytes orelse (rel_pem_bytes_opt orelse {
-        std.debug.print(
-            "qpk: refusing release for '{s}': missing release.pem public key\n",
-            .{repo_slug},
-        );
-        return error.InvalidReleaseSignature;
-    });
-
-    const tmp_dir_z = fsopen.makeTempDir(a, "/tmp", "qpk-sigver-") catch |err| switch (err) {
-        fsopen.Error.OutOfMemory => return error.OutOfMemory,
-        else => return error.IoFailed,
+    const outcome = checked catch |err| switch (err) {
+        trust.Error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidReleaseSignature,
     };
-    defer a.free(tmp_dir_z);
-    defer fsopen.deleteRelTreeBestEffort(a, tmp_dir_z);
-
-    var td = store.Dir.openPath(a, tmp_dir_z) catch return error.IoFailed;
-    defer td.close();
-
-    fsopen.replaceFile(a, td.fd, "release.pem", pem_bytes, .{ .source = .project, .max_bytes = 0 }) catch return error.IoFailed;
-    fsopen.replaceFile(a, td.fd, "SHA256SUMS", sums_body, .{ .source = .project, .max_bytes = 0 }) catch return error.IoFailed;
-    fsopen.replaceFile(a, td.fd, "SHA256SUMS.sig", sig_bytes, .{ .source = .project, .max_bytes = 0 }) catch return error.IoFailed;
-
-    const pem_path = try std.fmt.allocPrint(a, "{s}/release.pem", .{tmp_dir_z});
-    defer a.free(pem_path);
-    const sums_path = try std.fmt.allocPrint(a, "{s}/SHA256SUMS", .{tmp_dir_z});
-    defer a.free(sums_path);
-    const sig_path = try std.fmt.allocPrint(a, "{s}/SHA256SUMS.sig", .{tmp_dir_z});
-    defer a.free(sig_path);
-
-    // 1. Canonicalize PEM -> SPKI DER via OpenSSL and verify pinned fingerprint when set.
-    var der_res = tools.run(a, io, .openssl_sign, .{
-        .tool_args = &.{ "pkey", "-pubin", "-in", pem_path, "-outform", "DER" },
-        .env_lookup = tool_env,
-    }) catch |err| switch (err) {
-        tools.Error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            std.debug.print("qpk: failed to parse publisher public key for '{s}' ({s})\n", .{ repo_slug, @errorName(err) });
-            return error.InvalidReleaseSignature;
-        },
+    return switch (outcome) {
+        .verified => .verified,
+        .untrusted_fallback => .untrusted_third_party_fallback,
+        .failed_closed => error.InvalidReleaseSignature,
     };
-    defer der_res.deinit(a);
-    if (der_res.status != .exited or der_res.status.exited != 0 or der_res.stdout.len == 0) {
-        std.debug.print("qpk: invalid publisher public key PEM for '{s}'\n", .{repo_slug});
-        return error.InvalidReleaseSignature;
-    }
-    const got_fp = fsopen.sha256BytesHex(der_res.stdout);
-    if (pinned_fp) |want_fp| {
-        if (!std.ascii.eqlIgnoreCase(&got_fp, want_fp)) {
-            std.debug.print(
-                "qpk: refusing release for '{s}': publisher key fingerprint {s} does not match pinned {s}\n",
-                .{ repo_slug, got_fp, want_fp },
-            );
-            return error.InvalidReleaseSignature;
-        }
-    }
-
-    // 2. If `release.pem` is listed in SHA256SUMS and we fetched it from the release, verify its digest.
-    if (explicit_pem_bytes == null) {
-        if (sums_map.get("release.pem")) |want_pem_sha| {
-            const got_pem_sha = fsopen.sha256BytesHex(pem_bytes);
-            if (!std.ascii.eqlIgnoreCase(&got_pem_sha, &want_pem_sha)) {
-                std.debug.print("qpk: refusing release for '{s}': signed release.pem digest mismatch\n", .{repo_slug});
-                return error.InvalidReleaseSignature;
-            }
-        }
-    }
-
-    // 3. Verify SHA256SUMS.sig against SHA256SUMS using OpenSSL.
-    var ver_res = tools.run(a, io, .openssl_sign, .{
-        .tool_args = &.{ "dgst", "-sha256", "-verify", pem_path, "-signature", sig_path, sums_path },
-        .env_lookup = tool_env,
-    }) catch |err| switch (err) {
-        tools.Error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            std.debug.print("qpk: failed to verify SHA256SUMS.sig for '{s}' ({s})\n", .{ repo_slug, @errorName(err) });
-            return error.InvalidReleaseSignature;
-        },
-    };
-    defer ver_res.deinit(a);
-    if (ver_res.status != .exited or ver_res.status.exited != 0) {
-        std.debug.print(
-            "qpk: refusing release for '{s}': SHA256SUMS.sig verification failed\n",
-            .{repo_slug},
-        );
-        return error.InvalidReleaseSignature;
-    }
-    return .verified;
 }
 
 pub const AuthorizedArchive = struct {
@@ -1302,9 +1107,8 @@ pub const AuthorizedArchive = struct {
 /// Single owner answering "may this release archive be used?" (#1550).
 /// Enforces all three release-authorization invariants before any archive is downloaded:
 /// 1. Asset `kind` and its intended use MUST agree (`source_archive` must be `kind: "source"`).
-/// 2. Whenever a publisher key is known (official `quicksilver-ai/*` compiled-in key, test
-///    override, `~/.config/qpk/allowed_signers`, or `--trust-publisher`), `SHA256SUMS.sig`
-///    MUST verify BEFORE any archive (ready-built OR source) is authorized.
+/// 2. Whenever a publisher key is known (the built-in keys of `quicksilver-ai/*`,
+///    `~/.config/qpk/allowed_signers`, or `--trust-publisher`), `SHA256SUMS.sig` MUST verify BEFORE any archive (ready-built OR source) is authorized.
 /// 3. Without a known key, a ready-built archive is never authorized (unless interactive TTY
 ///    TOFU verifies and records the key); only the `kind: "source"` archive (`meta.source_archive`)
 ///    is authorized, and post-extract verification refuses any ready-built binaries inside it.
@@ -1320,7 +1124,6 @@ pub fn authorizeReleaseArchive(
     sums_body: []const u8,
     sums_map: *const std.StringArrayHashMapUnmanaged([64]u8),
     sig_bytes_opt: ?[]const u8,
-    rel_pem_bytes_opt: ?[]const u8,
     rel_pub_bytes_opt: ?[]const u8,
     tool_env: tools.EnvLookup,
 ) Error!AuthorizedArchive {
@@ -1339,7 +1142,6 @@ pub fn authorizeReleaseArchive(
         sums_body,
         sums_map,
         sig_bytes_opt,
-        rel_pem_bytes_opt,
         rel_pub_bytes_opt,
         tool_env,
     );
@@ -1358,8 +1160,8 @@ pub fn authorizeReleaseArchive(
         if (locked_archive_name != null) {
             const owner = slugOwner(repo_slug) orelse repo_slug;
             std.debug.print(
-                "qpk: refusing locked ready-built archive '{s}' for '{s}': no trusted publisher key (run `qpk trust add {s} <key>`, pass `--trust-publisher`, or relock with `qpk lock --from-source`)\n",
-                .{ candidate.name, pkg_name, owner },
+                "qpk: refusing locked ready-built archive '{s}' for '{s}': no trusted publisher key (run {f}, pass `--trust-publisher`, or relock with {f})\n",
+                .{ candidate.name, pkg_name, process_scope.here(&.{.{ .id = .trust_add, .args = &.{ owner, "<key>" } }}), process_scope.here(&.{.{ .id = .lock, .args = &.{"--from-source"} }}) },
             );
             return error.InvalidReleaseSignature;
         }
@@ -2140,6 +1942,7 @@ fn buildSelectedArchiveAlloc(
 fn fetchOptionalReleaseFileAlloc(
     a: Allocator,
     io: std.Io,
+    repo_slug: []const u8,
     context: []const u8,
     url: []const u8,
     tool_env: tools.EnvLookup,
@@ -2150,7 +1953,7 @@ fn fetchOptionalReleaseFileAlloc(
     const http = try parseHttpResponse(res.stdout);
     if (http.status_code == 404) return null;
     if (http.status_code != 200) {
-        reportApiHttpFailure(context, http);
+        reportApiHttpFailure(repo_slug, http);
         return error.CommandFailed;
     }
     return try a.dupe(u8, http.body);
@@ -2210,7 +2013,7 @@ pub fn resolveVerifiedArchiveForRelease(
     defer meta_res.deinit(a);
     const meta_http = try parseHttpResponse(meta_res.stdout);
     if (meta_http.status_code != 200) {
-        reportApiHttpFailure(release.tag, meta_http);
+        reportApiHttpFailure(repo_slug, meta_http);
         return error.CommandFailed;
     }
 
@@ -2218,7 +2021,7 @@ pub fn resolveVerifiedArchiveForRelease(
     defer sums_res.deinit(a);
     const sums_http = try parseHttpResponse(sums_res.stdout);
     if (sums_http.status_code != 200) {
-        reportApiHttpFailure(release.tag, sums_http);
+        reportApiHttpFailure(repo_slug, sums_http);
         return error.CommandFailed;
     }
 
@@ -2251,17 +2054,12 @@ pub fn resolveVerifiedArchiveForRelease(
     var sig_bytes: ?[]u8 = null;
     defer if (sig_bytes) |b| a.free(b);
     if (release.findAsset("SHA256SUMS.sig")) |sig_as| {
-        sig_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub SHA256SUMS.sig fetch", sig_as.download_url, tool_env);
-    }
-    var pem_bytes: ?[]u8 = null;
-    defer if (pem_bytes) |b| a.free(b);
-    if (release.findAsset("release.pem")) |pem_as| {
-        pem_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub release.pem fetch", pem_as.download_url, tool_env);
+        sig_bytes = try fetchOptionalReleaseFileAlloc(a, io, repo_slug, "GitHub SHA256SUMS.sig fetch", sig_as.download_url, tool_env);
     }
     var pub_bytes: ?[]u8 = null;
     defer if (pub_bytes) |b| a.free(b);
     if (release.findAsset("release.pub")) |pub_as| {
-        pub_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub release.pub fetch", pub_as.download_url, tool_env);
+        pub_bytes = try fetchOptionalReleaseFileAlloc(a, io, repo_slug, "GitHub release.pub fetch", pub_as.download_url, tool_env);
     }
     const auth = try authorizeReleaseArchive(
         a,
@@ -2275,7 +2073,6 @@ pub fn resolveVerifiedArchiveForRelease(
         sums_http.body,
         &sums,
         sig_bytes,
-        pem_bytes,
         pub_bytes,
         tool_env,
     );
@@ -2381,22 +2178,15 @@ pub fn resolveVerifiedArchiveDirect(
 
     const sig_url = try std.fmt.allocPrint(a, "{s}/{s}/SHA256SUMS.sig", .{ dl_base, tag });
     defer a.free(sig_url);
-    const sig_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub SHA256SUMS.sig fetch", sig_url, tool_env);
+    const sig_bytes = try fetchOptionalReleaseFileAlloc(a, io, slug, "GitHub SHA256SUMS.sig fetch", sig_url, tool_env);
     defer if (sig_bytes) |b| a.free(b);
 
-    var pem_bytes: ?[]u8 = null;
-    defer if (pem_bytes) |b| a.free(b);
     var pub_bytes: ?[]u8 = null;
     defer if (pub_bytes) |b| a.free(b);
-    if (trust.isOfficialRepoSlug(slug) or (comptime ALLOW_TEST_RELEASE_KEY)) {
-        const pem_url = try std.fmt.allocPrint(a, "{s}/{s}/release.pem", .{ dl_base, tag });
-        defer a.free(pem_url);
-        pem_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub release.pem fetch", pem_url, tool_env);
-    }
     if (!trust.isOfficialRepoSlug(slug)) {
         const pub_url = try std.fmt.allocPrint(a, "{s}/{s}/release.pub", .{ dl_base, tag });
         defer a.free(pub_url);
-        pub_bytes = try fetchOptionalReleaseFileAlloc(a, io, "GitHub release.pub fetch", pub_url, tool_env);
+        pub_bytes = try fetchOptionalReleaseFileAlloc(a, io, slug, "GitHub release.pub fetch", pub_url, tool_env);
     }
 
     const auth = try authorizeReleaseArchive(
@@ -2411,7 +2201,6 @@ pub fn resolveVerifiedArchiveDirect(
         sums_http.body,
         &sums,
         sig_bytes,
-        pem_bytes,
         pub_bytes,
         tool_env,
     );
@@ -3141,7 +2930,7 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
             \\  {"name": "qpk-0.7.0-linux-x86_64.tar.gz", "browser_download_url": "http://127.0.0.1:1/e"},
             \\  {"name": "quickpack-0.7.0-source.tar.gz", "browser_download_url": "http://127.0.0.1:1/f"},
             \\  {"name": "release.json", "browser_download_url": "http://127.0.0.1:1/g"},
-            \\  {"name": "release.pem", "browser_download_url": "http://127.0.0.1:1/h"},
+            \\  {"name": "release.pub", "browser_download_url": "http://127.0.0.1:1/h"},
             \\  {"name": "SHA256SUMS", "browser_download_url": "http://127.0.0.1:1/i"},
             \\  {"name": "SHA256SUMS.sig", "browser_download_url": "http://127.0.0.1:1/j"}
             \\]}]
@@ -3309,15 +3098,15 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
     defer empty_sums.deinit(a);
     try std.testing.expectEqual(
         SignatureVerdict.untrusted_third_party_fallback,
-        try verifyReleaseSignature(a, io, "thirdparty/repo", mac_host, true, "", &empty_sums, null, null, null, .{}),
+        try verifyReleaseSignature(a, io, "thirdparty/repo", mac_host, true, "", &empty_sums, null, null, .{}),
     );
     try std.testing.expectError(
         error.InvalidReleaseSignature,
-        verifyReleaseSignature(a, io, "quicksilver-ai/quicksilver", mac_host, true, "", &empty_sums, null, null, null, .{}),
+        verifyReleaseSignature(a, io, "quicksilver-ai/quicksilver", mac_host, true, "", &empty_sums, null, null, .{}),
     );
     try std.testing.expectError(
         error.InvalidReleaseSignature,
-        verifyReleaseSignature(a, io, "quicksilver-ai/quicksilver", mac_host, false, "", &empty_sums, null, null, null, .{}),
+        verifyReleaseSignature(a, io, "quicksilver-ai/quicksilver", mac_host, false, "", &empty_sums, null, null, .{}),
     );
 
     // #1550: release.json MUST reject source_archive pointing to kind:prebuilt, duplicate asset
@@ -3410,10 +3199,10 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
                 if (err == error.OutOfMemory) return error.OutOfMemory;
             };
             try verifySourceReleaseTreeHasNoBinaries(alloc, root_path, "demo");
-            _ = try verifyReleaseSignature(alloc, io_arg, "thirdparty/repo", mh, true, "", es, null, null, null, .{});
+            _ = try verifyReleaseSignature(alloc, io_arg, "thirdparty/repo", mh, true, "", es, null, null, .{});
             var auth_choice = (try m.selectArchiveForHost(alloc, mh, false)).?;
             defer auth_choice.deinit(alloc);
-            const auth_res = try authorizeReleaseArchive(alloc, io_arg, &m, &auth_choice, null, "demo", "thirdparty/repo", mh, "", es, null, null, null, .{});
+            const auth_res = try authorizeReleaseArchive(alloc, io_arg, &m, &auth_choice, null, "demo", "thirdparty/repo", mh, "", es, null, null, .{});
             std.debug.assert(!auth_res.asset.is_prebuilt and !auth_res.signature_verified);
             var empty_sec: manifest.LockSection = .{
                 .key = @constCast("cpu/macos/arm64"),
@@ -3856,180 +3645,110 @@ test "release_fetch (#1641): matchesHost edge cases (min_os, metal4 provenance, 
     }
 }
 
-test "release_fetch (#1641): immutable official fingerprint pin and release-build override refusal" {
+test "release_fetch: only the built-in keys verify quicksilver-ai/*" {
     const a = std.testing.allocator;
     const io = std.testing.io;
+    const tool_env: tools.EnvLookup = .{ .path_override = "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin" };
 
-    // Default test build must compile with ALLOW_TEST_RELEASE_KEY == false and embed
-    // the tracked official key fingerprint from packages/quickpack/release-key.sha256.
-    try std.testing.expect(!ALLOW_TEST_RELEASE_KEY);
-    try std.testing.expectEqualStrings(
-        "7b1855a75b5fce05ee98f6effcc7746973a9a70f287806249dbd0a70ec69d97f",
-        OFFICIAL_RELEASE_KEY_SHA256,
-    );
+    try std.testing.expect(!trust.HAS_TEST_RELEASE_KEY);
+    try std.testing.expectEqual(@as(usize, 1), trust.OFFICIAL_KEYS.len);
+    try std.testing.expectEqualStrings("AAAAC3NzaC1lZDI1NTE5AAAAICzOYXa9xiLVIIrMg7TVTrf6qOQjgP+sOxoWqZ8Ovc/u", trust.OFFICIAL_KEYS[0].key_blob);
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(tmp_abs);
 
-    // Generate a REAL valid RSA keypair + valid OpenSSL SHA256SUMS signature so this test
-    // genuinely proves the official fingerprint pin accepts the pinned key and rejects a
-    // valid non-official key (and does not merely pass due to an unparseable PEM or missing sig).
-    const priv_path = try std.fmt.allocPrint(a, "{s}/priv.pem", .{tmp_abs});
-    defer a.free(priv_path);
-    const pub_path = try std.fmt.allocPrint(a, "{s}/pub.pem", .{tmp_abs});
-    defer a.free(pub_path);
-    const sums_path = try std.fmt.allocPrint(a, "{s}/SHA256SUMS", .{tmp_abs});
-    defer a.free(sums_path);
-    const sig_path = try std.fmt.allocPrint(a, "{s}/SHA256SUMS.sig", .{tmp_abs});
-    defer a.free(sig_path);
-
-    const tool_env: tools.EnvLookup = .{ .path_override = "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin" };
-    var g1 = try tools.run(a, io, .openssl_sign, .{
-        .tool_args = &.{ "genrsa", "-out", priv_path, "2048" },
-        .env_lookup = tool_env,
-    });
-    defer g1.deinit(a);
-    try std.testing.expect(g1.status == .exited and g1.status.exited == 0);
-
-    var g2 = try tools.run(a, io, .openssl_sign, .{
-        .tool_args = &.{ "rsa", "-in", priv_path, "-pubout", "-out", pub_path },
-        .env_lookup = tool_env,
-    });
-    defer g2.deinit(a);
-    try std.testing.expect(g2.status == .exited and g2.status.exited == 0);
-
-    var g_der = try tools.run(a, io, .openssl_sign, .{
-        .tool_args = &.{ "pkey", "-pubin", "-in", pub_path, "-outform", "DER" },
-        .env_lookup = tool_env,
-    });
-    defer g_der.deinit(a);
-    try std.testing.expect(g_der.status == .exited and g_der.status.exited == 0 and g_der.stdout.len > 0);
-    const pub_spki_fp = fsopen.sha256BytesHex(g_der.stdout);
-
     const sums_body = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  demo.tar.gz\n";
     try tmp.dir.writeFile(io, .{ .sub_path = "SHA256SUMS", .data = sums_body });
+    const sums_path = try std.fmt.allocPrint(a, "{s}/SHA256SUMS", .{tmp_abs});
+    defer a.free(sums_path);
 
-    var g3 = try tools.run(a, io, .openssl_sign, .{
-        .tool_args = &.{ "dgst", "-sha256", "-sign", priv_path, "-out", sig_path, sums_path },
+    // [0] and [1] stand for the built-in keys, [2] is a third key.
+    var pubs: [3]trust.SshPublicKeyInfo = undefined;
+    var sigs: [3][]u8 = undefined;
+    var made: usize = 0;
+    defer for (0..made) |i| {
+        pubs[i].deinit(a);
+        a.free(sigs[i]);
+    };
+    for (0..3) |i| {
+        const key_path = try std.fmt.allocPrint(a, "{s}/key{d}", .{ tmp_abs, i });
+        defer a.free(key_path);
+        var gen = try tools.run(a, io, .ssh_keygen_sign, .{
+            .tool_args = &.{ "-t", "ed25519", "-N", "", "-f", key_path },
+            .env_lookup = tool_env,
+        });
+        defer gen.deinit(a);
+        try std.testing.expect(gen.status == .exited and gen.status.exited == 0);
+        pubs[i] = try trust.deriveSshPublicKeyFromSigningKeyAlloc(a, io, key_path, tool_env);
+        errdefer pubs[i].deinit(a);
+        const sig_name = try std.fmt.allocPrint(a, "sig{d}", .{i});
+        defer a.free(sig_name);
+        const sig_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ tmp_abs, sig_name });
+        defer a.free(sig_path);
+        try trust.signAndSelfVerifySumsSsh(a, io, key_path, &pubs[i], sums_path, sums_body, sig_path, tool_env);
+        sigs[i] = try tmp.dir.readFileAlloc(io, sig_name, a, .limited(64 * 1024));
+        made = i + 1;
+    }
+
+    // The right key, but for another purpose.
+    const key0_path = try std.fmt.allocPrint(a, "{s}/key0", .{tmp_abs});
+    defer a.free(key0_path);
+    var git_sig = try tools.run(a, io, .ssh_keygen_sign, .{
+        .tool_args = &.{ "-Y", "sign", "-f", key0_path, "-n", "git" },
+        .stdin_data = sums_body,
         .env_lookup = tool_env,
     });
-    defer g3.deinit(a);
-    try std.testing.expect(g3.status == .exited and g3.status.exited == 0);
+    defer git_sig.deinit(a);
+    try std.testing.expect(trust.isSshSignatureArmored(git_sig.stdout));
 
-    const pub_bytes = try tmp.dir.readFileAlloc(io, "pub.pem", a, .limited(64 * 1024));
-    defer a.free(pub_bytes);
-    const sig_bytes = try tmp.dir.readFileAlloc(io, "SHA256SUMS.sig", a, .limited(64 * 1024));
-    defer a.free(sig_bytes);
+    var keys: [2]trust.AllowedSignerEntry = undefined;
+    for (&keys, pubs[0..2]) |*k, p| k.* = .{ .owner = @constCast("quicksilver-ai"), .key_type = p.key_type, .key_blob = p.key_blob };
 
-    var empty_sums: std.StringArrayHashMapUnmanaged([64]u8) = .empty;
-    defer empty_sums.deinit(a);
-
-    // Control 1: third-party publisher SSH key registered via `allowed_signers` verifies.
-    const ssh_priv_path = try std.fmt.allocPrint(a, "{s}/id_thirdparty", .{tmp_abs});
-    defer a.free(ssh_priv_path);
-    var gs = try tools.run(a, io, .ssh_keygen_sign, .{
-        .tool_args = &.{ "-t", "ed25519", "-N", "", "-f", ssh_priv_path },
-        .env_lookup = tool_env,
-    });
-    defer gs.deinit(a);
-    try std.testing.expect(gs.status == .exited and gs.status.exited == 0);
-    var ssh_pub = try trust.deriveSshPublicKeyFromSigningKeyAlloc(a, io, ssh_priv_path, tool_env);
-    defer ssh_pub.deinit(a);
-    try tmp.dir.writeFile(io, .{ .sub_path = "SSH_SUMS", .data = sums_body });
-    const ssh_sums_path = try std.fmt.allocPrint(a, "{s}/SSH_SUMS", .{tmp_abs});
-    defer a.free(ssh_sums_path);
-    const ssh_sig_path = try std.fmt.allocPrint(a, "{s}/SSH_SUMS.sig", .{tmp_abs});
-    defer a.free(ssh_sig_path);
-    try trust.signAndSelfVerifySumsSsh(a, io, ssh_priv_path, &ssh_pub, ssh_sums_path, sums_body, ssh_sig_path, tool_env);
-    const ssh_sig_bytes = try tmp.dir.readFileAlloc(io, "SSH_SUMS.sig", a, .limited(64 * 1024));
-    defer a.free(ssh_sig_bytes);
-
+    // The user trusts the third key wherever that is possible.
     try tmp.dir.createDirPath(io, "home");
-    const home_abs = try std.fmt.allocPrint(a, "{s}/home", .{tmp_abs});
-    defer a.free(home_abs);
-    const tp_home_env: home_env_mod.HomeEnv = .{ .home = home_abs };
-    var add_tp = try trust.addTrustedPublisher(a, io, tp_home_env, "thirdparty", ssh_pub.canonical_line, tool_env);
-    defer add_tp.deinit(a);
-    const h_tp_pinned: PrebuiltHost = .{
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{tmp_abs});
+    defer a.free(home);
+    const home_env: home_env_mod.HomeEnv = .{ .home = home };
+    var added = try trust.addTrustedPublisher(a, io, home_env, "thirdparty", pubs[2].canonical_line, tool_env);
+    defer added.deinit(a);
+    try std.testing.expectError(error.OfficialPublisherReserved, trust.addTrustedPublisher(a, io, home_env, "Quicksilver-AI", pubs[2].canonical_line, tool_env));
+    const overrides = [_]trust.TrustPublisherOverride{.{ .owner = @constCast("quicksilver-ai"), .fingerprint = pubs[2].fingerprint }};
+    const host: PrebuiltHost = .{
         .os = "macos",
         .arch = "arm64",
-        .home_env = tp_home_env,
+        .home_env = home_env,
+        .trust_publishers = &overrides,
+        .unit_test_official_keys = &keys,
     };
-    try std.testing.expectEqual(
-        SignatureVerdict.verified,
-        try verifyReleaseSignature(a, io, "thirdparty/repo", h_tp_pinned, true, sums_body, &empty_sums, ssh_sig_bytes, null, ssh_pub.canonical_line, tool_env),
-    );
+    var tracked = host;
+    tracked.unit_test_official_keys = null;
 
-    // Control 2: official repo happy path when the compiled-in pin matches release.pem.
-    const h_official_match: PrebuiltHost = .{
-        .os = "macos",
-        .arch = "arm64",
-        .unit_test_official_pin = &pub_spki_fp,
-    };
-    try std.testing.expectEqual(
-        SignatureVerdict.verified,
-        try verifyReleaseSignature(a, io, "quicksilver-ai/quicksilver", h_official_match, true, sums_body, &empty_sums, sig_bytes, pub_bytes, null, tool_env),
-    );
-    try std.testing.expectEqual(
-        SignatureVerdict.verified,
-        try verifyReleaseSignature(a, io, "quicksilver-ai/quicksilver", h_official_match, false, sums_body, &empty_sums, sig_bytes, pub_bytes, null, tool_env),
-    );
+    var sums: std.StringArrayHashMapUnmanaged([64]u8) = .empty;
+    defer sums.deinit(a);
+    for ([_][]const u8{ "quicksilver-ai/quicksilver", "Quicksilver-AI/qwen4" }) |slug| {
+        for ([_]bool{ true, false }) |prebuilt| {
+            for (sigs[0..2]) |sig| {
+                try std.testing.expectEqual(SignatureVerdict.verified, try verifyReleaseSignature(a, io, slug, host, prebuilt, sums_body, &sums, sig, null, tool_env));
+                try std.testing.expectError(error.InvalidReleaseSignature, verifyReleaseSignature(a, io, slug, tracked, prebuilt, sums_body, &sums, sig, null, tool_env));
+            }
+            // The third key with its own release.pub, the other purpose, an OpenSSL signature, no signature.
+            for ([_]?[]const u8{ sigs[2], git_sig.stdout, "\x30\x45 raw OpenSSL bytes", null }) |sig| {
+                try std.testing.expectError(error.InvalidReleaseSignature, verifyReleaseSignature(a, io, slug, host, prebuilt, sums_body, &sums, sig, pubs[2].canonical_line, tool_env));
+            }
+            // A changed list, and no ssh-keygen.
+            try std.testing.expectError(error.InvalidReleaseSignature, verifyReleaseSignature(a, io, slug, host, prebuilt, sums_body ++ "x", &sums, sigs[0], null, tool_env));
+            try std.testing.expectError(error.InvalidReleaseSignature, verifyReleaseSignature(a, io, slug, host, prebuilt, sums_body, &sums, sigs[0], null, .{ .path_override = "/nonexistent" }));
+        }
+    }
 
-    // 1. Official repo + valid non-official key/sig via release.pem -> refused by OFFICIAL_RELEASE_KEY_SHA256 pin (prebuilt AND source!).
-    const h_none: PrebuiltHost = .{ .os = "macos", .arch = "arm64" };
-    try std.testing.expectError(
-        error.InvalidReleaseSignature,
-        verifyReleaseSignature(a, io, "quicksilver-ai/quicksilver", h_none, true, sums_body, &empty_sums, sig_bytes, pub_bytes, null, tool_env),
-    );
-    try std.testing.expectError(
-        error.InvalidReleaseSignature,
-        verifyReleaseSignature(a, io, "quicksilver-ai/quicksilver", h_none, false, sums_body, &empty_sums, sig_bytes, pub_bytes, null, tool_env),
-    );
-
-    // 2. Official repo ignores allowed_signers and still refuses non-official key.
-    try std.testing.expectError(
-        error.InvalidReleaseSignature,
-        verifyReleaseSignature(a, io, "quicksilver-ai/quicksilver", h_tp_pinned, true, sums_body, &empty_sums, sig_bytes, pub_bytes, null, tool_env),
-    );
-
-    // 3. Official repo + QPK_RELEASE_KEY -> hard-refused in release builds.
-    const h_key: PrebuiltHost = .{
-        .os = "macos",
-        .arch = "arm64",
-        .release_key_path = pub_path,
-    };
-    try std.testing.expectError(
-        error.InvalidReleaseSignature,
-        verifyReleaseSignature(a, io, "quicksilver-ai/quicksilver", h_key, true, sums_body, &empty_sums, sig_bytes, pub_bytes, null, tool_env),
-    );
-
-    // 4. Official repo + QPK_RELEASE_KEY_SHA256 (even matching the valid key!) -> hard-refused in release builds.
-    const h_sha: PrebuiltHost = .{
-        .os = "macos",
-        .arch = "arm64",
-        .release_key_sha256 = &pub_spki_fp,
-    };
-    try std.testing.expectError(
-        error.InvalidReleaseSignature,
-        verifyReleaseSignature(a, io, "quicksilver-ai/quicksilver", h_sha, true, sums_body, &empty_sums, sig_bytes, pub_bytes, null, tool_env),
-    );
-
-    // 5. Third-party repo + QPK_RELEASE_KEY or QPK_RELEASE_KEY_SHA256 -> hard-refused in release builds.
-    try std.testing.expectError(
-        error.InvalidReleaseSignature,
-        verifyReleaseSignature(a, io, "thirdparty/repo", h_key, true, sums_body, &empty_sums, ssh_sig_bytes, null, ssh_pub.canonical_line, tool_env),
-    );
-    try std.testing.expectError(
-        error.InvalidReleaseSignature,
-        verifyReleaseSignature(a, io, "thirdparty/repo", h_sha, true, sums_body, &empty_sums, ssh_sig_bytes, null, ssh_pub.canonical_line, tool_env),
-    );
-
-    // 6. Third-party repo without trusted key -> D2 source fallback.
+    // Another publisher has only its own keys.
+    try std.testing.expectEqual(SignatureVerdict.verified, try verifyReleaseSignature(a, io, "thirdparty/repo", host, true, sums_body, &sums, sigs[2], pubs[2].canonical_line, tool_env));
+    try std.testing.expectError(error.InvalidReleaseSignature, verifyReleaseSignature(a, io, "thirdparty/repo", host, true, sums_body, &sums, sigs[0], pubs[0].canonical_line, tool_env));
     try std.testing.expectEqual(
         SignatureVerdict.untrusted_third_party_fallback,
-        try verifyReleaseSignature(a, io, "thirdparty/repo", h_none, true, sums_body, &empty_sums, ssh_sig_bytes, null, ssh_pub.canonical_line, tool_env),
+        try verifyReleaseSignature(a, io, "unknown/repo", host, true, sums_body, &sums, sigs[2], pubs[2].canonical_line, tool_env),
     );
 }
 

@@ -98,6 +98,7 @@ pub const streamShouldBufferForTools = tools.streamShouldBufferForTools;
 pub const toolCallFinishReason = tools.toolCallFinishReason;
 pub const shouldParseToolCalls = tools.shouldParseToolCalls;
 pub const forcedToolOpenerAlloc = tools.forcedToolOpenerAlloc;
+pub const forcedToolOpenerSpansAlloc = tools.forcedToolOpenerSpansAlloc;
 
 pub fn validateToolChoice(val: std.json.Value) Error!ToolChoice {
     diag.clear();
@@ -124,6 +125,11 @@ pub fn resolveForcedTool(choice: ToolChoice, tools_val: ?std.json.Value) Error!?
 pub fn validateTemplateKwargs(val: std.json.Value) error{InvalidArg}!void {
     diag.clear();
     return normalize.validateTemplateKwargs(val);
+}
+
+pub fn validateTools(val: std.json.Value) error{InvalidArg}!void {
+    diag.clear();
+    return normalize.validateTools(val);
 }
 
 /// Explicit encoding flags (D5/D6): no defaults so every endpoint states its policy.

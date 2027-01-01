@@ -6,19 +6,22 @@
 //!   `LOCK_EX` during `qpk store gc` and `.staging/` sweep).
 //! - `.staging/<tmp>/`: ephemeral per-operation staging directories on the same filesystem, and the
 //!   large temporary folders of `TempFolder`.
-//! - `src/<prepared_sha256>/`: immutable read-only source entries (`tree/` + `marker`).
+//! - `src/<prepared_sha256>/`: immutable read-only source entries (`tree/` + `marker`, and `origin` for
+//!   a package that qpk has adapted).
 //! - `built/<build_key>/`: immutable read-only built entries (`tree/` + `marker`), where
-//!   `build_key` is the exact `qpk-build-v4` digest from `approval.zig`.
+//!   `build_key` is the exact build key from `approval.zig`.
 //!
 //! Path-isolation invariant: no `$QUICKPACK_HOME/store/...` path is ever written to
 //! `quickpack.lock`, `quickpack.yaml`, `qpk run` environment, or `qpk path` output.
 const std = @import("std");
 const fsopen = @import("fsopen");
+const process_scope = @import("process_scope.zig");
 const manifest = @import("manifest.zig");
 const home_env_mod = @import("home_env.zig");
 const receipt_mod = @import("receipt.zig");
 const lock_reader = @import("lock_reader.zig");
 const store = @import("store.zig");
+const ADAPTER_REVISION = @import("adapter.zig").ADAPTER_REVISION;
 
 const Allocator = std.mem.Allocator;
 
@@ -46,6 +49,29 @@ pub const EntryMarker = struct {
     prepared_sha256: [64]u8,
     built_tree_sha256: ?[64]u8 = null,
 };
+
+/// What an adapter of qpk made a source tree from. The tree itself proves only its own digest.
+/// The file `origin` beside it holds this text, and is there only if the install that stored the tree
+/// had fetched the source itself. A file of its own, because older versions of qpk take a marker with
+/// a new line for a damaged one.
+pub const Origin = struct {
+    source_sha256: *const [64]u8,
+    adapter: []const u8,
+    /// The adapter writes it into the package.
+    package: []const u8,
+
+    const FILE = "origin";
+
+    fn textAlloc(self: *const Origin, a: Allocator, prepared_sha256: *const [64]u8) Allocator.Error![]u8 {
+        return std.fmt.allocPrint(
+            a,
+            "format=v1\nsource_sha256={s}\nadapter={s}\nadapter_revision={d}\npackage={s}\nprepared_sha256={s}\n",
+            .{ self.source_sha256, self.adapter, ADAPTER_REVISION, self.package, prepared_sha256 },
+        );
+    }
+};
+
+pub const OriginState = enum { no_entry, unknown, same };
 
 pub const LookupOutcome = union(enum) {
     miss,
@@ -371,10 +397,18 @@ pub const GlobalStore = struct {
         errdefer store_dir.close();
         fsopen.tryChmodFd(store_dir.fd, 0o700);
 
-        var lock = fsopen.openAndLockAt(a, store_dir.fd, ".lock", lock_mode) catch |err| return mapFsErr(err);
+        // Null: a read-only disk without a lock file, in `.shared` mode only.
+        const lock_fd = fsopen.openLockFileForModeAt(a, store_dir.fd, ".lock", lock_mode) catch |err| return mapFsErr(err);
+        var lock: ?fsopen.FileLock = if (lock_fd) |fd| .{ .fd = fd } else null;
         errdefer if (lock) |*l| l.release();
-        // `openAndLockAt(..., .shared)` returns `null` ONLY on `EROFS` when `.lock` is absent.
-        if (lock == null and lock_mode != .shared) return error.IoFailed;
+        if (lock_fd) |fd| {
+            const exclusive = lock_mode != .shared;
+            const acquired_now = fsopen.flockTry(fd, exclusive) catch |err| return mapFsErr(err);
+            if (!acquired_now) {
+                std.debug.print("qpk: waiting for another qpk process that uses the shared store ({s}/store/.lock)...\n", .{anchor.home_path});
+                fsopen.flockBlocking(fd, exclusive) catch |err| return mapFsErr(err);
+            }
+        }
         var read_only = lock == null;
 
         var src_dir = try openSubdirForLockMode(a, store_dir.fd, "src", lock_mode, missing, &read_only);
@@ -561,8 +595,8 @@ pub const GlobalStore = struct {
             if (err != error.StoreCorrupted) return err;
             if (offline) {
                 std.debug.print(
-                    "qpk: the stored copy of '{s}' is damaged; run `qpk install` without `--offline` to replace it\n",
-                    .{package},
+                    "qpk: the stored copy of '{s}' is damaged; run {f} without `--offline` to replace it\n",
+                    .{ package, process_scope.here(&.{.{ .id = .install }}) },
                 );
                 return err;
             }
@@ -658,22 +692,44 @@ pub const GlobalStore = struct {
         return .{ .hit = .{ .clone_mode = mode, .tree_sha256 = entry.treeSha256() } };
     }
 
+    /// Whether `store/src/<prepared_sha256>/` says that it was made from `origin`. An `origin` file that
+    /// is missing, damaged or about something else is `.unknown`, never an error. Does not check the tree.
+    pub fn srcOrigin(self: *const GlobalStore, prepared_sha256: *const [64]u8, origin: *const Origin) Allocator.Error!OriginState {
+        const bucket = self.bucketDir(.src) orelse return .no_entry;
+        const opened = fsopen.openDirOptional(self.allocator, bucket.fd, prepared_sha256, .{ .source = .walk, .max_bytes = 0 }) catch |err|
+            return if (err == fsopen.Error.OutOfMemory) error.OutOfMemory else .unknown;
+        var entry = opened orelse return .no_entry;
+        defer entry.close();
+        return if (try self.hasOrigin(entry.fd, prepared_sha256, origin)) .same else .unknown;
+    }
+
+    fn hasOrigin(self: *const GlobalStore, entry_fd: fsopen.Fd, prepared_sha256: *const [64]u8, origin: *const Origin) Allocator.Error!bool {
+        const want = try origin.textAlloc(self.allocator, prepared_sha256);
+        defer self.allocator.free(want);
+        const have = fsopen.readAlloc(self.allocator, entry_fd, Origin.FILE, .{ .source = .project, .max_bytes = MARKER_MAX_BYTES }) catch |err|
+            return if (err == fsopen.Error.OutOfMemory) error.OutOfMemory else false;
+        defer self.allocator.free(have);
+        return std.mem.eql(u8, have, want);
+    }
+
     /// Like `publishSrc`, returning `.blocked` on `EROFS`/`ENOSPC` instead of aborting so
     /// optional shared-store cache population degrades cleanly (#1628).
+    /// `origin`: only for a tree that an adapter made from a source that this install has fetched.
     pub fn tryPublishSrc(
         self: *const GlobalStore,
         prepared_sha256: *const [64]u8,
         src_tree_fd: fsopen.Fd,
         package: []const u8,
+        origin: ?*const Origin,
     ) Error!PublishOutcome {
-        _ = self.publish(.src, prepared_sha256, prepared_sha256, src_tree_fd, package) catch |err|
+        _ = self.publish(.src, prepared_sha256, prepared_sha256, src_tree_fd, package, origin) catch |err|
             return .{ .blocked = storageBlockOf(err) orelse return err };
         return .published;
     }
 
     /// Atomically publishes `src_tree_fd` into `store/src/<prepared_sha256>/` using the
     /// Design v1.4 publish order: populate `.staging/<tmp>/tree` -> write `marker` ->
-    /// chmod children read-only -> recursive fsync -> `renameExclusiveAtZ` (`RENAME_EXCL` /
+    /// chmod children read-only -> `flushAndMoveTreeAt` (recursive fsync, then `RENAME_EXCL` /
     /// `RENAME_NOREPLACE`) -> lock down root `0555` + fsync parent.
     /// On `EEXIST`, verifies the existing entry: a good one wins and staging is discarded, a damaged
     /// one is replaced (`openOrDropDamaged`).
@@ -682,7 +738,7 @@ pub const GlobalStore = struct {
         prepared_sha256: *const [64]u8,
         src_tree_fd: fsopen.Fd,
     ) Error!void {
-        _ = try self.publish(.src, prepared_sha256, prepared_sha256, src_tree_fd, prepared_sha256);
+        _ = try self.publish(.src, prepared_sha256, prepared_sha256, src_tree_fd, prepared_sha256, null);
     }
 
     /// Like `publishBuilt`, returning `.blocked` on `EROFS`/`ENOSPC` instead of aborting so
@@ -694,7 +750,7 @@ pub const GlobalStore = struct {
         built_tree_fd: fsopen.Fd,
         package: []const u8,
     ) Error!PublishBuiltOutcome {
-        const digest = self.publish(.built, build_key, prepared_sha256, built_tree_fd, package) catch |err|
+        const digest = self.publish(.built, build_key, prepared_sha256, built_tree_fd, package, null) catch |err|
             return .{ .blocked = storageBlockOf(err) orelse return err };
         return .{ .published = digest };
     }
@@ -707,10 +763,11 @@ pub const GlobalStore = struct {
         prepared_sha256: *const [64]u8,
         built_tree_fd: fsopen.Fd,
     ) Error![64]u8 {
-        return self.publish(.built, build_key, prepared_sha256, built_tree_fd, build_key);
+        return self.publish(.built, build_key, prepared_sha256, built_tree_fd, build_key, null);
     }
 
     /// Returns the digest of the published entry, or of the good entry that was there first.
+    /// With `origin`, an entry that does not have it is replaced as a whole: nothing is added to it.
     fn publish(
         self: *const GlobalStore,
         kind: MarkerKind,
@@ -718,6 +775,7 @@ pub const GlobalStore = struct {
         prepared_sha256: *const [64]u8,
         input_tree_fd: fsopen.Fd,
         package: []const u8,
+        origin: ?*const Origin,
     ) Error![64]u8 {
         if (!isLowerHex64(key_hex) or !isLowerHex64(prepared_sha256)) return error.PathEscape;
         if (self.read_only) return error.ReadOnlyStore;
@@ -760,16 +818,19 @@ pub const GlobalStore = struct {
             .source = .project,
             .max_bytes = 0,
         }) catch |err| return mapFsErr(err);
+        if (origin) |o| {
+            const origin_bytes = try o.textAlloc(self.allocator, prepared_sha256);
+            defer self.allocator.free(origin_bytes);
+            fsopen.replaceFile(self.allocator, stg_entry.fd, Origin.FILE, origin_bytes, .{ .source = .project, .max_bytes = 0 }) catch |err| return mapFsErr(err);
+        }
 
-        // Chmod all files/subdirs inside staging read-only, then recursively fsync before rename.
         fsopen.chmodTreeChildrenReadOnlyAt(self.allocator, stg_entry.fd) catch |err| return mapFsErr(err);
-        fsopen.syncTreeAt(self.allocator, stg_entry.fd) catch |err| return mapFsErr(err);
 
         const key_z = try self.allocator.dupeSentinel(u8, key_hex, 0);
         defer self.allocator.free(key_z);
-        // A second try is needed only if the name held a damaged entry or another install just moved one.
+        // A second try is needed only if the name held an entry that is replaced or another install just moved one.
         for (0..PUBLISH_ATTEMPTS) |_| {
-            const outcome = fsopen.renameExclusiveAtZ(staging_dir.fd, stg_name, target_parent.fd, key_z) catch |err| return mapFsErr(err);
+            const outcome = fsopen.flushAndMoveTreeAt(self.allocator, staging_dir.fd, stg_name, target_parent.fd, key_z, .put_new) catch |err| return mapFsErr(err);
             switch (outcome) {
                 .renamed => {
                     keep_staging = true;
@@ -781,11 +842,22 @@ pub const GlobalStore = struct {
                 .already_exists => {
                     var winner = (try self.openOrDropDamaged(kind, key_hex, prepared_sha256, package, false)) orelse continue;
                     winner.tree.close();
+                    if (origin) |o| {
+                        var seen = (fsopen.openDirOptional(self.allocator, target_parent.fd, key_hex, .{ .source = .walk, .max_bytes = 0 }) catch |err| return mapFsErr(err)) orelse continue;
+                        defer seen.close();
+                        if (!try self.hasOrigin(seen.fd, prepared_sha256, o)) {
+                            // Another install may still copy from it, so it stays in `.staging/` until a
+                            // sweep has the store for itself.
+                            const moved = fsopen.moveToStagingAt(self.allocator, target_parent.fd, key_hex, staging_dir.fd, .{ .seen = seen.fd }) catch |err| return mapFsErr(err);
+                            if (moved) |name| self.allocator.free(name);
+                            continue;
+                        }
+                    }
                     return winner.treeSha256();
                 },
             }
         }
-        std.debug.print("qpk: the stored copy of '{s}' cannot be replaced; run `qpk store gc`\n", .{package});
+        std.debug.print("qpk: the stored copy of '{s}' cannot be replaced; run {f}\n", .{ package, process_scope.here(&.{.{ .id = .store_gc }}) });
         return error.StoreCorrupted;
     }
 
@@ -888,16 +960,19 @@ pub const GlobalStore = struct {
             .max_bytes = 0,
         }) catch |err| return mapFsErr(err);
         fsopen.chmodTreeChildrenReadOnlyAt(a, stg_entry.fd) catch |err| return mapFsErr(err);
-        fsopen.syncTreeAt(a, stg_entry.fd) catch |err| return mapFsErr(err);
 
         const key_z = try a.dupeSentinel(u8, build_key, 0);
         defer a.free(key_z);
-        _ = fsopen.removeTreeViaStagingAt(a, built_dir.fd, build_key, staging_dir.fd, .any) catch |err| return mapFsErr(err);
-        const outcome = fsopen.renameExclusiveAtZ(staging_dir.fd, stg_name, built_dir.fd, key_z) catch |err| return mapFsErr(err);
-        if (outcome == .renamed) {
-            keep_staging = true;
-            fsopen.chmodDirNoFollowAtZ(built_dir.fd, key_z, 0o555) catch |err| return mapFsErr(err);
-            _ = fsopen.syncFd(built_dir.fd) catch |err| return mapFsErr(err);
+        // The first try finds the old build, after the new one is on the disk. Only then the old one goes.
+        for (0..2) |_| {
+            const outcome = fsopen.flushAndMoveTreeAt(a, staging_dir.fd, stg_name, built_dir.fd, key_z, .put_new) catch |err| return mapFsErr(err);
+            if (outcome == .renamed) {
+                keep_staging = true;
+                fsopen.chmodDirNoFollowAtZ(built_dir.fd, key_z, 0o555) catch |err| return mapFsErr(err);
+                _ = fsopen.syncFd(built_dir.fd) catch |err| return mapFsErr(err);
+                return;
+            }
+            _ = fsopen.removeTreeViaStagingAt(a, built_dir.fd, build_key, staging_dir.fd, .any) catch |err| return mapFsErr(err);
         }
     }
 };
@@ -1006,8 +1081,16 @@ fn collectKeepKeysFromProjectDir(
         .max_bytes = 0,
     }, .file) catch |err| return mapFsErr(err);
     if (lf_stat != null) {
-        var rd = lock_reader.read(a, project_dir_fd, manifest.LOCK_FILE, manifest.LOCK_FILE, .{
-            .command = "",
+        const here = std.mem.eql(u8, project_path, ".");
+        const lock_path = if (here)
+            try a.dupe(u8, manifest.LOCK_FILE)
+        else
+            try std.fmt.allocPrint(a, "{s}/{s}", .{ project_path, manifest.LOCK_FILE });
+        defer a.free(lock_path);
+        var rd = lock_reader.read(a, project_dir_fd, manifest.LOCK_FILE, lock_path, .{
+            .command = "qpk store",
+            // The other folder is that of the user's packages.
+            .scope = if (here) process_scope.get() else .user,
             .missing = .empty,
             .legacy_v1 = .allow,
             .earlier_v4 = .refuse,
@@ -2015,10 +2098,81 @@ test "error-path: GlobalStore.tryPublishSrc" {
         fn body(alloc: Allocator, store_ptr: *const GlobalStore, d: *const [64]u8, pfd: fsopen.Fd) !void {
             var gs_copy = store_ptr.*;
             gs_copy.allocator = alloc;
-            _ = try gs_copy.tryPublishSrc(d, pfd, "pkg");
+            _ = try gs_copy.tryPublishSrc(d, pfd, "pkg", null);
         }
     }.body, .{ &gs, &dig, pdir.fd });
     try std.testing.expect(runs >= 1);
+}
+
+test "error-path: GlobalStore.srcOrigin, GlobalStore.hasOrigin, Origin.textAlloc" {
+    const qsgate = @import("qsgate");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/a.txt", .data = "hi\n" });
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+    var tmp_dir = try fsopen.openDir(a, fsopen.CWD, tmp_abs, .{ .source = .typed, .max_bytes = 0 });
+    defer tmp_dir.close();
+    var pdir = try fsopen.openDirBeneath(a, tmp_dir.fd, "pkg");
+    defer pdir.close();
+    const dig = try hashTreeFd(a, pdir.fd);
+    const qpk_home = try std.fmt.allocPrint(a, "{s}/qpk-origin", .{tmp_abs});
+    defer a.free(qpk_home);
+    var gs = try GlobalStore.open(a, .{ .quickpack_home = qpk_home }, .shared);
+    defer gs.close();
+    const src_1: [64]u8 = @splat('1');
+    const src_2: [64]u8 = @splat('2');
+    const one: Origin = .{ .source_sha256 = &src_1, .adapter = "raw_asset", .package = "pkg" };
+    const others = [_]Origin{
+        .{ .source_sha256 = &src_2, .adapter = "raw_asset", .package = "pkg" },
+        .{ .source_sha256 = &src_1, .adapter = "hf_model", .package = "pkg" },
+        .{ .source_sha256 = &src_1, .adapter = "raw_asset", .package = "pkg2" },
+    };
+    try std.testing.expectEqual(OriginState.no_entry, try gs.srcOrigin(&dig, &one));
+
+    // An entry from a version of qpk without the record, which another install has open.
+    try gs.publishSrc(&dig, pdir.fd);
+    try std.testing.expectEqual(OriginState.unknown, try gs.srcOrigin(&dig, &one));
+    var old = try fsopen.openDirBeneath(a, gs.src_dir.?.fd, &dig);
+    defer old.close();
+    // A publish without a record keeps a good entry; one with a record replaces it as a whole.
+    try std.testing.expectEqual(PublishOutcome.published, try gs.tryPublishSrc(&dig, pdir.fd, "pkg", null));
+    try std.testing.expectEqual(OriginState.unknown, try gs.srcOrigin(&dig, &one));
+    try std.testing.expectEqual(PublishOutcome.published, try gs.tryPublishSrc(&dig, pdir.fd, "pkg", &one));
+    try std.testing.expectEqual(OriginState.same, try gs.srcOrigin(&dig, &one));
+    try std.testing.expect(try gs.hasValidSrcOffline(&dig, "pkg"));
+    const still = try fsopen.readAlloc(a, old.fd, "tree/a.txt", .{ .source = .project, .max_bytes = 16 });
+    defer a.free(still);
+    try std.testing.expectEqualStrings("hi\n", still);
+    try std.testing.expect((try fsopen.statOptional(a, old.fd, Origin.FILE, .{ .source = .project, .max_bytes = 0 }, .file)) == null);
+
+    for (&others) |*other| {
+        try std.testing.expectEqual(OriginState.unknown, try gs.srcOrigin(&dig, other));
+        _ = try gs.tryPublishSrc(&dig, pdir.fd, "pkg", other);
+        try std.testing.expectEqual(OriginState.same, try gs.srcOrigin(&dig, other));
+        try std.testing.expectEqual(OriginState.unknown, try gs.srcOrigin(&dig, &one));
+    }
+
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, store_ptr: *const GlobalStore, d: *const [64]u8, pfd: fsopen.Fd, first: *const Origin, second: *const Origin) !void {
+            var gs_copy = store_ptr.*;
+            gs_copy.allocator = alloc;
+            for ([_]*const Origin{ first, second }) |origin| {
+                _ = try gs_copy.tryPublishSrc(d, pfd, "pkg", origin);
+                try std.testing.expectEqual(OriginState.same, try gs_copy.srcOrigin(d, origin));
+                var entry = try fsopen.openDirBeneath(alloc, gs_copy.src_dir.?.fd, d);
+                defer entry.close();
+                try std.testing.expect(try gs_copy.hasOrigin(entry.fd, d, origin));
+                const text = try origin.textAlloc(alloc, d);
+                defer alloc.free(text);
+                try std.testing.expect(std.mem.indexOf(u8, text, origin.adapter) != null);
+            }
+        }
+    }.body, .{ &gs, &dig, pdir.fd, &one, &others[0] });
+    try std.testing.expect(runs >= 8);
 }
 
 test "error-path: GlobalStore.tryPublishBuilt" {
@@ -2095,7 +2249,7 @@ test "error-path: GlobalStore.publish" {
         fn body(alloc: Allocator, store_ptr: *const GlobalStore, d: *const [64]u8, pfd: fsopen.Fd) !void {
             var gs_copy = store_ptr.*;
             gs_copy.allocator = alloc;
-            _ = try gs_copy.publish(.src, d, d, pfd, "pkg");
+            _ = try gs_copy.publish(.src, d, d, pfd, "pkg", null);
         }
     }.body, .{ &gs, &dig, pdir.fd });
     try std.testing.expect(runs >= 1);

@@ -6,6 +6,7 @@
 //! - Declared `StateKinds` (`.attention_only` or `.hybrid`; no default, never inferred)
 //! - Per-sequence committed `len`, `pending_len`, open leases in bind order, page list,
 //!   token history `[0, len)`, and monotonic recurrent checkpoints (`RecurrentCheckpoint`)
+//! - When the engine may free a copy of its recurrent state (`StateHandles`, `takeReleasedStates`)
 //! - Unified restore position (`restorePoint`) shared across prefix attach and sequence rewind
 //! - Per-page reference count (`refs`, `radix_refs`), GPU `pins`, lifecycle (`free`/`held`/`draining`),
 //!   and committed full-page token records for verified prefix reuse
@@ -17,6 +18,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const restore_point = @import("restore_point.zig");
+const StateHandles = @import("state_handles.zig").StateHandles;
 
 const Allocator = std.mem.Allocator;
 pub const StateKinds = restore_point.StateKinds;
@@ -54,6 +56,7 @@ pub const Error = error{
     OutOfPages,
     InvalidRewind,
     DuplicateSequence,
+    DuplicateStateHandle,
     SequenceTooLong,
     TokenMismatch,
     InvalidPage,
@@ -231,12 +234,13 @@ const PendingCowUndo = struct {
     dst_page: u32,
 };
 
+/// The tokens of an open append lie in the capacity of `SeqRecord.tokens`, behind the committed ones. A sequence has at
+/// most one open append, and it starts at `len`.
 const PendingLease = struct {
     lease_id: LeaseId,
     start_pos: u32,
     append: u32,
     old_page_count: u32,
-    tokens: []i32,
     cow_undo: ?PendingCowUndo = null,
     status: PendingStatus = .open,
 };
@@ -261,9 +265,6 @@ const SeqRecord = struct {
     recurrent_handle: u64 = 0,
 
     fn deinit(self: *SeqRecord, allocator: Allocator) void {
-        for (self.open_leases.items) |p| {
-            if (p.tokens.len > 0) allocator.free(p.tokens);
-        }
         self.open_leases.deinit(allocator);
         self.pages.deinit(allocator);
         self.tokens.deinit(allocator);
@@ -280,26 +281,46 @@ const PageRecord = struct {
     committed_tokens: ?[]i32 = null,
 };
 
+/// The tables of one lease. They belong to it alone while it is open, and `Ledger.spare_leases` keeps them for a later
+/// `bind` after that.
 const LeaseRecord = struct {
-    id: LeaseId,
-    max_pages: u32,
-    entries: []LeaseSeqEntry,
-    block_tables: []i32,
-    slot_mapping: []i32,
-    seq_lens: []i32,
-    cow_copies: []CowCopy,
-    pinned_pages: []u32,
-    pinned_len: usize,
+    id: LeaseId = invalid_lease,
+    max_pages: u32 = 0,
+    entries: std.ArrayListUnmanaged(LeaseSeqEntry) = .empty,
+    block_tables: std.ArrayListUnmanaged(i32) = .empty,
+    slot_mapping: std.ArrayListUnmanaged(i32) = .empty,
+    seq_lens: std.ArrayListUnmanaged(i32) = .empty,
+    cow_copies: std.ArrayListUnmanaged(CowCopy) = .empty,
+    pinned_pages: std.ArrayListUnmanaged(u32) = .empty,
 
     fn deinit(self: *LeaseRecord, allocator: Allocator) void {
-        allocator.free(self.entries);
-        allocator.free(self.block_tables);
-        allocator.free(self.slot_mapping);
-        allocator.free(self.seq_lens);
-        allocator.free(self.cow_copies);
-        allocator.free(self.pinned_pages);
+        self.entries.deinit(allocator);
+        self.block_tables.deinit(allocator);
+        self.slot_mapping.deinit(allocator);
+        self.seq_lens.deinit(allocator);
+        self.cow_copies.deinit(allocator);
+        self.pinned_pages.deinit(allocator);
+    }
+
+    /// After the lease: a view that somebody still reads shows no plausible values in a debug build.
+    fn forget(self: *LeaseRecord) void {
+        self.id = invalid_lease;
+        @memset(self.entries.items, undefined);
+        @memset(self.block_tables.items, undefined);
+        @memset(self.slot_mapping.items, undefined);
+        @memset(self.seq_lens.items, undefined);
+        @memset(self.cow_copies.items, undefined);
+        @memset(self.pinned_pages.items, undefined);
     }
 };
+
+/// Gives `list` the length `n`. The values are not set.
+fn setLen(comptime T: type, list: *std.ArrayListUnmanaged(T), allocator: Allocator, n: usize) Error![]T {
+    list.clearRetainingCapacity();
+    list.ensureTotalCapacity(allocator, n) catch return Error.OutOfMemory;
+    list.items.len = n;
+    return list.items;
+}
 
 const AtomicSnapshot = struct {
     live_slots: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
@@ -327,6 +348,9 @@ pub const Ledger = struct {
     bound_queue_id: u64 = 0,
     pool_bound: bool = false,
     bound_pool_id: u64 = 0,
+    /// A scheduler uses this ledger. It protects an old waiting request only from its own newcomers, so a second one
+    /// could take the memory again and again.
+    has_scheduler: bool = false,
     closed: bool = false,
     faulted: bool = false,
 
@@ -340,6 +364,13 @@ pub const Ledger = struct {
 
     next_lease_id: LeaseId = 1,
     active_leases: std.ArrayListUnmanaged(LeaseRecord) = .empty,
+    /// Tables of leases that are complete. There is always room for the ones of all open leases, so `complete` cannot fail.
+    spare_leases: std.ArrayListUnmanaged(LeaseRecord) = .empty,
+    /// Only for `bind`: which items need a copy of their last page.
+    needs_cow: std.ArrayListUnmanaged(bool) = .empty,
+
+    /// The handles in all `recurrent_checkpoints`, and in the prefix cache that points here.
+    state_handles: StateHandles = .{},
 
     // Maintained counters for O(1) stats & atomic snapshots.
     live_slots: u32 = 0,
@@ -400,6 +431,10 @@ pub const Ledger = struct {
         std.debug.assert(self.active_leases.items.len == 0);
         for (self.active_leases.items) |*l| l.deinit(self.allocator);
         self.active_leases.deinit(self.allocator);
+        for (self.spare_leases.items) |*l| l.deinit(self.allocator);
+        self.spare_leases.deinit(self.allocator);
+        self.needs_cow.deinit(self.allocator);
+        self.state_handles.deinit(self.allocator);
         for (self.slots) |*s| s.deinit(self.allocator);
         for (self.pages) |*p| {
             if (p.committed_tokens) |toks| self.allocator.free(toks);
@@ -501,8 +536,8 @@ pub const Ledger = struct {
     /// - Marks `self.faulted = true` so subsequent `open`/`bind`/`planBind`/`rewind`/
     ///   `attachPrefix`/`bindQueue`/radix-retain calls fail closed with `Error.InvalidState`.
     /// - Transitions every live sequence in any active lease to `.failed` (and finalizes any
-    ///   `.ending` sequence whose open leases are cleared), frees pending token slices and
-    ///   lease dispatch tables, and clears `active_leases` WITHOUT decrementing `page.pins`
+    ///   `.ending` sequence whose open leases are cleared), frees the lease dispatch tables,
+    ///   and clears `active_leases` WITHOUT decrementing `page.pins`
     ///   or returning pinned pages to `free_pages`.
     /// - Idempotent once faulted; allows subsequent `end(..., 0, null)`, `releaseRadixPage`,
     ///   `complete(previously_issued_token, ...)`, `close()`, and `deinit()` to succeed cleanly.
@@ -512,12 +547,9 @@ pub const Ledger = struct {
         self.faulted = true;
 
         for (self.active_leases.items) |*lease| {
-            for (lease.entries) |entry| {
+            for (lease.entries.items) |entry| {
                 const seq = &self.slots[entry.seq.slot];
                 if (seq.generation != entry.seq.generation) continue;
-                for (seq.open_leases.items) |p| {
-                    if (p.tokens.len > 0) self.allocator.free(p.tokens);
-                }
                 seq.open_leases.clearRetainingCapacity();
                 seq.pending_len = seq.len;
                 if (seq.state == .live) {
@@ -642,8 +674,9 @@ pub const Ledger = struct {
 
     /// Phase-1 all-or-nothing lease bind: validates handles and queue (`queue_id != 0`; auto-binds
     /// to `queue_id` on the first successful bind and refuses any different queue afterwards),
-    /// computes copy-on-write decisions via `planBind`, allocates required pages and lease-owned
-    /// tables, and pins every referenced page. Any error leaves the ledger completely unchanged.
+    /// computes copy-on-write decisions via `planBind`, takes required pages and lease-owned
+    /// tables, and pins every referenced page. Any error leaves the state of the ledger unchanged.
+    /// The tables come from an earlier lease, so a step that is not larger than one before allocates nothing.
     pub fn bind(
         self: *Ledger,
         queue_id: u64,
@@ -658,8 +691,7 @@ pub const Ledger = struct {
         if (items.len == 0 or items.len > std.math.maxInt(i32)) return Error.InvalidArgument;
 
         // ── Step A: Pure read-only validation and resource budgeting (zero mutations) ──
-        const needs_cow = self.allocator.alloc(bool, items.len) catch return Error.OutOfMemory;
-        errdefer self.allocator.free(needs_cow);
+        const needs_cow = try setLen(bool, &self.needs_cow, self.allocator, items.len);
 
         const plan = try self.planBind(items, opts, needs_cow);
         for (items) |item| {
@@ -674,30 +706,20 @@ pub const Ledger = struct {
         const bt_elems: usize = items.len * @as(usize, table_max_pages);
         const max_pinned_bound: usize = plan.max_pinned_bound;
 
-        // ── Step B: Pre-allocate ALL lease tables & reserve sequence capacities (zero state mutations) ──
-        const entries = self.allocator.alloc(LeaseSeqEntry, items.len) catch return Error.OutOfMemory;
-        errdefer self.allocator.free(entries);
-        const block_tables = self.allocator.alloc(i32, bt_elems) catch return Error.OutOfMemory;
-        errdefer self.allocator.free(block_tables);
-        const slot_mapping = self.allocator.alloc(i32, total_appends) catch return Error.OutOfMemory;
-        errdefer self.allocator.free(slot_mapping);
-        const seq_lens = self.allocator.alloc(i32, items.len) catch return Error.OutOfMemory;
-        errdefer self.allocator.free(seq_lens);
-        const cow_copies = self.allocator.alloc(CowCopy, total_cow) catch return Error.OutOfMemory;
-        errdefer self.allocator.free(cow_copies);
-        const pinned_scratch = self.allocator.alloc(u32, max_pinned_bound) catch return Error.OutOfMemory;
-        errdefer self.allocator.free(pinned_scratch);
+        // ── Step B: Reserve ALL lease tables & sequence capacities (zero state mutations) ──
+        // Until step C the lease stays in the spare list, so an error has nothing to give back.
+        const spares = @max(self.spare_leases.items.len, 1);
+        self.spare_leases.ensureTotalCapacity(self.allocator, self.active_leases.items.len + spares) catch return Error.OutOfMemory;
+        if (self.spare_leases.items.len == 0) self.spare_leases.appendAssumeCapacity(.{});
+        const lease = &self.spare_leases.items[self.spare_leases.items.len - 1];
+        const entries = try setLen(LeaseSeqEntry, &lease.entries, self.allocator, items.len);
+        const block_tables = try setLen(i32, &lease.block_tables, self.allocator, bt_elems);
+        const slot_mapping = try setLen(i32, &lease.slot_mapping, self.allocator, total_appends);
+        const seq_lens = try setLen(i32, &lease.seq_lens, self.allocator, items.len);
+        const cow_copies = try setLen(CowCopy, &lease.cow_copies, self.allocator, total_cow);
+        const pinned_scratch = try setLen(u32, &lease.pinned_pages, self.allocator, max_pinned_bound);
 
-        const staged_tokens = self.allocator.alloc([]i32, items.len) catch return Error.OutOfMemory;
-        var staged_count: usize = 0;
-        errdefer {
-            for (0..staged_count) |k| {
-                if (staged_tokens[k].len > 0) self.allocator.free(staged_tokens[k]);
-            }
-            self.allocator.free(staged_tokens);
-        }
-
-        for (items, 0..) |item, i| {
+        for (items) |item| {
             const seq = &self.slots[item.seq.slot];
             const start_pos: u32 = seq.pending_len;
             const end_pos: u32 = start_pos + item.append;
@@ -705,12 +727,6 @@ pub const Ledger = struct {
             seq.pages.ensureTotalCapacity(self.allocator, needed_pages) catch return Error.OutOfMemory;
             seq.tokens.ensureTotalCapacity(self.allocator, end_pos) catch return Error.OutOfMemory;
             seq.open_leases.ensureTotalCapacity(self.allocator, seq.open_leases.items.len + 1) catch return Error.OutOfMemory;
-            if (item.append > 0) {
-                staged_tokens[i] = self.allocator.dupe(i32, item.tokens) catch return Error.OutOfMemory;
-            } else {
-                staged_tokens[i] = &.{};
-            }
-            staged_count = i + 1;
         }
         self.active_leases.ensureTotalCapacity(self.allocator, self.active_leases.items.len + 1) catch return Error.OutOfMemory;
 
@@ -785,33 +801,25 @@ pub const Ledger = struct {
                 .slot_mapping_offset = map_off,
                 .num_pages = needed_pages,
             };
+            if (item.append > 0) {
+                std.debug.assert(start_pos == seq.tokens.items.len);
+                @memcpy(seq.tokens.unusedCapacitySlice()[0..item.append], item.tokens);
+            }
             seq.open_leases.appendAssumeCapacity(.{
                 .lease_id = lease_id,
                 .start_pos = start_pos,
                 .append = item.append,
                 .old_page_count = old_pages,
-                .tokens = staged_tokens[i],
                 .cow_undo = cow_undo,
                 .status = .open,
             });
             seq.pending_len = end_pos;
         }
-        // Ownership of individual staged_tokens[i] moved into seq.open_leases; free outer slices only.
         std.debug.assert(cow_cursor == total_cow);
-        self.allocator.free(needs_cow);
-        self.allocator.free(staged_tokens);
-
-        self.active_leases.appendAssumeCapacity(.{
-            .id = lease_id,
-            .max_pages = table_max_pages,
-            .entries = entries,
-            .block_tables = block_tables,
-            .slot_mapping = slot_mapping,
-            .seq_lens = seq_lens,
-            .cow_copies = cow_copies,
-            .pinned_pages = pinned_scratch,
-            .pinned_len = pinned_len,
-        });
+        lease.id = lease_id;
+        lease.max_pages = table_max_pages;
+        lease.pinned_pages.shrinkRetainingCapacity(pinned_len);
+        self.active_leases.appendAssumeCapacity(self.spare_leases.pop().?);
         // Lock ledger to `queue_id` on the first successful bind (infallible commit).
         self.queue_bound = true;
         self.bound_queue_id = queue_id;
@@ -827,12 +835,12 @@ pub const Ledger = struct {
                 return .{
                     .id = l.id,
                     .max_pages = l.max_pages,
-                    .entries = l.entries,
-                    .block_tables = l.block_tables,
-                    .slot_mapping = l.slot_mapping,
-                    .seq_lens = l.seq_lens,
-                    .cow_copies = l.cow_copies,
-                    .pinned_pages = l.pinned_pages[0..l.pinned_len],
+                    .entries = l.entries.items,
+                    .block_tables = l.block_tables.items,
+                    .slot_mapping = l.slot_mapping.items,
+                    .seq_lens = l.seq_lens.items,
+                    .cow_copies = l.cow_copies.items,
+                    .pinned_pages = l.pinned_pages.items,
                 };
             }
         }
@@ -860,11 +868,14 @@ pub const Ledger = struct {
         }
         const lease_idx = found_idx orelse return; // Already completed: idempotent no-op.
         var lease = self.active_leases.orderedRemove(lease_idx);
-        defer lease.deinit(self.allocator);
+        defer {
+            lease.forget();
+            self.spare_leases.appendAssumeCapacity(lease);
+        }
 
         // Process sequence-side lease completions BEFORE dropping pins so unsubmitted
         // COW cancellations can restore `src_page` while it is still guaranteed pinned.
-        for (lease.entries) |entry| {
+        for (lease.entries.items) |entry| {
             const seq = &self.slots[entry.seq.slot];
             // Locate this lease in seq.open_leases.
             var p_idx: ?usize = null;
@@ -879,7 +890,6 @@ pub const Ledger = struct {
                 if (outcome == .cancelled and is_tail and seq.state == .live) {
                     // Clean rollback of an unsubmitted trailing step: restore COW & release tail pages.
                     const pend = seq.open_leases.pop().?;
-                    if (pend.tokens.len > 0) self.allocator.free(pend.tokens);
                     while (seq.pages.items.len > pend.old_page_count) {
                         const tail_pid = seq.pages.pop().?;
                         self.decrementPageRef(tail_pid);
@@ -909,15 +919,44 @@ pub const Ledger = struct {
         }
 
         // Release every pin held by this lease; draining pages with pins == 0 return to free_pages.
-        for (lease.pinned_pages[0..lease.pinned_len]) |pid| {
+        for (lease.pinned_pages.items) |pid| {
             self.unpinPage(pid);
         }
         self.publishAtomicStats();
     }
 
     /// Record (or update) a recurrent (SSM/GDN) checkpoint at committed `token_pos` (`<= seq.len`)
-    /// for a `.hybrid` ledger. Refused with `InvalidConfig` on `.attention_only` ledgers.
+    /// for a `.hybrid` ledger. Refused with `InvalidConfig` on `.attention_only` ledgers, and with
+    /// `DuplicateStateHandle` if the ledger still knows the handle from another place.
     pub fn recordRecurrentCheckpoint(
+        self: *Ledger,
+        handle: SeqHandle,
+        token_pos: u32,
+        state_handle: u64,
+    ) Error!void {
+        try self.prepareRecurrentCheckpoint(handle, token_pos, state_handle);
+        const seq = try self.resolveLiveSeq(handle);
+        if (token_pos > seq.len) return Error.InvalidArgument;
+
+        var i: usize = seq.recurrent_checkpoints.items.len;
+        while (i > 0 and seq.recurrent_checkpoints.items[i - 1].token_pos > token_pos) i -= 1;
+        if (i > 0 and seq.recurrent_checkpoints.items[i - 1].token_pos == token_pos) {
+            const checkpoint = &seq.recurrent_checkpoints.items[i - 1];
+            const old = checkpoint.state_handle;
+            if (old == state_handle) return;
+            self.state_handles.keep(state_handle);
+            checkpoint.state_handle = state_handle;
+            self.state_handles.drop(old);
+        } else {
+            self.state_handles.keep(state_handle);
+            seq.recurrent_checkpoints.insertAssumeCapacity(i, .{ .token_pos = token_pos, .state_handle = state_handle });
+        }
+        seq.recurrent_handle = seq.recurrent_checkpoints.items[seq.recurrent_checkpoints.items.len - 1].state_handle;
+    }
+
+    /// All that can refuse a `recordRecurrentCheckpoint` at `token_pos`, except a position after the end. After a
+    /// success, that call cannot fail. So a caller that first adds the tokens can ask before it changes anything.
+    pub fn prepareRecurrentCheckpoint(
         self: *Ledger,
         handle: SeqHandle,
         token_pos: u32,
@@ -929,30 +968,22 @@ pub const Ledger = struct {
         if (state_handle == 0) return Error.InvalidArgument;
         const seq = try self.resolveLiveSeq(handle);
         if (seq.open_leases.items.len != 0) return Error.ActiveLease;
-        if (token_pos > seq.len) return Error.InvalidArgument;
-
-        var i: usize = seq.recurrent_checkpoints.items.len;
-        while (i > 0) {
-            i -= 1;
-            if (seq.recurrent_checkpoints.items[i].token_pos == token_pos) {
-                seq.recurrent_checkpoints.items[i].state_handle = state_handle;
-                seq.recurrent_handle = seq.recurrent_checkpoints.items[seq.recurrent_checkpoints.items.len - 1].state_handle;
-                return;
+        if (self.state_handles.isKnown(state_handle)) {
+            for (seq.recurrent_checkpoints.items) |cp| {
+                if (cp.token_pos == token_pos and cp.state_handle == state_handle) return;
             }
-            if (seq.recurrent_checkpoints.items[i].token_pos < token_pos) {
-                seq.recurrent_checkpoints.insert(self.allocator, i + 1, .{
-                    .token_pos = token_pos,
-                    .state_handle = state_handle,
-                }) catch return Error.OutOfMemory;
-                seq.recurrent_handle = seq.recurrent_checkpoints.items[seq.recurrent_checkpoints.items.len - 1].state_handle;
-                return;
-            }
+            return Error.DuplicateStateHandle;
         }
-        seq.recurrent_checkpoints.insert(self.allocator, 0, .{
-            .token_pos = token_pos,
-            .state_handle = state_handle,
-        }) catch return Error.OutOfMemory;
-        seq.recurrent_handle = seq.recurrent_checkpoints.items[seq.recurrent_checkpoints.items.len - 1].state_handle;
+        self.state_handles.reserve(self.allocator) catch return Error.OutOfMemory;
+        seq.recurrent_checkpoints.ensureUnusedCapacity(self.allocator, 1) catch return Error.OutOfMemory;
+    }
+
+    /// Gives back state handles that no sequence and no cache entry keeps any more, and returns how many. Each one
+    /// comes out once. After `abandonFaulted` none comes out: nobody knows when the GPU stops using the copies.
+    pub fn takeReleasedStates(self: *Ledger, out: []u64) Error!usize {
+        try self.checkOwnerThread();
+        if (self.faulted) return 0;
+        return self.state_handles.take(out);
     }
 
     /// Shrink-only rewind of a live sequence (also serves speculative reject and restore, S05).
@@ -998,7 +1029,7 @@ pub const Ledger = struct {
         while (seq.recurrent_checkpoints.items.len > 0 and
             seq.recurrent_checkpoints.items[seq.recurrent_checkpoints.items.len - 1].token_pos > restored_len)
         {
-            _ = seq.recurrent_checkpoints.pop();
+            self.state_handles.drop(seq.recurrent_checkpoints.pop().?.state_handle);
         }
         seq.recurrent_handle = rp.recurrent_handle;
         self.publishAtomicStats();
@@ -1100,6 +1131,7 @@ pub const Ledger = struct {
         seq.tokens.ensureTotalCapacity(self.allocator, rp.token_pos) catch return Error.OutOfMemory;
         if (rp.recurrent_handle != 0) {
             seq.recurrent_checkpoints.ensureUnusedCapacity(self.allocator, 1) catch return Error.OutOfMemory;
+            self.state_handles.reserve(self.allocator) catch return Error.OutOfMemory;
         }
 
         for (page_ids[0..attach_pages]) |pid| {
@@ -1114,6 +1146,7 @@ pub const Ledger = struct {
                 .token_pos = rp.token_pos,
                 .state_handle = rp.recurrent_handle,
             });
+            self.state_handles.keep(rp.recurrent_handle);
             seq.recurrent_handle = rp.recurrent_handle;
         }
         self.publishAtomicStats();
@@ -1526,15 +1559,12 @@ pub const Ledger = struct {
         self.failed_slots += 1;
     }
 
-    fn drainSeqHead(self: *Ledger, seq: *SeqRecord) void {
+    fn drainSeqHead(_: *Ledger, seq: *SeqRecord) void {
         while (seq.open_leases.items.len > 0 and seq.open_leases.items[0].status != .open) {
             const head = seq.open_leases.orderedRemove(0);
-            defer if (head.tokens.len > 0) self.allocator.free(head.tokens);
             if (head.status == .ok and seq.state == .live) {
                 seq.len += head.append;
-                if (head.tokens.len > 0) {
-                    seq.tokens.appendSliceAssumeCapacity(head.tokens);
-                }
+                seq.tokens.items.len += head.append;
                 std.debug.assert(seq.tokens.items.len == seq.len);
             }
         }
@@ -1546,6 +1576,7 @@ pub const Ledger = struct {
         seq.len = 0;
         seq.pending_len = 0;
         seq.tokens.clearRetainingCapacity();
+        for (seq.recurrent_checkpoints.items) |cp| self.state_handles.drop(cp.state_handle);
         seq.recurrent_checkpoints.clearRetainingCapacity();
         seq.recurrent_handle = 0;
 

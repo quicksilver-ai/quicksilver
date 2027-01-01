@@ -7,11 +7,12 @@
 # arm64 wheels (`mlx-v<ver>-qs.<N>` tags).
 #
 # Delegates:
-# - key-pin verification, `release.pem` emission, and summary tables to
-#   `scripts/release-lib.sh` (shared with `scripts/prepare-qpk-release.sh`);
+# - summary tables to `scripts/release-lib.sh` (shared with `scripts/prepare-qpk-release.sh`);
 # - `SHA256SUMS` formatting and OpenSSL PEM `SHA256SUMS.sig` signing/verification
-#   to `qpk-release-sums` (the single Zig owner `packages/quickpack/src/release_sums.zig`
-#   shared with `qpk publish`).
+#   to `qpk-release-sums` (the single Zig owner `packages/quickpack/src/release_sums.zig`).
+#
+# The wheels are signed with an OpenSSL key of their own, pinned in
+# `scripts/mlx-wheel-release-key.sha256`. qpk does not trust that key.
 #
 # Usage:
 #   scripts/prepare-mlx-wheel-release.sh \
@@ -184,7 +185,15 @@ if [[ "$verify_only" -eq 0 ]]; then
   }
 fi
 
-pinned="$(qs_release_verify_pinned_key_consistency prepare-mlx-wheel-release "$repo_root")"
+pinned=$(tr -d '[:space:]' < "$repo_root/scripts/mlx-wheel-release-key.sha256")
+[[ "$pinned" =~ ^[0-9a-f]{64}$ ]] || {
+  echo "prepare-mlx-wheel-release: invalid fingerprint in scripts/mlx-wheel-release-key.sha256: '$pinned'" >&2
+  exit 1
+}
+grep -Fq "$pinned" "$repo_root/docs/QUICKPACK-SUPPORT.md" || {
+  echo "prepare-mlx-wheel-release: docs/QUICKPACK-SUPPORT.md does not name the pinned key ($pinned)" >&2
+  exit 1
+}
 
 IFS=',' read -r -a py_versions <<< "$pythons_csv"
 [[ "${#py_versions[@]}" -gt 0 ]] || { echo "prepare-mlx-wheel-release: empty --pythons" >&2; exit 2; }
@@ -481,7 +490,13 @@ print(f"prepare-mlx-wheel-release: verified {len(wheels)} wheel(s), PEP 427 RECO
 PY
 
 if [[ -n "$public_pem_file" ]]; then
-  qs_release_emit_verified_public_pem prepare-mlx-wheel-release "$public_pem_file" "$dist/release.pem" "$pinned"
+  [[ -s "$public_pem_file" ]] || { echo "prepare-mlx-wheel-release: missing or empty public PEM file: $public_pem_file" >&2; exit 1; }
+  openssl pkey -pubin -in "$public_pem_file" -outform PEM -out "$dist/release.pem"
+  actual=$(openssl pkey -pubin -in "$dist/release.pem" -outform DER | qs_release_sha256_stdin)
+  if [[ "$actual" != "$pinned" ]]; then
+    echo "::error::QPK_RELEASE_PUBLIC_PEM fingerprint ($actual) disagrees with pinned key ($pinned)" >&2
+    exit 1
+  fi
 elif [[ -e "$dist/release.pem" ]]; then
   echo "prepare-mlx-wheel-release: $dist/release.pem was not made by this script" >&2
   exit 1

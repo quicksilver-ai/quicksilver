@@ -111,3 +111,16 @@ kernels/gfx1201/k_gemv_q4_0_b4_fast.s	gfx1201	k_gemv_q4_0_b4_fast	32	48	48	-	32	
 kernels/gfx1201/k_gemv_q8_b4_fast.s	gfx1201	k_gemv_q8_b4_fast	32	48	48	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1201/k_gemv_q8_b4_k8192.s	gfx1201	k_gemv_q8_b4_k8192	128	48	48	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1201/k_lmhead_q4_0_b4_r128.s	gfx1201	k_lmhead_q4_0_b4_r128	4096	48	56	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/qs_rdna_hint_gemm_wmma_b4_i8_w256.s	gfx1151	qs_rdna_hint_gemm_wmma_b4_i8_w256	32768	72	216	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/qs_rdna_hint_gemm_wmma_b5_i8_w256.s	gfx1151	qs_rdna_hint_gemm_wmma_b5_i8_w256	32768	72	216	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/qs_rdna_hint_gemm_wmma_b6_i8_w256.s	gfx1151	qs_rdna_hint_gemm_wmma_b6_i8_w256	32768	72	216	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/qs_rdna_hint_gemm_wmma_b8_i8_w256.s	gfx1151	qs_rdna_hint_gemm_wmma_b8_i8_w256	32768	72	216	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/qs_rdna_hint_gemm_wmma_b4_i8_n256.s	gfx1151	qs_rdna_hint_gemm_wmma_b4_i8_n256	36864	72	160	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/qs_rdna_hint_gemm_wmma_b5_i8_n256.s	gfx1151	qs_rdna_hint_gemm_wmma_b5_i8_n256	36864	72	160	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/qs_rdna_hint_gemm_wmma_b6_i8_n256.s	gfx1151	qs_rdna_hint_gemm_wmma_b6_i8_n256	36864	72	160	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/qs_rdna_hint_gemm_wmma_b8_i8_n256.s	gfx1151	qs_rdna_hint_gemm_wmma_b8_i8_n256	36864	72	160	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/qs_rdna_hint_hc_up_mix_rn_b4_i8_w256.s	gfx1151	qs_rdna_hint_hc_up_mix_rn_b4_i8_w256	32768	80	160	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/qs_rdna_hint_hc_up_mix_rn_b5_i8_w256.s	gfx1151	qs_rdna_hint_hc_up_mix_rn_b5_i8_w256	32768	80	160	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/qs_rdna_hint_hc_up_mix_rn_b6_i8_w256.s	gfx1151	qs_rdna_hint_hc_up_mix_rn_b6_i8_w256	32768	80	160	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/qs_rdna_hint_hc_up_mix_rn_b8_i8_w256.s	gfx1151	qs_rdna_hint_hc_up_mix_rn_b8_i8_w256	32768	80	160	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_bf16_ba_c2048.s	gfx1151	pf_gemm_bf16_ba_c2048	34816	32	155	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x

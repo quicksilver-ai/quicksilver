@@ -6,6 +6,7 @@
 //! Philox-4x32-10 PRNG.
 
 const std = @import("std");
+const lifecycle = @import("qslifecycle");
 const abi = @import("engine_abi.zig");
 
 const Allocator = std.mem.Allocator;
@@ -375,6 +376,25 @@ inline fn scaledWeight(v: f32, max_raw: f32, temp: f64) f64 {
     return @exp(scaledLogitDiff(v, max_raw, temp));
 }
 
+/// How many of the first `weights` stay after top_p and then min_p, in the order of mlx-serve.
+/// `weights` is not empty, is sorted from high to low, starts with 1.0, and has top_k applied.
+/// `total` is the weight that top_p counts; it includes tokens that the caller left out of `weights`.
+pub fn keepCount(weights: []const f64, total: f64, top_p: f32, min_p: f32) usize {
+    var keep = weights.len;
+    if (top_p < 1.0) {
+        var cum: f64 = 0.0;
+        for (weights, 1..) |w, n| {
+            cum += w / total;
+            if (cum >= top_p) {
+                keep = n;
+                break;
+            }
+        }
+    }
+    while (keep > 1 and weights[keep - 1] < min_p) keep -= 1;
+    return keep;
+}
+
 /// Computes the deterministic filtered probability distribution over `logits` (already shaped
 /// with penalties & bias) into `scratch.candidates` and `scratch.probs` (summing to 1.0).
 /// Returns the number of active candidates `m >= 1`.
@@ -403,23 +423,27 @@ fn buildDistribution(
         return 1;
     }
 
-    // Lower cutoff from min_p: exp((v - max_raw) / temp) >= min_p  <=>  (v - max_raw) / temp >= ln(min_p).
-    const has_min_p = s.min_p > 0.0 and s.min_p < 1.0;
-    const min_p_log_thresh: f64 = if (has_min_p)
-        @log(@as(f64, s.min_p))
+    // `keepCount` decides which tokens stay. To keep the sort small, tokens that are clearly below
+    // the min_p limit are dropped while collecting, and top_p still counts their weight (`dropped`).
+    // The margin leaves a token at the limit to `keepCount`. With top_k and top_p nothing is dropped
+    // here, because the tokens that top_p counts are known only after the selection.
+    const use_top_p = s.top_p < 1.0;
+    const use_top_k = s.top_k > 0 and s.top_k < logits.len;
+    const drop_below: f64 = if (s.min_p > 0.0 and !(use_top_k and use_top_p))
+        @log(@as(f64, s.min_p)) - 1e-9
     else
         -std.math.inf(f64);
+    var dropped: f64 = 0.0;
 
     // Collect surviving finite candidates using raw logits (strictly monotone for temp > 0,
     // so descending raw-logit order is exact without `v * (1 / temp)` f32 overflow).
-    const use_top_k = s.top_k > 0 and s.top_k < logits.len;
     if (use_top_k and s.top_k <= 256) {
         // Fast bounded sorted insertion for small top_k: O(V * log K) worst-case, O(V) typical.
         const k: usize = @intCast(s.top_k);
         try scratch.candidates.ensureTotalCapacity(gpa, k);
         for (logits, 0..) |v, i| {
             if (!std.math.isFinite(v)) continue;
-            if (has_min_p and scaledLogitDiff(v, max_raw, temp) < min_p_log_thresh) continue;
+            if (scaledLogitDiff(v, max_raw, temp) < drop_below) continue;
             const cand: Candidate = .{ .token = @intCast(i), .val = v };
             const items = scratch.candidates.items;
             if (items.len == k and !candidateDesc({}, cand, items[k - 1])) continue;
@@ -437,9 +461,12 @@ fn buildDistribution(
         for (logits, 0..) |v, i| {
             if (!std.math.isFinite(v)) continue;
             const sd = scaledLogitDiff(v, max_raw, temp);
-            if (has_min_p and sd < min_p_log_thresh) continue;
             // Skip underflowed tail (< exp(-80) ~ 1.8e-35) unless top_k needs it.
             if (!use_top_k and sd < -80.0) continue;
+            if (sd < drop_below) {
+                if (use_top_p) dropped += @exp(sd);
+                continue;
+            }
             try scratch.candidates.append(gpa, .{ .token = @intCast(i), .val = v });
         }
         if (scratch.candidates.items.len == 0) {
@@ -465,21 +492,9 @@ fn buildDistribution(
         sum += w;
     }
 
-    // Nucleus (top_p) truncation.
-    var keep: usize = m;
-    if (s.top_p > 0.0 and s.top_p < 1.0 and sum > 0.0) {
-        var cum: f64 = 0.0;
-        const limit: f64 = s.top_p;
-        keep = 0;
-        for (scratch.probs.items) |w| {
-            cum += w / sum;
-            keep += 1;
-            if (cum >= limit) break;
-        }
-        if (keep == 0) keep = 1;
-        scratch.candidates.shrinkRetainingCapacity(keep);
-        scratch.probs.shrinkRetainingCapacity(keep);
-    }
+    const keep = keepCount(scratch.probs.items, sum + dropped, s.top_p, s.min_p);
+    scratch.candidates.shrinkRetainingCapacity(keep);
+    scratch.probs.shrinkRetainingCapacity(keep);
 
     // Renormalize surviving probabilities to sum to 1.0.
     var norm_sum: f64 = 0.0;
@@ -506,8 +521,8 @@ pub fn sample(
     if (!abi.validateSampling(s).isOk()) return error.InvalidSampling;
     if (logits.len == 0) return error.EmptyLogits;
 
-    // Greedy fast path: temperature == 0 (negative/non-finite refused above).
-    if (s.temperature <= 0.0) {
+    // Greedy fast path (negative/non-finite temperatures are refused above).
+    if (lifecycle.isGreedyTemperature(s.temperature)) {
         return argmaxDeterministic(logits);
     }
 
@@ -580,8 +595,7 @@ pub const SpecVerifyOutcome = struct {
 /// mutable so penalties/bias can be applied once with the prefix history), writing the accepted
 /// prefix plus the final corrected/bonus token into `out_tokens[0..emitted]`.
 ///
-/// Uses a single sample-and-compare loop over `sampleShaped` for both greedy (`temperature == 0`)
-/// and stochastic (`temperature > 0`) decoding: draws `x` from the served target distribution at
+/// Uses a single sample-and-compare loop over `sampleShaped` for both greedy and stochastic decoding: draws `x` from the served target distribution at
 /// position `i`, emits `x`, accepts and records `x` in the intra-round history if `x == draft_tokens[i]`,
 /// or stops immediately on mismatch. After `k` accepts, samples one bonus token from row `k`.
 /// The round also ends right after it emits `stop_after` (`abi.no_token` = none). So `rng` advances
@@ -720,6 +734,73 @@ test "sampler: top_k, top_p, min_p, and seeded sampling are deterministic" {
         const tc = try sample(std.testing.allocator, &logits, .{ .temperature = 1.0, .min_p = 0.95 }, &rng_c, &scratch);
         try std.testing.expectEqual(@as(u32, 1), tc);
     }
+}
+
+test "sampler (#2237): top_p counts the tokens that min_p drops" {
+    const a = std.testing.allocator;
+    var scratch: SamplerScratch = .{};
+    defer scratch.deinit(a);
+
+    // Probabilities 0.5, 0.3, 0.15, 0.05 in the first four places; the rest cannot be chosen.
+    var row: [300]f32 = @splat(-std.math.inf(f32));
+    for ([_]f32{ 0.5, 0.3, 0.15, 0.05 }, row[0..4]) |p, *logit| logit.* = @log(p);
+
+    const Case = struct { top_p: f32, min_p: f32, keep: usize };
+    for ([_]Case{
+        .{ .top_p = 0.82, .min_p = 0.2, .keep = 3 },
+        .{ .top_p = 0.7, .min_p = 0.2, .keep = 2 },
+        .{ .top_p = 0.99, .min_p = 0.2, .keep = 3 },
+        .{ .top_p = 0.82, .min_p = 0.0, .keep = 3 },
+        .{ .top_p = 1.0, .min_p = 0.2, .keep = 3 },
+    }) |case| {
+        // No top_k, the bounded insertion, and the sort followed by a cut.
+        for ([_]u32{ 0, 4, 260 }) |top_k| {
+            const cfg: abi.Sampling = .{ .temperature = 1.0, .top_k = top_k, .top_p = case.top_p, .min_p = case.min_p };
+            try std.testing.expectEqual(case.keep, try buildDistribution(a, &row, cfg, &scratch));
+            for (scratch.candidates.items, 0..) |c, i| try std.testing.expectEqual(i, c.token);
+            var sum: f64 = 0.0;
+            for (scratch.probs.items) |p| sum += p;
+            try std.testing.expectApproxEqAbs(1.0, sum, 1e-12);
+        }
+    }
+
+    // top_p counts only the top_k tokens: 0.5 of 0.8 is 0.625.
+    const cut: abi.Sampling = .{ .temperature = 1.0, .top_k = 2, .top_p = 0.6, .min_p = 0.2 };
+    try std.testing.expectEqual(1, try buildDistribution(a, &row, cut, &scratch));
+
+    // A token at the min_p limit has the same result when tokens are dropped early and when not.
+    for (1..100) |i| {
+        const p = @as(f32, @floatFromInt(i)) / 100.0;
+        const edge = [_]f32{ 0.0, @log(p), -std.math.inf(f32) };
+        const want = keepCount(&.{ 1.0, @exp(@as(f64, edge[1])) }, 1.0, 1.0, p);
+        for ([_]u32{ 0, 2 }) |top_k| for ([_]f32{ 0.9999, 1.0 }) |top_p| {
+            const cfg: abi.Sampling = .{ .temperature = 1.0, .top_k = top_k, .top_p = top_p, .min_p = p };
+            try std.testing.expectEqual(want, try buildDistribution(a, &edge, cfg, &scratch));
+        };
+    }
+}
+
+test "sampler (#2237): keepCount cuts by top_p against the total, then by min_p" {
+    const weights = [_]f64{ 1.0, 0.5, 0.25, 0.25 };
+    const Case = struct { total: f64 = 2.0, top_p: f32 = 1.0, min_p: f32 = 0.0, keep: usize };
+    for ([_]Case{
+        .{ .keep = 4 },
+        .{ .top_p = 0.5, .keep = 1 },
+        .{ .top_p = 0.75, .keep = 2 },
+        .{ .top_p = 0.76, .keep = 3 },
+        .{ .total = 4.0, .top_p = 0.375, .keep = 2 },
+        .{ .total = 4.0, .top_p = 0.9, .keep = 4 },
+        .{ .min_p = 0.25, .keep = 4 },
+        .{ .min_p = 0.26, .keep = 2 },
+        .{ .min_p = 1.0, .keep = 1 },
+        .{ .top_p = 0.76, .min_p = 0.5, .keep = 2 },
+        .{ .top_p = 0.5, .min_p = 0.25, .keep = 1 },
+    }) |c| try std.testing.expectEqual(c.keep, keepCount(&weights, c.total, c.top_p, c.min_p));
+
+    // Probabilities 0.5, 0.3, 0.15, 0.05, with the last token in the list or only in the total.
+    const row = [_]f64{ 1.0, 0.6, 0.3, 0.1 };
+    try std.testing.expectEqual(3, keepCount(&row, 2.0, 0.82, 0.2));
+    try std.testing.expectEqual(3, keepCount(row[0..3], 2.0, 0.82, 0.2));
 }
 
 test "sampler: computeLogprob matches log-softmax and orders top-k deterministically" {
@@ -1012,6 +1093,38 @@ test "sampler: repetition loop detector catches periodic cycles and ignores non-
     try std.testing.expect(!isEos(&.{}, 151645));
 }
 
+test "sampler (#2090): a temperature below 0.01 is greedy, also in speculative verify" {
+    const a = std.testing.allocator;
+    var scratch: SamplerScratch = .{};
+    defer scratch.deinit(a);
+    const hist: TokenHistory = .{};
+    const row = [_]f32{ 1.0, 0.999 };
+
+    for ([_]f32{ 0.005, 0.0099 }) |temperature| {
+        for ([_]abi.Sampling{
+            .{ .temperature = temperature },
+            .{ .temperature = temperature, .top_k = 2, .top_p = 0.99, .min_p = 0.01 },
+        }) |cfg| {
+            var rng = Philox4x32.init(0x2090);
+            for (0..64) |_| {
+                try std.testing.expectEqual(0, try sample(a, &row, cfg, &rng, &scratch));
+
+                var r0 = row;
+                var r1 = row;
+                var out: [2]u32 = undefined;
+                const res = try verifySpeculative(a, &.{0}, &.{ &r0, &r1 }, cfg, &hist, &rng, &scratch, &out, abi.no_token);
+                try std.testing.expectEqualSlices(u32, &.{ 0, 0 }, out[0..res.emitted]);
+            }
+        }
+    }
+
+    // 0.01 itself samples.
+    var rng = Philox4x32.init(0x2090);
+    var seen = [_]bool{ false, false };
+    for (0..64) |_| seen[try sample(a, &row, .{ .temperature = 0.01 }, &rng, &scratch)] = true;
+    try std.testing.expectEqual([_]bool{ true, true }, seen);
+}
+
 test "sampler (#471): tiny positive temperatures converge to argmax across fast, filtered, and speculative paths" {
     var scratch: SamplerScratch = .{};
     defer scratch.deinit(std.testing.allocator);
@@ -1084,12 +1197,12 @@ test "sampler (#471): tiny positive temperatures converge to argmax across fast,
         }
     }
 
-    // 3. Argmax in the middle (positive and all-negative) plus extreme floatMax / floatTrueMin.
-    {
+    // 3. Argmax in the middle (positive and all-negative) plus extreme floatMax, at floatTrueMin and at 0.01, the lowest
+    // temperature that samples (floatMax / 0.01 overflows f32).
+    for ([_]f32{ std.math.floatTrueMin(f32), 0.01 }) |tiny_t| {
         const mid_pos = [_]f32{ 0.5, 2.0, 1.0 };
         const mid_neg = [_]f32{ -3.0, -1.0, -2.0 };
         const extreme = [_]f32{ -std.math.floatMax(f32), std.math.floatMax(f32), 0.0 };
-        const tiny_t = std.math.floatTrueMin(f32);
         const cfgs = [_]abi.Sampling{
             .{ .temperature = tiny_t },
             .{ .temperature = tiny_t, .top_k = 3 },
@@ -1115,15 +1228,20 @@ test "sampler (#471): tiny positive temperatures converge to argmax across fast,
         );
     }
 
-    // 5. Exact argmax tie at tiny temperature samples uniformly over tied winners and never emits losers.
+    // 5. Exact argmax tie: below 0.01 the lowest id wins; at 0.01 the winners share the draws and losers never appear.
     {
         const tied = [_]f32{ 1.0, 2.0, 2.0, 0.5 };
         for ([_]abi.Sampling{
-            .{ .temperature = 1e-45 },
-            .{ .temperature = 1e-45, .top_k = 4 },
-            .{ .temperature = 1e-45, .min_p = 0.1 },
+            .{ .temperature = 0.01 },
+            .{ .temperature = 0.01, .top_k = 4 },
+            .{ .temperature = 0.01, .min_p = 0.1 },
         }) |cfg| {
             var rng = Philox4x32.init(0x471_0007);
+            var greedy = cfg;
+            greedy.temperature = 1e-45;
+            for (0..64) |_| {
+                try std.testing.expectEqual(1, try sample(std.testing.allocator, &tied, greedy, &rng, &scratch));
+            }
             var seen1 = false;
             var seen2 = false;
             for (0..64) |_| {

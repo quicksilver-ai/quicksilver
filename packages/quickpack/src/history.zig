@@ -8,6 +8,8 @@
 //! with a bad form is an error. The pointer inside a slot never changes, because the slot's digest covers it.
 const std = @import("std");
 const fsopen = @import("fsopen");
+const command_text = @import("command_text.zig");
+const process_scope = @import("process_scope.zig");
 const activation = @import("activation.zig");
 const fetcher = @import("fetcher.zig");
 const home_env_mod = @import("home_env.zig");
@@ -150,7 +152,7 @@ pub fn discardIfEmpty(gpa: Allocator, slot: []const u8) !void {
     }
     var dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .project, .max_bytes = 0 });
     defer dir.close();
-    try activation.trashSlot(a, dir.fd, std.fs.path.basename(slot), dir.fd, .slot);
+    try activation.trashSlot(a, dir.fd, std.fs.path.basename(slot), dir.fd);
     sweepTrashNonFatal(a, dir.fd);
 }
 
@@ -217,7 +219,7 @@ pub fn drop(gpa: Allocator, io: std.Io, name: []const u8) !usize {
         }
     }
 
-    for (gone.keys()) |id| try activation.trashSlot(a, dir.fd, id, dir.fd, .slot);
+    for (gone.keys()) |id| try activation.trashSlot(a, dir.fd, id, dir.fd);
     _ = try activation.sweepTrash(a, dir.fd);
     if (late_pointer) |id| {
         try activation.checkpoint("crash:pointer-late");
@@ -315,7 +317,7 @@ pub fn collect(
     // Unlike other commands, first make space: the repair of command links writes files. If the disk
     // is still full, the removal stands, and `.qpk-bins-dirty` stays for the next repair.
     const repaired = fetcher.reconcileUserScopeFromLiveStore(allocator, io, home_env, explicit_global_dir, gen.recovered);
-    try fetcher.afterCommit(if (repaired) |_| {} else |err| err, "could not repair the command links", "qpk recover -g");
+    try fetcher.afterCommit(if (repaired) |_| {} else |err| err, "could not repair the command links", command_text.text(.user, &.{.{ .id = .recover }}));
     return report;
 }
 
@@ -336,7 +338,12 @@ fn collectLocked(allocator: Allocator, dry_run: bool) !Report {
         var it = try fsopen.iterate(a, dir.fd);
         defer it.deinit();
         while (try it.next()) |entry| {
-            if (activation.isLeftover(entry.name)) report.leftovers += 1;
+            const forgotten = activation.isForgottenStore(a, dir.fd, entry.name) catch |err| blk: {
+                if (err == error.OutOfMemory) return err;
+                activation.printCannotLook(entry.name, err);
+                break :blk false;
+            };
+            if (activation.isLeftover(entry.name) or forgotten) report.leftovers += 1;
         }
     } else sweepTrashNonFatal(a, dir.fd);
 
@@ -399,7 +406,7 @@ fn collectLocked(allocator: Allocator, dry_run: bool) !Report {
     if (try isInstalled(a)) {
         protect(&slots, try head(a));
     } else if (published > 0) {
-        std.debug.print("qpk gc: nothing is installed here, so all {d} older version(s) stay; run `qpk install` first to remove them\n", .{published});
+        std.debug.print("qpk gc: nothing is installed here, so all {d} older version(s) stay; run {f} first to remove them\n", .{ published, process_scope.here(&.{.{ .id = .install }}) });
         for (slots.values()) |*slot| {
             if (slot.published) slot.keep = true;
         }
@@ -423,7 +430,7 @@ fn collectLocked(allocator: Allocator, dry_run: bool) !Report {
             std.debug.print("qpk gc: note: ignoring legacy {s}/store/.pin; pins now live at {s}/.pin\n", .{ slot.path, slot.path });
         }
         if (!dry_run) {
-            try activation.trashSlot(a, dir.fd, entry.key_ptr.*, dir.fd, .slot);
+            try activation.trashSlot(a, dir.fd, entry.key_ptr.*, dir.fd);
             report.removed += 1;
         }
         std.debug.print("qpk gc: {s} {s}\n", .{ if (dry_run) "would remove" else "removed", slot.path });

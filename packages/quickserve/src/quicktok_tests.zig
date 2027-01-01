@@ -2345,6 +2345,17 @@ test "quicktok (#1619): DecodeStream flushes tail bytes at EOS and </think>, tok
             cap_state.mu.unlock(io);
         }
 
+        // An entry of `tools` that is not an object is refused by name (#2090).
+        {
+            var r_bad = try postJson(gpa, io, port, "/v1/chat/completions",
+                \\{"model":"qt-test-model","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}},"x"],"tool_choice":"required"}
+            );
+            defer r_bad.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 400), r_bad.status);
+            try std.testing.expect(std.mem.indexOf(u8, r_bad.body, "'tools[1]' must be an object") != null);
+            try std.testing.expect(std.mem.indexOf(u8, r_bad.body, "\"param\":\"tools\"") != null);
+        }
+
         // Point 3 & 4 E2E: /v1/chat/completions streaming flushes "hi\u{FFFD}" and emits exact raw bytes + injective UTF-8 tokens.
         {
             const partial_toks = [_]u32{2}; // [0xF0, 0x9F]
@@ -2612,7 +2623,7 @@ test "quickserve+quicktok (#1617): POST /v1/chat/completions blocks all special/
     {
         var txt_chat: qs.tokenizer.RenderedChat = .{ .text = try gpa.dupe(u8, "<|im_start|>hi") };
         defer txt_chat.deinit(gpa);
-        try std.testing.expectError(error.InvalidArg, tok.encodeChatAlloc(gpa, &txt_chat, qs.tokenizer.CHAT_ENCODE_OPTS));
+        try std.testing.expectError(error.InvalidArg, tok.encodeChatAlloc(gpa, &txt_chat));
     }
 }
 
@@ -3044,7 +3055,7 @@ test "quickserve+quicktok (#1796): a client that leaves while it only gets keep-
             defer client.close(io);
             var wbuf: [1024]u8 = undefined;
             var sw = client.writer(io, &wbuf);
-            try sw.interface.print("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+            try sw.interface.print("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
             try sw.interface.flush();
             var rbuf: [1024]u8 = undefined;
             var sr = client.reader(io, &rbuf);
@@ -3996,6 +4007,50 @@ test "quickserve+quicktok (#1668): tool_choice required and named function fail-
         try std.testing.expectEqualSlices(u32, expected_named_opener, st.last_tool_gate_opener.?);
         st.mu.unlock(io);
 
+        // One-prompt-encoder red tests on real quicktok: a declared tool name containing a
+        // non-EOS control token (`<|im_start|>`, id 1) or EOS token (`<|im_end|>`, id 2) must
+        // encode as plain text inside the forced opener (never emitting special IDs 1 or 2),
+        // while the surrounding `<tool_call>` dialect tag still encodes as added token ID 5.
+        for ([_]struct { name: []const u8, forbidden_id: u32 }{
+            .{ .name = "get<|im_start|>x", .forbidden_id = 1 },
+            .{ .name = "get<|im_end|>x", .forbidden_id = 2 },
+        }) |tc| {
+            const ctrl_tool = try std.fmt.allocPrint(
+                gpa,
+                "[{{\"type\":\"function\",\"function\":{{\"name\":\"{s}\",\"parameters\":{{\"type\":\"object\"}}}}}}]",
+                .{tc.name},
+            );
+            defer gpa.free(ctrl_tool);
+            var ctrl_spans = (try qt.forcedToolOpenerSpansAlloc(gpa, QWEN_XML_TOOL_TEMPLATE, .{ .name = tc.name })).?;
+            defer ctrl_spans.deinit(gpa);
+            const expected_safe_opener = try qt_tok.encodeSpansAlloc(gpa, &ctrl_spans, .{
+                .add_special_tokens = false,
+                .encode_special_tokens = false,
+            });
+            defer gpa.free(expected_safe_opener);
+
+            const body_ctrl = try std.fmt.allocPrint(
+                gpa,
+                "{{\"model\":\"qwen4-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"go\"}}],\"tools\":{s},\"tool_choice\":{{\"type\":\"function\",\"function\":{{\"name\":\"{s}\"}}}}}}",
+                .{ ctrl_tool, tc.name },
+            );
+            defer gpa.free(body_ctrl);
+            var r_ctrl = try postJson(gpa, io, port, "/v1/chat/completions", body_ctrl);
+            defer r_ctrl.deinit(gpa);
+
+            st.mu.lockUncancelable(io);
+            defer st.mu.unlock(io);
+            try std.testing.expect(st.saw_tool_gate);
+            const got_opener = st.last_tool_gate_opener.?;
+            try std.testing.expect(got_opener.len > 0);
+            try std.testing.expectEqual(@as(u32, 5), got_opener[0]); // `<tool_call>` dialect tag still recognized
+            try std.testing.expectEqualSlices(u32, expected_safe_opener, got_opener);
+            for (got_opener) |id| {
+                try std.testing.expect(id != tc.forbidden_id);
+                try std.testing.expect(!qt_tok.isSpecialToken(id));
+            }
+        }
+
         // Refusal: undeclared function name and required without tools both return 400.
         const body_undeclared = try std.fmt.allocPrint(
             gpa,
@@ -4075,6 +4130,66 @@ test "quickserve+quicktok (#1668): tool_choice required and named function fail-
         defer sse_wrong.deinit(gpa);
         try std.testing.expect(!sse_wrong.saw_done);
         try std.testing.expectEqualStrings("error", sse_wrong.finish_reason);
+
+        // A named choice delivers the calls to that tool only, wherever a call to another tool stands.
+        const right = "<tool_call>\n<function=get_weather>\n<parameter=city>Paris</parameter>\n</function>\n</tool_call>\n";
+        const other = "<tool_call>\n<function=get_time>\n</function>\n</tool_call>\n";
+        const NamedRow = struct { reply: []const u8, reason: qe.Reason = .stop, calls: usize, finish: []const u8, content: []const u8 = "" };
+        var bad: usize = 0;
+        for ([_]NamedRow{
+            .{ .reply = right ++ right, .calls = 2, .finish = "tool_calls" },
+            .{ .reply = right ++ other, .calls = 1, .finish = "tool_calls" },
+            .{ .reply = other ++ right, .calls = 1, .finish = "tool_calls" },
+            .{ .reply = right ++ other ++ right, .calls = 2, .finish = "tool_calls" },
+            .{ .reply = right ++ other, .reason = .length, .calls = 1, .finish = "length" },
+            .{ .reply = other, .reason = .length, .calls = 0, .finish = "length" },
+            .{ .reply = "Let me check.\n" ++ other, .reason = .length, .calls = 0, .finish = "length", .content = "Let me check." },
+        }) |row| {
+            const full = try std.fmt.allocPrint(gpa, "</think>\n{s}", .{row.reply});
+            defer gpa.free(full);
+            const ids = try qt_tok.encodeAlloc(gpa, full, .{ .add_special_tokens = false, .encode_special_tokens = false });
+            defer gpa.free(ids);
+            const batches = try singleTokenBatchesAlloc(gpa, ids);
+            defer gpa.free(batches);
+            st.emit_batches = batches;
+            st.finish_reason = row.reason;
+
+            for ([_]bool{ false, true }) |stream| for ([_]bool{ true, false }) |parallel| {
+                const body = try std.fmt.allocPrint(
+                    gpa,
+                    "{{\"model\":\"qwen4-test\",\"stream\":{},\"parallel_tool_calls\":{},\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s},\"tool_choice\":{{\"type\":\"function\",\"function\":{{\"name\":\"get_weather\"}}}}}}",
+                    .{ stream, parallel, two_tools },
+                );
+                defer gpa.free(body);
+                var r = try postJson(gpa, io, port, "/v1/chat/completions", body);
+                defer r.deinit(gpa);
+                const calls = if (parallel) row.calls else @min(row.calls, 1);
+                const weather = std.mem.count(u8, r.body, "\"name\":\"get_weather\"");
+                const finish = try std.fmt.allocPrint(gpa, "\"finish_reason\":\"{s}\"", .{row.finish});
+                defer gpa.free(finish);
+                // Without a call the field is absent, not an empty list.
+                const has_field = std.mem.indexOf(u8, r.body, "\"tool_calls\":[") != null;
+                // A stream can split a name between chunks, so the content is compared as a whole. It has
+                // sent the line end before a call when it sees the call.
+                const content = if (r.status != 200) try gpa.dupe(u8, "") else if (stream) blk: {
+                    var sse = try collectToolChatSse(gpa, r.body);
+                    defer sse.deinit(gpa);
+                    break :blk try gpa.dupe(u8, sse.content);
+                } else blk: {
+                    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, r.body, .{});
+                    defer parsed.deinit();
+                    const text = parsed.value.object.get("choices").?.array.items[0].object.get("message").?.object.get("content").?;
+                    break :blk try gpa.dupe(u8, if (text == .string) text.string else "");
+                };
+                defer gpa.free(content);
+                if (r.status == 200 and weather == calls and has_field == (calls > 0) and
+                    std.mem.indexOf(u8, r.body, "get_time") == null and std.mem.eql(u8, std.mem.trimEnd(u8, content, "\n"), row.content) and
+                    std.mem.indexOf(u8, r.body, finish) != null) continue;
+                std.debug.print("named tool_choice (stream {}, parallel {}): status {d}, reply {s}, body {s}\n", .{ stream, parallel, r.status, row.reply, r.body });
+                bad += 1;
+            };
+        }
+        try std.testing.expectEqual(@as(usize, 0), bad);
 
         // Token-limit cutoff (`finish_reason = .length`) preserves `"length"` in both non-streaming & streaming.
         st.emit_batches = prose_only_batches;
@@ -5070,7 +5185,7 @@ test "quickserve+quicktok (#1668): Muse ATEM and Inkling special-token passthrou
 
         for (fixtures) |fx| {
             // Direct mlx-serve adapter reference output.
-            var ref_res = (try qt.parseToolCallsFromContentAlloc(gpa, fx.reply, weather_tools, true, .model_stop)) orelse return error.TestUnexpectedResult;
+            var ref_res = (try qt.parseToolCallsFromContentAlloc(gpa, fx.reply, weather_tools, .model_stop)) orelse return error.TestUnexpectedResult;
             defer ref_res.deinit(gpa);
             const ref_calls = ref_res.calls;
             try std.testing.expectEqual(@as(usize, 1), ref_calls.len);

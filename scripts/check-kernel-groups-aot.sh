@@ -87,6 +87,7 @@ done
 
 RAW_COMMON_INC_DIR="${ROOT_DIR}/packages/groups/common/include"
 FUSION_HDR_INC_DIR="${ROOT_DIR}/packages/groups/fusion/kernels"
+FORMATS_HDR_INC_DIR="${ROOT_DIR}/packages/groups/formats/kernels"
 ZIG_BIN="${ZIG_BIN:-zig}"
 CLANG_BIN="${CLANG_BIN:-clang++}"
 
@@ -1520,7 +1521,7 @@ else
                     --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
                     -cuid=0000000000000000 \
                     -std=c++14 -O2 ${PORTABLE_MM_FLAGS[@]+"${PORTABLE_MM_FLAGS[@]}"} \
-                    -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$HSACO_OUT"
+                    -I"$INC_DIR" -I"$KDIR" -I"$FORMATS_HDR_INC_DIR" "$KSRC" -o "$HSACO_OUT"
                 test -s "$HSACO_OUT"
                 HSACO_SHA="$(sha256sum "$HSACO_OUT" | awk '{print $1}')"
                 echo "[kg-aot] compiled target=amdgpu_hsaco arch=${ARCH}_${TAG} kernel=${KTAG} math_mode=${KMM} sha256=${HSACO_SHA}"
@@ -1532,8 +1533,25 @@ else
                 "$CLANG_BIN" -x hip --offload-arch="$ARCH" -mcode-object-version=6 ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
                     --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
                     -std=c++14 -O2 -gline-tables-only ${PORTABLE_MM_FLAGS[@]+"${PORTABLE_MM_FLAGS[@]}"} \
-                    -S -emit-llvm -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$LL_HIP_O2"
+                    -S -emit-llvm -I"$INC_DIR" -I"$KDIR" -I"$FORMATS_HDR_INC_DIR" "$KSRC" -o "$LL_HIP_O2"
                 test -s "$LL_HIP_O2"
+                if [ "$TAG" = "w32" ] && { [ "$ARCH" = "gfx1151" ] || [ "$ARCH" = "gfx1201" ]; }; then
+                    EXPECTED_KERNELS=0
+                    case "$(basename "$KSRC")" in
+                        qs_formats_hint_rot.qk.hpp) EXPECTED_KERNELS=17 ;;
+                        qs_rdna_hint_gemv.qk.hpp) EXPECTED_KERNELS=35 ;;
+                        qs_rdna_hint_wmma_i8.qk.hpp) EXPECTED_KERNELS=16 ;;
+                        qs_rdna_hint_moe_dec.qk.hpp) EXPECTED_KERNELS=24 ;;
+                        qs_rdna_hint_moe_wmma_i8.qk.hpp) EXPECTED_KERNELS=36 ;;
+                    esac
+                    if [ "$EXPECTED_KERNELS" -gt 0 ]; then
+                        ACTUAL_KERNELS="$(grep -c '^define .*amdgpu_kernel ' "$LL_HIP_O2" || true)"
+                        if [ "$ACTUAL_KERNELS" -ne "$EXPECTED_KERNELS" ]; then
+                            echo "[kg-aot] ERROR: $(basename "$KSRC") (${ARCH}_${TAG}, ${KMM}) emitted ${ACTUAL_KERNELS} amdgpu_kernel functions (expected ${EXPECTED_KERNELS}; missing WMMA/sudot4 builtin guard?)" >&2
+                            exit 1
+                        fi
+                    fi
+                fi
             done
             IFS="$OLD_IFS"
         done

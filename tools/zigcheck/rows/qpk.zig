@@ -1,8 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Row family `qpk` (QPK-1, QPK-4, QPK-TARGET-1, QPK-LOCK-1, QPK-LOCK-2, QPK-LOCK-3, QPK-STORE-1, QPK-STORE-2, QPK-STORE-3, QPK-STORE-4, QPK-STORE-5, QPK-REUSE-1, QPK-ARGV-1, QPK-CMD-1, QPK-MANIFEST-1, QPK-MANIFEST-2, QPK-MANIFEST-3, QPK-PKG-MANIFEST-1, QPK-PKG-MANIFEST-2) and its tests.
+//! Row family `qpk` (QPK-1, QPK-4, QPK-TARGET-1, QPK-LOCK-1, QPK-LOCK-2, QPK-LOCK-3, QPK-LOCK-4, QPK-STORE-1, QPK-STORE-2, QPK-STORE-3, QPK-STORE-4, QPK-STORE-5, QPK-REUSE-1, QPK-ARGV-1, QPK-BUILD-ENV-1, QPK-CMD-1, QPK-MANIFEST-1, QPK-MANIFEST-2, QPK-MANIFEST-3, QPK-MANIFEST-4, QPK-PKG-MANIFEST-1, QPK-PKG-MANIFEST-2) and its tests.
 
 const root = @import("../root.zig");
 const Row = root.Row;
+
+/// The commands with `-g`. A test compares them with the table of the parser.
+const GLOBAL_COMMANDS = [_][]const u8{
+    "add",       "approve",  "build",   "citations", "clean",
+    "gc",        "inspect",  "install", "licenses",  "list",
+    "lock",      "notices",  "path",    "recover",   "remove",
+    "resolve",   "rollback", "run",     "scan",      "tree",
+    "uninstall", "update",   "verify",  "why",
+};
+
+/// Any command after a backtick or `&&`, and those with `-g` after a word, a line break or a tab too.
+const COMMAND_TEXTS = blk: {
+    var texts: []const []const u8 = &.{ "`qpk ", "&& qpk " };
+    for (GLOBAL_COMMANDS) |name| {
+        for (.{ " ", "\n", "\t" }) |before| texts = texts ++ .{before ++ "qpk " ++ name};
+    }
+    break :blk texts[0..texts.len].*;
+};
 
 pub const rows = [_]Row{
     .{
@@ -21,6 +39,7 @@ pub const rows = [_]Row{
                     "sparse-checkout",
                     "update-ref",
                     "ls-tree",
+                    "rev-list",
                 },
                 .verify_owners = &.{
                     .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "verifyCheckout" },
@@ -231,6 +250,22 @@ pub const rows = [_]Row{
             },
         },
     },
+    // #2077: a `resolution` says that qpk confirms the entries of a lock section. Only the end of an install
+    // computes one, because it knows whether the entries that it keeps are proven.
+    .{
+        .id = "QPK-LOCK-4",
+        .added_by = "lock-seal-owner-2077",
+        .scope = &.{"packages/quickpack/"},
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/manifest.zig" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installTransactional" },
+            // The digest of one request, over no entries.
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "requestDigest" },
+            .{ .path = "packages/quickpack/src/lookup.zig", .decl = "testMakeSection" },
+        },
+        .include_tests = false,
+        .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "fingerprintOrder" }} } },
+    },
     // #976 / #1086: live store directory access and classification are owned by `store.zig`
     // (`store.Store.open*`) and `manifest.zig` (`STORE_DIR`). Any new caller touching `STORE_DIR`
     // must either go through `store.Store` or declare a justified writer/display allow entry.
@@ -253,8 +288,8 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installTransactional" },
                 .name = "STORE_DIR",
-                .count = 3,
-                .reason = "writer transaction target for live dir ensure, runtime copy, and partial copy",
+                .count = 2,
+                .reason = "writer transaction target for live dir ensure and runtime copy",
                 .remover = "none: transaction publish writer",
             },
             .{
@@ -309,8 +344,15 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdInit" },
                 .name = "STORE_DIR",
-                .count = 4,
-                .reason = "creates initial .quickpack subdirectories during qpk init",
+                .count = 1,
+                .reason = "reports the new .quickpack after qpk init",
+                .remover = "none: store init display",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/project_init.zig", .decl = "STORE_DIRS" },
+                .name = "STORE_DIR",
+                .count = 3,
+                .reason = "names the initial .quickpack subdirectories that qpk init creates",
                 .remover = "none: store init writer",
             },
             .{
@@ -411,7 +453,8 @@ pub const rows = [_]Row{
         },
     },
     // #2036: only `StorePlace` takes the store of a project out of its place, because it looks for a qpk home
-    // before and after. The two folder helpers are its own.
+    // before and after. The two folder helpers are its own. `goBack` moves a store without the flush of #2314, so
+    // only `trade` and `look` may call it.
     .{
         .id = "QPK-STORE-4",
         .added_by = "qpk-home-guard-2036",
@@ -422,6 +465,7 @@ pub const rows = [_]Row{
             .{ .path = "packages/quickpack/src/activation.zig", .decl = "StorePlace" },
             .{ .path = "packages/quickpack/src/activation.zig", .decl = "StorePlace.trade" },
             .{ .path = "packages/quickpack/src/activation.zig", .decl = "StorePlace.look" },
+            .{ .path = "packages/quickpack/src/activation.zig", .decl = "StorePlace.goBack" },
         },
         .allow = &.{
             .{
@@ -439,24 +483,132 @@ pub const rows = [_]Row{
                     .{ .exact = "exchangeZ" },
                     .{ .exact = "swapStoreFolders" },
                     .{ .exact = "moveStoreFolder" },
+                    .{ .exact = "goBack" },
                 },
             },
         },
     },
-    // #2036: a plain rename could take the store out of its place too. So in the file that knows where the store
-    // is, each function that renames is listed: what it renames is a file, a link, a history folder, or the store
-    // through `StorePlace`.
+    // A plain rename could take the store out of its place too (#2036), or make a tree reachable before it is on
+    // the disk (#2314): only `flushAndMoveTreeAt` flushes it first. The checker cannot tell a file from a tree,
+    // so each function that renames is listed, with the reason why its rename needs no flush of a tree.
     .{
         .id = "QPK-STORE-5",
         .added_by = "qpk-home-guard-2036",
-        .scope = &.{"packages/quickpack/src/activation.zig"},
-        .owners = &.{
-            .{ .path = "packages/quickpack/src/activation.zig", .decl = "moveFileDurable" },
-            .{ .path = "packages/quickpack/src/activation.zig", .decl = "replaceSymlinkDurable" },
-            .{ .path = "packages/quickpack/src/activation.zig", .decl = "moveStoreFolder" },
-            .{ .path = "packages/quickpack/src/activation.zig", .decl = "moveIntoHistory" },
-            .{ .path = "packages/quickpack/src/activation.zig", .decl = "putBackIfHome" },
-            .{ .path = "packages/quickpack/src/activation.zig", .decl = "Generation.finishTemp" },
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{},
+        .allow = &.{
+            .{
+                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "StorePlace.flushAndMoveStage" },
+                .name = "flushAndMoveTreeAt",
+                .count = 1,
+                .reason = "the store of a project gets its place, and `StorePlace.trade` looks for a qpk home",
+                .remover = "none: the owner of the project store",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/global_store.zig", .decl = "GlobalStore.publish" },
+                .name = "flushAndMoveTreeAt",
+                .count = 1,
+                .reason = "a new entry of the shared store",
+                .remover = "none: the owner of the shared store",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/global_store.zig", .decl = "GlobalStore.refreshBuilt" },
+                .name = "flushAndMoveTreeAt",
+                .count = 1,
+                .reason = "a build of the shared store that is made again",
+                .remover = "none: the owner of the shared store",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "moveFileDurable" },
+                .name = "renameAtZ",
+                .count = 1,
+                .reason = "a file of the journal or a lock file, flushed when it is written; it refuses a folder",
+                .remover = "none: journal and lock files",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "replaceSymlinkDurable" },
+                .name = "renameAtZ",
+                .count = 1,
+                .reason = "one link; the flush of its folder writes it",
+                .remover = "none: link publish",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "moveStoreFolder" },
+                .name = "renameAtZ",
+                .count = 1,
+                .reason = "a store that leaves its place, or a home that goes back into it at once (`StorePlace.goBack`)",
+                .remover = "none: QPK-STORE-4 lists its callers",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "moveIntoHistory" },
+                .name = "moveAsideAt",
+                .count = 1,
+                .reason = "a store or slot that is removed",
+                .remover = "none: removal",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "putBackIfHome" },
+                .name = "renameExclusiveAtZ",
+                .count = 1,
+                .reason = "a qpk home that goes back at once; another qpk can be writing in it",
+                .remover = "none: home guard of `qpk clean`",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "Generation.finishTemp" },
+                .name = "renameAtZ",
+                .count = 1,
+                .reason = "a stage gets its name in the history; the publish flushes it before the swap",
+                .remover = "none: slot name",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "renameRelAt" },
+                .name = "renameAtZ",
+                .count = 1,
+                .reason = "a downloaded file outside the store; the next run checks its SHA-256",
+                .remover = "none: partial downloads",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "movePartialTreeToInstall" },
+                .name = "renameAtZ",
+                .count = 1,
+                .reason = "a download moves into the stage; the publish flushes the stage",
+                .remover = "none: move inside the stage",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "replaceDirFromStaging" },
+                .name = "renameAtZ",
+                .count = 1,
+                .reason = "a package moves inside the stage; the publish flushes the stage",
+                .remover = "none: move inside the stage",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "commitStagedInstall" },
+                .name = "renameAtZ",
+                .count = 1,
+                .reason = "a package moves inside the stage or a temporary folder; the publish flushes the stage",
+                .remover = "none: move inside the stage",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/bin_links.zig", .decl = "syncPackageBins" },
+                .name = "renameAtZ",
+                .count = 1,
+                .reason = "one command link; the flush of its folder writes it",
+                .remover = "none: link publish",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/bin_links.zig", .decl = "reconcileGlobalBins" },
+                .name = "renameAtZ",
+                .count = 1,
+                .reason = "one command link; the flush of its folder writes it",
+                .remover = "none: link publish",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/publisher_keys.zig", .decl = "generate" },
+                .name = "renameExclusiveAtZ",
+                .count = 1,
+                .reason = "one key file, flushed right before",
+                .remover = "none: key file publish",
+            },
         },
         .include_tests = false,
         .rule = .{
@@ -465,6 +617,7 @@ pub const rows = [_]Row{
                     .{ .exact = "renameAtZ" },
                     .{ .exact = "renameExclusiveAtZ" },
                     .{ .exact = "moveAsideAt" },
+                    .{ .exact = "flushAndMoveTreeAt" },
                 },
             },
         },
@@ -504,7 +657,7 @@ pub const rows = [_]Row{
         .added_by = "qpk-argv",
         .scope = &.{"packages/quickpack/"},
         .owners = &.{
-            .{ .path = "packages/quickpack/src/main.zig", .decl = "main" },
+            .{ .path = "packages/quickpack/src/main.zig", .decl = "run" },
         },
         .allow = &.{
             .{
@@ -552,7 +705,7 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "SPEC_TABLE" },
                 .name = "minimal",
-                .count = 5,
+                .count = 6,
                 .reason = "EnvPolicy.minimal enum value in child-process tool table",
                 .remover = "none: unrelated enum tag in tools.zig",
             },
@@ -580,7 +733,7 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "run" },
                 .name = "argv",
-                .count = 34,
+                .count = 36,
                 .reason = "child-process spawn argv builder in single subprocess owner tools.zig (TL-1)",
                 .remover = "none: subprocess spawner owned by TL-1",
             },
@@ -638,20 +791,12 @@ pub const rows = [_]Row{
         .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "writeManifestTracked" }} } },
     },
     // #2054: nobody replaces `quickpack.yaml` past `manifest_edit.write`. `createNewFile` is free: it
-    // never touches a file that exists.
+    // never touches a file that exists. `qpk init --force` is the exception: see QPK-MANIFEST-4.
     .{
         .id = "QPK-MANIFEST-3",
         .added_by = "manifest-edit-2054",
         .scope = &.{"packages/quickpack/"},
         .include_tests = false,
-        .allow = &.{
-            .{
-                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdInit" },
-                .name = "replaceFile",
-                .reason = "`qpk init --force`: the person asks for a new file",
-                .remover = "none: there is no text to keep",
-            },
-        },
         .rule = .{ .no_call_with_arg = .{
             .callees = &.{
                 .{ .name = "replaceFile", .arg_index = 2 },
@@ -661,6 +806,67 @@ pub const rows = [_]Row{
             },
             .arg_names = &.{ "MANIFEST_FILE", "quickpack.yaml" },
         } },
+    },
+    // #2145: `Plan.writeProject` can replace `quickpack.yaml`, and QPK-MANIFEST-3 does not see it, because the path is
+    // a variable. Only `qpk init` calls it, where the person asks for new files with `--force`.
+    .{
+        .id = "QPK-MANIFEST-4",
+        .added_by = "init-template-2145",
+        .scope = &.{"packages/quickpack/"},
+        .include_tests = false,
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/project_init.zig", .decl = "Plan" },
+            .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdInit" },
+        },
+        .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "writeProject" }} } },
+    },
+    // The build key covers `BuildShell`, so a build gets the user's environment only from there. One read
+    // more in `buildEnv` would be a value that changes a build without a new approval. The scope is one
+    // file, because only `tools.zig` makes the environment of a program.
+    .{
+        .id = "QPK-BUILD-ENV-1",
+        .added_by = "build-key-v5",
+        .scope = &.{"packages/quickpack/src/tools.zig"},
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/tools.zig", .decl = "Args" },
+            .{ .path = "packages/quickpack/src/tools.zig", .decl = "buildChildEnv" },
+            .{ .path = "packages/quickpack/src/tools.zig", .decl = "isToolAvailable" },
+            .{ .path = "packages/quickpack/src/tools.zig", .decl = "run" },
+        },
+        .allow = &.{.{
+            .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "buildEnv" },
+            .name = "env_lookup",
+            .reason = "hands the user's environment to BuildShell.read, which the build key covers",
+            .remover = "none: the one read",
+        }},
+        .include_tests = false,
+        .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "env_lookup" }} } },
+    },
+    // #2090: a message names a qpk command only through `command_text`, which knows if it needs `-g`.
+    // Mentions count too. The help text of the commands themselves is in `cli_args.zig`.
+    .{
+        .id = "QPK-CMD-2",
+        .added_by = "command-text-2090",
+        .scope = &.{ "packages/quickpack/src/", "packages/quickserve/src/" },
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/cli_args.zig" },
+        },
+        .include_tests = false,
+        .rule = .{ .strings_match_only_in_owners = .{
+            .contains = &COMMAND_TEXTS,
+        } },
+    },
+    // #2090: only `run` in `main.zig` says the scope of the process. `QPK-CMD-3` is in `import_closure.zig`.
+    .{
+        .id = "QPK-CMD-4",
+        .added_by = "command-text-2090",
+        .scope = &.{ "packages/quickpack/src/", "packages/quickserve/src/" },
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/process_scope.zig" },
+            .{ .path = "packages/quickpack/src/main.zig", .decl = "run" },
+        },
+        .include_tests = false,
+        .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "setProcessScope" }} } },
     },
     // #2041: the raw text of a command stays in `manifest.zig`. Everybody else prints the view with `{f}`.
     .{
@@ -783,6 +989,29 @@ pub const rows = [_]Row{
         },
     },
 };
+
+test "QPK-BUILD-ENV-1: a build reads the user's environment once" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const NO_ALLOW = @import("../tests.zig").NO_ALLOW;
+    const a = std.testing.allocator;
+    const row = for (zc.table.rows) |r| {
+        if (std.mem.eql(u8, r.id, "QPK-BUILD-ENV-1")) break r;
+    } else return error.MissingRow;
+    const only = [_]zc.Row{row};
+    for ([_][]const u8{
+        "fn buildEnv(args: anytype) void { read(args.env_lookup); }\n",
+        "fn buildEnv(args: anytype) void { read(args.env_lookup); put(args.env_lookup.get(\"CC\")); }\n",
+        "fn helper(args: anytype) void { put(args.env_lookup.get(\"CC\")); }\n",
+    }, [_]usize{ 0, 1, 1 }) |src, want| {
+        var st = try zc.rules.RunState.init(a, &only, NO_ALLOW);
+        defer st.deinit(a);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        try zc.rules.checkBytes(a, "packages/quickpack/src/tools.zig", src, &only, NO_ALLOW, &st, &rep);
+        try std.testing.expectEqual(want, rep.findings.items.len);
+    }
+}
 
 test "QPK-REUSE-1: only mayServe compares the origin of reused files" {
     const std = @import("std");
@@ -1153,14 +1382,18 @@ test "QPK-PKG-MANIFEST-1/2: another file cannot choose which manifest of a packa
     }
 }
 
-test "QPK-STORE-4/5: only StorePlace takes the store out of its place" {
+test "QPK-STORE-4/5: only StorePlace takes the store out of its place, and each rename is listed" {
     const std = @import("std");
     const zc = @import("../root.zig");
     const th = @import("../tests.zig");
     const a = std.testing.allocator;
     const history = "packages/quickpack/src/history.zig";
     const activation = "packages/quickpack/src/activation.zig";
+    const global_store = "packages/quickpack/src/global_store.zig";
     for ([_][3][]const u8{
+        .{ "QPK-STORE-4", activation, "fn f(place: anytype) !void { try place.goBack(); }\n" },
+        .{ "QPK-STORE-5", global_store, "fn f(fs: anytype, d: anytype, x: anytype, y: anytype) !void { _ = try fs.renameExclusiveAtZ(d, x, d, y); }\n" },
+        .{ "QPK-STORE-5", history, "fn f(fs: anytype, a: anytype, d: anytype, x: anytype, y: anytype) !void { _ = try fs.flushAndMoveTreeAt(a, d, x, d, y, .exchange); }\n" },
         .{ "QPK-STORE-4", history, "fn f(fs: anytype, x: anytype, y: anytype) !void { try fs.exchangeZ(x, y); }\n" },
         .{ "QPK-STORE-4", activation, "fn f(a: anytype, x: anytype, y: anytype) !void { try swapStoreFolders(a, x, y); }\n" },
         .{ "QPK-STORE-4", activation, "fn f(a: anytype, x: anytype, y: anytype) !void { try moveStoreFolder(a, x, y); }\n" },
@@ -1211,6 +1444,62 @@ test "QPK-CMD-1: the raw text of a command is refused outside its owner" {
     var ok = try zc.checkSource(a, path, good, &single, th.NO_ALLOW);
     defer ok.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), ok.findings.items.len);
+}
+
+test "QPK-CMD-2/4: a message gets its qpk command from command_text, and only main sets the scope" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const a = std.testing.allocator;
+    const fetcher = "packages/quickpack/src/fetcher.zig";
+    const recipes = "packages/quickserve/src/recipes.zig";
+    for ([_]struct { []const u8, []const u8, []const u8, usize }{
+        .{ "QPK-CMD-2", fetcher, "fn f(p: anytype) void { p(\"x; run `qpk install`\\n\", .{}); }\n", 1 },
+        .{ "QPK-CMD-2", recipes, "fn f(p: anytype) void { p(\"x; run `qpk install{s}`\\n\", .{\" -g\"}); }\n", 1 },
+        .{ "QPK-CMD-2", fetcher, "fn f(p: anytype) void { p(\"run `rm a && qpk lock`\", .{}); }\n", 1 },
+        .{ "QPK-CMD-2", fetcher, "fn f(p: anytype) void { p(\"Edit it and run qpk install {s}\\n\", .{\"x\"}); }\n", 1 },
+        .{ "QPK-CMD-2", fetcher, "fn f(p: anytype) void { p(\"to repair, run: qpk recover -g\\n\", .{}); }\n", 1 },
+        .{ "QPK-CMD-2", fetcher, "fn f(p: anytype) void { p(\"run a full qpk install\\n\", .{}); }\n", 1 },
+        .{ "QPK-CMD-2", fetcher, "fn f(p: anytype) void { p(\"Several versions. Use qpk path {s}\\n\", .{\"x\"}); }\n", 1 },
+        .{ "QPK-CMD-2", fetcher, "const t =\n    \\\\one\n    \\\\two `qpk add x`\n;\n", 1 },
+        .{ "QPK-CMD-2", fetcher, "fn f(p: anytype) void { p(\"to repair, run:\\nqpk recover\\n\", .{}); }\n", 1 },
+        .{ "QPK-CMD-2", fetcher, "fn f(p: anytype) void { p(\"to repair, run:\\n\\tqpk recover\\n\", .{}); }\n", 1 },
+        .{ "QPK-CMD-2", fetcher, "const t =\n    \\\\to repair, run:\n    \\\\qpk recover\n;\n", 1 },
+        // The name of the running command in front of a message, and a test.
+        .{ "QPK-CMD-2", fetcher, "fn f(p: anytype) void { p(\"qpk lock: no section; run {f}\\n\", .{process_scope.here(&.{.{ .id = .lock }})}); }\n", 0 },
+        .{ "QPK-CMD-2", fetcher, "test \"t\" { try eql(\"run `qpk lock`\", x); }\n", 0 },
+        .{ "QPK-CMD-4", fetcher, "fn f() !void { try process_scope.setProcessScope(.user); }\n", 1 },
+        .{ "QPK-CMD-4", fetcher, "fn f() void { _ = process_scope.here(&.{}); }\n", 0 },
+    }) |case| {
+        errdefer std.debug.print("{s}: {s}\n", .{ case[0], case[2] });
+        var row = th.findLiveRow(case[0]) orelse return error.MissingRow;
+        // Owners that this test does not read count as stale.
+        row.owners = &.{};
+        const single = [_]zc.Row{row};
+        try th.expectCleanParse(a, case[2]);
+        var r = try zc.checkSource(a, case[1], case[2], &single, th.NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(case[3], r.findings.items.len);
+    }
+}
+
+test "QPK-CMD-2: the commands with -g are those of the parser" {
+    const std = @import("std");
+    const cli_args = @import("qpk_cli_args");
+    const a = std.testing.allocator;
+    var want: std.ArrayList([]const u8) = .empty;
+    defer want.deinit(a);
+    for (&cli_args.COMMANDS) |*spec| {
+        if (spec.takesGlobal()) try want.append(a, spec.name);
+        // A subcommand with `-g` needs its two words in the list.
+        for (spec.sub) |*sub| try std.testing.expect(!sub.takesGlobal());
+    }
+    std.mem.sort([]const u8, want.items, {}, struct {
+        fn less(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.less);
+    try std.testing.expectEqualDeep(want.items, @as([]const []const u8, &GLOBAL_COMMANDS));
 }
 
 test "QPK-MANIFEST-1: a command does not write a whole new text over a manifest" {
@@ -1273,6 +1562,52 @@ test "QPK-MANIFEST-3: a direct replace of quickpack.yaml is refused in every fil
             defer r.deinit(a);
             try std.testing.expectEqual(case[1], th.countFindings(&r, row.id));
         }
+    }
+}
+
+test "QPK-MANIFEST-4: only qpk init writes whole project files" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const a = std.testing.allocator;
+    const row = th.findLiveRow("QPK-MANIFEST-4") orelse return error.MissingRow;
+    const single = [_]zc.Row{row};
+    const other = "fn cmdAdd(a: anytype, fd: i32, f: anytype) !void { _ = try f.writeProject(a, fd); }\n";
+    const init = "fn cmdInit(a: anytype, fd: i32, f: anytype) !void { _ = try f.writeProject(a, fd); }\n";
+    for ([_]struct { []const u8, []const u8, usize }{
+        .{ "packages/quickpack/src/main.zig", other, 1 },
+        .{ "packages/quickpack/src/patch_command.zig", init, 1 },
+        .{ "packages/quickpack/src/main.zig", init, 0 },
+    }) |case| {
+        try th.expectCleanParse(a, case[1]);
+        var r = try zc.checkSource(a, case[0], case[1], &single, th.NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(case[2], th.countFindings(&r, row.id));
+    }
+}
+
+test "live row QPK-LOCK-4 (#2077): only the end of an install computes a resolution" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const a = std.testing.allocator;
+    const row = [_]zc.Row{th.findLiveRow("QPK-LOCK-4") orelse return error.MissingRow};
+    const Case = struct { path: []const u8, decl: []const u8, findings: usize };
+    for ([_]Case{
+        .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installTransactional", .findings = 0 },
+        .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "rollback", .findings = 1 },
+        .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdRemove", .findings = 1 },
+        .{ .path = "packages/quickpack/src/resolution.zig", .decl = "fitsProject", .findings = 1 },
+    }) |case| {
+        const planted = try std.fmt.allocPrint(a, "pub fn {s}(s: anytype) !void {{ s.resolution = try s.fingerprintOrder(); }}\n", .{case.decl});
+        defer a.free(planted);
+        try th.expectCleanParse(a, planted);
+        var r = try zc.checkSource(a, case.path, planted, &row, th.NO_ALLOW);
+        defer r.deinit(a);
+        // Without the other owners in the planted file, the check also reports them as stale.
+        var found: usize = 0;
+        for (r.findings.items) |f| found += @intFromBool(std.mem.eql(u8, f.row_id, "QPK-LOCK-4"));
+        try std.testing.expectEqual(case.findings, found);
     }
 }
 

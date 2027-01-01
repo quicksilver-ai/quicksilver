@@ -20,6 +20,7 @@ pub const families = [_]Family{
     .{ .name = "c1", .mod = @import("rows/c1.zig") },
     .{ .name = "cap", .mod = @import("rows/cap.zig") },
     .{ .name = "codec", .mod = @import("rows/codec.zig") },
+    .{ .name = "cu", .mod = @import("rows/cu.zig") },
     .{ .name = "env", .mod = @import("rows/env.zig") },
     .{ .name = "ep1", .mod = @import("rows/ep1.zig") },
     .{ .name = "fs", .mod = @import("rows/fs.zig") },
@@ -45,6 +46,7 @@ pub const families = [_]Family{
     .{ .name = "qe", .mod = @import("rows/qe.zig") },
     .{ .name = "qp_or", .mod = @import("rows/qp_or.zig") },
     .{ .name = "qpk", .mod = @import("rows/qpk.zig") },
+    .{ .name = "qs_enc", .mod = @import("rows/qs_enc.zig") },
     .{ .name = "rep", .mod = @import("rows/rep.zig") },
     .{ .name = "rt", .mod = @import("rows/rt.zig") },
     .{ .name = "stdio", .mod = @import("rows/stdio.zig") },
@@ -250,6 +252,13 @@ pub const computed_allow = [_]Allow{
         .count = 3,
         .reason = "comptime provenance/origins JSON serialization",
         .remover = "overrides PR 1 (qsyaml)",
+    },
+    .{
+        .site = .{ .path = "packages/quickengine/src/engine_abi.zig", .decl = "Engine.badSlot" },
+        .name = "@field",
+        .count = 2,
+        .reason = "comptime walk over Engine.required_slots and optional_slots, so that a refusal can name the slot (#2146)",
+        .remover = "none: single-source engine slot lists",
     },
     .{
         .site = .{ .path = "packages/quickengine/src/engine_abi.zig", .decl = "missing" },
@@ -561,6 +570,7 @@ test {
     _ = @import("rows/c1.zig");
     _ = @import("rows/cap.zig");
     _ = @import("rows/codec.zig");
+    _ = @import("rows/cu.zig");
     _ = @import("rows/env.zig");
     _ = @import("rows/ep1.zig");
     _ = @import("rows/fs.zig");
@@ -586,6 +596,7 @@ test {
     _ = @import("rows/qe.zig");
     _ = @import("rows/qp_or.zig");
     _ = @import("rows/qpk.zig");
+    _ = @import("rows/qs_enc.zig");
     _ = @import("rows/rep.zig");
     _ = @import("rows/rt.zig");
     _ = @import("rows/stdio.zig");

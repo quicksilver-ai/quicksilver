@@ -1,0 +1,18 @@
+recipe:
+  schema: 2
+  description: "NVIDIA GB10 DGX Spark (sm_121, Blackwell, 128 GiB unified) serving recipe"
+target:
+  vendor: nvidia
+  os: linux
+  arch: arm64
+  chip: "NVIDIA GB10"
+  gpu_family: sm_121
+  unified_memory: true
+  required_features:
+    - fp4
+    - fp8
+    - bf16
+    - int8
+    - tma
+    - tensor_cores
+    - flash_attn

@@ -22,16 +22,23 @@ pub const NOTICE_TEXT: []const u8 = @embedFile("NOTICE");
 
 pub const PF_GDN_SCAN_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_gdn_scan.s");
 pub const PF_GDN_SCAN_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/pf_gdn_scan.s");
+pub const PF_GDN_SCAN_HF_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_gdn_scan_hf.s");
+pub const PF_GDN_SCAN_HF_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/pf_gdn_scan_hf.s");
 pub const K_DELTA128_B8_FAST_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_delta128_b8_fast.s");
 pub const K_DELTA128_B8_FAST_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/k_delta128_b8_fast.s");
 pub const K_DELTA128_B4_FAST_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_delta128_b4_fast.s");
+pub const K_DELTA128_B4_FAST_HF_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_delta128_b4_fast_hf.s");
+pub const K_DELTA128_B4_FAST_HF_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/k_delta128_b4_fast_hf.s");
 pub const K_DELTA128_B8_SPARSE_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_delta128_b8_sparse.s");
 pub const K_DELTA128_B8_SPARSE_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/k_delta128_b8_sparse.s");
 pub const K_DELTA128_CB_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_delta128_cb.s");
 pub const K_DELTA128_CB_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/k_delta128_cb.s");
+pub const K_DELTA128_CB_HF_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_delta128_cb_hf.s");
+pub const K_DELTA128_CB_HF_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/k_delta128_cb_hf.s");
 
 // Modern ROCm/plasm 63fd4bb Wave 1B fused prefill recurrent / HC / PLE auxiliary kernels.
 pub const PF_GDN_SCAN_H_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_gdn_scan_h.s");
+pub const PF_GDN_SCAN_H_HF_F32_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_gdn_scan_h_hf_f32.s");
 pub const PF_CONV_C_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_conv_c.s");
 pub const PF_HC_CN_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_hc_cn.s");
 pub const PF_HC_SILU_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_hc_silu.s");
@@ -365,6 +372,12 @@ pub const PF_GDN_SCAN_GFX1151_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/pf_gdn_scan.s");
 pub const PF_GDN_SCAN_GFX1201_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/pf_gdn_scan.s");
+pub const PF_GDN_SCAN_HF_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/pf_gdn_scan_hf.s");
+pub const PF_GDN_SCAN_H_HF_F32_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/pf_gdn_scan_h_hf_f32.s");
+pub const PF_GDN_SCAN_HF_GFX1201_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/pf_gdn_scan_hf.s");
 pub const DELTA128_B8_FAST_GFX1151_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/k_delta128_b8_fast.s");
 pub const DELTA128_B8_FAST_GFX1201_CONTRACT: hsaco.AsmKernelContract =
@@ -377,15 +390,34 @@ pub const DELTA128_CB_GFX1151_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/k_delta128_cb.s");
 pub const DELTA128_CB_GFX1201_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/k_delta128_cb.s");
+pub const DELTA128_CB_HF_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/k_delta128_cb_hf.s");
+pub const DELTA128_CB_HF_GFX1201_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/k_delta128_cb_hf.s");
 pub const DELTA128_B4_FAST_GFX1151_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/k_delta128_b4_fast.s");
+pub const DELTA128_B4_FAST_HF_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/k_delta128_b4_fast_hf.s");
+pub const DELTA128_B4_FAST_HF_GFX1201_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/k_delta128_b4_fast_hf.s");
 
 comptime {
     @setEvalBranchQuota(500_000);
-    if (DELTA128_B4_FAST_GFX1151_CONTRACT.kernarg_bytes != 96) @compileError("delta128_b4_fast kernarg mismatch");
-    if (DELTA128_B4_FAST_GFX1151_CONTRACT.lds_bytes != 0) @compileError("delta128_b4_fast lds must be 0");
-    if (!DELTA128_B4_FAST_GFX1151_CONTRACT.fp_mode.isPreciseCompatible()) @compileError("delta128_b4_fast fp_mode mismatch");
-    for ([_]hsaco.AsmKernelContract{ PF_GDN_SCAN_GFX1151_CONTRACT, PF_GDN_SCAN_GFX1201_CONTRACT }) |c| {
+    for ([_]hsaco.AsmKernelContract{
+        DELTA128_B4_FAST_GFX1151_CONTRACT,
+        DELTA128_B4_FAST_HF_GFX1151_CONTRACT,
+        DELTA128_B4_FAST_HF_GFX1201_CONTRACT,
+    }) |c| {
+        if (c.kernarg_bytes != 96) @compileError("delta128_b4_fast kernarg mismatch");
+        if (c.lds_bytes != 0) @compileError("delta128_b4_fast lds must be 0");
+        if (!c.fp_mode.isPreciseCompatible()) @compileError("delta128_b4_fast fp_mode mismatch");
+    }
+    for ([_]hsaco.AsmKernelContract{
+        PF_GDN_SCAN_GFX1151_CONTRACT,
+        PF_GDN_SCAN_GFX1201_CONTRACT,
+        PF_GDN_SCAN_HF_GFX1151_CONTRACT,
+        PF_GDN_SCAN_HF_GFX1201_CONTRACT,
+    }) |c| {
         if (c.kernarg_bytes != @sizeOf(PfGdnScanKernarg)) @compileError("pf_gdn_scan kernarg mismatch");
         if (c.lds_bytes != LDS_BYTES) @compileError("pf_gdn_scan lds mismatch");
         if (!c.fp_mode.isPreciseCompatible()) @compileError("pf_gdn_scan fp_mode mismatch");
@@ -397,6 +429,8 @@ comptime {
         DELTA128_B8_SPARSE_GFX1201_CONTRACT,
         DELTA128_CB_GFX1151_CONTRACT,
         DELTA128_CB_GFX1201_CONTRACT,
+        DELTA128_CB_HF_GFX1151_CONTRACT,
+        DELTA128_CB_HF_GFX1201_CONTRACT,
     }) |c| {
         if (c.kernarg_bytes != 128) @compileError("delta128 decode kernarg mismatch");
         if (c.lds_bytes != 0) @compileError("delta128 decode lds must be 0");
@@ -468,12 +502,22 @@ fn hwWaveSumRowRor(vals: *const [32]f32) [32]f32 {
     return out;
 }
 
-/// Single-owner exact CPU reference for `pf_gdn_scan` (`gfx1151` and `gfx1201`), matching every
-/// FMA, wave-sum DPP order, transcendental sequence (`v_rsq_f32`, `v_exp_f32`, `v_rcp_f32`, `v_log_f32`),
-/// and 4-way split accumulator reduction in `pf_gdn_scan.s`.
-///
-/// Mutates `state` (`[32][128][128]`) in-place and overwrites the V portion of `qkv_conv`
-/// (`qkv_conv[t * 8192 + 4096 + hv * 128 + j]`) with pre-norm `o[t][hv][j]`.
+/// V-head to Q/K-head mapping:
+///   - `gguf_mod16`: GGUF / llama.cpp interleaved layout (`hk = hv & 15`)
+///   - `hf_div2`:    HuggingFace SafeTensors HINT2-8 grouped layout (`hk = hv >> 1`)
+pub const GdnHeadOrder = enum {
+    gguf_mod16,
+    hf_div2,
+
+    pub inline fn kHead(self: GdnHeadOrder, hv: usize) usize {
+        return switch (self) {
+            .gguf_mod16 => hv & (K_HEADS - 1),
+            .hf_div2 => hv >> 1,
+        };
+    }
+};
+
+/// Single-owner exact CPU reference for `pf_gdn_scan` (`gguf_mod16`) and `pf_gdn_scan_hf` (`hf_div2`).
 pub fn pfGdnScanRef(
     qkv_conv: []f32,
     ba: []const f32,
@@ -482,6 +526,19 @@ pub fn pfGdnScanRef(
     ssm_a: []const f32,
     n_tok: u32,
     oracle: UnaryOracle,
+) GdnScanDispatchError!void {
+    return pfGdnScanRefWithHeadOrder(qkv_conv, ba, state, dt_bias, ssm_a, n_tok, oracle, .gguf_mod16);
+}
+
+pub fn pfGdnScanRefWithHeadOrder(
+    qkv_conv: []f32,
+    ba: []const f32,
+    state: []f32,
+    dt_bias: []const f32,
+    ssm_a: []const f32,
+    n_tok: u32,
+    oracle: UnaryOracle,
+    head_order: GdnHeadOrder,
 ) GdnScanDispatchError!void {
     try validateGdnScanDispatch(n_tok, qkv_conv.len, ba.len, state.len, dt_bias.len, ssm_a.len);
     if (n_tok == 0) return;
@@ -494,7 +551,7 @@ pub fn pfGdnScanRef(
     var lane_k2: [32]f32 = undefined;
 
     for (0..V_HEADS) |hv| {
-        const hk = hv & (K_HEADS - 1);
+        const hk = head_order.kHead(hv);
         const dt_b = dt_bias[hv];
         const a_h = ssm_a[hv];
         const s_head = state[hv * STATE_HEAD_ELEMS ..][0..STATE_HEAD_ELEMS];
@@ -604,6 +661,7 @@ fn gdnDecodeStepOneToken(
     dt_bias: []const f32,
     ssm_a: []const f32,
     oracle: UnaryOracle,
+    head_order: GdnHeadOrder,
 ) void {
     var qn: [HEAD_DIM]f32 = undefined;
     var kn: [HEAD_DIM]f32 = undefined;
@@ -612,7 +670,7 @@ fn gdnDecodeStepOneToken(
     var lane_k2: [32]f32 = undefined;
 
     for (0..V_HEADS) |hv| {
-        const hk = hv & (K_HEADS - 1);
+        const hk = head_order.kHead(hv);
         const q_row = qkv_in_row[hk * HEAD_DIM ..][0..HEAD_DIM];
         const k_row = qkv_in_row[QKV_Q_ELEMS + hk * HEAD_DIM ..][0..HEAD_DIM];
         const v_src = qkv_in_row[QKV_Q_ELEMS + QKV_K_ELEMS + hv * HEAD_DIM ..][0..HEAD_DIM];
@@ -714,7 +772,7 @@ pub fn delta128B8FastRef(
     for (0..8) |t| {
         const row = qkv_conv[t * QKV_ROW_ELEMS ..][0..QKV_ROW_ELEMS];
         const v_out = row[QKV_Q_ELEMS + QKV_K_ELEMS ..][0..QKV_V_ELEMS];
-        gdnDecodeStepOneToken(row, v_out, ba[t * BA_ROW_ELEMS ..][0..BA_ROW_ELEMS], cur, dt_bias, ssm_a, oracle);
+        gdnDecodeStepOneToken(row, v_out, ba[t * BA_ROW_ELEMS ..][0..BA_ROW_ELEMS], cur, dt_bias, ssm_a, oracle, .gguf_mod16);
         @memcpy(s_out[t][0..STATE_ELEMS], cur);
     }
 }
@@ -757,7 +815,7 @@ pub fn delta128B8SparseRef(
             qkv_out.?[t * QKV_ROW_ELEMS + QKV_Q_ELEMS + QKV_K_ELEMS ..][0..QKV_V_ELEMS]
         else
             null;
-        gdnDecodeStepOneToken(in_row, v_out, ba[t * BA_ROW_ELEMS ..][0..BA_ROW_ELEMS], cur, dt_bias, ssm_a, oracle);
+        gdnDecodeStepOneToken(in_row, v_out, ba[t * BA_ROW_ELEMS ..][0..BA_ROW_ELEMS], cur, dt_bias, ssm_a, oracle, .gguf_mod16);
         if (!replay_mode and t == 3) {
             @memcpy(s_out_3.?[0..STATE_ELEMS], cur);
         }
@@ -775,6 +833,18 @@ pub fn delta128CbRef(
     ssm_a: []const f32,
     oracle: UnaryOracle,
 ) GdnScanDispatchError!void {
+    return delta128CbRefWithHeadOrder(qkv_conv, ba, slot_states, dt_bias, ssm_a, oracle, .gguf_mod16);
+}
+
+pub fn delta128CbRefWithHeadOrder(
+    qkv_conv: []f32,
+    ba: []const f32,
+    slot_states: []const []f32,
+    dt_bias: []const f32,
+    ssm_a: []const f32,
+    oracle: UnaryOracle,
+    head_order: GdnHeadOrder,
+) GdnScanDispatchError!void {
     const batch = slot_states.len;
     if (batch == 0 or batch > 4) return GdnScanDispatchError.TokensOverflow;
     if (qkv_conv.len < batch * QKV_ROW_ELEMS) return GdnScanDispatchError.QkvTooSmall;
@@ -786,7 +856,7 @@ pub fn delta128CbRef(
     for (0..batch) |b| {
         const row = qkv_conv[b * QKV_ROW_ELEMS ..][0..QKV_ROW_ELEMS];
         const v_out = row[QKV_Q_ELEMS + QKV_K_ELEMS ..][0..QKV_V_ELEMS];
-        gdnDecodeStepOneToken(row, v_out, ba[b * BA_ROW_ELEMS ..][0..BA_ROW_ELEMS], slot_states[b], dt_bias, ssm_a, oracle);
+        gdnDecodeStepOneToken(row, v_out, ba[b * BA_ROW_ELEMS ..][0..BA_ROW_ELEMS], slot_states[b], dt_bias, ssm_a, oracle, head_order);
     }
 }
 
@@ -817,6 +887,7 @@ test "quickgroup-rdna-recurrent: manifests, dual-chip contracts (gfx1151 + gfx12
         "kernels/gfx1151/k_delta128_cb.s",
         "kernels/gfx1201/k_delta128_cb.s",
         "kernels/gfx1151/pf_gdn_scan_h.s",
+        "kernels/gfx1151/pf_gdn_scan_h_hf_f32.s",
         "kernels/gfx1151/pf_conv_c.s",
         "kernels/gfx1151/pf_hc_cn.s",
         "kernels/gfx1151/pf_hc_silu.s",
@@ -837,6 +908,12 @@ test "quickgroup-rdna-recurrent: manifests, dual-chip contracts (gfx1151 + gfx12
         "kernels/gfx1201/k_hc_comb_norm.s",
         "kernels/gfx1201/k_hc_norm.s",
         "kernels/gfx1201/pf_misc_mtp_pack.s",
+        "kernels/gfx1151/pf_gdn_scan_hf.s",
+        "kernels/gfx1201/pf_gdn_scan_hf.s",
+        "kernels/gfx1151/k_delta128_cb_hf.s",
+        "kernels/gfx1201/k_delta128_cb_hf.s",
+        "kernels/gfx1151/k_delta128_b4_fast_hf.s",
+        "kernels/gfx1201/k_delta128_b4_fast_hf.s",
     }) |rel| {
         try std.testing.expectEqual(
             common_header.backends_tsv.UnitMathMode.precise,
@@ -847,6 +924,9 @@ test "quickgroup-rdna-recurrent: manifests, dual-chip contracts (gfx1151 + gfx12
     try std.testing.expectEqualStrings("pf_gdn_scan_h", PF_GDN_SCAN_H_GFX1151_CONTRACT.entry);
     try std.testing.expectEqual(@as(u32, 41472), PF_GDN_SCAN_H_GFX1151_CONTRACT.lds_bytes);
     try std.testing.expectEqual(@as(u32, 96), PF_GDN_SCAN_H_GFX1151_CONTRACT.kernarg_bytes);
+    try std.testing.expectEqualStrings("pf_gdn_scan_h_hf_f32", PF_GDN_SCAN_H_HF_F32_GFX1151_CONTRACT.entry);
+    try std.testing.expectEqual(@as(u32, 41472), PF_GDN_SCAN_H_HF_F32_GFX1151_CONTRACT.lds_bytes);
+    try std.testing.expectEqual(@as(u32, 96), PF_GDN_SCAN_H_HF_F32_GFX1151_CONTRACT.kernarg_bytes);
     try std.testing.expectEqualStrings("pf_hc_cn", PF_HC_CN_GFX1151_CONTRACT.entry);
     try std.testing.expectEqual(@as(u32, 1024), PF_HC_CN_GFX1151_CONTRACT.lds_bytes);
     try std.testing.expectEqualStrings("pf_conv_c", PF_CONV_C_GFX1201_CONTRACT.entry);
@@ -894,6 +974,13 @@ test "quickgroup-rdna-recurrent: manifests, dual-chip contracts (gfx1151 + gfx12
         .{ .local_path = "kernels/gfx1201/k_hc_comb_norm.s", .bytes = K_HC_COMB_NORM_GFX1201_ASM },
         .{ .local_path = "kernels/gfx1201/k_hc_norm.s", .bytes = K_HC_NORM_GFX1201_ASM },
         .{ .local_path = "kernels/gfx1201/pf_misc_mtp_pack.s", .bytes = PF_MISC_MTP_PACK_GFX1201_ASM },
+        .{ .local_path = "kernels/gfx1151/pf_gdn_scan_hf.s", .bytes = PF_GDN_SCAN_HF_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1151/pf_gdn_scan_h_hf_f32.s", .bytes = PF_GDN_SCAN_H_HF_F32_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1201/pf_gdn_scan_hf.s", .bytes = PF_GDN_SCAN_HF_GFX1201_ASM },
+        .{ .local_path = "kernels/gfx1151/k_delta128_cb_hf.s", .bytes = K_DELTA128_CB_HF_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1201/k_delta128_cb_hf.s", .bytes = K_DELTA128_CB_HF_GFX1201_ASM },
+        .{ .local_path = "kernels/gfx1151/k_delta128_b4_fast_hf.s", .bytes = K_DELTA128_B4_FAST_HF_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1201/k_delta128_b4_fast_hf.s", .bytes = K_DELTA128_B4_FAST_HF_GFX1201_ASM },
     };
     const pins = [_]hsaco.ProvenancePin{
         .{ .source_repo = "ROCm/plasm", .commit_sha = PIN_PLASM_PR104 },

@@ -553,7 +553,7 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertEqual(qpk["parity_scope"], "scoped")
         self.assertEqual(qpk["parity_exports"], [])
         self.assertEqual(qpk["gpu_test_scope"], "scoped")
-        self.assertEqual(qpk["gpu_test_filters"], ["src.gpu_tests.device_nax.test."])
+        self.assertEqual(qpk["gpu_test_filters"], ["packages.groups.ops.test.gpu.device_nax.test."])
 
         # SDPA kernel PR -> scoped to SDPA exports + SDPA GPU filters.
         sdpa = self._decide(["packages/groups/ops/kernels/qs_mlx_steel_attention_nax.metal", "packages/groups/ops/src/mlx_nax_sdpa.zig"])
@@ -864,11 +864,30 @@ class CiPathRouterTests(unittest.TestCase):
             self.assertFalse(tested())
             git("reset", "-q", "--hard", merge)
             self.assertTrue(tested())
+            # The next batch starts on the head of this one, not on its merge commit. Both have the same tree, so nothing of main is missing.
+            git("checkout", "-q", "-b", "next", "batch")
+            head2 = commit("e")
+            git("checkout", "-q", "main")
+            git("merge", "-q", "--no-ff", "-m", "next", "next")
+            self.assertEqual(mod.merged_head_with_this_tree(repo)[0], head2)
+            git("reset", "-q", "--hard", merge)
             git("checkout", "-q", "-b", "old", merge + "^1")
             commit("c")
             git("checkout", "-q", "main")
             git("merge", "-q", "--no-ff", "-m", "m2", "old")
             self.assertFalse(tested())
+            # Also with a tree equal to the head's, if main had moved on: here main undoes "b", and the merge takes the old state again.
+            git("reset", "-q", "--hard", merge)
+            git("rm", "-q", "b")
+            git("commit", "-q", "-m", "main moved on")
+            git("checkout", "-q", "-b", "stale", "batch")
+            stale = commit("f")
+            git("checkout", "-q", "main")
+            git("merge", "-q", "--no-ff", "--no-commit", "stale")
+            git("checkout", "-q", "stale", "--", ".")
+            git("commit", "-q", "-m", "m3")
+            self.assertEqual(git("rev-parse", "HEAD^{tree}"), git("rev-parse", stale + "^{tree}"))
+            self.assertEqual(mod.merged_head_with_this_tree(repo)[0], "")
             commit("d")
             self.assertFalse(tested())
 
@@ -1160,11 +1179,18 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertRegex(texts["air-equiv.yml"], r'(?m)^"on":\n  workflow_call: \{\}\n\n')
         self.assertIn("    if: ${{ inputs.mac }}\n", job("quicktok.yml", "route-mac"))
         self.assertIn("fromJSON(inputs.mac\n", job("quicktok.yml", "verify"))
-        # A release may use a Mac: a tag or a manual start, never a push to main.
-        release = "github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'"
+        # A release may use a Mac: a manual start, never a push to main.
+        release = "github.event_name == 'workflow_dispatch'"
         self.assertIn("    if: ${{ " + release + " }}\n", job("release-qpk.yml", "route-mac"))
-        self.assertIn("fromJSON((" + release + ")\n", job("release-qpk.yml", "stage"))
-        self.assertIn("(" + release + ") }}\n", job("release-qpk.yml", "qualify"))
+        # The job `hosts` makes every list of hosts. It names a Mac once, behind the same condition.
+        before, found, after = job("release-qpk.yml", "hosts").partition('if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then\n')
+        self.assertTrue(found)
+        self.assertNotIn("xcode-27", before)
+        self.assertEqual(after.count("xcode-27"), 1)
+        for job_id in ("stage", "source"):
+            self.assertRegex(job("release-qpk.yml", job_id), r"(?m)^        include: \$\{\{ fromJSON\(needs\.hosts\.outputs\.(all|source)\) \}\}$")
+        self.assertIn("&& " + release + " }}\n", job("release-qpk.yml", "quickstart"))
+        self.assertIn("&& " + release + " }}\n", job("release-qpk.yml", "qualify"))
         self.assertIn(
             "    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_run_id == '' }}\n",
             job("release-mlx-wheel.yml", "route-mac"),

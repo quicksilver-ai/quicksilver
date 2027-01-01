@@ -497,8 +497,11 @@ test "quickcache.ledger: out-of-order recordRecurrentCheckpoint maintains sorted
 // ── 1. Radix Prefix Cache Tests ──────────────────────────────────────────────
 
 test "quickcache.radix_cache: compressed insert, mid-edge split, handle stability, and SSM checkpoints" {
+    var handles: qc.StateHandles = .{};
+    defer handles.deinit(std.testing.allocator);
     var cache = try qc.RadixPrefixCache.initWithConfig(std.testing.allocator, 4, 1024, 0, .hybrid);
     defer cache.deinit();
+    cache.state_handles = &handles;
 
     // Insert a 3-page compressed edge [1..12] -> pages [10, 11, 12] with SSM handle 0xA001.
     const p1 = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
@@ -753,14 +756,116 @@ test "quickcache (#1023): unrelated SSM entry in cache must never alter another 
     _ = try hyb_alone.insertPrefix(&p12, &.{ 10, 11, 12 });
     const mh_alone = hyb_alone.matchPrefix(&p12, &out_a);
 
+    var handles: qc.StateHandles = .{};
+    defer handles.deinit(std.testing.allocator);
     var hyb_with_ssm = try qc.RadixPrefixCache.initWithConfig(std.testing.allocator, 4, 1024, 0, .hybrid);
     defer hyb_with_ssm.deinit();
+    hyb_with_ssm.state_handles = &handles;
     _ = try hyb_with_ssm.insertPrefix(&p12, &.{ 10, 11, 12 });
     _ = try hyb_with_ssm.insertPrefixWithSsm(&unrelated, &.{20}, 77);
     const mh_with_ssm = hyb_with_ssm.matchPrefix(&p12, &out_b);
 
     try std.testing.expectEqual(@as(u32, 0), mh_alone.matched_tokens);
     try std.testing.expectEqual(mh_alone.matched_tokens, mh_with_ssm.matched_tokens);
+}
+
+fn expectReleased(ledger: *qc.Ledger, expected: []const u64) !void {
+    var out: [8]u64 = undefined;
+    const n = try ledger.takeReleasedStates(&out);
+    std.mem.sort(u64, out[0..n], {}, std.sort.asc(u64));
+    try std.testing.expectEqualSlices(u64, expected, out[0..n]);
+}
+
+fn hybridLedger() !qc.Ledger {
+    return qc.Ledger.init(std.testing.allocator, .{ .max_slots = 4, .num_pages = 16, .page_size = 4, .bytes_per_page = 1024, .state_kinds = .hybrid });
+}
+
+const twelve = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+
+fn sequenceOfTwelve(ledger: *qc.Ledger) !qc.SeqHandle {
+    const seq = try ledger.open();
+    try ledger.complete(try ledger.bind(1, &.{.{ .seq = seq, .append = 12, .tokens = &twelve }}, .{}), .ok);
+    return seq;
+}
+
+test "quickcache.ledger: each way in which a sequence forgets a state handle gives it back" {
+    var ledger = try hybridLedger();
+    defer ledger.deinit();
+    const first = try sequenceOfTwelve(&ledger);
+    try ledger.recordRecurrentCheckpoint(first, 4, 1);
+    try ledger.recordRecurrentCheckpoint(first, 12, 3);
+    try ledger.recordRecurrentCheckpoint(first, 8, 2);
+    try expectReleased(&ledger, &.{});
+
+    // Another copy at the same position. The same one again changes nothing.
+    try ledger.recordRecurrentCheckpoint(first, 12, 4);
+    try ledger.recordRecurrentCheckpoint(first, 12, 4);
+    try expectReleased(&ledger, &.{3});
+    // A known handle at another position or in another sequence is refused, and so is one that waits here.
+    const other = try sequenceOfTwelve(&ledger);
+    try std.testing.expectError(error.DuplicateStateHandle, ledger.recordRecurrentCheckpoint(first, 8, 4));
+    try std.testing.expectError(error.DuplicateStateHandle, ledger.recordRecurrentCheckpoint(other, 12, 4));
+    _ = try ledger.rewind(first, 11);
+    try std.testing.expectError(error.DuplicateStateHandle, ledger.recordRecurrentCheckpoint(other, 12, 4));
+    try expectReleased(&ledger, &.{4});
+    try ledger.recordRecurrentCheckpoint(other, 12, 4);
+
+    // A restored request keeps the handle too, after the first request is gone.
+    var pages: [2]u32 = undefined;
+    _ = try ledger.end(first, 8, &pages);
+    try expectReleased(&ledger, &.{ 1, 2 });
+    const restored = try ledger.open();
+    _ = try ledger.attachWholePrefix(restored, &pages, twelve[0..8], .{ .token_pos = 8, .state_handle = 5 });
+    try expectReleased(&ledger, &.{});
+    _ = try ledger.end(restored, 0, null);
+    _ = try ledger.end(other, 0, null);
+    try expectReleased(&ledger, &.{ 4, 5 });
+    for (pages) |page| try ledger.releaseRadixPage(page);
+}
+
+test "quickcache.ledger: a state handle comes back when the step that can read it is done, and not after a fault" {
+    for ([_]bool{ false, true }) |fault| {
+        var ledger = try hybridLedger();
+        defer ledger.deinit();
+        const seq = try sequenceOfTwelve(&ledger);
+        try ledger.recordRecurrentCheckpoint(seq, 12, 1);
+        const step = try ledger.bind(1, &.{.{ .seq = seq, .append = 0 }}, .{});
+        _ = try ledger.end(seq, 0, null);
+        try expectReleased(&ledger, &.{});
+        if (fault) try ledger.abandonFaulted() else try ledger.complete(step, .ok);
+        try expectReleased(&ledger, if (fault) &.{} else &.{1});
+    }
+}
+
+test "quickcache.radix_cache: each way in which the cache forgets a state handle gives it back" {
+    var ledger = try hybridLedger();
+    defer ledger.deinit();
+    {
+        var cache = try qc.RadixPrefixCache.initWithConfig(std.testing.allocator, 4, 1024, 0, .hybrid);
+        defer cache.deinit();
+        try std.testing.expectError(error.StateHandleUnsupported, cache.insertPrefixWithSsm(&twelve, &.{ 1, 2, 3 }, 1));
+        try std.testing.expectEqual(@as(usize, 0), cache.cachedPageCount());
+        cache.state_handles = &ledger.state_handles;
+
+        _ = try cache.insertPrefixWithSsm(&twelve, &.{ 1, 2, 3 }, 1);
+        _ = try cache.insertPrefixWithSsm(&twelve, &.{ 1, 2, 3 }, 1);
+        _ = try cache.insertPrefix(&twelve, &.{ 1, 2, 3 });
+        try expectReleased(&ledger, &.{});
+        // A newer copy for the same prompt, then a split, which moves the handle with the end of the prompt.
+        _ = try cache.insertPrefixWithSsm(&twelve, &.{ 1, 2, 3 }, 2);
+        try expectReleased(&ledger, &.{1});
+        _ = try cache.insertPrefixWithSsm(twelve[0..4], &.{1}, 3);
+        try expectReleased(&ledger, &.{});
+        // The last page goes, then the rest of that entry, then the first entry.
+        _ = cache.trim(1024);
+        try expectReleased(&ledger, &.{2});
+        _ = cache.trim(1024);
+        try expectReleased(&ledger, &.{});
+        _ = cache.trim(1024);
+        try expectReleased(&ledger, &.{3});
+        _ = try cache.insertPrefixWithSsm(&twelve, &.{ 1, 2, 3 }, 4);
+    }
+    try expectReleased(&ledger, &.{4});
 }
 
 test "Ledger (#409 K11): single-pool binding checkBindPool and bindPool" {
@@ -1777,6 +1882,91 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
             _ = try oom_l.end(hs, 0, null);
         }
     }
+}
+
+test "kv ledger (#2339): a step that is not larger than one before allocates nothing" {
+    const kv = qc;
+    var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var ledger = try kv.Ledger.init(fa.allocator(), .{ .max_slots = 2, .num_pages = 16, .page_size = 4, .bytes_per_page = 4096, .state_kinds = .attention_only });
+    defer ledger.deinit();
+    const a = try ledger.open();
+    const b = try ledger.open();
+    const prompt = [_]i32{ 1, 2, 3, 4, 5, 6 };
+    try ledger.complete(try ledger.bind(1, &.{
+        .{ .seq = a, .append = 6, .tokens = &prompt },
+        .{ .seq = b, .append = 6, .tokens = &prompt },
+    }, .{}), .ok);
+    // Two leases at once, so that there are tables for two.
+    const wa = try ledger.bind(1, &.{.{ .seq = a, .append = 1, .tokens = &.{7} }}, .{});
+    const wb = try ledger.bind(1, &.{.{ .seq = b, .append = 1, .tokens = &.{7} }}, .{});
+    try ledger.complete(wa, .ok);
+    try ledger.complete(wb, .ok);
+
+    // From here on, every allocation and every growth fails.
+    fa.fail_index = fa.alloc_index;
+    fa.resize_fail_index = fa.resize_index;
+    for ([_]i32{ 8, 9, 10 }) |t| {
+        const la = try ledger.bind(1, &.{.{ .seq = a, .append = 1, .tokens = &.{t} }}, .{});
+        const lb = try ledger.bind(1, &.{.{ .seq = b, .append = 1, .tokens = &.{-t} }}, .{});
+        try ledger.complete(lb, .ok);
+        try ledger.complete(la, .ok);
+    }
+    // The tokens of a step that is cancelled are gone, also if a reader is open.
+    try ledger.complete(try ledger.bind(1, &.{.{ .seq = a, .append = 1, .tokens = &.{99} }}, .{}), .cancelled);
+    const step = try ledger.bind(1, &.{.{ .seq = a, .append = 1, .tokens = &.{11} }}, .{});
+    const reader = try ledger.bind(1, &.{.{ .seq = a }}, .{});
+    try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }, try ledger.seqTokens(a));
+    try ledger.complete(reader, .ok);
+    try ledger.complete(step, .ok);
+    try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 }, try ledger.seqTokens(a));
+    try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3, 4, 5, 6, 7, -8, -9, -10 }, try ledger.seqTokens(b));
+
+    fa.fail_index = std.math.maxInt(usize);
+    fa.resize_fail_index = std.math.maxInt(usize);
+    _ = try ledger.end(a, 0, null);
+    _ = try ledger.end(b, 0, null);
+}
+
+test "kv ledger (#2339): the tables of an open lease do not change when others complete and bind" {
+    const kv = qc;
+    var ledger = try kv.Ledger.init(std.testing.allocator, .{ .max_slots = 3, .num_pages = 16, .page_size = 4, .bytes_per_page = 4096, .state_kinds = .attention_only });
+    defer ledger.deinit();
+    var seqs: [3]kv.SeqHandle = undefined;
+    for (&seqs) |*s| s.* = try ledger.open();
+    const t = [_]i32{ 1, 2, 3 };
+
+    // `held` takes used tables, not fresh ones.
+    try ledger.complete(try ledger.bind(1, &.{.{ .seq = seqs[0], .append = 3, .tokens = &t }}, .{}), .ok);
+    const held = try ledger.bind(1, &.{.{ .seq = seqs[1], .append = 3, .tokens = &t }}, .{});
+    const view = ledger.leaseView(held.id).?;
+    const pid: i32 = @intCast((try ledger.seqPages(seqs[1]))[0]);
+
+    var other = try ledger.bind(1, &.{.{ .seq = seqs[2], .append = 3, .tokens = &t }}, .{});
+    for (0..4) |i| {
+        const now = ledger.leaseView(held.id).?;
+        const next = ledger.leaseView(other.id).?;
+        try std.testing.expectEqual(view.slot_mapping.ptr, now.slot_mapping.ptr);
+        try std.testing.expect(now.slot_mapping.ptr != next.slot_mapping.ptr);
+        try std.testing.expect(now.block_tables.ptr != next.block_tables.ptr);
+        try std.testing.expect(now.seq_lens.ptr != next.seq_lens.ptr);
+        try std.testing.expect(now.entries.ptr != next.entries.ptr);
+        try std.testing.expect(now.pinned_pages.ptr != next.pinned_pages.ptr);
+        try std.testing.expectEqualSlices(i32, &.{ pid * 4, pid * 4 + 1, pid * 4 + 2 }, now.slot_mapping);
+        try std.testing.expectEqualSlices(i32, &.{pid}, now.block_tables);
+        try std.testing.expectEqualSlices(i32, &.{3}, now.seq_lens);
+        try std.testing.expect(now.entries[0].seq.eql(seqs[1]));
+        try std.testing.expectEqualSlices(u32, &.{@intCast(pid)}, now.pinned_pages);
+        try ledger.complete(other, .ok);
+        // A larger step and a smaller one take the tables that are free.
+        const n: u32 = if (i % 2 == 0) 3 else 1;
+        other = try ledger.bind(1, &.{
+            .{ .seq = seqs[0], .append = n, .tokens = t[0..n] },
+            .{ .seq = seqs[2], .append = n, .tokens = t[0..n] },
+        }, .{});
+    }
+    try ledger.complete(held, .ok);
+    try ledger.complete(other, .ok);
+    for (seqs) |s| _ = try ledger.end(s, 0, null);
 }
 
 test "kv ledger #225 P2: LeaseToken capability and abandonFaulted quarantine" {

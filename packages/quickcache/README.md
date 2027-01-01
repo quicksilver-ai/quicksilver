@@ -120,6 +120,8 @@ If a sequence must write into a page that another sequence also uses, the ledger
 
 You must say which state your model has. `.attention_only` means a KV cache only, and such a sequence can go back to any token. `.hybrid` means that the model also has recurrent state, and the sequence can go back only to a recorded checkpoint.
 
+A checkpoint holds a number that you give to your copy of the recurrent state. Sequences and the prefix cache keep these numbers. Free a copy only after `takeReleasedStates` returns its number and no GPU command can read it any more. A prefix cache takes such numbers only if its `state_handles` points to the table of the ledger.
+
 ## Errors and limits
 
 | Error | Cause |
@@ -128,6 +130,8 @@ You must say which state your model has. `.attention_only` means a KV cache only
 | `OutOfPages` | Not enough free pages. End a sequence. Or remove entries from the prefix cache with `trimCollect`, and call `releaseRadixPage` for each page it returns. |
 | `PoolExhausted` | All `max_slots` sequences are open. |
 | `ActiveLease` | A step of this sequence is not complete yet. |
+| `DuplicateStateHandle` | The ledger still knows this number for a copy of the state. Use a new number. |
+| `StateHandleUnsupported` | The prefix cache has no `state_handles`. |
 | `WrongThread` | Another thread made the call. One thread owns a ledger, unless you set `enforce_owner_thread` to false. |
 
 `attachPrefix` compares the tokens page by page and stops at the first difference. It then returns a smaller number, possibly 0, and no error. `attachWholePrefix` attaches all tokens, or changes nothing and returns `TokenMismatch`.

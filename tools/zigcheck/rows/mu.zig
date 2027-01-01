@@ -66,7 +66,7 @@ pub const rows = [_]Row{
                 .remover = "none: PipelineCache self-test",
             },
             .{
-                .site = .{ .path = "src/gpu_tests/device_nax.zig", .decl = "test:gpu: fresh-process first plain PipelineCache.getOrCompileBundle hits AOT with zero runtime compiles (#1644)" },
+                .site = .{ .path = "packages/groups/ops/test/gpu/device_nax.zig", .decl = "test:gpu: fresh-process first plain PipelineCache.getOrCompileBundle hits AOT with zero runtime compiles (#1644)" },
                 .name = "getOrCompileBundle",
                 .count = 1,
                 .reason = "red-first regression test verifying Device.init registers AOT before any precompiled_catalog call (#1644)",

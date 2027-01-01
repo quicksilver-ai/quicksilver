@@ -46,7 +46,7 @@ HOST_DEPENDENT_COLUMNS = ['kind','id','device','remover']
 ALLOWED_GPU_TEST_FAMILIES = frozenset({'M1', 'M2', 'M3', 'M4', 'M5'})
 # Zig names a test by the path of its file below the test root, gpu_tests.zig. scripts/ci/test-run-gpu-tests.py has the same
 # pattern and checks that the two are equal.
-GPU_TEST_NAME_RE = re.compile(r'(src\.gpu_tests\.\w+|packages\.(?:\w+\.)+test\.gpu\.\w+)\.test\.(.+)')
+GPU_TEST_NAME_RE = re.compile(r'(src\.gpu_tests\.\w+|packages\.(?:[\w-]+\.)+test\.gpu\.\w+)\.test\.(.+)')
 # mlx_dtype in enum order (mlx/c/array.h) and the bytes per element of each.
 DTYPES = ['bool','uint8','uint16','uint32','uint64','int8','int16','int32','int64',
           'float16','float32','float64','bfloat16','complex64']

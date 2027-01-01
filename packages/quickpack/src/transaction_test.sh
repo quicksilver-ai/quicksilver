@@ -171,17 +171,29 @@ rm ".quickpack/backends/libextra.$suffix"
 "$qpk" verify --endpoint cpu
 "$qpk" remove example --endpoint cpu
 test ! -e "$wired"
+# Without packages there is nothing wrong, unless the store or the project's file has some (#2090).
+"$qpk" verify --endpoint cpu >log 2>&1
+grep 'no packages for cpu/' log
+mkdir -p .quickpack/libs/extra
+echo extra > .quickpack/libs/extra/data
 if "$qpk" verify --endpoint cpu >log 2>&1; then exit 1; fi
-grep EmptyLockfile log
+grep HashMismatch log
+rm -r .quickpack/libs/extra
+cp quickpack.yaml empty.yaml
+cp native.yaml quickpack.yaml
+if "$qpk" verify --endpoint cpu >log 2>&1; then exit 1; fi
+grep ResolutionDrift log
+mv empty.yaml quickpack.yaml
 saved=".qpk-history/$(cat .quickpack/.qpk-previous)/store/backends"
 printf broken > "$saved/libquickmetal.$suffix"
 if "$qpk" rollback >log 2>&1; then exit 1; fi
 grep HashMismatch log
 test ! -e "$wired"
 cp "$saved/example/libquickmetal.$suffix" "$saved/libquickmetal.$suffix"
+# The lock keeps its resolution only if it fits quickpack.yaml at the time of the rollback.
+cp native.yaml quickpack.yaml
 "$qpk" rollback
 cmp "$original" "$wired"
-cp native.yaml quickpack.yaml
 "$qpk" verify --endpoint cpu
 # Two packages cannot silently overwrite the same runtime library.
 cp -R nested second
@@ -207,6 +219,34 @@ for rb_case in initialized empty; do
         if grep -q '^error: FileNotFound$' rb.log; then exit 1; fi
     )
 done
+
+# No error ends as a bare name: a line above it says what failed and what helps.
+(
+    mkdir -p "$work/reason/source/sub"
+    cd "$work/reason"
+    echo 1 > source/sub/data
+    project() {
+        printf 'package:\n  name: reason\n  version: 0.1.0\nlibs:\n  part:\n    source: path\n    path: source\n    subdir: %s\n' "$1" > quickpack.yaml
+    }
+    project missing
+    if "$qpk" install >reason.log 2>&1; then exit 1; fi
+    grep -qF "qpk: 'part': 'source' has no folder 'missing'" reason.log
+    grep -q '^qpk install: the source of a package does not have the folder' reason.log
+    test "$(tail -n 1 reason.log)" = 'error: SubdirNotFound'
+
+    # A changed earlier installation.
+    project sub
+    "$qpk" install
+    echo 2 > source/sub/data
+    "$qpk" update
+    chmod -R u+w .qpk-history
+    for data in .qpk-history/qpk-*/store/libs/part/data; do echo changed > "$data"; done
+    if "$qpk" rollback >reason.log 2>&1; then exit 1; fi
+    grep -qF 'qpk rollback: files are not the ones that were expected' reason.log
+    # shellcheck disable=SC2016 # the backticks are part of the message
+    grep -qF 'run `qpk clean && qpk install --frozen`' reason.log
+    test "$(tail -n 1 reason.log)" = 'error: HashMismatch'
+)
 
 # qpk init must refuse to overwrite an existing quickpack.yaml unless --force (#441).
 init_dir="$work/init-guard"
@@ -313,10 +353,12 @@ mkdir -p "$init_big_gi_dir"
     grep -q 'TooLarge' init.log
     test ! -e quickpack.yaml
     test ! -e .quickpack
+    test ! -e .qpk-history
 )
 
 # `qpk add` refuses a dependency whose variables in `qpk run` have the names of another one's.
 env_dir="$work/env-name-conflict"
+same_names="qpk: 'foo-bar' and 'foo_bar' would get the same QPK_* variable names; rename one of the two dependencies"
 mkdir -p "$env_dir"
 (
     cd "$env_dir"
@@ -324,11 +366,18 @@ mkdir -p "$env_dir"
     "$qpk" add --no-install --kind lib --name foo-bar path:../one
     cp quickpack.yaml before.yaml
     if "$qpk" add --no-install --kind lib --name foo_bar path:../two >add.log 2>&1; then exit 1; fi
-    grep -Fq "'foo-bar' and 'foo_bar'" add.log
+    grep -Fxq "$same_names" add.log
     cmp quickpack.yaml before.yaml
     # The same name replaces the old entry, as before.
     "$qpk" add --no-install --kind lib --name foo-bar path:../two
     grep -Fq '../two' quickpack.yaml
+    # With `-g` too, the message names no command that would need `-g`.
+    export QUICKPACK_HOME="$env_dir/home"
+    "$qpk" add -g --no-install --kind lib --name foo-bar "path:$env_dir/one"
+    cp "$QUICKPACK_HOME/global/quickpack.yaml" before.yaml
+    if "$qpk" add -g --no-install --kind lib --name foo_bar "path:$env_dir/two" >add.log 2>&1; then exit 1; fi
+    grep -Fxq "$same_names" add.log
+    cmp "$QUICKPACK_HOME/global/quickpack.yaml" before.yaml
 )
 
 # Root package.name validation via single isSafeName validator (#1300).
@@ -492,6 +541,21 @@ fresh_global_home="$work/fresh-global-home"
     QUICKPACK_HOME="$fresh_global_home" "$qpk" status -g >"$work/fresh-status-g.log" 2>&1
     grep -Fq 'Global packages: none' "$work/fresh-status-g.log"
     test -z "$(ls -A "$fresh_global_home/global" 2>/dev/null || true)"
+)
+
+# Without a manifest, `qpk init` helps only a project: it has no `-g`.
+mkdir "$work/no-manifest"
+(
+    cd "$work/no-manifest"
+    export QUICKPACK_HOME="$work/no-manifest-home"
+    # `remove x` works on the packages of the user here, also without `-g`.
+    for args in "remove -g x" "remove x" "lock -g"; do
+        # shellcheck disable=SC2086 # two or three words
+        if "$qpk" $args >"$work/no-manifest.log" 2>&1; then exit 1; fi
+        grep -Fxq "qpk: 'quickpack.yaml' not found (run \`qpk add -g <spec>\` first)" "$work/no-manifest.log"
+    done
+    if "$qpk" lock >"$work/no-manifest.log" 2>&1; then exit 1; fi
+    grep -Fxq "qpk: 'quickpack.yaml' not found (run \`qpk init\` first)" "$work/no-manifest.log"
 )
 
 # A package or a build may hold a read-only folder. Every command that replaces or removes it must

@@ -18,6 +18,13 @@ pub const rows = [_]Row{
                 .remover = "none: idempotent cleanup delete",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "StoreError" },
+                .name = "FileNotFound",
+                .count = 1,
+                .reason = "names what deleteFileDurable can return, so that command_error.zig sees it",
+                .remover = "none: declaration of an error set",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "mapDirOpenErr" },
                 .name = "NotDir",
                 .count = 1,
@@ -107,13 +114,6 @@ pub const rows = [_]Row{
                 .count = 2,
                 .reason = "emits domain NoPreviousInstallation when live store, rollback slot, or lockfile is absent",
                 .remover = "none: domain absent error producer",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "storeErr" },
-                .name = "NotInstalled",
-                .count = 2,
-                .reason = "passes store.OpenError.NotInstalled through storeErr mapper unchanged",
-                .remover = "none: fetcher store error mapper",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "verifySection" },
@@ -256,13 +256,6 @@ pub const rows = [_]Row{
                 .remover = "none: lookup package resolution",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdInit" },
-                .name = "NotFound",
-                .count = 1,
-                .reason = "allows qpk init to create quickpack.yaml when stat returns fsopen.Error.NotFound",
-                .remover = "optional-read follow-up: migrate to fsopen.statOptional",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdCitations" },
                 .name = "NotInstalled",
                 .count = 2,
@@ -403,6 +396,13 @@ pub const rows = [_]Row{
                 .remover = "none: patchsrc error mapper",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/project_init.zig", .decl = "Plan.printProblem" },
+                .name = "NotDir",
+                .count = 1,
+                .reason = "chooses the message of qpk init; the caller returns the error",
+                .remover = "none: qpk init error display",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/publish_gate.zig", .decl = "publishLicenseGate" },
                 .name = "NotInstalled",
                 .count = 3,
@@ -450,6 +450,13 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "maps fsopen.Error.NotDir on explicit scan target to TargetNotFound",
                 .remover = "none: scanner target error mapping",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/resolution.zig", .decl = "fitsProject" },
+                .name = "NotFound",
+                .count = 1,
+                .reason = "a recipe file that is gone on disk is an edit since the last commit, which is checked next",
+                .remover = "none: absence is an answer of the proof",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "scanFileInDir" },
@@ -553,7 +560,8 @@ pub const rows = [_]Row{
         .id = "QP-OR-1S",
         .added_by = "qpk-optional-read",
         .scope = &.{"packages/quickpack/"},
-        .owners = &.{},
+        // Its table gives each error name a message. It decides nothing.
+        .owners = &.{.{ .path = "packages/quickpack/src/command_error.zig" }},
         .allow = &.{},
         .include_tests = false,
         .rule = .{
@@ -595,8 +603,15 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "StorePlace.trade" },
                 .name = "catch",
-                .count = 5,
+                .count = 6,
                 .reason = "each error is returned in the Result, which says where the two folders are now",
+                .remover = "none: Result of the store owner",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "StorePlace.trade" },
+                .name = "switch_arm",
+                .count = 3,
+                .reason = "each error of the second look is returned in the Result, which says where the two folders are now",
                 .remover = "none: Result of the store owner",
             },
             .{
@@ -693,7 +708,7 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "sweepTrash" },
                 .name = "catch",
-                .count = 2,
+                .count = 3,
                 .reason = "records first error while sweeping remaining .trash-* entries and returns first_err at the end",
                 .remover = "none: multi-entry trash sweep",
             },
@@ -719,7 +734,7 @@ pub const rows = [_]Row{
                 .remover = "none: the folder stays in the history, where nothing deletes it",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "trashSlot" },
+                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "intoTrash" },
                 .name = "switch_arm",
                 .count = 1,
                 .reason = "if the rename finds no space, the directory is deleted where it is",
@@ -887,18 +902,11 @@ pub const rows = [_]Row{
                 .remover = "none: resolver cache reuse filter",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "fetchAndDetachRef" },
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "fetchRef" },
                 .name = "else_err",
-                .count = 1,
-                .reason = "falls back from shallow fetch to full fetch path when shallow fetch fails",
+                .count = 2,
+                .reason = "asks for the history when the server refuses a commit id; every other error is returned",
                 .remover = "none: git fetch fallback strategy",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "fetchCheckout" },
-                .name = "else_err",
-                .count = 7,
-                .reason = "best-effort git fetch/checkout fallback probes before final verified checkout check",
-                .remover = "none: git checkout fallback strategy",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "findMatchingRecord" },
@@ -1034,13 +1042,6 @@ pub const rows = [_]Row{
                 .remover = "optional-read follow-up: migrate to fsopen.statOptional",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "unshallowAndCheckout" },
-                .name = "else_err",
-                .count = 1,
-                .reason = "ignores best-effort unshallow failure before explicit checkout verification",
-                .remover = "none: git fetch fallback strategy",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "verifyCheckout" },
                 .name = "else_err",
                 .count = 1,
@@ -1088,6 +1089,13 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "gc reports trash sweep errors as non-fatal warnings before slot inspection",
                 .remover = "none: non-fatal gc trash sweep",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/history.zig", .decl = "collectLocked" },
+                .name = "catch",
+                .count = 1,
+                .reason = "gc --dry-run names a folder that it cannot open and does not count it as a leftover",
+                .remover = "none: a dry run reports and goes on",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/git_meta_tests.zig", .decl = "LoopbackHttp.serve" },
@@ -1181,6 +1189,20 @@ pub const rows = [_]Row{
                 .remover = "none: single owner of damaged store entries",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/global_store.zig", .decl = "GlobalStore.srcOrigin" },
+                .name = "catch",
+                .count = 1,
+                .reason = "#2287: a record that cannot be read confirms nothing, so the package is downloaded again; OutOfMemory propagates",
+                .remover = "none: a record only saves a download",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/global_store.zig", .decl = "GlobalStore.hasOrigin" },
+                .name = "catch",
+                .count = 1,
+                .reason = "#2287: a record that cannot be read confirms nothing, so the package is downloaded again; OutOfMemory propagates",
+                .remover = "none: a record only saves a download",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/global_store.zig", .decl = "GlobalStore.openOptionalOnStorageBlock" },
                 .name = "catch",
                 .count = 1,
@@ -1244,11 +1266,11 @@ pub const rows = [_]Row{
                 .remover = "none: scan trust revokes store binaries into HIGH findings (#692)",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdInit" },
-                .name = "switch_arm",
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdKeyList" },
+                .name = "catch",
                 .count = 1,
-                .reason = "allows qpk init to create quickpack.yaml when stat returns fsopen.Error.NotFound",
-                .remover = "optional-read follow-up: migrate to fsopen.statOptional",
+                .reason = "lists the keys after one that cannot be used, and returns first_err at the end",
+                .remover = "none: aggregate key listing loop",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdList" },
@@ -1281,6 +1303,13 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "main" },
                 .name = "catch",
+                .count = 1,
+                .reason = "every error of a command becomes its message and exit code in command_error.report",
+                .remover = "none: CLI top-level error reporter",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "run" },
+                .name = "catch",
                 .count = 2,
                 .reason = "CLI top-level prints formatted env error and terminates with std.process.exit(2)",
                 .remover = "none: CLI top-level non-zero exit",
@@ -1295,8 +1324,8 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "resolveScanTarget" },
                 .name = "else_err",
-                .count = 4,
-                .reason = "falls back through realpath strategies for scan target path normalization",
+                .count = 1,
+                .reason = "a target without a stat keeps the real path of its folder; the scanner reports the target",
                 .remover = "none: scan target path normalization",
             },
             .{
@@ -1459,6 +1488,34 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "delegates parent-dir open error to lock_reader.handleParentOpenError which returns empty Lockfile only on NotFound with .empty policy",
                 .remover = "none: single lock reader parent-dir delegation",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/resolution.zig", .decl = "proveSection" },
+                .name = "switch_arm",
+                .count = 2,
+                .reason = "without a commit the answer is Proof.none; the other arm returns the error, narrowed by a capture",
+                .remover = "none: absence is an answer of the proof",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/resolution.zig", .decl = "fitsProject" },
+                .name = "switch_arm",
+                .count = 2,
+                .reason = "a recipe file that is gone on disk does not fit; the other arm returns the error, narrowed by a capture",
+                .remover = "none: absence is an answer of the proof",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/resolution.zig", .decl = "isInstalled" },
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "an installed lock that cannot be read proves nothing",
+                .remover = "none: absence is an answer of the proof",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "keptEntriesProven" },
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "a quickpack.yaml that cannot be parsed proves nothing",
+                .remover = "none: absence is an answer of the proof",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "classifyFile" },
@@ -1733,7 +1790,9 @@ test "QP-OR-1: catches every errno-level and domain absent marker in packages/qu
 
     // String-literal error-name comparison bypasses (e.g. `@errorName(err)` vs `"NotFound"`) are caught by QP-OR-1S.
     {
-        const qpor1s = findLiveRow("QP-OR-1S") orelse return error.MissingQpOr1SRow;
+        var qpor1s = findLiveRow("QP-OR-1S") orelse return error.MissingQpOr1SRow;
+        // An owner that this test does not read counts as stale.
+        qpor1s.owners = &.{};
         try std.testing.expectEqual(@as(usize, 1), qpor1s.scope.len);
         try std.testing.expectEqualStrings("packages/quickpack/", qpor1s.scope[0]);
         try std.testing.expect(!qpor1s.include_tests);

@@ -18,6 +18,13 @@ Covers:
   T6: `package.tag_prefix` custom tag prefix (e.g. `tag_prefix: qpk` -> `qpk-v0.1.0`).
   T23: The run dies after a step that worked: the next run continues, a public version stays as it
       is, and a package that stops in the middle leaves the others complete.
+  T24: `qpk key` generate, select, list, show and export.
+  T27: `qpk registry` orgs, show and history.
+  T28: `qpk registry` register, add and remove, with a server that checks the signatures.
+  T29: `qpk registry` invite, promote, demote, transfer, revoke, alias, describe and rotate.
+  T30: `qpk publish --register`.
+  T31: `qpk registry delete` asks for the name.
+  T32: `qpk add` says once what it takes for this machine, also for a model.
 """
 
 from __future__ import annotations
@@ -111,7 +118,8 @@ def start_standin_server(state: StandInState):
             qs = urllib.parse.parse_qs(parsed.query)
             base_url = self.headers.get("X-Standin-Base") or f"http://127.0.0.1:{self.server.server_port}"
 
-            if path == f"/repos/{state.repo_slug}/releases":
+            # As on GitHub, upper and lower case are the same in the name of a repository.
+            if path.lower() == f"/repos/{state.repo_slug}/releases":
                 per_page = int(qs.get("per_page", ["100"])[0])
                 page = int(qs.get("page", ["1"])[0])
                 with state.lock:
@@ -159,11 +167,14 @@ def start_standin_server(state: StandInState):
                 return
 
             tag_api_prefix = f"/repos/{state.repo_slug}/git/tags/"
-            if path.startswith(tag_api_prefix):
+            if path.lower().startswith(tag_api_prefix):
                 tag_sha = path[len(tag_api_prefix):]
                 with state.lock:
                     state.tag_verify_hits += 1
                     override = dict(state.tag_verify_override) if state.tag_verify_override is not None else None
+                if override is not None and "http" in override:
+                    self._send_json(override["http"], {"message": "Server Error"})
+                    return
                 cat = subprocess.run(
                     ["git", "--git-dir", state.remote_dir, "cat-file", "tag", tag_sha],
                     stdin=subprocess.DEVNULL,
@@ -573,6 +584,463 @@ def test_run_dies_after_a_step(qpk: str, work: str, ssh_key: str, allowed_signer
     print("PASS T23b: a package that stops in the middle leaves the others complete, and a second run completes it")
 
 
+def registry_time(seconds: int) -> str:
+    """The time `seconds` from now, as the registry writes it."""
+    return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + seconds))
+
+
+def assert_no_private_key(keys: Path, texts: list[str]):
+    """No line of a private key in the folder `keys` is in one of `texts`."""
+    lines = [line for key in keys.iterdir() for line in key.read_text().splitlines() if not line.startswith("-----")]
+    assert len(lines) >= 5, lines
+    for text in texts:
+        assert not any(line in text for line in lines), "a private key left its file"
+
+
+def test_publish_register(qpk: str, work: str, ssh_key: str, allowed_signers: str, base_env: dict[str, str]):
+    """T30: `qpk publish --register` lists the repository after the release, and only then."""
+    remote_dir, repo_dir, bin_dir, home = (os.path.join(work, d) for d in ("remote.git", "repo", "bin", "home"))
+    os.makedirs(bin_dir)
+    os.makedirs(home)
+    state = StandInState("demo/monorepo", os.path.join(work, "storage"), remote_dir)
+    github = start_standin_server(state)
+    write_mock_gh(bin_dir, github.server_port, os.path.join(work, "gh.jsonl"))
+    org: dict = {"_id": "demo", "repos": [], "principals": []}
+    asked: list[dict] = []
+    down: list[str] = []
+    texts: list[str] = []  # what qpk sent to the registry and said
+    nonce = "0123456789abcdef" * 3
+
+    class Registry(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def answer(self, status: int, value):
+            body = json.dumps(value).encode()
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            self.answer(200, [org])
+
+        def do_POST(self):
+            texts.append(self.rfile.read(int(self.headers["Content-Length"])).decode())
+            got = json.loads(texts[-1])
+            if self.path in down:
+                self.answer(502, {"error": "down"})
+            elif self.path == "/api/challenge":
+                asked.append(got | {"public": sorted(tag for tag, release in state.releases.items() if not release["isDraft"])})
+                self.answer(200, {"nonce": nonce, "fingerprint": got["actor"], "command": "",
+                                  "message": f"qsrv.ai|{got['action']}|{got['org']}|{got['repo']}|{got['actor']}|-|||{registry_time(300)}|{nonce}"})
+            else:
+                org["repos"].append(asked[-1]["repo"])
+                self.answer(200, {"org": "demo", "repo": asked[-1]["repo"], "action": "add"})
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Registry)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = {name: value for name, value in base_env.items() if name != "XDG_CONFIG_HOME"} | {
+        "HOME": home,
+        "PATH": bin_dir + ":" + base_env["PATH"],
+        "QPK_GITHUB_API_URL": f"http://127.0.0.1:{github.server_port}",
+        "QPK_REGISTRY_URL": f"http://127.0.0.1:{server.server_port}",
+    }
+    init_signed_repo(work, remote_dir, repo_dir, ssh_key, allowed_signers)
+    Path(repo_dir, "LICENSE").write_text(APACHE_TEXT)
+
+    def commit(version: str):
+        Path(repo_dir, "quickpack.yaml").write_text(f"package:\n  name: one\n  version: {version}\n  license: Apache-2.0\n")
+        run_cmd(["git", "add", "-A"], cwd=repo_dir)
+        run_cmd(["git", "commit", "-m", version], cwd=repo_dir)
+        run_cmd(["git", "push", "-u", "origin", "main"], cwd=repo_dir)
+
+    def publish(*args: str, message: str | None = None):
+        r = run_cmd([qpk, "publish", *args, "--register"], cwd=repo_dir, env=env, check=message is None)
+        texts.append(r.stdout + r.stderr)
+        if message is not None:
+            assert r.returncode != 0 and message in r.stderr, f"{args}: rc {r.returncode}\n{r.stdout}\n{r.stderr}"
+        return r
+
+    commit("1.0.0")
+    apply = ("--apply", "--yes")
+    # Nothing on GitHub changes when the listing would be refused.
+    publish(*apply, message="--register needs a signed release")
+    run_cmd([qpk, "key", "generate", "owner"], cwd=repo_dir, env=env)
+    run_cmd([qpk, "key", "select", "owner"], cwd=repo_dir, env=env)
+    run_cmd([qpk, "config", "set", "publish.sign", "true"], cwd=repo_dir, env=env)
+    publish(*apply, message="is not a member")
+    assert not state.releases and run_cmd(["git", "ls-remote", "--tags", remote_dir]).stdout == ""
+    shown = run_cmd([qpk, "key", "show"], cwd=repo_dir, env=env).stdout
+    fingerprint = shown.split("fingerprint: ")[1].strip()
+    org["principals"].append({"key": "k", "fingerprint": fingerprint, "role": "member", "alias": "", "addedAt": None})
+
+    assert "gets demo/monorepo after the release" in publish("--check").stderr
+    # A release that fails is not listed. A listing that fails leaves the release as it is.
+    state.fail_after.add(("create", "v1.0.0"))
+    publish(*apply, message="connection lost after create")
+    assert not asked and not org["repos"], asked
+    down.append("/api/challenge")
+    r = publish(*apply, message="qpk registry add demo/monorepo")
+    assert "https://github.com/demo/monorepo/releases/tag/v1.0.0\n" in r.stderr, r.stderr
+    assert state.releases["v1.0.0"]["isDraft"] is False and not org["repos"]
+    down.clear()
+    assert run_cmd([qpk, "registry", "add", "demo/monorepo"], cwd=repo_dir, env=env).stdout == "added demo/monorepo\n"
+
+    org["repos"].clear()
+    asked.clear()
+    commit("1.1.0")
+    assert "added demo/monorepo\n" in publish(*apply).stdout
+    assert [(a["action"], a["repo"], "v1.1.0" in a["public"]) for a in asked] == [("add", "monorepo", True)], asked
+
+    # A new user finds the repository in the listing, trusts the key of the publisher, and gets exactly this version.
+    user, project = Path(work, "user"), Path(work, "project")
+    user.mkdir()
+    project.mkdir()
+    (project / "quickpack.yaml").write_text("package:\n  name: app\n  version: 0.1.0\n  license: Apache-2.0\n")
+    user_env = env | {
+        "HOME": str(user),
+        "QUICKPACK_HOME": str(user / "qpk-home"),
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": f"url.file://{remote_dir}.insteadOf",
+        "GIT_CONFIG_VALUE_0": "https://github.com/demo/monorepo.git",
+    }
+
+    def as_user(*args: str) -> subprocess.CompletedProcess:
+        return run_cmd([qpk, *args], cwd=project, env=user_env)
+
+    shown = as_user("registry", "show", "demo").stdout
+    listed = shown.split("repository: ")[1].splitlines()[0]
+    allowed = user / ".config/qpk/allowed_signers"
+    assert listed == "demo/monorepo" and not allowed.exists(), shown
+    as_user("trust", "add", "demo", run_cmd([qpk, "key", "export"], cwd=repo_dir, env=env).stdout.strip())
+    trusted = allowed.read_text()
+    as_user("add", "--endpoint", "cpu", "--kind", "lib", "--name", "one", f"github:{listed}@^1.1.0")
+    as_user("verify", "--endpoint", "cpu")
+    assert "tag: v1.1.0\n" in (project / "quickpack.lock").read_text()
+    assert "version: 1.1.0\n" in (project / ".quickpack/libs/one/quickpack.yaml").read_text()
+    assert allowed.read_text() == trusted
+
+    commit("1.2.0")
+    assert "lists demo/monorepo already" in publish(*apply).stderr and len(asked) == 1, asked
+    assert state.releases["v1.2.0"]["isDraft"] is False
+    published = [data.decode("latin-1") for tag in state.releases for data in assets_of(state, tag).values()]
+    assert_no_private_key(Path(home, ".config/qpk/keys"), texts + published + [Path(work, "gh.jsonl").read_text()])
+    github.shutdown()
+    server.shutdown()
+    print("PASS T30: qpk publish --register lists the repository after the release, and only then")
+
+
+def test_key_commands(qpk: str, work: str, base_env: dict[str, str]):
+    """T24: `qpk key` makes, selects and shows keys, and `qpk publish --check` takes the selected one."""
+    home, repo = os.path.join(work, "home"), os.path.join(work, "repo")
+    os.makedirs(home)
+    os.makedirs(repo)
+    run_cmd(["git", "init", "-q", "-b", "main"], cwd=repo)
+    Path(repo, "LICENSE").write_text(APACHE_TEXT)
+    Path(repo, "quickpack.yaml").write_text("package:\n  name: keyed\n  version: 1.0.0\n  license: Apache-2.0\n")
+    run_cmd(["git", "add", "-A"], cwd=repo)
+    run_cmd(["git", "-c", "user.name=T", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+             "commit", "-q", "-m", "keyed"], cwd=repo)
+    run_cmd(["git", "remote", "add", "origin", "https://github.com/demo/keyed.git"], cwd=repo)
+    env = {name: value for name, value in base_env.items() if name != "XDG_CONFIG_HOME"} | {"HOME": home}
+    keys = Path(home, ".config", "qpk", "keys")
+
+    def key(*args: str, refused: str | None = None):
+        r = run_cmd([qpk, "key", *args], cwd=repo, env=env, check=refused is None)
+        if refused is not None:
+            assert r.returncode != 0 and refused in r.stderr, f"key {args}: rc {r.returncode}\n{r.stdout}\n{r.stderr}"
+        return r
+
+    assert key("list").stdout == ""
+    key("export", refused="no key is selected")
+    made = key("generate", "first")
+    assert (keys / "first").stat().st_mode & 0o777 == 0o600 and keys.stat().st_mode & 0o777 == 0o700
+    assert sorted(p.name for p in keys.iterdir()) == ["first"], "only the key itself stays in the folder"
+    private = (keys / "first").read_bytes()
+    key("generate", "first", refused="never replaces a key")
+    assert (keys / "first").read_bytes() == private
+    key("generate", "../out", refused="is not a key name")
+    key("select", "missing", refused="there is no key 'missing'")
+
+    # OpenSSH reads the exported line, and names the same fingerprint.
+    line = key("export", "first").stdout
+    assert len(line.split()) == 2 and line.count("\n") == 1, line
+    pub = Path(work, "qsrv.pub")
+    pub.write_text(line)
+    first = run_cmd(["ssh-keygen", "-lf", str(pub)]).stdout.split()[1]
+    assert f"fingerprint: {first}\n" in made.stdout and first in key("show", str(keys / "first")).stdout
+
+    # Selecting does not turn signing on. A repository can have its own key.
+    assert "qpk config set publish.sign true" in key("select", "first").stderr
+    key("generate", "second")
+    key("select", "--local", "second")
+    rows = [row.split("\t") for row in key("list").stdout.splitlines()]
+    assert [(row[0], row[3:]) for row in rows] == [("first", []), ("second", ["selected (local)"])], rows
+    assert rows[1][2] in key("show").stdout and key("export").stdout == key("export", "second").stdout
+    assert "this repository has its own key" in key("select", "first").stderr
+
+    run_cmd([qpk, "config", "set", "publish.sign", "true"], cwd=repo, env=env)
+    run_cmd([qpk, "publish", "--check"], cwd=repo, env=env)
+    (keys / "second").chmod(0o644)
+    assert first in key("list", refused="other users can read").stdout, "an unusable key hides the others"
+    r = run_cmd([qpk, "publish", "--check"], cwd=repo, env=env, check=False)
+    assert r.returncode != 0 and "other users can read" in r.stderr, r.stderr
+    print("PASS T24: qpk key makes, selects, lists and exports keys, and never replaces one")
+
+
+def test_registry_reads(qpk: str, base_env: dict[str, str]):
+    """T27: `qpk registry` shows what the registry says, and no control character of it reaches the terminal."""
+    member = {"key": "k", "fingerprint": "SHA256:abc", "role": "owner", "alias": "ann", "addedAt": None}
+    acme = {"_id": "acme", "repos": ["tool"], "principals": [member], "key": "k", "fingerprint": "SHA256:abc",
+            "description": "tools\x1b[2J\u009b"}
+    event = {"_id": "1", "org": "acme", "actor": "SHA256:abc", "action": "add", "repo": "tool", "target": "", "at": "2026-12-30T00:00:00Z"}
+    answers = {"/api/orgs": [acme], "/api/orgs/acme/history": [event], "/api/orgs/other/history": []}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            found = self.path in answers
+            body = json.dumps(answers[self.path]).encode() if found else b"slow\x1bdown"
+            self.send_response(200 if found else 429)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        env = base_env | {"QPK_REGISTRY_URL": f"http://127.0.0.1:{server.server_port}"}
+
+        def registry(*args: str, refused: str | None = None) -> str:
+            r = run_cmd([qpk, "registry", *args], env=env, check=refused is None)
+            assert all(c in "\n\t" or " " <= c <= "~" for c in r.stdout + r.stderr), (args, r.stdout, r.stderr)
+            if refused is not None:
+                assert r.returncode != 0 and refused in r.stderr, f"registry {args}: rc {r.returncode}\n{r.stdout}\n{r.stderr}"
+            return r.stdout
+
+        assert registry("orgs").startswith("acme\t1 repositories\t1 members\ttools\\x1b[2J")
+        shown = registry("show", "Acme")
+        assert "repository: acme/tool\n" in shown and "owner: SHA256:abc ann\n" in shown, shown
+        assert registry("history", "acme") == "2026-12-30T00:00:00Z\tadd\ttool\t\tby SHA256:abc\n"
+        assert json.loads(registry("orgs", "--json"))[0]["description"] == acme["description"]
+        assert json.loads(registry("show", "acme", "--json"))["principals"] == [member]
+        assert json.loads(registry("history", "acme", "--json"))[0]["action"] == "add"
+        assert json.loads(registry("history", "other", "--json")) == []
+        registry("show", "other", refused="has no organization 'other'")
+        registry("history", "../orgs", refused="is not the name of an organization")
+        registry("history", "busy", refused="HTTP 429): slow\\x1bdown")
+        server.shutdown()
+    print("PASS T27: qpk registry shows organizations, members and changes, as text and as JSON")
+
+
+def test_registry_changes(qpk: str, work: str, base_env: dict[str, str]):
+    """T28: `qpk registry` signs only the change that the user asked for, and only that change is made."""
+    env = {name: value for name, value in base_env.items() if name != "XDG_CONFIG_HOME"} | {"HOME": work}
+    run_cmd([qpk, "key", "generate", "owner"], cwd=work, env=env)
+    public = run_cmd([qpk, "key", "export", "owner"], cwd=work, env=env).stdout
+    pub, signers = Path(work, "qsrv.pub"), Path(work, "signers")
+    pub.write_text(public)
+    signers.write_text("owner " + public)
+
+    def fingerprint_of(path: Path) -> str:
+        return run_cmd(["ssh-keygen", "-lf", str(path)]).stdout.split()[1]
+
+    fingerprint = fingerprint_of(pub)
+    members = [{"key": "k", "fingerprint": fingerprint, "role": "owner", "alias": "", "addedAt": None}]
+    nonce = "0123456789abcdef" * 3
+    asked: dict = {}
+    made: list[str] = []
+    lie: dict = {}
+    sent: list[tuple[str, str]] = []  # each POST: its path and its body
+    printed: list[str] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            body = json.dumps([{"_id": "acme", "repos": [], "principals": members}]).encode()
+            self.send_response(200 if self.path == "/api/orgs" else 404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            text = self.rfile.read(int(self.headers["Content-Length"])).decode()
+            sent.append((self.path, text))
+            got = json.loads(text)
+            status = 200
+            if lie.get("refuse") == self.path:
+                status, answer = lie["status"], {"error": "refused by the test"}
+            elif self.path == "/api/challenge":
+                asked.clear()
+                asked.update(got)
+                action = lie.get("action", got["action"])
+                if "publicKey" in got:
+                    Path(work, "got.pub").write_text(got["publicKey"] + "\n")
+                    subject = fingerprint_of(Path(work, "got.pub"))
+                elif action == "rotate":
+                    subject = fingerprint_of(pub)
+                else:
+                    subject = fingerprint if action == "register" else got.get("target", "-")
+                text = urllib.parse.quote(got.get("description", ""), safe="-_.!~*()")
+                message = (f"qsrv.ai|{action}|{got['org']}|{got.get('repo', '-')}|{fingerprint}|{subject}|{got.get('alias', '')}|{text}"
+                           f"|{registry_time(lie.get('seconds', 300))}|{nonce}")
+                asked["message"] = message
+                answer = {"nonce": nonce, "message": message, "fingerprint": fingerprint, "command": f"touch {work}/executed"}
+            else:
+                assert self.path == "/api/confirm" and got["nonce"] == nonce, (self.path, got)
+                Path(work, "sig").write_text(got["signature"])
+                # The signature is for the registry only: it can never pass for the signature of a release.
+                check, as_release = (subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(signers), "-I", "owner", "-n", namespace,
+                                                     "-s", os.path.join(work, "sig")], input=asked["message"], capture_output=True, text=True)
+                                     for namespace in ("qsrv.ai-registry-v1", "qpk-release"))
+                assert as_release.returncode != 0, as_release.stdout
+                if check.returncode != 0:
+                    status, answer = 403, {"error": check.stderr}
+                else:
+                    made.append(asked["message"].rsplit("|", 2)[0])
+                    if "lost" in lie:
+                        self.close_connection = True
+                        return
+                    answer = {"org": asked["org"], "repo": asked.get("repo", ""), "action": asked["action"]}
+            body = json.dumps(answer).encode()
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        env["QPK_REGISTRY_URL"] = f"http://127.0.0.1:{server.server_port}"
+
+        def registry(*args: str, refused: str | None = None) -> str:
+            r = run_cmd([qpk, "registry", *args], cwd=work, env=env, check=refused is None)
+            printed.append(r.stdout + r.stderr)
+            if refused is not None:
+                assert r.returncode != 0 and refused in r.stderr, f"registry {args}: rc {r.returncode}\n{r.stdout}\n{r.stderr}"
+            return r.stdout
+
+        registry("register", "acme", refused="no key is selected")
+        assert registry("register", "Acme", "--key", "owner") == "registered acme\n"
+        run_cmd([qpk, "key", "select", "owner"], cwd=work, env=env)
+        assert registry("add", "Acme/Tool") == "added acme/tool\n"
+        assert registry("remove", "acme/tool") == "removed acme/tool\n"
+        assert made == [f"qsrv.ai|register|acme|-|{fingerprint}|{fingerprint}||",
+                        f"qsrv.ai|add|acme|tool|{fingerprint}|-||",
+                        f"qsrv.ai|remove|acme|tool|{fingerprint}|-||"], made
+
+        # T29: members. qpk finds a member by the alias, and signs the fingerprint.
+        made.clear()
+        run_cmd([qpk, "key", "generate", "ann"], cwd=work, env=env)
+        ann_pub = Path(work, "ann.pub")
+        ann_pub.write_text(run_cmd([qpk, "key", "export", "ann"], cwd=work, env=env).stdout)
+        ann = fingerprint_of(ann_pub)
+        assert registry("invite", "acme", "./ann.pub") == "invited to acme\n"
+        registry("promote", "acme", "ann", refused="'ann' is not a member")
+        members.append({"key": "k", "fingerprint": ann, "role": "member", "alias": "Ann", "addedAt": None})
+        for action in ("promote", "demote", "transfer"):
+            registry(action, "acme", "ann")
+        registry("revoke", "acme", ann)
+        registry("alias", "acme", "boss")
+        registry("alias", "acme", "")
+        registry("describe", "acme", "Ann's 100% | tools")
+        assert made == [f"qsrv.ai|{action}|acme|-|{fingerprint}|{ann}||" for action in ("invite", "promote", "demote", "transfer", "revoke")] + [
+            f"qsrv.ai|alias|acme|-|{fingerprint}|-|boss|",
+            f"qsrv.ai|alias|acme|-|{fingerprint}|-||",
+            f"qsrv.ai|describe|acme|-|{fingerprint}|-||Ann%27s%20100%25%20%7C%20tools"], made
+
+        # The registry reads the new key of an owner from GitHub; another member sends it.
+        made.clear()
+        registry("rotate", "acme", "ann", refused="qpk does not sign this text")
+        pub.write_text(ann_pub.read_text())
+        assert registry("rotate", "acme", "ann") == "changed the key in acme\n" and "publicKey" not in asked, asked
+        members[0]["role"] = "member"
+        registry("rotate", "acme", "ann")
+        assert asked["publicKey"] + "\n" == ann_pub.read_text(), asked
+        assert made == [f"qsrv.ai|rotate|acme|-|{fingerprint}|{ann}||"] * 2, made
+        print("PASS T29: qpk registry invites, changes and removes members, and replaces keys")
+
+        # delete is forever: a script needs --yes, and a user types the name.
+        made.clear()
+        registry("delete", "acme", refused="it needs --yes")
+
+        def delete_typing(typed: bytes) -> tuple[int, str]:
+            master, slave = pty.openpty()
+            proc = subprocess.Popen([qpk, "registry", "delete", "acme"], cwd=work, env=env, stdin=slave, stdout=slave, stderr=slave)
+            os.close(slave)
+            said, answered, deadline = b"", False, time.monotonic() + 60
+            while time.monotonic() < deadline:
+                if select.select([master], [], [], 0.2)[0]:
+                    try:
+                        chunk = os.read(master, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    said += chunk
+                    if not answered and b"to delete it: " in said:
+                        os.write(master, typed + b"\n")
+                        answered = True
+                elif proc.poll() is not None:
+                    break
+            else:
+                proc.kill()
+            os.close(master)
+            return proc.wait(timeout=60), said.decode("utf-8", "replace")
+
+        for typed in (b"", b"y", b"yes"):
+            rc, said = delete_typing(typed)
+            assert rc != 0 and "nothing changed" in said and not made, (typed, rc, said, made)
+        rc, said = delete_typing(b"acme")
+        assert rc == 0 and "deleted acme" in said, (rc, said)
+        assert registry("delete", "acme", "--yes") == "deleted acme\n"
+        assert made == [f"qsrv.ai|delete|acme|-|{fingerprint}|-||"] * 2, made
+        print("PASS T31: qpk registry delete asks for the name")
+
+        done = len(made)
+        for seconds in (-1, 7 * 60):
+            lie["seconds"] = seconds
+            registry("add", "acme/tool", refused="Is the clock of this computer right?")
+        lie.clear()
+        registry("add", "acme", refused="write the repository as <org>/<repo>")
+        registry("add", "acme/a/b", refused="is not the name of a repository")
+        lie["action"] = "remove"
+        registry("add", "acme/tool", refused="qpk does not sign this text")
+        lie.clear()
+        run_cmd([qpk, "key", "generate", "other"], cwd=work, env=env)
+        registry("add", "acme/tool", "--key", "other", refused="wants a signature of the key")
+        # An alias that its owner changed names nobody any more.
+        members[1]["alias"] = "Anna"
+        registry("revoke", "acme", "ann", refused="'ann' is not a member")
+
+        # The registry decides who may do what. qpk asks once, says what it answers, and never says that a change is made.
+        # 403: no right, or the member was removed after the challenge. 409: somebody else changed it. 410: used or too old.
+        for path, status in [("/api/challenge", 403), *(("/api/confirm", status) for status in (403, 409, 410, 429, 503))]:
+            lie.update(refuse=path, status=status)
+            before = len(sent)
+            assert registry("remove", "acme/tool", refused=f"HTTP {status}): {{\"error\": \"refused by the test\"}}") == ""
+            assert ("qpk registry history acme" in printed[-1]) == (path == "/api/confirm"), printed[-1]
+            assert [p for p, _ in sent[before:]] == ["/api/challenge", "/api/confirm"][:1 + (path == "/api/confirm")], sent[before:]
+        lie.clear()
+        assert len(made) == done and not Path(work, "executed").exists(), made
+        # The change is made, but the answer gets lost. qpk does not try again by itself.
+        lie["lost"] = True
+        before = len(sent)
+        assert registry("add", "acme/tool", refused="qpk registry history acme") == ""
+        assert len(made) == done + 1 and [p for p, _ in sent[before:]] == ["/api/challenge", "/api/confirm"], (made, sent[before:])
+
+        # A listing or a role makes no key trusted, and a private key stays in its file.
+        config = Path(work, ".config", "qpk")
+        assert not (config / "allowed_signers").exists() and run_cmd([qpk, "trust", "list"], cwd=work, env=env).stdout == run_cmd(
+            [qpk, "trust", "list"], cwd=work, env=env | {"HOME": os.path.join(work, "nobody")}).stdout
+        assert_no_private_key(config / "keys", printed + [text for _, text in sent])
+        server.shutdown()
+    print("PASS T28: qpk registry registers, adds and removes, and signs no other text")
+
+
 def main():
     qpk = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "..", "zig-out", "bin", "qpk"))
     assert os.access(qpk, os.X_OK), f"missing qpk binary: {qpk}"
@@ -587,11 +1055,9 @@ def main():
         with open(allowed_signers, "w", encoding="utf-8") as sf:
             sf.write(f"release@example.invalid {pub_ssh}\n")
 
-        # Generate an OpenSSL signing key for SHA256SUMS.sig test
-        sign_priv = os.path.join(work, "release-sign.pem")
-        sign_pub = os.path.join(work, "release-pub.pem")
-        run_cmd(["openssl", "genrsa", "-out", sign_priv, "2048"])
-        run_cmd(["openssl", "rsa", "-in", sign_priv, "-pubout", "-out", sign_pub])
+        # An OpenSSL key. qpk neither signs with one nor accepts its signature.
+        openssl_key = os.path.join(work, "release-sign.pem")
+        run_cmd(["openssl", "genrsa", "-out", openssl_key, "2048"])
 
         storage = os.path.join(work, "standin-storage")
         os.makedirs(storage)
@@ -618,6 +1084,17 @@ def main():
         # Exercise GH_TOKEN pass-through and GH_REPO stripping (#1549 review items 2 & 10)
         base_env["GH_TOKEN"] = "ghs_test_token_1549"
         base_env["GH_REPO"] = "evil/hijack"
+
+        keys_dir = os.path.join(work, "t24")
+        os.makedirs(keys_dir)
+        test_key_commands(qpk, keys_dir, base_env)
+        test_registry_reads(qpk, base_env)
+        registry_dir = os.path.join(work, "t28")
+        os.makedirs(registry_dir)
+        test_registry_changes(qpk, registry_dir, base_env)
+        listing_dir = os.path.join(work, "t30")
+        os.makedirs(listing_dir)
+        test_publish_register(qpk, listing_dir, ssh_key, allowed_signers, base_env)
 
         # ── Build monorepo with pkg-a (0.1.0), pkg-b (0.2.0), and custom-prefix pkg-qpk (tag_prefix: qpk) ──
         init_signed_repo(work, remote_dir, repo_dir, ssh_key, allowed_signers)
@@ -696,23 +1173,6 @@ def main():
         assert "is not on" not in r_moved.stderr, r_moved.stderr
         print("PASS T1d2: a main that moved after the checkout is fetched before the comparison")
 
-        # ── T1e: OpenSSL PEM key refused on third-party repo (#1867), OpenSSH key publishes pkg-a ──
-        r_pem_chk = run_cmd(
-            [qpk, "publish", "--check", "--package", "pkg-a", "--sign-key", sign_priv],
-            cwd=repo_dir,
-            env=base_env,
-            check=False,
-        )
-        assert r_pem_chk.returncode != 0 and "OpenSSL PEM" in r_pem_chk.stderr and "ssh-keygen -t ed25519" in r_pem_chk.stderr, r_pem_chk.stderr
-        r_pem_app = run_cmd(
-            [qpk, "publish", "--apply", "--yes", "--package", "pkg-a", "--sign-key", sign_priv],
-            cwd=repo_dir,
-            env=base_env,
-            check=False,
-        )
-        assert r_pem_app.returncode != 0 and "OpenSSL PEM" in r_pem_app.stderr and "ssh-keygen -t ed25519" in r_pem_app.stderr, r_pem_app.stderr
-        assert len(state.releases) == 0, "refused OpenSSL PEM publish must not create a release"
-
         # ── T1f (#2084): --check refuses the flags that --apply refuses, with the same message ──
         flags_dir = os.path.join(work, "t1f")
         os.makedirs(flags_dir)
@@ -724,12 +1184,19 @@ def main():
         bad_key = os.path.join(flags_dir, "bad.key")
         with open(bad_key, "w", encoding="utf-8") as f:
             f.write("-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n")
+        os.chmod(bad_key, 0o600)
+        # A real key, but other users can read it.
+        open_key = os.path.join(flags_dir, "open.key")
+        shutil.copyfile(ssh_key, open_key)
+        shutil.copyfile(ssh_key + ".pub", open_key + ".pub")
+        os.chmod(open_key, 0o640)
         for flags, message in [
             (["--sign-key", ssh_key, "--asset", own_pub], "do not pass --asset release.pub"),
             (["--no-sign", "--asset", own_pub, "--asset", own_pub], "already has a file 'release.pub'"),
             (["--no-sign", "--asset", same_name], "already has a file 'pkg-a-0.1.0-source.tar.gz'"),
             (["--sign-key", bad_key], "failed to derive SSH public key"),
-            (["--sign-key", sign_priv], "OpenSSL PEM"),
+            (["--sign-key", openssl_key], "is not an OpenSSH key; generate one with `ssh-keygen -t ed25519`"),
+            (["--sign-key", open_key], "other users can read the signing key"),
         ]:
             for mode in (["--check"], ["--apply", "--yes"]):
                 r_flags = run_cmd([qpk, "publish", *mode, "--package", "pkg-a", *flags], cwd=repo_dir, env=base_env, check=False)
@@ -740,6 +1207,7 @@ def main():
         assert len(state.releases) == 0, "a refused publish must not create a release"
         print("PASS T1f (#2084): publish --check refuses the flags that --apply refuses")
 
+        # ── T1e: an OpenSSH key publishes pkg-a ──
         r_pub = run_cmd(
             [qpk, "publish", "--apply", "--yes", "--package", "pkg-a", "--sign-key", ssh_key],
             cwd=repo_dir,
@@ -776,7 +1244,7 @@ def main():
         with tarfile.open(rel_a["assets"]["pkg-a-0.1.0-source.tar.gz"], "r:gz") as tf:
             names = [m.name.lstrip("./") for m in tf.getmembers()]
             assert "LICENSE" in names and "NOTICE" in names and "CITATIONS.md" not in names and "quickpack.yaml" in names, names
-        print("PASS T1e: OpenSSL PEM refused on third-party repo; OpenSSH publish with SSH-signed tag, LICENSE/NOTICE, release.json, release.pub, SHA256SUMS.sig")
+        print("PASS T1e: OpenSSH publish with SSH-signed tag, LICENSE/NOTICE, release.json, release.pub, SHA256SUMS.sig")
 
         # ── T3a: already-public version refused ──
         r_dup = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-a"], cwd=repo_dir, env=base_env, check=False)
@@ -832,6 +1300,8 @@ def main():
         # ── T4: Multi-package isolation: pkg-a already public (fails), pkg-b succeeds completely ──
         r_multi = run_cmd([qpk, "publish", "--apply", "--yes"], cwd=repo_dir, env=base_env, check=False)
         assert r_multi.returncode != 0
+        # The command ends with the first error of a package, and with what helps against that one.
+        assert r_multi.stderr.endswith("\nerror: ReleaseAlreadyPublished\n"), r_multi.stderr
         assert "published pkg-b-v0.2.0" in r_multi.stdout, r_multi.stdout
         assert state.releases["pkg-b-v0.2.0"]["isDraft"] is False
         print("PASS T4: multi-package isolation — pkg-b published cleanly despite pkg-a/qpk already-public refusals")
@@ -852,6 +1322,7 @@ def main():
         run_cmd(["git", "tag", "-d", "pkg-b-v0.2.1"], cwd=repo_dir)
         r_moved = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-b"], cwd=repo_dir, env=base_env, check=False)
         assert r_moved.returncode != 0 and "already points to" in r_moved.stderr
+        assert "raise the version in quickpack.yaml" in r_moved.stderr and r_moved.stderr.endswith("\nerror: TagMoved\n"), r_moved.stderr
         print("PASS T3d: moved remote tag refused")
 
         # ── T5: Publish -> Consumer install (`^` range ignores draft, locks tag+archive_sha256, --frozen) ──
@@ -934,6 +1405,9 @@ def main():
         run_cmd(["git", "tag", "-a", "pkg-b-v0.2.2", "-m", "unsigned", t7_head], cwd=repo_dir)
         r_ua = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-b"], cwd=repo_dir, env=base_env, check=False)
         assert r_ua.returncode != 0 and "unsigned" in r_ua.stderr, r_ua.stderr
+        assert "let git sign tags" in r_ua.stderr and r_ua.stderr.endswith("\nerror: UnsignedTag\n"), r_ua.stderr
+        # git makes no second tag with this name, so the advice names the removal.
+        assert "`git tag -d <tag>`" in r_ua.stderr and "`git push <remote> :refs/tags/<tag>`" in r_ua.stderr, r_ua.stderr
         assert "pkg-b-v0.2.2" not in state.releases
 
         # T7c: pre-existing unsigned remote tag (deleted locally) -> fetched & refused
@@ -954,6 +1428,14 @@ def main():
         assert "pkg-b-v0.2.2" not in state.releases
         ls_after_del = run_cmd(["git", "ls-remote", "origin", "refs/tags/pkg-b-v0.2.2"], cwd=repo_dir).stdout.strip()
         assert ls_after_del == "", f"expected newly pushed unverified remote tag to be deleted, got: {ls_after_del}"
+
+        # T7g: GitHub does not answer the question about a good tag -> that is the error, not the tag
+        state.tag_verify_override = {"http": 500}
+        r_ask = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-b"], cwd=repo_dir, env=base_env, check=False)
+        state.tag_verify_override = None
+        assert r_ask.returncode != 0 and "verification query failed" in r_ask.stderr, r_ask.stderr
+        assert "git tag -d" not in r_ask.stderr and r_ask.stderr.endswith("\nerror: CommandFailed\n"), r_ask.stderr
+        assert "pkg-b-v0.2.2" not in state.releases
 
         # T7e: pre-existing remote signed tag where GitHub reports verified=false -> refused with reason AND remote tag NOT deleted!
         run_cmd(["git", "push", "origin", "refs/tags/pkg-b-v0.2.2"], cwd=repo_dir)
@@ -1122,8 +1604,8 @@ def main():
             t12_commit = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
 
             # Bind an official GitHub-style remote URL (backed locally via repo insteadOf) to verify
-            # `--repo quicksilver-ai/quicksilver`, official OpenSSL PEM `--asset release.pem` requirement,
-            # and end-to-end compatibility with `scripts/install-qpk.sh`.
+            # `--repo quicksilver-ai/quicksilver`, the warning about a key that is not built in, and
+            # end-to-end compatibility with `scripts/install-qpk.sh`.
             run_cmd(["git", "remote", "add", "gh_origin", "https://github.com/quicksilver-ai/quicksilver.git"], cwd=repo_dir)
             run_cmd(["git", "config", "--add", f"url.file://{remote_dir}.insteadOf", "https://github.com/quicksilver-ai/quicksilver.git"], cwd=repo_dir)
 
@@ -1144,18 +1626,22 @@ def main():
                 }, pf)
             inst_copy = os.path.join(t12_stage, "install-qpk.sh")
             shutil.copy2(os.path.join(repo_root, "scripts/install-qpk.sh"), inst_copy)
-            rel_pem = os.path.join(t12_stage, "release.pem")
-            run_cmd(["openssl", "pkey", "-pubin", "-in", sign_pub, "-outform", "PEM", "-out", rel_pem])
-            pub_sha = hashlib.sha256(
-                subprocess.check_output(["openssl", "pkey", "-pubin", "-in", rel_pem, "-outform", "DER"])
-            ).hexdigest()
 
-            # Official OpenSSL PEM signing without --asset release.pem must fail closed (#1867).
-            r_no_relpem = run_cmd([
+            # T26: without a key, --apply stops before the tag, and --check says so and passes.
+            unsigned = [qpk, "publish", "--remote", "gh_origin", "--package", "pkg-qpk"]
+            r_unsigned = run_cmd([*unsigned, "--apply", "--yes"], cwd=repo_dir, env=base_env, check=False)
+            assert r_unsigned.returncode != 0 and "refuses unsigned quicksilver-ai releases" in r_unsigned.stderr, r_unsigned.stderr
+            assert run_cmd(["git", "tag", "-l", f"qpk-v{qpk_ver}"], cwd=repo_dir).stdout == ""
+            assert f"qpk-v{qpk_ver}" not in state.releases
+            assert "warning: --apply will stop" in run_cmd([*unsigned, "--check"], cwd=repo_dir, env=base_env).stderr
+            assert "--apply will stop" not in run_cmd([*unsigned, "--check", "--no-sign"], cwd=repo_dir, env=base_env).stderr
+
+            # quicksilver-ai has no exception for an OpenSSL key either.
+            r_openssl = run_cmd([
                 qpk, "publish", "--check", "--remote", "gh_origin", "--package", "pkg-qpk",
-                "--sign-key", sign_priv,
+                "--sign-key", openssl_key,
             ], cwd=repo_dir, env=base_env, check=False)
-            assert r_no_relpem.returncode != 0 and "--asset release.pem" in r_no_relpem.stderr, r_no_relpem.stderr
+            assert r_openssl.returncode != 0 and "is not an OpenSSH key" in r_openssl.stderr, r_openssl.stderr
 
             # The qpk archive gets the same scan as every other archive.
             extra_tar = os.path.join(t12_stage, "extra", os.path.basename(bin_tar))
@@ -1167,9 +1653,10 @@ def main():
             for tar, ok in ((bin_tar, True), (extra_tar, False)):
                 r_aux = run_cmd([
                     qpk, "publish", "--check", "--remote", "gh_origin", "--package", "pkg-qpk",
-                    "--sign-key", sign_priv, "--asset", tar, "--asset", rel_pem,
+                    "--sign-key", ssh_key, "--asset", tar,
                 ], cwd=repo_dir, env=base_env, check=False)
                 assert (r_aux.returncode == 0) == ok, r_aux.stderr
+                assert not ok or "is not a built-in key, so qpk will refuse this release" in r_aux.stderr, r_aux.stderr
                 assert ok or ("security scan blocked" in r_aux.stderr and "lib/helper" in r_aux.stderr), r_aux.stderr
 
             gh_log_before = len(open(gh_log, encoding="utf-8").readlines())
@@ -1178,11 +1665,10 @@ def main():
             try:
                 run_cmd([
                     qpk, "publish", "--apply", "--yes", "--remote", "gh_origin", "--package", "pkg-qpk",
-                    "--sign-key", sign_priv,
+                    "--sign-key", ssh_key,
                     "--asset", bin_tar,
                     "--asset", prov_path,
                     "--asset", inst_copy,
-                    "--asset", rel_pem,
                 ], cwd=repo_dir, env=base_env)
             finally:
                 state.repo_slug = orig_t12_slug
@@ -1205,28 +1691,19 @@ def main():
             inst_env = os.environ.copy()
             inst_env["HOME"] = t12_home
             inst_env["QPK_INSTALL_DIR"] = t12_dest
-            inst_env.pop("QPK_RELEASE_KEY_SHA256", None)
-            inst_env.pop("QPK_RELEASE_KEY", None)
             unmod_inst_path = os.path.join(repo_root, "scripts/install-qpk.sh")
-            # Unmodified install-qpk.sh must refuse the ephemeral key (both bare and with QPK_RELEASE_KEY_SHA256).
             r_unmod_t12 = run_cmd([
                 "sh", unmod_inst_path, "--release-dir", pub_rel_dir, "--no-modify-path",
             ], env=inst_env, check=False)
-            assert r_unmod_t12.returncode != 0, "unmodified install-qpk.sh must refuse ephemeral test key"
-            ov_env = inst_env.copy()
-            ov_env["QPK_RELEASE_KEY_SHA256"] = pub_sha
-            r_ov_t12 = run_cmd([
-                "sh", unmod_inst_path, "--release-dir", pub_rel_dir, "--no-modify-path",
-            ], env=ov_env, check=False)
-            assert r_ov_t12.returncode != 0, "unmodified install-qpk.sh must refuse QPK_RELEASE_KEY_SHA256 override"
+            assert r_unmod_t12.returncode != 0, "unmodified install-qpk.sh must refuse the test key"
+            assert "SHA256SUMS is not signed by a key of quicksilver-ai" in r_unmod_t12.stderr, r_unmod_t12.stderr
             stamped_t12 = os.path.join(work, "install-qpk-t12.sh")
             stamped_src, n_sub = re.subn(
-                r"(?m)^pinned_key_sha256 = '[0-9a-f]{64}'$",
-                f"pinned_key_sha256 = '{pub_sha}'",
+                r"(?m)^ssh-ed25519 \S+$",
+                " ".join(pub_ssh.split()[:2]),
                 open(unmod_inst_path, "r", encoding="utf-8").read(),
-                count=1,
             )
-            assert n_sub == 1, "failed to stamp pinned_key_sha256 for T12"
+            assert n_sub in (1, 2), "failed to put the test key into install-qpk.sh"
             with open(stamped_t12, "w", encoding="utf-8") as sf:
                 sf.write(stamped_src)
             os.chmod(stamped_t12, 0o755)
@@ -1333,15 +1810,6 @@ def main():
             os.chmod(out_bin, 0o755)
             return sha256_file(out_bin)
 
-        t14_pub_pem = os.path.join(work, "t14-release.pem")
-        shutil.copyfile(sign_pub, t14_pub_pem)
-        t14_pub_der = subprocess.run(
-            ["openssl", "pkey", "-pubin", "-in", t14_pub_pem, "-outform", "DER"],
-            check=True,
-            capture_output=True,
-        ).stdout
-        t14_pub_sha = hashlib.sha256(t14_pub_der).hexdigest()
-
         # ── T14: Lock records chosen release archive (`--from-source` vs prebuilt, #1651 + #1641) ──
         os.makedirs(os.path.join(repo_dir, "packages/pkg-prebuilt"), exist_ok=True)
         with open(os.path.join(repo_dir, "packages/pkg-prebuilt/quickpack.yaml"), "w") as f:
@@ -1406,6 +1874,14 @@ def main():
         # Configure repo-local signing via `qpk config` (stored inside .git/, never dirtying worktree!)
         # so `qpk publish --apply` signs SHA256SUMS and uploads release.pub automatically.
         run_cmd([qpk, "config", "set", "--local", "publish.signing_key", ssh_sign_priv], cwd=repo_dir, env=base_env)
+        # T26: a selected key that does not sign is no reason to publish without a signature.
+        forgot = [qpk, "publish", "--package", "pkg-prebuilt", "--asset", pb_tar]
+        r_forgot = run_cmd([*forgot, "--apply", "--yes"], cwd=repo_dir, env=base_env, check=False)
+        assert r_forgot.returncode != 0 and "publish.sign is not true" in r_forgot.stderr, r_forgot.stderr
+        assert run_cmd(["git", "tag", "-l", "pkg-prebuilt-v0.1.0"], cwd=repo_dir).stdout == ""
+        assert "pkg-prebuilt-v0.1.0" not in state.releases
+        assert "warning: --apply will stop" in run_cmd([*forgot, "--check"], cwd=repo_dir, env=base_env).stderr
+        print("PASS T26: a release without a signature needs --no-sign, for quicksilver-ai and when a key is selected")
         run_cmd([qpk, "config", "set", "--local", "publish.sign", "true"], cwd=repo_dir, env=base_env)
         r_cfg_get = run_cmd([qpk, "config", "get", "publish.signing_key"], cwd=repo_dir, env=base_env)
         assert r_cfg_get.stdout.strip() == ssh_sign_priv, r_cfg_get.stdout
@@ -1439,8 +1915,6 @@ def main():
         t14_env = c_env.copy()
         t14_env["HOME"] = t14_home
         t14_env.pop("XDG_CONFIG_HOME", None)
-        t14_env.pop("QPK_RELEASE_KEY_SHA256", None)
-        t14_env.pop("QPK_RELEASE_KEY", None)
         t14_env["QUICKPACK_HOME"] = os.path.join(work, "t14-qpk-home")
         os.makedirs(t14_env["QUICKPACK_HOME"], exist_ok=True)
         # Register third-party publisher via `qpk trust add` (allowed_signers, no manual .pem files).
@@ -1808,8 +2282,6 @@ def main():
         zz_env = c_env.copy()
         zz_env["HOME"] = zz_home
         zz_env.pop("XDG_CONFIG_HOME", None)
-        zz_env.pop("QPK_RELEASE_KEY_SHA256", None)
-        zz_env.pop("QPK_RELEASE_KEY", None)
         zz_env["QUICKPACK_HOME"] = os.path.join(zz_home, ".quickpack")
         zz_env["PATH"] = nozig_bin
         run_cmd([qpk, "trust", "add", "demo", ssh_sign_pub], env=zz_env)
@@ -1831,8 +2303,6 @@ def main():
         d2_env["HOME"] = empty_home
         d2_env.pop("XDG_CONFIG_HOME", None)
         d2_env["QUICKPACK_HOME"] = os.path.join(work, "t15-d2-qpk-home")
-        d2_env.pop("QPK_RELEASE_KEY_SHA256", None)
-        d2_env.pop("QPK_RELEASE_KEY", None)
         r_d2 = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_d2, env=d2_env)
         assert "third-party ready-built package has no trusted publisher key" in r_d2.stderr, r_d2.stderr
         assert ssh_sign_fp in r_d2.stderr, r_d2.stderr
@@ -1893,6 +2363,49 @@ def main():
         assert "ready-built for " in r_tp_add.stderr, r_tp_add.stderr
         assert open(os.path.join(consumer_tp_add, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-prebuilt-archive"
         assert not os.path.exists(os.path.join(empty_home, ".config/qpk/allowed_signers"))
+
+        # T32: `qpk add` without --kind looks up the kind first. It says once, and rightly, what it takes for this machine.
+        def add_alone(case: str, spec: str, env: dict[str, str]) -> tuple[str, str]:
+            project = os.path.join(work, f"consumer-t32-{case}")
+            os.makedirs(project)
+            Path(project, "quickpack.yaml").write_text("package:\n  name: t32\n  version: 0.1.0\n  license: Apache-2.0\n")
+            r = run_cmd([qpk, "add", "--endpoint", "cpu", spec], cwd=project,
+                        env=env | {"QUICKPACK_HOME": os.path.join(work, f"t32-{case}-qpk-home")})
+            return project, r.stderr
+
+        # A ready-built model has ABI numbers that packages of other kinds, except backends, must not have.
+        model_dir = os.path.join(repo_dir, "packages/pkg-model")
+        os.makedirs(model_dir)
+        Path(model_dir, "quickpack.yaml").write_text(
+            "package:\n  name: pkg-model\n  version: 0.1.0\n  kind: model\n  license: Apache-2.0\n"
+            "bin:\n  pkg-model-cli: zig-out/bin/pkg-model-cli\n")
+        Path(model_dir, "LICENSE").write_text("Apache License, Version 2.0\n")
+        run_cmd(["git", "add", "-A"], cwd=repo_dir)
+        run_cmd(["git", "commit", "-m", "add pkg-model 0.1.0"], cwd=repo_dir)
+        run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
+        model_stage = os.path.join(work, "t32-stage")
+        os.makedirs(model_stage)
+        for name in ("quickpack.yaml", "LICENSE"):
+            shutil.copyfile(os.path.join(model_dir, name), os.path.join(model_stage, name))
+        model_sha = compile_tiny_host_bin(os.path.join(model_stage, "zig-out/bin/pkg-model-cli"))
+        model_tar = os.path.join(work, f"pkg-model-0.1.0-{host_plat}.tar.gz")
+        run_cmd(["tar", "-C", model_stage, "-czf", model_tar, "quickpack.yaml", "LICENSE", "zig-out/bin/pkg-model-cli"])
+        Path(model_tar + ".meta.json").write_text(json.dumps(pb_meta | {
+            "binaries": [{"path": "zig-out/bin/pkg-model-cli", "sha256": model_sha}],
+            "abi": {"engine_abi": 2, "model_abi": 3},
+        }))
+        run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-model", "--asset", model_tar], cwd=repo_dir, env=base_env)
+
+        # This one declares no kind, so it stays a kernel, the first guess of qpk for `github:`.
+        no_kind = "github:demo/monorepo//packages/pkg-prebuilt@^0.1.0"
+        for case, spec, folder in (("model", "github:demo/monorepo//packages/pkg-model@^0.1.0", "models/pkg-model"),
+                                   ("no-kind", no_kind, "kernels/pkg-prebuilt")):
+            project, said = add_alone(case, spec, t14_env)
+            assert said.count("ready-built for ") == 1 and "building from source" not in said, f"{case}:\n{said}"
+            assert os.path.isdir(os.path.join(project, ".quickpack", folder, "zig-out/bin")), said
+        _, said = add_alone("unknown-publisher", no_kind, d2_env)
+        assert said.count("third-party ready-built package has no trusted publisher key") == 1 and "ready-built for " not in said, said
+        print("PASS T32: qpk add says once what it takes for this machine, also for a model")
 
         # T15d: Known publisher tampered sig AND wrong-key sig BOTH fail closed for BOTH
         # ready-built AND `--from-source` (naming both fingerprints and `qpk trust remove`).
@@ -2057,6 +2570,8 @@ def main():
             nm_env["QUICKPACK_HOME"] = os.path.join(work, "t15-nomatch-qpk-home")
             r_nm = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_nomatch, env=nm_env)
             assert "no ready-built package for this machine: building from source" in r_nm.stderr, r_nm.stderr
+            _, said = add_alone("no-match", no_kind, t14_env)
+            assert said.count("no ready-built package for this machine: building from source") == 1 and "ready-built for " not in said, said
             # Cross-machine lock identity (D3): Device C's lock (no matching prebuilt) MUST be
             # byte-identical to Device A's lock (prebuilt selected), including `archive_kind: prebuilt`
             # and `resolution:` digest, and BOTH must refuse `--from-source` identically!
@@ -2124,6 +2639,31 @@ def main():
             assert "archive_kind: source" in lock_patch_a, lock_patch_a
             run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=patch_a, env=pa_env)
             assert open(os.path.join(patch_a, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-patched-source"
+
+            # A patch that comes after the lock keeps the release: the lock names the same archive as a
+            # lock written with the patch. Without the patch, it names the first archive again.
+            late = os.path.join(work, "consumer-t15-patch-late")
+            os.makedirs(os.path.join(late, "patches"))
+            shutil.copy(os.path.join(patch_a, "patches/origin.patch"), os.path.join(late, "patches"))
+            with open(os.path.join(patch_a, "quickpack.yaml")) as f, open(os.path.join(late, "quickpack.yaml"), "w") as g:
+                g.write(f.read().replace("    patches:\n      - patches/origin.patch\n", ""))
+            late_env = dict(pa_env, QUICKPACK_HOME=os.path.join(work, "t15-patch-late-home"))
+
+            def release_fields(folder):
+                return re.findall(r"^\s+(?:commit|tag|archive_\w+): .*$", open(os.path.join(folder, "quickpack.lock")).read(), re.M)
+
+            run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=late, env=late_env)
+            run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=late, env=late_env)
+            unpatched = release_fields(late)
+            run_cmd([qpk, "patch", "add", "pkg-prebuilt", "patches/origin.patch"], cwd=late, env=late_env)
+            run_cmd([qpk, "install", "pkg-prebuilt", "--endpoint", "cpu"], cwd=late, env=late_env)
+            assert release_fields(late) == release_fields(patch_a), (release_fields(late), release_fields(patch_a))
+            assert open(os.path.join(late, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-patched-source"
+            run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=late, env=late_env)
+            run_cmd([qpk, "patch", "remove", "pkg-prebuilt", "patches/origin.patch"], cwd=late, env=late_env)
+            run_cmd([qpk, "install", "pkg-prebuilt", "--endpoint", "cpu"], cwd=late, env=late_env)
+            assert release_fields(late) == unpatched, (release_fields(late), unpatched)
+            run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=late, env=late_env)
 
             # Now switch release.json to Device C (no matching prebuilt): replay Device A's lock
             # with `--frozen` AND lock fresh on Device C to confirm byte-identical locks!
@@ -2293,128 +2833,79 @@ def main():
         assert not ep_failures, "\n".join(ep_failures)
         print("PASS T18 (#1836): install of a ready-built package with a build command, alone and beside a built package")
 
-        # ── T15i (#1641 item 1 + #1550): Official pin immutability & missing ssh-keygen behavior ──
-        # Serve an official `quicksilver-ai/monorepo` release signed with ephemeral OpenSSL PEM
-        # and prove released `qpk` refuses it under EVERY attempted override (bare,
-        # QPK_RELEASE_KEY_SHA256, QPK_RELEASE_KEY, qpk trust add quicksilver-ai, --trust-publisher
-        # quicksilver-ai, and spoofed loopback userinfo URL).
-        rel_pem_t15i = os.path.join(work, "t15i-release.pem")
-        shutil.copyfile(t14_pub_pem, rel_pem_t15i)
+        # ── T15i (#1550): only the built-in keys count for quicksilver-ai/*; a missing ssh-keygen ──
+        # The release of pkg-prebuilt appears under quicksilver-ai/monorepo. This qpk has the tracked keys,
+        # and its user tries to trust the key of that release in every way there is.
         orig_slug = state.repo_slug
-        orig_pem_asset = state.releases["pkg-prebuilt-v0.1.0"]["assets"].get("release.pem")
-        orig_sig_t15i = open(sig_file, "rb").read()
+        off_assets = state.releases["pkg-prebuilt-v0.1.0"]["assets"]
+        off_env = base_env.copy()
+        off_env["HOME"] = os.path.join(work, "t15i-official-home")
+        off_env.pop("XDG_CONFIG_HOME", None)
+        off_env["QUICKPACK_HOME"] = os.path.join(work, "t15i-qpk-home")
+        off_env["GIT_CONFIG_COUNT"] = "2"
+        off_projects = []
+        for i, owner in enumerate(("quicksilver-ai", "Quicksilver-AI")):
+            off_env[f"GIT_CONFIG_KEY_{i}"] = f"url.file://{remote_dir}.insteadOf"
+            off_env[f"GIT_CONFIG_VALUE_{i}"] = f"https://github.com/{owner}/monorepo.git"
+            for name, patches in (("plain", ""), ("patched", "    patches:\n      - patches/p.patch\n")):
+                project = os.path.join(work, f"consumer-t15i-{name}-{i}")
+                os.makedirs(os.path.join(project, "patches"))
+                with open(os.path.join(project, "patches/p.patch"), "w") as f:
+                    f.write("--- a/origin.txt\n+++ b/origin.txt\n@@ -1 +1 @@\n-from-source-archive\n+patched\n")
+                with open(os.path.join(project, "quickpack.yaml"), "w") as f:
+                    f.write(
+                        "package:\n"
+                        "  name: consumer-t15i\n"
+                        "  version: 0.1.0\n"
+                        "  license: Apache-2.0\n"
+                        "libs:\n"
+                        "  pkg-prebuilt:\n"
+                        "    source: github\n"
+                        f"    repo: {owner}/monorepo\n"
+                        "    subdir: packages/pkg-prebuilt\n"
+                        "    version: \"^0.1.0\"\n"
+                        f"{patches}"
+                    )
+                off_projects.append(project)
+        os.makedirs(os.path.join(off_env["HOME"], ".config/qpk"))
         try:
-            state.releases["pkg-prebuilt-v0.1.0"]["assets"]["release.pem"] = rel_pem_t15i
-            run_cmd(["openssl", "dgst", "-sha256", "-sign", sign_priv, "-out", sig_file, sums_file])
             state.repo_slug = "quicksilver-ai/monorepo"
-            consumer_off = os.path.join(work, "consumer-t15i-official")
-            os.makedirs(consumer_off, exist_ok=True)
-            with open(os.path.join(consumer_off, "quickpack.yaml"), "w") as f:
-                f.write(
-                    "package:\n"
-                    "  name: consumer-t15i-official\n"
-                    "  version: 0.1.0\n"
-                    "  license: Apache-2.0\n"
-                    "libs:\n"
-                    "  pkg-prebuilt:\n"
-                    "    source: github\n"
-                    "    repo: quicksilver-ai/monorepo\n"
-                    "    subdir: packages/pkg-prebuilt\n"
-                    "    version: \"^0.1.0\"\n"
-                )
-            off_home = os.path.join(work, "t15i-official-home")
-            os.makedirs(off_home, exist_ok=True)
-            off_env = base_env.copy()
-            off_env["HOME"] = off_home
-            off_env.pop("XDG_CONFIG_HOME", None)
-            off_env.pop("QPK_RELEASE_KEY_SHA256", None)
-            off_env.pop("QPK_RELEASE_KEY", None)
-            off_env["QUICKPACK_HOME"] = os.path.join(work, "t15i-qpk-home")
-            off_env["GIT_CONFIG_COUNT"] = "1"
-            off_env["GIT_CONFIG_KEY_0"] = f"url.file://{remote_dir}.insteadOf"
-            off_env["GIT_CONFIG_VALUE_0"] = "https://github.com/quicksilver-ai/monorepo.git"
+            for owner in ("quicksilver-ai", "Quicksilver-AI"):
+                r_tr_off = run_cmd([qpk, "trust", "add", owner, ssh_sign_pub], env=off_env, check=False)
+                assert r_tr_off.returncode != 0 and "reserved" in r_tr_off.stderr, r_tr_off.stderr
+                r_tp_off = run_cmd([qpk, "lock", "--endpoint", "cpu", "--trust-publisher", f"{owner}={ssh_sign_fp}"], cwd=off_projects[0], env=off_env, check=False)
+                assert r_tp_off.returncode != 0 and "--trust-publisher refuses 'quicksilver-ai'" in r_tp_off.stderr, r_tp_off.stderr
+            # A line that the user writes into the file does not count.
+            with open(os.path.join(off_env["HOME"], ".config/qpk/allowed_signers"), "w", encoding="utf-8") as f:
+                f.write("quicksilver-ai " + " ".join(open(ssh_sign_pub, encoding="utf-8").read().split()[:2]) + "\n")
 
-            # 0. `qpk trust add quicksilver-ai` and `--trust-publisher quicksilver-ai=...` are refused!
-            r_tr_off = run_cmd([qpk, "trust", "add", "quicksilver-ai", ssh_sign_pub], env=off_env, check=False)
-            assert r_tr_off.returncode != 0 and "reserved" in r_tr_off.stderr, r_tr_off.stderr
-            r_tp_off = run_cmd([qpk, "lock", "--endpoint", "cpu", "--trust-publisher", f"quicksilver-ai={ssh_sign_fp}"], cwd=consumer_off, env=off_env, check=False)
-            assert r_tp_off.returncode != 0 and "quicksilver-ai" in r_tp_off.stderr, r_tp_off.stderr
-
-            # 1. Bare official release signed with wrong key -> refused by compiled-in pin,
-            #    AND `--from-source` / `patches:` MUST ALSO fail closed (signature covers SHA256SUMS)!
-            r_off_bare = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_off, env=off_env, check=False)
-            assert r_off_bare.returncode != 0, r_off_bare.stdout + r_off_bare.stderr
-            assert "does not match pinned" in r_off_bare.stderr, r_off_bare.stderr
-
-            r_off_src = run_cmd([qpk, "lock", "--from-source", "--endpoint", "cpu"], cwd=consumer_off, env=off_env, check=False)
-            assert r_off_src.returncode != 0, "official --from-source MUST NOT bypass signature pin"
-            assert "does not match pinned" in r_off_src.stderr, r_off_src.stderr
-
-            consumer_off_patch = os.path.join(work, "consumer-t15i-official-patch")
-            os.makedirs(os.path.join(consumer_off_patch, "patches"), exist_ok=True)
-            with open(os.path.join(consumer_off_patch, "patches/p.patch"), "w") as f:
-                f.write("--- a/origin.txt\n+++ b/origin.txt\n@@ -1 +1 @@\n-from-source-archive\n+patched\n")
-            with open(os.path.join(consumer_off_patch, "quickpack.yaml"), "w") as f:
-                f.write(
-                    "package:\n"
-                    "  name: consumer-t15i-official-patch\n"
-                    "  version: 0.1.0\n"
-                    "  license: Apache-2.0\n"
-                    "libs:\n"
-                    "  pkg-prebuilt:\n"
-                    "    source: github\n"
-                    "    repo: quicksilver-ai/monorepo\n"
-                    "    subdir: packages/pkg-prebuilt\n"
-                    "    version: \"^0.1.0\"\n"
-                    "    patches:\n"
-                    "      - patches/p.patch\n"
-                )
-            r_off_patch = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_off_patch, env=off_env, check=False)
-            assert r_off_patch.returncode != 0, "official patches: MUST NOT bypass signature pin"
-            assert "does not match pinned" in r_off_patch.stderr, r_off_patch.stderr
-
-            # 2. QPK_RELEASE_KEY_SHA256 on loopback API -> hard-refused in release build.
-            off_env_sha = off_env.copy()
-            off_env_sha["QPK_RELEASE_KEY_SHA256"] = t14_pub_sha
-            r_off_sha = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_off, env=off_env_sha, check=False)
-            assert r_off_sha.returncode != 0, r_off_sha.stdout + r_off_sha.stderr
-            assert "QPK_RELEASE_KEY_SHA256 is disabled in release builds" in r_off_sha.stderr, r_off_sha.stderr
-
-            # 3. QPK_RELEASE_KEY on loopback API -> hard-refused in release build.
-            off_env_key = off_env.copy()
-            off_env_key["QPK_RELEASE_KEY"] = t14_pub_pem
-            r_off_key = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_off, env=off_env_key, check=False)
-            assert r_off_key.returncode != 0, r_off_key.stdout + r_off_key.stderr
-            assert "QPK_RELEASE_KEY is disabled in release builds" in r_off_key.stderr, r_off_key.stderr
-
-            # 4. Spoofed userinfo URL + QPK_RELEASE_KEY_SHA256 -> refused.
-            off_env_spoof = off_env_sha.copy()
-            off_env_spoof["QPK_GITHUB_API_URL"] = f"http://localhost:@127.0.0.1:{port}"
-            r_off_spoof = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_off, env=off_env_spoof, check=False)
-            assert r_off_spoof.returncode != 0, r_off_spoof.stdout + r_off_spoof.stderr
+            # The signature covers SHA256SUMS, so the source archive and a patched package are refused too.
+            openssl_sig = os.path.join(work, "t15i-openssl.sig")
+            run_cmd(["openssl", "dgst", "-sha256", "-sign", openssl_key, "-out", openssl_sig, sums_file])
+            for signature, message in (
+                (sig_file, f"signed with unrecognized key {ssh_sign_fp}"),
+                (openssl_sig, "This release has only the old OpenSSL signature (release.pem)"),
+                (None, "missing SHA256SUMS.sig"),
+            ):
+                if signature:
+                    off_assets["SHA256SUMS.sig"] = signature
+                else:
+                    del off_assets["SHA256SUMS.sig"]
+                for project in off_projects:
+                    for flags in ([], ["--from-source"]):
+                        r_off = run_cmd([qpk, "lock", "--endpoint", "cpu", *flags], cwd=project, env=off_env, check=False)
+                        assert r_off.returncode != 0 and message in r_off.stderr, (project, flags, message, r_off.stderr)
+                        # A newer qpk can help with an unknown or old signature, but not without one.
+                        assert ("packages/quickpack/README.md#install" in r_off.stderr) == (signature is not None), r_off.stderr
+                        assert not os.path.exists(os.path.join(project, "quickpack.lock")), (project, flags, message)
         finally:
             state.repo_slug = orig_slug
-            if orig_pem_asset is None:
-                state.releases["pkg-prebuilt-v0.1.0"]["assets"].pop("release.pem", None)
-            else:
-                state.releases["pkg-prebuilt-v0.1.0"]["assets"]["release.pem"] = orig_pem_asset
-            with open(sig_file, "wb") as f:
-                f.write(orig_sig_t15i)
+            off_assets["SHA256SUMS.sig"] = sig_file
 
-        # 5. Third-party repo with QPK_RELEASE_KEY_SHA256 or QPK_RELEASE_KEY -> hard-refused in release build.
-        tp_ov_dir = os.path.join(work, "consumer-t15i-tp-ov")
-        os.makedirs(tp_ov_dir, exist_ok=True)
-        shutil.copyfile(os.path.join(consumer_t14, "quickpack.yaml"), os.path.join(tp_ov_dir, "quickpack.yaml"))
-        tp_ov_sha = t14_env.copy()
-        tp_ov_sha["QPK_RELEASE_KEY_SHA256"] = t14_pub_sha
-        r_tp_sha = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=tp_ov_dir, env=tp_ov_sha, check=False)
-        assert r_tp_sha.returncode != 0 and "QPK_RELEASE_KEY_SHA256 is disabled in release builds" in r_tp_sha.stderr, r_tp_sha.stderr
-        tp_ov_key = t14_env.copy()
-        tp_ov_key["QPK_RELEASE_KEY"] = t14_pub_pem
-        r_tp_key = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=tp_ov_dir, env=tp_ov_key, check=False)
-        assert r_tp_key.returncode != 0 and "QPK_RELEASE_KEY is disabled in release builds" in r_tp_key.stderr, r_tp_key.stderr
-
-        # 6. Missing ssh-keygen on PATH: known publisher fails closed; unknown publisher falls back to source.
+        # Missing ssh-keygen on PATH: known publisher fails closed; unknown publisher falls back to source.
+        nossh_known_dir = os.path.join(work, "consumer-t15i-nossh-known")
+        os.makedirs(nossh_known_dir)
+        shutil.copyfile(os.path.join(consumer_t14, "quickpack.yaml"), os.path.join(nossh_known_dir, "quickpack.yaml"))
         nossh_bin = os.path.join(work, "t15i-nossh-bin")
         os.makedirs(nossh_bin, exist_ok=True)
         for tool_name in ("git", "curl", "tar", "gzip", "openssl", "cp", "sh"):
@@ -2423,7 +2914,7 @@ def main():
                 os.symlink(tp, os.path.join(nossh_bin, tool_name))
         nossh_known_env = t14_env.copy()
         nossh_known_env["PATH"] = nossh_bin
-        r_nossh_known = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=tp_ov_dir, env=nossh_known_env, check=False)
+        r_nossh_known = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=nossh_known_dir, env=nossh_known_env, check=False)
         assert r_nossh_known.returncode != 0 and "ssh-keygen" in r_nossh_known.stderr, r_nossh_known.stderr
 
         nossh_unk_dir = os.path.join(work, "consumer-t15i-nossh-unk")
@@ -2435,7 +2926,7 @@ def main():
         r_nossh_unk = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=nossh_unk_dir, env=nossh_unk_env)
         assert "ssh-keygen not found" in r_nossh_unk.stderr, r_nossh_unk.stderr
 
-        # 7. `qpk trust remove demo --fingerprint <non-matching>` fails closed without mutating (#1867);
+        # `qpk trust remove demo --fingerprint <non-matching>` fails closed without mutating (#1867);
         #    `qpk trust remove demo` removes the trusted entry and restores unknown fallback.
         bad_fp = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
         r_tr_rm_miss = run_cmd([qpk, "trust", "remove", "demo", "--fingerprint", bad_fp], env=t14_env, check=False)
@@ -2446,7 +2937,7 @@ def main():
         assert "removed 1 key(s)" in r_tr_rm.stdout, r_tr_rm.stdout
         assert run_cmd([qpk, "trust", "list"], env=t14_env).stdout.strip() == ""
 
-        # 8. T15j (#1550 archive kind-use agreement & no ready-built binaries in unsigned source):
+        # T15j (#1550 archive kind-use agreement & no ready-built binaries in unsigned source):
         #    On an unknown third-party publisher (fresh HOME, no allowed_signers):
         #    (a) source_archive pointing to a kind:"prebuilt" asset -> refused (InvalidReleaseMetadata).
         #    (b) relabelling the prebuilt tarball as kind:"source" + source_archive -> refused
@@ -2529,13 +3020,11 @@ def main():
             with open(sig_file, "wb") as f:
                 f.write(orig_sig)
 
-        print("PASS T15i (#1641 item 1 + #1550): official pin immutability, SSH config/trust lifecycle, --trust-publisher, dual-fingerprint mismatch, missing ssh-keygen, --from-source signature enforcement, and source-archive kind/binary refusal")
+        print("PASS T15i (#1550): only the built-in keys for quicksilver-ai, SSH config/trust lifecycle, --trust-publisher, dual-fingerprint mismatch, missing ssh-keygen, --from-source signature enforcement, and source-archive kind/binary refusal")
 
         # ── T15k (#1550): a known publisher's files come only from a signed release or a named commit ──
         def t15k_env(who, home=None):
             env = c_env.copy()
-            for name in ("QPK_RELEASE_KEY_SHA256", "QPK_RELEASE_KEY"):
-                env.pop(name, None)
             env["HOME"] = os.path.join(work, f"t15k-{who}")
             env["XDG_CONFIG_HOME"] = os.path.join(work, f"t15k-{who}", "xdg")
             env["QUICKPACK_HOME"] = os.path.join(work, f"t15k-{home or who}-store")
@@ -2629,6 +3118,63 @@ def main():
             assert "tag: pkg-prebuilt-v0.1.0" in lock_text and "archive_sha256:" in lock_text, lock_text
             run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=project, env=known)
             assert os.path.isfile(os.path.join(project, ".quickpack/libs/dep/origin.txt")), name
+
+        # A plain name has no version. From a publisher that must sign, it takes the newest public release, as a range.
+        plain = {"pkg-prebuilt": "packages/pkg-prebuilt", "pkg-tagonly": "packages/pkg-tagonly", "root": ""}
+        plain_yaml = "package:\n  name: consumer\n  version: 0.1.0\n  license: Apache-2.0\n"
+
+        class PlainNames(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                body = json.dumps({"names": list(plain), "repo": "demo/monorepo", "subdir": plain[self.path.rpartition("/")[2]]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        release_commit = run_cmd(["git", "--git-dir", remote_dir, "rev-parse", "pkg-prebuilt-v0.1.0^{commit}"]).stdout.strip()
+        assert release_commit != branch_head
+        # Newer, but a prerelease; and the release of the whole repository, which nobody signed.
+        extra_tags = {"pkg-prebuilt-v0.1.9": True, "v0.3.0": False}
+        for name, prerelease in extra_tags.items():
+            run_cmd(["git", "--git-dir", remote_dir, "tag", name, branch_head])
+            state.releases[name] = {"isDraft": False, "prerelease": prerelease, "targetCommitish": branch_head, "assets": {}}
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), PlainNames) as names_server:
+            threading.Thread(target=names_server.serve_forever, daemon=True).start()
+
+            def t15k_plain(case, *args, check=True, **more):
+                env = {**t15k_env("known", home=f"plain-{case}"), "QPK_REGISTRY_URL": f"http://127.0.0.1:{names_server.server_port}",
+                       "QPK_INSTALL_DIR": os.path.join(work, f"t15k-plain-{case}-commands"), **more}
+                project = os.path.join(work, f"consumer-t15k-plain-{case}")
+                if not os.path.exists(project):
+                    os.makedirs(project)
+                    Path(project, "quickpack.yaml").write_text(plain_yaml)
+                r = run_cmd([qpk, *args, "--endpoint", "cpu"], cwd=project, env=env, check=check)
+                return r, Path(env["QUICKPACK_HOME"], "global") if "-g" in args else Path(project)
+
+            for case, args in enumerate((["install"], ["add"], ["install", "-g"], ["add", "-g"])):
+                _, scope = t15k_plain(case, *args, "pkg-prebuilt")
+                declared, locked = (scope / "quickpack.yaml").read_text(), (scope / "quickpack.lock").read_text()
+                assert re.search(r'version: "?\^0\.1\.0"?\n', declared) and "rev:" not in declared, declared
+                assert f"commit: {release_commit}" in locked and "tag: pkg-prebuilt-v0.1.0" in locked and "archive_sha256:" in locked, locked
+                t15k_plain(case, "update", *args[1:])
+                assert (scope / "quickpack.lock").read_text() == locked, args
+            # Without a public release, and with --from-source, nothing changes: no branch and no other tag is taken.
+            for case, args, more, said in (
+                ("tagonly", ["pkg-tagonly"], {}, f"'{branch}' is not a signed release"),
+                ("source", ["--from-source", "pkg-prebuilt"], {}, f"'{branch}' is not a signed release"),
+                ("off", ["pkg-prebuilt"], {"QPK_GITHUB_API_URL": "off"}, f"'{branch}' is not a signed release"),
+                ("root", ["root"], {}, "'v0.3.0' has a release without release.json or SHA256SUMS"),
+            ):
+                r, scope = t15k_plain(case, "install", *args, check=False, **more)
+                assert r.returncode != 0 and said in r.stderr and not (scope / "quickpack.lock").exists(), (case, r.stderr)
+                assert (scope / "quickpack.yaml").read_text() == plain_yaml, case
+            names_server.shutdown()
+        for name in extra_tags:
+            state.releases.pop(name)
+            run_cmd(["git", "--git-dir", remote_dir, "tag", "-d", name])
         print("PASS T15k (#1550): a known publisher needs a signed release or a named commit; unknown publishers and existing locks work as before")
 
         # ── T15l (#1550): files that are already there serve a dependency only if it could fetch them itself ──
@@ -2748,17 +3294,18 @@ def main():
         t15l_case("kept package", kept_package)
 
         # The signed release holds the same files as the kept package, so it can serve the new edge.
-        def kept_package_signed():
-            project = t15l_project("kept-signed", t15l_edge("pkg-prebuilt", f"rev: {signed_head}"))
+        def kept_package_signed(command):
+            project = t15l_project(f"kept-signed-{command}", t15l_edge("pkg-prebuilt", f"rev: {signed_head}"))
             t15l_run(project, known, "install")
             before = t15l_lock_text(project)
-            other = os.path.join(work, "t15l-kept-signed-new")
+            other = os.path.join(work, f"t15l-kept-signed-{command}", "local-new")
             t15l_write(other, "local-new", t15l_edge("pkg-prebuilt", 'version: "^0.1.0"'))
-            r = t15l_run(project, known, "add", "--name", "local-new", other)
+            r = t15l_run(project, known, command, other)
             assert "pkg-prebuilt" in before and "local-new" in t15l_lock_text(project), r.stderr
             t15l_run(project, known, "install", "--frozen")
 
-        t15l_case("kept package with a signed release", kept_package_signed)
+        for command in ("add", "install"):
+            t15l_case(f"kept package with a signed release, {command}", lambda c=command: kept_package_signed(c))
 
         # The same, but the signed release is a closure, so it holds other files than the package folder.
         pdir_three = os.path.join(repo_dir, "packages/pkg-three")
@@ -2832,7 +3379,8 @@ def main():
             other = os.path.join(work, "t15l-kept-approve-new")
             t15l_write(other, "local-new", t15l_edge("pkg-three", 'version: "^0.1.0"'))
             r = t15l_run(project, known, "approve", f"path:{other}", refused=("needs the signed release",))
-            steps = re.findall(r"`(qpk [^`]+)`", r.stderr)
+            # The general advice of a failed command starts at its last message, `qpk approve: ...`.
+            steps = re.findall(r"`(qpk [^`]+)`", r.stderr.split("\nqpk approve: ")[0])
             assert steps == [f"qpk add --no-install path:{other}", "qpk lock", "qpk install"], r.stderr
             for step in steps:
                 t15l_run(project, known, *step.split()[1:])

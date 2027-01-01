@@ -54,8 +54,8 @@ pub const ResolveOptions = struct {
     /// When true (CLI tools), logs a stderr warning if the saved choice file is malformed.
     /// Runtime always keeps this `false`.
     warn_malformed_choice: bool = false,
-    /// Live probe options (ignored when `synthetic_host != null`).
-    probe_options: probe.ProbeOptions = .{},
+    /// Live probe options (ignored when `synthetic_host != null`). The default reads no device file.
+    probe_options: probe.ProbeOptions = .{ .overlays = null },
     /// Optional pre-built multi-device probe for deterministic headless tests.
     synthetic_host: ?*const probe.HostProbe = null,
     /// Optional in-memory device/backend selection (e.g. just picked by an interactive CLI prompt)

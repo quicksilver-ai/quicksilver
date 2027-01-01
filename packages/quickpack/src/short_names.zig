@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Single owner of first-party Quicksilver package short names (e.g. `qpk install qsrv`).
 //!
-//! Only first-party packages hosted in `quicksilver-ai/quicksilver` belong here.
-//! Any unknown short name lists every entry in `TABLE`.
+//! Only packages of `quicksilver-ai/quicksilver` that must fit this qpk belong here. The registry has
+//! all other plain names (`package_arg.askRegistry`), and is never asked for a name in `TABLE`.
 
 const std = @import("std");
 const backend_catalog = @import("backend_catalog");
@@ -27,7 +27,7 @@ pub const Entry = struct {
 
 /// The version of `packages/quickserve/quickpack.yaml`. It is written here because the source archive of
 /// qpk does not hold that file. `zig build qpk-short-names-scan` compares the two.
-const QUICKSERVE_RANGE = "^0.1.0";
+const QUICKSERVE_RANGE = "^0.1.2";
 
 comptime {
     for (TABLE) |entry| {
@@ -182,6 +182,32 @@ pub fn releasedEntryFor(dep: *const manifest.DepSpec) ?*const Entry {
     return if (entry.release_range != null) entry else null;
 }
 
+/// The line about a release that `range` leaves out. A newer qpk helps only when the range is the one of
+/// this qpk; every other range stands in the user's own quickpack.yaml.
+pub const NewerRelease = struct {
+    entry: *const Entry,
+    newer: []const u8,
+    range: []const u8,
+
+    pub fn format(self: NewerRelease, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("{s} {s} is out, but not in the range '{s}'; ", .{ self.entry.package_name, self.newer, self.range });
+        if (std.mem.eql(u8, self.range, self.entry.release_range orelse "")) {
+            try w.print("upgrade qpk to install it as '{s}'", .{self.entry.short_name});
+        } else try w.print("to install it, change `version:` of '{s}' in quickpack.yaml", .{self.entry.package_name});
+    }
+};
+
+test "a newer release asks for a newer qpk only when the range is the one of this qpk" {
+    for ([_]struct { range: []const u8, want: []const u8 }{
+        .{ .range = TABLE[0].release_range.?, .want = "upgrade qpk to install it as 'qsrv'" },
+        .{ .range = "0.0.1", .want = "change `version:` of 'quickserve' in quickpack.yaml" },
+    }) |case| {
+        var buf: [256]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, "{f}", .{NewerRelease{ .entry = &TABLE[0], .newer = "9.0.0", .range = case.range }});
+        try std.testing.expect(std.mem.endsWith(u8, text, case.want));
+    }
+}
+
 /// True when `dep` takes `folder` of this repository.
 pub fn isFirstPartyFolder(dep: *const manifest.DepSpec, folder: []const u8) bool {
     if (dep.source != .github) return false;
@@ -197,14 +223,10 @@ test "isFirstPartyFolder" {
     try std.testing.expect(!isFirstPartyFolder(&dep, "packages/quickpack"));
 }
 
-pub fn printUnknownShortName(name: []const u8) void {
-    std.debug.print("qpk: unknown package short name '{s}'\n", .{name});
-    std.debug.print("Available Quicksilver package short names:\n", .{});
-    for (TABLE) |entry| {
-        std.debug.print("  {s:<12} {s}\n", .{ entry.short_name, entry.description });
-    }
-    std.debug.print(
-        "Or pass a full package spec (e.g. github:<owner>/<repo>, path:<dir>, hf://<org>/<repo>).\n",
-        .{},
-    );
+/// `registry_names` are the plain names that the registry gives out beside `TABLE`.
+pub fn printUnknownPackage(name: []const u8, registry_names: []const []const u8) void {
+    std.debug.print("qpk: unknown package '{s}'\nKnown names:", .{name});
+    for (registry_names) |known| std.debug.print(" {s}", .{known});
+    for (TABLE) |entry| std.debug.print(" {s}", .{entry.short_name});
+    std.debug.print("\nEvery other package needs its address: <owner>/<repo>, path:<dir> or hf://<org>/<repo>.\n", .{});
 }

@@ -24,7 +24,7 @@ It supports only BPE tokenizers, and only the variants that its tests cover, for
    ```
 
 2. In an empty folder, make `build.zig.zon` and `build.zig` as the [package overview](../README.md#use-a-package-that-has-no-buildzigzon) shows. The module name is `quicktok`.
-3. Make a folder `model` there with a tokenizer and a chat template. The [quickengine example](../quickengine/README.md#example) has both files: `model/tokenizer.json` and `model/chat_template.jinja`.
+3. Make a folder `model` there with a tokenizer and a chat template. The [quickengine example](../quickengine/README.md#example) makes both files: `model/tokenizer.json` and `model/chat_template.jinja`.
 4. Save this program as `main.zig` and run `zig build run`.
 
 ```zig

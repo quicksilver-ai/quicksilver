@@ -1,5 +1,5 @@
 //! Headless unit tests for `quickstream` (LayerPrefetchPlan/WindowStreamer,
-//! HotSlabCache, TransferRing, SpscTokenRing, Utf8StreamBuffer, StopSequenceMatcher, formatSseDelta).
+//! VramSlabPool, DmaQueue, TransferRing, SpscTokenRing, Utf8StreamBuffer, StopSequenceMatcher, formatSseDelta).
 
 const std = @import("std");
 const qst = @import("quickstream");
@@ -90,47 +90,6 @@ test "quickstream.weight_stream: LayerPrefetchPlan madvise and WindowStreamer pr
     try std.testing.expectEqual(@as(usize, 200), tight.resident_bytes);
 
     try std.testing.expectError(error.InvalidLayer, streamer.advanceToLayer(99));
-}
-
-test "quickstream.weight_stream: HotSlabCache deterministic LRU, pinning, and evictToFit" {
-    var cache = qst.HotSlabCache.init(std.testing.allocator, 300);
-    defer cache.deinit();
-
-    try std.testing.expectEqual(qst.TouchOutcome.miss_inserted, try cache.touch(10, 100));
-    try std.testing.expectEqual(qst.TouchOutcome.miss_inserted, try cache.touch(20, 100));
-    try std.testing.expectEqual(qst.TouchOutcome.miss_inserted, try cache.touch(30, 100));
-    try std.testing.expectEqual(@as(usize, 300), cache.resident_bytes);
-    try std.testing.expectEqual(@as(u64, 0), cache.hits);
-    try std.testing.expectEqual(@as(u64, 3), cache.misses);
-
-    // Pin the oldest slab (10) and touch slab (20) so slab (30) is newer than (20)? Wait:
-    // After touching (20), LRU order of unpinned slabs is: 30 (oldest) -> 20 (newest).
-    try std.testing.expect(cache.pin(10));
-    try std.testing.expectEqual(qst.TouchOutcome.hit, try cache.touch(20, 100));
-    try std.testing.expectEqual(@as(u64, 1), cache.hits);
-
-    // Inserting slab 40 (100 B) must spare pinned slab 10 and hot slab 20, evicting slab 30!
-    try std.testing.expectEqual(qst.TouchOutcome.miss_inserted, try cache.touch(40, 100));
-    try std.testing.expect(cache.isResident(10));
-    try std.testing.expect(cache.isResident(20));
-    try std.testing.expect(!cache.isResident(30));
-    try std.testing.expect(cache.isResident(40));
-    try std.testing.expectEqual(@as(u64, 1), cache.evictions);
-
-    // Pin all resident slabs -> inserting slab 50 cannot evict anything and returns miss_rejected.
-    try std.testing.expect(cache.pin(20));
-    try std.testing.expect(cache.pin(40));
-    try std.testing.expectEqual(qst.TouchOutcome.miss_rejected, try cache.touch(50, 100));
-    try std.testing.expect(!cache.isResident(50));
-    try std.testing.expectEqual(@as(usize, 300), cache.resident_bytes);
-
-    // Unpin oldest slab (10) -> explicit evictToFit(100) frees exactly slab 10 (100 B).
-    try std.testing.expect(cache.unpin(10));
-    const freed = cache.evictToFit(100);
-    try std.testing.expectEqual(@as(usize, 100), freed);
-    try std.testing.expect(!cache.isResident(10));
-    try std.testing.expectEqual(@as(usize, 200), cache.resident_bytes);
-    try std.testing.expectEqual(@as(usize, 100), cache.availableBytes());
 }
 
 test "quickstream.transfer_ring: double and triple-buffered zero-alloc staging lifecycle" {
@@ -526,62 +485,6 @@ test "quickstream.weight_stream: duplicate layer rejection, protected pre-check,
     try std.testing.expectEqual(@as(usize, 0), s_oom.residentLayerCount());
 }
 
-test "quickstream.weight_stream: HotSlabCache non-destructive pinned overflow, pin_count saturation, and maxInt overflow safety" {
-    var cache = qst.HotSlabCache.init(std.testing.allocator, 300);
-    defer cache.deinit();
-
-    // Slab 1 (150 B, pinned), slab 2 (100 B, unpinned), slab 3 (50 B, unpinned) -> 300 B total.
-    try std.testing.expectEqual(qst.TouchOutcome.miss_inserted, try cache.touch(1, 150));
-    try std.testing.expectEqual(qst.TouchOutcome.miss_inserted, try cache.touch(2, 100));
-    try std.testing.expectEqual(qst.TouchOutcome.miss_inserted, try cache.touch(3, 50));
-    try std.testing.expect(cache.pin(1));
-
-    // Inserting slab 4 (200 B) cannot fit alongside pinned slab 1 (150 B + 200 B > 300 B).
-    // Must return `.miss_rejected` WITHOUT evicting unpinned slabs 2 or 3!
-    try std.testing.expectEqual(qst.TouchOutcome.miss_rejected, try cache.touch(4, 200));
-    try std.testing.expect(cache.isResident(1));
-    try std.testing.expect(cache.isResident(2));
-    try std.testing.expect(cache.isResident(3));
-    try std.testing.expect(!cache.isResident(4));
-    try std.testing.expectEqual(@as(u64, 0), cache.evictions);
-    try std.testing.expectEqual(@as(usize, 300), cache.resident_bytes);
-
-    // Growing hit on slab 2 to 200 B also cannot fit alongside pinned slab 1 -> zero evictions,
-    // slab 3 remains resident and slab 2 keeps its original size (100 B).
-    try std.testing.expectEqual(qst.TouchOutcome.hit, try cache.touch(2, 200));
-    try std.testing.expect(cache.isResident(3));
-    try std.testing.expectEqual(@as(u64, 0), cache.evictions);
-    try std.testing.expectEqual(@as(usize, 300), cache.resident_bytes);
-
-    // Growing hit on slab 2 to 150 B CAN fit by evicting unpinned slab 3 (50 B), leaving pin_count == 0.
-    try std.testing.expectEqual(qst.TouchOutcome.hit, try cache.touch(2, 150));
-    try std.testing.expect(!cache.isResident(3));
-    try std.testing.expectEqual(@as(u64, 1), cache.evictions);
-    try std.testing.expectEqual(@as(usize, 300), cache.resident_bytes);
-    try std.testing.expectEqual(@as(u32, 0), cache.entries.get(2).?.pin_count);
-
-    // Growing hit on a slab whose pin_count is already maxInt(u32) must NOT decrement pin_count.
-    cache.entries.getPtr(1).?.pin_count = std.math.maxInt(u32);
-    try std.testing.expectEqual(qst.TouchOutcome.hit, try cache.touch(1, 200));
-    try std.testing.expectEqual(std.math.maxInt(u32), cache.entries.get(1).?.pin_count);
-    try std.testing.expect(!cache.isResident(2));
-    try std.testing.expectEqual(@as(usize, 200), cache.resident_bytes);
-
-    // Overflow-free arithmetic when max_bytes = maxInt(usize).
-    var big = qst.HotSlabCache.init(std.testing.allocator, std.math.maxInt(usize));
-    defer big.deinit();
-    try std.testing.expectEqual(qst.TouchOutcome.miss_inserted, try big.touch(1, 100));
-    try std.testing.expect(big.pin(1));
-    try std.testing.expectEqual(qst.TouchOutcome.miss_rejected, try big.touch(2, std.math.maxInt(usize)));
-    try std.testing.expect(big.isResident(1));
-    try std.testing.expectEqual(@as(u64, 0), big.evictions);
-    try std.testing.expect(big.unpin(1));
-    try std.testing.expectEqual(qst.TouchOutcome.miss_inserted, try big.touch(2, std.math.maxInt(usize)));
-    try std.testing.expect(!big.isResident(1));
-    try std.testing.expect(big.isResident(2));
-    try std.testing.expectEqual(std.math.maxInt(usize), big.resident_bytes);
-}
-
 test "quickstream.token_stream: SpscTokenRing.len wraparound clamp and Utf8StreamBuffer.push OOM rollback" {
     const Ring4 = qst.SpscTokenRing(4);
     var ring = Ring4.init();
@@ -616,4 +519,324 @@ test "quickstream.token_stream: SpscTokenRing.len wraparound clamp and Utf8Strea
     defer std.testing.allocator.free(p2);
     try std.testing.expectEqualStrings("🚀!", p2);
     try std.testing.expectEqual(@as(usize, 0), ubuf.pendingLen());
+}
+
+test "quickstream.transfer_ring: initWithBacking wraps caller-owned pinned memory without freeing it" {
+    var pinned_mem: [4 * 64]u8 = @splat(0);
+    var ring = try qst.TransferRing.initWithBacking(std.testing.allocator, 4, 64, &pinned_mem);
+    defer ring.deinit();
+
+    try std.testing.expect(!ring.owns_backing);
+    try std.testing.expectEqual(@as(usize, 4), ring.slotCount());
+    const s0 = ring.acquireStaging().?;
+    @memcpy(s0.buf[0..4], "CUDA");
+    try ring.markInFlight(s0.slot_idx, 10, 4);
+    try std.testing.expectEqual(@as(u64, 10), ring.oldestInFlight().?.generation);
+    try std.testing.expectEqualStrings("CUDA", pinned_mem[0..4]);
+
+    // Undersized external backing is rejected fail-closed.
+    try std.testing.expectError(
+        error.InvalidConfig,
+        qst.TransferRing.initWithBacking(std.testing.allocator, 4, 64, pinned_mem[0..128]),
+    );
+}
+
+test "quickstream.dma_queue: staged H2D DMA, ring backpressure recycle, compute wait, and failing-fence slot safety" {
+    const allocator = std.testing.allocator;
+    var mock = try qst.MockDmaBackend.init(allocator, 4096, 0x10000);
+    defer mock.deinit();
+    mock.auto_complete = false;
+
+    var pinned_backing: [2 * 256]u8 = @splat(0);
+    var ring = try qst.TransferRing.initWithBacking(allocator, 2, 256, &pinned_backing);
+    defer ring.deinit();
+
+    var q = qst.DmaQueue.init(&mock, qst.MockDmaBackend.vtable(), &ring);
+
+    const payload_a = "expert-slab-A-0123456789";
+    const payload_b = "expert-slab-B-9876543210";
+    const payload_c = "expert-slab-C-abcdefghij";
+
+    _ = try q.stageAndCopyH2DAsync(0x10000, payload_a);
+    _ = try q.stageAndCopyH2DAsync(0x10100, payload_b);
+    try std.testing.expectEqual(@as(usize, 2), ring.inFlightCount());
+
+    // Third staged copy fills the 2-slot ring -> automatically syncs oldest fence (f1) and recycles slot 0.
+    const f3 = try q.stageAndCopyH2DAsync(0x10200, payload_c);
+    try std.testing.expectEqual(@as(u64, 1), q.telemetry.ring_stalls);
+    try std.testing.expectEqual(@as(usize, 2), ring.inFlightCount());
+
+    var dummy_stream: u8 = 0;
+    try q.waitOnCompute(&dummy_stream, f3);
+    try std.testing.expectEqual(@as(u64, 1), mock.wait_count);
+    try std.testing.expectEqual(f3, mock.last_wait_fence);
+
+    try q.syncFence(f3);
+    try std.testing.expectEqual(@as(usize, 0), ring.inFlightCount());
+    try std.testing.expectEqual(@as(usize, 2), ring.idleCount());
+
+    // Verify exact payload written to mock VRAM.
+    try std.testing.expectEqualStrings(payload_c, try mock.readVram(0x10200, payload_c.len));
+    try std.testing.expectEqual(@as(u64, 3), q.telemetry.h2d_ops);
+    try std.testing.expectError(error.InvalidFence, q.syncFence(0));
+    try std.testing.expectError(error.InvalidFence, q.syncFence(999));
+
+    // B4 case 1: recordFence fails AFTER copyH2DAsync queued -> syncStream MUST run before slot returns to idle.
+    mock.fail_next_fence = true;
+    try std.testing.expectError(error.FenceFailed, q.stageAndCopyH2DAsync(0x10300, payload_a));
+    try std.testing.expectEqual(@as(u64, 4), q.telemetry.h2d_ops);
+    try std.testing.expectEqual(@as(u64, 1), mock.sync_stream_count);
+    try std.testing.expectEqual(@as(usize, 2), ring.idleCount());
+
+    // B4 case 2: recordFence fails AND syncStream fails -> slot MUST NOT return to idle (still held out of
+    // circulation so the next stage cannot overwrite DMA-in-flight bytes).
+    mock.fail_next_fence = true;
+    mock.fail_next_sync_stream = true;
+    try std.testing.expectError(error.FenceFailed, q.stageAndCopyH2DAsync(0x10400, payload_b));
+    try std.testing.expectEqual(@as(u64, 5), q.telemetry.h2d_ops);
+    try std.testing.expectEqual(@as(u64, 2), mock.sync_stream_count);
+    try std.testing.expectEqual(@as(usize, 1), ring.idleCount());
+    try std.testing.expectEqual(@as(usize, 0), ring.inFlightCount());
+}
+
+test "quickstream.vram_pool: VramSlabPool LRU eviction, pin protection, abortPromote rollback, sticky restore, and i32 bounds" {
+    const allocator = std.testing.allocator;
+    // S5: refuse total_logical or capacity_slabs exceeding maxInt(i32).
+    const over_i32: u32 = @as(u32, @intCast(std.math.maxInt(i32))) + 1;
+    try std.testing.expectError(error.InvalidConfig, qst.VramSlabPool.init(allocator, 0x1000, 4096, over_i32, 1, 1));
+    try std.testing.expectError(error.InvalidConfig, qst.VramSlabPool.init(allocator, 0x1000, 4096, 2, 1 << 30, 1));
+
+    // 4 groups x 4 slabs = 16 logical slabs, 8 VRAM capacity slots.
+    var pool = try qst.VramSlabPool.init(allocator, 0x1000_0000, 4096, 4, 4, 8);
+    defer pool.deinit();
+
+    try pool.populateInitial(8);
+    try std.testing.expect(pool.isGroupFullyResident(0));
+    try std.testing.expect(pool.isGroupFullyResident(1));
+    try std.testing.expect(!pool.isGroupFullyResident(2));
+    try std.testing.expectEqual(@as(u32, 8), pool.resident_count);
+
+    // Touch slab 0 so slab 1 becomes the oldest LRU victim; pin slab 1 so slab 2 is chosen instead.
+    switch (try pool.acquireOrEvict(0)) {
+        .hit => |s| try std.testing.expectEqual(@as(u32, 0), s),
+        .miss_promote => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(pool.pin(1));
+
+    // Promote logical slab 8 (group 2, local 0) -> must evict slab 2 (slot 2), NOT pinned slab 1!
+    switch (try pool.acquireOrEvict(8)) {
+        .miss_promote => |m| {
+            try std.testing.expectEqual(@as(u32, 2), m.slot);
+            try std.testing.expectEqual(@as(?u32, 2), m.evicted_logical_id);
+        },
+        .hit => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(?u32, null), pool.lookup(2));
+    try std.testing.expectEqual(@as(?u32, 2), pool.lookup(8));
+    try std.testing.expect(!pool.isGroupFullyResident(0));
+    try std.testing.expectEqual(@as(u64, 0x1000_0000 + 2 * 4096), pool.slotDeviceAddr(2));
+
+    // B5: failed fill rollback via abortPromote marks logical slab absent, frees slot 2, and
+    // forces the next acquireOrEvict(8) to miss cleanly into slot 2 (never returning stale data).
+    try pool.abortPromote(2);
+    try std.testing.expectEqual(@as(?u32, null), pool.lookup(8));
+    try std.testing.expectEqual(@as(i32, -1), pool.slot_owner[2]);
+    try std.testing.expectEqual(@as(u32, 7), pool.resident_count);
+    try std.testing.expectEqual(@as(u32, 0), pool.group_resident_count[2]);
+    try std.testing.expectError(error.InvalidConfig, pool.abortPromote(2)); // already free
+    try std.testing.expectError(error.CannotEvictPinned, pool.abortPromote(1)); // pinned
+    try std.testing.expectError(error.InvalidSlabId, pool.abortPromote(99)); // out of range
+    switch (try pool.acquireOrEvict(8)) {
+        .miss_promote => |m| {
+            try std.testing.expectEqual(@as(u32, 2), m.slot);
+            try std.testing.expectEqual(@as(?u32, null), m.evicted_logical_id);
+        },
+        .hit => return error.TestUnexpectedResult,
+    }
+
+    // Pinning all active slots causes fail-closed AllSlotsPinned on a miss.
+    pool.unpinAll();
+    for (0..pool.active_slabs) |s| {
+        const owner: u32 = @intCast(pool.slot_owner[s]);
+        try std.testing.expect(pool.pin(owner));
+    }
+    try std.testing.expectError(error.AllSlotsPinned, pool.acquireOrEvict(9));
+    pool.unpinAll();
+
+    // Sticky prefix protects leading full groups from Belady sequential-scan thrashing.
+    try pool.populateInitial(8);
+    try pool.setStickyPrefix(4); // protect group 0 (slabs 0..3), keep slots 4..7 evictable
+    for (8..16) |lid| {
+        const out = try pool.acquireOrEvict(@intCast(lid));
+        switch (out) {
+            .miss_promote => |m| try std.testing.expect(m.slot >= 4),
+            .hit => return error.TestUnexpectedResult,
+        }
+    }
+    try std.testing.expect(pool.isGroupFullyResident(0));
+    try std.testing.expectError(error.InvalidConfig, pool.setStickyPrefix(8));
+
+    // Self-healing sticky prefix after global-LRU decode scrambles slots 0..3.
+    try pool.setStickyPrefix(0);
+    for (8..12) |lid| _ = try pool.acquireOrEvict(@intCast(lid));
+    try std.testing.expect(!pool.isGroupFullyResident(0));
+    var restored_slots: usize = 0;
+    for (0..4) |s| {
+        if (try pool.restoreSlot1to1(@intCast(s))) restored_slots += 1;
+    }
+    try std.testing.expect(restored_slots > 0);
+    try std.testing.expect(pool.isGroupFullyResident(0));
+    for (0..4) |s| {
+        try std.testing.expectEqual(@as(?u32, @intCast(s)), pool.lookup(@intCast(s)));
+    }
+
+    // Contiguous group assignment into evictable window keeps pool & LRU 100% coherent.
+    try pool.setStickyPrefix(4);
+    try pool.assignContiguousGroup(3, 4); // map group 3 (slabs 12..15) into slots 4..7
+    try std.testing.expect(pool.isGroupFullyResident(0));
+    try std.testing.expect(pool.isGroupFullyResident(3));
+    for (0..4) |i| {
+        try std.testing.expectEqual(@as(?u32, @intCast(4 + i)), pool.lookup(@intCast(12 + i)));
+    }
+    try pool.setStickyPrefix(0);
+    switch (try pool.acquireOrEvict(12)) {
+        .hit => |s| try std.testing.expectEqual(@as(u32, 4), s),
+        .miss_promote => return error.TestUnexpectedResult,
+    }
+
+    // Frequency-aware second-chance eviction: hot slab (hit 3x -> freq=3) survives a sweep of
+    // one-off cold slabs (freq=0) instead of being evicted by pure LRU.
+    var fpool = try qst.VramSlabPool.init(allocator, 0x2000_0000, 4096, 4, 4, 4);
+    defer fpool.deinit();
+    try fpool.populateInitial(4);
+    for (0..3) |_| _ = try fpool.acquireOrEvict(0);
+    for (4..10) |cold| _ = try fpool.acquireOrEvict(@intCast(cold));
+    try std.testing.expect(fpool.lookup(0) != null);
+}
+
+fn checkVramPoolInvariants(allocator: std.mem.Allocator, pool: *const qst.VramSlabPool) !void {
+    // 1. Bijection between residency[] and slot_owner[], exact resident_count and group_resident_count.
+    var occ_count: u32 = 0;
+    const grp_counts = try allocator.alloc(u32, pool.num_groups);
+    defer allocator.free(grp_counts);
+    @memset(grp_counts, 0);
+
+    for (0..pool.active_slabs) |s| {
+        const owner = pool.slot_owner[s];
+        if (owner >= 0) {
+            const lid: u32 = @intCast(owner);
+            try std.testing.expect(lid < pool.total_logical_slabs);
+            try std.testing.expectEqual(@as(i32, @intCast(s)), pool.residency[lid]);
+            occ_count += 1;
+            grp_counts[lid / pool.slabs_per_group] += 1;
+        }
+    }
+    try std.testing.expectEqual(occ_count, pool.resident_count);
+    for (0..pool.total_logical_slabs) |lid| {
+        const s = pool.residency[lid];
+        if (s >= 0) {
+            try std.testing.expect(@as(u32, @intCast(s)) < pool.active_slabs);
+            try std.testing.expectEqual(@as(i32, @intCast(lid)), pool.slot_owner[@intCast(s)]);
+        }
+    }
+    for (0..pool.num_groups) |g| {
+        try std.testing.expectEqual(grp_counts[g], pool.group_resident_count[g]);
+    }
+
+    // 2. Intrusive LRU holds exactly occupied evictable slots [sticky_slabs .. active_slabs).
+    const seen_lru = try allocator.alloc(bool, pool.capacity_slabs);
+    defer allocator.free(seen_lru);
+    @memset(seen_lru, false);
+    var cur = pool.lru_head;
+    var prev: i32 = -1;
+    var lru_len: usize = 0;
+    while (cur >= 0) {
+        const s: u32 = @intCast(cur);
+        try std.testing.expect(s >= pool.sticky_slabs and s < pool.active_slabs);
+        try std.testing.expect(!seen_lru[s]);
+        try std.testing.expect(pool.in_lru[s]);
+        try std.testing.expect(pool.slot_owner[s] >= 0);
+        try std.testing.expectEqual(prev, pool.lru_prev[s]);
+        seen_lru[s] = true;
+        prev = cur;
+        cur = pool.lru_next[s];
+        lru_len += 1;
+        try std.testing.expect(lru_len <= pool.active_slabs);
+    }
+    try std.testing.expectEqual(prev, pool.lru_tail);
+
+    // 3. free_stack holds exactly free evictable slots [sticky_slabs .. active_slabs).
+    const seen_free = try allocator.alloc(bool, pool.capacity_slabs);
+    defer allocator.free(seen_free);
+    @memset(seen_free, false);
+    for (0..pool.free_top) |i| {
+        const s = pool.free_stack[i];
+        try std.testing.expect(s >= pool.sticky_slabs and s < pool.active_slabs);
+        try std.testing.expect(!seen_free[s]);
+        try std.testing.expect(pool.slot_owner[s] < 0);
+        seen_free[s] = true;
+    }
+
+    // 4. Disjoint partition of evictable slots; sticky slots are in neither LRU nor free_stack.
+    for (0..pool.active_slabs) |s_usize| {
+        const s: u32 = @intCast(s_usize);
+        if (s < pool.sticky_slabs) {
+            try std.testing.expect(!pool.in_lru[s]);
+            try std.testing.expect(!seen_lru[s]);
+            try std.testing.expect(!seen_free[s]);
+        } else {
+            try std.testing.expectEqual(seen_lru[s], pool.in_lru[s]);
+            if (pool.slot_owner[s] >= 0) {
+                try std.testing.expect(seen_lru[s] and !seen_free[s]);
+            } else {
+                try std.testing.expect(!seen_lru[s] and seen_free[s]);
+            }
+        }
+    }
+}
+
+test "quickstream.vram_pool: randomized invariant suite across 3000 pool configurations" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5153_2216_0007);
+    const rand = prng.random();
+
+    for (0..3000) |_| {
+        const ng: u32 = rand.intRangeAtMost(u32, 2, 6);
+        const spg: u32 = rand.intRangeAtMost(u32, 2, 4);
+        const total = ng * spg;
+        const cap: u32 = rand.intRangeAtMost(u32, spg, total);
+        var pool = try qst.VramSlabPool.init(allocator, 0x10000, 4096, ng, spg, cap);
+        defer pool.deinit();
+        if (rand.boolean()) try pool.populateInitial(rand.intRangeAtMost(u32, 0, cap));
+        try checkVramPoolInvariants(allocator, &pool);
+
+        for (0..60) |_| {
+            const op = rand.intRangeAtMost(u8, 0, 6);
+            switch (op) {
+                0, 1 => {
+                    const out = pool.acquireOrEvict(rand.uintLessThan(u32, total)) catch continue;
+                    // Exercise abortPromote rollback on a subset of miss promotions.
+                    if (out == .miss_promote and rand.uintLessThan(u8, 4) == 0) {
+                        _ = pool.abortPromote(out.miss_promote.slot) catch {};
+                    }
+                },
+                2 => _ = pool.pin(rand.uintLessThan(u32, total)),
+                3 => pool.unpinAll(),
+                4 => _ = pool.restoreSlot1to1(rand.uintLessThan(u32, pool.active_slabs)) catch {},
+                5 => {
+                    if (pool.active_slabs > 1) {
+                        _ = pool.setStickyPrefix(rand.uintLessThan(u32, pool.active_slabs)) catch {};
+                    }
+                },
+                6 => {
+                    if (pool.active_slabs >= pool.sticky_slabs + spg) {
+                        const start = rand.intRangeAtMost(u32, pool.sticky_slabs, pool.active_slabs - spg);
+                        _ = pool.assignContiguousGroup(rand.uintLessThan(u32, ng), start) catch {};
+                    }
+                },
+                else => unreachable,
+            }
+            try checkVramPoolInvariants(allocator, &pool);
+        }
+    }
 }

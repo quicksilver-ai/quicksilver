@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Quickbatch Public C ABI v5 — Continuous Batching Scheduler, KV/SSM Slot Pool & Radix Prefix Cache.
+// Quickbatch Public C ABI v7 — Continuous Batching Scheduler, KV/SSM Slot Pool & Radix Prefix Cache.
 // Pinned `extern "C"` ABI with fixed-width layouts for C, C++, Rust, Swift, Python, and Go FFI.
 //
 // Handle & Error Contract:
@@ -21,8 +21,9 @@ extern "C" {
 
 // ── Version, Constants & Status Codes ────────────────────────────────────────
 
-#define QB_ABI_VERSION          5u
-#define QB_MAX_BATCH_SIZE       64u
+#define QB_ABI_VERSION          7u
+// The largest `max_batch_size`. It is no size for an array: memory is meant to be the limit.
+#define QB_MAX_BATCH_SIZE       65534u
 #define QB_MAX_DECODE_SHARE_BPS 9000u
 #define QB_HANDLE_INVALID       UINT64_C(0x00000000FFFFFFFF)
 
@@ -180,24 +181,32 @@ typedef struct QbSlotPoolStats {
 } QbSlotPoolStats;             // size 32
 
 typedef struct QbSchedulerConfig {
-    uint16_t max_batch_size;                  // offset 0
+    uint16_t max_batch_size;                  // offset 0 (most requests at once: 1..QB_MAX_BATCH_SIZE)
     uint16_t max_draft_tokens;                // offset 2
     uint16_t batch_spec_max_slots;            // offset 4
     uint16_t decode_share_bps;                // offset 6
     uint32_t total_kv_pages;                  // offset 8
     uint32_t page_size;                       // offset 12
-    uint32_t max_prefill_chunk_tokens;        // offset 16
+    uint32_t max_prefill_chunk_tokens;        // offset 16 (the largest prefill chunk; always used if nobody decodes)
+    // The smallest prefill chunk while others decode. The others are multiples of it, except the largest one and one with
+    // the short rest of a prompt. The scheduler does not go below it to keep `interleave_max_pause_ms`.
     uint32_t interleave_prefill_chunk_tokens; // offset 20
-    uint32_t interleave_decode_rounds;        // offset 24
+    uint32_t interleave_decode_rounds;        // offset 24 (at most max_interleave_decode_rounds)
     uint32_t max_interleave_decode_rounds;    // offset 28
     uint32_t boundary_max_tail;               // offset 32
     uint32_t priority_max_tail;               // offset 36
-    uint64_t bytes_per_page;                  // offset 40
+    uint64_t bytes_per_page;                  // offset 40 (all memory that comes with a page; see `qb_scheduler_create`)
     uint64_t memory_budget_bytes;             // offset 48 (0 = nothing left; QB_MEMORY_BUDGET_NOT_SET = no budget)
     uint64_t radix_max_bytes;                 // offset 56
     uint32_t state_kinds;                     // offset 64 (QB_STATE_ATTENTION_ONLY=1 or QB_STATE_HYBRID=2; 0 invalid)
-    uint32_t abi_version;                     // offset 68 (must equal QB_ABI_VERSION=5)
-} QbSchedulerConfig;                          // size 72
+    uint32_t abi_version;                     // offset 68 (must equal QB_ABI_VERSION=7)
+    // How long a prefill chunk should stop the requests that decode. Many prompts and few that decode: near the longest
+    // pause. Few prompts and many that decode: near the shortest one. With 0 for both, every chunk is the smallest.
+    // If the smallest chunk takes longer than the longest pause, the pause is that long. For a firm limit, set a smaller
+    // `interleave_prefill_chunk_tokens`.
+    uint32_t interleave_min_pause_ms;         // offset 72 (default 150)
+    uint32_t interleave_max_pause_ms;         // offset 76 (default 1000)
+} QbSchedulerConfig;                          // size 80
 
 typedef struct QbSubmitRequest {
     uint64_t       request_id;            // offset 0
@@ -227,16 +236,22 @@ typedef struct QbStepItem {
 
 // The first item of a request is always a prefill chunk, also if its whole prompt is cached: the last
 // prompt token always runs, because its logits give the first new token.
+//
+// A decode plan has one item for each request that decodes. If that is more than one GPU step takes, run the items in
+// several groups; each request can be committed as soon as its group is done.
+// The items belong to the scheduler and stay as they are until the plan after the next one. So you can plan and submit
+// step k + 1 before you hand out the tokens of step k. An idle plan counts too.
 typedef struct QbStepPlan {
-    uint8_t    kind;                       // offset 0 (QbStepKind)
-    uint8_t    item_count;                 // offset 1 (0..64)
-    uint8_t    _pad0[2];                   // offset 2
-    uint32_t   step_id;                    // offset 4
-    uint32_t   total_tokens;               // offset 8
-    uint32_t   evicted_pages;              // offset 12
-    uint64_t   evicted_bytes;              // offset 16
-    QbStepItem items[QB_MAX_BATCH_SIZE];   // offset 24 (64 * 48 = 3072)
-} QbStepPlan;                              // size 3096
+    uint8_t           kind;          // offset 0 (QbStepKind)
+    uint8_t           _pad0[3];      // offset 1
+    uint32_t          step_id;       // offset 4
+    uint32_t          item_count;    // offset 8 (0..max_batch_size)
+    uint32_t          total_tokens;  // offset 12
+    uint32_t          evicted_pages; // offset 16
+    uint32_t          _pad1;         // offset 20
+    uint64_t          evicted_bytes; // offset 24
+    const QbStepItem* items;         // offset 32 (valid until the plan after the next one, or the destroy)
+} QbStepPlan;                        // size 40 (64-bit)
 
 typedef struct QbSchedulerStats {
     uint32_t pending_count;           // offset 0
@@ -262,9 +277,8 @@ _Static_assert(sizeof(QbRadixStats) == 48, "QbRadixStats ABI size");
 _Static_assert(sizeof(QbRollbackResult) == 24, "QbRollbackResult ABI size");
 _Static_assert(sizeof(QbSlotInfo) == 56, "QbSlotInfo ABI size");
 _Static_assert(sizeof(QbSlotPoolStats) == 32, "QbSlotPoolStats ABI size");
-_Static_assert(sizeof(QbSchedulerConfig) == 72, "QbSchedulerConfig ABI size");
+_Static_assert(sizeof(QbSchedulerConfig) == 80, "QbSchedulerConfig ABI size");
 _Static_assert(sizeof(QbStepItem) == 48, "QbStepItem ABI size");
-_Static_assert(sizeof(QbStepPlan) == 3096, "QbStepPlan ABI size");
 _Static_assert(sizeof(QbSchedulerStats) == 64, "QbSchedulerStats ABI size");
 #endif
 
@@ -280,6 +294,9 @@ const char* qb_version_string(void);
 // `qb_scheduler_create_with_ledger`, borrower mutation, and `qb_ledger_destroy` call must
 // run on that creator thread.
 //
+// A ledger has at most one `QbScheduler` at a time: `qb_scheduler_create_with_ledger` returns NULL for a second one. Two
+// would not see each other's waiting requests. After `qb_scheduler_destroy`, the ledger can get a new one.
+//
 // Lifetime: all borrowing `QbSlotPool` and `QbScheduler` handles must be destroyed before
 // `qb_ledger_destroy`. Calling `qb_ledger_destroy` while borrowers remain live (or from a
 // non-owner thread, or while leases are active) returns `QB_ERR_INVALID_STATE`, sets
@@ -293,6 +310,9 @@ QbLedger* qb_ledger_create(
     uint32_t state_kinds
 );
 int32_t qb_ledger_destroy(QbLedger* handle);
+// `qb_scheduler_take_released_states` for all users of the ledger together. After `qb_ledger_destroy`, free every copy
+// that you did not get back.
+uint32_t qb_ledger_take_released_states(QbLedger* handle, uint64_t* out_handles, uint32_t max_handles);
 
 // ── Radix Prefix Cache API (`qb_radix_*`) ────────────────────────────────────
 
@@ -304,6 +324,7 @@ QbRadixCache* qb_radix_create(
 );
 void          qb_radix_destroy(QbRadixCache* handle);
 
+// `ssm_checkpoint_id` must be 0: a cache on its own could not give the handle back. Use a scheduler for state handles.
 int32_t qb_radix_insert(
     QbRadixCache* handle,
     const int32_t* tokens,
@@ -358,12 +379,16 @@ int32_t qb_slot_acquire(
 );
 
 int32_t  qb_slot_transition(QbSlotPool* handle, uint64_t slot_handle, uint8_t new_phase);
+// `ssm_handle` (here and in `qb_slot_append_tokens`) follows the rule at `qb_scheduler_commit_prefill`, with
+// `qb_ledger_take_released_states`. A pool from `qb_slot_pool_create` could not give it back, so there it must be 0.
 int32_t  qb_slot_advance_prefill(QbSlotPool* handle, uint64_t slot_handle, uint32_t tokens_processed, uint64_t ssm_handle);
 int32_t  qb_slot_append_tokens(QbSlotPool* handle, uint64_t slot_handle, const int32_t* tokens, uint32_t num_tokens, uint64_t ssm_handle);
 int32_t  qb_slot_rollback(QbSlotPool* handle, uint64_t slot_handle, uint32_t target_kv_len, QbRollbackResult* out_rollback);
 int32_t  qb_slot_rewind_speculative(QbSlotPool* handle, uint64_t slot_handle, uint32_t rejected_tokens, QbRollbackResult* out_rollback);
 int32_t  qb_slot_release(QbSlotPool* handle, uint64_t slot_handle);
 int32_t  qb_slot_info(const QbSlotPool* handle, uint64_t slot_handle, QbSlotInfo* out_info);
+// Both return how many slots there are, also if that is more than `max_handles`. Then the list is not complete: call again
+// with more room. Do not work through it part by part: the order changes when a slot ends, so one can be missing each time.
 uint32_t qb_slot_active_handles(const QbSlotPool* handle, uint64_t* out_handles, uint32_t max_handles);
 uint32_t qb_slot_decoding_handles(const QbSlotPool* handle, uint64_t* out_handles, uint32_t max_handles);
 int32_t  qb_slot_pool_stats(const QbSlotPool* handle, QbSlotPoolStats* out_stats);
@@ -373,6 +398,12 @@ int32_t  qb_slot_pool_stats(const QbSlotPool* handle, QbSlotPoolStats* out_stats
 // `bytes_per_page = 0` and `state_kinds = 0`; callers must populate both before
 // `qb_scheduler_create` (passing `NULL`, `abi_version != QB_ABI_VERSION`,
 // `bytes_per_page == 0`, or invalid `state_kinds` returns `NULL`).
+//
+// How many requests run at once: as many as fit into `memory_budget_bytes`, at most `max_batch_size`. The others wait.
+// If your engine gives each request one fixed block of memory for its whole context, make that block the page:
+// `page_size` = the context, `bytes_per_page` = the whole block with all its state, `total_kv_pages` = `max_batch_size`
+// = the budget divided by `bytes_per_page`. Then a request costs exactly one block. A block that already exists when the
+// scheduler starts is part of the budget, not of the weights.
 
 void         qb_scheduler_config_default(QbSchedulerConfig* out_cfg);
 // Narrow `cfg->memory_budget_bytes` to the post-weight remaining budget:
@@ -387,6 +418,8 @@ QbScheduler* qb_scheduler_create(const QbSchedulerConfig* cfg);
 QbScheduler* qb_scheduler_create_with_ledger(const QbSchedulerConfig* cfg, QbLedger* ledger);
 void         qb_scheduler_destroy(QbScheduler* handle);
 
+// The answer for a request that would arrive now (`QbAdmissionVerdict`). It looks only at memory, not at free slots.
+// `QB_HOLD_FOR_MEMORY` is also the answer if the request fits, but an old request in the queue needs the memory.
 int32_t qb_scheduler_check_admission(
     const QbScheduler* handle,
     const int32_t* prompt_tokens,
@@ -398,8 +431,15 @@ int32_t qb_scheduler_check_admission(
 );
 
 int32_t qb_scheduler_submit(QbScheduler* handle, const QbSubmitRequest* req);
+// The first request of a planned prompt step has had its turn, so plan a step only to run it.
 int32_t qb_scheduler_plan_step(QbScheduler* handle, QbStepPlan* out_plan);
 
+// `ssm_handle` (here and in `qb_scheduler_commit_decode`) names your copy of the recurrent state after these tokens; 0 means
+// no copy. After a commit that succeeds, keep the copy until `qb_scheduler_take_released_states` returns its handle: a
+// rollback can go back to it, and a later request with the same prompt can get it (`QbStepItem.ssm_checkpoint_handle`).
+// If the commit fails, the handle is still yours. A handle names one copy at one position. Another copy needs another
+// number, and a number that was not returned yet is refused (`QB_ERR_DUPLICATE_ID`), except for the same request at the
+// same position.
 int32_t qb_scheduler_commit_prefill(
     QbScheduler* handle,
     uint64_t slot_handle,
@@ -424,9 +464,25 @@ int32_t qb_scheduler_rollback(
     QbRollbackResult* out_rollback
 );
 
-int32_t qb_scheduler_record_step_ns(QbScheduler* handle, uint8_t step_kind, uint64_t elapsed_ns);
+// Tells the scheduler how long a step took. `total_tokens` is the one of its plan. From it come the size of the prefill
+// chunks while others decode, and how many decode steps run between two chunks. Before the first prefill step is
+// recorded, a chunk beside others that decode has the smallest size. A pause can be a little longer than the plan: the
+// time for a token is measured on the chunks before.
+int32_t qb_scheduler_record_step(QbScheduler* handle, uint8_t step_kind, uint32_t total_tokens, uint64_t elapsed_ns);
+// For an engine that gets the memory of its slots bit by bit: how many requests may run at once now, 0..max_batch_size.
+// It is the total, not a difference; after create it is `max_batch_size`. The requests above it wait in the queue as for
+// a free slot. The next plan uses the new number.
+// A request that was cancelled or is done counts until the last step that uses it has completed in the ledger.
+// A lower number ends no request. So lower it before you free the memory of a slot, and free only what no request uses.
+// The number of a slot handle does not tell where the memory of the request is: keep your own map.
+int32_t qb_scheduler_set_ready_places(QbScheduler* handle, uint32_t places);
 int32_t qb_scheduler_cancel(QbScheduler* handle, uint64_t request_id);
 int32_t qb_scheduler_evict_cache(QbScheduler* handle, uint64_t want_bytes, QbTrimResult* out_trim);
+// Writes up to `max_handles` state handles that nobody needs any more and returns how many. Each one comes out once.
+// Free a returned copy only after every GPU command that may read it has completed. After `qb_scheduler_destroy`, free
+// every copy that you did not get back; with a shared ledger, take the rest from `qb_ledger_take_released_states`.
+// Returns 0 with `qb_last_error()` set if the call fails.
+uint32_t qb_scheduler_take_released_states(QbScheduler* handle, uint64_t* out_handles, uint32_t max_handles);
 int32_t qb_scheduler_stats(const QbScheduler* handle, QbSchedulerStats* out_stats);
 
 #ifdef __cplusplus

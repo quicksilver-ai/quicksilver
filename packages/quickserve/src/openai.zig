@@ -125,12 +125,17 @@ pub fn respondError(req: *std.http.Server.Request, allocator: Allocator, err: Er
     // `std.http.Server` never emits `100 Continue` or calls `discardBody` on unread bodies.
     req.head.expect = null;
     req.head.keep_alive = false;
+    const headers_plain = [_]std.http.Header{
+        .{ .name = "content-type", .value = "application/json" },
+    };
+    const headers_retry = [_]std.http.Header{
+        .{ .name = "content-type", .value = "application/json" },
+        .{ .name = "retry-after", .value = "1" },
+    };
     req.respond(body, .{
         .status = err.status,
         .keep_alive = false,
-        .extra_headers = &.{
-            .{ .name = "content-type", .value = "application/json" },
-        },
+        .extra_headers = if (err.status == .too_many_requests) &headers_retry else &headers_plain,
     }) catch {};
 }
 
@@ -1243,11 +1248,16 @@ pub const ActiveGeneration = struct {
                 gpa.destroy(bridge);
                 if (lp_ring_opt) |r| gpa.destroy(r);
                 return switch (err) {
-                    error.ServerShuttingDown => .{ .err = .{
-                        .status = .service_unavailable,
-                        .message = "server is shutting down",
-                        .err_type = "server_error",
-                    } },
+                    error.ServerShuttingDown => blk: {
+                        if (diag_ctx.sink) |sink| {
+                            sink.writeRefusal(io, diag_ctx.clock.nowNs(io), 503, "server_shutting_down", host);
+                        }
+                        break :blk .{ .err = .{
+                            .status = .service_unavailable,
+                            .message = "server is shutting down",
+                            .err_type = "server_error",
+                        } };
+                    },
                     error.OutOfMemory => .{ .err = .{
                         .status = .internal_server_error,
                         .message = "out of memory registering request",
@@ -1264,6 +1274,11 @@ pub const ActiveGeneration = struct {
             if (tracker) |t| t.unregister(req_id);
             gpa.destroy(bridge);
             if (lp_ring_opt) |r| gpa.destroy(r);
+            if (submit_verdict.code == .busy) {
+                if (diag_ctx.sink) |sink| {
+                    sink.writeRefusal(io, diag_ctx.clock.nowNs(io), 429, "engine_busy", host);
+                }
+            }
             return .{ .err = mapVerdictError(submit_verdict) };
         }
         if (tracker) |t| {
@@ -1338,6 +1353,7 @@ pub const ActiveGeneration = struct {
                 }
             }
         }
+        const st = self.host.status();
         return .{
             .id = self.req_id,
             .route = self.diag_ctx.route,
@@ -1352,6 +1368,8 @@ pub const ActiveGeneration = struct {
             .t_end_ns = t_end_ns,
             .stats = term.stats,
             .peak_bytes = peak_bytes,
+            .running = st.running,
+            .waiting = st.waiting,
             .timing = timing_opt,
         };
     }
@@ -2062,10 +2080,7 @@ pub fn handleTokenize(
         }
     }
 
-    const ids = tok.encodeAlloc(arena, content, .{
-        .add_special_tokens = add_special,
-        .encode_special_tokens = true,
-    }) catch |err| {
+    const ids = tok.encodePlainAlloc(arena, content, add_special) catch |err| {
         switch (err) {
             error.TokenizerOverflow => respondError(req, arena, .{
                 .status = .bad_request,
@@ -2355,9 +2370,9 @@ pub fn handleCompletions(
         }
     }
 
-    // Tokenize raw completion prompt with explicit D5/D6 policy (or use pre-tokenized IDs).
+    // Tokenize raw completion prompt as plain text (add_special_tokens=true, never recognizing control tokens).
     const prompt_tokens: []const u32 = switch (comp_req.prompt) {
-        .text => |prompt_str| tok.encodeAlloc(arena, prompt_str, tokenizer.COMPLETIONS_ENCODE_OPTS) catch |err| {
+        .text => |prompt_str| tok.encodePlainAlloc(arena, prompt_str, true) catch |err| {
             switch (err) {
                 error.TokenizerOverflow => respondError(req, arena, .{
                     .status = .bad_request,

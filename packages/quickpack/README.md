@@ -12,13 +12,15 @@ It is not a general package manager for Zig or C libraries. It installs files an
 
 ## Install
 
-This section installs the released commands `qpk` and [`quickdevice`](../quickdevice/README.md). The latest release is qpk 0.6.0. It works on macOS (`darwin-arm64`) and Linux (`linux-x86_64`, `linux-arm64`). Use one of the two ways below.
+This section installs the released commands `qpk` and [`quickdevice`](../quickdevice/README.md). The latest release is qpk 0.7.2, with quickdevice 0.1.3. It works on macOS (`darwin-arm64`) and Linux (`linux-x86_64`, `linux-arm64`). Use one of the two ways below.
 
 With Homebrew:
 
 ```sh
 brew install quicksilver-ai/tap/qpk
 ```
+
+With the full name, Homebrew trusts only this formula, and it can ask you to confirm. If Homebrew later refuses to load the formula because the tap is not trusted, run `brew trust --formula quicksilver-ai/tap/qpk` and try again.
 
 With the signed installer script. First download the script, then run it:
 
@@ -27,7 +29,7 @@ curl -fsSLO https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/sc
 sh install-qpk.sh
 ```
 
-The script installs the latest signed release of `qpk` and `quickdevice` into `~/.local/bin`. It checks the release signature before it unpacks anything. To check the publisher key yourself before you run the script, see [Publisher key verification](../../docs/QUICKPACK-SUPPORT.md#publisher-key-verification). That section also lists the options of the script. For upgrades and rollback, see [Upgrade and recover](../../docs/QUICKPACK-SUPPORT.md#upgrade-and-recover).
+The script installs the latest signed release of `qpk` and `quickdevice` into `~/.local/bin`. It checks the release signature before it unpacks anything. It needs Python 3 and `ssh-keygen` from OpenSSH 8.2 or later. To check the publisher key yourself before you run the script, see [Publisher key verification](../../docs/QUICKPACK-SUPPORT.md#publisher-key-verification). That section also lists the options of the script. For upgrades and rollback, see [Upgrade and recover](../../docs/QUICKPACK-SUPPORT.md#upgrade-and-recover).
 
 Check the install:
 
@@ -37,7 +39,7 @@ quickdevice init     # writes ~/.quickdevice/device.yaml
 quickdevice probe
 ```
 
-`qpk install qsrv` fails with qpk 0.6.0 ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). It works from qpk 0.7.0 on. Until then, [build `qsrv` from source](../quickserve/README.md#build-from-source).
+Then `qpk install qsrv` installs the ready-built, signed [`qsrv`](../quickserve/README.md). It needs qpk 0.7.0 or newer.
 
 ## Build from source
 
@@ -92,12 +94,13 @@ The line about the device names your own computer. Later outputs on this page le
 | --- | --- |
 | `backend:metal`, `backend:cuda` | A Quicksilver [GPU backend](../backends/README.md). |
 | `hf://org/model` | The weights of a model from Hugging Face. |
-| `github:owner/repo` | A package from GitHub. |
+| `qwen4` | A package that the registry at `qsrv.ai` knows by a plain name. `qpk` prints the address that it stands for. From a publisher that must sign, it takes the newest release. |
+| `owner/repo` or `github:owner/repo` | A package from GitHub. |
 | `git:https://host/repo.git` | A package from another Git server. |
 | `https://host/file.tar.gz#sha256=…` | A file or an archive. The SHA-256 is required, and `http://` is refused. |
 | `path:../folder` | A package on your computer. `qpk` copies it. |
 
-Add `//folder` for a package inside a larger repository. Add `@version` for one version or a range of versions. `hf://` accepts only one revision. `https:` and `path:` accept neither. `qpk --help` shows every form.
+Add `//folder` for a package inside a larger repository. Add `@version` for one version or a range of versions. `hf://` accepts only one revision. `https:` and `path:` accept `//folder` but no `@version`. Plain names accept neither. `qpk --help` shows every form. Plain names and `owner/repo` need qpk 0.7.1 or newer. A plain name of a publisher that must sign, such as `qwen4`, needs qpk 0.7.2 or newer.
 
 In a project, `qpk add` only downloads. If a package has a build command, run `qpk install` afterwards to build it. Every `backend:` package has one. For [your user](#install-for-your-user), `qpk add` also builds, and asks for the approval as `qpk install` does.
 
@@ -105,10 +108,13 @@ In a project, `qpk add` only downloads. If a package has a build command, run `q
 
 | Command | What it does |
 | --- | --- |
-| `qpk init [name]` | Sets up a project in the current folder (`quickpack.yaml`, `.gitignore`, `.quickpack/`); defaults `name` to the folder name. |
+| `qpk init [name]` | Sets up a project in the current folder (`quickpack.yaml`, `.gitignore`, `.quickpack/`); defaults `name` to the folder name. If something is in the way, it writes nothing. If a write fails later, it prints the command that finishes the project. |
+| `qpk init --template model-zig [name]` | Also creates a small model engine that `qsrv` can serve (`model-c` and `model-cpp` do the same in C and C++), and prints the two commands that build and start it. `qpk init --list-templates` lists the templates. |
+| `qpk init --template kernel-kgdag [name]` | Also creates a package with [one Metal kernel](../../docs/QUICKPACK-AUTHORING.md#metal-kernel-package-kind-kernel) and its tests. |
 | `qpk add <what>`, `qpk remove <name>` | Changes the list in `quickpack.yaml`. In a folder without this file, it changes [the packages of your user](#install-for-your-user). |
 | `qpk lock` | Writes a new lock and downloads the packages. Run it after you edit `quickpack.yaml` by hand. Run `qpk install` afterwards to build them. |
 | `qpk install` | Installs and builds what the lock names, without optional weights. A Git branch, tag or range that the lock does not name stops it with `UnboundEdge`. Run `qpk lock` first. |
+| `qpk install <package>` | Adds a package to the list, locks it, installs it and builds it. |
 | `qpk install --weight <name>` | Installs weights that the project marks as optional. `qpk uninstall --weight <name>` removes them again. |
 | `qpk update` | Moves to the newest versions that the list allows. It keeps the builds of unchanged packages and names the others. Run `qpk install` afterwards to build them. |
 | `qpk verify` | Compares the installed files with the lock, for this kind of computer. For a package that qpk built, it compares them with the record that qpk wrote into `.quickpack/` after the build. |
@@ -119,9 +125,12 @@ In a project, `qpk add` only downloads. If a package has a build command, run `q
 | `qpk tree`, `qpk why <name>` | Show what is installed, and which package asked for it. |
 | `qpk scan`, `qpk licenses` | Look for suspicious code, and check the licenses. |
 | `qpk inspect <library>` | Lists the functions of a shared library, with their documentation. |
-| `qpk publish --check`, `qpk publish --apply` | Checks your own package, or publishes it as a [GitHub release](#packages-with-a-github-release). |
+| `qpk publish --check`, `qpk publish --apply` | Checks your own package, or publishes it as a [GitHub release](#packages-with-a-github-release). `--register` also lists it on qsrv.ai. |
 | `qpk config get\|set\|unset\|list` | Sets the SSH key that signs your releases (`publish.signing_key`) and whether to sign by default (`publish.sign`). [Signing](../../docs/QUICKPACK-AUTHORING.md#sign-your-releases) has the steps. |
+| `qpk key generate\|select\|list\|show\|export` | Makes a key for signed releases, selects the one that signs, and prints fingerprints and public keys. It never replaces a key. |
 | `qpk trust add\|list\|remove` | Manages the SSH keys of other publishers that you trust. Compare a key's `SHA256:` fingerprint with one from another source before you add it. |
+| `qpk registry orgs`, `qpk registry show <org>`, `qpk registry history <org>` | Shows the organizations on [qsrv.ai](https://qsrv.ai), their repositories and members, and the last changes. `--json` prints JSON. A listing does not make a package trusted. |
+| `qpk registry register <org>`, `qpk registry add\|remove <org>/<repo>` | Registers your organization on qsrv.ai, and lists your repositories there. More commands manage its members and keys, or delete it. [List your packages on qsrv.ai](../../docs/QUICKPACK-AUTHORING.md#list-your-packages-on-qsrvai) has the steps. |
 | `qpk rollback` | Goes back to the previous install, without a network. |
 
 Zig programs can read an installed project with the module `quickpack_lookup` ([src/lookup.zig](src/lookup.zig)). It only reads. `qsrv` uses it.
@@ -144,6 +153,8 @@ A package can contain a build command, and that command can do anything that you
 ```sh
 $ qpk install
 qpk: unapproved build for my-kernel. Run interactively on a TTY or run `qpk approve my-kernel` with the same target.
+qpk install: a package wants to run a build command that you have not approved
+  If no line above says what to do: run `qpk approve <name>`; but read the command first
 error: BuildApprovalRequired
 
 $ qpk approve my-kernel
@@ -187,7 +198,7 @@ To publish your own package, read [What you need](../../docs/QUICKPACK-AUTHORING
 
 The publisher is the GitHub account or organization in `github:<publisher>/<repo>`. A third-party publisher is any publisher other than `quicksilver-ai`. A publisher signs each release with its release key. The public half of that key is the publisher key, attached to the release as `release.pub`. A fingerprint is a short text form of a key, such as `SHA256:<base64>`.
 
-A ready-built archive runs no build, so it needs no build approval. The signature check takes the place of that approval. `qpk` checks releases of `quicksilver-ai/*` with a key built into `qpk`. An unknown publisher is a third-party publisher with no key in your trusted keys file, `allowed_signers`. The first time `qpk` would install its ready-built archive, it asks:
+A ready-built archive runs no build, so it needs no build approval. The signature check takes the place of that approval. `qpk` checks releases of `quicksilver-ai/*` in the same way, but only with a key built into `qpk`. Your trusted keys cannot add another one. An unknown publisher is a third-party publisher with no key in your trusted keys file, `allowed_signers`. The first time `qpk` would install its ready-built archive, it asks:
 
 ```text
 qpk: unknown third-party publisher '<publisher>' (<publisher>/<repo>)
@@ -209,7 +220,7 @@ In CI, pass the fingerprint from the publisher's own channel on every `qpk` comm
 qpk install --frozen --trust-publisher <publisher>=SHA256:<base64>
 ```
 
-`qpk add`, `lock`, `update`, `install`, `approve` and `remove` accept this flag. `qpk` does not save it. You can give the flag more than once for one publisher, for example while it changes its key. `qpk` then accepts a release signed with any of these keys. `qpk` ignores the flag for a publisher that is already in your trusted keys file. With the flag, `qpk` stops if the release has no signature or another key, or if `ssh-keygen` is missing.
+`qpk add`, `lock`, `update`, `install`, `approve`, `remove` and `uninstall` accept this flag. `qpk` does not save it. You can give the flag more than once for one publisher, for example while it changes its key. `qpk` then accepts a release signed with any of these keys. `qpk` ignores the flag for a publisher that is already in your trusted keys file. With the flag, `qpk` stops if the release has no signature or another key, or if `ssh-keygen` is missing.
 
 The other way is to save the key once on each computer. A CI job that starts with an empty home folder must do this at the start of each job. Get the key line from the publisher's own channel:
 
@@ -239,7 +250,7 @@ For a trusted publisher, `qpk` checks the signature when it downloads a release,
 
 #### When a signature check fails
 
-If a check fails, `qpk` stops with `InvalidReleaseSignature`. The line before the error names the cause:
+If a check fails, `qpk` stops with `InvalidReleaseSignature`. A line above the error names the cause:
 
 - `missing SHA256SUMS.sig`, `SHA256SUMS.sig is not an SSH signature`, `SHA256SUMS.sig verification failed for trusted publisher`, or `signed release.pub digest mismatch`: ask the publisher through its own channel. Do not change your trusted keys, unless the publisher announced on its own channel that it stopped signing. Then run `qpk trust remove <publisher>`.
 - `signed with unrecognized key`: see [When a publisher's key changes](#when-a-publishers-key-changes).
@@ -303,7 +314,6 @@ qpk: no project here: installed for your user
 qpk: done (1 package(s) installed, wrote quickpack.lock)
 
 $ qpk uninstall hello-tool
-qpk: unlinked 1 command(s) for 'hello-tool'
 qpk: no project here: removed for your user
 qpk: removed 'hello-tool' from user packages
 ```
@@ -312,34 +322,46 @@ If `~/.local/bin` is not on your `PATH`, `qpk` adds a line to the start file of 
 
 `qpk` looks for `quickpack.yaml` only in the current folder, not in the folders above it. So run `qpk add` in the main folder of your project. With `--local`, `qpk add` and `qpk install` never install for your user.
 
-Some packages of Quicksilver have a short name, for example `qsrv` in `qpk install qsrv`. The short names are `qsrv`, `qslv`, `quickserve` and `quickdevice`. `qslv` is a second name of `qsrv`. All four fail with qpk 0.6.0 ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)), and qpk 0.6.0 does not know the name `qslv` at all. They work from qpk 0.7.0 on. Until then, build `qsrv` from the repository as the [quickserve README](../quickserve/README.md#build-from-source) shows. The command `quickdevice` comes with the [released `qpk`](#install), or you can [build it](../quickdevice/README.md#commands). [QUICKPACK-DESIGN.md](../../docs/QUICKPACK-DESIGN.md#user-installs-and-commands) has all rules.
+Some packages of Quicksilver have a short name, for example `qsrv` in `qpk install qsrv`. The short names are `qsrv`, `qslv`, `quickserve` and `quickdevice`. `qslv` is a second name of `qsrv`. The short names need qpk 0.7.0 or newer. The command `quickdevice` comes with the [released `qpk`](#install), or you can [build it](../quickdevice/README.md#commands). [QUICKPACK-DESIGN.md](../../docs/QUICKPACK-DESIGN.md#user-installs-and-commands) has all rules.
 
 ### Go back
 
-`qpk rollback` restores `.quickpack/` and `quickpack.lock` from before the last change. It does not restore `quickpack.yaml`. If you had also changed that file, restore it yourself, for example from Git. Otherwise `qpk verify`, `qpk run` and `qpk install --frozen` stop with `ResolutionDrift`, and a plain `qpk install` can undo the rollback.
+`qpk rollback` restores `.quickpack/` and `quickpack.lock` from before the last change. It does not restore `quickpack.yaml`. If you had also changed that file, restore it yourself before the rollback, for example from Git. Otherwise the lock does not fit it: `qpk verify`, `qpk run` and `qpk install --frozen` stop with `IncompleteResolution` until the next `qpk install`, and that install can undo the rollback. If you restore the file after the rollback, run `qpk install` once.
 
 ### Shared store
 
 `qpk` keeps files in `~/.quickpack/store`, so that several projects can reuse them. If the file system can clone files, as APFS on macOS does, they also share the disk space. Set `QUICKPACK_HOME` to use another folder in place of `~/.quickpack`.
 
+`qpk` reuses a build until the source or the build command of the package changes. From 0.7.1 on, `qpk` also builds again after a change of Zig or Xcode. It does not see a change of another compiler, such as gcc, nvcc or ROCm. After such a change, run `qpk install --rebuild`. It builds every package of the project again. To build only one package and the packages it needs again, run `qpk install <name> --rebuild`.
+
 `qpk install --offline` uses only `.quickpack/` and this store. It does not build, and stops with `StoreMiss` if something is missing.
 
 ## Errors and limits
+
+When a command stops with an error, the last line is `error: <Name>`. The lines above it say what failed and what helps. These cases print no `error:` line and give only an exit code:
+
+- `qpk scan` exits with 2 if it finds a HIGH finding, and with 1 if it cannot scan a path. `qpk licenses` exits with 2 if a check fails. The lines above list the findings or the failed check.
+- `qpk resolve` exits with 1 if the dependency name is not valid or no entrypoint matches the endpoint. The line above says which.
+- `qpk run` and `qpk build` exit with the code of the command that they started.
+- `qpk config get` prints nothing and exits with 1 if the key has no value.
+- `qpk` exits with 2 if an environment variable has a value that it does not accept. The message names the variable.
 
 | Error | What to do |
 | --- | --- |
 | `BuildApprovalRequired` | Read the build command, then run `qpk approve <name>`. Use the same `--endpoint`, `--device` and `PATH` as for the install. |
 | `HashMismatch` | A file is not the expected one. The message names it. For an installed package, run `qpk clean`, then `qpk install --frozen`. For a patch file, restore that file. For a download, correct its SHA-256. |
 | `ResolutionDrift` | `quickpack.yaml` and the lock do not agree. Run `qpk lock`, then `qpk install`. |
+| `IncompleteResolution` | The lock is not complete, or has entries that `qpk` cannot confirm. Run `qpk install`. |
 | `NoSectionForBackend` | The lock does not cover this kind of computer. See [Share a project](#share-a-project). |
 | `SecurityScanFailed` | The scan found suspicious code, or a build did not produce the library that the package declares. The line above the error says which. |
 | `UnboundEdge` | `quickpack.yaml` names a package that is not in the lock. Run `qpk lock`, then `qpk install`. |
-| `RecoveryRequired` | An earlier command was interrupted. Run `qpk recover`. |
+| `RecoveryRequired` | An earlier command was interrupted. Run `qpk recover`, or `qpk recover -g` for packages that you installed for yourself. |
 | `LegacyLockfile` | An older version of `qpk` wrote the lock. Run `qpk lock`, then `qpk install`. |
 | `ZigToolchainMissing`, `ZigVersionMismatch` | The package needs Zig 0.17.1 to build. Install exactly this version, as the message shows. |
+| `XcodeMissing` | A package must be built, but the Xcode that built the installed packages is gone. Install Xcode or the Command Line Tools, or let `DEVELOPER_DIR` name its folder. |
 | `ForeignCommandExists` | `~/.local/bin` already has a command with this name that belongs to something else. The message names it. Remove or rename it. |
 | `GitHub API rate limit reached` | GitHub accepts no more requests from you for now. Set `GH_TOKEN` to a GitHub token, or try again later. |
-| `InvalidReleaseSignature` | A signature check failed. The line before the error names the cause. See [When a signature check fails](#when-a-signature-check-fails). |
+| `InvalidReleaseSignature` | A signature check failed. A line above the error names the cause. See [When a signature check fails](#when-a-signature-check-fails). |
 | `ManifestNotFound` | The current folder has no `quickpack.yaml`. Go to the main folder of your project, or run `qpk init`. |
 | `InvalidSpec` | `qpk` does not know this form, for example `backend:hip`. See [What you can add](#what-you-can-add). |
 | `spdx=MISSING` from `qpk licenses` | A package has no license. For your own project, add `license:` under `package:`. |

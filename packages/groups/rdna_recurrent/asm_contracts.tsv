@@ -33,3 +33,10 @@ kernels/gfx1201/k_delta128_b4_fast.s	gfx1201	k_delta128_b4_fast	0	96	96	-	32	r32
 kernels/gfx1201/k_hc_comb_norm.s	gfx1201	k_hc_comb_norm	1024	64	40	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1201/k_hc_norm.s	gfx1201	k_hc_norm	1024	40	24	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1201/pf_misc_mtp_pack.s	gfx1201	pf_misc_mtp_pack	0	24	8	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gdn_scan_hf.s	gfx1151	pf_gdn_scan_hf	20736	72	256	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gdn_scan_hf.s	gfx1201	pf_gdn_scan_hf	20736	72	256	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/k_delta128_cb_hf.s	gfx1151	k_delta128_cb_hf	0	128	98	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/k_delta128_cb_hf.s	gfx1201	k_delta128_cb_hf	0	128	96	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/k_delta128_b4_fast_hf.s	gfx1151	k_delta128_b4_fast_hf	0	96	98	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/k_delta128_b4_fast_hf.s	gfx1201	k_delta128_b4_fast_hf	0	96	96	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gdn_scan_h_hf_f32.s	gfx1151	pf_gdn_scan_h_hf_f32	41472	96	256	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x

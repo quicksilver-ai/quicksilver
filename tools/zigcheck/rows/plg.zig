@@ -15,21 +15,21 @@ pub const rows = [_]Row{
         },
         .allow = &.{
             .{
-                .site = .{ .path = "src/registry_lifecycle_tests.zig", .decl = "dlopen" },
+                .site = .{ .path = "packages/quickweights/test/registry_lifecycle_tests.zig", .decl = "dlopen" },
                 .name = "dlopen",
                 .count = 1,
                 .reason = "test-only extern dlopen for foreign-image RTLD_NOLOAD pin verification",
                 .remover = "none: test file top-level extern decl",
             },
             .{
-                .site = .{ .path = "src/registry_lifecycle_tests.zig", .decl = "dlsym" },
+                .site = .{ .path = "packages/quickweights/test/registry_lifecycle_tests.zig", .decl = "dlsym" },
                 .name = "dlsym",
                 .count = 1,
                 .reason = "test-only extern dlsym for foreign-image RTLD_NOLOAD pin verification",
                 .remover = "none: test file top-level extern decl",
             },
             .{
-                .site = .{ .path = "src/registry_lifecycle_tests.zig", .decl = "dlclose" },
+                .site = .{ .path = "packages/quickweights/test/registry_lifecycle_tests.zig", .decl = "dlclose" },
                 .name = "dlclose",
                 .count = 1,
                 .reason = "test-only extern dlclose for foreign-image RTLD_NOLOAD pin verification",

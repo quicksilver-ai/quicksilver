@@ -6,9 +6,9 @@ Quickpack installs a project's dependencies into a flat store under `.quickpack/
 
 ## Lock, then install
 
-Run `qpk lock` to resolve pinned revisions and SemVer ranges into `quickpack.lock`. Then run `qpk install` to install from the lock. `qpk add` and `qpk update` also resolve. `qpk install` resolves only two things: a short name whose built-in entry has a release range (`qsrv`, `qslv` and `quickserve`, [short_names.zig](../packages/quickpack/src/short_names.zig)), and an online `--weight` install (`allow_resolution` in [main.zig](../packages/quickpack/src/main.zig)).
+Run `qpk lock` to resolve pinned revisions and SemVer ranges into `quickpack.lock`. Then run `qpk install` to install from the lock. `qpk add` and `qpk update` also resolve. `qpk install` resolves only two things: a package named on the command line that is not declared yet, and an online `--weight` install (`allow_resolution` in [main.zig](../packages/quickpack/src/main.zig)).
 
-Without a lock entry, `qpk install` binds only self-pinned sources: local paths, URLs with a SHA-256, and full commit SHAs. An unlocked branch, tag or range fails with `UnboundEdge` (`bindEdge` in [fetcher.zig](../packages/quickpack/src/fetcher.zig)). [Support and layout](QUICKPACK-SUPPORT.md#why-keep-a-flat-project-store) says which files go into source control.
+Without a lock entry, a plain `qpk install` binds only self-pinned sources: local paths, URLs with a SHA-256, and full commit SHAs. An unlocked branch, tag or range fails with `UnboundEdge` (`bindEdge` in [fetcher.zig](../packages/quickpack/src/fetcher.zig)). [Support and layout](QUICKPACK-SUPPORT.md#why-keep-a-flat-project-store) says which files go into source control.
 
 ## Inspect the graph
 
@@ -31,6 +31,8 @@ The suffix is the first 12 bytes of the slot key in hex, so it identifies the sl
 
 A slot that a project root requests owns the plain name when no other slot holds it. Otherwise the lock's holder keeps it: the slot that has the plain name in the current lock (`GraphResolver.slot` in [fetcher.zig](../packages/quickpack/src/fetcher.zig)). Any other version takes a suffixed name. An unfiltered `qpk update` ignores the old holder, so the first slot that the graph walk reaches takes the plain name.
 
+qpk refuses two dependencies of one kind whose names differ only in upper and lower case, such as `Table` and `table`. On many disks, the macOS default among them, both slots would be one folder. The message names both and the packages that request them.
+
 ## How qpk picks a version
 
 qpk reuses a locked commit while it still satisfies the request. To pick a fresh Git tag, qpk requires the current range. When no locked commit or earlier binding in this run applies, it prefers the release that satisfies the most pending requests on the current walk, from manifests that it has already read. The highest SemVer wins a tie.
@@ -43,7 +45,7 @@ The graph walk keeps its own stack, so graph depth has no fixed limit. A lock fi
 
 ## Partial installs and updates
 
-Run `qpk install ../math ../codec` to add both local sources in one [generation](QUICKPACK-DESIGN.md#terms). A missing source stops the batch. [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#fetch-scan-and-build) says which commands apply the license policy. A Git branch, tag or range inside these sources must already be in the lock. Otherwise `qpk install` fails with `UnboundEdge`. Use `qpk add ../codec --name codec_v2` for a second source with the same inferred name.
+Run `qpk install ../math ../codec` to add both local sources in one [generation](QUICKPACK-DESIGN.md#terms). A missing source stops the batch. [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#fetch-scan-and-build) says which commands apply the license policy. qpk also resolves a Git branch, tag or range inside these sources. Use `qpk add ../codec --name codec_v2` for a second source with the same inferred name.
 
 A named install keeps the slots that untouched project roots reach. Reinstalling a parent reuses compatible shared children, even when only a suffixed slot remains. Each root edge in the lock stores `request_sha256`, the digest of that root's request in the manifest. The digest also covers the project's license policy (`Manifest.requestViewForDep` in [manifest.zig](../packages/quickpack/src/manifest.zig)). A policy change therefore makes the `request_sha256` of every root edge differ from the manifest.
 

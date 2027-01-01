@@ -81,6 +81,12 @@ sdpa1345.vec_gqa12.f32.d128	mlx_fast_scaled_dot_product_attention	sdpa_gqa	1211	
 sdpa1345.vec_gqa16.f32.d128	mlx_fast_scaled_dot_product_attention	sdpa_gqa	1611	float32	1x1x8195x128	19,31,43
 sdpa1345.mask_1p.bool.f32.d128	mlx_fast_scaled_dot_product_attention	sdpa_masked_vec	0	float32	1x2x67x128	11,19,31,37
 sdpa1345.mask_1p.fmask_sinks.f32.d96	mlx_fast_scaled_dot_product_attention	sdpa_masked_vec	3	float32	1x2x67x96	13,23,37,41
+sdpa2185.left_padded.f32.b3	mlx_fast_scaled_dot_product_attention	sdpa_left_padded	16	float32	3x2x304x64	11,19,31
+sdpa2185.left_padded.f32.b2	mlx_fast_scaled_dot_product_attention	sdpa_left_padded	16	float32	2x2x304x64	11,19,31
+sdpa2185.left_padded.f32.b2_trimmed	mlx_fast_scaled_dot_product_attention	sdpa_left_padded	8	float32	2x2x280x64	11,19,31
+sdpa2185.left_padded_unfused.f32.b3	mlx_multiply+mlx_swapaxes+mlx_matmul+mlx_where+mlx_softmax_axis	sdpa_left_padded_unfused	16	float32	3x2x304x64	11,19,31
+sdpa2185.left_padded_unfused.f32.b2	mlx_multiply+mlx_swapaxes+mlx_matmul+mlx_where+mlx_softmax_axis	sdpa_left_padded_unfused	16	float32	2x2x304x64	11,19,31
+sdpa2185.left_padded_unfused.f32.b2_trimmed	mlx_multiply+mlx_swapaxes+mlx_matmul+mlx_where+mlx_softmax_axis	sdpa_left_padded_unfused	8	float32	2x2x280x64	11,19,31
 sdpa1345.mask_2p.bool.f32.d64	mlx_fast_scaled_dot_product_attention	sdpa_masked_vec	0	float32	1x2x4099x64	11,19,31,37
 sdpa1345.mask_2p.fmask.f32.d128	mlx_fast_scaled_dot_product_attention	sdpa_masked_vec	1	float32	1x2x4099x128	17,29,41,43
 sdpa1345.mask_2p.bool_sinks.f32.d128	mlx_fast_scaled_dot_product_attention	sdpa_masked_vec	2	float32	1x2x4099x128	23,37,47,53

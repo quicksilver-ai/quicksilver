@@ -537,7 +537,7 @@ cp quickpack.lock valid.lock
 sed 's/sha256-tree-v2:/sha256-tree-v9:/g' valid.lock > quickpack.lock
 reject "$qpk" verify --endpoint cpu --device apple-m4
 grep -q UnsupportedDigestAlgorithm log
-grep -Fq 'rm quickpack.lock && qpk lock' log
+grep -Fq "in quickpack.lock; remove that file and run \`qpk lock\` to refresh" log
 rm quickpack.lock && "$qpk" lock --endpoint cpu --device apple-m4
 "$qpk" verify --endpoint cpu --device apple-m4
 sed 's/sha256-tree-v2://g' valid.lock > quickpack.lock
@@ -547,12 +547,15 @@ grep -q 'qpk lock' log
 cp valid.lock quickpack.lock
 "$qpk" verify --endpoint cpu --device apple-m4
 
-# P11: resolving commands refuse --allow-builds; inline moving-ref shorthand on install fails closed.
+# P11: resolving commands refuse --allow-builds; a plain install refuses a branch that is not in the lock.
 reject "$qpk" lock --allow-builds --endpoint cpu --device apple-m4
 reject "$qpk" update --allow-builds --endpoint cpu --device apple-m4
 reject "$qpk" add github:fixture/moving@main --allow-builds
-reject "$qpk" install github:fixture/moving@main --endpoint cpu --device apple-m4
+cp quickpack.yaml declared.yaml
+printf '  moving:\n    source: github\n    repo: fixture/moving\n    rev: main\n' >> quickpack.yaml
+reject "$qpk" install --endpoint cpu --device apple-m4
 grep -q UnboundEdge log || { echo "expected UnboundEdge before any download, got:" >&2; cat log >&2; exit 1; }
+mv declared.yaml quickpack.yaml
 "$qpk" verify --endpoint cpu --device apple-m4
 
 # #412, #413: shared resolution-fingerprint owner across verify, run, and install --frozen,
@@ -958,7 +961,7 @@ for cmd_args in "list" "verify" "tree"; do
     test -f .qpk-history/pending
     test -f .qpk-history/journal
 done
-for cmd_args in "install --frozen --endpoint cpu --device apple-m4" "install --endpoint cpu --device apple-m4" "remove fixture" "patch edit fixture data" "recover"; do
+for cmd_args in "install --frozen --endpoint cpu --device apple-m4" "install --endpoint cpu --device apple-m4" "install fixture --endpoint cpu --device apple-m4" "update fixture" "remove fixture" "patch edit fixture data" "recover"; do
     # shellcheck disable=SC2086
     REJECT_FAST_CASE="R18:$cmd_args" reject_fast "$qpk" $cmd_args
     if grep -Fq "PublishFailed" log && grep -Fq "pending publish cannot complete: quickpack.lock is a directory" log; then
