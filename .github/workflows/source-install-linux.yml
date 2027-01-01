@@ -22,10 +22,42 @@ on:
         type: boolean
         default: false
 
+      ready_built:
+        description: Only install these public packages without Zig, on both Linux hosts
+        default: ''
+      public_qpk:
+        description: Version of the public qpk for ready_built
+        default: 0.7.5
+
 permissions:
   contents: read
 
 jobs:
+  ready-built:
+    if: inputs.ready_built
+    name: ready-built, ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, target: linux-x86_64 }
+          - { runner: ubuntu-24.04-arm, target: linux-arm64 }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install each package without Zig
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAMES: ${{ inputs.ready_built }}
+          VERSION: ${{ inputs.public_qpk }}
+        run: |
+          if command -v zig; then exit 1; fi
+          read -ra names <<< "$NAMES"
+          python3 scripts/test-qpk-ready-built.py --qpk-version "$VERSION" "${names[@]}"
+
   other-repository:
     if: inputs.other_repository
     name: another repository, ${{ matrix.target }}
@@ -97,7 +129,7 @@ jobs:
         run: python3 scripts/test-qpk-source-install.py --zig "$(command -v zig)" --qpk-version 0.7.4 --notes
 
   source-install:
-    if: ${{ !inputs.other_repository && !inputs.notes }}
+    if: ${{ !inputs.other_repository && !inputs.notes && !inputs.ready_built }}
     name: ${{ matrix.packages }} packages
     runs-on: ubuntu-24.04
     timeout-minutes: 90
