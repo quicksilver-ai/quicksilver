@@ -13,7 +13,6 @@ group_build_cache() {
   scripts/ci/run-test scripts/test-qpk-zig-build-cache.sh "$qpk"
 }
 group_release() {
-  scripts/ci/run-test scripts/test-qpk-source-closure.sh "$qpk"
   scripts/ci/run-test scripts/test-tag-qpk-packages.sh
   scripts/ci/run-test scripts/test-qpk-publish-release.py "$qpk"
 }

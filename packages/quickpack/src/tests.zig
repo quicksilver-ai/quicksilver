@@ -12956,7 +12956,44 @@ test "quickpack (#1274): resolveBuildCommand precedence, argv vs shell, per-OS m
     try std.testing.expect(mac_cpu.eql(.{ .exec = &.{ "make", "macos" } }));
 
     // Package without entrypoints: local falls back to scripts.build, then implicit build.zig;
-    // install NEVER executes scripts.build or implicit build.zig.
+    // install NEVER executes an implicit build.zig, and scripts.build only for a package with commands.
+    var with_command = try manifest.Manifest.parseFromYaml(a,
+        \\package:
+        \\  name: tool
+        \\bin:
+        \\  tool: out/tool
+        \\scripts:
+        \\  build: make tool
+        \\
+    );
+    defer with_command.deinit();
+    const from_script: manifest.BuildResolveInput = .{ .mode = .install, .pkg = &with_command, .endpoint = "cpu", .target_os = "macos" };
+    try std.testing.expect(manifest.resolveBuildCommand(from_script).?.eql(.{ .shell = "make tool" }));
+    var of_consumer: manifest.DepSpec = .{ .name = @constCast("tool"), .kind = .lib, .source = .path, .build_cmd = .{ .direct = .{ .shell = @constCast("make mine") } } };
+    var with_consumer = from_script;
+    with_consumer.dep = &of_consumer;
+    try std.testing.expect(manifest.resolveBuildCommand(with_consumer).?.eql(.{ .shell = "make mine" }));
+    // `source_only` wants the files of the package as they are. A build of the dependency itself still runs.
+    of_consumer.source_only = true;
+    try std.testing.expect(manifest.resolveBuildCommand(with_consumer).?.eql(.{ .shell = "make mine" }));
+    of_consumer.build_cmd = null;
+    try std.testing.expect(manifest.resolveBuildCommand(with_consumer) == null);
+    // A package for other endpoints only is not built here.
+    var elsewhere = try manifest.Manifest.parseFromYaml(a,
+        \\package:
+        \\  name: tool
+        \\bin:
+        \\  tool: out/tool
+        \\entrypoints:
+        \\  cuda:
+        \\    library: out/lib.so
+        \\scripts:
+        \\  build: make tool
+        \\
+    );
+    defer elsewhere.deinit();
+    try std.testing.expect(manifest.resolveBuildCommand(.{ .mode = .install, .pkg = &elsewhere, .endpoint = "cpu", .target_os = "linux" }) == null);
+
     var script_only = try manifest.Manifest.parseFromYaml(a,
         \\package:
         \\  name: scripts-only

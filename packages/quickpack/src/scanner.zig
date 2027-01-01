@@ -15,12 +15,13 @@
 //!   HIGH `spoofed-weight-file` and are still fully text-scanned)
 //! - Flags unsafe deserialization weight formats (`.pkl`, `.pickle`, `.pt`, `.pth`, `.ckpt`, `.joblib`)
 //! - Flags unexpected Mach-O (32/64/Fat32/Fat64) / ELF / PE / ar / WebAssembly native binaries
-//!   outside anchored store dirs. During post-build install scanning (`fetcher.scanPackage`), at
-//!   most the single declared entrypoint shared library produced by an approved build (for any
-//!   package kind: `backend`, `kernel`, `model`, `lib`) is exempted from `unexpected-native-binary`,
-//!   and only after verifying it exists as a regular file whose header identifies a shared library
-//!   for the install target OS (`MH_DYLIB` on macOS, `ET_DYN` with no `PT_INTERP` on Linux). Pre-build downloaded
-//!   sources, `--no-build` installs, symlinks (`symlink-detected`), non-shared-library binaries
+//!   outside anchored store dirs. During post-build install scanning (`fetcher.scanPackage`), only
+//!   what an approved build made and the package declares (for any package kind: `backend`, `kernel`,
+//!   `model`, `lib`) is exempted from `unexpected-native-binary` (`fetcher.acceptedNativeFilesAlloc`):
+//!   the entrypoint shared library, and the executables under `bin:`. Each must be a regular file whose
+//!   header fits the install target (`MH_DYLIB` on macOS, `ET_DYN` with no `PT_INTERP` on Linux for the
+//!   library). Pre-build downloaded
+//!   sources, `--no-build` installs, symlinks (`symlink-detected`), all other native files
 //!   (executables, `ar` archives, WebAssembly), missing declared outputs, and any additional native
 //!   binary produced by the build's process group (which `tools.zig` tears down before `admitTree`
 //!   and scanning) remain strictly blocked.

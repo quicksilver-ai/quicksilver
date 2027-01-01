@@ -636,6 +636,7 @@ pub const rows = [_]Row{
             .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "CachedSlot" },
             .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "mayServe" },
             .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installDepWithOptions" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "runPackageBuild" },
             .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GraphResolver" },
             .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GraphResolver.deinit" },
             .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GraphResolver.visitDep" },
@@ -893,13 +894,13 @@ pub const rows = [_]Row{
                 .remover = "none: runs the command",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installDepWithOptions" },
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "runPackageBuild" },
                 .name = "shell",
                 .reason = "hands the command to the shell",
                 .remover = "none: runs the command",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installDepWithOptions" },
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "runPackageBuild" },
                 .name = "exec",
                 .reason = "hands the arguments to the program",
                 .remover = "none: runs the command",
