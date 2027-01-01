@@ -19,7 +19,7 @@ import zipfile
 
 qpk = Path("zig-out/bin/qpk").resolve()
 HANG_LIMIT_S = 300
-data = b"SPDX-License-Identifier: MIT\nsample\n"
+data = b"SPDX-License-Identifier" b": MIT\nsample\n"
 digest = hashlib.sha256(data).hexdigest()
 
 

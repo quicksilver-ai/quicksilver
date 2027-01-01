@@ -6,25 +6,6 @@ package:
   kind: lib
   description: "YAML-configured Package Manager, Per-Endpoint Module Resolver, Script Runner & Supply-Chain Scanner (qpk) for Quicksilver"
 
-licenses:
-  waive:
-    - package: quickpack
-      path: build.zig
-      sha256: "5c463bacc1250800a9d8bed310fc4f2b08d393a7f370e6c7348f95c371121f51"
-      reason: "umbrella header SPDX generator string literal (1 line(s))"
-    - package: quickpack
-      path: packages/quickpack/src/git_meta_tests.zig
-      sha256: "03a45a0daa2fd3b3b486a87901efa71359bbcb1d0fb53e07392e9bb837a606e3"
-      reason: "negative SPDX license-gate test fixtures (2 line(s))"
-    - package: quickpack
-      path: packages/quickpack/src/store_policy_test.sh
-      sha256: "1d1b11fd45db0fb0a8defdbeae11605a5b0fc4102f34b80ad41c5353224b627b"
-      reason: "negative SPDX license-gate test fixtures (1 line(s))"
-    - package: quickpack
-      path: packages/quickpack/src/tests.zig
-      sha256: "8f6184385d8b3995b570399cb254d615f042e384ad19565fe5d9f02578fbf9a9"
-      reason: "negative SPDX license-gate test fixtures (16 line(s))"
-
 scripts:
   build: zig build -Doptimize=ReleaseFast
   qpk: zig build qpk -Doptimize=ReleaseFast
