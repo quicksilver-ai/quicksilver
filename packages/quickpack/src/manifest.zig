@@ -3380,8 +3380,6 @@ pub const cuda_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_path
 pub const hip_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "hip_files");
 pub const rdna4_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "rdna4_files");
 
-/// Files that build a command package from source at one commit, in the same generated table.
-
 pub fn backendFilesForKind(kind: backend_catalog.Kind) []const []const u8 {
     return switch (kind) {
         .metal => &metal_backend_files,
