@@ -4180,6 +4180,8 @@ test "quickengine: supports_prompt_logprobs emits exact chunked .prefilled logpr
         }
         fn vtable() mv.QsModelVtable {
             return .{
+                .name = mv.QsModelVtable.encodeName("prompt-lp-mock"),
+                .model_version = mv.QsModelVtable.encodeVersion("1.0.0"),
                 .probe = probe,
                 .load_bytes = loadBytes,
                 .open = open,
@@ -4207,99 +4209,101 @@ test "quickengine: supports_prompt_logprobs emits exact chunked .prefilled logpr
         .options_json = .{},
         .host = &host,
     };
-    var info: abi.Info = undefined;
-    var v: abi.Verdict = .{};
-    const rt = runtime.EngineRuntime.openWithVtable(a, PromptLpModel.vtable(), &o, &info, &v) orelse return error.OpenFailed;
-    defer rt.close();
+    {
+        var info: abi.Info = undefined;
+        var v: abi.Verdict = .{};
+        const rt = runtime.EngineRuntime.openWithVtable(a, PromptLpModel.vtable(), &o, &info, &v) orelse return error.OpenFailed;
+        defer rt.close();
 
-    try std.testing.expect(info.caps.prompt_logprobs);
-    try std.testing.expectEqual(@as(u32, 2), info.max_concurrent);
+        try std.testing.expect(info.caps.prompt_logprobs);
+        try std.testing.expectEqual(@as(u32, 2), info.max_concurrent);
 
-    const PromptLpCollector = struct {
-        mu: std.Io.Mutex = .init,
-        cond: std.Io.Condition = .init,
-        finished: bool = false,
-        reason: abi.Reason = .stop,
-        terminal_prefill_seen: bool = false,
-        prompt_lps: [32]abi.Logprob = undefined,
-        prompt_lps_len: usize = 0,
+        const PromptLpCollector = struct {
+            mu: std.Io.Mutex = .init,
+            cond: std.Io.Condition = .init,
+            finished: bool = false,
+            reason: abi.Reason = .stop,
+            terminal_prefill_seen: bool = false,
+            prompt_lps: [32]abi.Logprob = undefined,
+            prompt_lps_len: usize = 0,
 
-        fn onEvent(ctx: *anyopaque, _: u64, ev: *const abi.Event) callconv(.c) abi.Action {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.mu.lockUncancelable(runtime.io);
-            defer self.mu.unlock(runtime.io);
-            switch (ev.kind) {
-                .prefilled => {
-                    for (ev.logprobsSlice()) |lp| {
-                        self.prompt_lps[self.prompt_lps_len] = lp;
-                        self.prompt_lps_len += 1;
-                    }
-                    if (ev.prompt_tokens > 0) self.terminal_prefill_seen = true;
-                },
-                .finished => {
-                    self.reason = ev.reason;
-                    self.finished = true;
-                    self.cond.broadcast(runtime.io);
-                },
-                else => {},
+            fn onEvent(ctx: *anyopaque, _: u64, ev: *const abi.Event) callconv(.c) abi.Action {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.mu.lockUncancelable(runtime.io);
+                defer self.mu.unlock(runtime.io);
+                switch (ev.kind) {
+                    .prefilled => {
+                        for (ev.logprobsSlice()) |lp| {
+                            self.prompt_lps[self.prompt_lps_len] = lp;
+                            self.prompt_lps_len += 1;
+                        }
+                        if (ev.prompt_tokens > 0) self.terminal_prefill_seen = true;
+                    },
+                    .finished => {
+                        self.reason = ev.reason;
+                        self.finished = true;
+                        self.cond.broadcast(runtime.io);
+                    },
+                    else => {},
+                }
+                return .go;
             }
-            return .go;
-        }
-        fn sink(self: *@This()) abi.Sink {
-            return .{ .ctx = @ptrCast(self), .event = onEvent };
-        }
-        fn waitFinished(self: *@This()) void {
-            self.mu.lockUncancelable(runtime.io);
-            defer self.mu.unlock(runtime.io);
-            while (!self.finished) self.cond.waitUncancelable(runtime.io, &self.mu);
-        }
-    };
+            fn sink(self: *@This()) abi.Sink {
+                return .{ .ctx = @ptrCast(self), .event = onEvent };
+            }
+            fn waitFinished(self: *@This()) void {
+                self.mu.lockUncancelable(runtime.io);
+                defer self.mu.unlock(runtime.io);
+                while (!self.finished) self.cond.waitUncancelable(runtime.io, &self.mu);
+            }
+        };
 
-    // 20-token prompt (> MAX_EVENT_TOKENS=16, across 5 chunks of 4) -> 19 prompt logprobs.
-    const prompt_20 = [_]u32{ 2, 7, 1, 13, 4, 9, 0, 11, 5, 8, 3, 6, 10, 12, 14, 1, 4, 2, 8, 5 };
-    var col: PromptLpCollector = .{};
-    const req: abi.Request = .{
-        .prompt = abi.span(u32, &prompt_20),
-        .max_tokens = 1,
-        .sampling = .{ .temperature = 0 },
-        .logprobs = 2,
-        .prompt_logprobs = true,
-    };
-    try std.testing.expect(rt.submit(1, &req, col.sink()).isOk());
-    col.waitFinished();
-    try std.testing.expectEqual(abi.Reason.length, col.reason);
-    try std.testing.expect(col.terminal_prefill_seen);
-    try std.testing.expectEqual(@as(usize, prompt_20.len - 1), col.prompt_lps_len);
+        // 20-token prompt (> MAX_EVENT_TOKENS=16, across 5 chunks of 4) -> 19 prompt logprobs.
+        const prompt_20 = [_]u32{ 2, 7, 1, 13, 4, 9, 0, 11, 5, 8, 3, 6, 10, 12, 14, 1, 4, 2, 8, 5 };
+        var col: PromptLpCollector = .{};
+        const req: abi.Request = .{
+            .prompt = abi.span(u32, &prompt_20),
+            .max_tokens = 1,
+            .sampling = .{ .temperature = 0 },
+            .logprobs = 2,
+            .prompt_logprobs = true,
+        };
+        try std.testing.expect(rt.submit(1, &req, col.sink()).isOk());
+        col.waitFinished();
+        try std.testing.expectEqual(abi.Reason.length, col.reason);
+        try std.testing.expect(col.terminal_prefill_seen);
+        try std.testing.expectEqual(@as(usize, prompt_20.len - 1), col.prompt_lps_len);
 
-    var row_buf: [PromptLpModel.vocab_size]f32 = undefined;
-    var top_buf: [2]abi.Bias = undefined;
-    for (0..prompt_20.len - 1) |pos| {
-        CausalDumpModel.fillCausalLogits(prompt_20[0 .. pos + 1], &row_buf);
-        const want = qe.sampler.computeLogprob(&row_buf, prompt_20[pos + 1], &top_buf);
-        const got = col.prompt_lps[pos];
-        try std.testing.expectEqual(want.token, got.token);
-        try std.testing.expectEqual(@as(u32, @bitCast(want.logprob)), @as(u32, @bitCast(got.logprob)));
-        try std.testing.expectEqual(want.top_len, got.top_len);
-        for (0..want.top_len) |j| {
-            try std.testing.expectEqual(want.top[j].token, got.top[j].token);
-            try std.testing.expectEqual(@as(u32, @bitCast(want.top[j].bias)), @as(u32, @bitCast(got.top[j].bias)));
+        var row_buf: [PromptLpModel.vocab_size]f32 = undefined;
+        var top_buf: [2]abi.Bias = undefined;
+        for (0..prompt_20.len - 1) |pos| {
+            CausalDumpModel.fillCausalLogits(prompt_20[0 .. pos + 1], &row_buf);
+            const want = qe.sampler.computeLogprob(&row_buf, prompt_20[pos + 1], &top_buf);
+            const got = col.prompt_lps[pos];
+            try std.testing.expectEqual(want.token, got.token);
+            try std.testing.expectEqual(@as(u32, @bitCast(want.logprob)), @as(u32, @bitCast(got.logprob)));
+            try std.testing.expectEqual(want.top_len, got.top_len);
+            for (0..want.top_len) |j| {
+                try std.testing.expectEqual(want.top[j].token, got.top[j].token);
+                try std.testing.expectEqual(@as(u32, @bitCast(want.top[j].bias)), @as(u32, @bitCast(got.top[j].bias)));
+            }
         }
+
+        // 1-token prompt -> 0 prompt logprobs emitted, still succeeds cleanly.
+        const prompt_1 = [_]u32{3};
+        var col1: PromptLpCollector = .{};
+        const req1: abi.Request = .{
+            .prompt = abi.span(u32, &prompt_1),
+            .max_tokens = 1,
+            .sampling = .{ .temperature = 0 },
+            .logprobs = 2,
+            .prompt_logprobs = true,
+        };
+        try std.testing.expect(rt.submit(2, &req1, col1.sink()).isOk());
+        col1.waitFinished();
+        try std.testing.expectEqual(abi.Reason.length, col1.reason);
+        try std.testing.expectEqual(@as(usize, 0), col1.prompt_lps_len);
     }
-
-    // 1-token prompt -> 0 prompt logprobs emitted, still succeeds cleanly.
-    const prompt_1 = [_]u32{3};
-    var col1: PromptLpCollector = .{};
-    const req1: abi.Request = .{
-        .prompt = abi.span(u32, &prompt_1),
-        .max_tokens = 1,
-        .sampling = .{ .temperature = 0 },
-        .logprobs = 2,
-        .prompt_logprobs = true,
-    };
-    try std.testing.expect(rt.submit(2, &req1, col1.sink()).isOk());
-    col1.waitFinished();
-    try std.testing.expectEqual(abi.Reason.length, col1.reason);
-    try std.testing.expectEqual(@as(usize, 0), col1.prompt_lps_len);
 
     // 3. Large vocab + large prefill_chunk_size: scratch stays capped at MAX_PROMPT_LOGPROBS_SCRATCH_BYTES
     //    (sub-chunking each prefill call to <= max_rows) while still emitting exact prompt logprobs.
@@ -4407,6 +4411,8 @@ test "quickengine: supports_prompt_logprobs emits exact chunked .prefilled logpr
         }
         fn vtable() mv.QsModelVtable {
             return .{
+                .name = mv.QsModelVtable.encodeName("prompt-lp-large-vocab"),
+                .model_version = mv.QsModelVtable.encodeVersion("1.0.0"),
                 .probe = probe,
                 .load_bytes = loadBytes,
                 .open = open,
