@@ -966,7 +966,14 @@ fn runInstallWithGen(
 
     if (mode == .lock) {
         for (opts.positionals) |arg| {
-            if (manifest.looksLikeShorthandSpec(arg)) return error.InvalidArgs;
+            if (manifest.looksLikeShorthandSpec(arg)) {
+                std.debug.print("qpk lock: '{f}' is the address of a package, but lock takes only the names of packages in {s}; to add the package and lock it, run {f}\n", .{
+                    manifest.ScreenText{ .text = arg },
+                    manifest.MANIFEST_FILE,
+                    process_scope.here(&.{.{ .id = .add, .args = &.{arg} }}),
+                });
+                return error.InvalidArgs;
+            }
         }
     }
 
