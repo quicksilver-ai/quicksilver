@@ -113,13 +113,13 @@ scripts/prepare-qpk-release.sh \
   --publish-args "$work/publish-args.txt" \
   --summary "$summary"
 
-# expect_args <file> <dir> <package> <asset>...: the exact arguments for `qpk publish`, the source archive first.
+# expect_args <file> <dir> <package> <source archive or ""> <asset>...: the exact arguments for `qpk publish`.
 expect_args() {
-  local file="$1" dir="$2" package="$3" name
-  shift 3
+  local file="$1" dir="$2" package="$3" source="$4" name
+  shift 4
   {
-    printf '%s\n' --package "$package" --source-archive "$dir/$1"
-    shift
+    printf '%s\n' --package "$package"
+    if [[ -n "$source" ]]; then printf '%s\n' --source-archive "$dir/$source"; fi
     for name in "$@"; do printf '%s\n' --asset "$dir/$name"; done
   } > "$work/want-args.txt"
   diff "$work/want-args.txt" "$file"
@@ -232,7 +232,8 @@ prepare_qsrv() {
     --bin-dir "$work/extract-bin-qsrv" --host-target "$host_target" "$@"
 }
 prepare_qsrv "$qsrv_dist" --tag "qsrv-v$qsrv_version" --publish-args "$work/qsrv-args.txt"
-expect_args "$work/qsrv-args.txt" "$qsrv_dist" quickserve "quickserve-$qsrv_version-source.tar.gz" \
+# `qpk publish` packs the source of quickserve itself.
+expect_args "$work/qsrv-args.txt" "$qsrv_dist" quickserve "" \
   "qsrv-$qsrv_version-darwin-arm64.tar.gz" "qsrv-$qsrv_version-linux-arm64.tar.gz" "qsrv-$qsrv_version-linux-x86_64.tar.gz" \
   provenance.json
 test -x "$work/extract-bin-qsrv/qpk"
