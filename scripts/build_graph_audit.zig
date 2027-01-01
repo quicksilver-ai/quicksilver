@@ -1727,7 +1727,7 @@ const QpkPathsCollector = struct {
                         else => {},
                     }
                 }
-                // Trace explicit `addFileInput` dependencies (e.g. `scripts/ci/pins.tsv`).
+                // Trace explicit `addFileInput` dependencies (e.g. `packages/quickgroup-common/metal_toolchain.tsv`).
                 for (run.file_inputs.items) |fi| {
                     self.traceLazyPath(fi, run.step.owner, "run.file_inputs", false, false);
                 }
@@ -2267,8 +2267,8 @@ fn collectBackendSection(
     if (spec.is_metal) {
         const metal_canaries = [_][]const u8{
             "packages/quickgroup-catalog/src/qs_aot.zig",
-            "scripts/ci/pins.tsv",
-            "scripts/ci/fetch-pinned.sh",
+            "packages/quickgroup-common/metal_toolchain.tsv",
+            "packages/quickgroup-common/metal_toolchain.sh",
             "packages/quicksilver-core/c/qs_metal.m",
         };
         for (metal_canaries) |canary| {

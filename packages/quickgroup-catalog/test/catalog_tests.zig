@@ -71,10 +71,6 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     // #520 MM-3: committed `packages/quickgroup-common/math-mode-args.tsv` matches `math_mode.spec` byte-for-byte.
     {
         const a = std.testing.allocator;
-        const io = std.testing.io;
-        const on_disk = try std.Io.Dir.cwd().readFileAlloc(io, "packages/quickgroup-common/math-mode-args.tsv", a, .limited(64 * 1024));
-        defer a.free(on_disk);
-
         var expected: std.ArrayListUnmanaged(u8) = .empty;
         defer expected.deinit(a);
         try expected.appendSlice(
@@ -104,7 +100,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
             }
             try expected.append(a, '\n');
         }
-        try std.testing.expectEqualStrings(expected.items, on_disk);
+        try std.testing.expectEqualStrings(expected.items, @embedFile("math-mode-args.tsv"));
     }
 
     // Runtime kernel-group bundle bytes match the table byte-for-byte (KGDAG llm core/transcendental, argmax_partials, fusion standalone).

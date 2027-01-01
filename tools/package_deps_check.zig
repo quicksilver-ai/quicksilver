@@ -1203,9 +1203,19 @@ pub fn collectBuildZigUsedDeps(a: std.mem.Allocator, build_bytes: []const u8) !s
     return used;
 }
 
-/// Whether the `build.zig` of the package imports the `build.zig` of `dep_name`. Only to ask for the module of a package
-/// (`b.dependency`) does not count: then a source file must import the module.
-fn buildZigImports(a: std.mem.Allocator, repo_fd: fsopen.Fd, dir_rel: []const u8, dep_name: []const u8) !bool {
+/// Whether two names of a package are equal: `quickpack.yaml` has `-` where `build.zig.zon` has `_`.
+fn samePackageName(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if ((if (x == '-') '_' else x) != (if (y == '-') '_' else y)) return false;
+    }
+    return true;
+}
+
+/// Whether the `build.zig` of the package imports the `build.zig` of `dep_name`, or takes its builder
+/// (`b.dependency("name", .{}).builder`) to read its files. Only to ask for the module of a package does not count: then a
+/// source file must import the module.
+fn buildZigUses(a: std.mem.Allocator, repo_fd: fsopen.Fd, dir_rel: []const u8, dep_name: []const u8) !bool {
     if (!fileExistsBeneath(a, repo_fd, dir_rel, "build.zig")) return false;
     const build_rel = try std.fmt.allocPrint(a, "{s}/build.zig", .{dir_rel});
     defer a.free(build_rel);
@@ -1216,10 +1226,12 @@ fn buildZigImports(a: std.mem.Allocator, repo_fd: fsopen.Fd, dir_rel: []const u8
     const tree = &parsed.tree;
     for (0..tree.tokens.len -| 2) |ti| {
         const tok: u32 = @intCast(ti);
-        if (tree.tokenTag(tok) != .builtin or !std.mem.eql(u8, tree.tokenSlice(tok), "@import")) continue;
         if (tree.tokenTag(tok + 2) != .string_literal) continue;
         const name = tree.tokenSlice(tok + 2);
-        if (std.mem.eql(u8, name[1 .. name.len - 1], dep_name)) return true;
+        if (!samePackageName(name[1 .. name.len - 1], dep_name)) continue;
+        if (tokensAre(tree, ti, &.{"@import"})) return true;
+        if (tokensAre(tree, ti, &.{ "dependency", "(" }) and
+            tokensAre(tree, ti + 3, &.{ ",", ".", "{", "}", ")", ".", "builder" })) return true;
     }
     return false;
 }
@@ -2153,7 +2165,7 @@ pub fn checkRepoPackageDeps(
             // An outside `kernels:` pin of a package that commits its copy (per-file `*.sha256` sidecars) has no import to find.
             const committed_pin = std.mem.eql(u8, dep.section, "kernels") and !dep.isInTree() and
                 hasSha256SidecarBeneath(a, repo_fd, rec.dir_rel);
-            if (!committed_pin and !rec.all_refs.contains(dep.key) and !try buildZigImports(a, repo_fd, rec.dir_rel, dep.key)) {
+            if (!committed_pin and !rec.all_refs.contains(dep.key) and !try buildZigUses(a, repo_fd, rec.dir_rel, dep.key)) {
                 logFail(
                     opts.quiet,
                     "[package-deps-check] A1 FAIL {s}: unused dependency '{s}.{s}' (never imported or included by package)\n",
@@ -2636,8 +2648,10 @@ test "package-deps-check: A1 missing, unused, no-manifest, range, zon-unused (ca
         if (committed) try got else try std.testing.expectError(error.UnusedManifestDependency, got);
     }
 
-    // Case 7a: unused dependency. An import of its build.zig uses it; a call of b.dependency alone does not.
+    // Case 7a: unused dependency. An import of its build.zig or its builder uses it; a call of b.dependency alone does not.
     for ([_]struct { build: []const u8, used: bool }{
+        .{ .build = "pub fn build(b: anytype) void {\n    _ = b.dependency(\"quickformats\", .{}).builder.path(\"kernels\");\n}\n", .used = true },
+        .{ .build = "pub fn build(b: anytype) void {\n    _ = b.dependency(\"quickterm\", .{}).builder;\n}\n", .used = false },
         .{ .build = "pub fn build(_: anytype) void {}\n", .used = false },
         .{ .build = "pub fn build(b: anytype) void {\n    _ = b.dependency(\"quickformats\", .{});\n}\n", .used = false },
         .{ .build = "const qf = @import(\"quickformats\");\npub fn build(_: anytype) void {\n    _ = qf;\n}\n", .used = true },

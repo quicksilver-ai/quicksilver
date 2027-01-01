@@ -81,6 +81,8 @@ class GpuNaxTriggerTests(unittest.TestCase):
             ".github/workflows/new-workflow.yml",
             "scripts/ci/pins.tsv",
             "scripts/ci/fetch-pinned.sh",
+            "packages/quickgroup-common/metal_toolchain.sh",
+            "packages/quickgroup-common/metal_toolchain.tsv",
             "scripts/ci/run-gpu-tests.py",
             "scripts/ci/gpu-nax-paths.txt",
             "scripts/ci/gpu-nax-trigger.py",

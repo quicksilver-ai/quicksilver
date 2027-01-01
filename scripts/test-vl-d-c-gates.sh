@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Regression gates for the host AOT Metal precompiler (`packages/quickgroup-catalog/src/qs_aot.zig`) and
-# pinned Metal toolchain verification (`scripts/ci/fetch-pinned.sh`).
+# Metal toolchain check (`packages/quickgroup-common/metal_toolchain.sh`).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=scripts/ci/test-lib.sh
 source "$ROOT/scripts/ci/test-lib.sh"
 
-FETCH_PINNED="$ROOT/scripts/ci/fetch-pinned.sh"
+METAL_TOOLCHAIN_SH="$ROOT/packages/quickgroup-common/metal_toolchain.sh"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/vl-d-c-gates.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 export QS_AOT_CACHE_DIR="$TMP/vl-d-c-metallib-cache"
@@ -185,7 +185,7 @@ touch "$mock_state/allow_metal4"
 rc=0
 env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$mock_dev" \
   bash -c 'set -e; "$1" --identity "$2/id.txt" "$3"; "$1" --probe "$2/pr.txt" "$2/id.txt" "$3" --need-metal4=0; "$1" "$2/out" --identity-file "$2/id.txt" --probe-file "$2/pr.txt" --test-unit "good.metal:precise:metal3.2:$4" --test-unit "broken.metal:precise:metal3.2:$5"' _ \
-  "$QS_AOT" "$TMP/c06a" "$FETCH_PINNED" "$TMP/src/good.metal" "$TMP/src/broken.metal" \
+  "$QS_AOT" "$TMP/c06a" "$METAL_TOOLCHAIN_SH" "$TMP/src/good.metal" "$TMP/src/broken.metal" \
   >"$TMP/c06a.out" 2>"$TMP/c06a.err" || rc=$?
 if [ "$rc" -ne 0 ] && [ ! -e "$TMP/c06a/out/precompiled_metallibs.zig" ] && [ ! -d "$TMP/c06a/out/.qs_aot_tmp" ]; then
   pass "C06a broken shader fails closed with no partial output or temp dir"
@@ -204,7 +204,7 @@ EOF
 chmod 755 "$empty_dev/usr/bin/xcrun"
 rc=0
 env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$empty_dev" \
-  "$QS_AOT" --identity "$TMP/c06b/id.txt" "$FETCH_PINNED" \
+  "$QS_AOT" --identity "$TMP/c06b/id.txt" "$METAL_TOOLCHAIN_SH" \
   >"$TMP/c06b.out" 2>"$TMP/c06b.err" || rc=$?
 if [ "$rc" -ne 0 ] && grep -Fq -- "-Dprecompile-metal=false" "$TMP/c06b.err" \
    && [ ! -e "$TMP/c06b/id.txt" ]; then
@@ -219,7 +219,7 @@ rm -f "$mock_state/allow_metal4"
 rc=0
 env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$mock_dev" \
   bash -c 'set -e; "$1" --identity "$2/id.txt" "$3"; "$1" --probe "$2/pr.txt" "$2/id.txt" "$3" --need-metal4=1' _ \
-  "$QS_AOT" "$TMP/c06f" "$FETCH_PINNED" \
+  "$QS_AOT" "$TMP/c06f" "$METAL_TOOLCHAIN_SH" \
   >"$TMP/c06f.out" 2>"$TMP/c06f.err" || rc=$?
 if [ "$rc" -ne 0 ] && grep -Fq "refusing silent Metal 3.2 fallback" "$TMP/c06f.err" \
    && [ ! -e "$TMP/c06f/pr.txt" ]; then
@@ -236,7 +236,7 @@ printf '%s\n' "$argv_log" > "$mock_state/argv_log_path"
 rc=0
 env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$mock_dev" \
   bash -c 'set -e; "$1" --identity "$2/id.txt" "$3"; "$1" --probe "$2/pr.txt" "$2/id.txt" "$3" --need-metal4=1; "$1" "$2/out" --identity-file "$2/id.txt" --probe-file "$2/pr.txt" --test-unit "u_prec.metal:precise:metal3.2:$4" --test-unit "u_mlx.metal:mlx_safe:metal3.2:$4" --test-unit "u_stock.metal:mlx_stock:metal3.2:$4" --test-unit "u_fast.metal:fast:metal4.0:$4"' _ \
-  "$QS_AOT" "$TMP/c06m" "$FETCH_PINNED" "$TMP/src/good.metal" \
+  "$QS_AOT" "$TMP/c06m" "$METAL_TOOLCHAIN_SH" "$TMP/src/good.metal" \
   >"$TMP/c06m.out" 2>"$TMP/c06m.err" || rc=$?
 rm -f "$mock_state/argv_log_path"
 if [ "$rc" -eq 0 ] \
@@ -254,18 +254,18 @@ else
   fail "B-T8 compileOptions flags/macros" "rc=$rc argv=$(cat "$argv_log" 2>/dev/null) err=$(cat "$TMP/c06m.err" 2>/dev/null)"
 fi
 
-# C06ak1..4: Pinned Metal toolchain security checks fail closed through qs-aot --identity + fetch-pinned.sh.
+# C06ak1..4: Pinned Metal toolchain security checks fail closed through qs-aot --identity + metal_toolchain.sh.
 reset_mock_state
 printf '32023.1' > "$mock_state/metal_ver"
 rc=0
 env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$mock_dev" \
-  "$QS_AOT" --identity "$TMP/c06ak1/id.txt" "$FETCH_PINNED" \
+  "$QS_AOT" --identity "$TMP/c06ak1/id.txt" "$METAL_TOOLCHAIN_SH" \
   >"$TMP/c06ak1.out" 2>"$TMP/c06ak1.err" || rc=$?
-if [ "$rc" -ne 0 ] && grep -Fq "not in admitted pins.tsv list" "$TMP/c06ak1.err" \
+if [ "$rc" -ne 0 ] && grep -Fq "not in admitted metal_toolchain.tsv list" "$TMP/c06ak1.err" \
    && grep -Fq -- "-Dprecompile-metal=false" "$TMP/c06ak1.err" \
-   && grep -Fq "scripts/ci/pins.tsv" "$TMP/c06ak1.err" \
+   && grep -Fq "packages/quickgroup-common/metal_toolchain.tsv" "$TMP/c06ak1.err" \
    && [ ! -e "$TMP/c06ak1/id.txt" ]; then
-  pass "C06ak1 unadmitted Metal compiler version (32023.1) fails closed and names opt-out and pins.tsv"
+  pass "C06ak1 unadmitted Metal compiler version (32023.1) fails closed and names opt-out and metal_toolchain.tsv"
 else
   fail "C06ak1 unadmitted Metal compiler version" "rc=$rc err=$(cat "$TMP/c06ak1.err" 2>/dev/null)"
 fi
@@ -275,7 +275,7 @@ printf '32023.921' > "$mock_state/metal_ver"
 printf '32023.922.4' > "$mock_state/metal-nm_ver"
 rc=0
 env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$mock_dev" \
-  "$QS_AOT" --identity "$TMP/c06ak2/id.txt" "$FETCH_PINNED" \
+  "$QS_AOT" --identity "$TMP/c06ak2/id.txt" "$METAL_TOOLCHAIN_SH" \
   >"$TMP/c06ak2.out" 2>"$TMP/c06ak2.err" || rc=$?
 if [ "$rc" -ne 0 ] && grep -Fq "does not match metal version" "$TMP/c06ak2.err" && [ ! -e "$TMP/c06ak2/id.txt" ]; then
   pass "C06ak2 mixed Metal sibling version fails closed"
@@ -290,7 +290,7 @@ cp "$mock_tools/metal" "$mock_tools/metallib" "$mock_tools/metal-nm" "$mock_tool
 printf '%s' "$miss_sib_tools" > "$mock_state/tools_dir"
 rc=0
 env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$mock_dev" \
-  "$QS_AOT" --identity "$TMP/c06ak3/id.txt" "$FETCH_PINNED" \
+  "$QS_AOT" --identity "$TMP/c06ak3/id.txt" "$METAL_TOOLCHAIN_SH" \
   >"$TMP/c06ak3.out" 2>"$TMP/c06ak3.err" || rc=$?
 if [ "$rc" -ne 0 ] && grep -Fq "missing required sibling metal-readobj" "$TMP/c06ak3.err" && [ ! -e "$TMP/c06ak3/id.txt" ]; then
   pass "C06ak3 missing required Metal sibling fails closed"
@@ -307,7 +307,7 @@ printf '32023.921.7' > "$mock_state/metal-nm_ver"
 printf '32023.921.7' > "$mock_state/metal-objcopy_ver"
 rc=0
 env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$mock_dev" \
-  "$QS_AOT" --identity "$TMP/c06ak4/id.txt" "$FETCH_PINNED" \
+  "$QS_AOT" --identity "$TMP/c06ak4/id.txt" "$METAL_TOOLCHAIN_SH" \
   >"$TMP/c06ak4.out" 2>"$TMP/c06ak4.err" || rc=$?
 if [ "$rc" -ne 0 ] && grep -Fq "metalfe version '32023.921.6' differs from sibling LLVM version '32023.921.7'" "$TMP/c06ak4.err" \
    && [ ! -e "$TMP/c06ak4/id.txt" ]; then

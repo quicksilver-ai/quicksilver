@@ -97,7 +97,7 @@ On macOS, the build precompiles the Metal kernels ahead of time (AOT). `-Dprecom
 
 The precompiler `qs-aot` (`packages/quickgroup-catalog/src/qs_aot.zig`) runs in three build steps:
 
-1. It verifies the pinned Metal toolchain from `scripts/ci/pins.tsv` through `scripts/ci/fetch-pinned.sh`, and writes an identity record.
+1. It checks the Metal toolchain with `packages/quickgroup-common/metal_toolchain.sh`, and writes an identity record. The versions that a build may use are in `metal_toolchain.tsv` beside the script.
 2. It probes the compiler flags.
 3. It compiles each unit and math mode that the list marks as precompiled to a `.metallib`.
 

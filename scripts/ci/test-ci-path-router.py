@@ -587,6 +587,8 @@ class CiPathRouterTests(unittest.TestCase):
             "packages/mlx_stock_metal/mlx/backend/metal/kernels/bf16.h",
             "packages/mlx_stock_metal/mlx/backend/metal/kernels/utils.h",
             "packages/quickgroup-common/include/qs_kernel.h",
+            "packages/quickgroup-common/metal_toolchain.sh",
+            "packages/quickgroup-common/metal_toolchain.tsv",
             "packages/quickdevice/src/capability.zig",
             "packages/quickformats/src/root.zig",
             "packages/fsopen/src/fsopen.zig",
@@ -1042,6 +1044,13 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertFalse(p_kern["run_linux_fsopen"], p_kern)
         self.assertFalse(p_kern["run_linux_tsan"], p_kern)
         self.assertFalse(p_kern["run_linux_mg1"], p_kern)
+
+        # The Metal check has files in a package, but fetch-pinned.sh needs them: the same jobs as for pins.tsv.
+        for path in ("scripts/ci/pins.tsv", "packages/quickgroup-common/metal_toolchain.sh", "packages/quickgroup-common/metal_toolchain.tsv"):
+            with self.subTest(path=path):
+                p = self._decide([path])
+                for k in ("run_linux_quickpack", "run_linux_fsopen", "run_linux_tsan", "run_linux_mg1"):
+                    self.assertTrue(p[k], p)
 
         # Stock-ported qs_mlx_* glob routing vs unmapped/future kernel fail-closed.
         p_sdpa = self._decide(["packages/quickgroup-ops/kernels/qs_mlx_sdpa_d512_bf16.metal"])
