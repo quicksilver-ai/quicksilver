@@ -101,6 +101,13 @@ in_list() {
 # Every row is stale-checked: a row whose dir does not exist OR whose standalone
 # build succeeds fails closed (Case 11a).
 
+# Packages that have no tests: format `<repo_rel_dir>|<reason>`. Their `zig build` runs as for every other
+# package. A row fails if its dir does not exist, or if the package has a `test` step: then remove the row. A
+# package without a row must have a `test` step.
+NO_TEST_ROWS=(
+  "packages/quickgroup-gather|it holds only kernel files, which quickgroup-catalog compiles"
+)
+
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/qs-package-graph.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -116,6 +123,31 @@ is_e1_skipped() {
     fi
   done
   return 1
+}
+
+# Runs `zig build test` with the given arguments in the current folder, which holds the package `dir`. For a row
+# of NO_TEST_ROWS, zig must say that there is no such step.
+run_package_tests() {
+  local dir="$1"
+  shift
+  local row out
+  for row in "${NO_TEST_ROWS[@]}"; do
+    if [ "${row%%|*}" != "$dir" ]; then
+      continue
+    fi
+    if out="$("$ZIG" build test "$@" 2>&1)"; then
+      echo "FAIL $dir: it has a test step now; remove its row from NO_TEST_ROWS" >&2
+      return 1
+    fi
+    if ! grep -Fq "no such step: test" <<<"$out"; then
+      printf '%s\n' "$out" >&2
+      echo "FAIL $dir: NO_TEST_ROWS says that it has no test step, but zig does not say so" >&2
+      return 1
+    fi
+    echo "NOTE $dir has no tests: ${row#*|}"
+    return 0
+  done
+  "$ZIG" build test "$@"
 }
 
 run_standalone_pkg() {
@@ -135,7 +167,7 @@ run_standalone_pkg() {
   (
     cd "$pkg_dir"
     ZIG_LOCAL_CACHE_DIR="$cache_dir" "$ZIG" build --cache-dir "$cache_dir" --prefix "$out_dir" ${adapter[@]+"${adapter[@]}"} &&
-    ZIG_LOCAL_CACHE_DIR="$cache_dir" "$ZIG" build test --test-timeout 30m --cache-dir "$cache_dir" --prefix "$out_dir" ${adapter[@]+"${adapter[@]}"}
+    ZIG_LOCAL_CACHE_DIR="$cache_dir" run_package_tests "${pkg_dir#"$ROOT"/}" --test-timeout 30m --cache-dir "$cache_dir" --prefix "$out_dir" ${adapter[@]+"${adapter[@]}"}
   ) || rc=$?
   return "$rc"
 }
@@ -183,6 +215,13 @@ run_e1() {
   for p in "${PORTABLE_E1_PKGS[@]}"; do
     if ! in_list "$p" "${dirs[@]}"; then
       echo "FAIL E1 stale PORTABLE_E1_PKGS entry: '$p' not found in discovered packages" >&2
+      exit 1
+    fi
+  done
+
+  for row in "${NO_TEST_ROWS[@]}"; do
+    if ! in_list "${row%%|*}" "${dirs[@]}"; then
+      echo "FAIL E1 stale NO_TEST_ROWS entry: '${row%%|*}' not found in discovered packages" >&2
       exit 1
     fi
   done
@@ -295,7 +334,7 @@ run_e2() {
     if ! (
       cd "$work_dir" &&
       ZIG_GLOBAL_CACHE_DIR="$gc" "$ZIG" build --prefix "$pkg_tmp/out" &&
-      ZIG_GLOBAL_CACHE_DIR="$gc" "$ZIG" build test --test-timeout 30m --prefix "$pkg_tmp/out"
+      ZIG_GLOBAL_CACHE_DIR="$gc" run_package_tests "$d" --test-timeout 30m --prefix "$pkg_tmp/out"
     ); then
       echo "FAIL E2 per-package $d: fetched build failed (check build.zig.zon .paths or git add)" >&2
       exit 1
