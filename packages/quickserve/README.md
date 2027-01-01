@@ -97,7 +97,7 @@ qpk install -g qwen4
 qsrv qwen4
 ```
 
-This needs `qpk` 0.7.3, `qsrv` 0.1.3 and `qwen4` 0.2.0 or newer. `qwen4` 0.2.0 does not start with an older `qsrv`, so install `qsrv` first, as shown. If you already have an older `qsrv`, run `qpk update -g qsrv` first. If you have `qwen4` 0.1.x, `qpk update` stays below 0.2.0, so run `qpk add -g github:quicksilver-ai/qwen4@^0.2.0` once. The second command puts `~/.local/bin`, where `qpk` links `qsrv`, on `PATH` in this terminal. `qpk install -g qwen4` installs the signed, ready-built engine. `qsrv qwen4` starts it with the recipe for your computer. On a terminal, `qsrv` 0.1.3 first lists the serving recipes of the engine, at every start. Press Enter to take the first one, which is the recipe for your computer.
+This needs `qpk` 0.7.3, `qsrv` 0.1.3 and `qwen4` 0.2.0 or newer. `qwen4` 0.2.0 does not start with an older `qsrv`, so install `qsrv` first, as shown. If you already have an older `qsrv`, run `qpk update -g qsrv` first. If you have `qwen4` 0.1.x, `qpk update` stays below 0.2.0, so run `qpk add -g github:quicksilver-ai/qwen4@^0.2.0` once. The second command puts `~/.local/bin`, where `qpk` links `qsrv`, on `PATH` in this terminal. `qpk install -g qwen4` installs the signed, ready-built engine. `qsrv qwen4` starts it with the recipe for your computer. The start line names the recipe. To use another one, pass `--recipe <name>`, as [RECIPES.md](RECIPES.md) describes.
 
 The engine names its weight packs, from the largest to the smallest. If none of them is installed, `qsrv` offers the first one that fits the memory of your computer, with its size. If you answer `y`, it runs `qpk install -g --weight <pack>` and then starts. Without a terminal, it prints that command and stops. If no pack fits, it stops and says how much memory the smallest pack needs. The next start finds the pack and does not ask for it again. To use another pack, pass `--model <pack>`. The [qwen4 README](https://github.com/quicksilver-ai/qwen4#get-a-model-pack) describes the packs.
 
@@ -126,6 +126,8 @@ In a project folder, install the engine without `-g`, and run `qsrv` in that fol
 | `GET /v1/models/{id}` | Describes the loaded model, if `{id}` is its name. Another name gets status 404. |
 | `POST /tokenize` | Returns the token ids of the text in `content` as `{"tokens":[…]}`. `add_special` (default `true`) adds the special tokens of the tokenizer. |
 | `GET /health` | Returns `{"status":"ok"}`, or status 503 while the server stops. It never asks for the API key. |
+
+A `/v1/completions` request with `"echo": true` and `"logprobs"` of 1 or more lists the prompt tokens first in `logprobs`. If the `caps=` of the start line names `prompt_logprobs`, `qsrv` 0.1.5 and newer give them their `token_logprobs` and `top_logprobs`, except the first prompt token. Otherwise, and for the first token, these values are `null`.
 
 A chat request can name how much the model thinks: `"reasoning_effort"` (for example `"low"`, `"high"` or `"none"`) and `"enable_thinking"` (`true` or `false`). `qsrv` gives them to the chat template in the words that it knows. They win over the same names in `chat_template_kwargs`, which go to the template as they are. Without any of them, the template decides. A request that names no effort gets the template's default, also with `"enable_thinking": true`. For Qwen3.8 and Muse 1.5 this is their highest effort, and `"reasoning_effort"` shortens it.
 
