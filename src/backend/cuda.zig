@@ -1781,7 +1781,7 @@ const FakeDriver = struct {
     var stream_sync_status: c_int = 0;
     /// The completion thread reads it too.
     var push_status: std.atomic.Value(c_int) = .init(0);
-    /// `push_status` from the launch on that `fail_launch_on_call` names.
+    /// `push_status` from the first failed launch on.
     var push_status_after_failed_launch: c_int = 0;
     var launch_status: c_int = 0;
     var launches: u32 = 0;
@@ -1825,6 +1825,8 @@ const FakeDriver = struct {
     const FakeStream = struct {
         /// `Stream.submit_mu` of the stream behind the handle. Null for the streams of a graph capture.
         lock: ?*std.c.pthread_mutex_t = null,
+        /// The next synchronize is the one of the failed commit, which must still hold the lock.
+        launch_failed: bool = false,
 
         fn lockIsFree(st: *FakeStream) bool {
             const mu = st.lock orelse return false;
@@ -2100,7 +2102,9 @@ const FakeDriver = struct {
     }
     fn syncStream(st: H) callconv(.c) c_int {
         stream_syncs += 1;
-        return if (as(FakeStream, st).lockStaysHeld()) lock_rule_broken else stream_sync_status;
+        const fs = as(FakeStream, st);
+        const broken = if (fs.launch_failed) fs.lockIsFree() else fs.lockStaysHeld();
+        return if (broken) lock_rule_broken else stream_sync_status;
     }
     fn memGetInfoFake(free_out: *usize, total_out: *usize) callconv(.c) c_int {
         free_out.* = mem_free_bytes;
@@ -2158,12 +2162,12 @@ const FakeDriver = struct {
     fn finishLaunch(st: H) c_int {
         _ = launches_entered.fetchAdd(1, .acq_rel);
         while (!launch_gate.load(.acquire)) std.Thread.yield() catch {};
-        if (fail_launch_on_call != 0 and launches + launches_ex == fail_launch_on_call) {
-            push_status.store(push_status_after_failed_launch, .release);
-            return 1;
-        }
-        if (launch_status != 0) return launch_status;
-        return putsWorkOn(st);
+        const planned = fail_launch_on_call != 0 and launches + launches_ex == fail_launch_on_call;
+        const status = if (planned) 1 else launch_status;
+        if (status == 0) return putsWorkOn(st);
+        as(FakeStream, st).launch_failed = true;
+        push_status.store(push_status_after_failed_launch, .release);
+        return status;
     }
     fn launchKernelEx(cfg: *const api.LaunchConfig, func: H, params: [*]const *const anyopaque, _: ?H) callconv(.c) c_int {
         launches_ex += 1;
