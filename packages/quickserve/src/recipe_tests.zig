@@ -3300,6 +3300,8 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
         try std.testing.expectEqual(@as(usize, 0), FakeInstaller.call_count);
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "24 GiB") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qpk install --weight qwen4-hint8") != null);
+        try std.testing.expect(std.mem.startsWith(u8, diag.message(), "the weight pack 'qwen4-hint8' ("));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), ") of recipe 'metal/apple10@hint8' is not installed; run ") != null);
     }
 
     // 2. Uninstalled recipe serve.weight ON TTY, user answers 'n' (and empty Enter): shows size, never installs.
@@ -3741,6 +3743,8 @@ test "serve.weight list and quickplan memory-fit offer (#482): picks first fitti
         try std.testing.expectEqual(@as(usize, 0), FakeInstaller.call_count);
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qpk install -g --weight Qwen4-35B-A3B-HINT8-E4-P4") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "34.2 GiB") != null);
+        try std.testing.expect(std.mem.startsWith(u8, diag.message(), "the weight pack 'Qwen4-35B-A3B-HINT8-E4-P4' ("));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), ") of recipe 'metal/apple10' is not installed; run ") != null);
     }
 
     // 36 GiB Mac (effectiveAllocCeiling = 31.5 GiB): skips E4 & H6-E4, offers HINT5-E3-P4.

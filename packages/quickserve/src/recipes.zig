@@ -2742,6 +2742,13 @@ fn formatRecipeRequiresPrefix(buf: *[160]u8, recipe_label: ?[]const u8) []const 
         "recipe requires ";
 }
 
+fn formatOfRecipe(buf: *[160]u8, recipe_label: ?[]const u8) []const u8 {
+    return if (recipe_label) |rl|
+        (std.fmt.bufPrint(buf, " of recipe '{s}'", .{rl}) catch " of the recipe")
+    else
+        " of the recipe";
+}
+
 fn installAndResolvePack(
     allocator: Allocator,
     io: std.Io,
@@ -2853,17 +2860,19 @@ fn promptAndInstallDeclaredWeight(
     io: std.Io,
     opts: ResolveProjectModelOptions,
     w: *const qpl.OptionalWeight,
-    context_prefix: []const u8,
+    from_recipe: bool,
     diag: ?*Diagnostic,
 ) !ProjectModelResolution {
     var meta_buf: [512]u8 = undefined;
     const meta = formatWeightMeta(&meta_buf, w);
+    var recipe_buf: [160]u8 = undefined;
+    const of_recipe = if (from_recipe) formatOfRecipe(&recipe_buf, opts.recipe_label) else "";
 
     if (!w.matches_endpoint) {
-        setDiag(diag, "{s}weight pack '{s}' ({s}) does not support endpoint '{s}'; choose a compatible weight pack or pass --model <dir>", .{
-            context_prefix,
+        setDiag(diag, "the weight pack '{s}' ({s}){s} does not support endpoint '{s}'; choose a compatible weight pack or pass --model <dir>", .{
             w.name,
             meta,
+            of_recipe,
             opts.endpoint orelse "active",
         });
         return error.ModelPackMissing;
@@ -2880,10 +2889,10 @@ fn promptAndInstallDeclaredWeight(
             .{ .id = .install, .args = &.{ "--weight", tok.name } },
         });
         const tty = ttyInstallReady(opts) orelse {
-            setDiag(diag, "{s}weight pack '{s}' ({s}) and tokenizer pack '{s}' ({s}) are not installed; run {f}", .{
-                context_prefix,
+            setDiag(diag, "the weight pack '{s}' ({s}){s} and tokenizer pack '{s}' ({s}) are not installed; run {f}", .{
                 w.name,
                 meta,
+                of_recipe,
                 tok.name,
                 tok_meta,
                 combined_cmd,
@@ -2894,8 +2903,8 @@ fn promptAndInstallDeclaredWeight(
         var prompt_buf: [1536]u8 = undefined;
         const prompt = std.fmt.bufPrint(
             &prompt_buf,
-            "{s}weight pack '{s}' ({s}) and tokenizer pack '{s}' ({s}) are not installed.\nInstall via {f} now? [y/N] ",
-            .{ context_prefix, w.name, meta, tok.name, tok_meta, combined_cmd },
+            "the weight pack '{s}' ({s}){s} and tokenizer pack '{s}' ({s}) are not installed.\nInstall via {f} now? [y/N] ",
+            .{ w.name, meta, of_recipe, tok.name, tok_meta, combined_cmd },
         ) catch "Install weight and tokenizer packs now? [y/N] ";
 
         if (!try confirmYesNo(tty.picker.reader, tty.picker.writer, prompt)) {
@@ -2942,10 +2951,10 @@ fn promptAndInstallDeclaredWeight(
 
     const weight_cmd = qpl.commandText(opts.scope, &.{.{ .id = .install, .args = &.{ "--weight", w.name } }});
     const tty = ttyInstallReady(opts) orelse {
-        setDiag(diag, "{s}weight pack '{s}' ({s}) is not installed; run {f}", .{
-            context_prefix,
+        setDiag(diag, "the weight pack '{s}' ({s}){s} is not installed; run {f}", .{
             w.name,
             meta,
+            of_recipe,
             weight_cmd,
         });
         return error.ModelPackMissing;
@@ -2954,8 +2963,8 @@ fn promptAndInstallDeclaredWeight(
     var prompt_buf: [1024]u8 = undefined;
     const prompt = std.fmt.bufPrint(
         &prompt_buf,
-        "{s}weight pack '{s}' ({s}) is not installed.\nInstall via {f} now? [y/N] ",
-        .{ context_prefix, w.name, meta, weight_cmd },
+        "the weight pack '{s}' ({s}){s} is not installed.\nInstall via {f} now? [y/N] ",
+        .{ w.name, meta, of_recipe, weight_cmd },
     ) catch "Install weight pack via qpk now? [y/N] ";
 
     if (!try confirmYesNo(tty.picker.reader, tty.picker.writer, prompt)) {
@@ -3788,7 +3797,7 @@ fn resolveProjectModelCore(
                     if (decl_opt) |decl_val| {
                         var decl = decl_val;
                         defer decl.deinit(allocator);
-                        return promptAndInstallDeclaredWeight(allocator, io, opts, &decl, "", diag);
+                        return promptAndInstallDeclaredWeight(allocator, io, opts, &decl, false, diag);
                     }
                     if (err == error.StoreMissing) {
                         setDiag(diag, "model '{s}' not found as a directory and no '.quickpack/' store exists; run {f} or pass --model <dir>", .{ arg, qpl.commandText(opts.scope, &.{.{ .id = .install }}) });
@@ -3846,7 +3855,7 @@ fn resolveProjectModelCore(
                 if (decl_opt) |decl_val| {
                     var decl = decl_val;
                     defer decl.deinit(allocator);
-                    return promptAndInstallDeclaredWeight(allocator, io, opts, &decl, ctx_prefix, diag);
+                    return promptAndInstallDeclaredWeight(allocator, io, opts, &decl, true, diag);
                 }
                 setDiag(diag, "{s}weight pack '{s}', which is neither installed nor declared in quickpack.yaml; run {f} or pass --model <dir>", .{
                     ctx_prefix,
@@ -3898,11 +3907,6 @@ fn resolveProjectModelCore(
     if (weights.len == 0) {
         if (opts.recipe_weight_candidates.len > 0) {
             const budget = quickplan.budgetFromOpen(opts.memory_budget_bytes);
-            var ctx_buf: [160]u8 = undefined;
-            const ctx_prefix = if (opts.recipe_label) |rl|
-                (std.fmt.bufPrint(&ctx_buf, "recipe '{s}' offers ", .{rl}) catch "recipe offers ")
-            else
-                "recipe offers ";
 
             var any_declared = false;
             var smallest_name: ?[]u8 = null;
@@ -3940,7 +3944,7 @@ fn resolveProjectModelCore(
                     } else (budget == null);
 
                     if (fits_budget) {
-                        return promptAndInstallDeclaredWeight(allocator, io, opts, &decl, ctx_prefix, diag);
+                        return promptAndInstallDeclaredWeight(allocator, io, opts, &decl, true, diag);
                     }
                 }
             }
@@ -3992,7 +3996,7 @@ fn resolveProjectModelCore(
                 return error.ModelPackMissing;
             }
             if (declared.len == 1) {
-                return promptAndInstallDeclaredWeight(allocator, io, opts, &declared[0], "", diag);
+                return promptAndInstallDeclaredWeight(allocator, io, opts, &declared[0], false, diag);
             }
             const items = try allocator.alloc(qterm.ChoiceItem, declared.len);
             defer allocator.free(items);
@@ -4017,7 +4021,7 @@ fn resolveProjectModelCore(
             };
             // No default on Enter so pressing Enter never triggers a multi-GB download (#1456).
             const picked = try readPick(pk, "Choose a weight pack to install", &sections, null, diag);
-            return promptAndInstallDeclaredWeight(allocator, io, opts, &declared[picked.item_index], "", diag);
+            return promptAndInstallDeclaredWeight(allocator, io, opts, &declared[picked.item_index], false, diag);
         }
 
         if (weights_opt == null) {
