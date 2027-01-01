@@ -32,10 +32,12 @@ A package from `quicksilver-ai` without a signed release needs a full commit has
 
 ```sh
 qpk i qwen4
-qsrv --variant hint8 --model <model folder>
+qsrv qwen4
 ```
 
-`qpk i qwen4` needs qpk 0.7.2 or newer. It installs the newest signed, ready-built release, so nothing is built, and writes a version range such as `^0.1.1` into `quickpack.yaml`. With an older qpk, name the range: `qpk add github:quicksilver-ai/qwen4@^0.1.1`. The [qwen4 README](https://github.com/quicksilver-ai/qwen4/blob/v0.1.1/README.md#get-a-model-pack) names the model packs and the `--variant` of each.
+This needs qpk 0.7.3, qsrv 0.1.3 and qwen4 0.2.0, or newer. `qpk i qwen4` installs the newest signed, ready-built release, so nothing is built, and writes a version range such as `^0.2.0` into `quickpack.yaml`. `qpk update` keeps qwen4 0.1.x below 0.2.0. To change to 0.2.0, run `qpk update qsrv`, then `qpk add github:quicksilver-ai/qwen4@^0.2.0`.
+
+If no model pack is installed, `qsrv qwen4` offers the largest one that fits the memory. qsrv 0.1.3 first shows a list of recipes: press Enter for the default, then answer `y` to download the pack. Without a terminal, it prints the install command and stops. To use a pack that you already have, add `--model <model folder>`. The [qwen4 README](https://github.com/quicksilver-ai/qwen4/blob/v0.2.0/README.md#get-a-model-pack) names the model packs.
 
 A package without a signed release is built from source. On a terminal, `qpk i` asks once whether it may build it. In a script, approve first:
 
