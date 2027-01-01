@@ -688,9 +688,11 @@ const MINIMAL_ALLOW_KEYS = [_][:0]const u8{
 const CURL_EXTRA_KEYS = [_][:0]const u8{
     "http_proxy",
     "https_proxy",
+    "all_proxy",
     "no_proxy",
     "HTTP_PROXY",
     "HTTPS_PROXY",
+    "ALL_PROXY",
     "NO_PROXY",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
