@@ -1572,7 +1572,8 @@ sys.exit(rc)
         "add": "test_add_says_that_the_package_is_declared",
     }
     # Names of other things: the new project, a signing key, a bundled skill.
-    OTHER_NAME_COMMANDS = {"init", "key generate", "key select", "key show", "key export", "skill print", "skill install"}
+    OTHER_NAME_COMMANDS = {"init", "key generate", "key select", "key show", "key export", "registry invite", "registry rotate",
+                           "skill print", "skill install"}
 
     def test_every_command_with_a_package_name_is_tested(self):
         usage = self.call("--help")
