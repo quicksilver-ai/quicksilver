@@ -10,7 +10,7 @@ licenses:
   waive:
     - package: quickpack
       path: build.zig
-      sha256: "6a39c67f02dd2c96b4534dde71acc003b8a64cedaf6df1daee98b8f83a39e427"
+      sha256: "5c463bacc1250800a9d8bed310fc4f2b08d393a7f370e6c7348f95c371121f51"
       reason: "umbrella header SPDX generator string literal (1 line(s))"
     - package: quickpack
       path: packages/quickpack/src/git_meta_tests.zig
@@ -22,7 +22,7 @@ licenses:
       reason: "negative SPDX license-gate test fixtures (1 line(s))"
     - package: quickpack
       path: packages/quickpack/src/tests.zig
-      sha256: "59261ffd10eb0055f2a1459fd7a31581de5f18eb5d8237c289ebab767ba9427c"
+      sha256: "3c672075b132c1e8ce7308bb13d0f9fccba284e801df3ce14af093a0f5d3d50e"
       reason: "negative SPDX license-gate test fixtures (16 line(s))"
 
 scripts:

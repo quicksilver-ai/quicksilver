@@ -4528,17 +4528,18 @@ fn stageSelection(
     try checkCheckout(a, io, stage_dir, ceil, args.items[4..], "", tool_env);
     if (own_files) |list| {
         const own = selection.own_list.?;
-        if (own.package) |name| try requireListedPackage(a, io, stage_dir, list, own.section, name);
+        if (own.package) |name| try requireListedPackage(a, io, stage_dir, list, table.?, own.section, name);
     }
     return .{ .dir = stage_dir, .own_files = own_files };
 }
 
-/// Refuses the list `files` of a commit when none of its folders in `stage_dir` is the package `name`.
+/// Refuses the list `files` of a commit, from its file `table`, when none of its folders in `stage_dir` is the package `name`.
 fn requireListedPackage(
     a: Allocator,
     io: std.Io,
     stage_dir: []const u8,
     files: []const []u8,
+    table: []const u8,
     section: []const u8,
     name: []const u8,
 ) FetchError!void {
@@ -4553,7 +4554,7 @@ fn requireListedPackage(
         defer found.deinit();
         if (std.mem.eql(u8, found.name, name)) return;
     }
-    std.debug.print("qpk: {s} in the fetched commit: section '{s}' has no folder whose quickpack.yaml names '{s}'\n", .{ std.fs.path.basename(manifest.QPK_PATHS_FILE), section, name });
+    std.debug.print("qpk: {s} in the fetched commit: section '{s}' has no folder whose quickpack.yaml names '{s}'\n", .{ table, section, name });
     return FetchError.InvalidSubdir;
 }
 
@@ -13116,12 +13117,12 @@ test "error-path: requireListedPackage" {
     const list: []const []u8 = &files;
     const runs = try qsgate.run(struct {
         fn body(a: Allocator, io_h: std.Io, dir: []const u8, paths: []const []u8) !void {
-            try requireListedPackage(a, io_h, dir, paths, "cuda_files", "quickcuda");
+            try requireListedPackage(a, io_h, dir, paths, manifest.QPK_PATHS_FILE, "cuda_files", "quickcuda");
         }
     }.body, .{ io, stage, list });
     try std.testing.expect(runs >= 2);
-    try std.testing.expectError(FetchError.InvalidSubdir, requireListedPackage(gpa, io, stage, list, "metal_files", "quickmetal"));
-    try std.testing.expectError(FetchError.InvalidSubdir, requireListedPackage(gpa, io, stage, list[0..2], "cuda_files", "quickcuda"));
+    try std.testing.expectError(FetchError.InvalidSubdir, requireListedPackage(gpa, io, stage, list, manifest.QPK_PATHS_FILE, "metal_files", "quickmetal"));
+    try std.testing.expectError(FetchError.InvalidSubdir, requireListedPackage(gpa, io, stage, list[0..2], manifest.QPK_PATHS_FILE, "cuda_files", "quickcuda"));
 }
 
 test "error-path: commitFileListAlloc, checkFileList" {
