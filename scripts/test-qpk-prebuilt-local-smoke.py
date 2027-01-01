@@ -112,11 +112,13 @@ def pack_deterministic_tar_gz(src_dir: str, out_path: str) -> None:
 
 
 def pack_package_source(repo: str, package: str, stage: str, out_path: str) -> None:
-    """The source archive as `qpk publish` packs it: the folder of the package at HEAD, with the license of the repository."""
+    """The source archive as `qpk publish` packs it: the folder of the package at HEAD, and the license files of the repository that it lacks."""
     os.makedirs(stage)
     run_cmd(["git", "archive", "-o", f"{stage}.tar", f"HEAD:packages/{package}"], cwd=repo)
     run_cmd(["tar", "-xf", f"{stage}.tar", "-C", stage])
-    shutil.copyfile(f"{repo}/LICENSE", f"{stage}/LICENSE")
+    for name in ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"):    # INJECTED_ROOT_NOTICE_FILES in publish_release.zig
+        if os.path.isfile(f"{repo}/{name}") and not os.path.lexists(f"{stage}/{name}"):
+            shutil.copyfile(f"{repo}/{name}", f"{stage}/{name}")
     pack_deterministic_tar_gz(stage, out_path)
 
 
