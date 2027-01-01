@@ -1134,6 +1134,27 @@ pub fn collectBuildZigUsedDeps(a: std.mem.Allocator, build_bytes: []const u8) !s
     return used;
 }
 
+/// Whether the `build.zig` of the package imports the `build.zig` of `dep_name`. Only to ask for the module of a package
+/// (`b.dependency`) does not count: then a source file must import the module.
+fn buildZigImports(a: std.mem.Allocator, repo_fd: fsopen.Fd, dir_rel: []const u8, dep_name: []const u8) !bool {
+    if (!fileExistsBeneath(a, repo_fd, dir_rel, "build.zig")) return false;
+    const build_rel = try std.fmt.allocPrint(a, "{s}/build.zig", .{dir_rel});
+    defer a.free(build_rel);
+    const bytes = try fsopen.readAlloc(a, repo_fd, build_rel, .{ .source = .project, .max_bytes = 4 * 1024 * 1024 });
+    defer a.free(bytes);
+    var parsed = try ParsedZig.parse(a, bytes);
+    defer parsed.deinit(a);
+    const tree = &parsed.tree;
+    for (0..tree.tokens.len -| 2) |ti| {
+        const tok: u32 = @intCast(ti);
+        if (tree.tokenTag(tok) != .builtin or !std.mem.eql(u8, tree.tokenSlice(tok), "@import")) continue;
+        if (tree.tokenTag(tok + 2) != .string_literal) continue;
+        const name = tree.tokenSlice(tok + 2);
+        if (std.mem.eql(u8, name[1 .. name.len - 1], dep_name)) return true;
+    }
+    return false;
+}
+
 /// A module that a `build.zig` makes from a source file of another package.
 pub const ForeignModule = struct {
     /// The path as written, for example `../quickengine/src/root.zig`.
@@ -2065,7 +2086,7 @@ pub fn checkRepoPackageDeps(
             // An outside `kernels:` pin of a package that commits its copy (per-file `*.sha256` sidecars) has no import to find.
             const committed_pin = std.mem.eql(u8, dep.section, "kernels") and !dep.isInTree() and
                 hasSha256SidecarBeneath(a, repo_fd, rec.dir_rel);
-            if (!committed_pin and !rec.all_refs.contains(dep.key)) {
+            if (!committed_pin and !rec.all_refs.contains(dep.key) and !try buildZigImports(a, repo_fd, rec.dir_rel, dep.key)) {
                 logFail(
                     opts.quiet,
                     "[package-deps-check] A1 FAIL {s}: unused dependency '{s}.{s}' (never imported or included by package)\n",
@@ -2548,8 +2569,12 @@ test "package-deps-check: A1 missing, unused, no-manifest, range, zon-unused (ca
         if (committed) try got else try std.testing.expectError(error.UnusedManifestDependency, got);
     }
 
-    // Case 7a: unused dependency.
-    {
+    // Case 7a: unused dependency. An import of its build.zig uses it; a call of b.dependency alone does not.
+    for ([_]struct { build: []const u8, used: bool }{
+        .{ .build = "pub fn build(_: anytype) void {}\n", .used = false },
+        .{ .build = "pub fn build(b: anytype) void {\n    _ = b.dependency(\"quickformats\", .{});\n}\n", .used = false },
+        .{ .build = "const qf = @import(\"quickformats\");\npub fn build(_: anytype) void {\n    _ = qf;\n}\n", .used = true },
+    }) |case| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedA1A2Fixture(a, tmp.dir.handle);
@@ -2565,9 +2590,11 @@ test "package-deps-check: A1 missing, unused, no-manifest, range, zon-unused (ca
             \\    version: "^0.1.0"
             \\
         );
+        try writeFixture(a, tmp.dir.handle, "repo/packages/quickterm/build.zig", case.build);
         var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
         defer repo.close();
-        try std.testing.expectError(error.UnusedManifestDependency, checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, base_opts));
+        const got = checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, base_opts);
+        if (case.used) try got else try std.testing.expectError(error.UnusedManifestDependency, got);
     }
 
     // Case 7b: no-manifest target.
