@@ -693,7 +693,7 @@ def test_publish_register(qpk: str, work: str, ssh_key: str, allowed_signers: st
             self.wfile.write(body)
 
         def do_GET(self):
-            self.answer(200, [org])
+            self.answer(200, {"schema": 1, "bans": []} if self.path == "/api/bans" else [org])
 
         def do_POST(self):
             texts.append(self.rfile.read(int(self.headers["Content-Length"])).decode())
