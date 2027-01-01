@@ -157,7 +157,7 @@ A variant uses its own settings and those of its `extends` chain: here `metal/ap
 
 Then `qsrv` picks the most specific recipe that fits: the one at the end of the longest `extends` chain. It does not matter where the recipe comes from. For example, `metal/apple10` from the engine package wins over `metal/default` from your project.
 
-On a terminal, `qsrv` then shows a list, if there is more than one recipe. The list also contains the recipes for other devices, after the compatible ones. Press Enter to accept the recipe that `qsrv` picked. If no recipe fits, Enter picks none. In a script, `qsrv` uses that recipe without a question.
+If a recipe fits this computer, `qsrv` takes it without asking and names it on the start line (along with `--recipe <name>`, `qsrv recipe show`, and any `--variant` options). Only if no recipe fits and there is more than one recipe does `qsrv` show a list on a terminal; pressing Enter then picks none. In a script, `qsrv` never asks.
 
 `qsrv` also has a few recipes built in. It uses them only if there is no engine. They choose the device only and set no `serve` values. Do not extend them: your recipe then fails with `MissingFallback` when you add an engine.
 
