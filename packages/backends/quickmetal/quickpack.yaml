@@ -21,3 +21,4 @@ libs:
     repo: quicksilver-ai/quicksilver
     subdir: packages/quickgroup-catalog
     version: "^0.1.0"
+    source_only: true
