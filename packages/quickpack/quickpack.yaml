@@ -22,7 +22,7 @@ licenses:
       reason: "negative SPDX license-gate test fixtures (1 line(s))"
     - package: quickpack
       path: packages/quickpack/src/tests.zig
-      sha256: "59261ffd10eb0055f2a1459fd7a31581de5f18eb5d8237c289ebab767ba9427c"
+      sha256: "da892b611aa8d417a2fad08823056fc7dc5ca36449a15a1fc4388da25c37225b"
       reason: "negative SPDX license-gate test fixtures (16 line(s))"
 
 scripts:
