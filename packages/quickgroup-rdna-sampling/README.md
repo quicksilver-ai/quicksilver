@@ -41,4 +41,4 @@ The hardware parity flow currently covers `gfx1151` only. You need a computer wi
 
 Run `zig build quickgroup-rdna-sampling-test -Dprecompile-metal=false` in the repository root. It checks the files and the CPU version, and needs no GPU.
 
-It needs [common](../quickgroup-common/README.md). Nothing else depends on it. [NOTICE](NOTICE) has the license of the original file.
+It needs [common](../quickgroup-common/README.md). Only the [catalog](../quickgroup-catalog/README.md) depends on it. [NOTICE](NOTICE) has the license of the original file.

@@ -32,4 +32,4 @@ Add `quickgroup-ops` to your `qpk` project as the [package overview](../README.m
 
 Run `zig build quickgroup-ops-test -Dprecompile-metal=false` in the repository root. It checks the list of kernels without a GPU. `zig build gpu-test -Dprecompile-metal=false` runs the kernels.
 
-The kernels need [common](../quickgroup-common/README.md) and [mlx_stock_metal](../mlx_stock_metal/README.md). [quickgroup-ops-host](../quickgroup-ops-host/README.md) runs them.
+The kernels need [common](../quickgroup-common/README.md), [fusion](../quickgroup-fusion/README.md), [mlx_stock_metal](../mlx_stock_metal/README.md) and [op_contract](../op_contract/README.md). [quickgroup-ops-host](../quickgroup-ops-host/README.md) runs them.

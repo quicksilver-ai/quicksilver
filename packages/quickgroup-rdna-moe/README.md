@@ -77,4 +77,4 @@ The assembly kernels come from the project ROCm/plasm, except the 12 HINT kernel
 
 Run `zig build quickgroup-rdna-moe-test -Dprecompile-metal=false` in the repository root. It checks the files against their checksums and tests the CPU versions. It needs no GPU and does not run the kernels.
 
-It needs [common](../quickgroup-common/README.md), [fusion](../quickgroup-fusion/README.md) and [quickformats](../quickformats/README.md). Nothing else depends on it.
+It needs [common](../quickgroup-common/README.md), [fusion](../quickgroup-fusion/README.md), the group [formats](../quickgroup-formats/README.md) and [quickformats](../quickformats/README.md). Only the [catalog](../quickgroup-catalog/README.md) depends on it.

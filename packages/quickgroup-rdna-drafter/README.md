@@ -26,4 +26,4 @@ Add `quickgroup-rdna-drafter` to your `qpk` project as the [package overview](..
 - `zig build quickgroup-rdna-drafter-test -Dprecompile-metal=false` checks all 12 dual-chip `asm_contracts.tsv` rows, `PROVENANCE.tsv` SHA-256 digests and mutant checks, and tolerance-bounded math models in [root.zig](root.zig) without a GPU.
 - `qs-kg-validate hsaco` checks assembled and linked code objects under pinned LLVM 19.1.1.
 
-Depends on [common](../quickgroup-common/README.md). Exact source hashes are recorded in [PROVENANCE.tsv](PROVENANCE.tsv); see [NOTICE](NOTICE) for upstream license notices.
+Depends on [common](../quickgroup-common/README.md) and [quickformats](../quickformats/README.md). Exact source hashes are recorded in [PROVENANCE.tsv](PROVENANCE.tsv); see [NOTICE](NOTICE) for upstream license notices.

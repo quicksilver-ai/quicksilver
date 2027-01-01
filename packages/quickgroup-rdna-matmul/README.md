@@ -51,4 +51,4 @@ The HINT C++ kernels include the HINT decode headers of the [formats](../quickgr
 - `zig build qs-rdna-hint-verify` builds the HINT hardware check. On a `gfx1151` or `gfx1201` host with ROCm, `zig-out/bin/qs-rdna-hint-verify <hsaco>` loads a code object with the HINT kernels, runs each one against a CPU reference or a GPU kernel that it checked before, and fails if a kernel in its list did not run. The `.s` kernels and `pf_gemm_bf16_ba_c2048` are in the list only on `gfx1151`. `--bench` also runs its speed gate. CI does not run it.
 - `qs-kg-validate hsaco` checks assembled and linked code objects under pinned LLVM 19.1.1.
 
-Depends on [common](../quickgroup-common/README.md). Exact source hashes are recorded in [PROVENANCE.tsv](PROVENANCE.tsv); see [NOTICE](NOTICE) for upstream license notices.
+Depends on [common](../quickgroup-common/README.md), the group [formats](../quickgroup-formats/README.md) and [quickformats](../quickformats/README.md). Exact source hashes are recorded in [PROVENANCE.tsv](PROVENANCE.tsv); see [NOTICE](NOTICE) for upstream license notices.
