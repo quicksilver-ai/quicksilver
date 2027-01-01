@@ -218,11 +218,8 @@ pub fn main(init: std.process.Init) !void {
                 &.{};
             var rset = qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, embedded_recipes, backend_res.engine_package_dir, backend_res.effective_project_dir, &conflict, &load_detail, &stderr_writer.interface) catch |err| {
                 stderr_writer.interface.flush() catch {};
-                if (load_detail) |detail| {
-                    std.debug.print("qsrv: failed to load serving recipes ({s}): {s}\n", .{ @errorName(err), detail });
-                } else {
-                    std.debug.print("qsrv: failed to load serving recipes ({s})\n", .{@errorName(err)});
-                }
+                var err_buf: [1024]u8 = undefined;
+                std.debug.print("{s}\n", .{qs.recipes.formatRecipeLoadFailure(&err_buf, err, load_detail)});
                 std.process.exit(1);
             };
             stderr_writer.interface.flush() catch {};
@@ -545,11 +542,8 @@ pub fn main(init: std.process.Init) !void {
                 &.{};
             var rset = qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, embedded_recipes, backend_res.engine_package_dir, backend_res.effective_project_dir, &conflict, &load_detail, &stderr_writer.interface) catch |err| {
                 stderr_writer.interface.flush() catch {};
-                if (load_detail) |detail| {
-                    std.debug.print("qsrv: failed to load serving recipes ({s}): {s}\n", .{ @errorName(err), detail });
-                } else {
-                    std.debug.print("qsrv: failed to load serving recipes ({s})\n", .{@errorName(err)});
-                }
+                var err_buf: [1024]u8 = undefined;
+                std.debug.print("{s}\n", .{qs.recipes.formatRecipeLoadFailure(&err_buf, err, load_detail)});
                 std.process.exit(1);
             };
             stderr_writer.interface.flush() catch {};
