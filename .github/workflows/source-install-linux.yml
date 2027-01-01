@@ -30,7 +30,7 @@ jobs:
     if: inputs.other_repository
     name: another repository, ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -53,8 +53,12 @@ jobs:
           cat > "$RUNNER_TEMP/no-network/zig" <<EOF
           #!/bin/sh
           case "\$PWD" in "$GITHUB_WORKSPACE"|"$GITHUB_WORKSPACE"/*) exec "$zig" "\$@" ;; esac
-          echo "\$PWD: zig \$*" >> "$RUNNER_TEMP/zig-calls.log"
           export ZIG_GLOBAL_CACHE_DIR="$RUNNER_TEMP/zig-cache-of-projects"
+          if [ "\$(readlink /proc/self/ns/net)" != "$(readlink /proc/self/ns/net)" ]; then
+            echo "\$PWD: cut by the test: zig \$*" >> "$RUNNER_TEMP/zig-calls.log"
+            exec "$zig" "\$@"
+          fi
+          echo "\$PWD: cut here: zig \$*" >> "$RUNNER_TEMP/zig-calls.log"
           exec unshare --user --map-current-user --net -- "$zig" "\$@"
           EOF
           chmod +x "$RUNNER_TEMP/no-network/zig"
@@ -63,7 +67,7 @@ jobs:
           unshare --user --map-current-user --net -- true
           if unshare --user --map-current-user --net -- timeout 20 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443'; then exit 1; fi
       - name: A project in another repository builds each package
-        run: python3 scripts/test-qpk-other-repository.py
+        run: python3 scripts/test-qpk-other-repository.py --all
       - name: Zig was called without a network
         if: ${{ !cancelled() }}
         run: cat "$RUNNER_TEMP/zig-calls.log"
