@@ -2854,6 +2854,7 @@ fn validatePublishPackage(
     is_subdir: bool,
     is_monorepo_root: bool,
     check_only: bool,
+    ready_built: bool,
 ) !PublishValidation {
     const mpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ validate_dir, manifest.MANIFEST_FILE });
     defer allocator.free(mpath);
@@ -2956,7 +2957,7 @@ fn validatePublishPackage(
     var commit_deps: ?publish_gate.CommitDeps = if (source_archive_path == null) blk: {
         var commit_tree = try publish_release.openTypedDir(allocator, odb_tree_root, false);
         defer commit_tree.close();
-        break :blk try publish_gate.readCommitDeps(allocator, commit_tree.fd, m.name, &neighbours);
+        break :blk try publish_gate.readCommitDeps(allocator, commit_tree.fd, m.name, &neighbours, ready_built);
     } else null;
     errdefer if (commit_deps) |*deps| deps.deinit();
 
@@ -3800,6 +3801,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
             is_sub,
             is_mroot,
             check_only,
+            publish_release.namesArchive(extra_assets),
         ) catch |err| {
             std.debug.print("error: {s}: qpk publish validation failed ({s})\n", .{ rel, @errorName(err) });
             if (first_err == null) first_err = err;
@@ -3904,7 +3906,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) !void {
                 .repo_root_tree = inspect_root,
                 .package_kind = p.package_kind,
                 .tag_prefix = p.tag_prefix,
-                .commit_deps = if (p.commit_deps) |*deps| deps.items else &.{},
+                .commit_deps = if (p.commit_deps) |*deps| deps.released else &.{},
             }, .{
                 .worktree_top = wt.top,
                 .stage_dir = stage_dir,

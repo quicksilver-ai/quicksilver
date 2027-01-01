@@ -2438,6 +2438,20 @@ fn splitAssetArg(raw_arg: []const u8) struct { archive: []const u8, explicit_met
     return .{ .archive = raw_arg, .explicit_meta = null };
 }
 
+/// True if an `--asset` is an archive. Later checks refuse one without a build receipt, except qpk's own.
+pub fn namesArchive(extra_assets: []const []const u8) bool {
+    for (extra_assets) |raw| {
+        if (std.mem.endsWith(u8, splitAssetArg(raw).archive, ".tar.gz")) return true;
+    }
+    return false;
+}
+
+test "namesArchive" {
+    try std.testing.expect(!namesArchive(&.{}));
+    try std.testing.expect(!namesArchive(&.{ "dist/release.pub", "install-qpk.sh" }));
+    try std.testing.expect(namesArchive(&.{ "dist/release.pub", "dist/a-0.1.0-linux-x86_64.tar.gz=a.meta.json" }));
+}
+
 fn isAuxiliaryAssetName(base: []const u8) bool {
     return std.mem.eql(u8, base, "release.pub") or
         std.mem.eql(u8, base, "provenance.json") or
