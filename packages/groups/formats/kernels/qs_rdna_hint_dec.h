@@ -57,6 +57,36 @@ QS_FUNC QS_FORCEINLINE void reduce16_i32_x4(qs_i32& v0, qs_i32& v1, qs_i32& v2, 
     v0 += shfl_xor_i32(v0, 8u); v1 += shfl_xor_i32(v1, 8u); v2 += shfl_xor_i32(v2, 8u); v3 += shfl_xor_i32(v3, 8u);
 }
 
+// 8-lane (3-step DPP, zero ds_bpermute) int32 reductions for 32-weight/lane 256-block stripes.
+QS_FUNC QS_FORCEINLINE qs_i32 reduce8_i32(qs_i32 v) {
+    v += shfl_xor_i32(v, 1u);
+    v += shfl_xor_i32(v, 2u);
+    v += shfl_xor_i32(v, 4u);
+    return v;
+}
+
+QS_FUNC QS_FORCEINLINE void reduce8_i32_x4(qs_i32& v0, qs_i32& v1, qs_i32& v2, qs_i32& v3) {
+    v0 += shfl_xor_i32(v0, 1u); v1 += shfl_xor_i32(v1, 1u); v2 += shfl_xor_i32(v2, 1u); v3 += shfl_xor_i32(v3, 1u);
+    v0 += shfl_xor_i32(v0, 2u); v1 += shfl_xor_i32(v1, 2u); v2 += shfl_xor_i32(v2, 2u); v3 += shfl_xor_i32(v3, 2u);
+    v0 += shfl_xor_i32(v0, 4u); v1 += shfl_xor_i32(v1, 4u); v2 += shfl_xor_i32(v2, 4u); v3 += shfl_xor_i32(v3, 4u);
+}
+
+QS_FUNC QS_FORCEINLINE qs_i32 sdot4_32_vec(
+    const qs_u32 (&wa)[4], const qs_u32 (&wb)[4],
+    const qs_u4& xa, const qs_u4& xb
+) {
+    qs_i32 acc = 0;
+    acc = __builtin_amdgcn_sudot4(true, (qs_i32)wa[0], true, (qs_i32)xa[0], acc, false);
+    acc = __builtin_amdgcn_sudot4(true, (qs_i32)wa[1], true, (qs_i32)xa[1], acc, false);
+    acc = __builtin_amdgcn_sudot4(true, (qs_i32)wa[2], true, (qs_i32)xa[2], acc, false);
+    acc = __builtin_amdgcn_sudot4(true, (qs_i32)wa[3], true, (qs_i32)xa[3], acc, false);
+    acc = __builtin_amdgcn_sudot4(true, (qs_i32)wb[0], true, (qs_i32)xb[0], acc, false);
+    acc = __builtin_amdgcn_sudot4(true, (qs_i32)wb[1], true, (qs_i32)xb[1], acc, false);
+    acc = __builtin_amdgcn_sudot4(true, (qs_i32)wb[2], true, (qs_i32)xb[2], acc, false);
+    acc = __builtin_amdgcn_sudot4(true, (qs_i32)wb[3], true, (qs_i32)xb[3], acc, false);
+    return acc;
+}
+
 template <qs_u32 Bits>
 struct LoadPack16 {
     static QS_DEVICE QS_FORCEINLINE void run(
