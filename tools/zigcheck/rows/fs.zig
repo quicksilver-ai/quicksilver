@@ -1643,6 +1643,7 @@ pub const rows = [_]Row{
             .{ .path = "packages/quickgroup-rdna-sampling/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
             .{ .path = "packages/quickmlx/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
             .{ .path = "packages/quicksilver-core/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
+            .{ .path = "packages/quickweights/build.zig", .names = &.{"std.Build"}, .reason = root.Except.build_program },
             .{ .path = "tests/consumer/build.zig", .names = &.{"std.Build"}, .reason = root.Except.consumer_test },
         },
         .owners = &.{

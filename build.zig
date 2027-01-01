@@ -14,6 +14,7 @@ const core_build = @import("quicksilver_core");
 const kg_common_build = @import("quickgroup_common");
 const quickdevice_build = @import("quickdevice");
 const quickmlx_build = @import("quickmlx");
+const quickweights_build = @import("quickweights");
 const build_graph_audit = @import("scripts/build_graph_audit.zig");
 const math_mode = @import("packages/quicksilver-core/backend/math_mode.zig");
 const catalog_build = @import("quickgroup_catalog");
@@ -1322,29 +1323,8 @@ fn addOpContractNegChecks(
     return step;
 }
 
-/// Module options of `packages/quickweights` on `quicksilver`, which must be a root of `core`: both
-/// share the leaf modules (`fsopen`, `quickformats`), because one file may belong to one module only.
-fn quickweightsOptions(
-    b: *std.Build,
-    core: CoreModules,
-    quicksilver: *std.Build.Module,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    sanitize_thread: ?bool,
-) std.Build.Module.CreateOptions {
-    return .{
-        .root_source_file = b.path("packages/quickweights/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .sanitize_thread = sanitize_thread,
-        .imports = b.allocator.dupe(std.Build.Module.Import, &.{
-            .{ .name = "quicksilver", .module = quicksilver },
-            .{ .name = "quickformats", .module = core.quickformats },
-            .{ .name = "fsopen", .module = core.fsopen },
-            .{ .name = "qsyaml", .module = core.qsyaml },
-        }) catch @panic("OOM"),
-    };
+fn addQuickweights(b: *std.Build, quicksilver: *std.Build.Module) *std.Build.Module {
+    return quickweights_build.addQuickweights(b, b.dependency("quickweights", .{}).builder, quicksilver);
 }
 
 fn addOpsHost(b: *std.Build, catalog: *std.Build.Module) *std.Build.Module {
@@ -2150,8 +2130,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "cabi_error", .module = cabi_error_mod },
         },
     });
-    const qw_mod = b.addModule("quickweights", quickweightsOptions(b, core, qs_mod, target, optimize, null));
-    const qw_test_pkg_mod = b.createModule(quickweightsOptions(b, core, qs_test_mod, target, optimize, null));
+    const qw_mod = exported(b, "quickweights", addQuickweights(b, qs_mod));
+    const qw_test_pkg_mod = addQuickweights(b, qs_test_mod);
     const ops_host_mod = exported(b, "quickgroup_ops_host", addOpsHost(b, core.quickgroup_catalog.?));
     const ops_host_test_mod = addOpsHost(b, core.test_quickgroup_catalog.?);
     const llm_host_mod = exported(b, "quickgroup_llm_host", addLlmHost(b, core, ops_host_mod));
@@ -2229,7 +2209,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "qsyaml", .module = core.qsyaml },
         },
     });
-    const qw_host_mod = b.createModule(quickweightsOptions(b, core_host, core_host.root, b.graph.host, optimize, null));
+    const qw_host_mod = addQuickweights(b, core_host.root);
     const quicktok_mlx_serve_dir = b.option(
         []const u8,
         "quicktok-mlx-serve-dir",
@@ -2813,7 +2793,7 @@ pub fn build(b: *std.Build) void {
         .verify_readonly_inputs = verify_readonly_inputs,
     });
     const qs_tsan_mod = core_tsan.root;
-    const qw_tsan_mod = b.createModule(quickweightsOptions(b, core_tsan, qs_tsan_mod, target, optimize, true));
+    const qw_tsan_mod = addQuickweights(b, qs_tsan_mod);
     const ops_host_tsan_mod = addOpsHost(b, core_tsan.quickgroup_catalog.?);
     const qmlx_tsan_mod = addQuickmlx(b, ops_host_tsan_mod);
     const registry_tsan_mod = b.createModule(.{

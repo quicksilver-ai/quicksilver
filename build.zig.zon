@@ -93,5 +93,6 @@
         .quickgroup_rdna_sampling = .{ .path = "packages/quickgroup-rdna-sampling" },
         .quickmlx = .{ .path = "packages/quickmlx" },
         .quickpack = .{ .path = "packages/quickpack", .lazy = true },
+        .quickweights = .{ .path = "packages/quickweights" },
     },
 }
