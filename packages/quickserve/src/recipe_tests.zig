@@ -5246,3 +5246,176 @@ test "qsrv <engine>: the word chooses the engine and its pack is offered; a miss
         try std.testing.expectEqualStrings(row.message, diag.message());
     }
 }
+
+test "recipes: unknown recipe keys and newer schema versions suggest upgrading qsrv" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const expected_hint = "if this recipe comes from an engine package, it needs a newer qsrv: run `qpk update -g qsrv`";
+
+    // 1. Unknown key in recipe `serve:` block mentions the conditional upgrade hint + `qpk update -g qsrv`.
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(
+            error.UnknownServeKey,
+            qs.recipes.parseServeBlock(gpa, "serve:\n  future_key: 1\n", "", &diag),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "disallowed key 'future_key' in serve: block") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), expected_hint) != null);
+    }
+
+    // 2. Unknown key in recipe `serve.defaults` also suggests upgrading qsrv.
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(
+            error.UnknownServeKey,
+            qs.recipes.parseServeBlock(gpa, "serve:\n  defaults:\n    future_param: 1\n", "", &diag),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "unknown key 'future_param' in serve.defaults") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), expected_hint) != null);
+    }
+
+    // 3. Unknown key passed via CLI `--defaults` does NOT tell the user to upgrade qsrv.
+    {
+        var apple10 = try qd.testProfile(gpa, .{
+            .vendor = qd.Vendor.apple,
+            .os = qd.Os.macos,
+            .arch = qd.Arch.arm64,
+            .gpu_family = "apple10",
+            .vram_gb = 128,
+            .total_memory_bytes = @as(u64, 128) * 1024 * 1024 * 1024,
+            .unified_memory = true,
+            .endpoints = @as([]const []const u8, &.{"metal"}),
+        }, .metal);
+        defer apple10.deinit(gpa);
+
+        var empty_set: qd.RecipeSet = .{};
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(
+            error.UnknownServeKey,
+            qs.recipes.resolveServeConfig(gpa, .{
+                .device = &apple10,
+                .backend = "metal",
+                .set = &empty_set,
+                .flags = .{ .defaults_json = "{\"bogus\":1}" },
+            }, &diag),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "unknown key 'bogus' in --defaults") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "newer qsrv") == null);
+    }
+
+    // 4. formatRecipeLoadFailure appends the upgrade hint on unknown recipe keys & unsupported schema, and omits it otherwise.
+    {
+        const upgrade_errs = [_]qd.recipes.LoadError{
+            error.UnknownRootKey,
+            error.UnknownRecipeKey,
+            error.UnknownPredicateKey,
+            error.UnsupportedRecipeSchema,
+        };
+        for (upgrade_errs) |e| {
+            var buf: [1024]u8 = undefined;
+            const msg_with = qs.recipes.formatRecipeLoadFailure(&buf, e, "metal/default.yaml: unknown key");
+            try std.testing.expect(std.mem.indexOf(u8, msg_with, expected_hint) != null);
+            const msg_no = qs.recipes.formatRecipeLoadFailure(&buf, e, null);
+            try std.testing.expect(std.mem.indexOf(u8, msg_no, expected_hint) != null);
+        }
+
+        const other_errs = [_]qd.recipes.LoadError{
+            error.MissingTargetSection,
+            error.InvalidYaml,
+            error.FolderEndpointMismatch,
+        };
+        for (other_errs) |e| {
+            var buf: [1024]u8 = undefined;
+            const msg = qs.recipes.formatRecipeLoadFailure(&buf, e, "metal/default.yaml");
+            try std.testing.expect(std.mem.indexOf(u8, msg, "newer qsrv") == null);
+        }
+    }
+
+    // 5. Real engine-package recipe with an unknown top-level key surfaces UnknownRootKey + conditional hint.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "pkg/recipes/metal");
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "pkg/recipes/metal/default.yaml",
+            .data =
+            \\recipe:
+            \\  schema: 2
+            \\target:
+            \\  vendor: apple
+            \\  os: macos
+            \\  arch: arm64
+            \\future_section:
+            \\  enabled: true
+            \\serve:
+            \\  context: 8192
+            \\
+            ,
+        });
+        const pkg_dir = try tmp.dir.realPathFileAlloc(io, "pkg", gpa);
+        defer gpa.free(pkg_dir);
+
+        var detail: ?[]u8 = null;
+        defer if (detail) |d| gpa.free(d);
+        const res = qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, &.{}, pkg_dir, null, null, &detail, null);
+        try std.testing.expectError(error.UnknownRootKey, res);
+        var buf: [1024]u8 = undefined;
+        const line = qs.recipes.formatRecipeLoadFailure(&buf, error.UnknownRootKey, detail);
+        try std.testing.expect(std.mem.indexOf(u8, line, "UnknownRootKey") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line, expected_hint) != null);
+    }
+
+    // 6. User/project recipe with a misspelled serve key keeps neutral conditional wording (never blames the engine unconditionally).
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "proj/recipes/metal");
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "proj/quickpack.yaml",
+            .data = "package:\n  name: demo\n  version: 0.1.0\n",
+        });
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "proj/recipes/metal/default.yaml",
+            .data =
+            \\recipe:
+            \\  schema: 2
+            \\target:
+            \\  vendor: apple
+            \\  os: macos
+            \\  arch: arm64
+            \\serve:
+            \\  contxt: 4096
+            \\
+            ,
+        });
+        const proj_dir = try tmp.dir.realPathFileAlloc(io, "proj", gpa);
+        defer gpa.free(proj_dir);
+
+        var rset = try qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, &.{}, null, proj_dir, null, null, null);
+        defer rset.deinit(gpa);
+
+        var apple10 = try qd.testProfile(gpa, .{
+            .vendor = qd.Vendor.apple,
+            .os = qd.Os.macos,
+            .arch = qd.Arch.arm64,
+            .gpu_family = "apple10",
+            .vram_gb = 128,
+            .total_memory_bytes = @as(u64, 128) * 1024 * 1024 * 1024,
+            .unified_memory = true,
+            .endpoints = @as([]const []const u8, &.{"metal"}),
+        }, .metal);
+        defer apple10.deinit(gpa);
+
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(
+            error.UnknownServeKey,
+            qs.recipes.resolveServeConfig(gpa, .{
+                .device = &apple10,
+                .backend = "metal",
+                .set = &rset,
+            }, &diag),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "disallowed key 'contxt' in serve: block") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), expected_hint) != null);
+    }
+}

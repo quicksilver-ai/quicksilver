@@ -34,7 +34,7 @@ A recipe has these parts and no others:
 
 | Part | What it holds |
 | --- | --- |
-| `recipe` | `schema: 2`, always. Optional: `extends` and `description`. |
+| `recipe` | `schema: 2`, always. Optional: `extends` and `description`. If a future engine changes the value shape of an existing key (not just adding a new key), bump `recipe.schema` so older `qsrv` binaries recognize it as an unsupported schema and tell the user to upgrade `qsrv`. |
 | `target` | The device that the recipe is for. |
 | `serve` | The settings. Optional: a recipe without `serve` sets no values. |
 
@@ -195,13 +195,13 @@ To give a variant its own weights, name the weight pack in `serve.weight`. [QUIC
 | Error | What to do |
 | --- | --- |
 | `ignoring ./recipes (no quickpack.yaml in .)` | This is a warning: `qsrv` continues without your recipes. Start `qsrv` in your project folder, or run `qpk init <name>` there. |
-| `UnknownRootKey` | Keep only `recipe`, `target` and `serve` at the top level. |
+| `UnknownRootKey` | Keep only `recipe`, `target` and `serve` at the top level. If the recipe came from an engine package, update `qsrv` (`qpk update -g qsrv`). |
 | `UnexpectedRecipeName` | Remove `name`. The file name is the name. |
 | `MissingRecipeSchema` | Add `schema: 2` under `recipe`. |
 | `MissingTargetSection` | Add `target`. Write one field per line, not `{…}`. |
 | `UnknownPredicateKey`, `RangeNotAllowed` | Use only the fields in [Choose the device](#choose-the-device-target), with exact values. |
 | `FolderEndpointMismatch` | `endpoint` differs from the backend folder. Remove `endpoint`. |
-| `UnknownServeKey` | Remove the key. See [Settings](#settings-serve). |
+| `UnknownServeKey` | Remove the key (see [Settings](#settings-serve)), or update `qsrv` (`qpk update -g qsrv`) if the recipe came from a newer engine package. |
 | `MissingFallback` | The recipe in `extends` does not exist. Correct the name. |
 | `RelativePathMissing` | A file named in `engine_options` does not exist. The path starts at the folder of the recipe. |
 | `ChildViolatesParent` | `target` does not repeat a value of the recipe in `extends`. The message names the field. This also happens if you replace a general recipe and add a value to its `target`. |
