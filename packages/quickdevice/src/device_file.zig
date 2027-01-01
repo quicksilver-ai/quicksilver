@@ -56,6 +56,34 @@ pub fn declare(
     return writeOverlay(allocator, path, &ov, host, diag);
 }
 
+/// True if `path` is the user's device file `user_path`, however it is written: relative, through a
+/// link, or before the file or its folder exists. That file is for `declare`, never for `writeComplete`.
+pub fn isUserFile(allocator: Allocator, path: []const u8, user_path: []const u8) fsopen.Error!bool {
+    if (try sameFile(allocator, path, user_path)) return true;
+    // `missing/../device.yaml` can be written too, but the system finds nothing under this name yet.
+    const plain = try std.fs.path.resolve(allocator, &.{path});
+    defer allocator.free(plain);
+    return sameFile(allocator, plain, user_path);
+}
+
+fn sameFile(allocator: Allocator, x: []const u8, y: []const u8) fsopen.Error!bool {
+    const a = try statOrNull(allocator, x);
+    const b = try statOrNull(allocator, y);
+    if (a != null and b != null) return a.?.dev == b.?.dev and a.?.ino == b.?.ino;
+    if (a != null or b != null) return false;
+    // Neither exists: they will be the same file if the names fit in the same folder. The case of the
+    // letters does not count, because it does not on a Mac.
+    if (!std.ascii.eqlIgnoreCase(std.fs.path.basename(x), std.fs.path.basename(y))) return false;
+    return sameFile(allocator, std.fs.path.dirname(x) orelse ".", std.fs.path.dirname(y) orelse ".");
+}
+
+fn statOrNull(allocator: Allocator, path: []const u8) fsopen.Error!?fsopen.Stat {
+    return fsopen.statFollow(allocator, fsopen.CWD, path) catch |err| switch (err) {
+        fsopen.Error.NotFound, fsopen.Error.NotDir => null,
+        else => return err,
+    };
+}
+
 /// Writes `p` to `path` as a complete profile, which can describe another computer.
 pub fn writeComplete(allocator: Allocator, path: []const u8, p: *const DeviceProfile, diag: *Diagnostic) !void {
     const text = try yaml.serializeYaml(allocator, p);
@@ -180,11 +208,14 @@ pub const HostCheck = struct {
             const now = got.getField(f);
             if (ov.getField(f)) |want| {
                 if (!sameValue(f, want, now)) return refuse(self.diag, @tagName(f), "would have no effect", .{});
-            } else if (!sameValue(f, probed.getField(f), now)) switch (got.getOrigin(f)) {
-                // The probe follows the declared name or device id: the slug of a name, a catalog entry.
-                .derived, .catalog => {},
-                else => return refuse(self.diag, @tagName(f), "would change, although it is not declared", .{}),
-            };
+            } else if (!sameValue(f, probed.getField(f), now)) {
+                // What the probe itself derives from a declared name or device id, and no other field.
+                const follows = switch (f) {
+                    .name, .device_id, .chip, .memory_bandwidth_gbs => got.getOrigin(f) == .derived or got.getOrigin(f) == .catalog,
+                    else => false,
+                };
+                if (!follows) return refuse(self.diag, @tagName(f), "would change, although it is not declared", .{});
+            }
         }
         try self.onList("endpoints", probed.endpoints, got.endpoints, ov.endpoints, ov.add_endpoints, ov.remove_endpoints);
         try self.onList("features", probed.features, got.features, ov.features, ov.add_features, ov.remove_features);
@@ -280,7 +311,7 @@ fn sameValue(comptime f: prof.ScalarField, x: prof.ScalarFieldType(f), y: prof.S
     return if (prof.ScalarFieldType(f) == []const u8) std.mem.eql(u8, x, y) else x == y;
 }
 
-test "error-path: init, declare, writeComplete, writeOverlay, addFlags, addItem, setOverride, HostCheck.verify, HostCheck.onDevice, CompleteCheck.verify" {
+test "error-path: init, declare, isUserFile, sameFile, statOrNull, writeComplete, writeOverlay, addFlags, addItem, setOverride, HostCheck.verify, HostCheck.onDevice, CompleteCheck.verify" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     var host: probe.HostProbe = .{};
@@ -299,6 +330,9 @@ test "error-path: init, declare, writeComplete, writeOverlay, addFlags, addItem,
             var diag: Diagnostic = .{};
             var bad_flag: []const u8 = "";
             try init(a, file, h, &diag);
+            try std.testing.expect(try isUserFile(a, file, file));
+            try std.testing.expect(try sameFile(a, "missing/x", "./missing/x"));
+            try std.testing.expectEqual(null, try statOrNull(a, "missing/x"));
             try declare(a, file, .{ .name = "card", .tags = &.{"lab"}, .overrides = &.{"TILE=64"} }, h, &diag, &bad_flag);
 
             var ov: ProfileOverlay = .{};

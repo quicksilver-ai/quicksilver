@@ -275,6 +275,45 @@ test "device file: a device id names a card that the probe cannot name, and chan
     }
 }
 
+test "device file: the user's file is known under every path, before and after it exists" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
+    defer a.free(home);
+    const user_path = (try qd.userOverlayPath(a, home)).?;
+    defer a.free(user_path);
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.symLink(io, "home", "link", .{ .is_directory = true });
+
+    // No folder, then the folder, then the file.
+    for (0..3) |step| {
+        if (step == 1) try tmp.dir.createDirPath(io, "home/.quickdevice");
+        if (step == 2) try tmp.dir.writeFile(io, .{ .sub_path = "home/.quickdevice/device.yaml", .data = "schema_version: 1\n" });
+        for ([_]struct { []const u8, bool }{
+            .{ "home/.quickdevice/device.yaml", true },
+            .{ "home//.quickdevice/./device.yaml", true },
+            .{ "home/nope/../.quickdevice/device.yaml", true },
+            .{ "link/.quickdevice/device.yaml", true },
+            .{ "home/.quickdevice/other.yaml", false },
+            .{ "home/device.yaml", false },
+            .{ "other/.quickdevice/device.yaml", false },
+        }) |row| {
+            const absolute = try std.fmt.allocPrint(a, "{s}/{s}", .{ root, row[0] });
+            defer a.free(absolute);
+            const relative = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/{s}", .{ &tmp.sub_path, row[0] });
+            defer a.free(relative);
+            for ([_][]const u8{ absolute, relative }) |path| {
+                errdefer std.debug.print("step {d}: {s}\n", .{ step, path });
+                try std.testing.expectEqual(row[1], try device_file.isUserFile(a, path, user_path));
+            }
+        }
+    }
+}
+
 test "device file: a complete profile is read back before it replaces a file" {
     const a = std.testing.allocator;
     const io = std.testing.io;

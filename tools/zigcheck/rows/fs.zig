@@ -996,6 +996,13 @@ pub const rows = [_]Row{
                 .remover = "none: audited output source",
             },
             .{
+                .site = .{ .path = "packages/quickdevice/src/device_file.zig", .decl = "statOrNull" },
+                .name = "statFollow",
+                .count = 1,
+                .reason = "tells whether `declare --file` names the user's device file through a link (#2362)",
+                .remover = "none: compares two files, opens nothing",
+            },
+            .{
                 .site = .{ .path = "packages/quickdevice/src/device_file.zig", .decl = "writeOverlay" },
                 .name = "output",
                 .count = 1,

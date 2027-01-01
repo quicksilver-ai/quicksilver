@@ -614,7 +614,8 @@ fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, a
     var diag: qd.ProfileDiagnostic = .{};
 
     // The user's file describes this computer. Any other file is a complete profile, maybe of another one.
-    if (user_path != null and std.mem.eql(u8, file_path, user_path.?)) {
+    const for_this_computer = if (user_path) |up| qd.device_file.isUserFile(allocator, file_path, up) catch |err| printWriteErrorAndExit("declare", file_path, err, &diag) else false;
+    if (for_this_computer) {
         var host = try qd.probeHostDevices(allocator, .{ .query_metal = query_metal, .overlays = null });
         defer host.deinit(allocator);
         qd.device_file.declare(allocator, file_path, declare_flags, &host, &diag, &bad_flag) catch |err| {
