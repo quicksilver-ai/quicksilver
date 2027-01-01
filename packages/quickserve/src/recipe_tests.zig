@@ -3493,7 +3493,7 @@ test "serve.weight list and quickplan memory-fit offer (#482): picks first fitti
             last_weight_len = 0;
         }
 
-        fn install(alloc: std.mem.Allocator, io_in: std.Io, project_dir: []const u8, weight_name: []const u8, _: ?[]const u8) anyerror!void {
+        fn install(alloc: std.mem.Allocator, io_in: std.Io, _: qpl.Scope, project_dir: []const u8, weight_name: []const u8, _: ?[]const u8) anyerror!void {
             call_count += 1;
             @memcpy(last_weight_buf[0..weight_name.len], weight_name);
             last_weight_len = weight_name.len;
