@@ -49,6 +49,7 @@ pub const SERVE_ALLOWED_KEYS = [_][]const u8{
     "max_concurrent",
     "memory_budget_mb",
     "weight",
+    "tokenizer",
     "engine_options",
     "defaults",
 };
@@ -141,6 +142,11 @@ pub const ServeOverlay = struct {
     /// Optional ordered list of candidate weight package names (`serve.weight: [...]`), offered by
     /// `quickplan` memory fit when no weight pack is installed yet.
     weight_candidates: [][]u8 = &.{},
+    /// Optional companion tokenizer weight package name (`serve.tokenizer`), using the same
+    /// weight-pack resolver and inheritance as `serve.weight` (unset = model folder).
+    tokenizer: ?[]u8 = null,
+    /// Explicit `tokenizer: ""` in a child recipe clears an inherited parent `serve.tokenizer`.
+    tokenizer_cleared: bool = false,
     /// Canonical JSON object string for `Open.options_json` (null if unset by this overlay).
     engine_options_json: ?[]u8 = null,
     defaults: PartialSamplingDefaults = .{},
@@ -151,6 +157,7 @@ pub const ServeOverlay = struct {
             for (self.weight_candidates) |w| allocator.free(w);
             allocator.free(self.weight_candidates);
         }
+        if (self.tokenizer) |t| allocator.free(t);
         if (self.engine_options_json) |s| allocator.free(s);
         self.* = .{};
     }
@@ -231,6 +238,8 @@ pub const ResolvedServe = struct {
     /// Optional ordered list of candidate weight package names (`serve.weight: [...]`), mutually exclusive
     /// with `weight`. Offered in order by `quickplan` memory fit when no model weight is installed yet.
     weight_candidates: [][]u8 = &.{},
+    /// Optional companion tokenizer weight package name (`serve.tokenizer`), unset = model folder.
+    tokenizer: ?[]u8 = null,
     /// Passed to `Open.options_json`. `Open.settings_json` stays empty (#827).
     options_json: []u8,
     sampling_defaults: qe.Sampling = .{},
@@ -258,6 +267,7 @@ pub const ResolvedServe = struct {
             for (self.weight_candidates) |w| allocator.free(w);
             allocator.free(self.weight_candidates);
         }
+        if (self.tokenizer) |t| allocator.free(t);
         allocator.free(self.options_json);
         self.* = undefined;
     }
@@ -693,6 +703,24 @@ pub fn parseServeBlock(
         }
     }
 
+    if (serve_map.get("tokenizer")) |n| {
+        if (!n.isNull()) {
+            const t = n.asString("tokenizer", &ydiag) catch {
+                if (diag) |d| d.set("serve.tokenizer must be a string package name", .{});
+                return error.InvalidServeValue;
+            };
+            if (t.len == 0) {
+                out.tokenizer_cleared = true;
+            } else {
+                if (!isSafeWeightName(t)) {
+                    if (diag) |d| d.set("serve.tokenizer '{s}' is not a valid package name", .{t});
+                    return error.InvalidServeValue;
+                }
+                out.tokenizer = try allocator.dupe(u8, t);
+            }
+        }
+    }
+
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const aa = arena.allocator();
@@ -705,6 +733,10 @@ pub fn parseServeBlock(
             };
             if (eo_map.get("cuda_rms_threads") != null) {
                 if (diag) |d| d.set("serve.engine_options option 'cuda_rms_threads' is not supported", .{});
+                return error.InvalidEngineOptions;
+            }
+            if (eo_map.get("tokenizer_dir") != null) {
+                if (diag) |d| d.set("serve.engine_options option 'tokenizer_dir' is managed by serve.tokenizer; set serve.tokenizer instead", .{});
                 return error.InvalidEngineOptions;
             }
             const jval = try yamlNodeToJsonValue(aa, n, recipe_path, diag);
@@ -795,13 +827,52 @@ pub fn mergeEngineOptionStringAlloc(
     try w.writeByte('}');
     const overlay = aw.written();
     const base = if (base_options_json.len > 0) base_options_json else "{}";
-    return mergeJsonObjectsAlloc(allocator, base, overlay, null);
+    return mergeJsonObjectsAlloc(allocator, base, overlay, true, null);
+}
+
+/// Build the effective `Open.options_json` passed to the engine by layering host-owned
+/// runtime options (`tokenizer_dir` when `serve.tokenizer` resolved a companion pack, and
+/// `prompt_logits_dump` when `--prompt-logits-dump` is set) on top of `base_options_json`.
+/// When neither override is set, returns a copy of `base_options_json` unchanged.
+pub fn buildEffectiveOptionsJsonAlloc(
+    allocator: Allocator,
+    base_options_json: []const u8,
+    tokenizer_dir: ?[]const u8,
+    prompt_logits_dump: ?[]const u8,
+) ![]u8 {
+    var current = try allocator.dupe(u8, base_options_json);
+    errdefer allocator.free(current);
+    if (tokenizer_dir) |tok_dir| {
+        const next = try mergeEngineOptionStringAlloc(allocator, current, "tokenizer_dir", tok_dir);
+        allocator.free(current);
+        current = next;
+    }
+    if (prompt_logits_dump) |dump_path| {
+        const next = try mergeEngineOptionStringAlloc(allocator, current, "prompt_logits_dump", dump_path);
+        allocator.free(current);
+        current = next;
+    }
+    return current;
+}
+
+test "error-path: buildEffectiveOptionsJsonAlloc" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator) !void {
+            const out = try buildEffectiveOptionsJsonAlloc(a, "{\"draft_tokens\":4}", "/packs/tok", "/tmp/logits.bin");
+            defer a.free(out);
+            try std.testing.expect(std.mem.indexOf(u8, out, "\"tokenizer_dir\":\"/packs/tok\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, out, "\"prompt_logits_dump\":\"/tmp/logits.bin\"") != null);
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
 }
 
 fn mergeJsonObjectsAlloc(
     allocator: Allocator,
     base_json: []const u8,
     overlay_json: []const u8,
+    allow_host_managed: bool,
     diag: ?*Diagnostic,
 ) ServeError![]u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -850,6 +921,10 @@ fn mergeJsonObjectsAlloc(
         while (it.next()) |kv| {
             if (std.mem.eql(u8, kv.key_ptr.*, "cuda_rms_threads")) {
                 if (diag) |d| d.set("engine_options option 'cuda_rms_threads' is not supported", .{});
+                return error.InvalidEngineOptions;
+            }
+            if (!allow_host_managed and std.mem.eql(u8, kv.key_ptr.*, "tokenizer_dir")) {
+                if (diag) |d| d.set("engine_options option 'tokenizer_dir' is managed by serve.tokenizer; set serve.tokenizer instead", .{});
                 return error.InvalidEngineOptions;
             }
             try merged.put(aa, kv.key_ptr.*, kv.value_ptr.*);
@@ -1178,6 +1253,9 @@ pub fn resolveServeConfig(
         allocator.free(weight_candidates);
     };
     var weight_src: []const u8 = "default";
+    var tokenizer_val: ?[]u8 = null;
+    errdefer if (tokenizer_val) |t| allocator.free(t);
+    var tokenizer_src: []const u8 = "default";
     var opt_json: []u8 = try allocator.alloc(u8, 0);
     errdefer allocator.free(opt_json);
 
@@ -1337,8 +1415,20 @@ pub fn resolveServeConfig(
             weight_candidates = next_c;
             weight_src = r.name;
         }
+        if (ov.tokenizer) |t| {
+            const next_t = try allocator.dupe(u8, t);
+            if (tokenizer_val) |prev_t| allocator.free(prev_t);
+            tokenizer_val = next_t;
+            tokenizer_src = r.name;
+        } else if (ov.tokenizer_cleared) {
+            if (tokenizer_val) |prev_t| {
+                allocator.free(prev_t);
+                tokenizer_val = null;
+            }
+            tokenizer_src = "default";
+        }
         if (ov.engine_options_json) |eo| {
-            const next = try mergeJsonObjectsAlloc(allocator, opt_json, eo, diag);
+            const next = try mergeJsonObjectsAlloc(allocator, opt_json, eo, false, diag);
             allocator.free(opt_json);
             opt_json = next;
             try recordOptionKeys(allocator, &opt_key_traces, eo, r.name);
@@ -1405,7 +1495,7 @@ pub fn resolveServeConfig(
         mb_val = device_ceiling_mb;
     }
     if (input.flags.engine_options_json) |eo| {
-        const next = try mergeJsonObjectsAlloc(allocator, opt_json, eo, diag);
+        const next = try mergeJsonObjectsAlloc(allocator, opt_json, eo, false, diag);
         allocator.free(opt_json);
         opt_json = next;
         try recordOptionKeys(allocator, &opt_key_traces, eo, "flag");
@@ -1518,6 +1608,14 @@ pub fn resolveServeConfig(
             .default_value = try allocator.dupe(u8, "(unset)"),
             .effective_value = joined,
             .source = try allocator.dupe(u8, weight_src),
+        });
+    }
+    if (tokenizer_val) |t| {
+        try traces.append(allocator, .{
+            .key = try allocator.dupe(u8, "tokenizer"),
+            .default_value = try allocator.dupe(u8, "(unset)"),
+            .effective_value = try allocator.dupe(u8, t),
+            .source = try allocator.dupe(u8, tokenizer_src),
         });
     }
     if (opt_key_traces.count() == 0) {
@@ -1637,6 +1735,7 @@ pub fn resolveServeConfig(
         .memory_budget_clamped_from_mb = mb_clamped_from,
         .weight = weight_val,
         .weight_candidates = weight_candidates,
+        .tokenizer = tokenizer_val,
         .options_json = opt_json,
         .sampling_defaults = sd,
     };
@@ -1965,15 +2064,50 @@ pub fn checkEngineOptions(
     notes: *std.Io.Writer,
     diag: *Diagnostic,
 ) (std.Io.Writer.Error || error{ InvalidEngineOptions, OutOfMemory })!void {
+    var noted_newer_format = false;
+    var noted_unknown_tokenizer_dir = false;
     for (resolved.traces) |*t| {
         const name = optionTraceName(t) orelse continue;
         if (schema.newer_format) {
             try notes.writeAll("qsrv: note: the engine's option list has a newer format; the engine checks its options itself\n");
+            noted_newer_format = true;
             break;
         }
         const spec = schema.find(name) orelse continue;
         if (spec.kind != .unknown) continue;
+        if (std.mem.eql(u8, name, "tokenizer_dir")) noted_unknown_tokenizer_dir = true;
         try notes.print("qsrv: note: this qsrv does not know how to check engine option '{s}'; the engine checks it\n", .{name});
+    }
+
+    if (resolved.tokenizer) |tok_name| {
+        if (schema.newer_format) {
+            if (!noted_newer_format) {
+                try notes.writeAll("qsrv: note: the engine's option list has a newer format; the engine checks its options itself\n");
+            }
+        } else {
+            const spec = schema.find("tokenizer_dir") orelse {
+                diag.set(
+                    "recipe sets serve.tokenizer ('{s}'), but this engine does not declare option 'tokenizer_dir' (update the engine or omit serve.tokenizer)",
+                    .{tok_name},
+                );
+                return error.InvalidEngineOptions;
+            };
+            switch (spec.kind) {
+                .path, .string => {},
+                .unknown => {
+                    if (!noted_unknown_tokenizer_dir) {
+                        try notes.writeAll("qsrv: note: this qsrv does not know how to check engine option 'tokenizer_dir'; the engine checks it\n");
+                    }
+                },
+                else => {
+                    diag.set(
+                        "recipe sets serve.tokenizer ('{s}'), but engine option 'tokenizer_dir' has type '{s}' instead of path/string",
+                        .{ tok_name, spec.typeName() },
+                    );
+                    return error.InvalidEngineOptions;
+                },
+            }
+        }
     }
 
     var odiag: qe.OptionsDiagnostic = .{};
@@ -2372,10 +2506,21 @@ pub const ProjectModelResolution = struct {
     model_dir: []u8,
     package_name: ?[]u8 = null,
     from_qpk: bool = false,
+    /// Companion tokenizer pack folder resolved from `serve.tokenizer` (null = use `model_dir`).
+    tokenizer_dir: ?[]u8 = null,
+    tokenizer_package_name: ?[]u8 = null,
+
+    /// The single folder for both tokenizer and chat template (`tokenizer_dir` when `serve.tokenizer`
+    /// resolved a companion pack, otherwise `model_dir`).
+    pub fn effectiveTokenizerDir(self: *const ProjectModelResolution) []const u8 {
+        return self.tokenizer_dir orelse self.model_dir;
+    }
 
     pub fn deinit(self: *ProjectModelResolution, allocator: Allocator) void {
         allocator.free(self.model_dir);
         if (self.package_name) |n| allocator.free(n);
+        if (self.tokenizer_dir) |d| allocator.free(d);
+        if (self.tokenizer_package_name) |n| allocator.free(n);
         self.* = undefined;
     }
 };
@@ -2430,6 +2575,12 @@ pub const ResolveProjectModelOptions = struct {
     /// Optional ordered list of candidate weight package names (`serve.weight: [...]`), offered by
     /// `quickplan` memory fit when no weight pack is installed yet.
     recipe_weight_candidates: []const []const u8 = &.{},
+    /// Optional companion tokenizer weight package name (`serve.tokenizer`), resolved with the
+    /// same weight-pack resolver as `serve.weight` (unset = model folder).
+    recipe_tokenizer: ?[]const u8 = null,
+    /// When false (used by `qsrv recipe show --use-generation-config`), exclude `recipe_tokenizer`
+    /// from model-weight auto-discovery without requiring the companion tokenizer pack to be installed.
+    require_tokenizer: bool = true,
     /// Active memory budget in bytes (`ResolvedServe.memoryBudgetBytes()`, 0 = unbounded), checked
     /// exclusively via `quickplan` (`MemoryPlan` + `fits` / `overBudget`).
     memory_budget_bytes: u64 = 0,
@@ -2512,6 +2663,128 @@ fn formatOptionalWeightList(buf: []u8, weights: []const qpl.OptionalWeight) []co
     return buf[0..pos];
 }
 
+const TtyInstall = struct {
+    picker: PickerIo,
+    install_fn: WeightInstallFn,
+};
+
+fn ttyInstallReady(opts: ResolveProjectModelOptions) ?TtyInstall {
+    const pk = opts.picker orelse return null;
+    if (!pk.is_tty) return null;
+    const install_fn = opts.install_weight_fn orelse return null;
+    return .{ .picker = pk, .install_fn = install_fn };
+}
+
+fn formatRecipeRequiresPrefix(buf: *[160]u8, recipe_label: ?[]const u8) []const u8 {
+    return if (recipe_label) |rl|
+        (std.fmt.bufPrint(buf, "recipe '{s}' requires ", .{rl}) catch "recipe requires ")
+    else
+        "recipe requires ";
+}
+
+fn installAndResolvePack(
+    allocator: Allocator,
+    io: std.Io,
+    opts: ResolveProjectModelOptions,
+    install_fn: WeightInstallFn,
+    kind_label: []const u8,
+    pack_name: []const u8,
+    diag: ?*Diagnostic,
+) !qpl.InstalledPackage {
+    const cmd = qpl.commandText(opts.scope, &.{.{ .id = .install, .args = &.{ "--weight", pack_name } }});
+    install_fn(allocator, io, opts.scope, opts.project_dir, pack_name, opts.endpoint) catch |err| {
+        setDiag(diag, "{f} failed ({s}); run it again yourself", .{ cmd, @errorName(err) });
+        return err;
+    };
+    return qpl.resolvePackage(allocator, io, opts.project_dir, .weight, pack_name) catch |err| {
+        setDiag(diag, "{s} pack '{s}' was not found in .quickpack/weights/ after install ({s}): {f}", .{
+            kind_label,
+            pack_name,
+            @errorName(err),
+            qpl.errorHintFor(err, opts.scope),
+        });
+        return err;
+    };
+}
+
+/// Look up a recipe-required companion tokenizer pack in declared weights and verify its endpoint.
+fn findDeclaredRecipeTokenizer(
+    allocator: Allocator,
+    io: std.Io,
+    opts: ResolveProjectModelOptions,
+    tok_name: []const u8,
+    ctx_prefix: []const u8,
+    diag: ?*Diagnostic,
+) !qpl.OptionalWeight {
+    const decl_opt = qpl.findDeclaredWeight(allocator, io, opts.project_dir, opts.engine_package_dir, tok_name, opts.endpoint) catch |ferr| switch (ferr) {
+        error.StoreMissing => null,
+        else => {
+            setDiag(diag, "failed to inspect declared weights for tokenizer pack '{s}' ({s}): {f}", .{
+                tok_name,
+                @errorName(ferr),
+                qpl.errorHintFor(ferr, opts.scope),
+            });
+            return ferr;
+        },
+    };
+    const decl_val = decl_opt orelse {
+        setDiag(diag, "{s}tokenizer pack '{s}', which is neither installed nor declared in quickpack.yaml; run {f}", .{
+            ctx_prefix,
+            tok_name,
+            qpl.commandText(opts.scope, &.{ .{ .id = .add, .args = &.{ "hf://<org>/<repo>", "--name", tok_name } }, .{ .id = .install } }),
+        });
+        return error.ModelPackMissing;
+    };
+    var decl = decl_val;
+    errdefer decl.deinit(allocator);
+    if (!decl.matches_endpoint) {
+        var meta_buf: [512]u8 = undefined;
+        const meta = formatWeightMeta(&meta_buf, &decl);
+        setDiag(diag, "{s}tokenizer pack '{s}' ({s}) does not support endpoint '{s}'", .{
+            ctx_prefix,
+            decl.name,
+            meta,
+            opts.endpoint orelse "active",
+        });
+        return error.ModelPackMissing;
+    }
+    return decl;
+}
+
+/// If `opts.recipe_tokenizer` names a distinct uninstalled companion pack, return its validated
+/// declaration so it can be offered and installed together with `weight_name` (and fail closed
+/// before downloading a multi-GB weight pack if the tokenizer is undeclared or incompatible).
+fn findUninstalledCompanionTokenizer(
+    allocator: Allocator,
+    io: std.Io,
+    opts: ResolveProjectModelOptions,
+    weight_name: []const u8,
+    diag: ?*Diagnostic,
+) !?qpl.OptionalWeight {
+    if (!opts.require_tokenizer) return null;
+    const tok_name = opts.recipe_tokenizer orelse return null;
+    if (std.mem.eql(u8, tok_name, weight_name)) return null;
+
+    if (qpl.resolvePackage(allocator, io, opts.project_dir, .weight, tok_name)) |pkg_val| {
+        var pkg = pkg_val;
+        pkg.deinit(allocator);
+        return null;
+    } else |err| switch (err) {
+        error.StoreMissing, error.NotInstalled => {},
+        else => {
+            setDiag(diag, "failed to open recipe tokenizer pack '{s}' ({s}): {f}", .{
+                tok_name,
+                @errorName(err),
+                qpl.errorHintFor(err, opts.scope),
+            });
+            return err;
+        },
+    }
+
+    var ctx_buf: [160]u8 = undefined;
+    return try findDeclaredRecipeTokenizer(allocator, io, opts, tok_name, formatRecipeRequiresPrefix(&ctx_buf, opts.recipe_label), diag);
+}
+
 fn promptAndInstallDeclaredWeight(
     allocator: Allocator,
     io: std.Io,
@@ -2524,76 +2797,110 @@ fn promptAndInstallDeclaredWeight(
     const meta = formatWeightMeta(&meta_buf, w);
 
     if (!w.matches_endpoint) {
-        const ep = opts.endpoint orelse "active";
         setDiag(diag, "{s}weight pack '{s}' ({s}) does not support endpoint '{s}'; choose a compatible weight pack or pass --model <dir>", .{
             context_prefix,
             w.name,
             meta,
-            ep,
+            opts.endpoint orelse "active",
         });
         return error.ModelPackMissing;
     }
 
-    const pk = opts.picker orelse {
-        setDiag(diag, "{s}weight pack '{s}' ({s}) is not installed; run {f}", .{
-            context_prefix,
-            w.name,
-            meta,
-            qpl.commandText(opts.scope, &.{.{ .id = .install, .args = &.{ "--weight", w.name } }}),
+    var companion = try findUninstalledCompanionTokenizer(allocator, io, opts, w.name, diag);
+    defer if (companion) |*c| c.deinit(allocator);
+
+    if (companion) |*tok| {
+        var tok_meta_buf: [512]u8 = undefined;
+        const tok_meta = formatWeightMeta(&tok_meta_buf, tok);
+        const combined_cmd = qpl.commandText(opts.scope, &.{
+            .{ .id = .install, .args = &.{ "--weight", w.name } },
+            .{ .id = .install, .args = &.{ "--weight", tok.name } },
         });
-        return error.ModelPackMissing;
-    };
-    const install_fn = opts.install_weight_fn orelse {
-        setDiag(diag, "{s}weight pack '{s}' ({s}) is not installed; run {f}", .{
-            context_prefix,
-            w.name,
-            meta,
-            qpl.commandText(opts.scope, &.{.{ .id = .install, .args = &.{ "--weight", w.name } }}),
-        });
-        return error.ModelPackMissing;
-    };
-    if (!pk.is_tty) {
-        setDiag(diag, "{s}weight pack '{s}' ({s}) is not installed; run {f}", .{
-            context_prefix,
-            w.name,
-            meta,
-            qpl.commandText(opts.scope, &.{.{ .id = .install, .args = &.{ "--weight", w.name } }}),
-        });
-        return error.ModelPackMissing;
+        const tty = ttyInstallReady(opts) orelse {
+            setDiag(diag, "{s}weight pack '{s}' ({s}) and tokenizer pack '{s}' ({s}) are not installed; run {f}", .{
+                context_prefix,
+                w.name,
+                meta,
+                tok.name,
+                tok_meta,
+                combined_cmd,
+            });
+            return error.ModelPackMissing;
+        };
+
+        var prompt_buf: [1536]u8 = undefined;
+        const prompt = std.fmt.bufPrint(
+            &prompt_buf,
+            "{s}weight pack '{s}' ({s}) and tokenizer pack '{s}' ({s}) are not installed.\nInstall via {f} now? [y/N] ",
+            .{ context_prefix, w.name, meta, tok.name, tok_meta, combined_cmd },
+        ) catch "Install weight and tokenizer packs now? [y/N] ";
+
+        if (!try confirmYesNo(tty.picker.reader, tty.picker.writer, prompt)) {
+            setDiag(diag, "declined installing weight pack '{s}' and tokenizer pack '{s}'; run {f} or pass --model <dir>", .{
+                w.name,
+                tok.name,
+                combined_cmd,
+            });
+            return error.WeightInstallDeclined;
+        }
+
+        var pkg = try installAndResolvePack(allocator, io, opts, tty.install_fn, "weight", w.name, diag);
+        defer pkg.deinit(allocator);
+
+        // If `w` declared `tok` in its own `needs:`, the first install already brought `tok` in.
+        var tok_pkg = qpl.resolvePackage(allocator, io, opts.project_dir, .weight, tok.name) catch |err| switch (err) {
+            error.StoreMissing, error.NotInstalled => try installAndResolvePack(allocator, io, opts, tty.install_fn, "tokenizer", tok.name, diag),
+            else => {
+                setDiag(diag, "failed to open recipe tokenizer pack '{s}' ({s}): {f}", .{
+                    tok.name,
+                    @errorName(err),
+                    qpl.errorHintFor(err, opts.scope),
+                });
+                return err;
+            },
+        };
+        defer tok_pkg.deinit(allocator);
+
+        const dir_copy = try allocator.dupe(u8, pkg.root_path);
+        errdefer allocator.free(dir_copy);
+        const name_copy = try allocator.dupe(u8, pkg.name);
+        errdefer allocator.free(name_copy);
+        const tok_dir_copy = try allocator.dupe(u8, tok_pkg.root_path);
+        errdefer allocator.free(tok_dir_copy);
+        const tok_name_copy = try allocator.dupe(u8, tok_pkg.name);
+        return .{
+            .model_dir = dir_copy,
+            .package_name = name_copy,
+            .from_qpk = true,
+            .tokenizer_dir = tok_dir_copy,
+            .tokenizer_package_name = tok_name_copy,
+        };
     }
+
+    const weight_cmd = qpl.commandText(opts.scope, &.{.{ .id = .install, .args = &.{ "--weight", w.name } }});
+    const tty = ttyInstallReady(opts) orelse {
+        setDiag(diag, "{s}weight pack '{s}' ({s}) is not installed; run {f}", .{
+            context_prefix,
+            w.name,
+            meta,
+            weight_cmd,
+        });
+        return error.ModelPackMissing;
+    };
 
     var prompt_buf: [1024]u8 = undefined;
     const prompt = std.fmt.bufPrint(
         &prompt_buf,
         "{s}weight pack '{s}' ({s}) is not installed.\nInstall via {f} now? [y/N] ",
-        .{ context_prefix, w.name, meta, qpl.commandText(opts.scope, &.{.{ .id = .install, .args = &.{ "--weight", w.name } }}) },
+        .{ context_prefix, w.name, meta, weight_cmd },
     ) catch "Install weight pack via qpk now? [y/N] ";
 
-    const accepted = try confirmYesNo(pk.reader, pk.writer, prompt);
-    if (!accepted) {
-        setDiag(diag, "declined installing weight pack '{s}'; run {f} or pass --model <dir>", .{
-            w.name,
-            qpl.commandText(opts.scope, &.{.{ .id = .install, .args = &.{ "--weight", w.name } }}),
-        });
+    if (!try confirmYesNo(tty.picker.reader, tty.picker.writer, prompt)) {
+        setDiag(diag, "declined installing weight pack '{s}'; run {f} or pass --model <dir>", .{ w.name, weight_cmd });
         return error.WeightInstallDeclined;
     }
 
-    install_fn(allocator, io, opts.scope, opts.project_dir, w.name, opts.endpoint) catch |err| {
-        setDiag(diag, "{f} failed ({s}); run it again yourself", .{
-            qpl.commandText(opts.scope, &.{.{ .id = .install, .args = &.{ "--weight", w.name } }}),
-            @errorName(err),
-        });
-        return err;
-    };
-
-    var pkg = qpl.resolvePackage(allocator, io, opts.project_dir, .weight, w.name) catch |err| {
-        setDiag(diag, "weight pack '{s}' was not found in .quickpack/weights/ after install ({s}): {f}", .{
-            w.name,
-            @errorName(err),
-            qpl.errorHintFor(err, opts.scope),
-        });
-        return err;
-    };
+    var pkg = try installAndResolvePack(allocator, io, opts, tty.install_fn, "weight", w.name, diag);
     defer pkg.deinit(allocator);
     const dir_copy = try allocator.dupe(u8, pkg.root_path);
     errdefer allocator.free(dir_copy);
@@ -2603,6 +2910,66 @@ fn promptAndInstallDeclaredWeight(
         .package_name = name_copy,
         .from_qpk = true,
     };
+}
+
+fn attachRecipeTokenizer(
+    allocator: Allocator,
+    io: std.Io,
+    opts: ResolveProjectModelOptions,
+    res: *ProjectModelResolution,
+    diag: ?*Diagnostic,
+) !void {
+    if (!opts.require_tokenizer or res.tokenizer_dir != null) return;
+    const tok_name = opts.recipe_tokenizer orelse return;
+
+    var pkg = qpl.resolvePackage(allocator, io, opts.project_dir, .weight, tok_name) catch |err| switch (err) {
+        error.StoreMissing, error.NotInstalled => blk_inst: {
+            var ctx_buf: [160]u8 = undefined;
+            const ctx_prefix = formatRecipeRequiresPrefix(&ctx_buf, opts.recipe_label);
+            var decl = try findDeclaredRecipeTokenizer(allocator, io, opts, tok_name, ctx_prefix, diag);
+            defer decl.deinit(allocator);
+
+            var meta_buf: [512]u8 = undefined;
+            const meta = formatWeightMeta(&meta_buf, &decl);
+            const tok_cmd = qpl.commandText(opts.scope, &.{.{ .id = .install, .args = &.{ "--weight", decl.name } }});
+            const tty = ttyInstallReady(opts) orelse {
+                setDiag(diag, "{s}tokenizer pack '{s}' ({s}) is not installed; run {f}", .{
+                    ctx_prefix,
+                    decl.name,
+                    meta,
+                    tok_cmd,
+                });
+                return error.ModelPackMissing;
+            };
+
+            var prompt_buf: [1024]u8 = undefined;
+            const prompt = std.fmt.bufPrint(
+                &prompt_buf,
+                "{s}tokenizer pack '{s}' ({s}) is not installed.\nInstall via {f} now? [y/N] ",
+                .{ ctx_prefix, decl.name, meta, tok_cmd },
+            ) catch "Install tokenizer pack now? [y/N] ";
+
+            if (!try confirmYesNo(tty.picker.reader, tty.picker.writer, prompt)) {
+                setDiag(diag, "declined installing tokenizer pack '{s}'; run {f}", .{ decl.name, tok_cmd });
+                return error.WeightInstallDeclined;
+            }
+            break :blk_inst try installAndResolvePack(allocator, io, opts, tty.install_fn, "tokenizer", decl.name, diag);
+        },
+        else => {
+            setDiag(diag, "failed to open recipe tokenizer pack '{s}' ({s}): {f}", .{
+                tok_name,
+                @errorName(err),
+                qpl.errorHintFor(err, opts.scope),
+            });
+            return err;
+        },
+    };
+    defer pkg.deinit(allocator);
+    const dir_copy = try allocator.dupe(u8, pkg.root_path);
+    errdefer allocator.free(dir_copy);
+    const name_copy = try allocator.dupe(u8, pkg.name);
+    res.tokenizer_dir = dir_copy;
+    res.tokenizer_package_name = name_copy;
 }
 
 fn formatPackageList(buf: []u8, names: []const []u8) []const u8 {
@@ -3321,6 +3688,18 @@ pub fn resolveProjectModel(
     opts: ResolveProjectModelOptions,
     diag: ?*Diagnostic,
 ) !ProjectModelResolution {
+    var res = try resolveProjectModelCore(allocator, io, opts, diag);
+    errdefer res.deinit(allocator);
+    try attachRecipeTokenizer(allocator, io, opts, &res, diag);
+    return res;
+}
+
+fn resolveProjectModelCore(
+    allocator: Allocator,
+    io: std.Io,
+    opts: ResolveProjectModelOptions,
+    diag: ?*Diagnostic,
+) !ProjectModelResolution {
     if (opts.model_arg) |arg| {
         if (arg.len > 0) {
             if (looksLikeFilesystemPath(arg) or dirExists(allocator, arg)) {
@@ -3441,7 +3820,17 @@ pub fn resolveProjectModel(
         },
     };
     defer if (weights_opt) |ws| qpl.freeStringSlice(allocator, ws);
-    const weights: []const []u8 = if (weights_opt) |ws| ws else &.{};
+    var filtered_weights: std.ArrayListUnmanaged([]u8) = .empty;
+    defer filtered_weights.deinit(allocator);
+    if (weights_opt) |ws| {
+        for (ws) |wname| {
+            if (opts.recipe_tokenizer) |tok_name| {
+                if (std.mem.eql(u8, wname, tok_name)) continue;
+            }
+            try filtered_weights.append(allocator, wname);
+        }
+    }
+    const weights: []const []u8 = filtered_weights.items;
 
     if (weights.len == 0) {
         if (opts.recipe_weight_candidates.len > 0) {
@@ -3509,14 +3898,24 @@ pub fn resolveProjectModel(
             }
         }
 
-        const declared = qpl.listOptionalWeights(allocator, io, opts.project_dir, opts.engine_package_dir, opts.endpoint) catch |err| switch (err) {
+        const declared_raw = qpl.listOptionalWeights(allocator, io, opts.project_dir, opts.engine_package_dir, opts.endpoint) catch |err| switch (err) {
             error.StoreMissing => try allocator.alloc(qpl.OptionalWeight, 0),
             else => {
                 setDiag(diag, "failed to inspect declared optional weights ({s}): {f}", .{ @errorName(err), qpl.errorHintFor(err, opts.scope) });
                 return err;
             },
         };
-        defer qpl.freeOptionalWeights(allocator, declared);
+        defer qpl.freeOptionalWeights(allocator, declared_raw);
+
+        var filtered_declared: std.ArrayListUnmanaged(qpl.OptionalWeight) = .empty;
+        defer filtered_declared.deinit(allocator);
+        for (declared_raw) |w| {
+            if (opts.recipe_tokenizer) |tok_name| {
+                if (std.mem.eql(u8, w.name, tok_name)) continue;
+            }
+            try filtered_declared.append(allocator, w);
+        }
+        const declared = filtered_declared.items;
 
         if (declared.len > 0) {
             var list_buf: [1024]u8 = undefined;
@@ -3621,4 +4020,92 @@ pub fn resolveProjectModel(
         .package_name = name_copy,
         .from_qpk = true,
     };
+}
+
+test "error-path: resolveProjectModel" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj");
+    try tmp.dir.createDirPath(io, "local_weights");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/quickpack.yaml",
+        .data =
+        \\package:
+        \\  name: ep-tok
+        \\  version: 0.1.0
+        \\weights:
+        \\  w-pack:
+        \\    source: hf://org/w-pack@1111111111111111111111111111111111111111
+        \\    optional: true
+        \\    endpoints: [cuda]
+        \\    size: 20 GiB
+        \\  tok-pack:
+        \\    source: hf://org/tok-pack@2222222222222222222222222222222222222222
+        \\    optional: true
+        \\    size: 12 MiB
+        \\
+        ,
+    });
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_abs);
+    const proj_dir = try std.fs.path.join(gpa, &.{ root_abs, "proj" });
+    defer gpa.free(proj_dir);
+    const local_dir = try std.fs.path.join(gpa, &.{ root_abs, "local_weights" });
+    defer gpa.free(local_dir);
+    const tok_dir_path = try std.fs.path.join(gpa, &.{ proj_dir, ".quickpack/weights/tok-pack" });
+    defer gpa.free(tok_dir_path);
+
+    const Installer = struct {
+        var target_dir: []const u8 = "";
+        fn install(_: Allocator, io_in: std.Io, _: qpl.Scope, _: []const u8, _: []const u8, _: ?[]const u8) anyerror!void {
+            try std.Io.Dir.cwd().createDirPath(io_in, target_dir);
+        }
+    };
+    Installer.target_dir = tok_dir_path;
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, pdir: []const u8, ldir: []const u8, tdir: []const u8) !void {
+            defer std.Io.Dir.cwd().deleteTree(std.testing.io, tdir) catch {};
+            var diag: Diagnostic = .{};
+            // 1. Off-TTY combined weight + tokenizer refusal path.
+            if (resolveProjectModel(a, std.testing.io, .{
+                .scope = .project,
+                .project_dir = pdir,
+                .recipe_weight = "w-pack",
+                .recipe_tokenizer = "tok-pack",
+                .recipe_label = "cuda/sm120",
+                .endpoint = "cuda",
+                .picker = null,
+            }, &diag)) |res_val| {
+                var res = res_val;
+                res.deinit(a);
+                return error.TestUnexpectedResult;
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.ModelPackMissing => {},
+                else => return err,
+            }
+
+            // 2. TTY tokenizer-only install path via attachRecipeTokenizer + installAndResolvePack.
+            var r = std.Io.Reader.fixed("y\n");
+            var out_buf: [2048]u8 = undefined;
+            var w = std.Io.Writer.fixed(&out_buf);
+            var res = try resolveProjectModel(a, std.testing.io, .{
+                .scope = .project,
+                .project_dir = pdir,
+                .model_arg = ldir,
+                .recipe_tokenizer = "tok-pack",
+                .recipe_label = "cuda/sm120",
+                .picker = .{ .reader = &r, .writer = &w, .is_tty = true },
+                .install_weight_fn = Installer.install,
+            }, &diag);
+            defer res.deinit(a);
+            try std.testing.expectEqualStrings("tok-pack", res.tokenizer_package_name.?);
+        }
+    }.body, .{ proj_dir, local_dir, tok_dir_path });
+    try std.testing.expect(runs >= 2);
 }
