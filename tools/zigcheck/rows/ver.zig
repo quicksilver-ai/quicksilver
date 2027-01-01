@@ -133,6 +133,7 @@ pub const rows = [_]Row{
                     .{ .exact = "RECIPE_SCHEMA_VERSION" }, // packages/quickdevice/src/recipes.zig
                     .{ .exact = "ADAPTER_SCHEMA_VERSION" }, // packages/quickpack/src/adapter.zig
                     .{ .exact = "LOCK_MAX_VERSION" }, // packages/quickpack/src/manifest.zig
+                    .{ .exact = "QPK_MIN_VERSION" }, // packages/quickserve/src/recipes.zig: the oldest qpk that qsrv runs, not a version of qsrv
                 },
             },
         },
