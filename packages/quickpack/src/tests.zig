@@ -16514,3 +16514,51 @@ test "a copy of a dependency has every field, also those that qpk sets (#2090)" 
     }
     try std.testing.expectEqual(std.enums.values(manifest.DepField).len, set.count());
 }
+
+test "manifest.parseHumanSizeBytes and OptionalWeight.size_bytes parse integer and human sizes" {
+    const lookup = @import("lookup.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    try std.testing.expectEqual(@as(?u64, 24 * 1024 * 1024 * 1024), manifest.parseHumanSizeBytes("24 GiB"));
+    try std.testing.expectEqual(@as(?u64, 36_800_000_000), manifest.parseHumanSizeBytes("36.8 GB"));
+    try std.testing.expectEqual(@as(?u64, 512 * 1024 * 1024), manifest.parseHumanSizeBytes("512 MiB"));
+    try std.testing.expectEqual(@as(?u64, 100), manifest.parseHumanSizeBytes("100 B"));
+    try std.testing.expectEqual(@as(?u64, null), manifest.parseHumanSizeBytes("0 GiB"));
+    try std.testing.expectEqual(@as(?u64, null), manifest.parseHumanSizeBytes("unknown"));
+    try std.testing.expectEqual(@as(?u64, null), manifest.parseHumanSizeBytes("12 XB"));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/.quickpack");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/quickpack.yaml",
+        .data =
+        \\package:
+        \\  name: demo
+        \\  version: 0.1.0
+        \\weights:
+        \\  exact-bytes:
+        \\    source: hf://org/exact@1111111111111111111111111111111111111111
+        \\    optional: true
+        \\    size: 36758151414
+        \\  human-str:
+        \\    source: hf://org/human@2222222222222222222222222222222222222222
+        \\    optional: true
+        \\    size: 24 GiB
+        \\  unsized:
+        \\    source: hf://org/unsized@3333333333333333333333333333333333333333
+        \\    optional: true
+        \\
+        ,
+    });
+    const proj_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/proj", .{&tmp.sub_path});
+    defer a.free(proj_dir);
+
+    const weights = try lookup.listOptionalWeights(a, io, proj_dir, null, null);
+    defer lookup.freeOptionalWeights(a, weights);
+    try std.testing.expectEqual(@as(usize, 3), weights.len);
+    try std.testing.expectEqual(@as(?u64, 36758151414), weights[0].size_bytes);
+    try std.testing.expectEqual(@as(?u64, 24 * 1024 * 1024 * 1024), weights[1].size_bytes);
+    try std.testing.expectEqual(@as(?u64, null), weights[2].size_bytes);
+}

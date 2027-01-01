@@ -3449,6 +3449,255 @@ test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts
     }
 }
 
+test "serve.weight list and quickplan memory-fit offer (#482): picks first fitting candidate, refuses when none fits, and skips prompt once installed" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Parse validation: empty list, duplicate name, and invalid name fail closed.
+    for ([_][]const u8{
+        "serve:\n  weight: []\n",
+        "serve:\n  weight: [pack-a, pack-a]\n",
+        "serve:\n  weight: [pack-a, ../escape]\n",
+        "serve:\n  weight: 123\n",
+    }) |bad_yaml| {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.InvalidServeValue, qs.recipes.parseServeBlock(gpa, bad_yaml, "recipes/metal/bad.yaml", &diag));
+    }
+
+    // 2. Valid list parses in order; child scalar overrides parent list and vice versa in resolveServeConfig.
+    {
+        var ov = try qs.recipes.parseServeBlock(gpa,
+            \\serve:
+            \\  weight:
+            \\    - Qwen4-35B-A3B-HINT8-E4-P4
+            \\    - Qwen4-35B-A3B-HINT6-E4-P4
+            \\    - Qwen4-35B-A3B-HINT5-E3-P4
+            \\    - Qwen4-35B-A3B-HINT4-E2-P4
+            \\
+        , "recipes/metal/apple10.yaml", null);
+        defer ov.deinit(gpa);
+        try std.testing.expectEqual(@as(?[]u8, null), ov.weight);
+        try std.testing.expectEqual(@as(usize, 4), ov.weight_candidates.len);
+        try std.testing.expectEqualStrings("Qwen4-35B-A3B-HINT8-E4-P4", ov.weight_candidates[0]);
+        try std.testing.expectEqualStrings("Qwen4-35B-A3B-HINT4-E2-P4", ov.weight_candidates[3]);
+    }
+
+    // 3. End-to-end quickplan memory-fit selection with declared pack+table+draft sizes.
+    const FakeInstaller = struct {
+        var call_count: usize = 0;
+        var last_weight_buf: [128]u8 = undefined;
+        var last_weight_len: usize = 0;
+
+        fn reset() void {
+            call_count = 0;
+            last_weight_len = 0;
+        }
+
+        fn install(alloc: std.mem.Allocator, io_in: std.Io, project_dir: []const u8, weight_name: []const u8, _: ?[]const u8) anyerror!void {
+            call_count += 1;
+            @memcpy(last_weight_buf[0..weight_name.len], weight_name);
+            last_weight_len = weight_name.len;
+            const dir_path = try std.fmt.allocPrint(alloc, "{s}/.quickpack/weights/{s}", .{ project_dir, weight_name });
+            defer alloc.free(dir_path);
+            try std.Io.Dir.cwd().createDirPath(io_in, dir_path);
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/.quickpack/models/qwen4");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/quickpack.yaml",
+        .data = "package:\n  name: app\n  version: 0.1.0\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/.quickpack/models/qwen4/quickpack.yaml",
+        .data =
+        \\package:
+        \\  name: qwen4
+        \\  kind: model
+        \\  version: 0.1.2
+        \\weights:
+        \\  Qwen4-35B-A3B-HINT8-E6-P4:
+        \\    source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT8-E6-P4@079217480b682c3eca2f890efc8b9d639494fba8
+        \\    optional: true
+        \\    endpoints: [metal]
+        \\    size: 44811104091
+        \\  Qwen4-35B-A3B-HINT8-E4-P4:
+        \\    source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4@afca1cd1b0638bc652f1fed06256f9a12c2b0061
+        \\    optional: true
+        \\    endpoints: [metal]
+        \\    size: 36758151414
+        \\  Qwen4-35B-A3B-HINT6-E4-P4:
+        \\    source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT6-E4-P4@bbc9e82c670b70e37d3c521369e1ef21ea2dcebb
+        \\    optional: true
+        \\    endpoints: [metal]
+        \\    size: 36329371422
+        \\  Qwen4-35B-A3B-HINT5-E3-P4:
+        \\    source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT5-E3-P4@2da0eee26887e1beee001b9bd0890d2572dd51a3
+        \\    optional: true
+        \\    endpoints: [metal]
+        \\    size: 32016773987
+        \\  Qwen4-35B-A3B-HINT4-E2-P4:
+        \\    source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT4-E2-P4@d68926072ff1f4d31e46d73707b72d0e779e8249
+        \\    optional: true
+        \\    endpoints: [metal]
+        \\    size: 28207534117
+        \\
+        ,
+    });
+    const proj_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/proj", .{&tmp.sub_path});
+    defer gpa.free(proj_dir);
+    const eng_dir = try std.fmt.allocPrint(gpa, "{s}/.quickpack/models/qwen4", .{proj_dir});
+    defer gpa.free(eng_dir);
+
+    const cands = [_][]const u8{
+        "Qwen4-35B-A3B-HINT8-E4-P4",
+        "Qwen4-35B-A3B-HINT6-E4-P4",
+        "Qwen4-35B-A3B-HINT5-E3-P4",
+        "Qwen4-35B-A3B-HINT4-E2-P4",
+    };
+    const gib: u64 = 1024 * 1024 * 1024;
+
+    // 48 GiB Mac (effectiveAllocCeiling = 42 GiB): offers HINT8-E4-P4 (never E6 even though E6 fits).
+    // Off TTY prints the single concrete command without asking.
+    FakeInstaller.reset();
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .user,
+            .project_dir = proj_dir,
+            .recipe_weight_candidates = &cands,
+            .memory_budget_bytes = 42 * gib,
+            .recipe_label = "metal/apple10",
+            .engine_package_dir = eng_dir,
+            .endpoint = "metal",
+            .picker = null,
+            .install_weight_fn = FakeInstaller.install,
+        }, &diag));
+        try std.testing.expectEqual(@as(usize, 0), FakeInstaller.call_count);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qpk install -g --weight Qwen4-35B-A3B-HINT8-E4-P4") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "34.2 GiB") != null);
+    }
+
+    // 36 GiB Mac (effectiveAllocCeiling = 31.5 GiB): skips E4 & H6-E4, offers HINT5-E3-P4.
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .user,
+            .project_dir = proj_dir,
+            .recipe_weight_candidates = &cands,
+            .memory_budget_bytes = 31 * gib + 512 * 1024 * 1024,
+            .recipe_label = "metal/apple10",
+            .engine_package_dir = eng_dir,
+            .endpoint = "metal",
+            .picker = null,
+            .install_weight_fn = FakeInstaller.install,
+        }, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qpk install -g --weight Qwen4-35B-A3B-HINT5-E3-P4") != null);
+    }
+
+    // 32 GiB Mac (effectiveAllocCeiling = 28 GiB): offers HINT4-E2-P4.
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .user,
+            .project_dir = proj_dir,
+            .recipe_weight_candidates = &cands,
+            .memory_budget_bytes = 28 * gib,
+            .recipe_label = "metal/apple10",
+            .engine_package_dir = eng_dir,
+            .endpoint = "metal",
+            .picker = null,
+            .install_weight_fn = FakeInstaller.install,
+        }, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qpk install -g --weight Qwen4-35B-A3B-HINT4-E2-P4") != null);
+    }
+
+    // 24 GiB Mac (effectiveAllocCeiling = 20 GiB): none fits; refuses via quickplan.overBudget naming smallest pack.
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .user,
+            .project_dir = proj_dir,
+            .recipe_weight_candidates = &cands,
+            .memory_budget_bytes = 20 * gib,
+            .memory_budget_hint = "This is the most that this machine can give a model.",
+            .recipe_label = "metal/apple10",
+            .engine_package_dir = eng_dir,
+            .endpoint = "metal",
+            .picker = null,
+            .install_weight_fn = FakeInstaller.install,
+        }, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "Qwen4-35B-A3B-HINT4-E2-P4") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "20.00 GiB") != null);
+    }
+
+    // Interactive TTY accepts HINT8-E4-P4 on a 64 GiB Mac, installs it, and a second start opens it with zero prompts.
+    FakeInstaller.reset();
+    {
+        var r = std.Io.Reader.fixed("y\n");
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .user,
+            .project_dir = proj_dir,
+            .recipe_weight_candidates = &cands,
+            .memory_budget_bytes = 56 * gib,
+            .recipe_label = "metal/apple10",
+            .engine_package_dir = eng_dir,
+            .endpoint = "metal",
+            .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
+            .install_weight_fn = FakeInstaller.install,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), FakeInstaller.call_count);
+        try std.testing.expectEqualStrings("Qwen4-35B-A3B-HINT8-E4-P4", res.package_name.?);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "34.2 GiB") != null);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "[y/N]") != null);
+    }
+    // Second start downloads nothing and asks nothing.
+    FakeInstaller.reset();
+    {
+        var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .user,
+            .project_dir = proj_dir,
+            .recipe_weight_candidates = &cands,
+            .memory_budget_bytes = 56 * gib,
+            .recipe_label = "metal/apple10",
+            .engine_package_dir = eng_dir,
+            .endpoint = "metal",
+            .picker = null,
+            .install_weight_fn = FakeInstaller.install,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), FakeInstaller.call_count);
+        try std.testing.expectEqualStrings("Qwen4-35B-A3B-HINT8-E4-P4", res.package_name.?);
+    }
+
+    // If a user installed HINT8-E6-P4 by name (outside the offer list), bare qsrv opens it without prompting for E4.
+    try tmp.dir.createDirPath(io, "proj_e6/.quickpack/weights/Qwen4-35B-A3B-HINT8-E6-P4");
+    const proj_e6 = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/proj_e6", .{&tmp.sub_path});
+    defer gpa.free(proj_e6);
+    FakeInstaller.reset();
+    {
+        var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .scope = .user,
+            .project_dir = proj_e6,
+            .recipe_weight_candidates = &cands,
+            .memory_budget_bytes = 480 * gib,
+            .recipe_label = "metal/apple10",
+            .engine_package_dir = eng_dir,
+            .endpoint = "metal",
+            .picker = null,
+            .install_weight_fn = FakeInstaller.install,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), FakeInstaller.call_count);
+        try std.testing.expectEqualStrings("Qwen4-35B-A3B-HINT8-E6-P4", res.package_name.?);
+    }
+}
+
 test "resolveProjectBackend: require_built_engine=false allows recipe show before qpk build" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

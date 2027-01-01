@@ -19,6 +19,7 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
 const qe = @import("quickengine");
+const quickplan = qe.quickplan;
 const qd = @import("quickdevice");
 const qpl = @import("quickpack_lookup");
 const qterm = @import("quickterm");
@@ -81,14 +82,21 @@ pub const ServeOverlay = struct {
     context: ?u32 = null,
     max_concurrent: ?u32 = null,
     memory_budget_mb: ?u64 = null,
-    /// Optional weight package name bound to this serving recipe (`serve.weight`, #1456).
+    /// Optional single required weight package name bound to this serving recipe (`serve.weight`, #1456).
     weight: ?[]u8 = null,
+    /// Optional ordered list of candidate weight package names (`serve.weight: [...]`), offered by
+    /// `quickplan` memory fit when no weight pack is installed yet.
+    weight_candidates: [][]u8 = &.{},
     /// Canonical JSON object string for `Open.options_json` (null if unset by this overlay).
     engine_options_json: ?[]u8 = null,
     defaults: PartialSamplingDefaults = .{},
 
     pub fn deinit(self: *ServeOverlay, allocator: Allocator) void {
         if (self.weight) |w| allocator.free(w);
+        if (self.weight_candidates.len > 0) {
+            for (self.weight_candidates) |w| allocator.free(w);
+            allocator.free(self.weight_candidates);
+        }
         if (self.engine_options_json) |s| allocator.free(s);
         self.* = .{};
     }
@@ -164,8 +172,11 @@ pub const ResolvedServe = struct {
     memory_budget_source: []u8,
     /// Non-null when the requested budget exceeded the device `alloc_ceiling` and was narrowed.
     memory_budget_clamped_from_mb: ?u64 = null,
-    /// Optional weight package name selected by the matched recipe chain (`serve.weight`, #1456).
+    /// Optional single required weight package name selected by the matched recipe chain (`serve.weight`, #1456).
     weight: ?[]u8 = null,
+    /// Optional ordered list of candidate weight package names (`serve.weight: [...]`), mutually exclusive
+    /// with `weight`. Offered in order by `quickplan` memory fit when no model weight is installed yet.
+    weight_candidates: [][]u8 = &.{},
     /// Passed to `Open.options_json`. `Open.settings_json` stays empty (#827).
     options_json: []u8,
     sampling_defaults: qe.Sampling = .{},
@@ -189,6 +200,10 @@ pub const ResolvedServe = struct {
         allocator.free(self.traces);
         allocator.free(self.memory_budget_source);
         if (self.weight) |w| allocator.free(w);
+        if (self.weight_candidates.len > 0) {
+            for (self.weight_candidates) |w| allocator.free(w);
+            allocator.free(self.weight_candidates);
+        }
         allocator.free(self.options_json);
         self.* = undefined;
     }
@@ -567,15 +582,53 @@ pub fn parseServeBlock(
 
     if (serve_map.get("weight")) |n| {
         if (!n.isNull()) {
-            const w = n.asString("weight", &ydiag) catch {
-                if (diag) |d| d.set("serve.weight must be a string package name", .{});
-                return error.InvalidServeValue;
-            };
-            if (!isSafeWeightName(w)) {
-                if (diag) |d| d.set("serve.weight '{s}' is not a valid package name", .{w});
-                return error.InvalidServeValue;
+            switch (n.*) {
+                .scalar => {
+                    const w = n.asString("weight", &ydiag) catch {
+                        if (diag) |d| d.set("serve.weight must be a string package name or a non-empty list of package names", .{});
+                        return error.InvalidServeValue;
+                    };
+                    if (!isSafeWeightName(w)) {
+                        if (diag) |d| d.set("serve.weight '{s}' is not a valid package name", .{w});
+                        return error.InvalidServeValue;
+                    }
+                    out.weight = try allocator.dupe(u8, w);
+                },
+                .list => |l| {
+                    const items = l.items.items;
+                    if (items.len == 0) {
+                        if (diag) |d| d.set("serve.weight list must not be empty", .{});
+                        return error.InvalidServeValue;
+                    }
+                    var list: std.ArrayListUnmanaged([]u8) = .empty;
+                    errdefer {
+                        for (list.items) |w| allocator.free(w);
+                        list.deinit(allocator);
+                    }
+                    for (items) |item| {
+                        const w = item.asString("weight", &ydiag) catch {
+                            if (diag) |d| d.set("serve.weight list entries must be string package names", .{});
+                            return error.InvalidServeValue;
+                        };
+                        if (!isSafeWeightName(w)) {
+                            if (diag) |d| d.set("serve.weight '{s}' is not a valid package name", .{w});
+                            return error.InvalidServeValue;
+                        }
+                        for (list.items) |prev| {
+                            if (std.mem.eql(u8, prev, w)) {
+                                if (diag) |d| d.set("duplicate package name '{s}' in serve.weight", .{w});
+                                return error.InvalidServeValue;
+                            }
+                        }
+                        try list.append(allocator, try allocator.dupe(u8, w));
+                    }
+                    out.weight_candidates = try list.toOwnedSlice(allocator);
+                },
+                else => {
+                    if (diag) |d| d.set("serve.weight must be a string package name or a non-empty list of package names", .{});
+                    return error.InvalidServeValue;
+                },
             }
-            out.weight = try allocator.dupe(u8, w);
         }
     }
 
@@ -774,7 +827,11 @@ fn effectiveChainWeight(aa: Allocator, set: *const qd.RecipeSet, chain: []const 
     for (chain) |idx| {
         const r = set.recipes[idx];
         const ov = parseServeBlock(aa, r.payload_raw, r.path, null) catch continue;
-        if (ov.weight) |w| weight = w;
+        if (ov.weight) |w| {
+            weight = w;
+        } else if (ov.weight_candidates.len > 0) {
+            weight = ov.weight_candidates[0];
+        }
     }
     return weight;
 }
@@ -1051,6 +1108,11 @@ pub fn resolveServeConfig(
     var mb_clamped_from: ?u64 = null;
     var weight_val: ?[]u8 = null;
     errdefer if (weight_val) |w| allocator.free(w);
+    var weight_candidates: [][]u8 = &.{};
+    errdefer if (weight_candidates.len > 0) {
+        for (weight_candidates) |w| allocator.free(w);
+        allocator.free(weight_candidates);
+    };
     var weight_src: []const u8 = "default";
     var opt_json: []u8 = try allocator.alloc(u8, 0);
     errdefer allocator.free(opt_json);
@@ -1182,7 +1244,33 @@ pub fn resolveServeConfig(
         if (ov.weight) |w| {
             const next_w = try allocator.dupe(u8, w);
             if (weight_val) |prev_w| allocator.free(prev_w);
+            if (weight_candidates.len > 0) {
+                for (weight_candidates) |prev_c| allocator.free(prev_c);
+                allocator.free(weight_candidates);
+                weight_candidates = &.{};
+            }
             weight_val = next_w;
+            weight_src = r.name;
+        } else if (ov.weight_candidates.len > 0) {
+            var next_c = try allocator.alloc([]u8, ov.weight_candidates.len);
+            var duped: usize = 0;
+            errdefer {
+                for (next_c[0..duped]) |s| allocator.free(s);
+                allocator.free(next_c);
+            }
+            for (ov.weight_candidates, 0..) |c, ci| {
+                next_c[ci] = try allocator.dupe(u8, c);
+                duped += 1;
+            }
+            if (weight_val) |prev_w| {
+                allocator.free(prev_w);
+                weight_val = null;
+            }
+            if (weight_candidates.len > 0) {
+                for (weight_candidates) |prev_c| allocator.free(prev_c);
+                allocator.free(weight_candidates);
+            }
+            weight_candidates = next_c;
             weight_src = r.name;
         }
         if (ov.engine_options_json) |eo| {
@@ -1358,6 +1446,15 @@ pub fn resolveServeConfig(
             .effective_value = try allocator.dupe(u8, w),
             .source = try allocator.dupe(u8, weight_src),
         });
+    } else if (weight_candidates.len > 0) {
+        const joined = try std.mem.join(allocator, ", ", weight_candidates);
+        errdefer allocator.free(joined);
+        try traces.append(allocator, .{
+            .key = try allocator.dupe(u8, "weight"),
+            .default_value = try allocator.dupe(u8, "(unset)"),
+            .effective_value = joined,
+            .source = try allocator.dupe(u8, weight_src),
+        });
     }
     if (opt_key_traces.count() == 0) {
         try traces.append(allocator, .{
@@ -1475,6 +1572,7 @@ pub fn resolveServeConfig(
         .memory_budget_source = try allocator.dupe(u8, mb_src),
         .memory_budget_clamped_from_mb = mb_clamped_from,
         .weight = weight_val,
+        .weight_candidates = weight_candidates,
         .options_json = opt_json,
         .sampling_defaults = sd,
     };
@@ -2263,8 +2361,16 @@ pub fn buildQpkInstallWeightArgv(
 pub const ResolveProjectModelOptions = struct {
     project_dir: []const u8 = ".",
     model_arg: ?[]const u8 = null,
-    /// Optional weight package name bound by the matched serving recipe (`serve.weight`, #1456).
+    /// Optional single required weight package name bound by the matched serving recipe (`serve.weight`, #1456).
     recipe_weight: ?[]const u8 = null,
+    /// Optional ordered list of candidate weight package names (`serve.weight: [...]`), offered by
+    /// `quickplan` memory fit when no weight pack is installed yet.
+    recipe_weight_candidates: []const []const u8 = &.{},
+    /// Active memory budget in bytes (`ResolvedServe.memoryBudgetBytes()`, 0 = unbounded), checked
+    /// exclusively via `quickplan` (`MemoryPlan` + `fits` / `overBudget`).
+    memory_budget_bytes: u64 = 0,
+    /// Optional budget-source hint (`ResolvedServe.memoryBudgetHint()`) appended when no candidate fits.
+    memory_budget_hint: []const u8 = "",
     /// Optional matched recipe chain label for prompts/diagnostics (e.g. `"metal/apple10@hint8"`).
     recipe_label: ?[]const u8 = null,
     /// Optional owning engine package directory (e.g. `.quickpack/models/qwen4`) for optional-weight lookup.
@@ -2305,6 +2411,16 @@ fn confirmYesNo(reader: *std.Io.Reader, writer: *std.Io.Writer, prompt: []const 
 fn formatWeightMeta(buf: []u8, w: *const qpl.OptionalWeight) []const u8 {
     const sz = w.size orelse "size unknown";
     return std.fmt.bufPrint(buf, "{s}, {s}", .{ sz, w.source }) catch sz;
+}
+
+/// Plans the GPU memory bytes of a declared weight pack (pack + table + draft model) through
+/// `quickplan.MemoryPlan` so weight offers use the single memory planner and rounding rule.
+fn weightPlannedBytes(size_bytes: u64) ?u64 {
+    const plan_page_bytes: u64 = 16 * 1024;
+    var plan = quickplan.MemoryPlan.init(plan_page_bytes, true) catch return null;
+    const weights_part = plan.addPart("weights", .gpu) catch return null;
+    plan.add(weights_part, size_bytes) catch return null;
+    return plan.loadBytes();
 }
 
 fn formatOptionalWeightList(buf: []u8, weights: []const qpl.OptionalWeight) []const u8 {
@@ -3187,6 +3303,71 @@ pub fn resolveProjectModel(
     const weights: []const []u8 = if (weights_opt) |ws| ws else &.{};
 
     if (weights.len == 0) {
+        if (opts.recipe_weight_candidates.len > 0) {
+            const budget = quickplan.budgetFromOpen(opts.memory_budget_bytes);
+            var ctx_buf: [160]u8 = undefined;
+            const ctx_prefix = if (opts.recipe_label) |rl|
+                (std.fmt.bufPrint(&ctx_buf, "recipe '{s}' offers ", .{rl}) catch "recipe offers ")
+            else
+                "recipe offers ";
+
+            var any_declared = false;
+            var smallest_name: ?[]u8 = null;
+            defer if (smallest_name) |n| allocator.free(n);
+            var smallest_bytes: u64 = std.math.maxInt(u64);
+
+            for (opts.recipe_weight_candidates) |cand_name| {
+                const decl_opt = qpl.findDeclaredWeight(allocator, io, opts.project_dir, opts.engine_package_dir, cand_name, opts.endpoint) catch |ferr| switch (ferr) {
+                    error.StoreMissing => null,
+                    else => {
+                        setDiag(diag, "failed to inspect declared weights for '{s}' ({s}): {f}", .{
+                            cand_name,
+                            @errorName(ferr),
+                            qpl.errorHintFor(ferr, opts.scope),
+                        });
+                        return ferr;
+                    },
+                };
+                if (decl_opt) |decl_val| {
+                    var decl = decl_val;
+                    defer decl.deinit(allocator);
+                    if (!decl.matches_endpoint) continue;
+                    any_declared = true;
+
+                    const fits_budget = if (decl.size_bytes) |sz| blk_fit: {
+                        const planned = weightPlannedBytes(sz) orelse break :blk_fit false;
+                        if (quickplan.fits(planned, budget)) break :blk_fit true;
+                        if (planned < smallest_bytes) {
+                            const dup_n = try allocator.dupe(u8, decl.name);
+                            if (smallest_name) |old| allocator.free(old);
+                            smallest_name = dup_n;
+                            smallest_bytes = planned;
+                        }
+                        break :blk_fit false;
+                    } else (budget == null);
+
+                    if (fits_budget) {
+                        return promptAndInstallDeclaredWeight(allocator, io, opts, &decl, ctx_prefix, diag);
+                    }
+                }
+            }
+
+            if (any_declared) {
+                if (budget) |b| {
+                    if (smallest_name) |sname| {
+                        var qmsg: quickplan.MessageBuffer = undefined;
+                        const over = quickplan.overBudget(.before_open, smallest_bytes, b, &qmsg) orelse "model does not fit the memory budget";
+                        if (opts.memory_budget_hint.len > 0) {
+                            setDiag(diag, "no weight pack offered by this recipe fits (smallest is '{s}': {s}). {s}", .{ sname, over, opts.memory_budget_hint });
+                        } else {
+                            setDiag(diag, "no weight pack offered by this recipe fits (smallest is '{s}': {s})", .{ sname, over });
+                        }
+                        return error.ModelPackMissing;
+                    }
+                }
+            }
+        }
+
         const declared = qpl.listOptionalWeights(allocator, io, opts.project_dir, opts.engine_package_dir, opts.endpoint) catch |err| switch (err) {
             error.StoreMissing => try allocator.alloc(qpl.OptionalWeight, 0),
             else => {
@@ -3245,6 +3426,20 @@ pub fn resolveProjectModel(
     }
 
     const chosen: []const u8 = if (weights.len == 1) weights[0] else blk: {
+        if (opts.recipe_weight_candidates.len > 0) {
+            var matched_cand: ?[]const u8 = null;
+            var match_count: usize = 0;
+            for (opts.recipe_weight_candidates) |cand| {
+                for (weights) |inst| {
+                    if (std.mem.eql(u8, inst, cand)) {
+                        matched_cand = inst;
+                        match_count += 1;
+                        break;
+                    }
+                }
+            }
+            if (match_count == 1) break :blk matched_cand.?;
+        }
         var list_buf: [256]u8 = undefined;
         const found_list = formatPackageList(&list_buf, weights);
         const pk = opts.picker orelse {

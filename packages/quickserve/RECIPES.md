@@ -94,7 +94,7 @@ To see all values and features of your computer, [build `quickdevice`](../quickd
 | `context` | The context length, in tokens. An engine with its own context length ignores this value. `qsrv` prints the length in use when it starts. |
 | `max_concurrent` | How many requests run at the same time. |
 | `memory_budget_mb` | The memory limit, in MiB. If the limit of the device is known, `qsrv` lowers a higher value to it. |
-| `weight` | The name of an installed weight pack. `qsrv` loads it if you do not pass `--model`. |
+| `weight` | The name of a required weight pack, or an ordered list of candidate weight packs. `qsrv` loads the pack if you do not pass `--model`. With a list and no installed pack, `qsrv` offers the first pack whose declared size fits the memory budget in `quickplan`. |
 | `engine_options` | Options of the engine itself. `qsrv recipe help` lists them. |
 | `defaults` | Sampling values for requests that do not send their own: `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty` and `repetition_penalty`. With a `temperature` below 0.01, `qsrv`'s own sampler always takes the most likely token. |
 
