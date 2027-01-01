@@ -1776,6 +1776,8 @@ var test_driver_installed: bool = false;
 const FakeDriver = struct {
     var gate: std.atomic.Value(bool) = .init(true);
     var sync_status: c_int = 0;
+    var stream_sync_status: c_int = 0;
+    var push_status_after_launch: c_int = 0;
     var launch_status: c_int = 0;
     var launches: u32 = 0;
     var launches_ex: u32 = 0;
@@ -2041,6 +2043,8 @@ const FakeDriver = struct {
         event_query_status = 0;
         gate.store(true,.release);
         sync_status = 0;
+        stream_sync_status = 0;
+        push_status_after_launch = 0;
         launch_status = 0;
         launches = 0;
         launches_ex = 0;
@@ -2067,7 +2071,7 @@ const FakeDriver = struct {
         fake_sm_count = 170;
         contexts_released.store(0,.release);
     }
-    fn push(_: H) callconv(.c) c_int { return 0; }
+    fn push(_: H) callconv(.c) c_int { return if (launches != 0) push_status_after_launch else 0; }
     fn errorName(code: c_int,out: *?[*:0]const u8) callconv(.c) c_int {
         if (code != 700) return 1;
         out.* = "CUDA_ERROR_ILLEGAL_ADDRESS";
@@ -2090,7 +2094,7 @@ const FakeDriver = struct {
     }
     fn syncStream(st: H) callconv(.c) c_int {
         stream_syncs += 1;
-        return if (as(FakeStream, st).lockStaysHeld()) lock_rule_broken else 0;
+        return if (as(FakeStream, st).lockStaysHeld()) lock_rule_broken else stream_sync_status;
     }
     fn memGetInfoFake(free_out: *usize, total_out: *usize) callconv(.c) c_int {
         free_out.* = mem_free_bytes;
@@ -2373,12 +2377,59 @@ test "cuda: a failed launch refuses the commit, never runs the handler and drain
     try FakeDriver.stageLaunch(as(Command,c));
     try addCompletedHandler(c,HandlerLog.cb,&log);
     try std.testing.expectError(error.CommandBufferCommitFailed,commit(c));
+    // The error says that nothing runs any more, so the wait comes before it.
+    try std.testing.expectEqual(@as(u32,1),FakeDriver.stream_syncs);
     cmdRelease(c);
     try std.testing.expectEqual(@as(u32,1),FakeDriver.stream_syncs);
     try std.testing.expectEqual(@as(u32,0),log.calls.load(.acquire));
     streamRelease(s);
     deviceRelease(d);
     try FakeDriver.expectAllFreed();
+}
+
+test "cuda: a commit that fails part way without proof from the GPU ends as not terminal and keeps its buffers" {
+    for ([_]enum { sync, push }{ .sync, .push }) |refused| {
+        const d = try FakeDriver.device();
+        const s = try streamCreate(d);
+        const ev = try eventCreate(d);
+        const b = (try bufferAlloc(d,64,.device_local)).raw;
+        var log: HandlerLog = .{};
+        FakeDriver.fail_launch_on_call = 2;
+        switch (refused) {
+            .sync => FakeDriver.stream_sync_status = 700,
+            .push => FakeDriver.push_status_after_launch = 700,
+        }
+        const c = try cmdBegin(s,false);
+        setBuffer(c,b,0,0);
+        try FakeDriver.stageLaunch(as(Command,c));
+        try FakeDriver.stageLaunch(as(Command,c));
+        try signalEvent(c,ev,3);
+        try addCompletedHandler(c,HandlerLog.cb,&log);
+        try commit(c);
+        try std.testing.expectEqual(@as(u32,2),FakeDriver.launches);
+        try std.testing.expectError(error.CommandBufferExecutionFailed,wait(c,0));
+        try std.testing.expect(std.mem.indexOf(u8,api.lastError(),"CUDA_ERROR_ILLEGAL_ADDRESS (700)") != null);
+        try std.testing.expectEqual(@as(u32,1),log.calls.load(.acquire));
+        try std.testing.expectEqual(hal.CMD_STATUS_NOT_TERMINAL,log.status);
+        try std.testing.expectEqual(@as(u64,0),eventValue(ev));
+        const later = try cmdBegin(s,false);
+        try std.testing.expectError(error.UnsupportedOperation,waitEvent(later,ev,3));
+        cmdRelease(later);
+
+        FakeDriver.push_status_after_launch = 0;
+        bufferRelease(b);
+        eventRelease(ev);
+        streamRelease(s);
+        deviceRelease(d);
+        // The stream goes with the last reference to the command.
+        var n: u32 = 0;
+        while (FakeDriver.streams.load(.acquire) != 0) : (n += 1) {
+            if (n > 50_000_000) return error.TestUnexpectedResult;
+            std.Thread.yield() catch {};
+        }
+        try std.testing.expectEqual(@as(u32,0),FakeDriver.device_frees);
+        try std.testing.expectEqual(@as(u32,0),FakeDriver.contexts_released.load(.acquire));
+    }
 }
 
 test "cuda: a completion handler cannot wait or commit on its own stream, and has no rival" {
