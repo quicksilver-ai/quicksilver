@@ -1529,6 +1529,9 @@ test "createNewFile: one of several creators wins, and an existing name stays as
             self.winner.store(id, .release);
         }
     };
+    // The umask belongs to the whole process. The threads must not leave another one behind, and it counts
+    // for their files as for every other new file.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "before", .data = "" });
     for (0..100) |i| {
         var name_buf: [16]u8 = undefined;
         var round: Round = .{ .dir_fd = root_dir.fd, .name = try std.fmt.bufPrint(&name_buf, "new-{d}", .{i}) };
@@ -1541,6 +1544,13 @@ test "createNewFile: one of several creators wins, and an existing name stays as
         defer a.free(text);
         try std.testing.expectEqualSlices(u8, &.{@as(u8, @intCast(round.winner.load(.acquire)))}, text);
     }
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "after", .data = "" });
+    const look: fsopen.Policy = .{ .source = .project, .max_bytes = 0 };
+    const before = (try fsopen.statAnyOptional(a, root_dir.fd, "before", look)).?;
+    const after = (try fsopen.statAnyOptional(a, root_dir.fd, "after", look)).?;
+    try std.testing.expectEqual(before.mode, after.mode);
+    const made = (try fsopen.statAnyOptional(a, root_dir.fd, "new-0", look)).?;
+    try std.testing.expectEqual(before.mode, made.mode);
 
     // A link is an existing name too, also if it points nowhere.
     try fsopen.createSymlinkAtZ(root_dir.fd, "nowhere", "link");
