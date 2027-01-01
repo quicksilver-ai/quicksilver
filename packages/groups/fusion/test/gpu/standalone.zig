@@ -1450,16 +1450,15 @@ test "gpu: rdna_qwen4_aux (#389) DFlash2 MLX RoPE parity at small and large posi
     const eps: f32 = 1.0e-6;
     const log2_theta: f32 = @log2(ref.QSA_ROPE_THETA);
 
-    var prng = std.Random.DefaultPrng.init(0xdf20_0389_5153);
-    const rng = prng.random();
+    var rng = test_operands.Rng.init(0xdf20_0389_5153);
 
     var q_norm_bf: [D]u16 = undefined;
     var k_norm_bf: [D]u16 = undefined;
     var q_norm_f32: [D]f32 = undefined;
     var k_norm_f32: [D]f32 = undefined;
     for (0..D) |i| {
-        q_norm_bf[i] = ref.auxF32ToBf16Rne(0.25 + 1.75 * rng.float(f32));
-        k_norm_bf[i] = ref.auxF32ToBf16Rne(0.25 + 1.75 * rng.float(f32));
+        q_norm_bf[i] = ref.auxF32ToBf16Rne(0.25 + 1.75 * @abs(rng.nextUnitF32()));
+        k_norm_bf[i] = ref.auxF32ToBf16Rne(0.25 + 1.75 * @abs(rng.nextUnitF32()));
         q_norm_f32[i] = ref.auxBf16ToF32(q_norm_bf[i]);
         k_norm_f32[i] = ref.auxBf16ToF32(k_norm_bf[i]);
     }
@@ -1479,17 +1478,17 @@ test "gpu: rdna_qwen4_aux (#389) DFlash2 MLX RoPE parity at small and large posi
     for (0..B) |t| {
         for (0..HQ) |h| {
             for (0..D) |i| {
-                const bf = ref.auxF32ToBf16Rne(-4.0 + 8.0 * rng.float(f32));
+                const bf = ref.auxF32ToBf16Rne(4.0 * rng.nextUnitF32());
                 q_in_f32[(t * HQ + h) * D + i] = ref.auxBf16ToF32(bf);
                 q_mlx_in[(h * B + t) * D + i] = bf;
             }
         }
         for (0..HKV) |h| {
             for (0..D) |i| {
-                const bf = ref.auxF32ToBf16Rne(-4.0 + 8.0 * rng.float(f32));
+                const bf = ref.auxF32ToBf16Rne(4.0 * rng.nextUnitF32());
                 k_in_f32[(t * HKV + h) * D + i] = ref.auxBf16ToF32(bf);
                 k_mlx_in[(h * B + t) * D + i] = bf;
-                v_in_f32[(t * HKV + h) * D + i] = -1.0 + 2.0 * rng.float(f32);
+                v_in_f32[(t * HKV + h) * D + i] = rng.nextUnitF32();
             }
         }
     }
