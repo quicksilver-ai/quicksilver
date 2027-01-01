@@ -15,7 +15,7 @@ endpoints:
   - hip
 
 scripts:
-  test: zig build quickgroup-formats-test
+  test: zig build test
 
 dependencies:
   op_contract:

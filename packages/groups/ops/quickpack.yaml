@@ -12,7 +12,7 @@ endpoints:
   - metal
 
 scripts:
-  test: zig build quickgroup-ops-test
+  test: zig build test
 
 dependencies:
   mlx-stock-metal:

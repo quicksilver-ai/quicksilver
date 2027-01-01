@@ -12,7 +12,7 @@ endpoints:
   - metal
 
 scripts:
-  test: zig build quickgroup-nax-int8-test
+  test: zig build test
 
 dependencies:
   quickgroup-fusion:

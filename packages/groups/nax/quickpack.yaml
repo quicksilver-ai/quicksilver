@@ -12,7 +12,7 @@ endpoints:
   - metal
 
 scripts:
-  test: zig build quickgroup-nax-test
+  test: zig build test
 
 dependencies:
   op_contract:

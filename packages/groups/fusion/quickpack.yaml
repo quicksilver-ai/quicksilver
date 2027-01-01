@@ -15,9 +15,14 @@ endpoints:
   - hip
 
 scripts:
-  test: zig build quickgroup-fusion-test
+  test: zig build test
 
 dependencies:
+  quicksilver-core:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: src
+    version: "^0.1.0"
   op_contract:
     source: github
     repo: quicksilver-ai/quicksilver
