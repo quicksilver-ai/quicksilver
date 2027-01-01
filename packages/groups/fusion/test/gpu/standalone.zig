@@ -1403,3 +1403,105 @@ test "gpu: rdna_qwen4_aux (#389) QSA llama.cpp RoPE parity at small and large po
 
     try case.finish();
 }
+
+test "gpu: rdna_qwen4_aux (#389) DFlash2 MLX RoPE parity at small and large positions" {
+    const allocator = std.testing.allocator;
+    const ref = @import("quickgroup_fusion").rdna_qwen4_aux_ref;
+    const msl = ref.standalone_msl.RDNA_QWEN4_AUX_MSL;
+
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+
+    const pso_df_rope = try catalog.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+        .fn_name_z = "qs_fusion_df_qk_norm_rope_f32",
+        .msl_source = msl,
+        .math_mode = .precise,
+    });
+
+    const norm128: [128]f32 = @splat(1.0);
+    const B: u32 = 2;
+    const q_in = try allocator.alloc(f32, B * 16 * 128);
+    defer allocator.free(q_in);
+    const k_in = try allocator.alloc(f32, B * 2 * 128);
+    defer allocator.free(k_in);
+    const v_in = try allocator.alloc(f32, B * 2 * 128);
+    defer allocator.free(v_in);
+    for (0..B) |t| {
+        for (0..16) |h| {
+            for (0..64) |i| {
+                q_in[(t * 16 + h) * 128 + i] = 1.25;
+                q_in[(t * 16 + h) * 128 + 64 + i] = -0.75;
+            }
+        }
+        for (0..2) |h| {
+            for (0..64) |i| {
+                k_in[(t * 2 + h) * 128 + i] = 1.25;
+                k_in[(t * 2 + h) * 128 + 64 + i] = -0.75;
+                v_in[(t * 2 + h) * 128 + i] = 0.25;
+                v_in[(t * 2 + h) * 128 + 64 + i] = -0.5;
+            }
+        }
+    }
+    const zeros_ring = try allocator.alloc(f32, 2048 * 2 * 128);
+    defer allocator.free(zeros_ring);
+    @memset(zeros_ring, 0.0);
+
+    const tt = qs.op_contract.mintTestTicket();
+    for ([_]u32{ 0, 17, 17_720, 262_000, 1_048_576 }) |pos0| {
+        var case = try test_operands.Case.init(&ctx, allocator, .{ .seed = 0xdf20_0389 +% pos0 });
+        defer case.deinit();
+        const op_q0 = try case.inout("q0", .float32, &.{B * 16 * 128}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = q_in } });
+        const op_k0 = try case.inout("k0", .float32, &.{B * 2 * 128}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = k_in } });
+        const op_q1 = try case.input("q1", .float32, &.{B * 16 * 128}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = q_in } });
+        const op_k1 = try case.input("k1", .float32, &.{B * 2 * 128}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = k_in } });
+        const op_v = try case.input("v", .float32, &.{B * 2 * 128}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = v_in } });
+        const op_kr = try case.inout("kr", .float32, &.{@intCast(zeros_ring.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = zeros_ring } });
+        const op_vr = try case.inout("vr", .float32, &.{@intCast(zeros_ring.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = zeros_ring } });
+        const op_n = try case.input("n", .float32, &.{128}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &norm128 } });
+
+        const pm0: ref.DfQkNormRopeParams = .{ .B = B, .pos0 = pos0, .mode = 0, .rope_theta = ref.QSA_ROPE_THETA, .eps = 1.0e-6 };
+        const pm1: ref.DfQkNormRopeParams = .{ .B = B, .pos0 = pos0, .mode = 1, .rope_theta = ref.QSA_ROPE_THETA, .eps = 1.0e-6 };
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try enc.bindPipeline(tt, pso_df_rope);
+        try enc.setTensor(op_q0.tensor, 0);
+        try enc.setTensor(op_k0.tensor, 1);
+        try enc.setTensorReadOnly(op_v.tensor, 2);
+        try enc.setTensor(op_kr.tensor, 3);
+        try enc.setTensor(op_vr.tensor, 4);
+        try enc.setTensorReadOnly(op_n.tensor, 5);
+        try enc.setTensorReadOnly(op_n.tensor, 6);
+        try enc.setValue(ref.DfQkNormRopeParams, &pm0, 7);
+        try enc.launchThreadgroups(tt, .{ B * 18, 1, 1 }, .{ 128, 1, 1 });
+        enc.memoryBarrierBuffers();
+
+        try enc.setTensorReadOnly(op_q1.tensor, 0);
+        try enc.setTensorReadOnly(op_k1.tensor, 1);
+        try enc.setTensorReadOnly(op_v.tensor, 2);
+        try enc.setTensor(op_kr.tensor, 3);
+        try enc.setTensor(op_vr.tensor, 4);
+        try enc.setTensorReadOnly(op_n.tensor, 5);
+        try enc.setTensorReadOnly(op_n.tensor, 6);
+        try enc.setValue(ref.DfQkNormRopeParams, &pm1, 7);
+        try enc.launchThreadgroups(tt, .{ B * 2, 1, 1 }, .{ 128, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const exp_q0 = try allocator.dupe(f32, q_in);
+        defer allocator.free(exp_q0);
+        const exp_k0 = try allocator.dupe(f32, k_in);
+        defer allocator.free(exp_k0);
+        const exp_kr = try allocator.dupe(f32, zeros_ring);
+        defer allocator.free(exp_kr);
+        const exp_vr = try allocator.dupe(f32, zeros_ring);
+        defer allocator.free(exp_vr);
+        try ref.dfQkNormRopeRef(exp_q0, exp_k0, v_in, exp_kr, exp_vr, &norm128, &norm128, pm0);
+        try ref.dfQkNormRopeRef(q_in, k_in, v_in, exp_kr, exp_vr, &norm128, &norm128, pm1);
+        try op_q0.expectEqual(f32, exp_q0);
+        try op_k0.expectEqual(f32, exp_k0);
+        try op_kr.expectEqual(f32, exp_kr);
+        try op_vr.expectEqual(f32, exp_vr);
+        try case.finish();
+    }
+}

@@ -16,7 +16,7 @@
 //  12. `qs_fusion_rowdot_f32`          : row dot product [B, K] . w[K] -> out[B] (shared expert gate)
 //  13. `qs_fusion_gemv_bf16_f32`       : batched BF16 [M, K] x F32 [B, K] GEMV (B=1..8, single weight read)
 //  14. `qs_fusion_rmsnorm_q8_f32`      : RMSNorm[B, H] -> f32 + optional Q8_1 (final norm & DFlash-2)
-//  15. `qs_fusion_df_qk_norm_rope_f32` : DFlash-2 QK RMSNorm (D=128) + full NeoX RoPE (half=64) + 2048-ring inject
+//  15. `qs_fusion_df_qk_norm_rope_f32` : DFlash-2 QK RMSNorm (D=128) + full NeoX RoPE (half=64, MLX 0.33.0 theta=1e7) + 2048-ring inject
 //  16. `qs_fusion_gemv_f32_f32`        : batched F32 [M, K] x F32 [B, K] GEMV (any B >= 1 in 8-token chunks)
 //  17. `qs_fusion_copy_strided_f32`    : 2D strided F32 row copy (DFlash-2 tap capture & GPU checkpoint copy)
 //
@@ -33,88 +33,19 @@
 // Uses single-owner freestanding `qs_exp_freestanding_f32`, `qs_sigmoid_freestanding_f32`,
 // `qs_silu_freestanding_f32`, and `qs_swiglu_freestanding_f32` from `qs_kernel.h`.
 
-QS_FUNC QS_FORCEINLINE float qs_aux_log_f32(float x) {
-    if (qs_isnan_f32(x) || x < 0.0f) return qs_bits_to_f32(0x7FC00000u);
-    if (x == 0.0f) return qs_bits_to_f32(0xFF800000u);
-    qs_u32 bits = qs_f32_to_bits(x);
-    int e = (int)((bits >> 23u) & 0xFFu) - 127;
-    if (e == -127) {
-        x *= 8388608.0f;
-        bits = qs_f32_to_bits(x);
-        e = (int)((bits >> 23u) & 0xFFu) - 127 - 23;
-    }
-    float m = qs_bits_to_f32((bits & 0x007FFFFFu) | 0x3F800000u);
-    if (m >= 1.4142135623730951f) {
-        m *= 0.5f;
-        e += 1;
-    }
-    const float t = (m - 1.0f) / (m + 1.0f);
-    const float t2 = t * t;
-    float p = 0.0909090909f;      // 1/11
-    p = p * t2 + 0.1111111111f;   // 1/9
-    p = p * t2 + 0.1428571429f;   // 1/7
-    p = p * t2 + 0.2f;            // 1/5
-    p = p * t2 + 0.3333333333f;   // 1/3
-    p = p * t2 + 1.0f;
-    const float ln_m = 2.0f * t * p;
-    const float ln2_hi = 0.693145751953125f;
-    const float ln2_lo = 1.428606765330187045e-6f;
-    return (float)e * ln2_hi + ((float)e * ln2_lo + ln_m);
-}
+// ---------------------------------------------------------------------------
+// Single-owner RoPE helpers (#389)
+// - QSA (`ROPE_DIM=64`): llama.cpp ggml-cuda/rope.cu (`theta_scale = powf(1e7, -2/64)`,
+//   `freq[i] = powf(theta_scale, i)`), matching `packages/groups/rdna_attn/kernels/gfx1151/qsa_qk_rope_kv16.s`.
+// - DFlash2 (`ROPE_DIM=128`): MLX 0.33.0 `rope.metal` (`inv_freq[i] = exp2(-(i/64) * log2(1e7))`,
+//   NeoX order `a*c - b*s` and `a*s + b*c`), matching Metal `#388`.
+// Both share `qs_aux_sincos_df_fma_f32` and refuse any `rope_theta != 1e7` at callers (`Error.UnsupportedRopeTheta`).
+// ---------------------------------------------------------------------------
 
 struct QsAuxSinCos {
     float s;
     float c;
 };
-
-QS_FUNC QS_FORCEINLINE QsAuxSinCos qs_aux_sincos_f32(float x) {
-    const float inv_pio2 = 0.6366197723675814f;
-    const float kf = qs_rint_rne(x * inv_pio2);
-    const int q = (int)kf;
-    const float p1 = 1.5707962512969971f;
-    const float p2 = 7.5497894158615964e-8f;
-    const float p3 = 5.3903025299577648e-15f;
-    const float r = ((x - kf * p1) - kf * p2) - kf * p3;
-    const float r2 = r * r;
-
-    float sp = 2.75573192e-6f;
-    sp = sp * r2 - 1.98412698e-4f;
-    sp = sp * r2 + 8.33333333e-3f;
-    sp = sp * r2 - 1.66666667e-1f;
-    const float s = r + r * r2 * sp;
-
-    float cp = 2.48015873e-5f;
-    cp = cp * r2 - 1.38888889e-3f;
-    cp = cp * r2 + 4.16666667e-2f;
-    cp = cp * r2 - 0.5f;
-    const float c = 1.0f + r2 * cp;
-
-    QsAuxSinCos res;
-    const qs_u32 quad = (qs_u32)q & 3u;
-    if (quad == 0u) {
-        res.s = s;
-        res.c = c;
-    } else if (quad == 1u) {
-        res.s = c;
-        res.c = -s;
-    } else if (quad == 2u) {
-        res.s = -s;
-        res.c = -c;
-    } else {
-        res.s = -c;
-        res.c = s;
-    }
-    return res;
-}
-
-// ---------------------------------------------------------------------------
-// Single-owner llama.cpp RoPE helper (#389)
-// Reference: llama.cpp ggml-cuda/rope.cu (`theta_scale = powf(1e7, -2/rope_dim)`,
-// `freq[i] = powf(theta_scale, i)`, `angle = (float)pos * freq[i]`, FMA NeoX rotation),
-// matching `packages/groups/rdna_attn/kernels/gfx1151/qsa_qk_rope_kv16.s`.
-// Callers must refuse any `rope_theta != 1e7` by name (`Error.UnsupportedRopeTheta`).
-// Parameterized by `ROPE_DIM` so DFlash2 (`ROPE_DIM=128`) can join once #388 is settled.
-// ---------------------------------------------------------------------------
 
 struct QsAuxTwoSum {
     float s;
@@ -238,6 +169,51 @@ QS_FUNC QS_FORCEINLINE float qs_aux_llama_rope_rotate_neox_f32(qs_u32 pos, qs_u3
         : qs_fma(a, sc.s, b * sc.c);
 }
 
+
+// Exact bits of exp2f(-((float)i / 64.0f) * log2f(1e7)) for i = 0..63 (matches MLX 0.33.0 rope.metal).
+#if defined(__METAL_VERSION__)
+QS_UNUSED constant qs_u32 qs_aux_mlx_rope_freq_bits_d128[64] = {
+#elif defined(__CUDACC_RTC__)
+static __constant__ const qs_u32 qs_aux_mlx_rope_freq_bits_d128[64] = {
+#elif defined(__CUDA__) || (defined(__HIP__) && defined(__AMDGCN__))
+QS_UNUSED __attribute__((constant)) static const qs_u32 qs_aux_mlx_rope_freq_bits_d128[64] = {
+#else
+QS_UNUSED static constexpr qs_u32 qs_aux_mlx_rope_freq_bits_d128[64] = {
+#endif
+    0x3f800000u, 0x3f470165u, 0x3f1ab32bu, 0x3ef0843cu,
+    0x3ebaf81bu, 0x3e9157e2u, 0x3e61f836u, 0x3e2fa92du,
+    0x3e088d77u, 0x3dd44d6du, 0x3da50958u, 0x3d804b2au,
+    0x3d47763fu, 0x3d1b0e03u, 0x3cf11177u, 0x3cbb65e6u,
+    0x3c91ad3au, 0x3c627ce4u, 0x3c301053u, 0x3c08dda5u,
+    0x3bd4ca17u, 0x3ba56a3fu, 0x3b80967fu, 0x3b47eb63u,
+    0x3b1b690cu, 0x3af19f05u, 0x3abbd3f0u, 0x3a9202c1u,
+    0x3a6301e3u, 0x3a3077b6u, 0x3a092e06u, 0x39d54706u,
+    0x39a5cb61u, 0x3980e201u, 0x394860bfu, 0x391bc44eu,
+    0x38f22ce7u, 0x38bc423cu, 0x3892587eu, 0x38638730u,
+    0x3830df56u, 0x38097e8eu, 0x37d5c443u, 0x37a62cbcu,
+    0x37812db0u, 0x3748d669u, 0x371c1fcdu, 0x36f2bb1cu,
+    0x36bcb0c0u, 0x3692ae74u, 0x36640ccbu, 0x3631472au,
+    0x3609cf51u, 0x35d641c9u, 0x35a68e49u, 0x3581798au,
+    0x35494c58u, 0x351c7b6cu, 0x34f349a5u, 0x34bd1f8du,
+    0x34930496u, 0x346492b5u, 0x3431af44u, 0x340a203du
+};
+
+template <qs_u32 ROPE_DIM>
+QS_FUNC QS_FORCEINLINE float qs_aux_mlx_rope_freq_f32(qs_u32 pair) {
+    QS_STATIC_ASSERT(ROPE_DIM == 128u, "unsupported rope_dim for MLX 1e7 frequency table");
+    return qs_bits_to_f32(qs_aux_mlx_rope_freq_bits_d128[pair]);
+}
+
+template <qs_u32 ROPE_DIM>
+QS_FUNC QS_FORCEINLINE float qs_aux_mlx_rope_rotate_neox_f32(qs_u32 pos, qs_u32 d, float a, float b) {
+    const qs_u32 half_dim = ROPE_DIM >> 1u;
+    const qs_u32 pair = (d < half_dim) ? d : (d - half_dim);
+    const float angle = (float)pos * qs_aux_mlx_rope_freq_f32<ROPE_DIM>(pair);
+    const QsAuxSinCos sc = qs_aux_sincos_df_fma_f32(angle);
+    return (d < half_dim)
+        ? qs_fma(a, sc.c, -(b * sc.s))
+        : qs_fma(a, sc.s, b * sc.c);
+}
 
 QS_FUNC QS_FORCEINLINE qs_u16 qs_aux_f32_to_f16_bits(float v) {
     const qs_u32 x = qs_f32_to_bits(v);
@@ -942,14 +918,9 @@ QS_KERNEL qs_fusion_df_qk_norm_rope_f32(
     QS_BARRIER_TG();
 
     const qs_u32 pair = (d < 64u) ? d : (d - 64u);
-    const float freq = qs_exp_freestanding_f32(-((float)pair * (2.0f / 128.0f)) * qs_aux_log_f32(p.rope_theta));
-    const float angle = (float)pos * freq;
-    const QsAuxSinCos sc = qs_aux_sincos_f32(angle);
-    const float sv = sc.s;
-    const float cv = sc.c;
     const float a = s_normed[pair];
     const float b = s_normed[pair + 64u];
-    const float out_v = (d < 64u) ? (a * cv - b * sv) : (a * sv + b * cv);
+    const float out_v = qs_aux_mlx_rope_rotate_neox_f32<128u>(pos, d, a, b);
 
     if (is_q) {
         q_io[((qs_u64)tok * 16u + (qs_u64)h) * 128u + (qs_u64)d] = out_v;
