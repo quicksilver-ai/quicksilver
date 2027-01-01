@@ -8060,7 +8060,13 @@ const GraphResolver = struct {
                 if (!std.mem.eql(u8, &sk, &locked_key)) continue;
                 locked_tag = se.tag;
                 locked_archive_sha = se.archive_sha256;
-                if (self.options.compare_lock) |compared| {
+                if (self.options.compare_lock != null) {
+                    // Only an edge or an archive can confirm the tag; else the derived entry has none.
+                    if (se.archive_sha256 == null) if (se.tag) |tag| {
+                        for (se.edges.items) |*edge| {
+                            if (optStrEql(edge.tag, tag)) break;
+                        } else locked_tag = null;
+                    };
                     if (same_patches) {
                         // Which archive the user chose. `matchesLockedArchive` compares its digest.
                         locked_archive_name = se.archive_name;
@@ -8073,14 +8079,14 @@ const GraphResolver = struct {
                     defer a.free(location);
                     const confirmed = try confirmCommit(a, self.io, dep.name, location, commit, se.edges.items, self.gitListings(), self.options.tool_env, false);
                     const digest = lockedSourceDigest(se) orelse {
-                        if (confirmed == .no and !compared.older_format) return refuseLockedCommit(dep.name, commit, .no_digest);
+                        if (confirmed != .yes) return refuseLockedCommit(dep.name, commit, .no_digest);
                         break;
                     };
                     if (std.mem.startsWith(u8, digest, manifest.TREE_DIGEST_PREFIX)) {
                         const hex = digest[manifest.TREE_DIGEST_PREFIX.len..];
                         if (manifest.validDigest(hex)) {
                             compare_source = hex[0..64].*;
-                            compare_unconfirmed = confirmed == .no;
+                            compare_unconfirmed = confirmed != .yes;
                         }
                     }
                     break;
@@ -11305,8 +11311,6 @@ pub const ComparedFiles = struct {
     allocator: Allocator,
     /// Digests of fetched files that fit the lock except for the umask of the person who wrote it.
     other_umask: std.ArrayListUnmanaged([64]u8) = .empty,
-    /// A lock before version 5 can lack the digest of the files before patches.
-    older_format: bool = false,
     /// A release was not there to compare the archive in the lock with.
     archive_unread: bool = false,
 
@@ -11439,8 +11443,6 @@ fn compareWithLock(
             std.debug.print("qpk: '{s}' has the files that {s} names, but the lock was written under another umask; qpk writes the new digest\n", .{ e.name, manifest.LOCK_FILE });
         } else if (confirmed == .yes) {
             std.debug.print("qpk: '{s}' has another digest than in {s}; its source is right, so qpk writes the new one\n", .{ e.name, manifest.LOCK_FILE });
-        } else if (locked == null and compared.older_format) {
-            std.debug.print("qpk: {s} has an older format without a digest of the files of '{s}', so qpk cannot check its commit {s}\n", .{ manifest.LOCK_FILE, e.name, commit });
         } else return refuseLockedCommit(e.name, commit, if (locked == null) .no_digest else .other_files);
     }
     return all;
@@ -11632,7 +11634,7 @@ pub fn installTransactional(
     var any_ran_build_flag = false;
     var opts = options;
     opts.store_root = stage;
-    var compared: ComparedFiles = .{ .allocator = a, .older_format = lf.isLegacy() or was_v4_rewrite };
+    var compared: ComparedFiles = .{ .allocator = a };
     if (compare_lock) opts.compare_lock = &compared;
     opts.hf_partial_dir = HF_PARTIAL_ROOT;
     // The name makes a later run remove what a child of a build leaves here (`sweepTrash`).
@@ -15628,7 +15630,7 @@ test "error-path: compareWithLock, confirmCommit, fitsUnderOtherUmask" {
                 errdefer alloc.free(text);
                 try git.entries.put(alloc, key, text);
             }
-            const Row = struct { was: ?[]const u8 = locked, older: bool = false, unread: bool = false, digest: []const u8 = locked, want: []const u8 = "rev:main", tag: ?[]const u8 = null, umask: bool = false, gives: error{LockedCommitMismatch}!bool = true };
+            const Row = struct { was: ?[]const u8 = locked, unread: bool = false, digest: []const u8 = locked, want: []const u8 = "rev:main", tag: ?[]const u8 = null, umask: bool = false, gives: error{LockedCommitMismatch}!bool = true };
             for ([_]Row{
                 .{},
                 .{ .digest = derived, .gives = error.LockedCommitMismatch },
@@ -15642,12 +15644,11 @@ test "error-path: compareWithLock, confirmCommit, fitsUnderOtherUmask" {
                 // Without a digest in the lock, only a tag or a full commit confirms.
                 .{ .was = null, .gives = error.LockedCommitMismatch },
                 .{ .was = null, .want = "^1.0.0", .tag = "v1.0.0" },
-                .{ .was = null, .older = true },
                 .{ .unread = true, .gives = false },
             }) |row| {
                 const was = try section(a, row.was, row.want, row.tag);
                 const now = try section(a, row.digest, row.want, row.tag);
-                var compared: ComparedFiles = .{ .allocator = a, .older_format = row.older, .archive_unread = row.unread };
+                var compared: ComparedFiles = .{ .allocator = a, .archive_unread = row.unread };
                 if (row.umask) try compared.other_umask.append(a, derived.*);
                 const got: anyerror!bool = compareWithLock(alloc, io_h, was.entries.items, now.entries.items, &compared, &git, .{});
                 if (got) |_| {} else |err| if (err == error.OutOfMemory) return err;

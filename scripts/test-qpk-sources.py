@@ -1552,19 +1552,21 @@ sys.exit(rc)
     def test_a_wrong_commit_is_refused_before_its_build(self):
         """A tag, and an entry without a digest, are checked before the fetch; the digest of the files before the build."""
         patch = "    patches:\n      - replace: src.txt\n        path: fix.txt\n"
-        for selector, extra, drop_digest, fetched in (
-            ("version: ^1.0.0", "", False, False),
-            ("rev: main", "", False, True),
-            ("rev: main", patch, True, False),
-            ("rev: main", patch, False, True),
+        for selector, extra, drop_digest, fetched, version in (
+            ("version: ^1.0.0", "", False, False, 5),
+            ("rev: main", "", False, True, 5),
+            ("rev: main", patch, True, False, 5),
+            ("rev: main", patch, False, True, 5),
+            ("rev: main", "", False, True, 4),
+            ("rev: main", patch, True, False, 4),
         ):
-            with self.subTest(selector=selector, patched=bool(extra), drop_digest=drop_digest):
+            with self.subTest(selector=selector, patched=bool(extra), drop_digest=drop_digest, version=version):
                 for path in (self.root/"dep", self.project, self.root/"qpk-home"):
                     shutil.rmtree(path, ignore_errors=True)
                 self.project.mkdir()
                 self.call("init", "demo")
                 (self.project/"fix.txt").write_text("patched\n")
-                self.git_package("dep", self.declared("  kind: lib\n", "dep", self.BUILD))
+                self.git_package("dep", self.declared("  kind: lib\n", "dep", self.BUILD if version == 5 else ""))
                 def git(*args):
                     ident = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false")
                     return subprocess.check_output(["git", *ident, *args], cwd=self.root/"dep", text=True).strip()
@@ -1582,6 +1584,9 @@ sys.exit(rc)
                 if drop_digest:
                     wrong, n = re.subn(r"(?m)^ +source_sha256: .*\n", "", wrong)
                     self.assertEqual(n, 1)
+                if version == 4:
+                    wrong = re.sub(r"(?m)^ +(build_mode|built): .*\n", "", wrong.replace("version: 5\n", "version: 4\n"))
+                    wrong = re.sub(r"(?m)^( +)prepared_sha256: (.*)\n", r"\1sha256: \2\n\1prepared_sha256: \2\n", wrong)
                 lock.write_text(wrong)
                 # The second run finds what the first one left.
                 for _ in range(2):
@@ -1592,6 +1597,10 @@ sys.exit(rc)
                     self.assertEqual(list((self.root/"qpk-home").rglob("other.txt")), [])
                 self.assertFalse((self.project/".quickpack/libs/dep").exists())
                 self.assertEqual("does not fit the digest of its files" in r.stderr, fetched, r.stderr[-600:])
+                if version == 4:
+                    self.call("update", "dep")
+                    self.call("install")
+                    self.call("verify")
 
     def test_install_accepts_the_files_of_another_umask(self):
         """The digest covers permissions, which come from the umask. A lock of a colleague with another one is right."""
