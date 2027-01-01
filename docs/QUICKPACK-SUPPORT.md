@@ -146,6 +146,27 @@ qpk add "https://example.org/LICENSE#sha256=$LICENSE_SHA256" --name terms
 - qpk copies local directories, so edits to the installed copy do not change the source.
 - After `qpk install <name>`, complete the lock as step 1 of [Upgrade and recover](#upgrade-and-recover) says before a frozen replay.
 
+### Packages from a private server
+
+This section needs a qpk newer than 0.7.3.
+
+qpk refuses an address with a login, such as `https://user:password@host/` or `https://token@host/`, with `AddressHoldsLogin` ([address.zig](../packages/quickpack/src/address.zig)). This applies to `quickpack.yaml`, adapter files, the command line, `QPK_REGISTRY_URL` and `QPK_GITHUB_API_URL`. For SSH, a user name without a password is allowed, as in `git+ssh://git@host/repo.git`. Use one of these ways to log in:
+
+- **Git:** use SSH, or a credential helper of Git. qpk gives Git your Git settings, and Git never asks for a password.
+- **Direct download (`https://`):** write the login into `~/.config/qpk/logins`, or `$XDG_CONFIG_HOME/qpk/logins` if that variable is an absolute path ([logins.zig](../packages/quickpack/src/logins.zig)). Each line is a host, a user and a password:
+
+  ```text
+  # Lines that start with # do not count.
+  files.example.org me my-password
+  files.example.org:8443 me another-password
+  ```
+
+  Only you may read this file, so run `chmod 600 ~/.config/qpk/logins`. qpk sends a login only to exactly that host and port, and only over HTTPS. After a redirect, another host or port does not get it. The first line for a host counts.
+
+Do not write a token into the query of an address, such as `?token=...`. qpk cannot tell it from a normal query, and the address goes into `quickpack.lock`.
+
+If `quickpack.lock` has an address with a login, `qpk install --frozen` and `qpk verify` stop and name the package. Write the address in `quickpack.yaml` without the login, then run `qpk lock` and `qpk install`. Make a new password or token if others could see the old one.
+
 ## Reproduce acceptance
 
 After you build both tools, run `scripts/ci/run-test scripts/test-qpk-acceptance.sh`. To test an unpacked pair, set `QPK` and `QUICKDEVICE` to their absolute paths. The script uses a temporary home and project and prints the evidence directory. Its `receipt.json` records these items:

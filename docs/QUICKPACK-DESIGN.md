@@ -51,7 +51,9 @@ A filtered operation keeps the entries of the other packages. It writes a finger
 
 `qpk install --frozen` and `qpk install --offline` both check the fingerprint against the manifest first (`checkFingerprint` in [resolution.zig](../packages/quickpack/src/resolution.zig)). If the project store holds every locked package, they verify the store and stop. Otherwise `--offline` materializes verified entries from the per-user shared store (`$QUICKPACK_HOME/store/`, unless `--local` is passed) with zero network requests or build runs and fails with `StoreMiss` on any miss. `--frozen` fetches the missing packages. It fails with `FrozenResolutionMismatch` if the result changes the fingerprint or the section key. An offline miss names the package digest and its chain from the project root (`scripts/test-qpk-graph.sh`).
 
-**Proposed.** The lock must not hold timestamps, credentials or absolute host paths. This rule is a target. Only the lock's `install_path` key (written from `lockInstallPath` in store.zig) has a fixed relative form today.
+**Ships.** The lock holds no login in an address. qpk refuses such an address where it reads one, and takes it out of a lock before it writes the lock (`Lockfile.removeLogins` in [manifest.zig](../packages/quickpack/src/manifest.zig)). A section that changes in this way gets `resolution: null`. [Packages from a private server](QUICKPACK-SUPPORT.md#packages-from-a-private-server) gives the ways to log in. qpk cannot find a token in the query of an address.
+
+**Proposed.** The lock must not hold timestamps or absolute host paths. This rule is a target. Only the lock's `install_path` key (written from `lockInstallPath` in store.zig) has a fixed relative form today.
 
 ## Fetch, scan and build
 

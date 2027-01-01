@@ -102,6 +102,8 @@ The line about the device names your own computer. Later outputs on this page le
 
 Add `//folder` for a package inside a larger repository. Add `@version` for one version or a range of versions. `hf://` accepts only one revision. `https:` and `path:` accept `//folder` but no `@version`. Plain names accept neither. `qpk --help` shows every form. Plain names and `owner/repo` need qpk 0.7.1 or newer. A plain name of a publisher that must sign, such as `qwen4`, needs qpk 0.7.2 or newer.
 
+Do not write a user name, a password or a token into an address. For a server that needs a login, see [Packages from a private server](../../docs/QUICKPACK-SUPPORT.md#packages-from-a-private-server).
+
 In a project, `qpk add` only downloads. If a package has a build command, run `qpk install` afterwards to build it. Every `backend:` package has one. For [your user](#install-for-your-user), `qpk add` also builds, and asks for the approval as `qpk install` does.
 
 ## Commands
