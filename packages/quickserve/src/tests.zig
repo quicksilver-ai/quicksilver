@@ -8914,6 +8914,29 @@ test "connection (#1969): a client over the connection limit that sends its whol
     }
 }
 
+test "connection (#2090): the 503 of a refused connection carries the code of its reason" {
+    const gpa = std.testing.allocator;
+    var server: ConnServer = undefined;
+    try server.start(.normal, .{});
+    defer server.stop();
+
+    for ([_]struct { reason: []const u8, code: []const u8 }{
+        .{ .reason = "server is shutting down", .code = "\"code\":\"server_shutting_down\"" },
+        .{ .reason = "too many concurrent connections", .code = "\"code\":\"server_busy\"" },
+    }) |c| {
+        const pair = try ConnPair.open();
+        const client: ConnClient = .{ .fd = pair.client_fd };
+        defer client.close();
+        // The server owns and closes its end; the client sends nothing, so the answer ends at once.
+        server.srv.refuse(pair.server_fd, c.reason);
+        _ = std.c.shutdown(client.fd, std.posix.SHUT.WR);
+        const raw = try client.readAll(5_000);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 503"));
+        try std.testing.expect(std.mem.indexOf(u8, raw, c.code) != null);
+    }
+}
+
 test "connection (#1969): a slow HTTP/1.0 client gets its whole stream" {
     const gpa = std.testing.allocator;
     // Larger than the socket buffers, so the end of the stream still waits at the server when qsrv has written it.
@@ -10456,7 +10479,10 @@ test "conc-ux: server_shutting_down refusal logs (ActiveGeneration + HttpServer)
         const res = qs.openai.ActiveGeneration.start(io, gpa, &host, tracker, &prompt, 4, .{}, 0, .{ .sink = &sink });
         switch (res) {
             .ok => return error.TestUnexpectedResult,
-            .err => |e| try std.testing.expectEqual(std.http.Status.service_unavailable, e.status),
+            .err => |e| {
+                try std.testing.expectEqual(std.http.Status.service_unavailable, e.status);
+                try std.testing.expectEqualStrings("server_shutting_down", e.code orelse "");
+            },
         }
         try std.testing.expect(std.mem.indexOf(u8, log_cap.buf.items, "qsrv: refused status=503 code=server_shutting_down running=1 waiting=3\n") != null);
     }
@@ -10543,6 +10569,7 @@ test "conc-ux: server_shutting_down refusal logs (ActiveGeneration + HttpServer)
             try got_503.appendSlice(gpa, tmp[0..@intCast(rc)]);
         }
         try std.testing.expect(std.mem.startsWith(u8, got_503.items, "HTTP/1.1 503"));
+        try std.testing.expect(std.mem.indexOf(u8, got_503.items, "\"code\":\"server_shutting_down\"") != null);
         {
             sink.mu.lockUncancelable(io);
             defer sink.mu.unlock(io);

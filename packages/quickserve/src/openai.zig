@@ -1256,6 +1256,7 @@ pub const ActiveGeneration = struct {
                             .status = .service_unavailable,
                             .message = "server is shutting down",
                             .err_type = "server_error",
+                            .code = "server_shutting_down",
                         } };
                     },
                     error.OutOfMemory => .{ .err = .{
