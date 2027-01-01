@@ -5695,7 +5695,8 @@ pub fn installDepWithOptions(
                             resolved = try depNormalizedLocationAlloc(allocator, dep);
                             // Under D3, `quickpack.lock` records ONLY platform-independent source identity:
                             // `tag`, `commit`, `archive_sha256 = source_sha256`, and:
-                            // - `--from-source`: `archive_kind = .source`, `archive_name = source_asset_name`
+                            // - `--from-source`, or a release without a ready-built archive:
+                            //   `archive_kind = .source`, `archive_name = source_asset_name`
                             // - default (prebuilt-capable): `archive_kind = .prebuilt`, `archive_name = null`
                             //   (never pinning one machine's prebuilt filename into the lockfile).
                             // On locked replay (`!allow_resolution`), preserve the lockfile's existing
@@ -5705,11 +5706,13 @@ pub fn installDepWithOptions(
                                 resolved_tag = try allocator.dupe(u8, sel.tag);
                                 // A replay without a locked entry has new patches, so the locked kind may be wrong.
                                 if (options.allow_resolution or (options.locked_entry == null and options.locked_archive_kind == null)) {
-                                    // Derive `archive_kind` purely from lock policy (`--from-source` or
-                                    // manifest patches/adapter), NEVER from whether this machine happened
-                                    // to match a prebuilt, so locks written on Device A and Device C are
-                                    // byte-identical (#1641 D3).
-                                    if (force_source) {
+                                    // Derive `archive_kind` from lock policy (`--from-source` or manifest
+                                    // patches/adapter) and from what the release has for any machine, NEVER
+                                    // from whether this machine happened to match a prebuilt, so locks written
+                                    // on Device A and Device C are byte-identical (#1641 D3). Without a
+                                    // ready-built archive every machine builds from source, so the lock must
+                                    // name the `source_only` dependencies (#1291).
+                                    if (force_source or !sel.release_has_ready_built) {
                                         resolved_archive_name = try allocator.dupe(u8, sel.source_asset_name);
                                         resolved_archive_kind = .source;
                                     } else {
@@ -8425,7 +8428,7 @@ const GraphResolver = struct {
                     defer a.free(location);
                     const confirmed = try confirmCommit(a, self.io, dep.name, location, commit, se.edges.items, self.gitListings(), self.options.tool_env, false);
                     const digest = lockedSourceDigest(se) orelse {
-                        if (confirmed != .yes) return refuseLockedCommit(dep.name, commit, .no_digest);
+                        if (confirmed != .yes) return refuseLockedCommit(dep.name, commit, if (confirmed == .no) .no_digest else .tags_unread);
                         break;
                     };
                     if (std.mem.startsWith(u8, digest, manifest.TREE_DIGEST_PREFIX)) {
@@ -11972,12 +11975,14 @@ const CommitFault = enum {
     other_tag,
     other_files,
     no_digest,
+    tags_unread,
 
     fn text(self: CommitFault) []const u8 {
         return switch (self) {
             .other_tag => "does not fit its tag",
             .other_files => "does not fit the digest of its files",
             .no_digest => "has no digest of its files, so nothing confirms it",
+            .tags_unread => "has no digest of its files, and qpk could not read its tags, so nothing confirms it",
         };
     }
 };
@@ -13682,6 +13687,7 @@ fn testReleaseSelection(layout: ?release_fetch.SourceLayout) release_fetch.Selec
         .source_layout = layout,
         .source_subdir = if (layout == .closure) @constCast("packages/demo") else null,
         .is_prebuilt = false,
+        .release_has_ready_built = false,
     };
 }
 

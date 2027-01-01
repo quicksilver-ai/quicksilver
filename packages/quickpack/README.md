@@ -193,7 +193,7 @@ The author of a `github:` package can publish a version as a GitHub release, wit
 
 - It downloads the archive of the release instead of a clone, and checks its SHA-256. A dependency with a `files:` list still uses a clone, unless the list holds the folder of the package. Then `qpk` uses the release, and names each path of the list that the release does not hold. If a ready-built archive is used, only a command that writes the lock names them, such as `qpk lock`.
 - If the release has a ready-built archive for your kind of computer, `qpk` installs it and does not build. A `build:` that you set for this dependency does not run then, and `qpk` says so. For a publisher other than `quicksilver-ai`, a key that you trust must also [sign](#signed-releases) the release.
-- In the lock, the kind `prebuilt` means "use a ready-built archive if one fits". Each computer picks its own archive, or builds from source if none fits.
+- In the lock, the kind `prebuilt` means "use a ready-built archive if one fits". Each computer picks its own archive, or builds from source if none fits. A release without any ready-built archive gets the kind `source`.
 - To always build from the source archive, add `--from-source` to `qpk lock` or `qpk update`. The lock then says `source`, and later installs use the source archive without the flag. `qpk install --from-source` with a `prebuilt` lock stops with `LockFlagConflict`. The message names the command that writes a new lock.
 - The lock records the tag, the kind and the SHA-256 of the source archive. Only a `source` lock also records the archive name. `qpk install --frozen` stops with `RefMoved` if the tag moved or is gone, and with `HashMismatch` if the archive changed.
 
